@@ -1,0 +1,38 @@
+// ════════════════════════════════════════════════════════════════
+// kshell_v2_frontends.cpp — shell 前端选择实现
+//
+// 见 include/util/kshell_v2_frontends.h。
+// ════════════════════════════════════════════════════════════════
+#include "util/kshell_v2_frontends.h"
+#include "util/kshell_v2_ci.h"                 // kshell_v2_ci_frontend()
+#include "boot/boot_cfg.h"                     // g_boot_cfg / BOOT_CFG_DEFAULT
+#include "arch/x86_64/abi/debug_cap.h"         // debug_cap_magicbp_supported()
+
+kshell_v2_frontend_id_t kshell_v2_frontend_select()
+{
+    // ① boot_cfg 覆盖（apply_record 已校验范围；此处再兜一层，防内存被写坏）
+    uint8_t v = g_boot_cfg.kshell_frontend;
+    if (v > (uint8_t)kshell_v2_frontend_id_t::CI_MAGICBP)
+        v = (uint8_t)BOOT_CFG_DEFAULT.kshell_frontend;   // 越界 → 编译期默认
+
+    kshell_v2_frontend_id_t id = (kshell_v2_frontend_id_t)v;
+
+    // ② 运行时能力门：ci_magicbp 需要补丁 QEMU；否则降级到编译期默认。
+    if (id == kshell_v2_frontend_id_t::CI_MAGICBP && !debug_cap_magicbp_supported())
+        id = (kshell_v2_frontend_id_t)BOOT_CFG_DEFAULT.kshell_frontend;
+
+    return id;
+}
+
+const kshell_v2_frontend* kshell_v2_frontend_for(kshell_v2_frontend_id_t id)
+{
+    switch (id)
+    {
+        case kshell_v2_frontend_id_t::CI_MAGICBP:
+            return kshell_v2_ci_frontend();
+        // case kshell_v2_frontend_id_t::SCREEN:   return kshell_v2_screen_frontend();  // TODO
+        // case kshell_v2_frontend_id_t::SPDB_NET: return kshell_v2_spdb_frontend();    // TODO
+        default:
+            return nullptr;   // NONE / 尚未落地 → 由调用方走老 kshell 兜底
+    }
+}

@@ -22,6 +22,7 @@ enum : uint16_t {
     BOOT_CFG_KEY_LOG_GOP   = 2,   // 0/1：init_printk 文本后端 GOP 控制台开关
     BOOT_CFG_KEY_YMIR_MODE = 3,   // 0=normal 1=test_mmu 2=test_wraith
     // 4：fpa.strategy —— 保留位（已设计、暂未接线）
+    BOOT_CFG_KEY_KSHELL_FRONTEND = 5, // 0=none 1=screen 2=spdb_net 3=ci_magicbp
 };
 
 // ── 键名注册表（JSON 里的字符串 ↔ id；builder 按此解析并校验，未知键即报错）──
@@ -33,6 +34,7 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
     { "log.uart",  BOOT_CFG_KEY_LOG_UART  },
     { "log.gop",   BOOT_CFG_KEY_LOG_GOP   },
     { "ymir.mode", BOOT_CFG_KEY_YMIR_MODE },
+    { "kshell.frontend", BOOT_CFG_KEY_KSHELL_FRONTEND },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
@@ -74,6 +76,7 @@ struct boot_cfg_t {
     bool        log_uart;   // init_printk → UART(COM1)
     bool        log_gop;    // init_printk → GOP 文本控制台
     ymir_mode_t ymir;       // kthread_ymir 世界选择
+    uint8_t     kshell_frontend; // shell 前端：0=none 1=screen 2=spdb_net 3=ci_magicbp
     // uint8_t fpa_strategy; // 保留（未接线）
 };
 
@@ -82,6 +85,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .log_uart = true,
     .log_gop  = false,
     .ymir     = ymir_mode_t::NORMAL,
+    .kshell_frontend = 0,   // = none（编译期默认；将来屏幕前端落地后可改）
 };
 
 // 活体：常量初始化（无动态构造）。boot_cfg_load() 先归默认再逐键覆盖。

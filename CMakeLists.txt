@@ -174,6 +174,11 @@ add_executable(kernel.elf
     src/init/initramfs_lookup.cpp
     src/utils/vprintkv2.cpp
     src/utils/debug_tmp_ring_buff.cpp
+    src/utils/exec_log_slice.cpp
+    src/utils/kshell_v2.cpp
+    src/utils/kshell_v2_ci.cpp
+    src/utils/kshell_v2_frontends.cpp
+    src/utils/debug_cap.cpp
     src/arch/x86_64/boot/kernel_entry.asm
     src/arch/x86_64/boot/ap_init_pemode_exceptions.asm
     src/arch/x86_64/panic_processor_resources_shift.asm

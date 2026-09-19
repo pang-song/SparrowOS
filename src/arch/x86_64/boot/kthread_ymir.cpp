@@ -12,7 +12,9 @@
 
 #include "abi/os_error_definitions.h"
 #include "util/kout.h"                                      // bsp_kout / kendl
-#include "util/kshell.h"                                    // kshell_framework_t
+#include "util/kshell.h"                                    // 老 kshell（迁移期兜底）
+#include "util/kshell_v2.h"                                 // kshell_v2 / main_loop
+#include "util/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
 #include "arch/x86_64/core_hardwares/i8042.h"               // i8042_char_subscriber_init
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep
@@ -55,12 +57,32 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         nvme_parallel_init_all();
         //text_input_subscriber_init();
 
-        // 初始化 kshell 框架
-        kurd = kshell_framework_t::Init();
-        if (error_kurd(kurd)) {
-            bsp_kout << "[KSHELL] Failed to initialize framework!" << kendl;
-        } else {
-            bsp_kout << "[KSHELL] Framework initialized, ready for commands" << kendl;
+        // ── Shell 世界（迁移期）：boot_cfg.kshell.frontend ⊕ 能力门 选前端 ──
+        //   生效为 ci_magicbp（且补丁 QEMU 可用）→ 起 kshell_v2（CI 前端）；
+        //   否则（默认 none / 未落地前端）→ 走老 kshell 兜底。
+        {
+            kshell_v2_frontend_id_t fid = kshell_v2_frontend_select();
+            const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
+            if (fe) {
+                kthread_creating_package kp = {};
+                kp.func_raw   = (uint64_t)kshell_v2::main_loop;
+                kp.args[0]    = (uint64_t)fe;              // 仅用 arg0：前端结构体指针
+                kp.launch_pid = 0;
+                KURD_t k2{};
+                uint64_t tid = creat_kthread(&kp, &k2);
+                (void)tid;
+                if (error_kurd(k2))
+                    bsp_kout << "[KSHELL-V2] frontend spawn failed" << kendl;
+                else
+                    bsp_kout << "[KSHELL-V2] spawned, frontend=" << fe->name << kendl;
+            } else {
+                kurd = kshell_framework_t::Init();
+                if (error_kurd(kurd)) {
+                    bsp_kout << "[KSHELL] Failed to initialize framework!" << kendl;
+                } else {
+                    bsp_kout << "[KSHELL] Framework initialized, ready for commands" << kendl;
+                }
+            }
         }
     } else {
         // 测试分支（TEST_MMU / TEST_WRAITH）：代码由 git 历史兜底（见 kthread_ymir.h），
