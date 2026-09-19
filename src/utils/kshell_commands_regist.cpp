@@ -25,6 +25,7 @@ extern KURD_t cmd_kbdsubscribers(const line_t* line);
 extern KURD_t cmd_kbdmonitor(const line_t* line);
 extern KURD_t cmd_kbdtest(const line_t* line);
 extern KURD_t cmd_i8042regs(const line_t* line);
+extern KURD_t cmd_kbdled(const line_t* line);
 
 // Platform system commands（src/firmware/uefi_kshell_commands.cpp）
 extern KURD_t cmd_legacy_reboot(const line_t* line);
@@ -59,6 +60,8 @@ static command_entry_t g_i8042_command_table[] = {
         cmd_kbdtest,         command_risk_level_t::SAFE, false},
     {"i8042regs",      "i8042 controller register state",
         cmd_i8042regs,       command_risk_level_t::SAFE, false},
+    {"kbdled",         "Set keyboard LEDs (caps/num/scroll) [on|off|toggle] | <0..7>",
+        cmd_kbdled,          command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t I8042_CMD_COUNT =

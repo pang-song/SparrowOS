@@ -508,7 +508,63 @@ KURD_t cmd_kdb(const line_t* line) {
     bsp_kout << "Num Lock:    " << ((mod & MOD_NUM)    ? "ON" : "OFF") << kendl;
     bsp_kout << "Scroll Lock: " << ((mod & MOD_SCROLL) ? "ON" : "OFF") << kendl;
     bsp_kout << kendl;
-    bsp_kout << "Note: LED indicators are NOT maintained by the system" << kendl;
+    bsp_kout << "Note: LED indicators are maintained by the i8042 driver (see 'kbdled')" << kendl;
+    return ok;
+}
+
+// ── kbdled ───────────────────────────────────────────────────
+// 用法：kbdled                              → 显示当前 LED 掩码
+//       kbdled <0..7>                        → 直接请求掩码
+//       kbdled <caps|num|scroll> <on|off|toggle> → 按位操作
+// 注：实际 0xED 下发由 LED worker 在持有 ACK 捕获时完成。
+KURD_t cmd_kbdled(const line_t* line) {
+    KURD_t ok = make_success();
+    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+
+    uint8_t mod = 0;
+    uint64_t last_seq = i8042_get_publish_seq();
+    if (last_seq > 0) {
+        ps_2_keyboard_event ev;
+        if (get_event(last_seq - 1, &ev)) mod = ev.modifiers;
+    }
+    uint8_t mask = 0;
+    if (mod & MOD_SCROLL) mask |= 0x01;
+    if (mod & MOD_NUM)    mask |= 0x02;
+    if (mod & MOD_CAPS)   mask |= 0x04;
+
+    if (line->token_count < 2) {
+        bsp_kout << "LED mask=0x" << HEX << mask << DEC
+                 << "  caps="   << ((mask & 0x04) ? "on" : "off")
+                 << "  num="    << ((mask & 0x02) ? "on" : "off")
+                 << "  scroll=" << ((mask & 0x01) ? "on" : "off") << kendl;
+        bsp_kout << "usage: kbdled <caps|num|scroll> <on|off|toggle> | kbdled <0..7>" << kendl;
+        return ok;
+    }
+    // 形式1：kbdled <0..7>
+    if (line->token_count == 2) {
+        uint64_t v;
+        if (token_to_uint64(line->tokens[1], &v) && v <= 7) {
+            i8042_request_led((uint8_t)v);
+            bsp_kout << "requested LED mask=0x" << HEX << (uint8_t)v << DEC << kendl;
+            return ok;
+        }
+    }
+    // 形式2：kbdled <key> <on|off|toggle>
+    if (line->token_count >= 3) {
+        uint8_t bit = 0xFF;
+        if (token_eq(line->tokens[1], "caps"))        bit = 0x04;
+        else if (token_eq(line->tokens[1], "num"))    bit = 0x02;
+        else if (token_eq(line->tokens[1], "scroll")) bit = 0x01;
+        if (bit == 0xFF) { bsp_kout << "unknown led key (caps/num/scroll)" << kendl; return ok; }
+        if (token_eq(line->tokens[2], "on"))          mask |= bit;
+        else if (token_eq(line->tokens[2], "off"))    mask &= ~bit;
+        else if (token_eq(line->tokens[2], "toggle")) mask ^= bit;
+        else { bsp_kout << "expected on/off/toggle" << kendl; return ok; }
+        i8042_request_led(mask);
+        bsp_kout << "requested LED mask=0x" << HEX << mask << DEC << kendl;
+        return ok;
+    }
+    bsp_kout << "bad args" << kendl;
     return ok;
 }
 
