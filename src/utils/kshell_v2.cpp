@@ -313,13 +313,11 @@ KURD_t kshell_v2::execute(const line_t* line)
 
 bool kshell_v2::confirm_dangerous(const kshell_v2_cmd_t* cmd)
 {
-    (void)cmd;   // 提问文案已在 execute 里经 s_slice 发出
-    char buf[64];
-    int n = s_front->get_line(s_front->in_ctx, buf, sizeof(buf));
-    if (n <= 0) return false;
-    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    buf[n] = '\0';
-    return strcmp_in_kernel(buf, "yes") == 0;
+    // 提问文案已在 execute 里经 s_slice emit（入档）；此处【只取 yes/no 回答】。
+    // 【确认走独立的 front->confirm，而非 get_line】—— 否则 CI / 网卡前端无法区分
+    //   「普通取行」与「确认问询」（曾因此把下一条命令误当回答）。
+    if (!s_front || !s_front->confirm) return false;   // 无确认通道 → 一律拒绝
+    return s_front->confirm(s_front->in_ctx, cmd->name);
 }
 
 // ── 输出两段 ──
@@ -375,4 +373,11 @@ KURD_t kshell_v2::cmd_help(const line_t* line, exec_log_slice& out)
         out.print(klog::level::INFO, "  (no commands registered)");
     }
     return kurd_ok(EVT_HELP);
+}
+
+// ── 对外接口 ②：统计快照（只读）──
+//   注：本定义曾缺失（头文件有声明、cpp 无定义）→ 任何消费统计者会链接失败。
+kshell_v2_stats kshell_v2::stats()
+{
+    return s_stats;
 }

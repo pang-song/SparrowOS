@@ -93,6 +93,11 @@ struct kshell_v2_frontend
     // 契约：行编辑 / 历史 / Tab 补全 / 危险确认的【问答】都归前端；核心不碰键盘。
     int (*get_line)(void* in_ctx, char* buf, size_t cap);
 
+    // 危险命令 yes/no 确认（核心已把提问作为一条记录 emit 过；此处【只取回答】）。
+    //   返回 true = 确认执行。前端自理问答手法（屏幕问答 / CI 信箱 req_kind=CONFIRM）。
+    //   可置 nullptr → 一律视为拒绝。
+    bool (*confirm)(void* in_ctx, const char* cmd_name);
+
     // ── 输出端口 ──
     void* out_ctx;
     // 投递【一次命令运行的完整输出】：核心【已先落持久环】，再把整片切片交给前端。
@@ -180,7 +185,7 @@ private:
     static int   read_line();             // 经 front.get_line 读入 s_line.raw_buffer，返回行长(<0=终止)
     static KURD_t parse_line(line_t* line);          // 复用旧词法（bin/hex/dec 自动识别）
     static KURD_t execute(const line_t* line);       // 查表 → 风控 → 确认 → handler(line, slice)
-    static bool  confirm_dangerous(const kshell_v2_cmd_t* cmd);  // 经前端输入端口做 yes/no 问答
+    static bool  confirm_dangerous(const kshell_v2_cmd_t* cmd);  // 经 front->confirm 取 yes/no（非 get_line）
     static void  commit_and_emit();       // 输出两段：切片→持久环，再→前端回调
     static void  commit_slice_to_ring();  // 切片记录逐条【灌入 s_ring】（环自盖 ts/seq；分片落盘留后话）
     static void  emit_slice_to_front();   // 整片切片回调 front.emit_one_run(const exec_log_slice*)
