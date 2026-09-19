@@ -1,0 +1,205 @@
+#pragma once
+/**
+ * kshell_v2.h —— SparrowOS 内核 Shell（重构版）头文件【draft】
+ *
+ * ════════════════════════════════════════════════════════════════
+ * 与老 kshell（util/kshell.h）的关系：侧路新建、架空旧版。
+ *   · 旧版 = 概念验证原型（i8042 键盘 + bsp_kout 直连，逻辑全揉在 core）；
+ *   · 新版从零按【回调】重设：核心逻辑与【输入/输出手法】彻底解耦。
+ *   · 只复用数据结构（line_t/token_t/RBTree…），逻辑全部重挂。
+ * ════════════════════════════════════════════════════════════════
+ *
+ * 形态：**纯静态类**（无实例）。
+ *   · 对外接口三组：main_loop（会话主循环）、stats()（只读计数器）、
+ *     命令注册/注销（供"表批量"与"模块时代动态增删"两条腿）；
+ *   · 其余一切（命令表红黑树、会话持久环、切片、解析缓冲…）全部 private。
+ *
+ * main_loop 的三步走死循环（输入 → 执行 → 输出）：
+ *
+ *     ┌─ ① 输入 ───────────────────────────────────────────────┐
+ *     │ front.get_line(ctx, s_line.raw_buffer, cap)             │
+ *     │   前端自理：行编辑 / 历史 / 补全 / 提示符（核心不碰键盘）│
+ *     └───────────────────────┬────────────────────────────────┘
+ *                             ▼
+ *     ┌─ ② 执行（视情况打印"业务日志"）────────────────────────┐
+ *     │ parse → 查表 → 风控/确认 → handler(line, slice)        │
+ *     │   handler 往【本命令的切片 exec_log_slice】里记业务日志  │
+ *     └───────────────────────┬────────────────────────────────┘
+ *                             ▼
+ *     ┌─ ③ 输出（先落持久环，再回调前端）─────────────────────┐
+ *     │ commit_slice_to_ring()   // 切片 → 会话持久层(可回绕)   │
+ *     │ emit_slice_to_front()    // 切片 → front.emit_one_run  │
+ *     └────────────────────────────────────────────────────────┘
+ *
+ * 两种终止：命令令内核关机（循环自然终止）/ 前端 get_line 返回负值（请求收摊）。
+ * 「刻意容忍 exec 作死」：核心不假设 handler 会正常返回 —— 缺一条 cmd_end 由
+ *   上层（CI/前端）以超时判定，核心不做兜底。
+ *
+ * 双层日志（沿用已定设计）：
+ *   · 全局持久层 = kshell 专用 DmesgRingBuffer_v2（允许回绕；仅会话线程访问）。
+ *   · 命令输出    = exec_log_slice（链表，不回绕，信息完整；每条命令一个）。
+ *   · 每条命令 reset 切片时，从持久环 soul.accumulate_record_count 继承 seq 基准，
+ *     使切片记录与持久层共享同一套单调序号。
+ *
+ * 内存噪音（已接受）：kshell 仅在内核线程上下文运行、非热点，允许 new/delete；
+ *   代价是每条 print 一次堆分配 —— 对"瞬时态内存 profile 命令"，调用方需自担
+ *   "测量窗口内允许抖动"的约定（切片不做补偿）。
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "abi/os_error_definitions.h"   // KURD_t
+#include "abi/kring_soul.h"             // DmesgRingBuffer_soul（会话环之灵魂）
+#include "util/kshell_commands.h"       // line_t / token_t / command_risk_level_t
+#include "util/Ktemplats.h"             // RBTree（命令表）
+
+// 前向声明（避免把环/切片实现拖进本头）
+class exec_log_slice;       // 业务日志切片（handler 的 out 参数；见 util/exec_log_slice.h）
+class DmesgRingBuffer_v2;   // 会话持久环（见 kcirclebufflogMgr.h）
+
+// ── 配置常量 ──
+namespace kshell_v2_cfg
+{
+constexpr size_t LINE_MAX    = 4096;        // 单行上限（对齐 line_t.raw_buffer）
+constexpr size_t RING_BYTES  = 64 * 1024;   // 会话持久环容量
+}  // namespace kshell_v2_cfg
+
+// （记录只读视图已更名 exec_log_record 并下放到 util/exec_log_slice.h ——
+//   与"一次运行整片输出"的遍历接口同处一室，本头不再自带。）
+
+// ════════════════════════════════════════════════════════════════
+// 前端（main_loop 的唯一入参 arg0 指向它）—— 输入/输出手法的解耦点
+//
+// 输入与输出是【两个独立端口】，各自带自己的上下文（不共用单个 ctx）：
+//   · 二者天然是不同子系统、不同状态：
+//       输入 ctx = 行编辑器状态（键鼠 + 屏幕刷新：历史/补全/光标/回显游标…）
+//       输出 ctx = 屏幕/日志视图状态（滚动区、last_seq、是否跟随…）
+//   · 若某前端恰好是一整个对象（如一条网卡连接收发同一 kshell 流），
+//     把两 ctx 传同一个指针即可 —— 分离式可退化为共用式，反之不成立。
+//   · 行编辑器要「回显/重绘」所隐含的「输入侧依赖屏幕」= 【前端内部接线】，
+//     核心不关心：核心只认「取一行」与「投一条记录」两个动作。
+//
+// 生命周期：本结构体必须【活得比 kshell 线程久】——通常为静态/全局对象。
+// 三种已知前端共享同一张接口：
+//   · 键鼠+屏幕   ：in=行编辑器(键鼠/text_input)；out=屏幕渲染
+//   · 以太网(SpDB)：in=网卡 kshell 流取帧；out=回帧（可同一 ctx）
+//   · 魔法断点/CI ：in=读投递进 guest 的整行；out=结构化回读（可同一 ctx）
+// ════════════════════════════════════════════════════════════════
+struct kshell_v2_frontend
+{
+    // ── 输入端口 ──
+    void* in_ctx;
+    // 取一行：阻塞（屏幕）或让出（网卡/CI）皆可。写入 buf。
+    // 返回：>0 = 行长；0 = 空行/暂无输入（循环继续）；<0 = 请求终止会话。
+    // 契约：行编辑 / 历史 / Tab 补全 / 危险确认的【问答】都归前端；核心不碰键盘。
+    int (*get_line)(void* in_ctx, char* buf, size_t cap);
+
+    // ── 输出端口 ──
+    void* out_ctx;
+    // 投递【一次命令运行的完整输出】：核心【已先落持久环】，再把整片切片交给前端。
+    // 前端用 exec_log_slice::record_count()/for_each() 只读遍历 ——
+    // 一次运行 = 一个原子输出单元（不是逐行回调）。
+    void (*emit_one_run)(void* out_ctx, const exec_log_slice* run);
+
+    // 前端标识（仅计数/日志用；可置 nullptr）
+    const char* name;
+};
+
+// ════════════════════════════════════════════════════════════════
+// 对外计数器（只读快照）
+// ════════════════════════════════════════════════════════════════
+struct kshell_v2_stats
+{
+    uint64_t lines_in;           // 收到的输入行数（非空）
+    uint64_t commands_run;       // 实际执行（调用 handler）的命令数
+    uint64_t commands_failed;    // handler 返回失败（result != 0）
+    uint64_t unknown_commands;   // 未注册命令
+    uint64_t parse_errors;       // 解析失败
+    uint64_t denied;             // 危险命令被用户取消
+    uint64_t slices_committed;   // 提交进持久环的切片数（= 命令轮数）
+    uint64_t records_persisted;  // 落进持久环的记录条数
+    uint64_t runs_emitted;       // 交给前端的"命令运行"数（每次 emit_one_run +1）
+};
+
+// ════════════════════════════════════════════════════════════════
+// v2 命令项 —— handler 带业务日志切片（唯一与旧版命令条目的实质差异）
+// ════════════════════════════════════════════════════════════════
+typedef KURD_t (*kshell_v2_handler_t)(const line_t* line, exec_log_slice& out);
+
+struct kshell_v2_cmd_t
+{
+    const char*          name;
+    const char*          description;
+    kshell_v2_handler_t  handler;
+    command_risk_level_t risk;
+    bool                 need_confirm;
+};
+
+// ── 命令注册：以【运行时红黑树】为唯一事实，两条来源腿 ──
+//   ① 表批量灌入：模块自带静态命令表，init 期调 command_register_table() 逐条入树
+//      （即老 kshell「表注册进红黑树」的做法）；
+//   ② 动态增删：模块时代由 command_register() / command_unregister() 单条增删。
+//   两条腿都落在同一棵 s_cmd_tree 上；红黑树的选型正是为了②的动态性。
+//   并发注意：树是「kshell 单线程」前提——动态增删必须与运行循环串行（模块加载点
+//   自保证），否则与 execute() 查表并发；加锁留待模块时代按需引入。
+struct kshell_v2_cmd_table          // ① 的载体：一张静态命令表
+{
+    const kshell_v2_cmd_t* entries;
+    size_t                 count;
+};
+
+// 命令表红黑树比较器（按 name 字典序）——RBTree 的 NTTP。
+int kshell_v2_command_compare(const kshell_v2_cmd_t& a, const kshell_v2_cmd_t& b);
+
+// ════════════════════════════════════════════════════════════════
+// kshell_v2 —— 纯静态类
+// ════════════════════════════════════════════════════════════════
+class kshell_v2
+{
+public:
+    // ── 对外接口 ①：会话主循环（ymir 经 creat_kthread 派生）──
+    //   pkg.func_raw = (uint64_t)kshell_v2::main_loop;  pkg.args[0] = (uint64_t)&frontend;
+    //   返回：会话结束时回 nullptr。
+    static void* main_loop(void* arg);
+
+    // ── 对外接口 ②：计数器快照（只读）──
+    static kshell_v2_stats stats();
+
+    // ── 对外接口 ③：命令注册 / 注销（一切以运行时红黑树为准，两条来源腿）──
+    //   ① 表批量：init 期把模块静态命令表灌进树（老 kshell 做法）
+    static KURD_t command_register_table(const kshell_v2_cmd_t* entries, size_t count);
+    //   ② 动态：模块时代单条增删（名字唯一；重复注册 / 未找到分别返失败）
+    static KURD_t command_register(const kshell_v2_cmd_t* cmd);
+    static KURD_t command_unregister(const char* name);
+
+private:
+    // ── 会话生命周期 ──
+    static bool  ensure_ready();             // 懒初始化（幂等）：建命令树 / 绑会话环 / 归零计数
+    static void  register_builtin_commands();// 内建命令表灌树（"表"那条腿的启动期部分）
+
+    // ── 一轮：输入 → 执行 → 输出 ──
+    static int   read_line();             // 经 front.get_line 读入 s_line.raw_buffer，返回行长(<0=终止)
+    static KURD_t parse_line(line_t* line);          // 复用旧词法（bin/hex/dec 自动识别）
+    static KURD_t execute(const line_t* line);       // 查表 → 风控 → 确认 → handler(line, slice)
+    static bool  confirm_dangerous(const kshell_v2_cmd_t* cmd);  // 经前端输入端口做 yes/no 问答
+    static void  commit_and_emit();       // 输出两段：切片→持久环，再→前端回调
+    static void  commit_slice_to_ring();  // 切片记录逐条【灌入 s_ring】（环自盖 ts/seq；分片落盘留后话）
+    static void  emit_slice_to_front();   // 整片切片回调 front.emit_one_run(const exec_log_slice*)
+
+    // ── 内建命令 ──
+    static KURD_t cmd_help(const line_t* line, exec_log_slice& out);
+    static bool   token_is(const token_t& t, const char* s);
+
+    // ── 私有状态（纯静态类的全部状态）──
+    static bool                                     s_ready;
+    static const kshell_v2_frontend*                s_front;      // 当前前端（arg0）
+    static Ktemplats::RBTree<kshell_v2_cmd_t, kshell_v2_command_compare>* s_cmd_tree;  // 命令表红黑树
+    static DmesgRingBuffer_v2*                      s_ring;       // 会话持久环（允许回绕）
+    static DmesgRingBuffer_soul                     s_ring_soul;  // 环之灵魂（自持，不转生）
+    static char                                     s_ring_buf[kshell_v2_cfg::RING_BYTES];
+    static exec_log_slice*                          s_slice;      // 当前命令的日志切片
+    static line_t                                   s_line;       // 复用：原始输入 + 词法结果
+    static kshell_v2_stats                          s_stats;
+
+    // 切片所有者访问（exec_log_slice 的 reset/读取 为 private，仅其 friend 可见）：
+    // kshell_v2 在 exec_log_slice.h 中被声明为 friend。
+};

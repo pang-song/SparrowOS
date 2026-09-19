@@ -1,0 +1,378 @@
+// ════════════════════════════════════════════════════════════════
+// kshell_v2.cpp — kshell_v2 实现【骨架】
+//
+// 落地 util/kshell_v2.h 的三步走死循环（输入 → 执行 → 输出）：
+//   read_line() → execute()（handler 往 s_slice 记业务日志）→ commit_and_emit()
+//
+// 状态：结构已成，命令集【待重挂】。见 register_builtin_commands() 里的 TODO：
+//   老 kshell 各 *_kshell_commands.cpp 的 handler 需从 KURD_t(const line_t*)
+//   改成 KURD_t(const line_t*, exec_log_slice&)，再各自 register。
+//
+// 依赖：exec_log_slice（切片）、DmesgRingBuffer_v2（会话持久环）、
+//       Ktemplats::RBTree（命令表）、OS_utils（内核串/mem 工具）。
+// ════════════════════════════════════════════════════════════════
+#include "util/kshell_v2.h"
+#include "util/exec_log_slice.h"
+#include "util/OS_utils.h"
+#include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
+
+// ════════════════════════════════════════════════════════════════
+// KURD 小工具 + 本地事件 / reason 码
+// ════════════════════════════════════════════════════════════════
+namespace
+{
+constexpr uint8_t  KSHELL_V2_LOC   = 0x01;   // in_module_location
+constexpr uint8_t  EVT_REGISTER    = 0x01;
+constexpr uint8_t  EVT_UNREGISTER  = 0x02;
+constexpr uint8_t  EVT_EXECUTE     = 0x03;
+constexpr uint8_t  EVT_PARSE       = 0x05;
+constexpr uint8_t  EVT_HELP        = 0x06;
+constexpr uint8_t  EVT_LOOP        = 0x07;
+
+constexpr uint16_t R_NOT_READY     = 0x0001;
+constexpr uint16_t R_INVALID_PARAM = 0x0002;
+constexpr uint16_t R_NOT_FOUND     = 0x0003;
+constexpr uint16_t R_DUPLICATE     = 0x0004;
+
+inline KURD_t kurd_ok(uint8_t evt = 0)
+{
+    return KURD_t(result_code::SUCCESS, 0, module_code::INFRA,
+                  KSHELL_V2_LOC, evt, level_code::INFO, err_domain::CORE_MODULE);
+}
+inline KURD_t kurd_fail(uint16_t reason, uint8_t evt = 0)
+{
+    return KURD_t(result_code::FAIL, reason, module_code::INFRA,
+                  KSHELL_V2_LOC, evt, level_code::ERROR, err_domain::CORE_MODULE);
+}
+}  // namespace
+
+// ════════════════════════════════════════════════════════════════
+// 静态成员定义（纯静态类的全部状态）
+// ════════════════════════════════════════════════════════════════
+bool            kshell_v2::s_ready     = false;
+const kshell_v2_frontend* kshell_v2::s_front = nullptr;
+Ktemplats::RBTree<kshell_v2_cmd_t, kshell_v2_command_compare>* kshell_v2::s_cmd_tree = nullptr;
+DmesgRingBuffer_v2* kshell_v2::s_ring  = nullptr;
+DmesgRingBuffer_soul kshell_v2::s_ring_soul = { nullptr, 0, 0, 0 };
+char            kshell_v2::s_ring_buf[kshell_v2_cfg::RING_BYTES] = {};
+exec_log_slice* kshell_v2::s_slice     = nullptr;
+line_t          kshell_v2::s_line      = {};
+kshell_v2_stats kshell_v2::s_stats     = {};
+
+// ════════════════════════════════════════════════════════════════
+// 比较器（RBTree 的 NTTP）
+// ════════════════════════════════════════════════════════════════
+int kshell_v2_command_compare(const kshell_v2_cmd_t& a, const kshell_v2_cmd_t& b)
+{
+    return strcmp_in_kernel(a.name, b.name);
+}
+
+// ════════════════════════════════════════════════════════════════
+// 对外接口 ③：命令注册 / 注销（运行时红黑树 = 唯一事实）
+//   懒建树：模块可在 kshell 线程起来之前就注册（boot 期）——故在成员函数内联懒建。
+// ════════════════════════════════════════════════════════════════
+
+KURD_t kshell_v2::command_register(const kshell_v2_cmd_t* cmd)
+{
+    if (!cmd || !cmd->name || !cmd->handler)
+        return kurd_fail(R_INVALID_PARAM, EVT_REGISTER);
+    if (!s_cmd_tree)
+        s_cmd_tree = new Ktemplats::RBTree<kshell_v2_cmd_t, kshell_v2_command_compare>();
+    if (!s_cmd_tree->insert(*cmd))
+        return kurd_fail(R_DUPLICATE, EVT_REGISTER);   // 名字已存在
+    return kurd_ok(EVT_REGISTER);
+}
+
+KURD_t kshell_v2::command_register_table(const kshell_v2_cmd_t* entries, size_t count)
+{
+    if (!entries)
+        return kurd_fail(R_INVALID_PARAM, EVT_REGISTER);
+    for (size_t i = 0; i < count; ++i)
+    {
+        KURD_t r = command_register(&entries[i]);
+        // 单单重复不致命：记录但不中断整表（对齐老 kshell regist_table 语义）。
+        // TODO: 失败明细当前无处可投（bsp_kout 已废）；待接 printk 或入 s_ring。
+        (void)r;
+    }
+    return kurd_ok(EVT_REGISTER);
+}
+
+KURD_t kshell_v2::command_unregister(const char* name)
+{
+    if (!name)
+        return kurd_fail(R_INVALID_PARAM, EVT_UNREGISTER);
+    if (!s_cmd_tree)
+        return kurd_fail(R_NOT_READY, EVT_UNREGISTER);
+    kshell_v2_cmd_t key{};
+    key.name = name;
+    if (!s_cmd_tree->erase(key))
+        return kurd_fail(R_NOT_FOUND, EVT_UNREGISTER);
+    return kurd_ok(EVT_UNREGISTER);
+}
+
+// ════════════════════════════════════════════════════════════════
+// 对外接口 ①：会话主循环
+// ════════════════════════════════════════════════════════════════
+void* kshell_v2::main_loop(void* arg)
+{
+    if (!ensure_ready())
+        return nullptr;
+
+    s_front = static_cast<const kshell_v2_frontend*>(arg);
+    if (!s_front || !s_front->get_line || !s_front->emit_one_run)
+        return nullptr;
+
+    while (true)
+    {
+        // ── ① 输入 ──
+        int n = read_line();
+        if (n < 0) break;            // 前端请求终止
+        if (n == 0) continue;        // 空行 / 暂无输入
+
+        // ── 解析 ──
+        if (error_kurd(parse_line(&s_line))) { ++s_stats.parse_errors; continue; }
+        if (s_line.token_count == 0) continue;
+        ++s_stats.lines_in;
+
+        if (token_is(s_line.tokens[0], "exit")) break;   // 内建退出
+
+        // ── ② 执行（handler 往 s_slice 记业务日志）──
+        //   每条命令运行前：切片 seq 基准 ← 会话环当前条目计数。
+        s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+        execute(&s_line);
+
+        // ── ③ 输出：先落持久环，再整片回调前端 ──
+        commit_and_emit();
+    }
+    return nullptr;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 会话生命周期
+// ════════════════════════════════════════════════════════════════
+bool kshell_v2::ensure_ready()
+{
+    if (s_ready) return true;
+
+    if (!s_cmd_tree)
+        s_cmd_tree = new Ktemplats::RBTree<kshell_v2_cmd_t, kshell_v2_command_compare>();
+    if (!s_slice) s_slice = new exec_log_slice();
+
+    if (!s_ring)
+    {
+        s_ring_soul.buff                  = s_ring_buf;
+        s_ring_soul.buffSize              = sizeof(s_ring_buf);
+        s_ring_soul.accumulate_mileage    = 0;
+        s_ring_soul.accumulate_record_count = 0;
+        s_ring = new DmesgRingBuffer_v2();
+        s_ring->Reincarnate(&s_ring_soul);      // 自持灵魂，不转生
+    }
+
+    s_stats = kshell_v2_stats{};
+    register_builtin_commands();
+    s_ready = true;
+    return true;
+}
+
+void kshell_v2::register_builtin_commands()
+{
+    // 内建命令：help（exit 由主循环直接识别，不入树）
+    static const kshell_v2_cmd_t help_cmd = {
+        "help", "List registered commands", &kshell_v2::cmd_help,
+        command_risk_level_t::SAFE, false
+    };
+    command_register(&help_cmd);
+
+    // ── 「表」那条腿的启动期 —— 各模块命令表重挂 ──
+    //   各 *_kshell_commands.cpp 的 handler 已改为 (const line_t*, exec_log_slice&)，
+    //   并在本模块内自带 kshell_v2_cmd_t 静态表 + register_*_kshell_v2_commands()
+    //   登记函数；此处 extern 声明后逐一灌树（表批量腿）。
+    //   已重挂：mem（内存操作）/ interrupt（中断递送框架）/ x86（x86 架构诊断）。
+    //   余下（i8042 / pcie / nvme / firmware 等）留待后续按同法重挂。
+
+    // 内存操作命令（src/memory/mem_kshell_commands.cpp）
+    extern void register_mem_kshell_v2_commands();
+    // 中断递送框架命令（src/arch/x86_64/Interrupts/interrupt_kshell_commands.cpp）
+    extern void register_intr_kshell_v2_commands();
+    // x86 架构诊断命令（src/arch/x86_64/core_hardwares/x86_arch/x86_kshell_commands.cpp）
+    extern void register_x86_kshell_v2_commands();
+
+    register_mem_kshell_v2_commands();
+    register_intr_kshell_v2_commands();
+    register_x86_kshell_v2_commands();
+}
+
+// ════════════════════════════════════════════════════════════════
+// 一轮：输入 → 执行 → 输出
+// ════════════════════════════════════════════════════════════════
+int kshell_v2::read_line()
+{
+    if (!s_front || !s_front->get_line) return -1;
+    return s_front->get_line(s_front->in_ctx, s_line.raw_buffer, kshell_v2_cfg::LINE_MAX);
+}
+
+// ════════════════════════════════════════════════════════════════
+// 词法：复用老 kshell 的数值识别（bin/hex/dec 自动判定）
+// ════════════════════════════════════════════════════════════════
+namespace
+{
+inline bool is_digit(char c)     { return c >= '0' && c <= '9'; }
+inline bool is_hex_digit(char c) { return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+void classify_and_parse_token(token_t& token)
+{
+    if (token.len == 0 || !token.str) { token.type = TOKEN_TYPE_NONE; token.num_value = 0; return; }
+    const char* str = token.str;
+
+    // 0b/0B 二进制
+    if (token.len >= 3 && str[0] == '0' && (str[1] == 'b' || str[1] == 'B'))
+    {
+        uint64_t v = 0; bool ok = true;
+        for (size_t i = 2; i < token.len; ++i) { if (str[i] != '0' && str[i] != '1') { ok = false; break; } v = (v << 1) | (uint64_t)(str[i] - '0'); }
+        if (ok) { token.type = TOKEN_TYPE_NUM_BIN; token.num_value = (int64_t)v; return; }
+        token.type = TOKEN_TYPE_STRING; token.num_value = 0; return;
+    }
+    // 0x/0X 十六进制
+    if (token.len >= 3 && str[0] == '0' && (str[1] == 'x' || str[1] == 'X'))
+    {
+        uint64_t v = 0; bool ok = true;
+        for (size_t i = 2; i < token.len; ++i)
+        {
+            char c = str[i];
+            if (!is_hex_digit(c)) { ok = false; break; }
+            v <<= 4;
+            if (c >= '0' && c <= '9')      v |= (uint64_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (uint64_t)(c - 'a' + 10);
+            else                           v |= (uint64_t)(c - 'A' + 10);
+        }
+        if (ok) { token.type = TOKEN_TYPE_NUM_HEX; token.num_value = (int64_t)v; return; }
+        token.type = TOKEN_TYPE_STRING; token.num_value = 0; return;
+    }
+    // 十进制（可选前导负号）
+    size_t start = 0; bool neg = false;
+    if (str[0] == '-' && token.len > 1) { neg = true; start = 1; }
+    uint64_t v = 0; bool ok = true, has = false;
+    for (size_t i = start; i < token.len; ++i) { if (!is_digit(str[i])) { ok = false; break; } v = v * 10 + (uint64_t)(str[i] - '0'); has = true; }
+    if (ok && has) { token.type = TOKEN_TYPE_NUM_DEC; token.num_value = neg ? -(int64_t)v : (int64_t)v; return; }
+
+    token.type = TOKEN_TYPE_STRING; token.num_value = 0;
+}
+}  // namespace
+
+KURD_t kshell_v2::parse_line(line_t* line)
+{
+    if (!line) return kurd_fail(R_INVALID_PARAM, EVT_PARSE);
+
+    // raw_buffer 已由 read_line 填入；此处【原地】分词（分隔符替换为 '\0'）。
+    line->raw_length = (size_t)strlen_in_kernel(line->raw_buffer);
+
+    char* p = line->raw_buffer;
+    line->token_count = 0;
+    while (*p && line->token_count < 256)
+    {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+
+        token_t& tk = line->tokens[line->token_count];
+        tk.str = p;
+        while (*p && *p != ' ' && *p != '\t') ++p;
+        tk.len = (size_t)(p - tk.str);
+        if (*p) { *p = '\0'; ++p; }
+        classify_and_parse_token(tk);
+        ++line->token_count;
+    }
+    return kurd_ok(EVT_PARSE);
+}
+
+KURD_t kshell_v2::execute(const line_t* line)
+{
+    if (!line || line->token_count == 0) return kurd_fail(R_INVALID_PARAM, EVT_EXECUTE);
+
+    kshell_v2_cmd_t key{}; key.name = line->tokens[0].str;
+    kshell_v2_cmd_t* cmd = s_cmd_tree ? s_cmd_tree->find(key) : nullptr;
+    if (!cmd) { ++s_stats.unknown_commands; return kurd_fail(R_NOT_FOUND, EVT_EXECUTE); }
+
+    if (cmd->risk == command_risk_level_t::DANGEROUS && cmd->need_confirm)
+    {
+        // 交互确认：先把"提问"作为一小段 run 发出去，再取回答，最后重置切片跑正式命令。
+        //   注：这是「整片原子输出」与「执行中交互」的衔接点 —— 目前用一次小 run flush
+        //   实现；若将来前端要求更强的实时性，可换成专用即时通道。
+        s_slice->print(klog::level::WARNING,
+                       "[kshell_v2] DANGEROUS: %s — type 'yes' to confirm", cmd->name);
+        commit_and_emit();
+        s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+
+        if (!confirm_dangerous(cmd)) { ++s_stats.denied; return kurd_ok(EVT_EXECUTE); }
+    }
+
+    ++s_stats.commands_run;
+    KURD_t r = cmd->handler(line, *s_slice);
+    if (error_kurd(r)) ++s_stats.commands_failed;
+    return r;
+}
+
+bool kshell_v2::confirm_dangerous(const kshell_v2_cmd_t* cmd)
+{
+    (void)cmd;   // 提问文案已在 execute 里经 s_slice 发出
+    char buf[64];
+    int n = s_front->get_line(s_front->in_ctx, buf, sizeof(buf));
+    if (n <= 0) return false;
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    buf[n] = '\0';
+    return strcmp_in_kernel(buf, "yes") == 0;
+}
+
+// ── 输出两段 ──
+void kshell_v2::commit_and_emit()
+{
+    commit_slice_to_ring();
+    emit_slice_to_front();
+}
+
+void kshell_v2::commit_slice_to_ring()
+{
+    if (!s_ring || !s_slice) return;
+    // 逐条灌入：环自盖 ts/seq（record_add 生成），切片是只读遍历。
+    struct sink_ctx { DmesgRingBuffer_v2* ring; };
+    sink_ctx ctx{ s_ring };
+    s_slice->for_each([](const exec_log_record* rec, void* ud) {
+        sink_ctx* c = static_cast<sink_ctx*>(ud);
+        c->ring->record_add(rec->len, rec->level);
+        c->ring->putsk(const_cast<char*>(rec->body), rec->len);
+    }, &ctx);
+    ++s_stats.slices_committed;
+    s_stats.records_persisted += (uint64_t)s_slice->record_count();
+}
+
+void kshell_v2::emit_slice_to_front()
+{
+    if (!s_front || !s_front->emit_one_run) return;
+    s_front->emit_one_run(s_front->out_ctx, s_slice);
+    ++s_stats.runs_emitted;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 内建命令
+// ════════════════════════════════════════════════════════════════
+bool kshell_v2::token_is(const token_t& t, const char* s)
+{
+    if (!t.str || !s) return false;
+    int n = strlen_in_kernel(s);
+    return t.len == (size_t)n && strcmp_in_kernel(t.str, s, (uint32_t)n) == 0;
+}
+
+KURD_t kshell_v2::cmd_help(const line_t* line, exec_log_slice& out)
+{
+    (void)line;
+    out.print(klog::level::INFO, "Available commands:");
+    if (s_cmd_tree && !s_cmd_tree->empty())
+    {
+        for (auto it = s_cmd_tree->begin(); it != s_cmd_tree->end(); ++it)
+            out.print(klog::level::INFO, "  %-16s %s", it->name, it->description);
+    }
+    else
+    {
+        out.print(klog::level::INFO, "  (no commands registered)");
+    }
+    return kurd_ok(EVT_HELP);
+}
