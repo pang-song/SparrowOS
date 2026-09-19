@@ -71,4 +71,5 @@ exec "$QEMU_BIN" -no-reboot \
     -netdev user,id=net0 -device virtio-net-pci,bus=pcie.0,netdev=net0 -m 8192 \
     -cpu "$CPU_ARGS" $KVM_ARGS \
     -serial "file:$WORK/serial.log" -monitor "unix:$WORK/qmp.sock,server,nowait" \
+    -display none \
     -s -S

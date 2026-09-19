@@ -28,6 +28,8 @@ import gdb
 import struct
 import os
 import sys
+import socket
+import time
 
 LINE_MAX = 512
 _MB_SYM = "g_kshell_v2_ci_mailbox"
@@ -71,6 +73,22 @@ class Driver:
     def wr_bytes(self, name, data):
         self.inf.write_memory(self.base + self.off[name], data)
 
+    def _monitor_send(self, line):
+        """向 QEMU monitor(unix socket, HMP) 发一条命令（如 sendkey a）。
+        仅发不等回复（sendall 小数据即刻返回）；monitor 侧异步执行。
+        路径：环境变量 KSHELL_CI_MONITOR（缺省 $KSHELL_CI_WORK/qmp.sock）。"""
+        path = os.environ.get("KSHELL_CI_MONITOR")
+        if not path:
+            work = os.environ.get("KSHELL_CI_WORK", "/tmp/kshell-ci")
+            path = os.path.join(work, "qmp.sock")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2.0)
+        try:
+            s.connect(path)
+            s.sendall((line + "\n").encode("utf-8"))
+        finally:
+            s.close()
+
     def _put_line(self, s):
         self.wr_bytes("in_line", s.encode("utf-8")[: LINE_MAX - 1] + b"\x00")
         self.wr_u32("in_ready", 1)
@@ -94,14 +112,26 @@ class Driver:
         if req == REQ_CONFIRM:
             self._put_line(self.confirm_ans)          # 危险命令：只答 yes/no
             sys.stdout.write(">>> <confirm> %s\n" % self.confirm_ans)
-        elif self.idx < len(self.commands):
-            cmd = self.commands[self.idx]
-            self.idx += 1
-            self._put_line(cmd)                        # 普通取行：投下一条命令
-            sys.stdout.write(">>> %s\n" % cmd)
         else:
-            self.wr_u32("in_abort", 1)                 # 队列空 → 请求终止
-            sys.stdout.write(">>> <abort>\n")
+            # 先消费所有宿主侧效果行（@sendkey ... 等），再投下一条真命令
+            while self.idx < len(self.commands) and self.commands[self.idx].startswith("@"):
+                mon = self.commands[self.idx][1:].strip()
+                self.idx += 1
+                try:
+                    self._monitor_send(mon)
+                    sys.stdout.write(">>> [monitor] %s\n" % mon)
+                except Exception as e:  # noqa: BLE001
+                    sys.stdout.write(">>> [monitor] FAILED %s: %s\n" % (mon, e))
+                sys.stdout.flush()
+                time.sleep(0.2)
+            if self.idx < len(self.commands):
+                cmd = self.commands[self.idx]
+                self.idx += 1
+                self._put_line(cmd)                    # 普通取行：投下一条命令
+                sys.stdout.write(">>> %s\n" % cmd)
+            else:
+                self.wr_u32("in_abort", 1)             # 队列空 → 请求终止
+                sys.stdout.write(">>> <abort>\n")
         sys.stdout.flush()
 
 
