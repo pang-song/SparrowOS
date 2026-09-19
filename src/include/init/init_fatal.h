@@ -1,12 +1,14 @@
 #pragma once
 // ════════════════════════════════════════════════════════════════
-// init_fatal — init.elf 侧的"收尸者"概念
+// init_fatal — boot 阶段的"收尸者"概念（init.elf + kernel 启动期共用）
 //
 // panic 语义只属于拥有持久运行时的 kernel 阶段（写遗言、冻结其它 CPU、
-// 转储上下文、广播后端……）。init 是 boot 阶段，没有运行时可言：
-// 出错只有一种结局——调用方已完成必要打印，这里负责"收尸"。
+// 转储上下文、广播后端……）。boot 阶段（init.elf 全程，以及 kernel.elf 跳入
+// create_first_kthread 之前）没有运行时可言：出错只有一种结局——调用方已完成
+// 必要打印，这里负责"收尸"。
 //
-// 这是刻意区别于 kernel Panic 的独立概念，init.elf 不得再引入 panic.h。
+// 这是刻意区别于 kernel Panic 的独立概念，boot 阶段不得引入 panic.h。
+// （注：kernel 启动期调用方在调 halt() 前可先用 init_printk 说明失败原因。）
 //
 // 定位工具语义（迭代开发期）：
 //   出错点用 SRC_LOC() 编码 (路径 hash, 行号) 成一个 u64 魔法值，
