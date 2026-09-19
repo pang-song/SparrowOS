@@ -1,0 +1,74 @@
+#!/bin/bash
+# ════════════════════════════════════════════════════════════════
+# run-ci.sh —— 把 kshell_v2「魔法断点 CI 路径」跑起来（与人类路径完全隔离）
+#
+# 与 VMtest.sh 的区别（为什么另起一个）：
+#   · 人类路径吃 kernel/initramfs.img + VMresources/efi_partion.img（VMtest 原地改它）；
+#   · CI 路径【全部改副本】：initramfs 副本后补 kshell.frontend=3、ESP 副本塞副本；
+#     人类工件一个字节都不动。
+#   · 起 patched QEMU + gdb 桩（-s -S），串口/日志落 $WORK，交由宿主驱动接管。
+#
+# 用法: run-ci.sh [Debug|Release]      （默认 Debug=TCG）
+#   QEMU_BIN=/path/to/patched/qemu-system-x86_64   # 必须带 ioport80 补丁
+#   KSHELL_CI_WORK=/tmp/kshell-ci                  # 工作目录
+# ════════════════════════════════════════════════════════════════
+set -euo pipefail
+
+BASE_DIR="/home/PS/PS_git/OS_pj_uefi"
+K="${BASE_DIR}/kernel"
+VM_RESOURCES="${BASE_DIR}/VMresources"
+WORK="${KSHELL_CI_WORK:-/tmp/kshell-ci}"
+
+OVMF_PATH="${VM_RESOURCES}/OVMF.fd"
+ROOT_PARTION="${VM_RESOURCES}/arch-root.qcow2"       # 只读命令测试，直接复用（human）
+HUMAN_ESP="${VM_RESOURCES}/efi_partion.img"          # human ESP：只读它，改副本
+
+MT="${BASE_DIR}/host_tools/mtools/usr/bin"
+ESP_OFF=$((2048 * 512))
+QEMU_BIN="${QEMU_BIN:-${BASE_DIR}/qemu/build/qemu-system-x86_64}"    # 默认 patched 构建
+
+MODE="${1:-Debug}"
+[ "$MODE" = "Debug" ] || [ "$MODE" = "Release" ] || { echo "用法: $0 <Debug|Release>" >&2; exit 1; }
+
+for f in "$OVMF_PATH" "$ROOT_PARTION" "$HUMAN_ESP" "$K/initramfs.img"; do
+    [ -f "$f" ] || { echo "缺文件: $f" >&2; exit 1; }
+done
+[ -x "$QEMU_BIN" ] || { echo "找不到 QEMU: $QEMU_BIN（用 QEMU_BIN=... 指定 patched 构建）" >&2; exit 1; }
+
+mkdir -p "$WORK"
+
+# ── 1) initramfs 副本 + 后补 boot_cfg（kshell.frontend=3）──
+echo "[ci] 后补 initramfs 副本 ..."
+python3 "$K/Tools/kshell-ci/initramfs_patch_bootcfg.py" \
+    "$K/initramfs.img" "$WORK/initramfs.ci.img" --set kshell.frontend=3
+
+# ── 2) ESP 副本 + 塞入补丁副本（human ESP 只读）──
+echo "[ci] 复制 ESP 并塞入补丁 initramfs ..."
+cp "$HUMAN_ESP" "$WORK/efi_ci.img"
+IMG_Q="$WORK/efi_ci.img@@$ESP_OFF"
+"$MT/mcopy" -i "$IMG_Q" -o "$WORK/initramfs.ci.img" ::/initramfs.img < /dev/null
+
+# ── 3) CPU 参数 ──
+RELEASE_CPU="${RELEASE_CPU:-host,+invtsc,tsc-freq=2995200000,+x2apic}"
+DEBUG_CPU="${DEBUG_CPU:-max,+x2apic}"
+KVM_ARGS=""
+CPU_ARGS="$DEBUG_CPU"; LOG_ARGS=""
+if [ "$MODE" = "Release" ]; then
+    CPU_ARGS="$RELEASE_CPU"
+    [ -r /dev/kvm ] && [ -w /dev/kvm ] && KVM_ARGS="-enable-kvm"
+fi
+
+# ── 4) 起 QEMU（patched + gdb 桩 -s -S，串口/日志落文件）──
+echo "[ci] 起 patched QEMU（-s -S，gdb :1234）: $QEMU_BIN"
+exec "$QEMU_BIN" -no-reboot \
+    -bios "$OVMF_PATH" -smp 6 \
+    -drive file="$WORK/efi_ci.img",format=raw,if=none,id=efi_disk \
+    -device nvme,serial=beefdead,drive=efi_disk \
+    -machine q35,kernel-irqchip=split \
+    -device intel-iommu,intremap=on,caching-mode=on,aw-bits=39,eim=on,device-iotlb=on \
+    -drive file="$ROOT_PARTION",format=qcow2,if=none,id=nvme_disk \
+    -device nvme,serial=deadbeef,drive=nvme_disk \
+    -netdev user,id=net0 -device virtio-net-pci,bus=pcie.0,netdev=net0 -m 8192 \
+    -cpu "$CPU_ARGS" $KVM_ARGS \
+    -serial "file:$WORK/serial.log" -monitor "unix:$WORK/qmp.sock,server,nowait" \
+    -s -S
