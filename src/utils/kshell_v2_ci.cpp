@@ -23,7 +23,11 @@ extern "C" const void* kshell_v2_ci_mailbox_addr(void)
     return &g_kshell_v2_ci_mailbox;
 }
 
-// （魔法断点已不是符号锚点：见 ci_get_line 里的 outb(KSHELL_CI_MAGIC_BYTE, KSHELL_CI_MAGIC_PORT)）
+// 魔法断点：outb(0xDB,0x80) → 打过补丁的 QEMU vm_stop；host 在此读输出 / 写请求。
+static inline void ci_halt()
+{
+    outb(KSHELL_CI_MAGIC_BYTE, KSHELL_CI_MAGIC_PORT);
+}
 
 // ════════════════════════════════════════════════════════════════
 // 输入端口：取一行（含魔法断点同步）
@@ -33,8 +37,8 @@ static int ci_get_line(void* ctx, char* buf, size_t cap)
     (void)ctx;
     kshell_v2_ci_mailbox* mb = &g_kshell_v2_ci_mailbox;
 
-    // ── 魔法断点：outb(0xDB,0x80) → 打过补丁的 QEMU vm_stop；host 在此读输出/写输入 ──
-    outb(KSHELL_CI_MAGIC_BYTE, KSHELL_CI_MAGIC_PORT);
+    mb->req_kind = KSHELL_CI_REQ_INPUT;   // 告诉 host：这次要的是普通命令行
+    ci_halt();                            // ← 断点：host 读输出 / 写命令
 
     if (mb->in_abort) { mb->in_abort = 0; return -1; }   // 请求终止会话
     if (!mb->in_ready) return 0;                          // host 未给输入（应避免空转停点）
@@ -44,6 +48,28 @@ static int ci_get_line(void* ctx, char* buf, size_t cap)
     buf[n] = '\0';
     mb->in_ready = 0;
     return (int)n;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 危险命令确认：req_kind=CONFIRM 让 host 明确知道"这是 yes/no 问询"，而不是下一条命令。
+//   host 把 "yes"/"no" 写进 in_line；此处判首词是否为 yes。
+// ════════════════════════════════════════════════════════════════
+static bool ci_confirm(void* ctx, const char* cmd_name)
+{
+    (void)ctx;
+    (void)cmd_name;   // 提问文案已由核心 emit 入档
+    kshell_v2_ci_mailbox* mb = &g_kshell_v2_ci_mailbox;
+
+    mb->req_kind = KSHELL_CI_REQ_CONFIRM;
+    ci_halt();
+
+    if (mb->in_abort) { mb->in_abort = 0; return false; }
+    if (!mb->in_ready) return false;   // 无回答 → 视为拒绝
+
+    const char* s = mb->in_line;
+    mb->in_ready = 0;
+    return (s[0] == 'y' || s[0] == 'Y') && (s[1] == 'e' || s[1] == 'E')
+        && (s[2] == 's' || s[2] == 'S');
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -101,6 +127,7 @@ const kshell_v2_frontend* kshell_v2_ci_frontend(void)
     static const kshell_v2_frontend fe = {
         /* in_ctx       */ nullptr,
         /* get_line     */ &ci_get_line,
+        /* confirm      */ &ci_confirm,
         /* out_ctx      */ nullptr,
         /* emit_one_run */ &ci_emit_one_run,
         /* name         */ "ci-magicbp-gdb",

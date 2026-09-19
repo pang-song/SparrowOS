@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 # ════════════════════════════════════════════════════════════════
-# kshell_ci_driver.py —— 以「魔法断点 + gdb」驱动 kshell_v2 的宿主侧脚本（骨架）
+# kshell_ci_driver.py —— kshell_v2「魔法断点 + gdb」宿主驱动（STOP 事件驱动）
 #
 # 配对 guest 侧前端 include/util/kshell_v2_ci.h：
-#   · 共享信箱 g_kshell_v2_ci_mailbox（符号，gdb 直接寻址）
-#   · 断点锚点 kshell_v2_ci_magic_point（guest 每次取输入前命中）
+#   · 共享信箱 g_kshell_v2_ci_mailbox（gdb 直接寻址）
+#   · 魔法断点 = guest 写 outb(0xDB, 0x80) → 打过补丁的 QEMU vm_stop(RUN_STATE_DEBUG)
+#   · 故【不再是】在某符号上下断点 —— 而是监听 gdb 的 STOP 事件（vm_stop 会让 gdb 停）
 #
-# 用法（宿主）：
+# 用法（宿主，建议 QEMU 用 -s -S 起，先停再由此脚本放行）：
 #   gdb -q \
 #     -ex "target remote :1234" \
-#     -ex "add-symbol-file <kernel.elf> <KImgvbase>" \
+#     -ex "add-symbol-file <kernel.elf> 0xFFFF800000000000" \
 #     -ex "source Tools/kshell-ci/kshell_ci_driver.py"
-#   命令来源：环境变量 KSHELL_CI_CMDS 指向一个每行一条命令的文件；缺省 ["help"]。
+#   命令来源：环境变量 KSHELL_CI_CMDS 指向"每行一条命令"的文件；缺省 ["help"]。
+#   危险命令确认策略：环境变量 KSHELL_CI_CONFIRM = yes|no（缺省 no，安全优先）。
 #
-# 协议（每次 gdb stop = 一次往返）：
-#   命中 magic_point → 若 out_ready 读走 out_area 并清位 → 写 in_line+in_ready
-#                    （没命令了则写 in_abort）→ 自动继续。
+# 每次 STOP 的动作（读 req_kind 区分两类请求）：
+#   · 先读走上一轮输出（out_ready）
+#   · req_kind==CONFIRM(1) → 回写 "yes"/"no"（按 KSHELL_CI_CONFIRM）—— 危险命令问询
+#   · req_kind==INPUT(0)   → 写下一条队列命令；没命令了则写 in_abort
+#   · 自动继续
 #
-# ⚠️ 骨架，未在真机/QEMU 端到端验证；字段偏移从 gdb 类型表推导（不手抄 layout）。
+# ⚠️ 骨架/未端到端验证。STOP 检测走 gdb 事件（若某 QEMU/accel 下 gdb 收不到 vm_stop，
+#    备选是走 QMP 的 STOP 事件，见 Tools/tcg-trace/qmp-wait-stop.py 的路子）。
 # ════════════════════════════════════════════════════════════════
 import gdb
 import struct
@@ -25,19 +30,16 @@ import os
 import sys
 
 LINE_MAX = 512
-OUT_MAX  = 16384
-
 _MB_SYM = "g_kshell_v2_ci_mailbox"
-_BP_SYM = "kshell_v2_ci_magic_point"
+
+# 与 guest kshell_v2_ci.h 的 KSHELL_CI_REQ_* 一致
+REQ_INPUT = 0
+REQ_CONFIRM = 1
 
 
 def _type_offsets(typename):
     t = gdb.lookup_type(typename)
-    off = {}
-    for f in t.fields():
-        if f.name:
-            off[f.name] = f.bitpos // 8
-    return off
+    return {f.name: f.bitpos // 8 for f in t.fields() if f.name}
 
 
 class Driver:
@@ -47,10 +49,11 @@ class Driver:
         self.base = int(gdb.parse_and_eval("&%s" % _MB_SYM))
         self.off = _type_offsets("kshell_v2_ci_mailbox")
         self.inf = gdb.selected_inferior()
+        # 危险命令确认策略（缺省 no，安全优先）
+        self.confirm_ans = (os.environ.get("KSHELL_CI_CONFIRM", "no").strip().lower() or "no")
 
     def rd_u32(self, name):
-        raw = self.inf.read_memory(self.base + self.off[name], 4).tobytes()
-        return struct.unpack("<I", raw)[0]
+        return struct.unpack("<I", self.inf.read_memory(self.base + self.off[name], 4).tobytes())[0]
 
     def wr_u32(self, name, val):
         self.inf.write_memory(self.base + self.off[name], struct.pack("<I", val))
@@ -61,8 +64,15 @@ class Driver:
     def wr_bytes(self, name, data):
         self.inf.write_memory(self.base + self.off[name], data)
 
+    def _put_line(self, s):
+        self.wr_bytes("in_line", s.encode("utf-8")[: LINE_MAX - 1] + b"\x00")
+        self.wr_u32("in_ready", 1)
+
     def deliver(self):
-        """一次 stop 的动作：读上一轮输出 + 写下一条输入（或 abort）。"""
+        """一次 STOP 的动作：读上一轮输出 + 按 req_kind 回写（命令 / 确认 / abort）。"""
+        req = self.rd_u32("req_kind")
+
+        # 1) 读走上一轮输出（若有）
         if self.rd_u32("out_ready"):
             n = self.rd_u32("out_bytes")
             cnt = self.rd_u32("out_count")
@@ -71,30 +81,21 @@ class Driver:
             sys.stdout.write(data)
             if not data.endswith("\n"):
                 sys.stdout.write("\n")
-            sys.stdout.flush()
             self.wr_u32("out_ready", 0)
 
-        if self.idx < len(self.commands):
+        # 2) 按请求类型回写
+        if req == REQ_CONFIRM:
+            self._put_line(self.confirm_ans)          # 危险命令：只答 yes/no
+            sys.stdout.write(">>> <confirm> %s\n" % self.confirm_ans)
+        elif self.idx < len(self.commands):
             cmd = self.commands[self.idx]
             self.idx += 1
-            line = cmd.encode("utf-8")[: LINE_MAX - 1] + b"\x00"
-            self.wr_bytes("in_line", line)
-            self.wr_u32("in_ready", 1)
+            self._put_line(cmd)                        # 普通取行：投下一条命令
             sys.stdout.write(">>> %s\n" % cmd)
         else:
-            self.wr_u32("in_abort", 1)
+            self.wr_u32("in_abort", 1)                 # 队列空 → 请求终止
             sys.stdout.write(">>> <abort>\n")
         sys.stdout.flush()
-
-
-class CiStop(gdb.Breakpoint):
-    def __init__(self, drv):
-        super().__init__(_BP_SYM, internal=True)
-        self.drv = drv
-
-    def stop(self):
-        self.drv.deliver()
-        return False   # 不停给用户；自动继续
 
 
 def _read_cmds(path):
@@ -104,13 +105,26 @@ def _read_cmds(path):
         return [ln.rstrip("\n") for ln in f if ln.strip()]
 
 
+_DRV = None
+
+
+def _on_stop(event):
+    if _DRV is None:
+        return
+    _DRV.deliver()
+    gdb.post_event(lambda: gdb.execute("continue"))   # 自动继续
+
+
 def kshell_ci_start(commands=None):
+    global _DRV
     if commands is None:
         commands = _read_cmds(os.environ.get("KSHELL_CI_CMDS", ""))
     if not commands:
         commands = ["help"]
-    CiStop(Driver(commands))
-    gdb.write("[kshell-ci] breakpoint armed at %s; continuing.\n" % _BP_SYM)
+    _DRV = Driver(commands)
+    gdb.events.stop.connect(_on_stop)
+    gdb.write("[kshell-ci] armed (STOP-event driven), confirm=%s; continuing.\n"
+              % _DRV.confirm_ans)
     gdb.execute("continue")
 
 

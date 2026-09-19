@@ -39,6 +39,10 @@ constexpr size_t LINE_MAX = 512;         // 单条命令输入上限
 constexpr size_t OUT_MAX  = 16 * 1024;   // 单次 run 的序列化输出上限（超出即截断）
 }  // namespace kshell_v2_ci_cfg
 
+// stop 请求类型（guest → host，信箱 req_kind）：区分「普通取行」与「危险确认问询」
+constexpr uint32_t KSHELL_CI_REQ_INPUT   = 0;   // 取普通命令行
+constexpr uint32_t KSHELL_CI_REQ_CONFIRM = 1;   // 危险命令 yes/no 确认
+
 // ════════════════════════════════════════════════════════════════
 // 共享信箱（host / guest 双向）—— 布局即协议，两端不得各自复现。
 // ════════════════════════════════════════════════════════════════
@@ -50,6 +54,7 @@ struct kshell_v2_ci_mailbox
     char              in_line[kshell_v2_ci_cfg::LINE_MAX];
 
     // ── guest → host ──
+    volatile uint32_t req_kind;    // 本次 stop 请求类型：0=INPUT 1=CONFIRM（见 KSHELL_CI_REQ_*）
     volatile uint32_t out_ready;   // 1 = out_area 有效（一次 run 的输出就绪）
     volatile uint32_t out_count;   // 本次 run 的记录条数
     uint32_t          out_bytes;   // out_area 有效字节数
