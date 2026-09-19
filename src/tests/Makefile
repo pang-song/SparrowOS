@@ -84,6 +84,14 @@ VK2_OBJS = vprintkv2_test.o ../utils/vprintkv2.o
 vprintkv2_test: $(VK2_OBJS)
 	$(CXX) -o $@ $(VK2_OBJS) $(LDFLAGS)
 
+# exec_log_slice_test — kshell_v2 业务日志切片发烟测试（链表 + vprintkv2）
+# ../utils/exec_log_slice.o 走上面的 ../utils/%.o 模式规则（CXXFLAGS）
+exec_log_slice_test.o: exec_log_slice_test.cpp
+	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
+ELS_OBJS = exec_log_slice_test.o ../utils/exec_log_slice.o ../utils/vprintkv2.o
+exec_log_slice_test: $(ELS_OBJS)
+	$(CXX) -o $@ $(ELS_OBJS) $(LDFLAGS)
+
 # ring_v2_test — DmesgRingBuffer_v2 宿主验收（共用资产）
 ring_v2_test.o: ring_v2_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
@@ -132,6 +140,7 @@ clean:
 	rm -f test_kpoolmemmgr/test_main.o
 	rm -f printk_ring_test printk_ring_test.o ../utils/printk.o
 	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../utils/vprintkv2.o
+	rm -f exec_log_slice_test exec_log_slice_test.o ../utils/exec_log_slice.o
 	rm -f ring_v2_test ring_v2_test.o ring_v2_test.out.txt ../utils/kcirclebufflogMgr_v2.o
 	rm -f init_printk_test init_printk_test.o init_printk_test.out.txt init_printk_ring.bin ../init/util/printk.o
 	rm -f ring_bind_test ring_bind_test.o ../init/util/ring_log.o
