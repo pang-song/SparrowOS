@@ -1,5 +1,5 @@
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
-index 4b53b5be4a..212114cf9b 100644
+index 4b53b5be4a..642b75cd9e 100644
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
 @@ -32,6 +32,7 @@
@@ -21,3 +21,63 @@ index 4b53b5be4a..212114cf9b 100644
  }
  
  static uint64_t ioport80_read(void *opaque, hwaddr addr, unsigned size)
+@@ -211,6 +216,24 @@ static uint64_t ioport80_read(void *opaque, hwaddr addr, unsigned size)
+     return 0xffffffffffffffffULL;
+ }
+ 
++/* SparrowOS debug-bridge capability port (0x0F8), read-only 32-bit bitmap.
++ *   bit0 = 0  (valid marker; unassigned I/O reads return all 1s)
++ *   bit1 = magic-breakpoint capability (ioport80 write 0xDB -> vm_stop)
++ * Keep in sync with kernel: src/include/arch/x86_64/abi/debug_cap.h */
++#define SPARROW_CAP_PORT 0x0F8
++#define SPARROW_CAP_WORD (1u << 1)
++
++static uint64_t sparrow_cap_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return SPARROW_CAP_WORD;
++}
++
++static void sparrow_cap_write(void *opaque, hwaddr addr, uint64_t data,
++                              unsigned size)
++{
++    /* read-only capability register: writes ignored */
++}
++
+ /* MS-DOS compatibility mode FPU exception support */
+ static void ioportF0_write(void *opaque, hwaddr addr, uint64_t data,
+                            unsigned size)
+@@ -968,6 +991,16 @@ static const MemoryRegionOps ioport80_io_ops = {
+     },
+ };
+ 
++static const MemoryRegionOps sparrow_cap_io_ops = {
++    .write = sparrow_cap_write,
++    .read = sparrow_cap_read,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
+ static const MemoryRegionOps ioportF0_io_ops = {
+     .write = ioportF0_write,
+     .read = ioportF0_read,
+@@ -1046,11 +1079,17 @@ void pc_basic_device_init(struct PCMachineState *pcms,
+     ISADevice *pit = NULL;
+     MemoryRegion *ioport80_io = g_new(MemoryRegion, 1);
+     MemoryRegion *ioportF0_io = g_new(MemoryRegion, 1);
++    MemoryRegion *sparrow_cap_io = g_new(MemoryRegion, 1);
+     X86MachineState *x86ms = X86_MACHINE(pcms);
+ 
+     memory_region_init_io(ioport80_io, NULL, &ioport80_io_ops, NULL, "ioport80", 1);
+     memory_region_add_subregion(isa_bus->address_space_io, 0x80, ioport80_io);
+ 
++    memory_region_init_io(sparrow_cap_io, NULL, &sparrow_cap_io_ops, NULL,
++                          "sparrow-cap", 4);
++    memory_region_add_subregion(isa_bus->address_space_io, SPARROW_CAP_PORT,
++                                sparrow_cap_io);
++
+     memory_region_init_io(ioportF0_io, NULL, &ioportF0_io_ops, NULL, "ioportF0", 1);
+     memory_region_add_subregion(isa_bus->address_space_io, 0xf0, ioportF0_io);
+ 
