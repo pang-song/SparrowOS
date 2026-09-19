@@ -9,6 +9,12 @@ using namespace kio;
 //  前向声明：各模块命令处理函数
 // ═══════════════════════════════════════════════════════════════════
 
+// 已迁移到 kshell_v2 的子系统（旧 kshell 不再持有其命令/表/注册）：
+//   · 内存操作      → src/memory/mem_kshell_commands.cpp            （register_mem_kshell_v2_commands）
+//   · 中断递送框架  → src/arch/x86_64/Interrupts/interrupt_kshell_commands.cpp（register_intr_kshell_v2_commands）
+//   · x86 架构诊断  → src/arch/x86_64/core_hardwares/x86_arch/x86_kshell_commands.cpp（register_x86_kshell_v2_commands）
+//   这些表由 kshell_v2::register_builtin_commands() 统一灌进新框架的运行时红黑树。
+
 // i8042 键盘诊断命令（src/arch/x86_64/core_hardwares/i8042_kshell.cpp）
 extern KURD_t cmd_kbdstatus(const line_t* line);
 extern KURD_t cmd_kbdevents(const line_t* line);
@@ -25,46 +31,10 @@ extern KURD_t cmd_legacy_reboot(const line_t* line);
 extern KURD_t cmd_get_macro_time(const line_t* line);
 extern KURD_t cmd_set_marcro_time(const line_t* line);
 
-// 内存操作命令（src/memory/mem_kshell_commands.cpp）
-extern KURD_t cmd_palloc(const line_t* line);
-extern KURD_t cmd_pfree(const line_t* line);
-extern KURD_t cmd_valloc(const line_t* line);
-extern KURD_t cmd_vfree(const line_t* line);
-extern KURD_t cmd_pread(const line_t* line);
-extern KURD_t cmd_pwrite(const line_t* line);
-extern KURD_t cmd_pmap(const line_t* line);
-extern KURD_t cmd_punmap(const line_t* line);
-extern KURD_t cmd_dmap(const line_t* line);
-extern KURD_t cmd_stackalloc(const line_t* line);
-extern KURD_t cmd_kvread(const line_t* line);
-extern KURD_t cmd_kvwrite(const line_t* line);
-extern KURD_t cmd_phymem(const line_t* line);
-extern KURD_t cmd_vminfo(const line_t* line);
-
 // PCIe 观察命令（src/arch/x86_64/core_hardwares/pcie_kshell_commands.cpp）
 extern KURD_t cmd_pcie_segs(const line_t* line);
 extern KURD_t cmd_pcie_BDFs(const line_t* line);
 extern KURD_t cmd_pcie_BDF(const line_t* line);
-
-// x86 架构诊断命令（src/arch/x86_64/core_hardwares/x86_kshell_commands.cpp）
-extern KURD_t cmd_cpuid(const line_t* line);
-extern KURD_t cmd_cpuinfo(const line_t* line);
-extern KURD_t cmd_rdmsr(const line_t* line);
-extern KURD_t cmd_wrmsr(const line_t* line);
-extern KURD_t cmd_rdtsc(const line_t* line);
-extern KURD_t cmd_hpet(const line_t* line);
-extern KURD_t cmd_inb(const line_t* line);
-extern KURD_t cmd_inw(const line_t* line);
-extern KURD_t cmd_inl(const line_t* line);
-extern KURD_t cmd_outb(const line_t* line);
-extern KURD_t cmd_outw(const line_t* line);
-extern KURD_t cmd_outl(const line_t* line);
-extern KURD_t cmd_apic(const line_t* line);
-extern KURD_t cmd_cr(const line_t* line);
-
-// 中断递送框架命令（src/arch/x86_64/Interrupts/interrupt_kshell_commands.cpp）
-extern KURD_t cmd_s_int_spec(const line_t* line);
-extern KURD_t cmd_out_int_spec(const line_t* line);
 
 // ═══════════════════════════════════════════════════════════════════
 //  i8042 键盘诊断命令表
@@ -111,43 +81,6 @@ static constexpr size_t PLATFORM_CMD_COUNT =
     sizeof(g_platform_command_table) / sizeof(g_platform_command_table[0]);
 
 // ═══════════════════════════════════════════════════════════════════
-//  内存操作命令表
-// ═══════════════════════════════════════════════════════════════════
-
-static command_entry_t g_mem_command_table[] = {
-    {"palloc",     "Allocate physical pages [size align_log2]",
-        cmd_palloc,      command_risk_level_t::SAFE, false},
-    {"pfree",      "Free physical pages <phyaddr> <size>",
-        cmd_pfree,       command_risk_level_t::SAFE, false},
-    {"valloc",     "Allocate virtual pages [count align_log2]",
-        cmd_valloc,      command_risk_level_t::SAFE, false},
-    {"vfree",      "Free virtual pages <vaddr> <count>",
-        cmd_vfree,       command_risk_level_t::SAFE, false},
-    {"pread",      "Read physical memory <phyaddr> <size> [hex/dec/ascii]",
-        cmd_pread,       command_risk_level_t::SAFE, false},
-    {"pwrite",     "Write physical memory <phyaddr> <value> [size]",
-        cmd_pwrite,      command_risk_level_t::SAFE, false},
-    {"pmap",       "Map physical→virtual <phyaddr> <vaddr|0> <size> [access]",
-        cmd_pmap,        command_risk_level_t::SAFE, false},
-    {"punmap",     "Unmap virtual mapping <vaddr> <size>",
-        cmd_punmap,      command_risk_level_t::SAFE, false},
-    {"dmap",       "Direct physical map <phyaddr> <size>",
-        cmd_dmap,        command_risk_level_t::SAFE, false},
-    {"stackalloc", "Allocate kernel stack <pages_count>",
-        cmd_stackalloc,  command_risk_level_t::SAFE, false},
-    {"kvread",      "Read kernel virtual memory <vaddr> <size> [fmt]",
-        cmd_kvread,      command_risk_level_t::SAFE, false},
-    {"kvwrite",     "Write kernel virtual memory <vaddr> <value> [size]",
-        cmd_kvwrite,     command_risk_level_t::SAFE, false},
-    {"phymem",      "Print physical memory segment table",
-        cmd_phymem,      command_risk_level_t::SAFE, false},
-    {"vminfo",      "Print VM interval mapping table",
-        cmd_vminfo,      command_risk_level_t::SAFE, false},
-};
-
-static constexpr size_t MEM_CMD_COUNT =
-    sizeof(g_mem_command_table) / sizeof(g_mem_command_table[0]);
-// ═══════════════════════════════════════════════════════════════════
 //  PCIe 观察命令表
 // ═══════════════════════════════════════════════════════════════════
 
@@ -162,58 +95,6 @@ static command_entry_t g_pcie_command_table[] = {
 
 static constexpr size_t PCIE_CMD_COUNT =
     sizeof(g_pcie_command_table) / sizeof(g_pcie_command_table[0]);
-
-// ═══════════════════════════════════════════════════════════════════
-//  x86 架构诊断命令表
-// ═══════════════════════════════════════════════════════════════════
-
-static command_entry_t g_x86_command_table[] = {
-    {"cpuid",    "CPUID query <leaf> [subleaf]",
-        cmd_cpuid,    command_risk_level_t::SAFE, false},
-    {"cpuinfo",  "CPU comprehensive info",
-        cmd_cpuinfo,  command_risk_level_t::SAFE, false},
-    {"rdmsr",    "Read MSR <address>",
-        cmd_rdmsr,    command_risk_level_t::SAFE, false},
-    {"wrmsr",    "Write MSR <address> <value>",
-        cmd_wrmsr,    command_risk_level_t::SAFE, false},
-    {"rdtsc",    "Read timestamp counter",
-        cmd_rdtsc,    command_risk_level_t::SAFE, false},
-    {"hpet",     "HPET timer query",
-        cmd_hpet,     command_risk_level_t::SAFE, false},
-    {"inb",      "Read IO port byte <port> [count]",
-        cmd_inb,      command_risk_level_t::SAFE, false},
-    {"inw",      "Read IO port word <port>",
-        cmd_inw,      command_risk_level_t::SAFE, false},
-    {"inl",      "Read IO port dword <port>",
-        cmd_inl,      command_risk_level_t::SAFE, false},
-    {"outb",     "Write IO port byte <port> <value>",
-        cmd_outb,     command_risk_level_t::SAFE, false},
-    {"outw",     "Write IO port word <port> <value>",
-        cmd_outw,     command_risk_level_t::SAFE, false},
-    {"outl",     "Write IO port dword <port> <value>",
-        cmd_outl,     command_risk_level_t::SAFE, false},
-    {"apic",     "APIC status query",
-        cmd_apic,     command_risk_level_t::SAFE, false},
-    {"cr",       "Read control register <0|2|3|4>",
-        cmd_cr,       command_risk_level_t::SAFE, false},
-};
-
-static constexpr size_t X86_CMD_COUNT =
-    sizeof(g_x86_command_table) / sizeof(g_x86_command_table[0]);
-
-// ═══════════════════════════════════════════════════════════════════
-//  中断递送框架命令表
-// ═══════════════════════════════════════════════════════════════════
-
-static command_entry_t g_intr_command_table[] = {
-    {"s_int_spec",   "Soft-interrupt function table [vec]",
-        cmd_s_int_spec,   command_risk_level_t::SAFE, false},
-    {"out_int_spec", "Hard-interrupt function table [proc_id] [vec]",
-        cmd_out_int_spec, command_risk_level_t::SAFE, false},
-};
-
-static constexpr size_t INTR_CMD_COUNT =
-    sizeof(g_intr_command_table) / sizeof(g_intr_command_table[0]);
 
 // ═══════════════════════════════════════════════════════════════════
 //  注册函数
@@ -240,40 +121,17 @@ void register_platform_kshell_commands() {
              << " platform system commands" << kendl;
 }
 
-void register_mem_kshell_commands() {
-    regist_table(g_mem_command_table, MEM_CMD_COUNT);
-    bsp_kout << "[KSHELL] Registered " << MEM_CMD_COUNT
-             << " memory operation commands" << kendl;
-}
 void register_pcie_kshell_commands() {
     regist_table(g_pcie_command_table, PCIE_CMD_COUNT);
     bsp_kout << "[KSHELL] Registered " << PCIE_CMD_COUNT
              << " PCIe observe commands" << kendl;
 }
 
-void register_x86_kshell_commands() {
-    regist_table(g_x86_command_table, X86_CMD_COUNT);
-    bsp_kout << "[KSHELL] Registered " << X86_CMD_COUNT
-             << " x86 architecture diagnostic commands" << kendl;
-}
-void register_intr_kshell_commands() {
-    regist_table(g_intr_command_table, INTR_CMD_COUNT);
-    bsp_kout << "[KSHELL] Registered " << INTR_CMD_COUNT
-             << " interrupt delivery framework commands" << kendl;
-}
-
 KURD_t kshell_framework_t::initial_commands_regist()
 {
     register_i8042_kshell_commands();
     register_platform_kshell_commands();
-    register_mem_kshell_commands();
     register_pcie_kshell_commands();
-    register_x86_kshell_commands();
-    register_intr_kshell_commands();
     register_nvme_kshell_commands();
     return default_success();
 }
-
-
-
-

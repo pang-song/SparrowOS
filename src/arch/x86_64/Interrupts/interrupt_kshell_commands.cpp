@@ -4,15 +4,43 @@
  *
  * s_int_spec  — 软中断函数表查询
  * out_int_spec — 硬件中断函数表查询
+ *
+ * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
+ *       级别用 klog::level_t，不再用 bsp_kout 流式拼接。
  */
-#include "util/kshell.h"
-#include "util/kout.h"
+#include "util/kshell_v2.h"
+#include "util/exec_log_slice.h"
 #include "util/kptrace.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_complex.h"
 
-using namespace kio;
+// ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
+// kshell_v2 不再经由该头提供这些常量；按值就地复刻，保持 KURD 的
+// in_module_location / event_code 语义不变（值与新框架内部一致）。
+namespace INFR_LOCATIONS{
+    constexpr uint8_t KSHELL = 0x01;
+    namespace KSHELL_EVENTS{
+        namespace COMMON_FAIL_REASONS{
+            constexpr uint16_t SHELL_NOT_INITIALIZED = 0x0001;
+            constexpr uint16_t INVALID_PARAMETER = 0x0002;
+            constexpr uint16_t NOT_FOUND = 0x0003;
+        };
+        constexpr uint8_t COMMAND_INIT = 0x0;
+        constexpr uint8_t COMMAND_REGISTER = 0x01;
+        namespace COMMAND_REGISTER_RESULTS{
+            namespace FAIL_REASONS{
+                constexpr uint16_t INSERT_RBTREE_FAIL = 0x0004;
+            }
+        }
+        constexpr uint8_t COMMAND_UNREGISTER = 0x02;
+        constexpr uint8_t COMMAND_EXECUTE = 0x03;
+        constexpr uint8_t COMMAND_FIND = 0x04;
+        constexpr uint8_t COMMAND_PARSE = 0x05;
+        constexpr uint8_t COMMAND_HELP = 0x06;
+        constexpr uint8_t SHELL_LOOP = 0x07;
+    }
+};
 
 extern soft_interrupt_func_t soft_interrupt_functions[256];
 extern uint32_t logical_processor_count;
@@ -23,20 +51,19 @@ static KURD_t cmd_ok(uint8_t evt) {
             INFR_LOCATIONS::KSHELL, evt, level_code::INFO, err_domain::CORE_MODULE};
 }
 
-/* print symbol name for a kernel address, or "<no-sym>" */
-static void print_sym_name(uint64_t addr) {
+/* return symbol name for a kernel address, or "<no-sym>" */
+static const char* sym_name_of(uint64_t addr) {
     const symbol_entry* se = ksymmanager::get_entry_near_addr(addr);
     if (se && se->address == addr) {
-        bsp_kout << se->name;
-    } else {
-        bsp_kout << "<no-sym>";
+        return se->name;
     }
+    return "<no-sym>";
 }
 
 /* ────────────────────────────────────────────────────────────────
  * s_int_spec [vec]  — 软中断表
  * ──────────────────────────────────────────────────────────────── */
-KURD_t cmd_s_int_spec(const line_t* line) {
+KURD_t cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
     KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
     ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
 
@@ -44,48 +71,47 @@ KURD_t cmd_s_int_spec(const line_t* line) {
         /* single vector */
         uint64_t vec;
         if (!token_to_uint64(line->tokens[1], &vec) || vec > 255) {
-            bsp_kout << "s_int_spec: invalid vector (0-255)" << kendl;
+            out.print(klog::level::ERROR, "s_int_spec: invalid vector (0-255)\n");
             return ok;
         }
-        bsp_kout << "s_int[" << (uint32_t)vec << "] = 0x"
-                 << (uint64_t)soft_interrupt_functions[vec] << "  ";
-        if (soft_interrupt_functions[vec])
-            print_sym_name((uint64_t)soft_interrupt_functions[vec]);
-        else
-            bsp_kout << "(null)";
-        bsp_kout << kendl;
+        out.print(klog::level::INFO, "s_int[%u] = 0x%llx  %s\n",
+                  (unsigned)vec,
+                  (unsigned long long)(uint64_t)soft_interrupt_functions[vec],
+                  soft_interrupt_functions[vec]
+                      ? sym_name_of((uint64_t)soft_interrupt_functions[vec])
+                      : "(null)");
         return ok;
     }
 
     /* full dump */
-    bsp_kout << "=== soft-interrupt function table ===" << kendl;
+    out.print(klog::level::INFO, "=== soft-interrupt function table ===\n");
     bool any = false;
     for (uint16_t v = 32; v <= 255; v++) {
         if (soft_interrupt_functions[v]) {
-            bsp_kout << "  [" << (uint32_t)v << "] 0x"
-                     << (uint64_t)soft_interrupt_functions[v] << "  ";
-            print_sym_name((uint64_t)soft_interrupt_functions[v]);
-            bsp_kout << kendl;
+            out.print(klog::level::INFO, "  [%u] 0x%llx  %s\n",
+                      (unsigned)v,
+                      (unsigned long long)(uint64_t)soft_interrupt_functions[v],
+                      sym_name_of((uint64_t)soft_interrupt_functions[v]));
             any = true;
         }
     }
     if (!any)
-        bsp_kout << "  (empty)" << kendl;
+        out.print(klog::level::INFO, "  (empty)\n");
     return ok;
 }
 
 /* ────────────────────────────────────────────────────────────────
  * out_int_spec [proc_id] [vec]  — 硬件中断表
  * ──────────────────────────────────────────────────────────────── */
-KURD_t cmd_out_int_spec(const line_t* line) {
+KURD_t cmd_out_int_spec(const line_t* line, exec_log_slice& out) {
     KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
 
     if (line->token_count >= 2) {
         uint64_t pid;
         if (!token_to_uint64(line->tokens[1], &pid) ||
             pid >= logical_processor_count) {
-            bsp_kout << "out_int_spec: invalid processor_id (0-"
-                     << (uint32_t)(logical_processor_count - 1) << ")" << kendl;
+            out.print(klog::level::ERROR, "out_int_spec: invalid processor_id (0-%u)\n",
+                      (unsigned)(logical_processor_count - 1));
             return ok;
         }
 
@@ -96,33 +122,31 @@ KURD_t cmd_out_int_spec(const line_t* line) {
             /* preciser: pid + vec */
             uint64_t vec;
             if (!token_to_uint64(line->tokens[2], &vec) || vec > 255) {
-                bsp_kout << "out_int_spec: invalid vector (0-255)" << kendl;
+                out.print(klog::level::ERROR, "out_int_spec: invalid vector (0-255)\n");
                 return ok;
             }
-            bsp_kout << "out_int[pid=" << (uint32_t)pid
-                     << "][" << (uint32_t)vec << "] = 0x"
-                     << HEX << (uint64_t)slice[vec].func << DEC << "  ";
-            if (slice[vec].func)
-                print_sym_name((uint64_t)slice[vec].func);
-            else
-                bsp_kout << "(null)";
-            bsp_kout << kendl;
+            out.print(klog::level::INFO, "out_int[pid=%u][%u] = 0x%llx  %s\n",
+                      (unsigned)pid, (unsigned)vec,
+                      (unsigned long long)(uint64_t)slice[vec].func,
+                      slice[vec].func
+                          ? sym_name_of((uint64_t)slice[vec].func)
+                          : "(null)");
         } else {
             /* all vecs on this processor */
-            bsp_kout << "=== hard-interrupt table for processor "
-                     << (uint32_t)pid << " ===" << kendl;
+            out.print(klog::level::INFO, "=== hard-interrupt table for processor %u ===\n",
+                      (unsigned)pid);
             bool any = false;
             for (uint16_t v = 32; v <= 255; v++) {
                 if (slice[v].func) {
-                    bsp_kout << "  [" << (uint32_t)v << "] 0x"
-                             << HEX<<(uint64_t)slice[v].func <<DEC<< "  ";
-                    print_sym_name((uint64_t)slice[v].func);
-                    bsp_kout << kendl;
+                    out.print(klog::level::INFO, "  [%u] 0x%llx  %s\n",
+                              (unsigned)v,
+                              (unsigned long long)(uint64_t)slice[v].func,
+                              sym_name_of((uint64_t)slice[v].func));
                     any = true;
                 }
             }
             if (!any)
-                bsp_kout << "  (empty)" << kendl;
+                out.print(klog::level::INFO, "  (empty)\n");
         }
         return ok;
     }
@@ -130,21 +154,42 @@ KURD_t cmd_out_int_spec(const line_t* line) {
     /* full dump: all processors, all vecs */
     uint32_t pc = logical_processor_count;
     for (uint32_t p = 0; p < pc; p++) {
-        bsp_kout << "=== hard-interrupt table for processor " << p << " ===" << kendl;
+        out.print(klog::level::INFO, "=== hard-interrupt table for processor %u ===\n",
+                  (unsigned)p);
         gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + p * GS_COMPLEX_STRIDE);
         interrupt_token_t* slice = cx->tokens;
         bool any = false;
         for (uint16_t v = 32; v <= 255; v++) {
             if (slice[v].func) {
-                bsp_kout << "  [" << (uint32_t)v << "] 0x"
-                         << HEX << (uint64_t)slice[v].func << DEC << "  ";
-                print_sym_name((uint64_t)slice[v].func);
-                bsp_kout << kendl;
+                out.print(klog::level::INFO, "  [%u] 0x%llx  %s\n",
+                          (unsigned)v,
+                          (unsigned long long)(uint64_t)slice[v].func,
+                          sym_name_of((uint64_t)slice[v].func));
                 any = true;
             }
         }
         if (!any)
-            bsp_kout << "  (empty)" << kendl;
+            out.print(klog::level::INFO, "  (empty)\n");
     }
     return ok;
+}
+
+// ════════════════════════════════════════════════════════════════
+// kshell_v2 命令表 + 登记函数
+//   （原先集中在 utils/kshell_commands_regist.cpp 的 g_intr_command_table
+//     搬来此处；风险等级/确认取自原表，保持不变。）
+// ════════════════════════════════════════════════════════════════
+
+static const kshell_v2_cmd_t g_intr_v2_command_table[] = {
+    {"s_int_spec",   "Soft-interrupt function table [vec]",
+        cmd_s_int_spec,   command_risk_level_t::SAFE, false},
+    {"out_int_spec", "Hard-interrupt function table [proc_id] [vec]",
+        cmd_out_int_spec, command_risk_level_t::SAFE, false},
+};
+
+static constexpr size_t INTR_V2_CMD_COUNT =
+    sizeof(g_intr_v2_command_table) / sizeof(g_intr_v2_command_table[0]);
+
+void register_intr_kshell_v2_commands() {
+    kshell_v2::command_register_table(g_intr_v2_command_table, INTR_V2_CMD_COUNT);
 }
