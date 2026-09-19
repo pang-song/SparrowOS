@@ -20,9 +20,10 @@
     }
   ],
   "boot_cfg": {
-    "log.uart": 1,
-    "log.gop": 0,
-    "ymir.mode": 0
+    "log.uart": 0,
+    "log.gop": 1,
+    "ymir.mode": 0,
+    "kshell.frontend": 0
   },
   "out_put_path": {
     "src_base": "${PROJECT_ROOT}",
