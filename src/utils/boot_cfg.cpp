@@ -39,6 +39,10 @@ uint32_t apply_record(uint16_t key, uint64_t value)
             if (value <= 3)   // 0=none 1=screen 2=spdb_net 3=ci_magicbp
                 g_boot_cfg.kshell_frontend = (uint8_t)value;
             return 1;         // 越界：丢弃但保持默认（fail-safe）
+        // ── B 段：硬性启动要求（value 语义 = bool）──
+        case BOOT_CFG_KEY_REQUIRE_I8042:
+            g_boot_cfg.require_i8042 = (value != 0);
+            return 1;
         default:
             return 0;   // 未知键：忽略（前向兼容）
     }

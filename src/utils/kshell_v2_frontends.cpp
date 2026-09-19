@@ -17,9 +17,18 @@ kshell_v2_frontend_id_t kshell_v2_frontend_select()
 
     kshell_v2_frontend_id_t id = (kshell_v2_frontend_id_t)v;
 
-    // ② 运行时能力门：ci_magicbp 需要补丁 QEMU；否则降级到编译期默认。
+    // ② 运行时能力门：ci_magicbp 需要补丁 QEMU；不满足 → 退 NONE（老 kshell 兜底）。
     if (id == kshell_v2_frontend_id_t::CI_MAGICBP && !debug_cap_magicbp_supported())
-        id = (kshell_v2_frontend_id_t)BOOT_CFG_DEFAULT.kshell_frontend;
+        id = kshell_v2_frontend_id_t::NONE;
+
+    // ③ 未落地前端（screen / spdb_net 等）→ 暂降级到 magic_port；
+    //    能力也不在时再退 NONE。
+    if (id != kshell_v2_frontend_id_t::NONE &&
+        kshell_v2_frontend_for(id) == nullptr) {
+        id = kshell_v2_frontend_id_t::CI_MAGICBP;
+        if (!debug_cap_magicbp_supported())
+            id = kshell_v2_frontend_id_t::NONE;
+    }
 
     return id;
 }
