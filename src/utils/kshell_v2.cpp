@@ -196,10 +196,13 @@ void kshell_v2::register_builtin_commands()
     extern void register_intr_kshell_v2_commands();
     // x86 架构诊断命令（src/arch/x86_64/core_hardwares/x86_arch/x86_kshell_commands.cpp）
     extern void register_x86_kshell_v2_commands();
+    // i8042 键盘命令（src/arch/x86_64/core_hardwares/i8042/i8042_kshell_v2.cpp）
+    extern void register_i8042_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
     register_x86_kshell_v2_commands();
+    register_i8042_kshell_v2_commands();
 }
 
 // ════════════════════════════════════════════════════════════════
