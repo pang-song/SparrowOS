@@ -1,5 +1,7 @@
 #include <arch/x86_64/core_hardwares/i8042.h>
 #include <memory/AddresSpace.h>
+#include <memory/FreePagesAllocator.h>          // FPA：char 环分配
+#include <memory/main_phyaddr_access_window.h>  // PHYACC_VA：内核可写视图
 #include <panic.h>
 #include <util/kptrace.h>
 #include <util/kout.h>
@@ -11,7 +13,11 @@ block_queue* i8042_char_buffer_subscriber_queue;
 bq_id_t      i8042_char_buffer_subscriber_qid;
 
 namespace {
-alignas(4096) kbd_char_event i8042_char_ring[i8042_char_buffer_max_size];
+// char 环：FPA 分配 4 页（16B × 1024 = 16KB）。i8042_char_ring = 内核可写视图；
+// 订阅者走 i8042_char_ring_readonly_view（同一物理页的只读别名）。
+constexpr uint32_t i8042_char_ring_bytes = sizeof(kbd_char_event) * i8042_char_buffer_max_size;
+static_assert(i8042_char_ring_bytes % 4096 == 0, "i8042 char ring must be page aligned");
+kbd_char_event* i8042_char_ring = nullptr;
 volatile uint64_t i8042_char_publish_seq_block_token = 0;
 spinlock_cpp_t i8042_char_subscriber_init_lock;
 uint64_t i8042_char_subscriber_tid = INVALID_TID;
@@ -198,29 +204,35 @@ static inline void publish_char_event(const kbd_char_event& input)
     }
 }
 
-static void init_char_readonly_view()
+// char 环准备：FPA 分配 → 内核可写视图（PHYACC_VA）+ 订阅者只读别名（PG_R 重映射同一物理页）
+static bool i8042_char_ring_init()
 {
-    phyaddr_t ring_phybase = 0;
-    KURD_t ring_phy_kurd = KspacePageTable::v_to_phyaddrtraslation(
-        (vaddr_t)i8042_char_ring,
-        ring_phybase
-    );
-    if(success_all_kurd(ring_phy_kurd)){
-        vm_interval ro_view_interval{
-            .vpn = 0,
-            .ppn = ring_phybase >> 12,
-            .npages = (sizeof(i8042_char_ring) + 0xFFF) >> 12,
-            .access = KspacePageTable::PG_R
-        };
-        KURD_t ro_map_kurd;
-        vaddr_t ro_vbase = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_map_kurd);
-        if(ro_vbase != 0 && success_all_kurd(ro_map_kurd)){
-            i8042_char_ring_readonly_view = (const kbd_char_event*)ro_vbase;
-        }
+    KURD_t alloc_kurd;
+    phyaddr_t ring_pbase = FreePagesAllocator::alloc(
+        i8042_char_ring_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
+        page_state_t::kernel_pinned, alloc_kurd);
+    if(ring_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(alloc_kurd)){
+        return false;
     }
-    if(i8042_char_ring_readonly_view == nullptr){
-        i8042_char_ring_readonly_view = i8042_char_ring;
+    i8042_char_ring = (kbd_char_event*)PHYACC_VA(ring_pbase);
+    // FPA 页非零初始化：显式归零，保持“未发布槽位为 0”的语义
+    for(uint32_t i = 0; i < i8042_char_buffer_max_size; i++){
+        i8042_char_ring[i] = kbd_char_event{};
     }
+
+    vm_interval ro_view_interval{
+        .vpn = 0,
+        .ppn = ring_pbase >> 12,
+        .npages = i8042_char_ring_bytes >> 12,
+        .access = KspacePageTable::PG_R
+    };
+    KURD_t ro_map_kurd;
+    vaddr_t ro_vbase = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_map_kurd);
+    i8042_char_ring_readonly_view =
+        (ro_vbase != 0 && success_all_kurd(ro_map_kurd))
+            ? (const kbd_char_event*)ro_vbase
+            : i8042_char_ring;
+    return true;
 }
 
 void* i8042_char_subscriber_main(void* not_use)
@@ -300,13 +312,20 @@ extern "C" void i8042_char_wait_event(uint64_t last_publish_seq)
 
 extern "C" void i8042_char_subscriber_init()
 {
+    // 控制器探测/初始化失败（未探测到硬件且非硬性要求）：空转，不建线程/队列，
+    // 避免消费者挂在永不推进的 publish_seq 上。
+    if(!i8042_present){
+        return;
+    }
     spinlock_interrupt_about_guard init_guard(i8042_char_subscriber_init_lock);
     if(i8042_char_buffer_subscriber_queue == nullptr){
         i8042_char_buffer_subscriber_queue = new block_queue;
         i8042_char_buffer_subscriber_qid = bq_alloc(i8042_char_buffer_subscriber_queue);
     }
     if(i8042_char_ring_readonly_view == nullptr){
-        init_char_readonly_view();
+        if(!i8042_char_ring_init()){
+            return;   // 环分配失败：降级，不建消费线程
+        }
     }
     if(i8042_char_subscriber_tid != INVALID_TID){
         return;

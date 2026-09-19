@@ -51,7 +51,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
     if (g_boot_cfg.ymir == ymir_mode_t::NORMAL) {
         // ── 业务初始化 ──
         if (if_bq_sweeper) spawn_bq_sweeper();
-        i8042_char_subscriber_init();
+        i8042_post_sched_init();   // 二级启动：控制器成功才起订阅/LED worker（需调度器就绪）
         //pcie_text_praser();
         // 并行初始化所有 NVMe 控制器（每控制器一线程，共享 u64 汇报画板，≤5s 轮询提前退出）
         nvme_parallel_init_all();

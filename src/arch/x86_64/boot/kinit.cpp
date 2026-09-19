@@ -16,6 +16,9 @@
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/core_hardwares/ioapic.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
+#include "boot/boot_cfg.h"        // g_boot_cfg.require_i8042（硬性启动要求）
+#include "init/init_fatal.h"     // boot 阶段收尸（区别于 Panic）
+#include "abi/src_loc.h"         // SRC_LOC()
 #include "arch/x86_64/PCIe/prased.h"
 #include "Scheduler/task_pool.h"
 #include "kernel_boot_functions.h"
@@ -190,7 +193,19 @@ extern "C" void kernel_start()
     dmar::Init((dmar::acpi::DMAR_head*)gAcpiVaddrSapceMgr.get_acpi_table("DMAR"));
     main_router=new ioapic_driver(gAnalyzer->io_apic_list->front());
     bq_system_init();
-    i8042_interrupt_enable();
+    {
+        // i8042：完整控制器初始化（自检/CTR 稳定读写/强制 XLATE/flush）。
+        // 失败按 boot.cfg 的硬性要求决定：require.i8042 → boot fatal（收尸）；
+        // 否则降级继续（订阅者空转，见 i8042_char_subscriber_init）。
+        KURD_t i8042_kurd = i8042_init();
+        if (error_kurd(i8042_kurd)) {
+            if (g_boot_cfg.require_i8042) {
+                init_printk("[i8042] required by boot.cfg but init failed — boot fatal");
+                init_fatal::halt(SRC_LOC());
+            }
+            init_printk("[i8042] absent/failed; not required — degraded");
+        }
+    }
     global_container=new ecams_container_t((MCFG_Table*)gAcpiVaddrSapceMgr.get_acpi_table("MCFG"));
     create_first_kthread();
 }

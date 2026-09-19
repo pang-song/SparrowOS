@@ -4,6 +4,8 @@
 #include <arch/x86_64/core_hardwares/lapic.h>
 #include <arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h>
 #include <memory/AddresSpace.h>
+#include <memory/FreePagesAllocator.h>          // FPA：事件环分配
+#include <memory/main_phyaddr_access_window.h>  // PHYACC_VA：内核可写视图
 #include <ktime.h>
 #include <util/kout.h>
 #include <util/arch/x86-64/cpuid_intel.h>
@@ -19,8 +21,16 @@ u64ka i8042_parser_error_count;
 u64ka i8042_event_generated_count;
 const ps_2_keyboard_event* i8042_event_ring_readonly_view = nullptr;
 
+// file-scope 前向声明（anon namespace 内的锁键触发会调用它；定义在后）
+void i8042_request_led(uint8_t mask);
+
 namespace {
-alignas(4096) ps_2_keyboard_event i8042_event_ring[i8042_buffer_max_size];
+// 事件环：FPA 分配一页（16B × 256 = 4096B）。i8042_event_ring = 内核可写视图；
+// 订阅者走 i8042_event_ring_readonly_view（同一物理页的只读别名）。
+// 两者均在 i8042_init 里填好（早于 IRQ 注册）。
+constexpr uint32_t i8042_ring_bytes = sizeof(ps_2_keyboard_event) * i8042_buffer_max_size;
+static_assert(i8042_ring_bytes % 4096 == 0, "i8042 event ring must be page aligned");
+ps_2_keyboard_event* i8042_event_ring = nullptr;
 volatile uint64_t i8042_event_publish_seq_block_token = 0;
 
 constexpr uint8_t MOD_SHIFT = 1 << 0;
@@ -47,6 +57,16 @@ static inline uint16_t ring_next_index(uint16_t idx)
         idx = 0;
     }
     return idx;
+}
+
+// LED 位图（0xED 字节）：bit0=Scroll, bit1=Num, bit2=Caps（与 led_status union 一致）
+static inline uint8_t led_mask_from_mods()
+{
+    uint8_t m = 0;
+    if(keyboard_modifiers & MOD_SCROLL) m |= 0x01;
+    if(keyboard_modifiers & MOD_NUM)    m |= 0x02;
+    if(keyboard_modifiers & MOD_CAPS)   m |= 0x04;
+    return m;
 }
 
 static inline void apply_key_state_to_modifiers(uint8_t key_code, bool is_break, uint16_t flags)
@@ -85,6 +105,7 @@ static inline void apply_key_state_to_modifiers(uint8_t key_code, bool is_break,
         {
             if(!is_break && !is_extended){
                 keyboard_modifiers ^= MOD_CAPS;
+                i8042_request_led(led_mask_from_mods());   // Caps 灯跟随
             }
             break;
         }
@@ -92,6 +113,7 @@ static inline void apply_key_state_to_modifiers(uint8_t key_code, bool is_break,
         {
             if(!is_break && (flags & ps2_event_flag_synthetic) == 0){
                 keyboard_modifiers ^= MOD_NUM;
+                i8042_request_led(led_mask_from_mods());   // Num 灯跟随
             }
             break;
         }
@@ -99,6 +121,7 @@ static inline void apply_key_state_to_modifiers(uint8_t key_code, bool is_break,
         {
             if(!is_break && !is_extended){
                 keyboard_modifiers ^= MOD_SCROLL;
+                i8042_request_led(led_mask_from_mods());   // Scroll 灯跟随
             }
             break;
         }
@@ -236,45 +259,219 @@ block_queue* i8042_scancode_buffer_subscriber_queue;
 block_queue* i8042_analyzed_buffer_subscriber_queue;
 bq_id_t      i8042_analyzed_buffer_subscriber_qid;
 led_status key_board_led;
+bool i8042_present = false;   // 控制器探测/初始化是否成功（订阅者空转判断）
+// LED 可观测计数（kshell 诊断用）
+u64ka i8042_led_ok_count;     // i8042_set_leds 成功次数（ACK 校验通过）
+u64ka i8042_led_fail_count;   // i8042_set_leds 失败次数
+uint8_t i8042_led_current = 0; // 最近一次成功下发的 LED 掩码
 
-static bool wait_until_in_buff_clear(){
-    uint32_t i;
-    uint8_t  status;
-    bool     ibf_clear;
-    for (i = 0; i < 100000; i++) {
-        status   = inb(0x64);
-        ibf_clear = !(status & 0x2);
-        if (ibf_clear) return true;
+// ── LED/键盘命令通道：写 0x60 后键盘 ACK 会经 IRQ 回来，必须先“接管”该字节，
+//    否则会被中断入口当扫描码吞掉（学 Linux i8042_suppress_kbd_ack）。──
+static volatile bool    i8042_ack_capture_active = false;
+static volatile uint8_t i8042_ack_slot = 0;
+static volatile bool    i8042_ack_received = false;
+static volatile bool    i8042_led_busy = false;   // LED 下发并发护栏
+
+// ── LED 子系统：延迟请求 + worker 唤醒（IRQ 只置位，实际下发在线程做）──
+static block_queue* i8042_led_subscriber_queue = nullptr;
+static bq_id_t      i8042_led_subscriber_qid = 0;
+static u64ka         i8042_led_publish_seq;      // 请求计数（原子，与事件环同型）
+static volatile uint64_t i8042_led_seq_block_token = 0;
+static volatile uint8_t  i8042_led_pending_mask = 0;
+static volatile bool     i8042_led_dirty = false;
+static uint64_t          i8042_led_tid = INVALID_TID;
+static spinlock_cpp_t    i8042_led_init_lock;
+
+// ── L0 端口原语：带超时的双向等待（对照 Linux i8042_wait_read/write）──
+static bool i8042_wait_write(){          // 等输入缓冲清空（IBF=0），可写
+    for(uint32_t i=0;i<i8042_cmd::CTL_TIMEOUT;i++){
+        if(!(inb(0x64) & i8042_regs::STATUS_IN_BUFF_MASK)) return true;
+        ktime::microsecond_polling(i8042_cmd::CTL_POLL_US);
     }
     return false;
 }
-static bool wait_until_out_buff_ready(){
-    uint32_t i;
-    uint8_t  status;
-    bool     obf_set;
-    for (i = 0; i < 100000; i++) {
-        status  = inb(0x64);
-        obf_set = ((status & 0x3) == 0);
-        if (obf_set) return true;
+static bool i8042_wait_read(){           // 等输出缓冲就绪（OBF=1），可读
+    for(uint32_t i=0;i<i8042_cmd::CTL_TIMEOUT;i++){
+        if(inb(0x64) & i8042_regs::STATUS_OUT_BUFF_MASK) return true;
+        ktime::microsecond_polling(i8042_cmd::CTL_POLL_US);
     }
     return false;
 }
-void led_set(){
-    if (!wait_until_in_buff_clear()) return;
-    outb(0xed, 0x60);
-    if (!wait_until_out_buff_ready()) return;
-    uint8_t ack = inb(0x60);
-    if (ack != 0xfa) return;
-    if (!wait_until_in_buff_clear()) return;
-    outb(key_board_led.raw, 0x60);
-    if (!wait_until_out_buff_ready()) return;
-    ack = inb(0x60);
-    if (ack != 0xfa) return;
+// ── L1 命令引擎：写命令口 0x64，读/写字节走数据口 0x60（同 Linux 命令字编码）──
+static bool i8042_command(uint8_t* param, uint16_t command){
+    if(!i8042_wait_write()) return false;
+    outb((uint8_t)(command & 0xff), 0x64);
+    const uint32_t write_n = (command >> 12) & 0xf;
+    const uint32_t read_n  = (command >> 8)  & 0xf;
+    for(uint32_t i=0;i<write_n;i++){
+        if(!i8042_wait_write()) return false;
+        outb(param[i], 0x60);
+    }
+    for(uint32_t i=0;i<read_n;i++){
+        if(!i8042_wait_read()) return false;
+        param[i] = inb(0x60);
+    }
+    return true;
+}
+// 冲刷控制器输入/输出缓冲（对照 Linux i8042_flush）
+static bool i8042_flush(){
+    uint32_t count = 0;
+    for(;;){
+        uint8_t status = inb(0x64);
+        if(!(status & i8042_regs::STATUS_OUT_BUFF_MASK)) return true;   // 输出缓冲已空 → 冲净
+        if(count++ >= i8042_cmd::FLUSH_MAX) return false;               // 上限 16 字节：超了判控制器异常（Linux I8042_BUFFER_SIZE 语义）
+        ktime::microsecond_polling(i8042_cmd::CTL_POLL_US);
+        (void)inb(0x60);                                                // 丢一个字节
+    }
+}
+// 控制器自检（对照 Linux i8042_controller_selftest）：0xAA → 期望 0x55，重试 5 次
+static bool i8042_controller_selftest(){
+    for(int i=0;i<5;i++){
+        uint8_t param = 0;
+        if(!i8042_command(&param, i8042_cmd::CMD_CTL_TEST)) return false;
+        if(param == i8042_cmd::RET_CTL_TEST) return true;
+        ktime::microsecond_polling(1000);
+    }
+    return false;
+}
+// 控制器初始化（对照 Linux i8042_controller_init）：
+//   稳定读 CTR → 禁键盘口/中断 → 强制 XLATE=1（主机侧始终见 Set1）→ 回写 → flush → 使能键盘口
+static bool i8042_controller_init(){
+    uint8_t ctr[2]; int n = 0;
+    do{
+        if(n >= 10) return false;                 // CTR 读不稳定
+        if(n != 0) ktime::microsecond_polling(i8042_cmd::CTL_POLL_US);
+        if(!i8042_command(&ctr[n++ % 2], i8042_cmd::CMD_CTL_RCTR)) return false;
+    }while(n < 2 || ctr[0] != ctr[1]);
+
+    uint8_t c = ctr[0];
+    c |=  i8042_regs::CONTROL_KEYBOARD_DENY_MASK;      // 禁键盘口
+    c &= ~i8042_regs::CONTROL_KEYBOARD_INTERRUPT_MASK; // 关键盘中断
+    c |=  i8042_regs::CONTROL_XLATE_MASK;              // ★ 强制翻译：主机侧永远 Set1
+    if(!i8042_command(&c, i8042_cmd::CMD_CTL_WCTR)) return false;
+    (void)i8042_flush();
+
+    c &= ~i8042_regs::CONTROL_KEYBOARD_DENY_MASK;      // 使能键盘口
+    c |=  i8042_regs::CONTROL_KEYBOARD_INTERRUPT_MASK; // 开键盘中断
+    if(!i8042_command(&c, i8042_cmd::CMD_CTL_WCTR)) return false;
+    return true;
+}
+static KURD_t i8042_fail(){
+    return KURD_t(result_code::FAIL, 0, module_code::DEVICES_CORE, 0, 0,
+                  level_code::ERROR, err_domain::CORE_MODULE);
+}
+// 向键盘发一个字节并等 ACK（0xFE=NAK 重发，最多 3 次）。ACK 由中断入口捕获到 slot。
+static bool i8042_kbd_send_wait_ack(uint8_t byte){
+    for(int retry=0; retry<3; retry++){
+        i8042_ack_received = false;
+        if(!i8042_wait_write()) return false;
+        outb(byte, 0x60);
+        for(uint32_t i=0;i<i8042_cmd::CTL_TIMEOUT;i++){
+            if(i8042_ack_received){
+                if(i8042_ack_slot == i8042_cmd::RET_ACK) return true;
+                break;                        // NAK/其它 → 重发当前字节
+            }
+            ktime::microsecond_polling(i8042_cmd::CTL_POLL_US);
+        }
+    }
+    return false;
+}
+// LED 直下发：0xED + mask（全程 ACK 捕获，避免中断入口抢走 ACK）
+bool i8042_set_leds(uint8_t mask){
+    if(!i8042_present) return false;
+    if(i8042_led_busy) return false;      // 非阻塞并发护栏（worker 与 kshell 可能并发）
+    i8042_led_busy = true;
+    i8042_ack_capture_active = true;
+    const bool ok = i8042_kbd_send_wait_ack(0xED) && i8042_kbd_send_wait_ack(mask);
+    i8042_ack_capture_active = false;
+    i8042_led_busy = false;
+    if(ok){ i8042_led_ok_count.add_ka(1, atomic_memory_order::relaxed); i8042_led_current = mask; }
+    else  { i8042_led_fail_count.add_ka(1, atomic_memory_order::relaxed); }
+    return ok;
+}
+// 请求一次 LED 更新（IRQ/线程安全）：只置位并唤醒 worker，实际下发在线程做
+void i8042_request_led(uint8_t mask){
+    i8042_led_pending_mask = mask;
+    i8042_led_dirty = true;
+    const uint64_t old_seq = i8042_led_publish_seq.add_ka(1, atomic_memory_order::release);
+    i8042_led_seq_block_token = old_seq + 1;
+    if(GlobalKernelStatus >= SCHEDUL_READY && i8042_led_subscriber_queue){
+        blocked_tasks_clamps_t clamps = {};
+        {
+            spinlock_interrupt_about_guard g(i8042_led_subscriber_queue->qlock);
+            i8042_led_subscriber_queue->pop_all(&clamps);
+        }
+        bq_flush_pending(&clamps, false);
+    }
+}
+// LED worker：等待请求 → 下发（线程上下文，可阻塞等 ACK）
+static void* i8042_led_worker_main(void* not_use){
+    (void)not_use;
+    uint64_t seen = i8042_led_publish_seq.load(atomic_memory_order::acquire);
+    while(true){
+        const uint64_t cur = i8042_led_publish_seq.load(atomic_memory_order::acquire);
+        if(seen == cur){
+            if(i8042_led_subscriber_queue){
+                block_if_equal(i8042_led_subscriber_qid,
+                               (uint64_t*)&i8042_led_seq_block_token, seen);
+            } else {
+                kthread_sleep(1000000);
+            }
+            continue;
+        }
+        seen = cur;
+        if(i8042_led_dirty){
+            i8042_led_dirty = false;
+            key_board_led.raw = i8042_led_pending_mask;
+            i8042_set_leds(key_board_led.raw);
+        }
+    }
+    return nullptr;
+}
+// 二级启动（需 SCHEDUL_READY 之后）：控制器先探测/初始化成功（i8042_present），才起二级线程。
+// 失败则整体降级——不起 char 订阅者、不起 LED worker（避免挂在永不推进的环上）。
+void i8042_post_sched_init(){
+    if(!i8042_present){
+        return;
+    }
+    i8042_char_subscriber_init();
+    i8042_led_worker_init();
+}
+
+void i8042_led_worker_init(){
+    if(!i8042_present) return;
+    spinlock_interrupt_about_guard init_guard(i8042_led_init_lock);
+    if(i8042_led_subscriber_queue == nullptr){
+        i8042_led_subscriber_queue = new block_queue;
+        i8042_led_subscriber_qid = bq_alloc(i8042_led_subscriber_queue);
+    }
+    if(i8042_led_tid != INVALID_TID) return;
+    kthread_creating_package pkg = {};
+    pkg.func_raw = (uint64_t)i8042_led_worker_main;
+    pkg.args[0]  = (uint64_t)nullptr;
+    pkg.launch_pid = 0;
+    KURD_t kurd{};
+    i8042_led_tid = creat_kthread(&pkg, &kurd);
+    if(error_kurd(kurd) || i8042_led_tid == INVALID_TID){
+        i8042_led_tid = INVALID_TID;
+    }
 }
 extern "C" uint64_t i8042_cpp_enter(interrupt_token_t* token){
     (void)token;  // i8042 为单例设备，不需要 token_private 识别
-    uint8_t scancode= inb(0x60);
-    feed_scancode_byte(scancode);
+    // 中断入口状态检查：只取真正的键盘数据，丢掉奇偶/超时异常帧
+    uint8_t status = inb(0x64);
+    if(!(status & i8042_regs::STATUS_OUT_BUFF_MASK)) return 0;   // OBF 未置：无数据
+    uint8_t data = inb(0x60);
+    if(status & (i8042_regs::STATUS_PARITY_MASK | i8042_regs::STATUS_GET_TIMEOUT_MASK)){
+        i8042_parser_error_count.add_ka(1, atomic_memory_order::relaxed);
+        return 0;
+    }
+    if(i8042_ack_capture_active){
+        i8042_ack_slot = data;      // LED/键盘命令等待中的 ACK/NAK：交给命令方，不喂 parser
+        i8042_ack_received = true;
+        return 0;
+    }
+    feed_scancode_byte(data);
     return 0;
 }
 
@@ -328,35 +525,47 @@ extern "C" void i8042_wait_event(uint64_t last_publish_seq)
     );
 }
 
-void i8042_interrupt_enable(){
-    // 只读缓冲区初始化：
-    // 1) 通过 KspacePageTable::v_to_phyaddrtraslation 获取 i8042_event_ring 的物理基址
-    // 2) 通过 phyaddr_direct_map 建立只读 + WB 的重映射视图给订阅者使用
-    phyaddr_t ring_phybase = 0;
-    KURD_t ring_phy_kurd = KspacePageTable::v_to_phyaddrtraslation(
-        (vaddr_t)i8042_event_ring,
-        ring_phybase
-    );
-    if(success_all_kurd(ring_phy_kurd)){
-        vm_interval ro_view_interval{
-            .vpn = 0,
-            .ppn = ring_phybase >> 12,
-            .npages = (sizeof(i8042_event_ring) + 0xFFF) >> 12,
-            .access = KspacePageTable::PG_R
-        };
-        KURD_t ro_map_kurd;
-        vaddr_t ro_vbase = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_map_kurd);
-        if(ro_vbase != 0 && success_all_kurd(ro_map_kurd)){
-            i8042_event_ring_readonly_view = (const ps_2_keyboard_event*)ro_vbase;
-        }
+KURD_t i8042_init(){
+    // ── L2/L3：完整控制器初始化时序（替代原先“蹭固件状态”的读改写）──
+    if(!i8042_flush() || !i8042_controller_selftest() || !i8042_controller_init()){
+        return i8042_fail();
     }
-    if(i8042_event_ring_readonly_view == nullptr){
-        i8042_event_ring_readonly_view = i8042_event_ring;
+    i8042_present = true;
+
+    // 事件环：FPA 分配一页（物理基址由分配器直接给出，省去对 .bss 符号做 v→p 反查）
+    //   · 内核可写视图：内核直映射窗口（PHYACC_VA）
+    //   · 订阅者只读别名：Kspace_pinterval_alloc_and_map（PG_R）重映射同一物理页
+    KURD_t ring_alloc_kurd;
+    phyaddr_t ring_pbase = FreePagesAllocator::alloc(
+        i8042_ring_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
+        page_state_t::kernel_pinned, ring_alloc_kurd);
+    if(ring_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(ring_alloc_kurd)){
+        return i8042_fail();
     }
+    i8042_event_ring = (ps_2_keyboard_event*)PHYACC_VA(ring_pbase);
+    // FPA 页非零初始化（旧 .bss 数组是零）：显式归零，保持“未发布槽位为 0”的语义
+    for(uint32_t i = 0; i < i8042_buffer_max_size; i++){
+        i8042_event_ring[i] = ps_2_keyboard_event{};
+    }
+
+    vm_interval ro_view_interval{
+        .vpn = 0,
+        .ppn = ring_pbase >> 12,
+        .npages = i8042_ring_bytes >> 12,
+        .access = KspacePageTable::PG_R
+    };
+    KURD_t ro_map_kurd;
+    vaddr_t ro_vbase = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_map_kurd);
+    i8042_event_ring_readonly_view =
+        (ro_vbase != 0 && success_all_kurd(ro_map_kurd))
+            ? (const ps_2_keyboard_event*)ro_vbase
+            : i8042_event_ring;
+
     interrupt_token_t token = { 0, 0, i8042_cpp_enter };
     // i8042 是单例设备, token_private 保持 0
-    uint8_t vec= out_interrupt_vec_alloc(&token, fast_get_processor_id(), &ring_phy_kurd);
-    if(vec==0xff||error_kurd(ring_phy_kurd)){
+    KURD_t vec_kurd;
+    uint8_t vec= out_interrupt_vec_alloc(&token, fast_get_processor_id(), &vec_kurd);
+    if(vec==0xff||error_kurd(vec_kurd)){
         //panic
     }
     KURD_t kurd;
@@ -393,25 +602,10 @@ void i8042_interrupt_enable(){
         kurd=main_router->irq_regist(1,flag);
     //}
     key_board_led.raw=0;
-    led_set();
-
-    // ── 读取 i8042 控制器命令字节 ──────────────────────────────────
-    // 系统 outb(value, port) 语义：写 0x20 到命令口 0x64 = "读取 CTR"
-    if (!wait_until_in_buff_clear()) return;
-    outb(0x20, 0x64);
-    if (!wait_until_out_buff_ready()) return;
-    uint8_t command = inb(0x60);
-
-    // ── 更新：使能键盘中断 ────────────────────────────────────────
-    command |= 1;
-
-    // ── 回写控制器命令字节 ────────────────────────────────────────
-    if (!wait_until_in_buff_clear()) return;
-    outb(0x60, 0x64);
-    if (!wait_until_in_buff_clear()) return;
-    outb(command, 0x60);
+    i8042_set_leds(key_board_led.raw);   // 开机 LED 全灭（boot 期直接下发，IRQ 已注册）
 
     i8042_scancode_buffer_subscriber_queue = new block_queue;
     i8042_analyzed_buffer_subscriber_queue = new block_queue;
     i8042_analyzed_buffer_subscriber_qid = bq_alloc(i8042_analyzed_buffer_subscriber_queue);
+    return KURD_t();
 }

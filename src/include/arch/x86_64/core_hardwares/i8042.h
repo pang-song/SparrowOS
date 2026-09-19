@@ -2,6 +2,7 @@
 #include <stdint.h> 
 #include <sys/io.h>
 #include "util/OS_utils.h"
+#include "abi/os_error_definitions.h"
 #include <Scheduler/bq_system.h>
 #include <Scheduler/kthread_abi.h>
 namespace i8042_regs{
@@ -12,12 +13,45 @@ namespace i8042_regs{
     constexpr uint8_t STATUS_KEYBOARD_ENABLE_MASK = 0x1<<4;
     constexpr uint8_t STATUS_OUT_TIMEOUT_MASK = 0x1<<5;
     constexpr uint8_t STATUS_GET_TIMEOUT_MASK = 0x1<<6;
+    constexpr uint8_t STATUS_PARITY_MASK = 0x1<<7;
     constexpr uint8_t CONTROL_KEYBOARD_INTERRUPT_MASK = 0x1<<0;
     constexpr uint8_t CONTROL_MOUSE_INTERRUPT_MASK = 0x1<<1;
     constexpr uint8_t CONTROL_KEYBOARD_DENY_MASK = 0x1<<4;
     constexpr uint8_t CONTROL_MOUSE_DENY_MASK = 0x1<<5;
+    constexpr uint8_t CONTROL_XLATE_MASK = 0x1<<6;   // Set2 → Set1 翻译（主机侧始终见 Set1）
 }
-extern void i8042_interrupt_enable();
+// i8042 命令/时序（对照 Linux drivers/input/serio/i8042.c）：
+//   命令字编码：bit8-11 = 期望读回字节数，bit12-15 = 待写字节数。
+namespace i8042_cmd{
+    constexpr uint16_t CMD_CTL_RCTR   = 0x0120;   // 读控制寄存器
+    constexpr uint16_t CMD_CTL_WCTR   = 0x1060;   // 写控制寄存器
+    constexpr uint16_t CMD_CTL_TEST   = 0x01aa;   // 控制器自检 → 期望 0x55
+    constexpr uint16_t CMD_KBD_ENABLE = 0x00ae;   // 使能键盘接口
+    constexpr uint16_t CMD_KBD_DISABLE= 0x00ad;   // 禁用键盘接口
+    constexpr uint8_t  RET_CTL_TEST   = 0x55;
+    constexpr uint8_t  RET_ACK        = 0xfa;     // 键盘 ACK
+    constexpr uint32_t CTL_TIMEOUT    = 10000;    // 轮询次数上限（Linux I8042_CTL_TIMEOUT）
+    constexpr uint32_t CTL_POLL_US    = 50;       // 每次轮询间隔微秒
+    constexpr uint8_t  FLUSH_MAX      = 16;       // flush 上限字节（Linux I8042_BUFFER_SIZE）
+}
+// i8042 控制器探测/初始化（含完整时序）。成功返回默认 KURD；失败返回 error KURD。
+// 是否因失败 boot fatal，由调用点按 boot.cfg 的 require.i8042 决定（见 boot/boot_cfg.h）。
+KURD_t i8042_init();
+// 控制器是否探测/初始化成功（供订阅者空转判断）。
+extern bool i8042_present;
+// LED 直下发（0xED 序列，ACK 捕获）。返回键盘 ACK 校验是否通过。
+bool i8042_set_leds(uint8_t mask);
+// 请求一次 LED 更新（线程/IRQ 安全；实际下发由 LED worker 完成）。
+void i8042_request_led(uint8_t mask);
+// 启动 LED worker（需 SCHEDUL_READY 之后调用，见 kthread_ymir）。
+void i8042_led_worker_init();
+// LED 可观测计数 / 当前掩码（kshell 诊断用）
+extern u64ka i8042_led_ok_count;
+extern u64ka i8042_led_fail_count;
+extern uint8_t i8042_led_current;
+// 二级启动：控制器探测/初始化成功后才起订阅/服务线程（需 SCHEDUL_READY 之后）。
+// 内部以 i8042_present 为门：失败则整体降级，不起任何二级线程。
+void i8042_post_sched_init();
 
 enum class ps2_key_action : uint8_t {
     make = 1,
