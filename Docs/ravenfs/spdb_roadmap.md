@@ -36,4 +36,4 @@
 
 - `BlockDevice`（`block_device.h`）：NVMe 每个 namespace = ops.read/write(sector,count,buf,flags)，RavenFS 端口直接当块后端。
 - PCIe 枚举 + BAR 映射 / MSI-X(`msix_vec_alloc`) / DMA(phys, PRP 同款) / 中断框架 / DMAR(driver, 已关 translation)。
-- `initfs` 是 initramfs 用，非 RavenFS；内核 `ravenfs/disk_struct.h` 是 v1 旧结构，需对齐 v1.1。
+- `initfs` 是 initramfs 用，非 RavenFS；RavenFS **结构/布局真值在独立仓库** `../ravenfs/`（`include/disk_struct_v1.1.hpp` + `Docs/disk_layout_v1.1.md`）；kernel 侧旧 v1 头 `src/include/ravenfs/disk_struct.h` 已移除（见本目录 `README.md`）。
