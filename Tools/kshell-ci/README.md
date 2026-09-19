@@ -1,6 +1,8 @@
 # kshell-ci — kshell_v2「魔法断点 + gdb」CI 宿主侧
 
 ✅ **已端到端验证**（2026-09-19，patched QEMU + 重编内核）：12 次 STOP / 11 轮输出，只读命令全通。
+✅ **内存命令表全量实测**（2026-09-19 晚，51 命令 / 62 STOP，干净退出）：14 条命令全通（含写回读校验）；
+   **DANGEROUS + confirm 分支（yes / no 两路）已实测通过**。详见 `Docs/CICD/kshell_magic_port.md` 与当日记忆。
 配对 guest 侧 `src/include/util/kshell_v2_ci.h`；**完整用法见 `Docs/CICD/kshell_magic_port.md`**。
 
 ## 原理
@@ -56,4 +58,8 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 - `add-symbol-file` 会弹 `(y or n)` → 必须 `-ex "set confirm off"`。
 - 路径相对**仓库根** `~/PS_git/OS_pj_uefi/`（不是相对 `kernel/`）。
 - STOP 检测走 gdb `events.stop`；若某 accel 下收不到 `vm_stop`，备选 QMP STOP。
-- `CONFIRM`（危险命令）分支：代码路径与文档一致，但**本轮只测了只读命令、未实测**。
+- `CONFIRM`（危险命令）分支：**已实测**（2026-09-19，yes/no 两路）。注意：**被拒的危险命令会产生「空 run」（out_bytes=0）**，
+  而 guest `emit_one_run` 对空 run 也置 `out_ready=1` → 宿主必须先判 `out_bytes>0` 再 `read_memory`，
+  否则 `gdb` 抛 `ValueError: Argument 'count' should be greater than zero` 直接掀翻驱动（`rd_bytes` 已兜底）。
+- 本驱动为 **交互式 gdb 事件循环**（`events.stop` + `post_event(continue)`）设计：`gdb -batch` 下只会跑完第一条命令即 detach；
+  脚本化请用「保持 stdin 打开」的方式或改用同步循环驱动。

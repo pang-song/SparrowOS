@@ -59,6 +59,13 @@ class Driver:
         self.inf.write_memory(self.base + self.off[name], struct.pack("<I", val))
 
     def rd_bytes(self, name, n):
+        # ⚠️ n==0 时必须兜底：gdb 的 read_memory(addr, 0) 会抛
+        #    ValueError("Argument 'count' should be greater than zero")，
+        #    在 STOP 处理里一抛就掀翻整个驱动会话。
+        #    空切片（out_bytes==0）会出现在：被拒的 DANGEROUS 命令、未知命令——
+        #    guest 的 emit_one_run 对空 run 也照样置 out_ready=1。
+        if n <= 0:
+            return b""
         return self.inf.read_memory(self.base + self.off[name], n).tobytes()
 
     def wr_bytes(self, name, data):

@@ -62,6 +62,9 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 
 - **必须先重编 patched QEMU**，否则 guest `debug_cap` 探测不到能力 → 直接降级（命令跑不起来但不挂）。
 - **每次 STOP 宿主必须回应**（命令/回答/abort）；`KSHELL_CI_CONFIRM` 决定危险命令 yes/no（缺省 no）。
+- **空 run 要兜底**：被拒的危险命令 / 未知命令会产出 `out_bytes==0` 的 run，但 guest `emit_one_run` **照样置 `out_ready=1`**。
+  宿主必须先判 `out_bytes>0` 再读内存——否则 `gdb` 的 `read_memory(addr,0)` 抛
+  `ValueError: Argument 'count' should be greater than zero`，直接把驱动掀翻（`kshell_ci_driver.py::rd_bytes` 已兜底）。
 - **STOP 检测**：驱动走 gdb `events.stop`；若某 accel 下 gdb 收不到 `vm_stop`，备选 QMP STOP。
 - `add-symbol-file` 的基址必须是 `KImgvbase`（`PAGE_LEVEL_4 = 0xFFFF800000000000`，见 `kld.ld`）。
 - 只读性命令优先（`cpuinfo/cpuid/rdtsc/hpet/apic/cr/vminfo/phymem/s_int_spec/out_int_spec`）；
