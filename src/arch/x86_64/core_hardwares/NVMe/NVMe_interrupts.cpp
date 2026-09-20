@@ -61,7 +61,21 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
     sq_complex& sq = sqs[qid];
     cq_complex& cq = cqs[sq.belonged_cqid];
     uint16_t cid= asynchronized_cmd_submit(qid,cmd);
-    uint64_t res= block_if_equal(cq.block_queue_id,&sq.complete_commands_bank[cid].fields.cmd_spcify,NVMe::entry_block_token);
+
+    // [FIX-NVMe-SW] 谓词重判循环（对齐 i8042 publish_seq 的用法）。
+    // cq_interrupt_handler 用 pop_all() 广播唤醒整条 CQ 等待队列，不区分 cid：
+    //   · 单笔在飞时"广播"退化成点对点、恰好唤醒本 cid —— 旧写法（只判一次）看似正常；
+    //   · 但同核/共享队列（qid=cpu_id+1、admin qid=0）多笔在飞时，一笔完成会伪唤醒其余
+    //     等待者；旧写法醒来不重判，直接读 bank[cid]（仍是 entry_block_token）当成功返回。
+    // 退出条件：res&2（超时）或 本 cid 谓词已变（真完成）。
+    uint64_t res;
+    do {
+        res = block_if_equal(cq.block_queue_id,
+                             &sq.complete_commands_bank[cid].fields.cmd_spcify,
+                             NVMe::entry_block_token);
+    } while (!(res & 2) &&
+             sq.complete_commands_bank[cid].fields.cmd_spcify == NVMe::entry_block_token);
+
     NVMe::command_result_t r;
     if(res&2){
         r.fields.result_type = NVMe::command_result_types::timeout;
