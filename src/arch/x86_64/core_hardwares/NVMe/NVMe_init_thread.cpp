@@ -3,7 +3,7 @@
 #include "arch/x86_64/PCIe/prased.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
-#include <util/kout.h>
+#include <util/printk.h>
 #include <util/arch/x86-64/cpuid_intel.h>
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/kthread_abi.h"
@@ -96,15 +96,10 @@ static KURD_t nvme_init_thread_entry(void* arg)
 
     KURD_t r = NVMe_Controller::device_init(a->ctrl);
     if (error_kurd(r)) {
-        bsp_kout << "[NVMe] node " << (uint32_t)a->node_index
-                 << ": init failed, reason=0x";
-        bsp_kout.shift_hex();
-        bsp_kout << r.reason;
-        bsp_kout.shift_dec();
-        bsp_kout << kendl;
+        pr_err("[NVMe] node %u: init failed, reason=0x%x\n",
+               (uint32_t)a->node_index, (uint32_t)r.reason);
     } else {
-        bsp_kout << "[NVMe] node " << (uint32_t)a->node_index
-                 << ": init OK" << kendl;
+        pr_info("[NVMe] node %u: init OK\n", (uint32_t)a->node_index);
     }
 
     if (a->report) {
@@ -134,7 +129,7 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
 
     // ---- 1. 第一遍扫描：统计数量 ----
     uint32_t nvme_count = scan_pcie_nvme_count();
-    bsp_kout << "[NVMe] Found " << (uint32_t)nvme_count << " controller(s)" << kendl;
+    pr_info("[NVMe] Found %u controller(s)\n", (uint32_t)nvme_count);
 
     if (nvme_count == 0) {
         node_array    = nullptr;
@@ -227,15 +222,14 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
         pkg.launch_pid = fast_get_processor_id();
         tids[i] = creat_kthread(&pkg, &kurd);
         if (tids[i] == INVALID_TID || error_kurd(kurd)) {
-            bsp_kout << "[NVMe] Failed to spawn init thread for node "
-                     << (uint32_t)i << kendl;
+            pr_err("[NVMe] Failed to spawn init thread for node %u\n", (uint32_t)i);
             // 未真正启动，计入失败
         } else {
             spawned++;
         }
     }
 
-    bsp_kout << "[NVMe] Spawned " << (uint32_t)spawned << " init thread(s)" << kendl;
+    pr_info("[NVMe] Spawned %u init thread(s)\n", (uint32_t)spawned);
 
     // ---- 6. 等待所有线程完成并回收 ----
     bool* init_ok = new bool[nvme_count]();
@@ -268,12 +262,13 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
 
         ckurd rel_result = release_kthread(tids[i]);
         if (error_kurd(raw_analyze(rel_result))) {
-            bsp_kout << "[NVMe] release_kthread(" << tids[i] << ") failed" << kendl;
+            pr_warn("[NVMe] release_kthread(%lu) failed\n", (uint64_t)tids[i]);
         }
     }
 
-    bsp_kout << "[NVMe] Init summary: " << (uint32_t)ok_count
-             << " OK, " << (uint32_t)fail_count << " failed" << kendl;
+    klog::printk(fail_count ? klog::level::WARNING : klog::level::INFO,
+                 "[NVMe] Init summary: %u OK, %u failed\n",
+                 (uint32_t)ok_count, (uint32_t)fail_count);
 
     // ---- 8. 清理临时资源 ----
     delete[] thread_args;
@@ -381,15 +376,10 @@ static KURD_t nvme_offline_thread_entry(void* arg)
     } else {
         r = a->ctrl->offline(0);
         if (error_kurd(r)) {
-            bsp_kout << "[NVMe] node " << (uint32_t)a->node_index
-                     << ": offline failed, reason=0x";
-            bsp_kout.shift_hex();
-            bsp_kout << r.reason;
-            bsp_kout.shift_dec();
-            bsp_kout << kendl;
+            pr_err("[NVMe] node %u: offline failed, reason=0x%x\n",
+                   (uint32_t)a->node_index, (uint32_t)r.reason);
         } else {
-            bsp_kout << "[NVMe] node " << (uint32_t)a->node_index
-                     << ": offline OK" << kendl;
+            pr_info("[NVMe] node %u: offline OK\n", (uint32_t)a->node_index);
         }
     }
 
@@ -415,7 +405,7 @@ void nvme_parallel_init_all()
     // ---- 1. 首次调用：扫描 PCIe 并填充 node_array ----
     if (!NVMe_Controller::node_array || NVMe_Controller::controllers_count == 0) {
         uint32_t nvme_count = scan_pcie_nvme_count();
-        bsp_kout << "[NVMe] Found " << (uint32_t)nvme_count << " controller(s)" << kendl;
+        pr_info("[NVMe] Found %u controller(s)\n", (uint32_t)nvme_count);
 
         if (nvme_count == 0) {
             NVMe_Controller::node_array    = nullptr;
@@ -509,28 +499,28 @@ void nvme_parallel_init_all()
         pkg.launch_pid = fast_get_processor_id();
         tids[i] = creat_kthread(&pkg, &kurd);
         if (tids[i] == INVALID_TID || error_kurd(kurd)) {
-            bsp_kout << "[NVMe] Failed to spawn init thread for node "
-                     << (uint32_t)i << kendl;
+            pr_err("[NVMe] Failed to spawn init thread for node %u\n", (uint32_t)i);
             board[i] = NVME_BOARD_FAIL;
         } else {
             spawned++;
         }
     }
 
-    bsp_kout << "[NVMe] Spawned " << (uint32_t)spawned
-             << " parallel init thread(s)" << kendl;
+    pr_info("[NVMe] Spawned %u parallel init thread(s)\n", (uint32_t)spawned);
 
     // ---- 3. ≤5s 轮询汇报画板（每轮 50us，全部成功提前退出）----
     uint32_t ok_count = 0;
     const bool all_ok = poll_report_board(board, n,
         NVME_PARALLEL_TIMEOUT_US, NVME_PARALLEL_POLL_US, &ok_count);
 
-    bsp_kout << "[NVMe] Parallel init: " << (uint32_t)ok_count << "/" << (uint32_t)n
-             << " OK" << (all_ok ? " (all ready)" : " (timeout/partial fail)") << kendl;
+    klog::printk(all_ok ? klog::level::INFO : klog::level::WARNING,
+                 "[NVMe] Parallel init: %u/%u OK%s\n",
+                 (uint32_t)ok_count, (uint32_t)n,
+                 all_ok ? " (all ready)" : " (timeout/partial fail)");
 
     // ---- 4. 收尸：全部线程退出后才释放画板/参数（防悬垂写）----
     if (!reap_threads(tids, n)) {
-        bsp_kout << "[NVMe] Parallel init: straggler thread(s) alive, board/args leaked" << kendl;
+        pr_warn("[NVMe] Parallel init: straggler thread(s) alive, board/args leaked\n");
         return;
     }
     delete[] board;
@@ -548,7 +538,7 @@ void nvme_parallel_init_all()
 void nvme_parallel_offline_all()
 {
     if (!NVMe_Controller::node_array || NVMe_Controller::controllers_count == 0) {
-        bsp_kout << "[NVMe] Parallel offline: nothing to do" << kendl;
+        pr_info("[NVMe] Parallel offline: nothing to do\n");
         return;
     }
 
@@ -559,7 +549,7 @@ void nvme_parallel_offline_all()
         if (NVMe_Controller::node_array[i].controller) live++;
     }
     if (live == 0) {
-        bsp_kout << "[NVMe] Parallel offline: no active controller" << kendl;
+        pr_warn("[NVMe] Parallel offline: no active controller\n");
         return;
     }
 
@@ -589,8 +579,7 @@ void nvme_parallel_offline_all()
         pkg.launch_pid = fast_get_processor_id();
         tids[slot] = creat_kthread(&pkg, &kurd);
         if (tids[slot] == INVALID_TID || error_kurd(kurd)) {
-            bsp_kout << "[NVMe] Failed to spawn offline thread for node "
-                     << (uint32_t)i << kendl;
+            pr_err("[NVMe] Failed to spawn offline thread for node %u\n", (uint32_t)i);
             board[slot] = NVME_BOARD_FAIL;
         } else {
             spawned++;
@@ -598,20 +587,21 @@ void nvme_parallel_offline_all()
         slot++;
     }
 
-    bsp_kout << "[NVMe] Spawned " << (uint32_t)spawned
-             << " parallel offline thread(s)" << kendl;
+    pr_info("[NVMe] Spawned %u parallel offline thread(s)\n", (uint32_t)spawned);
 
     // ---- ≤5s 轮询汇报画板（每轮 50us，全部完成提前退出）----
     uint32_t ok_count = 0;
     const bool all_ok = poll_report_board(board, live,
         NVME_PARALLEL_TIMEOUT_US, NVME_PARALLEL_POLL_US, &ok_count);
 
-    bsp_kout << "[NVMe] Parallel offline: " << (uint32_t)ok_count << "/" << (uint32_t)live
-             << " OK" << (all_ok ? " (all down)" : " (timeout/partial fail)") << kendl;
+    klog::printk(all_ok ? klog::level::INFO : klog::level::WARNING,
+                 "[NVMe] Parallel offline: %u/%u OK%s\n",
+                 (uint32_t)ok_count, (uint32_t)live,
+                 all_ok ? " (all down)" : " (timeout/partial fail)");
 
     // ---- 收尸：全部线程退出后才释放画板/参数（防悬垂写）----
     if (!reap_threads(tids, live)) {
-        bsp_kout << "[NVMe] Parallel offline: straggler thread(s) alive, board/args leaked" << kendl;
+        pr_warn("[NVMe] Parallel offline: straggler thread(s) alive, board/args leaked\n");
         return;
     }
     delete[] board;

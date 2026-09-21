@@ -6,7 +6,7 @@
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
-#include <util/kout.h>
+#include <util/printk.h>
 #include "Scheduler/kthread_abi.h"
 
 extern uint32_t logical_processor_count;
@@ -146,16 +146,12 @@ NVMe::command_result_t NVMe_Controller::create_io_sq(uint16_t qid, uint16_t qsiz
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
         // 失败回滚（内嵌数据无需释放，只回滚外部资源）
         FreePagesAllocator::free(sq_ring_pa, sq_bytes);
-        sqs[qid] = sq_complex{};  // zero
+        sqs[qid] = sq_complex_t{};  // zero
         return r;
     }
 
-    // ---- 5. 成功：记录 ring 信息 ----
-    sqs[qid].sq_ring = {
-        .vpn  = reinterpret_cast<vaddr_t>(sq_ring_va) >> 12,
-        .ppn  = sq_ring_pa >> 12,
-        .npages   = sq_bytes >> 12,
-        .access = KSPACE_RW_UC_ACCESS };
+    // ---- 5. 成功：记录 ring 信息（仅物理基址，经主窗口访问）----
+    sqs[qid].sq_ring = sq_ring_pa;
 
     return NVMe::command_result_t{};
 }
@@ -171,7 +167,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
 {
     constexpr uint32_t DRAIN_PER_BIT_MS = 500;
 
-    if (sqs[qid].sq_ring.vpn == 0)
+    if (sqs[qid].sq_ring == 0)
         return NVMe::command_result_t{};
 
     // ---- 1. 逐 bit 等待排空 ----
@@ -186,8 +182,8 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
         }
 
         if (sqs[qid].flying_slots[i]) {
-            bsp_kout << "[NVMe] SQ " << (uint32_t)qid
-                     << " slot " << i << " drain timeout" << kendl;
+            pr_err("[NVMe] SQ %u slot %u drain timeout\n",
+                   (uint32_t)qid, (uint32_t)i);
             return NVMe::command_result_t{ .fields = { .result_type = NVMe::command_result_types::timeout } };
         }
     }
@@ -198,12 +194,12 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
                         qid, 0, 0, 0);
 
     // ---- 3. 释放资源（内嵌数据无需释放，只释放外部 ring）----
-    if (sqs[qid].sq_ring.vpn != 0) {
-        FreePagesAllocator::free(sqs[qid].sq_ring.pbase(),
-                                 sqs[qid].sq_ring.byte_cnt());
-        sqs[qid].sq_ring.vpn = 0;
+    if (sqs[qid].sq_ring != 0) {
+        FreePagesAllocator::free(sqs[qid].sq_ring,
+                                 align_up((uint32_t)sqs[qid].num_of_entries * SQ_ENTRY_SIZE, 4096));
+        sqs[qid].sq_ring = 0;
     }
-    sqs[qid] = sq_complex{};
+    sqs[qid] = sq_complex_t{};
 
     return r;
 }
@@ -249,14 +245,13 @@ NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
 NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
                                                        uint16_t iocq_count)
 {
-    bsp_kout << "[NVMe] queue negotiation: req iosq="
-             << (uint32_t)iosq_count
-             << " iocq=" << (uint32_t)iocq_count << kendl;
+    pr_info("[NVMe] queue negotiation: req iosq=%u iocq=%u\n",
+            (uint32_t)iosq_count, (uint32_t)iocq_count);
 
     // ---- 1. Set Features Number of Queues ----
     NVMe::command_result_t r = set_features_num_queues(iosq_count, iocq_count);
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-        bsp_kout << "[NVMe] set_features_num_queues FAILED" << kendl;
+        pr_err("[NVMe] set_features_num_queues FAILED\n");
         return r;
     }
 
@@ -264,11 +259,10 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
     for (uint16_t qid = 1; qid <= iocq_count; qid++) {
         r = create_io_cq(qid, IO_CQ_ENTRY_COUNT, true);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            bsp_kout << "[NVMe] create_io_cq qid="
-                     << (uint32_t)qid << " failed" << kendl;
+            pr_err("[NVMe] create_io_cq qid=%u failed\n", (uint32_t)qid);
             continue;
         }
-        bsp_kout << "[NVMe] CQ " << (uint32_t)qid << " created" << kendl;
+        pr_info("[NVMe] CQ %u created\n", (uint32_t)qid);
     }
 
     // ---- 3. 创建 I/O SQ (sqid 1..iosq_count), round-robin -> CQ ----
@@ -278,15 +272,13 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
         r = create_io_sq(sqid, IO_SQ_ENTRY_COUNT, cqid,
                           NVMe::io_queue::SQ_PRIO_HIGH);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            bsp_kout << "[NVMe] create_io_sq sqid="
-                     << (uint32_t)sqid << " failed" << kendl;
+            pr_err("[NVMe] create_io_sq sqid=%u failed\n", (uint32_t)sqid);
             continue;
         }
-        bsp_kout << "[NVMe] SQ " << (uint32_t)sqid
-                 << " (->CQ " << (uint32_t)cqid << ") created" << kendl;
+        pr_info("[NVMe] SQ %u (->CQ %u) created\n", (uint32_t)sqid, (uint32_t)cqid);
     }
 
-    bsp_kout << "[NVMe] io_queue_init done" << kendl;
+    pr_info("[NVMe] io_queue_init done\n");
     return NVMe::command_result_t{};
 }
 
@@ -297,11 +289,10 @@ NVMe::command_result_t NVMe_Controller::io_queue_free()
 {
     // ---- 1. 删除所有 I/O SQ ----
     for (uint16_t qid = 1; qid < sq_count; qid++) {
-        if (sqs[qid].sq_ring.vpn == 0) continue;
+        if (sqs[qid].sq_ring == 0) continue;
         NVMe::command_result_t r = delete_io_sq(qid);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            bsp_kout << "[NVMe] delete_io_sq qid="
-                     << (uint32_t)qid << " failed" << kendl;
+            pr_err("[NVMe] delete_io_sq qid=%u failed\n", (uint32_t)qid);
         }
     }
 
@@ -310,8 +301,7 @@ NVMe::command_result_t NVMe_Controller::io_queue_free()
         if (cqs[qid].cq_ring.vpn == 0) continue;
         NVMe::command_result_t r = delete_io_cq(qid);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            bsp_kout << "[NVMe] delete_io_cq qid="
-                     << (uint32_t)qid << " failed" << kendl;
+            pr_err("[NVMe] delete_io_cq qid=%u failed\n", (uint32_t)qid);
         }
     }
 

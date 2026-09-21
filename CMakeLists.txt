@@ -170,6 +170,7 @@ add_executable(kernel.elf
     src/utils/kcirclebufflogMgr.cpp
     src/utils/kcirclebufflogMgr_v2.cpp
     src/utils/init_printk.cpp
+    src/utils/printk.cpp
     src/utils/boot_cfg.cpp
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp

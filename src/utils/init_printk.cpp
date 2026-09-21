@@ -24,6 +24,7 @@
 #include "util/textConsole.h"            // textconsole_GoP
 #include "boot/boot_cfg.h"               // g_boot_cfg（文本后端开关）
 #include "ktime.h"                       // ktime::get_microsecond_stamp
+#include "util/printk.h"                 // klog::LOG_LINE_MAX / vprintkv2
 
 // —— 时基符号（extern "C"，kcirclebufflogMgr / printk 均声明此符号）——
 extern "C" uint64_t now_ts_us() { return ktime::get_microsecond_stamp(); }
@@ -52,6 +53,9 @@ uint32_t build_text_prefix(char* out, uint32_t cap, uint64_t ts_us, uint64_t seq
 }
 
 }  // anonymous namespace
+
+// 继承环句柄（供 runtime printk（klog::printk）落地）
+DmesgRingBuffer_v2* kernel_ring() { return g_ring; }
 
 // ─────────────────────────── bringup ───────────────────────────
 void init_printk_bringup()

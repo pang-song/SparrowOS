@@ -1,148 +1,57 @@
 // ════════════════════════════════════════════════════════════════
-// printk.cpp — kernel.elf 的日志面层（sink + 前缀 + 面层）
+// printk.cpp — kernel.elf runtime 日志面层（ring-only，显式 level arg0）
 //
-// 职责边界（刻意收窄）：
-//   · 纯格式化核心 vprintkv2 已独立成 TU：src/utils/vprintkv2.cpp（freestanding，双向共用）；
-//   · 本文件只管 kernel.elf 特有的事：level/ts 元数据、单 sink 落地方言、前缀渲染、面层宏。
-//
-// 唯一外部依赖：now_ts_us()（extern "C"，谁接入谁提供）与 lock.h 的自旋锁。
-// init.elf 走自己的面层（src/init/util/printk.cpp），与本文无耦合。
+// 参照 init_printk（src/utils/init_printk.cpp）：同一 formatter（klog::vprintkv2）、
+// 同一条继承环（kernel_ring() → g_ring）。差别只在：
+//   · level 作为 arg0 显式传入（写进环记录头的 level 字段）；
+//   · 后端【只向 g_ring 落账】——无 UART / GOP 广播（那是 boot 面层 init_printk 的事）；
+//   · runtime 有并发：写环临界区必须 irq-save —— 先 interrupt_guard 关中断，
+//     再 spinlock guard 上锁（NVMe AER 等 IRQ 上下文也会调 printk）。
+// 单行上限 = klog::LOG_LINE_MAX（随 util/vprintkv2.h 双向共用）。
 // ════════════════════════════════════════════════════════════════
 #include "util/printk.h"
+#include "util/init_printk.h"      // kernel_ring() → 继承环句柄 g_ring
+#include "kcirclebufflogMgr.h"     // DmesgRingBuffer_v2 / log_record_head_compressed
 
 namespace klog
 {
 
-// ─────────────────────────── 内部工具 ───────────────────────────
-
 namespace
 {
-
-const char* level_name(level_t l)
-{
-    switch (l)
-    {
-        case level_code::INFO:    return "INFO";
-        case level_code::NOTICE:  return "NOTICE";
-        case level_code::WARNING: return "WARN";
-        case level_code::ERROR:   return "ERROR";
-        case level_code::FATAL:   return "FATAL";
-        default:                  return "?";
-    }
+// 串行化对继承环的写入。刻意【独立于环句柄】：环未 bringup（kernel_ring()==null）
+// 时仍要能安全出入临界区，故不能拿环自身的 lock（那时无环可锁）。
+spinlock_cpp_t g_printk_lock;
 }
-
-// 十进制串（低位在前）便于前缀渲染复用
-uint32_t u_to_dec(uint64_t v, char* tmp)
-{
-    uint32_t i = 0;
-    if (v == 0) { tmp[i++] = '0'; return i; }
-    while (v) { tmp[i++] = char('0' + v % 10); v /= 10; }
-    return i;
-}
-
-}  // anonymous namespace
-
-// ─────────────────────── render_prefix_plain ───────────────────────
-
-uint32_t render_prefix_plain(void* self, char* buf, uint64_t cap,
-                             level_t level, uint64_t ts_us)
-{
-    (void)self;
-    char tmp[64];
-    uint64_t n = 0;
-    auto put  = [&](char c) { if (n < sizeof(tmp)) tmp[n] = c; ++n; };
-
-    if (ts_us != 0)
-    {
-        put('[');
-        uint32_t sec = (uint32_t)(ts_us / 1000000ull);
-        uint32_t us  = (uint32_t)(ts_us % 1000000ull);
-
-        char d[12]; uint32_t dl = u_to_dec(sec, d);           // 低位在前
-        for (uint32_t i = dl; i < 6; ++i) put(' ');           // 秒右对齐宽 6
-        for (uint32_t i = dl; i > 0; --i) put(d[i - 1]);
-        put('.');
-        char u[6];
-        for (int i = 5; i >= 0; --i) { u[i] = char('0' + us % 10); us /= 10; }
-        for (int i = 0; i < 6; ++i) put(u[i]);
-        put(']'); put(' ');
-    }
-
-    const char* nm = level_name(level);
-    uint32_t nl = 0;
-    while (nm[nl]) { put(nm[nl]); ++nl; }
-    for (uint32_t i = nl; i < 5; ++i) put(' ');               // 等级左对齐宽 5
-    put(' ');
-
-    uint64_t m = (n < cap) ? n : cap;
-    for (uint64_t i = 0; i < m; ++i) buf[i] = tmp[i];
-    return (uint32_t)m;
-}
-
-// ─────────────────────────── vprintk ───────────────────────────
-
-void vprintk(level_t level, const log_sink* sink, const char* fmt, va_list ap)
-{
-    if (!sink || !sink->render_prefix || !sink->emit) return;
-
-    char buf[LOG_LINE_MAX];
-    uint64_t ts = now_ts_us();
-
-    spinlock_interrupt_about_guard guard(*sink->sink_lock);
-
-    uint64_t n = sink->render_prefix(sink->self, buf, LOG_LINE_MAX, level, ts);
-    if (n > LOG_LINE_MAX) n = LOG_LINE_MAX;
-    uint64_t room = LOG_LINE_MAX - n;
-
-    uint64_t res = vprintkv2(fmt, ap, buf + n, (uint32_t)room);   // 核心：纯格式化
-    uint32_t wb  = (uint32_t)(res & 0xFFFFFFFFu);                 // 实际写入字节数
-    bool     ovf = (res >> 63) & 1u;                              // 截断标志
-
-    uint64_t stored = 0;
-    if (wb > 0 && room > 0)
-    {
-        stored = wb;
-        if (ovf)   // 截断 → 尾部盖 "...[truncated]" 标记
-        {
-            static const char MK[] = "...[truncated]";
-            const uint64_t mk = sizeof(MK) - 1;
-            if (room > mk + 1)
-            {
-                stored = room - 1 - mk;
-                for (uint64_t i = 0; i < mk; ++i) buf[n + stored + i] = MK[i];
-                stored += mk;
-            }
-        }
-    }
-
-    sink->emit(sink->self, buf, n + stored);
-}
-
-// ─────────────────────────── 面层 ───────────────────────────
-
-static const log_sink* g_default_sink = nullptr;
-
-void set_default_sink(const log_sink* sink) { g_default_sink = sink; }
-const log_sink* get_default_sink()          { return g_default_sink; }
 
 void printk(level_t level, const char* fmt, ...)
 {
-    const log_sink* s = g_default_sink;
-    if (!s) return;
+    // 1) 唯一 formatter：纯内存变换，无锁/无分配/无浮点（可在 IRQ / early / panic 共用）。
+    char buf[LOG_LINE_MAX];
     va_list ap;
     va_start(ap, fmt);
-    vprintk(level, s, fmt, ap);
+    uint64_t res = vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
     va_end(ap);
-}
 
-void early_printk(const char* fmt, ...)
-{
-    const log_sink* s = g_default_sink;
-    if (!s) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vprintk(level_code::INFO, s, fmt, ap);   // early 全部 INFO（薄包装）
-    va_end(ap);
+    uint32_t n = (uint32_t)(res & 0xFFFFFFFFu);   // body 字节数（不含结尾 NUL）
+    if (n == 0) return;
+
+    DmesgRingBuffer_v2* ring = kernel_ring();
+
+    // 2) 落地临界区（irq-save + 并发安全）：先关中断，再上锁。
+    //    这样同核不会「线程持锁 → IRQ 里 printk → 同核自旋死」，异核也不会并发写环。
+    {
+        interrupt_guard                g;
+        spinlock_interrupt_about_guard l(g_printk_lock);
+
+        if (ring)
+        {
+            log_record_head_compressed h =
+                ring->record_add((uint16_t)n, (uint8_t)level);
+            ring->putsk(buf, (uint16_t)n);
+            // ring-only：ts/seq 由 record_add 写进记录头，runtime 无文本广播消费它们。
+            (void)h;
+        }
+    }
 }
 
 }  // namespace klog

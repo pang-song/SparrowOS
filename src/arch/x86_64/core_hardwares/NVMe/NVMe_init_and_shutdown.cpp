@@ -6,7 +6,7 @@
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
-#include <util/kout.h>
+#include <util/printk.h>
 #include <arch/x86_64/PCIe/base.h>
 #include <util/arch/x86-64/cpuid_intel.h>
 #include "Scheduler/kthread_abi.h"
@@ -128,7 +128,7 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
     KURD_t kurd;
     uint32_t hmpre_4k = *(uint32_t*)(admin_buffer.vbase() + 0x110);
     if (hmpre_4k == 0) {
-        bsp_kout << "[NVMe] HMB not recommended" << kendl;
+        pr_info("[NVMe] HMB not recommended\n");
         return NVMe::command_result_t{};
     }
 
@@ -188,8 +188,8 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
     hmb_buffer.npages = (uint64_t)page_count;
     hmb_buffer.access = KSPACE_RW_UC_ACCESS;
 
-    bsp_kout << "[NVMe] HMB enabled: " << (uint32_t)page_count
-             << " pages (" << (uint32_t)mps_units << " MPS units)" << kendl;
+    pr_info("[NVMe] HMB enabled: %u pages (%u MPS units)\n",
+            (uint32_t)page_count, (uint32_t)mps_units);
     return NVMe::command_result_t{};
 }
 
@@ -209,7 +209,7 @@ NVMe::command_result_t NVMe_Controller::hmb_free()
     FreePagesAllocator::free(hmb_buffer.pbase(), hmb_buffer.byte_cnt());
     hmb_buffer = {};
 
-    bsp_kout << "[NVMe] HMB freed" << kendl;
+    pr_info("[NVMe] HMB freed\n");
     return NVMe::command_result_t{};
 }
 NVMe_Controller::NVMe_Controller(vaddr_t ecam) : ecam(ecam)
@@ -294,50 +294,38 @@ KURD_t NVMe_Controller::second_stage_init()
     __sync_synchronize();
 
     // ---- 6. 填充 sqs[0] / cqs[0] ----
-    sqs[0].sq_ring = {
-        .vpn = reinterpret_cast<vaddr_t>(asq_va) >> 12, .ppn = asq_pa >> 12,
-        .npages = asq_bytes >> 12, .access = KSPACE_RW_UC_ACCESS };
+    sqs[0].sq_ring = asq_pa;
     cqs[0].cq_ring = {
         .vpn = reinterpret_cast<vaddr_t>(acq_va) >> 12, .ppn = acq_pa >> 12,
         .npages = acq_bytes >> 12, .access = KSPACE_RW_UC_ACCESS };
     cqs[0].num_of_entries = DEFAULT_ADMIN_QUEUE_ENTRIES;
     cqs[0].block_queue_id = bq_alloc(&cqs[0].wait_queue);
 
-    bsp_kout << "[NVMe] Controller CAP=";
-    bsp_kout.shift_hex();
-    bsp_kout << cap.value;
-    bsp_kout.shift_dec();
-    bsp_kout << " nn=" << kendl;
+    pr_info("[NVMe] Controller CAP=%lx nn=\n", (uint64_t)cap.value);
 
     // ---- 7. Identify Controller ----
     // 使用 pre_init 中分配的 admin_buffer（1 页，4096 字节）
     if (admin_buffer.vpn == 0) {
-        bsp_kout << "[NVMe] admin_buffer not allocated" << kendl;
+        pr_err("[NVMe] admin_buffer not allocated\n");
         return wrong_kurd();
     }
-    bsp_kout << "[NVMe] identify_ctrl..." << kendl;
+    pr_info("[NVMe] identify_ctrl...\n");
     NVMe::identify_ctrl_t* id_ctrl = reinterpret_cast<NVMe::identify_ctrl_t*>(admin_buffer.vbase());
     // ---- 8. MSI-X 分配 ----
     kurd = msix_vec_alloc(fast_get_processor_id(), 0);
     if (error_kurd(kurd)) {
-        bsp_kout << "[NVMe] msix_vec_alloc for admin vector failed" << kendl;
+        pr_err("[NVMe] msix_vec_alloc for admin vector failed\n");
         return kurd;
     }
     { NVMe::command_result_t r = identify_ctrl(admin_buffer.pbase());
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
         if (r.fields.result_type == NVMe::command_result_types::not_success_kurd)
             return raw_analyze(r.fields.cmd_spcify);
-        bsp_kout << "[NVMe] identify_ctrl failed" << kendl;
+        pr_err("[NVMe] identify_ctrl failed\n");
         return wrong_kurd();
     } }
 
-    bsp_kout << "[NVMe] VID=0x";
-    bsp_kout.shift_hex();
-    bsp_kout << id_ctrl->vid;
-    bsp_kout << " NN=";
-    bsp_kout.shift_dec();
-    bsp_kout << id_ctrl->nn;
-    bsp_kout << kendl;
+    pr_info("[NVMe] VID=0x%x NN=%u\n", (uint32_t)id_ctrl->vid, (uint32_t)id_ctrl->nn);
 
     // ---- 8b. 填充身份标识 ----
     identity.vid    = id_ctrl->vid;
@@ -346,11 +334,8 @@ KURD_t NVMe_Controller::second_stage_init()
     __builtin_memcpy(identity.serial, id_ctrl->sn, 20);
     __builtin_memcpy(identity.model,  id_ctrl->mn, 40);
     identity.cntlid = id_ctrl->cntlid;
-    bsp_kout << "[NVMe] Identity: 0x";
-    bsp_kout.shift_hex();
-    bsp_kout << identity.vid << ":" << identity.did;
-    bsp_kout.shift_dec();
-    bsp_kout << " cntlid=" << (uint32_t)identity.cntlid << kendl;
+    pr_info("[NVMe] Identity: 0x%x:%x cntlid=%u\n",
+            (uint32_t)identity.vid, (uint32_t)identity.did, (uint32_t)identity.cntlid);
 
     // ---- 8c. MDTS → 单次传输上限 ----
     // MDTS: 2^n × CAP.MPSMIN；0 = 无限制 → 2MB 兜底
@@ -363,9 +348,8 @@ KURD_t NVMe_Controller::second_stage_init()
             uint64_t exp = (mdts >= 32) ? (1ull << 32) : (1ull << mdts);
             max_transfer_bytes = exp * mpsmin;
         }
-        bsp_kout << "[NVMe] MDTS=" << (uint32_t)mdts
-                 << " MPSMIN=" << (uint32_t)(12 + cap.field.mps_min)
-                 << " max_transfer=" << max_transfer_bytes << kendl;
+        pr_info("[NVMe] MDTS=%u MPSMIN=%u max_transfer=%u\n",
+                (uint32_t)mdts, (uint32_t)(12 + cap.field.mps_min), max_transfer_bytes);
     }
 
     // ---- 9. I/O 队列 + HMB 初始化 ----
@@ -373,7 +357,7 @@ KURD_t NVMe_Controller::second_stage_init()
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
         if (r.fields.result_type == NVMe::command_result_types::not_success_kurd)
             return raw_analyze(r.fields.cmd_spcify);
-        bsp_kout << "[NVMe] io_queue_init failed" << kendl;
+        pr_err("[NVMe] io_queue_init failed\n");
         return wrong_kurd();
     } }
 
@@ -381,9 +365,9 @@ KURD_t NVMe_Controller::second_stage_init()
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
         if (r.fields.result_type == NVMe::command_result_types::not_success_kurd) {
             KURD_t kurd_reason = raw_analyze(r.fields.cmd_spcify);
-            bsp_kout << "[NVMe] hmb_alloc failed (KURD), continuing" << kendl;
+            pr_warn("[NVMe] hmb_alloc failed (KURD), continuing\n");
         } else {
-            bsp_kout << "[NVMe] hmb_alloc failed, continuing" << kendl;
+            pr_warn("[NVMe] hmb_alloc failed, continuing\n");
         }
     } }
 
@@ -397,10 +381,10 @@ KURD_t NVMe_Controller::second_stage_init()
         ksetmem_8(reinterpret_cast<void*>(admin_buffer.vbase()), 0, 4096*4);
         // admin_buffer.pbase 在 pre_init 中已固定，无需重复查询
 
-        bsp_kout << "[NVMe] identify_ns ns=" << (uint32_t)ns << kendl;
+        pr_info("[NVMe] identify_ns ns=%u\n", (uint32_t)ns);
         NVMe::command_result_t r_ns = identify_ns(ns, admin_buffer.pbase());
         if (r_ns.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r_ns.fields.status)) {
-            bsp_kout << "[NVMe] ns=" << (uint32_t)ns << " failed" << kendl;
+            pr_err("[NVMe] ns=%u failed\n", (uint32_t)ns);
             if (r_ns.fields.result_type == NVMe::command_result_types::not_success_kurd)
                 return raw_analyze(r_ns.fields.cmd_spcify);
             return wrong_kurd();
@@ -426,26 +410,19 @@ KURD_t NVMe_Controller::second_stage_init()
         NSs[ns - 1].ops.flush   = nvme_flush_op;
         NSs[ns - 1].ops.discard = nvme_discard_op;
 
-        bsp_kout << "[NVMe] NS " << (uint32_t)ns << ": size=";
-        bsp_kout.shift_hex();
-        bsp_kout << nsze;
-        bsp_kout.shift_dec();
-        bsp_kout << " sectors, sector_size=" << ss << kendl;
+        pr_info("[NVMe] NS %u: size=%lx sectors, sector_size=%u\n",
+                (uint32_t)ns, nsze, ss);
     }
 
     // Read CMB register info if available
     uint32_t cmbloc = head_regs->controller_memory_buffer_location;
     uint32_t cmbsz  = head_regs->controller_memory_buffer_size;
     if (cmbsz > 0) {
-        bsp_kout << "[NVMe] CMB available: LOC=0x";
-        bsp_kout.shift_hex();
-        bsp_kout << cmbloc << " SZ=0x" << cmbsz;
-        bsp_kout.shift_dec();
-        bsp_kout << kendl;
+        pr_notice("[NVMe] CMB available: LOC=0x%x SZ=0x%x\n", cmbloc, cmbsz);
     }
 
     state = NVMe::CTRL_READY;
-    bsp_kout << "[NVMe] init complete (" << (uint32_t)nn << " namespaces)" << kendl;
+    pr_info("[NVMe] init complete (%u namespaces)\n", (uint32_t)nn);
     return empty_kurd;
 }
 
@@ -459,7 +436,7 @@ KURD_t NVMe_Controller::pre_init()
 
     // sqs 数组：FreePagesAllocator::alloc（物理连续，含内嵌 complete_commands_bank / flying_slots）
     {
-        const uint64_t bytes = sizeof(sq_complex) * (logical_processor_count + 1);
+        const uint64_t bytes = sizeof(sq_complex_t) * (logical_processor_count + 1);
         const uint64_t pages = align_up(bytes, 4096) >> 12;
         KURD_t ak;
         phyaddr_t pa = FreePagesAllocator::alloc(
@@ -467,7 +444,7 @@ KURD_t NVMe_Controller::pre_init()
         if (error_kurd(ak) || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return ak;
         void* va = (void*)PHYACC_VA(pa);
         ksetmem_8(va, 0, bytes);
-        this->sqs = static_cast<sq_complex*>(va);
+        this->sqs = static_cast<sq_complex_t*>(va);
     }
     this->sq_count = logical_processor_count + 1;
     this->sqs[0].flying_slots.enable(this->sqs[0].flying_slots_raw_map, DEFAULT_ADMIN_QUEUE_ENTRIES);
@@ -679,10 +656,10 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
 
     // ---- 控制器已停止，以下安全释放主机端资源 ----
     // Free Admin queue ring
-    if (sqs[0].sq_ring.vpn != 0) {
-        FreePagesAllocator::free(sqs[0].sq_ring.pbase(),
-                                 sqs[0].sq_ring.byte_cnt());
-        sqs[0].sq_ring.vpn = 0;
+    if (sqs[0].sq_ring != 0) {
+        FreePagesAllocator::free(sqs[0].sq_ring,
+                                 align_up((uint32_t)sqs[0].num_of_entries * SQ_ENTRY_SIZE, 4096));
+        sqs[0].sq_ring = 0;
     }
     if (cqs[0].cq_ring.vpn != 0) {
         FreePagesAllocator::free(cqs[0].cq_ring.pbase(),
@@ -709,7 +686,7 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
 
     // sqs/cqs 数组分配在主窗口（PHYACC_VA），物理基址 = VA - main_window_vbase
     {
-        uint64_t bytes = align_up(sizeof(sq_complex) * sq_count, 4096);
+        uint64_t bytes = align_up(sizeof(sq_complex_t) * sq_count, 4096);
         FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes);
     }
     {

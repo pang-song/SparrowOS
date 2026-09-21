@@ -101,7 +101,7 @@ namespace NVMe {
                 uint64_t reserved:45;
                 uint64_t status : 15;
             } __attribute__((packed)) fields;
-            static_assert(sizeof(fields) == 16, "not 8 bytes");
+            static_assert(sizeof(fields) == 16, "not 16 bytes");
         uint32_t dwords[4];
     };
     inline command_result_t make_not_success_kurd(KURD_t kurd)

@@ -11,9 +11,10 @@
  *         │
  *         ▼ 可在临界区内嵌套拿 sq_lock
  *
- *    sq_lock    (sq_complex::sq_lock)
+ *    sq_lock    (sq_complex_t::sq_lock)
  *         │
- *         ├ 保护：flying_slots、tail_idx、complete_commands_bank[]
+ *         ├ 保护：flying_slots、tail_idx、block_tokens[]、complete_commands_bank[]、
+ *         │        accumulated_submit_cmds_count / accumulated_processed_cmds_count
  *         ├ 提交路径(asynchronized_cmd_submit)持有
  *         ├ 清理路径(release_cmd → sq_lock)持有
  *         └ 中断路径不会先拿 sq_lock→再拿 cq_wq_lock（禁止逆向）
@@ -21,13 +22,13 @@
  * 路径拆解：
  *
  *   [提交] asynchronized_cmd_submit
- *     sq_lock → flying_slots.set + sq_ring[cid] + complete_commands_bank[cid].cmd_spcify = entry_block_token
- *             → sq_lock.unlock()
+ *     sq_lock → flying_slots.set + sq_ring[cid] + block_tokens[cid] = entry_block_token
+ *             → submit_count++ → sq_lock.unlock()
  *     sq_dorbell_write(qid, sq.tail_idx)
  *     返回 cid
  *
  *   [等待/释放] cmd_submit_and_process
- *     block_if_equal(cq.block_queue_id, &complete_commands_bank[cid].cmd_spcify, entry_block_token)
+ *     block_if_equal(cq.block_queue_id, &block_tokens[cid], entry_block_token)
  *     release_cmd(qid,cid) → sq_lock → 清 flying_slots + 边界检查
  *     返回 command_result_t
  *
@@ -37,7 +38,7 @@
  *   [中断] cq_interrupt_handler
  *     spinlock_interrupt_about_guard(cq_wq_lock)
  *       读 CQ ring
- *       对每完成：写 complete_commands_bank[]（无需 sq_lock）
+ *       对每完成：写 complete_commands_bank[] + block_tokens[]=0 + processed_count++（持 sq_lock）
  *       pop_all()  → 放入 batch
  *     cq_wq_lock.unlock()
  *     bq_flush_pending(batch, false)
@@ -55,29 +56,56 @@
 #include "Scheduler/kthread_abi.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
-#include <util/kout.h>
+#include <memory/main_phyaddr_access_window.h>
+#include <util/printk.h>
 NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVMe::command::submit_command_common cmd)
 {
-    sq_complex& sq = sqs[qid];
+    sq_complex_t& sq = sqs[qid];
     cq_complex& cq = cqs[sq.belonged_cqid];
     uint16_t cid= asynchronized_cmd_submit(qid,cmd);
+
+    // 超时诊断快照：本次提交时刻本 SQ 的「已完成」计数（sq_lock 下读，保证一致）。
+    // 超时时用它做最粗的二分：提交之后本 SQ 是否还有别的命令完成。
+    uint64_t processed_at_submit;
+    {
+        interrupt_guard g;
+        spinlock_interrupt_about_guard l(sq.sq_lock);
+        processed_at_submit = sq.accumulated_processed_cmds_count;
+    }
 
     // [FIX-NVMe-SW] 谓词重判循环（对齐 i8042 publish_seq 的用法）。
     // cq_interrupt_handler 用 pop_all() 广播唤醒整条 CQ 等待队列，不区分 cid：
     //   · 单笔在飞时"广播"退化成点对点、恰好唤醒本 cid —— 旧写法（只判一次）看似正常；
     //   · 但同核/共享队列（qid=cpu_id+1、admin qid=0）多笔在飞时，一笔完成会伪唤醒其余
-    //     等待者；旧写法醒来不重判，直接读 bank[cid]（仍是 entry_block_token）当成功返回。
+    //     等待者；旧写法醒来不重判，直接读 block_tokens[cid]（仍是 entry_block_token）当成功返回。
     // 退出条件：res&2（超时）或 本 cid 谓词已变（真完成）。
     uint64_t res;
     do {
         res = block_if_equal(cq.block_queue_id,
-                             &sq.complete_commands_bank[cid].fields.cmd_spcify,
+                             &sq.block_tokens[cid],
                              NVMe::entry_block_token);
     } while (!(res & 2) &&
-             sq.complete_commands_bank[cid].fields.cmd_spcify == NVMe::entry_block_token);
+             sq.block_tokens[cid] == NVMe::entry_block_token);
 
     NVMe::command_result_t r;
     if(res&2){
+        // ── 超时定性（初步，仅凭两个计数器 + 本 SQ 活跃度）──
+        //   submit/processed 差值 = 在飞数；提交后 processed 有无增长 = 本 SQ 是否仍在被消费。
+        //   p > processed_at_submit：提交后仍有命令完成 → 控制器按序消费已越过若干槽
+        //                            → 本命令「已送达(被消费)但未完成」。
+        //   p == processed_at_submit：提交后本 SQ 再无完成 → 「疑似未送达 / 整队静默」。
+        uint64_t s, p;
+        {
+            interrupt_guard g;
+            spinlock_interrupt_about_guard l(sq.sq_lock);
+            s = sq.accumulated_submit_cmds_count;
+            p = sq.accumulated_processed_cmds_count;
+        }
+        const bool consumed = (p > processed_at_submit);
+        pr_err("[NVMe] cmd timeout qid=%u cid=%u submit=%lu processed=%lu%s\n",
+               (uint32_t)qid, (uint32_t)cid, s, p,
+               consumed ? " -> consumed-but-not-completed"
+                        : " -> not-consumed/queue-stalled");
         r.fields.result_type = NVMe::command_result_types::timeout;
     }else{
         ksystemramcpy(&sq.complete_commands_bank[cid],&r,16);
@@ -88,9 +116,9 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
 }
 uint16_t NVMe_Controller::asynchronized_cmd_submit(uint16_t qid, NVMe::command::submit_command_common cmd)
 {
-    sq_complex& sq = sqs[qid];
+    sq_complex_t& sq = sqs[qid];
     cq_complex& cq = cqs[sq.belonged_cqid];
-    auto* sq_ring = (NVMe::command::submit_command_common*)sq.sq_ring.vbase();
+    auto* sq_ring = (NVMe::command::submit_command_common*)PHYACC_VA(sq.sq_ring);
 
     uint16_t cid;
     {
@@ -105,7 +133,9 @@ uint16_t NVMe_Controller::asynchronized_cmd_submit(uint16_t qid, NVMe::command::
         sq.flying_slots[cid] = true;
         sq_ring[cid] = cmd;
         sq_ring[cid].fiedls.cid = cid;
-        sq.complete_commands_bank[cid].fields.cmd_spcify = NVMe::entry_block_token;
+        // 谓词与 payload 解耦：block_tokens[cid] 专职作等待谓词，不再复用 CQE 头 64 位。
+        sq.block_tokens[cid] = NVMe::entry_block_token;
+        sq.accumulated_submit_cmds_count++;
         sq.tail_idx = (sq.tail_idx + 1) % sq.num_of_entries;
     }
 
@@ -116,7 +146,7 @@ bool NVMe_Controller::release_cmd(uint16_t qid, uint64_t cid)
 {
     
         if(qid>=this->sq_count)return false;
-        sq_complex& sq = sqs[qid];
+        sq_complex_t& sq = sqs[qid];
         if(cid>=sq.num_of_entries)return false;
         interrupt_guard g;
         spinlock_interrupt_about_guard l(sq.sq_lock);
@@ -175,7 +205,11 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
                 }
             } else {
                 spinlock_interrupt_about_guard g(sqs[sq_id].sq_lock);
+                // 先落 CQE payload，再翻谓词（x86 TSO 保证 store-store 有序）：
+                // 等待者观察到 block_tokens 翻转时，完整 CQE 已可见。
                 sqs[sq_id].complete_commands_bank[cmd_id] = entry;
+                sqs[sq_id].block_tokens[cmd_id] = 0;   // 0 != entry_block_token(~0ull)
+                sqs[sq_id].accumulated_processed_cmds_count++;
             }
 
             cursor = (cursor + 1) % cq.num_of_entries;
@@ -218,7 +252,7 @@ void NVMe_Controller::aer_submit(uint16_t aer_index, KURD_t& kurd)
     cmd.fiedls.opcode = NVMe::command::admin_opcode::ASYNCHRONOUS_EVENT_REQUEST;
     cmd.fiedls.cid    = cid;
 
-    auto* sq_ring = (NVMe::command::submit_command_common*)sqs[0].sq_ring.vbase();
+    auto* sq_ring = (NVMe::command::submit_command_common*)PHYACC_VA(sqs[0].sq_ring);
     uint16_t to_write_idx = sqs[0].tail_idx;
     sqs[0].tail_idx = (sqs[0].tail_idx + 1) % sqs[0].num_of_entries;
     sq_ring[to_write_idx]=cmd;
@@ -234,47 +268,27 @@ void NVMe_Controller::aer_submit(uint16_t aer_index, KURD_t& kurd)
 // ============================================================
 void NVMe_Controller::aer_handle_error(uint32_t info)
 {
-    bsp_kout << "[NVMe] AER: Error Status event, info=0x";
-    bsp_kout.shift_hex();
-    bsp_kout << info;
-    bsp_kout.shift_dec();
-    bsp_kout << kendl;
+    pr_err("[NVMe] AER: Error Status event, info=0x%x\n", info);
 }
 
 void NVMe_Controller::aer_handle_smart_health(uint32_t info)
 {
-    bsp_kout << "[NVMe] AER: SMART/Health event, info=0x";
-    bsp_kout.shift_hex();
-    bsp_kout << info;
-    bsp_kout.shift_dec();
-    bsp_kout << kendl;
+    pr_warn("[NVMe] AER: SMART/Health event, info=0x%x\n", info);
 }
 
 void NVMe_Controller::aer_handle_notice(uint32_t info)
 {
-    bsp_kout << "[NVMe] AER: Notice event, info=0x";
-    bsp_kout.shift_hex();
-    bsp_kout << info;
-    bsp_kout.shift_dec();
-    bsp_kout << kendl;
+    pr_notice("[NVMe] AER: Notice event, info=0x%x\n", info);
 }
 
 void NVMe_Controller::aer_handle_io_cmd_specific(uint32_t info)
 {
-    bsp_kout << "[NVMe] AER: I/O Command Specific event, info=0x";
-    bsp_kout.shift_hex();
-    bsp_kout << info;
-    bsp_kout.shift_dec();
-    bsp_kout << kendl;
+    pr_warn("[NVMe] AER: I/O Command Specific event, info=0x%x\n", info);
 }
 
 void NVMe_Controller::aer_handle_one_shot(uint32_t info)
 {
-    bsp_kout << "[NVMe] AER: One Shot event, info=0x";
-    bsp_kout.shift_hex();
-    bsp_kout << info;
-    bsp_kout.shift_dec();
-    bsp_kout << kendl;
+    pr_info("[NVMe] AER: One Shot event, info=0x%x\n", info);
 }
 
 // ============================================================
@@ -282,7 +296,7 @@ void NVMe_Controller::aer_handle_one_shot(uint32_t info)
 // ============================================================
 void NVMe_Controller::start_poll_thread(uint16_t qid, KURD_t& kurd)
 {
-    bsp_kout << "[NVMe] Starting poll thread for queue " << qid << kendl;
+    pr_info("[NVMe] Starting poll thread for queue %u\n", (uint32_t)qid);
     // Poll thread implementation would go here
     // For now, this is a stub that logs the intent
 }

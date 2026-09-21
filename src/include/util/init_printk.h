@@ -35,6 +35,11 @@ void init_printk(const char* fmt, ...) KINIT_PRINTK_ATTR(1, 2);
 // 上位：认领继承的 ring_log blob 并以本窗口 VA 重绑；置就绪位。幂等。
 void init_printk_bringup();
 
+class DmesgRingBuffer_v2;
+
+// 继承环句柄（bringup 认领后非空；未就绪 nullptr）。runtime printk 的 ring sink 经它落地。
+DmesgRingBuffer_v2* kernel_ring();
+
 // 便利：printf → 调用方缓冲区（与 init_printk 共用同一 formatter；不广播、不掉环）。
 inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...) KINIT_PRINTK_ATTR(3, 4);
 

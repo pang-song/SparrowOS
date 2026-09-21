@@ -34,11 +34,6 @@ public:
         NVMe_Controller* controller;
     };
 
-    struct sq_rq_t {
-        NVMe::command::complete_command_common sq_entry;
-        uint64_t block_token;
-    };
-
 private:
     NVMe::ctrl_state_t state;
     static KURD_t default_kurd();
@@ -92,16 +87,19 @@ private:
     } __attribute__((packed));
     static_assert(sizeof(head_regs_t) == 0x1000, "head_regs size mismatch");
 
-    struct alignas(64) sq_complex {
+    struct alignas(64) sq_complex_t {
         uint16_t sqid;
         uint16_t num_of_entries;
         uint16_t belonged_cqid;
-        vm_interval sq_ring;
+        uint64_t accumulated_submit_cmds_count;
+        uint64_t accumulated_processed_cmds_count;
+        phyaddr_t sq_ring;   // SQ 物理基址；访问经 PHYACC_VA 主窗口（0 = 未分配）
         alignas(64) spinlock_cpp_t sq_lock;   // 保护 sq_bitmap、tail_idx、complete_commands_bank 的更新一致性
         uint16_t tail_idx;        // 在 sq_lock 下读写
         bitmap_base flying_slots;
         uint64_t flying_slots_raw_map[4];
-        alignas(64) NVMe::command::complete_command_common complete_commands_bank[DEFAULT_IO_SQ_ENTRY_COUNT];
+        alignas(64) uint64_t block_tokens[DEFAULT_IO_SQ_ENTRY_COUNT];
+        alignas(64) NVMe::command::complete_command_common complete_commands_bank[DEFAULT_IO_SQ_ENTRY_COUNT];//不复用，为了维护性直接新增内存即可。
     };
 
     struct alignas(64) cq_complex {
@@ -119,7 +117,7 @@ private:
          *   持有者：仅中断路径（cq_interrupt_handler）。
          *   提交/清理路径不碰此锁。
          *
-         * sq_lock：保护 sq_bitmap、tail_idx、complete_commands_bank.cmd_spcify 的更新一致性。
+         * sq_lock：保护 sq_bitmap、tail_idx、block_tokens[]（等待谓词）与 complete_commands_bank[] 的更新一致性。
          *   持有者：提交路径（asynchronized_cmd_submit / cmd_submit_and_process）与清理路径（release_cmd）。
          *
          * 禁止逆向（先 sq_lock 再 cq_wq_lock）。
@@ -129,7 +127,7 @@ private:
     };
 
     uint16_t sq_count;
-    sq_complex* sqs;
+    sq_complex_t* sqs;
     uint16_t cq_count;
     cq_complex* cqs;
     head_regs_t* head_regs;
