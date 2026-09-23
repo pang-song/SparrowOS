@@ -3,9 +3,9 @@
 #include "memory/page_frame_state_mgr.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "panic.h"
-#include "util/kout.h"
-#include "util/arch/x86-64/cpuid_intel.h"
-#include "util/init_printk.h"
+#include "log/kout.h"
+#include "arch/x86_64/cpuid_intel.h"
+#include "log/init_printk.h"
 #ifdef KERNEL_MODE
 #include "memory/kpoolmemmgr.h"
 #endif

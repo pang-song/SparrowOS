@@ -1,15 +1,15 @@
 #include "ktime.h"
 #include "util/OS_utils.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/core_hardwares/tsc.h"
 #include "arch/x86_64/core_hardwares/rtc.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "exec_env_detect.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
-#include "util/wraith_probe.h"   // WRAITH 取证：取时分派自证探针（H0/H1）
+#include "debug/wraith_probe.h"   // WRAITH 取证：取时分派自证探针（H0/H1）
 
 // ── RTC 锚定状态 ─────────────────────────────────────────────
 static bool        g_rtc_ready        = false;

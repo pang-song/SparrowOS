@@ -3,8 +3,8 @@
 #include "ktime.h"
 #include "memory/AddresSpace.h"
 #include "util/OS_utils.h"
-#include "util/kout.h"
-#include "util/wraith_probe.h"   // WRAITH 取证：取时 regs 自证探针（H1）
+#include "log/kout.h"
+#include "debug/wraith_probe.h"   // WRAITH 取证：取时 regs 自证探针（H1）
 
 HPET_driver* readonly_timer = nullptr;
 

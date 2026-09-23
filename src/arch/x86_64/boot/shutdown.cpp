@@ -6,7 +6,7 @@
 
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"       // nvme_parallel_offline_all
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // fly_ipi_send / ipi_package_t
-#include "util/arch/x86-64/cpuid_intel.h"                       // fast_get_processor_id
+#include "arch/x86_64/cpuid_intel.h"                       // fast_get_processor_id
 #include "ktime.h"                                              // ktime::get_microsecond_stamp
 #include "abi/boot.h"                                           // logical_processor_count
 

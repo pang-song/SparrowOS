@@ -2,7 +2,7 @@
 #include "Scheduler/task_pool.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "ktime.h"
 
 extern u64ka g_next_tid;

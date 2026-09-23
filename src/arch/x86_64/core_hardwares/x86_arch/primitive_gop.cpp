@@ -1,91 +1,36 @@
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
-#include "memory/FreePagesAllocator.h"
-#include "memory/all_pages_arr.h"
 #include "util/OS_utils.h"
 
+// 主 FB 指针（出生见 exec_env_prepare::init_output_subsystem）。
+RawFB_t* UEFI_inherited_gop_fb = nullptr;
 
-namespace {
-static constexpr uint64_t kPageSize = 0x1000;
+RawFB_t::RawFB_t(Info* metainf) : s_info(*metainf) {}
 
-static bool is_4k_aligned(uint64_t value) {
-    return (value & (kPageSize - 1)) == 0;
-}
-} // namespace
+RawFB_t::~RawFB_t() {}
 
-GfxPrim::Info GfxPrim::s_info = {};
-bool GfxPrim::s_ready = false;
-
-KURD_t GfxPrim::default_kurd()
+RawFB_t::Info RawFB_t::GetInfo()
 {
-    return KURD_t(
-        0,
-        0,
-        module_code::DEVICES_CORE,
-        COREHARDWARES_LOCATIONS::LOCATION_CODE_GOP_PRIMITIVE,
-        0,
-        0,
-        err_domain::CORE_MODULE
-    );
+    return s_info;
 }
 
-KURD_t GfxPrim::default_success()
+void RawFB_t::PutPixelUnsafe(Vec2i pos, uint32_t color)
 {
-    KURD_t kurd = default_kurd();
-    kurd.result = result_code::SUCCESS;
-    kurd.level = level_code::INFO;
-    return kurd;
-}
-
-KURD_t GfxPrim::default_fail()
-{
-    KURD_t kurd = default_kurd();
-    kurd = set_result_fail_and_error_level(kurd);
-    return kurd;
-}
-
-KURD_t GfxPrim::default_fatal()
-{
-    KURD_t kurd = default_kurd();
-    kurd = set_fatal_result_level(kurd);
-    return kurd;
-}
-
-KURD_t GfxPrim::Init(GlobalBasicGraphicInfoType *metainf, vm_interval interval)
-{
-    s_info.format = metainf->pixelFormat;
-    s_info.width=metainf->horizentalResolution;
-    s_info.height=metainf->verticalResolution;
-    s_info.pitch_pixels = metainf->PixelsPerScanLine;
-    s_info.fb_bytes=metainf->FrameBufferSize;
-    s_info.backbuffer = nullptr;
-    s_info.fb_vaddr=interval.vbase();
-    s_info.fb_paddr=metainf->FrameBufferBase;
-    KURD_t success=default_success();
-    success.event_code=COREHARDWARES_LOCATIONS::GOP_PRIMITIVE_DRIVERS_EVENTS::INIT;
-    s_ready=true;
-    return success;
-}
-
-void GfxPrim::PutPixelUnsafe(Vec2i pos, uint32_t color)
-{
-    if (!s_ready || s_info.fb_vaddr == 0) return;
-    
-    void* target_buffer = (s_info.backbuffer != nullptr) ? s_info.backbuffer : reinterpret_cast<void*>(s_info.fb_vaddr);
-    uint32_t* base = static_cast<uint32_t*>(target_buffer);
+    if (s_info.fb_vaddr == 0) return;
+    uint32_t* base = reinterpret_cast<uint32_t*>(s_info.fb_vaddr);
     base[static_cast<uint64_t>(pos.y) * s_info.pitch_pixels + static_cast<uint64_t>(pos.x)] = color;
 }
 
-void GfxPrim::PutPixel(Vec2i pos, uint32_t color)
+void RawFB_t::PutPixel(Vec2i pos, uint32_t color)
 {
-    if (!s_ready || s_info.fb_vaddr == 0) return;
+    if (s_info.fb_vaddr == 0) return;
     if (pos.x < 0 || pos.y < 0) return;
     if (static_cast<uint32_t>(pos.x) >= s_info.width || static_cast<uint32_t>(pos.y) >= s_info.height) return;
     PutPixelUnsafe(pos, color);
 }
 
-void GfxPrim::DrawHLine(Vec2i pos, int len, uint32_t color)
+void RawFB_t::DrawHLine(Vec2i pos, int len, uint32_t color)
 {
-    if (!s_ready || s_info.fb_vaddr == 0) return;
+    if (s_info.fb_vaddr == 0) return;
     if (pos.y < 0 || static_cast<uint32_t>(pos.y) >= s_info.height) return;
     if (len == 0) return;
 
@@ -101,8 +46,7 @@ void GfxPrim::DrawHLine(Vec2i pos, int len, uint32_t color)
     if (x0 < 0) x0 = 0;
     if (x1 >= static_cast<int>(s_info.width)) x1 = static_cast<int>(s_info.width) - 1;
 
-    void* target_buffer = (s_info.backbuffer != nullptr) ? s_info.backbuffer : reinterpret_cast<void*>(s_info.fb_vaddr);
-    uint32_t* base = static_cast<uint32_t*>(target_buffer);
+    uint32_t* base = reinterpret_cast<uint32_t*>(s_info.fb_vaddr);
     uint64_t row = static_cast<uint64_t>(pos.y) * s_info.pitch_pixels;
     uint32_t* start = base + row + static_cast<uint64_t>(x0);
     uint32_t count = static_cast<uint32_t>(x1 - x0 + 1);
@@ -110,9 +54,9 @@ void GfxPrim::DrawHLine(Vec2i pos, int len, uint32_t color)
     ksetmem_64(start, color64, static_cast<uint64_t>(count) * sizeof(uint32_t));
 }
 
-void GfxPrim::DrawVLine(Vec2i pos, int len, uint32_t color)
+void RawFB_t::DrawVLine(Vec2i pos, int len, uint32_t color)
 {
-    if (!s_ready || s_info.fb_vaddr == 0) return;
+    if (s_info.fb_vaddr == 0) return;
     if (pos.x < 0 || static_cast<uint32_t>(pos.x) >= s_info.width) return;
     if (len == 0) return;
 
@@ -128,16 +72,15 @@ void GfxPrim::DrawVLine(Vec2i pos, int len, uint32_t color)
     if (y0 < 0) y0 = 0;
     if (y1 >= static_cast<int>(s_info.height)) y1 = static_cast<int>(s_info.height) - 1;
 
-    void* target_buffer = (s_info.backbuffer != nullptr) ? s_info.backbuffer : reinterpret_cast<void*>(s_info.fb_vaddr);
-    uint32_t* base = static_cast<uint32_t*>(target_buffer);
+    uint32_t* base = reinterpret_cast<uint32_t*>(s_info.fb_vaddr);
     for (int y = y0; y <= y1; ++y) {
         base[static_cast<uint64_t>(y) * s_info.pitch_pixels + static_cast<uint64_t>(pos.x)] = color;
     }
 }
 
-void GfxPrim::FillRect(Vec2i pos, Vec2i size, uint32_t color)
+void RawFB_t::FillRect(Vec2i pos, Vec2i size, uint32_t color)
 {
-    if (!s_ready || s_info.fb_vaddr == 0) return;
+    if (s_info.fb_vaddr == 0) return;
     if (size.x <= 0 || size.y <= 0) return;
 
     int x0 = pos.x;
@@ -154,8 +97,7 @@ void GfxPrim::FillRect(Vec2i pos, Vec2i size, uint32_t color)
     if (y1 >= static_cast<int>(s_info.height)) y1 = static_cast<int>(s_info.height) - 1;
 
     const uint32_t row_len = static_cast<uint32_t>(x1 - x0 + 1);
-    void* target_buffer = (s_info.backbuffer != nullptr) ? s_info.backbuffer : reinterpret_cast<void*>(s_info.fb_vaddr);
-    uint32_t* base = static_cast<uint32_t*>(target_buffer);
+    uint32_t* base = reinterpret_cast<uint32_t*>(s_info.fb_vaddr);
     uint64_t color64 = (static_cast<uint64_t>(color) << 32) | color;
     for (int y = y0; y <= y1; ++y) {
         uint32_t* row = base + static_cast<uint64_t>(y) * s_info.pitch_pixels + static_cast<uint64_t>(x0);
@@ -163,9 +105,9 @@ void GfxPrim::FillRect(Vec2i pos, Vec2i size, uint32_t color)
     }
 }
 
-void GfxPrim::MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color)
+void RawFB_t::MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color)
 {
-    if (!s_ready || s_info.fb_vaddr == 0) return;
+    if (s_info.fb_vaddr == 0) return;
     if (dy <= 0) return;
     if (size.x <= 0 || size.y <= 0) return;
 
@@ -192,9 +134,7 @@ void GfxPrim::MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color)
     const uint64_t row_bytes = static_cast<uint64_t>(row_len) * sizeof(uint32_t);
     const uint64_t pitch_bytes = static_cast<uint64_t>(s_info.pitch_pixels) * sizeof(uint32_t);
 
-    // 统一使用目标缓冲区（backbuffer 或 fb_vaddr）
-    void* target_buffer = (s_info.backbuffer != nullptr) ? s_info.backbuffer : reinterpret_cast<void*>(s_info.fb_vaddr);
-    uint8_t* base = static_cast<uint8_t*>(target_buffer);
+    uint8_t* base = reinterpret_cast<uint8_t*>(s_info.fb_vaddr);
 
     // 从下往上复制，避免数据覆盖问题
     for (int y = 0; y < height - dy; ++y) {
@@ -212,9 +152,9 @@ void GfxPrim::MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color)
     }
 }
 
-void GfxPrim::Blit(Vec2i pos, const GfxImage* img)
+void RawFB_t::Blit(Vec2i pos, const GfxImage* img)
 {
-    if (!s_ready || s_info.fb_vaddr == 0 || img == nullptr || img->pixels == nullptr) return;
+    if (s_info.fb_vaddr == 0 || img == nullptr || img->pixels == nullptr) return;
     if (img->width == 0 || img->height == 0 || img->stride_bytes == 0) return;
 
     int x0 = pos.x;
@@ -246,8 +186,7 @@ void GfxPrim::Blit(Vec2i pos, const GfxImage* img)
     const uint64_t src_row_bytes = static_cast<uint64_t>(img->stride_bytes);
     const uint64_t dst_pitch_bytes = static_cast<uint64_t>(s_info.pitch_pixels) * bytes_per_pixel;
 
-    void* target_buffer = (s_info.backbuffer != nullptr) ? s_info.backbuffer : reinterpret_cast<void*>(s_info.fb_vaddr);
-    uint8_t* dst_base = static_cast<uint8_t*>(target_buffer);
+    uint8_t* dst_base = reinterpret_cast<uint8_t*>(s_info.fb_vaddr);
     uint8_t* dst = dst_base + static_cast<uint64_t>(y0) * dst_pitch_bytes + static_cast<uint64_t>(x0) * bytes_per_pixel;
     const uint8_t* src = src_base + static_cast<uint64_t>(src_y0) * src_row_bytes + static_cast<uint64_t>(src_x0) * bytes_per_pixel;
 
@@ -257,76 +196,4 @@ void GfxPrim::Blit(Vec2i pos, const GfxImage* img)
         src += src_row_bytes;
         dst += dst_pitch_bytes;
     }
-}
-
-KURD_t GfxPrim::enable_ram_buffer() {
-    KURD_t kurd = KURD_t();
-    s_info.backbuffer = __wrapped_pgs_valloc(&kurd, align_up(s_info.fb_bytes, 4096) / 4096, page_state_t::kernel_pinned, 21);
-    return kurd;
-}
-
-void GfxPrim::Flush()
-{
-    // 如果没有 backbuffer，不需要 flush（直接写入硬件）
-    if (!s_ready || s_info.fb_vaddr == 0 || s_info.backbuffer == nullptr) return;
-    ksystemramcpy(s_info.backbuffer, reinterpret_cast<void*>(s_info.fb_vaddr), s_info.fb_bytes);
-    asm volatile("sfence" ::: "memory");
-}
-
-void GfxPrim::FlushRect(Vec2i pos, Vec2i size)
-{
-    // 如果没有 backbuffer，不需要 flush（直接写入硬件）
-    if (!s_ready || s_info.fb_vaddr == 0 || s_info.backbuffer == nullptr) return;
-    if (size.x <= 0 || size.y <= 0) return;
-
-    int x0 = pos.x;
-    int y0 = pos.y;
-    int x1 = pos.x + size.x - 1;
-    int y1 = pos.y + size.y - 1;
-
-    if (x1 < 0 || y1 < 0) return;
-    if (x0 >= static_cast<int>(s_info.width) || y0 >= static_cast<int>(s_info.height)) return;
-
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= static_cast<int>(s_info.width)) x1 = static_cast<int>(s_info.width) - 1;
-    if (y1 >= static_cast<int>(s_info.height)) y1 = static_cast<int>(s_info.height) - 1;
-
-    const uint32_t copy_w = static_cast<uint32_t>(x1 - x0 + 1);
-    const uint32_t copy_h = static_cast<uint32_t>(y1 - y0 + 1);
-    if (copy_w == 0 || copy_h == 0) return;
-
-    const uint32_t bytes_per_pixel = 4;
-    const uint64_t row_bytes = static_cast<uint64_t>(copy_w) * bytes_per_pixel;
-    const uint64_t pitch_bytes = static_cast<uint64_t>(s_info.pitch_pixels) * bytes_per_pixel;
-
-    uint8_t* src = static_cast<uint8_t*>(s_info.backbuffer)
-        + static_cast<uint64_t>(y0) * pitch_bytes
-        + static_cast<uint64_t>(x0) * bytes_per_pixel;
-    uint8_t* dst = reinterpret_cast<uint8_t*>(s_info.fb_vaddr)
-        + static_cast<uint64_t>(y0) * pitch_bytes
-        + static_cast<uint64_t>(x0) * bytes_per_pixel;
-
-    for (uint32_t row = 0; row < copy_h; ++row) {
-        ksystemramcpy(src, dst, row_bytes);
-        src += pitch_bytes;
-        dst += pitch_bytes;
-    }
-    asm volatile("sfence" ::: "memory");
-}
-
-bool GfxPrim::Ready()
-    
-{
-    return s_ready;
-}
-
-const GfxPrim::Info GfxPrim::GetInfo()
-{
-    return s_info;
-}
-
-void* GfxPrim::BackBuffer()
-{
-    return s_info.backbuffer;
 }

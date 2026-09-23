@@ -1,10 +1,10 @@
 #include "memory/kpoolmemmgr.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "util/OS_utils.h"
 #include "memory/AddresSpace.h"
 #include "memory/phygpsmemmgr.h"
 #include "memory/FreePagesAllocator.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "uutils/json_prasers.h"
 #include <unistd.h>
 #include <vector>

@@ -12,11 +12,11 @@
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
 #include "arch/x86_64/core_hardwares/PortDriver.h"
 #include "16x32AsciiCharacterBitmapSet.h"
-#include "util/textConsole.h"
-#include "util/kout.h"
+#include "console/textConsole.h"
+#include "log/kout.h"
 #include "util/OS_utils.h"
-#include "util/kptrace.h"
-#include "util/init_printk.h"          // kernel 启动期日志面层（bsp_kout 接替者）
+#include "debug/kptrace.h"
+#include "log/init_printk.h"          // kernel 启动期日志面层（bsp_kout 接替者）
 #include "boot/boot_cfg.h"           // 启动期 override 字典
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "KImage_Introspection.h"
@@ -148,8 +148,12 @@ static void init_panic_early_support(void)
 // 输出子系统初始化：
 //   ① read/deal 三个必需资产：ring_log / gop_framebuffer / gop_info
 //     模式：read 直读 → 调用方自拷 → deal 标记（deal 后 entry 悬垂）
-//   ② 输出链路：GfxPrim 就绪 → textconsole → serial → kout
+//   ② 输出链路：RawFB 就位 → textconsole → serial → kout
 // 本函数仍处摸黑阶段，失败一律 boot_halt 裸停机。
+
+// 主 RawFB 的对象存储：全局 C++ 构造被禁 → .bss + placement new 出生（见下）。
+alignas(RawFB_t) static uint8_t g_primary_rawfb_storage[sizeof(RawFB_t)];
+
 static void init_output_subsystem(void)
 {
     // 环转生：认领继承自 init.elf 的 ring_log blob，以本窗口 VA 重绑同一条 v2 环。
@@ -163,8 +167,19 @@ static void init_output_subsystem(void)
         if (!e) boot_halt(SRC_LOC());
         gop_info = *(GlobalBasicGraphicInfoType*)e->data;
         g_asset_table->deal(asset_names::gop_info);
-        if (error_kurd(GfxPrim::Init(&gop_info, gop_fb)))
+
+        // 把 UEFI 铺好的路接上：填 RawFB_t::Info → placement new 出主 FB。
+        // 约束：此后任何 UEFI_inherited_gop_fb 使用者（textconsole 等）才可用。
+        RawFB_t::Info fb_info = {};
+        fb_info.width        = gop_info.horizentalResolution;
+        fb_info.height       = gop_info.verticalResolution;
+        fb_info.pitch_pixels = gop_info.PixelsPerScanLine;
+        fb_info.format       = gop_info.pixelFormat;
+        fb_info.fb_paddr     = gop_info.FrameBufferBase;
+        fb_info.fb_vaddr     = gop_fb.vbase();
+        if (fb_info.fb_vaddr == 0 || fb_info.width == 0 || fb_info.height == 0)
             boot_halt(SRC_LOC());
+        UEFI_inherited_gop_fb = new (g_primary_rawfb_storage) RawFB_t(&fb_info);
     }
 
     {

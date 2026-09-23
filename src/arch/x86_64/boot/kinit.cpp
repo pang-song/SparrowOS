@@ -1,13 +1,13 @@
 #include "arch/x86_64/core_hardwares/PortDriver.h"
 #include "arch/x86_64/mem_init.h"
-#include "util/debug_tmp_ring_buff.h"   // interrupt_log_ring（IRQ-safe 断言/日志环）
+#include "log/debug_tmp_ring_buff.h"   // interrupt_log_ring（IRQ-safe 断言/日志环）
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "memory/FreePagesAllocator.h"            // FreePagesAllocator::alloc（4MiB 环内存）
 #include "memory/main_phyaddr_access_window.h"    // PHYACC_VA（主窗口直映射重链）
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
-#include "util/textConsole.h"
-#include "util/init_printk.h"   // 启动期日志（bsp_kout 接替者）
+#include "console/textConsole.h"
+#include "log/init_printk.h"   // 启动期日志（bsp_kout 接替者）
 #include "boot/kthread_ymir.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 #include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler / global_schedulers

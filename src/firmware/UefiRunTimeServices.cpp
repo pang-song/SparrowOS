@@ -1,6 +1,6 @@
 #include "firmware/UefiRunTimeServices.h"
 #include "util/OS_utils.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "memory/memory_base.h"
 #include "memory/AddresSpace.h"
 #include "abi/os_error_definitions.h"

@@ -1,7 +1,7 @@
 #include "arch/x86_64/abi/pgtable45.h"
 #include "memory/memory_base.h"
 #include "init/page_allocator_v2.h"
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 #pragma once
 struct vinterval{
     uint64_t phybase;

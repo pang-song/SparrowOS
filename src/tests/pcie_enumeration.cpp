@@ -1,6 +1,6 @@
 #include "memory/AddresSpace.h"
 #include "arch/x86_64/PCIe/prased.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "firmware/ACPI_MCFG.h"
 #include <fcntl.h>
 #include <sys/stat.h>

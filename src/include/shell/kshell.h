@@ -1,6 +1,6 @@
 #pragma once
-#include "util/kshell_commands.h"
-#include "util/Ktemplats.h"
+#include "shell/kshell_commands.h"
+#include "lib/Ktemplats.h"
 #include "abi/os_error_definitions.h"
 namespace INFR_LOCATIONS{
     constexpr uint8_t KSHELL = 0x01;

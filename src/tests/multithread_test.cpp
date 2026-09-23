@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <string_view>
 #include <util/OS_utils.h>
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 #include "util/lock.h"
 
 constexpr uint32_t arr_count = 0x1000;

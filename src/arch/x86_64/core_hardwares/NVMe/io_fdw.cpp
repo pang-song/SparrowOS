@@ -6,8 +6,8 @@
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
-#include <util/kout.h>
-#include <util/arch/x86-64/cpuid_intel.h>
+#include <log/kout.h>
+#include <arch/x86_64/cpuid_intel.h>
 
 // ============================================================
 // 命令特定数据结构

@@ -11,8 +11,8 @@
 // 依赖：exec_log_slice（切片）、DmesgRingBuffer_v2（会话持久环）、
 //       Ktemplats::RBTree（命令表）、OS_utils（内核串/mem 工具）。
 // ════════════════════════════════════════════════════════════════
-#include "util/kshell_v2.h"
-#include "util/exec_log_slice.h"
+#include "shell/kshell_v2.h"
+#include "log/exec_log_slice.h"
 #include "util/OS_utils.h"
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
 

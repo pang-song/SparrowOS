@@ -26,11 +26,11 @@
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
-#include "util/arch/x86-64/cpuid_intel.h"
-#include "util/kout.h"
-#include "util/rb_map.h"
+#include "arch/x86_64/cpuid_intel.h"
+#include "log/kout.h"
+#include "lib/rb_map.h"
 #include "memory/FreePagesAllocator.h"
-#include "util/wraith_probe.h"   // WRAITH 首爆取证：帧自证 / 留证环
+#include "debug/wraith_probe.h"   // WRAITH 首爆取证：帧自证 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
 extern rb_map<bq_id_t, block_queue*> container;
 extern spinrwlock_cpp_t container_lock;

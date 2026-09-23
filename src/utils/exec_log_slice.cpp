@@ -12,8 +12,8 @@
 //   · ::operator new / ::operator delete（内核 out_surfaces.cpp / init_heap_v3.cpp 提供）
 // 无锁、无 STL、无 I/O。
 // ════════════════════════════════════════════════════════════════
-#include "util/exec_log_slice.h"
-#include "util/vprintkv2.h"   // klog::vprintkv2 / klog::LOG_LINE_MAX
+#include "log/exec_log_slice.h"
+#include "log/vprintkv2.h"   // klog::vprintkv2 / klog::LOG_LINE_MAX
 
 #include <new>                // ::operator new / ::operator delete
 #include <cstdarg>

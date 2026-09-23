@@ -1,15 +1,15 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "firmware/ACPI_APIC.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "ktime.h"
-#include "util/arch/x86-64/cpuid_intel.h"
-#include "util/textConsole.h"
+#include "arch/x86_64/cpuid_intel.h"
+#include "console/textConsole.h"
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
-#include "util/init_printk.h"
+#include "log/init_printk.h"
 
 /* ── 全局：x2APIC ID → gs_complex_t 映射表 ──────────────────────
  * 由 ap_init_one_by_one 的第一遍扫描分配，第二遍填值。
@@ -331,7 +331,6 @@ extern "C" KURD_t ap_init_one_by_one()
         asm volatile("sfence");
 
         init_printk("APs_bringup: SIPI to APIC %u (id=%u)", (unsigned)proc.apicid, (unsigned)pid);
-        GfxPrim::Flush();
 
         x2apic::x2apic_driver::raw_send_ipi(icr_sipi);
 

@@ -1,7 +1,7 @@
 #include "memory/memory_base.h"
 #include "util/OS_utils.h"
 #include "abi/os_error_definitions.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "panic.h"
 #include "memory/kpoolmemmgr.h"
 #ifdef TEST_MODE
@@ -11,10 +11,10 @@
 #include "memory/AddresSpace.h"
 #include "memory/all_pages_arr.h"
 #include "firmware/ACPI_APIC.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "memory/FreePagesAllocator.h"
-#include "util/kptrace.h"
+#include "debug/kptrace.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include <cstring>

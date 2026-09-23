@@ -9,8 +9,8 @@
 //   5. 汇总对比表
 // ════════════════════════════════════════════════════════════════
 
-#include "util/BCB_fnd_DeepFirst.h"
-#include "util/BCB_fnd_ShallowFirst.h"
+#include "memory/BCB_fnd_DeepFirst.h"
+#include "memory/BCB_fnd_ShallowFirst.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

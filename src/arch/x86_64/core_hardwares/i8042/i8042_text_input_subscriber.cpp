@@ -1,8 +1,8 @@
 #include <arch/x86_64/core_hardwares/i8042.h>
 #include <memory/AddresSpace.h>
 #include <panic.h>
-#include <util/kptrace.h>
-#include <util/kout.h>
+#include <debug/kptrace.h>
+#include <log/kout.h>
 #include <string.h>
 
 // ============================================================

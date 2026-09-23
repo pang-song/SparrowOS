@@ -3,8 +3,8 @@
 #include <memory/FreePagesAllocator.h>          // FPA：char 环分配
 #include <memory/main_phyaddr_access_window.h>  // PHYACC_VA：内核可写视图
 #include <panic.h>
-#include <util/kptrace.h>
-#include <util/kout.h>
+#include <debug/kptrace.h>
+#include <log/kout.h>
 u16ka i8042_char_event_tail_idx;
 u64ka i8042_char_publish_seq;
 u64ka i8042_char_drop_count;

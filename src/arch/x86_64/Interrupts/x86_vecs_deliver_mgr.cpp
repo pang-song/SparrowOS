@@ -2,11 +2,11 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
-#include "util/kptrace.h"
-#include "util/kout.h"
+#include "debug/kptrace.h"
+#include "log/kout.h"
 #include "Scheduler/kthread_abi.h"
 #include "memory/all_pages_arr.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
@@ -14,7 +14,7 @@
 #include "ktime.h"
 #include "util/lock.h"
 #include "exec_env_detect.h"
-#include "util/wraith_probe.h"   // WRAITH 首爆取证：中断→resched 链路留证
+#include "debug/wraith_probe.h"   // WRAITH 首爆取证：中断→resched 链路留证
 
 #include "arch/x86_64/intel_processor_trace.h"
 bool fred_support_catch_bit;//在vec_demux_init (kernel早期 初始向量解复器 置函数)中bsp测量是否支持fred,若支持则此bit置1,并且ap直接根据这个bit决定是否初始化fred。

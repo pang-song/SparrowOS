@@ -1,7 +1,7 @@
 #pragma once
 #include "stdint.h"
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "util/lock.h"
 class task;
 struct TextViewport {
@@ -22,7 +22,6 @@ namespace infrastructure_location_code{ //bitmap和Ktemplate系列不能也不�
                 constexpr uint8_t bad_cell_size=2;
                 constexpr uint8_t zero_grid=3;
                 constexpr uint8_t already_init=4;
-                constexpr uint8_t glyph_cache_alloc_fail=5;
                 constexpr uint8_t backend_register_fail=6;
             }
         }
@@ -71,13 +70,12 @@ struct TextCursor {
 class textconsole_GoP {
 public:
     // 唯一入口
-    static KURD_t Init(//屏幕分辨率大小查询GfxPrim，并且起始向量默认为（0,0），初始化后处于直接位图渲染模式
+    static KURD_t Init(//屏幕分辨率取自 RawFB，起始向量默认为（0,0）；初始化后即直接位图渲染（无字形缓存）
         const unsigned char* font_bitmap,
         Vec2i cell_size,
         uint32_t font_color,
         uint32_t background_color
     );
-    static KURD_t enable_font_render();//在切换好地址空间以及内存相关子系统初始化好之后才可以进行，申请 glyph_cache 并预渲染字符，切换到缓存渲染模式
     static bool Ready();
     static void PutChar(char ch);
     static void PutString(const char* s,uint64_t len);
@@ -91,19 +89,15 @@ public:
 private:
     static void* RuntimeServiceThreadMain(void* data);
     static void RuntimeWakeServiceThread();
-    static GfxImage template_character;
     static TextViewport view;
     static TextCursor cursor;
     static const unsigned char* font_bitmap;
     static uint32_t font_color;
     static uint32_t background_color;
-    static void* glyph_cache;
     static uint64_t runtime_service_tid;
     static spintrylock_cpp_t runtime_service_create_lock;
     static tc_ring runtime_ring;
     static bool ready;
-    static uint16_t glyph_index[256];
-    static bool is_font_rendered; // true: 使用 glyph_cache 缓存渲染模式，false: 直接位图渲染模式
     static KURD_t default_kurd();
     static KURD_t default_success();
     static KURD_t default_fail();

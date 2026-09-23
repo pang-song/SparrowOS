@@ -5,7 +5,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
-#include <util/kout.h>
+#include <log/kout.h>
 
 static NVMe::command_result_t do_identify(NVMe_Controller* ctrl,
                                            uint32_t nsid, uint32_t cns,

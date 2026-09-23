@@ -4,7 +4,7 @@
 #include "arch/x86_64/abi/pgtable45.h"
 #include "arch/x86_64/abi/base.h"
 #include <util/lock.h>
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 #include "memmodule_err_definitions.h"
 namespace PAGE_TBALE_LV{
     constexpr bool LV_4=true;

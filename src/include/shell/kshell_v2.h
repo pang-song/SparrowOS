@@ -3,7 +3,7 @@
  * kshell_v2.h —— SparrowOS 内核 Shell（重构版）头文件【draft】
  *
  * ════════════════════════════════════════════════════════════════
- * 与老 kshell（util/kshell.h）的关系：侧路新建、架空旧版。
+ * 与老 kshell（shell/kshell.h）的关系：侧路新建、架空旧版。
  *   · 旧版 = 概念验证原型（i8042 键盘 + bsp_kout 直连，逻辑全揉在 core）；
  *   · 新版从零按【回调】重设：核心逻辑与【输入/输出手法】彻底解耦。
  *   · 只复用数据结构（line_t/token_t/RBTree…），逻辑全部重挂。
@@ -49,11 +49,11 @@
 #include <stddef.h>
 #include "abi/os_error_definitions.h"   // KURD_t
 #include "abi/kring_soul.h"             // DmesgRingBuffer_soul（会话环之灵魂）
-#include "util/kshell_commands.h"       // line_t / token_t / command_risk_level_t
-#include "util/Ktemplats.h"             // RBTree（命令表）
+#include "shell/kshell_commands.h"       // line_t / token_t / command_risk_level_t
+#include "lib/Ktemplats.h"             // RBTree（命令表）
 
 // 前向声明（避免把环/切片实现拖进本头）
-class exec_log_slice;       // 业务日志切片（handler 的 out 参数；见 util/exec_log_slice.h）
+class exec_log_slice;       // 业务日志切片（handler 的 out 参数；见 log/exec_log_slice.h）
 class DmesgRingBuffer_v2;   // 会话持久环（见 kcirclebufflogMgr.h）
 
 // ── 配置常量 ──
@@ -63,7 +63,7 @@ constexpr size_t LINE_MAX    = 4096;        // 单行上限（对齐 line_t.raw_
 constexpr size_t RING_BYTES  = 64 * 1024;   // 会话持久环容量
 }  // namespace kshell_v2_cfg
 
-// （记录只读视图已更名 exec_log_record 并下放到 util/exec_log_slice.h ——
+// （记录只读视图已更名 exec_log_record 并下放到 log/exec_log_slice.h ——
 //   与"一次运行整片输出"的遍历接口同处一室，本头不再自带。）
 
 // ════════════════════════════════════════════════════════════════

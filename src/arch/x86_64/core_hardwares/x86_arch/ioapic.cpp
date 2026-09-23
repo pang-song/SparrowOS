@@ -2,8 +2,8 @@
 #include "arch/x86_64/core_hardwares/DMAR.h"
 #include "memory/AddresSpace.h"
 #include "panic.h"
-#include "util/kout.h"
-#include "util/init_printk.h"
+#include "log/kout.h"
+#include "log/init_printk.h"
 #define COMPILER_BARRIER() asm volatile("" ::: "memory")
 #define MEMORY_BARRIER() asm volatile("mfence" ::: "memory")
 #define MMIO_BARRIER() asm volatile("sfence" ::: "memory")  // 写屏障

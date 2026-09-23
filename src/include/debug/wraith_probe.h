@@ -18,11 +18,11 @@
  * 纪律：本头【只读】现场，不写任何内核状态（除环本身）。
  */
 #include <stdint.h>
-#include "util/debug_tmp_ring_buff.h"                        // interrupt_log_ring / spinlock guard
+#include "log/debug_tmp_ring_buff.h"                        // interrupt_log_ring / spinlock guard
 #include "arch/x86_64/abi/GS_complex.h"                      // get_gs_base / gs_base_is_sane
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"      // PROCESSOR_NOW_RUNNING_TASK_GS_INDEX
 #include "arch/x86_64/abi/pt_regs.h"                         // x64_standard_context_v2 / IDT_CS
-#include "util/arch/x86-64/cpuid_intel.h"                    // fast_get_processor_id / read_gs_u64
+#include "arch/x86_64/cpuid_intel.h"                    // fast_get_processor_id / read_gs_u64
 
 namespace wraith {
 

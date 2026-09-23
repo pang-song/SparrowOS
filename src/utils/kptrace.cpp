@@ -1,5 +1,5 @@
-#include "util/kptrace.h"
-#include "util/kout.h"
+#include "debug/kptrace.h"
+#include "log/kout.h"
 #include "abi/os_error_definitions.h"
 #include "arch/x86_64/abi/pt_regs.h"
 #include "abi/boot.h"

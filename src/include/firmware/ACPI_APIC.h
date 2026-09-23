@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include "memory/memory_base.h"
 #include "gSTResloveAPIs.h"
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 namespace ACPI_MADT {
     typedef enum :uint8_t {
           LocalAPIC = 0,

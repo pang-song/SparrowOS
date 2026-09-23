@@ -114,7 +114,7 @@ void init_hpet_early(BootInfoHeader* header)
     g_hpet_regs      = regs;
 }
 
-// ── 时基接口（与 util/printk.h / kcirclebufflogMgr.h 同一约定：微秒）──
+// ── 时基接口（与 log/printk.h / kcirclebufflogMgr.h 同一约定：微秒）──
 // 不用 __uint128_t 除法（会引 __udivti3 / libgcc）：拆成 64 位运算。
 //   us = (count / 1e9) * period + (count % 1e9) * period / 1e9
 // 第二项 < 1e9 * period ≤ 1e9 * 2^32 < 2^63 安全；实际 period ~7e7（~14.3MHz）时首项亦远不溢出。

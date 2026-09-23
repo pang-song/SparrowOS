@@ -1,6 +1,6 @@
-#include "util/kshell.h"
-#include "util/kshell_commands.h"
-#include "util/kout.h"
+#include "shell/kshell.h"
+#include "shell/kshell_commands.h"
+#include "log/kout.h"
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 
 using namespace kio;

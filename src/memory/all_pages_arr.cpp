@@ -4,9 +4,9 @@
 #include "memory/kpoolmemmgr.h"
 #include "linker_symbols.h"
 #include "memory/phyaddr_accessor.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "panic.h"
-#include "util/kptrace.h"
+#include "debug/kptrace.h"
 uint64_t all_pages_arr::mem_map_entry_count;
 page*all_pages_arr::mem_map;
 all_pages_arr::phyinterval_t*all_pages_arr::mem_map_intervals;

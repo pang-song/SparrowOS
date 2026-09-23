@@ -16,7 +16,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/pt_regs.h"
 #include "arch/x86_64/boot.h"          // x86_specify_init_to_kernel_info
 #include "firmware/gSTResloveAPIs.h"   // RSDP_struct, ACPI_20_TABLE_GUID

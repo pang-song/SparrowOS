@@ -12,7 +12,7 @@
 //
 // 依赖：../utils/exec_log_slice.o + ../utils/vprintkv2.o；本 TU 提供 now_ts_us()。
 // ════════════════════════════════════════════════════════════════
-#include "util/exec_log_slice.h"
+#include "log/exec_log_slice.h"
 
 #include <cstdio>
 #include <cstring>

@@ -5,7 +5,7 @@
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "linker_symbols.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #ifdef USER_MODE
 #include <unistd.h>
 #endif 

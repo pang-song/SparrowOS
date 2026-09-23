@@ -6,7 +6,7 @@
 //   - 支持 %c %s %d %i %u %o %x %X %b(扩展) %p %% + flags(- + 空格 # 0)/width/precision/length；
 //   - 【不支持】float → 标记且不 va_arg（绝不碰 XMM/FPU）。
 // ════════════════════════════════════════════════════════════════
-#include "util/vprintkv2.h"
+#include "log/vprintkv2.h"
 
 namespace klog
 {

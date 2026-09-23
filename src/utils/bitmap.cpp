@@ -1,4 +1,4 @@
-#include "util/huge_bitmap.h"
+#include "lib/huge_bitmap.h"
 #include "util/OS_utils.h"
 #include "memory/FreePagesAllocator.h"
 #ifdef USER_MODE
@@ -18,7 +18,7 @@ extern "C" int __popcountdi2(unsigned long x) {
     return x & 0x7f;
 }
 
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 #ifdef KERNEL_MODE
 #include "memory/all_pages_arr.h"
 #include "memory/kpoolmemmgr.h"

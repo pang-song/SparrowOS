@@ -1,9 +1,9 @@
 #include <efi.h>
 #include "arch/x86_64/core_hardwares/PortDriver.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "util/OS_utils.h"
 #include "Scheduler/kthread_abi.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include <sys/io.h>
 #include "exec_env_detect.h"
 #define COM1_PORT 0x3F8

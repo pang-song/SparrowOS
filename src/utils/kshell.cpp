@@ -1,9 +1,9 @@
-#include "util/kshell.h"
-#include "util/kout.h"
+#include "shell/kshell.h"
+#include "log/kout.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
 #include "util/OS_utils.h"
 #include "Scheduler/per_processor_scheduler.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 
 using namespace kio;
 using namespace INFR_LOCATIONS::KSHELL_EVENTS::COMMON_FAIL_REASONS;

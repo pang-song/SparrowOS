@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 #include "../include/memory/FreePagesAllocator.h"
-#include "../include/util/kout.h"
+#include "../include/log/kout.h"
 
 struct mem_seg
 {

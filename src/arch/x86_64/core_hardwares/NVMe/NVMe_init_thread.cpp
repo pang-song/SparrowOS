@@ -3,8 +3,8 @@
 #include "arch/x86_64/PCIe/prased.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
-#include <util/printk.h>
-#include <util/arch/x86-64/cpuid_intel.h>
+#include <log/printk.h>
+#include <arch/x86_64/cpuid_intel.h>
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/kthread_abi.h"
 #include "ktime.h"

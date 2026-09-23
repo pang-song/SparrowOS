@@ -1,24 +1,23 @@
 #pragma once
-#include "util/BuddyControlBlock_foundation.h"
+#include "memory/BuddyControlBlock_foundation.h"
 
 // ════════════════════════════════════════════════════════════════
-// BCB_fnd_DeepFirst
+// BCB_fnd_ShallowFirst
 //
 // 仅实现 5 个纯虚分配接口，其余继承自基类
-// 保留 KURD 三阶段错误链 + 防御性校验
+// 无防御性校验，无 btree_validation（从基类继承 final 版本）
 // ════════════════════════════════════════════════════════════════
 
-class BCB_fnd_DeepFirst : public BuddyControlBlock_foundation {
+class BCB_fnd_ShallowFirst : public BuddyControlBlock_foundation {
 private:
     uint64_t dfs_find_free(uint64_t idx, uint8_t target_order) const;
-    KURD_t   split_internal(uint64_t idx, uint8_t order,
+    void     split_internal(uint64_t idx, uint8_t order,
                             uint8_t target_order);
-    KURD_t   occupy_internal(uint64_t idx, uint8_t order);
-    uint8_t  coalesce_internal(uint64_t idx, uint8_t order,
-                               KURD_t& kurd);
+    void     occupy_internal(uint64_t idx, uint8_t order);
+    uint8_t  coalesce_internal(uint64_t idx, uint8_t order);
 
 public:
-    BCB_fnd_DeepFirst() = default;
+    BCB_fnd_ShallowFirst() = default;
 
     uint64_t find_candidate(uint8_t& base_order,
                             KURD_t& kurd) override;

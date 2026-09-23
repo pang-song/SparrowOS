@@ -5,7 +5,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
-#include <util/kout.h>
+#include <log/kout.h>
 
 NVMe::command_result_t
 NVMe_Controller::get_features_cmd(uint8_t fid, uint8_t sel)

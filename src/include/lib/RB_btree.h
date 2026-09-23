@@ -1,3 +1,5 @@
+#pragma once
+
     struct Node {
         void* data;
         Node* left;

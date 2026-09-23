@@ -57,7 +57,7 @@
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
-#include <util/printk.h>
+#include <log/printk.h>
 NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVMe::command::submit_command_common cmd)
 {
     sq_complex_t& sq = sqs[qid];

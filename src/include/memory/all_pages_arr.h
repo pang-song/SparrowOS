@@ -2,7 +2,7 @@
 #include "stdint.h"
 #include "memory/memory_base.h"
 #include <util/lock.h>
-#include <util/Ktemplats.h>
+#include <lib/Ktemplats.h>
 #include "memory/memmodule_err_definitions.h"
 #include "abi/boot.h"
 typedef  uint64_t phyaddr_t;

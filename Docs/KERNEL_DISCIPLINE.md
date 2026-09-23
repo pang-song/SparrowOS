@@ -92,11 +92,16 @@ src/
   ├── include/                     ← 全局头文件
   │   ├── abi/                     ← ABI 稳定接口（boot.h、os_error_definitions.h、arch_code.h）
   │   ├── arch/x86_64/             ← 架构相关头文件
+  │   ├── console/                 ← 屏幕/文本控制台（textConsole.h）
+  │   ├── debug/                   ← 观测/取证（kptrace.h、wraith_probe.h）
   │   ├── firmware/                ← 固件相关
   │   ├── init/                    ← init.elf 专用
-  │   ├── memory/                  ← 内存管理
+  │   ├── lib/                     ← 通用容器/数据结构库（Ktemplats、bitmap、huge_bitmap、rb_map、RB_btree）
+  │   ├── log/                     ← 日志/输出栈（kout、vprintkv2、printk、init_printk、debug_tmp_ring_buff、exec_log_slice）
+  │   ├── memory/                  ← 内存管理（含伙伴系统底座 BuddyControlBlock_foundation / BCB_fnd_*）
   │   ├── Scheduler/               ← 调度器
-  │   └── util/                    ← 工具类（kout, lock, Ktemplats, bitmap...）
+  │   ├── shell/                   ← kshell 交互栈（kshell、kshell_v2*、kshell_commands、shell_screen）
+  │   └── util/                    ← 工具原语（仅 OS_utils、lock；无状态、架构无关的叶子）
   ├── init/                        ← init.elf 源码
   ├── kmods/                       ← 内核模块框架
   ├── memory/                      ← 内存管理实现
@@ -246,6 +251,7 @@ wq_lock → task_lock                // block_queue (两方向统一)
 | `mem_init.h` | 内存初始化接口 |
 | `intel_processor_trace.h` | Intel PT 调试 |
 | `exec_env_detect.h` | KVM/TCG 环境检测 |
+| `cpuid_intel.h` | CPUID/MSR 原语 + 处理器 ID 查询（原 `util/arch/x86-64/`）|
 
 ### 核心硬件（`include/arch/x86_64/core_hardwares/`）
 
@@ -268,6 +274,8 @@ wq_lock → task_lock                // block_queue (两方向统一)
 | `AddresSpace.h` | 地址空间 |
 | `FreePagesAllocator.h` | 空闲页分配器 |
 | `phyaddr_accessor.h` | 物理地址访问 |
+| `BuddyControlBlock_foundation.h` | 伙伴系统底座（基类，`ORDER_COUNT` / 节点状态机）|
+| `BCB_fnd_DeepFirst.h` / `BCB_fnd_ShallowFirst.h` | 伙伴系统派生策略（深/浅优先）|
 
 ### 调度器（`include/Scheduler/`）
 
@@ -278,6 +286,56 @@ wq_lock → task_lock                // block_queue (两方向统一)
 | `per_processor_scheduler.h` | 每 CPU 调度器 |
 | `bq_system.h` | Block Queue 系统 |
 | `kthread_abi.h` | 内核线程 ABI |
+
+### 容器/数据结构库（`include/lib/`）
+
+| 文件 | 内容 |
+|------|------|
+| `Ktemplats.h` | 模板容器：`kernel_bitmap`、`sparse_table_2level`、`list_doubly`、`RBTree` |
+| `bitmap.h` / `huge_bitmap.h` | 位图（字节内不反转）+ 大位图二级初始化 |
+| `rb_map.h` | 基于红黑树的有序 K/V 映射 |
+| `RB_btree.h` | v1 红黑树（遗留，仅自用；后续以 `Ktemplats::RBTree` 取代）|
+
+### 日志/输出栈（`include/log/`）
+
+| 文件 | 内容 |
+|------|------|
+| `kout.h` | `kio::kout` 分派器 + `tmp_buff` 暂存（旧输出面）|
+| `vprintkv2.h` | 无状态纯内存格式化核心（kernel/init/宿主三方共用）|
+| `printk.h` | 唯一内核日志面层（formatter + log_sink）|
+| `init_printk.h` | 启动期日志面层（认领 init 转生环）|
+| `debug_tmp_ring_buff.h` | 调试/断点用的裸文本暂存环（长青件）|
+| `exec_log_slice.h` | kshell_v2 命令执行期业务日志切片承载器 |
+
+### 交互 Shell 栈（`include/shell/`）
+
+| 文件 | 内容 |
+|------|------|
+| `kshell.h` | v1 内核 Shell（原型，逐步被 v2 架空）|
+| `kshell_commands.h` | 命令/行/词法数据结构 |
+| `kshell_v2.h` | v2 内核 Shell（纯静态类，回调式）|
+| `kshell_v2_ci.h` / `kshell_v2_frontends.h` | CI 魔法断点前端 / 前端选择与降级 |
+| `shell_screen.h` | SCREEN 前端专属屏幕管理器 |
+
+### 控制台（`include/console/`）
+
+| 文件 | 内容 |
+|------|------|
+| `textConsole.h` | GOP 文本控制台 |
+
+### 观测/取证（`include/debug/`）
+
+| 文件 | 内容 |
+|------|------|
+| `kptrace.h` | 内核符号表 / 栈回溯 |
+| `wraith_probe.h` | WRAITH 首爆取证探针 |
+
+### 工具原语（`include/util/`）
+
+| 文件 | 内容 |
+|------|------|
+| `OS_utils.h` | 内存/原子/对齐/格式化等架构无关原语 + 原子标量 |
+| `lock.h` | 自旋锁与中断 guard |
 
 ---
 

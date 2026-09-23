@@ -2,7 +2,7 @@
 #include <vector>
 
 #include "memory/memory_base.h"
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 
 static constexpr uint64_t kInsertTotal = 10000;
 static constexpr uint64_t kPrintEvery = 1000;

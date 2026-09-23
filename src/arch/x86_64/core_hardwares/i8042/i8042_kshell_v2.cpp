@@ -14,9 +14,9 @@
  *
  * 全部 SAFE；kbdled 仅动键盘灯，无系统副作用。
  */
-#include "util/kshell_v2.h"
-#include "util/exec_log_slice.h"
-#include "util/kshell_commands.h"
+#include "shell/kshell_v2.h"
+#include "log/exec_log_slice.h"
+#include "shell/kshell_commands.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
 #include <sys/io.h>

@@ -1,6 +1,6 @@
 #include "panic.h"
-#include "util/kout.h"
-#include "util/kptrace.h"
+#include "log/kout.h"
+#include "debug/kptrace.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
@@ -10,7 +10,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "Scheduler/task.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "memory/init_memory_info.h"
 #include "arch/x86_64/intel_processor_trace.h"
 #ifdef USER_MODE

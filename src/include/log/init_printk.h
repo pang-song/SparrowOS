@@ -44,7 +44,7 @@ DmesgRingBuffer_v2* kernel_ring();
 inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...) KINIT_PRINTK_ATTR(3, 4);
 
 #include <cstdarg>
-#include "util/vprintkv2.h"
+#include "log/vprintkv2.h"
 
 inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...)
 {

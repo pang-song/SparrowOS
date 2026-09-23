@@ -1,5 +1,5 @@
 #include "exec_env_detect.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 runtime_env g_env;
 
 /*

@@ -38,7 +38,7 @@
 #include <stdint.h>
 #include "abi/os_error_definitions.h"
 #include "util/lock.h"
-#include "util/vprintkv2.h"   // 共用纯格式化核心（freestanding，kernel/init/宿主三方共用）
+#include "log/vprintkv2.h"   // 共用纯格式化核心（freestanding，kernel/init/宿主三方共用）
 
 extern "C"
 {
@@ -58,8 +58,8 @@ namespace klog
 using level_t = uint8_t;
 namespace level = level_code;
 
-// 单行上限 LOG_LINE_MAX 随核心头 util/vprintkv2.h 一并提供（双向共用同一常量）。
-// 格式化核心 vprintkv2 亦见 util/vprintkv2.h（独立 TU、freestanding、双向共用）。
+// 单行上限 LOG_LINE_MAX 随核心头 log/vprintkv2.h 一并提供（双向共用同一常量）。
+// 格式化核心 vprintkv2 亦见 log/vprintkv2.h（独立 TU、freestanding、双向共用）。
 
 // ——— log_sink：一条日志的落地原语 ———
 struct log_sink

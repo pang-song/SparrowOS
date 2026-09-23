@@ -12,7 +12,7 @@
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/bq_system.h"
 #include "Scheduler/sched_handoff.h"   // [FIX-F4] 跨核 handoff 登记（唤醒前查“是否仍在跑”）
-#include "util/rb_map.h"
+#include "lib/rb_map.h"
 #include "panic.h"
 
 rb_map<bq_id_t,block_queue*> container;

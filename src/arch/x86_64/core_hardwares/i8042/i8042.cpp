@@ -7,8 +7,8 @@
 #include <memory/FreePagesAllocator.h>          // FPA：事件环分配
 #include <memory/main_phyaddr_access_window.h>  // PHYACC_VA：内核可写视图
 #include <ktime.h>
-#include <util/kout.h>
-#include <util/arch/x86-64/cpuid_intel.h>
+#include <log/kout.h>
+#include <arch/x86_64/cpuid_intel.h>
 #include <panic.h>
 #include <global_controls.h>
 extern "C" char i8042_code_deal;

@@ -4,7 +4,7 @@
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "util/lock.h"
 #include "Interrupt_errors.h"
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 namespace gdtentry
 {
     constexpr uint8_t execute_only_type = 0b1001;

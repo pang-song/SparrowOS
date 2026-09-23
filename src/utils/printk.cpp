@@ -9,8 +9,8 @@
 //     再 spinlock guard 上锁（NVMe AER 等 IRQ 上下文也会调 printk）。
 // 单行上限 = klog::LOG_LINE_MAX（随 util/vprintkv2.h 双向共用）。
 // ════════════════════════════════════════════════════════════════
-#include "util/printk.h"
-#include "util/init_printk.h"      // kernel_ring() → 继承环句柄 g_ring
+#include "log/printk.h"
+#include "log/init_printk.h"      // kernel_ring() → 继承环句柄 g_ring
 #include "kcirclebufflogMgr.h"     // DmesgRingBuffer_v2 / log_record_head_compressed
 
 namespace klog

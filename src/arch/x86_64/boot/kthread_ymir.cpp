@@ -11,10 +11,10 @@
 #include "boot/kthread_ymir.h"
 
 #include "abi/os_error_definitions.h"
-#include "util/kout.h"                                      // bsp_kout / kendl
-#include "util/kshell.h"                                    // 老 kshell（迁移期兜底）
-#include "util/kshell_v2.h"                                 // kshell_v2 / main_loop
-#include "util/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
+#include "log/kout.h"                                      // bsp_kout / kendl
+#include "shell/kshell.h"                                    // 老 kshell（迁移期兜底）
+#include "shell/kshell_v2.h"                                 // kshell_v2 / main_loop
+#include "shell/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
 #include "arch/x86_64/core_hardwares/i8042.h"               // i8042_char_subscriber_init
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep

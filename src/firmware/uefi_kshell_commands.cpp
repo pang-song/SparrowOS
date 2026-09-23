@@ -5,8 +5,8 @@
  * Renamed mission: UEFI runtime service commands removed.
  * Kept: legacy_reboot via 0xcf9, OS RTC-anchored calendar time.
  */
-#include "util/kshell.h"
-#include "util/kout.h"
+#include "shell/kshell.h"
+#include "log/kout.h"
 #include "util/lock.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/core_hardwares/i8042.h"

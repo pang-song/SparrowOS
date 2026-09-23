@@ -5,7 +5,7 @@
 // 所有输出重定向到 stderr
 // ════════════════════════════════════════════════════════════════
 
-#include "util/kout.h"
+#include "log/kout.h"
 #include <cstdio>
 #include <cstdarg>
 #include <unistd.h>

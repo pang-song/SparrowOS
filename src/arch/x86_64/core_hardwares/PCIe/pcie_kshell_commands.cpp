@@ -1,8 +1,8 @@
 #include "arch/x86_64/PCIe/base.h"
 #include "arch/x86_64/PCIe/prased.h"
-#include "util/kshell.h"
-#include "util/kshell_commands.h"
-#include "util/kout.h"
+#include "shell/kshell.h"
+#include "shell/kshell_commands.h"
+#include "log/kout.h"
 #include "util/OS_utils.h"
 
 using namespace kio;

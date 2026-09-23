@@ -13,10 +13,10 @@
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用 bsp_kout 流式拼接。
  */
-#include "util/kshell_v2.h"
-#include "util/exec_log_slice.h"
+#include "shell/kshell_v2.h"
+#include "log/exec_log_slice.h"
 #include "util/OS_utils.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include <sys/io.h>

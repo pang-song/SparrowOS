@@ -1,4 +1,4 @@
-#include "util/BuddyControlBlock_foundation.h"
+#include "memory/BuddyControlBlock_foundation.h"
 #include "abi/src_loc.h"
 #include "util/OS_utils.h"   // ksetmem_8（pure_init 共享实现）
 

@@ -13,7 +13,7 @@
 //
 // 并发：调用窗口 = create_first_kthread 之前（单 BSP，无抢占），故不取锁。
 // ════════════════════════════════════════════════════════════════
-#include "util/init_printk.h"
+#include "log/init_printk.h"
 #include "kcirclebufflogMgr.h"           // DmesgRingBuffer_v2 / log_record_head_compressed
 #include "abi/kring_soul.h"              // DmesgRing_handoff
 #include "abi/asset_names.h"             // asset_names::ring_log
@@ -21,10 +21,10 @@
 #include "boot/asset_table.h"            // g_asset_table
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
 #include "arch/x86_64/core_hardwares/PortDriver.h"  // polling_puts
-#include "util/textConsole.h"            // textconsole_GoP
+#include "console/textConsole.h"            // textconsole_GoP
 #include "boot/boot_cfg.h"               // g_boot_cfg（文本后端开关）
 #include "ktime.h"                       // ktime::get_microsecond_stamp
-#include "util/printk.h"                 // klog::LOG_LINE_MAX / vprintkv2
+#include "log/printk.h"                 // klog::LOG_LINE_MAX / vprintkv2
 
 // —— 时基符号（extern "C"，kcirclebufflogMgr / printk 均声明此符号）——
 extern "C" uint64_t now_ts_us() { return ktime::get_microsecond_stamp(); }

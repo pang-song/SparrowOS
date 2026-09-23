@@ -1,7 +1,7 @@
 #pragma once
 #include "abi/boot.h"
 #include "abi/asset_route.h"
-#include "util/Ktemplats.h"
+#include "lib/Ktemplats.h"
 
 // ════════════════════════════════════════════════════════════════
 // init_asset_registry_t — init.elf 侧资产树（handoff 清单）

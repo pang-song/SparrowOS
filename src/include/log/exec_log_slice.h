@@ -41,7 +41,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
-#include "util/printk.h"   // klog::level_t（复用内核统一日志级别）
+#include "log/printk.h"   // klog::level_t（复用内核统一日志级别）
 
 // ════════════════════════════════════════════════════════════════
 // 记录只读视图 exec_log_record —— 遍历（for_each）交给前端时的形态，不暴露内部节点。

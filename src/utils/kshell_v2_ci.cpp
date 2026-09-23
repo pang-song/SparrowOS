@@ -9,8 +9,8 @@
 // 依赖：exec_log_slice（for_each 只读遍历）、kshell_v2_frontend（ABI）。
 // 无锁、无 STL、无 I/O。
 // ════════════════════════════════════════════════════════════════
-#include "util/kshell_v2_ci.h"
-#include "util/exec_log_slice.h"   // exec_log_slice / exec_log_record / klog::level
+#include "shell/kshell_v2_ci.h"
+#include "log/exec_log_slice.h"   // exec_log_slice / exec_log_record / klog::level
 #include <sys/io.h>                // outb（端口 I/O）
 
 // ── 共享信箱实例（.bss；零初始化）──

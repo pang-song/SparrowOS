@@ -17,8 +17,8 @@
 // 链接件：../utils/kshell_v2.o ../utils/exec_log_slice.o
 //         ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../os_error_definitions.o
 // ════════════════════════════════════════════════════════════════
-#include "util/kshell_v2.h"
-#include "util/exec_log_slice.h"
+#include "shell/kshell_v2.h"
+#include "log/exec_log_slice.h"
 
 #include <cstdio>
 #include <cstring>

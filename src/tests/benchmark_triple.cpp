@@ -22,7 +22,7 @@
 #include <vector>
 #include <new>
 
-#include "util/BuddyControlBlock_foundation.h"
+#include "memory/BuddyControlBlock_foundation.h"
 #include "v3_simulator.h"
 #include "netty_simulator.h"
 

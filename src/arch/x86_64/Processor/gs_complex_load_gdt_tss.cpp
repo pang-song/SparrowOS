@@ -2,7 +2,7 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 
 // ── asm 原语所需的数据类型（与 runtime_processor_regist.asm 一致） ──
 struct load_resources_struct {

@@ -1,6 +1,6 @@
 #pragma once
 /**
- * printk（init.elf 专用）—— 与 kernel.elf 的 util/printk.h【完全独立】，只共享格式化核心。
+ * printk（init.elf 专用）—— 与 kernel.elf 的 log/printk.h【完全独立】，只共享格式化核心。
  *
  * init.elf 场景：单线程顺序执行、完成单一工作，无调度 / IRQ / 并发。因此本面层：
  *   · 无 level  —— init 全是顺序过程记录，不进严重度过滤体系；
@@ -12,9 +12,9 @@
  *   ② GOP 文本控制台
  *   ③ UART(COM1)
  *
- * 唯一 formatter 仍是 klog::vprintkv2（util/vprintkv2.h，freestanding，双向共用）。
+ * 唯一 formatter 仍是 klog::vprintkv2（log/vprintkv2.h，freestanding，双向共用）。
  */
-#include "util/vprintkv2.h"
+#include "log/vprintkv2.h"
 
 namespace klog { }
 using klog::LOG_LINE_MAX;

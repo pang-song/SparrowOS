@@ -10,7 +10,7 @@
 #include "ktime.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 
 // 远端 TLB 失效函数，实现在 KspacMapMgr_pagediretct_operate.cpp
 extern "C" uint64_t remote_invalidate_seg(void* ptr);

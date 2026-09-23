@@ -1,6 +1,6 @@
 #pragma once
 #include "stdint.h"
-#include "util/kptrace.h"
+#include "debug/kptrace.h"
 constexpr uint64_t KMODS_MAGIC = 0x223FBB2F6E730806;
 struct kmods_metadata_header
 {

@@ -9,7 +9,7 @@
 // 产物：printk_ring.bin / printk_ring.txt（格式验证）
 //       printk_wrap.bin / printk_wrap.txt（回绕验证）
 // ════════════════════════════════════════════════════════════════
-#include "util/printk.h"
+#include "log/printk.h"
 
 #include <cstdint>
 #include <cstddef>

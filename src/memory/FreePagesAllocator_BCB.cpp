@@ -1,7 +1,7 @@
 #include "memory/FreePagesAllocator.h"
 #include "memory/all_pages_arr.h"
 #include "memory/page_frame_state_mgr.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "util/OS_utils.h"
 #include "panic.h"
 #include "abi/src_loc.h"

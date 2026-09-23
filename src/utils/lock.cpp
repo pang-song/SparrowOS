@@ -1,5 +1,5 @@
 #include "util/lock.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 static inline void cpu_relax()
 {
 #if defined(__x86_64__) || defined(__i386__)

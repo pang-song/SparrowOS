@@ -6,7 +6,7 @@
 #include "abi/boot.h"
 #include "abi/kring_soul.h"   // DmesgRingBuffer_soul（环之灵魂，已下沉 ABI 层，多环共用）
 
-// —— 时基（与 util/printk.h 同一约定）：返回【微秒】；未就绪返回 0 ——
+// —— 时基（与 log/printk.h 同一约定）：返回【微秒】；未就绪返回 0 ——
 // v2 环记录头要打 ts；各 ELF 各自提供符号（kernel 接 ktime / init 暂桩 0）。
 extern "C" uint64_t now_ts_us();
 
@@ -53,5 +53,5 @@ public:
     const DmesgRingBuffer_soul*get_soul();//灵魂泄露出去，自己看着办拿不拿锁，比如panic时分不拿锁，要获取内核缓冲区的时候自己拿锁尽可能短的缓冲区快速搬走内存，而后锁外自己文本化解析
 };
 
-// debug_tmp_ring_buff（裸文本暂存环）已隔离到 util/debug_tmp_ring_buff.h ——
+// debug_tmp_ring_buff（裸文本暂存环）已隔离到 log/debug_tmp_ring_buff.h ——
 // 它是调试场景的长青件，不再与上面两件罕见底层原语同处一室。

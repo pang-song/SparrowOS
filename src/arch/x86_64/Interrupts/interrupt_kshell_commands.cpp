@@ -8,9 +8,9 @@
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用 bsp_kout 流式拼接。
  */
-#include "util/kshell_v2.h"
-#include "util/exec_log_slice.h"
-#include "util/kptrace.h"
+#include "shell/kshell_v2.h"
+#include "log/exec_log_slice.h"
+#include "debug/kptrace.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_complex.h"

@@ -31,7 +31,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
-#include "util/kshell_v2.h"   // kshell_v2_frontend
+#include "shell/kshell_v2.h"   // kshell_v2_frontend
 
 namespace kshell_v2_ci_cfg
 {

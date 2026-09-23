@@ -2,13 +2,13 @@
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
-#include "util/kout.h"
+#include "log/kout.h"
 #include "util/OS_utils.h"
 #include "panic.h"
 #include "arch/x86_64/abi/pt_regs.h"
-#include "util/kptrace.h"
-#include "util/arch/x86-64/cpuid_intel.h"
-#include "util/wraith_probe.h"   // WRAITH 首爆取证：异常帧自证 + 留证环
+#include "debug/kptrace.h"
+#include "arch/x86_64/cpuid_intel.h"
+#include "debug/wraith_probe.h"   // WRAITH 首爆取证：异常帧自证 + 留证环
 static void double_fault_handler(x64_standard_context_v2* frame,uint64_t errcode){
     panic_info_inshort inshort={
         .is_bug=1,

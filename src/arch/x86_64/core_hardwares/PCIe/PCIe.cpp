@@ -1,5 +1,5 @@
 #include "arch/x86_64/PCIe/prased.h"
-#include "util/kout.h"
+#include "log/kout.h"
 
 // NVMe 设备注册回调（由 NVMe 模块实现）
 // 在 PCIe 枚举过程中对每个 NVMe 设备调用一次

@@ -7,7 +7,7 @@
 //
 // 特殊约束（为什么独立成文件）：
 //   - 本函数运行于"无 kout / 无输出子系统"的摸黑阶段——一切失败只能裸停机
-//     （boot_halt），绝不依赖 bsp_kout / GfxPrim 之后的任何打印能力
+//     （boot_halt），绝不依赖 bsp_kout / RawFB 之后的任何打印能力
 //   - 它是 kernel.elf 侧最早执行的业务函数：探针 → 第一堆 → 信息包链接 →
 //     一等字段复制 → 资产表 pour → 三个必需资产初始化
 //   - 约束只在此文件内生效，不污染 basic_init / truly_start
@@ -26,7 +26,7 @@
 //                                        （保证第一条可能崩溃即可调符号表 + 时间戳）
 //   ⑦ 输出子系统链路 (init_output_subsystem)
 //                                        "ring_log blob" "gop_framebuffer mem"
-//                                        "gop_info blob" → DmesgRingBuffer / GfxPrim
+//                                        "gop_info blob" → DmesgRingBuffer / RawFB
 //                                        → textconsole_GoP::Init+Clear → serial_init_stage1
 //                                        → bsp_kout.Init+shift_dec（至此 kout 可正常打印）
 //   ⑧ page_frame_state_mgr 收养           adopt("pages_arr mem" 资产 +

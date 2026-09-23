@@ -4,12 +4,12 @@
 #include "abi/os_error_definitions.h"
 #include "linker_symbols.h"
 #include "util/OS_utils.h"
-#include "util/kptrace.h"
-#include "util/kout.h"
+#include "debug/kptrace.h"
+#include "log/kout.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "panic.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "ktime.h"
 spinlock_cpp_t kspace_pagetable_modify_lock;
 int VM_vaddr_cmp(VM_DESC *a, VM_DESC *b)

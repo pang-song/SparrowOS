@@ -1,6 +1,6 @@
 #include "arch/x86_64/intel_processor_trace.h"
 #include "util/OS_utils.h"            // rdmsr, wrmsr_func
-#include "util/arch/x86-64/cpuid_intel.h"  // fast_get_processor_id
+#include "arch/x86_64/cpuid_intel.h"  // fast_get_processor_id
 #include "exec_env_detect.h"               // g_env, ENV_TCG
 #include "abi/os_error_definitions.h"
 #include "memory/memory_base.h"

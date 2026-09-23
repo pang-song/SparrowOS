@@ -5,8 +5,8 @@
 // 一次 print = 一段文本追加。唯一外部依赖是格式化核心 klog::vprintkv2（freestanding）。
 // 锁【不在此取】—— 调用方编排（见头文件）；本 TU 不做任何加锁 / 关中断。
 // ════════════════════════════════════════════════════════════════
-#include "util/debug_tmp_ring_buff.h"
-#include "util/vprintkv2.h"   // klog::vprintkv2 / klog::LOG_LINE_MAX
+#include "log/debug_tmp_ring_buff.h"
+#include "log/vprintkv2.h"   // klog::vprintkv2 / klog::LOG_LINE_MAX
 #include <cstdarg>
 
 // ── 全局 IRQ-safe 断言 / 日志环实例（出生在 kernel_start，见 src/arch/x86_64/boot/kinit.cpp）──

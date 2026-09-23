@@ -5,8 +5,8 @@
  * 所有命令只读，SAFE 等级，无副作用。
  * 遵循 Docs/kshell_i8042_keyboard_commands_design.md。
  */
-#include "util/kshell.h"
-#include "util/kout.h"
+#include "shell/kshell.h"
+#include "log/kout.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include <sys/io.h>

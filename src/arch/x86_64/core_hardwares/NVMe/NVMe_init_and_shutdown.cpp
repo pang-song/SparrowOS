@@ -6,9 +6,9 @@
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
-#include <util/printk.h>
+#include <log/printk.h>
 #include <arch/x86_64/PCIe/base.h>
-#include <util/arch/x86-64/cpuid_intel.h>
+#include <arch/x86_64/cpuid_intel.h>
 #include "Scheduler/kthread_abi.h"
 extern uint32_t logical_processor_count;
 

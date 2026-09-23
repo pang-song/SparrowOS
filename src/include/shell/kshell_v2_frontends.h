@@ -1,5 +1,5 @@
 #pragma once
-#include "util/kshell_v2.h"   // kshell_v2_frontend
+#include "shell/kshell_v2.h"   // kshell_v2_frontend
 
 // ════════════════════════════════════════════════════════════════
 // kshell_v2_frontends —— shell 前端选择（boot_cfg ⊕ 能力门）

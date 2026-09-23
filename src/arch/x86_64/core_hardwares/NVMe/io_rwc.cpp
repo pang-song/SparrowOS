@@ -4,8 +4,8 @@
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
-#include <util/kout.h>
-#include <util/arch/x86-64/cpuid_intel.h>
+#include <log/kout.h>
+#include <arch/x86_64/cpuid_intel.h>
 
 // ============================================================
 // I/O 命令 CDW12 — NVM Command Set 通用字段

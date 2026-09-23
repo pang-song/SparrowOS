@@ -1,5 +1,5 @@
 #include "firmware/ACPI_APIC.h"
-#include "util/arch/x86-64/cpuid_intel.h"
+#include "arch/x86_64/cpuid_intel.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 namespace APICtb_analyzed_structures {

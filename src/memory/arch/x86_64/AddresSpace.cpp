@@ -8,8 +8,8 @@
 #include "memory/pgtable_page.h"
 #include "linker_symbols.h"
 #include "util/OS_utils.h"
-#include "util/kout.h"
-#include <util/arch/x86-64/cpuid_intel.h>
+#include "log/kout.h"
+#include <arch/x86_64/cpuid_intel.h>
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "ktime.h"

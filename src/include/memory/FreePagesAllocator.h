@@ -3,8 +3,8 @@
 #include "memmodule_err_definitions.h"
 #include "memory/memory_base.h"
 #include "util/lock.h"
-#include "util/Ktemplats.h"
-#include "util/BCB_fnd_DeepFirst.h"
+#include "lib/Ktemplats.h"
+#include "memory/BCB_fnd_DeepFirst.h"
 #include "memory/all_pages_arr.h"
 class KspacePageTable;
 struct fpa_stats {

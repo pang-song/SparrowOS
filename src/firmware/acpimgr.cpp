@@ -4,8 +4,8 @@
 #include "memory/init_memory_info.h"
 #include "abi/os_error_definitions.h"
 #include "panic.h"
-#include "util/kout.h"
-#include "util/init_printk.h"
+#include "log/kout.h"
+#include "log/init_printk.h"
 
 acpimgr_t gAcpiVaddrSapceMgr;
 

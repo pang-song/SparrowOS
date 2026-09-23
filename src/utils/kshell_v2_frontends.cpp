@@ -3,8 +3,8 @@
 //
 // 见 include/util/kshell_v2_frontends.h。
 // ════════════════════════════════════════════════════════════════
-#include "util/kshell_v2_frontends.h"
-#include "util/kshell_v2_ci.h"                 // kshell_v2_ci_frontend()
+#include "shell/kshell_v2_frontends.h"
+#include "shell/kshell_v2_ci.h"                 // kshell_v2_ci_frontend()
 #include "boot/boot_cfg.h"                     // g_boot_cfg / BOOT_CFG_DEFAULT
 #include "arch/x86_64/abi/debug_cap.h"         // debug_cap_magicbp_supported()
 
