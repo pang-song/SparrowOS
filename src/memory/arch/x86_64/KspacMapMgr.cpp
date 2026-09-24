@@ -117,6 +117,34 @@ namespace {
     }
 }
 
+// 快照式枚举（供 kshell 调试打印）：见 AddresSpace.h 的契约注释。
+// 关键：关中断 + 表锁的小临界区内【只拷贝】，绝不换出/堆分配；副本出临界区再打印。
+uint32_t kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
+                                          VM_DESC* out, uint32_t max_count)
+{
+    if (out == nullptr || max_count == 0) return 0;
+    spinlock_interrupt_about_guard g(lock);      // 关中断 + 树锁（IF=0 的按需映射路径也会增删此树）
+
+    Node* cur = nullptr;
+    if (first) {
+        cur = subtree_min(root);
+    } else {
+        // BST 下降，记首个 start > after_start 的节点（严格 >，保证前进、不回退不重复）
+        Node* n = root;
+        while (n) {
+            if (n->data.start > after_start) { cur = n; n = n->left; }
+            else                             { n = n->right; }
+        }
+    }
+
+    uint32_t count = 0;
+    while (cur && count < max_count) {
+        out[count++] = cur->data;
+        cur = successor(cur);
+    }
+    return count;
+}
+
 kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
     lock.lock();
     Node* cur = root;

@@ -550,26 +550,59 @@ KURD_t cmd_phymem(const line_t* line, exec_log_slice& out) {
 }
 
 // ── vminfo ─────────────────────────────────────────────────────
-
+// 遍历【内核 VM 区间红黑树】（kspace_vm_table）中序打印实时映射。
+// 为什么分轮次而不是一次遍历到底：树节点是堆内存，且 IF=0 的按需映射路径也会
+// insert/remove 同一棵树——不能在扛锁/关中断下边遍历边 out.print（切片每条记录都
+// operator new，持 IF=0 进堆 = 找死）。故每轮在 snapshot_after 的小临界区内把一批
+// VM_DESC 拷到栈上副本，出临界区后再灌进输出切片（复制到副本 → 入链表）。
 KURD_t cmd_vminfo(const line_t* line, exec_log_slice& out) {
     (void)line;
-
-    out.print(klog::level::INFO, "=== VM Intervals (%llu) ===\n",
-              (unsigned long long)VM_intervals_count);
-    for (uint64_t i = 0; i < VM_intervals_count; i++) {
-        const auto& iv = VM_intervals[i];
-        out.print(klog::level::INFO,
-                  "  [%llu]  vbase=0x%llx  pbase=0x%llx  size=%llu  id=%u  acc=%c%c%c%c\n",
-                  (unsigned long long)i,
-                  (unsigned long long)iv.vbase,
-                  (unsigned long long)iv.pbase,
-                  (unsigned long long)iv.size,
-                  (unsigned)iv.VM_interval_specifyid,
-                  (iv.access.is_kernel ? 'K' : 'U'),
-                  (iv.access.is_readable ? 'R' : '-'),
-                  (iv.access.is_writeable ? 'W' : '-'),
-                  (iv.access.is_executable ? 'X' : '-'));
+    if (kspace_vm_table == nullptr) {
+        out.print(klog::level::ERROR, "[vminfo] kspace_vm_table not ready\n");
+        return KURD_t{};
     }
+
+    constexpr uint32_t BATCH = 32;               // 每轮临界区拷多少条（短小临界区）
+    VM_DESC  batch[BATCH];
+
+    out.print(klog::level::INFO,
+              "=== Kernel VM Intervals (kspace_vm_table, in-order) ===\n");
+
+    uint64_t total  = 0;
+    vaddr_t  cursor = 0;                          // 上批最后一条的 start（严格 > 断点）
+    bool     first  = true;
+    while (true) {
+        const uint32_t n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
+        if (n == 0) break;                        // 已到末尾
+        for (uint32_t i = 0; i < n; ++i) {
+            const VM_DESC& d = batch[i];
+            out.print(klog::level::INFO,
+                      "  [%llu]  0x%llx-0x%llx  size=%llu  phys=0x%llx  type=%u  "
+                      "acc=%c%c%c%c%c  cache=%u  full=%u  alloced=%u  guard=%u\n",
+                      (unsigned long long)(total + i),
+                      (unsigned long long)d.start,
+                      (unsigned long long)d.end,
+                      (unsigned long long)(d.end - d.start),
+                      (unsigned long long)d.phys_start,
+                      (unsigned)d.map_type,
+                      d.access.is_kernel ? 'K' : 'U',
+                      d.access.is_readable ? 'R' : '-',
+                      d.access.is_writeable ? 'W' : '-',
+                      d.access.is_executable ? 'X' : '-',
+                      d.access.is_global ? 'G' : '-',
+                      (unsigned)d.access.cache_strategy,
+                      (unsigned)d.committed_full,
+                      (unsigned)d.is_vaddr_alloced,
+                      (unsigned)d.is_out_bound_protective);
+        }
+        total += n;
+        cursor = batch[n - 1].start;              // 下一轮从此 start 之后继续
+        first  = false;
+        if (n < BATCH) break;                     // 本批未装满 → 树已枚举完
+    }
+
+    out.print(klog::level::INFO, "--- total %llu intervals ---\n",
+              (unsigned long long)total);
     return KURD_t{};
 }
 

@@ -267,6 +267,17 @@ private:
     int insert(VM_DESC data);
     int remove(vaddr_t vaddr);//删除VM_desc若vaddr落在其[VM_DESC.start,VM_DESC.end)
     vaddr_t alloc_available_space(uint64_t size,uint32_t target_vaddroffset);
+    // ── 快照式枚举（供 kshell 等调试打印；勿在临界区内做任何堆分配/I-O）──
+    // 在【关中断 + 表锁】的小临界区内，把按 start 升序、start > after_start 起的最多
+    // max_count 个 VM_DESC 拷进 out，返回实际拷贝数（0 = 已到末尾）。first=true 时忽略
+    // after_start，从最小节点开始。
+    // 为什么这么拧：
+    //   · 树上 insert/remove 可能来自 IF=0 路径（缺页/IRQ 的按需映射）→ 取锁必须关中断，
+    //     否则本核被中断抢占后重入 lock.lock() 自旋到死。
+    //   · 出临界区后调用方才可 out.print（输出切片每条 operator new）= 持副本离场。
+    //   · 断点用 after_start = 上批最后一条的 start（严格 >），保证不断进/不死循环；
+    //     并发增删可能漏掉 start 已越过断点的新节点 —— 调试视图可接受。
+    uint32_t snapshot_after(vaddr_t after_start, bool first, VM_DESC* out, uint32_t max_count);
 };
 extern kspace_vm_table_t*kspace_vm_table;
 /**
