@@ -76,7 +76,20 @@ struct kshell_v2_frontend {
 - ① 表批量：模块自带 `static const kshell_v2_cmd_t ...[]` + 在 `register_builtin_commands()`
   里 `command_register_table(...)`。
 - ② 动态：模块时代 `command_register`/`command_unregister`。
-- 已重挂：mem（14）/ interrupt（2）/ x86（14）。**未重挂**：i8042 / pcie / nvme / firmware。
+- 已重挂：mem（14）/ interrupt（2）/ x86（14）/ i8042（5）/ vfb（1）+ 内建 `help`。
+  **未重挂**：pcie / nvme / firmware。
+
+## 7.1 help 命令与中文帮助文本（2026-09-24）
+
+- `help`（无参）：列出所有已注册命令（按 name 字典序，每行 `名字 + 简述`）。
+- `help <命令名>`：arg0 标记目标命令，**在命令红黑树里查到该节点**后，打印它的
+  简述/风险级/用法/详细说明。未注册 → 警告 + `R_NOT_FOUND`。
+- 帮助文本与注册解耦：集中放在 `utils/kshell_v2_help_texts.cpp`（`kshell_v2_help_t[]`，
+  name → `usage`/`detail`，全中文，多行用 `\n`）；契约头 `include/shell/kshell_v2_help.h`。
+  注册时 `command_register()` 按 name 回填进 `kshell_v2_cmd_t.usage/detail` 指针
+  → 信息随节点入红黑树（表里没有则保持 nullptr）。
+- 打印侧：`cmd_help` 按 `\n` 逐行拆成独立 record（防单条超 `LOG_LINE_MAX` 截断）；
+  \% 不需要转义（一律走 `%s` 参数位）。
 
 ## 8. 已落地文件
 

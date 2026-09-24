@@ -12,6 +12,7 @@
 //       Ktemplats::RBTree（命令表）、OS_utils（内核串/mem 工具）。
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2.h"
+#include "shell/kshell_v2_help.h"       // 中文帮助文本表（usage/detail 回填）
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
@@ -78,7 +79,15 @@ KURD_t kshell_v2::command_register(const kshell_v2_cmd_t* cmd)
         return kurd_fail(R_INVALID_PARAM, EVT_REGISTER);
     if (!s_cmd_tree)
         s_cmd_tree = new Ktemplats::RBTree<kshell_v2_cmd_t, kshell_v2_command_compare>();
-    if (!s_cmd_tree->insert(*cmd))
+    // 按 name 回填中文帮助文本（表里没有 → 保持 nullptr；调用方自带文本时不覆盖）
+    kshell_v2_cmd_t entry = *cmd;
+    const kshell_v2_help_t* h = kshell_v2_help_lookup(entry.name);
+    if (h)
+    {
+        if (!entry.usage)  entry.usage  = h->usage;
+        if (!entry.detail) entry.detail = h->detail;
+    }
+    if (!s_cmd_tree->insert(entry))
         return kurd_fail(R_DUPLICATE, EVT_REGISTER);   // 名字已存在
     return kurd_ok(EVT_REGISTER);
 }
@@ -367,18 +376,88 @@ bool kshell_v2::token_is(const token_t& t, const char* s)
     return t.len == (size_t)n && strcmp_in_kernel(t.str, s, (uint32_t)n) == 0;
 }
 
+namespace
+{
+// 风险级 → 中文标签
+const char* risk_name(command_risk_level_t r)
+{
+    switch (r)
+    {
+        case command_risk_level_t::SAFE:      return "SAFE（只读）";
+        case command_risk_level_t::WARNING:   return "WARNING（需注意）";
+        case command_risk_level_t::DANGEROUS: return "DANGEROUS（危险）";
+    }
+    return "?";
+}
+
+// 逐行打印预排版中文文本：每行独立成一条 record（避单条超 LOG_LINE_MAX 截断）
+void print_multiline(exec_log_slice& out, klog::level_t lvl, const char* text)
+{
+    if (text == nullptr)
+    {
+        out.print(lvl, "  （暂无详细说明）\n");
+        return;
+    }
+    char line[512];
+    const char* p = text;
+    while (*p)
+    {
+        const char* e = p;
+        while (*e && *e != '\n') ++e;
+        size_t n = (size_t)(e - p);
+        if (n >= sizeof(line)) n = sizeof(line) - 1;
+        for (size_t i = 0; i < n; ++i) line[i] = p[i];
+        line[n] = '\0';
+        out.print(lvl, "  %s\n", line);
+        p = (*e == '\n') ? (e + 1) : e;
+    }
+}
+}  // namespace
+
 KURD_t kshell_v2::cmd_help(const line_t* line, exec_log_slice& out)
 {
-    (void)line;
-    out.print(klog::level::INFO, "Available commands:");
+    // ── 带参：help <命令名> ——arg0 标记目标命令，查红黑树节点里的用法/详情 ──
+    if (line != nullptr && line->token_count >= 2)
+    {
+        char name[64];
+        const token_t& t = line->tokens[1];
+        size_t n = t.len;
+        if (n >= sizeof(name)) n = sizeof(name) - 1;      // 命令名不会这么长；防御截断
+        for (size_t i = 0; i < n; ++i) name[i] = t.str[i];
+        name[n] = '\0';
+
+        kshell_v2_cmd_t key{};
+        key.name = name;                                  // 比较器只看 name
+        const kshell_v2_cmd_t* c = s_cmd_tree ? s_cmd_tree->find(key) : nullptr;
+        if (c == nullptr)
+        {
+            out.print(klog::level::WARNING, "未知命令: %s（输入 help 查看全部）\n", name);
+            return kurd_fail(R_NOT_FOUND, EVT_HELP);
+        }
+        out.print(klog::level::INFO, "命令: %s\n", c->name);
+        out.print(klog::level::INFO, "  简述: %s\n",
+                  c->description ? c->description : "（无）");
+        out.print(klog::level::INFO, "  风险: %s%s\n", risk_name(c->risk),
+                  c->need_confirm ? "（执行前需二次确认）" : "");
+        out.print(klog::level::INFO, "  用法:\n");
+        print_multiline(out, klog::level::INFO, c->usage);
+        out.print(klog::level::INFO, "  说明:\n");
+        print_multiline(out, klog::level::INFO, c->detail);
+        return kurd_ok(EVT_HELP);
+    }
+
+    // ── 无参：总览（一行一条 + 提示怎么查详情）──
+    out.print(klog::level::INFO,
+              "已注册命令（输入 help <命令名> 查看用法与详细说明）:\n");
     if (s_cmd_tree && !s_cmd_tree->empty())
     {
         for (auto it = s_cmd_tree->begin(); it != s_cmd_tree->end(); ++it)
-            out.print(klog::level::INFO, "  %-16s %s", it->name, it->description);
+            out.print(klog::level::INFO, "  %-16s %s\n",
+                      it->name, it->description ? it->description : "");
     }
     else
     {
-        out.print(klog::level::INFO, "  (no commands registered)");
+        out.print(klog::level::INFO, "  (no commands registered)\n");
     }
     return kurd_ok(EVT_HELP);
 }

@@ -140,6 +140,12 @@ struct kshell_v2_cmd_t
     kshell_v2_handler_t  handler;
     command_risk_level_t risk;
     bool                 need_confirm;
+    // ── 帮助文本（中文，注册时由 kshell_v2_help_lookup(name) 回填；缺口为 nullptr）──
+    //   usage  : 用法行（调用形式/参数/示例），可多行（'\n' 分隔）
+    //   detail : 详细说明（语义/行为/注意/危险点），可多行
+    // 尾部新字段 ⇒ 既有 5 元素的聚合初始化不受影响（缺项值初始化为 nullptr）。
+    const char*          usage;
+    const char*          detail;
 };
 
 // ── 命令注册：以【运行时红黑树】为唯一事实，两条来源腿 ──

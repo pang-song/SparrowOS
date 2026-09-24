@@ -1,0 +1,343 @@
+// ════════════════════════════════════════════════════════════════
+// kshell_v2_help_texts.cpp —— 命令【中文帮助文本】内容表（name → usage/detail）
+//
+// 契约见 shell/kshell_v2_help.h。`help <命令名>` 在命令红黑树里查到该命令后，
+// 用这里的 usage/detail 打印“怎么用”。文本一律中文，多行用 '\n'，每行自带缩进。
+//
+// 内容来源：逐条读各命令 handler 的代码得出（参数解析 / 默认值 / 边界 / 危险点），
+//   不是照抄注册表里那行英文 description。每行保持 < 512 字节（打印侧按行拆 record）。
+// ════════════════════════════════════════════════════════════════
+#include "shell/kshell_v2_help.h"
+#include "util/OS_utils.h"          // strcmp_in_kernel
+
+namespace {
+
+const kshell_v2_help_t g_help_texts[] = {
+    // ── 内建 ──
+    { "help",
+      "help            列出所有已注册命令（一行一条：命令名 + 英文简述）\n"
+      "help <命令名>   查看该命令的 简述/风险/用法/说明",
+      "不带参数：按字典序遍历命令红黑树，逐行打印「名字 简述」。\n"
+      "带参数：在树中精确查找该命令名（逐字节比较、大小写敏感），打印其简述、风险等级、用法与说明；\n"
+      "  未找到则返回 NOT_FOUND，并提示「未知命令: xxx（输入 help 查看全部）」。\n"
+      "命令名取自第 2 个 token，最长截取 63 字节。" },
+
+    // ── 内存操作（mem_kshell_commands.cpp）──
+    { "palloc",
+      "palloc <size_bytes> [align_log2]\n"
+      "  示例: palloc 0x4000           # 16KB，自然对齐\n"
+      "  示例: palloc 0x1000 12        # 4KB，按 2^12=4KB 对齐",
+      "从物理页分配器申请 size_bytes 的 kernel_pinned 物理页，成功打印首物理地址。\n"
+      "  · size 必须 >0 且为 4KB 的整数倍（否则报错拒绝）；numa 固定 0。\n"
+      "  · align_log2 可选：给定时必须是 12~30（2^12~2^30 对齐），越界即拒绝；不给默认 0（自然对齐）。\n"
+      "  · 用法行里的第 3 个可选参数 [type] 代码并未解析（多余 token 被忽略），分配类型恒为 kernel_pinned。\n"
+      "  · 副作用：占用物理页，需自行用 pfree 释放；失败时返回底层一手 KURD 并打印 result/reason。" },
+
+    { "pfree",
+      "pfree <phyaddr> <size_bytes>\n"
+      "  示例: pfree 0x1a000000 0x4000",
+      "释放从 phyaddr 起、大小为 size_bytes 的物理页（交给 FreePagesAllocator::free）。\n"
+      "  · phyaddr/size 任一无法解析为数字即拒绝。\n"
+      "  · 代码未校验 size 是否为 4KB 整数倍、也未校验地址合法性——直接透传后端；\n"
+      "    参数写错可能破坏分配器元数据。\n"
+      "  · 只应释放先前 palloc 所得的页，地址 + 大小需与分配时完全一致。" },
+
+    { "valloc",
+      "valloc <pages_count> [align_log2]\n"
+      "  示例: valloc 4                # 4 页（16KB）\n"
+      "  示例: valloc 0x100 12",
+      "申请 pages_count 个内核虚拟页（kernel_pinned）并建立内核 VM 映射，成功打印起始 vaddr。\n"
+      "  · pages 必须为 1~1048576（1~0x100000），否则拒绝。\n"
+      "  · align_log2 可选：给定时必须 <=30（代码未校验下界），不给默认 0。\n"
+      "  · 实质是 __wrapped_pgs_valloc（物理页 + 内核 VA 映射），需用 vfree（同 vaddr、同页数）释放。\n"
+      "  · 用法行里第 3 个 [type] 未解析，类型恒为 kernel_pinned。" },
+
+    { "vfree",
+      "vfree <vaddr> <pages_count>\n"
+      "  示例: vfree 0xffff800000200000 4",
+      "释放 valloc 所得的虚拟页映射（__wrapped_pgs_vfree），vaddr 与 pages 需与分配时完全一致。\n"
+      "  · 两参数任一无法解析为数字即拒绝。\n"
+      "  · 代码未校验 vaddr 是否确为 valloc 起点、页数是否匹配——错配可能破坏 VM 表/页表。" },
+
+    { "pread",
+      "pread <phyaddr> <size_bytes> [hex|dec]\n"
+      "  示例: pread 0x1000 4 dec\n"
+      "  示例: pread 0x1000 8",
+      "读取任意物理地址处 size_bytes 字节（小端组装为整数）并打印。\n"
+      "  · size 只接受 1/2/4/8（否则拒绝）。\n"
+      "  · 做法：把 pa 所在页补足两个页临时只读映射进内核，取偏移 pa&0xFFF 处读取，读完解除映射。\n"
+      "  · 格式：仅识别 token[3]=='dec' 走十进制；其余任何 token（含 ascii）都按十六进制输出；\n"
+      "    ascii 分支在代码里不可达，等于未实现。\n"
+      "  · 危险点：读取未映射/非法物理地址可能映射失败，或读到设备 MMIO 而产生副作用。" },
+
+    { "pwrite",
+      "pwrite <phyaddr> <value> [size]\n"
+      "  示例: pwrite 0x1000 0xdeadbeef\n"
+      "  示例: pwrite 0x1000 0xFF 1",
+      "向物理地址 phyaddr 写入 value（按 size 字节小端），成功打印写入值。\n"
+      "  · size 可选，默认 4；必须是 1/2/4/8，否则拒绝；token[3] 非法字符串也按默认 4 处理。\n"
+      "  · 做法：临时把 pa 所在两页可读写映射，写入后解除映射。\n"
+      "  · 危险点：直接改写物理内存；写错地址可能破坏内核数据或设备寄存器。" },
+
+    { "pmap",
+      "pmap <phyaddr> <vaddr> <size_bytes> [R|RX|RW|RWX]\n"
+      "  示例: pmap 0x100000 0xffff800000200000 0x1000 RW",
+      "把物理区间 [phyaddr, +size) 直接映射到内核虚拟地址 vaddr（Kspace_phyaddr_direct_map）。\n"
+      "  · 权限默认 PG_RW；token[4] 可取 R / RX（只读可执行）/ RW / RWX；无法识别则保持默认 RW。\n"
+      "  · 按页计算：vpn=va>>12、ppn=pa>>12、npages=size>>12；size 非 4KB 整数倍时向下取整页。\n"
+      "  · 底层要求 vaddr 落在内核地址区间且 npages>0，否则返回 BAD_INTERVAL 失败；用法行的 vaddr|0\n"
+      "    未在代码中特判 —— 传 0 会被当作非内核地址而拒绝。\n"
+      "  · 副作用：改动内核页表与 kspace_vm_table（勿与运行中的映射冲突）。" },
+
+    { "punmap",
+      "punmap <vaddr> <size_bytes>\n"
+      "  示例: punmap 0xffff800000200000 0x1000",
+      "解除 [vaddr, +size) 的内核直接映射（Kspace_phyaddr_direct_unmap）。\n"
+      "  · npages=size>>12（非整页向下取整页）。\n"
+      "  · 成功会打印 WARNING：此后访问该地址将触发缺页。\n"
+      "  · 危险点：只应解除 pmap/dmap 建立的映射；误解除内核在用映射会立即崩溃。" },
+
+    { "dmap",
+      "dmap <phyaddr> <size_bytes>\n"
+      "  示例: dmap 0x100000 0x4000",
+      "为物理区间 [phyaddr, +size) 自动挑一段内核虚拟地址并建立可读写映射，打印得到的 vaddr。\n"
+      "  · 与 pmap 的区别：pmap 由你指定 vaddr，dmap 由 VM 表 alloc_available_space 自动分配地址。\n"
+      "  · npages=size>>12、ppn=pa>>12；access 固定 kernel RW（不可执行）。\n"
+      "  · 失败（地址无效/空间不足）返回 KURD 并打印 'dmap failed'。" },
+
+    { "stackalloc",
+      "stackalloc <pages_count>\n"
+      "  示例: stackalloc 8            # 32KB 栈",
+      "分配一段内核栈（stack_alloc），成功打印 top/bottom/guard_page。\n"
+      "  · pages 必须为 1~256（否则拒绝）。\n"
+      "  · 布局：stack_alloc 返回栈底（高地址）；其下 pages 页可用，再下一页为保护页（guard）。\n"
+      "  · 输出中 stack_top = bottom - pages*4096，guard_end = top - 4096。\n"
+      "  · 用途：为新建内核线程/测试准备栈空间。" },
+
+    { "kvread",
+      "kvread <vaddr> <size_bytes> [hex|dec|ascii]\n"
+      "  示例: kvread 0xffff800000200000 8\n"
+      "  示例: kvread 0xffff800000200000 4 ascii",
+      "直接读取内核虚拟地址 vaddr 处 size_bytes 字节并打印（不做映射，假定地址已有效）。\n"
+      "  · size 只接受 1/2/4/8（否则拒绝）。\n"
+      "  · 格式：默认 hex；token[3]=='dec' 十进制；token[3]=='ascii' 按可打印 ASCII（0x20~0x7E，其余点号）。\n"
+      "  · 危险点：本命令 DANGEROUS，执行前需二次确认；地址无效会立即缺页/崩溃。" },
+
+    { "kvwrite",
+      "kvwrite <vaddr> <value> [size]\n"
+      "  示例: kvwrite 0xffff800000200000 0xdeadbeef\n"
+      "  示例: kvwrite 0xffff800000200000 0xFF 1",
+      "直接向内核虚拟地址 vaddr 写入 value（按 size 字节小端）。\n"
+      "  · size 可选，默认 4；必须是 1/2/4/8，否则拒绝；token[3] 非法字符串也按默认 4 处理。\n"
+      "  · 危险点：DANGEROUS，需二次确认；不校验地址可写性，写只读/无效地址会立即崩溃。" },
+
+    { "phymem",
+      "phymem\n"
+      "  （无参数）",
+      "打印 UEFI 汇报的物理内存段表（phymem_segments），每行：\n"
+      "  [序号] base=<起始物理地址> size=<字节数> <类型>\n"
+      "  类型含 Free RAM / Allocatable / Kernel Data·Code·Stack / Graphic Buf / Page Tables / Reserved /\n"
+      "  Hole / EFI BSC·BSD·RTC·RTD / ACPI Recl·NVS / MMIO / Loader Code·Data；未识别显示 Other。\n"
+      "  · 纯只读，无副作用。" },
+
+    { "vminfo",
+      "vminfo\n"
+      "  （无参数）",
+      "遍历内核 VM 区间红黑树（kspace_vm_table）中序打印实时映射，末尾给出区间总数。\n"
+      "  每行字段：地址区间 0xstart-0xend、size、phys、map_type，以及权限位 K/U R/W/X/G、\n"
+      "  cache 策略、committed_full、is_vaddr_alloced、out_bound_protective(guard)。\n"
+      "  · 逐批快照：每轮在短临界区内拷 32 条 VM_DESC 到栈，出临界区后再打印，避免持锁/关中断进堆。\n"
+      "  · 若 kspace_vm_table 尚未就绪，打印错误并原样返回。" },
+
+    // ── i8042 键盘（i8042_kshell_v2.cpp）──
+    { "i8042regs",
+      "i8042regs\n"
+      "  （无参数）",
+      "读 i8042 控制器寄存器，用于验证初始化结果：\n"
+      "  · STATUS(0x64)：逐位打印 OBF/IBF/SYS/A2/INH/TOUT/ERR/PERR。\n"
+      "  · 经命令 0x20 读 CTR 控制字节，逐位打印 KBIE/MIE/SYS/ZERO/KBDDIS/AUXDIS/XLATE/RES；\n"
+      "    读超时（约 20 万次轮询仍未就绪）则打印 'CTR read FAILED'。\n"
+      "  · 末尾附 present=<i8042_present>。仅读，无写。" },
+
+    { "kbdstatus",
+      "kbdstatus\n"
+      "  （无参数）",
+      "打印键盘子系统计数器快照：present、已发布事件数、事件环溢出数、解析错误数、生成事件数、\n"
+      "  已发布字符数、丢弃字符数、LED 成功/失败次数，以及当前 LED 掩码（i8042_led_current）。\n"
+      "  · 代码忽略任何参数（旧文档里的 brief/normal/full 并不存在）。纯只读。" },
+
+    { "kbdmon",
+      "kbdmon [count]\n"
+      "  示例: kbdmon 32",
+      "打印最近 count 条按键事件（默认 16，从发布序号尾部回溯）。\n"
+      "  每条：序号 #s、key=扫描码、动作(MAKE/BREAK/REPEAT)、flags、mod 修饰键位。\n"
+      "  · count 非数字则用默认 16；大于已发布事件数时从 0 起算。读取失败的序号会被跳过。纯只读。" },
+
+    { "kbdchars",
+      "kbdchars [count]\n"
+      "  示例: kbdchars 20",
+      "打印最近 count 条字符事件（默认 16，从字符发布序号尾部回溯）。\n"
+      "  每条：序号 #s、字符（可打印原样、\\n/\\t/\\b 转义、其余 0xNN）、来源扫描码、flags。\n"
+      "  · count 非数字则用默认 16。纯只读。（旧文档里的 summary/distribution/drops 子命令并不存在。）" },
+
+    { "kbdled",
+      "kbdled                          # 查看当前 LED 掩码 + 用法\n"
+      "kbdled <0..7>                   # 直接下发 3 位 LED 掩码\n"
+      "kbdled <caps|num|scroll> <on|off|toggle>\n"
+      "  示例: kbdled caps toggle",
+      "请求/设置键盘 LED。当前掩码由最新按键事件的修饰键推导（scroll→bit0、num→bit1、caps→bit2）。\n"
+      "  · 无参数：只打印当前掩码与用法，不下发。\n"
+      "  · 单参数 0~7：先 i8042_request_led，再同步 i8042_set_leds(掩码)。\n"
+      "  · 三参数：按 caps/num/scroll 定位位，on 置位/off 清位/toggle 翻转，随后下发。\n"
+      "  · 错误：led 键非 caps/num/scroll → 'unknown led key'；动作非 on/off/toggle → 'expected on/off/toggle'。\n"
+      "  · 仅动键盘灯，无系统副作用。" },
+
+    // ── x86 架构诊断（x86_kshell_commands.cpp）──
+    { "cpuid",
+      "cpuid <leaf> [subleaf]\n"
+      "  示例: cpuid 0            # 取厂商串\n"
+      "  示例: cpuid 0x80000002   # 取品牌串",
+      "执行 CPUID(leaf, subleaf)（subleaf 默认 0）并打印 eax/ebx/ecx/edx 原始值。\n"
+      "  · leaf/subleaf 解析失败即拒绝；数值超 32 位会被截断为 uint32。\n"
+      "  · 附解码：leaf==0 打印 Vendor 串；leaf==1 打印 Stepping/Model/Family/ExtModel/ExtFamily；\n"
+      "    leaf 0x80000002~0x80000004 分三次拼 Brand 串（读到 0x80000004 时打印）。纯只读。" },
+
+    { "cpuinfo",
+      "cpuinfo\n"
+      "  （无参数）",
+      "汇总 CPU 信息（一次读多个 CPUID 叶）：Vendor、Brand、Family/Model/Stepping、\n"
+      "  逻辑 CPU 数、基础特性（TSC/CMOV/MMX/SSE 系列/AVX/FMA/RDRAND 等）、\n"
+      "  扩展特性（VMX/x2APIC/AVX2/AVX512F），以及 APIC ID（query_apicid）。纯只读，无参数。" },
+
+    { "rdmsr",
+      "rdmsr <msr_addr>\n"
+      "  示例: rdmsr 0x1B      # IA32_APIC_BASE",
+      "读取 MSR（地址须 <=0xFFFFFFFF，否则拒绝），打印原始 64 位值。\n"
+      "  · 常见 MSR 位域解码：0x1B（IA32_APIC_BASE）打印 BSP/x2APIC/xAPIC/Base；\n"
+      "    0x3A（IA32_FEATURE_CONTROL）打印 Lock/VMXON/VMXSMX；0x3B（IA32_TSC_ADJUST）打印调整值。\n"
+      "  · 副作用：读不存在的 MSR 会触发 #GP。" },
+
+    { "wrmsr",
+      "wrmsr <msr_addr> <value>\n"
+      "  示例: wrmsr 0x1B 0xfee00900",
+      "写 MSR（地址须 <=0xFFFFFFFF）。写入前先 rdmsr 取旧值，写入后打印 old/new。\n"
+      "  · 危险点：直接改写任意 MSR，可能改 APIC/定时器/电源等关键寄存器；写只读或不存在的 MSR 触发 #GP。\n"
+      "  · 注意：副作用虽大，注册表里它仍标为 SAFE 且不要求二次确认——用者自担。" },
+
+    { "rdtsc",
+      "rdtsc\n"
+      "  （无参数）",
+      "读时间戳计数器（TSC），打印十进制与十六进制。\n"
+      "  · 若 is_tsc_reliable 且 tsc_fs_per_cycle>0，附带粗略「约 N ns since boot」与频率；\n"
+      "    否则提示 TSC 不可靠或频率未知。纯只读。" },
+
+    { "hpet",
+      "hpet\n"
+      "  （无参数）",
+      "查询 HPET：打印当前时间戳（微秒与毫秒）。\n"
+      "  · 若 readonly_timer==nullptr（HPET 不可用）则打印 'HPET not available'。纯只读。" },
+
+    { "inb",
+      "inb <port> [count]\n"
+      "  示例: inb 0x64        # 读一个字节\n"
+      "  示例: inb 0x60 8      # 连续读 8 个字节",
+      "读端口 port 起连续 count 个字节（count 默认 1，上限 256，超出按 256 截断）。\n"
+      "  · port 须 <=0xFFFF；可打印 ASCII 会附单引号原字符，否则只显示 0xNN。\n"
+      "  · 一次最多读 256 字节（同一行拼接，超过缓冲自动截断）。\n"
+      "  · 副作用：读未知 IO 口可能有硬件副作用（如读清状态位）。" },
+
+    { "inw",
+      "inw <port>\n"
+      "  示例: inw 0x64",
+      "读 16 位 IO 端口（port 须 <=0xFFFF），打印十六进制值。读某些端口有硬件副作用。" },
+
+    { "inl",
+      "inl <port>\n"
+      "  示例: inl 0xCF8",
+      "读 32 位 IO 端口（port 须 <=0xFFFF），打印十六进制值。读某些端口有硬件副作用。" },
+
+    { "outb",
+      "outb <port> <value>\n"
+      "  示例: outb 0x64 0xFF",
+      "向 8 位 IO 端口写 value。port 须 <=0xFFFF、value 须 <=0xFF，否则拒绝。\n"
+      "  · 危险点：直接写硬件寄存器，错误端口/值可能导致设备异常；注册为 SAFE 且不确认。" },
+
+    { "outw",
+      "outw <port> <value>\n"
+      "  示例: outw 0x3F8 0x1234",
+      "向 16 位 IO 端口写 value。port 须 <=0xFFFF、value 须 <=0xFFFF，否则拒绝。危险点同 outb。" },
+
+    { "outl",
+      "outl <port> <value>\n"
+      "  示例: outl 0xCF8 0x80000000",
+      "向 32 位 IO 端口写 value。port 须 <=0xFFFF、value 须 <=0xFFFFFFFF，否则拒绝。危险点同 outb。" },
+
+    { "apic",
+      "apic\n"
+      "  （无参数）",
+      "打印 APIC 状态：模式（x2APIC/xAPIC）与 APIC ID。\n"
+      "  · x2APIC 模式经 MSR 读 Version、SVR（附 [ENABLED]）、TPR 及 LVT Timer/Error/LINT0/LINT1。\n"
+      "  · xAPIC 模式只提示 'use rdmsr 0x1B for xAPIC base'。纯只读。" },
+
+    { "cr",
+      "cr <0|2|3|4>\n"
+      "  示例: cr 0        # CR0\n"
+      "  示例: cr 3        # CR3（页表基址）",
+      "读控制寄存器并解码：\n"
+      "  · CR0：PE/MP/EM/TS/ET/NE 与 WP/AM/NW/CD/PG。\n"
+      "  · CR2：页故障线性地址。\n"
+      "  · CR3：页表基址（PML4 物理基址，低 12 位屏蔽）。\n"
+      "  · CR4：VME/PVI/TSD/DE/PSE/PAE、MCE/PGE/PCE/OSFXSR/OSXMMEXCPT、SMEP/SMAP/PKE。\n"
+      "  · 其它编号打印 'CRn not supported (use 0/2/3/4)'。纯只读。" },
+
+    // ── 中断递送框架（interrupt_kshell_commands.cpp）──
+    { "s_int_spec",
+      "s_int_spec [vec]\n"
+      "  示例: s_int_spec 0x80      # 查单个向量\n"
+      "  s_int_spec                # 打印全部非空向量",
+      "查询软中断函数表 soft_interrupt_functions[256]。\n"
+      "  · 带 vec（0~255）：打印该向量登记的函数地址与符号名（无符号 <no-sym>，未登记 (null)）。\n"
+      "  · 不带参数：从向量 32 遍历到 255，逐条打印非空项；全空显示 (empty)。\n"
+      "  · vec 解析失败或 >255 报 'invalid vector (0-255)'。纯只读。" },
+
+    { "out_int_spec",
+      "out_int_spec [proc_id] [vec]\n"
+      "  示例: out_int_spec 0        # 处理器 0 的全部硬中断\n"
+      "  示例: out_int_spec 0 0x20   # 处理器 0 的向量 0x20",
+      "查询各逻辑处理器的硬件中断函数表（经 GS 复杂区 conjucnt_GSs + GS_COMPLEX_STRIDE 定位每核 tokens）。\n"
+      "  · 不带参数：遍历所有处理器、向量 32~255，打印每个非空项（空表提示 (empty)）。\n"
+      "  · 带 proc_id：须 < logical_processor_count，否则报 'invalid processor_id (0-N)'；再逐个打印该核非空向量。\n"
+      "  · 带 proc_id + vec：打印该核该向量（vec>255 报错）。每条打印向量号、函数地址、符号名。纯只读。" },
+
+    // ── vFB 验收层（vfb.cpp）──
+    { "vfb",
+      "vfb                          # 等价 vfb list\n"
+      "vfb list                     # 打印名录\n"
+      "vfb new <w> <h> [tag]        # 新建一块 vFB（别名 create）\n"
+      "vfb del <tag|id>             # 删除（别名 destroy）\n"
+      "vfb info <tag|id>            # 单条详情",
+      "vFB 验收层：多实例 RawFB_t 的名录与生命周期管理。内存走内核 valloc（页 + 映射），出生即全零。\n"
+      "  · new <w> <h> [tag]：w/h 须为十进制且 1~8192（否则失败）；tag 可选，缺省自动命名 vfb<idx>。\n"
+      "    同名 tag 不允许并存；每块占一槽（MAX_VFB 满亦失败）。tag 以 'big' 开头走大帧策略（4MB 对齐）。\n"
+      "  · del/info：键先按十进制 id 试，再按 tag 精确匹配；找不到报 not found。\n"
+      "  · 未知子命令打印用法提示。（dump 子命令为预留，未实现。）" },
+};
+
+constexpr unsigned HELP_TEXT_COUNT = sizeof(g_help_texts) / sizeof(g_help_texts[0]);
+
+}  // namespace
+
+const kshell_v2_help_t* kshell_v2_help_lookup(const char* name)
+{
+    if (name == nullptr) return nullptr;
+    for (unsigned i = 0; i < HELP_TEXT_COUNT; ++i)
+        if (strcmp_in_kernel(g_help_texts[i].name, name) == 0)
+            return &g_help_texts[i];
+    return nullptr;
+}
+
+const kshell_v2_help_t* kshell_v2_help_table(unsigned* count)
+{
+    if (count) *count = HELP_TEXT_COUNT;
+    return g_help_texts;
+}
