@@ -138,9 +138,13 @@ class shell_screen_t{
     uint16_t get_cell_width() const;
     uint16_t get_cell_height() const;
     uint16_t get_head_line_idx() const;
-    // setter【必须 public】（调用方要能改头部/体段切分）；副作用：清屏FB + cell_matrix 清零
+    // setter【必须 public】（调用方要能改头部/体段切分）；副作用：清屏 FB + cell_matrix 清零
     // （状态一变即应重绘，用 fg/bg 作底色）。变量本身仍 private（见上）。
     void head_line_idx_update(uint16_t new_idx, uint32_t fg, uint32_t bg);
+    // 整屏清零（matrix 全部复位为「空格 + fg==bg==bg」+ FB 全幅 FillRect）。
+    // 用途：进会话前把整块显存清干净——不信任任何残留（固件文本 / 上游 kout / 热重启的 VRAM），
+    // 之后才开始打印。与构造/head 切换的副作用同源，拆出来作会话语义的显式契约。
+    void clear_screen(uint32_t bg);
     // 通用填格：从网格 (x,y) 起连续 cols 个半角格 → 码点 cp（fg/bg）；同时复位 cell_matrix。
     //   cp == 空格 时退化为纯底色一次 FillRect；非空码点按【半角格】逐格绘字形(只取左半)。
     //   会碾过哨兵；两端的全角配对会被解开（含范围外那一半）。

@@ -34,8 +34,11 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
 - 前端工厂：`kshell_v2_screen_frontend()`（对齐 `kshell_v2_ci_frontend()`），
   填 `kshell_v2_frontends.cpp` 里目前返回 nullptr 的 `SCREEN=1` 分支。
   **组装自包含（2026-09-24 拍板）**：工厂一次性完成 ShellScreen 构造（主 FB）→
-  head=5 → `read_seq` 对齐 publish → 静态前端填充；幂等、失败返 nullptr（选择链自动降级）；
-  ymir 只管 spawn（不为 SCREEN 加专属分支）。
+  head=5 → **整屏清零（`clear_screen(BG)`）** → `read_seq` 对齐 publish → 静态前端填充；
+  幂等、失败返 nullptr（选择链自动降级）；ymir 只管 spawn（不为 SCREEN 加专属分支）。
+  **清零纪律（2026-09-24 拍板）**：进会话（打印 kshell）之前必须先把整块 `front_end`
+  全幅清零——不信任任何残留（固件文本 / 上游 kout / 热重启没清的 VRAM）；清零是
+  会话语义的**显式契约**（`clear_screen`），不靠构造副作用“顺便”完成。
 - 启动：`kshell.frontend=SCREEN`（boot.cfg 键）→ `creat_kthread(main_loop, &frontend)`。
   ⚠ SCREEN 生效时**不落 kout 日志**（见 2.1：kout 绕过去；textConsole 尚未架空前会碎屏）。
 - 字体 blob（unifont plane0.bin 2MiB）、RawFB 选哪块（主屏 / vFB）、
@@ -95,7 +98,7 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
 
 ### 3.5 环溢出（A-1，已拍板）
 
-`overflow_drop` 或 `read_seq` 与 publish 断层时：
+`overflow_drop`（兼容位，生产者 2026-09-24 起不再置位）或 `read_seq` 与 publish 断层时：
 
 1. **丢弃**（不回放陈旧事件）；
 2. **报错渲染在头部**（`head_line_idx` 区，见 §5）；
@@ -116,7 +119,7 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
 
 | 行 | 内容 | 色 | 刷新时机 |
 |---|---|---|---|
-| 0 | 错误行：环溢出 / 行超宽 / confirm 拒绝 | 红 | 出错即画（覆盖式，不主动清） |
+| 0 | 错误行：环溢出 / 行超宽 / confirm 拒绝 | 红 | 进会话整屏清零后即为空；出错即画（覆盖式） |
 | 1 | greeting（中文/全角渲染自检文案） | 白 | 工厂 init 一次（静态） |
 | 2 | kshell_v2 计数快照 `ln/cmd/fail/unk/parse/deny/runs/rec`（`kshell_v2::stats()`） | 浅灰 | get_line / confirm / emit 入口 |
 | 3 | 前端状态 `[state BOOT/INPUT/CONFIRM/LOG]` + kbd 环观测 `pub/ovf/perr` | 青 | 同上（状态切换点） |

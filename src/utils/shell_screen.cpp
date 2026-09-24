@@ -181,17 +181,22 @@ void shell_screen_t::head_line_idx_update(uint16_t new_idx, uint32_t fg, uint32_
     (void)fg;                                             // 清空格 fg==bg，fg 入参不再参与
     if (new_idx > cell_height) new_idx = cell_height;     // 钳制；全头部属病态，不特殊处理
     head_line_idx = new_idx;
+    clear_screen(bg);                                     // 状态一变即整屏重绘（与构造同源）
+}
 
-    RawFB_t* fb = cfg.front_end;
-    const uint32_t H = cfg.plane0_fonts.height;
-    if (fb == nullptr || H < 2u) return;
-
+// 整屏清零：matrix 复位为清空格 + FB 全幅 FillRect。
+// 与构造/head 切换共用，抽出来做「进会话前先清整屏」的显式契约（见 shell_screen.h）。
+void shell_screen_t::clear_screen(uint32_t bg)
+{
     if (cell_matrix != nullptr) {
         const size_t n = (size_t)cell_width * (size_t)cell_height;
         for (size_t i = 0; i < n; ++i) reset_cell(i, bg);
     }
+    RawFB_t* fb = cfg.front_end;
+    const uint32_t H = cfg.plane0_fonts.height;
+    if (fb == nullptr || H < 2u) return;
     const RawFB_t::Info info = fb->GetInfo();
-    fb->FillRect({0, 0}, {(int)info.width, (int)info.height}, bg);
+    fb->FillRect({0, 0}, {(int)info.width, (int)info.height}, bg);   // 全幅（含 cell 网格外的余量）
 }
 
 // ════════════════════════════════════════════════════════════════

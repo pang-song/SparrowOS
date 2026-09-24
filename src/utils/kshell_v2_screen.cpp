@@ -540,6 +540,8 @@ void drain_events(screen_ctx* c, Fn&& on_key)
         ++c->read_seq;
         if (ev.flags & ps2_event_flag_overflow_drop)
         {
+            // 兼容残留标志位（生产者自 2026-09-24 起不再置位：publish 是单调游标，非环下标）。
+            // 真实溢出走下方"断层"分支（消费者自测），不依赖此标志。
             head_error("kbd ring overflow: stale events dropped");  // ② 头部报错
             continue;
         }
@@ -808,6 +810,10 @@ const kshell_v2_frontend* kshell_v2_screen_frontend(void)
     s->head_line_idx_update(screen_fe_cfg::HEAD_ROWS,              // §5 头部 5 行（此刻无内容可损）
                             screen_fe_cfg::FG, screen_fe_cfg::BG);
     g_screen = s;
+    // §2 进会话前整屏清零：先把整块显存清干净，再开始打印任何东西。
+    //   不信任任何残留——固件文本 / 上游 kout（textConsole）/ 热重启没清的 VRAM，
+    //   一律在打印 kshell 之前被全幅 FillRect 抹掉（含 cell 网格外的余量）。
+    s->clear_screen(screen_fe_cfg::BG);
 
     g_ctx                 = screen_ctx{};
     g_ctx.screen          = s;
