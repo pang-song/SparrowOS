@@ -93,13 +93,9 @@ NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsiz
         return r;
     }
 
-    // ---- 5. 成功：记录 ring 信息 ----
+    // ---- 5. 成功：记录 ring 信息（仅物理基址，经主窗口访问）----
     cqs[qid].block_queue_id = bq_alloc(&cqs[qid].wait_queue);
-    cqs[qid].cq_ring = {
-        .vpn  = reinterpret_cast<vaddr_t>(cq_ring_va) >> 12,
-        .ppn  = cq_ring_pa >> 12,
-        .npages   = cq_bytes >> 12,
-        .access = KSPACE_RW_UC_ACCESS };
+    cqs[qid].cq_ring = cq_ring_pa;
 
     return NVMe::command_result_t{};
 }
@@ -213,7 +209,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
 // ============================================================
 NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
 {
-    if (cqs[qid].cq_ring.vpn == 0)
+    if (cqs[qid].cq_ring == 0)
         return NVMe::command_result_t{};
 
     // ---- 1. 发送 Delete 命令 ----
@@ -222,10 +218,10 @@ NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
                         qid, 0, 0, 0);
 
     // ---- 2. 释放 ring ----
-    if (cqs[qid].cq_ring.vpn != 0) {
-        FreePagesAllocator::free(cqs[qid].cq_ring.pbase(),
-                                 cqs[qid].cq_ring.byte_cnt());
-        cqs[qid].cq_ring.vpn = 0;
+    if (cqs[qid].cq_ring != 0) {
+        FreePagesAllocator::free(cqs[qid].cq_ring,
+                                 align_up((uint32_t)cqs[qid].num_of_entries * CQ_ENTRY_SIZE, 4096));
+        cqs[qid].cq_ring = 0;
     }
 
     // ---- 3. 释放 MSI-X 向量 ----
@@ -298,7 +294,7 @@ NVMe::command_result_t NVMe_Controller::io_queue_free()
 
     // ---- 2. 删除所有 I/O CQ ----
     for (uint16_t qid = 1; qid < cq_count; qid++) {
-        if (cqs[qid].cq_ring.vpn == 0) continue;
+        if (cqs[qid].cq_ring == 0) continue;
         NVMe::command_result_t r = delete_io_cq(qid);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
             pr_err("[NVMe] delete_io_cq qid=%u failed\n", (uint32_t)qid);

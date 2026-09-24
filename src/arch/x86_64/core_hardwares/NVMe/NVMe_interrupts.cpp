@@ -177,12 +177,14 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
     {
         spinlock_interrupt_about_guard l(cq.wait_queue.qlock);
 
+        cq.interrupt_count++;
+
         if (cq.is_first_time) {
             cq.unprocessed_entry_expect = true;
             cq.is_first_time = false;
         }
 
-        auto* cq_ring = (NVMe::command::complete_command_common*)cq.cq_ring.vbase();
+        auto* cq_ring = (NVMe::command::complete_command_common*)PHYACC_VA(cq.cq_ring);
         uint16_t processed = 0;
         uint16_t cursor = cq.head_idx;
 
@@ -214,6 +216,7 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
 
             cursor = (cursor + 1) % cq.num_of_entries;
             processed++;
+            cq.accumulated_count++;
             if (cursor == 0) cq.unprocessed_entry_expect ^= 1;
         }
 

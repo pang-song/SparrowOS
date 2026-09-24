@@ -107,7 +107,10 @@ private:
         uint16_t num_of_entries;
         uint16_t cq_head_ptr;
         uint16_t head_idx;
-        vm_interval cq_ring;
+        phyaddr_t cq_ring;   // CQ 物理基址（FPA 分配）；访问经 PHYACC_VA 主窗口（0 = 未分配）
+        // 计数器：仅中断路径（cq_interrupt_handler）单写者累加，诊断观测用，无需额外锁。
+        uint64_t interrupt_count;     // 收到中断的次数
+        uint64_t accumulated_count;   // 累计消费的完成条目数
         bool is_first_time;
         bool unprocessed_entry_expect;
         /*

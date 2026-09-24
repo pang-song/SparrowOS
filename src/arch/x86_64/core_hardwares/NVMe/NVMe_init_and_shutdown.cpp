@@ -295,9 +295,7 @@ KURD_t NVMe_Controller::second_stage_init()
 
     // ---- 6. 填充 sqs[0] / cqs[0] ----
     sqs[0].sq_ring = asq_pa;
-    cqs[0].cq_ring = {
-        .vpn = reinterpret_cast<vaddr_t>(acq_va) >> 12, .ppn = acq_pa >> 12,
-        .npages = acq_bytes >> 12, .access = KSPACE_RW_UC_ACCESS };
+    cqs[0].cq_ring = acq_pa;
     cqs[0].num_of_entries = DEFAULT_ADMIN_QUEUE_ENTRIES;
     cqs[0].block_queue_id = bq_alloc(&cqs[0].wait_queue);
 
@@ -661,10 +659,10 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
                                  align_up((uint32_t)sqs[0].num_of_entries * SQ_ENTRY_SIZE, 4096));
         sqs[0].sq_ring = 0;
     }
-    if (cqs[0].cq_ring.vpn != 0) {
-        FreePagesAllocator::free(cqs[0].cq_ring.pbase(),
-                                 cqs[0].cq_ring.byte_cnt());
-        cqs[0].cq_ring.vpn = 0;
+    if (cqs[0].cq_ring != 0) {
+        FreePagesAllocator::free(cqs[0].cq_ring,
+                                 align_up((uint32_t)cqs[0].num_of_entries * CQ_ENTRY_SIZE, 4096));
+        cqs[0].cq_ring = 0;
     }
     bq_free(cqs[0].block_queue_id);
     cqs[0].block_queue_id = 0;
