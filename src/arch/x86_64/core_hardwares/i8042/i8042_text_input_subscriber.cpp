@@ -262,12 +262,8 @@ static void produce_text_events(uint64_t seq,
 // ============================================================
 static void publish_one(const text_input_event& ev)
 {
-    uint64_t published_before = text_input_publish_seq.load(
-        atomic_memory_order::relaxed);
-    if (published_before >= TEXT_INPUT_RING_SIZE) {
-        text_input_drop_count.add_ka(1, atomic_memory_order::relaxed);
-    }
-
+    // 生产端不判定溢出（同 i8042.cpp 注释）：publish_seq 是单调游标，不是环下标。
+    // 丢失计数由消费者侧记录（read 越界 / batch 跳窗）。
     uint16_t tail = text_input_event_tail_idx.load(atomic_memory_order::relaxed);
     text_input_ring[tail] = ev;
     text_input_event_tail_idx.store(ring_next(tail), atomic_memory_order::release);
@@ -322,8 +318,11 @@ void* i8042_text_input_subscriber_main(void*)
             i8042_wait_event(read_seq);
             continue;
         }
-        if ((pub - read_seq) > i8042_buffer_max_size)
+        if ((pub - read_seq) > i8042_buffer_max_size) {
+            // 订阅者掉队（未读事件已被 drop-old 覆盖）→ 记一次环覆盖
+            i8042_ring_overflow_count.add_ka(1, atomic_memory_order::relaxed);
             read_seq = pub - i8042_buffer_max_size;
+        }
 
         while (read_seq < pub) {
             ps_2_keyboard_event raw{};
@@ -354,7 +353,10 @@ extern "C" bool text_input_read_event_by_seq(uint64_t seq, text_input_event* out
     while (true) {
         uint64_t pub_before = text_input_publish_seq.load(atomic_memory_order::acquire);
         if (seq >= pub_before) return false;
-        if ((pub_before - seq) > TEXT_INPUT_RING_SIZE) return false;
+        if ((pub_before - seq) > TEXT_INPUT_RING_SIZE) {
+            text_input_drop_count.add_ka(1, atomic_memory_order::relaxed);
+            return false;
+        }
 
         uint16_t idx = static_cast<uint16_t>(seq % TEXT_INPUT_RING_SIZE);
         text_input_event candidate = view[idx];
@@ -362,7 +364,10 @@ extern "C" bool text_input_read_event_by_seq(uint64_t seq, text_input_event* out
         uint64_t pub_after = text_input_publish_seq.load(atomic_memory_order::acquire);
         if (pub_before != pub_after) continue;
         if (seq >= pub_after) return false;
-        if ((pub_after - seq) > TEXT_INPUT_RING_SIZE) return false;
+        if ((pub_after - seq) > TEXT_INPUT_RING_SIZE) {
+            text_input_drop_count.add_ka(1, atomic_memory_order::relaxed);
+            return false;
+        }
 
         *out = candidate;
         return true;
@@ -395,6 +400,7 @@ extern "C" uint32_t text_input_batch_read(
 
     uint64_t avail = pub - start_seq;
     if (avail > TEXT_INPUT_RING_SIZE) {
+        text_input_drop_count.add_ka(1, atomic_memory_order::relaxed);   // 跳窗即丢，记一次
         start_seq = pub - TEXT_INPUT_RING_SIZE;
         avail = TEXT_INPUT_RING_SIZE;
     }

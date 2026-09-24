@@ -143,11 +143,12 @@ static inline void publish_event(uint8_t key_code, uint8_t action, uint16_t flag
     event.action = action;
     event.modifiers = keyboard_modifiers;
     event.flags = flags;
-    const uint64_t published_before = i8042_event_publish_seq.load(atomic_memory_order::relaxed);
-    if(published_before >= i8042_buffer_max_size){
-        event.flags |= ps2_event_flag_overflow_drop;
-        i8042_ring_overflow_count.add_ka(1, atomic_memory_order::relaxed);
-    }
+    // 生产端只发布，不判定溢出：publish_seq 是单调订阅游标（不是环下标），环靠
+    // tail % capacity 回绕，单生产者无从得知最慢消费者的落后量（多订阅者各有本地
+    // read_seq）。旧实现拿 publish_seq >= capacity 当“环已满”，会在第 257 个事件起
+    // 把每个事件永久误标 overflow_drop（“pub 接近 256 准时溢出”的根因——把游标当
+    // 成了下标，等于假设序号不单调、没有回绕）。溢出按 §5.2 由消费者自测：
+    // (publish_seq - read_seq) > capacity 时记录一次覆盖，见 i8042_read_event_by_seq。
     event.timestamp_us = ktime::get_microsecond_stamp();
     uint16_t tail = i8042_event_tail_idx.load(atomic_memory_order::relaxed);
     i8042_event_ring[tail] = event;
@@ -489,6 +490,8 @@ extern "C" bool i8042_read_event_by_seq(uint64_t seq, ps_2_keyboard_event* out_e
             return false;
         }
         if((publish_seq_before - seq) > i8042_buffer_max_size){
+            // 该 seq 已被后续发布覆盖（drop-old）→ 消费者侧记一次环覆盖（§5.2）
+            i8042_ring_overflow_count.add_ka(1, atomic_memory_order::relaxed);
             return false;
         }
         const uint16_t idx = static_cast<uint16_t>(seq % i8042_buffer_max_size);
@@ -501,6 +504,7 @@ extern "C" bool i8042_read_event_by_seq(uint64_t seq, ps_2_keyboard_event* out_e
             return false;
         }
         if((publish_seq_after - seq) > i8042_buffer_max_size){
+            i8042_ring_overflow_count.add_ka(1, atomic_memory_order::relaxed);   // 读期间被覆盖
             return false;
         }
         *out_event = candidate;

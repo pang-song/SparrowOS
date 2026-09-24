@@ -60,7 +60,7 @@ enum class ps2_event_flags : uint16_t {
     none            = 0,
     extended_e0     = 1 << 0,
     synthetic       = 1 << 1, // 例如 PrintScreen/Pause 聚合产生
-    overflow_drop   = 1 << 2, // 本次事件产生前发生过缓冲区覆盖
+    overflow_drop   = 1 << 2, // 保留：生产者不再置位（见 5.2 实现校正）
     parser_error    = 1 << 3
 };
 
@@ -111,6 +111,12 @@ static_assert(sizeof(ps_2_keyboard_event) == 16);
 2. 全局不维护“可被消费一次就删除”的读指针；环空间天然会覆盖历史槽位。
 3. 订阅者用 `publish_seq - subscriber_read_seq > N` 判定自己掉队（被覆盖）。
 4. 发生覆盖风险时，订阅者自行把 `subscriber_read_seq` 拉到安全窗口（例如 `publish_seq - N`），并记录一次本地丢失。
+
+> **实现校正（2026-09-24，已落地）**：生产者**不得**用 `publish_seq >= N` 判定环满——`publish_seq`
+> 是单调订阅游标，不是环下标；环靠 `tail % 容量` 回绕，生产者无从得知最慢消费者落后多少。
+> 溢出一律消费者自测：`(publish_seq - read_seq) > 容量` 即未读事件已被 drop-old 覆盖，
+> 此时 `read_event_by_seq` 返回 false 并 `ring_overflow_count++`（订阅者主动跳窗同理）。
+> 旧的生产者侧判定让第 257（char/text_input 为第 1025）个事件起被永久误标 overflow_drop。
 
 ### 5.3 并发模型
 
@@ -179,7 +185,7 @@ static_assert(sizeof(ps_2_keyboard_event) == 16);
 新增统计变量（原子）：
 
 1. `parser_error_count`：非法序列次数。
-2. `ring_overflow_count`：环缓冲覆盖次数。
+2. `ring_overflow_count`：环缓冲覆盖次数（消费者自测累计，非生产者估计）。
 3. `event_generated_count`：成功事件数。
 
 调试打印默认关闭，避免中断路径 `kout` 造成延迟放大。

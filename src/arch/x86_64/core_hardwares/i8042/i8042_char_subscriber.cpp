@@ -183,11 +183,8 @@ static inline bool translate_keyboard_event(
 static inline void publish_char_event(const kbd_char_event& input)
 {
     kbd_char_event out = input;
-    const uint64_t published_before = i8042_char_publish_seq.load(atomic_memory_order::relaxed);
-    if(published_before >= i8042_char_buffer_max_size){
-        out.flags |= kbd_char_flag_drop_hint;
-        i8042_char_drop_count.add_ka(1, atomic_memory_order::relaxed);
-    }
+    // 生产端不判定溢出（同 i8042.cpp 注释）：publish_seq 是单调游标，不是环下标。
+    // 覆盖计数改由消费者侧（read 越界 + 订阅者跳窗）记录。
     const uint16_t tail = i8042_char_event_tail_idx.load(atomic_memory_order::relaxed);
     i8042_char_ring[tail] = out;
     i8042_char_event_tail_idx.store(ring_next_index(tail), atomic_memory_order::release);
@@ -246,6 +243,8 @@ void* i8042_char_subscriber_main(void* not_use)
             continue;
         }
         if((publish_seq - read_seq) > i8042_buffer_max_size){
+            // 订阅者掉队（未读事件已被 drop-old 覆盖）→ 记一次环覆盖再跳到安全窗口
+            i8042_ring_overflow_count.add_ka(1, atomic_memory_order::relaxed);
             read_seq = publish_seq - i8042_buffer_max_size;
         }
         while(read_seq < publish_seq){
@@ -274,6 +273,7 @@ extern "C" bool i8042_char_read_event_by_seq(uint64_t seq, kbd_char_event* out_e
             return false;
         }
         if((publish_seq_before - seq) > i8042_char_buffer_max_size){
+            i8042_char_drop_count.add_ka(1, atomic_memory_order::relaxed);   // 消费者侧记一次覆盖
             return false;
         }
         const uint16_t idx = static_cast<uint16_t>(seq % i8042_char_buffer_max_size);
@@ -286,6 +286,7 @@ extern "C" bool i8042_char_read_event_by_seq(uint64_t seq, kbd_char_event* out_e
             return false;
         }
         if((publish_seq_after - seq) > i8042_char_buffer_max_size){
+            i8042_char_drop_count.add_ka(1, atomic_memory_order::relaxed);   // 读期间被覆盖
             return false;
         }
         *out_event = candidate;
@@ -366,8 +367,9 @@ extern "C" void i8042_blockable_keyboard_listening(buff_t* buf)
             continue;
         }
         
-        // 防止回绕，落后太多则跳过头
+        // 消费者掉队（未读字符已被覆盖）→ 记一次丢失后跳到安全窗口
         if((publish_seq - read_seq) > i8042_char_buffer_max_size){
+            i8042_char_drop_count.add_ka(1, atomic_memory_order::relaxed);
             read_seq = publish_seq - i8042_char_buffer_max_size;
         }
 
