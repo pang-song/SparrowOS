@@ -180,6 +180,10 @@ add_executable(kernel.elf
     src/utils/kshell_v2.cpp
     src/utils/kshell_v2_ci.cpp
     src/utils/kshell_v2_frontends.cpp
+    src/utils/kshell_v2_screen.cpp
+    src/utils/unifont_embed.cpp
+    src/utils/vfb.cpp
+    src/utils/shell_screen.cpp
     src/utils/debug_cap.cpp
     src/arch/x86_64/boot/kernel_entry.asm
     src/arch/x86_64/boot/ap_init_pemode_exceptions.asm
@@ -245,6 +249,10 @@ target_link_libraries(kernel.elf PRIVATE
     kspace_base_flags x86_kflags cpp_macro nasm_flags
 )
 target_link_options(kernel.elf PRIVATE ${KERNEL_LINK_OPTS})
+# SCREEN 前端/字体 blob：.incbin 绝对路径（font_packer 产物，与 host 测试同源）
+target_compile_definitions(kernel.elf PRIVATE
+    UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/tests/assets"
+)
 
 # ─────────────────────────────────────────────────────
 # WRAITH 验收 · 测试分支（默认关）

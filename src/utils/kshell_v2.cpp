@@ -198,11 +198,14 @@ void kshell_v2::register_builtin_commands()
     extern void register_x86_kshell_v2_commands();
     // i8042 键盘命令（src/arch/x86_64/core_hardwares/i8042/i8042_kshell_v2.cpp）
     extern void register_i8042_kshell_v2_commands();
+    // vFB 验收层命令（src/utils/vfb.cpp）
+    extern void register_vfb_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
     register_x86_kshell_v2_commands();
     register_i8042_kshell_v2_commands();
+    register_vfb_kshell_v2_commands();
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -297,11 +300,13 @@ KURD_t kshell_v2::execute(const line_t* line)
 
     if (cmd->risk == command_risk_level_t::DANGEROUS && cmd->need_confirm)
     {
-        // 交互确认：先把"提问"作为一小段 run 发出去，再取回答，最后重置切片跑正式命令。
-        //   注：这是「整片原子输出」与「执行中交互」的衔接点 —— 目前用一次小 run flush
+        // 交互确认：先把一条【策略中立】的提示作为一小段 run 发出去，再取回答，最后重置切片跑正式命令。
+        //   注：具体挑战文案（"type yes" / "重打命令名" / 口令…）归【各前端】自定；
+        //   核心这行只报“命中了需确认的危险命令”，供前端随后自画挑战。
+        //   这是「整片原子输出」与「执行中交互」的衔接点 —— 目前用一次小 run flush
         //   实现；若将来前端要求更强的实时性，可换成专用即时通道。
         s_slice->print(klog::level::WARNING,
-                       "[kshell_v2] DANGEROUS: %s — type 'yes' to confirm", cmd->name);
+                       "[kshell_v2] DANGEROUS: %s — awaiting confirmation", cmd->name);
         commit_and_emit();
         s_slice->reset(s_ring->get_soul()->accumulate_record_count);
 

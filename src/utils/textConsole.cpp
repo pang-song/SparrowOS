@@ -1,7 +1,7 @@
 #include "console/textConsole.h"
 #include "util/OS_utils.h"
 #include "memory/FreePagesAllocator.h"
-#include "16x32AsciiCharacterBitmapSet.h"
+#include "unifont_embed.h"            // unifont_plane0（内联字体；ter16x32 已弃，2026-09-24）
 #include "log/kout.h"
 #include "Scheduler/kthread_abi.h"
 #include "arch/x86_64/cpuid_intel.h"
@@ -105,7 +105,7 @@ KURD_t textconsole_GoP::Init(
         fail.reason = infrastructure_location_code::textconsole_GoP_events::init_results::fail_reasons::gfx_not_ready;
         return fail;
     }
-    if (cell_size.x != 16 || cell_size.y != 32) {
+    if (cell_size.x != 8 || cell_size.y != 16) {   // unifont 半角格（只画 0~0x7F → 恒半角 8×16）
         fail.reason = infrastructure_location_code::textconsole_GoP_events::init_results::fail_reasons::bad_cell_size;
         return fail;
     }
@@ -188,36 +188,27 @@ void textconsole_GoP::PutChar(char ch)
         }
         default: {
             unsigned char uch = static_cast<unsigned char>(ch);
-            
-            // 直接位图渲染：逐 bit 调 PutPixel（无字形缓存）
-            const uint32_t bytes_per_row = 2;
-            const uint8_t* char_bitmap = font_bitmap + uch * view.cell.y * bytes_per_row;
-            
+            if (uch > 0x7F) break;   // 只打印 0~0x7F 段：非 ASCII 字节不画、不占列
+
+            // unifont plane0 契约（unifont_embed.h）：码点恒等索引，32B/码点，
+            // 行主 MSB-first，半角字形只占每行左 1 字节（右半恒 0，不画）。
+            const uint8_t* glyph = font_bitmap + (uint32_t)uch * UNIFONT_CELL_BYTES;
+
             Vec2i base_pos = {
                 view.pos.x + cursor.m * view.cell.x,
                 view.pos.y + cursor.n * view.cell.y
             };
-            
+
             // 先用背景色填充字符区域
             UEFI_inherited_gop_fb->FillRect(base_pos, view.cell, background_color);
-            
-            // 逐行逐 bit 绘制前景像素
+
+            // 逐行逐 bit 绘制前景像素（cell 8 宽 = 每行左 1 字节）
             for (int row = 0; row < view.cell.y; ++row) {
-                const uint8_t bitmap_byte = char_bitmap[row * bytes_per_row];
+                const uint8_t bitmap_byte = glyph[row * UNIFONT_ROW_BYTES];
                 for (int bit = 0; bit < 8; ++bit) {
                     if (bitmap_byte & (0x80 >> bit)) {
                         Vec2i pixel_pos = { base_pos.x + bit, base_pos.y + row };
                         UEFI_inherited_gop_fb->PutPixel(pixel_pos, font_color);
-                    }
-                }
-                // 处理第二个字节（如果有）
-                if (bytes_per_row > 1) {
-                    const uint8_t bitmap_byte2 = char_bitmap[row * bytes_per_row + 1];
-                    for (int bit = 0; bit < 8; ++bit) {
-                        if (bitmap_byte2 & (0x80 >> bit)) {
-                            Vec2i pixel_pos = { base_pos.x + 8 + bit, base_pos.y + row };
-                            UEFI_inherited_gop_fb->PutPixel(pixel_pos, font_color);
-                        }
                     }
                 }
             }

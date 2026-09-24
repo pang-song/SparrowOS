@@ -1,0 +1,830 @@
+// ════════════════════════════════════════════════════════════════
+// kshell_v2_screen.cpp — kshell_v2 的 SCREEN（键鼠 + 屏幕）前端
+//
+// 规格权威：Docs/kshell_v2/SCREEN_FRONTEND_SPEC.md（先改文档再改代码）。
+// 分层：站在 ShellScreen 之上，不越层碰 RawFB。
+// 打印：kout 特意绕过（等着被架空）——本文件一切输出只上 ShellScreen。
+//
+// 结构（对应规格章节）：
+//   §3 输入层：直取 i8042 原始事件环（read_seq 存 ctx），翻译表本前端自造；
+//      make/repeat 当按键、break 忽略、modifiers 每事件自带不维护状态；
+//      溢出/断层 → 头部报错 + 跳 publish，不死不阻塞（A-1）。
+//   §4 定时  ：轮询 + kthread_sleep 小步长，500ms 翻转光标（方案 a，不加调度 API）。
+//   §5 布局  ：head=5 行只放错误；body=会话逐字稿；提示符是普通体段行。
+//   §6 行编辑：buf 核心给、编辑态进 ctx；定点重绘（scroll=false + clear_to_eol）。
+//   §7 confirm：重打命令名 ×3、精确匹配、Backspace、必回显、无光标块无闪烁。
+//   §8 emit  ：整片倾倒，<seq> <ts_us> <LVL> 前缀 + 级别配色，直接滚。
+// ════════════════════════════════════════════════════════════════
+#include "shell/kshell_v2_screen.h"
+
+#include "shell/shell_screen.h"                            // ShellScreen（四层之三）
+#include "log/exec_log_slice.h"                            // exec_log_slice / exec_log_record
+#include "arch/x86_64/core_hardwares/primitive_gop.h"      // RawFB_t / UEFI_inherited_gop_fb
+#include "arch/x86_64/core_hardwares/i8042.h"              // 原始事件环（i8042.h 自带 OS_utils）
+#include "Scheduler/kthread_abi.h"                         // kthread_sleep（µs）
+#include "unifont_embed.h"                                 // unifont_plane0/width（唯一嵌入点在 unifont_embed.cpp）
+
+// ── SCREEN 前端常量（全部来自规格；改这里前先改文档）──
+namespace screen_fe_cfg
+{
+constexpr char     PROMPT[]       = "kshell> ";   // §5 提示符（硬编码，黑底白字）
+constexpr uint32_t FG             = 0xFFFFFFFF;   // 白
+constexpr uint32_t BG             = 0xFF000000;   // 黑
+constexpr uint32_t ERR_FG         = 0xFFFF7070;   // 头部错误行（红）
+constexpr int      HEAD_ROWS      = 5;            // §5 head_line_idx
+// §5 头部 5 行布局（HUD）：0 错误 / 1 greeting / 2 计数 / 3 状态 / 4 分隔线+build戳
+constexpr int      HEAD_ERR_ROW   = 0;
+constexpr int      HEAD_GREET_ROW = 1;
+constexpr int      HEAD_STATS_ROW = 2;
+constexpr int      HEAD_STATE_ROW = 3;
+constexpr int      HEAD_SEP_ROW   = 4;
+constexpr uint32_t C_STATS        = 0xFFD0D0D0;    // 计数行：浅灰（同 INFO）
+constexpr uint32_t C_STATE        = 0xFF60D0D0;    // 状态行：青（同 NOTICE）
+constexpr uint32_t C_SEP          = 0xFF606060;    // 分隔线：暗灰
+constexpr uint32_t POLL_US        = 10000;        // §4 轮询步长 10ms
+constexpr uint32_t BLINK_TICKS    = 50;           // §6.4 on/off 各 500ms（50×10ms）
+constexpr int      HIST_MAX       = 128;          // §6.5 历史上限
+constexpr int      CONFIRM_TRIES  = 3;            // §7 重试 3 次
+}  // namespace screen_fe_cfg
+
+namespace {
+
+// ════════════════════════════════════════════════════════════════
+// 单 io_ctx（§0）：in_ctx == out_ctx 指向同一份 —— confirm 只收 in_ctx 却要
+// 边读键边画挑战，且 get_line/confirm/emit 必须共享同一 read_seq 与主游标
+// （老 kshell 各持 static 互抢事件的坑，不重踩）。静态生命周期。
+// ════════════════════════════════════════════════════════════════
+struct screen_ctx
+{
+    shell_screen_t* screen;
+    uint64_t        read_seq;    // 事件环订阅游标（单条推进）
+    Vec2i           body;        // 主游标：emit / 提示符起点（print 返回值链式衔接）
+
+    // get_line 行编辑态（§6.1：编辑态进 ctx，buf 归核心）
+    Vec2i edit_start;            // 提示符之后的编辑行起点
+    int   edit_cap;              // 本行可用列（折行后余量；再留 1 列给行尾光标块）
+    int   len;
+    int   cur;
+    int   blink_ticks;
+    bool  cursor_on;
+
+    // 历史记录条目（§6.5：动态数组、128 上限、连续去重、会话内持久）
+    char**    hist;
+    uint32_t  hist_count;
+    int       hist_pos;          // [0,count) = 浏览条目；== count = 活行
+    char      live_stash[kshell_v2_cfg::LINE_MAX];   // 进入浏览前的活行存根
+    int       live_len;
+};
+
+screen_ctx   g_ctx            = {};
+shell_screen_t* g_screen      = nullptr;
+kshell_v2_frontend g_frontend = {};
+int          g_factory_state  = 0;   // 0=未造 1=就绪 2=失败（缓存，不再重试）
+
+// ── 零依赖字节工具（内核无通用 memmove 声明；行内编辑全是重叠搬移）──
+void bytes_copy(char* d, const char* s, size_t n) { for (size_t i = 0; i < n; ++i) d[i] = s[i]; }
+void bytes_move(char* d, const char* s, size_t n)   // memmove 语义
+{
+    if (d == s || n == 0) return;
+    if (d < s) { for (size_t i = 0; i < n; ++i) d[i] = s[i]; }
+    else       { for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1]; }
+}
+int u64_to_dec(char* p, uint64_t v)                // 无 printf 依赖的十进制
+{
+    char t[20];
+    int  n = 0;
+    do { t[n++] = (char)('0' + (int)(v % 10)); v /= 10; } while (v);
+    for (int i = 0; i < n; ++i) p[i] = t[n - 1 - i];
+    return n;
+}
+
+// ── §5 头部错误行：行 0 只放错误反馈，不放滚动正文 ──
+void head_error(const char* msg)
+{
+    if (!g_screen) return;
+    const Vec2i p{0, screen_fe_cfg::HEAD_ERR_ROW};
+    g_screen->clear_to_eol(p, screen_fe_cfg::BG);
+    g_screen->print(p, msg, (size_t)strlen_in_kernel(msg),
+                    screen_fe_cfg::ERR_FG, screen_fe_cfg::BG, false);
+}
+
+// 上一输出行未换行（如核心中立提示无 \n）→ 先补行，提示符/挑战恒起新行
+void fresh_line(screen_ctx* c)
+{
+    if (c->body.x != 0)
+        c->body = c->screen->print(c->body, "\n", 1,
+                                   screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+}
+
+// ── §5 头部 HUD ──
+// 前端状态机（三态对齐用户语义：待输入命令 / 认证 / 打印日志 + 初始 BOOT）；
+// 刷新落点 = main_loop 串行三步的回调入口，无并发无定时器。
+enum class fe_state : uint8_t { boot, input, confirm, log };
+const char* state_tag(fe_state s)
+{
+    switch (s)
+    {
+        case fe_state::boot:    return "BOOT";
+        case fe_state::input:   return "INPUT";
+        case fe_state::confirm: return "CONFIRM";
+        case fe_state::log:     return "LOG";
+    }
+    return "?";
+}
+int put_str(char* d, const char* s)
+{
+    int n = 0;
+    while (s[n]) { d[n] = s[n]; ++n; }
+    return n;
+}
+
+// 行 1 greeting + 行 4 分隔线/build戳：工厂 init 一次（静态）
+void draw_head_static(screen_ctx* c)
+{
+    shell_screen_t& S = *c->screen;
+
+    // 行 1：中文/全角渲染自检（只用 BMP；4 字节 emoji 不支持）
+    const char* greet = "屏幕前端就绪 · SparrowOS kshell_v2 SCREEN · 中文/全角自检 OK";
+    const Vec2i r1{0, screen_fe_cfg::HEAD_GREET_ROW};
+    S.clear_to_eol(r1, screen_fe_cfg::BG);
+    S.print(r1, greet, (size_t)strlen_in_kernel(greet),
+            screen_fe_cfg::FG, screen_fe_cfg::BG, false);
+
+    // 行 4：build 戳（多轮迭代一眼辨镜像）+ 暗灰分隔线填满剩余列
+    char b[64];
+    int  n = put_str(b, " build ");
+    n += put_str(b + n, __DATE__);
+    b[n++] = ' ';
+    n += put_str(b + n, __TIME__);
+    const Vec2i r4{0, screen_fe_cfg::HEAD_SEP_ROW};
+    S.clear_to_eol(r4, screen_fe_cfg::BG);
+    Vec2i p = S.print(r4, b, (size_t)n,
+                      screen_fe_cfg::C_SEP, screen_fe_cfg::BG, false);
+    const int cols = (int)S.get_cell_width() - p.x - 1;
+    if (cols > 0)
+        S.fill_cells({p.x + 1, screen_fe_cfg::HEAD_SEP_ROW}, cols,
+                     (uint32_t)'-', screen_fe_cfg::C_SEP, screen_fe_cfg::BG);
+}
+
+// 行 2 计数 + 行 3 状态：每个回调入口刷（不碰行 0 错误）
+void draw_head_live(screen_ctx* c, fe_state st)
+{
+    shell_screen_t& S = *c->screen;
+    char b[200];
+
+    // 行 2：kshell_v2 计数快照
+    const kshell_v2_stats s = kshell_v2::stats();
+    int n = 0;
+    n += put_str(b + n, "ln=");      n += u64_to_dec(b + n, s.lines_in);
+    n += put_str(b + n, " cmd=");     n += u64_to_dec(b + n, s.commands_run);
+    n += put_str(b + n, " fail=");    n += u64_to_dec(b + n, s.commands_failed);
+    n += put_str(b + n, " unk=");     n += u64_to_dec(b + n, s.unknown_commands);
+    n += put_str(b + n, " parse=");   n += u64_to_dec(b + n, s.parse_errors);
+    n += put_str(b + n, " deny=");    n += u64_to_dec(b + n, s.denied);
+    n += put_str(b + n, " runs=");    n += u64_to_dec(b + n, s.runs_emitted);
+    n += put_str(b + n, " rec=");     n += u64_to_dec(b + n, s.records_persisted);
+    const Vec2i r2{0, screen_fe_cfg::HEAD_STATS_ROW};
+    S.clear_to_eol(r2, screen_fe_cfg::BG);
+    S.print(r2, b, (size_t)n, screen_fe_cfg::C_STATS, screen_fe_cfg::BG, false);
+
+    // 行 3：前端状态 + 键盘环观测（A-1 溢出的可观测面）
+    int m = 0;
+    m += put_str(b + m, "[state ");
+    m += put_str(b + m, state_tag(st));
+    m += put_str(b + m, "] kbd pub=");
+    m += u64_to_dec(b + m, i8042_get_publish_seq());
+    m += put_str(b + m, " ovf=");
+    m += u64_to_dec(b + m, i8042_ring_overflow_count.load(atomic_memory_order::relaxed));
+    m += put_str(b + m, " perr=");
+    m += u64_to_dec(b + m, i8042_parser_error_count.load(atomic_memory_order::relaxed));
+    const Vec2i r3{0, screen_fe_cfg::HEAD_STATE_ROW};
+    S.clear_to_eol(r3, screen_fe_cfg::BG);
+    S.print(r3, b, (size_t)m, screen_fe_cfg::C_STATE, screen_fe_cfg::BG, false);
+}
+
+// ════════════════════════════════════════════════════════════════
+// §3.1 翻译表（原 i8042_text_input_subscriber 的活，前端自造）
+//   set1 扫描码；输出为内部动作（kact）+ 可选 ASCII 字符。
+// ════════════════════════════════════════════════════════════════
+enum class kact : uint8_t
+{
+    none, ch, enter, backspace, del, left, right, home, endkey, up, down, esc, ins
+};
+struct key_t
+{
+    kact  a;
+    char  c;
+};
+
+// 字母表（Caps/Shift 互斥异或；QWERTY set1 键位）
+bool map_letter(uint8_t kc, bool upper, char& out)
+{
+    char base = 0;
+    switch (kc)
+    {
+        case 0x10: base = 'q'; break; case 0x11: base = 'w'; break;
+        case 0x12: base = 'e'; break; case 0x13: base = 'r'; break;
+        case 0x14: base = 't'; break; case 0x15: base = 'y'; break;
+        case 0x16: base = 'u'; break; case 0x17: base = 'i'; break;
+        case 0x18: base = 'o'; break; case 0x19: base = 'p'; break;
+        case 0x1E: base = 'a'; break; case 0x1F: base = 's'; break;
+        case 0x20: base = 'd'; break; case 0x21: base = 'f'; break;
+        case 0x22: base = 'g'; break; case 0x23: base = 'h'; break;
+        case 0x24: base = 'j'; break; case 0x25: base = 'k'; break;
+        case 0x26: base = 'l'; break; case 0x2C: base = 'z'; break;
+        case 0x2D: base = 'x'; break; case 0x2E: base = 'c'; break;
+        case 0x2F: base = 'v'; break; case 0x30: base = 'b'; break;
+        case 0x31: base = 'n'; break; case 0x32: base = 'm'; break;
+        default:   return false;
+    }
+    out = upper ? (char)(base - ('a' - 'A')) : base;
+    return true;
+}
+
+// 符号表（数字行 + 标点 + 空格；Shift 上档）
+bool map_symbol(uint8_t kc, bool shift, char& out)
+{
+    switch (kc)
+    {
+        case 0x02: out = shift ? '!' : '1'; return true;
+        case 0x03: out = shift ? '@' : '2'; return true;
+        case 0x04: out = shift ? '#' : '3'; return true;
+        case 0x05: out = shift ? '$' : '4'; return true;
+        case 0x06: out = shift ? '%' : '5'; return true;
+        case 0x07: out = shift ? '^' : '6'; return true;
+        case 0x08: out = shift ? '&' : '7'; return true;
+        case 0x09: out = shift ? '*' : '8'; return true;
+        case 0x0A: out = shift ? '(' : '9'; return true;
+        case 0x0B: out = shift ? ')' : '0'; return true;
+        case 0x0C: out = shift ? '_' : '-'; return true;
+        case 0x0D: out = shift ? '+' : '='; return true;
+        case 0x1A: out = shift ? '{' : '['; return true;
+        case 0x1B: out = shift ? '}' : ']'; return true;
+        case 0x27: out = shift ? ':' : ';'; return true;
+        case 0x28: out = shift ? '"' : '\''; return true;
+        case 0x29: out = shift ? '~' : '`'; return true;
+        case 0x2B: out = shift ? '|' : '\\'; return true;
+        case 0x33: out = shift ? '<' : ','; return true;
+        case 0x34: out = shift ? '>' : '.'; return true;
+        case 0x35: out = shift ? '?' : '/'; return true;
+        case 0x39: out = ' '; return true;
+        case 0x0F: out = ' '; return true;   // §6.2 Tab 当空格插入（暂不做补全）
+        default:   return false;
+    }
+}
+
+key_t translate(const ps_2_keyboard_event& ev)
+{
+    key_t r{kact::none, 0};
+    const bool     ext  = (ev.flags & ps2_event_flag_extended_e0) != 0;
+    const uint8_t  kc   = ev.key_code;
+    const uint8_t  mod  = ev.modifiers;
+    const bool     shift = (mod & (1u << 0)) != 0;   // §3.2 modifiers 每事件自带
+    const bool     caps  = (mod & (1u << 3)) != 0;
+    const bool     num   = (mod & (1u << 4)) != 0;
+
+    if (ext)
+    {   // E0 扩展：方向/Home/End/Del/Ins/小键盘回车/小键盘除号；PgUp/PgDn 不受理
+        switch (kc)
+        {
+            case 0x1C: r.a = kact::enter;  return r;   // 小键盘回车
+            case 0x35: r.a = kact::ch; r.c = '/'; return r;   // 小键盘 /
+            case 0x4A: r.a = kact::ch; r.c = '/'; return r;   // （容错：个别控制器变体）
+            case 0x4B: r.a = kact::left;   return r;
+            case 0x4D: r.a = kact::right;  return r;
+            case 0x47: r.a = kact::home;   return r;
+            case 0x4F: r.a = kact::endkey; return r;
+            case 0x48: r.a = kact::up;     return r;
+            case 0x50: r.a = kact::down;   return r;
+            case 0x53: r.a = kact::del;    return r;
+            case 0x52: r.a = kact::ins;    return r;
+            default:   return r;
+        }
+    }
+
+    // 非扩展 · 控制键
+    switch (kc)
+    {
+        case 0x01: r.a = kact::esc;       return r;   // §6.2 Esc 丢弃整行
+        case 0x0E: r.a = kact::backspace; return r;
+        case 0x1C: r.a = kact::enter;     return r;
+        default:   break;
+    }
+
+    // 非扩展 · 字母 / 符号
+    char c = 0;
+    if (map_letter(kc, shift ^ caps, c)) { r.a = kact::ch; r.c = c; return r; }
+    if (map_symbol(kc, shift, c))        { r.a = kact::ch; r.c = c; return r; }
+
+    // 非扩展 · 小键盘运算符（NumLock 无关，物理键恒定）
+    switch (kc)
+    {
+        case 0x4A: r.a = kact::ch; r.c = '-'; return r;
+        case 0x4E: r.a = kact::ch; r.c = '+'; return r;
+        case 0x37: r.a = kact::ch; r.c = '*'; return r;
+        default:   break;
+    }
+
+    // 非扩展 · 小键盘数字区（§3.3 A-2：两态都要）
+    if (kc >= 0x47 && kc <= 0x53)
+    {
+        if (num)
+        {   // Num-on → 数字 / 小数点
+            switch (kc)
+            {
+                case 0x52: c = '0'; break; case 0x4F: c = '1'; break;
+                case 0x50: c = '2'; break; case 0x51: c = '3'; break;
+                case 0x4B: c = '4'; break; case 0x4C: c = '5'; break;
+                case 0x4D: c = '6'; break; case 0x47: c = '7'; break;
+                case 0x48: c = '8'; break; case 0x49: c = '9'; break;
+                case 0x53: c = '.'; break;
+                default:   c = 0;   break;
+            }
+            if (c) { r.a = kact::ch; r.c = c; }
+            return r;
+        }
+        // Num-off → 方向 / Home / End（E0 扩展语义）；PgUp(0x49)/中心(0x4C)/PgDn(0x51) 忽略
+        switch (kc)
+        {
+            case 0x47: r.a = kact::home;   break;
+            case 0x48: r.a = kact::up;     break;
+            case 0x4B: r.a = kact::left;   break;
+            case 0x4D: r.a = kact::right;  break;
+            case 0x4F: r.a = kact::endkey; break;
+            case 0x50: r.a = kact::down;   break;
+            case 0x52: r.a = kact::ins;    break;
+            case 0x53: r.a = kact::del;    break;
+            default:   break;
+        }
+    }
+    return r;
+}
+
+// ════════════════════════════════════════════════════════════════
+// §6 行编辑器
+// ════════════════════════════════════════════════════════════════
+void redraw_edit(screen_ctx* c, const char* buf)
+{
+    shell_screen_t& S = *c->screen;
+    S.clear_to_eol(c->edit_start, screen_fe_cfg::BG);            // 擦尾巴
+    if (c->len > 0)
+        S.print(c->edit_start, buf, (size_t)c->len,              // 定点重绘（scroll=false）
+                screen_fe_cfg::FG, screen_fe_cfg::BG, false);
+    if (c->cursor_on)
+    {   // §6.4 反色块盖住待插入位；行尾闪空格块
+        const Vec2i p{c->edit_start.x + c->cur, c->edit_start.y};
+        const char  ch = (c->cur < c->len) ? buf[c->cur] : ' ';
+        S.print(p, &ch, 1, screen_fe_cfg::BG, screen_fe_cfg::FG, false);
+    }
+}
+
+// §6.5 历史：动态数组 + 连续重复去重 + 上限 128（满则丢最老）
+void push_history(screen_ctx* c, const char* s, size_t n)
+{
+    if (!c->hist)
+    {
+        c->hist = new char*[screen_fe_cfg::HIST_MAX];
+        if (!c->hist) return;
+        c->hist_count = 0;
+    }
+    if (c->hist_count > 0)
+    {
+        const char* last = c->hist[c->hist_count - 1];
+        size_t i = 0;
+        while (i < n && last[i] && last[i] == s[i]) ++i;
+        if (i == n && last[i] == '\0') return;                   // 与最近一条相同 → 不入库
+    }
+    if (c->hist_count >= (uint32_t)screen_fe_cfg::HIST_MAX)
+    {
+        delete[] c->hist[0];
+        for (uint32_t i = 1; i < (uint32_t)screen_fe_cfg::HIST_MAX; ++i)
+            c->hist[i - 1] = c->hist[i];
+        --c->hist_count;
+    }
+    char* e = new char[n + 1];
+    if (!e) return;
+    bytes_copy(e, s, n);
+    e[n] = '\0';
+    c->hist[c->hist_count++] = e;
+    c->hist_pos = (int)c->hist_count;                            // 入库后恒回活行
+}
+
+// §6.5 ↑/↓：边界夹紧（§10.1 已拍板默认）；存根保证活行可回
+void history_move(screen_ctx* c, char* buf, size_t cap, int dir)
+{
+    if (c->hist_count == 0) return;
+    if (dir < 0)
+    {   // ↑ 上一条：活行先进存根；到最早一条再按 → 夹紧
+        if (c->hist_pos >= (int)c->hist_count)
+        {
+            int n = c->len;
+            if (n > (int)kshell_v2_cfg::LINE_MAX - 1) n = (int)kshell_v2_cfg::LINE_MAX - 1;
+            bytes_copy(c->live_stash, buf, (size_t)n);
+            c->live_stash[n] = '\0';
+            c->live_len = n;
+            c->hist_pos = (int)c->hist_count - 1;
+        }
+        else if (c->hist_pos > 0) --c->hist_pos;
+    }
+    else
+    {   // ↓ 下一条：回活行（还原存根）后再按 → 夹紧
+        if (c->hist_pos < (int)c->hist_count - 1) ++c->hist_pos;
+        else if (c->hist_pos == (int)c->hist_count - 1) c->hist_pos = (int)c->hist_count;
+        else return;
+    }
+
+    if (c->hist_pos == (int)c->hist_count)
+    {
+        int n = c->live_len;
+        if ((size_t)n >= cap) n = (int)cap - 1;
+        bytes_copy(buf, c->live_stash, (size_t)n);
+        buf[n] = '\0';
+        c->len = c->cur = n;
+        return;
+    }
+    const char* e = c->hist[c->hist_pos];
+    int n = 0;
+    while (e[n] && (size_t)n < cap - 1) ++n;                     // 条目本就 ≤ edit_cap；防御钳制
+    bytes_copy(buf, e, (size_t)n);
+    buf[n] = '\0';
+    c->len = c->cur = n;                                         // 光标默认行尾
+}
+
+// 一次按键 → 编辑状态机。返回 ≥0 = 提交（0=空行 / >0=行长），-1 = 继续。
+int edit_key(screen_ctx* c, char* buf, size_t cap, const key_t& k)
+{
+    shell_screen_t& S = *c->screen;
+    auto activity    = [&]() { c->cursor_on = true; c->blink_ticks = 0; };   // 按键后光标恒亮
+    auto exited_browse = [&]() {
+        if (c->hist_pos != (int)c->hist_count)
+            c->hist_pos = (int)c->hist_count;                    // §6.5 任意编辑退出浏览态（buf 即正式 buffer）
+    };
+
+    switch (k.a)
+    {
+        case kact::enter:
+        {
+            buf[c->len] = '\0';
+            if (c->len > 0) push_history(c, buf, (size_t)c->len);
+            const Vec2i end{c->edit_start.x + c->len, c->edit_start.y};
+            c->body = S.print(end, "\n", 1, screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+            return c->len;                                       // 0 = 空行语义（核心 continue）
+        }
+        case kact::esc:                                          // §6.2 丢弃整行、清行、不入历史
+            c->len = 0; c->cur = 0; buf[0] = '\0';
+            c->hist_pos = (int)c->hist_count;
+            activity(); redraw_edit(c, buf);
+            return -1;
+
+        case kact::backspace:
+            if (c->cur > 0)
+            {
+                bytes_move(buf + (c->cur - 1), buf + c->cur, (size_t)(c->len - c->cur));
+                --c->cur; --c->len; buf[c->len] = '\0';
+                exited_browse(); activity(); redraw_edit(c, buf);
+            }
+            return -1;
+
+        case kact::del:
+            if (c->cur < c->len)
+            {
+                bytes_move(buf + c->cur, buf + c->cur + 1, (size_t)(c->len - c->cur - 1));
+                --c->len; buf[c->len] = '\0';
+                exited_browse(); activity(); redraw_edit(c, buf);
+            }
+            return -1;
+
+        case kact::left:   if (c->cur > 0)      { --c->cur; activity(); redraw_edit(c, buf); } return -1;
+        case kact::right:  if (c->cur < c->len) { ++c->cur; activity(); redraw_edit(c, buf); } return -1;
+        case kact::home:   c->cur = 0;        activity(); redraw_edit(c, buf); return -1;
+        case kact::endkey: c->cur = c->len;   activity(); redraw_edit(c, buf); return -1;
+        case kact::ins:    return -1;                             // §6.2 no-op（不做 overwrite）
+
+        case kact::up:                                                 // §6.2 ↑/↓ 历史
+        case kact::down:
+            history_move(c, buf, cap, (k.a == kact::up) ? -1 : +1);
+            activity(); redraw_edit(c, buf);
+            return -1;
+
+        case kact::ch:
+        {
+            if (k.c < 0x20 || k.c >= 0x7F) return -1;             // §3.4 只收 ASCII
+            if (c->len >= c->edit_cap)
+            {   // §6.3 超宽拒绝：不折行不横滚，错误进头部
+                head_error("input rejected: line full (no wrap, no h-scroll)");
+                activity();
+                return -1;
+            }
+            if (c->cur < c->len)
+                bytes_move(buf + c->cur + 1, buf + c->cur, (size_t)(c->len - c->cur));
+            buf[c->cur] = k.c;
+            ++c->cur; ++c->len;
+            exited_browse(); activity(); redraw_edit(c, buf);      // 只有 insert 模式
+            return -1;
+        }
+
+        case kact::none:
+        default:
+            return -1;
+    }
+}
+
+// 事件环排空：消费到 publish；溢出/断层 → 头部报错 + 跳 publish（§3.5 A-1）。
+// 返回 true = 有按键动作产生（edit 回调决定是否提交）。
+template <typename Fn>
+void drain_events(screen_ctx* c, Fn&& on_key)
+{
+    ps_2_keyboard_event ev;
+    while (i8042_read_event_by_seq(c->read_seq, &ev))
+    {
+        ++c->read_seq;
+        if (ev.flags & ps2_event_flag_overflow_drop)
+        {
+            head_error("kbd ring overflow: stale events dropped");  // ② 头部报错
+            continue;
+        }
+        if (ev.action == (uint8_t)ps2_key_action::break_ ||
+            ev.action == (uint8_t)ps2_key_action::error)
+            continue;                                              // 松键不产生行为
+        // make 与 repeat 长按重复 → 一律当普通按键（§3.2）
+        const key_t k = translate(ev);
+        if (k.a != kact::none) on_key(k);
+    }
+    // 断层：游标落后 publish 超过环容量（read 必失败）→ 跳到 publish 继续跑（③ 不死不阻塞）
+    const uint64_t pub = i8042_get_publish_seq();
+    if (pub > c->read_seq && (pub - c->read_seq) > i8042_buffer_max_size)
+    {
+        head_error("kbd ring gap: skipped to latest");
+        c->read_seq = pub;
+    }
+}
+
+// ── §6 get_line：提示符 → 就地编辑 → 提交 ──
+int get_line_impl(void* in_ctx, char* buf, size_t cap)
+{
+    screen_ctx* c = static_cast<screen_ctx*>(in_ctx);
+    if (!c || !c->screen || !buf || cap == 0) return -1;           // 退路：请求终止会话
+    shell_screen_t& S = *c->screen;
+    if (cap > kshell_v2_cfg::LINE_MAX) cap = kshell_v2_cfg::LINE_MAX;
+
+    draw_head_live(c, fe_state::input);                            // §5：状态=待输入 + 计数刷新
+    fresh_line(c);
+    c->body      = S.print(c->body, screen_fe_cfg::PROMPT,
+                           sizeof(screen_fe_cfg::PROMPT) - 1,
+                           screen_fe_cfg::FG, screen_fe_cfg::BG, true);   // 每次 get_line 打一次
+    c->edit_start = c->body;
+    c->edit_cap   = (int)S.get_cell_width() - c->edit_start.x - 1; // 留 1 列给行尾光标块
+    if (c->edit_cap < 1) c->edit_cap = 0;
+
+    c->len = 0; c->cur = 0; buf[0] = '\0';
+    c->hist_pos   = (int)c->hist_count;                            // 起点 = 活行
+    c->cursor_on  = true; c->blink_ticks = 0;
+    redraw_edit(c, buf);
+
+    int ticks = 0;
+    while (true)
+    {
+        int submitted = -1;
+        drain_events(c, [&](const key_t& k) {
+            if (submitted >= 0) return;                            // 本轮已提交，余键留到下次
+            const int r = edit_key(c, buf, cap, k);
+            if (r >= 0) submitted = r;
+        });
+        if (submitted >= 0) return submitted;
+
+        if (++ticks >= (int)screen_fe_cfg::BLINK_TICKS)            // §4 光标 1s 周期闪烁
+        {
+            ticks = 0;
+            c->cursor_on = !c->cursor_on;
+            redraw_edit(c, buf);
+        }
+        kthread_sleep(screen_fe_cfg::POLL_US);                     // 方案 a：轮询，不加调度 API
+    }
+}
+
+// ── §7 confirm：重打命令名，精确匹配，3 次，Backspace，无闪烁 ──
+bool confirm_impl(void* in_ctx, const char* cmd_name)
+{
+    screen_ctx* c = static_cast<screen_ctx*>(in_ctx);
+    if (!c || !c->screen || !cmd_name) return false;               // 无通道 → 拒绝
+    shell_screen_t& S = *c->screen;
+    draw_head_live(c, fe_state::confirm);                          // §5：状态=认证
+    fresh_line(c);                                                 // 中立提示可能无 \n → 先补行
+
+    char buf[512];
+    int  len  = 0;
+    int  tries = 0;
+    Vec2i start{0, 0};
+    int  cap  = 1;
+
+    auto draw_challenge = [&]() {
+        // §7：挑战文案由本前端自画（核心只发中立提示）
+        const char* pre  = "retype '";
+        const char* post = "' to confirm: ";
+        c->body = S.print(c->body, pre,  (size_t)strlen_in_kernel(pre),
+                          screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+        c->body = S.print(c->body, cmd_name, (size_t)strlen_in_kernel(cmd_name),
+                          screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+        c->body = S.print(c->body, post, (size_t)strlen_in_kernel(post),
+                          screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+        start = c->body;
+        cap   = (int)S.get_cell_width() - start.x;
+        if (cap < 1) cap = 1;
+        len = 0; buf[0] = '\0';
+    };
+    auto redraw = [&]() {                                          // 必回显；光标恒在尾巴、无闪烁
+        S.clear_to_eol(start, screen_fe_cfg::BG);
+        if (len > 0) S.print(start, buf, (size_t)len,
+                             screen_fe_cfg::FG, screen_fe_cfg::BG, false);
+    };
+    auto newline = [&](uint32_t fg) {
+        const Vec2i e{start.x + len, start.y};
+        c->body = S.print(e, "\n", 1, fg, screen_fe_cfg::BG, true);
+    };
+
+    draw_challenge();
+
+    while (true)
+    {
+        int verdict = 0;   // 0=继续 1=通过 -1=拒绝
+        drain_events(c, [&](const key_t& k) {
+            if (verdict != 0) return;
+            switch (k.a)
+            {
+                case kact::enter:                                 // Enter = 一次校验结束的标志
+                {
+                    ++tries;
+                    const size_t nn = (size_t)strlen_in_kernel(cmd_name);
+                    bool ok = ((size_t)len == nn);
+                    for (size_t i = 0; ok && i < nn; ++i) ok = (buf[i] == cmd_name[i]);
+                    if (ok) { verdict = 1; return; }
+                    if (tries >= screen_fe_cfg::CONFIRM_TRIES) { verdict = -1; return; }
+                    newline(screen_fe_cfg::ERR_FG);               // 补行 → 在新行首画报错，再重画挑战
+                    const char* m1 = "mismatch (";
+                    const char* m2 = "/3)";
+                    Vec2i p = S.print(c->body, m1, (size_t)strlen_in_kernel(m1),
+                                      screen_fe_cfg::ERR_FG, screen_fe_cfg::BG, false);
+                    const char digit = (char)('0' + tries);
+                    p = S.print(p, &digit, 1,
+                                screen_fe_cfg::ERR_FG, screen_fe_cfg::BG, false);
+                    p = S.print(p, m2, (size_t)strlen_in_kernel(m2),
+                                screen_fe_cfg::ERR_FG, screen_fe_cfg::BG, false);
+                    c->body = S.print(p, "\n", 1,
+                                      screen_fe_cfg::ERR_FG, screen_fe_cfg::BG, true);
+                    draw_challenge();
+                    redraw();
+                    return;
+                }
+                case kact::backspace:
+                    if (len > 0) { --len; buf[len] = '\0'; redraw(); }
+                    return;
+                case kact::ch:
+                    if (k.c < 0x20 || k.c >= 0x7F) return;        // ASCII only
+                    if (len < (int)sizeof(buf) - 1 && len < cap)
+                    { buf[len++] = k.c; buf[len] = '\0'; redraw(); }
+                    else head_error("confirm input too long");
+                    return;
+                default:
+                    return;                                        // 确认态不受理其余键（§7 不复用行编辑器）
+            }
+        });
+
+        if (verdict == 1)
+        {
+            newline(screen_fe_cfg::FG);
+            return true;
+        }
+        if (verdict == -1)
+        {
+            newline(screen_fe_cfg::ERR_FG);
+            head_error("confirm failed: 3 mismatches, denied");
+            return false;
+        }
+        kthread_sleep(screen_fe_cfg::POLL_US);                     // 无闪烁 → 纯轮询
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
+// §8 emit_one_run：整片倾倒（<seq> <ts_us> <LVL> + 级别配色，直接滚）
+// ════════════════════════════════════════════════════════════════
+uint32_t level_color(uint8_t lvl)
+{
+    switch (lvl)
+    {
+        case level_code::FATAL:   return 0xFFFF4040;               // 亮红
+        case level_code::ERROR:   return 0xFFFF7070;               // 红
+        case level_code::WARNING: return 0xFFFFD040;               // 黄
+        case level_code::NOTICE:  return 0xFF60D0D0;               // 青
+        case level_code::INFO:    return 0xFFD0D0D0;               // 浅灰
+        default:                  return 0xFFFFFFFF;               // 未知 → 白
+    }
+}
+const char* level_tag(uint8_t lvl)
+{
+    switch (lvl)
+    {
+        case level_code::FATAL:   return "FATAL";
+        case level_code::ERROR:   return "ERROR";
+        case level_code::WARNING: return "WARN";
+        case level_code::NOTICE:  return "NOTICE";
+        case level_code::INFO:    return "INFO";
+        default:                  return "INV";
+    }
+}
+int build_prefix(char* p, uint32_t seq, uint64_t ts_us, uint8_t lvl)
+{
+    int n = 0;
+    p[n++] = '<'; n += u64_to_dec(p + n, seq);  p[n++] = '>'; p[n++] = ' ';
+    n += u64_to_dec(p + n, ts_us);              p[n++] = ' ';
+    p[n++] = '<';
+    const char* t = level_tag(lvl);
+    while (*t) p[n++] = *t++;
+    p[n++] = '>'; p[n++] = ' ';
+    return n;
+}
+
+void emit_visit(const exec_log_record* rec, void* ud)
+{
+    screen_ctx*     c   = static_cast<screen_ctx*>(ud);
+    shell_screen_t& S   = *c->screen;
+    const uint32_t  col = level_color(rec->level);
+
+    char pfx[80];
+    const int n = build_prefix(pfx, rec->seq, rec->ts_us, rec->level);
+    c->body = S.print(c->body, pfx, (size_t)n, col, screen_fe_cfg::BG, true);
+    if (rec->len && rec->body)
+        c->body = S.print(c->body, rec->body, rec->len, col, screen_fe_cfg::BG, true);
+    if (rec->len == 0 || rec->body[rec->len - 1] != '\n')         // 记录不成行 → 补行，
+    {                                                              // 保证下一记录/提示符起新行
+        const char nl = '\n';
+        c->body = S.print(c->body, &nl, 1, col, screen_fe_cfg::BG, true);
+    }
+}
+
+void emit_impl(void* out_ctx, const exec_log_slice* run)
+{
+    screen_ctx* c = static_cast<screen_ctx*>(out_ctx);
+    if (!c || !c->screen || !run) return;
+    draw_head_live(c, fe_state::log);                              // §5：状态=打印日志
+    run->for_each(emit_visit, c);                                  // 大 run 直接滚，没有任何迟疑
+}
+
+}  // namespace
+
+// ════════════════════════════════════════════════════════════════
+// 前端工厂（§2：填 frontends.cpp 的 SCREEN=1 分支）——组装自包含：
+//   ShellScreen 构造（主 FB）→ head=5 → read_seq 对齐 publish → 静态前端填充。
+// 幂等：就绪返同指针；失败缓存 nullptr（能力不会在运行期凭空出现）。
+// ════════════════════════════════════════════════════════════════
+const kshell_v2_frontend* kshell_v2_screen_frontend(void)
+{
+    if (g_factory_state == 1) return &g_frontend;
+    if (g_factory_state == 2) return nullptr;
+
+    // 能力检查：主 FB + 键盘（§2 工厂失败 → 选择链自动降级）
+    if (UEFI_inherited_gop_fb == nullptr || !i8042_present)
+    {
+        g_factory_state = 2;
+        return nullptr;
+    }
+
+    unicode_codepoint_idx_bitmaps_font_t fnt = {};
+    fnt.height                    = UNIFONT_CELL_H;                // 与 blob 契约一致（H=16，半角 8px）
+    fnt.plane_choose              = 0;                             // §10.3：恒 0（4 字节 UTF-8 前）
+    fnt.font_bitmaps              = (void*)unifont_plane0;
+    fnt.full_or_half_width_bitmap = (void*)unifont_width;
+
+    shell_screen_cfg_t scfg = {};
+    scfg.front_end    = UEFI_inherited_gop_fb;                      // §2 落点：主屏（textConsole 已退场）
+    scfg.plane0_fonts = fnt;
+
+    shell_screen_t* s = new shell_screen_t(scfg, screen_fe_cfg::FG, screen_fe_cfg::BG);
+    if (s->get_cell_width() == 0 || s->get_cell_height() == 0)      // 几何装不下一个字 → 放弃
+    {
+        delete s;
+        g_factory_state = 2;
+        return nullptr;
+    }
+    s->head_line_idx_update(screen_fe_cfg::HEAD_ROWS,              // §5 头部 5 行（此刻无内容可损）
+                            screen_fe_cfg::FG, screen_fe_cfg::BG);
+    g_screen = s;
+
+    g_ctx                 = screen_ctx{};
+    g_ctx.screen          = s;
+    g_ctx.read_seq        = i8042_get_publish_seq();                // §3.5 对齐：不回放陈旧事件
+    g_ctx.body            = Vec2i{0, screen_fe_cfg::HEAD_ROWS};
+    g_ctx.hist_pos        = 0;                                      // count==0 时 pos==count==活行语义成立
+
+    draw_head_static(&g_ctx);                                       // §5：行1 greeting + 行4 分隔线/build戳
+    draw_head_live(&g_ctx, fe_state::boot);                         // §5：行2 计数 + 行3 初始状态
+
+    g_frontend.in_ctx       = &g_ctx;                               // §0 单 io_ctx：in == out
+    g_frontend.get_line     = get_line_impl;
+    g_frontend.confirm      = confirm_impl;
+    g_frontend.out_ctx      = &g_ctx;
+    g_frontend.emit_one_run = emit_impl;
+    g_frontend.name         = "screen";
+
+    g_factory_state = 1;
+    return &g_frontend;
+}

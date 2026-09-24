@@ -23,7 +23,7 @@
     "log.uart": 0,
     "log.gop": 1,
     "ymir.mode": 0,
-    "kshell.frontend": 0
+    "kshell.frontend": 1
   },
   "out_put_path": {
     "src_base": "${PROJECT_ROOT}",

@@ -5,6 +5,7 @@
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2_frontends.h"
 #include "shell/kshell_v2_ci.h"                 // kshell_v2_ci_frontend()
+#include "shell/kshell_v2_screen.h"             // kshell_v2_screen_frontend()
 #include "boot/boot_cfg.h"                     // g_boot_cfg / BOOT_CFG_DEFAULT
 #include "arch/x86_64/abi/debug_cap.h"         // debug_cap_magicbp_supported()
 
@@ -39,7 +40,8 @@ const kshell_v2_frontend* kshell_v2_frontend_for(kshell_v2_frontend_id_t id)
     {
         case kshell_v2_frontend_id_t::CI_MAGICBP:
             return kshell_v2_ci_frontend();
-        // case kshell_v2_frontend_id_t::SCREEN:   return kshell_v2_screen_frontend();  // TODO
+        case kshell_v2_frontend_id_t::SCREEN:
+            return kshell_v2_screen_frontend();   // 工厂自带一次性组装；能力不济返 nullptr
         // case kshell_v2_frontend_id_t::SPDB_NET: return kshell_v2_spdb_frontend();    // TODO
         default:
             return nullptr;   // NONE / 尚未落地 → 由调用方走老 kshell 兜底

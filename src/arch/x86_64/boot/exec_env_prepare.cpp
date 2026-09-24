@@ -11,7 +11,7 @@
 #include "kcirclebufflogMgr.h"
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
 #include "arch/x86_64/core_hardwares/PortDriver.h"
-#include "16x32AsciiCharacterBitmapSet.h"
+#include "unifont_embed.h"              // unifont_plane0（textConsole 内联字体）
 #include "console/textConsole.h"
 #include "log/kout.h"
 #include "util/OS_utils.h"
@@ -183,8 +183,8 @@ static void init_output_subsystem(void)
     }
 
     {
-        Vec2i font_vec = {.x = 16, .y = 32};
-        if (error_kurd(textconsole_GoP::Init(&ter16x32_data[0][0][0],
+        Vec2i font_vec = {.x = 8, .y = 16};   // unifont 半角格（内联 unifont，0~0x7F；2026-09-24 换装）
+        if (error_kurd(textconsole_GoP::Init((const unsigned char*)unifont_plane0,
                                              font_vec, 0x00ffffffff, 0)))
             boot_halt(SRC_LOC());
         textconsole_GoP::Clear();

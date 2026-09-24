@@ -58,8 +58,13 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         //text_input_subscriber_init();
 
         // ── Shell 世界（迁移期）：boot_cfg.kshell.frontend ⊕ 能力门 选前端 ──
-        //   生效为 ci_magicbp（且补丁 QEMU 可用）→ 起 kshell_v2（CI 前端）；
-        //   否则（默认 none / 未落地前端）→ 走老 kshell 兜底。
+        //   SCREEN：工厂 kshell_v2_screen_frontend() 【自带一次性组装】
+        //     （ShellScreen 构造于主 FB → head=5 → read_seq 对齐 publish → 静态前端填充），
+        //     本处只负责 spawn；顺序天然满足——i8042_post_sched_init / NVMe init 在此之前，
+        //     主 FB（UEFI_inherited_gop_fb）在 exec_env_prepare 即就绪。
+        //     ⚠ SCREEN 生效时【不要经 kout 打日志】（kout 绕过去等架空；textConsole
+        //       还活着会碾屏）——只在 spawn 失败（无 shell 可护）时才落 kout。
+        //   ci_magicbp：能力门（补丁 QEMU）；不满足 / 前端未落地 → 老 kshell 兜底。
         {
             kshell_v2_frontend_id_t fid = kshell_v2_frontend_select();
             const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
@@ -73,8 +78,9 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
                 (void)tid;
                 if (error_kurd(k2))
                     bsp_kout << "[KSHELL-V2] frontend spawn failed" << kendl;
-                else
+                else if (fid != kshell_v2_frontend_id_t::SCREEN)
                     bsp_kout << "[KSHELL-V2] spawned, frontend=" << fe->name << kendl;
+                // SCREEN：静默（屏幕自会说话；kout 不入此局）
             } else {
                 kurd = kshell_framework_t::Init();
                 if (error_kurd(kurd)) {

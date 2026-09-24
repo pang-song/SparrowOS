@@ -92,4 +92,4 @@ struct kshell_v2_frontend {
 - 旧 kshell 完全退场；i8042/pcie/nvme/firmware 重挂；SCREEN / SPDB_NET 前端。
 - `kshell_v2::stats()` 曾缺定义（已补：`src/utils/kshell_v2.cpp`）。
 
-相关：魔法断点 CI 前端见 `MAGIC_BP_FRONTEND.md`；CI 工具链与用法见 `../CICD/kshell_magic_port.md`。
+相关：魔法断点 CI 前端见 `MAGIC_BP_FRONTEND.md`；**SCREEN 前端（执行层）**见 `SHELLSCREEN.md`（draft，含已决策/待决策）；CI 工具链与用法见 `../CICD/kshell_magic_port.md`。
