@@ -173,7 +173,7 @@ KURD_t cmd_pread(const line_t* line, exec_log_slice& out) {
     }
 
     numer_system_select fmt = HEX;
-    if (tok_eq(line->tokens[3], "dec")) fmt = DEC;
+    if (line->token_count >= 4 && tok_eq(line->tokens[3], "dec")) fmt = DEC;
 
     // 通过临时只读映射读取物理地址
     pgaccess rd_acc = {1,0,1,0,1,WB};  // kernel, R, no X
@@ -290,7 +290,7 @@ KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out) {
 // ── pmap ──────────────────────────────────────────────────────
 
 KURD_t cmd_pmap(const line_t* line, exec_log_slice& out) {
-    if (line->token_count < 3) {
+    if (line->token_count < 4) {   // cmd + phyaddr + vaddr + size（之前误写 <3 → 会越界读 tokens[3]）
         out.print(klog::level::ERROR, "[ERROR] Usage: pmap <phyaddr> <vaddr|0> <size_bytes> [access]\n");
         return KURD_t{};
     }
