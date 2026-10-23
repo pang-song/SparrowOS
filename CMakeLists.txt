@@ -145,10 +145,8 @@ set(SRC_COMMON
     src/os_error_definitions.cpp
     src/utils/bitmap.cpp
     src/utils/lock.cpp
-    src/utils/kout.cpp
     src/arch/x86_64/panic.cpp
     src/utils/kptrace.cpp
-    src/utils/tmp_buff.cpp
     src/utils/arch/x86_64/intel_cpuid.cpp
 )
 
@@ -163,7 +161,6 @@ add_executable(kernel.elf
     src/arch/x86_64/boot/info_pkg_link.cpp
     src/arch/x86_64/boot/asset_table.cpp
     src/KImage_Introspection.cpp
-    src/utils/kcirclebufflogMgr.cpp
     src/utils/kcirclebufflogMgr_v2.cpp
     src/utils/init_printk.cpp
     src/utils/printk.cpp
