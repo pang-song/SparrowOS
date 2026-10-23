@@ -99,6 +99,17 @@ void vprintk(level_t level, const log_sink* sink, const char* fmt, va_list ap);
 
 void printk(level_t level, const char* fmt, ...) KLOG_PRINTF_ATTR(2, 3);
 
+// ——— KURD_t 结构化文本（迁移自 kout::operator<<(KURD_t)）———
+// 产出 "[level:X][result:Y][err_domain:Z][module_code:W][event:0xHH]"；返回写入字节数。
+uint32_t kurd_to_text(char* buf, uint32_t cap, const KURD_t& kurd);
+// 以 kurd.level 为该条记录的级别落环（等价旧 bsp_kout << kurd）。
+void printk_kurd(const KURD_t& kurd);
+
+// ——— panic 旁路：不取 printk 锁（crash 现场可能正持锁），单写者前提 ———
+// 落环（kernel_ring，无锁）+ 若 GOP 文本就绪则同步上屏；禁止在普通路径使用。
+void panic_printk(const char* fmt, ...) KLOG_PRINTF_ATTR(1, 2);
+void panic_printk_kurd(const KURD_t& kurd);
+
 // ——— early：特殊路径，【禁止】另起 formatter / 独立 API（early 全部 INFO）———
 // 实现：对 ring / 屏 / polling UART 等【多组 vprintk】，每组各一次临界区。
 // body 会按 sink 数重复格式化（early 罕见，接受；不为此引入 compose 缓存）。
