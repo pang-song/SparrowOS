@@ -1,0 +1,108 @@
+' ─────────────────────────────────────────────────────────────────────────────
+' SparrowOS · task 生命周期状态机 —— UML 2.0 记法
+'
+' 记法约束（UML 2.0 Superstructure §14.5 StateMachine）：
+'   · 初态伪状态 initial pseudostate  = [ * ]   实心圆
+'   · 终态伪状态 final state          = [ * ]   同心圆（牛眼）
+'   · 转移标签 = trigger [guard] / effect
+'   · guard 一律置于方括号 [ ]
+'   · 虚线转移 = 代码中存在定义、但当前无调用点
+'
+' 守卫来源：src/scheduler/task.cpp 各 setter 的前置条件
+' trigger 来源：src/scheduler/{task,per_processor_scheduler,kthread_interfaces,bq_system}.cpp
+' ─────────────────────────────────────────────────────────────────────────────
+@startuml
+title SparrowOS \u2014 task state machine (UML 2.0)
+
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam roundCorner 12
+skinparam defaultFontName "Liberation Sans"
+skinparam defaultFontSize 12
+
+skinparam state {
+	BorderColor Black
+	BorderThickness 1.5
+	BackgroundColor #FFFFFF
+	FontStyle bold
+	ArrowColor Black
+	ArrowThickness 1.4
+}
+
+skinparam arrow {
+	FontSize 11
+	FontColor #000000
+	Color Black
+}
+
+skinparam note {
+	BorderColor #666666
+	BackgroundColor #FFFDF0
+	FontSize 10
+	FontColor #333333
+}
+
+skinparam title {
+	FontSize 16
+	FontColor #000000
+	FontStyle bold
+}
+
+' ── 状态 ────────────────────────────────────────────────────────────────────
+state "init"     as init
+state "ready"    as ready
+state "running"  as running
+state "blocked"  as blocked
+state "zombie"   as zombie
+state "dead"     as dead
+
+' ── 初态伪状态 → 首个状态 ───────────────────────────────────────────────────
+[*] --> init
+	init : placement_constructor()\n/ task_state := init
+
+' ── 生命周期主干 ───────────────────────────────────────────────────────────
+init    --> ready    : task_launch() [task_state = init] / set_ready()
+
+ready   --> running  : sched() [task_state = ready] / set_running()
+
+running --> ready    : resched() [task_state = running] / set_ready()
+	running --> ready : sched() / preempt [task_state = running] / set_ready()
+
+running --> blocked  : kthread_sleep_cppenter()\n[kthread_self_blocked_cppenter | block_if_equal_cppenter]\n[task_state = running] / set_blocked()
+
+blocked --> ready    : wakeup_thread()\n[\u00AC on_blockers_queue_bit \u2227 sched_owner_cpu < 0]\n/ set_ready()
+blocked --> ready    : sleep_tasks_wake() [task_state = blocked] / set_ready()
+blocked --> ready    : block_queue::flush() [task_state = blocked] / set_ready()
+
+' ── 退出路径（kthread_exit_cppenter 对三种源态均合法） ──────────────────────
+ready   --> zombie   : kthread_exit_cppenter() [task_state = ready]   / set_zombie()
+running --> zombie   : kthread_exit_cppenter() [task_state = running] / set_zombie()
+blocked --> zombie   : kthread_exit_cppenter() [task_state = blocked] / set_zombie()
+
+' ── 终态 ───────────────────────────────────────────────────────────────────
+dead    --> [*]      : release / task_pool 回收 + priv_stack 释放
+
+' ── 无调用点的边（虚线） ────────────────────────────────────────────────────
+zombie  -.-> dead    : set_dead() [task_state = zombie] / task_state := dead
+zombie  -.-> init    : resurrect() [task_state = zombie] / 统计清零
+
+' ── 注记 ────────────────────────────────────────────────────────────────────
+note right of running
+	<b>虚线边 = 死代码</b>
+	`set_dead()` 与 `resurrect()` 在 src/ 下
+	<b>无任何调用点</b>，仅定义于 task.cpp。
+end note
+
+note bottom of blocked
+	<b>wakeup_thread 的两条拒绝路径</b>（不发生转移）：
+	· on_blockers_queue_bit = true → TASK_ON_BLOCK_QUEUE
+	· sched_owner_cpu >= 0 → 置 wake_pending 延后补投
+end note
+
+note left of ready
+	<b>set_ready() 的前置守卫</b>
+	task_state \u2208 { init, blocked, running }
+	→ ready \u2192 ready 为<b>非法</b>转移
+end note
+
+@enduml
