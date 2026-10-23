@@ -126,7 +126,6 @@ add_subdirectory(src/arch/x86_64/core_hardwares)
 add_subdirectory(src/arch/x86_64/Processor)
 add_subdirectory(src/arch/x86_64/Interrupts)
 add_subdirectory(src/firmware)
-add_subdirectory(src/fs)
 add_subdirectory(src/scheduler)
 
 add_executable(symbols_dumper
