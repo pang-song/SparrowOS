@@ -2,7 +2,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 
 
@@ -27,8 +27,7 @@ extern "C" x2apicid_t x2apic_core_init()
 {
     // ── 硬件能力检查 ────────────────────────────────────────────────
     if (!is_x2apic_supported()) {
-        bsp_kout << now << "[x2apic_core_init] x2APIC not supported on this processor"
-                 << kendl;
+        pr_warn("[x2apic_core_init] x2APIC not supported on this processor\n");
         return 0;
     }
 

@@ -4,7 +4,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/cpuid_intel.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "panic.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：自证指纹 / 面包屑 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门

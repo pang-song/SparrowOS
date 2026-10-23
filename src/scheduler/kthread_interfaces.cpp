@@ -27,7 +27,7 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "lib/rb_map.h"
 #include "memory/FreePagesAllocator.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：帧自证 / 留证环

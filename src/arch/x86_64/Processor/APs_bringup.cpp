@@ -1,6 +1,6 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "firmware/ACPI_APIC.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "ktime.h"

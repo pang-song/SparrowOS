@@ -13,10 +13,9 @@
 #include "arch/x86_64/core_hardwares/PortDriver.h"
 #include "unifont_embed.h"              // unifont_plane0（textConsole 内联字体）
 #include "console/textConsole.h"
-#include "log/kout.h"
 #include "util/OS_utils.h"
 #include "debug/kptrace.h"
-#include "log/init_printk.h"          // kernel 启动期日志面层（bsp_kout 接替者）
+#include "log/init_printk.h"          // kernel 启动期日志面层（kio::kout 接替者）
 #include "boot/boot_cfg.h"           // 启动期 override 字典
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "KImage_Introspection.h"
@@ -189,12 +188,10 @@ static void init_output_subsystem(void)
             boot_halt(SRC_LOC());
         textconsole_GoP::Clear();
         serial_init_stage1();
-        bsp_kout.Init();
-        bsp_kout.shift_dec();
     }
 
     // 三后端（环 / UART / GOP）就绪 → kernel.elf::init_printk 上位。
-    // 此后启动期（入口 → create_first_kthread）一律走 init_printk（bsp_kout 下线）。
+    // 此后启动期（入口 → create_first_kthread）一律走 init_printk（kio::kout 下线）。
     init_printk_bringup();
 }
 

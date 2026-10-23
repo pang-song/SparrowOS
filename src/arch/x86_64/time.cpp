@@ -6,7 +6,7 @@
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/core_hardwares/tsc.h"
 #include "arch/x86_64/core_hardwares/rtc.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "exec_env_detect.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "debug/wraith_probe.h"   // WRAITH 取证：取时分派自证探针（H0/H1）

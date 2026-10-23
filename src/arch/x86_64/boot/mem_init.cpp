@@ -11,8 +11,7 @@
 #include "abi/asset_names.h"
 #include "arch/x86_64/mem_init.h"
 #include "arch/x86_64/abi/GS_complex.h"
-#include "log/kout.h"
-#include "log/init_printk.h"   // 启动期日志（bsp_kout 接替者）
+#include "log/init_printk.h"   // 启动期日志（kout 接替者）
 #include "elf.h"
 #include "panic.h"
 uint64_t VM_intervals_count;

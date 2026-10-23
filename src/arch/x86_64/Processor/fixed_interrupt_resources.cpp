@@ -1,6 +1,6 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
-#include "log/kout.h"
+#include "log/printk.h"
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 全局 IDT 资源

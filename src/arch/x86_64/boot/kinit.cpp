@@ -7,7 +7,7 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "console/textConsole.h"
-#include "log/init_printk.h"   // 启动期日志（bsp_kout 接替者）
+#include "log/init_printk.h"   // 启动期日志（kio::kout 接替者）
 #include "boot/kthread_ymir.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 #include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler / global_schedulers
@@ -51,7 +51,7 @@ uint32_t efi_map_ver;
 void ipi_start_sched(x64_standard_context_v2* ctx){
     ctx=nullptr;
     uint32_t self_processor_id=fast_get_processor_id();
-    bsp_kout<<"processor id "<< self_processor_id<<" start scheduling"<<kendl;
+    init_printk("processor id %u start scheduling\n", self_processor_id);
     get_self_scheduler()->next_task_with_routine();
 }
 
