@@ -8,7 +8,7 @@
 #include "memory/pgtable_page.h"
 #include "linker_symbols.h"
 #include "util/OS_utils.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
@@ -229,7 +229,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
         
         
         if(count==0||count>512){
-            bsp_kout<<"AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:invalid count"<<kendl;
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:invalid count\n");
             return ILLEAGLE_PAGES_COUNT;
         }
         if(phybase%_4KB_SIZE||vaddr_base%_4KB_SIZE){
@@ -240,7 +240,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
         uint16_t pde_index=(vaddr_base>>21)&((1<<9)-1);
         uint16_t pte_index=(vaddr_base>>12)&((1<<9)-1);
         if(pte_index+count>512){
-            bsp_kout<<"AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:cross page directory boundary not allowed"<<kendl;
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:cross page directory boundary not allowed\n");
             return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
         }//这里权限问题待解决
         
@@ -327,7 +327,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
     ](phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count) -> uint16_t {
         
         if (count == 0 || count > 512) {
-            bsp_kout<< "AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross invalid count" << kendl;
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross invalid count\n");
             return ILLEAGLE_PAGES_COUNT;
         }
         constexpr uint32_t _2MB_SIZE = 0x200000;
@@ -340,7 +340,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
         uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
 
         if (pde_index + count > 512) {
-            bsp_kout<< "AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross page directory boundary not allowed" << kendl;
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross page directory boundary not allowed\n");
             return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
         }
 
@@ -407,7 +407,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
         TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY,desc_access,atompages_cache_table_idx, get_sub_tb,pml4tb_phyaddr_base](
         phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count) -> uint16_t {
         if (count == 0 || count > 512) {
-            bsp_kout<< "AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:invalid pages count" << kendl;
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:invalid pages count\n");
             return ILLEAGLE_PAGES_COUNT;
         }
         constexpr uint64_t _1GB_SIZE = 0x40000000ULL;
@@ -419,7 +419,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
         uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
 
         if (pdpte_index + count > 512) {
-            bsp_kout<< "AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:cross page directory boundary not allowed" << kendl;
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:cross page directory boundary not allowed\n");
             return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
         }
 
@@ -606,7 +606,7 @@ KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval)
     phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count) -> pages_clear_error_status
     {
     if (count == 0 || count > 512) {
-        bsp_kout<<"OS_PGTB_FREE_VALIDATION_FAIL"<<kendl;
+        pr_err("OS_PGTB_FREE_VALIDATION_FAIL\n");
         return COUNT_OUT_OF_RANGE;
     }
     if (phybase % _4KB_SIZE ||vaddr_base % _4KB_SIZE) return ADDRESS_NOT_ALIGNED;
@@ -711,7 +711,7 @@ auto _4lv_pde_2MB_entries_clear = [pml4tb_phyaddr_base, will_invalidate_soon](
     phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count) -> pages_clear_error_status
 {
     if (count == 0 || count > 512) {
-        bsp_kout<<"AddressSpace::disable_low_half_vm_interval: out of range"<<kendl;
+        pr_err("AddressSpace::disable_low_half_vm_interval: out of range\n");
         return COUNT_OUT_OF_RANGE;
     }
     constexpr uint32_t _2MB_SIZE = 0x200000;
@@ -805,7 +805,7 @@ auto _4lv_pde_2MB_entries_clear = [pml4tb_phyaddr_base, will_invalidate_soon](
 auto _4lv_pdpte_1GB_entries_clear = [pml4tb_phyaddr_base, will_invalidate_soon](
     phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count) -> pages_clear_error_status {
     if (count == 0 || count > 512) {
-        bsp_kout<<"AddressSpace::disable_low_half_vm_interval::_4lv_pdpte_1GB_entries_clear: invalid count"<<kendl;
+        pr_err("AddressSpace::disable_low_half_vm_interval::_4lv_pdpte_1GB_entries_clear: invalid count\n");
         return COUNT_OUT_OF_RANGE;
     }
     constexpr uint64_t _1GB_SIZE = 0x40000000ULL;
@@ -1084,7 +1084,8 @@ AddressSpace::~AddressSpace()//深度优先搜索折构低一半的页表
 {
     KURD_t status=pgtable_page_free(pml4_phybase);
     if(status.result!=result_code::SUCCESS){
-        bsp_kout<<"phymemspace_mgr::pages_recycle failed in result:"<<status<<kendl;
+        pr_err("phymemspace_mgr::pages_recycle failed in result:\n");
+        klog::printk_kurd(status);
     }
 }
 

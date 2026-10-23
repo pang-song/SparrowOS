@@ -3,7 +3,7 @@
 #include "memory/page_frame_state_mgr.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "panic.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "log/init_printk.h"
 #ifdef KERNEL_MODE

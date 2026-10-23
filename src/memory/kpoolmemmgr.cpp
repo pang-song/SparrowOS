@@ -1,7 +1,7 @@
 #include "memory/memory_base.h"
 #include "util/OS_utils.h"
 #include "abi/os_error_definitions.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "panic.h"
 #include "memory/kpoolmemmgr.h"
 #ifdef TEST_MODE
@@ -318,7 +318,8 @@ void kpoolmemmgr_t::kfree(void* ptr)
 
     KURD_t contain = hcb->free(ptr);
     if (contain.result == result_code::FATAL && contain.level == level_code::FATAL) {
-        bsp_kout << "kpoolmemmgr_t::kfree: METADATA_DESTROYED at " << ptr << kendl;
+        pr_err("kpoolmemmgr_t::kfree: METADATA_DESTROYED at 0x%llx\n",
+               (unsigned long long)(uintptr_t)ptr);
         panic_info_inshort inshort = { .is_bug=false, .is_policy=true, .is_hw_fault=false, .is_mem_corruption=true, .is_escalated=false };
         Panic::panic(default_panic_behaviors_flags, "kfree: metadata corrupted", nullptr, &inshort, kurd_get_raw(contain));
     }

@@ -13,7 +13,7 @@
 #include "panic.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "debug/kptrace.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "memory/init_memory_info.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "KImage_Introspection.h"
@@ -205,7 +205,7 @@ void KspacePageTable::invalidate_seg()
         .is_escalated=false,
     };
     if (shared_inval_kspace_VMentry_info.is_package_valid == false) {
-        bsp_kout<<"[KERNEL] invalid_kspace_VMentry_handler: stared_inval_kspace_VMentry_info is invalid"<<kendl;
+        pr_err("[KERNEL] invalid_kspace_VMentry_handler: stared_inval_kspace_VMentry_info is invalid\n");
         fail.reason = invalidate_tlb_results::FAIL_REASONS::REASON_CODE_BAD_VM_ENTRY;
         Panic::panic(default_panic_behaviors_flags,
             "invalid_k space_VMentry_handler: stared_inval_kspace_VMentry_info is invalid",
@@ -240,7 +240,7 @@ void KspacePageTable::invalidate_seg()
                 break;
                 
             default:
-                bsp_kout<< "[KERNEL] invalid_kspace_VMentry_handler: invalid page size in kspace_VMentry_info" << kendl;
+                pr_err("[KERNEL] invalid_kspace_VMentry_handler: invalid page size in kspace_VMentry_info\n");
                 asm volatile("sti");
                 fatal.reason = invalidate_tlb_results::FATAL_REASONS::REASON_CODE_INVALID_PAGE_SIZE;
                 Panic::panic(default_panic_behaviors_flags,

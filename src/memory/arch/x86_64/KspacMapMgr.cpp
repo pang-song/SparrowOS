@@ -5,7 +5,7 @@
 #include "linker_symbols.h"
 #include "util/OS_utils.h"
 #include "debug/kptrace.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "panic.h"
@@ -58,25 +58,24 @@ kspace_vm_table_t::kspace_vm_table_t() = default;
 void kspace_vm_table_t::all_node_print()
 {
     lock.lock();
-    bsp_kout<< "[KSPACE_VM_TABLE] inorder traversal:" << kendl;
+    pr_info("[KSPACE_VM_TABLE] inorder traversal:\n");
     auto inorder = [&](auto&& self, Node* n) -> void {
         if (!n) return;
         self(self, n->left);
         const VM_DESC& d = n->data;
-        bsp_kout<< "  node: "<<HEX
-                      << "start=0x" << d.start
-                      << ", end=0x" << d.end
-                      << ", phys=0x" << d.phys_start<<DEC
-                      << ", map_type=" << static_cast<uint32_t>(d.map_type)
-                      << ", access(k=" << static_cast<uint32_t>(d.access.is_kernel)
-                      << ", w=" << static_cast<uint32_t>(d.access.is_writeable)
-                      << ", r=" << static_cast<uint32_t>(d.access.is_readable)
-                      << ", x=" << static_cast<uint32_t>(d.access.is_executable)
-                      << ", g=" << static_cast<uint32_t>(d.access.is_global)
-                      << ", cache=" << static_cast<uint32_t>(d.access.cache_strategy)
-                      << ")"
-                      << ", color=" << (n->is_red ? "R" : "B")
-                      << kendl;
+        pr_info("  node: start=0x%llx, end=0x%llx, phys=0x%llx, map_type=%u, "
+                "access(k=%u, w=%u, r=%u, x=%u, g=%u, cache=%u), color=%s\n",
+                (unsigned long long)d.start,
+                (unsigned long long)d.end,
+                (unsigned long long)d.phys_start,
+                static_cast<uint32_t>(d.map_type),
+                static_cast<uint32_t>(d.access.is_kernel),
+                static_cast<uint32_t>(d.access.is_writeable),
+                static_cast<uint32_t>(d.access.is_readable),
+                static_cast<uint32_t>(d.access.is_executable),
+                static_cast<uint32_t>(d.access.is_global),
+                static_cast<uint32_t>(d.access.cache_strategy),
+                (n->is_red ? "R" : "B"));
         self(self, n->right);
     };
     inorder(inorder, root);

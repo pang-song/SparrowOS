@@ -11,7 +11,7 @@
  *       命令业务层不做分配释放记忆——内存业务层自洽管理。
  *
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
- *       级别用 klog::level_t，不再用 bsp_kout 流式拼接。
+ *       级别用 klog::level_t，不再用 kio::kout 流式拼接。
  */
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"

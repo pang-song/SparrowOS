@@ -1,7 +1,7 @@
 #include "memory/FreePagesAllocator.h"
 #include "memory/all_pages_arr.h"
 #include "memory/page_frame_state_mgr.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "util/OS_utils.h"
 #include "panic.h"
 #include "abi/src_loc.h"
@@ -333,8 +333,9 @@ bool FreePagesAllocator::BuddyControlBlock::is_bcb_avaliable() { return true; }
 
 void FreePagesAllocator::BuddyControlBlock::print_basic_info_no_lock()
 {
-    bsp_kout << "BCB base=0x" << (void*)(uint64_t)base
-             << " max_order=" << (uint32_t)max_supprt_order << kendl;
+    pr_info("BCB base=0x%llx max_order=%u\n",
+            (unsigned long long)(uintptr_t)(void*)(uint64_t)base,
+            (uint32_t)max_supprt_order);
 }
 
 void FreePagesAllocator::BuddyControlBlock::print_bitmap_info_no_lock() {}
@@ -346,9 +347,10 @@ void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_info_compress(uin
 void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_interval_compress(uint8_t o, uint64_t b, uint64_t l) { print_bitmap_order_interval_compress_no_lock(o, b, l); }
 void FreePagesAllocator::BuddyControlBlock::print_all_statistics()
 {
-    bsp_kout << "  alloc_ok=" << statistics.alloc_times_success
-             << " alloc_fail=" << statistics.alloc_times_fail
-             << " free_ok=" << statistics.free_times_success
-             << " scan=" << statistics.scan_count
-             << " split=" << statistics.split_count << kendl;
+    pr_info("  alloc_ok=%llu alloc_fail=%llu free_ok=%llu scan=%llu split=%llu\n",
+            (unsigned long long)statistics.alloc_times_success,
+            (unsigned long long)statistics.alloc_times_fail,
+            (unsigned long long)statistics.free_times_success,
+            (unsigned long long)statistics.scan_count,
+            (unsigned long long)statistics.split_count);
 }
