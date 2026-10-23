@@ -1,0 +1,228 @@
+# panic.elf 设计草案
+
+> 状态：**draft / 加工中**（2026-09-24 细化第 1 轮）
+> 溯源：`Docs/init_v2/initelf_world_measurement_and_handoff.md`（init.elf 定位与交接）、
+> Linux `kexec`/`kdump`（crash kernel 对照）、`src/init/kernel_mmu.cpp`（KMMU 现状）。
+>
+<!-- 审慎不落地的记录。状态：draft，不承诺过编译、过测试。升级 spec 需过编译+测试+冷却。
+     本节约定：每条决策标 [已定] / [待定] / [已否]；[待定] 项即设计方待拍。 -->
+
+---
+
+## 0. 原始动机（原文保留，勿改）
+
+<!-- 以下是本轮细化前的原始段落，逐字保留，供溯源。 -->
+
+panic.elf草案
+为什么想出要panic.elf单干设计：在与网页端ds以“想到一个不良定义问题，话说操作系统内核触发了panic状态的时候如何圈定一个可信设施基底，很明显不能设计为什么都不可信，但是若什么都不可信，那么信息dump工作就没法开展了”的提示词提问的时候提出了TCB这个概念，遂让我意识到了kernel.elf发动panic一般都是说明内核不知道自己哪个地方可能出现了不可信的腐坏，比如内存元数据一致性违背/调度器的断言触发/内核态#PF,#GP,#DF，#UD等等等等，更何况x86_64这个ISA的MMU不可关闭性，而MMU的TCB后可能根本不可信，你检查也得通过PHYACC_VA的窗口，但是成疑，所以说不如直接架构上直接跳到一个panic.elf,跳出kenrel.elf的废墟
+接下来申明的是init.elf的架构设计草案，首先是panic.elf是initramfs.img中被打包的，由init.elf加载的一个可执行文件。为什么给init.elf，很明显是因为init.elf是短的专用的加载器，复用很多加载kernel.elf的逻辑，其二是架构简单，出现腐坏概率小（不然在一个已经腐坏的kernel.elf上加载panic.elf想想就觉得可笑）
+很明显init.elf已经把kmmu练得炉火纯青，kernel.elf都是解包开溶解加载的，panic.elf也不例外，由是我来设计init.elf给panic.elf准备的MMU规划，在x86_64 level4页表下，panic.elf从虚拟地址视角看，[0,MAX_PHYADDR]是恒等映射段，不过是要init.elf传给的空闲内存+acpi内存是WB,其它统统都是UC(你猜不到PCIe的解码空间会如何变态)（注意，这里完全靠页表的那三个位控制缓存策略，是用页表控制缓存策略，肯定不是1GB粗粒度）,64TB线性地址是一连串的panic.elf的.text/.data/.rodata/.bss四段,很明显是WB
+
+---
+
+## 1. 一句话
+
+`panic.elf` = 当**内核执行环境不可信**时，**放弃 kernel.elf 的地址空间**，跳进一个由 init.elf **预建、冻结、可度量**的独立地址空间，
+在那里用自己的 MMU / 栈 / 驱动完成**现场打捞与取证**的独立二进制。
+
+**核心事实（架构成立的关键）**：x86_64 长模式 MMU 关不掉，但 **`mov cr3` 是纯加载——它不读页表**。
+→ 所以不需要去"校验"那个可疑的 MMU TCB，**换掉它**即可。逃逸口廉价，且不依赖可疑的 MMU 元数据。
+
+---
+
+## 2. 决策记录
+
+| # | 项 | 决策 | 状态 |
+|---|----|------|------|
+| D1 | 加载者 | **init.elf**（与 kernel.elf **平等加载**；panic.elf 打包进 `initramfs.img`） | [已定] |
+| D2 | 交付时序 | init.elf 加载两者 → **执行流走 kernel.elf** → kernel 触发 panic 时**跳 panic.elf** | [已定] |
+| D3 | 地址形态 | **固定地址（非 PIE）** | [待定] |
+| D4 | 地址空间 | panic.elf 跑在**自建 CR3**（不继承 kernel 的页表） | [待定] |
+| D5 | MMU 构建者 | **init.elf** 经 KMMU 预建 + boot 冻结 | [已定] |
+| D6 | 缓存策略 | 空闲内存+ACPI = **WB**；其余 = **UC 兜底**；framebuffer = **WC** | [已定] |
+| D7 | 页粒度 | 由 **KMMU 状态机自动融合** 1GB→2MB→4KB | [已定] |
+| D8 | 高半用途 | 留空 → 校验 kernel MMU 后**嫁接 kernel 高半 PDPT** | [待定：Raven 建议 v1 砍掉，留空即 fail-closed] |
+| D9 | MTRR | **不动它**（2026-09-24 决定） | [已定] |
+
+### D3 说明（固定地址 vs PIE）
+
+- panic 时**跑不了加载器** → PIE 必须 boot 期预重定位 → **在 init.elf 里塞重定位器**，与 D1 的理由（"短/专用/简单/低腐坏"）直接矛盾。固定地址**零重定位代码**。
+- PIE 的"run anywhere"**非目标**：D4 有自建 CR3 时，VA→PA 完全自控。
+- **宿主可测性不靠产物是 PIE**：另编一份 host 版跑测试台即可（存量先例：`kshell_v2_framework_test`、`init_bcb_juvenile_test`）。
+- **反例（诚实记录）**：Linux `purgatory` 是 **PIC**（`arch/x86/purgatory/Makefile`：`-fpic -fvisibility=hidden -mcmodel=small`）+ 加载施加重定位（`arch_kexec_apply_relocations_add`）。**原因**：kexec 复用通用 bzImage、加载地址运行时才定。**SparrowOS 不同**（专用二进制 + 预留区 boot 时切定）→ 不需要。
+- **`if`（记录）**：若将来 panic.elf 落点需 boot 时动态决定 → 须把 PIC + 重定位捡回来。
+
+---
+
+## 3. 为什么加载者必须是 init.elf
+
+1. **init.elf 是短的专用加载器**，复用大量加载 kernel.elf 的逻辑。
+2. **架构简单 ⇒ 腐坏概率小**。在已经腐坏的 kernel.elf 上加载 panic.elf = 荒唐。
+3. **init.elf 在物理上不留长驻代码**（"临时测量员"：测量 → 打包 `init_to_kernel_header` → 自裁），
+   其唯一使命就是准备世界 → **它天然是"预建 panic.elf 地址空间"的最佳位置**。
+4. **交接通道已存在**：`init_to_kernel_header` 已有 `movable_file_entry_t`（`symtable_file`）、
+   `pass_through_*`、`arch_specify` 等一等字段 → panic.elf 的资产描述**套同一 idiom 追加一段即可**，零新机制。
+
+---
+
+## 4. MMU 规范
+
+### 4.1 地址空间布局（4 级页表）
+
+```
+低半（PML4E[0] 起）
+  [0, MAX_PHYADDR]        恒等映射段
+                          ├─ 空闲内存 + ACPI 内存   → WB
+                          └─ 其余（含未知 PCIe 解码）→ UC 兜底
+  [64TB, …)               panic.elf 自身四段 .text / .rodata / .data / .bss → WB
+高半                      留空（D8：预留嫁接）
+```
+
+### 4.2 待定项（本轮审出）
+
+- **[BUG] 恒等窗与自身段会撞**：`[0, MAX_PHYADDR]` 与自身段基址 `64TB` 在 MAXPHYADDR ≥ 47 时**重叠**
+  （46 位时紧邻，擦边）。→ 建议：**自身四段搬去高半**（若 D8 砍掉嫁接，高半正好空出），
+  低半纯恒等（物理视图）、高半放自身映像，零重叠且不再依赖 MAXPHYADDR。
+- **trampoline 必须留在低半恒等窗内**：切 CR3 那一刻，kernel 的 CR3 **也**必须映射它（否则指令流断）。
+- **MAXPHYADDR 应取自 `CPUID.80000008:EAX[7:0]`**，不要用 `pgtable45.h` 里假设的 `PHYS_ADDR_WIDTH = 52`。
+  窗宽直接决定页表体积（见 4.5）。
+
+### 4.3 缓存策略落点
+
+| 区间 | 类型 | 依据 |
+|------|------|------|
+| 空闲 RAM / ACPI 内存 | **WB** | 打捞读取、DMA 一致性 |
+| 未知区（PCIe 解码等） | **UC 兜底** | UC 对任意地址安全，WB 对非 RAM 是错的 |
+| NVMe BAR（doorbell / 寄存器） | **UC** | 设备 MMIO |
+| **GOP framebuffer** | **WC** | ⚠️ 不是 UC。UC 逐像素填充慢到不可用；WC 是 framebuffer 常规选择 |
+| panic.elf 自身四段 | **WB** | 代码/数据 |
+
+- **WC 可用**：`DEFAULT_PAT_CONFIG = 0x0407050600070106`（`src/include/memory/memory_base.h`），
+  `IA32_PAT` 已在 `src/init/init_entry.asm:152`、`src/arch/x86_64/boot/kernel_entry.asm:156,216` 写入。
+- **PAT 位位置已正确区分**：`pgtable45.h` → `PTE.PAT_BIT = 7`，`PDE/PDPTE.PAT_BIT = 12`（大页 bit12 / 4KB bit7）。
+
+### 4.4 粒度融合
+
+**KMMU 已内建**，勿重复造：
+
+- `src/init/kernel_mmu.cpp` `vm_interval_to_pages_info` / `split_vinterval_to_pages`：
+  状态机优先 **1GB → 2MB → 4KB**，门控 `(VA % size == 0 && PA % size == 0)`；1GB 跨 PDPT 有循环。
+- 入口：`make_entry(pbase, vbase, size, pgaccess access, const char* name, flags)` → `map()`。
+- `cache_strategy_t`（`memory_base.h`）→ `cache_strategy_to_idx()` → 该区间的 PWT/PCD/PAT 三位。
+
+### 4.5 KMMU 使用约束（读码得出，务必遵守）
+
+1. **分类由调用点给**：`pgaccess.cache_strategy` 是**输入**；KMMU 不决定"哪段 RAM / 哪段 MMIO"。
+   → 区间清单仍需调用方提供（接 §4.6）。
+2. **区间必须不重叠且预先分区**：
+   - `map_4kb` 在 `pde.pde.present` 已真（如那里已是 2MB 大页）时**不拆分**，
+     直接把大页的地址字段当 PT 基址 → **静默写进错误物理页**。
+   - `unmap` **尺寸严格**（不匹配返回 `-7 页大小不匹配`；未映射返回 `-6`）。
+   → **不能"先铺一整段 UC 大区间、再往里 map WB 岛"**；**先算分区、每段只 map 一次**。
+   （好处：顺带消除"同物理页双映射 + 缓存类型冲突"隐患。）
+3. **size 要给对**：1GB 页表体积 ∝ 窗宽。按 52 位（4PB）≈ **32MB 页表**；按真实 46 位 ≈ **528KB**。
+4. **MTRR 不在 KMMU 管辖内**（D9：暂不动）。**已知缺口，记录在案**：
+   固件 MTRR 的 UC 会**压过** PAT 的 WB，可能把 RAM 的 WB 悄悄变 UC / 把 MMIO 的 UC 变 WC。
+   → 计划：**boot 期审计固件 MTRR 表**（只读，不改）。
+
+### 4.6 区间清单的来源（建议）
+
+init.elf **开机枚举 PCIe**（存量能力）→ 把 **BAR 窗口冻结成表** → 与冻结的 RAM/ACPI 地形一起，
+逐条 `make_entry` 甩给 KMMU。→ "猜不到 PCIe 解码"被替换为"**枚举出来的真值**"，比 blanket 猜更硬。
+
+---
+
+## 5. 切换与交接
+
+```
+kernel TCB-0（四条指令量级）:
+   填 handoff struct  →  mov cr3, <panic_cr3_pa>  →  mov rsp, <panic_stack_va>  →  jmp <entry_va>
+```
+
+必守细节：
+
+1. **切 CR3 前清 `CR4.PGE`**：PGE 开着时 **global TLB 条目不随 CR3 重载刷新** → kernel 脏映射残留。
+   Linux 实证：`arch/x86/kernel/relocate_kernel_64.S:103` `andq $~(X86_CR4_PGE | X86_CR4_LASS), %r12`。
+2. **CR4 定态要留 `PAT`**（Linux 把 CR4 清到只剩 `PAE|LA57`，因为它只搬 RAM；
+   panic.elf 要写 NVMe doorbell → **必须留 PAT**）。同时 `CR0.WP=1`（自身 RO 才生效）。
+3. **PCID 的 no-flush 位（CR3 bit63）必须为 0**，否则 TLB 不刷。
+4. **取指连续性**：`mov cr3` 后的下一条指令必须在**两套 CR3 里映射到同一 VA→PA** → trampoline 放恒等窗（§4.2）。
+5. **入口自校验**：panic.elf 首条指令读回自身映像的 CRC / build_id，不符 → **退 kernel TCB-0（纯文本 + hlt）**。
+   （对照：Linux purgatory 入口校验 SHA-256，不符即 `for(;;);`，`arch/x86/purgatory/purgatory.c`。）
+6. **兜底**：kernel 内那条最小 panic 路径**要保留**，作为 handoff 失败的 fallback。
+7. **panic.elf 自身 fault**：需自带 IDT/IST（否则一次 #PF 就死在它手里）；#MC / 硬件级故障 own-CR3 也救不了 → 归 TCB-0。
+
+---
+
+## 6. handoff struct（待定稿）
+
+boot 期由 init.elf 建（结构定型），panic 时由 kernel 填（内容）。
+
+```
+magic / version
+panic_seq / build_id            ← 可辨识、度量
+kernel_final_state
+CR3 (崩溃内核的)                ← 宿主离线做 VA→PA 翻译用（见 §7）
+suspect_mask                    ← provenance
+内存地形（冻结的 RAM/ACPI 区间）
+MMIO 窗口表（BAR/ECAM）
+dmesg ring 基址 + 长度
+regs 快照（可选，也可只放 kernel TCB-0 能给的）
+panic.elf 资产：{cr3_pa, entry_va, stack_va+size, image_crc}
+```
+
+参考：kdump 的 `elfcorehdr`（内存地形 + CPU 拓扑）+ `vmcoreinfo`（"如何解读我"的 schema），
+**二者都在正常开机由健康的 first kernel 建好** → 对应"boot 冻结内存地形/描述符"。
+
+---
+
+## 7. 与 Linux kdump 的对照
+
+| kdump 元素 | panic.elf 对应 |
+|---|---|
+| first kernel | kernel.elf |
+| capture / crash kernel + initrd | **panic.elf**（init.elf 平等加载） |
+| `crashkernel=` 预留区 | init.elf `probe_keep` 从最干净端切的保留物理区 |
+| `elfcorehdr`（内存地形/CPU 拓扑） | handoff struct 的内存地形段 |
+| `vmcoreinfo`（解读本内核的 schema） | handoff struct 的 build_id / 版本 / CR3 |
+| `relocate_kernel`（新建恒等页表 + 切 CR3） | 自建 CR3 + 恒等窗（§4） |
+| purgatory（SHA-256 自校验） | trampoline（入口 CRC 自校验） |
+| `/proc/vmcore` + makedumpfile | panic.elf 的打捞出口 + 宿主解码链 |
+
+**时点对照（关键）**：crash kernel 与描述符 = **正常开机时装载/建好**；vmcore 文件 = **崩溃后**由 capture kernel 生成。
+→ panic.elf 与其资产也应在 **boot 期**准备完毕。
+
+**VA→PA 翻译放宿主**：kdump 的 dump 含内存 + 崩溃内核 CR3，宿主离线翻译。
+→ **panic.elf 保持纯物理访问，不做 VA 翻译**；这也是 D8 建议砍掉"高半嫁接"的理由。
+
+---
+
+## 8. TCB
+
+分层 / 黑名单 / provenance 落点：`Docs/Panic/PANIC_TCB.md`（**待建**）。
+panic.elf 的意义 = 把 kernel 的 TCB-1..5（dmesg/QR/NVMe/eth）**整体搬出 kernel 的怀疑域**。
+
+---
+
+## 9. 风险与开放问题
+
+- [ ] **D3**：固定地址 vs PIE —— 待拍（Raven 建议固定地址）。
+- [ ] **D4**：自建 CR3 的构建者 = init.elf（建议）还是 kernel 早期（须 boot 冻结 + 度量）。
+- [ ] **D8**：高半嫁接 —— v1 砍掉？留空（fail-closed：kernel VA 解引用立刻 fault，不静默读垃圾）。
+- [ ] **§4.2**：自身四段是否搬高半（消除与恒等窗的重叠）。
+- [ ] **§4.5.2**：分区算法（不重叠）——谁算、在哪算、如何保证。
+- [ ] **设备化规模** ⚠️：panic.elf 要装 **NVMe 轮询 + PRP 构造 + GOP 渲染 + i8042 轮询 +（将来）net_broadcast**
+      → **它是一个 mini-OS**。**必须分阶段**：先 NVMe dump，后 net_broadcast。
+- [ ] **MTRR**（D9 暂不动）：boot 期只读审计固件 MTRR 表。
+- [ ] **panic.elf 自身 IDT/IST**：scope 与最小集。
+- [ ] **策略树**：KVM/TCG 下是否像 `panic_qr_self_parse_draft.md` §6 那样直接禁用 panic.elf（serial/host gdb 接住）？
+
+---
+
+## 10. 关联文档
+
+- `Docs/Panic/panic_nvme_dram_dump_draft.md` — panic.elf 的第一个重型消费者
+- `Docs/Panic/panic_qr_dmesg_dump_draft.md` / `panic_qr_self_parse_draft.md` — 快信道与自解析
+- `Docs/init_v2/initelf_world_measurement_and_handoff.md` — init.elf 定位与 `init_to_kernel_header`
+- `src/init/kernel_mmu.cpp` — KMMU（自动融合；§4.5 约束来源）
+- `src/include/arch/x86_64/abi/pgtable45.h` — 页表项位域（PAT_BIT 大页 bit12 / 4KB bit7）
