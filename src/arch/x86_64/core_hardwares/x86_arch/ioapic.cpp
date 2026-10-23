@@ -2,7 +2,7 @@
 #include "arch/x86_64/core_hardwares/DMAR.h"
 #include "memory/AddresSpace.h"
 #include "panic.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "log/init_printk.h"
 #define COMPILER_BARRIER() asm volatile("" ::: "memory")
 #define MEMORY_BARRIER() asm volatile("mfence" ::: "memory")
@@ -64,8 +64,8 @@ uint64_t ioapic_driver::get_rte_raw(uint8_t rte)
 {
     // 边界检查
     if(rte >= max_rte_num) {
-        bsp_kout << "[WARN] IOAPIC: get_rte_raw - RTE index " << (uint32_t)rte 
-                 << " exceeds max " << (uint32_t)max_rte_num << kendl;
+        pr_warn("[WARN] IOAPIC: get_rte_raw - RTE index %u exceeds max %u\n",
+                (uint32_t)rte, (uint32_t)max_rte_num);
         return 0;
     }
     
@@ -85,8 +85,8 @@ void ioapic_driver::set_rte_raw(uint8_t rte, uint64_t value)
 {
     // 边界检查
     if(rte >= max_rte_num) {
-        bsp_kout << "[WARN] IOAPIC: set_rte_raw - RTE index " << (uint32_t)rte 
-                 << " exceeds max " << (uint32_t)max_rte_num << kendl;
+        pr_warn("[WARN] IOAPIC: set_rte_raw - RTE index %u exceeds max %u\n",
+                (uint32_t)rte, (uint32_t)max_rte_num);
         return;
     }
     

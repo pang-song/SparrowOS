@@ -7,7 +7,7 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/pt_regs.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "global_controls.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/phyaddr_accessor.h"
@@ -312,7 +312,7 @@ KURD_t dmar::regist_interrupt_simp(regist_remmap_struct arg, uint16_t &idx, uint
 }
 KURD_t dmar::driver::err_handle()
 {
-    bsp_kout<<"DMAR: error detect"<<kendl;
+    pr_err("DMAR: error detect\n");
     head_regs::fault_status_union status={
         .value=regs->fault_status
     };
@@ -327,10 +327,11 @@ KURD_t dmar::driver::err_handle()
         for(uint32_t walked=0;walked<fault_record_regs_count;walked++){
             fault_record record={.raw=fault_regs_bases[cur_idx]};
             if(record.fields.F){
-                bsp_kout<<"DMAR fault idx:"<<cur_idx
-                        <<" sid:0x"<<HEX<<record.fields.SID
-                        <<" reason:0x"<<record.fields.FAULT_REASON
-                        <<" fi:0x"<<record.fields.FI<<DEC<<kendl;
+                pr_err("DMAR fault idx:%u sid:0x%llx reason:0x%llx fi:0x%llx\n",
+                       (uint32_t)cur_idx,
+                       (unsigned long long)record.fields.SID,
+                       (unsigned long long)record.fields.FAULT_REASON,
+                       (unsigned long long)record.fields.FI);
 
                 // F 位按规范为 RW1C：写 1 清故障
                 fault_record clear_record=record;

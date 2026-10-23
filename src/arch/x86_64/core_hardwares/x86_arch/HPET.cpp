@@ -3,7 +3,7 @@
 #include "ktime.h"
 #include "memory/AddresSpace.h"
 #include "util/OS_utils.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "debug/wraith_probe.h"   // WRAITH 取证：取时 regs 自证探针（H1）
 
 HPET_driver* readonly_timer = nullptr;
@@ -42,7 +42,7 @@ KURD_t HPET_driver::Init(vm_interval* entry) {
     fail.level      = level_code::ERROR;
 
     if (!entry || !entry->vbase()) {
-        bsp_kout << now << "[HPET] Init: invalid entry" << kendl;
+        pr_err("[HPET] Init: invalid entry\n");
         fail.reason = INVALID_ACPI_ADDR;
         return fail;
     }
@@ -55,18 +55,16 @@ KURD_t HPET_driver::Init(vm_interval* entry) {
 
     hpet_timer_period_fs = gcap.counter_clk_period;
     if (hpet_timer_period_fs == 0) {
-        bsp_kout << now << "[HPET] counter_clk_period=0, unusable" << kendl;
+        pr_err("[HPET] counter_clk_period=0, unusable\n");
         fail.reason = COUNTER_PERIOD_ZERO;
         return fail;
     }
 
 
-    bsp_kout << now << "[HPET] rev=0x" << (uint32_t)gcap.rev_id
-             << " timers=" << (uint32_t)(gcap.num_tim_cap + 1)
-             << " counter=" << (gcap.count_size_cap ? "64-bit" : "32-bit")
-             << " vendor=0x" << (uint32_t)gcap.vendor_id
-             << " period=" << (uint64_t)hpet_timer_period_fs << " fs"
-             << kendl;
+    pr_info("[HPET] rev=0x%x timers=%u counter=%s vendor=0x%x period=%llu fs\n",
+            (uint32_t)gcap.rev_id, (uint32_t)(gcap.num_tim_cap + 1),
+            (gcap.count_size_cap ? "64-bit" : "32-bit"),
+            (uint32_t)gcap.vendor_id, (unsigned long long)(uint64_t)hpet_timer_period_fs);
 
     // ── 2. 确保 ENABLE_CNF=0（计数器停止状态），清零主计数器 ──────────
     HPET::reg_layout::GEN_CONFIG cfg;
@@ -107,7 +105,7 @@ KURD_t HPET_driver::Init(vm_interval* entry) {
         regs->timer2_config_cap = tc.raw;
     }
 
-    bsp_kout << now << "[HPET] Init done, main counter running" << kendl;
+    pr_info("[HPET] Init done, main counter running\n");
     return default_success();
 }
 
@@ -143,17 +141,19 @@ uint64_t HPET_driver::get_time_stamp_in_us() {
  * dump_regs — 打印关键寄存器值（调试用）
  * ═══════════════════════════════════════════════════════════════════ */
 void HPET_driver::dump_regs() {
-    if (!regs) { bsp_kout << "[HPET] regs=nullptr" << kendl; return; }
+    if (!regs) { pr_err("[HPET] regs=nullptr\n"); return; }
 
     HPET::reg_layout::GCAP_ID gcap;
     gcap.raw = regs->capabilities_id;
     HPET::reg_layout::GEN_CONFIG cfg;
     cfg.raw = regs->general_config;
 
-    bsp_kout << "[HPET] GCAP_ID  = 0x" << (uint64_t)gcap.raw
-             << " (period=" << (uint64_t)gcap.counter_clk_period << "fs)" << kendl;
-    bsp_kout << "[HPET] CFG      = 0x" << (uint64_t)cfg.raw
-             << " (enable=" << (uint32_t)cfg.enable_cnf << ")" << kendl;
-    bsp_kout << "[HPET] MAIN_CNT = 0x" << (uint64_t)regs->main_counter_value
-             << " (~" << get_time_stamp_in_us() << " us)" << kendl;
+    pr_info("[HPET] GCAP_ID  = 0x%llx (period=%llufs)\n",
+            (unsigned long long)(uint64_t)gcap.raw,
+            (unsigned long long)(uint64_t)gcap.counter_clk_period);
+    pr_info("[HPET] CFG      = 0x%llx (enable=%u)\n",
+            (unsigned long long)(uint64_t)cfg.raw, (uint32_t)cfg.enable_cnf);
+    pr_info("[HPET] MAIN_CNT = 0x%llx (~%llu us)\n",
+            (unsigned long long)(uint64_t)regs->main_counter_value,
+            (unsigned long long)get_time_stamp_in_us());
 }

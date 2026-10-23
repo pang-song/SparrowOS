@@ -6,7 +6,7 @@
 #include "console/textConsole.h"
 #include "exec_env_detect.h"
 #include "ktime.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "log/init_printk.h"
 #include "util/OS_utils.h"
 #include "abi/boot.h"
@@ -165,7 +165,6 @@ void tsc_regist()
     init_printk("  is_tsc_deadline:    %lx", (unsigned long)is_tsc_ddline_avaliabe);
     init_printk("  tsc_fs_per_cycle:   %lx", (unsigned long)tsc_fs_per_cycle);
     init_printk("  lapic_fs_per_cycle: %lx", (unsigned long)complex->lapic_fs_per_cycle);
-    bsp_kout.shift_dec();
 
     // ── 计算 IA32_UMWAIT_CONTROL（50μs TSC 上限） ────────────────
     if (g_env != ENV_TCG && tsc_fs_per_cycle) {

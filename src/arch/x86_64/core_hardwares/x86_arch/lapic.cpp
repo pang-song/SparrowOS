@@ -9,7 +9,7 @@
 #include "firmware/gSTResloveAPIs.h"
 #include "memory/all_pages_arr.h"
 #include "memory/AddresSpace.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "ktime.h"
 #include "panic.h"
 void x2apic::x2apic_driver::raw_config_timer(timer_lvt_entry entry)
@@ -145,17 +145,23 @@ uint64_t x2apic::lapic_error_handler::handler(interrupt_token_t* token)
     /* dummy read to latch ESR, then real read */
     rdmsr(msr::apic::IA32_X2APIC_ESR);
     uint32_t esr = (uint32_t)rdmsr(msr::apic::IA32_X2APIC_ESR);
-    bsp_kout << now << "[LAPIC_ERR] processor " << processor_id
-             << " ESR=0x" << (uint32_t)esr;
-    if (esr & ESR_MASKS::SEND_CHECKSUM_ERROR)   bsp_kout << " SEND_CHECKSUM";
-    if (esr & ESR_MASKS::RECEIVE_CHECKSUM_ERROR) bsp_kout << " RECEIVE_CHECKSUM";
-    if (esr & ESR_MASKS::SEND_ACCEPT_ERROR)      bsp_kout << " SEND_ACCEPT";
-    if (esr & ESR_MASKS::RECEIVE_ACCEPT_ERROR)   bsp_kout << " RECEIVE_ACCEPT";
-    if (esr & ESR_MASKS::REDIRECTABLE_IPI)       bsp_kout << " REDIRECTABLE_IPI";
-    if (esr & ESR_MASKS::SEND_ILLEGAL_VECTOR)    bsp_kout << " SEND_ILLEGAL_VEC";
-    if (esr & ESR_MASKS::RECEIVE_ILLEGAL_VECTOR) bsp_kout << " RECEIVE_ILLEGAL_VEC";
-    if (esr & ESR_MASKS::ILLEGAL_REGISTER_ADDR)  bsp_kout << " ILLEGAL_REG_ADDR";
-    bsp_kout << kendl;
+    char esr_flags[128];
+    uint32_t esr_flags_len = 0;
+    auto append_esr_flag = [&](const char* s) {
+        while (*s && esr_flags_len + 1 < sizeof(esr_flags))
+            esr_flags[esr_flags_len++] = *s++;
+    };
+    if (esr & ESR_MASKS::SEND_CHECKSUM_ERROR)    append_esr_flag(" SEND_CHECKSUM");
+    if (esr & ESR_MASKS::RECEIVE_CHECKSUM_ERROR) append_esr_flag(" RECEIVE_CHECKSUM");
+    if (esr & ESR_MASKS::SEND_ACCEPT_ERROR)      append_esr_flag(" SEND_ACCEPT");
+    if (esr & ESR_MASKS::RECEIVE_ACCEPT_ERROR)   append_esr_flag(" RECEIVE_ACCEPT");
+    if (esr & ESR_MASKS::REDIRECTABLE_IPI)       append_esr_flag(" REDIRECTABLE_IPI");
+    if (esr & ESR_MASKS::SEND_ILLEGAL_VECTOR)    append_esr_flag(" SEND_ILLEGAL_VEC");
+    if (esr & ESR_MASKS::RECEIVE_ILLEGAL_VECTOR) append_esr_flag(" RECEIVE_ILLEGAL_VEC");
+    if (esr & ESR_MASKS::ILLEGAL_REGISTER_ADDR)  append_esr_flag(" ILLEGAL_REG_ADDR");
+    esr_flags[esr_flags_len] = '\0';
+    pr_err("[LAPIC_ERR] processor %u ESR=0x%x%s\n",
+           (uint32_t)processor_id, (uint32_t)esr, esr_flags);
     return 0;
 }
 

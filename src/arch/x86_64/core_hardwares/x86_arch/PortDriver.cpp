@@ -1,6 +1,6 @@
 #include <efi.h>
 #include "arch/x86_64/core_hardwares/PortDriver.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "util/OS_utils.h"
 #include "Scheduler/kthread_abi.h"
 #include "arch/x86_64/cpuid_intel.h"
@@ -150,17 +150,17 @@ static void serial_tx_buf_p_num(uint64_t raw, num_format_t format, numer_system_
 }
 
 // === kout_backend wrappers: pure ring-submit, no polling fallback ===
-static void backend_submit_write(const char* str, uint64_t len)
+[[maybe_unused]] static void backend_submit_write(const char* str, uint64_t len)
 {
     uart_runtime_submit_string(str, len, false);
 }
 
-static void backend_submit_putchar(char c)
+[[maybe_unused]] static void backend_submit_putchar(char c)
 {
     uart_runtime_submit_char(c, false);
 }
 
-static void backend_submit_num(uint64_t raw, num_format_t format, numer_system_select radix)
+[[maybe_unused]] static void backend_submit_num(uint64_t raw, num_format_t format, numer_system_select radix)
 {
     uart_runtime_submit_num(raw, format, radix, false);
 }
@@ -195,18 +195,9 @@ void serial_init_stage1() {
     (void)inb(COM1_PORT + 5);       // LSR: clear error bits
     (void)inb(COM1_PORT + 0);       // RBR: flush stale byte
 
-    // === [7] Register kout backend ===
-    kio::kout_backend backend={
-        .name="COM1",
-        .is_masked=0,
-        .reserved=0,
-        .running_stage_write=backend_submit_write,
-        .running_stage_putchar=backend_submit_putchar,
-        .running_stage_num=backend_submit_num,
-        .panic_write=polling_puts,
-        .early_write=polling_puts,
-    };
-    bsp_kout.register_backend(backend);
+    // === [7] kout backend registration removed ===
+    // 旧 kio::kout 流已下线（日志统一走 klog::printk）；UART 文本输出由启动期
+    // init_printk 的文本 sink 承担，此处不再向 kout 注册后端。
     g_uart_runtime_ring.head = 0;
     g_uart_runtime_ring.tail = 0;
     g_uart_runtime_ring.seq_gen = 0;
