@@ -28,7 +28,8 @@
 //                                        "ring_log blob" "gop_framebuffer mem"
 //                                        "gop_info blob" → DmesgRingBuffer / RawFB
 //                                        → textconsole_GoP::Init+Clear → serial_init_stage1
-//                                        → bsp_kout.Init+shift_dec（至此 kout 可正常打印）
+//                                        → init_printk_bringup()（此后启动期日志可打印；
+//                                          kout 已下线，不存在 kout.Init 这一步）
 //   ⑧ page_frame_state_mgr 收养           adopt("pages_arr mem" 资产 +
 //                                         free_segs_descriptors_table)，接管 mem_map
 //                                         权威账本，供 early_alloc 早期分配；FPA 后续
