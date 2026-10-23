@@ -151,12 +151,10 @@ set(SRC_COMMON
     src/utils/kptrace.cpp
     src/utils/tmp_buff.cpp
     src/utils/arch/x86_64/intel_cpuid.cpp
-    src/utils/kshell.cpp
 )
 
 # 内核可执行文件
 add_executable(kernel.elf
-    src/utils/kshell_commands_regist.cpp
     src/arch/x86_64/panic.cpp
     src/arch/x86_64/boot/kinit.cpp
     src/arch/x86_64/boot/kthread_ymir.cpp

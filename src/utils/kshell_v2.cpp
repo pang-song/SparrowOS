@@ -100,7 +100,7 @@ KURD_t kshell_v2::command_register_table(const kshell_v2_cmd_t* entries, size_t 
     {
         KURD_t r = command_register(&entries[i]);
         // 单单重复不致命：记录但不中断整表（对齐老 kshell regist_table 语义）。
-        // TODO: 失败明细当前无处可投（bsp_kout 已废）；待接 printk 或入 s_ring。
+        // TODO: 失败明细当前无处可投（kio::kout 已废）；待接 printk 或入 s_ring。
         (void)r;
     }
     return kurd_ok(EVT_REGISTER);

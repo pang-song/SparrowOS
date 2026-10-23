@@ -22,27 +22,6 @@ enum token_type_t {
     TOKEN_TYPE_ARITHMETIC_EXPR, //算术表达式,复杂度太高暂且不支持，当作字符串
 };
 /**
- * @brief 命令处理函数签名
- * @param line 解析后的命令行数据
- * @return KURD_t 错误码
- */
-typedef struct KURD_t (*command_handler_t)(const line_t* line);
-
-/**
- * @brief 命令入口结构
- * 
- * 注意：此结构由调用方提供并保证长期有效（通常为全局或静态变量）
- * 命令管理器不会复制此结构，仅保存指针
- */
-struct command_entry_t {
-    const char* name;              // 命令名称
-    const char* description;       // 命令描述
-    command_handler_t handler;     // 处理函数指针
-    command_risk_level_t risk;     // 危险等级
-    bool need_confirm;             // 是否需要用户确认（针对危险命令）
-};
-
-/**
  * @brief 词法单元结构
  */
 struct token_t {
@@ -65,28 +44,16 @@ struct line_t {
 };
 
 /**
- * @brief Token 辅助函数声明
+ * @brief Token 辅助函数
  *
  * 数值 token 的解析由 parse_line 在分词阶段自动完成，
  * 结果存储在 token.num_value 中。命令处理器通过以下
  * 辅助函数直接读取，无需手写解析器。
+ *
+ * 说明：原 kshell_v1（shell/kshell.h / utils/kshell.cpp）已下线，
+ * 这里只保留 kshell_v2（及其命令模块）仍在使用的 token_to_uint64，
+ * 并内联到本头（自包含，无额外依赖）。
  */
-
-/**
- * @brief 判断 token 是否等于指定字符串
- * @param token 要比较的 token
- * @param str 要比较的字符串
- * @return true 如果相等
- */
-bool token_equals(const token_t& token, const char* str);
-
-/**
- * @brief 从 token 获取整数值（自动识别进制）
- * @param token 要解析的 token
- * @param out_value 输出参数，存储解析后的值
- * @return true 如果解析成功
- */
-bool token_to_int64(const token_t& token, int64_t* out_value);
 
 /**
  * @brief 从 token 获取无符号整数值（自动识别进制）
@@ -94,4 +61,15 @@ bool token_to_int64(const token_t& token, int64_t* out_value);
  * @param out_value 输出参数，存储解析后的值
  * @return true 如果解析成功
  */
-bool token_to_uint64(const token_t& token, uint64_t* out_value);
+inline bool token_to_uint64(const token_t& token, uint64_t* out_value) {
+    if (!out_value) return false;
+
+    if (token.type == TOKEN_TYPE_NUM_BIN ||
+        token.type == TOKEN_TYPE_NUM_HEX ||
+        token.type == TOKEN_TYPE_NUM_DEC) {
+        *out_value = static_cast<uint64_t>(token.num_value);
+        return true;
+    }
+
+    return false;
+}

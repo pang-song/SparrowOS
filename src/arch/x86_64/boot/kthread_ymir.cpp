@@ -11,8 +11,7 @@
 #include "boot/kthread_ymir.h"
 
 #include "abi/os_error_definitions.h"
-#include "log/kout.h"                                      // bsp_kout / kendl
-#include "shell/kshell.h"                                    // 老 kshell（迁移期兜底）
+#include "log/printk.h"                                      // printk / pr_*
 #include "shell/kshell_v2.h"                                 // kshell_v2 / main_loop
 #include "shell/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
 #include "arch/x86_64/core_hardwares/i8042.h"               // i8042_char_subscriber_init
@@ -38,15 +37,14 @@ static void spawn_bq_sweeper() {
     KURD_t kurd2{};
     uint64_t tid = creat_kthread(&pkg, &kurd2);
     if (error_kurd(kurd2)) {
-        bsp_kout << "[BQ] sweeper thread spawn failed" << kendl;
+        pr_err("[BQ] sweeper thread spawn failed\n");
     } else {
-        bsp_kout << "[BQ] sweeper thread tid=" << tid << kendl;
+        pr_info("[BQ] sweeper thread tid=%llu\n", (unsigned long long)tid);
     }
 }
 
 void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"（出自进击的巨人）
     (void)null;
-    KURD_t kurd = KURD_t();
 
     if (g_boot_cfg.ymir == ymir_mode_t::NORMAL) {
         // ── 业务初始化 ──
@@ -64,7 +62,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         //     主 FB（UEFI_inherited_gop_fb）在 exec_env_prepare 即就绪。
         //     ⚠ SCREEN 生效时【不要经 kout 打日志】（kout 绕过去等架空；textConsole
         //       还活着会碾屏）——只在 spawn 失败（无 shell 可护）时才落 kout。
-        //   ci_magicbp：能力门（补丁 QEMU）；不满足 / 前端未落地 → 老 kshell 兜底。
+        //   ci_magicbp：能力门（补丁 QEMU）；不满足 / 前端未落地 → 无 shell（v1 已下线）。
         {
             kshell_v2_frontend_id_t fid = kshell_v2_frontend_select();
             const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
@@ -77,24 +75,21 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
                 uint64_t tid = creat_kthread(&kp, &k2);
                 (void)tid;
                 if (error_kurd(k2))
-                    bsp_kout << "[KSHELL-V2] frontend spawn failed" << kendl;
+                    pr_err("[KSHELL-V2] frontend spawn failed\n");
                 else if (fid != kshell_v2_frontend_id_t::SCREEN)
-                    bsp_kout << "[KSHELL-V2] spawned, frontend=" << fe->name << kendl;
+                    pr_info("[KSHELL-V2] spawned, frontend=%s\n", fe->name);
                 // SCREEN：静默（屏幕自会说话；kout 不入此局）
             } else {
-                kurd = kshell_framework_t::Init();
-                if (error_kurd(kurd)) {
-                    bsp_kout << "[KSHELL] Failed to initialize framework!" << kendl;
-                } else {
-                    bsp_kout << "[KSHELL] Framework initialized, ready for commands" << kendl;
-                }
+                // kshell_v1 已下线：无可用 kshell_v2 前端时不再兜底旧 shell。
+                // （正常路径由 boot_cfg.kshell.frontend 选 SCREEN / CI_MAGICBP。）
+                pr_warn("[KSHELL-V2] no frontend available; shell disabled\n");
             }
         }
     } else {
         // 测试分支（TEST_MMU / TEST_WRAITH）：代码由 git 历史兜底（见 kthread_ymir.h），
         // 当前仅跳过业务初始化，作为后续测试场景的落点。
-        bsp_kout << "[YMIR] mode=" << (uint32_t)g_boot_cfg.ymir
-                 << " (test branch reserved; business init skipped)" << kendl;
+        pr_info("[YMIR] mode=%u (test branch reserved; business init skipped)\n",
+                (uint32_t)g_boot_cfg.ymir);
     }
 
     while (true)
