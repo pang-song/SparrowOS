@@ -1,5 +1,5 @@
 #include "debug/kptrace.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "abi/os_error_definitions.h"
 #include "arch/x86_64/abi/pt_regs.h"
 #include "abi/boot.h"
@@ -155,7 +155,7 @@ void self_trace()
 {
     void* rbp;
     asm volatile ("movq %%rbp, %0" : "=r"(rbp));
-    bsp_kout<< "self Trace:" << kendl;
+    pr_info("self Trace:\n");
     else_trace(rbp);
 }
 
@@ -179,12 +179,19 @@ void else_trace(void* rbp)//递归,但是会忽略掉最近一层调用
             break;
         }
         
-    bsp_kout<< "#" << frame_count << " RIP: " << (void*)(frame->rip);
 #ifdef KERNEL_MODE
     // 获取靠近当前返回地址的符号
     symbol_entry* sym = ksymmanager::get_entry_near_addr(frame->rip);
     if (sym != nullptr) {
-        bsp_kout<< " Symbol: " << sym->name << " (+" << (void*)(frame->rip - sym->address) << ")";
+        pr_info("#%d RIP: 0x%llx Symbol: %s (+0x%llx)\n",
+                frame_count,
+                (unsigned long long)(uintptr_t)(void*)(frame->rip),
+                sym->name,
+                (unsigned long long)(uintptr_t)(void*)(frame->rip - sym->address));
+    } else {
+        pr_info("#%d RIP: 0x%llx\n",
+                frame_count,
+                (unsigned long long)(uintptr_t)(void*)(frame->rip));
     }
 #endif
 #ifdef USER_MODE
@@ -192,10 +199,17 @@ void else_trace(void* rbp)//递归,但是会忽略掉最近一层调用
     if (dladdr((void*)frame->rip, &info) && info.dli_sname) {
         uintptr_t sym_addr = reinterpret_cast<uintptr_t>(info.dli_saddr);
         uintptr_t rip_addr = static_cast<uintptr_t>(frame->rip);
-        bsp_kout<< " Symbol: " << info.dli_sname << " (+" << (void*)(rip_addr - sym_addr) << ")";
+        pr_info("#%d RIP: 0x%llx Symbol: %s (+0x%llx)\n",
+                frame_count,
+                (unsigned long long)rip_addr,
+                info.dli_sname,
+                (unsigned long long)(rip_addr - sym_addr));
+    } else {
+        pr_info("#%d RIP: 0x%llx\n",
+                frame_count,
+                (unsigned long long)(uintptr_t)(void*)(frame->rip));
     }
 #endif
-    bsp_kout<< kendl;
         
         // 移动到下一个栈帧
         StackFrame* next_frame = frame->rbp;

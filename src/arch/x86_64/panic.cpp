@@ -1,5 +1,5 @@
 #include "panic.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "debug/kptrace.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
@@ -135,13 +135,14 @@ void Panic::panic(panic_behaviors_flags behaviors, char *message, panic_context:
     will.Whistleblower.arch_specify=x86_64_arch_spcify;
     will.Whistleblower.end_timestamp=rdtsc();
     //if(behaviors.will_write_will)write_will();
-    bsp_kout<<"PANIC: "<<now<<kendl;
+    klog::panic_printk("PANIC: \n");
     if (behaviors.interpret_arg5_as_err_locator) {
-        bsp_kout<<"[ERR_LOCATOR] "<<arg5<<kendl;
+        klog::panic_printk("[ERR_LOCATOR] %llu\n", (unsigned long long)arg5);
     } else {
-        bsp_kout<<"[KURD] "<<raw_analyze(arg5)<<kendl;
+        klog::panic_printk("[KURD]\n");
+        klog::panic_printk_kurd(raw_analyze(arg5));
     }
-    if(message)bsp_kout<<message<<kendl;
+    if(message) klog::panic_printk("%s\n", message);
     if(context){
         /* ── 打印肇事者 PID / APICID ── */
         uint64_t gs_slot1 = 0;
@@ -151,8 +152,8 @@ void Panic::panic(panic_behaviors_flags behaviors, char *message, panic_context:
             gs_slot1 = guilty->slots[PROCESSOR_ID_GS_INDEX];
             uint32_t pid  = (uint32_t)(gs_slot1 & 0xFFFFFFFF);
             uint32_t apic = (uint32_t)(gs_slot1 >> 32);
-            bsp_kout << "[PANIC ON] processor_id=" << pid
-                     << " x2apicid=0x" << HEX << apic << DEC << kendl;
+            klog::panic_printk("[PANIC ON] processor_id=%u x2apicid=0x%llx\n",
+                         pid, (unsigned long long)apic);
         }
 
         dumpregisters(context);
@@ -160,7 +161,8 @@ void Panic::panic(panic_behaviors_flags behaviors, char *message, panic_context:
         /* ── RIP 符号 ── */
         symbol_entry *first_entry=ksymmanager::get_entry_near_addr(context->rip);
         if(first_entry){
-            bsp_kout<<"Kernel panic at "<<first_entry->name<<" + "<<context->rip-first_entry->address<<kendl;
+            klog::panic_printk("Kernel panic at %s + %llu\n", first_entry->name,
+                         (unsigned long long)(context->rip - first_entry->address));
         }
         /* ── 栈回溯 ── */
         else_trace((void*)context->rbp);
@@ -170,7 +172,7 @@ void Panic::panic(panic_behaviors_flags behaviors, char *message, panic_context:
             gs_complex_t* guilty = (gs_complex_t*)context->gs_base;
             task* t = (task*)guilty->slots[PROCESSOR_NOW_RUNNING_TASK_GS_INDEX];
             if (t)
-                bsp_kout << "  -> running task tid=" << t->get_tid() << kendl;
+                klog::panic_printk("  -> running task tid=%llu\n", (unsigned long long)t->get_tid());
         }
 
         
@@ -300,13 +302,14 @@ void Panic::write_will()
 #ifdef USER_MODE
 void Panic::panic(panic_behaviors_flags behaviors, char *message, panic_context::x64_context *context,panic_info_inshort*panic_info, uint64_t arg5)
 {
-    bsp_kout<<now<<"USERMODE EMULATION PANIC: "<<kendl;
+    klog::panic_printk("USERMODE EMULATION PANIC: \n");
     if (behaviors.interpret_arg5_as_err_locator) {
-        bsp_kout<<"[ERR_LOCATOR] "<<arg5<<kendl;
+        klog::panic_printk("[ERR_LOCATOR] %llu\n", (unsigned long long)arg5);
     } else {
-        bsp_kout<<"[KURD] "<<raw_analyze(arg5)<<kendl;
+        klog::panic_printk("[KURD]\n");
+        klog::panic_printk_kurd(raw_analyze(arg5));
     }
-    if(message)bsp_kout<<message<<kendl;
+    if(message) klog::panic_printk("%s\n", message);
     _exit(-1);
 }
 #endif
@@ -318,51 +321,50 @@ KURD_t Panic::will_check()
  * 转储 panic_context 中的 CPU 寄存器信息
  */
 void Panic::dumpregisters(panic_context::x64_context* regs) {
-    bsp_kout<< "================= CPU REGISTERS DUMP =================" << kendl;
-    bsp_kout<< "General Purpose Registers:" << kendl;
-    bsp_kout.shift_hex();
-    bsp_kout<< "RAX: 0x" << regs->rax << kendl;
-    bsp_kout<< "RBX: 0x" << regs->rbx << kendl;
-    bsp_kout<< "RCX: 0x" << regs->rcx << kendl;
-    bsp_kout<< "RDX: 0x" << regs->rdx << kendl;
-    bsp_kout<< "RSI: 0x" << regs->rsi << kendl;
-    bsp_kout<< "RDI: 0x" << regs->rdi << kendl;
-    bsp_kout<< "RSP: 0x" << regs->rsp << kendl;
-    bsp_kout<< "RBP: 0x" << regs->rbp << kendl;
-    bsp_kout<< "R8:  0x" << regs->r8 << kendl;
-    bsp_kout<< "R9:  0x" << regs->r9 << kendl;
-    bsp_kout<< "R10: 0x" << regs->r10 << kendl;
-    bsp_kout<< "R11: 0x" << regs->r11 << kendl;
-    bsp_kout<< "R12: 0x" << regs->r12 << kendl;
-    bsp_kout<< "R13: 0x" << regs->r13 << kendl;
-    bsp_kout<< "R14: 0x" << regs->r14 << kendl;
-    bsp_kout<< "R15: 0x" << regs->r15 << kendl;
+    klog::panic_printk("================= CPU REGISTERS DUMP =================\n");
+    klog::panic_printk("General Purpose Registers:\n");
+    klog::panic_printk("RAX: 0x%llx\n", (unsigned long long)regs->rax);
+    klog::panic_printk("RBX: 0x%llx\n", (unsigned long long)regs->rbx);
+    klog::panic_printk("RCX: 0x%llx\n", (unsigned long long)regs->rcx);
+    klog::panic_printk("RDX: 0x%llx\n", (unsigned long long)regs->rdx);
+    klog::panic_printk("RSI: 0x%llx\n", (unsigned long long)regs->rsi);
+    klog::panic_printk("RDI: 0x%llx\n", (unsigned long long)regs->rdi);
+    klog::panic_printk("RSP: 0x%llx\n", (unsigned long long)regs->rsp);
+    klog::panic_printk("RBP: 0x%llx\n", (unsigned long long)regs->rbp);
+    klog::panic_printk("R8:  0x%llx\n", (unsigned long long)regs->r8);
+    klog::panic_printk("R9:  0x%llx\n", (unsigned long long)regs->r9);
+    klog::panic_printk("R10: 0x%llx\n", (unsigned long long)regs->r10);
+    klog::panic_printk("R11: 0x%llx\n", (unsigned long long)regs->r11);
+    klog::panic_printk("R12: 0x%llx\n", (unsigned long long)regs->r12);
+    klog::panic_printk("R13: 0x%llx\n", (unsigned long long)regs->r13);
+    klog::panic_printk("R14: 0x%llx\n", (unsigned long long)regs->r14);
+    klog::panic_printk("R15: 0x%llx\n", (unsigned long long)regs->r15);
     
-    bsp_kout<< "Control Registers:" << kendl;
-    bsp_kout<< "CR0: 0x" << regs->cr0 << kendl;
-    bsp_kout<< "CR2: 0x" << regs->cr2 << kendl;
-    bsp_kout<< "CR3: 0x" << regs->cr3 << kendl;
-    bsp_kout<< "CR4: 0x" << regs->cr4 << kendl;
-    bsp_kout<< "EFER: 0x" << regs->IA32_EFER << kendl;
+    klog::panic_printk("Control Registers:\n");
+    klog::panic_printk("CR0: 0x%llx\n", (unsigned long long)regs->cr0);
+    klog::panic_printk("CR2: 0x%llx\n", (unsigned long long)regs->cr2);
+    klog::panic_printk("CR3: 0x%llx\n", (unsigned long long)regs->cr3);
+    klog::panic_printk("CR4: 0x%llx\n", (unsigned long long)regs->cr4);
+    klog::panic_printk("EFER: 0x%llx\n", (unsigned long long)regs->IA32_EFER);
     
-    bsp_kout<< "Segment Registers:" << kendl;
-    bsp_kout<< "CS: 0x" << regs->cs << kendl;
-    bsp_kout<< "DS: 0x" << regs->ds << kendl;
-    bsp_kout<< "ES: 0x" << regs->es << kendl;
-    bsp_kout<< "FS: 0x" << regs->fs << kendl;
-    bsp_kout<< "GS: 0x" << regs->gs << kendl;
-    bsp_kout<< "SS: 0x" << regs->ss << kendl;
+    klog::panic_printk("Segment Registers:\n");
+    klog::panic_printk("CS: 0x%llx\n", (unsigned long long)regs->cs);
+    klog::panic_printk("DS: 0x%llx\n", (unsigned long long)regs->ds);
+    klog::panic_printk("ES: 0x%llx\n", (unsigned long long)regs->es);
+    klog::panic_printk("FS: 0x%llx\n", (unsigned long long)regs->fs);
+    klog::panic_printk("GS: 0x%llx\n", (unsigned long long)regs->gs);
+    klog::panic_printk("SS: 0x%llx\n", (unsigned long long)regs->ss);
     
-    bsp_kout<< "Other Registers:" << kendl;
-    bsp_kout<< "RFLAGS: 0x" << regs->rflags << kendl;
-    bsp_kout<< "RIP: 0x" << regs->rip << kendl;
-    bsp_kout<< "FS_BASE: 0x" << regs->fs_base << kendl;
-    bsp_kout<< "GS_BASE: 0x" << regs->gs_base << kendl;
+    klog::panic_printk("Other Registers:\n");
+    klog::panic_printk("RFLAGS: 0x%llx\n", (unsigned long long)regs->rflags);
+    klog::panic_printk("RIP: 0x%llx\n", (unsigned long long)regs->rip);
+    klog::panic_printk("FS_BASE: 0x%llx\n", (unsigned long long)regs->fs_base);
+    klog::panic_printk("GS_BASE: 0x%llx\n", (unsigned long long)regs->gs_base);
     
-    bsp_kout<< "Descriptor Tables:" << kendl;
-    bsp_kout<< "GDTR: Limit=0x" << regs->gdtr.limit << ", Base=0x" << regs->gdtr.base << kendl;
-    bsp_kout<< "IDTR: Limit=0x" << regs->idtr.limit << ", Base=0x" << regs->idtr.base << kendl;
+    klog::panic_printk("Descriptor Tables:\n");
+    klog::panic_printk("GDTR: Limit=0x%llx, Base=0x%llx\n", (unsigned long long)regs->gdtr.limit, (unsigned long long)regs->gdtr.base);
+    klog::panic_printk("IDTR: Limit=0x%llx, Base=0x%llx\n", (unsigned long long)regs->idtr.limit, (unsigned long long)regs->idtr.base);
     
     
-    bsp_kout<< "=====================================================" << kendl;
+    klog::panic_printk("=====================================================\n");
 }
