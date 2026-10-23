@@ -1,5 +1,5 @@
 #include "arch/x86_64/PCIe/prased.h"
-#include "log/kout.h"
+#include "log/printk.h"
 
 // NVMe 设备注册回调（由 NVMe 模块实现）
 // 在 PCIe 枚举过程中对每个 NVMe 设备调用一次
@@ -8,85 +8,34 @@ ecams_container_t*global_container;
 void pcie_bus_scan(ecam_node_t*node,uint8_t bus_num, uint32_t depth);
 void pcie_an_ecam_print(vaddr_t vbase, uint32_t depth){//vbase为直接的底
     if(vbase == 0) return;
-    
-    // 生成缩进字符串
-    for(uint32_t i = 0; i < depth; i++) {
-        bsp_kout << "    ";
-    }
-    
+
     // 读取header type字段 (偏移0x0E)
     uint8_t header_type = *(volatile uint8_t*)(vbase + 0x0E);
     bool is_multifunction = (header_type & PCI_HEADER_TYPE_MULTIFUNC) != 0;
     uint8_t type = header_type & PCI_HEADER_TYPE_MASK;
-    
-    bsp_kout << "[PCIe] ECAM Base: 0x";
-    bsp_kout.shift_hex();
-    bsp_kout << reinterpret_cast<uint64_t>(vbase) << "\n";
-    for(uint32_t i = 0; i < depth; i++) {
-        bsp_kout << "    ";
-    }
-    bsp_kout << "[PCIe] Header Type: 0x" << static_cast<uint32_t>(type);
-    if(is_multifunction) {
-        bsp_kout << " (Multi-function)";
-    }
-    bsp_kout << "\n";
-    
+
+    pr_info("%*s[PCIe] ECAM Base: 0x%llx\n", (int)(depth * 4), "", (unsigned long long)vbase);
+    pr_info("%*s[PCIe] Header Type: 0x%x%s\n", (int)(depth * 4), "", (uint32_t)type,
+            is_multifunction ? " (Multi-function)" : "");
+
     if(type == PCI_HEADER_TYPE_ENDPOINT) {
         // Type 0: 端点设备
         pci_header_endpoint_t* header = reinterpret_cast<pci_header_endpoint_t*>(vbase);
-        
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Device Type: Endpoint (Type 0)\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Vendor ID: 0x";
-        bsp_kout.shift_hex();
-        bsp_kout << header->vendor_id << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Device ID: 0x" << header->device_id << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Command: 0x" << header->command << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Status: 0x" << header->status << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Revision ID: 0x" << static_cast<uint32_t>(header->revision_id) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Class Code: 0x";
-        bsp_kout.shift_hex();
-        bsp_kout << static_cast<uint32_t>(header->base_class) << ":"
-                     << static_cast<uint32_t>(header->sub_class) << ":"
-                     << static_cast<uint32_t>(header->prog_if) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Cache Line Size: " << static_cast<uint32_t>(header->cache_line_size) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Latency Timer: " << static_cast<uint32_t>(header->latency_timer) << "\n";
+
+        pr_info("%*s[PCIe] Device Type: Endpoint (Type 0)\n", (int)(depth * 4), "");
+        pr_info("%*s[PCIe] Vendor ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->vendor_id);
+        pr_info("%*s[PCIe] Device ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->device_id);
+        pr_info("%*s[PCIe] Command: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->command);
+        pr_info("%*s[PCIe] Status: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->status);
+        pr_info("%*s[PCIe] Revision ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->revision_id);
+        pr_info("%*s[PCIe] Class Code: 0x%x:%x:%x\n", (int)(depth * 4), "",
+                (uint32_t)header->base_class, (uint32_t)header->sub_class, (uint32_t)header->prog_if);
+        pr_info("%*s[PCIe] Cache Line Size: %u\n", (int)(depth * 4), "", (uint32_t)header->cache_line_size);
+        pr_info("%*s[PCIe] Latency Timer: %u\n", (int)(depth * 4), "", (uint32_t)header->latency_timer);
         #ifdef USER_MODE
         // 打印BARs
         for(int i = 0; i < 6; i++) {
             if(header->bars[i] != 0) {
-                for(uint32_t j = 0; j < depth; j++) {
-                    bsp_kout << "    ";
-                }
-                bsp_kout << "[PCIe] BAR" << i << ": 0x";
-                bsp_kout.shift_hex();
-                
                 // 检查是否为64位BAR
                 if((header->bars[i] & 0x1) == 0) {  // 内存空间
                     uint8_t bar_type = (header->bars[i] >> 1) & 0x3;
@@ -95,16 +44,20 @@ void pcie_an_ecam_print(vaddr_t vbase, uint32_t depth){//vbase为直接的底
                         if(i + 1 < 6 && header->bars[i + 1] != 0) {
                             uint64_t full_addr = static_cast<uint64_t>(header->bars[i]) | 
                                                (static_cast<uint64_t>(header->bars[i + 1]) << 32);
-                            bsp_kout << full_addr << " (64-bit Memory, Full Address)\n";
+                            pr_info("%*s[PCIe] BAR%d: 0x%llx (64-bit Memory, Full Address)\n",
+                                    (int)(depth * 4), "", i, (unsigned long long)full_addr);
                             i++;  // 跳过下一个BAR,因为它已经被使用了
                         } else {
-                            bsp_kout << header->bars[i] << " (64-bit Memory, Incomplete)\n";
+                            pr_info("%*s[PCIe] BAR%d: 0x%x (64-bit Memory, Incomplete)\n",
+                                    (int)(depth * 4), "", i, (uint32_t)header->bars[i]);
                         }
                     } else {
-                        bsp_kout << header->bars[i] << " (32-bit Memory)\n";
+                        pr_info("%*s[PCIe] BAR%d: 0x%x (32-bit Memory)\n",
+                                (int)(depth * 4), "", i, (uint32_t)header->bars[i]);
                     }
                 } else {
-                    bs p_kout << header->bars[i] << " (I/O Space)\n";
+                    pr_info("%*s[PCIe] BAR%d: 0x%x (I/O Space)\n",
+                            (int)(depth * 4), "", i, (uint32_t)header->bars[i]);
                 }
             }
         }
@@ -117,100 +70,50 @@ void pcie_an_ecam_print(vaddr_t vbase, uint32_t depth){//vbase为直接的底
             bar_t bar={ .value=header->bars[bar_idx] };
             if(bar.io_field.identifier){
                 uint32_t base=bar.value&~0x3;
-                bsp_kout << "[PCIe] BAR" << (uint32_t)bar_idx
-                         << ": 0x" << HEX << base << DEC << " (I/O Space)\n";
+                pr_info("%*s[PCIe] BAR%u: 0x%x (I/O Space)\n",
+                        (int)(depth * 4), "", (uint32_t)bar_idx, base);
                 bar_idx++; continue;
             }
             if(bar.mem_field.mem_type==0b10){
                 bar_t bar_up={ .value=header->bars[bar_idx+1] };
                 phyaddr_t bar_base=(bar.value&~0xf)|(uint64_t(bar_up.value)<<32);
-                bsp_kout << "[PCIe] BAR" << (uint32_t)bar_idx
-                         << ": 0x" << HEX << bar_base << DEC << " (64-bit Mem)\n";
+                pr_info("%*s[PCIe] BAR%u: 0x%llx (64-bit Mem)\n",
+                        (int)(depth * 4), "", (uint32_t)bar_idx, (unsigned long long)bar_base);
                 bar_idx+=2; continue;
             }
             if(bar.mem_field.mem_type==0 && bar.value!=0){
                 uint32_t base=bar.value&~0xF;
-                bsp_kout << "[PCIe] BAR" << (uint32_t)bar_idx
-                         << ": 0x" << HEX << base << DEC << " (32-bit Mem)\n";
+                pr_info("%*s[PCIe] BAR%u: 0x%x (32-bit Mem)\n",
+                        (int)(depth * 4), "", (uint32_t)bar_idx, base);
                 bar_idx++; continue;
             }
             bar_idx++;
         }
         #endif
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Subsystem Vendor ID: 0x" << header->subsystem_vendor_id << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Subsystem ID: 0x" << header->subsystem_id << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Expansion ROM Base: 0x" << header->expansion_rom_base << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Capabilities Pointer: 0x" << static_cast<uint32_t>(header->capabilities_ptr) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Interrupt Line: " << static_cast<uint32_t>(header->interrupt_line) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Interrupt Pin: " << static_cast<uint32_t>(header->interrupt_pin) << "\n";
+        pr_info("%*s[PCIe] Subsystem Vendor ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->subsystem_vendor_id);
+        pr_info("%*s[PCIe] Subsystem ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->subsystem_id);
+        pr_info("%*s[PCIe] Expansion ROM Base: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->expansion_rom_base);
+        pr_info("%*s[PCIe] Capabilities Pointer: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->capabilities_ptr);
+        pr_info("%*s[PCIe] Interrupt Line: %u\n", (int)(depth * 4), "", (uint32_t)header->interrupt_line);
+        pr_info("%*s[PCIe] Interrupt Pin: %u\n", (int)(depth * 4), "", (uint32_t)header->interrupt_pin);
         
     } else if(type == PCI_HEADER_TYPE_PCI_BRIDGE) {
         // Type 1: PCI-PCI桥
         pci_header_pci_bridge_t* header = reinterpret_cast<pci_header_pci_bridge_t*>(vbase);
         
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Device Type: PCI-PCI Bridge (Type 1)\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Vendor ID: 0x";
-        bsp_kout.shift_hex();
-        bsp_kout << header->vendor_id << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Device ID: 0x" << header->device_id << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Command: 0x" << header->command << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Status: 0x" << header->status << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Revision ID: 0x" << static_cast<uint32_t>(header->revision_id) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Class Code: 0x";
-        bsp_kout.shift_hex();
-        bsp_kout << static_cast<uint32_t>(header->base_class) << ":"
-                     << static_cast<uint32_t>(header->sub_class) << ":"
-                     << static_cast<uint32_t>(header->prog_if) << "\n";
+        pr_info("%*s[PCIe] Device Type: PCI-PCI Bridge (Type 1)\n", (int)(depth * 4), "");
+        pr_info("%*s[PCIe] Vendor ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->vendor_id);
+        pr_info("%*s[PCIe] Device ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->device_id);
+        pr_info("%*s[PCIe] Command: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->command);
+        pr_info("%*s[PCIe] Status: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->status);
+        pr_info("%*s[PCIe] Revision ID: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->revision_id);
+        pr_info("%*s[PCIe] Class Code: 0x%x:%x:%x\n", (int)(depth * 4), "",
+                (uint32_t)header->base_class, (uint32_t)header->sub_class, (uint32_t)header->prog_if);
         
         #ifdef USER_MODE
         // 打印BARs (PCI桥只有2个BAR)
         for(int i = 0; i < 2; i++) {
             if(header->bars[i] != 0) {
-                for(uint32_t j = 0; j < depth; j++) {
-                    bsp_kout << "    ";
-                }
-                bsp_kout << "[PCIe] BAR" << i << ": 0x";
-                bsp_kout.shift_hex();
-                
                 // 检查是否为64位BAR
                 if((header->bars[i] & 0x1) == 0) {  // 内存空间
                     uint8_t bar_type = (header->bars[i] >> 1) & 0x3;
@@ -219,16 +122,20 @@ void pcie_an_ecam_print(vaddr_t vbase, uint32_t depth){//vbase为直接的底
                         if(i + 1 < 2 && header->bars[i + 1] != 0) {
                             uint64_t full_addr = static_cast<uint64_t>(header->bars[i]) | 
                                                (static_cast<uint64_t>(header->bars[i + 1]) << 32);
-                            bsp_kout << full_addr << " (64-bit Memory, Full Address)\n";
+                            pr_info("%*s[PCIe] BAR%d: 0x%llx (64-bit Memory, Full Address)\n",
+                                    (int)(depth * 4), "", i, (unsigned long long)full_addr);
                             i++;  // 跳过下一个BAR,因为它已经被使用了
                         } else {
-                            bsp_kout << header->bars[i] << " (64-bit Memory, Incomplete)\n";
+                            pr_info("%*s[PCIe] BAR%d: 0x%x (64-bit Memory, Incomplete)\n",
+                                    (int)(depth * 4), "", i, (uint32_t)header->bars[i]);
                         }
                     } else {
-                        bsp_kout << header->bars[i] << " (32-bit Memory)\n";
+                        pr_info("%*s[PCIe] BAR%d: 0x%x (32-bit Memory)\n",
+                                (int)(depth * 4), "", i, (uint32_t)header->bars[i]);
                     }
                 } else {
-                    bsp_kout << header->bars[i] << " (I/O Space)\n";
+                    pr_info("%*s[PCIe] BAR%d: 0x%x (I/O Space)\n",
+                            (int)(depth * 4), "", i, (uint32_t)header->bars[i]);
                 }
             }
         }
@@ -240,85 +147,44 @@ void pcie_an_ecam_print(vaddr_t vbase, uint32_t depth){//vbase为直接的底
         while(bar_idx<2){
             bar_t bar={ .value=header->bars[bar_idx] };
             if(bar.io_field.identifier){
-                bsp_kout << "[PCIe] BAR" << (uint32_t)bar_idx
-                         << ": 0x" << HEX << (bar.value&~3) << DEC << " (I/O Space)\n";
+                pr_info("%*s[PCIe] BAR%u: 0x%x (I/O Space)\n",
+                        (int)(depth * 4), "", (uint32_t)bar_idx, (uint32_t)(bar.value&~3));
                 bar_idx++; continue;
             }
             if(bar.mem_field.mem_type==0b10){
                 bar_t bar_up={ .value=header->bars[bar_idx+1] };
                 phyaddr_t bar_base=(bar.value&~0xf)|(uint64_t(bar_up.value)<<32);
-                bsp_kout << "[PCIe] BAR" << (uint32_t)bar_idx
-                         << ": 0x" << HEX << bar_base << DEC << " (64-bit Mem)\n";
+                pr_info("%*s[PCIe] BAR%u: 0x%llx (64-bit Mem)\n",
+                        (int)(depth * 4), "", (uint32_t)bar_idx, (unsigned long long)bar_base);
                 bar_idx+=2; continue;
             }
             if(bar.mem_field.mem_type==0 && bar.value!=0){
-                bsp_kout << "[PCIe] BAR" << (uint32_t)bar_idx
-                         << ": 0x" << HEX << (bar.value&~0xF) << DEC << " (32-bit Mem)\n";
+                pr_info("%*s[PCIe] BAR%u: 0x%x (32-bit Mem)\n",
+                        (int)(depth * 4), "", (uint32_t)bar_idx, (uint32_t)(bar.value&~0xF));
                 bar_idx++; continue;
             }
             bar_idx++;
         }
         #endif
         
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Primary Bus: " << static_cast<uint32_t>(header->primary_bus) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Secondary Bus: " << static_cast<uint32_t>(header->secondary_bus) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Subordinate Bus: " << static_cast<uint32_t>(header->subordinate_bus) << "\n";
+        pr_info("%*s[PCIe] Primary Bus: %u\n", (int)(depth * 4), "", (uint32_t)header->primary_bus);
+        pr_info("%*s[PCIe] Secondary Bus: %u\n", (int)(depth * 4), "", (uint32_t)header->secondary_bus);
+        pr_info("%*s[PCIe] Subordinate Bus: %u\n", (int)(depth * 4), "", (uint32_t)header->subordinate_bus);
         
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] I/O Base: 0x" << static_cast<uint32_t>(header->io_base) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] I/O Limit: 0x" << static_cast<uint32_t>(header->io_limit) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Memory Base: 0x" << header->memory_base<<16 << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Memory Limit: 0x" << header->memory_limit << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Prefetchable Memory Base: 0x" << header->prefetchable_memory_base << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Prefetchable Memory Limit: 0x" << header->prefetchable_memory_limit << "\n";
+        pr_info("%*s[PCIe] I/O Base: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->io_base);
+        pr_info("%*s[PCIe] I/O Limit: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->io_limit);
+        pr_info("%*s[PCIe] Memory Base: 0x%x%x\n", (int)(depth * 4), "", (uint32_t)header->memory_base, (uint32_t)16);
+        pr_info("%*s[PCIe] Memory Limit: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->memory_limit);
+        pr_info("%*s[PCIe] Prefetchable Memory Base: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->prefetchable_memory_base);
+        pr_info("%*s[PCIe] Prefetchable Memory Limit: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->prefetchable_memory_limit);
         
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Interrupt Line: " << static_cast<uint32_t>(header->interrupt_line) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Interrupt Pin: " << static_cast<uint32_t>(header->interrupt_pin) << "\n";
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Bridge Control: 0x" << header->bridge_control << "\n";
+        pr_info("%*s[PCIe] Interrupt Line: %u\n", (int)(depth * 4), "", (uint32_t)header->interrupt_line);
+        pr_info("%*s[PCIe] Interrupt Pin: %u\n", (int)(depth * 4), "", (uint32_t)header->interrupt_pin);
+        pr_info("%*s[PCIe] Bridge Control: 0x%x\n", (int)(depth * 4), "", (uint32_t)header->bridge_control);
         
     } else {
-        for(uint32_t i = 0; i < depth; i++) {
-            bsp_kout << "    ";
-        }
-        bsp_kout << "[PCIe] Unknown Header Type: 0x" << static_cast<uint32_t>(type) << "\n";
+        pr_info("%*s[PCIe] Unknown Header Type: 0x%x\n", (int)(depth * 4), "", (uint32_t)type);
     }
-    
-    bsp_kout.shift_dec(); // 恢复十进制输出
 }
 
 void pcie_text_praser(ecam_node_t*node)
@@ -348,12 +214,8 @@ void pcie_bus_scan(ecam_node_t* node, uint8_t bus_num, uint32_t depth)
             }
             
             // 打印BDF信息(带缩进)
-            for(uint32_t i = 0; i < depth; i++) {
-                bsp_kout << "    ";
-            }
-            bsp_kout << "[PCIe] BUS: " << static_cast<uint32_t>(bus_num) 
-                     << " DEVICE: " << static_cast<uint32_t>(device) 
-                     << " FUNC: " << static_cast<uint32_t>(func) << "\n";
+            pr_info("%*s[PCIe] BUS: %u DEVICE: %u FUNC: %u\n",
+                    (int)(depth * 4), "", (uint32_t)bus_num, (uint32_t)device, (uint32_t)func);
             pcie_an_ecam_print(header, depth + 1);
 
             // 检测 NVMe 设备 (Mass Storage: 01h, NVM Subsystem: 08h)
@@ -375,44 +237,33 @@ void pcie_bus_scan(ecam_node_t* node, uint8_t bus_num, uint32_t depth)
                 
                 // 安全检查
                 if(start_bus == 0 || end_bus == 0) {
-                    for(uint32_t i = 0; i < depth + 1; i++) {
-                        bsp_kout << "    ";
-                    }
-                    bsp_kout << "[WARN] Invalid bus range: start=" << start_bus << " end=" << end_bus << "\n";
+                    pr_warn("%*s[WARN] Invalid bus range: start=%u end=%u\n",
+                            (int)((depth + 1) * 4), "", (uint32_t)start_bus, (uint32_t)end_bus);
                     continue;
                 }
                 
                 if(start_bus > end_bus) {
-                    for(uint32_t i = 0; i < depth + 1; i++) {
-                        bsp_kout << "    ";
-                    }
-                    bsp_kout << "[WARN] start_bus > end_bus: " << start_bus << " > " << end_bus << "\n";
+                    pr_warn("%*s[WARN] start_bus > end_bus: %u > %u\n",
+                            (int)((depth + 1) * 4), "", (uint32_t)start_bus, (uint32_t)end_bus);
                     continue;
                 }
                 
                 // 防止无限递归：检查是否超出 node 范围
                 if(start_bus < node->start_bus_num || end_bus >= node->start_bus_num + node->bus_count) {
-                    for(uint32_t i = 0; i < depth + 1; i++) {
-                        bsp_kout << "    ";
-                    }
-                    bsp_kout << "[WARN] Bus range out of ECAM range\n";
+                    pr_warn("%*s[WARN] Bus range out of ECAM range\n", (int)((depth + 1) * 4), "");
                     continue;
                 }
                 
                 // 防止重复扫描：可以添加一个已扫描总线号的集合
                 // 这里简单检查如果 start_bus == bus_num 则跳过
                 if(start_bus <= bus_num && end_bus >= bus_num) {
-                    for(uint32_t i = 0; i < depth + 1; i++) {
-                        bsp_kout << "    ";
-                    }
-                    bsp_kout << "[WARN] Bridge loops back to current bus: " << bus_num << "\n";
+                    pr_warn("%*s[WARN] Bridge loops back to current bus: %u\n",
+                            (int)((depth + 1) * 4), "", (uint32_t)bus_num);
                     continue;
                 }
                 
-                for(uint32_t i = 0; i < depth + 1; i++) {
-                    bsp_kout << "    ";
-                }
-                bsp_kout << "[PCIe] Bridge found, scanning buses " << start_bus << " -> " << end_bus << "\n";
+                pr_info("%*s[PCIe] Bridge found, scanning buses %u -> %u\n",
+                        (int)((depth + 1) * 4), "", (uint32_t)start_bus, (uint32_t)end_bus);
                 
                 for(uint8_t bus = start_bus; bus <= end_bus; bus++) {
                     pcie_bus_scan(node, bus, depth + 1);
@@ -429,29 +280,26 @@ void pcie_bus_scan(ecam_node_t* node, uint8_t bus_num, uint32_t depth)
 void pcie_text_praser()
 {
     if(global_container == nullptr) {
-        bsp_kout << "[PCIe] global_container is null\n";
+        pr_err("[PCIe] global_container is null\n");
         return;
     }
     
-    bsp_kout<<HEX << "[PCIe] Starting PCIe enumeration...\n";
+    pr_info("[PCIe] Starting PCIe enumeration...\n");
     
     // 遍历所有ECAM节点
     for(auto it = global_container->begin(); it != global_container->end(); ++it) {
         ecam_node_t& node = *it;
         
-        bsp_kout << "[PCIe] Processing ECAM segment group: " 
-                 << node.seg_group_number 
-                 << ", Bus range: " 
-                 << static_cast<uint32_t>(node.start_bus_num) 
-                 << " - " 
-                 << static_cast<uint32_t>(node.start_bus_num + node.bus_count - 1)
-                 << "\n";
+        pr_info("[PCIe] Processing ECAM segment group: %u, Bus range: %u - %u\n",
+                (uint32_t)node.seg_group_number,
+                (uint32_t)node.start_bus_num,
+                (uint32_t)(node.start_bus_num + node.bus_count - 1));
         
         // 调用有参版本的pcie_text_praser处理每个节点
         pcie_text_praser(&node);
     }
     
-    bsp_kout << "[PCIe] PCIe enumeration completed\n";
+    pr_info("[PCIe] PCIe enumeration completed\n");
     
     // 通知 NVMe 模块扫描完成，可以分配 node_array
     extern void pcie_nvme_scan_complete();
