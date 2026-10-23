@@ -4,7 +4,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
-#include <log/kout.h>
+#include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
 
 // ============================================================

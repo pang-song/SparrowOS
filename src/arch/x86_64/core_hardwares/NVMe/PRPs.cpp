@@ -5,7 +5,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/main_phyaddr_access_window.h>
-#include <log/kout.h>
+#include "log/printk.h"
 
 // ============================================================
 // Zero an MPS-sized PRP List page via PhyAddrAccessor.

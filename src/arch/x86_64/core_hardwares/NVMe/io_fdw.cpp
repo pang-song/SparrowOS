@@ -6,7 +6,7 @@
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
-#include <log/kout.h>
+#include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
 
 // ============================================================
