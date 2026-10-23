@@ -1,5 +1,11 @@
 #pragma once
 #include "stdint.h"
+// ────────────────────────────────────────────────────────────────
+// 内存物理页分配「对外接口」头（原 all_pages_arr 类已移除）：
+//   · 保留 MEMMODULE_LOCATIONS 错误码命名空间与 phyaddr_t。
+//   · 保留 extern "C" 的页/栈分配包装（__wrapped_pgs_* / stack_alloc）。
+// 说明：此处不再声明任何账本类；页账本统一由 page_frame_state_mgr 承担。
+// ────────────────────────────────────────────────────────────────
 #include "memory/memory_base.h"
 #include <util/lock.h>
 #include <lib/Ktemplats.h>
@@ -66,46 +72,6 @@ namespace MEMMODULE_LOCATIONS{
     };
 
 };
-/**
- * phymemspace_mgr权责约定：
- * 向外暴露的数据结构中pages_array_2mb保证在初始化逻辑中后可以不越界的情况下自由读写不产生页错误
- * 
- */
-class all_pages_arr{
-    
-    static uint64_t mem_map_entry_count;
-    static page*mem_map;
-    struct phyinterval_t{
-        uint64_t base;
-        uint64_t numof4kbpgs;
-        uint64_t baseidx_in_memmap;
-    };
-    static phyinterval_t*mem_map_intervals;
-    static uint64_t mem_map_intervals_count;
-    public:
-
-    struct free_segs_t{
-        uint64_t count;
-        struct entry_t{ 
-            phyaddr_t base;
-            uint64_t size;
-        };
-        entry_t*entries;
-    };
-    
-    static free_segs_t*free_segs_get();
-    static void subtb_alloc_shift_pages_way();    
-    static KURD_t Init(vm_interval* pages_arr_interval);
-    page* operator[](phyaddr_t phyaddr);
-    /**
-     * 设置内部的类的页面类型为TYPE，refcoutn为1,没有其它任何隐式行为
-     */
-    static KURD_t simp_pages_set(phyaddr_t phybase,uint64_t _4kbpgscount,page_state_t TYPE); 
-    #ifdef USER_MODE
-    all_pages_arr();
-    #endif
-};
-extern all_pages_arr dram_map;
 extern "C"{
     void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t TYPE, uint8_t alignment_log2);
     KURD_t __wrapped_pgs_vfree(void*vbase,uint64_t _4kbpgscount);

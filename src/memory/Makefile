@@ -202,30 +202,6 @@ PhyAddrAccessor.cpp.s:
 	cd /home/PS/PS_git/OS_pj_uefi/kernel && $(MAKE) $(MAKESILENT) -f src/memory/CMakeFiles/Mem_module.dir/build.make src/memory/CMakeFiles/Mem_module.dir/PhyAddrAccessor.cpp.s
 .PHONY : PhyAddrAccessor.cpp.s
 
-all_pages_arr.o: all_pages_arr.cpp.o
-.PHONY : all_pages_arr.o
-
-# target to build an object file
-all_pages_arr.cpp.o:
-	cd /home/PS/PS_git/OS_pj_uefi/kernel && $(MAKE) $(MAKESILENT) -f src/memory/CMakeFiles/Mem_module.dir/build.make src/memory/CMakeFiles/Mem_module.dir/all_pages_arr.cpp.o
-.PHONY : all_pages_arr.cpp.o
-
-all_pages_arr.i: all_pages_arr.cpp.i
-.PHONY : all_pages_arr.i
-
-# target to preprocess a source file
-all_pages_arr.cpp.i:
-	cd /home/PS/PS_git/OS_pj_uefi/kernel && $(MAKE) $(MAKESILENT) -f src/memory/CMakeFiles/Mem_module.dir/build.make src/memory/CMakeFiles/Mem_module.dir/all_pages_arr.cpp.i
-.PHONY : all_pages_arr.cpp.i
-
-all_pages_arr.s: all_pages_arr.cpp.s
-.PHONY : all_pages_arr.s
-
-# target to generate assembly for a file
-all_pages_arr.cpp.s:
-	cd /home/PS/PS_git/OS_pj_uefi/kernel && $(MAKE) $(MAKESILENT) -f src/memory/CMakeFiles/Mem_module.dir/build.make src/memory/CMakeFiles/Mem_module.dir/all_pages_arr.cpp.s
-.PHONY : all_pages_arr.cpp.s
-
 arch/x86_64/AddresSpace.o: arch/x86_64/AddresSpace.cpp.o
 .PHONY : arch/x86_64/AddresSpace.o
 
@@ -436,9 +412,6 @@ help:
 	@echo "... PhyAddrAccessor.o"
 	@echo "... PhyAddrAccessor.i"
 	@echo "... PhyAddrAccessor.s"
-	@echo "... all_pages_arr.o"
-	@echo "... all_pages_arr.i"
-	@echo "... all_pages_arr.s"
 	@echo "... arch/x86_64/AddresSpace.o"
 	@echo "... arch/x86_64/AddresSpace.i"
 	@echo "... arch/x86_64/AddresSpace.s"

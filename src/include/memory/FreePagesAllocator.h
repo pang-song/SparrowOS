@@ -177,7 +177,6 @@ public:
     public:
         bool is_bcb_avaliable();
         uint8_t get_max_order();
-        friend all_pages_arr;
         void print_basic_info();
         void print_bitmap_info();
         void print_all_statistics();
