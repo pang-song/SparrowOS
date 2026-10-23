@@ -1,5 +1,4 @@
 #include "init/core_hardwares/PortDriver.h"
-#include "init/util/kout.h"
 #include <sys/io.h>
 #define COM1_PORT 0x3F8
 static int uart_is_stuck = 0;  // 串口不通就不重试了
@@ -34,13 +33,6 @@ void serial_init_stage1() {
     
     // 启用FIFO，清除接收/发送FIFO缓冲区
     outb(0xC7, COM1_PORT + 2);
-    kio::kout_backend backend={
-        .name="COM1",
-        .is_masked=0,
-        .reserved=0,
-        .write=&uart_write
-    };
-    bsp_kout.register_backend(backend);
     // 启用中断(可选)
    //outb(0x0F, COM1_PORT + 1);
 }

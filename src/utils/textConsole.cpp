@@ -2,37 +2,10 @@
 #include "util/OS_utils.h"
 #include "memory/FreePagesAllocator.h"
 #include "unifont_embed.h"            // unifont_plane0（内联字体；ter16x32 已弃，2026-09-24）
-#include "log/kout.h"
+#include "log/printk.h"
 #include "Scheduler/kthread_abi.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "panic.h"
-namespace {
-static void textconsole_backend_write(const char* buf, uint64_t len)
-{
-    if (!buf || len == 0) return;
-    for (uint64_t i = 0; i < len; ++i) {
-        textconsole_GoP::PutChar(buf[i]);
-    }
-}
-
-static void textconsole_backend_running_write(const char* buf, uint64_t len)
-{
-    if (!buf || len == 0) return;
-    textconsole_GoP::RuntimeSubmitString(buf, len, false);
-}
-
-static void textconsole_backend_running_putchar(char c)
-{
-    textconsole_GoP::RuntimeSubmitChar(c, false);
-}
-
-static void textconsole_backend_running_num(uint64_t raw, num_format_t format, numer_system_select radix)
-{
-    textconsole_GoP::RuntimeSubmitNum(raw, format, radix, false);
-}
-    
-} // namespace
-
 TextViewport textconsole_GoP::view = {};
 TextCursor textconsole_GoP::cursor = {};
 const unsigned char* textconsole_GoP::font_bitmap = nullptr;
@@ -107,21 +80,6 @@ KURD_t textconsole_GoP::Init(
     }
     if (cell_size.x != 8 || cell_size.y != 16) {   // unifont 半角格（只画 0~0x7F → 恒半角 8×16）
         fail.reason = infrastructure_location_code::textconsole_GoP_events::init_results::fail_reasons::bad_cell_size;
-        return fail;
-    }
-
-    kio::kout_backend backend = {
-        .name = "textconsole_gop",
-        .is_masked = 0,
-        .reserved = 0,
-        .running_stage_write = &textconsole_backend_running_write,
-        .running_stage_putchar = &textconsole_backend_running_putchar,
-        .running_stage_num = &textconsole_backend_running_num,
-        .panic_write = &textconsole_backend_write,
-        .early_write = &textconsole_backend_write,
-    };
-    if (bsp_kout.register_backend(backend) == ~0ULL) {
-        fail.reason = infrastructure_location_code::textconsole_GoP_events::init_results::fail_reasons::backend_register_fail;
         return fail;
     }
 

@@ -227,7 +227,6 @@ add_executable(init.elf
     src/init/util/textConsole.cpp
     src/init/pages_alloc.cpp
     src/init/initramfs_lookup.cpp
-    src/init/util/kout.cpp
     src/init/util/printk.cpp
     src/init/util/ring_log.cpp
     src/init/util/hpet_early.cpp

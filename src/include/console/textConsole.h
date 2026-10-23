@@ -1,7 +1,7 @@
 #pragma once
 #include "stdint.h"
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "util/lock.h"
 class task;
 struct TextViewport {

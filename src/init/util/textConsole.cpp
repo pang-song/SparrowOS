@@ -1,7 +1,6 @@
 #include "init/util/textConsole.h"
 #include "util/OS_utils.h"
 #include "16x32AsciiCharacterBitmapSet.h"
-#include "init/util/kout.h"
 
 TextViewport init_textconsole::view = {};
 TextCursor init_textconsole::cursor = {};
@@ -11,11 +10,6 @@ uint32_t init_textconsole::background_color = 0;
 bool init_textconsole::ready = false;
 uint16_t init_textconsole::glyph_index[256] = {};
 uint64_t init_textconsole::fb_backend_index = ~0ULL;
-
-// kout backend wrapper: PutString → fb
-static void textconsole_write(const char* buf, uint64_t len) {
-    init_textconsole::PutString(buf, len);
-}
 
 void init_textconsole::render_glyph(int m, int n, unsigned char ch)
 {
