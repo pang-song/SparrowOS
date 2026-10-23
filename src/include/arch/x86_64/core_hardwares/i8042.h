@@ -174,6 +174,3 @@ extern "C" uint32_t text_input_batch_read(
     text_input_event* out_events,
     uint32_t max_count);
 
-#ifdef __cplusplus
-extern void register_i8042_kshell_commands();
-#endif

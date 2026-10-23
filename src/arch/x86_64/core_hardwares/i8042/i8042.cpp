@@ -7,7 +7,7 @@
 #include <memory/FreePagesAllocator.h>          // FPA：事件环分配
 #include <memory/main_phyaddr_access_window.h>  // PHYACC_VA：内核可写视图
 #include <ktime.h>
-#include <log/kout.h>
+#include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
 #include <panic.h>
 #include <global_controls.h>

@@ -2,7 +2,7 @@
 #include <memory/AddresSpace.h>
 #include <panic.h>
 #include <debug/kptrace.h>
-#include <log/kout.h>
+#include "log/printk.h"
 #include <string.h>
 
 // ============================================================
