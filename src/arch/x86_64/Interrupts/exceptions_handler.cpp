@@ -2,7 +2,7 @@
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "util/OS_utils.h"
 #include "panic.h"
 #include "arch/x86_64/abi/pt_regs.h"
@@ -89,7 +89,7 @@ static void invalid_tss_handler(x64_standard_context_v2* frame,uint64_t errcode)
         // 内核态 panic；或 CS 低位非 0/3（帧被踩）。先落证再 panic。
         wraith::log_exc_frame(lo == 0x0 ? "TS-kern" : "TS-CS-CLOBBERED",
                               frame, errcode, 0);
-        bsp_kout<<"[PANIC] Invalid TSS (#TS), errcode: "<<errcode<<kendl;
+        pr_fatal("[PANIC] Invalid TSS (#TS), errcode: %llu\n", (unsigned long long)errcode);
         panic_info_inshort inshort={
             .is_bug=1,
             .is_policy=0,
@@ -129,7 +129,7 @@ void debug_cpp_enter(x64_standard_context_v2 *frame)
 
 void nmi_cpp_enter(x64_standard_context_v2 *frame)
 {
-    bsp_kout<<"NMI listening"<<kendl;
+    pr_info("NMI listening\n");
 }
 
 void breakpoint_cpp_enter(x64_standard_context_v2 *frame)
@@ -270,7 +270,7 @@ void asm_panic_cpp_enter(x64_standard_context_v2 *frame)
 
 void suprious_interrupt_cpp_enter(x64_standard_context_v2 *frame)
 {
-    bsp_kout<<"[suprious_interrupt_cpp_enter] fake interrupt detected on processor "<<fast_get_processor_id()<<kendl;
+    pr_warn("[suprious_interrupt_cpp_enter] fake interrupt detected on processor %u\n", (uint32_t)fast_get_processor_id());
 }
 
 extern void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec);

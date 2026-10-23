@@ -3,7 +3,7 @@
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "debug/kptrace.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "Scheduler/kthread_abi.h"
 #include "memory/all_pages_arr.h"
 #include "arch/x86_64/cpuid_intel.h"
@@ -239,7 +239,7 @@ void vec_demux::real_init()
     soft_interrupt_functions[x86_softinterrupt_abi::KTHREAD_CALL] = &kthread_call_cpp_enter;
     soft_interrupt_functions[x86_softinterrupt_abi::USER_ABI_ENTER] = &user_abi_cpp_enter;
 
-    bsp_kout << now << "[vec_demux] real_init: vectors 32~255 ready" << kendl;
+    pr_info("[vec_demux] real_init: vectors 32~255 ready\n");
 }
 
 /* ===================================================================
@@ -514,7 +514,7 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
     /* ── 2. 系统 IPI 表 (全局, LAPIC ICR) ── */
     switch(vec){
         case SUPRIOUS_INTERRUPT:{
-            bsp_kout << now << "[vec_demux] SUPRIOUS on CPU " << pid << kendl;
+            pr_warn("[vec_demux] SUPRIOUS on CPU %u\n", (uint32_t)pid);
             return;
         }
         case ipi_vecs::IPI_HALT:{
@@ -529,9 +529,8 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
                 /* 空槽防御：发送端 100ms 超时会先 cmpxchg16b 释放槽（清零），而 IPI
                    可能仍在途 → 这里读到 func=NULL。若直接 fnbox->func(...) 就是
                    call 0 → RIP=0 取指 #PF 风暴，现场尽失。改为显式记录 + EOI 返回。 */
-                bsp_kout << now << "[vec_demux] IPI_RETURNABLE with NULL func! cpu=" << pid
-                         << " slot=0x" << HEX << (uint64_t)*local_ipi_complex << DEC
-                         << " (sender likely released the slot / timeout)" << kendl;
+                pr_warn("[vec_demux] IPI_RETURNABLE with NULL func! cpu=%u slot=0x%llx (sender likely released the slot / timeout)\n",
+                        (uint32_t)pid, (unsigned long long)(uint64_t)*local_ipi_complex);
                 x2apic::x2apic_driver::write_eoi();
                 return;
             }
@@ -546,14 +545,13 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
             if (!fnbox.func) {
                 /* 同 RETURNABLE：空槽直接 fnbox.func(...) = call 0 → RIP=0 取指 #PF 风暴。
                    显式记录现场后 EOI 返回。 */
-                bsp_kout << now << "[vec_demux] IPI_RUNAWAY with NULL func! cpu=" << pid
-                         << " slot=0x" << HEX << (uint64_t)*local_ipi_complex << DEC
-                         << " (sender likely released the slot / timeout)" << kendl;
+                pr_warn("[vec_demux] IPI_RUNAWAY with NULL func! cpu=%u slot=0x%llx (sender likely released the slot / timeout)\n",
+                        (uint32_t)pid, (unsigned long long)(uint64_t)*local_ipi_complex);
                 x2apic::x2apic_driver::write_eoi();
                 return;
             }
             __uint128_t get_func_mail = 1;
-            // bsp_kout<<"interrupt_sended"<<kendl; — 真机串口慢，去掉节省 ~1.5ms
+            // 旧 kout<<"interrupt_sended"<<kendl; — 真机串口慢，去掉节省 ~1.5ms
             cmpxchg16b(local_ipi_complex,&fnbox_copy,&get_func_mail);
             x2apic::x2apic_driver::write_eoi();
             fnbox.func(fnbox.arg);
@@ -592,8 +590,8 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
     
 
     /* ── 4. 未匹配 → 虚假中断 ── */
-    bsp_kout << now << "[vec_demux] WARNING: no handler for vec "
-             << (uint32_t)vec << " on processor " << pid << kendl;
+    pr_warn("[vec_demux] WARNING: no handler for vec %u on processor %u\n",
+            (uint32_t)vec, (uint32_t)pid);
 }
 
 /* ===================================================================
@@ -610,7 +608,7 @@ void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
     uint32_t pid = fast_get_processor_id();
     switch (vec) {
         case SUPRIOUS_INTERRUPT:{
-            bsp_kout << now << "[vec_demux] SUPRIOUS on CPU " << pid << kendl;
+            pr_warn("[vec_demux] SUPRIOUS on CPU %u\n", (uint32_t)pid);
             return;
         }
     case ipi_vecs::IPI_HALT: {
@@ -651,8 +649,7 @@ void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
                 resched(frame);
             return;
         }
-        bsp_kout << now << "[vec_demux:FRED/HW] no handler for vec "
-                 << (uint32_t)vec << kendl;
+        pr_warn("[vec_demux:FRED/HW] no handler for vec %u\n", (uint32_t)vec);
         return;
     }
     }
@@ -669,8 +666,7 @@ void fred_vec_demux_soft_dispatch(x64_standard_context_v2* frame, uint8_t vec)
         asm volatile("ud2");
     }
 
-    bsp_kout << now << "[vec_demux:FRED/SOFT] no soft handler for vec "
-             << (uint32_t)vec << kendl;
+    pr_warn("[vec_demux:FRED/SOFT] no soft handler for vec %u\n", (uint32_t)vec);
 }
 
 // ── 辅助：id → gs_complex_t* 解析 ─────────────────────────────────
@@ -842,8 +838,7 @@ uint64_t fly_ipi_send(ipi_package_t *package)
 {
     gs_complex_t* complex = resolve_target(package->id, package->is_apicid);
     if (!complex) {
-        bsp_kout << now << "[DBG] fly_ipi_send: resolve_target(" << (uint32_t)package->id
-                 << ") = nullptr" << kendl;
+        pr_err("[DBG] fly_ipi_send: resolve_target(%u) = nullptr\n", (uint32_t)package->id);
         return 4;
     }
     ipi_rpc_context_assert("fly_ipi_send: RPC called with IF=0 (must be thread ctx, no IF=0 critical section)");
@@ -861,9 +856,8 @@ uint64_t fly_ipi_send(ipi_package_t *package)
         ? package->id
         : target_x2apicid(complex);
 
-    bsp_kout << now << "[DBG] fly_ipi_send: dest_apicid=0x" << HEX
-             << (uint32_t)dest_apicid
-             << " (from slot[1]>>32)" << DEC << kendl;
+    pr_info("[DBG] fly_ipi_send: dest_apicid=0x%llx (from slot[1]>>32)\n",
+            (unsigned long long)(uint32_t)dest_apicid);
 
     x2apic::x2apic_icr_t icr = make_ipi_icr(ipi_vecs::IPI_RUNAWAY, dest_apicid);
     x2apic::x2apic_driver::raw_send_ipi(icr);
@@ -872,8 +866,8 @@ uint64_t fly_ipi_send(ipi_package_t *package)
     uint64_t deadline = ktime::get_microsecond_stamp() + 100000;  // 100ms (真机 10ms 太紧)
     __uint128_t release_zero=0;
     if (!ipi_wait_lo(&complex->local_ipi_complex, deadline)) {
-        bsp_kout << now << "[DBG] fly_ipi_send: TIMEOUT, slot lo=0x" << HEX
-                 << (uint64_t)complex->local_ipi_complex << DEC << kendl;
+        pr_err("[DBG] fly_ipi_send: TIMEOUT, slot lo=0x%llx\n",
+               (unsigned long long)(uint64_t)complex->local_ipi_complex);
         cmpxchg16b(&complex->local_ipi_complex, &desired, &release_zero);
         return 3;                         // 超时
     }
