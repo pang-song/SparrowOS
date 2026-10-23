@@ -6,7 +6,7 @@
 // ════════════════════════════════════════════════════════════════
 
 #include "memory/FreePagesAllocator.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include <vector>
 #include <random>
 #include <cstdlib>
