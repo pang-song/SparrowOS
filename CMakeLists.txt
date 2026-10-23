@@ -146,7 +146,6 @@ set(SRC_COMMON
     src/os_error_definitions.cpp
     src/utils/bitmap.cpp
     src/utils/lock.cpp
-    src/utils/RB_btree.cpp
     src/utils/kout.cpp
     src/arch/x86_64/panic.cpp
     src/utils/kptrace.cpp
