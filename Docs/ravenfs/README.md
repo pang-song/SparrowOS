@@ -27,6 +27,8 @@
 - **内核侧 RavenFS 移植 = 空**（`ravenfs/sparrowos/` 仍是占位,其 CMakeLists 里的 PIE/`.kmod_meta` 方案已随 kmods 决策作废）。
 - **移植的性质 = 环境移植,不是算法移植**：算法已在用户态原型实现并测试（`pwrite/pread/punch_hole/truncate` 四接口,commit `96e0c44`）；内核侧要补的是**垫片层**（分配器 / 容器 / I/O 后端 / 去 libc·mmap）。
 - 排期见本目录 `spdb_roadmap.md`。
+- **移植决策台账**见本目录 `porting_decisions.md`（2026-09-25 立）：把「原型 → 可堪一用 fs 命令」之间的
+  设计迷雾落成逐条决策（已定 / 待定 / 阻塞），一点一点定。
 
 ## ⚠️ 不要再做的事
 - 不要把 kernel 侧当 RavenFS **结构/布局真值**——真值在 `ravenfs/`。
