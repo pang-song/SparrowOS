@@ -1,6 +1,6 @@
 #include "firmware/UefiRunTimeServices.h"
 #include "util/OS_utils.h"
-#include "log/kout.h"
+#include "log/printk.h"
 #include "memory/memory_base.h"
 #include "memory/AddresSpace.h"
 #include "abi/os_error_definitions.h"
@@ -104,17 +104,16 @@ void EFI_RT_SVS::rt_shutdown()
 
 void EFI_RT_SVS::dump_func_ptrs()
 {
-    using namespace kio;
-    bsp_kout << "=== UEFI RT Function Pointer Table ===" << kendl;
-    bsp_kout << "  get_time:             0x" << HEX << (uint64_t)(void*)get_time              << DEC << kendl;
-    bsp_kout << "  set_time:             0x" << HEX << (uint64_t)(void*)set_time              << DEC << kendl;
-    bsp_kout << "  get_wakeup_time:      0x" << HEX << (uint64_t)(void*)get_wakeup_time       << DEC << kendl;
-    bsp_kout << "  set_wakeup_time:      0x" << HEX << (uint64_t)(void*)set_wakeup_time       << DEC << kendl;
-    bsp_kout << "  reset_system:         0x" << HEX << (uint64_t)(void*)reset_system          << DEC << kendl;
-    bsp_kout << "  set_virtual_addr_map: 0x" << HEX << (uint64_t)(void*)set_virtual_address_map << DEC << kendl;
-    bsp_kout << "  convert_pointer:      0x" << HEX << (uint64_t)(void*)convert_pointer       << DEC << kendl;
-    bsp_kout << "  gST:                  0x" << HEX << (uint64_t)(void*)gST                   << DEC << kendl;
-    bsp_kout << "  is_virtual:           " << (is_virtual ? "true" : "false") << kendl;
+    pr_info("=== UEFI RT Function Pointer Table ===\n");
+    pr_info("  get_time:             0x%llx\n", (unsigned long long)(uint64_t)(void*)get_time);
+    pr_info("  set_time:             0x%llx\n", (unsigned long long)(uint64_t)(void*)set_time);
+    pr_info("  get_wakeup_time:      0x%llx\n", (unsigned long long)(uint64_t)(void*)get_wakeup_time);
+    pr_info("  set_wakeup_time:      0x%llx\n", (unsigned long long)(uint64_t)(void*)set_wakeup_time);
+    pr_info("  reset_system:         0x%llx\n", (unsigned long long)(uint64_t)(void*)reset_system);
+    pr_info("  set_virtual_addr_map: 0x%llx\n", (unsigned long long)(uint64_t)(void*)set_virtual_address_map);
+    pr_info("  convert_pointer:      0x%llx\n", (unsigned long long)(uint64_t)(void*)convert_pointer);
+    pr_info("  gST:                  0x%llx\n", (unsigned long long)(uint64_t)(void*)gST);
+    pr_info("  is_virtual:           %s\n", (is_virtual ? "true" : "false"));
 }
 
 
