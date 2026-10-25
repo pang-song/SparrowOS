@@ -51,7 +51,7 @@ uint32_t efi_map_ver;
 void ipi_start_sched(x64_standard_context_v2* ctx){
     ctx=nullptr;
     uint32_t self_processor_id=fast_get_processor_id();
-    init_printk("processor id %u start scheduling\n", self_processor_id);
+    //init_printk("processor id %u start scheduling\n", self_processor_id);
     get_self_scheduler()->next_task_with_routine();
 }
 
