@@ -5,6 +5,7 @@
 #include "memory/kpoolmemmgr.h"
 #include "memory/page_frame_state_mgr.h"
 #include "memory/phyaddr_accessor.h"
+#include "memory/main_phyaddr_access_window.h"   // main_window_vbase / PHYACC_VA
 #include "exec_env_detect.h"
 #include "panic.h"
 #include "arch/x86_64/mem_init.h"
@@ -31,15 +32,30 @@ static void boot_halt(loc_code_t loc);
 static void init_panic_early_support(void);
 static void init_output_subsystem(void);
 
+// arg1 的本地快照：PhyAddrAccessor::Init 会把 main_window_vbase 重算成
+// vbase - pbase（见 PhyAddrAccessor.cpp），之后无法再与入口交来的原始 arg1
+// 逐字比对。init_panic_early_support 里要用它做「资产窗口 == arg1」硬校验。
+static uint64_t s_handoff_window_vbase_arg1 = 0;
 
-extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg)
+extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t window_vbase)
 {
+    // ── 消费侧纪律第 1 条（Docs/init_v2/init_v4_init_tmp_table.md
+    //    「补充：换乘参数 —— arg0 / arg1」）：入口第一件事就是落账 arg0/arg1。
+    // E2 换表后 init 的 identical_window 已随低半消失，kernel 侧唯一可用的
+    // 物理访问通道就是 arg1 给的这个高半窗口；所以在读包、读任何资产之前
+    // 必须先让 PHYACC_VA 可用（main_window_vbase = arg1），否则后面一切
+    // 「窗口 + PA」的换算都会算到非法地址上。
+    s_handoff_window_vbase_arg1 = window_vbase;
+    main_window_vbase = window_vbase;
+
     g_env = probe_env();
     GlobalKernelStatus = kernel_state::EARLY_BOOT;
     kpoolmemmgr_t::Init();
 
     // 信息包链接：偏移式 → 指针式 analyzed 视图（原地链接，pkg 被改写为指针）
-    init_to_kernel_header_analyzed* an = link_init_to_kernel_header(pkg);
+    // 直接吃 arg0：它是包在本世界页表下的 VA，不再有任何「pkg 是 PA、靠恒等
+    // 映射摸过去」的假设（魔法校验/包内偏移校验都在链接函数里）。
+    init_to_kernel_header_analyzed* an = link_init_to_kernel_header(pkg_va);
     if (!an)
         boot_halt(SRC_LOC());
 
@@ -109,6 +125,13 @@ static void init_panic_early_support(void)
         const asset_table_entry* e = g_asset_table->read("phyaddr_window mem");
         if (!e) boot_halt(SRC_LOC());
         Kspace_phyaddr_access_window = *(vm_interval*)e->data;
+        // 硬校验：资产算出的窗口基址必须等于换乘时交来的 arg1。
+        // 为什么值得一条 boot_halt：arg1 是 kernel 侧一切「窗口 + PA」换算的
+        // 唯一来源；若它与资产（init 实际建进高半的那个窗口）不一致，说明
+        // 生产者/消费者对窗口的理解已经分叉，后面每一条物理访问都会歪到
+        // 不相干的页上——早点裸停远比在别处以 #PF 现形好查。
+        if (Kspace_phyaddr_access_window.vbase() != s_handoff_window_vbase_arg1)
+            boot_halt(SRC_LOC());
         // 物理地址访问器：窗口从资产表落账后立即初始化主窗口直映射基址
         // （main_window_vbase / BASIC_interval）。pages_arr / fpa_bitmaps /
         // log_buffer 已改 movable（纯物理描述符，无 KMMU 映射），后续一切

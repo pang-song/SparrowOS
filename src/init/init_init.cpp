@@ -263,6 +263,27 @@ extern phyaddr_t build_init_to_kernel_header(
 static void phase_45_finalize(kernel_mmu* kmmu, phyaddr_t info_pbase,
                               const ctx_intervals* iv, uint64_t entry_vaddr,
                               BootInfoHeader* header) {
+    // ── E2 换乘参数：arg0 / arg1（D2 拍板，见
+    //    Docs/init_v2/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」）──
+    // E2 换到 kernel_tmp_table 后，低半只留 init 映像本体：init 自己的
+    // identical_window 随之消失，「包在哪」不能再用 info_pbase 当指针直接摸
+    // （那正是本次要消灭的写法）。故换乘必须交两个值：
+    //   arg0 = 包在 kernel 世界页表下的 VA = kernel_window_vbase + info_pbase
+    //   arg1 = kernel 世界窗口基址（identical_window 的 vbase）——由生产者显式
+    //          交付，禁止内核入口自行猜窗口（走 CR3 / 扫表 / 按经验偏移都不行）
+    // kernel 窗口即 phase_3b 的 build_phyaddr_window 资产：把 [0, dram_top)
+    // 以 pbase=0 的偏移保持形态映射进 kernel 高半（1GB 对齐），经
+    // kernel_high_half_single_pgtable_partion 续命，E2 之后依然有效。
+    // 该资产以 vm_interval* 登记（phase_3b: new vm_interval{...}），取 vbase()。
+    const asset_entry_t* win = g_asset_registry->read(asset_names::phyaddr_window);
+    if (!win || !win->data) init_fatal::halt(SRC_LOC());
+    const uint64_t kernel_window_vbase = ((const vm_interval*)win->data)->vbase();
+    if (kernel_window_vbase == 0) init_fatal::halt(SRC_LOC());
+    const uint64_t pkt_va = kernel_window_vbase + (uint64_t)info_pbase;
+    init_printk("Phase 4.5: E2 handoff args: arg0(pkt_va)=%p arg1(window_vbase)=%p"
+                " (pkt_pa=%p)",
+                (void*)pkt_va, (void*)kernel_window_vbase, (void*)(uint64_t)info_pbase);
+
     // 4.5-0: 自裁——init.elf 的财产不穿越。
     //   移交资产（注册表 + pages_arr 账本）不含 init.elf 自身信息，kernel 无从
     //   回收 init 镜像与 BootInfoHeader；故 init 在移交账本里抹除这两个区域，
@@ -306,7 +327,9 @@ static void phase_45_finalize(kernel_mmu* kmmu, phyaddr_t info_pbase,
         vaddr_t hdstack_base_vaddr= iv->arch_info.hdstacks_interval_vbase;
         wrmsr_func(msr::syscall::IA32_GS_BASE,gs_base);//提前给bsp加载好gs
         wrmsr_func(msr::syscall::IA32_KERNEL_GS_BASE,gs_base);//提前给bsp加载好gs
-        uint32_t  pcount   = ((init_to_kernel_header_v2*)(uint64_t)info_pbase)->logical_processor_count;
+        // E2 之后 init 窗口已随 kernel_tmp_table 消失，包只能经 kernel 窗口的
+        // VA（arg0）访问——不能再拿 info_pbase 当指针。
+        uint32_t  pcount   = ((init_to_kernel_header_v2*)pkt_va)->logical_processor_count;
         constexpr TSSDescriptorEntry ktss = {
             .limit = sizeof(TSSentry), .base0 = 0, .base1 = 0,
             .type = 0x9, .zero = 0, .dpl = 0, .p = 1,
@@ -357,16 +380,20 @@ static void phase_45_finalize(kernel_mmu* kmmu, phyaddr_t info_pbase,
         // kernel_entry_stack 已废弃，改用 BSP GS 复合体内嵌的 rsp0 栈
         gs_complex_t* bsp = (gs_complex_t*)(uint64_t)iv->arch_info.conjunc_GSs.vbase();
         vaddr_t bsp_rsp0  = bsp->tss.rsp0;
-        // 与 create_kthread 同款帧，区别：RDI=info_pbase, RFLAGS=KERNEL_INIT_RFLAGS
+        // 与 create_kthread 同款帧，区别：RDI=arg0(包 VA)、RSI=arg1(kernel 世界
+        // 窗口基址)、RFLAGS=KERNEL_INIT_RFLAGS。两个参数的分工与消费纪律见
+        // Docs/init_v2/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」。
         x64_standard_context_v2 ctx = {};
-        ctx.rdi                     = info_pbase;
+        ctx.rdi                     = pkt_va;
+        ctx.rsi                     = kernel_window_vbase;
         ctx.core_ctx.idtctx.iret.rip        = entry_vaddr;
         ctx.core_ctx.idtctx.iret.cs         = K_cs_idx << 3;
         ctx.core_ctx.idtctx.iret.rflags     = KERNEL_INIT_RFLAGS;
         ctx.core_ctx.idtctx.iret.rsp        = bsp_rsp0;
         ctx.core_ctx.idtctx.iret.ss         = K_ds_ss_idx << 3;
-        init_printk("Phase 4.5: init_jump_to_kernel: entry=%p rsp=%p rdi=%p",
-                    (void*)(uint64_t)entry_vaddr, (void*)(uint64_t)bsp_rsp0, (void*)(uint64_t)info_pbase);
+        init_printk("Phase 4.5: init_jump_to_kernel: entry=%p rsp=%p arg0=%p arg1=%p",
+                    (void*)(uint64_t)entry_vaddr, (void*)(uint64_t)bsp_rsp0,
+                    (void*)pkt_va, (void*)kernel_window_vbase);
         init_jump_to_kernel(&ctx);
     }
 }

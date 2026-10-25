@@ -211,7 +211,15 @@ extern wrmsr_func
 extern vec_demux_init
 
 _kernel_Init:
+    ; 换乘参数（D2，见 Docs/init_v2/init_v4_init_tmp_table.md
+    ; 「补充：换乘参数 —— arg0 / arg1」）：
+    ;   rdi = arg0 = 信息包在 kernel 世界页表下的 VA（落地即可解引用）
+    ;   rsi = arg1 = kernel 世界 identical_window 的基址
+    ; 两者先落到 callee-saved 寄存器（r15/r14）里——下面的 wrmsr 调用要拿
+    ; rsi 传 MSR 值，arg1 会被就地覆盖；而中间的 C 函数按 ABI 必须保留
+    ; r14/r15，故此处存进去可安全穿越到 exec_env_prepare。
     mov r15, rdi
+    mov r14, rsi
     mov rax, wrmsr_func
     mov rdi, 0x277
     mov rsi, 0x0407050600070106
@@ -233,7 +241,8 @@ _kernel_Init:
     mov rax, ap_init_patch_idt_pe
     call rax
     mov rax, exec_env_prepare
-    mov rdi, r15
+    mov rdi, r15                    ; arg0 = 包 VA
+    mov rsi, r14                    ; arg1 = kernel 世界窗口基址
     call rax
     mov rax, basic_init
     call rax

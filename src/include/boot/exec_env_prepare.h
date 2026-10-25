@@ -38,5 +38,13 @@
 // 调用方：_kernel_Init asm（kernel_entry.asm）在 basic_init 之前调用。
 // ════════════════════════════════════════════════════════════════
 
-// pkg — init.elf 传递的 v2 信息包基址（kernel 侧可访问线性地址）
-extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg);
+// 换乘参数（D2，见 Docs/init_v2/init_v4_init_tmp_table.md
+// 「补充：换乘参数 —— arg0 / arg1」）。E2 换表后低半只留 init 映像本体，
+// 包与窗口都得由 init 显式交付，入口不得自行推导：
+//   pkg_va       — arg0：信息包在 kernel 世界页表下的 VA（= 窗口基址 + pkt_pa），
+//                  落地即可解引用（magic 校验在 link_init_to_kernel_header 内）
+//   window_vbase — arg1：kernel 世界 identical_window 的基址（pbase=0 的偏移保持
+//                  窗口），kernel 侧一切物理访问 = window_vbase + pa
+// 本函数第一件事即把 window_vbase 写进 main_window_vbase（PHYACC_VA 就绪），
+// 之后读包/读资产全程走 VA；"包是 PA"的旧假设已废除。
+extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t window_vbase);
