@@ -210,6 +210,7 @@ add_executable(init.elf
     src/init/phase_3b.cpp
     src/init/kernel_mmu.cpp
     src/init/page_allocator_v2.cpp
+    src/init/occupied_property_table.cpp
     src/init/init_asset_registry.cpp
     src/init/init_entry.asm
     src/init/Interrupts/Sysdef_exception_entries.asm

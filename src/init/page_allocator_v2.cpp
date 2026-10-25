@@ -1,6 +1,7 @@
 #include "init/page_allocator_v2.h"
 #include "init/pages_alloc.h"           // basic_allocator：纯洁视图 / mem_map 缓冲自举
-#include "init/init_linker_symbols.h"    // __init_text_start / __init_heap_end（init 镜像自标记）
+#include "init/occupied_property_table.h" // 占用声明单（消费 + 补登 mem_map 缓冲）
+#include "init/init_linker_symbols.h"    // __init_text_start / __init_heap_end（自检映像声明）
 #include "util/OS_utils.h"               // align_up / ksetmem_8
 #include "init/util/printk.h"              // init_printk（init.elf 侧输出）
 #include <new>
@@ -45,9 +46,17 @@ void resolve_seg(const free_seg_descriptor_t* iv, phyaddr_t& base, uint64_t& pag
 } // namespace
 
 // ================================================================
-// init — 建立 mem_map（逻辑复刻历史 page_allocator::init）
+// init — 建立 mem_map，并按占用声明单物化每页状态
 // ================================================================
-int page_allocator_v2::init() {
+// 分工（设计方 2026-10-25 拍板）：
+//   调用方       声明一切已知占用（init 映像 / BootInfoHeader / loaded files），
+//                并先 basic_allocator::pages_set_from_table 给 pages_alloc 导航
+//   本函数       挖缓冲 → 补登唯一一块只有它知道的占用（mem_map 缓冲本身）→
+//                按声明单物化 mem_map
+// 本函数不再自己声明 init 映像，也【只验不补】：漏了就是漏了，直接失败。
+// 低 1MB 不归这里也不归声明单：它是硬件事实，已在 basic_allocator::Init 冻结
+// pure view 之前落成 OS_RESERVED_MEMORY，mem_map 根本不覆盖那些页。
+int page_allocator_v2::init(occupied_property_table& occ) {
     // 1. 纯洁视图（唯一物理内存描述表）
     uint64_t view_count = 0;
     phymem_segment* view = basic_allocator::get_pure_memory_view(&view_count);
@@ -68,22 +77,64 @@ int page_allocator_v2::init() {
     }
     if (total_pages == 0 || free_iv_count == 0) return -2;
 
-    mem_map_page_count     = total_pages;
-    mem_map_bytes          = total_pages * sizeof(page);
+    mem_map_page_count      = total_pages;
+    mem_map_bytes           = total_pages * sizeof(page);
     mem_map_intervals_count = free_iv_count;
 
     // 3. 挖 mem_map 缓冲（4KB 对齐；物理内存经 UEFI 恒等映射直接访问）
     const uint64_t buf_pages = align_up(mem_map_bytes, 0x1000) >> 12;
     const phyaddr_t buf_phys = basic_allocator::pages_alloc(buf_pages << 12, 12);
     if (buf_phys == ~0ull || buf_phys == 0) return -3;
+
+    // 3b. 自检：缓冲不得与任何已声明占用相交。
+    //     撞上说明调用方漏了 pages_set_from_table（pages_alloc 因此没躲开），
+    //     或声明漏了。这是最后一道能拦住"把自己的账本挖进活页"的地方。
+    const phyaddr_t buf_end = buf_phys + (buf_pages << 12);
+    for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
+        if (it->end() <= buf_phys) continue;
+        if (it->base() >= buf_end) break;
+        init_printk("page_allocator_v2: mem_map buffer 0x%lx 撞上声明 [0x%lx,+0x%lx)",
+                    (unsigned long)buf_phys, (unsigned long)it->base(),
+                    (unsigned long)(it->end() - it->base()));
+        return -6;
+    }
+
+    // 3c. 自检：调用方必须已声明 init 映像（含 init heap —— 区间数组就 new 在那里）。
+    //     否则分配器会把自己脚下的页交出去，4.5 自裁后 kernel 直接踩空。
+    //     用"覆盖字节求和"而不是"找一个整段包住"，允许调用方把映像拆成多段声明。
+    {
+        const phyaddr_t img_lo = align_down((uint64_t)&__init_text_start, 0x1000);
+        const phyaddr_t img_hi = align_up((uint64_t)&__init_heap_end, 0x1000);
+        uint64_t covered = 0;
+        for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
+            if (it->end() <= img_lo) continue;
+            if (it->base() >= img_hi) break;
+            const phyaddr_t s = (img_lo > it->base()) ? img_lo : it->base();
+            const phyaddr_t e = (img_hi < it->end()) ? img_hi : it->end();
+            covered += e - s;
+        }
+        if (covered != img_hi - img_lo) {
+            init_printk("page_allocator_v2: init 映像 [0x%lx,0x%lx) 未被声明单完整覆盖",
+                        (unsigned long)img_lo, (unsigned long)img_hi);
+            return -7;
+        }
+    }
+
     mem_map_pbase = buf_phys;
     mem_map       = reinterpret_cast<page*>(static_cast<uintptr_t>(buf_phys));
 
-    // 4. 区间描述数组（每 freeSystemRam 段一个，索引式引用纯洁视图）
+    // 4. 补登唯一一块只有本类知道的占用：mem_map 缓冲（穿越资产 → 内核持久元数据）。
+    //    区间描述数组是从 init heap 上 new 的，落在 init 映像区间内，已由调用方
+    //    声明 —— 这里再登记会因重叠而失败，这是刻意的防重。
+    if (occ.regist(buf_phys, buf_pages << 12, page_state_t::kernel_persisit) != 0) return -5;
+
+    // 5. 区间描述数组（每 freeSystemRam 段一个，索引式引用纯洁视图）
     mem_map_intervals = new free_seg_descriptor_t[free_iv_count];
     if (!mem_map_intervals) return -4;
 
-    // 5. 填区间 + page.state（free；低 1MB 段内 reserved）
+    // 6. 物化 —— 这是"建账"，不是"改账"：直接写 mem_map，pages_set 的角色从建账之后开始。
+    //    6a. 默认全 free（账本口径 = pure view 的 freeSystemRam；低 1MB 已在冻结视图里
+    //        出局，init 映像等占用由调用方写进声明单，本函数不持有任何特例）
     uint64_t page_idx = 0;
     uint64_t iv_idx   = 0;
     for (uint64_t i = 0; i < view_count; i++) {
@@ -93,55 +144,80 @@ int page_allocator_v2::init() {
         d.baseidx_in_memmap   = page_idx;
 
         const uint64_t pages = view[i].size >> 12;
-        for (uint64_t p = 0; p < pages; p++) {
-            const phyaddr_t paddr = view[i].start + (p << 12);
-            // 低 1MB：实模式 IVT/BDA/EBDA/VGA ROM/BIOS，预留
-            mem_map[page_idx + p].state =
-                (paddr < 0x100000ULL) ? page_state_t::reserved : page_state_t::free;
-        }
+        for (uint64_t p = 0; p < pages; p++)
+            mem_map[page_idx + p].state = page_state_t::free;
         page_idx += pages;
         iv_idx++;
     }
 
-    // 6. 单光标初值：首个区间基址（≥1MB）
-    {
-        phyaddr_t base; uint64_t pages;
-        resolve_seg(&mem_map_intervals[0], base, pages);
-        scan_base = (base < 0x100000ULL) ? 0x100000ULL : base;
+    //    6b. 叠加声明单。声明可能跨区间（且可能有一部分落在 mem_map 覆盖之外，
+    //        例如跨到 ACPI 段的区间）：覆盖部分落地，未覆盖部分计数并报警 ——
+    //        那是调用方口径可疑，不是树的职责。
+    uint64_t uncovered_bytes = 0;
+    for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
+        const phyaddr_t lo = it->base();
+        const phyaddr_t hi = it->end();
+        uint64_t covered = 0;
+        for (uint64_t k = 0; k < mem_map_intervals_count; k++) {
+            free_seg_descriptor_t& iv = mem_map_intervals[k];
+            phyaddr_t base; uint64_t pages;
+            resolve_seg(&iv, base, pages);
+            const phyaddr_t iv_end = base + (pages << 12);
+            if (hi <= base || lo >= iv_end) continue;      // 不相交
+
+            const phyaddr_t s = (lo > base) ? lo : base;
+            const phyaddr_t e = (hi < iv_end) ? hi : iv_end;
+            const uint64_t start_idx = iv.baseidx_in_memmap + ((s - base) >> 12);
+            const uint64_t count     = (e - s) >> 12;
+            for (uint64_t j = 0; j < count; j++)
+                mem_map[start_idx + j].state = it->state;
+            covered += e - s;
+        }
+        if (covered != hi - lo) {
+            uncovered_bytes += (hi - lo) - covered;
+            init_printk("page_allocator_v2: decl [0x%lx,+0x%lx) state=%x 有 0x%lx 字节落在可分配区外",
+                        (unsigned long)lo, (unsigned long)(hi - lo),
+                        (unsigned)it->state, (unsigned long)((hi - lo) - covered));
+        }
     }
 
-    // 7. dram_top（freeSystemRam 物理上界）
+    // 7. 单光标初值 = 首个 free 页。
+    //    兜底断言：低 1MB 已由 basic_allocator::Init 在冻结视图前置为
+    //    OS_RESERVED_MEMORY。若这里仍看到 <1MB 的空闲页，说明 pure view 被改坏了
+    //    （或有人把低 1MB 又当成了可分配区）——拒绝继续，而不是把 IVT 交出去。
+    bool     found    = false;
+    phyaddr_t first_free = 0;
+    for (uint64_t k = 0; k < mem_map_intervals_count && !found; k++) {
+        free_seg_descriptor_t& iv = mem_map_intervals[k];
+        phyaddr_t base; uint64_t pages;
+        resolve_seg(&iv, base, pages);
+        for (uint64_t p = 0; p < pages; p++) {
+            if (mem_map[iv.baseidx_in_memmap + p].state != page_state_t::free) continue;
+            first_free = base + (p << 12);
+            found = true;
+            break;
+        }
+    }
+    if (!found) return -8;                      // 一个空闲页都没有
+    if (first_free < 0x100000ULL) {             // 冻结视图被改坏 → 拒绝继续
+        init_printk("page_allocator_v2: 首个空闲页 0x%lx < 1MB，低 1MB 不在可分配区之外",
+                    (unsigned long)first_free);
+        return -9;
+    }
+    scan_base = first_free;
+
+    // 8. dram_top（freeSystemRam 物理上界）
     dram_top_addr = free_max;
 
-    // 8. 自引用保护：mem_map 缓冲 / 区间数组 / init 镜像。
-    //    任一失败 = 该区域跨越内存空洞，账本无法表达 → 致命，返回负值。
-    // 注：堆上对象（new[] 区间数组）与链接符号起点不保证 4KB 对齐，
-    //        故统一向下/向上取整到页边界再标记（多标的页也归 init 所有，安全）。
-    // 语义态：mem_map 缓冲 = pages_arr 资产 → kernel_persisit（内核持久元数据）；
-    //         区间数组/init 镜像是 init 临时财产（不穿越，镜像 4.5 归还 free）→ init_tmp_property。
-    if (pages_set({buf_phys, buf_pages << 12}, page_state_t::kernel_persisit) != 0) return -5;
-    {
-        const uint64_t iv_bytes = free_iv_count * sizeof(free_seg_descriptor_t);
-        const phyaddr_t iv_phys = reinterpret_cast<uintptr_t>(mem_map_intervals);
-        const phyaddr_t iv_lo   = align_down(iv_phys, 0x1000);
-        const phyaddr_t iv_hi   = align_up(iv_phys + iv_bytes, 0x1000);
-        if (pages_set({iv_lo, iv_hi - iv_lo}, page_state_t::init_tmp_property) != 0) return -5;
-    }
-    {
-        const phyaddr_t img_lo = align_down((uint64_t)&__init_text_start, 0x1000);
-        const phyaddr_t img_hi = align_up((uint64_t)&__init_heap_end, 0x1000);
-        if (pages_set({img_lo, img_hi - img_lo}, page_state_t::init_tmp_property) != 0) return -5;
-    }
-
-    // 9. 重算 free_pages（自引用保护后）
+    // 9. free_pages 重算（建账后一次性数一遍，不靠增量维护——物化阶段没有增量语义）
     free_pages = 0;
     for (uint64_t i = 0; i < mem_map_page_count; i++)
         if (mem_map[i].state == page_state_t::free) free_pages++;
 
-    init_printk("page_allocator_v2 init done: intervals=%lx total_pages=%lx free=%lx mem_map@0x%lx dram_top=0x%lx",
+    init_printk("page_allocator_v2 init done: intervals=%lx total_pages=%lx free=%lx mem_map@0x%lx dram_top=0x%lx uncovered=0x%lx",
                 (unsigned long)free_iv_count, (unsigned long)mem_map_page_count,
                 (unsigned long)free_pages, (unsigned long)mem_map_pbase,
-                (unsigned long)dram_top_addr);
+                (unsigned long)dram_top_addr, (unsigned long)uncovered_bytes);
     return 0;
 }
 
@@ -181,7 +257,17 @@ phyaddr_t page_allocator_v2::interval_bottom_to_top_ff_scan(
     resolve_seg(iv, base, pages);
     const uint64_t align_mask = (1ull << align_log2) - 1;
     const uint64_t top_excl   = iv->baseidx_in_memmap + pages;
+
+    // 从单光标起扫，而不是从区间头起扫。
+    // 旧实现少了这一步：勘探成功只推进 scan_base，但区间内扫描仍从 baseidx 重来，
+    // 于是"未提交的勘探"会反复返回同一个地址，与"光标单调、该区域被跳过"的
+    // 契约矛盾（宿主测试 init_mem_pipeline_test 的 explore 单调性用例抓到）。
     uint64_t idx = iv->baseidx_in_memmap;
+    if (scan_base > base) {
+        const uint64_t skip_pages = (scan_base - base) >> 12;
+        if (skip_pages >= pages) return 0;          // 光标已越过本区间
+        idx += skip_pages;
+    }
 
     while (idx < top_excl) {
         if (mem_map[idx].state != page_state_t::free) { idx++; continue; }

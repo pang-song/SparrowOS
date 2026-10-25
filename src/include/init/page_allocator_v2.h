@@ -6,6 +6,10 @@
 
 static_assert(sizeof(page) == 1, "page 必须恰为 1 字节：mem_map 缓冲字节数 == 条目数，穿越尺寸由它决定");
 
+// phase 2 的占用声明单（init/occupied_property_table.h）。
+// 只以引用形式出现，前向声明足够——本头不把树/容器依赖带进来。
+class occupied_property_table;
+
 /**
  * ════════════════════════════════════════════════════════════════
  * page_allocator_v2 — init.elf 阶段"可穿越"页级物理分配器
@@ -36,16 +40,23 @@ static_assert(sizeof(page) == 1, "page 必须恰为 1 字节：mem_map 缓冲字
  *   不变量：phymem_segments 与纯洁视图同序同内容（禁止过滤/重排）；
  *           free_segs_descriptors 只覆盖 freeSystemRam 子集，1:1 对应纯洁视图条目。
  *
- * 状态语义：穿越只判 free 与 非-free。init 分配占用统一 pages_set 提交 reserved，
- * 调用方如需语义态可事后覆写。kernel_persisit/kernel_anonymous 已从 page_state_t
- * 删除——不再有"持久/匿名"双态区分，账本只表达占用事实。
+ * 状态语义：穿越只判 free 与 非-free，但非-free 的**语义**由声明单给出：
+ * 已知占用（init 映像 / header / loaded files）由调用方登记；本类只补登
+ * 只有它自己知道的那一块（mem_map 缓冲 → kernel_persisit）。
+ * 低 1MB 不在此列：那是硬件事实，已在 basic_allocator::Init 冻结 pure view 之前
+ * 落成 OS_RESERVED_MEMORY，mem_map 从一开始就不覆盖它。
+ * 分配时未指定语义的占用沿用 reserved——但更该走 pages_set 明确语义态。
  *
  * 生命周期（单 BSP、无锁、单调）：
- *   phase 2    init() → 后续 alloc()/pages_set()
+ *   phase 2    init(occ) → 后续 free_ram_explore()/pages_set()
+ *              occ 是 occupied_property_table（占用声明单，局部件）：
+ *              本类既不自己声明已知占用，也不自己评估"谁不能碰"，
+ *              只做三件事——挖缓冲、补登只有它自己知道的占用、按表物化 mem_map。
  *   phase 3b   把 mem_map 缓冲 + fpa_bitmaps 池登记为 mem 资产（本类只暴露 getter）
  *   phase 4    构建 free_segs_descriptors_table 一等字段：get_free_segs()/get_free_segs_count()
  *   phase 4.5  自裁归还：init 镜像/header/init 堆页 经 pages_set(_, free) 翻回空闲
  *              （替代旧 init_bcb_juvenile::free；"归还"在状态数组上就是翻状态）
+ *              —— 此时声明单早已析构，归还只作用于 mem_map。
  *   kernel     收养数组 → 状态冻结为权威账本
  * ════════════════════════════════════════════════════════════════
  */
@@ -55,19 +66,33 @@ public:
     // 生命周期
     // ═══════════════════════════════════════════════════════════
     /**
-     * @brief 建立 mem_map（逻辑复刻历史 page_allocator::init）：
+     * @brief 建立 mem_map，并按占用声明单物化每页状态。
+     *
+     * 顺序（改动点：自引用保护不再自己 pages_set，统一走声明单）：
      *   1. 从 basic_allocator 取 pure view，仅统计 freeSystemRam 区间/总页数
      *   2. basic_allocator::pages_alloc 挖 mem_map 缓冲（total_pages × 1B，4KB 对齐）
+     *      —— 挖之前调用方必须已 pages_set_from_table(occ)，否则缓冲可能落进
+     *         init 映像/header/loaded files；本函数只做 check 不做补救
      *   3. 堆上建 free_seg_descriptor_t[]（区间数组）
-     *   4. 填区间 + page.state（free；低 1MB 段内 reserved）
-     *   5. 置 scan_base 初值（首个 freeSystemRam 区间基址，≥1MB）
-     *   6. dram_top = freeSystemRam 物理上界
-     *   7. 自引用保护：mem_map 缓冲 / 区间数组 / init 镜像 → reserved
+     *   4. 补登唯一一块只有本类知道的占用到 occ：
+     *        · mem_map 缓冲 → kernel_persisit（穿越资产）
+     *      区间描述数组是从 init heap 上 new 的，落在 init 映像区间内，已由调用方
+     *      声明 —— 再登记会因重叠而失败（刻意的防重）。其它占用（init 映像 /
+     *      header / loaded files）同样由调用方登记；低 1MB 是硬件事实，已固化在
+     *      pure view 里，不经过本函数也不经过声明单。
+     *      本类对声明单【只验不补】：缓冲撞声明、映像未被完整覆盖，直接返回错误。
+     *   5. 物化：page.state 先按 pure view 置 free，再遍历 occ.m_tree 覆盖语义态
+     *      落在 mem_map 覆盖之外的声明跳过（它们本来就不在可分配账本里，
+     *      例如跨到 ACPI/MMIO 段的声明），但要打日志——那是口径可疑的信号
+     *   6. 置 scan_base 初值（首个 state==free 的页；< 1MB 视为冻结视图坏了）
+     *   7. dram_top = freeSystemRam 物理上界
      *   8. 重算 free_pages
-     * @return int：0 成功；负值 = 阶段失败（参数/挖缓冲/无空闲段），沿用历史 int 约定
-     *               （是否升格 loc_code_t/SRC_LOC 待设计方裁决）
+     *
+     * @param occ 占用声明单（本函数会往里补登自己那份，故非 const）
+     * @return int：0 成功；负值 = 阶段失败（参数/挖缓冲/无空闲段/声明冲突），
+     *              沿用历史 int 约定（是否升格 loc_code_t/SRC_LOC 待设计方裁决）
      */
-    static int init();
+    static int init(occupied_property_table& occ);
 
     // ═══════════════════════════════════════════════════════════
     // 分配 —— 唯一分配入口，单光标自下而上 first-fit

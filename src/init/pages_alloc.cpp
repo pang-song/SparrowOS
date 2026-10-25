@@ -1,4 +1,5 @@
 #include "init/pages_alloc.h"
+#include "init/occupied_property_table.h"   // 消费接口：占用声明单
 #include "util/OS_utils.h"
 #include "init/init_heap_v3.h"
 #include "init/util/printk.h"
@@ -447,6 +448,16 @@ int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint16_t ent
     
     // 3. 回收 Loader 和 Boot Services 内存为可用 RAM
     reclaim_loader_and_boot_services();
+
+    // 3b. 低 1MB = 实模式 IVT/BDA/EBDA/VGA ROM/BIOS：这是**硬件事实**，不是分配策略。
+    //     必须在冻结 pure view 之前落账，理由：
+    //       · pure view 是物理事实表，事实就该在这里改写一次；
+    //       · 落在这里之后，mem_map 根本不覆盖这些页（它只覆盖 freeSystemRam），
+    //         于是 page_allocator_v2 / 内核两边都不必再为低 1MB 开后门；
+    //       · 若改由调用方用 occupied_property_table 登记，会和落在低 1MB 的
+    //         BootInfoHeader / loaded files 声明**重叠**——那张表是 append-only
+    //         且重叠即失败，会把正常机器判成错误。事实表没有这个问题。
+    pages_set({0, 0x100000ULL}, PHY_MEM_TYPE::OS_RESERVED_MEMORY);
     
     // 4. 创建纯净内存视图（在堆上）
     pure_view_entry_count = memory_map->size();
@@ -609,4 +620,46 @@ void basic_allocator::print_now_segs()
     
    init_printk("========================================");
    init_printk("");
+}
+// ================================================================
+// pages_set_from_table — 消费占用声明单（basic_allocator 侧唯一读者）
+// ================================================================
+// 身份：本类"不转生"，EFI 链表只是一次性自举物，所以这里不需要语义——
+//       把每个声明区间以 OS_KERNEL_DATA 占位即可，唯一目的是让 pages_alloc
+//       不要把这些区间当可分配。
+//
+// 为什么先校验"整段都在 freeSystemRam 里"再回灌，而不是直接 pages_set：
+//   · 覆盖到 ACPI/MMIO/Runtime 的声明，pages_set 会把固件类型改写成
+//     OS_KERNEL_DATA —— 那是用 OS 语义改写物理事实，正是本表要消灭的混淆。
+//   · 跨空洞的声明只会被 pages_set 部分命中并返回 0，事实没落地却看起来成功了，
+//     属于静默错；这里把"没覆盖满"直接算失败。
+int basic_allocator::pages_set_from_table(const occupied_property_table& occ)
+{
+    if (!memory_map) return -1;
+
+    int bad = 0;
+    for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
+        const uint64_t lo = it->base();
+        const uint64_t hi = it->end();
+
+        uint64_t covered = 0;
+        for (auto d = memory_map->begin(); d != memory_map->end(); ++d) {
+            EFI_MEMORY_DESCRIPTORX64& desc = *d;
+            if (desc.Type != freeSystemRam) continue;
+            const uint64_t dlo = desc.PhysicalStart;
+            const uint64_t dhi = dlo + (desc.NumberOfPages * 0x1000);
+            if (hi <= dlo || lo >= dhi) continue;
+            const uint64_t s = (lo > dlo) ? lo : dlo;
+            const uint64_t e = (hi < dhi) ? hi : dhi;
+            covered += e - s;
+        }
+        if (covered != hi - lo) {
+            init_printk("basic_allocator: decl [0x%lx,+0x%lx) state=%x 未整段落在 freeSystemRam，拒绝回灌",
+                        (unsigned long)lo, (unsigned long)(hi - lo), (unsigned)it->state);
+            bad++;
+            continue;
+        }
+        if (pages_set({lo, hi - lo}, PHY_MEM_TYPE::OS_KERNEL_DATA) != 0) bad++;
+    }
+    return bad ? -1 : 0;
 }

@@ -155,6 +155,8 @@ clean:
 	rm -f kshell_v2_framework_test kshell_v2_framework_test.o ../utils/kshell_v2.o
 	rm -f init_printk_test init_printk_test.o init_printk_test.out.txt init_printk_ring.bin ../init/util/printk.o
 	rm -f ring_bind_test ring_bind_test.o ../init/util/ring_log.o
+	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../init/pages_alloc.o
+	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
 # 依赖：真源 ../utils/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
@@ -175,9 +177,49 @@ SS_OBJS = shell_screen_host_test.o ../utils/shell_screen.o ss_primitive_gop.o ss
 shell_screen_host_test: $(SS_OBJS)
 	$(CXX) -o $@ $(SS_OBJS) $(LDFLAGS)
 
+# ────────────────────────────────────────────────────────────────
+# init_mem_pipeline_test — phase 2 内存管线宿主单测 + 集成测试
+#   被测（全链真实 .cpp，不做替身）：
+#     ../init/occupied_property_table.cpp   占用声明单
+#     ../init/pages_alloc.cpp               basic_allocator
+#     ../init/page_allocator_v2.cpp         mem_map 物化 / explore / pages_set
+#   物理内存伪造：测试在 main 最前面 MAP_FIXED 保留 [64KB,64MB) 窗口
+#     （模块把 phyaddr_t 当指针用，地址不能平移；只有 mem_map 缓冲被真正写入）
+#   init 映像符号：--defsym 钉在 32MB。PIE 会给绝对符号加装载基址，故必须
+#     -no-pie；再用 -Ttext-segment 把可执行文件挪到 256MB 避开伪造窗口。
+#     详见 init_mem_pipeline_test.cpp 头注释。
+# ────────────────────────────────────────────────────────────────
+IMP_FLAGS   = $(CXXFLAGS) -std=c++23 -fno-pie -include new
+IMP_DEFSYMS = -Wl,--defsym=__init_text_start=0x2000000 -Wl,--defsym=__init_heap_end=0x2200000
+IMP_LDFLAGS = -no-pie -Wl,-Ttext-segment=0x10000000 $(IMP_DEFSYMS)
+
+init_mem_pipeline_test.o: init_mem_pipeline_test.cpp
+	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
+../init/pages_alloc.o: ../init/pages_alloc.cpp
+	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
+../init/page_allocator_v2.o: ../init/page_allocator_v2.cpp
+	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
+../init/occupied_property_table.o: ../init/occupied_property_table.cpp
+	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
+
+IMP_OBJS = init_mem_pipeline_test.o ../init/pages_alloc.o ../init/page_allocator_v2.o \
+           ../init/occupied_property_table.o ../utils/os_utils_portable_min.o \
+           ../../user_utils/json_configs_prase.o
+init_mem_pipeline_test: $(IMP_OBJS)
+	$(CXX) -o $@ $(IMP_OBJS) $(LDFLAGS) $(IMP_LDFLAGS)
+
+# 全场景一把跑（每条一个进程：page_allocator_v2 是纯静态单例，只能 init 一次）
+run_init_mem_pipeline: init_mem_pipeline_test
+	./init_mem_pipeline_test unit
+	./init_mem_pipeline_test integ ../../test_set/mem.json
+	./init_mem_pipeline_test integ ../../test_set/phy_instance_1.json
+	./init_mem_pipeline_test integ ../../test_set/phy_instance_2.json
+	./init_mem_pipeline_test neg_no_image ../../test_set/mem.json
+	./init_mem_pipeline_test neg_no_nav ../../test_set/mem.json
+
 # 跑一遍并导出 PNG（供人/AI 多模态验收）
 ss_show: shell_screen_host_test
 	./shell_screen_host_test ./assets
 	magick shell_screen_host_test.ppm shell_screen_host_test.png
 
-.PHONY: clean ss_show
+.PHONY: clean ss_show run_init_mem_pipeline

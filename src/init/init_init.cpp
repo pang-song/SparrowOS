@@ -3,6 +3,7 @@
 #include "init/load_kernel.h"
 #include "init/init_asset_registry.h"
 #include "init/page_allocator_v2.h"
+#include "init/occupied_property_table.h"
 #include "init/pages_alloc.h"
 #include "init/util/textConsole.h"
 #include "init/util/printk.h"
@@ -136,33 +137,70 @@ static ctx_early_mem init_memory_early(BootInfoHeader* header) {
     else
         init_printk("ACPI 2.0 XSDT not found");
 
-    // 2b. basic_allocator 自举
+    // 2b. basic_allocator 自举：EFI 描述符 → 冻结的 pure view（唯一物理事实表）
     int r = basic_allocator::Init(header->memory_map_ptr, header->memory_map_entry_count);
-    if (r != 0) { init_printk("basic_allocator::Init failed: %x", (unsigned)r); return em; }
+    if (r != 0) { init_printk("basic_allocator::Init failed: %x", (unsigned)r); init_fatal::halt(SRC_LOC()); }
 
-    // 2c. 标记 init 自身映像
-    uint64_t init_img_sz = (uint64_t)&__init_heap_end - (uint64_t)&__init_text_start;
-    basic_allocator::pages_set({(uint64_t)&__init_text_start, align_up(init_img_sz, 4096)},
-                                PHY_MEM_TYPE::OS_KERNEL_DATA);
-    basic_allocator::pages_set({(uint64_t)header, (uint64_t)header->total_pages_count * 4096},
-                                PHY_MEM_TYPE::OS_KERNEL_DATA);
-    for (uint64_t i = 0; i < header->loaded_file_count; i++) {
-        if (header->loaded_files[i].file_type == LOADED_FILE_ENTRY_TYPE_ELF_REAL_LOAD) continue;
-        basic_allocator::pages_set(
-            {(uint64_t)header->loaded_files[i].raw_data,
-             align_up(header->loaded_files[i].file_size, 4096)},
-            PHY_MEM_TYPE::OS_KERNEL_DATA);
+    // 2c. 占用声明单 —— phase 2 里"谁占了什么、什么语义"的唯一一份声明。
+    //     顺序不可变：先声明 → 回灌 EFI 链表（给 pages_alloc 导航）→ 挖缓冲并物化。
+    //     重构前这三处是 raw pages_set 各写一遍（2c/2d/init() 内部），本表把它们收成一份。
+    //     语义态：init 的临时财产（不穿越，4.5 归还 free）→ init_tmp_property。
+    occupied_property_table occ;
+
+    // 2c-1 init 自身映像（含 .heap —— page_allocator_v2 的区间数组就 new 在那里）。
+    //      口径统一到页边界：旧 2c 用未对齐的 heap_end-text_start，init() 用
+    //      align_down/align_up，两套口径本身就是漂移源。
+    {
+        const uint64_t img_lo = align_down((uint64_t)&__init_text_start, 4096);
+        const uint64_t img_hi = align_up((uint64_t)&__init_heap_end, 4096);
+        if (occ.regist(img_lo, img_hi - img_lo, page_state_t::init_tmp_property) != 0) {
+            init_printk("decl: init image failed"); init_fatal::halt(SRC_LOC());
+        }
     }
 
-    // 2d. page_allocator_v2 顶替 init_bcb_juvenile —— 可穿越页级分配器（分配职责唯一来源）
+    // 2c-2 BootInfoHeader 整体（total_pages_count 含内存影射表与 loaded files 描述）。
+    {
+        const uint64_t lo = align_down((uint64_t)header, 4096);
+        const uint64_t hi = align_up((uint64_t)header + (uint64_t)header->total_pages_count * 4096, 4096);
+        if (occ.regist(lo, hi - lo, page_state_t::init_tmp_property) != 0) {
+            init_printk("decl: BootInfoHeader failed"); init_fatal::halt(SRC_LOC());
+        }
+    }
+
+    // 2c-3 loaded files（ELF_REAL_LOAD 跳过：那是按图索骥，不连续驻留）
+    for (uint64_t i = 0; i < header->loaded_file_count; i++) {
+        if (header->loaded_files[i].file_type == LOADED_FILE_ENTRY_TYPE_ELF_REAL_LOAD) continue;
+        const uint64_t raw = (uint64_t)header->loaded_files[i].raw_data;
+        const uint64_t lo  = align_down(raw, 4096);
+        const uint64_t hi  = align_up(raw + header->loaded_files[i].file_size, 4096);
+        if (occ.regist(lo, hi - lo, page_state_t::init_tmp_property) != 0) {
+            init_printk("decl: loaded_file[%lu] failed", (unsigned long)i);
+            init_fatal::halt(SRC_LOC());
+        }
+    }
+
+    // 2c-4 低 1MB（IVT/BDA/EBDA/VGA ROM/BIOS）不在这里登记：
+    //      它是硬件事实，已在 basic_allocator::Init 冻结 pure view 之前置为
+    //      OS_RESERVED_MEMORY —— mem_map 只覆盖 freeSystemRam，那之后根本不包含
+    //      这些页。用声明单登记反而会和落在低 1MB 的 header / loaded files 重叠，
+    //      在 append-only 的表上把正常机器判成错误。
+
+    // 2d. 回灌 EFI 链表：唯一目的是让 pages_alloc 别把 mem_map 缓冲挖进上述区间。
+    //     basic_allocator 不转生，只认"占位"，故统一 OS_KERNEL_DATA 即可。
+    if (basic_allocator::pages_set_from_table(occ) != 0) {
+        init_printk("pages_set_from_table failed"); init_fatal::halt(SRC_LOC());
+    }
+
+    // 2e. page_allocator_v2 顶替 init_bcb_juvenile —— 可穿越页级分配器（分配职责唯一来源）
     //     纯洁视图 → mem_map 状态数组（1B/页）；mem_map 终态整体作为 pages_arr 资产穿越，
     //     kernel 收养后按语义态（kernel_persisit/kernel_file_property/free...）自建分配器。
     //     与 BCB 路线的根本区别：穿越的是"每页物理事实"，不是分配器拓扑。
+    //     init(occ) 内部：挖缓冲 → 补登缓冲自身 → 按声明单物化 mem_map。
     {
         uint64_t segcnt = 0;
         phymem_segment* view = basic_allocator::get_pure_memory_view(&segcnt);
         if (!view || segcnt == 0) {
-            init_printk("get_pure_memory_view failed"); return em;
+            init_printk("get_pure_memory_view failed"); init_fatal::halt(SRC_LOC());
         }
 
         // DRAM 物理上界：freeSystemRam 最高末尾（纯视图快照，替代 page_allocator::dram_top）
@@ -173,33 +211,15 @@ static ctx_early_mem init_memory_early(BootInfoHeader* header) {
             if (end > em.dram_top) em.dram_top = end;
         }
 
-        if (page_allocator_v2::init() != 0) {
-            init_printk("page_allocator_v2::init failed"); return em;
+        if (page_allocator_v2::init(occ) != 0) {
+            init_printk("page_allocator_v2::init failed"); init_fatal::halt(SRC_LOC());
         }
         init_printk("page_allocator_v2 up: managed=%lx free=%lx mem_map@0x%lx",
                     (unsigned long)page_allocator_v2::total_page_count(),
                     (unsigned long)page_allocator_v2::free_page_count(),
                     (unsigned long)page_allocator_v2::get_mem_map_pbase());
-
-        // init() 已自标记 init 镜像 / 区间数组 / low-1MB。此处补 header + loaded files：
-        // 纯视图快照里它们仍是 freeSystemRam，账本不钉住分配器就会把它们交出去。
-        // 语义态：header/loaded files 是 init 临时财产（不穿越，4.5 归还 free）→ init_tmp_property。
-        if (page_allocator_v2::pages_set(
-                {(uint64_t)header, (uint64_t)header->total_pages_count * 4096},
-                page_state_t::init_tmp_property) != 0) {
-            init_printk("header pages_set failed"); return em;
-        }
-        for (uint64_t i = 0; i < header->loaded_file_count; i++) {
-            if (header->loaded_files[i].file_type == LOADED_FILE_ENTRY_TYPE_ELF_REAL_LOAD) continue;
-            if (page_allocator_v2::pages_set(
-                    {(uint64_t)header->loaded_files[i].raw_data,
-                     align_up(header->loaded_files[i].file_size, 4096)},
-                    page_state_t::init_tmp_property) != 0) {
-                init_printk("loaded_file[%lu] pages_set failed", (unsigned long)i);
-                return em;
-            }
-        }
     }
+    // occ 在此析构：此后占用事实只存在于 mem_map，EFI 类型只存在于 pure view。
 
     init_printk("Phase 2: memory ready, free pages=%lu", (unsigned long)page_allocator_v2::free_page_count());
     return em;
@@ -209,8 +229,10 @@ static ctx_early_mem init_memory_early(BootInfoHeader* header) {
 // Phase 2.5: initramfs 原位锚定（不再高位搬迁）
 // ============================================================================
 // 旧版 relocate_initramfs 把 initramfs 从 UEFI 加载处搬到 BCB 新分配区。
-// 现改为直接引用 UEFI 加载位置 + mark_used 钉住：BCB 纯视图里 loaded 文件已在
-// 2c mark_used，此处显式重申 + 更新 ctx_early_mem，避免搬迁造成的二次记账。
+// 现改为直接引用 UEFI 加载位置 + mark_used 钉住：loaded 文件已在 phase 2 的
+// 声明单里登记为 init_tmp_property，此处把 initramfs 升格为 kernel_file_property
+// （状态演化，不是重复声明——声明单在 phase 2 结束就析构了，这里是 mem_map 上的
+// 状态覆盖）。
 static void initramfs_mark_used(BootInfoHeader* header, ctx_early_mem* em) {
     loaded_file_entry* ramfs = nullptr;
     for (uint64_t i = 0; i < header->loaded_file_count; i++) {
