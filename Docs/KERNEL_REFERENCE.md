@@ -1,7 +1,7 @@
 # KERNEL_REFERENCE.md — SparrowOS 代码考古参考
 
-> 定位：`Docs/KERNEL_DISCIPLINE.md` 的配套参考。**不注入 system prompt**，需要时按节查阅。
-> 分工：KERNEL_DISCIPLINE 写「必须怎么做」，本文写「现在长什么样」。
+> 定位：`Docs/CONSTITUTION.md` 的配套参考。**不注入 system prompt**，需要时按节查阅。
+> 分工：CONSTITUTION 写「必须怎么做」，本文写「现在长什么样」。
 > 来源：CMakeLists.txt / cmake 模块 / linker scripts / include 树 / 代码样本 / git log
 > 快照：2026-10-26。代码演进后本文可能滞后——与代码冲突时以代码为准，并回报更新本文。
 
@@ -263,7 +263,7 @@ clang++ -mcmodel=large
 （`0xffff800000000000 + 0x200000`）内；同一套 TCG 能进 kernel（`BSP online`），不再 triple fault。
 
 **结论**：问题不在编译器本身，而在「链接脚本把 `.ltext` 当 orphan + init 只按 `.text`
-建立映射」这一对假设。恢复 clang++ 必须同时修这两处（见 KERNEL_DISCIPLINE §1.2 第 4 条）。
+建立映射」这一对假设。恢复 clang++ 必须同时修这两处（见 CONSTITUTION §1.2 第 4 条）。
 
 ---
 

@@ -1,12 +1,14 @@
-# KERNEL_DISCIPLINE.md — SparrowOS 内核工程纪律
+# CONSTITUTION.md — SparrowOS 内核工程宪法
 
 > 约束对象：AI（Raven / OpenCode 等），非人类开发者
 > 定位：`opencode.jsonc` 的 system prompt 注入文件 —— **只写「必须怎么做」，不写「现状长什么样」**
+> 性质：**活宪法** —— 在实践中迭代修宪（编译 / TCG / 踩坑都会改它）；每次修订单独 commit，
+> 理由写进 message；本文件不走 draft→spec 冻结
+> 沿革：KERNEL_DISCIPLINE.md（2026-07-14 创立）→ CONSTITUTION.md（2026-10-26 更名）
 > 配套参考（源码树 / 头文件索引 / 链接布局 / 测试清单 / 事故完整复盘）
 > → `Docs/KERNEL_REFERENCE.md`，需要时再查，不注入 prompt
 > 锁的分法/锁序/登记表 → 独立档案 `Docs/LockDiscipline.md`
 > commit 粒度与 message 细则 → 本文 §七；CI/验证入口 → 本文 §八
-> 状态：draft（等待确认）— 2026-10-26
 
 ---
 
@@ -245,7 +247,7 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 | 构建配置、接口签名 | 设计方确认，AI 出草案 |
 | 模块 CMakeLists.txt | AI 生成，设计方审核 |
 | KURD 错误树拓扑 | 设计方编排，AI 生成枚举代码 |
-| 纪律文档维护 | AI 考古推断 → draft → 设计方确认 → spec |
+| 纪律文档维护 | AI 考古推断 → draft → 设计方确认 → spec（宪法例外：实践驱动，直接修宪） |
 | 外部依赖决策 | 设计方拍板 |
 
 设计方否决后不争论，把否决理由写进 commit message。
@@ -270,7 +272,7 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 
 ### 6.3 文档定位
 
-- 本文件 = **规则**（system prompt，保持精简；事实性内容一律外链 `KERNEL_REFERENCE.md`）
+- 本文件（宪法）= **规则**（system prompt，保持精简；事实性内容一律外链 `KERNEL_REFERENCE.md`）
 - `Docs/KERNEL_REFERENCE.md` = **考古事实**（可滞后于代码，随代码同步更新）
 - `Docs/LockDiscipline.md` = **锁的唯一总表**（分法/锁序/登记表；锁改动只改它，不改本文件）
 - 设计草案 → `_draft.md`；编译 + 测试 + 冷却后才升 `_spec.md`（生命周期见工作区 `HISTORIAN.md`）
@@ -398,4 +400,4 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 
 ---
 
-*所有纪律点均需设计方确认后升为 spec。*
+*修宪即提交：条文由设计方拍板，改动理由写进 commit message；本文件不冻结。*

@@ -1,7 +1,7 @@
 # LockDiscipline.md — SparrowOS 锁纪律与锁分法
 
 > 定位：**锁的唯一总表**——分法（taxonomy）/ 类型 / 锁序 / 临界区纪律 / 变更流程。
-> `Docs/KERNEL_DISCIPLINE.md` §3.3 只保留硬规则与本文指针；子系统细节留在各自 spec。
+> `Docs/CONSTITUTION.md` §3.3 只保留硬规则与本文指针；子系统细节留在各自 spec。
 > 机制实现：`src/include/util/lock.h`。本文只写「怎么选、怎么排、怎么改」。
 > 状态：draft — 2026-10-26（等设计方确认后升 spec）
 

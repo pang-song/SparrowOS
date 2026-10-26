@@ -219,7 +219,7 @@ loc_code_t T3_create_panic(phyaddr_t panic_img_pbase, vaddr_t panic_img_vbase,
 
 ## 四、类骨架
 
-> 以下是**形状建议**，不是最终 API；按 `KERNEL_DISCIPLINE.md`，
+> 以下是**形状建议**，不是最终 API；按 `CONSTITUTION.md`，
 > 新功能先用 `loc_code_t` / `SRC_LOC()`，不在此刻编 KURD。
 
 ```cpp
