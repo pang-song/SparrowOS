@@ -5,7 +5,7 @@
 > 配套参考（源码树 / 头文件索引 / 链接布局 / 测试清单 / 事故完整复盘）
 > → `Docs/KERNEL_REFERENCE.md`，需要时再查，不注入 prompt
 > 锁的分法/锁序/登记表 → 独立档案 `Docs/LockDiscipline.md`
-> commit 粒度与 message 细则 → 本文 §七
+> commit 粒度与 message 细则 → 本文 §七；CI/验证入口 → 本文 §八
 > 状态：draft（等待确认）— 2026-10-26
 
 ---
@@ -24,6 +24,7 @@
 | 8 | 接口签名、KURD 拓扑、外部依赖由设计方拍板，AI 只出草案 | §5 |
 | 9 | 不用 token 压缩类 skill；设计意图与踩坑记录必须落文档/注释 | §6 |
 | 10 | 一次交互一个逻辑变更；重构与功能不混 commit；message 只写 what/why/ref | §7 |
+| 11 | 每一跳 commit 必须可编译，目标过 TCG 摸到运行时（`RESULT=KSHELL`） | §7.4 |
 
 ---
 
@@ -42,9 +43,13 @@
 
 ### 1.2 编译器纪律 — kernel.elf / init.elf 一律用 g++
 
-1. 两个 freestanding 内核镜像**只用 g++（GCC）**；现成构建目录 `build-gcc/`。
+1. 两个 freestanding 内核镜像**只用 g++（GCC）**。合法构建入口有两个：
+   - 源码内构建：`make kernel_resources`（`/usr/bin/c++` = g++ 16.x，已核实）；**TCG 脚本读的就是根目录这份**
+     `kernel.elf` / `init.elf`；
+   - 独立构建目录 `build-gcc/`（`CMAKE_CXX_COMPILER=/usr/bin/g++`）；产物留在 `build-gcc/` 下，
+     要给 TCG 用必须显式安装到源码根。
 2. `build/` 当前是 clang++ 配置：**禁止**用于 TCG/QEMU 启动验证，也禁止把它的
-   `kernel.elf` / `init.elf` 拷到源码根目录当测试输入。
+   `kernel.elf` / `init.elf` 拷到源码根目录当测试输入（根目录产物只认 g++ 构建）。
 3. 本条只约束这两个镜像；宿主单测（`src/tests/`）用 clang++ 还是 g++ 不受限。
 4. 若将来要恢复 clang++，必须**同时**改两处 + 重跑 TCG（只换编译器 = 禁止）：
    - `kld.ld`：把 `.ltext` / `.lrodata` / `.ldata` 显式收进对应输出段，
@@ -313,15 +318,20 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 
 代码本身证明 how，message 不重复写 how。
 
-### 7.4 不做 bisect-safe 承诺
+### 7.4 bisect-safe 承诺（放权后的新约束）
 
-**本项目不保证每个 commit 都能编译**——内核常处于撕裂重构状态。但以下必须过编译：
+> 2026-10-26 起 AI 拥有 `git add / commit` 自主权。放权的交换条件就是：**历史里每一跳都站得住**。
+> 旧规则「不保证每个 commit 可编译」作废——那是人肉提交时代的说法。
 
-| 必须编译通过 | 允许不过 |
-|-------------|---------|
-| bugfix commit | 大型重构系列里的过渡 commit |
-| 独立功能新增 | 拆改分离里的「拆」阶段 |
-| 提交到主干的 commit | WIP / 实验分支 |
+| 级别 | 要求 | 判据 |
+|------|------|------|
+| **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或源码内 `make kernel_resources` 零错误 |
+| **目标** | 每一跳能摸到运行时 | `Tools/tcg-trace/tcg-trace.sh` 末行 `RESULT=KSHELL`（串口出现 `kshell>`） |
+| **推荐** | 跑一轮只读 CI 命令清单 | `Tools/kshell-ci/` 驱动，输出无 PANIC |
+
+- 某跳确实跑不了 TCG（如纯头文件改动）→ 在 commit message 里写「未跑 TCG + 原因」，不许沉默。
+- **禁止**为了「看起来完整」把不可编译中间态留在历史里；做不到就拆更细，或把接口换血压缩进一跳。
+- 实验分支若必须保留不可编译中间态：只在**临时分支**上存在，入主线前 squash 成可编译跳。
 
 ### 7.5 粒度基准
 
@@ -359,6 +369,32 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 - 不得同一交互改 A 又改 B 却只交一个 commit
 - 不得一个 commit 混重构 + 功能
 - 不得用 `update` / `fix` 这种无信息 message
+
+---
+
+## 八、CI 工具与验证入口（索引）
+
+> 只列入口与权威文档，参数细节不复述；改工具时同一回合更新对应权威文档。
+
+| 目的 | 入口 | 权威文档 |
+|------|------|----------|
+| 构建内核产物 | 源码内 `make kernel_resources`（`/usr/bin/c++` = g++ 16.x，已核实，产物落源码根、TCG 直接读）；或 `cmake --build build-gcc`（须显式装回源码根） | `CMakeLists.txt` / `cmake/` |
+| TCG 冒烟 / 取证 | `Tools/tcg-trace/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；`--stop-on 'kshell>'`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
+| kshell 无人值守驱动 | `Tools/kshell-ci/run-ci.sh` + `kshell_ci_driver.py`（魔法断点 `outb(0xDB,0x80)` + gdb 桩） | `Docs/CICD/kshell_magic_port.md` |
+| KVM 抓取（含 ring 打捞） | `Tools/kvm-run/kvm-run.sh` | `Tools/kvm-run/README.md` |
+| 调度器验收（截停后栈检查） | `Tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
+| 符号表（kshell 符号命令） | `make ksymbols` → `ksymbols.bin`；`build_utils/ksymbols_dumper` | `Docs/kshell_kernel_symbol_commands_design.md` |
+| KURD `src_loc` 解码 | `build_utils/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
+| 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
+| VM 启动（人类路径） | `VMtest.sh` | `Docs/CICD/kshell_magic_port.md` §3 |
+| 真机安装 / 一键 | `../installandtestonthismechain.sh`、`onekey_local_test.sh` | 同上 |
+
+**CI 隔离三纪律**（否则污染人类路径）：
+
+- CI 只动**副本**：`run-ci.sh` 复制 ESP → `efi_ci.img`、后补 `initramfs.ci.img`；
+  不写 `VMresources/efi_partion.img`、不改 `/boot/esp`、不改 `initramfs_config.json`。
+- 前端选择键 `kshell.frontend` 只活在后补的 `boot.cfg` 里，不进源配置。
+- 能力门双向自洽：人类镜像跑 patched QEMU 零变化；CI 镜像跑 stock QEMU 必须降级、绝不挂死。
 
 ---
 
