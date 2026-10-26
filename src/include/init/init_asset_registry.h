@@ -6,8 +6,8 @@
 // ════════════════════════════════════════════════════════════════
 // init_asset_registry_t — init.elf 侧资产树（handoff 清单）
 //
-// 与 kernel_mmu 树相互独立：
-//   kernel_mmu 树管"我映射了什么"（映射台账，kmmu_entry_t）
+// 与 init 侧资产树相互独立：
+//   mmu_partition 台账管"我映射了什么"（映射事实，vm_interval）
 //   资产树    管"我要交给 kernel.elf 什么"（handoff 清单，asset_entry_t）
 // 二者可覆盖同一物理资产（如 GS 复合体），但语义不同、互不依赖。
 // 同名资产两树同名——交叉溯源按 arg0（本名）匹配。

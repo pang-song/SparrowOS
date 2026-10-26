@@ -5,15 +5,18 @@
 // 任何物理地址（ACPI 表、HPET MMIO）都可当 VA 直接读；再用 init_gop 的
 // modify_access 把 HPET 页改成 UC（恒等映射下 VA==PA）。
 //
+// XSDT 不在这里重新爬 gST：Phase 1a 的 XSDT_prase() 已在窗口有效时把
+// XSDT 物理基址定格进 g_init_xsdt_pbase（见 init/init_xsdt.h）。
+//
 // 失败一律【静默】（无 HPET / period==0）：now_ts_us() 返回 0。
 // ════════════════════════════════════════════════════════════════
 #include "init/util/hpet_early.h"
 
-#include <efi.h>
-#include "firmware/gSTResloveAPIs.h"          // RSDP_struct / XSDT_Table / ACPI_Table_Header / HPET_SIGNATURE_UINT32
+#include "firmware/gSTResloveAPIs.h"          // XSDT_Table / ACPI_Table_Header / HPET_SIGNATURE_UINT32
 #include "arch/x86_64/core_hardwares/HPET.h"  // HPET::ACPItb::HPET_Table / reg_layout
 #include "arch/x86_64/init/page_table.h"      // modify_access
 #include "memory/memory_base.h"               // phymem_segment / pgaccess / KSPACE_RW_UC_ACCESS
+#include "init/init_xsdt.h"                   // g_init_xsdt_pbase
 
 namespace
 {
@@ -23,34 +26,12 @@ constexpr uint64_t FS_PER_US = 1000000000ull;   // 1 µs = 1e9 fs
 HPET::reg_layout::head_regs_t* g_hpet_regs = nullptr;
 uint64_t                       g_hpet_period_fs = 0;
 
-// 摸黑爬 ACPI：gST → ACPI20 GUID → RSDP → XSDT → "HPET" 表 → Base_Address
-void* acpi_find_hpet_base(BootInfoHeader* header)
+// 摸黑找 HPET 表：XSDT（全局已定格）→ 签名 "HPET" → Base_Address
+void* acpi_find_hpet_base()
 {
-    if (!header || !header->gST_ptr) return nullptr;
+    if (!g_init_xsdt_pbase) return nullptr;
 
-    auto* st = (EFI_SYSTEM_TABLE*)header->gST_ptr;
-    auto* ct = st->ConfigurationTable;
-    UINTN n  = st->NumberOfTableEntries;
-
-    const EFI_GUID acpi20 = ACPI_20_TABLE_GUID;
-    const uint8_t* g1 = (const uint8_t*)&acpi20;
-
-    uint64_t xsdt_pa = 0;
-    for (UINTN i = 0; i < n; ++i)
-    {
-        const uint8_t* g2 = (const uint8_t*)&ct[i].VendorGuid;
-        bool match = true;
-        for (size_t b = 0; b < sizeof(EFI_GUID); ++b)
-            if (g1[b] != g2[b]) { match = false; break; }
-        if (match)
-        {
-            auto* rsdp = (RSDP_struct*)ct[i].VendorTable;
-            if (rsdp && rsdp->Revision >= 2) { xsdt_pa = rsdp->XsdtAddress; break; }
-        }
-    }
-    if (!xsdt_pa) return nullptr;
-
-    auto* xsdt = (const XSDT_Table*)(uintptr_t)xsdt_pa;
+    auto* xsdt = (const XSDT_Table*)(uintptr_t)g_init_xsdt_pbase;
     uint64_t ec = (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(uint64_t);
     for (uint64_t i = 0; i < ec; ++i)
     {
@@ -64,9 +45,9 @@ void* acpi_find_hpet_base(BootInfoHeader* header)
 
 }  // namespace
 
-void init_hpet_early(BootInfoHeader* header)
+void init_hpet_early()
 {
-    void* base = acpi_find_hpet_base(header);
+    void* base = acpi_find_hpet_base();
     if (!base) return;                                   // 静默失败：没有 HPET
 
     // MMIO 改 UC（恒等映射下 VA==PA；失败也继续，QEMU/TCG 下 WB 可跑）

@@ -34,7 +34,8 @@ class occupied_property_table;
  *   - phymem_segments[]              ← 纯洁视图逐字拷贝（一等字段，原样穿越）
  *   - free_segs_descriptors_table[]  ← free_seg_descriptor_t{ in_pure_memview_idx,
  *                                      baseidx_in_memmap }（一等字段，索引式，无需重定位）
- *   - pages_arr mem 资产             ← mem_map 状态数组缓冲（vm_interval，kmmu 映射）
+ *   - pages_arr mem 资产             ← mem_map 状态数组缓冲（movable_file_entry_t，
+ *                                      纯物理描述符，phase_3b 不建页表映射）
  *   - fpa_bitmaps mem 资产           ← 纯预留池（零状态语义；池预算 3bit×总空闲页，
  *                                      调用方 free_ram_explore + pages_set(reserved) 预留并清零）
  *   不变量：phymem_segments 与纯洁视图同序同内容（禁止过滤/重排）；

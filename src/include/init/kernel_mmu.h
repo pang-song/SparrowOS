@@ -1,63 +1,261 @@
-#include "arch/x86_64/abi/pgtable45.h"
-#include "memory/memory_base.h"
-#include "init/page_allocator_v2.h"
-#include "lib/Ktemplats.h"
 #pragma once
-struct vinterval{
-    uint64_t phybase;
-    uint64_t vbase;
-    uint64_t size;    
-};
-struct kmmu_entry_t{
-    vm_interval interval;
-    char* property_name;
-    uint64_t flags;
+
+// ============================================================================
+// kernel_mmu.h — init.elf 侧页表管理（mmu_root / mmu_partition 新框架）
+//
+// 新框架：mmu_root / mmu_partition（三模板四实例）
+//   设计依据：Docs/init_v2/init_v4_mmu_root_partition_draft.md
+//     · 3 roots：init_tmp_table(adopt) / kernel_tmp_table(create) /
+//                panic_table(create)
+//     · 4 partitions：init / init.clone / kernel / panic
+//     · 1MB 高半单例只属于 kernel.elf；本文件不建模它。
+// legacy kernel_mmu / kmmu_entry_t / vinterval 已随 E2 换表改造退场
+//（历史见 git log，实现见 git show HEAD~ 之前的 src/init/kernel_mmu.cpp）。
+//
+// 约定：
+//   · 错误：loc_code_t（0 = 成功；失败 = SRC_LOC()）；
+//     构造函数带 loc_code_t* rc 出参，失败后对象为空壳，调用方不得使用。
+//   · 文档冻结：Docs/init_v2/init_v4_mmu_root_partition_draft.md 已冻结，
+//     本头文件继续迭代；与 draft 冲突处**以头文件为准**，代码落地后统一回写。
+//   · 页表页直接按物理地址访问（当前 bootloader 恒等映射加载，PA 即指针）；
+//     未来 loader 改为映射加载时再重新引入窗口抽象。
+//   · 本文件的类当前只在 init.elf 侧实现；kernel 侧用
+//     KspacePageTable / AddressSpace，不 include 本文件。
+//   · 生命周期：root/partition 对象是构造期工具，本轮放在 init_main 栈上
+//     （节点仍走 init 堆）。4.5-0 自裁会把 init 堆连同映像页翻回 free；
+//     之后不得再解引用任何对象。
+//     换表所需 PA（get_root()）必须在自裁前取到局部变量。
+// ============================================================================
+
+#include <stdint.h>
+#include "abi/src_loc.h"
+#include "memory/memory_base.h"
+#include "lib/Ktemplats.h"
+
+// ────────────────────────────────────────────────────────────
+// 1. 新框架 — 全局窗口 + 三模板配方
+// ────────────────────────────────────────────────────────────
+
+// 运行期物理访问窗口：全局变量，不再按 world 配置。
+//   boot 期 = arg1（loader 恒等窗）；
+//   phase 3b 收尾时改写为 phyaddr_window 资产的高半 VA。
+// 定义在 init 侧实现文件（M1 落地）。
+extern vaddr_t g_phy_window_vbase;
+
+// ── 三个 root 模板（调用侧组合；root/partition 都是“构造即实例”）──
+// T1 init_tmp_table:
+//   mmu_root r(cr3, &rc);                        // pml4_pa != 0 → adopt
+//   r.mark_foreign(0, 63);                      // loader 蹦床
+//   r.mark_foreign(256, 511);                   // 高半必须空，防误 claim
+//   mmu_partition P1(&r, 64, 255, &rc);
+//   P1.set_arena(align_up(image_end, 2M), 128T);
+//
+// T2 kernel_tmp_table:
+//   mmu_root r(0, &rc);                           // pml4_pa == 0 → 新建
+//   mmu_partition P2(*P1, &r, &rc);           // 全量 clone，同名锚点区间
+//   mmu_partition P3(&r, 256, 511, &rc);
+//   // phase 3a: P3.set_arena(kernel_vaddr_top, 0x1_0000_0000_0000)
+//   // phase 3b: g_phy_window_vbase = phyaddr_window_va
+//
+// T3 panic_table:
+//   mmu_root r(0, &rc);
+//   r.mark_foreign(256, 511);                   // 高半留空
+//   mmu_partition P4(&r, panic_slot_lo, panic_slot_hi, &rc);
+//
+// 四个 partition 实例：
+//   P1 init_partition       : init_tmp 的 [64..255]（adopt_entry + reserve）
+//   P2 init_partition.clone : kernel_tmp 的 [64..255]（全量 clone）
+//   P3 kernel_partition     : kernel_tmp 的 [256..511]（map 资产/窗口）
+//   P4 panic_partition      : panic 的低半（预铺 image/stub/stack/恒等窗）
+//
+// ────────────────────────────────────────────────────────────
+// 2. mmu_root — PML4 根 + 槽位
+// ────────────────────────────────────────────────────────────
+
+constexpr uint16_t MMU_PML4_SLOT_COUNT = 512;
+
+enum class slot_state : uint8_t {
+    free          = 0,
+    private_owned = 1,   // 由某个 partition 私有
+    foreign       = 2,   // loader 蹦床等：不可分配、不可回收
 };
 
-// ── kmmu_entry_t.flags 位定义 ──
-// TRANSIENT : 过渡期映射（identity map / kIMG 窗口），不进 handoff
-// PERSISTENT: 持久映射（log_buffer/GS/hdstacks/窗口/MMIO），交 kernel.elf 认领
-enum : uint64_t {
-    KMMU_ENTRY_FLAG_TRANSIENT  = 1ULL << 0,
-    KMMU_ENTRY_FLAG_PERSISTENT = 1ULL << 1,
+/**
+ * mmu_root 的职责边界：
+ *   · **构造即根表实例**：pml4_pa == 0 → 分配并清零一张新 PML4 页；
+ *     pml4_pa != 0 → adopt loader 现成根（不清零、不接管页的生命周期）。
+ *   · 页表页（含 panic 表）一律记 kernel_pgtable——内存里都是页表，
+ *     kernel.elf 的 BFS 也不会随意乱动页表页，不需要按世界分流状态
+ *     （world_kind 概念已废弃）。
+ *   · 只持有 PML4 PA、512 槽位状态；没有别的数据结构。
+ *   · 不持有 mmu_partition*；槽位按区间 claim / release，partition 析构归还。
+ *   · 不回收页表页：回收只经 unmap / 账本，不经过 root；析构什么都不 free。
+ *   · root 必须比所有 partition 活得久。
+ *   · 页表页按物理地址直接解引用（bootloader 恒等映射加载）；
+ *     映射加载落地后，访问窗口作为构造参数回到这里。
+ *
+ * 槽位是 per-root 的：不同 root 可以出现相同 PML4 槽号。
+ * init.elf 全程 PCID = 0，CR3 直接装 pml4_pa。
+ */
+class mmu_root {
+public:
+    mmu_root(const mmu_root&) = delete;
+    mmu_root& operator=(const mmu_root&) = delete;
+    ~mmu_root();
+
+    /**
+     * 唯一构造入口。rc 必须非空；失败时 *rc = SRC_LOC()。
+     *   · pml4_pa == 0：page_allocator_v2::free_ram_explore(1,12) 取 1 页并
+     *     清零，一律记 kernel_pgtable。
+     *   · pml4_pa != 0（adopt）：校验 PML4[256..511] 全空（F2），
+     *     不清零、不接管页的生命周期。
+     * 失败后对象为空壳（pml4_pa_ == 0），调用方检查 rc 后不得使用。
+     */
+    mmu_root(phyaddr_t pml4_pa, loc_code_t* rc);
+
+    phyaddr_t get_root() const { return pml4_pa_; }
+
+    // ── 槽位（区间即所有权，没有 owner token）──
+    // 把 [s,e] 标为 foreign：仅当当前全 free；adopt 后用于 [0..63] 与高半
+    loc_code_t mark_foreign(uint16_t s, uint16_t e);
+    // 把 [s,e] 收为 private_owned：仅当当前全 free；冲突返回 SRC_LOC()
+    loc_code_t claim_slots(uint16_t s, uint16_t e);
+    // 归还 [s,e]（partition 析构传自己的锚点区间）；幂等
+    loc_code_t release_slots(uint16_t s, uint16_t e);
+    // idx 必须 <512；越界返回 free（仅调试 / 断言用）
+    slot_state slot_state_at(uint16_t idx) const;
+
+    // ── CR3 ──
+    // 只比较物理基址：屏蔽 bit63 no-flush；PCID 恒 0，仍防御性屏蔽低 12 位
+    bool is_using_this_cpu() const;
+    // 前置条件：调用点（切换指令 / 栈 / 下一条指令）在目标根里可译。
+    loc_code_t load_on_this_cpu() const;
+
+private:
+    phyaddr_t  pml4_pa_ = 0;
+    slot_state slots_[MMU_PML4_SLOT_COUNT] = {};   // 0 == free
 };
 
-// 红黑树比较器：仅按 property_name 字典序（strcmp_in_kernel），定义在 kernel_mmu.cpp
-int kmmu_entry_name_cmp(const kmmu_entry_t& a, const kmmu_entry_t& b);
+// ────────────────────────────────────────────────────────────
+// 3. mmu_partition — 根内一段私有 PML4 槽 + 台账 + VA 分配
+// ────────────────────────────────────────────────────────────
 
-enum arch_enums{
-    x86_64_PGLV4,
-    x86_64_PGLV5
-};
-using phyaddr_t = uint64_t;
-struct mem_interval;
-class kernel_mmu{
-        uint16_t arch_specify;//暂时只支持x86_64_PGLV4
-        void*root_table;//根表,物理地址
-        class mmu_specify_allocator{
-            // 页表分配器：直接消费纯静态 page_allocator_v2（首个采用者）。
-            // 每张页表页即时 free_ram_explore(1,12) + pages_set(kernel_pinned)，
-            // mem_map 账本是唯一记账且可穿越至 kernel.elf，由内核端回收所有页表。
-            // init.elf 侧 unmap 也会适时 free 空页表页回账本（pages_set free）。
-            public:
-            // 从 v2 分配器取 1 页 4KB；失败返回 nullptr
-            static void* alloc();
-            // 归还 1 页 4KB 回 v2 分配器
-            static void free(void* page);
-        };
-        mmu_specify_allocator*pgallocator;
-        // 名字锚点映射台账：以 property_name 字典序为键。
-        // 条目自带 interval + flags，map/unmap/lookup 均围绕 kmmu_entry_t。
-        Ktemplats::RBTree<kmmu_entry_t, kmmu_entry_name_cmp> m_tree;
-    public:
-        kernel_mmu(arch_enums arch_specify);
-        // 工厂：pbase/vbase/size → vm_interval（vpn/ppn/npages），免调用点手拼错位
-        static kmmu_entry_t make_entry(phyaddr_t pbase, vaddr_t vbase, uint64_t size,
-                                       pgaccess access, const char* name, uint64_t flags = 0);
-        int map(const kmmu_entry_t& entry);
-        int unmap(const char* property_name);
-        const kmmu_entry_t* lookup(const char* property_name) const;
-        phyaddr_t get_root_table_base();
-        mem_interval get_self_alloc_interval();
-        
+// 台账 = vm_interval 红黑树；比较函数复用 kernel 侧 kspace_vm_table 的
+// VM_desc_cmp 约定（[start,end) 重叠即同键 → insert 自动拒绝重叠）。
+// 这里是 vm_interval 的重载（定义在 kernel_mmu.cpp，M1 落地），
+// 与 AddresSpace.h 的 VM_DESC 版本同名同语义。
+int VM_desc_cmp(const vm_interval& a, const vm_interval& b);
+
+// 组合用法（kspace_vm_table 是私有继承 RBTree，这里只持一个成员）
+using ledger_t = Ktemplats::RBTree<vm_interval, VM_desc_cmp>;
+
+/**
+ * mmu_partition 的职责边界：
+ *   · **构造即占位**：claim root 的 [slot_lo..slot_hi] 私有槽；arena 默认
+ *     = 锚点完整 VA 区间，调用方 set_arena() 收窄；
+ *   · 台账是**组合**的 vm_interval 红黑树（VM_desc_cmp 约定），没有包装
+ *     结构、没有 role/过滤器；
+ *   · 只拥有锚点以下的私有页表页；v1 没有 shared PDPT view；
+ *   · 不拥有 root；root 必须比 partition 活得久；
+ *   · 析构 = 按锚点区间归还槽位 + 清台账；不 free 页表页。
+ *     页表页的回收：unmap 显式回收；跨世界交给 kernel BFS；panic 永不回收。
+ *   · 构造失败（rc 非 0）时锚点保持无效哨兵，析构不会误归还别人的槽。
+ *
+ * v1 约束：
+ *   · 只支持 PGLV4；
+ *   · 页表页按物理地址直接解引用（bootloader 恒等映射）；
+ *   · unmap 只接受“台账区间起点、整段解除”；
+ *   · 锚点必须是私有 PML4 槽区间，不跨共享 PDPT。
+ */
+class mmu_partition {
+public:
+    mmu_partition(const mmu_partition&) = delete;
+    mmu_partition& operator=(const mmu_partition&) = delete;
+    ~mmu_partition();
+
+    /**
+     * 新建私有分区：claim root 的 [slot_lo..slot_hi]。
+     * rc 必须非空；失败时对象为空壳，调用方不得使用。
+     */
+    mmu_partition(mmu_root* root, uint16_t slot_lo, uint16_t slot_hi,
+                  loc_code_t* rc);
+
+    /**
+     * 深拷贝构造：只有 init_partition 一个克隆场景，不搞过度设计的过滤。
+     *   · 在 dst root 的**同名锚点区间**（src.slot_lo..slot_hi）上重铺；
+     *   · 台账全量复制：真实映射逐条重铺页表（数据页共享，PTE 指向源的
+     *     同一批物理页）；圈地条目（access 全零）原样登记；
+     *   · 逐条目 map，绝不合并相邻条目（guard 洞必须保持 not-present）；
+     *   · 失败回滚：已建页表页 + 台账 + 目标槽位全部释放。
+     * rc 必须非空。
+     */
+    mmu_partition(const mmu_partition& src, mmu_root* dst, loc_code_t* rc);
+
+    // ── 映射 ──
+    // 纯圈地（access 全零）请走 reserve()；range 必须完整落在锚点 VA 区间内，
+    // 可跨多个 PML4 槽（实现按槽循环）；重叠、越界、非法 access 返回
+    // SRC_LOC()。失败必须回收本次新建的页表页。
+    // 新建页表页一律记 kernel_pgtable（含 panic 表，无按世界分流）。
+    loc_code_t map(const vm_interval& entry);
+
+    // T1 专用：登记 loader 已建好的映射；**不建页表、不分配**。
+    // 只做锚点/重叠校验；debug 下可 walk 验证 VA→PA 与 entry 一致。
+    // P1 的 image/window 走这里，不能用 map（那会重铺 loader 的表）。
+    loc_code_t adopt_entry(const vm_interval& entry);
+
+    // 只登记 VA（guard / 圈地），不建页表；size 必须 4K 对齐且非零。
+    // 台账里以 access 全零的 vm_interval 入树——圈地/真实映射无需额外字段区分。
+    loc_code_t reserve(vaddr_t base, uint64_t size);
+
+    /**
+     * 在分区 arena 内分配 VA 并映射。
+     *   · req.vpn 必须为 0（哨兵），req.ppn/npages/access 必须有效；
+     *   · 从 arena_base 起按台账做 gap search（跳过已映射/圈地区间），
+     *     选 VA 时按 pbase 的 1GB/2MB 同余尽量对齐，以允许大页；
+     *   · 成功时 *vbase_out = 选中的 VA，台账已入树；
+     *   · vbase_out 必须非空。
+     */
+    loc_code_t vbase_alloc_map(const vm_interval& req, vaddr_t* vbase_out);
+
+    // v1：base 必须等于台账区间的起点；整段解除。
+    // 回收空 PT/PD（私有锚点也可回收 PDPT）；TLB 失效见 kernel_mmu.cpp。
+    loc_code_t unmap(vaddr_t base);
+
+    // ── 查询 ──
+    // 返回包含 addr 的台账条目；无则 nullptr（含 guard 圈地）。
+    // 返回指针在下次修改台账前有效。
+    const vm_interval* lookup(vaddr_t addr) const;
+    mmu_root* root() const { return root_; }
+    uint16_t slot_lo() const { return slot_lo_; }
+    uint16_t slot_hi() const { return slot_hi_; }   // 闭区间
+    vaddr_t arena_base() const { return arena_base_; }
+    vaddr_t arena_limit() const { return arena_limit_; }   // exclusive
+
+    // arena 必须落在锚点 VA 区间内；base < limit；4K 对齐。
+    //   P1→image_end..128T；P3→kernel_vaddr_top..2^48。
+    loc_code_t set_arena(vaddr_t base, vaddr_t limit);
+
+    // 封印后拒绝 map/adopt_entry/reserve/unmap/vbase_alloc_map。
+    //   P1: E2 后；P2: E2 后；P3: E3 交接后；P4: 预铺完成后。
+    void seal();
+    bool sealed() const { return sealed_; }
+
+    // PML4 槽号 → 锚点 VA 基址（处理高半 canonical 符号扩展）
+    static vaddr_t pml4_idx_to_vbase(uint16_t idx) {
+        vaddr_t v = static_cast<vaddr_t>(idx) << 39;
+        if (idx >= 256) v |= 0xFFFF000000000000ULL;
+        return v;
+    }
+
+private:
+    // 仅构造失败回滚：逐条 unmap 已入账条目（会回收空 PT/PD）
+    void rollback_mappings();
+
+    mmu_root*  root_ = nullptr;
+    uint16_t   slot_lo_ = MMU_PML4_SLOT_COUNT;   // 无效哨兵：构造失败 ⇒ 析构不归还
+    uint16_t   slot_hi_ = 0;
+    ledger_t   ledger_{};
+    vaddr_t    arena_base_ = 0;
+    vaddr_t    arena_limit_ = 0;
+    bool       sealed_ = false;
 };

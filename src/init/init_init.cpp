@@ -1,6 +1,5 @@
 #include "abi/boot.h"
 #include "abi/asset_names.h"
-#include "init/load_kernel.h"
 #include "init/init_asset_registry.h"
 #include "init/page_allocator_v2.h"
 #include "init/occupied_property_table.h"
@@ -21,12 +20,11 @@
 #include "arch/x86_64/abi/pt_regs.h"
 #include "arch/x86_64/boot.h"          // x86_specify_init_to_kernel_info
 #include "firmware/gSTResloveAPIs.h"   // RSDP_struct, ACPI_20_TABLE_GUID
-#include "arch/x86_64/init/page_table.h"// modify_access
+#include "init/init_xsdt.h"            // g_init_xsdt_pbase（Phase 1a 全局定格）
 #include "memory/memory_base.h"
 #include "init/init_phase_ctx.h"
 #include "init/phase_3.h"
 #include "init/init_heap_v3.h"
-#include "sys/io.h"
 void wrmsr_func(uint32_t offset, uint64_t value)
 {
     uint32_t value_high=(value>>32)&0xffffffff, value_low=value&0xffffffff; 
@@ -53,95 +51,84 @@ static constexpr uint64_t KERNEL_INIT_RFLAGS = 0x002;
 static constexpr uint64_t INIT_TO_KERNEL_MAGIC = 0x494E494B524E4C48ULL; // "INIKRNLH"
 
 // ============================================================================
-// VA 分配器状态（唯一保留的文件级全局）
+// 运行期物理访问窗口（声明见 init/kernel_mmu.h）
 // ============================================================================
-// g_va_alloc_base 定义见下方（Phase 3b 注释块前），声明在 init/phase_3.h
+// boot 期 = loader 恒等窗的语义（本文件不起作用）；phase_3b 建好 phyaddr_window
+// 资产后把它改写为该资产的高半 VA。放在文件级全局是刻意的：
+// 全局裸指针零动态初始化，不违反"禁止全局 C++ 构造"纪律。
+vaddr_t g_phy_window_vbase = 0;
 
 // ── BSS: 堆位图 ──
 // flat bitmap: 1 bit = 8B，2MB 堆 → 2MB/8 = 262144 bits = 32KB
 static constexpr uint64_t HEAP_BITMAP_BITS  = 1ull << 18;   // 262144
 static constexpr uint64_t HEAP_BITMAP_BYTES = HEAP_BITMAP_BITS / 8;
 alignas(64) static uint8_t s_heap_bitmap[HEAP_BITMAP_BYTES];
-uint64_t va_alloc(uint64_t size,uint8_t align_log2){
-    if (align_log2 < 12) {
-        align_log2 = 12;
+
+// XSDT 物理基址：boot 期单次解析、跨阶段只读（声明与理由见 init/init_xsdt.h）
+phyaddr_t g_init_xsdt_pbase = 0;
+
+// ============================================================================
+// Phase 1a: XSDT 打捞（摸黑段，整机生命周期内只解析一次）
+// ============================================================================
+// 原 init_memory_early 里真正属于"打捞"的只有这一段：在 UEFI 运行时服务 /
+// 恒等映射仍然可用时，从 gST 的 ConfigurationTable 取出 ACPI 2.0 RSDP，再拿到
+// XSDT 物理基址。结果落全局 g_init_xsdt_pbase（声明见 init/init_xsdt.h）。
+//
+// 为什么必须在 GOP/HPET 之前：v4 改成非恒等映射后，RSDP 的 VendorTable 与
+// XSDT 本身都不再是"PA 可直接当 VA 解引用"的对象；只有在 init 世界窗口
+// （当前是 loader 建的全物理恒等映射）仍然有效时才能安全打捞。打捞一次、
+// 定格成 PA，后续消费者（hpet_early / phase 3b / 穿越给 kernel 的标量资产）
+// 只读这个 PA，不再重复爬表。
+static void XSDT_prase(BootInfoHeader* header) {
+    g_init_xsdt_pbase = 0;
+    if (!header || !header->gST_ptr) {
+        init_printk("XSDT: gST unavailable");
+        return;
     }
-    if(g_va_alloc_base==0)return 0;
-    uint64_t alignment = 1ULL << align_log2;
-    uint64_t res=align_down(g_va_alloc_base, alignment);
-    g_va_alloc_base += size;
-    return res;
-}
-// ============================================================================
-// Phase 1: 输出器 + 堆
-// ============================================================================
-static loc_code_t init_io_and_heap(BootInfoHeader* header) {
-    // 初始化 V3 伴侣堆 (BCB-based, 单线程, 无锁)
-    uint64_t heap_sz = (uint64_t)&__init_heap_end - (uint64_t)&__init_heap_start;
-    g_init_heap.linktime_init((vaddr_t)&__init_heap_start,
-                              (uint32_t)heap_sz,
-                              (vaddr_t)s_heap_bitmap);
-    // pass-through: 初始化 GOP
-    for (uint64_t i = 0; i < header->pass_through_device_info_count; i++) {
-        if (header->pass_through_devices[i].device_info == PASS_THROUGH_DEVICE_GRAPHICS_INFO) {
-            auto* gfx = (GlobalBasicGraphicInfoType*)header->pass_through_devices[i].specify_data;
-            InitGop::Init(gfx);
-            break;
-        }
-    }
-    init_textconsole::Init(
-        (const unsigned char*)ter16x32_data, {16, 32}, 0xFFFFFFFF, 0xFF000000);
-    serial_init_stage1();
 
-    // 摸黑时基：HPET（phase1 已在恒等映射下，直接爬 ACPI + 编程；失败静默）
-    init_hpet_early(header);
-    // 日志环：.ringlog 段（2M）绑定后背靠 DmesgRingBuffer_v2
-    // 长度用【段符号相减】算——INIT_RING_SIZE 是链接器符号，当 C 值用会误读该地址内容
-    init_ring_bind((void*)&__init_ringlog_start,
-                   (uint64_t)&__init_ringlog_end - (uint64_t)&__init_ringlog_start);
-
-    // 日志：init_printk 全面接管（bsp_kout 已不再用于输出）
-    init_printk("Phase 1: I/O + heap ready");
-    return 0;
-}
-
-// ============================================================================
-// Phase 2: 内存准备 → 返回 ctx_early_mem
-// ============================================================================
-static ctx_early_mem init_memory_early(BootInfoHeader* header) {
-    ctx_early_mem em = {};
-
-    // 2a. 解析 XSDT (UEFI memory 尚可访问)
-    if (header->gST_ptr) {
-        auto* st = (EFI_SYSTEM_TABLE*)header->gST_ptr;
-        auto* ct  = st->ConfigurationTable;
-        UINTN n   = st->NumberOfTableEntries;
-        const EFI_GUID acpi20 = ACPI_20_TABLE_GUID;
-        const uint8_t* g1 = (const uint8_t*)&acpi20;
-        for (uint64_t i = 0; i < n; i++) {
-            const uint8_t* g2 = (const uint8_t*)&ct[i].VendorGuid;
-            bool match = true;
-            for (size_t b = 0; b < sizeof(EFI_GUID); b++)
-                if (g1[b] != g2[b]) { match = false; break; }
-            if (match) {
-                auto* rsdp = (RSDP_struct*)ct[i].VendorTable;
-                if (rsdp && rsdp->Revision >= 2) {
-                    em.xsdt_base = rsdp->XsdtAddress;
-                    break;
-                }
+    auto* st = (EFI_SYSTEM_TABLE*)header->gST_ptr;
+    auto* ct  = st->ConfigurationTable;
+    UINTN n   = st->NumberOfTableEntries;
+    const EFI_GUID acpi20 = ACPI_20_TABLE_GUID;
+    const uint8_t* g1 = (const uint8_t*)&acpi20;
+    for (uint64_t i = 0; i < n; i++) {
+        const uint8_t* g2 = (const uint8_t*)&ct[i].VendorGuid;
+        bool match = true;
+        for (size_t b = 0; b < sizeof(EFI_GUID); b++)
+            if (g1[b] != g2[b]) { match = false; break; }
+        if (match) {
+            auto* rsdp = (RSDP_struct*)ct[i].VendorTable;
+            if (rsdp && rsdp->Revision >= 2) {
+                g_init_xsdt_pbase = rsdp->XsdtAddress;
+                break;
             }
         }
     }
-    if (em.xsdt_base)
-        init_printk("XSDT at phys 0x%lx", (unsigned long)em.xsdt_base);
+
+    if (g_init_xsdt_pbase)
+        init_printk("XSDT at phys 0x%lx", (unsigned long)g_init_xsdt_pbase);
     else
         init_printk("ACPI 2.0 XSDT not found");
+}
+
+// ============================================================================
+// Phase 1b: 物理内存底座（原 Phase 2 的 2b~2e）→ 返回 ctx_early_mem
+// ============================================================================
+// 只做"物理事实表"三件事：EFI 描述符 → 冻结 pure view → 占用声明单 →
+// page_allocator_v2。不碰任何 MMIO / 输出设备。
+// 为什么必须排在 GOP/HPET 之前：这两者的物理区间（帧缓冲 / HPET MMIO）在 v4
+// 下要先经 init 世界页表映射，而页表页要从本函数产出的 allocator 里拿；当前
+// 恒等映射下不需要映射，但顺序已按 v4 收敛。
+static ctx_early_mem init_memory_base(BootInfoHeader* header) {
+    ctx_early_mem em = {};
+
+    // XSDT 已在 Phase 1a 打捞进全局，本函数只负责物理内存事实表。
 
     // 2b. basic_allocator 自举：EFI 描述符 → 冻结的 pure view（唯一物理事实表）
     int r = basic_allocator::Init(header->memory_map_ptr, header->memory_map_entry_count);
     if (r != 0) { init_printk("basic_allocator::Init failed: %x", (unsigned)r); init_fatal::halt(SRC_LOC()); }
 
-    // 2c. 占用声明单 —— phase 2 里"谁占了什么、什么语义"的唯一一份声明。
+    // 2c. 占用声明单 —— Phase 1b 里"谁占了什么、什么语义"的唯一一份声明。
     //     顺序不可变：先声明 → 回灌 EFI 链表（给 pages_alloc 导航）→ 挖缓冲并物化。
     //     重构前这三处是 raw pages_set 各写一遍（2c/2d/init() 内部），本表把它们收成一份。
     //     语义态：init 的临时财产（不穿越，4.5 归还 free）→ init_tmp_property。
@@ -221,7 +208,62 @@ static ctx_early_mem init_memory_early(BootInfoHeader* header) {
     }
     // occ 在此析构：此后占用事实只存在于 mem_map，EFI 类型只存在于 pure view。
 
-    init_printk("Phase 2: memory ready, free pages=%lu", (unsigned long)page_allocator_v2::free_page_count());
+    init_printk("Phase 1b: memory base ready, free pages=%lu",
+                (unsigned long)page_allocator_v2::free_page_count());
+    return em;
+}
+
+// ============================================================================
+// Phase 1: I/O + MMU（编排：摸黑段 → 输出设备 / 时基）
+// ============================================================================
+// 函数名里的 "mmu" 是 v4 的目标形态：非恒等映射后，GOP 帧缓冲与 HPET MMIO
+// 都必须先经 init 世界页表映射，而页表页来自 Phase 1b 的内存底座。当前
+// init.ld + 全物理恒等映射下，建立映射还不是必需步骤，但执行顺序已按 v4 收敛：
+//
+//   堆 → UART（端口 I/O，不依赖页表）→ 日志环 → XSDT 打捞 → 内存底座
+//      → GOP / 文本控制台 → HPET 摸黑时基
+//
+// "摸黑"指 GOP / HPET 时基尚未就绪：此段日志只靠 UART + 日志环。
+static ctx_early_mem init_io_and_mmu(BootInfoHeader* header) {
+    // 1. V3 伴侣堆（BCB-based，单线程，无锁）：内存底座里 page_allocator_v2
+    //    的区间数组就 new 在这里，必须先立。
+    uint64_t heap_sz = (uint64_t)&__init_heap_end - (uint64_t)&__init_heap_start;
+    g_init_heap.linktime_init((vaddr_t)&__init_heap_start,
+                              (uint32_t)heap_sz,
+                              (vaddr_t)s_heap_bitmap);
+
+    // 2. UART：纯端口 I/O，不依赖页表/分配器。先立它，摸黑段才有可读日志。
+    serial_init_stage1();
+
+    // 3. 日志环：.ringlog 段（2M）绑定后背靠 DmesgRingBuffer_v2。
+    //    长度用【段符号相减】算——INIT_RING_SIZE 是链接器符号，当 C 值用会误读该地址内容。
+    init_ring_bind((void*)&__init_ringlog_start,
+                   (uint64_t)&__init_ringlog_end - (uint64_t)&__init_ringlog_start);
+
+    // 4. 摸黑段：XSDT 打捞 + 物理内存底座。两者都必须在任何 MMIO 设备
+    //    （GOP 帧缓冲 / HPET）之前完成。
+    XSDT_prase(header);
+    ctx_early_mem em = init_memory_base(header);
+
+    // 5. 内存底座就绪后，才允许碰 MMIO / 输出设备。
+    //    pass-through: 初始化 GOP
+    for (uint64_t i = 0; i < header->pass_through_device_info_count; i++) {
+        if (header->pass_through_devices[i].device_info == PASS_THROUGH_DEVICE_GRAPHICS_INFO) {
+            auto* gfx = (GlobalBasicGraphicInfoType*)header->pass_through_devices[i].specify_data;
+            InitGop::Init(gfx);
+            break;
+        }
+    }
+    init_textconsole::Init(
+        (const unsigned char*)ter16x32_data, {16, 32}, 0xFFFFFFFF, 0xFF000000);
+
+    // 摸黑时基：HPET。当前恒等映射下可按 PA 直接访问 ACPI 表与 MMIO；
+    // v4 非恒等后，这里要先经 init 世界页表映射 HPET 页。
+    // XSDT 由 Phase 1a 全局定格，hpet_early 不再重复爬 gST。
+    init_hpet_early();
+
+    // 日志：init_printk 全面接管（bsp_kout 已不再用于输出）
+    init_printk("Phase 1: I/O + MMU ready (memory base + GOP + HPET)");
     return em;
 }
 
@@ -229,9 +271,9 @@ static ctx_early_mem init_memory_early(BootInfoHeader* header) {
 // Phase 2.5: initramfs 原位锚定（不再高位搬迁）
 // ============================================================================
 // 旧版 relocate_initramfs 把 initramfs 从 UEFI 加载处搬到 BCB 新分配区。
-// 现改为直接引用 UEFI 加载位置 + mark_used 钉住：loaded 文件已在 phase 2 的
+// 现改为直接引用 UEFI 加载位置 + mark_used 钉住：loaded 文件已在 Phase 1b 的
 // 声明单里登记为 init_tmp_property，此处把 initramfs 升格为 kernel_file_property
-// （状态演化，不是重复声明——声明单在 phase 2 结束就析构了，这里是 mem_map 上的
+// （状态演化，不是重复声明——声明单在 Phase 1b 结束就析构了，这里是 mem_map 上的
 // 状态覆盖）。
 static void initramfs_mark_used(BootInfoHeader* header, ctx_early_mem* em) {
     loaded_file_entry* ramfs = nullptr;
@@ -265,12 +307,11 @@ static void initramfs_mark_used(BootInfoHeader* header, ctx_early_mem* em) {
     init_printk("initramfs in-place: base=0x%lx size=0x%lx",
                 (unsigned long)em->ramfs_base, (unsigned long)em->ramfs_size);
 }
-uint64_t g_va_alloc_base=0;
 
 // ============================================================================
 // Phase 4 (串行): 构建 init_to_kernel_header_v2（extern，定义在 info_fill.cpp）
 // ============================================================================
-// 签名：kmmu / iv 已移除（v2 不需要——一等字段只剩 phymem_segments /
+// 签名：分区台账 / iv 已移除（v2 不需要——一等字段只剩 phymem_segments /
 // properties_table / free_segs_descriptors_table，其余全部走资产注册表）。
 extern phyaddr_t build_init_to_kernel_header(
     phyaddr_t                pkt_pbase,
@@ -282,7 +323,11 @@ extern phyaddr_t build_init_to_kernel_header(
 // ============================================================================
 // Phase 4.5 (自裁 → CR3 切换 → gs_complex_load_gdt_tss → iretq)
 // ============================================================================
-static void phase_45_finalize(kernel_mmu* kmmu, phyaddr_t info_pbase,
+// kernel_root_pa：kernel_tmp_table 的根表物理基址。刻意按值传入而不是传对象指针
+// ——对象是构造期工具，4.5-0 自裁会把 init 堆翻回 free；根 PA 必须在自裁**之前**
+// 取到调用点的局部变量再交进来（旧写法在自裁后才 kmmu->get_root_table_base()，
+// 属于 use-after-free，本次一并修正）。
+static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t info_pbase,
                               const ctx_intervals* iv, uint64_t entry_vaddr,
                               BootInfoHeader* header) {
     // ── E2 换乘参数：arg0 / arg1（D2 拍板，见
@@ -338,7 +383,8 @@ static void phase_45_finalize(kernel_mmu* kmmu, phyaddr_t info_pbase,
     // 4.5-1: CR3
     // 回收职能由 mem_map 账本（page_allocator_v2 状态数组，pages_arr mem 资产）接替，
     // kernel 收养账本后按每页状态正常回收。
-    phyaddr_t root = kmmu->get_root_table_base();
+    // 根 PA 来源已换成 init_main 在自裁前取出的局部量（对象此时已不可解引用）。
+    const phyaddr_t root = kernel_root_pa;
     init_printk("Phase 4.5: CR3 <- 0x%lx", (unsigned long)root);
     asm volatile("sfence");
     asm volatile("mov %0, %%cr3" :: "r"(root) : "memory");
@@ -424,24 +470,50 @@ static void phase_45_finalize(kernel_mmu* kmmu, phyaddr_t info_pbase,
 // init — 主入口
 // ============================================================================
 extern "C" void init_main(BootInfoHeader* header) {
-    if (init_io_and_heap(header) != 0) init_fatal::halt(SRC_LOC());    
-    auto em = init_memory_early(header);
-    if (!em.xsdt_base && /* memory early 出错检测 */ 0) init_fatal::halt(SRC_LOC());
-    // 注意: init_memory_early 返回空 struct 时 xsdt_base=0 属于正常（ACPI 找不到），
-    // 不 halt。只有 basic_allocator/page_allocator 失败才会内部 halt。
+    // Phase 1：摸黑段（XSDT + 物理内存底座）→ I/O（UART/GOP/HPET）。
+    // XSDT 找不到 = ACPI 2.0 缺失，属正常（全局保持 0），不 halt；
+    // 内存底座失败则在 init_memory_base 内部 init_fatal::halt。
+    auto em = init_io_and_mmu(header);
 
     // Phase 2.5：initramfs 不再高位搬迁——原位 mark_used 钉住，直接引用 UEFI 加载位置
     initramfs_mark_used(header, &em);
 
-    // Phase 3a + 3b 共享同一 KMMU，由 Phase 3a 初始化，Phase 3b 使用
-    kernel_mmu* kmmu = new kernel_mmu(arch_enums::x86_64_PGLV4);
+    // ── 新框架三件套：一个 root + 两块私有分区（E2 换表的全部页表资产）──
+    // 三个对象都住在 init_main 的栈上：它们是"构造期工具"，用到 phase_4.5 换表为止；
+    // 4.5-0 自裁会把 init 堆翻回 free，此后任何对象都不得再被解引用（根 PA 会提前
+    // 取到局部量）。分配器必须已就绪 —— 放在 Phase 1b 之后正是这个原因。
+    //
+    //   kernel_tmp_table : 新的 boot 根（T2 模板），pml4_pa==0 → 构造内自建 PML4
+    //   init_partition   : 槽 [0..63]（VA [0,32T)）—— 低段恒等 RWX 的暂时性替代品，
+    //                      让 init 在 E2 换 CR3 后继续靠 VA==PA 跑到 kernel 入口
+    //   kernel_partition : 槽 [256..511]（高半 [0xFFFF800000000000, 2^48)）——
+    //                      kernel.elf 四段 + 高半资产的精细映射
+    //   槽 [64..255] 保持 free：将来 E2 的 P1→P2 精确克隆区（本次不做克隆、不做 P1）
+    loc_code_t mmu_rc = 0;
+    mmu_root kernel_tmp_table(0, &mmu_rc);
+    if (mmu_rc != 0) {
+        init_printk("kernel_tmp_table create fail loc=%lx", (unsigned long)mmu_rc);
+        init_fatal::halt(SRC_LOC());
+    }
+    mmu_partition init_partition(&kernel_tmp_table, 0, 63, &mmu_rc);
+    if (mmu_rc != 0) {
+        init_printk("init_partition claim fail loc=%lx", (unsigned long)mmu_rc);
+        init_fatal::halt(SRC_LOC());
+    }
+    mmu_partition kernel_partition(&kernel_tmp_table, 256, 511, &mmu_rc);
+    if (mmu_rc != 0) {
+        init_printk("kernel_partition claim fail loc=%lx", (unsigned long)mmu_rc);
+        init_fatal::halt(SRC_LOC());
+    }
+    init_printk("MMU: root=0x%lx init[0..63] kernel[256..511]",
+                (unsigned long)kernel_tmp_table.get_root());
 
     // 资产树（handoff 清单）显式构造——全局裸指针零动态初始化
     g_asset_registry = new init_asset_registry_t();
 
     // BootInfoHeader 的 GOP 元信息 → 资产表（gop_info 结构体，通用 blob：尺寸随名字
     // 携带 0x20 = sizeof(GlobalBasicGraphicInfoType)）。纯 boot 信息提取，不依赖
-    // kmmu/iv，注册表就绪即可登记。
+    // 分区/iv，注册表就绪即可登记。
     for (uint64_t i = 0; i < header->pass_through_device_info_count; i++) {
         if (header->pass_through_devices[i].device_info != PASS_THROUGH_DEVICE_GRAPHICS_INFO) continue;
         auto* gfx = (GlobalBasicGraphicInfoType*)header->pass_through_devices[i].specify_data;
@@ -455,9 +527,12 @@ extern "C" void init_main(BootInfoHeader* header) {
     }
 
     uint64_t entry_vaddr = 0;
-    if (phase_3a_load_kernel(kmmu, &em, header, &entry_vaddr) != 0) init_fatal::halt(SRC_LOC());
+    vaddr_t  kernel_vaddr_top = 0;   // phase_3a 产出 → phase_3b 的 P3 arena 起点
+    if (phase_3a_load_kernel(&kernel_partition, &em, header, &entry_vaddr,
+                             &kernel_vaddr_top) != 0) init_fatal::halt(SRC_LOC());
     ctx_intervals iv;
-    if (phase_3b(kmmu, header, &em, &iv) != 0) init_fatal::halt(SRC_LOC());
+    if (phase_3b(&kernel_tmp_table, &kernel_partition, &init_partition,
+                 kernel_vaddr_top, header, &em, &iv) != 0) init_fatal::halt(SRC_LOC());
     
     // Phase 4: 构造 v2 信息包
     // 包物理页由 page_allocator_v2 分配（free_ram_explore + pages_set 提交），
@@ -483,6 +558,10 @@ extern "C" void init_main(BootInfoHeader* header) {
                 (unsigned)header->logical_processor_count);
 
     // Phase 4.5
-    phase_45_finalize(kmmu, pkt, &iv, entry_vaddr, header);
+    // 根 PA 必须在 4.5-0 自裁（发生在 phase_45_finalize 内部）**之前**取出：
+    // 那之后对象/堆都不允许再解引用（旧写法在自裁后才取根 PA，是 use-after-free）。
+    const phyaddr_t kernel_root_pa = kernel_tmp_table.get_root();
+    if (kernel_root_pa == 0) { init_printk("kernel root PA lost"); init_fatal::halt(SRC_LOC()); }
+    phase_45_finalize(kernel_root_pa, pkt, &iv, entry_vaddr, header);
     init_fatal::halt(SRC_LOC());
 }

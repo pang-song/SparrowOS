@@ -7,15 +7,17 @@
 #include <elf.h>
 
 // ============================================================================
-// Phase 3a (串行): kernel.elf 解包 → 精确狙击 4 段进 kmmu → 产出进资产容器
+// Phase 3a (串行): kernel.elf 解包 → 精确狙击 4 段 map 进 kernel_partition →
+//                  产出进资产容器
 // ============================================================================
 //
 // 本函数是纯"产出方"：产物全部进资产容器（隐式状态）。
 // 失败语义统一为 fatal：任一环节出错（无 initramfs / ELF 损坏 / OOM / 段缺失 /
-// kmmu 失败 / 资产重复）都直接 init_fatal::halt(SRC_LOC())，仅成功路径返回 0。
+// 分区 map 失败 / 资产重复）都直接 init_fatal::halt(SRC_LOC())，仅成功路径返回 0。
 //   - 四段 kernel_code/data/rodata/bss → "kernel_* mem"（vm_interval desc）
 //   - kIMG（kernel.elf 瞬态文件映像）→ "kimg movable"（movable_file_entry_t desc）
 //   - 入口点 → 经 entry_vaddr_out 直出（init 内部消费，不进 handoff 资产注册表）
+//   - 四段最高 VA → 经 kernel_vaddr_top_out 直出（init_main 转交 phase_3b set_arena）
 // ctx/header 管线退居幕后（偶然复杂度），调用点从容器按 arg0 取资产。
 //
 // 设计：
@@ -23,16 +25,18 @@
 //   2. 不再遍历所有 PT_LOAD 加载；按段名精确命中 4 个段：
 //        .text(.text_main) / .data / .rodata / .bss
 //      每段三关：名字匹配 → 确认在 PT_LOAD 内 → is_kernel_address 确认内核区间
-//   3. 独立分配物理页 + 拷贝/清零 + 进入 kmmu（kernel_code/data/rodata/bss 名字）
+//   3. 独立分配物理页 + 拷贝/清零 + map 进 kernel_partition（高半槽 256..511）
 //   4. 所属 LOAD 的 p_paddr 写回真实 PA（kernel.elf 经 kIMG 自省契约不变）
 //   5. kIMG 不做专用映射（恒等窗口已覆盖），登记 movable 资产即可
 //   ap_bootstrap 低地址段不做加载（本函数只管内核区间资产）
 //
 // 依赖：kld.ld 下每个主段独立成 LOAD（section ⊇ LOAD 1:1），p_paddr 写回即整段真实 PA。
 //
-loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
-                                BootInfoHeader* /*header*/, uint64_t* entry_vaddr_out) {
+loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early_mem* em,
+                                BootInfoHeader* /*header*/, uint64_t* entry_vaddr_out,
+                                vaddr_t* kernel_vaddr_top_out) {
     phyaddr_t kimg_pbase = 0;
+    if (!kernel_partition) return SRC_LOC();
 
     // ---- 1. 从 initramfs 定位 kernel.elf，拷贝到瞬态端 ----
     if (em->ramfs_base == 0) {
@@ -84,9 +88,13 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
     struct sec_target_t {
         const char* name_key;    // 段名匹配键
         bool        prefix;      // true=前缀匹配（.text 兼容 .text_main）
-        const char* kmmu_name;   // 进 kmmu 的名字（arg0 语义）
+        const char* log_name;    // 日志/失败提示用的段名（资产树名另记 asset_name）
         const char* asset_name;  // 进资产树的多arg 名字（arg0 + arg1 路由）
     };
+    // 段语义与 memory_base.h 的 KSPACE_* 常量对齐：
+    //   .text→KSPACE_RX（RX） / .rodata→KSPACE_R（R） / .data·.bss→KSPACE_RW（RW）。
+    // 这里按 sh_flags 现算而不是硬查表：既覆盖同样语义，又能兼容
+    // .text_main 这类前缀命中的变体段（flags 真值源在 ELF 里，不在我们手里）。
     const sec_target_t k_sec_targets[] = {
         { ".text",   true,  "kernel_code",   asset_names::kernel_code   },
         { ".data",   false, "kernel_data",   asset_names::kernel_data   },
@@ -105,11 +113,12 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
 
     uint64_t kernel_vaddr_top = 0;
 
-    // 加载单个命中段：PT_LOAD 确认 → 内核区间确认 → 分配/拷贝/清零 → kmmu → 资产树
+    // 加载单个命中段：PT_LOAD 确认 → 内核区间确认 → 分配/拷贝/清零 →
+    // kernel_partition->map → 资产树
     // 失败即 halt（无降级路径）：打印出错点 + 位置戳后停机，仅成功路径正常返回。
-    auto load_section = [&](Elf64_Shdr& sh, const char* kmmu_name, const char* asset_name) -> void {
+    auto load_section = [&](Elf64_Shdr& sh, const char* log_name, const char* asset_name) -> void {
         auto fail_halt = [&](const char* why) {
-            init_printk("Phase 3a: %s: %s", kmmu_name, why);
+            init_printk("Phase 3a: %s: %s", log_name, why);
             init_fatal::halt(SRC_LOC());
         };
         if (sh.sh_size == 0) fail_halt("section size 0");
@@ -139,7 +148,7 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
         acc.cache_strategy = WB;
         vm_interval iv = {.vpn = sh.sh_addr >> 12, .ppn = 0, .npages = npg, .access = acc};
         if (!iv.is_kernel_address()) {
-            init_printk("Phase 3a: %s not kernel range 0x%lx", kmmu_name, (unsigned long)sh.sh_addr);
+            init_printk("Phase 3a: %s not kernel range 0x%lx", log_name, (unsigned long)sh.sh_addr);
             init_fatal::halt(SRC_LOC());
         }
 
@@ -150,7 +159,7 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
         }
         // 物理分配对齐上调：取 min(段虚拟基址自然对齐, 段大小上界 2 的幂)，封顶 1GB。
         // 例：.text_main sh_addr=0xFFFF800000000000 基址 2MB 对齐 → 分配也 2MB 对齐，
-        //     使 kmmu 映射能上 2MB/1GB 大页（kld.ld 中主段起始均按 ALIGN(2M) 布局）。
+        //     使 map 能上 2MB/1GB 大页（kld.ld 中主段起始均按 ALIGN(2M) 布局）。
         int align_log2 = 12;
         while (align_log2 < 30 && (sh.sh_addr & (1ULL << align_log2)) == 0) {
             align_log2++;   // sh_addr 最低置位位 → 自然基址对齐
@@ -179,13 +188,18 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
         // 写回真实 PA 到所属 LOAD 的 p_paddr（kld.ld 下段⊇LOAD 1:1，整段即真实 PA）
         owner->p_paddr = pa;
 
-        // ---- d. 进入 kmmu（名字台账，PERSISTENT 交 kernel 认领） ----
-        if (kmmu->map(kernel_mmu::make_entry(pa, sh.sh_addr, sz, acc,
-                                             kmmu_name, KMMU_ENTRY_FLAG_PERSISTENT)) != 0)
-            fail_halt("kmmu map fail");
+        // ---- d. map 进 kernel_partition（高半槽 256..511） ----
+        // 台账键就是这段 VA 区间本身（VM_desc_cmp 重叠即拒绝），不再有
+        // property_name / PERSISTENT flag —— "交给 kernel 认领"这件事由
+        // 资产树的同名 desc 承担，页表与账本只管映射事实。
+        if (kernel_partition->map(vm_interval{ .vpn    = sh.sh_addr >> 12,
+                                               .ppn    = pa >> 12,
+                                               .npages = npg,
+                                               .access = acc }) != 0)
+            fail_halt("kernel_partition map fail");
 
-        // ---- e. 登记资产树（handoff 清单）：与 kmmu 台账同 arg0 的持久 desc ----
-        //      desc = vm_interval（init 堆分配，随条目生命周期持久），路由 arg1 = "mem"。
+        // ---- e. 登记资产树（handoff 清单）：持久 desc，路由 arg1 = "mem" ----
+        //      desc = vm_interval（init 堆分配，随条目生命周期持久）。
         vm_interval* adesc = new vm_interval{ .vpn   = sh.sh_addr >> 12,
                                               .ppn   = pa >> 12,
                                               .npages = npg,
@@ -195,7 +209,7 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
         uint64_t vend = sh.sh_addr + sh.sh_size;
         if (vend > kernel_vaddr_top) kernel_vaddr_top = vend;
         init_printk("Phase 3a: %s: v=0x%lx p=0x%lx sz=0x%lx",
-                    kmmu_name, (unsigned long)sh.sh_addr, (unsigned long)pa, (unsigned long)sz);
+                    log_name, (unsigned long)sh.sh_addr, (unsigned long)pa, (unsigned long)sz);
     };
 
     // 对四个目标段分别命中（每个命中首个匹配段）并加载
@@ -207,7 +221,7 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
             const char* sname = shstrtab + shdr[si].sh_name;
             if (!sec_name_hit(sname, tg)) continue;
             matched = true;
-            load_section(shdr[si], tg.kmmu_name, tg.asset_name);   // 失败内部 halt
+            load_section(shdr[si], tg.log_name, tg.asset_name);   // 失败内部 halt
             break;
         }
         if (!matched) {
@@ -216,8 +230,11 @@ loc_code_t phase_3a_load_kernel(kernel_mmu* kmmu, const ctx_early_mem* em,
         }
     }
 
-    // ---- 4. 解禁 va_alloc ----
-    g_va_alloc_base = align_up(kernel_vaddr_top, 0x200000);
+    // ---- 4. 产出 P3 arena 起点（四段最高 VA 上调到 2MB，沿用旧计算口径）----
+    //     交 init_main 转交 phase_3b：kernel_partition->set_arena(top, 2^48)。
+    //     此后高半 VA 分配一律走 vbase_alloc_map 的 gap search，不再有全局
+    //     bump 指针（旧 g_va_alloc_base 已随 legacy VA 分配器一并退场）。
+    if (kernel_vaddr_top_out) *kernel_vaddr_top_out = align_up(kernel_vaddr_top, 0x200000);
 
     // ---- 5. kIMG 作为 movable 资产（不再专用映射——恒等窗口已覆盖） ----
     //      movable_file_entry_t{ base_ppn, size }：offset 0 起即文件内容，

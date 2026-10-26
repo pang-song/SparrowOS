@@ -85,7 +85,7 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, phyaddr_t pkt_base
 //   kmmu_interval / arch_specify / pass_through / loaded_VM_intervals 等 v1 一等字段
 //   全部移除：
 //   - pages_arr：职能由 mem_map 状态数组资产（pages_arr mem）接替
-//   - kmmu_interval / arch_specify：资产树已覆盖（kmmu 树 / 各 mem 资产）
+//   - kmmu_interval / arch_specify：资产树已覆盖（mmu_partition 台账 / 各 mem 资产）
 //
 // 包布局（8 字节对齐逐段推进）：
 //   [0, HDR)                    init_to_kernel_header_v2
