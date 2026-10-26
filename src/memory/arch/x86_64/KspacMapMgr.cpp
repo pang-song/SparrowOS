@@ -209,6 +209,41 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
     // 1) Split segment into page-sized runs
     seg_to_pages_info_pakage_t pkg;
     vm_interval_to_pages_info(pkg, interval);
+    // ------------------------------------------------------------------
+    // 4K 条目 run 的切块辅助（1GB / 2MB / 4KB 三个分支共用同一份实现）
+    //
+    // 为什么必须要切块：
+    //   vm_interval_to_pages_info()（src/utils/util.cpp）的 1GB/2MB 同余分支
+    //   在「没有完整的大页中段」时（_1gb_begin >= _1gb_end、_2mb_begin >=
+    //   _2mb_end），if guard 不成立 → [[fallthrough]] 落到 congruence_level_4kb
+    //   分支，把整个区间打包成 **一个** 4K 条目，而 pkg.congruence_level 仍然
+    //   报 1GB/2MB。这是分解器的有意设计（1GB/2MB 级无大页中段时整体按 4K
+    //   打包），消费端负责切块。
+    //   这样一个 4K run 可以横跨多个 PT（2MB）边界，而
+    //   _4lv_pte_4KB_entries_set() 的前置条件是「不能跨页目录边界」
+    //   （pte_index + count <= 512，只写一张 PT）。
+    //   历史上 1GB/2MB 分支直接整段调 setter：越界尾块被写到这张 PT 页的
+    //   物理邻页上并返回 success，正确页表里表现为尾块整块缺失的 #PF
+    //   （gs_complexes 从 0x2be7000 起 30 页、跨 0x2c00000 边界，尾块 5 页）。
+    // 这里与 congruence_level_4kb 分支同法：按 PT 边界切成 <= 512 页的块。
+    // ------------------------------------------------------------------
+    auto set_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e) -> KURD_t {
+        uint64_t remaining = e.num_of_pages;
+        uint64_t vaddr = e.vbase;
+        uint64_t phyaddr = e.phybase;
+        while (remaining > 0) {
+            // 每个 PT 覆盖 2MB（512 个 PTE），在 PT 边界处切割
+            uint64_t pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
+            uint64_t max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
+            uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
+            KURD_t rc = _4lv_pte_4KB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
+            if (rc.result != result_code::SUCCESS) return rc;
+            vaddr += chunk * _4KB_SIZE;
+            phyaddr += chunk * _4KB_SIZE;
+            remaining -= chunk;
+        }
+        return default_success();
+    };
     // Helper lambda: given page size (p), call the appropriate setter in chunks
     KURD_t rc=KURD_t();
     // 2) Iterate over pkg.entryies and dispatch
@@ -237,8 +272,10 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
                 break;
             }
             case _4KB_SIZE: {
-                uint16_t count = static_cast<uint16_t>(e.num_of_pages);
-                rc = _4lv_pte_4KB_entries_set(e.phybase, e.vbase, count, interval.access);
+                // 见 set_4k_run 的注释：1GB/2MB 同余但无大页中段时，分解器
+                // 已把整个区间 fallthrough 成单个（可跨 PT 的）4K run，
+                // 必须在这里按 PT 边界切块后才能交给 setter。
+                rc = set_4k_run(e);
                 break;
             }
             default:
@@ -283,8 +320,10 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
                 break;
             }
             case _4KB_SIZE: {
-                uint16_t count = static_cast<uint16_t>(e.num_of_pages);
-                rc = _4lv_pte_4KB_entries_set(e.phybase, e.vbase, count, interval.access);
+                // 见 set_4k_run 的注释：1GB/2MB 同余但无大页中段时，分解器
+                // 已把整个区间 fallthrough 成单个（可跨 PT 的）4K run，
+                // 必须在这里按 PT 边界切块后才能交给 setter。
+                rc = set_4k_run(e);
                 break;
             }
             default:
@@ -303,21 +342,10 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
         for(int i = 0; i < 5; ++i){
             auto &e = pkg.entryies[i];
             if(e.page_size_in_byte != _4KB_SIZE) continue;
-
-            uint64_t remaining = e.num_of_pages;
-            uint64_t vaddr = e.vbase;
-            uint64_t phyaddr = e.phybase;
-            while (remaining > 0) {
-                // 每个 PT 覆盖 2MB（512 个 PTE），在 PT 边界处切割
-                uint64_t pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
-                uint64_t max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
-                uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
-                rc = _4lv_pte_4KB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
-                if(rc.result != result_code::SUCCESS) return rc;
-                vaddr  += chunk * _4KB_SIZE;
-                phyaddr += chunk * _4KB_SIZE;
-                remaining -= chunk;
-            }
+            // 纯 4K 同余的区间本身也可能超过 512 页（>2MB），同样要切块；
+            // 与 1GB/2MB 分支共用 set_4k_run，保证切块规则只有一份实现。
+            rc = set_4k_run(e);
+            if(rc.result != result_code::SUCCESS) return rc;
         }
         break;
     }
@@ -352,6 +380,31 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
     // 1) Split segment into page-sized runs
     
     vm_interval_to_pages_info(pkg, interval);
+    // ------------------------------------------------------------------
+    // 4K 条目 run 的切块辅助（1GB / 2MB 分支共用）
+    //
+    // 与 enable_VMentry 里的 set_4k_run 同源问题：分解器对「1GB/2MB 同余但
+    // 无大页中段」的区间会 fallthrough 成一个可跨多个 PT（2MB）边界的 4K
+    // run，而 _4lv_pte_4KB_entries_clear() 的前置条件同样是「不能跨页目录
+    // 边界」（pte_index + count <= 512），越界部分会清到这张 PT 页的物理
+    // 邻页上去 —— 清飞别人的页表项且不报错。
+    // 因此这里与 congruence_level_4kb 分支同法，按 PT 边界切块后再调 clear。
+    // ------------------------------------------------------------------
+    auto clear_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e, KURD_t& out) -> bool {
+        uint64_t remaining = e.num_of_pages;
+        uint64_t vaddr = e.vbase;
+        while (remaining > 0) {
+            // 每个 PT 覆盖 2MB（512 个 PTE），在 PT 边界处切割
+            uint64_t pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
+            uint64_t max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
+            uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
+            out = _4lv_pte_4KB_entries_clear(vaddr, (uint16_t)chunk);
+            if (out.result != result_code::SUCCESS) return false;
+            vaddr += chunk * _4KB_SIZE;
+            remaining -= chunk;
+        }
+        return true;
+    };
     
     // 2) Iterate over pkg.entryies and dispatch based on congruence level
    KURD_t rc=KURD_t();
@@ -381,8 +434,12 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                         break;
                     }
                     case _4KB_SIZE: {   // 修复：原为 `case_4KB_SIZE:`（漏空格→被当作 goto 标签）
-                       uint16_t count = static_cast<uint16_t>(e.num_of_pages);
-                        rc = _4lv_pte_4KB_entries_clear(e.vbase, count);
+                        // 见 clear_4k_run 的注释：此处的 4K run 可能是分解器
+                        // fallthrough 出来的跨 PT run，必须切块后再清。
+                        if (!clear_4k_run(e, rc)) {
+                            kurd = rc;
+                            return pkg;
+                        }
                         break;
                     }
                     default:
@@ -423,8 +480,12 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                         break;
                     }
                     case _4KB_SIZE: {
-                       uint16_t count = static_cast<uint16_t>(e.num_of_pages);
-                        rc = _4lv_pte_4KB_entries_clear(e.vbase, count);
+                        // 见 clear_4k_run 的注释：2MB 同余但无 2MB 中段时，
+                        // 分解器把整段 fallthrough 成一个可跨 PT 的 4K run。
+                        if (!clear_4k_run(e, rc)) {
+                            kurd = rc;
+                            return pkg;
+                        }
                         break;
                     }
                     default:

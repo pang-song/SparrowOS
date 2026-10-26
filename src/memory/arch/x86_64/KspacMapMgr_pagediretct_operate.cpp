@@ -124,6 +124,34 @@ KURD_t KspacePageTable::_4lv_pte_4KB_entries_set(
     uint16_t pde_index = (highoffset >> 21) & ((1 << PD_INDEX_BITS) - 1);
     uint16_t pte_index = (highoffset >> 12) & ((1 << PT_INDEX_BITS) - 1);
 
+    // ------------------------------------------------------------------
+    // 前置条件硬校验：一次 set 不得跨页目录（PT）边界
+    //
+    // 本函数只写「由 (pdpte_index, pde_index) 唯一锁定的那一张 PT」，
+    // 索引空间只有 512 项（pte_index ∈ [0, 511]）。AddresSpace.h 的声明处
+    // 写着「这里要求的是不能跨页目录边界」，但这个前置条件历史上从未被强制：
+    // count 越过 512 时，尾块被写到这张 PT 页的物理邻页上（那张页可能属于
+    // 别的页表），却仍然返回 success —— 在正确的页表结构里根本不可见，
+    // 表现为区间尾部整块 not-present 的 #PF（gs_complexes 起始 0x2be7000、
+    // 30 页、跨 0x2c00000 边界，尾块 5 页即由此静默丢失）。
+    //
+    // 责任划分：切块是调用方的事（分解器 util.cpp 的 fallthrough 语义会
+    // 产出跨 PT 的 4K run，enable_VMentry 负责按 PT 边界切块）；
+    // 这里把违约变成响亮的 FAIL，让越界永远无法静默写飞。
+    // ------------------------------------------------------------------
+    if ((uint32_t)pte_index + (uint32_t)count > 512) [[unlikely]] {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_COUNT_AND_BASEINDEX_OUT_OF_RANGE;
+        return fail;
+    }
+    // 同一类前置条件：4K 条目的虚拟基址必须 4K 对齐。否则 pte_index 被
+    // 位运算截断，而物理页仍从 phybase 线性递增 —— 同样是「写进去了却映射
+    // 错位」的静默错，比直接失败更难查。与本文件 2MB setter 的
+    // BASE_NOT_ALIGNED 校验保持同一口径。
+    if (vaddr_base & (_4KB_SIZE - 1)) [[unlikely]] {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BASE_NOT_ALIGNED;
+        return fail;
+    }
+
     PageTableEntryUnion& pdpte = kspaceUPpdpt[pdpte_index];
     if(pdpte.raw & PDPTE::PS_MASK){
         self_trace();
