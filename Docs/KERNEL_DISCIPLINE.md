@@ -15,8 +15,54 @@
 | CMake | ≥ 3.15 | `cmake_minimum_required(VERSION 3.15)` |
 | C | C23 | `-std=c23` |
 | C++ | C++23 | `-std=c++23` |
+| **C/C++ 编译器** | **GCC g++（强制，禁止 clang/LLVM 构建内核镜像）** | 见 §1.1.1 |
 | 汇编 | NASM, elf64, DWARF debug | `toolchain.cmake` |
 | 外部库 | gnu-efi (submodule) | `outsbmodules/gnu-efi` |
+
+### 1.1.1 编译器纪律 — kernel.elf / init.elf 一律用 g++
+
+> 来源：2026-10-26 TCG 实测事故。clang++ 构建的 kernel.elf 在
+> `init_jump_to_kernel` 之后立即 triple fault。
+
+**硬性规则：**
+
+1. `kernel.elf` 与 `init.elf` **必须用 g++（GCC）** 构建。
+   现成目录：`build-gcc/`（`CMAKE_CXX_COMPILER=/usr/bin/g++`）。
+2. `build/` 当前是 clang++ 配置，**禁止**用于 TCG/QEMU 启动验证，
+   也禁止把它的 `kernel.elf` / `init.elf` 拷到源码根目录当测试输入。
+3. 此纪律只约束两个 freestanding 内核镜像；宿主单测（`src/tests/`）
+   用 clang++ 还是 g++ 不受此条限制。
+4. 若未来要恢复 clang++：必须**同时**修以下两处，并重跑 TCG；
+   只换编译器 = 禁止：
+   - `kld.ld`：把 `.ltext` / `.lrodata` / `.ldata` 显式收进对应输出段
+     （或给 `.ltext` 独立 RX PT_LOAD），不能留成 orphan；
+   - `src/init/phase_3a.cpp` 的 `k_sec_targets` / `sec_name_hit`：
+     必须匹配 `.ltext*`（或直接按 PT_LOAD 映射），不能只认 `.text`。
+
+**事故机理（务必记住）：**
+
+```
+clang++ -mcmodel=large
+  → 函数被拆进 .ltext（例：wrmsr_func @ 0xffff800000250470）
+  → kld.ld 只收 .text / .text.*，.ltext 成 orphan
+  → init Phase 3a 的 k_sec_targets 只匹配 ".text"
+  → 只映射了 .text section 的 0x200000 字节
+  → 0x250470 落在未映射区；跳转后第一次取指 #PF
+  → 异常链 0x8 → 0xd → Triple fault
+     RIP=CR2=0xffff800000250470, CR3=0x300000
+```
+
+g++ 构建的对照：`wrmsr_func @ 0xffff800000059fac`，在 `.text`
+（`0xffff800000000000 + 0x200000`）范围内；同一套 TCG 能进入
+kernel（`BSP online`），不再 triple fault。
+
+**验证口径：**
+
+- 启动验证前先确认：
+  `nm -n kernel.elf | grep -E 'wrmsr_func|_kernel_Init'`
+  的地址必须落在 `.text` 输出区间内。
+- `readelf -SW kernel.elf | grep -E '\.text|\.ltext'`
+  若出现 `.ltext`，立即停止启动测试，按上面第 4 条处理。
 
 ### 1.2 模块化构建模式
 
