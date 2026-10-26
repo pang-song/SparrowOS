@@ -1,0 +1,175 @@
+# LockDiscipline.md — SparrowOS 锁纪律与锁分法
+
+> 定位：**锁的唯一总表**——分法（taxonomy）/ 类型 / 锁序 / 临界区纪律 / 变更流程。
+> `Docs/KERNEL_DISCIPLINE.md` §3.3 只保留硬规则与本文指针；子系统细节留在各自 spec。
+> 机制实现：`src/include/util/lock.h`。本文只写「怎么选、怎么排、怎么改」。
+> 状态：draft — 2026-10-26（等设计方确认后升 spec）
+
+---
+
+## 一、锁分法：按临界区性质选锁
+
+| 临界区性质 | 选什么 | 说明 / 反例 |
+|-----------|--------|-------------|
+| 只防同核重入，无跨核共享 | `interrupt_guard` | 只关中断不占锁；跨核保护缺失时不能用它冒充互斥 |
+| 跨核互斥，且可能被中断路径获取 | `spinlock_cpp_t` + `spinlock_interrupt_about_guard` | **唯一正确姿势**；裸 `lock()` 后手动 `cli` 是已知死锁写法 |
+| 全局表读多写少 | `spinrwlock_cpp_t` + `spinrwlock_interrupt_about_{read,write}_guard` | 写者独占，读者共享；不要用普通 spinlock 把读打串行 |
+| 宁失败不等待（诊断/统计/可能已被中断持有） | `spintrylock_cpp_t` + `spintrylock_try_guard`（失败即退）/ `spintrylock_spin_guard`（自旋） | trylock 是**策略**，不是掩盖锁序问题的手段 |
+| 等待期间必须开中断 | `enable_interrupt_guard` | 只能用于**不持 IF=0 锁**的段；否则开了中断就可能被同核重入打断自己 |
+| 需要「睡到事件发生」 | 不用锁：`block_queue` + task 状态机 | 自旋锁上睡眠 = 必死；见 `Docs/Sched/block_queue_spec.md` |
+| 单写者计数器 / 只读诊断字段 | 不加锁，写注释标「单写者」 | 例：`cq_complex::interrupt_count` 仅中断路径累加 |
+
+**反模式（禁止）：**
+
+```
+❌ 裸 spinlock_cpp_t::lock() + 事后 cli        // 线程持锁 → IRQ 重入 → 同核自旋死
+❌ 用可重入锁兜底设计错误                      // 已弃用，见 §七
+❌ 用 trylock 循环硬等，代替理清锁序
+❌ 在 IF=0 临界区内 sleep / 等待 / 开中断
+❌ 用「一把全局大锁」解决局部竞争             // 除非低频且已在本表登记理由
+```
+
+---
+
+## 二、锁类型清单（`src/include/util/lock.h`）
+
+| 类型 | 语义 |
+|------|------|
+| `spinlock_cpp_t` | 简单自旋互斥，不认 CPU、不关中断 |
+| `spinrwlock_cpp_t` | 读写锁（读者共享 / 写者独占） |
+| `interrupt_guard` | 进入关中断，退出还原原 IF |
+| `enable_interrupt_guard` | 对偶：进入开中断，退出还原；RPC/等待段专用 |
+| `spinlock_interrupt_about_guard` | ctor 先 `cli` 再 `lock`；dtor 先 `unlock` 再还原 IF |
+| `spinrwlock_interrupt_about_read_guard` / `..._write_guard` | 同上，读写两版 |
+| `spintrylock_cpp_t` + `spintrylock_try_guard` / `spintrylock_spin_guard` | 尝试型锁，失败返回 / 自旋 |
+| ~~`reentrant_spinlock_cpp_t`~~ | **已弃用**（commit c4a7438），不再新增调用点 |
+
+---
+
+## 三、锁序总表
+
+### 3.1 全局层级（调度器 / BQ）
+
+```
+container_lock (bq_lock)  >  qlock (cq_wq_lock)  >  task_lock  >  sched_lock
+       最高                                                        最低
+```
+
+- 允许从高层往低层嵌套；**禁止逆向**。
+- 两个**不同**的 `task_lock` 之间没有固定顺序 → 禁止同时持有（ABBA）。
+- `container_lock` 只保护 BQ 池的 `rb_map` 结构，不保护队列状态。
+- `qlock` 保护 `inner_queue` 出入 + 队列状态字段。
+- 详细路径对照（谁在哪个临界区里拿什么）见 `Docs/Sched/block_queue_spec.md` §4。
+
+### 3.2 子系统锁序
+
+| 子系统 | 锁序 | 权威位置 |
+|--------|------|----------|
+| Scheduler / BQ | `container_lock > qlock > task_lock > sched_lock` | `block_queue_spec.md` §4.1 |
+| NVMe | `cq_wq_lock (= cq.wait_queue.qlock) > sq_lock`，禁止逆向 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
+| 日志 | `sink_lock` 独立单锁，临界区内**禁止**再调 printk（同锁自旋死） | `log/printk.h` |
+| 内存 | **未登记**（见 §八） | — |
+
+> `cq_wq_lock`、`bq_lock` 是**语义别名**不是独立锁：前者 = 该 CQ 的 `wait_queue.qlock`，
+> 后者 = `container_lock`。文档里用别名指方向，代码里认实体。
+
+### 3.3 锁序违规示例
+
+```
+❌ sched_lock → qlock              // 必须先拿 qlock
+❌ qlock      → container_lock     // 必须先拿 container_lock
+❌ sched_lock → task_lock          // 必须先拿 task_lock
+❌ task_lock  → qlock              // 必须先拿 qlock
+❌ 两个不同 task_lock 无固定顺序   // ABBA
+```
+
+### 3.4 出锁后重活
+
+临界区内只做「数据结构搬运」，重活（`set_ready` / 唤醒 / 调度 / 内存分配）一律出锁做。
+范式：`pop_*（锁内）→ 栈上 batch → 出锁后 set_ready`（`block_queue_spec.md` §4.4）。
+
+---
+
+## 四、临界区纪律（硬规则）
+
+1. **先关中断，再上锁**。由 `spinlock_interrupt_about_guard` 保证；禁止「先 lock 再 cli」。
+   原理：普通自旋锁不认 CPU，同核中断重入同一把锁即自旋等自己。
+2. **只用 RAII guard**，不手写 `lock()` / `unlock()`；`unlock` 漏一次就是永久死锁。
+3. IF=0 临界区内：不睡眠、不阻塞等待、不 `enable_interrupt_guard`、不调用可能长期阻塞的路径。
+4. 锁序违反比性能更重要：**能删一层嵌套就删**；拆不开就写进 §三。
+5. panic 路径不取 `sink_lock`（崩溃现场可能正持有它）→ 走 dumper 旁路。
+6. 免锁字段必须在定义处写「单写者 / 只读」注释，否则视为漏锁。
+
+---
+
+## 五、锁登记表（锁分法正本）
+
+> 改动任何锁（新增、删类型、改保护对象、改锁序）**必须同步更新此表**，否则视为未完成。
+
+| 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
+|--------|------|----------|------|--------|------|
+| `container_lock`（bq_lock） | rwlock | BQ 池 `rb_map` | scheduler | 最高 | 已冻结 |
+| `block_queue::qlock`（cq_wq_lock） | spinlock | `inner_queue` + 队列状态 | scheduler / NVMe / i8042 | 2 | 已冻结 |
+| `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
+| `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
+| `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank | NVMe | 子系统内 | 已冻结 |
+| `printk` `sink_lock` | spinlock | 日志环写入（irq-save） | log | 独立 | 已冻结 |
+| `kcirclebufflogMgr::lock` | spinlock | 环缓冲管理 | log | 待补 | 待登记 |
+| `debug_tmp_ring_buff::lock` | spinlock | 调试暂存环（调用方自取） | debug | 待补 | 待登记 |
+| `task_pool::lock` | rwlock | 任务池 RBTree | scheduler | 待补 | 待登记 |
+| `GS_complex::tokens_lock` | spinlock | `tokens[]` | arch | 待补 | 待登记 |
+| `interrupt_manage_lock` | spinlock | 中断信息通路（低频全局大锁） | arch | 待补 | 待登记 |
+| `FPA_modify` | spinlock | FPA 元数据 | memory | 待补 | 待登记 |
+| `BuddyControlBlock::lock` | trylock | BCB 空闲链表 | memory | 待补 | 待登记 |
+| `hcb_lock` | trylock | heap 控制块 | memory | 待补 | 待登记 |
+| `AddresSpace::lock`（两处）、`GMlock`、`kspace_pagetable_modify_lock` | rwlock / spinlock | 地址空间 / 页表结构 | memory | 待补 | 待登记 |
+| `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
+| `textConsole` 锁（实例 + `runtime_service_create_lock`） | trylock | GOP 控制台 / 创建 | console | 待补 | 待登记 |
+| `PortDriver::lock` | trylock | 串口寄存器访问 | driver | 待补 | 待登记 |
+
+> 「待登记」= 锁实体存在、但**没有成文锁序**。加锁路径若跨子系统，必须先补锁序再改代码。
+
+---
+
+## 六、变更流程（强制）
+
+```
+新增锁
+  1. 先在本文件 §五 登记：名字 / 类型 / 保护对象 / 归属 / 锁序层
+  2. 再写代码；锁序层不确定就先问设计方
+修改锁（类型 / 保护对象 / 锁序）
+  1. 同一 commit 内更新本文件（§二 §三 §五 任一命中都要改）
+  2. 若牵动子系统 spec（如 block_queue_spec.md §4），同 commit 一并改
+  3. commit message 用 `lock:` 前缀，正文写清「旧序 → 新序 + 为什么」
+删除锁
+  1. 从 §五 移除，并在 §七 留一行「何时因何删除」（防止后来者再引入）
+```
+
+**判据：** 一个锁改动如果在本文里找不到痕迹，就是没做完——不管代码多正确。
+
+---
+
+## 七、历史决策（为什么这么定）
+
+1. **`reentrant_spinlock_cpp_t` 弃用**（c4a7438）
+   旧 `spinlock_interrupt_about_guard` 是「先 lock 再 cli」，存在「已持普通自旋锁、本核中断仍开」
+   的窗口；同核中断重入同一把锁即自死锁（WRAITH 在 TCG+SMP6 下 sleep/wake ↔ IPI 重入）。
+   改为 ctor 先 `cli` 再 `lock`，可重入锁失去存在理由，全部调用点改用
+   `spinlock_cpp_t + spinlock_interrupt_about_guard`。
+2. **`sink_lock` 必须 irq-save**
+   printk 会在 IRQ 上下文被调用（NVMe AER 等）；裸 `lock()` 会「线程持锁 → IRQ 里 printk → 同核自旋死」。
+3. **qlock 只做「搬运」**（block_queue_spec §4.4）
+   唤醒的重活出锁做，避免临界区里触发调度。
+4. **等待段开中断**（f7cb822）
+   TLB shootdown v4 用 `enable_interrupt_guard` 让等待可中断，根治并行死锁；代价是等待期间不得持 IF=0 锁。
+
+---
+
+## 八、待办（未成文锁序）
+
+- 内存子系统整体缺锁序表：`FPA_modify` / `BCB::lock` / `hcb_lock` / `AddresSpace` 三把 /
+  `kspace_pagetable_modify_lock` 之间的层级未记录，跨模块加锁路径无法校验。
+- `block_queue_spec.md` §3 写「qlock 只保护链表头尾，不嵌套 task_lock」，但 §4.3 入队路径实为
+  `qlock → task_lock` 三层嵌套。字面张力需澄清：冻结语义应是「**已入队**的 task 状态不再改」，
+  而非「qlock 下绝不拿 task_lock」。建议随 spec 修订时改口径。
+- `spintrylock` 使用点的失败语义（重试间隔/放弃后的返回值）未统一，需一轮审计。

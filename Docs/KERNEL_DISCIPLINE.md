@@ -4,6 +4,7 @@
 > 定位：`opencode.jsonc` 的 system prompt 注入文件 —— **只写「必须怎么做」，不写「现状长什么样」**
 > 配套参考（源码树 / 头文件索引 / 链接布局 / 测试清单 / 事故完整复盘）
 > → `Docs/KERNEL_REFERENCE.md`，需要时再查，不注入 prompt
+> 锁的分法/锁序/登记表 → 独立档案 `Docs/LockDiscipline.md`
 > 状态：draft（等待确认）— 2026-10-26
 
 ---
@@ -17,9 +18,10 @@
 | 3 | 禁 RTTI、C++ 异常、全局 C++ 构造函数、TLS、PIC、红区、栈保护 | §3.4 |
 | 4 | 每个子系统 = CMake OBJECT 库，各自注入 kernel.elf / init.elf | §1.3 |
 | 5 | 内核函数一律返回 `KURD_t`（uint64_t 五层编码），不自造错误码 | §3.2 |
-| 6 | 头文件 `#pragma once`，包含路径相对 `src/include/` | §2.2 / §2.4 |
-| 7 | 接口签名、KURD 拓扑、外部依赖由设计方拍板，AI 只出草案 | §5 |
-| 8 | 不用 token 压缩类 skill；设计意图与踩坑记录必须落文档/注释 | §6 |
+| 6 | 锁改动必须在同一 commit 内同步 `Docs/LockDiscipline.md`（分法/锁序/登记表） | §3.3 |
+| 7 | 头文件 `#pragma once`，包含路径相对 `src/include/` | §2.2 / §2.4 |
+| 8 | 接口签名、KURD 拓扑、外部依赖由设计方拍板，AI 只出草案 | §5 |
+| 9 | 不用 token 压缩类 skill；设计意图与踩坑记录必须落文档/注释 | §6 |
 
 ---
 
@@ -180,34 +182,16 @@ module_code → in_module_location → event_code → result → reason
 
 ### 3.3 锁纪律
 
-锁类型（`src/include/util/lock.h`）：
+> 锁的类型清单、**锁分法**、锁序总表、锁登记表、变更流程 → 独立档案 **`Docs/LockDiscipline.md`**。
+> 锁改动频繁，本文只留不可协商的四条，细节一律不在此重复。
 
-```
-spinlock_cpp_t                       简单自旋锁
-spinrwlock_cpp_t                     读写锁
-interrupt_guard                      进入关中断，退出还原
-enable_interrupt_guard               对偶：进入开中断（RPC 等待段）
-spinlock_interrupt_about_guard       先 cli 再 lock；退出先 unlock 再还原 IF
-spinrwlock_interrupt_about_{read,write}_guard   同上，读写两版
-spintrylock / spintrylock_*_guard    trylock 变体
-```
-
-**硬规则：**
-
-- 临界区一律「先关中断，再上锁」。**禁止**「先 lock 再 cli」——普通自旋锁不认 CPU，
-  同核中断重入同一把锁会自旋等自己（自死锁）。
-- `reentrant_spinlock_cpp_t` / `reentrant_*_guard` 已弃用（commit c4a7438），不再新增调用点。
-- 持有 IF=0 临界区时，不得用 `enable_interrupt_guard` 去开中断。
-
-**已知锁序约束：**
-
-```
-bq_lock (RW) > qlock (per-BQ) > task_lock > sched_lock
-cq_wq_lock > sq_lock                // NVMe
-wq_lock → task_lock                 // block_queue，两方向统一
-```
-
-新锁必须先落锁序文档再写代码；拿不准就上报，不靠“应该不会死锁”赌。
+1. **先关中断，再上锁**。禁止「先 lock 再 cli」——普通自旋锁不认 CPU，同核中断重入同一把锁
+   会自旋等自己（自死锁）。
+2. **只用 RAII guard**；IF=0 临界区内不睡眠、不等待、不开中断（`enable_interrupt_guard` 禁入）。
+3. 锁序速查：`container_lock > qlock > task_lock > sched_lock`；`cq_wq_lock > sq_lock`。
+   跨子系统加锁路径没有成文锁序时，**先补锁序再写代码**，不赌。
+4. **锁的任何改动（新增 / 换类型 / 改保护对象 / 改锁序）必须在同一 commit 内同步
+   `Docs/LockDiscipline.md`**；档案里找不到痕迹 = 改动未完成。
 
 ### 3.4 禁止清单
 
@@ -281,6 +265,7 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 
 - 本文件 = **规则**（system prompt，保持精简；事实性内容一律外链 `KERNEL_REFERENCE.md`）
 - `Docs/KERNEL_REFERENCE.md` = **考古事实**（可滞后于代码，随代码同步更新）
+- `Docs/LockDiscipline.md` = **锁的唯一总表**（分法/锁序/登记表；锁改动只改它，不改本文件）
 - 设计草案 → `_draft.md`；编译 + 测试 + 冷却后才升 `_spec.md`（生命周期见工作区 `HISTORIAN.md`）
 
 ---

@@ -152,7 +152,7 @@ kernel/
 | 目录 | 内容 |
 |------|------|
 | `include/debug/` | `kptrace.h`（符号表/栈回溯）、`wraith_probe.h`（首次爆机取证探针） |
-| `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard）——无状态、架构无关的叶子 |
+| `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard，锁纪律见 `Docs/LockDiscipline.md`）——无状态、架构无关的叶子 |
 | `include/console/` | `textConsole.h` GOP 文本控制台 |
 | `include/firmware/` | ACPI 表解析（APIC/MCFG/XSDT）、`gSTResloveAPIs.h`、UEFI RT 服务 |
 | `include/boot/` | 启动期资产表、boot 配置、执行环境准备、shutdown |
