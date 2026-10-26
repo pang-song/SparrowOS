@@ -22,6 +22,7 @@
 #include "arch/x86_64/PCIe/prased.h"
 #include "Scheduler/task_pool.h"
 #include "kernel_boot_functions.h"
+#include "ktime.h"   // tsc_fs_per_cycle / fs_per_ns（AP 唤醒时延观测：TSC→ns 换算）
 
 
 
@@ -48,10 +49,22 @@ extern "C" void delay(unsigned int milliseconds) {
 }
 EFI_TIME global_time;
 uint32_t efi_map_ver;
+
+// ── AP 唤醒时延观测（create_first_kthread 一次性的 bring-up 记录）──
+// BSP：每次 fly_ipi_send 之前，把本核 TSC 写入 send_tsc[pid]（发动戳）；
+// AP ：ipi_start_sched 入口处，把本核 TSC 写入 arrive_tsc[self_pid]（到岗戳）；
+// BSP：创建完 kthread_ymir 后、进调度器前，把两戳换算成 ns 打印，然后释放。
+// 槽位 0 = 尚未写入；数组生命周期只覆盖 bring-up 窗口，打印完即 delete[]。
+static volatile uint64_t* g_wake_send_tsc   = nullptr;
+static volatile uint64_t* g_wake_arrive_tsc = nullptr;
+
 void ipi_start_sched(x64_standard_context_v2* ctx){
     ctx=nullptr;
     uint32_t self_processor_id=fast_get_processor_id();
     //init_printk("processor id %u start scheduling\n", self_processor_id);
+    // 唤醒时延观测：到岗戳按 processor_id 落槽（代替上面注释掉的 printk）
+    if (g_wake_arrive_tsc)
+        g_wake_arrive_tsc[self_processor_id] = rdtsc();
     get_self_scheduler()->next_task_with_routine();
 }
 
@@ -59,9 +72,14 @@ extern "C" x2apicid_t x2apic_core_init();
 
 
 void create_first_kthread(){
-    textconsole_GoP::RuntimeInitServiceThread();
-    serial_init_stage2();
     GlobalKernelStatus=SCHEDUL_READY;
+
+    // ── AP 唤醒时延观测：两个 TSC 槽数组（堆上，仅 bring-up 窗口存活）──
+    // send_tsc[pid]   = BSP 调 fly_ipi_send 之前的 TSC（发动戳）
+    // arrive_tsc[pid] = AP 进入 ipi_start_sched 的 TSC（到岗戳，AP 侧写）
+    g_wake_send_tsc   = new volatile uint64_t[logical_processor_count]();
+    g_wake_arrive_tsc = new volatile uint64_t[logical_processor_count]();
+
     /** */
     // 逐 AP 发送跑飞型 IPI 启动调度器（串行，任意超时即失败）
     for (uint32_t pid = 1; pid < logical_processor_count; pid++) {
@@ -72,6 +90,7 @@ void create_first_kthread(){
         ipi.is_apicid  = false;
         ipi.is_returnable = false;
 
+        g_wake_send_tsc[pid] = rdtsc();   // 发动戳：紧贴 fly_ipi_send 之前
         uint64_t rc = fly_ipi_send(&ipi);
         if (rc != 1) {
             KURD_t fatal = KURD_t(result_code::FATAL, 0,
@@ -100,6 +119,34 @@ void create_first_kthread(){
     pkg.launch_pid = fast_get_processor_id();
     KURD_t kurd = KURD_t();
     uint64_t kthread_ymir_tid = creat_kthread(&pkg, &kurd);
+
+    // ── AP 唤醒时延汇报：等到岗戳齐（每 AP 限时 5s），换算 ns 打印后释放 ──
+    // tsc_fs_per_cycle = fs/cycle；fs_per_ns = 1e6 fs/ns。
+    for (uint32_t pid = 1; pid < logical_processor_count; pid++) {
+        uint32_t waited_us = 0;
+        while (g_wake_arrive_tsc[pid] == 0 && waited_us < 5000000u) {
+            ktime::microsecond_polling(10);   // 10us 一查，5s 兜底防 AP 死在半路
+            waited_us += 10;
+        }
+        uint64_t send_t   = g_wake_send_tsc[pid];
+        uint64_t arrive_t = g_wake_arrive_tsc[pid];
+        if (arrive_t == 0 || arrive_t < send_t) {
+            init_printk("[AP wake] AP%u: no valid arrival stamp (send_tsc=0x%lx)",
+                        pid, (unsigned long)send_t);
+            continue;
+        }
+        uint64_t send_ns   = (uint64_t)(((__uint128_t)send_t   * tsc_fs_per_cycle) / fs_per_ns);
+        uint64_t arrive_ns = (uint64_t)(((__uint128_t)arrive_t * tsc_fs_per_cycle) / fs_per_ns);
+        init_printk("[AP wake] AP%u: send=%lu ns arrival=%lu ns latency=%lu ns",
+                    pid,
+                    (unsigned long)send_ns, (unsigned long)arrive_ns,
+                    (unsigned long)(arrive_ns - send_ns));
+    }
+    delete[] const_cast<uint64_t*>(g_wake_send_tsc);
+    delete[] const_cast<uint64_t*>(g_wake_arrive_tsc);
+    g_wake_send_tsc   = nullptr;
+    g_wake_arrive_tsc = nullptr;
+
     get_self_scheduler()->next_task_with_routine();
 }
 
