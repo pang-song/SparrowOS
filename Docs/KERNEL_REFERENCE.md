@@ -1,0 +1,291 @@
+# KERNEL_REFERENCE.md — SparrowOS 代码考古参考
+
+> 定位：`Docs/KERNEL_DISCIPLINE.md` 的配套参考。**不注入 system prompt**，需要时按节查阅。
+> 分工：KERNEL_DISCIPLINE 写「必须怎么做」，本文写「现在长什么样」。
+> 来源：CMakeLists.txt / cmake 模块 / linker scripts / include 树 / 代码样本 / git log
+> 快照：2026-10-26。代码演进后本文可能滞后——与代码冲突时以代码为准，并回报更新本文。
+
+---
+
+## 一、源码树快照
+
+```
+kernel/
+├── CMakeLists.txt              顶层：add_subdirectory 各模块 + 组装两个 ELF
+├── toolchain.cmake             编译器/汇编器/链接参数
+├── kld.ld                      kernel.elf 链接脚本（活跃）
+├── init.ld                     init.elf 链接脚本（活跃）
+├── init_v4.ld                  MMU v4 在用/在试的 init 布局（见 init_v2/ 草案）
+├── linker_for_kernel.ld        遗留，未使用
+└── src/
+    ├── arch/x86_64/
+    │   ├── boot/               启动入口（kinit、kernel_entry.asm、mem_init）
+    │   ├── core_hardwares/     硬件驱动（NVMe、PCIe、i8042、x86_arch 子目录）
+    │   ├── Interrupts/         中断子系统
+    │   ├── Processor/          处理器管理
+    │   └── panic.cpp
+    ├── firmware/               ACPI、UEFI RT 服务
+    ├── include/                全局头文件根（详见 §二）
+    ├── init/                   init.elf 源码
+    │   ├── core_hardwares/
+    │   ├── Interrupts/
+    │   └── util/
+    ├── kmods/                  内核模块框架
+    ├── memory/                 内存管理实现（含 arch/ 子目录）
+    ├── scheduler/              调度器实现
+    ├── tests/                  测试（含 assets/、kthreads/、shims/、test_kpoolmemmgr/）
+    ├── utils/                  工具实现（含 arch/ 子目录）
+    ├── virtualzition_about/    虚拟化相关
+    ├── KImage_Introspection.cpp
+    └── os_error_definitions.cpp
+```
+
+> 注：早期文档中的 `src/fs/` 已不存在（initramfs 相关代码分布在 `include/initramfs/`、
+> `include/init/` 与 `src/init/`）。新增顶层目录需设计方确认。
+
+---
+
+## 二、头文件目录索引
+
+### `include/abi/` — ABI 稳定接口
+
+| 文件 | 内容 |
+|------|------|
+| `os_error_definitions.h` | KURD 五层模型：`module_code`, `domain`, `level_code`, `result_code`, `err_domain` 命名空间 |
+| `boot.h` | init.elf → kernel.elf 信息传递结构 |
+| `arch_code.h` | 架构代码标识符 |
+| `bootinfo_abi.h` | boot info ABI（v4 引入） |
+| `src_loc.h` | 源码位置编码（KURD 的 in_module_location 来源） |
+| `asset_names.h` / `asset_route.h` | 资产名字表 / 路由（BCB/FPA 资产寻址） |
+| `bcb_handoff.h` | BCB 交接结构 |
+| `kring_soul.h` | kring（日志环）跨世界契约 |
+
+### `include/arch/x86_64/` — 架构相关
+
+| 文件/目录 | 内容 |
+|------|------|
+| `abi/base.h` | 基础类型定义 |
+| `abi/GS_complex.h` | GS 段复合结构体 |
+| `abi/GS_Slots_index_definitions.h` | GS 槽位索引 |
+| `abi/msr_offsets_definitions.h` | MSR 偏移定义（`namespace msr`） |
+| `abi/pgtable45.h` | 4/5 级页表（`namespace PML4E`, `PDPTE` 等） |
+| `abi/pt_regs.h` | 处理器上下文/寄存器帧 |
+| `boot.h` | 架构引导信息 |
+| `mem_init.h` | 内存初始化接口 |
+| `intel_processor_trace.h` | Intel PT 调试 |
+| `exec_env_detect.h` | KVM/TCG 环境检测 |
+| `cpuid_intel.h` | CPUID/MSR 原语 + 处理器 ID 查询（原 `util/arch/x86-64/`） |
+| `core_hardwares/` | NVMe、PCIe、i8042、lapic/ioapic、HPET、DMAR、tsc/rtc、PortDriver |
+| `Interrupt_system/` | 中断系统头文件 |
+| `init/` | init.elf 的架构相关头文件（与 `include/init/` 边界模糊，见 §七） |
+| `PCIe/` | PCIe 需在架构层共享的头文件 |
+
+### `include/arch/x86_64/core_hardwares/` — 核心硬件
+
+| 文件 | 内容 |
+|------|------|
+| `NVMe/base.h` 及相关 | NVMe 驱动 |
+| `PCIe/base.h` + `prased.h` | PCIe 枚举与解析 |
+| `i8042.h` | 键盘控制器 |
+| `PortDriver.h` | 串口驱动 |
+| `lapic.h`, `ioapic.h` | APIC |
+| `HPET.h` | 高精度定时器 |
+| `DMAR.h` | DMA 重映射 |
+| `tsc.h`, `rtc.h` | 时间管理 |
+
+### `include/memory/` — 内存管理
+
+| 文件 | 内容 |
+|------|------|
+| `kpoolmemmgr.h` | 内核池分配器 |
+| `AddresSpace.h` | 地址空间 |
+| `FreePagesAllocator.h` | 空闲页分配器 |
+| `phyaddr_accessor.h` | 物理地址访问 |
+| `BuddyControlBlock_foundation.h` | 伙伴系统底座（基类，`ORDER_COUNT` / 节点状态机） |
+| `BCB_fnd_DeepFirst.h` / `BCB_fnd_ShallowFirst.h` | 伙伴系统派生策略（深/浅优先） |
+
+### `include/Scheduler/` — 调度器
+
+| 文件 | 内容 |
+|------|------|
+| `task.h` | 任务结构体、状态机 |
+| `task_pool.h` | 任务池（RBTree） |
+| `per_processor_scheduler.h` | 每 CPU 调度器 |
+| `bq_system.h` | Block Queue 系统 |
+| `kthread_abi.h` | 内核线程 ABI |
+| `sched_handoff.h` / `scheduler_types.h` | 调度交接结构 / 公共类型 |
+
+### `include/lib/` — 容器/数据结构库
+
+| 文件 | 内容 |
+|------|------|
+| `Ktemplats.h` | 模板容器：`kernel_bitmap`、`sparse_table_2level`、`list_doubly`、`RBTree` |
+| `bitmap.h` / `huge_bitmap.h` | 位图（字节内不反转）+ 大位图二级初始化 |
+| `rb_map.h` | 基于红黑树的有序 K/V 映射 |
+| `RB_btree.h` | v1 红黑树（遗留，仅自用；后续以 `Ktemplats::RBTree` 取代） |
+
+### `include/log/` — 日志/输出栈
+
+| 文件 | 内容 |
+|------|------|
+| `kout.h` | `kio::kout` 分派器 + `tmp_buff` 暂存（旧输出面） |
+| `vprintkv2.h` | 无状态纯内存格式化核心（kernel/init/宿主三方共用） |
+| `printk.h` | 唯一内核日志面层（formatter + log_sink） |
+| `init_printk.h` | 启动期日志面层（认领 init 转生环） |
+| `debug_tmp_ring_buff.h` | 调试/断点用的裸文本暂存环（长青件） |
+| `exec_log_slice.h` | kshell_v2 命令执行期业务日志切片承载器 |
+
+### `include/shell/` — 交互 Shell 栈
+
+| 文件 | 内容 |
+|------|------|
+| `kshell.h` | v1 内核 Shell（原型，逐步被 v2 架空） |
+| `kshell_commands.h` | 命令/行/词法数据结构 |
+| `kshell_v2.h` | v2 内核 Shell（纯静态类，回调式） |
+| `kshell_v2_ci.h` / `kshell_v2_frontends.h` | CI 魔法断点前端 / 前端选择与降级 |
+| `kshell_v2_help.h` | 帮助系统 |
+| `kshell_v2_screen.h` / `shell_screen.h` / `vfb.h` | SCREEN 前端、屏幕管理器、虚拟帧缓冲 |
+| `textConsole.h`（`include/console/`） | GOP 文本控制台 |
+
+### 其它目录
+
+| 目录 | 内容 |
+|------|------|
+| `include/debug/` | `kptrace.h`（符号表/栈回溯）、`wraith_probe.h`（首次爆机取证探针） |
+| `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard）——无状态、架构无关的叶子 |
+| `include/console/` | `textConsole.h` GOP 文本控制台 |
+| `include/firmware/` | ACPI 表解析（APIC/MCFG/XSDT）、`gSTResloveAPIs.h`、UEFI RT 服务 |
+| `include/boot/` | 启动期资产表、boot 配置、执行环境准备、shutdown |
+| `include/init/` | init.elf 专用：heap v3、phase ctx、asset registry、kernel_mmu、page_allocator_v2、occupied_property_table 等 |
+| `include/initramfs/` | `fs_format.h` initramfs 格式 |
+| `include/input/` | `keyboard.h` 输入抽象 |
+| `include/kmods/` | 模块元数据、导出符号管理 |
+| `include/uutils/` | `json_prasers.h` 等宿主/工具侧解析器 |
+
+---
+
+## 三、linker 布局
+
+### kernel.elf（`kld.ld`）
+
+```
+ENTRY(_kernel_Init)
+KImgvbase = PAGE_LEVEL_4 (= 0xFFFF800000000000)
+KImgphybase = 0x2000000
+Koffset = KImgvbase - KImgphybase       // 虚拟-物理偏移
+__KImgSize = 128M
+
+内存区域：
+  VRAM (rwx): origin = KImgvbase, length = 128M
+  init  (rx): origin = 0x4000, length = 1M (AP bootstrap)
+
+段：
+  .ap_bootstrap_*   → init 区域     ← AP 启动代码（物理地址）
+  .text              → VRAM
+  .rodata            → VRAM
+  .data              → VRAM
+  .bss               → VRAM
+  .heap (NOLOAD)     → VRAM (4M)
+  .klog (NOLOAD)     → VRAM (2M)
+```
+
+### init.elf（`init.ld`）
+
+```
+ENTRY(_init_entry)
+INIT_BASE = 0x100000000 (4GB)
+INIT_IMAGE_SIZE = 16M
+INIT_STACK_SIZE = 64K
+INIT_HEAP_SIZE = 2M
+```
+
+> `init_v4.ld` 是 MMU v4 改造期的 init 布局草案，与 `Docs/init_v2/` 下文档配套；
+> 当前 `cmake/link-options.cmake` 仍只引用 `init.ld` / `kld.ld`。启动验证前先确认构建
+> 实际用的是哪个脚本，不要混用。
+
+---
+
+## 四、外部依赖
+
+| 依赖 | 来源 | 管理方式 |
+|------|------|----------|
+| gnu-efi | `outsbmodules/` git submodule | ExternalProject（`Build_IN_SOURCE TRUE`，跳过 configure） |
+| tinySTL | `outsbmodules/` | 内核独立编译（部分测试用）；疑似不活跃 |
+| EDK2（PlayOS bootloader） | `../edk2/PlayOSLoaderPkg` | `build_bootloader.sh` 外部脚本编译 |
+
+已知外部引用（从 CMakeLists.txt 可见）：
+
+- `/usr/include/efi/` —— 某些模块私有头文件路径（遗留，待清理）
+- `-lgcc` —— 链接 libgcc
+
+---
+
+## 五、测试约定
+
+宿主侧测试在 `src/tests/`，由独立 CMake 目标或 `src/tests/Makefile` 编译，链接**宿主编译器**，
+不受内核工具链与 §1.2 的 g++ 约束。
+
+```
+src/tests/
+├── CMakeLists.txt / Makefile     测试构建入口
+├── kthreads/                     内核线程测试
+├── test_kpoolmemmgr/             内存池测试
+├── shims/                        宿主侧桩（替代内核符号）
+├── assets/                       测试资产（字体/环缓冲 dump 等）
+└── *.cpp                         单点测试：BCB 底座/juvenile、init_mem_pipeline、
+                                  printk_ring、vprintkv2、exec_log_slice、
+                                  kshell_v2_framework、shell_screen（含 png/ppm 输出）、
+                                  kspace_vm_table、benchmark_triple、test_set_dump
+```
+
+构建产物（`build*/` 下）常见：`BCB_test`、`bcb_replay`、`trace_bcb`、`printk_ring_test`、
+`ring_bind_test`、`exec_log_slice_test`、`init_printk_test`、`shell_screen_host_test`、
+`kspace_vm_table_test`、`test_mem`、`test_set_dump`。
+
+---
+
+## 六、clang++ `.ltext` 三重故障完整复盘（2026-10-26，TCG）
+
+**现象**：clang++ 构建的 `kernel.elf` 在 `init_jump_to_kernel` 之后立即 triple fault。
+
+```
+clang++ -mcmodel=large
+  → 函数被拆进 .ltext（例：wrmsr_func @ 0xffff800000250470）
+  → kld.ld 只收 .text / .text.*，.ltext 成 orphan
+  → init Phase 3a 的 k_sec_targets 只匹配 ".text"
+  → 只映射了 .text section 的 0x200000 字节
+  → 0x250470 落在未映射区；跳转后第一次取指 #PF
+  → 异常链 0x8 → 0xd → Triple fault
+     RIP=CR2=0xffff800000250470, CR3=0x300000
+```
+
+**g++ 对照**：`wrmsr_func @ 0xffff800000059fac`，落在 `.text` 区间
+（`0xffff800000000000 + 0x200000`）内；同一套 TCG 能进 kernel（`BSP online`），不再 triple fault。
+
+**结论**：问题不在编译器本身，而在「链接脚本把 `.ltext` 当 orphan + init 只按 `.text`
+建立映射」这一对假设。恢复 clang++ 必须同时修这两处（见 KERNEL_DISCIPLINE §1.2 第 4 条）。
+
+---
+
+## 七、技术债务明细
+
+1. **`-fno-use-cxa-atexit`** — 禁用全局析构，内核不优雅退出，只有 panic。
+2. **`PRINT_OUT` 宏** — 控制 kout 输出的条件编译开关，某些模块有、某些模块没有，未统一。
+3. **`#include <efi.h>`** — 某些内核模块直接引用 EFI 头，耦合了 init 世界的 ABI。
+4. **`linker_for_kernel.ld`** — 存在但未使用（`kld.ld` 是活跃的），易误改。
+5. **`src/include/init/` vs `src/include/arch/x86_64/init/`** — 边界模糊，两边都有同层头文件。
+6. **`outsbmodules/tinySTL`** — 疑似不活跃，待设计方决定是否移除。
+7. **`src/fs/` 已消失但旧文档仍引用** — initramfs 代码实际在 `include/initramfs/` 与 `src/init/`。
+
+---
+
+## 八、模块错误码分布
+
+所有内核模块的错误码按 `Docs/ModuleErrorTree.md` 五层模型组织：
+
+```
+module_code ∈ { kernel, init, memory, NVMe, PCIe, x86_arch, i8042, ... }
+```
+
+权威定义：`src/include/abi/os_error_definitions.h` → `namespace module_code`。
+新增模块时由设计方编排拓扑，AI 生成枚举。
