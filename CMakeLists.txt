@@ -230,6 +230,11 @@ add_executable(init.elf
     src/init/util/ring_log.cpp
     src/init/util/init_boot_cfg.cpp
     src/init/util/leave_with_log.cpp
+    src/init/util/leave_with_log_sink.cpp
+    src/init/ravenfs/rfs_platform_init.cpp
+    src/init/ravenfs/rfs_io.cpp
+    src/init/ravenfs/rfs_mount.cpp
+    src/init/ravenfs/entity.cpp
     src/init/util/stack_trace.cpp
     src/init/util/hpet_early.cpp
     src/init/init_fatal.cpp
@@ -273,8 +278,7 @@ target_link_libraries(init.elf PRIVATE
     gnu_efi_iface
     kspace_base_flags x86_kflags cpp_macro nasm_flags
 )
-# RavenFS 盘结构真值（外部仓库）：superblock 只读比对用
-target_include_directories(init.elf PRIVATE
-    "${CMAKE_SOURCE_DIR}/../ravenfs/include"
-)
+# RavenFS 公共盘面头：由 ravenfs-dkms（pkgrel>=2）安装到 /usr/include/ravenfs/，
+# 直接走系统默认 include 路径（#include <ravenfs/...>）。
+# 构建前置：本机升级安装该包（/usr/include/ravenfs/disk_struct_v2.0.h 存在）。
 target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})

@@ -1,0 +1,156 @@
+# trimmed RavenFS 移植 — WBS / 里程碑 / 验收
+
+> 状态：**draft**（2026-10-28）
+> 权威契约：`src/include/init/trimmed_ravenfs_driver.hpp`
+> 参考实现：`../ravenfs/{include,juvenile_god}` —— **只读参考，不 include、不链接、不复制类**
+> 允许复用的只有盘结构真值头：`<ravenfs/disk_struct_v2.0.h>` / `<ravenfs/magics.h>` / `<ravenfs/rc.hpp>`
+> （由 `ravenfs-dkms` pkgrel>=2 安装到 `/usr/include/ravenfs/`）
+
+---
+
+## 0. 里程碑
+
+| 里程碑 | 内容 | 硬指标 |
+|---|---|---|
+| **M1** | `init_leave_with_log_sink` 正式接线：把 `[88B header][2MB ring_log]` 写成卷上 `/init.log` | init.elf 正常启动到 `##KSH_READY##`；sink 返回 0；宿主能读回并逐字节比对 |
+| **M2** | `panic.elf` 全量 DRAM 转储走同一 FS | 32GiB 顺序写：O(n) 追加、不整文件重拷、不整文件入内存；掉电不破坏旧态 |
+
+M1 是接线验收；M2 是负载验收。两者共用同一套 pwrite，不允许为 M1 先写一个“只支持 inline→direct”的临时简化版——**direct pwrite 必须一次到位**。
+
+### direct pwrite 的“不简化”清单
+
+- inline → direct、direct 原地覆盖、direct 追加/扩尾；
+- **追加优先用旧 run 的物理尾 `occupy_soft` 原地扩**，不重拷旧数据；
+- 尾被占/碎片化 → 新连续段（拷旧数据）或 extent 回退；
+- 任意 offset / len：部分块 RMW、洞读零（direct 态洞必须显式零垫底）；
+- 64 位 size，数据分片走 DMA scratch，**不整文件缓冲**；
+- 大文件多次 append 不产生 O(n²) 重拷。
+
+---
+
+## 1. 分层与文件
+
+```
+src/include/init/ravenfs/
+  rfs_platform.h     平台钩子：DMA 分配/释放、日志（init / panic 各一个实现 TU）
+  rfs_internal.h     io / geom / mount / inode_read/write（W1 冻结）
+  rfs_alloc.h        block(1 分片) + inode 数据面 + fr（W2）
+  rfs_dentry.h       dentry 查找/插入（W3）
+  rfs_file.h         inline/direct/extent 数据面（W5/W6）
+src/init/ravenfs/
+  rfs_platform_init.cpp   init.elf 钩子：page_allocator_v2 + PHYACC_VA
+  rfs_io.cpp              blk::device + 64KB DMA scratch；4K/8K/批量
+  rfs_mount.cpp           SB 三连验 / 几何 / 位图 / inode 平面 direct / root inode
+  rfs_alloc.cpp           位图/单分片区间分配 + inode fr
+  rfs_dentry.cpp          XXH64 + 根叶查找/插入
+  rfs_file.cpp            direct（W5）/ extent（W6）/ punch/truncate
+  entity.cpp              公共头实现：open/close/read/write/sync/析构兜底
+src/init/util/
+  leave_with_log_sink.cpp 弱符号实现（M1 接线点）
+src/tests/
+  ravenfs_trimmed_selftest.cpp  宿主自测：fake blk::device + 64MiB mkfs 镜像
+```
+
+---
+
+## 2. WBS
+
+| # | 交付 | 负责人 | 验收 |
+|---|---|---|---|
+| **W0** | 公共接口冻结、内部头、WBS、`build-rfs`、宿主自测骨架 | 我 | 头文件语法过；`build-rfs` 配置成功 |
+| **W1** | `rfs_platform_init` + `rfs_io` + `rfs_mount` + 挂载版 `entity` + 挂载探针 sink | subagent A | init.elf 编译过；宿主自测挂载 64MiB 镜像并打印几何；TCG 到 `##KSH_READY##` |
+| **W2** | `rfs_alloc`：block 单分片（hard/occupy_soft/soft/free）+ inode 平面 direct + fr 装载/分配/写回 | subagent B | 宿主自测：分配 512 块连续、occupy_soft 扩尾、inode 分配后 fr 变 `{2,1022}` |
+| **W3** | `rfs_dentry`：XXH64、根叶查找、插入（不分裂）；创建 inode 的 guard/回滚 | subagent C | 宿主自测：空根插入 `/init.log` → lookup 命中；重复插入 EXIST |
+| **W4** | `entity`：open/close/dtor 兜底提交、sync（位图→fr→SB→flush）、truncate(0) | subagent D | 宿主自测：create→close→重挂载→open 命中；sync 后 sbinfo 几何一致 |
+| **W5** | `rfs_file`：inline/direct 全语义 pwrite + pread + 洞零垫底 + 尾锚定扩尾 | subagent E | 宿主自测：88B inline → +2MB direct；覆盖写；扩尾；读回逐字节一致；大文件多次 append 无重拷 |
+| **W6** | extent 回退：B+tree map/unmap（map 左融合、unmap 三分支）+ punch/truncate 通用 | subagent F | 宿主自测：碎片化卷 pwrite 成功；punch 后读零；truncate 缩容释放 |
+| **W7** | `leave_with_log_sink` 正式写文件 + TCG 端到端 + 宿主读回比对 | 我 + subagent G | M1 全指标 |
+| **W8** | 32GiB 顺序写压力（panic 形态）；掉电窗口检查；性能 | 我 + subagent H | M2 指标 |
+
+依赖：W1 → W2 → W3 → W4 → W5 → W7；W6 可与 W7 并行；W8 最后。
+
+---
+
+## 3. 提交/验收命令
+
+```sh
+# 构建（本机开发：包头临时目录；正式构建用已安装的 /usr/include/ravenfs）
+cmake -S . -B build-rfs -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+      -DCMAKE_CXX_FLAGS=-I/tmp/opencode/rfs-public
+cmake --build build-rfs --target init.elf -j"$(nproc)"
+
+# 宿主自测（fake blk::device + mkfs 镜像）
+truncate -s 64M /tmp/opencode/rfs64.img
+../ravenfs/mkfs/mkfs.ravenfs -f /tmp/opencode/rfs64.img
+g++ -std=c++23 -g -O0 -I src/include -I /tmp/opencode/rfs-public \
+    src/tests/ravenfs_trimmed_selftest.cpp src/init/ravenfs/*.cpp \
+    -o /tmp/opencode/rfs_selftest   # 平台钩子用 host 版，不含 rfs_platform_init.cpp
+/tmp/opencode/rfs_selftest /tmp/opencode/rfs64.img
+
+# TCG（M1 最终验收）
+Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
+
+# 宿主读回
+../ravenfs/tools/sbinfo/sbinfo VMresources/ravenfs-data.img
+```
+
+---
+
+## 4. 拟简化项（**待设计方拍板**）
+
+| 项 | 建议 | 理由/影响 |
+|---|---|---|
+| **block 分配器** | **已拍板（2026-10-28）：全量内存位图分配器，单分片** | 32GiB 卷 1MiB；panic 时刻内存消耗最可预期；实在不行再退“单窗口” |
+| 长名 >40B / 名字数据面 | **推迟**；>40B 返回 `RC_ERR_NAME_LEN` | init.log / panic.dump 都是短名；省掉 name_data_plane + fr 两棵树 |
+| dentry 分裂 / 内节点 | **推迟**；只支持单层根叶（≤126 项） | 每卷文件数个位数；满/深树返回 `NOT_SUPPORTED` |
+| 嵌套目录 / mkdir | **推迟**；只解析根目录下的文件 | M1/M2 都写根目录；省掉目录树遍历 |
+| extent 回退 | **待定**：M1 可先 direct-only（分配不到连续段 → `NO_BLOCK`），W6 补 extent | 32GiB 顺序 dump 在专用卷上 truncate(0) 后可连续；碎片卷则必须 extent |
+| punch_hole / truncate 通用 | **推迟**；只做 `truncate(0)` | dump 前重置；punch 是运维接口 |
+| 512e | **推迟**；只保证 4Kn（保留按 LBS 换算的代码） | 当前 32GiB NS 是 4Kn |
+| inode 平面 tree 态 | **推迟**；只支持 mkfs 的 direct 态 | 本卷 1024 inode 上限；不扩容 |
+| 多卷 / 多实体 | **不做** | init/panic 都只操作目标卷 |
+| 权限 / xattr / symlink / readdir / unlink / rename | **不做** | 契约里已裁掉 |
+
+---
+
+## 5. 关键一致性纪律（实现时不得违反）
+
+1. **提交顺序**：新块先在位图标 used → 写 inode（close 提交）→ 再释放旧 run → sync 位图/fr/SB。
+   - 崩溃窗口只允许“泄漏”，不允许“同一块被两个 inode 引用”。
+2. **partial block RMW**：首/尾块必须读-改-写；不得整块覆盖掉相邻数据。
+3. **洞语义**：direct 态洞必须零垫底；extent 态洞读零、不占块。
+4. **不整文件缓冲**：pwrite/pread 按 DMA scratch 分片循环。
+5. **失败原子性**：pwrite 失败不得留下“新 inode 指向未写数据”；分配账本逆序回滚。
+6. **无元数据缓存**：inode 只在句柄；tree 节点按需直读盘。
+
+---
+
+## 6. 进度（滚动更新）
+
+| 阶段 | 状态 | 证据 |
+|---|---|---|
+| W1 | **完成（FS 层）** | `init.elf` 构建过；宿主 selftest 在 64MiB / 32GiB 两个 mkfs 镜像上 `res=0 geom=PASS`；32GiB 位图走平台 DMA（256 页 = 1MiB），不占 init 2MB 堆；ASan/UBSan 零泄漏；**TCG 未过：卡在 UEFI 引导层，FS 代码未执行** |
+| W2 | 待开工 | 设计方已拍板：**全量内存位图分配器，单分片**（不是红黑树区间树） |
+
+### TCG 未过记录（2026-10-28）
+
+- 临时 ESP 副本补了 `EFI/BOOT/BOOTX64.efi`、分区类型 8300→EF00、`init.elf`
+  换成本次构建；`tcg-trace.sh` 仍输出 `BdsDxe: ... Not Found` → PXE →
+  `No bootable option or device was found`，随后 200s TIMEOUT。
+- 串口无任何 `[INIT]` / `ravenfs` 行 ⇒ **失败在 UEFI 引导，不在 FS**；
+  `RESULT=HANG REASON=TIMEOUT`，未摸到 `##KSH_READY##`。
+- 下一步：用系统 `/usr/share/OVMF/x64/OVMF.4m.fd`（全新 vars）重扫 EF00 ESP，
+  或修好存量 OVMF boot entry；与 W2 并行，不阻塞实现。
+
+### W1 审核记录
+
+- **必修 1**：bitmap 从 `new[]` 改为 `platform_dma_alloc`。理由：32GiB 卷位图 1MiB，
+  init 堆仅 2MB 且挂载时 `nvme::init_env` 仍占用；`init_heap_v3::operator new` OOM
+  是 `__builtin_trap()`，`nullptr` 检查是死代码。
+- **必修 2**：`mount` 增加 `~mount(){ shutdown(); }`。原实现 `entity` 只 `delete mnt_`，
+  隐式析构不调用 `shutdown()` → 每次挂载漏 1MiB DMA 页（ASan 抓到）。
+- **必修 3**：宿主 selftest 的几何断言改为从 SB 自洽推导，64MiB/32GiB 都 PASS。
+- **已知**：`src/tests/` 被 `.gitignore:94` 的 `tests/` 规则整体忽略；selftest 目前
+  只在工作区。要入库需 `git add -f` 或加 `.gitignore` 反例外（待设计方定）。
+

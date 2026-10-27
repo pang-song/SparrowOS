@@ -28,8 +28,8 @@
 #include "firmware/ACPI_MCFG.h"
 #include "log/vprintkv2.h"
 
-// RavenFS 盘结构真值（外部仓库）
-#include "disk_struct_v2.0.h"
+// RavenFS 盘结构真值（公共盘面头：ravenfs-dkms → /usr/include/ravenfs/）
+#include <ravenfs/disk_struct_v2.0.h>
 
 extern "C" uint64_t now_ts_us();
 

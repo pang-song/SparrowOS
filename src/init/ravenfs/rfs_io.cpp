@@ -1,0 +1,197 @@
+/**
+ * rfs_io.cpp — 裁剪版 RavenFS 的同步块 I/O（无缓存 / 无重试）
+ *
+ * 数据地址契约（见 rfs_internal.h）：blk::device 只认物理地址，所以本层
+ * 永远只把**一块 64K DMA scratch 的 PA**交给设备；调用方给的是普通 CPU
+ * VA，读到的数据从 scratch 的 VA 再 memcpy 出去，写则反向先 memcpy 进来。
+ * 这样调用方的缓冲区不需要物理连续、不需要设备对齐。
+ *
+ * 分片规则：count 以**设备逻辑块**为单位，单片上限 = scratch 字节 / lbs；
+ * 长度正好是 scratch 的整数块倍数，天然满足设备“长度按 dma_alignment 整倍”
+ * 的硬契约。不做地址合法性校验（与 blk::device 同约定：越界由设备报错）。
+ */
+#include "init/ravenfs/rfs_internal.h"
+
+namespace rfs {
+
+io::~io()
+{
+    shutdown();
+}
+
+bool io::init(blk::device* dev, uint32_t lbs)
+{
+    if (dev == nullptr) return false;
+
+    /* 幂等：重复 init 先放掉上一份 scratch，避免泄漏 */
+    shutdown();
+
+    dev_ = dev;
+    lbs_ = (lbs != 0) ? lbs : 4096;
+    world_base_lba_ = 1;   /* 挂载读 SB 后由 set_world_base_lba 覆盖 */
+
+    uint32_t align = dev->dma_alignment();
+    if (align < 4096) align = 4096;
+
+    if (!platform_dma_alloc(scratch_bytes, align, &scratch_)) {
+        dev_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void io::shutdown()
+{
+    if (scratch_.valid()) {
+        platform_dma_free(scratch_);
+    }
+    scratch_ = dma_mem{};
+    dev_ = nullptr;
+}
+
+bool io::read_sb(void* dst)
+{
+    if (lbs_ == 0) return false;
+    const uint64_t count = fs_block_bytes / lbs_;
+    if (count == 0) return false;      /* lbs > 4K：本裁剪版不支持 */
+    return read_lba(0, count, dst);
+}
+
+bool io::read_lba(uint64_t lba, uint64_t count, void* dst)
+{
+    if (dev_ == nullptr || !scratch_.valid() || dst == nullptr) return false;
+    if (lbs_ == 0) return false;
+    if (count == 0) return true;       /* 空操作 */
+
+    const uint64_t per_chunk = scratch_.bytes / lbs_;
+    if (per_chunk == 0) return false;
+
+    auto* out = static_cast<uint8_t*>(dst);
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t chunk = count - done;
+        if (chunk > per_chunk) chunk = per_chunk;
+
+        if (!dev_->read(lba + done, chunk, scratch_.pa).ok()) {
+            return false;
+        }
+        __builtin_memcpy(out + done * lbs_, scratch_.va, chunk * lbs_);
+        done += chunk;
+    }
+    return true;
+}
+
+bool io::write_lba(uint64_t lba, uint64_t count, const void* src)
+{
+    if (dev_ == nullptr || !scratch_.valid() || src == nullptr) return false;
+    if (lbs_ == 0) return false;
+    if (count == 0) return true;
+
+    const uint64_t per_chunk = scratch_.bytes / lbs_;
+    if (per_chunk == 0) return false;
+
+    const auto* in = static_cast<const uint8_t*>(src);
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t chunk = count - done;
+        if (chunk > per_chunk) chunk = per_chunk;
+
+        __builtin_memcpy(scratch_.va, in + done * lbs_, chunk * lbs_);
+        if (!dev_->write(lba + done, chunk, scratch_.pa).ok()) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+bool io::read_block(uint64_t blk, void* dst)
+{
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+    return read_lba(world_base_lba_ + blk * per_block, per_block, dst);
+}
+
+bool io::write_block(uint64_t blk, const void* src)
+{
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+    return write_lba(world_base_lba_ + blk * per_block, per_block, src);
+}
+
+bool io::read_piece(uint64_t blk, void* dst)
+{
+    if ((blk & 1ULL) != 0) return false;   /* 8K 片起点必须 2 块对齐 */
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+    return read_lba(world_base_lba_ + blk * per_block, 2 * per_block, dst);
+}
+
+bool io::write_piece(uint64_t blk, const void* src)
+{
+    if ((blk & 1ULL) != 0) return false;
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+    return write_lba(world_base_lba_ + blk * per_block, 2 * per_block, src);
+}
+
+bool io::read_blocks(uint64_t blk, uint64_t n, void* dst)
+{
+    if (dst == nullptr) return false;
+    if (n == 0) return true;
+
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+
+    /* 一次最多搬 scratch 能装的块数；read_lba 内部还会再按它分片，两层同尺 */
+    const uint64_t blocks_per_chunk = scratch_.bytes / fs_block_bytes;
+    if (blocks_per_chunk == 0) return false;
+
+    auto* out = static_cast<uint8_t*>(dst);
+    uint64_t done = 0;
+    while (done < n) {
+        uint64_t chunk = n - done;
+        if (chunk > blocks_per_chunk) chunk = blocks_per_chunk;
+
+        const uint64_t lba = world_base_lba_ + (blk + done) * per_block;
+        if (!read_lba(lba, chunk * per_block, out + done * fs_block_bytes)) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+bool io::write_blocks(uint64_t blk, uint64_t n, const void* src)
+{
+    if (src == nullptr) return false;
+    if (n == 0) return true;
+
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+
+    const uint64_t blocks_per_chunk = scratch_.bytes / fs_block_bytes;
+    if (blocks_per_chunk == 0) return false;
+
+    const auto* in = static_cast<const uint8_t*>(src);
+    uint64_t done = 0;
+    while (done < n) {
+        uint64_t chunk = n - done;
+        if (chunk > blocks_per_chunk) chunk = blocks_per_chunk;
+
+        const uint64_t lba = world_base_lba_ + (blk + done) * per_block;
+        if (!write_lba(lba, chunk * per_block, in + done * fs_block_bytes)) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+bool io::flush()
+{
+    if (dev_ == nullptr) return false;
+    return dev_->flush().ok();
+}
+
+} // namespace rfs
