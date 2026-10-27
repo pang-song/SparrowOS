@@ -14,6 +14,7 @@
 
 #include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
+#include "init/util/printk.h"
 
 boot_cfg_t g_init_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
 
@@ -95,10 +96,22 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                     ++applied;
                 }
                 break;
+            case BOOT_CFG_KEY_INIT_LOG_GOP:
+                if (r[i].type == BOOT_CFG_RECORD_U64) {
+                    g_init_boot_cfg.init_log_gop = (r[i].value != 0);
+                    ++applied;
+                }
+                break;
             default:
                 break;   // kernel 世界的键：init 不消费
         }
     }
+
+    // init_printk 的 GOP 后端是【运行期】开关：配置文件缺省时保持编译期默认，
+    // 有键则按值覆盖（init.log.gop=1 → 打，0 → 不打）。
+    init_printk_set_gop(g_init_boot_cfg.init_log_gop);
+    init_printk("boot_cfg: init.log.gop=%u",
+                (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u));
 
     return applied;
 }

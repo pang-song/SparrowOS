@@ -30,6 +30,10 @@ using klog::LOG_LINE_MAX;
 // 全局函数（对齐 bsp_kout 的调用手感）：调用点直接 init_printk(...)，【不写】[INIT]。
 void init_printk(const char* fmt, ...) INIT_PRINTK_ATTR(1, 2);
 
+// GOP 文本后端运行期开关（/boot.cfg 的 init.log.gop）。
+// 初值 = 编译期 INIT_LOG_GOP；init_boot_cfg_load 解析后按配置覆盖。
+void init_printk_set_gop(bool enabled);
+
 // 便利：printf → 调用方缓冲区（用于循环拼一行等多段组装），返回写入字节数。
 // 与 init_printk 共用同一 formatter；不落环、不广播。
 inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...)

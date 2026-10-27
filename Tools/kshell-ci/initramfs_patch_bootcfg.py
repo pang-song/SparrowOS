@@ -36,6 +36,7 @@ KEY_IDS = {
     "log.uart": 1, "log.gop": 2, "ymir.mode": 3, "kshell.frontend": 5,
     "init.leave_with_log": 6,
     "init.leave_with_log.target_partition_uuid": 7,
+    "init.log.gop": 8,
 }
 # 与 boot/boot_cfg.h 的 BOOT_CFG_RECORD_* 对齐
 REC_U64 = 0

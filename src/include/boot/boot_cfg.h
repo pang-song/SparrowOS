@@ -28,6 +28,8 @@ enum : uint16_t {
     // init.elf 日志落盘：0/1 开关；目标用 RavenFS volume UUID（36 字符字符串）
     BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG = 6,
     BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_TARGET_UUID = 7,
+    // init.elf 的 init_printk 文本后端：0/1 控制 GOP 是否输出
+    BOOT_CFG_KEY_INIT_LOG_GOP = 8,
 
     // ── B 段：硬性启动要求（0x0100..）──────────────────────────────
     // 本次启动的硬指标（key 名 require.*，value bool）。与 A 段（行为控制）
@@ -50,6 +52,7 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
     { "init.leave_with_log", BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG },
     { "init.leave_with_log.target_partition_uuid",
       BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_TARGET_UUID },
+    { "init.log.gop", BOOT_CFG_KEY_INIT_LOG_GOP },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
@@ -109,6 +112,7 @@ struct boot_cfg_t {
     // ── init.elf 日志落盘（init 消费；kernel 只原样保存，不执行写入）──
     bool        leave_with_log;  // init.leave_with_log：0/1
     char        leave_with_log_target_uuid[BOOT_CFG_UUID_STR_MAX + 1]; // RavenFS volume UUID 文本
+    bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     // uint8_t fpa_strategy; // 保留（未接线）
 };
 
@@ -123,6 +127,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .require_i8042 = false,
     .leave_with_log = false,
     .leave_with_log_target_uuid = { 0 },
+    .init_log_gop = false,
 };
 
 // 活体：常量初始化（无动态构造）。boot_cfg_load() 先归默认再逐键覆盖。
