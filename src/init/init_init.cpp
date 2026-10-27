@@ -7,7 +7,10 @@
 #include "init/util/textConsole.h"
 #include "init/util/printk.h"
 #include "init/util/ring_log.h"
+#include "init/util/init_boot_cfg.h"
+#include "init/util/leave_with_log.h"
 #include "init/util/hpet_early.h"
+#include "initramfs/fs_format.h"
 #include "init/core_hardwares/PortDriver.h"
 #include "init/init_fatal.h"
 #include "init/init_linker_symbols.h"
@@ -622,6 +625,13 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     // ── Phase 2.5：initramfs 原位 mark_used（升格 kernel_file_property）──
     initramfs_mark_used(header, &em);
 
+    // /boot.cfg：复用 kernel.elf 的 boot/boot_cfg.h 线格式（键名/id 不复制）。
+    // 只落地 init 消费的 init.leave_with_log*；失败保持默认，不影响启动。
+    if (em.ramfs_base != 0) {
+        init_boot_cfg_load(
+            (const initramfs_header*)PHYACC_VA(em.ramfs_base));
+    }
+
     // ── T2：kernel_tmp_table（新根）+ P2（P1 全量深拷贝）+ P3（私有高半）──
     //    三对象都在 init_main 栈上；4.5-0 自裁后不得再解引用（根 PA 提前取出）。
     init_printk("======== T2: kernel_tmp_table + P2 clone ========");
@@ -638,7 +648,9 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
         init_printk("T2: P2 clone fail loc=%lx", (unsigned long)mmu_rc);
         init_fatal::halt(SRC_LOC());
     }
-    P1.seal();   // P1 台账自此冻结（克隆已完成；E2 后随旧根一起退役）
+    // P1 暂不封印：leave_with_log 在 Phase 4 之后还要用 P1 临时映射 NVMe MMIO
+    // （当前 CR3 = init_tmp_table；P2/P3 在 kernel_tmp_table 里，E2 之前不可见）。
+    // 临时映射全部 unmap 后再 P1.seal()，见 Phase 4 之后。
     P2.seal();   // P2 在 E2 之后不得再 map/unmap——它永不再改，提前封印
     init_printk("T2: P2 clone done (8 entries: image5+window+2 guards)"
                 " new_pgtable_pages=%lu (free %lu -> %lu)",
@@ -710,6 +722,14 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     init_printk("Phase 4: info_pkt: paddr=%p pages=%u phymem_segments=%lu processors=%u",
                 (void*)(uint64_t)pkt, (unsigned)PKT_PAGES, (unsigned long)segcnt,
                 (unsigned)header->logical_processor_count);
+
+    // init.leave_with_log=1 时，把 ring_log 复制一份到目标 RavenFS volume。
+    // 必须发生在 self-eliminate / E2 之前：ring_log 活体与 P1 MMIO 能力此刻都还有效。
+    // init_leave_with_log 内部会关 DMAR、枚举/初始化全部 NVMe，返回前全部关机。
+    init_leave_with_log(P1);
+
+    // NVMe 临时 MMIO 映射已全部解除；P1 台账到此冻结（E2 后随旧根退役）。
+    P1.seal();
 
     // Phase 4.5
     // 根 PA 必须在 4.5-0 自裁（发生在 phase_45_finalize 内部）**之前**取出：

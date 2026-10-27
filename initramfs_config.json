@@ -20,10 +20,12 @@
     }
   ],
   "boot_cfg": {
-    "log.uart": 0,
+    "log.uart": 1,
     "log.gop": 1,
     "ymir.mode": 0,
-    "kshell.frontend": 1
+    "kshell.frontend": 1,
+    "init.leave_with_log":1,
+    "init.leave_with_log.target_partition_uuid":"5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd"
   },
   "out_put_path": {
     "src_base": "${PROJECT_ROOT}",
