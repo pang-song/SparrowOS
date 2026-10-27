@@ -70,7 +70,7 @@
 | `--tag NAME` | 样本名（默认 `trace`）|
 | `--timeout SEC` | 单次墙钟上限（默认 90，超时判 `HANG`）|
 | `--cap-gb N` | trace 体积帽（默认 3GB，超帽判 `SIZECAP`）|
-| `--stop-on RE` | 串口命中即停正则（**默认 `PANIC\|kshell>\|#WF#`**）|
+| `--stop-on RE` | 串口命中即停正则（**默认 `PANIC\|##KSH_READY##\|#WF#`**）|
 | `--repeat N` | 连跑 N 次（样本名补零 `tag01…`），抓到**任一异常样本**即停 |
 | `--base DIR` | 仓库布局根（默认 `/home/PS/PS_git/OS_pj_uefi`）|
 | `--dump-always` | 连正常样本也转储（基线用）|

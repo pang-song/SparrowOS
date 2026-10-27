@@ -4,7 +4,7 @@
 #
 # 方法论/权威详见 Docs/Debug/TCG_TRACE_ARSENAL.md（同目录 README.md 为薄壳速查）。一句话：用 TCG 复现竞态 panic/死锁，把
 # 「CPU trace（in_asm 反汇编 + 异常/中断 + 寄存器 dump）」一次性落盘；
-# 命中 kshell>/PANIC、或超时、或 trace 体积超帽即停 —— 供事后逐条反汇编 +
+# 命中 ##KSH_READY##/PANIC、或超时、或 trace 体积超帽即停 —— 供事后逐条反汇编 +
 # 符号化定位（kernel/kernel.elf）。
 #
 # 为什么是这一套：
@@ -20,7 +20,7 @@
 #     --tag NAME     本次样本名（默认 trace）
 #     --timeout SEC  单次墙钟上限（默认 90，超时判 HANG 并停）
 #     --cap-gb N     trace 体积帽（默认 3 GB，超帽判 SIZECAP 并停）
-#     --stop-on RE  串口命中即停的正则（默认 'PANIC|kshell>|#WF#'）
+#     --stop-on RE  串口命中即停的正则（默认 'PANIC|##KSH_READY##|#WF#'）
 #     --fwcfg STR   追加 -fw_cfg（可重复）；如 'name=opt/sparrow/test,string=fonly'
 #     --repeat N     连跑 N 次，抓到任一异常样本即停（默认 1）
 #     --base DIR     仓库布局根（默认 /home/PS/PS_git/OS_pj_uefi）
@@ -58,7 +58,7 @@ SMP="${SMP:-6}"
 D_CATS='in_asm,int,guest_errors,unimp,cpu_reset,pcall'
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 
-OUTDIR=""; TAG="trace"; TIMEOUT=90; CAP_GB=3; STOP_ON='PANIC|kshell>|#WF#'; REPEAT=1
+OUTDIR=""; TAG="trace"; TIMEOUT=90; CAP_GB=3; STOP_ON='PANIC|##KSH_READY##|#WF#'; REPEAT=1
 DUMP_ALWAYS=0; DUMP_VMCORE=0; DO_MKCORE=0; DO_SELFCHECK=0; DUMP_ONLY_FAULT=0; SKIP_NOISE_RE=""
 FWCFG_ARG=()
 
@@ -192,7 +192,7 @@ run_one() {
   # 先分类（在杀 QEMU 之前），再决定是否需要内存转储
   local res=OTHER
   if   [ "$reason" = MAGICBP ]; then res=FAULT
-  elif grep -q 'kshell>' "$ser" 2>/dev/null; then res=KSHELL
+  elif grep -qE 'kshell>|##KSH_READY##' "$ser" 2>/dev/null; then res=KSHELL
   elif grep -q 'PANIC'   "$ser" 2>/dev/null; then res=PANIC
   elif [ "$reason" = TIMEOUT ]; then res=HANG
   elif [ "$reason" = SIZECAP ]; then res=SIZECAP
