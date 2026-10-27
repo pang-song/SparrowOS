@@ -76,6 +76,19 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     if (!g_asset_table || g_asset_table->pour(an) != 0)
         boot_halt(SRC_LOC());
 
+    // UART 基址：认领 init 交接的 "uart_base scalar"（0 = 无串口）。
+    // 必须紧贴 pour：serial_init_stage1 / init_printk 的 UART 后端 / init_fatal
+    // 的裸写都读 g_uart_base_port，晚一步就可能对着错误端口轮询 LSR。
+    // 校验口径与 loader 一致：0 或 1..0xFFFF 合法，其余按"无串口"fail-safe。
+    {
+        const asset_table_entry* e = g_asset_table->read(asset_names::uart_base);
+        if (!e || e->kind != ASSET_KIND_SCALAR || e->desc_size != sizeof(uint64_t))
+            boot_halt(SRC_LOC());     // 交接清单不完整 = 生产者/消费者分叉
+        const uint32_t field = (uint32_t)*(const uint64_t*)e->data;
+        g_uart_base_port = (field != 0 && field <= 0xFFFFu) ? field : 0;
+        g_asset_table->deal(asset_names::uart_base);
+    }
+
     // 早期 panic 支撑：phyaddr_window / ksymmanager / HPET（先于输出子系统就绪，
     // 保证第一条可能崩溃即可调符号表 + 时间戳）
     init_panic_early_support();
@@ -216,6 +229,7 @@ static void init_output_subsystem(void)
     // 三后端（环 / UART / GOP）就绪 → kernel.elf::init_printk 上位。
     // 此后启动期（入口 → create_first_kthread）一律走 init_printk（kio::kout 下线）。
     init_printk_bringup();
+    init_printk("[uart] base=0x%lx (from uart_base asset)", (unsigned long)g_uart_base_port);
 }
 
 // 早期失败停机：exec_env_prepare 阶段无 kout，只能裸停机

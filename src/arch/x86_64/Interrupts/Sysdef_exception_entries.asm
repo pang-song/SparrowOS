@@ -12,13 +12,19 @@
 ;            QEMU 仍活着 → QMP 可 dump 全 RAM + 全 CPU 寄存器；
 ;         ③ cli;hlt 兜底（断点缺失时也停在原地，IF=0 不被拉走）。
 ;   启用：取消下一行注释；或 nasm 命令行加 -DSPDB_FAULT_FREEZE。
+;   串口基址不写死 COM1：读 g_uart_base_port（exec_env_prepare 从
+;   "uart_base scalar" 资产落账）。0 = 无串口 → 跳过 #WF#，只打魔法断点。
 %define SPDB_FAULT_FREEZE
+extern g_uart_base_port
 %macro FAULT_FREEZE 1
 %ifdef SPDB_FAULT_FREEZE
     push rax
     push rdx
+    mov dx, [rel g_uart_base_port]
+    test dx, dx                     ; 无串口：别去轮询不存在的 LSR
+    jz %%bp
     mov ecx, 200000                 ; 有界 THRE 轮询（UART 未就绪时不至于卡死）
-    mov dx, 0x3FD
+    add dx, 5                       ; LSR = base + 5
 %%thre:
     in al, dx
     test al, 0x20
@@ -27,7 +33,7 @@
     jnz %%thre
     jmp %%bp
 %%ser:
-    mov dx, 0x3F8
+    mov dx, [rel g_uart_base_port]
     mov al, '#'
     out dx, al
     mov al, 'W'

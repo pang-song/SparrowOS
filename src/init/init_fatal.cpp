@@ -8,11 +8,14 @@
 // ════════════════════════════════════════════════════════════════
 
 // g_uart_base_port 的定义（权威声明见 PortDriver.h；裁决 C）。
-// 放在本 TU 而不是 PortDriver.cpp：本 TU 同时链进 kernel.elf，kernel 侧
-// 拿不到包字段，保持默认 0x3F8 = 现状行为不变；init.elf 由 init_main 在
-// 第一次串口输出之前覆写为 BootInfoHeader_v2::uart_base_port。
+// 放在本 TU 而不是 PortDriver.cpp：本 TU 同时链进 kernel.elf。
+//   · init.elf ：init_main 入口把 BootInfoHeader_v2::uart_base_port 定格进来；
+//   · kernel.elf：exec_env_prepare 在资产表 pour 之后认领 "uart_base scalar"
+//                 资产并写进来（init 交接值，不再写死 COM1 0x3F8）。
+// 默认 0 = "无串口"（fail-safe：绝不在未知端口轮询 LSR）。任一侧落账之前
+// 走到本 TU 的 halt 路径都只会静默停机，不会打坏别的设备。
 // 常量初始化，不属"全局 C++ 构造"。
-uint32_t g_uart_base_port = 0x3F8;
+uint32_t g_uart_base_port = 0;
 
 namespace {
 

@@ -70,6 +70,11 @@ alignas(64) static uint8_t s_heap_bitmap[HEAP_BITMAP_BYTES];
 // XSDT 物理基址：boot 期单次解析、跨阶段只读（声明与理由见 init/init_xsdt.h）
 phyaddr_t g_init_xsdt_pbase = 0;
 
+// UART 基址的 handoff 描述：init_main 入口把 loader 包字段定格进 g_uart_base_port，
+// 这里保存同一值的 8B 形态（"scalar" 路由要求 desc = uint64_t），供 Phase 4 序列化。
+// 文件级静态：生命周期覆盖 Phase 4，且不落 init 栈（asset_reg_add 会检查栈区间）。
+static uint64_t s_uart_base_desc = 0;
+
 // ============================================================================
 // Phase 1a: XSDT 打捞（摸黑段，整机生命周期内只解析一次）
 // ============================================================================
@@ -650,6 +655,17 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
 
     // ── 资产树（handoff 清单）显式构造——全局裸指针零动态初始化 ──
     g_asset_registry = new init_asset_registry_t();
+
+    // UART 基址 → "uart_base scalar" 资产（0 = 无串口）。
+    // kernel 不允许写死 COM1：它在 exec_env_prepare 的资产表 pour 之后立即认领
+    // 本资产，再据此初始化/打印串口。值在 init_main 入口已由 loader 包字段定格。
+    {
+        s_uart_base_desc = (uint64_t)g_uart_base_port;
+        if (!asset_reg_add(asset_names::uart_base, &s_uart_base_desc)) {
+            init_printk("asset dup: uart_base");
+            init_fatal::halt(SRC_LOC());
+        }
+    }
 
     // BootInfoHeader 的 GOP 元信息 → 资产表（gop_info 结构体，通用 blob：尺寸随名字
     // 携带 0x20 = sizeof(GlobalBasicGraphicInfoType)）。纯 boot 信息提取，不依赖

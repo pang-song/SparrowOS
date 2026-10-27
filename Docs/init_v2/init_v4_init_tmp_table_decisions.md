@@ -89,6 +89,10 @@
 
 - `dram_top` 口径 = **7 类**（Conventional ∪ Loader/BootServices ∪ RuntimeServices 的 Code/Data）；
 - `uart_base_port` 权威值：`0 < port <= 0xFFFF` 合法；`0` 或 `>= 0x10000` = 无串口；
+- UART 基址生产/消费链（2026-10-27 续）：loader 先查 UEFI 配置表 → ACPI SPCR
+  （SystemIO + 16550 兼容），失败再探测 `0x3F8/0x2F8/0x3E8/0x2E8`（LSR 非浮空
+  且 THRE=1），全失败写 0；init 定格后以 `uart_base scalar` 资产交给 kernel，
+  kernel 在 `exec_env_prepare` 的资产表 pour 之后立即认领。两侧均禁止写死 COM1。
 - walk **全量逐叶子**验收（归属/覆盖/guard/偏移/RWX+is_kernel+is_global），不接受抽样；
 - P1 叶子权限 = 账本 access_bits（**不是** RWX 后再收紧）；
 - access_bits 全零 = 圈地，深拷贝跳过；

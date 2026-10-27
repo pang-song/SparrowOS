@@ -44,6 +44,11 @@ namespace asset_names {
     //   ⚠ 名字里写死的尺寸必须与该 static_assert 一致。
     inline constexpr const char* gop_info        = "gop_info blob 0x20";
     inline constexpr const char* xsdt_pbase        = "xsdt_pbase scalar";
+    // uart_base（scalar）：UART 端口基址（uint64，0 = 无串口）。
+    //   loader 包字段 → init 定格到 g_uart_base_port → 这里序列化给 kernel；
+    //   kernel 在 exec_env_prepare 的资产表 pour 之后立刻认领，早于任何串口输出。
+    //   kernel.elf 不允许再写死 COM1 0x3F8。
+    inline constexpr const char* uart_base        = "uart_base scalar";
 
     // ── 全名总表（mem_init 全局遍历用；注册序 = 数组序）──
     inline constexpr const char* all[] = {
@@ -52,6 +57,7 @@ namespace asset_names {
         gop_framebuffer, hpet_mmio, gs_complexes, hdstacks, phyaddr_window,
         gop_info,
         xsdt_pbase,
+        uart_base,
     };
     inline constexpr uint32_t all_count() {
         return sizeof(all) / sizeof(all[0]);

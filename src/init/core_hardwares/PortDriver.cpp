@@ -1,10 +1,11 @@
 #include "init/core_hardwares/PortDriver.h"
 #include <sys/io.h>
 
-// g_uart_base_port（裁决 C：包字段 uart_base_port 是权威值，不再写死 COM1）
-// 的权威声明在 PortDriver.h，定义在 init_fatal.cpp——那个 TU 同时链进
-// kernel.elf（kernel 拿不到包字段，默认 0x3F8 = 现状不变）；init.elf 由
-// init_main 在第一次串口输出前覆写为包字段值。
+// g_uart_base_port 的权威声明在 PortDriver.h，定义在 init_fatal.cpp——那个 TU
+// 同时链进 init.elf / kernel.elf：
+//   · init.elf  ：init_main 在第一次串口输出前按 loader 包字段 uart_base_port 定格；
+//   · kernel.elf：exec_env_prepare 认领 init 交接的 "uart_base scalar" 资产后写入。
+// 两侧都不再写死 COM1；0 = 无串口，所有串口路径 no-op。
 
 static int uart_is_stuck = 0;  // 串口不通就不重试了
 

@@ -12,7 +12,7 @@
 //
 // 定位工具语义（迭代开发期）：
 //   出错点用 SRC_LOC() 编码 (路径 hash, 行号) 成一个 u64 魔法值，
-//   halt(loc) 尽力经 UART(COM1) 直写 "FATAL LOC=0x<hex>"，再 cli+hlt。
+//   halt(loc) 尽力经已落账的 UART 基址直写 "FATAL LOC=0x<hex>"，再 cli+hlt。
 //   开发者在宿主端用 build_utils/src_loc_decode.py 还原 path:line。
 //   decode 表 srcloc.json 是纯宿主产物，绝不进入 initramfs / 映像。
 // ════════════════════════════════════════════════════════════════

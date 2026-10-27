@@ -12,8 +12,10 @@
 //   · == 0 时**所有**串口路径必须 no-op（uart_write / serial_init_stage1 /
 //     init_fatal 的 halt 打印都已按此改造）；日志只剩 ringlog + 屏幕。
 //
-// 定义在 init_fatal.cpp（该 TU 同时链进 kernel.elf，kernel 侧从未定格过该
-// 字段，保持默认 0x3F8 = 现状不变；init.elf 由 init_main 覆写为包字段值）。
+// 定义在 init_fatal.cpp（该 TU 同时链进 init.elf / kernel.elf）：
+//   · init.elf  ：init_main 按 loader 包字段定格；
+//   · kernel.elf：exec_env_prepare 认领 "uart_base scalar" 资产后写入。
+// 默认值 0 = 无串口：任何一侧尚未落账时都绝不轮询未知端口。
 extern uint32_t g_uart_base_port;
 
 extern "C" void serial_init_stage1();

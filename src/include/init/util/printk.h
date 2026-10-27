@@ -10,7 +10,7 @@
  * 固定文本前缀 "[INIT] "（标识「初始化阶段文本」），并硬编码【广播】三条腿：
  *   ① 内存环（DmesgRingBuffer_v2 结构化记录；待 soul / 环头下沉 abi/ 后接入）
  *   ② GOP 文本控制台
- *   ③ UART(COM1)
+ *   ③ UART（基址来自 loader 包字段 / kernel 侧资产，不写死 COM1）
  *
  * 唯一 formatter 仍是 klog::vprintkv2（log/vprintkv2.h，freestanding，双向共用）。
  */

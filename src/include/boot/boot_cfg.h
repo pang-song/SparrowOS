@@ -18,7 +18,7 @@
 
 // ── 键 id（wire 层稳定标识：勿复用、勿改号；新增一律往后追加）──
 enum : uint16_t {
-    BOOT_CFG_KEY_LOG_UART  = 1,   // 0/1：init_printk 文本后端 UART(COM1) 开关
+    BOOT_CFG_KEY_LOG_UART  = 1,   // 0/1：init_printk 文本后端 UART 开关（基址来自资产/包字段）
     BOOT_CFG_KEY_LOG_GOP   = 2,   // 0/1：init_printk 文本后端 GOP 控制台开关
     BOOT_CFG_KEY_YMIR_MODE = 3,   // 0=normal 1=test_mmu 2=test_wraith
     // 4：fpa.strategy —— 保留位（已设计、暂未接线）
@@ -80,7 +80,7 @@ enum class ymir_mode_t : uint8_t {
 // 默认：UART 开 / GOP 关 —— GOP 滚屏极慢，且与 init.elf 侧 INIT_LOG_GOP=0 同向。
 // 形态：POD + 常量初始化（零全局构造）；无堆、无异常、无锁。
 struct boot_cfg_t {
-    bool        log_uart;   // init_printk → UART(COM1)
+    bool        log_uart;   // init_printk → UART（基址动态）
     bool        log_gop;    // init_printk → GOP 文本控制台
     ymir_mode_t ymir;       // kthread_ymir 世界选择
     uint8_t     kshell_frontend; // shell 前端：0=none 1=screen 2=spdb_net 3=ci_magicbp

@@ -15,6 +15,13 @@ void polling_putc(char c);
 }
 #endif
 
+// ── kernel.elf 串口基址（启动期落账；0 = 无串口）────────────────────────
+// 定义在 init/init_fatal.cpp（该 TU 同时链进 init.elf / kernel.elf）：
+//   · init.elf  ：init_main 入口按 loader 包字段 BootInfoHeader_v2::uart_base_port 定格；
+//   · kernel.elf：exec_env_prepare 认领 init 交接的 "uart_base scalar" 资产后写入。
+// 本文件所有 UART I/O 一律以它为准，禁止再写死 COM1(0x3F8)；0 时全部 no-op。
+extern uint32_t g_uart_base_port;
+
 #endif // PORT_DRIVER_H
 enum class tc_uart_msg_type : uint8_t { string,single_character,num };
 struct tc_uart_msg_frame_head{

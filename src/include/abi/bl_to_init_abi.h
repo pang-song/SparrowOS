@@ -341,7 +341,13 @@ typedef struct {
                                              *   port == 0 或 port >= 0x10000 → 本机无串口：
                                              *     串口路径全 no-op（绝不轮询不存在的 LSR），
                                              *     日志只剩 ringlog + 屏幕。
-                                             * 0 按“无串口”处理是 fail-safe（固件不会把 COM 放在 0）。 */
+                                             * 0 按“无串口”处理是 fail-safe（固件不会把 COM 放在 0）。
+                                             * 生产规则（loader 侧）：① UEFI 配置表 → ACPI SPCR
+                                             * （SystemIO + 16550 兼容）优先；② 降级依次探测
+                                             * 0x3F8/0x2F8/0x3E8/0x2E8（LSR 非浮空且 THRE=1）；
+                                             * ③ 全失败才写 0。
+                                             * 消费链：init 定格 → "uart_base scalar" 资产 →
+                                             * kernel.elf（禁止任何一侧写死 COM1）。 */
 
     uint64_t dram_top;                      /* DRAM 实测上界：loader 在 EBS 之后【只读不改】
                                              * 内存表，按【7 类】口径推算最高末尾：
