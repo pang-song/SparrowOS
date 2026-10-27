@@ -1,0 +1,31 @@
+#pragma once
+/**
+ * init_boot_cfg.h — init.elf 侧的 /boot.cfg 落地（复用 kernel 的共享契约）
+ *
+ * 键名 / key id / blob 布局 / magic 的【唯一来源】仍是 boot/boot_cfg.h：
+ * init.elf 只 include 它，不复制任何键表或线格式定义。
+ *
+ * 与 kernel.elf 的 g_boot_cfg 关系：
+ *   · 同一个 boot_cfg_t 类型，落在各自的 .bss（同名不同实例）；
+ *   · 常量初始化（BOOT_CFG_DEFAULT），无全局构造；
+ *   · init 只消费自己关心的键（leave_with_log + target uuid），
+ *     其余键保持默认——kernel 的世界选择/日志开关不在这里生效。
+ *
+ * 载入时机：initramfs 原位锚定（Phase 2.5）之后、函数退出之前。
+ * 载入失败一律 fail-safe：保持编译期默认，不 halt。
+ */
+#include <stdint.h>
+#include "boot/boot_cfg.h"
+
+struct initramfs_header;
+
+/// init.elf 的 boot_cfg 活体（常量初始化；boot_cfg_load 前 == BOOT_CFG_DEFAULT）
+extern boot_cfg_t g_init_boot_cfg;
+
+/**
+ * 从 initramfs 里查 "/boot.cfg" 并解析。
+ *
+ * @param ramfs_va initramfs 头的【窗口 VA】（不是 PA；PHYACC_VA(em.ramfs_base)）
+ * @return 实际生效的键数；0 = 无文件 / 损坏 / 没有 init 关心的键。
+ */
+uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va);

@@ -21,8 +21,20 @@ boot_cfg_t g_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
 
 namespace {
 
+// STR record 的长度由 blob 内的 NUL 决定；这里只做有界拷贝，不信任外部长度。
+void copy_uuid_text(char* dst, const char* src)
+{
+    uint32_t i = 0;
+    while (i < BOOT_CFG_UUID_STR_MAX && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
 // 单键落地：未知键 → 返回 0（忽略）；越界值 → 丢弃但不报错（fail-safe）。
-uint32_t apply_record(uint16_t key, uint64_t value)
+// str 只在 BOOT_CFG_RECORD_STR 记录时非空。
+uint32_t apply_record(uint16_t key, uint64_t value, const char* str)
 {
     switch (key) {
         case BOOT_CFG_KEY_LOG_UART:
@@ -42,6 +54,14 @@ uint32_t apply_record(uint16_t key, uint64_t value)
         // ── B 段：硬性启动要求（value 语义 = bool）──
         case BOOT_CFG_KEY_REQUIRE_I8042:
             g_boot_cfg.require_i8042 = (value != 0);
+            return 1;
+        // ── init.elf 日志落盘（kernel 只保存，不消费）──
+        case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG:
+            g_boot_cfg.leave_with_log = (value != 0);
+            return 1;
+        case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_TARGET_UUID:
+            if (str != nullptr)
+                copy_uuid_text(g_boot_cfg.leave_with_log_target_uuid, str);
             return 1;
         default:
             return 0;   // 未知键：忽略（前向兼容）
@@ -79,7 +99,23 @@ uint32_t boot_cfg_load()
 
     const boot_cfg_blob_record* r = (const boot_cfg_blob_record*)(h + 1);
     uint32_t applied = 0;
-    for (uint32_t i = 0; i < h->count; ++i)
-        applied += apply_record(r[i].key, r[i].value);
+    for (uint32_t i = 0; i < h->count; ++i) {
+        const char* str = nullptr;
+        if (r[i].type == BOOT_CFG_RECORD_STR) {
+            // 字符串必须完整落在 blob 内且以 NUL 结尾；否则丢弃该记录。
+            if (r[i].value >= fsz) continue;
+            const char* p = (const char*)h + r[i].value;
+            uint64_t limit = fsz - r[i].value;
+            bool terminated = false;
+            for (uint64_t k = 0; k < limit; ++k) {
+                if (p[k] == '\0') { terminated = true; break; }
+            }
+            if (!terminated) continue;
+            str = p;
+        } else if (r[i].type != BOOT_CFG_RECORD_U64) {
+            continue;   // 未知记录类型：前向兼容忽略
+        }
+        applied += apply_record(r[i].key, r[i].value, str);
+    }
     return applied;
 }

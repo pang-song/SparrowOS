@@ -55,17 +55,25 @@ Config parse_config(const std::string& config_path) {
         cfg.files.push_back(std::move(fsrc));
     }
 
-    // --- boot_cfg（可选）：键名 → id + 值（bool/int）---
+    // --- boot_cfg（可选）：键名 → id + 值（bool/int/string）---
+    // string 走 BOOT_CFG_RECORD_STR（value = blob 内偏移），其余走 U64。
     if (root.contains("boot_cfg")) {
         if (!root["boot_cfg"].is_object())
             throw std::runtime_error("'boot_cfg' must be an object");
         for (auto& [k, v] : root["boot_cfg"].items()) {
-            uint64_t val;
+            uint64_t val = 0;
+            uint16_t type = BOOT_CFG_RECORD_U64;
+            std::string text;
             if (v.is_boolean())              val = v.get<bool>() ? 1u : 0u;
             else if (v.is_number_unsigned()) val = v.get<uint64_t>();
             else if (v.is_number_integer())  val = (uint64_t)v.get<int64_t>();
-            else throw std::runtime_error("boot_cfg['" + k + "'] must be bool/integer");
-            cfg.boot_cfg.push_back({ boot_cfg_key_id(k), val });
+            else if (v.is_string()) {
+                type = BOOT_CFG_RECORD_STR;
+                text = v.get<std::string>();
+            }
+            else throw std::runtime_error(
+                "boot_cfg['" + k + "'] must be bool/integer/string");
+            cfg.boot_cfg.push_back({ boot_cfg_key_id(k), type, val, std::move(text) });
         }
     }
 
@@ -133,21 +141,44 @@ std::string build_initramfs(const Config& cfg) {
     }
 
     // --- boot_cfg → /boot.cfg blob（可选；非源文件，构建期合成）---
+    // 布局：[header][record × N][string pool]。STR record 的 value 是
+    // 相对 blob 起点的偏移，pool 里的字符串以 NUL 结尾。
     if (!cfg.boot_cfg.empty()) {
         const size_t hdr_sz = sizeof(boot_cfg_blob_header);
         const size_t rec_sz = sizeof(boot_cfg_blob_record);
-        std::vector<uint8_t> blob(hdr_sz + cfg.boot_cfg.size() * rec_sz, 0);
+        const uint64_t pool_off = hdr_sz + cfg.boot_cfg.size() * rec_sz;
+
+        uint64_t pool_bytes = 0;
+        uint32_t str_count = 0;
+        for (const auto& e : cfg.boot_cfg) {
+            if (e.type == BOOT_CFG_RECORD_STR) {
+                pool_bytes += e.text.size() + 1u;
+                ++str_count;
+            }
+        }
+
+        std::vector<uint8_t> blob(pool_off + pool_bytes, 0);
         auto* bh  = reinterpret_cast<boot_cfg_blob_header*>(blob.data());
         bh->magic = BOOT_CFG_BLOB_MAGIC;
         bh->count = (uint32_t)cfg.boot_cfg.size();
         auto* rec = reinterpret_cast<boot_cfg_blob_record*>(blob.data() + hdr_sz);
+
+        uint64_t cursor = 0;
         for (size_t i = 0; i < cfg.boot_cfg.size(); ++i) {
-            rec[i].key      = cfg.boot_cfg[i].key;
-            rec[i].reserved = 0;
-            rec[i].value    = cfg.boot_cfg[i].value;
+            rec[i].key   = cfg.boot_cfg[i].key;
+            rec[i].type  = cfg.boot_cfg[i].type;
+            rec[i].value = cfg.boot_cfg[i].value;
+            if (cfg.boot_cfg[i].type == BOOT_CFG_RECORD_STR) {
+                rec[i].value = pool_off + cursor;
+                std::memcpy(blob.data() + pool_off + cursor,
+                            cfg.boot_cfg[i].text.data(),
+                            cfg.boot_cfg[i].text.size());
+                cursor += cfg.boot_cfg[i].text.size() + 1u;   // 含 NUL（blob 已清零）
+            }
         }
         std::cout << "  [gen ] /boot.cfg (" << cfg.boot_cfg.size() << " keys, "
-                  << blob.size() << " bytes)" << std::endl;
+                  << str_count << " strings, " << blob.size() << " bytes)"
+                  << std::endl;
         files.push_back({ "/boot.cfg", std::move(blob) });
     }
 

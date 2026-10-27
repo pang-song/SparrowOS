@@ -32,7 +32,15 @@ ENT_SZ = struct.calcsize(ENT_FMT)          # 24
 REC_SZ = struct.calcsize(REC_FMT)          # 16
 
 # 与 boot/boot_cfg.h 的 BOOT_CFG_KEY_TABLE 对齐（后补键名 → id）
-KEY_IDS = {"log.uart": 1, "log.gop": 2, "ymir.mode": 3, "kshell.frontend": 5}
+KEY_IDS = {
+    "log.uart": 1, "log.gop": 2, "ymir.mode": 3, "kshell.frontend": 5,
+    "init.leave_with_log": 6,
+    "init.leave_with_log.target_partition_uuid": 7,
+}
+# 与 boot/boot_cfg.h 的 BOOT_CFG_RECORD_* 对齐
+REC_U64 = 0
+REC_STR = 1
+STRING_KEYS = {7}
 
 
 def pad8(x):
@@ -87,25 +95,44 @@ def build(meta, files):
 
 
 def dump_bootcfg(blob):
+    """返回 [(key, type, value_or_text)]；STR 记录读出 NUL 结尾文本。"""
     bmagic, bcount = struct.unpack_from("<II", blob, 0)
     if bmagic != BOOT_CFG_BLOB_MAGIC:
         raise SystemExit("bad /boot.cfg magic: 0x%x" % bmagic)
     recs = []
     for i in range(bcount):
-        k, rsv, _pad, v = struct.unpack_from(REC_FMT, blob, 8 + i * REC_SZ)
-        recs.append((k, v))
+        k, typ, _pad, v = struct.unpack_from(REC_FMT, blob, 8 + i * REC_SZ)
+        if typ == REC_STR:
+            if v >= len(blob):
+                raise SystemExit("boot.cfg STR offset out of range: %d" % v)
+            end = blob.index(b"\0", v)
+            recs.append((k, typ, blob[v:end].decode("utf-8")))
+        elif typ == REC_U64:
+            recs.append((k, typ, v))
+        else:
+            raise SystemExit("boot.cfg unknown record type %d (key %d)" % (typ, k))
     return recs
 
 
 def set_bootcfg(blob, sets):
+    """只覆盖 U64 键；STR 记录原样保留（重新计算 pool 偏移）。"""
     recs = dump_bootcfg(blob)
-    out = [(k, v) for (k, v) in recs if k not in sets]      # 去掉将被覆盖的
+    kept = [(k, typ, val) for (k, typ, val) in recs
+            if not (typ == REC_U64 and k in sets)]
     for k, v in sets.items():
-        out.append((k, v))                                  # 覆盖（另附）
-    new = bytearray(struct.pack("<II", BOOT_CFG_BLOB_MAGIC, len(out)))
-    for (k, v) in out:
-        new += struct.pack(REC_FMT, k, 0, 0, v)
-    return new
+        kept.append((k, REC_U64, v))
+
+    pool_off = 8 + len(kept) * REC_SZ
+    pool = bytearray()
+    rec_bytes = bytearray()
+    for (k, typ, val) in kept:
+        if typ == REC_STR:
+            rec_bytes += struct.pack(REC_FMT, k, REC_STR, 0, pool_off + len(pool))
+            pool += val.encode("utf-8") + b"\0"
+        else:
+            rec_bytes += struct.pack(REC_FMT, k, REC_U64, 0, val)
+    return bytearray(struct.pack("<II", BOOT_CFG_BLOB_MAGIC, len(kept))
+                     + rec_bytes + pool)
 
 
 def main():
@@ -125,8 +152,11 @@ def main():
         for p, c in files:
             print("  %-24s %d bytes" % (p, len(c)))
             if p == "/boot.cfg":
-                for k, v in dump_bootcfg(c):
-                    print("        key=%d value=%d" % (k, v))
+                for k, typ, v in dump_bootcfg(c):
+                    if typ == REC_STR:
+                        print("        key=%d str=%s" % (k, v))
+                    else:
+                        print("        key=%d value=%d" % (k, v))
         return
 
     if not args.dst:
@@ -137,7 +167,10 @@ def main():
         k, _, v = s.partition("=")
         if k not in KEY_IDS:
             raise SystemExit("unknown key '%s' (valid: %s)" % (k, ", ".join(KEY_IDS)))
-        sets[KEY_IDS[k]] = int(v, 0)
+        kid = KEY_IDS[k]
+        if kid in STRING_KEYS:
+            raise SystemExit("'%s' is a string key; --set 只支持整数键" % k)
+        sets[kid] = int(v, 0)
 
     patched = False
     for f in files:

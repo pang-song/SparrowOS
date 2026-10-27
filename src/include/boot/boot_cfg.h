@@ -14,6 +14,8 @@
 // 新增一个配置键 = 仅两处：
 //   ① 本文件：enum 加号 + BOOT_CFG_KEY_TABLE 加 {name,id}（builder 自动生效）；
 //   ② kernel：boot_cfg.cpp 的 apply_record 加 case（语义落地）。
+//   若 init.elf 也要消费该键，再由 init 侧加一个只认该 key id 的 case
+//   （键名/id/线格式仍只来自本文件，不得复制）。
 // ════════════════════════════════════════════════════════════════
 
 // ── 键 id（wire 层稳定标识：勿复用、勿改号；新增一律往后追加）──
@@ -23,6 +25,9 @@ enum : uint16_t {
     BOOT_CFG_KEY_YMIR_MODE = 3,   // 0=normal 1=test_mmu 2=test_wraith
     // 4：fpa.strategy —— 保留位（已设计、暂未接线）
     BOOT_CFG_KEY_KSHELL_FRONTEND = 5, // 0=none 1=screen 2=spdb_net 3=ci_magicbp
+    // init.elf 日志落盘：0/1 开关；目标用 RavenFS volume UUID（36 字符字符串）
+    BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG = 6,
+    BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_TARGET_UUID = 7,
 
     // ── B 段：硬性启动要求（0x0100..）──────────────────────────────
     // 本次启动的硬指标（key 名 require.*，value bool）。与 A 段（行为控制）
@@ -42,13 +47,27 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
     { "ymir.mode", BOOT_CFG_KEY_YMIR_MODE },
     { "kshell.frontend", BOOT_CFG_KEY_KSHELL_FRONTEND },
     { "require.i8042",   BOOT_CFG_KEY_REQUIRE_I8042 },
+    { "init.leave_with_log", BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG },
+    { "init.leave_with_log.target_partition_uuid",
+      BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_TARGET_UUID },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
 
-// ── /boot.cfg blob 布局：[header][record × count] ──
+// ── /boot.cfg blob 布局：[header][record × count][string pool] ──
 // header 8B、record 16B → 全程 8 对齐，无需 pack/__attribute__。
+// type=U64：value 是数值本体（旧 blob 的 reserved=0 天然等价）。
+// type=STR：value 是相对 blob 起点的字节偏移，指向 pool 里的 NUL 结尾字符串。
+//            pool 紧跟 record 数组之后，padding 不计入语义。
 constexpr uint32_t BOOT_CFG_BLOB_MAGIC = 0x67664342u;   // 'B''C''f''g'（LE）
+
+enum : uint16_t {
+    BOOT_CFG_RECORD_U64 = 0,
+    BOOT_CFG_RECORD_STR = 1,
+};
+
+// RavenFS volume UUID 的规范文本形态：8-4-4-4-12 = 36 字符（+ NUL）。
+constexpr uint32_t BOOT_CFG_UUID_STR_MAX = 36;
 
 struct boot_cfg_blob_header {
     uint32_t magic;   // BOOT_CFG_BLOB_MAGIC
@@ -56,8 +75,8 @@ struct boot_cfg_blob_header {
 };
 struct boot_cfg_blob_record {
     uint16_t key;       // BOOT_CFG_KEY_*
-    uint16_t reserved;  // 0（对齐占位）
-    uint64_t value;     // 语义随 key
+    uint16_t type;      // BOOT_CFG_RECORD_U64 / BOOT_CFG_RECORD_STR
+    uint64_t value;     // U64=数值；STR=blob 内字串偏移
 };
 
 static_assert(sizeof(boot_cfg_blob_header) == 8, "boot_cfg_blob_header must be 8 bytes");
@@ -87,6 +106,9 @@ struct boot_cfg_t {
     // ── B 段：硬性启动要求（一个要求一个 bool；不进 blob 位图，纯 key-value）──
     // 不满足 → boot fatal（收尸）。默认全 false = 不强制任何要求。
     bool        require_i8042;   // require.i8042：本次启动 i8042 必须初始化成功
+    // ── init.elf 日志落盘（init 消费；kernel 只原样保存，不执行写入）──
+    bool        leave_with_log;  // init.leave_with_log：0/1
+    char        leave_with_log_target_uuid[BOOT_CFG_UUID_STR_MAX + 1]; // RavenFS volume UUID 文本
     // uint8_t fpa_strategy; // 保留（未接线）
 };
 
@@ -99,6 +121,8 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     // 待 kshell_v2 屏幕前端落地，再把此默认改为 SCREEN。
     .kshell_frontend = 3,   // = ci_magicbp
     .require_i8042 = false,
+    .leave_with_log = false,
+    .leave_with_log_target_uuid = { 0 },
 };
 
 // 活体：常量初始化（无动态构造）。boot_cfg_load() 先归默认再逐键覆盖。

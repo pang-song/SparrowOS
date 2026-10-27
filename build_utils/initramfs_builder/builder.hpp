@@ -17,9 +17,12 @@ struct FileSource {
 };
 
 // boot_cfg 单条（构建期 JSON → /boot.cfg blob）
+// type=U64：value 有效；type=STR：text 有效（序列化进 blob 尾部 string pool）。
 struct BootCfgEntry {
     uint16_t key;
+    uint16_t type;
     uint64_t value;
+    std::string text;
 };
 
 struct Config {
