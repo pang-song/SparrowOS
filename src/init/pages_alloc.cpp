@@ -476,13 +476,21 @@ int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint16_t ent
         pure_mem_view[idx].type = static_cast<PHY_MEM_TYPE>(desc.Type);
         ++idx;
     }
-    for(int64_t trim = (int64_t)pure_view_entry_count - 1; trim >= 0; trim--) {
-        if(pure_mem_view[trim].start == 0x100000000ULL &&
-           pure_mem_view[trim].type == freeSystemRam) {
-            pure_view_entry_count = (uint64_t)(trim + 1);
-            break;
-        }
-    }
+    // 5b. 【2026-10-27 删除】这里曾有一段按位置砍尾的 hack：
+    //         for (trim 从尾往头) if (start == 0x100000000 && type == freeSystemRam)
+    //             pure_view_entry_count = trim + 1; break;
+    //     它的语义是「丢弃第一条『起点恰好等于 4GB 且空闲』的段之后的所有条目」。
+    //     删掉的理由：
+    //       · 按魔数地址定位，不是按 type 过滤；QEMU 上恰好只丢掉极高地址的
+    //         Reserved 尾巴，属于零收益、纯亏不赚（page_allocator_v2 本来就只吃
+    //         freeSystemRam，非空闲条目留着无害）；
+    //       · 任一前提不成立（RAM 全在 4GB 以下 / 4GB+ 段起点不是恰好 4GB /
+    //         该段被固件标成别的类型）就会 trim 到 -1 → 视图清空 →
+    //         page_allocator_v2::init 返回 -2，报错还指向 page_allocator；
+    //       · 真机上 4GB+ 的 RAM 常被 ACPI NVS / reserved 切成多段，它会停在
+    //         第一条上，把后面的真 RAM 静默丢掉。
+    //     口径：物理事实表不做位置裁剪。dram_top = 清洗后全表 freeSystemRam
+    //     段的最高末尾，loader 与 init 同口径（见 ABI 头 dram_top 字段）。
     privious_alloc_end=0x100000;
     return 0;
 }
