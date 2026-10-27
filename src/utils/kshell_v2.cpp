@@ -17,6 +17,10 @@
 #include "util/OS_utils.h"
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
 
+#ifdef KERNEL_MODE
+#  include "arch/x86_64/core_hardwares/PortDriver.h"   // polling_puts（启动探针直写串口）
+#endif
+
 // ════════════════════════════════════════════════════════════════
 // KURD 小工具 + 本地事件 / reason 码
 // ════════════════════════════════════════════════════════════════
@@ -130,6 +134,17 @@ void* kshell_v2::main_loop(void* arg)
     s_front = static_cast<const kshell_v2_frontend*>(arg);
     if (!s_front || !s_front->get_line || !s_front->emit_one_run)
         return nullptr;
+
+#ifdef KERNEL_MODE
+    // ── 启动探针（CI / TCG 冒烟停止判据）──
+    // kshell 提示符只画在 GOP 屏幕上，不会进串口；串口需要一个明确的“shell 已
+    // 就绪”锚点。这里直写 COM1（不走 kout / textConsole：SCREEN 前端下那会碾屏），
+    // 硬编码标记，供 Tools/tcg-trace 的 --stop-on '##KSH_READY##' 命中。
+    {
+        static constexpr char kReadyMagic[] = "##KSH_READY##\r\n";
+        polling_puts(kReadyMagic, sizeof(kReadyMagic) - 1);
+    }
+#endif
 
     while (true)
     {
