@@ -157,6 +157,9 @@ bool mount::boot(blk::device* dev, int* res)
     /* 自描述校验：结构区 [bitmap_start, total_blocks) 与尾垫 [total_blocks, bits) 全 1 */
     for (uint64_t i = g.bitmap_start; i < g.total_blocks; ++i) {
         if ((bitmap[i >> 3] & (uint8_t)(1u << (i & 7u))) == 0) {
+            platform_log("ravenfs: bitmap self check failed at bit=%lu (byte=%lu val=0x%02x)",
+                         (unsigned long)i, (unsigned long)(i >> 3),
+                         (unsigned)bitmap[i >> 3]);
             return fail(RC_ERR_BITMAP_SELF);
         }
     }
@@ -164,6 +167,9 @@ bool mount::boot(blk::device* dev, int* res)
         const uint64_t bits_total = g.bitmap_blocks * 32768;
         for (uint64_t i = g.total_blocks; i < bits_total; ++i) {
             if ((bitmap[i >> 3] & (uint8_t)(1u << (i & 7u))) == 0) {
+                platform_log("ravenfs: bitmap tail check failed at bit=%lu (byte=%lu val=0x%02x)",
+                             (unsigned long)i, (unsigned long)(i >> 3),
+                             (unsigned)bitmap[i >> 3]);
                 return fail(RC_ERR_BITMAP_SELF);
             }
         }

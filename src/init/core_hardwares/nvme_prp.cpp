@@ -45,13 +45,14 @@ blk::result prp_builder::build(uint64_t data_pa, uint32_t data_pages,
         return blk::result();
     }
 
-    // ≥3 页：PRP2 指向 List 页；List[0] 对应第三页（PRP1 已覆盖第 1 页）。
+    // ≥3 页：PRP2 指向 List 页；PRP1 覆盖第 1 页，List[0] 对应第 2 页。
     auto* list = static_cast<uint64_t*>(list_.va);
-    const uint32_t list_entries = data_pages - 2u;
+    const uint32_t list_entries = data_pages - 1u;
     for (uint32_t i = 0; i < list_entries; ++i) {
         list[i] = data_pa + (uint64_t)(i + 1u) * mps;
     }
-    // 末项保留给链指针（本实现不组链）：显式写 0，避免残留旧内容被误读。
+    // 末项保留给链指针（本实现不组链），显式写 0。
+    // data_pages <= capacity_pages_ = N，故 list_entries <= N-1，list[list_entries] 不越界。
     list[list_entries] = 0;
 
     prp1_out = data_pa;

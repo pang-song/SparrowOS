@@ -52,9 +52,10 @@ public:
         if (mps < 16) {   // 至多需要 1 个数据项 + 1 个链指针
             return;
         }
-        // entries_per_page - 1 = 可放数据页的 entry 数（末项保留给链指针）
+        // PRP1 覆盖第 1 页；List 页 entries 0..(N-2) 覆盖第 2..N 页，
+        // 末项（entry N-1）按规范保留给链指针。故单条命令最多 N 页（4K MPS → 512）。
         const uint32_t entries_per_page = (uint32_t)(mps / sizeof(uint64_t));
-        capacity_pages_ = 2u + (entries_per_page - 1u);
+        capacity_pages_ = entries_per_page;
     }
 
     bool configured() const { return list_.valid() && capacity_pages_ != 0; }

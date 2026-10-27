@@ -130,18 +130,22 @@ Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
 
 | 阶段 | 状态 | 证据 |
 |---|---|---|
-| W1 | **完成（FS 层）** | `init.elf` 构建过；宿主 selftest 在 64MiB / 32GiB 两个 mkfs 镜像上 `res=0 geom=PASS`；32GiB 位图走平台 DMA（256 页 = 1MiB），不占 init 2MB 堆；ASan/UBSan 零泄漏；**TCG 未过：卡在 UEFI 引导层，FS 代码未执行** |
+| W1 | **完成（FS 层 + TCG）** | `init.elf` 构建过；宿主 selftest 64MiB/32GiB 均 `res=0 geom=PASS`；ASan/UBSan 零泄漏；**TCG 到 `##KSH_READY##`**，串口 `ravenfs: mounted ...` + `sink rc=-1` |
 | W2 | 待开工 | 设计方已拍板：**全量内存位图分配器，单分片**（不是红黑树区间树） |
 
-### TCG 未过记录（2026-10-28）
+### TCG 记录（2026-10-28）
 
-- 临时 ESP 副本补了 `EFI/BOOT/BOOTX64.efi`、分区类型 8300→EF00、`init.elf`
-  换成本次构建；`tcg-trace.sh` 仍输出 `BdsDxe: ... Not Found` → PXE →
-  `No bootable option or device was found`，随后 200s TIMEOUT。
-- 串口无任何 `[INIT]` / `ravenfs` 行 ⇒ **失败在 UEFI 引导，不在 FS**；
-  `RESULT=HANG REASON=TIMEOUT`，未摸到 `##KSH_READY##`。
-- 下一步：用系统 `/usr/share/OVMF/x64/OVMF.4m.fd`（全新 vars）重扫 EF00 ESP，
-  或修好存量 OVMF boot entry；与 W2 并行，不阻塞实现。
+- 第一轮失败在 UEFI 引导：临时 ESP 副本的 GPT 分区类型是 8300 且缺
+  `EFI/BOOT/BOOTX64.efi`，OVMF 存量 boot entry 全 Not Found → PXE → TIMEOUT。
+  用**全新 EF00 ESP**（`mformat` + mtools 注入 bootloader/init.elf/initramfs）
+  + 系统 `OVMF.4m.fd` 后能引导。
+- 第二轮 FS 挂载失败：`ravenfs: bitmap self check failed at bit=8388351
+  (byte=1048543 val=0x00)`，`RC_ERR_BITMAP_SELF`。根因是 **init NVMe 的
+  `prp_builder` 用 `data_pages-2` 填 List，每片 ≥3 页漏最后一页**；
+  32GiB 位图按 16 页/片读，最后一片最后一块为 0。
+- 修复（`init/nvme: PRP list 覆盖最后一个数据页`）后 W1 TCG 通过：
+  `mounted ... / sink rc=-1 / ##KSH_READY##`。
+- 注意：`sink rc=-1` 是 W1 的预期——挂载探针不写文件；正式写文件在 W7。
 
 ### W1 审核记录
 
