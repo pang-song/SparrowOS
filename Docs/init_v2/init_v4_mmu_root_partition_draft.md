@@ -3,11 +3,17 @@
 > 状态：**draft / 待设计方审核**。本文是当前设计结论的记录，不是契约；
 > 只有过编译 + 测试 + 冷却后才升 `_spec.md`。所有条目以设计方最终拍板为准。
 >
-> 最后更新：2026-10-26（本轮：`panic_table` 高半留空 + 低半恒等蹦床；
-> 早期 5 实例模型中的 `kernel_partition.view` 删除，收敛为 4 实例；
-> 后续修订：`world_cfg` 抛弃 `pgt_window` 概念——bootloader 目前是恒等映射
-> 加载，页表页直接按物理地址访问；`phy_window_vbase` 降级为全局变量
-> `g_phy_window_vbase`）。
+> 最后更新：2026-10-27（本轮：P2 改为 P1 的**全量深拷贝**（image + reserved +
+> window + MMIO/arena），E2 因此是能力保留换表、`g_phy_window_vbase` 全程 =
+> arg1 不切换；`init_image_pbase` / `init_pgt_pool` 字段方案作废 —— 破坏性
+> 分段加载下映像 PA 只从 `vmintervals` 台账取（固定 6 条、严格名字匹配），
+> 页表页改由“全部 loader 内存 = EfiBootServicesData + init 清洗后 DFS 从
+> CR3 登记 + E2 换表后立即 DFS 旧根释放”这条闭环管；dram_top 补为 v2 头字段
+> （loader 实测 + init 复核不变量）。
+> 历史：2026-10-26（`panic_table` 高半留空 + 低半恒等蹦床；早期 5 实例模型
+> 中的 `kernel_partition.view` 删除，收敛为 4 实例；`world_cfg` 抛弃
+> `pgt_window` 概念——bootloader 目前是恒等映射加载，页表页直接按物理地址
+> 访问；`phy_window_vbase` 降级为全局变量 `g_phy_window_vbase`）。
 >
 > 本文的“**三模板**”指三种 `mmu_root` 构造模板（adopt / create-kernel-tmp /
 > create-panic）；“**四实例**”指四个 `mmu_partition` 实例（P1–P4）。
@@ -86,22 +92,35 @@
 ### 2.2 T1 `adopt`：`init_tmp_table`
 
 ```cpp
+// 2026-10-27 修订：init_image_pbase 已废（破坏性分段加载，映像 PA 只从
+// 账本的 ppn 来）；台账源 = loader 交付的 vmintervals（固定 6 条）。
 mmu_root* T1_adopt_init_tmp(phyaddr_t cr3, vaddr_t arg1_window,
-                            phyaddr_t init_image_pbase, loc_code_t* rc);
+                            const bootinfo_vminterval_t* ivs, uint32_t iv_n,
+                            loc_code_t* rc);
 ```
 
 - `owns_pml4_ = false`：PML4 页与低半页表页都是 loader 的，init 不释放根页。
+  （释放另有一条路径，见 §八：E2 换表后立即 DFS 旧根释放。）
 - `world.kind = init`、`pcid = 0`；`g_phy_window_vbase = arg1_window`
-  （运行期物理窗口是**全局变量**，boot 期 = loader 恒等窗，不是 root 字段）。
+  （运行期物理窗口是**全局变量**，boot 期 = loader 恒等窗，不是 root 字段；
+  **E2 之后也不切换** —— P2 是全量深拷贝，init 窗口一直在）。
+- 台账校验（fail-closed，任一不过即拒绝 adopt）：
+  1. `iv_n == BOOTINFO_IV_COUNT`（6 条），名字严格匹配
+     `BOOTINFO_IV_NAME_*`，缺/多/重名/名字对不上即 halt；
+  2. `init_main_window` 条目：`ppn == 0`、`vpn<<12 == arg1_window`、
+     `npages<<12 == dram_top 字段`、vbase 1GB 对齐且落在 `[32T,128T)`；
+  3. 5 条 image 条目：`vpn<<12` 都在活动区、彼此不重叠、与窗口不重叠；
+  4. walk 校验：6 条都要能在 CR3 树上找到对应叶映射；`PML4[256..511]` 必须全空。
 - P1 的 arena 是 **partition 级**：`P1->set_arena(
   align_up(INIT_BASE + __init_image_size, 0x200000), 128T)`。
   （不是 root 级：同一个根里 P2 低半、P3 高半的 arena 不同。）
-- 槽位：`[0..63]` 标 `foreign`（loader 蹦床，不可再分配）；
+  arena 只是搜索范围，window 已映射区间必须被 gap search 跳过。
+- 槽位：`[0..63]` 标 `foreign`（loader 蹦床，不可再分配，不在台账内）；
   `[64..255]` 交给 P1；`[256..511]` 必须为空，若 loader 留了任何高半
   项 → 拒绝 adopt；成功 adopt 后把 `[256..511]` 也标 `foreign`，
   防止后续误 claim。
-- P1 台账来源见 §十“待定”：建议 loader 给精确映射清单，init 启动时
-  做一次 walk 校验；不一致即 halt。
+- P1 台账条目由 `adopt_entry` 登记（image 5 条 + window 1 条，不建页表、
+  不重铺）；MMIO 与 arena 是 init 之后自己 `map` 的，走普通 `map` 路径。
 
 ### 2.3 T2 `create`：`kernel_tmp_table`
 
@@ -113,16 +132,23 @@ loc_code_t T2_create_kernel_tmp(mmu_partition* P1, mmu_root** out);
 
 1. `mmu_root::create()`：`page_allocator_v2::free_ram_explore(1,12)` 取 PML4 页，
    置 `kernel_pgtable`，清零；`owns_pml4_ = true`。
-2. `world.kind = kernel_boot`、`pcid = 0`。页表页按物理地址直接访问
-   （bootloader 恒等映射）。运行期物理窗口是全局 `g_phy_window_vbase`，
-   由 phase 3b 收尾赋值为 `phyaddr_window` 的高半 VA。
+2. `world.kind = kernel_boot`、`pcid = 0`。页表页经窗口访问
+   （`g_phy_window_vbase`，全程 = arg1，E2 之后也不切换——init 窗口被 P2 带走了）。
    P3 的 arena 在 phase 3a 算完 `kernel_vaddr_top` 后
    `P3->set_arena(kernel_vaddr_top, 0x1000000000000)`（高半上限 2^48）；
    之前不得 map 依赖 arena 的东西。
-3. `P2 = P1->clone(root, filtered_deep, {image=true, 其余 false})`。
+3. `P2 = P1->clone(root, deep, {全部 role})` —— **2026-10-27 修订：全量深拷贝**。
+   映像 5 段、guard 洞（reserved）、恒等窗口、init 自映射的 MMIO 段全部带走；
+   `access_bits / cache_strategy` 用台账里的目标权限（P1 是全权能 RWX）。
+   这样 E2 是【能力保留】换表：init 的窗口 / MMIO / 映像在 E2 之后都还能用，
+   `page_allocator_v2` 依赖的窗口照常可用。老的
+   `filtered_deep {image=true, 其余 false}` 方案作废。
 4. `P3 = create_private(root, 256, 511)`。
 5. phase 3a/3b 把 kernel 资产 map 进 P3；**不挂 kernel 单例**。
+   kernel 窗口（`Kspace_phyaddr_access_window`）也在 P3，只给 kernel 用。
 6. 槽位：`[64..255]` 归 P2，`[256..511]` 归 P3；`[0..63]` free。
+7. `seal()`：E2 换表后 P2 不得再 `map/unmap`；init 之后一切访问都落在
+   已建好的 P1 拷贝范围内。
 
 > T2 可以在 phase 3a 之前调用：它只建立 root / P2 / P3 的骨架；
 > phase 3a 负责“预扫描 → 算 `kernel_vaddr_top` → 填 arena → map 四段”，
@@ -155,7 +181,7 @@ loc_code_t T3_create_panic(phyaddr_t panic_img_pbase, vaddr_t panic_img_vbase,
 | id | 名称 | root | 锚点（v1 只有私有 PML4） | 页表页来源 | 克隆关系 | 内容 |
 |----|------|------|--------------------------|------------|----------|------|
 | P1 | `init_partition` | `init_tmp` | 私有 `PML4[64..255]` | loader 建（D4 池） | 源 | image 五段 + window + arena 已映射项 |
-| P2 | `init_partition.clone` | `kernel_tmp` | 私有 `PML4[64..255]` | init 新建 | P1 的 `filtered_deep` | 只带 `role=image` |
+| P2 | `init_partition.clone` | `kernel_tmp` | 私有 `PML4[64..255]` | init 新建 | P1 的**全量深拷贝** | image + reserved + window + init 自映射 MMIO/arena（2026-10-27 修订） |
 | P3 | `kernel_partition` | `kernel_tmp` | 私有 `PML4[256..511]` | init 新建（按需 4KB PDPT） | 无（首次创建） | kernel 四段 + gs + hdstacks + gop + hpet + phyaddr_window |
 | P4 | `panic_partition` | `panic` | 私有（panic 链接布局） | init 预铺 | 无（独立） | panic image/stub/stack + 低半恒等窗 |
 
@@ -163,36 +189,45 @@ loc_code_t T3_create_panic(phyaddr_t panic_img_pbase, vaddr_t panic_img_vbase,
 
 - 覆盖活动区 `[32T,128T)` 的 `PML4[64..255]`。
 - 台账条目按 **role** 分类：
-  - `image`：`.text/.stack/.rodata/.data/.bss` 五段（`init_v4.ld`），
+  - `image`：`text/stack/rodata/data/bss` 五段（`init_v4.ld` 的 5 个 PT_LOAD），
     `inherit=true`；
-  - `window`：`identical_window` `[0,dram_top)` at `arg1`，`inherit=false`；
-  - `arena`：init 自己在活动区里的映射，`inherit=false`；
+  - `window`：`init_main_window` `[0,dram_top)` at `arg1`，`inherit=true`
+    （2026-10-27 修订：P2 全量深拷贝，窗口带走，init 窗口在 E2 之后仍有效）；
+  - `arena` / MMIO：init 自己在活动区里的映射（FB 按 WC、HPET 按 UC），
+    `inherit=true`；
   - `reserved`：`.text` 与 `.stack` 之间、`.stack` 与 `.rodata` 之间的
     两个 4K guard 洞，显式圈地（不建页表），防止 arena 分配器把洞当空闲。
-- P1 的台账由 **`adopt_entry` 填充**（记录 loader 已有的 image/window），
+- P1 的台账由 **`adopt_entry` 填充**（来源 = loader 的 vmintervals 6 条），
   guard 用 `reserve`；**不调用 `map`**——`map` 会重铺 loader 的表。
-  `map` 只用于 init 自己新增的 arena 映射。
-- image 五段的 `ppn` 用 `init_image_pbase + (va - INIT_BASE)` 算——这是
-  D1=非恒等后的映像换算（`init_v4.ld` 的 p_paddr 不再当加载地址）。
+  `map` 只用于 init 自己新增的 arena / MMIO 映射。
+- image 五段的 `ppn` **直接取台账条目**（`init_image_pbase` 已废：破坏性分段
+  加载下映像物理不连续，没有任何单一 pbase 可言；`init_v4.ld` 的 p_paddr
+  也不再当加载地址）。
 - P1 的 arena：`set_arena(align_up(image_end, 2MB), 128T)`；
   `alloc_hint` 从 arena_base 起。arena 是 **partition 级**，不是 root 级。
-- arena 只是**搜索范围**，不是整段空闲：`identical_window` 是其中一段
+- arena 只是**搜索范围**，不是整段空闲：`init_main_window` 是其中一段
   已映射区间，`vbase_alloc_map` 必须做 gap search 跳过它，不能假设
   `[image_end,128T)` 全空。窗口的 VA 也必须避开 image 五段
   （`adopt_entry` 的重叠检测兜底）。
-- P1 的页表页是 loader 建的（D4：loader 必须把 `init_pgt_pool` 交给 init，
-  init Phase 2 立刻 `pages_set(init_tmp_property)`）。
+- P1 的页表页是 loader 建的；账本【不携带】页表池，init 在 basic_allocator
+  清洗之后 DFS 从 CR3 出发，把根页 + 全部下级页表页登记成 `kernel_pgtable`
+  （处理 PS 位；`PML4[256..511]` 非空即拒绝 adopt）。
 
 ### 3.2 P2 `init_partition.clone`
 
-- `filtered_deep`：按 `clone_filter` 只复制 `image` + `reserved`；`window/arena`
-  不复制。`reserved` 带上是为了让 guard 洞在 P2 台账里仍是“圈地”，
-  不是“可分配的空洞”。
+- **全量深拷贝**（2026-10-27 修订，取代旧的 `filtered_deep`）：把 P1 台账里
+  的 **所有 role** 都复制过去 —— `image` + `reserved` + `window` +
+  init 自映射的 MMIO / arena。因此 E2 是【能力保留】换表：init 的窗口、
+  MMIO、映像在 E2 之后都还能用，`page_allocator_v2` 依赖的窗口照常可用。
+- 权限用台账的 `access_bits / cache_strategy`（P1 里 loader 按全权能 RWX 铺，
+  这一步才收紧）。
 - **逐条目 map，绝不合并相邻条目**：`init_v4.ld` 的栈上下各有一个 4K
   guard 洞；合并成大页会把 guard 铺上。
-- 新页表页记 `kernel_pgtable`；叶数据页与 P1 共享（同一批 image 物理页）。
-- `alloc_hint` 可复制或置 0；P2 在 E2 之后不应再 `map`。
+- 新页表页记 `kernel_pgtable`；叶数据页与 P1 共享（同一批 image / DRAM 物理页）。
+- `alloc_hint` 可复制或置 0；P2 在 E2 之后 `seal()`，不得再 `map/unmap`。
 - 克隆失败必须回滚：释放已建页表页 + `m_tree.clear()` + `release_slots`。
+- 窗口条目深拷贝时建议保留 loader 的大页形态（1GB/2MB），否则 clone 要为
+  `[0,dram_top)` 建一批 4K PT 页，代价不可控。
 
 ### 3.3 P3 `kernel_partition`
 
@@ -268,6 +303,8 @@ struct clone_filter {              // 按 role 决定继承
     bool image = false, arena = false, window = false,
          asset = false, panic = false, reserved = false;
     constexpr bool allows(mapping_role) const;
+    // P1→P2 固定全开（2026-10-27：全量深拷贝，见 §3.2 / §5）
+    static constexpr clone_filter all() { return {true,true,true,true,true,true}; }
 };
 
 struct anchor_t { uint16_t start_pml4_idx, end_pml4_idx; };
@@ -353,9 +390,10 @@ int ledger_entry_cmp(const ledger_entry& a, const ledger_entry& b) {
   （5 项足够：1GB 中段 + 2MB 头尾 + 4K 头尾）；不要复用旧
   `kernel_mmu.cpp` 的 `split_vinterval_to_pages`——它的 5 项合并逻辑
   在超长区间上会把剩余量硬塞进最后一项，页大小可能不匹配。
-- **`clone_filter` 按 role 决定继承**：P1→P2 取 `image + reserved`；
-  `window/arena` 不带。`reserved` 必须带上，否则 guard 洞在 P2 台账里
-  变成“可分配空洞”。
+- **全量 clone（2026-10-27 修订，无 filter）**：P1→P2 复制 P1 台账里的全部
+  role（image / reserved / window / MMIO / arena）；`clone_filter` 只为将来
+  的选择性克隆保留，P1→P2 这条路径固定全开。`reserved` 必须带上，否则
+  guard 洞在 P2 台账里变成“可分配空洞”。
 - **`seal()`**：P1/P2 在 E2 后、P3 在 E3 交接后、P4 在预铺完成后调用；
   封印后拒绝 `map/reserve/unmap/vbase_alloc_map`。
 - **`~mmu_partition` 不 free 页表页**：只释放槽位 + 清台账；页表页由
@@ -367,8 +405,10 @@ int ledger_entry_cmp(const ledger_entry& a, const ledger_entry& b) {
 
 ## 五、深拷贝语义（P1 → P2）
 
-1. **范围**：只复制 `clone_filter` 允许的 role；P1→P2 取
-   `{image=true, reserved=true, 其余 false}`。`window/arena` 不带过去。
+1. **范围**：**全量**（2026-10-27 修订）。P1→P2 复制 `image + reserved +
+   window + init 自映射 MMIO/arena`，即 P1 台账里的全部 role。
+   `clone_filter {image=true, 其余 false}` 的旧方案作废——它会让 init 在 E2
+   之后丢掉窗口，反过来逼着 init 去借用 kernel 窗口（那才是真正的耦合债）。
 2. **不合并**：逐条目 `map`，guard 洞保持 not-present。`init_v4.ld` 的
    `.text | 4K洞 | .stack | 4K洞 | .rodata` 是硬约束。
 3. **数据页共享**：P2 的 PTE 指向 P1 的同一批 image 物理页；只新建
@@ -481,13 +521,20 @@ partition 实例里。它是 panic.elf 的 policy 层。
 | 47 → 46 | **删除** | panic 不再挂单例 |
 | `kernel_high_half_single_pgtable_partion` | 只连 kernel.elf 内部的 AddressSpace | 节点保留，边收敛到 kernel 世界内部 |
 
+> ✅ 2026-10-27 已落到 `Docs/abi/page_table_switch.drawio`：删掉
+> `kernel_high_half_single_pgtable_partion → panic_table` 那条虚线；
+> “boot 期预铺”金色框的高半一行改为「高半空（panic 不挂单例）」；
+> `kernel_tmp_table` 框加注「低半 = P2 全量深拷贝 P1 / 高半 = P3 私有（不挂单例）」；
+> 图例里「各根的 PML4E[256..511] 都指向它」改为「只被 kernel 稳态根挂载」；
+> 并补了一条 E2 语义（全量深拷贝 + 换表后 DFS 释放 P1）。
+
 ---
 
 ## 八、所有权与回收时间线
 
 | 产物 | 生产者 | E1 后 | E2 后 | E3 后 | 谁回收 |
 |------|--------|-------|-------|-------|--------|
-| `init_tmp` PML4 + 低半表 | loader | init adopt | 退役 | — | init 在 E2 后按 D4 账本 `pages_set(free)` |
+| `init_tmp` PML4 + 低半表 | loader | init adopt | 退役 | — | init 在 E2 换表后【立即】DFS 旧根，把它全部页表页（含根页）`pages_set(free)`（P2 是新页表页，旧表无引用；kernel BFS 从 kernel_tmp 出发，看不到这棵树，不靠它） |
 | P1 台账 | init | init | 退役 | — | init 堆（自裁前） |
 | P2 clone 页表页 | init | — | init 使用 | 退役 | kernel BFS |
 | P3 私有高半页表页 | init | — | init 使用 | 退役 | kernel BFS |
@@ -530,23 +577,25 @@ partition 实例里。它是 panic.elf 的 policy 层。
 
 1. 槽位占用是 **per-root**；相同槽号在不同 root 独立。
 2. partition 只拥有 anchor 以下的私有页表页；v1 没有共享锚点。
-3. P1 → P2 只复制 `clone_filter` 允许的 role（image + reserved）；
-   guard 洞绝不被大页合并覆盖。
+3. P1 → P2 是**全量深拷贝**（image + reserved + window + MMIO/arena，2026-10-27
+   修订）；guard 洞绝不被大页合并覆盖。
 4. P3 是私有高半；不读写 kernel 单例；E3 前 init 可写，E3 后退役。
 5. P4 高半为空；panic 跳转只依赖低半恒等蹦床。
 6. panic 运行期禁止 `map/unmap/alloc`；P4 全预铺。
 7. 1MB 单例不出现在 init / panic 的 boot ABI 里。
-8. 页表页按**物理地址直接解引用**（前置条件：bootloader 恒等映射加载）；
-   映射加载落地时窗口抽象必须回到 `mmu_root` 参数，不得塞回 `world_cfg`。
-   运行期物理访问走全局 `g_phy_window_vbase`（boot 期 = arg1，
-   phase 3b 收尾 = `phyaddr_window` 高半 VA）；panic 用自己的低半恒等窗。
+8. 页表页经窗口访问；运行期物理访问走全局 `g_phy_window_vbase`，
+   **init 全程 = arg1，E2 之后也不切换**（P2 把 init 窗口带走了）；
+   kernel 的窗口是另一份全局（kernel 自己的 `main_window_vbase`，P3 高半），
+   init 不得改用它。panic 用自己的低半恒等窗。
 9. `is_using` 比较屏蔽 PCID；PCID 残留条目不得靠“不 active”跳过失效。
 10. 新代码错误走 `loc_code_t` / `SRC_LOC()`；不在此刻编 KURD。
 11. v1 只支持 PGLV4；PGLV5 明确拒绝。
 12. 深拷贝失败必须回滚（页表页 + 台账 + 槽位）。
-13. P1 的 `identical_window` 必须完整落在 P1 锚点 `[64..255]` 内；
+13. P1 的 `init_main_window` 必须完整落在 P1 锚点 `[64..255]` 内；
     越界则 T1 失败，不能靠“反正 VA 大”蒙混。
-14. P1 台账必须完整覆盖 loader 实际映射；init 启动时 walk 校验（debug）。
+14. P1 台账必须完整覆盖 loader 交给 init 的 6 条映射；init 启动时 walk 校验。
+    **trampoline `[0,32T)` 是 loader 私有，不在台账内**，校验时显式排除
+    （它归 `[0..63]` 的 foreign 槽位）。
 15. 页表页回收不得越过 anchor：P3 的 PDPT 页、P4 的 panic 页表页
     都只能由各自 owner 释放，BFS 只回收旧根（kernel_tmp）的页表页。
 16. init window 的 VA 区间必须避开 image 五段；arena 只是搜索范围，
@@ -559,9 +608,11 @@ partition 实例里。它是 panic.elf 的 policy 层。
 1. **P4 的槽范围**：由 panic.elf 的链接布局决定；`panic_elf_draft.md` §4.1/§4.2
    的“64TB 自身段 vs 恒等窗重叠”BUG 仍未裁决。P4 的 `anchor` 需要等这个
    布局定稿。
-2. **P1 台账来源**：loader 给精确映射清单，还是 init 用
-   `init_image_pbase + 链接符号 + arg1/dram_top` 自推？建议 loader 给清单
-   + init walk 校验（与 D7 的指针矩阵一起解决）。
+2. ~~**P1 台账来源**~~ **已结案（2026-10-27）**：loader 给精确映射清单
+   （`vmintervals` 固定 6 条，严格名字匹配），init adopt 时做 walk 校验；
+   `init_image_pbase` / `init_pgt_pool` 两个字段方案作废（前者随破坏性分段
+   加载破产，后者由“全 EfiBootServicesData + init DFS 从 CR3 登记”取代）。
+   dram_top 补为字段，loader 实测 + init 复核不变量。
 3. **graft 是否进 v1**：建议 v1 先留空 + 句柄，graft 放 v1.1；先把
    fail-closed 跑通。
 4. **panic image 的来源/构建时机**：从 `initramfs.img` 解包？由 init 的

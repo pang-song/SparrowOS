@@ -37,8 +37,11 @@
 // ────────────────────────────────────────────────────────────
 
 // 运行期物理访问窗口：全局变量，不再按 world 配置。
-//   boot 期 = arg1（loader 恒等窗）；
-//   phase 3b 收尾时改写为 phyaddr_window 资产的高半 VA。
+//   init 世界自始至终 = arg1（loader 的 init_main_window vbase），**不改写**：
+//   E2 是能力保留换表（P2 = P1 全量深拷贝，含窗口），init 窗口在 E2 之后依然
+//   有效，`g_phy_window_vbase` 一次写定、终身不变。
+//   ⚠ kernel 的物理窗口是另一份全局（kernel 自己的 main_window_vbase，P3 高半
+//     的 Kspace_phyaddr_access_window）；init 不得改用它，它也不进本文件。
 // 定义在 init 侧实现文件（M1 落地）。
 extern vaddr_t g_phy_window_vbase;
 
@@ -55,7 +58,6 @@ extern vaddr_t g_phy_window_vbase;
 //   mmu_partition P2(*P1, &r, &rc);           // 全量 clone，同名锚点区间
 //   mmu_partition P3(&r, 256, 511, &rc);
 //   // phase 3a: P3.set_arena(kernel_vaddr_top, 0x1_0000_0000_0000)
-//   // phase 3b: g_phy_window_vbase = phyaddr_window_va
 //
 // T3 panic_table:
 //   mmu_root r(0, &rc);
@@ -67,6 +69,14 @@ extern vaddr_t g_phy_window_vbase;
 //   P2 init_partition.clone : kernel_tmp 的 [64..255]（全量 clone）
 //   P3 kernel_partition     : kernel_tmp 的 [256..511]（map 资产/窗口）
 //   P4 panic_partition      : panic 的低半（预铺 image/stub/stack/恒等窗）
+//
+// ── root 实例表（2026-10-27 拍板：不搞查找系统，就三个指针）──
+// root 全系统只有这三张，init.elf 用三个静态指针持有即可：
+//     extern mmu_root* g_init_tmp_root;     // T1 adopt，E2 后 DFS 释放并置空
+//     extern mmu_root* g_kernel_tmp_root;   // T2 create，E3 交给 kernel BFS
+//     extern mmu_root* g_panic_root;        // T3 create，boot 预铺；未建 = nullptr
+// 之所以可以这么朴素：没有任何“运行期新建 root”的路径（进程的 AddressSpace
+// 归 kernel 侧管，不进本文件）。指针只在 4.5-0 自裁前取，自裁后不得再解引用。
 //
 // ────────────────────────────────────────────────────────────
 // 2. mmu_root — PML4 根 + 槽位

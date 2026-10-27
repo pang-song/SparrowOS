@@ -10,25 +10,25 @@
         <mxCell id="-us_7e-cQ6RPHat-QRjZ-43" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;" value="&lt;div&gt;init_tmp_table&lt;/div&gt;" vertex="1">
           <mxGeometry height="60" width="120" x="350" y="549" as="geometry" />
         </mxCell>
-        <mxCell id="-us_7e-cQ6RPHat-QRjZ-44" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;" value="&lt;div&gt;kernel_tmp_table&lt;/div&gt;" vertex="1">
-          <mxGeometry height="60" width="120" x="630" y="549" as="geometry" />
+        <mxCell id="-us_7e-cQ6RPHat-QRjZ-44" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;" value="&lt;div&gt;kernel_tmp_table&lt;/div&gt;&lt;div&gt;低半 = P2 全量深拷贝 P1&lt;/div&gt;&lt;div&gt;高半 = P3 私有（init 新建，不挂单例）&lt;/div&gt;" vertex="1">
+          <mxGeometry height="75" width="180" x="615" y="549" as="geometry" />
         </mxCell>
-        <mxCell id="-us_7e-cQ6RPHat-QRjZ-45" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;" value="&lt;div&gt;&lt;div style=&quot;color: rgb(255, 255, 255); background-color: rgb(0, 0, 0); font-family: Droid Sans Mono, monospace; font-weight: normal; font-size: 14px; line-height: 19px; white-space: pre;&quot;&gt;&lt;div&gt;any AddressSpace&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div&gt;不管是哪个都挂了kernel_lt_table&lt;/div&gt;" vertex="1">
-          <mxGeometry height="60" width="150" x="910" y="549" as="geometry" />
+        <mxCell id="-us_7e-cQ6RPHat-QRjZ-45" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;" value="&lt;div&gt;&lt;div style=&quot;color: rgb(255, 255, 255); background-color: rgb(0, 0, 0); font-family: Droid Sans Mono, monospace; font-weight: normal; font-size: 14px; line-height: 19px; white-space: pre;&quot;&gt;&lt;div&gt;any AddressSpace&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div&gt;不管是哪个都挂了kernel_high_half_single_pgtable_partion&lt;/div&gt;" vertex="1">
+          <mxGeometry height="75" width="300" x="910" y="549" as="geometry"/>
         </mxCell>
         <mxCell id="-us_7e-cQ6RPHat-QRjZ-46" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;" value="&lt;div&gt;panic_table&lt;/div&gt;" vertex="1">
           <mxGeometry height="60" width="120" x="630" y="789" as="geometry" />
         </mxCell>
-        <mxCell id="-us_7e-cQ6RPHat-QRjZ-47" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;dashed=1;fillColor=#FFF2CC;strokeColor=#D6B656;" value="&lt;div&gt;kernel_lt_table&lt;/div&gt;&lt;div&gt;= PDPT_high_half：256 页 / 1MB 物理连续&lt;/div&gt;&lt;div&gt;不是 PML4 根，只是被各根挂载的 PDPT&lt;/div&gt;" vertex="1">
-          <mxGeometry height="70" width="300" x="910" y="789" as="geometry" />
+        <mxCell id="-us_7e-cQ6RPHat-QRjZ-47" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;dashed=1;fillColor=#FFF2CC;strokeColor=#D6B656;" value="&lt;div&gt;kernel_high_half_single_pgtable_partion&lt;/div&gt;&lt;div&gt;= PDPT_high_half：256 页 / 1MB 物理连续&lt;/div&gt;&lt;div&gt;不是 PML4 根，只被 kernel 稳态根（kernel_table / 任意用户 AddressSpace）挂载&lt;/div&gt;&lt;div&gt;实现 = KspacePageTable（纯静态类）&lt;/div&gt;&lt;div&gt;src/include/memory/AddresSpace.h&lt;/div&gt;" vertex="1">
+          <mxGeometry height="110" width="360" x="910" y="789" as="geometry"/>
         </mxCell>
-        <mxCell id="-us_7e-cQ6RPHat-QRjZ-48" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;dashed=1;fillColor=#FFF2CC;strokeColor=#D6B656;" value="&lt;div&gt;boot 期预铺（init.elf）&lt;/div&gt;&lt;div&gt;panic 镜像低半 + panic 入口 stub&lt;/div&gt;&lt;div&gt;高半挂 PDPT_high_half（不深拷贝）&lt;/div&gt;" vertex="1">
+        <mxCell id="-us_7e-cQ6RPHat-QRjZ-48" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;dashed=1;fillColor=#FFF2CC;strokeColor=#D6B656;" value="&lt;div&gt;boot 期预铺（init.elf）&lt;/div&gt;&lt;div&gt;panic 镜像低半 + panic 入口 stub&lt;/div&gt;&lt;div&gt;高半空（panic 不挂单例，D8 v1）&lt;/div&gt;" vertex="1">
           <mxGeometry height="70" width="230" x="290" y="789" as="geometry" />
         </mxCell>
         <mxCell id="-us_7e-cQ6RPHat-QRjZ-49" edge="1" parent="1" source="-us_7e-cQ6RPHat-QRjZ-42" style="endArrow=classic;html=1;fontSize=11;" target="-us_7e-cQ6RPHat-QRjZ-43" value="&lt;div&gt;E1 · uefi_loader&lt;/div&gt;&lt;div&gt;（EBS 之后 · jmp 前）&lt;/div&gt;">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="-us_7e-cQ6RPHat-QRjZ-50" edge="1" parent="1" source="-us_7e-cQ6RPHat-QRjZ-43" style="endArrow=classic;html=1;fontSize=11;" target="-us_7e-cQ6RPHat-QRjZ-44" value="&lt;div&gt;E2 · init.elf::phase_45_finalize&lt;/div&gt;&lt;div&gt;4.5-3 · mov cr3&lt;/div&gt;">
+        <mxCell id="-us_7e-cQ6RPHat-QRjZ-50" edge="1" parent="1" source="-us_7e-cQ6RPHat-QRjZ-43" style="endArrow=classic;html=1;fontSize=11;" target="-us_7e-cQ6RPHat-QRjZ-44" value="&lt;div&gt;E2 · init.elf::phase_45_finalize&lt;/div&gt;&lt;div&gt;4.5-3 · mov cr3&lt;/div&gt;&lt;div&gt;P2 全量深拷贝 P1（含 window / MMIO）+ P3 私有高半&lt;/div&gt;&lt;div&gt;换表后 DFS 释放 P1 全部页表页&lt;/div&gt;">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="-us_7e-cQ6RPHat-QRjZ-51" edge="1" parent="1" source="-us_7e-cQ6RPHat-QRjZ-44" style="endArrow=classic;html=1;fontSize=11;" target="-us_7e-cQ6RPHat-QRjZ-45" value="&lt;div&gt;E3 · kernel.elf::mem_init&lt;/div&gt;&lt;div&gt;second_stage_init 之后 · bfs 前&lt;/div&gt;">
@@ -46,11 +46,8 @@
         <mxCell id="-us_7e-cQ6RPHat-QRjZ-55" edge="1" parent="1" source="-us_7e-cQ6RPHat-QRjZ-47" style="endArrow=classic;html=1;fontSize=11;dashed=1;strokeColor=#D6B656;" target="-us_7e-cQ6RPHat-QRjZ-45" value="&lt;div&gt;挂 PML4E[256..511]&lt;/div&gt;">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="-us_7e-cQ6RPHat-QRjZ-56" edge="1" parent="1" source="-us_7e-cQ6RPHat-QRjZ-47" style="endArrow=classic;html=1;fontSize=11;dashed=1;strokeColor=#D6B656;" target="-us_7e-cQ6RPHat-QRjZ-46" value="&lt;div&gt;挂上PML4E[256...511]&lt;/div&gt;">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-        <mxCell id="-us_7e-cQ6RPHat-QRjZ-58" parent="1" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#FFF2CC;strokeColor=#D6B656;align=left;verticalAlign=top;spacing=6;fontSize=11;" value="&lt;div&gt;图例（UML 语义）&lt;/div&gt;&lt;div&gt;· 黑色实线 = CR3 换乘，位点写在边标签上：binary::function · 步骤&lt;/div&gt;&lt;div&gt;· 金色虚线 = 挂载 / 借用 / 预铺，不发生换乘（目标不是一张能被 CR3 指向的表）&lt;/div&gt;&lt;div&gt;· kernel_lt_table 是 PDPT_high_half：256 页 PDPT（1MB 物理连续），不是 PML4 根；各根的 PML4E[256..511] 都指向它&lt;/div&gt;&lt;div&gt;· E3 = 新建重构：kernel 自建 PML4 根 + 重挂同一份 PDPT + 低半后建；不是「收养」 kernel_lt&lt;/div&gt;&lt;div&gt;· E4 / E5 互斥：故障瞬间当前 CR3 只可能是 kernel_tmp（mem_init 之前）或 kernel_table（mem_init 之后）&lt;/div&gt;&lt;div&gt;· 只有赢得 panic 的 CPU 执行 E4 / E5；未赢的 CPU 不切页表&lt;/div&gt;&lt;div&gt;· 铺路原则：每次换乘的落地面（切换指令 / 栈 / 新世界首访问的页）必须在新世界已可译&lt;/div&gt;" vertex="1">
-          <mxGeometry height="195" width="1160" x="70" y="899" as="geometry" />
+        <mxCell id="-us_7e-cQ6RPHat-QRjZ-58" parent="1" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#FFF2CC;strokeColor=#D6B656;align=left;verticalAlign=top;spacing=6;fontSize=11;" value="&lt;div&gt;图例（UML 语义）&lt;/div&gt;&lt;div&gt;· 黑色实线 = CR3 换乘，位点写在边标签上：binary::function · 步骤&lt;/div&gt;&lt;div&gt;· 金色虚线 = 挂载 / 借用 / 预铺，不发生换乘（目标不是一张能被 CR3 指向的表）&lt;/div&gt;&lt;div&gt;· kernel_high_half_single_pgtable_partion 是 PDPT_high_half：256 页 PDPT（1MB 物理连续），不是 PML4 根；只被 kernel 稳态根挂载（kernel_table / 任意用户 AddressSpace）—— kernel_tmp_table 与 panic_table 的 PML4E[256..511] 皆为空&lt;/div&gt;&lt;div&gt;· 实体 = src/include/memory/AddresSpace.h 的纯静态类 KspacePageTable（底层页表原语：kspaceUPpdpt / kspace_uppdpt_phyaddr / high_half_template）&lt;/div&gt;&lt;div&gt;· 改名理由：旧名 kernel_lt_table 里的 table 容易被读成「一张完整 PML4 根」；新名把「高半 / 单一 / 页表分区」写进名字&lt;/div&gt;&lt;div&gt;· E3 = 新建重构：kernel 自建 PML4 根 + 重挂同一份 PDPT + 低半后建；不是「收养」该 PDPT&lt;/div&gt;&lt;div&gt;· E2 是【能力保留】换表：P2 = P1 的全量深拷贝（image / reserved / init_main_window / init 自映射的 MMIO 全部带走，guard 洞保持不映射、绝不合并相邻条目）；E2 之后 init 的恒等窗口与 MMIO 映射仍然有效，g_phy_window_vbase 自始至终 = arg1，不切换；kernel 窗口只归 kernel 用&lt;/div&gt;&lt;div&gt;· E4 / E5 互斥：故障瞬间当前 CR3 只可能是 kernel_tmp（mem_init 之前）或 kernel_table（mem_init 之后）&lt;/div&gt;&lt;div&gt;· 只有赢得 panic 的 CPU 执行 E4 / E5；未赢的 CPU 不切页表&lt;/div&gt;&lt;div&gt;· 铺路原则：每次换乘的落地面（切换指令 / 栈 / 新世界首访问的页）必须在新世界已可译&lt;/div&gt;" vertex="1">
+          <mxGeometry height="265" width="1160" x="70" y="899" as="geometry"/>
         </mxCell>
       </root>
     </mxGraphModel>
