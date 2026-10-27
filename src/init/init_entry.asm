@@ -5,21 +5,11 @@ global bsp_init_idtr
 global bsp_init_idt_entries
 extern __init_stack_end
 extern init_main
-extern div_by_zero_bare_enter
-extern breakpoint_bare_enter
-extern nmi_bare_enter
-extern overflow_bare_enter
-extern invalid_opcode_bare_enter
-extern general_protection_bare_enter
-extern double_fault_bare_enter
-extern page_fault_bare_enter
-extern machine_check_bare_enter
-extern invalid_tss_bare_enter
-extern simd_floating_point_bare_enter
-extern virtualization_bare_enter
 extern wrmsr_func
 global _init_entry
 global shift_kernel
+; 256 个统一入口桩的地址表（Sysdef_exception_entries.asm，顺序 = 向量号）
+extern vec_stub_table
 section .data
 ; ── 初始化阶段 GDT（过渡用；phase 4.5 C 代码加载 proper GDT+TSS）──
 ; 索引 0: Null
@@ -31,8 +21,13 @@ section .data
 ;    flags = limit1(1111), avl(0), l(0), d(1), g(1) = 11001111b = 0xCF
 bsp_init_gdt:
     dq 0                            ; Null
-    dw 0xFFFF, 0x0000, 0x00, 0x99, 0xAF, 0x00    ; K_cs 64-bit
-    dw 0xFFFF, 0x0000, 0x00, 0x93, 0xCF, 0x00    ; K_ds_ss
+    ; 每个 code/data descriptor 固定 8B：limit0(2) base0(2) base1(1) access(1)
+    ; flags(1) base2(1)。旧写法把单字节字段写成 dw，条目变成 12B → index 1 的
+    ; access 落错位（=0），IDT 首次用 0x08 选择子即 #GP(0x08)。
+    dw 0xFFFF, 0x0000
+    db 0x00, 0x99, 0xAF, 0x00       ; K_cs 64-bit
+    dw 0xFFFF, 0x0000
+    db 0x00, 0x93, 0xCF, 0x00       ; K_ds_ss
 bsp_init_gdt_end:
 
 ; ── GDT 描述符（10 字节：2B limit + 8B base，64-bit LGDT 格式）──
@@ -42,7 +37,7 @@ bsp_init_gdt_descriptor:
     dq bsp_init_gdt
 
 ; ── 初始化阶段 IDT 条目数组（256 项 × 16 字节 = 4096 字节）──
-; SET_IDT_OFFSET 宏在启动时填入特定向量
+; FILL_IDT_ENTRIES 在启动时按 vec_stub_table 填满全部 256 项
 align 4096
 bsp_init_idt_entries:
     times 256 dq 0, 0
@@ -55,14 +50,31 @@ bsp_init_idtr:
 
 section .text
 
-%macro SET_IDT_OFFSET 2
-    mov rax, %2
-    mov word [rbx + %1*16 + 0], ax
+; ── IDT 256 项填充 ────────────────────────────────────────────────────
+; 每个 gate 16B：offset[15:0] / selector / IST / type_attr / offset[31:16]
+;                / offset[63:32] / reserved
+; v4 清算：旧版只写 12 个向量、且 selector 与 type_attr 留 0（等于全表
+; 不 present，异常直接三重故障）。现在 256 项全填，selector = K_cs(0x08)，
+; type_attr = 0x8E（P=1, DPL=0, 64-bit interrupt gate）。
+; 入口：rbx = IDT 基址，rsi = 桩地址表
+%macro FILL_IDT_ENTRIES 0
+    xor ecx, ecx                               ; 向量号（也是表下标）
+    xor edx, edx                               ; gate 字节偏移 = 向量号 × 16
+%%fill:
+    mov rax, [rsi + rcx * 8]
+    mov word  [rbx + rdx + 0], ax
+    mov word  [rbx + rdx + 2], 0x08            ; K_cs selector
+    mov byte  [rbx + rdx + 4], 0               ; IST = 0
+    mov byte  [rbx + rdx + 5], 0x8E            ; present / DPL0 / interrupt gate
     shr rax, 16
-    mov word [rbx + %1*16 + 6], ax
+    mov word  [rbx + rdx + 6], ax
     shr rax, 16
-    mov dword [rbx + %1*16 + 8], eax
-    mov dword [rbx + %1*16 + 12], 0
+    mov dword [rbx + rdx + 8], eax
+    mov dword [rbx + rdx + 12], 0
+    inc ecx
+    add edx, 16
+    cmp ecx, 256
+    jb  %%fill
 %endmacro
 
 ; ── init_jump_to_kernel ───────────────────────────────────────────────
@@ -118,18 +130,8 @@ _init_entry:
     call rax
     
     lea rbx, [rel bsp_init_idt_entries]
-    SET_IDT_OFFSET 0, div_by_zero_bare_enter
-    SET_IDT_OFFSET 2, nmi_bare_enter
-    SET_IDT_OFFSET 3, breakpoint_bare_enter
-    SET_IDT_OFFSET 4, overflow_bare_enter
-    SET_IDT_OFFSET 6, invalid_opcode_bare_enter
-    SET_IDT_OFFSET 8, double_fault_bare_enter
-    SET_IDT_OFFSET 10, invalid_tss_bare_enter
-    SET_IDT_OFFSET 13, general_protection_bare_enter
-    SET_IDT_OFFSET 14, page_fault_bare_enter
-    SET_IDT_OFFSET 18, machine_check_bare_enter
-    SET_IDT_OFFSET 19, simd_floating_point_bare_enter
-    SET_IDT_OFFSET 20, virtualization_bare_enter
+    lea rsi, [rel vec_stub_table]
+    FILL_IDT_ENTRIES
 
     lea rax, [rel bsp_init_idtr]
     lidt [rax]

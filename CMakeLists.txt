@@ -224,6 +224,7 @@ add_executable(init.elf
     src/init/initramfs_lookup.cpp
     src/init/util/printk.cpp
     src/init/util/ring_log.cpp
+    src/init/util/stack_trace.cpp
     src/init/util/hpet_early.cpp
     src/init/init_fatal.cpp
     src/utils/vprintkv2.cpp

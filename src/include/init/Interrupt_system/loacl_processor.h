@@ -112,15 +112,8 @@ class x64_local_processor {
     static constexpr uint8_t K_cs_idx = 0x1;
 };
 
-extern "C" char div_by_zero_bare_enter;
-extern "C" char breakpoint_bare_enter;
-extern "C" char nmi_bare_enter;
-extern "C" char overflow_bare_enter;
-extern "C" char invalid_opcode_bare_enter;
-extern "C" char general_protection_bare_enter;
-extern "C" char double_fault_bare_enter;
-extern "C" char page_fault_bare_enter;
-extern "C" char machine_check_bare_enter;
-extern "C" char invalid_tss_bare_enter;
-extern "C" char simd_floating_point_bare_enter;
-extern "C" char virtualization_bare_enter;
+// init.elf 的 IDT 全向量入口：
+//   · vec_stub_table[256] = 256 个统一 16B 序言的入口桩（顺序 = 向量号）
+//   · 各桩由 Sysdef_exception_entries.asm 生成；init_entry 启动时据此填满 IDT
+// 旧的 12 个 div_by_zero_bare_enter 之类“按名字拆”的入口已随 v4 清算退场。
+extern "C" uint64_t vec_stub_table[256];
