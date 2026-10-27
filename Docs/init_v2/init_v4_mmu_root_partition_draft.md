@@ -139,7 +139,7 @@ loc_code_t T2_create_kernel_tmp(mmu_partition* P1, mmu_root** out);
    之前不得 map 依赖 arena 的东西。
 3. `P2 = P1->clone(root, deep, {全部 role})` —— **2026-10-27 修订：全量深拷贝**。
    映像 5 段、guard 洞（reserved）、恒等窗口、init 自映射的 MMIO 段全部带走；
-   `access_bits / cache_strategy` 用台账里的目标权限（P1 是全权能 RWX）。
+   `access_bits / cache_strategy` 原样重铺（P1 叶子就是按这组位铺的，不是 RWX 再收紧）。
    这样 E2 是【能力保留】换表：init 的窗口 / MMIO / 映像在 E2 之后都还能用，
    `page_allocator_v2` 依赖的窗口照常可用。老的
    `filtered_deep {image=true, 其余 false}` 方案作废。
@@ -219,8 +219,7 @@ loc_code_t T3_create_panic(phyaddr_t panic_img_pbase, vaddr_t panic_img_vbase,
   的 **所有 role** 都复制过去 —— `image` + `reserved` + `window` +
   init 自映射的 MMIO / arena。因此 E2 是【能力保留】换表：init 的窗口、
   MMIO、映像在 E2 之后都还能用，`page_allocator_v2` 依赖的窗口照常可用。
-- 权限用台账的 `access_bits / cache_strategy`（P1 里 loader 按全权能 RWX 铺，
-  这一步才收紧）。
+- 权限用台账的 `access_bits / cache_strategy` **原样**（P1 叶子就按这组位铺；不存在“先 RWX 再收紧”这一步）。
 - **逐条目 map，绝不合并相邻条目**：`init_v4.ld` 的栈上下各有一个 4K
   guard 洞；合并成大页会把 guard 铺上。
 - 新页表页记 `kernel_pgtable`；叶数据页与 P1 共享（同一批 image / DRAM 物理页）。
@@ -562,11 +561,24 @@ partition 实例里。它是 panic.elf 的 policy 层。
 - 现有代码在自裁后调用 `kmmu->get_root_table_base()` 是**逻辑上的
   use-after-free**（只是内存还没被踩）；新实现不要复制这个顺序。
 
+**kernel 低半不在 init 的交付范围内**（2026-10-27 落地补记）：
+
+- init 只加载 kernel 的 **4 个高半段**（phase_3a），低半
+  `0x4000..0x7FFF`（ap_bootstrap / realmode / 低半 IDT 表）由 kernel.elf
+  自己从 kimg 找到并装载（`mem_init::load_low_half_segments`，装载后在新根里
+  建 `va==pa` 恒等映射）。
+- 因此 kernel 里任何“补低半 IDT”的动作（`ap_init_patch_idt_pe`）必须放在
+  `load_low_half_segments` 之后、`APs_bringup` 之前；不能放在 `_kernel_Init`
+  ——v3 靠 init 的恒等分区侥幸能写，v4 的 `kernel_tmp_table` 低半不继承恒等
+  映射，写了必 #PF（本次实测 CR2=0x6228）。
+- init 的 P1/P2/P3 都不负责 low-half bridge；不要再往 vmintervals 里加
+  “kernel 低半”条目——那会破坏“6 条账本”的契约。
+
 ### 8.2 页表页状态
 
 | 页 | 状态 |
 |----|------|
-| loader 的 `init_tmp` 页表页 | `init_tmp_property`（D4 池） |
+| loader 的 `init_tmp` 页表页 | `kernel_pgtable`（DFS 从 CR3 登记；E2 换表后立即释放） |
 | P2/P3 新建页表页 | `kernel_pgtable` |
 | P4/panic 页表页 | `kernel_persisit`（或 panic 专用） |
 | kernel 单例 `.bss` | 属于 kernel 镜像，不需要单独状态 |

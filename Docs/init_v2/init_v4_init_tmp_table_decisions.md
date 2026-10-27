@@ -42,6 +42,61 @@
 
 ---
 
+## 一·五、2026-10-27 落地状态（大跳 `fade20a` 后回填）
+
+> 这一节是“回填”，不改上面的原始分析；状态以**已落地代码**为准。
+> 记号：✅ 已落地 / 🔁 被新方案取代（原条目作废） / ⏳ 仍未决。
+
+| 组 | 状态 | 落地形态 |
+|----|------|----------|
+| B1 | ✅ | `_init_entry` 删自建 CR3；CR3 由 loader 交 |
+| B2 | ✅ | `_low_4gb_pte_arr/pd_arr/pdpte_arr/root_table` 全删（.data 8MB 退场） |
+| B3 | ✅ | `modify_access` + `arch/x86_64/init/page_table.h` 删除；FB/HPET 由 init 自映射 |
+| B4 | 🔁 | `init_image_pbase` 作废；映像 PA 改查 vmintervals 账本（`init_va_to_pa`） |
+| B5 | ✅ | `page_allocator_v2` 的 mem_map 走 `PHYACC_VA`；自检 3c 改按账本 5 段 PA |
+| B6 | ✅ | `DmesgRing_handoff` 的 obj/buff 走 `init_va_to_pa` |
+| B7 | ✅ | phase_3b 的 transient identity_map 删除 |
+| B8 | 🔁 | 不再“新建根 + 拷低半”；T2 用 `mmu_partition` 深拷贝构造 |
+| B9 | ✅ | `logical_processor_count` 在换表前读入局部量 |
+| B10/B12 | 🔁 | D8 结案：P2 全量深拷贝带走 FB/HPET，**无 rebind** |
+| B11 | ✅ | MMIO 在认领 P1 后、GOP 前自映射（FB WC / HPET UC） |
+| B13 | ✅ | `mmu_root`/`mmu_partition` 页表页一律经 `PHYACC_VA` |
+| B14/B15 | ✅ | 新类 `mmu_root`/`mmu_partition`；P3 私有高半、按需 PDPT |
+| B16/B17 | ✅ | ramfs/kimg/mem_map 均经窗口 |
+| B18 | ✅ | `INIT_BASE` 仅链接布局；loader 按 phdr 实际跨度分配 |
+| C1 | 🔁 | 不收养 1MB 单例；P3 私有高半（draft #5） |
+| C2 | ✅ | kernel 入口走 arg0/arg1（`exec_env_prepare` 先写 `main_window_vbase`） |
+| C3 | ✅ | BFS 只负责 kernel_tmp（P2/P3）；P1 已由 init 在 E2 后释放 |
+| C4 | ✅ | `assets_remap` 重铺的是 P3 私有高半，不与 init 共享 |
+| C5 | ✅ | `old_cr3` = kernel_tmp_table（P2/P3） |
+| C6 | ⏳ | panic_table 仍未落地（另一条线） |
+| C7 | ✅ | kernel 低半由 kernel 自己从 kimg 装载（`load_low_half_segments`） |
+| D1 | 🔁 | 不是“恒等 vbase=0”，是 pbase=0 的偏移保持窗口，vbase=arg1（1GB 对齐） |
+| D2 | ✅ | arg0/arg1 |
+| D3 | ✅ | arena 是 partition 级；init 窗口全局全程 = arg1 |
+| D4 | 🔁 | 不再有 pgt_pool 字段：全 `EfiBootServicesData` + init DFS 登记 |
+| D5 | ⏳ | 预铺/重铺所有权仍待收口（本轮未动） |
+| D6 | ✅ | MMIO 由 init 自映射（FB WC / HPET UC） |
+| D7 | ✅ | 字段级 PA/VA 矩阵已写进 ABI 头顶部 |
+| D8 | 🔁 | 结案：全量深拷贝 → 无 rebind 窗口 |
+| D9 | ✅ | 新根 + 深拷贝构造；P1 由 init 在 E2 后释放 |
+| D10 | ✅ | E3 后只经资产/窗口回读，不碰 init 映像 |
+| D11 | ✅ | loader 每段一次 AllocateAnyPages 整段取 |
+| D12 | ✅ | guard 洞不分配（洞的物理页所有权问题自然消解） |
+| D13 | ✅ | 草案数字已随 32T / 5 段 / 6 账本同步 |
+
+**本轮新增拍板**（已进 ABI 头，记录在此防漂移）：
+
+- `dram_top` 口径 = **7 类**（Conventional ∪ Loader/BootServices ∪ RuntimeServices 的 Code/Data）；
+- `uart_base_port` 权威值：`0 < port <= 0xFFFF` 合法；`0` 或 `>= 0x10000` = 无串口；
+- walk **全量逐叶子**验收（归属/覆盖/guard/偏移/RWX+is_kernel+is_global），不接受抽样；
+- P1 叶子权限 = 账本 access_bits（**不是** RWX 后再收紧）；
+- access_bits 全零 = 圈地，深拷贝跳过；
+- `seal()` 时机 = 克隆完成即 seal；
+- kernel 低半自载；`ap_init_patch_idt_pe` 移到 `APs_bringup` 之前。
+
+---
+
 ## 二、老代码改动点
 
 > 标记：`[必改]` 与新标准直接冲突；`[待决]` 取决于 §三 决策点；`[可删]` 新世界下成为死代码。

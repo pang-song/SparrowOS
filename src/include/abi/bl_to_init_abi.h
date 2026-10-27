@@ -14,12 +14,12 @@
  *
  * 接线后两侧都必须直接 #include 本文件，禁止再复制结构体定义。
  *
- * 【当前状态 2026-10-27】本文件已落地，但两侧尚未 include：
- *   - loader 仍用 KernelEntryPointDefinetion.h / FilesystemLoad.h 里的 v1 定义；
- *   - kernel 仍用 boot.h 里的 v1/v2 定义；
- *   - 本文件是“唯一事实源”；2026-10-27 设计方拍板后，v2 的字段集与语义
- *     已冻结（见下），接线前不再改动布局。
- * 接线必须一次性完成：删掉两侧重复定义 + 两侧同时 include，不允许半接。
+ * 【当前状态 2026-10-27】两侧已接线（loader 的 .inf 用 -I 指向本目录，
+ * init 侧经 abi/boot.h 转 include 本文件）：
+ *   - loader：edk2/PlayOSLoaderPkg（未跟踪，不入库）已按本契约出 v2 包；
+ *   - init：src/init 已按本契约 adopt / 对账 / 全量 walk / 自映射 MMIO；
+ *   - v2 的字段集与语义已冻结，改动必须同步改布局断言与本文档。
+ * 接线纪律不变：删掉两侧重复定义 + 两侧同时 include，不允许半接。
  *
  * ────────────────────────────────────────────────────────────────────────────
  * 本文件的纪律
@@ -83,6 +83,11 @@
  *    进占用表——否则等于把 [0, dram_top) 整个标成已占用。
  *  · E2 换表后 init 立即 DFS 旧根、释放 P1 的全部页表页（P2 是全量深拷贝，
  *    init 的能力不因此丢失）；E3 的 kernel BFS 只负责 kernel_tmp 的 P2/P3。
+ *  · kernel 低半（0x4000..0x7FFF 的 ap_bootstrap/realmode/IDT 表）不在本契约里：
+ *    init 只加载 kernel 的 4 个高半段；低半 trampoline 由 kernel.elf 自己从 kimg
+ *    找到并装载（mem_init::load_low_half_segments）。因此 kernel 里任何“补低半
+ *    IDT”的动作（ap_init_patch_idt_pe）必须放在那之后、APs_bringup 之前，
+ *    不能放在 _kernel_Init——那时低半还没装配，写了必 #PF。
  * ────────────────────────────────────────────────────────────────────────────
  */
 
@@ -249,9 +254,19 @@ typedef struct {
  *   · 一个名字 = 一段物理连续 run（vpn/ppn/npages 覆盖整段；loader 内部用
  *     1GB / 2MB 大页与否都行，账本只报 4K 粒度）。
  *   · 段间 guard 洞【不在】账本里 —— “没有映射”就是没有，不是“保留”。
- *   · access_bits / cache_strategy 是【目标权限】：loader 在 init_tmp_table
- *     里把 6 条全部按全权能（RWX / WB）铺开；E2 全量深拷贝成 P2 时才按这些
- *     位收紧。init_main_window 建议目标权限 = 可读可写、不可执行。
+ *   · access_bits / cache_strategy 是【实际权限】，不是“先 RWX 后收紧”：
+ *     loader 在 init_tmp_table 里就按这组位铺叶子，P2 全量深拷贝时原样重铺
+ *     同一组位。init 的 walk 全量验收会逐叶子对账 RWX / is_kernel / is_global，
+ *     不一致即 halt（所以两边必须同源，禁止“P1 一律 RWX”）。
+ *   · 硬准入（loader 义务，不满足 init adopt 即 halt）：
+ *       is_kernel = 1（supervisor）、is_readable = 1、is_global = 0；
+ *       5 个映像段与 init_main_window 的 access_bits 不得全零。
+ *     access_bits 全零 = 【圈地/不映射】：只进台账、不建页表，深拷贝跳过它。
+ *     （trampoline [0,32T) 不走这个表达——它在 PML4[0..63]，由 init 标 foreign。）
+ *   · cache_strategy：映像 5 段与窗口都 WB(6)；MMIO 不在账本里，由 init 自映射
+ *     （FB 用 WC、HPET 用 UC）。cache 位不一致只告警、不 halt（loader 可能用
+ *     PCD/PWT 近似）。
+ *   · init_main_window 的目标权限 = 可读可写、不可执行。
  *
  * init_main_window 条目的三条硬约束（init adopt 时逐条校验，不满足即 halt）：
  *   ppn == 0（pbase = 0 的偏移保持窗口）
@@ -267,7 +282,7 @@ typedef struct {
 } bootinfo_vminterval_t;
 
 /* ========================================================================== */
-/* v2：init_v4 契约（2026-10-27 冻结，待两侧接线）                              */
+/* v2：init_v4 契约（2026-10-27 冻结，两侧已接线）                              */
 /* ========================================================================== */
 /*
  * 注：v1 BootInfoHeader 刻意不放进本文件。它目前仍分别活在 kernel/abi/boot.h
@@ -297,8 +312,7 @@ typedef struct {
  *    DFS 从 CR3 自行登记）；
  *  - MMIO（FB / HPET）不进包，由 init 认领页表后自行映射；
  *  - dram_top 补为字段：loader 在 ExitBootServices 之后【只读不改】内存表，
- *    按 basic_allocator 的口径（freeSystemRam ∪ 将被清洗成 freeSystemRam 的
- *    类型）实测最高末尾；init 清洗排序后重新推算，两边必须逐字节相等，
+ *    按 7 类口径实测最高末尾；init 清洗排序后重新推算，两边必须逐字节相等，
  *    不等即 halt（这是 loader ↔ init 的交叉校验，不是第二事实源）。
  */
 typedef struct {
@@ -322,10 +336,18 @@ typedef struct {
     uint32_t vmintervals_count;
     bootinfo_offset_t vmintervals_array;    /* -> bootinfo_vminterval_t[count]，必须 == 6 */
 
-    uint32_t uart_base_port;                /* x86_64 UART 端口基址；0 语义待定 */
+    uint32_t uart_base_port;                /* UART 端口基址（权威值，init 必须消费）：
+                                             *   0 < port <= 0xFFFF → 合法端口，init 用它初始化串口；
+                                             *   port == 0 或 port >= 0x10000 → 本机无串口：
+                                             *     串口路径全 no-op（绝不轮询不存在的 LSR），
+                                             *     日志只剩 ringlog + 屏幕。
+                                             * 0 按“无串口”处理是 fail-safe（固件不会把 COM 放在 0）。 */
 
     uint64_t dram_top;                      /* DRAM 实测上界：loader 在 EBS 之后【只读不改】
-                                             * 内存表，按 init 的口径推算最高末尾写入本字段。
+                                             * 内存表，按【7 类】口径推算最高末尾：
+                                             *   ConventionalMemory ∪ LoaderCode/Data ∪
+                                             *   BootServicesCode/Data ∪ RuntimeServicesCode/Data
+                                             *   （= init 的 reclaim_loader_and_boot_services 清洗集）。
                                              * init 清洗排序后必须复算出同一个值，不等即 halt。
                                              * 用途：校验 init_main_window（npages<<12 == 本字段）
                                              * 与 kernel 窗口的尺寸基准。不是第二事实源。 */

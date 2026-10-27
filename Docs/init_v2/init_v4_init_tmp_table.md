@@ -5,9 +5,10 @@
 活动区内部结构：[32T,32T+IMG_TOP)整个init.elf在对应ld里面占的位置，进一步结构自己看ld
 identical_window：恒等映射窗口，基址1GB对齐，尺寸dram_top（“恒等”仅指 pbase=0，准确形态见下方 D1 补充）
 其它区间
-图中E1的loader交付的页表要首先确认自己蹦床区内自己能工作，以及交付活动区里面恰好 6 条映射（见下方「补充：映射账本 vmintervals」）：init.elf 的 5 个 PT_LOAD 段 + 一个恒等映射窗口。这 6 条在 init_tmp_table 里一律按【全权能】（RWX / WB）铺开——它们是给 P2 全量深拷贝当源的，init_tmp_table 本身是个可弃世界，不必在这里做权限收敛；账本里的 access_bits 记的是 P2 克隆时要收紧到的目标权限。
+图中E1的loader交付的页表要首先确认自己蹦床区内自己能工作，以及交付活动区里面恰好 6 条映射（见下方「补充：映射账本 vmintervals」）：init.elf 的 5 个 PT_LOAD 段 + 一个恒等映射窗口。这 6 条在 init_tmp_table 里【按账本 access_bits 原样铺】——不是“先全权能 RWX、克隆时再收紧”，init 的 walk 全量验收会逐叶子对账 RWX / is_kernel / is_global，两边必须同源（2026-10-27 落地时修正过口径）。所谓“全部权能”指的是 E2 全量深拷贝让 init 在换表后能力不丢，不是每段都 RWX。
 E2 的切换是【能力保留】换表：kernel_tmp_table 的低半 P2 = P1 的【全量深拷贝】（映像 5 段、guard 洞、恒等窗口、init 自己映射的 MMIO 段全部带走，绝不合并相邻条目），再加 init 私有的高半 P3。所以 E2 之后 init 的窗口与 MMIO 映射依然有效，`page_allocator_v2` 依赖的窗口照常可用，`g_phy_window_vbase` 自始至终 = arg1、不切换；kernel 窗口只归 kernel 用（kernel 入口的 arg1）。
 E2 换表之后【立即】DFS 旧根（init_tmp_table），把它全部页表页（含根页）`pages_set(free)` 释放——P2 是新页表页，旧表已经没人引用，不需要“留着等 kernel BFS 收”（kernel 的 BFS 是从 kernel_tmp_table 出发的，看不到 init_tmp_table）。
+kernel 的低半段（0x4000..0x7FFF 的 ap_bootstrap/realmode/IDT 表）【不由 init 负责】：init 只加载 kernel 的 4 个高半段；低半 trampoline 由 kernel.elf 自己从 kimg 找到并装载（`mem_init::load_low_half_segments`）。所以 kernel 里补低半 IDT 的动作（`ap_init_patch_idt_pe`）必须放在那之后、`APs_bringup` 之前，不能放在 `_kernel_Init`——2026-10-27 落地时正是踩了这个坑（CR2=0x6228 #PF）。
 
 补充：kernel_high_half_single_pgtable_partion（2026-10-25 设计方拍板）
 
@@ -57,7 +58,8 @@ E2 换表之后【立即】DFS 旧根（init_tmp_table），把它全部页表�
   包经 arg0 直接可读。
 · 一个名字 = 一段物理连续 run（1GB / 2MB 大页由 loader 决定，账本只报 4K 粒度）；
   段间 guard 洞不在账本里——“没有映射”就是没有。
-· access_bits / cache_strategy = P2 全量深拷贝时的目标权限；P1 里 loader 全按 RWX 铺。
+· access_bits / cache_strategy = 【实际权限】：loader 按这组位铺 P1 叶子，P2 全量深拷贝原样重铺同一组位；init 的 walk 全量验收逐叶子对账。
+  硬准入：is_kernel=1、is_readable=1、is_global=0；access 全零 = 圈地/不映射（深拷贝跳过，trampoline 不走这条）。
 · 【映射账本 ≠ 所有权账本】：window 是一张 DRAM 视图，底层页不是 init 的财产，
   绝不能进占用表（occ / mem_map）。init 的所有权登记是另外 4 类：
   5 个映像段（账本的 ppn）+ loaded_files + bootinfo 包（total_size）+ DFS 出来的页表页。
@@ -123,7 +125,7 @@ uefi_loader
     （一次性取整段、按 phdr 落内容、memsz>filesz 清零、guard 洞按 4K 粒度跳过），
     p_paddr 一律忽略；所有分配（映像 5 段 / 页表页 / 包 / loaded files）一律
     EfiBootServicesData
-  · 建 init_tmp_table：trampoline [0,32T) + 6 条账本映射（5 段 RWX + 窗口）；
+  · 建 init_tmp_table：trampoline [0,32T) + 6 条账本映射（5 段按 PHDR 权限 + 窗口 RW）；
     PML4[256..511] 全空
   · 出包：GetMemoryMap → 逐条展开成 48B 的 EFI_MEMORY_DESCRIPTORX64 再写进包
     （v2 不携带 entry_size，loader 必须做 stride 归一化）；实测 dram_top；
