@@ -22,10 +22,12 @@ WORK="${KSHELL_CI_WORK:-/tmp/kshell-ci}"
 OVMF_PATH="${VM_RESOURCES}/OVMF.fd"
 ROOT_PARTION="${VM_RESOURCES}/arch-root.qcow2"       # 只读命令测试，直接复用（human）
 HUMAN_ESP="${VM_RESOURCES}/efi_partion.img"          # human ESP：只读它，改副本
+RAVENFS_NS="${VM_RESOURCES}/ravenfs-data.img"        # human 32GiB RavenFS 整盘 NS：只做 overlay 底盘
 
 MT="${BASE_DIR}/host_tools/mtools/usr/bin"
 ESP_OFF=$((2048 * 512))
 QEMU_BIN="${QEMU_BIN:-${BASE_DIR}/qemu/build/qemu-system-x86_64}"    # 默认 patched 构建
+QEMU_IMG="${QEMU_IMG:-qemu-img}"
 
 MODE="${1:-Debug}"
 [ "$MODE" = "Debug" ] || [ "$MODE" = "Release" ] || { echo "用法: $0 <Debug|Release>" >&2; exit 1; }
@@ -33,7 +35,9 @@ MODE="${1:-Debug}"
 for f in "$OVMF_PATH" "$ROOT_PARTION" "$HUMAN_ESP" "$K/initramfs.img"; do
     [ -f "$f" ] || { echo "缺文件: $f" >&2; exit 1; }
 done
+[ -f "$RAVENFS_NS" ] || { echo "缺文件: $RAVENFS_NS（生成: $BASE_DIR/mk-ravenfs-ns.sh）" >&2; exit 1; }
 [ -x "$QEMU_BIN" ] || { echo "找不到 QEMU: $QEMU_BIN（用 QEMU_BIN=... 指定 patched 构建）" >&2; exit 1; }
+command -v "$QEMU_IMG" >/dev/null 2>&1 || { echo "找不到 qemu-img: $QEMU_IMG（可用 QEMU_IMG=... 指定）" >&2; exit 1; }
 
 mkdir -p "$WORK"
 
@@ -47,6 +51,11 @@ echo "[ci] 复制 ESP 并塞入补丁 initramfs ..."
 cp "$HUMAN_ESP" "$WORK/efi_ci.img"
 IMG_Q="$WORK/efi_ci.img@@$ESP_OFF"
 "$MT/mcopy" -i "$IMG_Q" -o "$WORK/initramfs.ci.img" ::/initramfs.img < /dev/null
+
+# ── 2b) RavenFS 整盘 NS 副本（qcow2 overlay，零拷贝；human 映像不被 guest 写）──
+echo "[ci] 为 RavenFS NS 建 qcow2 overlay（backing=$RAVENFS_NS）..."
+rm -f "$WORK/ravenfs.ci.qcow2"
+"$QEMU_IMG" create -f qcow2 -b "$RAVENFS_NS" -F raw "$WORK/ravenfs.ci.qcow2" > /dev/null
 
 # ── 3) CPU 参数 ──
 RELEASE_CPU="${RELEASE_CPU:-host,+invtsc,tsc-freq=2995200000,+x2apic}"
@@ -68,6 +77,8 @@ exec "$QEMU_BIN" -no-reboot \
     -device intel-iommu,intremap=on,caching-mode=on,aw-bits=39,eim=on,device-iotlb=on \
     -drive file="$ROOT_PARTION",format=qcow2,if=none,id=nvme_disk \
     -device nvme,serial=deadbeef,drive=nvme_disk \
+    -drive file="$WORK/ravenfs.ci.qcow2",format=qcow2,if=none,id=ravenfs_disk \
+    -device nvme,serial=cafed00d,drive=ravenfs_disk,logical_block_size=4096,physical_block_size=4096 \
     -netdev user,id=net0 -device virtio-net-pci,bus=pcie.0,netdev=net0 -m 8192 \
     -cpu "$CPU_ARGS" $KVM_ARGS \
     -serial "file:$WORK/serial.log" -monitor "unix:$WORK/qmp.sock,server,nowait" \

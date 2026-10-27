@@ -89,7 +89,9 @@ done
 VM="$BASE/VMresources"
 MT="$BASE/host_tools/mtools/usr/bin"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # 供同目录 qmp-*.py 定位
+# 设备表：ESP(serial=beefdead) / Linux root(deadbeef) / RavenFS 整盘 NS(cafed00d, 32GiB 4Kn raw)
 ESP="$VM/efi_partion.img"
+RAVENFS_NS="${RAVENFS_NS:-$VM/ravenfs-data.img}"   # 32GiB RavenFS 整盘 NS（4Kn，无分区表）
 OFF=$((2048 * 512))                       # GPT 分区1起始扇区 2048 → 字节偏移
 BOOTLOADER="$BASE/edk2/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
 
@@ -135,8 +137,10 @@ if [ -z "$OUTDIR" ]; then
 fi
 mkdir -p "$OUTDIR"
 for f in "$MT/mcopy" "$VM/OVMF.fd" "$BASE/kernel/init.elf" "$BASE/kernel/initramfs.img" \
-         "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2"; do
-  [ -e "$f" ] || { echo "缺少: $f" >&2; exit 1; }
+         "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS"; do
+  [ -e "$f" ] || { echo "缺少: $f" >&2; \
+                   [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
+                   exit 1; }
 done
 
 stage_esp() {
@@ -164,6 +168,8 @@ run_one() {
     -device intel-hda,bus=pcie.0 \
     -drive file="$VM/arch-root.qcow2",format=qcow2,if=none,id=nvme_disk \
     -device nvme,serial=deadbeef,drive=nvme_disk \
+    -drive file="$RAVENFS_NS",format=raw,if=none,id=ravenfs_disk \
+    -device nvme,serial=cafed00d,drive=ravenfs_disk,logical_block_size=4096,physical_block_size=4096 \
     -netdev user,id=net0 -m 8192 \
     -cpu "max,+x2apic" -serial stdio -display none -monitor none \
     "${FWCFG_ARG[@]}" \
