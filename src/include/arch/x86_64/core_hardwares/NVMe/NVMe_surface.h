@@ -1,5 +1,6 @@
 #pragma once
 #include <arch/x86_64/core_hardwares/NVMe/base.h>
+#include <abi/os_error_definitions.h>
 #include <block_device.h>
 #include <lib/Ktemplats.h>
 #include <arch/x86_64/PCIe/base.h>
@@ -8,6 +9,25 @@
 #include <Scheduler/bq_system.h>
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <arch/x86_64/Interrupt_system/Interrupt.h>
+
+/*
+ * not_success_kurd 生产端构造器（command_result_discipline.md §not_success_kurd）。
+ *
+ * 这是**内核侧**约定：command_result_t 的位布局属于硬件契约（base.h），
+ * 而“命令未到达控制器时把原始 KURD 塞进 cmd_spcify 透传”属于内核
+ * NVMe 驱动与上层之间的内部语言，故放在驱动面而非硬件契约面。
+ * base.h 还需要被 init/panic 的硬件契约复用，那里没有 KURD 世界。
+ */
+namespace NVMe {
+    inline command_result_t make_not_success_kurd(KURD_t kurd)
+    {
+        command_result_t r;
+        r.fields.result_type = command_result_types::not_success_kurd;
+        r.fields.cmd_spcify  = kurd_get_raw(kurd);
+        return r;
+    }
+}
+
 struct NVMe_device_private {
     uint32_t controller_id;
     uint32_t nsid;
@@ -52,40 +72,10 @@ private:
     uint32_t mps_shift;            // CC.MPS 固化（second_stage_init 配置后缓存）
     uint32_t max_transfer_bytes;   // MDTS 折算单次传输上限（MDTS=0 → 2MB）
 
-    struct head_regs_t {
-        uint64_t cap;
-        uint32_t vs;
-        uint32_t interrupt_mask_set;
-        uint32_t interrupt_mask_clear;
-        uint32_t controller_configuration;
-        uint32_t reserved0;
-        uint32_t controller_status;
-        uint32_t nvm_subsystem_reset;
-        uint32_t admin_queue_attributes;
-        uint64_t admin_submission_queue_base;
-        uint64_t admin_completion_queue_base;
-        uint32_t controller_memory_buffer_location;
-        uint32_t controller_memory_buffer_size;
-        uint32_t boot_partion_info;
-        uint32_t boot_partion_read_select;
-        uint64_t boot_partion_memory_buffer_location;
-        uint64_t controller_memory_buffer_space_control;
-        uint32_t controller_memory_buffer_status;
-        uint32_t controller_memoty_buffer_elastic_buffer_size;
-        uint32_t controller_memory_buffer_sustained_write_throughput;
-        uint32_t NVM_subsystem_shutdown;
-        uint32_t controller_ready_timeouts;
-        uint32_t reserved1[869];
-        uint32_t PMRCAP;
-        uint32_t PMRCTL;
-        uint32_t PMRSTS;
-        uint32_t PMREBS;
-        uint32_t PMRSWTP;
-        uint32_t PMRMSCL;
-        uint32_t PMRMSCU;
-        uint32_t reserved2[121];
-    } __attribute__((packed));
-    static_assert(sizeof(head_regs_t) == 0x1000, "head_regs size mismatch");
+    // 寄存器界面是纯二进制契约，唯一权威定义在 NVMe/base.h 的 NVMe::head_regs_t。
+    // 此处只做类作用域别名：类内成员函数/友元继续写 head_regs_t，不重复定义布局，
+    // 也不会出现“控制器私有视图”与硬件规范漂移的可能。
+    using head_regs_t = NVMe::head_regs_t;
 
     struct alignas(64) sq_complex_t {
         uint16_t sqid;

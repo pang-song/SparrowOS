@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
-#include <abi/os_error_definitions.h>
+#include <stddef.h>
+//#include <abi/os_error_definitions.h>
 
 class NVMe_Controller;
 namespace NVMe {
@@ -12,7 +13,66 @@ namespace NVMe {
         CTRL_READY,
         CTRL_FAULT,
     };
-
+    /*
+     * NVMe 控制器寄存器界面（BAR0，0x0000-0x0FFF）的二进制契约。
+     *
+     * 这是硬件 ABI，不属于任何一个驱动实现：子模块下所有 NVMe 驱动
+     * （控制器 / namespace / 轮询 / AER …）必须共用这一份布局，
+     * 不允许各自在类内部复制一份“私有寄存器视图”——那样只要有一份
+     * 字段顺序或偏移偏离规范，就会以 MMIO 写错位的形式在运行时腐烂。
+     *
+     * 布局纪律：
+     *   - packed：寄存器之间不允许编译器插入对齐空洞
+     *   - 禁止添加/删除字段、禁止重排；保留区必须原样保留
+     *   - static_assert 校验总长 0x1000（下方），偏移变化即编译期爆错
+     */
+    struct head_regs_t {
+        uint64_t cap;
+        uint32_t vs;
+        uint32_t interrupt_mask_set;
+        uint32_t interrupt_mask_clear;
+        uint32_t controller_configuration;
+        uint32_t reserved0;
+        uint32_t controller_status;
+        uint32_t nvm_subsystem_reset;
+        uint32_t admin_queue_attributes;
+        uint64_t admin_submission_queue_base;
+        uint64_t admin_completion_queue_base;
+        uint32_t controller_memory_buffer_location;
+        uint32_t controller_memory_buffer_size;
+        uint32_t boot_partion_info;
+        uint32_t boot_partion_read_select;
+        uint64_t boot_partion_memory_buffer_location;
+        uint64_t controller_memory_buffer_space_control;
+        uint32_t controller_memory_buffer_status;
+        uint32_t controller_memoty_buffer_elastic_buffer_size;
+        uint32_t controller_memory_buffer_sustained_write_throughput;
+        uint32_t NVM_subsystem_shutdown;
+        uint32_t controller_ready_timeouts;
+        uint32_t reserved1[869];
+        uint32_t PMRCAP;
+        uint32_t PMRCTL;
+        uint32_t PMRSTS;
+        uint32_t PMREBS;
+        uint32_t PMRSWTP;
+        uint32_t PMRMSCL;
+        uint32_t PMRMSCU;
+        uint32_t reserved2[121];
+    } __attribute__((packed));
+    static_assert(sizeof(head_regs_t) == 0x1000, "NVMe head_regs must cover BAR0 0x0000-0x0FFF");
+    static_assert(offsetof(head_regs_t, cap)                             == 0x000, "CAP offset");
+    static_assert(offsetof(head_regs_t, vs)                              == 0x008, "VS offset");
+    static_assert(offsetof(head_regs_t, interrupt_mask_set)              == 0x00C, "INTMS offset");
+    static_assert(offsetof(head_regs_t, interrupt_mask_clear)            == 0x010, "INTMC offset");
+    static_assert(offsetof(head_regs_t, controller_configuration)        == 0x014, "CC offset");
+    static_assert(offsetof(head_regs_t, controller_status)               == 0x01C, "CSTS offset");
+    static_assert(offsetof(head_regs_t, admin_queue_attributes)          == 0x024, "AQA offset");
+    static_assert(offsetof(head_regs_t, admin_submission_queue_base)     == 0x028, "ASQ offset");
+    static_assert(offsetof(head_regs_t, admin_completion_queue_base)     == 0x030, "ACQ offset");
+    static_assert(offsetof(head_regs_t, controller_memory_buffer_location) == 0x038, "CMBLOC offset");
+    static_assert(offsetof(head_regs_t, controller_memory_buffer_size)   == 0x03C, "CMBSZ offset");
+    static_assert(offsetof(head_regs_t, NVM_subsystem_shutdown)          == 0x064, "NSSD offset");
+    static_assert(offsetof(head_regs_t, PMRCAP)                          == 0xE00, "PMRCAP offset");
     union cap_reg_t {
         struct {
             uint64_t mqes : 16;
@@ -104,13 +164,13 @@ namespace NVMe {
             static_assert(sizeof(fields) == 16, "not 16 bytes");
         uint32_t dwords[4];
     };
-    inline command_result_t make_not_success_kurd(KURD_t kurd)
-    {
-        command_result_t r;
-        r.fields.result_type = command_result_types::not_success_kurd;
-        r.fields.cmd_spcify = kurd_get_raw(kurd);
-        return r;
-    }
+    /*
+     * 注：把 KURD 编码进 cmd_spcify 的便捷构造（原 make_not_success_kurd）
+     * 已移出本文件 —— base.h 同时被 init/panic 的硬件契约复用，那里不存在
+     * KURD 世界。二进制契约只描述 command_result_t 的位布局，
+     * “not_success_kurd = 原始 KURD 编码”这一内核侧约定由
+     * NVMe_surface.h 承载。
+     */
     namespace status {
         constexpr uint16_t SUCCESSFUL_COMPLETION = 0x00;
         constexpr uint16_t INVALID_COMMAND_OPCODE = 0x01;

@@ -219,12 +219,17 @@ add_executable(init.elf
     src/init/init_heap_v3.cpp
     src/init/core_hardwares/init_gop.cpp
     src/init/core_hardwares/PortDriver.cpp
+    src/init/core_hardwares/nvme_prp.cpp
+    src/init/core_hardwares/nvme_controller.cpp
+    src/init/core_hardwares/nvme_io.cpp
+    src/init/core_hardwares/nvme_init_env.cpp
     src/init/util/textConsole.cpp
     src/init/pages_alloc.cpp
     src/init/initramfs_lookup.cpp
     src/init/util/printk.cpp
     src/init/util/ring_log.cpp
     src/init/util/init_boot_cfg.cpp
+    src/init/util/leave_with_log.cpp
     src/init/util/stack_trace.cpp
     src/init/util/hpet_early.cpp
     src/init/init_fatal.cpp
@@ -267,5 +272,9 @@ endif()
 target_link_libraries(init.elf PRIVATE
     gnu_efi_iface
     kspace_base_flags x86_kflags cpp_macro nasm_flags
+)
+# RavenFS 盘结构真值（外部仓库）：superblock 只读比对用
+target_include_directories(init.elf PRIVATE
+    "${CMAKE_SOURCE_DIR}/../ravenfs/include"
 )
 target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})
