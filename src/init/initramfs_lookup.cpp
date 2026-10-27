@@ -4,8 +4,9 @@
  * initramfs_lookup — 按路径匹配查找文件
  *
  * 遍历 initramfs 文件表，对每个条目用路径末尾的相对路径做 strcmp。
- * 匹配成功则返回物理基址，失败返回 0。
+ * 匹配成功则返回文件数据基址；失败返回 0。
  *
+ * ⚠ 返回值与 hdr 同一地址空间（指针算术），不是无条件 PA——见头文件说明。
  * 不进行任何动态分配，不依赖 libc。
  */
 uint64_t initramfs_lookup(const initramfs_header* hdr, const char* path, uint64_t* out_size) {

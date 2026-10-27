@@ -64,7 +64,7 @@ public:
      *         - -1: 参数错误 (空指针或 entry_count=0)
      *         - -2: 内存分配失败
      */
-    static int Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint16_t entry_count);
+    static int Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint64_t entry_count);
     static int pages_set(mem_interval interval, PHY_MEM_TYPE type);
     static phyaddr_t pages_alloc(uint64_t size,uint8_t align_log2=12);
     

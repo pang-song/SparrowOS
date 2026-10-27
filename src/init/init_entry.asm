@@ -20,48 +20,7 @@ extern virtualization_bare_enter
 extern wrmsr_func
 global _init_entry
 global shift_kernel
-global _low_4gb_pte_arr
-global pdpte_arr
 section .data
-align 4096
-_low_4gb_pte_arr:
-    %assign i 0
-    %rep 0x100000
-        dq (i<<12) + 3
-        %assign i i+1
-    %endrep
-_low_4gb_pd_arr:
-    %assign i 0
-    %rep 0x800
-        dq _low_4gb_pte_arr + (i<<12) + 3
-        %assign i i+1
-    %endrep
-pdpte_arr:
-    %assign i 0
-    %rep 0x4
-        dq _low_4gb_pd_arr + (i<<12) + 3
-        %assign i i+1
-    %endrep
-    %assign i 4
-    %rep 0x1000 - 4
-        dq (i<<30) + (1<<7) +3
-        %assign i i+1
-    %endrep
-root_table:
-    dq pdpte_arr +3
-    dq pdpte_arr +3 + (1<<12)
-    dq pdpte_arr +3 + (2<<12)
-    dq pdpte_arr +3 + (3<<12)
-    dq pdpte_arr +3 + (4<<12)
-    dq pdpte_arr +3 + (5<<12)
-    dq pdpte_arr +3 + (6<<12)
-    dq pdpte_arr +3 + (7<<12)
-    %assign i 0
-    %rep 0x200 - 8
-        dq 0
-        %assign i i+1
-    %endrep
-
 ; ── 初始化阶段 GDT（过渡用；phase 4.5 C 代码加载 proper GDT+TSS）──
 ; 索引 0: Null
 ; 索引 1 (K_cs_idx): 64-bit 内核代码段, selector 0x8
@@ -142,12 +101,17 @@ shift_kernel:
     call rdx
 
 _init_entry:
+    ; ── E1 入口契约（src/include/abi/bl_to_init_abi.h）──
+    ;   CR3 已由 loader 切到 init_tmp_table（init 只 adopt、不自建，本函数
+    ;   【不得】再 mov cr3）；rdi = arg0 = 包 VA；rsi = arg1 = init_main_window
+    ;   的 vbase。IF=0、DF=0 由 loader 保证，这里补 cld 双保险。
+    ;   GDT / IDT / 栈由 init 自建（栈在映像 .stack 段）。
     cli
-    mov rax, root_table
-    mov cr3, rax
+    cld
+    mov r15, rdi            ; arg0 先存进 callee-saved —— 下面 rdi/rsi 都要被
+    mov r14, rsi            ; arg1 同理：紧跟着 wrmsr 就用 rsi 传 MSR 值，会覆盖
     lea rax, [rel bsp_init_gdt_descriptor]
     lgdt [rax]
-    mov r15, rdi
     mov rax, wrmsr_func
     mov rdi, 0x277
     mov rsi, 0x0407050600070106
@@ -169,7 +133,8 @@ _init_entry:
 
     lea rax, [rel bsp_init_idtr]
     lidt [rax]
-    mov rdi, r15
+    mov rdi, r15            ; arg0 = 包 VA
+    mov rsi, r14            ; arg1 = init_main_window vbase
     lea rsp, [rel __init_stack_end]
     call init_main
 

@@ -159,6 +159,7 @@ XSDT_Table *XSDT;
 alignas(debug_tmp_ring_buff) static uint8_t g_interrupt_log_ring_obj[sizeof(debug_tmp_ring_buff)];
 
 extern "C" void fred_enable(gs_complex_t*gs_complex);
+extern "C" void ap_init_patch_idt_pe();
 
 
 extern "C" void kernel_start() 
@@ -226,6 +227,15 @@ extern "C" void kernel_start()
                     (unsigned long)(uint64_t)interrupt_log_ring->get_soul()->buff,
                     (unsigned long)IRQ_LOG_RING_BYTES);
     }
+
+    // ── AP 低半 IDT 必须在 APs_bringup 之前补好 ──
+    // ap_init_patch_idt_pe 写的是低半 .ap_bootstrap_data 里的 idt_table_pe
+    // （AP real→pe 切换时用），内容由 mem_init::load_low_half_segments 从
+    // kimg 装载并映射。此前它被放在 _kernel_Init 里，v3 靠 init 的恒等映射
+    // 侥幸能写；v4 的 kernel_tmp_table 低半不继承恒等映射，那里写必 #PF。
+    // 契约：init.elf 只负责 kernel.elf 的四个高半段，低半 trampoline 由
+    // kernel.elf 自己从 kimg 找到并装载（load_low_half_segments）。
+    ap_init_patch_idt_pe();
 
     bsp_init_kurd = ap_init_one_by_one();
     if (error_kurd(bsp_init_kurd)) {

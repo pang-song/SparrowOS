@@ -1,14 +1,20 @@
 #include "init/init_fatal.h"
+#include "init/core_hardwares/PortDriver.h"  // g_uart_base_port（只用变量，不调 PortDriver 函数）
 // ════════════════════════════════════════════════════════════════
 // init_fatal.cpp — 收尸者实现
 //
-// 自包含原则：不依赖 kout / PortDriver / 堆。首错可能发生在
-// kout.Init() 之前，因此唯一可靠的输出通道是 UART(COM1) 裸写。
+// 自包含原则：不依赖 kout / PortDriver 的初始化 / 堆。首错可能发生在
+// kout.Init() 之前，因此唯一可靠的输出通道是 UART 裸写。
 // ════════════════════════════════════════════════════════════════
 
-namespace {
+// g_uart_base_port 的定义（权威声明见 PortDriver.h；裁决 C）。
+// 放在本 TU 而不是 PortDriver.cpp：本 TU 同时链进 kernel.elf，kernel 侧
+// 拿不到包字段，保持默认 0x3F8 = 现状行为不变；init.elf 由 init_main 在
+// 第一次串口输出之前覆写为 BootInfoHeader_v2::uart_base_port。
+// 常量初始化，不属"全局 C++ 构造"。
+uint32_t g_uart_base_port = 0x3F8;
 
-constexpr uint16_t COM1_PORT = 0x3F8;
+namespace {
 
 // 内联 asm outb（不依赖 <sys/io.h>，freestanding 自包含）
 inline void uart_outb(uint8_t val, uint16_t port)
@@ -19,21 +25,24 @@ inline void uart_outb(uint8_t val, uint16_t port)
 // 忙等发送保持寄存器为空
 inline void uart_wait_thr()
 {
+    const uint16_t base = (uint16_t)g_uart_base_port;
     for (int i = 0; i < 100000; i++) {
         uint8_t lsr = 0;
-        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(uint16_t(COM1_PORT + 5)));
+        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(uint16_t(base + 5)));
         if (lsr & 0x20) return;  // THR 空，可写
     }
 }
 
 inline void uart_putc(char c)
 {
+    if (g_uart_base_port == 0) return;   // 无串口：no-op，绝不轮询不存在端口的 LSR
     uart_wait_thr();
-    uart_outb((uint8_t)c, COM1_PORT);
+    uart_outb((uint8_t)c, (uint16_t)g_uart_base_port);
 }
 
 inline void uart_puts(const char* s)
 {
+    if (g_uart_base_port == 0) return;   // 无串口：整段跳过
     while (*s) uart_putc(*s++);
 }
 

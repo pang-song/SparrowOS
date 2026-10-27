@@ -1,9 +1,9 @@
 // ════════════════════════════════════════════════════════════════
 // hpet_early.cpp（init.elf 摸黑时基）—— 参考 kernel 侧 HPET_driver / time.cpp
 //
-// 为什么能在 phase1 干：_init_entry 已载入 root_table（全物理恒等映射），
-// 任何物理地址（ACPI 表、HPET MMIO）都可当 VA 直接读；再用 init_gop 的
-// modify_access 把 HPET 页改成 UC（恒等映射下 VA==PA）。
+// v4：ACPI 表是 DRAM，经 init 世界窗口（PHYACC_VA）访问；HPET 寄存器是 MMIO，
+// 不在窗口内——discover 只吐 PA，映射由 init_main 在 P1 里按 UC 完成，
+// 本文件拿到映射好的 VA 再做寄存器编程。v3 的 modify_access 已随恒等表退休。
 //
 // XSDT 不在这里重新爬 gST：Phase 1a 的 XSDT_prase() 已在窗口有效时把
 // XSDT 物理基址定格进 g_init_xsdt_pbase（见 init/init_xsdt.h）。
@@ -14,8 +14,7 @@
 
 #include "firmware/gSTResloveAPIs.h"          // XSDT_Table / ACPI_Table_Header / HPET_SIGNATURE_UINT32
 #include "arch/x86_64/core_hardwares/HPET.h"  // HPET::ACPItb::HPET_Table / reg_layout
-#include "arch/x86_64/init/page_table.h"      // modify_access
-#include "memory/memory_base.h"               // phymem_segment / pgaccess / KSPACE_RW_UC_ACCESS
+#include "init/kernel_mmu.h"                  // PHYACC_VA（init 世界窗口）
 #include "init/init_xsdt.h"                   // g_init_xsdt_pbase
 
 namespace
@@ -26,35 +25,35 @@ constexpr uint64_t FS_PER_US = 1000000000ull;   // 1 µs = 1e9 fs
 HPET::reg_layout::head_regs_t* g_hpet_regs = nullptr;
 uint64_t                       g_hpet_period_fs = 0;
 
-// 摸黑找 HPET 表：XSDT（全局已定格）→ 签名 "HPET" → Base_Address
-void* acpi_find_hpet_base()
+// 摸黑找 HPET 表：XSDT（全局已定格，经窗口访问）→ 签名 "HPET" → Base_Address
+phyaddr_t acpi_find_hpet_pa()
 {
-    if (!g_init_xsdt_pbase) return nullptr;
+    if (!g_init_xsdt_pbase) return 0;
 
-    auto* xsdt = (const XSDT_Table*)(uintptr_t)g_init_xsdt_pbase;
+    auto* xsdt = (const XSDT_Table*)(uintptr_t)PHYACC_VA(g_init_xsdt_pbase);
     uint64_t ec = (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(uint64_t);
     for (uint64_t i = 0; i < ec; ++i)
     {
-        auto* hdr = (const ACPI_Table_Header*)(uintptr_t)xsdt->Entry[i];
+        auto* hdr = (const ACPI_Table_Header*)(uintptr_t)PHYACC_VA(xsdt->Entry[i]);
         if (!hdr) continue;
         if (*(const uint32_t*)hdr->Signature == HPET_SIGNATURE_UINT32)
-            return (void*)(uintptr_t)((const HPET::ACPItb::HPET_Table*)hdr)->Base_Address;
+            return ((const HPET::ACPItb::HPET_Table*)hdr)->Base_Address;
     }
-    return nullptr;
+    return 0;
 }
 
 }  // namespace
 
-void init_hpet_early()
+phyaddr_t init_hpet_discover_pa()
 {
-    void* base = acpi_find_hpet_base();
-    if (!base) return;                                   // 静默失败：没有 HPET
+    return acpi_find_hpet_pa();
+}
 
-    // MMIO 改 UC（恒等映射下 VA==PA；失败也继续，QEMU/TCG 下 WB 可跑）
-    phymem_segment seg{ .start = (uint64_t)base, .size = 0x1000 };
-    (void)modify_access(seg, KSPACE_RW_UC_ACCESS);
+void init_hpet_early(vaddr_t regs_va)
+{
+    if (!regs_va) return;                                   // 无 HPET：静默
 
-    auto* regs = (HPET::reg_layout::head_regs_t*)base;
+    auto* regs = (HPET::reg_layout::head_regs_t*)regs_va;
 
     // 1) GCAP_ID：取 counter_clk_period（fs/tick）
     HPET::reg_layout::GCAP_ID gcap;

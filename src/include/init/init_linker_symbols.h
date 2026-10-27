@@ -38,6 +38,13 @@ extern uint8_t __init_stack_start;
 extern uint8_t __init_stack_end;
 extern const uint64_t __init_stack_size;
 
+// 栈上下两个 4K guard 洞（init_v4.ld 的地址空洞，不在任何 PT_LOAD 内）。
+// T1 adopt 时 P1.reserve() 圈地，防止后续 arena 分配把洞当空闲。
+extern uint8_t __init_stack_guard_lo_start;
+extern uint8_t __init_stack_guard_lo_end;
+extern uint8_t __init_stack_guard_hi_start;
+extern uint8_t __init_stack_guard_hi_end;
+
 // 初始化堆段符号
 extern uint8_t __init_heap_start;
 extern uint8_t __init_heap_end;

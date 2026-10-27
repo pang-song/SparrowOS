@@ -21,7 +21,8 @@
 // ctx/header 管线退居幕后（偶然复杂度），调用点从容器按 arg0 取资产。
 //
 // 设计：
-//   1. kernel.elf 完整文件 → 瞬态端分配 kimg_pbase（kIMG 文件的家，经恒等窗口访问）
+//   1. kernel.elf 完整文件 → 瞬态端分配 kimg_pbase（kIMG 文件的家，经 init
+//      世界窗口 PHYACC_VA 访问）
 //   2. 不再遍历所有 PT_LOAD 加载；按段名精确命中 4 个段：
 //        .text(.text_main) / .data / .rodata / .bss
 //      每段三关：名字匹配 → 确认在 PT_LOAD 内 → is_kernel_address 确认内核区间
@@ -33,7 +34,7 @@
 // 依赖：kld.ld 下每个主段独立成 LOAD（section ⊇ LOAD 1:1），p_paddr 写回即整段真实 PA。
 //
 loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early_mem* em,
-                                BootInfoHeader* /*header*/, uint64_t* entry_vaddr_out,
+                                const BootInfoHeader_v2* /*header*/, uint64_t* entry_vaddr_out,
                                 vaddr_t* kernel_vaddr_top_out) {
     phyaddr_t kimg_pbase = 0;
     if (!kernel_partition) return SRC_LOC();
@@ -42,10 +43,12 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     if (em->ramfs_base == 0) {
         init_printk("Phase 3a: initramfs not present"); init_fatal::halt(SRC_LOC());
     }
-    const initramfs_header* rh = (const initramfs_header*)(uint64_t)em->ramfs_base;
+    // v4：ramfs_base / kimg_pbase 都是 PA，一切解引用经 init 世界窗口（PHYACC_VA）
+    const initramfs_header* rh =
+        (const initramfs_header*)(uint64_t)PHYACC_VA(em->ramfs_base);
     uint64_t kelf_sz = 0;
-    phyaddr_t kelf_in_ramfs = initramfs_lookup(rh, "/kernel.elf", &kelf_sz);
-    if (kelf_in_ramfs == 0 || kelf_sz == 0) {
+    uint64_t kelf_in_ramfs_va = initramfs_lookup(rh, "/kernel.elf", &kelf_sz);
+    if (kelf_in_ramfs_va == 0 || kelf_sz == 0) {
         init_printk("Phase 3a: initramfs_lookup failed"); init_fatal::halt(SRC_LOC());
     }
     uint64_t kelf_pages = align_up(kelf_sz, 4096) >> 12;
@@ -58,13 +61,15 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
                                      page_state_t::kernel_file_property) != 0) {
         init_printk("Phase 3a: kimg pages_set failed"); init_fatal::halt(SRC_LOC());
     }
-    ksystemramcpy((void*)(uint64_t)kelf_in_ramfs, (void*)(uint64_t)kimg_pbase, kelf_sz);
-    ksetmem_8((void*)(uint64_t)(kimg_pbase + kelf_sz), 0, (kelf_pages << 12) - kelf_sz);
+    // lookup 返回与 rh 同一地址空间（rh 是窗口 VA，故这里也是 VA），不能再套窗口
+    ksystemramcpy((void*)(uint64_t)kelf_in_ramfs_va,
+                  (void*)(uint64_t)PHYACC_VA(kimg_pbase), kelf_sz);
+    ksetmem_8((void*)(uint64_t)PHYACC_VA(kimg_pbase + kelf_sz), 0, (kelf_pages << 12) - kelf_sz);
     init_printk("Phase 3a: kernel.elf (transient) at 0x%lx size=%lx",
                 (unsigned long)kimg_pbase, (unsigned long)kelf_sz);
 
     // ---- 2. ELF header 校验 ----
-    uint8_t* elf_base = (uint8_t*)(uint64_t)kimg_pbase;
+    uint8_t* elf_base = (uint8_t*)(uint64_t)PHYACC_VA(kimg_pbase);
     Elf64_Ehdr* ehdr = (Elf64_Ehdr*)elf_base;
     if (ehdr->e_ident[EI_MAG0]!=ELFMAG0||ehdr->e_ident[EI_MAG1]!=ELFMAG1||
         ehdr->e_ident[EI_MAG2]!=ELFMAG2||ehdr->e_ident[EI_MAG3]!=ELFMAG3) {
@@ -176,12 +181,12 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
                                          page_state_t::kernel_persisit) != 0)
             fail_halt("pages_set failed");
         if (sh.sh_type == SHT_NOBITS) {
-            ksetmem_8((void*)(uint64_t)pa, 0, sz);   // .bss：清零
+            ksetmem_8((void*)(uint64_t)PHYACC_VA(pa), 0, sz);   // .bss：清零
         } else {
-            ksystemramcpy((void*)(uint64_t)(kimg_pbase + sh.sh_offset),
-                          (void*)(uint64_t)pa, sh.sh_size);
+            ksystemramcpy((void*)(uint64_t)PHYACC_VA(kimg_pbase + sh.sh_offset),
+                          (void*)(uint64_t)PHYACC_VA(pa), sh.sh_size);
             if (sz > sh.sh_size) {
-                ksetmem_8((void*)(uint64_t)(pa + sh.sh_size), 0, sz - sh.sh_size);
+                ksetmem_8((void*)(uint64_t)PHYACC_VA(pa + sh.sh_size), 0, sz - sh.sh_size);
             }
         }
 
@@ -236,9 +241,9 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     //     bump 指针（旧 g_va_alloc_base 已随 legacy VA 分配器一并退场）。
     if (kernel_vaddr_top_out) *kernel_vaddr_top_out = align_up(kernel_vaddr_top, 0x200000);
 
-    // ---- 5. kIMG 作为 movable 资产（不再专用映射——恒等窗口已覆盖） ----
+    // ---- 5. kIMG 作为 movable 资产（不再专用映射——init 世界窗口已覆盖） ----
     //      movable_file_entry_t{ base_ppn, size }：offset 0 起即文件内容，
-    //      访问经恒等映射（[0x1000, dram_top)）/ Kspace_phyaddr_access_window。
+    //      init 侧访问经窗口（PHYACC_VA），kernel 侧经 Kspace_phyaddr_access_window。
     {
         movable_file_entry_t* kimg_desc = new movable_file_entry_t{
             .base_ppn = kimg_pbase >> 12,

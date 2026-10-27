@@ -1,7 +1,8 @@
 #include "init/page_allocator_v2.h"
 #include "init/pages_alloc.h"           // basic_allocator：纯洁视图 / mem_map 缓冲自举
 #include "init/occupied_property_table.h" // 占用声明单（消费 + 补登 mem_map 缓冲）
-#include "init/init_linker_symbols.h"    // __init_text_start / __init_heap_end（自检映像声明）
+#include "init/init_v4_adopt.h"         // g_init_ledger：3c 按账本 5 段 PA 区间验覆盖
+#include "init/kernel_mmu.h"            // PHYACC_VA：mem_map 缓冲经窗口访问
 #include "util/OS_utils.h"               // align_up / ksetmem_8
 #include "init/util/printk.h"              // init_printk（init.elf 侧输出）
 #include <new>
@@ -81,7 +82,8 @@ int page_allocator_v2::init(occupied_property_table& occ) {
     mem_map_bytes           = total_pages * sizeof(page);
     mem_map_intervals_count = free_iv_count;
 
-    // 3. 挖 mem_map 缓冲（4KB 对齐；物理内存经 UEFI 恒等映射直接访问）
+    // 3. 挖 mem_map 缓冲（4KB 对齐；物理内存经 init 世界窗口访问——v4 非恒等，
+    //    PA 不能当指针，mem_map 指针必须是窗口 VA；pbase 仍按 PA 记账穿越）
     const uint64_t buf_pages = align_up(mem_map_bytes, 0x1000) >> 12;
     const phyaddr_t buf_phys = basic_allocator::pages_alloc(buf_pages << 12, 12);
     if (buf_phys == ~0ull || buf_phys == 0) return -3;
@@ -99,29 +101,39 @@ int page_allocator_v2::init(occupied_property_table& occ) {
         return -6;
     }
 
-    // 3c. 自检：调用方必须已声明 init 映像（含 init heap —— 区间数组就 new 在那里）。
-    //     否则分配器会把自己脚下的页交出去，4.5 自裁后 kernel 直接踩空。
+    // 3c. 自检：调用方必须已声明 init 映像（账本 5 段的 PA 区间，含 init heap ——
+    //     区间数组就 new 在那里）。v4 下映像物理不连续（破坏性分段加载），
+    //     不再拿 &__init_text_start 等链接符号当 PA，改按 g_init_ledger 的
+    //     5 条账本区间逐段验证"被声明单完整覆盖"。否则分配器会把自己脚下的
+    //     页交出去，4.5 自裁后 kernel 直接踩空。
     //     用"覆盖字节求和"而不是"找一个整段包住"，允许调用方把映像拆成多段声明。
     {
-        const phyaddr_t img_lo = align_down((uint64_t)&__init_text_start, 0x1000);
-        const phyaddr_t img_hi = align_up((uint64_t)&__init_heap_end, 0x1000);
-        uint64_t covered = 0;
-        for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
-            if (it->end() <= img_lo) continue;
-            if (it->base() >= img_hi) break;
-            const phyaddr_t s = (img_lo > it->base()) ? img_lo : it->base();
-            const phyaddr_t e = (img_hi < it->end()) ? img_hi : it->end();
-            covered += e - s;
-        }
-        if (covered != img_hi - img_lo) {
-            init_printk("page_allocator_v2: init 映像 [0x%lx,0x%lx) 未被声明单完整覆盖",
-                        (unsigned long)img_lo, (unsigned long)img_hi);
-            return -7;
+        for (int s = 0; s < 5; s++) {
+            const vm_interval& seg = g_init_ledger.image[s];
+            if (seg.npages == 0) {
+                init_printk("page_allocator_v2: init 账本 image[%d] 为空（adopt 未跑？）", s);
+                return -7;
+            }
+            const phyaddr_t img_lo = seg.pbase();
+            const phyaddr_t img_hi = img_lo + seg.byte_cnt();
+            uint64_t covered = 0;
+            for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
+                if (it->end() <= img_lo) continue;
+                if (it->base() >= img_hi) break;
+                const phyaddr_t a = (img_lo > it->base()) ? img_lo : it->base();
+                const phyaddr_t b = (img_hi < it->end()) ? img_hi : it->end();
+                covered += b - a;
+            }
+            if (covered != img_hi - img_lo) {
+                init_printk("page_allocator_v2: init 映像段[%d] PA [0x%lx,0x%lx) 未被声明单完整覆盖",
+                            s, (unsigned long)img_lo, (unsigned long)img_hi);
+                return -7;
+            }
         }
     }
 
     mem_map_pbase = buf_phys;
-    mem_map       = reinterpret_cast<page*>(static_cast<uintptr_t>(buf_phys));
+    mem_map       = reinterpret_cast<page*>(static_cast<uintptr_t>(PHYACC_VA(buf_phys)));
 
     // 4. 补登唯一一块只有本类知道的占用：mem_map 缓冲（穿越资产 → 内核持久元数据）。
     //    区间描述数组是从 init heap 上 new 的，落在 init 映像区间内，已由调用方

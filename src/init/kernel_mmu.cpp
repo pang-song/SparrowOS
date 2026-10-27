@@ -5,12 +5,11 @@
 // kmmu_entry_t / vinterval 已整体退场，历史见 git log）。几条设计意图先摆在
 // 最前面（对齐工程纪律"AI 思维可见性"，不只留结论不留理由）：
 //
-// 1. 页表页为什么"拿物理地址当指针"直接解引用？
-//    当前 bootloader 以恒等映射加载 init.elf（PA == VA），新建的 PML4/PDPT/PD/PT
-//    都能直接把物理地址 cast 成指针读写，不需要任何"访问窗口"换算——这正是
-//    draft 里「抛弃 pgt_window 概念」的落点。窗口抽象（g_phy_window_vbase）是
-//    给运行期任意物理内存访问用的，本文件不消费它；将来 loader 改成映射加载时，
-//    窗口要作为构造参数回到 mmu_root / mmu_partition，届时本文件整段重写。
+// 1. 页表页为什么经窗口（PHYACC_VA）访问？
+//    v4 下 init.elf 由 loader 以 init_tmp_table 交付：CR3 是非恒等窗口
+//    （基址 = arg1，活动区 [32T,128T)），物理地址不能当指针直接解引用。
+//    本文件里一切"拿页表页 PA 读写"都走 PHYACC_VA(pa) = g_phy_window_vbase + pa；
+//    窗口在 E2 之后依然有效（P2 是 P1 的全量深拷贝），故本文件不需要感知换表。
 //
 // 2. 台账为什么用"区间重叠即同键"比较（VM_desc_cmp）？
 //    分区台账的唯一不变量是"条目两两不重叠"。把重叠定义成相等之后：
@@ -51,9 +50,9 @@
 // ─────────────────────────────────────────────────────────────
 // PAT / PCD / PWT 索引换算 —— init 侧共享符号
 // ─────────────────────────────────────────────────────────────
-// 不能收进匿名命名空间：init_gop.cpp::modify_access 要链接本符号
-// （它 include memory/AddresSpace.h 只拿到声明）。kernel.elf 侧 KspacMapMgr 有
-// 同名实现，两个可执行文件各用各的，互不冲突。
+// 不能收进匿名命名空间：这是 init 页表落叶子（leaf_place）统一用的共享符号。
+// kernel.elf 侧 KspacMapMgr 有同名实现，两个可执行文件各用各的，互不冲突。
+//（v3 时代 init_gop::modify_access 也链接它；modify_access 已随恒等表退休。）
 /**
  * @brief 把缓存策略转换为 PAT/PCD/PWT 索引
  *
@@ -118,6 +117,9 @@ inline vaddr_t va_from48(uint64_t n)
 inline bool va_limit_to48(vaddr_t limit, uint64_t* out)
 {
     if (limit == (1ULL << 48)) { *out = 1ULL << 48; return true; }
+    // 2^47（= 128T，低半/高半分界）同理：它本身不是 canonical 地址，但作为
+    // exclusive 上界合法——P1 锚点 [64..255] 的上界正是它（set_arena(·, 128T)）。
+    if (limit == (1ULL << 47)) { *out = 1ULL << 47; return true; }
     if (!va_canonical(limit)) return false;
     *out = va_to48(limit);
     return true;
@@ -152,16 +154,22 @@ inline bool access_can_map(const pgaccess& a)
     return true;
 }
 
-// 圈地条目：access 全零（reserve 入树的唯一形态）
+// 圈地条目判定：access 五位（kernel/write/read/exec/global）全零。
+// 【契约语义，不是实现细节】（裁决 B，2026-10-27）：access_bits 全 0 = 圈地 /
+// 不映射 —— loader 交付的账本条目遵守同一套（全 0 表示该条目不铺页）；本侧
+// reserve() 产生的 guard 圈地也是这个形态。cache_strategy 不参与判定：全零位
+// 即圈地，哪怕条目里带着 WB/UC 残值也不该去建页表。
+// ⚠ trampoline [0,32T) **不是**靠 access 全零表达的：它在 PML4[0..63]、被标
+//   foreign、根本不在 P1 台账里——别为了"照顾"它把蹦床塞进台账。
 inline bool access_is_reservation(const pgaccess& a)
 {
     return !a.is_kernel && !a.is_writeable && !a.is_readable &&
-           !a.is_executable && !a.is_global && a.cache_strategy == UC;
+           !a.is_executable && !a.is_global;
 }
 
 inline PageTableEntryUnion* pt_at(phyaddr_t pa)
 {
-    return reinterpret_cast<PageTableEntryUnion*>(pa);
+    return reinterpret_cast<PageTableEntryUnion*>(PHYACC_VA(pa));
 }
 
 /**
@@ -177,7 +185,7 @@ phyaddr_t pgtable_page_new()
     if (p == 0) return 0;
     if (page_allocator_v2::pages_set({p, PAGE_BYTES},
                                      page_state_t::kernel_pgtable) != 0) return 0;
-    uint64_t* e = reinterpret_cast<uint64_t*>(p);
+    uint64_t* e = reinterpret_cast<uint64_t*>(PHYACC_VA(p));
     for (int i = 0; i < 512; i++) e[i] = 0;
     return p;
 }
@@ -562,9 +570,11 @@ mmu_partition::mmu_partition(const mmu_partition& src, mmu_root* dst, loc_code_t
     arena_limit_ = src.arena_limit_;
     sealed_      = false;             // 克隆期间必须可写，成功后再对齐 src 的封印
 
-    // 台账全量复制：圈地条目（access 全零）原样入树；真实映射逐条重铺页表
-    //（数据页共享——PTE 指向源分区同一批物理页）。逐条 map，绝不合并相邻条目：
-    // guard 洞必须保持 not-present。
+    // 台账全量复制（裁决 B）：圈地条目 = access 五位全零 =【契约语义"不映射"】
+    //（loader 与本侧同一套；含 reserve 的 guard 洞、以及 loader 交付的全零账本
+    // 条目）——原样入树、**跳过不建页表**；真实映射（access 非零）才逐条 map()
+    // 重铺（数据页共享——PTE 指向源分区同一批物理页）。逐条 map，绝不合并相邻
+    // 条目：guard 洞必须保持 not-present。
     bool ok = true;
     for (auto it = src.ledger_.cbegin(); ok && it != src.ledger_.cend(); ++it) {
         const vm_interval& e = *it;
@@ -626,9 +636,16 @@ loc_code_t mmu_partition::map(const vm_interval& entry)
 
     // ① 区间必须完整落在锚点 VA 区间内（可跨多个 PML4 槽，实现按窗口循环）
     if (!range_in_slots(slot_lo_, slot_hi_, vbase, bytes)) return SRC_LOC();
-    // ② access 合法性（全零是圈地，走 reserve()）
+    // ② access 五位全零 = 圈地/不映射【契约语义】：登记台账、不建任何页表、
+    //    继续（裁决 B——深拷贝 P1→P2 撞上 guard 圈地条目走的就是这条分支；
+    //    旧实现若在这里把全零判成错误，会直接翻车）。cache 字段不参与判定。
+    if (access_is_reservation(entry.access)) {
+        if (ledger_.contains(entry)) return SRC_LOC();
+        return ledger_.insert(entry) ? 0 : SRC_LOC();
+    }
+    // ③ access 合法性（至少可读或可执行；写 implies 读）
     if (!access_can_map(entry.access)) return SRC_LOC();
-    // ③ 与台账重叠即拒绝（VM_desc_cmp 的插入语义免费提供）
+    // ④ 与台账重叠即拒绝（VM_desc_cmp 的插入语义免费提供）
     if (ledger_.contains(entry)) return SRC_LOC();
 
     const phyaddr_t pml4 = root_->get_root();

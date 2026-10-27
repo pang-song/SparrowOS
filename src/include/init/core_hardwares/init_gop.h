@@ -21,7 +21,10 @@ public:
         uintptr_t fb_vaddr;
     };
 
-    static bool Init(GlobalBasicGraphicInfoType* metainf);
+    // metainf：GOP 元信息（包内，经 arg0 可读）；fb_vaddr：init 在 P1 里
+    // 自映射出的帧缓冲 VA（v4：MMIO 不在 DRAM 窗口内，Init 之前必须由
+    // init_main 映射好，本函数不再改页表属性——没有 modify_access）。
+    static bool Init(GlobalBasicGraphicInfoType* metainf, uintptr_t fb_vaddr);
     static bool Ready();
     static const Info GetInfo();
     static void* FrameBuffer();

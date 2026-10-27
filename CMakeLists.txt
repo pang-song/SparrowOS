@@ -206,6 +206,7 @@ add_executable(kernel.elf
 )
 add_executable(init.elf
     src/init/init_init.cpp
+    src/init/init_v4_adopt.cpp
     src/init/phase_3a.cpp
     src/init/phase_3b.cpp
     src/init/kernel_mmu.cpp

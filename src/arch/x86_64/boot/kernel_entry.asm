@@ -39,7 +39,6 @@ extern bsp_init_gdt_entries
 extern bsp_init_gdt_descriptor
 extern bsp_init_idt_entries
 extern ap_init_patch_idt_rm
-extern ap_init_patch_idt_pe
 extern ap_init_patch_idt_lm
 extern idt_table_rm
 extern idt_descriptor_rm
@@ -238,8 +237,10 @@ _kernel_Init:
     mov rax, cr4
     or rax, 0x668| (1<<17)|(1<<16)|(1<<8)|(1<<7)|(1<<18)
     mov cr4, rax
-    mov rax, ap_init_patch_idt_pe
-    call rax
+    ; 注意：ap_init_patch_idt_pe 不在这里调用。它补的是低半 .ap_bootstrap_data
+    ; 的 idt_table_pe（AP real→pe 用），其内容由 mem_init::load_low_half_segments
+    ; 从 kimg 装载并映射；在 _kernel_Init 阶段低半尚未就位，写了必炸。
+    ; 该调用已移到 kernel_start() 里、APs_bringup 之前。
     mov rax, exec_env_prepare
     mov rdi, r15                    ; arg0 = 包 VA
     mov rsi, r14                    ; arg1 = kernel 世界窗口基址

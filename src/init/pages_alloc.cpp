@@ -424,7 +424,7 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
  * @param entry_count 描述符条目数量
  * @return int 成功返回 0，失败返回负值错误码
  */
-int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint16_t entry_count)
+int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint64_t entry_count)
 {
     if (!memory_map_ptr || entry_count == 0) {
         return -1;
@@ -436,7 +436,7 @@ int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint16_t ent
     }
     
     // 复制所有 EFI 内存描述符到双链表
-    for (uint16_t i = 0; i < entry_count; ++i) {
+    for (uint64_t i = 0; i < entry_count; ++i) {
         memory_map->push_back(memory_map_ptr[i]);
     }
     

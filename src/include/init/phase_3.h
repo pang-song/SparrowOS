@@ -1,5 +1,5 @@
 #pragma once
-#include "abi/boot.h"
+#include "abi/bl_to_init_abi.h"    // BootInfoHeader_v2（loader ↔ init 唯一事实源）
 #include "abi/src_loc.h"
 #include "init/init_asset_registry.h"
 #include "init/init_phase_ctx.h"
@@ -22,17 +22,19 @@
 // entry_vaddr_out（可空）接收 kernel.elf 入口点（init 内部 phase_4.5 消费，不进资产树）。
 // kernel_vaddr_top_out（可空）接收四段最高 VA（2MB 对齐，即 P3 arena 起点）。
 loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early_mem* em,
-                                BootInfoHeader* header, uint64_t* entry_vaddr_out,
+                                const BootInfoHeader_v2* header, uint64_t* entry_vaddr_out,
                                 vaddr_t* kernel_vaddr_top_out);
 
-// Phase 3b (串行): 低段恒等（init_partition）+ 高半资产（kernel_partition）
-// + 架构信息收集 → 产出进资产容器 + ctx_intervals。
+// Phase 3b (串行): 高半资产（kernel_partition=P3）+ 架构信息收集 → 产出进资产容器
+// + ctx_intervals。
 // kernel_vaddr_top = phase_3a 产出的四段最高 VA（2MB 对齐）→ P3 arena 起点。
-// kernel_root 用于三件套一致性自检（两个 partition 必须挂在同一个 root 上）；
+// kernel_root 用于一致性自检（P3 必须挂在 kernel_tmp_table 上）；
 // 真正换 CR3 的根 PA 由 init_main 在 phase_4.5 自裁前经 get_root() 取出。
+// 【v4】不再有 init_partition / 低段恒等映射：init 世界的窗口来自 loader 的
+// init_tmp_table（P1），E2 由 P2 全量深拷贝带走。
 loc_code_t phase_3b(mmu_root* kernel_root, mmu_partition* kernel_partition,
-                    mmu_partition* init_partition, vaddr_t kernel_vaddr_top,
-                    BootInfoHeader* header, const ctx_early_mem* em,
+                    vaddr_t kernel_vaddr_top,
+                    const BootInfoHeader_v2* header, const ctx_early_mem* em,
                     ctx_intervals* iv_out);
 
 // 登记资产进 init 侧资产树（handoff 清单）。多arg name 的 arg1 指示路由类型，

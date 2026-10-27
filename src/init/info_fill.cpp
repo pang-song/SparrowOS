@@ -2,6 +2,7 @@
 #include "abi/src_loc.h"
 #include "init/init_asset_registry.h"
 #include "init/page_allocator_v2.h"
+#include "init/kernel_mmu.h"      // PHYACC_VA：信息包缓冲经窗口写入
 #include "init/util/printk.h"
 #include "memory/memory_base.h"
 
@@ -30,9 +31,9 @@ static const char* memtype_str(PHY_MEM_TYPE t) {
     }
 }
 
-static void dump_header_v2(const init_to_kernel_header_v2* h, phyaddr_t pkt_base) {
+static void dump_header_v2(const init_to_kernel_header_v2* h, vaddr_t pkt_va) {
     init_printk("");
-    init_printk("=== init_to_kernel_header_v2 @ phys 0x%lx ===", (unsigned long)pkt_base);
+    init_printk("=== init_to_kernel_header_v2 @ va 0x%lx ===", (unsigned long)pkt_va);
     init_printk("  magic=0x%lx  self_pages=%lx", (unsigned long)h->magic, (unsigned long)h->self_pages_count);
     init_printk("  phymem_segments=%lx @off 0x%lx", (unsigned long)h->phymem_segment_count, (unsigned long)h->phymem_segments);
     init_printk("  properties=%lx @off 0x%lx", (unsigned long)h->properties_count, (unsigned long)h->properties_table);
@@ -41,7 +42,7 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, phyaddr_t pkt_base
 
     // phymem_segments
     if (h->phymem_segment_count) {
-        const phymem_segment* map = (const phymem_segment*)(pkt_base + h->phymem_segments);
+        const phymem_segment* map = (const phymem_segment*)(pkt_va + h->phymem_segments);
         init_printk("  -- phymem_segments (%lx) --", (unsigned long)h->phymem_segment_count);
         for (uint64_t i = 0; i < h->phymem_segment_count; i++)
             init_printk("    [%lx] 0x%lx +0x%lx %s", (unsigned long)i,
@@ -51,18 +52,18 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, phyaddr_t pkt_base
 
     // properties（name/data 存包内偏移，这里按包基址重链打印）
     if (h->properties_count) {
-        const asset_entry_t* props = (const asset_entry_t*)(pkt_base + h->properties_table);
+        const asset_entry_t* props = (const asset_entry_t*)(pkt_va + h->properties_table);
         init_printk("  -- properties (%lx) --", (unsigned long)h->properties_count);
         for (uint64_t i = 0; i < h->properties_count; i++)
             init_printk("    [%lx] '%s' data@off 0x%lx", (unsigned long)i,
-                        (const char*)(pkt_base + (uint64_t)props[i].name),
+                        (const char*)(pkt_va + (uint64_t)props[i].name),
                         (unsigned long)(uint64_t)props[i].data);
     }
 
     // free_segs（free_seg_descriptor_t 解包：索引式，无需重定位——
     //     in_pure_memview_idx → phymem_segments 下标，baseidx_in_memmap → pages_arr 下标）
     if (h->free_segs_count) {
-        const free_seg_descriptor_t* descs = (const free_seg_descriptor_t*)(pkt_base + h->free_segs_descriptors_table);
+        const free_seg_descriptor_t* descs = (const free_seg_descriptor_t*)(pkt_va + h->free_segs_descriptors_table);
         init_printk("  -- free_segs_descriptors_table (%lx) --", (unsigned long)h->free_segs_count);
         for (uint64_t i = 0; i < h->free_segs_count; i++) {
             init_printk("    [%lx] pure_memview_idx=%lx baseidx_in_memmap=%lx",
@@ -104,9 +105,10 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, phyaddr_t pkt_base
 //   下标在两世界解析一致，kernel 直接据下标重建 free 区间。
 //
 // 输入:
-//   pkt_pbase — 信息包物理基址（page_allocator_v2 分配，已 pages_set transfer_package）
+//   pkt_pbase — 信息包物理基址（page_allocator_v2 分配，已 pages_set transfer_package；
+//               写入经窗口 PHYACC_VA(pkt_pbase)，包在 DRAM）
 //   pkt_pages — 信息包总页数
-//   header    — BootInfoHeader（UEFI 传递，取 logical_processor_count）
+//   header    — BootInfoHeader_v2（loader 传递，取 logical_processor_count）
 //   seg_view  — phymem_segment 视图（pure view）
 //   seg_count — 视图条目数
 //
@@ -115,11 +117,11 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, phyaddr_t pkt_base
 phyaddr_t build_init_to_kernel_header(
     phyaddr_t                pkt_pbase,
     uint64_t                 pkt_pages,
-    BootInfoHeader*          header,
+    const BootInfoHeader_v2* header,
     phymem_segment*          seg_view,
     uint64_t                 seg_count)
 {
-    uint8_t* base = reinterpret_cast<uint8_t*>(pkt_pbase);
+    uint8_t* base = reinterpret_cast<uint8_t*>(PHYACC_VA(pkt_pbase));
 
     const uint64_t props_count = g_asset_registry ? g_asset_registry->size() : 0;
     const uint64_t free_segs_count = page_allocator_v2::get_free_segs_count();
@@ -214,6 +216,6 @@ phyaddr_t build_init_to_kernel_header(
     }
     if (plan) delete[] plan;
 
-    dump_header_v2(h, pkt_pbase);
+    dump_header_v2(h, reinterpret_cast<vaddr_t>(base));
     return pkt_pbase;
 }

@@ -17,8 +17,9 @@
 //     构造函数带 loc_code_t* rc 出参，失败后对象为空壳，调用方不得使用。
 //   · 文档冻结：Docs/init_v2/init_v4_mmu_root_partition_draft.md 已冻结，
 //     本头文件继续迭代；与 draft 冲突处**以头文件为准**，代码落地后统一回写。
-//   · 页表页直接按物理地址访问（当前 bootloader 恒等映射加载，PA 即指针）；
-//     未来 loader 改为映射加载时再重新引入窗口抽象。
+//   · 页表页一律经运行期物理窗口访问（PHYACC_VA(pa)）：v4 下 init 世界由
+//     loader 以非恒等窗口交付（基址 = arg1），PA 不能当指针直接解引用；
+//     g_phy_window_vbase 在 init_main 第一句定格，之后全程不变。
 //   · 本文件的类当前只在 init.elf 侧实现；kernel 侧用
 //     KspacePageTable / AddressSpace，不 include 本文件。
 //   · 生命周期：root/partition 对象是构造期工具，本轮放在 init_main 栈上
@@ -44,6 +45,11 @@
 //     的 Kspace_phyaddr_access_window）；init 不得改用它，它也不进本文件。
 // 定义在 init 侧实现文件（M1 落地）。
 extern vaddr_t g_phy_window_vbase;
+
+// init 世界的 PHYACC_VA：PA → 窗口 VA。
+// 与 kernel 侧 memory/main_phyaddr_access_window.h 的同名宏语义一致，但绑定
+// init 自己的全局 g_phy_window_vbase；本头只被 init.elf 侧 include，互不冲突。
+#define PHYACC_VA(addr) (g_phy_window_vbase + (uint64_t)(addr))
 
 // ── 三个 root 模板（调用侧组合；root/partition 都是“构造即实例”）──
 // T1 init_tmp_table:
@@ -101,7 +107,8 @@ enum class slot_state : uint8_t {
  *   · 不持有 mmu_partition*；槽位按区间 claim / release，partition 析构归还。
  *   · 不回收页表页：回收只经 unmap / 账本，不经过 root；析构什么都不 free。
  *   · root 必须比所有 partition 活得久。
- *   · 页表页按物理地址直接解引用（bootloader 恒等映射加载）；
+ *   · 页表页经运行期物理窗口（PHYACC_VA）访问——v4 的 init 世界是非恒等
+ *     窗口（基址 = arg1），PA 不可当指针直接解引用；
  *     映射加载落地后，访问窗口作为构造参数回到这里。
  *
  * 槽位是 per-root 的：不同 root 可以出现相同 PML4 槽号。
@@ -173,7 +180,7 @@ using ledger_t = Ktemplats::RBTree<vm_interval, VM_desc_cmp>;
  *
  * v1 约束：
  *   · 只支持 PGLV4；
- *   · 页表页按物理地址直接解引用（bootloader 恒等映射）；
+ *   · 页表页经运行期物理窗口（PHYACC_VA）访问（v4 非恒等窗口，基址 = arg1）；
  *   · unmap 只接受“台账区间起点、整段解除”；
  *   · 锚点必须是私有 PML4 槽区间，不跨共享 PDPT。
  */
@@ -202,8 +209,11 @@ public:
     mmu_partition(const mmu_partition& src, mmu_root* dst, loc_code_t* rc);
 
     // ── 映射 ──
-    // 纯圈地（access 全零）请走 reserve()；range 必须完整落在锚点 VA 区间内，
-    // 可跨多个 PML4 槽（实现按槽循环）；重叠、越界、非法 access 返回
+    // access 五位全零 = 圈地/不映射【契约语义】：map() 直接按圈地登记（只入
+    // 台账、不建页表、返回 0），不报错——但纯圈地调用仍【应该】走 reserve()，
+    // 本条分支只是契约语义的兜底（深拷贝路径另有专门分支，见拷贝构造）。
+    // 真实映射：range 必须完整落在锚点 VA 区间内，可跨多个 PML4 槽
+    //（实现按槽循环）；重叠、越界、非法 access 返回
     // SRC_LOC()。失败必须回收本次新建的页表页。
     // 新建页表页一律记 kernel_pgtable（含 panic 表，无按世界分流）。
     loc_code_t map(const vm_interval& entry);

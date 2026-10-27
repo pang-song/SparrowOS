@@ -2,55 +2,12 @@
 #include "stdint.h"
 #include "memory/memory_base.h"
 #define INIT_INCLUDE_PATH "../init/include/"
-#define LOADED_FILE_ENTRY_TYPE_ELF_REAL_LOAD 0x01
-#define LOADED_FILE_ENTRY_TYPE_BINARY 0x02
-#define LOADED_FILE_ENTRY_TYPE_ELF_NO_LOAD 0x03//不加载的elf文件，内核主体
-constexpr uint16_t PASS_THROUGH_DEVICE_GRAPHICS_INFO =0x0001;
-struct pass_through_device_info {
-    uint16_t device_info;
-    void* specify_data;
-};
-typedef struct {
-    PHY_MEM_TYPE     Type;          // 4字节
-    uint32_t ReservedA;
-    
-    uint64_t  PhysicalStart;  // 8字节
-    uint64_t   VirtualStart;   // 8字节
-    uint64_t                NumberOfPages;  // 8字节
-    uint64_t                Attribute;      // 8字节
-    uint64_t                ReservedB;      // 8字节
-} EFI_MEMORY_DESCRIPTORX64;
-struct loaded_file_entry {
-    char file_name[256];//文件系统路径
-    uint64_t file_size; //文件大小
-    uint16_t file_type;//file_type文件类型，是elf可执行文件还是裸二进制普通文件
-    void* raw_data; //文件内容的原始指针，loader负责加载到内存中，内核负责解析,LOADED_FILE_ENTRY_TYPE_ELF_REAL_LOAD这里是nullptr(是按图索骥不是连续地址)
-};
-
-typedef struct {
-    uint64_t signature;          // 标识符，例如 'BOOTINFO'
-    uint32_t total_size;         // 整个数据结构的总大小
-    uint32_t total_pages_count; // 包含内存映射和加载文件等信息所占用的总页数
-    uint16_t version;            // 结构版本
-
-    uint64_t loaded_file_count;     // 加载的文件数量
-    struct loaded_file_entry* loaded_files; // 加载的文件列表指针
-    // 各字段的大小
-    uint16_t memory_map_entry_count;
-    uint16_t memory_map_entry_size;
-    uint32_t memory_map_size;
-    uint64_t memory_map_version;
-    EFI_MEMORY_DESCRIPTORX64* memory_map_ptr;
-
-    uint64_t pass_through_device_info_count;
-    struct pass_through_device_info* pass_through_devices; // 传递到内核的设备的数组
-    
-    void* gST_ptr;
-    char parameter_area[512]; // 预留的参数区域，可以根据需要调整大小
-    uint64_t flags;
-    uint32_t logical_processor_count;
-    uint64_t checksum;           // 可选的数据校验
-} BootInfoHeader;
+// 【2026-10-27 v4 接线】loader ↔ init 交接契约的 v1 重复定义（v1 BootInfoHeader /
+// loaded_file_entry / pass_through_device_info / EFI_MEMORY_DESCRIPTORX64 及配套宏）
+// 已从本文件整体删除，改由唯一事实源 src/include/abi/bl_to_init_abi.h 提供（v2）。
+// 本文件只保留 kernel 侧信息包 / 资产描述类型（init_to_kernel_header_v2 /
+// movable_file_entry_t / VM_ID_* 常量）。
+#include "abi/bl_to_init_abi.h"
 // ============================================
 // 内存类型枚举与常量定义 (与 kernel.elf 保持一致)
 // ============================================
