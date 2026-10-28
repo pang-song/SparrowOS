@@ -243,10 +243,14 @@ bool write_new_suffix(io& I, uint64_t base, uint64_t b0, uint64_t b1,
 }
 
 /**
- * 整段新 run 的内容构建（inline 迁出 / direct 尾被占后换 run）：
+ * 整段新 run 的内容构建（inline 迁出；direct 增长已改零搬移转 extent，不再整
+ * 文件重拷）：
  *   · [0, old_blocks) 旧内容：inline 仅 block0 的前 old_size 字节；direct 逐块
  *     读旧 run（尾块越 EOF 的残留必须清零）；
  *   · 其余块从零开始；用户写域最后叠加。
+ *
+ * 注：from_inline == false 的旧 direct 分支保留为通用能力，当前 pwrite 已不再
+ * 调用（尾被占直接 direct_to_extent，O(1) 映射旧 run）。
  */
 struct new_run_plan {
     uint64_t base        = 0;
@@ -887,44 +891,34 @@ int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
             return (int64_t)len;
         }
 
-        /* 部分认领也要先归还（它们从未被 inode 引用），再试整段新 run */
+        /* 部分认领也要先归还（它们从未被 inode 引用），再走零搬移转 extent */
         if (got > 0) (void)m.blk_alloc_.free_run(tail, got);
 
-        /* (c) 尾被占 / 认领不足 → 新连续 run + 拷旧数据（W5 路径，O(n) 仅此一次） */
-        uint64_t nb = 0;
-        const int rc = m.blk_alloc_.alloc_contiguous(newceil, &nb);
-        if (rc == RC_OK) {
-            new_run_plan plan{};
-            plan.base       = nb;
-            plan.blocks     = newceil;
-            plan.old_base   = base;
-            plan.old_blocks = oldceil;
-            plan.old_size   = in.size;
-            plan.offset     = offset;
-            plan.end        = end;
-            plan.user       = user;
+        /* (c) 尾被占 / 认领不足 → **零搬移转 extent**。
+         *
+         * 这里不再 alloc_contiguous(整个文件) + build_new_run：那等于把旧数据
+         * 逐 4K 块读出来再整份重写一遍（O(file size) 同步读写 + 逐块读），
+         * 1 GiB 级文件一步就是秒级卡顿（8 GiB fullmemdump 实测 46~127 s 空档）。
+         * direct_to_extent 只把旧 direct run 按一条记录映射进树（块仍被引用：
+         * 不拷贝、不 free），只为新增的洞分配块。
+         * superseded 保持空：旧 run 已由树引用，调用方不得再 free（见 rfs_file.h）。 */
+        platform_log("rfs_file: tail-blocked ino=%llu old_blocks=%llu extra=%llu "
+                     "got=%llu size=%llu -> extent",
+                     (unsigned long long)owner_ino, (unsigned long long)oldceil,
+                     (unsigned long long)extra, (unsigned long long)got,
+                     (unsigned long long)in.size);
 
-            if (!build_new_run(m.io_, plan)) {
-                (void)m.blk_alloc_.free_run(nb, newceil);
-                return -RC_ERR_IO;
-            }
-
-            in.size      = newsize;
-            in.data_root = nb;
-            RFS_INO1_SET_DIRECT(in, 1);
-
-            if (superseded != nullptr) {
-                superseded->base   = base;
-                superseded->blocks = oldceil;
-            } else {
-                (void)m.blk_alloc_.free_run(base, oldceil);
-            }
-            return (int64_t)len;
+        const int64_t done = direct_to_extent(m, in, offset, user, len, newsize,
+                                              owner_ino);
+        if (done >= 0) {
+            platform_log("rfs_file: direct->extent ino=%llu old_blocks=%llu "
+                         "new_blocks=%llu root=%llu size=%llu",
+                         (unsigned long long)owner_ino, (unsigned long long)oldceil,
+                         (unsigned long long)ceil_blocks(in.size),
+                         (unsigned long long)in.data_root,
+                         (unsigned long long)in.size);
         }
-        if (rc != RC_ERR_NO_BLOCK) return -rc;
-
-        /* (d) 连新 run 都拿不到（碎片卷）→ extent 回退（W6） */
-        return direct_to_extent(m, in, offset, user, len, newsize, owner_ino);
+        return done;
     }
 
     /* ── extent ── */

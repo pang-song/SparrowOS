@@ -34,8 +34,9 @@
  *   · 部分块必须读-改-写；洞必须显式零垫底（direct 态新块逐块从零组装）。
  *   · 分片走 io 的 64KB DMA scratch / 4K 块缓冲，不整文件入内存。
  *   · 追加优先 occupy_tail 物理尾原地扩，不重拷旧数据（O(n)）；
- *     尾被占 → 新连续 run + 拷旧数据（W5 路径保留）；
- *     整段换不到连续 run → **extent 回退**（W6：按块/小段分配 + 上树映射）。
+ *     尾被占 / 认领不足 → **零搬移转 extent**：旧 direct run 按一条记录映射进
+ *     树（块仍被引用、不拷贝不 free），只为新洞分配块（direct_to_extent）；
+ *     inline 迁出仍走新连续 run（文件 ≤ 160B 起跳，代价可忽略）。
  *   · 被替换/回收的物理区间（direct 旧 run / extent 数据块 / 树节点块）：
  *     按 inode 挂到 mount.pending_，entity 在 inode 写回成功后才 flush（§5.1）。
  */
