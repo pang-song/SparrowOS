@@ -62,10 +62,16 @@ public:
     int alloc_contiguous(uint64_t count, uint64_t* base);
 
     /**
-     * 原地扩尾（W5 追加走这条，不重拷旧数据）：把紧邻 after_base（已持有 run
-     * 的物理尾块）之后的 count 个块「验证空闲 + 标 used」。尾被占即整体失败
-     * 返回 RC_ERR_NO_BLOCK——不部分占用、不覆盖他人块（调用方走拷贝/extent 回退）。
-     * @param got 成功时 = 实占块数（恒 = count）。
+     * 原地扩尾（W5 追加走这条，不重拷旧数据）：从 after_base（已持有 run 的
+     * 物理尾块）的紧邻块起做**前缀认领**，最多 count 块——逐块验证空闲，
+     * 遇首个占用位即止（对齐真 block_occupy_soft 的 AL_BLK_OCCUPY_* 语义）。
+     *
+     * @param got 成功时 = 实占块数 *got ∈ [1, count]：== count 全满足；
+     *            < count 为**部分认领**（前缀断），调用方对剩余走拷贝/extent 回退。
+     *            调用方必须检查 *got，不得假定全额。
+     * @return RC_OK（含部分认领）/ RC_ERR_NO_BLOCK（一位未占，*got = 0）/
+     *         RC_ERR_STATE（参数非法或结构区）/ RC_ERR_IO（窗口 I/O 失败）。
+     * 被占块零部分占用：认领的只是 [tail, tail+*got)，不会越界覆盖他人块。
      */
     int occupy_tail(uint64_t after_base, uint64_t count, uint64_t* got);
 
@@ -88,7 +94,7 @@ private:
     bool load_window(uint64_t win);                     ///< 切窗（旧窗 dirty 必先回写）
     int  find_free_run(uint64_t need, uint64_t from, uint64_t to, uint64_t* out);
     int  mark_range(uint64_t base, uint64_t count, bool used);   ///< 跨窗按窗边界分段
-    bool range_all_free(uint64_t base, uint64_t count);          ///< occupy_tail 的验证半程
+    bool first_used(uint64_t base, uint64_t count, uint64_t* off); ///< 首个占用位（认领半程）
 
     mount*   m_          = nullptr;
     dma_mem  win_mem_{};                           ///< 窗口页（恰好 1 页，惰性分配）

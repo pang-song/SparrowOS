@@ -115,7 +115,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | inode 平面 tree 态 | **推迟**；只支持 mkfs 的 direct 态 | 本卷 1024 inode 上限；不扩容 |
 | **inode 数据面翻译结构** | **不在 trimmed 范围**（与上一行同一结论） | 考古核实（2026-10-28）：真实现的翻译面是**有序动态数组**（append-only），并非红黑树；盘上 B+tree 映射面只存在于 tree 态，mount 见 tree 态即 `RC_ERR_NOT_SUPPORTED`（W1 落地）。direct 态 idx→块纯算术，无翻译动作 |
 | **fr 内存态** | **有序数组 + first-fit** 替代真实现的主从双红黑树（`fr_pos` 按位置 / `fr_size` 按 (len,base)） | 盘上真值是扁快照（真值头原文"分配是内存 RBT 的事，盘上仅作挂账/审计"）；trimmed 无 unlink ⇒ fr 只缩不增 ⇒ 无归还/合并需求，也不需要 `by_size`（策略是 first-fit，W5 追加走 occupy_tail 物理尾）。将来补 unlink：数组 O(n) 合并足够，仍不引树 |
-| **block_occupy_soft 部分认领** | **待 W5 拍板**：真实现允许前缀部分认领（`AL_BLK_OCCUPY_PARTIAL`，`rest_count` 回报未满足数）；W2 当前实现为全有或全无 | 尾部被部分占用时：真实现写入已认领前缀，trimmed 走拷贝/extent 回退。功能不受阻，代价可能多一次拷贝 |
+| **block_occupy_soft 部分认领** | **已拍板（2026-10-28）：补前缀认领**——`RC_OK` + `*got ∈ [1,count]` 回报，`*got < count` = 前缀断，`*got = 0` → `RC_ERR_NO_BLOCK`；调用方必须检查 `*got` | 对齐真 `AL_BLK_OCCUPY_PARTIAL/rest_count`；W5 追加时尾被部分占用可写入已认领前缀，少一次拷贝/extent 回退 |
 | 多卷 / 多实体 | **不做** | init/panic 都只操作目标卷 |
 | 权限 / xattr / symlink / readdir / unlink / rename | **不做** | 契约里已裁掉 |
 
@@ -145,7 +145,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | 阶段 | 状态 | 证据 |
 |---|---|---|
 | W1 | **完成（FS 层 + TCG）** | `init.elf` 构建过；宿主 selftest 64MiB/32GiB 均 `res=0 geom=PASS`；ASan/UBSan 零泄漏；**TCG 到 `##KSH_READY##`**，串口 `ravenfs: mounted ...` + `sink rc=-1` |
-| W2 | **完成（FS 层 + TCG）** | 单 4K 窗 + hint 分配器 + fr 装载/分配/写回；mount 拆位图常驻改流式自检。宿主自测 64MiB 23 项 / 32GiB 13 项全 PASS（ASan/UBSan 零报告，含跨窗、脏窗淘汰回写、重挂载冷启动不重复发放）；`make init.elf` 零错误；TCG 到 `##KSH_READY##`（2/3 轮，1 轮 AP bringup 侧偶发 `#WF#` 冻结 = 已知 TCG 竞态假阳性，重跑通过） |
+| W2 | **完成（FS 层 + TCG）** | 单 4K 窗 + hint 分配器 + fr 装载/分配/写回；mount 拆位图常驻改流式自检；`occupy_tail` 前缀部分认领。宿主自测 64MiB 25 项 / 32GiB 13 项全 PASS（ASan/UBSan 零报告，含跨窗、脏窗淘汰回写、重挂载冷启动不重复发放、部分认领位图落盘核对）；`make init.elf` 零错误；TCG 到 `##KSH_READY##`（2/3 轮，1 轮 AP bringup 侧偶发 `#WF#` 冻结 = 已知 TCG 竞态假阳性，重跑通过） |
 
 ### TCG 记录（2026-10-28）
 
@@ -181,8 +181,9 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   区间尾非 64 对齐时会连带检查**段外**占用位 → `occupy_tail` 假 `NO_BLOCK`
  （方向安全但会让 W5 无谓退化拷贝）。改为按 `seg_bits` 收界；自测加 b2 回归
  （修复前必挂）。
-- **裁量点确认**：`occupy_tail(after_base)` 占 `[after_base+1, +count)` 且先验后标
- （被占零部分占用）；`shutdown` 兜底 best-effort 落盘 dirty 窗/快照（丢弃 = 泄漏
+- **裁量点确认**：`occupy_tail(after_base)` 从 `after_base+1` 起**前缀认领**（2026-10-28
+  设计方拍板补部分认领：`RC_OK` + `*got` 回报，`*got = 0` → `RC_ERR_NO_BLOCK`；被占块
+  零部分占用）；`shutdown` 兜底 best-effort 落盘 dirty 窗/快照（丢弃 = 泄漏
   + 潜在双发，与 §5.1 相悖）；fr 换区扩容返回 `NOT_SUPPORTED`（trimmed 内 fr
   只缩不增）；`crc32_compute` 提升为 `rfs::` 共享（SB 与 fr 同算法）。
 - **考古核实（设计方追问"翻译树 / fr 树在哪"）**：真实现的 inode 数据面翻译面是

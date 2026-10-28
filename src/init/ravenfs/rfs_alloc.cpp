@@ -196,8 +196,12 @@ int blk_allocator::mark_range(uint64_t base, uint64_t count, bool used)
     return RC_OK;
 }
 
-/** occupy_tail 的验证半程：[base, base+count) 全空才允许占用。 */
-bool blk_allocator::range_all_free(uint64_t base, uint64_t count)
+/**
+ * 在 [base, base+count) 内找**首个占用位**（occupy_tail 前缀认领的半程）。
+ * @return false = 窗口 I/O 失败；true 且 *off = 相对偏移（无占用位时 = count）。
+ * 整字快扫只看段内位（段界 = min(区间尾, 窗尾)），不得越段取样。
+ */
+bool blk_allocator::first_used(uint64_t base, uint64_t count, uint64_t* off)
 {
     const uint64_t end = base + count;
     uint64_t i = base;
@@ -205,8 +209,8 @@ bool blk_allocator::range_all_free(uint64_t base, uint64_t count)
         const uint64_t win  = i / bitmap_window_bits;
         const uint64_t woff = win * bitmap_window_bits;
         if (!load_window(win)) return false;
-        const uint64_t seg_end = min_u64(end, woff + bitmap_window_bits);
-        const uint64_t seg_bits = seg_end - woff;   /* 本窗可验位数（不得越段） */
+        const uint64_t seg_end  = min_u64(end, woff + bitmap_window_bits);
+        const uint64_t seg_bits = seg_end - woff;
 
         uint64_t p = i;
         while (p < seg_end) {
@@ -214,15 +218,20 @@ bool blk_allocator::range_all_free(uint64_t base, uint64_t count)
             if ((lp & 63u) == 0 && lp + 64 <= seg_bits) {
                 uint64_t w;
                 __builtin_memcpy(&w, win_ + (lp >> 3), 8);
-                if (w != 0) return false;
+                if (w != 0) {
+                    for (uint64_t b = 0; b < 64; ++b) {
+                        if ((w >> b) & 1u) { *off = (p + b) - base; return true; }
+                    }
+                }
                 p += 64;
             } else {
-                if ((win_[lp >> 3] >> (lp & 7)) & 1u) return false;
+                if ((win_[lp >> 3] >> (lp & 7)) & 1u) { *off = p - base; return true; }
                 ++p;
             }
         }
         i = seg_end;
     }
+    *off = count;
     return true;
 }
 
@@ -257,17 +266,25 @@ int blk_allocator::occupy_tail(uint64_t after_base, uint64_t count, uint64_t* go
 {
     if (m_ == nullptr || got == nullptr) return RC_ERR_STATE;
     if (count == 0) return RC_ERR_STATE;
+    *got = 0;
 
     const uint64_t tail = after_base + 1;                 /* 物理尾的紧邻块 */
-    if (tail < data_start_) return RC_ERR_STATE;          /* 结构区禁占 */
-    if (tail + count > data_end_) return RC_ERR_NO_BLOCK; /* 越进位图 / 结构区 */
+    if (tail < data_start_) return RC_ERR_STATE;           /* 结构区禁占 */
+    if (tail >= data_end_) return RC_ERR_NO_BLOCK;         /* 物理尾已在数据区尽头 */
 
-    if (!range_all_free(tail, count)) return RC_ERR_NO_BLOCK;   /* 被占：整体失败 */
+    /* 前缀认领（对齐真 block_occupy_soft）：能占多少占多少，遇首个占用位即止。
+     * 请求跨出数据区尾时按可用量收敛（越界块本属位图/结构区，恒 used）。 */
+    uint64_t avail = data_end_ - tail;
+    const uint64_t want = (count < avail) ? count : avail;
 
-    const int rc = mark_range(tail, count, true);
+    uint64_t off = 0;
+    if (!first_used(tail, want, &off)) return RC_ERR_IO;   /* 窗口 I/O 失败 */
+    if (off == 0) return RC_ERR_NO_BLOCK;                  /* 一位未占（前缀断在首块） */
+
+    const int rc = mark_range(tail, off, true);
     if (rc != RC_OK) return rc;
-    *got = count;
-    if (tail + count > hint_) hint_ = tail + count;
+    *got = off;                                            /* ∈ [1, count]，调用方必须检查 */
+    if (tail + off > hint_) hint_ = tail + off;
     return RC_OK;
 }
 
