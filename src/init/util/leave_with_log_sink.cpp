@@ -6,20 +6,33 @@
  *
  *   ① ravenfs_entity_t 挂载（SB 三连验 → 几何 → 位图自检 → inode 数据面 →
  *      root inode）；失败打印并返回 -res；
- *   ② open("/init.log")（不存在则由 dentry 层创建 REGULAR）；失败返回 -err；
- *   ③ truncate(file, 0) —— 丢弃上一次运行残留（形态回落到 inline）；
+ *   ② **选日志名**（盐化 + 冲突重试，见下）→ open（不存在则由 dentry 层创建
+ *      REGULAR）；失败返回 -err；
+ *   ③ truncate(file, 0) —— 丢掉同名空文件里的残留（正常是 no-op）；
  *   ④ pwrite 88B 头 → pwrite 全部 payload（inline → direct，卷碎片化时数据面
  *      自行走 extent；这一步不感知形态）；
  *   ⑤ close（inode 唯一提交点）→ sync（位图 → fr → SB → flush）；
- *   ⑥ **全量回读校验**：重新 open 读 inode，按 64KiB 分块 pread，对「88B 头 ‖
- *      payload」逐字节比对；任何一处不一致都打印
+ *   ⑥ **全量回读校验**：按选中的名字重新 open 读 inode，按 64KiB 分块 pread，
+ *      对「88B 头 ‖ payload」逐字节比对；任何一处不一致都打印
  *      `ravenfs sink: verify mismatch at off=<字节偏移>` 并返回负值。
  *   ⑦ 校验通过后才打印固定格式行并返回 0：
- *      `ravenfs sink: log persisted size=<88+payload_bytes> xxh64=<16位hex>`
+ *      `ravenfs sink: log persisted name=<名字> size=<88+payload_bytes> xxh64=<16位hex>`
+ *
+ * 日志名（设计方 2026-10-28 要求：**每次重启不同**，不再硬编码 /init.log）：
+ *   名字 = `init_log_<16 位小写 hex>.txt`（29B ≤ 40B 内联名上限，无长名数据面）。
+ *   salt = XXH64(seed=0) over {rdtsc, hdr->mileage, hdr->record_count,
+ *                              payload_bytes, attempt}；
+ *   · rdtsc 保证每次启动（以及同一进程内连续两次调用）不同；
+ *   · mileage / record_count / payload_bytes 让"同一 TSC 量级"的两次运行也分开；
+ *   · attempt 只在**撞上旧日志**时递增。
+ *   冲突判定：open 成功（不存在则创建）后查 size——size > 0 ⇒ 撞上历史日志 →
+ *   close 并换 attempt 重算名字，最多 8 次；size == 0（新建或空文件）⇒ 采用。
+ *   8 次仍冲突返回 -RC_ERR_EXIST：**绝不覆盖旧日志、绝不谎报成功**。
+ *   （单线程、无 unlink、无并发，size 是唯一的冲突信号；老日志自然堆积留档。）
  *
  * hash 定义：XXH64(seed = 0) over 文件全文（88B 头在前、payload 紧随），与宿主
  *   `src/tests/ravenfs_readback_verify.cpp` 对读回全文算的值同算法同口径，可直接
- *   比对（M1：宿主读回逐字节一致）。
+ *   比对（M1：宿主按串口给出的 name 读回，逐字节一致）。
  *
  * hash 为什么必须流式：88B 头在栈上、payload 是 ring_log 的 2MiB 缓冲，两者内存
  *   不连续；init 堆只有 2MiB 且 draft §5.4 禁止整文件入内存，所以用
@@ -29,10 +42,10 @@
  * 回读缓冲为什么是静态 64KiB：init 栈已被多处 4KiB 级缓冲依赖，不再往上叠
  *   64KiB；BSS 里的 64KiB 校验 scratch 单线程独享（本世界无并发），不占堆、不占栈。
  *
- * M1 口径：返回 0 =「日志已成为卷上 /init.log 的持久内容，并且刚被本函数全量
- *   读回比对通过」。失败一律负值，绝不谎报（W3–W6 的 sink 返回 -1 正是这个纪律）。
- *   内核侧 AP/sched iret 帧竞态（Docs/Debug/BUG_ap_bringup_iret_race.md）与本层
- *   无关：验收按「多轮取 KSHELL 且校验通过」的口径，见 Docs §6 W7 记录。
+ * M1 口径：返回 0 =「日志已成为卷上某个 init_log_<salt>.txt 的持久内容，并且刚被
+ *   本函数全量读回比对通过」。失败一律负值，绝不谎报（W3–W6 的 sink 返回 -1 正是
+ *   这个纪律）。内核侧 AP/sched iret 帧竞态（Docs/Debug/BUG_ap_bringup_iret_race.md）
+ *   与本层无关：验收按「多轮取 KSHELL 且校验通过」的口径，见 Docs §6 W7 记录。
  *
  * 弱符号：panic.elf / 未来完整写路径的同名强符号可覆盖本实现。
  */
@@ -52,6 +65,64 @@ constexpr uint64_t sink_header_bytes = 88;
 constexpr uint64_t verify_chunk_bytes = 64 * 1024;
 uint8_t g_verify_buf[verify_chunk_bytes];
 
+/// 名字上限："init_log_" + 16 hex + ".txt" = 29B（+1 结尾）；≤ 40B 内联名上限
+constexpr uint32_t log_name_chars  = 29;
+constexpr uint32_t log_name_max    = log_name_chars + 1;
+constexpr uint32_t log_name_attempts = 8;   ///< 冲突重试上限（见文件头）
+
+/// 一次性读 TSC；非 x86 宿主（只有自测会碰到）退化为 0（靠其它盐项区分）。
+inline uint64_t sink_rdtsc()
+{
+#if defined(__x86_64__) || defined(__i386__)
+    return (uint64_t)__builtin_ia32_rdtsc();
+#else
+    return 0;
+#endif
+}
+
+/// 64 位值 → 16 位小写 hex（freestanding：init.elf 无 snprintf/libc）
+void u64_hex16(uint64_t v, char out[16])
+{
+    static const char digits[17] = "0123456789abcdef";
+    for (uint32_t i = 0; i < 16; ++i) out[15 - i] = digits[(v >> (i * 4)) & 0xF];
+}
+
+/// 日志名 = init_log_<16 hex>.txt（29B，NUL 结尾占 30B）
+void make_log_name(uint64_t salt, char out[log_name_max])
+{
+    static const char prefix[] = "init_log_";
+    uint32_t n = 0;
+    while (prefix[n] != '\0') { out[n] = prefix[n]; ++n; }
+    char hex[16];
+    u64_hex16(salt, hex);
+    for (uint32_t i = 0; i < 16; ++i) out[n + i] = hex[i];
+    n += 16;
+    static const char suffix[] = ".txt";
+    for (uint32_t i = 0; i < 4; ++i) out[n + i] = suffix[i];
+    n += 4;
+    out[n] = '\0';
+}
+
+/// 盐 = XXH64(seed=0) over {tsc, mileage, record_count, payload_bytes, attempt}
+struct salt_mix {
+    uint64_t tsc;
+    uint64_t mileage;
+    uint64_t record_count;
+    uint64_t payload_bytes;
+    uint64_t attempt;
+};
+
+uint64_t sink_salt(const leave_with_log_header* hdr, uint64_t payload_bytes, uint32_t attempt)
+{
+    salt_mix mix{};
+    mix.tsc           = sink_rdtsc();
+    mix.mileage       = (hdr != nullptr) ? hdr->mileage : 0;
+    mix.record_count  = (hdr != nullptr) ? hdr->record_count : 0;
+    mix.payload_bytes = payload_bytes;
+    mix.attempt       = attempt;
+    return rfs::xxh64_seed0(&mix, sizeof(mix));
+}
+
 /**
  * 逐字节比对一块；不一致时打印**文件内绝对偏移**并返回 false。
  * @param base_off got[0] 在文件中的偏移
@@ -69,21 +140,23 @@ bool block_matches(const uint8_t* got, const uint8_t* want, uint64_t n, uint64_t
 }
 
 /**
- * 重挂载读回路径：重新 open（从盘上读 inode）→ 分块 pread → 逐字节比对。
+ * 重挂载读回路径：按**选中的名字**重新 open（从盘上读 inode）→ 分块 pread →
+ * 逐字节比对。
  *
  * 为什么要重新 open 而不是复用写句柄：close 已把 inode 提交，重新 open 走的
  * dentry_lookup + inode_read 才是「盘上真的能读回这个文件」的证据。
  *
  * @return 0 = 全文一致；负数 = -RC_ERR_*
  */
-int verify_readback(ravenfs_entity_t& fs, const uint8_t hdr_bytes[sink_header_bytes],
+int verify_readback(ravenfs_entity_t& fs, const char* name,
+                    const uint8_t hdr_bytes[sink_header_bytes],
                     const void* payload, uint64_t payload_bytes)
 {
     const uint64_t total = sink_header_bytes + payload_bytes;
 
-    living_file_t r = fs.open("/init.log");
+    living_file_t r = fs.open(name);
     if (!r.valid()) {
-        rfs::platform_log("ravenfs sink: verify open failed err=%d", r.err);
+        rfs::platform_log("ravenfs sink: verify open(%s) failed err=%d", name, r.err);
         return (r.err < 0) ? r.err : -RC_ERR_STATE;
     }
 
@@ -190,14 +263,49 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         return -eres;
     }
 
-    /* ② 打开或创建 */
-    living_file_t f = fs.open("/init.log");
-    if (!f.valid()) {
-        rfs::platform_log("ravenfs sink: open(/init.log) 失败 err=%d", f.err);
-        return (f.err < 0) ? f.err : -RC_ERR_STATE;
+    /* ② 选名字（盐化）+ 打开/创建；撞上旧日志（size > 0）就换盐重试。
+     *    size == 0 ⇒ 新建或空文件，采用。8 次仍冲突 → 负值（不覆盖旧日志）。 */
+    char name[log_name_max];
+    living_file_t f{};
+    uint64_t salt = 0;
+    bool adopted = false;
+    for (uint32_t attempt = 0; attempt < log_name_attempts; ++attempt) {
+        salt = sink_salt(hdr, payload_bytes, attempt);
+        make_log_name(salt, name);
+
+        f = fs.open(name);
+        if (!f.valid()) {
+            rfs::platform_log("ravenfs sink: open(%s) 失败 err=%d", name, f.err);
+            return (f.err < 0) ? f.err : -RC_ERR_STATE;
+        }
+
+        const int64_t size = fs.lseek(f, 0, ravenfs_entity_t::seek_end);
+        if (size < 0) {
+            rfs::platform_log("ravenfs sink: lseek(%s) 失败 rc=%ld", name, (long)size);
+            (void)fs.close(f);
+            return (int)size;
+        }
+        if (size == 0) {
+            adopted = true;
+            break;
+        }
+
+        /* 撞上历史日志：关掉句柄（纯读，不改盘），换 attempt 重算名字 */
+        const int crc = fs.close(f);
+        if (crc != 0) {
+            rfs::platform_log("ravenfs sink: close(%s) 失败 rc=%d", name, crc);
+            return (crc < 0) ? crc : -RC_ERR_IO;
+        }
+        rfs::platform_log("ravenfs sink: 名字冲突 name=%s size=%ld（第 %u/%u 次重试）",
+                          name, (long)size, attempt + 1, log_name_attempts);
+    }
+    if (!adopted) {
+        rfs::platform_log("ravenfs sink: %u 次仍撞上旧日志，放弃（不覆盖旧日志）",
+                          log_name_attempts);
+        return -RC_ERR_EXIST;
     }
 
-    /* ③ 清空上次残留（不存在 = size 0，等价 no-op） */
+    /* ③ 清空残留（新建 = size 0，等价 no-op；落在空文件上也是 no-op） */
     int rc = fs.truncate(f, 0);
     if (rc != 0) {
         rfs::platform_log("ravenfs sink: truncate(0) 失败 rc=%d", rc);
@@ -231,7 +339,7 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
     }
 
     /* ⑥ 全量回读校验（失败由 verify_readback 打印具体偏移/原因） */
-    rc = verify_readback(fs, hdr_bytes, payload, payload_bytes);
+    rc = verify_readback(fs, name, hdr_bytes, payload, payload_bytes);
     if (rc != 0) return (rc < 0) ? rc : -RC_ERR_STATE;
 
     /* ⑦ hash（与 xxh64_seed0 等价的两段流式累加）+ 固定成功行 */
@@ -241,8 +349,8 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
     if (payload_bytes != 0) rfs::xxh64_update(&hs, payload, payload_bytes);
     const uint64_t digest = rfs::xxh64_digest(&hs);
 
-    rfs::platform_log("ravenfs sink: log persisted size=%lu xxh64=%016lx",
-                      (unsigned long)(sink_header_bytes + payload_bytes),
+    rfs::platform_log("ravenfs sink: log persisted name=%s size=%lu xxh64=%016lx",
+                      name, (unsigned long)(sink_header_bytes + payload_bytes),
                       (unsigned long)digest);
     return 0;
 }

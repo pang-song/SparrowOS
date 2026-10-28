@@ -108,7 +108,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 |---|---|---|
 | **block 分配器** | **已拍板（2026-10-28 二次拍板，覆盖初版"全量内存位图"）：单 4K 位图窗口 + hint，直接切窗返还** | 全量位图 1MiB 的 DMA 常驻在 panic 现场最不可预期（W1 审核必修 1 即前兆：2MB init 堆塞不下、OOM 是 `__builtin_trap`）；窗口 = 1 页，失败率最低；顺序写每 128MiB 才换一次窗，init/panic 性能不敏感；盘上位图格式不变 |
 | 长名 >40B / 名字数据面 | **推迟**；>40B 返回 `RC_ERR_NAME_LEN` | init.log / panic.dump 都是短名；省掉 name_data_plane + fr 两棵树 |
-| dentry 分裂 / 内节点 | **推迟**；只支持单层根叶（≤126 项） | 每卷文件数个位数；满/深树返回 `NOT_SUPPORTED` |
+| dentry 分裂 / 内节点 | **已实现（2026-10-28 撤销"推迟"，真实负载需要）**：叶 126 阶 + 内节点 `hints[127]`、叶/内分裂 63/64、根生长（改目录 inode `data_root`）、叶链与父链、失败回滚（预算池 + journal） | 400/900/8001 条实测（depth 2/2/3）；无删除 ⇒ 未移植欠载平衡/根收缩 |
 | 嵌套目录 / mkdir | **推迟**；只解析根目录下的文件 | M1/M2 都写根目录；省掉目录树遍历 |
 | extent 回退 | **待定**：M1 可先 direct-only（分配不到连续段 → `NO_BLOCK`），W6 补 extent | 32GiB 顺序 dump 在专用卷上 truncate(0) 后可连续；碎片卷则必须 extent |
 | punch_hole / truncate 通用 | **推迟**；只做 `truncate(0)` | dump 前重置；punch 是运维接口 |
@@ -450,6 +450,30 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   · `sbinfo` 独立核验 12 项 OK（SB/位图/fr/dentry 几何一致）；
   · 说明：宿主的"逐字节比对"以「全文 XXH64 + 长度」实现（init 侧另做了**逐字节**
     全量比对，任何不一致即返回负值并打 `verify mismatch at off=…`）。
+
+### W3 补：dentry 多级 B+tree + 权限 + 日志命名（2026-10-28，真实负载要求）
+
+- **为什么撤销"推迟"**：真实负载是 Linux ko + god 类离线工具，卷上可能早已是多级
+  dentry 树；只认根叶会导致连挂载/查找都被 `NOT_SUPPORTED` 拒绝。
+- **实现**（逐条对位 god，函数/行号见 commit message）：`tree_walk`（每层根/非根
+  角色校验 + 严格上界路由 `hash_max`）、`inner_node_lookup`、`node_max_hash`、
+  `node_meta_init`、叶/内分裂 63/64、`parent_apply`、`new_root_inner`、父 hint 链
+  刷新；节点 2 块 8K 对齐（W6 `alloc_aligned`）；提交顺序与回滚（预算池一次性
+  预留"树高+1"块、journal 8K 原貌、孩子改父的确定性撤销、根 inode 最后提交）。
+  额外修复自查发现的预算块泄漏（未用预算归还）。
+- **证据**：w3b 400 文件（depth2/leaves4，400 全命中，160 次逐写位置注入回滚，
+  重挂载一致）；w3c 造树 → 叶裂+根生长（+4 块）与内节点分裂+新根（depth3，
+  +6 块）；900 文件 probe；权限全量核（uid=0/gid=0/0744/REGULAR/nlink1/size0）。
+- **权限**：新建固定 `uid=0/gid=0/mode=0744`；`open` 解析**不做 x 权限检查**
+ （驱动无权限模型），代码注释显式声明。
+- **日志命名**：`init_log_<16hex>.txt`（29B），盐 = xxh64(rdtsc, mileage,
+  record_count, payload_bytes, attempt)；撞旧文件（size>0）→ close 重算盐重试
+  ≤8 次；不覆盖旧日志。M1 复验 3/3 轮 KSHELL，名字两两不同且各自读回一致
+ （`d35e…` / `8168…` / `9567…`）。
+- **新增已知边界**：目录 owner inode 的 `size/link_count` 未维护（真实目录语义
+  需补，建议尽快单列）；>40B 长名仍 `NOT_SUPPORTED`；无 unlink ⇒ 日志只增不删
+ （约 1000 次启动撞 inode 上限——注意：该上限将由 **W7.5** 动态扩容消除）；
+  叶只增不减 ⇒ 未移植欠载平衡/根收缩；父链只维护不消费（供 fsck/调试校验）。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

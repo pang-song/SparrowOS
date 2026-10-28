@@ -1,20 +1,47 @@
 /**
- * rfs_dentry.cpp — 裁剪版 RavenFS 目录项（W3）
+ * rfs_dentry.cpp — 裁剪版 RavenFS 目录项（W3 根叶 + 多级 B+tree）
  *
- * 三个部分：
+ * 四个部分：
  *   1. XXH64(seed=0) —— 与 god `name_hash`（ravenfs_juvenile.cpp）同算法/同种子；
  *      本实现显式按小端拼字节，x86_64 上与 god 的 memcpy 读法逐位一致。
- *   2. 根叶 lookup —— 只认根目录下的单个文件名；哈希命中后做名字逐字节比较
- *      （防 hash 碰撞），返回 inode 索引。
- *   3. 根叶 insert（不分裂）+ 建 inode 的 guard/回滚 —— 叶满 return
- *      RC_ERR_NOT_SUPPORTED，重复名 RC_ERR_EXIST，>40B RC_ERR_NAME_LEN。
+ *   2. 树导航 —— 从根 inode 的 data_root 起按 inner 标志下钻到叶（不再假设根是叶）；
+ *      内节点路由 = 第一个 hash_max ≥ target 的子树（击穿走最右子树）。
+ *   3. 叶内复合序查找 —— hash 命中后做名字逐字节比较（防 hash 碰撞）。
+ *   4. 插入 + 分裂 + 根生长 —— 叶满（126 有效 + 瞬时槽 = 127）分裂为左 63 / 右 64；
+ *      父满继续向上；根分裂时建新根内节点并更新根 inode 的 data_root。
  *
- * 提交顺序（draft §5.1）：fr 扣槽（内存 dirty）→ 写 inode → 写 dentry 叶。
- * 任一步失败逆序回滚：free_inode 归还槽位；叶只在最后一步落盘，此前失败
- * 不产生任何条目。叶块落盘本身若报 IO 失败（设备级故障），条目是否撕裂由
- * fsck 判定——本层不做日志，也不谎报成功。
+ * 与 god 的逐行对位（关键函数/行号，2026-10-28 核对）：
+ *   · dentry_Bptree_walk      — juvenile_god/dentry_walk_lookup.cpp:44-90
+ *       每层读节点、depth==0 必须是根（:61）、inner 则路由（:76-87）；
+ *       击穿（target > 全部 hash_max）直取最后一个 hint（:80-85）。
+ *   · dentry_inner_node_lookup — 同文件 :187-200（lower_bound；全部 < target → 0xFFFF）
+ *   · dentry_leaf_node_lookup  — 同文件 :145-182（GLB 语义，命中只查 GLB）
+ *   · node_max_hash            — 同文件 :25-36
+ *   · dentry_leaf_split        — juvenile_god/dentry_split.cpp:50-133
+ *       count 必须 127（:66）；alloc 2 块（:68）；左 63 右 64（:100-111）；
+ *       low_node_maxhash = entries[62].hash（:131）；叶链 ptrs[1]/[2]（:93-107）；
+ *       根叶 ptrs[1] 原为 ".."，分裂后写 INVALID（:104-107）。
+ *   · dentry_inner_split       — 同文件 :142-207
+ *       左 63 右 64（:177-181）；右半孩子 parent_ptr 改指新块（:186-197）；
+ *       low_node_maxhash = hints[62].hash_max（:205）。
+ *   · dentry_spilt_parent_apply — 同文件 :228-291
+ *       更新左 hint 的 hash_max（:271）、idx+1 处插入右 hint = 子树的真实最大 hash
+ *       （:251-281）、父 count+1 > 126 → 继续上裂（:285-287）。
+ *   · dentry_new_root_inner    — 同文件 :303-358
+ *       新根 2 hint（:324-331）、继承旧根 '..'（:322）、两子去 root 标志并指回新根
+ *       （:333-345）、最后写 inode 的 ddentry_Bptree_root（:349-355）。
+ *   · 父层 hash_max 刷新（未分裂但叶最大 hash 变化）— root_dir.cpp:96-120。
+ *   · 插入位置 idx = (glb == NONE) ? 0 : glb+1 — root_dir.cpp:88-90。
  *
- * 零缓存：叶块 / inode 全部按需直读直写（inode 走既有 inode_read/inode_write）。
+ * 提交顺序与失败原子性（本实现比 god 更严：god 分裂中途失败不回滚）：
+ *   · 先分配本次分裂需要的全部新节点（最多 树高+1 个），分配失败 → 归还已分配的
+ *     → 返回 -RC_ERR_NO_BLOCK，树零改动；
+ *   · 再按「新节点 → 收缩后的 victim → 父 hint → 新根 → inode → 旧根去 root 标志」
+ *     顺序落盘；
+ *   · 任何一次写失败 → 逆序回滚：inode（若已提交）→ 已改父指针的孩子 → 被改节点
+ *     的原貌（journal）→ 归还本次分配的新节点块 → 调用方归还 inode 槽。
+ *
+ * 零缓存：节点 / inode 全部按需直读直写（inode 走既有 inode_read/inode_write）。
  */
 #include "init/ravenfs/rfs_dentry.h"
 
@@ -95,49 +122,6 @@ int parse_root_name(const char* path, const char** name, uint32_t* name_len)
     *name = p;
     *name_len = (uint32_t)n;
     return RC_OK;
-}
-
-/**
- * 根叶结构校验 + 有效条目数。
- *   · 魔数必须是 dentry 节点（否则盘面状态异常）；
- *   · 根为内部节点 = 树已分裂 → NOT_SUPPORTED（trimmed 不遍历内节点）；
- *   · 根标志必须置位（我们读的就是 root inode 指向的树根）；
- *   · 条目数 ≤ dentry_leaf_entries_max；
- *   · 卷上若有外置长名条目（name_len > 40），trimmed 没有名字数据面可读，
- *     无法做完整名字比较 → NOT_SUPPORTED（不误判命中）。
- */
-int leaf_validate(const Bptree_ddentry_leaf_node_t& leaf, uint32_t* count)
-{
-    if (leaf.meta.magics[0] != DENTRY_MAGIC1 || leaf.meta.magics[1] != DENTRY_MAGIC2 ||
-        leaf.meta.magics[2] != DENTRY_MAGIC3 || leaf.meta.magics[3] != DENTRY_MAGIC4) {
-        return RC_ERR_STATE;
-    }
-    if (RFS_PP_IS_INNER(leaf.meta.parent_ptr)) return RC_ERR_NOT_SUPPORTED;
-    if (!RFS_PP_IS_ROOT(leaf.meta.parent_ptr)) return RC_ERR_STATE;
-
-    const uint32_t n = (uint32_t)RFS_PP_COUNT(leaf.meta.parent_ptr);
-    if (n > dentry_leaf_entries_max) return RC_ERR_STATE;
-
-    for (uint32_t i = 0; i < n; ++i) {
-        if (RFS_PTR_FREE(leaf.entries[i].inode_ptr) > DENTRY_INLINE_NAME_MAX) {
-            return RC_ERR_NOT_SUPPORTED;                 /* 外置长名条目 */
-        }
-    }
-
-    *count = n;
-    return RC_OK;
-}
-
-/// 读根叶（8K 片）+ 校验。成功 *count = 有效条目数。
-int read_root_leaf(mount& m, Bptree_ddentry_leaf_node_t* leaf, uint32_t* count)
-{
-    if (leaf == nullptr || count == nullptr) return RC_ERR_STATE;
-    if (!m.mounted) return RC_ERR_STATE;
-
-    const uint64_t blk = m.g.root_dentry_blk;
-    if ((blk & 1ULL) != 0) return RC_ERR_STATE;          /* 8K 片必须 2 块对齐 */
-    if (!m.io_.read_piece(blk, leaf)) return RC_ERR_IO;
-    return leaf_validate(*leaf, count);
 }
 
 /* 叶内条目搬移（替换 __builtin_memmove：init.elf 无 libc，memmove 会落成
@@ -400,7 +384,640 @@ uint64_t xxh64_digest(const xxh64_state* st)
 }
 
 /* ════════════════════════════════════════════════════════════════
- * 根叶 lookup
+ * B+tree 节点机械（多级：路由 / 分裂 / 根生长 / 回滚）
+ * ════════════════════════════════════════════════════════════════ */
+namespace {
+
+constexpr uint64_t dentry_node_bytes = piece_bytes;   ///< 一个节点 = 8K = 2 FS_block
+constexpr uint64_t dentry_node_blocks = 2;
+constexpr uint64_t dentry_node_align  = 2;            ///< 起点 2 块（8K）对齐
+constexpr uint32_t dentry_max_levels  = 8;            ///< 路径栈 / 分裂预算上限
+constexpr uint16_t dentry_hint_none   = 0xFFFF;       ///< 内节点路由「击穿」哨兵
+
+constexpr uint64_t invalid52 = (uint64_t)PTR_INVALID & ((1ULL << 52) - 1);
+
+inline bool is_invalid52(uint64_t v) { return v == invalid52; }
+
+/// 8K 节点缓冲（RAII；init 栈深度不可控 → 堆；惰性分配）
+struct node_slot {
+    uint8_t* p = nullptr;
+    node_slot() = default;
+    ~node_slot() { delete[] p; }
+    node_slot(const node_slot&) = delete;
+    node_slot& operator=(const node_slot&) = delete;
+
+    uint8_t* get()
+    {
+        if (p == nullptr) p = new uint8_t[dentry_node_bytes];
+        return p;
+    }
+};
+
+bool magics_ok(const Bptree_meta_t& meta)
+{
+    return meta.magics[0] == DENTRY_MAGIC1 && meta.magics[1] == DENTRY_MAGIC2 &&
+           meta.magics[2] == DENTRY_MAGIC3 && meta.magics[3] == DENTRY_MAGIC4;
+}
+
+/// 新建节点通用初始化（god dentry_node_meta_init，dentry_split.cpp:24-36）
+void node_meta_init(void* buf, uint16_t count, bool is_inner, bool is_root,
+                    uint64_t parent_ptr)
+{
+    __builtin_memset(buf, 0, dentry_node_bytes);
+    Bptree_meta_t* meta = reinterpret_cast<Bptree_meta_t*>(buf);
+    meta->magics[0] = DENTRY_MAGIC1;
+    meta->magics[1] = DENTRY_MAGIC2;
+    meta->magics[2] = DENTRY_MAGIC3;
+    meta->magics[3] = DENTRY_MAGIC4;
+    RFS_PP_SET_COUNT(meta->parent_ptr, count);
+    RFS_PP_SET_IS_INNER(meta->parent_ptr, is_inner ? 1 : 0);
+    RFS_PP_SET_IS_ROOT(meta->parent_ptr, is_root ? 1 : 0);
+    RFS_PP_SET_PTR(meta->parent_ptr, parent_ptr);
+}
+
+inline uint16_t node_count(const Bptree_meta_t& meta)
+{
+    return (uint16_t)RFS_PP_COUNT(meta.parent_ptr);
+}
+
+/// 子树最大 hash（god node_max_hash，dentry_walk_lookup.cpp:25-36）
+uint64_t node_max_hash(const void* buf)
+{
+    const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(buf);
+    const uint16_t cnt = node_count(*meta);
+    if (cnt == 0) return 0;
+    if (RFS_PP_IS_INNER(meta->parent_ptr)) {
+        const Bptree_ddentry_inner_node_t* n =
+            reinterpret_cast<const Bptree_ddentry_inner_node_t*>(buf);
+        return n->hints[cnt - 1].hash_max;
+    }
+    const Bptree_ddentry_leaf_node_t* l =
+        reinterpret_cast<const Bptree_ddentry_leaf_node_t*>(buf);
+    return l->entries[cnt - 1].hash;
+}
+
+/// 读节点并做「8K 对齐 + 魔数」校验。*is_leaf 出参（可为空）。
+int read_node(mount& m, uint64_t blk, void* buf, bool* is_leaf)
+{
+    if (buf == nullptr) return RC_ERR_STATE;
+    /* 块号 0 是合法 FS_block（mkfs 的根 dentry 叶就在 0）——只挡非 2 块对齐 */
+    if (is_invalid52(blk) || (blk & 1ULL) != 0) return RC_ERR_STATE;
+    if (!m.io_.read_piece(blk, buf)) return RC_ERR_IO;
+    const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(buf);
+    if (!magics_ok(*meta)) return RC_ERR_STATE;
+    if (is_leaf != nullptr) *is_leaf = (RFS_PP_IS_INNER(meta->parent_ptr) == 0);
+    return RC_OK;
+}
+
+/// 分配一个 8K 节点块（2 块、2 块对齐）。
+int node_alloc(mount& m, uint64_t* blk)
+{
+    return m.blk_alloc_.alloc_aligned(dentry_node_blocks, dentry_node_align, blk);
+}
+
+/**
+ * 叶结构校验 + 有效条目数。
+ *   · 魔数必须是 dentry 节点、角色必须是叶；
+ *   · 条目数 ≤ dentry_leaf_entries_max；
+ *   · 卷上若有外置长名条目（name_len > 40），trimmed 没有名字数据面可读，
+ *     无法做完整名字比较 → NOT_SUPPORTED（不误判命中）。
+ */
+int leaf_validate(const Bptree_ddentry_leaf_node_t& leaf, uint32_t* count)
+{
+    if (count == nullptr) return RC_ERR_STATE;
+    if (!magics_ok(leaf.meta)) return RC_ERR_STATE;
+    if (RFS_PP_IS_INNER(leaf.meta.parent_ptr)) return RC_ERR_STATE;
+
+    const uint32_t n = (uint32_t)RFS_PP_COUNT(leaf.meta.parent_ptr);
+    if (n > dentry_leaf_entries_max) return RC_ERR_STATE;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        if (RFS_PTR_FREE(leaf.entries[i].inode_ptr) > DENTRY_INLINE_NAME_MAX) {
+            return RC_ERR_NOT_SUPPORTED;                 /* 外置长名条目 */
+        }
+    }
+
+    *count = n;
+    return RC_OK;
+}
+
+/* 内节点上界路由（god dentry_inner_node_lookup，dentry_walk_lookup.cpp:187-200）：
+ * hints 按 hash_max 递增，找第一个 hash_max ≥ hash 的 hint；全部 < hash → 击穿。 */
+uint16_t inner_node_lookup(const Bptree_ddentry_inner_node_t& node, uint64_t hash)
+{
+    const uint16_t cnt = node_count(node.meta);
+    uint16_t lo = 0;
+    uint16_t hi = cnt;
+    while (lo < hi) {
+        const uint16_t mid = (uint16_t)(lo + (hi - lo) / 2);
+        if (node.hints[mid].hash_max < hash) lo = (uint16_t)(mid + 1);
+        else                                 hi = mid;
+    }
+    return (lo < cnt) ? lo : dentry_hint_none;
+}
+
+/// 路径轨迹（god bptree_path_t 的裁剪版）
+struct dentry_trace {
+    uint64_t blocks[dentry_max_levels]    = {};  ///< [0] = 根 … [depth-1] = 叶
+    uint16_t child_idx[dentry_max_levels] = {};  ///< 内层 = hint 索引；叶层 = 插入位置
+    uint32_t depth     = 0;                      ///< 层数（叶层 = depth-1）
+    bool     leaf_hit  = false;
+    uint64_t leaf_ino  = 0;
+};
+
+/**
+ * 从根下钻到叶（god dentry_Bptree_walk，dentry_walk_lookup.cpp:44-90）。
+ * 成功时 leaf_buf 里是叶节点内容、*leaf_count = 有效条目数、tr 记录整条路径。
+ */
+int tree_walk(mount& m, uint64_t root_blk, uint64_t hash, const char* name,
+              uint32_t name_len, dentry_trace* tr, uint8_t* leaf_buf, uint32_t* leaf_count)
+{
+    if (tr == nullptr || leaf_buf == nullptr || leaf_count == nullptr) return RC_ERR_STATE;
+    if (!m.mounted) return RC_ERR_STATE;
+
+    tr->depth = 0;
+    tr->leaf_hit = false;
+    tr->leaf_ino = 0;
+
+    uint64_t cur = root_blk;
+    for (uint32_t level = 0; level < dentry_max_levels; ++level) {
+        bool is_leaf = false;
+        const int rc = read_node(m, cur, leaf_buf, &is_leaf);
+        if (rc != RC_OK) return rc;
+
+        const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(leaf_buf);
+        /* 第 0 层必须是根，后续层必须非根（god :61 同语义；树损坏即报） */
+        if ((level == 0) != (RFS_PP_IS_ROOT(meta->parent_ptr) != 0)) return RC_ERR_STATE;
+        tr->blocks[level] = cur;
+
+        if (is_leaf) {
+            Bptree_ddentry_leaf_node_t* leaf =
+                reinterpret_cast<Bptree_ddentry_leaf_node_t*>(leaf_buf);
+            uint32_t cnt = 0;
+            const int lrc = leaf_validate(*leaf, &cnt);
+            if (lrc != RC_OK) return lrc;
+            *leaf_count = cnt;
+
+            leaf_slot slot{};
+            leaf_locate(*leaf, cnt, hash, name, name_len, &slot);
+            tr->child_idx[level] = (slot.insert_at > 0xFFFFu) ? 0xFFFFu
+                                                             : (uint16_t)slot.insert_at;
+            tr->leaf_hit = slot.hit;
+            tr->leaf_ino = slot.ino;
+            tr->depth    = level + 1;
+            return RC_OK;
+        }
+
+        Bptree_ddentry_inner_node_t* inner =
+            reinterpret_cast<Bptree_ddentry_inner_node_t*>(leaf_buf);
+        const uint16_t cnt = node_count(inner->meta);
+        if (cnt == 0 || cnt > dentry_leaf_entries_max) return RC_ERR_STATE;
+
+        uint16_t idx = inner_node_lookup(*inner, hash);
+        if (idx == dentry_hint_none) {
+            /* 击穿：target > 全部子树 hash_max ⇒ 目标（若存在）是全局最大，
+             * 归宿 = 最右叶子（god :80-85 的特化：直取最后一个 hint）。 */
+            idx = (uint16_t)(cnt - 1);
+        }
+        tr->child_idx[level] = idx;
+
+        const uint64_t next = RFS_PTR_ADDR(inner->hints[idx].sub_ptr);
+        if (is_invalid52(next) || (next & 1ULL) != 0) return RC_ERR_STATE;
+        cur = next;
+    }
+    return RC_ERR_STATE;   /* 超深：树成环 / 指针损坏 */
+}
+
+/**
+ * 回滚日志：记录被「原地修改」的既有节点的原貌（每块 8K 一份）。
+ * 新节点（本次分配的块）不进日志——回滚时直接归还块即可。
+ * 容量 = 2×树高 + 4（每层一个 victim + 一个父 + 叶链旧后继 + 余量）。
+ */
+struct dend_journal {
+    static constexpr uint32_t cap = 2 * dentry_max_levels + 4;
+
+    struct ent {
+        uint64_t blk  = 0;
+        uint8_t* data = nullptr;
+    };
+
+    ent      e[cap];
+    uint32_t n = 0;
+
+    ~dend_journal() { release(); }
+    dend_journal() = default;
+    dend_journal(const dend_journal&) = delete;
+    dend_journal& operator=(const dend_journal&) = delete;
+
+    /// 记录 blk 的原貌；同块重复记录是 no-op。容量/堆不足 → false（调用方须放弃）。
+    bool record(uint64_t blk, const void* original)
+    {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (e[i].blk == blk) return true;
+        }
+        if (n >= cap || original == nullptr) return false;
+        uint8_t* p = new uint8_t[dentry_node_bytes];
+        if (p == nullptr) return false;
+        __builtin_memcpy(p, original, dentry_node_bytes);
+        e[n].blk  = blk;
+        e[n].data = p;
+        ++n;
+        return true;
+    }
+
+    /// 逆序写回原貌（best-effort；失败只可能来自设备级故障，不回传以免掩盖首错）。
+    void rollback(mount& m)
+    {
+        for (uint32_t i = n; i > 0; --i) {
+            (void)m.io_.write_piece(e[i - 1].blk, e[i - 1].data);
+        }
+    }
+
+    void release()
+    {
+        for (uint32_t i = 0; i < n; ++i) delete[] e[i].data;
+        n = 0;
+    }
+};
+
+/// 分裂所需新节点块预算池（先全部分配成功才允许动树）
+struct dend_pool {
+    uint64_t blk[dentry_max_levels + 1] = {};
+    uint32_t n = 0;
+
+    int arm(mount& m, uint32_t need)
+    {
+        if (need > dentry_max_levels + 1) return RC_ERR_STATE;
+        for (uint32_t i = 0; i < need; ++i) {
+            uint64_t b = 0;
+            const int rc = node_alloc(m, &b);
+            if (rc != RC_OK) {
+                free_all(m);
+                return rc;
+            }
+            blk[n++] = b;
+        }
+        return RC_OK;
+    }
+
+    void free_all(mount& m)
+    {
+        for (uint32_t i = 0; i < n; ++i) (void)m.blk_alloc_.free_run(blk[i], dentry_node_blocks);
+        n = 0;
+    }
+
+    /// 只归还「本次没用上」的尾部预算块（分裂链提前结束时必须调，否则漏块）
+    void free_tail(mount& m, uint32_t from)
+    {
+        if (from >= n) return;
+        for (uint32_t i = from; i < n; ++i)
+            (void)m.blk_alloc_.free_run(blk[i], dentry_node_blocks);
+        n = from;
+    }
+};
+
+/**
+ * 内节点分裂后，把新兄弟接管的右半孩子的 parent_ptr 改指新兄弟
+ * （god dentry_inner_split:186-197）。失败返回 RC_ERR_*。
+ */
+int reparent_children(mount& m, const uint8_t* sib_buf, uint64_t sib_blk)
+{
+    const auto* sib = reinterpret_cast<const Bptree_ddentry_inner_node_t*>(sib_buf);
+    const uint16_t cnt = node_count(sib->meta);
+    node_slot cb;
+    uint8_t* cbuf = cb.get();
+    if (cbuf == nullptr) return RC_ERR_STATE;
+
+    for (uint16_t i = 0; i < cnt; ++i) {
+        const uint64_t child = RFS_PTR_ADDR(sib->hints[i].sub_ptr);
+        if (is_invalid52(child)) return RC_ERR_STATE;
+        const int rc = read_node(m, child, cbuf, nullptr);
+        if (rc != RC_OK) return rc;
+        Bptree_meta_t* cm = reinterpret_cast<Bptree_meta_t*>(cbuf);
+        if (RFS_PP_IS_ROOT(cm->parent_ptr)) return RC_ERR_STATE;
+        RFS_PP_SET_PTR(cm->parent_ptr, sib_blk);
+        if (!m.io_.write_piece(child, cbuf)) return RC_ERR_IO;
+    }
+    return RC_OK;
+}
+
+/**
+ * reparent_children 的逆操作（回滚）：读回已落盘的新兄弟，把它的孩子
+ * 父指针改回 victim。幂等——对尚未改过去的孩子重新写同一值是安全的。
+ */
+void reparent_undo(mount& m, uint64_t sib_blk, uint64_t victim_blk)
+{
+    node_slot sb, cb;
+    uint8_t* sbuf = sb.get();
+    uint8_t* cbuf = cb.get();
+    if (sbuf == nullptr || cbuf == nullptr) return;
+    if (read_node(m, sib_blk, sbuf, nullptr) != RC_OK) return;
+    const auto* sib = reinterpret_cast<const Bptree_ddentry_inner_node_t*>(sbuf);
+    const uint16_t cnt = node_count(sib->meta);
+    for (uint16_t i = 0; i < cnt; ++i) {
+        const uint64_t child = RFS_PTR_ADDR(sib->hints[i].sub_ptr);
+        if (is_invalid52(child)) continue;
+        if (read_node(m, child, cbuf, nullptr) != RC_OK) continue;
+        Bptree_meta_t* cm = reinterpret_cast<Bptree_meta_t*>(cbuf);
+        RFS_PP_SET_PTR(cm->parent_ptr, victim_blk);
+        (void)m.io_.write_piece(child, cbuf);
+    }
+}
+
+/**
+ * 叶内插入（复合序 memmove + 填条目）。count 为插入前有效条目数。
+ * packed 叶：条目不能以引用绑定（非 const 引用对 packed 成员非法），
+ * 先在本地构造 ddentry_t 再 memcpy 进叶。
+ */
+void leaf_insert_entry(Bptree_ddentry_leaf_node_t* leaf, uint32_t count, uint32_t at,
+                       uint64_t hash, uint64_t ino, const char* name, uint32_t name_len)
+{
+    if (at < count) {
+        auto* base = reinterpret_cast<uint8_t*>(&leaf->entries[0]);
+        const uint64_t ent_bytes = sizeof(ddentry_t);
+        move_entry_bytes(base + (uint64_t)(at + 1) * ent_bytes,
+                         base + (uint64_t)at * ent_bytes,
+                         (uint64_t)(count - at) * ent_bytes);
+    }
+    ddentry_t e{};
+    e.hash = hash;
+    RFS_PTR_SET_ADDR(e.inode_ptr, ino);
+    RFS_PTR_SET_FREE(e.inode_ptr, name_len);             /* free_to_use = 全名长度 */
+    __builtin_memcpy(e.name, name, name_len);
+    e.full_char_remain_offset = PTR_INVALID;             /* 内联名，无外置尾部 */
+    __builtin_memcpy(&leaf->entries[at], &e, sizeof(e));
+    RFS_PP_SET_COUNT(leaf->meta.parent_ptr, count + 1);
+}
+
+/**
+ * 分裂后沿路径向上刷新 hint.hash_max（未分裂但叶最大 hash 变了的场景，
+ * god root_dir.cpp:96-120）。任何一步失败 → 返回 rc，调用方 journal 回滚。
+ */
+int refresh_hint_chain(mount& m, dend_journal& jr, const dentry_trace& tr, const uint8_t* leaf_buf)
+{
+    uint64_t cur_blk = tr.blocks[tr.depth - 1];
+    uint64_t cur_max = node_max_hash(leaf_buf);
+
+    node_slot pb;
+    for (int level = (int)tr.depth - 2; level >= 0; --level) {
+        uint8_t* pbuf = pb.get();
+        if (pbuf == nullptr) return RC_ERR_STATE;
+        const int rc = read_node(m, tr.blocks[level], pbuf, nullptr);
+        if (rc != RC_OK) return rc;
+        auto* p = reinterpret_cast<Bptree_ddentry_inner_node_t*>(pbuf);
+        if (!RFS_PP_IS_INNER(p->meta.parent_ptr)) return RC_ERR_STATE;
+
+        const uint16_t pcnt = node_count(p->meta);
+        const uint16_t idx  = tr.child_idx[level];
+        if (idx >= pcnt || RFS_PTR_ADDR(p->hints[idx].sub_ptr) != cur_blk)
+            return RC_ERR_STATE;
+        if (p->hints[idx].hash_max == cur_max) return RC_OK;   /* 未变 → 链止 */
+
+        if (!jr.record(tr.blocks[level], pbuf)) return RC_ERR_STATE;
+        p->hints[idx].hash_max = cur_max;
+        if (!m.io_.write_piece(tr.blocks[level], pbuf)) return RC_ERR_IO;
+
+        cur_max = node_max_hash(pbuf);
+        cur_blk = tr.blocks[level];
+    }
+    return RC_OK;
+}
+
+/**
+ * 分裂级联 + 根生长 + 提交。
+ *
+ * 前置：leaf_buf 里已有 127 条（= 126 有效 + 本次插入的瞬时槽）；
+ *       jr 已记录叶的原貌（调用方在插入前记的）。
+ *
+ * 提交顺序：新节点 → 收缩后的 victim → 父 hint → 新根 → 根 inode → 旧根去 root。
+ * 失败：本函数负责归还预算池、撤销父指针、恢复（若已提交的）inode；
+ *       节点原貌的回滚由调用方 jr.rollback() 统一做。
+ */
+int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
+                  uint8_t* leaf_buf, uint32_t leaf_count, uint64_t* new_root_out)
+{
+    const uint32_t leaf_level = tr.depth - 1;
+
+    /* 前置断言：进分裂时叶里应是 127 条（126 有效 + 本次插入的瞬时槽） */
+    if (leaf_count != dentry_leaf_entries_max + 1) return RC_ERR_STATE;
+    {
+        const auto* lf = reinterpret_cast<const Bptree_ddentry_leaf_node_t*>(leaf_buf);
+        if (RFS_PP_IS_INNER(lf->meta.parent_ptr)) return RC_ERR_STATE;
+        if ((uint32_t)RFS_PP_COUNT(lf->meta.parent_ptr) != leaf_count) return RC_ERR_STATE;
+    }
+
+    dend_pool pool;
+    int rc = pool.arm(m, tr.depth + 1);          /* 叶兄弟 + 每层内层兄弟 + 新根 */
+    if (rc != RC_OK) return rc;
+
+    /* 新根块号先知道：根层分裂出的兄弟要直接指向它（避免二次改写） */
+    const uint64_t root_reserved = pool.blk[tr.depth];
+
+    node_slot inner_bufs[dentry_max_levels];     /* 内层 victim 缓冲（叶层复用 leaf_buf） */
+    node_slot sib_slot;
+    node_slot root_slot;
+
+    struct rep_pair {
+        uint64_t sib;
+        uint64_t victim;
+    } reps[dentry_max_levels];
+    uint32_t nrep = 0;
+
+    const uint64_t saved_root = m.g.root_dentry_blk;
+
+    /* 失败收尾：inode（若已提交）→ 子节点父指针 → 归还预算池 */
+    auto fail = [&](int err, bool inode_committed) -> int {
+        if (inode_committed) {
+            raven_Inode_t in{};
+            if (inode_read(m, RFS_ROOT_INODE_IDX, &in)) {
+                in.data_root = saved_root;
+                (void)inode_write(m, RFS_ROOT_INODE_IDX, in);
+            }
+            m.g.root_dentry_blk = saved_root;
+        }
+        for (uint32_t i = nrep; i > 0; --i)
+            reparent_undo(m, reps[i - 1].sib, reps[i - 1].victim);
+        pool.free_all(m);
+        return err;
+    };
+
+    uint32_t used     = 0;
+    uint32_t level    = leaf_level;
+    bool cur_is_leaf  = true;
+    uint64_t cur_blk  = tr.blocks[leaf_level];
+    uint8_t* cur_buf  = leaf_buf;
+    uint64_t dotdot   = 0;         /* 旧根 '..'（dir 根节点 ptrs[1]） */
+    uint64_t sib_blk  = 0;
+    uint64_t low_max  = 0;
+    uint64_t high_max = 0;
+
+    for (uint32_t guard = 0; guard <= dentry_max_levels; ++guard) {
+        if (used >= tr.depth + 1) return fail(RC_ERR_STATE, false);
+
+        /* ① 记录 victim 原貌（叶层调用方已记过 → no-op） */
+        if (!jr.record(cur_blk, cur_buf)) return fail(RC_ERR_STATE, false);
+
+        /* ② 根层：先捕获 '..'（根叶分裂会把 ptrs[1] 改写成前驱） */
+        if (level == 0) dotdot = reinterpret_cast<const Bptree_meta_t*>(cur_buf)->ptrs[1].v;
+
+        uint8_t* sib_buf = sib_slot.get();
+        if (sib_buf == nullptr) return fail(RC_ERR_STATE, false);
+        const uint64_t sib = pool.blk[used++];
+        const uint32_t copy_n = (dentry_leaf_entries_max + 1) - dentry_split_left;  /* 64 */
+
+        if (cur_is_leaf) {
+            auto* v = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(cur_buf);
+            auto* s = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(sib_buf);
+            const bool victim_is_root = RFS_PP_IS_ROOT(v->meta.parent_ptr) != 0;
+            const uint64_t old_next = RFS_PTR_ADDR(v->meta.ptrs[2]);
+
+            /* 新兄弟的父 = 原父块；根层分裂时 = 将来的新根 */
+            const uint64_t sib_parent = (level == 0) ? root_reserved
+                                                    : RFS_PP_PTR(v->meta.parent_ptr);
+            node_meta_init(sib_buf, (uint16_t)copy_n, false, false, sib_parent);
+            RFS_PTR_SET_ADDR(s->meta.ptrs[0], PTR_INVALID);
+            RFS_PTR_SET_ADDR(s->meta.ptrs[1], cur_blk);              /* prev = victim */
+            RFS_PTR_SET_ADDR(s->meta.ptrs[2],
+                             victim_is_root ? PTR_INVALID : old_next);
+            __builtin_memcpy(s->entries, &v->entries[dentry_split_left],
+                             (uint64_t)copy_n * sizeof(ddentry_t));
+
+            /* 收缩 victim（左半 63 项）+ 叶链 */
+            RFS_PP_SET_COUNT(v->meta.parent_ptr, dentry_split_left);
+            RFS_PTR_SET_ADDR(v->meta.ptrs[2], sib);
+            if (victim_is_root) RFS_PTR_SET_ADDR(v->meta.ptrs[1], PTR_INVALID);
+
+            low_max  = v->entries[dentry_split_left - 1].hash;       /* god :131 */
+            high_max = s->entries[copy_n - 1].hash;
+
+            if (!m.io_.write_piece(sib, sib_buf)) return fail(RC_ERR_IO, false);
+            if (!m.io_.write_piece(cur_blk, cur_buf)) return fail(RC_ERR_IO, false);
+
+            /* 真旧后继的 prev 改指新叶（根叶无真后继，god :114 同语义） */
+            if (!victim_is_root && !is_invalid52(old_next) && old_next != 0) {
+                node_slot xb;
+                uint8_t* xbuf = xb.get();
+                if (xbuf == nullptr) return fail(RC_ERR_STATE, false);
+                const int xrc = read_node(m, old_next, xbuf, nullptr);
+                if (xrc != RC_OK) return fail(xrc, false);
+                auto* xn = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(xbuf);
+                if (RFS_PP_IS_INNER(xn->meta.parent_ptr)) return fail(RC_ERR_STATE, false);
+                if (!jr.record(old_next, xbuf)) return fail(RC_ERR_STATE, false);
+                RFS_PTR_SET_ADDR(xn->meta.ptrs[1], sib);
+                if (!m.io_.write_piece(old_next, xbuf)) return fail(RC_ERR_IO, false);
+            }
+        } else {
+            auto* v = reinterpret_cast<Bptree_ddentry_inner_node_t*>(cur_buf);
+            auto* s = reinterpret_cast<Bptree_ddentry_inner_node_t*>(sib_buf);
+
+            const uint64_t sib_parent = (level == 0) ? root_reserved
+                                                    : RFS_PP_PTR(v->meta.parent_ptr);
+            node_meta_init(sib_buf, (uint16_t)copy_n, true, false, sib_parent);
+            RFS_PTR_SET_ADDR(s->meta.ptrs[0], PTR_INVALID);
+            RFS_PTR_SET_ADDR(s->meta.ptrs[1], PTR_INVALID);
+            RFS_PTR_SET_ADDR(s->meta.ptrs[2], PTR_INVALID);
+            __builtin_memcpy(s->hints, &v->hints[dentry_split_left],
+                             (uint64_t)copy_n * sizeof(ddentry_hint_t));
+
+            RFS_PP_SET_COUNT(v->meta.parent_ptr, dentry_split_left);
+            low_max  = v->hints[dentry_split_left - 1].hash_max;      /* god :205 */
+            high_max = s->hints[copy_n - 1].hash_max;
+
+            if (!m.io_.write_piece(sib, sib_buf)) return fail(RC_ERR_IO, false);
+
+            /* 右半孩子改父（先登记撤销账，覆盖「改到一半失败」） */
+            reps[nrep].sib    = sib;
+            reps[nrep].victim = cur_blk;
+            ++nrep;
+            const int prc = reparent_children(m, sib_buf, sib);
+            if (prc != RC_OK) return fail(prc, false);
+
+            if (!m.io_.write_piece(cur_blk, cur_buf)) return fail(RC_ERR_IO, false);
+        }
+
+        sib_blk = sib;
+
+        if (level == 0) break;        /* 根分裂 → 建新根 */
+
+        /* ③ 父层：更新左 hint + idx+1 插入右 hint（god dentry_spilt_parent_apply） */
+        uint8_t* pbuf = inner_bufs[level - 1].get();
+        if (pbuf == nullptr) return fail(RC_ERR_STATE, false);
+        rc = read_node(m, tr.blocks[level - 1], pbuf, nullptr);
+        if (rc != RC_OK) return fail(rc, false);
+        auto* p = reinterpret_cast<Bptree_ddentry_inner_node_t*>(pbuf);
+        if (!RFS_PP_IS_INNER(p->meta.parent_ptr)) return fail(RC_ERR_STATE, false);
+
+        const uint16_t pcnt = node_count(p->meta);
+        const uint16_t idx  = tr.child_idx[level - 1];
+        if (idx >= pcnt || RFS_PTR_ADDR(p->hints[idx].sub_ptr) != cur_blk)
+            return fail(RC_ERR_STATE, false);
+        if (!jr.record(tr.blocks[level - 1], pbuf)) return fail(RC_ERR_STATE, false);
+
+        p->hints[idx].hash_max = low_max;
+        if ((uint32_t)idx + 1 < pcnt) {
+            move_entry_bytes(reinterpret_cast<uint8_t*>(&p->hints[idx + 2]),
+                             reinterpret_cast<uint8_t*>(&p->hints[idx + 1]),
+                             (uint64_t)(pcnt - idx - 1) * sizeof(ddentry_hint_t));
+        }
+        p->hints[idx + 1].hash_max = high_max;
+        RFS_PTR_SET_ADDR(p->hints[idx + 1].sub_ptr, sib);
+        RFS_PTR_SET_FREE(p->hints[idx + 1].sub_ptr, 0);
+        RFS_PP_SET_COUNT(p->meta.parent_ptr, (uint16_t)(pcnt + 1));
+
+        if ((uint32_t)pcnt + 1 <= dentry_leaf_entries_max) {
+            if (!m.io_.write_piece(tr.blocks[level - 1], pbuf)) return fail(RC_ERR_IO, false);
+            pool.free_tail(m, used);            /* 预算没用完的部分归还，不漏块 */
+            return RC_OK;                       /* 分裂链结束 */
+        }
+
+        /* 父溢出（127）→ 它成为下一轮 victim，继续向上 */
+        cur_blk     = tr.blocks[level - 1];
+        cur_buf     = pbuf;
+        cur_is_leaf = false;
+        --level;
+    }
+
+    /* ④ 新根（内节点，root=1，ptr = 根 inode 编号 0）+ 继承旧根 '..' */
+    uint8_t* root_buf = root_slot.get();
+    if (root_buf == nullptr) return fail(RC_ERR_STATE, false);
+    if (used >= tr.depth + 1 || pool.blk[used] != root_reserved)
+        return fail(RC_ERR_STATE, false);
+    ++used;
+
+    node_meta_init(root_buf, 2, true, true, RFS_ROOT_INODE_IDX);
+    auto* nr = reinterpret_cast<Bptree_ddentry_inner_node_t*>(root_buf);
+    nr->meta.ptrs[1].v = dotdot;
+    nr->hints[0].hash_max = low_max;
+    RFS_PTR_SET_ADDR(nr->hints[0].sub_ptr, cur_blk);
+    nr->hints[1].hash_max = high_max;
+    RFS_PTR_SET_ADDR(nr->hints[1].sub_ptr, sib_blk);
+    if (!m.io_.write_piece(root_reserved, root_buf)) return fail(RC_ERR_IO, false);
+
+    /* ⑤ 提交：根 inode 的 data_root = 新根（dir 视图的 ddentry_Bptree_root 同址） */
+    raven_Inode_t ri{};
+    if (!inode_read(m, RFS_ROOT_INODE_IDX, &ri)) return fail(RC_ERR_IO, false);
+    raven_Inode_t ri_new = ri;
+    ri_new.data_root = root_reserved;
+    if (!inode_write(m, RFS_ROOT_INODE_IDX, ri_new)) return fail(RC_ERR_IO, false);
+    m.g.root_dentry_blk = root_reserved;
+
+    /* ⑥ 旧根标记清理：去 root 标志、parent_ptr 指回新根 */
+    {
+        Bptree_meta_t* meta = reinterpret_cast<Bptree_meta_t*>(cur_buf);
+        RFS_PP_SET_IS_ROOT(meta->parent_ptr, 0);
+        RFS_PP_SET_PTR(meta->parent_ptr, root_reserved);
+        if (!m.io_.write_piece(cur_blk, cur_buf)) return fail(RC_ERR_IO, true);
+    }
+
+    pool.free_tail(m, used);                    /* 根生长用满预算，此处是 no-op */
+    if (new_root_out != nullptr) *new_root_out = root_reserved;
+    return RC_OK;
+}
+
+} // namespace
+
+/* ════════════════════════════════════════════════════════════════
+ * 根目录 lookup
  * ════════════════════════════════════════════════════════════════ */
 int dentry_lookup(mount& m, const char* path, uint64_t* out_ino)
 {
@@ -411,24 +1028,26 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino)
     int rc = parse_root_name(path, &name, &name_len);
     if (rc != RC_OK) return rc;
 
-    Bptree_ddentry_leaf_node_t leaf;
-    uint32_t count = 0;
-    rc = read_root_leaf(m, &leaf, &count);
-    if (rc != RC_OK) return rc;
+    node_slot nb;
+    uint8_t* buf = nb.get();
+    if (buf == nullptr) return RC_ERR_STATE;
 
-    leaf_slot slot;
-    leaf_locate(leaf, count, dentry_name_hash(name), name, name_len, &slot);
-    if (!slot.hit) return RC_ERR_NOT_FOUND;
+    dentry_trace tr;
+    uint32_t count = 0;
+    rc = tree_walk(m, m.g.root_dentry_blk, dentry_name_hash(name), name, name_len, &tr, buf,
+                   &count);
+    if (rc != RC_OK) return rc;
+    if (!tr.leaf_hit) return RC_ERR_NOT_FOUND;
 
     /* 悬空条目（inum 越界）属于盘面状态异常，不把垃圾索引交出去 */
-    if (slot.ino >= m.inode_count()) return RC_ERR_STATE;
+    if (tr.leaf_ino >= m.inode_count()) return RC_ERR_STATE;
 
-    *out_ino = slot.ino;
+    *out_ino = tr.leaf_ino;
     return RC_OK;
 }
 
 /* ════════════════════════════════════════════════════════════════
- * 根叶 insert（不分裂）+ 建 inode 的 guard/回滚
+ * 根目录 insert（含分裂 / 根生长）+ 建 inode 的 guard/回滚
  * ════════════════════════════════════════════════════════════════ */
 int dentry_create(mount& m, const char* path, uint64_t* out_ino)
 {
@@ -439,17 +1058,20 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     int rc = parse_root_name(path, &name, &name_len);
     if (rc != RC_OK) return rc;
 
-    /* ── 1. 先读叶并做零副作用拒绝：根非叶 / 外置长名 / 重名 / 叶满 ── */
-    Bptree_ddentry_leaf_node_t leaf;
-    uint32_t count = 0;
-    rc = read_root_leaf(m, &leaf, &count);
-    if (rc != RC_OK) return rc;
+    /* ── 1. 走到目标叶并做零副作用拒绝：外置长名 / 重名 ── */
+    node_slot nb;
+    uint8_t* buf = nb.get();
+    if (buf == nullptr) return RC_ERR_STATE;
 
-    const uint64_t hash = dentry_name_hash(name);
-    leaf_slot slot;
-    leaf_locate(leaf, count, hash, name, name_len, &slot);
-    if (slot.hit) return RC_ERR_EXIST;
-    if (count >= dentry_leaf_entries_max) return RC_ERR_NOT_SUPPORTED;
+    dentry_trace tr;
+    uint32_t count = 0;
+    rc = tree_walk(m, m.g.root_dentry_blk, dentry_name_hash(name), name, name_len, &tr, buf,
+                   &count);
+    if (rc != RC_OK) return rc;
+    if (tr.leaf_hit) return RC_ERR_EXIST;
+
+    const uint32_t leaf_level = tr.depth - 1;
+    auto* leaf = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(buf);
 
     /* ── 2. 目标 inode：fr 扣槽（guard 起点）── */
     uint64_t ino = 0;
@@ -460,11 +1082,16 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
         return RC_ERR_STATE;
     }
 
-    /* ── 3. 构造并写 inode（trimmed 只建 REGULAR；空内联文件）── */
+    /* ── 3. 构造并写 inode（trimmed 只建 REGULAR；空内联文件）──
+     * 属性按公共契约固定：uid = gid = 0（root）、mode = 0744、link_count = 1。
+     * uid/gid 是 raven_Inode_t 的独立字段，必须显式赋值（结构体已零初始化，
+     * 但显式写死让"权限固定"这件事在代码里可读、可审计）。 */
     raven_Inode_t inode{};
     RFS_INO1_SET_TYPE(inode, INODE_TYPE_REGULAR);
+    inode.uid        = 0;                                /* 固定 root */
+    inode.gid        = 0;                                /* 固定 root */
     inode.link_count = 1;
-    RFS_MODE_XATTR_SET(inode.mode_xattr, 0744, RFS_XATTR_NONE);
+    RFS_MODE_XATTR_SET(inode.mode_xattr, 0744, RFS_XATTR_NONE);   /* 固定 0744 */
     inode.size      = 0;
     inode.data_root = PTR_INVALID;                       /* inline 空文件 */
     if (!inode_write(m, ino, inode)) {
@@ -472,32 +1099,193 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
         return RC_ERR_IO;
     }
 
-    /* ── 4. 叶内插入（复合序 memmove + 填条目）并整片写回 ──
-     * 落盘前只在栈缓冲里改，故此处以下失败只需归还 inode 槽，dentry 不残留。 */
-    if (slot.insert_at < count) {
-        auto* base = reinterpret_cast<uint8_t*>(&leaf.entries[0]);
-        const uint64_t ent_bytes = sizeof(ddentry_t);
-        move_entry_bytes(base + (uint64_t)(slot.insert_at + 1) * ent_bytes,
-                         base + (uint64_t)slot.insert_at * ent_bytes,
-                         (uint64_t)(count - slot.insert_at) * ent_bytes);
+    /* ── 4. 叶内插入（先在栈/堆缓冲改，落盘前失败无残留）+ 提交 ── */
+    const uint64_t hash = dentry_name_hash(name);
+    dend_journal jr;
+    if (!jr.record(tr.blocks[leaf_level], buf)) {        /* 原貌先入账（回滚用） */
+        (void)m.fr_alloc_.free_inode(ino);
+        return RC_ERR_STATE;
     }
-    /* packed 叶：条目不能以引用绑定（非 const 引用对 packed 成员非法），
-     * 先在本地构造再 memcpy 进叶。 */
-    ddentry_t e{};
-    e.hash = hash;
-    RFS_PTR_SET_ADDR(e.inode_ptr, ino);
-    RFS_PTR_SET_FREE(e.inode_ptr, name_len);             /* free_to_use = 全名长度 */
-    __builtin_memcpy(e.name, name, name_len);
-    e.full_char_remain_offset = PTR_INVALID;             /* 内联名，无外置尾部 */
-    __builtin_memcpy(&leaf.entries[slot.insert_at], &e, sizeof(e));
-    RFS_PP_SET_COUNT(leaf.meta.parent_ptr, count + 1);
+    leaf_insert_entry(leaf, count, tr.child_idx[leaf_level], hash, ino, name, name_len);
 
-    if (!m.io_.write_piece(m.g.root_dentry_blk, &leaf)) {
-        (void)m.fr_alloc_.free_inode(ino);               /* 回滚：槽位归还 */
-        return RC_ERR_IO;
+    if (count + 1 <= dentry_leaf_entries_max) {
+        if (!m.io_.write_piece(tr.blocks[leaf_level], buf)) {
+            (void)m.fr_alloc_.free_inode(ino);
+            return RC_ERR_IO;
+        }
+        rc = refresh_hint_chain(m, jr, tr, buf);
+        if (rc != RC_OK) {
+            jr.rollback(m);                              /* 叶/父恢复原貌 */
+            (void)m.fr_alloc_.free_inode(ino);
+            return rc;
+        }
+    } else {
+        /* 叶满：127 条瞬时态 → 分裂级联（新节点先分配、失败树零改动） */
+        rc = split_cascade(m, jr, tr, buf, count + 1, nullptr);
+        if (rc != RC_OK) {
+            jr.rollback(m);
+            (void)m.fr_alloc_.free_inode(ino);
+            return rc;
+        }
     }
 
     *out_ino = ino;
+    return RC_OK;
+}
+
+/* ════════════════════════════════════════════════════════════════
+ * 调试口：树高 / 全树统计（自测与报告用，不构成盘面契约）
+ * ════════════════════════════════════════════════════════════════ */
+int dentry_tree_depth(mount& m, uint32_t* out_depth)
+{
+    if (out_depth == nullptr) return RC_ERR_STATE;
+    if (!m.mounted) return RC_ERR_STATE;
+
+    uint64_t cur = m.g.root_dentry_blk;
+    node_slot nb;
+    for (uint32_t level = 1; level <= dentry_max_levels; ++level) {
+        uint8_t* buf = nb.get();
+        if (buf == nullptr) return RC_ERR_STATE;
+        bool is_leaf = false;
+        const int rc = read_node(m, cur, buf, &is_leaf);
+        if (rc != RC_OK) return rc;
+        const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(buf);
+        if ((level == 1) != (RFS_PP_IS_ROOT(meta->parent_ptr) != 0)) return RC_ERR_STATE;
+        if (is_leaf) {
+            *out_depth = level;
+            return RC_OK;
+        }
+        const auto* inner = reinterpret_cast<const Bptree_ddentry_inner_node_t*>(buf);
+        const uint16_t cnt = node_count(inner->meta);
+        if (cnt == 0) return RC_ERR_STATE;
+        const uint64_t next = RFS_PTR_ADDR(inner->hints[0].sub_ptr);
+        if (is_invalid52(next)) return RC_ERR_STATE;
+        cur = next;
+    }
+    return RC_ERR_STATE;
+}
+
+namespace {
+
+/// 全树遍历的累积态（含跨叶复合序校验）
+struct walk_state {
+    dentry_stats st;
+    uint64_t visited = 0;
+    uint64_t prev_leaf = 0;
+    bool     have_prev_leaf = false;
+    bool     have_last_key = false;
+    uint64_t last_hash = 0;
+    char     last_name[DENTRY_INLINE_NAME_MAX] = {};
+    uint32_t last_len = 0;
+};
+
+/// (hash, name) 严格递增校验：返回 false = 顺序破坏
+bool key_after_last(const walk_state& ws, uint64_t hash, const char* name, uint32_t name_len)
+{
+    if (!ws.have_last_key) return true;
+    if (hash != ws.last_hash) return hash > ws.last_hash;
+    const uint32_t n = (name_len < ws.last_len) ? name_len : ws.last_len;
+    const int c = __builtin_memcmp(name, ws.last_name, n);
+    if (c != 0) return c > 0;
+    return name_len > ws.last_len;
+}
+
+int stats_node(mount& m, uint64_t blk, uint32_t level, uint64_t parent, bool is_root,
+               walk_state* ws, uint64_t* out_max);
+
+int stats_inner(mount& m, const Bptree_ddentry_inner_node_t* inner, uint64_t blk,
+                uint32_t level, bool is_root, walk_state* ws, uint64_t* out_max)
+{
+    const uint16_t cnt = node_count(inner->meta);
+    if (cnt == 0) return RC_ERR_STATE;
+    if (!is_root && cnt < 2) return RC_ERR_STATE;
+
+    ++ws->st.inner_nodes;
+    uint64_t prev = 0;
+    for (uint16_t i = 0; i < cnt; ++i) {
+        const uint64_t child = RFS_PTR_ADDR(inner->hints[i].sub_ptr);
+        if (is_invalid52(child)) return RC_ERR_STATE;
+        if (i > 0 && inner->hints[i].hash_max < prev) return RC_ERR_STATE;   /* 不减 */
+        prev = inner->hints[i].hash_max;
+
+        uint64_t child_max = 0;
+        const int rc = stats_node(m, child, level + 1, blk, false, ws, &child_max);
+        if (rc != RC_OK) return rc;
+        /* 路由表必须等于子树的真实最大 hash（否则 lookup 会落错子树） */
+        if (inner->hints[i].hash_max != child_max) return RC_ERR_STATE;
+    }
+    *out_max = cnt > 0 ? inner->hints[cnt - 1].hash_max : 0;
+    return RC_OK;
+}
+
+int stats_node(mount& m, uint64_t blk, uint32_t level, uint64_t parent, bool is_root,
+               walk_state* ws, uint64_t* out_max)
+{
+    if (level >= dentry_max_levels) return RC_ERR_STATE;
+    if (++ws->visited > 20000) return RC_ERR_STATE;
+
+    node_slot nb;
+    uint8_t* buf = nb.get();
+    if (buf == nullptr) return RC_ERR_STATE;
+
+    bool is_leaf = false;
+    int rc = read_node(m, blk, buf, &is_leaf);
+    if (rc != RC_OK) return rc;
+
+    const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(buf);
+    if ((RFS_PP_IS_ROOT(meta->parent_ptr) != 0) != is_root) return RC_ERR_STATE;
+    if (!is_root && RFS_PP_PTR(meta->parent_ptr) != parent) return RC_ERR_STATE;
+
+    if (level + 1 > ws->st.depth) ws->st.depth = level + 1;
+
+    if (!is_leaf) {
+        return stats_inner(m, reinterpret_cast<const Bptree_ddentry_inner_node_t*>(buf), blk,
+                           level, is_root, ws, out_max);
+    }
+
+    const auto* leaf = reinterpret_cast<const Bptree_ddentry_leaf_node_t*>(buf);
+    uint32_t cnt = 0;
+    rc = leaf_validate(*leaf, &cnt);
+    if (rc != RC_OK) return rc;
+    if (!is_root && cnt == 0) return RC_ERR_STATE;
+
+    /* 叶链：中序遍历下 ptrs[1] 必须等于上一片叶（根叶 ptrs[1] 是 ".."，不参与） */
+    if (!is_root) {
+        const uint64_t prev_ptr = RFS_PTR_ADDR(leaf->meta.ptrs[1]);
+        if (ws->have_prev_leaf && prev_ptr != ws->prev_leaf) return RC_ERR_STATE;
+        ws->prev_leaf = blk;
+        ws->have_prev_leaf = true;
+    }
+
+    ++ws->st.leaves;
+    ws->st.entries += cnt;
+
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint32_t nl = (uint32_t)RFS_PTR_FREE(leaf->entries[i].inode_ptr);
+        const uint64_t h = leaf->entries[i].hash;
+        if (!key_after_last(*ws, h, leaf->entries[i].name, nl)) return RC_ERR_STATE;
+        ws->have_last_key = true;
+        ws->last_hash = h;
+        __builtin_memcpy(ws->last_name, leaf->entries[i].name, nl);
+        ws->last_len = nl;
+    }
+
+    *out_max = (cnt == 0) ? 0 : leaf->entries[cnt - 1].hash;
+    return RC_OK;
+}
+
+} // namespace
+
+int dentry_tree_stats(mount& m, dentry_stats* out)
+{
+    if (out == nullptr) return RC_ERR_STATE;
+    if (!m.mounted) return RC_ERR_STATE;
+
+    walk_state ws;
+    uint64_t max_hash = 0;
+    const int rc = stats_node(m, m.g.root_dentry_blk, 0, 0, true, &ws, &max_hash);
+    if (rc != RC_OK) return rc;
+    *out = ws.st;
     return RC_OK;
 }
 

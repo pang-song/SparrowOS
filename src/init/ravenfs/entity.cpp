@@ -117,7 +117,15 @@ living_file_t ravenfs_entity_t::open(const char* path)
     }
 
     /* ① 路径解析：命中即打开；未命中在父目录创建 REGULAR（W3 dentry API）。
-     *    名字非法 / 超长 / 嵌套目录 / 叶满等错误由 W3 层原码上抛，不猜不吞。 */
+     *    名字非法 / 超长 / 嵌套目录 / 盘面状态异常等错误由 W3 层原码上抛，不猜不吞。
+     *
+     *    ⚠ 权限模型（设计方 2026-10-28 明确固定）：**本驱动没有权限检查**。
+     *    创建属性恒为 uid=gid=0 / mode=0744（见 rfs::dentry_create），但 open
+     *    路径解析**不做任何 x（执行）权限判定**，也不比对 uid/gid/mode——
+     *    init.elf / panic.elf 世界是单线程 root 语义，挂载即全能力
+     *    （trimmed_ravenfs_driver.hpp「挂载即全能力：不区分只读/读写句柄，
+     *    不做权限检查」）。不要在后续维护中"顺手加"权限判断：那会改变契约，
+     *    并让现场日志落盘在 mode 位被改坏的卷上失败。 */
     uint64_t ino = 0;
     int rc = rfs::dentry_lookup(*mnt_, path, &ino);
     if (rc == RC_ERR_NOT_FOUND) {
