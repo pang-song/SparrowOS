@@ -146,6 +146,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 |---|---|---|
 | W1 | **完成（FS 层 + TCG）** | `init.elf` 构建过；宿主 selftest 64MiB/32GiB 均 `res=0 geom=PASS`；ASan/UBSan 零泄漏；**TCG 到 `##KSH_READY##`**，串口 `ravenfs: mounted ...` + `sink rc=-1` |
 | W2 | **完成（FS 层 + TCG）** | 单 4K 窗 + hint 分配器 + fr **主从双红黑树（忠实翻译上帝类，Ktemplats::RBTree）**；mount 拆位图常驻改流式自检；`occupy_tail` 前缀部分认领。宿主自测 64MiB 25 项 / 32GiB 13 项全 PASS（ASan/UBSan 零报告，含跨窗、脏窗淘汰回写、重挂载冷启动不重复发放、部分认领位图落盘核对、fr best-fit/幂等释放/邻接不合并）；`make init.elf` 零错误；TCG 到 `##KSH_READY##` |
+| W3 | **完成（FS 层 + TCG 系统测试）** | `rfs_dentry`：XXH64(seed=0，公开向量对拍) / 根叶 lookup（hash+逐字节名比较）/ insert 不分裂 / 建 inode guard+回滚。宿主 W3 七项 PASS + W2 回归 PASS（ASan/UBSan 零报告）；`make init.elf` 零错误；**系统测试走真实 `init_leave_with_log`→sink**：串口 `ravenfs sink: W3 dentry probe ok (lookup NOT_FOUND)` + `sink rc=-1` + `##KSH_READY##` |
 
 ### TCG 记录（2026-10-28）
 
@@ -225,6 +226,21 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   trimmed 使用面极罕见；4K 栈缓冲（boot 流式自检 / fr load/sync）依赖 init 栈
   深度，TCG 已过。
 - **已知欠账**：自测文件 `src/tests/` 仍被 gitignore（见 §7），W2 用例只存在工作区。
+
+### W3 审核记录（2026-10-28）
+
+- **语义对位**（与盘结构真值/knowledge god 代码逐项核对）：`inode_ptr.free_to_use =
+  name_len`；`hash = XXH64(seed=0)`（公开向量 `""`/`"a"`/`"abc"` 对拍）；≤40B 内联名
+  `full_char_remain_offset = PTR_INVALID`；条目数在 `meta.parent_ptr[0:10]`；名字比较
+  = hash 相等后逐字节 memcmp（防碰撞）。
+- **freestanding 陷阱（实证）**：`__builtin_memmove` 在 init.elf 里落成 `memmove`
+  调用 → 链接期未定义符号（init.elf 无 libc）。改为本层字节级重叠安全搬移。
+- **packed 叶**：`Bptree_ddentry_leaf_node_t` 是 packed，非 const 引用不能绑定其
+  条目（编译错误）；条目先在本地构造 `ddentry_t` 再 memcpy 进叶。
+- **失败原子性**：叶满/重名/名字非法在 fr 分配**之前**拒绝（零副作用）；inode 写
+  失败或叶写失败 → `free_inode` 归还槽位，不残留 dentry；提交顺序 fr→inode→叶。
+- **边界**：根为内节点/卷上有外置长名条目 → `NOT_SUPPORTED`（不猜、不误判）；
+  根目录 owner inode 的 size/link_count 维护留给 W4/W7。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 
