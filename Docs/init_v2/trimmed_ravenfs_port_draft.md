@@ -202,6 +202,24 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   序列化按 base 升序（god `dump_fr` 顺序）。自测 c2 覆盖 best-fit / 幂等 / 不合并。
   **风险提示**：树节点走 `operator new`——init.elf 走 `g_init_heap` 已验证；
   panic.elf 世界是否有可用堆，需在 M2 接线时确认。
+- **可靠性单测（设计方追问后补，2026-10-28）**：
+  · `src/tests/rbtree_stress_test.cpp`——`Ktemplats::RBTree` 随机差分 vs `std::set`
+    （insert/erase/find/中序序列/size）+ fr 主从双树用法镜像（同一元素集挂两棵
+    不同序树、成对增删）。**3 seeds × 20 万操作零 diff**，ASan/UBSan 零报告。
+    背景：仓库此前只有 `kspace_vm_table_test.cpp`（插 1 万节点 + 打印/搜索/删除
+    的演示），没有对树本身的差分验证。
+  · `src/tests/ravenfs_fr_unit_test.cpp`——fr 原语差分 vs 朴素参考模型（直接按
+    god `inode_data_plane_t` 语义实现）：60 次分配 + 周期 sync/重挂载回环、
+    3000 次随机 alloc/free_inode/contains 逐操作比对 dump/free_inodes、超需求
+    `NO_INODE`、超容量 sync `NOT_SUPPORTED`（只泄漏不改盘）、重启回到最后成功
+    落盘态、load 负例（magic / crc / 条目数失配 → 对应 RC 码）。**全 PASS**，
+    ASan/UBSan 零报告。
+  · 测试期自身发现两处测试写法陷阱（非实现缺陷）：双树必须按 `insert_both`
+    语义"主树成功才插从树"（否则重复 base 会以新 len 污染从树）；块补丁必须
+    走 `io_.read_block/write_block`（world_base_lba=1 的换算，手算 `blk×lbs`
+    会偏一整块）。
+  · 两个测试文件位于 `src/tests/`，受 gitignore 限制（§7 欠账），目前只存在
+    工作区——是否入库由设计方定（`git add -f` 或加 `.gitignore` 反例外）。
 - **已知限制**：fr `sync` 的"快照区→SB 计数"两次写之间存在掉电窗口（仅
   `entry_count` 变化时），崩溃后重挂载报 `RC_ERR_STATE`——可用性损失、无双引用，
   trimmed 使用面极罕见；4K 栈缓冲（boot 流式自检 / fr load/sync）依赖 init 栈
