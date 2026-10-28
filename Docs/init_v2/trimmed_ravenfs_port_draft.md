@@ -162,3 +162,32 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 - **已知**：`src/tests/` 被 `.gitignore:94` 的 `tests/` 规则整体忽略；selftest 目前
   只在工作区。要入库需 `git add -f` 或加 `.gitignore` 反例外（待设计方定）。
 
+
+---
+
+## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
+
+移植期隔离三件套（设计方拍板，AI 执行）：
+
+- **分支/worktree**：`init/trimmed-ravenfs` @ `../kernel-rfs-port`。WBS 各 W 项的
+  commit 都落该分支，不污染 master；后续 W2+ 开发均在该 worktree。
+- **测试卷隔离**：分支专属镜像 `VMresources/ravenfs-data-rfsport.img`
+ （`mk-ravenfs-ns.sh` + `RAVENFS_NS_IMG`/`RAVENFS_NS_UUID` 生成，UUID 固定
+  `73677232-1dff-4e88-b205-c95a75ac6177`，稀疏仅 ~1.3M）。与真盘
+  `/mnt/huge_data`（`5c9c74b8-...`）UUID 刻意不同 → 分支构建在真机启动只会
+  "未找到 UUID" 安全跳过，绝不 raw 写真卷。共享镜像 `ravenfs-data.img` 一字节
+  不动，master TCG/CI 行为不变。**本分支跑 TCG/CI 一律显式带
+  `RAVENFS_NS=…/ravenfs-data-rfsport.img`**（忘带 = 找不到卷红测试，无数据风险）。
+- **构建独占**：`initramfs-builder` 的 `PROJECT_ROOT` 缺省 = config 所在目录
+ （config 不再写死绝对路径）；`tcg-trace.sh`/`kvm-run.sh`/`run-ci.sh` 的 kernel
+  产物路径改为**脚本所在仓库根**（`REPO_ROOT`），`BASE` 只管共享资源
+ （VMresources/host_tools/edk2）。worktree 里跑验证即测该树构建，不串 master。
+
+已知欠账（本次顺带发现，待设计方决策）：
+
+- `.gitignore:49` 的 `*.cmake` 通配误伤 `cmake/{toolchain,compile-options,interface-flags}.cmake`
+  ——构建必需却未入库（worktree 里需从 master 手工复制）。
+- `unifont_embed.cpp` 的 `.incbin` 输入 `src/tests/assets/unifont_{plane0,width}.bin`
+  因 `.gitignore` 的 `tests/` 规则整体未入库——**kernel.elf 的构建依赖未跟踪文件**。
+- `src/memory/{Makefile,cmake_install.cmake}` 是 CMake 生成物却被跟踪，含绝对路径，
+  任何非 master 路径的源码内构建都会弄脏它们。

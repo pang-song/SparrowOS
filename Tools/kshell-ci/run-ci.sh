@@ -11,18 +11,20 @@
 # 用法: run-ci.sh [Debug|Release]      （默认 Debug=TCG）
 #   QEMU_BIN=/path/to/patched/qemu-system-x86_64   # 必须带 ioport80 补丁
 #   KSHELL_CI_WORK=/tmp/kshell-ci                  # 工作目录
+#   RAVENFS_NS=/path/to/rfs.img                    # RavenFS NS（默认 VMresources/ravenfs-data.img）
 # ════════════════════════════════════════════════════════════════
 set -euo pipefail
 
 BASE_DIR="/home/PS/PS_git/OS_pj_uefi"
-K="${BASE_DIR}/kernel"
+# kernel 产物取脚本所在仓库根（worktree 友好：在哪个树跑 CI 就测哪棵树；env 可覆盖）
+K="${K:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 VM_RESOURCES="${BASE_DIR}/VMresources"
 WORK="${KSHELL_CI_WORK:-/tmp/kshell-ci}"
 
 OVMF_PATH="${VM_RESOURCES}/OVMF.fd"
 ROOT_PARTION="${VM_RESOURCES}/arch-root.qcow2"       # 只读命令测试，直接复用（human）
 HUMAN_ESP="${VM_RESOURCES}/efi_partion.img"          # human ESP：只读它，改副本
-RAVENFS_NS="${VM_RESOURCES}/ravenfs-data.img"        # human 32GiB RavenFS 整盘 NS：只做 overlay 底盘
+RAVENFS_NS="${RAVENFS_NS:-${VM_RESOURCES}/ravenfs-data.img}"  # human 32GiB RavenFS 整盘 NS：只做 overlay 底盘
 
 MT="${BASE_DIR}/host_tools/mtools/usr/bin"
 ESP_OFF=$((2048 * 512))

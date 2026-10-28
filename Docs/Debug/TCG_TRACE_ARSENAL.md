@@ -81,7 +81,11 @@
 | `--selfcheck` | 只校验 `QEMU_BIN` 是否带 ioport80 魔法断点补丁（不启动 VM）；`SELFCHECK=PASS/FAIL` |
 | `-h\|--help` | 用法 |
 
-**环境变量**：`SMP`（默认 6）· `BASE`（同 `--base`）· `SPARROW_DEBUG_STORE`（大工件仓根）·
+**环境变量**：`SMP`（默认 6）· `BASE`（共享资源根，同 `--base`；⚠️ kernel 产物
+`init.elf`/`initramfs.img`/`kernel.elf` 不走 BASE——固定取脚本所在仓库根，
+worktree 里跑即验证该树的构建）· `RAVENFS_NS`（RavenFS 整盘 NS 映像，默认
+`$BASE/VMresources/ravenfs-data.img`；分支专属测试卷在此切换）·
+`SPARROW_DEBUG_STORE`（大工件仓根）·
 `QEMU_BIN`（默认 PATH 里的 `qemu-system-x86_64`；⚠️ 跑取证请显式指向打过
 `patches/qemu-ioport80-magic-bp.patch` 的构建，并用 `--selfcheck` 自检）· `VMCORE_TIMEOUT`（默认 900s）。
 
