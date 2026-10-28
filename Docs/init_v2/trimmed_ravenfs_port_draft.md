@@ -65,6 +65,7 @@ src/tests/
 | **W5** | `rfs_file`：inline/direct 全语义 pwrite + pread + 洞零垫底 + 尾锚定扩尾 | subagent E | 宿主自测：88B inline → +2MB direct；覆盖写；扩尾；读回逐字节一致；大文件多次 append 无重拷 |
 | **W6** | extent 回退：B+tree map/unmap（map 左融合、unmap 三分支）+ punch/truncate 通用 | subagent F | 宿主自测：碎片化卷 pwrite 成功；punch 后读零；truncate 缩容释放 |
 | **W7** | `leave_with_log_sink` 正式写文件 + TCG 端到端 + 宿主读回比对 | 我 + subagent G | M1 全指标 |
+| **W7.5** | **inode 数据面 direct+tree 兼容 + fr 用尽动态扩容**（设计方 2026-10-28 指定，参考上帝类） | 我 + subagent | (a) mount 接受 direct/tree 两态并建立 `lblk→phys` 映射；(b) fr 用尽 → `grow_locked` 语义增片（2k 块 8K 对齐、邻接合并/插入、pieces+=k、fr+=32k、失败回滚）；(c) sync 时映射不连续 → 重建 inode 数据面 B+tree 切 tree 态，fr 快照区按条目数**重分配**（capacity=cnt、换 SB、延迟释放旧区）；(d) 测试：填满 1023 → grow（邻接）→ 碎片强制 tree → 重挂载读写/继续分配；fr 条目增长触发区扩容；失败注入回滚 |
 | **W8** | 32GiB 顺序写压力（panic 形态）；掉电窗口检查；性能 | 我 + subagent H | M2 指标 |
 
 依赖：W1 → W2 → W3 → W4 → W5 → W7；W6 可与 W7 并行；W8 最后。
@@ -112,7 +113,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | extent 回退 | **待定**：M1 可先 direct-only（分配不到连续段 → `NO_BLOCK`），W6 补 extent | 32GiB 顺序 dump 在专用卷上 truncate(0) 后可连续；碎片卷则必须 extent |
 | punch_hole / truncate 通用 | **推迟**；只做 `truncate(0)` | dump 前重置；punch 是运维接口 |
 | 512e | **推迟**；只保证 4Kn（保留按 LBS 换算的代码） | 当前 32GiB NS 是 4Kn |
-| inode 平面 tree 态 | **推迟**；只支持 mkfs 的 direct 态 | 本卷 1024 inode 上限；不扩容 |
+| inode 平面 tree 态 | **已撤销"推迟"（2026-10-28 设计方指定）：W7.5 必须支持 direct+tree 两态** | 真实 `/mnt/huge_data` 被上帝类 grow 过即为 tree 态，只认 direct 连挂载都会被拒；且 fr 用尽必须动态扩容（否则 1023 个 inode 即上限） |
 | **inode 数据面翻译结构** | **不在 trimmed 范围**（与上一行同一结论） | 考古核实（2026-10-28）：真实现的翻译面是**有序动态数组**（append-only），并非红黑树；盘上 B+tree 映射面只存在于 tree 态，mount 见 tree 态即 `RC_ERR_NOT_SUPPORTED`（W1 落地）。direct 态 idx→块纯算术，无翻译动作 |
 | **fr 内存态** | **已拍板（2026-10-28 二次变更）：忠实翻译上帝类的全量内存主从双红黑树**（`Ktemplats::RBTree`：主树 base / 从树 (len,base)；best-fit 头部下挖；`free_inode` 幂等、邻接不合并；按 base 升序序列化） | 设计方：算法经大量验证，移植可靠性优先于手写简化结构。fr 条目受快照容量约束（≤252），树节点 ~2×252×56B ≈ 28KB，与 1MiB 位图不是一个量级。W2 初版"有序数组 + first-fit"作废 |
 | **block_occupy_soft 部分认领** | **已拍板（2026-10-28）：补前缀认领**——`RC_OK` + `*got ∈ [1,count]` 回报，`*got < count` = 前缀断，`*got = 0` → `RC_ERR_NO_BLOCK`；调用方必须检查 `*got` | 对齐真 `AL_BLK_OCCUPY_PARTIAL/rest_count`；W5 追加时尾被部分占用可写入已认领前缀，少一次拷贝/extent 回退 |
@@ -501,3 +502,4 @@ punch/truncate 通用，一律不裁剪。其余任何需要缩水的地方，�
 | **W5** | `rfs_file`：inline/direct 全语义 pwrite/pread（跨态转换、部分块 RMW、洞零垫底、尾锚定扩尾、无 O(n²) 重拷） | sink 写 88B 头 + 2MiB 载荷（走真实 payload），rc 仍负；stage 标记 | 88B inline→+2MiB direct；覆盖写/扩尾/洞读零；逐字节读回；append 计数不重拷 |
 | **W6** | extent 回退：B+tree map/unmap（左融合/三分支）+ punch/truncate 通用 | sink 在碎片化卷上写 2MiB（direct 分配失败→extent），stage 标记 | 碎片卷 pwrite 成功；punch 读零；truncate 缩容释放；树节点读回校验 |
 | **W7** | `leave_with_log_sink` 正式写 `/init.log` + 端到端 | sink 走完整写路径返回 **0**；串口 `##KSH_READY##` | 宿主读回 `/init.log`，与 ring_log 快照（88B header + 2MiB payload）**逐字节一致**（M1 全指标） |
+| **W7.5** | inode 数据面 direct+tree + fr 用尽扩容（参考 god：`fs_allocator.cpp:696-740` grow_locked、`ravenfs_juvenile.cpp:800-880` flush/映射重建与 fr 区重分配、`Bptree_inode_data_extent_*` 节点） | 系统测试：填满 inode 后 grow 仍能写新日志（tree 态重挂载可读），sink 继续返回 0 | 宿主：1023→grow→碎片→tree→重挂载读写；fr 区扩容；回滚注入；W2–W7 回归 |
