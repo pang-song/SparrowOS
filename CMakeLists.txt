@@ -237,6 +237,7 @@ add_executable(init.elf
     src/init/ravenfs/rfs_alloc.cpp
     src/init/ravenfs/rfs_dentry.cpp
     src/init/ravenfs/rfs_file.cpp
+    src/init/ravenfs/rfs_extent.cpp
     src/init/ravenfs/entity.cpp
     src/init/util/stack_trace.cpp
     src/init/util/hpet_early.cpp

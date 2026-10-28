@@ -231,7 +231,8 @@ bool mount::boot(blk::device* dev, int* res)
 void mount::shutdown()
 {
     /* 分配器先拆（fr 的兜底落盘可能还要写 SB；blk 的窗口页靠它释放），
-     * io 最后关 */
+     * io 最后关。W6：未 flush 的 pending 区间直接丢弃——只泄漏，绝不提前 free。 */
+    pending_.drop();
     fr_alloc_.shutdown();
     blk_alloc_.shutdown();
     io_.shutdown();

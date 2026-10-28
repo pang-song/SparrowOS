@@ -29,6 +29,7 @@
 #include "init/trimmed_ravenfs_driver.hpp"
 #include "init/ravenfs/rfs_internal.h"
 #include "init/ravenfs/rfs_dentry.h"
+#include "init/ravenfs/rfs_file.h"
 #include "init/ravenfs/rfs_platform.h"
 #include "init/util/printk.h"
 
@@ -263,6 +264,180 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         rfs::platform_log("ravenfs sink: W5 file probe ok (inline+direct, readback match)");
     }
 
-    /* W5：数据面已接线，但 M1 的 rc=0 + 宿主全量读回比对是 W7 —— 仍不谎报成功 */
+    /* ══ W6 系统测试探针：碎片化卷 → extent 回退 → 重挂载回读 / punch / truncate ══
+     * ① 先把数据区打碎：每 512 块占 1 块（2MiB = 512 块，全卷再无 512 块连续段）；
+     * ② entity 写 88B 头 + 全部 payload（2MiB）→ direct 分配必失败 → extent 回退；
+     * ③ 原始挂载读 inode：direct 位必须为 0、data_root 必须有效（真的是树）；
+     * ④ 重挂载 entity：抽样回读 → punch 中段 4K（读零）→ truncate 缩到 1MiB 再读；
+     * ⑤ 固定标记行；仍返回 -1（W7 才 rc=0，此时日志尚未被 W7 全量读回校验）。 */
+    bool w6_ok = true;
+    if (!w5_ok) {
+        w6_ok = false;
+    } else {
+        /* ① 碎片化 */
+        {
+            rfs::mount fm;
+            int fres = RC_ERR_STATE;
+            if (!fm.boot(target, &fres)) {
+                rfs::platform_log("ravenfs sink: W6 fragment mount failed res=%d", fres);
+                w6_ok = false;
+            } else {
+                const uint64_t ds = fm.blk_alloc_.data_start();
+                const uint64_t de = fm.blk_alloc_.data_end();
+                unsigned marked = 0;
+                for (uint64_t b = ds + 511; b < de; b += 512) {
+                    uint64_t got = 0;
+                    const int rc = fm.blk_alloc_.occupy_tail(b - 1, 1, &got);
+                    if (rc == RC_OK && got == 1) ++marked;
+                    else if (rc == RC_ERR_IO || rc == RC_ERR_STATE) { w6_ok = false; break; }
+                }
+                if (fm.blk_alloc_.sync() != RC_OK) w6_ok = false;
+                fm.shutdown();
+                rfs::platform_log("ravenfs sink: W6 fragmented volume (marked=%u blocks)",
+                                  marked);
+            }
+        }
+
+        /* ② entity 写（碎片卷 → extent 回退） */
+        uint64_t w6_ino = living_file_t::invalid_ino;
+        if (w6_ok && payload_bytes > 8192 && payload != nullptr) {
+            int eres = RC_ERR_STATE;
+            ravenfs_entity_t fs(target, &eres);
+            if (eres != RC_OK) {
+                rfs::platform_log("ravenfs sink: W6 entity mount#1 failed res=%d", eres);
+                w6_ok = false;
+            } else {
+                living_file_t f = fs.open("/init.log");
+                if (!f.valid()) {
+                    rfs::platform_log("ravenfs sink: W6 open failed err=%d", f.err);
+                    w6_ok = false;
+                } else {
+                    w6_ino = f.d_ino;
+                    const int trc = fs.truncate(f, 0);
+                    const int64_t w1 = (trc == 0) ? fs.pwrite(f, hdr_bytes, 88, 0) : -1;
+                    const int64_t w2 = (w1 == 88) ? fs.pwrite(f, payload, payload_bytes, 88)
+                                                  : -1;
+                    const int crc = fs.close(f);
+                    const int src = fs.sync();
+                    if (!(trc == 0 && w1 == 88 && w2 == (int64_t)payload_bytes &&
+                          crc == 0 && src == 0)) {
+                        rfs::platform_log("ravenfs sink: W6 write failed trc=%d w1=%ld "
+                                          "w2=%ld close=%d sync=%d",
+                                          trc, (long)w1, (long)w2, crc, src);
+                        w6_ok = false;
+                    }
+                }
+            }
+        } else if (w6_ok) {
+            rfs::platform_log("ravenfs sink: W6 payload too small (%lu bytes)",
+                              (unsigned long)payload_bytes);
+            w6_ok = false;
+        }
+
+        /* ③ 形态核对：盘上 inode 必须是 extent（direct 位 0 / root 有效） */
+        if (w6_ok && w6_ino != living_file_t::invalid_ino) {
+            rfs::mount rm;
+            int rres = RC_ERR_STATE;
+            raven_Inode_t in{};
+            if (!rm.boot(target, &rres) || !rfs::inode_read(rm, w6_ino, &in)) {
+                rfs::platform_log("ravenfs sink: W6 shape mount failed res=%d", rres);
+                w6_ok = false;
+            } else if (rfs::file_shape_of(in) != rfs::file_shape::extent ||
+                       in.data_root == PTR_INVALID) {
+                rfs::platform_log("ravenfs sink: W6 not extent (direct=%u size=%lu)",
+                                  (unsigned)RFS_INO1_GET_DIRECT(in.word1),
+                                  (unsigned long)in.size);
+                w6_ok = false;
+            } else {
+                rfs::platform_log("ravenfs sink: W6 extent shape ok (size=%lu root=%lu)",
+                                  (unsigned long)in.size, (unsigned long)in.data_root);
+            }
+            rm.shutdown();
+        }
+
+        /* ④ 重挂载：抽样回读 → punch 中段 4K → truncate 缩到 1MiB → 再读 */
+        if (w6_ok) {
+            int eres = RC_ERR_STATE;
+            ravenfs_entity_t fs(target, &eres);
+            if (eres != RC_OK) {
+                rfs::platform_log("ravenfs sink: W6 entity mount#2 failed res=%d", eres);
+                w6_ok = false;
+            } else {
+                living_file_t f = fs.open("/init.log");
+                if (!f.valid()) {
+                    rfs::platform_log("ravenfs sink: W6 remount open failed err=%d", f.err);
+                    w6_ok = false;
+                } else {
+                    uint8_t sample[4096];
+                    /* 头 88B */
+                    if (fs.pread(f, sample, 88, 0) != 88 ||
+                        !bytes_equal(sample, hdr_bytes, 88))
+                        w6_ok = false;
+                    /* 中段 4K（payload 中点，按 4K 对齐） */
+                    uint64_t mid = (payload_bytes / 2) & ~(uint64_t)4095;
+                    if (mid + 4096 > payload_bytes && mid >= 4096) mid -= 4096;
+                    if (w6_ok && fs.pread(f, sample, 4096, 88 + mid) != 4096)
+                        w6_ok = false;
+                    if (w6_ok && !bytes_equal(sample,
+                                              static_cast<const uint8_t*>(payload) + mid,
+                                              4096))
+                        w6_ok = false;
+                    /* punch 中段 4K（KEEP_SIZE）→ 读零；size 不变 */
+                    const uint64_t hole_off = 88 + mid;
+                    const int prc = fs.punch_hole(f, hole_off, 4096);
+                    if (prc != 0) {
+                        rfs::platform_log("ravenfs sink: W6 punch failed rc=%d", prc);
+                        w6_ok = false;
+                    } else if (fs.pread(f, sample, 4096, hole_off) != 4096) {
+                        w6_ok = false;
+                    } else {
+                        /* 单缓冲复用：init 栈深度已有多处 4K 依赖，不再叠加 4K */
+                        bool all_zero = true;
+                        for (uint64_t i = 0; i < 4096; ++i)
+                            if (sample[i] != 0) { all_zero = false; break; }
+                        if (!all_zero) w6_ok = false;
+                    }
+                    if (w6_ok &&
+                        fs.lseek(f, 0, ravenfs_entity_t::seek_end) !=
+                            (int64_t)(88 + payload_bytes))
+                        w6_ok = false;
+
+                    /* truncate 缩到 1MiB（payload 不足 2MiB 时取半程）：尾部块归还；
+                     * 再读保留段末尾 4K 判据。 */
+                    uint64_t keep = 1ull << 20;
+                    if (keep >= 88 + payload_bytes)
+                        keep = ((88 + payload_bytes) / 2) & ~(uint64_t)4095;
+                    const int trc = fs.truncate(f, keep);
+                    if (trc != 0) {
+                        rfs::platform_log("ravenfs sink: W6 truncate failed rc=%d", trc);
+                        w6_ok = false;
+                    } else if (fs.lseek(f, 0, ravenfs_entity_t::seek_end) !=
+                               (int64_t)keep) {
+                        w6_ok = false;
+                    } else if (fs.pread(f, sample, 4096, keep - 4096) != 4096) {
+                        w6_ok = false;
+                    } else if (!bytes_equal(sample,
+                                            static_cast<const uint8_t*>(payload) +
+                                                (keep - 4096 - 88),
+                                            4096)) {
+                        /* keep-4096-88 落在 payload 内（keep >> 88） */
+                        w6_ok = false;
+                    }
+                    const int crc = fs.close(f);
+                    const int src = fs.sync();
+                    if (crc != 0 || src != 0) w6_ok = false;
+                }
+            }
+        }
+    }
+
+    if (w6_ok) {
+        rfs::platform_log("ravenfs sink: W6 extent probe ok "
+                          "(fragmented volume, readback/punch/truncate match)");
+    } else {
+        rfs::platform_log("ravenfs sink: W6 extent probe FAILED");
+    }
+
+    /* W5/W6：数据面已接线，但 M1 的 rc=0 + 宿主全量读回比对是 W7 —— 仍不谎报成功 */
     return -1;
 }

@@ -11,10 +11,12 @@
  *             + sync + 拆 mount；
  *   · sync  = 位图（blk_alloc_.sync）→ fr（fr_alloc_.sync，内部按需写 SB）→
  *             dev->flush()；任一步失败即返回对应 -RC_ERR_*；
- *   · W5 数据面 = read/write/pread/pwrite/lseek 接线 rfs_file；
- *     truncate(file, 0) 对 direct 态把 [data_root, +ceil(size/4K)) 挂到句柄的
- *     待释放账本（close 写回 inode 后再 free_run），非 0 尺寸仍 NOT_SUPPORTED；
- *   · punch_hole 与 extent 形态仍返回 NOT_SUPPORTED（W6）。
+ *   · W5/W6 数据面 = read/write/pread/pwrite/lseek/truncate/punch_hole 全部接线
+ *     rfs_file（inline / direct / extent 三形态）；truncate 扩缩、回迁 inline /
+ *     坍缩 direct、punch 三分支都在数据面完成；
+ *   · 被替换/回收的物理区间（direct 旧 run / extent 数据块 / 树节点块）走
+ *     mount.pending_（按 d_ino 分桶），close/析构把 inode 写回成功后才 flush
+ *     （draft §5.1：先 inode 后 free；提交失败只泄漏，绝不留悬垂引用）。
  *
  * 单线程世界：无锁、无并发持有；dev 是借入，不负责关闭。
  * 句柄表 key = d_ino（Ktemplats::RBTree），表内每个 file_t 自带 256B inode 映像，
@@ -78,14 +80,15 @@ ravenfs_entity_t::~ravenfs_entity_t()
 
     /* 未 close 的句柄逐个兜底提交（等同 close，W4）。单线程世界保证此刻没有
      * 并发使用者；错误无法上报——要确认落盘请显式 close + sync()。
-     * W5：先写 inode（新引用落盘），再释放句柄挂账的旧 run（draft §5.1）。 */
+     * W5：先写 inode（新引用落盘），再释放句柄挂账的旧 run（draft §5.1）。
+     * W6：extent 树节点 / punch / truncate 的待释放区间在 mount.pending_，
+     *     同样等 inode 写成功之后才 flush（按 d_ino 分桶，不误放别人的块）。 */
     for (auto it = files_.begin(); it != files_.end(); ++it) {
         file_t& h = *it;
-        /* 只有 inode 成功写回才释放旧 run：写失败时让块保持 used（泄漏），
-         * 绝不让盘上旧 inode 指向已经 free 的区间（§5.1）。 */
         if (rfs::inode_write(*mnt_, h.d_ino, h.disk_data)) {
             for (uint32_t i = 0; i < h.delayed_count; ++i)
                 (void)mnt_->blk_alloc_.free_run(h.delayed[i].base, h.delayed[i].blocks);
+            mnt_->pending_.flush(*mnt_, h.d_ino);
         }
         h.delayed_count = 0;
     }
@@ -189,10 +192,12 @@ int ravenfs_entity_t::close(living_file_t file)
     }
 
     /* W5：新 inode 已落盘，现在才能释放被替换的旧 run（draft §5.1）。
-     * free 失败只泄漏（位图仍标 used），不回滚已提交的 inode。 */
+     * free 失败只泄漏（位图仍标 used），不回滚已提交的 inode。
+     * W6：extent 树节点 / punch / truncate 的待释放区间同刻 flush。 */
     for (uint32_t i = 0; i < h->delayed_count; ++i)
         (void)mnt_->blk_alloc_.free_run(h->delayed[i].base, h->delayed[i].blocks);
     h->delayed_count = 0;
+    mnt_->pending_.flush(*mnt_, h->d_ino);
 
     /* erase 按值取键：h 指向节点内数据，节点会在 erase 里被释放。 */
     const file_t key = *h;
@@ -232,7 +237,8 @@ int64_t ravenfs_entity_t::write(living_file_t file, const void* buf, uint64_t le
     if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
 
     rfs::run_ref sup{};
-    const int64_t n = rfs::file_pwrite(*mnt_, h->disk_data, h->cursor, buf, len, &sup);
+    const int64_t n = rfs::file_pwrite(*mnt_, h->disk_data, h->cursor, buf, len, &sup,
+                                       h->d_ino);
     if (n > 0) {
         if ((uint64_t)n > ~0ULL - h->cursor) h->cursor = ~0ULL;
         else                                 h->cursor += (uint64_t)n;
@@ -277,7 +283,8 @@ int64_t ravenfs_entity_t::pwrite(living_file_t file, const void* buf, uint64_t l
     if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
 
     rfs::run_ref sup{};
-    const int64_t n = rfs::file_pwrite(*mnt_, h->disk_data, offset, buf, len, &sup);
+    const int64_t n = rfs::file_pwrite(*mnt_, h->disk_data, offset, buf, len, &sup,
+                                       h->d_ino);
     if (n > 0 && sup.blocks != 0) {
         /* 旧 run 释放必须晚于 inode 提交（§5.1）；句柄是唯一提交点 */
         if (h->delayed_count < delayed_run_capacity) {
@@ -293,8 +300,17 @@ int64_t ravenfs_entity_t::pwrite(living_file_t file, const void* buf, uint64_t l
 
 int ravenfs_entity_t::punch_hole(living_file_t file, uint64_t offset, uint64_t len)
 {
-    (void)file; (void)offset; (void)len;
-    return -RC_ERR_NOT_SUPPORTED;  /* 数据面：W6（punch/truncate 通用） */
+    if (mnt_ == nullptr) return -RC_ERR_STATE;
+    if (file.fs != this || file.d_ino == living_file_t::invalid_ino) {
+        return (file.err < 0) ? file.err : -RC_ERR_STATE;
+    }
+
+    file_t* h = files_.find_by([ino = file.d_ino](const file_t& x) {
+        return (x.d_ino > ino) - (x.d_ino < ino);
+    });
+    if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
+
+    return rfs::file_punch_hole(*mnt_, h->disk_data, offset, len, h->d_ino);
 }
 
 int ravenfs_entity_t::truncate(living_file_t file, uint64_t new_size)
@@ -309,39 +325,10 @@ int ravenfs_entity_t::truncate(living_file_t file, uint64_t new_size)
     });
     if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
 
-    if (new_size != 0) {
-        /* 扩容/缩容通用形态（inline↔direct↔extent、尾部块释放）→ W6 */
-        return -RC_ERR_NOT_SUPPORTED;
-    }
-
-    /* ── truncate(0)：回收 direct run + inode 回到空 inline 形态 ──
-     * 顺序按 draft §5.1：inode 提交（close/析构）→ 再 free 旧 run。这里只把
-     * 旧 run 挂到句柄的待释放账本，真正的 free_run 在 close 写回成功后执行。 */
-    const rfs::file_shape shape = rfs::file_shape_of(h->disk_data);
-    if (shape == rfs::file_shape::extent) {
-        /* extent 的树 unmap / 数据块释放属 W6；此处不猜、不泄漏假装成功 */
-        return -RC_ERR_NOT_SUPPORTED;
-    }
-    if (shape == rfs::file_shape::direct) {
-        uint64_t base = 0, blocks = 0;
-        if (!rfs::file_direct_run(h->disk_data, &base, &blocks)) return -RC_ERR_STATE;
-        if (h->delayed_count < delayed_run_capacity) {
-            h->delayed[h->delayed_count].base   = base;
-            h->delayed[h->delayed_count].blocks = blocks;
-            ++h->delayed_count;
-        } else {
-            (void)mnt_->blk_alloc_.free_run(base, blocks);
-        }
-    }
-
-    h->disk_data.size      = 0;
-    h->disk_data.data_root = PTR_INVALID;
-    RFS_INO1_SET_DIRECT(h->disk_data, 0);
-    __builtin_memset(h->disk_data.inline_data, 0, sizeof(h->disk_data.inline_data));
-
-    /* cursor 按 POSIX truncate 语义不动（truncate 不改文件位置）；后续读越过
-     * EOF 自然是短读，写则按 W5 的 pwrite 语义补洞/扩尾。 */
-    return 0;
+    /* 全语义（W6）：扩/缩、三形态互转、尾部块释放、EOF 残块清零都在 rfs_file。
+     * 释放出去的物理区间进 mount.pending_（按 d_ino 分桶），close/析构写回
+     * inode 成功之后才真正 free（draft §5.1）。cursor 按 POSIX 不动。 */
+    return rfs::file_truncate(*mnt_, h->disk_data, new_size, h->d_ino);
 }
 
 int64_t ravenfs_entity_t::lseek(living_file_t file, int64_t offset, int whence)

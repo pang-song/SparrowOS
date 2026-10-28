@@ -98,17 +98,31 @@ int blk_allocator::sync()
 }
 
 /**
- * 在 [from, to) 内找首个长度 ≥ need 的连续空闲 run（不落窗、不标位）。
+ * 在 [from, to) 内找首个长度 ≥ need 且起点按 align（块）对齐的连续空闲 run
+ * （不落窗、不标位）。align == 1 即旧的“任意位置”语义。
  * 扫描按窗分段推进：游标越过窗边界即切窗换入（此阶段窗口不 dirty）。
  * 整字（64bit）快扫 + 混杂字逐位，兼顾 32GiB 卷的回扫开销。
  */
-int blk_allocator::find_free_run(uint64_t need, uint64_t from, uint64_t to, uint64_t* out)
+int blk_allocator::find_free_run(uint64_t need, uint64_t align, uint64_t from,
+                                 uint64_t to, uint64_t* out)
 {
     if (from >= to) return RC_ERR_NO_BLOCK;
+    if (align == 0) align = 1;
 
     uint64_t run_start = from;
     uint64_t run_len   = 0;
     uint64_t i = from;
+
+    /* run 内是否已能容纳一个对齐的 need 长区间 */
+    auto fits = [&]() -> bool {
+        if (run_len < need) return false;
+        const uint64_t a = (align <= 1)
+                               ? run_start
+                               : ((run_start + align - 1) / align) * align;
+        if (a > run_start + run_len - need) return false;
+        *out = a;
+        return true;
+    };
 
     while (i < to) {
         const uint64_t win  = i / bitmap_window_bits;
@@ -132,8 +146,7 @@ int blk_allocator::find_free_run(uint64_t need, uint64_t from, uint64_t to, uint
                         if ((win_[(p - woff) >> 3] >> ((p - woff) & 7)) & 1u) {
                             run_len = 0;
                             run_start = p + 1;
-                        } else if (++run_len >= need) {
-                            *out = run_start;
+                        } else if (++run_len >= need && fits()) {
                             return RC_OK;
                         }
                     }
@@ -149,7 +162,7 @@ int blk_allocator::find_free_run(uint64_t need, uint64_t from, uint64_t to, uint
 
             if (chunk_free) {
                 run_len += nbits;
-                if (run_len >= need) { *out = run_start; return RC_OK; }
+                if (run_len >= need && fits()) return RC_OK;
             } else {
                 run_len = 0;
                 run_start = i + nbits;
@@ -237,8 +250,15 @@ bool blk_allocator::first_used(uint64_t base, uint64_t count, uint64_t* off)
 
 int blk_allocator::alloc_contiguous(uint64_t count, uint64_t* base)
 {
+    return alloc_aligned(count, 1, base);
+}
+
+int blk_allocator::alloc_aligned(uint64_t count, uint64_t align, uint64_t* base)
+{
     if (m_ == nullptr || base == nullptr) return RC_ERR_STATE;
     if (count == 0) return RC_ERR_STATE;
+    if (align == 0) align = 1;
+    if (align > count) return RC_ERR_STATE;           /* 对齐需求大于自身长度：无解 */
     if (count > data_end_ - data_start_) return RC_ERR_NO_BLOCK;   /* 需求超数据区 */
 
     /* hint 夹紧到数据区（正常恒真；防御性收敛，绝不指回结构区） */
@@ -249,7 +269,7 @@ int blk_allocator::alloc_contiguous(uint64_t count, uint64_t* base)
     const uint64_t pass_to[2]   = { data_end_, hint_ };
     for (int p = 0; p < 2; ++p) {
         uint64_t found = 0;
-        const int rc = find_free_run(count, pass_from[p], pass_to[p], &found);
+        const int rc = find_free_run(count, align, pass_from[p], pass_to[p], &found);
         if (rc == RC_ERR_IO) return rc;
         if (rc != RC_OK) continue;
 
@@ -257,6 +277,39 @@ int blk_allocator::alloc_contiguous(uint64_t count, uint64_t* base)
         if (mrc != RC_OK) return mrc;
         *base = found;
         if (found + count > hint_) hint_ = found + count;  /* 单调推进 */
+        return RC_OK;
+    }
+    return RC_ERR_NO_BLOCK;
+}
+
+int blk_allocator::alloc_soft(uint64_t want, uint64_t* base, uint64_t* got)
+{
+    if (m_ == nullptr || base == nullptr || got == nullptr) return RC_ERR_STATE;
+    if (want == 0) return RC_ERR_STATE;
+    *got = 0;
+
+    if (hint_ < data_start_ || hint_ > data_end_) hint_ = data_start_;
+
+    const uint64_t pass_from[2] = { hint_, data_start_ };
+    const uint64_t pass_to[2]   = { data_end_, hint_ };
+    for (int p = 0; p < 2; ++p) {
+        uint64_t found = 0;
+        const int rc = find_free_run(1, 1, pass_from[p], pass_to[p], &found);
+        if (rc == RC_ERR_IO) return rc;
+        if (rc != RC_OK) continue;
+
+        /* 从首个空闲块起量本 run 的长度（遇首个占用位即止），最多 want 块 */
+        const uint64_t avail = data_end_ - found;
+        const uint64_t w = (want < avail) ? want : avail;
+        uint64_t off = 0;
+        if (!first_used(found, w, &off)) return RC_ERR_IO;
+        const uint64_t n = (off == 0) ? 1 : off;      /* found 恒空闲 → off ≥ 1；防御 */
+
+        const int mrc = mark_range(found, n, true);
+        if (mrc != RC_OK) return mrc;
+        *base = found;
+        *got  = n;
+        if (found + n > hint_) hint_ = found + n;
         return RC_OK;
     }
     return RC_ERR_NO_BLOCK;

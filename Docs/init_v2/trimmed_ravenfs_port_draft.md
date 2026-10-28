@@ -149,6 +149,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | W3 | **完成（FS 层 + TCG 系统测试）** | `rfs_dentry`：XXH64(seed=0，公开向量对拍) / 根叶 lookup（hash+逐字节名比较）/ insert 不分裂 / 建 inode guard+回滚。宿主 W3 七项 PASS + W2 回归 PASS（ASan/UBSan 零报告）；`make init.elf` 零错误；**系统测试走真实 `init_leave_with_log`→sink**：串口 `ravenfs sink: W3 dentry probe ok (lookup NOT_FOUND)` + `sink rc=-1` + `##KSH_READY##` |
 | W4 | **完成（FS 层 + TCG 系统测试）** | `entity`：open(create)/close/析构兜底/sync/truncate(0)；句柄表 `RBTree<file_t,file_ino_cmp>`（BUSY/错误码按 driver.hpp 契约）；read/write 等仍留 W5/W6 桩。宿主 w4 9 项 + w3/W2 回归全 PASS（ASan/UBSan 零报告）；`sbinfo` 独立核验 12 项 OK（`fr[0]={2,1022}`、crc/几何一致）；**系统测试走真实 `init_leave_with_log`→sink**：`W4 entity probe ok (create+close+remount hit)` + `sink rc=-1` + `##KSH_READY##` |
 | W5 | **完成（FS 层 + TCG 系统测试，含竞态归因）** | `rfs_file`：inline(160B)↔direct 全语义 pwrite/pread；direct `data_root`=块号原值；原地覆盖/尾锚定扩尾（occupy_tail）/部分认领回退/RMW/洞零垫底/失败回滚；entity 接线 read/write/pread/pwrite/lseek + truncate(0) 释放 run（延迟到 inode 提交后）。宿主 w5 12 项 PASS（含写字节 O(n) 证据：覆盖恒定、append ratio 1.00）+ W2–W4 回归 + ASan/UBSan 零报告；sbinfo 12 项 OK；系统测试三轮标记全绿（W3/W4/W5 + rc=-1 + KSH_READY） |
+| W6 | **完成（FS 层 + TCG 系统测试）** | extent B+tree（8K 节点/337 阶/欠载 168）：map 四形态 + 跨叶融合、unmap full/head/tail/mid、欠载平衡/根收缩完整移植；`punch_hole`、通用 `truncate`（缩容/稀疏扩容/回迁 inline/坍缩 direct）、direct→extent 零拷贝迁移。宿主 w6 14 项 + w2–w5 回归全 PASS（ASan/UBSan 零报告；depth2 树证据）；系统测试串口 W6 三标记 + rc=-1 + `##KSH_READY##` |
 
 ### TCG 记录（2026-10-28）
 
@@ -290,6 +291,38 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   无 FS 代码却复现 ⇒ **W5 未引入调度器 bug**，只是改变 init 时长、提高既有竞态暴露率。
   **M1 验收口径**建议：多轮取 KSHELL 且 W3–W7 标记全绿；内核 AP/sched 竞态另行立项
  （超出 trimmed FS 范围）。
+
+### W6 审核记录（2026-10-28）
+
+- **树编码对位**：节点 8K = 2 FS_block、8K 对齐；337 阶（338 槽含瞬时槽）、非根
+  欠载阈值 168；叶键 = fblkbase、内节点 key = 子树最大开边界、**严格上界**路由；
+  `extent_t.block_base` 用 ptr_in_idx 编码（左移 12），与 direct 的 `data_root`
+  原值编码严格区分；文件树根 ptr = owner inode（`d_ino` 传入）。
+- **map/unmap**：map 纯插/左融合/右融合/双融合 + 重叠防御；**跨叶融合为超出 god
+  的增强**（god 明确放弃、交激进重建）——本实现在叶边界也维持"无逻辑紧贴+物理
+  连续相邻条目"不变量（用例 5b 用桥块同时触发前后叶融合）。unmap 四分支（full/
+  head/tail/mid）全做，数据块释放归 `mount.pending_`。欠载平衡/抹匀/根收缩完整
+  移植，未降档；旧根/旧节点块延迟到 inode 提交后释放（god 是立即 free，本实现
+  更严格）。
+- **direct→extent 迁移按"零拷贝映射"实现**（旧 run 直接入树、既不拷贝也不释放；
+  释放会变成树指向已 free 块）。任务书字面的"拷入后释放"与 god 实际语义不符，
+  以实现与 god 为准，记录于此。
+- **失败原子性**：新增 `undo_map`（叶已落盘但收尾 IO 失败时幂等撤销；撤销也失败
+  则保留块只泄漏，绝不悬垂）；分配/IO 注入用例验证树与账本零改动。
+- **共享设施 bug**：`Ktemplats::RBTree::find_by` 遍历方向反了（cmp 是"节点 vs
+  目标键"，`c<0` 应走右子树）。单句柄用例从未暴露，W6 开双句柄才炸出；已单列
+  commit 修复（全仓仅 entity.cpp 使用该 API）。
+- **测试脆弱性（非实现回归）**：W2 64MiB 用例 a 断言 `base == data_start`，而 mkfs
+  的 Backup SB 由随机 UUID 散布、可能落在数据区前段并恒标 used → 首个空闲 run 合法
+  地 > data_start（复现率 ~1/10）。已把断言硬化为"落在数据区内"，8/8 稳定。
+- **实测覆盖与已知缺口**：depth 2（叶+根内节点）实测（401 条/2 叶/1 内/300+ 段
+  碎片）；**depth 3 未实测**（337² ≈ 11.3 万条 extent ≈ 444MiB+，超出 64MiB
+  宿主镜像；代码路径已实现并在叶裂+建新根时走到）；跨叶"右融合"分支在严格上界
+  路由下实际不可达（防御保留）；极端规模（百万级 extent 缩到 0）的 pending 账本
+  需要 ~24B×N 堆，M2 顺序 dump 场景（连续 run/少量 extent）不受影响，记为已知上限。
+- **系统测试**：TCG 首轮即 KSHELL（W6 碎片化标记 + extent shape + readback/punch/
+  truncate 标记全绿 + rc=-1）。内核侧 S-71 竞态见
+  `Docs/Debug/BUG_ap_bringup_iret_race.md`（master 树）。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

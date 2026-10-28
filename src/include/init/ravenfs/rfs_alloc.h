@@ -60,6 +60,25 @@ public:
     int alloc_contiguous(uint64_t count, uint64_t* base);
 
     /**
+     * 带对齐的连续分配（W6：B+tree 节点恒 8K = 2 块、起点必须 2 块对齐，
+     * 盘结构纪律「物理片 8K 对齐」）。align 单位 = FS_block，必须 ≤ count。
+     * 语义与 alloc_contiguous 相同（两遍扫描 / 先标 used / hint 单调）。
+     */
+    int alloc_aligned(uint64_t count, uint64_t align, uint64_t* base);
+
+    /**
+     * 软分配（W6 extent 回退的主力，对齐 god `block_alloc_soft`）：从 hint
+     * 起找**首个空闲块**，把它所在连续空闲 run **最多 want 块**整段占下。
+     *
+     * @param got 成功时 = 实占块数 ∈ [1, want]（run 比 want 短就只占 run）。
+     * @return RC_OK / RC_ERR_NO_BLOCK（两遍无空闲位）/ RC_ERR_STATE /
+     *         RC_ERR_IO。与 alloc_contiguous 的差别：不要求一次满足 want，
+     *         所以碎片卷上也能每次至少拿到 1 块（调用方循环榨取）。
+     *         失败面零副作用（一块都没占）。
+     */
+    int alloc_soft(uint64_t want, uint64_t* base, uint64_t* got);
+
+    /**
      * 原地扩尾（W5 追加走这条，不重拷旧数据）：从 after_base（已持有 run 的
      * 物理尾块）的紧邻块起做**前缀认领**，最多 count 块——逐块验证空闲，
      * 遇首个占用位即止（对齐真 block_occupy_soft 的 AL_BLK_OCCUPY_* 语义）。
@@ -90,7 +109,8 @@ public:
 
 private:
     bool load_window(uint64_t win);                     ///< 切窗（旧窗 dirty 必先回写）
-    int  find_free_run(uint64_t need, uint64_t from, uint64_t to, uint64_t* out);
+    int  find_free_run(uint64_t need, uint64_t align, uint64_t from, uint64_t to,
+                       uint64_t* out);
     int  mark_range(uint64_t base, uint64_t count, bool used);   ///< 跨窗按窗边界分段
     bool first_used(uint64_t base, uint64_t count, uint64_t* off); ///< 首个占用位（认领半程）
 
