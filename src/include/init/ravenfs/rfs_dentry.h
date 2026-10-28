@@ -67,7 +67,7 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino);
  * 在根目录「创建并插入」一个普通文件条目（trimmed 只建 REGULAR）。
  *
  * 流程：查重 → 叶满检查 → fr 分配 inode 槽 → 构造并写 inode
- *       （type=REGULAR、link_count=1、mode=0644、size=0、data_root=PTR_INVALID、
+ *       （type=REGULAR、link_count=1、mode=0744、size=0、data_root=PTR_INVALID、
  *        inline_data 全零）→ 按 (hash, name) 复合序插入叶 → 叶块整片写回。
  *
  * 失败原子性：任何一步失败都逆序回滚（free_inode 归还槽位；叶只有在最后一步

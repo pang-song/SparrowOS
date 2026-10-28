@@ -147,6 +147,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | W1 | **完成（FS 层 + TCG）** | `init.elf` 构建过；宿主 selftest 64MiB/32GiB 均 `res=0 geom=PASS`；ASan/UBSan 零泄漏；**TCG 到 `##KSH_READY##`**，串口 `ravenfs: mounted ...` + `sink rc=-1` |
 | W2 | **完成（FS 层 + TCG）** | 单 4K 窗 + hint 分配器 + fr **主从双红黑树（忠实翻译上帝类，Ktemplats::RBTree）**；mount 拆位图常驻改流式自检；`occupy_tail` 前缀部分认领。宿主自测 64MiB 25 项 / 32GiB 13 项全 PASS（ASan/UBSan 零报告，含跨窗、脏窗淘汰回写、重挂载冷启动不重复发放、部分认领位图落盘核对、fr best-fit/幂等释放/邻接不合并）；`make init.elf` 零错误；TCG 到 `##KSH_READY##` |
 | W3 | **完成（FS 层 + TCG 系统测试）** | `rfs_dentry`：XXH64(seed=0，公开向量对拍) / 根叶 lookup（hash+逐字节名比较）/ insert 不分裂 / 建 inode guard+回滚。宿主 W3 七项 PASS + W2 回归 PASS（ASan/UBSan 零报告）；`make init.elf` 零错误；**系统测试走真实 `init_leave_with_log`→sink**：串口 `ravenfs sink: W3 dentry probe ok (lookup NOT_FOUND)` + `sink rc=-1` + `##KSH_READY##` |
+| W4 | **完成（FS 层 + TCG 系统测试）** | `entity`：open(create)/close/析构兜底/sync/truncate(0)；句柄表 `RBTree<file_t,file_ino_cmp>`（BUSY/错误码按 driver.hpp 契约）；read/write 等仍留 W5/W6 桩。宿主 w4 9 项 + w3/W2 回归全 PASS（ASan/UBSan 零报告）；`sbinfo` 独立核验 12 项 OK（`fr[0]={2,1022}`、crc/几何一致）；**系统测试走真实 `init_leave_with_log`→sink**：`W4 entity probe ok (create+close+remount hit)` + `sink rc=-1` + `##KSH_READY##` |
 
 ### TCG 记录（2026-10-28）
 
@@ -241,6 +242,25 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   失败或叶写失败 → `free_inode` 归还槽位，不残留 dentry；提交顺序 fr→inode→叶。
 - **边界**：根为内节点/卷上有外置长名条目 → `NOT_SUPPORTED`（不猜、不误判）；
   根目录 owner inode 的 size/link_count 维护留给 W4/W7。
+
+### W4 审核记录（2026-10-28）
+
+- **契约对齐**：创建属性按 `trimmed_ravenfs_driver.hpp` 固定 `uid=gid=0 / mode=0744 /
+  link_count=1`；W3 落成 0644 属笔误，本次对齐（以契约为准，不改契约）。
+- **open 语义**：未命中→`dentry_create`（W3）；先查句柄表（key=`d_ino`）再读 inode，
+  重复 open 零副作用返回 `-RC_ERR_BUSY`；DIR→`-RC_ERR_IS_DIR`，非 REGULAR→NOT_SUPPORTED；
+  `"."/".."` 在 entity 层拦截（契约要求，W3 解析层未下沉）。
+- **close/析构顺序**：先 `inode_write` 成功才摘表（写失败保句柄供重试/兜底再写）；
+  析构对未 close 句柄按 `d_ino` 升序写回 → sync → 拆 mount。
+- **sync 顺序**：`blk_alloc_.sync → fr_alloc_.sync`（fr 内在条目数变化时追写 SB+crc）
+  `→ io_.flush`；任一步失败立即返回，不把账本半新半旧放大。
+- **已知边界**：句柄键只有 `d_ino`（契约固定）——close 后重开同一 inode，旧句柄值
+  会命中新句柄；"重复 close → STATE" 只能在重开之前断言（用例已按此排序，注释写明）。
+- **推迟项**：根目录 owner inode 的 size/link_count 维护、SB 生命周期时间戳
+  （latest_mount/syn/umount）→ W7 统一定口径；read/write/lseek 桩 → W5。
+- **系统测试三态**：W4 起 sink 真的落盘，重复 TCG 时 `/init.log` 已存在属预期；
+  W3 探针改为三态（NOT_FOUND / 已存在 / FAILED）。验收流程固定为**每次重建分支
+  测试卷**（`mk-ravenfs-ns.sh --force` + 固定 UUID），保证 W3 断言严格。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

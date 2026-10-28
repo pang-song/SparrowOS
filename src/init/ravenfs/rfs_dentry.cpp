@@ -342,7 +342,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     raven_Inode_t inode{};
     RFS_INO1_SET_TYPE(inode, INODE_TYPE_REGULAR);
     inode.link_count = 1;
-    RFS_MODE_XATTR_SET(inode.mode_xattr, 0644, RFS_XATTR_NONE);
+    RFS_MODE_XATTR_SET(inode.mode_xattr, 0744, RFS_XATTR_NONE);
     inode.size      = 0;
     inode.data_root = PTR_INVALID;                       /* inline 空文件 */
     if (!inode_write(m, ino, inode)) {
