@@ -142,7 +142,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | 阶段 | 状态 | 证据 |
 |---|---|---|
 | W1 | **完成（FS 层 + TCG）** | `init.elf` 构建过；宿主 selftest 64MiB/32GiB 均 `res=0 geom=PASS`；ASan/UBSan 零泄漏；**TCG 到 `##KSH_READY##`**，串口 `ravenfs: mounted ...` + `sink rc=-1` |
-| W2 | **开工（窗口法）** | 设计方二次拍板（2026-10-28）：**单 4K 位图窗口 + hint** 覆盖初版"全量内存位图"（落地纪律见 §5.7）；"不是红黑树区间树、单分片"的结论不变 |
+| W2 | **完成（FS 层 + TCG）** | 单 4K 窗 + hint 分配器 + fr 装载/分配/写回；mount 拆位图常驻改流式自检。宿主自测 64MiB 23 项 / 32GiB 13 项全 PASS（ASan/UBSan 零报告，含跨窗、脏窗淘汰回写、重挂载冷启动不重复发放）；`make init.elf` 零错误；TCG 到 `##KSH_READY##`（2/3 轮，1 轮 AP bringup 侧偶发 `#WF#` 冻结 = 已知 TCG 竞态假阳性，重跑通过） |
 
 ### TCG 记录（2026-10-28）
 
@@ -171,6 +171,22 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 
 
 ---
+
+### W2 审核记录（2026-10-28）
+
+- **主会话审核修复**：`range_all_free` 整字快扫用 `bitmap_window_bits` 当段界，
+  区间尾非 64 对齐时会连带检查**段外**占用位 → `occupy_tail` 假 `NO_BLOCK`
+ （方向安全但会让 W5 无谓退化拷贝）。改为按 `seg_bits` 收界；自测加 b2 回归
+ （修复前必挂）。
+- **裁量点确认**：`occupy_tail(after_base)` 占 `[after_base+1, +count)` 且先验后标
+ （被占零部分占用）；`shutdown` 兜底 best-effort 落盘 dirty 窗/快照（丢弃 = 泄漏
+  + 潜在双发，与 §5.1 相悖）；fr 换区扩容返回 `NOT_SUPPORTED`（trimmed 内 fr
+  只缩不增）；`crc32_compute` 提升为 `rfs::` 共享（SB 与 fr 同算法）。
+- **已知限制**：fr `sync` 的"快照区→SB 计数"两次写之间存在掉电窗口（仅
+  `entry_count` 变化时），崩溃后重挂载报 `RC_ERR_STATE`——可用性损失、无双引用，
+  trimmed 使用面极罕见；4K 栈缓冲（boot 流式自检 / fr load/sync）依赖 init 栈
+  深度，TCG 已过。
+- **已知欠账**：自测文件 `src/tests/` 仍被 gitignore（见 §7），W2 用例只存在工作区。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

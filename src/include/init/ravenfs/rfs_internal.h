@@ -1,6 +1,6 @@
 #pragma once
 /**
- * rfs_internal.h — 裁剪版 RavenFS 的内部契约（W1：io / mount / inode）
+ * rfs_internal.h — 裁剪版 RavenFS 的内部契约（W1：io / geom / mount；W2：挂 allocator）
  *
  * 定位：
  *   · 只给 src/init/ravenfs/ 下的 .cpp 与宿主自测用，不进公共头；
@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include "init/core_hardwares/block_device.h"
 #include "init/ravenfs/rfs_platform.h"
+#include "init/ravenfs/rfs_alloc.h"
 #include "ravenfs/disk_struct_v2.0.h"
 #include "ravenfs/rc.hpp"
 
@@ -95,18 +96,17 @@ private:
 
 /**
  * 一个已挂载卷的内部状态（entity 通过 pimpl 持有）。
- * W1 只做只读挂载：SB 三连验 + 几何 + block 位图 + root inode。
+ * W1：SB 三连验 + 几何 + root inode；W2：block 位图窗口分配器 + inode 数据面 fr。
  */
 struct mount {
     io    io_;
     geom  g{};
     RavenSuperblock sb{};
-    /* block 位图走平台 DMA 分配（物理连续页），**不走 init 的 2MB 堆**：
-     * 32GiB 卷的位图是 256 块 = 1MiB，而挂载时 init 堆还要供 nvme::init_env
-     * 的控制器/PRP 缓冲，且 init.elf 的 operator new OOM 是 __builtin_trap()。 */
-    dma_mem  bitmap_mem{};           ///< 位图载体（平台分配，物理连续）
-    uint8_t* bitmap = nullptr;       ///< bitmap_mem.va 的字节视图
-    uint64_t bitmap_bytes = 0;
+    /* 分配器内存态（W2）：block 位图 = 单个 4K 窗口（平台 DMA 分配，物理连续，
+     * 不走 init 的 2MB 堆——32GiB 全量位图 1MiB 常驻曾是 W1 审核必修 1 的前兆）；
+     * mount 不再常驻全量位图，自检已降级为流式单页扫描（验完即弃）。 */
+    blk_allocator blk_alloc_;
+    fr_allocator  fr_alloc_;
     bool     mounted = false;
 
     /**
@@ -116,14 +116,20 @@ struct mount {
      */
     bool boot(blk::device* dev, int* res);
 
-    /// 卸载：释放位图 + scratch。幂等。
+    /// 卸载：释放分配器内存态（含窗口页）+ scratch。幂等。
     void shutdown();
 
-    /// 析构即卸载（RAII）：避免持有者只 delete 不 shutdown 时漏掉位图/scratch。
+    /// 析构即卸载（RAII）：避免持有者只 delete 不 shutdown 时漏掉窗口/scratch。
     ~mount() { shutdown(); }
 
     uint64_t inode_count() const { return g.inode_pieces * inodes_per_piece; }
 };
+
+/**
+ * CRC32（反射多项式 0xEDB88320，与盘侧 mkfs/sbinfo 同算法）。
+ * SB 与 fr 快照共用；rfs_mount.cpp 提供定义。
+ */
+uint32_t crc32_compute(const void* data, uint64_t len);
 
 /**
  * inode 访问（W1：只支持 inode 数据面 direct 态）。

@@ -1,5 +1,5 @@
 /**
- * rfs_mount.cpp — 裁剪版 RavenFS 的挂载（W1：只读挂载）+ inode 面访问
+ * rfs_mount.cpp — 裁剪版 RavenFS 的挂载（W1 流程 + W2 分配器接线）+ inode 面访问
  *
  * 挂载流程（顺序是契约，失败即回滚）：
  *   ① 分配 DMA scratch（io_.init）
@@ -7,8 +7,10 @@
  *   ③ magic / version / crc32 三连验（crc 覆盖整 4096B，计算时把 crc32 字段清零）
  *   ④ world_base_lba 换算校验：world_base_lba × lbs 必须恰为 4096（FS_block 恒 4K）
  *   ⑤ 几何推导：位图在块世界尾部，inode 数据面 direct 段在头部
- *   ⑥ 位图装载 + 「已占用区」自描述校验（结构区/尾垫位必须全 1）
+ *   ⑥ 位图流式自检（W2：单页扫「已占用区」结构不变性——结构区/尾垫位恒 1，
+ *      验完即弃、不驻内存；位图内存态归窗口分配器 blk_alloc_）
  *   ⑦ root inode（契约硬编码索引 0）必须是 DIR 且带有效 dentry 根
+ *   ⑧ inode 数据面 fr 装载（magic / crc32 / 条目数交叉校验）+ block 分配器初始化
  *
  * inode 访问（W1 只支持 direct 态数据面）：
  *   inode 逻辑索引 → 8K 片 + 片内 256B 偏移；读写都不缓存，写是整片 RMW。
@@ -22,7 +24,9 @@ namespace rfs {
 namespace {
 
 /* ── CRC32 / Castagnoli 反射多项式 0xEDB88320（与盘侧 mkfs 同算法）──
- * 表用零初始化的静态数组 + 惰性建表：不产生全局 C++ 构造函数。 */
+ * 表用零初始化的静态数组 + 惰性建表：不产生全局 C++ 构造函数。
+ * compute 本体出匿名 namespace（W2：fr 快照的 crc 由 rfs_alloc.cpp 共用，
+ * 声明在 rfs_internal.h）。 */
 uint32_t crc32_table[256];
 bool     crc32_ready = false;
 
@@ -38,6 +42,8 @@ void crc32_init_table()
     crc32_ready = true;
 }
 
+} // namespace
+
 uint32_t crc32_compute(const void* data, uint64_t len)
 {
     if (!crc32_ready) crc32_init_table();
@@ -49,6 +55,8 @@ uint32_t crc32_compute(const void* data, uint64_t len)
     }
     return crc ^ 0xFFFFFFFFu;
 }
+
+namespace {
 
 /* ── inode 平面定位：逻辑索引 → (8K 片首块, 片内字节偏移) ──
  * lblk = idx >> 4（inode → 逻辑 4K 块）; 片 = 2 块 ⇒ 片首块 = base + (lblk & ~1)；
@@ -82,10 +90,10 @@ bool mount::boot(blk::device* dev, int* res)
 
     if (dev == nullptr) return false;
 
-    /* 允许在同一对象上重挂：先释放上一轮的 bitmap / scratch，避免覆盖泄漏 */
+    /* 允许在同一对象上重挂：先释放上一轮的分配器 / scratch，避免覆盖泄漏 */
     shutdown();
 
-    /* 统一失败出口：先回滚（释放 scratch / bitmap），再落错误码 */
+    /* 统一失败出口：先回滚（释放 scratch / 分配器），再落错误码 */
     auto fail = [this, res](int code) -> bool {
         shutdown();
         *res = code;
@@ -139,38 +147,42 @@ bool mount::boot(blk::device* dev, int* res)
         return fail(RC_ERR_STATE);
     }
 
-    /* ── 位图装载 ──
-     * 走平台 DMA 分配而不是 new：32GiB 卷位图 1MiB，init 堆只有 2MB 且此刻
-     * 已被 nvme::init_env 占用一部分；new 的 OOM 是 __builtin_trap() 而非返回空。
-     * 平台钩子已把整段清零，这里不再 memset。 */
-    bitmap_bytes = g.bitmap_blocks * fs_block_bytes;
-    if (!platform_dma_alloc(bitmap_bytes, 4096, &bitmap_mem)) {
-        /* 平台钩子只给 bool，没有更细的“无资源”码 */
-        return fail(RC_ERR_STATE);
-    }
-    bitmap = static_cast<uint8_t*>(bitmap_mem.va);
-
-    if (!io_.read_blocks(g.bitmap_start, g.bitmap_blocks, bitmap)) {
-        return fail(RC_ERR_IO);
-    }
-
-    /* 自描述校验：结构区 [bitmap_start, total_blocks) 与尾垫 [total_blocks, bits) 全 1 */
-    for (uint64_t i = g.bitmap_start; i < g.total_blocks; ++i) {
-        if ((bitmap[i >> 3] & (uint8_t)(1u << (i & 7u))) == 0) {
-            platform_log("ravenfs: bitmap self check failed at bit=%lu (byte=%lu val=0x%02x)",
-                         (unsigned long)i, (unsigned long)(i >> 3),
-                         (unsigned)bitmap[i >> 3]);
-            return fail(RC_ERR_BITMAP_SELF);
-        }
-    }
+    /* ── 位图流式自检（W2：不常驻内存）──
+     * 单页缓冲逐块扫：只保留结构不变性检查——结构区 [bitmap_start, total_blocks)
+     * 与尾垫 [total_blocks, bitmap_blocks×32768) 位恒 1；验完即弃。
+     * 位图内存态归窗口分配器（blk_alloc_，单 4K 窗 + hint），按需换入换出。 */
     {
-        const uint64_t bits_total = g.bitmap_blocks * 32768;
-        for (uint64_t i = g.total_blocks; i < bits_total; ++i) {
-            if ((bitmap[i >> 3] & (uint8_t)(1u << (i & 7u))) == 0) {
-                platform_log("ravenfs: bitmap tail check failed at bit=%lu (byte=%lu val=0x%02x)",
-                             (unsigned long)i, (unsigned long)(i >> 3),
-                             (unsigned)bitmap[i >> 3]);
-                return fail(RC_ERR_BITMAP_SELF);
+        uint8_t page[fs_block_bytes];
+        const uint64_t bits_total = g.bitmap_blocks * bitmap_window_bits;
+        for (uint64_t b = 0; b < g.bitmap_blocks; ++b) {
+            if (!io_.read_block(g.bitmap_start + b, page)) return fail(RC_ERR_IO);
+
+            const uint64_t lo = b * bitmap_window_bits;
+            const uint64_t hi = lo + bitmap_window_bits;
+
+            /* 本页内属于结构区 [bitmap_start, total_blocks) 的位 */
+            const uint64_t s_from = (lo > g.bitmap_start) ? lo : g.bitmap_start;
+            const uint64_t s_to   = (hi < g.total_blocks) ? hi : g.total_blocks;
+            for (uint64_t i = s_from; i < s_to; ++i) {
+                const uint64_t li = i - lo;
+                if ((page[li >> 3] & (uint8_t)(1u << (li & 7))) == 0) {
+                    platform_log("ravenfs: bitmap self check failed at bit=%lu (byte=%lu val=0x%02x)",
+                                 (unsigned long)i, (unsigned long)(li >> 3),
+                                 (unsigned)page[li >> 3]);
+                    return fail(RC_ERR_BITMAP_SELF);
+                }
+            }
+            /* 本页内属于尾垫 [total_blocks, bits_total) 的位 */
+            const uint64_t t_from = (lo > g.total_blocks) ? lo : g.total_blocks;
+            const uint64_t t_to   = (hi < bits_total) ? hi : bits_total;
+            for (uint64_t i = t_from; i < t_to; ++i) {
+                const uint64_t li = i - lo;
+                if ((page[li >> 3] & (uint8_t)(1u << (li & 7))) == 0) {
+                    platform_log("ravenfs: bitmap tail check failed at bit=%lu (byte=%lu val=0x%02x)",
+                                 (unsigned long)i, (unsigned long)(li >> 3),
+                                 (unsigned)page[li >> 3]);
+                    return fail(RC_ERR_BITMAP_SELF);
+                }
             }
         }
     }
@@ -182,6 +194,15 @@ bool mount::boot(blk::device* dev, int* res)
     if (root.data_root == PTR_INVALID) return fail(RC_ERR_STATE);
 
     g.root_dentry_blk = root.data_root;
+
+    /* ── inode 数据面 fr 装载（W2）：快照区 magic / crc32 / 条目数交叉校验 ── */
+    {
+        const int frc = fr_alloc_.load(this);
+        if (frc != RC_OK) return fail(frc);
+    }
+
+    /* ── block 位图窗口分配器（W2）：hint = 数据区首块（结构区上界）── */
+    if (!blk_alloc_.init(this)) return fail(RC_ERR_STATE);
 
     mounted = true;
     *res = RC_OK;
@@ -209,13 +230,10 @@ bool mount::boot(blk::device* dev, int* res)
 
 void mount::shutdown()
 {
-    if (bitmap_mem.valid()) {
-        /* 用 bitmap_mem 原值释放：bytes 是平台页对齐后的实际大小 */
-        platform_dma_free(bitmap_mem);
-    }
-    bitmap_mem = dma_mem{};
-    bitmap = nullptr;
-    bitmap_bytes = 0;
+    /* 分配器先拆（fr 的兜底落盘可能还要写 SB；blk 的窗口页靠它释放），
+     * io 最后关 */
+    fr_alloc_.shutdown();
+    blk_alloc_.shutdown();
     io_.shutdown();
     mounted = false;
 }
