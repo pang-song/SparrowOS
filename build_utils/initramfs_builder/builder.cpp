@@ -36,6 +36,15 @@ Config parse_config(const std::string& config_path) {
             vars[k] = v.get<std::string>();
     }
 
+    // PROJECT_ROOT 缺省 = config 文件所在目录（即源码根）。
+    // 显式声明（variables.PROJECT_ROOT）仍然优先，老配置不受影响。
+    // 缺省化动机：worktree 开发。绝对路径写死在入库的 config 里，
+    // 每个 worktree 都得本地改（永 dirty），且忘了改就会打包/输出
+    // 到别的树的目录（跨树污染 kernel.elf/initramfs.img）。
+    if (vars.find("PROJECT_ROOT") == vars.end())
+        vars["PROJECT_ROOT"] =
+            fs::absolute(fs::path(config_path)).parent_path().string();
+
     // --- Files ---
     Config cfg;
     if (!root.contains("files") || !root["files"].is_array())

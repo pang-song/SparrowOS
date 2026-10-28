@@ -1,7 +1,5 @@
 {
-  "variables": {
-    "PROJECT_ROOT": "/home/PS/PS_git/OS_pj_uefi/kernel"
-  },
+  "variables": {},
   "files": [
     {
       "dest_path": "/kernel.elf",
