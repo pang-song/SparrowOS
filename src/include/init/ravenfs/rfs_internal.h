@@ -18,6 +18,7 @@
 #include "init/ravenfs/rfs_platform.h"
 #include "init/ravenfs/rfs_alloc.h"
 #include "init/ravenfs/rfs_iplane.h"
+#include "init/ravenfs/rfs_nameplane.h"
 #include "ravenfs/disk_struct_v2.0.h"
 #include "ravenfs/rc.hpp"
 
@@ -155,6 +156,7 @@ struct mount {
     blk_allocator blk_alloc_;
     fr_allocator  fr_alloc_;
     iplane        inode_plane_;  ///< W7.5：inode 数据面映射面（direct / tree 两态）
+    name_plane    name_plane_;   ///< W7.6：root 目录名字数据面映射（只读，长名尾部）
     pending_frees pending_;      ///< W6：inode 提交后再释放的物理区间
     bool     mounted = false;
 

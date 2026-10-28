@@ -50,12 +50,14 @@ inline constexpr uint16_t extent_glb_none    = 0xFFFF;
  *
  * 节点布局逐字节同构（Bptree_meta_t + extent_t[338] / extent_hint_t[338]），
  * 唯一区别是 256-bit 魔数（magics.h）：普通文件区段树 BPTREE_MAGIC*、全局
- * inode 数据面映射树 INODE_DATA_EXTENT_MAGIC*。魔数是全盘扫描区分节点归属的
- * 唯一真相，读节点必须按**期望种类**校验，不能两种都认。
+ * inode 数据面映射树 INODE_DATA_EXTENT_MAGIC*、目录名字数据面映射树
+ * NAMEDATA_EXTENT_MAGIC*（W7.6）。魔数是全盘扫描区分节点归属的唯一真相，
+ * 读节点必须按**期望种类**校验，不能几种都认。
  */
 enum class bptree_kind : uint8_t {
     file_extent = 0,   ///< 普通文件 extent 树（inode.data_root）
     inode_data  = 1,   ///< 全局 inode 数据面映射树（SB.inode_data_ctl）
+    name_data   = 2,   ///< 目录名字数据面映射树（dir_inode.name_data_ctl，W7.6）
 };
 
 /// 种类 → 魔数四元组（magics.h；定义在 rfs_extent.cpp）

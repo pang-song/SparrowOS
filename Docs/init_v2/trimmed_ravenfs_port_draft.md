@@ -67,6 +67,7 @@ src/tests/
 | **W6** | extent 回退：B+tree map/unmap（map 左融合、unmap 三分支）+ punch/truncate 通用 | subagent F | 宿主自测：碎片化卷 pwrite 成功；punch 后读零；truncate 缩容释放 |
 | **W7** | `leave_with_log_sink` 正式写文件 + TCG 端到端 + 宿主读回比对 | 我 + subagent G | M1 全指标 |
 | **W7.5** | **inode 数据面 direct+tree 兼容 + fr 用尽动态扩容**（设计方 2026-10-28 指定，参考上帝类） | 我 + subagent | (a) mount 接受 direct/tree 两态并建立 `lblk→phys` 映射；(b) fr 用尽 → `grow_locked` 语义增片（2k 块 8K 对齐、邻接合并/插入、pieces+=k、fr+=32k、失败回滚）；(c) sync 时映射不连续 → 重建 inode 数据面 B+tree 切 tree 态，fr 快照区按条目数**重分配**（capacity=cnt、换 SB、延迟释放旧区）；(d) 测试：填满 1023 → grow（邻接）→ 碎片强制 tree → 重挂载读写/继续分配；fr 条目增长触发区扩容；失败注入回滚 |
+| **W7.6** | **目录名字数据面（只读）+ owner 目录 size 维护**（vfio 真盘实测 rc=-14 逼出来的必修项） | 我 + subagent | (a) mount 解析 root 目录 `name_data_ctl` 两态（direct/tree），校验稠密/8K 对齐/Σlength==pieces×2/物理不重叠；(b) `ddentry` 名字比较与全树校验能回读 >40B 外置尾部（god `dentry_name_cmp` / `name_data_read` 对位）；(c) 读路径接受 ≤552B 目标名，写路径仍只造 ≤40B 内联名（>40B → NAME_LEN）；(d) 创建条目同步 owner 目录 `size++`（god `dentry_insert_delete.cpp:203-214` 对位，先计数后提交、失败复位） |
 | **W8** | 32GiB 顺序写压力（panic 形态）；掉电窗口检查；性能 | 我 + subagent H | M2 指标 |
 
 依赖：W1 → W2 → W3 → W4 → W5 → W7；W6 可与 W7 并行；W8 最后。
@@ -108,7 +109,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | 项 | 建议 | 理由/影响 |
 |---|---|---|
 | **block 分配器** | **已拍板（2026-10-28 二次拍板，覆盖初版"全量内存位图"）：单 4K 位图窗口 + hint，直接切窗返还** | 全量位图 1MiB 的 DMA 常驻在 panic 现场最不可预期（W1 审核必修 1 即前兆：2MB init 堆塞不下、OOM 是 `__builtin_trap`）；窗口 = 1 页，失败率最低；顺序写每 128MiB 才换一次窗，init/panic 性能不敏感；盘上位图格式不变 |
-| 长名 >40B / 名字数据面 | **推迟**；>40B 返回 `RC_ERR_NAME_LEN` | init.log / panic.dump 都是短名；省掉 name_data_plane + fr 两棵树 |
+| 长名 >40B / 名字数据面 | **读侧已实现（W7.6，2026-10-28 撤销"推迟"）**：mount 解析 `name_data_ctl` 两态并校验不变量，`ddentry` 比较/全树校验回读外置尾部；**写侧仍只造 ≤40B 内联名**（>40B → `RC_ERR_NAME_LEN`） | 真实 `/mnt/huge_data` 根目录就有 >40B 长名；不能读尾部时**连 open 都返回 `RC_ERR_NOT_SUPPORTED`（实测 rc=-14）**。分配端（名字面 fr 树 / grow / 尾部写）暂不做——trimmed 不建长名 |
 | dentry 分裂 / 内节点 | **已实现（2026-10-28 撤销"推迟"，真实负载需要）**：叶 126 阶 + 内节点 `hints[127]`、叶/内分裂 63/64、根生长（改目录 inode `data_root`）、叶链与父链、失败回滚（预算池 + journal） | 400/900/8001 条实测（depth 2/2/3）；无删除 ⇒ 未移植欠载平衡/根收缩 |
 | 嵌套目录 / mkdir | **推迟**；只解析根目录下的文件 | M1/M2 都写根目录；省掉目录树遍历 |
 | extent 回退 | **待定**：M1 可先 direct-only（分配不到连续段 → `NO_BLOCK`），W6 补 extent | 32GiB 顺序 dump 在专用卷上 truncate(0) 后可连续；碎片卷则必须 extent |
@@ -550,6 +551,58 @@ inode 上限 = pieces×32 = 1024 —— 日志每天写一个新文件，约 100
   name/len/hash 与宿主按名读回逐位一致；W2(64M/32G)/w3/w3b/w3c/w4/w5/w6/w75
   宿主全 PASS（ASan/UBSan 零报告）；`sbinfo` 对 w75 产生的 tree 态卷独立核验通过
  （`inode_data_ctl … tree`、`fr entry_count=545 capacity=545`、crc OK）。
+
+### W7.6 审核记录（2026-10-28）：名字数据面只读 + owner size
+
+- **触发（vfio 真盘实测）**：mount 成功（`lbs=4096 world_base_lba=1 total_blocks=488378645
+  inode_pieces=14608 inodes=467456 root_dentry=0`、inode 面 direct）后，sink 的
+  `open(init_log_…txt)` 返回 **rc=-14（`RC_ERR_NOT_SUPPORTED`）**。静态定位：
+  `rfs_dentry.cpp leaf_validate()` 对任何 `name_len > 40` 的既有条目一刀切
+  `NOT_SUPPORTED`；真盘根目录 17 条里有外置长名 ⇒ `dentry_lookup` 直接失败
+  （不是 `NOT_FOUND`，所以 `entity::open` 连 create 分支都没进）。
+- **实现（god 对位）**：
+  · `rfs_nameplane.{h,cpp}`：解析 `raven_dir_Inode_t.name_data_ctl`（direct(1)/tree(0)
+    + 51 位 ptr，全 1 = 空态）+ `name_data_piece_count`；tree 态复用 W6 extent 轮子
+    （`bptree_kind::name_data` ↔ `NAMEDATA_EXTENT_MAGIC1..4`，**无第二份树实现**），
+    逐条校验稠密无洞 / lblk 偶 / 8K 片对齐 / Σlength == pieces×2 / 物理不重叠且 <
+    bitmap_start；`read()` 按 4K 块分段（≤512B 尾、跨至多 2 块）。
+  · `dentry`：`entry_name_cmp` / `full_entry_name` 回读外置尾部（读失败保守判大，
+    god 同款）；`leaf_validate` 改为校验 `full_char_remain_offset` 边界（不再
+    NOT_SUPPORTED）；全树 stats 的 `last_name` 扩到 552B 并走完整名字序；
+    `parse_root_name` 读路径上限 552B，`dentry_create` 显式拒绝 >40B（`NAME_LEN`）。
+  · `dentry_create` 末尾补 owner 目录 `size++`（先计数落盘 → 再提交条目；条目提交
+    失败时把计数写回原值 + 回滚树 + 归还 inode 槽）。`link_count` 只在建子目录时
+    变，trimmed 无 mkdir ⇒ 不动。
+- **证据（宿主，god 自己写的长名卷）**：`truncate 64M + mkfs.ravenfs -f` 后跑
+  `ravenfs/build/tests/ravenfs_juv_insert`（插入 300 条 41..552B 长名），再用本项目
+  w76 套件：名字面 **tree / 10 extents / 10 pieces**，300 条长名全部命中、不存在
+  长名 `NOT_FOUND`、>40B create `NAME_LEN`、短名混排插入后全树 stats 通过、重挂载
+  仍命中、副本上 `pieces+1` → 挂载 `RC_ERR_STATE`。写完后用 god 的**只读审计**
+  (`ravenfs/build_v20/audit/audit`) 复核：`[VERDICT] PASS errors=0 warnings=0`
+  （`namedata=0`、`NAMEDATA[owned=22 alloc=22 …]`、`DIR size` 与条目数一致）。
+- **回归**：w3 / w3b（含 160 次逐写位置 IO 注入回滚）/ w3c / w4 / w5 / w6 / w75 /
+  w2(64M,32G) 全 PASS；M1 sink harness 两文件不同名 + 读回一致（目录 size 0→1→2）；
+  `make init.elf` 零错误。
+- **边界**：名字数据面只有读路径（trimmed 不建长名，>40B 仍 `NAME_LEN`）；名字面
+  fr 树/grow/尾部写未移植；`link_count` 不维护（无 mkdir）；长名尾读取失败按 god
+  保守判大（不误判命中）。
+- **vfio 真盘现场（2026-10-28，`logs/vfio-tcg_testlog3.txt`）**：
+  · 先修 NVMe BAR0 探测：原 `probe_bar0` 只看**低 dword** 判"未分配"，OVMF 把 64 位
+    BAR 放在 4GiB 对齐的高地址时低 dword 恰为 0 ⇒ 真盘被当成没 BAR 跳过。改为按
+    `lo | hi<<32` 合成地址判空，并打印 `id / cmd / pa / bytes / mask` 诊断。
+  · 真盘：`NVMe 0:4.0 id=15b7:5017 BAR0 pa=0xc000000000 bytes=0x4000`（WD SN5000）；
+    `nvme1n1 bs=4096 magic=1 uuid_match=1`；mount `total_blocks=488378645
+    inode_pieces=14608 inodes=467456 root_dentry=0`、inode 面 direct。
+  · 名字面：`mode=direct extents=1 pieces=1 bytes=8192`（真盘比 god 测试卷更简单，
+    两种形态各有一份证据）。
+  · sink：`log persisted name=init_log_d47e9aa3cc631ae8.txt size=2097240
+    xxh64=d391d9738da838aa`，`sink rc=0`。
+  · **宿主回挂复核（设计方验收口径）**：把盘从 vfio 解绑、绑回 nvme 并挂到
+    `/mnt/huge_data` 后，文件按名可读；`stat` 字节数 = 2097240；`xxh64sum` =
+    `d391d9738da838aa`，与串口逐位一致 ⇒ **M1 在真实盘上过关**。
+    文件头 88B 也核对：`LWL1 / version=1 / header=0x58 / payload=0x200000 /
+    total=0x200058 / records=0x96(150)`。
+
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

@@ -104,6 +104,10 @@ uint64_t name_length(const char* s)
 /**
  * 解析「根目录下单个文件名」。允许一个前导 '/'；其余任何 '/' 都是嵌套路径
  * （trimmed 不做），按 god name_check_create 的 fs 级把关报 NAME_INVALID。
+ *
+ * W7.6：**读路径**（lookup）接受到 RAVENFS_MAX_NAME_LEN(552)——真实卷上有
+ * 长名条目，必须能按完整名字命中；**写路径**（create）另行限制为内联上限
+ * 40B（trimmed 不实现名字数据面分配端）。
  */
 int parse_root_name(const char* path, const char** name, uint32_t* name_len)
 {
@@ -114,7 +118,7 @@ int parse_root_name(const char* path, const char** name, uint32_t* name_len)
     if (*p == '\0') return RC_ERR_NAME_INVALID;          /* "" 或 "/"：空名 */
 
     const uint64_t n = name_length(p);
-    if (n > DENTRY_INLINE_NAME_MAX) return RC_ERR_NAME_LEN;
+    if (n > RAVENFS_MAX_NAME_LEN) return RC_ERR_NAME_LEN;
     for (uint64_t i = 0; i < n; ++i) {
         if (p[i] == '/') return RC_ERR_NAME_INVALID;     /* 嵌套目录：不支持 */
     }
@@ -136,13 +140,31 @@ void move_entry_bytes(uint8_t* dst, const uint8_t* src, uint64_t bytes)
     }
 }
 
-/* 条目名 vs 目标名：先比公共前缀，再比长度（god dentry_name_cmp 的内联版；
- * trimmed 已保证双方都 ≤40B，无名字数据面分支）。 */
-int entry_name_cmp(const ddentry_t& e, const char* name, uint32_t name_len)
+/* 条目名 vs 目标名：先比公共前缀，再比长度（god dentry_name_cmp 对位）。
+ *
+ * W7.6：条目名 = 内联 name[0..min(40,len)) +（len>40 时）名字数据面外置尾部。
+ * 读尾部失败时**保守返回 1**（视为条目 > 目标），与 god 同款——不误判命中；
+ * 真出错会在调用方的 leaf_validate 阶段就暴露（offset/边界校验）。
+ * 缓冲 552B，栈上临时；单线程世界，无重入问题。 */
+int entry_name_cmp(mount& m, const ddentry_t& e, const char* name, uint32_t name_len)
 {
     const uint32_t e_len = (uint32_t)RFS_PTR_FREE(e.inode_ptr);
+    if (e_len > RAVENFS_MAX_NAME_LEN) return 1;          /* 盘面异常：保守 */
+
+    char e_buf[RAVENFS_MAX_NAME_LEN];
+    const uint32_t inline_n =
+        (e_len < DENTRY_INLINE_NAME_MAX) ? e_len : DENTRY_INLINE_NAME_MAX;
+    __builtin_memcpy(e_buf, e.name, inline_n);
+    if (e_len > DENTRY_INLINE_NAME_MAX) {
+        const uint32_t tail = e_len - DENTRY_INLINE_NAME_MAX;
+        if (!m.name_plane_.read(m, e.full_char_remain_offset, tail,
+                                e_buf + DENTRY_INLINE_NAME_MAX)) {
+            return 1;                                     /* god：保守判大 */
+        }
+    }
+
     const uint32_t n = (e_len < name_len) ? e_len : name_len;
-    const int c = __builtin_memcmp(e.name, name, n);
+    const int c = __builtin_memcmp(e_buf, name, n);
     if (c != 0) return c;
     if (e_len < name_len) return -1;
     if (e_len > name_len) return 1;
@@ -157,7 +179,7 @@ struct leaf_slot {
 
 /* 叶内复合序二分（对照 god dentry_leaf_node_lookup 的 GLB 语义）：
  * entries 按 (hash, name) 严格递增；同 hash 才降级比名字。 */
-void leaf_locate(const Bptree_ddentry_leaf_node_t& leaf, uint32_t count,
+void leaf_locate(mount& m, const Bptree_ddentry_leaf_node_t& leaf, uint32_t count,
                  uint64_t hash, const char* name, uint32_t name_len, leaf_slot* out)
 {
     uint32_t lo = 0;
@@ -170,7 +192,7 @@ void leaf_locate(const Bptree_ddentry_leaf_node_t& leaf, uint32_t count,
         int c;
         if (e.hash < hash)      c = -1;
         else if (e.hash > hash) c = 1;
-        else                    c = entry_name_cmp(e, name, name_len);
+        else                    c = entry_name_cmp(m, e, name, name_len);
 
         if (c <= 0) {
             glb = (int64_t)mid;                          /* 候选下界，继续向右找 */
@@ -185,7 +207,7 @@ void leaf_locate(const Bptree_ddentry_leaf_node_t& leaf, uint32_t count,
     out->insert_at = (glb < 0) ? 0u : (uint32_t)(glb + 1);
     if (glb >= 0) {
         const ddentry_t& e = leaf.entries[glb];
-        if (e.hash == hash && entry_name_cmp(e, name, name_len) == 0) {
+        if (e.hash == hash && entry_name_cmp(m, e, name, name_len) == 0) {
             out->hit = true;
             out->ino = RFS_PTR_ADDR(e.inode_ptr);
         }
@@ -477,12 +499,13 @@ int node_alloc(mount& m, uint64_t* blk)
 
 /**
  * 叶结构校验 + 有效条目数。
- *   · 魔数必须是 dentry 节点、角色必须是叶；
- *   · 条目数 ≤ dentry_leaf_entries_max；
- *   · 卷上若有外置长名条目（name_len > 40），trimmed 没有名字数据面可读，
- *     无法做完整名字比较 → NOT_SUPPORTED（不误判命中）。
+ *   · 魔数必须是 dentry 节点、角色必须是叶；条目数 ≤ dentry_leaf_entries_max；
+ *   · 条目名长度 ∈ [1, RAVENFS_MAX_NAME_LEN(552)]；
+ *   · >40B 的外置长名条目必须带合法 full_char_remain_offset，且尾部完整落在
+ *     本目录名字数据面逻辑空间内（W7.6；真实 god 卷会命中这一支）。
+ *     不满足 = RC_ERR_STATE（盘面自相矛盾），不再一刀切 NOT_SUPPORTED。
  */
-int leaf_validate(const Bptree_ddentry_leaf_node_t& leaf, uint32_t* count)
+int leaf_validate(mount& m, const Bptree_ddentry_leaf_node_t& leaf, uint32_t* count)
 {
     if (count == nullptr) return RC_ERR_STATE;
     if (!magics_ok(leaf.meta)) return RC_ERR_STATE;
@@ -492,8 +515,14 @@ int leaf_validate(const Bptree_ddentry_leaf_node_t& leaf, uint32_t* count)
     if (n > dentry_leaf_entries_max) return RC_ERR_STATE;
 
     for (uint32_t i = 0; i < n; ++i) {
-        if (RFS_PTR_FREE(leaf.entries[i].inode_ptr) > DENTRY_INLINE_NAME_MAX) {
-            return RC_ERR_NOT_SUPPORTED;                 /* 外置长名条目 */
+        const uint32_t nl = (uint32_t)RFS_PTR_FREE(leaf.entries[i].inode_ptr);
+        if (nl == 0 || nl > RAVENFS_MAX_NAME_LEN) return RC_ERR_STATE;
+        if (nl > DENTRY_INLINE_NAME_MAX) {
+            const uint64_t off = leaf.entries[i].full_char_remain_offset;
+            if (off == PTR_INVALID) return RC_ERR_STATE;
+            if (!m.name_plane_.contains(off, nl - DENTRY_INLINE_NAME_MAX)) {
+                return RC_ERR_STATE;
+            }
         }
     }
 
@@ -554,12 +583,12 @@ int tree_walk(mount& m, uint64_t root_blk, uint64_t hash, const char* name,
             Bptree_ddentry_leaf_node_t* leaf =
                 reinterpret_cast<Bptree_ddentry_leaf_node_t*>(leaf_buf);
             uint32_t cnt = 0;
-            const int lrc = leaf_validate(*leaf, &cnt);
+            const int lrc = leaf_validate(m, *leaf, &cnt);
             if (lrc != RC_OK) return lrc;
             *leaf_count = cnt;
 
             leaf_slot slot{};
-            leaf_locate(*leaf, cnt, hash, name, name_len, &slot);
+            leaf_locate(m, *leaf, cnt, hash, name, name_len, &slot);
             tr->child_idx[level] = (slot.insert_at > 0xFFFFu) ? 0xFFFFu
                                                              : (uint16_t)slot.insert_at;
             tr->leaf_hit = slot.hit;
@@ -1058,7 +1087,11 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     int rc = parse_root_name(path, &name, &name_len);
     if (rc != RC_OK) return rc;
 
-    /* ── 1. 走到目标叶并做零副作用拒绝：外置长名 / 重名 ── */
+    /* 写路径：trimmed 只造内联名（≤40B）。>40B 需要名字数据面**分配**（fr 树 /
+     * grow / 尾部写入），不在本轮范围——显式 NAME_LEN，绝不写坏既有长名卷。 */
+    if (name_len > DENTRY_INLINE_NAME_MAX) return RC_ERR_NAME_LEN;
+
+    /* ── 1. 走到目标叶并做零副作用拒绝：重名 ── */
     node_slot nb;
     uint8_t* buf = nb.get();
     if (buf == nullptr) return RC_ERR_STATE;
@@ -1108,25 +1141,42 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     }
     leaf_insert_entry(leaf, count, tr.child_idx[leaf_level], hash, ino, name, name_len);
 
-    if (count + 1 <= dentry_leaf_entries_max) {
-        if (!m.io_.write_piece(tr.blocks[leaf_level], buf)) {
+    /* ── 5. owner（root 目录）计数 guard：size++ **先于**条目提交 ──
+     * god dentry_insert_delete.cpp:203-214 对位（size 覆盖全部条目；只有 DIR 型
+     * 条目才 link_count++，trimmed 只建 REGULAR ⇒ 只动 size）。
+     * 为什么先写：条目一旦落盘就是可见事实；若计数写失败再回头撤条目，分裂路径
+     * 已经提交了新节点/新根，无法干净撤销。故按 guard 纪律：计数先落、失败即
+     * 归还 inode 槽且树零改动；后续任何失败都把计数写回原值。 */
+    raven_Inode_t dir0{};
+    if (!inode_read(m, RFS_ROOT_INODE_IDX, &dir0)) {
+        (void)m.fr_alloc_.free_inode(ino);
+        return RC_ERR_IO;
+    }
+    {
+        raven_Inode_t d1 = dir0;
+        ++d1.size;
+        if (!inode_write(m, RFS_ROOT_INODE_IDX, d1)) {
             (void)m.fr_alloc_.free_inode(ino);
             return RC_ERR_IO;
         }
+    }
+
+    /* 条目提交失败：树回滚 + 计数复位 + inode 槽归还（顺序与建树相反） */
+    auto fail_after_dir = [&](int code) -> int {
+        jr.rollback(m);                                            /* 叶/父恢复原貌 */
+        if (!inode_write(m, RFS_ROOT_INODE_IDX, dir0)) return RC_ERR_IO;
+        (void)m.fr_alloc_.free_inode(ino);
+        return code;
+    };
+
+    if (count + 1 <= dentry_leaf_entries_max) {
+        if (!m.io_.write_piece(tr.blocks[leaf_level], buf)) return fail_after_dir(RC_ERR_IO);
         rc = refresh_hint_chain(m, jr, tr, buf);
-        if (rc != RC_OK) {
-            jr.rollback(m);                              /* 叶/父恢复原貌 */
-            (void)m.fr_alloc_.free_inode(ino);
-            return rc;
-        }
+        if (rc != RC_OK) return fail_after_dir(rc);
     } else {
         /* 叶满：127 条瞬时态 → 分裂级联（新节点先分配、失败树零改动） */
         rc = split_cascade(m, jr, tr, buf, count + 1, nullptr);
-        if (rc != RC_OK) {
-            jr.rollback(m);
-            (void)m.fr_alloc_.free_inode(ino);
-            return rc;
-        }
+        if (rc != RC_OK) return fail_after_dir(rc);
     }
 
     *out_ino = ino;
@@ -1175,9 +1225,27 @@ struct walk_state {
     bool     have_prev_leaf = false;
     bool     have_last_key = false;
     uint64_t last_hash = 0;
-    char     last_name[DENTRY_INLINE_NAME_MAX] = {};
+    char     last_name[RAVENFS_MAX_NAME_LEN] = {};
     uint32_t last_len = 0;
 };
+
+/// 条目全名（内联 + 必要时名字数据面尾部）。失败 = 盘面异常 / I/O。
+bool full_entry_name(mount& m, const ddentry_t& e, char* out, uint32_t* out_len)
+{
+    if (out == nullptr || out_len == nullptr) return false;
+    const uint32_t nl = (uint32_t)RFS_PTR_FREE(e.inode_ptr);
+    if (nl == 0 || nl > RAVENFS_MAX_NAME_LEN) return false;
+    const uint32_t inline_n =
+        (nl < DENTRY_INLINE_NAME_MAX) ? nl : DENTRY_INLINE_NAME_MAX;
+    __builtin_memcpy(out, e.name, inline_n);
+    if (nl > DENTRY_INLINE_NAME_MAX) {
+        const uint32_t tail = nl - DENTRY_INLINE_NAME_MAX;
+        if (!m.name_plane_.read(m, e.full_char_remain_offset, tail,
+                                out + DENTRY_INLINE_NAME_MAX)) return false;
+    }
+    *out_len = nl;
+    return true;
+}
 
 /// (hash, name) 严格递增校验：返回 false = 顺序破坏
 bool key_after_last(const walk_state& ws, uint64_t hash, const char* name, uint32_t name_len)
@@ -1245,7 +1313,7 @@ int stats_node(mount& m, uint64_t blk, uint32_t level, uint64_t parent, bool is_
 
     const auto* leaf = reinterpret_cast<const Bptree_ddentry_leaf_node_t*>(buf);
     uint32_t cnt = 0;
-    rc = leaf_validate(*leaf, &cnt);
+    rc = leaf_validate(m, *leaf, &cnt);
     if (rc != RC_OK) return rc;
     if (!is_root && cnt == 0) return RC_ERR_STATE;
 
@@ -1261,12 +1329,14 @@ int stats_node(mount& m, uint64_t blk, uint32_t level, uint64_t parent, bool is_
     ws->st.entries += cnt;
 
     for (uint32_t i = 0; i < cnt; ++i) {
-        const uint32_t nl = (uint32_t)RFS_PTR_FREE(leaf->entries[i].inode_ptr);
+        char full[RAVENFS_MAX_NAME_LEN];
+        uint32_t nl = 0;
+        if (!full_entry_name(m, leaf->entries[i], full, &nl)) return RC_ERR_STATE;
         const uint64_t h = leaf->entries[i].hash;
-        if (!key_after_last(*ws, h, leaf->entries[i].name, nl)) return RC_ERR_STATE;
+        if (!key_after_last(*ws, h, full, nl)) return RC_ERR_STATE;
         ws->have_last_key = true;
         ws->last_hash = h;
-        __builtin_memcpy(ws->last_name, leaf->entries[i].name, nl);
+        __builtin_memcpy(ws->last_name, full, nl);
         ws->last_len = nl;
     }
 

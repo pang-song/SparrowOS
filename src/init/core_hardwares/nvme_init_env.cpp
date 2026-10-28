@@ -152,8 +152,21 @@ constexpr uint32_t DMAR_GCMD_IRE = 1u << 25;   // interrupt remapping enable
 constexpr uint32_t DMAR_GCMD_QIE = 1u << 26;   // queued invalidation enable
 constexpr uint32_t DMAR_DISABLE_MASK = DMAR_GCMD_TE | DMAR_GCMD_IRE | DMAR_GCMD_QIE;
 
+// BAR0 探测的诊断面：固件把 64-bit BAR 放到 4GiB 以上时，低 dword 完全可能
+// 是 0（例如 OVMF 的 MMIO64 窗口基址天然 4GiB 对齐）。判断"未分配"必须看
+// **合成后的 64 位地址**，只看 lo 会把正常的 64-bit BAR 当成没分配而跳过。
+struct bar_probe_diag {
+    uint16_t cmd;
+    uint32_t lo;
+    uint32_t hi;
+    uint32_t mask_lo;
+    uint32_t mask_hi;
+    uint64_t size;
+};
+
 // 参考 kernel pre_init：先禁 MEM/IO decode，再探 64-bit BAR0，最后原样恢复。
-bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out)
+bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
+                bar_probe_diag* dg)
 {
     const uint16_t cmd = cfg_read16(cfg, 0x04);
     cfg_write16(cfg, 0x04, static_cast<uint16_t>(cmd & ~0x3u));
@@ -161,13 +174,24 @@ bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out)
     const uint32_t lo = cfg_read32(cfg, 0x10);
     const uint32_t hi = cfg_read32(cfg, 0x14);
 
+    if (dg != nullptr) {
+        dg->cmd = cmd;
+        dg->lo = lo;
+        dg->hi = hi;
+        dg->mask_lo = 0;
+        dg->mask_hi = 0;
+        dg->size = 0;
+    }
+
     if ((lo & 0x1u) != 0) {              // I/O BAR：NVMe 不用
         cfg_write16(cfg, 0x04, cmd);
         return false;
     }
 
     const bool is64 = ((lo >> 1) & 0x3u) == 0x2u;
-    if ((lo & ~0xFu) == 0) {             // 未分配 BAR
+    const uint64_t pa_before = static_cast<uint64_t>(lo & ~0xFu) |
+                               (is64 ? (static_cast<uint64_t>(hi) << 32) : 0ull);
+    if (pa_before == 0) {                // 真正未分配（lo/hi 合成后为 0）
         cfg_write16(cfg, 0x04, cmd);
         return false;
     }
@@ -182,17 +206,21 @@ bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out)
     if (is64) cfg_write32(cfg, 0x14, hi);
     cfg_write16(cfg, 0x04, cmd);
 
+    if (dg != nullptr) {
+        dg->mask_lo = mask_lo;
+        dg->mask_hi = mask_hi;
+    }
+
     const uint64_t mask = static_cast<uint64_t>(mask_lo) |
                           (static_cast<uint64_t>(mask_hi) << 32);
     uint64_t size = (~mask) + 1ull;
-    uint64_t pa   = static_cast<uint64_t>(lo & ~0xFu) |
-                    (is64 ? (static_cast<uint64_t>(hi) << 32) : 0ull);
 
-    if (pa == 0 || size < 0x1000 || (size & (size - 1ull)) != 0 || size > (1ull << 20)) {
+    if (size < 0x1000 || (size & (size - 1ull)) != 0 || size > (1ull << 20)) {
         size = 0x4000;                   // NVMe 常见 16K；仅探测失败时兜底
     }
 
-    *pa_out = pa;
+    if (dg != nullptr) dg->size = size;
+    *pa_out = pa_before;
     *bytes_out = size;
     return true;
 }
@@ -510,14 +538,31 @@ bool init_env::scan_pcie()
                         continue;
                     }
 
+                    bar_probe_diag dg{};
                     uint64_t bar_pa = 0;
                     uint64_t bar_bytes = 0;
-                    if (!probe_bar0(cfg, &bar_pa, &bar_bytes)) {
+                    if (!probe_bar0(cfg, &bar_pa, &bar_bytes, &dg)) {
                         platform_.log(log_level::warn,
-                                      "NVMe %u:%u.%u: BAR0 unassigned/unsupported",
-                                      (unsigned)bus, (unsigned)dev, (unsigned)func);
+                                      "NVMe %u:%u.%u: BAR0 unassigned/unsupported "
+                                      "(id=%04x:%04x cmd=0x%04x lo=0x%08x hi=0x%08x)",
+                                      (unsigned)bus, (unsigned)dev, (unsigned)func,
+                                      (unsigned)cfg_read16(cfg, 0x00),
+                                      (unsigned)cfg_read16(cfg, 0x02),
+                                      (unsigned)dg.cmd, (unsigned)dg.lo,
+                                      (unsigned)dg.hi);
                         continue;
                     }
+                    platform_.log(log_level::info,
+                                  "NVMe %u:%u.%u: id=%04x:%04x cmd=0x%04x "
+                                  "BAR0 pa=0x%lx bytes=0x%lx (lo=0x%08x hi=0x%08x "
+                                  "mask=0x%08x:%08x)",
+                                  (unsigned)bus, (unsigned)dev, (unsigned)func,
+                                  (unsigned)cfg_read16(cfg, 0x00),
+                                  (unsigned)cfg_read16(cfg, 0x02),
+                                  (unsigned)dg.cmd, (unsigned long)bar_pa,
+                                  (unsigned long)bar_bytes,
+                                  (unsigned)dg.lo, (unsigned)dg.hi,
+                                  (unsigned)dg.mask_lo, (unsigned)dg.mask_hi);
                     if (device_count_ >= MAX_CONTROLLERS) {
                         platform_.log(log_level::warn,
                                       "NVMe %u:%u.%u: beyond MAX_CONTROLLERS(%u), skip",

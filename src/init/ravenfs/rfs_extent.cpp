@@ -57,7 +57,13 @@ const uint64_t* bptree_magics(bptree_kind kind)
                                              INODE_DATA_EXTENT_MAGIC2,
                                              INODE_DATA_EXTENT_MAGIC3,
                                              INODE_DATA_EXTENT_MAGIC4};
-    return (kind == bptree_kind::inode_data) ? inode_magics : file_magics;
+    static const uint64_t name_magics[4] = {NAMEDATA_EXTENT_MAGIC1,
+                                            NAMEDATA_EXTENT_MAGIC2,
+                                            NAMEDATA_EXTENT_MAGIC3,
+                                            NAMEDATA_EXTENT_MAGIC4};
+    if (kind == bptree_kind::inode_data) return inode_magics;
+    if (kind == bptree_kind::name_data)  return name_magics;
+    return file_magics;
 }
 
 namespace {

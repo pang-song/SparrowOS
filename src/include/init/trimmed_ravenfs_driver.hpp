@@ -43,6 +43,9 @@
  *   · open 本身不截断；覆盖旧文件请显式 truncate(file, 0)。
  *   · 最终分量是目录 → -RC_ERR_IS_DIR；名字含 '/'、空名、"." / ".." →
  *     -RC_ERR_NAME_INVALID；名字超长 → -RC_ERR_NAME_LEN。
+ *     **读/写上限不同**（W7.6）：已存在条目按 ≤552B 完整名查找（>40B 的外置
+ *     尾部从目录名字数据面回读，真实 god 卷必需）；不存在的名字要创建时只支持
+ *     ≤40B 内联名，41..552B → -RC_ERR_NAME_LEN（名字面分配端未移植）。
  *   · 同一路径/同一 inode 已打开 → -RC_ERR_BUSY。
  *     （若要在 rc.hpp 追加语义更准的 RC_ERR_ALREADY_OPEN，走 append-only。）
  *

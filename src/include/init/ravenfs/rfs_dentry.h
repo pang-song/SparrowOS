@@ -14,10 +14,12 @@
  *   · 目录树是**任意深度**的 dentry B+tree（126 阶：127 槽含瞬时槽），根可以是
  *     叶也可以是内节点；叶满（有效 126）插入 → 叶分裂 → 父满继续向上 →
  *     根分裂时建新根内节点并更新根目录 inode 的 data_root；
- *   · 名字 ≤ DENTRY_INLINE_NAME_MAX(40)B；更长 → RC_ERR_NAME_LEN（长名数据面
- *     不在 trimmed 范围）；
- *   · 卷上若已存在 >40B 的外置名条目（god 建卷才会出现），trimmed 无法比较完整
- *     名字 → RC_ERR_NOT_SUPPORTED（不猜、不误判命中）。
+ *   · **读路径**（lookup / 全树校验）名字上限 RAVENFS_MAX_NAME_LEN(552)B：>40B
+ *     的外置尾部经 `rfs_nameplane` 从目录名字数据面回读（W7.6，真实 god 卷
+ *     必备）；**写路径**（create）只造 ≤40B 内联名，更长 → RC_ERR_NAME_LEN
+ *     （名字面分配端未移植）；
+ *   · 名字数据面不可读 / 外置偏移越界 / 不变量破坏 → RC_ERR_STATE（不猜、
+ *     不误判命中）。
  *
  * 盘上编码（god `dentry_*.cpp` 逐行对位）：
  *   · 节点恒 8192B = 2 个 FS_block，起点 2 块（8K）对齐（io::read_piece/write_piece）；
@@ -98,8 +100,8 @@ uint64_t dentry_name_hash(const char* name);
  * @param out_ino  命中时写 inode 索引；未命中不动
  * @return RC_OK（命中）/ RC_ERR_NOT_FOUND / RC_ERR_IO（节点块读失败）/
  *         RC_ERR_STATE（参数为空、节点 magic/角色不符、条目 inode 越界、
- *         树成环/超深）/ RC_ERR_NAME_INVALID（空名 / 嵌套路径）/
- *         RC_ERR_NAME_LEN（> 40B）/ RC_ERR_NOT_SUPPORTED（卷上有外置长名条目）
+ *         树成环/超深、名字面不变量/外置偏移异常）/ RC_ERR_NAME_INVALID
+ *        （空名 / 嵌套路径）/ RC_ERR_NAME_LEN（> 552B）
  */
 int dentry_lookup(mount& m, const char* path, uint64_t* out_ino);
 
@@ -116,12 +118,13 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino);
  * 复原或归还），残留为零。失败返回时 *out_ino 不动。
  *
  * @return RC_OK（*out_ino = 新 inode 索引）/ RC_ERR_EXIST（同名已存在）/
- *         RC_ERR_NAME_LEN / RC_ERR_NAME_INVALID / RC_ERR_NOT_SUPPORTED（卷上有
- *         外置长名条目）/ RC_ERR_NO_INODE（fr 枯竭）/ RC_ERR_NO_BLOCK（分裂
- *         需要的节点块分配不到，树保持原状）/ RC_ERR_IO（inode 或节点块写失败，
- *         已回滚）/ RC_ERR_STATE（参数/盘面状态异常）
+ *         RC_ERR_NAME_LEN（> 40B：写路径只造内联名）/ RC_ERR_NAME_INVALID /
+ *         RC_ERR_NO_INODE（fr 枯竭）/ RC_ERR_NO_BLOCK（分裂需要的节点块分配
+ *         不到，树保持原状）/ RC_ERR_IO（inode 或节点块写失败，已回滚）/
+ *         RC_ERR_STATE（参数/盘面状态异常）
  *
- * 注：owner（根目录）inode 的 size / link_count 计数维护不在本层范围（已知限制）。
+ * 注：owner（根目录）inode 的 **size 已维护**（W7.6：先计数落盘 → 再提交条目，
+ *     失败复位）；link_count 只在建子目录时变，trimmed 无 mkdir ⇒ 不动。
  */
 int dentry_create(mount& m, const char* path, uint64_t* out_ino);
 

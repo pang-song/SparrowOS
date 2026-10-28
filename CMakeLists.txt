@@ -235,6 +235,7 @@ add_executable(init.elf
     src/init/ravenfs/rfs_io.cpp
     src/init/ravenfs/rfs_mount.cpp
     src/init/ravenfs/rfs_iplane.cpp
+    src/init/ravenfs/rfs_nameplane.cpp
     src/init/ravenfs/rfs_alloc.cpp
     src/init/ravenfs/rfs_dentry.cpp
     src/init/ravenfs/rfs_file.cpp

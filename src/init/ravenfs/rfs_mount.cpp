@@ -173,6 +173,13 @@ bool mount::boot(blk::device* dev, int* res)
 
     g.root_dentry_blk = root.data_root;
 
+    /* ── root 目录名字数据面（W7.6）：真实卷上存在 >40B 长名，条目只存 40B
+     * 内联前缀 + 逻辑偏移，比较时必须能回读尾部。空态也合法（本卷无长名）。 ── */
+    {
+        const int nrc = name_plane_.init(*this);
+        if (nrc != RC_OK) return fail(nrc);
+    }
+
     /* ── inode 数据面 fr 装载（W2）：快照区 magic / crc32 / 条目数交叉校验 ── */
     {
         const int frc = fr_alloc_.load(this);
@@ -208,6 +215,16 @@ bool mount::boot(blk::device* dev, int* res)
                  (unsigned)RFS_INO1_GET_TYPE(root.word1),
                  (unsigned)root.link_count,
                  (unsigned long)root.size);
+
+    if (name_plane_.empty()) {
+        platform_log("ravenfs: name data plane empty (无长名或未分配)");
+    } else {
+        platform_log("ravenfs: name data plane mode=%s extents=%u pieces=%lu bytes=%lu",
+                     name_plane_.disk_direct() ? "direct" : "tree",
+                     (unsigned)name_plane_.extent_count(),
+                     (unsigned long)name_plane_.pieces(),
+                     (unsigned long)name_plane_.bytes());
+    }
     return true;
 }
 
@@ -218,6 +235,7 @@ void mount::shutdown()
     pending_.drop();
     fr_alloc_.shutdown();      /* 兜底 best-effort 落盘：可能还要用映射面 */
     inode_plane_.shutdown();
+    name_plane_.shutdown();
     blk_alloc_.shutdown();
     io_.shutdown();
     mounted = false;
