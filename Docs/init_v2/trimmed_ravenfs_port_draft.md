@@ -59,7 +59,7 @@ src/tests/
 |---|---|---|---|
 | **W0** | 公共接口冻结、内部头、WBS、`build-rfs`、宿主自测骨架 | 我 | 头文件语法过；`build-rfs` 配置成功 |
 | **W1** | `rfs_platform_init` + `rfs_io` + `rfs_mount` + 挂载版 `entity` + 挂载探针 sink | subagent A | init.elf 编译过；宿主自测挂载 64MiB 镜像并打印几何；TCG 到 `##KSH_READY##` |
-| **W2** | `rfs_alloc`：block 单分片（hard/occupy_soft/soft/free）+ inode 平面 direct + fr 装载/分配/写回 | subagent B | 宿主自测：分配 512 块连续、occupy_soft 扩尾、inode 分配后 fr 变 `{2,1022}` |
+| **W2** | `rfs_alloc`：block 位图**窗口分配器（单 4K 窗 + hint，二次拍板 2026-10-28）**（hard/occupy_soft/soft/free）+ inode 平面 direct + fr 装载/分配/写回；mount 拆位图常驻（改流式自检） | subagent B | 宿主自测：分配 512 块连续、occupy_soft 扩尾、inode 分配后 fr 变 `{2,1022}`；**32GiB 镜像跨窗分配/释放 + 窗淘汰回写** |
 | **W3** | `rfs_dentry`：XXH64、根叶查找、插入（不分裂）；创建 inode 的 guard/回滚 | subagent C | 宿主自测：空根插入 `/init.log` → lookup 命中；重复插入 EXIST |
 | **W4** | `entity`：open/close/dtor 兜底提交、sync（位图→fr→SB→flush）、truncate(0) | subagent D | 宿主自测：create→close→重挂载→open 命中；sync 后 sbinfo 几何一致 |
 | **W5** | `rfs_file`：inline/direct 全语义 pwrite + pread + 洞零垫底 + 尾锚定扩尾 | subagent E | 宿主自测：88B inline → +2MB direct；覆盖写；扩尾；读回逐字节一致；大文件多次 append 无重拷 |
@@ -105,7 +105,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 
 | 项 | 建议 | 理由/影响 |
 |---|---|---|
-| **block 分配器** | **已拍板（2026-10-28）：全量内存位图分配器，单分片** | 32GiB 卷 1MiB；panic 时刻内存消耗最可预期；实在不行再退“单窗口” |
+| **block 分配器** | **已拍板（2026-10-28 二次拍板，覆盖初版"全量内存位图"）：单 4K 位图窗口 + hint，直接切窗返还** | 全量位图 1MiB 的 DMA 常驻在 panic 现场最不可预期（W1 审核必修 1 即前兆：2MB init 堆塞不下、OOM 是 `__builtin_trap`）；窗口 = 1 页，失败率最低；顺序写每 128MiB 才换一次窗，init/panic 性能不敏感；盘上位图格式不变 |
 | 长名 >40B / 名字数据面 | **推迟**；>40B 返回 `RC_ERR_NAME_LEN` | init.log / panic.dump 都是短名；省掉 name_data_plane + fr 两棵树 |
 | dentry 分裂 / 内节点 | **推迟**；只支持单层根叶（≤126 项） | 每卷文件数个位数；满/深树返回 `NOT_SUPPORTED` |
 | 嵌套目录 / mkdir | **推迟**；只解析根目录下的文件 | M1/M2 都写根目录；省掉目录树遍历 |
@@ -127,6 +127,13 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 4. **不整文件缓冲**：pwrite/pread 按 DMA scratch 分片循环。
 5. **失败原子性**：pwrite 失败不得留下“新 inode 指向未写数据”；分配账本逆序回滚。
 6. **无元数据缓存**：inode 只在句柄；tree 节点按需直读盘。
+7. **位图窗口纪律（W2 二次拍板）**：位图内存态 = 单个 4K 窗（= 32768 bit = 128MiB 数据区，
+   对齐位图块边界）+ 单调 hint。mount **不常驻位图**——自检降级为流式单页扫描（结构不变性
+   检查保留），验完即弃；hint 初值 = 数据区首块，随分配单调推进。窗口只在 sync
+ （位图→fr→SB→flush）与淘汰时回写，淘汰前 dirty 必先落盘（崩溃窗口语义不变：只允许泄漏，
+   不允许双引用）；alloc/free 目标不在窗内 = 切窗——free 直接切过去清位，**无懒返还、无批量
+   状态**；跨窗 run 按窗边界分段，不引入跨窗批量结构。注意：64MiB 自测镜像位图仅 2KB（单窗
+   全包），**多窗换入换出路径只在 32GiB 自测覆盖**。
 
 ---
 
@@ -135,7 +142,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | 阶段 | 状态 | 证据 |
 |---|---|---|
 | W1 | **完成（FS 层 + TCG）** | `init.elf` 构建过；宿主 selftest 64MiB/32GiB 均 `res=0 geom=PASS`；ASan/UBSan 零泄漏；**TCG 到 `##KSH_READY##`**，串口 `ravenfs: mounted ...` + `sink rc=-1` |
-| W2 | 待开工 | 设计方已拍板：**全量内存位图分配器，单分片**（不是红黑树区间树） |
+| W2 | **开工（窗口法）** | 设计方二次拍板（2026-10-28）：**单 4K 位图窗口 + hint** 覆盖初版"全量内存位图"（落地纪律见 §5.7）；"不是红黑树区间树、单分片"的结论不变 |
 
 ### TCG 记录（2026-10-28）
 
