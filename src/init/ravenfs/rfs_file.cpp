@@ -501,7 +501,7 @@ int write_extent_domain(mount& m, uint64_t root, uint64_t d0, uint64_t d1,
         if (bend > d1) bend = d1;
         const uint64_t rphys = extent_phys_of(rec);
 
-        for (uint64_t b = cur; b < bend; ++b) {
+        for (uint64_t b = cur; b < bend; ) {
             while (seg_i < segs->n &&
                    b >= segs->v[seg_i].fblkbase + segs->v[seg_i].length)
                 ++seg_i;
@@ -512,7 +512,18 @@ int write_extent_domain(mount& m, uint64_t root, uint64_t d0, uint64_t d1,
             const uint64_t we = (end < b_off + fb) ? end : (b_off + fb);
 
             if (ws == b_off && we == b_off + fb) {
-                if (!m.io_.write_block(phys, user + (b_off - offset))) return RC_ERR_IO;
+                /* 整块写：同一 extent 记录内 phys 逐块连续、源也连续 → 聚合成
+                 * 一次 write_blocks。否则 1 MiB 追加会退化成 256 条 4K 命令
+                 * （真盘实测 21 MiB/s；聚合后走 DMA scratch 分片，数量级恢复）。 */
+                uint64_t run = 1;
+                while (b + run < bend) {
+                    const uint64_t nb_off = (b + run) * fb;
+                    if (offset > nb_off || end < nb_off + fb) break;
+                    ++run;
+                }
+                if (!m.io_.write_blocks(phys, run, user + (b_off - offset)))
+                    return RC_ERR_IO;
+                b += run;
                 continue;
             }
             if (is_new) {
@@ -527,6 +538,7 @@ int write_extent_domain(mount& m, uint64_t root, uint64_t d0, uint64_t d1,
             if (we > ws)
                 __builtin_memcpy(blk + (ws - b_off), user + (ws - offset), we - ws);
             if (!m.io_.write_block(phys, blk)) return RC_ERR_IO;
+            ++b;
         }
         cur = bend;
     }
@@ -1005,13 +1017,28 @@ int64_t file_pread(mount& m, const raven_Inode_t& in, uint64_t offset,
         uint64_t bend = rec.fblkbase + rec.length;
         if (bend > d1) bend = d1;
         const uint64_t rphys = extent_phys_of(rec);
-        for (uint64_t b = cur; b < bend; ++b) {
+        for (uint64_t b = cur; b < bend; ) {
             const uint64_t b_off = b * fb;
             const uint64_t lo = max_u64(offset, b_off);
             const uint64_t hi = min_u64(end, b_off + fb);
-            if (lo >= hi) continue;
+            if (lo >= hi) { ++b; continue; }
+            if (lo == b_off && hi == b_off + fb) {
+                /* 整块读：phys/逻辑/目标都连续 → 一次 read_blocks（与写路径对称） */
+                uint64_t run = 1;
+                while (b + run < bend) {
+                    const uint64_t nb_off = (b + run) * fb;
+                    if (offset > nb_off || end < nb_off + fb) break;
+                    ++run;
+                }
+                if (!m.io_.read_blocks(rphys + (b - rec.fblkbase), run,
+                                       dst + (b_off - offset)))
+                    return -RC_ERR_IO;
+                b += run;
+                continue;
+            }
             if (!m.io_.read_block(rphys + (b - rec.fblkbase), blk)) return -RC_ERR_IO;
             __builtin_memcpy(dst + (lo - offset), blk + (lo - b_off), hi - lo);
+            ++b;
         }
         cur = bend;
     }
