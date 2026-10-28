@@ -93,8 +93,9 @@ g++ -std=c++23 -g -O0 -I src/include -I /tmp/opencode/rfs-public \
 
 # TCG（M1 最终验收）
 # 本分支固定带 RAVENFS_NS：分支专属测试卷 ravenfs-data-rfsport.img
-# （UUID=73677232-1dff-4e88-b205-c95a75ac6177，与真盘 /mnt/huge_data 的
-#  5c9c74b8-... 刻意不同 → 分支构建在真机上只会"未找到 UUID"安全跳过）
+# （UUID=5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd —— 设计方 2026-10-28 定：
+#  与真盘 /mnt/huge_data、共享镜像 ravenfs-data.img **刻意同 UUID**，
+#  保持"同环境同标识"；镜像本体仍隔离，绝不写共享卷）
 RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
 
@@ -405,7 +406,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   · `src/tests/xxh64_stream_test.cpp` — 流式/一次性 XXH64 差分（见上）。
   · `src/tests/m1_sink_harness.cpp` — 真 sink 的宿主演练（normal/degrade/empty）。
   · `src/tests/m1_accept.sh` — 系统验收：每轮
-    `mk-ravenfs-ns.sh --force`（固定 UUID `73677232-…` 重建分支测试卷）+
+    `mk-ravenfs-ns.sh --force`（UUID `5c9c74b8-…`＝真盘/共享镜像同值，重建**分支**卷）+
     `Tools/tcg-trace/tcg-trace.sh --timeout 300`；断言串口
     `leave_with_log: sink rc=0` 与 `ravenfs sink: log persisted size=… xxh64=…`，
     再跑 readback 解析 len/hash 并与串口值比对；逐轮打印 RESULT 与结论，
@@ -611,12 +612,16 @@ inode 上限 = pieces×32 = 1024 —— 日志每天写一个新文件，约 100
 - **分支/worktree**：`init/trimmed-ravenfs` @ `../kernel-rfs-port`。WBS 各 W 项的
   commit 都落该分支，不污染 master；后续 W2+ 开发均在该 worktree。
 - **测试卷隔离**：分支专属镜像 `VMresources/ravenfs-data-rfsport.img`
- （`mk-ravenfs-ns.sh` + `RAVENFS_NS_IMG`/`RAVENFS_NS_UUID` 生成，UUID 固定
-  `73677232-1dff-4e88-b205-c95a75ac6177`，稀疏仅 ~1.3M）。与真盘
-  `/mnt/huge_data`（`5c9c74b8-...`）UUID 刻意不同 → 分支构建在真机启动只会
-  "未找到 UUID" 安全跳过，绝不 raw 写真卷。共享镜像 `ravenfs-data.img` 一字节
-  不动，master TCG/CI 行为不变。**本分支跑 TCG/CI 一律显式带
-  `RAVENFS_NS=…/ravenfs-data-rfsport.img`**（忘带 = 找不到卷红测试，无数据风险）。
+ （`mk-ravenfs-ns.sh` + `RAVENFS_NS_IMG`/`RAVENFS_NS_UUID` 生成，稀疏仅 ~1.3M）。
+  **UUID 与真盘 /mnt/huge_data 及共享镜像 `ravenfs-data.img` 相同**
+ （`5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd`）——设计方 2026-10-28 明确要求"环境
+  相似"，使 boot.cfg / 测试卷 / 真盘三处标识一致，避免"UUID 不匹配"造成假阴性。
+  隔离靠**镜像本体**而不是 UUID：分支 TCG/CI 一律显式带
+  `RAVENFS_NS=…/ravenfs-data-rfsport.img`，共享镜像一字节不动；忘带 = 落到共享
+  测试卷（仍是测试数据，不是真盘）。⚠️ 同 UUID 的代价：在真机上以裸机/直通方式
+  启动本构建会命中真盘，需自行确认分区的挂载状态。
+- **M1 验收脚本**：`src/tests/m1_accept.sh` 默认 `UUID` 同步为 `5c9c74b8-…`，
+  每轮仍用 `mk-ravenfs-ns.sh --force` 重建**分支镜像**，不碰共享卷。
 - **构建独占**：`initramfs-builder` 的 `PROJECT_ROOT` 缺省 = config 所在目录
  （config 不再写死绝对路径）；`tcg-trace.sh`/`kvm-run.sh`/`run-ci.sh` 的 kernel
   产物路径改为**脚本所在仓库根**（`REPO_ROOT`），`BASE` 只管共享资源
