@@ -157,11 +157,27 @@ public:
     int sync();
 
 private:
+    /**
+     * W5：被新 run 取代、但**尚未提交新 inode** 的旧物理区间。
+     * draft §5.1 的顺序是「新块标 used → 写数据 → inode 提交 → 再释放旧 run」；
+     * 句柄是 inode 的唯一提交点，所以旧 run 必须挂到句柄上，等 close/析构把
+     * inode 写回成功后再 free_run。定长数组：单线程世界，一次 open 生命周期内
+     * 换 run 的次数极少（每次追加尾贴成功都不产生替换）；溢出走即时释放兜底，
+     * 语义退化为“提前 free”，只影响极端崩溃窗口，不泄漏。
+     */
+    static constexpr uint32_t delayed_run_capacity = 32;
+    struct delayed_run {
+        uint64_t base   = 0;
+        uint64_t blocks = 0;
+    };
+
     /** “已打开文件表”的节点；d_ino 是 RBTree 的排序键（比较只看 d_ino）。 */
     struct file_t {
         uint64_t d_ino;        /* RBTree key：同一 inode 只允许一个句柄 */
         uint64_t cursor;       /* 顺序读写游标 */
         raven_Inode_t disk_data; /* 本句柄的 inode 映像；close 写回，无全局缓存 */
+        delayed_run delayed[delayed_run_capacity]; /* W5：待旧 run 释放账本 */
+        uint32_t    delayed_count = 0;
     };
 
     static int file_ino_cmp(const file_t& a, const file_t& b)

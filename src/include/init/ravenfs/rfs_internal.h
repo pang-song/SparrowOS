@@ -1,6 +1,6 @@
 #pragma once
 /**
- * rfs_internal.h — 裁剪版 RavenFS 的内部契约（W1：io / mount / inode）
+ * rfs_internal.h — 裁剪版 RavenFS 的内部契约（W1：io / geom / mount；W2：挂 allocator）
  *
  * 定位：
  *   · 只给 src/init/ravenfs/ 下的 .cpp 与宿主自测用，不进公共头；
@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include "init/core_hardwares/block_device.h"
 #include "init/ravenfs/rfs_platform.h"
+#include "init/ravenfs/rfs_alloc.h"
 #include "ravenfs/disk_struct_v2.0.h"
 #include "ravenfs/rc.hpp"
 
@@ -93,20 +94,64 @@ private:
     uint64_t     world_base_lba_ = 1;
 };
 
+struct mount;
+
+/**
+ * 延迟释放账本（W6）：extent 树 unmap / truncate 缩容 / 整树回收产生的物理区间。
+ *
+ * 纪律（draft §5.1）：新 inode 落盘之前绝不 free——先 inode 后 free。
+ *   · 数据面把待释放区间按 inode 索引挂在这里（不区分 direct run / 树节点）；
+ *   · entity 在 inode_write 成功之后 flush(ino)，此时旧引用已从盘面消失；
+ *   · 提交失败 / 卸载：drop()——只允许泄漏，绝不让盘上 inode 指向已 free 的块。
+ *
+ * 与 W5 的 `file_t.delayed[32]` 并存：那条路径是 direct 换 run 的定长账本；
+ * 本账本是动态的（extent 缩容可能涉及成百上千条记录），按 ino 分桶。
+ */
+struct pending_free {
+    uint64_t ino    = 0;   ///< 归属 inode（提交点分组）
+    uint64_t base   = 0;   ///< FS_block 基块
+    uint64_t blocks = 0;   ///< 块数
+};
+
+class pending_frees {
+public:
+    pending_frees() = default;
+    ~pending_frees() { drop(); }
+    pending_frees(const pending_frees&) = delete;
+    pending_frees& operator=(const pending_frees&) = delete;
+
+    /// 挂账一条区间（base/blocks 非零）。返回 false = 堆耗尽（区间未挂上）。
+    bool add(uint64_t ino, uint64_t base, uint64_t blocks);
+    /// 释放 ino 名下全部挂账（**调用前该 inode 必须已成功写回盘面**）。
+    void flush(mount& m, uint64_t ino);
+    /// 丢弃全部挂账（只泄漏，不提前 free）。
+    void drop();
+    /// 观察口（自测）：条目数 / 某 inode 的挂账块数
+    uint32_t count() const { return n_; }
+    uint64_t blocks_for(uint64_t ino) const;
+
+private:
+    bool grow();
+    pending_free* v_ = nullptr;
+    uint32_t n_   = 0;
+    uint32_t cap_ = 0;
+};
+
 /**
  * 一个已挂载卷的内部状态（entity 通过 pimpl 持有）。
- * W1 只做只读挂载：SB 三连验 + 几何 + block 位图 + root inode。
+ * W1：SB 三连验 + 几何 + root inode；W2：block 位图窗口分配器 + inode 数据面 fr；
+ * W6：延迟释放账本（extent 树 / punch / truncate）。
  */
 struct mount {
     io    io_;
     geom  g{};
     RavenSuperblock sb{};
-    /* block 位图走平台 DMA 分配（物理连续页），**不走 init 的 2MB 堆**：
-     * 32GiB 卷的位图是 256 块 = 1MiB，而挂载时 init 堆还要供 nvme::init_env
-     * 的控制器/PRP 缓冲，且 init.elf 的 operator new OOM 是 __builtin_trap()。 */
-    dma_mem  bitmap_mem{};           ///< 位图载体（平台分配，物理连续）
-    uint8_t* bitmap = nullptr;       ///< bitmap_mem.va 的字节视图
-    uint64_t bitmap_bytes = 0;
+    /* 分配器内存态（W2）：block 位图 = 单个 4K 窗口（平台 DMA 分配，物理连续，
+     * 不走 init 的 2MB 堆——32GiB 全量位图 1MiB 常驻曾是 W1 审核必修 1 的前兆）；
+     * mount 不再常驻全量位图，自检已降级为流式单页扫描（验完即弃）。 */
+    blk_allocator blk_alloc_;
+    fr_allocator  fr_alloc_;
+    pending_frees pending_;      ///< W6：inode 提交后再释放的物理区间
     bool     mounted = false;
 
     /**
@@ -116,14 +161,20 @@ struct mount {
      */
     bool boot(blk::device* dev, int* res);
 
-    /// 卸载：释放位图 + scratch。幂等。
+    /// 卸载：释放分配器内存态（含窗口页）+ scratch。幂等。
     void shutdown();
 
-    /// 析构即卸载（RAII）：避免持有者只 delete 不 shutdown 时漏掉位图/scratch。
+    /// 析构即卸载（RAII）：避免持有者只 delete 不 shutdown 时漏掉窗口/scratch。
     ~mount() { shutdown(); }
 
     uint64_t inode_count() const { return g.inode_pieces * inodes_per_piece; }
 };
+
+/**
+ * CRC32（反射多项式 0xEDB88320，与盘侧 mkfs/sbinfo 同算法）。
+ * SB 与 fr 快照共用；rfs_mount.cpp 提供定义。
+ */
+uint32_t crc32_compute(const void* data, uint64_t len);
 
 /**
  * inode 访问（W1：只支持 inode 数据面 direct 态）。

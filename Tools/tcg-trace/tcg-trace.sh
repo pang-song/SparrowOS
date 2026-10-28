@@ -23,7 +23,9 @@
 #     --stop-on RE  串口命中即停的正则（默认 'PANIC|##KSH_READY##|#WF#'）
 #     --fwcfg STR   追加 -fw_cfg（可重复）；如 'name=opt/sparrow/test,string=fonly'
 #     --repeat N     连跑 N 次，抓到任一异常样本即停（默认 1）
-#     --base DIR     仓库布局根（默认 /home/PS/PS_git/OS_pj_uefi）
+#     --base DIR     共享资源根（默认 /home/PS/PS_git/OS_pj_uefi；管 VMresources/
+#                    host_tools/edk2。⚠️ kernel 产物不走 BASE——固定取脚本所在
+#                    仓库根，worktree 里跑即验证该树的构建）
 #     --dump-always  连正常样本也转储（默认只对 PANIC/HANG/SIZECAP 转储）
 #     --dump-fault-only  仅对 guest 首爆冻结（RESULT=FAULT）转储（避开 AP 类噪声 panic）
 #     --skip-noise-re RE 串口命中该正则的样本判【噪声】(RESULT=NOISE)：不转储、不算异常、
@@ -89,6 +91,9 @@ done
 VM="$BASE/VMresources"
 MT="$BASE/host_tools/mtools/usr/bin"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # 供同目录 qmp-*.py 定位
+# kernel 产物（init.elf/initramfs.img/kernel.elf）固定取脚本所在仓库根：
+# BASE 只管共享资源。worktree 里跑 tcg-trace 即验证该树的构建，不串 master。
+REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 # 设备表：ESP(serial=beefdead) / Linux root(deadbeef) / RavenFS 整盘 NS(cafed00d, 32GiB 4Kn raw)
 ESP="$VM/efi_partion.img"
 RAVENFS_NS="${RAVENFS_NS:-$VM/ravenfs-data.img}"   # 32GiB RavenFS 整盘 NS（4Kn，无分区表）
@@ -136,7 +141,7 @@ if [ -z "$OUTDIR" ]; then
   else OUTDIR="$VM/traces"; fi
 fi
 mkdir -p "$OUTDIR"
-for f in "$MT/mcopy" "$VM/OVMF.fd" "$BASE/kernel/init.elf" "$BASE/kernel/initramfs.img" \
+for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$REPO_ROOT/initramfs.img" \
          "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS"; do
   [ -e "$f" ] || { echo "缺少: $f" >&2; \
                    [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
@@ -145,8 +150,8 @@ done
 
 stage_esp() {
   "$MT/mmd"   -i "$ESP@@$OFF" ::/EFI ::/EFI/BOOT 2>/dev/null || true
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$BASE/kernel/initramfs.img" ::/initramfs.img          >/dev/null
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$BASE/kernel/init.elf"       ::/init.elf               >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/initramfs.img" ::/initramfs.img          >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/init.elf"       ::/init.elf               >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$BOOTLOADER"                 ::/EFI/BOOT/BOOTX64.efi   >/dev/null
 }
 
@@ -230,7 +235,7 @@ run_one() {
         vmcore="$(du -h "$OUTDIR/$1.vmcore" 2>/dev/null | cut -f1)"
         if [ "$DO_MKCORE" -gt 0 ]; then
           if python3 "$SELF_DIR/vmcore-mkcore.py" "$OUTDIR/$1.vmcore" "$ser" \
-                     --kernel "$BASE/kernel/kernel.elf" --out "$OUTDIR/$1.core" \
+                     --kernel "$REPO_ROOT/kernel.elf" --out "$OUTDIR/$1.core" \
                      --report "$OUTDIR/$1.map-report.txt" 2>&1 | sed 's/^/  /'; then
             core="$(du -h "$OUTDIR/$1.core" 2>/dev/null | cut -f1)"
           else

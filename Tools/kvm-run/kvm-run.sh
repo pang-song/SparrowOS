@@ -42,7 +42,10 @@
 # =============================================================================
 set -uo pipefail
 
-BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"
+BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"   # 共享资源根（VMresources/host_tools/edk2）；kernel 产物走 REPO_ROOT
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 同 tcg-trace：kernel 产物固定取脚本所在仓库根，worktree 里跑即验证该树
+REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 QEMU_BIN="${QEMU_BIN:-/home/PS/PS_git/qemu/build/qemu-system-x86_64}"
 SMP="${SMP:-6}"
 CPU="${CPU:-host,+invtsc}"
@@ -79,7 +82,7 @@ done
 
 VM="$BASE/VMresources"
 MT="$BASE/host_tools/mtools/usr/bin"
-TCGDIR="$BASE/kernel/Tools/tcg-trace"      # 复用 QMP/转储/打捞 python 助手
+TCGDIR="$REPO_ROOT/Tools/tcg-trace"      # 复用 QMP/转储/打捞 python 助手
 # 设备表：ESP(serial=beefdead) / Linux root(deadbeef) / RavenFS 整盘 NS(cafed00d, 32GiB 4Kn raw)
 ESP="$VM/efi_partion.img"
 RAVENFS_NS="${RAVENFS_NS:-$VM/ravenfs-data.img}"   # 32GiB RavenFS 整盘 NS（4Kn，无分区表）
@@ -126,7 +129,7 @@ if [ -z "$OUTDIR" ]; then
   if [ -d "$(dirname "$STORE")" ]; then OUTDIR="$STORE/traces"; else OUTDIR="$VM/traces"; fi
 fi
 mkdir -p "$OUTDIR"
-for f in "$MT/mcopy" "$VM/OVMF.fd" "$BASE/kernel/init.elf" "$BASE/kernel/initramfs.img" \
+for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$REPO_ROOT/initramfs.img" \
          "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS"; do
   [ -e "$f" ] || { echo "缺少: $f" >&2; \
                    [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
@@ -135,8 +138,8 @@ done
 
 stage_esp() {
   "$MT/mmd"   -i "$ESP@@$OFF" ::/EFI ::/EFI/BOOT 2>/dev/null || true
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$BASE/kernel/initramfs.img" ::/initramfs.img        >/dev/null
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$BASE/kernel/init.elf"       ::/init.elf             >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/initramfs.img" ::/initramfs.img        >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/init.elf"       ::/init.elf             >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$BOOTLOADER"                 ::/EFI/BOOT/BOOTX64.efi >/dev/null
 }
 
@@ -198,12 +201,12 @@ run_one() {
       vmcore="$(du -h "$OUTDIR/$1.vmcore" 2>/dev/null | cut -f1)"
       if [ "$DO_MKCORE" -gt 0 ]; then
         if python3 "$TCGDIR/vmcore-mkcore.py" "$OUTDIR/$1.vmcore" "$ser" \
-                   --kernel "$BASE/kernel/kernel.elf" --out "$OUTDIR/$1.core" \
+                   --kernel "$REPO_ROOT/kernel.elf" --out "$OUTDIR/$1.core" \
                    --report "$OUTDIR/$1.map-report.txt" 2>&1 | sed 's/^/  /'; then
           core="$(du -h "$OUTDIR/$1.core" 2>/dev/null | cut -f1)"
           if [ "$DO_RING" -gt 0 ] && [ -e "$OUTDIR/$1.core" ]; then
             echo "  [ring] --- $RING_SYM ---"
-            python3 "$TCGDIR/ring-dump.py" "$OUTDIR/$1.core" --kernel "$BASE/kernel/kernel.elf" \
+            python3 "$TCGDIR/ring-dump.py" "$OUTDIR/$1.core" --kernel "$REPO_ROOT/kernel.elf" \
                     --symbol "$RING_SYM" --max-bytes "${RING_MAX_BYTES:-8192}" 2>&1 | sed 's/^/  [ring] /'
           fi
         else

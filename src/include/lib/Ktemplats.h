@@ -673,13 +673,16 @@ public:
         return node ? &node->data : nullptr;
     }
     // 按裸键查找（不构造完整 T 值），cmp(T&) → <0 / =0 / >0
+    // 2026-10-28 修正：cmp 是「当前节点 vs 目标键」的有序比较，cmp<0 = 当前节点更小
+    // ⇒ 目标在右子树（与 bst_insert 的 Compare(val, node)<0 → 左 保持同一序）。
+    // 旧实现在 ≥2 节点时方向相反，单节点用例（W4/W5 每次只开一个句柄）从未暴露。
     template<typename KeyCompare>
     T* find_by(KeyCompare cmp) {
         Node* cur = root;
         while (cur) {
             int c = cmp(cur->data);
             if (c == 0) return &cur->data;
-            cur = (c < 0) ? cur->left : cur->right;
+            cur = (c < 0) ? cur->right : cur->left;
         }
         return nullptr;
     }
@@ -689,7 +692,7 @@ public:
         while (cur) {
             int c = cmp(cur->data);
             if (c == 0) return &cur->data;
-            cur = (c < 0) ? cur->left : cur->right;
+            cur = (c < 0) ? cur->right : cur->left;
         }
         return nullptr;
     }
