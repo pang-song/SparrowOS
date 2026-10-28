@@ -148,6 +148,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | W2 | **完成（FS 层 + TCG）** | 单 4K 窗 + hint 分配器 + fr **主从双红黑树（忠实翻译上帝类，Ktemplats::RBTree）**；mount 拆位图常驻改流式自检；`occupy_tail` 前缀部分认领。宿主自测 64MiB 25 项 / 32GiB 13 项全 PASS（ASan/UBSan 零报告，含跨窗、脏窗淘汰回写、重挂载冷启动不重复发放、部分认领位图落盘核对、fr best-fit/幂等释放/邻接不合并）；`make init.elf` 零错误；TCG 到 `##KSH_READY##` |
 | W3 | **完成（FS 层 + TCG 系统测试）** | `rfs_dentry`：XXH64(seed=0，公开向量对拍) / 根叶 lookup（hash+逐字节名比较）/ insert 不分裂 / 建 inode guard+回滚。宿主 W3 七项 PASS + W2 回归 PASS（ASan/UBSan 零报告）；`make init.elf` 零错误；**系统测试走真实 `init_leave_with_log`→sink**：串口 `ravenfs sink: W3 dentry probe ok (lookup NOT_FOUND)` + `sink rc=-1` + `##KSH_READY##` |
 | W4 | **完成（FS 层 + TCG 系统测试）** | `entity`：open(create)/close/析构兜底/sync/truncate(0)；句柄表 `RBTree<file_t,file_ino_cmp>`（BUSY/错误码按 driver.hpp 契约）；read/write 等仍留 W5/W6 桩。宿主 w4 9 项 + w3/W2 回归全 PASS（ASan/UBSan 零报告）；`sbinfo` 独立核验 12 项 OK（`fr[0]={2,1022}`、crc/几何一致）；**系统测试走真实 `init_leave_with_log`→sink**：`W4 entity probe ok (create+close+remount hit)` + `sink rc=-1` + `##KSH_READY##` |
+| W5 | **完成（FS 层 + TCG 系统测试，含竞态归因）** | `rfs_file`：inline(160B)↔direct 全语义 pwrite/pread；direct `data_root`=块号原值；原地覆盖/尾锚定扩尾（occupy_tail）/部分认领回退/RMW/洞零垫底/失败回滚；entity 接线 read/write/pread/pwrite/lseek + truncate(0) 释放 run（延迟到 inode 提交后）。宿主 w5 12 项 PASS（含写字节 O(n) 证据：覆盖恒定、append ratio 1.00）+ W2–W4 回归 + ASan/UBSan 零报告；sbinfo 12 项 OK；系统测试三轮标记全绿（W3/W4/W5 + rc=-1 + KSH_READY） |
 
 ### TCG 记录（2026-10-28）
 
@@ -261,6 +262,28 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 - **系统测试三态**：W4 起 sink 真的落盘，重复 TCG 时 `/init.log` 已存在属预期；
   W3 探针改为三态（NOT_FOUND / 已存在 / FAILED）。验收流程固定为**每次重建分支
   测试卷**（`mk-ravenfs-ns.sh --force` + 固定 UUID），保证 W3 断言严格。
+
+### W5 审核记录（2026-10-28）
+
+- **盘上编码核对**（对照 god `direct_file_ops.cpp` / `ftype`）：inline 容量 160B；
+  形态判据 size 优先（≤160 inline；>160 && word1.direct → direct）；direct 的
+  `data_root` = **连续 run 的物理 FS_block 基块号原值**（不左移 12；左移只用于
+  extent_t.block_base）；direct 态无洞（新块必须零垫底）；EOF 短读不越界。
+- **实现要点**：inline→direct 分配失败零破坏；direct 原地覆盖不重拷；扩尾优先
+  `occupy_tail`；`got < 需求` 时**先归还已认领前缀再整文件换新 run**（direct 只能
+  一个连续 run，写前缀也会被整段重拷覆盖——W5 裁量点，已记录）；首尾块 RMW；
+  分片走 64KB scratch，不整文件入内存；旧 run 延迟到 inode 提交成功后才 free
+ （句柄私有账本 32 槽，溢出退化为即时释放=仅影响极端崩溃窗口）。
+- **O(n) 证据**（宿主设备写计数）：1MiB/2MiB 文件 64×4K 覆盖写字节均为 262144
+ （与文件大小无关）；8×64K append 写字节 524288，ratio 1.00，`data_root` 不变。
+- **系统测试冻结归因（重要）**：W5 全量运行 5/10 FAULT，master 基线 1/6；控制实验
+  ——跳过 W5 段 6/6 绿、仅去回读 2/6 故障 ⇒ 与 init 执行时长正相关。故障现场统一为
+  **#GP 落 `task::atomic_load_from`（ctx 指针 0x35… 垃圾）**，命中仓库已记录的既有
+  调度器竞态：`Docs/Debug/WRAITH/WRAITH.md` F2/MS-6（sched 与 kthread_common_save
+  的 iret 帧撕裂）、`Docs/Sched` S-71（`atomic_load_from` iret 帧完整性，状态待测🟡）。
+  ⇒ 判定为**内核侧既有竞态**（W5 只是拉长 init、提高暴露率），不是 FS 内存破坏；
+  FS 每次运行均成功（写+抽样回读全绿）。**M1 验收口径**建议：多轮取 KSHELL 且
+  W3–W7 标记全绿；内核 AP/sched 竞态另行立项（超出 trimmed FS 范围）。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

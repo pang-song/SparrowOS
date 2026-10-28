@@ -12,8 +12,13 @@
  * flush），再构造**另一个 entity**（= 重挂载）open 同一路径，必须命中。命中即
  * 证明 entity 的 open/close/sync 不是内存里自说自话，dentry + inode 真的落了盘。
  *
- * 仍**故意返回 -1**：文件数据读写路径（W5/W6）未接线，载荷一个字节都没落盘；
- * 返回 0 会被上层当成“日志已持久化”，那是假的。W7 才允许返回 0。
+ * W5 追加**文件数据面**探针：truncate(0) → pwrite 88B 头（inline）→ pwrite 全部
+ * payload（触发 inline→direct 迁出 + 大块 direct 写）→ close + sync →
+ * **重挂载新 entity** 后抽样 pread（头 88B / 首 4K / 末 4K / 中间 4K）逐字节比对。
+ * 这证明 W5 的数据块、data_root、size 真的落盘且读回一致。
+ *
+ * 仍**故意返回 -1**：W5/W6 数据面已接线，但 M1 的最终验收（rc=0 + 宿主全量读回
+ * 比对）在 W7；此刻返回 0 会被上层当成“日志已完整持久化”，按纪律不谎报。
  *
  * 挂载生命周期纪律：W3 的 rfs::mount 先 shutdown，W4 再用 entity 的全新挂载
  * 生命周期；两者不并存（同一卷不允许两个写者，位图窗口 / fr 内存态会互相打脸）。
@@ -26,6 +31,19 @@
 #include "init/ravenfs/rfs_dentry.h"
 #include "init/ravenfs/rfs_platform.h"
 #include "init/util/printk.h"
+
+namespace {
+
+bool bytes_equal(const void* a, const void* b, uint64_t n)
+{
+    const uint8_t* x = static_cast<const uint8_t*>(a);
+    const uint8_t* y = static_cast<const uint8_t*>(b);
+    for (uint64_t i = 0; i < n; ++i)
+        if (x[i] != y[i]) return false;
+    return true;
+}
+
+} // namespace
 
 extern "C" __attribute__((weak))
 int init_leave_with_log_sink(const leave_with_log_header* hdr,
@@ -129,6 +147,122 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         rfs::platform_log("ravenfs sink: W4 entity probe ok (create+close+remount hit)");
     }
 
-    /* W4：文件数据写路径未接线 —— 不谎报成功 */
+    /* ══ W5 系统测试探针：inline + direct 文件数据面 ══
+     * ① entity#1：truncate(0) → pwrite 88B 头（inline 态）→ pwrite 全部 payload
+     *    （inline→direct 迁出 + direct 大块写）→ close（inode 提交）→ sync；
+     * ② entity#2：重挂载 → open → 抽样 pread（头/首 4K/末 4K/中间 4K）逐字节比对。 */
+    bool w5_ok = true;
+    uint8_t hdr_bytes[88];
+    /* 头取法：优先 hdr 结构体前 88B（sizeof(leave_with_log_header)==88）；
+     * hdr 为空时退化为 payload 前 88B（任务允许两种取法，探针只需稳定参照）。 */
+    if (hdr != nullptr) {
+        __builtin_memcpy(hdr_bytes, hdr, 88);
+    } else if (payload != nullptr && payload_bytes >= 88) {
+        __builtin_memcpy(hdr_bytes, payload, 88);
+    } else {
+        rfs::platform_log("ravenfs sink: W5 header source unavailable");
+        w5_ok = false;
+    }
+
+    if (w5_ok) {
+        int eres = RC_ERR_STATE;
+        ravenfs_entity_t fs(target, &eres);
+        if (eres != RC_OK) {
+            rfs::platform_log("ravenfs sink: W5 entity mount#1 failed res=%d", eres);
+            w5_ok = false;
+        } else {
+            living_file_t f = fs.open("/init.log");
+            if (!f.valid()) {
+                rfs::platform_log("ravenfs sink: W5 open failed err=%d", f.err);
+                w5_ok = false;
+            } else {
+                const int trc = fs.truncate(f, 0);       /* 前次运行残留 → 空文件 */
+                const int64_t w1 = (trc == 0) ? fs.pwrite(f, hdr_bytes, 88, 0) : -1;
+                const int64_t w2 =
+                    (w1 == 88 && payload_bytes > 0 && payload != nullptr)
+                        ? fs.pwrite(f, payload, payload_bytes, 88)
+                        : 0;
+                const int crc = fs.close(f);             /* inode 提交点 */
+                const int src = fs.sync();               /* 位图 → fr → SB → flush */
+                bool hw = (trc == 0) && (w1 == 88) && (crc == 0) && (src == 0);
+                if (payload_bytes > 0)
+                    hw = hw && (payload != nullptr) &&
+                         (w2 == (int64_t)payload_bytes);
+                if (!hw) {
+                    rfs::platform_log("ravenfs sink: W5 write failed trc=%d w1=%ld w2=%ld "
+                                      "close=%d sync=%d",
+                                      trc, (long)w1, (long)w2, crc, src);
+                    w5_ok = false;
+                }
+            }
+        }
+    }
+
+    if (w5_ok) {
+        int eres = RC_ERR_STATE;
+        ravenfs_entity_t fs(target, &eres);
+        if (eres != RC_OK) {
+            rfs::platform_log("ravenfs sink: W5 entity mount#2 failed res=%d", eres);
+            w5_ok = false;
+        } else {
+            living_file_t f = fs.open("/init.log");
+            if (!f.valid()) {
+                rfs::platform_log("ravenfs sink: W5 remount open failed err=%d", f.err);
+                w5_ok = false;
+            } else {
+                uint8_t sample[4096];
+                bool hw = true;
+                const int64_t fsize = fs.lseek(f, 0, ravenfs_entity_t::seek_end);
+                if (fsize != (int64_t)(88 + payload_bytes)) {
+                    rfs::platform_log("ravenfs sink: W5 size mismatch got=%ld want=%lu",
+                                      (long)fsize, (unsigned long)(88 + payload_bytes));
+                    hw = false;
+                }
+                /* 头 88B */
+                if (hw) {
+                    if (fs.pread(f, sample, 88, 0) != 88 ||
+                        !bytes_equal(sample, hdr_bytes, 88))
+                        hw = false;
+                }
+                /* 首 4K（payload 起点 = 文件偏移 88） */
+                uint64_t n1 = (payload_bytes < 4096) ? payload_bytes : 4096;
+                if (hw && n1 > 0) {
+                    if (fs.pread(f, sample, n1, 88) != (int64_t)n1 ||
+                        !bytes_equal(sample, payload, n1))
+                        hw = false;
+                }
+                /* 末 4K */
+                if (hw && payload_bytes > 0) {
+                    const uint64_t st = (payload_bytes > 4096) ? payload_bytes - 4096 : 0;
+                    const uint64_t n2 = payload_bytes - st;
+                    if (fs.pread(f, sample, n2, 88 + st) != (int64_t)n2 ||
+                        !bytes_equal(sample,
+                                     static_cast<const uint8_t*>(payload) + st, n2))
+                        hw = false;
+                }
+                /* 中间 4K（对齐采样） */
+                if (hw && payload_bytes > 8192) {
+                    uint64_t mid = (payload_bytes / 2) & ~(uint64_t)4095;
+                    if (mid + 4096 > payload_bytes) mid -= 4096;
+                    if (fs.pread(f, sample, 4096, 88 + mid) != 4096 ||
+                        !bytes_equal(sample,
+                                     static_cast<const uint8_t*>(payload) + mid, 4096))
+                        hw = false;
+                }
+                const int crc = fs.close(f);
+                if (crc != 0) hw = false;
+                if (!hw) {
+                    rfs::platform_log("ravenfs sink: W5 readback mismatch");
+                    w5_ok = false;
+                }
+            }
+        }
+    }
+
+    if (w5_ok) {
+        rfs::platform_log("ravenfs sink: W5 file probe ok (inline+direct, readback match)");
+    }
+
+    /* W5：数据面已接线，但 M1 的 rc=0 + 宿主全量读回比对是 W7 —— 仍不谎报成功 */
     return -1;
 }
