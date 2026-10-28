@@ -89,10 +89,14 @@ g++ -std=c++23 -g -O0 -I src/include -I /tmp/opencode/rfs-public \
 /tmp/opencode/rfs_selftest /tmp/opencode/rfs64.img
 
 # TCG（M1 最终验收）
-Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
+# 本分支固定带 RAVENFS_NS：分支专属测试卷 ravenfs-data-rfsport.img
+# （UUID=73677232-1dff-4e88-b205-c95a75ac6177，与真盘 /mnt/huge_data 的
+#  5c9c74b8-... 刻意不同 → 分支构建在真机上只会"未找到 UUID"安全跳过）
+RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
+  Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
 
 # 宿主读回
-../ravenfs/tools/sbinfo/sbinfo VMresources/ravenfs-data.img
+../ravenfs/tools/sbinfo/sbinfo /home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img
 ```
 
 ---

@@ -24,7 +24,7 @@
     "kshell.frontend": 1,
     "init.leave_with_log":1,
     "init.log.gop": 1,
-    "init.leave_with_log.target_partition_uuid":"5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd"
+    "init.leave_with_log.target_partition_uuid":"73677232-1dff-4e88-b205-c95a75ac6177"
   },
   "out_put_path": {
     "src_base": "${PROJECT_ROOT}",
