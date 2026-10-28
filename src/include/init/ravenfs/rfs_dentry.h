@@ -48,6 +48,30 @@ inline constexpr uint32_t dentry_leaf_entries_max = 126;
  */
 uint64_t xxh64_seed0(const void* data, uint64_t len);
 
+/**
+ * 流式 XXH64（seed = 0）—— 与 xxh64_seed0 **同一算法、逐位等价**：
+ * 把同一字节流按任意分段依次 update，digest 结果 == xxh64_seed0(整段, len)。
+ *
+ * 用途（W7）：M1 的日志哈希要覆盖「88B 头 ‖ 2MiB payload」，而这两段内存
+ * 不连续（头在栈、payload 是 ring_log 缓冲）；init 堆只有 2MiB，纪律又禁止
+ * 整文件缓冲（draft §5.4），因此必须流式累加。状态 96B，纯值类型，可放栈上。
+ */
+struct xxh64_state {
+    uint64_t total_len = 0;   ///< 已喂入字节总数
+    uint64_t v[4]      = {0, 0, 0, 0}; ///< 四条 lane 累加器
+    uint8_t  mem[32]   = {};  ///< 不足 32B 的尾块暂存
+    uint32_t memsize   = 0;   ///< mem 内有效字节数
+};
+
+/// 复位为 seed = 0 的初始态（与 xxh64_seed0 的起点一致）。
+void xxh64_reset(xxh64_state* st);
+
+/// 喂入一段字节流；data 可为空（len == 0 时），st 为空则 no-op。
+void xxh64_update(xxh64_state* st, const void* data, uint64_t len);
+
+/// 取摘要（不消耗状态；可重复调用得同一值）。
+uint64_t xxh64_digest(const xxh64_state* st);
+
 /// 名字哈希：对 NUL 结尾名字的 strlen 字节做 xxh64_seed0。
 uint64_t dentry_name_hash(const char* name);
 

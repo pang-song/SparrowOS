@@ -150,6 +150,7 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | W4 | **完成（FS 层 + TCG 系统测试）** | `entity`：open(create)/close/析构兜底/sync/truncate(0)；句柄表 `RBTree<file_t,file_ino_cmp>`（BUSY/错误码按 driver.hpp 契约）；read/write 等仍留 W5/W6 桩。宿主 w4 9 项 + w3/W2 回归全 PASS（ASan/UBSan 零报告）；`sbinfo` 独立核验 12 项 OK（`fr[0]={2,1022}`、crc/几何一致）；**系统测试走真实 `init_leave_with_log`→sink**：`W4 entity probe ok (create+close+remount hit)` + `sink rc=-1` + `##KSH_READY##` |
 | W5 | **完成（FS 层 + TCG 系统测试，含竞态归因）** | `rfs_file`：inline(160B)↔direct 全语义 pwrite/pread；direct `data_root`=块号原值；原地覆盖/尾锚定扩尾（occupy_tail）/部分认领回退/RMW/洞零垫底/失败回滚；entity 接线 read/write/pread/pwrite/lseek + truncate(0) 释放 run（延迟到 inode 提交后）。宿主 w5 12 项 PASS（含写字节 O(n) 证据：覆盖恒定、append ratio 1.00）+ W2–W4 回归 + ASan/UBSan 零报告；sbinfo 12 项 OK；系统测试三轮标记全绿（W3/W4/W5 + rc=-1 + KSH_READY） |
 | W6 | **完成（FS 层 + TCG 系统测试）** | extent B+tree（8K 节点/337 阶/欠载 168）：map 四形态 + 跨叶融合、unmap full/head/tail/mid、欠载平衡/根收缩完整移植；`punch_hole`、通用 `truncate`（缩容/稀疏扩容/回迁 inline/坍缩 direct）、direct→extent 零拷贝迁移。宿主 w6 14 项 + w2–w5 回归全 PASS（ASan/UBSan 零报告；depth2 树证据）；系统测试串口 W6 三标记 + rc=-1 + `##KSH_READY##` |
+| W7 | **完成（FS 层 + 宿主全链路；M1 现场验收 PASS）** | `leave_with_log_sink` 从 W1–W6 分段探针**收敛为唯一正式路径**：挂载 → open/create `/init.log` → truncate(0) → pwrite 88B 头 + 全部 payload → close → sync → **64KiB 分块全量回读逐字节比对** → 打印 `ravenfs sink: log persisted size=… xxh64=…` 并返回 **0**。为覆盖不连续的「88B 头 ‖ 2MiB payload」新增流式 `rfs::xxh64_state`（与 `xxh64_seed0` 逐位等价，宿主对拍）。宿主证据：真 sink 对 64MiB / 32GiB fresh 卷均 rc=0、size=2097240、hash 与独立一次性哈希一致；宿主 readback 工具读回同 len/hash（退出码 0）；w2(64MiB+32GiB)/w3/w4/w5/w6 回归 PASS、ASan/UBSan 零报告；`make init.elf` 零错误。TCG 端到端（`src/tests/m1_accept.sh` 多轮取 KSHELL + 串口/读回比对）待主会话执行；**M1 现场验收 PASS**：`m1_accept.sh -n 3` → 3/3 `KSHELL`，逐轮串口 `size=2097240` 与宿主 `READBACK` len/xxh64 逐位一致（三轮 hash 各异 ⇒ 当轮真实 ring_log 内容）；`sbinfo` 12 项 OK |
 
 ### TCG 记录（2026-10-28）
 
@@ -323,6 +324,131 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 - **系统测试**：TCG 首轮即 KSHELL（W6 碎片化标记 + extent shape + readback/punch/
   truncate 标记全绿 + rc=-1）。内核侧 S-71 竞态见
   `Docs/Debug/BUG_ap_bringup_iret_race.md`（master 树）。
+
+### W7 / M1 审核记录（2026-10-28）
+
+- **sink 收敛为单一路径（开发脚手架清出生产代码）**：W1 挂载探针、W3 dentry 探针、
+  W4 entity 生命周期探针、W5 inline/direct 探针、W6 碎片化 + extent + punch/truncate
+  探针全部从 `src/init/util/leave_with_log_sink.cpp` 移除，只保留唯一正式路径；
+  探针的完整演进在 git log（b8d4440/a2b05c2/54ec270/885ca97），不再进生产代码。
+  探针独有能力的归属：dentry/entity/inline+direct/extent/punch/truncate 的形状与
+  失败原子性由宿主自测（w3–w6）覆盖；真机盘面的 SB/几何/位图/dentry 路由由 W1–W6
+  的 TCG 记录锁定；M1 只关心「日志正确落到 `/init.log` 且能读回」，因此 sink 里不再
+  重复造这些断言，**也顺带缩短了 init 时长**（S-71 暴露率的正相关因子）。
+
+- **sink 最终行为表**（`init_leave_with_log_sink`，仍 `extern "C" weak`）：
+
+  | 步骤 | 行为 | 失败返回 |
+  |---|---|---|
+  | ① `ravenfs_entity_t(target, &res)` | 挂载（SB 三连验/几何/位图自检/inode 面/root inode） | 打印 `挂载失败 res=…`，返回 `-res`（`res==0` 时防御性按 `RC_ERR_STATE`，绝不翻译成 0） |
+  | ② `open("/init.log")` | 命中即打开；未命中由 dentry 层创建 REGULAR | 返回 `f.err`（`-RC_ERR_*`） |
+  | ③ `truncate(file, 0)` | 丢弃上次运行残留（形态回落 inline） | 返回 `-RC_ERR_*`（先 close 让 inode 落一个自洽旧态） |
+  | ④ `pwrite` 88B 头 + `pwrite` 全部 payload | inline→direct；卷碎片化时数据面自行走 extent；分片走 64KiB scratch | 短写 → `-RC_ERR_IO` |
+  | ⑤ `close` → `sync()` | inode 唯一提交点；位图→fr→SB→flush | 返回 `-RC_ERR_*` |
+  | ⑥ 全量回读校验 | 重新 open（从盘读 inode）+ 64KiB 分块 pread 逐字节比对「88B 头 ‖ payload」；size 也核 | 打印 `ravenfs sink: verify mismatch at off=<绝对偏移>` / `verify size=…` / `verify short read …`，返回负值 |
+  | ⑦ 成功行 + 返回 0 | `ravenfs sink: log persisted size=<88+payload> xxh64=<16位hex>` | — |
+
+  `hdr == nullptr` 时头退化为 payload 前 88B 并打一行注明（任务允许的两种头取法）；
+  `payload == nullptr && payload_bytes != 0`、`payload_bytes` 溢出 int64 一律在挂载前拒绝。
+
+- **hash 定义（sink 与宿主工具同口径）**：`XXH64(seed = 0)` over **文件全文**，即
+  「88B 头在前 ‖ 全部 payload 紧随」；`size = 88 + payload_bytes`。宿主 readback
+  对读回全文算同一值，因此串口行与 `READBACK` 行可直接逐位比对。
+- **为什么新增流式 XXH64（不做整文件缓冲）**：头在栈上、payload 是 ring_log 的 2MiB
+  缓冲，两段内存不连续；init 堆仅 2MiB 且 draft §5.4 禁止整文件入内存，一次性
+  `xxh64_seed0` 无法覆盖拼接内容。实现上加的是 `rfs::xxh64_state`
+  （`rfs_dentry.{h,cpp}`：reset/update/digest，96B 状态、纯值类型），**不是另起一套
+  哈希**：`src/tests/xxh64_stream_test.cpp` 用公开向量（`""`/`"a"`/`"abc"`）+
+  长度 0..200 全扫 × 4 种切分（1B/7B/32B/63B）+ 4K/64K/2MiB × 4096B·88B 分段·
+  两段不连续，全部与 `xxh64_seed0` 逐位一致（ASan/UBSan 零报告）。`xxh64_seed0`
+  本身一字节未改，dentry 名字哈希回归面不变。
+
+- **M1 硬指标达成证据（宿主侧，已实测）**：
+  · `make init.elf -j"$(nproc)"` 零错误；`nm init.elf` 确认
+    `W init_leave_with_log_sink`、`rfs::xxh64_reset/update/digest` 均在链接产物里
+    （weak 但仍定义 ⇒ `leave_with_log.cpp` 的空弱符号判定不会误判"未接线"）。
+  · **宿主真 sink 演练**（`src/tests/m1_sink_harness.cpp`，链接生产
+    `leave_with_log_sink.cpp`，不 mock）：64MiB fresh 卷与 32GiB fresh 卷上
+    `rc=0`、`size=2097240`（88 + 2MiB）、`xxh64=48092fd3c6b23b8b`，与工具内独立的
+    一次性 `xxh64_seed0`（连续副本）**完全相同**；重复运行同卷（open 已存在 +
+    truncate(0)）结果一致。
+  · **宿主读回**（`src/tests/ravenfs_readback_verify.cpp`，只读挂载）：
+    `READBACK len=2097240 xxh64=48092fd3c6b23b8b`，带期望值参数时退出码 0；
+    故意给错 len / 错 hash 时退出码 1（负例已验）。
+  · **边界**：`hdr == nullptr` 退化分支（头取 payload 前 88B）与 `payload_bytes == 0`
+    （只写 88B 头）两种模式均 rc=0，读回 len/hash 与独立期望一致。
+  · **失败不谎报（负例实测）**：harness 的 `corrupt` 模式在 payload 写完之后、回读
+    阶段的一次设备读里翻一个字节 → sink 打印
+    `ravenfs sink: verify mismatch at off=393233`、返回 `-12`（`-RC_ERR_STATE`），
+    **不打印** `log persisted` 行；harness 退出码 1（负例预期）。
+  · **形态无关性**：fresh 64MiB / 32GiB 卷上 `/init.log` 落成 **direct**
+    （32GiB：`direct_bit=1 data_root=580`）；把 64MiB 卷按 stride=3 打碎
+    （占 5436 块，无 ≥2 块连续段）后同一 sink 走 **extent**
+    （`direct_bit=0 data_root=70`，即映射树根），`rc=0`、hash 不变，
+    `rfs_readback` 对两种形态都读回一致 —— 分块回读在 direct 与 extent 两种
+    形态下都验过。
+  · **回归**：w2（64MiB 25 项 + 32GiB 13 项）/ w3 / w4 / w6 全 PASS，w5 在
+    fresh 镜像上 PASS（其中 1 张镜像触发 5a 的既有测试脆弱性，见下条），
+    ASan/UBSan 全程零报告。
+  · **未覆盖（交主会话 TCG）**：真 NVMe 路径、init.elf 现场、`##KSH_READY##`、
+    以及「串口值与宿主读回值是同一份盘上数据」的端到端闭环 —— 由
+    `src/tests/m1_accept.sh` 多轮取证。
+
+- **验收工具与口径**（都是工作区文件，`src/tests/` 受 gitignore，见 §7）：
+  · `src/tests/ravenfs_readback_verify.cpp` — 只读读回：
+    `rfs_readback <img> [expect_len] [expect_xxh64]`，打印
+    `READBACK len=%lu xxh64=%016lx`，不匹配退出码 1；编译命令写在文件头
+    （与 selftest 同 g++/ASan 口径，含 `rfs_extent.cpp`）。
+  · `src/tests/xxh64_stream_test.cpp` — 流式/一次性 XXH64 差分（见上）。
+  · `src/tests/m1_sink_harness.cpp` — 真 sink 的宿主演练（normal/degrade/empty）。
+  · `src/tests/m1_accept.sh` — 系统验收：每轮
+    `mk-ravenfs-ns.sh --force`（固定 UUID `73677232-…` 重建分支测试卷）+
+    `Tools/tcg-trace/tcg-trace.sh --timeout 300`；断言串口
+    `leave_with_log: sink rc=0` 与 `ravenfs sink: log persisted size=… xxh64=…`，
+    再跑 readback 解析 len/hash 并与串口值比对；逐轮打印 RESULT 与结论，
+    **任一轮 `RESULT=KSHELL` 且校验通过即整体通过**（`-n` 默认 3 轮）。
+- **多轮口径与 S-71 竞态引用（不把内核 bug 混进 FS 验收）**：内核侧 AP bringup /
+  调度器 iret 帧竞态（`Docs/Debug/BUG_ap_bringup_iret_race.md`，master 树；
+  对应 `Docs/Sched` S-71 🟡、`WRAITH.md` F2/MS-6）在 TCG 下随 init 时长上升而
+  提高冻结率（纯空转即可复现，与 FS 无关）。因此 W7/M1 的系统验收按
+  **「N 轮中取到 KSHELL 且该轮串口+读回全部校验通过」** 判定，脚本逐轮记录
+  FAULT 轮并注明归因，不把 FAULT 当成 FS 失败、也不把 FS 通过写成内核已修。
+
+- **已知/待办**：
+  · **TCG/M1 现场取证待主会话**：`src/tests/m1_accept.sh -n 3`（前置
+    `make init.elf && make initramfs`）。本轮未跑 TCG（任务分工），因此 §0 M1
+    的「init.elf 正常启动到 `##KSH_READY##`」一项尚无本轮新证据。
+  · **w5 5a 的既有测试脆弱性（非 W7 回归，数据正确性未受影响）**：首轮 w5 回归
+    在 fresh 镜像上 5a FAIL（`append write-bytes ratio=1.63`），同一二进制在随后
+    9 张 fresh 64MiB 镜像上 9/9 PASS（ratio 1.00、data_root 不变）。根因是 W5
+    用例的"8 次重写换 run"**假设 hint 跨挂载前移**，而 W2 契约是「hint 初值 =
+    数据区首块」（`rfs_alloc.cpp:48`）—— 每次新 entity 挂载 hint 复位，重写并不
+    改变首个空闲块。而首个空闲块是「从数据区首块顺扫的第一块」，它可能落进前序
+    用例（1MB/2MB 文件、被替换的 run、truncate 释放的区间）留下的**空洞**里，
+    也可能紧邻 mkfs 的 Backup SB；一旦「该 run 起的 17 块」（1 旧块 + 8×64K 追加
+    窗口）不连续空闲，首次追加就走"新 run + 拷旧数据"→ `data_root` 变化 → 该断言
+    FAIL（现场 ratio=1.63 与"窗口里两处不连续、发生两次整段换 run"的算术吻合），
+    而读回内容仍逐字节正确。
+    隔离实验（/tmp，不入库）：人为占住 base+1/base+5/base+9 任一位置，
+    append 0 即整段换 run（base 67→69/73/77）、ratio 1.01、数据一致 —— 与现场
+    同族。**建议**由设计方决定是否给 5a 加硬化（改成"在单个挂载内推进 hint"
+    或"显式挑 17 块连续空闲窗"），W7 不动 W5 用例。
+  · 裁量点：回读缓冲用 **64KiB BSS 静态**（不占 init 栈、不占 2MiB 堆；
+    单线程世界无重入），而非栈上大缓冲；失败路径一律先 close 让已写数据落一个
+    自洽旧态，再返回负值（不谎报、不留半提交 inode）。
+
+
+- **M1 现场验收结果（2026-10-28，主会话执行）**：`src/tests/m1_accept.sh -n 3`
+  ——每轮固定 UUID 重建测试卷 → TCG（`--timeout 300`）→ 串口断言
+  `sink rc=0` + `log persisted size=… xxh64=…` → 宿主 `ravenfs_readback_verify`
+  读回 `/init.log` 并与串口值比对：
+  · 3/3 轮 `RESULT=KSHELL`，`KSHELL=3/3 FAULT=0/3 PASS=3/3` → **M1 验收 PASS**；
+  · 三轮 `size=2097240`（88 + 2MiB payload），xxh64 分别
+    `fe37bd4dfdad603c` / `2992aabe0f76c49e` / `bb863814edc5f05d` —— **每轮不同**
+    （ring_log 内容随启动变化），且每轮串口值 = 宿主读回值；
+  · `sbinfo` 独立核验 12 项 OK（SB/位图/fr/dentry 几何一致）；
+  · 说明：宿主的"逐字节比对"以「全文 XXH64 + 长度」实现（init 侧另做了**逐字节**
+    全量比对，任何不一致即返回负值并打 `verify mismatch at off=…`）。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

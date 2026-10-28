@@ -277,6 +277,128 @@ uint64_t dentry_name_hash(const char* name)
     return xxh64_seed0(name, name_length(name));
 }
 
+/* ── 流式 XXH64：与 xxh64_seed0 同一套 round/merge/tail，只是把「一次算完」
+ *     拆成「累加 32B 条带 + 尾块暂存」。分段喂入与整段一次算逐位等价（宿主
+ *     src/tests/xxh64_stream_test.cpp 用多组长度/切分点对拍）。 ── */
+namespace {
+
+inline void xxh64_stripe(xxh64_state* st, const uint8_t* p)
+{
+    st->v[0] = xxh_round(st->v[0], load_le64(p));
+    st->v[1] = xxh_round(st->v[1], load_le64(p + 8));
+    st->v[2] = xxh_round(st->v[2], load_le64(p + 16));
+    st->v[3] = xxh_round(st->v[3], load_le64(p + 24));
+}
+
+inline void xxh64_tail_copy(xxh64_state* st, const uint8_t* p, uint64_t n)
+{
+    for (uint64_t i = 0; i < n; ++i) st->mem[i] = p[i];
+    st->memsize = (uint32_t)n;
+}
+
+} // namespace
+
+void xxh64_reset(xxh64_state* st)
+{
+    if (st == nullptr) return;
+    st->total_len = 0;
+    st->v[0] = prime64_1 + prime64_2;   /* seed(0) + P1 + P2，与 one-shot 同起点 */
+    st->v[1] = prime64_2;
+    st->v[2] = 0;
+    st->v[3] = 0 - prime64_1;
+    st->memsize = 0;
+    for (uint32_t i = 0; i < 32; ++i) st->mem[i] = 0;
+}
+
+void xxh64_update(xxh64_state* st, const void* data, uint64_t len)
+{
+    if (st == nullptr || len == 0) return;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    if (p == nullptr) return;
+
+    st->total_len += len;
+
+    /* 尾块还没攒满 32B：继续攒（严格小于，等于 32B 时要走条带） */
+    if ((uint64_t)st->memsize + len < 32) {
+        for (uint64_t i = 0; i < len; ++i) st->mem[st->memsize + i] = p[i];
+        st->memsize += (uint32_t)len;
+        return;
+    }
+
+    /* 先补齐上一个尾块并算掉 */
+    if (st->memsize != 0) {
+        const uint32_t fill = 32 - st->memsize;
+        for (uint32_t i = 0; i < fill; ++i) st->mem[st->memsize + i] = p[i];
+        xxh64_stripe(st, st->mem);
+        p += fill;
+        len -= fill;
+        st->memsize = 0;
+    }
+
+    /* 剩下的不足一条带 → 全部进尾块 */
+    if (len < 32) {
+        xxh64_tail_copy(st, p, len);
+        return;
+    }
+
+    /* 整条带批量消耗；末段 < 32B 留作尾块 */
+    const uint8_t* const limit = p + len - 32;
+    while (p <= limit) {
+        xxh64_stripe(st, p);
+        p += 32;
+    }
+    xxh64_tail_copy(st, p, (uint64_t)(limit + 32 - p));
+}
+
+uint64_t xxh64_digest(const xxh64_state* st)
+{
+    if (st == nullptr) return 0;
+
+    uint64_t h64;
+    if (st->total_len >= 32) {
+        h64 = rotl64(st->v[0], 1) + rotl64(st->v[1], 7) + rotl64(st->v[2], 12) +
+              rotl64(st->v[3], 18);
+        h64 = xxh_merge(h64, st->v[0]);
+        h64 = xxh_merge(h64, st->v[1]);
+        h64 = xxh_merge(h64, st->v[2]);
+        h64 = xxh_merge(h64, st->v[3]);
+    } else {
+        h64 = prime64_5;                       /* seed(0) + P5 */
+    }
+
+    h64 += st->total_len;
+
+    const uint8_t* p   = st->mem;
+    const uint8_t* end = p + st->memsize;
+
+    while (p + 8 <= end) {
+        uint64_t k1 = load_le64(p);
+        k1 *= prime64_2;
+        k1 = rotl64(k1, 31);
+        k1 *= prime64_1;
+        h64 ^= k1;
+        h64 = rotl64(h64, 27) * prime64_1 + prime64_4;
+        p += 8;
+    }
+    if (p + 4 <= end) {
+        h64 ^= (uint64_t)load_le32(p) * prime64_1;
+        h64 = rotl64(h64, 23) * prime64_2 + prime64_3;
+        p += 4;
+    }
+    while (p < end) {
+        h64 ^= (uint64_t)(*p) * prime64_5;
+        h64 = rotl64(h64, 11) * prime64_1;
+        ++p;
+    }
+
+    h64 ^= h64 >> 33;
+    h64 *= prime64_2;
+    h64 ^= h64 >> 29;
+    h64 *= prime64_3;
+    h64 ^= h64 >> 32;
+    return h64;
+}
+
 /* ════════════════════════════════════════════════════════════════
  * 根叶 lookup
  * ════════════════════════════════════════════════════════════════ */
