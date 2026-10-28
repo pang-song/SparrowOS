@@ -113,6 +113,9 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | punch_hole / truncate 通用 | **推迟**；只做 `truncate(0)` | dump 前重置；punch 是运维接口 |
 | 512e | **推迟**；只保证 4Kn（保留按 LBS 换算的代码） | 当前 32GiB NS 是 4Kn |
 | inode 平面 tree 态 | **推迟**；只支持 mkfs 的 direct 态 | 本卷 1024 inode 上限；不扩容 |
+| **inode 数据面翻译结构** | **不在 trimmed 范围**（与上一行同一结论） | 考古核实（2026-10-28）：真实现的翻译面是**有序动态数组**（append-only），并非红黑树；盘上 B+tree 映射面只存在于 tree 态，mount 见 tree 态即 `RC_ERR_NOT_SUPPORTED`（W1 落地）。direct 态 idx→块纯算术，无翻译动作 |
+| **fr 内存态** | **有序数组 + first-fit** 替代真实现的主从双红黑树（`fr_pos` 按位置 / `fr_size` 按 (len,base)） | 盘上真值是扁快照（真值头原文"分配是内存 RBT 的事，盘上仅作挂账/审计"）；trimmed 无 unlink ⇒ fr 只缩不增 ⇒ 无归还/合并需求，也不需要 `by_size`（策略是 first-fit，W5 追加走 occupy_tail 物理尾）。将来补 unlink：数组 O(n) 合并足够，仍不引树 |
+| **block_occupy_soft 部分认领** | **待 W5 拍板**：真实现允许前缀部分认领（`AL_BLK_OCCUPY_PARTIAL`，`rest_count` 回报未满足数）；W2 当前实现为全有或全无 | 尾部被部分占用时：真实现写入已认领前缀，trimmed 走拷贝/extent 回退。功能不受阻，代价可能多一次拷贝 |
 | 多卷 / 多实体 | **不做** | init/panic 都只操作目标卷 |
 | 权限 / xattr / symlink / readdir / unlink / rename | **不做** | 契约里已裁掉 |
 
@@ -182,6 +185,13 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
  （被占零部分占用）；`shutdown` 兜底 best-effort 落盘 dirty 窗/快照（丢弃 = 泄漏
   + 潜在双发，与 §5.1 相悖）；fr 换区扩容返回 `NOT_SUPPORTED`（trimmed 内 fr
   只缩不增）；`crc32_compute` 提升为 `rfs::` 共享（SB 与 fr 同算法）。
+- **考古核实（设计方追问"翻译树 / fr 树在哪"）**：真实现的 inode 数据面翻译面是
+  **有序动态数组**（`ravenfs_inode_data_plane.h`：`ext[]`，append-only、运行期不改
+  已有映射），并非红黑树；红黑树只有 fr 的 `fr_pos`/`fr_size` 主从双树。盘上映射面
+  B+tree 仅存在于 `inode_data_ctl` 的 tree 态（mkfs 恒 direct，trimmed 拒绝 tree 态）；
+  fr 盘上真值是扁快照，双树是内存加速结构。结论：两者都不属于 W2，也不在 trimmed
+  范围，逐项理由见 §4。另记一条待拍板偏差：真 `block_occupy_soft` 允许前缀部分认领，
+  W2 为全有或全无（影响 W5 追加路径，见 §4）。
 - **已知限制**：fr `sync` 的"快照区→SB 计数"两次写之间存在掉电窗口（仅
   `entry_count` 变化时），崩溃后重挂载报 `RC_ERR_STATE`——可用性损失、无双引用，
   trimmed 使用面极罕见；4K 栈缓冲（boot 流式自检 / fr load/sync）依赖 init 栈
