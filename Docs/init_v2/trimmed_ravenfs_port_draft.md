@@ -252,3 +252,28 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   因 `.gitignore` 的 `tests/` 规则整体未入库——**kernel.elf 的构建依赖未跟踪文件**。
 - `src/memory/{Makefile,cmake_install.cmake}` 是 CMake 生成物却被跟踪，含绝对路径，
   任何非 master 路径的源码内构建都会弄脏它们。
+
+---
+
+## 8. W3–W7 执行计划与验收门（2026-10-28，设计方指令）
+
+**红线（不可缩水）**：文件数据形态的 **inline / direct / extent 三种组织形态全部真做**——
+W5 的 inline↔direct 全语义、W6 的 extent B+tree map/unmap（左融合、unmap 三分支）与
+punch/truncate 通用，一律不裁剪。其余任何需要缩水的地方，先列出与设计方共同商定。
+
+**统一验收门（每个 W 全过才允许 commit）**：
+
+1. `make init.elf` 零错误（源码内构建，产物落工作树根）；
+2. 宿主测试：对应自测/单测 PASS + ASan/UBSan 零报告（`src/tests/`，刻意 gitignore，只存工作区）；
+3. **系统测试（业务舞台）**：TCG 跑真实 `init_leave_with_log` → `init_leave_with_log_sink`
+ （`src/init/util/leave_with_log.cpp` 正式路径），串口断言该 W 的 stage 标记/rc 且无 panic；
+   W3–W6 sink 一律返回负值（载荷尚未完整落盘，不谎报成功），W7 才允许 rc=0；
+4. 宿主对镜像的独立核验（`sbinfo` / `rfs_freeruns` / 专用 verifier，或直接比对文件字节）。
+
+| W | 交付 | 系统测试（sink stage） | 宿主验收增量 |
+|---|---|---|---|
+| **W3** | `rfs_dentry`：XXH64、根叶 lookup/insert（不分裂）、创建 inode 的 guard/回滚 | sink 在 fresh 卷上 lookup `/init.log` → 断言 NOT_FOUND（stage ok），rc 仍负 | 空根插入→lookup 命中；重复插入 EXIST；满叶 NOT_SUPPORTED；失败回滚无残留；哈希与真实现对拍 |
+| **W4** | `entity`：open(create)/close/dtor 兜底、sync（位图→fr→SB→flush）、truncate(0) | sink 经 entity 创建空 `/init.log` + close + 重挂载 open 命中，rc 仍负 | create→close→重挂载→open 命中；重复 open BUSY；sync 后 sbinfo 几何一致；truncate(0) 后 size=0 |
+| **W5** | `rfs_file`：inline/direct 全语义 pwrite/pread（跨态转换、部分块 RMW、洞零垫底、尾锚定扩尾、无 O(n²) 重拷） | sink 写 88B 头 + 2MiB 载荷（走真实 payload），rc 仍负；stage 标记 | 88B inline→+2MiB direct；覆盖写/扩尾/洞读零；逐字节读回；append 计数不重拷 |
+| **W6** | extent 回退：B+tree map/unmap（左融合/三分支）+ punch/truncate 通用 | sink 在碎片化卷上写 2MiB（direct 分配失败→extent），stage 标记 | 碎片卷 pwrite 成功；punch 读零；truncate 缩容释放；树节点读回校验 |
+| **W7** | `leave_with_log_sink` 正式写 `/init.log` + 端到端 | sink 走完整写路径返回 **0**；串口 `##KSH_READY##` | 宿主读回 `/init.log`，与 ring_log 快照（88B header + 2MiB payload）**逐字节一致**（M1 全指标） |
