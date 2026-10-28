@@ -40,7 +40,8 @@ src/include/init/ravenfs/
 src/init/ravenfs/
   rfs_platform_init.cpp   init.elf 钩子：page_allocator_v2 + PHYACC_VA
   rfs_io.cpp              blk::device + 64KB DMA scratch；4K/8K/批量
-  rfs_mount.cpp           SB 三连验 / 几何 / 位图 / inode 平面 direct / root inode
+  rfs_mount.cpp           SB 三连验 / 几何 / 位图 / root inode / inode 分配入口
+  rfs_iplane.cpp          W7.5 inode 数据面映射面：direct/tree 两态 + grow + 提交
   rfs_alloc.cpp           位图/单分片区间分配 + inode fr
   rfs_dentry.cpp          XXH64 + 根叶查找/插入
   rfs_file.cpp            direct（W5）/ extent（W6）/ punch/truncate
@@ -113,8 +114,8 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | extent 回退 | **待定**：M1 可先 direct-only（分配不到连续段 → `NO_BLOCK`），W6 补 extent | 32GiB 顺序 dump 在专用卷上 truncate(0) 后可连续；碎片卷则必须 extent |
 | punch_hole / truncate 通用 | **推迟**；只做 `truncate(0)` | dump 前重置；punch 是运维接口 |
 | 512e | **推迟**；只保证 4Kn（保留按 LBS 换算的代码） | 当前 32GiB NS 是 4Kn |
-| inode 平面 tree 态 | **已撤销"推迟"（2026-10-28 设计方指定）：W7.5 必须支持 direct+tree 两态** | 真实 `/mnt/huge_data` 被上帝类 grow 过即为 tree 态，只认 direct 连挂载都会被拒；且 fr 用尽必须动态扩容（否则 1023 个 inode 即上限） |
-| **inode 数据面翻译结构** | **不在 trimmed 范围**（与上一行同一结论） | 考古核实（2026-10-28）：真实现的翻译面是**有序动态数组**（append-only），并非红黑树；盘上 B+tree 映射面只存在于 tree 态，mount 见 tree 态即 `RC_ERR_NOT_SUPPORTED`（W1 落地）。direct 态 idx→块纯算术，无翻译动作 |
+| inode 平面 tree 态 | **已实现（W7.5，2026-10-28）**：mount 接受 direct/tree 两态并建 `lblk→phys` 映射；sync 时映射不连续 → 整棵重建 inode 数据面 B+tree 切 tree | 真实 `/mnt/huge_data` 被上帝类 grow 过即为 tree 态；宿主 w75 覆盖 tree 态同步后重挂载读写、跨 extent 分配；**未做** mount 期压实搬迁（不会主动把 tree 搬回 direct，只在映射本身单段时写 direct） |
+| **inode 数据面翻译结构** | **已实现（W7.5）**：内存 = 按 `lblk` 升序的 **append-only 定长数组**（god `ext[]` 对位）；盘上映射面复用 W6 B+tree 轮子（`bptree_kind::inode_data` 参数化魔数，**不是第二份树实现**） | 考古核实（2026-10-28）：真实现翻译面是**有序动态数组**，并非红黑树；盘上 B+tree 只在 tree 态存在。W7.5 把 W1 的 `RC_ERR_NOT_SUPPORTED` 换成两态解析 + 不变量校验；direct 态 idx→块纯算术，tree 态走数组二分 |
 | **fr 内存态** | **已拍板（2026-10-28 二次变更）：忠实翻译上帝类的全量内存主从双红黑树**（`Ktemplats::RBTree`：主树 base / 从树 (len,base)；best-fit 头部下挖；`free_inode` 幂等、邻接不合并；按 base 升序序列化） | 设计方：算法经大量验证，移植可靠性优先于手写简化结构。fr 条目受快照容量约束（≤252），树节点 ~2×252×56B ≈ 28KB，与 1MiB 位图不是一个量级。W2 初版"有序数组 + first-fit"作废 |
 | **block_occupy_soft 部分认领** | **已拍板（2026-10-28）：补前缀认领**——`RC_OK` + `*got ∈ [1,count]` 回报，`*got < count` = 前缀断，`*got = 0` → `RC_ERR_NO_BLOCK`；调用方必须检查 `*got` | 对齐真 `AL_BLK_OCCUPY_PARTIAL/rest_count`；W5 追加时尾被部分占用可写入已认领前缀，少一次拷贝/extent 回退 |
 | 多卷 / 多实体 | **不做** | init/panic 都只操作目标卷 |
@@ -451,6 +452,75 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   · 说明：宿主的"逐字节比对"以「全文 XXH64 + 长度」实现（init 侧另做了**逐字节**
     全量比对，任何不一致即返回负值并打 `verify mismatch at off=…`）。
 
+### W7.5 审核记录（2026-10-28）：inode 数据面 direct+tree + fr 用尽动态扩容
+
+**为什么必须做**：真实 `/mnt/huge_data` 只要被上帝类 `grow_locked` 增过片就是 tree 态；
+W1 的「非 direct 即 `RC_ERR_NOT_SUPPORTED`」会让真盘连挂载都被拒。同时 fr 起步容量 = 1 条、
+inode 上限 = pieces×32 = 1024 —— 日志每天写一个新文件，约 1000 次启动即撞上限。
+
+**god 对位**（只读参考 `../ravenfs/juvenile_god`）：
+
+| 语义 | god 位置 | 本实现 |
+|---|---|---|
+| 两态解析 + 不变量校验 | `fs_allocator.cpp:598` `inode_data_plane_t::init` | `rfs_iplane.cpp` `iplane::init`（稠密无洞 / lblk 偶 / phys 偶 / length 偶>0 / Σ==pieces×2 / 物理不越位图区 + 两两不重叠） |
+| idx→片基 + 片内偏移 | `fs_allocator.cpp:662` `locate` | `iplane::locate`（`lblk=idx>>4`，片基 `phys + ((lblk-lbase)&~1)`，偏移 `(idx&31)×256`） |
+| 用尽增片 | `fs_allocator.cpp:696` `grow_locked`（2k 块、`block_alloc_hard(2k,1)`=8K 对齐、k 折半、邻接扩尾或插入、pieces+=k、fr+=32k、失败 `block_free` 退片） | `iplane::grow`（`alloc_aligned(2k,2)`；**先试物理尾 `occupy_tail`** 再常规分配；邻接合并 / 插入 `lblk=pieces×2`；先映射后 fr；失败退片 + 映射/pieces/fr 全复原） |
+| fr 用尽 → grow → 重试 | `fs_allocator.cpp:742` `alloc` | `mount::alloc_inode`（fr `NO_INODE` → `grow(1)` → 重试；dentry_create 改走它） |
+| 映射面重建 / direct 判定 | `ravenfs_juvenile.cpp:781` `all_sycn` ①a（794 `direct_single`、796-800 写 direct、802-817 建树换根、815 旧树释放） | `iplane::prepare`（单段 `[0,pieces×2)` → `RFS_IDP_CTL_PACK(1,phys)`；否则新根叶 + 逐 extent `extent_map`，`PACK(0,new_root)`；旧树节点延迟释放） |
+| fr 区按条目数重分配 | `ravenfs_juvenile.cpp:820` ①b（838 `block_alloc_hard(blks,0)`=1 块对齐、`capacity=cnt`、换 SB、释放旧区） | `fr_allocator::sync`（`capacity != count` 或片数变化 → 新块，`snapshot_blocks` 多块、`capacity=count`、SB 换 `fr_ctl/count`、旧区延迟释放） |
+| 提交顺序 | ①a/①b 结构 → 位图 → SB（最后） | 树节点 → fr 快照 → **再写一次位图**（覆盖提交期分配）→ `io.flush` → **单块 SB** → 释放旧结构 |
+
+**实现落点**：
+- 新增 `src/include/init/ravenfs/rfs_iplane.h` + `src/init/ravenfs/rfs_iplane.cpp`（映射面
+  独立成层，不塞进 `rfs_mount.cpp`：mount 只做接线与 inode 读写）。
+- `rfs_extent.{h,cpp}` **参数化** `bptree_kind{file_extent,inode_data}`（只换 256-bit 魔数，
+  节点布局逐字节同构）；新增 `extent_release_tree_nodes`（只回收节点，数据片归映射面）。
+  读节点必须按**期望种类**校验（两种都认 = 放过串树）。
+- `rfs_alloc.{h,cpp}`：fr 多块快照（`snapshot_blocks`/`write_snapshot`）、`add_free_range`
+  （grow 用）、`capacity()` 观察口；`sync()` 升级为元数据提交的唯一编排点。
+  W2 的「超容量 → NOT_SUPPORTED」**作废**（那是单块快照时代的限制）。
+- `blk_allocator`：新增 `meta_floor_` 硬 guard（= inode 数据面物理上界）。`data_start_`
+  仍含当前 fr 区 + root dentry（扫描起点，保守）；**旧** fr 区 / 旧 dentry 根是可以回收的
+  元数据空洞，不能因为落在 `data_start_` 之下就永久钉死——这正是「物理尾邻接 grow」
+  在 mkfs 布局（fr 区紧贴 inode 平面尾）上能成立的前提。
+
+**同步后的形态判定（证据值）**：`ctl = PACK(1, base)` ⇔ 仅一条 extent 且
+`lblk==0 && length==pieces×2`（w75 用例 2：direct=1、ctl_ptr=2）；否则 `PACK(0, 新根)`
+（用例 3：direct=0、两/三条 extent、新根每次 sync 整棵重建）。
+
+**宿主证据（`selftest <img> w75`，fresh 64MiB / ASan+UBSan）**：
+
+| 用例 | 关键数据 | 结果 |
+|---|---|---|
+| 0 基线 | pieces=32 / inodes=1024 / 单 extent / direct / fr{1,1023} | PASS |
+| 1 1023→grow（邻接） | spacer 4 块 + 1022 文件抽干 fr → 第 1024 个 `ino=1024`；**pieces 33**、ext=1、inodes=1056、fr 余 31；g1022 读回一致；`dentry_tree_stats` entries=1024/depth=2/11 叶 | PASS |
+| 2 邻接 grow → direct | sync 后 `ctl.direct=1`、`ctl_ptr=2`、pieces=33（单段 `[0,66)`） | PASS |
+| 3 碎片 grow → tree → 重挂载 | 占住物理尾块 → grow#2 `ino=1056`、**pieces 34**、ext=2；sync 后 `direct=0`、ctl.ptr=新树根（布局相关，样本 150）；重挂载读回 g1054 逐字节一致、跨 extent inode 1056 直读/直写一致、继续建 5 文件（片数不变、fr 正常扣减） | PASS |
+| 4 fr 区扩容 | 隔一释放 inode → **entries=545 > capacity 1** → sync 换区：blocks 1→**3**、capacity=545；重挂载 entries/capacity/blocks 一致、contains 判定正确 | PASS |
+| 5a 卷满 grow | 真·卷满（含 `[meta_floor,data_start)` 空洞）→ `RC_ERR_NO_BLOCK`、pieces 35/3 extent/fr 条目数全不变 | PASS |
+| 5b 树重建 IO 注入 | 注入后 `sync=RC_ERR_IO`、盘上仍 pieces 34 / 旧树根不变；清障后同一 mount 重试 `RC_OK`、盘上 pieces 35 | PASS |
+| 6 不变量负例 | 破坏根节点魔数 → `RC_ERR_STATE`；还原后 `SB.pieces +1`（Σ≠pieces×2）→ `RC_ERR_STATE`；中间态可正常挂载 | PASS |
+
+回归：w2（64MiB 25 项 + 32GiB 13 项）/ w3 / w3b / w3c / w4 / w5 / w6 全 PASS；
+`ravenfs_fr_unit_test` **更新后** PASS（超容量语义从 `NOT_SUPPORTED` 改为换区扩容，
+测试改成断言 `sync=OK && capacity≥count && 重挂载逐条一致`）；`m1_sink_harness normal`
+仍 rc=0（同一镜像两次不同名字、读回 len/hash 一致）；ASan/UBSan 零报告；
+`make init.elf -j` 零错误（只有 Ktemplats.h 既有 `-Wreorder` 警告）。
+
+**边界 / 未覆盖**：
+- **不做 mount 期压实**：tree 态只在映射本身变成单段时才写回 direct；不会像 god
+  `inode_plane_set_direct` 那样把散片搬到连续区（那是离线压实流程）。
+- **sync 期换 fr 区需要 1 个空块**：卷满 + fr 条目数恰好变化时 `sync` 会
+  `RC_ERR_NO_BLOCK`（旧 SB 保持有效 = 只丢本轮元数据更新，不双引用）。稳态
+  （条目数不变）原地重写、不分配。
+- **旧 fr 区 / 旧树节点在 `meta_floor_` 之下时只能泄漏**：inode 平面物理上界以下的
+  位置在 tree 态可能高于旧元数据块；这些块 free 会被 guard 拒绝（只泄漏，不双发）。
+- **tree 深层未实测**：inode 映射树 337 阶，1 片=2 块；depth 2 需 >337 条 extent
+  = >337 次**不邻接** grow（≈ 674 块数据面片，64MiB 测试卷放得下但用例没造）。
+  代码路径复用 W6 的 split/balance，未单独覆盖。
+- **inode 上限**仍是「片数×32」：grow 每次 +1 片（+32 inode），卷满时返回
+  `NO_BLOCK`——不是无限扩容，只是把 1024 上限变成按需增长。
+
 ### W3 补：dentry 多级 B+tree + 权限 + 日志命名（2026-10-28，真实负载要求）
 
 - **为什么撤销"推迟"**：真实负载是 Linux ko + god 类离线工具，卷上可能早已是多级
@@ -474,6 +544,12 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   需补，建议尽快单列）；>40B 长名仍 `NOT_SUPPORTED`；无 unlink ⇒ 日志只增不删
  （约 1000 次启动撞 inode 上限——注意：该上限将由 **W7.5** 动态扩容消除）；
   叶只增不减 ⇒ 未移植欠载平衡/根收缩；父链只维护不消费（供 fsck/调试校验）。
+
+- **TCG 现场验收（2026-10-28，主会话执行）**：`m1_accept.sh -n 3` —— 3/3 轮
+  `RESULT=KSHELL`，日志名 `init_log_dbf7…/fe79…/26c9….txt` 两两不同，串口
+  name/len/hash 与宿主按名读回逐位一致；W2(64M/32G)/w3/w3b/w3c/w4/w5/w6/w75
+  宿主全 PASS（ASan/UBSan 零报告）；`sbinfo` 对 w75 产生的 tree 态卷独立核验通过
+ （`inode_data_ctl … tree`、`fr entry_count=545 capacity=545`、crc OK）。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 

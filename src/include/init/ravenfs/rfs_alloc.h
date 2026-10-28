@@ -16,9 +16,11 @@
  *   · 位盘格式零改动：bit 序 / 置位=占用 / 结构区与尾垫恒 1 的不变量照旧。
  *
  * inode 数据面 fr（空闲 inode 区间，扁快照坐标 = inode = 256B）：
- *   · 装载 = 读 SB 指向的快照区首块，magic / crc32 / 条目数交叉校验；
- *   · 分配 = first-fit 从条目 base 切走 count 个 inode 槽；
- *   · 写回 = 整块重写快照区（条目数有变时单块写 SB 提交）。
+ *   · 装载 = 读 SB 指向的快照区（W7.5 起可多块），magic / crc32 / 条目数 /
+ *     capacity 交叉校验；
+ *   · 分配 = best-fit（主从双树）从最小可用区间头部下挖；
+ *   · 写回 = 整段重写快照；**条目数变化或片数变化 → 先换新区（capacity=cnt）、
+ *     再单块写 SB 换指针，旧区延迟释放**（掉电只会留孤儿区 = 泄漏）。
  */
 #include <stdint.h>
 #include "init/ravenfs/rfs_platform.h"
@@ -106,6 +108,8 @@ public:
     uint64_t data_start() const { return data_start_; }
     uint64_t data_end() const { return data_end_; }
     bool     window_valid() const { return win_valid_; }
+    /// 不可搬迁结构区的硬下界（inode 数据面物理上界；W7.5 见 init 注释）
+    uint64_t meta_floor() const { return meta_floor_; }
 
 private:
     bool load_window(uint64_t win);                     ///< 切窗（旧窗 dirty 必先回写）
@@ -121,7 +125,8 @@ private:
     bool     win_valid_   = false;
     bool     dirty_       = false;
     uint64_t hint_        = 0;                     ///< 单调推进的候选块号
-    uint64_t data_start_  = 0;                     ///< 数据区首块（结构区上界）
+    uint64_t meta_floor_  = 0;                     ///< 不可搬迁结构下界（硬 guard）
+    uint64_t data_start_  = 0;                     ///< 扫描起点（保守上界，非硬 guard）
     uint64_t data_end_    = 0;                     ///< 数据区尾（= bitmap_start，开区间）
 };
 
@@ -141,9 +146,13 @@ private:
  *     就是这条语义（融合只存在于 block slice 的 free_interval，不在本面）；
  *   · fr_free_ = 空闲 inode 总数（god 同名字段语义）。
  *
- * 规模与内存：条目数受快照容量约束（fr_mem_max_entries）；树节点走
- * init/panic 世界的 operator new（init.elf → g_init_heap），最坏 ~2×252 节点
- * ≈ 28KB，与 block 位图 1MiB 不是一个量级，不构成 panic 现场负担。
+ * 规模与内存：W7.5 起快照区按条目数**重分配**（多块），条目上限不再是
+ * 单块 252 条；内存约束回到「条目数 ≤ inode 总数」（每个条目至少覆盖 1 个
+ * inode）。树节点走 init/panic 世界的 operator new（init.elf → g_init_heap），
+ * 2 棵树 × 条目数 × ~56B，1024 inode 的卷最坏 ~115KB，仍远小于 1MiB 位图。
+ *
+ * fr_mem_max_entries 是 W2 单块快照时代的容量常量，**只作历史参考**：
+ * load 不再用它拒绝盘面（W7.5 的多块快照合法），见 rfs_alloc.cpp。
  */
 inline constexpr uint64_t fr_mem_max_entries = (bitmap_window_bytes - 64) / 16;
 
@@ -175,13 +184,30 @@ public:
     /// best-fit 从 fr 切走 count 个连续 inode 槽（头部下挖）；成功 *ino = 首槽。
     int alloc(uint64_t count, uint64_t* ino);
 
+    /**
+     * 增片时把新增的空闲区间计入 fr（god `grow_locked` 里的
+     * `insert_both(fr_pos_, fr_size_, old_pieces*32, k*32)` 对位）。
+     * 邻接不合并（与 free_inode 同语义）；已是 fr 一部分的区间由调用方保证不重叠。
+     */
+    int add_free_range(uint64_t base, uint64_t len);
+
     /// 释放单个 inode 槽：幂等、邻接不合并、idx0 与越界忽略（god free_inode 语义）。
     int free_inode(uint64_t inum);
 
     /// 该 inode 当前是否空闲（god fr_contains：upper_bound 的前驱覆盖判定）。
     bool contains(uint64_t inum) const;
 
-    /// 写回快照区（按主树 base 升序；条目数有变时追加单块 SB 提交）。clean 时 no-op。
+    /**
+     * 提交全部元数据（W7.5 起是 sync 的**唯一编排点**）：
+     *   ① 映射面 prepare（需要时重建 inode 数据面 B+tree，节点先落盘）；
+     *   ② fr 快照：capacity 不足 / 片数变化 → 新块（1 块对齐，capacity = count），
+     *      否则原地重写；
+     *   ③ 新分配（树节点 / 新快照区）的位图落盘；
+     *   ④ io.flush → **单块写 SB**（ctl / pieces / fr ptr / fr count 一起可见）；
+     *   ⑤ finalize：旧映射树节点、旧 fr 区挂 pending(0) 并延迟释放。
+     * 任一步失败：旧 SB 不动（新结构已建的节点/区块只泄漏），返回对应 RC。
+     * clean 时 no-op。
+     */
     int sync();
 
     /// 卸载：兜底 best-effort 落盘 dirty 快照（失败只泄漏）+ 按从树→主树顺序拆树。
@@ -195,10 +221,15 @@ public:
     uint64_t region_base() const { return region_base_; }
     uint64_t region_blocks() const { return region_blocks_; }
     bool     loaded() const { return loaded_; }
+    uint64_t capacity() const { return capacity_; }         ///< 本区条目容量（hdr.capacity）
 
 private:
     bool insert_both(uint64_t base, uint64_t len);          ///< 主树先、从树后
     bool erase_both(const fr_interval& iv);                 ///< 从树先、主树后
+    /// 快照区块数 = ceil((64 + count×16) / 4096)（god all_sycn 同式，最少 1 块）
+    static uint64_t snapshot_blocks(uint64_t count);
+    /// 把 count 条目 + hdr（capacity = count、crc32）整段写到 [base, base+blocks)
+    int write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint64_t count);
 
     mount* m_ = nullptr;
     Ktemplats::RBTree<fr_interval, cmp_fr_pos>  pos_;       ///< 主树：base 唯一

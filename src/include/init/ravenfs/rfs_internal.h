@@ -17,6 +17,7 @@
 #include "init/core_hardwares/block_device.h"
 #include "init/ravenfs/rfs_platform.h"
 #include "init/ravenfs/rfs_alloc.h"
+#include "init/ravenfs/rfs_iplane.h"
 #include "ravenfs/disk_struct_v2.0.h"
 #include "ravenfs/rc.hpp"
 
@@ -35,7 +36,8 @@ struct geom {
     uint64_t total_blocks   = 0;
     uint64_t bitmap_start   = 0;
     uint64_t bitmap_blocks  = 0;
-    uint64_t inode_plane_base = 0; ///< inode 数据面 direct 段首块
+    uint64_t inode_plane_base = 0; ///< inode 数据面**首个**物理片基（日志/观察用）
+    uint64_t inode_plane_end  = 0; ///< 数据面物理上界（max phys+length；结构区推导）
     uint64_t inode_pieces     = 0; ///< 8K 片数（inode 上限 = pieces × 32）
     uint64_t root_dentry_blk  = 0; ///< root inode.data_root（dentry 树根）
 };
@@ -140,7 +142,8 @@ private:
 /**
  * 一个已挂载卷的内部状态（entity 通过 pimpl 持有）。
  * W1：SB 三连验 + 几何 + root inode；W2：block 位图窗口分配器 + inode 数据面 fr；
- * W6：延迟释放账本（extent 树 / punch / truncate）。
+ * W6：延迟释放账本（extent 树 / punch / truncate）；
+ * W7.5：inode 数据面映射面（direct / tree 两态）+ fr 用尽动态扩容。
  */
 struct mount {
     io    io_;
@@ -151,6 +154,7 @@ struct mount {
      * mount 不再常驻全量位图，自检已降级为流式单页扫描（验完即弃）。 */
     blk_allocator blk_alloc_;
     fr_allocator  fr_alloc_;
+    iplane        inode_plane_;  ///< W7.5：inode 数据面映射面（direct / tree 两态）
     pending_frees pending_;      ///< W6：inode 提交后再释放的物理区间
     bool     mounted = false;
 
@@ -168,6 +172,14 @@ struct mount {
     ~mount() { shutdown(); }
 
     uint64_t inode_count() const { return g.inode_pieces * inodes_per_piece; }
+
+    /**
+     * 分配一个 inode 槽（W7.5）：fr best-fit；用尽 → **grow** 增片后重试。
+     * 这是「fr 用尽动态扩容」的唯一上层入口（dentry_create 走它）。
+     * @return RC_OK / RC_ERR_NO_INODE / RC_ERR_NO_BLOCK（卷满增片失败）/
+     *         RC_ERR_STATE / RC_ERR_IO
+     */
+    int alloc_inode(uint64_t* ino);
 };
 
 /**
@@ -177,7 +189,7 @@ struct mount {
 uint32_t crc32_compute(const void* data, uint64_t len);
 
 /**
- * inode 访问（W1：只支持 inode 数据面 direct 态）。
+ * inode 访问（W7.5：direct + tree 两态统一走 iplane::locate，不再做 direct 算术）。
  * inode_write 做 8K 片 RMW，不维护任何缓存。
  */
 bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out);

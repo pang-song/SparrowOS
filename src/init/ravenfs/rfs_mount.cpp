@@ -6,14 +6,16 @@
  *   ② 设备 LBA 0 读 4K Primary SB
  *   ③ magic / version / crc32 三连验（crc 覆盖整 4096B，计算时把 crc32 字段清零）
  *   ④ world_base_lba 换算校验：world_base_lba × lbs 必须恰为 4096（FS_block 恒 4K）
- *   ⑤ 几何推导：位图在块世界尾部，inode 数据面 direct 段在头部
+ *   ⑤ 几何推导：位图在块世界尾部，inode 数据面在头部（W7.5：direct 单段
+ *      或 tree 态映射树——由 iplane::init 解析并校验不变量）
  *   ⑥ 位图流式自检（W2：单页扫「已占用区」结构不变性——结构区/尾垫位恒 1，
  *      验完即弃、不驻内存；位图内存态归窗口分配器 blk_alloc_）
  *   ⑦ root inode（契约硬编码索引 0）必须是 DIR 且带有效 dentry 根
  *   ⑧ inode 数据面 fr 装载（magic / crc32 / 条目数交叉校验）+ block 分配器初始化
  *
- * inode 访问（W1 只支持 direct 态数据面）：
- *   inode 逻辑索引 → 8K 片 + 片内 256B 偏移；读写都不缓存，写是整片 RMW。
+ * inode 访问（W7.5：direct + tree 两态）：
+ *   inode 逻辑索引 → iplane::locate（映射面唯一换算入口）→ 8K 片 + 片内 256B
+ *   偏移；读写都不缓存，写是整片 RMW。
  *
  * 参考实现只读参考（ravenfs/juvenile_god），本文件不复用其类与容器。
  */
@@ -57,26 +59,6 @@ uint32_t crc32_compute(const void* data, uint64_t len)
 }
 
 namespace {
-
-/* ── inode 平面定位：逻辑索引 → (8K 片首块, 片内字节偏移) ──
- * lblk = idx >> 4（inode → 逻辑 4K 块）; 片 = 2 块 ⇒ 片首块 = base + (lblk & ~1)；
- * 片内偏移 = (idx & 31) × 256B。这是全链路唯一换算入口。 */
-struct inode_loc {
-    uint64_t piece_blk = 0;
-    uint64_t off       = 0;
-};
-
-bool inode_locate(const mount& m, uint64_t ino, inode_loc* out)
-{
-    if (out == nullptr) return false;
-    if (m.g.inode_pieces == 0) return false;
-    if (ino >= m.inode_count()) return false;
-
-    const uint64_t lblk = ino >> RFS_IDP_SHIFT_INODE_BLOCK;
-    out->piece_blk = m.g.inode_plane_base + (lblk & ~1ULL);
-    out->off       = (ino & (inodes_per_piece - 1)) * inode_bytes;
-    return true;
-}
 
 } // namespace
 
@@ -123,16 +105,8 @@ bool mount::boot(blk::device* dev, int* res)
     }
 
     /* ── 几何（mkfs v2.0 契约）── */
-    if (!RFS_IDP_CTL_IS_DIRECT(sb.inode_data_ctl)) {
-        /* tree 态数据面在 W1 不落地（本卷 inode 上限 1024，mkfs 恒 direct） */
-        return fail(RC_ERR_NOT_SUPPORTED);
-    }
-
-    g.inode_plane_base = RFS_IDP_CTL_PTR(sb.inode_data_ctl);
-    g.inode_pieces     = RFS_IDP_PIECE_COUNT(sb.inode_data_plane_pieces_count);
-    g.total_blocks     = sb.total_blocks;
-
-    if (g.total_blocks == 0 || g.inode_pieces == 0) return fail(RC_ERR_STATE);
+    g.total_blocks = sb.total_blocks;
+    if (g.total_blocks == 0) return fail(RC_ERR_STATE);
 
     /* 位图占块世界尾部：每 32768 块（4K × 8bit）一个 4K 位图块 */
     g.bitmap_blocks = (g.total_blocks + 32767) / 32768;
@@ -142,9 +116,13 @@ bool mount::boot(blk::device* dev, int* res)
     g.bitmap_start = g.total_blocks - g.bitmap_blocks;
     if (g.bitmap_start >= g.total_blocks) return fail(RC_ERR_STATE);
 
-    /* inode 数据面（每片 2 个 FS_block）不得越进位图区 */
-    if (g.inode_plane_base + g.inode_pieces * 2 > g.bitmap_start) {
-        return fail(RC_ERR_STATE);
+    /* ── inode 数据面（W7.5：direct / tree 两态）──
+     * init 解析 SB.inode_data_ctl（direct 单段 或 盘上 B+tree），把映射收进内存
+     * 有序表并按 god 不变量校验（稠密无洞 / 2 对齐 / Σ == pieces×2 / 物理不越
+     * 位图区）。任何不符 = RC_ERR_STATE（不猜、不静默修盘）。 */
+    {
+        const int irc = inode_plane_.init(*this);
+        if (irc != RC_OK) return fail(irc);
     }
 
     /* ── 位图流式自检（W2：不常驻内存）──
@@ -221,6 +199,11 @@ bool mount::boot(blk::device* dev, int* res)
                  (unsigned long)inode_count(),
                  (unsigned long)g.root_dentry_blk);
 
+    platform_log("ravenfs: inode data plane mode=%s extents=%u pieces=%lu",
+                 inode_plane_.disk_is_direct() ? "direct" : "tree",
+                 (unsigned)inode_plane_.extent_count(),
+                 (unsigned long)inode_plane_.pieces());
+
     platform_log("ravenfs: root inode type=%u link_count=%u size=%lu",
                  (unsigned)RFS_INO1_GET_TYPE(root.word1),
                  (unsigned)root.link_count,
@@ -233,7 +216,8 @@ void mount::shutdown()
     /* 分配器先拆（fr 的兜底落盘可能还要写 SB；blk 的窗口页靠它释放），
      * io 最后关。W6：未 flush 的 pending 区间直接丢弃——只泄漏，绝不提前 free。 */
     pending_.drop();
-    fr_alloc_.shutdown();
+    fr_alloc_.shutdown();      /* 兜底 best-effort 落盘：可能还要用映射面 */
+    inode_plane_.shutdown();
     blk_alloc_.shutdown();
     io_.shutdown();
     mounted = false;
@@ -246,27 +230,46 @@ bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out)
 {
     if (out == nullptr) return false;
 
-    inode_loc loc{};
-    if (!inode_locate(m, ino, &loc)) return false;
+    uint64_t piece_blk = 0, off = 0;
+    if (!m.inode_plane_.locate(m, ino, &piece_blk, &off)) return false;
 
     uint8_t piece[piece_bytes];
-    if (!m.io_.read_piece(loc.piece_blk, piece)) return false;
+    if (!m.io_.read_piece(piece_blk, piece)) return false;
 
-    __builtin_memcpy(out, piece + loc.off, inode_bytes);
+    __builtin_memcpy(out, piece + off, inode_bytes);
     return true;
 }
 
 bool inode_write(mount& m, uint64_t ino, const raven_Inode_t& in)
 {
-    inode_loc loc{};
-    if (!inode_locate(m, ino, &loc)) return false;
+    uint64_t piece_blk = 0, off = 0;
+    if (!m.inode_plane_.locate(m, ino, &piece_blk, &off)) return false;
 
     /* 8K 片 RMW：同片的其它 31 个 inode 不能被顺手覆盖 */
     uint8_t piece[piece_bytes];
-    if (!m.io_.read_piece(loc.piece_blk, piece)) return false;
+    if (!m.io_.read_piece(piece_blk, piece)) return false;
 
-    __builtin_memcpy(piece + loc.off, &in, inode_bytes);
-    return m.io_.write_piece(loc.piece_blk, piece);
+    __builtin_memcpy(piece + off, &in, inode_bytes);
+    return m.io_.write_piece(piece_blk, piece);
+}
+
+/* ════════════════════════════════════════════════════════════════
+ * inode 分配（W7.5：fr 用尽 → grow 增片 → 重试）
+ * ════════════════════════════════════════════════════════════════ */
+int mount::alloc_inode(uint64_t* ino)
+{
+    if (ino == nullptr) return RC_ERR_STATE;
+    if (!mounted) return RC_ERR_STATE;
+
+    int rc = fr_alloc_.alloc(1, ino);
+    if (rc != RC_ERR_NO_INODE) return rc;
+
+    /* fr 用尽 = 1024 个 inode 上限（W7.5 前）：增 1 片（god 默认 grow_batch），
+     * 映射与 fr 同步扩展；失败时映射/pieces/fr 全部保持原状。 */
+    rc = inode_plane_.grow(*this, 1);
+    if (rc != RC_OK) return rc;
+
+    return fr_alloc_.alloc(1, ino);
 }
 
 } // namespace rfs

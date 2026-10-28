@@ -1073,10 +1073,10 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     const uint32_t leaf_level = tr.depth - 1;
     auto* leaf = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(buf);
 
-    /* ── 2. 目标 inode：fr 扣槽（guard 起点）── */
+    /* ── 2. 目标 inode：fr 扣槽（guard 起点）；fr 用尽由 mount 统一 grow（W7.5）── */
     uint64_t ino = 0;
-    rc = m.fr_alloc_.alloc(1, &ino);
-    if (rc != RC_OK) return rc;                          /* 含 RC_ERR_NO_INODE */
+    rc = m.alloc_inode(&ino);
+    if (rc != RC_OK) return rc;
     if (ino == RFS_ROOT_INODE_IDX || ino >= m.inode_count()) {
         (void)m.fr_alloc_.free_inode(ino);
         return RC_ERR_STATE;
