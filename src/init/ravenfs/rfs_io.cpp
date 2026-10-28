@@ -2,9 +2,13 @@
  * rfs_io.cpp — 裁剪版 RavenFS 的同步块 I/O（无缓存 / 无重试）
  *
  * 数据地址契约（见 rfs_internal.h）：blk::device 只认物理地址，所以本层
- * 永远只把**一块 64K DMA scratch 的 PA**交给设备；调用方给的是普通 CPU
+ * 永远只把**一块 DMA scratch 的 PA**交给设备；调用方给的是普通 CPU
  * VA，读到的数据从 scratch 的 VA 再 memcpy 出去，写则反向先 memcpy 进来。
  * 这样调用方的缓冲区不需要物理连续、不需要设备对齐。
+ *
+ * scratch 目标 1 MiB（rfs_internal.h），拿不到物理连续大块时按 512K/256K/64K
+ * 阶梯回退；启动日志打印实际值。scratch 越大，单条 NVMe 命令越大，小命令
+ * 延迟摊得越薄（真盘实测：64K 单条 ~0.4ms，1 MiB 单条 ~0.37ms ≈ 2.9GB/s）。
  *
  * 分片规则：count 以**设备逻辑块**为单位，单片上限 = scratch 字节 / lbs；
  * 长度正好是 scratch 的整数块倍数，天然满足设备“长度按 dma_alignment 整倍”
@@ -33,10 +37,19 @@ bool io::init(blk::device* dev, uint32_t lbs)
     uint32_t align = dev->dma_alignment();
     if (align < 4096) align = 4096;
 
-    if (!platform_dma_alloc(scratch_bytes, align, &scratch_)) {
-        dev_ = nullptr;
-        return false;
+    /* 阶梯分配：1 MiB → 512K → 256K → 64K。free_ram_explore 要求物理连续，
+     * 启动早期不一定拿得到 1 MiB；拿不到就退，绝不因此挂载失败。 */
+    uint64_t want = scratch_bytes;
+    while (!platform_dma_alloc(want, align, &scratch_)) {
+        if (want <= scratch_min_bytes) {
+            dev_ = nullptr;
+            return false;
+        }
+        want >>= 1;
     }
+    platform_log("rfs_io: dma scratch = %lu KiB (target %lu KiB)",
+                 (unsigned long)(want >> 10),
+                 (unsigned long)(scratch_bytes >> 10));
     return true;
 }
 

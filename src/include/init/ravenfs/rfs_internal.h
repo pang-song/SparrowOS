@@ -28,7 +28,11 @@ inline constexpr uint64_t fs_block_bytes  = 4096;   ///< FS_block 恒 4K
 inline constexpr uint64_t piece_bytes     = 8192;   ///< inode/B+tree 片 8K
 inline constexpr uint32_t inodes_per_piece = 32;    ///< 每 8K 片 32 个 256B inode
 inline constexpr uint64_t inode_bytes     = 256;    ///< raven_Inode_t
-inline constexpr uint64_t scratch_bytes   = 64 * 1024; ///< DMA scratch（16 个 FS_block）
+/* DMA scratch 目标 1 MiB：设备单命令上限由 PRP/MDTS 决定（本机 PRP ≈ 2 MiB），
+ * 大请求才能摊薄小命令延迟（真盘 64K 单条 ~0.4ms，1 MiB 单条 ~0.37ms@2.9GB/s）。
+ * 分配要物理连续：拿不到按 512K/256K/64K 阶梯回退（见 rfs_io.cpp::init）。 */
+inline constexpr uint64_t scratch_bytes     = 1 * 1024 * 1024;
+inline constexpr uint64_t scratch_min_bytes = 64 * 1024;
 
 /// 从 SB 推导出的几何。所有块号都是 FS_block 坐标（0 = SB 之后第一块）。
 struct geom {
