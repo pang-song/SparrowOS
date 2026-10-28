@@ -282,8 +282,14 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   调度器竞态：`Docs/Debug/WRAITH/WRAITH.md` F2/MS-6（sched 与 kthread_common_save
   的 iret 帧撕裂）、`Docs/Sched` S-71（`atomic_load_from` iret 帧完整性，状态待测🟡）。
   ⇒ 判定为**内核侧既有竞态**（W5 只是拉长 init、提高暴露率），不是 FS 内存破坏；
-  FS 每次运行均成功（写+抽样回读全绿）。**M1 验收口径**建议：多轮取 KSHELL 且
-  W3–W7 标记全绿；内核 AP/sched 竞态另行立项（超出 trimmed FS 范围）。
+  FS 每次运行均成功（写+抽样回读全绿）。
+- **决定性对照（2026-10-28，隔离诊断树 kernel-diag @ 54ec270）**：把 W5 段整体跳过、
+  只加**纯空转**（无任何 FS 代码执行），先标定 200M 次 ≈ 764ms，再降到 42M 次 ≈ 160ms
+  （与 W5 阶段实测时长对齐）：**2/6 FAULT**，且现场是 **#GP / RIP=0x0200000000000000
+  野跳转**（撕裂 iret 帧的典型签名）／另一轮 #PF——与 W5 全量运行同族。纯空转轮次
+  无 FS 代码却复现 ⇒ **W5 未引入调度器 bug**，只是改变 init 时长、提高既有竞态暴露率。
+  **M1 验收口径**建议：多轮取 KSHELL 且 W3–W7 标记全绿；内核 AP/sched 竞态另行立项
+ （超出 trimmed FS 范围）。
 
 ## 7. 顶层调整记录（2026-10-28，分支 init/trimmed-ravenfs）
 
