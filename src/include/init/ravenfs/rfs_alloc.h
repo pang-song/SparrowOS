@@ -22,6 +22,7 @@
  */
 #include <stdint.h>
 #include "init/ravenfs/rfs_platform.h"
+#include "lib/Ktemplats.h"
 #include "ravenfs/disk_struct_v2.0.h"
 
 namespace rfs {
@@ -33,9 +34,6 @@ struct mount;
  * 里有 static_assert 锁死同源；此处不 include rfs_internal.h（避免环形包含）。 */
 inline constexpr uint64_t bitmap_window_bytes = 4096;
 inline constexpr uint64_t bitmap_window_bits  = bitmap_window_bytes * 8;  ///< 32768 bit = 128MiB 数据区
-
-/// fr 内存态条目上限（一个 4K 盘上块能装下的条目数 = (4096-64)/16；超过 = NOT_SUPPORTED）
-inline constexpr uint64_t fr_mem_max_entries = (bitmap_window_bytes - 64) / 16;
 
 /**
  * block 位图窗口分配器。挂在 mount 上（boot 内 init，shutdown 幂等）。
@@ -108,8 +106,41 @@ private:
 };
 
 /**
- * inode 数据面 fr（空闲 inode 区间）：装载 / 分配 / 写回（W2）。挂在 mount 上。
- * 条目坐标 = inode（256B），半开区间 [base, base+len)；分配 first-fit。
+ * inode 数据面 fr（空闲 inode 区间）——**忠实翻译上帝类**
+ * （ravenfs/juvenile_god/fs_allocator.cpp · inode_data_plane_t）的
+ * 全量内存主从双红黑树，用 Ktemplats::RBTree 承载（设计方 2026-10-28 拍板：
+ * 算法经大量验证，移植可靠性优先于手写简化结构）：
+ *
+ *   · 主树 by base（唯一真相源；序列化按它升序 = god dump_fr 顺序）；
+ *   · 从树 by (len, base)（best-fit 索引：升序首个 len ≥ need 即最优，
+ *     同 len 取 base 最小者）；
+ *   · 装载：magic / crc32 / 条目数交叉校验 + base≠0、越界、重叠拒绝
+ *     （邻接合法；len==0 条目跳过，与 god 同口径）；
+ *   · 分配：best-fit 取区间**头部下挖**，残余 (base+need, len-need) 回插；
+ *   · 释放：free_inode 幂等、单 inode、**邻接不合并**——god 的 inode 面
+ *     就是这条语义（融合只存在于 block slice 的 free_interval，不在本面）；
+ *   · fr_free_ = 空闲 inode 总数（god 同名字段语义）。
+ *
+ * 规模与内存：条目数受快照容量约束（fr_mem_max_entries）；树节点走
+ * init/panic 世界的 operator new（init.elf → g_init_heap），最坏 ~2×252 节点
+ * ≈ 28KB，与 block 位图 1MiB 不是一个量级，不构成 panic 现场负担。
+ */
+inline constexpr uint64_t fr_mem_max_entries = (bitmap_window_bytes - 64) / 16;
+
+/// fr 区间（inode 坐标；主从双树各持一份副本，成对增删）
+struct fr_interval {
+    uint64_t base;
+    uint64_t len;
+};
+
+/* 比较器（god fs_pos_less / 从树复合序对位）。
+ * 必须是具外部链接的函数：Ktemplats::RBTree 的 Compare 是模板非类型参数。 */
+int cmp_fr_pos(const fr_interval& a, const fr_interval& b);    ///< base 升序（唯一）
+int cmp_fr_size(const fr_interval& a, const fr_interval& b);   ///< (len,base) 升序
+
+/**
+ * inode 数据面 fr：主从双红黑树的装载 / best-fit 分配 / 幂等释放 / 写回。
+ * 挂在 mount 上（boot 内 load，shutdown 幂等）。
  */
 class fr_allocator {
 public:
@@ -121,26 +152,39 @@ public:
     /// boot 内调用：读 SB 指向的快照区首块并校验（magic / crc32 / 条目数交叉）。
     int load(mount* m);
 
-    /// 从 fr 切走 count 个连续 inode 槽；成功 *ino = 首槽索引。
+    /// best-fit 从 fr 切走 count 个连续 inode 槽（头部下挖）；成功 *ino = 首槽。
     int alloc(uint64_t count, uint64_t* ino);
 
-    /// 写回快照区（整块重写 hdr + 条目 + crc；条目数有变时追加单块写 SB）。clean 时 no-op。
+    /// 释放单个 inode 槽：幂等、邻接不合并、idx0 与越界忽略（god free_inode 语义）。
+    int free_inode(uint64_t inum);
+
+    /// 该 inode 当前是否空闲（god fr_contains：upper_bound 的前驱覆盖判定）。
+    bool contains(uint64_t inum) const;
+
+    /// 写回快照区（按主树 base 升序；条目数有变时追加单块 SB 提交）。clean 时 no-op。
     int sync();
 
-    /// 卸载：兜底 best-effort 落盘 dirty 快照 + 清内存态。幂等。
+    /// 卸载：兜底 best-effort 落盘 dirty 快照（失败只泄漏）+ 按从树→主树顺序拆树。
     void shutdown();
 
-    /* ── 观察口 ── */
-    uint64_t entry_count() const { return entry_count_; }
-    const inode_dataplane_coordinate_free_range_t* entries() const { return entries_; }
+    /* ── 观察口（自测 / 调试用，不构成盘面契约）── */
+    uint64_t entry_count() const { return entry_count_; }   ///< 双树条目数（= 主树节点数）
+    uint64_t free_inodes() const { return fr_free_; }       ///< 空闲 inode 总数
+    /// 按主树 base 升序导出前 cap 条（返回实际条数）。
+    uint64_t dump(inode_dataplane_coordinate_free_range_t* out, uint64_t cap) const;
     uint64_t region_base() const { return region_base_; }
     uint64_t region_blocks() const { return region_blocks_; }
     bool     loaded() const { return loaded_; }
 
 private:
-    mount*   m_ = nullptr;
-    inode_dataplane_coordinate_free_range_t entries_[fr_mem_max_entries] = {};
+    bool insert_both(uint64_t base, uint64_t len);          ///< 主树先、从树后
+    bool erase_both(const fr_interval& iv);                 ///< 从树先、主树后
+
+    mount* m_ = nullptr;
+    Ktemplats::RBTree<fr_interval, cmp_fr_pos>  pos_;       ///< 主树：base 唯一
+    Ktemplats::RBTree<fr_interval, cmp_fr_size> size_;      ///< 从树：(len,base)
     uint64_t entry_count_   = 0;
+    uint64_t fr_free_       = 0;   ///< 空闲 inode 总数（god fr_free_ 对位）
     uint64_t region_base_   = 0;   ///< 快照区首块（SB.inode_data_fr_ctl.ptr）
     uint64_t region_blocks_ = 0;   ///< 区块数（由 hdr.capacity 推导）
     uint64_t capacity_      = 0;   ///< 区内容量（hdr.capacity；写回不越它）

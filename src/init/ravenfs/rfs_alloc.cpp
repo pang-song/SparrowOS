@@ -299,8 +299,49 @@ int blk_allocator::free_run(uint64_t base, uint64_t count)
 }
 
 /* ════════════════════════════════════════════════════════════════
- * fr_allocator — inode 数据面空闲区间（扁快照）
+ * fr_allocator — inode 数据面空闲区间（主从双红黑树，忠实翻译上帝类）
+ *   god 对位：ravenfs/juvenile_god/fs_allocator.cpp · inode_data_plane_t
+ *   （pos_/size_ 双树 + fr_free_ + alloc_locked/free_inode/dump_fr）
  * ════════════════════════════════════════════════════════════════ */
+
+/* 主树序：base 唯一（god fs_pos_less 只看 base）。 */
+int cmp_fr_pos(const fr_interval& a, const fr_interval& b)
+{
+    if (a.base < b.base) return -1;
+    if (a.base > b.base) return 1;
+    return 0;
+}
+
+/* 从树序：(len, base) 全序（god 从树复合序对位；同 len 内 base 升序 = best-fit 平局取小）。 */
+int cmp_fr_size(const fr_interval& a, const fr_interval& b)
+{
+    if (a.len != b.len) return (a.len < b.len) ? -1 : 1;
+    if (a.base < b.base) return -1;
+    if (a.base > b.base) return 1;
+    return 0;
+}
+
+/* 成对插入：主树先（唯一真相源）、从树后（派生索引）——god insert_both 对位。 */
+bool fr_allocator::insert_both(uint64_t base, uint64_t len)
+{
+    const fr_interval iv{base, len};
+    if (!pos_.insert(iv)) return false;              /* base 重复 = 契约违反 */
+    if (!size_.insert(iv)) { pos_.erase(iv); return false; }
+    ++entry_count_;
+    dirty_ = true;
+    return true;
+}
+
+/* 成对摘除：从树先、主树后——god erase_both 的纪律对位。 */
+bool fr_allocator::erase_both(const fr_interval& iv)
+{
+    if (!size_.erase(iv)) return false;
+    if (!pos_.erase(iv)) return false;
+    --entry_count_;
+    dirty_ = true;
+    return true;
+}
+
 int fr_allocator::load(mount* m)
 {
     shutdown();
@@ -338,7 +379,7 @@ int fr_allocator::load(mount* m)
         const uint32_t stored = h.crc32;
         h.crc32 = 0;
         __builtin_memcpy(page, &h, sizeof(h));   /* 置零后的 hdr 回页 */
-        const uint64_t span = sizeof(h) + h.entry_count * sizeof(entries_[0]);
+        const uint64_t span = sizeof(h) + h.entry_count * sizeof(inode_dataplane_coordinate_free_range_t);
         const uint32_t calc = crc32_compute(page, span);
         h.crc32 = stored;
         __builtin_memcpy(page, &h, sizeof(h));   /* 原 hdr 复位，供条目拷贝 */
@@ -349,33 +390,55 @@ int fr_allocator::load(mount* m)
         }
     }
 
-    /* 条目校验 + 拷入内存态：区间互不重叠、升序、落在 [0, inode_count) 内 */
-    uint64_t prev_end = 0;
+    /* ── 主从双树填充（god enable_slice 同口径）──
+     * len==0 条目跳过；base==0（root）拒绝；越界 / 与前驱后继重叠拒绝；
+     * 纯邻接合法（god 的 lower_bound 前驱/自身判定对位：本实现按主树线性定位）。 */
+    m_ = m;
     for (uint64_t i = 0; i < h.entry_count; ++i) {
         inode_dataplane_coordinate_free_range_t ent;
         __builtin_memcpy(&ent, page + sizeof(h) + i * sizeof(ent), sizeof(ent));
-        if (ent.len == 0 || ent.base < prev_end || ent.base + ent.len > m->inode_count()) {
-            platform_log("ravenfs: fr entry %lu invalid (base=%lu len=%lu prev_end=%lu)",
-                         (unsigned long)i, (unsigned long)ent.base,
-                         (unsigned long)ent.len, (unsigned long)prev_end);
+        if (ent.len == 0) continue;
+        if (ent.base == 0 || ent.base >= m->inode_count() ||
+            ent.len > m->inode_count() - ent.base) {
+            platform_log("ravenfs: fr entry %lu out of range (base=%lu len=%lu)",
+                         (unsigned long)i, (unsigned long)ent.base, (unsigned long)ent.len);
+            m_ = nullptr;
             return RC_ERR_STATE;
         }
-        entries_[i] = ent;
-        prev_end = ent.base + ent.len;
+        /* lower_bound(base)：主树升序首个 base >= ent.base */
+        auto it = pos_.begin();
+        while (it != pos_.end() && it->base < ent.base) ++it;
+        if (it != pos_.end() && it->base < ent.base + ent.len) {      /* 与后继重叠 */
+            platform_log("ravenfs: fr entry %lu overlaps successor", (unsigned long)i);
+            m_ = nullptr;
+            return RC_ERR_STATE;
+        }
+        if (it != pos_.begin()) {
+            auto prev = it;
+            --prev;
+            if (prev->base + prev->len > ent.base) {                  /* 与前驱重叠 */
+                platform_log("ravenfs: fr entry %lu overlaps predecessor", (unsigned long)i);
+                m_ = nullptr;
+                return RC_ERR_STATE;
+            }
+        }
+        if (!insert_both(ent.base, ent.len)) { m_ = nullptr; return RC_ERR_STATE; }
+        fr_free_ += ent.len;
     }
 
     /* 区块数由 hdr.capacity 推导（[0:64) hdr + capacity×16B 条目，向上取整到块） */
-    const uint64_t blocks = (sizeof(h) + h.capacity * sizeof(entries_[0])
+    const uint64_t blocks = (sizeof(h) + h.capacity * sizeof(inode_dataplane_coordinate_free_range_t)
                              + fs_block_bytes - 1) / fs_block_bytes;
-    if (blocks == 0 || base + blocks > m->g.bitmap_start) return RC_ERR_STATE;
+    if (blocks == 0 || base + blocks > m->g.bitmap_start) {
+        m_ = nullptr;
+        return RC_ERR_STATE;
+    }
 
-    m_            = m;
-    entry_count_  = h.entry_count;
     region_base_   = base;
     region_blocks_ = blocks;
     capacity_      = h.capacity;
     loaded_        = true;
-    dirty_         = false;
+    dirty_         = false;          /* 装载不是修改：杜绝 shutdown 时无谓回写 */
     return RC_OK;
 }
 
@@ -384,19 +447,40 @@ int fr_allocator::alloc(uint64_t count, uint64_t* ino)
     if (m_ == nullptr || !loaded_ || ino == nullptr) return RC_ERR_STATE;
     if (count == 0) return RC_ERR_STATE;
 
-    for (uint64_t i = 0; i < entry_count_; ++i) {
-        if (entries_[i].len < count) continue;
-        *ino = entries_[i].base;
-        entries_[i].base += count;
-        entries_[i].len  -= count;
-        if (entries_[i].len == 0) {   /* 条目耗尽：左移压缩 */
-            for (uint64_t j = i + 1; j < entry_count_; ++j) entries_[j - 1] = entries_[j];
-            --entry_count_;
-        }
-        dirty_ = true;
+    /* best-fit（god alloc_locked 判据）：从树升序（(len,base)）首个 len ≥ count；
+     * 取该区间**头部下挖**，残余 (b+count, len-count) 回插。 */
+    for (auto it = size_.begin(); it != size_.end(); ++it) {
+        if (it->len < count) continue;
+        const fr_interval iv = *it;
+        const uint64_t b = iv.base, l = iv.len;
+        if (!erase_both(iv)) return RC_ERR_STATE;
+        if (l > count && !insert_both(b + count, l - count)) return RC_ERR_STATE;
+        fr_free_ -= count;
+        *ino = b;
         return RC_OK;
     }
     return RC_ERR_NO_INODE;
+}
+
+int fr_allocator::free_inode(uint64_t inum)
+{
+    if (m_ == nullptr || !loaded_) return RC_ERR_STATE;
+    if (inum == 0) return RC_OK;                       /* root 永不释放（god 同） */
+    if (inum >= m_->inode_count()) return RC_OK;       /* 越界忽略（god 同） */
+    if (contains(inum)) return RC_OK;                  /* 幂等：重复释放忽略（god 同） */
+    if (!insert_both(inum, 1)) return RC_ERR_STATE;
+    fr_free_ += 1;
+    return RC_OK;
+}
+
+bool fr_allocator::contains(uint64_t inum) const
+{
+    /* god fr_contains：upper_bound(inum) 的前驱若覆盖 inum 则空闲 */
+    auto it = pos_.begin();
+    while (it != pos_.end() && it->base <= inum) ++it;
+    if (it == pos_.begin()) return false;
+    --it;
+    return inum < it->base + it->len;
 }
 
 int fr_allocator::sync()
@@ -419,9 +503,16 @@ int fr_allocator::sync()
     h.entry_count = entry_count_;
     h.capacity    = capacity_;
     __builtin_memcpy(page, &h, sizeof(h));
-    __builtin_memcpy(page + sizeof(h), entries_, entry_count_ * sizeof(entries_[0]));
 
-    h.crc32 = crc32_compute(page, sizeof(h) + entry_count_ * sizeof(entries_[0]));
+    /* 按主树 base 升序落条目（god dump_fr 同顺序） */
+    uint64_t n = 0;
+    for (auto it = pos_.cbegin(); it != pos_.cend() && n < entry_count_; ++it, ++n) {
+        inode_dataplane_coordinate_free_range_t ent{it->base, it->len};
+        __builtin_memcpy(page + sizeof(h) + n * sizeof(ent), &ent, sizeof(ent));
+    }
+    if (n != entry_count_) return RC_ERR_STATE;   /* 双树失配：内部错误（god 同判） */
+
+    h.crc32 = crc32_compute(page, sizeof(h) + entry_count_ * sizeof(inode_dataplane_coordinate_free_range_t));
     __builtin_memcpy(page, &h, sizeof(h));   /* 带 crc 的 hdr 落回页首 */
 
     if (!m_->io_.write_block(region_base_, page)) return RC_ERR_IO;
@@ -444,13 +535,28 @@ void fr_allocator::shutdown()
     if (m_ != nullptr && loaded_ && dirty_) {
         (void)sync();   /* 兜底 best-effort：dirty 快照能落则落，失败只泄漏 */
     }
-    m_            = nullptr;
-    entry_count_  = 0;
-    region_base_  = 0;
+    /* 双树析构纪律（god clear_both）：先摘从树、再拆主树 */
+    size_.clear();
+    pos_.clear();
+    m_             = nullptr;
+    entry_count_   = 0;
+    fr_free_       = 0;
+    region_base_   = 0;
     region_blocks_ = 0;
-    capacity_     = 0;
-    loaded_       = false;
-    dirty_        = false;
+    capacity_      = 0;
+    loaded_        = false;
+    dirty_         = false;
+}
+
+uint64_t fr_allocator::dump(inode_dataplane_coordinate_free_range_t* out, uint64_t cap) const
+{
+    if (out == nullptr) return 0;
+    uint64_t n = 0;
+    for (auto it = pos_.cbegin(); it != pos_.cend() && n < cap; ++it, ++n) {
+        out[n].base = it->base;
+        out[n].len  = it->len;
+    }
+    return n;
 }
 
 } // namespace rfs
