@@ -464,8 +464,10 @@ constexpr uint32_t fmd_pt_note   = 4;    ///< PT_NOTE
 constexpr uint32_t fmd_ehdr_bytes = 64;
 constexpr uint32_t fmd_phdr_bytes = 56;
 constexpr uint32_t fmd_nhdr_bytes = 12;
-constexpr uint32_t fmd_note_name_bytes = 8;   ///< "SPARROW\0"
-constexpr uint32_t fmd_note_desc_bytes = sizeof(SparrowOS_note_struct_t);  ///< 176
+/* note 的 owner / desc 尺寸 / type 全部来自 abi/sparrowos_vmcore.h —— 宿主
+ * 解析工具读同一份常量，本地不再出现第二处字面量。 */
+constexpr uint32_t fmd_note_name_bytes = SPARROWOS_VMCORE_NOTE_OWNER_BYTES;   ///< "SPARROW\0" = 8
+constexpr uint32_t fmd_note_desc_bytes = sizeof(SparrowOS_note_struct_t);   ///< 176
 constexpr uint32_t fmd_note_raw_bytes  = fmd_nhdr_bytes + fmd_note_name_bytes +
                                          fmd_note_desc_bytes;   ///< 196（天然 4B 对齐）
 
@@ -475,9 +477,10 @@ constexpr uint64_t fmd_progress_bytes = 256ULL << 20;  ///< 进度日志步长
 constexpr uint32_t fmd_name_cap      = DENTRY_INLINE_NAME_MAX;  ///< 40
 constexpr uint32_t fmd_name_attempts = 8;
 
-/* 厂商私有 note type：不能写 1——ELF 的 note type=1 在 CORE 命名空间是
- * NT_PRSTATUS，gdb 会按寄存器结构解析并因为 desc 形状不对而拒绝整个 core。 */
-constexpr uint32_t fmd_note_type    = 0x53504D44u;  ///< "SPMD"
+/* 私有 note type（abi 常量，与宿主解析工具同源）。不能写 1——ELF 的
+ * note type=1 在 CORE 命名空间是 NT_PRSTATUS，gdb 会按寄存器结构解析并
+ * 因为 desc 形状不对而拒绝整个 core。 */
+constexpr uint32_t fmd_note_type    = SPARROWOS_VMCORE_NOTE_TYPE;  ///< "SPMD"
 
 struct fmd_ehdr {
     uint8_t  ident[16];
@@ -970,9 +973,8 @@ int fullmemdump(fullmemdump_info_t* pkt)
         nh.descsz = fmd_note_desc_bytes;
         nh.type   = fmd_note_type;
         __builtin_memcpy(note, &nh, sizeof(nh));
-        static const char note_name[fmd_note_name_bytes] =
-            {'S', 'P', 'A', 'R', 'R', 'O', 'W', '\0'};
-        __builtin_memcpy(note + fmd_nhdr_bytes, note_name, fmd_note_name_bytes);
+        __builtin_memcpy(note + fmd_nhdr_bytes, SPARROWOS_VMCORE_NOTE_OWNER,
+                         fmd_note_name_bytes);
         __builtin_memcpy(note + fmd_nhdr_bytes + fmd_note_name_bytes,
                          &nd, sizeof(nd));
         if (!fmd_pwrite(pkt->fs, f, note, sizeof(note), our_note_off))

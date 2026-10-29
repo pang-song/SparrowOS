@@ -40,6 +40,7 @@
  */
 #include <stdint.h>
 #include "memory/memory_base.h"
+#include "abi/sparrowos_vmcore.h"   // SparrowOS_note_struct_t（盘上格式，宿主工具同源）
 
 class ravenfs_entity_t;
 
@@ -56,30 +57,14 @@ struct fmd_time_point_t {
 using fmd_time_fn = void (*)(fmd_time_point_t* out);
 
 /**
- * SPARROW note 的 desc（盘上 176B）——不是完整性凭证，是"找根导航图"。
+ * note desc 类型 = SparrowOS_note_struct_t —— 已升格为 ABI，定义在
+ * `abi/sparrowos_vmcore.h`（写入方 init/kernel/panic 与宿主解析工具共用
+ * 同一份布局，尺寸 static_assert 在那份头里）。本头只负责 dump 的执行契约
+ * （窗口基址 / 时间回调 / 命名），不重复定义盘上结构。
  *
- * 外部用户态工具直接引 `memory/memory_base.h` 解析：kintervals 就是
- * vm_interval（含 pgaccess 位域），盘上格式 = 该头布局，两端同编译器同头。
- * 顺序固定：[0]=kernel.elf .text [1]=.data [2]=.rodata [3]=.bss。
- *
- * 完成语义（替代旧 flags）：note 在全部段数据落盘之后才写，note 有效 =
- * dump 完成；中途掉电时 note 区是零（写前清零），dump_end 自然为 0。
+ * 调用方职责：预填 os_note 的静态部分（CPU 拓扑 / GS 复合体基址 / 内核四段），
+ * 时间字段与 all_dump_bytes_count 由 fullmemdump 在数据段落盘前后回填。
  */
-struct SparrowOS_note_struct_t {
-    uint64_t dump_start_posix_s;    ///< t0：POSIX 秒（数据段开写前）
-    uint32_t start_dump_ns;         ///< t0：秒内纳秒
-    uint32_t end_dump_ns;           ///< t1：秒内纳秒（最后一段落盘后）
-    uint64_t dump_end_posix_s;      ///< t1：POSIX 秒
-    uint64_t all_dump_bytes_count;  ///< Σ PT_LOAD p_filesz（与 phdr 对账）
-    uint32_t logical_processor_count;
-    uint32_t executor_x2apic_id;    ///< 执行本次 dump 的处理器
-    phyaddr_t GS_complex_base;      ///< GS 复合体物理基址（per-CPU panic 上下文入口）
-    vm_interval kintervals[4];      ///< 内核四段物理安置（顺序见上）
-};
-static_assert(sizeof(vm_interval) == 32,
-              "vm_interval 必须 32B（与 bootinfo_vm_interval_t 镜像同尺寸）");
-static_assert(sizeof(SparrowOS_note_struct_t) == 176,
-              "SparrowOS_note_struct_t 盘上布局变化需同步宿主解析工具");
 
 struct fullmemdump_info_t {
     phymem_segment*   pure_view;    ///< 纯净物理内存视图（Init 后不可变）

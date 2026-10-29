@@ -130,16 +130,17 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
                 if (const vm_interval* gs = read_iv(asset_names::gs_complexes))
                     note.GS_complex_base = gs->pbase();
 
-                /* 顺序契约：0=.text 1=.data 2=.rodata 3=.bss（phase_3a 同序） */
-                const char* const kiv_names[4] = {
-                    asset_names::kernel_code,    /* [0] .text   */
-                    asset_names::kernel_data,    /* [1] .data   */
-                    asset_names::kernel_rodata,  /* [2] .rodata */
-                    asset_names::kernel_bss,     /* [3] .bss    */
-                };
-                for (int i = 0; i < 4; ++i)
-                    if (const vm_interval* iv = read_iv(kiv_names[i]))
-                        note.kintervals[i] = *iv;
+                /* 下标契约来自 abi/sparrowos_vmcore.h（SPARROWOS_KSEG_*），
+                 * 与 phase_3a 的资产登记一一对应，这里显式写死映射而非
+                 * 数组循环 —— 顺序是盘上格式的一部分，改名漏改要编译期可见。 */
+                if (const vm_interval* iv = read_iv(asset_names::kernel_code))
+                    note.kintervals[SPARROWOS_KSEG_TEXT] = *iv;
+                if (const vm_interval* iv = read_iv(asset_names::kernel_data))
+                    note.kintervals[SPARROWOS_KSEG_DATA] = *iv;
+                if (const vm_interval* iv = read_iv(asset_names::kernel_rodata))
+                    note.kintervals[SPARROWOS_KSEG_RODATA] = *iv;
+                if (const vm_interval* iv = read_iv(asset_names::kernel_bss))
+                    note.kintervals[SPARROWOS_KSEG_BSS] = *iv;
 
                 fullmemdump_info_t pkt{};
                 pkt.pure_view        = view;
