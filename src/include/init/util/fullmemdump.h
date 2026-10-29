@@ -41,15 +41,14 @@
 #include <stdint.h>
 #include "memory/memory_base.h"
 #include "abi/sparrowos_vmcore.h"   // SparrowOS_note_struct_t（盘上格式，宿主工具同源）
+#include "util/wall_clock.h"        // wall_clock_point_t（秒 + 纳秒，跨子系统同源）
 
 class ravenfs_entity_t;
 
 /// 时间点：宏观 POSIX 秒 + 秒内纳秒偏移。一次回调取一个相干瞬间。
-/// 两字段同源（同一平台时钟），拆开存只为让外部工具直接读，不必做位运算。
-struct fmd_time_point_t {
-    uint64_t posix_s;     ///< 宏观：POSIX epoch 秒（RTC 锚定）
-    uint32_t nanoseconds; ///< 微观：秒内纳秒偏移 [0, 1e9)
-};
+/// 类型本体在 util/wall_clock.h —— dump 只是消费者之一，RavenFS 平台钩子、
+/// 以后的 kernel/panic 世界都引同一份，不在这里另造一个同形状的结构体。
+using fmd_time_point_t = wall_clock_point_t;
 
 /// 唯一时间入口：一次调用返回一个命名单一瞬间的 {秒, 纳秒}。
 /// 平台层自行决定实现（CMOS+TSC 锚定 / EFI GetTime / HPET），本模块不感知。

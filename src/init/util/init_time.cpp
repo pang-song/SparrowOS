@@ -218,7 +218,7 @@ uint64_t tsc_to_ns(uint64_t ticks)
 
 } // namespace
 
-void init_time_now(fmd_time_point_t* out)
+void init_time_now(wall_clock_point_t* out)
 {
     if (out == nullptr) return;
     ensure_anchored();

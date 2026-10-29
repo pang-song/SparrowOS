@@ -15,13 +15,13 @@
  * 调用方不需要也不允许自己拼秒和纳秒。
  */
 #include <stdint.h>
-#include "init/util/fullmemdump.h"   // fmd_time_point_t / fmd_time_fn 契约
+#include "util/wall_clock.h"   // wall_clock_point_t（秒 + 纳秒，跨子系统同源）
 
 /**
  * 取当前时间点（懒初始化：首次调用完成环境探测 + RTC 锚定）。
  * 无墙钟（RTC 读失败）时 posix_s = 0；亚秒源不可用时 nanoseconds = 0。
  */
-void init_time_now(fmd_time_point_t* out);
+void init_time_now(wall_clock_point_t* out);
 
 /**
  * 当前处理器的 x2APIC ID（写进 dump note 的 executor_x2apic_id）。
