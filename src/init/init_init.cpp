@@ -726,7 +726,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     // init.leave_with_log=1 时，把 ring_log 复制一份到目标 RavenFS volume。
     // 必须发生在 self-eliminate / E2 之前：ring_log 活体与 P1 MMIO 能力此刻都还有效。
     // init_leave_with_log 内部会关 DMAR、枚举/初始化全部 NVMe，返回前全部关机。
-    init_leave_with_log(P1);
+    init_leave_with_log(P1, header->logical_processor_count);
 
     // NVMe 临时 MMIO 映射已全部解除；P1 台账到此冻结（E2 后随旧根退役）。
     P1.seal();

@@ -11,9 +11,18 @@
 #include "init/util/init_boot_cfg.h"
 #include "init/util/ring_log.h"
 #include "init/util/printk.h"
+#include "init/util/fullmemdump.h"
+#include "init/util/init_time.h"          /* init 世界的 fmd_time_fn 实现 */
 #include "init/core_hardwares/nvme_init_env.h"
+#include "init/pages_alloc.h"          /* basic_allocator::get_pure_memory_view */
+#include "init/kernel_mmu.h"           /* g_phy_window_vbase */
+#include "init/init_asset_registry.h"  /* g_asset_registry：kernel 四段 / GS 复合体 */
+#include "abi/asset_names.h"           /* asset_names::kernel_* / gs_complexes */
+#include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
+#include <ravenfs/rc.hpp>
 
-bool init_leave_with_log(mmu_partition& mmio_partition)
+bool init_leave_with_log(mmu_partition& mmio_partition,
+                         uint32_t logical_processor_count)
 {
     if (!g_init_boot_cfg.leave_with_log) {
         return false;
@@ -48,10 +57,11 @@ bool init_leave_with_log(mmu_partition& mmio_partition)
     }
     h.target_uuid[n] = '\0';
 
-    init_printk("leave_with_log: target=%s payload=%lu bytes records=%lu",
+    init_printk("leave_with_log: target=%s payload=%lu bytes records=%lu dump_full_ram=%u",
                 h.target_uuid,
                 (unsigned long)h.payload_bytes,
-                (unsigned long)h.record_count);
+                (unsigned long)h.record_count,
+                (unsigned)(g_init_boot_cfg.leave_with_log_dump_full_ram ? 1u : 0u));
 
     // 真正的大显身手：关 DMAR → PCIe 找全部 NVMe → 初始化 → 逐 NS 首块比对
     // RavenFS v2.0 superblock + UUID。env 析构时关闭全部控制器。
@@ -84,6 +94,80 @@ bool init_leave_with_log(mmu_partition& mmio_partition)
         &h, soul->buff, soul->buffSize, h.target_uuid, target);
     init_printk("leave_with_log: sink rc=%d", rc);
 
+    /* ── 可选：sink 之后再落一份全量物理 RAM（RavenFS 上的 .vmcore）──
+     * 只在 /boot.cfg 的 init.leave_with_log.dump_full_ram=1 时执行。
+     * 必须在 env.shutdown() 之前：target 的控制器/命名空间还活着。
+     * fullmemdump 自己会挂载/卸载一个 entity；sink 的 entity 已析构、盘已 sync。 */
+    bool dump_ok = true;
+    if (g_init_boot_cfg.leave_with_log_dump_full_ram) {
+        uint64_t segcnt = 0;
+        phymem_segment* view = basic_allocator::get_pure_memory_view(&segcnt);
+        if (view == nullptr || segcnt == 0) {
+            init_printk("fullmemdump: pure memory view 不可用（segcnt=%lu），跳过",
+                        (unsigned long)segcnt);
+            dump_ok = false;
+        } else {
+            int eres = RC_ERR_STATE;
+            ravenfs_entity_t fs(target, &eres);   // 作用域结束 = 卸载 + sync
+            if (eres != RC_OK) {
+                init_printk("fullmemdump: RavenFS 挂载失败 res=%d", eres);
+                dump_ok = false;
+            } else {
+                /* note 静态部分：CPU 拓扑 / GS 复合体基址 / 内核四段。
+                 * 资产树在 phase_3a/3b 已登记（kernel_code/data/rodata/bss、
+                 * gs_complexes），这里只查表，不重新推算物理地址。 */
+                SparrowOS_note_struct_t note{};
+                note.logical_processor_count = logical_processor_count;
+                note.executor_x2apic_id      = init_time_x2apic_id();
+
+                auto read_iv = [](const char* asset_name) -> const vm_interval* {
+                    if (g_asset_registry == nullptr) return nullptr;
+                    const asset_entry_t* e = g_asset_registry->read(asset_name);
+                    return (e != nullptr)
+                               ? static_cast<const vm_interval*>(e->data)
+                               : nullptr;
+                };
+                if (const vm_interval* gs = read_iv(asset_names::gs_complexes))
+                    note.GS_complex_base = gs->pbase();
+
+                /* 顺序契约：0=.text 1=.data 2=.rodata 3=.bss（phase_3a 同序） */
+                const char* const kiv_names[4] = {
+                    asset_names::kernel_code,    /* [0] .text   */
+                    asset_names::kernel_data,    /* [1] .data   */
+                    asset_names::kernel_rodata,  /* [2] .rodata */
+                    asset_names::kernel_bss,     /* [3] .bss    */
+                };
+                for (int i = 0; i < 4; ++i)
+                    if (const vm_interval* iv = read_iv(kiv_names[i]))
+                        note.kintervals[i] = *iv;
+
+                fullmemdump_info_t pkt{};
+                pkt.pure_view        = view;
+                pkt.segs_count       = segcnt;
+                pkt.dir_path         = "/";
+                pkt.name             = nullptr;          /* 自动合成 */
+                pkt.name_prefix      = "sparrowOS_full_mem";
+                pkt.phyaddr_access_window_base = g_phy_window_vbase;
+                pkt.fs               = &fs;
+                pkt.notes            = nullptr;          /* Phase 4 无 CPU 寄存器快照 */
+                pkt.notes_bytes      = 0;
+                pkt.time_fn          = &init_time_now;   /* 平台时间源注入 */
+                pkt.os_note          = &note;            /* 时间/字节数由 dump 回填 */
+                const int drc = fullmemdump(&pkt);
+                init_printk("fullmemdump: rc=%d name=%s bytes=%lu start=%lu end=%lu "
+                            "cpus=%u apic=%u gs=0x%lx",
+                            drc, (pkt.name != nullptr) ? pkt.name : "(none)",
+                            (unsigned long)note.all_dump_bytes_count,
+                            (unsigned long)note.dump_start_posix_s,
+                            (unsigned long)note.dump_end_posix_s,
+                            (unsigned)note.logical_processor_count,
+                            (unsigned)note.executor_x2apic_id,
+                            (unsigned long)note.GS_complex_base);
+                dump_ok = (drc == 0);
+            }
+        }
+    }
+
     env.shutdown();   // 出函数必须关机所有 NVMe
-    return rc == 0;
+    return (rc == 0) && dump_ok;
 }

@@ -68,6 +68,10 @@ extern "C" int init_leave_with_log_sink(const leave_with_log_header* hdr,
  * 流程：/boot.cfg 门控 → 组 header → 关 DMAR → 遍历 PCIe/初始化全部 NVMe
  *       → 各 NS 首块匹配 RavenFS v2.0 superblock + UUID → 交给 sink → 关全部 NVMe。
  *
+ * @param mmio_partition             init 的 P1 临时 MMIO 台账（NVMe 打开/关闭用）
+ * @param logical_processor_count    CPU 拓扑（来自 loader 的 BootInfoHeader），
+ *                                   写进 dump note 的 SparrowOS_note_struct_t
  * @return true = sink 返回成功；false = 未启用 / 未找到 / 未接线 / sink 失败。
  */
-bool init_leave_with_log(mmu_partition& mmio_partition);
+bool init_leave_with_log(mmu_partition& mmio_partition,
+                         uint32_t logical_processor_count);
