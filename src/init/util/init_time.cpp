@@ -4,8 +4,9 @@
  * 为什么单独一份而不是直接链 kernel 的 time.cpp/tsc.cpp/rtc.cpp：
  *   · 那三个 TU 属于 kernel.elf 的 x86_arch/中核构建（依赖 GS 槽位、kpool
  *     分配器、kernel 窗口等），init.elf 的链接集里没有它们；
- *   · fullmemdump 只要求"一次调用给一个相干 {POSIX 秒, 秒内纳秒}"，
- *     init 世界只需要锚定一次 RTC、之后外推，不需要定时器/校准偏移那套。
+ *   · init 世界只需要"一次调用给一个相干 {POSIX 秒, 秒内纳秒}"，锚定一次
+ *     RTC、之后外推即可，不需要定时器/校准偏移那套。fullmemdump 的 note
+ *     时间窗口与 RavenFS 的 inode 时间戳都从这里取，保证两边不打架。
  *   判据（TCG 下 TSC 不可信、KVM/BARE 靠 CPUID 0x15 或 HPET 校准）与
  *   kernel `tsc_regist()` 保持同一口径，避免两份"环境决定 TSC 命运"分叉。
  */

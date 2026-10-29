@@ -1,7 +1,7 @@
 /**
  * rfs_platform_init.cpp — 裁剪版 RavenFS 的平台钩子（init.elf 世界）
  *
- * 职责（只此三件）：
+ * 职责（只此四件）：
  *   · platform_dma_alloc — page_allocator_v2 分配物理连续页，标记 state=dma，
  *     经 PHYACC_VA 主窗口拿到 CPU VA；返回前整段清零（避免把上一手残留
  *     当元数据读进 FS 逻辑）。
@@ -9,6 +9,7 @@
  *     无条件调用，不能被空值反噬）。
  *   · platform_log       — 走 klog::vprintkv2 格式化到栈缓冲，再交 init_printk
  *     广播（"[INIT] " 前缀由 init_printk 统一加，这里不重复）。
+ *   · platform_time_now  — 转发 init_time_now（init 世界唯一的墙钟）。
  *
  * 纪律：
  *   · 单线程世界，无锁、不重入保护；
@@ -20,6 +21,7 @@
  * 与 kernel.elf 的 main_window_vbase（memory/main_phyaddr_access_window.h）
  * 是两份互不相干的全局——init.elf 里只有前者被定义、被赋值。 */
 #include "init/kernel_mmu.h"
+#include "init/util/init_time.h"
 #include "init/util/printk.h"
 #include "log/vprintkv2.h"
 #include "init/ravenfs/rfs_platform.h"
@@ -85,6 +87,15 @@ void platform_log(const char* fmt, ...)
     if (n >= (uint32_t)sizeof(buf)) n = (uint32_t)sizeof(buf) - 1;
 
     init_printk("%.*s", (int)n, buf);
+}
+
+void platform_time_now(wall_clock_point_t* out)
+{
+    /* 只转发：init 世界只有一份墙钟（init_time_now，RTC 锚定 + TSC/HPET 外推）。
+     * fullmemdump 的 note 时间窗口和 FS inode 时间戳必须同一个源，否则"转储里
+     * 的时间"和"日志文件的时间"会互相矛盾，取证时没法用。
+     * init_time_now 自己处理空指针与懒初始化，这里不重复判空/缓存。 */
+    init_time_now(out);
 }
 
 } // namespace rfs

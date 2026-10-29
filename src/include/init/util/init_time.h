@@ -2,7 +2,10 @@
 /**
  * init_time.h — init.elf 世界的墙钟（宏观 POSIX 秒 + 秒内纳秒）
  *
- * 定位：fullmemdump 的 `fmd_time_fn` 在 init 世界的实现。与 kernel.elf 的
+ * 定位：init.elf 世界**唯一**的墙钟，两个消费者共用同一份：
+ *   · fullmemdump 的 `fmd_time_fn`（转储 note 的起止时间）；
+ *   · RavenFS 平台的 `rfs::platform_time_now`（inode 的 mtime/ctime/atime）。
+ * 与 kernel.elf 的
  * `ktime` 同构（RTC 锚定 + TSC 外推），但独立成 init 模块：kernel 的
  * `time.cpp` / `tsc.cpp` / `rtc.cpp` 只链进 kernel.elf，init.elf 不引它们，
  * 也不引 ktime 的 GS 槽位/HPET 定时器那整套。
