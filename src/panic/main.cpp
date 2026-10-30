@@ -1,5 +1,6 @@
 #include "abi/panic_v2.h"
 #include "panic/panic_backends.h"                     // 内置后端（串口）
+#include "panic/panic_pmem.h"                          // 页框级 MM（账本 + 分配）
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
@@ -121,6 +122,37 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
     // 后端挂载：此后打印只认 panic_log::printk（格式化 = klog::vprintkv2）。
     // 串口先挂（快路，永远拿得到完整一行），屏幕后挂（慢半拍也不影响串口）。
     panic_serial_backend_attach();
+
+    // ── 页框级 MM：在 init 交接的 mem_map 上重建账本 ──
+    //   ledger 失败不影响跳转：屏幕/串口照旧，只是不能分配页。
+    const bool ledger_ok = panic_pmem_init_from_bbs(bbs, vbase);
+    if (ledger_ok) {
+        const panic_pmem_stats* st = panic_pmem_get_stats();
+        panic_log::printk("mem: ledger on entries=%lu intervals=%lu total=%lu "
+                          "free=%lu uanon=%lu ufile=%lu dma=%lu kfile=%lu "
+                          "reserved=%lu\n",
+                          (unsigned long)st->entries,
+                          (unsigned long)st->intervals,
+                          (unsigned long)st->total_pages,
+                          (unsigned long)st->by_state[(unsigned)page_state_t::free],
+                          (unsigned long)st->by_state[(unsigned)page_state_t::user_anonymous],
+                          (unsigned long)st->by_state[(unsigned)page_state_t::user_file],
+                          (unsigned long)st->by_state[(unsigned)page_state_t::dma],
+                          (unsigned long)st->by_state[(unsigned)page_state_t::kernel_file_property],
+                          (unsigned long)st->reserved_pages);
+        // 探针：真实环境里走一次分配（1 页），证明账本/窗口/状态改写是通的。
+        const phyaddr_t probe =
+            panic_pmem_alloc(1, 12, page_state_t::panic_property);
+        panic_log::printk("mem: probe %s pa=0x%lx\n",
+                          probe ? "ok" : "FAIL", (unsigned long)probe);
+    } else {
+        panic_log::printk("mem: ledger off (flags=0x%lx entries=%lu segs=%lu off=0x%lx)\n",
+                          (unsigned long)bbs->mem_view_flags,
+                          (unsigned long)bbs->pages_arr_entries,
+                          (unsigned long)bbs->pages_arr_segs_count,
+                          (unsigned long)bbs->segs_descriptor_off);
+    }
+
     const bool screen_ok = panic_screen_backend_attach(bbs, vbase);
 
     panic_log::printk("\n");

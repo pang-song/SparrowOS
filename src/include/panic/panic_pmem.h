@@ -1,0 +1,73 @@
+#pragma once
+#include <stdint.h>
+
+#include "abi/panic_v2.h"          // interval_t / panic_bbs_t / PANIC_MEM_VIEW_*
+#include "memory/memory_base.h"    // page_state_t / page
+
+// ════════════════════════════════════════════════════════════════════
+// panic_pmem — panic 世界的页框级内存管理
+//
+// 数据真相只有一个：init 交接的 mem_map（page[] 状态数组，1B/页）。
+// 本模块不复制账本、不建位图、不碰 FPA BCB —— 直接在 mem_map 上按状态选页，
+// 命中即改标（原地），并把改标前的状态记进 journal。
+//
+// 分配策略（设计方 2026-10-31 拍板）：
+//   禁止：panic_property / panic_bbs / kernel_pgtable / kernel_persisit /
+//         kernel_pinned（自我运行环境 + 现场证据，绝不消费）
+//   顺序：free → user_anonymous → user_file → dma → kernel_file_property
+//         → init_tmp_property → transfer_package → reserved
+//   - user_anonymous 先于 kernel_file_property：后者含 kimg/ksymbols，
+//     是宿主做 dump 符号化要用的取证材料，尽量晚动；
+//   - reserved 最后：里面可能有 FPA 位图等内存元数据。
+//
+// 分配出来的页一律标 panic_property（页表页标 kernel_pgtable），幂等保护：
+// 后续再分配不会把 panic 自己的资产偷走。
+//
+// 失败语义：返回 0 = 没有满足条件的连续页；调用方降级，绝不 halt。
+// 单线程、无锁、不可重入。
+// ════════════════════════════════════════════════════════════════════
+
+struct panic_pmem_desc {
+    page*             pages;          ///< mem_map 线性基址（调用方已加 vbase；原地改状态）
+    uint64_t          entries;        ///< 有效条目数
+    const interval_t* intervals;      ///< free 区间描述符数组（借入，不拷贝）
+    uint64_t          interval_count; ///< 区间数
+};
+
+struct panic_pmem_stats {
+    uint64_t entries;
+    uint64_t intervals;
+    uint64_t total_pages;
+    uint64_t by_state[16];       ///< page_state_t 0..13 的页数
+    uint64_t reserved_pages;     ///< state == reserved(255) 的页数（不入 by_state）
+    uint64_t stolen_runs;        ///< 本模块成功分配过的 run 数
+    uint64_t stolen_pages;       ///< 本模块成功分配过的页数
+    uint64_t journal_overflow;   ///< journal 满后未能记录的 run 数
+};
+
+struct panic_pmem_journal_entry {
+    uint64_t pa;          ///< run 物理基址
+    uint32_t pages;       ///< 页数
+    uint8_t  old_state;   ///< 被改标前的状态
+    uint8_t  mark;        ///< 改标后的状态（panic_property / kernel_pgtable）
+    uint16_t reserved;
+};
+
+// 初始化：校验区间边界（base 4K 对齐、baseidx+npages 不越界、区间不重叠），
+// 统计各状态页数，清空游标。失败返回 false，之后 alloc 一律返回 0。
+bool panic_pmem_init(const panic_pmem_desc* desc);
+
+// 从 bbs 装配：校验 magic/version/LEDGER 标志/数组边界。
+// bbs 指针是 panic 世界的可访问 VA（vbase + bbs_pa）。
+bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase);
+
+// 分配 pages 页连续物理内存，基址按 2^align_log2 对齐。
+// mark 只接受 panic_property / kernel_pgtable；其它值返回 0。
+phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark);
+
+// 统计 / journal（journal 返回内部静态数组，单线程只读）。
+const panic_pmem_stats* panic_pmem_get_stats();
+const panic_pmem_journal_entry* panic_pmem_journal(uint64_t* out_count);
+
+// 物理地址 → 状态（不在任何区间内返回 false）。
+bool panic_pmem_state_at(phyaddr_t pa, page_state_t* out_state);

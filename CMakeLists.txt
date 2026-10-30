@@ -303,6 +303,7 @@ add_executable(panic.elf
     src/panic/main.cpp
     src/panic/panic_printk.cpp
     src/panic/panic_arena.cpp
+    src/panic/panic_pmem.cpp
     src/panic/backend_serial.cpp
     src/panic/backend_screen.cpp
     src/panic/entry.asm

@@ -223,3 +223,9 @@ ss_show: shell_screen_host_test
 	magick shell_screen_host_test.ppm shell_screen_host_test.png
 
 .PHONY: clean ss_show run_init_mem_pipeline
+
+# panic_pmem_test — panic 页框级 MM（合成 mem_map，无内核依赖）
+../panic/%.o: ../panic/%.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+panic_pmem_test: panic_pmem_test.o ../panic/panic_pmem.o
+	$(CXX) -o $@ panic_pmem_test.o ../panic/panic_pmem.o $(LDFLAGS)
