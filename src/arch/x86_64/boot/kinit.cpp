@@ -234,7 +234,9 @@ extern "C" void kernel_start()
     //   蹦床已由 mem_init::load_low_half_segments 装好并映射）。默认 0 = 不触发。
     if (g_boot_cfg.panic_mvp) {
         init_printk("[panic.mvp] triggering panic_v2 before APs_bringup");
-        panic_v2("panic.elf MVP smoke test: hello from kernel_start");
+        panic_v2("panic.elf MVP smoke test: hello from kernel_start "
+                 "(bsp_x2apic_id=%u will_cap=%u)",
+                 (unsigned)query_x2apicid(), 512u);
     }
 
     // ── AP 低半 IDT 必须在 APs_bringup 之前补好 ──

@@ -4,6 +4,8 @@
 #include "arch/x86_64/cpuid_intel.h"   // query_x2apicid()
 #include "init/init_fatal.h"
 #include "abi/src_loc.h"
+#include "log/vprintkv2.h"             // klog::vprintkv2（三世界共用的唯一 formatter）
+#include <cstdarg>
 
 // ============================================================================
 // kernel.elf 侧 panic 发动（MVP）
@@ -45,7 +47,7 @@ extern "C" void panic_v2_prepare(void* pkg_raw, uint64_t window_vbase)
         init_fatal::halt(SRC_LOC());
 }
 
-extern "C" [[noreturn]] void panic_v2(const char* msg)
+extern "C" [[noreturn]] void panic_v2(const char* fmt, ...)
 {
     asm volatile("cli" ::: "memory");
 
@@ -57,12 +59,17 @@ extern "C" [[noreturn]] void panic_v2(const char* msg)
         for (;;) asm volatile("hlt");
     }
 
-    // ── 遗言：最多 511 字节 + NUL；其余清零（4K 页内，代价可忽略）──
-    uint32_t i = 0;
-    if (msg) {
-        for (; msg[i] != '\0' && i < 511; i++) bbs->will[i] = msg[i];
+    // ── 遗言：fmt + ... → klog::vprintkv2 直接格式化进 bbs->will ──
+    //    will 本身（512 字节含 NUL 位）就是缓冲：vprintkv2 保证 NUL 结尾、
+    //    超限截断（snprintf 语义），无需再抄一遍；panic 现场不做多余 memcpy。
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        klog::vprintkv2(fmt, ap, bbs->will, sizeof(bbs->will));
+        va_end(ap);
+    } else {
+        bbs->will[0] = '\0';
     }
-    for (uint32_t j = i; j < 512; j++) bbs->will[j] = '\0';
 
     // ── 吹哨方 ──
     bbs->whistle_blowser_x2apic_id = query_x2apicid();

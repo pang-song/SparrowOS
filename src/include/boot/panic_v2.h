@@ -24,6 +24,11 @@ constexpr uint64_t INFO_PKG_V2_MAGIC = 0x494E494B524E4C48ULL;   // "INIKRNLH"
 // 物理访问窗口基址（_kernel_Init 的 arg1）。失败 → init_fatal::halt。
 extern "C" void panic_v2_prepare(void* pkg, uint64_t window_vbase);
 
-// 发动：把 msg 抄进 bbs->will（最多 511 字节 + NUL），写 whistle 方 x2apic id，
-// 然后跳 panic.elf。永不返回。
-extern "C" [[noreturn]] void panic_v2(const char* msg);
+// 发动：fmt + ... 经 klog::vprintkv2 格式化进 bbs->will（512 字节含 NUL，
+// 超限自动截断、保证 NUL 结尾），写 whistle 方 x2apic id，然后跳 panic.elf。
+// 永不返回。
+// 转换符与 init_printk 一致（%c %s %d %i %u %o %x %X %b %p %% + flags/width/
+// precision/length，不支持浮点）；%b 是本内核 formatter 的扩展，printf format
+// 属性可能对其报 -Wformat 警告——用不用自己权衡。
+extern "C" [[noreturn]] void panic_v2(const char* fmt, ...)
+    __attribute__((format(printf, 1, 2)));
