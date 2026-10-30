@@ -302,9 +302,14 @@ target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})
 add_executable(panic.elf
     src/panic/main.cpp
     src/panic/panic_printk.cpp
+    src/panic/panic_arena.cpp
     src/panic/backend_serial.cpp
+    src/panic/backend_screen.cpp
     src/panic/entry.asm
     src/utils/vprintkv2.cpp          # 三世界共用的唯一 formatter（零依赖、freestanding）
+    src/utils/shell_screen.cpp       # 文本前端（UTF-8/全半角/滚动），与 kernel 同一份源码
+    src/arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp  # RawFB_t 像素落地
+    src/arch/x86_64/wheels.asm       # ksetmem_* / ksystemramcpy（RawFB_t 的内存原语）
     $<TARGET_OBJECTS:serial_module>
 )
 target_link_libraries(panic.elf PRIVATE

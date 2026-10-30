@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 // ════════════════════════════════════════════════════════════════
 // panic 世界的内置日志后端（每个后端一个 TU，自己适配介质）
@@ -23,3 +24,17 @@
 // （serial_set_base_port + serial_port_init）之后再 attach；基址 0 时后端
 // 全程静默（serial 模块逐调用判定，不用在这里再判一次）。
 void panic_serial_backend_attach();
+
+// GOP 文本控制台（复用 kernel 的 shell_screen_t + RawFB_t，不另造渲染器）。
+//
+//   bbs  : init 预填的黑板（screen 几何 / gop 映射 / 字库两块 PA / arena）
+//   vbase: panic 世界物理访问窗口基址（arg1；MVP 为 0 = 恒等）
+//          所有 PA 一律按 `vbase + pa` 合成访问地址。
+//
+// 返回 false = 屏幕不可用，原因分三类（且都已在串口留下 init 侧证据）：
+//   · 几何/像素格式不支持（BitMask/BltOnly 无法直接写像素）；
+//   · 字库没交接成功，或结构探针不认（符号指错位置时宁可不出字）；
+//   · arena 放不下一行文字（矩阵是滚动重绘的依据，没有它就画不了）。
+// 任何情况下都不影响 panic.elf 继续用串口输出。
+struct panic_bbs_t;
+bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase);

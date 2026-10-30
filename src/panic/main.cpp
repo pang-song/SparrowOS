@@ -119,8 +119,9 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
     serial_port_init();
 
     // 后端挂载：此后打印只认 panic_log::printk（格式化 = klog::vprintkv2）。
-    // 将来新增 GOP / pstore 后端时，在这里多挂一行即可，下面的调用点不动。
+    // 串口先挂（快路，永远拿得到完整一行），屏幕后挂（慢半拍也不影响串口）。
     panic_serial_backend_attach();
+    const bool screen_ok = panic_screen_backend_attach(bbs, vbase);
 
     panic_log::printk("\n");
     panic_log::printk("================ SPARROWOS PANIC.ELF (MVP) ================\n");
@@ -132,6 +133,15 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
     panic_log::printk("whistle_x2apic_id=%u  logical_cpus=%u\n",
                      (unsigned)bbs->whistle_blowser_x2apic_id,
                      (unsigned)bbs->logical_processor_count);
+    panic_log::printk("screen: %s  %lux%lu pitch=%lu fmt=%lu\n",
+                     screen_ok ? "gop on" : "gop off (serial only)",
+                     (unsigned long)bbs->screen.horizentalResolution,
+                     (unsigned long)bbs->screen.verticalResolution,
+                     (unsigned long)bbs->screen.PixelsPerScanLine,
+                     (unsigned long)bbs->screen.pixelFormat);
+    panic_log::printk("font: plane0=0x%08lX width=0x%08lX\n",
+                     (unsigned long)bbs->kernel_dot_matrix_base,
+                     (unsigned long)bbs->kernel_dot_matrix_width_base);
     panic_log::printk("will: %s\n", bbs->will[0] ? bbs->will : "(empty)");
     panic_log::printk("================ PANIC.ELF halted (MVP) =================\n");
 
