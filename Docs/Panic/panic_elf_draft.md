@@ -226,3 +226,52 @@ panic.elf 的意义 = 把 kernel 的 TCB-1..5（dmesg/QR/NVMe/eth）**整体搬�
 - `Docs/init_v2/initelf_world_measurement_and_handoff.md` — init.elf 定位与 `init_to_kernel_header`
 - `src/init/kernel_mmu.cpp` — KMMU（自动融合；§4.5 约束来源）
 - `src/include/arch/x86_64/abi/pgtable45.h` — 页表项位域（PAT_BIT 大页 bit12 / 4KB bit7）
+
+---
+
+## 11. 屏幕交接（2026-10-30 落地；TCG 三场景 + 截图已过）
+
+panic.elf 在实体机上没有串口可看，**转储进度只能看屏幕** → 屏幕是 panic 世界的
+一等出口，不是"锦上添花"。落地方针：**交接数据，不交接代码**。
+
+### 11.1 bbs（版本 2）新增三字段
+
+| 字段 | 语义 | 生产者 |
+|---|---|---|
+| `kernel_dot_matrix_width_base` | `unifont_width` 的 PA（1 bit/码点，8 KiB） | init phase 4 |
+| `cell_matrix_arena` | `shell_screen_t::cell_matrix` 的空间（WB，恒等映射） | init phase 4 |
+| （既有）`screen` / `gop` / `kernel_dot_matrix_base` | 几何 / 帧缓冲映射 / 字形位图 PA | init phase 4 |
+
+### 11.2 字库：借 kernel.elf 的 .rodata，不拷贝、不加 blob
+
+- 符号：`unifont_plane0`（2 MiB，32 B/码点）、`unifont_width`（8 KiB）。
+- 定位链：kimg ELF 的 `.symtab`（带 `st_size`，可与 `unifont_embed.h` 常量对账）
+  → **按段账本换算 PA**（kernel 四段是各自独立分配的，VA→PA 没有线性关系）
+  → 恒等 WB 映射进 panic_table。
+- 两块在 `.rodata` 里连排：plane0 的映射常已覆盖 width 的起始页，故 width 只补
+  "没被盖住"的尾巴（KMMU 对重叠区间直接报错）。
+- **不引入魔数头**：字库是既有符号，加头就得加一份新数据源；正确性改由
+  panic.elf 的**结构探针**保证（空格全零 / 'A' 置位数像字 / 'A' 半角、'中' 全角）。
+
+### 11.3 渲染：整块复用 shell_screen + RawFB_t
+
+- `shell_screen.cpp` / `primitive_gop.cpp` **一行未改**编进 panic.elf
+  （host 测试早已证明这条路可行）；适配只有三处垫片：
+  `operator new` → `panic_arena`（bbs 预分配块）、`RawFB_t::Info` 装配、
+  `panic_log` sink。
+- 版式：`head_line_idx = 2` —— 行 0 标题、行 1 常驻状态（转储进度），
+  正文自第 2 行起滚。头部区永不滚，故不需要动 shell_screen 的滚动语义。
+- 颜色：BGRA8888 dword；`pixelFormat == 0`（RGBR）时换 R/B 通道。
+  只支持 0/1；BitMask(2)/BltOnly(3) 直接放弃——猜错掩码等于把整屏涂成噪点。
+
+### 11.4 容量与降级
+
+`cell_matrix` = `cols × rows × 12 B`（1080p ≈ 193 KB，4K ≈ 778 KB）。
+arena 不够时按容量**裁行数**（少画几行），"头部 + 一行"都放不下才整体放弃。
+任何失败都只少一块屏幕，不阻挡 panic.elf 跳转与串口遗言。
+
+### 11.5 验收入口
+
+`Tools/tcg-trace/tcg-trace.sh --screendump`：停止判据命中时经 QMP
+`stop → screendump → cont` 抓 `<tag>.ppm`（`-display none` 下可用）。
+串口侧同时有 `screen: gop on <W>x<H> pitch=... fmt=...` 一行。
