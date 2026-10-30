@@ -1,5 +1,5 @@
 ; ============================================================================
-; entry.asm — panic.elf 入口 / GDT / 256 向量 IDT 桩
+; entry.asm — panic.elf 入口 / 256 向量 IDT 桩
 ;
 ; 入口约定（蹦床 panic_trampoline 填好再 jmp 过来）：
 ;   rdi = bbs_pa（物理地址；经 arg1 窗口换算后读）
@@ -8,11 +8,15 @@
 ;   CR3 = panic_table 根
 ;
 ; 本文件只做三件事：
-;   1. lgdt + 远跳重载 CS（kernel 的 GDT 在 panic_table 里不可译）
-;   2. 装数据段选择子
-;   3. call panic_main —— IDT 由 panic_main 第一条语句建好并 lidt
-;      （门项需要 256 个桩的 64 位地址，用汇编静态构造要跨字段拼地址，
-;       不如 C 侧逐项填；桩本身仍在这里，256 个全推向量号——这是纪律。）
+;   1. lgdt（表本身在 C 侧，用 kernel 的 x64_gdtentry 常量拼）+ 远跳重载 CS
+;      —— kernel 的 GDT 在 panic_table 里不可译，必须换成 panic 自己的；
+;   2. 装数据段选择子；
+;   3. call panic_main —— IDT 由 panic_main 第一条语句用 IDTEntry 逐项填好并 lidt
+;      （门项要把 256 个桩的 64 位地址拆进 offset_low/mid/high，C 侧按字段名
+;       写比汇编拼位域可读得多；桩本身仍在这里，256 个全推向量号——这是纪律）。
+;
+; 本文件【不】定义 GDT 内容：那是 x64_gdtentry 的活，C 侧 g_panic_gdt 才是唯一
+; 真源（含 kspace_CS_entry / kspace_DS_SS_entry 的位域与 Accessed 位）。
 ; ============================================================================
 
 BITS 64
@@ -21,21 +25,23 @@ global _panic_entry
 global vec_stub_table
 extern panic_main
 extern panic_vec_demux_cpp
+extern panic_gdtr                  ; GDTR（C 侧 panic_gdtr，指向 g_panic_gdt）
 
 section .text
 align 16
 _panic_entry:
-    ; ── GDT：null / 0x08 64-bit code / 0x10 data ──
-    ; GDT 放在 .data（可写）：段寄存器重装会让 CPU 回写描述符的 Accessed 位，
-    ; .rodata 只读映射下 mov ds 会直接 #PF(W=1)（实测：CR2=GDT+0x14）。
+    ; GDTR 由 C 侧给出：limit = 3*8-1，base = &g_panic_gdt[0]
+    ; （表在 .data，可写：段寄存器重装会让 CPU 回写描述符的 Accessed 位，
+    ;   只读映射下 mov ds 会直接 #PF(W=1) —— 2026-10-30 TCG 实测。）
     lgdt [rel panic_gdtr]
 
-    ; 远跳重载 CS（返回栈用 rsp = panic 栈，已由蹦床装好）
+    ; 远跳重载 CS（0x08 = GDT[1] kspace_CS_entry）
     push strict qword 0x08
     lea rax, [rel .cs_ok]
     push rax
     retfq
 .cs_ok:
+    ; 0x10 = GDT[2] kspace_DS_SS_entry
     mov ax, 0x10
     mov ds, ax
     mov es, ax
@@ -60,7 +66,10 @@ panic_vec_stub_%+v:
 %assign v v+1
 %endrep
 
-; ── 公共解复用：保存全部 GPR → 上下文指针交给 C（MVP：推完就停机）──
+; ── 公共解复用：按内核 x64_standard_context_v2 的字段顺序压 GPR ──
+; 压栈顺序（先压的被放在高地址）：rbp → r15 … → rax，压完后 rsp 正好指向
+; rax，即结构体首字段；rbp 之后紧跟硬件压的 iret（rip/cs/rflags/rsp/ss），
+; 与 core_ctx.idtctx 对齐。向量号已由桩压在 iret 之前 = core_ctx.num。
 panic_vec_common:
     push rbp
     push r15
@@ -78,7 +87,7 @@ panic_vec_common:
     push rbx
     push rax
 
-    mov rdi, rsp                 ; 指向 GPR 快照（与 pt_regs 同序）
+    mov rdi, rsp                 ; 指向 x64_standard_context_v2 帧
     and rsp, -16
     call panic_vec_demux_cpp     ; [[noreturn]]：MVP 直接停机
 .demux_hang:
@@ -86,20 +95,7 @@ panic_vec_common:
     hlt
     jmp .demux_hang
 
-; ── GDT（可写：段重装会回写 Accessed 位）──
-section .data
-align 8
-panic_gdt:
-    dq 0
-panic_gdt_code:
-    dq 0x00AF9B000000FFFF        ; present, DPL0, code, L=1, accessed=1
-panic_gdt_data:
-    dq 0x00CF93000000FFFF        ; present, DPL0, data, RW, accessed=1
-panic_gdt_end:
-panic_gdtr:
-    dw panic_gdt_end - panic_gdt - 1
-    dq panic_gdt
-
+; ── 桩地址表（256 项，顺序 = 向量号；C 侧 panic_idt_init 消费）──
 section .rodata
 align 8
 vec_stub_table:

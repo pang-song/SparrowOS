@@ -3,6 +3,14 @@
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
+// 中断/描述符表的核心数据结构一律复用 kernel/init 的既有件，不在 panic 世界
+// 另起一套（自造轮子的字段顺序/位域迟早和内核那份分叉）：
+//   · IDTEntry / IDTR / x64_gdtentry / GDTR  ← arch/x86_64/Interrupt_system/loacl_processor.h
+//   · x64_standard_context_v2 / IDT_RIP 等   ← arch/x86_64/abi/pt_regs.h
+// panic 只做"填表 + lidt/lgdt + 停机"，结构体本身不复制。
+#include "arch/x86_64/Interrupt_system/loacl_processor.h"
+#include "arch/x86_64/abi/pt_regs.h"
+
 // ============================================================================
 // panic.elf — MVP 主程序（COM1 打印遗言后停机）
 // ============================================================================
@@ -17,41 +25,57 @@
 // ============================================================================
 
 extern "C" {
-extern uint64_t vec_stub_table[256];   // entry.asm 产出
+extern uint64_t vec_stub_table[256];   // entry.asm 产出的 256 个桩地址表
 }
+
+// ── GDT：复用 x64_gdtentry 常量（kspace_CS_entry / kspace_DS_SS_entry）。
+//    · 必须放在【全局作用域】：entry.asm 按裸符号 panic_gdtr 引用它
+//      （C++ 全局变量不参与名字修饰，放进匿名命名空间就变成内部符号了）。
+//    · 放 .data（非 const）：段寄存器重装会让 CPU 回写描述符的 Accessed 位，
+//      只读映射下 mov ds 直接 #PF（2026-10-30 TCG 实测，error code 3）。
+//    · 槽位：0 = null，0x08 = CS，0x10 = DS/SS（对齐 kernel 的 K_cs_idx/K_ds_ss_idx）。
+x64_gdtentry g_panic_gdt[3] = {
+    {},                 // [0] null
+    kspace_CS_entry,    // [1] 0x08：64-bit code（L=1、A=1）
+    kspace_DS_SS_entry, // [2] 0x10：data RW（A=1）
+};
+GDTR panic_gdtr = {
+    .limit = (uint16_t)(sizeof(g_panic_gdt) - 1),
+    .base  = (uint64_t)&g_panic_gdt[0],
+};
+
+static_assert(sizeof(IDTEntry) == 16, "IDTEntry 必须是 16 字节");
+static_assert(sizeof(x64_gdtentry) == 8, "x64_gdtentry 必须是 8 字节");
+static_assert(sizeof(GDTR) == 10 && sizeof(IDTR) == 10, "GDTR/IDTR 必须是 10 字节");
 
 namespace {
 
-struct idt_gate_t {
-    uint16_t off_lo;
-    uint16_t sel;
-    uint8_t  ist;
-    uint8_t  type;
-    uint16_t off_mid;
-    uint32_t off_hi;
-    uint32_t zero;
-} __attribute__((packed));
-static_assert(sizeof(idt_gate_t) == 16, "IDT gate must be 16 bytes");
+// ── 选择子：与 GDT 槽位一一对应（0x08 = [1] CS，0x10 = [2] DS/SS）──
+constexpr uint16_t PANIC_SEL_CS = 0x08;
+[[maybe_unused]] constexpr uint16_t PANIC_SEL_DS = 0x10;
 
-struct idtr_t {
-    uint16_t limit;
-    uint64_t base;
-} __attribute__((packed));
-
-alignas(16) idt_gate_t g_idt[256];
-idtr_t g_idtr;
+// ── IDT：256 项，全推（纪律：不留空洞向量）──
+alignas(16) IDTEntry g_idt[256];
+IDTR g_idtr;
 
 void panic_idt_init()
 {
-    for (uint32_t i = 0; i < 256; i++) {
-        const uint64_t off = vec_stub_table[i];
-        g_idt[i].off_lo  = (uint16_t)(off & 0xFFFF);
-        g_idt[i].sel     = 0x08;      // panic GDT 的 64-bit code
-        g_idt[i].ist     = 0;
-        g_idt[i].type    = 0x8E;      // present, DPL0, 64-bit interrupt gate
-        g_idt[i].off_mid = (uint16_t)((off >> 16) & 0xFFFF);
-        g_idt[i].off_hi  = (uint32_t)((off >> 32) & 0xFFFFFFFF);
-        g_idt[i].zero    = 0;
+    // 逐项填法照抄 kernel 的 template_idt_apply_region：只用 IDTEntry 的字段名，
+    // 不碰 offset_low/mid/high 之外的裸字节。
+    for (uint32_t v = 0; v < 256; ++v) {
+        const uint64_t off = vec_stub_table[v];
+        IDTEntry& e = g_idt[v];
+        e.offset_low       = (uint16_t)(off & 0xFFFF);
+        e.offset_mid       = (uint16_t)((off >> 16) & 0xFFFF);
+        e.offset_high      = (uint32_t)((off >> 32) & 0xFFFFFFFF);
+        e.segment_selector = PANIC_SEL_CS;
+        e.ist_index        = 0;      // panic 世界没有 TSS/IST，全部落当前栈
+        e.type             = 0xE;    // 64-bit interrupt gate（P/DPL 是另外两位）
+        e.dpl              = 0;
+        e.present          = 1;
+        e.reserved1        = 0;
+        e.reserved2        = 0;
+        e.reserved3        = 0;
     }
     g_idtr.limit = (uint16_t)(sizeof(g_idt) - 1);
     g_idtr.base  = (uint64_t)&g_idt[0];
@@ -67,6 +91,13 @@ uint64_t read_cr3()
 {
     uint64_t v;
     asm volatile("mov %%cr3, %0" : "=r"(v));
+    return v;
+}
+
+uint64_t read_cr2()
+{
+    uint64_t v;
+    asm volatile("mov %%cr2, %0" : "=r"(v));
     return v;
 }
 
@@ -107,10 +138,25 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
     halt_forever();
 }
 
-// 256 个桩的公共出口：上下文已由 entry.asm 推好（GPR 快照 @rdi）。
-// MVP：只留一行"二次故障"标记，然后停机——不展开、不再嵌套打印。
-extern "C" [[noreturn]] void panic_vec_demux_cpp(void* /*ctx*/)
+// 256 个桩的公共出口：GPR + 向量号已由 entry.asm 推好，rdi = 帧首。
+//
+// 帧类型直接复用内核的 x64_standard_context_v2（rax…rbp + core_ctx）。
+// MVP 的桩对 256 个向量【统一】压向量号，所以：
+//   · 无错误码向量 → 栈布局与 x64_standard_context_v2 完全一致；
+//   · 带硬件错误码的向量（#DF/#TS/#NP/#SS/#GP/#PF/#AC/#CP）→ 硬件已压 errcode，
+//     桩再压向量号会让 iret 区左移一格（core_ctx.num 仍是向量号，但 iret.rip
+//     实际是 errcode）。要正确解读这类帧，得按 kernel 的做法分型
+//     （x64_errcode_exception_frame + filt_frame）——留给下一轮，MVP 只报
+//     向量号 + CR2/CR3，不假装能还原 RIP。
+extern "C" [[noreturn]] void panic_vec_demux_cpp(x64_standard_context_v2* frame)
 {
-    panic_log::printk("\n!!! PANIC-IN-PANIC: fault inside panic.elf — halted !!!\n");
+    if (frame != nullptr) {
+        panic_log::printk("\n!!! PANIC-IN-PANIC: vec=%lu cr2=0x%016lX cr3=0x%016lX — halted !!!\n",
+                          (unsigned long)frame->core_ctx.idtctx.num.vec,
+                          (unsigned long)read_cr2(),
+                          (unsigned long)read_cr3());
+    } else {
+        panic_log::printk("\n!!! PANIC-IN-PANIC: (no frame) — halted !!!\n");
+    }
     halt_forever();
 }
