@@ -328,6 +328,8 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     bbs->screen                     = bootinfo_graphic_info_t{};
     bbs->gop                        = vm_interval{};
     bbs->kernel_dot_matrix_base     = 0;   // MVP 不打点阵
+    bbs->kernel_dot_matrix_width_base = 0; // 同上（全/半角位图）
+    bbs->cell_matrix_arena          = vm_interval{};
     bbs->will[0]                    = '\0';
 
     // bbs 恒等页进 panic_table（panic.elf 经 arg1+PA 读）
