@@ -6,12 +6,18 @@
 #include "arch/x86_64/abi/GS_complex.h"                    // gs_complex_t
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"    // PROCESSOR_ID_GS_INDEX
 #include "arch/x86_64/core_hardwares/serial_port.h"        // polling_puts
+#include "arch/x86_64/core_hardwares/lapic.h"              // x2apic ICR（广播 NMI_STOP）
+#include "ktime.h"                                         // get_microsecond_stamp()（有界等待）
 #include "panic.h"                    // panic_context::x64_context / panic_frame()
 #include "init/init_fatal.h"
 #include "abi/src_loc.h"
 #include "log/vprintkv2.h"
 #include "memory/kpoolmemmgr.h"       // operator new[]（槽数组分配）
 #include <cstdarg>
+
+// panic 路径只认这一条声明，不 include 整个中断管理器头：
+// 那个头会把调度器/中断的一大堆类型拖进本 TU，panic 不该有这种编译期依赖。
+extern "C" void broadcast_halt();
 
 // 全局（常量初始化，无动态构造）
 panic_cpu_slot* g_panic_slots = nullptr;
@@ -75,10 +81,16 @@ bool ctx_is_plausible(const x64_standard_context_v2* c)
 [[noreturn]] void park_self_slot()
 {
     uint32_t me = 0;
-    if (lookup_pid_no_gs(&me) && g_panic_slots != nullptr && me < g_panic_ncpu)
-        __atomic_fetch_or(&g_panic_slots[me].flags,
-                          (uint8_t)(PANIC_SLOT_HALTED | PANIC_SLOT_GATED),
-                          __ATOMIC_ACQ_REL);
+    if (lookup_pid_no_gs(&me) && g_panic_slots != nullptr && me < g_panic_ncpu) {
+        // 只给「还没挂过牌」的核贴 GATED。已经 HALTED 的核是败犬（它先挂牌
+        // 再写遗言），若此刻被 NMI 打断，它仍应被记成「败犬中途而死」，
+        // 而不是伪装成被门闩叫停的旁观核 —— 那是两种不同的证据。
+        const uint8_t prev = __atomic_load_n(&g_panic_slots[me].flags, __ATOMIC_ACQUIRE);
+        if (!(prev & PANIC_SLOT_HALTED))
+            __atomic_fetch_or(&g_panic_slots[me].flags,
+                              (uint8_t)(PANIC_SLOT_HALTED | PANIC_SLOT_GATED),
+                              __ATOMIC_ACQ_REL);
+    }
     for (;;) asm volatile("cli; hlt");
 }
 
@@ -132,6 +144,57 @@ void report_slots(uint32_t me)
                 pp_printf("[panic] cpu=%u LOSER HALTED but no will "
                           "(died while writing it)\r\n", (unsigned)i);
         }
+    }
+}
+
+// ── 有界等待 & 广播 ────────────────────────────────────────────────
+// 时间预算的由来：调度器的 deadline 是 20ms 量级。整个 panic 窗口必须短于它，
+// 否则自旋期间别的核会把 sleeper 唤醒、开始改调度器状态 —— 那正好和"冻结证据"
+// 的目的相反。实测败犬写完 512B 遗言只需 <10µs，5ms 已是 500 倍冗余。
+constexpr uint32_t PANIC_WAIT_FILLED_US = 5000;   // 等败犬交遗言
+constexpr uint32_t PANIC_WAIT_HALTED_US = 2000;   // 等旁观核被停住
+
+uint32_t count_mask(uint8_t mask, uint32_t exclude)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_panic_ncpu; ++i) {
+        if (i == exclude) continue;
+        if (__atomic_load_n(&g_panic_slots[i].flags, __ATOMIC_ACQUIRE) & mask) ++n;
+    }
+    return n;
+}
+
+void wait_mask(uint8_t mask, uint32_t want, uint32_t me, uint32_t budget_us)
+{
+    if (want == 0) return;
+    const uint64_t deadline = ktime::get_microsecond_stamp() + budget_us;
+    while (count_mask(mask, me) < want &&
+           ktime::get_microsecond_stamp() < deadline)
+        asm volatile("pause");
+}
+
+// 广播 NMI：delivery mode = NMI，ALL_EXCLUDING_SELF。向量被硬件忽略。
+// 这是唯一能停住 IF=0 自旋核的手段；固定 IPI 只是礼貌。
+void broadcast_nmi_allbutself()
+{
+    x2apic::x2apic_icr_t icr = {};
+    icr.param.vector                = 0;
+    icr.param.delivery_mode         = LAPIC_PARAMS_ENUM::DELIVERY_MODE_T::NMI;
+    icr.param.destination_mode      = LAPIC_PARAMS_ENUM::DESTINATION_T::PHYSICAL;
+    icr.param.destination_shorthand = LAPIC_PARAMS_ENUM::DESTINATION_SHORTHAND_T::ALL_EXCLUDING_SELF;
+    icr.param.destination.id        = 0;
+    x2apic::x2apic_driver::raw_send_ipi(icr);
+}
+
+// 只报被门闩停住的旁观核（第二次点卯）。与第一次的"败犬遗言"分开打，
+// 免得同一条信息出现两遍。
+void report_gated(uint32_t me)
+{
+    for (uint32_t i = 0; i < g_panic_ncpu; ++i) {
+        if (i == me) continue;
+        const uint8_t f = __atomic_load_n(&g_panic_slots[i].flags, __ATOMIC_ACQUIRE);
+        if (!(f & PANIC_SLOT_GATED)) continue;
+        pp_printf("[panic] cpu=%u GATED (stopped by panic gate)\r\n", (unsigned)i);
     }
 }
 }  // namespace
@@ -247,7 +310,25 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     __atomic_store_n(&mine->flags,
                      (uint8_t)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
 
-    report_slots(me);          // 点卯：串口单写者
+    // ① 等败犬交遗言（有界；超时照继续）
+    wait_mask(PANIC_SLOT_FILLED, g_panic_ncpu - 1, me, PANIC_WAIT_FILLED_US);
+
+    // ② 点卯：败犬遗言（串口单写者）
+    report_slots(me);
+
+    // ③ 广播：先礼貌（固定 IPI），再保证（NMI）。两条都发，不做"等超时才升级"。
+    //    ⚠ 注：x86_vecs_deliver_mgr.cpp 里 idt_vec_demux_entry 的
+    //    case ipi_vecs::IPI_HALT 现在被 panic_gate() 先行拦截 —— 已 panic 的核
+    //    在进入 demux 之前就被门闩停住，那条 case 实际不可达。此处不删（避免动
+    //    别人正在改的文件），保留它作为"门闩未覆盖时"的兜底。
+    broadcast_halt();
+    broadcast_nmi_allbutself();
+
+    // ④ 等旁观核被门闩停住（有界；超时照跳 —— 证据比完美重要）
+    wait_mask(PANIC_SLOT_HALTED, g_panic_ncpu - 1, me, PANIC_WAIT_HALTED_US);
+
+    // ⑤ 第二次点卯：只报被停住的旁观核
+    report_gated(me);
 
     // ── 跳低半蹦床（保持原实现不变）──
     const uint64_t root  = bbs->panic_table_root;
