@@ -1,7 +1,7 @@
 // ════════════════════════════════════════════════════════════════
 // vprintkv2.cpp — 无状态纯内存格式化核心（freestanding，零外部依赖）
 //
-// 这一份 TU 是双方（kernel.elf / init.elf）与宿主【共用】的唯一 formatter：
+// 这一份 TU 是 kernel.elf / init.elf / panic.elf 与宿主【共用】的唯一 formatter：
 //   - 不 include lock.h / abi / 任何系统头；-ffreestanding 编译后无未定义符号；
 //   - 支持 %c %s %d %i %u %o %x %X %b(扩展) %p %% + flags(- + 空格 # 0)/width/precision/length；
 //   - 【不支持】float → 标记且不 va_arg（绝不碰 XMM/FPU）。

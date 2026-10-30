@@ -32,6 +32,7 @@ kernel/
     │   └── util/
     ├── kmods/                  内核模块框架
     ├── memory/                 内存管理实现（含 arch/ 子目录）
+    ├── panic/                  panic.elf 源码（main / panic_printk / backend_serial / panic.ld）
     ├── scheduler/              调度器实现
     ├── tests/                  测试（含 assets/、kthreads/、shims/、test_kpoolmemmgr/）
     ├── utils/                  工具实现（含 arch/ 子目录）
@@ -130,7 +131,7 @@ kernel/
 | 文件 | 内容 |
 |------|------|
 | `kout.h` | `kio::kout` 分派器 + `tmp_buff` 暂存（旧输出面） |
-| `vprintkv2.h` | 无状态纯内存格式化核心（kernel/init/宿主三方共用） |
+| `vprintkv2.h` | 无状态纯内存格式化核心（kernel / init / panic / 宿主共用） |
 | `printk.h` | 唯一内核日志面层（formatter + log_sink） |
 | `init_printk.h` | 启动期日志面层（认领 init 转生环） |
 | `debug_tmp_ring_buff.h` | 调试/断点用的裸文本暂存环（长青件） |
@@ -159,6 +160,7 @@ kernel/
 | `include/boot/` | 启动期资产表、boot 配置、执行环境准备、shutdown |
 | `include/init/` | init.elf 专用：heap v3、phase ctx、asset registry、kernel_mmu、page_allocator_v2、occupied_property_table 等 |
 | `include/initramfs/` | `fs_format.h` initramfs 格式 |
+| `include/panic/` | panic.elf 专用：`panic_printk.h`（vprintkv2 驱动的变参数面 + 后端 sink 分发）、`panic_backends.h`（内置后端声明，目前只有串口） |
 | `include/input/` | `keyboard.h` 输入抽象 |
 | `include/kmods/` | 模块元数据、导出符号管理 |
 | `include/uutils/` | `json_prasers.h` 等宿主/工具侧解析器 |

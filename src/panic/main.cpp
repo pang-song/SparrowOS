@@ -1,5 +1,7 @@
 #include "abi/panic_v2.h"
-#include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口
+#include "panic/panic_backends.h"                     // 内置后端（串口）
+#include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
+#include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
 // ============================================================================
 // panic.elf — MVP 主程序（COM1 打印遗言后停机）
@@ -8,8 +10,10 @@
 //   · 零 libc / 零全局动态构造；只用 POD 全局 + 循环；
 //   · 第一条语句就装 IDT（切 CR3 时 IDTR 还指向 kernel 的 IDT，panic_table
 //     高半为空 → 任何异常都会三级故障；先把自己 IDT 立起来）；
-//   · 打印只走串口，且端口来自 bbs->COM1_port_addr（0 = 静默）——端口编程与
-//     轮询发送全部走 serial_module（三端共用的同一份实现），本文件不碰 I/O 指令。
+//   · 打印一律走 panic_log::printk（内部 = klog::vprintkv2 + 后端分发）；
+//     本文件不再自己拼十六进制/十进制，也不碰 I/O 指令；
+//   · 串口端口来自 bbs->COM1_port_addr（0 = 静默），端口编程与轮询发送归
+//     serial_module，介质适配（'\n'→"\r\n"）归串口后端。
 // ============================================================================
 
 extern "C" {
@@ -17,34 +21,6 @@ extern uint64_t vec_stub_table[256];   // entry.asm 产出
 }
 
 namespace {
-
-// ── 文本输出面：只负责本世界的排版策略（'\n' 补 '\r'），端口逻辑归 serial 模块 ──
-void out_putc(char c)
-{
-    polling_putc(c);
-}
-void out_puts(const char* s)
-{
-    while (s != nullptr && *s != '\0') {
-        if (*s == '\n') out_putc('\r');
-        out_putc(*s++);
-    }
-}
-void out_puthex(uint64_t v)
-{
-    static const char digits[] = "0123456789ABCDEF";
-    out_puts("0x");
-    for (int shift = 60; shift >= 0; shift -= 4)
-        out_putc(digits[(v >> shift) & 0xF]);
-}
-void out_putdec(uint32_t v)
-{
-    char buf[11];
-    int i = 0;
-    if (v == 0) { out_putc('0'); return; }
-    while (v && i < 10) { buf[i++] = (char)('0' + v % 10); v /= 10; }
-    while (i--) out_putc(buf[i]);
-}
 
 struct idt_gate_t {
     uint16_t off_lo;
@@ -111,27 +87,22 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
     serial_set_base_port(bbs->COM1_port_addr);
     serial_port_init();
 
-    out_puts("\n");
-    out_puts("================ SPARROWOS PANIC.ELF (MVP) ================\n");
-    out_puts("bbs_pa=");
-    out_puthex(bbs_pa);
-    out_puts("  vbase=");
-    out_puthex(vbase);
-    out_puts("\n");
-    out_puts("panic_table_root=");
-    out_puthex(bbs->panic_table_root);
-    out_puts("  cr3=");
-    out_puthex(read_cr3());
-    out_puts("\n");
-    out_puts("whistle_x2apic_id=");
-    out_putdec(bbs->whistle_blowser_x2apic_id);
-    out_puts("  logical_cpus=");
-    out_putdec(bbs->logical_processor_count);
-    out_puts("\n");
-    out_puts("will: ");
-    out_puts(bbs->will[0] ? bbs->will : "(empty)");
-    out_puts("\n");
-    out_puts("================ PANIC.ELF halted (MVP) =================\n");
+    // 后端挂载：此后打印只认 panic_log::printk（格式化 = klog::vprintkv2）。
+    // 将来新增 GOP / pstore 后端时，在这里多挂一行即可，下面的调用点不动。
+    panic_serial_backend_attach();
+
+    panic_log::printk("\n");
+    panic_log::printk("================ SPARROWOS PANIC.ELF (MVP) ================\n");
+    // 十六进制统一 "0x" + 16 位零填充（%016lX），与上一版人工拼的宽度/大小写一致。
+    panic_log::printk("bbs_pa=0x%016lX  vbase=0x%016lX\n",
+                     (unsigned long)bbs_pa, (unsigned long)vbase);
+    panic_log::printk("panic_table_root=0x%016lX  cr3=0x%016lX\n",
+                     (unsigned long)bbs->panic_table_root, (unsigned long)read_cr3());
+    panic_log::printk("whistle_x2apic_id=%u  logical_cpus=%u\n",
+                     (unsigned)bbs->whistle_blowser_x2apic_id,
+                     (unsigned)bbs->logical_processor_count);
+    panic_log::printk("will: %s\n", bbs->will[0] ? bbs->will : "(empty)");
+    panic_log::printk("================ PANIC.ELF halted (MVP) =================\n");
 
     halt_forever();
 }
@@ -140,6 +111,6 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
 // MVP：只留一行"二次故障"标记，然后停机——不展开、不再嵌套打印。
 extern "C" [[noreturn]] void panic_vec_demux_cpp(void* /*ctx*/)
 {
-    out_puts("\n!!! PANIC-IN-PANIC: fault inside panic.elf — halted !!!\n");
+    panic_log::printk("\n!!! PANIC-IN-PANIC: fault inside panic.elf — halted !!!\n");
     halt_forever();
 }

@@ -301,7 +301,10 @@ target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})
 # kernel.elf 只负责发动（填 bbs 遗言 + 跳低半蹦床）。
 add_executable(panic.elf
     src/panic/main.cpp
+    src/panic/panic_printk.cpp
+    src/panic/backend_serial.cpp
     src/panic/entry.asm
+    src/utils/vprintkv2.cpp          # 三世界共用的唯一 formatter（零依赖、freestanding）
     $<TARGET_OBJECTS:serial_module>
 )
 target_link_libraries(panic.elf PRIVATE

@@ -2,7 +2,8 @@
 /**
  * vprintkv2 —— 无状态纯内存格式化核心（freestanding）。
  *
- * 归属：kernel.elf / init.elf / 宿主三方【共用】的唯一 formatter。
+ * 归属：kernel.elf / init.elf / panic.elf / 宿主【共用】的唯一 formatter。
+ *   （panic.elf 经 panic_log::printk 调它，见 include/panic/panic_printk.h）
  *   · 只做「fmt + va_list → 调用方内存 buffer」的纯变换；
  *   · 无 I/O、无静态状态、无锁、无分配、无浮点（不碰 XMM/FPU）、可重入；
  *   · 不绑定任何时基 / 系统头：可 -ffreestanding 编进内核，也可直接编进宿主用户态。
