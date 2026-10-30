@@ -37,6 +37,13 @@
 // ════════════════════════════════════════════════════════════════
 struct RawFB_t;
 
+// cell_matrix 每格预留字节数 —— 跨世界契约。
+//   · init.elf 按它算 panic 世界的 arena 大小（bbs->cell_matrix_arena）；
+//   · panic.elf 按它算"这块 arena 能放多少格"，装不下就减行数。
+// cell_t 是 private 类型，本常量是它对外唯一可引用的大小口径；类内 static_assert
+// 保证实际值永远不超过预留（涨了就在编译期炸，而不是在 panic 现场静默越界）。
+constexpr uint32_t SHELL_SCREEN_CELL_BYTES_RESERVED = 16;
+
 // ── 字形库（借用视图，不拥有；生命周期与可达性归构造者）──────────
 // 定位：ASCII 与 CJK **统一**、按 Unicode 码点**恒等索引**的位图字库；
 //       一个实例覆盖一个 Unicode plane（64K 码点）。
@@ -111,6 +118,9 @@ class shell_screen_t{
         uint32_t fg_pixel;
         uint32_t bg_pixel;
     };
+    static_assert(sizeof(cell_t) <= SHELL_SCREEN_CELL_BYTES_RESERVED,
+                  "cell_t 超过 SHELL_SCREEN_CELL_BYTES_RESERVED：init 预分配的 "
+                  "panic arena 会不够，同步抬高该常量");
     // 栅格以【半角格】为最小单位：列粒度 = height/2 像素，行粒度 = height 像素。
     uint16_t cell_width;//根据cfg->front_end的宽度/(cfg.plane0_fonts.height/2)（也就是实际上的半角宽度）向下取整得到；右侧余 < height/2 像素留空
     uint16_t cell_height;//根据cfg->front_end的高度/(cfg.plane0_fonts.height)向下取整得到；底部余 < height 像素留空
