@@ -1,0 +1,3 @@
+dram_probe
+mchbar_dump
+*.o
