@@ -182,6 +182,7 @@ add_executable(kernel.elf
     src/arch/x86_64/boot/kernel_entry.asm
     src/arch/x86_64/boot/ap_init_pemode_exceptions.asm
     src/arch/x86_64/boot/panic_v2.cpp
+    src/arch/x86_64/boot/panic_window_check.cpp
     src/arch/x86_64/boot/panic_trampoline.asm
     src/arch/x86_64/panic_processor_resources_shift.asm
     src/arch/x86_64/wheels.asm

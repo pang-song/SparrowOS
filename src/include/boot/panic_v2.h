@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 #include "arch/x86_64/abi/pt_regs.h" 
+
+struct panic_bbs_t;
 // ════════════════════════════════════════════════════════════════
 // panic_v2 — kernel.elf 侧 panic 早初始化 + 发动（MVP）
 //
@@ -25,6 +27,15 @@ constexpr uint64_t INFO_PKG_V2_MAGIC = 0x494E494B524E4C48ULL;   // "INIKRNLH"
 // 早初始化：pkg = kernel 世界页表下的信息包 VA；window_vbase = kernel 世界
 // 物理访问窗口基址（_kernel_Init 的 arg1）。失败 → init_fatal::halt。
 extern "C" void panic_v2_prepare(void* pkg, uint64_t window_vbase);
+
+// panic 世界黑板（kernel 世界可访问 VA；bbs 未就绪返回 nullptr）。
+// 验收/自检用：panic_window_check 要读 pages_arr / pure view / panic_table_root。
+extern "C" const panic_bbs_t* panic_v2_bbs();
+
+// gKernelSpace 的根表物理地址（mem_init 建好后定格）。
+// panic 跳出前必须保证 CR3 是它：低半蹦床只在 gKernelSpace 的低半有映射，
+// 用户 AddressSpace / 其它 CR3 下直接 jmp 蹦床 = #PF → nested panic。
+extern uint64_t g_kernel_space_root_pa;
 
 // 发动：fmt + ... 经 klog::vprintkv2 格式化进 bbs->will（512 字节含 NUL，
 // 超限自动截断、保证 NUL 结尾），写 whistle 方 x2apic id，然后跳 panic.elf。

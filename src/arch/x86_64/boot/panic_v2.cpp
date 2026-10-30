@@ -29,6 +29,9 @@ volatile uint8_t g_panic_park_latched = 0;
 bool g_panic_aps_launched = false;
 // NMI 快捷路命中次数：>0 就证明「自锁存」真的把后续 NMI 拦在了压帧之前。
 volatile uint32_t g_panic_nmi_fast_count = 0;
+// gKernelSpace 根表 PA：mem_init 建好后写一次。panic 跳蹦床前用它强制切表
+// （用户 AddressSpace / 其它 CR3 下低半没有蹦床映射）。
+phyaddr_t g_kernel_space_root_pa = 0;
 
 // g_gs_by_apicid 由 Processor/APs_bringup.cpp 定义（头里只有无长度版本）。
 // 长度由同一文件在本跳导出，供槽索引做边界检查。
@@ -271,6 +274,13 @@ extern "C" void panic_v2_prepare(void* pkg_raw, uint64_t window_vbase)
         init_fatal::halt(SRC_LOC());
 }
 
+// 验收/自检入口：bbs 在 kernel 世界下的可访问 VA。
+extern "C" const panic_bbs_t* panic_v2_bbs()
+{
+    if (g_bbs_pa == 0) return nullptr;
+    return reinterpret_cast<const panic_bbs_t*>(g_kernel_phyacc + g_bbs_pa);
+}
+
 extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* fmt, ...)
 {
     asm volatile("cli" ::: "memory");
@@ -363,6 +373,19 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     }
 
     // ── 跳低半蹦床（保持原实现不变）──
+    // ⚠ CR3 不变量：蹦床（VA=PA=0x80000）只映射在 **gKernelSpace 的低半**。
+    //   kernel_tmp_table 时代 init 也补过一条，但一旦切成 gKernelSpace，其它
+    //   AddressSpace（用户进程）的低半就没有它了；此时直接 jmp 蹦床 = #PF →
+    //   nested panic。跳之前强制把 CR3 切回 gKernelSpace（若已经在，无操作）。
+    //   栈/代码都在高半，gKernelSpace 照常映射；bbs 已读完，不依赖旧 CR3。
+    if (g_kernel_space_root_pa != 0) {
+        uint64_t cr3 = 0;
+        asm volatile("mov %%cr3, %0" : "=r"(cr3));
+        if ((cr3 & ~0xFFFull) != g_kernel_space_root_pa) {
+            asm volatile("mov %0, %%cr3" ::"r"(g_kernel_space_root_pa) : "memory");
+        }
+    }
+
     const uint64_t root  = bbs->panic_table_root;
     const uint64_t entry = bbs->panic_img_entry_addr;
     if (root == 0 || entry == 0) park_forever();

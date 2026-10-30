@@ -9,6 +9,7 @@
 #include "memory/main_phyaddr_access_window.h"
 #include "boot/asset_table.h"
 #include "abi/asset_names.h"
+#include "boot/panic_v2.h"     // g_kernel_space_root_pa（panic 跳蹦床前的 CR3 不变量）
 #include "arch/x86_64/mem_init.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "log/init_printk.h"   // 启动期日志（kout 接替者）
@@ -338,6 +339,10 @@ KURD_t mem_init(){
         init_printk("identity map fail");
         return bsp_init_kurd;
     }
+    // panic 跳出前的 CR3 不变量：bbs/panic_v2 只认这个根表 PA。
+    g_kernel_space_root_pa = gKernelSpace->get_root_table_phybase();
+    init_printk("[mem_init] gKernelSpace root=0x%lx",
+                (unsigned long)g_kernel_space_root_pa);
     // 把老的 cr3 读出来在先（init.elf kmmu 根表，含 identity + 资产粗映射；
     // 切页表后凭它 BFS 整棵回收，见 bfs_delete_old_pagetable 注释）
     phyaddr_t old_cr3 = 0;

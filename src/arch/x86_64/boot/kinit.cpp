@@ -19,6 +19,7 @@
 #include "arch/x86_64/core_hardwares/i8042.h"
 #include "boot/boot_cfg.h"        // g_boot_cfg.require_i8042（硬性启动要求）
 #include "boot/panic_v2.h"        // panic.elf MVP 冒烟触发
+#include "boot/panic_window_check.h"  // init 预铺物理窗口的 boot 期验收
 #include "init/init_fatal.h"     // boot 阶段收尸（区别于 Panic）
 #include "abi/src_loc.h"         // SRC_LOC()
 #include "arch/x86_64/PCIe/prased.h"
@@ -169,6 +170,8 @@ extern "C" void kernel_start()
     x2apic_core_init();
     ktime::heart_beat_alarm::processor_regist();
     init_printk("BSP online");
+    // 地址空间验收：必须早于任何 panic.mvp 触发点，也早于 AP bring-up。
+    panic_window_check();
     gAnalyzer = new APIC_table_analyzer((MADT_Table*)gAcpiVaddrSapceMgr.get_acpi_table("APIC"));
 
     // 调度器数组必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5）
