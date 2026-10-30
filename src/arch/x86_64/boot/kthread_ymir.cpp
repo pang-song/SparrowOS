@@ -18,6 +18,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep
 #include "boot/boot_cfg.h"                                   // g_boot_cfg（ymir 世界选择）
+#include "arch/x86_64/mem_init.h"                            // logical_processor_count（panic 探针选核）
 
 // ── 运行模式开关 ──────────────────────────────────────────────
 // 是否派生 BQ 超时扫描线程（“兜底计时器”）。
@@ -41,6 +42,17 @@ static void spawn_bq_sweeper() {
     } else {
         pr_info("[BQ] sweeper thread tid=%llu\n", (unsigned long long)tid);
     }
+}
+
+// ── panic 冒烟探针：故意踩空指针，制造一次真正的内核 #PF ──
+// 走 page_fault_handler → panic_v2 → SMP 路径（不是在 asm 桩里冻住）。
+// 先睡 200ms：等 AP 都已经进 idle/调度，才制造「真线程运行时」的现场。
+static void* panic_probe_thread(void*)
+{
+    kthread_sleep(200000);                       // 200ms（该接口单位 µs）
+    volatile uint64_t* p = (volatile uint64_t*)0;
+    *p = 0xdeadbeef;                             // 写地址 0 → #PF，errcode 存在
+    return nullptr;
 }
 
 void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"（出自进击的巨人）
@@ -84,6 +96,20 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
                 // （正常路径由 boot_cfg.kshell.frontend 选 SCREEN / CI_MAGICBP。）
                 pr_warn("[KSHELL-V2] no frontend available; shell disabled\n");
             }
+        }
+
+        // ── panic 冒烟探针按场景 spawn（3=线程中 / 4=AP 线程中）──
+        if (g_boot_cfg.panic_mvp >= 3) {
+            kthread_creating_package kp = {};
+            kp.func_raw   = (uint64_t)panic_probe_thread;
+            kp.launch_pid = (g_boot_cfg.panic_mvp == 4 && logical_processor_count > 1) ? 1 : 0;
+            KURD_t kp_k{};
+            uint64_t probe_tid = creat_kthread(&kp, &kp_k);
+            if (error_kurd(kp_k))
+                pr_err("[panic.mvp] probe thread spawn failed\n");
+            else
+                pr_info("[panic.mvp] probe thread tid=%llu launch_pid=%u\n",
+                        (unsigned long long)probe_tid, (unsigned)kp.launch_pid);
         }
     } else {
         // 测试分支（TEST_MMU / TEST_WRAITH）：代码由 git 历史兜底（见 kthread_ymir.h），

@@ -229,10 +229,11 @@ extern "C" void kernel_start()
                     (unsigned long)IRQ_LOG_RING_BYTES);
     }
 
-    // ── panic.elf MVP 冒烟：APs_bringup 之前发动 ──
+    // ── panic.elf MVP 冒烟：APs_bringup 之前发动（场景 1：BSP 独舞）──
     //   boot.cfg panic.mvp=1 时直接跳 panic.elf（E5：当前 CR3 = kernel_table，
     //   蹦床已由 mem_init::load_low_half_segments 装好并映射）。默认 0 = 不触发。
-    if (g_boot_cfg.panic_mvp) {
+    //   刻意用 ==1 而不是「非 0」：2/3/4 是别的场景的定点，不能被这里抢先消费。
+    if (g_boot_cfg.panic_mvp == 1) {
         init_printk("[panic.mvp] triggering panic_v2 before APs_bringup");
         panic_v2(nullptr,
                  "panic.elf MVP smoke test: hello from kernel_start "
@@ -253,6 +254,14 @@ extern "C" void kernel_start()
     if (error_kurd(bsp_init_kurd)) {
         init_printk("x86_smp_processors_container::AP_Init_one_by_one Failed maybe code bug");
     }
+
+    // ── panic.mvp=2：AP 已全部落地（此刻 AP 全在 ap_final_work 的 sti;hlt 里），
+    //    BSP 尚未置 SCHEDUL_READY、还没发启动调度的 IPI。这是「窗口三」的定点。
+    if (g_boot_cfg.panic_mvp == 2) {
+        init_printk("[panic.mvp] triggering panic_v2 after APs landed, before SCHED_READY");
+        panic_v2(nullptr, "panic.mvp=2: BSP panic after ALL APs landed, before SCHED_READY");
+    }
+
     Status = task_pool::Init();
     if (Status) {
         init_printk("task_pool::Init Failed"); return;
