@@ -32,16 +32,26 @@ phyaddr_t g_bbs_pa       = 0;
 vaddr_t   g_kernel_phyacc = 0;
 vaddr_t   g_panic_phyacc  = 0;
 
-// 槽索引不能依赖 GS：GS 正是 panic 现场最可能被毁的东西。
-// x2APIC ID 走 rdmsr，是唯一可信来源；再由 g_gs_by_apicid 换 processor_id。
-uint32_t self_pid_robust()
+// 只信 rdmsr + 静态表，绝不读 GS。
+// 门闩在用户态出错时也可能被调用（此刻 GS 可能还是用户的），
+// 以及 panic 现场 GS 本身就可能被毁 —— 两条都要求这条路不碰 GS。
+bool lookup_pid_no_gs(uint32_t* out)
 {
     const uint32_t apic = query_x2apicid();
-    if (g_gs_by_apicid != nullptr && apic < g_gs_by_apicid_count) {
-        gs_complex_t* cx = g_gs_by_apicid[apic];
-        if (cx != nullptr)
-            return (uint32_t)(cx->slots[PROCESSOR_ID_GS_INDEX] & 0xFFFFFFFFu);
-    }
+    if (g_gs_by_apicid == nullptr || apic >= g_gs_by_apicid_count) return false;
+    gs_complex_t* cx = g_gs_by_apicid[apic];
+    if (cx == nullptr) return false;
+    *out = (uint32_t)(cx->slots[PROCESSOR_ID_GS_INDEX] & 0xFFFFFFFFu);
+    return true;
+}
+
+// 槽索引不能依赖 GS：GS 正是 panic 现场最可能被毁的东西。
+// x2APIC ID 走 rdmsr，是唯一可信来源；再由 g_gs_by_apicid 换 processor_id。
+// 表未就绪（APs_bringup 之前）才退回 GS —— 那时一定是内核上下文。
+uint32_t self_pid_robust()
+{
+    uint32_t p = 0;
+    if (lookup_pid_no_gs(&p)) return p;
     return fast_get_processor_id();
 }
 
@@ -56,6 +66,17 @@ bool ctx_is_plausible(const x64_standard_context_v2* c)
 
 [[noreturn]] void park_forever()
 {
+    for (;;) asm volatile("cli; hlt");
+}
+
+// 旁观核停车：只置 HALTED，不置 FILLED —— 它没有遗言要写。
+// 与败犬共用同一个「不可返回」语义，区别只在有没有现场。
+// 认不出自己（静态表未就绪）就不写槽，直接停 —— 宁可不留痕，不写错别人的槽。
+[[noreturn]] void park_self_slot()
+{
+    uint32_t me = 0;
+    if (lookup_pid_no_gs(&me) && g_panic_slots != nullptr && me < g_panic_ncpu)
+        __atomic_fetch_or(&g_panic_slots[me].flags, PANIC_SLOT_HALTED, __ATOMIC_ACQ_REL);
     for (;;) asm volatile("cli; hlt");
 }
 
@@ -106,6 +127,20 @@ void report_slots(uint32_t me)
     }
 }
 }  // namespace
+
+// ── 公共门闩 ─────────────────────────────────────────────────────
+// 装在所有中断/异常入口的最前面：
+//   · 已 panic 且本核是赢家 → 立即返回（赢家不能被自己发动的广播停掉）；
+//   · 已 panic 且不是赢家   → 置本槽 HALTED + cli;hlt，永不返回。
+// 这里不打印、不加锁、不 EOI —— 世界已死，任何副作用都可能踩到赢家的证据。
+extern "C" [[gnu::noinline]] void panic_gate()
+{
+    const uint32_t o = __atomic_load_n(&g_panic_owner, __ATOMIC_ACQUIRE);
+    if (o == 0) return;
+    uint32_t me = 0;
+    if (lookup_pid_no_gs(&me) && o == me + 1) return;   // 赢家自己不许被自己停掉
+    park_self_slot();
+}
 
 bool panic_slots_init(uint32_t ncpu)
 {

@@ -11,6 +11,7 @@
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "panic.h"
+#include "boot/panic_v2.h"        // panic_gate()：SMP panic 公共门闩
 #include "ktime.h"
 #include "util/lock.h"
 #include "exec_env_detect.h"
@@ -479,6 +480,7 @@ extern "C" interrupt_token_t *out_interrupt_vec_get(uint8_t vec,
  */
 extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
 {
+    panic_gate();   // 公共门闩：已 panic 且本核不是赢家 → 原地停车
     uint8_t vec = raw_frame->core_ctx.idtctx.num.vec;
 
     if (vec < 32) {

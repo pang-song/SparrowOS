@@ -63,3 +63,8 @@ extern volatile uint32_t g_panic_owner;
 
 // 分配槽数组；成功 true。调用方失败时必须 boot_halt（fail-closed）。
 bool panic_slots_init(uint32_t ncpu);
+
+// 中断/异常公共门闩（C 链接：asm 异常入口也调它）。
+// 语义：本核发现系统已进入 panic 且自己不是赢家 → 置本槽 HALTED → cli;hlt。
+// 快路径只有一条原子 load（g_panic_owner == 0 时立即返回）。
+extern "C" void panic_gate();

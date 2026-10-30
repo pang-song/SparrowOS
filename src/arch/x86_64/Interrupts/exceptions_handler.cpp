@@ -9,6 +9,7 @@
 #include "debug/kptrace.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：异常帧自证 + 留证环
+#include "boot/panic_v2.h"        // panic_gate()：SMP panic 公共门闩
 static void double_fault_handler(x64_standard_context_v2* frame,uint64_t errcode){
     panic_info_inshort inshort={
         .is_bug=1,
@@ -314,6 +315,7 @@ static void fred_exceptions_router(x64_standard_context_v2* context)
 
 void fred_common_enter(x64_standard_context_v2* context)
 {
+    panic_gate();   // 公共门闩：已 panic 且本核不是赢家 → 原地停车
     switch (context->core_ctx.fred.type) {
     case 0:   // 外部中断
     {

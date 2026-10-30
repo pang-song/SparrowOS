@@ -55,6 +55,9 @@ extern g_uart_base_port
 %endif
 %endmacro
 
+; ── panic 公共门闩（boot/panic_v2.cpp）：已 panic 且本核不是赢家 → 原地停车 ──
+extern panic_gate
+
 ; --- 异常入口宏（无错误码） ---
 %macro EXCEPTION_ENTRY 2
     sub rsp, 8
@@ -81,6 +84,16 @@ extern g_uart_base_port
     jz %%skip_gs
     swapgs
 %%skip_gs:
+    ; ── panic 公共门闩（已 panic 且本核不是赢家 → 原地停车，永不返回）──
+    ;   必须放在 swapgs 之后：门闩里取 processor_id 会读 GS 区，
+    ;   而用户态出错时此刻 GS 还是用户的。放在这里 = 已切回内核 GS。
+    mov rax, rsp
+    and rsp, -16
+    sub rsp, 8
+    push rax
+    mov rax, panic_gate
+    call rax
+    pop rsp
     mov rdi, rsp
     mov rax, rsp
     and rsp, -16
@@ -139,6 +152,14 @@ extern g_uart_base_port
     jz %%skip_gs
     swapgs
 %%skip_gs:
+    ; ── panic 公共门闩（同上：必须在 swapgs 之后）──
+    mov rax, rsp
+    and rsp, -16
+    sub rsp, 8
+    push rax
+    mov rax, panic_gate
+    call rax
+    pop rsp
     mov rdi, rsp
     mov rax, rsp
     and rsp, -16
