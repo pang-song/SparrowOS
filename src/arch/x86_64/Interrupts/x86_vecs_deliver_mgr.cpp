@@ -514,7 +514,7 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
             if (global_pt_blackboxes)
                 disable_blackbox(&global_pt_blackboxes[pid]);
             // 走统一停车原语：记录 HALTED|GATED 再停，而不是无声 cli;hlt。
-            // 这条 case 仍可达 —— 老 Panic::panic 的 broadcast_halt() 不置
+            // 这条 case 仍可达 —— 老 panic 路径的 broadcast_halt() 不置
             // g_panic_owner，那种停机不经过 panic_gate()。
             panic_stop_self();
         }
@@ -610,7 +610,7 @@ void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
         if (global_pt_blackboxes)
             disable_blackbox(&global_pt_blackboxes[pid]);
         // 走统一停车原语：记录 HALTED|GATED 再停，而不是无声 cli;hlt。
-        // 这条 case 仍可达 —— 老 Panic::panic 的 broadcast_halt() 不置
+        // 这条 case 仍可达 —— 老 panic 路径的 broadcast_halt() 不置
         // g_panic_owner，那种停机不经过 panic_gate()。
         panic_stop_self();
     }

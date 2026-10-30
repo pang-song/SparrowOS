@@ -1,7 +1,13 @@
-#include "panic.h"
+#include "boot/panic_v2.h"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
-void Panic::panic(panic_behaviors_flags, char* msg, panic_context::x64_context*, panic_info_inshort*, KURD_t) {
-    fprintf(stderr, "PANIC: %s\n", msg ? msg : "(no message)");
-    exit(1);
+
+extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2*, const char* fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    std::fputc('\n', stderr);
+    va_end(ap);
+    std::abort();
 }

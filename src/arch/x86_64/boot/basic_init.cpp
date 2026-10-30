@@ -16,7 +16,8 @@ extern "C" void basic_init(){
     init_printk("Welcome to basic init stage");
     tsc_regist();
     GlobalKernelStatus=kernel_state::PANIC_WILL_ANALYZE;
-    Panic::will_check();
+    // 老 will_check() 随老 panic TU 一起删了：它固定返回空 KURD_t、
+    // 返回值本来就被丢弃，从未参与启动判定。遗言/胜负现在归 boot/panic_v2.cpp（g_panic_owner）。
     KURD_t    bsp_init_kurd=mem_init();
     if(error_kurd(bsp_init_kurd)){
         init_printk("mem_init Failed");

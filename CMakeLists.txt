@@ -145,14 +145,14 @@ set(SRC_COMMON
     src/os_error_definitions.cpp
     src/utils/bitmap.cpp
     src/utils/lock.cpp
-    src/arch/x86_64/panic.cpp
+    src/arch/x86_64/boot/panic_frame.cpp
     src/utils/kptrace.cpp
     src/utils/arch/x86_64/intel_cpuid.cpp
 )
 
 # 内核可执行文件
 add_executable(kernel.elf
-    src/arch/x86_64/panic.cpp
+    src/arch/x86_64/boot/panic_frame.cpp
     src/arch/x86_64/boot/kinit.cpp
     src/arch/x86_64/boot/kthread_ymir.cpp
     src/arch/x86_64/boot/shutdown.cpp
