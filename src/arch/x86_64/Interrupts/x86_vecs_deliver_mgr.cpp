@@ -484,16 +484,7 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
     uint8_t vec = raw_frame->core_ctx.idtctx.num.vec;
 
     if (vec < 32) {
-        KURD_t fatal_k = demux_default_fatal();
-        fatal_k.event_code = Interrupt_module::vec_demux_events::dispatch;
-        fatal_k.reason = Interrupt_module::vec_demux_events::dispatch_results::fatal_reason_code::BAD_VEC_RECIEVED;
-        panic_context::x64_context ctx = {};
-        panic_info_inshort info = { .is_bug = 1, .is_policy = 0, .is_hw_fault = 0,
-                                    .is_mem_corruption = 0, .is_escalated = 0 };
-        Panic::panic(default_panic_behaviors_flags,
-            (char *)"idt_vec_demux_entry: vec < 32 on vec_delivery path",
-            &ctx, &info, kurd_get_raw(fatal_k));
-        return;
+        panic_v2(raw_frame, "idt_vec_demux_entry: vec < 32 on vec_delivery path");
     }
 
     uint32_t pid = fast_get_processor_id();

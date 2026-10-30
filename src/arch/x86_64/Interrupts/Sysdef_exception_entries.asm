@@ -14,7 +14,10 @@
 ;   启用：取消下一行注释；或 nasm 命令行加 -DSPDB_FAULT_FREEZE。
 ;   串口基址不写死 COM1：读 g_uart_base_port（exec_env_prepare 从
 ;   "uart_base scalar" 资产落账）。0 = 无串口 → 跳过 #WF#，只打魔法断点。
-%define SPDB_FAULT_FREEZE
+;   ⚠ 2026-10 起默认关闭：它在 #PF/#GP 的 asm 桩里就地 cli;hlt，
+;     会拦掉 panic 世界（异常永远到不了 panic_v2）。WRAITH 取证档用
+;     nasm -DSPDB_FAULT_FREEZE 显式打开。
+; %define SPDB_FAULT_FREEZE
 extern g_uart_base_port
 %macro FAULT_FREEZE 1
 %ifdef SPDB_FAULT_FREEZE

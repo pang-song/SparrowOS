@@ -76,7 +76,9 @@ bool ctx_is_plausible(const x64_standard_context_v2* c)
 {
     uint32_t me = 0;
     if (lookup_pid_no_gs(&me) && g_panic_slots != nullptr && me < g_panic_ncpu)
-        __atomic_fetch_or(&g_panic_slots[me].flags, PANIC_SLOT_HALTED, __ATOMIC_ACQ_REL);
+        __atomic_fetch_or(&g_panic_slots[me].flags,
+                          (uint8_t)(PANIC_SLOT_HALTED | PANIC_SLOT_GATED),
+                          __ATOMIC_ACQ_REL);
     for (;;) asm volatile("cli; hlt");
 }
 
@@ -120,9 +122,15 @@ void report_slots(uint32_t me)
             pp_puts_n(s->will, (uint32_t)sizeof(s->will));
             pp_puts("\r\n");
         } else {
-            // 只挂了牌没写完：这行本身就是证据（它挂完牌就死了），别打零现场冒充
-            pp_printf("[panic] cpu=%u %sHALTED no-ctx (died before will was written)\r\n",
-                      (unsigned)i, (i == me) ? "WINNER " : "LOSER ");
+            // 只挂了牌没写完。两种可能，用 GATED 位区分：
+            //   GATED       = 被中断公共门闩叫停的旁观核（正常，谈不上"死"）；
+            //   非 GATED    = 败犬挂完牌就死了（写遗言途中二次异常，这是证据）。
+            if (f & PANIC_SLOT_GATED)
+                pp_printf("[panic] cpu=%u GATED (stopped by panic gate)\r\n",
+                          (unsigned)i);
+            else
+                pp_printf("[panic] cpu=%u LOSER HALTED but no will "
+                          "(died while writing it)\r\n", (unsigned)i);
         }
     }
 }

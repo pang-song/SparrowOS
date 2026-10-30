@@ -50,9 +50,13 @@ struct panic_cpu_slot {
 // flags 只增不减，一律 __atomic_fetch_or。
 //   HALTED —— 「已进入不可返回停车道，除本槽外不再碰任何内存」。先置（良民证）。
 //   FILLED —— 「本槽 ctx / will 已写完」。后置，读方据此才可读 ctx/will。
+//   GATED  —— 「由中断公共门闩停住」（旁观核，没有遗言，也不该有）。
 // 读方纪律：HALTED 是「安全」判据；FILLED 是「可读」判据。两者不可混用。
+//   GATED 与 FILLED 互斥：GATED = 被叫停的旁观核；HALTED 无 FILLED 无 GATED
+//   = 败犬挂完牌就死了（写遗言途中二次异常），那是另一种证据。
 constexpr uint8_t PANIC_SLOT_HALTED = 1u << 0;
 constexpr uint8_t PANIC_SLOT_FILLED = 1u << 1;
+constexpr uint8_t PANIC_SLOT_GATED  = 1u << 2;
 
 extern panic_cpu_slot* g_panic_slots;   // 长度 = g_panic_ncpu；nullptr = 未就绪
 extern uint32_t        g_panic_ncpu;

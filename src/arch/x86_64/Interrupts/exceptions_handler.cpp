@@ -11,16 +11,7 @@
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：异常帧自证 + 留证环
 #include "boot/panic_v2.h"        // panic_gate()：SMP panic 公共门闩
 static void double_fault_handler(x64_standard_context_v2* frame,uint64_t errcode){
-    panic_info_inshort inshort={
-        .is_bug=1,
-        .is_policy=0,
-        .is_hw_fault=0,
-        .is_mem_corruption=0,
-        .is_escalated=0
-    };
-    panic_context::x64_context panic_context;
-    panic_frame(frame,&panic_context);
-    Panic::panic(default_panic_behaviors_flags,"kernel_context cause #DF(Double Fault)", &panic_context,&inshort,kurd_get_raw(KURD_t()));
+    panic_v2(frame, "kernel_context cause #DF(Double Fault)");
 }
 
 static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,vaddr_t liner_addr){
@@ -35,20 +26,10 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         // 现改为：先向中断黑匣子落证，再 panic（把「静默损坏」升级为「首爆即留证」）。
         wraith::log_exc_frame(lo == 0x0 ? "PF-kern" : "PF-CS-CLOBBERED",
                               frame, errcode, (uint64_t)liner_addr);
-        panic_info_inshort inshort={
-            .is_bug=1,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=0,
-            .is_escalated=0
-        };
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
         char* msg = (char*)(lo == 0x0
             ? "kernel_context cause #PF(Page Fault)"
             : "kernel_context cause #PF(Page Fault) [FRAME-CLOBBERED: cs&3 not 0/3]");
-        Panic::panic(default_panic_behaviors_flags, msg,
-            &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, msg);
     }
 }
 
@@ -63,20 +44,10 @@ static void general_protection_handler(x64_standard_context_v2* frame,uint64_t e
         // 报告 w22：#GP e=9d50 是「iretq 装野 CS」的次生伤——把次生现场也留证。
         wraith::log_exc_frame(lo == 0x0 ? "GP-kern" : "GP-CS-CLOBBERED",
                               frame, errcode, 0);
-        panic_info_inshort inshort={
-            .is_bug=1,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=0,
-            .is_escalated=0
-        };
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
         char* msg = (char*)(lo == 0x0
             ? "kernel_context cause #GP(General Protection)"
             : "kernel_context cause #GP(General Protection) [FRAME-CLOBBERED: cs&3 not 0/3]");
-        Panic::panic(default_panic_behaviors_flags, msg,
-            &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, msg);
     }
 }
 
@@ -91,16 +62,7 @@ static void invalid_tss_handler(x64_standard_context_v2* frame,uint64_t errcode)
         wraith::log_exc_frame(lo == 0x0 ? "TS-kern" : "TS-CS-CLOBBERED",
                               frame, errcode, 0);
         pr_fatal("[PANIC] Invalid TSS (#TS), errcode: %llu\n", (unsigned long long)errcode);
-        panic_info_inshort inshort={
-            .is_bug=1,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=0,
-            .is_escalated=0
-        };
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
-        Panic::panic(default_panic_behaviors_flags,"kernel_context cause #TS(Invalid TSS)", &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, "kernel_context cause #TS(Invalid TSS)");
     }
 }
 
@@ -110,16 +72,7 @@ void div_by_zero_cpp_enter(x64_standard_context_v2 *frame)
         // 用户态，根据
     }else if((IDT_CS(frame) & 0x3) == 0x0){
         // 内核态,panic
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
-        panic_info_inshort inshort={
-            .is_bug=1,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=0,
-            .is_escalated=0
-        };
-        Panic::panic(default_panic_behaviors_flags,"kernel_context cause #DE", &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, "kernel_context cause #DE");
     }
 }
 
@@ -150,16 +103,7 @@ void overflow_cpp_enter(x64_standard_context_v2 *frame)
         // 用户态，根据
     } else if((IDT_CS(frame) & 0x3) == 0x0){
         // 内核态, panic
-        panic_info_inshort inshort={
-            .is_bug=1,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=0,
-            .is_escalated=0
-        };
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
-        Panic::panic(default_panic_behaviors_flags,"kernel_context cause #OF(Overflow)", &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, "kernel_context cause #OF(Overflow)");
     }
 }
 
@@ -168,17 +112,8 @@ void invalid_opcode_cpp_enter(x64_standard_context_v2 *frame)
     if((IDT_CS(frame) & 0x3) == 0x3){
         // 用户态，根据
     } else if((IDT_CS(frame) & 0x3) == 0x0){
-        panic_info_inshort inshort={
-            .is_bug=1,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=0,
-            .is_escalated=0
-        };
         // 内核态, panic
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
-        Panic::panic(default_panic_behaviors_flags,"kernel_context cause #UD(Invalid Opcode)", &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, "kernel_context cause #UD(Invalid Opcode)");
     }
 }
 
@@ -215,16 +150,7 @@ void machine_check_cpp_enter(x64_standard_context_v2 *frame)
         // 用户态，根据
     } else if((IDT_CS(frame) & 0x3) == 0x0){
         // 内核态, panic
-        panic_info_inshort inshort={
-            .is_bug=0,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=1,
-            .is_escalated=0
-        };
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
-        Panic::panic(default_panic_behaviors_flags,"kernel_context cause #MC(Machine Check)", &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, "kernel_context cause #MC(Machine Check)");
     }
 }
 
@@ -233,17 +159,8 @@ void simd_floating_point_cpp_enter(x64_standard_context_v2 *frame)
     if((IDT_CS(frame) & 0x3) == 0x3){
         // 用户态，根据
     } else if((IDT_CS(frame) & 0x3) == 0x0){
-        panic_info_inshort inshort={
-            .is_bug=0,
-            .is_policy=0,
-            .is_hw_fault=0,
-            .is_mem_corruption=1,
-            .is_escalated=0
-        };
         // 内核态, panic
-        panic_context::x64_context panic_context;
-        panic_frame(frame,&panic_context);
-        Panic::panic(default_panic_behaviors_flags,"kernel_context cause #XM(SIMD Floating Point)", &panic_context,&inshort,kurd_get_raw(KURD_t()));
+        panic_v2(frame, "kernel_context cause #XM(SIMD Floating Point)");
     }
 }
 
@@ -257,16 +174,7 @@ void Control_Protection_cpp_enter(x64_standard_context_v2 *frame)
 
 void asm_panic_cpp_enter(x64_standard_context_v2 *frame)
 {
-    panic_info_inshort inshort={
-            .is_bug=0,
-            .is_policy=1,
-            .is_hw_fault=0,
-            .is_mem_corruption=0,
-            .is_escalated=0
-        };
-    panic_context::x64_context panic_context;
-    panic_frame(frame,&panic_context);
-    Panic::panic(default_panic_behaviors_flags,"[ASM PANIC]",&panic_context,&inshort,frame->rax);
+    panic_v2(frame, "[ASM PANIC] rax=0x%llx", (unsigned long long)frame->rax);
 }
 
 void suprious_interrupt_cpp_enter(x64_standard_context_v2 *frame)
