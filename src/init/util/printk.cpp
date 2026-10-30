@@ -21,7 +21,7 @@
 #endif
 
 #if INIT_LOG_UART
-#  include "init/core_hardwares/PortDriver.h"   // uart_write()
+#  include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口：polling_puts()
 #endif
 #include "init/util/textConsole.h"              // init_textconsole::PutString / PutChar
 
@@ -77,9 +77,9 @@ void init_printk(const char* fmt, ...)
     char     pfx[64];
     uint32_t pl = build_text_prefix(pfx, sizeof(pfx), hdr.ts_us, hdr.record_seq);
 #if INIT_LOG_UART
-    uart_write(pfx, (uint64_t)pl);
-    uart_write(buf, (uint64_t)total);
-    uart_write("\r\n", 2);
+    polling_puts(pfx, (uint64_t)pl);
+    polling_puts(buf, (uint64_t)total);
+    polling_puts("\r\n", 2);
 #endif
     if (s_log_gop) {
         init_textconsole::PutString(pfx, pl);

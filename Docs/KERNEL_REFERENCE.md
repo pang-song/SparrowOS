@@ -75,7 +75,7 @@ kernel/
 | `intel_processor_trace.h` | Intel PT 调试 |
 | `exec_env_detect.h` | KVM/TCG 环境检测 |
 | `cpuid_intel.h` | CPUID/MSR 原语 + 处理器 ID 查询（原 `util/arch/x86-64/`） |
-| `core_hardwares/` | NVMe、PCIe、i8042、lapic/ioapic、HPET、DMAR、tsc/rtc、PortDriver |
+| `core_hardwares/` | NVMe、PCIe、i8042、lapic/ioapic、HPET、DMAR、tsc/rtc、PortDriver（serial 三端共用轮询串口） |
 | `Interrupt_system/` | 中断系统头文件 |
 | `init/` | init.elf 的架构相关头文件（与 `include/init/` 边界模糊，见 §七） |
 | `PCIe/` | PCIe 需在架构层共享的头文件 |
@@ -87,7 +87,8 @@ kernel/
 | `NVMe/base.h` 及相关 | NVMe 驱动 |
 | `PCIe/base.h` + `prased.h` | PCIe 枚举与解析 |
 | `i8042.h` | 键盘控制器 |
-| `PortDriver.h` | 串口驱动 |
+| `serial_port.h` | **三端共用**轮询串口（16550）：`g_uart_base_port` / `serial_set_base_port` / `serial_port_init` / `polling_putc` / `polling_puts`；实现见 `src/arch/x86_64/core_hardwares/serial/serial_port.cpp`（CMake `serial_module`，同时注入 kernel.elf / init.elf / panic.elf） |
+| `PortDriver.h` | kernel.elf 独有：串口发送环 + 服务线程（`serial_init_stage1/2`）；串口本体已并入 `serial_port.h` |
 | `lapic.h`, `ioapic.h` | APIC |
 | `HPET.h` | 高精度定时器 |
 | `DMAR.h` | DMA 重映射 |

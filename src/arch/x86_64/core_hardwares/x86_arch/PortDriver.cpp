@@ -6,8 +6,8 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include <sys/io.h>
 #include "exec_env_detect.h"
-// 串口基址的唯一来源：启动期落账（init 的 "uart_base scalar" 资产，见 PortDriver.h）。
-// 0 = 无串口。不再写死 COM1(0x3F8)：loader 的包字段才是权威值。
+// 串口基址与轮询收发在 serial_module（三端共用，见 PortDriver.h 的包含）。
+// 本文件只剩 kernel 独有部分：运行时发送环 + 服务线程 + 数字格式化。
 static inline uint16_t uart_base() { return (uint16_t)g_uart_base_port; }
 void uart_print_num(uint64_t raw, num_format_t format, numer_system_select radix);
 void* uart_runtime_service_thread_main(void* data);
@@ -173,43 +173,16 @@ static void serial_tx_buf_p_num(uint64_t raw, num_format_t format, numer_system_
 }
 
 void serial_init_stage1() {
-    const uint16_t base = uart_base();
-    if (!base) {
+    // 硬件编程（IER/DLAB/DLL/DLM/LCR/FCR/MCR/清残留）统一走三端共用的
+    // serial_port 模块；本函数只负责 kernel 独有的运行时状态。
+    serial_port_init();
+
+    if (!uart_base()) {
         // 无串口：不碰任何端口；运行时提交保持关闭（submit 路径检查 ready）。
         g_uart_runtime_ready = false;
         return;
     }
 
-    // === [1] Disable all UART interrupts ===
-    // IER @ +1, Datasheet §8.6.6
-    outb(0x00, base + 1);
-
-    // === [2] Set baud rate divisor = 1 (115200), DLAB=1 ===
-    // LCR @ +3 bit 7 (DLAB), Datasheet §8.6.2
-    outb(0x80, base + 3);      // LCR DLAB=1
-    outb(0x01, base + 0);       // DLL = 0x01
-    outb(0x00, base + 1);       // DLM = 0x00
-
-    // === [3] Line control: 8N1, DLAB=0 ===
-    // bits[1:0]=11 (8-bit), bit2=0 (1 stop), bit3=0 (no parity)
-    outb(0x03, base + 3);
-
-    // === [4] FIFO Control ===
-    // FCR @ +2 (write-only), Datasheet §8.6.4
-    // bit0=1 (FIFO enable), bit1=1 (RCVR reset), bit2=1 (XMIT reset)
-    // bits[7:6]=00 (1-byte trigger), bit3=0 (DMA mode 0)
-    outb(0x07, base + 2);
-
-    // === [5] Modem Control ===
-    // MCR @ +4, Datasheet §8.6.7
-    // bit0=1 (DTR), bit1=1 (RTS), bit3=0 (OUT2, polled mode)
-    outb(0x03, base + 4);
-
-    // === [6] Clear stale residual ===
-    (void)inb(base + 5);       // LSR: clear error bits
-    (void)inb(base + 0);       // RBR: flush stale byte
-
-    // === [7] kout backend registration removed ===
     // 旧 kio::kout 流已下线（日志统一走 klog::printk）；UART 文本输出由启动期
     // init_printk 的文本 sink 承担，此处不再向 kout 注册后端。
     g_uart_runtime_ring.head = 0;
@@ -242,21 +215,10 @@ int serial_init_stage2() {
     g_uart_runtime_service_create_lock.unlock();
     return OS_SUCCESS;
 }
-// 发送一个字符 (polling, 逐字节等 THRE)
-void polling_putc(char c) {
-    const uint16_t base = uart_base();
-    if (!base) return;                     // 无串口：no-op
-    while (!(inb(base + 5) & 0x20));       // wait THRE
-    outb(c, base);
-}
 
-// 发送字符串
-void polling_puts(const char* str,uint64_t len) {
-    for(uint64_t i=0;i<len;i++)
-    {
-        if(str[i])polling_putc(str[i]);
-    }
-}
+// polling_putc / polling_puts 已移入 serial_module（三端共用，见
+// arch/x86_64/core_hardwares/serial_port.h）。本文件只保留 kernel 独有的
+// 格式化入口。
 
 void uart_print_num(uint64_t raw,num_format_t format,numer_system_select radix){
     char buf[70];

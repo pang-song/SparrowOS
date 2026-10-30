@@ -11,7 +11,7 @@
 #include "init/util/leave_with_log.h"
 #include "init/util/hpet_early.h"
 #include "initramfs/fs_format.h"
-#include "init/core_hardwares/PortDriver.h"
+#include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（基址/初始化）
 #include "init/init_fatal.h"
 #include "init/init_linker_symbols.h"
 #include "16x32AsciiCharacterBitmapSet.h"
@@ -482,13 +482,10 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     const BootInfoHeader_v2* header = (const BootInfoHeader_v2*)header_va;
 
     // ── 裁决 C：uart_base_port 是权威值（固件可设置），必须在第一次串口输出
-    //    之前定格。字段 <= 0xFFFF → 合法基址；>= 0x10000 → 本机无串口。
-    //    字段 0 一并按"无串口"处理（与全局 0 哨兵一致：PC 上不存在合法
-    //    UART@0，宁可不写也绝不去轮询不存在端口的 LSR 位）。
-    {
-        const uint32_t uart_field = header->uart_base_port;
-        g_uart_base_port = (uart_field != 0 && uart_field <= 0xFFFFu) ? uart_field : 0;
-    }
+    //    之前定格。校验口径收口在串口模块（serial_set_base_port）：0 或
+    //    1..0xFFFF 合法，其余一律按"无串口"处理（与全局 0 哨兵一致：PC 上
+    //    不存在合法 UART@0，宁可不写也绝不去轮询不存在端口的 LSR 位）。
+    serial_set_base_port(header->uart_base_port);
 
     // ── Phase 0（摸黑段）：堆 → UART → 日志环 → XSDT 打捞。
     //    堆必须最先：basic_allocator / 占用声明单 / 页表台账节点都 new 在堆上。
@@ -498,7 +495,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     g_init_heap.linktime_init((vaddr_t)&__init_heap_start,
                               (uint32_t)heap_sz,
                               (vaddr_t)s_heap_bitmap);
-    serial_init_stage1();   // 无串口（全局==0）时函数内部直接跳过
+    serial_port_init();   // 无串口（全局==0）时函数内部直接跳过
     init_ring_bind((void*)&__init_ringlog_start,
                    (uint64_t)&__init_ringlog_end - (uint64_t)&__init_ringlog_start);
 

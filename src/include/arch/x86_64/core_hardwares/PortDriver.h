@@ -3,26 +3,29 @@
 #include <stdint.h>
 #include "util/lock.h"
 #include "util/OS_utils.h"
+#include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（g_uart_base_port / polling_*）
+
+// ════════════════════════════════════════════════════════════════
+// PortDriver — kernel.elf 独有的一段串口面
+//
+// 端口编程（serial_port_init）与轮询收发（polling_putc / polling_puts）已经
+// 搬进 serial_module，三端共用（见上面包含的 serial_port.h）。本头只保留
+// kernel 多出来的两段：
+//   · serial_init_stage1：serial_port_init + 复位发送环、放行提交；
+//   · serial_init_stage2：拉起发送服务线程（依赖调度器，panic.elf 用不上）。
+// ════════════════════════════════════════════════════════════════
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void polling_puts(const char* str,uint64_t len);
 void serial_init_stage1();
-int serial_init_stage2();
-void polling_putc(char c);
+int  serial_init_stage2();
+
 #ifdef __cplusplus
 }
 #endif
 
-// ── kernel.elf 串口基址（启动期落账；0 = 无串口）────────────────────────
-// 定义在 init/init_fatal.cpp（该 TU 同时链进 init.elf / kernel.elf）：
-//   · init.elf  ：init_main 入口按 loader 包字段 BootInfoHeader_v2::uart_base_port 定格；
-//   · kernel.elf：exec_env_prepare 认领 init 交接的 "uart_base scalar" 资产后写入。
-// 本文件所有 UART I/O 一律以它为准，禁止再写死 COM1(0x3F8)；0 时全部 no-op。
-extern uint32_t g_uart_base_port;
-
-#endif // PORT_DRIVER_H
 enum class tc_uart_msg_type : uint8_t { string,single_character,num };
 struct tc_uart_msg_frame_head{
     tc_uart_msg_type type;
@@ -55,3 +58,5 @@ struct tc_uart_service_local_batch {
     uint32_t count;
     tc_uart_slot items[UART_TC_SERVICE_POP_BATCH];
 };
+
+#endif // PORT_DRIVER_H

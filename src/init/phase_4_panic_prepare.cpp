@@ -1,7 +1,7 @@
 #include "init/panic_prepare.h"
 #include "abi/asset_names.h"
 #include "abi/panic_v2.h"
-#include "init/core_hardwares/PortDriver.h"   // g_uart_base_port（loader 包字段权威值）
+#include "arch/x86_64/core_hardwares/serial_port.h"   // g_uart_base_port（loader 包字段权威值）
 #include "init/init_asset_registry.h"         // g_asset_registry（kimg 资产）
 #include "init/init_fatal.h"
 #include "init/initramfs_lookup.h"

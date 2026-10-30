@@ -191,6 +191,7 @@ add_executable(kernel.elf
     src/memory/mem_kshell_commands.cpp
     src/arch/x86_64/Processor/early_bsp_resources.cpp
     src/arch/x86_64/exec_env_detect.cpp   
+    $<TARGET_OBJECTS:serial_module>
     $<TARGET_OBJECTS:i8042_module>
     $<TARGET_OBJECTS:PCIe_module>
     $<TARGET_OBJECTS:x86_arch_module>
@@ -221,7 +222,6 @@ add_executable(init.elf
     src/init/Interrupts/exceptions_handler.cpp
     src/init/init_heap_v3.cpp
     src/init/core_hardwares/init_gop.cpp
-    src/init/core_hardwares/PortDriver.cpp
     src/init/core_hardwares/nvme_prp.cpp
     src/init/core_hardwares/nvme_controller.cpp
     src/init/core_hardwares/nvme_io.cpp
@@ -256,6 +256,7 @@ add_executable(init.elf
     src/arch/x86_64/Processor/runtime_processor_regist.asm
     src/arch/x86_64/wheels.asm
     src/init/info_fill.cpp
+    $<TARGET_OBJECTS:serial_module>
 )
 
 # =====================================================
@@ -301,6 +302,7 @@ target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})
 add_executable(panic.elf
     src/panic/main.cpp
     src/panic/entry.asm
+    $<TARGET_OBJECTS:serial_module>
 )
 target_link_libraries(panic.elf PRIVATE
     kspace_base_flags x86_kflags cpp_macro nasm_flags

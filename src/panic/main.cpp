@@ -1,4 +1,5 @@
 #include "abi/panic_v2.h"
+#include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口
 
 // ============================================================================
 // panic.elf — MVP 主程序（COM1 打印遗言后停机）
@@ -7,7 +8,8 @@
 //   · 零 libc / 零全局动态构造；只用 POD 全局 + 循环；
 //   · 第一条语句就装 IDT（切 CR3 时 IDTR 还指向 kernel 的 IDT，panic_table
 //     高半为空 → 任何异常都会三级故障；先把自己 IDT 立起来）；
-//   · 打印只走 COM1（端口来自 bbs->COM1_port_addr，0 = 静默），不碰 MMU 之外的设备。
+//   · 打印只走串口，且端口来自 bbs->COM1_port_addr（0 = 静默）——端口编程与
+//     轮询发送全部走 serial_module（三端共用的同一份实现），本文件不碰 I/O 指令。
 // ============================================================================
 
 extern "C" {
@@ -16,47 +18,32 @@ extern uint64_t vec_stub_table[256];   // entry.asm 产出
 
 namespace {
 
-uint16_t g_com1 = 0;                   // panic_vec_demux_cpp 也要用（0 = 静默）
-
-inline void outb(uint16_t port, uint8_t val)
+// ── 文本输出面：只负责本世界的排版策略（'\n' 补 '\r'），端口逻辑归 serial 模块 ──
+void out_putc(char c)
 {
-    asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+    polling_putc(c);
 }
-inline uint8_t inb(uint16_t port)
+void out_puts(const char* s)
 {
-    uint8_t v;
-    asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-inline void serial_putc(char c)
-{
-    if (g_com1 == 0) return;
-    for (int i = 0; i < 100000; i++) {
-        if (inb((uint16_t)(g_com1 + 5)) & 0x20) break;   // THR empty
-    }
-    outb(g_com1, (uint8_t)c);
-}
-void serial_puts(const char* s)
-{
-    while (s && *s) {
-        if (*s == '\n') serial_putc('\r');
-        serial_putc(*s++);
+    while (s != nullptr && *s != '\0') {
+        if (*s == '\n') out_putc('\r');
+        out_putc(*s++);
     }
 }
-void serial_puthex(uint64_t v)
+void out_puthex(uint64_t v)
 {
     static const char digits[] = "0123456789ABCDEF";
-    serial_puts("0x");
+    out_puts("0x");
     for (int shift = 60; shift >= 0; shift -= 4)
-        serial_putc(digits[(v >> shift) & 0xF]);
+        out_putc(digits[(v >> shift) & 0xF]);
 }
-void serial_putdec(uint32_t v)
+void out_putdec(uint32_t v)
 {
     char buf[11];
     int i = 0;
-    if (v == 0) { serial_putc('0'); return; }
+    if (v == 0) { out_putc('0'); return; }
     while (v && i < 10) { buf[i++] = (char)('0' + v % 10); v /= 10; }
-    while (i--) serial_putc(buf[i]);
+    while (i--) out_putc(buf[i]);
 }
 
 struct idt_gate_t {
@@ -115,33 +102,36 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
 
     auto* bbs = reinterpret_cast<panic_bbs_t*>(vbase + bbs_pa);
     if (bbs->magic != PANIC_BBS_MAGIC || bbs->version != PANIC_BBS_VERSION) {
-        g_com1 = 0;                   // bbs 不可信 → 不碰任何端口
+        // bbs 不可信 → 基址保持 0（serial 模块全程 no-op），不碰任何端口
         halt_forever();
     }
 
-    g_com1 = (uint16_t)bbs->COM1_port_addr;
+    // 串口基址来自 bbs（loader 包字段的交接值），校验/编程/轮询都归 serial 模块：
+    // 非 0 且 <= 0xFFFF 才认，否则按"无串口"静默。
+    serial_set_base_port(bbs->COM1_port_addr);
+    serial_port_init();
 
-    serial_puts("\n");
-    serial_puts("================ SPARROWOS PANIC.ELF (MVP) ================\n");
-    serial_puts("bbs_pa=");
-    serial_puthex(bbs_pa);
-    serial_puts("  vbase=");
-    serial_puthex(vbase);
-    serial_puts("\n");
-    serial_puts("panic_table_root=");
-    serial_puthex(bbs->panic_table_root);
-    serial_puts("  cr3=");
-    serial_puthex(read_cr3());
-    serial_puts("\n");
-    serial_puts("whistle_x2apic_id=");
-    serial_putdec(bbs->whistle_blowser_x2apic_id);
-    serial_puts("  logical_cpus=");
-    serial_putdec(bbs->logical_processor_count);
-    serial_puts("\n");
-    serial_puts("will: ");
-    serial_puts(bbs->will[0] ? bbs->will : "(empty)");
-    serial_puts("\n");
-    serial_puts("================ PANIC.ELF halted (MVP) =================\n");
+    out_puts("\n");
+    out_puts("================ SPARROWOS PANIC.ELF (MVP) ================\n");
+    out_puts("bbs_pa=");
+    out_puthex(bbs_pa);
+    out_puts("  vbase=");
+    out_puthex(vbase);
+    out_puts("\n");
+    out_puts("panic_table_root=");
+    out_puthex(bbs->panic_table_root);
+    out_puts("  cr3=");
+    out_puthex(read_cr3());
+    out_puts("\n");
+    out_puts("whistle_x2apic_id=");
+    out_putdec(bbs->whistle_blowser_x2apic_id);
+    out_puts("  logical_cpus=");
+    out_putdec(bbs->logical_processor_count);
+    out_puts("\n");
+    out_puts("will: ");
+    out_puts(bbs->will[0] ? bbs->will : "(empty)");
+    out_puts("\n");
+    out_puts("================ PANIC.ELF halted (MVP) =================\n");
 
     halt_forever();
 }
@@ -150,8 +140,6 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
 // MVP：只留一行"二次故障"标记，然后停机——不展开、不再嵌套打印。
 extern "C" [[noreturn]] void panic_vec_demux_cpp(void* /*ctx*/)
 {
-    if (g_com1 != 0) {
-        serial_puts("\n!!! PANIC-IN-PANIC: fault inside panic.elf — halted !!!\n");
-    }
+    out_puts("\n!!! PANIC-IN-PANIC: fault inside panic.elf — halted !!!\n");
     halt_forever();
 }

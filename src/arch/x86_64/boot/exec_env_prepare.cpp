@@ -79,13 +79,14 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     // UART 基址：认领 init 交接的 "uart_base scalar"（0 = 无串口）。
     // 必须紧贴 pour：serial_init_stage1 / init_printk 的 UART 后端 / init_fatal
     // 的裸写都读 g_uart_base_port，晚一步就可能对着错误端口轮询 LSR。
-    // 校验口径与 loader 一致：0 或 1..0xFFFF 合法，其余按"无串口"fail-safe。
+    // 校验口径收口在串口模块（serial_set_base_port）：0 或 1..0xFFFF 合法，
+    // 其余按"无串口"fail-safe。
     {
         const asset_table_entry* e = g_asset_table->read(asset_names::uart_base);
         if (!e || e->kind != ASSET_KIND_SCALAR || e->desc_size != sizeof(uint64_t))
             boot_halt(SRC_LOC());     // 交接清单不完整 = 生产者/消费者分叉
         const uint32_t field = (uint32_t)*(const uint64_t*)e->data;
-        g_uart_base_port = (field != 0 && field <= 0xFFFFu) ? field : 0;
+        serial_set_base_port(field);
         g_asset_table->deal(asset_names::uart_base);
     }
 
