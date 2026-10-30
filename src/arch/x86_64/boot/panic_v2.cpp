@@ -23,6 +23,8 @@ extern "C" void broadcast_halt();
 panic_cpu_slot* g_panic_slots = nullptr;
 uint32_t        g_panic_ncpu  = 0;
 volatile uint32_t g_panic_owner = 0;
+// 见头文件注释：false = 其余核还在固件里，广播 NMI 会替我们把整机复位。
+bool g_panic_aps_launched = false;
 
 // g_gs_by_apicid 由 Processor/APs_bringup.cpp 定义（头里只有无长度版本）。
 // 长度由同一文件在本跳导出，供槽索引做边界检查。
@@ -134,13 +136,9 @@ void report_slots(uint32_t me)
             pp_puts_n(s->will, (uint32_t)sizeof(s->will));
             pp_puts("\r\n");
         } else {
-            // 只挂了牌没写完。两种可能，用 GATED 位区分：
-            //   GATED       = 被中断公共门闩叫停的旁观核（正常，谈不上"死"）；
-            //   非 GATED    = 败犬挂完牌就死了（写遗言途中二次异常，这是证据）。
-            if (f & PANIC_SLOT_GATED)
-                pp_printf("[panic] cpu=%u GATED (stopped by panic gate)\r\n",
-                          (unsigned)i);
-            else
+            // 只挂了牌没写完。GATED 的核留给第二次点卯统一报（否则会重复两遍），
+            // 这里只报「败犬挂完牌就死了」—— 写遗言途中二次异常，那是证据。
+            if (!(f & PANIC_SLOT_GATED))
                 pp_printf("[panic] cpu=%u LOSER HALTED but no will "
                           "(died while writing it)\r\n", (unsigned)i);
         }
@@ -150,9 +148,10 @@ void report_slots(uint32_t me)
 // ── 有界等待 & 广播 ────────────────────────────────────────────────
 // 时间预算的由来：调度器的 deadline 是 20ms 量级。整个 panic 窗口必须短于它，
 // 否则自旋期间别的核会把 sleeper 唤醒、开始改调度器状态 —— 那正好和"冻结证据"
-// 的目的相反。实测败犬写完 512B 遗言只需 <10µs，5ms 已是 500 倍冗余。
+// 的目的相反。实测败犬写完 512B 遗言只需 <10µs，5ms 已是 500 倍冗余；
+// 两段上限合计 10ms，仍稳稳落在 20ms 以内。
 constexpr uint32_t PANIC_WAIT_FILLED_US = 5000;   // 等败犬交遗言
-constexpr uint32_t PANIC_WAIT_HALTED_US = 2000;   // 等旁观核被停住
+constexpr uint32_t PANIC_WAIT_HALTED_US = 5000;   // 等旁观核被停住（TCG 下 2ms 曾漏过 1/6）
 
 uint32_t count_mask(uint8_t mask, uint32_t exclude)
 {
@@ -310,25 +309,34 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     __atomic_store_n(&mine->flags,
                      (uint8_t)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
 
-    // ① 等败犬交遗言（有界；超时照继续）
-    wait_mask(PANIC_SLOT_FILLED, g_panic_ncpu - 1, me, PANIC_WAIT_FILLED_US);
+    // ── 世界是否已经被我们放出去？──
+    // g_panic_aps_launched == false（EARLY_BOOT..APs_INFLIGHT）：其余核还停在
+    // 固件里等 SIPI，固件 IDT[2] 未必有映射。此时广播 NMI 会把它们打成
+    // #PF→#DF→三重故障，整机复位，反而把本核的跳转掐死在蹦床之前。
+    // 这一段只停 BSP —— 它们本来也没在跑内核代码。
+    if (!g_panic_aps_launched) {
+        report_slots(me);
+    } else {
+        // ① 等败犬交遗言（有界；超时照继续）
+        wait_mask(PANIC_SLOT_FILLED, g_panic_ncpu - 1, me, PANIC_WAIT_FILLED_US);
 
-    // ② 点卯：败犬遗言（串口单写者）
-    report_slots(me);
+        // ② 点卯：败犬遗言（串口单写者）
+        report_slots(me);
 
-    // ③ 广播：先礼貌（固定 IPI），再保证（NMI）。两条都发，不做"等超时才升级"。
-    //    ⚠ 注：x86_vecs_deliver_mgr.cpp 里 idt_vec_demux_entry 的
-    //    case ipi_vecs::IPI_HALT 现在被 panic_gate() 先行拦截 —— 已 panic 的核
-    //    在进入 demux 之前就被门闩停住，那条 case 实际不可达。此处不删（避免动
-    //    别人正在改的文件），保留它作为"门闩未覆盖时"的兜底。
-    broadcast_halt();
-    broadcast_nmi_allbutself();
+        // ③ 广播：先礼貌（固定 IPI），再保证（NMI）。两条都发，不做"等超时才升级"。
+        //    ⚠ 注：x86_vecs_deliver_mgr.cpp 里 idt_vec_demux_entry 的
+        //    case ipi_vecs::IPI_HALT 现在被 panic_gate() 先行拦截 —— 已 panic 的核
+        //    在进入 demux 之前就被门闩停住，那条 case 实际不可达。此处不删（避免动
+        //    别人正在改的文件），保留它作为"门闩未覆盖时"的兜底。
+        broadcast_halt();
+        broadcast_nmi_allbutself();
 
-    // ④ 等旁观核被门闩停住（有界；超时照跳 —— 证据比完美重要）
-    wait_mask(PANIC_SLOT_HALTED, g_panic_ncpu - 1, me, PANIC_WAIT_HALTED_US);
+        // ④ 等旁观核被门闩停住（有界；超时照跳 —— 证据比完美重要）
+        wait_mask(PANIC_SLOT_HALTED, g_panic_ncpu - 1, me, PANIC_WAIT_HALTED_US);
 
-    // ⑤ 第二次点卯：只报被停住的旁观核
-    report_gated(me);
+        // ⑤ 第二次点卯：只报被门闩停住的旁观核
+        report_gated(me);
+    }
 
     // ── 跳低半蹦床（保持原实现不变）──
     const uint64_t root  = bbs->panic_table_root;

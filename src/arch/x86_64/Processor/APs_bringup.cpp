@@ -10,6 +10,7 @@
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "log/init_printk.h"
+#include "boot/panic_v2.h"         // g_panic_aps_launched（panic 世界分界线）
 
 /* ── 全局：x2APIC ID → gs_complex_t 映射表 ──────────────────────
  * 由 ap_init_one_by_one 的第一遍扫描分配，第二遍填值。
@@ -314,6 +315,15 @@ extern "C" KURD_t ap_init_one_by_one()
             init_printk("  EFLAGS: 0x%lx", (unsigned long)f->eflags);
         }
     };
+
+    /* ── panic 世界分界线：从这里起，别的核可能开始执行内核代码 ──
+     * 首个 SIPI 之前置位。反过来，置位之前 panic 一律只停 BSP、不广播：
+     * 此刻 AP 还停在固件里等 SIPI，固件 IDT 未必有映射，一条 NMI 就能把它们
+     * 打成 #PF→#DF→三重故障，整机复位会把 BSP 的跳转掐死在蹦床之前。
+     * 顺序纪律：先置位、sfence、再发 SIPI —— 保证任何被唤醒的 AP 看到的状态
+     * 一定已经是「SMP 已放出去」，不会用单核策略去停一个已经在跑的核。 */
+    g_panic_aps_launched = true;
+    asm volatile("sfence" ::: "memory");
 
     /* ── 逐 AP 唤醒循环 ─────────────────────────────────────────────
      * 每个 AP 的 processor_id 已在第二遍扫描时从 gs_complex_t slot 读回

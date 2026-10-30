@@ -68,6 +68,12 @@ extern volatile uint32_t g_panic_owner;
 // 分配槽数组；成功 true。调用方失败时必须 boot_halt（fail-closed）。
 bool panic_slots_init(uint32_t ncpu);
 
+// AP 是否已经进入「可能执行内核代码」的阶段：由 APs_bringup 在首个 SIPI 之前置位。
+// false 的窗口（EARLY_BOOT..APs_INFLIGHT）里 panic 只停 BSP，**不许广播**：
+// 此刻其余核还停在固件里等 SIPI，固件的 IDT[2] 不一定有映射 —— 一条 NMI 就能
+// 把它们打成 #PF → #DF → 三重故障，整机复位反而会把 BSP 的跳转掐死在蹦床之前。
+extern bool g_panic_aps_launched;
+
 // 中断/异常公共门闩（C 链接：asm 异常入口也调它）。
 // 语义：本核发现系统已进入 panic 且自己不是赢家 → 置本槽 HALTED → cli;hlt。
 // 快路径只有一条原子 load（g_panic_owner == 0 时立即返回）。
