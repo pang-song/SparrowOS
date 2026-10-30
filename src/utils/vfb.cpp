@@ -24,6 +24,7 @@
 #include "memory/all_pages_arr.h"      // __wrapped_pgs_valloc / __wrapped_pgs_vfree
 #include "memory/AddresSpace.h"        // KspacePageTable::v_to_phyaddrtraslation
 #include "arch/x86_64/core_hardwares/primitive_gop.h"  // RawFB_t 完整类型
+#include "efi.h"                       // EFI_GRAPHICS_PIXEL_FORMAT 枚举（本文件唯一 EFI 依赖）
 #include "util/OS_utils.h"             // ksetmem_32 / strlen_in_kernel / strcmp_in_kernel
 
 // ════════════════════════════════════════════════════════════════

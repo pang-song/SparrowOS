@@ -17,6 +17,7 @@
 #include "16x32AsciiCharacterBitmapSet.h"
 #include "init/core_hardwares/init_gop.h"
 #include "init/init_v4_adopt.h"          // T1 adopt / init_va_to_pa / 旧根释放
+#include "efi.h"                         // EFI_SYSTEM_TABLE / EFI_CONFIGURATION_TABLE（GOP 透传取值）
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"

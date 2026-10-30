@@ -1,5 +1,6 @@
 #include "init/core_hardwares/init_gop.h"
 #include "util/OS_utils.h"
+#include "efi.h"                 // PixelBlueGreenRedReserved8BitPerColor（枚举常量本身）
 namespace {
 static constexpr uint64_t kPageSize = 0x1000;
 

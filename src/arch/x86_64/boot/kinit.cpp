@@ -1,4 +1,5 @@
 #include "arch/x86_64/core_hardwares/PortDriver.h"
+#include "efi.h"                 // EFI_TIME（RTC 读取）
 #include "arch/x86_64/mem_init.h"
 #include "log/debug_tmp_ring_buff.h"   // interrupt_log_ring（IRQ-safe 断言/日志环）
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
