@@ -160,8 +160,11 @@ static void dump_extended(volatile uint8_t *base)
     printf("0xD8C0  PWM_ACT_COUNT         = %" PRIu64 "   <- 硬件 ACT 计数器\n",
            rd64(base, 0xD8C0));
 
-    printf("\n0xDA10  OS_TELEMETRY_CONTROL   = 0x%08x   EnableOSTelemetry(bit0) = %u\n",
+    printf("\n0xDA10  OS_TELEMETRY_CONTROL MC0 = 0x%08x   EnableOSTelemetry = %u\n",
            rd32(base, 0xDA10), rd32(base, 0xDA10) & 1u);
+    printf("0x1DA10 OS_TELEMETRY_CONTROL MC1 = 0x%08x   EnableOSTelemetry = %u\n",
+           rd32(base, 0x1DA10), rd32(base, 0x1DA10) & 1u);
+    printf("0x1D8C0 PWM_ACT_COUNT      MC1 = %" PRIu64 "\n", rd64(base, 0x1D8C0));
 
     printf("\n0xE048  ECCERRLOG0            = 0x%08x\n", rd32(base, 0xE048));
     printf("0xE04C  ECCERRLOG1            = 0x%08x   (ERRBANKGROUP / ERRCOL / ERRROW)\n",
@@ -222,11 +225,18 @@ static int range_is_system_ram(uint64_t base, uint64_t len, char *hit, size_t hi
  */
 static int set_telemetry(volatile uint8_t *base, int on)
 {
-    uint32_t v  = rd32(base, 0xDA10);
-    uint32_t nv = on ? (v | 1u) : (v & ~1u);
-    if (nv != v)
-        *(volatile uint32_t *)(base + 0xDA10) = nv;
-    return (int)(rd32(base, 0xDA10) & 1u);
+    /* OS_TELEMETRY_CONTROL 每个 MC 一份：MC0 @0xDA10，MC1 @0x1DA10 */
+    const uint64_t offs[2] = { 0xDA10, 0x1DA10 };
+    int enabled = 0;
+
+    for (int i = 0; i < 2; i++) {
+        uint32_t v  = rd32(base, offs[i]);
+        uint32_t nv = on ? (v | 1u) : (v & ~1u);
+        if (nv != v)
+            *(volatile uint32_t *)(base + offs[i]) = nv;
+        if (rd32(base, offs[i]) & 1u) enabled++;
+    }
+    return enabled;
 }
 
 /* --act SEC：在给定时间窗内采样 PWM_ACT_COUNT，得到真实激活速率 */
@@ -355,10 +365,11 @@ int main(int argc, char **argv)
                 close(mem);
                 return 1;
             }
-            uint32_t before = rd32(base, 0xDA10);
+            uint32_t b0 = rd32(base, 0xDA10), b1 = rd32(base, 0x1DA10);
             int now = set_telemetry(base, tel);
-            printf("  0xDA10: 0x%08x -> 0x%08x   EnableOSTelemetry = %d\n",
-                   before, rd32(base, 0xDA10), now);
+            printf("  MC0 0xDA10 : 0x%08x -> 0x%08x\n", b0, rd32(base, 0xDA10));
+            printf("  MC1 0x1DA10: 0x%08x -> 0x%08x\n", b1, rd32(base, 0x1DA10));
+            printf("  已使能 %d / 2 个 MC\n", now);
         }
     }
 

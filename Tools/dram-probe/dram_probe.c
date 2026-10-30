@@ -560,6 +560,7 @@ static void mode_row_scan(int reps, const char *csv_path)
 
 static volatile uint8_t *g_mchbar = NULL;
 static int               g_memfd  = -1;
+static int               g_mchbar_rw = 0;
 
 #define MCHBAR_MASK  0x3FFFFE0000ULL
 #define PWM_ACT_OFF  0xD8C0ULL
@@ -580,10 +581,16 @@ static int setup_mchbar(void)
     uint64_t base = raw & MCHBAR_MASK;
     if (!(raw & 1) || !base) return -1;
 
-    g_memfd = open("/dev/mem", O_RDONLY | O_SYNC);
-    if (g_memfd < 0) return -1;
+    g_memfd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (g_memfd >= 0) g_mchbar_rw = 1;
+    else {
+        g_memfd = open("/dev/mem", O_RDONLY | O_SYNC);
+        if (g_memfd < 0) return -1;
+    }
 
-    void *m = mmap(NULL, 128 * 1024, PROT_READ, MAP_SHARED, g_memfd, (off_t)base);
+    void *m = mmap(NULL, 128 * 1024,
+                   g_mchbar_rw ? (PROT_READ | PROT_WRITE) : PROT_READ,
+                   MAP_SHARED, g_memfd, (off_t)base);
     if (m == MAP_FAILED) {
         close(g_memfd);
         g_memfd = -1;
@@ -602,10 +609,26 @@ static int setup_mchbar(void)
  * 采样区被交织到两个控制器上，只读 MC0 会稳定地少一半 —— 这就是
  * 早先所有"ACT/访问"永远卡在 0.5 附近的原因。
  */
-static uint64_t act_count(void)
+static uint64_t act_mc0(void) { return *(volatile uint64_t *)(g_mchbar + PWM_ACT_OFF); }
+static uint64_t act_mc1(void) { return *(volatile uint64_t *)(g_mchbar + PWM_ACT_OFF + 0x10000ULL); }
+static uint64_t act_count(void) { return act_mc0() + act_mc1(); }
+
+/*
+ * OS_TELEMETRY_CONTROL 是**每个 MC 一份**：
+ *   MC0 @ 0xDA10      MC1 @ 0x1DA10
+ * 只开 MC0 的话，MC1 的 PWM_ACT_COUNT 恒为 0，合计就稳定少一半。
+ */
+static int enable_telemetry_both(void)
 {
-    return *(volatile uint64_t *)(g_mchbar + PWM_ACT_OFF)
-         + *(volatile uint64_t *)(g_mchbar + PWM_ACT_OFF + 0x10000ULL);
+    int on = 0;
+    const uint64_t offs[2] = { 0xDA10, 0x1DA10 };
+    for (int i = 0; i < 2; i++) {
+        volatile uint32_t *r = (volatile uint32_t *)(g_mchbar + offs[i]);
+        uint32_t v = *r;
+        if (!(v & 1u)) *r = v | 1u;
+        if (*r & 1u) on++;
+    }
+    return on;
 }
 
 /*
@@ -819,6 +842,16 @@ static void mode_act_rate(int sec, int threads, int stridesel)
     uint64_t slice = REGION_SZ / (uint64_t)threads;
     slice &= ~(uint64_t)63;
 
+    if (g_mchbar_rw) {
+        int on = enable_telemetry_both();
+        printf("== OS Telemetry: %d/2 MC 已使能\n", on);
+    } else {
+        printf("== /dev/mem 只读，无法确认 telemetry 状态\n");
+    }
+    printf("== 计数器原始值: MC0=%" PRIu64 "  MC1=%" PRIu64 "\n", act_mc0(), act_mc1());
+    if (act_mc1() == 0)
+        printf("   !! MC1 计数为 0 —— 若它一直不动，合计仍会少一半\n");
+
     double idle = idle_act_rate(0.20);
     for (int k = 0; k < 4; k++) {
         double x = idle_act_rate(0.20);
@@ -882,7 +915,8 @@ static void mode_act_rate(int sec, int threads, int stridesel)
                    strides[i], acc, rate, net, "n/a", "n/a");
     }
 
-    printf("\n注意：ACT 计数已把 MC0(0xD8C0) + MC1(0x1D8C0) 相加，\n");
+    printf("\n注意：结束时 MC0=%" PRIu64 "  MC1=%" PRIu64 "（两者应同步增长）\n", act_mc0(), act_mc1());
+    printf("注意：ACT 计数已把 MC0(0xD8C0) + MC1(0x1D8C0) 相加，\n");
     printf("      早期版本只读 MC0，会稳定少一半（那正是 0.5 的来源）。\n");
     printf("注意：128 KB / 256 KB 两档是标定基准 —— 它们保证每次访问必然换 row，\n");
     printf("      理想 ACT/访问 应为 1.0；实测偏离多少，就是计数器的标定系数。\n");
