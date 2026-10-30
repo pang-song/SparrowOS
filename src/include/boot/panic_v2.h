@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-
+#include "arch/x86_64/abi/pt_regs.h" 
 // ════════════════════════════════════════════════════════════════
 // panic_v2 — kernel.elf 侧 panic 早初始化 + 发动（MVP）
 //
@@ -11,8 +11,10 @@
 //     填 bbs 遗言 → 从 bbs 取 panic_table 根/入口 → jmp 低半恒等蹦床 →
 //     蹦床清 PGE / mov cr3 / jmp panic.elf 入口。
 //
-// MVP 边界：
-//   · 不选举（winner = caller）；
+// 边界（第 1 跳：per-CPU 证据槽 + 胜负选举）：
+//   · 选举：g_panic_owner 的 CAS 是唯一真相源，赢家跳 panic.elf，败犬写自己的
+//     槽后永久停车（本跳不做 IPI/NMI 广播、不做中断门闩、不自旋等待）；
+//   · 槽数组未就绪 / 自身 pid 越界 → 直接停车，不跳（fail-closed）；
 //   · 不读 kernel 高半（切表后 panic.elf 只认低半恒等窗 + 64TB 自身映像）；
 //   · 打印只走 COM1（端口号来自 bbs->COM1_port_addr，见 abi/panic_v2.h）。
 // ════════════════════════════════════════════════════════════════
@@ -30,5 +32,34 @@ extern "C" void panic_v2_prepare(void* pkg, uint64_t window_vbase);
 // 转换符与 init_printk 一致（%c %s %d %i %u %o %x %X %b %p %% + flags/width/
 // precision/length，不支持浮点）；%b 是本内核 formatter 的扩展，printf format
 // 属性可能对其报 -Wformat 警告——用不用自己权衡。
-extern "C" [[noreturn]] void panic_v2(const char* fmt, ...)
-    __attribute__((format(printf, 1, 2)));
+extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2*ctx,const char* fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+
+// ════════════════════════════════════════════════════════════════
+// SMP panic：per-CPU 证据槽
+//   索引 = processor_id（不是 x2apic id）。由 exec_env_prepare 在
+//   logical_processor_count 落账后的第一时刻分配（panic_slots_init）。
+//   只依赖「堆 + 核数」两件事，不依赖调度器 / 中断 / 分配器之后的状态。
+// ════════════════════════════════════════════════════════════════
+struct panic_cpu_slot {
+    panic_context::x64_context ctx;   // 现场（ctx 合法才填，见 ctx_is_plausible）
+    uint8_t  flags;                   // 单调 OR 位掩码，唯一发布点
+    char     will[512];               // 自己的遗言（含 NUL 位）
+};
+
+// flags 只增不减，一律 __atomic_fetch_or。
+//   HALTED —— 「已进入不可返回停车道，除本槽外不再碰任何内存」。先置（良民证）。
+//   FILLED —— 「本槽 ctx / will 已写完」。后置，读方据此才可读 ctx/will。
+// 读方纪律：HALTED 是「安全」判据；FILLED 是「可读」判据。两者不可混用。
+constexpr uint8_t PANIC_SLOT_HALTED = 1u << 0;
+constexpr uint8_t PANIC_SLOT_FILLED = 1u << 1;
+
+extern panic_cpu_slot* g_panic_slots;   // 长度 = g_panic_ncpu；nullptr = 未就绪
+extern uint32_t        g_panic_ncpu;
+
+// 唯一胜负真相源：0 = 无 panic；非 0 = 已有 panic，值为「赢家 pid + 1」。
+// 只用 __atomic_* 访问。kernel_state / GlobalKernelStatus 不参与胜负判定。
+extern volatile uint32_t g_panic_owner;
+
+// 分配槽数组；成功 true。调用方失败时必须 boot_halt（fail-closed）。
+bool panic_slots_init(uint32_t ncpu);

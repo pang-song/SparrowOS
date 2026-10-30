@@ -1,11 +1,121 @@
 #include "boot/panic_v2.h"
 #include "abi/boot.h"
 #include "abi/panic_v2.h"
-#include "arch/x86_64/cpuid_intel.h"   // query_x2apicid()
+#include "arch/x86_64/cpuid_intel.h"                       // query_x2apicid()
+#include "arch/x86_64/Interrupt_system/loacl_processor.h"  // fast_get_processor_id()
+#include "arch/x86_64/abi/GS_complex.h"                    // gs_complex_t
+#include "arch/x86_64/abi/GS_Slots_index_definitions.h"    // PROCESSOR_ID_GS_INDEX
+#include "arch/x86_64/core_hardwares/serial_port.h"        // polling_puts
+#include "panic.h"                    // panic_context::x64_context / panic_frame()
 #include "init/init_fatal.h"
 #include "abi/src_loc.h"
-#include "log/vprintkv2.h"             // klog::vprintkv2（三世界共用的唯一 formatter）
+#include "log/vprintkv2.h"
+#include "memory/kpoolmemmgr.h"       // operator new[]（槽数组分配）
 #include <cstdarg>
+
+// 全局（常量初始化，无动态构造）
+panic_cpu_slot* g_panic_slots = nullptr;
+uint32_t        g_panic_ncpu  = 0;
+volatile uint32_t g_panic_owner = 0;
+
+// g_gs_by_apicid 由 Processor/APs_bringup.cpp 定义（头里只有无长度版本）。
+// 长度由同一文件在本跳导出，供槽索引做边界检查。
+// 注：这两条声明放在匿名 namespace 之外 —— 匿名 namespace 会给名字内部链接，
+//     与 APs_bringup.cpp 的外部定义对不上（链接期未定义引用）。
+extern gs_complex_t** g_gs_by_apicid;
+extern uint32_t       g_gs_by_apicid_count;
+
+extern "C" void panic_trampoline(void);   // .panic_trampoline 段（低半恒等，0x80000）
+
+namespace {
+phyaddr_t g_bbs_pa       = 0;
+vaddr_t   g_kernel_phyacc = 0;
+vaddr_t   g_panic_phyacc  = 0;
+
+// 槽索引不能依赖 GS：GS 正是 panic 现场最可能被毁的东西。
+// x2APIC ID 走 rdmsr，是唯一可信来源；再由 g_gs_by_apicid 换 processor_id。
+uint32_t self_pid_robust()
+{
+    const uint32_t apic = query_x2apicid();
+    if (g_gs_by_apicid != nullptr && apic < g_gs_by_apicid_count) {
+        gs_complex_t* cx = g_gs_by_apicid[apic];
+        if (cx != nullptr)
+            return (uint32_t)(cx->slots[PROCESSOR_ID_GS_INDEX] & 0xFFFFFFFFu);
+    }
+    return fast_get_processor_id();
+}
+
+bool ctx_is_plausible(const x64_standard_context_v2* c)
+{
+    if (c == nullptr) return false;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(c);
+    if (p < 0xFFFF800000000000ULL) return false;   // 内核高半
+    if ((p & 0x7u) != 0) return false;             // 8 字节对齐
+    return true;
+}
+
+[[noreturn]] void park_forever()
+{
+    for (;;) asm volatile("cli; hlt");
+}
+
+// panic 打印：只走串口轮询（无锁、无后端、无日志环），CRLF 自己补。
+uint32_t cstr_len(const char* s, uint32_t cap)
+{
+    uint32_t n = 0;
+    while (n < cap && s[n] != '\0') ++n;
+    return n;
+}
+void pp_puts(const char* s) { polling_puts(s, cstr_len(s, 4096)); }
+// 定长版本：槽里的 will 只有 512 字节，越界读会把相邻槽一起拖进串口。
+void pp_puts_n(const char* s, uint32_t cap) { polling_puts(s, cstr_len(s, cap)); }
+
+void pp_printf(const char* fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    va_end(ap);
+    pp_puts(buf);
+}
+
+void report_slots(uint32_t me)
+{
+    for (uint32_t i = 0; i < g_panic_ncpu; ++i) {
+        const panic_cpu_slot* s = &g_panic_slots[i];
+        const uint8_t f = __atomic_load_n(&s->flags, __ATOMIC_ACQUIRE);
+        if (f == 0 && i != me) continue;
+        if (f & PANIC_SLOT_FILLED) {
+            // 有现场：打完整一行
+            pp_printf("[panic] cpu=%u %s%sFILLED rip=0x%llx cr2=0x%llx cr3=0x%llx\r\n",
+                      (unsigned)i,
+                      (i == me) ? "WINNER " : "LOSER ",
+                      (f & PANIC_SLOT_HALTED) ? "HALTED " : "",
+                      (unsigned long long)s->ctx.rip,
+                      (unsigned long long)s->ctx.cr2,
+                      (unsigned long long)s->ctx.cr3);
+            pp_puts("[panic]   will: ");
+            pp_puts_n(s->will, (uint32_t)sizeof(s->will));
+            pp_puts("\r\n");
+        } else {
+            // 只挂了牌没写完：这行本身就是证据（它挂完牌就死了），别打零现场冒充
+            pp_printf("[panic] cpu=%u %sHALTED no-ctx (died before will was written)\r\n",
+                      (unsigned)i, (i == me) ? "WINNER " : "LOSER ");
+        }
+    }
+}
+}  // namespace
+
+bool panic_slots_init(uint32_t ncpu)
+{
+    if (g_panic_slots != nullptr) return true;
+    if (ncpu == 0) return false;
+    g_panic_slots = new panic_cpu_slot[ncpu]();   // 括号别省：flags / will 必须归零
+    if (g_panic_slots == nullptr) return false;
+    g_panic_ncpu = ncpu;
+    return true;
+}
 
 // ============================================================================
 // kernel.elf 侧 panic 发动（MVP）
@@ -18,14 +128,6 @@
 //   g_panic_phyacc  —— panic 世界的物理访问窗口基址（MVP = 0 恒等），
 //                      作为 panic.elf 入口 arg1。
 // ============================================================================
-
-namespace {
-phyaddr_t g_bbs_pa       = 0;
-vaddr_t   g_kernel_phyacc = 0;
-vaddr_t   g_panic_phyacc  = 0;
-}
-
-extern "C" void panic_trampoline(void);   // .panic_trampoline 段（低半恒等，0x80000）
 
 extern "C" void panic_v2_prepare(void* pkg_raw, uint64_t window_vbase)
 {
@@ -47,42 +149,68 @@ extern "C" void panic_v2_prepare(void* pkg_raw, uint64_t window_vbase)
         init_fatal::halt(SRC_LOC());
 }
 
-extern "C" [[noreturn]] void panic_v2(const char* fmt, ...)
+extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* fmt, ...)
 {
     asm volatile("cli" ::: "memory");
 
+    const uint32_t me = self_pid_robust();
+    if (g_panic_slots == nullptr || me >= g_panic_ncpu)
+        park_forever();                        // 槽未就绪：不跳（跳过去也读不到）
+
+    panic_cpu_slot* mine = &g_panic_slots[me];
+
+    // ── 抢赢家：唯一真相源 ──
+    uint32_t expect = 0;
+    const bool winner =
+        __atomic_compare_exchange_n(&g_panic_owner, &expect, me + 1,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+
+    if (!winner) {
+        // ── 败犬：先挂牌（良民证），再写自己的现场，然后停车，永不返回 ──
+        if (__atomic_fetch_or(&mine->flags, PANIC_SLOT_HALTED, __ATOMIC_ACQ_REL)
+                & PANIC_SLOT_HALTED)
+            park_forever();                    // 重入：挂过牌了，不再格式化（防坏栈死循环）
+        if (ctx_is_plausible(ctx)) panic_frame(ctx, &mine->ctx);
+        if (fmt) {
+            va_list ap; va_start(ap, fmt);
+            klog::vprintkv2(fmt, ap, mine->will, (uint32_t)sizeof(mine->will));
+            va_end(ap);
+        } else {
+            mine->will[0] = '\0';
+        }
+        __atomic_store_n(&mine->flags,
+                         (uint8_t)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
+        park_forever();
+    }
+
+    // ── 赢家：先保命（现场 + 遗言），再动世界 ──
     auto* bbs = g_bbs_pa ? reinterpret_cast<panic_bbs_t*>(g_kernel_phyacc + g_bbs_pa)
                          : nullptr;
     if (bbs == nullptr || bbs->magic != PANIC_BBS_MAGIC ||
-        bbs->version != PANIC_BBS_VERSION) {
-        // 没有可信 bbs：不跳（跳过去也读不到参数），静默停机。
-        for (;;) asm volatile("hlt");
-    }
+        bbs->version != PANIC_BBS_VERSION)
+        park_forever();
 
-    // ── 遗言：fmt + ... → klog::vprintkv2 直接格式化进 bbs->will ──
-    //    will 本身（512 字节含 NUL 位）就是缓冲：vprintkv2 保证 NUL 结尾、
-    //    超限截断（snprintf 语义），无需再抄一遍；panic 现场不做多余 memcpy。
+    if (ctx_is_plausible(ctx)) panic_frame(ctx, &mine->ctx);
+
     if (fmt) {
-        va_list ap;
-        va_start(ap, fmt);
-        klog::vprintkv2(fmt, ap, bbs->will, sizeof(bbs->will));
+        va_list ap; va_start(ap, fmt);
+        klog::vprintkv2(fmt, ap, bbs->will, (uint32_t)sizeof(bbs->will));
         va_end(ap);
     } else {
         bbs->will[0] = '\0';
     }
-
-    // ── 吹哨方 ──
+    for (uint32_t i = 0; i < sizeof(mine->will); ++i) mine->will[i] = bbs->will[i];
     bbs->whistle_blowser_x2apic_id = query_x2apicid();
+    __atomic_store_n(&mine->flags,
+                     (uint8_t)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
 
+    report_slots(me);          // 点卯：串口单写者
+
+    // ── 跳低半蹦床（保持原实现不变）──
     const uint64_t root  = bbs->panic_table_root;
     const uint64_t entry = bbs->panic_img_entry_addr;
-    if (root == 0 || entry == 0) {
-        for (;;) asm volatile("hlt");
-    }
+    if (root == 0 || entry == 0) park_forever();
 
-    // ── 跳低半蹦床：rdi=bbs_pa(arg0) rsi=panic 窗口(arg1)
-    //    rax=panic root cr3        rcx=panic.elf 入口
-    //    蹦床只做：cli → 清 PGE → mov cr3 → jmp rcx；不碰栈。 ──
     const uint64_t tramp = reinterpret_cast<uint64_t>(&panic_trampoline);
     asm volatile(
         "mov %0, %%rdi\n"

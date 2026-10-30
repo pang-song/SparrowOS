@@ -18,6 +18,7 @@
 #include "debug/kptrace.h"
 #include "log/init_printk.h"          // kernel 启动期日志面层（kio::kout 接替者）
 #include "boot/boot_cfg.h"           // 启动期 override 字典
+#include "boot/panic_v2.h"           // SMP panic 证据槽（per-CPU）
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "KImage_Introspection.h"
 
@@ -62,6 +63,12 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     // 一等字段：phymem_segments 复制到堆（焚包后仍有效）
     logical_processor_count = an->logical_processor_count;
     phymem_segments_count = an->phymem_segment_count;
+
+    // ── SMP panic 证据槽：堆 + 核数两件事一齐就绪的第一时刻 ──
+    // 早于 APs_bringup，早于任何走 panic_v2 的路径；分配失败 fail-closed。
+    if (logical_processor_count == 0) boot_halt(SRC_LOC());
+    if (!panic_slots_init(logical_processor_count)) boot_halt(SRC_LOC());
+
     if (phymem_segments_count) {
         phymem_segments = new phymem_segment[phymem_segments_count];
         ksystemramcpy(an->phymem_segments, phymem_segments,

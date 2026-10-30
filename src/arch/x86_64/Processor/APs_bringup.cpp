@@ -15,6 +15,9 @@
  * 由 ap_init_one_by_one 的第一遍扫描分配，第二遍填值。
  * AP 查表：g_gs_by_apicid[query_x2apicid()] → 自己的 gs_complex_t */
 gs_complex_t** g_gs_by_apicid = nullptr;
+// 映射表长度（x2APIC ID 上界 + 1）：供 panic 槽索引做边界检查，
+// 避免 panic 路径拿着未校验的 x2APIC ID 去索引映射表。
+uint32_t g_gs_by_apicid_count = 0;
 extern vm_interval conjucnt_GSs;
 /* 辅助：遍历 MADT 处理器链表 */
 static void walk_processors(void (*cb)(const APICtb_analyzed_structures::processor_x64_lapic_struct&, void*), void* ctx) {
@@ -95,6 +98,7 @@ extern "C" KURD_t ap_init_one_by_one()
     /* ── 分配映射表 ───────────────────────────────────────────────── */
     uint32_t gs_array_size = max_apicid + 1;
     g_gs_by_apicid = new gs_complex_t*[gs_array_size]();
+    g_gs_by_apicid_count = gs_array_size;
     init_printk("APs_bringup: g_gs_by_apicid[%u], max_apicid=0x%lx",
                 (unsigned)gs_array_size, (unsigned long)max_apicid);
 

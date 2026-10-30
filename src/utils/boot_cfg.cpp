@@ -70,7 +70,7 @@ uint32_t apply_record(uint16_t key, uint64_t value, const char* str)
             g_boot_cfg.init_log_gop = (value != 0);
             return 1;
         case BOOT_CFG_KEY_PANIC_MVP:
-            g_boot_cfg.panic_mvp = (value != 0);
+            g_boot_cfg.panic_mvp = (uint8_t)(value > 4 ? 0 : value);
             return 1;
         default:
             return 0;   // 未知键：忽略（前向兼容）

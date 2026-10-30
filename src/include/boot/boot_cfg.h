@@ -121,7 +121,7 @@ struct boot_cfg_t {
     char        leave_with_log_target_uuid[BOOT_CFG_UUID_STR_MAX + 1]; // RavenFS volume UUID 文本
     bool        leave_with_log_dump_full_ram; // init.leave_with_log.dump_full_ram：0/1
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
-    bool        panic_mvp;       // panic.mvp：kernel_start 冒烟触发（MVP）
+    uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // uint8_t fpa_strategy; // 保留（未接线）
 };
 
@@ -138,7 +138,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_target_uuid = { 0 },
     .leave_with_log_dump_full_ram = false,
     .init_log_gop = false,
-    .panic_mvp = false,
+    .panic_mvp = 0,
 };
 
 // 活体：常量初始化（无动态构造）。boot_cfg_load() 先归默认再逐键覆盖。
