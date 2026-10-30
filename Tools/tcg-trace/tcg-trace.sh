@@ -34,6 +34,8 @@
 #                    物理, 只 RAM, 含全 CPU 寄存器）→ <tag>.vmcore（建议首选）
 #     --mkcore       在 vmcore 基础上合成【虚拟视角 GDB core】→ <tag>.core
 #                    （隐含 --dump-vmcore；单根 kspace_up_half + 附 .map-report.txt）
+#     --screendump   停止时抓一张画面 → <tag>.ppm（QMP screendump，-display none 下
+#                    同样可用）。用途：证明 panic.elf 的 GOP 后端真的把字画到了屏上
 #     --selfcheck    只校验 QEMU_BIN 是否带 ioport80 魔法断点补丁（不启动 VM）；
 #                    通过 ⇒ guest outb(0x80,0xDB) 能让整机暂停、可 dump。
 #     -h|--help
@@ -61,7 +63,7 @@ D_CATS='in_asm,int,guest_errors,unimp,cpu_reset,pcall'
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 
 OUTDIR=""; TAG="trace"; TIMEOUT=90; CAP_GB=3; STOP_ON='PANIC|##KSH_READY##|#WF#'; REPEAT=1
-DUMP_ALWAYS=0; DUMP_VMCORE=0; DO_MKCORE=0; DO_SELFCHECK=0; DUMP_ONLY_FAULT=0; SKIP_NOISE_RE=""
+DUMP_ALWAYS=0; DUMP_VMCORE=0; DO_MKCORE=0; DO_SELFCHECK=0; DUMP_ONLY_FAULT=0; SKIP_NOISE_RE=""; DUMP_SCREEN=0
 FWCFG_ARG=()
 
 usage() { awk 'NR==1{next} /^set /{exit} {print}' "$0"; exit "${1:-0}"; }
@@ -81,6 +83,7 @@ while [ $# -gt 0 ]; do
     --dump-fault-only) DUMP_ONLY_FAULT=1;;
     --dump-vmcore) DUMP_VMCORE=1;;
     --mkcore)      DO_MKCORE=1; DUMP_VMCORE=1;;
+    --screendump)  DUMP_SCREEN=1;;
     --selfcheck)   DO_SELFCHECK=1;;
     -h|--help) usage 0;;
     *) echo "未知参数: $1" >&2; usage 1;;
@@ -159,9 +162,11 @@ run_one() {
   local tag="$1" tr="$OUTDIR/$1.trace" ser="$OUTDIR/$1.serial"
   local cap=$(( CAP_GB * 1024 * 1024 * 1024 ))
   local qsock="$OUTDIR/$1.qmp"
-  # 仅转储时才挂 QMP（避免非转储轮被多一个 chardev 扰动 TCG 交织）
+  # 仅转储/抓图时才挂 QMP（避免非转储轮被多一个 chardev 扰动 TCG 交织）
   local qmp_arg=()
-  if [ "$DUMP_VMCORE" -gt 0 ]; then rm -f "$qsock"; qmp_arg=(-qmp "unix:$qsock,server=on,wait=off"); fi
+  if [ "$DUMP_VMCORE" -gt 0 ] || [ "$DUMP_SCREEN" -gt 0 ]; then
+    rm -f "$qsock"; qmp_arg=(-qmp "unix:$qsock,server=on,wait=off")
+  fi
   stage_esp
   "$QEMU_BIN" \
     -no-reboot -bios "$VM/OVMF.fd" -smp "$SMP" \
@@ -226,6 +231,16 @@ run_one() {
   #    STOP ⇒ 它不会自行退出，会把唯一的 QMP 槽一直占着）。
   if [ -n "$wpid" ]; then kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""; sleep 0.3; fi
 
+  # ── 画面：QMP screendump（stop → 抓 PPM → cont；不改变后续行为）──
+  local ppm="-"
+  if [ "$DUMP_SCREEN" -gt 0 ] && [ "${#qmp_arg[@]}" -gt 0 ]; then
+    if python3 "$SELF_DIR/qmp-screendump.py" "$qsock" "$OUTDIR/$1.ppm" 2>&1 | sed 's/^/  /'; then
+      ppm="$(du -h "$OUTDIR/$1.ppm" 2>/dev/null | cut -f1)"
+    else
+      ppm="DUMPFAIL"; rm -f "$OUTDIR/$1.ppm"
+    fi
+  fi
+
   # ── 官方 vmcore：dump-guest-memory（自带 stop/resume；只 RAM + 全 CPU 寄存器）──
   local vmcore="-" core="-"
   if [ "$DUMP_VMCORE" -gt 0 ]; then
@@ -252,10 +267,10 @@ run_one() {
   [ -n "$wpid" ] && kill "$wpid" 2>/dev/null
   rm -f "$qsock" "$flag"
 
-  printf 'TAG=%s RESULT=%s REASON=%s ELAPSED=%ss TRACE=%s LINES=%s SERIAL=%s VMCORE=%s CORE=%s\n' \
+  printf 'TAG=%s RESULT=%s REASON=%s ELAPSED=%ss TRACE=%s LINES=%s SERIAL=%s VMCORE=%s CORE=%s PPM=%s\n' \
     "$tag" "$res" "$reason" "$el" \
     "$(du -h "$tr" 2>/dev/null | cut -f1)" \
-    "$(wc -l <"$tr" 2>/dev/null || echo 0)" "$ser" "$vmcore" "$core"
+    "$(wc -l <"$tr" 2>/dev/null || echo 0)" "$ser" "$vmcore" "$core" "$ppm"
   case "$res" in KSHELL|OTHER|NOISE) return 0;; *) return 10;; esac
 }
 
