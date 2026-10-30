@@ -6,6 +6,7 @@
 #include "memory/main_phyaddr_access_window.h"
 #include "memory/pgtable_page.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 #include "util/OS_utils.h"
 #include "ktime.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
@@ -373,15 +374,9 @@ KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
         while (confirmed < nproc) {
             if (ktime::get_microsecond_stamp() >= deadline) {
                 fatal.reason = COMMON_FATAL_REASONS::TLB_SHOOTDOWN_TIMEOUT;
-                panic_info_inshort inshort{
-                    .is_bug = true, .is_policy = true,
-                    .is_hw_fault = false, .is_mem_corruption = false,
-                    .is_escalated = false
-                };
-                Panic::panic(default_panic_behaviors_flags,
-                    (char*)"broadcast_invalidate_tlb: deadline exceeded",
-                    nullptr, &inshort, kurd_get_raw(fatal));
-                __builtin_unreachable();
+                panic_v2(nullptr,
+                    "broadcast_invalidate_tlb: deadline exceeded kurd=0x%llx",
+                    (unsigned long long)kurd_get_raw(fatal));
             }
 
             bool made_progress = false;
@@ -785,20 +780,8 @@ void* operator new(size_t size) {
     KURD_t kurd;
     void* result= __wrapped_heap_alloc(size,&kurd,default_flags);
     if(error_kurd(kurd)||result==nullptr){
-        panic_info_inshort inshort={
-            .is_bug=false,
-            .is_policy=true,
-            .is_hw_fault=false,
-            .is_mem_corruption=false,
-            .is_escalated=false
-        };
-        Panic::panic(
-            default_panic_behaviors_flags,
-            "new operator failed",
-            nullptr,
-            &inshort,
-            kurd_get_raw(kurd)
-        );
+        panic_v2(nullptr, "new operator failed kurd=0x%llx",
+                 (unsigned long long)kurd_get_raw(kurd));
     }
     return result;
 }
@@ -808,20 +791,8 @@ void *operator new(size_t size, alloc_flags_t flags)
     KURD_t kurd;
     void* result= __wrapped_heap_alloc(size,&kurd,flags);
     if(error_kurd(kurd)||result==nullptr){
-        panic_info_inshort inshort={
-            .is_bug=false,
-            .is_policy=true,
-            .is_hw_fault=false,
-            .is_mem_corruption=false,
-            .is_escalated=false
-        };
-        Panic::panic(
-            default_panic_behaviors_flags,
-            "new operator failed",
-            nullptr,
-            &inshort,
-            kurd_get_raw(kurd)
-        );
+        panic_v2(nullptr, "new operator failed kurd=0x%llx",
+                 (unsigned long long)kurd_get_raw(kurd));
     }
     return result;
 }
@@ -830,20 +801,8 @@ void *operator new[](size_t size)
     KURD_t kurd;
     void* result= kpoolmemmgr_t::kalloc(size,kurd,default_flags);
     if(error_kurd(kurd)||result==nullptr){
-        panic_info_inshort inshort={
-            .is_bug=false,
-            .is_policy=true,
-            .is_hw_fault=false,
-            .is_mem_corruption=false,
-            .is_escalated=false
-        };
-        Panic::panic(
-            default_panic_behaviors_flags,
-            "new operator failed",
-            nullptr,
-            &inshort,
-            kurd_get_raw(kurd)
-        );
+        panic_v2(nullptr, "new operator failed kurd=0x%llx",
+                 (unsigned long long)kurd_get_raw(kurd));
     }
     return result;
 }
@@ -853,20 +812,8 @@ void *operator new[](size_t size, alloc_flags_t flags)
     KURD_t kurd;
     void* result= __wrapped_heap_alloc(size,&kurd,flags);
     if(error_kurd(kurd)||result==nullptr){
-        panic_info_inshort inshort={
-            .is_bug=false,
-            .is_policy=true,
-            .is_hw_fault=false,
-            .is_mem_corruption=false,
-            .is_escalated=false
-        };
-        Panic::panic(
-            default_panic_behaviors_flags,
-            "new operator failed",
-            nullptr,
-            &inshort,
-            kurd_get_raw(kurd)
-        );
+        panic_v2(nullptr, "new operator failed kurd=0x%llx",
+                 (unsigned long long)kurd_get_raw(kurd));
     }
     return result;
 }

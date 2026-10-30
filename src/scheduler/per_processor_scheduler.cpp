@@ -6,6 +6,7 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "log/printk.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：自证指纹 / 面包屑 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
 #include "arch/x86_64/mem_init.h"     // logical_processor_count
@@ -82,38 +83,14 @@ static inline KURD_t make_sched_set_state_fatal()
 
 static inline void panic_with_kurd(x64_standard_context_v2 *frame, KURD_t kurd)
 {
-    panic_info_inshort inshort{
-        .is_bug = true,
-        .is_policy = true,
-        .is_hw_fault = false,
-        .is_mem_corruption = false,
-        .is_escalated = false
-    };
-    panic_context::x64_context panic_ctx;
-    panic_frame(frame, &panic_ctx);
-    Panic::panic(default_panic_behaviors_flags,
-        nullptr,
-        &panic_ctx,
-        &inshort,
-        kurd_get_raw(kurd)
-    );
+    panic_v2(frame, "per_processor_scheduler: fatal scheduler error kurd=0x%llx",
+             (unsigned long long)kurd_get_raw(kurd));
 }
 
 static inline void panic_with_kurd(KURD_t kurd)
 {
-    panic_info_inshort inshort{
-        .is_bug = true,
-        .is_policy = true,
-        .is_hw_fault = false,
-        .is_mem_corruption = false,
-        .is_escalated = false
-    };
-    Panic::panic(default_panic_behaviors_flags,
-        nullptr,
-        nullptr,
-        &inshort,
-        kurd_get_raw(kurd)
-    );
+    panic_v2(nullptr, "per_processor_scheduler: fatal scheduler error kurd=0x%llx",
+             (unsigned long long)kurd_get_raw(kurd));
 }
 
 } // namespace

@@ -12,6 +12,7 @@
 #include "log/printk.h"
 #include "ktime.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 void x2apic::x2apic_driver::raw_config_timer(timer_lvt_entry entry)
 {
     wrmsr_func(msr::apic::IA32_X2APIC_LVT_TIMER,entry.raw);
@@ -126,12 +127,9 @@ void x2apic::lapic_timer_tsc_ddline::processor_regist()
     interrupt_token_t token = { 0, 0, lapic_timer_stub_enter };
     uint8_t vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &kurd);
     if (vec == 0xff||error_kurd(kurd)) {
-        panic_context::x64_context ctx = {};
-        panic_info_inshort info = { .is_bug = 1, .is_policy = 0, .is_hw_fault = 0,
-                                    .is_mem_corruption = 0, .is_escalated = 0 };
-        Panic::panic(default_panic_behaviors_flags,
-            (char*)"lapic_timer_tsc_ddline::processor_regist: vec alloc failed",
-            &ctx, &info, kurd_get_raw(kurd));
+        panic_v2(nullptr,
+                 "lapic_timer_tsc_ddline::processor_regist: vec alloc failed kurd=0x%llx",
+                 (unsigned long long)kurd_get_raw(kurd));
     }
     timer_lvt_entry ddl=ddline_timer;
     ddl.param.vector=vec;
@@ -172,12 +170,9 @@ void x2apic::lapic_error_handler::processor_regist()
     uint8_t vec = out_interrupt_vec_alloc(&token,
                                           fast_get_processor_id(), &kurd);
     if (vec == 0xff||error_kurd(kurd)) {
-        panic_context::x64_context ctx = {};
-        panic_info_inshort info = { .is_bug = 1, .is_policy = 0, .is_hw_fault = 0,
-                                    .is_mem_corruption = 0, .is_escalated = 0 };
-        Panic::panic(default_panic_behaviors_flags,
-            (char*)"lapic_error_handler::processor_regist: vec alloc failed",
-            &ctx, &info, kurd_get_raw(kurd));
+        panic_v2(nullptr,
+                 "lapic_error_handler::processor_regist: vec alloc failed kurd=0x%llx",
+                 (unsigned long long)kurd_get_raw(kurd));
     }
     lvt_error_entry entry;
     entry.raw = 0;

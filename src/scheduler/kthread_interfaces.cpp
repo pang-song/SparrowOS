@@ -23,6 +23,7 @@
 #include "Scheduler/bq_system.h"
 #include "Scheduler/task_pool.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -65,38 +66,16 @@ static inline KURD_t make_kthreads_set_state_fatal()
 
 static inline void panic_with_kurd(x64_standard_context_v2 *frame, KURD_t kurd,char*message=nullptr)
 {
-    panic_info_inshort inshort{
-        .is_bug = true,
-        .is_policy = true,
-        .is_hw_fault = false,
-        .is_mem_corruption = false,
-        .is_escalated = false
-    };
-    panic_context::x64_context panic_ctx;
-    panic_frame(frame, &panic_ctx);
-    Panic::panic(default_panic_behaviors_flags,
-        message,
-        &panic_ctx,
-        &inshort,
-        kurd_get_raw(kurd)
-    );
+    panic_v2(frame, "%s kurd=0x%llx",
+             (message ? message : "(no message)"),
+             (unsigned long long)kurd_get_raw(kurd));
 }
 
 static inline void panic_with_kurd(KURD_t kurd,char*message=nullptr)
 {
-    panic_info_inshort inshort{
-        .is_bug = true,
-        .is_policy = true,
-        .is_hw_fault = false,
-        .is_mem_corruption = false,
-        .is_escalated = false
-    };
-    Panic::panic(default_panic_behaviors_flags,
-        message,
-        nullptr,
-        &inshort,
-        kurd_get_raw(kurd)
-    );
+    panic_v2(nullptr, "%s kurd=0x%llx",
+             (message ? message : "(no message)"),
+             (unsigned long long)kurd_get_raw(kurd));
 }
 } // namespace
 void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task* task_ptr)

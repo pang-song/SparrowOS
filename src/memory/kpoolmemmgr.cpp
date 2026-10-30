@@ -3,6 +3,7 @@
 #include "abi/os_error_definitions.h"
 #include "log/printk.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 #include "memory/kpoolmemmgr.h"
 #ifdef TEST_MODE
 #include <sys/mman.h>
@@ -320,7 +321,7 @@ void kpoolmemmgr_t::kfree(void* ptr)
     if (contain.result == result_code::FATAL && contain.level == level_code::FATAL) {
         pr_err("kpoolmemmgr_t::kfree: METADATA_DESTROYED at 0x%llx\n",
                (unsigned long long)(uintptr_t)ptr);
-        panic_info_inshort inshort = { .is_bug=false, .is_policy=true, .is_hw_fault=false, .is_mem_corruption=true, .is_escalated=false };
-        Panic::panic(default_panic_behaviors_flags, "kfree: metadata corrupted", nullptr, &inshort, kurd_get_raw(contain));
+        panic_v2(nullptr, "kfree: metadata corrupted kurd=0x%llx",
+                 (unsigned long long)kurd_get_raw(contain));
     }
 }

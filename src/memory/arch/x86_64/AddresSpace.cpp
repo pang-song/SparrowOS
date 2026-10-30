@@ -14,6 +14,7 @@
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "ktime.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 extern uint32_t logical_processor_count;
 AddressSpace*gKernelSpace;
 using namespace MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS;
@@ -1266,15 +1267,9 @@ extern "C" void utlb_invalidate_ipis(uspace_tlb_shutdown_infopak* pak)
                 module_code::MEMORY, 0, 0,
                 level_code::FATAL, err_domain::CORE_MODULE);
             fatal.reason = 1;
-            panic_info_inshort inshort = {
-                .is_bug = true, .is_policy = true,
-                .is_hw_fault = false, .is_mem_corruption = false,
-                .is_escalated = false
-            };
-            Panic::panic(default_panic_behaviors_flags,
-                (char*)"utlb_invalidate_ipis: 50ms deadline exceeded",
-                nullptr, &inshort, kurd_get_raw(fatal));
-            __builtin_unreachable();
+            panic_v2(nullptr,
+                     "utlb_invalidate_ipis: 50ms deadline exceeded kurd=0x%llx",
+                     (unsigned long long)kurd_get_raw(fatal));
         }
 
         bool made_progress = false;

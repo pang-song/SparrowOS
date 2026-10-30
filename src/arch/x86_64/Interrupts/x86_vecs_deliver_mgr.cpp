@@ -752,15 +752,10 @@ static inline void ipi_rpc_context_assert(const char* who)
 {
     if (local_irq_enabled())
         return;
-    panic_info_inshort inshort{
-        .is_bug = true, .is_policy = true,
-        .is_hw_fault = false, .is_mem_corruption = false,
-        .is_escalated = false
-    };
     KURD_t fatal = demux_default_fatal();
-    Panic::panic(default_panic_behaviors_flags, (char*)who, nullptr, &inshort,
-                 kurd_get_raw(fatal));
-    __builtin_unreachable();
+    panic_v2(nullptr, "%s kurd=0x%llx",
+             (who ? who : "(no message)"),
+             (unsigned long long)kurd_get_raw(fatal));
 }
 
 /* ===================================================================

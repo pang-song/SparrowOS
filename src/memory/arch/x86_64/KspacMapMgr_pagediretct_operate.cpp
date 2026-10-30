@@ -11,6 +11,7 @@
 #include "util/OS_utils.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "debug/kptrace.h"
 #include "log/printk.h"
@@ -225,20 +226,12 @@ void KspacePageTable::invalidate_seg()
     constexpr uint32_t _4KB_SIZE = 0x1000;
     constexpr uint32_t _2MB_SIZE = 1ULL << 21;
     constexpr uint32_t _1GB_SIZE = 1ULL << 30;
-    panic_info_inshort in_short{
-        .is_bug =true,
-        .is_policy =true,
-        .is_hw_fault=false,
-        .is_mem_corruption=false,
-        .is_escalated=false,
-    };
     if (shared_inval_kspace_VMentry_info.is_package_valid == false) {
         pr_err("[KERNEL] invalid_kspace_VMentry_handler: stared_inval_kspace_VMentry_info is invalid\n");
         fail.reason = invalidate_tlb_results::FAIL_REASONS::REASON_CODE_BAD_VM_ENTRY;
-        Panic::panic(default_panic_behaviors_flags,
-            "invalid_k space_VMentry_handler: stared_inval_kspace_VMentry_info is invalid",
-        nullptr,&in_short,kurd_get_raw(fail));
-        return;
+        panic_v2(nullptr,
+            "invalid_k space_VMentry_handler: stared_inval_kspace_VMentry_info is invalid kurd=0x%llx",
+            (unsigned long long)kurd_get_raw(fail));
     }
     
     for (uint8_t i = 0; i < 5; i++) {
@@ -271,10 +264,9 @@ void KspacePageTable::invalidate_seg()
                 pr_err("[KERNEL] invalid_kspace_VMentry_handler: invalid page size in kspace_VMentry_info\n");
                 asm volatile("sti");
                 fatal.reason = invalidate_tlb_results::FATAL_REASONS::REASON_CODE_INVALID_PAGE_SIZE;
-                Panic::panic(default_panic_behaviors_flags,
-            "invalid_k space_VMentry_handler: stared_inval_kspace_VMentry_info is invalid",
-        nullptr,&in_short,kurd_get_raw(fatal));
-                return;  // 添加 return 避免继续执行
+                panic_v2(nullptr,
+                    "invalid_k space_VMentry_handler: invalid page size in kspace_VMentry_info kurd=0x%llx",
+                    (unsigned long long)kurd_get_raw(fatal));
         }
     }
     

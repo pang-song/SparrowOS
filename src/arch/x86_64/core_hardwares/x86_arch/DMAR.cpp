@@ -8,6 +8,9 @@
 #include "arch/x86_64/abi/pt_regs.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "log/printk.h"
+#include "log/init_printk.h"
+#include "init/init_fatal.h"
+#include "abi/src_loc.h"
 #include "global_controls.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/phyaddr_accessor.h"
@@ -221,12 +224,10 @@ dmar::driver::driver(acpi::DRHD_table *drhd)
     regs_interval.vpn = regs_vaddr >> 12;
 
     if (error_kurd(kurd)) {
-        panic_info_inshort info = {
-            .is_bug=false, .is_policy=true,
-            .is_hw_fault=false, .is_mem_corruption=false, .is_escalated=false
-        };
-        Panic::panic(default_panic_behaviors_flags,
-            "DMAR: regs_vbase map fail", nullptr, &info, kurd_get_raw(kurd));
+        // 初始化期政策性失败：单线程、无运行时上下文，直接收尸，不走 Panic
+        init_printk("[FATAL] DMAR: regs_vbase map fail kurd=0x%lx",
+                    (unsigned long)kurd_get_raw(kurd));
+        init_fatal::halt(SRC_LOC());
     }
 
     command_disable_traslation();

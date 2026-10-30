@@ -4,6 +4,8 @@
 #include "panic.h"
 #include "log/printk.h"
 #include "log/init_printk.h"
+#include "init/init_fatal.h"
+#include "abi/src_loc.h"
 #define COMPILER_BARRIER() asm volatile("" ::: "memory")
 #define MEMORY_BARRIER() asm volatile("mfence" ::: "memory")
 #define MMIO_BARRIER() asm volatile("sfence" ::: "memory")  // 写屏障
@@ -28,14 +30,10 @@ ioapic_driver::ioapic_driver(APICtb_analyzed_structures::io_apic_structure *entr
     ioapic_regs_interval.vpn = ioapic_vaddr >> 12;
     //belonged_dmar=dmar::dmar_table[dmar::special_locations[dmar::ioapic_idx].dmar_id];
     if(error_kurd(kurd)){
-        panic_info_inshort info={
-            .is_bug=false,
-            .is_policy=true,
-            .is_hw_fault=false,
-            .is_mem_corruption=false,
-            .is_escalated=false
-        };
-        Panic::panic(default_panic_behaviors_flags,"IOAPIC: unable to map IOAPIC registers",nullptr,&info,kurd_get_raw(kurd));
+        // 初始化期政策性失败：单线程、无运行时上下文，直接收尸，不走 Panic
+        init_printk("[FATAL] IOAPIC: unable to map IOAPIC registers kurd=0x%lx",
+                    (unsigned long)kurd_get_raw(kurd));
+        init_fatal::halt(SRC_LOC());
     }
     
     // 初始化完成，保存 IOAPIC ID

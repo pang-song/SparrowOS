@@ -14,6 +14,7 @@
 #include "Scheduler/sched_handoff.h"   // [FIX-F4] 跨核 handoff 登记（唤醒前查“是否仍在跑”）
 #include "lib/rb_map.h"
 #include "panic.h"
+#include "boot/panic_v2.h"
 
 rb_map<bq_id_t,block_queue*> container;
 spinrwlock_cpp_t container_lock;
@@ -240,13 +241,9 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp, bool is_timeout)
         spinlock_interrupt_about_guard gs(target->sched_lock);
         KURD_t kurd = target->insert_ready_task(t, false);
         if (error_kurd(kurd)) {
-            panic_info_inshort inshort = {
-                .is_bug = true, .is_policy = true,
-                .is_hw_fault = false, .is_mem_corruption = false,
-                .is_escalated = false
-            };
-            Panic::panic(default_panic_behaviors_flags,
-                nullptr, nullptr, &inshort, kurd_get_raw(kurd));
+            panic_v2(nullptr,
+                "bq_system: insert_ready_task failed on target cpu kurd=0x%llx",
+                (unsigned long long)kurd_get_raw(kurd));
         }
     }
 }

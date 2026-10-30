@@ -98,15 +98,9 @@ void create_first_kthread(){
                 module_code::INTERRUPT, 0, 0,
                 level_code::FATAL, err_domain::CORE_MODULE);
             fatal.reason = static_cast<uint16_t>(rc);
-            panic_info_inshort inshort = {
-                .is_bug = true, .is_policy = true,
-                .is_hw_fault = false, .is_mem_corruption = false,
-                .is_escalated = false
-            };
-            Panic::panic(default_panic_behaviors_flags,
-                (char*)"create_first_kthread: AP start failed",
-                nullptr, &inshort, kurd_get_raw(fatal));
-            __builtin_unreachable();
+            panic_v2(nullptr,
+                     "create_first_kthread: AP start failed kurd=0x%llx",
+                     (unsigned long long)kurd_get_raw(fatal));
         }
     }
     
@@ -183,13 +177,9 @@ extern "C" void kernel_start()
     global_schedulers = (per_processor_scheduler*)__wrapped_pgs_valloc(
         &alloc_kurd, sched_pages, page_state_t::kernel_pinned, 12);
     if (!global_schedulers || error_kurd(alloc_kurd)) {
-        panic_info_inshort inshort = {
-            .is_bug = true, .is_policy = false,
-            .is_hw_fault = false, .is_mem_corruption = false,
-            .is_escalated = false
-        };
-        Panic::panic(default_panic_behaviors_flags,
-            "global_schedulers alloc failed", nullptr, &inshort, kurd_get_raw(alloc_kurd));
+        init_printk("[FATAL] global_schedulers alloc failed kurd=0x%lx",
+                    (unsigned long)kurd_get_raw(alloc_kurd));
+        init_fatal::halt(SRC_LOC());
     }
     for (uint32_t i = 0; i < logical_processor_count; i++) {
         new (&global_schedulers[i]) per_processor_scheduler();
@@ -209,14 +199,9 @@ extern "C" void kernel_start()
             IRQ_LOG_RING_BYTES, BUDDY_ALLOC_DEFAULT_FLAG,
             page_state_t::kernel_pinned, ring_kurd);
         if (ring_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(ring_kurd)) {
-            panic_info_inshort inshort = {
-                .is_bug = true, .is_policy = false,
-                .is_hw_fault = false, .is_mem_corruption = false,
-                .is_escalated = false
-            };
-            Panic::panic(default_panic_behaviors_flags,
-                (char*)"interrupt_log_ring: FPA alloc failed", nullptr, &inshort,
-                kurd_get_raw(ring_kurd));
+            init_printk("[FATAL] interrupt_log_ring: FPA alloc failed kurd=0x%lx",
+                        (unsigned long)kurd_get_raw(ring_kurd));
+            init_fatal::halt(SRC_LOC());
         }
         // 基址是物理地址 → 经主窗口（恒等窗口，pbase=0）换算成本 ELF 可访问 VA。
         DmesgRingBuffer_soul ring_soul = {
