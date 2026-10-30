@@ -50,7 +50,9 @@ struct panic_cpu_slot {
 // flags 只增不减，一律 __atomic_fetch_or。
 //   HALTED —— 「已进入不可返回停车道，除本槽外不再碰任何内存」。先置（良民证）。
 //   FILLED —— 「本槽 ctx / will 已写完」。后置，读方据此才可读 ctx/will。
-//   GATED  —— 「由中断公共门闩停住」（旁观核，没有遗言，也不该有）。
+//   GATED  —— 「被统一停车原语停住」（旁观核，没有遗言，也不该有）。
+//              注意：不只门闩会置它 —— IPI_HALT / NMI 快捷路也走同一个
+//              panic_stop_self()，所以它读作「被叫停」而非「被门闩叫停」。
 // 读方纪律：HALTED 是「安全」判据；FILLED 是「可读」判据。两者不可混用。
 //   GATED 与 FILLED 互斥：GATED = 被叫停的旁观核；HALTED 无 FILLED 无 GATED
 //   = 败犬挂完牌就死了（写遗言途中二次异常），那是另一种证据。
@@ -78,3 +80,20 @@ extern bool g_panic_aps_launched;
 // 语义：本核发现系统已进入 panic 且自己不是赢家 → 置本槽 HALTED → cli;hlt。
 // 快路径只有一条原子 load（g_panic_owner == 0 时立即返回）。
 extern "C" void panic_gate();
+
+// ── NMI 自锁存 ────────────────────────────────────────────────────
+// 一旦有核在 panic 中停过，后续 NMI 直接走「不压异常帧」的快捷停车，
+// 避免 NMI 的 IST 栈被反复叠帧（32KB / 每层约 176B ≈ 186 次就溢出
+// → #DF → 三重故障，证据全丢）。
+// 语义是「已经有一个停车者」，所以是全局而不是 per-CPU：panic 中任何核的
+// NMI 都只该做停机这一件事。
+extern volatile uint8_t g_panic_nmi_latched;
+
+// 统一停车原语：置本槽 HALTED|GATED → cli;hlt，永不返回。
+// 门闩 / IPI_HALT / NMI 快捷路都走它 —— 一个停车点、一份证据格式。
+extern "C" [[noreturn]] void panic_stop_self();
+
+// NMI 快捷停车：asm 入口在「已锁存」时直接 call 它，不压异常帧。
+// ⚠ 它和 panic_gate 一样**不得读 GS**：用户态 NMI 进来时 GS 还是用户的，
+//   这条路径上任何一次 GS 读都会变成 #PF → 三重故障。
+extern "C" [[noreturn]] void panic_nmi_park_fast();

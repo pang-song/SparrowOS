@@ -60,6 +60,9 @@ extern g_uart_base_port
 
 ; ── panic 公共门闩（boot/panic_v2.cpp）：已 panic 且本核不是赢家 → 原地停车 ──
 extern panic_gate
+; ── NMI 自锁存快捷停车（不压异常帧，避免 IST 栈叠爆）──
+extern panic_nmi_park_fast
+extern g_panic_nmi_latched
 
 ; --- 异常入口宏（无错误码） ---
 %macro EXCEPTION_ENTRY 2
@@ -210,6 +213,14 @@ breakpoint_bare_enter:
 global nmi_bare_enter
 extern nmi_cpp_enter
 nmi_bare_enter:
+    ; ── NMI 自锁存：已有一个停车者时，不压异常帧，直接记录并停 ──
+    ;   不压帧是关键：否则每次 NMI 都在 IST 栈上再叠一层，~186 次就溢出。
+    cmp byte [rel g_panic_nmi_latched], 0
+    je  .nmi_normal
+    and rsp, -16
+    sub rsp, 8
+    call panic_nmi_park_fast        ; 永不返回
+.nmi_normal:
     EXCEPTION_ENTRY 2, nmi_cpp_enter
 
 global overflow_bare_enter

@@ -223,6 +223,10 @@ static void fred_exceptions_router(x64_standard_context_v2* context)
 
 void fred_common_enter(x64_standard_context_v2* context)
 {
+    // NMI 自锁存：已有一个停车者时，NMI 不再走门闩记账，直接快捷停车。
+    // （FRED 的帧已经由硬件压好，这里省掉的是后续 handler 与门闩扫描。）
+    if (context->core_ctx.fred.type == 2 && g_panic_nmi_latched)
+        panic_nmi_park_fast();
     panic_gate();   // 公共门闩：已 panic 且本核不是赢家 → 原地停车
     switch (context->core_ctx.fred.type) {
     case 0:   // 外部中断
