@@ -87,7 +87,11 @@ extern "C" void panic_gate();
 // → #DF → 三重故障，证据全丢）。
 // 语义是「已经有一个停车者」，所以是全局而不是 per-CPU：panic 中任何核的
 // NMI 都只该做停机这一件事。
-extern volatile uint8_t g_panic_nmi_latched;
+// ⚠ 它在 park_self_slot() 里置位 —— 也就是**任何**一次停车（门闩 / IPI_HALT /
+//   NMI）都会置它，这正是锁存该有的语义（"已经有人停过了，后面别再做重活"）。
+//   所以串口上 park_latched=1 只说明"已有停车者"，**不能**单独当作"NMI 锁存
+//   生效"的证据；后者要看 nmi_fast>0。
+extern volatile uint8_t g_panic_park_latched;
 
 // 统一停车原语：置本槽 HALTED|GATED → cli;hlt，永不返回。
 // 门闩 / IPI_HALT / NMI 快捷路都走它 —— 一个停车点、一份证据格式。

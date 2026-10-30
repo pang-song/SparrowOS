@@ -24,7 +24,7 @@ panic_cpu_slot* g_panic_slots = nullptr;
 uint32_t        g_panic_ncpu  = 0;
 volatile uint32_t g_panic_owner = 0;
 // 「已经有一个停车者」的全局锁存（NMI 快捷停车用，见 header 说明）。
-volatile uint8_t g_panic_nmi_latched = 0;
+volatile uint8_t g_panic_park_latched = 0;
 // 见头文件注释：false = 其余核还在固件里，广播 NMI 会替我们把整机复位。
 bool g_panic_aps_launched = false;
 // NMI 快捷路命中次数：>0 就证明「自锁存」真的把后续 NMI 拦在了压帧之前。
@@ -86,7 +86,7 @@ bool ctx_is_plausible(const x64_standard_context_v2* c)
 // 认不出自己（静态表未就绪）就不写槽，直接停 —— 宁可不留痕，不写错别人的槽。
 [[noreturn]] void park_self_slot()
 {
-    __atomic_store_n(&g_panic_nmi_latched, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_panic_park_latched, 1, __ATOMIC_RELEASE);
     uint32_t me = 0;
     if (lookup_pid_no_gs(&me) && g_panic_slots != nullptr && me < g_panic_ncpu) {
         // 只给「还没挂过牌」的核贴 GATED。已经 HALTED 的核是败犬（它先挂牌
@@ -130,12 +130,12 @@ void report_slots(uint32_t me)
         if (f == 0 && i != me) continue;
         if (f & PANIC_SLOT_FILLED) {
             // 有现场：打完整一行（nmi_latched 让「锁存生效」在串口上可观测）
-            pp_printf("[panic] cpu=%u %s%sFILLED nmi_latched=%u "
+            pp_printf("[panic] cpu=%u %s%sFILLED park_latched=%u "
                       "rip=0x%llx cr2=0x%llx cr3=0x%llx\r\n",
                       (unsigned)i,
                       (i == me) ? "WINNER " : "LOSER ",
                       (f & PANIC_SLOT_HALTED) ? "HALTED " : "",
-                      (unsigned)__atomic_load_n(&g_panic_nmi_latched, __ATOMIC_ACQUIRE),
+                      (unsigned)__atomic_load_n(&g_panic_park_latched, __ATOMIC_ACQUIRE),
                       (unsigned long long)s->ctx.rip,
                       (unsigned long long)s->ctx.cr2,
                       (unsigned long long)s->ctx.cr3);
@@ -355,10 +355,10 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
         report_gated(me);
 
         // ⑥ 停核收据：让验收不必靠反汇编猜「世界是不是真的安分了」
-        pp_printf("[panic] stop-check: halted=%u/%u nmi_latched=%u nmi_fast=%u\r\n",
+        pp_printf("[panic] stop-check: halted=%u/%u park_latched=%u nmi_fast=%u\r\n",
                   (unsigned)count_mask(PANIC_SLOT_HALTED, me),
                   (unsigned)(g_panic_ncpu - 1),
-                  (unsigned)__atomic_load_n(&g_panic_nmi_latched, __ATOMIC_ACQUIRE),
+                  (unsigned)__atomic_load_n(&g_panic_park_latched, __ATOMIC_ACQUIRE),
                   (unsigned)__atomic_load_n(&g_panic_nmi_fast_count, __ATOMIC_RELAXED));
     }
 

@@ -62,7 +62,7 @@ extern g_uart_base_port
 extern panic_gate
 ; ── NMI 自锁存快捷停车（不压异常帧，避免 IST 栈叠爆）──
 extern panic_nmi_park_fast
-extern g_panic_nmi_latched
+extern g_panic_park_latched
 
 ; --- 异常入口宏（无错误码） ---
 %macro EXCEPTION_ENTRY 2
@@ -215,7 +215,7 @@ extern nmi_cpp_enter
 nmi_bare_enter:
     ; ── NMI 自锁存：已有一个停车者时，不压异常帧，直接记录并停 ──
     ;   不压帧是关键：否则每次 NMI 都在 IST 栈上再叠一层，~186 次就溢出。
-    cmp byte [rel g_panic_nmi_latched], 0
+    cmp byte [rel g_panic_park_latched], 0
     je  .nmi_normal
     and rsp, -16
     sub rsp, 8
