@@ -7,6 +7,7 @@
 #include "init/init_fatal.h"
 #include "init/initramfs_lookup.h"
 #include "init/page_allocator_v2.h"
+#include "init/pages_alloc.h"                 // basic_allocator::get_pure_memory_view
 #include "shell/shell_screen.h"               // SHELL_SCREEN_CELL_BYTES_RESERVED（arena 口径）
 #include "unifont_embed.h"                    // UNIFONT_* 布局契约（与 panic.elf 同一份常量）
 #include "util/OS_utils.h"
@@ -268,6 +269,125 @@ loc_code_t map_identity(mmu_partition* p4, phyaddr_t pa, uint64_t bytes,
     return rc;
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// 低半恒等窗：把「可 dump RAM」整段铺进 panic_table
+// ════════════════════════════════════════════════════════════════════════
+// 为什么由 init 铺：panic.elf 要在崩溃现场读全量 RAM（dump / 页框账本），
+// 而崩溃现场最不该做的就是"再建一遍页表"。这里一次铺好，panic 侧只读。
+//
+// 几个必须留洞的页：
+//   · 蹦床页 PANIC_TRAMPOLINE_PA：已经在 C 段以 RX 单独映射，不能再被 RW 覆盖；
+//   · GOP framebuffer：如果固件把它算进某个 dumpable 段（本机不会），
+//     也必须跳过 —— 它要用 WC 单独映射，WB 覆盖会和 WC 冲突。
+//
+// 判据只用 memory_base.h 的 mem_type_is_dumpable_ram()：fullmemdump 用的是
+// 同一份。两边一分叉，dump 就会踩到未映射段。
+
+struct map_hole_t {
+    phyaddr_t lo;
+    phyaddr_t hi;
+};
+
+// [lo, hi) 都是页对齐的；KMMU 的 map 要求非空且页对齐。
+loc_code_t map_piece(mmu_partition* p4, phyaddr_t lo, phyaddr_t hi)
+{
+    if (p4 == nullptr || hi <= lo) return 0;
+    const phyaddr_t base = lo & ~0xFFFULL;
+    const uint64_t  end  = align_up(hi, 0x1000);
+    if (end <= base) return 0;
+    pgaccess acc = { .is_kernel = 1, .is_writeable = 1, .is_readable = 1,
+                     .is_executable = 0, .is_global = 1, .cache_strategy = WB };
+    const vm_interval iv = { .vpn = base >> 12, .ppn = base >> 12,
+                             .npages = (end - base) >> 12, .access = acc };
+    return p4->map(iv);
+}
+
+// 映射 [lo, hi) 但跳过 holes[]（holes 之间不重叠；顺序无关，逐个切）。
+loc_code_t map_range_minus_holes(mmu_partition* p4, phyaddr_t lo, phyaddr_t hi,
+                                 const map_hole_t* holes, uint32_t hole_count)
+{
+    for (uint32_t i = 0; i < hole_count; ++i) {
+        const map_hole_t& h = holes[i];
+        if (h.hi <= lo || h.lo >= hi) continue;
+        if (lo < h.lo) {
+            const loc_code_t rc = map_piece(p4, lo, (h.lo < hi) ? h.lo : hi);
+            if (rc != 0) return rc;
+        }
+        if (h.hi > lo) lo = h.hi;
+        if (lo >= hi) return 0;
+    }
+    return map_piece(p4, lo, hi);
+}
+
+// 返回值：0 = 全部成功；非 0 = 至少一段失败（已逐段打日志）。
+loc_code_t map_ram_window(mmu_partition* p4, const phymem_segment* view,
+                          uint64_t view_count, phyaddr_t fb_pa, uint64_t fb_bytes,
+                          uint64_t* top_out)
+{
+    if (top_out) *top_out = 0;
+    if (p4 == nullptr || view == nullptr || view_count == 0) return SRC_LOC();
+
+    map_hole_t holes[2] = {
+        { PANIC_TRAMPOLINE_PA, PANIC_TRAMPOLINE_PA + 0x1000 },
+        { 0, 0 },
+    };
+    uint32_t hole_count = 1;
+    if (fb_pa != 0 && fb_bytes != 0) {
+        holes[1] = { fb_pa & ~0xFFFULL, align_up(fb_pa + fb_bytes, 0x1000) };
+        hole_count = 2;
+    }
+
+    uint64_t mapped_bytes = 0;
+    uint64_t top = 0;
+    uint32_t seg_count = 0;
+    uint32_t fail_count = 0;
+    for (uint64_t i = 0; i < view_count; ++i) {
+        const phymem_segment& s = view[i];
+        if (!mem_type_is_dumpable_ram(s.type) || s.size == 0) continue;
+        if ((s.start & 0xFFF) != 0 || (s.size & 0xFFF) != 0) {
+            init_printk("panic_mem: seg[%lu] unaligned start=0x%lx size=0x%lx, skip",
+                        (unsigned long)i, (unsigned long)s.start,
+                        (unsigned long)s.size);
+            ++fail_count;
+            continue;
+        }
+        const phyaddr_t lo = s.start;
+        const phyaddr_t hi = s.start + s.size;
+        const loc_code_t rc = map_range_minus_holes(p4, lo, hi, holes, hole_count);
+        if (rc != 0) {
+            init_printk("panic_mem: seg[%lu] 0x%lx+0x%lx map fail loc=0x%lx",
+                        (unsigned long)i, (unsigned long)lo, (unsigned long)s.size,
+                        (unsigned long)rc);
+            ++fail_count;
+            continue;
+        }
+        ++seg_count;
+        mapped_bytes += s.size;
+        if (hi > top) top = hi;
+    }
+    if (top_out) *top_out = top;
+    init_printk("panic_mem: window segs=%u bytes=0x%lx top=0x%lx fail=%u",
+                (unsigned)seg_count, (unsigned long)mapped_bytes,
+                (unsigned long)top, (unsigned)fail_count);
+    return (fail_count == 0) ? 0 : SRC_LOC();
+}
+
+// pa 必须完整落在某个 dumpable 段内（低半窗才有对应映射）。
+bool window_covers(const phymem_segment* view, uint64_t view_count,
+                   phyaddr_t pa, uint64_t bytes)
+{
+    if (view == nullptr || bytes == 0) return false;
+    const uint64_t end = pa + bytes;
+    if (end < pa) return false;
+    for (uint64_t i = 0; i < view_count; ++i) {
+        const phymem_segment& s = view[i];
+        if (!mem_type_is_dumpable_ram(s.type) || s.size == 0) continue;
+        const uint64_t s_end = s.start + s.size;
+        if (pa >= s.start && end <= s_end) return true;
+    }
+    return false;
+}
+
 // loader 透传设备里的 GOP 图形元信息（payload 是包内 PA，经窗口换算）。
 const GlobalBasicGraphicInfoType* find_graphics_info(const BootInfoHeader_v2* header)
 {
@@ -413,8 +533,9 @@ void handover_screen(mmu_partition* p4, const BootInfoHeader_v2* header,
 }
 
 // 字库：kernel.elf .rodata 里的 unifont_plane0 / unifont_width，按符号定位后
-// 直接借物理页（不拷贝），以 WB + 恒等映射进 panic_table。
-void handover_font(mmu_partition* p4, panic_bbs_t* bbs)
+// 直接借物理页（不拷贝）。v3 起低半恒等窗由 map_ram_window 整段铺好，
+// 这里只做**覆盖校验**，不再单独 map（单独 map 会与整段窗重叠，KMMU 直接报错）。
+void handover_font(panic_bbs_t* bbs, const phymem_segment* view, uint64_t view_count)
 {
     const uint8_t* elf = kimg_elf_base();
     if (elf == nullptr) {
@@ -460,35 +581,28 @@ void handover_font(mmu_partition* p4, panic_bbs_t* bbs)
         return;
     }
 
-    pgaccess ro = { .is_kernel = 1, .is_writeable = 0, .is_readable = 1,
-                    .is_executable = 0, .is_global = 1, .cache_strategy = WB };
     init_printk("panic_font: plane0 pa=0x%lx (0x%lx B) width pa=0x%lx (0x%lx B)",
                 (unsigned long)plane_pa, (unsigned long)plane_bytes,
                 (unsigned long)width_pa, (unsigned long)width_bytes);
 
-    if (map_identity(p4, plane_pa, plane_bytes, ro, "font plane0") != 0) return;
-
-    // 两个符号在 .rodata 里是连排的（同一 TU），plane0 的映射经常已经盖住了
-    // width 的起始页。KMMU 对重叠区间直接报错，所以这里只补"没被盖住"的尾巴，
-    // 已覆盖就静默跳过 —— 不猜符号间距，也不重复 map。
-    const uint64_t plane_hi = align_up(plane_pa + plane_bytes, 0x1000);
-    const uint64_t width_hi = align_up(width_pa + width_bytes, 0x1000);
-    uint64_t width_lo = width_pa & ~0xFFFULL;
-    if (width_lo < plane_hi) width_lo = plane_hi;    // 前段已被 plane0 的映射覆盖
-    if (width_lo < width_hi) {
-        if (map_identity(p4, width_lo, width_hi - width_lo, ro, "font width") != 0) return;
+    if (!window_covers(view, view_count, plane_pa, plane_bytes) ||
+        !window_covers(view, view_count, width_pa, width_bytes)) {
+        init_printk("panic_font: symbol pages not covered by low window "
+                    "(plane=0x%lx width=0x%lx); screen text unavailable",
+                    (unsigned long)plane_pa, (unsigned long)width_pa);
+        return;
     }
 
     bbs->kernel_dot_matrix_base       = plane_pa;
     bbs->kernel_dot_matrix_width_base = width_pa;
-    init_printk("panic_font: mapped [0x%lx, 0x%lx) + [0x%lx, 0x%lx)",
-                (unsigned long)(plane_pa & ~0xFFFULL), (unsigned long)plane_hi,
-                (unsigned long)width_lo, (unsigned long)width_hi);
+    init_printk("panic_font: borrowed through low window (no extra map)");
 }
 
 // cell_matrix 空间：panic 世界没有堆，shell_screen 的 new[] 只从这块 bump。
 // 尺寸按真实分辨率算，留 SHELL_SCREEN_CELL_BYTES_RESERVED 的余量。
-void handover_cell_matrix(mmu_partition* p4, panic_bbs_t* bbs)
+// v3 起这块页在低半恒等窗里（分配自 freeSystemRam），不再单独 map。
+void handover_cell_matrix(panic_bbs_t* bbs, const phymem_segment* view,
+                          uint64_t view_count)
 {
     const uint32_t cols = bbs->screen.horizentalResolution / (UNIFONT_CELL_H / 2);
     const uint32_t rows = bbs->screen.verticalResolution / UNIFONT_CELL_H;
@@ -512,7 +626,14 @@ void handover_cell_matrix(mmu_partition* p4, panic_bbs_t* bbs)
         return;
     }
     ksetmem_8(reinterpret_cast<void*>(PHYACC_VA(pa)), 0, npg << 12);
-    if (map_identity(p4, pa, npg << 12, KSPACE_RW_ACCESS, "cell_matrix") != 0) return;
+
+    if (!window_covers(view, view_count, pa, npg << 12)) {
+        // 分配自 freeSystemRam，本应被低半窗覆盖；没覆盖说明账本/窗口不一致，
+        // 不要把一个 panic 侧读不到的 arena 交出去（宁可屏幕上少字）。
+        init_printk("panic_arena: 0x%lx not covered by low window, skip",
+                    (unsigned long)pa);
+        return;
+    }
 
     bbs->cell_matrix_arena = { .vpn    = pa >> 12,
                                .ppn    = pa >> 12,
@@ -521,6 +642,121 @@ void handover_cell_matrix(mmu_partition* p4, panic_bbs_t* bbs)
     init_printk("panic_arena: %u x %u cells, %lu B @ 0x%lx (%lu pages)",
                 cols, rows, (unsigned long)bytes, (unsigned long)pa,
                 (unsigned long)npg);
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// 页框账本交接：mem_map 条目数 + free 区间描述符 + 纯洁物理视图
+// ════════════════════════════════════════════════════════════════════════
+// 三样都放进 bbs 这一页（尾部空闲 3 KiB 级）：
+//   [sizeof(panic_bbs_t), +)  phymem_segment[]   ← 纯物理视图（逐字拷贝）
+//   [phymem_segments_off+..]  interval_t[]       ← freeSystemRam 区间
+//
+// interval 的 base / npages 从 pure_view[pure_idx] 取，baseidx 从
+// page_allocator_v2 的 free_seg_descriptor_t 取（它是 mem_map 的作者，
+// 只有它知道每个区间首页在 mem_map 里的下标）。
+//
+// 容量不够 = 账本不可用（panic 仍可跳过去、串口/屏幕照旧），只清 flag 并打日志。
+void fill_mem_view_handoff(panic_bbs_t* bbs, const phymem_segment* view,
+                           uint64_t view_count)
+{
+    if (bbs == nullptr) return;
+    bbs->phymem_segments_off   = 0;
+    bbs->phymem_segments_count = 0;
+    bbs->pages_arr_segs_count  = 0;
+    bbs->segs_descriptor_off   = 0;
+    bbs->pages_arr_entries     = 0;
+    bbs->mem_view_flags       &= ~PANIC_MEM_VIEW_LEDGER;
+
+    if (view == nullptr || view_count == 0) {
+        init_printk("panic_ledger: no pure memory view");
+        return;
+    }
+
+    const uint64_t pure_off  = align_up(sizeof(panic_bbs_t), 8);
+    const uint64_t pure_bytes = view_count * sizeof(phymem_segment);
+    const uint64_t iv_off    = align_up(pure_off + pure_bytes, 8);
+
+    const uint64_t seg_count = page_allocator_v2::get_free_segs_count();
+    free_seg_descriptor_t* segs = page_allocator_v2::get_free_segs();
+    if (seg_count == 0 || segs == nullptr) {
+        init_printk("panic_ledger: no free_segs descriptors (seg_count=%lu)",
+                    (unsigned long)seg_count);
+        return;
+    }
+    const uint64_t iv_bytes = seg_count * sizeof(interval_t);
+    if (iv_off + iv_bytes > 0x1000) {
+        init_printk("panic_ledger: bbs page overflow (pure=%luB iv=%luB need=%luB)",
+                    (unsigned long)pure_bytes, (unsigned long)iv_bytes,
+                    (unsigned long)(iv_off + iv_bytes));
+        return;
+    }
+
+    // 逐字拷贝纯物理视图（来源是 init 主窗口 VA，目标在 bbs 页内）。
+    ksystemramcpy(const_cast<phymem_segment*>(view),
+                  reinterpret_cast<uint8_t*>(bbs) + pure_off, pure_bytes);
+
+    interval_t* ivs = reinterpret_cast<interval_t*>(
+        reinterpret_cast<uint8_t*>(bbs) + iv_off);
+    uint64_t memmap_entries = 0;
+    for (uint64_t i = 0; i < seg_count; ++i) {
+        const uint64_t pidx = segs[i].in_pure_memview_idx;
+        if (pidx >= view_count) {
+            init_printk("panic_ledger: seg[%lu] pure_idx=%lu >= view_count=%lu",
+                        (unsigned long)i, (unsigned long)pidx,
+                        (unsigned long)view_count);
+            return;
+        }
+        const phymem_segment& s = view[pidx];
+        if (s.type != freeSystemRam || (s.start & 0xFFF) != 0 ||
+            (s.size & 0xFFF) != 0 || s.size == 0) {
+            init_printk("panic_ledger: seg[%lu] pure[%lu] type=%lu start=0x%lx "
+                        "size=0x%lx not a usable freeSystemRam range",
+                        (unsigned long)i, (unsigned long)pidx,
+                        (unsigned long)s.type, (unsigned long)s.start,
+                        (unsigned long)s.size);
+            return;
+        }
+        ivs[i] = {
+            .base              = s.start,
+            .numof4kbpgs       = s.size >> 12,
+            .baseidx_in_memmap = segs[i].baseidx_in_memmap,
+            .pure_idx          = pidx,
+        };
+        if (segs[i].baseidx_in_memmap + ivs[i].numof4kbpgs <
+            segs[i].baseidx_in_memmap) {
+            init_printk("panic_ledger: seg[%lu] index overflow", (unsigned long)i);
+            return;
+        }
+        memmap_entries += ivs[i].numof4kbpgs;
+    }
+
+    // mem_map 的**有效条目数** = 各 free 区间页数之和（baseidx + npages 的边界）。
+    // pages_arr 资产尺寸是"缓冲页向上取整"后的字节数，会比有效条目数大几百字节
+    //（2MiB 缓冲 vs 2,096,195 个有效页）——拿它当条目数会让 panic 扫描到从未
+    // 初始化过的尾巴。资产尺寸只用来验证"缓冲确实装得下"。
+    uint64_t asset_bytes = 0;
+    const asset_entry_t* pa_e = g_asset_registry->read(asset_names::pages_arr);
+    if (pa_e != nullptr && pa_e->data != nullptr) {
+        const auto* pf = reinterpret_cast<const movable_file_entry_t*>(pa_e->data);
+        asset_bytes = pf->size;
+    }
+    if (asset_bytes != 0 && asset_bytes < memmap_entries * sizeof(page)) {
+        init_printk("panic_ledger: pages_arr buffer 0x%lx < entries %lu — skip",
+                    (unsigned long)asset_bytes, (unsigned long)memmap_entries);
+        return;
+    }
+    bbs->pages_arr_entries     = memmap_entries;
+    bbs->phymem_segments_off   = pure_off;
+    bbs->phymem_segments_count = (uint32_t)view_count;
+    bbs->pages_arr_segs_count  = (uint32_t)seg_count;
+    bbs->segs_descriptor_off   = iv_off;
+    bbs->mem_view_flags       |= PANIC_MEM_VIEW_LEDGER;
+
+    init_printk("panic_ledger: entries=%lu intervals=%lu pure=%lu "
+                "(pure_off=0x%lx iv_off=0x%lx)",
+                (unsigned long)bbs->pages_arr_entries,
+                (unsigned long)seg_count, (unsigned long)view_count,
+                (unsigned long)pure_off, (unsigned long)iv_off);
 }
 
 }  // namespace
@@ -572,6 +808,21 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
         }
     }
 
+    // ── C2. 低半恒等窗：把全部可 dump RAM 铺进 panic_table ──
+    //   panic.elf 的页框账本（mem_map）、全量 dump、以及之后从页框分配器拿到的
+    //   每一页，都依赖这条窗。判据与 fullmemdump 共用 memory_base.h。
+    uint64_t pure_count = 0;
+    const phymem_segment* pure_view = basic_allocator::get_pure_memory_view(&pure_count);
+    phyaddr_t fb_pa = 0;
+    uint64_t  fb_bytes = 0;
+    if (const GlobalBasicGraphicInfoType* gfx = find_graphics_info(header)) {
+        fb_pa    = gfx->FrameBufferBase;
+        fb_bytes = gfx->FrameBufferSize;
+    }
+    uint64_t window_top = 0;
+    const bool window_ok =
+        (map_ram_window(&P4, pure_view, pure_count, fb_pa, fb_bytes, &window_top) == 0);
+
     // ── D. /panic.elf 映像 ──
     vaddr_t entry = 0;
     vaddr_t stack_top = 0;
@@ -587,6 +838,11 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
         init_printk("panic_prepare: bbs pages_set failed");
         return SRC_LOC();
     }
+    if (!window_covers(pure_view, pure_count, bbs_pa, 0x1000)) {
+        init_printk("panic_prepare: bbs 0x%lx not covered by low window — fail-closed",
+                    (unsigned long)bbs_pa);
+        return SRC_LOC();
+    }
     ksetmem_8(reinterpret_cast<void*>(PHYACC_VA(bbs_pa)), 0, 0x1000);
 
     panic_bbs_t* bbs = reinterpret_cast<panic_bbs_t*>(PHYACC_VA(bbs_pa));
@@ -594,22 +850,27 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     bbs->version                   = PANIC_BBS_VERSION;
     bbs->logical_processor_count   = header->logical_processor_count;
     bbs->whistle_blowser_x2apic_id = 0;    // kernel 发动 panic 时写
-    bbs->pages_arr_segs_count      = 0;    // MVP：不做 mem_map 段描述
+    bbs->pages_arr_segs_count      = 0;    // fill_mem_view_handoff 填
     bbs->COM1_port_addr            = g_uart_base_port;   // loader 包字段权威值
     for (uint32_t i = 0; i < 4; i++) bbs->kimg_4_sges[i] = vm_interval{};
-    // 物理访问窗口（MVP = 恒等）：panic.elf 只经它读 bbs 这一页
-    bbs->paddr_access_window = { .vpn = bbs_pa >> 12, .ppn = bbs_pa >> 12,
-                                 .npages = 1,
+    // 低半恒等窗描述：vpn == ppn，[0, dram_top)。
+    const uint64_t window_pages = align_up(window_top, 0x1000) >> 12;
+    bbs->paddr_access_window = { .vpn = 0, .ppn = 0,
+                                 .npages = window_pages,
                                  .access = { .is_kernel = 1, .is_writeable = 1,
                                              .is_readable = 1, .is_executable = 0,
                                              .is_global = 1, .cache_strategy = WB } };
+    bbs->dram_top                   = window_top;
     bbs->panic_img_entry_addr       = entry;
     bbs->panic_img_paddr_access_img = PANIC_IMG_BASE;
     bbs->panic_table_root           = panic_root.get_root();
     bbs->panic_stack_top            = stack_top;
     bbs->GS_complex_base            = 0;   // MVP 不用
     bbs->pages_arr_base             = page_allocator_v2::get_mem_map_pbase();
-    bbs->segs_descriptor_off        = 0;   // MVP 无段描述数组
+    bbs->pages_arr_entries          = 0;   // fill_mem_view_handoff 填
+    bbs->phymem_segments_off        = 0;
+    bbs->phymem_segments_count      = 0;
+    bbs->mem_view_flags             = window_ok ? PANIC_MEM_VIEW_LOW_WINDOW : 0;
     bbs->screen                     = bootinfo_graphic_info_t{};
     bbs->gop                        = vm_interval{};
     bbs->kernel_dot_matrix_base     = 0;   // MVP 不打点阵
@@ -617,21 +878,15 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     bbs->cell_matrix_arena          = vm_interval{};
     bbs->will[0]                    = '\0';
 
-    // bbs 恒等页进 panic_table（panic.elf 经 arg1+PA 读）
-    {
-        const vm_interval iv = { .vpn = bbs_pa >> 12, .ppn = bbs_pa >> 12,
-                                 .npages = 1, .access = bbs->paddr_access_window.access };
-        if (P4.map(iv) != 0) {
-            init_printk("panic_prepare: P4 map bbs failed");
-            return SRC_LOC();
-        }
-    }
+    // bbs 页本身不再单独 map：它是 freeSystemRam 的一页，已在 C2 的窗里。
+    // （单独 map 会与整段窗重叠，KMMU 直接拒绝。）
+    fill_mem_view_handoff(bbs, pure_view, pure_count);
 
     // ── G. 屏幕 / 字库 / cell_matrix：panic 世界的取证面 ──
     //   顺序有意义：arena 的尺寸依赖 screen 的几何，所以 screen 先落。
     handover_screen(&P4, header, bbs);
-    handover_font(&P4, bbs);
-    handover_cell_matrix(&P4, bbs);
+    handover_font(bbs, pure_view, pure_count);
+    handover_cell_matrix(bbs, pure_view, pure_count);
 
     // ── F. kernel_tmp_table 低半槽 0：蹦床恒等映射（E4 起跳）──
     //    P2 只克隆 P1 的 [64..255]，PML4[0] 不会自动存在——必须显式补。

@@ -7,13 +7,30 @@
 // version：布局版本；改字段顺序/含义必须 +1。
 constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 // v2：新增 kernel_dot_matrix_width_base / cell_matrix_arena（屏幕与字库交接）。
-constexpr uint32_t PANIC_BBS_VERSION = 2;
+// v3：低半恒等窗由 init 铺满可 dump RAM；交接 mem_map 条目数、free 区间描述符
+//     与纯洁物理视图（panic 世界据此重建页框账本）。
+constexpr uint32_t PANIC_BBS_VERSION = 3;
 
+// 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
+// 但**只保留 panic 侧需要的字段**：
+//   base               区间物理基址（来自纯洁视图 freeSystemRam 条目）
+//   numof4kbpgs        区间页数
+//   baseidx_in_memmap  区间首页在 mem_map[] 里的下标
+//   pure_idx           该区间对应纯物理视图的下标（panic 侧做交叉校验）
 struct interval_t {
     phyaddr_t base;               // 经全局 phymem_segments 解析（纯洁视图逐字拷贝）
     uint64_t numof4kbpgs;
     uint64_t baseidx_in_memmap;
+    uint64_t pure_idx;
 };
+
+// mem_view_flags 位定义。
+//   LOW_WINDOW : init 已把全部“可 dump RAM”以 WB 恒等映射进 panic_table 低半；
+//                panic 可以安全地用 `vbase + pa` 读任何 RAM 段（dump / 账本）。
+//   LEDGER     : pages_arr_base / pages_arr_entries / interval 描述符已填好，
+//                panic 可以重建页框账本并分配页。
+constexpr uint32_t PANIC_MEM_VIEW_LOW_WINDOW = 1u << 0;
+constexpr uint32_t PANIC_MEM_VIEW_LEDGER     = 1u << 1;
 struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分字段的数据结构，占一个4k页，并且在pages_arr里面必须以一个专门的类型占地
     uint64_t magic;                 ///< PANIC_BBS_MAGIC
     uint32_t version;               ///< PANIC_BBS_VERSION
@@ -27,6 +44,12 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     vaddr_t panic_img_paddr_access_img;
     phyaddr_t panic_table_root;
     vaddr_t   panic_stack_top;      ///< panic.elf 栈顶（栈 PT_LOAD 的最高 VA；蹦床切表后先装它）
+    // ── v3：页框账本 / 恒等窗交接（全部排在 panic_stack_top 之后，蹦床偏移不动）──
+    uint64_t  pages_arr_entries;    ///< mem_map 条目数（1B/页，见 pages_arr_base）
+    uint64_t  phymem_segments_off;  ///< 纯物理视图数组在本 bbs 页内的字节偏移
+    uint32_t  phymem_segments_count;///< 纯物理视图条目数（0 = 不可用）
+    uint32_t  mem_view_flags;       ///< PANIC_MEM_VIEW_* 位；低半恒等窗是否可读的依据
+    uint64_t  dram_top;             ///< 可 dump RAM 的物理上界（恒等窗 [0, dram_top)）
     phyaddr_t GS_complex_base;      ///< GS 复合体物理基址
     phyaddr_t pages_arr_base;
     uint64_t segs_descriptor_off;//指向interval_t的数组，偏移是基于头部的偏移

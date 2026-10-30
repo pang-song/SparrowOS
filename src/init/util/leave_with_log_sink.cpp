@@ -535,26 +535,9 @@ inline uint64_t fmd_align_up(uint64_t v, uint64_t a)
  */
 bool fmd_ram_type(PHY_MEM_TYPE t)
 {
-    switch (t) {
-    case freeSystemRam:
-    case EFI_LOADER_CODE:
-    case EFI_LOADER_DATA:
-    case EFI_BOOT_SERVICES_CODE:
-    case EFI_BOOT_SERVICES_DATA:
-    case EFI_RUNTIME_SERVICES_CODE:
-    case EFI_RUNTIME_SERVICES_DATA:
-    case EFI_ACPI_RECLAIM_MEMORY:
-    case EFI_ACPI_MEMORY_NVS:
-    case OS_KERNEL_DATA:
-    case OS_KERNEL_CODE:
-    case OS_KERNEL_STACK:
-    case OS_ALLOCATABLE_MEMORY:
-    case OS_PGTB_SEGS:
-    case OS_RESERVED_MEMORY:
-        return true;
-    default:
-        return false;   ///< 含 MMIO / IO_PORT / HOLE / 设备 framebuffer / UNACCEPTED
-    }
+    // 判据与 init 铺 panic 恒等窗共用 memory_base.h 的同一份实现：
+    // 两处一旦分叉，dump 会踩到未映射段（panic-in-panic）。
+    return mem_type_is_dumpable_ram(t);
 }
 
 const char* fmd_type_name(PHY_MEM_TYPE t)

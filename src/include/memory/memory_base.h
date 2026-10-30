@@ -54,6 +54,36 @@ typedef enum :uint32_t{
   MEMORY_TYPE_OS_RESERVED_MIN  = 0x80000000,
   MEMORY_TYPE_OS_RESERVED_MAX  = 0xFFFFFFFF
 } PHY_MEM_TYPE;
+
+// ── 纯物理视图：哪些段按“RAM”对待（全量内存 dump 与 panic 恒等窗共用）──
+// 这份判据必须**只有一处**：
+//   · init/panic_prepare 用它决定低半恒等窗映射哪些段；
+//   · fullmemdump 用它决定产物里写哪些 PT_LOAD；
+// 两处一旦分叉，dump 就会踩到未映射段 → panic-in-panic。
+// 排除项：MMIO / IO port / PAL / PERSISTENT / UNACCEPTED / MAX / ERROR / HOLE。
+inline constexpr bool mem_type_is_dumpable_ram(PHY_MEM_TYPE t)
+{
+    switch (t) {
+    case freeSystemRam:
+    case EFI_LOADER_CODE:
+    case EFI_LOADER_DATA:
+    case EFI_BOOT_SERVICES_CODE:
+    case EFI_BOOT_SERVICES_DATA:
+    case EFI_RUNTIME_SERVICES_CODE:
+    case EFI_RUNTIME_SERVICES_DATA:
+    case EFI_ACPI_RECLAIM_MEMORY:
+    case EFI_ACPI_MEMORY_NVS:
+    case OS_KERNEL_DATA:
+    case OS_KERNEL_CODE:
+    case OS_KERNEL_STACK:
+    case OS_ALLOCATABLE_MEMORY:
+    case OS_PGTB_SEGS:
+    case OS_RESERVED_MEMORY:
+        return true;
+    default:
+        return false;
+    }
+}
 constexpr uint64_t MAX_PHYADDR_1GB_PGS_COUNT=1ull<<21;
 typedef uint64_t phyaddr_t;
 typedef uint64_t vaddr_t;
