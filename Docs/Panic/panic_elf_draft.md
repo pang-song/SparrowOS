@@ -275,3 +275,85 @@ arena 不够时按容量**裁行数**（少画几行），"头部 + 一行"都�
 `Tools/tcg-trace/tcg-trace.sh --screendump`：停止判据命中时经 QMP
 `stop → screendump → cont` 抓 `<tag>.ppm`（`-display none` 下可用）。
 串口侧同时有 `screen: gop on <W>x<H> pitch=... fmt=...` 一行。
+
+---
+
+## 12. 页框级 MM 与物理窗口验收（2026-10-31 落地；TCG 已过）
+
+### 12.1 分工：init 铺地址空间，panic 只消费
+
+- **低半恒等窗由 init.elf 铺**（设计方 2026-10-31 拍板）：按
+  `memory_base.h::mem_type_is_dumpable_ram()` 逐段映射 `[0, dram_top)`，
+  WB/RW。`fullmemdump` 用**同一个判据**选 PT_LOAD；两处一分叉，dump 就会
+  踩到未映射段 → panic-in-panic。
+- 蹦床页与 framebuffer 留洞：蹦床已经是 RX 单独映射，framebuffer 必须 WC。
+- 字库 / cell_matrix arena / bbs 页不再单独 map——它们本来就在
+  freeSystemRam 段里，整段窗已覆盖；单独 map 会与整段窗重叠（KMMU 直接
+  拒绝）。改为 `window_covers()` 校验。
+- panic.elf 的页框分配**原地改 init 交来的 mem_map**（设计方拍板），不拷贝
+  账本；被偷页的原状态进 journal。
+
+### 12.2 bbs v3 字段
+
+| 字段 | 语义 |
+|---|---|
+| `pages_arr_entries` | mem_map **有效条目数** = 各 free 区间页数之和（不是 2MiB 缓冲向上取整的尺寸） |
+| `segs_descriptor_off` / `pages_arr_segs_count` | `interval_t[]`（base / npages / baseidx_in_memmap / pure_idx） |
+| `phymem_segments_off` / `_count` | 纯物理视图逐字拷贝（dump 的 pure_view） |
+| `dram_top` | 可 dump RAM 物理上界 |
+| `paddr_access_window` | 真正的恒等窗描述 `[0, dram_top)`（v2 里它只写了 bbs 一页） |
+| `mem_view_flags` | `LOW_WINDOW` / `LEDGER` 两位，panic 侧据此决定能不能读账本 |
+
+`interval_t` 的 base/npages 来自 `pure_view[pure_idx]`，baseidx 来自
+`page_allocator_v2` 的 `free_seg_descriptor_t`（它就是 mem_map 的作者）。
+
+### 12.3 页框分配策略（panic_pmem）
+
+**禁止消费**：`panic_property` / `panic_bbs` / `kernel_pgtable` /
+`kernel_persisit` / `kernel_pinned` —— 自我运行环境 + 现场证据。
+
+**消费顺序**：
+
+```
+free → user_anonymous → user_file → dma → kernel_file_property
+     → init_tmp_property → transfer_package → reserved
+```
+
+- `user_anonymous` 先于 `kernel_file_property`：后者含 kimg / ksymbols，
+  是宿主符号化 dump 要用的材料，尽量晚动。
+- `reserved` 最后：里面可能有 FPA 位图等内存元数据。
+- 命中即标 `panic_property`（页表页 `kernel_pgtable`）；游标按状态类各一份、
+  只前进不回落，重试不会把 2M 条目反复扫成 O(n²)。
+- 失败返回 0，调用方降级，绝不 halt。
+
+**堆的方向（下一轮）**：不在启动时抢一大块连续内存。先建页框级 MM，再由
+页框分配器按需喂堆（init_heap_v3 的 OOM 行为须改成 panic 模式返 nullptr）。
+
+### 12.4 验收：init 预铺窗口 + 蹦床 CR3 不变量
+
+`panic_window_check()`（kernel_start，AP bring-up 之前）手动走 kernel 高半
+页表，对 `.text` / `.rodata` / unifont 抽样：
+
+```
+VA --kernel页表--> PA
+VA 处字节 == main_window_vbase + PA 处字节
+PA 在 panic_table 里有 VA==PA 的 RW/WB 叶子
+```
+
+再检查蹦床页在 gKernelSpace 与 panic_table 都存在且可执行、mem_map 首末页
+在 panic 恒等窗里可访问。失败只喊，不 halt（kernel 本身没坏）。
+
+**CR3 不变量**：蹦床（VA=PA=0x80000）只在 gKernelSpace 的低半有映射。
+用户 AddressSpace 下直接 `jmp` 蹦床 = #PF → nested panic。`mem_init` 把
+gKernelSpace 根表 PA 定格进 `g_kernel_space_root_pa`；`panic_v2` 跳蹦床前
+若 CR3 不是它，强制切回。
+
+TCG 证据：
+
+```
+panic_mem: window segs=16 bytes=0x1fff7c000 top=0x280000000 fail=0
+panic_ledger: entries=2096195 intervals=7 pure=23
+panic_window: samples=3/3 cr3=ok tramp_k=1 tramp_p=1 ledger=1 dram_top=0x280000000 flags=0x3
+mem: ledger on entries=2096195 intervals=7 ... free=... kfile=...
+mem: probe ok pa=0x303000
+```
