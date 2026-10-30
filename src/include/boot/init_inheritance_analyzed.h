@@ -27,6 +27,8 @@ struct init_to_kernel_header_analyzed{
     uint64_t properties_count;
     asset_entry_t* properties_table;     // 包内 asset_entry_t[]（name/data 已重链）
     uint64_t free_segs_count;
-    free_seg_descriptor_t* free_segs_descriptors_table;   // 包内 free_seg_descriptor_t[]（索引式，无重定位）
+    free_seg_descriptor_t* free_segs_descriptors_table;   // 包内（索引式，无重定位）
     uint32_t logical_processor_count;
+    phyaddr_t panic_bbs_pa;          // panic 引导：bbs 物理地址（一等字段，直接拷贝）
+    vaddr_t   panic_phyacc_vbase;    // panic 引导：panic 世界物理访问窗口 VA 基址
 };

@@ -244,8 +244,7 @@ public:
     // ── 查询 ──
     // 返回包含 addr 的台账条目；无则 nullptr（含 guard 圈地）。
     // 返回指针在下次修改台账前有效。
-    const vm_interval* lookup(vaddr_t addr) const;
-    mmu_root* root() const { return root_; }
+    const vm_interval* lookup(vaddr_t addr) const;    mmu_root* root() const { return root_; }
     uint16_t slot_lo() const { return slot_lo_; }
     uint16_t slot_hi() const { return slot_hi_; }   // 闭区间
     vaddr_t arena_base() const { return arena_base_; }
@@ -279,3 +278,12 @@ private:
     vaddr_t    arena_limit_ = 0;
     bool       sealed_ = false;
 };
+
+// ────────────────────────────────────────────────────────────
+// 外来槽恒等 4K 映射（panic 蹦床专用）
+// ────────────────────────────────────────────────────────────
+// kernel_tmp_table 的低半槽 [0..63] 不属于任何 partition，但 panic 蹦床必须
+// 在那里有一条 va==pa 的 RX 映射（E4 起跳）。本函数只落叶子、不进台账；
+// 目标叶子必须原本不存在（重复调用 = 失败）。调用方负责把该槽标 foreign。
+loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
+                                       const pgaccess& acc);

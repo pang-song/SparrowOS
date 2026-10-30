@@ -63,8 +63,14 @@ uint32_t apply_record(uint16_t key, uint64_t value, const char* str)
             if (str != nullptr)
                 copy_uuid_text(g_boot_cfg.leave_with_log_target_uuid, str);
             return 1;
+        case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_DUMP_FULL_RAM:
+            g_boot_cfg.leave_with_log_dump_full_ram = (value != 0);
+            return 1;
         case BOOT_CFG_KEY_INIT_LOG_GOP:
             g_boot_cfg.init_log_gop = (value != 0);
+            return 1;
+        case BOOT_CFG_KEY_PANIC_MVP:
+            g_boot_cfg.panic_mvp = (value != 0);
             return 1;
         default:
             return 0;   // 未知键：忽略（前向兼容）

@@ -48,6 +48,7 @@ extern ap_bootstrap_init
 extern exec_env_prepare
 extern basic_init
 extern truly_start
+extern panic_v2_prepare
 
 
 global g_gs_by_apicid
@@ -224,6 +225,14 @@ _kernel_Init:
     mov rsi, 0x0407050600070106
     call rax
     mov rax, vec_demux_init
+    call rax
+    ; ── panic 早初始化：必须在 lidt [global_idtr] 之前 ──
+    ; 此刻 IDTR 仍是 init 的 bsp_init_idtr：本函数失败走 init_fatal（init 屏幕/
+    ; 串口）；成功则 kernel 已经握有 bbs PA / panic 世界窗口基址。
+    ; rdi = r15 = 信息包 VA；rsi = r14 = kernel 世界窗口基址。
+    mov rax, panic_v2_prepare
+    mov rdi, r15
+    mov rsi, r14
     call rax
     mov rax, global_idtr
     lidt [rax]

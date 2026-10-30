@@ -91,4 +91,11 @@ struct init_to_kernel_header_v2{
     uint64_t free_segs_count;
     info_offset_t free_segs_descriptors_table;
     uint32_t logical_processor_count;
+    // ── panic 引导（一等字段，不走资产表）──
+    // 消费点是 kernel 入口的 panic 早初始化（lidt 之前）——那一刻 link/pour/
+    // asset_table 都还没建立，资产机制根本不存在；且这两个值生命周期 = 整机。
+    // bbs 本体自描述（entry/root/window），packet 只穿 bbs 物理地址 + panic
+    // 世界物理访问窗口基址两个标量。
+    phyaddr_t panic_bbs_pa;          // panic_bbs_t 物理地址（4K 页）
+    vaddr_t   panic_phyacc_vbase;    // panic 世界物理访问窗口 VA 基址
 };

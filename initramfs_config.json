@@ -12,6 +12,11 @@
       "src_relative_path": "ksymbols.bin"
     },
     {
+      "dest_path": "/panic.elf",
+      "src_base": "${PROJECT_ROOT}",
+      "src_relative_path": "panic.elf"
+    },
+    {
       "dest_path": "/HZK24",
       "src_base": "${PROJECT_ROOT}",
       "src_relative_path": "HZK24"
@@ -22,9 +27,11 @@
     "log.gop": 1,
     "ymir.mode": 0,
     "kshell.frontend": 1,
-    "init.leave_with_log":1,
+    "init.leave_with_log": 0,
     "init.log.gop": 1,
-    "init.leave_with_log.target_partition_uuid":"5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd"
+    "init.leave_with_log.dump_full_ram": 0,
+    "panic.mvp": 0,
+    "init.leave_with_log.target_partition_uuid": "5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd"
   },
   "out_put_path": {
     "src_base": "${PROJECT_ROOT}",

@@ -839,3 +839,21 @@ void mmu_partition::seal()
 {
     sealed_ = true;                            // 封印后 map/adopt/reserve/unmap/vba 全拒
 }
+
+// ============================================================================
+// mmu_map_foreign_identity_4k — 直落外来槽的恒等 4K 叶子（不进台账）
+// ============================================================================
+// 用途：kernel_tmp_table 的低半槽 [0..63] 不属于任何 partition（P2=64..255，
+// P3=256..511），但 panic 蹦床必须在那里有一条 va==pa 的可执行映射（E4 起跳）。
+// 语义刻意不经过 mmu_partition：
+//   · 只写 PML4/PDPT/PD/PT，缺级自动新建（kernel_pgtable 记账）；
+//   · 不登记台账——该槽由调用方标 foreign，任何 partition 都不会来查它；
+//   · 目标叶子必须原本不存在（leaf_place 的既有前置条件），重复调用 = 失败，
+//     不做事后修补（panic 铺路只允许一次成型）。
+loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
+                                       const pgaccess& acc)
+{
+    if (pml4_pa == 0) return SRC_LOC();
+    if ((pa & (PAGE_BYTES - 1)) != 0) return SRC_LOC();
+    return leaf_place(pml4_pa, (vaddr_t)pa, pa, PAGE_BYTES, acc);
+}

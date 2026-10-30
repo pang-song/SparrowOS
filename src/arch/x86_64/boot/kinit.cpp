@@ -17,6 +17,7 @@
 #include "arch/x86_64/core_hardwares/ioapic.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
 #include "boot/boot_cfg.h"        // g_boot_cfg.require_i8042（硬性启动要求）
+#include "boot/panic_v2.h"        // panic.elf MVP 冒烟触发
 #include "init/init_fatal.h"     // boot 阶段收尸（区别于 Panic）
 #include "abi/src_loc.h"         // SRC_LOC()
 #include "arch/x86_64/PCIe/prased.h"
@@ -226,6 +227,14 @@ extern "C" void kernel_start()
                     (unsigned long)ring_pbase,
                     (unsigned long)(uint64_t)interrupt_log_ring->get_soul()->buff,
                     (unsigned long)IRQ_LOG_RING_BYTES);
+    }
+
+    // ── panic.elf MVP 冒烟：APs_bringup 之前发动 ──
+    //   boot.cfg panic.mvp=1 时直接跳 panic.elf（E5：当前 CR3 = kernel_table，
+    //   蹦床已由 mem_init::load_low_half_segments 装好并映射）。默认 0 = 不触发。
+    if (g_boot_cfg.panic_mvp) {
+        init_printk("[panic.mvp] triggering panic_v2 before APs_bringup");
+        panic_v2("panic.elf MVP smoke test: hello from kernel_start");
     }
 
     // ── AP 低半 IDT 必须在 APs_bringup 之前补好 ──

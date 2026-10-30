@@ -18,6 +18,10 @@ MEMORY {
     VRAM (rwx) : ORIGIN = KImgvbase, LENGTH = __KImgSize
     /*物理内存初始化代码区 */
     init (rx) : ORIGIN = ap_bootstrap_base, LENGTH = init_sec_size
+    /* panic 低半恒等蹦床页：VA == PA == 0x80000（<1MB，避开 IVT/BDA 与
+       video/BIOS ROM；不参与高半映像）。E4/E5 切 CR3 的落点。
+       独立 MEMORY 区是为了让 VA/PA 都被钉死成 0x80000——不是"某段之后"。 */
+    tramp (rx) : ORIGIN = 0x80000, LENGTH = 0x1000
 }
 
 SECTIONS { 
@@ -46,6 +50,17 @@ SECTIONS {
         . = ALIGN(4K);
         ap_bootstrap_end = .;
     } > init : ap_bootstrap_stack
+    /* panic 蹦床：VA == PA == 0x80000（低半恒等）。
+       装载者：init 的 panic_prepare 从 kimg 按 section 名扫出内容并拷贝；
+       kernel 侧 mem_init::load_low_half_segments 会按 PT_LOAD 再幂等拷一次
+       并映射进 kernel_table。不要把它当普通低半段理解——E4 在 mem_init 之前
+       就要用它，所以 init 必须先铺好。 */
+    .panic_trampoline : {
+        panic_trampoline_begin = .;
+        *(.panic_trampoline)
+        . = ALIGN(4K);
+        panic_trampoline_end = .;
+    } > tramp :panic_trampoline
     . = KImgvbase;
     .text : {
         text_begin = .;
@@ -95,6 +110,7 @@ PHDRS {
     ap_bootstrap_rodata PT_LOAD FLAGS(4);
     ap_bootstrap_data PT_LOAD FLAGS(6);
     ap_bootstrap_stack PT_LOAD FLAGS(6);
+    panic_trampoline PT_LOAD FLAGS(5);   /* PF_R | PF_X：panic 蹦床恒等页 */
     text PT_LOAD FLAGS(5 | 0x100);      /* PF_R | PF_X (RX) */
     data PT_LOAD FLAGS(6 | 0x100);      /* PF_R | PF_W (RW) */   
     rodata PT_LOAD FLAGS(4 | 0x100);    /* PF_R (R) */

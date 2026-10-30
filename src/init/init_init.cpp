@@ -28,6 +28,7 @@
 #include "memory/memory_base.h"
 #include "init/init_phase_ctx.h"
 #include "init/phase_3.h"
+#include "init/panic_prepare.h"
 #include "init/init_heap_v3.h"
 void wrmsr_func(uint32_t offset, uint64_t value)
 {
@@ -698,7 +699,16 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     ctx_intervals iv;
     if (phase_3b(&kernel_tmp_table, &P3, kernel_vaddr_top, header, &em, &iv) != 0)
         init_fatal::halt(SRC_LOC());
-    
+
+    // ── Phase 3c：panic 世界预铺（MVP）──
+    //   必须在 Phase 4 建包之前：bbs PA / panic 窗口基址是 packet 一等字段。
+    //   必须在 E2 之前：panic_table / kernel_tmp 低位蹦床映射 / 映像装载都要
+    //   在 init 世界还有分配能力时完成。
+    init_printk("======== Phase 3c: prepare panic world ========");
+    if (phase_4_panic_prepare(&kernel_tmp_table, &em, header) != 0)
+        init_fatal::halt(SRC_LOC());
+
+
     // Phase 4: 构建 v2 信息包
     // 包物理页由 page_allocator_v2 分配（free_ram_explore + pages_set 提交），
     // 语义态 transfer_package 入账穿越——kernel 收养 mem_map 后即知这些页被占用，

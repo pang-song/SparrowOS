@@ -70,7 +70,7 @@ add_custom_target(initramfs
 add_dependencies(ksymbols symbols_dumper init.elf kernel.elf)
 
 add_dependencies(kernel_resources initramfs) 
-add_dependencies(initramfs ksymbols)
+add_dependencies(initramfs ksymbols panic.elf)
 
 # =====================================================
 # src_loc — 源码位置定位码解码表（纯宿主产物，不进映像）
@@ -181,6 +181,8 @@ add_executable(kernel.elf
     src/utils/debug_cap.cpp
     src/arch/x86_64/boot/kernel_entry.asm
     src/arch/x86_64/boot/ap_init_pemode_exceptions.asm
+    src/arch/x86_64/boot/panic_v2.cpp
+    src/arch/x86_64/boot/panic_trampoline.asm
     src/arch/x86_64/panic_processor_resources_shift.asm
     src/arch/x86_64/wheels.asm
     src/utils/int128_div.cpp
@@ -209,6 +211,7 @@ add_executable(init.elf
     src/init/init_v4_adopt.cpp
     src/init/phase_3a.cpp
     src/init/phase_3b.cpp
+    src/init/phase_4_panic_prepare.cpp
     src/init/kernel_mmu.cpp
     src/init/page_allocator_v2.cpp
     src/init/occupied_property_table.cpp
@@ -289,3 +292,17 @@ target_link_libraries(init.elf PRIVATE
 # 直接走系统默认 include 路径（#include <ravenfs/...>）。
 # 构建前置：本机升级安装该包（/usr/include/ravenfs/disk_struct_v2.0.h 存在）。
 target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})
+
+# =====================================================
+# panic.elf
+# =====================================================
+# 独立二进制：由 init.elf 在 boot 期装载（打包进 initramfs.img），
+# kernel.elf 只负责发动（填 bbs 遗言 + 跳低半蹦床）。
+add_executable(panic.elf
+    src/panic/main.cpp
+    src/panic/entry.asm
+)
+target_link_libraries(panic.elf PRIVATE
+    kspace_base_flags x86_kflags cpp_macro nasm_flags
+)
+target_link_options(panic.elf PRIVATE ${PANIC_LINK_OPTS})

@@ -3,6 +3,7 @@
 #include "init/init_asset_registry.h"
 #include "init/page_allocator_v2.h"
 #include "init/kernel_mmu.h"      // PHYACC_VA：信息包缓冲经窗口写入
+#include "init/panic_prepare.h"   // panic 引导一等字段（bbs_pa / phyacc_vbase）
 #include "init/util/printk.h"
 #include "memory/memory_base.h"
 
@@ -183,6 +184,9 @@ phyaddr_t build_init_to_kernel_header(
     h->free_segs_count         = free_segs_count;
     h->free_segs_descriptors_table = freesegs_off;
     h->logical_processor_count = header->logical_processor_count;
+    // panic 引导一等字段（init panic_prepare 产出；未就绪 = 0 = fail-closed）
+    h->panic_bbs_pa            = panic_prepare_bbs_pa();
+    h->panic_phyacc_vbase      = panic_prepare_phyacc_vbase();
 
     // ---- phymem_segments ----
     if (seg_sz && seg_view)

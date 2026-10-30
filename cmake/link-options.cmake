@@ -25,6 +25,12 @@ set(INIT_LINK_OPTS
     -T${CMAKE_SOURCE_DIR}/init_v4.ld
 )
 
+# panic.elf：固定地址（64TB）非 PIE，五段 + 显式 guard 洞。
+set(PANIC_LINK_OPTS
+    ${COMMON_ELF_LINK_OPTS}
+    -T${CMAKE_SOURCE_DIR}/src/panic/panic.ld
+)
+
 # Debug 附加链接标志
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     list(APPEND KERNEL_LINK_OPTS -g)
