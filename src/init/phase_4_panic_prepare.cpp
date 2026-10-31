@@ -1,5 +1,6 @@
 #include "init/panic_prepare.h"
 #include "abi/asset_names.h"
+#include "abi/sparrowos_vmcore.h"             // SPARROWOS_KSEG_*（bbs kimg_4_sges 下标契约）
 #include "abi/panic_v2.h"
 #include "arch/x86_64/core_hardwares/primitive_gop_types.h"  // GlobalBasicGraphicInfoType（透传 payload）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // g_uart_base_port（loader 包字段权威值）
@@ -770,6 +771,52 @@ void fill_mem_view_handoff(panic_bbs_t* bbs, const phymem_segment* view,
 }
 
 // ════════════════════════════════════════════════════════════════════════
+// kernel 身份交接：四段物理区间 + GS 复合体基址（panic 转储 note 用）
+// ════════════════════════════════════════════════════════════════════════
+// 谁消费：panic.elf 的 fullmemdump 要写 SPARROW note，note 的职责是让外部
+// 解析工具"最小找到根"——内核四段落哪、per-CPU GS 复合体在哪。这两样只有
+// init 知道（资产树在 phase_3a/3b 登记），panic 世界既没有 kernel ELF 也没
+// 资产表，不能自己猜。所以 bbs 里 kimg_4_sges[4] / GS_complex_base 就是
+// 这条信息的交接点。
+//
+// 下标契约：kimg_4_sges[i] 的 i **就是** SPARROWOS_KSEG_*（text/data/rodata/
+// bss）。这不是新约定——note 的 kintervals 本来就是这个顺序；这里让 bbs 和
+// note 共用同一个枚举，改名/换序在编译期可见。
+//
+// 查不到（资产缺失）就留零：note 里表现为"该段未知"，不影响映射/账本/dump
+// 本身，也绝不 halt。
+void fill_kernel_identity(panic_bbs_t* bbs)
+{
+    if (bbs == nullptr || g_asset_registry == nullptr) return;
+
+    struct seg_want { const char* name; uint32_t idx; };
+    const seg_want table[] = {
+        { asset_names::kernel_code,   SPARROWOS_KSEG_TEXT   },
+        { asset_names::kernel_data,   SPARROWOS_KSEG_DATA   },
+        { asset_names::kernel_rodata, SPARROWOS_KSEG_RODATA },
+        { asset_names::kernel_bss,    SPARROWOS_KSEG_BSS    },
+    };
+
+    uint32_t got = 0;
+    for (const seg_want& w : table) {
+        bbs->kimg_4_sges[w.idx] = vm_interval{};
+        const asset_entry_t* e = g_asset_registry->read(w.name);
+        if (e == nullptr || e->data == nullptr) continue;
+        bbs->kimg_4_sges[w.idx] = *static_cast<const vm_interval*>(e->data);
+        ++got;
+    }
+
+    bbs->GS_complex_base = 0;
+    if (const asset_entry_t* e = g_asset_registry->read(asset_names::gs_complexes)) {
+        if (e->data != nullptr)
+            bbs->GS_complex_base = static_cast<const vm_interval*>(e->data)->pbase();
+    }
+
+    init_printk("panic_prepare: kernel identity segs=%u/4 gs=0x%lx",
+                (unsigned)got, (unsigned long)bbs->GS_complex_base);
+}
+
+// ════════════════════════════════════════════════════════════════════════
 // P4 配方交接：把 init 建 panic_partition 的"怎么做"整包交给 panic.elf
 // ════════════════════════════════════════════════════════════════════════
 // 验收口径（设计方 2026-10-31）：panic.elf **不是**继承一张黑盒页表，
@@ -1067,6 +1114,7 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     // bbs 页本身不再单独 map：它是 freeSystemRam 的一页，已在 C2 的窗里。
     // （单独 map 会与整段窗重叠，KMMU 直接拒绝。）
     fill_mem_view_handoff(bbs, pure_view, pure_count);
+    fill_kernel_identity(bbs);
 
     // ── G. 屏幕 / 字库：panic 世界的取证面 ──
     //   cell_matrix 不再由 init 预分配：panic.elf 的页框 MM 已就绪，由它按

@@ -72,6 +72,10 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     uint32_t whistle_blowser_x2apic_id;
     uint32_t pages_arr_segs_count;
     uint32_t COM1_port_addr;//0~0xffff有效，大于等于0x10000无效
+    // kernel.elf 四段物理区间：下标 = abi/sparrowos_vmcore.h 的 SPARROWOS_KSEG_*
+    //（TEXT/DATA/RODATA/BSS）。init Phase 4 从资产树查表填写；panic 转储时
+    // 原样搬进 SPARROW note 的 kintervals，让外部解析器能最小找到内核。
+    // 全零 = 该段未知（资产缺失），不影响 panic 的任何映射。
     vm_interval kimg_4_sges[4];
     // 物理访问窗（唯一口径）：panic 世界访问物理地址 pa 一律用
     // `panic_img_paddr_access_window.vbase() + pa`。
