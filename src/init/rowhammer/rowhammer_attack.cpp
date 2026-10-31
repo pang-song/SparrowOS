@@ -1445,100 +1445,157 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
 }
 
 // ════════════════════════════════════════════════════════════════
-// R3 开门第一刀 —— A→B→A 冲突探测（bank 指纹）
+// R3 开门第一刀 —— A→B 冲突探测（bank 指纹）
 //
-// 为什么不铺"256 B 网格扫描"（原计划）：第五跑把背景量出来之后，网格扫描
-// 的判据本来就站不住 —— 顺序扫的 ACT/访问 只反映"一次 ACT 覆盖 2 KB"，
-// 完全看不出 bank。**顺序扫永远打不出冲突**，这是第四跑已经证明的事。
+// 为什么不铺"256 B 网格扫描"（原计划）：顺序扫的 ACT/访问 只反映"一次 ACT
+// 覆盖 2 KB"，**永远打不出 bank 冲突**（第四跑已证）。要分 bank 只能强制冲突：
+//   · A、B 同 bank 不同 row → 每次换地址都要 precharge + ACT，act/访问 ≈ 1.0；
+//   · A、B 不同 bank        → 两条 row 各开各的，之后全命中，act/访问 ≈ 0；
+//   · A、B 同一条 row       → row hit，≈ 0。
 //
-// 真正能分出 bank 的是**强制冲突**：
-//   · A、B 同 bank 不同 row  → 每次换地址都得 precharge + ACT，act/访问 ≈ 1.0；
-//   · A、B 不同 bank         → 两条 row 各开各的，之后全命中，act/访问 ≈ 0；
-//   · A、B 同一条 row        → 同上 ≈ 0（只是 row hit）。
-// 于是"act/访问 随地址间距的尖峰"就是 bank 交织周期的直接画像，
-// 不需要任何模型假设，也不需要知道 MAD_* 的哈希规则。
+// ⚠ 第六跑踩的坑：第一版直接 ping-pong 两个地址，结果 65 个点全是 act=0、
+//   ns/acc=1.43 —— **1.43 ns 是 L1 延迟，不是 DRAM 的 11.4 ns**。两个地址在
+//   L1 里躺得好好的，DRAM 一次都没被访问，测的是缓存不是 bank。
+//   修法：把这段窗口**按 UC 映射**（现成的 map_uc / KSPACE_RW_UC_ACCESS），
+//   每次访问都真的出到 DRAM，而行缓冲的状态照样保留 —— 这正是这个探测需要的。
+//   （不能用 clflush 代替：clflush 会把行也关掉，"不同 bank" 和 "同 bank 不同 row"
+//   就都退化成 1.0，判别力直接消失。）
 //
 // 布点：间距 = k × 2048 B（2048 = 第四/五跑实测的"一次 ACT 跨度"）。
-// k = 0 是**背景控制**（同一地址 ping-pong，全在 L1，ACT 只可能是背景）；
-// k = 1..64 覆盖 2 KB ~ 128 KB。若全都不冲突，说明 bank 周期 > 128 KB，
-// 下次把 k 拉到更大再扫，**不猜**。
-//
-// 每点 1 万对（2 万次访问）：冲突时约 1 ms（被 tRC 拖住），不冲突时约 0.2 ms。
-// 整段 65 点最坏 ~80 ms。
+// 窗口 2 MB ⇒ k 最大 1024。密集扫 1..128（2 KB~256 KB）+ 稀疏点补齐到 2 MB：
+// bank 周期若按 256 KB/1 MB 走，密集段看不到，稀疏点兜住。
+// k = 0 是**同行控制**：同一地址 ping-pong，UC 下照样出 DRAM，但永远命中同一条
+// row ⇒ 除首次 ACT 外不该再有 ACT。它同时把"探测本身会不会制造 ACT"钉死：
+// 若 k=0 就冒出一大堆 ACT，说明 ACT 不是来自地址冲突，整个探测作废。
 // ════════════════════════════════════════════════════════════════
-constexpr uint64_t kActUnitBytes = 2048;    // 一次 ACT 的地址跨度（实测）
-constexpr uint64_t kPairCount    = 10000;   // 每个间距点 1 万对
-constexpr uint64_t kPairKMax     = 64;      // 2 KB × 64 = 128 KB
+constexpr uint64_t kActUnitBytes = 2048;      // 一次 ACT 的地址跨度（实测）
+constexpr uint64_t kPairCount    = 5000;      // 每个间距点 5000 对
+constexpr uint64_t kUcWindowMb   = 2;         // UC 窗口大小（覆盖 k ≤ 1024）
+constexpr uint64_t kDenseKMax    = 128;
+constexpr uint64_t kSparseK[]    = { 160, 192, 256, 384, 512, 768, 1024 };
+constexpr uint32_t kSparseCount  =
+    (uint32_t)(sizeof(kSparseK) / sizeof(kSparseK[0]));
 
-// 两个地址交替读 pairs 次。volatile 保证不会被合并成一次 load ——
-// 一旦被优化掉，整个探测就变成"读两次同一个值"，什么也测不出来。
-uint64_t ping_pong(phyaddr_t a, phyaddr_t b, uint64_t pairs)
+// 在 UC 窗口里交替读两个地址 pairs 次。UC ⇒ 每次访问都出 DRAM；
+// volatile ⇒ 保证不会被优化成一次 load（优化掉就等于什么都没测）。
+uint64_t ping_pong(const uint8_t* uc_base, uint64_t off_b, uint64_t pairs)
 {
-    volatile uint64_t* pa = reinterpret_cast<volatile uint64_t*>(PHYACC_VA(a));
-    volatile uint64_t* pb = reinterpret_cast<volatile uint64_t*>(PHYACC_VA(b));
+    const volatile uint64_t* pa = reinterpret_cast<const volatile uint64_t*>(uc_base);
+    const volatile uint64_t* pb =
+        reinterpret_cast<const volatile uint64_t*>(uc_base + off_b);
     uint64_t s = 0;
     for (uint64_t i = 0; i < pairs; ++i) { s += *pa; s += *pb; }
     return s;
 }
 
-void r3_conflict_probe(phyaddr_t base, uint64_t span)
+// 单点测量：返回 act/acc ×100；同时把 ns/acc 带回（判 UC 是否真的生效）。
+uint64_t probe_point(const uint8_t* uc_base, uint64_t k,
+                     uint64_t* out_ns_per_acc, uint64_t* out_act)
+{
+    const uint64_t off_b = k * kActUnitBytes;
+
+    (void)ping_pong(uc_base, off_b, 32);          // 预热：页表 / TLB
+
+    const uint64_t a0 = act_total();
+    const uint64_t t0 = init_tsc_now();
+    (void)ping_pong(uc_base, off_b, kPairCount);
+    const uint64_t t1 = init_tsc_now();
+    const uint64_t a1 = act_total();
+
+    const uint64_t acc = kPairCount * 2ull;
+    const uint64_t d   = (a1 >= a0) ? (a1 - a0) : 0;
+    const uint64_t ns  = init_tsc_to_ns(t1 - t0);
+
+    if (out_act)        *out_act        = d;
+    if (out_ns_per_acc) *out_ns_per_acc = (acc != 0 && ns != 0) ? (ns * 100ull / acc) : 0;
+    return (acc != 0) ? (d * 100ull / acc) : 0;
+}
+
+void r3_conflict_probe(mmu_partition& mmio, phyaddr_t base, uint64_t span)
 {
     if (!s_telemetry_ok) {
         init_printk("rowhammer: r3: conflict skipped（telemetry 未打开，ACT 无从计量）");
         return;
     }
-    if (span < (kPairKMax + 1) * kActUnitBytes) {
-        init_printk("rowhammer: r3: conflict skipped（工作集 %luMB 不够铺到 %luKB 间距）",
-                    (unsigned long)(span / MB),
-                    (unsigned long)(kPairKMax * kActUnitBytes / 1024ull));
+
+    const uint64_t win_bytes = kUcWindowMb * MB;
+    if (span < win_bytes) {
+        init_printk("rowhammer: r3: conflict skipped（工作集 %luMB < UC 窗口 %luMB）",
+                    (unsigned long)(span / MB), (unsigned long)kUcWindowMb);
         return;
     }
 
-    init_printk("rowhammer: r3: conflict 开始 k=0..%lu 间距=%luB×k 每点 %lu 对",
-                (unsigned long)kPairKMax, (unsigned long)kActUnitBytes,
-                (unsigned long)kPairCount);
+    // 把工作集开头这段按 UC 映进来：这是整个探测成立的前提。
+    const vaddr_t uc_va = map_uc(mmio, base, win_bytes);
+    if (uc_va == 0) {
+        init_printk("rowhammer: r3: conflict skipped（UC 映射 %luMB 失败）",
+                    (unsigned long)kUcWindowMb);
+        return;
+    }
+    const uint8_t* uc = reinterpret_cast<const uint8_t*>(uc_va);
+
+    init_printk("rowhammer: r3: conflict 开始 UC=%luMB 间距=%luB×k 每点 %lu 对 k=0..%lu+稀疏",
+                (unsigned long)kUcWindowMb, (unsigned long)kActUnitBytes,
+                (unsigned long)kPairCount, (unsigned long)kDenseKMax);
 
     uint64_t hit_k[16] = { 0 };
     uint32_t hit_n     = 0;
+    uint64_t ns_bad    = 0;      // 看起来还在缓存的点数（ns/acc < 5）
 
-    for (uint64_t k = 0; k <= kPairKMax; ++k) {
-        const phyaddr_t a = base;
-        const phyaddr_t b = base + k * kActUnitBytes;
-        if (b + 64 > base + span) break;
+    // ── 先打 k=0 背景控制，再密集扫 ──
+    for (uint64_t k = 0; k <= kDenseKMax; ++k) {
+        uint64_t ns_per = 0, act = 0;
+        const uint64_t per_x100 = probe_point(uc, k, &ns_per, &act);
 
-        (void)ping_pong(a, b, 64);            // 预热：走页表 / TLB，别把页表遍历算成冲突
+        // ns/acc < 5 意味着访问远快于 DRAM 延迟 ⇒ UC 没生效，这个点不可信。
+        const bool uc_ok = (ns_per >= 500ull);      // 5.00 ns
 
-        const uint64_t a0 = act_total();
-        const uint64_t t0 = init_tsc_now();
-        (void)ping_pong(a, b, kPairCount);
-        const uint64_t t1 = init_tsc_now();
-        const uint64_t a1 = act_total();
-
-        const uint64_t acc = kPairCount * 2ull;
-        const uint64_t d   = (a1 >= a0) ? (a1 - a0) : 0;
-        const uint64_t ns  = init_tsc_to_ns(t1 - t0);
-        const uint64_t per_x100 = d * 100ull / acc;
-
-        init_printk("rowhammer: r3: pair k=%lu(+%luB) act=%lu act/acc=%lu.%02lu "
-                    "ns/acc=%lu.%02lu%s",
-                    (unsigned long)k,
-                    (unsigned long)(k * kActUnitBytes),
-                    (unsigned long)d,
-                    (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
-                    (unsigned long)(ns / acc), (unsigned long)((ns * 100ull / acc) % 100ull),
-                    (per_x100 >= 50ull) ? "  ← 冲突（同 bank 不同 row）" : "");
-
+        if (k == 0 || per_x100 >= 5ull || !uc_ok) {
+            init_printk("rowhammer: r3: pair k=%lu(+%luB) act=%lu act/acc=%lu.%02lu "
+                        "ns/acc=%lu.%02lu%s%s",
+                        (unsigned long)k, (unsigned long)(k * kActUnitBytes),
+                        (unsigned long)act,
+                        (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
+                        (unsigned long)(ns_per / 100), (unsigned long)(ns_per % 100),
+                        uc_ok ? "" : "  ← 太快，UC 没生效，本点作废",
+                        (per_x100 >= 50ull) ? "  ← 冲突（同 bank 不同 row）" : "");
+        }
+        if (!uc_ok) { ++ns_bad; continue; }
         if (per_x100 >= 50ull && hit_n < 16) hit_k[hit_n++] = k;
     }
 
-    // 汇总：把"冲突的间距"列出来。它是 R5 布点的直接依据 ——
-    // 想锤同一 bank 的两个 row，间距就该落在这些 k 上。
+    // ── 稀疏点：兜住大周期（128 KB ~ 2 MB）──
+    for (uint32_t i = 0; i < kSparseCount; ++i) {
+        const uint64_t k = kSparseK[i];
+        if ((k + 1) * kActUnitBytes > win_bytes) break;
+
+        uint64_t ns_per = 0, act = 0;
+        const uint64_t per_x100 = probe_point(uc, k, &ns_per, &act);
+        const bool uc_ok = (ns_per >= 500ull);
+
+        init_printk("rowhammer: r3: pair k=%lu(+%luKB) act=%lu act/acc=%lu.%02lu "
+                    "ns/acc=%lu.%02lu%s%s",
+                    (unsigned long)k, (unsigned long)(k * kActUnitBytes / 1024ull),
+                    (unsigned long)act,
+                    (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
+                    (unsigned long)(ns_per / 100), (unsigned long)(ns_per % 100),
+                    uc_ok ? "" : "  ← 太快，UC 没生效，本点作废",
+                    (per_x100 >= 50ull) ? "  ← 冲突" : "");
+        if (!uc_ok) { ++ns_bad; continue; }
+        if (per_x100 >= 50ull && hit_n < 16) hit_k[hit_n++] = k;
+    }
+
+    (void)mmio.unmap(uc_va);
+
+    if (ns_bad != 0) {
+        init_printk("rowhammer: r3: 警告 —— 有 %lu 个点 ns/acc < 5ns（UC 未生效），"
+                    "这些点已作废，不能用来判 bank", (unsigned long)ns_bad);
+    }
+
     if (hit_n == 0) {
-        init_printk("rowhammer: r3: conflict 汇总：k=1..%lu 全不冲突（act/acc<0.5）"
-                    " → bank 周期 > %luKB，下次把 kMax 拉大再扫；**不要**用"
-                    "「没有冲突」去反推 bank 数",
-                    (unsigned long)kPairKMax,
-                    (unsigned long)(kPairKMax * kActUnitBytes / 1024ull));
+        init_printk("rowhammer: r3: conflict 汇总：一个冲突点都没有 → 2 KB~2 MB 内"
+                    "没有同 bank 地址对。**不要**反推 bank 数；下一步是把 UC 窗口"
+                    "拉到 8 MB 再扫（k 上限 4096）");
     } else {
         init_printk("rowhammer: r3: conflict 汇总：命中 %u 个间距，前几个 k = "
                     "%lu %lu %lu %lu %lu %lu %lu %lu",
@@ -1692,7 +1749,7 @@ void report_opp(volatile MTL::mc::mc_block_t* mc0, const rate_t& r64, uint64_t f
                 (unsigned long)(ratio_x100 / 100), (unsigned long)(ratio_x100 % 100));
 }
 
-bool r1_rate_probe()
+bool r1_rate_probe(mmu_partition& mmio)
 {
     const uint64_t fs = init_tsc_fs_per_tick();     // 首次锚定在此完成（HPET 已起）
     if (fs != 0) {
@@ -1782,7 +1839,7 @@ bool r1_rate_probe()
 
         // ── R3 开门：A→B→A 冲突探测（bank 指纹）──
         //   必须在 sweep 之后：它依赖"一次 ACT ≈ 2 KB"这个刚被量出来的常数。
-        r3_conflict_probe(w.pa, w.bytes);
+        r3_conflict_probe(mmio, w.pa, w.bytes);
     }
 
     // 内存纪律：init 拿的必须还。翻回 free 之后 kernel 侧的 free_segs 才拿得回
@@ -1873,7 +1930,7 @@ bool rowhammer_attack(mmu_partition& mmio)
     // ── R1：可达访问速率上限 ──
     //   底座只证明"看得见"，这一步回答"打得到多快"。工作集拿不到就停：
     //   后续 R3/R5 全都建立在"能对 DRAM 施压"这个前提上。
-    const bool rate_ok = r1_rate_probe();
+    const bool rate_ok = r1_rate_probe(mmio);
     r1_mchbar_release(mmio);
     if (!rate_ok) {
         quiet.release();
