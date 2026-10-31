@@ -397,6 +397,41 @@ bg  spin=2000us act=1224 act/s=0.6M nonsr=1398811
 > 不让无效点混进结论。
 
 
+### 2.13 主窗口内存类型：WB + 1 GB 大页（查 loader 源码，不是猜）
+
+`edk2/PlayOSLoaderPkg/InitTmpTable.c`：
+
+```c
+MapRange(RootPa, INIT_TMP_WINDOW_VBASE, 0, DramTop,
+         LeafBitsFromAccess(INIT_WINDOW_ACCESS_BITS),
+         Win1G ? PAGE_1G : PAGE_2M, &W, L"window");
+// LeafBitsFromAccess = PTE_PRESENT | PTE_RW | PTE_NX   ← 没有 PWT / PCD
+```
+
+**⇒ 默认 WB，且优先 1 GB 页**（`CpuHas1GBPages`）。设计意图就是 TLB 融合：
+128 MB 工作集只占 128 个 1 GB 叶，不产生页表遍历抖动。
+
+这条把两件事同时钉死：
+
+1. **第六跑的 `ns/acc = 1.43` 是 L1 命中**，不是 DRAM —— 窗口可缓存。
+2. **打掉缓存必须用 `clflush`，不能用 UC 映射**：clflush 只失效缓存行、不动
+   DRAM 行状态；UC 映射会把每次访问串行化到 172 ns（第七跑实测），行状态被
+   搅乱，连 k=0 的同行控制都自己冒出 1706 次 ACT（本该≈背景 0.61 M）。
+
+### 2.14 第七跑（UC 方案）的结论：作废，但留下一个反面判据
+
+`init_log_09b294fbf55f3d19`：136 个点全是 `act/acc ≈ 0.30`，`ns/acc ≈ 172 ns`。
+**没有任何尖峰**，且 k=0 自己就有 1706 次 ACT。
+
+读法：172 ns 是 UC 串行化的代价（DRAM 延迟 11.4 ns 的 15 倍），而 k=0 的 ACT
+量级 ≈ 背景（0.61 M/s × 1.73 ms ≈ 1050）。所以那一轮**测到的全是背景与串行化
+副作用，与 bank 无关**。整套 UC 方案判死，理由记在这里，别再走一遍。
+
+**反向判据（写进代码）**：新探测先跑一个控制组 —— 2 KB 内顺序走 32 条线、
+每条前 clflush，**必须复现 act/访问 ≈ 0.031**（与第四跑 sweep 的 stride=64B
+同值）。控制组对不上，后面的 bank 数据一律不看。
+
+
 ## 三、已排除的路径（不要再走）
 
 | 路径 | 结论 | 原因 |
