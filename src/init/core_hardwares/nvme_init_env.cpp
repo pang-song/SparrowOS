@@ -26,6 +26,7 @@
 #include "init/page_allocator_v2.h"
 #include "init/init_xsdt.h"
 #include "init/util/printk.h"
+#include "util/uuid.h"
 
 #include "log/vprintkv2.h"
 
@@ -36,50 +37,6 @@ extern "C" uint64_t now_ts_us();
 
 namespace nvme {
 
-namespace {
-
-
-// ── UUID 文本（8-4-4-4-12）→ 16B ─────────────────────────────────
-int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-bool parse_uuid_text(const char* text, uint8_t out[16])
-{
-    if (text == nullptr) return false;
-
-    // 严格 36 字符 + 4 个 '-' 的位置；其余必须成对是 hex。
-    uint32_t len = 0;
-    while (text[len] != '\0') ++len;
-    if (len != 36) return false;
-    if (text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-')
-        return false;
-
-    uint32_t oi = 0;
-    for (uint32_t i = 0; i < 36; ) {
-        if (text[i] == '-') { ++i; continue; }
-        const int hi = hex_nibble(text[i]);
-        const int lo = (i + 1 < 36) ? hex_nibble(text[i + 1]) : -1;
-        if (hi < 0 || lo < 0 || oi >= 16) return false;
-        out[oi++] = static_cast<uint8_t>((hi << 4) | lo);
-        i += 2;
-    }
-    return oi == 16;
-}
-
-bool bytes_equal(const uint8_t* a, const uint8_t* b, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; ++i) {
-        if (a[i] != b[i]) return false;
-    }
-    return true;
-}
-
-} // namespace
 
 // ════════════════════════════════════════════════════════════════
 // init_platform
@@ -303,7 +260,7 @@ bool init_env::init_controllers()
 blk::device* init_env::find_ravenfs_uuid(const char* uuid_text)
 {
     uint8_t want[16];
-    if (!parse_uuid_text(uuid_text, want)) {
+    if (!uuid::parse_text(uuid_text, want)) {
         platform_.log(log_level::error, "bad RavenFS uuid text '%s'",
                       uuid_text != nullptr ? uuid_text : "(null)");
         return nullptr;
@@ -347,7 +304,7 @@ blk::device* init_env::find_ravenfs_uuid(const char* uuid_text)
             const bool magic_ok = (sb->magic[0] == RFS_SB_MAGIC_W0);
             const bool version_ok = (sb->version == RAVENFS_VERSION);
             const bool uuid_ok = magic_ok && version_ok &&
-                                 bytes_equal(sb->uuid, want, 16);
+                                 uuid::equal(sb->uuid, want);
 
             platform_.log(log_level::info,
                           "%s: bs=%u magic=%u version=%u uuid_match=%u",

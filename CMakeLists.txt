@@ -247,6 +247,7 @@ add_executable(init.elf
     src/init/rowhammer/rowhammer_attack.cpp
     src/init/util/init_time.cpp
     src/utils/cmos_rtc.cpp                  # CMOS 只读（init/panic 共用一份）
+    src/utils/uuid.cpp                      # UUID 文本/二进制（init/panic 共用一份）
     src/init/ravenfs/rfs_platform_init.cpp
     src/init/ravenfs/rfs_io.cpp
     src/init/ravenfs/rfs_mount.cpp
@@ -346,6 +347,7 @@ add_executable(panic.elf
     src/init/core_hardwares/nvme_prp.cpp         # PRP1/PRP2（同上）
     src/init/core_hardwares/nvme_pci_scan.cpp    # ACPI/PCIe 找盘（同上）
     src/utils/cmos_rtc.cpp                   # CMOS 只读（init/panic 共用一份）
+    src/utils/uuid.cpp                       # UUID 文本/二进制（init/panic 共用一份）
     src/init/init_heap_v3.cpp                # 堆算法（与 init.elf 同一份）
     src/init/kernel_mmu.cpp                  # 与 init.elf 同一份 mmu_root/mmu_partition
     src/utils/vm_interval_pages.cpp          # vm_interval::to_pages_info（三世界共用）
