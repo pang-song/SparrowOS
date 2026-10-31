@@ -91,6 +91,21 @@ $<$<CONFIG:Debug>:-g -O0 -gdwarf-4>
 $<$<CONFIG:Release>:-O2>
 ```
 
+**例外（2026-10-31 修宪）：`init.elf` 自身的源文件不受 `-mgeneral-regs-only` 约束。**
+
+`init` 是一次性 BSP 的独舞：单核、无调度、无上下文切换，跑完直接把控制权交给
+kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 FPU）在这里都不成立，
+纪律反而挡住向量化等正经手段。
+
+- 构建层：`target_compile_options(init.elf PRIVATE -msse2)` 把 xmm 打开；
+  `-mgeneral-regs-only` 在 `x86_kflags` 里原样保留，**OBJECT 库与 kernel.elf 照旧受约束**。
+- 前提（缺一不可）：`init_entry.asm` 在 `call init_main` 之前自证并打开 FPU/SSE
+  （`clts` / `CR0.EM=0` / `CR4.OSFXSR|OSXMMEXCPT=1` / `fninit`），且 `bsp` 横幅把
+  `CR0.TS/EM`、`CR4.OSFXSR/OSXMMEXCPT` 打进日志第一屏。没有这两条，"固件留给我们
+  FPU 可用"就是一条未经检查的假设。
+- 边界：AVX/ymm **未开**（XCR0 的 YMM 位固件通常没给，动了要自己 `xsetbv`）。
+  要开必须单独一笔，并在同一 commit 里补 banner 的 `cr4.osxsave/avx` 判据与真机验证。
+
 ### 1.4 两 ELF 世界
 
 | 镜像 | 入口点 | 链接脚本 | 职责 |
