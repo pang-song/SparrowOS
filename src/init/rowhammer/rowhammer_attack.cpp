@@ -606,13 +606,23 @@ namespace expect_reg {
 
 // 唯一来源：2026-10-31 真机实测（Tools/dram-probe/mchbar_dump）。
 // 改动这里的任何一条都要单独 commit 写明理由（换 BIOS / 换机器 / 换内存）。
+//
+// ⚠ 2026-10-31 真机日志（init_log_9714a8970c6f244e）证明：
+//   这里只能钉**地址解码配置**（MAD_*），时序寄存器是 **OPP 状态**，不是固件配置。
+//   证据：同一台机器两次 dump，sref 800→1401、rrd_sg 8→14、trcd 26→45、
+//   refm 208→364 —— 四个字段同时按 1.750 缩放，而 1.75 恰好 = 5600/3200。
+//   按 tCK 解释（5600 下 357 ps）四次都落在同一个物理值上：
+//   500 ns / 5.0 ns / 16.06 ns / 130 ns，旧 dump 在 3200 下也分别是
+//   500 / 5.0 / 16.25 / 130 ns —— 是同一个物理配置的两个频率点。
+//   所以时序寄存器降级为「记录 + 归一化」，只拦真·配置变化（MAD_*）。
 constexpr uint32_t MAD_INTER      = 0x08010001u;   // DDR5 / x32 / 8.0 GB per channel
 constexpr uint32_t MAD_INTRA_CH0  = 0x01018100u;   // eim=1 ebh=1 bg0hash=A[8]
 constexpr uint32_t MAD_INTRA_CH1  = 0x01018100u;
 constexpr uint32_t MAD_DIMM_CH0   = 0x00000010u;   // x8 / 1 rank / 8.0 GB
 constexpr uint32_t MAD_DIMM_CH1   = 0x00000010u;
-constexpr uint32_t SREF_IDLE      = 0x00000320u;   // 800 DCLK ≈ 571 ns
-constexpr uint64_t TC_ACT_MC0_CH0 = 0x0000001a06841020ULL;  // tfaw/rrd/trcd
+
+// 2026-10-31 那次 3200 MT/s 状态下的 sref 快照，只用来算 OPP 比值，**不进闸门**。
+constexpr uint32_t REF_SREF_3200  = 0x00000320u;
 
 }  // namespace expect_reg
 
@@ -707,6 +717,7 @@ void report_mc(uint32_t idx, volatile MTL::mc::mc_block_t* blk, gate_t& g)
     const uint32_t sref   = blk->shared.pm_opp_sref_idle_timer.raw;
     const uint32_t tel    = blk->shared.os_telemetry_control.raw;
     const uint64_t act    = blk->shared.pwm_act_count;
+    const uint64_t nonsr  = blk->shared.pwm_non_sr_count;
 
     init_printk("rowhammer: r1: mc%lu MAD inter=0x%lx intra0=0x%lx intra1=0x%lx "
                 "dimm0=0x%lx dimm1=0x%lx sref=0x%lx",
@@ -733,27 +744,27 @@ void report_mc(uint32_t idx, volatile MTL::mc::mc_block_t* blk, gate_t& g)
                 ((dimm0 >> 7) & 0x1u) ? "x16" : "x8",
                 (unsigned long)(((dimm0 >> 9) & 0x1u) + 1u));
 
-    init_printk("rowhammer: r1: mc%lu     telemetry=0x%lx%s act=%lu",
+    init_printk("rowhammer: r1: mc%lu     telemetry=0x%lx%s act=%lu nonsr=%lu",
                 (unsigned long)idx, (unsigned long)tel,
                 (tel & 1u) ? "" : " (bit0=0: ACT 计数不统计)",
-                (unsigned long)act);
+                (unsigned long)act, (unsigned long)nonsr);
 
-    // ── 寄存器闸门 ──
+    // ── 地址解码闸门（真·固件配置：决定 PA → {MC,ch,bank,row} 的映射）──
     bool ok = true;
     ok &= gate_reg(idx == 0 ? "mc0.mad_inter"  : "mc1.mad_inter",  inter,  expect_reg::MAD_INTER,     g);
     ok &= gate_reg(idx == 0 ? "mc0.mad_intra0" : "mc1.mad_intra0", intra0, expect_reg::MAD_INTRA_CH0, g);
     ok &= gate_reg(idx == 0 ? "mc0.mad_intra1" : "mc1.mad_intra1", intra1, expect_reg::MAD_INTRA_CH1, g);
     ok &= gate_reg(idx == 0 ? "mc0.mad_dimm0"  : "mc1.mad_dimm0",  dimm0,  expect_reg::MAD_DIMM_CH0,  g);
     ok &= gate_reg(idx == 0 ? "mc0.mad_dimm1"  : "mc1.mad_dimm1",  dimm1,  expect_reg::MAD_DIMM_CH1,  g);
-    ok &= gate_reg(idx == 0 ? "mc0.sref_idle"  : "mc1.sref_idle",  sref,   expect_reg::SREF_IDLE,     g);
-    init_printk("rowhammer: r1: gate mc%lu      regs %s",
+    init_printk("rowhammer: r1: gate mc%lu      mad %s",
                 (unsigned long)idx, ok ? "PASS" : "FAIL（逐项见上）");
 }
 
 // 时序面：TC_ACT 四个通道窗口全打（互相不一致就是映射错了），
-// TC_REFm / TC_RFTP / RFP 取 mc0.ch0 作代表（R5 算 RFM 触发点要用 tREFI/tRFC）。
+// TC_REFm / TC_RFTP / RFP / TC_CAS 取 mc0.ch0 作代表。
+// **不进门禁**：这些是 OPP 状态（见 expect_reg 的注释），只记录 + 归一化。
 void report_timing(volatile MTL::mc::mc_block_t* mc0,
-                   volatile MTL::mc::mc_block_t* mc1, gate_t& g)
+                   volatile MTL::mc::mc_block_t* mc1)
 {
     const uint64_t a00 = mc0->channel[0].tc_act.raw;
     const uint64_t a01 = mc0->channel[1].tc_act.raw;
@@ -782,9 +793,111 @@ void report_timing(volatile MTL::mc::mc_block_t* mc0,
                 (unsigned long)rp.t_rfc, (unsigned long)rfp,
                 (unsigned long)(rfp & 0xFFu));
 
-    const bool ok = gate_reg("mc0.ch0.tc_act", a00, expect_reg::TC_ACT_MC0_CH0, g);
-    init_printk("rowhammer: r1: gate mc0.ch0    tc_act %s", ok ? "PASS" : "FAIL");
+    // TC_CAS 的 tCL 是**单位判据**：本内存条是 CL46。
+    //   tcl 读 46 ⇒ TC_* 家族按 tCK（DRAM 时钟周期）编程；
+    //   tcl 读 23 ⇒ 按 DCLK（= tCK/2，gear2）。
+    // 一条寄存器就把「tRCD=45 到底是 32 ns 还是 16 ns」定死，不用猜。
+    const uint32_t cas = mc0->channel[0].tc_cas.raw;
+    const uint32_t tcl  = (cas >> 16) & 0x7Fu;
+    const uint32_t tcwl = (cas >> 24) & 0xFFu;
+    init_printk("rowhammer: r1: tc_cas mc0.ch0=0x%lx tcl=%lu tcwl=%lu "
+                "（本内存条 CL46：tcl=46 ⇒ TC_* 按 tCK；tcl=23 ⇒ 按 DCLK）",
+                (unsigned long)cas, (unsigned long)tcl, (unsigned long)tcwl);
 }
+
+// ════════════════════════════════════════════════════════════════
+// OPP 自测 —— 把"当前内存跑在什么频率"从假设变成测量（全程只读）
+//
+// 为什么必须测：2026-10-31 的两次 dump（Linux 侧 / init 侧）差 1.750 倍，
+// 那不是固件改了配置，是两次取样落在不同内存 OPP 上。而 ACT 速率、tRRD/tFAW
+// 上限、SREF 空闲阈值全都随频率走 —— 不记录 OPP 的测量没法跨启动比较。
+//
+// 两条互相独立的证据：
+//   ① PWM_NON_SR_COUNT：非自刷新的 DCLK 计数。夹一段 TSC 已知窗口 → 直接反推
+//      DCLK 频率。**不需要任何假设**（TSC 由 init_time 校准）。若 bit0=0 让这个
+//      计数器不动，就如实报 frozen，不编数。
+//   ② SC_GS_CFG.gear_mode：gear2 时 DRAM 时钟 = 2×DCLK，gear4 时相等 ——
+//      tCK 周期要靠它换算，这也是一条读出来的事实而不是约定。
+// ════════════════════════════════════════════════════════════════
+
+// DCLK 频率实测（Hz）。返回 0 = 计数器不走或 TSC 不可信。
+uint64_t measure_dclk_hz(volatile MTL::mc::mc_block_t* mc0)
+{
+    const uint64_t fs = init_tsc_fs_per_tick();
+    if (fs == 0) return 0;
+
+    // 目标窗口 ≈ 2 ms：ticks = ns × 1e6 / fs（与 init_time 的换算同源）
+    const uint64_t target_ticks = (2000000ull * 1000000ull) / fs;
+
+    const uint64_t n0 = mc0->shared.pwm_non_sr_count;
+    const uint64_t t0 = init_tsc_now();
+    uint64_t t = t0;
+    while (t - t0 < target_ticks) t = init_tsc_now();   // 自旋等窗，不睡眠
+    const uint64_t n1 = mc0->shared.pwm_non_sr_count;
+
+    if (n1 <= n0) return 0;
+    const uint64_t ns = init_tsc_to_ns(t - t0);
+    if (ns == 0) return 0;
+    return (n1 - n0) * 1000000000ull / ns;
+}
+
+// ps → 纳秒×100（无浮点）。
+#define NS_X100(ticks, tick_ps) ((uint64_t)(ticks) * (tick_ps) / 10ull)
+
+void report_opp(volatile MTL::mc::mc_block_t* mc0)
+{
+    using namespace MTL::mc;
+
+    // ① gear 模式（tCK 与 DCLK 的换算靠它）
+    const uint64_t gs = mc0->channel[0].sc_gs_cfg.raw;
+    const uint32_t gear = ((gs >> 31) & 1u) ? 4u : 2u;   // 0=Gear2, 1=Gear4
+
+    // ② DCLK 实测
+    const uint64_t dclk_hz = measure_dclk_hz(mc0);
+
+    if (dclk_hz == 0) {
+        init_printk("rowhammer: r1: opp   dclk=?（PWM_NON_SR_COUNT 不动，"
+                    "多半是 telemetry bit0=0）gear=%lu —— OPP 只能靠外部换算",
+                    (unsigned long)gear);
+        return;
+    }
+
+    // DRAM 时钟 = gear2 ? 2×DCLK : DCLK；tCK 周期 ps = 1e12 / DRAM 时钟
+    const uint64_t dram_hz = (gear == 2u) ? (dclk_hz * 2ull) : dclk_hz;
+    const uint64_t tck_ps  = 1000000000000ull / dram_hz;
+
+    init_printk("rowhammer: r1: opp   dclk=%lu.%luMHz gear=%lu tck=%lu ps "
+                "（实测，非假设）",
+                (unsigned long)(dclk_hz / 1000000ull),
+                (unsigned long)((dclk_hz / 100000ull) % 10ull),
+                (unsigned long)gear, (unsigned long)tck_ps);
+
+    // ③ 时序字段换成物理时间（**按 tCK**；单位判据见上面 tc_cas 那行的 tcl）
+    //    一行打完：每多一行就多 ~90 ms 画屏（见 draft §4.2）。
+    const tc_act_t ta{ .raw = mc0->channel[0].tc_act.raw };
+    const uint32_t sref = mc0->shared.pm_opp_sref_idle_timer.raw & 0xFFFFu;
+    const uint32_t refm = mc0->channel[0].tc_refm.raw & 0x7FFu;
+
+    const uint64_t v_sref = NS_X100(sref, tck_ps);
+    const uint64_t v_tfaw = NS_X100(ta.tfaw, tck_ps);
+    const uint64_t v_rrd  = NS_X100(ta.trrd_sg, tck_ps);
+    const uint64_t v_rcd  = NS_X100(ta.trcd, tck_ps);
+    const uint64_t v_rfm  = NS_X100(refm, tck_ps);
+    init_printk("rowhammer: r1: opp   ns@tCK: sref=%lu.%02lu tfaw=%lu.%02lu "
+                "rrd_sg=%lu.%02lu trcd=%lu.%02lu refm=%lu.%02lu",
+                (unsigned long)(v_sref / 100), (unsigned long)(v_sref % 100),
+                (unsigned long)(v_tfaw / 100), (unsigned long)(v_tfaw % 100),
+                (unsigned long)(v_rrd  / 100), (unsigned long)(v_rrd  % 100),
+                (unsigned long)(v_rcd  / 100), (unsigned long)(v_rcd  % 100),
+                (unsigned long)(v_rfm  / 100), (unsigned long)(v_rfm  % 100));
+
+    // ④ OPP 比值：与 2026-10-31 那份 3200 MT/s 快照比（sref 是同一物理量）
+    const uint64_t ratio_x100 = (uint64_t)sref * 100ull / expect_reg::REF_SREF_3200;
+    init_printk("rowhammer: r1: opp   sref/ref3200=%lu.%02lux "
+                "（≈1.75 ⇒ 5600 MT/s；≈1.00 ⇒ 3200 MT/s）",
+                (unsigned long)(ratio_x100 / 100), (unsigned long)(ratio_x100 % 100));
+}
+
 
 bool r1_mc_probe(mmu_partition& mmio)
 {
@@ -846,10 +959,12 @@ bool r1_mc_probe(mmu_partition& mmio)
     gate_t g{};
     report_mc(0, mc0, g);
     report_mc(1, mc1, g);
-    report_timing(mc0, mc1, g);
+    report_timing(mc0, mc1);
+    report_opp(mc0);
 
     const bool ok = (g.fail == 0);
-    init_printk("rowhammer: r1: gate regs: %lu PASS / %lu FAIL → %s",
+    init_printk("rowhammer: r1: gate mad: %lu PASS / %lu FAIL → %s "
+                "（时序寄存器是 OPP 状态，只记录不拦截）",
                 (unsigned long)g.pass, (unsigned long)g.fail,
                 ok ? "VERIFIED" : "REFUSED");
 
