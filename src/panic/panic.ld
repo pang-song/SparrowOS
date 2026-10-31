@@ -10,7 +10,7 @@ ENTRY(_panic_entry)
  * 五段（每段基址/尺寸 4 KiB 对齐）：
  *   .text    r-x
  *   [guard]        ← 栈下 guard（地址空洞，不属任何 PT_LOAD，永不映射）
- *   .stack   rw-   64 KiB，NOLOAD
+ *   .stack   rw-   16 KiB，NOLOAD   ← 只是**起始小栈**（stage1 环境准备）
  *   [guard]        ← 栈上 guard
  *   .rodata  r--
  *   .data    rw-
@@ -24,12 +24,21 @@ ENTRY(_panic_entry)
 
 PANIC_BASE      = 0x400000000000;   /* 64 TiB */
 PANIC_IMAGE_MAX = 16M;
-/* 64 KiB，与 init.elf 的 INIT_STACK_SIZE 同量级：panic.ld 与 init.ld 跑的是
- * 同一份 RavenFS 核心（mount 的 4K SB 拷贝、B+tree RMW 的调用链），16 KiB
- * 在 mount::boot 就溢出到栈下 guard（2026-10-31 TCG：#PF → #DF → 三重故障，
- * CR2 落在 [__panic_stack_start-4K, __panic_stack_start) 的 guard 空洞）。
- * 栈是 NOLOAD，加大不占文件体积，只改映射范围。 */
-PANIC_STACK_SIZE = 64K;
+/* 起始小栈 = 16 KiB（设计方 2026-10-31 定的两段栈架构）。
+ *
+ * 这一段只承载 stage1 的环境准备（IDT/GDT、bbs 自指引导、串口、页框账本、
+ * 16 MiB 堆、MMU 重建），量过：实测高水位见串口 `panic_stack: boot stack
+ * peak=...`。**业务阶段不在这一段上**：MM/MMU 就绪后由 panic_stack.cpp 向
+ * panic_pmem 要 512 KiB（阶梯回退 256/128/64K）、经运行期分区映射成 WB 内存、
+ * 上下各留一个 4 KiB not-present 洞，再由 entry.asm 在汇编里切过去。
+ *
+ * 为什么不再靠"把 .stack 调大"兜底：RFS 核心是共享代码，8 KiB 片缓冲、
+ * B+tree RMW 这类栈帧会随写路径继续加深；把固有栈钉在最小尺寸，让"谁需要
+ * 大栈"显式化（需要的人跑在大栈上），比反复调一个常量可靠。
+ *
+ * 栈是 NOLOAD，尺寸不占文件体积，只改映射范围；上下两个 4 KiB guard
+ * 仍是地址空洞（不属任何 PT_LOAD），溢出即 #PF。 */
+PANIC_STACK_SIZE = 16K;
 PANIC_GUARD_SIZE = 4K;
 PANIC_ALIGN      = 4K;
 

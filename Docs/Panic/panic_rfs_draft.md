@@ -91,50 +91,41 @@ inode 数据面 / root inode 都得靠 mount 逐项验；能挂上才说明后�
 - FS 的 DMA scratch：1 MiB（`rfs_io` 的阶梯回退 512K/256K/64K 仍在）。
 - 全部来自 `panic_pmem`（物理连续 + 物理窗清零），失败只降级。
 
-**栈：16 KiB → 64 KiB（`src/panic/panic.ld`）**。这不是"顺手调大"，是一次
-真事故的修正，账目如下（2026-10-31 TCG panic.mvp=1）：
+### 5.1 栈：跑在大业务栈上（512 KiB，上下有洞）
+
+RavenFS 只在 `panic_stack_big_active()` 为真时运行 —— 见
+`Docs/Panic/panic_elf_draft.md` §18「两段栈」。这里只记"为什么它必须在大栈上"：
+
+2026-10-31 第一次接 RFS 时 panic 只有 16 KiB 栈，TCG 直接三重故障。
+QEMU 日志与反汇编对出来的账目：
 
 | 项 | 字节 | 出处 |
 |---|---|---|
-| `main` 自身帧 + 调用开销 | ~300 | `panic_main` |
+| `panic_main` 自身帧 + 调用开销 | ~300 | 当时的单函数入口 |
 | `panic_rfs::probe` 帧 | 4224 | 当时栈上有 `RavenSuperblock sb{}`（**已改成只拿指针**） |
 | `rfs::mount::boot` 帧 | 4552 | `sub $0x11c8`：`RavenSuperblock tmp = sb`（4 KiB）+ 局部量 |
 | `rfs::inode_read` 帧 | 8240 | `sub $0x2030`：`uint8_t piece[piece_bytes]`，piece_bytes = **8192** |
 | 合计 | ≈17392 | 16 KiB 栈只剩 7232 → **超 1008 B** |
 
-QEMU 日志与这个账对得上：`rsp` 进入 `inode_read` 时是 `0x3bc40`（栈顶 `0x3e000`，
-已用 9152），再 `sub $0x2030` → `0x39c10`，落在栈下 4 KiB guard
-(`0x39000..0x3a000`) 里，第一条 `mov %rdi,-0x2018(%rbp)` 就 `#PF`
-（CR2=0x39c28）→ 栈已不可用 → `#DF` → 三重故障。
+`rsp` 进 `inode_read` 时是 `0x3bc40`（栈顶 `0x3e000`，已用 9152），再
+`sub $0x2030` → `0x39c10`，落在栈下 4 KiB guard 空洞里，第一条
+`mov %rdi,-0x2018(%rbp)` 就 `#PF`（CR2=0x39c28）→ 栈不可用 → `#DF` → 三重故障。
 
-**最大的那一笔就是 `inode_read` / `inode_write` 的 8 KiB 片缓冲**：读一个 256B
-inode 要先整片读入 8 KiB（32 个 inode 同片），片内再拷 256B。`rfs_extent.cpp`
-对 8 KiB 节点的规矩是 `new uint8_t[8192]`（见该文件头），`rfs_mount.cpp` 这两处
-留在栈上，于是 16 KiB 栈（MVP 期没有 FS 时定的）被一击打穿。
-
-为什么修法是"抬栈"而不是"把这两处挪到堆"：
-
-- 这份 FS 核心是 init.elf 的同一份源码，init 一直用 64 KiB 栈在跑它 —— panic 16 KiB
-  从来就低于这份代码的实际预算，抬到 64 KiB 是**对齐既有的运行条件**，改的是
-  panic 自己的链接脚本，不触碰已验证的 init 路径；
-- 全链路不止这两处 8K 帧：`file_pread` 8504、`fr_allocator::load` 4392、
-  `write_extent_domain` 4328 等一批 4–8 KiB 栈帧在写路径上还会叠加。逐个改堆
-  是共享核心的重构（要连带重验 init 的 `leave_with_log`/fullmemdump），不该
-  混在"panic 接 FS"这一跳里做；
-- 实测高水位（涂栈 + 扫最低脏字节）：本阶段挂载路径 **18944 B**，64 KiB 留了
-  ~46 KiB 余量；写路径上线前会用同一手法再量一次。
-
-栈是 `NOLOAD`，从 16 KiB 到 64 KiB 不占文件体积，只改映射范围；guard 两条
-ASSERT 仍成立。
-
-
----
+最大的那一笔是 `inode_read` / `inode_write` 的 8 KiB 片缓冲（读一个 256B inode
+要先整片读入 8 KiB）。`rfs_extent.cpp` 对 8 KiB 节点的规矩是
+`new uint8_t[8192]`，`rfs_mount.cpp` 这两处留在栈上 —— 于是"16 KiB 小栈"被
+一击打穿。现在业务阶段整体搬到 512 KiB 大栈（实测挂载路径高水位 14768 B），
+不再靠调 `.stack` 常量兜底；共享核心里的 8 KiB 片缓冲是否挪堆，另立重构批次。
 
 ## 6. 时序（main.cpp）
 
 ```
-pmem 账本 → 16 MiB 堆 → MMU 重建 → 时间源 → NVMe（全部控制器/裸 NS）
-        → RavenFS（按 bbs UUID 找卷 + 只读挂载） → 屏幕 → 遗言 → halt
+[起始小栈 16 KiB]
+  pmem 账本 → 16 MiB 堆 → MMU 重建 → 申请/映射大栈
+[entry.asm 切栈]
+[大业务栈 512 KiB]
+  时间源 → NVMe（全部控制器/裸 NS）→ RavenFS（按 UUID 找卷 + 只读挂载）
+        → 屏幕 → 遗言 → halt
 ```
 
 RavenFS 必须在 NVMe 之后（消费裸 NS 列表），也就自动满足"MMU 之后"（BAR 映射）

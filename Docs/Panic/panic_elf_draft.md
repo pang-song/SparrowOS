@@ -621,3 +621,104 @@ TCG 复现一次）。栈是 NOLOAD，加大不占文件体积。
 
 验收：TCG + KVM（panic.mvp=1）都挂上 `nvme2n1`（bs=4096、8188607 块 ≈ 32 GiB、
 root inode 是 DIR）；普通启动仍 `RESULT=KSHELL`。写路径与 dump 落点待下一阶段。
+
+---
+
+## 18. 两段栈：起始小栈 + 大业务栈（2026-10-31 落地；TCG + KVM 已过）
+
+设计方定的架构：**panic 固有栈尽可能小**，环境准备（"打下洛阳"）跑完就换到
+大业务栈；**切栈只在汇编上下文里做**，高级语言内部坚决不碰 RSP。
+
+### 18.1 两段各自是什么
+
+| 段 | 位置/来源 | 尺寸 | 承载 |
+|---|---|---|---|
+| 起始小栈 | `panic.ld` 的 `.stack`（NOLOAD） | 16 KiB + 上下各 4 KiB **地址空洞** | `panic_stage1`：IDT/GDT、bbs 自指引导、串口、页框账本、16 MiB 堆、MMU 重建/探针、大栈安装 |
+| 大业务栈 | `panic_pmem` 物理连续页 + 运行期分区 WB 映射 | 512 KiB（阶梯 256/128/64 KiB） | `panic_stage2`：时间源、NVMe、RavenFS、屏幕、遗言 |
+
+两个栈**上下都有 guard**：
+
+- 小栈：链接脚本里 `[guard][.stack][guard]`，guard 是**地址空洞**（不属任何
+  PT_LOAD，loader 不会铺），写进去直接 `#PF`。这个约定原来就写在 `panic.ld`
+  里（"给 guard 建段 = 一铺页就把它铺上了"）。
+- 大栈：`panic_mmu_map_guarded_ram()` 在数据区两端各 `reserve()` 一页 ——
+  `mmu_partition::reserve()` 是"只入台账、不建页表"的圈地语义（与 init 的
+  guard 洞同源），所以是**真正的 not-present 洞**，且不会被后续
+  `vbase_alloc_map` 的 gap search 复用。
+
+### 18.2 切栈点（entry.asm，唯一一处）
+
+```asm
+    mov rbx, rdi              ; bbs_va 跨两次 call 走 callee-saved rbx
+    and rsp, -16
+    call panic_stage1         ; ← 起始小栈：环境准备，返回大栈进入 RSP（0 = 无）
+    test rax, rax
+    jz   .no_big_stack
+    mov  rsp, rax             ; ← 全程序唯一一次切栈
+    xor  rbp, rbp             ;   栈底帧清零，展开器到此为止
+.no_big_stack:
+    mov rdi, rbx
+    and rsp, -16
+    call panic_stage2         ; ← [[noreturn]]：业务
+```
+
+写法借鉴 `kernel_entry.asm` 的 AP 启动：`call ap_bootstrap_init` 拿新 RSP、
+`mov rsp, rax`。为什么必须在汇编：
+
+1. C++ 帧、返回地址、异常帧（`panic_vec_common` 按当前 RSP 压 16 个 GPR）
+   全都建立在"栈不变"的假设上；语言层改 RSP = 编译器对局部变量位置的所有
+   假设同时失效。
+2. 汇编切栈等价于一次全新的调用入口：stage1 已经 `ret` 回来（旧帧全弹），
+   大栈上只有 stage2 的帧，`_panic_entry` 自己不再 `ret`（`[[noreturn]]`）。
+3. 例外/中断不需要改 IST：panic 世界没有 TSS/IST，异常帧就落在当前栈上 ——
+   切到大栈之后，异常帧自然有大栈可用（这本身是收益）。
+
+### 18.3 大栈的选位与映射（panic_mmu_map_guarded_ram）
+
+```
+arena_limit ──► [ guard_hi 4K ][ data N 页 (WB, RW, NX) ][ guard_lo 4K ] ◄── arena 内
+                 ↑ reserve()      ↑ map()                  ↑ reserve()
+```
+
+VA 固定在**运行期 arena 的顶部**（`arena_limit` 往下排）：
+
+- `guard_hi` 之上就是 arena 之外 → 那里永远不会有别的映射；
+- arena 的 bump/gap 分配从 `arena_base` 起，panic 运行期映射总量 < 1 MiB，
+  永远够不到顶部 → 两个洞都不会被复用（"先 reserve 再 unmap"做不到这一点）。
+
+缓存策略是 **WB + NX**（`KSPACE_RW_ACCESS`）：这是内存不是设备；
+`map_mmio` 的 UC 只给 BAR/HPET。
+
+### 18.4 溢出捕获验证（2026-10-31 TCG，临时探针，验证后已撤）
+
+| 动作 | 结果 |
+|---|---|
+| 写 `span_lo + 8`（下洞） | `PANIC-IN-PANIC: vec=14 cr2=0x00007FFFFFF7E008` |
+| 写 `span_hi - 4096 + 8`（上洞） | `PANIC-IN-PANIC: vec=14 cr2=0x00007FFFFFFFF008` |
+
+两次都是干净的 `#PF`（不是三重故障）：说明洞是真 not-present，且异常帧
+落在大栈上、IDT 桩与串口输出都还能工作。
+
+### 18.5 实测尺寸（同一份构建，TCG 与 KVM 一致）
+
+```
+panic_stack: boot stack peak=2080 / 16384 bytes (16 KiB .stack)
+panic_stack: big stack 512 KiB ok va=[0x7ffffff7e000,0x800000000000)
+             data=0x7ffffff7f000 pa=0x4444000 guards=0x7ffffff7e000/0x7ffffffff000
+...
+panic_stack: big stack 512 KiB used=14768 span=[0x7ffffff7e000,0x800000000000)
+```
+
+- 环境准备只花 **2080 B**：16 KiB 小栈还有 8 倍余量（想更小可以降到 8 KiB，
+  但 NOLOAD 不占文件体积，暂时不动）；
+- 业务阶段（时间源 + NVMe + RavenFS 挂载 + 全部日志）高水位 **14768 B**，
+  512 KiB 用了 2.8% —— 写路径（dump）上线后还剩一个数量级的空间。
+
+### 18.6 降级
+
+大栈建不起来（物理页不连续 / 映射失败）→ `panic_stage1` 返回 0，entry.asm
+保持小栈，`panic_stage2` 里 `panic_stack_big_active()` 为假：
+
+- 时间源 / NVMe / 屏幕照旧（它们本来就在 16 KiB 里跑过）；
+- **RavenFS 显式跳过**（打 `panic_rfs: skipped (no big stack)`）—— 它的 8 KiB
+  片缓冲是按大栈设计的，不赌"也许装得下"。

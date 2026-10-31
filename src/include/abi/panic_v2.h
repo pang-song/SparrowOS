@@ -82,7 +82,10 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     vm_interval panic_img_paddr_access_window;
     vaddr_t panic_img_entry_addr;
     phyaddr_t panic_table_root;
-    vaddr_t   panic_stack_top;      ///< panic.elf 栈顶（栈 PT_LOAD 的最高 VA；蹦床切表后先装它）
+    vaddr_t   panic_stack_top;      ///< panic.elf **起始小栈**栈顶（栈 PT_LOAD 最高 VA；
+                                    ///< 蹦床切表后先装它）。业务阶段的大栈由 panic
+                                    ///< 自己在 MMU 就绪后建、在 entry.asm 里切过去，
+                                    ///< 不需要 init 预知（见 Docs/Panic/panic_elf_draft.md §18）。
     // ── v3：页框账本 / 物理访问窗交接（全部排在 panic_stack_top 之后）──
     uint64_t  pages_arr_entries;    ///< mem_map 条目数（1B/页，见 pages_arr_base）
     uint64_t  phymem_segments_off;  ///< 纯物理视图数组在本 bbs 页内的字节偏移

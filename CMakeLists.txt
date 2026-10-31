@@ -340,6 +340,7 @@ add_executable(panic.elf
     src/panic/panic_heap.cpp                 # 16MiB 堆 + panic 侧 operator new/delete
     src/panic/panic_pmem.cpp
     src/panic/panic_mmu.cpp                  # panic 平台：panic_pmem + bbs 物理窗
+    src/panic/panic_stack.cpp                # 两段栈：起始小栈 + 大业务栈（申请/映射/涂色）
     src/panic/panic_time.cpp                 # 只读时间源：RTC / TSC(三端) / HPET
     src/panic/panic_nvme.cpp                 # NVMe：panic 平台 + 找盘 + 全部裸 NS
     src/panic/panic_rfs.cpp                  # RavenFS：按 bbs UUID 找卷 + 只读挂载

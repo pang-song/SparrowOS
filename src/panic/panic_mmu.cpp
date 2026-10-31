@@ -375,3 +375,77 @@ bool panic_mmu_unmap_mmio(vaddr_t base)
     }
     return true;
 }
+
+// ============================================================================
+// 运行期 RAM：上下各带 guard 洞（大业务栈专用）
+// ============================================================================
+// 三个动作按"先圈地、后映射"的顺序做，任何一步失败都把已做的撤销：
+//   ① reserve(span_lo, guard)                  ← 下洞（not-present）
+//   ② map(data_va, pa, bytes, RW/WB)           ← 数据区
+//   ③ reserve(data_va + bytes, guard)          ← 上洞（not-present）
+// VA 取 arena 顶部：上洞的地址空间上界就是 arena_limit，洞外即 arena 之外，
+// 后续 vbase_alloc_map 的 gap search 只在 arena 内找洞，永远不会落进来。
+bool panic_mmu_map_guarded_ram(phyaddr_t pa, uint64_t bytes, uint64_t guard_bytes,
+                               vaddr_t* data_va, vaddr_t* span_lo,
+                               vaddr_t* span_hi)
+{
+    if (data_va == nullptr || span_lo == nullptr || span_hi == nullptr) return false;
+    if (!g_rebuild_ok || g_rt == nullptr) {
+        panic_log::printk("panic_mmu: guarded RAM skipped (runtime partition off)\n");
+        return false;
+    }
+    if (pa == 0 || (pa & 0xFFF) != 0 || bytes == 0 || (bytes & 0xFFF) != 0 ||
+        guard_bytes == 0 || (guard_bytes & 0xFFF) != 0) {
+        panic_log::printk("panic_mmu: guarded RAM bad req pa=0x%lx bytes=%lu "
+                          "guard=%lu\n",
+                          (unsigned long)pa, (unsigned long)bytes,
+                          (unsigned long)guard_bytes);
+        return false;
+    }
+
+    // 运行期分区挂的是低半 canonical 槽（129..255，0x408000000000..0x800000000000），
+    // 这里直接用 64 位 VA 算术；kernel_mmu.cpp 的 va_to48/va_from48 是它的内部
+    // 工具函数（static），本文件不复用——高半符号扩展在这段区间里不会出现。
+    const uint64_t total = guard_bytes + bytes + guard_bytes;
+    const uint64_t hi    = (uint64_t)g_rt->arena_limit();
+    const uint64_t lo0   = (uint64_t)g_rt->arena_base();
+    if (hi <= lo0 || total > hi - lo0) return false;
+
+    const uint64_t lo = (hi - total) & ~(uint64_t)0xFFF;
+    const vaddr_t data = (vaddr_t)(lo + guard_bytes);
+    const vaddr_t glo  = (vaddr_t)lo;
+    const vaddr_t ghi  = (vaddr_t)(lo + guard_bytes + bytes);
+
+    // ① 下洞
+    if (g_rt->reserve(glo, guard_bytes) != 0) {
+        panic_log::printk("panic_mmu: guarded RAM reserve_lo FAIL va=0x%lx\n",
+                          (unsigned long)glo);
+        return false;
+    }
+    // ② 数据区
+    const vm_interval req = {
+        .vpn    = (uint64_t)(data >> 12),
+        .ppn    = pa >> 12,
+        .npages = bytes >> 12,
+        .access = KSPACE_RW_ACCESS,
+    };
+    if (g_rt->map(req) != 0) {
+        (void)g_rt->unmap(glo);
+        panic_log::printk("panic_mmu: guarded RAM map FAIL va=0x%lx np=%lu\n",
+                          (unsigned long)data, (unsigned long)(bytes >> 12));
+        return false;
+    }
+    // ③ 上洞
+    if (g_rt->reserve(ghi, guard_bytes) != 0) {
+        (void)g_rt->unmap(data);
+        (void)g_rt->unmap(glo);
+        panic_log::printk("panic_mmu: guarded RAM reserve_hi FAIL va=0x%lx\n",
+                          (unsigned long)ghi);
+        return false;
+    }
+
+    *data_va = data;
+    *span_lo = glo;
+    *span_hi = (vaddr_t)(lo + total);
+    return true;
+}

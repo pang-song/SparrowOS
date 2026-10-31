@@ -6,6 +6,7 @@
 #include "panic/panic_time.h"                          // 只读时间源（RTC / TSC / HPET）
 #include "panic/panic_nvme.h"                          // NVMe（dump 信道；与 init 同一份驱动）
 #include "panic/panic_rfs.h"                           // RavenFS（dump 落点；按 UUID 找卷）
+#include "panic/panic_stack.h"                        // 两段栈：起始小栈 + 大业务栈
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
@@ -63,6 +64,22 @@ static_assert(sizeof(GDTR) == 10 && sizeof(IDTR) == 10, "GDTR/IDTR 必须是 10 
 vaddr_t g_pa_window_vbase = 0;
 
 namespace {
+
+/**
+ * 阶段一 → 阶段二的交接（全部在 .bss/.data，不依赖任何栈局部量）。
+ *
+ * 为什么必须走全局：切栈之后旧栈帧已经全部弹掉（entry.asm 在 stage1 返回
+ * 后才换 RSP），stage1 的函数局部变量一律不可再引用。这里只放"阶段二真正
+ * 需要"的少量标量；bbs 自己在窗里，stage2 从 bbs_va 重新取。
+ */
+struct stage_state {
+    panic_bbs_t* bbs        = nullptr;
+    phyaddr_t    bbs_pa     = 0;
+    uint64_t     boot_peak  = 0;   ///< 起始小栈高水位（字节）
+    bool         ledger_ok  = false;
+    bool         heap_ok    = false;
+    bool         mmu_ok     = false;
+} g_stage;
 
 // ── 选择子：与 GDT 槽位一一对应（0x08 = [1] CS，0x10 = [2] DS/SS）──
 constexpr uint16_t PANIC_SEL_CS = 0x08;
@@ -130,8 +147,24 @@ inline uint8_t* pa_to_va(phyaddr_t pa)
 //     ① 直接用 arg0 解引用 bbs（窗里一定有映射，init 保证）；
 //     ② 从 bbs->panic_img_paddr_access_window 读出 vbase；
 //     ③ 反解 bbs_pa = arg0 - vbase，此后一切物理访问都是 `vbase + pa`。
-extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
+// ════════════════════════════════════════════════════════════════════
+// 阶段一：起始小栈上的环境准备
+//
+// 这一段刻意只做"没有它就没法分配/没法打印"的事：
+//   IDT/GDT → bbs 自指引导 → 串口 → 页框账本 → 堆 → MMU 重建 → 大栈。
+// 起始小栈是 panic.ld 里 16 KiB 的 .stack（NOLOAD），上下各有 4 KiB guard
+// 地址空洞；它必须足够小（缓存/页表都还没热），也必须够用（本函数只有
+// 一次串口/账本/MMU 的浅调用链）。
+//
+// 返回值：交给 entry.asm 的**大业务栈进入 RSP**（= 大栈高地址端）；
+// 0 = 没建起来（entry.asm 保持小栈，阶段二自己会按 big_active() 降级）。
+// ════════════════════════════════════════════════════════════════════
+extern "C" uint64_t panic_stage1(uint64_t bbs_va)
 {
+    // 第一条语句：给起始小栈涂色。之后 stage1 里任何深调用都会留下痕迹，
+    // 切栈前扫一次就是"固有栈到底需要多大"的实测值。
+    panic_boot_stack_paint();
+
     panic_idt_init();                 // 第一优先：先有自己的 IDT
 
     // ── 自指引导第一步：arg0 已经带着窗基址，直接当 bbs 的 VA 用 ──
@@ -224,6 +257,39 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
         panic_log::printk("panic_mmu: skipped (page-frame ledger unavailable)\n");
     }
 
+    // ── 阶段一收尾：记账 → 量小栈 → 申请大栈（不切栈！）──
+    //   entry.asm 拿到这里的返回值后才 mov rsp；本函数返回时仍在起始小栈上，
+    //   所以 g_stage 必须在 return 之前写好。
+    g_stage.bbs       = bbs;
+    g_stage.bbs_pa    = bbs_pa;
+    g_stage.ledger_ok = ledger_ok;
+    g_stage.heap_ok   = heap_ok;
+    g_stage.boot_peak = panic_boot_stack_peak();
+
+    panic_log::printk("panic_stack: boot stack peak=%lu / %lu bytes (16 KiB .stack)\n",
+                      (unsigned long)g_stage.boot_peak,
+                      (unsigned long)panic_boot_stack_size());
+
+    // 只申请 + 映射 + 涂色；切栈由 entry.asm 做（语言层不碰 RSP）。
+    return panic_stack_install();
+}
+
+// ════════════════════════════════════════════════════════════════════
+// 阶段二：大业务栈上的取证主线
+//
+// 时间源（要 UMIP/HPET 映射）、NVMe（要运行期 UC 映射与超时）、RavenFS
+// （8 KiB 片缓冲 + B+tree RMW）都在这段。若大栈没建起来，entry.asm 保持
+// 起始小栈，这里按 big_active() 显式降级（RavenFS 跳过，不赌"也许装得下"）。
+// ════════════════════════════════════════════════════════════════════
+extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
+{
+    // bbs 的 VA 在 entry.asm 的 rbx 里跨越切栈保存；vbase 是 stage1 定格的
+    // 全局量。两者在 stage1 都做过自指闭环校验，这里不再重复。
+    panic_bbs_t* bbs = reinterpret_cast<panic_bbs_t*>(bbs_va);
+    const phyaddr_t bbs_pa = g_stage.bbs_pa;
+    const vm_interval& win = bbs->panic_img_paddr_access_window;
+    (void)g_stage.bbs;
+
     // ── 时间源（只读）：RTC 锚点 + TSC 三端解析 + HPET 只读 ──
     //   必须排在 MMU 重建之后：HPET 的 UC 映射走运行期分区；TSC/RTC 不依赖
     //   任何映射，所以 MMU 失败时这里只掉 HPET 一层，仍然拿得到微秒/墙钟。
@@ -258,7 +324,13 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
     // ── RavenFS：dump 的落点（按 bbs 交接的卷 UUID 找裸 NS 并挂载）──
     //   必须在 NVMe 之后：它消费 panic_nvme 收集到的裸 namespace 列表。
     //   只读挂载（不写盘）；失败只降级，遗言/屏幕照旧。
-    const bool rfs_ok = panic_rfs::probe(bbs);
+    //   RavenFS 的 8 KiB 片缓冲/B+tree RMW 是按大栈设计的（实测挂载路径
+    //   18.9 KiB、写路径更深）；大栈没建起来时显式跳过，不赌 16 KiB 装得下。
+    const bool big_stack = panic_stack_big_active();
+    const bool rfs_ok = big_stack && panic_rfs::probe(bbs);
+    if (!big_stack) {
+        panic_log::printk("panic_rfs: skipped (no big stack)\n");
+    }
     {
         const panic_rfs::report* rr = panic_rfs::get();
         if (rfs_ok) {
@@ -307,6 +379,15 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
                      (unsigned long)bbs->kernel_dot_matrix_base,
                      (unsigned long)bbs->kernel_dot_matrix_width_base);
     panic_log::printk("will: %s\n", bbs->will[0] ? bbs->will : "(empty)");
+    if (panic_stack_big_active()) {
+        const panic_big_stack_info* bs = panic_stack_get();
+        panic_log::printk("panic_stack: big stack %lu KiB used=%lu "
+                          "span=[0x%lx,0x%lx)\n",
+                          (unsigned long)(bs->bytes >> 10),
+                          (unsigned long)panic_stack_high_water(),
+                          (unsigned long)bs->span_lo,
+                          (unsigned long)bs->span_hi);
+    }
     panic_log::printk("================ PANIC.ELF halted (MVP) =================\n");
 
     halt_forever();

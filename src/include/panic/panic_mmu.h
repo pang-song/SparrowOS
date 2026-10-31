@@ -44,6 +44,28 @@ bool panic_mmu_map_mmio(phyaddr_t pa, uint64_t bytes, vaddr_t* va_out);
 // 只清叶子、不回收页表页（panic 世界不回收），之后该 VA 可被重新分配。
 bool panic_mmu_unmap_mmio(vaddr_t base);
 
+// ── 运行期 RAM 映射：上下各带一个 guard 洞（大业务栈专用）─────────────
+// 与 map_mmio 的区别：
+//   · 缓存策略是 WB（这段是内存，不是设备）；
+//   · **两端各圈一个 guard_bytes 的洞**（reserve：只入台账、不建页表，
+//     not-present），栈向下溢出 / 向上越界都会落在洞里 #PF，而不是静默
+//     踩坏邻居；
+//   · VA 固定在**运行期 arena 的顶部**：span 的上界 = arena_limit，arena
+//     之外的地址永远不会有别的映射；arena 的 bump/gap 分配从 arena_base
+//     起，panic 运行期映射总量 < 1 MiB，永远够不到顶部。所以这两个洞不会
+//     像"先 reserve 后 unmap"那样被后续分配复用。
+//
+// @param pa         物理基址（4K 对齐，来自 panic_pmem，物理连续）
+// @param bytes      数据区字节数（4K 对齐）
+// @param guard_bytes 两端各留的洞（4K 对齐，通常一页）
+// @param data_va    成功时写数据区起点（洞之后的第一页）
+// @param span_lo    成功时写整段（含洞）起点
+// @param span_hi    成功时写整段（含洞）上界（exclusive）
+// @return true = 数据区已映射、两个洞已圈地；失败不留半成品。
+bool panic_mmu_map_guarded_ram(phyaddr_t pa, uint64_t bytes, uint64_t guard_bytes,
+                               vaddr_t* data_va, vaddr_t* span_lo,
+                               vaddr_t* span_hi);
+
 // 验收统计（重建成功后有效）。
 struct panic_mmu_stats {
     uint64_t entries;        ///< 重建的台账条目数
