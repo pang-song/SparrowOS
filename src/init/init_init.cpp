@@ -9,6 +9,7 @@
 #include "init/util/ring_log.h"
 #include "init/util/init_boot_cfg.h"
 #include "init/util/leave_with_log.h"
+#include "init/util/smbios_scan.h"      // Phase 1a：SMBIOS → 平台事实资产
 #include "init/util/hpet_early.h"
 #include "initramfs/fs_format.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（基址/初始化）
@@ -517,6 +518,14 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
                     (unsigned)header->uart_base_port);
 
     XSDT_prase(header);
+
+    // ── Phase 1a：SMBIOS 打捞（与 XSDT 同一个窗口）──
+    //   必须早于下面的 Phase 1b：init_memory_base 会回收 UEFI 的 BootServices /
+    //   运行时内存，而 SMBIOS 表就可能在那些类型里（UEFI 2.9 §2.3）。
+    //   解析结果逐字段登记成资产（machine_* / board_* / dram_*），
+    //   Phase 4 由 info_fill 序列化进包，kernel 启动时认领。
+    //   失败不 halt：平台事实缺失只影响可观测性，不配拖垮启动。
+    smbios_facts_publish(header);
 
     // ── Phase 1b：内存底座 + T1 adopt（登记顺序不可变，此前不发任何页）──
     init_printk("======== Phase 1b: memory base + T1 adopt ========");

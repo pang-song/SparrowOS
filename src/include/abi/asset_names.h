@@ -50,6 +50,45 @@ namespace asset_names {
     //   kernel.elf 不允许再写死 COM1 0x3F8。
     inline constexpr const char* uart_base        = "uart_base scalar";
 
+    // ── init Phase 0：固件自述的平台事实（SMBIOS 快照，逐字段一条）──
+    // 数据宿主 = abi/platform_facts.h 的 platform_facts_t（init .bss 暂存，
+    //   Phase 4 序列化进包；kernel 认领后拷进自己的 .bss）。
+    // ⚠ 名字里写死的尺寸必须与 platform_facts.h 的容量常量 static_assert 一致。
+    //   改成一条大 blob 会毁掉"消费方只读自己那几个字段"的可维护性，别再合并。
+    inline constexpr const char* machine_fw_vendor  = "machine_fw_vendor blob 0x18";
+    inline constexpr const char* machine_fw_version = "machine_fw_version blob 0x18";
+    inline constexpr const char* machine_fw_date    = "machine_fw_date blob 0x0c";
+    inline constexpr const char* machine_vendor     = "machine_vendor blob 0x18";
+    inline constexpr const char* machine_model      = "machine_model blob 0x20";
+    inline constexpr const char* machine_version    = "machine_version blob 0x28";
+    inline constexpr const char* machine_sku        = "machine_sku blob 0x40";
+    inline constexpr const char* machine_serial     = "machine_serial blob 0x28";
+    inline constexpr const char* machine_uuid       = "machine_uuid blob 0x10";
+    inline constexpr const char* board_vendor       = "board_vendor blob 0x18";
+    inline constexpr const char* board_model        = "board_model blob 0x18";
+    // 采集自证：没有这两条，"字段为空"和"根本没读到"分不清。
+    inline constexpr const char* smbios_version     = "smbios_version scalar";
+    inline constexpr const char* smbios_flags       = "smbios_flags scalar";
+    // DRAM 阵列（Type 16）。dram_max_capacity 保持 SMBIOS 原始单位 KB。
+    inline constexpr const char* dram_ecc_type      = "dram_ecc_type scalar";
+    inline constexpr const char* dram_max_capacity  = "dram_max_capacity scalar";
+    inline constexpr const char* dram_slot_count    = "dram_slot_count scalar";
+    // DRAM 模组（Type 17）：一颗一条，槽位进名字（空槽靠 flags 位标记，名字不留洞）。
+    inline constexpr const char* dram_module0 = "dram_module0 blob 0xac";
+    inline constexpr const char* dram_module1 = "dram_module1 blob 0xac";
+    inline constexpr const char* dram_module2 = "dram_module2 blob 0xac";
+    inline constexpr const char* dram_module3 = "dram_module3 blob 0xac";
+    inline constexpr const char* dram_module4 = "dram_module4 blob 0xac";
+    inline constexpr const char* dram_module5 = "dram_module5 blob 0xac";
+    inline constexpr const char* dram_module6 = "dram_module6 blob 0xac";
+    inline constexpr const char* dram_module7 = "dram_module7 blob 0xac";
+    // 槽位序 = 注册序；生产方（init）与消费方（kernel）共用这一张表。
+    inline constexpr const char* dram_module[] = {
+        dram_module0, dram_module1, dram_module2, dram_module3,
+        dram_module4, dram_module5, dram_module6, dram_module7,
+    };
+    inline constexpr uint32_t dram_module_count = sizeof(dram_module) / sizeof(dram_module[0]);
+
     // ── 全名总表（mem_init 全局遍历用；注册序 = 数组序）──
     inline constexpr const char* all[] = {
         kernel_code, kernel_data, kernel_rodata, kernel_bss, kimg,
@@ -58,6 +97,14 @@ namespace asset_names {
         gop_info,
         xsdt_pbase,
         uart_base,
+        machine_fw_vendor, machine_fw_version, machine_fw_date,
+        machine_vendor, machine_model, machine_version, machine_sku,
+        machine_serial, machine_uuid,
+        board_vendor, board_model,
+        smbios_version, smbios_flags,
+        dram_ecc_type, dram_max_capacity, dram_slot_count,
+        dram_module0, dram_module1, dram_module2, dram_module3,
+        dram_module4, dram_module5, dram_module6, dram_module7,
     };
     inline constexpr uint32_t all_count() {
         return sizeof(all) / sizeof(all[0]);
