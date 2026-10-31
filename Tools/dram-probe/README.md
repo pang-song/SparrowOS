@@ -243,6 +243,37 @@ sudo ./dram_probe act-sweep           # 再量字节/激活
 
 
 
+### 刷新窗口：per-row 间隔是 64 还是 32 ms（`--dclk` / `--tck-ps`）
+
+行锤的判据是"一条 row 在一个刷新窗口里被开合多少次"。**窗口取错 2 倍，对外报的
+倍数就全错**，而且这个错在日志里看起来完全正常（24.8 万 vs 12.4 万都很"像个数"）。
+所以它必须从寄存器读，不能从"JEDEC 说是 64ms"或"tREFI 只有一半所以是 2×"推。
+
+三处读数，缺一不可：
+
+| 读数 | 偏移 | 回答什么 |
+|---|---|---|
+| `TC_RFTP.tREFI`（18 bit，tCK） | 通道 +`0x4A0` | 刷新**命令**间隔（不是 row 间隔！差 rows_per_bank 倍） |
+| `DDR_PTM_CTL.REFRESH_2X_MODE`（3:2） | `0x5880` | 2× 刷新**允许不允许**：00=永不，01=WARM/HOT，10=仅 HOT |
+| `RANK_TEMPERATURE`（每 rank 一字节） | 通道 +`0x424` | MC 认的是 1× 还是 2×（手册：DDR5 1× = `0x2`） |
+
+判读规则：**1× ⇒ 窗口 = tREFW = 64 ms；2× ⇒ 32 ms**。这条与 `rows_per_bank`
+无关 —— tREFI 本来就是按 `tREFW / rows_per_bank` 定额的。行数只用于自洽性反查
+（`64ms / tREFI` 应落在 32K 量级）。
+
+tCK 从哪来：`PWM_NON_SR_COUNT` 数的是非自刷新的 DCLK，`SC_GS_CFG.bit31` 给 gear
+（0=Gear2, 1=Gear4），`tCK 频率 = gear × DCLK`。注意**空闲 500 ns 就进自刷新**，
+计数器会停走，所以自测期间必须一直有请求（`--dclk` 里用 64 MB 顺序读改写压着）。
+
+```sh
+sudo ./mchbar_dump --dclk 1        # 自测 DCLK（忙等 1 s），再算 tCK 并 dump 刷新窗口
+sudo ./mchbar_dump --tck-ps 358    # 不想跑忙等：直接给 tCK（默认 358 = DDR5-5600）
+```
+
+自检：DDR5-5600 应读出 tCK 357~358 ps；若读出 1432 ps（4 倍），说明 gear 因子写反了
+（`init.elf` 上踩过这个坑，CL46 会变成 65.9 ns —— DDR5 不可能）。
+
+
 ### act-rate 实测结论（2026-10-31 定稿）
 
 前提：`--sec 2 --threads 12`，ACT 计数 = MC0(`0xD8C0`) + MC1(`0x1D8C0`)，
