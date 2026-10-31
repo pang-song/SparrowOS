@@ -1110,6 +1110,7 @@ struct rate_t {
     uint64_t acc_per_round;
     uint64_t ticks[kRateRounds];   // 原始 TSC 增量：全量落盘，供外部重演
     uint64_t nonsr[kRateRounds];   // 同轮 PWM_NON_SR_COUNT 增量：DCLK 实测的来源
+    uint64_t act[kRateRounds];     // 同轮 ACT 增量（两个 MC 之和）：按轮可分离背景
     uint64_t checksum;
 };
 
@@ -1154,6 +1155,7 @@ rate_t run_stride(phyaddr_t pa, uint64_t span, uint64_t stride,
     uint64_t sum = 0;
     for (uint32_t round = 0; round < kRateRounds; ++round) {
         const uint64_t n0 = (mc != nullptr) ? mc->shared.pwm_non_sr_count : 0;
+        const uint64_t a0 = (mc != nullptr) ? act_total() : 0;
         const uint64_t t0 = init_tsc_now();
         uint64_t i = 0;
         for (; i + 4 <= n; i += 4) {         // 展开 4：让 MLP 起得来
@@ -1167,6 +1169,10 @@ rate_t run_stride(phyaddr_t pa, uint64_t span, uint64_t stride,
         r.ticks[round] = init_tsc_now() - t0;
         const uint64_t n1 = (mc != nullptr) ? mc->shared.pwm_non_sr_count : 0;
         r.nonsr[round] = (n1 > n0) ? (n1 - n0) : 0;
+        if (mc != nullptr) {
+            const uint64_t a1 = act_total();
+            r.act[round] = (a1 >= a0) ? (a1 - a0) : 0;
+        }
     }
     r.checksum = sum;
     return r;
@@ -1223,55 +1229,61 @@ void report_rate(const char* tag, uint64_t span, uint64_t stride,
 //
 // 为什么必须配一次"访问量已知"的扫描：写了 bit0 不等于计数器就会动。
 // 真机首跑的证据摆在那里 —— bit0=0 时 act 读到 2764（整个 init 搬了几十 MB），
-// 说明那个值根本不是 ACT。所以这里把「本次扫描的访问数」和「ACT 增量」
-// 并排放，让数据自己回答：
-//   act/acc ≈ 0.89（本平台 256B 步长实测值，§2.4）⇒ 计数器真实可信；
-//   act/acc ≈ 0                                        ⇒ 本代 MC 不吐 ACT，
-//                                                         R2 路线作废（设计方
-//                                                         2026-10-31 定的兜底）；
-//   其它量级                                           ⇒ 记录，不硬解释。
+// 说明那个值根本不是 ACT。
 //
-// 交叉污染的两条，必须写在旁边：
-//   ① 显示扫描：屏幕虽静默，iGPU 仍在扫 FB。实测 fb=0x7a800000，
-//      2560×1600 pitch=2560（日志 panic_screen 行），即 16.4 MB/帧；
-//      按 60 Hz 算 ≈ 983 MB/s。一轮 d256 ≈ 6.2 ms，折算 ~6.1 MB
-//      ≈ 2.4 万次 256 B 粒度的 ACT ≈ 本轮 ACT 的 5%。
-//      所以只能跟 §2.4 的 0.89 比量级，不比小数点。
-//   ② 两个 MC 的计数相加，只读 MC0 会稳定少一半（已经踩过一次）。
+// ⚠ 归一化踩过的坑（2026-10-31 第三跑）：第一版拿 `act_delta / acc_per_round`
+//   当 act/acc，可是 act_delta 覆盖的是**三轮**访问（run_stride 跑 3 轮），
+//   于是打印值总是真值的 3 倍（0.65 而非 0.217），act/s 同样虚高 3 倍。
+//   现在计数按轮存在 rate_t::act[] 里，累加三轮、除以三轮访问 —— 口径唯一。
+//
+// 读数怎么理解（第三跑实测 0.217，不是"坏了"）：
+//   §2.4 的 0.89 来自 Linux 侧 12 线程 + clflush 的**冲突型**访问 —— 每次访问
+//   都撞一条新 row。而这里是单线程 256 B 顺序流，MC 会把连续几个 256 B 单元
+//   并进同一条已打开的 row（row hit 不产生 ACT），所以 act/acc 明显更低。
+//   **这个差异本身是 R3 的输入**：它说明顺序流远不是最凶的打法，
+//   rowhammer 要的 A→B→A 强制冲突必须靠地址选择，不能靠顺序扫。
+//
+// 交叉污染（背景）——不再靠估，靠 L3 对照量出来：
+//   调用点会再跑一组 16 MB span 的扫描（只触碰 4 MB 行，装得进 24 MB L3）：
+//   第 1 轮是首触 DRAM，第 2/3 轮几乎全命中 L3，于是那三个 rounds= 数字
+//   直接给出「背景 ACT」（iGPU 扫 FB 2560×1600×4×60Hz ≈ 983 MB/s + 固件轮询）。
+//   从 d256 的 act/acc 里扣背景这件事留到 R2，这里只如实打出来。
+//   另：两个 MC 的计数必须相加，只读 MC0 会稳定少一半（已经踩过一次）。
 // ════════════════════════════════════════════════════════════════
-void report_act(const rate_t& r, uint64_t act_a, uint64_t act_b, uint64_t fs)
+void report_act(const char* tag, const rate_t& r, uint64_t fs)
 {
+    (void)fs;
     if (!s_telemetry_ok) {
-        init_printk("rowhammer: r1: act  skipped（telemetry 未打开，不产生任何 ACT 结论）");
+        init_printk("rowhammer: r1: act  %s skipped（telemetry 未打开，不产生 ACT 结论）", tag);
         return;
     }
 
-    const uint64_t d = (act_b >= act_a) ? (act_b - act_a) : 0;
-    const uint64_t acc = r.acc_per_round;
+    uint64_t d = 0, ticks = 0;
+    for (uint32_t i = 0; i < kRateRounds; ++i) { d += r.act[i]; ticks += r.ticks[i]; }
+    const uint64_t acc = r.acc_per_round * (uint64_t)kRateRounds;   // 三轮合计
     if (acc == 0) return;
 
-    // ACT/访问 ×100（无浮点）
-    const uint64_t per_x100 = d * 100ull / acc;
-
-    // ACT/s：用本轮最后一轮（稳态）的 TSC 增量
-    const uint64_t ns = init_tsc_to_ns(r.ticks[kRateRounds - 1]);
+    const uint64_t per_x100 = d * 100ull / acc;      // ACT/访问 ×100
+    const uint64_t ns = init_tsc_to_ns(ticks);
     const uint64_t act_hz = (ns != 0) ? (d * 1000000000ull / ns) : 0;
 
-    init_printk("rowhammer: r1: act d256 acc/rd=%lu act_delta=%lu act/acc=%lu.%02lu "
-                "act/s=%lu.%luM（期望 ACT/acc≈0.89，见 draft §2.4）",
+    init_printk("rowhammer: r1: act %s rounds=%lu,%lu,%lu acc=%lu act=%lu "
+                "act/acc=%lu.%02lu act/s=%lu.%luM",
+                tag,
+                (unsigned long)r.act[0], (unsigned long)r.act[1], (unsigned long)r.act[2],
                 (unsigned long)acc, (unsigned long)d,
                 (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
                 (unsigned long)(act_hz / 1000000ull),
                 (unsigned long)((act_hz / 100000ull) % 10ull));
 
     if (d == 0) {
-        init_printk("rowhammer: r1: act  verdict=FROZEN —— telemetry 写进去了但计数不动："
-                    "本代 MC 不吐 ACT，R2（ACT/访问 判据）作废，转 R5 纯速率判据");
-    } else if (per_x100 < 30ull || per_x100 > 150ull) {
-        init_printk("rowhammer: r1: act  verdict=IMPLAUSIBLE —— act/acc 偏离 0.89 太远，"
-                    "先怀疑计数器语义，不要拿去推算 bank/row");
+        init_printk("rowhammer: r1: act %s verdict=FROZEN —— telemetry 写进去了但计数不动："
+                    "本代 MC 不吐 ACT，R2 作废，转 R5 纯速率判据", tag);
+    } else if (per_x100 > 150ull) {
+        init_printk("rowhammer: r1: act %s verdict=IMPLAUSIBLE —— ACT/访问 >1.5，"
+                    "先怀疑计数器语义（或窗口混进了别的流量）", tag);
     } else {
-        init_printk("rowhammer: r1: act  verdict=OK —— 计数器与已知访问量自洽");
+        init_printk("rowhammer: r1: act %s verdict=OK", tag);
     }
 }
 
@@ -1416,13 +1428,9 @@ bool r1_rate_probe()
         }
 
         // 同一个步长在整段 span 上：触碰 span/4 行，128MB → 32MB > L3。
-        // 这一轮同时夹 ACT 计数：**已知访问量**是判定"telemetry 打开后计数到底
-        // 走不走"的唯一办法（见 report_act）。夹窗在读之前/写之后，不侵入计时区。
-        const uint64_t act_a = s_telemetry_ok ? act_total() : 0;
         const rate_t r256 = run_stride(w.pa, w.bytes, 256, s_mc0);
-        const uint64_t act_b = s_telemetry_ok ? act_total() : 0;
         report_rate("d256", w.bytes, 256, r256, fs, l3);
-        report_act(r256, act_a, act_b, fs);
+        report_act("d256", r256, fs);
 
         // ── 同参重跑：d256 / d256b 的重复性控制 ──
         //   【本意变了，必须说清楚】：这一组原本是为了量"画屏系数"（两次运行之间
@@ -1434,6 +1442,16 @@ bool r1_rate_probe()
         //   与本份日志（静默）的 d256 一比就是答案 —— 跨启动对照，不需要场内 A/B。
         const rate_t r256b = run_stride(w.pa, w.bytes, 256, s_mc0);
         report_rate("d256b", w.bytes, 256, r256b, fs, l3);
+
+        // ── 背景 ACT 对照：L3 常驻扫描 ──
+        //   d256/128M 的 act/acc 要解释成"我们的访问制造的 ACT"，前提是背景
+        //   （iGPU 扫 FB、固件轮询）可忽略。这一组把它量出来：
+        //   16 MB span、256 B 步长 → 只触碰 4 MB 行，**装得进 24 MB L3**。
+        //   第 1 轮是真 DRAM（首次触碰 4 MB），第 2/3 轮基本命中 L3，
+        //   于是 rounds= 三个数就分别是「首触 ACT / 纯背景 ACT / 纯背景 ACT」。
+        const rate_t r_l3 = run_stride(w.pa, 16ull * MB, 256, s_mc0);
+        report_rate("d256/16M(L3)", 16ull * MB, 256, r_l3, fs, l3);
+        report_act("d256/16M(L3)", r_l3, fs);
 
         // OPP 换算放在最后：它要借 d64 稳态轮的计数器增量（那一轮 MC 全程在忙）。
         if (s_mc0 != nullptr) report_opp(s_mc0, r64, fs);
