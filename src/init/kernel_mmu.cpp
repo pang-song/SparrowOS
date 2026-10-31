@@ -836,6 +836,18 @@ const vm_interval* mmu_partition::lookup(vaddr_t addr) const
     return ledger_.find(probe);                // 含 guard/圈地条目（access 全零）
 }
 
+uint64_t mmu_partition::export_ledger(vm_interval* out, uint64_t cap) const
+{
+    // 中序 == VA 升序（台账两两不重叠 ⇒ 比较器是全序）。
+    // 不排序、不压缩、不合并：跨世界重建必须逐条还原（guard 洞也要原样出现）。
+    uint64_t n = 0;
+    for (auto it = ledger_.cbegin(); it != ledger_.cend(); ++it) {
+        if (out != nullptr && n < cap) out[n] = *it;
+        ++n;
+    }
+    return n;
+}
+
 loc_code_t mmu_partition::set_arena(vaddr_t base, vaddr_t limit)
 {
     if (root_ == nullptr) return SRC_LOC();
@@ -884,4 +896,81 @@ loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
     const mmu_platform* p = plat_or_current(plat);
     if (p == nullptr) return SRC_LOC();
     return leaf_place(p, pml4_pa, (vaddr_t)pa, pa, PAGE_BYTES, acc);
+}
+
+// ============================================================================
+// mmu_walk — VA 逐级走到叶子（跨世界验收原语）
+// ============================================================================
+// 与 range_walk_leaves（区间批量）互补：这里回答单个 VA「译到哪个 PA、叶子
+// 多大、权限/缓存是什么」。panic.elf 重建 partition 后用它逐段对账
+// （台账条目 vs 页表真值），init/kernel 也能拿它做自检。
+// 大页返回时把 VA 的页内偏移折进 PA，调用方不需要自己处理粒度。
+bool mmu_walk(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t* pa_out,
+              pgaccess* acc_out, uint64_t* page_size_out,
+              const mmu_platform* plat)
+{
+    if (pml4_pa == 0 || !va_canonical(va)) return false;
+    const mmu_platform* p = plat_or_current(plat);
+    if (p == nullptr) return false;
+
+    PageTableEntryUnion* const pml4 = pt_at(p, pml4_pa);
+    if (pml4 == nullptr) return false;
+    const uint64_t lo48 = va_to48(va);
+    const PageTableEntryUnion& pml4e = pml4[(uint32_t)((lo48 >> 39) & 0x1FF)];
+    if (!pml4e.pml4.present) return false;
+
+    PageTableEntryUnion* const pdpt = pt_at(p, pml4e.pml4.pdpte_addr << 12);
+    if (pdpt == nullptr) return false;
+    const PageTableEntryUnion& pdpte = pdpt[(uint32_t)((lo48 >> 30) & 0x1FF)];
+    if (!pdpte.pdpte.present) return false;
+
+    pgaccess acc = {};
+    phyaddr_t pa = 0;
+    uint64_t psize = 0;
+
+    if (pdpte.pdpte.large) {
+        pa = ((phyaddr_t)pdpte.pdpte1GB._1GB_Addr << 30) | (lo48 & (PM1GB - 1));
+        psize = PM1GB;
+        acc.is_kernel     = !pdpte.pdpte1GB.KERNELbit;
+        acc.is_writeable  = pdpte.pdpte1GB.RWbit;
+        acc.is_readable   = 1;
+        acc.is_executable = !pdpte.pdpte1GB.EXECUTE_DENY;
+        acc.is_global     = pdpte.pdpte1GB.global;
+        // 缓存策略不由 walk 反推（PAT/PCD/PWT 三位要对着 IA32_PAT 查表），
+        // 这里填 UC 只是"未采样"的占位；需要缓存属性的调用方看 PCD/PWT 原值。
+        acc.cache_strategy = UC;
+    } else {
+        PageTableEntryUnion* const pd = pt_at(p, pdpte.pdpte.PD_addr << 12);
+        if (pd == nullptr) return false;
+        const PageTableEntryUnion& pde = pd[(uint32_t)((lo48 >> 21) & 0x1FF)];
+        if (!pde.pde.present) return false;
+        if (pde.pde2MB.large) {
+            pa = ((phyaddr_t)pde.pde2MB._2mb_Addr << 21) | (lo48 & (PM2MB - 1));
+            psize = PM2MB;
+            acc.is_kernel     = !pde.pde2MB.KERNELbit;
+            acc.is_writeable  = pde.pde2MB.RWbit;
+            acc.is_readable   = 1;
+            acc.is_executable = !pde.pde2MB.EXECUTE_DENY;
+            acc.is_global     = pde.pde2MB.global;
+            acc.cache_strategy = UC;
+        } else {
+            PageTableEntryUnion* const pt = pt_at(p, pde.pde.pt_addr << 12);
+            if (pt == nullptr) return false;
+            const PageTableEntryUnion& pte = pt[(uint32_t)((lo48 >> 12) & 0x1FF)];
+            if (!pte.pte.present) return false;
+            pa = ((phyaddr_t)pte.pte.page_addr << 12) | (lo48 & (PAGE_BYTES - 1));
+            psize = PAGE_BYTES;
+            acc.is_kernel     = !pte.pte.KERNELbit;
+            acc.is_writeable  = pte.pte.RWbit;
+            acc.is_readable   = 1;
+            acc.is_executable = !pte.pte.EXECUTE_DENY;
+            acc.is_global     = pte.pte.global;
+            acc.cache_strategy = UC;
+        }
+    }
+
+    if (pa_out != nullptr) *pa_out = pa;
+    if (acc_out != nullptr) *acc_out = acc;
+    if (page_size_out != nullptr) *page_size_out = psize;
+    return true;
 }

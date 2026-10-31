@@ -285,6 +285,12 @@ public:
     // 返回指针在下次修改台账前有效。
     const vm_interval* lookup(vaddr_t addr) const;
 
+    // 导出台账（VA 升序），用于跨世界重建：
+    //   · out == nullptr 或 cap == 0 → 只返回总条数（容量探测）；
+    //   · 否则最多写 cap 条，返回**总条数**（> cap 表示截断，调用方自行报错）。
+    // panic.elf 用它在 init 建好的同一份台账上原样 adopt（不重铺页表）。
+    uint64_t export_ledger(vm_interval* out, uint64_t cap) const;
+
     mmu_root* root() const { return root_; }
     uint16_t slot_lo() const { return slot_lo_; }
     uint16_t slot_hi() const { return slot_hi_; }   // 闭区间
@@ -331,3 +337,14 @@ loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
                                        const pgaccess& acc,
                                        const mmu_platform* plat = nullptr);
 
+// ────────────────────────────────────────────────────────────
+// mmu_walk — VA 逐级走到叶子（跨世界验收原语）
+// ────────────────────────────────────────────────────────────
+// 语义：1GB / 2MB / 4KB 叶子都返回；*pa_out 是该叶子覆盖的 4K 页的物理基址
+// （大页按 VA 的页内偏移折算），*page_size_out 给叶子粒度（可选）。
+// 返回 false = 参数非法或任一级 not-present（不含"PA==0 的合法映射"歧义：
+// 是否命中只看返回值，不看 pa）。
+// 只读、不改页表；不占台账；平台无关（PA→指针仍走 plat）。
+bool mmu_walk(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t* pa_out,
+              pgaccess* acc_out = nullptr, uint64_t* page_size_out = nullptr,
+              const mmu_platform* plat = nullptr);

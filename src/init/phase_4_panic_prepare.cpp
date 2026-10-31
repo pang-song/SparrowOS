@@ -117,9 +117,12 @@ bool panic_va_ok(vaddr_t va) { return va >= PANIC_IMG_BASE; }
 
 // ── D. 装载 /panic.elf：PT_LOAD → physical pages + P4 map ───────────────
 loc_code_t load_panic_image(mmu_partition* p4, const ctx_early_mem* em,
-                            vaddr_t* entry_out, vaddr_t* stack_top_out)
+                            vaddr_t* entry_out, vaddr_t* stack_top_out,
+                            vaddr_t* image_end_out)
 {
-    if (!p4 || !em || !entry_out || !stack_top_out) return SRC_LOC();
+    if (!p4 || !em || !entry_out || !stack_top_out || !image_end_out)
+        return SRC_LOC();
+    *image_end_out = 0;
     const initramfs_header* rh =
         reinterpret_cast<const initramfs_header*>(PHYACC_VA(em->ramfs_base));
     uint64_t fsz = 0;
@@ -149,6 +152,7 @@ loc_code_t load_panic_image(mmu_partition* p4, const ctx_early_mem* em,
 
     const Elf64_Phdr* ph = reinterpret_cast<const Elf64_Phdr*>(elf + eh->e_phoff);
     uint64_t seg_count = 0;
+    vaddr_t image_end = 0;             // 映像五段的最高 VA（P4 arena 起点、日志对账用）
     for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD) continue;
         if (ph[i].p_memsz == 0) continue;
@@ -201,6 +205,8 @@ loc_code_t load_panic_image(mmu_partition* p4, const ctx_early_mem* em,
             return rc;
         }
         seg_count++;
+        const vaddr_t seg_end = ph[i].p_vaddr + sz;
+        if (seg_end > image_end) image_end = seg_end;
         init_printk("panic_prepare: image seg[%u] v=0x%lx p=0x%lx sz=0x%lx",
                     (unsigned)i, (unsigned long)ph[i].p_vaddr, (unsigned long)pa,
                     (unsigned long)sz);
@@ -235,6 +241,7 @@ loc_code_t load_panic_image(mmu_partition* p4, const ctx_early_mem* em,
 
     *entry_out     = eh->e_entry;
     *stack_top_out = stack_top;
+    *image_end_out = image_end;
     init_printk("panic_prepare: /panic.elf entry=0x%lx stack_top=0x%lx segs=%lu",
                 (unsigned long)eh->e_entry, (unsigned long)stack_top,
                 (unsigned long)seg_count);
@@ -758,6 +765,140 @@ void fill_mem_view_handoff(panic_bbs_t* bbs, const phymem_segment* view,
                 (unsigned long)pure_off, (unsigned long)iv_off);
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// P4 配方交接：把 init 建 panic_partition 的"怎么做"整包交给 panic.elf
+// ════════════════════════════════════════════════════════════════════════
+// 验收口径（设计方 2026-10-31）：panic.elf **不是**继承一张黑盒页表，
+// 而是拿同一份 mmu_root / mmu_partition 在同一张根上原样重建 P4：
+//
+//   init 侧（本函数之前的 C/D/G 段）           panic 侧（panic_mmu）
+//   ─────────────────────────────────────     ──────────────────────────────
+//   mmu_root panic_root(0)                 →   adopt panic_table_root（F2 校验）
+//   panic_root.mark_foreign(256,511)       →   同
+//   mmu_partition P4(&root,0,128)          →   同（同名锚点槽）
+//   P4.map(...) × N                        →   P4.adopt_entry(...) × N（不重铺）
+//   P4.set_arena(image_end, 129<<39)       →   同（bbs 记 base/limit）
+//   P4.seal()                              →   同（bbs 记 SEALED）
+//
+// 所以这里必须交接：
+//   · 锚点槽 [slot_lo, slot_hi]（重建时 claim 同名区间）；
+//   · arena [base, limit)（vbase_alloc_map 的可用 VA 空间）；
+//   · 台账（vm_interval[]，VA 升序，逐字节）——**这是 init 铺了什么的唯一真相**；
+//   · 台账 CRC（panic 重建后重算，相等 = 两边逐字节一致）；
+//   · 封印位（成品表运行期不得再改）。
+//
+// 台账放 bbs 页尾部（跟在纯物理视图 / interval 描述符之后）；放不下 =
+// fail-closed：宁可让 panic 只用预铺只读视图，也不交一张"半份台账"。
+uint64_t fnv1a64(const void* data, uint64_t bytes)
+{
+    constexpr uint64_t kOffset = 0xcbf29ce484222325ULL;
+    constexpr uint64_t kPrime  = 0x100000001b3ULL;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+    uint64_t h = kOffset;
+    for (uint64_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= kPrime;
+    }
+    return h;
+}
+
+loc_code_t fill_partition_handoff(panic_bbs_t* bbs, mmu_partition* p4,
+                                  vaddr_t image_end)
+{
+    if (bbs == nullptr || p4 == nullptr) return SRC_LOC();
+    if (image_end == 0) {
+        init_printk("panic_mmu: image_end=0, partition handoff skipped");
+        return SRC_LOC();
+    }
+
+    bbs->panic_partition_slot_lo = p4->slot_lo();
+    bbs->panic_partition_slot_hi = p4->slot_hi();
+    bbs->panic_partition_flags   = 0;
+    bbs->panic_partition_entries = 0;
+    bbs->panic_partition_ledger_off = 0;
+    bbs->panic_partition_ledger_crc = 0;
+    bbs->mem_view_flags &= ~PANIC_MEM_VIEW_MMU;
+
+    // arena：从映像末端（2MB 对齐，留出大页同余）到锚点上界（槽 128 结束）。
+    // 这段 VA 全在 P4 的私有槽里、且与低端蹦床/物理窗（<64TB）天然不相交，
+    // panic 运行期新增映射（NVMe BAR、临时缓冲）只会往上长。
+    const vaddr_t arena_base  = align_up(image_end, 0x200000ULL);
+    const vaddr_t arena_limit = mmu_partition::pml4_idx_to_vbase(
+        (uint16_t)(p4->slot_hi() + 1));
+    if (arena_base >= arena_limit) {
+        init_printk("panic_mmu: arena empty [0x%lx,0x%lx)",
+                    (unsigned long)arena_base, (unsigned long)arena_limit);
+        return SRC_LOC();
+    }
+    if (p4->set_arena(arena_base, arena_limit) != 0) {
+        init_printk("panic_mmu: set_arena fail [0x%lx,0x%lx)",
+                    (unsigned long)arena_base, (unsigned long)arena_limit);
+        return SRC_LOC();
+    }
+
+    // 台账区起点：紧跟已打包的纯物理视图 + interval 描述符（两者都在 bbs 页内）。
+    uint64_t tail = sizeof(panic_bbs_t);
+    if ((bbs->mem_view_flags & PANIC_MEM_VIEW_LEDGER) != 0 &&
+        bbs->segs_descriptor_off != 0) {
+        tail = (uint64_t)bbs->segs_descriptor_off +
+               (uint64_t)bbs->pages_arr_segs_count * sizeof(interval_t);
+    }
+    const uint64_t ledger_off = align_up(tail, 8);
+    if (ledger_off >= 0x1000) {
+        init_printk("panic_mmu: bbs page full before ledger (off=0x%lx)",
+                    (unsigned long)ledger_off);
+        return SRC_LOC();
+    }
+    const uint64_t cap = (0x1000 - ledger_off) / sizeof(vm_interval);
+    const uint64_t entries = p4->export_ledger(nullptr, 0);
+    if (entries == 0 || entries > cap) {
+        init_printk("panic_mmu: ledger %lu entries > bbs capacity %lu",
+                    (unsigned long)entries, (unsigned long)cap);
+        return SRC_LOC();
+    }
+
+    uint8_t* const base = reinterpret_cast<uint8_t*>(bbs);
+    vm_interval* const dst = reinterpret_cast<vm_interval*>(base + ledger_off);
+    const uint64_t written = p4->export_ledger(dst, cap);
+    if (written != entries) {
+        init_printk("panic_mmu: ledger export %lu != %lu",
+                    (unsigned long)written, (unsigned long)entries);
+        return SRC_LOC();
+    }
+    const uint64_t crc = fnv1a64(dst, entries * sizeof(vm_interval));
+
+    // 配方逐项落盘后封印：此后 init 侧不再动这张表（panic 侧重建后同样 seal）。
+    p4->seal();
+
+    bbs->panic_partition_entries    = (uint32_t)entries;
+    bbs->panic_partition_ledger_off = (uint32_t)ledger_off;
+    bbs->panic_partition_arena_base  = arena_base;
+    bbs->panic_partition_arena_limit = arena_limit;
+    bbs->panic_partition_flags      = PANIC_PARTITION_SEALED;
+    bbs->panic_partition_ledger_crc = crc;
+    bbs->mem_view_flags            |= PANIC_MEM_VIEW_MMU;
+
+    init_printk("panic_mmu: P4[%u..%u] arena=[0x%lx,0x%lx) entries=%lu "
+                "ledger_off=0x%lx crc=0x%lx sealed=1",
+                (unsigned)bbs->panic_partition_slot_lo,
+                (unsigned)bbs->panic_partition_slot_hi,
+                (unsigned long)arena_base, (unsigned long)arena_limit,
+                (unsigned long)entries, (unsigned long)ledger_off,
+                (unsigned long)crc);
+    // 逐条打印（与 panic 侧重建日志同一口径，验收时逐行对账）。
+    for (uint64_t i = 0; i < entries; ++i) {
+        const vm_interval& e = dst[i];
+        init_printk("panic_mmu: ledger[%lu] v=0x%lx p=0x%lx np=%lu "
+                    "k=%u w=%u r=%u x=%u g=%u",
+                    (unsigned long)i, (unsigned long)e.vbase(),
+                    (unsigned long)e.pbase(), (unsigned long)e.npages,
+                    (unsigned)e.access.is_kernel, (unsigned)e.access.is_writeable,
+                    (unsigned)e.access.is_readable, (unsigned)e.access.is_executable,
+                    (unsigned)e.access.is_global);
+    }
+    return 0;
+}
+
 }  // namespace
 
 phyaddr_t panic_prepare_bbs_pa()       { return s_bbs_pa; }
@@ -838,7 +979,9 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     // ── D. /panic.elf 映像 ──
     vaddr_t entry = 0;
     vaddr_t stack_top = 0;
-    if (load_panic_image(&P4, em, &entry, &stack_top) != 0) return SRC_LOC();
+    vaddr_t image_end = 0;
+    if (load_panic_image(&P4, em, &entry, &stack_top, &image_end) != 0)
+        return SRC_LOC();
 
     // ── E. bbs 4K 页 ──
     const phyaddr_t bbs_pa = page_allocator_v2::free_ram_explore(1, 12);
@@ -899,6 +1042,15 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     //   真实分辨率自己向 panic_pmem 要页（本文件只交接几何与字库物理地址）。
     handover_screen(&P4, win_vbase, header, bbs);
     handover_font(bbs, pure_view, pure_count);
+
+    // ── E2. P4 配方交接（v6）：锚点槽 + arena + 台账 + CRC + 封印 ──
+    //   顺序不可换：必须等所有 map 完成（窗 / 映像 / 蹦床 / GOP）之后导出，
+    //   否则台账少条目 → panic 重建出来的账与页表脱钩。
+    //   失败不 halt：panic 世界仍能靠预铺页表跑（只读取证），只是不能再 map。
+    if (fill_partition_handoff(bbs, &P4, image_end) != 0) {
+        init_printk("panic_prepare: WARN partition handoff failed "
+                    "(panic keeps read-only view)");
+    }
 
     // ── F. kernel_tmp_table 低半槽 0：蹦床恒等映射（E4 起跳）──
     //    P2 只克隆 P1 的 [64..255]，PML4[0] 不会自动存在——必须显式补。

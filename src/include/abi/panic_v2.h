@@ -16,7 +16,11 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 //     panic.elf 入口只收一个 arg0 = bbs 的 panic 世界 VA
 //     （= window.vbase() + bbs_pa）；vbase 由 panic.elf 从 bbs 自指反解，
 //     此后一切物理访问都是 `window.vbase() + pa`。低端除蹦床页外无恒等映射。
-constexpr uint32_t PANIC_BBS_VERSION = 5;
+// v6：交接 panic partition 的**完整建表配方**（锚点槽 / arena / 封印 / 台账）。
+//     panic.elf 用与 init.elf 同一份 mmu_root/mmu_partition（平台回调换成
+//     panic_pmem）在自建 CR3 上原样重建 P4，之后运行时新增映射（NVMe BAR…）
+//     走同一套 map()；init 的区间映射日志与 panic 的重建日志可逐条对账。
+constexpr uint32_t PANIC_BBS_VERSION = 6;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -38,8 +42,16 @@ struct interval_t {
 //                是"窗已铺好"，不再是低端恒等。）
 //   LEDGER     : pages_arr_base / pages_arr_entries / interval 描述符已填好，
 //                panic 可以重建页框账本并分配页。
+//   MMU        : panic_partition_* 已填好（锚点槽 / arena / 台账导出 / CRC），
+//                panic 可以复用 kernel_mmu 的 mmu_root/mmu_partition 重建 P4。
 constexpr uint32_t PANIC_MEM_VIEW_LOW_WINDOW = 1u << 0;
 constexpr uint32_t PANIC_MEM_VIEW_LEDGER     = 1u << 1;
+constexpr uint32_t PANIC_MEM_VIEW_MMU        = 1u << 2;
+
+// panic_partition_flags 位定义（v6）。
+//   SEALED : init 侧 P4 在预铺完成后已 seal()；panic 重建后同样 seal()，
+//            运行期新增映射一律走"另开分区/临时窗口"，不回写这张成品表。
+constexpr uint32_t PANIC_PARTITION_SEALED = 1u << 0;
 struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分字段的数据结构，占一个4k页，并且在pages_arr里面必须以一个专门的类型占地
     uint64_t magic;                 ///< PANIC_BBS_MAGIC
     uint32_t version;               ///< PANIC_BBS_VERSION
@@ -74,4 +86,20 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // （右半截断），所以它和 font_bitmaps 一起交接，不靠"字库后面紧跟着"这种假设。
     phyaddr_t kernel_dot_matrix_width_base;
     char will[512];//发起panic者最后的遗言，从0开始最多512字节，超过自动截断
+    // ── v6：panic partition 重建配方（init 怎么建，panic 就怎么建）──
+    // 语义：panic.elf 用 init/kernel_mmu.h 的同一套类，在自建 CR3 上走
+    //   adopt 根(panic_table_root) → mark_foreign(256,511) → claim 同名槽
+    //   → 逐条 adopt 台账 → set_arena → seal
+    // 页表页/窗口由 panic 平台回调提供（panic_pmem + bbs 物理窗）。
+    uint16_t  panic_partition_slot_lo;      ///< P4 锚点下界（PML4 槽号，闭区间）
+    uint16_t  panic_partition_slot_hi;      ///< P4 锚点上界（PML4 槽号，闭区间）
+    uint32_t  panic_partition_flags;        ///< PANIC_PARTITION_* 位
+    uint32_t  panic_partition_entries;      ///< 导出台账条目数
+    uint32_t  panic_partition_ledger_off;   ///< vm_interval[] 在本 bbs 页内的字节偏移
+    uint32_t  panic_partition_reserved;
+    vaddr_t   panic_partition_arena_base;   ///< P4 arena 起点（4K 对齐）
+    vaddr_t   panic_partition_arena_limit;  ///< P4 arena 上界（exclusive）
+    // 台账指纹（FNV-1a 64，覆盖 panic_partition_entries 条 vm_interval 的原始字节）。
+    // panic 侧重建后重算并比对：相等 = 两边台账逐字节一致（验收用）。
+    uint64_t  panic_partition_ledger_crc;
 };
