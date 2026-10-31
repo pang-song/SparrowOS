@@ -39,4 +39,20 @@
  * @return true  = 身份闸门通过，后续实验逻辑已放行（本回合到此为止）
  *         false = 不是目标机器 / 资产缺失 / 字段不符 —— 已打印原因，未启动实验
  */
-bool rowhammer_attack();
+
+class mmu_partition;
+
+/**
+ * @param mmio init 世界的 P1 页表分区。
+ *
+ * 为什么业务入口要拿页表分区
+ * -------------------------
+ *   身份事实（SMBIOS 资产）只读内存就行，但 R1 起要读 MCHBAR —— 那是 MMIO，
+ *   不在 init 的物理窗口里。窗口是 [0, dram_top) 的 DRAM 直映射：MCHBAR 在
+ *   0xFEDC_0000，**数值上落在窗口内**（32 GB 机器的 dram_top ≈ 33 GB），
+ *   经 PHYACC_VA 读会以 WB 属性打到一块 MMIO 上，拿到垃圾。唯一正确的路子是
+ *   走 P1 的 vbase_alloc_map + KSPACE_RW_UC_ACCESS 单独按 UC 映射。
+ *   P1 是 init_main 的栈对象，只能由调用点（init_leave_with_log）传进来，
+ *   全局化会破坏「页表真源只有台账」的纪律。
+ */
+bool rowhammer_attack(mmu_partition& mmio);

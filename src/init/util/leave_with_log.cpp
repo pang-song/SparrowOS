@@ -95,7 +95,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     //   放在 sink 之前是设计方定的位置：sink 把整条 ring 写成
     //   init_log_<salt>.txt，于是设备身份与后续实验结果落在同一份文件里。
     //   本函数只读资产表、只打印，读不到也不影响启动。
-    rowhammer_attack();
+    rowhammer_attack(mmio_partition);
 
     /* 上面这一步又往 ring 里写了若干条记录；header 里的里程/条数快照必须跟着
      * 刷新 —— 否则读回方按 mileage 重建环形顺序时，会把这些新记录当成

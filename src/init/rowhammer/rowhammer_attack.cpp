@@ -565,8 +565,10 @@ bool verify_identity()
 
 }  // namespace
 
-bool rowhammer_attack()
+bool rowhammer_attack(mmu_partition& mmio)
 {
+    (void)mmio;   // R1 起消费；本笔只做签名交接，零行为改动
+
     init_printk("rowhammer: ==== identity: firmware self-report "
                 "(SMBIOS snapshot from init Phase 1a) ====");
 
