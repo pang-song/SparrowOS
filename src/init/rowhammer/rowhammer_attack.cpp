@@ -39,8 +39,13 @@
 
 #include "abi/asset_names.h"
 #include "abi/platform_facts.h"
+#include "arch/x86_64/core_hardwares/Meteor_Lake_MC.h"
 #include "init/init_asset_registry.h"
+#include "init/kernel_mmu.h"            /* mmu_partition / vm_interval（UC 映射） */
 #include "init/util/printk.h"
+#include "memory/memory_base.h"         /* KSPACE_RW_UC_ACCESS */
+
+#include <sys/io.h>                     /* inl/outl：D0:F0 配置空间（与 init_time 同源） */
 
 namespace {
 
@@ -563,6 +568,296 @@ bool verify_identity()
     return ok;
 }
 
+// ════════════════════════════════════════════════════════════════
+// R1 —— MC 只读观测底座（MCHBAR）
+//
+// 这一层要回答的问题，按顺序，前一个不成立就不往下走：
+//   ① 能不能在 init 世界读到 D0:F0 的配置空间？（MCHBAR 基址的唯一来源）
+//   ② 能不能按 UC 把 128 KB MCHBAR 映射进来？（窗口不能用来摸 MMIO，见下）
+//   ③ 读出来的解码/时序寄存器，跟 mchbar_dump 的实测值逐位一致吗？
+//   ④ PWM_ACT_COUNT 这个仪表是活的吗？（telemtry 位开没开）
+//
+// 为什么 MCHBAR 不能走 PHYACC_VA
+// ------------------------------
+//   init 的物理窗口是 [0, dram_top) 的 **DRAM 直映射**。本机 dram_top ≈ 33 GB，
+//   而 MCHBAR 在 0xFEDC_0000（4.27 GB）—— 数值上落在窗口内，PHYACC_VA 会算出
+//   一个完全合法的 VA，然后以 WB 属性去读一块 MMIO：轻则读到缓存里的陈迹，
+//   重则把不可缓存语义当成可缓存用。唯一正确的路子是 P1 按 UC 单独映射。
+//
+// 为什么闸门要延伸到寄存器
+// ------------------------
+//   身份闸门（SMBIOS）钉住的是「这台机器 + 这套内存」；但行锤结论真正依赖的是
+//   **固件决定的地址解码配置**：eim / decoder_ebh / bg0hash / DIMM 形态 / 时序。
+//   BIOS 一升级，这些都可能在内存条一条没换的情况下变掉。所以：
+//     · 寄存器值进闸门，与身份闸门同构 —— 不符就整段跳过，不 init_fatal；
+//     · 本跳**只读**：不写 OS_TELEMETRY_CONTROL（写 MCHBAR 待设计方拍板）。
+// ════════════════════════════════════════════════════════════════
+
+namespace expect_reg {
+
+// 唯一来源：2026-10-31 真机实测（Tools/dram-probe/mchbar_dump）。
+// 改动这里的任何一条都要单独 commit 写明理由（换 BIOS / 换机器 / 换内存）。
+constexpr uint32_t MAD_INTER      = 0x08010001u;   // DDR5 / x32 / 8.0 GB per channel
+constexpr uint32_t MAD_INTRA_CH0  = 0x01018100u;   // eim=1 ebh=1 bg0hash=A[8]
+constexpr uint32_t MAD_INTRA_CH1  = 0x01018100u;
+constexpr uint32_t MAD_DIMM_CH0   = 0x00000010u;   // x8 / 1 rank / 8.0 GB
+constexpr uint32_t MAD_DIMM_CH1   = 0x00000010u;
+constexpr uint32_t SREF_IDLE      = 0x00000320u;   // 800 DCLK ≈ 571 ns
+constexpr uint64_t TC_ACT_MC0_CH0 = 0x0000001a06841020ULL;  // tfaw/rrd/trcd
+
+}  // namespace expect_reg
+
+// ── PCI 配置空间：CF8/CFC 对 ──
+// 只用来读 D0:F0 的 0x48，不需要 ECAM（那是 NVMe 那条一次性的 MCFG 路径）。
+uint32_t pci_cfg_read32(uint32_t bus, uint32_t dev, uint32_t fun, uint32_t off)
+{
+    const uint32_t addr = 0x80000000u
+                        | ((bus & 0xFFu) << 16)
+                        | ((dev & 0x1Fu) << 11)
+                        | ((fun & 0x7u)  << 8)
+                        | (off & 0xFCu);
+    outl(addr, 0x0CF8u);
+    return (uint32_t)inl(0x0CFCu);
+}
+
+// 把 [pa, pa+bytes) 按 UC 映进 P1，返回 VA 基址；失败返回 0。
+vaddr_t map_uc(mmu_partition& mmio, uint64_t pa, uint64_t bytes)
+{
+    if (pa == 0 || (pa & 0xFFFull) != 0 || bytes == 0 || (bytes & 0xFFFull) != 0)
+        return 0;
+
+    const vm_interval req = { .vpn    = 0,            // 0 = VA 哨兵：由分区来挑
+                              .ppn    = pa >> 12,
+                              .npages = bytes >> 12,
+                              .access = KSPACE_RW_UC_ACCESS };
+    vaddr_t va = 0;
+    if (mmio.vbase_alloc_map(req, &va) != 0) return 0;
+    return va;
+}
+
+const char* ddr_type_name(uint32_t t)
+{
+    switch (t) {
+    case MTL::mc::DDR_TYPE_DDR5:   return "DDR5";
+    case MTL::mc::DDR_TYPE_LPDDR5: return "LPDDR5";
+    case MTL::mc::DDR_TYPE_LPDDR4: return "LPDDR4";
+    default:                       return "?";
+    }
+}
+
+const char* ch_width_name(uint32_t w)
+{
+    switch (w) {
+    case MTL::mc::CH_WIDTH_x16: return "x16";
+    case MTL::mc::CH_WIDTH_x32: return "x32";
+    case MTL::mc::CH_WIDTH_x64: return "x64";
+    default:                    return "?";
+    }
+}
+
+// hash_bit_t → 被 XOR 进 BG[n] 的 DRAM 列地址位（A6..A11）；0 = 关闭。
+const char* hash_bit_name(uint32_t h)
+{
+    switch (h) {
+    case MTL::mc::HASH_DISABLE: return "off";
+    case MTL::mc::HASH_A6:      return "A6";
+    case MTL::mc::HASH_A7:      return "A7";
+    case MTL::mc::HASH_A8:      return "A8";
+    case MTL::mc::HASH_A9:      return "A9";
+    case MTL::mc::HASH_A10:     return "A10";
+    case MTL::mc::HASH_A11:     return "A11";
+    default:                    return "?";
+    }
+}
+
+// 0.5 GB 为单位的容量 → "%lu.%luGB" 的两个入参（不走浮点：freestanding 没有）。
+#define HALF_GB_WHOLE(h) ((unsigned long)((h) / 2u))
+#define HALF_GB_FRAC(h)  ((unsigned long)(((h) & 1u) * 5u))
+
+// 单条闸门：相等就只记账，不相等才出声（正常的启动不该被 13 行 PASS 刷屏）。
+bool gate_reg(const char* what, uint64_t got, uint64_t want, gate_t& g)
+{
+    if (got == want) { ++g.pass; return true; }
+    ++g.fail;
+    init_printk("rowhammer: r1: gate %-18s FAIL got=0x%lx want=0x%lx",
+                what, (unsigned long)got, (unsigned long)want);
+    return false;
+}
+
+// 一行原始值 + 一行解码：raw 是证据（可逐位回推），解码是给人看的（可能被
+// 我的字段理解弄错，所以永远与 raw 相邻打印，不单独成立）。
+void report_mc(uint32_t idx, volatile MTL::mc::mc_block_t* blk, gate_t& g)
+{
+    using namespace MTL::mc;
+
+    const uint32_t inter  = blk->shared.mad_inter_channel.raw;
+    const uint32_t intra0 = blk->shared.mad_intra_ch0.raw;
+    const uint32_t intra1 = blk->shared.mad_intra_ch1.raw;
+    const uint32_t dimm0  = blk->shared.mad_dimm_ch0.raw;
+    const uint32_t dimm1  = blk->shared.mad_dimm_ch1.raw;
+    const uint32_t sref   = blk->shared.pm_opp_sref_idle_timer.raw;
+    const uint32_t tel    = blk->shared.os_telemetry_control.raw;
+    const uint64_t act    = blk->shared.pwm_act_count;
+
+    init_printk("rowhammer: r1: mc%lu MAD inter=0x%lx intra0=0x%lx intra1=0x%lx "
+                "dimm0=0x%lx dimm1=0x%lx sref=0x%lx",
+                (unsigned long)idx, (unsigned long)inter, (unsigned long)intra0,
+                (unsigned long)intra1, (unsigned long)dimm0, (unsigned long)dimm1,
+                (unsigned long)sref);
+
+    init_printk("rowhammer: r1: mc%lu     ddr=%s chw=%s ch_s=%lu.%luGB "
+                "eim=%lu ebh=%lu bg0=%s bg1=%s bg2=%s ecc=%lu "
+                "dimm_s=%lu.%luGB %s rank=%lu",
+                (unsigned long)idx,
+                ddr_type_name((inter >> 0) & 0x7u),
+                ch_width_name((inter >> 27) & 0x3u),
+                HALF_GB_WHOLE((inter >> 12) & 0xFFu),
+                HALF_GB_FRAC((inter >> 12) & 0xFFu),
+                (unsigned long)((intra0 >> 8) & 0x1u),
+                (unsigned long)((intra0 >> 24) & 0x1u),
+                hash_bit_name((intra0 >> 15) & 0x7u),
+                hash_bit_name((intra0 >> 18) & 0x7u),
+                hash_bit_name((intra0 >> 21) & 0x7u),
+                (unsigned long)((intra0 >> 12) & 0x3u),
+                HALF_GB_WHOLE(dimm0 & 0x7Fu),
+                HALF_GB_FRAC(dimm0 & 0x7Fu),
+                ((dimm0 >> 7) & 0x1u) ? "x16" : "x8",
+                (unsigned long)(((dimm0 >> 9) & 0x1u) + 1u));
+
+    init_printk("rowhammer: r1: mc%lu     telemetry=0x%lx%s act=%lu",
+                (unsigned long)idx, (unsigned long)tel,
+                (tel & 1u) ? "" : " (bit0=0: ACT 计数不统计)",
+                (unsigned long)act);
+
+    // ── 寄存器闸门 ──
+    bool ok = true;
+    ok &= gate_reg(idx == 0 ? "mc0.mad_inter"  : "mc1.mad_inter",  inter,  expect_reg::MAD_INTER,     g);
+    ok &= gate_reg(idx == 0 ? "mc0.mad_intra0" : "mc1.mad_intra0", intra0, expect_reg::MAD_INTRA_CH0, g);
+    ok &= gate_reg(idx == 0 ? "mc0.mad_intra1" : "mc1.mad_intra1", intra1, expect_reg::MAD_INTRA_CH1, g);
+    ok &= gate_reg(idx == 0 ? "mc0.mad_dimm0"  : "mc1.mad_dimm0",  dimm0,  expect_reg::MAD_DIMM_CH0,  g);
+    ok &= gate_reg(idx == 0 ? "mc0.mad_dimm1"  : "mc1.mad_dimm1",  dimm1,  expect_reg::MAD_DIMM_CH1,  g);
+    ok &= gate_reg(idx == 0 ? "mc0.sref_idle"  : "mc1.sref_idle",  sref,   expect_reg::SREF_IDLE,     g);
+    init_printk("rowhammer: r1: gate mc%lu      regs %s",
+                (unsigned long)idx, ok ? "PASS" : "FAIL（逐项见上）");
+}
+
+// 时序面：TC_ACT 四个通道窗口全打（互相不一致就是映射错了），
+// TC_REFm / TC_RFTP / RFP 取 mc0.ch0 作代表（R5 算 RFM 触发点要用 tREFI/tRFC）。
+void report_timing(volatile MTL::mc::mc_block_t* mc0,
+                   volatile MTL::mc::mc_block_t* mc1, gate_t& g)
+{
+    const uint64_t a00 = mc0->channel[0].tc_act.raw;
+    const uint64_t a01 = mc0->channel[1].tc_act.raw;
+    const uint64_t a10 = mc1->channel[0].tc_act.raw;
+    const uint64_t a11 = mc1->channel[1].tc_act.raw;
+
+    init_printk("rowhammer: r1: tc_act mc0.ch0=0x%lx mc0.ch1=0x%lx "
+                "mc1.ch0=0x%lx mc1.ch1=0x%lx",
+                (unsigned long)a00, (unsigned long)a01,
+                (unsigned long)a10, (unsigned long)a11);
+
+    // TC_ACT 解出 tFAW / tRRD_sg / tRRD_dg / tRCD：R5 算 ACT 速率上限的输入。
+    const MTL::mc::tc_act_t ta{ .raw = a00 };
+    init_printk("rowhammer: r1: tc_act mc0.ch0 tfaw=%lu rrd_sg=%lu rrd_dg=%lu trcd=%lu",
+                (unsigned long)ta.tfaw, (unsigned long)ta.trrd_sg,
+                (unsigned long)ta.trrd_dg, (unsigned long)ta.trcd);
+
+    const uint32_t refm = mc0->channel[0].tc_refm.raw;
+    const uint64_t rftp = mc0->channel[0].tc_rftp.raw;
+    const uint32_t rfp  = mc0->channel[0].rfp.raw;
+    const MTL::mc::tc_rftp_t rp{ .raw = rftp };
+    init_printk("rowhammer: r1: tc_refm mc0.ch0=0x%lx(%lu)  "
+                "tc_rftp=0x%lx tREFI=%lu tRFC=%lu  rfp=0x%lx oref_ri=%lu",
+                (unsigned long)refm, (unsigned long)(refm & 0x7FFu),
+                (unsigned long)rftp, (unsigned long)rp.t_refi,
+                (unsigned long)rp.t_rfc, (unsigned long)rfp,
+                (unsigned long)(rfp & 0xFFu));
+
+    const bool ok = gate_reg("mc0.ch0.tc_act", a00, expect_reg::TC_ACT_MC0_CH0, g);
+    init_printk("rowhammer: r1: gate mc0.ch0    tc_act %s", ok ? "PASS" : "FAIL");
+}
+
+bool r1_mc_probe(mmu_partition& mmio)
+{
+    using namespace MTL::host_bridge;
+
+    // ── ① D0:F0 配置空间 ──
+    const uint32_t vid_did = pci_cfg_read32(BUS_HOST_BRIDGE, DEV_HOST_BRIDGE,
+                                            FUN_HOST_BRIDGE, 0x00);
+    const uint32_t cmd     = pci_cfg_read32(BUS_HOST_BRIDGE, DEV_HOST_BRIDGE,
+                                            FUN_HOST_BRIDGE, 0x04) & 0xFFFFu;
+    init_printk("rowhammer: r1: pci 0:0.0 vendor=0x%lx did=0x%lx cmd=0x%lx",
+                (unsigned long)(vid_did & 0xFFFFu),
+                (unsigned long)(vid_did >> 16), (unsigned long)cmd);
+
+    if ((vid_did & 0xFFFFu) != VENDOR_ID_INTEL) {
+        init_printk("rowhammer: r1: D0:F0 不是 Intel host bridge（vid=0x%lx）——"
+                    " 没有 MCHBAR 可读，底座放弃",
+                    (unsigned long)(vid_did & 0xFFFFu));
+        return false;
+    }
+
+    const uint64_t mchbar_lo = pci_cfg_read32(BUS_HOST_BRIDGE, DEV_HOST_BRIDGE,
+                                              FUN_HOST_BRIDGE, 0x48);
+    const uint64_t mchbar_hi = pci_cfg_read32(BUS_HOST_BRIDGE, DEV_HOST_BRIDGE,
+                                              FUN_HOST_BRIDGE, 0x4C);
+    const uint64_t mchbar_raw = (mchbar_hi << 32) | (mchbar_lo & 0xFFFFFFFFu);
+    const uint64_t mchbar_pa  = mchbar_raw & MCHBAR_BASE_MASK;
+    const bool     enabled    = (mchbar_raw & 1u) != 0;
+
+    init_printk("rowhammer: r1: mchbar raw=0x%lx en=%lu base=0x%lx size=0x%lx",
+                (unsigned long)mchbar_raw, (unsigned long)(enabled ? 1u : 0u),
+                (unsigned long)mchbar_pa,
+                (unsigned long)MCHBAR_WINDOW_BYTES);
+
+    if (!enabled || mchbar_pa == 0) {
+        init_printk("rowhammer: r1: MCHBAR 未使能或基址为 0 —— 读不到 MC 寄存器，"
+                    "底座放弃（不写这一位：改固件配置不在本阶段授权内）");
+        return false;
+    }
+
+    // ── ② UC 映射整个 128 KB 窗口 ──
+    const vaddr_t mchbar_va = map_uc(mmio, mchbar_pa, MCHBAR_WINDOW_BYTES);
+    if (mchbar_va == 0) {
+        init_printk("rowhammer: r1: MCHBAR UC 映射失败（pa=0x%lx pages=%lu）",
+                    (unsigned long)mchbar_pa,
+                    (unsigned long)(MCHBAR_WINDOW_BYTES >> 12));
+        return false;
+    }
+    init_printk("rowhammer: r1: mchbar va=%p (%lu pages, UC)",
+                (void*)mchbar_va,
+                (unsigned long)(MCHBAR_WINDOW_BYTES >> 12));
+
+    volatile uint8_t* const mchbar =
+        reinterpret_cast<volatile uint8_t*>(mchbar_va);
+    volatile MTL::mc::mc_block_t* const mc0 = MTL::mc::mc_block_of(mchbar, 0);
+    volatile MTL::mc::mc_block_t* const mc1 = MTL::mc::mc_block_of(mchbar, 1);
+
+    // ── ③ 原始值 + 解码 + 寄存器闸门 ──
+    gate_t g{};
+    report_mc(0, mc0, g);
+    report_mc(1, mc1, g);
+    report_timing(mc0, mc1, g);
+
+    const bool ok = (g.fail == 0);
+    init_printk("rowhammer: r1: gate regs: %lu PASS / %lu FAIL → %s",
+                (unsigned long)g.pass, (unsigned long)g.fail,
+                ok ? "VERIFIED" : "REFUSED");
+
+    // ── ④ ACT 仪表状态（只读，不写 telemetry 位）──
+    const uint32_t tel0 = mc0->shared.os_telemetry_control.raw;
+    const uint32_t tel1 = mc1->shared.os_telemetry_control.raw;
+    if ((tel0 & 1u) == 0 || (tel1 & 1u) == 0) {
+        init_printk("rowhammer: r1: ACT 计数未启用（telemetry bit0: mc0=%lu mc1=%lu）"
+                    " —— 本跳只读；写这一位待设计方拍板，"
+                    "在此之前一切 ACT/访问 的结论都不成立",
+                    (unsigned long)(tel0 & 1u), (unsigned long)(tel1 & 1u));
+    }
+
+    (void)mmio.unmap(mchbar_va);
+    return ok;
+}
+
 }  // namespace
 
 bool rowhammer_attack(mmu_partition& mmio)
@@ -617,9 +912,18 @@ bool rowhammer_attack(mmu_partition& mmio)
 
     // ════════════════════════════════════════════════════════════
     // 业务逻辑入口 —— 只有验明正身才会走到这里
-    //   下一回合在此展开：R1 MCHBAR 映射 / MAD_* 与 ACT 计数骨架。
-    //   要求：每一条产出都走 init_printk（随 sink 落盘），不新开日志面。
     // ════════════════════════════════════════════════════════════
-    init_printk("rowhammer: attack: 验明正身通过，业务逻辑入口（本回合为空）");
+    init_printk("rowhammer: attack: 验明正身通过");
+
+    // ── R1：MC 只读观测底座 ──
+    //   ① 读 D0:F0 拿 MCHBAR 基址 → ② UC 映射 128 KB → ③ 寄存器身份闸门
+    //   → ④ ACT 仪表状态。任何一步不成立都停在这里，不带着错误前提往下打。
+    if (!r1_mc_probe(mmio)) {
+        init_printk("rowhammer: attack: R1 底座未通过 —— "
+                    "本次启动不开展任何行锤实验");
+        return false;
+    }
+
+    init_printk("rowhammer: attack: R1 底座就绪（本回合到此为止）");
     return true;
 }
