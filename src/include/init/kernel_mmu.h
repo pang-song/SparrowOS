@@ -17,15 +17,14 @@
 //     构造函数带 loc_code_t* rc 出参，失败后对象为空壳，调用方不得使用。
 //   · 文档冻结：Docs/init_v2/init_v4_mmu_root_partition_draft.md 已冻结，
 //     本头文件继续迭代；与 draft 冲突处**以头文件为准**，代码落地后统一回写。
-//   · 页表页一律经运行期物理窗口访问（PHYACC_VA(pa)）：v4 下 init 世界由
-//     loader 以非恒等窗口交付（基址 = arg1），PA 不能当指针直接解引用；
-//     g_phy_window_vbase 在 init_main 第一句定格，之后全程不变。
-//   · 本文件的类当前只在 init.elf 侧实现；kernel 侧用
-//     KspacePageTable / AddressSpace，不 include 本文件。
-//   · 生命周期：root/partition 对象是构造期工具，本轮放在 init_main 栈上
-//     （节点仍走 init 堆）。4.5-0 自裁会把 init 堆连同映像页翻回 free；
-//     之后不得再解引用任何对象。
-//     换表所需 PA（get_root()）必须在自裁前取到局部变量。
+//   · 页表页一律经 mmu_platform::pa_to_va 访问：init 世界由 loader 以非恒等
+//     窗口交付（基址 = arg1），panic 世界的窗基址由 bbs 交接；PA 不可当指针
+//     直接解引用。分配器/窗口全部收在平台回调里（见下方 mmu_platform）。
+//   · 实现（src/init/kernel_mmu.cpp）平台中立，被 init.elf 与 panic.elf
+//     各编一份；kernel.elf 侧仍用 KspacePageTable / AddressSpace，不 include。
+//   · 生命周期：init 侧 root/partition 是构造期工具，放在 init_main 栈上
+//     （节点走 init 堆），4.5-0 自裁后不得再解引用任何对象；panic 侧是
+//     静态存储 + placement new（无全局构造），寿命 = 整机。
 // ============================================================================
 
 #include <stdint.h>
@@ -48,8 +47,43 @@ extern vaddr_t g_phy_window_vbase;
 
 // init 世界的 PHYACC_VA：PA → 窗口 VA。
 // 与 kernel 侧 memory/main_phyaddr_access_window.h 的同名宏语义一致，但绑定
-// init 自己的全局 g_phy_window_vbase；本头只被 init.elf 侧 include，互不冲突。
+// init 自己的全局 g_phy_window_vbase；本头现在也被 panic.elf include。
+// ⚠ 本宏**不属于** mmu_root / mmu_partition 的平台契约：两个类内部做物理页
+//   访问一律走 mmu_platform::pa_to_va 回调，所以 panic.elf 复用本头时既不需要
+//   g_phy_window_vbase，也不需要这条宏（它自己的窗基址是 g_pa_window_vbase）。
 #define PHYACC_VA(addr) (g_phy_window_vbase + (uint64_t)(addr))
+
+// ────────────────────────────────────────────────────────────
+// 平台回调 —— mmu_root / mmu_partition 的平台中立边界
+// ────────────────────────────────────────────────────────────
+// 为什么要有它：同一套 mmu_root / mmu_partition 要被两个世界复用：
+//   · init.elf  —— 页表页来自 page_allocator_v2，物理窗口 = g_phy_window_vbase；
+//   · panic.elf —— 页表页来自 panic_pmem（mark=kernel_pgtable），
+//                  物理窗口 = bbs->panic_img_paddr_access_window.vbase()；
+// 把「分配/归还/PA→可写视角」三件事抽成回调后，两个类不再知道任何
+// 分配器符号或窗口全局，源码可以原样编进两个二进制。
+//
+// 契约：
+//   · alloc_page  —— 分配 **1 页 4K** 作页表页，返回物理基址；失败返回 0。
+//                     记账（kernel_pgtable / panic 页状态）由平台实现负责。
+//                     内容未定义，core 拿到后会自行清零整页。
+//   · free_page   —— 归还页表页。平台可以选择"只翻账本"或"永不回收"。
+//                     允许为 nullptr（= 永不回收，panic 世界即如此）。
+//   · pa_to_va    —— 把任意页表页 PA 映射成可读写指针；必须覆盖平台
+//                     alloc_page 返回的全部地址。core 只经它访问页表页。
+//   · 对象生命周期：platform 必须比所有 root / partition 活得久
+//     （实现上都是 static const 的编译期常量）。
+struct mmu_platform {
+    void*     ctx;
+    phyaddr_t (*alloc_page)(void* ctx);
+    void      (*free_page)(void* ctx, phyaddr_t pa);
+    void*     (*pa_to_va)(void* ctx, phyaddr_t pa);
+};
+
+// 当前二进制的默认平台：init.elf / panic.elf 各自在平台适配文件里实现，
+// 每个二进制只链接其中一个（init: src/init/kernel_mmu_platform_init.cpp，
+// panic: src/panic/panic_mmu.cpp）。没有全局构造，静态常量就地初始化。
+const mmu_platform* mmu_platform_current();
 
 // ── 三个 root 模板（调用侧组合；root/partition 都是“构造即实例”）──
 // T1 init_tmp_table:
@@ -107,9 +141,9 @@ enum class slot_state : uint8_t {
  *   · 不持有 mmu_partition*；槽位按区间 claim / release，partition 析构归还。
  *   · 不回收页表页：回收只经 unmap / 账本，不经过 root；析构什么都不 free。
  *   · root 必须比所有 partition 活得久。
- *   · 页表页经运行期物理窗口（PHYACC_VA）访问——v4 的 init 世界是非恒等
- *     窗口（基址 = arg1），PA 不可当指针直接解引用；
- *     映射加载落地后，访问窗口作为构造参数回到这里。
+ *   · 页表页经 mmu_platform::pa_to_va 访问——v4 的 init 世界是非恒等窗口
+ *     （基址 = arg1），PA 不可当指针直接解引用；panic 世界同理（窗基址由
+ *     bbs 交接）。窗口/分配器细节全部收在平台回调里，本类平台中立。
  *
  * 槽位是 per-root 的：不同 root 可以出现相同 PML4 槽号。
  * init.elf 全程 PCID = 0，CR3 直接装 pml4_pa。
@@ -121,16 +155,20 @@ public:
     ~mmu_root();
 
     /**
-     * 唯一构造入口。rc 必须非空；失败时 *rc = SRC_LOC()。
-     *   · pml4_pa == 0：page_allocator_v2::free_ram_explore(1,12) 取 1 页并
-     *     清零，一律记 kernel_pgtable。
+     * 构造入口（默认平台 = mmu_platform_current()）。rc 必须非空；
+     * 失败时 *rc = SRC_LOC()。
+     *   · pml4_pa == 0：经平台 alloc_page 取 1 页 4K 并清零。
      *   · pml4_pa != 0（adopt）：校验 PML4[256..511] 全空（F2），
      *     不清零、不接管页的生命周期。
      * 失败后对象为空壳（pml4_pa_ == 0），调用方检查 rc 后不得使用。
      */
     mmu_root(phyaddr_t pml4_pa, loc_code_t* rc);
 
+    // 显式注入平台（跨世界重建 / 宿主测试用）。plat 必须非空。
+    mmu_root(phyaddr_t pml4_pa, const mmu_platform* plat, loc_code_t* rc);
+
     phyaddr_t get_root() const { return pml4_pa_; }
+    const mmu_platform* platform() const { return platform_; }
 
     // ── 槽位（区间即所有权，没有 owner token）──
     // 把 [s,e] 标为 foreign：仅当当前全 free；adopt 后用于 [0..63] 与高半
@@ -150,6 +188,7 @@ public:
 
 private:
     phyaddr_t  pml4_pa_ = 0;
+    const mmu_platform* platform_ = nullptr;        // 分配/窗口的唯一出口
     slot_state slots_[MMU_PML4_SLOT_COUNT] = {};   // 0 == free
 };
 
@@ -180,7 +219,7 @@ using ledger_t = Ktemplats::RBTree<vm_interval, VM_desc_cmp>;
  *
  * v1 约束：
  *   · 只支持 PGLV4；
- *   · 页表页经运行期物理窗口（PHYACC_VA）访问（v4 非恒等窗口，基址 = arg1）；
+ *   · 页表页经 mmu_platform（root 持有）访问；平台由 mmu_root 构造时定格；
  *   · unmap 只接受“台账区间起点、整段解除”；
  *   · 锚点必须是私有 PML4 槽区间，不跨共享 PDPT。
  */
@@ -244,7 +283,9 @@ public:
     // ── 查询 ──
     // 返回包含 addr 的台账条目；无则 nullptr（含 guard 圈地）。
     // 返回指针在下次修改台账前有效。
-    const vm_interval* lookup(vaddr_t addr) const;    mmu_root* root() const { return root_; }
+    const vm_interval* lookup(vaddr_t addr) const;
+
+    mmu_root* root() const { return root_; }
     uint16_t slot_lo() const { return slot_lo_; }
     uint16_t slot_hi() const { return slot_hi_; }   // 闭区间
     vaddr_t arena_base() const { return arena_base_; }
@@ -285,5 +326,8 @@ private:
 // kernel_tmp_table 的低半槽 [0..63] 不属于任何 partition，但 panic 蹦床必须
 // 在那里有一条 va==pa 的 RX 映射（E4 起跳）。本函数只落叶子、不进台账；
 // 目标叶子必须原本不存在（重复调用 = 失败）。调用方负责把该槽标 foreign。
+// plat 只用于"缺级建页表页"；传 nullptr = mmu_platform_current()。
 loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
-                                       const pgaccess& acc);
+                                       const pgaccess& acc,
+                                       const mmu_platform* plat = nullptr);
+

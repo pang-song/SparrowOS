@@ -203,6 +203,7 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:Mem_module>
     $<TARGET_OBJECTS:Scheduler_module>
     ${SRC_COMMON}
+    src/utils/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
     src/arch/x86_64/boot/mem_init.cpp
@@ -216,6 +217,8 @@ add_executable(init.elf
     src/init/phase_3b.cpp
     src/init/phase_4_panic_prepare.cpp
     src/init/kernel_mmu.cpp
+    src/init/kernel_mmu_platform_init.cpp   # init 平台：page_allocator_v2 + 物理窗口
+    src/utils/vm_interval_pages.cpp         # vm_interval::to_pages_info（三世界共用）
     src/init/page_allocator_v2.cpp
     src/init/occupied_property_table.cpp
     src/init/init_asset_registry.cpp

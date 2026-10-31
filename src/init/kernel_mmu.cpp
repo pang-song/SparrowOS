@@ -5,11 +5,14 @@
 // kmmu_entry_t / vinterval 已整体退场，历史见 git log）。几条设计意图先摆在
 // 最前面（对齐工程纪律"AI 思维可见性"，不只留结论不留理由）：
 //
-// 1. 页表页为什么经窗口（PHYACC_VA）访问？
+// 1. 页表页为什么经平台回调访问？
 //    v4 下 init.elf 由 loader 以 init_tmp_table 交付：CR3 是非恒等窗口
-//    （基址 = arg1，活动区 [32T,128T)），物理地址不能当指针直接解引用。
-//    本文件里一切"拿页表页 PA 读写"都走 PHYACC_VA(pa) = g_phy_window_vbase + pa；
-//    窗口在 E2 之后依然有效（P2 是 P1 的全量深拷贝），故本文件不需要感知换表。
+//    （基址 = arg1，活动区 [32T,128T)），物理地址不能当指针直接解引用；
+//    panic.elf 同样只有"物理访问窗"（bbs 交接的非恒等基址）。
+//    所以本文件里一切"拿页表页 PA 读写"都走 platform->pa_to_va(ctx, pa)；
+//    页表页的分配/归还也走 platform->alloc_page / free_page。
+//    平台由 mmu_platform_current() 在各自二进制里提供（init / panic 各一份），
+//    本文件因此**不含任何**分配器符号或窗口全局，可原样编进两个 ELF。
 //
 // 2. 台账为什么用"区间重叠即同键"比较（VM_desc_cmp）？
 //    分区台账的唯一不变量是"条目两两不重叠"。把重叠定义成相等之后：
@@ -44,7 +47,6 @@
 // ============================================================================
 
 #include "init/kernel_mmu.h"
-#include "init/page_allocator_v2.h"      // 页表页记账（free_ram_explore / pages_set）
 #include "arch/x86_64/abi/pgtable45.h"   // PageTableEntryUnion（x86-64 四级页表项）
 
 // ─────────────────────────────────────────────────────────────
@@ -167,34 +169,43 @@ inline bool access_is_reservation(const pgaccess& a)
            !a.is_executable && !a.is_global;
 }
 
-inline PageTableEntryUnion* pt_at(phyaddr_t pa)
+// plat 缺省 = 当前二进制的默认平台（init / panic 各一份）。
+inline const mmu_platform* plat_or_current(const mmu_platform* plat)
 {
-    return reinterpret_cast<PageTableEntryUnion*>(PHYACC_VA(pa));
+    return (plat != nullptr) ? plat : mmu_platform_current();
+}
+
+inline PageTableEntryUnion* pt_at(const mmu_platform* plat, phyaddr_t pa)
+{
+    return reinterpret_cast<PageTableEntryUnion*>(plat->pa_to_va(plat->ctx, pa));
 }
 
 /**
- * 新建一张中间页表页：page_allocator_v2 取 1 页 4KB → 记账 kernel_pgtable → 清零。
- * 一律 kernel_pgtable，**包括 panic 表**：内存里都是页表，kernel.elf 的 BFS
- * 也不会随意乱动页表页，不需要按世界分流状态（world_kind 已废弃）。
- * mem_map 是唯一账本、可穿越至 kernel.elf，由内核端 BFS 统一回收。
+ * 新建一张中间页表页：平台 alloc_page 取 1 页 4KB（记账由平台负责）→ 清零。
+ *   · init 平台：free_ram_explore + pages_set(kernel_pgtable)；
+ *   · panic 平台：panic_pmem_alloc(1, 12, kernel_pgtable)。
+ * 两边都记 kernel_pgtable 是刻意的：内存里都是页表，kernel.elf 的 BFS 不会
+ * 随意乱动页表页，不需要按世界分流状态（world_kind 已废弃）。
  * 失败返回 0（调用方按 SRC_LOC 上抛）。
  */
-phyaddr_t pgtable_page_new()
+phyaddr_t pgtable_page_new(const mmu_platform* plat)
 {
-    const phyaddr_t p = page_allocator_v2::free_ram_explore(1, 12);
+    if (plat == nullptr || plat->alloc_page == nullptr || plat->pa_to_va == nullptr)
+        return 0;
+    const phyaddr_t p = plat->alloc_page(plat->ctx);
     if (p == 0) return 0;
-    if (page_allocator_v2::pages_set({p, PAGE_BYTES},
-                                     page_state_t::kernel_pgtable) != 0) return 0;
-    uint64_t* e = reinterpret_cast<uint64_t*>(PHYACC_VA(p));
+    uint64_t* e = reinterpret_cast<uint64_t*>(plat->pa_to_va(plat->ctx, p));
+    if (e == nullptr) return 0;
     for (int i = 0; i < 512; i++) e[i] = 0;
     return p;
 }
 
-// 页表页回收：只翻账本状态（数据物理页从来不归本模块管）
-inline void pgtable_page_free(phyaddr_t p)
+// 页表页回收：交给平台（只翻账本状态；数据物理页从来不归本模块管）。
+// free_page == nullptr 表示"永不回收"（panic 世界）。
+inline void pgtable_page_free(const mmu_platform* plat, phyaddr_t p)
 {
-    if (p == 0) return;
-    page_allocator_v2::pages_set({p, PAGE_BYTES}, page_state_t::free);
+    if (p == 0 || plat == nullptr || plat->free_page == nullptr) return;
+    plat->free_page(plat->ctx, p);
 }
 
 // 一张页表页是否 512 项全空（自下而上回收的判据）
@@ -223,17 +234,19 @@ inline void tlb_invlpg(vaddr_t va)
  * 由 map() 整段回滚。中间级恒 RW + US=1：最终权限由叶子的 US 位（逐级 AND）
  * 决定，与 legacy 实现一致。
  */
-loc_code_t leaf_place(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t pa, uint64_t psize,
-                      const pgaccess& acc)
+loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
+                      phyaddr_t pa, uint64_t psize, const pgaccess& acc)
 {
     if (psize != PAGE_BYTES && psize != PM2MB && psize != PM1GB) return SRC_LOC();
+    if (plat == nullptr) return SRC_LOC();
     const cache_table_idx_struct_t ci = cache_strategy_to_idx(acc.cache_strategy);
 
-    PageTableEntryUnion* const pml4 = pt_at(pml4_pa);
+    PageTableEntryUnion* const pml4 = pt_at(plat, pml4_pa);
+    if (pml4 == nullptr) return SRC_LOC();
     const uint32_t i4 = (uint32_t)((va >> 39) & 0x1FF);
     PageTableEntryUnion& pml4e = pml4[i4];
     if (!pml4e.pml4.present) {
-        const phyaddr_t np = pgtable_page_new();
+        const phyaddr_t np = pgtable_page_new(plat);
         if (np == 0) return SRC_LOC();
         pml4e.raw = 0;
         pml4e.pml4.present   = 1;
@@ -241,7 +254,7 @@ loc_code_t leaf_place(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t pa, uint64_t psiz
         pml4e.pml4.KERNELbit = 1;
         pml4e.pml4.pdpte_addr = np >> 12;
     }
-    PageTableEntryUnion* const pdpt = pt_at(pml4e.pml4.pdpte_addr << 12);
+    PageTableEntryUnion* const pdpt = pt_at(plat, pml4e.pml4.pdpte_addr << 12);
     const uint32_t i3 = (uint32_t)((va >> 30) & 0x1FF);
     PageTableEntryUnion& pdpte = pdpt[i3];
 
@@ -264,7 +277,7 @@ loc_code_t leaf_place(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t pa, uint64_t psiz
 
     // ── PDPT → PD ──
     if (!pdpte.pdpte.present) {
-        const phyaddr_t np = pgtable_page_new();
+        const phyaddr_t np = pgtable_page_new(plat);
         if (np == 0) return SRC_LOC();
         pdpte.raw = 0;
         pdpte.pdpte.present   = 1;
@@ -274,7 +287,7 @@ loc_code_t leaf_place(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t pa, uint64_t psiz
     } else if (pdpte.pdpte.large) {
         return SRC_LOC();       // 撞上已有的 1GB 大页
     }
-    PageTableEntryUnion* const pd = pt_at(pdpte.pdpte.PD_addr << 12);
+    PageTableEntryUnion* const pd = pt_at(plat, pdpte.pdpte.PD_addr << 12);
     const uint32_t i2 = (uint32_t)((va >> 21) & 0x1FF);
     PageTableEntryUnion& pde = pd[i2];
 
@@ -297,7 +310,7 @@ loc_code_t leaf_place(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t pa, uint64_t psiz
 
     // ── PD → PT → 4KB 叶子 ──
     if (!pde.pde.present) {
-        const phyaddr_t np = pgtable_page_new();
+        const phyaddr_t np = pgtable_page_new(plat);
         if (np == 0) return SRC_LOC();
         pde.raw = 0;
         pde.pde.present   = 1;
@@ -307,7 +320,7 @@ loc_code_t leaf_place(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t pa, uint64_t psiz
     } else if (pde.pde2MB.large) {
         return SRC_LOC();       // 撞上已有的 2MB 大页
     }
-    PageTableEntryUnion* const pt = pt_at(pde.pde.pt_addr << 12);
+    PageTableEntryUnion* const pt = pt_at(plat, pde.pde.pt_addr << 12);
     const uint32_t i1 = (uint32_t)((va >> 12) & 0x1FF);
     PageTableEntryUnion& pte = pt[i1];
     if (pte.raw != 0) return SRC_LOC();         // 该 4K 槽已被占
@@ -337,13 +350,14 @@ loc_code_t leaf_place(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t pa, uint64_t psiz
  * panic 的"成品页表不回收"纪律只由 seal() 承载（封印后运行期走不到 unmap）；
  * 构建期回滚则必须回收空页表页，账本不留无主页。
  */
-bool range_walk_leaves(phyaddr_t pml4_pa, vaddr_t base, uint64_t bytes,
-                       bool clear)
+bool range_walk_leaves(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t base,
+                       uint64_t bytes, bool clear)
 {
-    if (bytes == 0) return false;
+    if (bytes == 0 || plat == nullptr) return false;
     const uint64_t lo48 = va_to48(base);
     const uint64_t hi48 = lo48 + bytes;
-    PageTableEntryUnion* const pml4 = pt_at(pml4_pa);
+    PageTableEntryUnion* const pml4 = pt_at(plat, pml4_pa);
+    if (pml4 == nullptr) return false;
 
     const uint64_t w1g_lo = lo48 >> 30;
     const uint64_t w1g_hi = (hi48 - 1) >> 30;
@@ -352,7 +366,7 @@ bool range_walk_leaves(phyaddr_t pml4_pa, vaddr_t base, uint64_t bytes,
         const uint32_t i4 = (uint32_t)((w1g >> 9) & 0x1FF);
         PageTableEntryUnion& pml4e = pml4[i4];
         if (!pml4e.pml4.present) continue;
-        PageTableEntryUnion* const pdpt = pt_at(pml4e.pml4.pdpte_addr << 12);
+        PageTableEntryUnion* const pdpt = pt_at(plat, pml4e.pml4.pdpte_addr << 12);
         PageTableEntryUnion& pdpte = pdpt[(uint32_t)(w1g & 0x1FF)];
         // 非 present 的残留位不当叶子也不往下走（否则会拿垃圾地址当下级页表解引用）
         if (pdpte.raw != 0 && pdpte.pdpte.present) {
@@ -363,7 +377,7 @@ bool range_walk_leaves(phyaddr_t pml4_pa, vaddr_t base, uint64_t bytes,
                 tlb_invlpg(va_from48(w1g_base));
                 pdpte.raw = 0;
             } else {
-                PageTableEntryUnion* const pd = pt_at(pdpte.pdpte.PD_addr << 12);
+                PageTableEntryUnion* const pd = pt_at(plat, pdpte.pdpte.PD_addr << 12);
                 const uint64_t seg_lo = (lo48 > w1g_base) ? lo48 : w1g_base;
                 const uint64_t seg_hi = (hi48 < w1g_base + PM1GB) ? hi48
                                                                   : w1g_base + PM1GB;
@@ -379,7 +393,7 @@ bool range_walk_leaves(phyaddr_t pml4_pa, vaddr_t base, uint64_t bytes,
                         pde.raw = 0;
                         continue;
                     }
-                    PageTableEntryUnion* const pt = pt_at(pde.pde.pt_addr << 12);
+                    PageTableEntryUnion* const pt = pt_at(plat, pde.pde.pt_addr << 12);
                     const uint64_t pg_lo = (seg_lo > w2m_base) ? seg_lo : w2m_base;
                     const uint64_t pg_hi = (seg_hi < w2m_base + PM2MB) ? seg_hi
                                                                        : w2m_base + PM2MB;
@@ -396,14 +410,14 @@ bool range_walk_leaves(phyaddr_t pml4_pa, vaddr_t base, uint64_t bytes,
                     if (clear && pt_page_empty(pt)) {
                         const phyaddr_t pt_pa = pde.pde.pt_addr << 12;
                         pde.raw = 0;
-                        pgtable_page_free(pt_pa);
+                        pgtable_page_free(plat, pt_pa);
                     }
                 }
                 // PD 变空 → 释放并清 PDPTE
                 if (clear && pt_page_empty(pd)) {
                     const phyaddr_t pd_pa = pdpte.pdpte.PD_addr << 12;
                     pdpte.raw = 0;
-                    pgtable_page_free(pd_pa);
+                    pgtable_page_free(plat, pd_pa);
                 }
             }
         }
@@ -411,7 +425,7 @@ bool range_walk_leaves(phyaddr_t pml4_pa, vaddr_t base, uint64_t bytes,
         if (clear && pt_page_empty(pdpt)) {
             const phyaddr_t pdpt_pa = pml4e.pml4.pdpte_addr << 12;
             pml4e.raw = 0;
-            pgtable_page_free(pdpt_pa);
+            pgtable_page_free(plat, pdpt_pa);
         }
     }
     return false;
@@ -450,13 +464,23 @@ mmu_root::~mmu_root()
 }
 
 mmu_root::mmu_root(phyaddr_t pml4_pa, loc_code_t* rc)
+    : mmu_root(pml4_pa, mmu_platform_current(), rc)
+{
+}
+
+mmu_root::mmu_root(phyaddr_t pml4_pa, const mmu_platform* plat, loc_code_t* rc)
 {
     if (rc == nullptr) return;          // rc 是硬契约：没有出参就只能当空壳
     *rc = 0;
+    if (plat == nullptr || plat->alloc_page == nullptr || plat->pa_to_va == nullptr) {
+        *rc = SRC_LOC();
+        return;
+    }
+    platform_ = plat;
 
     if (pml4_pa == 0) {
-        // create：取一张 PML4 页 → 记账 → 清零。失败保持 pml4_pa_ == 0 空壳。
-        const phyaddr_t p = pgtable_page_new();
+        // create：取一张 PML4 页（平台负责记账）→ 清零。失败保持空壳。
+        const phyaddr_t p = pgtable_page_new(plat);
         if (p == 0) { *rc = SRC_LOC(); return; }
         pml4_pa_ = p;
         return;
@@ -465,7 +489,8 @@ mmu_root::mmu_root(phyaddr_t pml4_pa, loc_code_t* rc)
     // adopt：不清零、不接管页生命周期，只做 F2 校验 —— PML4[256..511] 必须全空。
     // 高半一旦非空，说明 loader 已经替我们铺过高半，claim 槽位会变成"口头授权"，
     // 之后任何 map 都可能踩到别人的页表；宁可现在就拒绝。
-    PageTableEntryUnion* const pml4 = pt_at(pml4_pa);
+    PageTableEntryUnion* const pml4 = pt_at(plat, pml4_pa);
+    if (pml4 == nullptr) { *rc = SRC_LOC(); return; }
     for (uint32_t i = 256; i < 512; i++) {
         if (pml4[i].raw != 0) { *rc = SRC_LOC(); return; }
     }
@@ -653,7 +678,7 @@ loc_code_t mmu_partition::map(const vm_interval& entry)
 
     // ④ 预扫：账上无主 ⇒ 页表上也无主。失败在此时退出**不做回滚**——还没写过
     //    任何东西，返回错误不会留下半成品（这一步是⑤整段回滚正确性的前提）。
-    if (range_walk_leaves(pml4, vbase, bytes, false)) return SRC_LOC();
+    if (range_walk_leaves(root_->platform(), pml4, vbase, bytes, false)) return SRC_LOC();
 
     // ⑤ 按同余等级落地（1GB 中段 + 2MB 头尾 + 4K 头尾，最多 5 段）
     const seg_to_pages_info_pakage_t pkg = entry.to_pages_info();
@@ -662,11 +687,11 @@ loc_code_t mmu_partition::map(const vm_interval& entry)
         if (seg.page_size_in_byte == 0 || seg.num_of_pages == 0) continue;
         const uint64_t psize = seg.page_size_in_byte;
         for (uint64_t j = 0; j < seg.num_of_pages; j++) {
-            if (leaf_place(pml4, seg.vbase + j * psize, seg.phybase + j * psize,
-                           psize, entry.access) != 0) {
+            if (leaf_place(root_->platform(), pml4, seg.vbase + j * psize,
+                           seg.phybase + j * psize, psize, entry.access) != 0) {
                 // 失败回收本次新建的页表页：预扫已过，区间内 present 的叶子
                 // 全是本次写的，整段清理不会误伤邻居。
-                range_walk_leaves(pml4, vbase, bytes, true);
+                range_walk_leaves(root_->platform(), pml4, vbase, bytes, true);
                 return SRC_LOC();
             }
         }
@@ -674,7 +699,7 @@ loc_code_t mmu_partition::map(const vm_interval& entry)
 
     // ⑥ 页表落地成功 → 才入台账（前面已查重，insert 不应失败）
     if (!ledger_.insert(entry)) {
-        range_walk_leaves(pml4, vbase, bytes, true);
+        range_walk_leaves(root_->platform(), pml4, vbase, bytes, true);
         return SRC_LOC();
     }
     // 新映射不需要失效 TLB：目标根此刻通常还不是活动页表；即便是，这些 VA
@@ -795,7 +820,7 @@ loc_code_t mmu_partition::unmap(vaddr_t base)
     const phyaddr_t pml4 = root_->get_root();
     if (pml4 == 0) return SRC_LOC();
 
-    range_walk_leaves(pml4, victim.vbase(), victim.byte_cnt(), true);
+    range_walk_leaves(root_->platform(), pml4, victim.vbase(), victim.byte_cnt(), true);
     ledger_.erase(victim);
     // 逐叶 invlpg 已在 range_walk_leaves 里做完（含 global 页）；
     // 不重载 CR3 —— 目标根很可能根本不是活动页表，写 CR3 反而会误切换。
@@ -851,9 +876,12 @@ void mmu_partition::seal()
 //   · 目标叶子必须原本不存在（leaf_place 的既有前置条件），重复调用 = 失败，
 //     不做事后修补（panic 铺路只允许一次成型）。
 loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
-                                       const pgaccess& acc)
+                                       const pgaccess& acc,
+                                       const mmu_platform* plat)
 {
     if (pml4_pa == 0) return SRC_LOC();
     if ((pa & (PAGE_BYTES - 1)) != 0) return SRC_LOC();
-    return leaf_place(pml4_pa, (vaddr_t)pa, pa, PAGE_BYTES, acc);
+    const mmu_platform* p = plat_or_current(plat);
+    if (p == nullptr) return SRC_LOC();
+    return leaf_place(p, pml4_pa, (vaddr_t)pa, pa, PAGE_BYTES, acc);
 }
