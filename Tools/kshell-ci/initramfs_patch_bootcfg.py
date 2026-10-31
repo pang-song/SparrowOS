@@ -37,6 +37,8 @@ KEY_IDS = {
     "init.leave_with_log": 6,
     "init.leave_with_log.target_partition_uuid": 7,
     "init.log.gop": 8,
+    "init.leave_with_log.dump_full_ram": 9,
+    "panic.mvp": 10,
 }
 # 与 boot/boot_cfg.h 的 BOOT_CFG_RECORD_* 对齐
 REC_U64 = 0
