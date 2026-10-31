@@ -1288,6 +1288,113 @@ void report_act(const char* tag, const rate_t& r, uint64_t fs)
 }
 
 // ════════════════════════════════════════════════════════════════
+// R2 前哨 —— 步长扫描：一次 ACT 到底覆盖多少个访问单元？
+//
+// 要回答的问题（它决定 R3 的网格怎么铺）：
+//   本平台的地址交织把物理地址打散成若干"激活单元"。同一单元内多次访问只
+//   产生一次 ACT（row hit），跨单元才要重新 ACT。所以 **ACT/访问** 随步长变化
+//   的形状，就是激活单元跨度的直接画像。
+//
+// 为什么先扫这个而不是直接做 bank 指纹：
+//   第三跑已经给出反例 —— 256 B 顺序流的 ACT/访问只有 0.217（远低于 Linux
+//   12 线程的 0.89），说明顺序流里绝大多数访问被 row hit 合并掉了。不先量清
+//   "合并发生在什么尺度上"，R3 的网格间距就是拍脑袋，测出来的 bank 编号也会
+//   把 row hit 误当成 bank 冲突。
+//
+// 量什么：同一 span（沿用 R1 的 128 MB 工作集，不额外分配）、不同步长下
+//   ACT/访问 与 **B/act（一次 ACT 摊到多少字节）**。后者若在某段步长上收敛，
+//   那段就是激活跨度；不收敛就说明模型不成立，如实记录、不硬解释。
+//
+// 成本：7 个步长 × 3 轮，合计约 100 ms 的 DRAM 扫描（静默窗口内，不上屏）。
+// ════════════════════════════════════════════════════════════════
+constexpr uint64_t kSweepStrides[] = { 64, 128, 192, 256, 512, 1024, 4096 };
+constexpr uint32_t kSweepCount =
+    (uint32_t)(sizeof(kSweepStrides) / sizeof(kSweepStrides[0]));
+
+void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
+{
+    if (!s_telemetry_ok) {
+        init_printk("rowhammer: r2: sweep skipped（telemetry 未打开，ACT 无从计量）");
+        return;
+    }
+
+    init_printk("rowhammer: r2: sweep 开始（span=%luMB，与 R1 同一个工作集）",
+                (unsigned long)(span / MB));
+
+    // 两个特征的记录口径（都要如实打，不硬套模型）：
+    //   plateau_*  ：最小步长那个点的 B/act —— 模型成立时它应≈激活单元跨度；
+    //   sat_stride ：act/acc 首次 ≥ 0.90 的步长 —— 再大也不会更"凶"了。
+    uint64_t plateau_bpa    = 0;
+    uint64_t plateau_stride = 0;
+    uint64_t sat_stride     = 0;
+
+    for (uint32_t i = 0; i < kSweepCount; ++i) {
+        const uint64_t stride = kSweepStrides[i];
+        if (stride > span) continue;
+
+        const rate_t r = run_stride(pa, span, stride, s_mc0);
+
+        uint64_t act = 0, ticks = 0;
+        for (uint32_t k = 0; k < kRateRounds; ++k) { act += r.act[k]; ticks += r.ticks[k]; }
+        const uint64_t acc = r.acc_per_round * (uint64_t)kRateRounds;
+        if (acc == 0) continue;
+
+        const uint64_t ns       = init_tsc_to_ns(ticks);
+        const uint64_t per_x100 = act * 100ull / acc;                 // ACT/访问 ×100
+        // B/act：一次 ACT 摊到的字节数 = stride × 访问数 / ACT 数
+        const uint64_t bpa      = (act != 0) ? (stride * acc / act) : 0;
+        const uint64_t macc     = (ns != 0) ? (acc * 1000ull / ns) : 0;  // M 访问/s
+
+        init_printk("rowhammer: r2: sweep stride=%luB acc=%lu act=%lu "
+                    "act/acc=%lu.%02lu B/act=%lu Macc/s=%lu",
+                    (unsigned long)stride, (unsigned long)acc, (unsigned long)act,
+                    (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
+                    (unsigned long)bpa, (unsigned long)macc);
+
+        // plateau：第一个（= 最小）累积到足够 ACT 的步长
+        if (act >= 1000 && plateau_stride == 0) {
+            plateau_bpa    = bpa;
+            plateau_stride = stride;
+        }
+        // 饱和：ACT/访问 已经接近 1，说明每次访问都要开一次行
+        if (act >= 1000 && sat_stride == 0 && per_x100 >= 90ull) sat_stride = stride;
+
+        // 逐轮细节只在小步长打：这三个数能看出 row hit 是不是按轮稳定发生的。
+        if (stride <= 256) {
+            init_printk("rowhammer: r2: sweep stride=%luB rounds act=%lu,%lu,%lu "
+                        "ticks=%lu,%lu,%lu l3=%luKB",
+                        (unsigned long)stride,
+                        (unsigned long)r.act[0], (unsigned long)r.act[1],
+                        (unsigned long)r.act[2],
+                        (unsigned long)r.ticks[0], (unsigned long)r.ticks[1],
+                        (unsigned long)r.ticks[2],
+                        (unsigned long)(l3 / 1024ull));
+        }
+        (void)fs;
+    }
+
+    // 汇总：只报**测到的特征**，不套模型。
+    //   若 plateau 与饱和后的 B/act 接近 ⇒ 简单模型（一次 ACT = 一个固定跨度）
+    //     成立，plateau 就是激活跨度，R3 网格间距取下界 = plateau；
+    //   若小步长的 B/act 明显小于大步长 ⇒ 顺序流里存在**跨单元 row hit**
+    //     （第三跑 256B 的 0.217 就是这个现象的产物），此时任何"激活跨度"
+    //     的单值结论都不成立，R3 必须靠定向 A→B→A 而不是顺序扫来定位。
+    if (plateau_stride != 0) {
+        init_printk("rowhammer: r2: sweep plateau B/act=%luB @ stride=%luB "
+                    "饱和步长=%s（act/acc≥0.90）",
+                    (unsigned long)plateau_bpa, (unsigned long)plateau_stride,
+                    (sat_stride != 0) ? "见上" : "未出现");
+        if (sat_stride != 0)
+            init_printk("rowhammer: r2: sweep 饱和 stride=%luB —— 超过它再加大步长 "
+                        "不会提高 ACT/访问，只会减少访问次数",
+                        (unsigned long)sat_stride);
+    } else {
+        init_printk("rowhammer: r2: sweep 没有任何步长累积到足够 ACT —— "
+                    "曲线不可用，R3 不得据此铺网格");
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
 // OPP 自测 —— 把"当前内存跑在什么频率"从假设变成测量（全程只读）
 //
 // 为什么必须测：2026-10-31 的两次 dump（Linux 侧 / init 侧）差 1.750 倍，
@@ -1455,6 +1562,11 @@ bool r1_rate_probe()
 
         // OPP 换算放在最后：它要借 d64 稳态轮的计数器增量（那一轮 MC 全程在忙）。
         if (s_mc0 != nullptr) report_opp(s_mc0, r64, fs);
+
+        // ── R2 前哨：步长扫描（借 R1 的工作集，不额外分配）──
+        //   放在最后是因为它要重扫同一段内存；放前面会让后面的 d64/d256
+        //   起步时 L3 里已经躺着一部分 touched 集，污染"冷启动"口径。
+        r2_stride_sweep(w.pa, w.bytes, l3, fs);
     }
 
     // 内存纪律：init 拿的必须还。翻回 free 之后 kernel 侧的 free_segs 才拿得回
