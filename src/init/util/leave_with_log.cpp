@@ -11,7 +11,7 @@
 #include "init/util/init_boot_cfg.h"
 #include "init/util/ring_log.h"
 #include "init/util/printk.h"
-#include "init/util/fullmemdump.h"
+#include "util/fullmemdump.h"
 #include "init/util/init_time.h"          /* init 世界的 fmd_time_fn 实现 */
 #include "init/core_hardwares/nvme_init_env.h"
 #include "init/pages_alloc.h"          /* basic_allocator::get_pure_memory_view */

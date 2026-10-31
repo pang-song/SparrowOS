@@ -10,7 +10,7 @@
  *     p_vaddr = p_paddr = 物理基址，p_offset 连续；下游
  *     `Tools/tcg-trace/vmcore-mkcore.py` / `gdb kernel.elf <core>` 直接吃。
  *   · 字段级布局、段白名单、note 语义见
- *     `src/init/util/leave_with_log_sink.cpp` 中 `fullmemdump` 的实现注释。
+ *     `src/utils/fullmemdump.cpp` 中 `fullmemdump` 的实现注释。
  *
  * 唯一入口：
  *   `int fullmemdump(fullmemdump_info_t*)`

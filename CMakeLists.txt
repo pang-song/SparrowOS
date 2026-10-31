@@ -242,6 +242,7 @@ add_executable(init.elf
     src/init/util/init_boot_cfg.cpp
     src/init/util/leave_with_log.cpp
     src/init/util/leave_with_log_sink.cpp
+    src/utils/fullmemdump.cpp                 # 全量物理 RAM → vmcore（init/panic 共用一份）
     src/init/util/smbios_scan.cpp
     src/init/rowhammer/rh_config.cpp
     src/init/rowhammer/rowhammer_attack.cpp
