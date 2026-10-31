@@ -3,19 +3,27 @@
 #include "memory/memory_base.h"
 
 // ════════════════════════════════════════════════════════════════
-// init_heap_v3 — init.elf 专用单堆伴侣分配器
+// init_heap_v3 — init.elf / panic.elf 共用的单堆伴侣分配器
+//               （类名带 init 是历史；算法本身与「哪个世界」无关）
 //
 // 复刻 kernel 侧 kpoolmemmgr HCB_v2.1 现行位图扫描算法（摘去 KURD）：
 //   - 8B/bit flat bitmap   (vs 3×2^N buddy tree)
 //   - 8B data_meta         (vs 16B buddy_meta)
 //   - next-fit scan + scan_cache
 //   - 0xFF canary 越界检测
-//   - 无锁（单线程 boot），无多堆支持（init.elf 仅一个堆）
+//   - 无锁（单线程），无多堆支持（每个二进制一个堆实例）
+//
+// 两个世界各自一份实例与接线（算法 TU = src/init/init_heap_v3.cpp 共用）：
+//   · init.elf  — g_init_heap，数据面 = 链接期 .heap（init.ld），
+//                 接线 TU = src/init/init_heap_new.cpp；
+//   · panic.elf — g_panic_heap，数据面 = panic_pmem 要的 16MiB 连续页，
+//                 位图紧跟其后；两者都经物理访问窗（vbase + PA）访问，
+//                 不为堆另建 MMU 映射。接线 TU = src/panic/panic_heap.cpp。
 //
 // 用法:
-//   1. BSS 段定义 s_heap_data[HEAP_SIZE] + s_heap_bitmap[BITMAP_BYTES]
-//   2. Phase 1 入口: g_init_heap.linktime_init(data_va, size, bitmap_va)
-//   3. 之后 g_init_heap.alloc/free/realloc 立即可用
+//   1. 备好数据区 + 位图区（BSS 链接期 arena 或页框分配，见上）；
+//   2. <实例>.linktime_init(data_va, size, bitmap_va)
+//   3. 之后 <实例>.alloc/free/realloc 立即可用
 // ════════════════════════════════════════════════════════════════
 
 class init_heap {
@@ -79,6 +87,15 @@ public:
     bool  is_addr_belong(void* addr) const;
 
     // ── 统计 ──
+    // 容量/余量（只读）：panic 世界在两个量级不同的分配之间（MMU 台账几 KB、
+    // 屏幕矩阵几 MB）用余量做"装得下才 new"的预算闸门，避免 OOM 落到
+    // operator new 里变成二次故障。
+    uint32_t total_size() const { return total_size_; }
+    uint64_t free_bytes() const {
+        return (uint64_t)cache_.free_bit_count * BYTES_PER_BIT;
+    }
+    uint64_t used_bytes() const { return cache_.used_bytes_acc; }
+
     uint64_t stat_alloc          = 0;
     uint64_t stat_free           = 0;
     uint64_t stat_alloc_fail     = 0;

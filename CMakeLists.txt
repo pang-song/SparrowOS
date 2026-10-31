@@ -334,9 +334,10 @@ target_compile_options(init.elf PRIVATE
 add_executable(panic.elf
     src/panic/main.cpp
     src/panic/panic_printk.cpp
-    src/panic/panic_arena.cpp
+    src/panic/panic_heap.cpp                 # 16MiB 堆 + panic 侧 operator new/delete
     src/panic/panic_pmem.cpp
     src/panic/panic_mmu.cpp                  # panic 平台：panic_pmem + bbs 物理窗
+    src/init/init_heap_v3.cpp                # 堆算法（与 init.elf 同一份）
     src/init/kernel_mmu.cpp                  # 与 init.elf 同一份 mmu_root/mmu_partition
     src/utils/vm_interval_pages.cpp          # vm_interval::to_pages_info（三世界共用）
     src/panic/backend_serial.cpp

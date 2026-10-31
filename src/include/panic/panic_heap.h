@@ -1,0 +1,32 @@
+#pragma once
+#include <stdint.h>
+
+// ════════════════════════════════════════════════════════════════════
+// panic_heap — panic.elf 的堆（算法直接复用 init.elf 的 init_heap）
+//
+// 时机：页框级 MM（panic_pmem）就绪后**第一时间**建，早于 MMU 重建：
+//   mmu_partition 的台账节点（RBTree）走全局 operator new，所以重建之前
+//   必须已经有堆；而堆自身只要页框，不需要页表。
+//
+// 数据面：16 MiB 连续页（panic_pmem，mark = panic_property）+ 紧跟其后的
+//   256 KiB 位图（init_heap 约定 1 bit = 8 字节 ⇒ 数据面/64）。
+//   两者都在 init 交接的物理访问窗里（[0, dram_top) 已整段映射），
+//   地址一律 `vbase + PA` —— **不为堆另建任何 MMU 映射**。
+//
+// 语义：
+//   · panic_heap_init 成功后，全局 operator new/new[] 走这个堆，
+//     delete/delete[] 真正归还（init_heap::free，可再复用）；
+//   · 失败 = 没有堆，MMU 重建与屏幕整块降级（串口照旧），绝不 halt；
+//   · OOM 在 panic 世界不可恢复：operator new 打一行日志后停住，
+//     绝不返回 nullptr 让调用方踩空。想优雅降级的调用方先用 free_bytes()
+//     做预算闸门（屏幕矩阵即如此）。
+// ════════════════════════════════════════════════════════════════════
+
+// 建堆。vbase = 物理访问窗基址，pa_limit = 窗的物理上界（bbs->dram_top）。
+// 成功返回 true（幂等：已建好直接返回 true）；失败返回 false，此后 new 不可用。
+bool panic_heap_init(uint64_t vbase, uint64_t pa_limit);
+
+bool     panic_heap_ready();
+uint64_t panic_heap_capacity();    ///< 数据面字节数（16 MiB）
+uint64_t panic_heap_free_bytes();  ///< 剩余可分配字节（按 8B 粒度折算）
+uint64_t panic_heap_used_bytes();  ///< 当前存活分配的 payload 累计

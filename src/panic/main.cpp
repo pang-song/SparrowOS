@@ -1,6 +1,6 @@
 #include "abi/panic_v2.h"
 #include "panic/panic_backends.h"                     // 内置后端（串口）
-#include "panic/panic_arena.h"                         // 动态分配出口（页框喂堆）
+#include "panic/panic_heap.h"                          // 16MiB 堆（复用 init_heap 算法）
 #include "panic/panic_pmem.h"                          // 页框级 MM（账本 + 分配）
 #include "panic/panic_mmu.h"                           // 重建 init 的 P4（复用 kernel_mmu）
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
@@ -60,10 +60,6 @@ static_assert(sizeof(GDTR) == 10 && sizeof(IDTR) == 10, "GDTR/IDTR 必须是 10 
 vaddr_t g_pa_window_vbase = 0;
 
 namespace {
-
-// MMU 台账的 arena 申报量：台账节点（vm_interval + 3 指针）每条约 64B，
-// 两个分区加起来不过几十条；64KiB 是"远远够 + 不占现场证据"的折中。
-constexpr uint64_t kPanicMmuArenaBytes = 64 * 1024;
 
 // ── 选择子：与 GDT 槽位一一对应（0x08 = [1] CS，0x10 = [2] DS/SS）──
 constexpr uint16_t PANIC_SEL_CS = 0x08;
@@ -196,26 +192,40 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
                           (unsigned long)bbs->segs_descriptor_off);
     }
 
+    // ── 堆：页框级 MM 就绪后**第一时间**建（16 MiB 数据面 + 256 KiB 位图）──
+    //   时机不能晚：mmu_partition 的台账节点（RBTree）走全局 operator new，
+    //   MMU 重建之前就必须有堆；而堆自身只要页框，不需要页表。
+    //   数据面/位图都经物理访问窗（vbase + PA），不为堆另建 MMU 映射。
+    const bool heap_ok = ledger_ok &&
+                         panic_heap_init(g_pa_window_vbase, bbs->dram_top);
+    if (heap_ok) {
+        panic_log::printk("panic_heap: size=%lu free=%lu used=%lu\n",
+                          (unsigned long)panic_heap_capacity(),
+                          (unsigned long)panic_heap_free_bytes(),
+                          (unsigned long)panic_heap_used_bytes());
+    } else if (ledger_ok) {
+        panic_log::printk("panic_heap: off — MMU rebuild / screen degraded "
+                          "(serial only)\n");
+    }
+
     // ── MMU：init 怎么建 P4，panic 就怎么重建（同一份 kernel_mmu 源码）──
     //   重建 + 对账只读（adopt 台账、mmu_walk 逐段核 PA）；
     //   运行期新映射走同根上的第二个分区（probe 证明"页框→页表→map→访问"全通）。
-    //   arena 必须先就绪：mmu_partition 的台账节点走全局 operator new（panic_arena）。
-    if (ledger_ok) {
-        // MMU 台账只要几 KB；屏幕矩阵稍后会按真实分辨率再要一块（arena 是分区式
-        // bump：新块不影响已分配对象，见 panic_arena.cpp）。
-        panic_arena_attach(g_pa_window_vbase, bbs->dram_top, kPanicMmuArenaBytes);
+    if (ledger_ok && heap_ok) {
         if (panic_mmu_rebuild(bbs, g_pa_window_vbase)) {
             (void)panic_mmu_probe_map();
         }
+    } else if (ledger_ok) {
+        panic_log::printk("panic_mmu: skipped (panic heap unavailable)\n");
     } else {
         panic_log::printk("panic_mmu: skipped (page-frame ledger unavailable)\n");
     }
 
     const bool screen_ok = panic_screen_backend_attach(bbs, g_pa_window_vbase);
     if (screen_ok) {
-        panic_log::printk("mem: arena reserved=%lu used=%lu\n",
-                          (unsigned long)panic_arena_size(),
-                          (unsigned long)panic_arena_used());
+        panic_log::printk("mem: heap reserved=%lu used=%lu\n",
+                          (unsigned long)panic_heap_capacity(),
+                          (unsigned long)panic_heap_used_bytes());
     }
 
     panic_log::printk("\n");

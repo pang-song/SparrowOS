@@ -1,6 +1,6 @@
 #include "panic/panic_backends.h"
 #include "panic/panic_printk.h"
-#include "panic/panic_arena.h"
+#include "panic/panic_heap.h"
 #include "abi/panic_v2.h"
 
 #include "arch/x86_64/core_hardwares/primitive_gop.h"   // RawFB_t 完整类型
@@ -140,16 +140,18 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
     const uint32_t rows = scr.verticalResolution / UNIFONT_CELL_H;
     if (cols == 0 || rows == 0) return false;
 
-    // cell_matrix 由 panic.elf 自己向 panic_pmem 要页（不再吃 init 预分配块）。
-    // 大小完全由 GOP 分辨率推出：cols × rows × 每格预留字节。不做容量探测、
-    // 不减行重试 —— 要不到连续页就整屏放弃（串口继续），不在崩溃现场二次规划。
+    // cell_matrix 从 panic 世界的全局堆出（panic_heap，16 MiB 数据面）。
+    // 大小完全由 GOP 分辨率推出：cols × rows × 每格预留字节。
+    // 先做预算闸门：装不下就整屏放弃（串口继续）——不在崩溃现场二次规划，
+    // 也绝不让 new 走到 OOM halt。余量覆盖 init_heap 单次分配的
+    // data_meta(8B) + canary 对齐补齐（≤ 8B）。
     if ((bbs->mem_view_flags & PANIC_MEM_VIEW_LOW_WINDOW) == 0 ||
         bbs->dram_top == 0) {
         return false;   // 物理访问窗没就绪 = 分配出来的页不可写
     }
     const uint64_t matrix_bytes = (uint64_t)cols * rows *
                                   SHELL_SCREEN_CELL_BYTES_RESERVED;
-    if (!panic_arena_attach(vbase, bbs->dram_top, matrix_bytes)) return false;
+    if (panic_heap_free_bytes() < matrix_bytes + 64) return false;
 
     RawFB_t::Info info = {};
     info.width        = scr.horizentalResolution;
@@ -173,8 +175,8 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
     cfg.front_end     = g_fb;
     cfg.plane0_fonts  = fnt;
 
-    // cell_matrix 从 panic arena 出（已 bind 并预留够 rows 行）；预留成功，
-    // 这里不应失败 —— 失败就整块放弃。
+    // cell_matrix 从 panic 堆出（预算已在上面闸过，这里不应失败 —— 
+    // 失败就整块放弃：new 内部会打日志并停住，不会返回 nullptr）。
     g_screen = new shell_screen_t(cfg, g_fg, g_bg);
     if (g_screen == nullptr || g_screen->get_cell_width() == 0 ||
         g_screen->get_cell_height() == 0) {

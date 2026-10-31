@@ -260,7 +260,7 @@ panic.elf 在实体机上没有串口可看，**转储进度只能看屏幕** �
 
 - `shell_screen.cpp` / `primitive_gop.cpp` **一行未改**编进 panic.elf
   （host 测试早已证明这条路可行）；适配只有三处垫片：
-  `operator new` → `panic_arena`（bbs 预分配块）、`RawFB_t::Info` 装配、
+  `operator new` → `panic_heap`（16 MiB 堆，见 §14）、`RawFB_t::Info` 装配、
   `panic_log` sink。
 - 版式：`head_line_idx = 2` —— 行 0 标题、行 1 常驻状态（转储进度），
   正文自第 2 行起滚。头部区永不滚，故不需要动 shell_screen 的滚动语义。
@@ -270,8 +270,9 @@ panic.elf 在实体机上没有串口可看，**转储进度只能看屏幕** �
 ### 11.4 容量与降级
 
 `cell_matrix` = `cols × rows × 12 B`（1080p ≈ 193 KB，4K ≈ 778 KB）。
-arena 不够时按容量**裁行数**（少画几行），"头部 + 一行"都放不下才整体放弃。
-任何失败都只少一块屏幕，不阻挡 panic.elf 跳转与串口遗言。
+cell_matrix 从 **panic 堆**（16 MiB 数据面，见 §14）出：构造前先按
+`panic_heap_free_bytes()` 做预算闸门，装不下就整屏放弃（串口照旧）；
+不再由 init 预分配块、也不在分配器里做容量探测。
 
 ### 11.5 验收入口
 
@@ -448,3 +449,83 @@ panic_mmu: probe map ok va=0x408000325000 pa=0x325000 np=1 rw=1 (page-table page
 ```
 
 验收判据：`crc` 两边相等（MATCH）+ `mismatch=0` + `probe map ok`。
+（crc 不是固定常量：台账里含 panic.elf 映像各段的 npages，映像代码一长就会变；
+所以验收口径是「同一次构建里 init 写的 = panic 重算的」，不是对某个历史数值。）
+
+---
+
+## 14. panic 世界的堆（2026-10-31 落地；TCG panic.mvp=1 已过）
+
+### 14.1 为什么换掉 panic_arena
+
+`panic_arena` 是「按调用方申报字节数要一块连续页 + bump」的临时方案：
+没有 free、容量靠调用方精确申报、每次要更大的块就换新块。panic 世界现在
+有 MMU 台账（几十个树节点）和屏幕矩阵（数十万字节）两个量级，后面还会有
+NVMe BAR / dump 缓冲——继续堆 bump 块只会变成一堆"申报量算错就失败"的
+定时炸弹。
+
+### 14.2 直接复用 init.elf 的堆算法
+
+- 算法本体 `init_heap`（`src/init/init_heap_v3.cpp`）**原样编进 panic.elf**：
+  8B/bit 扁平位图、next-fit + scan_cache、8B data_meta、0xFF canary、
+  `alloc/free/realloc` 语义与 init 完全同源，不复制第二套；
+- 单例与 `operator new/delete` 按二进制分开接线（`operator new` 是每个
+  二进制唯一的符号）：
+  - init.elf → `src/init/init_heap_new.cpp`：`g_init_heap` + 链接期 `.heap`；
+  - panic.elf → `src/panic/panic_heap.cpp`：`g_panic_heap` + 页框喂的 16 MiB。
+
+### 14.3 数据面与位图：都走物理访问窗，不新增映射
+
+```
+panic_heap_init(vbase, dram_top):
+    panic_pmem_alloc(4160 pages, 4K align, panic_property)
+        ├── [pa, pa + 16 MiB)          数据面   → VA = vbase + pa
+        └── [pa + 16 MiB, +256 KiB)    位图     （16MiB / 64，1 bit = 8B）
+    g_panic_heap.linktime_init(data_va, 16MiB, bitmap_va)
+```
+
+- 一次分配拿到 16 MiB 数据面 + 256 KiB 位图（一条 journal 记录，取证时
+  边界一眼可见）；两者都用 `vbase + pa` 直接读写——init 已把
+  `[0, dram_top)` 整段铺进 panic_table，**堆不建任何新映射**；
+- 页状态记 `panic_property`：panic_pmem 后续分配不会回抢堆页；
+- 失败（没有 16 MiB 连续页 / 越过窗口）= 没有堆：MMU 重建与屏幕整块降级，
+  串口照旧，绝不 halt。
+
+### 14.4 时机：MM 就绪后的第一条动作
+
+`mmu_partition` 的台账节点（`Ktemplates::RBTree`）走全局 `operator new`，
+所以**建堆必须早于 MMU 重建**；而堆自身只需要页框（panic_pmem），不需要
+页表。因此顺序固定为：
+
+```
+panic_pmem_init_from_bbs   →   panic_heap_init(16 MiB)   →   panic_mmu_rebuild
+```
+
+heap 起不来的话 MMU 重建直接跳过（否则台账节点无处安放）。
+
+### 14.5 new/delete 语义
+
+- `operator new/new[]` → `g_panic_heap.alloc`（16B 对齐）；
+- `operator delete/delete[]` → `g_panic_heap.free`：**真正归还位图**可再复用
+  （不再像 arena 那样 delete 是空操作）；
+- OOM 在崩溃现场不可恢复：打一行 `panic_heap: OOM need=... size=... free=...`
+  后停住，绝不返回 nullptr 让调用方踩空；
+- 想优雅降级的调用方先用 `panic_heap_free_bytes()` 做预算闸门——屏幕矩阵
+  是唯一这样的调用点（`cell_matrix` 装不下就只留串口）。
+
+### 14.6 TCG 验收（panic.mvp=1，`/tmp/opencode/tcg/panic_heap.serial`）
+
+```
+mem: probe ok pa=0x303000
+panic_heap: ready data=16MiB bitmap=256KiB pa=0x3400000 va=0x3ffd83400000 pages=4160
+panic_heap: size=16777216 free=16777216 used=0
+panic_mmu: rebuild ... entries=24 crc=0xf0737c921ff2a507 init=0xf0737c921ff2a507 MATCH sealed=1
+panic_mmu: verify samples=51 mismatch=0
+panic_mmu: probe map ok va=0x408004440000 pa=0x4440000 np=1 rw=1
+mem: heap reserved=16777216 used=97656
+screen: gop on  1280x800 pitch=1280 fmt=1
+```
+
+`used=97656` = 屏幕矩阵 8000 格 × 12B（96000）+ MMU 台账节点（约 1.6KB），
+说明两块不同量级的分配确实落在同一个堆上；`free≈16.6 MiB` 留给后续
+NVMe/转储缓冲。
