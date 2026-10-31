@@ -340,6 +340,11 @@ add_executable(panic.elf
     src/panic/panic_pmem.cpp
     src/panic/panic_mmu.cpp                  # panic 平台：panic_pmem + bbs 物理窗
     src/panic/panic_time.cpp                 # 只读时间源：RTC / TSC(三端) / HPET
+    src/panic/panic_nvme.cpp                 # NVMe：panic 平台 + 找盘 + 一台控制器
+    src/init/core_hardwares/nvme_controller.cpp  # 驱动本体（与 init.elf 同一份）
+    src/init/core_hardwares/nvme_io.cpp          # 分片/边界（同上）
+    src/init/core_hardwares/nvme_prp.cpp         # PRP1/PRP2（同上）
+    src/init/core_hardwares/nvme_pci_scan.cpp    # ACPI/PCIe 找盘（同上）
     src/utils/cmos_rtc.cpp                   # CMOS 只读（init/panic 共用一份）
     src/init/init_heap_v3.cpp                # 堆算法（与 init.elf 同一份）
     src/init/kernel_mmu.cpp                  # 与 init.elf 同一份 mmu_root/mmu_partition

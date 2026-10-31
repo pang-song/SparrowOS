@@ -4,6 +4,7 @@
 #include "panic/panic_pmem.h"                          // 页框级 MM（账本 + 分配）
 #include "panic/panic_mmu.h"                           // 重建 init 的 P4（复用 kernel_mmu）
 #include "panic/panic_time.h"                          // 只读时间源（RTC / TSC / HPET）
+#include "panic/panic_nvme.h"                          // NVMe（dump 信道；与 init 同一份驱动）
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
@@ -234,6 +235,20 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
                           (unsigned long)wc.posix_s,
                           (unsigned long)wc.nanoseconds,
                           (unsigned)wc.src, (unsigned)time_ok);
+    }
+
+    // ── NVMe：dump 的落盘信道（与 init.elf 同一份驱动，只换平台）──
+    //   时机：MMU（运行期 UC 映射）+ 时间源（超时判定）之后。
+    //   失败只降级 —— 没有盘就没有落盘 dump，串口/屏幕仍完整。
+    const bool nvme_ok = panic_nvme::probe(bbs);
+    if (nvme_ok) {
+        const panic_nvme::report* nr = panic_nvme::get();
+        panic_log::printk("panic_nvme: ready bar0=0x%lx devices=%u dmar_off=%u\n",
+                          (unsigned long)nr->bar0_pa,
+                          (unsigned)nr->device_count,
+                          (unsigned)nr->dmar_off);
+    } else {
+        panic_log::printk("panic_nvme: off (no dump channel)\n");
     }
 
     const bool screen_ok = panic_screen_backend_attach(bbs, g_pa_window_vbase);

@@ -392,6 +392,7 @@ mem: probe ok pa=0x303000
 | `panic_partition_flags` | `PANIC_PARTITION_SEALED` |
 | `mem_view_flags` 新位 `PANIC_MEM_VIEW_MMU` | 上述配方是否可用 |
 | `hpet_mmio_pa`（v7） | HPET MMIO 物理基址（init 同一次 XSDT 解析；0 = 无表） |
+| `xsdt_pa`（v8） | ACPI XSDT 物理基址（`g_init_xsdt_pbase`；0 = 无 ACPI 2.0）。panic 的 NVMe 找盘自己走 MCFG/DMAR，表根由 init 交接 |
 
 台账放 bbs 页尾：`sizeof(panic_bbs_t)` → 纯物理视图 → interval 描述符 →
 `vm_interval[]`。放不下 = fail-closed（只读取证，不交半份台账）。
@@ -555,3 +556,39 @@ Phase 4 原样交接；panic 不猜 0xFED00000）。HPET 的 UC 映射走 13.4 �
 
 TCG 验收：`panic_time: clock=hpet`、`tsc/measured -> 2960884691Hz`、
 `rtc 2026-10-31 ...`、`now` 与 `anchor` 同步前进。
+
+---
+
+## 16. panic 世界的 NVMe（2026-11-01 落地；见 `panic_nvme_draft.md`）
+
+驱动本体与找盘代码**一行都不抄第二份**：
+
+```
+nvme_controller.cpp / nvme_io.cpp / nvme_prp.cpp     ← 同步驱动（无中断/无锁）
+nvme_pci_scan.cpp                                     ← DMAR 关闭 + MCFG→ECAM→BAR0
+panic_nvme.cpp                                        ← 只做平台绑定 + 找盘 + 一台控制器
+```
+
+平台绑定表：
+
+| 回调 | panic 实现 |
+|---|---|
+| `dma_alloc` | `panic_pmem_alloc`（mark = panic_property）+ 物理窗清零 |
+| `dma_free` | 空（终态不回收，只打 debug） |
+| `map_mmio` / `map_region` | `panic_mmu_map_mmio`（运行期分区 UC） |
+| `now_us` / `delay_us` | `panic_time_now_us` / `panic_time_spin_us` |
+| `ram_va`（ACPI 表） | `vbase + pa`，先用纯物理视图验"真的是 RAM" |
+| `log` | `panic_log::printk` |
+
+bbs v8 只加一个字段 `xsdt_pa`（`g_init_xsdt_pbase`）：panic 自己走 MCFG/DMAR，
+不猜表根；PCIe 枚举与 init 共用同一份实现，所以"哪颗盘、BAR 多大"两边一致。
+
+时序：`panic_mmu_rebuild` + `panic_time_init` 之后调 `panic_nvme::probe()`；
+失败只降级（无 dump 信道，串口/屏幕照旧）。
+
+验收（TCG/KVM 各一轮 panic.mvp=1）：`nvme0 ready ... ns=1 bs=512`、
+`panic_nvme: ready bar0=0xc00000c000 devices=3 dmar_off=1`（KVM 上 BAR0 落在
+`0x38000000c000`，验证 64-bit BAR 合成）；无 `PANIC-IN-PANIC`/`#PF`。
+
+选盘策略（哪台控制器 / 哪个 namespace）与 dump 落点尚未拍板，
+见 `panic_nvme_draft.md` §8。
