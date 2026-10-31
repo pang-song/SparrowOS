@@ -11,8 +11,7 @@
  *   kernel `tsc_regist()` 保持同一口径，避免两份"环境决定 TSC 命运"分叉。
  */
 #include "init/util/init_time.h"
-
-#include <sys/io.h>                 // outb/inb（与 init PortDriver 同源用法）
+#include "util/cmos_rtc.h"          // CMOS 只读（init/panic 共用一份）
 
 /* 时基契约在 log/printk.h（extern "C"）：init 世界由 hpet_early.cpp 提供
  * （无 HPET 时恒 0），kernel 世界由 init_printk.cpp 接 ktime。这里只取声明，
@@ -24,20 +23,6 @@ namespace {
 /* ── 秒内纳秒上限 ── */
 constexpr uint64_t NS_PER_S = 1000000000ULL;
 
-/* ── CMOS RTC（MC146818，只读）—— 与 kernel rtc.cpp 同寄存器口径 ── */
-constexpr uint8_t RTC_ADDR   = 0x70;
-constexpr uint8_t RTC_DATA   = 0x71;
-constexpr uint8_t REG_SEC    = 0x00;
-constexpr uint8_t REG_MIN    = 0x02;
-constexpr uint8_t REG_HOUR   = 0x04;
-constexpr uint8_t REG_DAY    = 0x07;
-constexpr uint8_t REG_MONTH  = 0x08;
-constexpr uint8_t REG_YEAR   = 0x09;
-constexpr uint8_t REG_CENT   = 0x32;
-constexpr uint8_t REG_STATUSA = 0x0A;
-constexpr uint8_t REG_STATUSB = 0x0B;
-constexpr uint8_t UIP_BIT     = 0x80;
-
 /* ── 全局状态（单线程 init 世界，静态足够；首次调用懒初始化）── */
 bool     g_ready        = false;
 bool     g_use_tsc      = false;   ///< false = 只有 RTC 秒（TSC/HPET 均不可用）
@@ -46,93 +31,16 @@ uint64_t g_anchor_posix_s = 0;     ///< RTC 锚点：epoch 秒
 uint64_t g_anchor_tsc     = 0;     ///< RTC 锚点处的 TSC
 uint64_t g_anchor_hpet_us = 0;     ///< RTC 锚点处的 HPET 微秒
 
-inline uint8_t cmos_in(uint8_t reg)
-{
-    outb(reg, RTC_ADDR);
-    return inb(RTC_DATA);
-}
-
-bool uip_busy()
-{
-    return (cmos_in(REG_STATUSA) & UIP_BIT) != 0;
-}
-
-uint8_t bcd2bin(uint8_t bcd)
-{
-    return (uint8_t)((bcd & 0x0F) + ((bcd >> 4) * 10));
-}
-
-bool is_leap(uint16_t y)
-{
-    return (y % 400 == 0) || (y % 4 == 0 && y % 100 != 0);
-}
-
-uint8_t days_in_month(uint16_t y, uint8_t m)
-{
-    static const uint8_t dpm[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
-    if (m < 1 || m > 12) return 0;
-    uint8_t d = dpm[m - 1];
-    if (m == 2 && is_leap(y)) d = 29;
-    return d;
-}
-
-/// CMOS → epoch 秒（UTC）。失败返回 false。
+/* ── CMOS RTC：读取归 src/utils/cmos_rtc.cpp（init/panic 共用一份，
+ *    只写地址锁存端口；这里只做"失败不锚定"的策略判断）── */
 bool rtc_read_posix_s(uint64_t* out)
 {
-    /* 等 UIP 落下（最多 10 轮），与 kernel rtc.cpp 同策略 */
-    for (int i = 0; i < 10 && uip_busy(); ++i)
-        for (int j = 0; j < 100; ++j) asm volatile("pause");
-
-    const uint8_t sb  = cmos_in(REG_STATUSB);
-    const bool    bin = (sb & 0x04) != 0;
-    const bool    h24 = (sb & 0x02) != 0;
-
-    uint8_t sec = cmos_in(REG_SEC);
-    uint8_t min = cmos_in(REG_MIN);
-    uint8_t hr  = cmos_in(REG_HOUR);
-    uint8_t day = cmos_in(REG_DAY);
-    uint8_t mon = cmos_in(REG_MONTH);
-    uint8_t yr  = cmos_in(REG_YEAR);
-    uint8_t cen = cmos_in(REG_CENT);
-
-    if (!bin) {
-        sec = bcd2bin(sec);
-        min = bcd2bin(min);
-        day = bcd2bin(day);
-        mon = bcd2bin(mon);
-        yr  = bcd2bin(yr);
-        cen = bcd2bin(cen);
-        if (!h24) {
-            const bool pm = (hr & 0x80) != 0;
-            hr = bcd2bin((uint8_t)(hr & 0x7F));
-            if (hr == 12) hr = 0;
-            if (pm) hr = (uint8_t)(hr + 12);
-        } else {
-            hr = bcd2bin(hr);
-        }
-    } else if (!h24) {
-        const bool pm = (hr & 0x80) != 0;
-        hr &= 0x7F;
-        if (hr == 12) hr = 0;
-        if (pm) hr = (uint8_t)(hr + 12);
-    }
-
-    if (mon < 1 || mon > 12 || day < 1 || day > 31 ||
-        hr > 23 || min > 59 || sec > 59)
-        return false;
-
-    uint16_t year = (uint16_t)(cen * 100 + yr);
-    if (year < 1970) year = (uint16_t)(year + 100);
-
-    uint64_t days = 0;
-    for (uint16_t y = 1970; y < year; ++y) days += is_leap(y) ? 366 : 365;
-    for (uint8_t m = 1; m < mon; ++m) days += days_in_month(year, m);
-    days += (uint64_t)(day - 1);
-
-    *out = days * 86400ULL + (uint64_t)hr * 3600ULL +
-           (uint64_t)min * 60ULL + (uint64_t)sec;
+    cmos_datetime t{};
+    if (!cmos_read_datetime(&t)) return false;
+    *out = cmos_datetime_to_epoch_sec(t);
     return true;
 }
+
 
 /* ── 环境探测（照搬 kernel exec_env_detect 的判据）── */
 enum : uint8_t { ENV_BARE_METAL = 0, ENV_KVM = 1, ENV_TCG = 2 };

@@ -245,6 +245,7 @@ add_executable(init.elf
     src/init/rowhammer/rh_config.cpp
     src/init/rowhammer/rowhammer_attack.cpp
     src/init/util/init_time.cpp
+    src/utils/cmos_rtc.cpp                  # CMOS 只读（init/panic 共用一份）
     src/init/ravenfs/rfs_platform_init.cpp
     src/init/ravenfs/rfs_io.cpp
     src/init/ravenfs/rfs_mount.cpp
@@ -337,6 +338,8 @@ add_executable(panic.elf
     src/panic/panic_heap.cpp                 # 16MiB 堆 + panic 侧 operator new/delete
     src/panic/panic_pmem.cpp
     src/panic/panic_mmu.cpp                  # panic 平台：panic_pmem + bbs 物理窗
+    src/panic/panic_time.cpp                 # 只读时间源：RTC / TSC(三端) / HPET
+    src/utils/cmos_rtc.cpp                   # CMOS 只读（init/panic 共用一份）
     src/init/init_heap_v3.cpp                # 堆算法（与 init.elf 同一份）
     src/init/kernel_mmu.cpp                  # 与 init.elf 同一份 mmu_root/mmu_partition
     src/utils/vm_interval_pages.cpp          # vm_interval::to_pages_info（三世界共用）
