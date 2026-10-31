@@ -299,6 +299,28 @@ target_link_libraries(init.elf PRIVATE
 # 构建前置：本机升级安装该包（/usr/include/ravenfs/disk_struct_v2.0.h 存在）。
 target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})
 
+# ── init.elf 的 GPR-only 纪律解除（2026-10-31 设计方拍板）──
+#   init.elf 是一次性 BSP 的独舞：不换上下文、不调度、不保存/恢复任何寄存器
+#   状态，跑完就把控制权交出去。所以「只用通用寄存器（-mgeneral-regs-only）」
+#   这条纪律在这里没有保护对象，反而挡住向量化等正经手段。
+#
+#   做法：只给 init.elf 追加 -msse2（把 xmm 打开）；x86_kflags 里的
+#   -mgeneral-regs-only 原样保留，kernel.elf 继续受它约束 —— 那里真有上下文
+#   切换，纪律必须留着。实测两种书写顺序都能打开 xmm（先 -mgeneral-regs-only
+#   后 -msse2 也生效），这里写在后面只是让意图更好读。
+#
+#   配套前提（缺一不可）：init_entry.asm 在 call init_main 之前自证并打开
+#   FPU/SSE（clts / CR0.EM=0 / CR4.OSFXSR|OSXMMEXCPT=1 / fninit），
+#   bsp 横幅把 CR0/CR4 这几位打进日志第一屏 —— 否则"固件换版把 OSFXSR 清了"
+#   这种事会表现成 init 在第一条 SSE 指令上静默死掉，无从排查。
+#
+#   刻意不打开 AVX：ymm 需要 XCR0 的 YMM 位，固件通常只给了 x87+SSE 两位，
+#   动了就要自己 xsetbv，风险与收益不成比例。
+target_compile_options(init.elf PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-msse2>
+    $<$<COMPILE_LANGUAGE:C>:-msse2>
+)
+
 # =====================================================
 # panic.elf
 # =====================================================

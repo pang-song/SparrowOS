@@ -120,6 +120,25 @@ _init_entry:
     ;   GDT / IDT / 栈由 init 自建（栈在映像 .stack 段）。
     cli
     cld
+
+    ; ── FPU/SSE 自证可用（一次性 BSP：没有上下文切换，不需要保存/恢复任何状态）──
+    ;   init 的 C++ 侧从本笔起允许 xmm（构建层已给 init.elf 加 -msse2），
+    ;   所以"FPU 可用"必须由我们自己保证，不能指望固件留给我们：
+    ;     CR0.TS=1  → 任何 SSE/x87 指令 #NM
+    ;     CR0.EM=1  → x87 指令 #UD
+    ;     CR4.OSFXSR=0 / OSXMMEXCPT=0 → SSE 指令 #UD
+    ;   x87/SSE 状态没有任何人需要保留，直接 fninit 重置。
+    ;   位置：必须早于 call init_main（C++ 的第一条指令就可能用 xmm）。
+    clts
+    mov rax, cr0
+    btr rax, 2                  ; CR0.EM = 0
+    mov cr0, rax
+    mov rax, cr4
+    bts rax, 9                  ; CR4.OSFXSR = 1
+    bts rax, 10                 ; CR4.OSXMMEXCPT = 1
+    mov cr4, rax
+    fninit
+
     mov r15, rdi            ; arg0 先存进 callee-saved —— 下面 rdi/rsi 都要被
     mov r14, rsi            ; arg1 同理：紧跟着 wrmsr 就用 rsi 传 MSR 值，会覆盖
     lea rax, [rel bsp_init_gdt_descriptor]

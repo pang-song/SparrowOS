@@ -308,4 +308,20 @@ void bsp_identity_report(uint32_t logical_processor_count)
     init_printk("bsp: apic=0x%lx x2apic=%lu hybrid=%lu core_type=%s cpus=%s",
                 (unsigned long)apic, (unsigned long)(x2apic ? 1u : 0u),
                 (unsigned long)(hybrid ? 1u : 0u), type_text, cpus_text);
+
+    // ── FPU/SSE 状态自证 ──
+    //   init 的 C++ 侧从 2026-10-31 起允许 xmm（一次性 BSP，无上下文切换），
+    //   于是"FPU 真的可用"变成一条前提。这条前提若被固件换版打破，init 会
+    //   在第一条 SSE 指令上静默死掉（#NM/#UD → 异常链），排查看不到任何线索。
+    //   所以把 CR0/CR4 的几个关键位打进第一屏：ts/em 应为 0，osfxsr/osxmexcpt 应为 1。
+    {
+        uint64_t cr0 = 0, cr4 = 0;
+        asm volatile("mov %%cr0, %0" : "=r"(cr0));
+        asm volatile("mov %%cr4, %0" : "=r"(cr4));
+        init_printk("bsp: fpu cr0.ts=%lu cr0.em=%lu cr4.osfxsr=%lu cr4.osxmexcpt=%lu "
+                    "cr4.osxsave=%lu cr4.avx=%lu",
+                    (unsigned long)((cr0 >> 3) & 1u), (unsigned long)((cr0 >> 2) & 1u),
+                    (unsigned long)((cr4 >> 9) & 1u), (unsigned long)((cr4 >> 10) & 1u),
+                    (unsigned long)((cr4 >> 18) & 1u), (unsigned long)((cr4 >> 27) & 1u));
+    }
 }
