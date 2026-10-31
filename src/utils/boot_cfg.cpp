@@ -78,6 +78,13 @@ uint32_t apply_record(uint16_t key, uint64_t value, const char* str)
             if (str != nullptr)
                 copy_uuid_text(g_boot_cfg.panic_dump_target_uuid, str);
             return 1;
+        case BOOT_CFG_KEY_PT_RING_SHIFT:
+            // 128 KiB << value：上限 16（8 GiB/核）只为挡住移位溢出；
+            // 「太大」的实际把关是 bring-up 时的 FPA 分配失败 + 75% 水位线，
+            // 不在这里静默截断。越界值 → 丢弃，保持编译期默认（fail-safe）。
+            if (value <= 16)
+                g_boot_cfg.pt_ring_shift = (uint8_t)value;
+            return 1;
         default:
             return 0;   // 未知键：忽略（前向兼容）
     }

@@ -44,6 +44,11 @@ enum : uint16_t {
     // 与 init.leave_with_log.target_partition_uuid 分开：两者可以指同一个卷，
     // 但"日志落盘"和"panic 转储"是两条独立链路，不能因为改一条而连带改另一条。
     BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID = 12,
+    // Intel PT 黑匣子：每处理器环形缓冲 = 128 KiB << value（value ∈ [0,16]）。
+    // 值越大窗口越长、内存越多；boot 期由 BSP 一次性预分配全部处理器的环，
+    // 分配失败或把空闲内存压到总预算 75% 以下 → boot fatal（见 PT bring-up）。
+    // 缺省/越界 → 保持编译期默认（0 = 128 KiB/核）。
+    BOOT_CFG_KEY_PT_RING_SHIFT = 13,
 
     // ── B 段：硬性启动要求（0x0100..）──────────────────────────────
     // 本次启动的硬指标（key 名 require.*，value bool）。与 A 段（行为控制）
@@ -73,6 +78,7 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
     { "init.leave_with_log.row_hammer_attackt_reasearch",
       BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER },
     { "panic.dump.target_volume_uuid", BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID },
+    { "pt.ring_shift", BOOT_CFG_KEY_PT_RING_SHIFT },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
@@ -138,6 +144,8 @@ struct boot_cfg_t {
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
     char        panic_dump_target_uuid[BOOT_CFG_UUID_STR_MAX + 1];
+    // pt.ring_shift：每处理器 PT 环大小 = 128 KiB << pt_ring_shift（0..16）
+    uint8_t     pt_ring_shift;
     // uint8_t fpa_strategy; // 保留（未接线）
 };
 
@@ -157,6 +165,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .init_log_gop = false,
     .panic_mvp = 0,
     .panic_dump_target_uuid = { 0 },
+    .pt_ring_shift = 0,
 };
 
 // 活体：常量初始化（无动态构造）。boot_cfg_load() 先归默认再逐键覆盖。
