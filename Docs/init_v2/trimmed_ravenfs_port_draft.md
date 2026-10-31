@@ -265,6 +265,13 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   会命中新句柄；"重复 close → STATE" 只能在重开之前断言（用例已按此排序，注释写明）。
 - **推迟项**：根目录 owner inode 的 size/link_count 维护、SB 生命周期时间戳
   （latest_mount/syn/umount）→ W7 统一定口径；read/write/lseek 桩 → W5。
+- **inode 时间戳（2026-10-31 补）**：盘上格式本来就有 mtime/ctime/atime + 三个纳秒
+  余数，但裁剪版驱动从 W1 起**一处都没写过**（结构体零初始化直接落盘）→ 所有 init
+  写出的文件在宿主眼里是 `1970-01-01`，日志打捞只能靠内容猜。已在
+  `rfs_internal.h` 补 `inode_touch_create/modify`：create 三者同刻；pwrite/truncate
+  成功后推 mtime+ctime（atime 不动，本裁剪版不做读时间戳）。时钟来源
+  `platform_time_now()`（= init 世界唯一墙钟）。**修复前写出的旧文件仍是 0**，
+  不会追溯回填。
 - **系统测试三态**：W4 起 sink 真的落盘，重复 TCG 时 `/init.log` 已存在属预期；
   W3 探针改为三态（NOT_FOUND / 已存在 / FAILED）。验收流程固定为**每次重建分支
   测试卷**（`mk-ravenfs-ns.sh --force` + 固定 UUID），保证 W3 断言严格。

@@ -201,4 +201,45 @@ uint32_t crc32_compute(const void* data, uint64_t len);
 bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out);
 bool inode_write(mount& m, uint64_t ino, const raven_Inode_t& in);
 
+/* ════════════════════════════════════════════════════════════════
+ * inode 时间戳 —— 建/改文件时必须落盘的东西
+ *
+ * 盘上格式本来就有：raven_Inode_t 的 mtime/ctime/atime（各 8B 秒，偏移
+ * [48:72)）与三个纳秒余数（m_ns_stamp/c_ns_stamp/a_ns_stamp，[16:28)）。
+ * Linux 侧驱动自己建文件时会填（ravenfs/linux/.../inode_cache.c:129
+ * inode_set_mtime），但**这套裁剪版驱动此前一处都没写** —— 结构体零初始化后
+ * 直接落盘。后果：所有由 init 写出的日志在宿主眼里都是 1970-01-01，
+ * 打捞时只能靠内容猜"哪个是刚才那次实验"。
+ *
+ * 时钟唯一来源：platform_time_now()（= init_time_now，RTC 锚定 + TSC/HPET 外推，
+ * 见 init/util/init_time.h）。RTC 读失败时 posix_s = 0 —— 那是"这台机器没有
+ * 可用墙钟"，与"根本没写"在宿主上看起来一样，但至少这里不再人为制造 0。
+ *
+ * 语义按 POSIX / Linux 惯例：
+ *   · create            → mtime = ctime = atime = now（新文件三者同刻）
+ *   · write / truncate  → mtime = ctime = now，atime 不动
+ *     （本裁剪版不做读时间戳；Linux 侧也走 relatime，读不动 mtime）
+ * ════════════════════════════════════════════════════════════════ */
+inline void inode_touch_create(raven_Inode_t& in)
+{
+    wall_clock_point_t now{};
+    platform_time_now(&now);
+    in.mtime      = now.posix_s;
+    in.ctime      = now.posix_s;
+    in.atime      = now.posix_s;
+    in.m_ns_stamp = now.nanoseconds;
+    in.c_ns_stamp = now.nanoseconds;
+    in.a_ns_stamp = now.nanoseconds;
+}
+
+inline void inode_touch_modify(raven_Inode_t& in)
+{
+    wall_clock_point_t now{};
+    platform_time_now(&now);
+    in.mtime      = now.posix_s;
+    in.ctime      = now.posix_s;
+    in.m_ns_stamp = now.nanoseconds;
+    in.c_ns_stamp = now.nanoseconds;
+}
+
 } // namespace rfs

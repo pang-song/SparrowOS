@@ -1127,6 +1127,9 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     RFS_MODE_XATTR_SET(inode.mode_xattr, 0744, RFS_XATTR_NONE);   /* 固定 0744 */
     inode.size      = 0;
     inode.data_root = PTR_INVALID;                       /* inline 空文件 */
+    /* 创建时间戳：三者同刻（POSIX 惯例）。不写就是 1970-01-01，
+     * 宿主打捞日志时无法区分哪份是哪次——见 rfs_internal.h 的 inode_touch_*。 */
+    inode_touch_create(inode);
     if (!inode_write(m, ino, inode)) {
         (void)m.fr_alloc_.free_inode(ino);               /* 回滚：槽位归还 */
         return RC_ERR_IO;

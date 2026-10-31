@@ -794,9 +794,9 @@ bool file_direct_run(const raven_Inode_t& in, uint64_t* base, uint64_t* blocks)
 /* ════════════════════════════════════════════════════════════════
  * pwrite
  * ════════════════════════════════════════════════════════════════ */
-int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
-                    const void* buf, uint64_t len, run_ref* superseded,
-                    uint64_t owner_ino)
+static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
+                                const void* buf, uint64_t len, run_ref* superseded,
+                                uint64_t owner_ino)
 {
     if (superseded != nullptr) *superseded = run_ref{};
     if (len == 0) return 0;                       /* POSIX：零长写不扩文件 */
@@ -935,6 +935,18 @@ int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
 
     /* ── extent ── */
     return extent_pwrite_dispatch(m, in, offset, user, len, newsize, owner_ino);
+}
+
+/* 唯一公开入口：写完（含部分写）就把 mtime/ctime 推到"此刻"。
+ * 包在 impl 外层而不是塞进十几处 return：成功语义只有一个判据（返回值 > 0），
+ * 失败路径绝不能改时间戳——那会让"写失败"和"写成功"在宿主侧长得一样。 */
+int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
+                    const void* buf, uint64_t len, run_ref* superseded,
+                    uint64_t owner_ino)
+{
+    const int64_t r = file_pwrite_impl(m, in, offset, buf, len, superseded, owner_ino);
+    if (r > 0) inode_touch_modify(in);
+    return r;
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -1138,7 +1150,8 @@ int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
 /* ════════════════════════════════════════════════════════════════
  * truncate
  * ════════════════════════════════════════════════════════════════ */
-int file_truncate(mount& m, raven_Inode_t& in, uint64_t new_size, uint64_t owner_ino)
+static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
+                              uint64_t owner_ino)
 {
     const uint32_t type = RFS_INO1_GET_TYPE(in.word1);
     if (type == INODE_TYPE_DIR) return -RC_ERR_IS_DIR;
@@ -1274,6 +1287,15 @@ int file_truncate(mount& m, raven_Inode_t& in, uint64_t new_size, uint64_t owner
         in.data_root = root;
     }
     return (rc == RC_OK) ? 0 : -rc;
+}
+
+/* 唯一公开入口：截断成功才动时间戳（rc == 0）。缩容路径内部会调 file_pwrite
+ * 做零搬移，那层的包装已经推过一次；这里再推一次是同一瞬间的幂等写。 */
+int file_truncate(mount& m, raven_Inode_t& in, uint64_t new_size, uint64_t owner_ino)
+{
+    const int rc = file_truncate_impl(m, in, new_size, owner_ino);
+    if (rc == 0) inode_touch_modify(in);
+    return rc;
 }
 
 } // namespace rfs
