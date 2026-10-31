@@ -9,7 +9,14 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 // v2：新增 kernel_dot_matrix_width_base / cell_matrix_arena（屏幕与字库交接）。
 // v3：低半恒等窗由 init 铺满可 dump RAM；交接 mem_map 条目数、free 区间描述符
 //     与纯洁物理视图（panic 世界据此重建页框账本）。
-constexpr uint32_t PANIC_BBS_VERSION = 3;
+// v4：删除 cell_matrix_arena —— panic.elf 的页框 MM 已就绪，cell_matrix 由
+//     panic 侧自己向 panic_pmem 要页；init 不再预分配屏幕矩阵。
+// v5：删除 panic_img_paddr_access_img —— 物理访问只认 panic_img_paddr_access_window
+//     （区间自带 vpn/ppn/npages，表现力覆盖"基址 + 范围 + 缓存属性"）。
+//     panic.elf 入口只收一个 arg0 = bbs 的 panic 世界 VA
+//     （= window.vbase() + bbs_pa）；vbase 由 panic.elf 从 bbs 自指反解，
+//     此后一切物理访问都是 `window.vbase() + pa`。低端除蹦床页外无恒等映射。
+constexpr uint32_t PANIC_BBS_VERSION = 5;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -25,8 +32,10 @@ struct interval_t {
 };
 
 // mem_view_flags 位定义。
-//   LOW_WINDOW : init 已把全部“可 dump RAM”以 WB 恒等映射进 panic_table 低半；
-//                panic 可以安全地用 `vbase + pa` 读任何 RAM 段（dump / 账本）。
+//   LOW_WINDOW : init 已把全部“可 dump RAM”以 WB 映射进 panic 的物理访问窗
+//                （VA = window.vbase() + PA，vbase 非 0）；panic 可以安全地按
+//                这条式子读任何 RAM 段（dump / 账本）。（位名沿用历史，语义
+//                是"窗已铺好"，不再是低端恒等。）
 //   LEDGER     : pages_arr_base / pages_arr_entries / interval 描述符已填好，
 //                panic 可以重建页框账本并分配页。
 constexpr uint32_t PANIC_MEM_VIEW_LOW_WINDOW = 1u << 0;
@@ -39,17 +48,22 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     uint32_t pages_arr_segs_count;
     uint32_t COM1_port_addr;//0~0xffff有效，大于等于0x10000无效
     vm_interval kimg_4_sges[4];
-    vm_interval paddr_access_window;
+    // 物理访问窗（唯一口径）：panic 世界访问物理地址 pa 一律用
+    // `panic_img_paddr_access_window.vbase() + pa`。
+    //   pbase() = 0，byte_cnt() = dram_top（物理侧 [0, dram_top)）；
+    //   vbase() 由 init.elf **运行期**选定（1GB 对齐、非 0、贴在 64TB 映像下方），
+    //   绝不铺低端恒等窗 —— panic 世界只有蹦床页（0x80000）是 VA==PA。
+    // panic.elf 入口的 arg0 = vbase() + bbs_pa（自指：从 arg0 处的 bbs 读出 vbase）。
+    vm_interval panic_img_paddr_access_window;
     vaddr_t panic_img_entry_addr;
-    vaddr_t panic_img_paddr_access_img;
     phyaddr_t panic_table_root;
     vaddr_t   panic_stack_top;      ///< panic.elf 栈顶（栈 PT_LOAD 的最高 VA；蹦床切表后先装它）
-    // ── v3：页框账本 / 恒等窗交接（全部排在 panic_stack_top 之后，蹦床偏移不动）──
+    // ── v3：页框账本 / 物理访问窗交接（全部排在 panic_stack_top 之后）──
     uint64_t  pages_arr_entries;    ///< mem_map 条目数（1B/页，见 pages_arr_base）
     uint64_t  phymem_segments_off;  ///< 纯物理视图数组在本 bbs 页内的字节偏移
     uint32_t  phymem_segments_count;///< 纯物理视图条目数（0 = 不可用）
-    uint32_t  mem_view_flags;       ///< PANIC_MEM_VIEW_* 位；低半恒等窗是否可读的依据
-    uint64_t  dram_top;             ///< 可 dump RAM 的物理上界（恒等窗 [0, dram_top)）
+    uint32_t  mem_view_flags;       ///< PANIC_MEM_VIEW_* 位；物理访问窗是否可读的依据
+    uint64_t  dram_top;             ///< 可 dump RAM 的物理上界（窗的物理侧 [0, dram_top)）
     phyaddr_t GS_complex_base;      ///< GS 复合体物理基址
     phyaddr_t pages_arr_base;
     uint64_t segs_descriptor_off;//指向interval_t的数组，偏移是基于头部的偏移
@@ -59,9 +73,5 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // 全/半角位图：unifont_width 的 PA（1 bit/码点，8 KiB）。缺了它 CJK 只能按半角画
     // （右半截断），所以它和 font_bitmaps 一起交接，不靠"字库后面紧跟着"这种假设。
     phyaddr_t kernel_dot_matrix_width_base;
-    // shell_screen 的 cell_matrix 空间：init 按实际分辨率预先分配（WB、恒等映射），
-    // panic.elf 的 operator new[] 从这块里 bump —— panic 世界没有堆，也不允许在
-    // 崩溃现场再分配。装不下时 panic.elf 自己减行数，绝不越界写。
-    vm_interval cell_matrix_arena;
     char will[512];//发起panic者最后的遗言，从0开始最多512字节，超过自动截断
 };

@@ -16,11 +16,13 @@
 // 为什么需要：
 //   panic.elf 不再枚举/重建地址空间，它相信 init 交来的两样东西：
 //     · bbs->pages_arr_base / intervals（页框账本）
-//     · 低半恒等窗（VA == PA）覆盖全部可 dump RAM
+//     · 物理访问窗（VA = window.vbase() + PA，vbase 由 init 运行期选定）
+//       覆盖全部可 dump RAM
 //   这两样错了，panic 现场第一次解引用就是 #PF → nested panic。
 //   因此在 kernel 正常启动时，用**它自己的高半页表**做一次交叉抽查：
 //   VA --(kernel 页表)--> PA --(主窗口)--> 同字节；且 PA 在 panic 表里有
-//   VA==PA 的 RW/WB 叶子。任何一步不等就喊出来（不 halt，kernel 本身没坏）。
+//   `window.vbase() + PA` 的 RW/WB 叶子（低端只允许蹦床页恒等）。任何一步
+//   不等就喊出来（不 halt，kernel 本身没坏）。
 //
 // 实现刻意“手动遍历”：不调用 KspacePageTable 的翻译接口，避免用被测代码
 // 证明被测代码。位域/大页/权限全部按 pgtable45.h 的字面定义读。
@@ -154,7 +156,13 @@ void panic_window_check()
     asm volatile("mov %%cr3, %0" : "=r"(cr3));
     const bool cr3_ok = ((cr3 & ~0xFFFull) == kernel_root);
 
-    // ── 1. .text / .rodata 抽样：VA→PA→主窗口同字节；PA 在 panic 表里恒等 ──
+    // panic 世界的物理访问窗（唯一口径）：VA = win.vbase() + PA。
+    // 它是 init 运行期分配的 VA 基址（非 0、非恒等），panic.elf 入口的 arg0
+    // 就是 `win.vbase() + bbs_pa` —— 后面每一项检查都按这条口径走。
+    const vm_interval& win = bbs->panic_img_paddr_access_window;
+    const vaddr_t win_vbase = win.vbase();
+
+    // ── 1. .text / .rodata 抽样：VA→PA→主窗口同字节；PA 在 panic 窗里同字节 ──
     const sample_t samples[] = {
         { "text",    reinterpret_cast<vaddr_t>(&panic_window_check), 64 },
         { "rodata",  reinterpret_cast<vaddr_t>(&kRoProbe[0]), 32 },
@@ -186,11 +194,11 @@ void panic_window_check()
             continue;
         }
 
-        // init 预铺的 panic_table：同一 PA 必须有 VA==PA 的 RW/WB 叶子。
+        // init 预铺的 panic_table：同一 PA 必须在 `win_vbase + pa` 上有 RW/WB 叶子。
         leaf_t p{};
-        if (!walk(panic_root, k.pa, &p) || !p.present || p.pa != k.pa ||
-            !p.writable || !p.cache_wb) {
-            init_printk("panic_window: %s pa=0x%lx panic-table leaf bad "
+        if (!walk(panic_root, (vaddr_t)(win_vbase + k.pa), &p) || !p.present ||
+            p.pa != k.pa || !p.writable || !p.cache_wb) {
+            init_printk("panic_window: %s pa=0x%lx panic-window leaf bad "
                         "(present=%u pa=0x%lx w=%u wb=%u)",
                         s.name, (unsigned long)k.pa, (unsigned)p.present,
                         (unsigned long)p.pa, (unsigned)p.writable,
@@ -202,6 +210,7 @@ void panic_window_check()
     }
 
     // ── 2. 蹦床：gKernelSpace 与 panic_table 都必须有 RX 恒等页 ──
+    //   这也是 panic 世界**唯一**允许的低端恒等映射；下面第 5 项是负向检查。
     bool tramp_k = false;
     bool tramp_p = false;
     {
@@ -221,20 +230,23 @@ void panic_window_check()
         }
     }
 
-    // ── 3. 页框账本：mem_map 首/末页在 panic 恒等窗里可访问 ──
+    // ── 3. 页框账本：mem_map 首/末页在 panic 窗里可访问 ──
     bool ledger_ok = false;
     if (bbs->pages_arr_base != 0 && bbs->pages_arr_entries != 0) {
         const phyaddr_t base = bbs->pages_arr_base;
         const phyaddr_t last = base + (bbs->pages_arr_entries - 1) * 0x1000;
         leaf_t b{};
         leaf_t l{};
-        ledger_ok = walk(panic_root, base, &b) && b.present && b.pa == base &&
-                    walk(panic_root, last, &l) && l.present && l.pa == last;
+        ledger_ok = walk(panic_root, (vaddr_t)(win_vbase + base), &b) && b.present &&
+                    b.pa == base &&
+                    walk(panic_root, (vaddr_t)(win_vbase + last), &l) && l.present &&
+                    l.pa == last;
         if (!ledger_ok) {
-            init_printk("panic_window: ledger pages not identity-mapped in panic_table "
-                        "(base=0x%lx last=0x%lx entries=%lu)",
+            init_printk("panic_window: ledger pages not mapped in panic window "
+                        "(base=0x%lx last=0x%lx entries=%lu vbase=0x%lx)",
                         (unsigned long)base, (unsigned long)last,
-                        (unsigned long)bbs->pages_arr_entries);
+                        (unsigned long)bbs->pages_arr_entries,
+                        (unsigned long)win_vbase);
         }
     } else {
         init_printk("panic_window: ledger absent (base=0x%lx entries=%lu)",
@@ -242,11 +254,44 @@ void panic_window_check()
                     (unsigned long)bbs->pages_arr_entries);
     }
 
+    // ── 4. 物理访问窗：panic.elf 入口（arg0 = vbase + bbs_pa）的引导前提 ──
+    //   · vbase 非 0：panic 世界只有蹦床是低端恒等，窗必须"抬高"；
+    //   · npages/byte_cnt 覆盖 dram_top；
+    //   · 窗顶不超过 64TB 映像基址（低半 PML4 槽 [0,128)）。
+    constexpr vaddr_t kPanicImgBase = 0x400000000000ULL;   // 与 init 侧同值
+    const bool window_ok = win_vbase != 0 && win.npages != 0 &&
+                           win.byte_cnt() >= bbs->dram_top &&
+                           win_vbase + win.byte_cnt() <= kPanicImgBase;
+    if (!window_ok) {
+        init_printk("panic_window: access window bad (vbase=0x%lx pages=%lu "
+                    "bytes=0x%lx dram_top=0x%lx) — panic.elf will fail-closed",
+                    (unsigned long)win_vbase, (unsigned long)win.npages,
+                    (unsigned long)win.byte_cnt(), (unsigned long)bbs->dram_top);
+    }
+
+    // ── 5. 负向检查：除蹦床页外，panic_table **不许**有低端恒等映射 ──
+    //    窗是"抬高"的物理视图；若某个 RAM 页还以 VA==PA 出现，说明有人在往
+    //    panic 世界铺恒等窗（旧设计残留）——那会让缓存属性/权限出现第二套口径。
+    bool no_low_identity = true;
+    if (bbs->pages_arr_base != 0) {
+        leaf_t lo{};
+        if (walk(panic_root, bbs->pages_arr_base, &lo) && lo.present &&
+            lo.pa == bbs->pages_arr_base) {
+            no_low_identity = false;
+            init_printk("panic_window: RAM page 0x%lx still identity-mapped in "
+                        "panic_table — window must be offset (only trampoline is 1:1)",
+                        (unsigned long)bbs->pages_arr_base);
+        }
+    }
+
     init_printk("panic_window: samples=%u/%u cr3=%s tramp_k=%u tramp_p=%u "
-                "ledger=%u dram_top=0x%lx flags=0x%lx",
+                "ledger=%u window=%u no_low_ident=%u vbase=0x%lx dram_top=0x%lx "
+                "flags=0x%lx",
                 (unsigned)ok_samples, (unsigned)(sizeof(samples) / sizeof(samples[0])),
                 cr3_ok ? "ok" : "MISMATCH",
                 (unsigned)tramp_k, (unsigned)tramp_p, (unsigned)ledger_ok,
+                (unsigned)window_ok, (unsigned)no_low_identity,
+                (unsigned long)win_vbase,
                 (unsigned long)bbs->dram_top, (unsigned long)bbs->mem_view_flags);
     if (!cr3_ok) {
         init_printk("panic_window: CR3=0x%lx != gKernelSpace=0x%lx — "

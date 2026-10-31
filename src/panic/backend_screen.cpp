@@ -17,7 +17,7 @@
 //  · 不自己写渲染器：文本前端整块复用 kernel 的 shell_screen_t（UTF-8 解码、
 //    全/半角步进、滚动重绘、头部区冻结都在它里面，host 测试已经验收过）；
 //    像素落地复用 RawFB_t（pitch/裁剪/填充都在它里面）。
-//  · 本文件只做三件事：把 bbs 的几何/字库/arena 拼成 RawFB_t::Info + 字体
+//  · 本文件只做三件事：把 bbs 的几何/字库/账本拼成 RawFB_t::Info + 字体
 //    描述、画两行头部、把 sink 挂到 panic_log。
 //  · 地址一律 `vbase + PA`：与 panic_main 读 bbs 自己用的是同一条表达式。
 //    字库两块是 kernel.elf .rodata 的物理页（init 已恒等映射进 panic_table），
@@ -137,19 +137,19 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
 
     // 几何：列按半角格算（H/2 像素），行按 H 像素算。
     const uint32_t cols = scr.horizentalResolution / (UNIFONT_CELL_H / 2u);
-    uint32_t rows = scr.verticalResolution / UNIFONT_CELL_H;
+    const uint32_t rows = scr.verticalResolution / UNIFONT_CELL_H;
+    if (cols == 0 || rows == 0) return false;
 
-    // 容量：arena 装得下多少行，就只画多少行（少画几行也绝不越界写）。
-    const uint64_t arena_bytes = bbs->cell_matrix_arena.byte_cnt();
-    if (cols == 0 || rows == 0 || arena_bytes == 0) return false;
-    const uint64_t per_row = (uint64_t)cols * SHELL_SCREEN_CELL_BYTES_RESERVED;
-    const uint32_t max_rows = (uint32_t)(arena_bytes / per_row);
-    if (max_rows <= kHeadRows) return false;     // 连头部+一行正文都放不下
-    if (rows > max_rows) rows = max_rows;
-
-    panic_arena_bind(
-        reinterpret_cast<void*>(vbase + bbs->cell_matrix_arena.pbase()),
-        arena_bytes);
+    // cell_matrix 由 panic.elf 自己向 panic_pmem 要页（不再吃 init 预分配块）。
+    // 大小完全由 GOP 分辨率推出：cols × rows × 每格预留字节。不做容量探测、
+    // 不减行重试 —— 要不到连续页就整屏放弃（串口继续），不在崩溃现场二次规划。
+    if ((bbs->mem_view_flags & PANIC_MEM_VIEW_LOW_WINDOW) == 0 ||
+        bbs->dram_top == 0) {
+        return false;   // 物理访问窗没就绪 = 分配出来的页不可写
+    }
+    const uint64_t matrix_bytes = (uint64_t)cols * rows *
+                                  SHELL_SCREEN_CELL_BYTES_RESERVED;
+    if (!panic_arena_attach(vbase, bbs->dram_top, matrix_bytes)) return false;
 
     RawFB_t::Info info = {};
     info.width        = scr.horizentalResolution;
@@ -173,8 +173,8 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
     cfg.front_end     = g_fb;
     cfg.plane0_fonts  = fnt;
 
-    // cell_matrix 从 arena 出（panic_arena 已 bind）；装不下会返回 nullptr，
-    // 但上面已经按容量裁过行数，这里不应失败 —— 失败就整块放弃。
+    // cell_matrix 从 panic arena 出（已 bind 并预留够 rows 行）；预留成功，
+    // 这里不应失败 —— 失败就整块放弃。
     g_screen = new shell_screen_t(cfg, g_fg, g_bg);
     if (g_screen == nullptr || g_screen->get_cell_width() == 0 ||
         g_screen->get_cell_height() == 0) {

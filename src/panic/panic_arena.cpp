@@ -1,30 +1,57 @@
 #include "panic/panic_arena.h"
+#include "panic/panic_pmem.h"
 #include <stddef.h>
 
 // ════════════════════════════════════════════════════════════════
-// panic_arena.cpp —— bump 分配器 + 全局 operator new 接线
+// panic_arena.cpp —— 页框喂出来的 bump 分配器 + 全局 operator new 接线
 //
 // 为什么需要它：shell_screen_t 用 `new cell_t[]` 存 cell_matrix（滚动重绘的
-// 依据），而 panic.elf 是 -nostdlib，没有 kpoolmemmgr。init 已经在 boot 期
-// 把这块空间算好并映射进 panic_table（bbs->cell_matrix_arena），这里只做
-// 指针运算 —— 一条加法，不会触发任何内核路径。
+// 依据），而 panic.elf 是 -nostdlib，没有 kpoolmemmgr。panic 侧的页框 MM
+// （panic_pmem）就绪后，这里按**调用方申报的字节数**要一块连续页，块内 bump。
+//
+// 设计取舍：
+//  · 容量是"算出来的"，不是"探出来的"：屏幕矩阵大小由 GOP 分辨率决定，
+//    attach 只负责把这块要下来，不做容量查询/减行重试；
+//  · 物理访问窗保证 VA = vbase + PA，因此分配器只做指针加法，不碰页表；
+//  · 一块到底（panic 只走一次），块内用尽返回 nullptr，不偷偷再要页。
 // ════════════════════════════════════════════════════════════════
 
 namespace {
 
-uint8_t* g_base = nullptr;
-uint64_t g_size = 0;
-uint64_t g_used = 0;
+constexpr uint64_t kPageBytes  = 0x1000;
+constexpr uint64_t kAlign      = 16;   // x86_64 上最大的常规对齐需求
+// 对象头/对齐余量：一次（含以后几笔）小分配不必再要页。
+// console 对象在 cell_matrix 之前 new，量级几十字节。
+constexpr uint64_t kHeadroom   = kPageBytes;
+// 病态请求闸门：8K 屏的 cell_matrix 也只有几 MB，超过这条线一定是几何坏了。
+constexpr uint64_t kMaxRequest = 64ull * 1024 * 1024;
 
-constexpr uint64_t kAlign = 16;   // x86_64 上最大的常规对齐需求
+uint8_t* g_base  = nullptr;
+uint64_t g_size  = 0;   // 块总字节（页对齐）
+uint64_t g_used  = 0;   // bump 游标（只增）
 
 }  // namespace
 
-extern "C" void panic_arena_bind(void* base, uint64_t bytes)
+extern "C" bool panic_arena_attach(uint64_t vbase, uint64_t va_limit, uint64_t bytes)
 {
-    g_base = static_cast<uint8_t*>(base);
-    g_size = (base == nullptr) ? 0 : bytes;
+    g_base = nullptr;
+    g_size = 0;
     g_used = 0;
+
+    if (bytes == 0 || bytes > kMaxRequest) return false;
+
+    const uint64_t npg = (bytes + kHeadroom + kPageBytes - 1) / kPageBytes;
+    const phyaddr_t pa = panic_pmem_alloc(npg, 12, page_state_t::panic_property);
+    if (pa == 0) return false;
+    // 窗校验：pa 越界 / run 尾巴越界都拒绝（宁可失败，不写未映射地址）。
+    if (va_limit == 0 || pa >= va_limit ||
+        npg > (va_limit - pa) / kPageBytes) {
+        return false;
+    }
+
+    g_base = reinterpret_cast<uint8_t*>(vbase + pa);
+    g_size = npg * kPageBytes;
+    return true;
 }
 
 extern "C" uint64_t panic_arena_size() { return g_size; }

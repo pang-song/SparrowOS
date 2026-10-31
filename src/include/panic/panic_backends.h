@@ -28,7 +28,8 @@ void panic_serial_backend_attach();
 // GOP 文本控制台（复用 kernel 的 shell_screen_t + RawFB_t，不另造渲染器）。
 //
 //   bbs  : init 预填的黑板（screen 几何 / gop 映射 / 字库两块 PA / arena）
-//   vbase: panic 世界物理访问窗口基址（arg1；MVP 为 0 = 恒等）
+//   vbase: panic 世界物理访问窗口基址 —— 由 panic_main 从 bbs 的
+//          panic_img_paddr_access_window.vbase() 推导后传进来（当前恒等 = 0）
 //          所有 PA 一律按 `vbase + pa` 合成访问地址。
 //
 // 返回 false = 屏幕不可用，原因分三类（且都已在串口留下 init 侧证据）：

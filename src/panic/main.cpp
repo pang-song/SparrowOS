@@ -1,5 +1,6 @@
 #include "abi/panic_v2.h"
 #include "panic/panic_backends.h"                     // 内置后端（串口）
+#include "panic/panic_arena.h"                         // 动态分配出口（页框喂堆）
 #include "panic/panic_pmem.h"                          // 页框级 MM（账本 + 分配）
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
@@ -102,17 +103,53 @@ uint64_t read_cr2()
     return v;
 }
 
+// ── 物理访问窗基址：panic 世界访问物理地址的唯一口径 ──
+//   `pa_to_va(pa) = g_pa_window_vbase + pa`，g_pa_window_vbase 来自
+//   bbs->panic_img_paddr_access_window.vbase()（见 panic_main 的自指引导）。
+//   窗是 init 运行期选定的 VA 基址（非 0、非恒等）：panic 世界只有蹦床页
+//   是低端恒等映射，其它一切物理访问都从这里出来。
+vaddr_t g_pa_window_vbase = 0;
+
+inline uint8_t* pa_to_va(phyaddr_t pa)
+{
+    return reinterpret_cast<uint8_t*>(g_pa_window_vbase + pa);
+}
+
 }  // namespace
 
-extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
+// 入口契约（v5）：**只有一个参数**。
+//   arg0 = bbs_pa + panic_img_paddr_access_window.vbase()
+//        —— bbs 4K 页在 panic 世界物理访问窗里的 VA。
+//   不再传"窗口基址"当第二个参数（v4 的 arg1）：vbase 就藏在 arg0 里，而 bbs
+//   自己又存着窗口描述 —— 这就是自指引导：
+//     ① 直接用 arg0 解引用 bbs（窗里一定有映射，init 保证）；
+//     ② 从 bbs->panic_img_paddr_access_window 读出 vbase；
+//     ③ 反解 bbs_pa = arg0 - vbase，此后一切物理访问都是 `vbase + pa`。
+extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
 {
     panic_idt_init();                 // 第一优先：先有自己的 IDT
 
-    auto* bbs = reinterpret_cast<panic_bbs_t*>(vbase + bbs_pa);
-    if (bbs->magic != PANIC_BBS_MAGIC || bbs->version != PANIC_BBS_VERSION) {
-        // bbs 不可信 → 基址保持 0（serial 模块全程 no-op），不碰任何端口
+    // ── 自指引导第一步：arg0 已经带着窗基址，直接当 bbs 的 VA 用 ──
+    const auto* boot = reinterpret_cast<const panic_bbs_t*>(bbs_va);
+    if (boot->magic != PANIC_BBS_MAGIC) halt_forever();   // 不可信 → 不碰任何端口
+
+    // ── 自指引导第二步：从 bbs 取窗口描述，定格 vbase 并反解物理地址 ──
+    //   · vbase 非 0：panic 世界不铺低端恒等（除蹦床），窗必须是"抬高"的；
+    //   · bbs_va 必须在窗的 VA 区间内（否则说明 arg0 与 bbs 描述自相矛盾）；
+    //   · 反解出的 bbs_pa 必须在窗的 PA 区间内（窗的物理侧是 [pbase, +bytes)）。
+    const vm_interval& win = boot->panic_img_paddr_access_window;
+    const vaddr_t vbase = win.vbase();
+    if (vbase == 0 || vbase >= bbs_va || win.npages == 0 ||
+        !win.vaddr_belong(bbs_va))
         halt_forever();
-    }
+    const phyaddr_t bbs_pa = bbs_va - vbase;
+    if (!win.paddr_belong(bbs_pa)) halt_forever();
+    g_pa_window_vbase = vbase;
+
+    panic_bbs_t* bbs = reinterpret_cast<panic_bbs_t*>(pa_to_va(bbs_pa));
+    // 自指闭环：经 `vbase + pa` 再看一遍 bbs，必须与入口那次读到的一致。
+    if (bbs->magic != PANIC_BBS_MAGIC || bbs->version != PANIC_BBS_VERSION)
+        halt_forever();
 
     // 串口基址来自 bbs（loader 包字段的交接值），校验/编程/轮询都归 serial 模块：
     // 非 0 且 <= 0xFFFF 才认，否则按"无串口"静默。
@@ -125,7 +162,7 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
 
     // ── 页框级 MM：在 init 交接的 mem_map 上重建账本 ──
     //   ledger 失败不影响跳转：屏幕/串口照旧，只是不能分配页。
-    const bool ledger_ok = panic_pmem_init_from_bbs(bbs, vbase);
+    const bool ledger_ok = panic_pmem_init_from_bbs(bbs, g_pa_window_vbase);
     if (ledger_ok) {
         const panic_pmem_stats* st = panic_pmem_get_stats();
         panic_log::printk("mem: ledger on entries=%lu intervals=%lu total=%lu "
@@ -153,13 +190,22 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_pa, uint64_t vbase)
                           (unsigned long)bbs->segs_descriptor_off);
     }
 
-    const bool screen_ok = panic_screen_backend_attach(bbs, vbase);
+    const bool screen_ok = panic_screen_backend_attach(bbs, g_pa_window_vbase);
+    if (screen_ok) {
+        panic_log::printk("mem: arena reserved=%lu used=%lu\n",
+                          (unsigned long)panic_arena_size(),
+                          (unsigned long)panic_arena_used());
+    }
 
     panic_log::printk("\n");
     panic_log::printk("================ SPARROWOS PANIC.ELF (MVP) ================\n");
     // 十六进制统一 "0x" + 16 位零填充（%016lX），与上一版人工拼的宽度/大小写一致。
-    panic_log::printk("bbs_pa=0x%016lX  vbase=0x%016lX\n",
-                     (unsigned long)bbs_pa, (unsigned long)vbase);
+    panic_log::printk("bbs_va=0x%016lX  bbs_pa=0x%016lX  vbase=0x%016lX\n",
+                     (unsigned long)bbs_va, (unsigned long)bbs_pa,
+                     (unsigned long)g_pa_window_vbase);
+    panic_log::printk("window: [0x%016lX,+%lu pages) dram_top=0x%016lX (pa+vbase)\n",
+                     (unsigned long)g_pa_window_vbase,
+                     (unsigned long)win.npages, (unsigned long)bbs->dram_top);
     panic_log::printk("panic_table_root=0x%016lX  cr3=0x%016lX\n",
                      (unsigned long)bbs->panic_table_root, (unsigned long)read_cr3());
     panic_log::printk("whistle_x2apic_id=%u  logical_cpus=%u\n",

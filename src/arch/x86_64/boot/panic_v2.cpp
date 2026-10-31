@@ -45,7 +45,6 @@ extern "C" void panic_trampoline(void);   // .panic_trampoline 段（低半恒�
 namespace {
 phyaddr_t g_bbs_pa       = 0;
 vaddr_t   g_kernel_phyacc = 0;
-vaddr_t   g_panic_phyacc  = 0;
 
 // 只信 rdmsr + 静态表，绝不读 GS。
 // 门闩在用户态出错时也可能被调用（此刻 GS 可能还是用户的），
@@ -245,13 +244,13 @@ bool panic_slots_init(uint32_t ncpu)
 // ============================================================================
 // kernel.elf 侧 panic 发动（MVP）
 // ============================================================================
-// 三个全局（常量初始化，无动态构造）：
+// 两个全局（常量初始化，无动态构造）：
 //   g_bbs_pa        —— bbs 物理页（init 预建，packet 一等字段）
 //   g_kernel_phyacc —— kernel 世界物理窗口基址（_kernel_Init arg1），
 //                      用来在本世界读 bbs；不用 main_window_vbase，因为
 //                      exec_env_prepare 之前它还没落地。
-//   g_panic_phyacc  —— panic 世界的物理访问窗口基址（MVP = 0 恒等），
-//                      作为 panic.elf 入口 arg1。
+// panic 世界的窗口基址不作为入口参数传：目录只有 bbs_pa 一个 arg0，
+// vbase 由 panic.elf 从 bbs->panic_img_paddr_access_window 自指推导。
 // ============================================================================
 
 extern "C" void panic_v2_prepare(void* pkg_raw, uint64_t window_vbase)
@@ -264,13 +263,18 @@ extern "C" void panic_v2_prepare(void* pkg_raw, uint64_t window_vbase)
     }
 
     g_kernel_phyacc = window_vbase;
-    g_panic_phyacc  = pkg->panic_phyacc_vbase;
     g_bbs_pa        = pkg->panic_bbs_pa;
 
     if (g_bbs_pa == 0) init_fatal::halt(SRC_LOC());
 
     auto* bbs = reinterpret_cast<panic_bbs_t*>(g_kernel_phyacc + g_bbs_pa);
     if (bbs->magic != PANIC_BBS_MAGIC || bbs->version != PANIC_BBS_VERSION)
+        init_fatal::halt(SRC_LOC());
+
+    // 窗口基址的唯一口径在 bbs 里（panic_img_paddr_access_window.vbase()）；
+    // packet 的 panic_phyacc_vbase 只是 init 顺手报的副本。两边不一致 = ABI 漂了，
+    // panic.elf 会按 bbs 的值去访问物理内存 → 不可预测，故 fail-closed。
+    if (pkg->panic_phyacc_vbase != bbs->panic_img_paddr_access_window.vbase())
         init_fatal::halt(SRC_LOC());
 }
 
@@ -390,17 +394,22 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     const uint64_t entry = bbs->panic_img_entry_addr;
     if (root == 0 || entry == 0) park_forever();
 
+    // ── 入口唯一参数（自指）：arg0 = bbs_pa + panic 物理窗 vbase ──
+    //   窗口基址只能从 bbs 里读；panic.elf 拿到 arg0 后先解引用出 bbs，再从
+    //   bbs->panic_img_paddr_access_window.vbase() 反推窗基址与 bbs_pa。
+    //   bbs 页本身在窗里（init 用 window_covers 校验过），所以这个 VA 一定有映射。
+    const uint64_t bbs_va = g_bbs_pa + bbs->panic_img_paddr_access_window.vbase();
+
     const uint64_t tramp = reinterpret_cast<uint64_t>(&panic_trampoline);
+    // 入口只传 arg0：vbase 由 panic.elf 从 bbs 的窗口描述自指推导。
     asm volatile(
         "mov %0, %%rdi\n"
-        "mov %1, %%rsi\n"
-        "mov %2, %%rax\n"
-        "mov %3, %%rcx\n"
-        "jmp *%4\n"
+        "mov %1, %%rax\n"
+        "mov %2, %%rcx\n"
+        "jmp *%3\n"
         :
-        : "r"(static_cast<uint64_t>(g_bbs_pa)),
-          "r"(static_cast<uint64_t>(g_panic_phyacc)),
+        : "r"(bbs_va),
           "r"(root), "r"(entry), "r"(tramp)
-        : "rdi", "rsi", "rax", "rcx", "memory");
+        : "rdi", "rax", "rcx", "memory");
     __builtin_unreachable();
 }

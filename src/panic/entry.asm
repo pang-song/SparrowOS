@@ -2,10 +2,13 @@
 ; entry.asm — panic.elf 入口 / 256 向量 IDT 桩
 ;
 ; 入口约定（蹦床 panic_trampoline 填好再 jmp 过来）：
-;   rdi = bbs_pa（物理地址；经 arg1 窗口换算后读）
-;   rsi = panic 世界物理访问窗口基址（MVP = 0 恒等）
+;   rdi = bbs 的 panic 世界 VA = 物理访问窗基址 + bbs_pa（**唯一**参数 arg0）
 ;   rsp = bbs->panic_stack_top（蹦床已装好）
 ;   CR3 = panic_table 根
+;
+; 窗基址不再是独立参数：panic.elf 从 arg0 处的 bbs 里读出
+; bbs->panic_img_paddr_access_window.vbase()（自指引导，详见 main.cpp），
+; 因此 rsi 不参与约定；panic 世界也没有低端恒等窗（只有蹦床页）。
 ;
 ; 本文件只做三件事：
 ;   1. lgdt（表本身在 C 侧，用 kernel 的 x64_gdtentry 常量拼）+ 远跳重载 CS

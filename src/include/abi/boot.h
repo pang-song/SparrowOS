@@ -97,5 +97,6 @@ struct init_to_kernel_header_v2{
     // bbs 本体自描述（entry/root/window），packet 只穿 bbs 物理地址 + panic
     // 世界物理访问窗口基址两个标量。
     phyaddr_t panic_bbs_pa;          // panic_bbs_t 物理地址（4K 页）
-    vaddr_t   panic_phyacc_vbase;    // panic 世界物理访问窗口 VA 基址
+    vaddr_t   panic_phyacc_vbase;    // 窗口 VA 基址副本（= bbs->..._access_window.vbase()；
+                                     // panic.elf 只收 bbs_pa，此字段供 kernel 侧对账）
 };
