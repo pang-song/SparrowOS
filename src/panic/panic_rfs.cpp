@@ -43,19 +43,22 @@ constexpr uint64_t kSbBytes  = 4096;    // FS_block / superblock 的 4K 语义�
 constexpr uint64_t kProbeBytes = 65536; // 覆盖 512B..64KiB 逻辑块，只分配一次
 
 /**
- * 读 namespace 首块（LBA0 起 4 KiB 语义）到 *out。
+ * 读 namespace 首块（LBA0 起 4 KiB 语义），返回 DMA 缓冲里的 superblock 视图。
  *
  * 设备 LBS < 4K（512e）→ 读 4096/lbs 个块；LBS ≥ 4K（4Kn）→ 读 1 个块，
- * 前 4 KiB 就是 superblock。缓冲是平台 DMA 页（PA 交给驱动，VA 用来拷贝）。
+ * 前 4 KiB 就是 superblock。缓冲是平台 DMA 页（PA 交给驱动，VA 用来解引用）。
+ *
+ * 为什么返回指针而不是拷进调用方的 `RavenSuperblock`：那是 4096B 的结构体，
+ * 放在 panic 栈上等于一帧多吃 4 KiB —— 而调用方（probe）只读几个头部字段，
+ * 用完就丢。指针的有效期到下一次 read_superblock() 为止，这一点由调用点保证。
  */
-bool read_superblock(blk::device* dev, const rfs::dma_mem& buf,
-                     RavenSuperblock* out)
+const RavenSuperblock* read_superblock(blk::device* dev, const rfs::dma_mem& buf)
 {
     const uint32_t bs = dev->logical_block_size();
     if (bs == 0 || (uint64_t)bs > kProbeBytes) {
         rfs::platform_log("%s: bad logical block size %u", dev->name(),
                           (unsigned)bs);
-        return false;
+        return nullptr;
     }
 
     uint64_t count = 1;
@@ -64,7 +67,7 @@ bool read_superblock(blk::device* dev, const rfs::dma_mem& buf,
         if ((kSbBytes % bs) != 0) {
             rfs::platform_log("%s: lbs=%u not a divisor of 4096", dev->name(),
                               (unsigned)bs);
-            return false;
+            return nullptr;
         }
         count = kSbBytes / bs;
         bytes = kSbBytes;
@@ -73,18 +76,17 @@ bool read_superblock(blk::device* dev, const rfs::dma_mem& buf,
         rfs::platform_log("%s: sb probe needs %luB > buffer %luB",
                           dev->name(), (unsigned long)bytes,
                           (unsigned long)buf.bytes);
-        return false;
+        return nullptr;
     }
 
     const blk::result r = dev->read(0, count, buf.pa);
     if (!r.ok()) {
         rfs::platform_log("%s: read LBA0 failed: %s detail=0x%x", dev->name(),
                           blk::status_name(r.code), (unsigned)r.detail);
-        return false;
+        return nullptr;
     }
 
-    __builtin_memcpy(out, buf.va, kSbBytes);
-    return true;
+    return reinterpret_cast<const RavenSuperblock*>(buf.va);
 }
 
 } // namespace
@@ -131,27 +133,28 @@ bool probe(const panic_bbs_t* bbs)
         blk::device* dev = panic_nvme::namespace_at(i);
         if (dev == nullptr) continue;
 
-        RavenSuperblock sb{};
-        if (!read_superblock(dev, buf, &sb)) continue;
+        // 只拿指针、不拷结构体：这一帧在 panic 栈上，4 KiB 的拷贝没有收益。
+        const RavenSuperblock* sb = read_superblock(dev, buf);
+        if (sb == nullptr) continue;
 
-        const bool magic_ok   = (sb.magic[0] == RFS_SB_MAGIC_W0);
-        const bool version_ok = (sb.version == RAVENFS_VERSION);
+        const bool magic_ok   = (sb->magic[0] == RFS_SB_MAGIC_W0);
+        const bool version_ok = (sb->version == RAVENFS_VERSION);
         const bool uuid_ok    = magic_ok && version_ok &&
-                                uuid::equal(sb.uuid, bbs->panic_dump_volume_uuid);
+                                uuid::equal(sb->uuid, bbs->panic_dump_volume_uuid);
 
         rfs::platform_log("%s: bs=%u magic=%u version=%u uuid_match=%u",
                           dev->name(), (unsigned)dev->logical_block_size(),
-                          (unsigned)(magic_ok ? 1 : 0), (unsigned)sb.version,
+                          (unsigned)(magic_ok ? 1 : 0), (unsigned)sb->version,
                           (unsigned)(uuid_ok ? 1 : 0));
 
         if (!uuid_ok) continue;
 
         g_report.matched          = 1;
         g_report.ns_index         = i;
-        g_report.sb_version       = sb.version;
+        g_report.sb_version       = sb->version;
         g_report.sb_block_size    = dev->logical_block_size();
-        g_report.sb_total_blocks  = sb.total_blocks;
-        g_report.sb_world_base_lba = sb.world_base_lba;
+        g_report.sb_total_blocks  = sb->total_blocks;
+        g_report.sb_world_base_lba = sb->world_base_lba;
 
         // 构造 = 挂载：SB 三连验 → 几何 → 位图自检 → inode 数据面 → root inode。
         // 失败时对象处于未挂载态（析构不做 I/O），直接丢弃继续下一个候选。
@@ -169,8 +172,8 @@ bool probe(const panic_bbs_t* bbs)
         g_report.mounted = 1;
         rfs::platform_log("mounted %s (uuid=%s blocks=%lu world_base_lba=%lu)",
                           dev->name(), want_text,
-                          (unsigned long)sb.total_blocks,
-                          (unsigned long)sb.world_base_lba);
+                          (unsigned long)g_report.sb_total_blocks,
+                          (unsigned long)g_report.sb_world_base_lba);
         return true;
     }
 
