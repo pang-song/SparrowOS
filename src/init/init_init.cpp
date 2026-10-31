@@ -9,6 +9,7 @@
 #include "init/util/bsp_identity.h"
 #include "init/util/ring_log.h"
 #include "init/util/init_boot_cfg.h"
+#include "init/rowhammer/rh_config.h"
 #include "init/util/leave_with_log.h"
 #include "init/util/smbios_scan.h"      // Phase 1a：SMBIOS → 平台事实资产
 #include "init/util/hpet_early.h"
@@ -653,6 +654,14 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     if (em.ramfs_base != 0) {
         init_boot_cfg_load(
             (const initramfs_header*)PHYACC_VA(em.ramfs_base));
+
+        // 行锤实验**自己的**参数文件（/raw_hampper_reasearch.cfg）：
+        // 与 boot_cfg 同时机读、但语义完全不同 —— boot_cfg 是启动期契约，
+        // 这份是实验旋钮（网多大/打多久/用哪个变体）。解析成 POD 存起来，
+        // 不保留指向 initramfs 窗口的指针（那块内存的寿命不归我们管）。
+        // 只在 boot_cfg 的总闸为 1 时才可能被真正用到，但读它本身零成本，
+        // 而且"这次启动的参数是什么"越早落定越好。
+        rh_cfg_load((const initramfs_header*)PHYACC_VA(em.ramfs_base));
     }
 
     // ── T2：kernel_tmp_table（新根）+ P2（P1 全量深拷贝）+ P3（私有高半）──

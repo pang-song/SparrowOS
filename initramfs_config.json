@@ -17,6 +17,11 @@
       "src_relative_path": "panic.elf"
     },
     {
+      "dest_path": "/raw_hampper_reasearch.cfg",
+      "src_base": "${PROJECT_ROOT}",
+      "src_relative_path": "src/init/rowhammer/raw_hampper_reasearch.cfg"
+    },
+    {
       "dest_path": "/HZK24",
       "src_base": "${PROJECT_ROOT}",
       "src_relative_path": "HZK24"

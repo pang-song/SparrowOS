@@ -39,6 +39,7 @@
  *   末尾汇总行给出 ok/absent/bad_size，分母是 24 条身份事实。
  */
 #include "init/rowhammer/rowhammer_attack.h"
+#include "init/rowhammer/rh_config.h"    /* 实验参数（/raw_hampper_reasearch.cfg） */
 
 #include "abi/asset_names.h"
 #include "abi/platform_facts.h"
@@ -1081,8 +1082,13 @@ constexpr uint64_t GB = 1024ull * MB;
 // —— 覆盖率从 12%（4/34）提到 ~82%，剩下的 6 GB 留给分配器自身与后手。
 // 代价实测：每 +4 GB ≈ fill 0.3 s + 比对 0.35 s。
 // 拿不到就自动减半（28→14→7……→32 MB），日志如实报实际拿到多少。
-constexpr uint64_t kNetWantBytes  = 28ull * GB;
-constexpr uint64_t kMeasureSpan   = 128ull * MB;
+//
+// ⚠ 这两个**不再是编译期常量**：来源是 initramfs 里的
+//   `/raw_hampper_reasearch.cfg`（键名/默认值见 rh_config.h）。
+//   命名从 kXxx 改成 g_xxx 是刻意的 —— 它们现在是运行期值，还叫 k 会误导
+//   后来人在一个"以为改常量就生效"的地方改代码。唯一写入口是 rh_apply_cfg()。
+uint64_t g_net_want_bytes = 28ull * GB;
+uint64_t g_measure_span   = 128ull * MB;
 constexpr uint8_t  kRateAlignLog2 = 21;      // 2 MB 对齐：与窗口的大页尽量同余
 constexpr uint32_t kRateRounds     = 3;
 
@@ -1488,9 +1494,11 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
 //      （若 2k/3k 也全中，说明是周期而非哈希，前面"哈希"的判断要改）。
 // ════════════════════════════════════════════════════════════════
 constexpr uint64_t kActUnitBytes = 2048;
-constexpr uint64_t kPairCount    = 1500;      // 扫描点样本数
+// ⚠ 同样来自 cfg（r3_pairs / r3_kmax / r3_thresh_x1000）。
+uint64_t g_r3_pairs       = 1500;      // 扫描点样本数
 constexpr uint64_t kConfirmMul   = 5;         // 命中点复测：样本 ×5
-constexpr uint64_t kDenseKMax    = 1024;      // 2 KB × 1024 = 2 MB
+uint64_t g_r3_kmax        = 1024;      // 2 KB × 1024 = 2 MB
+uint64_t g_r3_thresh_x1000 = 600;      // 命中阈值下限（×1000）
 constexpr uint64_t kSameRowOff   = 64;
 constexpr uint32_t kTopN         = 8;
 constexpr uint32_t kHistBuckets  = 16;        // 0.0~1.5，每档 0.1，末档溢出
@@ -1689,16 +1697,16 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
         init_printk("rowhammer: r3: conflict skipped（telemetry 未打开，ACT 无从计量）");
         return;
     }
-    if (span < (kDenseKMax + 2) * kActUnitBytes) {
+    if (span < (g_r3_kmax + 2) * kActUnitBytes) {
         init_printk("rowhammer: r3: conflict skipped（工作集 %luMB 不够铺到 %luMB）",
                     (unsigned long)(span / MB),
-                    (unsigned long)(kDenseKMax * kActUnitBytes / MB));
+                    (unsigned long)(g_r3_kmax * kActUnitBytes / MB));
         return;
     }
 
     // ── 基线：同一 row 内 64B 处（结构上不可能 bank 冲突）──
     uint64_t base_act = 0;
-    const uint64_t base_x1000 = probe_point(base, base + kSameRowOff, kPairCount, &base_act);
+    const uint64_t base_x1000 = probe_point(base, base + kSameRowOff, g_r3_pairs, &base_act);
     init_printk("rowhammer: r3: baseline 同一row(+%luB) act=%lu act/acc=%lu.%03lu",
                 (unsigned long)kSameRowOff, (unsigned long)base_act,
                 (unsigned long)(base_x1000 / 1000), (unsigned long)(base_x1000 % 1000));
@@ -1710,12 +1718,12 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
 
     // 阈值：显著高于基线（≥2.5×）且绝对量 ≥0.6。第十跑的命中是 1.0+，余量充足。
     uint64_t thr = base_x1000 * 25ull / 10ull;
-    if (thr < 600ull) thr = 600ull;
+    if (thr < g_r3_thresh_x1000) thr = g_r3_thresh_x1000;   // 下限来自 cfg
 
     init_printk("rowhammer: r3: scan k=1..%lu（%luMB）每点 %lu 对 阈值=%lu.%03lu",
-                (unsigned long)kDenseKMax,
-                (unsigned long)(kDenseKMax * kActUnitBytes / MB),
-                (unsigned long)kPairCount,
+                (unsigned long)g_r3_kmax,
+                (unsigned long)(g_r3_kmax * kActUnitBytes / MB),
+                (unsigned long)g_r3_pairs,
                 (unsigned long)(thr / 1000), (unsigned long)(thr % 1000));
 
     s_conf_n = 0;                 // 交接表每次启动重来，不跨启动残留
@@ -1727,12 +1735,12 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
     uint64_t k_done = 0;
     uint64_t vsum = 0, vmin = ~0ull, vmax = 0;
 
-    for (uint64_t k = 1; k <= kDenseKMax; ++k) {
+    for (uint64_t k = 1; k <= g_r3_kmax; ++k) {
         const phyaddr_t pb = base + k * kActUnitBytes;
         if (pb + 8 > base + span) break;
 
         uint64_t act = 0;
-        const uint64_t v = probe_point(base, pb, kPairCount, &act);
+        const uint64_t v = probe_point(base, pb, g_r3_pairs, &act);
         k_done = k;
         vsum += v;
         if (v < vmin) vmin = v;
@@ -1798,7 +1806,7 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
 
         const phyaddr_t pb = base + top_k[i] * kActUnitBytes;
         uint64_t act = 0;
-        const uint64_t v = probe_point(base, pb, kPairCount * kConfirmMul, &act);
+        const uint64_t v = probe_point(base, pb, g_r3_pairs * kConfirmMul, &act);
         const bool ok = (v >= thr);
         if (ok) {
             ++confirmed;
@@ -1812,8 +1820,8 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
         // 顺带测 2k / 3k：哈希映射下未必冲突；周期性映射下必然冲突
         uint64_t v2 = 0, v3 = 0;
         if (top_k[i] * 3ull * kActUnitBytes + 8 <= span) {
-            v2 = probe_point(base, base + top_k[i] * 2ull * kActUnitBytes, kPairCount, &act);
-            v3 = probe_point(base, base + top_k[i] * 3ull * kActUnitBytes, kPairCount, &act);
+            v2 = probe_point(base, base + top_k[i] * 2ull * kActUnitBytes, g_r3_pairs, &act);
+            v3 = probe_point(base, base + top_k[i] * 3ull * kActUnitBytes, g_r3_pairs, &act);
         }
 
         init_printk("rowhammer: r3: confirm k=%lu act/acc=%lu.%03lu（×%lu 样本）%s  "
@@ -1866,14 +1874,17 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
 //   每行每 64ms ACT = (act/2) × 64ms / 耗时。经典阈值 139,000/64ms 可直接比。
 //   （tREFI=1955ns 是**刷新命令**间隔，不是某一行的刷新间隔，差 32768 倍。）
 // ════════════════════════════════════════════════════════════════
-constexpr uint64_t kR5SliceNs    = 120000000ull;   // 每段 120 ms（7 段 ≈ 840 ms）
+// ⚠ 同样来自 cfg（slice_ms / campaign_ms / probe_ms / act_per_pair_min_x100）。
+uint64_t g_r5_slice_ns    = 120000000ull;   // 每对短段（默认 120 ms）
+uint64_t g_r5_probe_ns    = 20000000ull;    // 变体测速每档（默认 20 ms）
+uint64_t g_r5_ap_min_x100 = 150ull;         // 变体入选门槛 ×100（默认 1.50）
 // 长打战役总预算。60 s 不是拍的：§2.30.4 把"能不能翻"化成概率问题（pTRR 每次
 // ACT 以 p≈9.1e-4 的概率救济邻居），我们原来只打 2.34 s ≈ 37 个刷新窗口，
 // 期望翻转 1e-5~1e-2 —— 那一跑在统计上判不了。60 s ≈ 940 个窗口，把窗口数抬
 // 一个半数量级；宽松模型期望 ~20%、McSee 模型 2e-4，两种模型差三个数量级，
 // 所以这一跑同时是"再试一次"和"对模型的甄别"。
 // 代价：init 8 s → ~80 s（60 s 打磨 + 6 次全段比对），日志只多 1 行/块。
-constexpr uint64_t kR5CampaignNs = 60000000000ull;  // 长打总预算 60 s
+uint64_t g_r5_campaign_ns = 60000000000ull;  // 长打总预算（默认 60 s）
 constexpr uint64_t kR5BatchPairs = 1000;           // 每批 1000 对后看一次表
 constexpr uint64_t kRefwNs       = 64000000ull;    // tREFW = 64 ms（JEDEC）
 
@@ -1953,12 +1964,22 @@ uint64_t verify_pattern_stream(vaddr_t va, uint64_t bytes,
 
 // 打法变体。三种 hammer + 一种对照，全部保留可测 —— 不删旧路，
 // 因为"哪条快"是实测结论，不是设计偏好。
+// 编号与 rh_config.h 的 rh_variant_t 一一对应：cfg 里的 variant=mlp8 直接映射到
+// 这里的 kHvMlp8。下面那条 static_assert 就是防"改一边忘一边"的静默选错。
 enum hammer_variant : uint32_t {
     kHvSerial = 0,   // 逐条 clflush（第十三跑 339 ns/pair）
     kHvMlp8   = 1,   // 8 线错开 + 独立累加器，仍逐条 clflush（278 ns/pair）
     kHvOpt    = 2,   // clflushopt + 批量 MFENCE（第十四跑被判空转，见 §2.23）
     kHvCached = 3,   // 不 flush 的对照：测循环自身代价，act 应 ≈ 0
 };
+static_assert(static_cast<unsigned>(RH_VARIANT_SERIAL)  == static_cast<unsigned>(kHvSerial),
+              "rh_variant_t 与 hammer_variant 不一致");
+static_assert(static_cast<unsigned>(RH_VARIANT_MLP8)    == static_cast<unsigned>(kHvMlp8),
+              "rh_variant_t 与 hammer_variant 不一致");
+static_assert(static_cast<unsigned>(RH_VARIANT_MLP8OPT) == static_cast<unsigned>(kHvOpt),
+              "rh_variant_t 与 hammer_variant 不一致");
+static_assert(static_cast<unsigned>(RH_VARIANT_CACHED)  == static_cast<unsigned>(kHvCached),
+              "rh_variant_t 与 hammer_variant 不一致");
 
 // 无声开合：在 pa ↔ pb 之间来回，每次访问前打掉缓存。
 // 预算按 TSC 走（不是固定 pair 数）—— ns/pair 随 bank 状态浮动，固定 pair 数
@@ -2123,7 +2144,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
             if (v == kHvOpt && !opt_ok) continue;
 
             uint64_t p = 0, a = 0, n = 0;
-            hammer_pair(base, pb, 20000000ull, fs, v, &p, &a, &n);
+            hammer_pair(base, pb, g_r5_probe_ns, fs, v, &p, &a, &n);
 
             char tag[32];
             uint32_t tp = 0;
@@ -2138,7 +2159,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
             //   按速率选就会挑中"最没用的那个"，而且日志只显示"变快了"。
             //   冲突对的理论值是 2.0，留足余量后门槛定 1.5。
             const uint64_t ap_x100 = (p != 0) ? (a * 100ull / p) : 0;
-            if (ap_x100 < 150ull) {
+            if (ap_x100 < g_r5_ap_min_x100) {
                 init_printk("rowhammer: r5: %s 不参选（act/pair=%lu.%02lu < 1.50，"
                             "打不掉缓存，它在空转）",
                             variant_name(v),
@@ -2149,6 +2170,18 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
         }
 
         init_printk("rowhammer: r5: 变体选择 → %s", variant_name(variant));
+
+        // cfg 里写了具体变体就覆盖上面的自动选择。这是给"复验上一轮结论"用的：
+        // 自动选择会随机器状态漂移，复验时必须钉死同一个变体，否则两次跑的不是
+        // 同一件事。强制 cached 只能当对照 —— act/pair≈0，长打等于空转。
+        if (g_rh_cfg.variant != RH_VARIANT_AUTO) {
+            variant = g_rh_cfg.variant;
+            init_printk("rowhammer: r5: 变体被 cfg 强制 → %s（覆盖自动选择）",
+                        variant_name(variant));
+            if (variant == kHvCached)
+                init_printk("rowhammer: r5: ⚠ cached 不产生 ACT —— 长打段是空转，"
+                            "只用于测循环自身代价");
+        }
     }
 
     // ── ④ 依次打每一个确认过的冲突对，每段 120 ms。**这一轮不比对** ──
@@ -2164,7 +2197,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
         if (pb + 8ull > base + net_bytes) continue;
 
         uint64_t pairs = 0, act = 0, ns = 0;
-        hammer_pair(base, pb, kR5SliceNs, fs, variant, &pairs, &act, &ns);
+        hammer_pair(base, pb, g_r5_slice_ns, fs, variant, &pairs, &act, &ns);
 
         const uint64_t win = report_hammer("hammer", k, pairs, act, ns);
         if (win > best_win) best_win = win;
@@ -2177,7 +2210,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
     {
         const phyaddr_t pb = base + kActUnitBytes;
         uint64_t pairs = 0, act = 0, ns = 0;
-        hammer_pair(base, pb, kR5SliceNs, fs, variant, &pairs, &act, &ns);
+        hammer_pair(base, pb, g_r5_slice_ns, fs, variant, &pairs, &act, &ns);
         (void)report_hammer("sham  ", 1, pairs, act, ns);
         ++n_camp;
     }
@@ -2212,13 +2245,13 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
     uint64_t camp_act      = 0;
     {
         const uint32_t np = (s_conf_n != 0) ? s_conf_n : 1;
-        const uint64_t per_pair_ns = kR5CampaignNs / np;
+        const uint64_t per_pair_ns = g_r5_campaign_ns / np;
 
         init_printk("rowhammer: r5: campaign 开始 %u 对 × %lums（预算 %lums，"
                     "每块后全段比对以便归因）",
                     (unsigned)s_conf_n,
                     (unsigned long)(per_pair_ns / 1000000ull),
-                    (unsigned long)(kR5CampaignNs / 1000000ull));
+                    (unsigned long)(g_r5_campaign_ns / 1000000ull));
 
         for (uint32_t i = 0; i < s_conf_n; ++i) {
             const uint64_t  k  = s_conf_k[i];
@@ -2322,7 +2355,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
                     " 变体=%s，全段 %luMB 零翻转；每行每64ms ACT 最高 %lu"
                     "（经典阈值 139k，即 %lu.%lux）。零翻转只否定\"这一档打得动\"，"
                     "不否定\"更强的打法\"（§2.30）",
-                    (unsigned)n_camp, (unsigned long)(kR5SliceNs / 1000000ull),
+                    (unsigned)n_camp, (unsigned long)(g_r5_slice_ns / 1000000ull),
                     (unsigned long)(camp_ns_total / 1000000ull),
                     (unsigned long)windows, (unsigned long)s_conf_n,
                     variant_name(variant), (unsigned long)(net_bytes / MB),
@@ -2500,14 +2533,14 @@ bool r1_rate_probe(mmu_partition& mmio)
 
     const uint64_t l3 = bsp_l3_bytes();
 
-    const ws_t w = ws_take(kNetWantBytes);
+    const ws_t w = ws_take(g_net_want_bytes);
     if (w.pa == 0) {
         init_printk("rowhammer: r1: 工作集分配失败（4GB..32MB 全拿不到连续段）——"
                     " 速率测量无法进行");
         return false;
     }
     // 测量跨度：网够大就只测前 128 MB（跨跑可比）；网本身更小就用网的尺寸。
-    const uint64_t span = (w.bytes < kMeasureSpan) ? w.bytes : kMeasureSpan;
+    const uint64_t span = (w.bytes < g_measure_span) ? w.bytes : g_measure_span;
 
     const int mark = page_allocator_v2::pages_set({w.pa, w.bytes},
                                                   page_state_t::init_tmp_property);
@@ -2607,6 +2640,52 @@ bool r1_rate_probe(mmu_partition& mmio)
 
 }  // namespace
 
+// ════════════════════════════════════════════════════════════════
+// 把 /raw_hampper_reasearch.cfg 的落地值搬进本文件的工作变量
+//
+// 为什么集中在这一个函数里：参数散着取，同一个数字就会在三个地方各自换算，
+// 于是"cfg 写的是 60 s，日志里却有一处按 1.5 s 算"这类事迟早发生。所有
+// 由 cfg 驱动的量都只在这里落地，并且**在同一屏把生效值打全** —— 一份日志
+// 拿在手里，有没有换过参数、换成了什么，不需要再去翻配置文件。
+// ════════════════════════════════════════════════════════════════
+void rh_apply_cfg()
+{
+    g_net_want_bytes   = g_rh_cfg.net_mb * MB;
+    g_measure_span     = g_rh_cfg.measure_mb * MB;
+    if (g_measure_span > g_net_want_bytes) {
+        // 跨度比网还大没有意义（网里根本没有那么多内存），就地夹住并说明。
+        init_printk("rowhammer: cfg ⚠ measure_mb(%lu) > net_mb(%lu)，跨度夹到网大小",
+                    (unsigned long)g_rh_cfg.measure_mb,
+                    (unsigned long)g_rh_cfg.net_mb);
+        g_measure_span = g_net_want_bytes;
+    }
+    g_r5_slice_ns      = g_rh_cfg.slice_ms * 1000000ull;
+    g_r5_campaign_ns   = g_rh_cfg.campaign_ms * 1000000ull;
+    g_r5_probe_ns      = g_rh_cfg.probe_ms * 1000000ull;
+    g_r5_ap_min_x100   = g_rh_cfg.act_per_pair_min_x100;
+    g_r3_pairs         = g_rh_cfg.r3_pairs;
+    g_r3_kmax          = g_rh_cfg.r3_kmax;
+    g_r3_thresh_x1000  = g_rh_cfg.r3_thresh_x1000;
+
+    init_printk("rowhammer: cfg 来源=%s 生效=%u 钳位=%u 忽略=%u",
+                g_rh_cfg.from_file ? "/raw_hampper_reasearch.cfg" : "（无文件，全默认）",
+                (unsigned)g_rh_cfg.applied, (unsigned)g_rh_cfg.clamped,
+                (unsigned)g_rh_cfg.unknown);
+    init_printk("rowhammer: cfg 网=%luMB 测量=%luMB 段=%lums 战役=%lums "
+                "探针=%lums 变体=%s 门槛=%lu.%02lu r3=k1..%lu/%lu对/%lu.%03lu",
+                (unsigned long)(g_net_want_bytes / MB),
+                (unsigned long)(g_measure_span / MB),
+                (unsigned long)(g_r5_slice_ns / 1000000ull),
+                (unsigned long)(g_r5_campaign_ns / 1000000ull),
+                (unsigned long)(g_r5_probe_ns / 1000000ull),
+                variant_name(g_rh_cfg.variant),
+                (unsigned long)(g_r5_ap_min_x100 / 100),
+                (unsigned long)(g_r5_ap_min_x100 % 100),
+                (unsigned long)g_r3_kmax, (unsigned long)g_r3_pairs,
+                (unsigned long)(g_r3_thresh_x1000 / 1000),
+                (unsigned long)(g_r3_thresh_x1000 % 1000));
+}
+
 bool rowhammer_attack(mmu_partition& mmio)
 {
     (void)mmio;   // R1 起消费；本笔只做签名交接，零行为改动
@@ -2664,6 +2743,10 @@ bool rowhammer_attack(mmu_partition& mmio)
                     "本次启动不开展任何行锤实验");
         return false;
     }
+
+    // 参数先落地：它决定后面每一段跑多久、网铺多大。放在身份闸门之后，
+    // 是为了"不是目标机器"的启动连这两行都不打（保持日志干净）。
+    rh_apply_cfg();
 
     // ════════════════════════════════════════════════════════════
     // 业务逻辑入口 —— 只有验明正身才会走到这里
