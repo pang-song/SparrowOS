@@ -1,9 +1,10 @@
 /**
- * rowhammer_identity.cpp — Row Hammer 研究（init 侧）· 用资产表里的固件事实验明正身
+ * rowhammer_attack.cpp — Row Hammer 实体机攻击（init 侧）· 业务入口
  *
  * 本回合的边界（刻意收得很窄）
  * ----------------------------
  *   只读资产表、只打印。不读 MCHBAR、不碰 EFI 配置表、不改任何资产、不做判定。
+ *   （函数本身是攻击业务入口；验明正身那一步紧接着在这条链上加。）
  *   SMBIOS 表本身早在 Phase 1a 就被 smbios_scan 解析成 24 条资产了，这里若再去
  *   摸 EFI 内存，等于把"事实只有一个来源"的纪律破掉（而且那块内存 Phase 1b 已回收）。
  *
@@ -26,7 +27,7 @@
  *   资产在但内容为空 → 打印 ""（固件确实没填，不是我们没读到）
  *   末尾汇总行给出 ok/absent/bad_size，分母是 24 条身份事实。
  */
-#include "init/rowhammer/rowhammer_identity.h"
+#include "init/rowhammer/rowhammer_attack.h"
 
 #include "abi/asset_names.h"
 #include "abi/platform_facts.h"
@@ -298,7 +299,7 @@ void report_dram(tally_t& t)
 
 }  // namespace
 
-void rowhammer_identity_report()
+void rowhammer_attack()
 {
     init_printk("rowhammer: ==== identity: firmware self-report "
                 "(SMBIOS snapshot from init Phase 1a) ====");

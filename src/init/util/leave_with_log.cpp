@@ -18,7 +18,7 @@
 #include "init/kernel_mmu.h"           /* g_phy_window_vbase */
 #include "init/init_asset_registry.h"  /* g_asset_registry：kernel 四段 / GS 复合体 */
 #include "abi/asset_names.h"           /* asset_names::kernel_* / gs_complexes */
-#include "init/rowhammer/rowhammer_identity.h"  /* 落盘前行锤研究的身份取证 */
+#include "init/rowhammer/rowhammer_attack.h"  /* 行锤攻击业务入口（sink 之前） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -95,7 +95,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     //   放在 sink 之前是设计方定的位置：sink 把整条 ring 写成
     //   init_log_<salt>.txt，于是设备身份与后续实验结果落在同一份文件里。
     //   本函数只读资产表、只打印，读不到也不影响启动。
-    rowhammer_identity_report();
+    rowhammer_attack();
 
     /* 上面这一步又往 ring 里写了若干条记录；header 里的里程/条数快照必须跟着
      * 刷新 —— 否则读回方按 mileage 重建环形顺序时，会把这些新记录当成
