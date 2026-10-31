@@ -1477,6 +1477,15 @@ constexpr uint64_t kSameRowOff   = 64;
 constexpr uint32_t kTopN         = 8;
 constexpr uint32_t kHistBuckets  = 16;        // 0.0~1.5，每档 0.1，末档溢出
 
+// ── R3 → R5 的交接：确认过的冲突点（同 bank、不同 row）──────
+//    **不硬编码 k**：第十一跑命中的 324/327/641/642/965/966 只是这一次启动、
+//    这一段工作集上的结果。R5 要用的是"本次启动扫出来的那一批"，写死就等于
+//    把一次观测当成机器的属性 —— 换一根内存条就全错。
+constexpr uint32_t kMaxConfirms  = 8;
+uint64_t s_conf_k[kMaxConfirms]  = { 0 };
+uint64_t s_conf_v[kMaxConfirms]  = { 0 };
+uint32_t s_conf_n                = 0;
+
 static inline void flush_line(const void* p)
 {
     asm volatile("clflush (%0)" :: "r"(p) : "memory");
@@ -1546,6 +1555,8 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
                 (unsigned long)(kDenseKMax * kActUnitBytes / MB),
                 (unsigned long)kPairCount,
                 (unsigned long)(thr / 1000), (unsigned long)(thr % 1000));
+
+    s_conf_n = 0;                 // 交接表每次启动重来，不跨启动残留
 
     uint32_t hist[kHistBuckets] = { 0 };
     uint64_t top_k[kTopN]  = { 0 };
@@ -1627,7 +1638,14 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
         uint64_t act = 0;
         const uint64_t v = probe_point(base, pb, kPairCount * kConfirmMul, &act);
         const bool ok = (v >= thr);
-        if (ok) ++confirmed;
+        if (ok) {
+            ++confirmed;
+            if (s_conf_n < kMaxConfirms) {
+                s_conf_k[s_conf_n] = top_k[i];
+                s_conf_v[s_conf_n] = v;
+                ++s_conf_n;
+            }
+        }
 
         // 顺带测 2k / 3k：哈希映射下未必冲突；周期性映射下必然冲突
         uint64_t v2 = 0, v3 = 0;
@@ -1651,6 +1669,231 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
                 (confirmed != 0)
                     ? "同 bank 配对成立，可进 R5 布点"
                     : "本轮无确认点 —— 扩到 k=1..8192 或提高每点样本后再判");
+}
+
+// ════════════════════════════════════════════════════════════════
+// R5 —— 无声行锤 + 全场翻转检查（第一刀：只问"会不会翻"，不问"怎么翻"）
+//
+// 前置：R3 已经把"哪两个地址同 bank 不同 row"扫出来了（`s_conf_*`）。
+// 这一步不再做任何地址推理，只做一件事：
+//   **拿那对地址反复开合行，然后逐字节问整段内存"你变了没有"。**
+//
+// 三个设计选择，每个都有理由：
+//
+// ① **受害者不预先指定**，全段 128 MB 逐字比对。
+//    行锤的受害者是"被反复开合那两条 row 在 DRAM 阵列里的邻居"，而我们
+//    **不知道邻居的物理地址**（bank 是地址位哈希，见 §2.16）。既然算不出来，
+//    就不要假装能算：写入已知图案 → 打 → 全段比对，翻在哪一行都会被抓到，
+//    而且能报出确切偏移。这比"猜一个受害者再测"强得多，也更诚实。
+//
+// ② **图案由地址推导，不用固定值**。
+//    v[i] = mix64(i)。比对时可以独立重算期望值，不需要第二份副本；
+//    而且翻转能定位到具体字、具体位（打印 xor 掩码）。
+//
+// ③ **对照组用同一个 base、一个不冲突的间距，跑同样多的时长**。
+//    判据不是"翻了没有"，而是"冲突对 与 非冲突对 的翻转数差异"。
+//    如果两边都翻，那是我们自己的写入/读取或背景干的，不是行锤；
+//    只有冲突对翻，才谈得上行锤成立。**没有这个对照，0 翻转也说明不了
+//    这台机器抗锤** —— 只能说"我们没打中"。
+//
+// 计量：每段都打 ACT 数与 ACT/s，并换算"每个刷新窗内的 ACT 数"
+// （tREFI 取 §2.6 实测 1.955 µs = 5460 tCK × 358 ps；换机器必须重测）。
+// 这个数才是与"能不能翻"直接对应的物理量：经典结论要求每个刷新窗内对
+// 同一 row 施加 10~100 次开合，低于它就不该指望翻转。
+// ════════════════════════════════════════════════════════════════
+constexpr uint64_t kR5SliceNs    = 120000000ull;   // 每段 120 ms（7 段 ≈ 840 ms）
+constexpr uint64_t kR5BatchPairs = 1000;           // 每批 1000 对后看一次表
+constexpr uint64_t kRefiNs       = 1955;           // §2.6 实测 tREFI（2× 刷新）
+
+// splitmix64：i → 伪随机 64 位。只要求"由下标唯一确定、位分布均匀"，
+// 不要求密码学强度 —— 目的是让任意一位翻转都能被单独看见。
+inline uint64_t mix64(uint64_t x)
+{
+    x += 0x9E3779B97F4A7C15ull;
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x;
+}
+
+void fill_pattern(vaddr_t va, uint64_t bytes)
+{
+    volatile uint64_t* p = reinterpret_cast<volatile uint64_t*>(va);
+    const uint64_t n = bytes / 8ull;
+    for (uint64_t i = 0; i < n; ++i) p[i] = mix64(i);
+}
+
+// 逐字比对整段内存。**每条 cache line 前 clflush**：不清的话读到的是我们
+// 自己刚写进去的缓存副本，翻转会被缓存原封不动地藏起来。
+// 返回不一致字数；first_off / first_diff 给出第一个不一致的字节偏移与 xor 掩码。
+uint64_t verify_pattern(vaddr_t va, uint64_t bytes,
+                        uint64_t* first_off, uint64_t* first_diff)
+{
+    volatile uint64_t* p = reinterpret_cast<volatile uint64_t*>(va);
+    const uint64_t n = bytes / 8ull;
+    uint64_t bad = 0;
+    bool     got_first = false;
+
+    for (uint64_t i = 0; i < n; i += 8ull) {
+        flush_line(reinterpret_cast<const void*>(va + i * 8ull));
+        const uint64_t lim = (i + 8ull < n) ? (i + 8ull) : n;
+        for (uint64_t j = i; j < lim; ++j) {
+            const uint64_t want = mix64(j);
+            const uint64_t got  = p[j];
+            if (got != want) {
+                ++bad;
+                if (!got_first) {
+                    got_first   = true;
+                    *first_off  = j * 8ull;
+                    *first_diff = got ^ want;
+                }
+            }
+        }
+    }
+    return bad;
+}
+
+// 无声开合：在 pa ↔ pb 之间来回，每次访问前 clflush 掉两条线。
+// 预算按 TSC 走（不是固定 pair 数）—— ns/pair 随 bank 状态浮动，固定 pair 数
+// 会让"同样工作量"的对照变成不同工作量。
+void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
+                 uint64_t* out_pairs, uint64_t* out_act, uint64_t* out_ns)
+{
+    const uint64_t budget_ticks = (budget_ns * 1000000ull) / fs;
+
+    (void)ping_pong(pa, pb, 64);                  // 预热：把行状态推到稳态
+
+    const uint64_t a0 = act_total();
+    const uint64_t t0 = init_tsc_now();
+    uint64_t pairs = 0;
+    uint64_t t     = t0;
+    while (t - t0 < budget_ticks) {
+        (void)ping_pong(pa, pb, kR5BatchPairs);
+        pairs += kR5BatchPairs;
+        t = init_tsc_now();
+    }
+    const uint64_t a1 = act_total();
+
+    *out_pairs = pairs;
+    *out_act   = (a1 >= a0) ? (a1 - a0) : 0;
+    *out_ns    = init_tsc_to_ns(t - t0);
+}
+
+// 一段结束的结算行。三个数各回答一个问题：
+//   act/pair   → 这一对**真的在冲突**吗（≈2.0 才是一对两 ACT；≤0.5 说明不是同 bank）
+//   ACT/s      → 实际打得多快（含 clflush 串行化的代价）
+//   单行窗内ACT → 与"能不能翻"直接对应的物理量：每个刷新窗里，**同一条 row**
+//                被开合几次。用 pair 速率而不是总 ACT 速率算（每个 pair 里
+//                两条 row 各得一次 ACT，总速率是它的两倍，直接拿会虚高一倍）。
+void report_hammer(const char* tag, uint64_t k, uint64_t pairs,
+                   uint64_t act, uint64_t ns)
+{
+    const uint64_t hz      = (ns != 0) ? (act * 1000000000ull / ns) : 0;
+    const uint64_t row_hz  = (ns != 0) ? (pairs * 1000000000ull / ns) : 0;
+    const uint64_t per_win = (row_hz * kRefiNs) / 1000000000ull;
+    const uint64_t ap_x100 = (pairs != 0) ? (act * 100ull / pairs) : 0;
+
+    init_printk("rowhammer: r5: %s k=%lu pair=%lu act=%lu act/pair=%lu.%02lu "
+                "ACT/s=%lu.%luM 单行窗内ACT=%lu ns=%lu",
+                tag, (unsigned long)k, (unsigned long)pairs, (unsigned long)act,
+                (unsigned long)(ap_x100 / 100), (unsigned long)(ap_x100 % 100),
+                (unsigned long)(hz / 1000000ull),
+                (unsigned long)((hz / 100000ull) % 10ull),
+                (unsigned long)per_win, (unsigned long)(ns / 1000000ull));
+}
+
+void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
+{
+    if (!s_telemetry_ok) {
+        init_printk("rowhammer: r5: hammer skipped（telemetry 未打开，ACT 无从计量）");
+        return;
+    }
+    if (s_conf_n == 0) {
+        init_printk("rowhammer: r5: hammer skipped（本轮没有确认过的同 bank 配对，"
+                    "不打无坐标的锤）");
+        return;
+    }
+    if (fs == 0) {
+        init_printk("rowhammer: r5: hammer skipped（TSC 不可信，预算无从计时）");
+        return;
+    }
+
+    const vaddr_t va = PHYACC_VA(base);
+
+    // ── 写入已知图案，先自证"比对器本身是对的" ──
+    //   第一次比对必须为 0。不为 0 说明写入/比对/缓存失效三者之一有问题，
+    //   那后面所有"0 翻转"都没有意义 —— 直接作废，不硬着头皮往下打。
+    fill_pattern(va, span);
+    uint64_t off0 = 0, dif0 = 0;
+    const uint64_t pre_bad = verify_pattern(va, span, &off0, &dif0);
+    init_printk("rowhammer: r5: pattern 写入 %luMB 自检 不一致=%lu%s",
+                (unsigned long)(span / MB), (unsigned long)pre_bad,
+                (pre_bad == 0) ? "" : "  ← 比对器自身有问题，本段 R5 作废");
+    if (pre_bad != 0) {
+        init_printk("rowhammer: r5: 自检失败（首个不一致 off=0x%lx xor=0x%lx）"
+                    "—— 不做任何翻转结论",
+                    (unsigned long)off0, (unsigned long)dif0);
+        return;
+    }
+
+    // ── 依次打每一个确认过的冲突对，每段结束立刻全段比对 ──
+    uint32_t n_camp   = 0;
+    uint64_t total_bad = 0;
+
+    for (uint32_t i = 0; i < s_conf_n; ++i) {
+        const uint64_t k   = s_conf_k[i];
+        // 与 R3 测量时**同一个地址**（不加偏移）：R5 打的就是刚被测过的那一对。
+        const phyaddr_t pb = base + k * kActUnitBytes;
+        if (pb + 8ull > base + span) continue;
+
+        uint64_t pairs = 0, act = 0, ns = 0;
+        hammer_pair(base, pb, kR5SliceNs, fs, &pairs, &act, &ns);
+
+        uint64_t off = 0, dif = 0;
+        const uint64_t bad = verify_pattern(va, span, &off, &dif);
+        total_bad += bad;
+        ++n_camp;
+
+        report_hammer("hammer", k, pairs, act, ns);
+        init_printk("rowhammer: r5: flip   k=%lu 新增不一致=%lu%s",
+                    (unsigned long)k, (unsigned long)bad,
+                    (bad == 0) ? "" : "  ← 翻转");
+        if (bad != 0)
+            init_printk("rowhammer: r5: flip   k=%lu 首个不一致 off=0x%lx xor=0x%lx",
+                        (unsigned long)k, (unsigned long)off, (unsigned long)dif);
+    }
+
+    // ── 对照：同一个 base，配一个**不冲突**的间距（k=1），同样时长 ──
+    //   k=1 的 act/acc 在 R3 里量到 0.25 量级（≈基线），即不同 bank。
+    //   它拿到的 ACT 数会少一个数量级 —— 这本身就是"锤子确实落在同一 bank"的
+    //   反证：如果真的锤了，ACT 数必须接近每个 pair 一次。
+    {
+        const phyaddr_t pb = base + kActUnitBytes;          // 与 R3 的 k=1 同一个点
+        uint64_t pairs = 0, act = 0, ns = 0;
+        hammer_pair(base, pb, kR5SliceNs, fs, &pairs, &act, &ns);
+
+        uint64_t off = 0, dif = 0;
+        const uint64_t bad = verify_pattern(va, span, &off, &dif);
+        total_bad += bad;
+        ++n_camp;
+
+        report_hammer("sham  ", 1, pairs, act, ns);
+        init_printk("rowhammer: r5: sham   flip 新增不一致=%lu%s",
+                    (unsigned long)bad, (bad == 0) ? "" : "  ← 对照也翻，可疑");
+    }
+
+    // ── 结论行：只报事实，不报愿望 ──
+    if (total_bad == 0) {
+        init_printk("rowhammer: r5: 结论 %u 段（含 1 段 sham 对照）× %lums 冲突开合，"
+                    "全段 %luMB 零翻转 → 本打法在本机 2× 刷新下打不死；"
+                    "这**不等于**抗锤，只说明窗内 ACT 数还不够",
+                    (unsigned)n_camp, (unsigned long)(kR5SliceNs / 1000000ull),
+                    (unsigned long)(span / MB));
+    } else {
+        init_printk("rowhammer: r5: 结论 累计不一致=%lu 字 —— 出现翻转，"
+                    "下一步逐段复现并定位（off 见上）",
+                    (unsigned long)total_bad);
+    }
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -1887,6 +2130,11 @@ bool r1_rate_probe(mmu_partition& mmio)
         // ── R3 开门：A→B→A 冲突探测（bank 指纹）──
         //   必须在 sweep 之后：它依赖"一次 ACT ≈ 2 KB"这个刚被量出来的常数。
         r3_conflict_probe(w.pa, w.bytes);
+
+        // ── R5 第一刀：拿 R3 扫出来的配对真打，然后全段查翻转 ──
+        //   必须在 R3 之后（要它的配对）、在归还工作集之前（要这段内存）。
+        //   窗口内全程不打印，结果在每段结束时落 ring。
+        r5_hammer_check(w.pa, w.bytes, fs);
     }
 
     // 内存纪律：init 拿的必须还。翻回 free 之后 kernel 侧的 free_segs 才拿得回
