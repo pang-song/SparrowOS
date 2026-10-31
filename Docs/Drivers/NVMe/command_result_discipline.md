@@ -54,19 +54,26 @@
 
 ### 生产端原则
 
-必须使用 `NVMe_result_construtor_wrong_kurd(kurd)` 构造函数：
+必须使用 `NVMe::make_not_success_kurd(kurd)` 构造函数：
 
 ```cpp
-static NVMe::command_result_t NVMe_result_construtor_wrong_kurd(KURD_t kurd)
-{
-    NVMe::command_result_t r;
-    r.fields.result_type_t = NVMe::command_result_types::not_success_kurd;
-    r.fields.cmd_spcify = kurd_get_raw(kurd);
-    return r;
+namespace NVMe {
+    inline command_result_t make_not_success_kurd(KURD_t kurd)
+    {
+        command_result_t r;
+        r.fields.result_type = command_result_types::not_success_kurd;
+        r.fields.cmd_spcify  = kurd_get_raw(kurd);
+        return r;
+    }
 }
 ```
 
-该函数位于 `io_queue_cmd.cpp:19`。
+该函数位于 `NVMe_surface.h`（内核驱动面，`namespace NVMe`）。
+
+> 为什么不放在 `base.h`：`base.h` 是纯硬件二进制契约，同时被
+> `src/include/init/core_hardwares/nvme/` 的 init/panic 契约复用，
+> 那里不存在 KURD 世界，因此硬件契约面禁止引入 `abi/os_error_definitions.h`。
+> `command_result_t` 的**位布局**留在 base.h，KURD 编码**约定**留在驱动面。
 
 **禁止**：
 ```
