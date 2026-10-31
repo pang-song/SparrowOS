@@ -84,7 +84,7 @@ RTC 只有秒粒度，微秒级偏斜本来就不可见；中点只是把误差�
 | 环境 | 微秒源 | 理由 |
 |---|---|---|
 | TCG | HPET | QEMU 虚拟时钟下 TSC 不可信（kernel `tsc_regist()` 同一判据） |
-| KVM | TSC | invariant TSC + CPUID 15H/实测给出频率；**不注册 pvclock** |
+| KVM | TSC | invariant TSC + 实测给频率；**不注册 pvclock**。注意 KVM 常把 CPUID.15H 填零（拿不到 tsc_khz 时），端 3 实测是主力兜底 |
 | BARE | TSC | 同上；TSC 非 invariant 且 HPET 可用时退回 HPET |
 
 TCG 下仍然把三端解析完整跑一遍并打日志——因为 TCG 是这套解析代码**唯一能
@@ -175,13 +175,46 @@ panic_time: now epoch=1793457451 ns=001716175 src=3 us_ok=1
 普通启动（panic.mvp=0）回归 3/3 `RESULT=KSHELL`；init 侧 HPET 自映射日志不变
 （`MMIO selfmap: HPET p=0xfed00000 -> v=... (UC)`）。
 
+### 8.1 KVM 实测（`Tools/kvm-run`，`/tmp/opencode/tcg/kvm_time_mvp1.serial`）
+
+```
+panic_time: env=1 tsc(present=1 invariant=1 deadline=1)
+panic_time: hpet pa=0xfed00000 va=0x408000100000 period_fs=10000000 enabled=1 64bit=1 usable=1
+panic_time: tsc/cpuid15 absent (max_leaf=0x23)
+panic_time: tsc/cpuid16 absent
+panic_time: tsc/measured -> 2995212057Hz fs/tick=333866 (window=20ms, hpet)
+panic_time: tsc chosen 2995212057Hz fs/tick=333866 confirmed=0 trusted=1
+panic_time: rtc 2026-10-31 14:40:45 UTC epoch=1793457645
+panic_time: clock=tsc anchor_ns=1793457645000000000 anchor_tick=0xd060238f
+panic_time: now epoch=1793457645 ns=000604562 src=2 us_ok=1
+```
+
+三点值得记：
+
+1. **端 1/端 2 都空，端 3 顶上**：本机 KVM 的 `CPUID.15H` 存在叶子但返回全零
+   （hypervisor 没拿到 `tsc_khz` 时不填），`CPUID.16H` 也没有 —— 如果只做 15H，
+   这里就只剩 RTC 秒。实测分支把 TSC 救了回来，`trusted=1`、`clock=tsc`。
+2. **与 kernel 的独立路径互证**：kernel `tsc_regist()` 走 KVM pvclock（要写
+   MSR 注册页），日志 `tsc_fs_per_cycle = 0x5182b = 333867`；panic 不写 MSR，
+   只用 HPET 实测得 `333866` —— **差 1 fs / 333867 ≈ 3 ppm**。
+3. `now` 的 ns 在锚点后 0.6 ms，与串口走到这一行的耗时同量级；`env=1`
+   说明 KVM 判据（CPUID 0x40000000 厂商串）与 kernel 一致。
+
+KVM 普通启动（panic.mvp=0）2/2 到达 `##KSH_READY##`，无 panic；AP wake
+延迟从 TCG 的 `0 ns` 变成 40–98 µs，说明 TSC 确实在走。
+
+工具备注：本机 `Tools/kvm-run` 默认的 patched QEMU（`/home/PS/PS_git/qemu/build`）
+目前加载失败（`libnfs.so.16`，系统只有 libnfs 7 / `.so.17`）。本轮改用系统
+`qemu-system-x86_64`（11.1.2）+ `QEMU_BIN=` 覆盖，停机判据走串口正则而不是
+魔法断点；这不影响时间源验收，但 `--ring` / vmcore 打捞本轮不可用。
+
 ---
 
 ## 9. 尚未覆盖 / 待补
 
 | 项 | 现状 | 计划 |
 |---|---|---|
-| KVM 真机/KVM 分支实测 | 只验了 TCG（`env=2`） | 用 `Tools/kvm-run` 跑一轮，确认 15H 有值、`confirmed=1` |
+| KVM 分支实测 | ✅ 2026-10-31 已验（`env=1`，15H/16H 均空，实测 333866 fs/tick，与 kernel pvclock 的 333867 差 3 ppm） | 保持 |
 | 实体机 invariant TSC | 未验 | 真机一轮，记录 `cpuid15` 与实测差异 |
 | RTC 时区 | CMOS 本地时间按 UTC 解读（与 init 同口径） | 需要时在 bbs 里加时区偏移，别在 panic 里猜 |
 | 32-bit HPET 回绕 | 代码有累计逻辑 | 找一台 32-bit 计数器机型验证 |
