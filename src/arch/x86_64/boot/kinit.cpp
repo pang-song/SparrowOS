@@ -18,6 +18,7 @@
 #include "arch/x86_64/core_hardwares/ioapic.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
 #include "boot/boot_cfg.h"        // g_boot_cfg.require_i8042（硬性启动要求）
+#include "boot/platform_facts.h"  // 固件平台事实（SMBIOS 快照）boot 期打印
 #include "boot/panic_v2.h"        // panic.elf MVP 冒烟触发
 #include "boot/panic_window_check.h"  // init 预铺物理窗口的 boot 期验收
 #include "init/init_fatal.h"     // boot 阶段收尸（区别于 Panic）
@@ -170,6 +171,14 @@ extern "C" void kernel_start()
     x2apic_core_init();
     ktime::heart_beat_alarm::processor_regist();
     init_printk("BSP online");
+
+    // ── 固件平台事实（SMBIOS 快照）硬编码无条件打印 ──
+    //   刻意放在这里：既是 init_printk 能用的第一行之后，又在 panic_window_check /
+    //   panic.mvp 等任何一个可能 halt 的分支之前——"无论所有路径"都要留下这台
+    //   机器是谁的证据。数据来自 init 在 Phase 1a 打捞的 24 条资产，本调用会
+    //   把它们拷进 kernel 自己的 .bss 并 deal 掉条目。
+    platform_facts_report();
+
     // 地址空间验收：必须早于任何 panic.mvp 触发点，也早于 AP bring-up。
     panic_window_check();
     gAnalyzer = new APIC_table_analyzer((MADT_Table*)gAcpiVaddrSapceMgr.get_acpi_table("APIC"));
