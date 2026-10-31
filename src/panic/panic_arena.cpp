@@ -34,11 +34,20 @@ uint64_t g_used  = 0;   // bump 游标（只增）
 
 extern "C" bool panic_arena_attach(uint64_t vbase, uint64_t va_limit, uint64_t bytes)
 {
+    if (bytes == 0 || bytes > kMaxRequest) return false;
+
+    // 已有块且剩余容量够 → 直接复用，不重开。
+    //   MMU 台账（几十条 RBTree 节点）与屏幕矩阵（几十万字节）是两个量级；
+    //   先要小块、后要大块时这里应该"换新块"而不是"把游标重置到同一块上"
+    //   （后者会让后来的分配覆盖先前的对象）。旧块一律不回收：panic 世界
+    //   不归还物理页，已分配对象的地址永远有效。
+    if (g_base != nullptr && g_size >= g_used && g_size - g_used >= bytes) {
+        return true;
+    }
+
     g_base = nullptr;
     g_size = 0;
     g_used = 0;
-
-    if (bytes == 0 || bytes > kMaxRequest) return false;
 
     const uint64_t npg = (bytes + kHeadroom + kPageBytes - 1) / kPageBytes;
     const phyaddr_t pa = panic_pmem_alloc(npg, 12, page_state_t::panic_property);

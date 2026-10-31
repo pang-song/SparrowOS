@@ -83,6 +83,9 @@ panic.elf草案
 - **[BUG] 恒等窗与自身段会撞**：`[0, MAX_PHYADDR]` 与自身段基址 `64TB` 在 MAXPHYADDR ≥ 47 时**重叠**
   （46 位时紧邻，擦边）。→ 建议：**自身四段搬去高半**（若 D8 砍掉嫁接，高半正好空出），
   低半纯恒等（物理视图）、高半放自身映像，零重叠且不再依赖 MAXPHYADDR。
+  > 2026-10-24 补注：**"运行时算镜像 V" 与本文件 D3（固定地址/非 PIE）冲突**，
+  > 该建议已撤回。镜像 V 必须是链接期常量；选址与"是否保留恒等窗"现挂在
+  > `Docs/abi/pagetable_world_switch_contract_draft.md` §8.2 / §十-3 一并裁决。
 - **trampoline 必须留在低半恒等窗内**：切 CR3 那一刻，kernel 的 CR3 **也**必须映射它（否则指令流断）。
 - **MAXPHYADDR 应取自 `CPUID.80000008:EAX[7:0]`**，不要用 `pgtable45.h` 里假设的 `PHYS_ADDR_WIDTH = 52`。
   窗宽直接决定页表体积（见 4.5）。
@@ -357,3 +360,91 @@ panic_window: samples=3/3 cr3=ok tramp_k=1 tramp_p=1 ledger=1 dram_top=0x2800000
 mem: ledger on entries=2096195 intervals=7 ... free=... kfile=...
 mem: probe ok pa=0x303000
 ```
+
+---
+
+## 13. panic 世界自建 MMU（2026-10-31 落地；TCG panic.mvp=1/2 已过）
+
+### 13.1 复用 init.elf 的 mmu_root / mmu_partition，不复制实现
+
+- `src/init/kernel_mmu.cpp` 现在是**平台中立 core**：只认 `mmu_platform`
+  回调，不再 include `page_allocator_v2.h`、不再引用 `PHYACC_VA`。
+  同一份 .cpp 同时编进 `init.elf` 与 `panic.elf`（CMake 两个 target 各列一次），
+  从根上杜绝"两个世界两套页表代码"。
+- 平台由 `mmu_platform_current()` 按二进制分开实现：
+  - `src/init/kernel_mmu_platform_init.cpp`：`free_ram_explore` + `pages_set`
+    （记 `kernel_pgtable`）+ `PHYACC_VA`；
+  - `src/panic/panic_mmu.cpp`：`panic_pmem_alloc(1,12,kernel_pgtable)`
+    （`kernel_pgtable` 同时是 panic_pmem 的禁止消费位）+ 不回收 + `vbase + pa`。
+- `vm_interval::to_pages_info()` 从 `src/utils/util.cpp` 摘成独立 TU
+  `src/utils/vm_interval_pages.cpp`（纯搬家）：panic.elf 不链接 util.cpp，
+  但 `mmu_partition::map()` 必须能拆 1GB/2MB/4KB 同余区间。
+
+### 13.2 bbs v6 新增（init 写 → panic 读）
+
+| 字段 | 语义 |
+|---|---|
+| `panic_partition_slot_lo/_hi` | P4 锚点 PML4 槽区间（本机 = 0..128） |
+| `panic_partition_arena_base/_limit` | P4 的 VA 分配区（映像末端 2MB 对齐 → 槽 128 结束） |
+| `panic_partition_entries` / `_ledger_off` | 台账 `vm_interval[]`（bbs 页尾，VA 升序，逐字节） |
+| `panic_partition_ledger_crc` | FNV-1a 64 台账指纹（两边逐字节一致才 MATCH） |
+| `panic_partition_flags` | `PANIC_PARTITION_SEALED` |
+| `mem_view_flags` 新位 `PANIC_MEM_VIEW_MMU` | 上述配方是否可用 |
+
+台账放 bbs 页尾：`sizeof(panic_bbs_t)` → 纯物理视图 → interval 描述符 →
+`vm_interval[]`。放不下 = fail-closed（只读取证，不交半份台账）。
+
+### 13.3 重建配方（init 怎么建，panic 就怎么建）
+
+```
+init phase_4                              panic_mmu_rebuild
+─────────────────────────────────────     ──────────────────────────────
+mmu_root panic_root(0)                 →  adopt bbs->panic_table_root（F2 校验）
+mark_foreign(256,511)                  →  同
+mmu_partition P4(&root, 0, 128)        →  同（同名锚点槽）
+P4.map(...) × N                        →  P4.adopt_entry(...) × N（只登记不重铺）
+set_arena(image_end, 129<<39)          →  同（bbs 交值）
+seal()                                 →  同（bbs 记 SEALED）
+```
+
+重建后用 `mmu_walk()`（新增于 kernel_mmu.h）抽样对账：每条台账的
+首/末页 + 每 1GiB 一页，`VA --页表--> PA` 必须等于台账 `pbase + offset`。
+`samples=51 mismatch=0`。
+
+### 13.4 运行期分区：panic 真正"自己的 MMU"出口
+
+P4 是冻结的证据模型（sealed），**不再接受新映射**。panic 新增映射走同根
+空闲槽 `[129..255]`（init 把 0..128 claim 了、256..511 标了 foreign）：
+
+```
+panic_mmu_probe_map():
+    panic_pmem_alloc(1)                  —— 数据页（panic_property）
+    mmu_partition::vbase_alloc_map(req)  —— 页表页（kernel_pgtable）现取现建
+    写读回环 "PANICMMU"                  —— 证明 leaf/CR3/窗访问全通
+```
+
+以后 NVMe BAR（UC）、临时缓冲都走这条分区，不再回头改 P4。
+
+### 13.5 TCG 验收日志（panic.mvp=1 / =2 均通过）
+
+init 侧：
+
+```
+panic_mmu: P4[0..128] arena=[0x400000200000,0x408000000000) entries=24 ledger_off=0x698 crc=0x8347f637961e85b2 sealed=1
+panic_mmu: ledger[0] v=0x80000 p=0x80000 np=1 k=1 w=0 r=1 x=1 g=1
+panic_mmu: ledger[1] v=0x3ffd80000000 p=0x0 np=128 k=1 w=1 r=1 x=0 g=1
+...
+panic_mmu: ledger[23] v=0x400000019000 p=0x2dc3000 np=3 k=1 w=1 r=1 x=0 g=1
+```
+
+panic 侧（同一格式，可逐行 diff）：
+
+```
+panic_mmu: rebuild P4[0..128] arena=[0x400000200000,0x408000000000) entries=24 crc=0x8347f637961e85b2 init=0x8347f637961e85b2 MATCH sealed=1
+panic_mmu: ledger[0] ...（24 条与 init 逐字节一致）
+panic_mmu: verify samples=51 mismatch=0
+panic_mmu: runtime partition [129..255] arena=[0x408000000000,0x800000000000)
+panic_mmu: probe map ok va=0x408000325000 pa=0x325000 np=1 rw=1 (page-table pages from panic_pmem)
+```
+
+验收判据：`crc` 两边相等（MATCH）+ `mismatch=0` + `probe map ok`。

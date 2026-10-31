@@ -335,6 +335,9 @@ add_executable(panic.elf
     src/panic/panic_printk.cpp
     src/panic/panic_arena.cpp
     src/panic/panic_pmem.cpp
+    src/panic/panic_mmu.cpp                  # panic 平台：panic_pmem + bbs 物理窗
+    src/init/kernel_mmu.cpp                  # 与 init.elf 同一份 mmu_root/mmu_partition
+    src/utils/vm_interval_pages.cpp          # vm_interval::to_pages_info（三世界共用）
     src/panic/backend_serial.cpp
     src/panic/backend_screen.cpp
     src/panic/entry.asm

@@ -573,11 +573,19 @@ mmu_partition::mmu_partition(mmu_root* root, uint16_t slot_lo, uint16_t slot_hi,
     root_     = root;
     slot_lo_  = slot_lo;
     slot_hi_  = slot_hi;
-    // arena 默认 = 锚点完整 VA 区间，调用方 set_arena() 收窄
+    // arena 默认 = 锚点完整 VA 区间，调用方 set_arena() 收窄。
+    // 两个 exclusive 上界不是 canonical 地址，必须单列：
+    //   · slot_hi+1 == 512 → 2^48（整个 4 级地址空间顶端）；
+    //   · slot_hi+1 == 256 → 2^47（低半/高半分界；pml4_idx_to_vbase(256)
+    //     会符号扩展成 0xFFFF800000000000，那是个地址不是边界，日志会看不懂）。
     arena_base_  = pml4_idx_to_vbase(slot_lo);
-    arena_limit_ = (slot_hi + 1 == MMU_PML4_SLOT_COUNT)
-                       ? (vaddr_t)(1ULL << 48)
-                       : pml4_idx_to_vbase((uint16_t)(slot_hi + 1));
+    if (slot_hi + 1 == MMU_PML4_SLOT_COUNT) {
+        arena_limit_ = (vaddr_t)(1ULL << 48);
+    } else if (slot_hi + 1 == 256) {
+        arena_limit_ = (vaddr_t)(1ULL << 47);
+    } else {
+        arena_limit_ = pml4_idx_to_vbase((uint16_t)(slot_hi + 1));
+    }
 }
 
 mmu_partition::mmu_partition(const mmu_partition& src, mmu_root* dst, loc_code_t* rc)

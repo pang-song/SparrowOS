@@ -2,6 +2,7 @@
 #include "panic/panic_backends.h"                     // 内置后端（串口）
 #include "panic/panic_arena.h"                         // 动态分配出口（页框喂堆）
 #include "panic/panic_pmem.h"                          // 页框级 MM（账本 + 分配）
+#include "panic/panic_mmu.h"                           // 重建 init 的 P4（复用 kernel_mmu）
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
@@ -50,7 +51,19 @@ static_assert(sizeof(IDTEntry) == 16, "IDTEntry 必须是 16 字节");
 static_assert(sizeof(x64_gdtentry) == 8, "x64_gdtentry 必须是 8 字节");
 static_assert(sizeof(GDTR) == 10 && sizeof(IDTR) == 10, "GDTR/IDTR 必须是 10 字节");
 
+// ── 物理访问窗基址：panic 世界访问物理地址的唯一口径 ──
+//   `pa_to_va(pa) = g_pa_window_vbase + pa`，来自 bbs->panic_img_paddr_access_window。
+//   定义在全局作用域（不是匿名命名空间）：panic_mmu.cpp 的平台回调也要用它，
+//   而匿名命名空间里的变量只有本 TU 可见。
+//   窗是 init 运行期选定的 VA 基址（非 0、非恒等）：panic 世界只有蹦床页
+//   是低端恒等映射，其它一切物理访问都从这里出来。
+vaddr_t g_pa_window_vbase = 0;
+
 namespace {
+
+// MMU 台账的 arena 申报量：台账节点（vm_interval + 3 指针）每条约 64B，
+// 两个分区加起来不过几十条；64KiB 是"远远够 + 不占现场证据"的折中。
+constexpr uint64_t kPanicMmuArenaBytes = 64 * 1024;
 
 // ── 选择子：与 GDT 槽位一一对应（0x08 = [1] CS，0x10 = [2] DS/SS）──
 constexpr uint16_t PANIC_SEL_CS = 0x08;
@@ -102,13 +115,6 @@ uint64_t read_cr2()
     asm volatile("mov %%cr2, %0" : "=r"(v));
     return v;
 }
-
-// ── 物理访问窗基址：panic 世界访问物理地址的唯一口径 ──
-//   `pa_to_va(pa) = g_pa_window_vbase + pa`，g_pa_window_vbase 来自
-//   bbs->panic_img_paddr_access_window.vbase()（见 panic_main 的自指引导）。
-//   窗是 init 运行期选定的 VA 基址（非 0、非恒等）：panic 世界只有蹦床页
-//   是低端恒等映射，其它一切物理访问都从这里出来。
-vaddr_t g_pa_window_vbase = 0;
 
 inline uint8_t* pa_to_va(phyaddr_t pa)
 {
@@ -188,6 +194,21 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
                           (unsigned long)bbs->pages_arr_entries,
                           (unsigned long)bbs->pages_arr_segs_count,
                           (unsigned long)bbs->segs_descriptor_off);
+    }
+
+    // ── MMU：init 怎么建 P4，panic 就怎么重建（同一份 kernel_mmu 源码）──
+    //   重建 + 对账只读（adopt 台账、mmu_walk 逐段核 PA）；
+    //   运行期新映射走同根上的第二个分区（probe 证明"页框→页表→map→访问"全通）。
+    //   arena 必须先就绪：mmu_partition 的台账节点走全局 operator new（panic_arena）。
+    if (ledger_ok) {
+        // MMU 台账只要几 KB；屏幕矩阵稍后会按真实分辨率再要一块（arena 是分区式
+        // bump：新块不影响已分配对象，见 panic_arena.cpp）。
+        panic_arena_attach(g_pa_window_vbase, bbs->dram_top, kPanicMmuArenaBytes);
+        if (panic_mmu_rebuild(bbs, g_pa_window_vbase)) {
+            (void)panic_mmu_probe_map();
+        }
+    } else {
+        panic_log::printk("panic_mmu: skipped (page-frame ledger unavailable)\n");
     }
 
     const bool screen_ok = panic_screen_backend_attach(bbs, g_pa_window_vbase);

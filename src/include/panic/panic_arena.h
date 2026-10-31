@@ -22,6 +22,8 @@
 // 申请并绑定一块容量 ≥ bytes 的连续页（额外留一页给对象头/对齐）。
 // vbase = 物理访问窗基址（非恒等，VA = vbase + PA），
 // va_limit = 窗可访问物理上界（bbs->dram_top）。
+// 语义是"确保容量"：已有块剩余 ≥ bytes → 直接返回 true（不重开）；
+// 否则再要一块新页并把 bump 游标切过去（旧对象地址仍有效，页永不回收）。
 // 账本未就绪 / 没有连续页 / 越过窗 → false，此后 alloc 一律 nullptr。
 extern "C" bool panic_arena_attach(uint64_t vbase, uint64_t va_limit, uint64_t bytes);
 
