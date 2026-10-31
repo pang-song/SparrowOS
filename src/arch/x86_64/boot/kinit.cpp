@@ -23,6 +23,7 @@
 #include "boot/panic_window_check.h"  // init 预铺物理窗口的 boot 期验收
 #include "init/init_fatal.h"     // boot 阶段收尸（区别于 Panic）
 #include "abi/src_loc.h"         // SRC_LOC()
+#include "arch/x86_64/intel_processor_trace.h"  // PT 黑匣子 bring-up
 #include "arch/x86_64/PCIe/prased.h"
 #include "Scheduler/task_pool.h"
 #include "kernel_boot_functions.h"
@@ -181,6 +182,17 @@ extern "C" void kernel_start()
 
     // 地址空间验收：必须早于任何 panic.mvp 触发点，也早于 AP bring-up。
     panic_window_check();
+
+    // ── Intel PT 黑匣子：能力探测 + 全核环预分配 + 本核开录 ──
+    //   放在这里（APs_bringup 之前、单 BSP）有三个理由：
+    //   ① CPUID.07H/14H 是「处理器能力」，同封装内只会子能力分化，BSP 一次
+    //      探测即代表全体（结论见 g_pt_capable 注释）；
+    //   ② 环必须由 BSP 预分配：AP 起来后各自向 FPA 要几十 MiB 会在 bring-up
+    //      高峰期抢锁，而 AP 侧分配失败没有"收尸"路径（这里是 boot fatal）；
+    //   ③ 位置在 panic_window_check 之后：那一步是地址空间验收，先塞大块 VA
+    //      进去可能把它的判据顶歪；而它之后的三个 panic.mvp 定点全都覆盖到了。
+    pt_bringup_at_kernel_start();
+
     gAnalyzer = new APIC_table_analyzer((MADT_Table*)gAcpiVaddrSapceMgr.get_acpi_table("APIC"));
 
     // 调度器数组必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5）
@@ -295,11 +307,11 @@ extern "C" void ap_init()
     ktime::heart_beat_alarm::processor_regist();
     if(fred_support_catch_bit){
         fred_enable((gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE));
-    }/*
-    if(g_env==ENV_BARE_METAL){
-        prepare_blackbox(global_pt_blackboxes+fast_get_processor_id());
-        enable_blackbox(global_pt_blackboxes+fast_get_processor_id());
-    }*/
+    }
+    // ── 消费 BSP 预分配的环，开本核 PT（能力位未置则空操作）──
+    // 位置：pid/GS 可用之后、进调度器之前。环的物理页由 BSP 一次性分配，
+    // 这里只写 MSR，不再向 FPA 要内存（AP 侧分配失败没有可用的收尸路径）。
+    pt_blackbox_enable_self();
     gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&global_schedulers[fast_get_processor_id()]);
     init_finish_checkpoint.success_word=~query_x2apicid();
     asm volatile("sfence");
