@@ -23,7 +23,11 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 // v7：新增 hpet_mmio_pa —— panic 世界只读时间源（RTC/TSC/HPET）里 HPET 的
 //     MMIO 物理基址。设备基址事实上固定（0xFED00000），但 panic 不猜：
 //     init 已经用 XSDT 找过一次，交接同一次解析结果，避免两边选到不同表项。
-constexpr uint32_t PANIC_BBS_VERSION = 7;
+// v8：新增 xsdt_pa —— panic 的 NVMe 找盘要自己走 ACPI（MCFG/ECAM、DMAR），
+//     同样不猜：init Phase 1a 的 XSDT 解析结果（g_init_xsdt_pbase）原样交接。
+//     交接的是"表在哪"，不是"解出什么"：PCIe 枚举/BAR 探测与 init 共用同一份
+//     nvme_pci_scan 实现，两边结论天然一致。
+constexpr uint32_t PANIC_BBS_VERSION = 8;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -111,4 +115,9 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // GEN_CONFIG / MAIN_CNT，绝不写 GEN_CONFIG（不启停、不清零），因此这个
     // 字段交接的是"读哪里"，不是"怎么初始化"。
     phyaddr_t hpet_mmio_pa;
+    // ── v8：ACPI XSDT 物理基址（panic 自己找 NVMe 用的表根）──
+    // init Phase 1a 解析一次定格（g_init_xsdt_pbase）；0 = 没有 ACPI 2.0。
+    // panic 侧只读这张表（MCFG/DMAR），不写、不重建；PCIe 枚举本身与 init
+    // 共用 nvme_pci_scan.cpp，所以"哪颗盘、BAR 多大"两边不会有第二个答案。
+    phyaddr_t xsdt_pa;
 };

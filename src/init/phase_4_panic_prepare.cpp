@@ -9,6 +9,7 @@
 #include "init/page_allocator_v2.h"
 #include "init/pages_alloc.h"                 // basic_allocator::get_pure_memory_view
 #include "init/util/hpet_early.h"             // g_init_hpet_pa（Phase 1 已解析）
+#include "init/init_xsdt.h"                   // g_init_xsdt_pbase（Phase 1a 定格）
 #include "unifont_embed.h"                    // UNIFONT_* 布局契约（与 panic.elf 同一份常量）
 #include "util/OS_utils.h"
 #include "init/util/printk.h"
@@ -1036,6 +1037,9 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     // HPET：Phase 1 已经用 XSDT 解析过并与 init 自己的时基绑定；这里交接
     // 同一次解析结果（不是重新爬表）。panic 侧只读、不写 GEN_CONFIG。
     bbs->hpet_mmio_pa               = g_init_hpet_pa;
+    // XSDT：Phase 1a 定格过一次（g_init_xsdt_pbase），panic 的 NVMe 找盘
+    // （MCFG/DMAR）要用同一张表根。0 = 没有 ACPI 2.0，panic 侧降级。
+    bbs->xsdt_pa                    = g_init_xsdt_pbase;
 
     // bbs 页本身不再单独 map：它是 freeSystemRam 的一页，已在 C2 的窗里。
     // （单独 map 会与整段窗重叠，KMMU 直接拒绝。）
