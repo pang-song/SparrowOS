@@ -247,6 +247,7 @@ void parse_structures(const uint8_t* t, const uint8_t* tend, platform_facts_t* f
                       uint8_t* flags)
 {
     uint32_t slot = 0;
+    bool     done = false;
     for (const uint8_t* p = t; p + 4 <= tend;) {
         const uint8_t type = p[0];
         const uint8_t len  = p[1];
@@ -271,9 +272,11 @@ void parse_structures(const uint8_t* t, const uint8_t* tend, platform_facts_t* f
                 }
                 break;
             case 127:                                      // End-of-Table
-                return;
+                done = true;
+                break;
             default: break;
         }
+        if (done) break;
         p = next;
     }
     f->dram_module_count = (uint8_t)slot;
