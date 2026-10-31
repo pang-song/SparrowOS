@@ -1314,8 +1314,15 @@ void report_opp(volatile MTL::mc::mc_block_t* mc0, const rate_t& r64, uint64_t f
         return;
     }
 
-    // DRAM 时钟 = gear2 ? 2×DCLK : DCLK；tCK 周期 ps = 1e12 / DRAM 时钟
-    const uint64_t dram_hz = (gear == 2u) ? (dclk_hz * 2ull) : dclk_hz;
+    // tCK 频率 = gear × MC 时钟。
+    //
+    // ⚠ 2026-10-31 第三跑踩的坑（`init_log_f0bcee97b1267944`）：
+    //   上一版写成 `gear2 ? 2×dclk : dclk`，也就是 gear4 用了因子 1 —— 于是
+    //   tck 被算成 1432 ps（真值 358 ps），下游 ns 全线放大 4 倍：
+    //   sref 打成 2006 ns（真值 502）、trcd 64.4 ns（真值 16.1）。
+    //   自证就在同一份日志里：tcl=46，若 tCK=1432 ps 则 CL=65.9 ns —— DDR5
+    //   不可能有这个 CL。下面的 CL 自检就是为这条坑留的看门狗。
+    const uint64_t dram_hz = dclk_hz * (uint64_t)gear;   // gear ∈ {2,4}
     const uint64_t tck_ps  = 1000000000000ull / dram_hz;
 
     init_printk("rowhammer: r1: opp   dclk=%lu.%luMHz gear=%lu tck=%lu ps "
@@ -1323,6 +1330,19 @@ void report_opp(volatile MTL::mc::mc_block_t* mc0, const rate_t& r64, uint64_t f
                 (unsigned long)(dclk_hz / 1000000ull),
                 (unsigned long)((dclk_hz / 100000ull) % 10ull),
                 (unsigned long)gear, (unsigned long)tck_ps);
+
+    // ⚠ CL 看门狗：tCK 换算一旦写错整数倍，这里当场炸。
+    //   DDR5 的 CL 物理时间落在 10~30 ns（本机 5600 CL46 ⇒ 16.5 ns）。
+    //   若算出 >40 ns 或 <5 ns，说明 tCK 差了个整数因子 —— 先怀疑 gear，
+    //   不要拿这一屏的 ns 去推任何结论。
+    const uint32_t tcl_chk = (mc0->channel[0].tc_cas.raw >> 16) & 0x7Fu;
+    const uint64_t cl_ns_x100 = tcl_chk * tck_ps / 10ull;   // tCK 数 × ps → ns×100
+    const bool cl_ok = (cl_ns_x100 >= 500ull && cl_ns_x100 <= 4000ull);
+    init_printk("rowhammer: r1: opp   CL=%lu tCK = %lu.%02lu ns → %s",
+                (unsigned long)tcl_chk,
+                (unsigned long)(cl_ns_x100 / 100), (unsigned long)(cl_ns_x100 % 100),
+                cl_ok ? "sane（tCK 换算可信）"
+                      : "IMPLAUSIBLE（tCK 差整数倍，先查 gear_mode）");
 
     // ③ 时序字段换成物理时间（**按 tCK**；单位判据见上面 tc_cas 那行的 tcl）
     //    一行打完：每多一行就多 ~90 ms 画屏（见 draft §4.2）。
