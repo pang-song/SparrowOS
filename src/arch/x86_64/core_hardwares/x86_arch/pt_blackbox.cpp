@@ -301,6 +301,18 @@ void pt_bringup_at_kernel_start()
                 (unsigned long)free_b, (unsigned long)total);
 
     pt_blackbox_enable_self();   // BSP 自己那颗
+
+    // BSP 自证：state/status 是本核 PT 到底跑没跑起来的唯一现场记录。
+    // status bit2 = TriggerEn（应为 1），bit4 = Error（应为 0）。
+    const uint32_t self = fast_get_processor_id();
+    if (self < g_pt_blackbox_count) {
+        const pt_blackbox& bb = global_pt_blackboxes[self];
+        init_printk("[pt] bsp: state=%u status=0x%02x ctl=0x%lx ring_pa=0x%lx size=%lu",
+                    (unsigned)bb.state, (unsigned)bb.verify_status,
+                    (unsigned long)bb.ctl,
+                    (unsigned long)bb.ring_interval.pbase(),
+                    (unsigned long)bb.ring_interval.byte_cnt());
+    }
 }
 
 // ── 各核自己开自己那颗 ───────────────────────────────────────────────
