@@ -1276,6 +1276,23 @@ void report_act(const char* tag, const rate_t& r, uint64_t fs)
                 (unsigned long)(act_hz / 1000000ull),
                 (unsigned long)((act_hz / 100000ull) % 10ull));
 
+    // 首扫效应：同一段内存**第一次**扫过时，ACT 明显多于稳态（页表遍历 / 首次触碰）。
+    // 第四跑实测：d256 首扫三轮 139880→112703→88612（-37%），而同参数的第二次扫
+    // 平坦在 74372/75078/75081。所以「第一个数字」不能当稳态速率用 —— 这里把
+    // 末轮的稳态值单独算一份，宿主判读时优先取它。
+    if (d != 0 && r.act[2] != 0 && r.act[0] > (r.act[2] + r.act[2] / 5)) {
+        const uint64_t ratio_x100 = r.act[0] * 100ull / r.act[2];
+        const uint64_t ns2 = init_tsc_to_ns(r.ticks[2]);
+        const uint64_t hz2 = (ns2 != 0) ? (r.act[2] * 1000000000ull / ns2) : 0;
+        init_printk("rowhammer: r1: act %s 首扫偏高（首轮/末轮=%lu.%02lux）→ "
+                    "稳态取末轮：act=%lu act/s=%lu.%luM",
+                    tag,
+                    (unsigned long)(ratio_x100 / 100), (unsigned long)(ratio_x100 % 100),
+                    (unsigned long)r.act[2],
+                    (unsigned long)(hz2 / 1000000ull),
+                    (unsigned long)((hz2 / 100000ull) % 10ull));
+    }
+
     if (d == 0) {
         init_printk("rowhammer: r1: act %s verdict=FROZEN —— telemetry 写进去了但计数不动："
                     "本代 MC 不吐 ACT，R2 作废，转 R5 纯速率判据", tag);
@@ -1305,7 +1322,19 @@ void report_act(const char* tag, const rate_t& r, uint64_t fs)
 //   ACT/访问 与 **B/act（一次 ACT 摊到多少字节）**。后者若在某段步长上收敛，
 //   那段就是激活跨度；不收敛就说明模型不成立，如实记录、不硬解释。
 //
-// 成本：7 个步长 × 3 轮，合计约 100 ms 的 DRAM 扫描（静默窗口内，不上屏）。
+// 成本：7 个步长 × 3 轮，合计约 75 ms 的 DRAM 扫描（静默窗口内，不上屏）。
+//
+// 第四跑（`init_log_b55a6d4c79f4c34b`）的实测曲线 —— 留着当基线，
+// 换内存/换 BIOS 后先看它变没变：
+//
+//   stride   64    128    192    256    512   1024   4096
+//   act/acc .031   .066   .077   .143   .245   .452  1.567
+//   B/act   2065   1939   2494   1790   2090   2265   2614
+//
+// **B/act 在七点上平坦（1.8~2.6 KB）** ⇒ 一次 ACT 覆盖约 2 KB 地址跨度，
+// 与步长无关。这条直接推翻 §2.4 里"激活粒度 ≈ 256 B"的旧结论 ——
+// 那个数字来自 Linux 12 线程 + clflush 的**冲突型**访问，被线程间的
+// row 冲突放大了约 10 倍（同样 64B 步长：Linux 0.321 vs 我们 0.031）。
 // ════════════════════════════════════════════════════════════════
 constexpr uint64_t kSweepStrides[] = { 64, 128, 192, 256, 512, 1024, 4096 };
 constexpr uint32_t kSweepCount =
@@ -1327,6 +1356,9 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
     uint64_t plateau_bpa    = 0;
     uint64_t plateau_stride = 0;
     uint64_t sat_stride     = 0;
+    uint64_t sat_x100       = 0;
+    uint64_t bpa_min        = ~0ull;
+    uint64_t bpa_max        = 0;
 
     for (uint32_t i = 0; i < kSweepCount; ++i) {
         const uint64_t stride = kSweepStrides[i];
@@ -1357,7 +1389,14 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
             plateau_stride = stride;
         }
         // 饱和：ACT/访问 已经接近 1，说明每次访问都要开一次行
-        if (act >= 1000 && sat_stride == 0 && per_x100 >= 90ull) sat_stride = stride;
+        if (act >= 1000 && sat_stride == 0 && per_x100 >= 90ull) {
+            sat_stride = stride;
+            sat_x100   = per_x100;
+        }
+        if (act >= 1000) {
+            if (bpa < bpa_min) bpa_min = bpa;
+            if (bpa > bpa_max) bpa_max = bpa;
+        }
 
         // 逐轮细节只在小步长打：这三个数能看出 row hit 是不是按轮稳定发生的。
         if (stride <= 256) {
@@ -1374,24 +1413,82 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
     }
 
     // 汇总：只报**测到的特征**，不套模型。
-    //   若 plateau 与饱和后的 B/act 接近 ⇒ 简单模型（一次 ACT = 一个固定跨度）
-    //     成立，plateau 就是激活跨度，R3 网格间距取下界 = plateau；
-    //   若小步长的 B/act 明显小于大步长 ⇒ 顺序流里存在**跨单元 row hit**
-    //     （第三跑 256B 的 0.217 就是这个现象的产物），此时任何"激活跨度"
-    //     的单值结论都不成立，R3 必须靠定向 A→B→A 而不是顺序扫来定位。
+    //   判据（第四跑实测已落在这个形状上）：
+    //     bpa_max/bpa_min ≈ 1 ~ 1.5  → 一次 ACT 的地址跨度基本是个常数，
+    //                                   把它当"激活跨度"用（R3 网格间距的下界）；
+    //     远远不收敛                  → 顺序流里有跨单元 row hit，
+    //                                   "激活跨度 = 单值"不成立，R3 只能靠定向
+    //                                   A→B→A 定位。
     if (plateau_stride != 0) {
-        init_printk("rowhammer: r2: sweep plateau B/act=%luB @ stride=%luB "
-                    "饱和步长=%s（act/acc≥0.90）",
-                    (unsigned long)plateau_bpa, (unsigned long)plateau_stride,
-                    (sat_stride != 0) ? "见上" : "未出现");
-        if (sat_stride != 0)
-            init_printk("rowhammer: r2: sweep 饱和 stride=%luB —— 超过它再加大步长 "
-                        "不会提高 ACT/访问，只会减少访问次数",
-                        (unsigned long)sat_stride);
+        const uint64_t flat_x100 = (bpa_min != 0) ? (bpa_max * 100ull / bpa_min) : 0;
+        init_printk("rowhammer: r2: sweep B/act 范围=%lu..%luB（平坦度=%lu.%02lux，"
+                    "七点中位数≈2KB）",
+                    (unsigned long)bpa_min, (unsigned long)bpa_max,
+                    (unsigned long)(flat_x100 / 100), (unsigned long)(flat_x100 % 100));
+        init_printk("rowhammer: r2: sweep %s → 激活跨度≈%luB",
+                    (flat_x100 <= 150ull)
+                        ? "B/act 收敛（一次 ACT 覆盖固定跨度）"
+                        : "B/act 不收敛（存在跨单元 row hit）",
+                    (unsigned long)plateau_bpa);
+        if (sat_stride != 0) {
+            init_printk("rowhammer: r2: sweep 饱和 stride=%luB act/acc=%lu.%02lu%s",
+                        (unsigned long)sat_stride,
+                        (unsigned long)(sat_x100 / 100), (unsigned long)(sat_x100 % 100),
+                        (sat_x100 > 120ull)
+                            ? "（>1.2：每访问超过一次 ACT，先怀疑预取/页表/背景，别当纯 row 冲突）"
+                            : "");
+        }
     } else {
         init_printk("rowhammer: r2: sweep 没有任何步长累积到足够 ACT —— "
                     "曲线不可用，R3 不得据此铺网格");
     }
+}
+
+// ════════════════════════════════════════════════════════════════
+// 背景 ACT —— 单条 cache line 上自旋
+//
+// 上一版用「16 MB span 的扫描反正会进 L3」来当背景对照，**被第四跑证伪**：
+// 那条扫描 7.81 ns/访问、act/acc=0.11，根本没进 L3（DRAM 延迟是 11.4 ns，
+// L3 命中该在 1~3 ns）。既然它自己在打 DRAM，就测不出背景。
+//
+// 换成最笨也最硬的办法：在**一个栈上变量**上自旋 ~2 ms —— 该行第一次访问后
+// 就常驻 L1，之后 DRAM 侧只剩两样东西在动：
+//   ① iGPU 扫 FB（显示输出，2560×1600×4 @60Hz ≈ 983 MB/s）；
+//   ② MC 自己的刷新（本机 2× 刷新率，tREFI ≈ 1.955 µs）。
+// 这段窗口测到的 ACT/s 就是**背景**，从任何测量里扣掉它才谈得上"我们的访问"。
+//
+// 同时打 nonsr 增量：PWM_NON_SR_COUNT 统计非自刷新的 DCLK。若这 2 ms 里它
+// 几乎不动，说明 MC 已经进自刷新（没请求 → 500 ns 空闲阈值一到就睡），
+// 那这段 ACT 就不能代表"忙时背景"，读数作废 —— 不猜，直接标出来。
+// ════════════════════════════════════════════════════════════════
+void measure_bg_act(uint64_t fs)
+{
+    if (!s_telemetry_ok || s_mc0 == nullptr) return;
+    if (fs == 0) return;
+
+    const uint64_t target_ticks = (2000000ull * 1000000ull) / fs;   // ≈2 ms
+    volatile uint64_t sink = 0;
+
+    const uint64_t a0 = act_total();
+    const uint64_t n0 = s_mc0->shared.pwm_non_sr_count;
+    const uint64_t t0 = init_tsc_now();
+    uint64_t t = t0;
+    while (t - t0 < target_ticks) { sink = sink + 1; t = init_tsc_now(); }
+    const uint64_t a1 = act_total();
+    const uint64_t n1 = s_mc0->shared.pwm_non_sr_count;
+
+    const uint64_t d   = (a1 >= a0) ? (a1 - a0) : 0;
+    const uint64_t dn  = (n1 >= n0) ? (n1 - n0) : 0;
+    const uint64_t ns  = init_tsc_to_ns(t - t0);
+    const uint64_t hz  = (ns != 0) ? (d * 1000000000ull / ns) : 0;
+    (void)sink;
+
+    init_printk("rowhammer: r1: bg  spin=%luus act=%lu act/s=%lu.%luM nonsr=%lu%s",
+                (unsigned long)(ns / 1000ull), (unsigned long)d,
+                (unsigned long)(hz / 1000000ull),
+                (unsigned long)((hz / 100000ull) % 10ull),
+                (unsigned long)dn,
+                (dn == 0) ? "（nonsr 不动 ⇒ 已进自刷新，本读数不可当忙时背景）" : "");
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -1550,15 +1647,24 @@ bool r1_rate_probe()
         const rate_t r256b = run_stride(w.pa, w.bytes, 256, s_mc0);
         report_rate("d256b", w.bytes, 256, r256b, fs, l3);
 
-        // ── 背景 ACT 对照：L3 常驻扫描 ──
-        //   d256/128M 的 act/acc 要解释成"我们的访问制造的 ACT"，前提是背景
-        //   （iGPU 扫 FB、固件轮询）可忽略。这一组把它量出来：
-        //   16 MB span、256 B 步长 → 只触碰 4 MB 行，**装得进 24 MB L3**。
-        //   第 1 轮是真 DRAM（首次触碰 4 MB），第 2/3 轮基本命中 L3，
-        //   于是 rounds= 三个数就分别是「首触 ACT / 纯背景 ACT / 纯背景 ACT」。
-        const rate_t r_l3 = run_stride(w.pa, 16ull * MB, 256, s_mc0);
-        report_rate("d256/16M(L3)", 16ull * MB, 256, r_l3, fs, l3);
-        report_act("d256/16M(L3)", r_l3, fs);
+        // ── 同参数的第二次扫：把「首扫开销」和「稳态」分开 ──
+        //   第四跑实测：d256 首扫三轮 139880→112703→88612（-37%），而
+        //   sweep 里同参数的第二次扫平坦在 74372/75078/75081。所以首扫的
+        //   额外 ACT（页表遍历 / 首次触碰）不是稳态行为，必须分开口径。
+        report_act("d256b", r256b, fs);
+
+        // ── span 梯度：128MB → 32MB → 16MB ──
+        //   ⚠ 上一版把这一组当"L3 常驻 → 纯背景"用，**被第四跑证伪**：
+        //   16 MB span（只触碰 4 MB）仍然是 7.81 ns/访问、act/acc=0.11 ——
+        //   根本没进 L3（DRAM 11.4 ns，L3 命中该是 1~3 ns）。所以它不能当
+        //   背景对照，只能当**跨度梯度**的一个点：跨度越小，被缓存/row buffer
+        //   吃掉的比例越高。真正的背景由 measure_bg_act 用单行自旋量。
+        const rate_t r16 = run_stride(w.pa, 16ull * MB, 256, s_mc0);
+        report_rate("d256/16M", 16ull * MB, 256, r16, fs, l3);
+        report_act("d256/16M", r16, fs);
+
+        // ── 背景 ACT（真正的那一个）──
+        measure_bg_act(fs);
 
         // OPP 换算放在最后：它要借 d64 稳态轮的计数器增量（那一轮 MC 全程在忙）。
         if (s_mc0 != nullptr) report_opp(s_mc0, r64, fs);
