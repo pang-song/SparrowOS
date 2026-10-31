@@ -24,7 +24,7 @@
 > - `Docs/abi/page_table_switch.drawio`（顶层语义）
 > - `Docs/init_v2/init_v4_init_tmp_table.md`（窗口 / arg0 / arg1 / 高半单例）
 > - `Docs/init_v2/init_v4_init_tmp_table_decisions.md`（D0–D13）
-> - `Docs/Panic/panic_elf_draft.md`（D4 / D8 / §4.2 蹦床）
+> - `Docs/Panic/panic_postmortem_arch_draft.md` §2（原 `panic_elf_draft.md` 的 D4 / D8 / §4.2，该文已删除）
 > - `src/include/init/kernel_mmu.h`（新类形状）
 > - 老代码：`src/init/kernel_mmu.cpp`、`phase_3a.cpp`、`phase_3b.cpp`、
 >   `init_init.cpp`、`src/memory/arch/x86_64/KspacMapMgr_pagediretct_operate.cpp`
@@ -85,7 +85,7 @@
 | `kernel_tmp_table` | T2 create | free | P2 私有（clone） | P3 私有 | E2 目标；高半是 init 私有 |
 | `panic_table` | T3 create | P4 私有（低半，范围待定） | ↑（P4 可跨槽） | **空**（D8 v1） | boot 预铺；可选运行时 graft |
 
-> P4 的具体槽范围由 panic.elf 的链接布局决定（`panic_elf_draft.md` §4.1 的
+> P4 的具体槽范围由 panic.elf 的链接布局决定（`panic_elf_draft.md`（已删除） §4.1 的
 > 64TB 自身段 + 低半恒等窗仍有重叠 BUG 待裁决）。槽号是 per-root 的，
 > 所以 P4 即使落在 [64..] 也不与 P1 冲突。
 
@@ -243,7 +243,7 @@ loc_code_t T3_create_panic(phyaddr_t panic_img_pbase, vaddr_t panic_img_vbase,
 ### 3.4 P4 `panic_partition`
 
 - 私有低半；内容 = panic image + 入口 stub + 栈 + **自己的低半恒等窗**
-  `[0, MAXPHYADDR]`（WB/UC 按 `panic_elf_draft.md` §4.3）。
+  `[0, MAXPHYADDR]`（WB/UC 按 `panic_elf_draft.md`（已删除） §4.3）。
 - 全部预铺；`build_mode = preallocate_only`，panic 运行期禁止分配。
 - 页表页记 `kernel_persisit`（或专门的 panic 状态），**永不回收**。
 - 高半留空；不做 `kernel_partition.view`。panic.elf 如需 kernel VAs，
@@ -442,7 +442,7 @@ kernel 当前根（kernel_table / 任意 AddressSpace）
 
 关键：**`mov cr3` 必须从“两张根都可译的低半页”执行**。这样切表后的
 下一条指令不依赖 kernel 高半，也就不需要 `panic_table` 挂 kernel PDPT。
-`panic_elf_draft.md` §4.2 已经写了这条约束。
+`panic_elf_draft.md`（已删除） §4.2 已经写了这条约束。
 
 ### 6.2 `panic_table` 的高半
 
@@ -450,7 +450,7 @@ kernel 当前根（kernel_table / 任意 AddressSpace）
 - 好处：
   - panic 的“可信基底”不被 kernel 的页表实现绑住；
   - 1MB 单例不进入 panic 映像；
-  - 与 `panic_elf_draft.md` D4“自建 CR3，不继承 kernel 页表”一致。
+  - 与 `panic_elf_draft.md`（已删除） D4“自建 CR3，不继承 kernel 页表”一致。
 
 ### 6.3 可选 graft（panic.elf 的运行时决策）
 
@@ -617,7 +617,7 @@ partition 实例里。它是 panic.elf 的 policy 层。
 
 ## 十、待定 / 风险
 
-1. **P4 的槽范围**：由 panic.elf 的链接布局决定；`panic_elf_draft.md` §4.1/§4.2
+1. **P4 的槽范围**：由 panic.elf 的链接布局决定；`panic_elf_draft.md`（已删除） §4.1/§4.2
    的“64TB 自身段 vs 恒等窗重叠”BUG 仍未裁决。P4 的 `anchor` 需要等这个
    布局定稿。
 2. ~~**P1 台账来源**~~ **已结案（2026-10-27）**：loader 给精确映射清单
@@ -674,7 +674,7 @@ partition 实例里。它是 panic.elf 的 policy 层。
     的所有权纠缠；
   - **D8**（panic 高半）采纳 v1 fail-closed + 可选 graft；
   - C1/D5 的 1MB 收养建议 v1 不采用。
-- `panic_elf_draft.md`：D4“自建 CR3、不继承 kernel 页表”得到满足；
+- `panic_elf_draft.md`（已删除）：D4“自建 CR3、不继承 kernel 页表”得到满足；
   D8 从“待定”收敛为“v1 留空 + 可选 graft”；§4.2 的低半蹦床成为
   跳转的正式路径。
 - `Docs/abi/page_table_switch.drawio`：删除 47→44 / 47→46 两条高半挂载边；

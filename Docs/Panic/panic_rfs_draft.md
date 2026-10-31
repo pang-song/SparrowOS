@@ -94,7 +94,7 @@ inode 数据面 / root inode 都得靠 mount 逐项验；能挂上才说明后�
 ### 5.1 栈：跑在大业务栈上（512 KiB，上下有洞）
 
 RavenFS 只在 `panic_stack_big_active()` 为真时运行 —— 见
-`Docs/Panic/panic_elf_draft.md` §18「两段栈」。这里只记"为什么它必须在大栈上"：
+`Docs/Panic/panic_postmortem_arch_draft.md` §4「两段式执行官」。这里只记"为什么它必须在大栈上"：
 
 2026-10-31 第一次接 RFS 时 panic 只有 16 KiB 栈，TCG 直接三重故障。
 QEMU 日志与反汇编对出来的账目：
@@ -173,7 +173,7 @@ KVM（`/tmp/opencode/tcg/kvm_prfs/kvmtest.serial`）：同一卷、同一结论
 ### 9.1 落点：panic 现场 open 创建
 
 在"boot 期预置占位文件"和"panic 现场创建"之间选了后者（理由见
-`panic_elf_draft.md` §19.3）：走 init sink 验证过的同一条
+`panic_postmortem_arch_draft.md` §5）：走 init sink 验证过的同一条
 `open → truncate(0) → pwrite → close → sync` 路径；名字
 `sparrowOS_full_mem_<14hex>.vmcore`（恰好 40B 内联名），撞旧文件换盐重试 8 次。
 

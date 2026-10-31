@@ -23,7 +23,7 @@ v1 的解法是"dmesg 压进 QR，拍照带走"。这一层依然成立，但**�
 
 ## 2. 与 NVMe 全量 dump 的关系：**并行，不是替代**（本次核心修正）
 
-`panic_nvme_dram_dump_draft.md` 把本文档列入了"降级/被替代"。**撤回该判定**：
+`panic_nvme_dram_dump_draft.md`（已删除，见 git 历史）把本文档列入了"降级/被替代"。**撤回该判定**：
 
 | | QR/dmesg **快信道** | NVMe **全量 dump** |
 |---|---|---|
@@ -41,7 +41,7 @@ v1 的解法是"dmesg 压进 QR，拍照带走"。这一层依然成立，但**�
 → 结论：**qr_dmesg 不降级**，与 nvme_dram_dump **并列**。
 （`panic_qr_self_parse_draft.md` 仍是本文档的**内核侧自解析扩展**，承接关系不变。）
 
-> 待办：`panic_nvme_dram_dump_draft.md` 开头那段"使以下三篇进入降级通道"里，
+> 待办：`panic_nvme_dram_dump_draft.md`（已删除，见 git 历史）开头那段"使以下三篇进入降级通道"里，
 > `panic_qr_dmesg_dump_draft.md` 一条应改为"**并列双信道**"（本次未擅改，待设计方点头）。
 
 ## 3. 现状 panic 管线（已考古确认，集成前提）
@@ -263,7 +263,7 @@ struct panic_channel {
 
 ## 14. 关联文档
 
-- `Docs/Panic/panic_nvme_dram_dump_draft.md` — **并列**的全量 dump（"重武器"，§2 关系表）
+- `Docs/Panic/panic_nvme_dram_dump_draft.md`（已删除，见 git 历史）— **并列**的全量 dump（"重武器"，§2 关系表）
 - `Docs/Panic/panic_qr_self_parse_draft.md` — 本文档的内核侧自解析扩展（v0.2 payload 超集）
 - `Docs/Panic/Panic_Memory_Broadcast.md` — **淘汰**（PT 链式救援；现场 PT 缓冲已在 RAM，由全量 dump 覆盖）
 - `Docs/Debug/spdb_roadmap.md` — 以太网广播信道

@@ -29,7 +29,7 @@ static_assert(sizeof(panic_bbs_t) <= 0x1000, "panic_bbs_t must fit one 4K page")
 // ============================================================================
 // phase_4_panic_prepare — panic.elf 世界预铺（MVP）
 // ============================================================================
-// 设计见 Docs/Panic/panic_elf_draft.md + Docs/init_v2/init_v4_mmu_root_partition_draft.md §六。
+// 设计见 Docs/Panic/panic_postmortem_arch_draft.md §2 + Docs/init_v2/init_v4_mmu_root_partition_draft.md §六。
 // 本文件是"刻意走弯路"的落点：蹦床不靠约定符号，而是像考古一样按 section 名
 // 从 kimg 里扫出来——名字本身就是契约，值得多写这几行。
 //
