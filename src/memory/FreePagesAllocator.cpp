@@ -684,6 +684,16 @@ uint64_t FreePagesAllocator::get_total_budget_bytes()
     return g_all_avaliable_mem_accumulate;
 }
 
+// 当前空闲字节数。只读、无锁：调用方必须保证此刻没有别的核在并发分配
+// （启动期水位线判定就是这个场景）。跑起来之后多核并发下这个值没有意义。
+uint64_t FreePagesAllocator::get_free_bytes()
+{
+    uint64_t bytes = 0;
+    for (uint64_t i = 0; i < BCB_count; ++i)
+        bytes += BCBS[i].free_bytes();
+    return bytes;
+}
+
 fpa_stats FreePagesAllocator::get_fpa_stats(uint64_t pid)
 {
     return statistics_arr[pid];

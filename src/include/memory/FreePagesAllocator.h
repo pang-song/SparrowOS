@@ -183,6 +183,9 @@ public:
         void print_bitmap_order_info_compress(uint8_t order);
         void print_bitmap_order_interval_compress(uint8_t order, uint64_t base, uint64_t length);
         KURD_t free_pages_flush();  // → fnd.btree_validation()
+        // 本 BCB 当前空闲字节数 = Σ(各阶 free_count[o] << (12+o))。
+        // 只读、无锁、无副作用；供启动期水位线判定（单核调用）。
+        uint64_t free_bytes() const;
         BuddyControlBlock(
             phyaddr_t base,
             vaddr_t bitmap_vbase,
@@ -242,6 +245,9 @@ public:
     // 总 FPA 预算：Init 时累计的全部可用内存字节数（g_all_avaliable_mem_accumulate）。
     // 供测试水位线（如 MMU 压测取 75%）使用；必须在 Init 完成后调用。
     static uint64_t get_total_budget_bytes();
+    // 当前空闲字节数（所有 BCB 各阶 free_count 求和）。只读、无锁——只在
+    // 启动期单核调用；跑起来之后多核并发下的瞬时值没有意义。
+    static uint64_t get_free_bytes();
     static constexpr uint64_t INVALID_ALLOC_BASE = ~0ULL;
     // 打印所有 BCB 的完整统计信息
     static void print_all_bcb_statistics();

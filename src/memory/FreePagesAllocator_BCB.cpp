@@ -327,6 +327,18 @@ uint8_t FreePagesAllocator::BuddyControlBlock::get_order() { return this->max_su
 uint8_t FreePagesAllocator::BuddyControlBlock::get_max_order() { return this->max_supprt_order; }
 bool FreePagesAllocator::BuddyControlBlock::is_bcb_avaliable() { return true; }
 
+// 本 BCB 的空闲字节数：各阶 free_count 乘以该阶的块大小（4096 << order）。
+// free_count 在 split/coalesce/occupy 里被同步维护（见 BCB_fnd），所以这里
+// 只是求和，不重扫位图。启动期单核调用，不加锁。
+uint64_t FreePagesAllocator::BuddyControlBlock::free_bytes() const
+{
+    uint64_t bytes = 0;
+    const uint8_t top = fnd.get_max_order();
+    for (uint8_t o = 0; o < top; ++o)
+        bytes += fnd.get_free_count(o) << (12 + o);
+    return bytes;
+}
+
 // ================================================================
 // print 函数
 // ================================================================
