@@ -6,6 +6,7 @@
 #include "init/pages_alloc.h"
 #include "init/util/textConsole.h"
 #include "init/util/printk.h"
+#include "init/util/bsp_identity.h"
 #include "init/util/ring_log.h"
 #include "init/util/init_boot_cfg.h"
 #include "init/util/leave_with_log.h"
@@ -516,6 +517,12 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     else
         init_printk("uart: 无串口（包字段=0x%x），日志只剩环+屏",
                     (unsigned)header->uart_base_port);
+
+    // ── BSP 身份（日志第一屏）──
+    //    init 只跑一个核，但那颗核是**固件选出来的**：两次启动可能落在不同的
+    //    APIC ID 上（P 核/E 核）。后续所有与吞吐相关的实验（行锤）都要拿这次
+    //    的身份做比对基线，所以它必须早于任何测量出现。只看 CPUID，不做校准。
+    bsp_identity_report(header->logical_processor_count);
 
     XSDT_prase(header);
 

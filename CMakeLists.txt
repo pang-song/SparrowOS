@@ -232,6 +232,7 @@ add_executable(init.elf
     src/init/pages_alloc.cpp
     src/init/initramfs_lookup.cpp
     src/init/util/printk.cpp
+    src/init/util/bsp_identity.cpp
     src/init/util/ring_log.cpp
     src/init/util/init_boot_cfg.cpp
     src/init/util/leave_with_log.cpp
