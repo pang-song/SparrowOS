@@ -635,7 +635,7 @@ bool verify_identity()
 }
 
 // ════════════════════════════════════════════════════════════════
-// R1 —— MC 只读观测底座（MCHBAR）
+// R1 —— MC 观测底座（MCHBAR；唯一一次写是 telemetry.bit0）
 //
 // 这一层要回答的问题，按顺序，前一个不成立就不往下走：
 //   ① 能不能在 init 世界读到 D0:F0 的配置空间？（MCHBAR 基址的唯一来源）
@@ -656,7 +656,8 @@ bool verify_identity()
 //   **固件决定的地址解码配置**：eim / decoder_ebh / bg0hash / DIMM 形态 / 时序。
 //   BIOS 一升级，这些都可能在内存条一条没换的情况下变掉。所以：
 //     · 寄存器值进闸门，与身份闸门同构 —— 不符就整段跳过，不 init_fatal；
-//     · 本跳**只读**：不写 OS_TELEMETRY_CONTROL（写 MCHBAR 待设计方拍板）。
+//     · 写 MCHBAR **只有一次**：OS_TELEMETRY_CONTROL.bit0（2026-10-31 设计方
+//       批准，兜底口径见 telemetry_enable）。除此之外全程只读。
 // ════════════════════════════════════════════════════════════════
 
 namespace expect_reg {
@@ -876,7 +877,63 @@ void report_timing(volatile MTL::mc::mc_block_t* mc0,
 // d64 那一轮的计数器增量，必须让映射活到速率测量之后。单核、一次性、无并发，
 // 一个文件级静态指针足够，不必为此引入生命周期管理。
 volatile MTL::mc::mc_block_t* s_mc0       = nullptr;
+volatile MTL::mc::mc_block_t* s_mc1       = nullptr;
 vaddr_t                       s_mchbar_va = 0;
+
+// telemetry 是否已经真的打开（写成功且读回 bit0=1）。false ⇒ 一切 ACT 结论作废。
+bool s_telemetry_ok = false;
+
+// ════════════════════════════════════════════════════════════════
+// OS_TELEMETRY_CONTROL.bit0 —— 本课题**唯一一次写 MCHBAR**
+//
+// 为什么非写不可：PWM_ACT_COUNT 默认不统计真实 ACT。真机首跑（telemetry=0）
+// 读到的 act=2764，而整个 init 搬了几十 MB —— 真按 256 B 粒度该是 20 万量级，
+// 差两个半数量级。不打开这一位，R2 的「ACT/访问」根本无从谈起。
+//
+// 设计方 2026-10-31 批准写入，并同日拍板兜底口径（本节就是它的落地）：
+//   ① 写失败 / 读回 bit0 仍为 0 → 报一行、标记不可用、**放弃 R2**，不 init_fatal。
+//      这台机器不该因为一个诊断计数器开不了机。
+//   ② 写成功但计数不涨 → 不在这里下结论（此刻没有已知流量可对照），
+//      交给 r1_rate_probe 用一个**访问量已知**的扫描去判：若 ACT 增量为 0，
+//      判定本代 MC 不吐 ACT，R2 整条路线作废，转 R5 纯速率判据。
+//
+// 每个 MC 一份（MC0 0xDA10 / MC1 0x1DA10）：只开 MC0 会漏掉一半 channel。
+// ════════════════════════════════════════════════════════════════
+bool telemetry_enable(volatile MTL::mc::mc_block_t* mc, uint32_t idx)
+{
+    using namespace MTL::mc;
+
+    const uint32_t before = mc->shared.os_telemetry_control.raw;
+    if (before & 1u) {
+        init_printk("rowhammer: r1: telemetry mc%lu 已是 bit0=1（0x%lx），无需写",
+                    (unsigned long)idx, (unsigned long)before);
+        return true;
+    }
+
+    os_telemetry_control_t v{ .raw = before };
+    v.enable_os_telemetry = 1;
+    mc->shared.os_telemetry_control.raw = v.raw;      // 唯一一次 MMIO 写
+
+    const uint32_t after = mc->shared.os_telemetry_control.raw;
+    if ((after & 1u) == 0) {
+        init_printk("rowhammer: r1: telemetry mc%lu 写失败 before=0x%lx wrote=0x%lx "
+                    "readback=0x%lx —— 本机器不吐 ACT，放弃 R2（不 halt）",
+                    (unsigned long)idx, (unsigned long)before,
+                    (unsigned long)v.raw, (unsigned long)after);
+        return false;
+    }
+
+    init_printk("rowhammer: r1: telemetry mc%lu 写入 bit0=1 before=0x%lx after=0x%lx",
+                (unsigned long)idx, (unsigned long)before, (unsigned long)after);
+    return true;
+}
+
+// 两个 MC 的 ACT 计数之和（少读一个 MC 会稳定少一半 —— 踩过一次）
+inline uint64_t act_total()
+{
+    if (s_mc0 == nullptr || s_mc1 == nullptr) return 0;
+    return s_mc0->shared.pwm_act_count + s_mc1->shared.pwm_act_count;
+}
 
 // 拆 MCHBAR 映射（r1_mc_probe 建、这里拆）。任何提前返回都要走它，
 // 否则 P1 的台账里会留 32 页没人认领的 MMIO 映射。
@@ -949,6 +1006,7 @@ bool r1_mc_probe(mmu_partition& mmio)
     report_mc(1, mc1, g);
     report_timing(mc0, mc1);
     s_mc0        = mc0;
+    s_mc1        = mc1;
     s_mchbar_va  = mchbar_va;
 
     const bool ok = (g.fail == 0);
@@ -957,14 +1015,16 @@ bool r1_mc_probe(mmu_partition& mmio)
                 (unsigned long)g.pass, (unsigned long)g.fail,
                 ok ? "VERIFIED" : "REFUSED");
 
-    // ── ④ ACT 仪表状态（只读，不写 telemetry 位）──
-    const uint32_t tel0 = mc0->shared.os_telemetry_control.raw;
-    const uint32_t tel1 = mc1->shared.os_telemetry_control.raw;
-    if ((tel0 & 1u) == 0 || (tel1 & 1u) == 0) {
-        init_printk("rowhammer: r1: ACT 计数未启用（telemetry bit0: mc0=%lu mc1=%lu）"
-                    " —— 本跳只读；写这一位待设计方拍板，"
-                    "在此之前一切 ACT/访问 的结论都不成立",
-                    (unsigned long)(tel0 & 1u), (unsigned long)(tel1 & 1u));
+    // ── ④ ACT 仪表：置 OS_TELEMETRY_CONTROL.bit0（唯一一次写 MCHBAR）──
+    //   上面 report_mc 打的是**写前**的 raw（固件留下的状态），这里是写后。
+    //   两个值都留着：将来换 BIOS 能看出它是自己开的还是我们开的。
+    const bool t0 = telemetry_enable(mc0, 0);
+    const bool t1 = telemetry_enable(mc1, 1);
+    s_telemetry_ok = t0 && t1;
+    if (!s_telemetry_ok) {
+        init_printk("rowhammer: r1: telemetry 未完全打开（mc0=%u mc1=%u）—— "
+                    "ACT/访问 不作结论，R2 放弃；R1 速率测量不受影响照跑",
+                    (unsigned)(t0 ? 1u : 0u), (unsigned)(t1 ? 1u : 0u));
     }
 
     return ok;   // 映射留到 r1_rate_probe 末尾再拆（OPP 换算要用 s_mc0）
@@ -1159,6 +1219,63 @@ void report_rate(const char* tag, uint64_t span, uint64_t stride,
 }
 
 // ════════════════════════════════════════════════════════════════
+// ACT 计量核对 —— telemetry 打开后的第一道自证
+//
+// 为什么必须配一次"访问量已知"的扫描：写了 bit0 不等于计数器就会动。
+// 真机首跑的证据摆在那里 —— bit0=0 时 act 读到 2764（整个 init 搬了几十 MB），
+// 说明那个值根本不是 ACT。所以这里把「本次扫描的访问数」和「ACT 增量」
+// 并排放，让数据自己回答：
+//   act/acc ≈ 0.89（本平台 256B 步长实测值，§2.4）⇒ 计数器真实可信；
+//   act/acc ≈ 0                                        ⇒ 本代 MC 不吐 ACT，
+//                                                         R2 路线作废（设计方
+//                                                         2026-10-31 定的兜底）；
+//   其它量级                                           ⇒ 记录，不硬解释。
+//
+// 交叉污染的两条，必须写在旁边：
+//   ① 显示扫描：屏幕虽静默，iGPU 仍在扫 FB。实测 fb=0x7a800000，
+//      2560×1600 pitch=2560（日志 panic_screen 行），即 16.4 MB/帧；
+//      按 60 Hz 算 ≈ 983 MB/s。一轮 d256 ≈ 6.2 ms，折算 ~6.1 MB
+//      ≈ 2.4 万次 256 B 粒度的 ACT ≈ 本轮 ACT 的 5%。
+//      所以只能跟 §2.4 的 0.89 比量级，不比小数点。
+//   ② 两个 MC 的计数相加，只读 MC0 会稳定少一半（已经踩过一次）。
+// ════════════════════════════════════════════════════════════════
+void report_act(const rate_t& r, uint64_t act_a, uint64_t act_b, uint64_t fs)
+{
+    if (!s_telemetry_ok) {
+        init_printk("rowhammer: r1: act  skipped（telemetry 未打开，不产生任何 ACT 结论）");
+        return;
+    }
+
+    const uint64_t d = (act_b >= act_a) ? (act_b - act_a) : 0;
+    const uint64_t acc = r.acc_per_round;
+    if (acc == 0) return;
+
+    // ACT/访问 ×100（无浮点）
+    const uint64_t per_x100 = d * 100ull / acc;
+
+    // ACT/s：用本轮最后一轮（稳态）的 TSC 增量
+    const uint64_t ns = init_tsc_to_ns(r.ticks[kRateRounds - 1]);
+    const uint64_t act_hz = (ns != 0) ? (d * 1000000000ull / ns) : 0;
+
+    init_printk("rowhammer: r1: act d256 acc/rd=%lu act_delta=%lu act/acc=%lu.%02lu "
+                "act/s=%lu.%luM（期望 ACT/acc≈0.89，见 draft §2.4）",
+                (unsigned long)acc, (unsigned long)d,
+                (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
+                (unsigned long)(act_hz / 1000000ull),
+                (unsigned long)((act_hz / 100000ull) % 10ull));
+
+    if (d == 0) {
+        init_printk("rowhammer: r1: act  verdict=FROZEN —— telemetry 写进去了但计数不动："
+                    "本代 MC 不吐 ACT，R2（ACT/访问 判据）作废，转 R5 纯速率判据");
+    } else if (per_x100 < 30ull || per_x100 > 150ull) {
+        init_printk("rowhammer: r1: act  verdict=IMPLAUSIBLE —— act/acc 偏离 0.89 太远，"
+                    "先怀疑计数器语义，不要拿去推算 bank/row");
+    } else {
+        init_printk("rowhammer: r1: act  verdict=OK —— 计数器与已知访问量自洽");
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
 // OPP 自测 —— 把"当前内存跑在什么频率"从假设变成测量（全程只读）
 //
 // 为什么必须测：2026-10-31 的两次 dump（Linux 侧 / init 侧）差 1.750 倍，
@@ -1279,8 +1396,13 @@ bool r1_rate_probe()
         }
 
         // 同一个步长在整段 span 上：触碰 span/4 行，128MB → 32MB > L3。
+        // 这一轮同时夹 ACT 计数：**已知访问量**是判定"telemetry 打开后计数到底
+        // 走不走"的唯一办法（见 report_act）。夹窗在读之前/写之后，不侵入计时区。
+        const uint64_t act_a = s_telemetry_ok ? act_total() : 0;
         const rate_t r256 = run_stride(w.pa, w.bytes, 256, s_mc0);
+        const uint64_t act_b = s_telemetry_ok ? act_total() : 0;
         report_rate("d256", w.bytes, 256, r256, fs, l3);
+        report_act(r256, act_a, act_b, fs);
 
         // ── 同参重跑：d256 / d256b 的重复性控制 ──
         //   【本意变了，必须说清楚】：这一组原本是为了量"画屏系数"（两次运行之间
@@ -1371,7 +1493,7 @@ bool rowhammer_attack(mmu_partition& mmio)
     // ════════════════════════════════════════════════════════════
     init_printk("rowhammer: attack: 验明正身通过");   // 窗口内：只进环，不上屏
 
-    // ── R1：MC 只读观测底座 ──
+    // ── R1：MC 观测底座（唯一写：telemetry.bit0）──
     //   ① 读 D0:F0 拿 MCHBAR 基址 → ② UC 映射 128 KB → ③ 寄存器身份闸门
     //   → ④ ACT 仪表状态。任何一步不成立都停在这里，不带着错误前提往下打。
     if (!r1_mc_probe(mmio)) {
