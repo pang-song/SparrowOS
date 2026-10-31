@@ -243,9 +243,12 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
     const bool nvme_ok = panic_nvme::probe(bbs);
     if (nvme_ok) {
         const panic_nvme::report* nr = panic_nvme::get();
-        panic_log::printk("panic_nvme: ready bar0=0x%lx devices=%u dmar_off=%u\n",
+        panic_log::printk("panic_nvme: ready bar0=0x%lx devices=%u ctrl=%u ns=%u "
+                          "dmar_off=%u\n",
                           (unsigned long)nr->bar0_pa,
                           (unsigned)nr->device_count,
+                          (unsigned)nr->ctrl_ready,
+                          (unsigned)nr->ns_total,
                           (unsigned)nr->dmar_off);
     } else {
         panic_log::printk("panic_nvme: off (no dump channel)\n");

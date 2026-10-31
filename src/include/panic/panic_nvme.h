@@ -16,8 +16,9 @@
 //
 // 与 init.elf 的差别（都是"panic 世界不得不"的差别）：
 //   · 不回收：dma_free 只打日志不还页（panic 是终态，回收没有意义且多一处故障源）；
-//   · 只养**一台**控制器：dump 只需要一个盘；找到第一个 CTRL_READY 且有命名
-//     空间的就停手，省掉多余的重置/Identify 时间；
+//   · 拉起**所有**能起来的控制器（上限 kMaxCtrl）：panic 要按 UUID 找 RavenFS 卷，
+//     只认识"第一台盘的第一个 namespace"就会在 TCG 这种多盘机器上找错卷 ——
+//     找卷这件事只能由上层（panic_rfs）拿裸 NS 列表自己比，NVMe 层不猜；
 //   · 找盘用 bbs 交接的 xsdt_pa（init Phase 1a 已解析），不在 panic 里找 RSDP。
 //
 // 时序：必须在 panic_mmu_rebuild + panic_time_init 之后调用（要运行期映射 +
@@ -26,31 +27,40 @@
 
 namespace panic_nvme {
 
+/// 收集上限（静态数组，不依赖堆增长）：panic 世界不赌"还能再 new 一次"。
+inline constexpr uint32_t max_controllers = 8;
+inline constexpr uint32_t max_namespaces  = 16;
+
 struct report {
     uint8_t  xsdt_ok;          ///< bbs->xsdt_pa 非 0
     uint8_t  dmar_off;         ///< dmar_disable 返回 true
     uint8_t  device_count;     ///< MCFG 里找到几颗 NVMe（>255 截断在日志里看）
-    uint8_t  ready;            ///< 有一台控制器 READY 且至少一个命名空间
+    uint8_t  ctrl_ready;       ///< 成功 bring-up 的控制器数（≤ max_controllers）
+    uint8_t  ns_total;         ///< 收集到的裸命名空间数（≤ max_namespaces）
+    uint8_t  ready;            ///< 至少一个命名空间可用
+    uint8_t  reserved0[2];
 
-    uint8_t  ns_count;         ///< 该控制器的命名空间数
-    uint8_t  reserved0[3];
-
-    uint64_t bar0_pa;          ///< 选中控制器的 BAR0 物理基址
-    uint64_t ns_bytes;         ///< 第一个命名空间容量（字节）
-    uint64_t ns_blocks;        ///< 第一个命名空间逻辑块数
-    uint32_t ns_block_size;    ///< 逻辑块大小（字节）
-    uint32_t mps_bytes;        ///< 控制器的 DMA 颗粒度（CC.MPS 解码值）
+    uint32_t ns_block_size;    ///< 第一台命名空间的逻辑块大小（字节）
+    uint32_t mps_bytes;        ///< 第一台控制器的 DMA 颗粒度（CC.MPS 解码值）
+    uint64_t bar0_pa;          ///< 第一台控制器的 BAR0 物理基址
+    uint64_t ns_bytes;         ///< 第一台命名空间容量（字节）
+    uint64_t ns_blocks;        ///< 第一台命名空间逻辑块数
 };
 
 /**
- * 找盘 + bring-up 一台控制器。成功返回 true（device() 可用）。
+ * 找盘 + 把所有能起来的控制器 bring-up（每台收集它的全部命名空间）。
  *
  * 幂等：已 ready 时直接返回 true。失败时可再次调用（内部先清掉上一次的半成品）。
+ * 只打日志、只降级：某一台失败不影响其它台；一台都没起来才返回 false。
  */
 bool probe(const panic_bbs_t* bbs);
 
-/// 选中控制器的第一个命名空间（未 ready 返回 nullptr）。生命周期到进程结束。
+/// 第一台命名空间（兼容旧调用；未 ready 返回 nullptr）。
 blk::device* device();
+
+/// 裸命名空间列表（跨控制器、按枚举顺序）：找卷的一方自己比对身份。
+uint32_t namespace_count();
+blk::device* namespace_at(uint32_t index);
 
 /// 最近一次 probe 的取证面（未 probe 返回零值结构）。
 const report* get();

@@ -42,8 +42,12 @@ constexpr uint64_t kPageBytes = 0x1000;
 
 // ── 全局状态（单线程、无锁；construction 一律在 probe() 里显式做）──
 nvme::scan_result g_scan = {};      // POD：不用构造
-nvme::controller* g_ctrl = nullptr; // new 自 panic 堆
-blk::device*      g_dev  = nullptr;
+// 静态数组而不是增长容器：panic 世界每次 new 都是新的失败面，
+// 上限（8 控 / 16 ns）远超取证机器上真正会有的盘数。
+nvme::controller* g_ctrls[panic_nvme::max_controllers] = {};
+blk::device*      g_ns[panic_nvme::max_namespaces] = {};
+uint32_t          g_ctrl_count = 0;
+uint32_t          g_ns_count   = 0;
 panic_nvme::report g_report = {};
 bool g_ready = false;
 
@@ -239,12 +243,15 @@ namespace panic_nvme {
 
 void shutdown()
 {
-    if (g_ctrl != nullptr) {
-        (void)g_ctrl->shutdown();
-        delete g_ctrl;
-        g_ctrl = nullptr;
+    for (uint32_t i = 0; i < g_ctrl_count; ++i) {
+        if (g_ctrls[i] == nullptr) continue;
+        (void)g_ctrls[i]->shutdown();
+        delete g_ctrls[i];
+        g_ctrls[i] = nullptr;
     }
-    g_dev = nullptr;
+    g_ctrl_count = 0;
+    for (uint32_t i = 0; i < g_ns_count; ++i) g_ns[i] = nullptr;
+    g_ns_count = 0;
     g_ready = false;
 }
 
@@ -279,9 +286,14 @@ bool probe(const panic_bbs_t* bbs)
     g_report.device_count =
         (uint8_t)(g_scan.device_count > 0xFFu ? 0xFFu : g_scan.device_count);
 
-    // ③ 逐台试：第一台 READY 且有命名空间的就停手（dump 只需要一个盘）。
-    uint32_t chosen = 0;
+    // ③ 逐台起来，收集每台的裸命名空间。
+    //    为什么不再"第一台就走人"：找 RavenFS 卷靠的是 SB.uuid 比对，
+    //    而卷落在哪台控制器/哪个 namespace 是机器相关的事实（TCG 实验盘
+    //    就挂在第 3 台）。NVMe 层只提供"有哪些裸 NS"，选哪一个归上层。
     for (uint32_t i = 0; i < g_scan.device_count; ++i) {
+        if (g_ctrl_count >= max_controllers || g_ns_count >= max_namespaces)
+            break;
+
         char name[8] = { 'n', 'v', 'm', 'e', '0', '\0', '\0', '\0' };
         if (i < 10u) {
             name[4] = static_cast<char>('0' + i);
@@ -308,39 +320,45 @@ bool probe(const panic_bbs_t* bbs)
             continue;
         }
 
-        g_ctrl = c;
-        g_dev = c->block_device_at(0);
-        chosen = i;
-        break;
+        // 先记账再收集：controller 已被接管，失败路径由 shutdown() 统一拆。
+        g_ctrls[g_ctrl_count++] = c;
+        g_report.ctrl_ready = (uint8_t)g_ctrl_count;
+
+        for (uint32_t ni = 0; ni < c->namespace_count(); ++ni) {
+            if (g_ns_count >= max_namespaces) break;
+            blk::device* ns = c->namespace_at(ni);
+            if (ns == nullptr) continue;
+            g_ns[g_ns_count++] = ns;
+        }
     }
 
-    if (g_ctrl == nullptr || g_dev == nullptr) {
+    if (g_ns_count == 0) {
         plat->log(nvme::log_level::error, "no usable NVMe namespace");
         return false;
     }
+    g_report.ns_total = (uint8_t)g_ns_count;
 
-    const nvme::controller_identity& id = g_ctrl->identity();
-    g_report.ns_count       = (uint8_t)(g_ctrl->namespace_count() > 0xFFu
-                                            ? 0xFFu : g_ctrl->namespace_count());
-    g_report.bar0_pa        = g_scan.devices[chosen].bar0_pa;
-    g_report.ns_bytes       = g_dev->block_count() * g_dev->logical_block_size();
-    g_report.ns_blocks      = g_dev->block_count();
-    g_report.ns_block_size  = g_dev->logical_block_size();
-    g_report.mps_bytes      = g_ctrl->mps_bytes();
-    g_report.ready          = 1;
+    // 取证面里的"第一台"只用于日志基线：真正选哪个卷归 panic_rfs。
+    blk::device* first = g_ns[0];
+    const nvme::controller_identity& id = g_ctrls[0]->identity();
+    g_report.bar0_pa       = g_scan.devices[0].bar0_pa;
+    g_report.ns_bytes      = first->block_count() * first->logical_block_size();
+    g_report.ns_blocks     = first->block_count();
+    g_report.ns_block_size = first->logical_block_size();
+    g_report.mps_bytes     = g_ctrls[0]->mps_bytes();
+    g_report.ready         = 1;
 
-    // 一台控制器就够：剩下的 BAR/ECAM 映射保留（config 指针仍指着 ECAM，
-    // 设备还会用 BAR），但不再为别的盘花时间。
     panic_log::printk("nvme: %s ready — model='%s' fw='%s' sn='%s'\n",
-                      g_ctrl->name(), id.model, id.firmware, id.serial);
-    panic_log::printk("nvme: %s: ns=%u bs=%lu blocks=%lu bytes=%lu mps=%lu "
-                      "max_io=%lu\n",
-                      g_dev->name(), (unsigned)g_report.ns_count,
-                      (unsigned long)g_dev->logical_block_size(),
-                      (unsigned long)g_dev->block_count(),
+                      g_ctrls[0]->name(), id.model, id.firmware, id.serial);
+    panic_log::printk("nvme: controllers=%lu namespaces=%lu "
+                      "(first %s bs=%lu blocks=%lu bytes=%lu mps=%lu max_io=%lu)\n",
+                      (unsigned long)g_ctrl_count, (unsigned long)g_ns_count,
+                      first->name(),
+                      (unsigned long)first->logical_block_size(),
+                      (unsigned long)first->block_count(),
                       (unsigned long)g_report.ns_bytes,
-                      (unsigned long)g_ctrl->mps_bytes(),
-                      (unsigned long)g_ctrl->max_io_bytes());
+                      (unsigned long)g_ctrls[0]->mps_bytes(),
+                      (unsigned long)g_ctrls[0]->max_io_bytes());
 
     g_ready = true;
     return true;
@@ -348,7 +366,18 @@ bool probe(const panic_bbs_t* bbs)
 
 blk::device* device()
 {
-    return g_ready ? g_dev : nullptr;
+    return g_ready ? g_ns[0] : nullptr;
+}
+
+uint32_t namespace_count()
+{
+    return g_ready ? g_ns_count : 0;
+}
+
+blk::device* namespace_at(uint32_t index)
+{
+    if (!g_ready || index >= g_ns_count) return nullptr;
+    return g_ns[index];
 }
 
 const report* get()
