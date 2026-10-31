@@ -34,6 +34,10 @@ enum : uint16_t {
     BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_DUMP_FULL_RAM = 9,
     // panic.elf MVP 冒烟：1 = kernel_start 在 APs_bringup 前直接发动一次 panic
     BOOT_CFG_KEY_PANIC_MVP = 10,
+    // init.elf 侧的行锤（Row Hammer）实验总闸：1 = 跑整套 R1..R5，
+    // 0 = 整个业务跳过（不分配工作集、不写 MCHBAR、不打印任何实验行）。
+    // 默认 0（fail-safe）：配置缺失/损坏时**不**让一台机器白跑 80 秒。
+    BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER = 11,
 
     // ── B 段：硬性启动要求（0x0100..）──────────────────────────────
     // 本次启动的硬指标（key 名 require.*，value bool）。与 A 段（行为控制）
@@ -60,6 +64,8 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
     { "init.leave_with_log.dump_full_ram",
       BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_DUMP_FULL_RAM },
     { "panic.mvp", BOOT_CFG_KEY_PANIC_MVP },
+    { "init.leave_with_log.row_hammer_attackt_reasearch",
+      BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
@@ -120,6 +126,7 @@ struct boot_cfg_t {
     bool        leave_with_log;  // init.leave_with_log：0/1
     char        leave_with_log_target_uuid[BOOT_CFG_UUID_STR_MAX + 1]; // RavenFS volume UUID 文本
     bool        leave_with_log_dump_full_ram; // init.leave_with_log.dump_full_ram：0/1
+    bool        leave_with_log_row_hammer;    // init.leave_with_log.row_hammer_attackt_reasearch：0/1
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // uint8_t fpa_strategy; // 保留（未接线）
@@ -137,6 +144,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log = false,
     .leave_with_log_target_uuid = { 0 },
     .leave_with_log_dump_full_ram = false,
+    .leave_with_log_row_hammer = false,
     .init_log_gop = false,
     .panic_mvp = 0,
 };

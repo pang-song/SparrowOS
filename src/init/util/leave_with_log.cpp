@@ -95,7 +95,15 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     //   放在 sink 之前是设计方定的位置：sink 把整条 ring 写成
     //   init_log_<salt>.txt，于是设备身份与后续实验结果落在同一份文件里。
     //   本函数只读资产表、只打印，读不到也不影响启动。
-    rowhammer_attack(mmio_partition);
+    //   总闸由 /boot.cfg 的 init.leave_with_log.row_hammer_attackt_reasearch 控制：
+    //   1 = 跑整套 R1..R5；0（或键缺失） = 整个业务跳过 —— 不分配工作集、
+    //   不写 MCHBAR、不产生任何实验行。默认 0：配置坏了也不该让机器白跑 80 秒。
+    if (g_init_boot_cfg.leave_with_log_row_hammer) {
+        rowhammer_attack(mmio_partition);
+    } else {
+        init_printk("rowhammer: 总闸关闭"
+                    "（init.leave_with_log.row_hammer_attackt_reasearch=0），跳过");
+    }
 
     /* 上面这一步又往 ring 里写了若干条记录；header 里的里程/条数快照必须跟着
      * 刷新 —— 否则读回方按 mileage 重建环形顺序时，会把这些新记录当成

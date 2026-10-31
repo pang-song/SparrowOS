@@ -8,7 +8,8 @@
  * 与 kernel.elf 的 g_boot_cfg 关系：
  *   · 同一个 boot_cfg_t 类型，落在各自的 .bss（同名不同实例）；
  *   · 常量初始化（BOOT_CFG_DEFAULT），无全局构造；
- *   · init 只消费自己关心的键（leave_with_log + target uuid），
+ *   · init 只消费自己关心的键（leave_with_log + target uuid + dump_full_ram
+ *     + row_hammer 总闸），
  *     其余键保持默认——kernel 的世界选择/日志开关不在这里生效。
  *
  * 载入时机：initramfs 原位锚定（Phase 2.5）之后、函数退出之前。

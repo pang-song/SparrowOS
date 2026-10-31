@@ -3,9 +3,11 @@
  *
  * 设计边界：
  *   · 线格式与 key id 只认 boot/boot_cfg.h；本文件不登记键名、不定义 magic；
- *   · 只落地 init 消费的两个键：
+ *   · 只落地 init 消费的三个键：
  *       init.leave_with_log                  → bool
  *       init.leave_with_log.target_partition_uuid → 36 字符 RavenFS volume UUID
+ *       init.leave_with_log.dump_full_ram    → bool（sink 之后做全量 RAM dump）
+ *       init.leave_with_log.row_hammer_attackt_reasearch → bool（行锤实验总闸）
  *     其它键（kernel 的 log/ymir/kshell/require）在 init 世界保持默认；
  *   · 任何损坏（magic/count/长度/STR 偏移/NUL）都只丢弃该记录或整体回默认，
  *     绝不 init_fatal —— 日志功能坏了不能拖垮启动。
@@ -96,6 +98,18 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                     ++applied;
                 }
                 break;
+            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_DUMP_FULL_RAM:
+                if (r[i].type == BOOT_CFG_RECORD_U64) {
+                    g_init_boot_cfg.leave_with_log_dump_full_ram = (r[i].value != 0);
+                    ++applied;
+                }
+                break;
+            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER:
+                if (r[i].type == BOOT_CFG_RECORD_U64) {
+                    g_init_boot_cfg.leave_with_log_row_hammer = (r[i].value != 0);
+                    ++applied;
+                }
+                break;
             case BOOT_CFG_KEY_INIT_LOG_GOP:
                 if (r[i].type == BOOT_CFG_RECORD_U64) {
                     g_init_boot_cfg.init_log_gop = (r[i].value != 0);
@@ -110,8 +124,9 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     // init_printk 的 GOP 后端是【运行期】开关：配置文件缺省时保持编译期默认，
     // 有键则按值覆盖（init.log.gop=1 → 打，0 → 不打）。
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
-    init_printk("boot_cfg: init.log.gop=%u",
-                (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u));
+    init_printk("boot_cfg: init.log.gop=%u row_hammer=%u",
+                (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u),
+                (unsigned)(g_init_boot_cfg.leave_with_log_row_hammer ? 1u : 0u));
 
     return applied;
 }
