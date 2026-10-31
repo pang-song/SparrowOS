@@ -13,7 +13,9 @@ enum class page_state_t : uint8_t {
     transfer_package=7,//特别指init.elf移交给kernel.elf的那个信息包，地位特殊值得单开一个类型
     kernel_pinned = 10,
     kernel_pgtable = 11,
-    reserved = 15
+    panic_bbs = 12,//那个专门的一页值得出一个类型
+    panic_property=13,//panic.elf的所有资产都是这个类型
+    reserved = 255
 };
 struct free_seg_descriptor_t{
     uint64_t in_pure_memview_idx;//纯洁内存视角里面的对应freeSystemRam型内存的位置
