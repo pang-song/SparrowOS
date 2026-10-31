@@ -226,6 +226,7 @@ add_executable(init.elf
     src/init/Interrupts/Sysdef_exception_entries.asm
     src/init/Interrupts/exceptions_handler.cpp
     src/init/init_heap_v3.cpp
+    src/init/init_heap_new.cpp
     src/init/core_hardwares/init_gop.cpp
     src/init/core_hardwares/nvme_prp.cpp
     src/init/core_hardwares/nvme_controller.cpp

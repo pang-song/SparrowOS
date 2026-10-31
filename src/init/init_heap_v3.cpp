@@ -12,9 +12,6 @@
 // 分配算法: next-fit scan + scan_cache（无锁，单线程 boot）
 // ════════════════════════════════════════════════════════════════
 
-// ── 全局单例 ──
-init_heap g_init_heap;
-
 // ═══ 辅助函数 ═══
 
 init_heap::data_meta* init_heap::meta_from_ptr(void* ptr) const
@@ -409,71 +406,4 @@ bool init_heap::is_addr_belong(void* addr) const
 {
     uint64_t u = (uint64_t)addr;
     return u >= base_ && u < base_ + total_size_;
-}
-
-// ════════════════════════════════════════════════════════════════
-// new/delete — 委托给 g_init_heap
-// ════════════════════════════════════════════════════════════════
-
-void* operator new(size_t size)
-{
-    void* p = g_init_heap.alloc((uint32_t)size);
-    if (!p) __builtin_trap();
-    return p;
-}
-
-void* operator new(size_t size, alloc_flags_t flags)
-{
-    void* p = g_init_heap.alloc((uint32_t)size, flags);
-    if (!p) __builtin_trap();
-    return p;
-}
-
-void* operator new[](size_t size)
-{
-    return ::operator new(size);
-}
-
-void* operator new[](size_t size, alloc_flags_t flags)
-{
-    return ::operator new(size, flags);
-}
-
-void operator delete(void* ptr) noexcept
-{
-    g_init_heap.free(ptr);
-}
-
-void operator delete(void* ptr, size_t) noexcept
-{
-    g_init_heap.free(ptr);
-}
-
-void operator delete[](void* ptr) noexcept
-{
-    g_init_heap.free(ptr);
-}
-
-void operator delete[](void* ptr, size_t) noexcept
-{
-    g_init_heap.free(ptr);
-}
-
-// 放置 new
-void* operator new(size_t, void* ptr) noexcept
-{
-    return ptr;
-}
-
-void* operator new[](size_t, void* ptr) noexcept
-{
-    return ptr;
-}
-
-// ════════════════════════════════════════════════════════════════
-// C++ ABI 桩 — freestanding 环境
-// ════════════════════════════════════════════════════════════════
-extern "C" {
-    void* __dso_handle = 0;
-    int __cxa_atexit(void (*)(void*), void*, void*) { return 0; }
 }
