@@ -81,17 +81,26 @@ namespace pt_addr_cfg {
     constexpr uint64_t TraceStop           = 2ULL;  // [A..B] 为 TraceStop 范围
 }
 
-// ── 默认缓冲区大小 ──────────────────────────────────────────────
-constexpr uint32_t default_PT_buffer_size = 1 << 23;  // 8 MB
-
-// ── 从缓冲区字节数计算 OUTPUT_MASK_PTRS 的 mask 值 (bits 31:7) ─────
-// mask 必须是连续 1 从 bit 7 起, buffer_size 必须是 128B 的幂
-constexpr uint32_t pt_output_mask_from_size(uint32_t buf_bytes) {
-    return ((buf_bytes - 1) >> 7) << 7;  // 例如 8MB → mask = 0x007FFF80
+// ── 每处理器环形缓冲大小：128 KiB << shift ─────────────────────────
+// shift 来自 boot_cfg 的 pt.ring_shift（boot_cfg 已钳在 [0,PT_RING_SHIFT_MAX]）。
+// 单区间输出要求：大小 2 的幂、基址按大小对齐、mask 从 bit7 起连续 1。
+constexpr uint32_t PT_RING_BASE_BYTES = 128u * 1024u;
+constexpr uint8_t  PT_RING_SHIFT_MAX  = 16;
+constexpr uint32_t pt_ring_bytes_from_shift(uint8_t shift)
+{
+    return PT_RING_BASE_BYTES << (shift > PT_RING_SHIFT_MAX ? PT_RING_SHIFT_MAX : shift);
 }
+
+// 从缓冲区字节数计算 OUTPUT_MASK_PTRS 的 mask 值（bits 31:7）。
+// 例：8 MiB → 0x007FFF80（低 7 位由硬件强制为 1，合起来是 0x7FFFFF）。
+constexpr uint32_t pt_output_mask_from_size(uint32_t buf_bytes)
+{
+    return ((buf_bytes - 1) >> 7) << 7;
+}
+
 // ── 黑匣子状态机 ──────────────────────────────────────────────────
 enum class pt_blackbox_state : uint8_t {
-    not_prepared,   // 缓冲区未分配 / TCG 环境禁用
+    not_prepared,   // 缓冲区未分配 / 环境不支持
     prepared,       // 缓冲区已分配，MSR 可配，但 TraceEn=0
     running,        // 已使能，PT 正在向缓冲区写入
 };
@@ -102,19 +111,46 @@ enum class pt_blackbox_state : uint8_t {
 //                     │        recycle()            │ disable()
 //                     └──── prepared ←──────────────┘
 //
-//   TCG 环境: prepare() 拒绝切换, 永久 not_prepared
-//   calibrate_offset(): prepared 态下调用, 不改变状态
-
+// 停机语义：disable() 只清 TraceEn、其余配置位原样写回（见 .cpp），
+// 因此停机后 OUTPUT_BASE / OUTPUT_MASK_PTRS 都可信，是离线解码的唯一元数据。
 struct pt_blackbox {
-    vm_interval       ring_interval;     // 物理连续环形缓冲区
-    uint32_t          tail_offset;       // 停录时的硬件 OutputOffset 快照
-    pt_blackbox_state state;             // 三态
+    vm_interval        ring_interval;    // 物理连续环形缓冲区
+    uint64_t           ctl;              // 写入的 CTL 原值（停机时用它清 bit0 写回）
+    uint32_t           tail_offset;      // 停录时的硬件 OutputOffset 快照
+    uint8_t            verify_status;    // enable 后回读的 IA32_RTIT_STATUS[7:0]
+    pt_blackbox_state  state;            // 三态
 };
 
-extern pt_blackbox* global_pt_blackboxes;  // per-CPU 数组, kinit 中 new
+// per-CPU 数组，BSP 在 APs_bringup 之前一次分配（见 pt_bringup_at_kernel_start）。
+extern pt_blackbox* global_pt_blackboxes;
+extern uint32_t     g_pt_blackbox_count;
 
-KURD_t prepare_blackbox(pt_blackbox *bb);
-KURD_t recycle_blackbox(pt_blackbox *bb);
-void   enable_blackbox(pt_blackbox *bb);
-void   disable_blackbox(pt_blackbox *bb); // 清 TraceEn 并刷回 tail_offset
-void   calibrate_offset(pt_blackbox *bb);
+// ── 能力位 ────────────────────────────────────────────────────────
+// BSP 用一次 CPUID 探测代表全体处理器：同一封装内各核只在子能力上分化
+// （实测唯一差异是 14H.00H:ECX[31] 的 RIP/LIP，64 位下不可分辨），
+// 不会出现「有的核完全没有 PT」。0 = 未探测/不可用，1 = 可用。
+extern uint8_t g_pt_capable;
+
+inline bool pt_capable() { return g_pt_capable != 0; }
+
+// BSP 一次探测（CPUID.07H.00H:EBX[25] + CPUID.14H.00H/01H）；返回是否置位。
+bool pt_probe_bsp_capability();
+
+// kernel_start、APs_bringup 之前调用：探测 → 视能力分配全部 per-CPU 环 →
+// 开 BSP 自己那颗。分配失败或空闲内存跌破总预算 25% → init_printk + boot fatal。
+void pt_bringup_at_kernel_start();
+
+// AP 在 ap_init 里调用：消费 BSP 预分配的槽，开自己那颗（未置位则空操作）。
+void pt_blackbox_enable_self();
+
+// panic 冻结：只清 TraceEn 并记下 OutputOffset。
+// panic 路径不要用 _self 版本（它读 GS，而 GS 正是 panic 现场最容易坏的东西）。
+void pt_blackbox_disable_self();
+void pt_blackbox_disable_pid(uint32_t pid);
+
+// 单槽原语（BSP bring-up 与自检工具用）
+KURD_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes);
+KURD_t recycle_blackbox(pt_blackbox* bb);
+void   enable_blackbox(pt_blackbox* bb);
+void   disable_blackbox(pt_blackbox* bb);
+void   calibrate_offset(pt_blackbox* bb);
