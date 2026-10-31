@@ -1449,41 +1449,39 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
 }
 
 // ════════════════════════════════════════════════════════════════
-// R3 冲突探测（第九跑修正版）—— 先把"背景底噪"量出来，再找尖峰
+// R3 冲突探测（第十跑：找到信号 → 现在验真）
 //
-// 前两轮（UC / clflush k≤64+稀疏）全部平坦，第九跑终于看清为什么：
-//   **ACT 速率与地址间距无关，稳定在 1.5~2.0 M/s**，连 k=0 都是 1.45 M/s。
-//   而单行自旋的背景只有 0.61 M/s。也就是说"我们这个访问节奏本身"就有
-//   ~1.5-2 M/s 的底噪（每次访问之间隔 ~160 ns，MC 会在这期间把 row 关掉，
-//   于是有一定比例的访问重新 ACT）。**没有底噪基准，尖峰就无从判断。**
-//   所以 k=0（同一地址）不能当基准 —— 第二次读直接命中 L1，连 DRAM 都不出。
-//   ⇒ 基准改成 **同一 row 内不同线（offset 64B）**：同样 clflush、同样出 DRAM、
-//     但绝不可能有 bank 冲突。它给出的数字才是"无冲突"的基线。
+// 第十跑（`init_log_3ad3ad80241d7735`）第一次拿到有效数据：
+//   标定点 sweep stride=2048 → act/acc = 0.94（期望 1.00，-6%，通过）
+//   基线（同一 row +64B）     → 0.193
+//   命中 k=324(+648KB)        → 1.107     ← 每次访问都 ACT
+//   命中 k=327(+654KB)        → 1.042
+//   均值 0.293 / 最小 0.143 / 最大 1.107
+// act/acc ≈ 1.0 的物理含义：两个地址不可能同时保持打开行 ⇒ 同 bank、不同 row。
+// 而且 324 与 327 之间隔着 325/326 两个正常点 ⇒ **不是周期，是哈希**。
 //
-// 判据：某点 act/acc 明显高于基线（本机实测基线 ≈0.3，冲突应 ≈1.0）
-//       → 同 bank 不同 row。
-//
-// 扫描：k = 1..512（2 KB ~ 1 MB），每点 2000 对。上一轮只密集扫到 128 KB，
-//       而 bank 哈希的周期可能远大于此；1 MB 以内密集扫，配合基线判读，
-//       才有机会看到尖峰。只在"疑似尖峰"时打印，避免日志被 500 行淹没。
-//
-// ⚠ 格式 bug（第九跑）：控制组用 per_x100 却按三位小数打印，0.353 显示成 0.035,
-//   恰好接近期望的 0.031 —— 差一点被自己的显示 bug 骗过去。现在统一用
-//   per_x1000 打印，并且**自动判 PASS/FAIL**，不再靠人眼比对。
+// 剩下的问题只有一个：512 个点里只命中 2 个，会不会是噪声？
+// 本轮改成：
+//   ① 扫 k=1..1024（2 MB），并在末尾打**直方图** —— 均值 0.293 到底是纯噪声，
+//      还是"多数 0.2 + 少数 1.0"的混合，只有分布能回答；
+//   ② 打印 top-8（不只命中阈值的），避免阈值卡掉中等强度的候选；
+//   ③ 命中点**复测 5 倍样本**再确认 —— 单次 2000 对的尖峰可能只是背景抖动；
+//   ④ 对确认点顺带测 2k / 3k：哈希映射下它们未必冲突，这本身就是一条判据
+//      （若 2k/3k 也全中，说明是周期而非哈希，前面"哈希"的判断要改）。
 // ════════════════════════════════════════════════════════════════
-constexpr uint64_t kActUnitBytes = 2048;      // 一次 ACT 的地址跨度（实测）
-constexpr uint64_t kPairCount    = 2000;      // 每个间距点 2000 对
-constexpr uint64_t kDenseKMax    = 512;       // 2 KB × 512 = 1 MB
-constexpr uint64_t kSameRowOff   = 64;        // 同一 row 内另一条线（基线用）
+constexpr uint64_t kActUnitBytes = 2048;
+constexpr uint64_t kPairCount    = 1500;      // 扫描点样本数
+constexpr uint64_t kConfirmMul   = 5;         // 命中点复测：样本 ×5
+constexpr uint64_t kDenseKMax    = 1024;      // 2 KB × 1024 = 2 MB
+constexpr uint64_t kSameRowOff   = 64;
+constexpr uint32_t kTopN         = 8;
+constexpr uint32_t kHistBuckets  = 16;        // 0.0~1.5，每档 0.1，末档溢出
 
-// 失效一条 64B 缓存行。`memory` clobber 防止 load 被提到 flush 前面 ——
-// 提早就等于没 flush，整个探测退化成 L1 测速（第六跑就是这么翻车的）。
 static inline void flush_line(const void* p)
 {
     asm volatile("clflush (%0)" :: "r"(p) : "memory");
 }
 
-// 两个地址交替读 pairs 次，每次读前都失效两条线。
 uint64_t ping_pong(phyaddr_t pa, phyaddr_t pb, uint64_t pairs)
 {
     const uint64_t va = PHYACC_VA(pa);
@@ -1498,24 +1496,19 @@ uint64_t ping_pong(phyaddr_t pa, phyaddr_t pb, uint64_t pairs)
     return s;
 }
 
-// 单点测量，返回 act/访问 ×1000（0.353 会返回 353，不会再有显示歧义）。
-uint64_t probe_point(phyaddr_t pa, phyaddr_t pb,
-                     uint64_t* out_ns_x100, uint64_t* out_act)
+// 返回 act/访问 ×1000
+uint64_t probe_point(phyaddr_t pa, phyaddr_t pb, uint64_t pairs,
+                     uint64_t* out_act)
 {
     (void)ping_pong(pa, pb, 32);                  // 预热
 
     const uint64_t a0 = act_total();
-    const uint64_t t0 = init_tsc_now();
-    (void)ping_pong(pa, pb, kPairCount);
-    const uint64_t t1 = init_tsc_now();
+    (void)ping_pong(pa, pb, pairs);
     const uint64_t a1 = act_total();
 
-    const uint64_t acc = kPairCount * 2ull;
+    const uint64_t acc = pairs * 2ull;
     const uint64_t d   = (a1 >= a0) ? (a1 - a0) : 0;
-    const uint64_t ns  = init_tsc_to_ns(t1 - t0);
-
-    if (out_act)     *out_act     = d;
-    if (out_ns_x100) *out_ns_x100 = (acc != 0 && ns != 0) ? (ns * 100ull / acc) : 0;
+    if (out_act) *out_act = d;
     return (acc != 0) ? (d * 1000ull / acc) : 0;
 }
 
@@ -1526,82 +1519,138 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
         return;
     }
     if (span < (kDenseKMax + 2) * kActUnitBytes) {
-        init_printk("rowhammer: r3: conflict skipped（工作集 %luMB 不够铺到 %luKB）",
+        init_printk("rowhammer: r3: conflict skipped（工作集 %luMB 不够铺到 %luMB）",
                     (unsigned long)(span / MB),
-                    (unsigned long)(kDenseKMax * kActUnitBytes / 1024ull));
+                    (unsigned long)(kDenseKMax * kActUnitBytes / MB));
         return;
     }
 
-    // ── 基线：同一 row 内 64B 处（绝不可能 bank 冲突），clflush 照样打掉缓存 ──
-    uint64_t base_ns = 0, base_act = 0;
-    const uint64_t base_x1000 = probe_point(base, base + kSameRowOff, &base_ns, &base_act);
-    init_printk("rowhammer: r3: baseline 同一row(+%luB) act=%lu act/acc=%lu.%03lu "
-                "ns/acc=%lu.%02lu（无冲突基准）",
+    // ── 基线：同一 row 内 64B 处（结构上不可能 bank 冲突）──
+    uint64_t base_act = 0;
+    const uint64_t base_x1000 = probe_point(base, base + kSameRowOff, kPairCount, &base_act);
+    init_printk("rowhammer: r3: baseline 同一row(+%luB) act=%lu act/acc=%lu.%03lu",
                 (unsigned long)kSameRowOff, (unsigned long)base_act,
-                (unsigned long)(base_x1000 / 1000), (unsigned long)(base_x1000 % 1000),
-                (unsigned long)(base_ns / 100), (unsigned long)(base_ns % 100));
+                (unsigned long)(base_x1000 / 1000), (unsigned long)(base_x1000 % 1000));
 
     if (base_x1000 == 0) {
-        init_printk("rowhammer: r3: baseline 为 0 —— 无法判读，本探测作废");
+        init_printk("rowhammer: r3: baseline 为 0 —— 判读无从下手，本探测作废");
         return;
     }
 
-    // 冲突判据：显著高于基线（≥1.8× 且绝对量 ≥0.5）才算，留足噪声余量。
-    const uint64_t thr_x1000 = (base_x1000 * 18ull / 10ull < 500ull)
-                                   ? 500ull : (base_x1000 * 18ull / 10ull);
+    // 阈值：显著高于基线（≥2.5×）且绝对量 ≥0.6。第十跑的命中是 1.0+，余量充足。
+    uint64_t thr = base_x1000 * 25ull / 10ull;
+    if (thr < 600ull) thr = 600ull;
 
-    init_printk("rowhammer: r3: scan k=1..%lu（%luB 间距，每点 %lu 对）阈值 act/acc≥%lu.%03lu",
-                (unsigned long)kDenseKMax, (unsigned long)kActUnitBytes,
+    init_printk("rowhammer: r3: scan k=1..%lu（%luMB）每点 %lu 对 阈值=%lu.%03lu",
+                (unsigned long)kDenseKMax,
+                (unsigned long)(kDenseKMax * kActUnitBytes / MB),
                 (unsigned long)kPairCount,
-                (unsigned long)(thr_x1000 / 1000), (unsigned long)(thr_x1000 % 1000));
+                (unsigned long)(thr / 1000), (unsigned long)(thr % 1000));
 
-    uint64_t hit_k[16] = { 0 };
-    uint64_t hit_v[16] = { 0 };
-    uint32_t hit_n     = 0;
-    uint64_t vmin = ~0ull, vmax = 0, vsum = 0;
+    uint32_t hist[kHistBuckets] = { 0 };
+    uint64_t top_k[kTopN]  = { 0 };
+    uint64_t top_v[kTopN]  = { 0 };
+    uint32_t hit_n = 0;
     uint64_t k_done = 0;
+    uint64_t vsum = 0, vmin = ~0ull, vmax = 0;
 
     for (uint64_t k = 1; k <= kDenseKMax; ++k) {
         const phyaddr_t pb = base + k * kActUnitBytes;
         if (pb + 8 > base + span) break;
 
-        uint64_t ns_x100 = 0, act = 0;
-        const uint64_t per_x1000 = probe_point(base, pb, &ns_x100, &act);
-
+        uint64_t act = 0;
+        const uint64_t v = probe_point(base, pb, kPairCount, &act);
         k_done = k;
-        if (per_x1000 < vmin) vmin = per_x1000;
-        if (per_x1000 > vmax) vmax = per_x1000;
-        vsum += per_x1000;
+        vsum += v;
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
 
-        if (per_x1000 >= thr_x1000) {
-            if (hit_n < 16) { hit_k[hit_n] = k; hit_v[hit_n] = per_x1000; }
-            ++hit_n;
-            init_printk("rowhammer: r3: HIT k=%lu(+%luKB) act=%lu act/acc=%lu.%03lu "
-                        "ns/acc=%lu.%02lu  ← 高于基线，疑似同 bank",
-                        (unsigned long)k, (unsigned long)(k * kActUnitBytes / 1024ull),
-                        (unsigned long)act,
-                        (unsigned long)(per_x1000 / 1000), (unsigned long)(per_x1000 % 1000),
-                        (unsigned long)(ns_x100 / 100), (unsigned long)(ns_x100 % 100));
+        uint32_t b = (uint32_t)(v / 100ull);
+        if (b >= kHistBuckets) b = kHistBuckets - 1;
+        ++hist[b];
+        if (v >= thr) ++hit_n;
+
+        // top-N：插入排序，只要最大的几个
+        for (uint32_t i = 0; i < kTopN; ++i) {
+            if (v > top_v[i]) {
+                for (uint32_t j = kTopN - 1; j > i; --j) {
+                    top_v[j] = top_v[j - 1];
+                    top_k[j] = top_k[j - 1];
+                }
+                top_v[i] = v;
+                top_k[i] = k;
+                break;
+            }
         }
     }
 
     const uint64_t vavg = (k_done != 0) ? (vsum / k_done) : 0;
-    init_printk("rowhammer: r3: 汇总 k=1..%lu（%luKB）act/acc 基线=%lu.%03lu "
-                "均值=%lu.%03lu 最小=%lu.%03lu 最大=%lu.%03lu 命中=%u",
+    init_printk("rowhammer: r3: 汇总 k=1..%lu 基线=%lu.%03lu 均值=%lu.%03lu "
+                "最小=%lu.%03lu 最大=%lu.%03lu 超阈值=%u",
                 (unsigned long)k_done,
-                (unsigned long)(k_done * kActUnitBytes / 1024ull),
                 (unsigned long)(base_x1000 / 1000), (unsigned long)(base_x1000 % 1000),
                 (unsigned long)(vavg / 1000), (unsigned long)(vavg % 1000),
                 (unsigned long)(vmin / 1000), (unsigned long)(vmin % 1000),
                 (unsigned long)(vmax / 1000), (unsigned long)(vmax % 1000),
                 (unsigned)hit_n);
 
-    if (hit_n == 0) {
-        init_printk("rowhammer: r3: 1MB 内无冲突点。注意这是**弱结论**：底噪本身就有 "
-                    "%lu.%03lu，若 banks 的哈希周期 > 1MB 则扫不到 —— 下一步是把 k "
-                    "扩到 1..8192（16MB），不要就此宣布 bank 结构不存在",
-                    (unsigned long)(base_x1000 / 1000), (unsigned long)(base_x1000 % 1000));
+    // 直方图：均值到底是噪声，还是"多数低 + 少数高"的混合
+    char hbuf[256];
+    uint32_t hp = 0;
+    for (uint32_t i = 0; i < kHistBuckets; ++i) {
+        const uint32_t cnt = hist[i];
+        if (cnt == 0) continue;
+        if (hp + 24 < sizeof(hbuf))
+            hp += init_format(hbuf + hp, (uint32_t)sizeof(hbuf) - hp,
+                              "%lu.%lu:%lu ", (unsigned long)i / 10ul,
+                              (unsigned long)i % 10ul, (unsigned long)cnt);
     }
+    hbuf[hp] = '\0';
+    init_printk("rowhammer: r3: 直方图(act/acc 分档:点数) %s", hbuf);
+
+    // top-8
+    for (uint32_t i = 0; i < kTopN; ++i) {
+        if (top_k[i] == 0) break;
+        init_printk("rowhammer: r3: top%u k=%lu(+%luKB) act/acc=%lu.%03lu",
+                    (unsigned)i + 1u,
+                    (unsigned long)top_k[i],
+                    (unsigned long)(top_k[i] * kActUnitBytes / 1024ull),
+                    (unsigned long)(top_v[i] / 1000), (unsigned long)(top_v[i] % 1000));
+    }
+
+    // ── 复测确认：单次 2000 对的尖峰可能只是背景抖动 ──
+    uint32_t confirmed = 0;
+    for (uint32_t i = 0; i < kTopN; ++i) {
+        if (top_k[i] == 0 || top_v[i] < thr) break;
+
+        const phyaddr_t pb = base + top_k[i] * kActUnitBytes;
+        uint64_t act = 0;
+        const uint64_t v = probe_point(base, pb, kPairCount * kConfirmMul, &act);
+        const bool ok = (v >= thr);
+        if (ok) ++confirmed;
+
+        // 顺带测 2k / 3k：哈希映射下未必冲突；周期性映射下必然冲突
+        uint64_t v2 = 0, v3 = 0;
+        if (top_k[i] * 3ull * kActUnitBytes + 8 <= span) {
+            v2 = probe_point(base, base + top_k[i] * 2ull * kActUnitBytes, kPairCount, &act);
+            v3 = probe_point(base, base + top_k[i] * 3ull * kActUnitBytes, kPairCount, &act);
+        }
+
+        init_printk("rowhammer: r3: confirm k=%lu act/acc=%lu.%03lu（×%lu 样本）%s  "
+                    "2k=%lu.%03lu 3k=%lu.%03lu",
+                    (unsigned long)top_k[i],
+                    (unsigned long)(v / 1000), (unsigned long)(v % 1000),
+                    (unsigned long)kConfirmMul,
+                    ok ? "→ CONFIRMED" : "→ 判为噪声（复测回落）",
+                    (unsigned long)(v2 / 1000), (unsigned long)(v2 % 1000),
+                    (unsigned long)(v3 / 1000), (unsigned long)(v3 % 1000));
+    }
+
+    init_printk("rowhammer: r3: 结论 确认冲突点=%u/%u（超阈值者）；%s",
+                (unsigned)confirmed, (unsigned)hit_n,
+                (confirmed != 0)
+                    ? "同 bank 配对成立，可进 R5 布点"
+                    : "本轮无确认点 —— 扩到 k=1..8192 或提高每点样本后再判");
 }
 
 // ════════════════════════════════════════════════════════════════
