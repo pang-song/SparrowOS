@@ -996,6 +996,26 @@ struct rate_t {
     uint64_t checksum;
 };
 
+// 从一次**真实扫描**里反推 DCLK（Hz）。返回 0 = 计数器不走 / 值不合理。
+//
+// 为什么不能空闲自旋着测（2026-10-31 真机踩的坑）
+// ----------------------------------------------
+//   第一版是"读计数器 → 自旋 2 ms → 再读"，结果拿到 dclk≈27 kHz，
+//   下游 ns 换算全线变成 1e7 量级。原因写在寄存器名字里：
+//   PWM_NON_SR_COUNT 统计的是 **非 self-refresh** 的 DCLK —— 自旋期间一个
+//   内存访问都没有，而本平台的 SREF 空闲阈值只有 500 ns，计数器当场停摆。
+//   所以要测频率，必须让 MC 一直忙：直接借 d64 那一轮的起止计数器增量。
+uint64_t dclk_from_rate(const rate_t& r, uint64_t fs)
+{
+    if (fs == 0) return 0;
+    const uint64_t d  = r.nonsr[kRateRounds - 1];   // 稳态轮：MC 全程在搬数据
+    const uint64_t ns = init_tsc_to_ns(r.ticks[kRateRounds - 1]);
+    if (d == 0 || ns == 0) return 0;
+    const uint64_t hz = d * 1000000000ull / ns;
+    // 合理区间 100 MHz ~ 6 GHz：超出就是计数器语义变了，不要拿它换算
+    return (hz >= 100000000ull && hz <= 6000000000ull) ? hz : 0;
+}
+
 // 固定步长扫一遍 span：独立 load（不是依赖链）——测"能发多快"，不是"来回多慢"。
 // 累加和随结果返回并打印，编译器因此不能把这段消掉（不需要 volatile 或屏障）。
 //
@@ -1042,12 +1062,25 @@ void report_rate(const char* tag, uint64_t span, uint64_t stride,
     const uint64_t touched_kb = ((span / stride) * 64ull) >> 10;
     const uint64_t l3_kb      = l3 >> 10;
 
-    init_printk("rowhammer: r1: rate %s stride=%luB span=%luMB acc/rd=%lu "
-                "ticks=%lu,%lu,%lu checksum=0x%lx",
-                tag, (unsigned long)stride, (unsigned long)(span / MB),
-                (unsigned long)r.acc_per_round,
-                (unsigned long)r.ticks[0], (unsigned long)r.ticks[1],
-                (unsigned long)r.ticks[2], (unsigned long)r.checksum);
+    // 每条 rate 行都自带**这一轮实测的 DCLK**：如果画屏/等待让 OPP 变了，
+    // 这里立刻能看出来，不需要假设"每次启动内存都停在同一档"。
+    const uint64_t hz_run = dclk_from_rate(r, fs_per_tick);
+    if (hz_run != 0)
+        init_printk("rowhammer: r1: rate %s stride=%luB span=%luMB acc/rd=%lu "
+                    "dclk=%lu.%luMHz ticks=%lu,%lu,%lu checksum=0x%lx",
+                    tag, (unsigned long)stride, (unsigned long)(span / MB),
+                    (unsigned long)r.acc_per_round,
+                    (unsigned long)(hz_run / 1000000ull),
+                    (unsigned long)((hz_run / 100000ull) % 10ull),
+                    (unsigned long)r.ticks[0], (unsigned long)r.ticks[1],
+                    (unsigned long)r.ticks[2], (unsigned long)r.checksum);
+    else
+        init_printk("rowhammer: r1: rate %s stride=%luB span=%luMB acc/rd=%lu "
+                    "dclk=? ticks=%lu,%lu,%lu checksum=0x%lx",
+                    tag, (unsigned long)stride, (unsigned long)(span / MB),
+                    (unsigned long)r.acc_per_round,
+                    (unsigned long)r.ticks[0], (unsigned long)r.ticks[1],
+                    (unsigned long)r.ticks[2], (unsigned long)r.checksum);
 
     // 稳态取最后一轮（前两轮可能被缓存预热/污染）。
     const uint64_t ns = init_tsc_to_ns(r.ticks[kRateRounds - 1]);
@@ -1082,26 +1115,6 @@ void report_rate(const char* tag, uint64_t span, uint64_t stride,
 //   ② SC_GS_CFG.gear_mode：gear2 时 DRAM 时钟 = 2×DCLK，gear4 时相等 ——
 //      tCK 周期要靠它换算，这也是一条读出来的事实而不是约定。
 // ════════════════════════════════════════════════════════════════
-
-// 从一次**真实扫描**里反推 DCLK（Hz）。返回 0 = 计数器不走 / 值不合理。
-//
-// 为什么不能空闲自旋着测（2026-10-31 真机踩的坑）
-// ----------------------------------------------
-//   第一版是"读计数器 → 自旋 2 ms → 再读"，结果拿到 dclk≈27 kHz，
-//   下游 ns 换算全线变成 1e7 量级。原因写在寄存器名字里：
-//   PWM_NON_SR_COUNT 统计的是 **非 self-refresh** 的 DCLK —— 自旋期间一个
-//   内存访问都没有，而本平台的 SREF 空闲阈值只有 500 ns，计数器当场停摆。
-//   所以要测频率，必须让 MC 一直忙：直接借 d64 那一轮的起止计数器增量。
-uint64_t dclk_from_rate(const rate_t& r, uint64_t fs)
-{
-    if (fs == 0) return 0;
-    const uint64_t d  = r.nonsr[kRateRounds - 1];   // 稳态轮：MC 全程在搬数据
-    const uint64_t ns = init_tsc_to_ns(r.ticks[kRateRounds - 1]);
-    if (d == 0 || ns == 0) return 0;
-    const uint64_t hz = d * 1000000000ull / ns;
-    // 合理区间 100 MHz ~ 6 GHz：超出就是计数器语义变了，不要拿它换算
-    return (hz >= 100000000ull && hz <= 6000000000ull) ? hz : 0;
-}
 
 // ps → 纳秒×100（无浮点）。
 #define NS_X100(ticks, tick_ps) ((uint64_t)(ticks) * (tick_ps) / 10ull)
@@ -1211,6 +1224,16 @@ bool r1_rate_probe()
         // 同一个步长在整段 span 上：触碰 span/4 行，128MB → 32MB > L3。
         const rate_t r256 = run_stride(w.pa, w.bytes, 256, s_mc0);
         report_rate("d256", w.bytes, 256, r256, fs, l3);
+
+        // ── A/B 对照：同一配置再跑一次 ──
+        //   从下面这一行 printk 起，到 d256b 开始之前，中间隔着三行画屏
+        //   （每行一次 ~3.9 MB 全屏滚动 + 写 FB）。两次运行之差就是
+        //   **画屏系数** —— 这是唯一能用数据回答"GOP 噪音要不要紧"的办法，
+        //   不靠推理。同时两次的 dclk 字段顺带验证 OPP 有没有被画屏带跑。
+        init_printk("rowhammer: r1: rate d256b 开始（A/B 对照：与上一条 d256 完全同参，"
+                    "中间隔了画屏）");
+        const rate_t r256b = run_stride(w.pa, w.bytes, 256, s_mc0);
+        report_rate("d256b", w.bytes, 256, r256b, fs, l3);
 
         // OPP 换算放在最后：它要借 d64 稳态轮的计数器增量（那一轮 MC 全程在忙）。
         if (s_mc0 != nullptr) report_opp(s_mc0, r64, fs);
