@@ -500,6 +500,14 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     init_ring_bind((void*)&__init_ringlog_start,
                    (uint64_t)&__init_ringlog_end - (uint64_t)&__init_ringlog_start);
 
+    // ── 资产树（handoff 清单）在 Phase 0 出生 ──
+    //   只依赖 init 堆（链接期 arena，上面刚 linktime_init），不依赖页表/分区，
+    //   所以技术上可以在这一步构造。为什么必须提前：
+    //   Phase 1b 的 init_memory_base 会回收 UEFI 的 BootServices / 运行时内存，
+    //   而 SMBIOS 一类的固件事实就住在那里（UEFI 2.9 §2.3）。打捞窗口在回收之前，
+    //   打捞完就想就地登记成资产——否则只能"先暂存 .bss、后补登"，多一层拷贝。
+    g_asset_registry = new init_asset_registry_t();
+
     init_printk("======== init_v4 E1: arg0(pkg_va)=%p arg1(window_vbase)=%p ========",
                 (void*)header_va, (void*)window_vbase);
     if (g_uart_base_port)
@@ -664,8 +672,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     init_printk("T2: kernel_tmp=0x%lx P2[64..255] P3[256..511]",
                 (unsigned long)kernel_tmp_table.get_root());
 
-    // ── 资产树（handoff 清单）显式构造——全局裸指针零动态初始化 ──
-    g_asset_registry = new init_asset_registry_t();
+    // ── 资产树已在 Phase 0 构造（见 init_main 开头），此处不再构造 ──
 
     // UART 基址 → "uart_base scalar" 资产（0 = 无串口）。
     // kernel 不允许写死 COM1：它在 exec_env_prepare 的资产表 pour 之后立即认领
