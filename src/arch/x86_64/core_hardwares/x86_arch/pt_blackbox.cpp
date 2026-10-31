@@ -71,6 +71,11 @@ bool pt_probe_bsp_capability()
 {
     g_pt_capable = 0;
 
+    // 虚拟化层可以只暴露 CPUID.14H 而不实现 RTIT MSR —— 本项目的 KVM 档用
+    // `-cpu host`，正是这种形态：CPUID 说有 PT，WRMSR 却 #GP（不是静默失败）。
+    // PT 的价值在真机竞态取证，虚拟档位一律不启用；要开也只改这一行。
+    if (g_env != ENV_BARE_METAL) return false;
+
     uint32_t a = 0, b = 0, c = 0, d = 0;
 
     cpuid_raw(0, 0, a, b, c, d);
@@ -250,7 +255,8 @@ void pt_bringup_at_kernel_start()
     if (global_pt_blackboxes != nullptr) return;   // 幂等
 
     if (!pt_probe_bsp_capability()) {
-        init_printk("[pt] no Intel PT on this processor - blackbox disabled");
+        init_printk("[pt] blackbox disabled (env=%u, no usable Intel PT)",
+                    (unsigned)g_env);
         return;
     }
 
