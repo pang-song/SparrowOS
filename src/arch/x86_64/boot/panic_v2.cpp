@@ -13,6 +13,7 @@
 #include "abi/src_loc.h"
 #include "log/vprintkv2.h"
 #include "memory/kpoolmemmgr.h"       // operator new[]（槽数组分配）
+#include "arch/x86_64/intel_processor_trace.h"  // PT 黑匣子：panic 时冻结本核的环
 #include <cstdarg>
 
 // panic 路径只认这一条声明，不 include 整个中断管理器头：
@@ -88,9 +89,13 @@ bool ctx_is_plausible(const x64_standard_context_v2* c)
 // 认不出自己（静态表未就绪）就不写槽，直接停 —— 宁可不留痕，不写错别人的槽。
 [[noreturn]] void park_self_slot()
 {
+    // 旁观核：确认停车 = 冻结本核的 PT 环。放在最前面，后面只剩写槽和 cli;hlt。
+    // 用 pid 版本（不读 GS）：走到这里说明已 panic，GS 可能是坏的。
     __atomic_store_n(&g_panic_park_latched, 1, __ATOMIC_RELEASE);
     uint32_t me = 0;
-    if (lookup_pid_no_gs(&me) && g_panic_slots != nullptr && me < g_panic_ncpu) {
+    const bool have_me = lookup_pid_no_gs(&me);
+    if (have_me) pt_blackbox_disable_pid(me);
+    if (have_me && g_panic_slots != nullptr && me < g_panic_ncpu) {
         // 只给「还没挂过牌」的核贴 GATED。已经 HALTED 的核是败犬（它先挂牌
         // 再写遗言），若此刻被 NMI 打断，它仍应被记成「败犬中途而死」，
         // 而不是伪装成被门闩叫停的旁观核 —— 那是两种不同的证据。
@@ -306,6 +311,9 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
         if (__atomic_fetch_or(&mine->flags, PANIC_SLOT_HALTED, __ATOMIC_ACQ_REL)
                 & PANIC_SLOT_HALTED)
             park_forever();                    // 重入：挂过牌了，不再格式化（防坏栈死循环）
+        // 确认 panic 身份后立刻冻结本核的 PT 环：后面的写槽/格式化/串口输出
+        // 都是 panic 自己产生的噪声，不该覆盖崩溃前的历史。
+        pt_blackbox_disable_pid(me);
         if (ctx_is_plausible(ctx)) panic_frame(ctx, &mine->ctx);
         if (fmt) {
             va_list ap; va_start(ap, fmt);
@@ -320,6 +328,11 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     }
 
     // ── 赢家：先保命（现场 + 遗言），再动世界 ──
+    // 但 PT 环要第一个冻：panic 自己的格式化/串口输出跑起来之后，环里就只剩
+    // panic 的噪声了。先清 TraceEn 同时把内部缓冲 flush 干净，崩溃前的尾巴
+    // 才真正落在内存里。
+    pt_blackbox_disable_pid(me);
+
     auto* bbs = g_bbs_pa ? reinterpret_cast<panic_bbs_t*>(g_kernel_phyacc + g_bbs_pa)
                          : nullptr;
     if (bbs == nullptr || bbs->magic != PANIC_BBS_MAGIC ||
