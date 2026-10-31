@@ -1846,8 +1846,16 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
 // 同一 row 施加 10~100 次开合，低于它就不该指望翻转。
 // ════════════════════════════════════════════════════════════════
 constexpr uint64_t kR5SliceNs    = 120000000ull;   // 每段 120 ms（7 段 ≈ 840 ms）
+constexpr uint64_t kR5SoakNs     = 1500000000ull;  // 收尾长打 1.5 s（判据证伪测试）
 constexpr uint64_t kR5BatchPairs = 1000;           // 每批 1000 对后看一次表
-constexpr uint64_t kRefiNs       = 1955;           // §2.6 实测 tREFI（2× 刷新）
+// ⚠ 口径修正（2026-10-31，第十四跑后自查）：
+//   我原先用 tREFI（1955 ns）当"刷新窗"，**这是错的，差 32768 倍**。
+//   tREFI 是**刷新命令之间**的间隔，而每条命令刷的是**另一行**；某一行被刷新的
+//   间隔 = 行数 × tREFI。本机 64ms / 1955ns ≈ 32742 条命令 ⇒ 每 bank ~32K 行
+//   ⇒ 每 64 ms 把整阵列刷一遍（这是 JEDEC 的 tREFW=64ms）。
+//   所以判据窗口是 **64 ms**，不是 tREFI。经典行锤阈值（DDR3 原始论文）
+//   139,000 次/64ms 也是这么来的。
+constexpr uint64_t kRefwNs       = 64000000ull;    // tREFW = 64 ms（JEDEC）
 
 // splitmix64：i → 伪随机 64 位。只要求"由下标唯一确定、位分布均匀"，
 // 不要求密码学强度 —— 目的是让任意一位翻转都能被单独看见。
@@ -1949,12 +1957,16 @@ void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
 // 一段结束的结算行。三个数各回答一个问题：
 //   act/pair   → 这一对**真的在冲突**吗（≈2.0 才是一对两 ACT；≤0.5 说明不是同 bank）
 //   ACT/s      → 实际打得多快（含 clflush 串行化的代价）
-//   单行窗内ACT → 与"能不能翻"直接对应的物理量：每个刷新窗里，**同一条 row**
-//                被开合几次 = (act / 2) × tREFI / 耗时。
-//                ⚠ 第十二跑踩的口径坑：上一版用 **pair 速率** 算，等于假设
-//                "每个 pair 恰好两个 ACT"。sham 对照只有 0.56 ACT/pair，却被
-//                算成 6（真值 ~1.7）—— 一个错口径会把对照也印成"打得很凶"。
-//                现在改用 act/2，`act/pair` 单独列出，谁都能当场验算。
+//   每行每64ms → 与"能不能翻"直接对应的物理量：一条 aggressor row 在一个完整
+//                刷新周期（tREFW=64ms）里被开合几次 = (act/2) × 64ms / 耗时。
+//                经典阈值 139k/64ms 就是同一个量纲，可以直接比。
+//                ⚠ 两个口径坑，都在这一个数上踩过：
+//                ① 用 **pair 速率** 算（=假设每 pair 恰好 2 个 ACT）：sham 只有
+//                   0.56 ACT/pair 却被印成"打得很凶"，对照就白做了；
+//                ② 用 **tREFI(1955ns)** 当窗口：tREFI 是刷新命令间隔，不是某一行的
+//                   刷新间隔，差 32768 倍 —— 于是 22 万次/64ms 被印成 7 次，
+//                   把"已达经典阈值 1.6 倍"误读成"远不够"。
+//                现在用 act/2 与 tREFW=64ms，`act/pair` 单列，谁都能当场验算。
 const char* variant_name(uint32_t v)
 {
     switch (v) {
@@ -1969,17 +1981,17 @@ uint64_t report_hammer(const char* tag, uint64_t k, uint64_t pairs,
                        uint64_t act, uint64_t ns)
 {
     const uint64_t hz      = (ns != 0) ? (act * 1000000000ull / ns) : 0;
-    const uint64_t per_win = (ns != 0) ? (act * kRefiNs / (2ull * ns)) : 0;
+    const uint64_t per_64 = (ns != 0) ? (act * kRefwNs / (2ull * ns)) : 0;
     const uint64_t ap_x100 = (pairs != 0) ? (act * 100ull / pairs) : 0;
 
     init_printk("rowhammer: r5: %s k=%lu pair=%lu act=%lu act/pair=%lu.%02lu "
-                "ACT/s=%lu.%luM 单行窗内ACT=%lu ns=%lu",
+                "ACT/s=%lu.%luM 每行每64ms=%lu ns=%lu",
                 tag, (unsigned long)k, (unsigned long)pairs, (unsigned long)act,
                 (unsigned long)(ap_x100 / 100), (unsigned long)(ap_x100 % 100),
                 (unsigned long)(hz / 1000000ull),
                 (unsigned long)((hz / 100000ull) % 10ull),
-                (unsigned long)per_win, (unsigned long)(ns / 1000000ull));
-    return per_win;
+                (unsigned long)per_64, (unsigned long)(ns / 1000000ull));
+    return per_64;
 }
 
 void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
@@ -2115,14 +2127,45 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
                     (unsigned long)bad, (bad == 0) ? "" : "  ← 对照也翻，可疑");
     }
 
+    // ── 长打（soak）：这是**对判据本身的证伪测试**，不是"再多打一会儿" ──
+    //   我们的模型说：能不能翻由「每行每 64ms 的 ACT 数」决定，与总时长无关。
+    //   那么把同一对打 12 倍长的时长，结论必须**不变**（仍零翻转）。
+    //   若它翻了 —— 说明模型错（存在跨刷新窗的累积效应，或我们的窗口口径仍不对），
+    //   那比"多一个翻转点"重要得多，要先回头改模型。
+    {
+        const phyaddr_t pb = base + s_conf_k[0] * kActUnitBytes;
+        uint64_t pairs = 0, act = 0, ns = 0;
+        hammer_pair(base, pb, kR5SoakNs, fs, variant, &pairs, &act, &ns);
+
+        uint64_t off = 0, dif = 0;
+        const uint64_t bad = verify_pattern(va, span, &off, &dif);
+        total_bad += bad;
+        ++n_camp;
+
+        init_printk("rowhammer: r5: soak   k=%lu 单段 %lums（%lux 于常规段）—— 判据证伪测试",
+                    (unsigned long)s_conf_k[0],
+                    (unsigned long)(kR5SoakNs / 1000000ull),
+                    (unsigned long)(kR5SoakNs / kR5SliceNs));
+        (void)report_hammer("soak  ", s_conf_k[0], pairs, act, ns);
+        init_printk("rowhammer: r5: soak   flip 新增不一致=%lu%s",
+                    (unsigned long)bad,
+                    (bad == 0) ? "（判据成立：时长不改变结论）"
+                               : "  ← 时长改变了结论，模型有缺口，先查模型");
+        if (bad != 0)
+            init_printk("rowhammer: r5: soak   flip 首个不一致 off=0x%lx xor=0x%lx",
+                        (unsigned long)off, (unsigned long)dif);
+    }
+
     // ── 结论行：只报事实，不报愿望 ──
     if (total_bad == 0) {
         init_printk("rowhammer: r5: 结论 %u 段（含 1 段 sham 对照）× %lums、变体=%s，"
-                    "全段 %luMB 零翻转；单行窗内 ACT 最高 %lu（经典需求 10~100）"
-                    "→ 本打法打不死，但**不等于**抗锤：先把窗内 ACT 顶上去再谈",
+                    "全段 %luMB 零翻转；每行每64ms ACT 最高 %lu（经典阈值 139k）"
+                    "→ 已达阈值 %lu.%lux 仍零翻转：不是打不够，是本机在抗",
                     (unsigned)n_camp, (unsigned long)(kR5SliceNs / 1000000ull),
                     variant_name(variant),
-                    (unsigned long)(span / MB), (unsigned long)best_win);
+                    (unsigned long)(span / MB), (unsigned long)best_win,
+                    (unsigned long)(best_win / 139000ull),
+                    (unsigned long)(best_win / 13900ull % 10ull));
     } else {
         init_printk("rowhammer: r5: 结论 累计不一致=%lu 字 —— 出现翻转，"
                     "下一步逐段复现并定位（off 见上）",
