@@ -270,6 +270,14 @@ sudo ./mchbar_dump --dclk 1        # 自测 DCLK（忙等 1 s），再算 tCK �
 sudo ./mchbar_dump --tck-ps 358    # 不想跑忙等：直接给 tCK（默认 358 = DDR5-5600）
 ```
 
+`--dclk` 会**先临时打开** `OS_TELEMETRY_CONTROL.bit0`（否则 `PWM_NON_SR_COUNT`
+只在它自己的 PWM 窗口累加，1 s 只涨两万多，换算出的 tCK 会是 11 µs 这种垃圾），
+结束后按原值恢复。两道闸门：DCLK 不在 [100, 4000) MHz、tCK 不在 [0.2, 2.0) ns
+就**拒绝换算**，只打原始 tCK 计数——宁可缺一列，也不让假换算数进日志。
+
+本机实测（2026-10-31）：`REFRESH_2X_MODE=00`、`tREFI=5460 tCK`、器件 16 Gb
+⇒ **1×，窗口 64 ms**（详见 `Docs/Debug/rowhammer_plan_draft.md` §2.31）。
+
 自检：DDR5-5600 应读出 tCK 357~358 ps；若读出 1432 ps（4 倍），说明 gear 因子写反了
 （`init.elf` 上踩过这个坑，CL46 会变成 65.9 ns —— DDR5 不可能）。
 

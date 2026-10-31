@@ -237,21 +237,28 @@ static const char *rate_code_str(unsigned v)
     }
 }
 
-static void dump_refresh_window(volatile uint8_t *base, double tck_ns)
+static void dump_refresh_window(volatile uint8_t *base, double tck_ns, int tck_ok)
 {
     printf("\n=== 刷新窗口：per-row 间隔是 64 还是 32 ms ===\n");
-    printf("   tCK = %.4f ns（由 DCLK × gear 换算；见 --dclk）\n", tck_ns);
+    if (tck_ok)
+        printf("   tCK = %.4f ns（由 DCLK × gear 换算；见 --dclk）\n", tck_ns);
+    else
+        printf("   tCK **不可信** → 本节的 ns/µs 列一律不打印，只看 tCK 计数。\n"
+               "   （宁可缺一列，也不让一个\"看起来合理\"的换算数混进日志——\n"
+               "     上一次就是 0.88%% 与 88.57%% 这种错，比崩溃难抓。）\n");
 
     /* ② 2× 刷新策略 */
     uint32_t ptm = rd32(base, 0x5880);
     unsigned mode = (ptm >> 2) & 3u;
     printf("\n0x5880  DDR_PTM_CTL          = 0x%08x\n", ptm);
     printf("        REFRESH_2X_MODE(3:2) = %u  %s\n", mode, refresh_2x_str(mode));
-    printf("        CLTM_ENABLE(1)=%u  OLTM_ENABLE(0)=%u  EXTTS_ENABLE(4)=%u"
-           "  DISABLE_DRAM_TS(7)=%u  LOCK_PTM_REGS(5)=%u\n",
+    printf("        其余策略位：CLTM(1)=%u OLTM(0)=%u EXTTS(4)=%u DISABLE_DRAM_TS(7)=%u"
+           " LOCK_PTM_REGS(5)=%u\n",
            (ptm >> 1) & 1u, ptm & 1u, (ptm >> 4) & 1u, (ptm >> 7) & 1u, (ptm >> 5) & 1u);
+    if (mode != 0)
+        printf("        ⚠ 非 0：热状态到了会**自动**把 tREFI 砍半 → 窗口变 32 ms。"
+               "每次跑必须同屏记热状态，否则跨跑不可比。\n");
 
-    /* ①③ 每 MC / 每通道 / 每 rank */
     for (int mc = 0; mc < 2; mc++) {
         for (int ch = 0; ch < 2; ch++) {
             uint64_t cb = chan_base(mc, ch);
@@ -271,22 +278,31 @@ static void dump_refresh_window(volatile uint8_t *base, double tck_ns)
                 printf("   tREFI = 0 —— 该通道未配置（没插内存），跳过\n");
                 continue;
             }
-            printf("   tREFI   (17:0)  = %u tCK = %.1f ns  ← 刷新**命令**间隔\n",
-                   t_refi, t_refi * tck_ns);
-            printf("   tRFC    (30:18) = %u tCK = %.1f ns\n", t_rfc, t_rfc * tck_ns);
-            printf("   tREFIx9 (39:32) = %u ×1024 tCK = %.1f us（= %.2f × tREFI，"
-                   "刷新可被推迟的上限）\n",
-                   t_refi9, t_refi9 * 1024.0 * tck_ns / 1000.0,
-                   t_refi ? (double)t_refi9 * 1024.0 / (double)t_refi : 0.0);
-            printf("   tRFCpb  (50:40) = %u tCK = %.1f ns（per-bank 刷新；非 0 说明器件支持 REFpb）\n",
-                   t_rfcpb, t_rfcpb * tck_ns);
-            printf("   tREFSBRD(58:51) = %u tCK = %.1f ns（REFsb → ACT）\n",
-                   t_refsbrd, t_refsbrd * tck_ns);
+            if (tck_ok) {
+                printf("   tREFI   (17:0)  = %u tCK = %.1f ns  ← 刷新**命令**间隔\n",
+                       t_refi, t_refi * tck_ns);
+                printf("   tRFC    (30:18) = %u tCK = %.1f ns\n", t_rfc, t_rfc * tck_ns);
+                printf("   tREFIx9 (39:32) = %u ×1024 tCK = %.1f us（= %.2f × tREFI，"
+                       "刷新可被推迟的上限，**不是窗口**）\n",
+                       t_refi9, t_refi9 * 1024.0 * tck_ns / 1000.0,
+                       (double)t_refi9 * 1024.0 / (double)t_refi);
+                printf("   tRFCpb  (50:40) = %u tCK = %.1f ns（per-bank 刷新时序；非 0 只说明"
+                       "该时序被编程，不代表当前用 REFpb）\n", t_rfcpb, t_rfcpb * tck_ns);
+                printf("   tREFSBRD(58:51) = %u tCK = %.1f ns（REFsb → ACT）\n",
+                       t_refsbrd, t_refsbrd * tck_ns);
+                /* 自洽性反查：1x 时 rows/bank = tREFW / tREFI */
+                printf("   ⇒ rows/bank ≈ 64ms / tREFI = %.0f（应落在 32768 = 2^15 附近；"
+                       "若算出 65536 说明这个密度不可能按 1x 刷完 64ms）\n",
+                       64000000.0 / (t_refi * tck_ns));
+            } else {
+                printf("   tREFI(17:0)=%u  tRFC(30:18)=%u  tREFIx9(39:32)=%u"
+                       "  tRFCpb(50:40)=%u  tREFSBRD(58:51)=%u\n",
+                       t_refi, t_rfc, t_refi9, t_rfcpb, t_refsbrd);
+            }
 
             printf("   RANK_TEMPERATURE @0x%" PRIx64 " = 0x%08x\n", cb + 0x424, rt);
             for (int b = 0; b < 4; b++) {
                 unsigned code = (rt >> (b * 8)) & 0xFFu;
-                if (code == 0) continue;
                 const char *name = (b == 0) ? "SCH0/Rank0" : (b == 1) ? "SCH0/Rank1"
                                  : (b == 2) ? "SCH1/Rank0" : "SCH1/Rank1";
                 printf("      %s 刷新率码 = 0x%x  %s\n", name, code, rate_code_str(code));
@@ -297,17 +313,16 @@ static void dump_refresh_window(volatile uint8_t *base, double tck_ns)
     }
 
     printf("\n判读\n");
+    printf("  · **窗口 = tREFW**：1× ⇒ 64 ms；2× ⇒ 32 ms。与 rows_per_bank 无关 ——\n"
+           "    tREFI 本来就是按 tREFW / rows_per_bank 定额的（所以 tREFI 随密度减半\n"
+           "    ≠ 开了 2×：前者是行数变多，后者是刷新变勤。这两件事混在一起就是\n"
+           "    \"本机 2× 刷新\"那次误判的来源）。\n");
     if (mode == 0)
-        printf("  · REFRESH_2X_MODE=00 → 温控加倍**永远不会**发生，"
-               "tREFI 就是最终值，不会中途变成一半。\n");
-    else
-        printf("  · REFRESH_2X_MODE=%u → 热状态到了会**自动**把窗口砍半；"
-               "要报数必须同时记下 RANK_TEMPERATURE 与 thermal status。\n", mode);
-    printf("  · 窗口 = tREFW。1× ⇒ 64 ms，2× ⇒ 32 ms；**与 rows_per_bank 无关**\n"
-           "    （tREFI 本来就是按 tREFW/rows_per_bank 定额的）。\n");
-    printf("  · 反过来自洽性检查：rows_per_bank ≈ 64ms / tREFI(ns)。本机 tREFI≈1955ns\n"
-           "    ⇒ 32700 左右，落在 32K 量级才说得通；若某个通道算出 13 万，说明那是 8× 密度假设。\n");
-    printf("  · 别把 tREFI 当 row 刷新间隔：差着 rows_per_bank 倍（这也是一次真实的口径事故）。\n");
+        printf("  · REFRESH_2X_MODE=00 ⇒ 温控加倍**永远不会**发生，tREFI 是最终值 → "
+               "窗口 = 64 ms。\n");
+    printf("  · RANK_TEMPERATURE 只有\"DDR5 1×=0x2\"一个手册举例；读到 0x0/0x1 属未列值，\n"
+           "    **不作为判据**（判据是 tREFI + REFRESH_2X_MODE，两个都是硬的）。\n");
+    printf("  · 别把 tREFI 当 row 刷新间隔：差着 rows_per_bank 倍（一次真实的口径事故）。\n");
 }
 
 /* 自测 DCLK：空闲 500 ns 就进自刷新，计数器会停走，所以先让 MC 一直有请求。
@@ -400,6 +415,14 @@ static int set_telemetry(volatile uint8_t *base, int on)
         if (rd32(base, offs[i]) & 1u) enabled++;
     }
     return enabled;
+}
+
+/* 只改一位再读回：恢复用户的原始 telemetry 设置用 */
+static void set_telemetry_bit(volatile uint8_t *base, uint64_t off, int on)
+{
+    uint32_t v  = rd32(base, off);
+    uint32_t nv = on ? (v | 1u) : (v & ~1u);
+    if (nv != v) *(volatile uint32_t *)(base + off) = nv;
 }
 
 /* --act SEC：在给定时间窗内采样 PWM_ACT_COUNT，得到真实激活速率 */
@@ -554,22 +577,54 @@ int main(int argc, char **argv)
     /* 刷新窗口：tCK 可由 --dclk 自测（忙等 + PWM_NON_SR_COUNT），否则用 --tck-ps */
     {
         double tck_ns = tck_ps / 1000.0;
+        int    tck_ok = 1;
         if (dclk_sec > 0) {
             printf("\n=== DCLK 自测（%d s）===\n", dclk_sec);
+            /* ⚠ 必须先开 telemetry：OS_TELEMETRY_CONTROL.bit0=0 时，PWM_NON_SR_COUNT
+             *   只在它自己的 PWM 窗口里累加 —— 关着测会读出 20 kHz 量级的垃圾，
+             *   然后一路换算成 tCK=11 µs 这种"看起来像个数"的假值。 */
+            char hit[256] = { 0 };
+            int bad = range_is_system_ram(mchbar, MCHBAR_SIZE, hit, sizeof(hit));
+            uint32_t prev0 = rd32(base, 0xDA10) & 1u;
+            uint32_t prev1 = rd32(base, 0x1DA10) & 1u;
+            int wrote = 0;
+            if (rw && bad == 0) {
+                set_telemetry(base, 1);
+                wrote = 1;
+                printf("  已临时打开 OS_TELEMETRY_CONTROL.bit0（结束后原样恢复）\n");
+            } else {
+                printf("  ⚠ 无法打开 telemetry（/dev/mem 只读或区间不安全）→ "
+                       "读数不可信，改用 --tck-ps\n");
+            }
+
             unsigned gear = 0;
-            double dclk_mhz = 0.0;
-            /* 忙等期间必须一直有请求，否则 MC 进自刷新、计数器停走 */
-            dclk_mhz = measure_dclk(base, dclk_sec, &gear);
-            if (dclk_mhz > 0.0) {
+            double dclk_mhz = wrote ? measure_dclk(base, dclk_sec, &gear) : 0.0;
+
+            if (wrote) {   /* 恢复原值 */
+                if (!prev0) set_telemetry_bit(base, 0xDA10, 0);
+                if (!prev1) set_telemetry_bit(base, 0x1DA10, 0);
+            }
+
+            /* 闸门：DCLK 落在 [100, 4000) MHz 之外一律判不可信，绝不换算 */
+            if (dclk_mhz >= 100.0 && dclk_mhz < 4000.0) {
                 tck_ns = 1000.0 / (dclk_mhz * (double)gear);
                 printf("  DCLK = %.1f MHz   gear = %u   tCK = %.4f ns (= %.0f ps)\n",
                        dclk_mhz, gear, tck_ns, tck_ns * 1000.0);
-                printf("  自检：DDR5-5600 应为 tCK 357~358 ps；CL46 应落在 16.4~16.5 ns\n");
+                if (tck_ns > 0.2 && tck_ns < 2.0) {
+                    printf("  自检 PASS：DDR5-5600 应为 357~358 ps；CL46 应落在 16.4~16.5 ns\n");
+                } else {
+                    printf("  自检 FAIL：%.0f ps 不是任何 DDR5 的 tCK → 丢弃自测值，"
+                           "退回 --tck-ps=%.0f\n", tck_ns * 1000.0, tck_ps);
+                    tck_ns = tck_ps / 1000.0;
+                }
             } else {
-                printf("  DCLK 自测失败，退回 --tck-ps=%.0f\n", tck_ps);
+                printf("  ⚠ DCLK 读数 %.3f MHz 不可信（计数器未使能或 MC 在自刷新），"
+                       "退回 --tck-ps=%.0f\n", dclk_mhz, tck_ps);
+                tck_ns = tck_ps / 1000.0;
             }
+            if (tck_ns < 0.2 || tck_ns > 2.0) tck_ok = 0;
         }
-        dump_refresh_window(base, tck_ns);
+        dump_refresh_window(base, tck_ns, tck_ok);
     }
 
     printf("\n提示\n");
