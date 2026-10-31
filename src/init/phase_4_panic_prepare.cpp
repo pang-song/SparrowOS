@@ -291,11 +291,16 @@ loc_code_t map_in_window(mmu_partition* p4, vaddr_t vbase, phyaddr_t pa,
 // 为什么由 init 铺：panic.elf 要在崩溃现场读全量 RAM（dump / 页框账本），
 // 而崩溃现场最不该做的就是"再建一遍页表"。这里一次铺好，panic 侧只读。
 //
-// 几个必须留洞的页（洞按**物理**地址切，VA 只是平移）：
-//   · 蹦床页 PANIC_TRAMPOLINE_PA：已在低端以 RX 恒等单独映射，不再作为数据页
-//     出现在窗里（同一 PA 双映射会让"恒等只有一个页"的契约变糊）；
-//   · GOP framebuffer：如果固件把它算进某个 dumpable 段（本机不会），
-//     也必须跳过 —— 它要用 WC 单独映射，WB 覆盖会和 WC 冲突。
+// 窗里唯一要留的洞是 **GOP framebuffer**：handover_screen 会用同一个窗口 VA
+// （vbase + fb_pa）再映射一次 WC，先在这里 WB 铺上会被 KMMU 判成 VA 重叠。
+// 洞不是"不可读"——WC 映射随后就位，转储照读不误。
+//
+// 蹦床页 PANIC_TRAMPOLINE_PA **不留洞**（2026-10-31 修正）：
+//   它在低端（VA 0x80000）的 RX 恒等映射是另一个 VA，窗里同 PA 的别名不冲突；
+//   而留洞会让本文件承诺的契约失真——`PANIC_MEM_VIEW_LOW_WINDOW` 的语义是
+//   "窗覆盖全部可 dump RAM，panic 可安全按 vbase+pa 读任何 RAM 段（dump/账本）"。
+//   第一版留了洞，panic 全量转储读到 PA 0x80000 直接 #PF（KVM 实测：
+//   CR2 = vbase + 0x80000）。转储不能有洞，别名也不伤任何东西。
 //
 // 判据只用 memory_base.h 的 mem_type_is_dumpable_ram()：fullmemdump 用的是
 // 同一份。两边一分叉，dump 就会踩到未映射段。
@@ -378,14 +383,11 @@ loc_code_t map_ram_window(mmu_partition* p4, vaddr_t vbase,
     if (top_out) *top_out = 0;
     if (p4 == nullptr || view == nullptr || view_count == 0) return SRC_LOC();
 
-    map_hole_t holes[2] = {
-        { PANIC_TRAMPOLINE_PA, PANIC_TRAMPOLINE_PA + 0x1000 },
-        { 0, 0 },
-    };
-    uint32_t hole_count = 1;
+    map_hole_t holes[1] = {};
+    uint32_t hole_count = 0;
     if (fb_pa != 0 && fb_bytes != 0) {
-        holes[1] = { fb_pa & ~0xFFFULL, align_up(fb_pa + fb_bytes, 0x1000) };
-        hole_count = 2;
+        holes[0] = { fb_pa & ~0xFFFULL, align_up(fb_pa + fb_bytes, 0x1000) };
+        hole_count = 1;
     }
 
     uint64_t mapped_bytes = 0;
