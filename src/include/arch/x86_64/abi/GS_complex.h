@@ -39,7 +39,6 @@ struct  alignas(4096) gs_complex_t {
     // SLOT_IS_SLOT 区 — 固定 256 × uint64_t，索引见 GS_Slots_index_definitions.h
     // ═══════════════════════════════════════════════════════════════════════
     uint64_t slots[256];
-
     // ── 中断函数指针表 ─────────────────────────────────────────────────────
     interrupt_token_t tokens[256];
     spinlock_cpp_t    tokens_lock;  // 保护 tokens[] 读写

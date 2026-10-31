@@ -29,7 +29,7 @@
  *     OS_KERNEL_DATA 只在回灌 basic_allocator 时充当占位符，不表达语义——
  *     因为 basic_allocator 不转生，它的类型细节无人消费。
  *
- * 写入者：两个模块都可以登记（init_memory_early 登记已知的占用；
+ * 写入者：两个模块都可以登记（init_memory_base 登记已知的占用；
  * page_allocator_v2 挖到 mem_map 缓冲后补登自己那份），但入口只有 regist 一个。
  *
  * m_tree 公开（设计方拍板）：两个模块自己设迭代器读。
