@@ -1064,7 +1064,20 @@ bool r1_mc_probe(mmu_partition& mmio)
 // ════════════════════════════════════════════════════════════════
 
 constexpr uint64_t MB = 1024ull * 1024ull;
-constexpr uint64_t kRateWantBytes = 128ull * MB;
+constexpr uint64_t GB = 1024ull * MB;
+
+// ── 一块内存，两个用途，界限要划清 ───────────────────────────────
+//   · **测量跨度**（span）= 128 MB：R1 速率 / R2 步长扫描 / R3 冲突扫描都在这
+//     128 MB 上跑。**故意不随网放大** —— 一改跨度，d64/d256 的 ns/acc、sweep 的
+//     B/act、R3 的命中 k 就全部失去与历史日志的可比性，而那几个数是我们唯一的标尺。
+//   · **翻转网**（net）= 4 GB：R5 要问的是"有没有翻"，翻在哪一行都得看见。
+//     网必须**包含 aggressor**，所以 aggressor 取自这块网开头的 128 MB（即 R3
+//     扫的那段），而网覆盖整块 4 GB。
+//   4 GB 不是拍的：三份 full-mem dump（`/mnt/huge_data/*.vmcore`）解出的 mem_map
+//   显示 **4 GB 以上 29.90 GB 连续全 free、占用率 0.000%**，且三份（冷启动 /
+//   前世 Windows / 前世 Linux）**完全一致** —— 前世只改 RAM 残留内容，不改账本。
+constexpr uint64_t kNetWantBytes  = 4ull * GB;
+constexpr uint64_t kMeasureSpan   = 128ull * MB;
 constexpr uint8_t  kRateAlignLog2 = 21;      // 2 MB 对齐：与窗口的大页尽量同余
 constexpr uint32_t kRateRounds     = 3;
 
@@ -1073,7 +1086,7 @@ struct ws_t {
     uint64_t  bytes;
 };
 
-// 从大到小试：128 MB 拿不到就 64 / 32，拿到多少测多少（span 如实落盘）。
+// 从大到小试：4 GB 拿不到就 2/1/0.5 … /32 MB，拿到多少用多少（如实落盘）。
 ws_t ws_take(uint64_t want)
 {
     for (uint64_t b = want; b >= 32ull * MB; b /= 2) {
@@ -1816,45 +1829,41 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
 }
 
 // ════════════════════════════════════════════════════════════════
-// R5 —— 无声行锤 + 全场翻转检查（第一刀：只问"会不会翻"，不问"怎么翻"）
+// R5 —— 无声行锤 + **4 GB 全段**翻转检查
 //
 // 前置：R3 已经把"哪两个地址同 bank 不同 row"扫出来了（`s_conf_*`）。
-// 这一步不再做任何地址推理，只做一件事：
-//   **拿那对地址反复开合行，然后逐字节问整段内存"你变了没有"。**
+// 这一步不做任何地址推理，只做一件事：
+//   **拿那对地址反复开合行，然后逐字问整段内存"你变了没有"。**
 //
-// 三个设计选择，每个都有理由：
+// ── 覆盖率：为什么是 4 GB，以及为什么受害者不预先指定 ──────────────
+//   行锤的受害者是被开合那两条 row 在 DRAM 阵列里的邻居，而它们的物理地址
+//   **算不出来**（bank 是地址位哈希，见 §2.16）。既然算不出来，就不要假装
+//   能算：写入已知图案 → 打 → 逐字比对，翻在哪一行都会被抓到，且能报出确切
+//   偏移。网越大，"翻在网外"这种漏检越小。
+//   4 GB 是有据的：三份 full-mem dump 解出的 mem_map 显示 4 GB 以上 29.90 GB
+//   连续全 free（占用率 0.000%），所以这张网铺在无人区，不会踩到活页。
 //
-// ① **受害者不预先指定**，全段 128 MB 逐字比对。
-//    行锤的受害者是"被反复开合那两条 row 在 DRAM 阵列里的邻居"，而我们
-//    **不知道邻居的物理地址**（bank 是地址位哈希，见 §2.16）。既然算不出来，
-//    就不要假装能算：写入已知图案 → 打 → 全段比对，翻在哪一行都会被抓到，
-//    而且能报出确切偏移。这比"猜一个受害者再测"强得多，也更诚实。
+// ── 比对怎么才快：**不逐行 clflush** ────────────────────────────────
+//   第十四跑 R5 有 4.2 s 花在"逐行 flush→读"上（128 MB！）。那 4.2 s 全部是
+//   CLFLUSH 之间的强制有序（§2.21 同源）。
+//   换成：**填的时候用非临时存储（movnti，绕过缓存）+ 比对时顺序流式读**。
+//   4 GB ≫ L3(24 MB)，流式读过一遍就不可能还留着缓存的旧值。
+//   唯一需要显式失效的是 **aggressor 那两条线**（它们是这段时间里唯一被反复
+//   读的、可能还躺在 L1/L3 里），而 base 恰好位于区域开头、正是比对的第一批
+//   —— 不失效就会读到缓存，把那两行的真翻转藏起来。
 //
-// ② **图案由地址推导，不用固定值**。
-//    v[i] = mix64(i)。比对时可以独立重算期望值，不需要第二份副本；
-//    而且翻转能定位到具体字、具体位（打印 xor 掩码）。
+// ── 自证：注入一个已知翻转，看比对器能不能抓到 ────────────────────
+//   "全 0"本身证明不了比对器是好的（它坏了也是 0）。所以填完之后**故意翻掉
+//   区域 1/3 处的一个 bit**，再跑一遍全段比对：必须报告**恰好 1 处**，偏移和
+//   xor 掩码都与注入值一致。抓不到、或抓到别处，本段 R5 直接作废。
 //
-// ③ **对照组用同一个 base、一个不冲突的间距，跑同样多的时长**。
-//    判据不是"翻了没有"，而是"冲突对 与 非冲突对 的翻转数差异"。
-//    如果两边都翻，那是我们自己的写入/读取或背景干的，不是行锤；
-//    只有冲突对翻，才谈得上行锤成立。**没有这个对照，0 翻转也说明不了
-//    这台机器抗锤** —— 只能说"我们没打中"。
-//
-// 计量：每段都打 ACT 数与 ACT/s，并换算"每个刷新窗内的 ACT 数"
-// （tREFI 取 §2.6 实测 1.955 µs = 5460 tCK × 358 ps；换机器必须重测）。
-// 这个数才是与"能不能翻"直接对应的物理量：经典结论要求每个刷新窗内对
-// 同一 row 施加 10~100 次开合，低于它就不该指望翻转。
+// ── 计量口径：判据窗口是 64 ms（tREFW），不是 tREFI ────────────────
+//   每行每 64ms ACT = (act/2) × 64ms / 耗时。经典阈值 139,000/64ms 可直接比。
+//   （tREFI=1955ns 是**刷新命令**间隔，不是某一行的刷新间隔，差 32768 倍。）
 // ════════════════════════════════════════════════════════════════
 constexpr uint64_t kR5SliceNs    = 120000000ull;   // 每段 120 ms（7 段 ≈ 840 ms）
 constexpr uint64_t kR5SoakNs     = 1500000000ull;  // 收尾长打 1.5 s（判据证伪测试）
 constexpr uint64_t kR5BatchPairs = 1000;           // 每批 1000 对后看一次表
-// ⚠ 口径修正（2026-10-31，第十四跑后自查）：
-//   我原先用 tREFI（1955 ns）当"刷新窗"，**这是错的，差 32768 倍**。
-//   tREFI 是**刷新命令之间**的间隔，而每条命令刷的是**另一行**；某一行被刷新的
-//   间隔 = 行数 × tREFI。本机 64ms / 1955ns ≈ 32742 条命令 ⇒ 每 bank ~32K 行
-//   ⇒ 每 64 ms 把整阵列刷一遍（这是 JEDEC 的 tREFW=64ms）。
-//   所以判据窗口是 **64 ms**，不是 tREFI。经典行锤阈值（DDR3 原始论文）
-//   139,000 次/64ms 也是这么来的。
 constexpr uint64_t kRefwNs       = 64000000ull;    // tREFW = 64 ms（JEDEC）
 
 // splitmix64：i → 伪随机 64 位。只要求"由下标唯一确定、位分布均匀"，
@@ -1868,64 +1877,81 @@ inline uint64_t mix64(uint64_t x)
     return x;
 }
 
-void fill_pattern(vaddr_t va, uint64_t bytes)
+// 图案：**每 64B 线一个值，线内 8 个字相同**。
+// 为什么按线而不是按字：4 GB 有 5.36 亿个字，若每个字都算一次 mix64，
+// 耗时就由指令数（而不是 DRAM）决定 —— 一条线算一次，成本立刻降到 1/8。
+// 单 bit 翻转在任何图案下都会改变该字的值，"线内相同"不会掩盖它。
+inline uint64_t line_value(uint64_t line) { return mix64(line); }
+
+// 非临时存储填充：movnti 绕过缓存直写内存，所以填完之后**缓存里没有这一段**，
+// 之后的流式比对读到的一定是 DRAM 里的值。结尾 sfence 保证全部落到位。
+void fill_pattern_nt(vaddr_t va, uint64_t bytes)
 {
-    volatile uint64_t* p = reinterpret_cast<volatile uint64_t*>(va);
-    const uint64_t n = bytes / 8ull;
-    for (uint64_t i = 0; i < n; ++i) p[i] = mix64(i);
+    const uint64_t lines = bytes / 64ull;
+    for (uint64_t l = 0; l < lines; ++l) {
+        const uint64_t v = line_value(l);
+        const vaddr_t  p = va + l * 64ull;
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p));
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p + 8ull));
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p + 16ull));
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p + 24ull));
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p + 32ull));
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p + 40ull));
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p + 48ull));
+        asm volatile("movnti %0,   (%1)" :: "r"(v), "r"(p + 56ull));
+    }
+    asm volatile("sfence" ::: "memory");
 }
 
-// 逐字比对整段内存。**每条 cache line 前 clflush**：不清的话读到的是我们
-// 自己刚写进去的缓存副本，翻转会被缓存原封不动地藏起来。
+// 流式逐字比对（不 flush）：4 GB ≫ L3(24 MB)，顺序读过一遍就不可能命中旧缓存。
+// 唯一例外是 aggressor 那两条线，调用方负责先失效它们。
+// 快路径**按线做一次 OR 归约**：8 个 xor 或起来非 0 才进慢路径定位，
+// 这样每线只有一次分支，而不是 8 次。
 // 返回不一致字数；first_off / first_diff 给出第一个不一致的字节偏移与 xor 掩码。
-uint64_t verify_pattern(vaddr_t va, uint64_t bytes,
-                        uint64_t* first_off, uint64_t* first_diff)
+uint64_t verify_pattern_stream(vaddr_t va, uint64_t bytes,
+                               uint64_t* first_off, uint64_t* first_diff)
 {
     volatile uint64_t* p = reinterpret_cast<volatile uint64_t*>(va);
-    const uint64_t n = bytes / 8ull;
+    const uint64_t lines = bytes / 64ull;
     uint64_t bad = 0;
     bool     got_first = false;
 
-    // 一次处理 kMlpDepth 行（= kMlpDepth×64B = 512B）：
-    //   **先把 8 行全 flush，再读**。逐行 flush→读 是"发一个等一个"，
-    //   实测 128MB 要 ~600ms（第十二跑：R5 总耗时 5.0s 里 4.2s 花在这里）；
-    //   批量刷再批量读就让 8 个 miss 同时在飞。语义完全不变（读到的一定是
-    //   DRAM 里的值），只是不再等串行化的往返。
-    const uint64_t step = (uint64_t)kMlpDepth * 8ull;      // 每次前进的字数
-    for (uint64_t i = 0; i < n; i += step) {
-        const uint64_t lim = (i + step < n) ? (i + step) : n;
+    for (uint64_t l = 0; l < lines; ++l) {
+        const uint64_t want = line_value(l);
+        volatile uint64_t* q = p + l * 8ull;
 
-        for (uint64_t j = i; j < lim; j += 8ull)
-            flush_line(reinterpret_cast<const void*>(va + j * 8ull));
+        const uint64_t d0 = q[0] ^ want, d1 = q[1] ^ want;
+        const uint64_t d2 = q[2] ^ want, d3 = q[3] ^ want;
+        const uint64_t d4 = q[4] ^ want, d5 = q[5] ^ want;
+        const uint64_t d6 = q[6] ^ want, d7 = q[7] ^ want;
+        if ((d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) == 0) continue;   // 95%+ 走这里
 
-        for (uint64_t j = i; j < lim; ++j) {
-            const uint64_t want = mix64(j);
-            const uint64_t got  = p[j];
-            if (got != want) {
-                ++bad;
-                if (!got_first) {
-                    got_first   = true;
-                    *first_off  = j * 8ull;
-                    *first_diff = got ^ want;
-                }
+        const uint64_t dv[8] = { d0, d1, d2, d3, d4, d5, d6, d7 };
+        for (uint32_t j = 0; j < 8; ++j) {
+            if (dv[j] == 0) continue;
+            ++bad;
+            if (!got_first) {
+                got_first   = true;
+                *first_off  = (l * 8ull + j) * 8ull;
+                *first_diff = dv[j];
             }
         }
     }
     return bad;
 }
 
-// 无声开合：在 pa ↔ pb 之间来回，每次访问前 clflush 掉两条线。
-// 预算按 TSC 走（不是固定 pair 数）—— ns/pair 随 bank 状态浮动，固定 pair 数
-// 会让"同样工作量"的对照变成不同工作量。
 // 打法变体。三种 hammer + 一种对照，全部保留可测 —— 不删旧路，
 // 因为"哪条快"是实测结论，不是设计偏好。
 enum hammer_variant : uint32_t {
     kHvSerial = 0,   // 逐条 clflush（第十三跑 339 ns/pair）
     kHvMlp8   = 1,   // 8 线错开 + 独立累加器，仍逐条 clflush（278 ns/pair）
-    kHvOpt    = 2,   // clflushopt + 批量 sfence（本轮新增）
+    kHvOpt    = 2,   // clflushopt + 批量 MFENCE（第十四跑被判空转，见 §2.23）
     kHvCached = 3,   // 不 flush 的对照：测循环自身代价，act 应 ≈ 0
 };
 
+// 无声开合：在 pa ↔ pb 之间来回，每次访问前打掉缓存。
+// 预算按 TSC 走（不是固定 pair 数）—— ns/pair 随 bank 状态浮动，固定 pair 数
+// 会让"同样工作量"的对照变成不同工作量。
 void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
                  uint32_t variant, uint64_t* out_pairs, uint64_t* out_act, uint64_t* out_ns)
 {
@@ -1939,10 +1965,10 @@ void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
     uint64_t t     = t0;
     while (t - t0 < budget_ticks) {
         switch (variant) {
-        case kHvMlp8: (void)ping_pong_mlp(pa, pb, kR5BatchPairs);    break;
-        case kHvOpt:  (void)ping_pong_opt(pa, pb, kR5BatchPairs);    break;
+        case kHvMlp8:   (void)ping_pong_mlp(pa, pb, kR5BatchPairs);    break;
+        case kHvOpt:    (void)ping_pong_opt(pa, pb, kR5BatchPairs);    break;
         case kHvCached: (void)ping_pong_cached(pa, pb, kR5BatchPairs); break;
-        default:      (void)ping_pong(pa, pb, kR5BatchPairs);       break;
+        default:        (void)ping_pong(pa, pb, kR5BatchPairs);        break;
         }
         pairs += kR5BatchPairs;
         t = init_tsc_now();
@@ -1954,34 +1980,34 @@ void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
     *out_ns    = init_tsc_to_ns(t - t0);
 }
 
+const char* variant_name(uint32_t v)
+{
+    switch (v) {
+    case kHvMlp8:   return "mlp8";
+    case kHvOpt:    return "mlp8opt";
+    case kHvCached: return "cached";
+    default:        return "serial";
+    }
+}
+
 // 一段结束的结算行。三个数各回答一个问题：
 //   act/pair   → 这一对**真的在冲突**吗（≈2.0 才是一对两 ACT；≤0.5 说明不是同 bank）
-//   ACT/s      → 实际打得多快（含 clflush 串行化的代价）
+//   ACT/s      → 实际打得多快（含"打掉缓存"的代价）
 //   每行每64ms → 与"能不能翻"直接对应的物理量：一条 aggressor row 在一个完整
 //                刷新周期（tREFW=64ms）里被开合几次 = (act/2) × 64ms / 耗时。
 //                经典阈值 139k/64ms 就是同一个量纲，可以直接比。
 //                ⚠ 两个口径坑，都在这一个数上踩过：
 //                ① 用 **pair 速率** 算（=假设每 pair 恰好 2 个 ACT）：sham 只有
 //                   0.56 ACT/pair 却被印成"打得很凶"，对照就白做了；
-//                ② 用 **tREFI(1955ns)** 当窗口：tREFI 是刷新命令间隔，不是某一行的
-//                   刷新间隔，差 32768 倍 —— 于是 22 万次/64ms 被印成 7 次，
+//                ② 用 **tREFI(1955ns)** 当窗口：tREFI 是刷新命令间隔，不是某一行
+//                   的刷新间隔，差 32768 倍 —— 于是 22 万次/64ms 被印成 7 次，
 //                   把"已达经典阈值 1.6 倍"误读成"远不够"。
 //                现在用 act/2 与 tREFW=64ms，`act/pair` 单列，谁都能当场验算。
-const char* variant_name(uint32_t v)
-{
-    switch (v) {
-    case kHvMlp8: return "mlp8";
-    case kHvOpt:  return "mlp8opt";
-    case kHvCached: return "cached";
-    default:      return "serial";
-    }
-}
-
 uint64_t report_hammer(const char* tag, uint64_t k, uint64_t pairs,
                        uint64_t act, uint64_t ns)
 {
     const uint64_t hz      = (ns != 0) ? (act * 1000000000ull / ns) : 0;
-    const uint64_t per_64 = (ns != 0) ? (act * kRefwNs / (2ull * ns)) : 0;
+    const uint64_t per_64  = (ns != 0) ? (act * kRefwNs / (2ull * ns)) : 0;
     const uint64_t ap_x100 = (pairs != 0) ? (act * 100ull / pairs) : 0;
 
     init_printk("rowhammer: r5: %s k=%lu pair=%lu act=%lu act/pair=%lu.%02lu "
@@ -1994,7 +2020,7 @@ uint64_t report_hammer(const char* tag, uint64_t k, uint64_t pairs,
     return per_64;
 }
 
-void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
+void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
 {
     if (!s_telemetry_ok) {
         init_printk("rowhammer: r5: hammer skipped（telemetry 未打开，ACT 无从计量）");
@@ -2012,34 +2038,69 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
 
     const vaddr_t va = PHYACC_VA(base);
 
-    // ── 写入已知图案，先自证"比对器本身是对的" ──
-    //   第一次比对必须为 0。不为 0 说明写入/比对/缓存失效三者之一有问题，
-    //   那后面所有"0 翻转"都没有意义 —— 直接作废，不硬着头皮往下打。
-    fill_pattern(va, span);
-    uint64_t off0 = 0, dif0 = 0;
-    const uint64_t pre_bad = verify_pattern(va, span, &off0, &dif0);
-    init_printk("rowhammer: r5: pattern 写入 %luMB 自检 不一致=%lu%s",
-                (unsigned long)(span / MB), (unsigned long)pre_bad,
-                (pre_bad == 0) ? "" : "  ← 比对器自身有问题，本段 R5 作废");
-    if (pre_bad != 0) {
-        init_printk("rowhammer: r5: 自检失败（首个不一致 off=0x%lx xor=0x%lx）"
-                    "—— 不做任何翻转结论",
-                    (unsigned long)off0, (unsigned long)dif0);
+    // ── ① 填图案（非临时存储，绕过缓存）──
+    uint64_t t0 = init_tsc_now();
+    fill_pattern_nt(va, net_bytes);
+    const uint64_t fill_ns = init_tsc_to_ns(init_tsc_now() - t0);
+
+    // ── ② 自证：注入一个已知翻转，比对器必须**恰好**抓到它 ──
+    //   "全 0"证明不了比对器是好的（坏掉的比对器也是 0）；注入一个就分得清。
+    //   只在**切片**（≤256 MB，占 4 GB 的 1/16）上做：要证的是"比对逻辑对 + 读到
+    //   的是 DRAM 而不是缓存"，这两条与区域大小无关；而全段比对要留到打完之后
+    //   只做一次（4 GB 一遍 ~1.6 s，做两遍不值）。
+    const uint64_t tamper_bytes =
+        (net_bytes < 256ull * MB) ? net_bytes : 256ull * MB;
+    volatile uint64_t* q = reinterpret_cast<volatile uint64_t*>(va);
+    const uint64_t probe_i = (tamper_bytes / 8ull) / 3ull;
+    const uint64_t injected_xor = 1ull << 23;
+
+    const uint64_t orig = q[probe_i];
+    q[probe_i] = orig ^ injected_xor;
+    flush_line(reinterpret_cast<const void*>(va + probe_i * 8ull));
+
+    uint64_t off = 0, dif = 0;
+    t0 = init_tsc_now();
+    uint64_t bad = verify_pattern_stream(va, tamper_bytes, &off, &dif);
+    const uint64_t verify_ns = init_tsc_to_ns(init_tsc_now() - t0);
+
+    const bool tamper_ok = (bad == 1ull) && (off == probe_i * 8ull) &&
+                           (dif == injected_xor);
+    init_printk("rowhammer: r5: 网=%luMB fill=%lums 切片比对 %luMB=%lums（%luMB/s）",
+                (unsigned long)(net_bytes / MB),
+                (unsigned long)(fill_ns / 1000000ull),
+                (unsigned long)(tamper_bytes / MB),
+                (unsigned long)(verify_ns / 1000000ull),
+                (unsigned long)((tamper_bytes / MB) * 1000ull /
+                                (verify_ns / 1000000ull == 0 ? 1ull : verify_ns / 1000000ull)));
+    init_printk("rowhammer: r5: 自证 注入 off=0x%lx xor=0x%lx → 检出=%lu 处 "
+                "首个 off=0x%lx xor=0x%lx 判定=%s",
+                (unsigned long)(probe_i * 8ull), (unsigned long)injected_xor,
+                (unsigned long)bad, (unsigned long)off, (unsigned long)dif,
+                tamper_ok ? "PASS" : "FAIL（比对器不可信，本段 R5 作废）");
+
+    // 复原并确认真的复原了
+    q[probe_i] = orig;
+    flush_line(reinterpret_cast<const void*>(va + probe_i * 8ull));
+    const bool restored = (q[probe_i] == orig);
+
+    if (!tamper_ok || !restored) {
+        init_printk("rowhammer: r5: 作废（tamper=%s restored=%s）—— 不做任何翻转结论",
+                    tamper_ok ? "PASS" : "FAIL", restored ? "yes" : "no");
         return;
     }
 
-    // ── 先问"还能不能更快"，再决定用哪个变体打 ──
-    //    四个变体各打 20 ms，**不预设谁快**（设计偏好不是证据，实测才是）：
-    //      cached  = 不 flush：只测循环自身代价，act 必须 ≈ 0（对照）
-    //      serial  = 逐条 clflush（第十三跑 339 ns/pair）
-    //      mlp8    = 8 线错开 + 独立累加器，仍逐条 clflush（278 ns/pair）
-    //      mlp8opt = clflushopt 批量 + sfence（本轮新增）
-    //    cached 不参与选择，它存在的意义是让"循环/flush/DRAM"三段成本可拆。
+    // ── ③ 变体测速：四个变体各打 20 ms，**不预设谁快** ──
+    //    cached  = 不 flush：只测循环自身代价，act 必须 ≈ 0（对照）
+    //    serial  = 逐条 clflush
+    //    mlp8    = 8 线错开 + 独立累加器，仍逐条 clflush
+    //    mlp8opt = clflushopt 批量 + MFENCE
+    //    cached 不参选，它存在的意义是让"循环 / 打缓存 / DRAM"三段成本可拆。
     uint32_t variant = kHvSerial;
     {
         const phyaddr_t pb = base + s_conf_k[0] * kActUnitBytes;
         const bool opt_ok = cpu_has_clflushopt();
-        init_printk("rowhammer: r5: cpu clflushopt=%s", opt_ok ? "支持" : "不支持（跳过该变体）");
+        init_printk("rowhammer: r5: cpu clflushopt=%s",
+                    opt_ok ? "支持" : "不支持（跳过该变体）");
 
         uint64_t bp = 0, bn = 0;          // 当前最快的 pair 数 / 耗时
 
@@ -2062,13 +2123,13 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
             if (v == kHvCached) continue;         // 对照不参选
 
             // ⚠ 第二道网：**快但没 ACT 的变体不能选**。
-            //   flush 若被重排/失效，循环会变得极快却一个行都不开，
+            //   flush 若被重排/被 MC 归并，循环会变得极快却一个行都不开，
             //   按速率选就会挑中"最没用的那个"，而且日志只显示"变快了"。
             //   冲突对的理论值是 2.0，留足余量后门槛定 1.5。
             const uint64_t ap_x100 = (p != 0) ? (a * 100ull / p) : 0;
             if (ap_x100 < 150ull) {
                 init_printk("rowhammer: r5: %s 不参选（act/pair=%lu.%02lu < 1.50，"
-                            "flush 没生效，它在空转）",
+                            "打不掉缓存，它在空转）",
                             variant_name(v),
                             (unsigned long)(ap_x100 / 100), (unsigned long)(ap_x100 % 100));
                 continue;
@@ -2079,97 +2140,90 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
         init_printk("rowhammer: r5: 变体选择 → %s", variant_name(variant));
     }
 
-    // ── 依次打每一个确认过的冲突对，每段结束立刻全段比对 ──
-    uint32_t n_camp    = 0;
-    uint64_t total_bad = 0;
-    uint64_t best_win  = 0;      // 本次实际达到的最高"单行窗内 ACT"（结论行要用它）
-
+    // ── ④ 依次打每一个确认过的冲突对。**中途不比对** ──
+    //   4 GB 一遍比对 ~0.4 s，8 段就是 3 s；而"翻了没有"这个问题的答案只需要
+    //   一次全场比对。若真出现翻转、需要归因到某一段，再打开逐段比对重跑一次。
+    uint32_t n_camp = 0;
+    uint64_t best_win = 0;
     for (uint32_t i = 0; i < s_conf_n; ++i) {
         const uint64_t k   = s_conf_k[i];
         // 与 R3 测量时**同一个地址**（不加偏移）：R5 打的就是刚被测过的那一对。
         const phyaddr_t pb = base + k * kActUnitBytes;
-        if (pb + 8ull > base + span) continue;
+        if (pb + 8ull > base + net_bytes) continue;
 
         uint64_t pairs = 0, act = 0, ns = 0;
         hammer_pair(base, pb, kR5SliceNs, fs, variant, &pairs, &act, &ns);
-
-        uint64_t off = 0, dif = 0;
-        const uint64_t bad = verify_pattern(va, span, &off, &dif);
-        total_bad += bad;
-        ++n_camp;
 
         const uint64_t win = report_hammer("hammer", k, pairs, act, ns);
         if (win > best_win) best_win = win;
-        init_printk("rowhammer: r5: flip   k=%lu 新增不一致=%lu%s",
-                    (unsigned long)k, (unsigned long)bad,
-                    (bad == 0) ? "" : "  ← 翻转");
-        if (bad != 0)
-            init_printk("rowhammer: r5: flip   k=%lu 首个不一致 off=0x%lx xor=0x%lx",
-                        (unsigned long)k, (unsigned long)off, (unsigned long)dif);
+        ++n_camp;
     }
 
-    // ── 对照：同一个 base，配一个**不冲突**的间距（k=1），同样时长 ──
+    // ── ⑤ 对照：同一个 base 配一个**不冲突**的间距（k=1），同样时长 ──
     //   k=1 的 act/acc 在 R3 里量到 0.25 量级（≈基线），即不同 bank。
-    //   它拿到的 ACT 数会少一个数量级 —— 这本身就是"锤子确实落在同一 bank"的
-    //   反证：如果真的锤了，ACT 数必须接近每个 pair 一次。
+    //   它拿到的 ACT 少一个数量级 —— 这是"锤子确实落在同一 bank"的反证。
     {
-        const phyaddr_t pb = base + kActUnitBytes;          // 与 R3 的 k=1 同一个点
+        const phyaddr_t pb = base + kActUnitBytes;
         uint64_t pairs = 0, act = 0, ns = 0;
         hammer_pair(base, pb, kR5SliceNs, fs, variant, &pairs, &act, &ns);
-
-        uint64_t off = 0, dif = 0;
-        const uint64_t bad = verify_pattern(va, span, &off, &dif);
-        total_bad += bad;
-        ++n_camp;
-
         (void)report_hammer("sham  ", 1, pairs, act, ns);
-        init_printk("rowhammer: r5: sham   flip 新增不一致=%lu%s",
-                    (unsigned long)bad, (bad == 0) ? "" : "  ← 对照也翻，可疑");
+        ++n_camp;
     }
 
-    // ── 长打（soak）：这是**对判据本身的证伪测试**，不是"再多打一会儿" ──
-    //   我们的模型说：能不能翻由「每行每 64ms 的 ACT 数」决定，与总时长无关。
-    //   那么把同一对打 12 倍长的时长，结论必须**不变**（仍零翻转）。
-    //   若它翻了 —— 说明模型错（存在跨刷新窗的累积效应，或我们的窗口口径仍不对），
-    //   那比"多一个翻转点"重要得多，要先回头改模型。
+    // ── ⑥ 长打（soak）：对**判据本身**的证伪测试，不是"再多打一会儿" ──
+    //   模型说：能不能翻只由「每行每 64ms 的 ACT 数」决定，与总时长无关。
+    //   把同一对打 12 倍长，结论必须不变；若变了，说明存在跨刷新窗累积，
+    //   模型有缺口 —— 那比"多一个翻转点"重要，要先回头改模型。
+    const phyaddr_t soak_pb = base + s_conf_k[0] * kActUnitBytes;
     {
-        const phyaddr_t pb = base + s_conf_k[0] * kActUnitBytes;
         uint64_t pairs = 0, act = 0, ns = 0;
-        hammer_pair(base, pb, kR5SoakNs, fs, variant, &pairs, &act, &ns);
-
-        uint64_t off = 0, dif = 0;
-        const uint64_t bad = verify_pattern(va, span, &off, &dif);
-        total_bad += bad;
-        ++n_camp;
-
-        init_printk("rowhammer: r5: soak   k=%lu 单段 %lums（%lux 于常规段）—— 判据证伪测试",
+        hammer_pair(base, soak_pb, kR5SoakNs, fs, variant, &pairs, &act, &ns);
+        init_printk("rowhammer: r5: soak   k=%lu 单段 %lums（%lux 于常规段）",
                     (unsigned long)s_conf_k[0],
                     (unsigned long)(kR5SoakNs / 1000000ull),
                     (unsigned long)(kR5SoakNs / kR5SliceNs));
         (void)report_hammer("soak  ", s_conf_k[0], pairs, act, ns);
-        init_printk("rowhammer: r5: soak   flip 新增不一致=%lu%s",
-                    (unsigned long)bad,
-                    (bad == 0) ? "（判据成立：时长不改变结论）"
-                               : "  ← 时长改变了结论，模型有缺口，先查模型");
-        if (bad != 0)
-            init_printk("rowhammer: r5: soak   flip 首个不一致 off=0x%lx xor=0x%lx",
-                        (unsigned long)off, (unsigned long)dif);
     }
 
+    // ── ⑦ 全场比对（唯一一次）──
+    //   先失效 aggressor 那两条线：它们是这一整段时间里唯一被反复读的，
+    //   可能还躺在 L1/L3 里；而 base 位于区域开头，正是比对的第一批。
+    flush_line(reinterpret_cast<const void*>(va));
+    for (uint32_t i = 0; i < s_conf_n; ++i)
+        flush_line(reinterpret_cast<const void*>(va + s_conf_k[i] * kActUnitBytes));
+    flush_line(reinterpret_cast<const void*>(va + kActUnitBytes));      // sham 用的 k=1
+    asm volatile("mfence" ::: "memory");   // 后面是 load，sfence 不够（同 §2.22）
+
+    off = 0; dif = 0;
+    t0 = init_tsc_now();
+    bad = verify_pattern_stream(va, net_bytes, &off, &dif);
+    const uint64_t final_ns = init_tsc_to_ns(init_tsc_now() - t0);
+
+    init_printk("rowhammer: r5: 全段比对 %luMB 用时 %lums 不一致=%lu%s",
+                (unsigned long)(net_bytes / MB),
+                (unsigned long)(final_ns / 1000000ull), (unsigned long)bad,
+                (bad == 0) ? "" : "  ← 出现翻转");
+    if (bad != 0)
+        init_printk("rowhammer: r5: 首个翻转 off=0x%lx xor=0x%lx（PA=0x%lx）%s",
+                    (unsigned long)off, (unsigned long)dif,
+                    (unsigned long)(base + off),
+                    (bad > 1024ull)
+                        ? "  ← 数量过大：先怀疑 fill/比对本身，不要当行锤翻转" : "");
+
     // ── 结论行：只报事实，不报愿望 ──
-    if (total_bad == 0) {
-        init_printk("rowhammer: r5: 结论 %u 段（含 1 段 sham 对照）× %lums、变体=%s，"
-                    "全段 %luMB 零翻转；每行每64ms ACT 最高 %lu（经典阈值 139k）"
-                    "→ 已达阈值 %lu.%lux 仍零翻转：不是打不够，是本机在抗",
+    if (bad == 0) {
+        init_printk("rowhammer: r5: 结论 %u 段（含 1 段 sham）× %lums + soak %lums、"
+                    "变体=%s，全段 %luMB 零翻转；每行每64ms ACT 最高 %lu"
+                    "（经典阈值 139k，即 %lu.%lux）—— 不是打不够，是本机在抗",
                     (unsigned)n_camp, (unsigned long)(kR5SliceNs / 1000000ull),
-                    variant_name(variant),
-                    (unsigned long)(span / MB), (unsigned long)best_win,
+                    (unsigned long)(kR5SoakNs / 1000000ull), variant_name(variant),
+                    (unsigned long)(net_bytes / MB), (unsigned long)best_win,
                     (unsigned long)(best_win / 139000ull),
                     (unsigned long)(best_win / 13900ull % 10ull));
     } else {
-        init_printk("rowhammer: r5: 结论 累计不一致=%lu 字 —— 出现翻转，"
-                    "下一步逐段复现并定位（off 见上）",
-                    (unsigned long)total_bad);
+        init_printk("rowhammer: r5: 结论 不一致=%lu 字 —— 出现翻转，"
+                    "下一步打开逐段比对定位是哪一段（off 见上）",
+                    (unsigned long)bad);
     }
 }
 
@@ -2333,37 +2387,39 @@ bool r1_rate_probe(mmu_partition& mmio)
 
     const uint64_t l3 = bsp_l3_bytes();
 
-    const ws_t w = ws_take(kRateWantBytes);
+    const ws_t w = ws_take(kNetWantBytes);
     if (w.pa == 0) {
-        init_printk("rowhammer: r1: 工作集分配失败（128/64/32MB 全拿不到连续段）——"
+        init_printk("rowhammer: r1: 工作集分配失败（4GB..32MB 全拿不到连续段）——"
                     " 速率测量无法进行");
         return false;
     }
+    // 测量跨度：网够大就只测前 128 MB（跨跑可比）；网本身更小就用网的尺寸。
+    const uint64_t span = (w.bytes < kMeasureSpan) ? w.bytes : kMeasureSpan;
 
     const int mark = page_allocator_v2::pages_set({w.pa, w.bytes},
                                                   page_state_t::init_tmp_property);
-    init_printk("rowhammer: r1: ws pa=0x%lx bytes=%luMB pages=%lu align=2MB mark_rc=%d",
+    init_printk("rowhammer: r1: ws pa=0x%lx 网=%luMB 测量=%luMB pages=%lu align=2MB mark_rc=%d",
                 (unsigned long)w.pa, (unsigned long)(w.bytes / MB),
-                (unsigned long)(w.bytes >> 12), mark);
+                (unsigned long)(span / MB), (unsigned long)(w.bytes >> 12), mark);
 
     bool ok = true;
     if (!ws_verify(w.pa, w.bytes)) ok = false;
 
     if (ok) {
         // 64B 步长：触碰 span 的全部行，必然突破 L3 —— 这是"DRAM 真实速率"那一栏。
-        const rate_t r64 = run_stride(w.pa, w.bytes, 64, s_mc0);
-        report_rate("d64", w.bytes, 64, r64, fs, l3);
+        const rate_t r64 = run_stride(w.pa, span, 64, s_mc0);
+        report_rate("d64", span, 64, r64, fs, l3);
 
         // 256B 步长（行锤要用的步长）在 32MB span 上：只触碰 8MB 行，很可能
         // 全在 L3 里。这一栏存在的意义就是把"缓存骗局"当场暴露出来。
-        if (w.bytes > 32ull * MB) {
+        if (span > 32ull * MB) {
             const rate_t r256s = run_stride(w.pa, 32ull * MB, 256, s_mc0);
             report_rate("d256/32M", 32ull * MB, 256, r256s, fs, l3);
         }
 
         // 同一个步长在整段 span 上：触碰 span/4 行，128MB → 32MB > L3。
-        const rate_t r256 = run_stride(w.pa, w.bytes, 256, s_mc0);
-        report_rate("d256", w.bytes, 256, r256, fs, l3);
+        const rate_t r256 = run_stride(w.pa, span, 256, s_mc0);
+        report_rate("d256", span, 256, r256, fs, l3);
         report_act("d256", r256, fs);
 
         // ── 同参重跑：d256 / d256b 的重复性控制 ──
@@ -2374,8 +2430,8 @@ bool r1_rate_probe(mmu_partition& mmio)
         //     · 静默之后 OPP 还会不会漂（两次的 dclk 字段直接可比）。
         //   至于"画屏到底花了多少"，上一份日志（屏幕开着）的 d256=11.80 ns
         //   与本份日志（静默）的 d256 一比就是答案 —— 跨启动对照，不需要场内 A/B。
-        const rate_t r256b = run_stride(w.pa, w.bytes, 256, s_mc0);
-        report_rate("d256b", w.bytes, 256, r256b, fs, l3);
+        const rate_t r256b = run_stride(w.pa, span, 256, s_mc0);
+        report_rate("d256b", span, 256, r256b, fs, l3);
 
         // ── 同参数的第二次扫：把「首扫开销」和「稳态」分开 ──
         //   第四跑实测：d256 首扫三轮 139880→112703→88612（-37%），而
@@ -2402,11 +2458,11 @@ bool r1_rate_probe(mmu_partition& mmio)
         // ── R2 前哨：步长扫描（借 R1 的工作集，不额外分配）──
         //   放在最后是因为它要重扫同一段内存；放前面会让后面的 d64/d256
         //   起步时 L3 里已经躺着一部分 touched 集，污染"冷启动"口径。
-        r2_stride_sweep(w.pa, w.bytes, l3, fs);
+        r2_stride_sweep(w.pa, span, l3, fs);
 
         // ── R3 开门：A→B→A 冲突探测（bank 指纹）──
         //   必须在 sweep 之后：它依赖"一次 ACT ≈ 2 KB"这个刚被量出来的常数。
-        r3_conflict_probe(w.pa, w.bytes);
+        r3_conflict_probe(w.pa, span);
 
         // ── R5 第一刀：拿 R3 扫出来的配对真打，然后全段查翻转 ──
         //   必须在 R3 之后（要它的配对）、在归还工作集之前（要这段内存）。
