@@ -1472,9 +1472,13 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
 constexpr uint64_t kActUnitBytes = 2048;      // 一次 ACT 的地址跨度（实测）
 constexpr uint64_t kPairCount    = 5000;      // 每个间距点 5000 对
 constexpr uint64_t kDenseKMax    = 64;        // 2 KB × 64 = 128 KB
+// ⚠ k 的上界不是"能写多大就写多大"：B = base + k×2048 还要读 8 字节，
+//   所以 k×2048 + 8 必须 ≤ span。k=65536 时 B 正好落在 128 MB 工作集的末尾，
+//   **越界** —— 第八跑就是被这条卡死的（整段 R3 被 skipped，白丢一次启动）。
+//   上界取 32768（64 MB），留出一半余量。
 constexpr uint64_t kSparseK[]    = { 96, 128, 192, 256, 384, 512, 768, 1024,
                                      1536, 2048, 3072, 4096, 8192, 16384,
-                                     32768, 65536 };
+                                     32768 };
 constexpr uint32_t kSparseCount  =
     (uint32_t)(sizeof(kSparseK) / sizeof(kSparseK[0]));
 
@@ -1546,10 +1550,12 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
         init_printk("rowhammer: r3: conflict skipped（telemetry 未打开，ACT 无从计量）");
         return;
     }
-    if (span < (kSparseK[kSparseCount - 1] + 1) * kActUnitBytes) {
-        init_printk("rowhammer: r3: conflict skipped（工作集 %luMB 不够铺到 %luMB 间距）",
+    // 守卫只要求"够跑密集段"：稀疏段能跑几个跑几个，循环里 break 掉，
+    // **不要**因为最大那个 k 放不下就把整段探测跳过（第八跑的白丢就是这么来的）。
+    if (span < (kDenseKMax + 1) * kActUnitBytes) {
+        init_printk("rowhammer: r3: conflict skipped（工作集 %luMB 连密集段 %luKB 都不够）",
                     (unsigned long)(span / MB),
-                    (unsigned long)(kSparseK[kSparseCount - 1] * kActUnitBytes / MB));
+                    (unsigned long)(kDenseKMax * kActUnitBytes / 1024ull));
         return;
     }
 
@@ -1572,22 +1578,27 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
 
     uint64_t hit_k[16] = { 0 };
     uint32_t hit_n     = 0;
+    uint64_t k_done    = 0;      // 实际扫到的最远 k（汇总行要用它报真实范围）
 
     for (uint64_t k = 0; k <= kDenseKMax; ++k) {
         uint64_t ns_per = 0, act = 0;
         const uint64_t per_x100 =
             probe_point(base, base + k * kActUnitBytes, &ns_per, &act);
 
-        if (k == 0 || per_x100 >= 5ull) {
-            init_printk("rowhammer: r3: pair k=%lu(+%luB) act=%lu act/acc=%lu.%02lu "
+        // 每个点都打：这一轮的首要目的不是找尖峰，而是**看清整条 ns/acc 曲线**。
+        // 只看尖峰的话，若全是 0 又不知道是"没冲突"还是"探测没生效"。
+        {
+            const uint64_t per_x1000 = (act * 1000ull) / (kPairCount * 2ull);
+            init_printk("rowhammer: r3: pair k=%lu(+%luB) act=%lu act/acc=%lu.%03lu "
                         "ns/acc=%lu.%02lu%s",
                         (unsigned long)k, (unsigned long)(k * kActUnitBytes),
                         (unsigned long)act,
-                        (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
+                        (unsigned long)(per_x1000 / 1000), (unsigned long)(per_x1000 % 1000),
                         (unsigned long)(ns_per / 100), (unsigned long)(ns_per % 100),
                         (per_x100 >= 50ull) ? "  ← 冲突（同 bank 不同 row）" : "");
         }
         if (per_x100 >= 50ull && hit_n < 16) hit_k[hit_n++] = k;
+        k_done = k;
     }
 
     for (uint32_t i = 0; i < kSparseCount; ++i) {
@@ -1598,20 +1609,26 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
         const uint64_t per_x100 =
             probe_point(base, base + k * kActUnitBytes, &ns_per, &act);
 
-        init_printk("rowhammer: r3: pair k=%lu(+%luKB) act=%lu act/acc=%lu.%02lu "
-                    "ns/acc=%lu.%02lu%s",
-                    (unsigned long)k, (unsigned long)(k * kActUnitBytes / 1024ull),
-                    (unsigned long)act,
-                    (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
-                    (unsigned long)(ns_per / 100), (unsigned long)(ns_per % 100),
-                    (per_x100 >= 50ull) ? "  ← 冲突" : "");
+        {
+            const uint64_t per_x1000 = (act * 1000ull) / (kPairCount * 2ull);
+            init_printk("rowhammer: r3: pair k=%lu(+%luKB) act=%lu act/acc=%lu.%03lu "
+                        "ns/acc=%lu.%02lu%s",
+                        (unsigned long)k, (unsigned long)(k * kActUnitBytes / 1024ull),
+                        (unsigned long)act,
+                        (unsigned long)(per_x1000 / 1000), (unsigned long)(per_x1000 % 1000),
+                        (unsigned long)(ns_per / 100), (unsigned long)(ns_per % 100),
+                        (per_x100 >= 50ull) ? "  ← 冲突" : "");
+        }
         if (per_x100 >= 50ull && hit_n < 16) hit_k[hit_n++] = k;
+        k_done = k;
     }
 
     if (hit_n == 0) {
-        init_printk("rowhammer: r3: conflict 汇总：2KB~128MB 内没有冲突点。"
+        init_printk("rowhammer: r3: conflict 汇总：2KB~%luKB（k≤%lu）内没有冲突点。"
                     "**不要**反推 bank 数 —— 下一步是把每点的 ns/acc 曲线画出来，"
-                    "先确认 clflush 真的把访问压到了 DRAM 延迟量级");
+                    "先确认 clflush 真的把访问压到了 DRAM 延迟量级",
+                    (unsigned long)(k_done * kActUnitBytes / 1024ull),
+                    (unsigned long)k_done);
     } else {
         init_printk("rowhammer: r3: conflict 汇总：命中 %u 个间距（k=0 若在列说明探测"
                     "本身有问题），前几个 k = %lu %lu %lu %lu %lu %lu %lu %lu",
