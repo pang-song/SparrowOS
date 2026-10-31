@@ -803,101 +803,32 @@ void report_timing(volatile MTL::mc::mc_block_t* mc0,
     init_printk("rowhammer: r1: tc_cas mc0.ch0=0x%lx tcl=%lu tcwl=%lu "
                 "（本内存条 CL46：tcl=46 ⇒ TC_* 按 tCK；tcl=23 ⇒ 按 DCLK）",
                 (unsigned long)cas, (unsigned long)tcl, (unsigned long)tcwl);
+
+    // TC_PRE 的 tRAS/tRP 决定**单 bank 的 ACT 天花板**：同 bank 反复开关行时，
+    // 每次 ACT 都要等 tRC = tRAS + tRP。速率测量给出的是"总访问/秒"，
+    // 天花板按 bank 算 —— 两个数必须并排看，否则会把总速率误当成行锤速率。
+    const uint64_t pre = mc0->channel[0].tc_pre.raw;
+    const MTL::mc::tc_pre_t tp{ .raw = pre };
+    init_printk("rowhammer: r1: tc_pre mc0.ch0=0x%lx tras=%lu trp=%lu trc=%lu(tCK)",
+                (unsigned long)pre, (unsigned long)tp.t_ras,
+                (unsigned long)tp.t_rppb,
+                (unsigned long)(tp.t_ras + tp.t_rppb));
 }
 
-// ════════════════════════════════════════════════════════════════
-// OPP 自测 —— 把"当前内存跑在什么频率"从假设变成测量（全程只读）
-//
-// 为什么必须测：2026-10-31 的两次 dump（Linux 侧 / init 侧）差 1.750 倍，
-// 那不是固件改了配置，是两次取样落在不同内存 OPP 上。而 ACT 速率、tRRD/tFAW
-// 上限、SREF 空闲阈值全都随频率走 —— 不记录 OPP 的测量没法跨启动比较。
-//
-// 两条互相独立的证据：
-//   ① PWM_NON_SR_COUNT：非自刷新的 DCLK 计数。夹一段 TSC 已知窗口 → 直接反推
-//      DCLK 频率。**不需要任何假设**（TSC 由 init_time 校准）。若 bit0=0 让这个
-//      计数器不动，就如实报 frozen，不编数。
-//   ② SC_GS_CFG.gear_mode：gear2 时 DRAM 时钟 = 2×DCLK，gear4 时相等 ——
-//      tCK 周期要靠它换算，这也是一条读出来的事实而不是约定。
-// ════════════════════════════════════════════════════════════════
+// MCHBAR 映射在 r1_mc_probe 建、在 r1_rate_probe 末尾拆 —— OPP 的 ns 换算要借
+// d64 那一轮的计数器增量，必须让映射活到速率测量之后。单核、一次性、无并发，
+// 一个文件级静态指针足够，不必为此引入生命周期管理。
+volatile MTL::mc::mc_block_t* s_mc0       = nullptr;
+vaddr_t                       s_mchbar_va = 0;
 
-// DCLK 频率实测（Hz）。返回 0 = 计数器不走或 TSC 不可信。
-uint64_t measure_dclk_hz(volatile MTL::mc::mc_block_t* mc0)
+// 拆 MCHBAR 映射（r1_mc_probe 建、这里拆）。任何提前返回都要走它，
+// 否则 P1 的台账里会留 32 页没人认领的 MMIO 映射。
+void r1_mchbar_release(mmu_partition& mmio)
 {
-    const uint64_t fs = init_tsc_fs_per_tick();
-    if (fs == 0) return 0;
-
-    // 目标窗口 ≈ 2 ms：ticks = ns × 1e6 / fs（与 init_time 的换算同源）
-    const uint64_t target_ticks = (2000000ull * 1000000ull) / fs;
-
-    const uint64_t n0 = mc0->shared.pwm_non_sr_count;
-    const uint64_t t0 = init_tsc_now();
-    uint64_t t = t0;
-    while (t - t0 < target_ticks) t = init_tsc_now();   // 自旋等窗，不睡眠
-    const uint64_t n1 = mc0->shared.pwm_non_sr_count;
-
-    if (n1 <= n0) return 0;
-    const uint64_t ns = init_tsc_to_ns(t - t0);
-    if (ns == 0) return 0;
-    return (n1 - n0) * 1000000000ull / ns;
+    if (s_mchbar_va != 0) (void)mmio.unmap(s_mchbar_va);
+    s_mchbar_va = 0;
+    s_mc0       = nullptr;
 }
-
-// ps → 纳秒×100（无浮点）。
-#define NS_X100(ticks, tick_ps) ((uint64_t)(ticks) * (tick_ps) / 10ull)
-
-void report_opp(volatile MTL::mc::mc_block_t* mc0)
-{
-    using namespace MTL::mc;
-
-    // ① gear 模式（tCK 与 DCLK 的换算靠它）
-    const uint64_t gs = mc0->channel[0].sc_gs_cfg.raw;
-    const uint32_t gear = ((gs >> 31) & 1u) ? 4u : 2u;   // 0=Gear2, 1=Gear4
-
-    // ② DCLK 实测
-    const uint64_t dclk_hz = measure_dclk_hz(mc0);
-
-    if (dclk_hz == 0) {
-        init_printk("rowhammer: r1: opp   dclk=?（PWM_NON_SR_COUNT 不动，"
-                    "多半是 telemetry bit0=0）gear=%lu —— OPP 只能靠外部换算",
-                    (unsigned long)gear);
-        return;
-    }
-
-    // DRAM 时钟 = gear2 ? 2×DCLK : DCLK；tCK 周期 ps = 1e12 / DRAM 时钟
-    const uint64_t dram_hz = (gear == 2u) ? (dclk_hz * 2ull) : dclk_hz;
-    const uint64_t tck_ps  = 1000000000000ull / dram_hz;
-
-    init_printk("rowhammer: r1: opp   dclk=%lu.%luMHz gear=%lu tck=%lu ps "
-                "（实测，非假设）",
-                (unsigned long)(dclk_hz / 1000000ull),
-                (unsigned long)((dclk_hz / 100000ull) % 10ull),
-                (unsigned long)gear, (unsigned long)tck_ps);
-
-    // ③ 时序字段换成物理时间（**按 tCK**；单位判据见上面 tc_cas 那行的 tcl）
-    //    一行打完：每多一行就多 ~90 ms 画屏（见 draft §4.2）。
-    const tc_act_t ta{ .raw = mc0->channel[0].tc_act.raw };
-    const uint32_t sref = mc0->shared.pm_opp_sref_idle_timer.raw & 0xFFFFu;
-    const uint32_t refm = mc0->channel[0].tc_refm.raw & 0x7FFu;
-
-    const uint64_t v_sref = NS_X100(sref, tck_ps);
-    const uint64_t v_tfaw = NS_X100(ta.tfaw, tck_ps);
-    const uint64_t v_rrd  = NS_X100(ta.trrd_sg, tck_ps);
-    const uint64_t v_rcd  = NS_X100(ta.trcd, tck_ps);
-    const uint64_t v_rfm  = NS_X100(refm, tck_ps);
-    init_printk("rowhammer: r1: opp   ns@tCK: sref=%lu.%02lu tfaw=%lu.%02lu "
-                "rrd_sg=%lu.%02lu trcd=%lu.%02lu refm=%lu.%02lu",
-                (unsigned long)(v_sref / 100), (unsigned long)(v_sref % 100),
-                (unsigned long)(v_tfaw / 100), (unsigned long)(v_tfaw % 100),
-                (unsigned long)(v_rrd  / 100), (unsigned long)(v_rrd  % 100),
-                (unsigned long)(v_rcd  / 100), (unsigned long)(v_rcd  % 100),
-                (unsigned long)(v_rfm  / 100), (unsigned long)(v_rfm  % 100));
-
-    // ④ OPP 比值：与 2026-10-31 那份 3200 MT/s 快照比（sref 是同一物理量）
-    const uint64_t ratio_x100 = (uint64_t)sref * 100ull / expect_reg::REF_SREF_3200;
-    init_printk("rowhammer: r1: opp   sref/ref3200=%lu.%02lux "
-                "（≈1.75 ⇒ 5600 MT/s；≈1.00 ⇒ 3200 MT/s）",
-                (unsigned long)(ratio_x100 / 100), (unsigned long)(ratio_x100 % 100));
-}
-
 
 bool r1_mc_probe(mmu_partition& mmio)
 {
@@ -960,7 +891,8 @@ bool r1_mc_probe(mmu_partition& mmio)
     report_mc(0, mc0, g);
     report_mc(1, mc1, g);
     report_timing(mc0, mc1);
-    report_opp(mc0);
+    s_mc0        = mc0;
+    s_mchbar_va  = mchbar_va;
 
     const bool ok = (g.fail == 0);
     init_printk("rowhammer: r1: gate mad: %lu PASS / %lu FAIL → %s "
@@ -978,8 +910,7 @@ bool r1_mc_probe(mmu_partition& mmio)
                     (unsigned long)(tel0 & 1u), (unsigned long)(tel1 & 1u));
     }
 
-    (void)mmio.unmap(mchbar_va);
-    return ok;
+    return ok;   // 映射留到 r1_rate_probe 末尾再拆（OPP 换算要用 s_mc0）
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -989,18 +920,27 @@ bool r1_mc_probe(mmu_partition& mmio)
 // 它是 R5「无害 hammer」的可行性判据 —— 打不到足够的 ACT/s，L4（翻转）
 // 现在就该判死，而不是等 R3/R4 绕一大圈再发现。
 //
-// 为什么工作集要 128 MB（而不是 draft 里原订的 32 MB）
-// --------------------------------------------------
-//   256 B 步长的游标每 4 步才落到一条新的 64 B 行，所以**被触碰的行**只有
-//   span/4。32 MB 的 span 只触碰 8 MB 行 —— 本机 L3 = 24 MB，全部驻留，
-//   测出来的是 L3 速率，不是 DRAM 速率（ACT 也不会发生）。
-//   要让这类游标真的在 DRAM 上跑，需要 span > 4 × L3 = 96 MB。
-//   设计方已确认 init 阶段可用空间充裕（整机 32 GB），所以取 128 MB。
+// 工作集为什么取 128 MB —— 以及为什么这个数字其实**不敏感**
+// --------------------------------------------------------
+//   原本的理由：256 B 步长每 4 步才落到一条新 64 B 行，被触碰的行只有 span/4；
+//   32 MB 的 span 只触碰 8 MB 行，可能全部落在 24 MB 的 L3 里。
+//
+//   2026-10-31 真机实测把这条理由**证伪**了：
+//     d256/32M  12.03 ns/访问     d256/128M  11.80 ns/访问   （差 2%）
+//   而且两组都**没有轮间预热**（第 2/3 轮不比第 1 轮快，比值 1.014 / 1.011）。
+//   结论：span 大小不影响这个测量 —— 它不是缓存问题，是**内存级并行度
+//   （MLP）**把它钉住了。最可能的物理原因：256 B 是 2 的幂，游标在 L3 里
+//   落不满组、重复利用率趋零（这解释了"没有预热"）；而速率上限由单核能
+//   挂起多少未决请求决定（11.8 ns/访问 × 约 7-8 个未决 ≈ DRAM 延迟）。
+//
+//   所以 128 MB 现在只是"留足余量"的选择，下一步可以缩到 32 MB 省一次大分配。
+//   **别再拿"必须突破 L3"当理由** —— 数据不支持。
 //
 // 为什么连"三轮分别计时"都打出来
 // ----------------------------
-//   第 2、3 轮明显快于第 1 轮 ⇒ 工作集已被缓存吃掉，这组数字不是 DRAM 速率。
+//   第 2、3 轮明显快于第 1 轮 ⇒ 工作集确实被缓存吃掉了。
 //   这是本测量唯一能自证清白的字段：不靠我算的 L3 常量，靠数据自己说话。
+//   （本次三组都没有预热，正好反证了上面的结论。）
 //
 // 计时口径：只用 TSC（设计方定），每轮都落**原始 tick 增量**，宿主侧拿同一份
 // fs/tick 重演换算。日志里不出现无法复核的 ns。
@@ -1052,6 +992,7 @@ bool ws_verify(phyaddr_t pa, uint64_t bytes)
 struct rate_t {
     uint64_t acc_per_round;
     uint64_t ticks[kRateRounds];   // 原始 TSC 增量：全量落盘，供外部重演
+    uint64_t nonsr[kRateRounds];   // 同轮 PWM_NON_SR_COUNT 增量：DCLK 实测的来源
     uint64_t checksum;
 };
 
@@ -1064,7 +1005,8 @@ struct rate_t {
 // （公共 flags 里的 -mgeneral-regs-only 让 O2 也无法把 4 条 64B 间隔的标量
 //    load 向量化成更少的请求，请求计数不会被优化掉。）
 __attribute__((optimize("O2")))
-rate_t run_stride(phyaddr_t pa, uint64_t span, uint64_t stride)
+rate_t run_stride(phyaddr_t pa, uint64_t span, uint64_t stride,
+                  volatile MTL::mc::mc_block_t* mc)
 {
     const uint64_t base = PHYACC_VA(pa);
     const uint64_t n    = span / stride;     // 每轮访问数
@@ -1074,6 +1016,7 @@ rate_t run_stride(phyaddr_t pa, uint64_t span, uint64_t stride)
 
     uint64_t sum = 0;
     for (uint32_t round = 0; round < kRateRounds; ++round) {
+        const uint64_t n0 = (mc != nullptr) ? mc->shared.pwm_non_sr_count : 0;
         const uint64_t t0 = init_tsc_now();
         uint64_t i = 0;
         for (; i + 4 <= n; i += 4) {         // 展开 4：让 MLP 起得来
@@ -1085,6 +1028,8 @@ rate_t run_stride(phyaddr_t pa, uint64_t span, uint64_t stride)
         for (; i < n; ++i)
             sum += *reinterpret_cast<const uint64_t*>(base + i * stride);
         r.ticks[round] = init_tsc_now() - t0;
+        const uint64_t n1 = (mc != nullptr) ? mc->shared.pwm_non_sr_count : 0;
+        r.nonsr[round] = (n1 > n0) ? (n1 - n0) : 0;
     }
     r.checksum = sum;
     return r;
@@ -1123,6 +1068,101 @@ void report_rate(const char* tag, uint64_t span, uint64_t stride,
     }
 }
 
+// ════════════════════════════════════════════════════════════════
+// OPP 自测 —— 把"当前内存跑在什么频率"从假设变成测量（全程只读）
+//
+// 为什么必须测：2026-10-31 的两次 dump（Linux 侧 / init 侧）差 1.750 倍，
+// 那不是固件改了配置，是两次取样落在不同内存 OPP 上。而 ACT 速率、tRRD/tFAW
+// 上限、SREF 空闲阈值全都随频率走 —— 不记录 OPP 的测量没法跨启动比较。
+//
+// 两条互相独立的证据：
+//   ① PWM_NON_SR_COUNT：非自刷新的 DCLK 计数。夹一段 TSC 已知窗口 → 直接反推
+//      DCLK 频率。**不需要任何假设**（TSC 由 init_time 校准）。若 bit0=0 让这个
+//      计数器不动，就如实报 frozen，不编数。
+//   ② SC_GS_CFG.gear_mode：gear2 时 DRAM 时钟 = 2×DCLK，gear4 时相等 ——
+//      tCK 周期要靠它换算，这也是一条读出来的事实而不是约定。
+// ════════════════════════════════════════════════════════════════
+
+// 从一次**真实扫描**里反推 DCLK（Hz）。返回 0 = 计数器不走 / 值不合理。
+//
+// 为什么不能空闲自旋着测（2026-10-31 真机踩的坑）
+// ----------------------------------------------
+//   第一版是"读计数器 → 自旋 2 ms → 再读"，结果拿到 dclk≈27 kHz，
+//   下游 ns 换算全线变成 1e7 量级。原因写在寄存器名字里：
+//   PWM_NON_SR_COUNT 统计的是 **非 self-refresh** 的 DCLK —— 自旋期间一个
+//   内存访问都没有，而本平台的 SREF 空闲阈值只有 500 ns，计数器当场停摆。
+//   所以要测频率，必须让 MC 一直忙：直接借 d64 那一轮的起止计数器增量。
+uint64_t dclk_from_rate(const rate_t& r, uint64_t fs)
+{
+    if (fs == 0) return 0;
+    const uint64_t d  = r.nonsr[kRateRounds - 1];   // 稳态轮：MC 全程在搬数据
+    const uint64_t ns = init_tsc_to_ns(r.ticks[kRateRounds - 1]);
+    if (d == 0 || ns == 0) return 0;
+    const uint64_t hz = d * 1000000000ull / ns;
+    // 合理区间 100 MHz ~ 6 GHz：超出就是计数器语义变了，不要拿它换算
+    return (hz >= 100000000ull && hz <= 6000000000ull) ? hz : 0;
+}
+
+// ps → 纳秒×100（无浮点）。
+#define NS_X100(ticks, tick_ps) ((uint64_t)(ticks) * (tick_ps) / 10ull)
+
+void report_opp(volatile MTL::mc::mc_block_t* mc0, const rate_t& r64, uint64_t fs)
+{
+    using namespace MTL::mc;
+
+    // ① gear 模式（tCK 与 DCLK 的换算靠它）
+    const uint64_t gs = mc0->channel[0].sc_gs_cfg.raw;
+    const uint32_t gear = ((gs >> 31) & 1u) ? 4u : 2u;   // 0=Gear2, 1=Gear4
+
+    // ② DCLK：借 d64 稳态轮的计数器增量实测（不能空闲自旋着测，见 dclk_from_rate）
+    const uint64_t dclk_hz = dclk_from_rate(r64, fs);
+
+    if (dclk_hz == 0) {
+        // 拿不到就**什么都不换算**：宁可只有 raw，也不要在日志里留下
+        // 一串看起来很正规、其实是 1e7 量级的假纳秒（2026-10-31 踩过）。
+        init_printk("rowhammer: r1: opp   dclk=? gear=%lu "
+                    "（dclk_delta=%lu ticks=%lu 不可用）—— 不做 ns 换算，只留 raw",
+                    (unsigned long)gear, (unsigned long)r64.nonsr[kRateRounds - 1],
+                    (unsigned long)r64.ticks[kRateRounds - 1]);
+        return;
+    }
+
+    // DRAM 时钟 = gear2 ? 2×DCLK : DCLK；tCK 周期 ps = 1e12 / DRAM 时钟
+    const uint64_t dram_hz = (gear == 2u) ? (dclk_hz * 2ull) : dclk_hz;
+    const uint64_t tck_ps  = 1000000000000ull / dram_hz;
+
+    init_printk("rowhammer: r1: opp   dclk=%lu.%luMHz gear=%lu tck=%lu ps "
+                "（实测，非假设）",
+                (unsigned long)(dclk_hz / 1000000ull),
+                (unsigned long)((dclk_hz / 100000ull) % 10ull),
+                (unsigned long)gear, (unsigned long)tck_ps);
+
+    // ③ 时序字段换成物理时间（**按 tCK**；单位判据见上面 tc_cas 那行的 tcl）
+    //    一行打完：每多一行就多 ~90 ms 画屏（见 draft §4.2）。
+    const tc_act_t ta{ .raw = mc0->channel[0].tc_act.raw };
+    const uint32_t sref = mc0->shared.pm_opp_sref_idle_timer.raw & 0xFFFFu;
+    const uint32_t refm = mc0->channel[0].tc_refm.raw & 0x7FFu;
+
+    const uint64_t v_sref = NS_X100(sref, tck_ps);
+    const uint64_t v_tfaw = NS_X100(ta.tfaw, tck_ps);
+    const uint64_t v_rrd  = NS_X100(ta.trrd_sg, tck_ps);
+    const uint64_t v_rcd  = NS_X100(ta.trcd, tck_ps);
+    const uint64_t v_rfm  = NS_X100(refm, tck_ps);
+    init_printk("rowhammer: r1: opp   ns@tCK: sref=%lu.%02lu tfaw=%lu.%02lu "
+                "rrd_sg=%lu.%02lu trcd=%lu.%02lu refm=%lu.%02lu",
+                (unsigned long)(v_sref / 100), (unsigned long)(v_sref % 100),
+                (unsigned long)(v_tfaw / 100), (unsigned long)(v_tfaw % 100),
+                (unsigned long)(v_rrd  / 100), (unsigned long)(v_rrd  % 100),
+                (unsigned long)(v_rcd  / 100), (unsigned long)(v_rcd  % 100),
+                (unsigned long)(v_rfm  / 100), (unsigned long)(v_rfm  % 100));
+
+    // ④ OPP 比值：与 2026-10-31 那份 3200 MT/s 快照比（sref 是同一物理量）
+    const uint64_t ratio_x100 = (uint64_t)sref * 100ull / expect_reg::REF_SREF_3200;
+    init_printk("rowhammer: r1: opp   sref/ref3200=%lu.%02lux "
+                "（≈1.75 ⇒ 5600 MT/s；≈1.00 ⇒ 3200 MT/s）",
+                (unsigned long)(ratio_x100 / 100), (unsigned long)(ratio_x100 % 100));
+}
+
 bool r1_rate_probe()
 {
     const uint64_t fs = init_tsc_fs_per_tick();     // 首次锚定在此完成（HPET 已起）
@@ -1158,19 +1198,22 @@ bool r1_rate_probe()
 
     if (ok) {
         // 64B 步长：触碰 span 的全部行，必然突破 L3 —— 这是"DRAM 真实速率"那一栏。
-        const rate_t r64 = run_stride(w.pa, w.bytes, 64);
+        const rate_t r64 = run_stride(w.pa, w.bytes, 64, s_mc0);
         report_rate("d64", w.bytes, 64, r64, fs, l3);
 
         // 256B 步长（行锤要用的步长）在 32MB span 上：只触碰 8MB 行，很可能
         // 全在 L3 里。这一栏存在的意义就是把"缓存骗局"当场暴露出来。
         if (w.bytes > 32ull * MB) {
-            const rate_t r256s = run_stride(w.pa, 32ull * MB, 256);
+            const rate_t r256s = run_stride(w.pa, 32ull * MB, 256, s_mc0);
             report_rate("d256/32M", 32ull * MB, 256, r256s, fs, l3);
         }
 
         // 同一个步长在整段 span 上：触碰 span/4 行，128MB → 32MB > L3。
-        const rate_t r256 = run_stride(w.pa, w.bytes, 256);
+        const rate_t r256 = run_stride(w.pa, w.bytes, 256, s_mc0);
         report_rate("d256", w.bytes, 256, r256, fs, l3);
+
+        // OPP 换算放在最后：它要借 d64 稳态轮的计数器增量（那一轮 MC 全程在忙）。
+        if (s_mc0 != nullptr) report_opp(s_mc0, r64, fs);
     }
 
     // 内存纪律：init 拿的必须还。翻回 free 之后 kernel 侧的 free_segs 才拿得回
@@ -1243,6 +1286,7 @@ bool rowhammer_attack(mmu_partition& mmio)
     //   ① 读 D0:F0 拿 MCHBAR 基址 → ② UC 映射 128 KB → ③ 寄存器身份闸门
     //   → ④ ACT 仪表状态。任何一步不成立都停在这里，不带着错误前提往下打。
     if (!r1_mc_probe(mmio)) {
+        r1_mchbar_release(mmio);
         init_printk("rowhammer: attack: R1 底座未通过 —— "
                     "本次启动不开展任何行锤实验");
         return false;
@@ -1251,7 +1295,9 @@ bool rowhammer_attack(mmu_partition& mmio)
     // ── R1：可达访问速率上限 ──
     //   底座只证明"看得见"，这一步回答"打得到多快"。工作集拿不到就停：
     //   后续 R3/R5 全都建立在"能对 DRAM 施压"这个前提上。
-    if (!r1_rate_probe()) {
+    const bool rate_ok = r1_rate_probe();
+    r1_mchbar_release(mmio);
+    if (!rate_ok) {
         init_printk("rowhammer: attack: R1 速率测量未通过 —— "
                     "本次启动不开展任何行锤实验");
         return false;
