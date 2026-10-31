@@ -14,3 +14,8 @@
 //       now_ts_us() 恒返回 0。
 phyaddr_t init_hpet_discover_pa();
 void init_hpet_early(vaddr_t regs_va);
+
+// 最近一次 init_hpet_discover_pa() 的解析结果（0 = 无 HPET 表 / XSDT 缺失）。
+// Phase 4 交接给 panic.elf 的 bbs->hpet_mmio_pa 就是它：同一次解析，不重爬
+// XSDT —— init 和 panic 对"哪颗 HPET"必须没有第二种答案。
+extern phyaddr_t g_init_hpet_pa;

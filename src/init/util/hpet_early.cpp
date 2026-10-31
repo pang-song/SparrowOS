@@ -44,9 +44,12 @@ phyaddr_t acpi_find_hpet_pa()
 
 }  // namespace
 
+phyaddr_t g_init_hpet_pa = 0;
+
 phyaddr_t init_hpet_discover_pa()
 {
-    return acpi_find_hpet_pa();
+    g_init_hpet_pa = acpi_find_hpet_pa();
+    return g_init_hpet_pa;
 }
 
 void init_hpet_early(vaddr_t regs_va)

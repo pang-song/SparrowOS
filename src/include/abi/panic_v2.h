@@ -20,7 +20,10 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 //     panic.elf 用与 init.elf 同一份 mmu_root/mmu_partition（平台回调换成
 //     panic_pmem）在自建 CR3 上原样重建 P4，之后运行时新增映射（NVMe BAR…）
 //     走同一套 map()；init 的区间映射日志与 panic 的重建日志可逐条对账。
-constexpr uint32_t PANIC_BBS_VERSION = 6;
+// v7：新增 hpet_mmio_pa —— panic 世界只读时间源（RTC/TSC/HPET）里 HPET 的
+//     MMIO 物理基址。设备基址事实上固定（0xFED00000），但 panic 不猜：
+//     init 已经用 XSDT 找过一次，交接同一次解析结果，避免两边选到不同表项。
+constexpr uint32_t PANIC_BBS_VERSION = 7;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -102,4 +105,10 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // 台账指纹（FNV-1a 64，覆盖 panic_partition_entries 条 vm_interval 的原始字节）。
     // panic 侧重建后重算并比对：相等 = 两边台账逐字节一致（验收用）。
     uint64_t  panic_partition_ledger_crc;
+    // ── v7：HPET MMIO 物理基址（panic 只读时间源之一）──
+    // ACPI HPET 表的 Base_Address，4K 对齐；0 = init 没找到 HPET 表。
+    // 语义是"init 已按 UC 映射并启用过的那颗 HPET"：panic 只读 GCAP_ID /
+    // GEN_CONFIG / MAIN_CNT，绝不写 GEN_CONFIG（不启停、不清零），因此这个
+    // 字段交接的是"读哪里"，不是"怎么初始化"。
+    phyaddr_t hpet_mmio_pa;
 };
