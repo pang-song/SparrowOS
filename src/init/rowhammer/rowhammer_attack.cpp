@@ -1549,6 +1549,106 @@ uint64_t ping_pong_mlp(phyaddr_t pa, phyaddr_t pb, uint64_t pairs)
     return t;
 }
 
+// 【第三条路】clflushopt + 批量 fence
+//
+// 第十三跑的数据把瓶颈指得很清楚：
+//     serial  339 ns/pair
+//     mlp8    278 ns/pair   ← 只快 1.22x，说明瓶颈**不在 load 并行度**
+//     地板     97 ns/pair   ← 2 × tRC
+// 剩下的 ~180 ns 只有一个候选解释：**每次访问都要 clflush 一条线，
+// 而 CLFLUSH 之间是硬件强制有序的**（数量与 ACT 1:1，躲不开）。
+//
+// CLFLUSHOPT 生来就是治这个的：它**不与其他 CLFLUSHOPT 互斥**，可以一起飞。
+// 代价是语义变弱 —— flush 与后续访问之间不再有序，所以必须每一批插一条
+// SFENCE，否则 load 可能赶在 flush 前面读回缓存值，**一个 ACT 都不会有，
+// 而日志上看起来一切正常**（这种"安静地退化成 L1 测速"正是第六跑翻车的形态）。
+//
+// 批大小取 kMlpDepth：一批 16 条 flush（8 对）→ sfence → 16 个独立 load。
+// 排布仍是 A0,B0,A1,B1,... —— 交替才让每次访问都撞新 row（8 条线同一 row
+// 顺序走只产生 2 次 ACT，那是 §2.10 的顺序流，不是锤）。
+//
+// 安全前提：CLFLUSHOPT 要 CPUID.(EAX=07H,ECX=0):EBX[23]=1；不支持就退回 clflush
+// （不猜、不硬上 —— 不支持的 CPU 执行它会 #UD）。
+static inline void rh_cpuid(uint32_t* eax, uint32_t* ebx, uint32_t* ecx, uint32_t* edx)
+{
+    asm volatile("cpuid"
+                 : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                 : "a"(*eax), "b"(*ebx), "c"(*ecx), "d"(*edx));
+}
+
+bool cpu_has_clflushopt()
+{
+    uint32_t eax = 7, ebx = 0, ecx = 0, edx = 0;
+    rh_cpuid(&eax, &ebx, &ecx, &edx);
+    return ((ebx >> 23) & 1u) != 0;
+}
+
+static inline void flush_line_opt(const void* p)
+{
+    asm volatile("clflushopt (%0)" :: "r"(p) : "memory");
+}
+
+// ⚠ 必须是 MFENCE，不是 SFENCE：SFENCE 只保证 flush 对**后续 store** 有序，
+//   而我们紧接着发的是 **load**。若 load 被重排到 flush 之前，它会命中 L1
+//   读回缓存值 —— ACT 归零、速率虚高，日志上看起来还"变快了"。
+//   MFENCE 对所有后续访存生效，同时也会等待 clflushopt 完成。
+static inline void sfence_all()
+{
+    asm volatile("mfence" ::: "memory");
+}
+
+uint64_t ping_pong_opt(phyaddr_t pa, phyaddr_t pb, uint64_t pairs)
+{
+    const uint64_t va = PHYACC_VA(pa);
+    const uint64_t vb = PHYACC_VA(pb);
+    const uint64_t rounds = pairs / kMlpDepth;
+
+    uint64_t sa[kMlpDepth] = { 0 };
+    uint64_t sb[kMlpDepth] = { 0 };
+
+    for (uint64_t r = 0; r < rounds; ++r) {
+        for (uint32_t d = 0; d < kMlpDepth; ++d) {
+            flush_line_opt(reinterpret_cast<const void*>(va + (uint64_t)d * 64ull));
+            flush_line_opt(reinterpret_cast<const void*>(vb + (uint64_t)d * 64ull));
+        }
+        sfence_all();                       // 否则 load 可能抢在 flush 前面 → 零 ACT
+
+        for (uint32_t d = 0; d < kMlpDepth; ++d) {
+            sa[d] += *reinterpret_cast<const volatile uint64_t*>(va + (uint64_t)d * 64ull);
+            sb[d] += *reinterpret_cast<const volatile uint64_t*>(vb + (uint64_t)d * 64ull);
+        }
+    }
+
+    uint64_t t = 0;
+    for (uint32_t d = 0; d < kMlpDepth; ++d) t += sa[d] + sb[d];
+    return t;
+}
+
+// 【对照】完全不 flush 的同构循环。
+// 它测的是"循环本身的代价"（两条线常驻 L1），act 应该 ≈ 0。
+// 有了它，hammer 变体的耗时才能拆成「循环 + flush + DRAM」三段，
+// 而不是笼统说"这里慢"。
+uint64_t ping_pong_cached(phyaddr_t pa, phyaddr_t pb, uint64_t pairs)
+{
+    const uint64_t va = PHYACC_VA(pa);
+    const uint64_t vb = PHYACC_VA(pb);
+    const uint64_t rounds = pairs / kMlpDepth;
+
+    uint64_t sa[kMlpDepth] = { 0 };
+    uint64_t sb[kMlpDepth] = { 0 };
+
+    for (uint64_t r = 0; r < rounds; ++r) {
+        for (uint32_t d = 0; d < kMlpDepth; ++d) {
+            sa[d] += *reinterpret_cast<const volatile uint64_t*>(va + (uint64_t)d * 64ull);
+            sb[d] += *reinterpret_cast<const volatile uint64_t*>(vb + (uint64_t)d * 64ull);
+        }
+    }
+
+    uint64_t t = 0;
+    for (uint32_t d = 0; d < kMlpDepth; ++d) t += sa[d] + sb[d];
+    return t;
+}
+
 // 返回 act/访问 ×1000
 uint64_t probe_point(phyaddr_t pa, phyaddr_t pb, uint64_t pairs,
                      uint64_t* out_act)
@@ -1809,8 +1909,17 @@ uint64_t verify_pattern(vaddr_t va, uint64_t bytes,
 // 无声开合：在 pa ↔ pb 之间来回，每次访问前 clflush 掉两条线。
 // 预算按 TSC 走（不是固定 pair 数）—— ns/pair 随 bank 状态浮动，固定 pair 数
 // 会让"同样工作量"的对照变成不同工作量。
+// 打法变体。三种 hammer + 一种对照，全部保留可测 —— 不删旧路，
+// 因为"哪条快"是实测结论，不是设计偏好。
+enum hammer_variant : uint32_t {
+    kHvSerial = 0,   // 逐条 clflush（第十三跑 339 ns/pair）
+    kHvMlp8   = 1,   // 8 线错开 + 独立累加器，仍逐条 clflush（278 ns/pair）
+    kHvOpt    = 2,   // clflushopt + 批量 sfence（本轮新增）
+    kHvCached = 3,   // 不 flush 的对照：测循环自身代价，act 应 ≈ 0
+};
+
 void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
-                 bool mlp, uint64_t* out_pairs, uint64_t* out_act, uint64_t* out_ns)
+                 uint32_t variant, uint64_t* out_pairs, uint64_t* out_act, uint64_t* out_ns)
 {
     const uint64_t budget_ticks = (budget_ns * 1000000ull) / fs;
 
@@ -1821,8 +1930,12 @@ void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
     uint64_t pairs = 0;
     uint64_t t     = t0;
     while (t - t0 < budget_ticks) {
-        if (mlp) (void)ping_pong_mlp(pa, pb, kR5BatchPairs);
-        else     (void)ping_pong(pa, pb, kR5BatchPairs);
+        switch (variant) {
+        case kHvMlp8: (void)ping_pong_mlp(pa, pb, kR5BatchPairs);    break;
+        case kHvOpt:  (void)ping_pong_opt(pa, pb, kR5BatchPairs);    break;
+        case kHvCached: (void)ping_pong_cached(pa, pb, kR5BatchPairs); break;
+        default:      (void)ping_pong(pa, pb, kR5BatchPairs);       break;
+        }
         pairs += kR5BatchPairs;
         t = init_tsc_now();
     }
@@ -1842,6 +1955,16 @@ void hammer_pair(phyaddr_t pa, phyaddr_t pb, uint64_t budget_ns, uint64_t fs,
 //                "每个 pair 恰好两个 ACT"。sham 对照只有 0.56 ACT/pair，却被
 //                算成 6（真值 ~1.7）—— 一个错口径会把对照也印成"打得很凶"。
 //                现在改用 act/2，`act/pair` 单独列出，谁都能当场验算。
+const char* variant_name(uint32_t v)
+{
+    switch (v) {
+    case kHvMlp8: return "mlp8";
+    case kHvOpt:  return "mlp8opt";
+    case kHvCached: return "cached";
+    default:      return "serial";
+    }
+}
+
 uint64_t report_hammer(const char* tag, uint64_t k, uint64_t pairs,
                        uint64_t act, uint64_t ns)
 {
@@ -1894,35 +2017,54 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
     }
 
     // ── 先问"还能不能更快"，再决定用哪个变体打 ──
-    //    serial = 现有写法（-O0 下 load 串行，速率由 DRAM 往返延迟决定）
-    //    mlp8   = 8 条线错开 + 独立累加器（把 MC 的并行能力放出来）
-    //    **不预设结论**：谁快用谁，两个都打出来，让数据选。
-    bool use_mlp = false;
+    //    四个变体各打 20 ms，**不预设谁快**（设计偏好不是证据，实测才是）：
+    //      cached  = 不 flush：只测循环自身代价，act 必须 ≈ 0（对照）
+    //      serial  = 逐条 clflush（第十三跑 339 ns/pair）
+    //      mlp8    = 8 线错开 + 独立累加器，仍逐条 clflush（278 ns/pair）
+    //      mlp8opt = clflushopt 批量 + sfence（本轮新增）
+    //    cached 不参与选择，它存在的意义是让"循环/flush/DRAM"三段成本可拆。
+    uint32_t variant = kHvSerial;
     {
         const phyaddr_t pb = base + s_conf_k[0] * kActUnitBytes;
-        uint64_t p1 = 0, a1 = 0, n1 = 0, p2 = 0, a2 = 0, n2 = 0;
-        hammer_pair(base, pb, 20000000ull, fs, false, &p1, &a1, &n1);
-        hammer_pair(base, pb, 20000000ull, fs, true,  &p2, &a2, &n2);
+        const bool opt_ok = cpu_has_clflushopt();
+        init_printk("rowhammer: r5: cpu clflushopt=%s", opt_ok ? "支持" : "不支持（跳过该变体）");
 
-        (void)report_hammer("probe serial", s_conf_k[0], p1, a1, n1);
-        (void)report_hammer("probe mlp8  ", s_conf_k[0], p2, a2, n2);
+        uint64_t bp = 0, bn = 0;          // 当前最快的 pair 数 / 耗时
 
-        // 交叉相乘比 pair 速率，避免整数除法把小速率抹成 0
-        use_mlp = (p2 * n1 > p1 * n2);
+        struct { uint32_t v; } seq[] = {
+            { kHvCached }, { kHvSerial }, { kHvMlp8 }, { kHvOpt }
+        };
+        for (uint32_t i = 0; i < (uint32_t)(sizeof(seq) / sizeof(seq[0])); ++i) {
+            const uint32_t v = seq[i].v;
+            if (v == kHvOpt && !opt_ok) continue;
 
-        // ⚠ 分母 (p1×n2) 可能是 0（mlp 变体若一个 round 都没跑完）——
-        //   先判再除。内核里的 #DE 会直接三重故障，不能靠"应该不会为 0"。
-        const uint64_t den = p1 * n2;
-        if (den != 0) {
-            const uint64_t r_x100 = (p2 * n1 * 100ull) / den;
-            init_printk("rowhammer: r5: 变体选择 → %s（mlp8 的 pair 速率是 serial 的 "
-                        "%lu.%02lux）", use_mlp ? "mlp8" : "serial",
-                        (unsigned long)(r_x100 / 100), (unsigned long)(r_x100 % 100));
-        } else {
-            init_printk("rowhammer: r5: 变体选择 → serial（mlp8 速率无法计算：p1=%lu n2=%lu）",
-                        (unsigned long)p1, (unsigned long)n2);
-            use_mlp = false;
+            uint64_t p = 0, a = 0, n = 0;
+            hammer_pair(base, pb, 20000000ull, fs, v, &p, &a, &n);
+
+            char tag[32];
+            uint32_t tp = 0;
+            tp += init_format(tag + tp, sizeof(tag) - tp, "probe %s", variant_name(v));
+            tag[tp] = '\0';
+            (void)report_hammer(tag, s_conf_k[0], p, a, n);
+
+            if (v == kHvCached) continue;         // 对照不参选
+
+            // ⚠ 第二道网：**快但没 ACT 的变体不能选**。
+            //   flush 若被重排/失效，循环会变得极快却一个行都不开，
+            //   按速率选就会挑中"最没用的那个"，而且日志只显示"变快了"。
+            //   冲突对的理论值是 2.0，留足余量后门槛定 1.5。
+            const uint64_t ap_x100 = (p != 0) ? (a * 100ull / p) : 0;
+            if (ap_x100 < 150ull) {
+                init_printk("rowhammer: r5: %s 不参选（act/pair=%lu.%02lu < 1.50，"
+                            "flush 没生效，它在空转）",
+                            variant_name(v),
+                            (unsigned long)(ap_x100 / 100), (unsigned long)(ap_x100 % 100));
+                continue;
+            }
+            if (bp == 0 || p * bn > bp * n) { bp = p; bn = n; variant = v; }
         }
+
+        init_printk("rowhammer: r5: 变体选择 → %s", variant_name(variant));
     }
 
     // ── 依次打每一个确认过的冲突对，每段结束立刻全段比对 ──
@@ -1937,7 +2079,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
         if (pb + 8ull > base + span) continue;
 
         uint64_t pairs = 0, act = 0, ns = 0;
-        hammer_pair(base, pb, kR5SliceNs, fs, use_mlp, &pairs, &act, &ns);
+        hammer_pair(base, pb, kR5SliceNs, fs, variant, &pairs, &act, &ns);
 
         uint64_t off = 0, dif = 0;
         const uint64_t bad = verify_pattern(va, span, &off, &dif);
@@ -1961,7 +2103,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
     {
         const phyaddr_t pb = base + kActUnitBytes;          // 与 R3 的 k=1 同一个点
         uint64_t pairs = 0, act = 0, ns = 0;
-        hammer_pair(base, pb, kR5SliceNs, fs, use_mlp, &pairs, &act, &ns);
+        hammer_pair(base, pb, kR5SliceNs, fs, variant, &pairs, &act, &ns);
 
         uint64_t off = 0, dif = 0;
         const uint64_t bad = verify_pattern(va, span, &off, &dif);
@@ -1979,7 +2121,7 @@ void r5_hammer_check(phyaddr_t base, uint64_t span, uint64_t fs)
                     "全段 %luMB 零翻转；单行窗内 ACT 最高 %lu（经典需求 10~100）"
                     "→ 本打法打不死，但**不等于**抗锤：先把窗内 ACT 顶上去再谈",
                     (unsigned)n_camp, (unsigned long)(kR5SliceNs / 1000000ull),
-                    use_mlp ? "mlp8" : "serial",
+                    variant_name(variant),
                     (unsigned long)(span / MB), (unsigned long)best_win);
     } else {
         init_printk("rowhammer: r5: 结论 累计不一致=%lu 字 —— 出现翻转，"
