@@ -31,6 +31,19 @@ bool panic_mmu_rebuild(const panic_bbs_t* bbs, uint64_t vbase);
 // 写读回环校验。成功说明"页框分配 + 页表页分配 + map + 窗访问"整条链是通的。
 bool panic_mmu_probe_map();
 
+// ── 运行期 MMIO 映射（panic 世界的设备访问出口）──────────────────────────
+// 物理窗只铺 RAM（[0, dram_top) 的纯物理视图），设备寄存器永远不在窗里；
+// 需要读 BAR / HPET 这类 MMIO 时，一律经运行期分区另开 UC 叶子：
+//   · pa 必须 4K 对齐；bytes 向上取整到页；
+//   · 只建访问路径，不碰设备状态（调用方自己保证"只读"或"读改写"）；
+//   · 失败（未重建 / 无 arena / 越界）返回 false，*va_out 不动。
+// 成功时 *va_out = 运行期分区选定的 VA（区间起点，整段连续）。
+bool panic_mmu_map_mmio(phyaddr_t pa, uint64_t bytes, vaddr_t* va_out);
+
+// 解除 panic_mmu_map_mmio 建的整段映射（base 必须是那次返回的起点）。
+// 只清叶子、不回收页表页（panic 世界不回收），之后该 VA 可被重新分配。
+bool panic_mmu_unmap_mmio(vaddr_t base);
+
 // 验收统计（重建成功后有效）。
 struct panic_mmu_stats {
     uint64_t entries;        ///< 重建的台账条目数

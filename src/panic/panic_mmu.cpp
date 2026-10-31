@@ -326,3 +326,52 @@ const panic_mmu_stats* panic_mmu_get_stats()
 {
     return &g_stats;
 }
+
+// ============================================================================
+// 运行期 MMIO 映射 — 设备寄存器（HPET / NVMe BAR / ECAM）的唯一入口
+// ============================================================================
+// 与 probe 的区别：probe 用 WB + 随机页，这里固定 UC（设备 MMIO 的唯一正确
+// 缓存策略：WB 打到非 RAM 是错的，WC 只给 framebuffer）。区间按 4K 向上取整，
+// 起点必须 4K 对齐——HPET/NVMe BAR 的 ACPI/PCIe 基址天然满足。
+bool panic_mmu_map_mmio(phyaddr_t pa, uint64_t bytes, vaddr_t* va_out)
+{
+    if (va_out == nullptr) return false;
+    if (!g_rebuild_ok || g_rt == nullptr) {
+        panic_log::printk("panic_mmu: map_mmio skipped (runtime partition off)\n");
+        return false;
+    }
+    if (pa == 0 || (pa & 0xFFF) != 0 || bytes == 0) {
+        panic_log::printk("panic_mmu: map_mmio bad req pa=0x%lx bytes=%lu\n",
+                          (unsigned long)pa, (unsigned long)bytes);
+        return false;
+    }
+    const uint64_t npages = (bytes + 0xFFFull) >> 12;
+    const vm_interval req = {
+        .vpn    = 0,                    // 哨兵：VA 由分区在 arena 里挑
+        .ppn    = pa >> 12,
+        .npages = npages,
+        .access = KSPACE_RW_UC_ACCESS,
+    };
+    vaddr_t va = 0;
+    const loc_code_t rc = g_rt->vbase_alloc_map(req, &va);
+    if (rc != 0) {
+        panic_log::printk("panic_mmu: map_mmio FAIL pa=0x%lx np=%lu loc=0x%lx\n",
+                          (unsigned long)pa, (unsigned long)npages,
+                          (unsigned long)rc);
+        return false;
+    }
+    *va_out = va;
+    return true;
+}
+
+bool panic_mmu_unmap_mmio(vaddr_t base)
+{
+    if (!g_rebuild_ok || g_rt == nullptr || base == 0) return false;
+    const loc_code_t rc = g_rt->unmap(base);
+    if (rc != 0) {
+        panic_log::printk("panic_mmu: unmap_mmio FAIL va=0x%lx loc=0x%lx\n",
+                          (unsigned long)base, (unsigned long)rc);
+        return false;
+    }
+    return true;
+}
