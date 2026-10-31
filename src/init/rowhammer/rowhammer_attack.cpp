@@ -1867,7 +1867,13 @@ void r3_conflict_probe(phyaddr_t base, uint64_t span)
 //   （tREFI=1955ns 是**刷新命令**间隔，不是某一行的刷新间隔，差 32768 倍。）
 // ════════════════════════════════════════════════════════════════
 constexpr uint64_t kR5SliceNs    = 120000000ull;   // 每段 120 ms（7 段 ≈ 840 ms）
-constexpr uint64_t kR5SoakNs     = 1500000000ull;  // 收尾长打 1.5 s（判据证伪测试）
+// 长打战役总预算。60 s 不是拍的：§2.30.4 把"能不能翻"化成概率问题（pTRR 每次
+// ACT 以 p≈9.1e-4 的概率救济邻居），我们原来只打 2.34 s ≈ 37 个刷新窗口，
+// 期望翻转 1e-5~1e-2 —— 那一跑在统计上判不了。60 s ≈ 940 个窗口，把窗口数抬
+// 一个半数量级；宽松模型期望 ~20%、McSee 模型 2e-4，两种模型差三个数量级，
+// 所以这一跑同时是"再试一次"和"对模型的甄别"。
+// 代价：init 8 s → ~80 s（60 s 打磨 + 6 次全段比对），日志只多 1 行/块。
+constexpr uint64_t kR5CampaignNs = 60000000000ull;  // 长打总预算 60 s
 constexpr uint64_t kR5BatchPairs = 1000;           // 每批 1000 对后看一次表
 constexpr uint64_t kRefwNs       = 64000000ull;    // tREFW = 64 ms（JEDEC）
 
@@ -2145,9 +2151,10 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
         init_printk("rowhammer: r5: 变体选择 → %s", variant_name(variant));
     }
 
-    // ── ④ 依次打每一个确认过的冲突对。**中途不比对** ──
-    //   4 GB 一遍比对 ~0.4 s，8 段就是 3 s；而"翻了没有"这个问题的答案只需要
-    //   一次全场比对。若真出现翻转、需要归因到某一段，再打开逐段比对重跑一次。
+    // ── ④ 依次打每一个确认过的冲突对，每段 120 ms。**这一轮不比对** ──
+    //   它的作用不是"打"，是**给每一对留一条 act/pair + 每行每64ms 的底账**：
+    //   后面 60 s 长打用同一个变体、同一个地址，速率要和这里对得上，
+    //   否则"打得多"就是空话。真正需要归因的比对放在 ⑥ 的每块之后。
     uint32_t n_camp = 0;
     uint64_t best_win = 0;
     for (uint32_t i = 0; i < s_conf_n; ++i) {
@@ -2175,61 +2182,162 @@ void r5_hammer_check(phyaddr_t base, uint64_t net_bytes, uint64_t fs)
         ++n_camp;
     }
 
-    // ── ⑥ 长打（soak）：对**判据本身**的证伪测试，不是"再多打一会儿" ──
-    //   模型说：能不能翻只由「每行每 64ms 的 ACT 数」决定，与总时长无关。
-    //   把同一对打 12 倍长，结论必须不变；若变了，说明存在跨刷新窗累积，
-    //   模型有缺口 —— 那比"多一个翻转点"重要，要先回头改模型。
-    const phyaddr_t soak_pb = base + s_conf_k[0] * kActUnitBytes;
+    // ── ⑥ 长打战役：60 s 预算摊到每一条确认过的冲突对，每块后全段比对 ──
+    //
+    // 为什么值得多花 ~70 s：§2.30.4 把"能不能翻"化成了一个概率问题 ——
+    //   pTRR 对**每一次 ACT** 以 p≈9.1e-4 的概率去开一条邻居 row。要翻，必须
+    //   出现一段"连续 ≥HCmin 次 ACT、期间一次救济都没撞上"的空隙。原来只打
+    //   2.34 s（≈37 个刷新窗口），期望翻转 1e-5~1e-2 ⇒ **统计上判不了**。
+    //   60 s 把窗口数抬到 ~940：宽松模型期望 ~20%，McSee 模型 2e-4 ——
+    //   两种模型差三个数量级，所以这一跑本身就是对模型的甄别。
+    //
+    // 为什么按"对"分块而不是死磕第一对：Phoenix Tbl.2 实测同一颗器件里
+    //   行与行的 HCmin 差 5 倍（29k~150k）。7 条 row 换着打，总 ACT 不变，
+    //   但更容易撞上一条"弱行"。
+    //
+    // 为什么每块之后都全段比对：只有这样才能说"是哪一对翻的"。2.5 s/块
+    //   的代价，比"翻出来却不知道归因于谁"便宜得多。
+    //
+    // ⚠ 热：60 s 满速会把这个封装的功耗顶起来，MC 可能降频、段速率会掉。
+    //   每块都把 act/pair 与「每行每64ms」打出来，掉没掉一眼能看见，不用猜。
+    //
+    // ⚠ 计数器位宽：60 s × 7.7 M ACT/s ≈ 4.6e8，仍在 32 位以内，但要按
+    //   64 位累加（act_total 本来就是 uint64_t）。
+    bool     campaign_done = false;
+    uint64_t camp_bad      = 0;      // 最后一块之后的全段不一致数
+    uint64_t camp_off      = 0;
+    uint64_t camp_dif      = 0;
+    uint64_t camp_ns_total = 0;
+    uint64_t camp_pairs    = 0;
+    uint64_t camp_act      = 0;
     {
-        uint64_t pairs = 0, act = 0, ns = 0;
-        hammer_pair(base, soak_pb, kR5SoakNs, fs, variant, &pairs, &act, &ns);
-        init_printk("rowhammer: r5: soak   k=%lu 单段 %lums（%lux 于常规段）",
-                    (unsigned long)s_conf_k[0],
-                    (unsigned long)(kR5SoakNs / 1000000ull),
-                    (unsigned long)(kR5SoakNs / kR5SliceNs));
-        (void)report_hammer("soak  ", s_conf_k[0], pairs, act, ns);
+        const uint32_t np = (s_conf_n != 0) ? s_conf_n : 1;
+        const uint64_t per_pair_ns = kR5CampaignNs / np;
+
+        init_printk("rowhammer: r5: campaign 开始 %u 对 × %lums（预算 %lums，"
+                    "每块后全段比对以便归因）",
+                    (unsigned)s_conf_n,
+                    (unsigned long)(per_pair_ns / 1000000ull),
+                    (unsigned long)(kR5CampaignNs / 1000000ull));
+
+        for (uint32_t i = 0; i < s_conf_n; ++i) {
+            const uint64_t  k  = s_conf_k[i];
+            const phyaddr_t pb = base + k * kActUnitBytes;
+            if (pb + 8ull > base + net_bytes) continue;
+
+            uint64_t pairs = 0, act = 0, ns = 0;
+            hammer_pair(base, pb, per_pair_ns, fs, variant, &pairs, &act, &ns);
+            camp_ns_total += ns;
+            camp_pairs    += pairs;
+            camp_act      += act;
+
+            // aggressor 那两条线是这段时间里唯一被反复读的，可能还在 L1/L3；
+            // 而 base 正好是比对的第一批 —— 不失效就会把真翻转藏起来（§2.26.2）。
+            flush_line(reinterpret_cast<const void*>(va));
+            flush_line(reinterpret_cast<const void*>(va + k * kActUnitBytes));
+            asm volatile("mfence" ::: "memory");   // 后面是 load（§2.22）
+
+            uint64_t off2 = 0, dif2 = 0;
+            const uint64_t tv0 = init_tsc_now();
+            camp_bad = verify_pattern_stream(va, net_bytes, &off2, &dif2);
+            const uint64_t vns = init_tsc_to_ns(init_tsc_now() - tv0);
+            camp_off = off2;
+            camp_dif = dif2;
+
+            const uint64_t hz      = (ns != 0) ? (act * 1000000000ull / ns) : 0;
+            const uint64_t per_64  = (ns != 0) ? (act * kRefwNs / (2ull * ns)) : 0;
+            const uint64_t ap_x100 = (pairs != 0) ? (act * 100ull / pairs) : 0;
+            if (per_64 > best_win) best_win = per_64;
+
+            init_printk("rowhammer: r5: campaign %u/%u k=%lu 段=%lums 累计=%lums "
+                        "act/pair=%lu.%02lu ACT/s=%lu.%luM 每行每64ms=%lu "
+                        "比对=%lums 不一致=%lu",
+                        (unsigned)(i + 1), (unsigned)s_conf_n, (unsigned long)k,
+                        (unsigned long)(ns / 1000000ull),
+                        (unsigned long)(camp_ns_total / 1000000ull),
+                        (unsigned long)(ap_x100 / 100), (unsigned long)(ap_x100 % 100),
+                        (unsigned long)(hz / 1000000ull),
+                        (unsigned long)((hz / 100000ull) % 10ull),
+                        (unsigned long)per_64,
+                        (unsigned long)(vns / 1000000ull),
+                        (unsigned long)camp_bad);
+        }
+        campaign_done = (camp_ns_total != 0);
+
+        // 一行总账：整个战役的**平均**速率。逐块那几行能被热降频带偏，
+        // 平均值才是"这一跑到底往 DRAM 里灌了多少"的可比数（也是 §2.30 里
+        // 与 Phoenix 30-50 ACT/tREFI 对照时该用的那个量）。
+        if (campaign_done) {
+            const uint64_t avg = camp_act * kRefwNs / (2ull * camp_ns_total);
+            init_printk("rowhammer: r5: campaign 完成 累计=%lums 对=%lu.%luM "
+                        "ACT=%lu.%luM 平均每行每64ms=%lu（%lu 个刷新窗口）",
+                        (unsigned long)(camp_ns_total / 1000000ull),
+                        (unsigned long)(camp_pairs / 1000000ull),
+                        (unsigned long)((camp_pairs / 100000ull) % 10ull),
+                        (unsigned long)(camp_act / 1000000ull),
+                        (unsigned long)((camp_act / 100000ull) % 10ull),
+                        (unsigned long)avg,
+                        (unsigned long)(camp_ns_total / kRefwNs));
+        }
     }
 
-    // ── ⑦ 全场比对（唯一一次）──
-    //   先失效 aggressor 那两条线：它们是这一整段时间里唯一被反复读的，
-    //   可能还躺在 L1/L3 里；而 base 位于区域开头，正是比对的第一批。
-    flush_line(reinterpret_cast<const void*>(va));
-    for (uint32_t i = 0; i < s_conf_n; ++i)
-        flush_line(reinterpret_cast<const void*>(va + s_conf_k[i] * kActUnitBytes));
-    flush_line(reinterpret_cast<const void*>(va + kActUnitBytes));      // sham 用的 k=1
-    asm volatile("mfence" ::: "memory");   // 后面是 load，sfence 不够（同 §2.22）
+    // ── ⑦ 结算：全段比对 ──
+    //   战役已经每块比对过（每块都 flush 过 aggressor 那两条线），所以这里
+    //   **不重复扫一遍** —— 28 GB 一遍 2.5 s，重扫只是把同一个数印两遍。
+    //   只有战役没跑起来（没有确认配对 / TSC 不可信）才在这里做唯一一次比对。
+    if (!campaign_done) {
+        flush_line(reinterpret_cast<const void*>(va));
+        for (uint32_t i = 0; i < s_conf_n; ++i)
+            flush_line(reinterpret_cast<const void*>(va + s_conf_k[i] * kActUnitBytes));
+        flush_line(reinterpret_cast<const void*>(va + kActUnitBytes));  // sham 用的 k=1
+        asm volatile("mfence" ::: "memory");
 
-    off = 0; dif = 0;
-    t0 = init_tsc_now();
-    bad = verify_pattern_stream(va, net_bytes, &off, &dif);
-    const uint64_t final_ns = init_tsc_to_ns(init_tsc_now() - t0);
+        uint64_t off2 = 0, dif2 = 0;
+        const uint64_t tv0 = init_tsc_now();
+        camp_bad = verify_pattern_stream(va, net_bytes, &off2, &dif2);
+        const uint64_t final_ns = init_tsc_to_ns(init_tsc_now() - tv0);
+        camp_off = off2;
+        camp_dif = dif2;
 
-    init_printk("rowhammer: r5: 全段比对 %luMB 用时 %lums 不一致=%lu%s",
-                (unsigned long)(net_bytes / MB),
-                (unsigned long)(final_ns / 1000000ull), (unsigned long)bad,
-                (bad == 0) ? "" : "  ← 出现翻转");
-    if (bad != 0)
+        init_printk("rowhammer: r5: 全段比对 %luMB 用时 %lums 不一致=%lu%s",
+                    (unsigned long)(net_bytes / MB),
+                    (unsigned long)(final_ns / 1000000ull),
+                    (unsigned long)camp_bad,
+                    (camp_bad == 0) ? "" : "  ← 出现翻转");
+    }
+
+    if (camp_bad != 0)
         init_printk("rowhammer: r5: 首个翻转 off=0x%lx xor=0x%lx（PA=0x%lx）%s",
-                    (unsigned long)off, (unsigned long)dif,
-                    (unsigned long)(base + off),
-                    (bad > 1024ull)
+                    (unsigned long)camp_off, (unsigned long)camp_dif,
+                    (unsigned long)(base + camp_off),
+                    (camp_bad > 1024ull)
                         ? "  ← 数量过大：先怀疑 fill/比对本身，不要当行锤翻转" : "");
 
     // ── 结论行：只报事实，不报愿望 ──
-    if (bad == 0) {
-        init_printk("rowhammer: r5: 结论 %u 段（含 1 段 sham）× %lums + soak %lums、"
-                    "变体=%s，全段 %luMB 零翻转；每行每64ms ACT 最高 %lu"
-                    "（经典阈值 139k，即 %lu.%lux）—— 不是打不够，是本机在抗",
+    //   窗口数（累计时长 / 64ms）必须和结论同屏：它才是"这一跑有多少次抽奖机会"
+    //   的直接度量，也是唯一能让别人判断"够不够"的数（§2.30.4）。
+    const uint64_t windows = (camp_ns_total != 0) ? (camp_ns_total / kRefwNs) : 0;
+    if (camp_bad == 0) {
+        init_printk("rowhammer: r5: 结论 %u 段×%lums + 长打 %lums（%lu 个刷新窗口 / %lu 对）"
+                    " 变体=%s，全段 %luMB 零翻转；每行每64ms ACT 最高 %lu"
+                    "（经典阈值 139k，即 %lu.%lux）。零翻转只否定\"这一档打得动\"，"
+                    "不否定\"更强的打法\"（§2.30）",
                     (unsigned)n_camp, (unsigned long)(kR5SliceNs / 1000000ull),
-                    (unsigned long)(kR5SoakNs / 1000000ull), variant_name(variant),
-                    (unsigned long)(net_bytes / MB), (unsigned long)best_win,
+                    (unsigned long)(camp_ns_total / 1000000ull),
+                    (unsigned long)windows, (unsigned long)s_conf_n,
+                    variant_name(variant), (unsigned long)(net_bytes / MB),
+                    (unsigned long)best_win,
                     (unsigned long)(best_win / 139000ull),
                     (unsigned long)(best_win / 13900ull % 10ull));
     } else {
-        init_printk("rowhammer: r5: 结论 不一致=%lu 字 —— 出现翻转，"
-                    "下一步打开逐段比对定位是哪一段（off 见上）",
-                    (unsigned long)bad);
+        init_printk("rowhammer: r5: 结论 长打 %lums（%lu 个刷新窗口 / %lu 对）"
+                    " 不一致=%lu 字 —— 出现翻转，off 见上；"
+                    "下一步：按段复跑定位到具体 k，再进 R6 的 ECC oracle",
+                    (unsigned long)(camp_ns_total / 1000000ull),
+                    (unsigned long)windows, (unsigned long)s_conf_n,
+                    (unsigned long)camp_bad);
     }
+
 }
 
 // ════════════════════════════════════════════════════════════════
