@@ -168,13 +168,34 @@ KVM（`/tmp/opencode/tcg/kvm_prfs/kvmtest.serial`）：同一卷、同一结论
 
 ---
 
-## 9. 待做（下一阶段）
+## 9. 写路径与落点（2026-11-01 已落地）
+
+### 9.1 落点：panic 现场 open 创建
+
+在"boot 期预置占位文件"和"panic 现场创建"之间选了后者（理由见
+`panic_elf_draft.md` §19.3）：走 init sink 验证过的同一条
+`open → truncate(0) → pwrite → close → sync` 路径；名字
+`sparrowOS_full_mem_<14hex>.vmcore`（恰好 40B 内联名），撞旧文件换盐重试 8 次。
+
+**不考虑分区表**这条从头贯彻：卷定位只比对裸 NVMe namespace 首块的
+`RavenSuperblock.uuid`，`world_base_lba` 由 SB 自己给出（4Kn 整盘一个 FS）。
+
+### 9.2 写路径（panic 世界）
+
+| 环节 | 实现 | 说明 |
+|---|---|---|
+| 数据源 | 物理访问窗 `g_pa_window_vbase + pa` 直读 | 不额外拷贝；1 MiB 一片 |
+| 落盘 | `ravenfs_entity_t::pwrite` | 内部经 DMA scratch 分片（挂载时 1 MiB 已就位），按设备 LBS 切 NVMe 命令 |
+| 提交 | `close`（inode 唯一提交点）+ `sync`（位图 → fr → SB → flush） | 与 init 同一套语义 |
+| 完成印章 | SPARROW note 最后写 | note 有效 = 完成；半形文件可判定 |
+| 栈 | 大业务栈 512 KiB | 实测业务阶段高水位 14.7 KiB（挂载）+ 写路径再加 4.3 KiB 级帧 |
+
+### 9.3 边界与未做
 
 | 项 | 现状 | 说明 |
 |---|---|---|
-| dump 落点 | 未定 | 预置占位文件（boot 期 truncate）vs panic 现场创建文件；决定前不写盘 |
-| 写路径 | 未做 | `entity.pwrite` 已可用；PRP staging 走 `dma_alloc`；注意 16 MiB 堆与 1 MiB scratch |
-| 卷满 / 半写 | 未定 | 写到一半没空间时留半形文件还是先算空间；panic 世界不重试 |
-| 长名 | 写路径只支持 ≤40B 内联名 | 名字面分配端未移植（`rfs_dentry.h` 已注明） |
-| 多卷 | 只挂第一个命中 | 与 init 同口径 |
+| 卷满 | 写到一半失败 → 留半形文件 | panic 世界不重试、不预计算空间；note 未写 = 不完整 |
+| 长名 | 只支持 ≤40B 内联名 | 名字面分配端未移植；自动名恰好 40B |
+| 多卷 | 只挂第一个命中 | 与 init 同口径；挂载失败继续试下一个候选 |
+| 失败清理 | 不做 unlink | 盐化名字保证不覆盖旧转储 |
 | 真机 | 未验 | BARE + 真实 NVMe 上跑一轮（KVM/TCG 都验过了） |

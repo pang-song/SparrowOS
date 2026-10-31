@@ -290,7 +290,11 @@ cell_matrix 从 **panic 堆**（16 MiB 数据面，见 §14）出：构造前先
   `memory_base.h::mem_type_is_dumpable_ram()` 逐段映射 `[0, dram_top)`，
   WB/RW。`fullmemdump` 用**同一个判据**选 PT_LOAD；两处一分叉，dump 就会
   踩到未映射段 → panic-in-panic。
-- 蹦床页与 framebuffer 留洞：蹦床已经是 RX 单独映射，framebuffer 必须 WC。
+- 窗里只给 **framebuffer** 留洞：handover_screen 要用同一个窗口 VA 再映射一次
+  WC，先 WB 铺上会被 KMMU 判 VA 重叠（WC 就位后仍可读）。**蹦床页不留洞**：
+  低端 0x80000 的 RX 恒等是另一个 VA，窗里的同 PA 别名不冲突；留洞会让
+  "窗覆盖全部可 dump RAM" 的契约失真，全量转储读到 PA 0x80000 直接 #PF
+  （2026-11-01 修正，见 §19.2）。
 - 字库 / cell_matrix arena / bbs 页不再单独 map——它们本来就在
   freeSystemRam 段里，整段窗已覆盖；单独 map 会与整段窗重叠（KMMU 直接
   拒绝）。改为 `window_covers()` 校验。
@@ -722,3 +726,161 @@ panic_stack: big stack 512 KiB used=14768 span=[0x7ffffff7e000,0x800000000000)
 - 时间源 / NVMe / 屏幕照旧（它们本来就在 16 KiB 里跑过）；
 - **RavenFS 显式跳过**（打 `panic_rfs: skipped (no big stack)`）—— 它的 8 KiB
   片缓冲是按大栈设计的，不赌"也许装得下"。
+
+---
+
+## 19. 全量内存转储：DRAM → 目标卷根目录的 `.vmcore`（2026-11-01）
+
+这是 panic.elf 的核心业务。前面 §14–§18 的堆 / 时间 / NVMe / RavenFS / 两段栈
+全是为这一步准备的信道与落点；现在把它们接上。
+
+### 19.1 链路（谁负责什么）
+
+```
+bbs（init 交接）                          panic 世界
+├─ phymem_segments_off/count ──┐          panic_dump::run()
+├─ panic_img_paddr_access_window ┴──────► ① 闸门（大栈/视图/窗/卷）
+├─ kimg_4_sges[4] ─────────────┐         ② 填 note 静态部分（CPU/GS/四段）
+├─ GS_complex_base ────────────┘         ③ 组 fullmemdump_info_t
+├─ panic_dump_volume_uuid ────────────►  ④ fullmemdump() ──► 卷根 .vmcore
+└─ dram_top                              ⑤ report 一行判决
+        panic_time_now ── rfs::platform_time_now ──┘（唯一墙钟）
+```
+
+执行体是 `src/utils/fullmemdump.cpp`（init 的 boot 期转储 / panic 的现场转储 /
+以后的 kernel 侧转储共用同一份）。`src/panic/panic_dump.cpp` 只做"事实翻译"，
+不重复 ELF 布局、段白名单、1 MiB 分片、note 落盘顺序中的任何一条。
+
+### 19.2 物理访问窗的洞：蹦床页（KVM 实测踩到，已修）
+
+§13 的窗交接承诺是 `PANIC_MEM_VIEW_LOW_WINDOW` = "窗覆盖全部可 dump RAM，
+panic 可以按 `vbase + pa` 读任何 RAM 段（dump / 账本）"。第一版 `map_ram_window`
+为蹦床页 `PANIC_TRAMPOLINE_PA(0x80000)` 留了一个 4 KiB 洞，理由是"同一 PA
+双映射会让恒等只有一个页的契约变糊"——**这个洞打穿了转储**：
+
+```
+panic_dump: begin segs=23 top=0x280000000 ...
+rfs: fullmemdump: seg[0] pa=0x0 len=0xa0000 type=os_reserved
+rfs: rfs_file: tail-blocked ino=72 ... size=1212 -> extent
+!!! PANIC-IN-PANIC: vec=14 cr2=0x00003FFD80080000   ← vbase + 0x80000
+```
+
+修正：窗里**只保留 GOP framebuffer 的洞**（handover_screen 会用同一个窗口 VA
+再映射一次 WC，先 WB 覆盖会被 KMMU 判重叠；WC 就位后可读，不是 not-present）。
+蹦床页不留洞 —— 低端 `VA 0x80000` 的 RX 恒等映射是另一个 VA，窗里的同 PA 别名
+不冲突，而契约要求"全量可读"。
+
+### 19.3 落点：panic 现场 open 创建（设计决定）
+
+在两条路里选了**现场创建**，没有走"boot 期预置占位文件"：
+
+| 方案 | 为什么不选 / 选 |
+|---|---|
+| boot 期 truncate 占位 | 正常启动（没 panic）也会在卷上留下空文件；占位大小要提前知道（转储尺寸依赖崩溃时刻的纯视图），而且 panic 仍要 open 同一个 inode —— 省不下任何一步 |
+| **panic 现场 open 创建** | 走的就是 init sink 验证过的同一条 `open → truncate(0) → pwrite → close → sync` 路径；名字盐化，撞旧文件自动换盐（8 次） |
+
+自动名：`sparrowOS_full_mem_<14 hex>.vmcore`，**恰好 40B**（`DENTRY_INLINE_NAME_MAX`，
+写路径只支持 ≤40B 内联名；>`40B` 的名字面分配端还没移植）。
+
+半形文件语义：SPARROW note 在**全部段数据落盘之后**才写（写前 note 区清零）。
+所以"note 有效"= 完整；中途失败留下的是可判定为不完整的文件（phdr 的
+`p_filesz` 之和 + 头长 ≠ 文件尺寸），绝不谎报。panic 世界不做 unlink（也做不到）。
+
+### 19.4 闸门与降级（缺一样就说清原因，绝不 halt）
+
+| 闸门 | 缺了怎么办 |
+|---|---|
+| 大业务栈（512 KiB） | `panic_dump: off (no big stack for the write path)` |
+| bbs 纯物理视图（`phymem_segments_count`） | `off (bbs has no pure memory view)` |
+| 物理访问窗（`LOW_WINDOW` + 非零 vbase） | `off (pa window not handed over)` |
+| 已挂载目标卷（`panic_rfs::entity()`） | `off (no mounted ravenfs volume)` |
+
+时间源不可用不影响转储（`time_fn` 仍给 `rfs::platform_time_now`，它内部
+`posix_s = 0` 表示"时间未知"）；NVMe/RavenFS 失败时这四道闸门已经先把
+dump 关掉。串口 / 屏幕出口永远先活着。
+
+### 19.5 实测（KVM，6 vCPU / 8 GiB RAM / 32 GiB RavenFS 4Kn）
+
+```
+panic_dump: begin segs=23 top=0x280000000 vbase=0x3ffd80000000 cpus=6 apic=0 gs=0x2c7d000
+rfs: fullmemdump: begin name=sparrowOS_full_mem_483278fe4cb736.vmcore keep=16 skip=7 data=8191 MiB top=0x280000000 phnum=17
+rfs: fullmemdump: progress ... 8191/8191 MiB
+rfs: fullmemdump: persisted name=... size=8589395132 segs=16 top=0x280000000
+                   dump_start_s=1793461756 start_ns=195858839 end_ns=313961365 dump_end_s=1793461763
+panic_dump: rc=0 name=... bytes=8589393920 segs=16 top=0x280000000 start_s=1793461756 end_s=1793461763
+panic_stack: big stack 512 KiB used=14728
+================ PANIC.ELF halted (MVP) =================
+```
+
+- 8.19 GiB 数据段，**7 秒**写完（含 RavenFS 的 extent 分配与 B+tree 更新）。
+- 文件尺寸 = 1212（Ehdr 64 + 17×Phdr 56 + note 196）+ 8,589,393,920 = 8,589,395,132。
+- `readelf -h -n` 接受：`ET_CORE / EM_X86_64 / e_phnum=17`，PT_NOTE owner
+  `SPARROW`、type `0x53504D44`（gdb 会忽略这段私有 note，不影响加载）。
+- note desc 逐字段核对：t0/t1 相干（`dump_start_s=…756` / `dump_end_s=…763`）、
+  `all_dump_bytes_count == Σ p_filesz`、`cpus=6`、`gs=0x2c7d000`、
+  `kintervals[0..3]` 四段齐全（text ppn=0x1400 / data 0x1602 / rodata 0x1604 / bss 0x2000）。
+  `executor_x2apic_id=0` 是**如实记录**：kernel 发动 panic 时还没填
+  `bbs->whistle_blowser_x2apic_id`（字段早已留好，属 kernel 侧待做），0 = 未知。
+- 载荷内容抽查：按 phdr 算出 `bbs_pa=0x2E0B000` 在文件里的偏移，读回 4 KiB：
+  magic `0x50414E4943424253`（"PANICBBS" 小端）与 kernel 写的遗言
+  `panic.elf MVP smoke test: hello from kernel_start ...` 原样命中。
+- 反向核对：`sparrowos_vmcore.h` 的 note **没有** digest/flags 字段（§"为什么没有
+  magic/version/flags/digest"）；宿主 `rfs_admin vmcore --verify` 仍在按旧版带
+  digest 的布局解析，会报 FAIL —— 那是工具未跟上 ABI，不是转储错。本次用
+  内核头 + `readelf` + 逐字段解析核对（工具同步另立任务）。
+
+### 19.6 TCG（同一份构建，`Tools/tcg-trace/tcg-trace.sh --timeout 2400`）
+
+```
+panic_dump: begin segs=23 top=0x280000000 vbase=0x3ffd80000000 cpus=6 apic=0 gs=0x2c7d000
+rfs: fullmemdump: begin name=sparrowOS_full_mem_e075787253dd00.vmcore … data=8191 MiB phnum=17
+rfs: fullmemdump: persisted … size=8589395132 segs=16
+                   dump_start_s=1793461835 start_ns=288002050 end_ns=934892560 dump_end_s=1793461860
+panic_dump: rc=0 … bytes=8589393920 segs=16
+panic_stack: big stack 512 KiB used=14768
+================ PANIC.ELF halted (MVP) =================
+```
+
+- 同一份数据量（8,589,393,920 B），TCG **25 秒**（~330 MiB/s）——QEMU 对
+  `rep movsb` 的加速让"拷贝 8 GiB"没有想象中慢；瓶颈是 NVMe 命令与 RFS 元数据。
+- 整轮（init 启动 + panic + 转储 + halted）32 秒，trace 28 MB（`-d in_asm`
+  只记翻译，不随写入量线性膨胀）。
+- 文件尺寸 / phdr / note 逐字段与 KVM 完全一致（只有时间与盐化名不同）；
+  `bbs_pa=0x2E0B000` 的 4 KiB 抽查同样命中 `PANICBBS` 与 kernel 遗言。
+
+### 19.7 真实 panic 现场（不是 MVP 烟测）：卷满时的降级
+
+同一天的普通启动（`panic.mvp=0`）撞上了已知的 AP bringup #PF
+（`Docs/Debug/BUG_ap_bringup_iret_race.md`），kernel 走的是**真实** panic 链。
+panic.elf 照常起来，转储跑到了最后一刻：
+
+```
+will: kernel_context cause #PF(Page Fault)
+panic_dump: begin segs=23 top=0x280000000 vbase=0x3ffd80000000 cpus=6 apic=3 gs=0x2c7d000
+rfs: fullmemdump: begin name=sparrowOS_full_mem_f9e5167ff5d532.vmcore … data=8191 MiB phnum=17
+rfs: fullmemdump: progress ... 7936/8191 MiB
+rfs: fullmemdump: 段 pa=0x100000000 写失败 off=0x1f6d7c4bc
+rfs: fullmemdump: 写段数据 失败 code=-11（文件保留，note 未写=不算完成）
+panic_dump: rc=-11 name=... bytes=0 segs=16 top=0x280000000 start_s=0 end_s=0
+panic_stack: big stack 512 KiB used=14768
+================ PANIC.ELF halted (MVP) =================
+```
+
+这一轮同时证明了三件事：
+
+1. 真实 panic 的 bbs 字段完整到达 panic 世界：遗言
+   `kernel_context cause #PF(Page Fault)`、`apic=3`（发动核）、`gs=0x2c7d000`。
+2. **卷满降级符合设计**：半形文件保留、note 未写、`rc=-11`，然后照常 halt；
+   串口/屏幕出口没掉。`bytes=0 / start_s=0` 是 note 未写的自然结果
+   （fullmemdump 只在 note 落盘时回填统计），不是统计丢失。
+3. 写路径的失败点在第 15 段 `pa=0x100000000`（6 GiB 那段）的尾部，说明前
+   7.86 GiB 数据确实按顺序写进去了。
+
+**发现（RavenFS 核心，另立任务）**：失败写入后 close 提交的 inode 没有把已分配
+的 extent 全部挂上 —— `rfs_admin rm` 这个半形文件只回收了目录项，**约 7.86 GiB
+块泄漏**（`audit`: `疑似泄露: blk=2059762`）。panic 侧既看不到也修不了；测试卷
+已用 `RAVENFS_NS_UUID=<固定> mk-ravenfs-ns.sh --force` 重置（UUID 不变）。
+要修应落在 `rfs_file` 的写失败回滚 / close 提交点，不在 panic 世界。
+
+> 测试卷重置说明：KVM / TCG 两份 8.19 GiB 转储在验证完成后随卷一起清掉
+> （日志、note 解析、bbs 抽查证据都在本节与 `/tmp/opencode/tcg/{kvm_dump2,tcg_dump1}`）。

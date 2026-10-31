@@ -6,6 +6,7 @@
 #include "panic/panic_time.h"                          // 只读时间源（RTC / TSC / HPET）
 #include "panic/panic_nvme.h"                          // NVMe（dump 信道；与 init 同一份驱动）
 #include "panic/panic_rfs.h"                           // RavenFS（dump 落点；按 UUID 找卷）
+#include "panic/panic_dump.h"                          // 全量内存转储（DRAM → .vmcore）
 #include "panic/panic_stack.h"                        // 两段栈：起始小栈 + 大业务栈
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
@@ -379,6 +380,14 @@ extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
                      (unsigned long)bbs->kernel_dot_matrix_base,
                      (unsigned long)bbs->kernel_dot_matrix_width_base);
     panic_log::printk("will: %s\n", bbs->will[0] ? bbs->will : "(empty)");
+
+    // ── 核心业务：全量内存转储（DRAM → 目标卷根目录的 .vmcore）──
+    //   放在遗言之后：先让外面看到"谁、为什么"，再打写盘进度（实测 KVM 7 s /
+    //   TCG 25 s，8.19 GiB）。
+    //   闸门（大栈 / 纯物理视图 / 物理窗 / 已挂载卷）都在 panic_dump 里，
+    //   缺一样就只打原因并继续走 halt —— 取证路径绝不因为转储失败而掉出口。
+    (void)panic_dump::run(bbs);
+
     if (panic_stack_big_active()) {
         const panic_big_stack_info* bs = panic_stack_get();
         panic_log::printk("panic_stack: big stack %lu KiB used=%lu "

@@ -345,6 +345,8 @@ add_executable(panic.elf
     src/panic/panic_time.cpp                 # 只读时间源：RTC / TSC(三端) / HPET
     src/panic/panic_nvme.cpp                 # NVMe：panic 平台 + 找盘 + 全部裸 NS
     src/panic/panic_rfs.cpp                  # RavenFS：按 bbs UUID 找卷 + 只读挂载
+    src/panic/panic_dump.cpp                 # 全量内存转储（DRAM → .vmcore）
+    src/utils/fullmemdump.cpp                # 转储执行体（与 init.elf 同一份）
     src/panic/rfs_platform_panic.cpp         # RavenFS 平台钩子（panic 世界）
     src/init/ravenfs/rfs_io.cpp              # FS 核心（与 init.elf 同一份）
     src/init/ravenfs/rfs_mount.cpp
