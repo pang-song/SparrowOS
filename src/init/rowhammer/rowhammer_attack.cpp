@@ -22,11 +22,14 @@
  *   一个语义原子"登记过，消费者就该按名字取用、按名字里携带的尺寸校验 —— 这条
  *   路径在真机上跑通，kernel 侧 platform_facts_report() 的认领才算有据可依。
  *
- * 输出会去哪
- * ----------
- *   调用点在 init_leave_with_log() 的 sink 之前；init_printk 除了落 ring_log，
- *   还会走 UART/GOP。sink 把整条 ring 写进 RavenFS 的 init_log_<salt>.txt，
- *   于是"这台机器是谁"与"这台上做了什么"落在同一份文件里。
+ * 输出会去哪（2026-10-31 修：窗口内不上屏）
+ * ----------------------------------------
+ *   调用点在 init_leave_with_log() 的 sink 之前。本函数在进场/出场各留一行上屏，
+ *   **窗口内部关掉 GOP 文本后端**（screen_quiet_t）：每行 GOP 输出触发一次整屏
+ *   MoveUp ≈ 3.9 MB FB 读写 ≈ 90 ms，而 FB 就在 DRAM 里 —— 既是内存噪音也是
+ *   时序噪音（详见 screen_quiet_t 的注释）。
+ *   记录本身一条不丢：init_printk 照旧落 ring_log，sink 把整条环写成
+ *   init_log_<salt>.txt。"屏幕看得见"降级为"事后看得见"，这是刻意付的代价。
  *
  * 缺失语义
  * --------
@@ -57,6 +60,60 @@
 extern "C" uint64_t now_ts_us();
 
 namespace {
+
+// ════════════════════════════════════════════════════════════════
+// 屏幕静默窗口 —— 本课题里唯一真正"关掉噪音"的开关
+//
+// 为什么必须关（两条独立的理由，来自真机实测，不是推理）
+// ------------------------------------------------------
+//   init_printk 的 GOP 后端在屏幕填满后，**每条日志触发一次整屏 MoveUp**
+//   （textconsole_GoP::PutChar → InitGop::MoveUp），约 24 行 × 32 px × 1280 px
+//   × 4 B ≈ **3.9 MB 的 FB 读改写**。而 iGPU 直接拿 DRAM 当显存，于是每条日志
+//   同时制造两种噪音：
+//     内存面：3.9 MB 的 DRAM 写突发。FB 与工作集地址不相交，但 eim + 256 B
+//             粒度把两者打散到同一批 bank 的不同 row —— 它会翻动我们正要
+//             施压的那些 bank。
+//     时序面：整屏重绘 ~90 ms（实测 205 行 ≈ 18.4 s 全花在画屏上）。这段时间
+//             核心忙在 MMIO 写 WC 映射，拉高功耗/OPP 状态、把 L3 冲干净 ——
+//             下一次测量的起步状态因此不可复现。
+//
+// 代价（必须写明白）
+// ----------------
+//   这台机器 `uart: 无串口`，屏幕是唯一的活体视图。窗口内静默 ⇒ 若实验卡死，
+//   屏幕上只剩进场那一行：知道"死在实验里"，不知道死在第几步。
+//   接受这个代价，是因为**结果不依赖屏幕**：init_printk 除了刷屏，还会落
+//   ring_log；leave_with_log 的 sink 把整条环写成 init_log_<salt>.txt。
+//   换句话说，屏幕只是"实时性"的代价，不是"可见性"的代价。
+//
+// 折中
+// ----
+//   窗口边界各留一行（进场 / 出场），窗口内部全部静默。排障时把
+//   kRhScreenTrace 改成 true 重编 —— 立刻恢复"每行都上屏"的旧行为。
+constexpr bool kRhScreenTrace = false;
+
+struct screen_quiet_t
+{
+    bool restore_to;   // 进场时读到的现场值（不能直接写回 true：会盖掉 boot.cfg）
+    bool active;
+
+    explicit screen_quiet_t(bool quiet)
+        : restore_to(init_printk_gop_enabled()), active(quiet)
+    {
+        if (active) init_printk_set_gop(false);
+    }
+    ~screen_quiet_t() { release(); }
+
+    // 提前恢复：让函数末尾那几行"结果/失败"重新上屏。
+    void release()
+    {
+        if (!active) return;
+        init_printk_set_gop(restore_to);
+        active = false;
+    }
+
+    screen_quiet_t(const screen_quiet_t&)            = delete;
+    screen_quiet_t& operator=(const screen_quiet_t&) = delete;
+};
 
 // 身份事实的条目数：11 条身份字符串 + 5 条标量（smbios_version/flags、
 // dram_ecc_type/max_capacity/slot_count）+ 8 条模组槽位 = 24。
@@ -1225,13 +1282,14 @@ bool r1_rate_probe()
         const rate_t r256 = run_stride(w.pa, w.bytes, 256, s_mc0);
         report_rate("d256", w.bytes, 256, r256, fs, l3);
 
-        // ── A/B 对照：同一配置再跑一次 ──
-        //   从下面这一行 printk 起，到 d256b 开始之前，中间隔着三行画屏
-        //   （每行一次 ~3.9 MB 全屏滚动 + 写 FB）。两次运行之差就是
-        //   **画屏系数** —— 这是唯一能用数据回答"GOP 噪音要不要紧"的办法，
-        //   不靠推理。同时两次的 dclk 字段顺带验证 OPP 有没有被画屏带跑。
-        init_printk("rowhammer: r1: rate d256b 开始（A/B 对照：与上一条 d256 完全同参，"
-                    "中间隔了画屏）");
+        // ── 同参重跑：d256 / d256b 的重复性控制 ──
+        //   【本意变了，必须说清楚】：这一组原本是为了量"画屏系数"（两次运行之间
+        //   隔着三行 3.9 MB 全屏滚动）。窗口静默之后**画屏已经不在回路里**，
+        //   那条对照自然失效 —— 于是它退回成一个更有用的东西：
+        //     · run-to-run 抖动（同一次启动、同参、只差几十微秒的 printk）；
+        //     · 静默之后 OPP 还会不会漂（两次的 dclk 字段直接可比）。
+        //   至于"画屏到底花了多少"，上一份日志（屏幕开着）的 d256=11.80 ns
+        //   与本份日志（静默）的 d256 一比就是答案 —— 跨启动对照，不需要场内 A/B。
         const rate_t r256b = run_stride(w.pa, w.bytes, 256, s_mc0);
         report_rate("d256b", w.bytes, 256, r256b, fs, l3);
 
@@ -1254,10 +1312,17 @@ bool rowhammer_attack(mmu_partition& mmio)
 {
     (void)mmio;   // R1 起消费；本笔只做签名交接，零行为改动
 
+    // 进场这一行**故意上屏**：告诉操作者实验已开始、接下来屏幕会哑、
+    // 结果会后落盘。之后整段静默（见 screen_quiet_t）。
+    init_printk("rowhammer: ==== R1 start（实验窗口内屏幕静默；"
+                "明细仍落 ring，随后写成 init_log 文件）====");
+    screen_quiet_t quiet(!kRhScreenTrace);
+
     init_printk("rowhammer: ==== identity: firmware self-report "
                 "(SMBIOS snapshot from init Phase 1a) ====");
 
     if (g_asset_registry == nullptr) {
+        quiet.release();
         init_printk("rowhammer: identity: 资产树未构造（g_asset_registry=null），"
                     "无身份事实可打印 —— 闸门无从比对，按 REFUSED 处理");
         return false;
@@ -1295,6 +1360,7 @@ bool rowhammer_attack(mmu_partition& mmio)
     // ── 验明正身 ──
     //   期望指纹硬编码在 expect::* 里；任何一项不符都整段跳过，不 init_fatal。
     if (!verify_identity()) {
+        quiet.release();
         init_printk("rowhammer: attack: 身份不符 —— 不是目标机器，"
                     "本次启动不开展任何行锤实验");
         return false;
@@ -1303,13 +1369,14 @@ bool rowhammer_attack(mmu_partition& mmio)
     // ════════════════════════════════════════════════════════════
     // 业务逻辑入口 —— 只有验明正身才会走到这里
     // ════════════════════════════════════════════════════════════
-    init_printk("rowhammer: attack: 验明正身通过");
+    init_printk("rowhammer: attack: 验明正身通过");   // 窗口内：只进环，不上屏
 
     // ── R1：MC 只读观测底座 ──
     //   ① 读 D0:F0 拿 MCHBAR 基址 → ② UC 映射 128 KB → ③ 寄存器身份闸门
     //   → ④ ACT 仪表状态。任何一步不成立都停在这里，不带着错误前提往下打。
     if (!r1_mc_probe(mmio)) {
         r1_mchbar_release(mmio);
+        quiet.release();
         init_printk("rowhammer: attack: R1 底座未通过 —— "
                     "本次启动不开展任何行锤实验");
         return false;
@@ -1321,11 +1388,15 @@ bool rowhammer_attack(mmu_partition& mmio)
     const bool rate_ok = r1_rate_probe();
     r1_mchbar_release(mmio);
     if (!rate_ok) {
+        quiet.release();
         init_printk("rowhammer: attack: R1 速率测量未通过 —— "
                     "本次启动不开展任何行锤实验");
         return false;
     }
 
-    init_printk("rowhammer: attack: R1 底座 + 速率上限就绪（本回合到此为止）");
+    // 出场：恢复屏幕，再报结果 —— 操作者据此确认实验跑完、可以正常关机。
+    quiet.release();
+    init_printk("rowhammer: attack: R1 底座 + 速率上限就绪（本回合到此为止；"
+                "窗口内明细见同一份 init_log）");
     return true;
 }

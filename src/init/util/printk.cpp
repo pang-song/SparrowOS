@@ -35,6 +35,11 @@ void init_printk_set_gop(bool enabled)
     s_log_gop = enabled;
 }
 
+bool init_printk_gop_enabled()
+{
+    return s_log_gop;
+}
+
 // 文本后端前缀 "[<ts_us>] [<seq>] "（body 自带 [INIT]）—— 手写 u64 十进制，免依赖
 static uint32_t build_text_prefix(char* out, uint32_t cap, uint64_t ts_us, uint64_t seq)
 {

@@ -34,6 +34,10 @@ void init_printk(const char* fmt, ...) INIT_PRINTK_ATTR(1, 2);
 // 初值 = 编译期 INIT_LOG_GOP；init_boot_cfg_load 解析后按配置覆盖。
 void init_printk_set_gop(bool enabled);
 
+// 读回当前状态。存在的唯一理由：需要"临时关屏再恢复"的代码（如行锤实验窗口）
+// 必须能保存现场 —— 直接把 true 写回去会盖掉 /boot.cfg 的 init.log.gop=0。
+bool init_printk_gop_enabled();
+
 // 便利：printf → 调用方缓冲区（用于循环拼一行等多段组装），返回写入字节数。
 // 与 init_printk 共用同一 formatter；不落环、不广播。
 inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...)
