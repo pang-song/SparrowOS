@@ -27,7 +27,13 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 //     同样不猜：init Phase 1a 的 XSDT 解析结果（g_init_xsdt_pbase）原样交接。
 //     交接的是"表在哪"，不是"解出什么"：PCIe 枚举/BAR 探测与 init 共用同一份
 //     nvme_pci_scan 实现，两边结论天然一致。
-constexpr uint32_t PANIC_BBS_VERSION = 8;
+// v9：新增 panic_dump_volume_uuid[16] —— panic 全量内存转储的目标卷身份。
+//     init Phase 4 把 /boot.cfg 的 `panic.dump.target_volume_uuid`（36 字符文本）
+//     解析成 16 字节二进制写在这里；panic.elf 拿每个裸 NVMe namespace 的首块
+//     RavenSuperblock.uuid 与它比对，第一个匹配的挂载。全零 = 未配置。
+//     为什么交二进制而不是文本：bbs 只有一页，且 panic 的取证路径不该再跑一遍
+//     文本解析（那是 init 的职责）；两边共用 utils/uuid 的同一份解析口径。
+constexpr uint32_t PANIC_BBS_VERSION = 9;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -120,4 +126,9 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // panic 侧只读这张表（MCFG/DMAR），不写、不重建；PCIe 枚举本身与 init
     // 共用 nvme_pci_scan.cpp，所以"哪颗盘、BAR 多大"两边不会有第二个答案。
     phyaddr_t xsdt_pa;
+    // ── v9：panic 全量内存转储的目标卷身份（RavenFS volume UUID，二进制 16B）──
+    // 来源：/boot.cfg 的 `panic.dump.target_volume_uuid`（36 字符文本）→
+    // Phase 4 用 utils/uuid 解析后写这里。全零 = 未配置（panic 只降级，不猜）。
+    // panic 侧比对对象是**裸 NVMe namespace** 的首块 superblock，不经分区表。
+    uint8_t   panic_dump_volume_uuid[16];
 };

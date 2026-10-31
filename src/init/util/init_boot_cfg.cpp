@@ -116,6 +116,14 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                     ++applied;
                 }
                 break;
+            case BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID:
+                // init 不消费（panic.elf 用），但 Phase 4 要把它写进 bbs：
+                // 文本 → 16 字节的转换只在 bbs 交接点做一次。
+                if (r[i].type == BOOT_CFG_RECORD_STR) {
+                    copy_uuid_text(g_init_boot_cfg.panic_dump_target_uuid, str);
+                    ++applied;
+                }
+                break;
             default:
                 break;   // kernel 世界的键：init 不消费
         }

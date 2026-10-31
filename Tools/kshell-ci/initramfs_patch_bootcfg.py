@@ -39,11 +39,12 @@ KEY_IDS = {
     "init.log.gop": 8,
     "init.leave_with_log.dump_full_ram": 9,
     "panic.mvp": 10,
+    "panic.dump.target_volume_uuid": 12,
 }
 # 与 boot/boot_cfg.h 的 BOOT_CFG_RECORD_* 对齐
 REC_U64 = 0
 REC_STR = 1
-STRING_KEYS = {7}
+STRING_KEYS = {7, 12}
 
 
 def pad8(x):

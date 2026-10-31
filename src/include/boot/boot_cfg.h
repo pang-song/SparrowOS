@@ -38,6 +38,12 @@ enum : uint16_t {
     // 0 = 整个业务跳过（不分配工作集、不写 MCHBAR、不打印任何实验行）。
     // 默认 0（fail-safe）：配置缺失/损坏时**不**让一台机器白跑 80 秒。
     BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER = 11,
+    // panic.elf 全量内存转储的目标卷：RavenFS volume UUID（36 字符文本）。
+    // init.elf 在 Phase 4 把它解析成 16 字节二进制写进 bbs（panic 不解析文本），
+    // panic.elf 拿裸 NVMe namespace 的首块 SB.uuid 与它比对，第一个匹配的挂载。
+    // 与 init.leave_with_log.target_partition_uuid 分开：两者可以指同一个卷，
+    // 但"日志落盘"和"panic 转储"是两条独立链路，不能因为改一条而连带改另一条。
+    BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID = 12,
 
     // ── B 段：硬性启动要求（0x0100..）──────────────────────────────
     // 本次启动的硬指标（key 名 require.*，value bool）。与 A 段（行为控制）
@@ -66,6 +72,7 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
     { "panic.mvp", BOOT_CFG_KEY_PANIC_MVP },
     { "init.leave_with_log.row_hammer_attackt_reasearch",
       BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER },
+    { "panic.dump.target_volume_uuid", BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
@@ -129,6 +136,8 @@ struct boot_cfg_t {
     bool        leave_with_log_row_hammer;    // init.leave_with_log.row_hammer_attackt_reasearch：0/1
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
+    // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
+    char        panic_dump_target_uuid[BOOT_CFG_UUID_STR_MAX + 1];
     // uint8_t fpa_strategy; // 保留（未接线）
 };
 
@@ -147,6 +156,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_row_hammer = false,
     .init_log_gop = false,
     .panic_mvp = 0,
+    .panic_dump_target_uuid = { 0 },
 };
 
 // 活体：常量初始化（无动态构造）。boot_cfg_load() 先归默认再逐键覆盖。

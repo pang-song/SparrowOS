@@ -10,6 +10,8 @@
 #include "init/pages_alloc.h"                 // basic_allocator::get_pure_memory_view
 #include "init/util/hpet_early.h"             // g_init_hpet_pa（Phase 1 已解析）
 #include "init/init_xsdt.h"                   // g_init_xsdt_pbase（Phase 1a 定格）
+#include "init/util/init_boot_cfg.h"          // g_init_boot_cfg（panic 转储目标卷）
+#include "util/uuid.h"                        // 文本 UUID → bbs 的 16 字节
 #include "unifont_embed.h"                    // UNIFONT_* 布局契约（与 panic.elf 同一份常量）
 #include "util/OS_utils.h"
 #include "init/util/printk.h"
@@ -1040,6 +1042,27 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     // XSDT：Phase 1a 定格过一次（g_init_xsdt_pbase），panic 的 NVMe 找盘
     // （MCFG/DMAR）要用同一张表根。0 = 没有 ACPI 2.0，panic 侧降级。
     bbs->xsdt_pa                    = g_init_xsdt_pbase;
+
+    // ── panic 全量转储目标卷（v9）：文本 UUID → 16 字节二进制 ──
+    // 来源是 /boot.cfg 的 `panic.dump.target_volume_uuid`（init_boot_cfg 已落进
+    // g_init_boot_cfg）。解析失败/缺键/空串 = bbs 全零 = "未配置"，panic 只降级。
+    // 解析口径与 init 自己找盘（find_ravenfs_uuid）同一份 util/uuid 实现。
+    for (uint32_t i = 0; i < sizeof(bbs->panic_dump_volume_uuid); ++i)
+        bbs->panic_dump_volume_uuid[i] = 0;
+    if (g_init_boot_cfg.panic_dump_target_uuid[0] != '\0') {
+        if (uuid::parse_text(g_init_boot_cfg.panic_dump_target_uuid,
+                             bbs->panic_dump_volume_uuid)) {
+            char text[uuid::text_bytes + 1];
+            uuid::format_text(bbs->panic_dump_volume_uuid, text);
+            init_printk("panic_prepare: dump volume uuid=%s", text);
+        } else {
+            init_printk("panic_prepare: WARN bad panic.dump.target_volume_uuid "
+                        "'%s' — panic dump target unset",
+                        g_init_boot_cfg.panic_dump_target_uuid);
+        }
+    } else {
+        init_printk("panic_prepare: panic.dump.target_volume_uuid unset");
+    }
 
     // bbs 页本身不再单独 map：它是 freeSystemRam 的一页，已在 C2 的窗里。
     // （单独 map 会与整段窗重叠，KMMU 直接拒绝。）

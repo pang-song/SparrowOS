@@ -72,6 +72,12 @@ uint32_t apply_record(uint16_t key, uint64_t value, const char* str)
         case BOOT_CFG_KEY_PANIC_MVP:
             g_boot_cfg.panic_mvp = (uint8_t)(value > 4 ? 0 : value);
             return 1;
+        case BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID:
+            // kernel 不消费这个键（panic.elf 才用），但原样保存在 g_boot_cfg 里：
+            // 与 leave_with_log_target_uuid 同一口径，保持"解析结果只有一份"。
+            if (str != nullptr)
+                copy_uuid_text(g_boot_cfg.panic_dump_target_uuid, str);
+            return 1;
         default:
             return 0;   // 未知键：忽略（前向兼容）
     }
