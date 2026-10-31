@@ -44,46 +44,7 @@ void take_u64(const char* name, uint64_t* dst)
     g_asset_table->deal(name);
 }
 
-// ── 枚举名（只为日志可读；取值见 SMBIOS 3.9 Table 77 / Table 74）──
-const char* mem_type_name(uint8_t t)
-{
-    switch (t) {
-    case 0x12: return "DDR";
-    case 0x13: return "DDR2";
-    case 0x18: return "DDR3";
-    case 0x1A: return "DDR4";
-    case 0x1E: return "LPDDR4";
-    case 0x22: return "DDR5";
-    case 0x23: return "LPDDR5";
-    case 0x25: return "MRDIMM";
-    default:   return "unknown";
-    }
-}
-
-const char* ecc_name(uint64_t v)
-{
-    switch (v) {
-    case 3: return "None";
-    case 4: return "Parity";
-    case 5: return "Single-bit-ECC";
-    case 6: return "Multi-bit-ECC";
-    case 7: return "CRC";
-    default: return "unknown";
-    }
-}
-
-const char* form_factor_name(uint8_t v)
-{
-    switch (v) {
-    case 0x09: return "DIMM";
-    case 0x0D: return "SODIMM";
-    case 0x11: return "CAMM";
-    case 0x12: return "CUDIMM";
-    case 0x13: return "CSODIMM";
-    default:   return "other";
-    }
-}
-
+// ── 枚举名解码：唯一实现在 abi/platform_facts.h（init / kernel 共用一张表）──
 void take_all()
 {
     platform_facts_t* f = &g_cache.facts;
@@ -148,7 +109,7 @@ void print_all()
                 f->board_vendor, f->board_model);
 
     init_printk("[platform] dram ecc=%s max=%luKB slots=%lu modules=%u%s",
-                ecc_name(f->dram_ecc_type),
+                platform_ecc_type_name(f->dram_ecc_type),
                 (unsigned long)f->dram_max_capacity_kb,
                 (unsigned long)f->dram_slot_count,
                 (unsigned)f->dram_module_count,
@@ -161,7 +122,7 @@ void print_all()
         init_printk("[platform] dimm%lu %s %s %luMB %lu/%luMT/s %lux%lu rank=%lu"
                     " \"%s\" sn=\"%s\" loc=\"%s\"",
                     (unsigned long)i,
-                    form_factor_name(m->form_factor), mem_type_name(m->type),
+                    platform_form_factor_name(m->form_factor), platform_mem_type_name(m->type),
                     (unsigned long)m->size_mb,
                     (unsigned long)m->speed_mts, (unsigned long)m->configured_mts,
                     (unsigned long)m->data_width, (unsigned long)m->total_width,

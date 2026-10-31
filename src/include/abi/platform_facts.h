@@ -116,6 +116,58 @@ struct platform_facts_t {
     dram_module_t dram_module[DRAM_MODULE_COUNT];
 };
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 枚举解码 —— 只为日志可读，不参与任何判据
+ *
+ * 为什么放在 ABI 头而不是各自的 .cpp：
+ *   这些名字描述的是 SMBIOS 线格式里的枚举值（DSP0134 3.9：Table 77 Memory Type、
+ *   Table 73 Error Correction Type、Table 74 Form Factor），属于数据契约的一部分。
+ *   init.elf 与 kernel.elf 都要打印同一份事实，各写一张表必然在某次规范更新后
+ *   静默分叉（对照 dram_module_count 那次两侧各算一遍的教训）。一张表，两处共用。
+ *
+ * 未知值一律给 "unknown"/"other"，**不猜**：打印出枚举原值（调用点负责带 %u）比
+ * 猜一个像样的名字更有用。
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+inline const char* platform_mem_type_name(uint8_t t)
+{
+    switch (t) {
+    case 0x12: return "DDR";
+    case 0x13: return "DDR2";
+    case 0x18: return "DDR3";
+    case 0x1A: return "DDR4";
+    case 0x1E: return "LPDDR4";
+    case 0x22: return "DDR5";
+    case 0x23: return "LPDDR5";
+    case 0x25: return "MRDIMM";
+    default:   return "unknown";
+    }
+}
+
+inline const char* platform_ecc_type_name(uint64_t v)
+{
+    switch (v) {
+    case 3: return "None";
+    case 4: return "Parity";
+    case 5: return "Single-bit-ECC";
+    case 6: return "Multi-bit-ECC";
+    case 7: return "CRC";
+    default: return "unknown";
+    }
+}
+
+inline const char* platform_form_factor_name(uint8_t v)
+{
+    switch (v) {
+    case 0x09: return "DIMM";
+    case 0x0D: return "SODIMM";
+    case 0x11: return "CAMM";
+    case 0x12: return "CUDIMM";
+    case 0x13: return "CSODIMM";
+    default:   return "other";
+    }
+}
+
 static_assert(MACHINE_FW_VENDOR_MAX  == 0x18, "核对资产名 machine_fw_vendor  的 0x18");
 static_assert(MACHINE_FW_VERSION_MAX == 0x18, "核对资产名 machine_fw_version 的 0x18");
 static_assert(MACHINE_FW_DATE_MAX    == 0x0c, "核对资产名 machine_fw_date    的 0x0c");
