@@ -32,3 +32,32 @@ void init_time_now(wall_clock_point_t* out);
  * 不碰 LAPIC MMIO——init 窗口只覆盖 DRAM，读未映射的 MMIO 会 #PF。
  */
 uint32_t init_time_x2apic_id();
+
+/* ────────────────────────────────────────────────────────────────
+ * 原始 TSC 口径（高性能测量的唯一时基）
+ *
+ * 为什么导出：行锤一类的测量要连**原始 tick**一起落盘，宿主侧拿同一常量重演
+ * 换算。只落一份"我算好的 ns"等于把换算过程藏进二进制，事后无法复核。
+ *
+ * 纪律：这三个接口不新建时基，全部复用本模块已有的那一份校准（CPUID 0x15
+ * 优先、HPET 校准兜底；TCG 下 TSC 不可用 → fs_per_tick 返回 0）。谁都不许
+ * 在别的模块里再写一次 rdtsc 校准。
+ * ──────────────────────────────────────────────────────────────── */
+
+/**
+ * 原始 TSC 读数（不锚定、不换算）。可以在任何时刻调用，纯 rdtsc。
+ */
+uint64_t init_tsc_now();
+
+/**
+ * 每 tick 多少飞秒（= 1e15 / TSC_Hz）；0 = 本环境 TSC 不可信（TCG）。
+ * 会触发首次锚定（幂等），所以**必须在 HPET 起来之后**调用：锚定只做一次，
+ * 早于 init_hpet_early 调用会把"HPET 不可用"这个结论钉死。
+ */
+uint64_t init_tsc_fs_per_tick();
+
+/**
+ * ticks → 纳秒，用的就是 init_time_now 内部那一份换算（两段式，避免
+ * __uint128_t 除法拖 __udivti3）。fs_per_tick==0 时返回 0。
+ */
+uint64_t init_tsc_to_ns(uint64_t ticks);

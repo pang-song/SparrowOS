@@ -253,3 +253,23 @@ uint32_t init_time_x2apic_id()
     cpuid_leaf(1u, 0, &a, &b, &c, &d);
     return b >> 24;
 }
+
+/* ── 原始 TSC 口径（声明与纪律见 init_time.h）── */
+
+uint64_t init_tsc_now()
+{
+    return rdtsc_now();      // 纯 rdtsc：不锚定、不换算，任何时刻都能调
+}
+
+uint64_t init_tsc_fs_per_tick()
+{
+    ensure_anchored();       // 幂等；HPET 之后调用才拿得到实测校准
+    return g_use_tsc ? g_fs_per_cycle : 0;
+}
+
+uint64_t init_tsc_to_ns(uint64_t ticks)
+{
+    ensure_anchored();
+    if (!g_use_tsc || g_fs_per_cycle == 0) return 0;
+    return tsc_to_ns(ticks);
+}
