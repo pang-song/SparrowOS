@@ -391,6 +391,7 @@ mem: probe ok pa=0x303000
 | `panic_partition_ledger_crc` | FNV-1a 64 台账指纹（两边逐字节一致才 MATCH） |
 | `panic_partition_flags` | `PANIC_PARTITION_SEALED` |
 | `mem_view_flags` 新位 `PANIC_MEM_VIEW_MMU` | 上述配方是否可用 |
+| `hpet_mmio_pa`（v7） | HPET MMIO 物理基址（init 同一次 XSDT 解析；0 = 无表） |
 
 台账放 bbs 页尾：`sizeof(panic_bbs_t)` → 纯物理视图 → interval 描述符 →
 `vm_interval[]`。放不下 = fail-closed（只读取证，不交半份台账）。
@@ -529,3 +530,28 @@ screen: gop on  1280x800 pitch=1280 fmt=1
 `used=97656` = 屏幕矩阵 8000 格 × 12B（96000）+ MMU 台账节点（约 1.6KB），
 说明两块不同量级的分配确实落在同一个堆上；`free≈16.6 MiB` 留给后续
 NVMe/转储缓冲。
+
+---
+
+## 15. panic 世界的时间源（2026-10-31 落地；见 `panic_time_base_draft.md`）
+
+基调：**只解读，不写、不改变状态**（不写 HPET GEN_CONFIG、不写 RTC 数据端口、
+不写任何 MSR——包括 KVM pvclock 的注册）。
+
+三层分工：RTC 只做墙钟锚点（秒），TSC 是 KVM/实体机的微秒主力，
+HPET 是 TCG 的微秒源 + TSC 频率的实测校准源。
+
+TSC 频率走「三端解析」+ 环境三分派：
+
+```
+端1 CPUID.15H（晶体 × 倍率）   端2 CPUID.16H（标称基频）
+端3 HPET 20ms 窗口实测（自证）   → 15H/实测互证（≤1%），不一致以实测为准
+TCG → HPET 当微秒源；KVM/BARE → TSC；非 invariant TSC 且 HPET 可用 → 退回 HPET
+```
+
+bbs v7 只加一个字段 `hpet_mmio_pa`（init Phase 1 的 XSDT 解析结果，
+Phase 4 原样交接；panic 不猜 0xFED00000）。HPET 的 UC 映射走 13.4 的
+运行期分区（`panic_mmu_map_mmio`）——同一条路后面给 NVMe BAR 用。
+
+TCG 验收：`panic_time: clock=hpet`、`tsc/measured -> 2960884691Hz`、
+`rtc 2026-10-31 ...`、`now` 与 `anchor` 同步前进。

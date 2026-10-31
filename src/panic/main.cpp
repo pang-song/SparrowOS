@@ -3,6 +3,7 @@
 #include "panic/panic_heap.h"                          // 16MiB 堆（复用 init_heap 算法）
 #include "panic/panic_pmem.h"                          // 页框级 MM（账本 + 分配）
 #include "panic/panic_mmu.h"                           // 重建 init 的 P4（复用 kernel_mmu）
+#include "panic/panic_time.h"                          // 只读时间源（RTC / TSC / HPET）
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
@@ -219,6 +220,20 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
         panic_log::printk("panic_mmu: skipped (panic heap unavailable)\n");
     } else {
         panic_log::printk("panic_mmu: skipped (page-frame ledger unavailable)\n");
+    }
+
+    // ── 时间源（只读）：RTC 锚点 + TSC 三端解析 + HPET 只读 ──
+    //   必须排在 MMU 重建之后：HPET 的 UC 映射走运行期分区；TSC/RTC 不依赖
+    //   任何映射，所以 MMU 失败时这里只掉 HPET 一层，仍然拿得到微秒/墙钟。
+    //   任何一层失败都不会 halt —— 时间只影响"记录得准不准"，不影响出口。
+    const bool time_ok = panic_time_init(bbs);
+    {
+        panic_wall_clock wc{};
+        panic_time_now(&wc);
+        panic_log::printk("panic_time: now epoch=%lu ns=%09lu src=%u us_ok=%u\n",
+                          (unsigned long)wc.posix_s,
+                          (unsigned long)wc.nanoseconds,
+                          (unsigned)wc.src, (unsigned)time_ok);
     }
 
     const bool screen_ok = panic_screen_backend_attach(bbs, g_pa_window_vbase);
