@@ -19,9 +19,14 @@
  *
  * 生命周期：init_env 必须在 init_main 的 P1 存活期内构造/析构；
  *          析构 = 关闭全部 NVMe + 解除 ECAM 映射。
+ *
+ * 2026-11-01：ACPI/PCIe 探查（DMAR 关闭 + MCFG→ECAM→BAR0）抽成平台中立 TU
+ * `nvme_pci_scan.cpp`，init 与 panic.elf 共用同一份实现；本文件只剩
+ * "init 侧平台绑定 + 控制器生命周期 + 找 RavenFS"。
  */
 #include <stdint.h>
 #include "init/core_hardwares/nvme/nvme_controller.h"
+#include "init/core_hardwares/nvme/nvme_pci_scan.h"
 #include "init/core_hardwares/block_device.h"
 
 class mmu_partition;
@@ -34,8 +39,12 @@ namespace nvme {
  *   · dma_alloc  → page_allocator_v2::free_ram_explore + PHYACC_VA，清零，state=dma；
  *   · now_us     → HPET now_ts_us；HPET 不可用时退回单调假时钟（只保超时能触发）；
  *   · log        → init_printk（统一 [INIT] 前缀/落环）。
+ *
+ * 同时实现 scan_platform（ACPI/PCIe 探查面）：
+ *   · map_region/unmap_region → 与 map_mmio 同一套（P1 分区 UC）；
+ *   · ram_va                  → PHYACC_VA（ACPI 表是 RAM，走 init 物理窗）。
  */
-class init_platform final : public platform {
+class init_platform final : public platform, public scan_platform {
 public:
     explicit init_platform(mmu_partition& mmio_partition);
 
@@ -51,8 +60,11 @@ public:
     void log(log_level level, const char* fmt, ...) override;
 
     // ECAM / DMAR 等“平台自己用”的区间：返回映射基址（用于 unmap_region）。
-    uint64_t map_region(uint64_t pa, uint64_t bytes, uint64_t* base_out);
-    void unmap_region(uint64_t base);
+    uint64_t map_region(uint64_t pa, uint64_t bytes, uint64_t* base_out) override;
+    void unmap_region(uint64_t base) override;
+
+    // ACPI 表所在的 RAM：init 世界走 PHYACC_VA 窗口。
+    void* ram_va(uint64_t pa) override;
 
 private:
     mmu_partition& mmio_;
@@ -93,23 +105,18 @@ public:
     blk::device* find_ravenfs_uuid(const char* uuid_text);
 
 private:
-    bool disable_dmar();
-    bool scan_pcie();
     bool init_controllers();
     void release_ecam();
 
-    static constexpr uint32_t MAX_CONTROLLERS = 8;
-    static constexpr uint32_t MAX_ECAM        = 4;
+    static constexpr uint32_t MAX_CONTROLLERS = scan_result::MAX_DEVICES;
 
     init_platform      platform_;
     controller*        ctrls_[MAX_CONTROLLERS] = {};
     uint32_t           ctrl_count_ = 0;
 
-    pci_device_info    devices_[MAX_CONTROLLERS] = {};
-    uint32_t           device_count_ = 0;
-
-    uint64_t           ecam_bases_[MAX_ECAM] = {};
-    uint32_t           ecam_count_ = 0;
+    // ACPI/PCIe 探查结果（设备表 + 保留的 ECAM 映射）由共用 TU 填写。
+    // config 指针指向 ECAM 映射，必须活到 controller shutdown 之后。
+    scan_result        scan_ = {};
 
     bool               started_ = false;
 };

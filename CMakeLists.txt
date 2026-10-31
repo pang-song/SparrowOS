@@ -232,6 +232,7 @@ add_executable(init.elf
     src/init/core_hardwares/nvme_controller.cpp
     src/init/core_hardwares/nvme_io.cpp
     src/init/core_hardwares/nvme_init_env.cpp
+    src/init/core_hardwares/nvme_pci_scan.cpp   # ACPI/PCIe 探查（init/panic 共用）
     src/init/util/textConsole.cpp
     src/init/pages_alloc.cpp
     src/init/initramfs_lookup.cpp
