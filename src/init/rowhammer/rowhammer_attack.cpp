@@ -2407,7 +2407,11 @@ bool r1_rate_probe(mmu_partition& mmio)
         // 覆盖率自证：网相对**全部可管理内存**占多少。没有这个数，
         // "打不动"的结论就只能算"我们没看住那一块"。
         const uint64_t total_mb = page_allocator_v2::total_page_count() * 4ull / 1024ull;
-        const uint64_t pct100   = (total_mb != 0) ? (w.bytes / MB) * 100ull / total_mb : 0;
+        // ⚠ 这里是"百分比 ×100"，打印时才拆成 %lu.%02lu。
+        //   第十六跑印成 0.88% 的旧版写的是 pct = net*100/total（已经是百分数）
+        //   却按 .02 拆位打印 —— 于是 88.57% 变成 0.88%，**差 100 倍**。
+        //   这类错误在日志里看着"很像一个合理的数"，比 nullptr 难抓得多。
+        const uint64_t pct100   = (total_mb != 0) ? (w.bytes / MB) * 10000ull / total_mb : 0;
         init_printk("rowhammer: r1: ws pa=0x%lx 网=%luMB/%luMB（%lu.%02lu%%）测量=%luMB "
                     "pages=%lu align=2MB mark_rc=%d",
                     (unsigned long)w.pa, (unsigned long)(w.bytes / MB),
