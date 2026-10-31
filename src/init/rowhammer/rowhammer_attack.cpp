@@ -1445,6 +1445,112 @@ void r2_stride_sweep(phyaddr_t pa, uint64_t span, uint64_t l3, uint64_t fs)
 }
 
 // ════════════════════════════════════════════════════════════════
+// R3 开门第一刀 —— A→B→A 冲突探测（bank 指纹）
+//
+// 为什么不铺"256 B 网格扫描"（原计划）：第五跑把背景量出来之后，网格扫描
+// 的判据本来就站不住 —— 顺序扫的 ACT/访问 只反映"一次 ACT 覆盖 2 KB"，
+// 完全看不出 bank。**顺序扫永远打不出冲突**，这是第四跑已经证明的事。
+//
+// 真正能分出 bank 的是**强制冲突**：
+//   · A、B 同 bank 不同 row  → 每次换地址都得 precharge + ACT，act/访问 ≈ 1.0；
+//   · A、B 不同 bank         → 两条 row 各开各的，之后全命中，act/访问 ≈ 0；
+//   · A、B 同一条 row        → 同上 ≈ 0（只是 row hit）。
+// 于是"act/访问 随地址间距的尖峰"就是 bank 交织周期的直接画像，
+// 不需要任何模型假设，也不需要知道 MAD_* 的哈希规则。
+//
+// 布点：间距 = k × 2048 B（2048 = 第四/五跑实测的"一次 ACT 跨度"）。
+// k = 0 是**背景控制**（同一地址 ping-pong，全在 L1，ACT 只可能是背景）；
+// k = 1..64 覆盖 2 KB ~ 128 KB。若全都不冲突，说明 bank 周期 > 128 KB，
+// 下次把 k 拉到更大再扫，**不猜**。
+//
+// 每点 1 万对（2 万次访问）：冲突时约 1 ms（被 tRC 拖住），不冲突时约 0.2 ms。
+// 整段 65 点最坏 ~80 ms。
+// ════════════════════════════════════════════════════════════════
+constexpr uint64_t kActUnitBytes = 2048;    // 一次 ACT 的地址跨度（实测）
+constexpr uint64_t kPairCount    = 10000;   // 每个间距点 1 万对
+constexpr uint64_t kPairKMax     = 64;      // 2 KB × 64 = 128 KB
+
+// 两个地址交替读 pairs 次。volatile 保证不会被合并成一次 load ——
+// 一旦被优化掉，整个探测就变成"读两次同一个值"，什么也测不出来。
+uint64_t ping_pong(phyaddr_t a, phyaddr_t b, uint64_t pairs)
+{
+    volatile uint64_t* pa = reinterpret_cast<volatile uint64_t*>(PHYACC_VA(a));
+    volatile uint64_t* pb = reinterpret_cast<volatile uint64_t*>(PHYACC_VA(b));
+    uint64_t s = 0;
+    for (uint64_t i = 0; i < pairs; ++i) { s += *pa; s += *pb; }
+    return s;
+}
+
+void r3_conflict_probe(phyaddr_t base, uint64_t span)
+{
+    if (!s_telemetry_ok) {
+        init_printk("rowhammer: r3: conflict skipped（telemetry 未打开，ACT 无从计量）");
+        return;
+    }
+    if (span < (kPairKMax + 1) * kActUnitBytes) {
+        init_printk("rowhammer: r3: conflict skipped（工作集 %luMB 不够铺到 %luKB 间距）",
+                    (unsigned long)(span / MB),
+                    (unsigned long)(kPairKMax * kActUnitBytes / 1024ull));
+        return;
+    }
+
+    init_printk("rowhammer: r3: conflict 开始 k=0..%lu 间距=%luB×k 每点 %lu 对",
+                (unsigned long)kPairKMax, (unsigned long)kActUnitBytes,
+                (unsigned long)kPairCount);
+
+    uint64_t hit_k[16] = { 0 };
+    uint32_t hit_n     = 0;
+
+    for (uint64_t k = 0; k <= kPairKMax; ++k) {
+        const phyaddr_t a = base;
+        const phyaddr_t b = base + k * kActUnitBytes;
+        if (b + 64 > base + span) break;
+
+        (void)ping_pong(a, b, 64);            // 预热：走页表 / TLB，别把页表遍历算成冲突
+
+        const uint64_t a0 = act_total();
+        const uint64_t t0 = init_tsc_now();
+        (void)ping_pong(a, b, kPairCount);
+        const uint64_t t1 = init_tsc_now();
+        const uint64_t a1 = act_total();
+
+        const uint64_t acc = kPairCount * 2ull;
+        const uint64_t d   = (a1 >= a0) ? (a1 - a0) : 0;
+        const uint64_t ns  = init_tsc_to_ns(t1 - t0);
+        const uint64_t per_x100 = d * 100ull / acc;
+
+        init_printk("rowhammer: r3: pair k=%lu(+%luB) act=%lu act/acc=%lu.%02lu "
+                    "ns/acc=%lu.%02lu%s",
+                    (unsigned long)k,
+                    (unsigned long)(k * kActUnitBytes),
+                    (unsigned long)d,
+                    (unsigned long)(per_x100 / 100), (unsigned long)(per_x100 % 100),
+                    (unsigned long)(ns / acc), (unsigned long)((ns * 100ull / acc) % 100ull),
+                    (per_x100 >= 50ull) ? "  ← 冲突（同 bank 不同 row）" : "");
+
+        if (per_x100 >= 50ull && hit_n < 16) hit_k[hit_n++] = k;
+    }
+
+    // 汇总：把"冲突的间距"列出来。它是 R5 布点的直接依据 ——
+    // 想锤同一 bank 的两个 row，间距就该落在这些 k 上。
+    if (hit_n == 0) {
+        init_printk("rowhammer: r3: conflict 汇总：k=1..%lu 全不冲突（act/acc<0.5）"
+                    " → bank 周期 > %luKB，下次把 kMax 拉大再扫；**不要**用"
+                    "「没有冲突」去反推 bank 数",
+                    (unsigned long)kPairKMax,
+                    (unsigned long)(kPairKMax * kActUnitBytes / 1024ull));
+    } else {
+        init_printk("rowhammer: r3: conflict 汇总：命中 %u 个间距，前几个 k = "
+                    "%lu %lu %lu %lu %lu %lu %lu %lu",
+                    (unsigned)hit_n,
+                    (unsigned long)hit_k[0], (unsigned long)hit_k[1],
+                    (unsigned long)hit_k[2], (unsigned long)hit_k[3],
+                    (unsigned long)hit_k[4], (unsigned long)hit_k[5],
+                    (unsigned long)hit_k[6], (unsigned long)hit_k[7]);
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
 // 背景 ACT —— 单条 cache line 上自旋
 //
 // 上一版用「16 MB span 的扫描反正会进 L3」来当背景对照，**被第四跑证伪**：
@@ -1673,6 +1779,10 @@ bool r1_rate_probe()
         //   放在最后是因为它要重扫同一段内存；放前面会让后面的 d64/d256
         //   起步时 L3 里已经躺着一部分 touched 集，污染"冷启动"口径。
         r2_stride_sweep(w.pa, w.bytes, l3, fs);
+
+        // ── R3 开门：A→B→A 冲突探测（bank 指纹）──
+        //   必须在 sweep 之后：它依赖"一次 ACT ≈ 2 KB"这个刚被量出来的常数。
+        r3_conflict_probe(w.pa, w.bytes);
     }
 
     // 内存纪律：init 拿的必须还。翻回 free 之后 kernel 侧的 free_segs 才拿得回
