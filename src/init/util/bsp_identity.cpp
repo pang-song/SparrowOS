@@ -151,6 +151,31 @@ const char* core_type_name(uint32_t t)
     }
 }
 
+// 有界拷贝（含 NUL）：拼接标识文本走它，坏数据不能借 %s 越界。
+uint32_t copy_z(char* dst, uint32_t cap, const char* s)
+{
+    uint32_t n = 0;
+    if (cap == 0) return 0;
+    while (n + 1 < cap && s[n] != '\0') { dst[n] = s[n]; ++n; }
+    dst[n] = '\0';
+    return n;
+}
+
+// TSC 名义频率（CPUID.15H：freq = ECX * EBX / EAX）。
+// 只报**名义值**，不做校准：校准是 init_time 的活（它会退回 HPET 实测），
+// 这里要的是"日志第一屏就能看到换算常量"，而不是第二套时基。
+// 拿不到（15H 全 0 / 比值超出合理区间）返回 0，打 `tsc=?`，不猜。
+uint64_t tsc_hz_nominal()
+{
+    if (max_basic_leaf() < 0x15u) return 0;
+    uint32_t a, b, c, d;
+    cpuid_leaf(0x15u, 0, &a, &b, &c, &d);
+    if (a == 0 || b == 0 || c == 0) return 0;
+    const uint64_t hz = (uint64_t)c * (uint64_t)b / (uint64_t)a;
+    if (hz < 100000000ull || hz > 100000000000ull) return 0;
+    return hz;
+}
+
 }  // namespace
 
 uint64_t bsp_l3_bytes()
@@ -192,19 +217,48 @@ void bsp_identity_report(uint32_t logical_processor_count)
     const signature_t sig = decode_signature(a);
 
     const uint64_t l3 = bsp_l3_bytes();
-    if (l3 != 0)
-        init_printk("bsp: family=%lu model=0x%lx(%lu) stepping=%lu "
-                    "max_leaf=0x%lx max_ext=0x%lx l3=%luKB",
-                    (unsigned long)sig.family, (unsigned long)sig.model,
-                    (unsigned long)sig.model, (unsigned long)sig.stepping,
-                    (unsigned long)max_leaf, (unsigned long)max_ext,
-                    (unsigned long)(l3 / 1024));
-    else
-        init_printk("bsp: family=%lu model=0x%lx(%lu) stepping=%lu "
-                    "max_leaf=0x%lx max_ext=0x%lx l3=?",
-                    (unsigned long)sig.family, (unsigned long)sig.model,
-                    (unsigned long)sig.model, (unsigned long)sig.stepping,
-                    (unsigned long)max_leaf, (unsigned long)max_ext);
+    // TSC 名义频率：日志里所有测量都同时留原始 tick，宿主侧用它做换算重演。
+    const uint64_t tsc_hz = tsc_hz_nominal();
+    // 两个数都按「未知打 ?，绝不猜」的口径拼成文本，避免 4 种组合四条格式串。
+    char l3_text[24];
+    char tsc_text[24];
+    {
+        // 小工具：u64 → 十进制（带可选小数位），无浮点。
+        auto put_u64 = [](char* out, uint32_t cap, uint64_t v) {
+            char t[24];
+            int k = 0;
+            if (v == 0) t[k++] = '0';
+            while (v != 0) { t[k++] = (char)('0' + (int)(v % 10ull)); v /= 10ull; }
+            uint32_t n = 0;
+            while (k > 0 && n + 1 < cap) out[n++] = t[--k];
+            out[n] = '\0';
+            return n;
+        };
+
+        if (l3 == 0) {
+            copy_z(l3_text, sizeof(l3_text), "?");
+        } else {
+            const uint32_t n = put_u64(l3_text, sizeof(l3_text), l3 / 1024);
+            copy_z(l3_text + n, (uint32_t)sizeof(l3_text) - n, "KB");
+        }
+
+        if (tsc_hz == 0) {
+            copy_z(tsc_text, sizeof(tsc_text), "?");
+        } else {
+            // MHz 保留一位小数：2995.2MHz（比整数 MHz 多一位，够回算用）
+            uint32_t n = put_u64(tsc_text, sizeof(tsc_text), tsc_hz / 1000000ull);
+            tsc_text[n++] = '.';
+            tsc_text[n++] = (char)('0' + (int)((tsc_hz / 100000ull) % 10ull));
+            copy_z(tsc_text + n, (uint32_t)sizeof(tsc_text) - n, "MHz");
+        }
+    }
+
+    init_printk("bsp: family=%lu model=0x%lx(%lu) stepping=%lu "
+                "max_leaf=0x%lx max_ext=0x%lx l3=%s tsc=%s",
+                (unsigned long)sig.family, (unsigned long)sig.model,
+                (unsigned long)sig.model, (unsigned long)sig.stepping,
+                (unsigned long)max_leaf, (unsigned long)max_ext,
+                l3_text, tsc_text);
 
     bool x2apic = false;
     const uint32_t apic = read_apic_id(&x2apic);
