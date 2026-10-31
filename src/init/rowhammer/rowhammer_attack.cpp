@@ -1076,7 +1076,12 @@ constexpr uint64_t GB = 1024ull * MB;
 //   4 GB 不是拍的：三份 full-mem dump（`/mnt/huge_data/*.vmcore`）解出的 mem_map
 //   显示 **4 GB 以上 29.90 GB 连续全 free、占用率 0.000%**，且三份（冷启动 /
 //   前世 Windows / 前世 Linux）**完全一致** —— 前世只改 RAM 残留内容，不改账本。
-constexpr uint64_t kNetWantBytes  = 4ull * GB;
+// 网取多少：第十五跑实测 fill 13.2 GB/s、流式比对 11.4 GB/s，所以"更大"的
+// 代价已经很低（4 GB 只花 0.66 s）。高区 free 29.90 GB，就按 28 GB 铺
+// —— 覆盖率从 12%（4/34）提到 ~82%，剩下的 6 GB 留给分配器自身与后手。
+// 代价实测：每 +4 GB ≈ fill 0.3 s + 比对 0.35 s。
+// 拿不到就自动减半（28→14→7……→32 MB），日志如实报实际拿到多少。
+constexpr uint64_t kNetWantBytes  = 28ull * GB;
 constexpr uint64_t kMeasureSpan   = 128ull * MB;
 constexpr uint8_t  kRateAlignLog2 = 21;      // 2 MB 对齐：与窗口的大页尽量同余
 constexpr uint32_t kRateRounds     = 3;
@@ -2398,9 +2403,18 @@ bool r1_rate_probe(mmu_partition& mmio)
 
     const int mark = page_allocator_v2::pages_set({w.pa, w.bytes},
                                                   page_state_t::init_tmp_property);
-    init_printk("rowhammer: r1: ws pa=0x%lx 网=%luMB 测量=%luMB pages=%lu align=2MB mark_rc=%d",
-                (unsigned long)w.pa, (unsigned long)(w.bytes / MB),
-                (unsigned long)(span / MB), (unsigned long)(w.bytes >> 12), mark);
+    {
+        // 覆盖率自证：网相对**全部可管理内存**占多少。没有这个数，
+        // "打不动"的结论就只能算"我们没看住那一块"。
+        const uint64_t total_mb = page_allocator_v2::total_page_count() * 4ull / 1024ull;
+        const uint64_t pct100   = (total_mb != 0) ? (w.bytes / MB) * 100ull / total_mb : 0;
+        init_printk("rowhammer: r1: ws pa=0x%lx 网=%luMB/%luMB（%lu.%02lu%%）测量=%luMB "
+                    "pages=%lu align=2MB mark_rc=%d",
+                    (unsigned long)w.pa, (unsigned long)(w.bytes / MB),
+                    (unsigned long)total_mb,
+                    (unsigned long)(pct100 / 100), (unsigned long)(pct100 % 100),
+                    (unsigned long)(span / MB), (unsigned long)(w.bytes >> 12), mark);
+    }
 
     bool ok = true;
     if (!ws_verify(w.pa, w.bytes)) ok = false;
