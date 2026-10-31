@@ -129,6 +129,14 @@
 
 ### R1 — init 侧实验骨架
 
+> **已定（2026-10-31）**：代码落 **`src/init/rowhammer/`**（独立业务目录，与
+> `src/init/ravenfs/` 同级惯例，不散进 `util/` 与 `phase_*`）。
+> 第一回合只做**验明正身**：把 Phase 1a 打捞的 24 条身份资产原样打印，不做判定、
+> 不设期望指纹。调用点在 `init_leave_with_log()` 内、`init_leave_with_log_sink()`
+> 之前 —— 输出随 sink 落进 RavenFS 的 `init_log_<salt>.txt`。
+> 实测（TCG）：`assets ok=24/24`，sink 写入 2097240 B，宿主回读 xxh64 一致，
+> 文件内可直接 grep 到全部 11 行 `rowhammer:` 记录。
+
 - 内容：
   - MCHBAR 映射（P1 临时映射或 `mmu_map_foreign_identity_4k`）
   - 读 `MAD_*` / `PM_OPP_SREF_IDLE_TIMER` / `PWM_ACT_COUNT`，与 Linux 侧 dump 对照
@@ -172,10 +180,11 @@
 
 ## 六、需要设计方拍板的开放问题
 
-1. **代码放哪**：新增 `src/init/experiments/`，还是挂在现有 phase 里？
-   （CONSTITUTION §2.1：新目录先问设计方）
-2. **插在哪个 Phase**：推荐 Phase 3c 之后、Phase 4 之前
-   （kernel 映像已占位、`P1` 仍可用、`leave_with_log` 紧跟其后）
+1. **代码放哪**：~~新增 `src/init/experiments/`，还是挂在现有 phase 里？~~
+   → **已定（2026-10-31）**：`src/init/rowhammer/`，独立业务目录。
+2. **插在哪个 Phase**：~~推荐 Phase 3c 之后、Phase 4 之前~~
+   → **已定（2026-10-31）**：`init_leave_with_log()` 内、sink 调用之前
+   （输出必须与实验记录同在一份落盘文件里）。
 3. **结果格式**：人类可读文本 vs 紧凑 CSV-in-log（受 2 MiB 限制）
 4. **是否允许改 `INIT_RING_SIZE`**（若要存原始采样而非汇总）
 5. **是否允许在 init 写 MCHBAR**（telemetry 位）；写失败/写坏的兜底口径

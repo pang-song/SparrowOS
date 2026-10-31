@@ -237,6 +237,7 @@ add_executable(init.elf
     src/init/util/leave_with_log.cpp
     src/init/util/leave_with_log_sink.cpp
     src/init/util/smbios_scan.cpp
+    src/init/rowhammer/rowhammer_identity.cpp
     src/init/util/init_time.cpp
     src/init/ravenfs/rfs_platform_init.cpp
     src/init/ravenfs/rfs_io.cpp
