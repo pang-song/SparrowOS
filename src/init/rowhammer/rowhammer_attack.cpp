@@ -42,10 +42,19 @@
 #include "arch/x86_64/core_hardwares/Meteor_Lake_MC.h"
 #include "init/init_asset_registry.h"
 #include "init/kernel_mmu.h"            /* mmu_partition / vm_interval（UC 映射） */
+#include "init/page_allocator_v2.h"     /* free_ram_explore / pages_set（工作集） */
+#include "init/util/bsp_identity.h"     /* bsp_l3_bytes：工作集是否突破 L3 */
+#include "init/util/init_time.h"        /* init_tsc_now / fs_per_tick / to_ns */
 #include "init/util/printk.h"
 #include "memory/memory_base.h"         /* KSPACE_RW_UC_ACCESS */
 
 #include <sys/io.h>                     /* inl/outl：D0:F0 配置空间（与 init_time 同源） */
+
+/* 单调微秒时基（HPET）。契约写在 init/util/hpet_early.h：没有 HPET 时恒 0。
+ * 只取声明、不引整套 printk 基础设施 —— init_time.cpp 就是同一写法。
+ * 为什么不引 rdtsc：日志里的 ts 列本来就是 now_ts_us，测量与日志同一时基，
+ * 跨启动比对时不需要再换算一次；TSC 换算留一份在 init_time 里就够了。 */
+extern "C" uint64_t now_ts_us();
 
 namespace {
 
@@ -858,6 +867,206 @@ bool r1_mc_probe(mmu_partition& mmio)
     return ok;
 }
 
+// ════════════════════════════════════════════════════════════════
+// R1 —— 可达访问速率上限（工作集 128 MB，用完归还）
+//
+// 这一跳要回答的问题是：**单核 init 能往 DRAM 上打多快？**
+// 它是 R5「无害 hammer」的可行性判据 —— 打不到足够的 ACT/s，L4（翻转）
+// 现在就该判死，而不是等 R3/R4 绕一大圈再发现。
+//
+// 为什么工作集要 128 MB（而不是 draft 里原订的 32 MB）
+// --------------------------------------------------
+//   256 B 步长的游标每 4 步才落到一条新的 64 B 行，所以**被触碰的行**只有
+//   span/4。32 MB 的 span 只触碰 8 MB 行 —— 本机 L3 = 24 MB，全部驻留，
+//   测出来的是 L3 速率，不是 DRAM 速率（ACT 也不会发生）。
+//   要让这类游标真的在 DRAM 上跑，需要 span > 4 × L3 = 96 MB。
+//   设计方已确认 init 阶段可用空间充裕（整机 32 GB），所以取 128 MB。
+//
+// 为什么连"三轮分别计时"都打出来
+// ----------------------------
+//   第 2、3 轮明显快于第 1 轮 ⇒ 工作集已被缓存吃掉，这组数字不是 DRAM 速率。
+//   这是本测量唯一能自证清白的字段：不靠我算的 L3 常量，靠数据自己说话。
+//
+// 计时口径：只用 TSC（设计方定），每轮都落**原始 tick 增量**，宿主侧拿同一份
+// fs/tick 重演换算。日志里不出现无法复核的 ns。
+// ════════════════════════════════════════════════════════════════
+
+constexpr uint64_t MB = 1024ull * 1024ull;
+constexpr uint64_t kRateWantBytes = 128ull * MB;
+constexpr uint8_t  kRateAlignLog2 = 21;      // 2 MB 对齐：与窗口的大页尽量同余
+constexpr uint32_t kRateRounds     = 3;
+
+struct ws_t {
+    phyaddr_t pa;
+    uint64_t  bytes;
+};
+
+// 从大到小试：128 MB 拿不到就 64 / 32，拿到多少测多少（span 如实落盘）。
+ws_t ws_take(uint64_t want)
+{
+    for (uint64_t b = want; b >= 32ull * MB; b /= 2) {
+        const phyaddr_t pa = page_allocator_v2::free_ram_explore(b >> 12, kRateAlignLog2);
+        if (pa != 0) return {pa, b};
+    }
+    return {0, 0};
+}
+
+// 逐页写-读回：证明这段物理内存真的可读写。映射有洞时这里能指出**哪一页**，
+// 而速率测量只会给出一个偏小的数、不会告诉你在哪坏。
+bool ws_verify(phyaddr_t pa, uint64_t bytes)
+{
+    const uint64_t pages = bytes >> 12;
+    for (uint64_t i = 0; i < pages; ++i) {
+        volatile uint64_t* p =
+            reinterpret_cast<volatile uint64_t*>(PHYACC_VA(pa + (i << 12)));
+        const uint64_t pat = 0xA5A5A5A500000000ull | (i & 0xFFFFFFFFull);
+        p[0]   = pat;
+        p[511] = ~pat;                       // 页内最后一字节所在的双字
+        if (p[0] != pat || p[511] != ~pat) {
+            init_printk("rowhammer: r1: ws verify FAIL page=%lu pa=0x%lx "
+                        "read=0x%lx/0x%lx want=0x%lx/0x%lx",
+                        (unsigned long)i, (unsigned long)(pa + (i << 12)),
+                        (unsigned long)p[0], (unsigned long)p[511],
+                        (unsigned long)pat, (unsigned long)~pat);
+            return false;
+        }
+    }
+    return true;
+}
+
+struct rate_t {
+    uint64_t acc_per_round;
+    uint64_t ticks[kRateRounds];   // 原始 TSC 增量：全量落盘，供外部重演
+    uint64_t checksum;
+};
+
+// 固定步长扫一遍 span：独立 load（不是依赖链）——测"能发多快"，不是"来回多慢"。
+// 累加和随结果返回并打印，编译器因此不能把这段消掉（不需要 volatile 或屏障）。
+//
+// 唯一一处刻意脱离构建配置的代码：默认构建是 Debug/-O0，而 -O0 会把循环变量
+// 与基址反复落栈、把 ROB 塞满，MLP 起不来 —— 那样测出来的是**编译器的上限**，
+// 不是硬件的上限。微基准的数不该随构建配置变，所以这一个函数固定在 -O2。
+// （公共 flags 里的 -mgeneral-regs-only 让 O2 也无法把 4 条 64B 间隔的标量
+//    load 向量化成更少的请求，请求计数不会被优化掉。）
+__attribute__((optimize("O2")))
+rate_t run_stride(phyaddr_t pa, uint64_t span, uint64_t stride)
+{
+    const uint64_t base = PHYACC_VA(pa);
+    const uint64_t n    = span / stride;     // 每轮访问数
+
+    rate_t r{};
+    r.acc_per_round = n;
+
+    uint64_t sum = 0;
+    for (uint32_t round = 0; round < kRateRounds; ++round) {
+        const uint64_t t0 = init_tsc_now();
+        uint64_t i = 0;
+        for (; i + 4 <= n; i += 4) {         // 展开 4：让 MLP 起得来
+            sum += *reinterpret_cast<const uint64_t*>(base + (i + 0) * stride);
+            sum += *reinterpret_cast<const uint64_t*>(base + (i + 1) * stride);
+            sum += *reinterpret_cast<const uint64_t*>(base + (i + 2) * stride);
+            sum += *reinterpret_cast<const uint64_t*>(base + (i + 3) * stride);
+        }
+        for (; i < n; ++i)
+            sum += *reinterpret_cast<const uint64_t*>(base + i * stride);
+        r.ticks[round] = init_tsc_now() - t0;
+    }
+    r.checksum = sum;
+    return r;
+}
+
+// 一行汇总：raw ticks 在前（证据），换算是给读的人看的（可能与你的常量不同）。
+void report_rate(const char* tag, uint64_t span, uint64_t stride,
+                 const rate_t& r, uint64_t fs_per_tick, uint64_t l3)
+{
+    const uint64_t touched_kb = ((span / stride) * 64ull) >> 10;
+    const uint64_t l3_kb      = l3 >> 10;
+
+    init_printk("rowhammer: r1: rate %s stride=%luB span=%luMB acc/rd=%lu "
+                "ticks=%lu,%lu,%lu checksum=0x%lx",
+                tag, (unsigned long)stride, (unsigned long)(span / MB),
+                (unsigned long)r.acc_per_round,
+                (unsigned long)r.ticks[0], (unsigned long)r.ticks[1],
+                (unsigned long)r.ticks[2], (unsigned long)r.checksum);
+
+    // 稳态取最后一轮（前两轮可能被缓存预热/污染）。
+    const uint64_t ns = init_tsc_to_ns(r.ticks[kRateRounds - 1]);
+    if (fs_per_tick != 0 && ns != 0) {
+        const uint64_t ns_x100 = (ns * 100ull) / r.acc_per_round;
+        const uint64_t macc    = (r.acc_per_round * 1000ull) / ns;   // acc/us
+        init_printk("rowhammer: r1: rate %s ns/acc=%lu.%02lu Macc/s=%lu "
+                    "touched=%luKB l3=%luKB touched/l3=%lu.%02lux",
+                    tag, (unsigned long)(ns_x100 / 100), (unsigned long)(ns_x100 % 100),
+                    (unsigned long)macc, (unsigned long)touched_kb,
+                    (unsigned long)l3_kb,
+                    (unsigned long)(l3_kb ? (touched_kb * 100ull) / l3_kb : 0),
+                    (unsigned long)(l3_kb ? (touched_kb * 10000ull / l3_kb) % 100ull : 0));
+    } else {
+        init_printk("rowhammer: r1: rate %s ns/acc=?（TSC 不可信）touched=%luKB "
+                    "l3=%luKB", tag, (unsigned long)touched_kb,
+                    (unsigned long)l3_kb);
+    }
+}
+
+bool r1_rate_probe()
+{
+    const uint64_t fs = init_tsc_fs_per_tick();     // 首次锚定在此完成（HPET 已起）
+    if (fs != 0) {
+        // 换算常量与 tick 同屏：宿主侧要重演就得知道 1 tick 是多少。
+        // 全整数运算：-mgeneral-regs-only 下没有 XMM，不碰浮点。
+        const uint64_t hz = 1000000000000000ull / fs;
+        init_printk("rowhammer: r1: tsc fs/tick=%lu hz=%lu.%luMHz (换算常量，供宿主重演)",
+                    (unsigned long)fs, (unsigned long)(hz / 1000000ull),
+                    (unsigned long)((hz / 100000ull) % 10ull));
+    } else {
+        init_printk("rowhammer: r1: tsc fs/tick=0 —— 本环境 TSC 不可信，"
+                    "只落原始 tick，不由本程序换算 ns");
+    }
+
+    const uint64_t l3 = bsp_l3_bytes();
+
+    const ws_t w = ws_take(kRateWantBytes);
+    if (w.pa == 0) {
+        init_printk("rowhammer: r1: 工作集分配失败（128/64/32MB 全拿不到连续段）——"
+                    " 速率测量无法进行");
+        return false;
+    }
+
+    const int mark = page_allocator_v2::pages_set({w.pa, w.bytes},
+                                                  page_state_t::init_tmp_property);
+    init_printk("rowhammer: r1: ws pa=0x%lx bytes=%luMB pages=%lu align=2MB mark_rc=%d",
+                (unsigned long)w.pa, (unsigned long)(w.bytes / MB),
+                (unsigned long)(w.bytes >> 12), mark);
+
+    bool ok = true;
+    if (!ws_verify(w.pa, w.bytes)) ok = false;
+
+    if (ok) {
+        // 64B 步长：触碰 span 的全部行，必然突破 L3 —— 这是"DRAM 真实速率"那一栏。
+        const rate_t r64 = run_stride(w.pa, w.bytes, 64);
+        report_rate("d64", w.bytes, 64, r64, fs, l3);
+
+        // 256B 步长（行锤要用的步长）在 32MB span 上：只触碰 8MB 行，很可能
+        // 全在 L3 里。这一栏存在的意义就是把"缓存骗局"当场暴露出来。
+        if (w.bytes > 32ull * MB) {
+            const rate_t r256s = run_stride(w.pa, 32ull * MB, 256);
+            report_rate("d256/32M", 32ull * MB, 256, r256s, fs, l3);
+        }
+
+        // 同一个步长在整段 span 上：触碰 span/4 行，128MB → 32MB > L3。
+        const rate_t r256 = run_stride(w.pa, w.bytes, 256);
+        report_rate("d256", w.bytes, 256, r256, fs, l3);
+    }
+
+    // 内存纪律：init 拿的必须还。翻回 free 之后 kernel 侧的 free_segs 才拿得回
+    // 这段（scan_base 单调推进，init 自己不会再用它，还的是 kernel）。
+    const int rel = page_allocator_v2::pages_set({w.pa, w.bytes}, page_state_t::free);
+    init_printk("rowhammer: r1: ws released bytes=%luMB rc=%d%s",
+                (unsigned long)(w.bytes / MB), rel, rel == 0 ? "" : " （未归还！）");
+
+    return ok && (rel == 0);
+}
+
 }  // namespace
 
 bool rowhammer_attack(mmu_partition& mmio)
@@ -924,6 +1133,15 @@ bool rowhammer_attack(mmu_partition& mmio)
         return false;
     }
 
-    init_printk("rowhammer: attack: R1 底座就绪（本回合到此为止）");
+    // ── R1：可达访问速率上限 ──
+    //   底座只证明"看得见"，这一步回答"打得到多快"。工作集拿不到就停：
+    //   后续 R3/R5 全都建立在"能对 DRAM 施压"这个前提上。
+    if (!r1_rate_probe()) {
+        init_printk("rowhammer: attack: R1 速率测量未通过 —— "
+                    "本次启动不开展任何行锤实验");
+        return false;
+    }
+
+    init_printk("rowhammer: attack: R1 底座 + 速率上限就绪（本回合到此为止）");
     return true;
 }
