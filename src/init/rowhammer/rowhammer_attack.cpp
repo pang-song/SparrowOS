@@ -1,12 +1,20 @@
 /**
  * rowhammer_attack.cpp — Row Hammer 实体机攻击（init 侧）· 业务入口
  *
- * 本回合的边界（刻意收得很窄）
- * ----------------------------
- *   只读资产表、只打印。不读 MCHBAR、不碰 EFI 配置表、不改任何资产、不做判定。
- *   （函数本身是攻击业务入口；验明正身那一步紧接着在这条链上加。）
- *   SMBIOS 表本身早在 Phase 1a 就被 smbios_scan 解析成 24 条资产了，这里若再去
- *   摸 EFI 内存，等于把"事实只有一个来源"的纪律破掉（而且那块内存 Phase 1b 已回收）。
+ * 本回合做两件事
+ * --------------
+ *   ① 把资产表里的身份事实打印出来（证据）；
+ *   ② **验明正身**：拿硬编码的期望指纹逐字段比对，全过才放行后续实验逻辑。
+ *   不读 MCHBAR、不碰 EFI 配置表、不改任何资产 —— SMBIOS 表早在 Phase 1a 就被
+ *   smbios_scan 解析成 24 条资产了，这里若再去摸 EFI 内存，等于把"事实只有
+ *   一个来源"的纪律破掉（而且那块内存 Phase 1b 已回收）。
+ *
+ * 为什么闸门必须硬编码、且没有逃生口
+ * --------------------------------
+ *   行锤结论只对"这一台机器的这一套内存拓扑"成立。指纹一旦可配，实验就能在
+ *   不知不觉中跑在别的机器上，产出的数就成了无法追溯的噪声。所以期望值写死在
+ *   本文件，改动只能靠 commit 留痕（换机器 / 换内存），不提供 force / unsafe
+ *   开关。闸门不通过不 init_fatal：这台机器不打实验而已，不需要开不了机。
  *
  * 为什么必须是资产系统的消费者而不是直接调 smbios_scan
  * ----------------------------------------------------
@@ -297,17 +305,275 @@ void report_dram(tally_t& t)
     }
 }
 
+
+// ════════════════════════════════════════════════════════════════
+// 期望指纹 —— 硬编码，唯一来源：2026-10-31 真机实测
+//   /mnt/huge_data/init_log_335b1f5619dff719.txt（LENOVO 21LE）
+//
+// 改这里的任何一条都必须单独 commit 写明理由（换机器 / 换内存 / 换 BIOS），
+// 不提供 --force、不读 boot.cfg、没有 unsafe 旁路。闸门不通过就是不打实验。
+//
+// 为什么这些字段在闸门里：
+//   · 机器身份（厂商/机型/版本/序列号/UUID/主板型号 + BIOS 厂商/版本）——
+//     把"这一台"钉死，实验数据才能追溯；
+//   · DRAM 拓扑（ECC 类型 / 条数 / 每条的插槽名、厂商、型号、容量、频率、
+//     位宽、rank、类型、板型）—— 行锤结论直接依赖它，换一条同型号的内存都
+//     可能换 die，必须重新测。
+//
+// 只在日志里报告、不进闸门的字段：BIOS 日期、SKU、Type 16 最大容量/槽位数
+// （厂商常填 0xFFFE 之类的哨兵）、单条内存的序列号、电压 —— 这些不影响拓扑，
+// 变了也不该拦住实验。
+// ════════════════════════════════════════════════════════════════
+namespace expect {
+
+constexpr const char* FW_VENDOR    = "LENOVO";
+constexpr const char* FW_VERSION   = "NJCN62WW";
+constexpr const char* SYS_VENDOR   = "LENOVO";
+constexpr const char* SYS_MODEL    = "21LE";
+constexpr const char* SYS_VERSION  = "ThinkBook 16 G6+ IMH";
+constexpr const char* SYS_SERIAL   = "MP2GF9Q4";
+constexpr const char* UUID_STR     = "83138ae5-038c-11ef-a4f6-40c2ba4ccb64";
+constexpr const char* BOARD_VENDOR = "LENOVO";
+constexpr const char* BOARD_MODEL  = "LNVNB161216";
+
+constexpr uint64_t ECC_NONE   = 3;   // SMBIOS Type 16 Error Correction Type: 3 = None
+constexpr uint32_t DIMM_COUNT = 2;
+
+struct dimm_expect {
+    const char* locator;
+    const char* manufacturer;
+    const char* part_number;
+    uint32_t    size_mb;
+    uint16_t    speed_mts;
+    uint16_t    configured_mts;
+    uint16_t    data_width;
+    uint16_t    total_width;
+    uint8_t     rank;
+    uint8_t     type;
+    uint8_t     form_factor;
+};
+
+// 槽位序 = asset_names::dram_module[] 的登记序
+constexpr dimm_expect DIMM[DIMM_COUNT] = {
+    { "Controller0-ChannelA-DIMM0", "SK Hynix", "HMCG78AGBSA095N",
+      16384, 5600, 5600, 64, 64, 1, 0x22, 0x0D },
+    { "Controller1-ChannelA-DIMM0", "SK Hynix", "HMCG78AGBSA095N",
+      16384, 5600, 5600, 64, 64, 1, 0x22, 0x0D },
+};
+
+}  // namespace expect
+
+// ── 闸门记账 ──
+struct gate_t {
+    uint32_t pass;
+    uint32_t fail;
+};
+
+bool text_eq(const char* a, const char* b)
+{
+    while (*a != '\0' && *a == *b) { ++a; ++b; }
+    return *a == '\0' && *b == '\0';
+}
+
+// SMBIOS 的字符串字段是**空格填充的定长槽位**（实测 part_number 尾巴带 5 个空格），
+// 比对前先剪掉尾部空白，否则"同一条内存"会因为补位长度不同被误判。
+void trim_right(char* s)
+{
+    uint32_t n = 0;
+    while (s[n] != '\0') ++n;
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = '\0';
+}
+
+void gate_text(const char* what, const char* asset, uint32_t bytes,
+               const char* want, gate_t& g)
+{
+    char got[96];
+    const blob_view v = peek_blob(asset, bytes);
+    if (v.state != hit_t::ok) {
+        copy_literal(got, sizeof(got), "(absent)");
+    } else {
+        copy_text(got, sizeof(got), v.data, bytes);
+        trim_right(got);
+    }
+
+    const bool ok = (v.state == hit_t::ok) && text_eq(got, want);
+    if (ok) ++g.pass; else ++g.fail;
+    init_printk("rowhammer: gate %-10s \"%s\" %s (want \"%s\")",
+                what, got, ok ? "PASS" : "FAIL", want);
+}
+
+void gate_u64(const char* what, const char* asset, uint64_t want, gate_t& g)
+{
+    const blob_view v = peek_blob(asset, (uint32_t)sizeof(uint64_t));
+    uint64_t got = 0;
+    if (v.state == hit_t::ok)
+        for (uint32_t i = 0; i < (uint32_t)sizeof(uint64_t); ++i)
+            got |= static_cast<uint64_t>(v.data[i]) << (i * 8);
+
+    const bool ok = (v.state == hit_t::ok) && (got == want);
+    if (ok) ++g.pass; else ++g.fail;
+    init_printk("rowhammer: gate %-10s %lu %s (want %lu)",
+                what, (unsigned long)got, ok ? "PASS" : "FAIL", (unsigned long)want);
+}
+
+// UUID 按 SMBIOS 线格式（前三组小端）还原成 8-4-4-4-12 后再比字符串：
+// 比逐字节比更贴近"人看到的是不是同一台机器"。
+void hex2_append(char* out, uint32_t cap, uint32_t& n, uint8_t v)
+{
+    static const char d[] = "0123456789abcdef";
+    if (n + 2 < cap) { out[n++] = d[(v >> 4) & 0xF]; out[n++] = d[v & 0xF]; }
+}
+
+void uuid_to_text(const uint8_t* u, char* out, uint32_t cap)
+{
+    uint32_t n = 0;
+    auto dash = [&](uint32_t at) { if (n == at && n + 1 < cap) out[n++] = '-'; };
+    hex2_append(out, cap, n, u[3]); hex2_append(out, cap, n, u[2]);
+    hex2_append(out, cap, n, u[1]); hex2_append(out, cap, n, u[0]);
+    dash(8);
+    hex2_append(out, cap, n, u[5]); hex2_append(out, cap, n, u[4]);
+    dash(13);
+    hex2_append(out, cap, n, u[7]); hex2_append(out, cap, n, u[6]);
+    dash(18);
+    hex2_append(out, cap, n, u[8]); hex2_append(out, cap, n, u[9]);
+    dash(23);
+    for (uint32_t i = 10; i < 16; ++i) hex2_append(out, cap, n, u[i]);
+    out[n < cap ? n : cap - 1] = '\0';
+}
+
+void gate_uuid(gate_t& g)
+{
+    char got[40];
+    const blob_view v = peek_blob(asset_names::machine_uuid, MACHINE_UUID_LEN);
+    if (v.state != hit_t::ok) copy_literal(got, sizeof(got), "(absent)");
+    else uuid_to_text(v.data, got, sizeof(got));
+
+    const bool ok = (v.state == hit_t::ok) && text_eq(got, expect::UUID_STR);
+    if (ok) ++g.pass; else ++g.fail;
+    init_printk("rowhammer: gate %-10s %s %s (want %s)",
+                "uuid", got, ok ? "PASS" : "FAIL", expect::UUID_STR);
+}
+
+// 槽位图：装了条的槽必须正好是 0..DIMM_COUNT-1，多一条少一条都算不符。
+void gate_dimm_slots(gate_t& g)
+{
+    uint32_t present = 0;
+    bool all_readable = true;
+    for (uint32_t i = 0; i < DRAM_MODULE_COUNT; ++i) {
+        const blob_view v = peek_blob(asset_names::dram_module[i], DRAM_MODULE_BYTES);
+        if (v.state != hit_t::ok) { all_readable = false; continue; }
+        dram_module_t m;
+        copy_module(&m, v.data);
+        if ((m.flags & DRAM_MODULE_FLAG_PRESENT) != 0) present = present | (1u << i);
+    }
+    const uint32_t want = (1u << expect::DIMM_COUNT) - 1u;
+    const bool ok = all_readable && (present == want);
+    if (ok) ++g.pass; else ++g.fail;
+    init_printk("rowhammer: gate %-10s slots=0x%x %s (want 0x%x)",
+                "dimm_slots", (unsigned)present, ok ? "PASS" : "FAIL", (unsigned)want);
+}
+
+// 单条模组：先逐字段打印不符项（只在失败时出声），再给一行汇总。
+void gate_dimm(uint32_t idx, const expect::dimm_expect& e, gate_t& g)
+{
+    const blob_view v = peek_blob(asset_names::dram_module[idx], DRAM_MODULE_BYTES);
+    if (v.state != hit_t::ok) {
+        ++g.fail;
+        init_printk("rowhammer: gate dimm%lu      (absent) FAIL", (unsigned long)idx);
+        return;
+    }
+
+    dram_module_t m;
+    copy_module(&m, v.data);
+
+    char loc [sizeof(m.locator)      + 1];
+    char mfr [sizeof(m.manufacturer) + 1];
+    char part[sizeof(m.part_number)  + 1];
+    copy_text(loc,  sizeof(m.locator),      reinterpret_cast<const uint8_t*>(m.locator),      sizeof(m.locator));
+    copy_text(mfr,  sizeof(m.manufacturer), reinterpret_cast<const uint8_t*>(m.manufacturer), sizeof(m.manufacturer));
+    copy_text(part, sizeof(m.part_number),  reinterpret_cast<const uint8_t*>(m.part_number),  sizeof(m.part_number));
+    trim_right(mfr);
+    trim_right(part);
+
+    bool ok = true;
+    auto str_field = [&](const char* nm, const char* got, const char* want) {
+        if (text_eq(got, want)) return true;
+        init_printk("rowhammer: gate   dimm%lu.%s \"%s\" != \"%s\"",
+                    (unsigned long)idx, nm, got, want);
+        return false;
+    };
+    // 注意 && 的求值顺序：左边（判定函数）先求值 → 失败时一定打印，
+    // 再与已有结果相与（不能写成 ok && str_field(...)，短路会吞掉打印）。
+    ok = str_field("locator", loc, e.locator) && ok;
+    ok = str_field("manufacturer", mfr, e.manufacturer) && ok;
+    ok = str_field("part_number", part, e.part_number) && ok;
+
+    auto num_field = [&](const char* nm, uint64_t got, uint64_t want) {
+        if (got == want) return true;
+        init_printk("rowhammer: gate   dimm%lu.%s %lu != %lu",
+                    (unsigned long)idx, nm, (unsigned long)got, (unsigned long)want);
+        return false;
+    };
+    ok = num_field("size_mb", m.size_mb, e.size_mb) && ok;
+    ok = num_field("speed", m.speed_mts, e.speed_mts) && ok;
+    ok = num_field("configured", m.configured_mts, e.configured_mts) && ok;
+    ok = num_field("data_width", m.data_width, e.data_width) && ok;
+    ok = num_field("total_width", m.total_width, e.total_width) && ok;
+    ok = num_field("rank", m.rank, e.rank) && ok;
+    ok = num_field("type", m.type, e.type) && ok;
+    ok = num_field("form_factor", m.form_factor, e.form_factor) && ok;
+
+    if (ok) ++g.pass; else ++g.fail;
+    init_printk("rowhammer: gate dimm%lu      \"%s\" %s %luMB %lu/%luMT/s %lux%lu "
+                "rank=%lu type=%s(0x%x) %s",
+                (unsigned long)idx, part,
+                ok ? "PASS" : "FAIL",
+                (unsigned long)m.size_mb,
+                (unsigned long)m.speed_mts, (unsigned long)m.configured_mts,
+                (unsigned long)m.data_width, (unsigned long)m.total_width,
+                (unsigned long)m.rank,
+                platform_mem_type_name(m.type), (unsigned)m.type,
+                platform_form_factor_name(m.form_factor));
+}
+
+// 全部闸门项跑一遍；返回 true 才允许业务逻辑继续。
+bool verify_identity()
+{
+    gate_t g{};
+
+    gate_text("fw_vendor",  asset_names::machine_fw_vendor,  MACHINE_FW_VENDOR_MAX,  expect::FW_VENDOR,  g);
+    gate_text("fw_version", asset_names::machine_fw_version, MACHINE_FW_VERSION_MAX, expect::FW_VERSION, g);
+    gate_text("sys_vendor", asset_names::machine_vendor,     MACHINE_VENDOR_MAX,     expect::SYS_VENDOR, g);
+    gate_text("sys_model",  asset_names::machine_model,      MACHINE_MODEL_MAX,      expect::SYS_MODEL,  g);
+    gate_text("sys_version",asset_names::machine_version,    MACHINE_VERSION_MAX,    expect::SYS_VERSION,g);
+    gate_text("sys_serial", asset_names::machine_serial,     MACHINE_SERIAL_MAX,     expect::SYS_SERIAL, g);
+    gate_uuid(g);
+    gate_text("board_vendor", asset_names::board_vendor,     BOARD_VENDOR_MAX,       expect::BOARD_VENDOR, g);
+    gate_text("board_model",  asset_names::board_model,      BOARD_MODEL_MAX,        expect::BOARD_MODEL,  g);
+
+    gate_u64("dram_ecc", asset_names::dram_ecc_type, expect::ECC_NONE, g);
+    gate_dimm_slots(g);
+    for (uint32_t i = 0; i < expect::DIMM_COUNT; ++i)
+        gate_dimm(i, expect::DIMM[i], g);
+
+    const bool ok = (g.fail == 0);
+    init_printk("rowhammer: gate summary: %lu PASS / %lu FAIL → %s",
+                (unsigned long)g.pass, (unsigned long)g.fail,
+                ok ? "VERIFIED" : "REFUSED");
+    return ok;
+}
+
 }  // namespace
 
-void rowhammer_attack()
+bool rowhammer_attack()
 {
     init_printk("rowhammer: ==== identity: firmware self-report "
                 "(SMBIOS snapshot from init Phase 1a) ====");
 
     if (g_asset_registry == nullptr) {
         init_printk("rowhammer: identity: 资产树未构造（g_asset_registry=null），"
-                    "无身份事实可打印");
-        return;
+                    "无身份事实可打印 —— 闸门无从比对，按 REFUSED 处理");
+        return false;
     }
 
     tally_t t{};
@@ -338,4 +604,20 @@ void rowhammer_attack()
                 (unsigned long)IDENTITY_ASSET_TOTAL,
                 (unsigned long)t.absent,
                 (unsigned long)t.bad_size);
+
+    // ── 验明正身 ──
+    //   期望指纹硬编码在 expect::* 里；任何一项不符都整段跳过，不 init_fatal。
+    if (!verify_identity()) {
+        init_printk("rowhammer: attack: 身份不符 —— 不是目标机器，"
+                    "本次启动不开展任何行锤实验");
+        return false;
+    }
+
+    // ════════════════════════════════════════════════════════════
+    // 业务逻辑入口 —— 只有验明正身才会走到这里
+    //   下一回合在此展开：R1 MCHBAR 映射 / MAD_* 与 ACT 计数骨架。
+    //   要求：每一条产出都走 init_printk（随 sink 落盘），不新开日志面。
+    // ════════════════════════════════════════════════════════════
+    init_printk("rowhammer: attack: 验明正身通过，业务逻辑入口（本回合为空）");
+    return true;
 }

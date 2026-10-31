@@ -136,6 +136,13 @@
 > 之前 —— 输出随 sink 落进 RavenFS 的 `init_log_<salt>.txt`。
 > 实测（TCG）：`assets ok=24/24`，sink 写入 2097240 B，宿主回读 xxh64 一致，
 > 文件内可直接 grep 到全部 11 行 `rowhammer:` 记录。
+>
+> **已定（2026-10-31，第二回合）**：该调用点即**行锤攻击业务入口**，函数改名
+> `rowhammer_identity_report()` → `rowhammer_attack()`；业务逻辑之前加**身份闸门**：
+> 期望指纹（机器身份 + BIOS + DRAM 拓扑）硬编码在 `expect::` 段，来源是真机实测
+> `init_log_335b1f5619dff719.txt`；**不提供 force / unsafe 逃生口**，不匹配就整段
+> 跳过、不 `init_fatal`。负样本已验（TCG/QEMU）：`0 PASS / 13 FAIL → REFUSED`，
+> 业务入口行未出现。正样本待真机。
 
 - 内容：
   - MCHBAR 映射（P1 临时映射或 `mmu_map_foreign_identity_4k`）
