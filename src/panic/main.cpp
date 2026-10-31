@@ -5,6 +5,7 @@
 #include "panic/panic_mmu.h"                           // 重建 init 的 P4（复用 kernel_mmu）
 #include "panic/panic_time.h"                          // 只读时间源（RTC / TSC / HPET）
 #include "panic/panic_nvme.h"                          // NVMe（dump 信道；与 init 同一份驱动）
+#include "panic/panic_rfs.h"                           // RavenFS（dump 落点；按 UUID 找卷）
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
 
@@ -252,6 +253,27 @@ extern "C" [[noreturn]] void panic_main(uint64_t bbs_va)
                           (unsigned)nr->dmar_off);
     } else {
         panic_log::printk("panic_nvme: off (no dump channel)\n");
+    }
+
+    // ── RavenFS：dump 的落点（按 bbs 交接的卷 UUID 找裸 NS 并挂载）──
+    //   必须在 NVMe 之后：它消费 panic_nvme 收集到的裸 namespace 列表。
+    //   只读挂载（不写盘）；失败只降级，遗言/屏幕照旧。
+    const bool rfs_ok = panic_rfs::probe(bbs);
+    {
+        const panic_rfs::report* rr = panic_rfs::get();
+        if (rfs_ok) {
+            panic_log::printk("panic_rfs: mounted ns[%u] version=%u blocks=%lu "
+                              "world_base_lba=%lu bs=%u\n",
+                              (unsigned)rr->ns_index,
+                              (unsigned)rr->sb_version,
+                              (unsigned long)rr->sb_total_blocks,
+                              (unsigned long)rr->sb_world_base_lba,
+                              (unsigned)rr->sb_block_size);
+        } else {
+            panic_log::printk("panic_rfs: off (uuid_ok=%u matched=%u rc=%d)\n",
+                              (unsigned)rr->uuid_configured,
+                              (unsigned)rr->matched, (int)rr->mount_rc);
+        }
     }
 
     const bool screen_ok = panic_screen_backend_attach(bbs, g_pa_window_vbase);

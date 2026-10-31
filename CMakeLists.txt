@@ -341,7 +341,18 @@ add_executable(panic.elf
     src/panic/panic_pmem.cpp
     src/panic/panic_mmu.cpp                  # panic 平台：panic_pmem + bbs 物理窗
     src/panic/panic_time.cpp                 # 只读时间源：RTC / TSC(三端) / HPET
-    src/panic/panic_nvme.cpp                 # NVMe：panic 平台 + 找盘 + 一台控制器
+    src/panic/panic_nvme.cpp                 # NVMe：panic 平台 + 找盘 + 全部裸 NS
+    src/panic/panic_rfs.cpp                  # RavenFS：按 bbs UUID 找卷 + 只读挂载
+    src/panic/rfs_platform_panic.cpp         # RavenFS 平台钩子（panic 世界）
+    src/init/ravenfs/rfs_io.cpp              # FS 核心（与 init.elf 同一份）
+    src/init/ravenfs/rfs_mount.cpp
+    src/init/ravenfs/rfs_iplane.cpp
+    src/init/ravenfs/rfs_nameplane.cpp
+    src/init/ravenfs/rfs_alloc.cpp
+    src/init/ravenfs/rfs_dentry.cpp
+    src/init/ravenfs/rfs_file.cpp
+    src/init/ravenfs/rfs_extent.cpp
+    src/init/ravenfs/entity.cpp
     src/init/core_hardwares/nvme_controller.cpp  # 驱动本体（与 init.elf 同一份）
     src/init/core_hardwares/nvme_io.cpp          # 分片/边界（同上）
     src/init/core_hardwares/nvme_prp.cpp         # PRP1/PRP2（同上）

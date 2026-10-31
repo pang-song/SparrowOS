@@ -10,7 +10,7 @@ ENTRY(_panic_entry)
  * 五段（每段基址/尺寸 4 KiB 对齐）：
  *   .text    r-x
  *   [guard]        ← 栈下 guard（地址空洞，不属任何 PT_LOAD，永不映射）
- *   .stack   rw-   16 KiB，NOLOAD
+ *   .stack   rw-   64 KiB，NOLOAD
  *   [guard]        ← 栈上 guard
  *   .rodata  r--
  *   .data    rw-
@@ -24,7 +24,12 @@ ENTRY(_panic_entry)
 
 PANIC_BASE      = 0x400000000000;   /* 64 TiB */
 PANIC_IMAGE_MAX = 16M;
-PANIC_STACK_SIZE = 16K;
+/* 64 KiB，与 init.elf 的 INIT_STACK_SIZE 同量级：panic.ld 与 init.ld 跑的是
+ * 同一份 RavenFS 核心（mount 的 4K SB 拷贝、B+tree RMW 的调用链），16 KiB
+ * 在 mount::boot 就溢出到栈下 guard（2026-10-31 TCG：#PF → #DF → 三重故障，
+ * CR2 落在 [__panic_stack_start-4K, __panic_stack_start) 的 guard 空洞）。
+ * 栈是 NOLOAD，加大不占文件体积，只改映射范围。 */
+PANIC_STACK_SIZE = 64K;
 PANIC_GUARD_SIZE = 4K;
 PANIC_ALIGN      = 4K;
 

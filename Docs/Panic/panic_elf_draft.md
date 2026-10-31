@@ -592,3 +592,32 @@ bbs v8 只加一个字段 `xsdt_pa`（`g_init_xsdt_pbase`）：panic 自己走 M
 
 选盘策略（哪台控制器 / 哪个 namespace）与 dump 落点尚未拍板，
 见 `panic_nvme_draft.md` §8。
+
+---
+
+## 17. panic 世界的 RavenFS（2026-10-31 落地；见 `panic_rfs_draft.md`）
+
+全量内存转储的落点是 RavenFS 文件，所以 panic 要自己认盘、自己挂卷。
+FS 核心 `src/init/ravenfs/*.cpp` 与 init.elf 共用同一份，panic 只换平台钩子：
+
+| 钩子 | panic 实现 |
+|---|---|
+| `platform_dma_alloc` | `panic_pmem_alloc`（mark = panic_property）+ 物理窗清零 |
+| `platform_dma_free` | 空（终态不回收） |
+| `platform_log` | `panic_log::printk`（前缀 `rfs: `） |
+| `platform_time_now` | `panic_time_now`（只读时间源，posix_s=0 表示无墙钟） |
+
+卷身份交接（bbs v9）：`/boot.cfg` 新键 `panic.dump.target_volume_uuid`
+（36 字符文本）→ init Phase 4 解析成 16 字节 → `panic_dump_volume_uuid[16]`。
+panic 侧遍历 **裸 NVMe namespace**（无分区表），首块 SB 判
+magic/version/uuid，第一个命中的挂载（`ravenfs_entity_t` 构造 = 挂载）。
+
+**栈从 16 KiB 提到 64 KiB**：同一份 FS 核心在 init.elf 上跑 64 KiB 栈，
+panic 用 16 KiB 时在 `mount::boot` 溢出到栈下 guard（#PF → #DF → 三重故障，
+TCG 复现一次）。栈是 NOLOAD，加大不占文件体积。
+
+只读纪律：`mount::boot` 全程只读；会写盘的是 entity 析构里的 sync()，
+所以 panic 挂上之后从不析构，一路用到 halt。
+
+验收：TCG + KVM（panic.mvp=1）都挂上 `nvme2n1`（bs=4096、8188607 块 ≈ 32 GiB、
+root inode 是 DIR）；普通启动仍 `RESULT=KSHELL`。写路径与 dump 落点待下一阶段。

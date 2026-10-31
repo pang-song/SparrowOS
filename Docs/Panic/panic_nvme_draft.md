@@ -148,7 +148,7 @@ panic_nvme: ready bar0=0xc00000c000 devices=3 dmar_off=1
 
 | 项 | 现状 | 说明 |
 |---|---|---|
-| **选哪台盘 / 哪个 namespace** | 取第一台盘的首个 namespace（TCG 下是 `nvme0n1`，bs=512，**不是** RavenFS 盘） | dump 应落到 RavenFS 盘（`nvme2n1`，bs=4096，uuid 命中）还是"任意可用盘尾部"？决定后可能改为"按 UUID 匹配 / 按块大小 / 按 bbs 交接的 volume uuid" |
+| **选哪台盘 / 哪个 namespace** | **已定（2026-10-31）**：`probe()` 拉起全部控制器并暴露裸 NS 列表，由 `panic_rfs` 按 bbs v9 的 volume UUID 匹配（无分区表），第一个命中的挂载 | 见 `panic_rfs_draft.md` |
 | **dump 落点** | 未定义 | 命名空间尾部固定预留 vs RavenFS 占位文件 truncate + extent 表交接（见 `ravenfs/spdb_roadmap.md`） |
 | **DMAR 策略** | panic 自己关（与 init `leave_with_log` 同一份实现） | 若设计方要求"init 早期无条件关 + bbs 交接 `dmar_disabled`"，改 `probe()` 一行 |
 | 控制器被重置的副作用 | panic 会 `CC.EN=0→1` 重置控制器 | kernel 正在使用该盘时，重置是不可逆的；panic 是终态，暂按可接受处理。若将来有"panic 后恢复执行"的需求，得改成"不清队列的接管式"路径 |

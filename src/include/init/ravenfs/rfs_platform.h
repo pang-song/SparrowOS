@@ -7,7 +7,9 @@
  *   · init.elf  → src/init/ravenfs/rfs_platform_init.cpp
  *                 （page_allocator_v2::free_ram_explore + PHYACC_VA，state=dma；
  *                  时间走 init_time_now，与 fullmemdump 同一个墙钟）
- *   · panic.elf → 恒等窗 / 预留物理区（后续）
+ *   · panic.elf → src/panic/rfs_platform_panic.cpp
+ *                 （panic_pmem_alloc + bbs 物理窗，mark=panic_property、终态不回收；
+ *                  时间走 panic_time_now，与 panic 的取证时间戳同一个源）
  *   · 宿主自测  → aligned_alloc + VA 当 PA + CLOCK_REALTIME（src/tests）
  *
  * 纪律：
