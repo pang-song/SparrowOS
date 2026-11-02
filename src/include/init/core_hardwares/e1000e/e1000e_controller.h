@@ -7,30 +7,30 @@
  * ════════════════════════════════════════════════════════════════
  *   · 只做一对 TX / RX 队列（queue 0）；
  *   · 无中断：IMS 全屏蔽，TX 完成靠轮询描述符 DD；
- *   · TX / RX 各 128 个 entry；
+ *   · TX / RX 各 256 个 entry（与 Linux e1000e 默认值一致）；
  *   · RX 的“怎么收包”暂时留白：环、描述符、每个 entry 的预分配缓冲区
  *     全部就绪，但不打开 RCTL.EN，也不提供 receive API；
  *   · TX 提供同步 send_frame()：把一整个 MAC 帧（不含 FCS）拷进该
  *     entry 的预分配缓冲区，提交描述符并轮询到 DD。
  *
  * ════════════════════════════════════════════════════════════════
- * 为什么是 128 而不是 e1000e 默认的 256
+ * 为什么取 256
  * ════════════════════════════════════════════════════════════════
  *   Linux e1000e 的默认值（e1000.h）：
  *       E1000_DEFAULT_TXD = 256，E1000_DEFAULT_RXD = 256
  *       E1000_MIN_TXD/RXD = 64，E1000_MAX_TXD/RXD = 4096
- *   第一版原型取 128：
- *       · 16B 描述符 × 128 = 2048B，正好 128B 的整数倍；
+ *   本原型直接对齐默认值 256：
+ *       · 16B 描述符 × 256 = 4096B，正好 128B 的整数倍；
  *       · 按 e1000e 的 ALIGN(ring->size, 4096) 分配 4KiB；
- *       · 后续要调回 256/4096 只改这里，分配与 TDLEN/RDLEN 都会跟着走。
+ *       · 后续要调 4096 只改这里，分配与 TDLEN/RDLEN 都会跟着走。
  *
  * ════════════════════════════════════════════════════════════════
  * 内存布局（全部经 platform::dma_alloc，物理连续、CPU 可访问）
  * ════════════════════════════════════════════════════════════════
- *   TX ring      : 128 × 16B = 2048B，分配 4096B（4KiB 对齐）
- *   TX buffers   : 128 × 2048B = 256KiB，每个 entry 一块
- *   RX ring      : 128 × 16B = 2048B，分配 4096B
- *   RX buffers   : 128 × (2048B + 2B NET_IP_ALIGN) = 256KiB + 256B
+ *   TX ring      : 256 × 16B = 4096B，分配 4096B（4KiB 对齐）
+ *   TX buffers   : 256 × 2048B = 512KiB，每个 entry 一块
+ *   RX ring      : 256 × 16B = 4096B，分配 4096B
+ *   RX buffers   : 256 × (2048B + 2B NET_IP_ALIGN) = 512KiB + 512B
  *
  *   TX 的 2048B 覆盖标准以太网帧（含 VLAN 1522B），但不覆盖巨帧；
  *   巨帧是后续实验，需要 RCTL.LPE / BSEX / PBA 重配，不在本版。
@@ -66,8 +66,8 @@
 namespace e1000e {
 
 // ── 队列规模 ──────────────────────────────────────────────────
-inline constexpr uint32_t TX_ENTRY_COUNT = 128;
-inline constexpr uint32_t RX_ENTRY_COUNT = 128;
+inline constexpr uint32_t TX_ENTRY_COUNT = 256;
+inline constexpr uint32_t RX_ENTRY_COUNT = 256;
 
 // ── 每个 entry 的预分配缓冲区 ─────────────────────────────────
 inline constexpr uint32_t TX_BUFFER_BYTES   = 2048;

@@ -3,7 +3,7 @@
  *
  * 流程：
  *   DMAR 关闭（QEMU 带 intel-iommu）→ ACPI MCFG/ECAM 找 Intel Ethernet
- *   → 建 e1000e::controller（128 TX / 128 RX，轮询、无中断）
+ *   → 建 e1000e::controller（256 TX / 256 RX，轮询、无中断）
  *   → 组一帧广播 SpDB 帧 → send_frame 等 DD → shutdown。
  *
  * 只验证 TX；RX 环和每个 entry 的缓冲区由 controller::init 预分配并挂好，

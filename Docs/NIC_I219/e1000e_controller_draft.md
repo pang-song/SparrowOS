@@ -13,21 +13,21 @@
 | 队列 | 只做一对 TX/RX（queue 0） |
 | 中断 | 不做；IMS 全屏蔽 |
 | TX 完成 | 轮询描述符 `upper.status.DD` |
-| TX entry 数 | 128 |
-| RX entry 数 | 128 |
+| TX entry 数 | 256 |
+| RX entry 数 | 256 |
 | RX 接收 | **留白**：环/描述符/每 entry 缓冲区就绪，但 `RCTL.EN=0`，无 receive API |
 | 第一帧 | dst=`ff:ff:ff:ff:ff:ff`，src=本机 MAC，EtherType=`0x88B5`，payload=`"Hello,World"` |
 | 验证档位 | QEMU TCG（KVM 复用同一虚拟设备，不单独测） |
 
-`128` 是原型选择，不是硬件下限。Linux e1000e 的默认/范围：
+`256` 与 Linux e1000e 默认值一致。默认/范围：
 
 ```c
 E1000_DEFAULT_TXD = 256;  E1000_MIN_TXD = 64;  E1000_MAX_TXD = 4096;
 E1000_DEFAULT_RXD = 256;  E1000_MIN_RXD = 64;  E1000_MAX_RXD = 4096;
 ```
 
-16B 描述符 × 128 = 2048B，正好是 128B 的整数倍；按 e1000e 的
-`ALIGN(ring->size, 4096)` 分配 4KiB。以后调回 256/4096 只改常量。
+16B 描述符 × 256 = 4096B，正好是 128B 的整数倍；按 e1000e 的
+`ALIGN(ring->size, 4096)` 分配 4KiB。以后调 4096 只改常量。
 
 ## 2. 类与接口
 
@@ -78,10 +78,10 @@ enum class stage : uint8_t {
 
 | 区域 | 大小 | 说明 |
 |---|---|---|
-| TX ring | 128 × 16B = 2048B，分配 4096B | TDBAL/TDBAH 基址 4KiB 对齐；TDLEN=2048 |
-| TX buffers | 128 × 2048B = 256KiB | 每 entry 一块；`send_frame` 拷入 |
-| RX ring | 128 × 16B = 2048B，分配 4096B | extended descriptor |
-| RX buffers | 128 × (2048B + 2B) = 256KiB + 256B | 每 entry 一块；+2B 是 `NET_IP_ALIGN` |
+| TX ring | 256 × 16B = 4096B，分配 4096B | TDBAL/TDBAH 基址 4KiB 对齐；TDLEN=4096 |
+| TX buffers | 256 × 2048B = 512KiB | 每 entry 一块；`send_frame` 拷入 |
+| RX ring | 256 × 16B = 4096B，分配 4096B | extended descriptor |
+| RX buffers | 256 × (2048B + 2B) = 512KiB + 512B | 每 entry 一块；+2B 是 `NET_IP_ALIGN` |
 
 - TX 2048B 覆盖标准以太网帧（含 VLAN 1522B）。巨帧后续另开实验。
 - RX 的 +2B 只为让 IP 头落 4B 边界，**不是 DMA 硬件对齐要求**。
@@ -119,11 +119,11 @@ boot.cfg 后补：`init.leave_with_log.e1000e_tx_hello=1`、`e1000e_probe=0`。
 ```
 e1000e: tx_hello: device 00:03.0 bar0=0x81060000/0x20000
 e1000e: MAC 52:54:00:12:34:56 (RAH0.AV=1)
-e1000e: TX: 128 entries, ring pa=0x2e2e000 bytes=0x800 (alloc=0x1000), buffers pa=0x2e2f000 bytes=0x40000
-e1000e: RX: 128 entries, ring pa=0x2e6f000 bytes=0x800 (alloc=0x1000), buffers pa=0x2e70000 bytes=0x40100 stride=2050 headroom=2
-e1000e: TX setup: TDBAL=0x02e2e000 TDBAH=0x00000000 TDLEN=0x800 TCTL=0x0103f0f8 (EN=0)
-e1000e: RX setup: RDBAL=0x02e6f000 RDBAH=0x00000000 RDLEN=0x800 RDT=127 RCTL=0x04008000 (EN=0, receive API intentionally absent)
-e1000e: ready: TX 128 entries enabled, RX 128 entries armed (RCTL.EN=0); no interrupts, TX polled
+e1000e: TX: 256 entries, ring pa=0x2e2e000 bytes=0x1000 (alloc=0x1000), buffers pa=0x2e2f000 bytes=0x80000
+e1000e: RX: 256 entries, ring pa=0x2eaf000 bytes=0x1000 (alloc=0x1000), buffers pa=0x2eb0000 bytes=0x80200 stride=2050 headroom=2
+e1000e: TX setup: TDBAL=0x02e2e000 TDBAH=0x00000000 TDLEN=0x1000 TCTL=0x0103f0f8 (EN=0)
+e1000e: RX setup: RDBAL=0x02eaf000 RDBAH=0x00000000 RDLEN=0x1000 RDT=255 RCTL=0x04008000 (EN=0, receive API intentionally absent)
+e1000e: ready: TX 256 entries enabled, RX 256 entries armed (RCTL.EN=0); no interrupts, TX polled
 e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=52:54:00:12:34:56 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1)
 ```
 
@@ -139,6 +139,11 @@ payload b'Hello,World'
 
 TCG 末行：`RESULT=KSHELL`（6s）。TX 的 DD 由硬件回写，不是软件假装成功；
 pcap 是 QEMU netdev 侧的独立证据。
+
+> 256 首跑曾命中一次 AP bringup `#PF`（`cpu=4 WINNER FILLED
+> rip=0xffff800000032907`）；同配置连跑 3 次均 `RESULT=KSHELL`，e1000e
+> 日志与 pcap 每次一致。判为 TCG AP 启动竞态噪声，不是 256-entry 环导致；
+> 与探针 draft 里记录的 `rip=0x70d` 同类。
 
 第二次把 `e1000e_probe=1` 与 `e1000e_tx_hello=1` 同时打开（验证探针改用
 `e1000e::init_platform` 后行为未变）：

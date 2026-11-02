@@ -307,7 +307,7 @@ result controller::setup_rx()
     wr32(R::RDBAH(0), high32(rx_ring_.pa));
     wr32(R::RDLEN(0), RX_RING_BYTES);
     wr32(R::RDH(0), 0);
-    // 硬件拥有 tail 之前的描述符：128 个全部交给它。
+    // 硬件拥有 tail 之前的描述符：RX_ENTRY_COUNT 个全部交给它。
     wr32(R::RDT(0), RX_ENTRY_COUNT - 1u);
 
     // RCTL：广播使能、2048B 缓冲、SECRC 去 FCS、非混杂、非巨帧。
