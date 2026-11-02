@@ -3,8 +3,9 @@
 把 `init_leave_with_log_sink()` 落进 RavenFS 的**二进制**日志件还原成带时间戳、
 序号、级别的纯文本。
 
-> **2026-11-02 起落盘件本身已经是文本**（`init_log_<16hex>.log`）：sink 在 init 里
-> 直接渲染，宿主 `cat` 就能读，本工具**不再需要**跑一次。现在它只服务两种历史/
+> **2026-11-02 起落盘件本身已经是文本**（`/sparrowOS_logs/init_log_<16hex>.log`，
+> 宿主侧路径 = `/mnt/huge_data/sparrowOS_logs/`）：sink 在 init 里直接渲染，
+> 宿主 `cat` 就能读，本工具**不再需要**跑一次。现在它只服务两种历史/
 > 兜底产物：
 >
 > | 后缀 | 形态 | 需要本工具 |

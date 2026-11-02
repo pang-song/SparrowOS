@@ -389,6 +389,25 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   `logtext.py` 输出**逐行比对，diff=0**。TCG 实测 `name=init_log_….log
   size=26709`、sink rc=0、`RESULT=KSHELL`。
 
+- **落盘位置**（2026-11-02 第 3 跳，设计方要求「一步到位」）：日志落到卷内
+  **`/sparrowOS_logs/`**，不再污染卷根。宿主挂载该卷即
+  `/mnt/huge_data/sparrowOS_logs/`，与实验目录同名，不用再手工搬文件。
+
+  | 环节 | 做法 |
+  |---|---|
+  | 目录 | sink 调 `ravenfs_entity_t::mkdir("/sparrowOS_logs")`（幂等）；**建不出来就退回卷根**——日志优先于目录整洁 |
+  | 底层 | `rfs::dentry_mkdir`（对齐 god `ravenfs_mkdir`）：新 inode TYPE=DIR / link_count=2 / size=0 / ddentry 树根=新空根叶；名字数据面两棵树空态；父目录 size++ 且 link_count++；失败逆序回滚 |
+  | 路径 | `rfs_dentry` 放开**一级**子目录：`[/]<dir>/<name>`；更深的嵌套仍 `NAME_INVALID` |
+  | 子目录前置条件 | 该目录 `name_data_ctl` 必须是空态（`RFS_ND_CTL_INACTIVE`）——trimmed 只把 root 的名字数据面装进 mount，别的目录里的 >40B 长名没有面可读，强行解析会读错目录 ⇒ 显式 `RC_ERR_NOT_SUPPORTED` |
+  | 树分裂 | 分裂建新根时写的是**该目录** inode 的 `ddentry_Bptree_root`（根目录那份同时刷新 mount 内存镜像）；子目录树分裂不再动根目录 |
+
+  证据：宿主新套件 `selftest <img> w3d`（fresh 64MiB 卷）7 项全 PASS —— mkdir 形态 /
+  重名 / 子目录内 create+lookup / 缺父目录 NOT_FOUND / **子目录叶满分裂后目录 inode
+  树根 68→72 且全命中、根目录树根不动** / sync+重挂载持久化；W3、W3b、W3c、W4、W75
+  全部回归 PASS（ASan/UBSan 零报告）。TCG：首轮 `path=/sparrowOS_logs/init_log_….log
+  size=26683`（目录由内核现建），二轮同目录再落一份 `size=26682` + `##KSH_READY##`
+  —— mkdir 与「目录已存在」两条路径都过。
+
 - **hash 定义（sink 与宿主工具同口径）**：`XXH64(seed = 0)` over **文件全文**，即
   「88B 头在前 ‖ 全部 payload 紧随」；`size = 88 + payload_bytes`。宿主 readback
   对读回全文算同一值，因此串口行与 `READBACK` 行可直接逐位比对。

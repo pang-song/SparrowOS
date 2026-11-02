@@ -48,6 +48,11 @@
  *   名字 = `init_log_<16 位小写 hex><扩展名>`，扩展名恒 4 字符（`.log` 文本 /
  *   `.bin` 二进制兜底 / `.txt` 2026-11-02 之前的旧构件），总长 29B ≤ 40B 内联名
  *   上限，无长名数据面。
+ *
+ * 日志目录（设计方 2026-11-02 第 3 跳）：落在卷内 `/sparrowOS_logs/`，宿主挂载
+ *   该卷就是 `/mnt/huge_data/sparrowOS_logs/`。目录不存在时 sink 自己
+ *   mkdir（`ravenfs_entity_t::mkdir`，幂等）；**mkdir 失败就退回卷根** ——
+ *   日志的使命是留下来，不因为目录整洁而丢日志。
  *   salt = XXH64(seed=0) over {rdtsc, hdr->mileage, hdr->record_count,
  *                              payload_bytes, attempt}；
  *   · rdtsc 保证每次启动（以及同一进程内连续两次调用）不同；
@@ -102,6 +107,12 @@ constexpr uint32_t log_name_chars  = 29;
 constexpr uint32_t log_name_max    = log_name_chars + 1;
 constexpr uint32_t log_name_attempts = 8;   ///< 冲突重试上限（见文件头）
 
+/// 日志目录（卷内一级子目录；不存在时 sink 会自己 mkdir，失败则退回卷根）
+constexpr const char log_dir[] = "/sparrowOS_logs";
+
+/// 完整路径缓冲："/sparrowOS_logs/" (16) + 29 + NUL → 64 足够
+constexpr uint32_t log_path_max = 64;
+
 /// 一次性读 TSC；非 x86 宿主（只有自测会碰到）退化为 0（靠其它盐项区分）。
 inline uint64_t sink_rdtsc()
 {
@@ -133,6 +144,22 @@ void make_log_name(uint64_t salt, const char ext[5], char out[log_name_max])
     n += 16;
     for (uint32_t i = 0; i < 4; ++i) out[n + i] = ext[i];
     n += 4;
+    out[n] = '\0';
+}
+
+/// 完整路径 = <dir> + "/" + init_log_<16 hex><ext>；dir 为空串 = 卷根
+void make_log_path(const char* dir, uint64_t salt, const char ext[5],
+                   char out[log_path_max])
+{
+    char name[log_name_max];
+    make_log_name(salt, ext, name);
+
+    uint32_t n = 0;
+    if (dir != nullptr) {
+        while (dir[n] != '\0' && n + 1 < log_path_max) { out[n] = dir[n]; ++n; }
+        if (n != 0) out[n++] = '/';
+    }
+    for (uint32_t i = 0; name[i] != '\0' && n + 1 < log_path_max; ++i) out[n++] = name[i];
     out[n] = '\0';
 }
 
@@ -181,15 +208,15 @@ bool block_matches(const uint8_t* got, const uint8_t* want, uint64_t n, uint64_t
  *
  * @return 0 = 全文一致；负数 = -RC_ERR_*
  */
-int verify_readback(ravenfs_entity_t& fs, const char* name,
+int verify_readback(ravenfs_entity_t& fs, const char* path,
                     const uint8_t hdr_bytes[sink_header_bytes],
                     const void* payload, uint64_t payload_bytes)
 {
     const uint64_t total = sink_header_bytes + payload_bytes;
 
-    living_file_t r = fs.open(name);
+    living_file_t r = fs.open(path);
     if (!r.valid()) {
-        rfs::platform_log("ravenfs sink: verify open(%s) failed err=%d", name, r.err);
+        rfs::platform_log("ravenfs sink: verify open(%s) failed err=%d", path, r.err);
         return (r.err < 0) ? r.err : -RC_ERR_STATE;
     }
 
@@ -337,13 +364,13 @@ int verify_emit(void* ctx, const char* p, uint64_t n)
  * 文本落盘的回读校验：重新 open（从盘读 inode）→ 核 size → 用同一段渲染
  * 重放并对读回字节逐字节比对 → 重放必须刚好停在 total（不能多也不能少）。
  */
-int verify_text(ravenfs_entity_t& fs, const char* name,
+int verify_text(ravenfs_entity_t& fs, const char* path,
                 const leave_with_log_header* hdr, const void* ring,
                 uint64_t ring_bytes, uint64_t total)
 {
-    living_file_t r = fs.open(name);
+    living_file_t r = fs.open(path);
     if (!r.valid()) {
-        rfs::platform_log("ravenfs sink: verify open(%s) failed err=%d", name, r.err);
+        rfs::platform_log("ravenfs sink: verify open(%s) failed err=%d", path, r.err);
         return (r.err < 0) ? r.err : -RC_ERR_STATE;
     }
 
@@ -383,26 +410,31 @@ int verify_text(ravenfs_entity_t& fs, const char* name,
  * 8 次仍冲突返回 -RC_ERR_EXIST：绝不覆盖旧日志、绝不谎报成功。
  * 成功后 `out` 是已打开、已清空的句柄，调用方负责 close。
  *
+ * @param dir 目标目录前缀（"" = 卷根；"/sparrowOS_logs" = 子目录）
  * @param ext 4 字符扩展名（".txt" / ".log" / ".bin"），决定落盘形态
+ * @param path 输出：真正传给文件系统的完整路径（dir + "/" + name）
+ *
+ * 名字（盐）与路径分开维护：冲突重试只改名字，目录前缀不动；日志里打完整
+ * 路径，回读校验也用完整路径重新 open。
  */
 int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
-                uint64_t payload_bytes, const char ext[5],
-                char name[log_name_max], living_file_t& out)
+                uint64_t payload_bytes, const char* dir, const char ext[5],
+                char path[log_path_max], living_file_t& out)
 {
     bool adopted = false;
     for (uint32_t attempt = 0; attempt < log_name_attempts; ++attempt) {
         const uint64_t salt = sink_salt(hdr, payload_bytes, attempt);
-        make_log_name(salt, ext, name);
+        make_log_path(dir, salt, ext, path);
 
-        out = fs.open(name);
+        out = fs.open(path);
         if (!out.valid()) {
-            rfs::platform_log("ravenfs sink: open(%s) 失败 err=%d", name, out.err);
+            rfs::platform_log("ravenfs sink: open(%s) 失败 err=%d", path, out.err);
             return (out.err < 0) ? out.err : -RC_ERR_STATE;
         }
 
         const int64_t size = fs.lseek(out, 0, ravenfs_entity_t::seek_end);
         if (size < 0) {
-            rfs::platform_log("ravenfs sink: lseek(%s) 失败 rc=%ld", name, (long)size);
+            rfs::platform_log("ravenfs sink: lseek(%s) 失败 rc=%ld", path, (long)size);
             (void)fs.close(out);
             return (int)size;
         }
@@ -414,11 +446,11 @@ int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
         /* 撞上历史日志：关掉句柄（纯读，不改盘），换 attempt 重算名字 */
         const int crc = fs.close(out);
         if (crc != 0) {
-            rfs::platform_log("ravenfs sink: close(%s) 失败 rc=%d", name, crc);
+            rfs::platform_log("ravenfs sink: close(%s) 失败 rc=%d", path, crc);
             return (crc < 0) ? crc : -RC_ERR_IO;
         }
-        rfs::platform_log("ravenfs sink: 名字冲突 name=%s size=%ld（第 %u/%u 次重试）",
-                          name, (long)size, attempt + 1, log_name_attempts);
+        rfs::platform_log("ravenfs sink: 名字冲突 path=%s size=%ld（第 %u/%u 次重试）",
+                          path, (long)size, attempt + 1, log_name_attempts);
     }
     if (!adopted) {
         rfs::platform_log("ravenfs sink: %u 次仍撞上旧日志，放弃（不覆盖旧日志）",
@@ -429,7 +461,7 @@ int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
     /* ③ 清空残留（新建 = size 0，等价 no-op；落在空文件上也是 no-op） */
     const int rc = fs.truncate(out, 0);
     if (rc != 0) {
-        rfs::platform_log("ravenfs sink: truncate(0) 失败 name=%s rc=%d", name, rc);
+        rfs::platform_log("ravenfs sink: truncate(0) 失败 path=%s rc=%d", path, rc);
         (void)fs.close(out);
         return (rc < 0) ? rc : -RC_ERR_STATE;
     }
@@ -515,9 +547,31 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
                           "退回二进制落盘", (unsigned long)st.decoded);
     }
 
-    char name[log_name_max];
+    char path[log_path_max];
     living_file_t f{};
-    int rc = open_soaked(fs, hdr, payload_bytes, as_text ? ".log" : ".bin", name, f);
+
+    /* 目标目录：卷内 sparrowOS_logs/。缺了就建（换盘 / 重新 mkfs 后都没有）；
+     * 建不出来就退回卷根 —— 日志比目录整洁重要，绝不因为目录问题丢掉日志。 */
+    const char* dir = log_dir;
+    {
+        const int drc = fs.mkdir(log_dir);
+        if (drc != 0) {
+            rfs::platform_log("ravenfs sink: mkdir(%s) 失败 rc=%d，退回卷根",
+                              log_dir, drc);
+            dir = "";
+        }
+    }
+
+    int rc = open_soaked(fs, hdr, payload_bytes, dir, as_text ? ".log" : ".bin",
+                         path, f);
+    if (rc != 0 && dir[0] != '\0') {
+        /* 子目录里落不下去（例如该目录带名字数据面，trimmed 读不了长名）→
+         * 退回卷根再试一次：宁可落错位置，也不要这一次启动没有日志。 */
+        rfs::platform_log("ravenfs sink: 在 %s 下落盘失败 rc=%d，退回卷根", log_dir, rc);
+        dir = "";
+        rc = open_soaked(fs, hdr, payload_bytes, dir, as_text ? ".log" : ".bin",
+                         path, f);
+    }
     if (rc != 0) return rc;
 
     /* ④ 落盘：文本形态走渲染器（4KiB 缓冲流式 pwrite）；二进制形态写
@@ -570,14 +624,14 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
     /* ⑥ 全量回读校验（失败由校验路径打印具体偏移/原因）：
      *    文本 → 用同一段渲染代码重放，逐字节比对（等于同时验证渲染确定性）；
      *    二进制 → 按 88B 头 ‖ payload 前缀逐字节比对。 */
-    rc = as_text ? verify_text(fs, name, hdr, payload, payload_bytes, written)
-                 : verify_readback(fs, name, hdr_bytes, payload, payload_out);
+    rc = as_text ? verify_text(fs, path, hdr, payload, payload_bytes, written)
+                 : verify_readback(fs, path, hdr_bytes, payload, payload_out);
     if (rc != 0) return (rc < 0) ? rc : -RC_ERR_STATE;
 
     /* ⑦ 成功行（hash 是文件全文的 XXH64，seed=0） */
     const uint64_t digest = rfs::xxh64_digest(&hs);
 
-    rfs::platform_log("ravenfs sink: log persisted name=%s size=%lu xxh64=%016lx",
-                      name, (unsigned long)written, (unsigned long)digest);
+    rfs::platform_log("ravenfs sink: log persisted path=%s size=%lu xxh64=%016lx",
+                      path, (unsigned long)written, (unsigned long)digest);
     return 0;
 }
