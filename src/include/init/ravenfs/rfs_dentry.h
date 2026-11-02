@@ -8,12 +8,13 @@
  *   · 单线程、同步、无锁；错误一律走 RC_*，不自造错误码。
  *
  * 范围（draft §2 W3 / §4，不得自行扩大）：
- *   · 只支持**根目录**（RFS_ROOT_INODE_IDX）下的**单个文件名**——路径允许带一个
- *     前导 '/'（"/init.log"），解析后剩下的就是 dentry 名字（"init.log"）；
- *     再含 '/'（嵌套目录）→ RC_ERR_NAME_INVALID（与 god name_check_create 同码）；
+ *   · **根目录 + 根下一级子目录**（2026-11-02 放开）：路径 `[/]<name>` 或
+ *     `[/]<dir>/<name>`；再深的嵌套 → RC_ERR_NAME_INVALID。子目录必须已存在
+ *     （造目录用 `dentry_mkdir`，同样只支持一级），且其名字数据面必须是空态
+ *     （见 rfs_dentry.cpp `resolve_dir`）；
  *   · 目录树是**任意深度**的 dentry B+tree（126 阶：127 槽含瞬时槽），根可以是
  *     叶也可以是内节点；叶满（有效 126）插入 → 叶分裂 → 父满继续向上 →
- *     根分裂时建新根内节点并更新根目录 inode 的 data_root；
+ *     根分裂时建新根内节点并更新**该目录** inode 的 data_root；
  *   · **读路径**（lookup / 全树校验）名字上限 RAVENFS_MAX_NAME_LEN(552)B：>40B
  *     的外置尾部经 `rfs_nameplane` 从目录名字数据面回读（W7.6，真实 god 卷
  *     必备）；**写路径**（create）只造 ≤40B 内联名，更长 → RC_ERR_NAME_LEN
@@ -94,25 +95,32 @@ uint64_t xxh64_digest(const xxh64_state* st);
 uint64_t dentry_name_hash(const char* name);
 
 /**
- * 根目录查找。
+ * 目录查找（根目录，或根下**一级**子目录）。
+ *
  * @param m        已挂载卷
- * @param path     根目录下文件名（可带一个前导 '/'）
+ * @param path     `[/]<name>` 或 `[/]<dir>/<name>`；更深的嵌套 → RC_ERR_NAME_INVALID
  * @param out_ino  命中时写 inode 索引；未命中不动
- * @return RC_OK（命中）/ RC_ERR_NOT_FOUND / RC_ERR_IO（节点块读失败）/
+ * @return RC_OK（命中）/ RC_ERR_NOT_FOUND（父目录或名字不存在）/ RC_ERR_IO /
  *         RC_ERR_STATE（参数为空、节点 magic/角色不符、条目 inode 越界、
- *         树成环/超深、名字面不变量/外置偏移异常）/ RC_ERR_NAME_INVALID
- *        （空名 / 嵌套路径）/ RC_ERR_NAME_LEN（> 552B）
+ *         树成环/超深、父条目不是 DIR、名字面不变量/外置偏移异常）/
+ *         RC_ERR_NAME_INVALID（空名 / 二级以上嵌套）/ RC_ERR_NAME_LEN（> 552B）/
+ *         RC_ERR_NOT_SUPPORTED（子目录带名字数据面：trimmed 只在 mount 里装了
+ *         root 的面，读不了别的目录的长名尾部）
  */
 int dentry_lookup(mount& m, const char* path, uint64_t* out_ino);
 
 /**
- * 在根目录「创建并插入」一个普通文件条目（trimmed 只建 REGULAR）。
+ * 「创建并插入」一个普通文件条目（trimmed 只建 REGULAR）。
+ *
+ * 父目录可以是根目录，也可以是根下已存在的一级子目录（2026-11-02 放开：
+ * init 日志要落到 `sparrowOS_logs/`）。子目录不存在 → RC_ERR_NOT_FOUND；
+ * 造目录用 dentry_mkdir。
  *
  * 流程：走到目标叶查重 → fr 分配 inode 槽 → 构造并写 inode
  *       （type=REGULAR、link_count=1、uid=gid=0、mode=0744、size=0、
  *        data_root=PTR_INVALID、inline_data 全零）→ 叶内插入；
  *       叶满（126+1）→ 叶分裂 → 父满继续向上 → 根分裂建新根并更新
- *       根 inode 的 data_root。
+ *       **父目录** inode 的 data_root。
  *
  * 失败原子性：任何一步失败都逆序回滚（free_inode 归还槽位；叶/父/新节点块
  * 复原或归还），残留为零。失败返回时 *out_ino 不动。
@@ -123,10 +131,24 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino);
  *         不到，树保持原状）/ RC_ERR_IO（inode 或节点块写失败，已回滚）/
  *         RC_ERR_STATE（参数/盘面状态异常）
  *
- * 注：owner（根目录）inode 的 **size 已维护**（W7.6：先计数落盘 → 再提交条目，
- *     失败复位）；link_count 只在建子目录时变，trimmed 无 mkdir ⇒ 不动。
+ * 注：owner（父目录）inode 的 **size 已维护**（W7.6：先计数落盘 → 再提交条目，
+ *     失败复位）；父目录的 link_count 只在 dentry_mkdir 里变。
  */
 int dentry_create(mount& m, const char* path, uint64_t* out_ino);
+
+/**
+ * 建目录（根下或一级子目录里；2026-11-02 新增，对齐 god ravenfs_mkdir）。
+ *
+ * 形态：新 inode type=DIR、link_count=2、size=0、ddentry 树根 = 新建的空根叶；
+ *       名字数据面两棵树置空态（ctl=INACTIVE / piece_count=0 / 区间表清零）；
+ *       空根叶 count=0 / root=1 / "."=自身 inum / ".."=父目录 inum；
+ *       父目录 size++ 且 link_count++。
+ *
+ * @return RC_OK（*out_ino = 新目录 inode）/ RC_ERR_EXIST / RC_ERR_NAME_LEN
+ *         （> 40B）/ RC_ERR_NO_INODE / RC_ERR_NO_BLOCK / RC_ERR_IO /
+ *         RC_ERR_STATE；失败时目录条目与已分配槽位/块全部回滚。
+ */
+int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino);
 
 /**
  * 调试口（自测 / 报告用，不构成盘面契约）：树高。

@@ -39,7 +39,8 @@
  *   · path 是“相对本卷根”的绝对路径，必须以 '/' 开头。
  *   · 已存在 → 打开；不存在 → 在父目录创建 REGULAR。
  *     创建属性固定：uid = gid = 0（root），mode = 0744，link_count = 1。
- *   · 不建目录：路径里的父目录必须已存在（v1 无 mkdir）。
+ *   · 不建目录：路径里的父目录必须已存在（`mkdir()` 走 rfs::dentry_mkdir，
+ *     支持根下与一级子目录；v1 不做更深的层级）。
  *   · open 本身不截断；覆盖旧文件请显式 truncate(file, 0)。
  *   · 最终分量是目录 → -RC_ERR_IS_DIR；名字含 '/'、空名、"." / ".." →
  *     -RC_ERR_NAME_INVALID；名字超长 → -RC_ERR_NAME_LEN。
@@ -109,6 +110,18 @@ public:
      * 落盘（否则 dentry 指向未初始化槽）；之后的更新由 close 提交。
      */
     living_file_t open(const char* path);
+
+    /**
+     * 建目录（幂等）：已存在且是目录 → 0；不存在 → 建（根下或一级子目录里，
+     * 见 rfs::dentry_mkdir）；同名非目录 → -RC_ERR_STATE。
+     *
+     * 为什么要它：init 日志落到 `sparrowOS_logs/`，而换盘 / 重新 mkfs 之后
+     * 卷上没有这个目录。让 sink「缺了就建」比让宿主先挂载建目录更符合
+     * 「一步到位」。
+     *
+     * @return 0 = 目录就绪；负数 = -RC_ERR_*（失败时盘上无残留，见 dentry_mkdir）
+     */
+    int mkdir(const char* path);
 
     /**
      * 关闭：把句柄里的 inode（size / data_root / inline_data …）写回盘，

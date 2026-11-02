@@ -374,6 +374,27 @@ int64_t ravenfs_entity_t::lseek(living_file_t file, int64_t offset, int whence)
     return (int64_t)next;
 }
 
+int ravenfs_entity_t::mkdir(const char* path)
+{
+    if (mnt_ == nullptr) return -RC_ERR_STATE;
+    if (path == nullptr) return -RC_ERR_STATE;
+
+    uint64_t ino = 0;
+    int rc = rfs::dentry_lookup(*mnt_, path, &ino);
+    if (rc == RC_OK) {
+        /* 已存在：确认是目录再放行（同名普通文件 / 悬空条目都不当目录用） */
+        raven_Inode_t in{};
+        if (!rfs::inode_read(*mnt_, ino, &in)) return -RC_ERR_IO;
+        if (RFS_INO1_GET_TYPE(in.word1) != INODE_TYPE_DIR) return -RC_ERR_STATE;
+        return 0;
+    }
+    if (rc != RC_ERR_NOT_FOUND) return -rc;
+
+    rc = rfs::dentry_mkdir(*mnt_, path, &ino);
+    if (rc == RC_ERR_EXIST) return 0;      /* 并发/重试：已存在即可 */
+    return (rc == RC_OK) ? 0 : -rc;
+}
+
 int ravenfs_entity_t::sync()
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;

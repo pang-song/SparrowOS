@@ -549,10 +549,12 @@ void w3_suite(rfs::mount& m)
         for (int i = 0; i < 41; ++i) long_name[i] = 'x';
         long_name[41] = '\0';
         const bool e1 = rfs::dentry_create(m, long_name, &ino2) == RC_ERR_NAME_LEN;
-        const bool e2 = rfs::dentry_create(m, "a/b", &ino2) == RC_ERR_NAME_INVALID;
+        const bool e2 = rfs::dentry_create(m, "a/b/c", &ino2) == RC_ERR_NAME_INVALID;
         const bool e3 = rfs::dentry_create(m, "/", &ino2) == RC_ERR_NAME_INVALID;
-        w3_check(e1 && e2 && e3 && m.fr_alloc_.free_inodes() == free0 - 1,
-                 "e. 41B→NAME_LEN / 嵌套→NAME_INVALID / 空→NAME_INVALID（零副作用）");
+        /* 一级嵌套现在合法：父目录 "a" 不存在 ⇒ NOT_FOUND（不是 NAME_INVALID） */
+        const bool e4 = rfs::dentry_create(m, "a/b", &ino2) == RC_ERR_NOT_FOUND;
+        w3_check(e1 && e2 && e3 && e4 && m.fr_alloc_.free_inodes() == free0 - 1,
+                 "e. 41B→NAME_LEN / 二级嵌套→NAME_INVALID / 空→NAME_INVALID / 缺父→NOT_FOUND");
     }
 
     /* f. 填满根叶（上限 126；已用 1）→ 再插触发叶分裂 + 建新根（W3 多级树） */
@@ -604,6 +606,165 @@ void w3_suite(rfs::mount& m)
             m2.shutdown();
         }
         w3_check(sync_ok && boot_ok && hit, "g. sync + 重挂载：dentry/inode 持久化");
+    }
+}
+
+} // namespace
+
+/* ════════════════════════════════════════════════════════════════
+ * W3d 套件：一级子目录（mkdir / 子目录内 create / 子目录树分裂 / 持久化）
+ * 要求 fresh 卷；`selftest <img> w3d`。
+ *
+ * 为什么单独一套：init 日志现在落到卷内 `sparrowOS_logs/`，这条路径上
+ * 「目录 inode 的 data_root 会随子目录树分裂被改写」是最容易写错的地方
+ * （写错 = 目录内容整体丢失，而根目录的日志看起来一切正常）。
+ * ════════════════════════════════════════════════════════════════ */
+namespace {
+
+int g_w3d_fail = 0;
+
+void w3d_check(bool ok, const char* what)
+{
+    printf("[W3d] %-64s %s\n", what, ok ? "PASS" : "FAIL");
+    if (!ok) ++g_w3d_fail;
+}
+
+bool inode_is_dir(rfs::mount& m, uint64_t ino, raven_Inode_t* out)
+{
+    raven_Inode_t in{};
+    if (!rfs::inode_read(m, ino, &in)) return false;
+    if (out != nullptr) *out = in;
+    return RFS_INO1_GET_TYPE(in.word1) == INODE_TYPE_DIR;
+}
+
+void w3d_suite(rfs::mount& m)
+{
+    printf("== W3d 套件（一级子目录 / mkdir）==\n");
+
+    raven_Inode_t root_before{};
+    const bool root_read = rfs::inode_read(m, RFS_ROOT_INODE_IDX, &root_before);
+
+    /* a. mkdir 根下 → DIR inode，POSIX 计数正确，父目录 size/link_count 各 +1 */
+    uint64_t dino = 0;
+    int rc = rfs::dentry_mkdir(m, "/sparrowOS_logs", &dino);
+    raven_Inode_t din{};
+    const bool dir_ok = (rc == RC_OK) && inode_is_dir(m, dino, &din) &&
+                        din.link_count == 2 && din.size == 0 &&
+                        din.data_root != PTR_INVALID;
+    uint64_t hit = 0;
+    const bool hit_ok = rfs::dentry_lookup(m, "/sparrowOS_logs", &hit) == RC_OK && hit == dino;
+    raven_Inode_t root_after{};
+    const bool cnt_ok = rfs::inode_read(m, RFS_ROOT_INODE_IDX, &root_after) &&
+                        root_after.size == root_before.size + 1 &&
+                        root_after.link_count == root_before.link_count + 1;
+    printf("     a: dino=%lu link=%u size=%lu tree_root=%lu\n",
+           (unsigned long)dino, din.link_count, (unsigned long)din.size,
+           (unsigned long)din.data_root);
+    w3d_check(root_read && dir_ok && hit_ok && cnt_ok,
+              "a. mkdir /sparrowOS_logs → DIR/link=2/size=0，父 size+1 link+1");
+
+    /* b. 重名 mkdir → EXIST */
+    {
+        uint64_t x = 0;
+        const uint64_t free0 = m.fr_alloc_.free_inodes();
+        const bool ok = rfs::dentry_mkdir(m, "sparrowOS_logs", &x) == RC_ERR_EXIST &&
+                        m.fr_alloc_.free_inodes() == free0;
+        w3d_check(ok, "b. 重名 mkdir → EXIST（零副作用）");
+    }
+
+    /* c. 子目录内 create + lookup；根目录里不该有同名条目（目录隔离） */
+    uint64_t fino = 0;
+    rc = rfs::dentry_create(m, "/sparrowOS_logs/init_log_deadbeef.log", &fino);
+    {
+        uint64_t a = 0, b = 0;
+        const bool ok = (rc == RC_OK) &&
+                        rfs::dentry_lookup(m, "/sparrowOS_logs/init_log_deadbeef.log", &a) == RC_OK &&
+                        a == fino &&
+                        rfs::dentry_lookup(m, "/init_log_deadbeef.log", &b) == RC_ERR_NOT_FOUND;
+        raven_Inode_t fi{};
+        const bool reg = rfs::inode_read(m, fino, &fi) &&
+                         RFS_INO1_GET_TYPE(fi.word1) == INODE_TYPE_REGULAR;
+        w3d_check(ok && reg, "c. 子目录 create/lookup 命中，根目录看不到同一名字");
+    }
+
+    /* d. 父目录不存在 → NOT_FOUND 且零副作用 */
+    {
+        const uint64_t free0 = m.fr_alloc_.free_inodes();
+        uint64_t x = 0;
+        const bool ok = rfs::dentry_create(m, "/nope/x.log", &x) == RC_ERR_NOT_FOUND &&
+                        m.fr_alloc_.free_inodes() == free0;
+        w3d_check(ok, "d. 父目录不存在 → NOT_FOUND（零副作用）");
+    }
+
+    /* e. 子目录树分裂：126 条 → 再插 1 条触发叶分裂 + 新根，
+     *    子目录 inode 的 data_root（ddentry 树根）必须被改写，且全命中 */
+    {
+        raven_Inode_t d0{};
+        (void)rfs::inode_read(m, dino, &d0);
+        const uint64_t old_root = d0.data_root;
+
+        char nm[64];
+        int made = 0;
+        for (uint32_t i = 1; i + 1 <= rfs::dentry_leaf_entries_max; ++i) {
+            __builtin_snprintf(nm, sizeof(nm), "/sparrowOS_logs/f%u", (unsigned)i);
+            uint64_t x = 0;
+            if (rfs::dentry_create(m, nm, &x) == RC_OK) ++made;
+        }
+        uint64_t ovf = 0;
+        const int rc_ovf = rfs::dentry_create(m, "/sparrowOS_logs/overflow", &ovf);
+
+        bool all_hit = true;
+        for (uint32_t i = 1; i + 1 <= rfs::dentry_leaf_entries_max && all_hit; ++i) {
+            __builtin_snprintf(nm, sizeof(nm), "/sparrowOS_logs/f%u", (unsigned)i);
+            uint64_t y = 0;
+            all_hit = rfs::dentry_lookup(m, nm, &y) == RC_OK;
+        }
+        uint64_t probe = 0;
+        all_hit = all_hit && rfs::dentry_lookup(m, "/sparrowOS_logs/overflow", &probe) == RC_OK &&
+                  probe == ovf;
+
+        raven_Inode_t d1{};
+        const bool root_moved = rfs::inode_read(m, dino, &d1) &&
+                                d1.data_root != old_root && d1.data_root != PTR_INVALID;
+        /* 根目录的树根不该被这次分裂动到（隔离性） */
+        raven_Inode_t r2{};
+        const bool root_untouched = rfs::inode_read(m, RFS_ROOT_INODE_IDX, &r2) &&
+                                    r2.data_root == root_after.data_root;
+        printf("     e: 子目录树根 %lu → %lu, made=%d entries=%lu\n",
+               (unsigned long)old_root, (unsigned long)d1.data_root, made,
+               (unsigned long)d1.size);
+        w3d_check(rc_ovf == RC_OK && all_hit && root_moved && root_untouched,
+                  "e. 子目录叶满分裂：目录 inode 的树根改写、根目录树根不动、全命中");
+    }
+
+    /* f. 再建一个目录并往里写：验证 mkdir 在「已有分裂过的兄弟目录」下也正常 */
+    {
+        uint64_t d2 = 0;
+        uint64_t f2 = 0;
+        const bool ok = rfs::dentry_mkdir(m, "/sparrowOS_logs_old", &d2) == RC_OK &&
+                        rfs::dentry_create(m, "/sparrowOS_logs_old/init_log_1.log", &f2) == RC_OK;
+        uint64_t a = 0;
+        w3d_check(ok && rfs::dentry_lookup(m, "/sparrowOS_logs_old/init_log_1.log", &a) == RC_OK &&
+                  a == f2, "f. 第二个目录 + 其下 create（兄弟目录互不影响）");
+    }
+
+    /* g. sync + 重挂载：目录与文件都还在（持久化） */
+    {
+        const bool sync_ok = (m.fr_alloc_.sync() == RC_OK);
+        rfs::mount m2;
+        int r2 = -1;
+        const bool boot_ok = m2.boot(m.io_.dev(), &r2) && r2 == RC_OK;
+        bool ok = false;
+        if (boot_ok) {
+            uint64_t d = 0, f = 0;
+            raven_Inode_t di{};
+            ok = rfs::dentry_lookup(m2, "/sparrowOS_logs", &d) == RC_OK &&
+                 inode_is_dir(m2, d, &di) &&
+                 rfs::dentry_lookup(m2, "/sparrowOS_logs/overflow", &f) == RC_OK &&
+                 rfs::dentry_lookup(m2, "/sparrowOS_logs_old/init_log_1.log", &f) == RC_OK;
+            m2.shutdown();
+        }
+        w3d_check(sync_ok && boot_ok && ok, "g. sync + 重挂载：子目录及其文件持久化");
     }
 }
 
@@ -4218,6 +4379,16 @@ int main(int argc, char** argv)
                geom_ok ? "PASS" : "FAIL",
                (g_w3b_fail == 0) ? "PASS" : "FAIL");
         return (res == RC_OK && geom_ok && g_w3b_fail == 0) ? 0 : 1;
+    }
+
+    /* ── W3d 子模式：fresh 卷上一级子目录（mkdir / 子目录内 create / 分裂）── */
+    if (argc > 2 && __builtin_strcmp(argv[2], "w3d") == 0) {
+        if (geom_ok) w3d_suite(m); else ++g_w3d_fail;
+        m.shutdown();
+        printf("== 结果: res=%d geom=%s w3d=%s ==\n", res,
+               geom_ok ? "PASS" : "FAIL",
+               (g_w3d_fail == 0) ? "PASS" : "FAIL");
+        return (res == RC_OK && geom_ok && g_w3d_fail == 0) ? 0 : 1;
     }
 
     /* ── W3c 子模式：fresh 卷上分裂/根生长确定性覆盖（自造满叶/满内节点）── */

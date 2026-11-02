@@ -102,31 +102,83 @@ uint64_t name_length(const char* s)
 }
 
 /**
- * 解析「根目录下单个文件名」。允许一个前导 '/'；其余任何 '/' 都是嵌套路径
- * （trimmed 不做），按 god name_check_create 的 fs 级把关报 NAME_INVALID。
+ * 路径解析：最多两级 —— [/]<dir>/<name> 或 [/]<name>。
  *
- * W7.6：**读路径**（lookup）接受到 RAVENFS_MAX_NAME_LEN(552)——真实卷上有
- * 长名条目，必须能按完整名字命中；**写路径**（create）另行限制为内联上限
- * 40B（trimmed 不实现名字数据面分配端）。
+ * 为什么要放开一级子目录（2026-11-02）：designer 要求 init 日志落到卷内
+ * `sparrowOS_logs/` 而不是污染卷根。trimmed 移植此前只认根目录（路径里出现
+ * 第二个 '/' 直接 RC_ERR_NAME_INVALID）；现在允许**一个**中间目录，更深的
+ * 嵌套仍然拒绝——多级解析要连带移植父目录链的名字数据面，不在本轮范围。
+ *
+ * 名字长度：读路径接受 RAVENFS_MAX_NAME_LEN(552)；写路径（create）另外限制到
+ * 内联上限 40B（trimmed 不实现名字数据面分配端）。
  */
-int parse_root_name(const char* path, const char** name, uint32_t* name_len)
+struct parsed_path {
+    const char* dir;        ///< nullptr = 根目录
+    uint32_t    dir_len;
+    const char* name;
+    uint32_t    name_len;
+};
+
+int parse_path(const char* path, parsed_path* out)
 {
-    if (path == nullptr || name == nullptr || name_len == nullptr) return RC_ERR_STATE;
+    if (path == nullptr || out == nullptr) return RC_ERR_STATE;
 
     const char* p = path;
     if (*p == '/') ++p;
     if (*p == '\0') return RC_ERR_NAME_INVALID;          /* "" 或 "/"：空名 */
 
-    const uint64_t n = name_length(p);
-    if (n > RAVENFS_MAX_NAME_LEN) return RC_ERR_NAME_LEN;
-    for (uint64_t i = 0; i < n; ++i) {
-        if (p[i] == '/') return RC_ERR_NAME_INVALID;     /* 嵌套目录：不支持 */
+    /* 找第一个 '/'：有 = 一级子目录；其后再有 '/' = 更深的嵌套，拒绝 */
+    const char* slash = nullptr;
+    for (const char* q = p; *q != '\0'; ++q) {
+        if (*q == '/') { slash = q; break; }
     }
 
-    *name = p;
-    *name_len = (uint32_t)n;
+    if (slash == nullptr) {
+        const uint64_t n = name_length(p);
+        if (n > RAVENFS_MAX_NAME_LEN) return RC_ERR_NAME_LEN;
+        out->dir = nullptr;
+        out->dir_len = 0;
+        out->name = p;
+        out->name_len = (uint32_t)n;
+        return RC_OK;
+    }
+
+    const uint64_t dlen = (uint64_t)(slash - p);
+    if (dlen == 0) return RC_ERR_NAME_INVALID;           /* "//x" / "/x" 之外的空段 */
+    if (dlen > RAVENFS_MAX_NAME_LEN) return RC_ERR_NAME_LEN;
+
+    const char* q = slash + 1;
+    if (*q == '\0') return RC_ERR_NAME_INVALID;          /* "dir/" 空尾 */
+    const uint64_t nlen = name_length(q);
+    if (nlen > RAVENFS_MAX_NAME_LEN) return RC_ERR_NAME_LEN;
+    for (uint64_t i = 0; i < nlen; ++i) {
+        if (q[i] == '/') return RC_ERR_NAME_INVALID;     /* 二级以上嵌套：不支持 */
+    }
+
+    out->dir = p;
+    out->dir_len = (uint32_t)dlen;
+    out->name = q;
+    out->name_len = (uint32_t)nlen;
     return RC_OK;
 }
+
+/**
+ * 一个目录的定位结果：它的 inode 编号 + 它自己那棵 dentry 树的根块号。
+ * 根目录 = {RFS_ROOT_INODE_IDX, g.root_dentry_blk}，与放开子目录前的行为等价。
+ *
+ * 子目录的前置条件（不满足就明确拒绝，绝不猜）：
+ *   · 该条目必须指向 DIR 型 inode，且 data_root（= ddentry_Bptree_root）有效；
+ *   · 该目录的名字数据面必须是**空态**（RFS_ND_CTL_INACTIVE）——trimmed 只把
+ *     root 的 name_plane 装进了 mount，子目录里的 >40B 长名没有数据面可读，
+ *     强行解析会读到 root 的面（错目录）。空态则所有条目都是 ≤40B 内联名，
+ *     比较逻辑不碰数据面。
+ */
+struct dir_ref {
+    uint64_t ino;
+    uint64_t tree_root;
+};
+
+int resolve_dir(mount& m, const parsed_path& pp, dir_ref* dir);
 
 /* 叶内条目搬移（替换 __builtin_memmove：init.elf 无 libc，memmove 会落成
  * 未定义符号）。字节级、方向按重叠关系选择；叶缓冲 ≤8K，成本可忽略。 */
@@ -823,7 +875,8 @@ int refresh_hint_chain(mount& m, dend_journal& jr, const dentry_trace& tr, const
  *       节点原貌的回滚由调用方 jr.rollback() 统一做。
  */
 int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
-                  uint8_t* leaf_buf, uint32_t leaf_count, uint64_t* new_root_out)
+                  uint8_t* leaf_buf, uint32_t leaf_count, uint64_t* new_root_out,
+                  const dir_ref& dir)
 {
     const uint32_t leaf_level = tr.depth - 1;
 
@@ -852,17 +905,18 @@ int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
     } reps[dentry_max_levels];
     uint32_t nrep = 0;
 
-    const uint64_t saved_root = m.g.root_dentry_blk;
+    const uint64_t saved_root = dir.tree_root;
 
     /* 失败收尾：inode（若已提交）→ 子节点父指针 → 归还预算池 */
     auto fail = [&](int err, bool inode_committed) -> int {
         if (inode_committed) {
             raven_Inode_t in{};
-            if (inode_read(m, RFS_ROOT_INODE_IDX, &in)) {
+            if (inode_read(m, dir.ino, &in)) {
                 in.data_root = saved_root;
-                (void)inode_write(m, RFS_ROOT_INODE_IDX, in);
+                (void)inode_write(m, dir.ino, in);
             }
-            m.g.root_dentry_blk = saved_root;
+            /* 根目录的树根在 mount 里也有一份内存镜像；子目录只在盘上 */
+            if (dir.ino == RFS_ROOT_INODE_IDX) m.g.root_dentry_blk = saved_root;
         }
         for (uint32_t i = nrep; i > 0; --i)
             reparent_undo(m, reps[i - 1].sib, reps[i - 1].victim);
@@ -1006,14 +1060,14 @@ int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
         --level;
     }
 
-    /* ④ 新根（内节点，root=1，ptr = 根 inode 编号 0）+ 继承旧根 '..' */
+    /* ④ 新根（内节点，root=1，ptr = 目录 inode 编号）+ 继承旧根 '..' */
     uint8_t* root_buf = root_slot.get();
     if (root_buf == nullptr) return fail(RC_ERR_STATE, false);
     if (used >= tr.depth + 1 || pool.blk[used] != root_reserved)
         return fail(RC_ERR_STATE, false);
     ++used;
 
-    node_meta_init(root_buf, 2, true, true, RFS_ROOT_INODE_IDX);
+    node_meta_init(root_buf, 2, true, true, dir.ino);
     auto* nr = reinterpret_cast<Bptree_ddentry_inner_node_t*>(root_buf);
     nr->meta.ptrs[1].v = dotdot;
     nr->hints[0].hash_max = low_max;
@@ -1022,13 +1076,13 @@ int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
     RFS_PTR_SET_ADDR(nr->hints[1].sub_ptr, sib_blk);
     if (!m.io_.write_piece(root_reserved, root_buf)) return fail(RC_ERR_IO, false);
 
-    /* ⑤ 提交：根 inode 的 data_root = 新根（dir 视图的 ddentry_Bptree_root 同址） */
+    /* ⑤ 提交：目录 inode 的 data_root = 新根（dir 视图的 ddentry_Bptree_root 同址） */
     raven_Inode_t ri{};
-    if (!inode_read(m, RFS_ROOT_INODE_IDX, &ri)) return fail(RC_ERR_IO, false);
+    if (!inode_read(m, dir.ino, &ri)) return fail(RC_ERR_IO, false);
     raven_Inode_t ri_new = ri;
     ri_new.data_root = root_reserved;
-    if (!inode_write(m, RFS_ROOT_INODE_IDX, ri_new)) return fail(RC_ERR_IO, false);
-    m.g.root_dentry_blk = root_reserved;
+    if (!inode_write(m, dir.ino, ri_new)) return fail(RC_ERR_IO, false);
+    if (dir.ino == RFS_ROOT_INODE_IDX) m.g.root_dentry_blk = root_reserved;
 
     /* ⑥ 旧根标记清理：去 root 标志、parent_ptr 指回新根 */
     {
@@ -1043,18 +1097,67 @@ int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
     return RC_OK;
 }
 
+/**
+ * 解析 pp.dir 指向的子目录（pp.dir == nullptr 时就是根目录）。
+ * 位置要求：必须在 tree_walk 定义之后（本函数用到它）。
+ */
+int resolve_dir(mount& m, const parsed_path& pp, dir_ref* dir)
+{
+    if (dir == nullptr) return RC_ERR_STATE;
+
+    dir->ino = RFS_ROOT_INODE_IDX;
+    dir->tree_root = m.g.root_dentry_blk;
+    if (pp.dir == nullptr) return RC_OK;
+
+    /* dentry_name_hash 只收 NUL 结尾的名字；路径分量不是，先拷进定长缓冲 */
+    char comp[RAVENFS_MAX_NAME_LEN + 1];
+    for (uint32_t i = 0; i < pp.dir_len; ++i) comp[i] = pp.dir[i];
+    comp[pp.dir_len] = '\0';
+
+    node_slot nb;
+    uint8_t* buf = nb.get();
+    if (buf == nullptr) return RC_ERR_STATE;
+
+    dentry_trace tr;
+    uint32_t count = 0;
+    int rc = tree_walk(m, m.g.root_dentry_blk, dentry_name_hash(comp), comp, pp.dir_len,
+                       &tr, buf, &count);
+    if (rc != RC_OK) return rc;
+    if (!tr.leaf_hit) return RC_ERR_NOT_FOUND;
+    if (tr.leaf_ino >= m.inode_count()) return RC_ERR_STATE;
+
+    raven_Inode_t in{};
+    if (!inode_read(m, tr.leaf_ino, &in)) return RC_ERR_IO;
+    if (RFS_INO1_GET_TYPE(in.word1) != INODE_TYPE_DIR) return RC_ERR_STATE;
+
+    const auto* din = reinterpret_cast<const raven_dir_Inode_t*>(&in);
+    if (din->name_data_ctl != RFS_ND_CTL_INACTIVE) {
+        rfs::platform_log("rfs_dentry: 子目录 %s 带名字数据面，"
+                          "trimmed 不支持在其下解析长名", comp);
+        return RC_ERR_NOT_SUPPORTED;
+    }
+    if (in.data_root == PTR_INVALID) return RC_ERR_STATE;
+
+    dir->ino = tr.leaf_ino;
+    dir->tree_root = in.data_root;
+    return RC_OK;
+}
+
 } // namespace
 
 /* ════════════════════════════════════════════════════════════════
- * 根目录 lookup
+ * 目录 lookup（根目录 / 一级子目录）
  * ════════════════════════════════════════════════════════════════ */
 int dentry_lookup(mount& m, const char* path, uint64_t* out_ino)
 {
     if (out_ino == nullptr) return RC_ERR_STATE;
 
-    const char* name = nullptr;
-    uint32_t name_len = 0;
-    int rc = parse_root_name(path, &name, &name_len);
+    parsed_path pp{};
+    int rc = parse_path(path, &pp);
+    if (rc != RC_OK) return rc;
+
+    dir_ref dir{};
+    rc = resolve_dir(m, pp, &dir);
     if (rc != RC_OK) return rc;
 
     node_slot nb;
@@ -1063,8 +1166,8 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino)
 
     dentry_trace tr;
     uint32_t count = 0;
-    rc = tree_walk(m, m.g.root_dentry_blk, dentry_name_hash(name), name, name_len, &tr, buf,
-                   &count);
+    rc = tree_walk(m, dir.tree_root, dentry_name_hash(pp.name), pp.name, pp.name_len,
+                   &tr, buf, &count);
     if (rc != RC_OK) return rc;
     if (!tr.leaf_hit) return RC_ERR_NOT_FOUND;
 
@@ -1076,20 +1179,32 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino)
 }
 
 /* ════════════════════════════════════════════════════════════════
- * 根目录 insert（含分裂 / 根生长）+ 建 inode 的 guard/回滚
+ * 目录 insert（含分裂 / 根生长）+ 建 inode 的 guard/回滚
+ *
+ * 支持两级路径：[/]<name>（根目录）与 [/]<dir>/<name>（一级子目录）。
+ * 子目录的 dir_ref 由 resolve_dir 给出，剩下的全部逻辑与根目录一致 ——
+ * 唯一的差别是「目录 inode」和「树根块号」来自 dir_ref，而不是 mount 里的
+ * 根目录镜像。
  * ════════════════════════════════════════════════════════════════ */
 int dentry_create(mount& m, const char* path, uint64_t* out_ino)
 {
     if (out_ino == nullptr) return RC_ERR_STATE;
 
-    const char* name = nullptr;
-    uint32_t name_len = 0;
-    int rc = parse_root_name(path, &name, &name_len);
+    parsed_path pp{};
+    int rc = parse_path(path, &pp);
     if (rc != RC_OK) return rc;
+    const char* name = pp.name;
+    const uint32_t name_len = pp.name_len;
 
     /* 写路径：trimmed 只造内联名（≤40B）。>40B 需要名字数据面**分配**（fr 树 /
      * grow / 尾部写入），不在本轮范围——显式 NAME_LEN，绝不写坏既有长名卷。 */
     if (name_len > DENTRY_INLINE_NAME_MAX) return RC_ERR_NAME_LEN;
+
+    /* 父目录：根目录或一级子目录。子目录不存在 → NOT_FOUND（本层不造目录，
+     * 见 dentry_mkdir）。 */
+    dir_ref dir{};
+    rc = resolve_dir(m, pp, &dir);
+    if (rc != RC_OK) return rc;
 
     /* ── 1. 走到目标叶并做零副作用拒绝：重名 ── */
     node_slot nb;
@@ -1098,7 +1213,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
 
     dentry_trace tr;
     uint32_t count = 0;
-    rc = tree_walk(m, m.g.root_dentry_blk, dentry_name_hash(name), name, name_len, &tr, buf,
+    rc = tree_walk(m, dir.tree_root, dentry_name_hash(name), name, name_len, &tr, buf,
                    &count);
     if (rc != RC_OK) return rc;
     if (tr.leaf_hit) return RC_ERR_EXIST;
@@ -1144,21 +1259,21 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     }
     leaf_insert_entry(leaf, count, tr.child_idx[leaf_level], hash, ino, name, name_len);
 
-    /* ── 5. owner（root 目录）计数 guard：size++ **先于**条目提交 ──
+    /* ── 5. owner（目标目录）计数 guard：size++ **先于**条目提交 ──
      * god dentry_insert_delete.cpp:203-214 对位（size 覆盖全部条目；只有 DIR 型
      * 条目才 link_count++，trimmed 只建 REGULAR ⇒ 只动 size）。
      * 为什么先写：条目一旦落盘就是可见事实；若计数写失败再回头撤条目，分裂路径
      * 已经提交了新节点/新根，无法干净撤销。故按 guard 纪律：计数先落、失败即
      * 归还 inode 槽且树零改动；后续任何失败都把计数写回原值。 */
     raven_Inode_t dir0{};
-    if (!inode_read(m, RFS_ROOT_INODE_IDX, &dir0)) {
+    if (!inode_read(m, dir.ino, &dir0)) {
         (void)m.fr_alloc_.free_inode(ino);
         return RC_ERR_IO;
     }
     {
         raven_Inode_t d1 = dir0;
         ++d1.size;
-        if (!inode_write(m, RFS_ROOT_INODE_IDX, d1)) {
+        if (!inode_write(m, dir.ino, d1)) {
             (void)m.fr_alloc_.free_inode(ino);
             return RC_ERR_IO;
         }
@@ -1167,7 +1282,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     /* 条目提交失败：树回滚 + 计数复位 + inode 槽归还（顺序与建树相反） */
     auto fail_after_dir = [&](int code) -> int {
         jr.rollback(m);                                            /* 叶/父恢复原貌 */
-        if (!inode_write(m, RFS_ROOT_INODE_IDX, dir0)) return RC_ERR_IO;
+        if (!inode_write(m, dir.ino, dir0)) return RC_ERR_IO;
         (void)m.fr_alloc_.free_inode(ino);
         return code;
     };
@@ -1178,7 +1293,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
         if (rc != RC_OK) return fail_after_dir(rc);
     } else {
         /* 叶满：127 条瞬时态 → 分裂级联（新节点先分配、失败树零改动） */
-        rc = split_cascade(m, jr, tr, buf, count + 1, nullptr);
+        rc = split_cascade(m, jr, tr, buf, count + 1, nullptr, dir);
         if (rc != RC_OK) return fail_after_dir(rc);
     }
 
@@ -1187,8 +1302,164 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
 }
 
 /* ════════════════════════════════════════════════════════════════
- * 调试口：树高 / 全树统计（自测与报告用，不构成盘面契约）
- * ════════════════════════════════════════════════════════════════ */
+ * 建目录（根下或一级子目录里）：mkdir 的最小实现
+ *
+ * 为什么需要：init 日志要落到卷内子目录（`sparrowOS_logs/`），而卷上未必
+ * 已经有它 —— 换块盘、用 mkfs 重做卷之后都没有。不做 mkdir 就得让人先挂载
+ * 建目录，等于把「一步到位」推回给运维。
+ *
+ * 形态对齐 god `ravenfs_mkdir`（linux/dentry.c:300-430）：
+ *   · 新目录 inode：TYPE=DIR、link_count=2（空目录，POSIX）、size=0、
+ *     ddentry_Bptree_root = 新根叶；
+ *   · 名字数据面两棵树**空态**（ctl = INACTIVE、piece_count = PACK(0)、区间表清零）
+ *     —— memset 0 在这里是雷：0 是合法块号；
+ *   · 空根叶：count=0、root=1、ptr=自身 inum（"."）、ptrs[1]=".."=父目录 inum、
+ *     ptrs[0]/[2]=MASK52；
+ *   · 父目录计数：size++（条目数）；新条目指向 DIR ⇒ link_count++（D-12）。
+ *
+ * 提交顺序（失败逆序回滚，绝不留半形）：
+ *   fr 扣槽 → 新根叶块（2×4K，8K 对齐）→ 写根叶 → 写新 inode → 父计数 → 插条目。
+ */
+int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
+{
+    if (out_ino == nullptr) return RC_ERR_STATE;
+
+    parsed_path pp{};
+    int rc = parse_path(path, &pp);
+    if (rc != RC_OK) return rc;
+    const char* name = pp.name;
+    const uint32_t name_len = pp.name_len;
+
+    /* 名字数据面分配端未移植 ⇒ 只支持内联名（与 create 同一道闸） */
+    if (name_len > DENTRY_INLINE_NAME_MAX) return RC_ERR_NAME_LEN;
+
+    dir_ref parent{};
+    rc = resolve_dir(m, pp, &parent);
+    if (rc != RC_OK) return rc;
+
+    /* ── 1. 走叶 + 重名拒绝（零副作用） ── */
+    node_slot nb;
+    uint8_t* buf = nb.get();
+    if (buf == nullptr) return RC_ERR_STATE;
+
+    dentry_trace tr;
+    uint32_t count = 0;
+    rc = tree_walk(m, parent.tree_root, dentry_name_hash(name), name, name_len,
+                   &tr, buf, &count);
+    if (rc != RC_OK) return rc;
+    if (tr.leaf_hit) return RC_ERR_EXIST;
+    const uint32_t leaf_level = tr.depth - 1;
+
+    /* ── 2. inode 槽 ── */
+    uint64_t ino = 0;
+    rc = m.alloc_inode(&ino);
+    if (rc != RC_OK) return rc;
+    if (ino == RFS_ROOT_INODE_IDX || ino >= m.inode_count()) {
+        (void)m.fr_alloc_.free_inode(ino);
+        return RC_ERR_STATE;
+    }
+
+    /* ── 3. 新目录的空根叶（先落盘，inode 才能引用它） ── */
+    uint64_t root_blk = 0;
+    rc = node_alloc(m, &root_blk);
+    if (rc != RC_OK) {
+        (void)m.fr_alloc_.free_inode(ino);
+        return rc;
+    }
+
+    node_slot leaf_slot;
+    uint8_t* lbuf = leaf_slot.get();
+    if (lbuf == nullptr) {
+        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.fr_alloc_.free_inode(ino);
+        return RC_ERR_STATE;
+    }
+    node_meta_init(lbuf, 0, false, true, ino);            /* count=0 / 叶 / 根 / "."=自身 */
+    {
+        auto* lf = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(lbuf);
+        RFS_PTR_SET_ADDR(lf->meta.ptrs[0], RFS_MASK52);
+        lf->meta.ptrs[1].v = RFS_PTR_PACK(0, parent.ino);  /* ".." = 父目录 inum */
+        RFS_PTR_SET_ADDR(lf->meta.ptrs[2], RFS_MASK52);
+    }
+    if (!m.io_.write_piece(root_blk, lbuf)) {
+        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.fr_alloc_.free_inode(ino);
+        return RC_ERR_IO;
+    }
+
+    /* ── 4. 新目录 inode（DIR 视图：名字数据面空态） ── */
+    raven_Inode_t in{};
+    RFS_INO1_SET_TYPE(in, INODE_TYPE_DIR);
+    in.uid        = 0;
+    in.gid        = 0;
+    in.link_count = 2;                                    /* 空目录 = 2（POSIX） */
+    RFS_MODE_XATTR_SET(in.mode_xattr, 0744, RFS_XATTR_NONE);
+    in.size      = 0;
+    in.data_root = root_blk;                              /* dir 视图：ddentry 树根 */
+    inode_touch_create(in);
+    {
+        auto* d = reinterpret_cast<raven_dir_Inode_t*>(&in);
+        d->name_data_ctl               = RFS_ND_CTL_INACTIVE;
+        d->name_data_piece_count       = RFS_ND_PIECE_PACK(0);
+        d->name_data_free_ranges_ctl   = RFS_ND_FR_CTL_INACTIVE;
+        d->name_data_free_ranges_count = 0;
+        __builtin_memset(d->possible_inline_free_ranges, 0,
+                         sizeof(d->possible_inline_free_ranges));
+    }
+    if (!inode_write(m, ino, in)) {
+        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.fr_alloc_.free_inode(ino);
+        return RC_ERR_IO;
+    }
+
+    /* ── 5. 父目录计数 guard：size++ 且 link_count++（新条目是 DIR） ── */
+    raven_Inode_t p0{};
+    if (!inode_read(m, parent.ino, &p0)) {
+        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.fr_alloc_.free_inode(ino);
+        return RC_ERR_IO;
+    }
+    {
+        raven_Inode_t p1 = p0;
+        ++p1.size;
+        ++p1.link_count;
+        if (!inode_write(m, parent.ino, p1)) {
+            (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+            (void)m.fr_alloc_.free_inode(ino);
+            return RC_ERR_IO;
+        }
+    }
+
+    /* ── 6. 条目插入（叶满则分裂）+ 任何失败逆序回滚 ── */
+    auto fail_after_dir = [&](int code) -> int {
+        if (!inode_write(m, parent.ino, p0)) return RC_ERR_IO;
+        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.fr_alloc_.free_inode(ino);
+        return code;
+    };
+
+    auto* leaf = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(buf);
+    const uint64_t hash = dentry_name_hash(name);
+    dend_journal jr;
+    if (!jr.record(tr.blocks[leaf_level], buf)) return fail_after_dir(RC_ERR_STATE);
+
+    leaf_insert_entry(leaf, count, tr.child_idx[leaf_level], hash, ino, name, name_len);
+
+    if (count + 1 <= dentry_leaf_entries_max) {
+        if (!m.io_.write_piece(tr.blocks[leaf_level], buf)) return fail_after_dir(RC_ERR_IO);
+        rc = refresh_hint_chain(m, jr, tr, buf);
+        if (rc != RC_OK) {
+            jr.rollback(m);
+            return fail_after_dir(rc);
+        }
+    } else {
+        rc = split_cascade(m, jr, tr, buf, count + 1, nullptr, parent);
+        if (rc != RC_OK) return fail_after_dir(rc);
+    }
+
+    *out_ino = ino;
+    return RC_OK;
+}
 int dentry_tree_depth(mount& m, uint32_t* out_depth)
 {
     if (out_depth == nullptr) return RC_ERR_STATE;
