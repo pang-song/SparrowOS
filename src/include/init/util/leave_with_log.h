@@ -6,10 +6,14 @@
  * 目标：init.leave_with_log.target_partition_uuid 指定的 RavenFS volume UUID。
  *
  * 落盘载荷（定义见下方 header）：
- *   [leave_with_log_header][ring_log 原始字节 × buffSize]
+ *   [leave_with_log_header][ring_log 有效前缀 × min(mileage, buffSize)]
  * 保留原始结构化记录（含 ts/seq/level/magic），宿主侧工具可自行解析；
  * header 里的 mileage / buffSize 用于还原环形顺序（mileage % buffSize =
  * 下一个可写位置，之前 min(mileage,buffSize) 字节为有效历史）。
+ *
+ * 为什么不再写满整个缓冲（2026-11-02）：环没回绕时 buffSize 之后全是零，
+ * 2MiB 文件里真实内容只有 21–44KiB；sink 现在只落有效前缀，payload_bytes
+ * 与 total_bytes 跟着改成实际字节数，buff_size 仍保持环的几何真值。
  *
  * 为什么需要外部 sink：
  *   init.elf 目前没有 RavenFS 写路径（kernel 侧也尚未集成）。本模块负责
@@ -34,8 +38,10 @@ struct leave_with_log_header {
     uint32_t magic;          // LEAVE_WITH_LOG_MAGIC
     uint16_t version;        // LEAVE_WITH_LOG_VERSION
     uint16_t header_bytes;   // sizeof(leave_with_log_header)
-    uint64_t payload_bytes;  // ring_log 缓冲字节数（= buffSize）
-    uint64_t total_bytes;    // header_bytes + payload_bytes
+    uint64_t payload_bytes;  // 实际落盘的环字节数
+                             //   调用方填 buffSize；sink 只写有效前缀时改写为
+                             //   min(mileage, buffSize)。环的几何真值看 buff_size
+    uint64_t total_bytes;    // header_bytes + payload_bytes（同上，跟着改写）
     uint64_t record_count;   // soul.accumulate_record_count 快照
     uint64_t mileage;        // soul.accumulate_mileage 快照
     uint64_t buff_size;      // soul.buffSize 快照

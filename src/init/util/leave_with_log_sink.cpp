@@ -9,14 +9,26 @@
  *   ② **选日志名**（盐化 + 冲突重试，见下）→ open（不存在则由 dentry 层创建
  *      REGULAR）；失败返回 -err；
  *   ③ truncate(file, 0) —— 丢掉同名空文件里的残留（正常是 no-op）；
- *   ④ pwrite 88B 头 → pwrite 全部 payload（inline → direct，卷碎片化时数据面
- *      自行走 extent；这一步不感知形态）；
+ *   ④ pwrite 88B 头 → pwrite payload **的有效前缀**（inline → direct，卷碎片化
+ *      时数据面自行走 extent；这一步不感知形态）；
  *   ⑤ close（inode 唯一提交点）→ sync（位图 → fr → SB → flush）；
  *   ⑥ **全量回读校验**：按选中的名字重新 open 读 inode，按 64KiB 分块 pread，
  *      对「88B 头 ‖ payload」逐字节比对；任何一处不一致都打印
  *      `ravenfs sink: verify mismatch at off=<字节偏移>` 并返回负值。
  *   ⑦ 校验通过后才打印固定格式行并返回 0：
  *      `ravenfs sink: log persisted name=<名字> size=<88+payload_bytes> xxh64=<16位hex>`
+ *
+ * 为什么只写有效前缀（2026-11-02，设计方：2MiB 文件 97.9% 是零填充）：
+ *   调用方给的是**整个环缓冲**（buffSize）+ 里程快照；环语义是
+ *   `valid = min(mileage, buffSize)`，其后的字节从没被写过，全是零。原实现整块
+ *   落盘，于是 init 日志一次 ~360 条记录却占 2MiB（实测 19 份样本 mileage
+ *   仅 21–44KiB）。现在只写 payload[0 .. min(mileage, buffSize))：
+ *   · mileage ≤ buffSize（未回绕）→ 有效历史恰好是缓冲前缀，无需搬环；
+ *   · mileage > buffSize（已回绕）→ 整块都有效，照写全量；
+ *   · header 的 payload_bytes / total_bytes 同步改写为实际字节数，落盘文件
+ *     自洽（宿主 logtext.py 对「payload 被截断」早有分支，读法不变）。
+ *   磁盘收益 2MiB → 约 30KiB；代价是 header 里的 payload_bytes 不再等于
+ *   buff_size —— 后者仍是环的几何真值，两者语义从此分开。
  *
  * 日志名（设计方 2026-10-28 要求：**每次重启不同**，不再硬编码 /init.log）：
  *   名字 = `init_log_<16 位小写 hex>.txt`（29B ≤ 40B 内联名上限，无长名数据面）。
@@ -241,6 +253,14 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         return -RC_ERR_STATE;
     }
 
+    /* ── 落盘口径 = 环的有效前缀（见文件头「为什么只写有效前缀」）──
+     * mileage 是累计里程：min(mileage, buffSize) 之后从未被写过。未回绕时
+     * 有效历史就是 payload 的前 mileage 字节，回绕后整块有效。 */
+    uint64_t payload_out = payload_bytes;
+    if (hdr != nullptr && hdr->mileage < payload_out) {
+        payload_out = hdr->mileage;
+    }
+
     /* 头来源：优先 hdr 结构体前 88B；为空时退化为 payload 前 88B（并注明）。
      * 两条路径下「落盘内容」都是 hdr_bytes ‖ payload，hash 也按这个定义算。 */
     uint8_t hdr_bytes[sink_header_bytes];
@@ -253,6 +273,17 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         rfs::platform_log("ravenfs sink: 头来源不可用（hdr=NULL 且 payload<%luB）",
                           (unsigned long)sink_header_bytes);
         return -RC_ERR_STATE;
+    }
+
+    /* 头里的长度字段必须描述**盘上真实内容**：payload_bytes 是「本次落盘
+     * 的环字节数」，与 buff_size（环的几何真值）从此语义分开。截断只发生在
+     * hdr 路径（未知里程时不敢猜，保持全量写入）。 */
+    if (payload_out != payload_bytes) {
+        leave_with_log_header patched;
+        __builtin_memcpy(&patched, hdr_bytes, sizeof(patched));
+        patched.payload_bytes = payload_out;
+        patched.total_bytes   = sink_header_bytes + payload_out;
+        __builtin_memcpy(hdr_bytes, &patched, sizeof(patched));
     }
 
     /* ① 挂载 */
@@ -315,15 +346,15 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         return (rc < 0) ? rc : -RC_ERR_STATE;
     }
 
-    /* ④ 写头 + 写全部 payload（数据面自行分片 / 选形态） */
+    /* ④ 写头 + 写 payload 的有效前缀（数据面自行分片 / 选形态） */
     const int64_t w1 = fs.pwrite(f, hdr_bytes, sink_header_bytes, 0);
     int64_t w2 = 0;
-    if (w1 == (int64_t)sink_header_bytes && payload_bytes != 0)
-        w2 = fs.pwrite(f, payload, payload_bytes, sink_header_bytes);
+    if (w1 == (int64_t)sink_header_bytes && payload_out != 0)
+        w2 = fs.pwrite(f, payload, payload_out, sink_header_bytes);
 
-    if (w1 != (int64_t)sink_header_bytes || w2 != (int64_t)payload_bytes) {
+    if (w1 != (int64_t)sink_header_bytes || w2 != (int64_t)payload_out) {
         rfs::platform_log("ravenfs sink: write 失败 w1=%ld w2=%ld payload=%lu",
-                          (long)w1, (long)w2, (unsigned long)payload_bytes);
+                          (long)w1, (long)w2, (unsigned long)payload_out);
         (void)fs.close(f);
         return -RC_ERR_IO;
     }
@@ -341,18 +372,18 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
     }
 
     /* ⑥ 全量回读校验（失败由 verify_readback 打印具体偏移/原因） */
-    rc = verify_readback(fs, name, hdr_bytes, payload, payload_bytes);
+    rc = verify_readback(fs, name, hdr_bytes, payload, payload_out);
     if (rc != 0) return (rc < 0) ? rc : -RC_ERR_STATE;
 
     /* ⑦ hash（与 xxh64_seed0 等价的两段流式累加）+ 固定成功行 */
     rfs::xxh64_state hs;
     rfs::xxh64_reset(&hs);
     rfs::xxh64_update(&hs, hdr_bytes, sink_header_bytes);
-    if (payload_bytes != 0) rfs::xxh64_update(&hs, payload, payload_bytes);
+    if (payload_out != 0) rfs::xxh64_update(&hs, payload, payload_out);
     const uint64_t digest = rfs::xxh64_digest(&hs);
 
     rfs::platform_log("ravenfs sink: log persisted name=%s size=%lu xxh64=%016lx",
-                      name, (unsigned long)(sink_header_bytes + payload_bytes),
+                      name, (unsigned long)(sink_header_bytes + payload_out),
                       (unsigned long)digest);
     return 0;
 }

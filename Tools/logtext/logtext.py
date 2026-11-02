@@ -227,7 +227,7 @@ def convert(path, raw, args):
               % (path, len(payload), size), file=sys.stderr)
         size = len(payload)
         if size == 0:
-            return hdr, 0
+            return hdr, 0, []
 
     recs, diag = walk_ring(payload, size, mileage)
 

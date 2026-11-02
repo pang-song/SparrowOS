@@ -94,6 +94,11 @@ start_mileage = mileage - valid_bytes      # 最老一条可能已被覆盖一�
 - **头部快照可能偏旧**：`mileage`/`record_count` 是 sink 落盘时的快照。若某个
   init.elf 版本没在 sink 前刷新它们，尾部记录会读不到——本工具会报
   `decoded != records`，不会假装完整。
+- **`payload` 小于 `buff_size` 是正常的**（2026-11-02 起）：sink 只落有效前缀
+  `min(mileage, buffSize)`，文件的 `payload_bytes` 就是这个真实长度，`buff_size`
+  仍是环的几何真值。本工具按实际长度解析（会往 stderr 打一行提示），结果与
+  写满整环时逐条一致。2026-11-02 之前的旧文件 `payload == buff_size == 2 MiB`，
+  其中 97% 是零填充。
 - **文件时间 1970**：那是 RavenFS inode 时间戳的历史遗留（已在 `d56793f` 修复，
   旧文件不追溯回填），与日志内容无关；判断"哪次实验"请看 `# leave_with_log` 头块
   与 `rowhammer:` 等业务标记。

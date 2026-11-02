@@ -354,13 +354,22 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   | ① `ravenfs_entity_t(target, &res)` | 挂载（SB 三连验/几何/位图自检/inode 面/root inode） | 打印 `挂载失败 res=…`，返回 `-res`（`res==0` 时防御性按 `RC_ERR_STATE`，绝不翻译成 0） |
   | ② `open("/init.log")` | 命中即打开；未命中由 dentry 层创建 REGULAR | 返回 `f.err`（`-RC_ERR_*`） |
   | ③ `truncate(file, 0)` | 丢弃上次运行残留（形态回落 inline） | 返回 `-RC_ERR_*`（先 close 让 inode 落一个自洽旧态） |
-  | ④ `pwrite` 88B 头 + `pwrite` 全部 payload | inline→direct；卷碎片化时数据面自行走 extent；分片走 64KiB scratch | 短写 → `-RC_ERR_IO` |
+  | ④ `pwrite` 88B 头 + `pwrite` payload **有效前缀** `min(mileage, buffSize)` | inline→direct；卷碎片化时数据面自行走 extent；分片走 64KiB scratch。未回绕时缓冲尾部全是零，不写（2MiB → 实测 21–44KiB） | 短写 → `-RC_ERR_IO` |
   | ⑤ `close` → `sync()` | inode 唯一提交点；位图→fr→SB→flush | 返回 `-RC_ERR_*` |
   | ⑥ 全量回读校验 | 重新 open（从盘读 inode）+ 64KiB 分块 pread 逐字节比对「88B 头 ‖ payload」；size 也核 | 打印 `ravenfs sink: verify mismatch at off=<绝对偏移>` / `verify size=…` / `verify short read …`，返回负值 |
   | ⑦ 成功行 + 返回 0 | `ravenfs sink: log persisted size=<88+payload> xxh64=<16位hex>` | — |
 
   `hdr == nullptr` 时头退化为 payload 前 88B 并打一行注明（任务允许的两种头取法）；
   `payload == nullptr && payload_bytes != 0`、`payload_bytes` 溢出 int64 一律在挂载前拒绝。
+
+- **只写有效前缀**（2026-11-02 设计方要求：`/mnt/huge_data` 上 19 份样本每个 2MiB，
+  其中 97.9% 是零填充，真实内容只有 21–44KiB）：环语义 `valid = min(mileage, buffSize)`，
+  其后的字节从未被写过。落盘件 = 88B 头 + `payload[0 .. valid)`；header 的
+  `payload_bytes` / `total_bytes` 同步改写为实际字节数，`buff_size` 保持环的几何真值
+  ——两个字段从此语义分开。未回绕时有效历史就是缓冲前缀，**不需要搬环**。宿主侧
+  等价性已实测：6 份真样本各造一份截断副本，`logtext.py -q` 输出逐行相同（diff=0）；
+  `logtext.py` 早有「payload 被截断」分支，读法与结果不变（另修了 payload 截断到 0
+  时的返回值元数错误）。TCG 实测 `size=25104`（原 2097240），sink rc=0。
 
 - **hash 定义（sink 与宿主工具同口径）**：`XXH64(seed = 0)` over **文件全文**，即
   「88B 头在前 ‖ 全部 payload 紧随」；`size = 88 + payload_bytes`。宿主 readback
