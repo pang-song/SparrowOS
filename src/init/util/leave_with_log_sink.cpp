@@ -101,8 +101,10 @@ void u64_hex16(uint64_t v, char out[16])
     for (uint32_t i = 0; i < 16; ++i) out[15 - i] = digits[(v >> (i * 4)) & 0xF];
 }
 
-/// 日志名 = init_log_<16 hex>.txt（29B，NUL 结尾占 30B）
-void make_log_name(uint64_t salt, char out[log_name_max])
+/// 日志名 = init_log_<16 hex><ext>（9 + 16 + 4 = 29B，NUL 结尾占 30B）
+/// ext 恒 4 字符（".txt" / ".log" / ".bin"）—— 名字总长度固定在 29B，
+/// 落在 ≤40B 内联名上限内，不触发名字数据面。
+void make_log_name(uint64_t salt, const char ext[5], char out[log_name_max])
 {
     static const char prefix[] = "init_log_";
     uint32_t n = 0;
@@ -111,8 +113,7 @@ void make_log_name(uint64_t salt, char out[log_name_max])
     u64_hex16(salt, hex);
     for (uint32_t i = 0; i < 16; ++i) out[n + i] = hex[i];
     n += 16;
-    static const char suffix[] = ".txt";
-    for (uint32_t i = 0; i < 4; ++i) out[n + i] = suffix[i];
+    for (uint32_t i = 0; i < 4; ++i) out[n + i] = ext[i];
     n += 4;
     out[n] = '\0';
 }
@@ -228,6 +229,66 @@ int verify_readback(ravenfs_entity_t& fs, const char* name,
     return rc;
 }
 
+/**
+ * ② 选名字（盐化）+ 打开/创建 + truncate(0)。
+ *
+ * 撞上旧日志（size > 0）就换 attempt 重算名字；size == 0（新建或空文件）⇒ 采用。
+ * 8 次仍冲突返回 -RC_ERR_EXIST：绝不覆盖旧日志、绝不谎报成功。
+ * 成功后 `out` 是已打开、已清空的句柄，调用方负责 close。
+ *
+ * @param ext 4 字符扩展名（".txt" / ".log" / ".bin"），决定落盘形态
+ */
+int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
+                uint64_t payload_bytes, const char ext[5],
+                char name[log_name_max], living_file_t& out)
+{
+    bool adopted = false;
+    for (uint32_t attempt = 0; attempt < log_name_attempts; ++attempt) {
+        const uint64_t salt = sink_salt(hdr, payload_bytes, attempt);
+        make_log_name(salt, ext, name);
+
+        out = fs.open(name);
+        if (!out.valid()) {
+            rfs::platform_log("ravenfs sink: open(%s) 失败 err=%d", name, out.err);
+            return (out.err < 0) ? out.err : -RC_ERR_STATE;
+        }
+
+        const int64_t size = fs.lseek(out, 0, ravenfs_entity_t::seek_end);
+        if (size < 0) {
+            rfs::platform_log("ravenfs sink: lseek(%s) 失败 rc=%ld", name, (long)size);
+            (void)fs.close(out);
+            return (int)size;
+        }
+        if (size == 0) {
+            adopted = true;
+            break;
+        }
+
+        /* 撞上历史日志：关掉句柄（纯读，不改盘），换 attempt 重算名字 */
+        const int crc = fs.close(out);
+        if (crc != 0) {
+            rfs::platform_log("ravenfs sink: close(%s) 失败 rc=%d", name, crc);
+            return (crc < 0) ? crc : -RC_ERR_IO;
+        }
+        rfs::platform_log("ravenfs sink: 名字冲突 name=%s size=%ld（第 %u/%u 次重试）",
+                          name, (long)size, attempt + 1, log_name_attempts);
+    }
+    if (!adopted) {
+        rfs::platform_log("ravenfs sink: %u 次仍撞上旧日志，放弃（不覆盖旧日志）",
+                          log_name_attempts);
+        return -RC_ERR_EXIST;
+    }
+
+    /* ③ 清空残留（新建 = size 0，等价 no-op；落在空文件上也是 no-op） */
+    const int rc = fs.truncate(out, 0);
+    if (rc != 0) {
+        rfs::platform_log("ravenfs sink: truncate(0) 失败 name=%s rc=%d", name, rc);
+        (void)fs.close(out);
+        return (rc < 0) ? rc : -RC_ERR_STATE;
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" __attribute__((weak))
@@ -296,55 +357,11 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         return -eres;
     }
 
-    /* ② 选名字（盐化）+ 打开/创建；撞上旧日志（size > 0）就换盐重试。
-     *    size == 0 ⇒ 新建或空文件，采用。8 次仍冲突 → 负值（不覆盖旧日志）。 */
+    /* ② 选名字（盐化）+ 打开/创建 + ③ truncate(0)；见 open_soaked */
     char name[log_name_max];
     living_file_t f{};
-    uint64_t salt = 0;
-    bool adopted = false;
-    for (uint32_t attempt = 0; attempt < log_name_attempts; ++attempt) {
-        salt = sink_salt(hdr, payload_bytes, attempt);
-        make_log_name(salt, name);
-
-        f = fs.open(name);
-        if (!f.valid()) {
-            rfs::platform_log("ravenfs sink: open(%s) 失败 err=%d", name, f.err);
-            return (f.err < 0) ? f.err : -RC_ERR_STATE;
-        }
-
-        const int64_t size = fs.lseek(f, 0, ravenfs_entity_t::seek_end);
-        if (size < 0) {
-            rfs::platform_log("ravenfs sink: lseek(%s) 失败 rc=%ld", name, (long)size);
-            (void)fs.close(f);
-            return (int)size;
-        }
-        if (size == 0) {
-            adopted = true;
-            break;
-        }
-
-        /* 撞上历史日志：关掉句柄（纯读，不改盘），换 attempt 重算名字 */
-        const int crc = fs.close(f);
-        if (crc != 0) {
-            rfs::platform_log("ravenfs sink: close(%s) 失败 rc=%d", name, crc);
-            return (crc < 0) ? crc : -RC_ERR_IO;
-        }
-        rfs::platform_log("ravenfs sink: 名字冲突 name=%s size=%ld（第 %u/%u 次重试）",
-                          name, (long)size, attempt + 1, log_name_attempts);
-    }
-    if (!adopted) {
-        rfs::platform_log("ravenfs sink: %u 次仍撞上旧日志，放弃（不覆盖旧日志）",
-                          log_name_attempts);
-        return -RC_ERR_EXIST;
-    }
-
-    /* ③ 清空残留（新建 = size 0，等价 no-op；落在空文件上也是 no-op） */
-    int rc = fs.truncate(f, 0);
-    if (rc != 0) {
-        rfs::platform_log("ravenfs sink: truncate(0) 失败 rc=%d", rc);
-        (void)fs.close(f);
-        return (rc < 0) ? rc : -RC_ERR_STATE;
-    }
+    int rc = open_soaked(fs, hdr, payload_bytes, ".txt", name, f);
+    if (rc != 0) return rc;
 
     /* ④ 写头 + 写 payload 的有效前缀（数据面自行分片 / 选形态） */
     const int64_t w1 = fs.pwrite(f, hdr_bytes, sink_header_bytes, 0);
