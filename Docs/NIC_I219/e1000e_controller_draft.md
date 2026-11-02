@@ -176,6 +176,12 @@ pcap 是 QEMU netdev 侧的独立证据。3 轮全 PASS 说明
 > rip=0xffff800000032907`）；同配置连跑 3 次均 `RESULT=KSHELL`，e1000e
 > 日志与 pcap 每次一致。判为 TCG AP 启动竞态噪声，不是 256-entry 环导致；
 > 与探针 draft 里记录的 `rip=0x70d` 同类。
+>
+> 2026-11-03 加 3 轮生命周期后，又见过一次同类噪声：
+> `cpu=1 WINNER FILLED park_latched=1 rip=0x4de cr2=0x4de`。
+> 该次 e1000e 的 `verdict PASS (3/3)` 已经在 panic 之前打印；随后连跑
+> 3 次均为 `RESULT=KSHELL` + `verdict PASS`。因此仍判为 TCG AP 竞态，
+> 不是 e1000e 生命周期引入的回归。
 
 ## 6. 复现方法
 
