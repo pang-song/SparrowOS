@@ -19,6 +19,7 @@
 #include "init/init_asset_registry.h"  /* g_asset_registry：kernel 四段 / GS 复合体 */
 #include "abi/asset_names.h"           /* asset_names::kernel_* / gs_complexes */
 #include "init/rowhammer/rowhammer_attack.h"  /* 行锤攻击业务入口（sink 之前） */
+#include "init/core_hardwares/e1000e/e1000e_probe.h"  /* e1000e 契约探针（sink 之前） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -27,6 +28,17 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
 {
     if (!g_init_boot_cfg.leave_with_log) {
         return false;
+    }
+
+    /* ── e1000e 硬件契约探针（第一跳）──
+     * 放在 target uuid 检查之前：它不需要 NVMe/落盘，只要 init 的 P1 还活着。
+     * 这样即使目标卷 UUID 没配，也能用 `init.leave_with_log=1` +
+     * `init.leave_with_log.e1000e_probe=1` 单独跑探针（日志留在 ring/UART）。
+     * 探针只读寄存器；不启动 RX/TX，不碰中断/DMA。 */
+    if (g_init_boot_cfg.leave_with_log_e1000e_probe) {
+        (void)e1000e_probe(mmio_partition);
+    } else {
+        init_printk("e1000e: 总闸关闭（init.leave_with_log.e1000e_probe=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;

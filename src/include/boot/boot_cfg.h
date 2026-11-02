@@ -49,6 +49,10 @@ enum : uint16_t {
     // 分配失败或把空闲内存压到总预算 75% 以下 → boot fatal（见 PT bring-up）。
     // 缺省/越界 → 保持编译期默认（0 = 128 KiB/核）。
     BOOT_CFG_KEY_PT_RING_SHIFT = 13,
+    // init.elf 侧的 e1000e 硬件契约探针总闸：1 = 在 leave_with_log 业务总线上
+    // 找 I219、映射 BAR0、只读 dump 寄存器并做契约自检；0 = 整段跳过。
+    // 默认 0：探针会临时改 PCI Command/BAR0（探测尺寸），不该在普通启动里跑。
+    BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_PROBE = 14,
 
     // ── B 段：硬性启动要求（0x0100..）──────────────────────────────
     // 本次启动的硬指标（key 名 require.*，value bool）。与 A 段（行为控制）
@@ -79,6 +83,8 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
       BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER },
     { "panic.dump.target_volume_uuid", BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID },
     { "pt.ring_shift", BOOT_CFG_KEY_PT_RING_SHIFT },
+    { "init.leave_with_log.e1000e_probe",
+      BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_PROBE },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
@@ -140,6 +146,7 @@ struct boot_cfg_t {
     char        leave_with_log_target_uuid[BOOT_CFG_UUID_STR_MAX + 1]; // RavenFS volume UUID 文本
     bool        leave_with_log_dump_full_ram; // init.leave_with_log.dump_full_ram：0/1
     bool        leave_with_log_row_hammer;    // init.leave_with_log.row_hammer_attackt_reasearch：0/1
+    bool        leave_with_log_e1000e_probe;  // init.leave_with_log.e1000e_probe：0/1
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
@@ -162,6 +169,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_target_uuid = { 0 },
     .leave_with_log_dump_full_ram = false,
     .leave_with_log_row_hammer = false,
+    .leave_with_log_e1000e_probe = false,
     .init_log_gop = false,
     .panic_mvp = 0,
     .panic_dump_target_uuid = { 0 },

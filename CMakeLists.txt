@@ -233,6 +233,8 @@ add_executable(init.elf
     src/init/core_hardwares/nvme_io.cpp
     src/init/core_hardwares/nvme_init_env.cpp
     src/init/core_hardwares/nvme_pci_scan.cpp   # ACPI/PCIe 探查（init/panic 共用）
+    src/init/core_hardwares/e1000e_probe.cpp    # e1000e 硬件契约探针（第一跳）
+    src/init/core_hardwares/e1000e_init_env.cpp # e1000e init 平台 + PCIe 定位
     src/init/util/textConsole.cpp
     src/init/pages_alloc.cpp
     src/init/initramfs_lookup.cpp
