@@ -1,11 +1,15 @@
 #pragma once
 /**
- * nvme_pci_scan.h — ACPI/PCIe 层「找 NVMe」的平台中立实现（init/panic 共用）
+ * nvme_pci_scan.h — ACPI/PCIe 层「按 class 找设备」的平台中立实现（init/panic 共用）
  *
  * 为什么单独一个 TU：
  *   `nvme::controller` 只管寄存器与队列，设备从哪来由平台决定。init.elf 与
- *   panic.elf 都需要同一套"XSDT → MCFG → ECAM → class=01/08 → BAR0 探测"，
+ *   panic.elf 都需要同一套"XSDT → MCFG → ECAM → class 过滤 → BAR0 探测"，
  *   抄两份 = 两种行为（哪颗盘、BAR 多大、DMAR 关没关都可能分叉）。
+ *
+ * 2026-11-02：扫描从"只找 NVMe"泛化为 `scan_pcie_class`；e1000e 探针复用同一条
+ * ECAM 路径（class 02/00, vendor 0x8086），不再走 CF8/CFC 的 legacy I/O 口。
+ * `scan_pcie_nvme` 保留为 01/08 的薄包装，NVMe 侧调用点不用改。
  *
  * 平台边界（本文件的三个洞）：
  *   · map_region / unmap_region —— ECAM、DMAR 寄存器（MMIO，UC）；
@@ -71,6 +75,32 @@ struct scan_result {
     uint64_t        ecam_bases[MAX_ECAM];   ///< 保留的映射起点（release_ecam 用）
     uint32_t        ecam_count;
 };
+
+/**
+ * 设备过滤条件（平台中立）。
+ *
+ * 同一个 MCFG/ECAM 扫描现在服务 NVMe（class 01/08）与 e1000e（class 02/00）：
+ *   · base_class/sub_class 必须匹配；
+ *   · vendor_id != 0 时再按 vendor 过滤（e1000e 只要 Intel）；
+ *   · tag 只用于日志前缀（"NVMe" / "PCIe"），不参与判定；
+ *   · bar0_fallback_bytes 只在 BAR0 尺寸探测失败时兜底（NVMe 16K，I219 128K）。
+ */
+struct pci_scan_filter {
+    uint8_t     base_class;
+    uint8_t     sub_class;
+    uint16_t    vendor_id;
+    uint64_t    bar0_fallback_bytes;
+    const char* tag;
+};
+
+/**
+ * 遍历 MCFG 描述的全部段/总线，找出匹配 filter 的设备，探测 BAR0 的 PA 与尺寸。
+ *
+ * 返回 true = 至少找到一个（out->device_count > 0）。
+ * ECAM 映射在 out->ecam_bases 里保留；调用方用完调 release_ecam。
+ */
+bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
+                     const pci_scan_filter& filter, scan_result* out);
 
 /**
  * 关掉 ACPI DMAR 描述的全部 IOMMU 的 DMA remapping / 中断重映射 / 队列失效。

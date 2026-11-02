@@ -1,9 +1,13 @@
 /**
- * nvme_pci_scan.cpp — XSDT → MCFG → ECAM → class=01/08 → BAR0 探测
+ * nvme_pci_scan.cpp — XSDT → MCFG → ECAM → class 过滤 → BAR0 探测
  *
  * 来源：原本长在 `nvme_init_env.cpp` 里（init.elf 专用）。panic.elf 需要同一条
  * 路去摸自己的盘，于是按 kernel_mmu 的先例拆成"平台中立 core + 各自绑平台"：
  * 行为逐条保持原样（同样的日志、同样的探测顺序、同样的失败降级）。
+ *
+ * 2026-11-02：同一套 MCFG/ECAM 扫描开始服务 e1000e（class 02/00, vendor Intel）。
+ * 类码/厂商/BAR0 兜底/日志前缀由 `pci_scan_filter` 传进来；`scan_pcie_nvme`
+ * 保持原来的 01/08 口径，行为不变。
  *
  * 参考来源（本文件只抄"做法"，不链 kernel 的运行时对象）：
  *   · DMAR 关闭：src/arch/x86_64/core_hardwares/x86_arch/DMAR.cpp
@@ -118,12 +122,13 @@ struct bar_probe_diag {
     uint64_t size;
 };
 
-// 参考 kernel pre_init：先禁 MEM/IO decode，再探 64-bit BAR0，最后原样恢复。
+// 参考 kernel pre_init：先禁 MEM/IO/BM，再探 64-bit BAR0，最后原样恢复。
+// fallback_bytes：尺寸探测失败时的兜底（NVMe 16K / I219 128K），只影响映射页数。
 bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
-                bar_probe_diag* dg)
+                bar_probe_diag* dg, uint64_t fallback_bytes)
 {
     const uint16_t cmd = cfg_read16(cfg, 0x04);
-    cfg_write16(cfg, 0x04, static_cast<uint16_t>(cmd & ~0x3u));
+    cfg_write16(cfg, 0x04, static_cast<uint16_t>(cmd & ~0x7u));   // IO/MEM/BM 全停
 
     const uint32_t lo = cfg_read32(cfg, 0x10);
     const uint32_t hi = cfg_read32(cfg, 0x14);
@@ -170,7 +175,7 @@ bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
     uint64_t size = (~mask) + 1ull;
 
     if (size < 0x1000 || (size & (size - 1ull)) != 0 || size > (1ull << 20)) {
-        size = 0x4000;                   // NVMe 常见 16K；仅探测失败时兜底
+        size = fallback_bytes;           // NVMe 常见 16K；I219 常见 128K
     }
 
     if (dg != nullptr) dg->size = size;
@@ -255,11 +260,14 @@ bool dmar_disable(scan_platform& host, uint64_t xsdt_pa)
 // MCFG / ECAM / BAR0
 // ════════════════════════════════════════════════════════════════
 
-bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
+bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
+                     const pci_scan_filter& filter, scan_result* out)
 {
     if (out == nullptr) return false;
     out->device_count = 0;
     out->ecam_count = 0;
+
+    const char* tag = (filter.tag != nullptr) ? filter.tag : "pci";
 
     const auto* mcfg = reinterpret_cast<const MCFG_Table*>(
         find_acpi_table(host, xsdt_pa, MCFG_SIGNATURE_UINT32));
@@ -319,18 +327,24 @@ bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
                     const uint32_t class_rev = cfg_read32(cfg, 0x08);
                     const uint8_t base_class = static_cast<uint8_t>(class_rev >> 24);
                     const uint8_t sub_class  = static_cast<uint8_t>(class_rev >> 16);
-                    if (base_class != PCI_CLASS_MASS_STORAGE ||
-                        sub_class != PCI_SUBCLASS_NVM) {
+                    if (base_class != filter.base_class ||
+                        sub_class != filter.sub_class) {
+                        continue;
+                    }
+                    if (filter.vendor_id != 0 &&
+                        cfg_read16(cfg, 0x00) != filter.vendor_id) {
                         continue;
                     }
 
                     bar_probe_diag dg{};
                     uint64_t bar_pa = 0;
                     uint64_t bar_bytes = 0;
-                    if (!probe_bar0(cfg, &bar_pa, &bar_bytes, &dg)) {
+                    if (!probe_bar0(cfg, &bar_pa, &bar_bytes, &dg,
+                                    filter.bar0_fallback_bytes)) {
                         host.log(log_level::warn,
-                                 "NVMe %u:%u.%u: BAR0 unassigned/unsupported "
+                                 "%s %u:%u.%u: BAR0 unassigned/unsupported "
                                  "(id=%04x:%04x cmd=0x%04x lo=0x%08x hi=0x%08x)",
+                                 tag,
                                  (unsigned)bus, (unsigned)dev, (unsigned)func,
                                  (unsigned)cfg_read16(cfg, 0x00),
                                  (unsigned)cfg_read16(cfg, 0x02),
@@ -339,9 +353,10 @@ bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
                         continue;
                     }
                     host.log(log_level::info,
-                             "NVMe %u:%u.%u: id=%04x:%04x cmd=0x%04x "
+                             "%s %u:%u.%u: id=%04x:%04x cmd=0x%04x "
                              "BAR0 pa=0x%lx bytes=0x%lx (lo=0x%08x hi=0x%08x "
                              "mask=0x%08x:%08x)",
+                             tag,
                              (unsigned)bus, (unsigned)dev, (unsigned)func,
                              (unsigned)cfg_read16(cfg, 0x00),
                              (unsigned)cfg_read16(cfg, 0x02),
@@ -351,7 +366,8 @@ bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
                              (unsigned)dg.mask_lo, (unsigned)dg.mask_hi);
                     if (out->device_count >= scan_result::MAX_DEVICES) {
                         host.log(log_level::warn,
-                                 "NVMe %u:%u.%u: beyond MAX_DEVICES(%u), skip",
+                                 "%s %u:%u.%u: beyond MAX_DEVICES(%u), skip",
+                                 tag,
                                  (unsigned)bus, (unsigned)dev, (unsigned)func,
                                  (unsigned)scan_result::MAX_DEVICES);
                         continue;
@@ -371,6 +387,19 @@ bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
     }
 
     return out->device_count != 0;
+}
+
+bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
+{
+    // NVMe 的既有口径保持不变：class 01/08、不按 vendor 过滤、BAR0 兜底 16K。
+    const pci_scan_filter filter = {
+        PCI_CLASS_MASS_STORAGE,
+        PCI_SUBCLASS_NVM,
+        0,
+        0x4000,
+        "NVMe",
+    };
+    return scan_pcie_class(host, xsdt_pa, filter, out);
 }
 
 void release_ecam(scan_platform& host, scan_result* out)
