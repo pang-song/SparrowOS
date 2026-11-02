@@ -6,17 +6,31 @@
  *
  *   ① ravenfs_entity_t 挂载（SB 三连验 → 几何 → 位图自检 → inode 数据面 →
  *      root inode）；失败打印并返回 -res；
- *   ② **选日志名**（盐化 + 冲突重试，见下）→ open（不存在则由 dentry 层创建
- *      REGULAR）；失败返回 -err；
- *   ③ truncate(file, 0) —— 丢掉同名空文件里的残留（正常是 no-op）；
- *   ④ pwrite 88B 头 → pwrite payload **的有效前缀**（inline → direct，卷碎片化
- *      时数据面自行走 extent；这一步不感知形态）；
+ *   ② 先 scan 一遍环定**落盘形态**（能渲染成文本 → 文本；否则二进制兜底）；
+ *   ③ **选日志名**（盐化 + 冲突重试，见下）→ open（不存在则由 dentry 层创建
+ *      REGULAR）→ truncate(0)（丢掉同名空文件里的残留，正常是 no-op）；
+ *   ④ 写内容（两种形态二选一）：
+ *      · 文本：`ringtext::render` 流式渲染（2KiB 缓冲 → pwrite），正文是
+ *        `[ts] [seq] [LEVEL  ] body` 一行一条，开头 `#` 信息块；
+ *      · 二进制：88B 头 + payload **有效前缀**（inline → direct，卷碎片化时
+ *        数据面自行走 extent；这一步不感知形态）；
  *   ⑤ close（inode 唯一提交点）→ sync（位图 → fr → SB → flush）；
  *   ⑥ **全量回读校验**：按选中的名字重新 open 读 inode，按 64KiB 分块 pread，
- *      对「88B 头 ‖ payload」逐字节比对；任何一处不一致都打印
- *      `ravenfs sink: verify mismatch at off=<字节偏移>` 并返回负值。
+ *      逐字节比对全文；文本形态是**用同一段渲染代码重放**再比对（等于同时
+ *      验证渲染确定性），二进制形态比对「88B 头 ‖ payload」。任何一处不一致
+ *      都打印 `ravenfs sink: verify mismatch at off=<字节偏移>` 并返回负值。
  *   ⑦ 校验通过后才打印固定格式行并返回 0：
- *      `ravenfs sink: log persisted name=<名字> size=<88+payload_bytes> xxh64=<16位hex>`
+ *      `ravenfs sink: log persisted name=<名字> size=<字节数> xxh64=<16位hex>`
+ *
+ * 为什么落盘件直接是文本（2026-11-02 设计方决策「一步到位」）：
+ *   原形态是二进制环（17B 头 + body），宿主必须跑 Tools/logtext/logtext.py 才
+ *   看得懂。现在 sink 内直接渲染成人可读文本 → 宿主 `cat` 即可，且不再需要
+ *   一次「拖出来再转换」的手工步骤。渲染规则与 logtext.py 逐条一致（同一份
+ *   环、两套实现、宿主对拍逐行相同），宿主工具因此退化为「读旧 .txt 原始件 /
+ *   读 .bin 兜底件」。
+ *   代价是盘上不再有二进制原件：所以**渲染不出记录时退回二进制**（decoded==0，
+ *   例如环被写坏、或调用方给了 hdr == nullptr 的老路径），后缀 .bin，保证
+ *   证据不丢。
  *
  * 为什么只写有效前缀（2026-11-02，设计方：2MiB 文件 97.9% 是零填充）：
  *   调用方给的是**整个环缓冲**（buffSize）+ 里程快照；环语义是
@@ -31,7 +45,9 @@
  *   buff_size —— 后者仍是环的几何真值，两者语义从此分开。
  *
  * 日志名（设计方 2026-10-28 要求：**每次重启不同**，不再硬编码 /init.log）：
- *   名字 = `init_log_<16 位小写 hex>.txt`（29B ≤ 40B 内联名上限，无长名数据面）。
+ *   名字 = `init_log_<16 位小写 hex><扩展名>`，扩展名恒 4 字符（`.log` 文本 /
+ *   `.bin` 二进制兜底 / `.txt` 2026-11-02 之前的旧构件），总长 29B ≤ 40B 内联名
+ *   上限，无长名数据面。
  *   salt = XXH64(seed=0) over {rdtsc, hdr->mileage, hdr->record_count,
  *                              payload_bytes, attempt}；
  *   · rdtsc 保证每次启动（以及同一进程内连续两次调用）不同；
@@ -42,19 +58,20 @@
  *   8 次仍冲突返回 -RC_ERR_EXIST：**绝不覆盖旧日志、绝不谎报成功**。
  *   （单线程、无 unlink、无并发，size 是唯一的冲突信号；老日志自然堆积留档。）
  *
- * hash 定义：XXH64(seed = 0) over 文件全文（88B 头在前、payload 紧随），与宿主
+ * hash 定义：XXH64(seed = 0) over 文件全文，与宿主
  *   `src/tests/ravenfs_readback_verify.cpp` 对读回全文算的值同算法同口径，可直接
- *   比对（M1：宿主按串口给出的 name 读回，逐字节一致）。
+ *   比对（M1：宿主按串口给出的 name 读回，逐字节一致）。两种形态一致：文本是
+ *   渲染输出现算，二进制是「88B 头 ‖ payload」两段累加。
  *
- * hash 为什么必须流式：88B 头在栈上、payload 是 ring_log 的 2MiB 缓冲，两者内存
- *   不连续；init 堆只有 2MiB 且 draft §5.4 禁止整文件入内存，所以用
- *   rfs::xxh64_state 两段 update —— 与 rfs::xxh64_seed0 逐位等价（宿主
- *   src/tests/xxh64_stream_test.cpp 对拍），不是另起一套哈希。
+ * hash 为什么必须流式：整份内容在内存里没有连续副本（88B 头在栈上、payload 是
+ *   ring_log 的 2MiB 缓冲、文本由渲染器分块吐出）；init 堆只有 2MiB 且 draft §5.4
+ *   禁止整文件入内存，所以用 rfs::xxh64_state 流式 update —— 与 rfs::xxh64_seed0
+ *   逐位等价（宿主 src/tests/xxh64_stream_test.cpp 对拍），不是另起一套哈希。
  *
  * 回读缓冲为什么是静态 64KiB：init 栈已被多处 4KiB 级缓冲依赖，不再往上叠
  *   64KiB；BSS 里的 64KiB 校验 scratch 单线程独享（本世界无并发），不占堆、不占栈。
  *
- * M1 口径：返回 0 =「日志已成为卷上某个 init_log_<salt>.txt 的持久内容，并且刚被
+ * M1 口径：返回 0 =「日志已成为卷上某个 init_log_<salt><ext> 的持久内容，并且刚被
  *   本函数全量读回比对通过」。失败一律负值，绝不谎报（W3–W6 的 sink 返回 -1 正是
  *   这个纪律）。内核侧 AP/sched iret 帧竞态（Docs/Debug/BUG_ap_bringup_iret_race.md）
  *   与本层无关：验收按「多轮取 KSHELL 且校验通过」的口径，见 Docs §6 W7 记录。
@@ -62,6 +79,7 @@
  * 弱符号：panic.elf / 未来完整写路径的同名强符号可覆盖本实现。
  */
 #include "init/util/leave_with_log.h"
+#include "init/util/ring_log_text.h"
 #include "util/fullmemdump.h"
 #include "memory/memory_base.h"
 #include "init/trimmed_ravenfs_driver.hpp"
@@ -230,6 +248,135 @@ int verify_readback(ravenfs_entity_t& fs, const char* name,
 }
 
 /**
+ * 文本落盘的写入端：渲染器每凑满一段就 pwrite 到文件尾，同时把同一段喂给
+ * 流式 XXH64 —— 因此成功行里的 hash 就是「盘上文本全文」的 hash。
+ */
+struct text_writer {
+    ravenfs_entity_t* fs;
+    living_file_t     f;
+    uint64_t          off;   ///< 已写字节数（= 下一个写入偏移）
+    int               rc;    ///< 非 0 = 写失败，渲染器据此中止
+    rfs::xxh64_state  hs;
+};
+
+int text_emit(void* ctx, const char* p, uint64_t n)
+{
+    text_writer* w = static_cast<text_writer*>(ctx);
+    if (w->rc != 0) return -1;
+
+    const int64_t got = w->fs->pwrite(w->f, p, n, w->off);
+    if (got != (int64_t)n) {
+        rfs::platform_log("ravenfs sink: text write 失败 off=%lu got=%ld want=%lu",
+                          (unsigned long)w->off, (long)got, (unsigned long)n);
+        w->rc = -RC_ERR_IO;
+        return -1;
+    }
+    rfs::xxh64_update(&w->hs, p, n);
+    w->off += n;
+    return 0;
+}
+
+/**
+ * 文本回读校验端：按 64KiB 块 pread，然后**重新跑同一段渲染代码**，逐字节
+ * 比对。比「比对内存里的文本副本」更强：渲染不确定（比如读到了被改写的环）
+ * 也会被抓出来；而且不用为整份文本留一块内存。
+ */
+struct text_verifier {
+    ravenfs_entity_t* fs;
+    living_file_t     f;
+    uint64_t          total;      ///< 期望文件大小
+    uint64_t          pos;        ///< 已比对的偏移
+    uint64_t          chunk_base; ///< g_verify_buf 覆盖的起始偏移
+    uint64_t          chunk_len;
+    int               rc;
+};
+
+int verify_emit(void* ctx, const char* p, uint64_t n)
+{
+    text_verifier* v = static_cast<text_verifier*>(ctx);
+    uint64_t i = 0;
+    while (i < n) {
+        if (v->pos < v->chunk_base || v->pos >= v->chunk_base + v->chunk_len) {
+            v->chunk_base = v->pos;
+            uint64_t want = v->total - v->chunk_base;
+            if (want > verify_chunk_bytes) want = verify_chunk_bytes;
+            if (want == 0) {
+                rfs::platform_log("ravenfs sink: verify 越界（重放比文件长）off=%lu",
+                                  (unsigned long)v->pos);
+                v->rc = -RC_ERR_STATE;
+                return -1;
+            }
+            const int64_t got = v->fs->pread(v->f, g_verify_buf, want, v->chunk_base);
+            if (got != (int64_t)want) {
+                rfs::platform_log("ravenfs sink: verify short read off=%lu got=%ld want=%lu",
+                                  (unsigned long)v->chunk_base, (long)got,
+                                  (unsigned long)want);
+                v->rc = (got < 0) ? (int)got : -RC_ERR_IO;
+                return -1;
+            }
+            v->chunk_len = want;
+        }
+
+        const uint64_t in_chunk = v->pos - v->chunk_base;
+        uint64_t take = n - i;
+        const uint64_t avail = v->chunk_len - in_chunk;
+        if (take > avail) take = avail;
+
+        if (!block_matches(g_verify_buf + in_chunk,
+                           reinterpret_cast<const uint8_t*>(p) + i, take, v->pos)) {
+            v->rc = -RC_ERR_STATE;
+            return -1;
+        }
+        v->pos += take;
+        i += take;
+    }
+    return 0;
+}
+
+/**
+ * 文本落盘的回读校验：重新 open（从盘读 inode）→ 核 size → 用同一段渲染
+ * 重放并对读回字节逐字节比对 → 重放必须刚好停在 total（不能多也不能少）。
+ */
+int verify_text(ravenfs_entity_t& fs, const char* name,
+                const leave_with_log_header* hdr, const void* ring,
+                uint64_t ring_bytes, uint64_t total)
+{
+    living_file_t r = fs.open(name);
+    if (!r.valid()) {
+        rfs::platform_log("ravenfs sink: verify open(%s) failed err=%d", name, r.err);
+        return (r.err < 0) ? r.err : -RC_ERR_STATE;
+    }
+
+    int rc = 0;
+    const int64_t fsize = fs.lseek(r, 0, ravenfs_entity_t::seek_end);
+    if (fsize != (int64_t)total) {
+        rfs::platform_log("ravenfs sink: verify size=%ld want=%lu",
+                          (long)fsize, (unsigned long)total);
+        rc = -RC_ERR_STATE;
+    }
+
+    if (rc == 0) {
+        text_verifier v{&fs, r, total, 0, 0, 0, 0};
+        ringtext::stats st2{};
+        const int rr = ringtext::render(hdr, ring, ring_bytes, verify_emit, &v, &st2);
+        if (rr != 0 || v.rc != 0) {
+            rc = (v.rc != 0) ? v.rc : -RC_ERR_STATE;
+        } else if (v.pos != total) {
+            rfs::platform_log("ravenfs sink: verify 重放长度=%lu 与文件 %lu 不符",
+                              (unsigned long)v.pos, (unsigned long)total);
+            rc = -RC_ERR_STATE;
+        }
+    }
+
+    const int crc = fs.close(r);   /* 纯读句柄：close 写回的 inode 未被改动 */
+    if (rc == 0 && crc != 0) {
+        rfs::platform_log("ravenfs sink: verify close failed rc=%d", crc);
+        rc = (crc < 0) ? crc : -RC_ERR_IO;
+    }
+    return rc;
+}
+
+/**
  * ② 选名字（盐化）+ 打开/创建 + truncate(0)。
  *
  * 撞上旧日志（size > 0）就换 attempt 重算名字；size == 0（新建或空文件）⇒ 采用。
@@ -357,23 +504,55 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         return -eres;
     }
 
-    /* ② 选名字（盐化）+ 打开/创建 + ③ truncate(0)；见 open_soaked */
+    /* ② 先走一遍链定形态：能渲染成文本就落 .log，否则退回 .bin（不丢证据）。
+     *    形态必须在 open 之前定 —— 卷上不覆盖旧日志、也不留半成品空文件。 */
+    ringtext::stats st{};
+    bool as_text = (hdr != nullptr) && (payload != nullptr) &&
+                   (ringtext::scan(hdr, payload, payload_bytes, &st) == 0) &&
+                   (st.decoded != 0);
+    if (!as_text) {
+        rfs::platform_log("ravenfs sink: 环不可渲染成文本（decoded=%lu），"
+                          "退回二进制落盘", (unsigned long)st.decoded);
+    }
+
     char name[log_name_max];
     living_file_t f{};
-    int rc = open_soaked(fs, hdr, payload_bytes, ".txt", name, f);
+    int rc = open_soaked(fs, hdr, payload_bytes, as_text ? ".log" : ".bin", name, f);
     if (rc != 0) return rc;
 
-    /* ④ 写头 + 写 payload 的有效前缀（数据面自行分片 / 选形态） */
-    const int64_t w1 = fs.pwrite(f, hdr_bytes, sink_header_bytes, 0);
-    int64_t w2 = 0;
-    if (w1 == (int64_t)sink_header_bytes && payload_out != 0)
-        w2 = fs.pwrite(f, payload, payload_out, sink_header_bytes);
+    /* ④ 落盘：文本形态走渲染器（4KiB 缓冲流式 pwrite）；二进制形态写
+     *    88B 头 + payload 有效前缀。两种形态都在写的同时算 XXH64。 */
+    uint64_t written = 0;
+    rfs::xxh64_state hs;
+    rfs::xxh64_reset(&hs);
 
-    if (w1 != (int64_t)sink_header_bytes || w2 != (int64_t)payload_out) {
-        rfs::platform_log("ravenfs sink: write 失败 w1=%ld w2=%ld payload=%lu",
-                          (long)w1, (long)w2, (unsigned long)payload_out);
-        (void)fs.close(f);
-        return -RC_ERR_IO;
+    if (as_text) {
+        text_writer w{&fs, f, 0, 0, 0};
+        w.hs = hs;
+        if (ringtext::render(hdr, payload, payload_bytes, text_emit, &w, &st) != 0 ||
+            w.rc != 0) {
+            rfs::platform_log("ravenfs sink: 文本渲染/写入失败 off=%lu rc=%d",
+                              (unsigned long)w.off, w.rc);
+            (void)fs.close(f);
+            return -RC_ERR_IO;
+        }
+        written = w.off;
+        hs = w.hs;
+    } else {
+        const int64_t w1 = fs.pwrite(f, hdr_bytes, sink_header_bytes, 0);
+        int64_t w2 = 0;
+        if (w1 == (int64_t)sink_header_bytes && payload_out != 0)
+            w2 = fs.pwrite(f, payload, payload_out, sink_header_bytes);
+
+        if (w1 != (int64_t)sink_header_bytes || w2 != (int64_t)payload_out) {
+            rfs::platform_log("ravenfs sink: write 失败 w1=%ld w2=%ld payload=%lu",
+                              (long)w1, (long)w2, (unsigned long)payload_out);
+            (void)fs.close(f);
+            return -RC_ERR_IO;
+        }
+        rfs::xxh64_update(&hs, hdr_bytes, sink_header_bytes);
+        if (payload_out != 0) rfs::xxh64_update(&hs, payload, payload_out);
+        written = sink_header_bytes + payload_out;
     }
 
     /* ⑤ 提交：close = inode 唯一提交点；sync = 位图 → fr → SB → flush */
@@ -388,19 +567,17 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         return (rc < 0) ? rc : -RC_ERR_IO;
     }
 
-    /* ⑥ 全量回读校验（失败由 verify_readback 打印具体偏移/原因） */
-    rc = verify_readback(fs, name, hdr_bytes, payload, payload_out);
+    /* ⑥ 全量回读校验（失败由校验路径打印具体偏移/原因）：
+     *    文本 → 用同一段渲染代码重放，逐字节比对（等于同时验证渲染确定性）；
+     *    二进制 → 按 88B 头 ‖ payload 前缀逐字节比对。 */
+    rc = as_text ? verify_text(fs, name, hdr, payload, payload_bytes, written)
+                 : verify_readback(fs, name, hdr_bytes, payload, payload_out);
     if (rc != 0) return (rc < 0) ? rc : -RC_ERR_STATE;
 
-    /* ⑦ hash（与 xxh64_seed0 等价的两段流式累加）+ 固定成功行 */
-    rfs::xxh64_state hs;
-    rfs::xxh64_reset(&hs);
-    rfs::xxh64_update(&hs, hdr_bytes, sink_header_bytes);
-    if (payload_out != 0) rfs::xxh64_update(&hs, payload, payload_out);
+    /* ⑦ 成功行（hash 是文件全文的 XXH64，seed=0） */
     const uint64_t digest = rfs::xxh64_digest(&hs);
 
     rfs::platform_log("ravenfs sink: log persisted name=%s size=%lu xxh64=%016lx",
-                      name, (unsigned long)(sink_header_bytes + payload_out),
-                      (unsigned long)digest);
+                      name, (unsigned long)written, (unsigned long)digest);
     return 0;
 }
