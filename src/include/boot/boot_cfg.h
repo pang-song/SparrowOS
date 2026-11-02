@@ -53,6 +53,10 @@ enum : uint16_t {
     // 找 I219、映射 BAR0、只读 dump 寄存器并做契约自检；0 = 整段跳过。
     // 默认 0：探针会临时改 PCI Command/BAR0（探测尺寸），不该在普通启动里跑。
     BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_PROBE = 14,
+    // init.elf 侧的 e1000e 第一帧 TX 冒烟：1 = 初始化单队列控制器并发一帧
+    // dst=广播 / src=本机 MAC / EtherType=0x88B5 / payload="Hello,World"。
+    // 默认 0：会分配 DMA、改 TCTL/TDBAL 并真正发包，不能混在普通启动里。
+    BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_TX_HELLO = 15,
 
     // ── B 段：硬性启动要求（0x0100..）──────────────────────────────
     // 本次启动的硬指标（key 名 require.*，value bool）。与 A 段（行为控制）
@@ -85,6 +89,8 @@ inline constexpr boot_cfg_key_name_t BOOT_CFG_KEY_TABLE[] = {
     { "pt.ring_shift", BOOT_CFG_KEY_PT_RING_SHIFT },
     { "init.leave_with_log.e1000e_probe",
       BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_PROBE },
+    { "init.leave_with_log.e1000e_tx_hello",
+      BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_TX_HELLO },
 };
 inline constexpr uint32_t BOOT_CFG_KEY_TABLE_COUNT =
     sizeof(BOOT_CFG_KEY_TABLE) / sizeof(BOOT_CFG_KEY_TABLE[0]);
@@ -147,6 +153,7 @@ struct boot_cfg_t {
     bool        leave_with_log_dump_full_ram; // init.leave_with_log.dump_full_ram：0/1
     bool        leave_with_log_row_hammer;    // init.leave_with_log.row_hammer_attackt_reasearch：0/1
     bool        leave_with_log_e1000e_probe;  // init.leave_with_log.e1000e_probe：0/1
+    bool        leave_with_log_e1000e_tx_hello; // init.leave_with_log.e1000e_tx_hello：0/1
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
@@ -170,6 +177,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_dump_full_ram = false,
     .leave_with_log_row_hammer = false,
     .leave_with_log_e1000e_probe = false,
+    .leave_with_log_e1000e_tx_hello = false,
     .init_log_gop = false,
     .panic_mvp = 0,
     .panic_dump_target_uuid = { 0 },

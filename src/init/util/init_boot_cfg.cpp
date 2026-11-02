@@ -9,6 +9,7 @@
  *       init.leave_with_log.dump_full_ram    → bool（sink 之后做全量 RAM dump）
  *       init.leave_with_log.row_hammer_attackt_reasearch → bool（行锤实验总闸）
  *       init.leave_with_log.e1000e_probe     → bool（e1000e 硬件契约探针总闸）
+ *       init.leave_with_log.e1000e_tx_hello  → bool（e1000e 第一帧 TX 冒烟）
  *     其它键（kernel 的 log/ymir/kshell/require）在 init 世界保持默认；
  *   · 任何损坏（magic/count/长度/STR 偏移/NUL）都只丢弃该记录或整体回默认，
  *     绝不 init_fatal —— 日志功能坏了不能拖垮启动。
@@ -117,6 +118,13 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                     ++applied;
                 }
                 break;
+            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_TX_HELLO:
+                if (r[i].type == BOOT_CFG_RECORD_U64) {
+                    g_init_boot_cfg.leave_with_log_e1000e_tx_hello =
+                        (r[i].value != 0);
+                    ++applied;
+                }
+                break;
             case BOOT_CFG_KEY_INIT_LOG_GOP:
                 if (r[i].type == BOOT_CFG_RECORD_U64) {
                     g_init_boot_cfg.init_log_gop = (r[i].value != 0);
@@ -139,10 +147,12 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     // init_printk 的 GOP 后端是【运行期】开关：配置文件缺省时保持编译期默认，
     // 有键则按值覆盖（init.log.gop=1 → 打，0 → 不打）。
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
-    init_printk("boot_cfg: init.log.gop=%u row_hammer=%u e1000e_probe=%u",
+    init_printk("boot_cfg: init.log.gop=%u row_hammer=%u e1000e_probe=%u "
+                "e1000e_tx_hello=%u",
                 (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_row_hammer ? 1u : 0u),
-                (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_probe ? 1u : 0u));
+                (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_probe ? 1u : 0u),
+                (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_tx_hello ? 1u : 0u));
 
     return applied;
 }

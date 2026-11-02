@@ -20,6 +20,7 @@
 #include "abi/asset_names.h"           /* asset_names::kernel_* / gs_complexes */
 #include "init/rowhammer/rowhammer_attack.h"  /* 行锤攻击业务入口（sink 之前） */
 #include "init/core_hardwares/e1000e/e1000e_probe.h"  /* e1000e 契约探针（sink 之前） */
+#include "init/core_hardwares/e1000e/e1000e_tx_hello.h" /* e1000e 第一帧 TX 冒烟 */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -39,6 +40,16 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
         (void)e1000e_probe(mmio_partition);
     } else {
         init_printk("e1000e: 总闸关闭（init.leave_with_log.e1000e_probe=0），跳过");
+    }
+
+    /* ── e1000e 第一帧 TX 冒烟（控制器原型）──
+     * 独立总闸：会分配 DMA、改 TCTL/TDBAL 并真正发一帧广播 SpDB 帧。
+     * 放在 target uuid/NVMe 之前；无论后面落盘是否成功，这一帧的日志都在 ring 里。 */
+    if (g_init_boot_cfg.leave_with_log_e1000e_tx_hello) {
+        (void)e1000e::e1000e_tx_hello(mmio_partition);
+    } else {
+        init_printk("e1000e: tx_hello 总闸关闭"
+                    "（init.leave_with_log.e1000e_tx_hello=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;

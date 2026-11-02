@@ -235,12 +235,17 @@ MAC 提取和 verdict 逻辑都能在真实 QEMU 设备模型上走通；剩下�
 
 ## 6. 下一跳（E1）的边界
 
+> 2026-11-02 更新：E1 的第一刀（单队列 TX + RX 环预分配）已落地，
+> 设计/接口/TCG 证据见 `Docs/NIC_I219/e1000e_controller_draft.md`。
+> 下面保留当时定的边界，作为该 draft 的上游约束。
+
 - 把“映射 / 日志 / 时间”抽成 `e1000e::platform`（对照 `nvme_platform.h`），
   让 init.elf（P1 + init_printk）和将来的 kernel.elf 共用驱动核心；
 - 队列：单队列、轮询、无 MSI-X；TX legacy descriptor（EOP|IFCS|RS），
   RX extended descriptor；先 1500，再 9K（LPE/SECRC/BSEX + PBA 重算）；
 - 过滤器：`RAL0/RAH0 + AV=1`、`RCTL.BAM=1`；单播正式路径，广播兜底；
 - 只有把 E1 的 TX/RX 跑通，才谈 MSI-X / 多队列 / SpDB 流。
+  （当前 TX 已跑通；RX 只完成环/缓冲区预分配，接收 API 留白。）
 
 ## 7. 相关
 
