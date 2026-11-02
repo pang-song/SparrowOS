@@ -93,6 +93,11 @@ enum class stage : uint8_t {
 
 ## 4. init 顺序
 
+`controller::init()` 先读 PCI device id 判定家族（`classify_pch_generation`），
+再走两条不同的生命周期：
+
+### 4.1 generic 家族（QEMU 82574L）
+
 1. PCI Command：`MEM | BusMaster`；
 2. UC 映射 BAR0；
 3. 从 `RAL0/RAH0` 读 MAC，要求 `RAH0.AV=1` 且是合法单播，否则 `no_mac`；
@@ -102,32 +107,54 @@ enum class stage : uint8_t {
 7. 写 `RFCTL.EXTEN`、`RDBAL/RDBAH/RDLEN/RDH/RDT`，`RCTL`（EN=0）；
 8. `TCTL.EN=1`，TX 可用；RX 仍关闭。
 
-**为什么不做完整 `CTRL.RST`**：QEMU 上固件留下的状态足够干净，重写 ring/TCTL
-即可发包；完整 reset 会牵出 NVM 重读、PHY 训练、PCH manageability，属于
-实体机 I219 bring-up 的下一轮。本版只保证 QEMU（以及固件已把 MAC 交给 OS 的
-机器）上工作；真机 `PCIM_STATE=1`、`LAN_INIT_DONE=0`、`LU=0` 的问题没有在本版
-伪装解决。
+**为什么 generic 不做完整 `CTRL.RST`**：82574L 上固件留下的状态足够干净，重写
+ring/TCTL 即可发包；完整 reset 会牵出 NVM 重读、PHY 训练等真正属于 I219 的问题。
+QEMU 的 `-device e1000e` 只有 82574L 一个模型，这条路径是 TCG 回归的基准。
 
-## 5. QEMU TCG 证据（2026-11-02）
+### 4.2 pch 家族（真机 I219-LM 18，`8086:550b`）
 
-设备模型：QEMU 11.1.3 `-device e1000e`（82574L，`8086:10d3`），
+完整生命周期按 Linux `ich8lan.c` 翻译，逐条出处与“刻意跳过什么”见
+`e1000e_pch_lifecycle_draft.md`；代码在 `e1000e_pch_bringup.cpp`。摘要：
+
+```
+enable_pci_device (MEM+BM)
+→ init_phy_workarounds (ULP disable / K1 / LANPHYPC / PHY reset)
+→ reset_hw (IMC/RCTL/TCTL → CTRL.RST(+PHY_RST) → cfg_done → LAN_INIT_DONE
+            → post_phy_reset → OEM bits → KABGTXD → DPG_EN)
+→ read_mac (RAR0 after reset)
+→ init_hw (initialize_hw_bits → K1 → RAR0 + SHRA → MTA → setup_link
+           → TXDCTL writeback → GCR no-snoop → FFLT_DBG)
+→ power_up_phy + setup_link (82577 copper setup → autoneg → link → FC)
+→ allocate/program TX/RX rings
+→ TCTL.EN + CTRL_EXT.DRV_LOAD
+```
+
+shutdown 走 `e1000e_down(reset=true)` + close 的次序：关 RX/TX → 10ms →
+`IMC=~0` → `e1000_flush_desc_rings`（I219 环 hang workaround）→
+`reset_hw` + `init_hw` → PHY 掉电 → **清零环基址/长度** → 交回 `DRV_LOAD`。
+最后一步是自觉偏差：Linux 不复用这些 DMA 页，我们的 page_allocator 会，
+所以必须在归还前把设备看到的环地址清掉。
+
+## 5. QEMU TCG 证据（2026-11-03，3 轮生命周期）
+
+设备模型：QEMU `-device e1000e`（82574L，`8086:10d3`），
 `-netdev user,id=net0`，`-object filter-dump,...,file=e1000e_tx.pcap`。
 boot.cfg 后补：`init.leave_with_log.e1000e_tx_hello=1`、`e1000e_probe=0`。
 
-串口关键行：
+`e1000e_tx_hello` 现在强制走 **3 轮 init → hello → shutdown**，并在每轮之后
+检查 `dma_alloc/dma_free` 与 `mmio_map/unmap` 是否配平。串口关键行：
 
 ```
-e1000e: tx_hello: device 00:03.0 bar0=0x81060000/0x20000
-e1000e: MAC 52:54:00:12:34:56 (RAH0.AV=1)
-e1000e: TX: 256 entries, ring pa=0x2e2e000 bytes=0x1000 (alloc=0x1000), buffers pa=0x2e2f000 bytes=0x80000
-e1000e: RX: 256 entries, ring pa=0x2eaf000 bytes=0x1000 (alloc=0x1000), buffers pa=0x2eb0000 bytes=0x80200 stride=2050 headroom=2
-e1000e: TX setup: TDBAL=0x02e2e000 TDBAH=0x00000000 TDLEN=0x1000 TCTL=0x0103f0f8 (EN=0)
-e1000e: RX setup: RDBAL=0x02eaf000 RDBAH=0x00000000 RDLEN=0x1000 RDT=255 RCTL=0x04008000 (EN=0, receive API intentionally absent)
-e1000e: ready: TX 256 entries enabled, RX 256 entries armed (RCTL.EN=0); no interrupts, TX polled
-e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=52:54:00:12:34:56 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1)
+e1000e: tx_hello: begin (3 cycles: init->hello->shutdown)
+e1000e: family: generic (pci 8086:10d3, minimal bring-up)
+e1000e: tx_hello: cycle 1: sent 25B dst=ff:ff:ff:ff:ff:ff src=52:54:00:12:34:56 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1)
+e1000e: tx_hello: cycle 1: done sent_ok=1 dma_alloc=4 dma_free=4 live_dma=0 mmio_map=1 mmio_unmap=1 live_mmio=0 BALANCED
+e1000e: tx_hello: cycle 2: done sent_ok=1 dma_alloc=8 dma_free=8 live_dma=0 mmio_map=2 mmio_unmap=2 live_mmio=0 BALANCED
+e1000e: tx_hello: cycle 3: done sent_ok=1 dma_alloc=12 dma_free=12 live_dma=0 mmio_map=3 mmio_unmap=3 live_mmio=0 BALANCED
+e1000e: tx_hello: verdict PASS (3/3 cycles completed, live_dma=0 live_mmio=0)
 ```
 
-`filter-dump` pcap 只有一条记录，逐字节对拍：
+`filter-dump` pcap 里有 **3 条 25B 广播帧**，逐字节相同：
 
 ```
 len 25
@@ -137,30 +164,22 @@ et  0x88b5
 payload b'Hello,World'
 ```
 
-TCG 末行：`RESULT=KSHELL`（6s）。TX 的 DD 由硬件回写，不是软件假装成功；
-pcap 是 QEMU netdev 侧的独立证据。
+TCG 末行：`RESULT=KSHELL`。TX 的 DD 由硬件回写，不是软件假装成功；
+pcap 是 QEMU netdev 侧的独立证据。3 轮全 PASS 说明
+`controller::init/shutdown` 在这颗设备模型上是幂等的，且没有 DMA/MMIO 泄漏。
+
+> **I219 的 PCH 路径无法用 TCG 覆盖**：QEMU 的 e1000e 模型只有 82574L，
+> 没有 I219（0x550a/0x550b）。PCH 生命周期的寄存器序列只能靠真机验证；
+> 步骤与 Linux 出处见 `e1000e_pch_lifecycle_draft.md`，实机跑法在 §6.1。
 
 > 256 首跑曾命中一次 AP bringup `#PF`（`cpu=4 WINNER FILLED
 > rip=0xffff800000032907`）；同配置连跑 3 次均 `RESULT=KSHELL`，e1000e
 > 日志与 pcap 每次一致。判为 TCG AP 启动竞态噪声，不是 256-entry 环导致；
 > 与探针 draft 里记录的 `rip=0x70d` 同类。
 
-第二次把 `e1000e_probe=1` 与 `e1000e_tx_hello=1` 同时打开（验证探针改用
-`e1000e::init_platform` 后行为未变）：
-
-```
-e1000e: check RAH0.AV + unicast MAC        PASS  AV=1, MAC is a valid unicast
-e1000e: check CTRL reset bits clear        PASS  RST=0, PHY_RST=0
-e1000e: check STATUS link/speed            PASS  LU=1 speed=1000 full-duplex
-e1000e: check ring alignment               SKIP  RDLEN=0 and TDLEN=0 (no firmware ring)
-e1000e: probe: verdict PASS (3 pass / 0 fail / 1 skip)
-...
-e1000e: tx_hello: sent 25B ... (DD observed, frames_sent=1)
-```
-
-pcap 同样只有一条 25B 记录，字段与上表一致。
-
 ## 6. 复现方法
+
+### 6.0 TCG（generic 82574L）
 
 1. `make kernel_resources`（g++，产物落源码根）；
 2. 后补 `/boot.cfg`（只改副本）：
@@ -172,30 +191,72 @@ pcap 同样只有一条 25B 记录，字段与上表一致。
    ```
 3. 临时把 TCG 脚本的 `virtio-net-pci` 换成 `e1000e`，并挂
    `-object filter-dump,id=fd0,netdev=net0,file=/tmp/e1000e_tx.pcap`；
-4. `Tools/tcg-trace/tcg-trace.sh --tag e1000e_tx_hello`；
-5. 串口看 `sent 25B ... DD observed`，pcap 看广播/0x88b5/Hello,World。
+4. `Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle`；
+5. 串口看 3 条 `cycle N: done ... BALANCED` + `verdict PASS`；
+   pcap 看 3 条广播/0x88b5/Hello,World。
 
 > 临时的 QEMU 命令行改动只用于本次取证，不写进 `tcg-trace.sh` 的默认路径；
 > 默认路径继续用 virtio-net，避免改变人类镜像的行为。
+
+### 6.1 真机 I219（PSLaptop，8086:550b）
+
+同一份 boot.cfg 即可；不需要任何“强制 pch”开关——device id 0x550b 会
+自动命中 `pch_generation::mtp`。串口（或 `init_log_<salt>.log`）应看到：
+
+```
+e1000e: family: pch generation=11 (pci 8086:550b, ich8lan.c lifecycle)
+e1000e: pch: reset_hw done (do_phy_reset=1 ...)
+e1000e: pch: PHY id=0x015400a0 revision=... type=9 (i217=9 ...)
+e1000e: pch: MAC 40:c2:ba:4c:cb:64 (RAR0.AV=1 after reset)
+e1000e: pch: ready (link=1 speed=1000 duplex=2) ...
+e1000e: tx_hello: cycle N: done sent_ok=1 ... BALANCED
+e1000e: tx_hello: verdict PASS (3/3 cycles completed, ...)
+```
+
+判读要点：
+
+| 现象 | 含义 |
+|---|---|
+| `generation=11`（mtp） | device id 分档正确 |
+| `do_phy_reset=1` | FWSM.RSPCIPHY 置位，ME 没有阻止 PHY 复位 |
+| `PHY id=0x015400a0 type=9` | I217 集成 PHY 可访问，分页/MDIC 契约通过 |
+| `link=1` / `STATUS.LU=1` | PHY autoneg 完成；没插线时 `link=0` 属预期 |
+| `sent_ok=1`（DD） | MAC 真的把帧交给了 PHY；pcap 端由 LpVice 对账 |
+| `BALANCED` ×3 | 三轮 init/shutdown 无 DMA/MMIO 泄漏 |
+
+若 `link=0`：检查网线/对端；若 `PHY id` 为 0：看前一行是否
+`LANPHYPC toggle blocked by ME/SOL`，那是 manageability 独占 PHY，
+不是本驱动的 bug。
 
 ## 7. 留白 / 下一跳
 
 1. **RX 消费**：实现 `receive()`（轮询 RDH/DD、取 length、回收 RDT），
    然后才置 `RCTL.EN=1`；当前 Ring 已挂好，只差消费逻辑。
-2. **真机 I219**：`CTRL.RST`/PHY/链路训练、NVM/flashless shadow-RAM、
-   `LAN_INIT_DONE`、manageability/PBA 重配；真机 `LU=0` 时不能假设能发。
-3. **中断/MSI-X/多队列/RSS**：等单队列轮询稳定、真机 TX/RX 都跑通再谈。
-4. **巨帧**：`RCTL.LPE/BSEX` + `PBA` 重平衡；当前 `PBA=0x0006001a` 的 RX/TX
+2. **真机 I219 验证**：PCH 生命周期已按 `ich8lan.c` 落地，但 QEMU 没有
+   I219 模型；需要在 PSLaptop 上跑一次 3 轮循环，并观察 `link=1` / DD /
+   LpVice pcap 对账。若失败，按 §6.1 的判读表定位。
+3. **NVM/Flash 子系统**：MAC 备份、校验和、LED 扩展配置（`sw_lcd_config`）、
+   EEE 广告、PBA 字符串目前显式跳过；它们不阻塞数据面，但要在 PCH 生命周期
+   升级为 spec 之前补齐或书面确认“永不做”。
+4. **中断/MSI-X/多队列/RSS**：等单队列轮询稳定、真机 TX/RX 都跑通再谈。
+5. **巨帧**：`RCTL.LPE/BSEX` + `PBA` 重平衡；当前 `PBA=0x0006001a` 的 RX/TX
    配比不适合 9K。
-5. **SpDB 帧协议**：EtherType 与流型已有基调，帧头/分片/可靠性仍按
+6. **SpDB 帧协议**：EtherType 与流型已有基调，帧头/分片/可靠性仍按
    `Docs/ravenfs/spdb_roadmap.md` 的纪律，不提前设计。
 
 ## 8. 相关
 
 - 硬件契约与探针证据：`Docs/NIC_I219/e1000e_contract_probe_draft.md`
+- **I219/PCH 生命周期逐条出处与跳过项**：`Docs/NIC_I219/e1000e_pch_lifecycle_draft.md`
 - SpDB 排期：`Docs/ravenfs/spdb_roadmap.md`
+- 对端收包与对账（LpVice）：`/opt/sparrowos/bin/spdb-hello-recv`、
+  `spdb-hello-arm`；帧的逐字节形状与对账清单见
+  `/opt/sparrowos/docs/hello-rx.md`（快照，冲突时以本仓 `e1000e_tx_hello.h` 为准）
 - 源码头：`src/include/init/core_hardwares/e1000e/`
   - `e1000e_regs.h` / `e1000e_defs.h` / `e1000e_desc.h`
   - `e1000e_platform.h` / `e1000e_controller.h` / `e1000e_init_env.h`
   - `e1000e_tx_hello.h`
-- 实现：`src/init/core_hardwares/e1000e_{controller,init_env,tx_hello}.cpp`
+- 实现：
+  - `src/init/core_hardwares/e1000e_controller.cpp`（家族判定 + generic 路径）
+  - `src/init/core_hardwares/e1000e_pch_bringup.cpp`（I219/PCH 生命周期）
+  - `src/init/core_hardwares/e1000e_{init_env,tx_hello}.cpp`

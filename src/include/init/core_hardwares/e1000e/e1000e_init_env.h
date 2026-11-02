@@ -51,10 +51,32 @@ public:
     void* ram_va(uint64_t pa) override;
     void log(nvme::log_level level, const char* fmt, ...) override;
 
+    /**
+     * 生命周期幂等自检计数：controller 每轮 init/shutdown 必须让
+     * live 归零。只统计驱动面（dma_alloc/dma_free、map_mmio/unmap_mmio），
+     * 不把 ECAM 扫描的 map_region 混进来。
+     */
+    struct resource_stats {
+        uint64_t dma_allocs = 0;
+        uint64_t dma_frees = 0;
+        uint64_t mmio_maps = 0;
+        uint64_t mmio_unmaps = 0;
+    };
+    const resource_stats& resources() const { return resources_; }
+    uint64_t live_dma_allocations() const
+    {
+        return resources_.dma_allocs - resources_.dma_frees;
+    }
+    uint64_t live_mmio_mappings() const
+    {
+        return resources_.mmio_maps - resources_.mmio_unmaps;
+    }
+
 private:
     mmu_partition& mmio_;
     uint64_t fake_us_ = 0;
     bool hpet_ok_ = false;
+    resource_stats resources_{};
 };
 
 /**

@@ -35,6 +35,7 @@ inline constexpr uint32_t FCAL = 0x00028;  // Flow Control Address Low - RW
 inline constexpr uint32_t FCAH = 0x0002C;  // Flow Control Address High -RW
 inline constexpr uint32_t FEXT = 0x0002C;  // Future Extended - RW
 inline constexpr uint32_t FEXTNVM = 0x00028;  // Future Extended NVM - RW
+inline constexpr uint32_t STRAP = 0x0000C;  // Strap / EEPROM-less config (ich8lan.h)
 inline constexpr uint32_t FEXTNVM3 = 0x0003C;  // Future Extended NVM 3 - RW
 inline constexpr uint32_t FEXTNVM4 = 0x00024;  // Future Extended NVM 4 - RW
 inline constexpr uint32_t FEXTNVM5 = 0x00014;  // Future Extended NVM 5 - RW
@@ -166,6 +167,7 @@ inline constexpr uint32_t ICTXQMTC = 0x0411C;  // Interrupt Cause Tx Queue Min T
 inline constexpr uint32_t ICRXDMTC = 0x04120;  // Interrupt Cause Rx Desc Min Thresh Count
 inline constexpr uint32_t ICRXOC = 0x04124;  // Interrupt Cause Receiver Overrun Count
 inline constexpr uint32_t CRC_OFFSET = 0x05F50;  // CRC Offset register
+inline constexpr uint32_t FCRTV_PCH = 0x05F40;  // PCH Flow Control Refresh Timer Value (ich8lan.h)
 inline constexpr uint32_t PCS_LCTL = 0x04208;  // PCS Link Control - RW
 inline constexpr uint32_t PCS_LSTAT = 0x0420C;  // PCS Link Status - RO
 inline constexpr uint32_t PCS_ANADV = 0x04218;  // AN advertisement - RW
@@ -188,6 +190,7 @@ inline constexpr uint32_t GCR = 0x05B00;  // PCI-Ex Control
 inline constexpr uint32_t GCR2 = 0x05B64;  // PCI-Ex Control #2
 inline constexpr uint32_t FACTPS = 0x05B30;  // Function Active and Power State to MNG
 inline constexpr uint32_t SWSM = 0x05B50;  // SW Semaphore
+inline constexpr uint32_t H2ME = 0x05B50;  // Host to ME (PCH; aliases SWSM, ich8lan.h)
 inline constexpr uint32_t FWSM = 0x05B54;  // FW Semaphore
 inline constexpr uint32_t EXFWSM = 0x05B58;  // Extended FW Semaphore
 inline constexpr uint32_t SWSM2 = 0x05B58;
@@ -273,6 +276,10 @@ inline constexpr uint32_t RAH(uint32_t i)
 inline constexpr uint32_t SHRAL(uint32_t i) { return 0x05438u + i * 8u; }
 inline constexpr uint32_t SHRAH(uint32_t i) { return 0x0543Cu + i * 8u; }
 
+// I219 (PCH LPT+) shared receive address array：SHRAL/SHRAH(i) = index i-1
+inline constexpr uint32_t SHRAL_PCH_LPT(uint32_t i) { return 0x05408u + i * 8u; }
+inline constexpr uint32_t SHRAH_PCH_LPT(uint32_t i) { return 0x0540Cu + i * 8u; }
+
 inline constexpr uint32_t MDEF(uint32_t n) { return 0x05890u + 4u * n; }
 inline constexpr uint32_t RETA(uint32_t i) { return 0x05C00u + i * 4u; }
 inline constexpr uint32_t RSSRK(uint32_t i) { return 0x05C80u + i * 4u; }
@@ -295,6 +302,9 @@ static_assert(MTA == 0x05200u, "MTA");
 static_assert(RAL(0) == 0x05400u, "RAL0");
 static_assert(RAH(0) == 0x05404u, "RAH0");
 static_assert(VFTA == 0x05600u, "VFTA");
+static_assert(STRAP == 0x0000Cu, "STRAP");
+static_assert(H2ME == 0x05B50u, "H2ME");
+static_assert(FCRTV_PCH == 0x05F40u, "FCRTV_PCH");
 
 } // namespace regs
 } // namespace e1000e

@@ -561,6 +561,185 @@ inline constexpr uint32_t GG82563_PHY_INBAND_CTRL = GG82563_REG(194, 18);  // In
 // 因此从 e1000e_regs.h 移到这里，与 GG82563_REG 同一编码。
 inline constexpr uint32_t I82579_DFT_CTRL = GG82563_REG(769, 20);
 
+// ════════════════════════════════════════════════════════════════
+// I219 / PCH 生命周期（init/shutdown）契约
+//
+// 来源：Linux 7.2.10 e1000e/{ich8lan.c,ich8lan.h,phy.c,phy.h,manage.h,
+//       netdev.c,defines.h}。命名去掉 E1000_ 前缀后 1:1 保留，
+//       以便与 Linux 源逐条 grep 对拍。
+//
+// 这一段只收“I219 MAC + 集成 PHY（i217）bring-up 真正用到”的位；
+// 数值和表达式原样照抄，不做化简。
+// ════════════════════════════════════════════════════════════════
+
+inline constexpr uint32_t BIT(uint32_t n) { return 1u << n; }
+
+// ── FW Semaphore（FWSM）── ich8lan.h / manage.h
+inline constexpr uint32_t ICH_FWSM_RSPCIPHY = 0x00000040;  // Reset PHY on PCI Reset
+inline constexpr uint32_t ICH_FWSM_FW_VALID = 0x00008000;  // FW Valid bit
+inline constexpr uint32_t FWSM_ULP_CFG_DONE = 0x00000400;  // Low power cfg done
+inline constexpr uint32_t FWSM_WLOCK_MAC_MASK = 0x00000380;
+inline constexpr uint32_t FWSM_WLOCK_MAC_SHIFT = 7;
+inline constexpr uint32_t ICH_MNG_IAMT_MODE = 0x2;
+inline constexpr uint32_t FWSM_MODE_MASK = 0x0000000E;
+inline constexpr uint32_t FWSM_MODE_SHIFT = 1;
+
+// ── Host-to-ME（H2ME）── ich8lan.h
+inline constexpr uint32_t H2ME_START_DPG = 0x00000001;
+inline constexpr uint32_t H2ME_EXIT_DPG = 0x00000002;
+inline constexpr uint32_t H2ME_ULP = 0x00000800;
+inline constexpr uint32_t H2ME_ENFORCE_SETTINGS = 0x00001000;
+
+// ── Future-Extended NVM 位 ── ich8lan.h
+inline constexpr uint32_t FEXTNVM_SW_CONFIG_ICH8M = (1u << 27);
+inline constexpr uint32_t FEXTNVM7_DISABLE_SMB_PERST = 0x00000020;
+inline constexpr uint32_t FEXTNVM7_SIDE_CLK_UNGATE = 0x00000004;
+inline constexpr uint32_t FEXTNVM9_IOSFSB_CLKGATE_DIS = 0x00000800;
+inline constexpr uint32_t FEXTNVM9_IOSFSB_CLKREQ_DIS = 0x00001000;
+inline constexpr uint32_t FEXTNVM11_DISABLE_MULR_FIX = 0x00002000;
+inline constexpr uint32_t FEXTNVM3_PHY_CFG_COUNTER_MASK = 0x0C000000;
+inline constexpr uint32_t FEXTNVM3_PHY_CFG_COUNTER_50MSEC = 0x08000000;
+
+// ── CTRL_EXT / TARC / RXDCTL / FFLT_DBG ──
+// BIT(22) 在 Linux 源里没有名字，保持同样的裸位写法。
+inline constexpr uint32_t CTRL_EXT_BIT22 = 0x00400000;
+inline constexpr uint32_t TXDCTL_BIT22 = 0x00400000;
+inline constexpr uint32_t FFLT_DBG_DONT_GATE_WAKE_DMA_CLK = 0x00001000;
+inline constexpr uint32_t RXDCTL_THRESH_UNIT_DESC = 0x01000000;
+
+// ── PCIe GCR（no-snoop 全清）── defines.h
+// 六个 GCR_* / PCIE_NO_SNOOP_ALL 已在上面的 defines.h 移植段落里定义，
+// 这里只复用，不重复。
+
+// ── I219 描述符环 hang 复位（netdev.c e1000_flush_desc_rings）──
+inline constexpr uint32_t PCICFG_DESC_RING_STATUS = 0x00E4;  // PCI config space
+inline constexpr uint32_t FLUSH_DESC_REQUIRED = 0x0100;
+
+// ── 超时 / 水位（ich8lan.h / netdev.c）──
+inline constexpr uint32_t SW_FLAG_TIMEOUT = 1000;       // ms
+inline constexpr uint32_t ICH8_LAN_INIT_TIMEOUT = 1500; // iterations of ~150us
+inline constexpr uint32_t CHECK_RESET_BLOCK_COUNT = 30; // ich8lan.c check_reset_block
+inline constexpr uint32_t PHY_WUC_TOGGLE_POLL_COUNT = 20;
+inline constexpr uint32_t FC_HIGH_WATER_PCH = 0x05C20;   // netdev.c e1000e_reset
+inline constexpr uint32_t FC_LOW_WATER_PCH = 0x05048;
+inline constexpr uint32_t FC_PAUSE_TIME_PCH = 0xFFFF;
+inline constexpr uint32_t FC_REFRESH_TIME_PCH = 0xFFFF;
+inline constexpr uint32_t PBA_26K = 0x001A;             // ei->pba (board_pch_mtp)
+inline constexpr uint32_t PCH_LPT_RAR_ENTRIES = 12;      // RAR[0] + SHRA[0..10]
+inline constexpr uint32_t PCH_MTA_REG_COUNT = 32;        // mac->mta_reg_count
+inline constexpr uint32_t ETH_P_8021Q = 0x8100;          // netdev.c ew32(VET, ...)
+
+// ── MII / PHY 寄存器与位（phy.h / phy.c / ich8lan.h）──
+inline constexpr uint32_t MII_BMCR = 0x00;
+inline constexpr uint32_t MII_BMSR = 0x01;
+inline constexpr uint32_t MII_PHYSID1 = 0x02;
+inline constexpr uint32_t MII_PHYSID2 = 0x03;
+inline constexpr uint32_t MII_ADVERTISE = 0x04;
+inline constexpr uint32_t MII_LPA = 0x05;
+inline constexpr uint32_t MII_CTRL1000 = 0x09;
+
+inline constexpr uint32_t BMCR_ANRESTART = 0x00000200;
+inline constexpr uint32_t BMCR_PDOWN = 0x00000800;
+inline constexpr uint32_t BMCR_ANENABLE = 0x00001000;
+inline constexpr uint32_t BMSR_LSTATUS = 0x0004;
+inline constexpr uint32_t BMSR_ANEGCOMPLETE = 0x0020;
+
+inline constexpr uint32_t ADVERTISE_PAUSE_CAP = 0x0400;
+inline constexpr uint32_t ADVERTISE_PAUSE_ASYM = 0x0800;
+
+// MII 寄存器位（linux/mii.h）。注意与上面的“内部广告掩码”
+// ADVERTISE_10_HALF（带下划线、0x0001）不是同一个命名空间：
+//   · autoneg_advertised 用带下划线的内部掩码；
+//   · MII_ADVERTISE / MII_CTRL1000 寄存器用这里的不带下划线位。
+inline constexpr uint32_t ADVERTISE_10HALF = 0x0020;
+inline constexpr uint32_t ADVERTISE_10FULL = 0x0040;
+inline constexpr uint32_t ADVERTISE_100HALF = 0x0080;
+inline constexpr uint32_t ADVERTISE_100FULL = 0x0100;
+inline constexpr uint32_t ADVERTISE_1000HALF = 0x0100;   // MII_CTRL1000
+inline constexpr uint32_t ADVERTISE_1000FULL = 0x0200;   // MII_CTRL1000
+inline constexpr uint32_t LPA_PAUSE_CAP = 0x0400;
+inline constexpr uint32_t LPA_PAUSE_ASYM = 0x0800;
+inline constexpr uint32_t CTL1000_ENABLE_MASTER = 0x1000;
+inline constexpr uint32_t CTL1000_AS_MASTER = 0x0800;
+
+inline constexpr uint32_t IGP01E1000_PHY_PAGE_SELECT = 0x1F;  // reg 31
+inline constexpr uint32_t PHY_PAGE_SHIFT = 5;
+inline constexpr uint32_t PHY_UPPER_SHIFT = 21;
+inline constexpr uint32_t HV_INTC_FC_PAGE_START = 768;
+inline constexpr uint32_t BM_PORT_CTRL_PAGE = 769;
+inline constexpr uint32_t BM_WUC_PAGE = 800;
+inline constexpr uint32_t HV_STATS_PAGE = 778;
+
+// PHY page/reg 编码（ich8lan.h PHY_REG / phy.h BM_PHY_REG）
+inline constexpr uint32_t PHY_REG(uint32_t page, uint32_t reg)
+{
+    return ((reg & MAX_PHY_REG_ADDRESS) |
+            ((page & 0xFFFFu) << PHY_PAGE_SHIFT) |
+            (((reg & ~MAX_PHY_REG_ADDRESS) << (PHY_UPPER_SHIFT - PHY_PAGE_SHIFT))));
+}
+inline constexpr uint32_t BM_PHY_REG_PAGE(uint32_t offset)
+{
+    return ((offset >> PHY_PAGE_SHIFT) & 0xFFFFu);
+}
+inline constexpr uint32_t BM_PHY_REG_NUM(uint32_t offset)
+{
+    return ((offset & MAX_PHY_REG_ADDRESS) |
+            ((offset >> (PHY_UPPER_SHIFT - PHY_PAGE_SHIFT)) & ~MAX_PHY_REG_ADDRESS));
+}
+
+inline constexpr uint32_t BM_PORT_GEN_CFG = PHY_REG(BM_PORT_CTRL_PAGE, 17);
+inline constexpr uint32_t BM_WUC_HOST_WU_BIT = 0x0010;  // BIT(4)
+inline constexpr uint32_t CV_SMB_CTRL = PHY_REG(BM_PORT_CTRL_PAGE, 23);
+inline constexpr uint32_t CV_SMB_CTRL_FORCE_SMBUS = 0x0001;
+inline constexpr uint32_t HV_OEM_BITS = PHY_REG(768, 25);
+inline constexpr uint32_t HV_OEM_BITS_LPLU = 0x0004;
+inline constexpr uint32_t HV_OEM_BITS_GBE_DIS = 0x0040;
+inline constexpr uint32_t HV_OEM_BITS_RESTART_AN = 0x0400;
+inline constexpr uint32_t HV_PM_CTRL = PHY_REG(770, 17);
+inline constexpr uint32_t HV_PM_CTRL_K1_ENABLE = 0x4000;
+inline constexpr uint32_t I217_PHY_TIMEOUTS_REG = PHY_REG(770, 21);
+inline constexpr uint32_t I217_PHY_TIMEOUTS_K1_EXIT_TO_MASK = 0x0FC0;
+inline constexpr uint32_t I218_ULP_CONFIG1 = PHY_REG(779, 16);
+inline constexpr uint32_t I218_ULP_CONFIG1_START = 0x0001;
+inline constexpr uint32_t I218_ULP_CONFIG1_IND = 0x0004;
+inline constexpr uint32_t I218_ULP_CONFIG1_STICKY_ULP = 0x0010;
+inline constexpr uint32_t I218_ULP_CONFIG1_INBAND_EXIT = 0x0020;
+inline constexpr uint32_t I218_ULP_CONFIG1_WOL_HOST = 0x0040;
+inline constexpr uint32_t I218_ULP_CONFIG1_RESET_TO_SMBUS = 0x0100;
+inline constexpr uint32_t I218_ULP_CONFIG1_EN_ULP_LANPHYPC = 0x0400;
+inline constexpr uint32_t I218_ULP_CONFIG1_DIS_CLR_STICKY_ON_PERST = 0x0800;
+inline constexpr uint32_t I218_ULP_CONFIG1_DISABLE_SMB_PERST = 0x1000;
+
+inline constexpr uint32_t I82577_CFG_REG = 22;
+inline constexpr uint32_t I82577_CFG_ASSERT_CRS_ON_TX = 0x8000;   // BIT(15)
+inline constexpr uint32_t I82577_CFG_ENABLE_DOWNSHIFT = (3u << 10);
+inline constexpr uint32_t I82577_PHY_CTRL_2 = 18;
+inline constexpr uint32_t I82577_PHY_CTRL2_MANUAL_MDIX = 0x0200;
+inline constexpr uint32_t I82577_PHY_CTRL2_AUTO_MDI_MDIX = 0x0400;
+inline constexpr uint32_t I82577_PHY_CTRL2_MDIX_CFG_MASK = 0x0600;
+
+// PHY 类型：只保留本文件用得到的 + 相邻家族，顺序与 hw.h 一致。
+enum class phy_kind : uint8_t {
+    unknown = 0,
+    m88,
+    igp_2,
+    igp_3,
+    ife,
+    bm,
+    p_82578,
+    p_82577,
+    p_82579,
+    i217,
+};
+
+// 流控模式（hw.h e1000_fc_type）
+enum class fc_mode : uint32_t {
+    none = 0,
+    rx_pause = 1,
+    tx_pause = 2,
+    full = 3,
+};
+
 } // namespace defs
 
 // 器件 ID 单独一层：probe 只按 class 02/00 + vendor 找设备，ID 表用于日志标注。

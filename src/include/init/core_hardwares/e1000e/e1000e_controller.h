@@ -50,16 +50,36 @@
  *   · 调用方负责构造 MAC 头；驱动不解析 EtherType，也不做 VLAN/TSO/校验和卸载。
  *
  * ════════════════════════════════════════════════════════════════
+ * 两条生命周期（2026-11-03 设计方拍板）
+ * ════════════════════════════════════════════════════════════════
+ * init() 先读 PCI device id 判定家族，再走对应生命周期：
+ *
+ *   · generic — 82571/82572/82573/82574/82583/80003es2lan（82571.c）。
+ *       QEMU `-device e1000e` 是 82574L（8086:10d3），走这条：只做
+ *       “软静默 + 重写环 + TCTL.EN”，不碰 MAC/PHY 复位。TCG 回归用这条。
+ *
+ *   · pch — I219（ich8lan.c）。本机 I219-LM 18（8086:550b）走这条：
+ *       完整的 MAC 全局复位、集成 PHY（LANPHYPC/SMBus/K1/ULP）、
+ *       LAN_INIT_DONE、autoneg 广告、流控水位、I219 描述符环 hang 复位。
+ *       细节与逐条 Linux 出处见 e1000e_pch_bringup.cpp 文件头。
+ *
+ * shutdown() 对称：generic 只停数据面；pch 走 e1000e_down(reset=true)
+ * + PHY 掉电，并在归还 DMA 页前清掉 TDBAL/TDLEN/RDBAL/RDLEN。
+ *
+ * ════════════════════════════════════════════════════════════════
  * 当前不做（明确留白）
  * ════════════════════════════════════════════════════════════════
  *   · RX 收包 / 回收 / 上层投递（RCTL.EN 保持 0）；
  *   · 中断、MSI-X、多队列、RSS；
- *   · MAC/PHY 完整 reset、NVM 读取、链路训练、巨帧、VLAN、TSO、校验和卸载。
- *   真机 I219 的 firmware/manageability 状态（PCIM_STATE=1、LAN_INIT_DONE=0）
- *   需要单独一轮 bring-up；本版先在 QEMU e1000e（82574L）上跑通 TX。
+ *   · NVM/Flash 读取（校验和、LED 扩展配置、EEE 广告、PBA 字符串）、
+ *     manageability pass-through、WoL、PTP、PHY 统计；
+ *   · 巨帧、VLAN、TSO、校验和卸载。
+ *   PCH 路径的 “SKIP” 点在 e1000e_pch_bringup.cpp 与
+ *   Docs/NIC_I219/e1000e_pch_lifecycle_draft.md 里逐条列明。
  */
 #include <stdint.h>
 
+#include "init/core_hardwares/e1000e/e1000e_defs.h"
 #include "init/core_hardwares/e1000e/e1000e_desc.h"
 #include "init/core_hardwares/e1000e/e1000e_platform.h"
 
@@ -115,6 +135,43 @@ enum class status : uint8_t {
     hardware_fault,
 };
 
+/**
+ * 设备家族：决定 init/shutdown 走哪条生命周期。
+ *
+ *   · generic — 82571/82572/82573/82574/82583/80003es2lan 家族
+ *       (Linux 82571.c / 80003es2lan.c)。QEMU `-device e1000e`
+ *       (82574L, 8086:10d3) 属于这一族，走既有的最小 bring-up。
+ *   · pch — ICH8/ICH9/ICH10/PCH 家族（Linux ich8lan.c）。本机
+ *       I219-LM 18 (8086:550b) 走这一族，做完整的 MAC/PHY 生命周期。
+ */
+enum class family : uint8_t {
+    generic = 0,
+    pch,
+};
+
+/**
+ * PCH 世代。数值顺序与 Linux `enum e1000_mac_type` 的 PCH 段一致，
+ * 因此 ich8lan.c 里所有 `hw->mac.type >= e1000_pch_xxx` 的判据都能
+ * 原样翻译成 `pch_gen_ >= pch_generation::xxx`。
+ */
+enum class pch_generation : uint8_t {
+    none = 0,     // 非 PCH（generic 家族）
+    ich8lan,
+    ich9lan,
+    ich10lan,
+    pchlan,
+    pch2lan,
+    lpt,
+    spt,
+    cnp,
+    tgp,
+    adp,
+    mtp,
+    lnp,
+    ptp,
+    nvp,
+};
+
 enum class stage : uint8_t {
     none = 0,
     pci_enable,
@@ -126,6 +183,10 @@ enum class stage : uint8_t {
     tx_setup,
     rx_setup,
     tx_send,
+    pch_phy,
+    pch_reset,
+    pch_hw_init,
+    pch_link,
     shutdown,
 };
 
@@ -135,6 +196,18 @@ struct result {
 
     constexpr bool ok() const { return code == status::ok; }
 };
+
+/**
+ * 把 PCI device id 映射到 PCH 世代。
+ *
+ * 分档依据 Linux e1000e/netdev.c 的 `e1000_pci_tbl`（driver_data）以及
+ * `ich8lan.c` 里各 `e1000_pch_*_info` 的 `.mac` 字段：
+ *   board_pch_lpt → lpt, board_pch_spt → spt, board_pch_cnp → cnp,
+ *   board_pch_tgp → tgp, board_pch_adp → adp, board_pch_mtp → mtp,
+ *   board_pch_ptp → ptp。
+ * 非 PCH 的 8257x/80003es2lan 返回 none。
+ */
+pch_generation classify_pch_generation(uint16_t device_id);
 
 /**
  * 一对 TX/RX 队列的同步控制器。
@@ -181,6 +254,18 @@ public:
     uint32_t rx_entry_count() const { return RX_ENTRY_COUNT; }
     uint32_t tx_frames_sent() const { return tx_frames_sent_; }
 
+    /// 走的是哪条生命周期（generic = 82574L 等；pch = I219/ich8lan）。
+    family dev_family() const { return family_; }
+
+    /// PCH 世代；generic 家族返回 none。
+    pch_generation pch_gen() const { return pch_gen_; }
+
+    /// PCI device id（配置空间 0x02，小端 16 位）。
+    uint16_t device_id() const { return device_id_; }
+
+    /// 最近一次 link 判定（PCH 路径会读 PHY BMSR / STATUS）。
+    bool link_up() const { return link_up_; }
+
     /// RX 环是否已就绪（缓冲区已挂好；接收 API 尚未实现，RCTL.EN=0）。
     bool rx_armed() const { return rx_armed_; }
 
@@ -197,6 +282,12 @@ public:
 private:
     result failure(stage step, status code) const { return {code, step}; }
 
+    result detect_family();
+    result init_generic();
+    result init_pch();
+    void   shutdown_pch();
+    void   free_dma_and_mmio();
+
     result enable_pci_device();
     result map_bar();
     result read_mac();
@@ -205,6 +296,51 @@ private:
     result allocate_rx();
     result setup_tx();
     result setup_rx();
+
+    // ── PCH（I219 / ich8lan.c）生命周期 ──────────────────────
+    // 所有名字去掉 E1000_ 前缀后与 Linux 源一一对应；返回 false 表示
+    // 该步骤失败（调用方负责记录 stage/status 并回滚）。
+    bool pch_acquire_swflag();
+    void pch_release_swflag();
+    bool pch_reset_blocked();
+    bool pch_disable_pcie_master();
+
+    bool phy_mdic_read(uint32_t addr, uint32_t reg, uint16_t* out);
+    bool phy_mdic_write(uint32_t addr, uint32_t reg, uint16_t value);
+    bool phy_set_page(uint32_t page_shifted);
+    bool phy_hv_read(uint32_t offset, uint16_t* out);
+    bool phy_hv_write(uint32_t offset, uint16_t value);
+    bool pch_get_phy_id();
+    defs::phy_kind phy_kind_from_id(uint32_t id) const;
+
+    bool pch_init_phy_workarounds();
+    bool pch_phy_is_accessible(uint32_t* id);
+    bool pch_toggle_lanphypc();
+    bool pch_reconfigure_k1();
+    bool pch_disable_ulp(bool force);
+    bool pch_phy_hw_reset_generic();
+    bool pch_get_cfg_done();
+    bool pch_lan_init_done();
+    bool pch_post_phy_reset();
+    bool pch_oem_bits_config(bool d0_state);
+    bool pch_reset_hw();
+    bool pch_read_mac();
+    bool pch_init_hw();
+    bool pch_initialize_hw_bits();
+    bool pch_setup_link();
+    bool pch_setup_copper_link_pch_lpt();
+    bool pch_copper_link_setup_82577();
+    bool pch_phy_setup_autoneg();
+    bool pch_force_mac_fc();
+    bool pch_config_fc_after_link_up();
+    bool pch_has_link(bool* link, uint32_t iterations, uint32_t interval_us);
+    bool pch_flush_desc_rings();
+    void pch_clear_hw_cntrs();
+    void pch_power_up_phy();
+    void pch_power_down_phy();
+    bool pch_check_mng_mode() const;
+    void pch_get_hw_control();
+    void pch_release_hw_control();
 
     uint32_t rd32(uint32_t offset) const;
     void     wr32(uint32_t offset, uint32_t value);
@@ -220,6 +356,27 @@ private:
     // ── 身份 ─────────────────────────────────────────────────
     uint8_t mac_[6] = {};
     bool    ready_ = false;
+
+    // ── 设备家族 / PCH 世代 ──────────────────────────────────
+    family         family_ = family::generic;
+    pch_generation pch_gen_ = pch_generation::none;
+    uint16_t       device_id_ = 0;
+
+    // ── PCH 集成 PHY 状态 ────────────────────────────────────
+    defs::phy_kind phy_type_ = defs::phy_kind::unknown;
+    uint32_t       phy_id_ = 0;
+    uint32_t       phy_revision_ = 0;
+    uint32_t       phy_addr_ = 2;          // I219 普通 MII 页走 PHY addr 2
+    bool           phy_retry_enabled_ = false;
+    uint32_t       phy_retry_count_ = 0;
+    bool           swflag_held_ = false;
+    bool           drv_load_set_ = false;
+    bool           link_up_ = false;
+
+    // e1000e_reset() 给 PCH 的默认水位（MTU <= 1500）。
+    uint32_t       fc_high_water_ = defs::FC_HIGH_WATER_PCH;
+    uint32_t       fc_low_water_ = defs::FC_LOW_WATER_PCH;
+    defs::fc_mode  fc_current_ = defs::fc_mode::full;
 
     // ── DMA 资源 ─────────────────────────────────────────────
     dma_buffer tx_ring_{};

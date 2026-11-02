@@ -229,3 +229,15 @@ ss_show: shell_screen_host_test
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 panic_pmem_test: panic_pmem_test.o ../panic/panic_pmem.o
 	$(CXX) -o $@ panic_pmem_test.o ../panic/panic_pmem.o $(LDFLAGS)
+
+# e1000e_pch_classify_test — I219/PCH 家族判定 + 契约常量（宿主，无内核依赖）
+E1000E_PCH_FLAGS = $(CXXFLAGS) -std=c++23 -Wno-unused-parameter
+E1000E_PCH_SRCS  = ../init/core_hardwares/e1000e_controller.cpp \
+                   ../init/core_hardwares/e1000e_pch_bringup.cpp
+e1000e_pch_classify_test: e1000e_pch_classify_test.cpp $(E1000E_PCH_SRCS)
+	$(CXX) $(E1000E_PCH_FLAGS) -o $@ $^ $(LDFLAGS)
+
+run_e1000e_pch_classify: e1000e_pch_classify_test
+	./e1000e_pch_classify_test
+
+.PHONY: run_e1000e_pch_classify

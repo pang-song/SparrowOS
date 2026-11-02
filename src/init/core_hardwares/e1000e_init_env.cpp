@@ -82,6 +82,7 @@ dma_buffer init_platform::dma_alloc(uint64_t bytes, uint32_t align)
     out.va = va;
     out.pa = pa;
     out.bytes = pages << 12;
+    ++resources_.dma_allocs;
     return out;
 }
 
@@ -91,6 +92,7 @@ void init_platform::dma_free(dma_buffer buffer)
     const uint64_t pages = (buffer.bytes + 0xFFFull) >> 12;
     (void)page_allocator_v2::pages_set({buffer.pa, pages << 12},
                                        page_state_t::free);
+    ++resources_.dma_frees;
 }
 
 uint64_t init_platform::map_region(uint64_t pa, uint64_t bytes,
@@ -127,17 +129,21 @@ void* init_platform::ram_va(uint64_t pa)
 
 volatile void* init_platform::map_mmio(uint64_t pa, uint64_t bytes)
 {
-    return reinterpret_cast<volatile void*>(
+    volatile void* va = reinterpret_cast<volatile void*>(
         uintptr_t(map_region(pa, bytes, nullptr)));
+    if (va != nullptr) ++resources_.mmio_maps;
+    return va;
 }
 
 void init_platform::unmap_mmio(volatile void* va, uint64_t bytes)
 {
     (void)bytes;
+    if (va == nullptr) return;
     // BAR0 的 PA 是页对齐的（MCFG/ECAM 读出来的 BAR），因此 map_region 的
     // 返回值就是映射起点；与 nvme_init_env 的约定一致。
     unmap_region(reinterpret_cast<uint64_t>(const_cast<void*>(
         reinterpret_cast<const volatile void*>(va))));
+    ++resources_.mmio_unmaps;
 }
 
 uint64_t init_platform::now_us()

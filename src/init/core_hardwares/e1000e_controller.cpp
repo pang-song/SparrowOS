@@ -121,6 +121,35 @@ result controller::enable_pci_device()
     return {};
 }
 
+result controller::detect_family()
+{
+    if (device_.config == nullptr) {
+        return failure(stage::none, status::invalid_param);
+    }
+
+    const uint16_t vendor = cfg_read16(device_.config, 0x00);
+    const uint16_t device = cfg_read16(device_.config, 0x02);
+    if (vendor != 0x8086u) {
+        return failure(stage::none, status::not_found);
+    }
+
+    device_id_ = device;
+    const pch_generation gen = classify_pch_generation(device);
+    if (gen == pch_generation::none) {
+        family_ = family::generic;
+        host_->log(log_level::info,
+                   "family: generic (pci 8086:%04x, minimal bring-up)",
+                   static_cast<unsigned>(device));
+    } else {
+        family_ = family::pch;
+        pch_gen_ = gen;
+        host_->log(log_level::info,
+                   "family: pch generation=%u (pci 8086:%04x, ich8lan.c lifecycle)",
+                   static_cast<unsigned>(gen), static_cast<unsigned>(device));
+    }
+    return {};
+}
+
 result controller::map_bar()
 {
     if (device_.bar0_pa == 0 || device_.bar0_bytes < 0x6000u) {
@@ -352,10 +381,23 @@ result controller::init(platform& host, const pci_device& device)
     result r = enable_pci_device();
     if (!r.ok()) { shutdown(); return r; }
 
+    // 家族判定只读 ECAM 配置空间，必须在碰任何 MAC 寄存器之前完成：
+    // pch 家族要做 CTRL.RST / PHY 训练，generic 家族只做软静默。
+    r = detect_family();
+    if (!r.ok()) { shutdown(); return r; }
+
     r = map_bar();
     if (!r.ok()) { shutdown(); return r; }
 
-    r = read_mac();
+    if (family_ == family::pch) {
+        return init_pch();
+    }
+    return init_generic();
+}
+
+result controller::init_generic()
+{
+    result r = read_mac();
     if (!r.ok()) { shutdown(); return r; }
 
     quiesce();
@@ -385,19 +427,9 @@ result controller::init(platform& host, const pci_device& device)
     return {};
 }
 
-void controller::shutdown()
+void controller::free_dma_and_mmio()
 {
     platform* host = host_;
-
-    // 先停数据面，再解除映射；不要在 DMA 还可能写 ring 时把页还回去。
-    if (bar_ != nullptr && host != nullptr) {
-        const uint32_t tctl = rd32(R::TCTL);
-        wr32(R::TCTL, tctl & ~D::TCTL_EN);
-        const uint32_t rctl = rd32(R::RCTL);
-        wr32(R::RCTL, rctl & ~D::RCTL_EN);
-        wr32(R::IMC, 0xFFFFFFFFu);
-        (void)rd32(R::ICR);
-    }
 
     if (bar_ != nullptr && host != nullptr) {
         host->unmap_mmio(bar_, bar_bytes_);
@@ -421,6 +453,24 @@ void controller::shutdown()
     rx_desc_ = nullptr;
     tx_buf_va_ = nullptr;
     rx_buf_va_ = nullptr;
+}
+
+void controller::shutdown()
+{
+    // PCH 路径先按 e1000e_down(reset=true) 的次序停数据面 + 复位 MAC/PHY；
+    // generic 路径保持原来的“软静默 + 解除映射”。
+    if (family_ == family::pch && bar_ != nullptr && host_ != nullptr) {
+        shutdown_pch();
+    } else if (bar_ != nullptr && host_ != nullptr) {
+        const uint32_t tctl = rd32(R::TCTL);
+        wr32(R::TCTL, tctl & ~D::TCTL_EN);
+        const uint32_t rctl = rd32(R::RCTL);
+        wr32(R::RCTL, rctl & ~D::RCTL_EN);
+        wr32(R::IMC, 0xFFFFFFFFu);
+        (void)rd32(R::ICR);
+    }
+
+    free_dma_and_mmio();
 
     tx_tail_ = 0;
     tx_frames_sent_ = 0;
@@ -429,6 +479,22 @@ void controller::shutdown()
     host_ = nullptr;
     device_ = pci_device{};
     for (uint32_t i = 0; i < 6; ++i) mac_[i] = 0;
+
+    family_ = family::generic;
+    pch_gen_ = pch_generation::none;
+    device_id_ = 0;
+    phy_type_ = defs::phy_kind::unknown;
+    phy_id_ = 0;
+    phy_revision_ = 0;
+    phy_addr_ = 2;
+    phy_retry_enabled_ = false;
+    phy_retry_count_ = 0;
+    swflag_held_ = false;
+    drv_load_set_ = false;
+    link_up_ = false;
+    fc_high_water_ = D::FC_HIGH_WATER_PCH;
+    fc_low_water_ = D::FC_LOW_WATER_PCH;
+    fc_current_ = D::fc_mode::full;
 }
 
 // ════════════════════════════════════════════════════════════════
