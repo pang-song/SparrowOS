@@ -249,7 +249,11 @@ MAC 提取和 verdict 逻辑都能在真实 QEMU 设备模型上走通；剩下�
 
 ## 7. 相关
 
-- 对端（LpVice）目录：`/opt/sparrowos/`（MTU 工具 + 拓扑/协议快照）；
+- 对端（LpVice）目录：`/opt/sparrowos/`（MTU 工具 + 拓扑/协议快照 +
+  `spdb-hello-recv` / `spdb-hello-arm` 收包与两侧对账工具，用法见其
+  `docs/hello-rx.md`）；
 - 内核仓协议真值：`Docs/ravenfs/spdb_roadmap.md`；
+- I219 的 init→shutdown 生命周期（按 `ich8lan.c` 逐条翻译）：
+  `Docs/NIC_I219/e1000e_pch_lifecycle_draft.md`；
 - 数据手册：`Docs/NIC_I219/Intel-Ethernet-Connection-I219_Datasheet_2015.pdf`；
 - Linux 参考：`drivers/net/ethernet/intel/e1000e/{regs.h,defines.h,hw.h}`。
