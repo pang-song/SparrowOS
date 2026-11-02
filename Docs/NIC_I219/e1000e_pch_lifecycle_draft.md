@@ -181,7 +181,7 @@ init → 组 25B 广播帧 → send_frame(等 DD) → shutdown
 → 比对每一轮读回的 MAC 是否与第一轮一致
 ```
 
-任何一轮不平衡或 MAC 漂移立即记 FAIL（资源不平衡还会提前停止）。TCG（82574L，generic）实测：
+任何一轮不平衡或 MAC 漂移立即记 FAIL（资源不平衡还会提前停止）。TCG（82574L，generic，`SMP=1`）实测：
 
 ```
 cycle 1: dma_alloc=4  dma_free=4  live_dma=0 mmio_map=1 mmio_unmap=1 BALANCED
@@ -190,6 +190,10 @@ cycle 3: dma_alloc=12 dma_free=12 live_dma=0 mmio_map=3 mmio_unmap=3 BALANCED
 verdict PASS (3/3)   RESULT=KSHELL   pcap = 3 × 25B 广播帧
 ```
 
+> `SMP=1` 是为了绕开 kernel 在 TCG 下的 AP 启动 `#PF/#GP` 噪声；
+> 该噪声在 stock virtio-net 基线（e1000e 完全不跑）上同样复现，
+> 与 NIC 生命周期无关。细节见 `e1000e_controller_draft.md` §5.1。
+
 真机 PCH 路径的同一份代码还没有真机证据；上机判读表见
 `e1000e_controller_draft.md` §6.1。
 
@@ -197,8 +201,9 @@ verdict PASS (3/3)   RESULT=KSHELL   pcap = 3 × 25B 广播帧
 
 ```sh
 cd src/tests && make run_e1000e_pch_classify
-# 14 个 device id 分档（含 0x550b→mtp、0x10d3→generic）+ 关键 PHY/FWSM 常量
-# static_assert；输出 “e1000e pch classify: PASS”
+# 16 个 device id 分档（含 0x550b→mtp、0x10d3→generic、
+# CNP/ICP/CMP10-11→cnp、CMP12→spt）+ 关键 PHY/FWSM 常量 static_assert；
+# 输出 “e1000e pch classify: PASS”
 ```
 
 ## 6. 真机风险 / 观察点

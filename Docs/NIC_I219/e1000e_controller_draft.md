@@ -147,12 +147,18 @@ boot.cfg 后补：`init.leave_with_log.e1000e_tx_hello=1`、`e1000e_probe=0`。
 ```
 e1000e: tx_hello: begin (3 cycles: init->hello->shutdown)
 e1000e: family: generic (pci 8086:10d3, minimal bring-up)
-e1000e: tx_hello: cycle 1: sent 25B dst=ff:ff:ff:ff:ff:ff src=52:54:00:12:34:56 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1)
+e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=52:54:00:12:34:56 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle 1/3)
 e1000e: tx_hello: cycle 1: done sent_ok=1 dma_alloc=4 dma_free=4 live_dma=0 mmio_map=1 mmio_unmap=1 live_mmio=0 BALANCED
 e1000e: tx_hello: cycle 2: done sent_ok=1 dma_alloc=8 dma_free=8 live_dma=0 mmio_map=2 mmio_unmap=2 live_mmio=0 BALANCED
 e1000e: tx_hello: cycle 3: done sent_ok=1 dma_alloc=12 dma_free=12 live_dma=0 mmio_map=3 mmio_unmap=3 live_mmio=0 BALANCED
 e1000e: tx_hello: verdict PASS (3/3 cycles completed, live_dma=0 live_mmio=0)
 ```
+
+> ⚠ `sent` 行保持 `tx_hello: sent … frames_sent=<n>` 的相邻顺序，轮次信息
+> 只追加在 `frames_sent` 之后：LpVice 的 `spdb-hello-recv` 用
+> `RE_SENT = r"tx_hello:\s+sent\s+… frames_sent=(\d+)"` 解析这行。
+> 不要把 `cycle N:` 插到 `tx_hello:` 与 `sent` 之间——那会让对账工具
+> 认为“init 侧没有成功发包记录”。
 
 `filter-dump` pcap 里有 **3 条 25B 广播帧**，逐字节相同：
 
@@ -172,16 +178,28 @@ pcap 是 QEMU netdev 侧的独立证据。3 轮全 PASS 说明
 > 没有 I219（0x550a/0x550b）。PCH 生命周期的寄存器序列只能靠真机验证；
 > 步骤与 Linux 出处见 `e1000e_pch_lifecycle_draft.md`，实机跑法在 §6.1。
 
-> 256 首跑曾命中一次 AP bringup `#PF`（`cpu=4 WINNER FILLED
-> rip=0xffff800000032907`）；同配置连跑 3 次均 `RESULT=KSHELL`，e1000e
-> 日志与 pcap 每次一致。判为 TCG AP 启动竞态噪声，不是 256-entry 环导致；
+### 5.1 TCG 的 AP 启动噪声与稳定跑法
+
+2026-11-03 复测时发现：`SMP=6` 默认配置下，kernel 的 AP 启动偶发
+`#PF/#GP`（如 `cpu=2 rip=0xffff800000056578 cr2=0x30000000fa`）。
+关键证据：
+
+- 每次 panic 之前，e1000e 的 `verdict PASS (3/3)` 都已经打印；
+- **基线**（stock `virtio-net-pci` + `e1000e_tx_hello=0`，e1000e 代码完全不跑）
+  在同一时段也是 2/5 次 PANIC，签名同为 AP `#PF/#GP`；
+- 因此这是 kernel AP bringup 的既有 TCG 竞态，不是 NIC 生命周期引入的。
+
+要得到确定性的 e1000e 回归结论，用 `SMP=1`（BSP 单核跑完 init，
+不进入 AP bringup 竞态）：
+
+```sh
+SMP=1 Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle
+# 连跑 3 次均 RESULT=KSHELL + verdict PASS + 3 条 pcap 帧
+```
+
+> 历史噪声：`cpu=4 rip=0xffff800000032907`、`cpu=1 rip=0x4de`、
+> `cpu=2 rip=0xffff800000056578` 都属于同一类 AP 启动竞态；
 > 与探针 draft 里记录的 `rip=0x70d` 同类。
->
-> 2026-11-03 加 3 轮生命周期后，又见过一次同类噪声：
-> `cpu=1 WINNER FILLED park_latched=1 rip=0x4de cr2=0x4de`。
-> 该次 e1000e 的 `verdict PASS (3/3)` 已经在 panic 之前打印；随后连跑
-> 3 次均为 `RESULT=KSHELL` + `verdict PASS`。因此仍判为 TCG AP 竞态，
-> 不是 e1000e 生命周期引入的回归。
 
 ## 6. 复现方法
 
@@ -197,7 +215,9 @@ pcap 是 QEMU netdev 侧的独立证据。3 轮全 PASS 说明
    ```
 3. 临时把 TCG 脚本的 `virtio-net-pci` 换成 `e1000e`，并挂
    `-object filter-dump,id=fd0,netdev=net0,file=/tmp/e1000e_tx.pcap`；
-4. `Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle`；
+4. `SMP=1 Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle`
+   （`SMP=1` 规避 §5.1 的 AP 启动噪声；`SMP=6` 也能跑，但 e1000e 结论
+   要连同“panic 在 verdict 之后”一起判读）；
 5. 串口看 3 条 `cycle N: done ... BALANCED` + `verdict PASS`；
    pcap 看 3 条广播/0x88b5/Hello,World。
 

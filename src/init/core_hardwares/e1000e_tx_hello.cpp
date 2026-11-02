@@ -147,16 +147,21 @@ bool e1000e_tx_hello(mmu_partition& mmio_partition)
         r = ctrl.send_frame(frame, static_cast<uint16_t>(sizeof(frame)));
         const uint32_t sent = ctrl.tx_frames_sent();
         if (r.ok()) {
-            init_printk("e1000e: tx_hello: cycle %u: sent %uB "
+            // ⚠ 日志形状是 LpVice 对账工具的输入契约：
+            //   必须保持 `tx_hello: sent <N>B dst=… src=… ethertype=… payload="…"
+            //   … frames_sent=<n>` 的相邻顺序（见 /opt/sparrowos/docs/hello-rx.md
+            //   的 RE_SENT）。轮次信息只能追加在 frames_sent 之后。
+            init_printk("e1000e: tx_hello: sent %uB "
                         "dst=ff:ff:ff:ff:ff:ff "
                         "src=%02x:%02x:%02x:%02x:%02x:%02x ethertype=0x%02x%02x "
-                        "payload=\"%s\" (DD observed, frames_sent=%u)",
-                        static_cast<unsigned>(cycle),
+                        "payload=\"%s\" (DD observed, frames_sent=%u, cycle %u/%u)",
                         static_cast<unsigned>(sizeof(frame)),
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                         static_cast<unsigned>(kSpdbEtherTypeHi),
                         static_cast<unsigned>(kSpdbEtherTypeLo),
-                        kPayload, static_cast<unsigned>(sent));
+                        kPayload, static_cast<unsigned>(sent),
+                        static_cast<unsigned>(cycle),
+                        static_cast<unsigned>(kLifecycleCycles));
         } else {
             init_printk("e1000e: tx_hello: cycle %u: send_frame failed "
                         "(code=%u stage=%u)",
