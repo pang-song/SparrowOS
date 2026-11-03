@@ -169,15 +169,26 @@ void tsc_regist()
     // ── 计算 IA32_UMWAIT_CONTROL（50μs TSC 上限） ────────────────
     if (g_env != ENV_TCG && tsc_fs_per_cycle) {
         cpuid_tmp cpuid7(0x07, 0x00);
-        if (!((cpuid7.ecx >> 5) & 1))  // WAITPKG required
-            tsc_panic_hlt();
-        uint64_t cycles_50us = 50ULL * FS_per_mius / tsc_fs_per_cycle;
-        if (cycles_50us > (1ULL << 32)) cycles_50us = (1ULL << 32) - 1;
-        // [31:2] = cycles_50us >> 2, [0] = 1 (allow C0.2)
-        g_umwait_control_value = ((uint32_t)(cycles_50us >> 2) << 2) | 1;
-        apply_umwait_control();
-        init_printk("[tsc] UMWAIT: %lu (50us=%lu cycles)",
-                    (unsigned long)g_umwait_control_value, (unsigned long)cycles_50us);
+        if (!((cpuid7.ecx >> 5) & 1)) {
+            /*
+             * WAITPKG 缺失 = 只能降级，不能停机。
+             * 等待路径早就在 x86_vecs_deliver_mgr.cpp 里按
+             * `!has_waitpkg → pause 自旋` 处理，这里只是不写 MSR：
+             * g_umwait_control_value 保持 0，apply_umwait_control() 是 no-op。
+             * （2026-11-03 实机取证：Tiger Lake i5-1135G7 无 WAITPKG，
+             *   Linux /proc/cpuinfo 亦无该 flag；原实现在此 panic，
+             *   与本文件下方"能力缺失即降级"的既有设计自相矛盾。）
+             */
+            init_printk("[tsc] WAITPKG unavailable: UMWAIT idle disabled (pause spin)");
+        } else {
+            uint64_t cycles_50us = 50ULL * FS_per_mius / tsc_fs_per_cycle;
+            if (cycles_50us > (1ULL << 32)) cycles_50us = (1ULL << 32) - 1;
+            // [31:2] = cycles_50us >> 2, [0] = 1 (allow C0.2)
+            g_umwait_control_value = ((uint32_t)(cycles_50us >> 2) << 2) | 1;
+            apply_umwait_control();
+            init_printk("[tsc] UMWAIT: %lu (50us=%lu cycles)",
+                        (unsigned long)g_umwait_control_value, (unsigned long)cycles_50us);
+        }
     }
 }
 
