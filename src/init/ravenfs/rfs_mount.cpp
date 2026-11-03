@@ -23,45 +23,6 @@
 
 namespace rfs {
 
-namespace {
-
-/* ── CRC32 / Castagnoli 反射多项式 0xEDB88320（与盘侧 mkfs 同算法）──
- * 表用零初始化的静态数组 + 惰性建表：不产生全局 C++ 构造函数。
- * compute 本体出匿名 namespace（W2：fr 快照的 crc 由 rfs_alloc.cpp 共用，
- * 声明在 rfs_internal.h）。 */
-uint32_t crc32_table[256];
-bool     crc32_ready = false;
-
-void crc32_init_table()
-{
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int j = 0; j < 8; ++j) {
-            c = (c >> 1) ^ ((c & 1u) ? 0xEDB88320u : 0u);
-        }
-        crc32_table[i] = c;
-    }
-    crc32_ready = true;
-}
-
-} // namespace
-
-uint32_t crc32_compute(const void* data, uint64_t len)
-{
-    if (!crc32_ready) crc32_init_table();
-
-    uint32_t crc = 0xFFFFFFFFu;
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (uint64_t i = 0; i < len; ++i) {
-        crc = crc32_table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
-    }
-    return crc ^ 0xFFFFFFFFu;
-}
-
-namespace {
-
-} // namespace
-
 /* ════════════════════════════════════════════════════════════════
  * mount::boot — 挂载
  * ════════════════════════════════════════════════════════════════ */

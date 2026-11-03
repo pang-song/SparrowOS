@@ -14,6 +14,7 @@
  *     `world_base_lba * lbs == 4096` 换算。
  */
 #include <stdint.h>
+#include "util/crc32.h"
 #include "init/core_hardwares/block_device.h"
 #include "init/ravenfs/rfs_platform.h"
 #include "init/ravenfs/rfs_alloc.h"
@@ -190,9 +191,16 @@ struct mount {
 
 /**
  * CRC32（反射多项式 0xEDB88320，与盘侧 mkfs/sbinfo 同算法）。
- * SB 与 fr 快照共用；rfs_mount.cpp 提供定义。
+ * SB 与 fr 快照共用。
+ *
+ * 实现已提到 `util/crc32.h`（GPT 解析也要用同一条算法）。这里保留
+ * `rfs::crc32_compute` 这个名字只是让既有调用点与宿主测试不改名；
+ * 新代码直接包含 util/crc32.h，不要再从这里借道。
  */
-uint32_t crc32_compute(const void* data, uint64_t len);
+inline uint32_t crc32_compute(const void* data, uint64_t len)
+{
+    return crc32::compute(data, len);
+}
 
 /**
  * inode 访问（W7.5：direct + tree 两态统一走 iplane::locate，不再做 direct 算术）。
