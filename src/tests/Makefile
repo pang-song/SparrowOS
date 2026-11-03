@@ -158,6 +158,7 @@ clean:
 	rm -f ring_bind_test ring_bind_test.o ../init/util/ring_log.o
 	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../init/pages_alloc.o
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
+	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
 # 依赖：真源 ../utils/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
@@ -257,3 +258,30 @@ run_e1000e_pch_classify: e1000e_pch_classify_test
 	./e1000e_pch_classify_test
 
 .PHONY: run_e1000e_pch_classify
+
+# ────────────────────────────────────────────────────────────────
+# text_cfg_test — 纯文本键值配置解析（宿主验收）
+#   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
+#   语法：Docs/text_config_syntax_draft.md
+#   run_text_cfg        : 常规验收
+#   run_text_cfg_asan   : ASan+UBSan 版（随机变异输入查越界）
+# ────────────────────────────────────────────────────────────────
+TCF_FLAGS = $(CXXFLAGS) -std=c++23 -O1
+../utils/text_cfg.o: ../utils/text_cfg.cpp ../include/util/text_cfg.h
+	$(CXX) $(TCF_FLAGS) -c -o $@ $<
+text_cfg_test.o: text_cfg_test.cpp ../include/util/text_cfg.h
+	$(CXX) $(TCF_FLAGS) -c -o $@ $<
+text_cfg_test: text_cfg_test.o ../utils/text_cfg.o
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+text_cfg_test_asan: text_cfg_test.cpp ../utils/text_cfg.cpp
+	$(CXX) $(TCF_FLAGS) -g -fsanitize=address,undefined \
+	       -fno-sanitize-recover=all -o $@ $^ $(LDFLAGS)
+
+run_text_cfg: text_cfg_test
+	./text_cfg_test
+
+run_text_cfg_asan: text_cfg_test_asan
+	./text_cfg_test_asan
+
+.PHONY: run_text_cfg run_text_cfg_asan
