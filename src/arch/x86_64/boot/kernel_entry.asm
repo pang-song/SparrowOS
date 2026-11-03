@@ -117,6 +117,15 @@ bits 32
     cpuid
     mov [pemode_enter_checkpoint+check_point.success_word], edx
     lidt [idt_descriptor_pe]
+    ; ── CR0 必须重新读，不能沿用上面的 cpuid 结果 ─────────────────────
+    ; CPUID.0B.01 的 EAX = 拓扑移位位数（4C8T：4 核 → 2），若直接
+    ; `mov cr0, eax` 会把 CR0 写成 2：PE(bit0)=0、其余位全清。
+    ; 随后 :134 置 PG 时 PE=0 且 PG=1 → #GP，AP 永远进不了长模式。
+    ; （2026-11-03 LpVice 实机取证：AP 栈实模式异常帧 IP=0x407b 正落在
+    ;   置 PG 的那条 mov cr0 上；TCG 的 -smp 6 = 6 插座 1 核 1 线程，
+    ;   EAX=1 恰好把 PE 又置上，所以这个 bug 一直没在 TCG 暴露。）
+    mov eax, cr0
+    or eax, 1                           ; 保住/重置 PE，别让 cpuid 的 EAX 生效
     mov cr0, eax
     mov eax, cr4
     or eax, 1<<5
