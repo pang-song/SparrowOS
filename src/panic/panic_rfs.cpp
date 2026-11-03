@@ -26,12 +26,16 @@
 #include "panic/panic_rfs.h"
 
 #include "init/ravenfs/rfs_platform.h"        // platform_dma_alloc / platform_log
+#include "init/ravenfs/rfs_volume.h"          // 整盘 → GPT 分区认卷（与 init.elf 同一份）
 #include "init/trimmed_ravenfs_driver.hpp"    // ravenfs_entity_t（构造 = 挂载）
 #include "panic/panic_nvme.h"                 // 裸 namespace 列表
 #include "panic/panic_printk.h"               // panic_log::printk
 #include "util/uuid.h"                        // bbs 的二进制 UUID ↔ 文本（日志）
 
-#include <ravenfs/disk_struct_v2.0.h>         // RavenSuperblock / RFS_SB_MAGIC_W0
+#include <stddef.h>                           // size_t（placement new）
+
+// placement new：必须在全局命名空间声明（定义在 backend_screen.cpp）。
+void* operator new(size_t, void* p) noexcept;
 
 namespace {
 
@@ -39,54 +43,29 @@ namespace {
 ravenfs_entity_t* g_entity = nullptr;
 panic_rfs::report g_report = {};
 
-constexpr uint64_t kSbBytes  = 4096;    // FS_block / superblock 的 4K 语义头
-constexpr uint64_t kProbeBytes = 65536; // 覆盖 512B..64KiB 逻辑块，只分配一次
+constexpr uint64_t kProbeBytes = 65536; // SB + GPT 项数组的共享 scratch
 
-/**
- * 读 namespace 首块（LBA0 起 4 KiB 语义），返回 DMA 缓冲里的 superblock 视图。
- *
- * 设备 LBS < 4K（512e）→ 读 4096/lbs 个块；LBS ≥ 4K（4Kn）→ 读 1 个块，
- * 前 4 KiB 就是 superblock。缓冲是平台 DMA 页（PA 交给驱动，VA 用来解引用）。
- *
- * 为什么返回指针而不是拷进调用方的 `RavenSuperblock`：那是 4096B 的结构体，
- * 放在 panic 栈上等于一帧多吃 4 KiB —— 而调用方（probe）只读几个头部字段，
- * 用完就丢。指针的有效期到下一次 read_superblock() 为止，这一点由调用点保证。
+/*
+ * 分区视图的静态存储：panic 世界禁止全局 C++ 构造（vptr 未定义），
+ * 所以只放裸字节，首次 probe 时用 placement new 显式构造。
+ * 16 个视图 ≈ 2 KiB BSS，不占 16 KiB 小栈。
  */
-const RavenSuperblock* read_superblock(blk::device* dev, const rfs::dma_mem& buf)
+alignas(blk::partition_device)
+unsigned char g_part_storage[sizeof(blk::partition_device) * gpt::MAX_ENTRIES];
+bool g_parts_ready = false;
+
+blk::partition_device* partitions()
 {
-    const uint32_t bs = dev->logical_block_size();
-    if (bs == 0 || (uint64_t)bs > kProbeBytes) {
-        rfs::platform_log("%s: bad logical block size %u", dev->name(),
-                          (unsigned)bs);
-        return nullptr;
-    }
+    return reinterpret_cast<blk::partition_device*>(g_part_storage);
+}
 
-    uint64_t count = 1;
-    uint64_t bytes = bs;
-    if (bs < kSbBytes) {
-        if ((kSbBytes % bs) != 0) {
-            rfs::platform_log("%s: lbs=%u not a divisor of 4096", dev->name(),
-                              (unsigned)bs);
-            return nullptr;
-        }
-        count = kSbBytes / bs;
-        bytes = kSbBytes;
+void ensure_partitions()
+{
+    if (g_parts_ready) return;
+    for (uint32_t i = 0; i < gpt::MAX_ENTRIES; ++i) {
+        new (&partitions()[i]) blk::partition_device();
     }
-    if (bytes > buf.bytes) {
-        rfs::platform_log("%s: sb probe needs %luB > buffer %luB",
-                          dev->name(), (unsigned long)bytes,
-                          (unsigned long)buf.bytes);
-        return nullptr;
-    }
-
-    const blk::result r = dev->read(0, count, buf.pa);
-    if (!r.ok()) {
-        rfs::platform_log("%s: read LBA0 failed: %s detail=0x%x", dev->name(),
-                          blk::status_name(r.code), (unsigned)r.detail);
-        return nullptr;
-    }
-
-    return reinterpret_cast<const RavenSuperblock*>(buf.va);
+    g_parts_ready = true;
 }
 
 } // namespace
@@ -121,48 +100,42 @@ bool probe(const panic_bbs_t* bbs)
     rfs::platform_log("finding %s among %lu raw namespace(s)", want_text,
                       (unsigned long)ns_total);
 
-    // 探测缓冲只分配一次：命中与否都要读首块，逐盘重分配纯属浪费页框。
+    // 探测缓冲只分配一次：SB 与 GPT 项数组都复用这一块，逐盘重分配纯属浪费页框。
     rfs::dma_mem buf{};
     if (!rfs::platform_dma_alloc(kProbeBytes, 4096, &buf)) {
-        rfs::platform_log("off (sb probe dma_alloc failed, %luB)",
+        rfs::platform_log("off (probe dma_alloc failed, %luB)",
                           (unsigned long)kProbeBytes);
         return false;
     }
 
+    ensure_partitions();
+
+    const rfs_volume::scratch scratch{ buf.va, buf.pa, buf.bytes };
+
     for (uint32_t i = 0; i < ns_total; ++i) {
-        blk::device* dev = panic_nvme::namespace_at(i);
-        if (dev == nullptr) continue;
+        blk::device* raw = panic_nvme::namespace_at(i);
+        if (raw == nullptr) continue;
 
-        // 只拿指针、不拷结构体：这一帧在 panic 栈上，4 KiB 的拷贝没有收益。
-        const RavenSuperblock* sb = read_superblock(dev, buf);
-        if (sb == nullptr) continue;
-
-        const bool magic_ok   = (sb->magic[0] == RFS_SB_MAGIC_W0);
-        const bool version_ok = (sb->version == RAVENFS_VERSION);
-        const bool uuid_ok    = magic_ok && version_ok &&
-                                uuid::equal(sb->uuid, bbs->panic_dump_volume_uuid);
-
-        rfs::platform_log("%s: bs=%u magic=%u version=%u uuid_match=%u",
-                          dev->name(), (unsigned)dev->logical_block_size(),
-                          (unsigned)(magic_ok ? 1 : 0), (unsigned)sb->version,
-                          (unsigned)(uuid_ok ? 1 : 0));
-
-        if (!uuid_ok) continue;
+        rfs_volume::match m{};
+        blk::device* hit = rfs_volume::find_in_device(
+            *raw, bbs->panic_dump_volume_uuid, scratch,
+            partitions(), gpt::MAX_ENTRIES, &m);
+        if (hit == nullptr) continue;
 
         g_report.matched          = 1;
         g_report.ns_index         = i;
-        g_report.sb_version       = sb->version;
-        g_report.sb_block_size    = dev->logical_block_size();
-        g_report.sb_total_blocks  = sb->total_blocks;
-        g_report.sb_world_base_lba = sb->world_base_lba;
+        g_report.sb_version       = m.sb_version;
+        g_report.sb_block_size    = m.sb_block_size;
+        g_report.sb_total_blocks  = m.sb_total_blocks;
+        g_report.sb_world_base_lba = m.sb_world_base_lba;
 
         // 构造 = 挂载：SB 三连验 → 几何 → 位图自检 → inode 数据面 → root inode。
         // 失败时对象处于未挂载态（析构不做 I/O），直接丢弃继续下一个候选。
         int rc = RC_ERR_STATE;
-        ravenfs_entity_t* e = new ravenfs_entity_t(dev, &rc);
+        ravenfs_entity_t* e = new ravenfs_entity_t(hit, &rc);
         g_report.mount_rc = rc;
         if (rc != RC_OK) {
-            rfs::platform_log("mount %s failed rc=%d, trying next", dev->name(),
+            rfs::platform_log("mount %s failed rc=%d, trying next", hit->name(),
                               rc);
             delete e;
             continue;
@@ -170,8 +143,11 @@ bool probe(const panic_bbs_t* bbs)
 
         g_entity = e;
         g_report.mounted = 1;
-        rfs::platform_log("mounted %s (uuid=%s blocks=%lu world_base_lba=%lu)",
-                          dev->name(), want_text,
+        rfs::platform_log("mounted %s (raw=%s gpt=%u index=%u uuid=%s "
+                          "blocks=%lu world_base_lba=%lu)",
+                          hit->name(), raw->name(),
+                          (unsigned)(m.via_gpt ? 1u : 0u),
+                          (unsigned)m.part_index, want_text,
                           (unsigned long)g_report.sb_total_blocks,
                           (unsigned long)g_report.sb_world_base_lba);
         return true;

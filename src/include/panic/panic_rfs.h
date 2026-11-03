@@ -7,11 +7,11 @@
 // panic_rfs — panic.elf 的 RavenFS 卷定位与挂载
 //
 // 目标：panic 全量内存转储要写进 RavenFS 卷，而卷在哪颗盘、哪个 namespace
-// 是机器相关的事实。判定口径与 init.elf 完全一致（find_ravenfs_uuid）：
-//   · 只认**裸 NVMe namespace**（NVMe_controller 直接吐出来的 blk::device），
-//     不看分区表、不解析 GPT/MBR；
-//   · 读 namespace 首块（LBA0 起 4 KiB）当 RavenSuperblock，比对
-//     magic[0] / version / uuid[16]；
+// 是机器相关的事实。判定口径与 init.elf 完全一致（find_ravenfs_uuid，共用
+// `init/ravenfs/rfs_volume.h`）：
+//   · 每个**裸 NVMe namespace** 先按“整盘就是卷”探测（LBA0 起 4 KiB 的
+//     RavenSuperblock，比 magic[0] / version / uuid[16]）；
+//   · 不命中则解析 GPT，逐分区构造 blk::partition_device，再按同一套三连判；
 //   · 第一个 uuid 命中的就挂载（ravenfs_entity_t 构造 = 挂载），挂不上则
 //     继续下一个候选 —— 一个坏卷不该挡住后面的好卷。
 //

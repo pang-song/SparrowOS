@@ -49,17 +49,23 @@ panic_nvme 裸 NS 列表 → 首块 SB.uuid 比对 → 第一个命中的挂载
 
 ---
 
-## 3. 找卷判据：裸 NS + SB 三连判 + 挂载成功
+## 3. 找卷判据：裸 NS → 整盘卷 → GPT 分区卷 → 挂载成功
 
-与 init.elf 的 `find_ravenfs_uuid` **同口径**，只是不经过 `nvme::init_env`：
+与 init.elf 的 `find_ravenfs_uuid` **走同一份实现**
+（`src/init/ravenfs/rfs_volume.cpp`），只是不经过 `nvme::init_env`：
 
-1. 只用 `NVMe_controller` 直接吐出来的 `blk::device*`（`panic_nvme::namespace_at`），
-   **不看分区表**（没有 GPT/MBR 解析，裸 NS 就是候选）。
-2. 读 LBA0 起 4 KiB（512e 读 8 块，4Kn 读 1 块）当 `RavenSuperblock`。
-3. 判 `magic[0] == RFS_SB_MAGIC_W0`、`version == RAVENFS_VERSION`、
-   `uuid[16]` 与 bbs 逐字节相等。
+1. 候选来自 `panic_nvme::namespace_at` 的裸 `blk::device*`。
+2. 每个裸 NS **先按整盘卷**探测：读 LBA0 起 4 KiB（512e 读 8 块，4Kn 读 1 块）
+   当 `RavenSuperblock`，判 `magic[0] == RFS_SB_MAGIC_W0`、`version ==
+   RAVENFS_VERSION`、`uuid[16]` 与 bbs 逐字节相等。
+3. 不命中则解析 GPT（LBA1 头 + 项数组 CRC32），逐分区构造
+   `blk::partition_device`，再按同一套三连判。
 4. 命中即 `new ravenfs_entity_t(dev, &rc)`；`rc != 0` 只说明"这块盘自称是那个卷
    但结构坏了"，继续试下一个候选 —— 一个坏卷不该挡住后面的好卷。
+
+512e 注意：NVMe 的 `dma_alignment`（MPS）通常是 4096，而 LBS 是 512。
+GPT 头在设备 LBA1，只读 1 块 = 512B 会被驱动判 `bad_param`；`gpt::read_table`
+把“头/项数组”的每次读都补齐到 `dma_alignment`，CRC 仍只覆盖实际字节。
 
 为什么"挂载成功"才是最终判据：magic + uuid 只证明身份声明，几何 / 位图不变量 /
 inode 数据面 / root inode 都得靠 mount 逐项验；能挂上才说明后面的写路径有可用的
@@ -86,8 +92,10 @@ inode 数据面 / root inode 都得靠 mount 逐项验；能挂上才说明后�
 ## 5. 内存与栈
 
 - 卷对象 + RBTree 节点：panic 堆（16 MiB）。
-- SB 探测缓冲：64 KiB（覆盖 512B..64KiB 逻辑块），一次分配扫完所有 NS；
-  命中/不命中都只**拿指针读头部字段**，不把 4 KiB 的 `RavenSuperblock` 拷到栈上。
+- SB / GPT 共用探测缓冲：64 KiB（SB 只需 4 KiB；GPT 项数组按块流式读），
+  一次分配扫完所有 NS；命中/不命中都只**拿指针读头部字段**，不把 4 KiB 的
+  `RavenSuperblock` 拷到栈上。分区视图 16 个走 BSS + placement new，
+  不占 panic 小栈。
 - FS 的 DMA scratch：1 MiB（`rfs_io` 的阶梯回退 512K/256K/64K 仍在）。
 - 全部来自 `panic_pmem`（物理连续 + 物理窗清零），失败只降级。
 
