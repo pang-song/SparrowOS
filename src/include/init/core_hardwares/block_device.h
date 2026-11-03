@@ -62,6 +62,7 @@ enum class status : uint8_t {
     io_error,       ///< 设备返回了非成功状态（detail = 原生状态码）
     device_fault,   ///< 控制器级故障（CSTS.CFS / 未就绪 / 状态机非法）
     no_resource,    ///< 主机侧资源不足（DMA 页 / PRP 容量）
+    bad_crc,        ///< 盘上结构自校验失败（GPT 头/项数组的 CRC32 不匹配）
     not_ready,      ///< 设备尚未初始化完成
     not_found,      ///< 找不到目标对象（控制器 / 命名空间）
     busy,           ///< 有未完成的操作（本驱动为单命令在飞，重复初始化会返回它）
@@ -79,6 +80,7 @@ inline const char* status_name(status s)
     case status::io_error:     return "io_error";
     case status::device_fault: return "device_fault";
     case status::no_resource:  return "no_resource";
+    case status::bad_crc:      return "bad_crc";
     case status::not_ready:    return "not_ready";
     case status::not_found:    return "not_found";
     case status::busy:         return "busy";
@@ -102,6 +104,19 @@ struct result {
 };
 
 /**
+ * 设备视图的种类。
+ *
+ * 存在理由只有一个：`blk::partition_device` 的父设备必须是**真实设备**，
+ * 不能是另一个分区视图。禁 RTTI（CONSTITUTION §3.4），所以不能用
+ * dynamic_cast 判断；用一条非纯虚函数返回种类，既有实现（namespace_device、
+ * 宿主 fake_device）不需要改一行代码。
+ */
+enum class device_kind : uint8_t {
+    whole = 0,      ///< 真实设备（NVMe namespace / 宿主 fake）
+    partition = 1,  ///< 某个真实设备上的分区视图
+};
+
+/**
  * 块设备纯接口。
  *
  * 生命周期：
@@ -119,6 +134,9 @@ public:
 
     /// 供日志/取证的可读名字（如 "nvme0n1"），生命周期与设备对象一致。
     virtual const char* name() const = 0;
+
+    /// 视图种类。默认 whole：既有实现不写这一条也保持“真实设备”语义。
+    virtual device_kind kind() const { return device_kind::whole; }
 
     virtual uint32_t logical_block_size() const = 0;
     virtual uint64_t block_count() const = 0;

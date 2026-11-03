@@ -233,6 +233,7 @@ add_executable(init.elf
     src/init/core_hardwares/nvme_io.cpp
     src/init/core_hardwares/nvme_init_env.cpp
     src/init/core_hardwares/nvme_pci_scan.cpp   # ACPI/PCIe 探查（init/panic 共用）
+    src/init/core_hardwares/partition_device.cpp # GPT 分区块设备视图（init/panic 共用）
     src/init/core_hardwares/e1000e_probe.cpp    # e1000e 硬件契约探针（第一跳）
     src/init/core_hardwares/e1000e_init_env.cpp # e1000e init 平台 + PCIe 定位
     src/init/core_hardwares/e1000e_controller.cpp # e1000e 单队列 TX/RX 控制器
@@ -368,6 +369,7 @@ add_executable(panic.elf
     src/init/core_hardwares/nvme_io.cpp          # 分片/边界（同上）
     src/init/core_hardwares/nvme_prp.cpp         # PRP1/PRP2（同上）
     src/init/core_hardwares/nvme_pci_scan.cpp    # ACPI/PCIe 找盘（同上）
+    src/init/core_hardwares/partition_device.cpp # GPT 分区块设备视图（同上）
     src/utils/cmos_rtc.cpp                   # CMOS 只读（init/panic 共用一份）
     src/utils/uuid.cpp                       # UUID 文本/二进制（init/panic 共用一份）
     src/utils/crc32.cpp                      # CRC32：RavenFS SB/fr + GPT（init/panic 共用一份）
