@@ -1,0 +1,60 @@
+# src/panic/CMakeLists.txt
+# =====================================================
+# panic.elf —— 独立二进制，由 init.elf 在 boot 期装载（打包进 initramfs.img），
+# kernel.elf 只负责发动（填 bbs 遗言 + 跳低半蹦床）。
+#
+# 结构：panic 世界私有 TU + 平台钩子（rfs_platform_panic.cpp）+ 与 init.elf
+# 完全同一批的平台中立模块 .o（nvme_boot / block / ravenfs / boot_mm /
+# boot_util / serial）。同源同编译选项，两个世界只是换平台实现。
+# =====================================================
+
+add_executable(panic.elf
+    # 入口 / 后端
+    ${CMAKE_CURRENT_SOURCE_DIR}/entry.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/backend_serial.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/backend_screen.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_printk.cpp
+
+    # 资源：堆 / 物理窗 / 页表 / 栈 / 时间
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_heap.cpp    # 16MiB 堆 + panic 侧 operator new/delete
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_pmem.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_mmu.cpp     # panic 平台：panic_pmem + bbs 物理窗
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_stack.cpp   # 两段栈：起始小栈 + 大业务栈
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_time.cpp    # 只读时间源：RTC / TSC(三端) / HPET
+
+    # 取证：NVMe → RavenFS → 全量转储
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_nvme.cpp    # panic 平台 + 找盘 + 全部裸 NS
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_rfs.cpp     # 按 bbs UUID 找卷 + 只读挂载
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_dump.cpp    # DRAM → .vmcore
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_platform_panic.cpp  # RavenFS 平台钩子（panic 世界）
+
+    # 文本落地（与 kernel 同一份源码）
+    ${CMAKE_SOURCE_DIR}/src/utils/shell_screen.cpp      # UTF-8/全半角/滚动
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/wheels.asm      # ksetmem_* / ksystemramcpy
+
+    # ── 平台中立模块（与 init.elf 同一批 .o）──
+    $<TARGET_OBJECTS:nvme_boot_module>
+    $<TARGET_OBJECTS:block_module>
+    $<TARGET_OBJECTS:ravenfs_module>
+    $<TARGET_OBJECTS:boot_mm_module>
+    $<TARGET_OBJECTS:boot_util_module>
+    $<TARGET_OBJECTS:serial_module>
+)
+
+target_link_libraries(panic.elf PRIVATE
+    kspace_base_flags x86_kflags cpp_macro nasm_flags
+)
+target_link_options(panic.elf PRIVATE ${PANIC_LINK_OPTS})
+
+# ── 产物落点：回到拆分前的路径 ───────────────────────
+# initramfs_config.json 用 `${PROJECT_ROOT}/panic.elf` 打包，builder 的
+# PROJECT_ROOT = 配置文件所在目录（源码根），不认构建目录。目标搬进子目录后
+# 默认输出会变成 <build>/src/panic/panic.elf，所以统一钉回 CMAKE_BINARY_DIR：
+#   · 源码内构建（`make kernel_resources`）→ 源码根/panic.elf，打包照旧；
+#   · 独立构建目录（build-gcc/ 等）→ build-gcc/panic.elf，与拆分前一致，
+#     也不至于把 clang 构建的产物写进源码根（宪法 §1.2）。
+set_target_properties(panic.elf PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+)

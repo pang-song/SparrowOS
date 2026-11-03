@@ -11,7 +11,7 @@
 
 ```
 kernel/
-├── CMakeLists.txt              顶层：add_subdirectory 各模块 + 组装两个 ELF
+├── CMakeLists.txt              顶层：项目配置 + 模块分发 + kernel.elf（init/panic 见各自子档）
 ├── toolchain.cmake             编译器/汇编器/链接参数
 ├── kld.ld                      kernel.elf 链接脚本（活跃）
 ├── init.ld                     init.elf 链接脚本（活跃）
@@ -43,6 +43,30 @@ kernel/
 
 > 注：早期文档中的 `src/fs/` 已不存在（initramfs 相关代码分布在 `include/initramfs/`、
 > `include/init/` 与 `src/init/`）。新增顶层目录需设计方确认。
+
+### 构建布局（2026-11-03 按世界拆分）
+
+根 CMakeLists.txt 只留：项目级配置、gnu-efi / EDK2 bootloader、宿主工具
+（`symbols_dumper` / `src_loc_dumper` / `initramfs-builder`）、`kernel.elf` 目标，
+以及 `add_subdirectory()` 分发。两个非 kernel 镜像各自落档：
+
+| CMakeLists | 目标 | 内容 |
+|---|---|---|
+| `src/init/CMakeLists.txt` | `boot_mm_module`(OBJECT)、`init.elf` | init 私有 TU + 平台钩子 `rfs_platform_init.cpp` / `nvme_init_env.cpp` |
+| `src/panic/CMakeLists.txt` | `panic.elf` | panic 私有 TU + 平台钩子 `rfs_platform_panic.cpp` |
+| `src/init/core_hardwares/CMakeLists.txt` | `nvme_boot_module`、`block_module`（平台中立）；`e1000e_module`、`init_gop_module`（仅 init） | 轮询 NVMe 驱动本体 / GPT+分区视图 |
+| `src/init/ravenfs/CMakeLists.txt` | `ravenfs_module`（平台中立） | 只认 `rfs_platform.h` 的四个钩子 |
+| `src/utils/CMakeLists.txt` | `boot_util_module`（平台中立） | `cmos_rtc` / `uuid` / `crc32` / `fullmemdump` / `vm_interval_pages` / `vprintkv2` |
+
+「平台中立」＝ init.elf 与 panic.elf 注入同一批 `.o`，差异只在各自世界的平台实现
+（`rfs_platform_*.cpp`、`nvme_init_env.cpp`、`panic_nvme.cpp`）。这些模块的编译选项
+统一来自 `freestanding_module_flags`（`cmake/interface-flags.cmake` §6），模块档里只留
+源文件清单 + 一行 `target_link_libraries`。
+
+产物落点：`init.elf` / `panic.elf` 的 `RUNTIME_OUTPUT_DIRECTORY` 钉在
+`${CMAKE_BINARY_DIR}` —— 源码内构建（`make kernel_resources`）即源码根
+（`initramfs_config.json` 与 TCG 只认那里），独立构建目录即 `build-gcc/` 根，
+与拆分前一致。
 
 ---
 
