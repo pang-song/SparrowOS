@@ -202,6 +202,12 @@ AUX/mouse 口、MUX、Set3、nontranslated、PnP/ACPI 探测(`i8042-acpipnpio.h`
 
 ## 12. 失败策略：boot.cfg 两类键（行为控制 / 硬性要求）+ init_fatal
 
+> **2026-11 更新**：`/boot.cfg` 的线格式已从二进制 blob 改为纯文本键值
+> （见 `Docs/text_config_syntax_draft.md`）。本节下面的 `BOOT_CFG_KEY_*`
+> 编号与 `apply_record` 形状**已作废**；键名 `require.i8042`、A/B 两类的
+> 失败语义、`init_fatal` 出口仍然有效。新的注册表是
+> `boot_cfg.h` 的 `BOOT_CFG_SCHEMA{name,type,owner}`。
+
 ### 12.1 两类键（用户明确区分）
 
 boot.cfg 的键分**两类**，语义与失败策略**完全不同**：

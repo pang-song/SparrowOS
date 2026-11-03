@@ -25,12 +25,12 @@ panic.elf 的全量内存转储要**落成一个 RavenFS 文件**，所以 panic
 ## 2. 交接链（谁把 UUID 交给谁）
 
 ```
-initramfs_config.json
-  "panic.dump.target_volume_uuid": "5c9c74b8-…"      ← 36 字符文本
-        │  initramfs_builder（键名→id 用 boot/boot_cfg.h 的唯一注册表）
+boot.cfg（仓库根，源形态，带注释）
+  panic.dump.target_volume_uuid = 5c9c74b8-…      ← 36 字符文本
+        │  initramfs_builder：去注释 + 按键字节序排序（不认识键名）
         ▼
-/boot.cfg  (BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID = 12, type=STR)
-        │  init_boot_cfg → g_init_boot_cfg.panic_dump_target_uuid[37]
+initramfs 内 /boot.cfg（打包形态，纯文本）
+        │  init_boot_cfg：text_cfg 解析 → g_init_boot_cfg.panic_dump_target_uuid[37]
         │  init Phase 4：utils/uuid::parse_text() → 16 字节
         ▼
 bbs v9  panic_dump_volume_uuid[16]   （全零 = 未配置）
