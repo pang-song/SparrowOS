@@ -7,54 +7,44 @@
 #   kernel/initramfs.img；CI 需要 kshell.frontend=3 又不能污染它。
 #   故 CI 路径：cp 一份改名 → 只对副本做 /boot.cfg 后补 → 专用启动脚本。
 #
-# 为什么"重新序列化整张 img"而非原地改字节：
-#   /boot.cfg 加一个 key 会变长（file_size/偏移全变）。本工具解析全 img
-#   （header + metadata + data）→ 改 /boot.cfg → 按 builder 的布局重排再写出。
+# /boot.cfg 是纯文本键值（语法见 Docs/text_config_syntax_draft.md）：
+#   · 本工具只做"读文本 → 改一条 → 按 key 字节序重排 → 写文本"，
+#     **不维护任何键表**（旧版的 KEY_IDS 第三份契约就是这样漂移的）；
+#   · 键名拼错时运行期会在启动横幅报 unknown，这里只对明显非法字符报错；
+#   · 文本长度会变，仍要按 builder 的布局重排整张 img（file_size/偏移全变）。
 #
 # 用法:
 #   initramfs_patch_bootcfg.py <src.img> <dst.img> --set kshell.frontend=3
-#   initramfs_patch_bootcfg.py <img> --dump        # 打印文件列表 + /boot.cfg 记录
+#   initramfs_patch_bootcfg.py <img> --dump        # 打印文件列表 + /boot.cfg
 #
-# 格式常量必须与 kernel/src/include/initramfs/fs_format.h 及
-# kernel/src/include/boot/boot_cfg.h 一致。
+# 格式常量必须与 kernel/src/include/initramfs/fs_format.h 一致。
 # ════════════════════════════════════════════════════════════════
 import argparse
 import struct
 import sys
 
 INITRAMFS_MAGIC = 0x34A6346ADB9E0FE2
-BOOT_CFG_BLOB_MAGIC = 0x67664342          # 'B''C''f''g' (LE)
-HDR_FMT = "<8Q"                            # magic,version,flags,count,meta_off,meta_sz,data_off,data_sz
-ENT_FMT = "<3Q"                            # file_size,path_off,data_off
-REC_FMT = "<HHIQ"                          # key,reserved,pad,value  (=16B)
-HDR_SZ = struct.calcsize(HDR_FMT)          # 64
-ENT_SZ = struct.calcsize(ENT_FMT)          # 24
-REC_SZ = struct.calcsize(REC_FMT)          # 16
+HDR_FMT = "<8Q"   # magic,version,flags,count,meta_off,meta_sz,data_off,data_sz
+ENT_FMT = "<3Q"   # file_size,path_off,data_off
+HDR_SZ = struct.calcsize(HDR_FMT)   # 64
+ENT_SZ = struct.calcsize(ENT_FMT)   # 24
 
-# 与 boot/boot_cfg.h 的 BOOT_CFG_KEY_TABLE 对齐（后补键名 → id）
-KEY_IDS = {
-    "log.uart": 1, "log.gop": 2, "ymir.mode": 3, "kshell.frontend": 5,
-    "init.leave_with_log": 6,
-    "init.leave_with_log.target_partition_uuid": 7,
-    "init.log.gop": 8,
-    "init.leave_with_log.dump_full_ram": 9,
-    "panic.mvp": 10,
-    "panic.dump.target_volume_uuid": 12,
-    "init.leave_with_log.e1000e_probe": 14,
-    "init.leave_with_log.e1000e_tx_hello": 15,
-}
-# 与 boot/boot_cfg.h 的 BOOT_CFG_RECORD_* 对齐
-REC_U64 = 0
-REC_STR = 1
-STRING_KEYS = {7, 12}
+MAX_KEY = 64
+MAX_VAL = 256
+KEY_CHARS = set(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789._-"
+)
 
 
 def pad8(x):
     return (x + 7) & ~7
 
 
-def parse(img):
-    magic, ver, flags, count, meta_off, meta_sz, data_off, data_sz = struct.unpack_from(HDR_FMT, img, 0)
+def parse_img(img):
+    magic, ver, flags, count, meta_off, meta_sz, data_off, data_sz = \
+        struct.unpack_from(HDR_FMT, img, 0)
     if magic != INITRAMFS_MAGIC:
         raise SystemExit("bad initramfs magic: 0x%x" % magic)
     files = []
@@ -68,19 +58,16 @@ def parse(img):
     return (ver, flags), files
 
 
-def build(meta, files):
+def build_img(meta, files):
     ver, flags = meta
     n = len(files)
-    # metadata: entries + path strings
     path_offs, cur = [], n * ENT_SZ
-    for _, _c in files:
-        pass
     for i in range(n):
         path_offs.append(cur)
         cur += len(files[i][0].encode()) + 1
     meta_sz = cur
     data_off = HDR_SZ + pad8(meta_sz)
-    # data: concat contents
+
     data_offs, dcur = [], 0
     for i in range(n):
         data_offs.append(dcur)
@@ -100,45 +87,49 @@ def build(meta, files):
     return out
 
 
-def dump_bootcfg(blob):
-    """返回 [(key, type, value_or_text)]；STR 记录读出 NUL 结尾文本。"""
-    bmagic, bcount = struct.unpack_from("<II", blob, 0)
-    if bmagic != BOOT_CFG_BLOB_MAGIC:
-        raise SystemExit("bad /boot.cfg magic: 0x%x" % bmagic)
-    recs = []
-    for i in range(bcount):
-        k, typ, _pad, v = struct.unpack_from(REC_FMT, blob, 8 + i * REC_SZ)
-        if typ == REC_STR:
-            if v >= len(blob):
-                raise SystemExit("boot.cfg STR offset out of range: %d" % v)
-            end = blob.index(b"\0", v)
-            recs.append((k, typ, blob[v:end].decode("utf-8")))
-        elif typ == REC_U64:
-            recs.append((k, typ, v))
-        else:
-            raise SystemExit("boot.cfg unknown record type %d (key %d)" % (typ, k))
-    return recs
+def parse_cfg(blob):
+    """打包形态 / 源形态都认：# 注释、行内注释、两侧空白。"""
+    try:
+        text = blob.decode("ascii")
+    except UnicodeDecodeError:
+        raise SystemExit("/boot.cfg is not ASCII (run builder to re-canonicalize)")
+    entries = []
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip(" \t\r")
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise SystemExit("/boot.cfg line %d: no '='" % lineno)
+        k, v = line.split("=", 1)
+        k = k.strip(" \t")
+        v = v.split("#", 1)[0].strip(" \t")
+        if not k or len(k) > MAX_KEY or any(c not in KEY_CHARS for c in k):
+            raise SystemExit("/boot.cfg line %d: bad key %r" % (lineno, k))
+        if len(v) > MAX_VAL:
+            raise SystemExit("/boot.cfg line %d: value too long (%d)" % (lineno, len(v)))
+        entries.append((k, v))
+    seen = set()
+    for k, _ in entries:
+        if k in seen:
+            raise SystemExit("/boot.cfg: duplicate key %r" % k)
+        seen.add(k)
+    return entries
 
 
-def set_bootcfg(blob, sets):
-    """只覆盖 U64 键；STR 记录原样保留（重新计算 pool 偏移）。"""
-    recs = dump_bootcfg(blob)
-    kept = [(k, typ, val) for (k, typ, val) in recs
-            if not (typ == REC_U64 and k in sets)]
+def emit_cfg(entries):
+    # 排序口径 = 运行期 text_cfg_key_cmp：key 字节序、前缀短的在前。
+    ordered = sorted(entries, key=lambda kv: kv[0].encode("ascii"))
+    return "".join("%s=%s\n" % (k, v) for k, v in ordered).encode("ascii")
+
+
+def set_cfg(entries, sets):
+    cur = dict(entries)
     for k, v in sets.items():
-        kept.append((k, REC_U64, v))
-
-    pool_off = 8 + len(kept) * REC_SZ
-    pool = bytearray()
-    rec_bytes = bytearray()
-    for (k, typ, val) in kept:
-        if typ == REC_STR:
-            rec_bytes += struct.pack(REC_FMT, k, REC_STR, 0, pool_off + len(pool))
-            pool += val.encode("utf-8") + b"\0"
-        else:
-            rec_bytes += struct.pack(REC_FMT, k, REC_U64, 0, val)
-    return bytearray(struct.pack("<II", BOOT_CFG_BLOB_MAGIC, len(kept))
-                     + rec_bytes + pool)
+        if k not in cur:
+            print("[warn] key '%s' not present in /boot.cfg; appending "
+                  "(runtime will report it as unknown if misspelled)" % k)
+        cur[k] = v
+    return list(cur.items())
 
 
 def main():
@@ -146,23 +137,20 @@ def main():
     ap.add_argument("src")
     ap.add_argument("dst", nargs="?")
     ap.add_argument("--set", action="append", default=[], metavar="key=value",
-                    help="键名=值（键名见表；可多次）")
+                    help="键名=值（不做键表校验；拼错由运行期 unknown 计数暴露）")
     ap.add_argument("--dump", action="store_true")
     args = ap.parse_args()
 
     img = open(args.src, "rb").read()
-    meta, files = parse(img)
+    meta, files = parse_img(img)
 
     if args.dump:
         print("[initramfs] %d files" % len(files))
         for p, c in files:
             print("  %-24s %d bytes" % (p, len(c)))
             if p == "/boot.cfg":
-                for k, typ, v in dump_bootcfg(c):
-                    if typ == REC_STR:
-                        print("        key=%d str=%s" % (k, v))
-                    else:
-                        print("        key=%d value=%d" % (k, v))
+                for k, v in parse_cfg(c):
+                    print("        %-52s = %s" % (k, v))
         return
 
     if not args.dst:
@@ -171,27 +159,27 @@ def main():
     sets = {}
     for s in args.set:
         k, _, v = s.partition("=")
-        if k not in KEY_IDS:
-            raise SystemExit("unknown key '%s' (valid: %s)" % (k, ", ".join(KEY_IDS)))
-        kid = KEY_IDS[k]
-        if kid in STRING_KEYS:
-            raise SystemExit("'%s' is a string key; --set 只支持整数键" % k)
-        sets[kid] = int(v, 0)
+        k = k.strip()
+        if not k or any(c not in KEY_CHARS for c in k):
+            raise SystemExit("bad key %r (allowed: A-Za-z0-9._-)" % k)
+        if len(v) > MAX_VAL:
+            raise SystemExit("value too long for %r" % k)
+        sets[k] = v.strip()
 
     patched = False
     for f in files:
         if f[0] == "/boot.cfg":
-            f[1] = set_bootcfg(f[1], sets)
+            f[1] = bytearray(emit_cfg(set_cfg(parse_cfg(f[1]), sets)))
             patched = True
     if not patched:
         raise SystemExit("/boot.cfg not found in src img (nothing to patch)")
 
-    out = build(meta, files)
+    out = build_img(meta, files)
     with open(args.dst, "wb") as fp:
         fp.write(out)
     print("[initramfs] patched %s -> %s (%d files, %d bytes); set: %s"
           % (args.src, args.dst, len(files), len(out),
-             ", ".join("%s=%d" % (k, v) for k, v in sets.items())))
+             ", ".join("%s=%s" % (k, v) for k, v in sets.items())))
 
 
 if __name__ == "__main__":

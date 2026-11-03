@@ -1,12 +1,15 @@
 // ════════════════════════════════════════════════════════════════
-// boot_cfg.cpp — 启动期 override 字典解析（kernel.elf 侧实现）
+// boot_cfg.cpp — 启动期 override 配置（kernel.elf 侧实现）
 //
-// 见 include/boot/boot_cfg.h 的语义说明。本文件独立承载【解析/落地】逻辑，
-// 调用点（exec_env_prepare）只保留一行 boot_cfg_load()。
+// 线路：g_asset_table["initramfs movable"] → 主窗口重链成 VA →
+//       initramfs_lookup("/boot.cfg") → text_cfg_parse(require_sorted) →
+//       按 schema 的 owner/type 逐键落地。
 //
-// 路径：g_asset_table["initramfs movable"] → 主窗口重链成 VA →
-//       initramfs_lookup("/boot.cfg") → blob 校验 → 逐记录 apply。
+// 格式见 Docs/text_config_syntax_draft.md；键名/类型/归属只认
+// boot/boot_cfg.h 的 BOOT_CFG_SCHEMA（本文件不登记任何键 id）。
 // 全程无堆、无异常；任何失败只是「保持默认」，绝不 boot_halt。
+// 解析本身静默（输出后端尚未上线），统计落 g_boot_cfg_stat，
+// 由 boot_cfg_report() 在输出子系统就绪后补打一行。
 // ════════════════════════════════════════════════════════════════
 #include "boot/boot_cfg.h"
 
@@ -16,85 +19,89 @@
 #include "initramfs/fs_format.h"                // initramfs_header
 #include "init/initramfs_lookup.h"              // initramfs_lookup
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
+#include "log/init_printk.h"                    // boot_cfg_report 的输出
+#include "util/text_cfg.h"                      // 共享文本配置解析器
 
-boot_cfg_t g_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
+boot_cfg_t    g_boot_cfg      = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
+boot_cfg_stat g_boot_cfg_stat = {};
 
 namespace {
 
-// STR record 的长度由 blob 内的 NUL 决定；这里只做有界拷贝，不信任外部长度。
-void copy_uuid_text(char* dst, const char* src)
+// 解析视图（约 1.6 KiB）：静态存放，不进深栈。
+text_cfg_view g_cfg_view;
+
+// 有界拷贝文本值（UUID 文本）。调用方已保证 val_len <= BOOT_CFG_UUID_STR_MAX。
+void copy_text(char* dst, const text_cfg_entry* e)
 {
-    uint32_t i = 0;
-    while (i < BOOT_CFG_UUID_STR_MAX && src[i] != '\0') {
-        dst[i] = src[i];
-        ++i;
-    }
-    dst[i] = '\0';
+    uint32_t n = e->val_len;
+    if (n > BOOT_CFG_UUID_STR_MAX) n = BOOT_CFG_UUID_STR_MAX;
+    for (uint32_t i = 0; i < n; ++i) dst[i] = e->val[i];
+    dst[n] = '\0';
 }
 
-// 单键落地：未知键 → 返回 0（忽略）；越界值 → 丢弃但不报错（fail-safe）。
-// str 只在 BOOT_CFG_RECORD_STR 记录时非空。
-uint32_t apply_record(uint16_t key, uint64_t value, const char* str)
+// 单键落地。返回 true = 已消费且值合法；false = 类型错/越界（调用方计 invalid）。
+// 只有 owner 含 KERNEL 的键会走到这里（调度在 boot_cfg_load 里）。
+bool apply_entry(const text_cfg_entry* e)
 {
-    switch (key) {
-        case BOOT_CFG_KEY_LOG_UART:
-            g_boot_cfg.log_uart = (value != 0);
-            return 1;
-        case BOOT_CFG_KEY_LOG_GOP:
-            g_boot_cfg.log_gop  = (value != 0);
-            return 1;
-        case BOOT_CFG_KEY_YMIR_MODE:
-            if (value <= (uint64_t)ymir_mode_t::TEST_WRAITH)
-                g_boot_cfg.ymir = (ymir_mode_t)value;
-            return 1;
-        case BOOT_CFG_KEY_KSHELL_FRONTEND:
-            if (value <= 3)   // 0=none 1=screen 2=spdb_net 3=ci_magicbp
-                g_boot_cfg.kshell_frontend = (uint8_t)value;
-            return 1;         // 越界：丢弃但保持默认（fail-safe）
-        // ── B 段：硬性启动要求（value 语义 = bool）──
-        case BOOT_CFG_KEY_REQUIRE_I8042:
-            g_boot_cfg.require_i8042 = (value != 0);
-            return 1;
-        // ── init.elf 日志落盘（kernel 只保存，不消费）──
-        case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG:
-            g_boot_cfg.leave_with_log = (value != 0);
-            return 1;
-        case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_TARGET_UUID:
-            if (str != nullptr)
-                copy_uuid_text(g_boot_cfg.leave_with_log_target_uuid, str);
-            return 1;
-        case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_DUMP_FULL_RAM:
-            g_boot_cfg.leave_with_log_dump_full_ram = (value != 0);
-            return 1;
-        case BOOT_CFG_KEY_INIT_LOG_GOP:
-            g_boot_cfg.init_log_gop = (value != 0);
-            return 1;
-        case BOOT_CFG_KEY_PANIC_MVP:
-            g_boot_cfg.panic_mvp = (uint8_t)(value > 4 ? 0 : value);
-            return 1;
-        case BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID:
-            // kernel 不消费这个键（panic.elf 才用），但原样保存在 g_boot_cfg 里：
-            // 与 leave_with_log_target_uuid 同一口径，保持"解析结果只有一份"。
-            if (str != nullptr)
-                copy_uuid_text(g_boot_cfg.panic_dump_target_uuid, str);
-            return 1;
-        case BOOT_CFG_KEY_PT_RING_SHIFT:
-            // 128 KiB << value：上限 16（8 GiB/核）只为挡住移位溢出；
-            // 「太大」的实际把关是 bring-up 时的 FPA 分配失败 + 75% 水位线，
-            // 不在这里静默截断。越界值 → 丢弃，保持编译期默认（fail-safe）。
-            if (value <= 16)
-                g_boot_cfg.pt_ring_shift = (uint8_t)value;
-            return 1;
-        default:
-            return 0;   // 未知键：忽略（前向兼容）
+    bool     b = false;
+    uint64_t u = 0;
+
+    // ── 日志文本后端（相互独立；环 ring_log 恒开，不在此列）──
+    if (text_cfg_key_is(e, "log.uart")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_boot_cfg.log_uart = b;
+        return true;
     }
+    if (text_cfg_key_is(e, "log.gop")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_boot_cfg.log_gop = b;
+        return true;
+    }
+
+    // ── 世界选择 / shell 前端 ──
+    if (text_cfg_key_is(e, "ymir.mode")) {
+        if (!text_cfg_u64(e, &u) || u > (uint64_t)ymir_mode_t::TEST_WRAITH) return false;
+        g_boot_cfg.ymir = (ymir_mode_t)u;
+        return true;
+    }
+    if (text_cfg_key_is(e, "kshell.frontend")) {
+        if (!text_cfg_u64(e, &u) || u > 3) return false;   // 0=none 1=screen 2=spdb_net 3=ci_magicbp
+        g_boot_cfg.kshell_frontend = (uint8_t)u;
+        return true;
+    }
+
+    // ── B 段：硬性启动要求 ──
+    if (text_cfg_key_is(e, "require.i8042")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_boot_cfg.require_i8042 = b;
+        return true;
+    }
+
+    // ── panic.elf 冒烟场景 ──
+    if (text_cfg_key_is(e, "panic.mvp")) {
+        if (!text_cfg_u64(e, &u) || u > 4) return false;
+        g_boot_cfg.panic_mvp = (uint8_t)u;
+        return true;
+    }
+
+    // ── Intel PT 环大小：128 KiB << value，上限 16（8 GiB/核）只挡移位溢出；
+    //    「太大」的实际把关是 bring-up 的 FPA 分配 + 75% 水位线。 ──
+    if (text_cfg_key_is(e, "pt.ring_shift")) {
+        if (!text_cfg_u64(e, &u) || u > 16) return false;
+        g_boot_cfg.pt_ring_shift = (uint8_t)u;
+        return true;
+    }
+
+    return false;   // schema 有、apply 没有 = schema/落地漂移（计 invalid）
 }
 
 }  // namespace
 
 uint32_t boot_cfg_load()
 {
-    g_boot_cfg = BOOT_CFG_DEFAULT;   // 幂等：先归默认
+    g_boot_cfg      = BOOT_CFG_DEFAULT;   // 幂等：先归默认
+    g_boot_cfg_stat = {};
+    g_boot_cfg_stat.status = (uint8_t)text_cfg_status::empty;
 
     if (!g_asset_table) return 0;
 
@@ -110,34 +117,44 @@ uint32_t boot_cfg_load()
 
     uint64_t fsz = 0;
     uint64_t fva = initramfs_lookup(rh, "/boot.cfg", &fsz);
-    if (!fva || fsz < sizeof(boot_cfg_blob_header)) return 0;   // 无文件 → 默认
+    if (!fva || fsz == 0) return 0;       // 无文件 → 默认
 
-    const boot_cfg_blob_header* h = (const boot_cfg_blob_header*)fva;   // 已是 VA
-    if (h->magic != BOOT_CFG_BLOB_MAGIC) return 0;                      // 魔数坏 → 默认
+    const text_cfg_report rep = text_cfg_parse(
+        (const char*)fva, (uint32_t)fsz, &g_cfg_view, /*require_sorted=*/true);
+    g_boot_cfg_stat.status   = (uint8_t)rep.status;
+    g_boot_cfg_stat.err_line = rep.line;
 
-    const uint64_t need = sizeof(boot_cfg_blob_header)
-                        + (uint64_t)h->count * sizeof(boot_cfg_blob_record);
-    if (fsz < need) return 0;                                           // 长度坏 → 默认
-
-    const boot_cfg_blob_record* r = (const boot_cfg_blob_record*)(h + 1);
-    uint32_t applied = 0;
-    for (uint32_t i = 0; i < h->count; ++i) {
-        const char* str = nullptr;
-        if (r[i].type == BOOT_CFG_RECORD_STR) {
-            // 字符串必须完整落在 blob 内且以 NUL 结尾；否则丢弃该记录。
-            if (r[i].value >= fsz) continue;
-            const char* p = (const char*)h + r[i].value;
-            uint64_t limit = fsz - r[i].value;
-            bool terminated = false;
-            for (uint64_t k = 0; k < limit; ++k) {
-                if (p[k] == '\0') { terminated = true; break; }
-            }
-            if (!terminated) continue;
-            str = p;
-        } else if (r[i].type != BOOT_CFG_RECORD_U64) {
-            continue;   // 未知记录类型：前向兼容忽略
-        }
-        applied += apply_record(r[i].key, r[i].value, str);
+    if (rep.status != text_cfg_status::ok &&
+        rep.status != text_cfg_status::empty) {
+        return 0;                          // 整份坏 → 默认
     }
-    return applied;
+
+    for (uint16_t i = 0; i < g_cfg_view.count; ++i) {
+        const text_cfg_entry& ent = g_cfg_view.entries[i];
+        const boot_cfg_key_spec* spec = boot_cfg_spec_find(ent.key, ent.key_len);
+        if (!spec) {                       // schema 里根本没有：多半是笔误
+            ++g_boot_cfg_stat.unknown;
+            continue;
+        }
+        if ((spec->owner & BOOT_CFG_OWNER_KERNEL) == 0) {
+            ++g_boot_cfg_stat.foreign;     // init / panic 的键
+            continue;
+        }
+        if (apply_entry(&ent)) ++g_boot_cfg_stat.applied;
+        else                   ++g_boot_cfg_stat.invalid;
+    }
+
+    return g_boot_cfg_stat.applied;
+}
+
+void boot_cfg_report()
+{
+    init_printk("boot.cfg: status=%s applied=%u foreign=%u unknown=%u "
+                "invalid=%u line=%u\n",
+                text_cfg_status_name((text_cfg_status)g_boot_cfg_stat.status),
+                (unsigned)g_boot_cfg_stat.applied,
+                (unsigned)g_boot_cfg_stat.foreign,
+                (unsigned)g_boot_cfg_stat.unknown,
+                (unsigned)g_boot_cfg_stat.invalid,
+                (unsigned)g_boot_cfg_stat.err_line);
 }

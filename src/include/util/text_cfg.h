@@ -82,6 +82,10 @@ text_cfg_report text_cfg_parse(const char* buf, uint32_t size,
 const text_cfg_entry* text_cfg_find(const text_cfg_view* v,
                                     const char* key, uint32_t key_len);
 
+// 打包形态的排序口径（唯一一份，构建器排序与运行期二分共用）：
+// 无符号逐字节比较，前缀短的在前。
+int text_cfg_key_cmp(const char* a, uint16_t an, const char* b, uint16_t bn);
+
 // 记录 key 是否等于字面量（区分大小写；有界比较）。
 bool text_cfg_key_is(const text_cfg_entry* e, const char* lit);
 

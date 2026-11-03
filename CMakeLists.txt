@@ -166,6 +166,7 @@ add_executable(kernel.elf
     src/utils/init_printk.cpp
     src/utils/printk.cpp
     src/utils/boot_cfg.cpp
+    src/utils/text_cfg.cpp
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
     src/utils/vprintkv2.cpp
@@ -247,6 +248,7 @@ add_executable(init.elf
     src/init/util/bsp_identity.cpp
     src/init/util/ring_log.cpp
     src/init/util/init_boot_cfg.cpp
+    src/utils/text_cfg.cpp                  # 纯文本键值配置解析（与 kernel 同一份）
     src/init/util/leave_with_log.cpp
     src/init/util/leave_with_log_sink.cpp
     src/init/util/ring_log_text.cpp            # 环 → 可读文本（sink 的文本形态）

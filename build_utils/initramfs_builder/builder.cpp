@@ -6,22 +6,12 @@
 #include <sstream>
 #include <cstring>
 #include <filesystem>
+#include <algorithm>
+#include <util/text_cfg.h>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-// ── boot_cfg 键名 → id：直接用头文件里的注册表（boot/boot_cfg.h，唯一来源）──
-// 未知键名在构建期直接报错（防笔误进运行时）。
-namespace {
-
-uint16_t boot_cfg_key_id(const std::string& name) {
-    for (const auto& k : BOOT_CFG_KEY_TABLE)
-        if (name == k.name) return k.id;
-    std::string valid;
-    for (const auto& k : BOOT_CFG_KEY_TABLE) { valid += " "; valid += k.name; }
-    throw std::runtime_error("boot_cfg: unknown key '" + name + "' (valid:" + valid + ")");
-}
-}  // namespace
 
 Config parse_config(const std::string& config_path) {
     std::ifstream ifs(config_path);
@@ -61,29 +51,14 @@ Config parse_config(const std::string& config_path) {
         fsrc.src_relative = resolve_vars(entry["src_relative_path"].get<std::string>(), vars);
         fsrc.src_base     = entry.contains("src_base")
             ? resolve_vars(entry["src_base"].get<std::string>(), vars) : "";
-        cfg.files.push_back(std::move(fsrc));
-    }
-
-    // --- boot_cfg（可选）：键名 → id + 值（bool/int/string）---
-    // string 走 BOOT_CFG_RECORD_STR（value = blob 内偏移），其余走 U64。
-    if (root.contains("boot_cfg")) {
-        if (!root["boot_cfg"].is_object())
-            throw std::runtime_error("'boot_cfg' must be an object");
-        for (auto& [k, v] : root["boot_cfg"].items()) {
-            uint64_t val = 0;
-            uint16_t type = BOOT_CFG_RECORD_U64;
-            std::string text;
-            if (v.is_boolean())              val = v.get<bool>() ? 1u : 0u;
-            else if (v.is_number_unsigned()) val = v.get<uint64_t>();
-            else if (v.is_number_integer())  val = (uint64_t)v.get<int64_t>();
-            else if (v.is_string()) {
-                type = BOOT_CFG_RECORD_STR;
-                text = v.get<std::string>();
-            }
-            else throw std::runtime_error(
-                "boot_cfg['" + k + "'] must be bool/integer/string");
-            cfg.boot_cfg.push_back({ boot_cfg_key_id(k), type, val, std::move(text) });
+        if (entry.contains("canonical")) {
+            const std::string mode = entry["canonical"].get<std::string>();
+            if (mode != "keyvalue")
+                throw std::runtime_error("file '" + fsrc.dest_path +
+                                         "': unknown canonical mode '" + mode + "'");
+            fsrc.canonical = true;
         }
+        cfg.files.push_back(std::move(fsrc));
     }
 
     // --- Output path ---
@@ -136,6 +111,44 @@ static uint64_t pad_to(uint64_t offset, uint64_t alignment) {
     return rem == 0 ? offset : offset + (alignment - rem);
 }
 
+// 把源形态收紧成打包形态：去注释、去空白、按键字节序升序、每行 key=value。
+// 与运行期共用同一份解析器与排序口径（util/text_cfg），构建期不认识任何键名。
+static std::vector<uint8_t> canonicalize_keyvalue(const std::string& dest,
+                                                  const std::vector<uint8_t>& in) {
+    text_cfg_view view{};
+    const text_cfg_report rep = text_cfg_parse(
+        reinterpret_cast<const char*>(in.data()), static_cast<uint32_t>(in.size()),
+        &view, /*require_sorted=*/false);
+    if (rep.status != text_cfg_status::ok && rep.status != text_cfg_status::empty) {
+        std::string msg = "canonical " + dest + ": " +
+                          text_cfg_status_name(rep.status);
+        if (rep.line) msg += " at line " + std::to_string(rep.line);
+        throw std::runtime_error(msg);
+    }
+
+    std::vector<uint16_t> order(view.count);
+    for (uint16_t i = 0; i < view.count; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&view](uint16_t a, uint16_t b) {
+        const text_cfg_entry& ea = view.entries[a];
+        const text_cfg_entry& eb = view.entries[b];
+        return text_cfg_key_cmp(ea.key, ea.key_len, eb.key, eb.key_len) < 0;
+    });
+
+    std::vector<uint8_t> out;
+    out.reserve(in.size());
+    for (uint16_t i : order) {
+        const text_cfg_entry& e = view.entries[i];
+        out.insert(out.end(), e.key, e.key + e.key_len);
+        out.push_back('=');
+        out.insert(out.end(), e.val, e.val + e.val_len);
+        out.push_back('\n');
+    }
+
+    std::cout << "  [canon] " << dest << " (" << view.count << " keys, "
+              << in.size() << " -> " << out.size() << " bytes)" << std::endl;
+    return out;
+}
+
 std::string build_initramfs(const Config& cfg) {
     // --- Phase 1: read source files ---
     struct Filedata {
@@ -146,49 +159,10 @@ std::string build_initramfs(const Config& cfg) {
     for (const auto& f : cfg.files) {
         std::string src = resolve_path(f.src_base, f.src_relative);
         std::cout << "  [read] " << src << "  ->  " << f.dest_path << std::endl;
-        files.push_back({f.dest_path, read_file(src)});
-    }
-
-    // --- boot_cfg → /boot.cfg blob（可选；非源文件，构建期合成）---
-    // 布局：[header][record × N][string pool]。STR record 的 value 是
-    // 相对 blob 起点的偏移，pool 里的字符串以 NUL 结尾。
-    if (!cfg.boot_cfg.empty()) {
-        const size_t hdr_sz = sizeof(boot_cfg_blob_header);
-        const size_t rec_sz = sizeof(boot_cfg_blob_record);
-        const uint64_t pool_off = hdr_sz + cfg.boot_cfg.size() * rec_sz;
-
-        uint64_t pool_bytes = 0;
-        uint32_t str_count = 0;
-        for (const auto& e : cfg.boot_cfg) {
-            if (e.type == BOOT_CFG_RECORD_STR) {
-                pool_bytes += e.text.size() + 1u;
-                ++str_count;
-            }
-        }
-
-        std::vector<uint8_t> blob(pool_off + pool_bytes, 0);
-        auto* bh  = reinterpret_cast<boot_cfg_blob_header*>(blob.data());
-        bh->magic = BOOT_CFG_BLOB_MAGIC;
-        bh->count = (uint32_t)cfg.boot_cfg.size();
-        auto* rec = reinterpret_cast<boot_cfg_blob_record*>(blob.data() + hdr_sz);
-
-        uint64_t cursor = 0;
-        for (size_t i = 0; i < cfg.boot_cfg.size(); ++i) {
-            rec[i].key   = cfg.boot_cfg[i].key;
-            rec[i].type  = cfg.boot_cfg[i].type;
-            rec[i].value = cfg.boot_cfg[i].value;
-            if (cfg.boot_cfg[i].type == BOOT_CFG_RECORD_STR) {
-                rec[i].value = pool_off + cursor;
-                std::memcpy(blob.data() + pool_off + cursor,
-                            cfg.boot_cfg[i].text.data(),
-                            cfg.boot_cfg[i].text.size());
-                cursor += cfg.boot_cfg[i].text.size() + 1u;   // 含 NUL（blob 已清零）
-            }
-        }
-        std::cout << "  [gen ] /boot.cfg (" << cfg.boot_cfg.size() << " keys, "
-                  << str_count << " strings, " << blob.size() << " bytes)"
-                  << std::endl;
-        files.push_back({ "/boot.cfg", std::move(blob) });
+        std::vector<uint8_t> content = read_file(src);
+        if (f.canonical)
+            content = canonicalize_keyvalue(f.dest_path, content);
+        files.push_back({f.dest_path, std::move(content)});
     }
 
     // --- Phase 2: calculate offsets ---

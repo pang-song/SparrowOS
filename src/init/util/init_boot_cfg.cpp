@@ -1,17 +1,21 @@
 /**
- * init_boot_cfg.cpp — init.elf 解析 /boot.cfg（共享 boot_cfg 线格式）
+ * init_boot_cfg.cpp — init.elf 侧解析 /boot.cfg（纯文本键值，字符串键）
  *
  * 设计边界：
- *   · 线格式与 key id 只认 boot/boot_cfg.h；本文件不登记键名、不定义 magic；
- *   · 只落地 init 消费的键：
+ *   · 格式与运行期规则只认 Docs/text_config_syntax_draft.md；
+ *     键名 / 类型 / 归属只认 boot/boot_cfg.h 的 BOOT_CFG_SCHEMA ——
+ *     本文件不登记键表、不定义线格式。
+ *   · 只落地 owner 含 INIT 的键：
  *       init.leave_with_log                  → bool
  *       init.leave_with_log.target_partition_uuid → 36 字符 RavenFS volume UUID
  *       init.leave_with_log.dump_full_ram    → bool（sink 之后做全量 RAM dump）
  *       init.leave_with_log.row_hammer_attackt_reasearch → bool（行锤实验总闸）
  *       init.leave_with_log.e1000e_probe     → bool（e1000e 硬件契约探针总闸）
  *       init.leave_with_log.e1000e_tx_hello  → bool（e1000e 第一帧 TX 冒烟）
- *     其它键（kernel 的 log/ymir/kshell/require）在 init 世界保持默认；
- *   · 任何损坏（magic/count/长度/STR 偏移/NUL）都只丢弃该记录或整体回默认，
+ *       init.log.gop                         → bool（init_printk 的 GOP 后端）
+ *       panic.dump.target_volume_uuid        → 36 字符（Phase 4 写进 bbs）
+ *     kernel 世界的键保持默认、只计 foreign，不算错误。
+ *   · 任何损坏（语法/排序/类型）都只丢弃该键或整体回默认，
  *     绝不 init_fatal —— 日志功能坏了不能拖垮启动。
  */
 #include "init/util/init_boot_cfg.h"
@@ -19,19 +23,72 @@
 #include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
 #include "init/util/printk.h"
+#include "util/text_cfg.h"
 
 boot_cfg_t g_init_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
 
 namespace {
 
-void copy_uuid_text(char* dst, const char* src)
+text_cfg_view  g_cfg_view;
+boot_cfg_stat  g_cfg_stat;
+
+void copy_text(char* dst, const text_cfg_entry* e)
 {
-    uint32_t i = 0;
-    while (i < BOOT_CFG_UUID_STR_MAX && src[i] != '\0') {
-        dst[i] = src[i];
-        ++i;
+    uint32_t n = e->val_len;
+    if (n > BOOT_CFG_UUID_STR_MAX) n = BOOT_CFG_UUID_STR_MAX;
+    for (uint32_t i = 0; i < n; ++i) dst[i] = e->val[i];
+    dst[n] = '\0';
+}
+
+// 返回 true = 已消费且值合法；false = 类型错/越界（计 invalid）。
+bool apply_entry(const text_cfg_entry* e)
+{
+    bool b = false;
+
+    if (text_cfg_key_is(e, "init.leave_with_log")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.leave_with_log = b;
+        return true;
     }
-    dst[i] = '\0';
+    if (text_cfg_key_is(e, "init.leave_with_log.target_partition_uuid")) {
+        if (e->val_len > BOOT_CFG_UUID_STR_MAX) return false;
+        copy_text(g_init_boot_cfg.leave_with_log_target_uuid, e);
+        return true;
+    }
+    if (text_cfg_key_is(e, "init.leave_with_log.dump_full_ram")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.leave_with_log_dump_full_ram = b;
+        return true;
+    }
+    if (text_cfg_key_is(e, "init.leave_with_log.row_hammer_attackt_reasearch")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.leave_with_log_row_hammer = b;
+        return true;
+    }
+    if (text_cfg_key_is(e, "init.leave_with_log.e1000e_probe")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.leave_with_log_e1000e_probe = b;
+        return true;
+    }
+    if (text_cfg_key_is(e, "init.leave_with_log.e1000e_tx_hello")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.leave_with_log_e1000e_tx_hello = b;
+        return true;
+    }
+    if (text_cfg_key_is(e, "init.log.gop")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.init_log_gop = b;
+        return true;
+    }
+    if (text_cfg_key_is(e, "panic.dump.target_volume_uuid")) {
+        // init 不消费（panic.elf 用），但 Phase 4 要把它写进 bbs：
+        // 文本 → 16 字节的转换只在 bbs 交接点做一次。
+        if (e->val_len > BOOT_CFG_UUID_STR_MAX) return false;
+        copy_text(g_init_boot_cfg.panic_dump_target_uuid, e);
+        return true;
+    }
+
+    return false;   // schema 有、apply 没有 = schema/落地漂移（计 invalid）
 }
 
 }  // namespace
@@ -39,6 +96,8 @@ void copy_uuid_text(char* dst, const char* src)
 uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
 {
     g_init_boot_cfg = BOOT_CFG_DEFAULT;
+    g_cfg_stat = {};
+    g_cfg_stat.status = (uint8_t)text_cfg_status::empty;
 
     if (ramfs_va == nullptr) {
         return 0;
@@ -46,113 +105,50 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
 
     uint64_t cfg_sz = 0;
     const uint64_t cfg_va = initramfs_lookup(ramfs_va, "/boot.cfg", &cfg_sz);
-    if (cfg_va == 0 || cfg_sz < sizeof(boot_cfg_blob_header)) {
+    if (cfg_va == 0 || cfg_sz == 0) {
+        // 缺失是正常状态（老镜像 / 只想跑默认值），不报警。
         return 0;
     }
 
-    const auto* h = reinterpret_cast<const boot_cfg_blob_header*>(cfg_va);
-    if (h->magic != BOOT_CFG_BLOB_MAGIC) {
-        return 0;
-    }
+    const text_cfg_report rep = text_cfg_parse(
+        reinterpret_cast<const char*>(cfg_va), (uint32_t)cfg_sz,
+        &g_cfg_view, /*require_sorted=*/true);
+    g_cfg_stat.status   = (uint8_t)rep.status;
+    g_cfg_stat.err_line = rep.line;
 
-    const uint64_t need = sizeof(boot_cfg_blob_header) +
-                          static_cast<uint64_t>(h->count) * sizeof(boot_cfg_blob_record);
-    if (cfg_sz < need) {
-        return 0;
-    }
-
-    const auto* r = reinterpret_cast<const boot_cfg_blob_record*>(h + 1);
-    uint32_t applied = 0;
-
-    for (uint32_t i = 0; i < h->count; ++i) {
-        const char* str = nullptr;
-        if (r[i].type == BOOT_CFG_RECORD_STR) {
-            if (r[i].value >= cfg_sz) {
+    if (rep.status == text_cfg_status::ok ||
+        rep.status == text_cfg_status::empty) {
+        for (uint16_t i = 0; i < g_cfg_view.count; ++i) {
+            const text_cfg_entry& ent = g_cfg_view.entries[i];
+            const boot_cfg_key_spec* spec = boot_cfg_spec_find(ent.key, ent.key_len);
+            if (!spec) {
+                ++g_cfg_stat.unknown;
                 continue;
             }
-            const char* p = reinterpret_cast<const char*>(h) + r[i].value;
-            const uint64_t limit = cfg_sz - r[i].value;
-            bool terminated = false;
-            for (uint64_t k = 0; k < limit; ++k) {
-                if (p[k] == '\0') {
-                    terminated = true;
-                    break;
-                }
-            }
-            if (!terminated) {
+            if ((spec->owner & BOOT_CFG_OWNER_INIT) == 0) {
+                ++g_cfg_stat.foreign;      // kernel / panic 的键
                 continue;
             }
-            str = p;
-        } else if (r[i].type != BOOT_CFG_RECORD_U64) {
-            continue;   // 未知类型：前向兼容忽略
-        }
-
-        switch (r[i].key) {
-            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG:
-                if (r[i].type == BOOT_CFG_RECORD_U64) {
-                    g_init_boot_cfg.leave_with_log = (r[i].value != 0);
-                    ++applied;
-                }
-                break;
-            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_TARGET_UUID:
-                if (r[i].type == BOOT_CFG_RECORD_STR) {
-                    copy_uuid_text(g_init_boot_cfg.leave_with_log_target_uuid, str);
-                    ++applied;
-                }
-                break;
-            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_DUMP_FULL_RAM:
-                if (r[i].type == BOOT_CFG_RECORD_U64) {
-                    g_init_boot_cfg.leave_with_log_dump_full_ram = (r[i].value != 0);
-                    ++applied;
-                }
-                break;
-            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_ROW_HAMMER:
-                if (r[i].type == BOOT_CFG_RECORD_U64) {
-                    g_init_boot_cfg.leave_with_log_row_hammer = (r[i].value != 0);
-                    ++applied;
-                }
-                break;
-            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_PROBE:
-                if (r[i].type == BOOT_CFG_RECORD_U64) {
-                    g_init_boot_cfg.leave_with_log_e1000e_probe = (r[i].value != 0);
-                    ++applied;
-                }
-                break;
-            case BOOT_CFG_KEY_INIT_LEAVE_WITH_LOG_E1000E_TX_HELLO:
-                if (r[i].type == BOOT_CFG_RECORD_U64) {
-                    g_init_boot_cfg.leave_with_log_e1000e_tx_hello =
-                        (r[i].value != 0);
-                    ++applied;
-                }
-                break;
-            case BOOT_CFG_KEY_INIT_LOG_GOP:
-                if (r[i].type == BOOT_CFG_RECORD_U64) {
-                    g_init_boot_cfg.init_log_gop = (r[i].value != 0);
-                    ++applied;
-                }
-                break;
-            case BOOT_CFG_KEY_PANIC_DUMP_TARGET_UUID:
-                // init 不消费（panic.elf 用），但 Phase 4 要把它写进 bbs：
-                // 文本 → 16 字节的转换只在 bbs 交接点做一次。
-                if (r[i].type == BOOT_CFG_RECORD_STR) {
-                    copy_uuid_text(g_init_boot_cfg.panic_dump_target_uuid, str);
-                    ++applied;
-                }
-                break;
-            default:
-                break;   // kernel 世界的键：init 不消费
+            if (apply_entry(&ent)) ++g_cfg_stat.applied;
+            else                   ++g_cfg_stat.invalid;
         }
     }
 
     // init_printk 的 GOP 后端是【运行期】开关：配置文件缺省时保持编译期默认，
     // 有键则按值覆盖（init.log.gop=1 → 打，0 → 不打）。
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
-    init_printk("boot_cfg: init.log.gop=%u row_hammer=%u e1000e_probe=%u "
-                "e1000e_tx_hello=%u",
+    init_printk("boot.cfg(init): status=%s applied=%u foreign=%u unknown=%u "
+                "invalid=%u line=%u | log.gop=%u row_hammer=%u e1000e=%u/%u",
+                text_cfg_status_name((text_cfg_status)g_cfg_stat.status),
+                (unsigned)g_cfg_stat.applied,
+                (unsigned)g_cfg_stat.foreign,
+                (unsigned)g_cfg_stat.unknown,
+                (unsigned)g_cfg_stat.invalid,
+                (unsigned)g_cfg_stat.err_line,
                 (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_row_hammer ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_probe ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_tx_hello ? 1u : 0u));
 
-    return applied;
+    return g_cfg_stat.applied;
 }

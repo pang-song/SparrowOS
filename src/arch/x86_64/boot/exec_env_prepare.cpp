@@ -110,6 +110,10 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     // 输出子系统初始化（资产 read/deal + 输出链路），统一收敛到独立函数
     init_output_subsystem();
 
+    // boot.cfg 汇总：解析发生在输出就绪之前（静默），这里补打一行
+    // applied/foreign/unknown/invalid + 错误行号，方便核对"我改的键到底生效没有"。
+    boot_cfg_report();
+
     // 页框状态管理器收养：接管 init 穿越的 pages_arr 账本（mem_map）+ free_segs
     // 描述符。收养后本模块即持有权威物理页账本（state_set / state_query /
     // kind_check / idx_base_* / early_alloc 可用）；FPA 后续重建基于它

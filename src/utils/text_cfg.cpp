@@ -28,9 +28,18 @@ bool is_printable(char c)
     return u >= 0x20u && u <= 0x7Eu;
 }
 
+uint32_t cstr_len(const char* s)
+{
+    uint32_t n = 0;
+    while (s[n] != '\0') ++n;
+    return n;
+}
+
+}  // namespace
+
 // 打包形态的排序口径：无符号逐字节比较，前缀短的在前。
-// text_cfg_find 的二分必须与本函数完全一致，否则查找会漏。
-int key_cmp(const char* a, uint16_t an, const char* b, uint16_t bn)
+// 构建器用它排序，text_cfg_find 的二分必须与它完全一致。
+int text_cfg_key_cmp(const char* a, uint16_t an, const char* b, uint16_t bn)
 {
     const uint16_t n = (an < bn) ? an : bn;
     for (uint16_t i = 0; i < n; ++i) {
@@ -41,15 +50,6 @@ int key_cmp(const char* a, uint16_t an, const char* b, uint16_t bn)
     if (an == bn) return 0;
     return (an < bn) ? -1 : 1;
 }
-
-uint32_t cstr_len(const char* s)
-{
-    uint32_t n = 0;
-    while (s[n] != '\0') ++n;
-    return n;
-}
-
-}  // namespace
 
 text_cfg_report text_cfg_parse(const char* buf, uint32_t size,
                                text_cfg_view* out, bool require_sorted)
@@ -126,7 +126,7 @@ text_cfg_report text_cfg_parse(const char* buf, uint32_t size,
 
         // ── 重复 key：与源形态是否有序无关，一律算错 ──
         for (uint16_t i = 0; i < out->count; ++i) {
-            if (key_cmp(out->entries[i].key, out->entries[i].key_len,
+            if (text_cfg_key_cmp(out->entries[i].key, out->entries[i].key_len,
                         buf + ks, (uint16_t)kn) == 0) {
                 return { text_cfg_status::err_dup, line };
             }
@@ -151,7 +151,7 @@ text_cfg_report text_cfg_parse(const char* buf, uint32_t size,
     for (uint16_t i = 1; i < out->count; ++i) {
         const text_cfg_entry& a = out->entries[i - 1];
         const text_cfg_entry& b = out->entries[i];
-        if (key_cmp(a.key, a.key_len, b.key, b.key_len) >= 0) {
+        if (text_cfg_key_cmp(a.key, a.key_len, b.key, b.key_len) >= 0) {
             out->sorted = false;
             if (require_sorted) {
                 return { text_cfg_status::err_unsorted, b.line };
@@ -175,7 +175,7 @@ const text_cfg_entry* text_cfg_find(const text_cfg_view* v,
     if (!v->sorted) {
         for (uint16_t i = 0; i < v->count; ++i) {
             const text_cfg_entry& e = v->entries[i];
-            if (key_cmp(e.key, e.key_len, key, (uint16_t)key_len) == 0) return &e;
+            if (text_cfg_key_cmp(e.key, e.key_len, key, (uint16_t)key_len) == 0) return &e;
         }
         return nullptr;
     }
@@ -185,7 +185,7 @@ const text_cfg_entry* text_cfg_find(const text_cfg_view* v,
     while (lo < hi) {
         const uint32_t mid = lo + (hi - lo) / 2;
         const text_cfg_entry& e = v->entries[mid];
-        const int c = key_cmp(e.key, e.key_len, key, (uint16_t)key_len);
+        const int c = text_cfg_key_cmp(e.key, e.key_len, key, (uint16_t)key_len);
         if (c == 0) return &e;
         if (c < 0) lo = mid + 1;
         else       hi = mid;
