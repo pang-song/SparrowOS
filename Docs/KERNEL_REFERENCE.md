@@ -269,6 +269,21 @@ src/tests/
 `ring_bind_test`、`exec_log_slice_test`、`init_printk_test`、`shell_screen_host_test`、
 `kspace_vm_table_test`、`test_mem`、`test_set_dump`。
 
+### TCG 拓扑回归（2026-11-04，AP 引导 CR0 事故后新增）
+
+AP 引导段曾用 `CPUID.0B.01.EAX` 直接写 CR0（`kernel_entry.asm` 的 `.ap_start_pe`），
+而该值的 **bit0 就是 PE**：偶数 ⇒ AP 写完 CR0 就掉回实模式。QEMU 按 `-smp` 现算这条
+位宽量（实测 `cpus=2→1, 4→2, 6→3, 8→3`），所以拓扑决定生死：
+
+| 拓扑 | `0B.01 EAX` | 该 bug 下能否暴露 |
+|---|---|---|
+| `SMP=4` | 2（偶） | **确定性失败** ⇒ 回归入口 |
+| `SMP=6`（默认） | 3（奇） | 被掩盖（PE 侥幸保住） |
+
+真机同理且数值不同（Tiger Lake 4C8T → 4；Meteor Lake 16C/22T → 7），因此
+**「在另一台机器上跑通过」不能作为 AP 引导正常的证据**。见
+`real_mechain_test/logs/2026-11-04_vmcore_analysis.md` §9.1 的实测表。
+
 ---
 
 ## 六、clang++ `.ltext` 三重故障完整复盘（2026-10-26，TCG）
