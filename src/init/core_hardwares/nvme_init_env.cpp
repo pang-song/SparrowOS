@@ -26,12 +26,10 @@
 #include "init/page_allocator_v2.h"
 #include "init/init_xsdt.h"
 #include "init/util/printk.h"
+#include "init/ravenfs/rfs_volume.h"
 #include "util/uuid.h"
 
 #include "log/vprintkv2.h"
-
-// RavenFS 盘结构真值（公共盘面头：ravenfs-dkms → /usr/include/ravenfs/）
-#include <ravenfs/disk_struct_v2.0.h>
 
 extern "C" uint64_t now_ts_us();
 
@@ -266,12 +264,15 @@ blk::device* init_env::find_ravenfs_uuid(const char* uuid_text)
         return nullptr;
     }
 
-    // 首块最多 64KiB：覆盖 512B..64KiB 逻辑块，读 4KiB 语义的头。
+    // 64KiB：读 4KiB superblock 只需 4KiB，其余留给 GPT 项数组流式读取
+    // （常见 128×128B=16KiB；更大也能按块读，不需要整块装下）。
     dma_buffer buf = platform_.dma_alloc(65536, 4096);
     if (!buf.valid()) {
         platform_.log(log_level::error, "find_ravenfs: scratch dma_alloc failed");
         return nullptr;
     }
+
+    const rfs_volume::scratch scratch{ buf.va, buf.pa, buf.bytes };
 
     blk::device* found = nullptr;
     for (uint32_t ci = 0; ci < ctrl_count_ && found == nullptr; ++ci) {
@@ -280,43 +281,18 @@ blk::device* init_env::find_ravenfs_uuid(const char* uuid_text)
             blk::device* ns = c->namespace_at(ni);
             if (ns == nullptr) continue;
 
-            const uint32_t bs = ns->logical_block_size();
-            if (bs == 0) continue;
-
-            uint64_t count = 1;
-            if (bs < 4096u) {
-                if ((4096u % bs) != 0) continue;
-                count = 4096u / bs;
-            }
-            const uint64_t bytes = count * bs;
-            if (bytes > buf.bytes) continue;
-
-            const blk::result r = ns->read(0, count, buf.pa);
-            if (!r.ok()) {
-                platform_.log(log_level::warn,
-                              "%s: read LBA0 failed: %s detail=0x%x",
-                              ns->name(), blk::status_name(r.code),
-                              (unsigned)r.detail);
-                continue;
-            }
-
-            const auto* sb = static_cast<const RavenSuperblock*>(buf.va);
-            const bool magic_ok = (sb->magic[0] == RFS_SB_MAGIC_W0);
-            const bool version_ok = (sb->version == RAVENFS_VERSION);
-            const bool uuid_ok = magic_ok && version_ok &&
-                                 uuid::equal(sb->uuid, want);
+            rfs_volume::match m{};
+            found = rfs_volume::find_in_device(*ns, want, scratch,
+                                               partitions_, gpt::MAX_ENTRIES,
+                                               &m);
+            if (found == nullptr) continue;
 
             platform_.log(log_level::info,
-                          "%s: bs=%u magic=%u version=%u uuid_match=%u",
-                          ns->name(), (unsigned)bs,
-                          (unsigned)(magic_ok ? 1 : 0),
-                          (unsigned)sb->version,
-                          (unsigned)(uuid_ok ? 1 : 0));
-
-            if (uuid_ok) {
-                found = ns;
-                break;
-            }
+                          "hit %s (raw=%s gpt=%u index=%u uuid=%s)",
+                          found->name(), ns->name(),
+                          (unsigned)(m.via_gpt ? 1u : 0u),
+                          (unsigned)m.part_index, uuid_text);
+            break;
         }
     }
 

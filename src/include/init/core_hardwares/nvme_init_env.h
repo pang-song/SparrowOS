@@ -28,6 +28,8 @@
 #include "init/core_hardwares/nvme/nvme_controller.h"
 #include "init/core_hardwares/nvme/nvme_pci_scan.h"
 #include "init/core_hardwares/block_device.h"
+#include "init/core_hardwares/gpt.h"
+#include "init/core_hardwares/partition_device.h"
 
 class mmu_partition;
 
@@ -97,10 +99,14 @@ public:
     }
 
     /**
-     * 在所有已初始化控制器的 namespace 里找整盘 RavenFS v2.0：
+     * 在所有已初始化控制器的 namespace 里找 RavenFS v2.0：
+     *   ① 先按整盘卷探测（兼容整盘就是卷的实验镜像）；
+     *   ② 不命中则解析 GPT，逐分区探测；
      *   magic[0] == RFS_SB_MAGIC_W0 && version == RAVENFS_VERSION
-     *   && SB.uuid == uuid_text（8-4-4-4-12 文本 → 16B）
-     * 命中返回该 namespace_device（生命周期 = 本 env），否则 nullptr。
+     *   && SB.uuid == uuid_text（8-4-4-4-12 文本 → 16B）。
+     *
+     * 命中返回裸 namespace 或本 env 内的 partition_device 视图
+     * （生命周期 = 本 env），否则 nullptr。
      */
     blk::device* find_ravenfs_uuid(const char* uuid_text);
 
@@ -113,6 +119,9 @@ private:
     init_platform      platform_;
     controller*        ctrls_[MAX_CONTROLLERS] = {};
     uint32_t           ctrl_count_ = 0;
+
+    // GPT 分区视图：栈上固定数组，不 new；命中后指针要活到 env 析构。
+    blk::partition_device partitions_[gpt::MAX_ENTRIES];
 
     // ACPI/PCIe 探查结果（设备表 + 保留的 ECAM 映射）由共用 TU 填写。
     // config 指针指向 ECAM 映射，必须活到 controller shutdown 之后。
