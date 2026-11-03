@@ -118,12 +118,13 @@ bits 32
     mov [pemode_enter_checkpoint+check_point.success_word], edx
     lidt [idt_descriptor_pe]
     ; ── CR0 必须重新读，不能沿用上面的 cpuid 结果 ─────────────────────
-    ; CPUID.0B.01 的 EAX = 拓扑移位位数（4C8T：4 核 → 2），若直接
-    ; `mov cr0, eax` 会把 CR0 写成 2：PE(bit0)=0、其余位全清。
-    ; 随后 :134 置 PG 时 PE=0 且 PG=1 → #GP，AP 永远进不了长模式。
-    ; （2026-11-03 LpVice 实机取证：AP 栈实模式异常帧 IP=0x407b 正落在
-    ;   置 PG 的那条 mov cr0 上；TCG 的 -smp 6 = 6 插座 1 核 1 线程，
-    ;   EAX=1 恰好把 PE 又置上，所以这个 bug 一直没在 TCG 暴露。）
+    ; CPUID.0B.01 的 EAX 是 SHIFT_COUNT（把 x2APIC ID 右移到 package 的位数，
+    ; SDM Vol.1 Ch.21 Table 21-31），与 CR0 无任何关系；它的 bit0 恰是 CR0.PE。
+    ; 实测：LpVice i5-1135G7(4C8T)=4（偶）→ PE 被清；
+    ;       PSLaptop Ultra7-155H(22T)=7、QEMU -smp 6=3（奇）→ 侥幸保住 PE。
+    ; 随后 :134 置 PG 时 PE=0 且 PG=1 → #GP(0)，AP 永远进不了长模式。
+    ; （2026-11-03 LpVice 取证：AP 栈实模式异常帧 IP=0x407b 正落在置 PG 的那条
+    ;   mov cr0 上；详见 Docs/Debug/BUG_ap_cr0_cpuid_shift_count.md）
     mov eax, cr0
     or eax, 1                           ; 保住/重置 PE，别让 cpuid 的 EAX 生效
     mov cr0, eax
