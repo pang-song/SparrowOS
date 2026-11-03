@@ -233,6 +233,7 @@ add_executable(init.elf
     src/init/core_hardwares/nvme_io.cpp
     src/init/core_hardwares/nvme_init_env.cpp
     src/init/core_hardwares/nvme_pci_scan.cpp   # ACPI/PCIe 探查（init/panic 共用）
+    src/init/core_hardwares/gpt.cpp              # GPT 只读解析（init/panic 共用）
     src/init/core_hardwares/partition_device.cpp # GPT 分区块设备视图（init/panic 共用）
     src/init/core_hardwares/e1000e_probe.cpp    # e1000e 硬件契约探针（第一跳）
     src/init/core_hardwares/e1000e_init_env.cpp # e1000e init 平台 + PCIe 定位
@@ -258,6 +259,7 @@ add_executable(init.elf
     src/utils/uuid.cpp                      # UUID 文本/二进制（init/panic 共用一份）
     src/utils/crc32.cpp                     # CRC32：RavenFS SB/fr + GPT（init/panic 共用一份）
     src/init/ravenfs/rfs_platform_init.cpp
+    src/init/ravenfs/rfs_volume.cpp            # 裸设备 → 整盘/GPT 分区认卷（init/panic 共用）
     src/init/ravenfs/rfs_io.cpp
     src/init/ravenfs/rfs_mount.cpp
     src/init/ravenfs/rfs_iplane.cpp
@@ -356,6 +358,7 @@ add_executable(panic.elf
     src/panic/panic_dump.cpp                 # 全量内存转储（DRAM → .vmcore）
     src/utils/fullmemdump.cpp                # 转储执行体（与 init.elf 同一份）
     src/panic/rfs_platform_panic.cpp         # RavenFS 平台钩子（panic 世界）
+    src/init/ravenfs/rfs_volume.cpp          # 裸设备 → 整盘/GPT 分区认卷（与 init.elf 同一份）
     src/init/ravenfs/rfs_io.cpp              # FS 核心（与 init.elf 同一份）
     src/init/ravenfs/rfs_mount.cpp
     src/init/ravenfs/rfs_iplane.cpp
@@ -369,6 +372,7 @@ add_executable(panic.elf
     src/init/core_hardwares/nvme_io.cpp          # 分片/边界（同上）
     src/init/core_hardwares/nvme_prp.cpp         # PRP1/PRP2（同上）
     src/init/core_hardwares/nvme_pci_scan.cpp    # ACPI/PCIe 找盘（同上）
+    src/init/core_hardwares/gpt.cpp               # GPT 只读解析（同上）
     src/init/core_hardwares/partition_device.cpp # GPT 分区块设备视图（同上）
     src/utils/cmos_rtc.cpp                   # CMOS 只读（init/panic 共用一份）
     src/utils/uuid.cpp                       # UUID 文本/二进制（init/panic 共用一份）

@@ -142,6 +142,7 @@ clean:
 	rm -f BCB_test.o BCB_foundation_test.o BCB_juvenile_test.o benchmark_triple.o
 	rm -f init_bcb_juvenile_test.o ../init/init_bcb_juvenile.o ../../user_utils/json_configs_prase.o
 	rm -f init_asset_registry_test.o ../init/init_asset_registry.o
+	rm -f gpt_volume_host_test
 	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/mixed_bitmap.o
 	rm -f ../memory/kpoolmemmgr_HCBv3.o ../memory/kpoolmemmgr.o
 	rm -f ../os_error_definitions.o ../utils/lock.o ../utils/bitmap.o
@@ -229,6 +230,21 @@ ss_show: shell_screen_host_test
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 panic_pmem_test: panic_pmem_test.o ../panic/panic_pmem.o
 	$(CXX) -o $@ panic_pmem_test.o ../panic/panic_pmem.o $(LDFLAGS)
+
+# gpt_volume_host_test — 512e/4Kn GPT + partition_device + 整盘→GPT 认卷
+#   被测：core_hardwares/gpt.cpp、core_hardwares/partition_device.cpp、
+#         ravenfs/rfs_volume.cpp（全部是 init.elf / panic.elf 共用源）
+GPT_VOL_SRCS = ../init/core_hardwares/gpt.cpp \
+               ../init/core_hardwares/partition_device.cpp \
+               ../init/ravenfs/rfs_volume.cpp \
+               ../utils/crc32.cpp ../utils/uuid.cpp
+gpt_volume_host_test: gpt_volume_host_test.cpp $(GPT_VOL_SRCS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -o $@ $^ $(LDFLAGS)
+
+run_gpt_volume: gpt_volume_host_test
+	./gpt_volume_host_test
+
+.PHONY: run_gpt_volume
 
 # e1000e_pch_classify_test — I219/PCH 家族判定 + 契约常量（宿主，无内核依赖）
 E1000E_PCH_FLAGS = $(CXXFLAGS) -std=c++23 -Wno-unused-parameter
