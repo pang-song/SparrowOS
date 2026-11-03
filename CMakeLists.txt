@@ -137,19 +137,6 @@ target_compile_definitions(symbols_dumper PRIVATE
     PJ_ROOT_PATH="${CMAKE_SOURCE_DIR}"
 )
 
-# 定义通用源文件
-set(SRC_COMMON
- #USERMODE需要替换成对应的标准库
-    src/utils/util.cpp
-    src/utils/kintrin.cpp
-    src/os_error_definitions.cpp
-    src/utils/bitmap.cpp
-    src/utils/lock.cpp
-    src/arch/x86_64/boot/panic_frame.cpp
-    src/utils/kptrace.cpp
-    src/utils/arch/x86_64/intel_cpuid.cpp
-)
-
 # 内核可执行文件
 add_executable(kernel.elf
     src/arch/x86_64/boot/panic_frame.cpp
@@ -203,7 +190,20 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:firmware_module>
     $<TARGET_OBJECTS:Mem_module>
     $<TARGET_OBJECTS:Scheduler_module>
-    ${SRC_COMMON}
+
+    # kernel 底座（原 SRC_COMMON —— 名字已废：它从来只服务 kernel.elf）
+    #   · src/utils/util.cpp 在 init.elf 的清单里另编一份（两边都要，但 init
+    #     侧不经过这里）；其余 6 个只有 kernel.elf 用；
+    #   · panic.elf 一个都不用；
+    #   · src/arch/x86_64/boot/panic_frame.cpp 归上面的 boot 组，不再重复列。
+    src/utils/util.cpp
+    src/utils/kintrin.cpp
+    src/os_error_definitions.cpp
+    src/utils/bitmap.cpp
+    src/utils/lock.cpp
+    src/utils/kptrace.cpp
+    src/utils/arch/x86_64/intel_cpuid.cpp
+
     src/utils/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
