@@ -13,7 +13,8 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 
-Config parse_config(const std::string& config_path) {
+Config parse_config(const std::string& config_path,
+                    const BuildOverrides& overrides) {
     std::ifstream ifs(config_path);
     if (!ifs.is_open())
         throw std::runtime_error("cannot open config: " + config_path);
@@ -26,8 +27,13 @@ Config parse_config(const std::string& config_path) {
             vars[k] = v.get<std::string>();
     }
 
+    // 命令行覆盖优先于 JSON 里的同名项；--root 是 --var PROJECT_ROOT 的糖，
+    // 两个都给时以 --root 为准（避免"两个开关打架时不吭声"）。
+    for (const auto& [k, v] : overrides.vars) vars[k] = v;
+    if (!overrides.root.empty()) vars["PROJECT_ROOT"] = overrides.root;
+
     // PROJECT_ROOT 缺省 = config 文件所在目录（即源码根）。
-    // 显式声明（variables.PROJECT_ROOT）仍然优先，老配置不受影响。
+    // 显式声明（variables.PROJECT_ROOT / --root / --var）仍然优先。
     // 缺省化动机：worktree 开发。绝对路径写死在入库的 config 里，
     // 每个 worktree 都得本地改（永 dirty），且忘了改就会打包/输出
     // 到别的树的目录（跨树污染 kernel.elf/initramfs.img）。
@@ -61,7 +67,29 @@ Config parse_config(const std::string& config_path) {
         cfg.files.push_back(std::move(fsrc));
     }
 
+    // --- --file DEST=SRC：只替换已有条目 ---
+    // 找不到 dest 就报错：这是"想换 boot.cfg 结果打错了 dest"的唯一可见点。
+    for (const auto& [dest, src] : overrides.files) {
+        bool hit = false;
+        for (auto& f : cfg.files) {
+            if (f.dest_path != dest) continue;
+            f.src_base     = "";   // CLI 给的是路径本身（相对 cwd 或绝对）
+            f.src_relative = resolve_vars(src, vars);
+            hit = true;
+        }
+        if (!hit)
+            throw std::runtime_error("--file: no file entry with dest_path '" +
+                                     dest + "' in config");
+    }
+
     // --- Output path ---
+    if (!overrides.out.empty()) {
+        // CLI 给的就是最终镜像路径，不再经过 out_put_path 的 src_base。
+        cfg.out_base     = "";
+        cfg.out_relative = resolve_vars(overrides.out, vars);
+        return cfg;
+    }
+
     if (!root.contains("out_put_path") || !root["out_put_path"].is_object())
         throw std::runtime_error("config must have an 'out_put_path' object");
 
@@ -83,6 +111,18 @@ std::string resolve_vars(const std::string& s,
             result.replace(pos, pattern.length(), val);
             pos += val.length();
         }
+    }
+
+    // 展开后仍残留 ${...} = 变量名拼错 / 该给的 --var 没给。
+    // 静默留字面量会让它变成路径的一部分（"找不到文件"），当场报错更省事。
+    const size_t open = result.find("${");
+    if (open != std::string::npos) {
+        const size_t close = result.find('}', open + 2);
+        const std::string token = (close == std::string::npos)
+            ? result.substr(open)
+            : result.substr(open, close - open + 1);
+        throw std::runtime_error("unresolved variable " + token +
+                                 " in '" + s + "'");
     }
     return result;
 }
