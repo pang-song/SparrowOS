@@ -22,6 +22,9 @@
  *     map_mmio/unmap_mmio、now_us/delay_us、resource_stats。这是为轮询 TX
  *     准备的地基；本轮**不加** pci_device/locate（见 r8169_platform.h 头注释：
  *     设备定位与 BAR 选择仍留在探针，等真正复用时单独 refactor）。
+ *   第三跳前移（2026-11-04）：驱动面加 `fine_counter()` —— 微观时基（TSC）
+ *     只给**实验**用；驱动的超时判定继续走 now_us()，两条时间语义不混。
+ *     这是 W-T1/W-T4「尺子」实验的底座，不改任何驱动行为。
  *
  * 与 e1000e_init_env 的关系：结构平行（每个子系统自带平台绑定，见
  * nvme_init_env / e1000e_init_env 先例），**不**复用 e1000e::init_platform
@@ -35,6 +38,25 @@
 class mmu_partition;
 
 namespace r8169 {
+
+/**
+ * init.elf 的微观时基：直接把 TSC 接到 `timing::raw_time_counter` 上。
+ *
+ * 为什么不用现成的 `timing::tsc_counter`（它更短，只要一行）：
+ *   `tsc_counter` 在**构造时**把 fs_per_cycle 冻进成员；而 init 的标定
+ *   (`init_tsc_fs_per_tick()` → `probe_tsc_once()`) 是**首次调用才做**的。
+ *   如果 platform 构造得比首次探测早（现在是），用 tsc_counter 就会拿到 0
+ *   并永远返回 0 —— `ns_timer::usable()` 恒 false，现象是"所有实验都 n/a"，
+ *   极难归因。所以这里让 `fs_per_tick()` **每次现问**，标定一到就能用。
+ *
+ * 顺序纪律由 `init_tsc_now()` 保证（lfence + rdtsc + memory clobber）。
+ * 单核 BSP 下 start/halt 必然同核，不涉及跨核 TSC offset。
+ */
+class init_tsc_counter final : public timing::raw_time_counter {
+public:
+    uint64_t get_count() const override;
+    uint64_t fs_per_tick() const override;
+};
 
 /**
  * init.elf 的平台实现：
@@ -58,6 +80,9 @@ public:
 
     uint64_t now_us() override;
     void delay_us(uint64_t us) override;
+
+    /// 微观时基（实验用；驱动超时仍走 now_us）。
+    timing::raw_time_counter* fine_counter() override { return &tsc_; }
 
     /// 时基体检：HPET 起没起来（构造时已经探过）+ TSC 是否标定成功。
     timebase_health timebase() override;
@@ -95,6 +120,7 @@ private:
     mmu_partition& mmio_;
     uint64_t fake_us_ = 0;
     bool hpet_ok_ = false;
+    init_tsc_counter tsc_{};
     resource_stats resources_{};
 };
 

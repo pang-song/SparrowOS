@@ -26,6 +26,8 @@
  */
 #include <stdint.h>
 
+#include "util/ns_timer.h"   /* timing::raw_time_counter（微观时基策略） */
+
 namespace r8169 {
 
 /**
@@ -113,7 +115,26 @@ public:
     /// 忙等至少 us 微秒（不得睡眠）。
     virtual void delay_us(uint64_t us) = 0;
 
-    /// 时基本体检（HPET / 降级 / TSC 标定）。实验输出必须带上，见 W-E1。
+    /**
+     * 微观时基计数器（`timing::ns_timer` 的策略对象）。
+     *
+     * 与 `now_us()` 的分工，别混用：
+     *   · `now_us()` 是**宏观刻度**，只用来判超时（HPET 不可用时是假时钟）；
+     *   · 本接口给的是**微观事件的尺子**，实验按 `ns_timer` 的 start/halt 用。
+     *
+     * 实现约定：
+     *   · 返回的对象必须比 platform 活得久（通常是成员），可以为 nullptr；
+     *   · 标定不可用（`fs_per_tick()==0`）时**照样返回**，由 ns_timer 的
+     *     `usable()` 判废 —— 不要在这里返回 nullptr 来"假装不可用"，
+     *     那会让"时基不通"和"实现漏了"看起来一样；
+     *   · `fs_per_tick()` 允许在每次调用时现取（见 r8169_init_env.h 的
+     *     init_tsc_counter：标定发生在首次探测之后，构造时冻结会永远为 0）。
+     *
+     * 驱动本体（controller/phy）不得为了超时去用这个接口；它只服务实验。
+     */
+    virtual timing::raw_time_counter* fine_counter() = 0;
+
+    /// 时基体检（HPET / 降级 / TSC 标定）。实验输出必须带上，见 W-E1。
     virtual timebase_health timebase() = 0;
 
     // ── 日志 ─────────────────────────────────────────────────

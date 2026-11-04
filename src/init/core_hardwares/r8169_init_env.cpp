@@ -196,6 +196,19 @@ timebase_health init_platform::timebase()
     return h;
 }
 
+// ── 驱动面：微观时基（实验用）────────────────────────────────
+// 见 r8169_init_env.h 的 init_tsc_counter 头注释：fs 每次现问，不能冻结。
+
+uint64_t init_tsc_counter::get_count() const
+{
+    return init_tsc_now();
+}
+
+uint64_t init_tsc_counter::fs_per_tick() const
+{
+    return init_tsc_fs_per_tick();      // 0 = 本环境不可用（ns_timer 判废）
+}
+
 // ── 日志（两个面共用一个出口）────────────────────────────────
 
 void init_platform::log(log_level level, const char* fmt, ...)
