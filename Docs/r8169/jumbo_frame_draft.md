@@ -1,0 +1,100 @@
+# 9K 巨帧收发（W-J1）设计草案
+
+> 最终版 — 2026-11-04
+> 状态：代码落地（`r8169_jumbo.{h,cpp}` + 门禁 `init.leave_with_log.r8169_jumbo`），
+> 等真机跑。机制结论在跑完之后回填 `behavior_blanks_draft.md`。
+
+---
+
+## 1. 为什么要单独一格
+
+第三跳（RX）的环与缓冲从一开始就按 **256 × 16383 B、`RxMaxSize = 16384`**
+备的，理由是"9K 巨帧在这颗芯片上免费"：
+
+- `rtl_jumbo_max()` 对 `VER_46`（8168h）走 `default:` → `JUMBO_9K`
+  （= 9216 − 18 − 4 = **9194** MTU 上限）；
+- `rtl_jumbo_config()` 对 `VER_46` 同样走 `default: break` —— **什么都不配**。
+
+但"免费"只是静态推断，W-R1/W-R2 只跑过 60 / 1514 B。巨帧要真验，而且
+TX 与 RX 是两条独立路径（TX 帧缓冲、TX 描述符长度、`MaxTxPacketSize`；
+RX 缓冲、`RxMaxSize`、描述符 14 位长度字段），必须分开看。
+
+## 2. 上限：9000 不是我们定的，是对端定的
+
+| 端 | 芯片 | 上限来源 | 结论 |
+|---|---|---|---|
+| PSLaptop | I219（e1000e） | `max_hw_frame_size = 9022`（`ich8lan.c` 的 `pch_spt/cnp` 条目）⇒ `max_mtu = 9022 − 18 − 4 = 9000` | **9000** |
+| LpVice | RTL8168H | `JUMBO_9K` = 9194 MTU | 9194 |
+
+两端取小 ⇒ **MTU 9000**，线上 L2 长度 = 9000 + 14 = **9014 B**（不含 FCS，
+FCS 由 MAC 补）。SUT 的 RTL8168 把 FCS 写进缓冲并计入描述符长度 ⇒ 应读
+**9018**。想跑 9194 得换对端网卡，不是这边改代码能解决的。
+
+另外两条 e1000e 的硬前提（Linux 源码，不是经验）：
+
+1. `packet_snd` 以 `dev->mtu + hard_header_len` 为上限 ⇒ 对端 MTU 还是 1500
+   时，9014 B 的 `sendto` 直接 `EMSGSIZE`。所以 `spdb_tx.py` 在发包前检查
+   MTU，并在报错里给出 `ip link set ... mtu 9000`；
+2. I219 的巨帧 workaround（`e1000_lv_jumbo_workaround_ich8lan`）要求
+   **CRC stripping 打开**，`pch_spt` 默认打开；如果对端被关掉过
+   （`FLAG2_CRC_STRIPPING`），MTU 9000 会直接被 `e1000_change_mtu` 拒绝 ——
+   那时现象是"改不动 MTU"，不是"收不到巨帧"。
+
+## 3. 实验形状（一次开机，先收后发）
+
+```
+locate → open_window → bus_master → PHY(固件+自协商) → link
+  → rx.setup + start(base) → tx.setup + tx_start
+  → 等 kPeerForwardSettleMs（1500 ms，W-W3 上界）
+  → RX 窗口 3 s：收对端的 B / L / J 三类
+  → RMON rx 基线对账
+  → TX：1 帧 60 B（对照组）+ 3 帧 9014 B，每帧等 TxOK
+  → RMON tx 基线对账（应 +4，tx_errors +0）
+  → 收尾 / 资源归零检查 / verdict
+```
+
+RX 侧**不新开配置**：`base` 变体本来就该收下 9018 B。收不到说明"巨帧免费"
+这条推断不成立，要回头改的是环/缓冲假设，而不是加一个过滤变体。
+
+TX 侧复用 `send_frame`：帧缓冲已从 2048 抬到 16384（`88b52aa`），常规帧与
+巨帧走同一条发送路径 —— 巨帧没有专用分支，也就没有第二个漂移点。
+
+## 4. 判据
+
+RX：
+
+- `J` 类至少 1 帧，且 `len_min == len_max == 9018`（含 FCS 的硬判据）；
+- `J` 的 `lenbad == 0`、错误位 `0`、窗口内 `gaps == 0`、`dups == 0`；
+- 同时收到 `B`(64) 与 `L`(1518)：证明"只有巨帧进不来"这类结论有对照。
+
+TX：
+
+- 4 帧全部 `TxOK`（1×60 + 3×9014）；
+- RMON `tx_packets` 增量 == 4、`tx_errors` 增量 == 0。
+
+**对端是否真收到**由 `spdb_rx.py` 的日志人肉确认（内核看不见对端），与 W-W3
+同一口径，不进 verdict。TX 的"RMON 记了 4 帧"只证明设备侧发了，不证明对端
+收到了 9014 B —— 这条必须由对端日志闭环。
+
+## 5. 对端准备（人做）
+
+```sh
+# ① 抬 MTU（必须；否则 9014B sendto 直接 EMSGSIZE）
+sudo ip link set enp0s31f6 mtu 9000
+
+# ② 发激励（B/L/J 三类轮流；J 不参与 --matrix，必须显式写）
+sudo python3 tools/spdb_tx.py --iface enp0s31f6 --classes BLJ \
+     --count 0 --interval-ms 200 --dst-mac 30:d0:42:34:de:a5 2>&1 \
+     | tee -a /mnt/huge_data/sparrowOS_logs/LpVice_pkgs/rx_tx_jumbo.log
+
+# ③ 另开一个标签页，确认收到 SUT 发的巨帧（0x88b5，payload "TJ9K?"）
+sudo python3 tools/spdb_rx.py --iface enp0s31f6 2>&1 \
+     | tee -a /mnt/huge_data/sparrowOS_logs/LpVice_pkgs/rx_jumbo_from_sut.log
+```
+
+## 6. 待定
+
+- 9194（芯片上限）没测，受对端网卡限制；
+- 巨帧下的 `TxConfig` / FIFO 门限（台账 Q3 3.2 未移植）是否影响吞吐 —— 本实验
+  只验"能不能过"，不验吞吐；
+- 巨帧 + VLAN / 校验和卸载未测。

@@ -582,6 +582,28 @@
 > 工具契约 → `Docs/r8169/rx_first_hop_draft.md`。
 > 对端激励工具：`real_mechain_test/tools/spdb_tx.py`。
 
+### 2.8b 9K 巨帧（W-J1，2026-11-04 立项）
+
+**空白**：W-R1/W-R2 只跑过 60 / 1514 B。环与缓冲按 "9K 巨帧免费" 备的，
+但那条只是静态推断（`rtl_jumbo_max()` 对 VER_46 返回 JUMBO_9K、
+`rtl_jumbo_config()` 对 VER_46 不配任何寄存器），没有真机读数。
+
+**要证什么**：
+
+1. RX 能在 `base` 配置下收下 **9018 B**（含 4 B FCS）的帧，长度/错误位/序号
+   都对；60 B 与 1518 B 仍照收（对照，证明不是"整体变大"）；
+2. TX 能用同一条 `send_frame` 发出 **9014 B**，TxOK 与 RMON `tx_packets`
+   同时对得上（1×60 + 3×9014，增长 4、`tx_errors` 不增）；
+3. 对端能否收到由 `spdb_rx.py` 日志人肉闭环（内核看不见对端）。
+
+**边界**：MTU 上限 9000 是**对端 I219 定的**（`max_hw_frame_size = 9022`），
+不是 RTL8168H 的 9194。想跑 9194 得换对端网卡。巨帧 + VLAN / csum offload /
+吞吐不在本格。
+
+**判据与准备**见 `Docs/r8169/jumbo_frame_draft.md`。代码：
+`src/init/core_hardwares/r8169_jumbo.cpp`，门禁
+`init.leave_with_log.r8169_jumbo`（默认关）。
+
 ### 2.9 环境与降级
 
 #### W-E1 HPET 不可用时的行为边界

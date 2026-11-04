@@ -29,6 +29,7 @@
 #include "init/core_hardwares/r8169/r8169_fwd_window.h" /* r8169 对端转发窗口（W-W3） */
 #include "init/core_hardwares/r8169/r8169_rx_window.h"   /* r8169 轮询收包闭环（W-R1） */
 #include "init/core_hardwares/r8169/r8169_rx_reset.h"    /* 同轮复位后重收（W-R3） */
+#include "init/core_hardwares/r8169/r8169_jumbo.h"        /* 9K 巨帧收发（W-J1） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -152,6 +153,18 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     } else {
         init_printk("r8169: rx_reset 总闸关闭"
                     "（init.leave_with_log.r8169_rx_reset=0），跳过");
+    }
+
+    /* ── r8169 9K 巨帧收发（W-J1，独立实体机实验）──
+     * RX：收对端的 B/L/J 三类；TX：发 1 帧 60B + 3 帧 9014B。
+     * 前置（人在对端做）：`sudo ip link set <iface> mtu 9000`，然后
+     * `spdb_tx.py --classes BLJ --count 0`；对端还要跑 spdb_rx.py 确认
+     * 收到我们的巨帧（内核侧看不见对端）。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_jumbo) {
+        (void)r8169::jumbo(mmio_partition);
+    } else {
+        init_printk("r8169: jumbo 总闸关闭"
+                    "（init.leave_with_log.r8169_jumbo=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;

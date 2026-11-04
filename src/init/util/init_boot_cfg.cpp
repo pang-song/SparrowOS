@@ -120,6 +120,11 @@ bool apply_entry(const text_cfg_entry* e)
         g_init_boot_cfg.leave_with_log_r8169_rx_reset = b;
         return true;
     }
+    if (text_cfg_key_is(e, "init.leave_with_log.r8169_jumbo")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.leave_with_log_r8169_jumbo = b;
+        return true;
+    }
     if (text_cfg_key_is(e, "init.leave_with_log.r8169_rx_variant")) {
         // 变体名比 UUID 短，同样走有界拷贝；空值 = "base"。
         if (e->val_len > BOOT_CFG_PATH_STR_MAX) return false;
@@ -208,7 +213,7 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
     init_printk("boot.cfg(init): status=%s applied=%u foreign=%u unknown=%u "
                 "invalid=%u line=%u | uart=%u log.gop=%u row_hammer=%u e1000e=%u/%u "
-                "r8169=%u/%u/%u/%u/%u/%u rx=%u/%s rxrst=%u",
+                "r8169=%u/%u/%u/%u/%u/%u rx=%u/%s rxrst=%u jumbo=%u",
                 text_cfg_status_name((text_cfg_status)g_cfg_stat.status),
                 (unsigned)g_cfg_stat.applied,
                 (unsigned)g_cfg_stat.foreign,
@@ -243,6 +248,9 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                     ? g_init_boot_cfg.leave_with_log_r8169_rx_variant
                     : "base",
                 (unsigned)(g_init_boot_cfg.leave_with_log_r8169_rx_reset
+                               ? 1u
+                               : 0u),
+                (unsigned)(g_init_boot_cfg.leave_with_log_r8169_jumbo
                                ? 1u
                                : 0u));
 
