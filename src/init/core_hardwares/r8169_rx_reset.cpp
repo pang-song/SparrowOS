@@ -132,7 +132,7 @@ public:
         if (len < s.len_min) s.len_min = len;
         if (len > s.len_max) s.len_max = len;
         if (len == want_len(pr->cls)) ++len_ok_;
-        else { ++s.len_bad; ++len_bad_; }
+        else { ++s.len_bad; }
         s.err_mask |= err;
     }
 
@@ -140,7 +140,16 @@ public:
     uint32_t own() const { return own_; }
     uint32_t foreign() const { return foreign_; }
     const cls_stat& cls(uint32_t i) const { return cls_[i]; }
-    uint32_t len_bad() const { return len_bad_; }
+    /// 只看"长度有硬判据"的类别：R（runt）被对端网卡补 pad 后长度本就对不上。
+    uint32_t len_bad() const
+    {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < kMatrixClassCount; ++i) {
+            if (i == 5u) continue;             // R
+            n += cls_[i].len_bad;
+        }
+        return n;
+    }
     uint32_t gaps() const
     {
         uint32_t g = 0;
@@ -173,7 +182,15 @@ private:
     uint32_t own_ = 0;
     uint32_t foreign_ = 0;
     uint32_t len_ok_ = 0;
-    uint32_t len_bad_ = 0;
+};
+
+/// 窗口开始前用来排空 settle 期间攒下的帧：不统计，直接还给 MAC。
+class discard_sink : public r8169::rx_consumer {
+public:
+    void on_frame(const r8169::rx_frame_info&) override { ++n_; }
+    uint32_t n() const { return n_; }
+private:
+    uint32_t n_ = 0;
 };
 
 // ── 寄存器快照：回答"复位到底把哪些位还原了" ────────────────────
@@ -437,6 +454,24 @@ bool rx_reset(mmu_partition& mmio_partition)
             host.delay_us(static_cast<uint64_t>(kCycleSettleMs) * 1000ull);
         }
 
+        // ── 先排空 settle 期间攒下的帧，再取基线 ──
+        // 不排空会算错账：那些帧的 RMON 已经计过数、但不在"基线之后"的
+        // 增量里，却会被本窗口的描述符计数收进来 ⇒ delta < desc，看起来像
+        // "设备漏记"（2026-11-04 真机首轮就是这么误判的）。
+        discard_sink discard;
+        if (ok) {
+            for (;;) {
+                const uint32_t n = rx.poll(kPollBudget, discard);
+                if (n == 0) break;
+            }
+            if (discard.n() != 0) {
+                init_printk("r8169: rx_reset: cycle %u: drained %u frame(s) "
+                            "settled before baseline (not counted)",
+                            static_cast<unsigned>(cycle),
+                            static_cast<unsigned>(discard.n()));
+            }
+        }
+
         // ── RMON 基线（start 之后取：RxEnb=0 时部分芯片不肯 dump）──
         rmon_snapshot before{};
         bool rmon_ok1 = false;
@@ -515,6 +550,7 @@ bool rx_reset(mmu_partition& mmio_partition)
         rx.release();
         ctl.tx_release();
     }
+    if (rmon.valid()) host.dma_free(rmon);   // 忘释放的指纹：leaked resources
     release_ecam(host, &d);
 
     const uint32_t live_dma = host.live_dma_allocations();
