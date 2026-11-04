@@ -53,13 +53,14 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "pt.ring_shift",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
 
-    // ── init 世界：日志落盘 / 行锤总闸 / e1000e 探针 / panic 交接 ──
+    // ── init 世界：日志落盘 / 行锤总闸 / e1000e+r8169 探针 / panic 交接 ──
     { "init.leave_with_log", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.target_partition_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.dump_full_ram",        BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.row_hammer_attackt_reasearch", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.e1000e_probe",    BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.e1000e_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
+    { "init.leave_with_log.r8169_probe",     BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
 };
@@ -110,6 +111,7 @@ struct boot_cfg_t {
     bool        leave_with_log_row_hammer;    // init.leave_with_log.row_hammer_attackt_reasearch：0/1
     bool        leave_with_log_e1000e_probe;  // init.leave_with_log.e1000e_probe：0/1
     bool        leave_with_log_e1000e_tx_hello; // init.leave_with_log.e1000e_tx_hello：0/1
+    bool        leave_with_log_r8169_probe;   // init.leave_with_log.r8169_probe：0/1
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
@@ -134,6 +136,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_row_hammer = false,
     .leave_with_log_e1000e_probe = false,
     .leave_with_log_e1000e_tx_hello = false,
+    .leave_with_log_r8169_probe = false,
     .init_log_gop = false,
     .panic_mvp = 0,
     .panic_dump_target_uuid = { 0 },

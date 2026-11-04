@@ -21,6 +21,7 @@
 #include "init/rowhammer/rowhammer_attack.h"  /* 行锤攻击业务入口（sink 之前） */
 #include "init/core_hardwares/e1000e/e1000e_probe.h"  /* e1000e 契约探针（sink 之前） */
 #include "init/core_hardwares/e1000e/e1000e_tx_hello.h" /* e1000e 第一帧 TX 冒烟 */
+#include "init/core_hardwares/r8169/r8169_probe.h"    /* r8169 契约探针（sink 之前） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -50,6 +51,19 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     } else {
         init_printk("e1000e: tx_hello 总闸关闭"
                     "（init.leave_with_log.e1000e_tx_hello=0），跳过");
+    }
+
+    /* ── r8169 硬件契约探针（第一跳，LpVice RTL8168H）──
+     * 与 e1000e 探针同一位置纪律：sink 之前、target uuid 检查之前——
+     * 不需要 NVMe/落盘，只要 init 的 P1 还活着，日志就留在 ring/UART 里。
+     * 只读寄存器版面（含为读 BAR 临时开 Memory Space），不启动 RX/TX、
+     * 不碰中断/DMA、不发起 ERI/CSI/OCP/PHY 间接访问。
+     * 总闸：init.leave_with_log.r8169_probe（无 Realtek 网卡的机器
+     * 扫空打一行即退，无副作用）。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_probe) {
+        (void)r8169_probe(mmio_partition);
+    } else {
+        init_printk("r8169: 总闸关闭（init.leave_with_log.r8169_probe=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;

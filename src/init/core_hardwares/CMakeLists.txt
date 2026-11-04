@@ -66,6 +66,22 @@ target_include_directories(e1000e_module PRIVATE
 
 target_link_libraries(e1000e_module PRIVATE freestanding_module_flags)
 
+# ── r8169（仅 init.elf）───────────────────────────────
+# 第一跳：只读寄存器版面探针 + scan 面平台适配器。同样依赖 UEFI 世界的
+# PCIe 定位，panic 侧不上网；第二跳的纯轮询驱动落地时在此扩源。
+set(r8169_SOURCE
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_probe.cpp     # 硬件契约探针
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面）
+)
+
+add_library(r8169_module OBJECT ${r8169_SOURCE})
+
+target_include_directories(r8169_module PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/include
+)
+
+target_link_libraries(r8169_module PRIVATE freestanding_module_flags)
+
 # ── UEFI GOP 帧缓冲（仅 init.elf）──────────────────────
 # 唯一一个直接 include <efi.h> 的 init 模块（只为 PixelBlueGreenRed... 枚举），
 # 走 gnu_efi_headers 的纯头文件接口，不链 libefi。
