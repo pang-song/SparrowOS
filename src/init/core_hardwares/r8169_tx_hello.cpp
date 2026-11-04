@@ -58,11 +58,18 @@ constexpr uint32_t kTxTimeoutUs = 300000;
 // PHY 等链路预算：千兆自协商典型 2~3 s，真机实测最长 4.9 s，给 8 s。
 constexpr uint32_t kPhyLinkTimeoutMs = 8000;
 
-// 链路起来后**必须先等对端端口稳定**再发帧（2026-11-04 真机教训）：
-//   本机 PHY 报 AN 完成（~4.9 s）时，交换机侧 dmesg 显示端口要到 ~11 s 才
-//   Up 并开始转发；我们原来在 AN 完成瞬间就发，帧全被交换机丢掉 ——
-//   现象就是"MAC 报 TxOK、线上 0 帧"。
-constexpr uint32_t kLinkSettleMs = 5000;
+// 链路起来后**必须先等对端端口稳定**再发帧：本机 PHY 报 AN 完成时，对端
+// 还没开始转发，早发的帧会被直接丢掉（"MAC 报 TxOK、线上 0 帧"）。
+//
+// 这个值原来拍的是 5000 ms，来路是"对端要 ~11 s 才 Up"的旧观察。2026-11-04
+// W-W3（`r8169_fwd_window`）实测把它推翻了：链路 up 起每 100 ms 发一档撞门，
+// 7 个链路周期里对端开始转发的最晚落点是**本机 link up 之后 0.7 s**
+// （机器读数见 real_mechain_test 的 W-W3 报告；分布 0～0.7 s，不是定值）。
+// 取约 2× 上界 ⇒ 1500 ms。设计方 2026-11-04 拍板"选 A，激进点 1.5 s"。
+//
+// ⚠️ 不能缩到 0：落点本身在抖（有 0 ms 也有 0.7 s）。将来 kshell 的常驻
+//    hello 帧如果要把这段初始化延迟算进启动预算，就按这个常量算，别各自拍。
+constexpr uint32_t kLinkSettleMs = 1500;
 
 // 每轮连发多帧、覆盖对端转发窗口（单帧踩空就整轮白跑）。
 constexpr uint32_t kFramesPerCycle = 10;
@@ -178,6 +185,8 @@ bool tx_hello(mmu_partition& mmio_partition)
             break;
         }
 
+        uint64_t link_up_us = 0;   // W-W3：link up → 首帧的实测延迟（诊断用）
+
         // ── 3. PHY 正规 bring-up（固件 → 复位 → 通告 → 自协商 → 等链路）──
         //       **必须在 tx_start 之前**：顺序照 Linux（rtl8169_up:5029 →
         //       rtl8169_init_phy:5037 → rtl_reset_work → rtl_hw_start:4104）。
@@ -225,6 +234,7 @@ bool tx_hello(mmu_partition& mmio_partition)
                 ok = false;
                 break;
             }
+            link_up_us = host.now_us();
             const uint8_t mac_phys = ctl.r8(R::PHYstatus);
             init_printk("r8169: tx_hello: cycle %u: PHY link=%u after %u ms "
                         "(MAC PHYstatus=0x%02x link=%u speed=%s full=%u)",
@@ -273,12 +283,26 @@ bool tx_hello(mmu_partition& mmio_partition)
         }
 
         // ── 6. 等对端端口稳定，再连发多帧 ──
+        //   settle 的余量按 kLinkSettleMs；这里把"链路 up → 第一帧"的实测值
+        //   打出来，将来若真机上又出现"首帧丢失"，一眼能对上是 settle 不够
+        //   还是别的原因（对端转发窗口的边界见台账 Q6 / W-W3）。
         if (link) {
             init_printk("r8169: tx_hello: cycle %u: settling %u ms before TX "
-                        "(peer port needs time to start forwarding)",
+                        "(peer port needs time to start forwarding; "
+                        "W-W3 实测上界 0.7 s, 见台账 Q6)",
                         static_cast<unsigned>(cycle),
                         static_cast<unsigned>(kLinkSettleMs));
             host.delay_us(static_cast<uint64_t>(kLinkSettleMs) * 1000ull);
+        }
+
+        if (link && link_up_us != 0) {
+            // 这一行是"启动延迟预算"的原始读数：第三跳/kshell 要把初始化
+            // 时间算进去时，直接用这里的数字，别重新拍。
+            init_printk("r8169: tx_hello: cycle %u: first frame at %u ms "
+                        "after link up (settle %u ms of it)",
+                        static_cast<unsigned>(cycle),
+                        static_cast<unsigned>((host.now_us() - link_up_us) / 1000ull),
+                        static_cast<unsigned>(kLinkSettleMs));
         }
 
         uint8_t mac[6];
