@@ -63,6 +63,7 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.r8169_probe",     BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_reset_experiment", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
+    { "init.leave_with_log.r8169_clock_ruler", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
@@ -121,6 +122,8 @@ struct boot_cfg_t {
     bool        leave_with_log_r8169_reset_experiment;
     // 首帧 TX 冒烟（3 轮幂等；会分配 DMA 并真发包，默认关）
     bool        leave_with_log_r8169_tx_hello;
+    // 时基尺子实验（W-T1 delay 偏差 + W-T4 轮询一圈代价，同轮开机默认关）
+    bool        leave_with_log_r8169_clock_ruler;
     // PHY 厂商固件在 initramfs 内的路径（空串 = 不播放）。
     // 解压后的裸 .fw 由构建期打进 initramfs（976 B 量级，不压缩）。
     char        leave_with_log_r8169_phy_fw[BOOT_CFG_PATH_STR_MAX + 1];
@@ -151,6 +154,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_r8169_probe = false,
     .leave_with_log_r8169_reset_experiment = false,
     .leave_with_log_r8169_tx_hello = false,
+    .leave_with_log_r8169_clock_ruler = false,
     .leave_with_log_r8169_phy_fw = { 0 },
     .init_log_gop = false,
     .panic_mvp = 0,

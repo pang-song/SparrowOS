@@ -22,6 +22,7 @@
 #include "init/core_hardwares/e1000e/e1000e_probe.h"  /* e1000e 契约探针（sink 之前） */
 #include "init/core_hardwares/e1000e/e1000e_tx_hello.h" /* e1000e 第一帧 TX 冒烟 */
 #include "init/core_hardwares/r8169/r8169_probe.h"    /* r8169 契约探针（sink 之前） */
+#include "init/core_hardwares/r8169/r8169_clock_ruler.h" /* r8169 时基尺子实验（W-T1/T4） */
 #include "init/core_hardwares/r8169/r8169_reset_experiment.h" /* r8169 复位判据实体机实验 */
 #include "init/core_hardwares/r8169/r8169_tx_hello.h" /* r8169 首帧 TX 冒烟 */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
@@ -66,6 +67,17 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
         (void)r8169_probe(mmio_partition);
     } else {
         init_printk("r8169: 总闸关闭（init.leave_with_log.r8169_probe=0），跳过");
+    }
+
+    /* ── r8169 时基尺子（W-T1 + W-T4，独立实体机实验）──
+     * 排在探针之后、复位实验之前：此刻设备还保持固件留下的状态，
+     * W-T4 的"一圈多少 ns"不会踩在上一个实验的残值上。
+     * 它只量平台/CPU + 只读 IntrStatus，不置 TxEnb、不发包、不改 PHY。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_clock_ruler) {
+        (void)r8169::clock_ruler(mmio_partition);
+    } else {
+        init_printk("r8169: clock_ruler 总闸关闭"
+                    "（init.leave_with_log.r8169_clock_ruler=0），跳过");
     }
 
     /* ── r8169 复位判据（独立实体机实验，第二跳 2b）──
