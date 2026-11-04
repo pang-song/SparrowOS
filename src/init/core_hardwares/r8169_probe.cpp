@@ -14,10 +14,9 @@
  *
  *   ⚠️ **寄存器窗口 ≠ BAR0**（2026-11-04 实机教训）：RTL8168H 的
  *   BAR0 是 256B **I/O 窗口**（`lo=0x00003001`），寄存器在第一个**内存
- *   BAR**（本机是 BAR2，4 KiB）。Linux 同样取
- *   `ffs(pci_select_bars(IORESOURCE_MEM)) - 1`（r8169_main.c:5647）。
- *   所以本文件自己枚举 BAR0..BAR5（`enumerate_bars`），选第一个内存 BAR
- *   作为窗口；扫描器只负责把设备交出来（filter.keep_on_bar0_fail）。
+ *   BAR**（本机是 BAR2，4 KiB）。选窗语义与 BAR 枚举已抽到
+ *   `r8169_locate.cpp`（第二跳的复位实验/TX 共用同一份，不再各抄一遍），
+ *   本文件只负责「打印版面 + 对账契约」。
  *
  * 为什么现在不写驱动
  * ------------------
@@ -27,27 +26,25 @@
  *
  * 安全边界（第一跳 = 只读）
  * ------------------------
- *   · 配置空间只做 BAR 尺寸探测（本文件 `enumerate_bars`：临时禁 MEM/IO/BM →
+ *   · 配置空间只做 BAR 尺寸探测（`r8169::locate`：临时禁 MEM/IO/BM →
  *     每个 BAR 写全 1 读 mask → 写回原值 → 恢复 Command）；
  *   · 寄存器窗口只读。IntrStatus 是 W1C（写 1 清零），读不清，无副作用；
  *   · EPHYAR/CSIAR/EFUSEAR/OCPAR/PHYAR/ERIAR 只回读窗口地址寄存器本身，
  *     **不写 FLAG、不发起任何间接访问**（第一跳的硬规矩）；
  *   · 读完立即 unmap 窗口与 ECAM，P1 台账不残留；
  *   · 唯一的写：为读窗口临时打开 PCI Command.Memory Space（need_mse 时），
- *     返回前恢复原值。
+ *     返回前恢复原值（`r8169::open_window` / `close_window`）。
  *
  * 平台边界
  * --------
  *   本文件只绑 init 世界（r8169::init_platform = scan 面 + init_printk）。
- *   第二跳引入轮询驱动核心时，再按需扩 DMA/时间面（见 r8169_init_env.h）。
  */
 #include "init/core_hardwares/r8169/r8169_probe.h"
 
 #include "init/core_hardwares/r8169/r8169_regs.h"
 #include "init/core_hardwares/r8169/r8169_defs.h"
-
-#include "init/core_hardwares/nvme/nvme_pci_scan.h"    /* ACPI MCFG → ECAM 扫描 */
 #include "init/core_hardwares/r8169/r8169_init_env.h"  /* 共用 init 平台适配器 */
+#include "init/core_hardwares/r8169/r8169_locate.h"    /* 定位 + BAR 版面 + 开窗 */
 #include "init/init_xsdt.h"                           /* g_init_xsdt_pbase */
 #include "init/kernel_mmu.h"                          /* mmu_partition */
 #include "init/util/printk.h"
@@ -58,169 +55,7 @@ namespace D = r8169::defs;
 namespace {
 
 // ════════════════════════════════════════════════════════════════
-// ECAM 配置空间读取（BAR0 已由 scan_pcie_class 探好，这里只读 identity/Command）
-// ════════════════════════════════════════════════════════════════
-inline uint8_t cfg_read8(volatile uint8_t* cfg, uint32_t off)
-{
-    return *reinterpret_cast<volatile uint8_t*>(cfg + off);
-}
-
-inline uint16_t cfg_read16(volatile uint8_t* cfg, uint32_t off)
-{
-    return *reinterpret_cast<volatile uint16_t*>(cfg + off);
-}
-
-inline uint32_t cfg_read32(volatile uint8_t* cfg, uint32_t off)
-{
-    return *reinterpret_cast<volatile uint32_t*>(cfg + off);
-}
-
-// 16 位 RMW：有些 ECAM 实现只保证 32 位访问，不直接写 16 位。
-void cfg_write16(volatile uint8_t* cfg, uint32_t off, uint16_t value)
-{
-    const uint32_t aligned = off & ~3u;
-    const uint32_t shift   = (off & 2u) * 8u;
-    uint32_t v = cfg_read32(cfg, aligned);
-    v = (v & ~(0xFFFFu << shift)) | (static_cast<uint32_t>(value) << shift);
-    *reinterpret_cast<volatile uint32_t*>(cfg + aligned) = v;
-}
-
-inline void cfg_write32(volatile uint8_t* cfg, uint32_t off, uint32_t value)
-{
-    *reinterpret_cast<volatile uint32_t*>(cfg + off) = value;
-}
-
-// ════════════════════════════════════════════════════════════════
-// BAR 枚举（本文件本地实现，2026-11-04 设计方定）
-//
-// 为什么不复用 nvme::probe_bar0：它只看 BAR0，而 RTL8168H 的 BAR0 是
-// 256B **I/O 窗口**，寄存器窗口在第一个**内存 BAR**（真机实测是 BAR2，
-// 4 KiB）。Linux 的选法就是 `ffs(pci_select_bars(IORESOURCE_MEM)) - 1`
-// （r8169_main.c:5647「use first MMIO region」）。扫描器保持只探 BAR0 的
-// 旧口径，BAR 的选择/尺寸探测由本文件自己负责（设计方 2026-11-04 裁定）。
-//
-// 手法与 probe_bar0 一致（破坏性但可恢复）：
-//   临时关 Command 的 IO/MEM/BM → 每个 BAR 写全 1 读 mask → 写回原值 →
-//   最后恢复 Command。整个枚举期间设备窗口不对外解码，避免干扰。
-// ════════════════════════════════════════════════════════════════
-struct bar_desc {
-    uint8_t  index;        // BAR 序号 0..5
-    bool     upper_half;   // 64 位 BAR 的高 32 位槽（与 index-1 同属一个 BAR）
-    bool     is_io;        // I/O 空间 BAR（bit0 = 1）
-    bool     is_64;        // 64 位内存 BAR（bits[2:1] = 10b）
-    bool     assigned;     // 基址非 0（固件给过地址）
-    uint64_t pa;           // 基址（已按类型对齐）
-    uint64_t bytes;        // 实测尺寸；0 = mask 非法/未探到
-    uint32_t raw_lo;
-    uint32_t raw_hi;
-    uint32_t raw_mask_lo;  // 尺寸探测时全 1 写回读到的可写位（诊断用）
-    uint32_t raw_mask_hi;
-};
-
-// 返回内存 BAR（不含高 32 位槽）的个数；first_mem = 第一个「已分配且尺寸
-// 探到」的内存 BAR 下标，-1 = 没有可用内存窗口。
-uint32_t enumerate_bars(volatile uint8_t* cfg, bar_desc out[6], int* first_mem)
-{
-    const uint16_t cmd_saved = cfg_read16(cfg, 0x04);
-    cfg_write16(cfg, 0x04, static_cast<uint16_t>(cmd_saved & ~0x7u));
-
-    uint32_t n_mem = 0;
-    *first_mem = -1;
-
-    for (uint32_t i = 0; i < 6; ++i) {
-        bar_desc& b = out[i];
-        b.index      = static_cast<uint8_t>(i);
-        b.upper_half = false;
-        b.is_io      = false;
-        b.is_64      = false;
-        b.assigned   = false;
-        b.pa         = 0;
-        b.bytes      = 0;
-        b.raw_hi     = 0;
-        b.raw_mask_lo = 0;
-        b.raw_mask_hi = 0;
-
-        const uint32_t off  = 0x10u + i * 4u;
-        b.raw_lo = cfg_read32(cfg, off);
-        b.is_io  = (b.raw_lo & 0x1u) != 0;
-
-        if (b.is_io) {
-            // I/O BAR：低 2 位是类型位，mask 里不参与尺寸编码。
-            b.pa = b.raw_lo & ~0x3u;
-            cfg_write32(cfg, off, 0xFFFFFFFFu);
-            const uint32_t mask = cfg_read32(cfg, off) & ~0x3u;
-            cfg_write32(cfg, off, b.raw_lo);
-            const uint32_t size = (~mask + 1u) & 0xFFFFu;   // I/O 空间 16 位
-            b.bytes    = size;
-            b.assigned = (b.pa != 0);
-            continue;
-        }
-
-        b.is_64 = ((b.raw_lo >> 1) & 0x3u) == 0x2u;
-        const bool has_hi = b.is_64 && (i < 5u);
-        if (has_hi) b.raw_hi = cfg_read32(cfg, off + 4u);
-        b.pa = static_cast<uint64_t>(b.raw_lo & ~0xFu) |
-               (has_hi ? (static_cast<uint64_t>(b.raw_hi) << 32) : 0ull);
-
-        cfg_write32(cfg, off, 0xFFFFFFFFu);
-        if (has_hi) cfg_write32(cfg, off + 4u, 0xFFFFFFFFu);
-        const uint32_t mask_lo = cfg_read32(cfg, off) & ~0xFu;
-        const uint32_t mask_hi = has_hi ? cfg_read32(cfg, off + 4u) : 0u;
-        cfg_write32(cfg, off, b.raw_lo);
-        if (has_hi) cfg_write32(cfg, off + 4u, b.raw_hi);
-
-        // 尺寸在**正确宽度**里算：32 位 BAR 的高 32 位视作全 1（未实现），
-        // 若按 64 位取 ~mask 会把高半区算进来，得到一个天文数字
-        // （QEMU rtl8139 mask=0xffffff00 → 误判 0xFFFFFFFF00000100）。
-        uint64_t size = 0;
-        if (has_hi) {
-            const uint64_t mask = static_cast<uint64_t>(mask_lo) |
-                                  (static_cast<uint64_t>(mask_hi) << 32);
-            size = (~mask) + 1ull;
-        } else if (mask_lo != 0xFFFFFFFFu) {
-            size = static_cast<uint64_t>(~mask_lo) + 1ull;
-        }
-        // 合法尺寸 = 2 的幂；0 / 非 2 的幂 / 超过 16 MiB 一律当“没探到”，
-        // 绝不用一个猜出来的长度去 map（会越界摸到隔壁设备）。
-        b.bytes    = (size != 0 && (size & (size - 1ull)) == 0 &&
-                      size <= (1ull << 24)) ? size : 0;
-        if (b.bytes == 0) {
-            // 留着 mask 原值：QEMU 的某些设备对全 1 写不回报可写位
-            // （rl8139 实测 mask=0），真机上也可能遇到，日志要给证据。
-            b.raw_mask_lo = mask_lo;
-            b.raw_mask_hi = mask_hi;
-        }
-        b.assigned = (b.pa != 0);
-        ++n_mem;
-
-        if (*first_mem < 0 && b.assigned && b.bytes != 0) {
-            *first_mem = static_cast<int>(i);
-        }
-
-        if (has_hi) {
-            // 高 32 位槽不是独立 BAR：占位只为日志/后续遍历不串位。
-            bar_desc& hi = out[i + 1];
-            hi.index      = static_cast<uint8_t>(i + 1);
-            hi.upper_half = true;
-            hi.is_io      = false;
-            hi.is_64      = false;
-            hi.assigned   = false;
-            hi.pa         = 0;
-            hi.bytes      = 0;
-            hi.raw_lo     = b.raw_hi;
-            hi.raw_hi     = 0;
-            hi.raw_mask_lo = 0;
-            hi.raw_mask_hi = 0;
-            ++i;
-        }
-    }
-
-    cfg_write16(cfg, 0x04, cmd_saved);
-    return n_mem;
-}
-
-// ════════════════════════════════════════════════════════════════
-// BAR0 读（8/16/32 按寄存器自然宽度；PCIe memory BAR 全宽度合法）
+// 窗口读（8/16/32 按寄存器自然宽度；PCIe memory BAR 全宽度合法）
 // ════════════════════════════════════════════════════════════════
 inline uint8_t rd8(volatile uint8_t* bar, uint32_t off)
 {
@@ -281,48 +116,32 @@ bool r8169_probe(mmu_partition& mmio)
                 "chip table entries=%u)",
                 static_cast<unsigned>(D::CHIP_INFOS_COUNT));
 
-    // ── 1. 走 ACPI MCFG → ECAM 找 Realtek Ethernet ──
+    // ── 1. 走 ACPI MCFG → ECAM 找 Realtek Ethernet，并枚举 BAR ──
     r8169::init_platform host(mmio);
-    nvme::scan_result scan{};
-    const nvme::pci_scan_filter filter = {
-        0x02,        // base class: Network controller
-        0x00,        // sub class: Ethernet
-        0x10ec,      // vendor: Realtek（第一台机器只要 Realtek 的 02/00）
-        0x10000,     // BAR0 探测失败兜底：仅当 BAR0 是内存 BAR 时才有意义
-        "PCIe",      // 日志 tag（适配器再加 r8169: 前缀）
-        // BAR0 探测失败也把设备交出来：RTL8168H 的 BAR0 是 256B I/O 窗口
-        // （2026-11-04 实机实测：BAR0 报 I/O 类型位），寄存器窗口在第一个
-        // 内存 BAR。扫描器不替我们选 BAR，这里自己枚举。
-        true,        // keep_on_bar0_fail
-    };
-
-    if (!nvme::scan_pcie_class(host, g_init_xsdt_pbase, filter, &scan)) {
+    r8169::device d{};
+    if (!r8169::locate(host, g_init_xsdt_pbase, &d)) {
         init_printk("r8169: probe: no Realtek Ethernet (class 02/00) on PCIe/ECAM");
-        nvme::release_ecam(host, &scan);
         return false;
     }
 
-    nvme::pci_device_info& dev = scan.devices[0];
-    volatile uint8_t* cfg = dev.config;
-
-    const uint16_t vendor   = cfg_read16(cfg, 0x00);
-    const uint16_t device   = cfg_read16(cfg, 0x02);
-    const uint16_t cmd      = cfg_read16(cfg, 0x04);
-    const uint16_t status   = cfg_read16(cfg, 0x06);
-    const uint8_t  revision = cfg_read8(cfg, 0x08);
-    const uint32_t class_rev = cfg_read32(cfg, 0x08);
-    const uint16_t subsys_v = cfg_read16(cfg, 0x2C);
-    const uint16_t subsys_d = cfg_read16(cfg, 0x2E);
+    volatile uint8_t* cfg = d.config;
+    const uint16_t vendor   = d.vendor;
+    const uint16_t device   = d.device_id;
+    const uint16_t cmd      = d.cmd;
+    const uint16_t status   = d.status;
+    const uint8_t  revision = d.revision;
+    const uint16_t subsys_v = d.subsys_vendor;
+    const uint16_t subsys_d = d.subsys_device;
 
     init_printk("r8169: pci %02x:%02x.%u id=%04x:%04x rev=%02x class=%02x%02x "
                 "cmd=0x%04x status=0x%04x subsys=%04x:%04x",
-                static_cast<unsigned>(dev.location.bus),
-                static_cast<unsigned>(dev.location.device),
-                static_cast<unsigned>(dev.location.function),
+                static_cast<unsigned>(d.bus),
+                static_cast<unsigned>(d.dev),
+                static_cast<unsigned>(d.fn),
                 static_cast<unsigned>(vendor), static_cast<unsigned>(device),
                 static_cast<unsigned>(revision),
-                static_cast<unsigned>((class_rev >> 24) & 0xFFu),
-                static_cast<unsigned>((class_rev >> 16) & 0xFFu),
+                static_cast<unsigned>(d.class_base),
+                static_cast<unsigned>(d.class_sub),
                 static_cast<unsigned>(cmd), static_cast<unsigned>(status),
                 static_cast<unsigned>(subsys_v), static_cast<unsigned>(subsys_d));
 
@@ -341,19 +160,14 @@ bool r8169_probe(mmu_partition& mmio)
                     static_cast<unsigned>(device));
     }
 
-    // ── 2. BAR 整表枚举 + 选寄存器窗口（2026-11-04 真机教训）──
-    //      第一轮只认 BAR0 → 在实机上被 I/O BAR 挡下，
-    //      扫空。真机版面：BAR0=I/O 256B、BAR2=MEM 4KiB（寄存器窗口）、
-    //      BAR4=MEM 16KiB。这里按 Linux 语义取**第一个内存 BAR**：
-    //        region = ffs(pci_select_bars(pdev, IORESOURCE_MEM)) - 1
-    bar_desc bars[6];
-    int first_mem = -1;
-    const uint32_t n_mem_bars = enumerate_bars(cfg, bars, &first_mem);
-
+    // ── 2. BAR 版面（由 r8169::locate 枚举；这里只打印）──
+    //      第一轮只认 BAR0 → 在实机上被 I/O BAR 挡下，扫空。
+    //      真机版面：BAR0=I/O 256B、BAR2=MEM 4KiB（寄存器窗口）、BAR4=MEM 16KiB。
+    //      选法照抄 Linux：`ffs(pci_select_bars(MEM)) - 1`。
     init_printk("r8169: BAR table (%u memory BAR(s), %u word(s) read):",
-                static_cast<unsigned>(n_mem_bars), 6u);
+                static_cast<unsigned>(d.mem_bars), 6u);
     for (uint32_t i = 0; i < 6; ++i) {
-        const bar_desc& b = bars[i];
+        const r8169::bar_desc& b = d.bars[i];
         if (b.upper_half) {
             init_printk("r8169:   BAR%u  <upper 32 bits of BAR%u>      = 0x%08x",
                         static_cast<unsigned>(i),
@@ -376,42 +190,34 @@ bool r8169_probe(mmu_partition& mmio)
                         static_cast<unsigned>(i), kind,
                         static_cast<unsigned long>(b.pa),
                         static_cast<unsigned long>(b.bytes),
-                        (static_cast<int>(i) == first_mem) ? "   <-- register window" : "");
+                        (static_cast<int>(i) == d.window_bar) ? "   <-- register window" : "");
         }
     }
 
-    if (first_mem < 0) {
+    if (!d.has_window()) {
         init_printk("r8169: probe: no usable memory BAR (no MMIO register "
                     "window) — this board is I/O-mapped only; nothing to dump");
-        nvme::release_ecam(host, &scan);
+        r8169::release_ecam(host, &d);
         init_printk("r8169: probe: verdict FAIL (0 pass / 1 fail / 0 skip)");
         return false;
     }
 
-    const bar_desc& win      = bars[static_cast<uint32_t>(first_mem)];
-    const uint64_t   win_pa  = win.pa;
-    const uint64_t   win_bytes = win.bytes;
+    const int      first_mem = d.window_bar;
+    const uint64_t win_pa    = d.window_pa;
+    const uint64_t win_bytes = d.window_bytes;
     init_printk("r8169: register window = BAR%d pa=0x%lx bytes=0x%lx "
                 "(Linux: first memory BAR; BAR0 may be the legacy I/O window)",
                 first_mem, static_cast<unsigned long>(win_pa),
                 static_cast<unsigned long>(win_bytes));
 
-    // ── 2.1 映射窗口（UC）──
-    const bool need_mse = (cmd & 0x0002u) == 0;
-    if (need_mse) {
-        cfg_write16(cfg, 0x04, static_cast<uint16_t>(cmd | 0x0002u));
-    }
-
-    uint64_t bar_map_base = 0;
-    auto* bar_va = reinterpret_cast<volatile uint8_t*>(
-        uintptr_t(host.map_region(win_pa, win_bytes, &bar_map_base)));
-    if (bar_va == nullptr) {
-        if (need_mse) cfg_write16(cfg, 0x04, cmd);
-        nvme::release_ecam(host, &scan);
-        init_printk("r8169: probe: map BAR%d 0x%lx failed", first_mem,
-                    static_cast<unsigned long>(win_pa));
+    // ── 2.1 映射窗口（UC；固件没开 Command.MEM 时由 open_window 临时打开）──
+    r8169::window w{};
+    if (!r8169::open_window(host, d, &w)) {
+        r8169::release_ecam(host, &d);
+        init_printk("r8169: probe: verdict FAIL (0 pass / 1 fail / 0 skip)");
         return false;
     }
+    volatile uint8_t* bar_va = w.bar;
 
     // ── 2.2 设备应答自检：TxConfig 是第一跳身份识别的根，先确认窗口活着 ──
     //      （PCIe 读不到 = 全 0xFFFFFFFF；基本空间都读不到时后面的 dump
@@ -420,9 +226,8 @@ bool r8169_probe(mmu_partition& mmio)
         init_printk("r8169: probe: register window too small (0x%lx < 0x44) to "
                     "read TxConfig — device layout unexpected",
                     static_cast<unsigned long>(win_bytes));
-        host.unmap_region(bar_map_base);
-        if (need_mse) cfg_write16(cfg, 0x04, cmd);
-        nvme::release_ecam(host, &scan);
+        r8169::close_window(host, d, &w);
+        r8169::release_ecam(host, &d);
         init_printk("r8169: probe: verdict FAIL (0 pass / 1 fail / 0 skip)");
         return false;
     }
@@ -432,16 +237,15 @@ bool r8169_probe(mmu_partition& mmio)
                     "responding on BAR%d (MSE=%u)",
                     first_mem,
                     static_cast<unsigned>((cmd & 0x0002u) ? 1u : 0u));
-        host.unmap_region(bar_map_base);
-        if (need_mse) cfg_write16(cfg, 0x04, cmd);
-        nvme::release_ecam(host, &scan);
+        r8169::close_window(host, d, &w);
+        r8169::release_ecam(host, &d);
         init_printk("r8169: probe: verdict FAIL (0 pass / 1 fail / 0 skip)");
         return false;
     }
 
     // ── 3. 基线 dump（固件/上一任驱动留下的值，不是硅片复位值）──
     //      每个寄存器按自然宽度读（Linux RTL_R8/R16/R32 的用法为准）；
-    //      越出 BAR0 实测尺寸的条目不读、单独打一行——这正是第一轮
+    //      越出实测窗口尺寸的条目不读、单独打一行——这正是第一轮
     //      “探测实体机寄存器版面”要暴露的事实。
     init_printk("r8169: baseline: firmware/previous-driver register values "
                 "(not silicon reset defaults)");
@@ -607,7 +411,7 @@ bool r8169_probe(mmu_partition& mmio)
 
     // 终态分类（decode 与 verdict 共用同一组判据）：
     //   name 非空          → chip_known：已识别（含 !gmii 特例条目）
-    //   name 空且 mask != 0 → chip_ext_unresolved：真扩展条目但 BAR0 没盖住
+    //   name 空且 mask != 0 → chip_ext_unresolved：真扩展条目但窗口没盖住
     //                         0x60b0（或扩展表防御性返回空）
     //   name 空且 mask == 0 → 未知芯片（主表/扩展表 catch-all）
     const bool chip_known = (chip != nullptr && chip->name != nullptr);
@@ -866,11 +670,8 @@ bool r8169_probe(mmu_partition& mmio)
     }
 
     // ── 6. 收尾：解除窗口/ECAM 映射、恢复 Command ──
-    host.unmap_region(bar_map_base);
-    if (need_mse) {
-        cfg_write16(cfg, 0x04, cmd);
-    }
-    nvme::release_ecam(host, &scan);
+    r8169::close_window(host, d, &w);
+    r8169::release_ecam(host, &d);
 
     init_printk("r8169: probe: verdict %s (%u pass / %u fail / %u skip)",
                 (n_fail == 0) ? "PASS" : "FAIL",

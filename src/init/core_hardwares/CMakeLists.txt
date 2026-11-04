@@ -71,7 +71,8 @@ target_link_libraries(e1000e_module PRIVATE freestanding_module_flags)
 # PCIe 定位，panic 侧不上网；第二跳的纯轮询驱动落地时在此扩源。
 set(r8169_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_probe.cpp     # 硬件契约探针
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面）
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_locate.cpp    # 定位 + BAR 版面 + 开窗（共享）
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面 + 驱动面）
 )
 
 add_library(r8169_module OBJECT ${r8169_SOURCE})
