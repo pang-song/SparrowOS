@@ -53,7 +53,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
                     "（init.leave_with_log.e1000e_tx_hello=0），跳过");
     }
 
-    /* ── r8169 硬件契约探针（第一跳，LpVice RTL8168H）──
+    /* ── r8169 硬件契约探针（第一跳，RTL8168 家族）──
      * 与 e1000e 探针同一位置纪律：sink 之前、target uuid 检查之前——
      * 不需要 NVMe/落盘，只要 init 的 P1 还活着，日志就留在 ring/UART 里。
      * 只读寄存器版面（含为读 BAR 临时开 Memory Space），不启动 RX/TX、

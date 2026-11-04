@@ -115,7 +115,7 @@ inline constexpr uint32_t RDSAR1 = 0x000d0;  // 8168c only：未文档化（与 
 inline constexpr uint32_t MISC = 0x000f0;    // 8168e only：杂项（与 FuncEvent 同偏移）
 
 // ── 8125 家族（rtl8125_registers，r8169_main.c:431）───────────────
-// LpVice 的 8168H 用不到；收进来只为“源 enum 有什么就有什么”。
+// 8168H 用不到；收进来只为“源 enum 有什么就有什么”。
 inline constexpr uint32_t LEDSEL0 = 0x00018;
 inline constexpr uint32_t INT_CFG0_8125 = 0x00034;
 inline constexpr uint32_t IntrMask_8125 = 0x00038;

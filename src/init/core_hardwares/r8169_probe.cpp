@@ -1,7 +1,7 @@
 /**
- * r8169_probe.cpp — 第一跳：硬件契约探针（init.elf / LpVice RTL8168H）
+ * r8169_probe.cpp — 第一跳：硬件契约探针（init.elf / RTL8168 家族）
  *
- * 设计方 2026-11-04 定：以 LpVice 的 Realtek RTL8168H 为起点征服网络栈，
+ * 设计方 2026-11-04 定：以实机的 Realtek RTL8168H 为起点征服网络栈，
  * 第一轮**只探测实体机上的寄存器版面**，全部沉淀进 ring_log（sink 落成
  * init_log_<salt>.txt）。结构照 e1000e_probe.cpp（同一条业务总线、同一套
  * verdict 手法），移植源是 Linux 7.2.10 `drivers/net/ethernet/realtek/
@@ -12,7 +12,7 @@
  *   设备寄存器是纯 MMIO；PCI 配置空间走 **ACPI MCFG → ECAM** 的 MMIO 路径
  *   （`nvme::scan_pcie_class`），不用 CF8/CFC legacy I/O 口。
  *
- *   ⚠️ **寄存器窗口 ≠ BAR0**（2026-11-04 LpVice 真机教训）：RTL8168H 的
+ *   ⚠️ **寄存器窗口 ≠ BAR0**（2026-11-04 实机教训）：RTL8168H 的
  *   BAR0 是 256B **I/O 窗口**（`lo=0x00003001`），寄存器在第一个**内存
  *   BAR**（本机是 BAR2，4 KiB）。Linux 同样取
  *   `ffs(pci_select_bars(IORESOURCE_MEM)) - 1`（r8169_main.c:5647）。
@@ -271,18 +271,8 @@ bool mac_is_valid_unicast(const uint8_t mac[6])
     return true;
 }
 
-// 2026-11-04 LpVice RTL8168H 记录值（machine.json nic.wired.mac）。
-// 只用于日志标注；换机器时 MAC 不同不是“头文件错了”，所以不参与 FAIL。
-constexpr uint8_t KNOWN_LPVICE_MAC[6] = { 0x30, 0xD0, 0x42, 0x34, 0xDE, 0xA5 };
-
-bool mac_equals_known(const uint8_t mac[6])
-{
-    for (uint32_t i = 0; i < 6; ++i) {
-        if (mac[i] != KNOWN_LPVICE_MAC[i]) return false;
-    }
-    return true;
-}
-
+// 注意：**不内嵌任何具体机器的 MAC**（仓库分工，见 CONSTITUTION §7.8）。
+// 探针只判“是不是合法单播”，具体站址由调用方的实验记录去比对。
 } // namespace
 
 bool r8169_probe(mmu_partition& mmio)
@@ -301,7 +291,7 @@ bool r8169_probe(mmu_partition& mmio)
         0x10000,     // BAR0 探测失败兜底：仅当 BAR0 是内存 BAR 时才有意义
         "PCIe",      // 日志 tag（适配器再加 r8169: 前缀）
         // BAR0 探测失败也把设备交出来：RTL8168H 的 BAR0 是 256B I/O 窗口
-        // （2026-11-04 LpVice 实测 lo=0x00003001），寄存器窗口在第一个
+        // （2026-11-04 实机实测：BAR0 报 I/O 类型位），寄存器窗口在第一个
         // 内存 BAR。扫描器不替我们选 BAR，这里自己枚举。
         true,        // keep_on_bar0_fail
     };
@@ -339,12 +329,11 @@ bool r8169_probe(mmu_partition& mmio)
     // device id 只做记录，不参与 verdict（换一块 Realtek 不等于头文件错，
     // 与 e1000e 探针的 class-based 立场一致）。
     if (device == 0x8168) {
-        init_printk("r8169: device id matches recorded LpVice RTL8168H "
-                    "(0x8168, rev 15)");
+        init_printk("r8169: device id 0x8168 (RTL8168 family; the 8168H/8111H "
+                    "member is the bring-up target)");
     } else if (D::is_claimed_realtek_device(device)) {
         init_printk("r8169: device id 0x%04x is claimed by Linux r8169 but is "
-                    "not the recorded 0x8168; continuing with class-based "
-                    "contract probe",
+                    "not 0x8168; continuing with class-based contract probe",
                     static_cast<unsigned>(device));
     } else {
         init_printk("r8169: device id 0x%04x is NOT in the Linux r8169 pci "
@@ -353,7 +342,7 @@ bool r8169_probe(mmu_partition& mmio)
     }
 
     // ── 2. BAR 整表枚举 + 选寄存器窗口（2026-11-04 真机教训）──
-    //      第一轮只认 BAR0 → 在 LpVice 上被 I/O BAR 挡下（lo=0x00003001），
+    //      第一轮只认 BAR0 → 在实机上被 I/O BAR 挡下，
     //      扫空。真机版面：BAR0=I/O 256B、BAR2=MEM 4KiB（寄存器窗口）、
     //      BAR4=MEM 16KiB。这里按 Linux 语义取**第一个内存 BAR**：
     //        region = ffs(pci_select_bars(pdev, IORESOURCE_MEM)) - 1
@@ -807,16 +796,6 @@ bool r8169_probe(mmu_partition& mmio)
     verdict("MAC0 valid unicast", mac_ok ? 1 : 0,
             mac_ok ? "MAC0 is a valid unicast"
                    : "MAC0 is broadcast/multicast/all-zero (not loaded?)");
-
-    if (mac_ok) {
-        if (mac_equals_known(mac)) {
-            init_printk("r8169: MAC matches recorded LpVice MAC "
-                        "30:d0:42:34:de:a5");
-        } else {
-            init_printk("r8169: MAC differs from recorded LpVice MAC "
-                        "30:d0:42:34:de:a5 (expected on another board)");
-        }
-    }
 
     // 5.3 不在复位中：ChipCmd.CmdReset 清掉后寄存器基线才可信
     const bool not_reset = (chipcmd & D::CmdReset) == 0;

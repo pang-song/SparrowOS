@@ -259,7 +259,7 @@ inline constexpr uint32_t EARLY_TALLY_EN = (1u << 16);
 // COMBO_LTR_EXTEND（r8169_main.c:428）
 inline constexpr uint32_t COMBO_LTR_EXTEND_EN = bit(0);
 
-// 8125 常量（LpVice 用不到；随源 enum 收进来保持移植完整）
+// 8125 常量（8168H 用不到；随源 enum 收进来保持移植完整）
 inline constexpr uint32_t LEDSEL_MASK_8125 = 0x23f;
 inline constexpr uint32_t RX_VLAN_INNER_8125 = bit(22);
 inline constexpr uint32_t RX_VLAN_OUTER_8125 = bit(23);
