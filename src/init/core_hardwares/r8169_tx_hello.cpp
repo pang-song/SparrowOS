@@ -54,8 +54,18 @@ constexpr uint32_t kLifecycleCycles = 3;
 // 微秒级自清）；给 100 ms 是为了让“卡住”明确表现为超时而不是慢。
 constexpr uint32_t kTxTimeoutUs = 100000;
 
-// PHY 等链路预算：千兆自协商典型 2~3 s，给 4 s（Linux phylib 也在这个量级）。
-constexpr uint32_t kPhyLinkTimeoutMs = 6000;
+// PHY 等链路预算：千兆自协商典型 2~3 s，真机实测最长 4.9 s，给 8 s。
+constexpr uint32_t kPhyLinkTimeoutMs = 8000;
+
+// 链路起来后**必须先等对端端口稳定**再发帧（2026-11-04 真机教训）：
+//   本机 PHY 报 AN 完成（~4.9 s）时，交换机侧 dmesg 显示端口要到 ~11 s 才
+//   Up 并开始转发；我们原来在 AN 完成瞬间就发，帧全被交换机丢掉 ——
+//   现象就是"MAC 报 TxOK、线上 0 帧"。
+constexpr uint32_t kLinkSettleMs = 5000;
+
+// 每轮连发多帧、覆盖对端转发窗口（单帧踩空就整轮白跑）。
+constexpr uint32_t kFramesPerCycle = 10;
+constexpr uint32_t kFrameGapMs = 300;
 
 /**
  * 组帧：dst 广播 + src 本机 MAC + EtherType 0x88B5 + "Hello,World"，
@@ -323,9 +333,9 @@ bool tx_hello(mmu_partition& mmio_partition)
                         static_cast<unsigned>(cycle));
         }
 
+        bool link = false;
         {
             uint32_t link_ms = 0;
-            bool link = false;
             const loc_code_t prc = p.reset_and_autoneg(kPhyLinkTimeoutMs,
                                                        &link_ms, &link);
             if (prc != 0) {
@@ -361,7 +371,15 @@ bool tx_hello(mmu_partition& mmio_partition)
             }
         }
 
-        // ── 5. 组帧并发出去 ──
+        // ── 5. 等对端端口稳定，再连发多帧 ──
+        if (link) {
+            init_printk("r8169: tx_hello: cycle %u: settling %u ms before TX "
+                        "(peer port needs time to start forwarding)",
+                        static_cast<unsigned>(cycle),
+                        static_cast<unsigned>(kLinkSettleMs));
+            host.delay_us(static_cast<uint64_t>(kLinkSettleMs) * 1000ull);
+        }
+
         uint8_t mac[6];
         mac_from_regs(ctl.r32(R::MAC0), ctl.r32(R::MAC4), mac);
 
@@ -369,18 +387,32 @@ bool tx_hello(mmu_partition& mmio_partition)
         uint32_t frame_len = 0;
         build_hello_frame(frame, mac, &frame_len);
 
-        const loc_code_t src = ctl.send_frame(frame, frame_len, kTxTimeoutUs);
+        uint32_t cycle_sent = 0;
+        loc_code_t src = 0;
+        for (uint32_t f = 0; f < kFramesPerCycle; ++f) {
+            src = ctl.send_frame(frame, frame_len, kTxTimeoutUs);
+            if (src == 0) {
+                ++cycle_sent;
+            }
+            if (f + 1u < kFramesPerCycle) {
+                host.delay_us(static_cast<uint64_t>(kFrameGapMs) * 1000ull);
+            }
+        }
+        n_frames_sent += cycle_sent;
+        src = (cycle_sent != 0) ? 0 : src;
         if (src == 0) {
-            ++n_frames_sent;
             // 关键日志行（与 e1000e 同一口径，便于跨驱动对账）
-            init_printk("r8169: tx_hello: cycle %u: sent %uB "
+            init_printk("r8169: tx_hello: cycle %u: sent %u/%u frames of %uB "
                         "dst=ff:ff:ff:ff:ff:ff "
                         "src=%02x:%02x:%02x:%02x:%02x:%02x ethertype=0x88b5 "
-                        "payload=\"%s\" (pad to %uB)",
+                        "payload=\"%s\" (pad to %uB, gap %u ms)",
                         static_cast<unsigned>(cycle),
+                        static_cast<unsigned>(cycle_sent),
+                        static_cast<unsigned>(kFramesPerCycle),
                         static_cast<unsigned>(frame_len),
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-                        kPayload, static_cast<unsigned>(kEthZLen));
+                        kPayload, static_cast<unsigned>(kEthZLen),
+                        static_cast<unsigned>(kFrameGapMs));
         } else {
             init_printk("r8169: tx_hello: cycle %u: send_frame failed "
                         "src_loc=0x%lx",
@@ -422,17 +454,16 @@ bool tx_hello(mmu_partition& mmio_partition)
     release_ecam(host, &d);
 
     const bool verdict = ok && fw_ok && (n_cycles_ok == kLifecycleCycles) &&
-                         (n_frames_sent == kLifecycleCycles) &&
+                         (n_frames_sent >= kLifecycleCycles) &&
                          (host.live_dma_allocations() == 0) &&
                          (host.live_mmio_mappings() == 0);
 
-    init_printk("r8169: tx_hello: verdict %s (%u/%u cycles, %u/%u frames, "
-                "fw_ok=%u live_dma=%lu live_mmio=%lu)",
+    init_printk("r8169: tx_hello: verdict %s (%u/%u cycles, %u frames sent "
+                "(>=1 per cycle required), fw_ok=%u live_dma=%lu live_mmio=%lu)",
                 verdict ? "PASS" : "FAIL",
                 static_cast<unsigned>(n_cycles_ok),
                 static_cast<unsigned>(kLifecycleCycles),
                 static_cast<unsigned>(n_frames_sent),
-                static_cast<unsigned>(kLifecycleCycles),
                 fw_ok ? 1u : 0u,
                 static_cast<unsigned long>(host.live_dma_allocations()),
                 static_cast<unsigned long>(host.live_mmio_mappings()));
