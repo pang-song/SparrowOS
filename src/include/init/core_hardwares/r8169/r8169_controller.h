@@ -218,7 +218,17 @@ private:
     // TX 环：Linux `NUM_TX_DESC = 256`，256 × 16B = 4096 = 整整一页。
     static constexpr uint32_t kTxDescCount = 256;
     static constexpr uint64_t kTxRingBytes = kTxDescCount * 16ull;
-    static constexpr uint64_t kTxFrameBytes = 2048;   // 一个页装得下最小帧集
+    // TX 帧缓冲：2026-11-04 设计方拍板 2048 → 16384，为 9K 巨帧留位。
+    //
+    // 2048 是"最小帧集"够用时代的尺寸（60B/1514B 都远小于它）。9K 巨帧
+    // （MTU 9000 ⇒ 线上 9014 B）装不下，而**描述符的 addr 就是这块缓冲**：
+    // 换成一个刚好够的临时缓冲不难，但那等于给巨帧做一条与常规帧不同的
+    // 发送路径 —— 两条路径就会有两个漂移点。干脆把唯一那块缓冲抬到 16 KiB，
+    // 与 RX 的 16383 B 缓冲同量级（它本来就是照 Linux `SZ_16K - 1` 来的）。
+    //
+    // 16384 也正好是 `RxMaxSize` 的默认值，两端尺寸语义可以放在一张表里读；
+    // 代价是每个 controller 多占 14 KiB DMA（只有一个 controller，可忽略）。
+    static constexpr uint64_t kTxFrameBytes = 16384;
 
     platform& plat_;
     volatile uint8_t* bar_;
