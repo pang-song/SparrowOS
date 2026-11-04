@@ -115,7 +115,12 @@ public:
     loc_code_t tx_start();
 
     /**
-     * 发一帧（单片段）。成功 = 描述符 DescOwn 在 timeout_us 内被硬件清掉。
+     * 发一帧（单片段）。
+     *
+     * 完成判据（2026-11-04 真机教训）：**IntrStatus.TxOK**（MMIO，永远与
+     * 硬件一致），描述符 OWN 被清只作辅助判据 —— 实测 OWN 的 DMA 写回要
+     * ~100 ms 才在 CPU 视图里可见（双视图诊断证明硬件其实早已完成），
+     * 只认 OWN 会把每帧都判成超时。
      * 超时/非法参数 → SRC_LOC()，失败点已打日志（含 opts1 / IntrStatus）。
      */
     loc_code_t send_frame(const void* frame, uint32_t len, uint32_t timeout_us);

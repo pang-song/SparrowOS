@@ -300,6 +300,12 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
     // ③ 交所有权给 NIC，然后按 NPQ 敲门（rtl8169_doorbell）。
     d->opts1 = opts1 | D::DescOwn;
     dma_fence();
+
+    // 完成判据用 IntrStatus.TxOK（MMIO，永远一致），而不是描述符的 OWN
+    // ——真机实测：OWN 的写回要 ~100 ms 才在 CPU 视图里可见（双视图诊断
+    //   证明硬件其实早就清了），拿它当完成判据会把每帧都判成超时。
+    // 先 W1C 清掉上一帧遗留的 TxOK，再敲门铃。
+    w16(R::IntrStatus, static_cast<uint16_t>(D::TxOK));
     w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
 
     // ④ 轮询 DescOwn 被硬件清掉 = 这一帧 DMA 完成。
@@ -315,7 +321,10 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
     uint32_t stage = 0;
     for (;;) {
         const uint32_t st = d->opts1;
-        if ((st & D::DescOwn) == 0) {
+        const uint16_t intr_now = r16(R::IntrStatus);
+        // ① 主判据：TxOK 置起（W1C 清掉，避免影响下一帧）。
+        // ② 辅助判据：描述符 OWN 已清（可见性可能滞后，命中即成功）。
+        if ((intr_now & D::TxOK) != 0 || (st & D::DescOwn) == 0) {
             const uint16_t intr = r16(R::IntrStatus);
             if ((intr & D::TxErr) != 0) {
                 plat_.log(log_level::error,
@@ -331,6 +340,9 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
                           "tx: frame %u completed after recovery stage %u",
                           static_cast<unsigned>(idx),
                           static_cast<unsigned>(stage));
+            }
+            if ((intr_now & D::TxOK) != 0) {
+                w16(R::IntrStatus, static_cast<uint16_t>(D::TxOK));
             }
             ++tx_frames_sent_;
             tx_cur_ = idx + 1u;

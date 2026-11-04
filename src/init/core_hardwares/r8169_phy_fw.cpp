@@ -193,7 +193,11 @@ public:
         return ops_.read(ctx_, page_, regno, out);
     }
 
-    void set_channel(uint32_t ch) { channel_ = ch; }
+    void set_channel(uint32_t ch)
+    {
+        channel_ = ch;
+        if (ops_.channel_chg != nullptr) ops_.channel_chg(ctx_, ch);
+    }
 
     void delay(uint32_t ms) { ops_.delay_ms(ctx_, ms); }
 

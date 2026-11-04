@@ -48,7 +48,7 @@ constexpr uint32_t kLifecycleCycles = 3;
 constexpr uint32_t kTxTimeoutUs = 100000;
 
 // PHY 等链路预算：千兆自协商典型 2~3 s，给 4 s（Linux phylib 也在这个量级）。
-constexpr uint32_t kPhyLinkTimeoutMs = 4000;
+constexpr uint32_t kPhyLinkTimeoutMs = 6000;
 
 void build_hello_frame(uint8_t* frame, const uint8_t mac[6])
 {
@@ -73,68 +73,74 @@ void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
 }
 
 
-// ── 厂商固件回调（Linux r8168g_mdio_write/read 的换算，r8169_main.c:1249-1288）
-// 固件把“写 0x1f”吸收成 page 状态，之后每条访问都带 (page, reg) 过来：
-//   · page == 0xa40（OCP_STD_PHY_BASE>>4）→ 地址 = 0xa400 + reg*2（reg 0..0x1f）
-//   · 其它 page                            → 地址 = (page<<4) | ((reg-0x10)*2)
-//   · page == 0xfc2（MAC MCU 通道）        → 走 OCPDR(0xb0)，地址 = (page<<4)+reg
-// 真机首跑（2026-11-04）就是在这里失败：固件确实用 MAC MCU 通道写 MAC 侧
-// 寄存器，当时回调直接拒绝 → phy_fw FAILED。现已按 Linux
-// __r8168_mac_ocp_write/read 补齐（单次 32 位写、无 flag 轮询）。
+// ── 厂商固件回调（地址换算照 Linux r8168g_mdio_* / r8168_mac_mcu_*）──
+// 通道由固件的 PHY_MDIO_CHG 显式给出（channel 0 = GPHY 分页，1 = MAC MCU）：
+//   · channel 0 + page 0xa40 → 标准 MII：addr = 0xa400 + reg*2
+//   · channel 0 + 其它 page   → 分页：    addr = (page<<4) | ((reg-0x10)*2)
+//   · channel 1               → MAC OCP：  addr = (page<<4) + reg（走 OCPDR）
+// 靠 page 值猜通道在真机首跑就翻车了（page=0xf80 是合法的 MAC 页）。
 constexpr uint32_t kStdPhyPage = 0xa40;
-constexpr uint32_t kMacMcuPage = 0xfc2;
 
-// 延时回调的 ctx 与读写回调不同（读写要 phy，延时要 platform），而
-// r8169_phy_fw 的 ops 只带一个 ctx → 用文件级指针承接（init 单线程、无并发）。
-r8169::init_platform* s_fw_host = nullptr;
-bool s_fw_fail_logged = false;
+struct fw_ctx {
+    r8169::phy* p = nullptr;
+    r8169::init_platform* host = nullptr;
+    uint32_t channel = 0;      // 0 = GPHY，1 = MAC MCU
+    bool fail_logged = false;
+};
 
-void fw_log_fail(const char* dir, uint32_t page, uint32_t reg, uint32_t val)
+void fw_log_fail(fw_ctx* c, const char* dir, uint32_t page, uint32_t reg,
+                 uint32_t val)
 {
-    if (s_fw_fail_logged) return;
-    s_fw_fail_logged = true;
-    init_printk("r8169: phy_fw: first failed %s page=0x%x reg=0x%x val=0x%x",
-                dir, static_cast<unsigned>(page), static_cast<unsigned>(reg),
+    if (c->fail_logged) return;
+    c->fail_logged = true;
+    init_printk("r8169: phy_fw: first failed %s ch=%u page=0x%x reg=0x%x "
+                "val=0x%x",
+                dir, static_cast<unsigned>(c->channel),
+                static_cast<unsigned>(page), static_cast<unsigned>(reg),
                 static_cast<unsigned>(val));
 }
 
 bool fw_write_cb(void* ctx, uint32_t page, uint32_t reg, uint16_t val)
 {
-    auto* p = static_cast<r8169::phy*>(ctx);
-    // MAC MCU 段（page 0xfc2）：走 OCPDR，地址 = ocp_base + reg（不减 0x10、不乘 2）
-    // —— Linux r8168_mac_mcu_write，r8169_main.c:1276-1288。
+    auto* c = static_cast<fw_ctx*>(ctx);
     bool ok = false;
-    if (page == kMacMcuPage) {
-        ok = p->mac_ocp_write((page << 4) + reg, val);
+    if (c->channel == 1) {
+        ok = c->p->mac_ocp_write((page << 4) + reg, val);
     } else if (page == kStdPhyPage) {
-        ok = (reg <= 0x1f) && p->ocp_write(0xa400u + reg * 2u, val);
+        ok = (reg <= 0x1f) && c->p->ocp_write(0xa400u + reg * 2u, val);
     } else if (reg >= 0x10 && reg <= 0x1f) {
-        ok = p->ocp_write((page << 4) | ((reg - 0x10u) * 2u), val);
+        ok = c->p->ocp_write((page << 4) | ((reg - 0x10u) * 2u), val);
     }
-    if (!ok) fw_log_fail("write", page, reg, val);
+    if (!ok) fw_log_fail(c, "write", page, reg, val);
     return ok;
 }
 
 bool fw_read_cb(void* ctx, uint32_t page, uint32_t reg, uint16_t* out)
 {
-    auto* p = static_cast<r8169::phy*>(ctx);
+    auto* c = static_cast<fw_ctx*>(ctx);
     bool ok = false;
-    if (page == kMacMcuPage) {
-        ok = p->mac_ocp_read((page << 4) + reg, out);
+    if (c->channel == 1) {
+        ok = c->p->mac_ocp_read((page << 4) + reg, out);
     } else if (page == kStdPhyPage) {
-        ok = (reg <= 0x1f) && p->ocp_read(0xa400u + reg * 2u, out);
+        ok = (reg <= 0x1f) && c->p->ocp_read(0xa400u + reg * 2u, out);
     } else if (reg >= 0x10 && reg <= 0x1f) {
-        ok = p->ocp_read((page << 4) | ((reg - 0x10u) * 2u), out);
+        ok = c->p->ocp_read((page << 4) | ((reg - 0x10u) * 2u), out);
     }
-    if (!ok) fw_log_fail("read", page, reg, 0);
+    if (!ok) fw_log_fail(c, "read", page, reg, 0);
     return ok;
 }
 
-void fw_delay_cb(void* /*ctx*/, uint32_t ms)
+void fw_delay_cb(void* ctx, uint32_t ms)
 {
-    if (s_fw_host != nullptr) {
-        s_fw_host->delay_us(static_cast<uint64_t>(ms) * 1000ull);
+    auto* c = static_cast<fw_ctx*>(ctx);
+    if (c->host != nullptr) {
+        c->host->delay_us(static_cast<uint64_t>(ms) * 1000ull);
     }
+}
+
+void fw_channel_cb(void* ctx, uint32_t channel)
+{
+    static_cast<fw_ctx*>(ctx)->channel = channel;
 }
 
 // 从 initramfs 按 boot.cfg 给的路径取固件并播放。返回：
@@ -160,17 +166,18 @@ int play_phy_firmware(r8169::init_platform& host, r8169::phy& p)
     init_printk("r8169: phy_fw: playing %s (%lu bytes from initramfs)",
                 path, (unsigned long)sz);
 
-    // ctx 统一传 phy*；延时回调需要 platform，用一个文件级指针承接
-    //（单线程、无并发，init 世界里一次只播一份固件）。
+    // 一个 ctx 结构体同时承载 phy / platform / 当前通道（模块只透传一个指针）。
+    fw_ctx c{};
+    c.p = &p;
+    c.host = &host;
     r8169::phy_fw_ops ops{};
     ops.write = &fw_write_cb;
     ops.read = &fw_read_cb;
     ops.delay_ms = &fw_delay_cb;
-    s_fw_host = &host;
-    s_fw_fail_logged = false;
+    ops.channel_chg = &fw_channel_cb;
     const bool ok = r8169::run_phy_firmware(
         reinterpret_cast<const uint8_t*>(uintptr_t(va)),
-        static_cast<uint32_t>(sz), ops, &p);
+        static_cast<uint32_t>(sz), ops, &c);
     init_printk("r8169: phy_fw: %s", ok ? "done" : "FAILED (see phy: lines)");
     return ok ? 1 : -1;
 }

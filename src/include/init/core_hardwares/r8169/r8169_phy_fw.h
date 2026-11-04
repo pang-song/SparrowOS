@@ -36,6 +36,9 @@
  *       addr = (page << 4) | ((reg - 0x10) * 2)
  *
  * ── 通道：PHY_MDIO_CHG 与 MAC OCP（调用方必须知道）──────────────────
+ *   真机教训（2026-11-04）：**不能靠 page 值猜通道**。固件第一条 MAC 侧
+ *   访问的 page 是 0xf80（不是 0xfc2），靠 page 区间分流会把合法的 MAC
+ *   写入当非法拒掉。通道只能由 PHY_MDIO_CHG 显式给出 → channel_chg。
  *   Linux 在 PHY_MDIO_CHG 时切 fw_write/fw_read 指针（r8169_firmware.c:168-176）:
  *     data == 1 → mac_mcu_write/read（MAC OCP，走 OCPAR/OCPDR 窗口）
  *     data == 0 → phy_write/read（GPHY_OCP，走 0xb8 窗口）
@@ -66,6 +69,10 @@ struct phy_fw_ops {
     bool (*read)(void* ctx, uint32_t page, uint32_t reg, uint16_t* out);
     // PHY_DELAY_MS 用；实现由调用方给
     void (*delay_ms)(void* ctx, uint32_t ms);
+    // PHY_MDIO_CHG 用：0 = GPHY/分页 PHY 通道，1 = MAC MCU 通道。
+    // 固件里两个通道的地址换算不同（PHY: (reg-0x10)*2；MAC: reg），所以
+    // 调用方必须知道当前通道。允许为 nullptr（调用方自己不需要时）。
+    void (*channel_chg)(void* ctx, uint32_t channel);
 };
 
 // 校验 + 播放。返回 false = 格式非法 / 校验失败 / 任何一次 PHY 访问失败。
