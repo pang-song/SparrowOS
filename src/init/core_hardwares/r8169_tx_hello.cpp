@@ -38,7 +38,14 @@ constexpr uint8_t  kSpdbEtherTypeLo = 0xB5;
 constexpr char     kPayload[] = "Hello,World";
 constexpr uint32_t kPayloadLen = sizeof(kPayload) - 1u;   // 不含 NUL
 constexpr uint32_t kMacHeaderLen = 14;
-constexpr uint32_t kFrameLen = kMacHeaderLen + kPayloadLen;
+// 最小以太网帧长（不含 FCS）。**必须补到 60**：RTL8168 的 MAC 不会替软件
+// 补 padding（Linux 栈在 xmit 前把短帧 pad 到 ETH_ZLEN），而 <60 字节的帧
+// 会被 MAC 丢掉却仍然报 TxOK —— 真机 2026-11-04 的现象就是"日志成功、
+// 线上抓不到"。payload 仍是 "Hello,World"，后面是标准以太网零填充。
+constexpr uint32_t kEthZLen = 60;
+constexpr uint32_t kPayloadFrameLen = kMacHeaderLen + kPayloadLen;
+constexpr uint32_t kFrameLen =
+    (kPayloadFrameLen < kEthZLen) ? kEthZLen : kPayloadFrameLen;
 
 // 3 轮：证明 init/stop/release 可重复，而不是只跑得通一次。
 constexpr uint32_t kLifecycleCycles = 3;
@@ -50,7 +57,12 @@ constexpr uint32_t kTxTimeoutUs = 100000;
 // PHY 等链路预算：千兆自协商典型 2~3 s，给 4 s（Linux phylib 也在这个量级）。
 constexpr uint32_t kPhyLinkTimeoutMs = 6000;
 
-void build_hello_frame(uint8_t* frame, const uint8_t mac[6])
+/**
+ * 组帧：dst 广播 + src 本机 MAC + EtherType 0x88B5 + "Hello,World"，
+ * 其余补零到 60 字节（最小以太网帧）。
+ * @param padded_len 输出实际写入的长度（= kFrameLen，60）
+ */
+void build_hello_frame(uint8_t* frame, const uint8_t mac[6], uint32_t* padded_len)
 {
     // Ethernet II：dst[6] + src[6] + ethertype[2] + payload。
     for (uint32_t i = 0; i < 6; ++i) frame[i] = 0xFF;
@@ -60,6 +72,8 @@ void build_hello_frame(uint8_t* frame, const uint8_t mac[6])
     for (uint32_t i = 0; i < kPayloadLen; ++i) {
         frame[kMacHeaderLen + i] = static_cast<uint8_t>(kPayload[i]);
     }
+    for (uint32_t i = kPayloadFrameLen; i < kFrameLen; ++i) frame[i] = 0;
+    if (padded_len != nullptr) *padded_len = kFrameLen;
 }
 
 void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
@@ -326,9 +340,17 @@ bool tx_hello(mmu_partition& mmio_partition)
                 ok = false;
                 break;
             }
-            init_printk("r8169: tx_hello: cycle %u: PHY link=%u after %u ms",
+            const uint8_t mac_phys = ctl.r8(R::PHYstatus);
+            init_printk("r8169: tx_hello: cycle %u: PHY link=%u after %u ms "
+                        "(MAC PHYstatus=0x%02x link=%u speed=%s full=%u)",
                         static_cast<unsigned>(cycle),
-                        link ? 1u : 0u, static_cast<unsigned>(link_ms));
+                        link ? 1u : 0u, static_cast<unsigned>(link_ms),
+                        static_cast<unsigned>(mac_phys),
+                        (mac_phys & 0x02u) ? 1u : 0u,
+                        (mac_phys & 0x10u) ? "1000"
+                            : ((mac_phys & 0x08u) ? "100"
+                               : ((mac_phys & 0x04u) ? "10" : "?")),
+                        (mac_phys & 0x01u) ? 1u : 0u);
             if (!link) {
                 // 链路没起就发帧 = 只能验证"描述符会被收走"，不能验证"真上线"。
                 // 设计方口径（2026-11-04）：目标是 PSLaptop 收到帧 → 判失败。
@@ -344,20 +366,21 @@ bool tx_hello(mmu_partition& mmio_partition)
         mac_from_regs(ctl.r32(R::MAC0), ctl.r32(R::MAC4), mac);
 
         uint8_t frame[kFrameLen];
-        build_hello_frame(frame, mac);
+        uint32_t frame_len = 0;
+        build_hello_frame(frame, mac, &frame_len);
 
-        const loc_code_t src = ctl.send_frame(frame, kFrameLen, kTxTimeoutUs);
+        const loc_code_t src = ctl.send_frame(frame, frame_len, kTxTimeoutUs);
         if (src == 0) {
             ++n_frames_sent;
             // 关键日志行（与 e1000e 同一口径，便于跨驱动对账）
             init_printk("r8169: tx_hello: cycle %u: sent %uB "
                         "dst=ff:ff:ff:ff:ff:ff "
                         "src=%02x:%02x:%02x:%02x:%02x:%02x ethertype=0x88b5 "
-                        "payload=\"%s\"",
+                        "payload=\"%s\" (pad to %uB)",
                         static_cast<unsigned>(cycle),
-                        static_cast<unsigned>(kFrameLen),
+                        static_cast<unsigned>(frame_len),
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-                        kPayload);
+                        kPayload, static_cast<unsigned>(kEthZLen));
         } else {
             init_printk("r8169: tx_hello: cycle %u: send_frame failed "
                         "src_loc=0x%lx",
