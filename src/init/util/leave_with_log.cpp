@@ -28,6 +28,7 @@
 #include "init/core_hardwares/r8169/r8169_tx_hello.h" /* r8169 首帧 TX 冒烟 */
 #include "init/core_hardwares/r8169/r8169_fwd_window.h" /* r8169 对端转发窗口（W-W3） */
 #include "init/core_hardwares/r8169/r8169_rx_window.h"   /* r8169 轮询收包闭环（W-R1） */
+#include "init/core_hardwares/r8169/r8169_rx_reset.h"    /* 同轮复位后重收（W-R3） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -139,6 +140,18 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     } else {
         init_printk("r8169: rx_window 总闸关闭"
                     "（init.leave_with_log.r8169_rx_window=0），跳过");
+    }
+
+    /* ── r8169 同轮复位后重收（W-R3，独立实体机实验）──
+     * 一次开机里跑四个周期（control / soft / mac_reset / reinit），验
+     * panic 转储广播的机制前置：复位打断正在收包的 MAC 之后，能否**零分配**
+     * 地重新武装、继续收，以及复位后哪些寄存器会被芯片自己还原。
+     * 同样是被动实验：先起对端 spdb_tx.py --matrix --count 0，再点火。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_rx_reset) {
+        (void)r8169::rx_reset(mmio_partition);
+    } else {
+        init_printk("r8169: rx_reset 总闸关闭"
+                    "（init.leave_with_log.r8169_rx_reset=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;

@@ -319,6 +319,45 @@ SparrowOS → 落盘日志 → 拉回来，实测一轮约 80 s，六轮 ≈ 8 m
 `rtl_jumbo_config` → 重开 RX），所以它值得一条独立的 W-R3，而不是拿消融表
 的 6 个变体去顺带验证。
 
+### W-R3（一次开机内多次复位，中间继续监听）
+
+**设计方 2026-11-04 追加的真实动机**：kernel.elf 正在用网卡，崩溃后
+panic.elf **强制复位**网卡、再用同一块 DMA 环把 panic 转储广播出去 —— 这是
+正规用途，不是实验室里才有的路径。所以"复位打断正在收包的 MAC 之后还能不能
+就地重来"必须单独验，而且约束比 W-R1 更硬：**panic 现场不能再分配内存**。
+
+四个周期，一次开机内逐步加深（同一份 `/boot.cfg`，`init.leave_with_log.r8169_rx_reset=1`）：
+
+| 周期 | 动作 | 要证的东西 |
+|---|---|---|
+| `control` | 什么都不做 | "同一个环连续收"本身没问题（对照） |
+| `soft` | `CmdRxEnb=0` → rearm → start | 只关 RX 使能，游标会不会错位 |
+| `mac_reset` | `CmdReset` → rearm → start | panic 的"强制复位"最小路径 |
+| `reinit` | 复位 → 重编程 RX + `tx_start` → 真发 3 帧广播 | panic 转储广播的真实形状：复位后既收又发 |
+
+三个实现契约（写错会像"硬件坏了"）：
+
+1. **`rearm()` 零分配**：整环 256 条描述符重写回 `OWN|EOR|kBufBytes`，
+   软件游标归零。panic 路径不允许 `dma_alloc`，所以只能就地重发；
+2. **`start` 只置 `CmdRxEnb`，`tx_program` 只置 `CmdTxEnb`**（read-modify-write）。
+   两个模块各自整写 `ChipCmd` 会互相抹掉对方的使能位，"复位后既收又发"就
+   不可能成立。单独跑 RX/TX 时读回值与 W-R1/tx_hello 的实测一致，行为不变；
+3. **RMON 基线取在 `start` 之后**：`CmdRxEnb=0` 时部分芯片不肯 dump
+   （`r8169_rmon.h` 记的坑）。
+
+判据（每个周期都要满足）：
+
+- 收到自己的激励 ≥1 帧，且 `B/U/X/L` 四类齐（与 W-R1 同口径）；
+- **周期内** seq 无跳号/重号。**跨周期跳号是预期的** —— 复位窗口里对端还在
+  发，那几帧被 MAC 丢了；`gaps` 正好用来量"复位代价"；
+- 正常帧错误位为 0、长度符合含 4 B FCS；
+- RMON `rx_packets` 增量 ≥ 本周期取走的描述符数，差值 ≤ 3（差值 = 最后一次
+  轮询到 dump 完成之间被 MAC 写进环、但没被取走的帧）。
+
+顺带补 W-R2 留下的空白：每个复位周期都读回 `RxConfig` / `MISC.rxdvgate` /
+`MAR0` / `RxMaxSize` / `RxDescAddr`，直接看**芯片在复位后自己还原了哪些位**，
+不再靠"没验过，所以不敢同轮切换"这种推测。
+
 ## 8. 帧矩阵与工具契约（`real_mechain_test/tools/spdb_tx.py`）
 
 ### 8.1 六类帧

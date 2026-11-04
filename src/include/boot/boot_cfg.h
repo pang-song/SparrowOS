@@ -67,6 +67,7 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.r8169_tx_timeline", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_fwd_window", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_rx_window",  BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
+    { "init.leave_with_log.r8169_rx_reset",   BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_rx_variant", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.uart", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
@@ -135,6 +136,8 @@ struct boot_cfg_t {
     bool        leave_with_log_r8169_fwd_window;
     // RX 轮询收包闭环（W-R1：**被动**实验 —— 自己不产流量，靠对端持续发帧）
     bool        leave_with_log_r8169_rx_window;
+    // 同轮开机内多次复位后仍能收（W-R3：panic 转储广播的机制前置；默认关）
+    bool        leave_with_log_r8169_rx_reset;
     // W-R2 单变量消融选哪个变体（base / no_rxdvgate / accept0 / myphys_only /
     // maxsize96 / mar0_zero；空串 = base）。字符串而不是整数：现有 boot_cfg
     // 只有 bool01 与路径字符串两种解析器，加 int 类型是一次 schema 改动。
@@ -176,6 +179,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_r8169_tx_timeline = false,
     .leave_with_log_r8169_fwd_window = false,
     .leave_with_log_r8169_rx_window = false,
+    .leave_with_log_r8169_rx_reset = false,
     .leave_with_log_r8169_rx_variant = { 0 },
     .leave_with_log_r8169_phy_fw = { 0 },
     .init_log_uart = true,   // = 编译期 INIT_LOG_UART；TCG 取证依赖串口，默认不改

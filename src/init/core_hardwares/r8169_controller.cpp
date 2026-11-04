@@ -252,8 +252,12 @@ loc_code_t controller::tx_program(uint64_t ring_pa)
     // ⑤ PCI commit：读一个寄存器把上面的 MMIO 写推下去（rtl_pci_commit）。
     (void)r8(R::ChipCmd);
 
-    // ⑥ 使能 TX（本轮不置 CmdRxEnb：RX 环属于第三跳）。
-    w8(R::ChipCmd, static_cast<uint8_t>(D::CmdTxEnb));
+    // ⑥ 使能 TX：**只置** CmdTxEnb（read-modify-write）。
+    //    历史上这里是整写 `CmdTxEnb`，理由是"RX 环属于第三跳"。W-R3 的
+    //    panic 路径要求"复位后既收又发"：若 RX 已经起来（CmdRxEnb=1），
+    //    整写会把 RX 停掉。改成置位后，单独跑 TX 时读回仍是 0x04，与
+    //    tx_hello 的实测一致（`chipcmd` 0x00->0x04），行为不变。
+    w8(R::ChipCmd, static_cast<uint8_t>(r8(R::ChipCmd) | D::CmdTxEnb));
 
     // ⑦ TxConfig = DMA burst | IFG | auto-fifo（rtl_set_tx_config_registers）。
     const uint32_t txcfg = (D::TX_DMA_BURST << D::TxDMAShift) |

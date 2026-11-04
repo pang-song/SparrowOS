@@ -187,10 +187,14 @@ loc_code_t rx_ring::start(const rx_config& cfg)
     (void)ctl_.r8(R::ChipCmd);   // PCI commit：读一个寄存器把上面的 MMIO 推下去
 
     // ④ **先使能、后配 RxConfig** —— 与 TX 相反，照 Linux `rtl_hw_start`。
-    //    这里只置 CmdRxEnb：本轮不武装 TX（TSAD 指向固件残值，置 TxEnb 会让
-    //    MAC 从随便什么地方取描述符）。TX 侧的对称先例：`tx_start` 只置 TxEnb。
+    //    这里只**置** CmdRxEnb（read-modify-write，不碰 CmdTxEnb）：本轮
+    //    本身不武装 TX（TSAD 指向固件残值，置 TxEnb 会让 MAC 从随便什么
+    //    地方取描述符）。但 W-R3（panic 路径）要求 RX 与 TX 能共用一个环集：
+    //    两个模块各自整写 ChipCmd 会互相把对方的使能位抹掉，所以从 2026-11-04
+    //    起两处都改成"置自己那一位"。单独跑 RX 时读回值仍是 0x08，与 W-R1
+    //    的实测一致（`chipcmd(0x00->0x08)`），行为不变。
     const uint32_t chipcmd_before = ctl_.r8(R::ChipCmd);
-    ctl_.w8(R::ChipCmd, static_cast<uint8_t>(D::CmdRxEnb));
+    ctl_.w8(R::ChipCmd, static_cast<uint8_t>(chipcmd_before | D::CmdRxEnb));
 
     // ⑤ RxConfig = rtl_init_rxcfg(VER_46)：40..52 分支 = 128B 中断合并 +
     //    multi + DMA burst + early off。中断位照抄（IntrMask=0 ⇒ 不会真来中断，
@@ -247,6 +251,29 @@ void rx_ring::stop()
     if (!ready_) return;
     ctl_.w8(R::ChipCmd, 0);
     (void)ctl_.r8(R::ChipCmd);   // 提交
+}
+
+uint32_t rx_ring::rearm()
+{
+    if (!ready_ || desc_ == nullptr) return 0;
+
+    // 顺序与 release_desc 一致：先清 opts2 → 屏障 → 最后写 opts1 的 OWN。
+    // 整环重写是**有意的**：复位边界上那些"MAC 写了一半"或"写完还没取"的
+    // 描述符，内容已经不可信；与其猜哪一条是干净的，不如全部重发。
+    uint32_t discarded = 0;
+    for (uint32_t i = 0; i < kDescCount; ++i) {
+        if ((desc_[i].opts1 & D::DescOwn) == 0) ++discarded;
+        desc_[i].opts2 = 0;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const uint32_t eor = (i == kDescCount - 1) ? D::RingEnd : 0u;
+        desc_[i].opts1 = D::DescOwn | eor | kBufBytes;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    cur_ = 0;
+    pass_ = 0;
+    frames_total_ = 0;
+    return discarded;
 }
 
 void rx_ring::release()
