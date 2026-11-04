@@ -49,6 +49,13 @@ r8169: tx_hello: verdict PASS (3/3 cycles, 30 frames sent, fw_ok=1,
    `delay_us` 的粒度放大（PHY 里的 1000 ms 等待实测 ≈1071 ms，存在 ~7% 偏差，
    但不足以解释 100 ms）。
 
+**候选 4 已按 W-T1 的首轮真机结果排除（2026-11-04）**：`clock_ruler` 用 TSC
+同时量 `delay_us`，秒级档位的偏差在 **ppm 量级**——`delay_us` 的问题是
+~10 µs 的粒度地板与每次 `now_us` 取值的 ~5 µs 常数开销，**不随 N 增长**。
+所以"1000 ms 实测 1071 ms"那 7% 不能归给时钟；要么是那一段等待循环本身的
+子步骤开销，要么另有机制。Q1 的候选缩小为 1/2/3（FIFO 门限、EEE、
+IFG/burst 组合）。读数见 `real_mechain_test` 的 clock_ruler 报告。
+
 **验证方法（可判定，按顺序做）**
 1. `tx_start` 后读 `MCU(0xd3)`，每 1 ms 采一次，记录 `TX_EMPTY(bit5)` 从 0
    到 1 的时刻；同时记录 `TxConfig.TXCFG_EMPTY(bit11)`。两者与 TxOK 的

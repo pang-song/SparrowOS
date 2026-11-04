@@ -79,6 +79,21 @@ public:
     void unmap_mmio(volatile void* va, uint64_t bytes) override;
 
     uint64_t now_us() override;
+
+    /**
+     * 忙等至少 us 微秒（不得睡眠）。
+     *
+     * 两条已实测的宏观时钟特性（2026-11-04 真机 ruler 首轮；读数在
+     * `real_mechain_test` 的报告里，本仓只记机制）：
+     *   · **速率准确**：长等待（秒级）的偏差在 ppm 量级，换算系数没问题；
+     *   · **但有固定开销**：一对 `now_us()` 取值本身 ≈5 µs，`delay_us()` 的
+     *     粒度地板 ≈10 µs（请求 1 µs 实际等 ~10 µs）。
+     *
+     * 由此两条纪律：
+     *   1. <100 µs 的等待**不得当测量值**（地板比它大一个数量级）；
+     *   2. 秒级等待只影响"超时是否触发"，不污染时间戳结论。
+     * 微观测量一律走 `fine_counter()` + `timing::ns_timer`，不要用本接口。
+     */
     void delay_us(uint64_t us) override;
 
     /// 微观时基（实验用；驱动超时仍走 now_us）。
