@@ -113,8 +113,8 @@ public:
     //   而描述符 `OWN` 永远不清 —— 门铃被完全忽略，四信号一个都不来。
     //   Linux 的固定顺序：`rtl_hw_reset` 清使能(:2676) → `rtl8169_init_phy`
     //   （含固件，:5037）→ `rtl_hw_start` 末尾才写 `CmdTxEnb|CmdRxEnb`(:4131)。
-    //   本驱动目前把这一步提前到了 PHY 之前；tx_hello 靠 send_frame 的两段式
-    //   恢复兜底 —— 那是补丁，不是契约（Q7 的裁定项）。
+    //   本驱动已按此顺序落地（daa3fb9）：tx_hello 每轮 phy_fw → 自协商/等链路
+    //   → hw_reset → tx_start；`send_frame` 的两段式自救同时删除（Q7 裁定）。
     //
     // MaxTxPacketSize 的 XID 分支（2026-11-04 静态关账，W-I5）
 
