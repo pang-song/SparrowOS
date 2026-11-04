@@ -11,6 +11,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "log/init_printk.h"
 #include "boot/panic_v2.h"         // g_panic_aps_launched（panic 世界分界线）
+#include "exec_env_detect.h"       // g_env / ENV_TCG（checkpoint 预算按环境放宽）
 
 /* ── 全局：x2APIC ID → gs_complex_t 映射表 ──────────────────────
  * 由 ap_init_one_by_one 的第一遍扫描分配，第二遍填值。
@@ -195,6 +196,18 @@ extern "C" KURD_t ap_init_one_by_one()
         ktime::microsecond_polling(1000);
     }
 
+    /* ── 每阶段 checkpoint 预算 ────────────────────────────────────
+     * 原值 1ms 是裸机量级。TCG 下 AP 从 SIPI 到 longmode_enter（ap_bootstrap_init
+     * 返回处）实测就压在 1ms 边界上：2026-11-04 取证中 BSP 报超时的同一瞬间
+     * success_word 已等于期望值（got == want），属「刚到」被误判成「没到」。
+     * BSP 一旦在此误判就 abort 整个 bring-up（后续 AP 不再 SIPI），
+     * create_first_kthread 再对未启动的 pid2 发 runaway IPI，100ms 无人消费 →
+     * panic kurd=0xd00000003000003f（reason=3 fly_ipi_send TIMEOUT）。
+     * TCG 的 vCPU 会被 -d in_asm 记录与宿主调度拖慢，故按 100x 放宽；
+     * 裸机维持原量级。init_finish 仍用 2s（覆盖 AP 全部初始化）。 */
+    const uint32_t stage_budget_us =
+        (g_env == ENV_TCG) ? 100000u : 1000u;
+
     /* ── Checkpoint 观察器枚举 ────────────────────────────────────── */
     enum ap_observe_once_result_t : uint8_t {
         WAIT_THAT_TIME,
@@ -241,6 +254,13 @@ extern "C" KURD_t ap_init_one_by_one()
             if (r == SUCCESS_THAT_TIME) return CHECKPOINT_SUCCESS;
             if (r == FAIL_THAT_TIME) { failer_dealing(); return CHECKPOINT_FAIL; }
         }
+        /* 迟到重检（与 ipi_wait_lo 的 R6「迟到消费重检」同款）：
+         * deadline 到期与 AP 写 checkpoint 可能只差几条指令。2026-11-04 TCG 取证
+         * 里出现「判定超时时 success_word 已经等于期望值」（got == want），
+         * 于是把健康的 AP 误判成失败、abort 掉全部 AP bring-up。到期后再观察一次。 */
+        auto r = observe(success_word);
+        if (r == SUCCESS_THAT_TIME) return CHECKPOINT_SUCCESS;
+        if (r == FAIL_THAT_TIME) { failer_dealing(); return CHECKPOINT_FAIL; }
         return CHECKPOINT_TIMEOUT;
     };
 
@@ -348,9 +368,9 @@ extern "C" KURD_t ap_init_one_by_one()
 
         x2apic::x2apic_driver::raw_send_ipi(icr_sipi);
 
-        /* realmode enter (1ms) — SIPI 可能未送达，超时则跳过此 AP */
+        /* realmode enter — SIPI 可能未送达，超时则跳过此 AP */
         {
-            auto st = wait_for_checkpoint(1000, observe_realmode, fail_dealing, pid);
+            auto st = wait_for_checkpoint(stage_budget_us, observe_realmode, fail_dealing, pid);
             if (st == CHECKPOINT_TIMEOUT) {
                 init_printk("APs_bringup: realmode timeout for APIC %u", (unsigned)proc.apicid);
                 ipi_fail_count++;
@@ -358,19 +378,31 @@ extern "C" KURD_t ap_init_one_by_one()
             }
         }
 
-        /* pemode enter (1ms) */
+        /* pemode enter */
         {
-            auto st = wait_for_checkpoint(1000, observe_pemode, pemode_fail_dealing, proc.apicid);
+            auto st = wait_for_checkpoint(stage_budget_us, observe_pemode, pemode_fail_dealing, proc.apicid);
             if (st == CHECKPOINT_FAIL  || st == CHECKPOINT_TIMEOUT) {
+                init_printk("APs_bringup: pemode %s for APIC %u (want=0x%lx got=0x%lx flags=0x%lx)",
+                            st == CHECKPOINT_FAIL ? "fail" : "timeout",
+                            (unsigned)proc.apicid,
+                            (unsigned long)proc.apicid,
+                            (unsigned long)pemode_enter_checkpoint.success_word,
+                            (unsigned long)pemode_enter_checkpoint.failure_flags);
                 fatal.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::FATAL_REASON::AP_STAGE_FAIL;
                 return fatal;
             }
         }
 
-        /* longmode enter (1ms) */
+        /* longmode enter */
         {
-            auto st = wait_for_checkpoint(1000, observe_longmode, fail_dealing, ~pid);
+            auto st = wait_for_checkpoint(stage_budget_us, observe_longmode, fail_dealing, ~pid);
             if (st == CHECKPOINT_FAIL  || st == CHECKPOINT_TIMEOUT) {
+                init_printk("APs_bringup: longmode %s for pid %u (want=0x%lx got=0x%lx flags=0x%lx)",
+                            st == CHECKPOINT_FAIL ? "fail" : "timeout",
+                            (unsigned)pid,
+                            (unsigned long)(uint32_t)~pid,
+                            (unsigned long)longmode_enter_checkpoint.success_word,
+                            (unsigned long)longmode_enter_checkpoint.failure_flags);
                 fatal.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::FATAL_REASON::AP_STAGE_FAIL;
                 return fatal;
             }
@@ -380,6 +412,12 @@ extern "C" KURD_t ap_init_one_by_one()
         {
             auto st = wait_for_checkpoint(2000000, observe_finish, fail_dealing, ~proc.apicid);
             if (st == CHECKPOINT_FAIL  || st == CHECKPOINT_TIMEOUT) {
+                init_printk("APs_bringup: init_finish %s for APIC %u (want=0x%lx got=0x%lx flags=0x%lx)",
+                            st == CHECKPOINT_FAIL ? "fail" : "timeout",
+                            (unsigned)proc.apicid,
+                            (unsigned long)(uint32_t)~proc.apicid,
+                            (unsigned long)init_finish_checkpoint.success_word,
+                            (unsigned long)init_finish_checkpoint.failure_flags);
                 fatal.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::FATAL_REASON::AP_STAGE_FAIL;
                 return fatal;
             }
