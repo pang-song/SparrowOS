@@ -83,17 +83,29 @@ uint16_t rd16(const volatile uint8_t* p, uint32_t off)
 }
 
 /// 一帧的四个"首次可见"时刻（ns，相对本帧计时起点；0xFFFF... = 没看到）。
+/**
+ * 一帧的观测结果（时刻都是 ns，相对本帧计时起点）。
+ *
+ * 为什么 `MCU.TX_EMPTY` / `TXCFG_EMPTY` 要看**先 busy 再 empty**：
+ * 空闲时这两位本来就是 1（FIFO 空的），门铃后立刻读也是 1 —— 直接记
+ * "首次为 1"永远得到 0 ns，毫无信息量。有意义的量是"先看到 0（忙）、
+ * 再看到 1（排空）"，才是真正的排空时刻。
+ */
 struct frame_trace {
-    uint64_t doorbell = timing::ns_timer::invalid;  // 门铃写下去之后的时刻
-    uint64_t txok = timing::ns_timer::invalid;      // IntrStatus.TxOK 首次置起
-    uint64_t own = timing::ns_timer::invalid;       // 描述符 OWN 首次看到被清
-    uint64_t tx_empty = timing::ns_timer::invalid;  // MCU.TX_EMPTY 首次为 1
-    uint64_t cfg_empty = timing::ns_timer::invalid; // TxConfig.TXCFG_EMPTY 首次为 1
+    uint64_t doorbell = timing::ns_timer::invalid;   // 门铃写下去之后的时刻
+    uint64_t txok = timing::ns_timer::invalid;       // IntrStatus.TxOK 首次置起
+    uint64_t own = timing::ns_timer::invalid;        // 描述符 OWN 首次看到被清
+    uint64_t tx_empty = timing::ns_timer::invalid;   // MCU.TX_EMPTY：忙过之后回到 1
+    uint64_t cfg_empty = timing::ns_timer::invalid;  // TXCFG_EMPTY：忙过之后回到 1
+    bool     mcu_busy = false;    // 见过 MCU.TX_EMPTY == 0
+    bool     cfg_busy = false;    // 见过 TxConfig.TXCFG_EMPTY == 0
+    uint32_t iters = 0;           // 本轮询循环跑了几圈（换算"每圈多少 ns"）
     bool     timed_out = false;
     uint16_t intr_at_end = 0;
     uint8_t  mcu_at_end = 0;
     uint32_t txcfg_at_end = 0;
     uint32_t opts1_at_end = 0;
+    uint8_t  chipcmd_at_end = 0;
 };
 
 void sort_u64(uint64_t* a, uint32_t n)
@@ -296,9 +308,10 @@ bool tx_timeline(mmu_partition& mmio_partition)
     // 编程顺序与 controller::tx_start 完全一致（差别只是环是我们自己分配的）。
     const uint32_t xid = D::xid_from_txconfig(ctl.r32(R::TxConfig));
     ctl.w8(R::Cfg9346, static_cast<uint8_t>(D::Cfg9346_Unlock));
-    if (ctl.r8(R::Cfg9346) != static_cast<uint8_t>(D::Cfg9346_Unlock)) {
-        host.log(log_level::error, "tx_timeline: Cfg9346 unlock failed");
-    }
+    // 回读只记录、不作判据：真机上回读值不是 0xc0（芯片对这位的实现与
+    // 直觉不一致），但紧接着的 MaxTxPacketSize 写确实生效了 ——
+    // 用回读值判"解锁失败"会给出假警报（2026-11-04 首轮就是这么误报的）。
+    const uint8_t cfg9346_after_unlock = ctl.r8(R::Cfg9346);
     const uint8_t maxpkt_before = ctl.r8(R::MaxTxPacketSize);
     if (D::is_8168evl_up(xid)) {
         ctl.w8(R::MaxTxPacketSize, static_cast<uint8_t>(D::EarlySize));
@@ -327,12 +340,13 @@ bool tx_timeline(mmu_partition& mmio_partition)
 
     host.log(log_level::info,
              "tx_timeline: setup xid=0x%x maxpkt=0x%02x->0x%02x tsad=0x%lx "
-             "txconfig=0x%08x chipcmd=0x%02x",
+             "txconfig=0x%08x chipcmd=0x%02x cfg9346_readback=0x%02x",
              static_cast<unsigned>(xid), static_cast<unsigned>(maxpkt_before),
              static_cast<unsigned>(ctl.r8(R::MaxTxPacketSize)),
              static_cast<unsigned long>(ring.pa),
              static_cast<unsigned>(txcfg),
-             static_cast<unsigned>(ctl.r8(R::ChipCmd)));
+             static_cast<unsigned>(ctl.r8(R::ChipCmd)),
+             static_cast<unsigned>(cfg9346_after_unlock));
 
     // ── 3. PHY bring-up（与 tx_hello 同路径；不 settle）────────────
     phy p(host, ctl);
@@ -358,6 +372,29 @@ bool tx_timeline(mmu_partition& mmio_partition)
                  static_cast<unsigned>(mac_phys),
                  static_cast<unsigned long>(prc));
         if (!link || prc != 0) ok = false;
+    }
+
+    // ── 3b. 重新武装 TX 引擎（本轮首测的关键发现）─────────────────
+    // 首次门铃**什么都不会发生**：真机上此时 ChipCmd=0x04、描述符 OWN=1，
+    // 但 MAC 不取描述符；tx_hello 的历史日志显示它每一轮的第一帧都要靠
+    // "recovery stage 2"（ChipCmd 关→开 + 重敲门铃）才动起来，且当时
+    // TxDescUnavail=0、IntrStatus 只有 LinkChg。也就是说：PHY 固件/自协商
+    // 过程中 MAC 的 TX 状态机被复位过，CmdTxEnb 需要**重新来一次 0→1 边沿**
+    // 才真正武装。本实验把这一步显式化并**放在测量之外**，否则每帧都要靠
+    // 自救，时间线就不是"自然状态"了。
+    if (ok) {
+        const uint8_t cmd_before_arm = ctl.r8(R::ChipCmd);
+        const uint16_t intr_before_arm = ctl.r16(R::IntrStatus);
+        ctl.w8(R::ChipCmd, 0);
+        (void)ctl.r8(R::ChipCmd);
+        ctl.w8(R::ChipCmd, static_cast<uint8_t>(D::CmdTxEnb));
+        (void)ctl.r8(R::ChipCmd);
+        host.log(log_level::info,
+                 "tx_timeline: re-armed TX engine (chipcmd 0x%02x->0x%02x, "
+                 "intr_before=0x%04x) — 首帧门铃前必须走这一次 0→1 边沿",
+                 static_cast<unsigned>(cmd_before_arm),
+                 static_cast<unsigned>(ctl.r8(R::ChipCmd)),
+                 static_cast<unsigned>(intr_before_arm));
     }
 
     // ── 4. W-W1 基线 + W-C1 主循环 ────────────────────────────
@@ -406,8 +443,9 @@ bool tx_timeline(mmu_partition& mmio_partition)
     uint64_t s_own[kFrames];
     uint64_t s_txempty[kFrames];
     uint64_t s_cfgempty[kFrames];
-    uint32_t n_ok = 0;
-    uint32_t n_timeout = 0;
+    uint32_t n_ok = 0;        // 两个决策性信号都到齐的帧（txok + own）
+    uint32_t n_timeout = 0;   // 预算内什么都没到
+    uint32_t n_txok = 0, n_own = 0, n_te = 0, n_ce = 0;
 
     for (uint32_t i = 0; i < kFrames; ++i) {
         const uint32_t idx = i & 0xFFu;                   // 环有 256 槽
@@ -433,8 +471,14 @@ bool tx_timeline(mmu_partition& mmio_partition)
         ctl.w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
         tr.doorbell = timer.count();
 
+        // 超时判定每 32 圈才看一次 now_us()：W-T1 已量到一次 now_us 取值
+        // 约 5 µs，每圈都读会把轮询周期从 ~6 µs 拖到 ~11 µs，直接把
+        // µs 级的事件顺序糊掉。32 圈 ≈ 200 µs 的判定粒度，配 500 ms 预算
+        // 完全够用。
         const uint64_t t_start_us = host.now_us();
+        uint32_t since_check = 0;
         for (;;) {
+            ++tr.iters;
             const uint32_t o1 = dd->opts1;
             const uint16_t intr = ctl.r16(R::IntrStatus);
             const uint8_t mcu = ctl.r8(R::MCU);
@@ -449,12 +493,16 @@ bool tx_timeline(mmu_partition& mmio_partition)
                 tr.txok = timer.count();
             if (tr.own == timing::ns_timer::invalid && (o1 & D::DescOwn) == 0)
                 tr.own = timer.count();
-            if (tr.tx_empty == timing::ns_timer::invalid &&
-                (mcu & D::TX_EMPTY) != 0)
+            if ((mcu & D::TX_EMPTY) == 0) {
+                tr.mcu_busy = true;          // FIFO 里还有东西 = 真的在发
+            } else if (tr.mcu_busy && tr.tx_empty == timing::ns_timer::invalid) {
                 tr.tx_empty = timer.count();
-            if (tr.cfg_empty == timing::ns_timer::invalid &&
-                (tc & D::TXCFG_EMPTY) != 0)
+            }
+            if ((tc & D::TXCFG_EMPTY) == 0) {
+                tr.cfg_busy = true;
+            } else if (tr.cfg_busy && tr.cfg_empty == timing::ns_timer::invalid) {
                 tr.cfg_empty = timer.count();
+            }
 
             const bool all =
                 tr.txok != timing::ns_timer::invalid &&
@@ -463,10 +511,22 @@ bool tx_timeline(mmu_partition& mmio_partition)
                 tr.cfg_empty != timing::ns_timer::invalid;
             if (all) break;
 
-            if (host.now_us() - t_start_us >= kFrameBudgetUs) {
-                tr.timed_out = true;
-                break;
+            // 收手条件：两个"决策性"信号都到了，再给 20 ms 让 FIFO 那两位
+            // 也有机会翻转；到点就收，避免"某位根本不会翻"把每帧拖满预算。
+            if (++since_check >= 32u) {
+                since_check = 0;
+                const uint64_t elapsed = host.now_us() - t_start_us;
+                // 两个决策性信号都到了 → 再给 20 ms 让 FIFO 那两位翻完就收手。
+                if (tr.txok != timing::ns_timer::invalid &&
+                    tr.own != timing::ns_timer::invalid && elapsed >= 20000u) {
+                    break;
+                }
+                if (elapsed >= kFrameBudgetUs) {
+                    tr.timed_out = true;
+                    break;
+                }
             }
+
         }
 
         (void)timer.halt();   // 冻结：本帧的计数窗口到此为止（下帧重新 start）
@@ -475,16 +535,21 @@ bool tx_timeline(mmu_partition& mmio_partition)
         // mask 的每一位 = 该信号本次是否出现过（bit0 门铃 / 1 TxOK / 2 OWN /
         // 3 MCU.TX_EMPTY / 4 TXCFG_EMPTY）—— 没出现的位对应数字是 0，
         // 必须靠 mask 区分"0 ns"与"没看到"。
+        tr.chipcmd_at_end = ctl.r8(R::ChipCmd);
+        // mask：bit0 门铃 / 1 TxOK / 2 OWN 清 / 3 MCU 曾忙 / 4 MCU 回空 /
+        //       5 TXCFG 曾忙 / 6 TXCFG 回空
         const uint32_t mask =
             (tr.doorbell != timing::ns_timer::invalid ? 0x01u : 0u) |
             (tr.txok != timing::ns_timer::invalid ? 0x02u : 0u) |
             (tr.own != timing::ns_timer::invalid ? 0x04u : 0u) |
-            (tr.tx_empty != timing::ns_timer::invalid ? 0x08u : 0u) |
-            (tr.cfg_empty != timing::ns_timer::invalid ? 0x10u : 0u);
+            (tr.mcu_busy ? 0x08u : 0u) |
+            (tr.tx_empty != timing::ns_timer::invalid ? 0x10u : 0u) |
+            (tr.cfg_busy ? 0x20u : 0u) |
+            (tr.cfg_empty != timing::ns_timer::invalid ? 0x40u : 0u);
         host.log(tr.timed_out ? log_level::warn : log_level::info,
                  "tx_timeline.frame: i=%u mask=0x%02x doorbell=%lu txok=%lu "
                  "own=%lu txempty=%lu cfgempty=%lu intr=0x%04x mcu=0x%02x "
-                 "txcfg=0x%08x opts1=0x%08x",
+                 "txcfg=0x%08x opts1=0x%08x chipcmd=0x%02x iters=%u",
                  static_cast<unsigned>(i), static_cast<unsigned>(mask),
                  static_cast<unsigned long>(
                      tr.doorbell == timing::ns_timer::invalid ? 0 : tr.doorbell),
@@ -499,19 +564,27 @@ bool tx_timeline(mmu_partition& mmio_partition)
                  static_cast<unsigned>(tr.intr_at_end),
                  static_cast<unsigned>(tr.mcu_at_end),
                  static_cast<unsigned>(tr.txcfg_at_end),
-                 static_cast<unsigned>(tr.opts1_at_end));
+                 static_cast<unsigned>(tr.opts1_at_end),
+                 static_cast<unsigned>(tr.chipcmd_at_end),
+                 static_cast<unsigned>(tr.iters));
+
+        // 每个信号各自入自己的数组：某一位没出现时不能拿 0 去污染分布。
+        if (tr.doorbell != timing::ns_timer::invalid)
+            s_doorbell[n_ok] = tr.doorbell;
+        if (tr.txok != timing::ns_timer::invalid) s_txok[n_txok++] = tr.txok;
+        if (tr.own != timing::ns_timer::invalid) s_own[n_own++] = tr.own;
+        if (tr.tx_empty != timing::ns_timer::invalid)
+            s_txempty[n_te++] = tr.tx_empty;
+        if (tr.cfg_empty != timing::ns_timer::invalid)
+            s_cfgempty[n_ce++] = tr.cfg_empty;
 
         if (tr.timed_out) {
             ++n_timeout;
-            // 超时样本不进分布：它没有"首次可见时刻"，进去会把中位数带歪。
-            ctl.w16(R::IntrStatus, 0xFFFF);   // 收尾清挂起位
+            // 超时样本不进任何分布：它没有"首次可见时刻"，进去会把中位数带歪。
+            ctl.w16(R::IntrStatus, 0xFFFF);
             ctl.w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
-        } else {
-            s_doorbell[n_ok] = tr.doorbell;
-            s_txok[n_ok] = tr.txok;
-            s_own[n_ok] = tr.own;
-            s_txempty[n_ok] = tr.tx_empty;
-            s_cfgempty[n_ok] = tr.cfg_empty;
+        } else if (tr.txok != timing::ns_timer::invalid &&
+                   tr.own != timing::ns_timer::invalid) {
             ++n_ok;
         }
 
@@ -530,10 +603,10 @@ bool tx_timeline(mmu_partition& mmio_partition)
 
     // 分布：门铃本身（写 MMIO 的代价）+ 三路完成信号 + 一个组合视图。
     log_dist(host, "doorbell_write_ns", s_doorbell, n_ok);
-    log_dist(host, "txok_since_start_ns", s_txok, n_ok);
-    log_dist(host, "own_clear_since_start_ns", s_own, n_ok);
-    log_dist(host, "mcu_txempty_since_start_ns", s_txempty, n_ok);
-    log_dist(host, "txcfg_empty_since_start_ns", s_cfgempty, n_ok);
+    log_dist(host, "txok_since_start_ns", s_txok, n_txok);
+    log_dist(host, "own_clear_since_start_ns", s_own, n_own);
+    log_dist(host, "mcu_txempty_after_busy_ns", s_txempty, n_te);
+    log_dist(host, "txcfg_empty_after_busy_ns", s_cfgempty, n_ce);
 
     // ── 5. W-W1 收尾 dump 与对账 ──────────────────────────────
     const bool rmon_ok2 = rmon_dump(host, ctl, rmon, "after");
