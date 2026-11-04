@@ -60,6 +60,16 @@ constexpr uint32_t kTxNormalLen = 60;
 constexpr uint32_t kTxJumboFrames = 3;
 constexpr uint32_t kTxTimeoutUs = 300000;
 
+/// 窗口开始前排空 settle 期间攒下的帧（不统计），否则 RMON 增量会比
+/// 描述符数小 —— 那些帧的计数在基线之前，看起来像"设备漏记"。
+class discard_sink : public r8169::rx_consumer {
+public:
+    void on_frame(const r8169::rx_frame_info&) override { ++n_; }
+    uint32_t n() const { return n_; }
+private:
+    uint32_t n_ = 0;
+};
+
 struct cls_count {
     uint32_t got = 0;
     uint32_t len_min = 0xFFFFu;
@@ -253,6 +263,17 @@ bool jumbo(mmu_partition& mmio_partition)
 
     // ── 1. RX 窗口：B / L / J ──
     jumbo_collector col;
+    discard_sink discard;
+    if (ok) {
+        for (;;) {
+            if (rx.poll(kPollBudget, discard) == 0) break;
+        }
+        if (discard.n() != 0) {
+            init_printk("r8169: jumbo: drained %u frame(s) settled before "
+                        "baseline (not counted)",
+                        static_cast<unsigned>(discard.n()));
+        }
+    }
     rmon_snapshot rx_before{};
     if (ok && rmon_base != nullptr) {
         (void)rmon_dump(host, ctl, rmon, "jumbo", "rx-before");
@@ -364,6 +385,7 @@ bool jumbo(mmu_partition& mmio_partition)
         rx.release();
         ctl.tx_release();
     }
+    if (rmon.valid()) host.dma_free(rmon);   // 忘释放的指纹：leaked resources
     release_ecam(host, &d);
 
     const uint32_t live_dma = host.live_dma_allocations();
