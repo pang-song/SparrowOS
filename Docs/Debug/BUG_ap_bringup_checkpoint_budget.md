@@ -1,6 +1,7 @@
 # BUG：AP 引导 checkpoint 1ms 预算把「刚到」判成「没到」→ 半 SMP → panic
 
-> 状态：**已修复**（修复见本文件同一 commit；只改 `APs_bringup.cpp`）
+> 状态：**已修复**（修复跨 3 笔：596b754 初修 → 宽限统一 → 失败立即停机；
+> 只改 `APs_bringup.cpp` 与本档案）
 > 发现：2026-11-04 TCG（`-smp 6`，默认拓扑）启动偶发 PANIC
 > 症状：`will: create_first_kthread: AP start failed kurd=0xd0000000300003f`
 > 关联：`Docs/Debug/BUG_ap_cr0_cpuid_shift_count.md`（另一个 AP 引导事故，
@@ -101,8 +102,12 @@ AP1 在 1ms deadline 后几十 µs 才写 longmode_enter_checkpoint
 
 只动 `src/arch/x86_64/Processor/APs_bringup.cpp`：
 
-1. **每阶段预算按环境放宽**：`stage_budget_us = (g_env == ENV_TCG) ? 100000 : 1000`，
-   用于 realmode / pemode / longmode 三跳；`init_finish` 维持 2s。裸机行为不变。
+1. **每阶段预算统一放宽到 100ms（所有环境，2026-11-04 设计方定）**：
+   `stage_budget_us = 100000`，用于 realmode / pemode / longmode 三跳；
+   `init_finish` 维持 2s。宽限**不做环境分叉**——健康 AP 到岗是 µs 量级，
+   放宽只影响失败判定延迟；裸机冷启动同样不该被 1ms 误判；分叉会产生
+   「TCG 绿、裸机红」的差异。初版曾写成 `(g_env == ENV_TCG) ? 100000 : 1000`，
+   按设计方裁定的「所有环境的测试宽限」统一掉了。
 2. **到期后迟到重检**：`wait_for_checkpoint()` 在 deadline 循环退出后再 `observe()`
    一次（与 `ipi_wait_lo()` 的 R6「迟到消费重检」同款），把「deadline 与写入只差
    几条指令」的边界竞态关掉。

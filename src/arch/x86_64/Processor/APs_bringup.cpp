@@ -11,7 +11,6 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "log/init_printk.h"
 #include "boot/panic_v2.h"         // g_panic_aps_launched（panic 世界分界线）
-#include "exec_env_detect.h"       // g_env / ENV_TCG（checkpoint 预算按环境放宽）
 
 /* ── 全局：x2APIC ID → gs_complex_t 映射表 ──────────────────────
  * 由 ap_init_one_by_one 的第一遍扫描分配，第二遍填值。
@@ -196,17 +195,17 @@ extern "C" KURD_t ap_init_one_by_one()
         ktime::microsecond_polling(1000);
     }
 
-    /* ── 每阶段 checkpoint 预算 ────────────────────────────────────
-     * 原值 1ms 是裸机量级。TCG 下 AP 从 SIPI 到 longmode_enter（ap_bootstrap_init
-     * 返回处）实测就压在 1ms 边界上：2026-11-04 取证中 BSP 报超时的同一瞬间
-     * success_word 已等于期望值（got == want），属「刚到」被误判成「没到」。
-     * BSP 一旦在此误判就 abort 整个 bring-up（后续 AP 不再 SIPI），
-     * create_first_kthread 再对未启动的 pid2 发 runaway IPI，100ms 无人消费 →
-     * panic kurd=0xd00000003000003f（reason=3 fly_ipi_send TIMEOUT）。
-     * TCG 的 vCPU 会被 -d in_asm 记录与宿主调度拖慢，故按 100x 放宽；
-     * 裸机维持原量级。init_finish 仍用 2s（覆盖 AP 全部初始化）。 */
-    const uint32_t stage_budget_us =
-        (g_env == ENV_TCG) ? 100000u : 1000u;
+    /* ── 每阶段 checkpoint 预算（全环境统一，2026-11-04 设计方定） ──────
+     * 原值 1ms 是裸机量级。TCG 下 AP 从 SIPI 到 longmode_enter 实测就压在
+     * 1ms 边界上：BSP 报超时的同一瞬间 success_word 已等于期望值（got ==
+     * want），属「刚到」被误判成「没到」；误判即 abort 全部 bring-up。
+     * 设计方裁定：宽限**不做环境分叉**，所有环境统一 100ms。理由：
+     *   · 健康 AP 各阶段到岗是 µs 量级，放宽只影响「失败判定延迟」，不影响
+     *     正常启动耗时；
+     *   · 裸机冷启动（固件慢、SMT 兄弟核争抢）同样不该被 1ms 误判；
+     *   · 环境分叉会产生「TCG 绿、裸机红」这类难以复现的差异。
+     * init_finish 仍用 2s（覆盖 AP 全部初始化，与阶段预算量纲不同）。 */
+    constexpr uint32_t stage_budget_us = 100000;   // 100ms，所有环境
 
     /* ── Checkpoint 观察器枚举 ────────────────────────────────────── */
     enum ap_observe_once_result_t : uint8_t {
