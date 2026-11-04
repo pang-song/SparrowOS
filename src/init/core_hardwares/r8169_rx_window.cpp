@@ -127,7 +127,6 @@ class collector : public r8169::rx_consumer {
 public:
     explicit collector(r8169::platform& plat) : plat_(plat) {}
 
-    void begin_pass() { n_in_pass_ = 0; }
 
     void on_frame(const r8169::rx_frame_info& f) override
     {
@@ -211,24 +210,32 @@ public:
         else             ++st.len_bad;
         st.err_mask |= err;
 
-        if (frames_ <= kMaxSamples) {
-            sample& s = samples_[frames_ - 1];
+        // 只有"我们的帧"才占 sample 槽位。对端主机自己会在这根线上发
+        // IPv6/MLD/mDNS（foreign），它们不是激励，不能把样本槽吃光。
+        ++own_frames_;
+        if (own_frames_ <= kMaxSamples) {
+            sample& s = samples_[own_frames_ - 1];
             s.cls = probe->cls;
             s.seq = probe->seq;
             s.t_send_ns = probe->t_send_ns;
             s.t_recv_us = t_recv;
-            s.pass = pass_marks_;
+            s.pass = pass_id_;
             s.n_in_pass = n_in_pass_;
         }
     }
 
-    /// 每个 poll() 之前调用：把本圈编号固定下来（poll 内部会在结束时自增）。
-    void mark_pass(uint32_t pass) { pass_marks_ = pass; }
+    /// 每个 poll() 之前调用：固定本圈编号（poll 内部结束时才自增）+ 清零本圈计数。
+    void begin_pass(uint32_t pass)
+    {
+        pass_id_ = pass;
+        n_in_pass_ = 0;
+    }
 
     const class_stat& stat(uint32_t i) const { return stats_[i]; }
     const class_stat* stat_base() const { return stats_; }
     const sample& sample_at(uint32_t i) const { return samples_[i]; }
     uint32_t frames() const { return frames_; }
+    uint32_t own_frames() const { return own_frames_; }
     uint32_t max_in_pass() const { return max_in_pass_; }
     uint32_t multi_pass_frames() const { return multi_pass_frames_; }
     uint32_t foreign() const { return foreign_; }
@@ -249,7 +256,8 @@ private:
     r8169::platform& plat_;
     class_stat stats_[kClassCount]{};
     sample     samples_[kMaxSamples]{};
-    uint32_t frames_ = 0;
+    uint32_t frames_ = 0;        ///< 描述符取到的全部帧（含 foreign）
+    uint32_t own_frames_ = 0;    ///< 其中真的是我们 ^RXW2^ 帧
     uint32_t n_in_pass_ = 0;
     uint32_t max_in_pass_ = 0;
     uint32_t multi_pass_frames_ = 0;
@@ -257,7 +265,7 @@ private:
     uint32_t too_short_ = 0;
     uint32_t bad_ver_ = 0;
     uint32_t bad_class_ = 0;
-    uint32_t pass_marks_ = 0;
+    uint32_t pass_id_ = 0;
     uint64_t t_first_us_ = 0;
 };
 
@@ -406,7 +414,7 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
 
         // ── 3. 等第一帧（≤ kStimulusTimeoutMs），拿到后开固定窗口 ──
         while (ok) {
-            col.mark_pass(rx.pass_index());
+            col.begin_pass(rx.pass_index() + 1);
             (void)rx.poll(kPollBudget, col);
             const uint64_t now_us = host.now_us();
 
@@ -503,7 +511,7 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
                                                     : 0ull));
     }
 
-    for (uint32_t i = 0; i < kMaxSamples && i < col.frames(); ++i) {
+    for (uint32_t i = 0; i < kMaxSamples && i < col.own_frames(); ++i) {
         const sample& s = col.sample_at(i);
         init_printk("r8169: rx: sample[%u] cls=%c seq=%u t_send_ns=%lu "
                     "t_recv_us=%lu pass=%lu n_in_pass=%lu",
@@ -540,7 +548,7 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
                          (!is_base || (required_missing == 0 && fcs_ok &&
                                        err_frames == 0));
 
-    init_printk("r8169: rx: verdict %s (variant=%s link=%u frames=%lu "
+    init_printk("r8169: rx: verdict %s (variant=%s link=%u frames=%lu own=%lu "
                 "classes=%u/%u required_missing=%u fcs=%s err=0x%03lx "
                 "stimulus_timeout=%u max_in_pass=%lu multi_pass_frames=%lu "
                 "foreign=%lu short=%lu clean=%lu)",
@@ -548,6 +556,7 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
                 cfg->name,
                 link ? 1u : 0u,
                 static_cast<unsigned long>(col.frames()),
+                static_cast<unsigned long>(col.own_frames()),
                 static_cast<unsigned>(count_classes_with_frames(col.stat_base())),
                 static_cast<unsigned>(is_base ? 4u : 0u),
                 static_cast<unsigned>(required_missing),
