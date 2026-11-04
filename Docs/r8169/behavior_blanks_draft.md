@@ -624,6 +624,14 @@
 `src/init/core_hardwares/r8169_jumbo.cpp`，门禁
 `init.leave_with_log.r8169_jumbo`（默认关）。
 
+> **结题（2026-11-04 真机 `verdict PASS`）**：RX 收到 J 类
+> `len=9018/9018`（= 9014 线上 + 4 B FCS）、无错误位，B(64)/L(1518) 同时
+> 收到作对照；TX 4/4（1×60 + 3×9014），RMON `tx_packets` +4、
+> `tx_errors` 0；对端 `spdb_rx.py` 确认收到 6 帧 9014 B（两轮）。
+> **机制**：整轮没有为巨帧写任何寄存器（`RxMaxSize` 仍 16384、
+> `MaxTxPacketSize` 仍 0x27、`TxConfig`/`RxConfig` 未动）⇒ "9K 巨帧免费"
+> 由静态推断升级为真机事实；FCS 口径在 9K 尺度同样成立（9014→9018）。
+
 ### 2.9 环境与降级
 
 #### W-E1 HPET 不可用时的行为边界

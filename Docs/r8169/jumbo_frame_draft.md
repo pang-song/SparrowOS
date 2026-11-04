@@ -1,8 +1,9 @@
 # 9K 巨帧收发（W-J1）设计草案
 
 > 最终版 — 2026-11-04
-> 状态：代码落地（`r8169_jumbo.{h,cpp}` + 门禁 `init.leave_with_log.r8169_jumbo`），
-> 等真机跑。机制结论在跑完之后回填 `behavior_blanks_draft.md`。
+> 状态：**真机验证通过**（2026-11-04 22:48，`verdict PASS`，两轮；机器读数在
+> `real_mechain_test/logs/20261104-2246_lpvice_jumbo.md`）。代码
+> `r8169_jumbo.{h,cpp}` + 门禁 `init.leave_with_log.r8169_jumbo`。
 
 ---
 
@@ -92,7 +93,31 @@ sudo python3 tools/spdb_rx.py --iface enp0s31f6 2>&1 \
      | tee -a /mnt/huge_data/sparrowOS_logs/LpVice_pkgs/rx_jumbo_from_sut.log
 ```
 
-## 6. 待定
+## 6. 结题（2026-11-04 真机）
+
+两轮都命中，第二轮（修掉首轮的收尾口径后）干净 PASS：
+
+| 方向 | 读数 |
+|---|---|
+| RX | `J got=5 len=9018/9018 lenbad=0 err=0`；`B` 64、`L` 1518 同时收到 |
+| RX 对账 | RMON `rx_packets` +31 == 描述符 31（先排空 settle backlog 后取基线） |
+| TX | 4/4 帧（1×60 + 3×9014），RMON `tx_packets` +4、`tx_errors` 0 |
+| 对端（人肉） | `spdb_rx.py` 收到 `src=30:d0:42:34:de:a5`：2×60 B + **6×9014 B**（两轮），payload `TJ9K0/1/2` |
+
+**机制结论**：
+
+1. **"9K 巨帧免费"由推断升级为事实**：整轮实验没有为巨帧写任何寄存器 ——
+   `RxMaxSize` 仍是 16384、`MaxTxPacketSize` 仍是 `0x27`（`EarlySize`，
+   与 60 B 帧时一致），`TxConfig`/`RxConfig` 未变。VER_46 的
+   `rtl_jumbo_config()` default 分支"什么都不配"在真机上成立；
+2. **长度口径在 9K 尺度同样成立**：线上 9014 → SUT 读 **9018**（+4 B FCS），
+   与 W-R1 在 60/1514 上量到的一致，没有"大帧就不含 FCS"这种特例；
+3. **TX 帧缓冲 16 KiB 够用且是唯一路径**：`send_frame` 对 60 B 与 9014 B
+   走同一份代码、同一块缓冲，没有巨帧专用分支；
+4. **对端 I219 能吃 9014 B**（MTU 9000、CRC stripping 默认开），所以
+   `mac_set` 两端对巨帧没有"硬件不兼容"问题 —— 上限只是 MTU 数值。
+
+## 7. 待定
 
 - 9194（芯片上限）没测，受对端网卡限制；
 - 巨帧下的 `TxConfig` / FIFO 门限（台账 Q3 3.2 未移植）是否影响吞吐 —— 本实验
