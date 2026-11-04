@@ -249,6 +249,13 @@ loc_code_t controller::tx_start()
     // ⑧ 轮询模型：中断全屏蔽（IntrStatus 仍可读，W1C 不清）。
     w16(R::IntrMask, 0x0000);
 
+    // ⑨ 清掉所有挂起位（W1C = 写 1 清零）。
+    //    为什么必须做：上面 ChipCmd.CmdTxEnb 是在**空环**上置起的，芯片此刻
+    //    去取描述符会看到 OWN=0，于是置 TxDescUnavail 并把 TX DMA 停下；
+    //    真机实测（LpVice 2026-11-04）这个挂起位如果不 W1C 清掉，后续
+    //    TxPoll 门铃不会把引擎重新拉起来——现象就是“OWN 永远不清”。
+    w16(R::IntrStatus, 0xFFFF);
+
     plat_.log(log_level::info,
               "tx: start xid=0x%x evl_up=%u maxpkt 0x%02x->0x%02x "
               "tsad=0x%lx txconfig=0x%08x chipcmd=0x%02x",
@@ -296,7 +303,16 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
     w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
 
     // ④ 轮询 DescOwn 被硬件清掉 = 这一帧 DMA 完成。
+    //
+    //   两段式恢复（真机 2026-11-04 实测：先置 CmdTxEnb 时环是空的，芯片
+    //   取描述符看到 OWN=0 → 置 TxDescUnavail 并把 TX DMA 停下；此后光敲门铃
+    //   起不来，必须先把挂起位 W1C 清掉）：
+    //     stage 0：首次门铃（已在上一步写过 TxPoll）
+    //     stage 1：2 ms 后仍卡住且 TxDescUnavail 挂着 → W1C 清 + 再敲门铃
+    //     stage 2：4 ms 后仍卡住 → 关再开 ChipCmd.CmdTxEnb + 再敲门铃
+    //   每一步都打日志，哪种动作有效在真机日志里一眼可见。
     const uint64_t start = plat_.now_us();
+    uint32_t stage = 0;
     for (;;) {
         const uint32_t st = d->opts1;
         if ((st & D::DescOwn) == 0) {
@@ -310,19 +326,105 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
                           static_cast<unsigned>(intr));
                 return SRC_LOC();
             }
+            if (stage != 0) {
+                plat_.log(log_level::info,
+                          "tx: frame %u completed after recovery stage %u",
+                          static_cast<unsigned>(idx),
+                          static_cast<unsigned>(stage));
+            }
             ++tx_frames_sent_;
             tx_cur_ = idx + 1u;
             return 0;
         }
-        if ((plat_.now_us() - start) >= timeout_us) {
+
+        const uint64_t now = plat_.now_us();
+        const uint64_t waited = now - start;
+
+        if (stage == 0 && waited >= kTxFirstDoorbellUs) {
+            stage = 1;
+            const uint16_t intr = r16(R::IntrStatus);
+            plat_.log(log_level::info,
+                      "tx: frame %u: still owned after %u us "
+                      "(intr=0x%04x txdescunavail=%u) — recovery A: "
+                      "W1C clear + re-ring",
+                      static_cast<unsigned>(idx),
+                      static_cast<unsigned>(kTxFirstDoorbellUs),
+                      static_cast<unsigned>(intr),
+                      ((intr & D::TxDescUnavail) != 0) ? 1u : 0u);
+            w16(R::IntrStatus, static_cast<uint16_t>(D::TxDescUnavail));
+            w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
+        } else if (stage == 1 && waited >= kTxSecondRecoveryUs) {
+            stage = 2;
+            plat_.log(log_level::info,
+                      "tx: frame %u: still owned after %u us — recovery B: "
+                      "toggle ChipCmd.CmdTxEnb + re-ring "
+                      "(chipcmd=0x%02x intr=0x%04x)",
+                      static_cast<unsigned>(idx),
+                      static_cast<unsigned>(kTxSecondRecoveryUs),
+                      static_cast<unsigned>(r8(R::ChipCmd)),
+                      static_cast<unsigned>(r16(R::IntrStatus)));
+            w8(R::ChipCmd, 0);
+            (void)r8(R::ChipCmd);
+            w8(R::ChipCmd, static_cast<uint8_t>(D::CmdTxEnb));
+            w16(R::IntrStatus, static_cast<uint16_t>(D::TxDescUnavail));
+            w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
+        }
+
+        if (waited >= timeout_us) {
             plat_.log(log_level::error,
                       "tx: frame %u timed out after %u us "
-                      "(opts1=0x%08x intr=0x%04x chipcmd=0x%02x)",
+                      "(opts1=0x%08x intr=0x%04x chipcmd=0x%02x "
+                      "mcu=0x%02x txconfig=0x%08x stage=%u)",
                       static_cast<unsigned>(idx),
                       static_cast<unsigned>(timeout_us),
                       static_cast<unsigned>(st),
                       static_cast<unsigned>(r16(R::IntrStatus)),
-                      static_cast<unsigned>(r8(R::ChipCmd)));
+                      static_cast<unsigned>(r8(R::ChipCmd)),
+                      static_cast<unsigned>(r8(R::MCU)),
+                      static_cast<unsigned>(r32(R::TxConfig)),
+                      static_cast<unsigned>(stage));
+
+            // 诊断（只在失败路径跑）：把**同一个物理页**经平台映射面
+            // 重新映射一次（UC），与 PHYACC 窗口的视图比对。两个视图不一致
+            // ⇒ 我们读的不是设备写的那份内存（缓存/别名问题）；
+            // 一致 ⇒ 设备确实没回写 OWN，问题在“门铃到底有没有被接受”。
+            auto* alt = static_cast<volatile uint8_t*>(
+                plat_.map_mmio(tx_ring_.pa, kTxRingBytes));
+            if (alt != nullptr) {
+                const uint32_t a_opts1 =
+                    *reinterpret_cast<volatile uint32_t*>(alt + idx * 16u);
+                const uint32_t a_opts2 =
+                    *reinterpret_cast<volatile uint32_t*>(alt + idx * 16u + 4u);
+                const uint64_t a_addr =
+                    *reinterpret_cast<volatile uint64_t*>(alt + idx * 16u + 8u);
+                plat_.log(log_level::error,
+                          "tx: diag desc%u: phyacc opts1=0x%08x | remap "
+                          "opts1=0x%08x opts2=0x%08x addr=0x%lx",
+                          static_cast<unsigned>(idx),
+                          static_cast<unsigned>(d->opts1),
+                          static_cast<unsigned>(a_opts1),
+                          static_cast<unsigned>(a_opts2),
+                          static_cast<unsigned long>(a_addr));
+                plat_.unmap_mmio(alt, kTxRingBytes);
+            } else {
+                plat_.log(log_level::error,
+                          "tx: diag: ring re-map failed (pa=0x%lx)",
+                          static_cast<unsigned long>(tx_ring_.pa));
+            }
+
+            auto* falt = static_cast<volatile uint8_t*>(
+                plat_.map_mmio(tx_frame_.pa, kTxFrameBytes));
+            if (falt != nullptr) {
+                const uint32_t f0 =
+                    *reinterpret_cast<volatile uint32_t*>(falt);
+                const uint32_t f1 =
+                    *reinterpret_cast<volatile uint32_t*>(falt + 4u);
+                plat_.log(log_level::error,
+                          "tx: diag frame buf via remap: [0..3]=0x%08x "
+                          "[4..7]=0x%08x (expect 0xffffffff / src MAC)",
+                          static_cast<unsigned>(f0), static_cast<unsigned>(f1));
+                plat_.unmap_mmio(falt, kTxFrameBytes);
+            }
             return SRC_LOC();
         }
     }

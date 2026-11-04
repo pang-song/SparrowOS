@@ -149,6 +149,13 @@ private:
     // Linux 在复位位置位后先 udelay(100) 再进轮询。
     static constexpr uint32_t kResetSettleUs = 100;
 
+    // 首次门铃到“判定芯片卡在 TxDescUnavail”之间的观察窗口。
+    // 真机上正常一帧是微秒级；给 2 ms 是为了让“卡住”很快暴露而不是
+    // 白白等满整个发送预算。
+    static constexpr uint32_t kTxFirstDoorbellUs = 2000;
+    // 第二次恢复（关/开 TxEnb）的判定时刻。
+    static constexpr uint32_t kTxSecondRecoveryUs = 4000;
+
     // TX 环：Linux `NUM_TX_DESC = 256`，256 × 16B = 4096 = 整整一页。
     static constexpr uint32_t kTxDescCount = 256;
     static constexpr uint64_t kTxRingBytes = kTxDescCount * 16ull;
