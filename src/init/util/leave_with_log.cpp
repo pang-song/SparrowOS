@@ -22,6 +22,7 @@
 #include "init/core_hardwares/e1000e/e1000e_probe.h"  /* e1000e 契约探针（sink 之前） */
 #include "init/core_hardwares/e1000e/e1000e_tx_hello.h" /* e1000e 第一帧 TX 冒烟 */
 #include "init/core_hardwares/r8169/r8169_probe.h"    /* r8169 契约探针（sink 之前） */
+#include "init/core_hardwares/r8169/r8169_reset_experiment.h" /* r8169 复位判据实体机实验 */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -64,6 +65,18 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
         (void)r8169_probe(mmio_partition);
     } else {
         init_printk("r8169: 总闸关闭（init.leave_with_log.r8169_probe=0），跳过");
+    }
+
+    /* ── r8169 复位判据（独立实体机实验，第二跳 2b）──
+     * 设计方 2026-11-04 第二节裁定：复位验证不塞进驱动路径，做成独立实验。
+     * 它**会写假环基址并真复位芯片**，所以：① 自己的总闸，默认关；
+     * ② 必须排在探针之后（探针要读“复位前的固件基线”）；
+     * ③ 复位后芯片处于未初始化状态，后续驱动自行 bring-up。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_reset_experiment) {
+        (void)r8169::reset_experiment(mmio_partition);
+    } else {
+        init_printk("r8169: reset_experiment 总闸关闭"
+                    "（init.leave_with_log.r8169_reset_experiment=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;
