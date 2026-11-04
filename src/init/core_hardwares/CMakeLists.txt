@@ -75,6 +75,7 @@ set(r8169_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_controller.cpp # 控制器核心（本轮 = 复位契约）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_reset_experiment.cpp # 复位判据（实体机实验）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_tx_hello.cpp   # 首帧 TX 冒烟（3 轮幂等）
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy.cpp        # PHY 正规 bring-up / 下电
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面 + 驱动面）
 )
 

@@ -19,6 +19,7 @@
 #include "init/core_hardwares/r8169/r8169_controller.h"
 #include "init/core_hardwares/r8169/r8169_init_env.h"
 #include "init/core_hardwares/r8169/r8169_locate.h"
+#include "init/core_hardwares/r8169/r8169_phy.h"
 #include "init/core_hardwares/r8169/r8169_regs.h"
 #include "init/init_xsdt.h"       /* g_init_xsdt_pbase */
 #include "init/kernel_mmu.h"      /* mmu_partition */
@@ -41,6 +42,9 @@ constexpr uint32_t kLifecycleCycles = 3;
 // 单帧等 DescOwn 的预算。真机上 10 ms 量级足够（复位实验里 CmdReset 都是
 // 微秒级自清）；给 100 ms 是为了让“卡住”明确表现为超时而不是慢。
 constexpr uint32_t kTxTimeoutUs = 100000;
+
+// PHY 等链路预算：千兆自协商典型 2~3 s，给 4 s（Linux phylib 也在这个量级）。
+constexpr uint32_t kPhyLinkTimeoutMs = 4000;
 
 void build_hello_frame(uint8_t* frame, const uint8_t mac[6])
 {
@@ -163,6 +167,50 @@ bool tx_hello(mmu_partition& mmio_partition)
             break;
         }
 
+        // ── 4b. PHY 正规 bring-up（复位 → 通告 → 自协商 → 等链路）──
+        //       真机教训（2026-11-04）：不做这步时 PHYstatus=0x04 (link=0)，
+        //       MAC 把描述符攥 ~100 ms 才收工，帧也上不了线。
+        phy p(host, ctl);
+        if (!p.usable()) {
+            init_printk("r8169: tx_hello: cycle %u: PHY channel unusable "
+                        "(GPHY_OCP not covered by window?)",
+                        static_cast<unsigned>(cycle));
+            ctl.tx_stop();
+            ctl.tx_release();
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+        {
+            uint32_t link_ms = 0;
+            bool link = false;
+            const loc_code_t prc = p.reset_and_autoneg(kPhyLinkTimeoutMs,
+                                                       &link_ms, &link);
+            if (prc != 0) {
+                init_printk("r8169: tx_hello: cycle %u: PHY bring-up failed "
+                            "src_loc=0x%lx",
+                            static_cast<unsigned>(cycle),
+                            static_cast<unsigned long>(prc));
+                p.power_down();
+                ctl.tx_stop();
+                ctl.tx_release();
+                close_window(host, d, &w);
+                ok = false;
+                break;
+            }
+            init_printk("r8169: tx_hello: cycle %u: PHY link=%u after %u ms",
+                        static_cast<unsigned>(cycle),
+                        link ? 1u : 0u, static_cast<unsigned>(link_ms));
+            if (!link) {
+                // 链路没起就发帧 = 只能验证"描述符会被收走"，不能验证"真上线"。
+                // 设计方口径（2026-11-04）：目标是 PSLaptop 收到帧 → 判失败。
+                init_printk("r8169: tx_hello: cycle %u: no link, frame would "
+                            "not reach the wire (fail cycle)",
+                            static_cast<unsigned>(cycle));
+                ok = false;
+            }
+        }
+
         // ── 5. 组帧并发出去 ──
         uint8_t mac[6];
         mac_from_regs(ctl.r32(R::MAC0), ctl.r32(R::MAC4), mac);
@@ -190,7 +238,9 @@ bool tx_hello(mmu_partition& mmio_partition)
             ok = false;
         }
 
-        // ── 6. 收尾：停 TX → 复位 → 释放 DMA → 关窗 ──
+        // ── 6. 收尾：PHY 正规下电 → 停 TX → MAC 复位 → 释放 DMA → 关窗 ──
+        //      顺序照 Linux rtl8169_down：phy_stop(PDOWN) 在 MAC 收流/复位之前。
+        (void)p.power_down();
         ctl.tx_stop();
         (void)ctl.hw_reset();
         ctl.tx_release();
