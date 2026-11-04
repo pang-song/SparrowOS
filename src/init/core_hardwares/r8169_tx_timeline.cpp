@@ -27,6 +27,7 @@
 #include "init/core_hardwares/r8169/r8169_phy.h"
 #include "init/core_hardwares/r8169/r8169_phy_fw.h"
 #include "init/core_hardwares/r8169/r8169_regs.h"
+#include "init/core_hardwares/r8169/r8169_rmon.h"
 #include "init/init_xsdt.h"       /* g_init_xsdt_pbase */
 #include "init/kernel_mmu.h"      /* mmu_partition */
 #include "init/util/printk.h"     /* init_printk */
@@ -56,31 +57,6 @@ constexpr uint32_t kPayloadLen = sizeof(kPayload) - 1u;
 constexpr uint32_t kFrameLen =
     (kMacHeaderLen + kPayloadLen < kEthZLen) ? kEthZLen
                                              : (kMacHeaderLen + kPayloadLen);
-
-// ── RMON 计数器布局（Linux `struct rtl8169_counters` 的 8168 段）──────
-// 来源：Linus tree drivers/net/ethernet/realtek/r8169_main.c 的
-// `struct rtl8169_counters`（8125 新增字段在 0x40 之后，本芯片不消费）。
-constexpr uint32_t kRmonTxPackets   = 0x00;   // u64
-constexpr uint32_t kRmonRxPackets   = 0x08;   // u64
-constexpr uint32_t kRmonTxErrors    = 0x10;   // u64
-constexpr uint32_t kRmonRxErrors    = 0x18;   // u32
-constexpr uint32_t kRmonRxMissed    = 0x1c;   // u16
-constexpr uint32_t kRmonAlignErrors = 0x1e;   // u16
-constexpr uint32_t kRmonTxAborted   = 0x3c;   // u16
-constexpr uint32_t kRmonTxUnderrun  = 0x3e;   // u16
-
-uint64_t rd64(const volatile uint8_t* p, uint32_t off)
-{
-    return *reinterpret_cast<const volatile uint64_t*>(p + off);
-}
-uint32_t rd32(const volatile uint8_t* p, uint32_t off)
-{
-    return *reinterpret_cast<const volatile uint32_t*>(p + off);
-}
-uint16_t rd16(const volatile uint8_t* p, uint32_t off)
-{
-    return *reinterpret_cast<const volatile uint16_t*>(p + off);
-}
 
 /// 一帧的四个"首次可见"时刻（ns，相对本帧计时起点；0xFFFF... = 没看到）。
 /**
@@ -157,65 +133,6 @@ void build_frame(uint8_t* frame, const uint8_t mac[6])
 namespace r8169 {
 
 namespace {
-
-/**
- * W-W1：触发一次 tally dump 并解析。
- *
- * Linux 的写法（r8169_main.c `rtl8169_do_counters`）：
- *   写 CounterAddrHigh → 读一个寄存器做 PCI commit → 写 CounterAddrLow=addr
- *   → 再写 CounterAddrLow=addr|CounterDump → 轮询直到 (CounterReset|CounterDump) 自清。
- *
- * 已知限制（Linux 注释原话）：部分芯片在 **CmdRxEnb=0** 时根本不肯 dump。
- * 本驱动第二跳只开 TX，所以这里会遇到两种情况，都要如实落日志。
- *
- * @return true = dump 完成且块已更新
- */
-bool rmon_dump(platform& host, controller& ctl, const dma_buffer& block,
-               const char* tag)
-{
-    const uint32_t lo = static_cast<uint32_t>(block.pa & 0xFFFFFFFFull);
-    const uint32_t hi = static_cast<uint32_t>(block.pa >> 32);
-    ctl.w32(R::CounterAddrHigh, hi);
-    (void)ctl.r8(R::ChipCmd);                    // rtl_pci_commit
-    ctl.w32(R::CounterAddrLow, lo);
-    ctl.w32(R::CounterAddrLow, lo | 0x8u);       // CounterDump = 0x8
-    (void)ctl.r8(R::ChipCmd);
-
-    const uint64_t start = host.now_us();
-    for (;;) {
-        const uint32_t v = ctl.r32(R::CounterAddrLow);
-        if ((v & 0x9u) == 0) {                   // CounterReset|CounterDump 都清
-            host.log(log_level::debug, "tx_timeline.rmon: %s dump done", tag);
-            return true;
-        }
-        if (host.now_us() - start >= 20000u) {   // 20 ms：Linux 用 10×1000µs
-            host.log(log_level::warn,
-                     "tx_timeline.rmon: %s dump NOT acknowledged "
-                     "(CounterAddrLow=0x%x after 20ms; chipcmd=0x%02x)",
-                     tag, static_cast<unsigned>(v),
-                     static_cast<unsigned>(ctl.r8(R::ChipCmd)));
-            return false;
-        }
-    }
-}
-
-void rmon_log(platform& host, const char* tag, const volatile uint8_t* b)
-{
-    // 只落与 TX 判据相关的几项；RX 侧留少量上下文（能看出对端有没有在发东西）。
-    host.log(log_level::info,
-             "tx_timeline.rmon: %s tx_packets=%lu tx_errors=%lu "
-             "tx_aborted=%u tx_underrun=%u | rx_packets=%lu rx_errors=%u "
-             "rx_missed=%u align_errors=%u",
-             tag,
-             static_cast<unsigned long>(rd64(b, kRmonTxPackets)),
-             static_cast<unsigned long>(rd64(b, kRmonTxErrors)),
-             static_cast<unsigned>(rd16(b, kRmonTxAborted)),
-             static_cast<unsigned>(rd16(b, kRmonTxUnderrun)),
-             static_cast<unsigned long>(rd64(b, kRmonRxPackets)),
-             static_cast<unsigned>(rd32(b, kRmonRxErrors)),
-             static_cast<unsigned>(rd16(b, kRmonRxMissed)),
-             static_cast<unsigned>(rd16(b, kRmonAlignErrors)));
-}
 
 } // namespace
 
@@ -356,10 +273,11 @@ bool tx_timeline(mmu_partition& mmio_partition)
     const volatile uint8_t* rmon_base =
         static_cast<const volatile uint8_t*>(rmon.va);
 
-    bool rmon_ok = rmon_dump(host, ctl, rmon, "before");
+    bool rmon_ok = rmon_dump(host, ctl, rmon, "tx_timeline", "before");
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   // dump 已确认 → 再看那块内存
-    rmon_log(host, "before", rmon_base);
-    const uint64_t tx_packets_before = rd64(rmon_base, kRmonTxPackets);
+    rmon_snapshot rmon_before = rmon_read(rmon_base);
+    rmon_log(host, "tx_timeline", "before", rmon_before);
+    const uint64_t tx_packets_before = rmon_before.tx_packets;
 
     // 受控回退：芯片拒绝 dump 时临时置 CmdRxEnb（RxDescAddr 指向全零页 ⇒
     // OWN=0 ⇒ 设备不会取描述符，不会产生 RX DMA）。
@@ -375,8 +293,11 @@ bool tx_timeline(mmu_partition& mmio_partition)
         host.log(log_level::info,
                  "tx_timeline.rmon: retrying dump with CmdRxEnb=1 "
                  "(RxDescAddr→zero page, RxConfig=0, no OWN descriptor ⇒ no RX DMA)");
-        rmon_ok = rmon_dump(host, ctl, rmon, "before(retry)");
-        if (rmon_ok) rmon_log(host, "before(retry)", rmon_base);
+        rmon_ok = rmon_dump(host, ctl, rmon, "tx_timeline", "before(retry)");
+        if (rmon_ok) {
+            rmon_before = rmon_read(rmon_base);
+            rmon_log(host, "tx_timeline", "before(retry)", rmon_before);
+        }
         ctl.w8(R::ChipCmd, static_cast<uint8_t>(D::CmdTxEnb));
     }
 
@@ -551,10 +472,11 @@ bool tx_timeline(mmu_partition& mmio_partition)
     log_dist(host, "txcfg_empty_after_busy_ns", s_cfgempty, n_ce);
 
     // ── 5. W-W1 收尾 dump 与对账 ──────────────────────────────
-    const bool rmon_ok2 = rmon_dump(host, ctl, rmon, "after");
+    const bool rmon_ok2 = rmon_dump(host, ctl, rmon, "tx_timeline", "after");
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    rmon_log(host, "after", rmon_base);
-    const uint64_t tx_packets_after = rd64(rmon_base, kRmonTxPackets);
+    const rmon_snapshot rmon_after = rmon_read(rmon_base);
+    rmon_log(host, "tx_timeline", "after", rmon_after);
+    const uint64_t tx_packets_after = rmon_after.tx_packets;
     if (rmon_ok && rmon_ok2) {
         const int64_t delta =
             static_cast<int64_t>(tx_packets_after - tx_packets_before);
