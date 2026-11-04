@@ -221,6 +221,19 @@ loc_code_t controller::tx_start()
     w32(R::TxDescStartAddrHigh, high32(ring_pa));
     w32(R::TxDescStartAddrLow, low32(ring_pa));
 
+    // ④b 回读确认基址真的写进去了：写不进去 = 芯片以后从别处取描述符，
+    //     现象会伪装成 "TxDescUnavail"，比读回检查难查得多。
+    const uint64_t tsad_back =
+        static_cast<uint64_t>(r32(R::TxDescStartAddrLow)) |
+        (static_cast<uint64_t>(r32(R::TxDescStartAddrHigh)) << 32);
+    if (tsad_back != ring_pa) {
+        plat_.log(log_level::error,
+                  "tx: TSAD write-back mismatch (wrote 0x%lx read 0x%lx)",
+                  static_cast<unsigned long>(ring_pa),
+                  static_cast<unsigned long>(tsad_back));
+        return SRC_LOC();
+    }
+
     // ⑤ PCI commit：读一个寄存器把上面的 MMIO 写推下去（rtl_pci_commit）。
     (void)r8(R::ChipCmd);
 

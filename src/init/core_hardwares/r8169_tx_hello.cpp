@@ -76,6 +76,13 @@ bool tx_hello(mmu_partition& mmio_partition)
 
     init_platform host(mmio_partition);
 
+    // ⚠️ 任何 DMA 之前先关 DMAR（VT-d）。这条是 e1000e_tx_hello 的既定纪律，
+    // 本轮漏在 TX 里补上：真机上 DMAR 是**开着的**（日志里 nvme 的
+    // "DMAR unit 0/1 ... cleared" 出现在 tx_hello 之后，说明我们发帧时
+    // IOMMU 还在做地址翻译，NIC 的 DMA 一律被挡）。失败只记录不阻断：
+    // 没有 VT-d 的机器本来就不需要这一步。
+    (void)nvme::dmar_disable(host, g_init_xsdt_pbase);
+
     // 设备定位只做一次：ECAM 映射属于扫描面，不参与驱动面的幂等计数。
     device d{};
     if (!locate(host, g_init_xsdt_pbase, &d)) {
