@@ -1,0 +1,234 @@
+/**
+ * r8169_tx_hello.cpp — 首帧 TX 冒烟 + 生命周期幂等（第二跳 2c）
+ *
+ * 流程（每一轮都完整走一遍，共 3 轮）：
+ *   定位设备 → 开窗（必要时临时开 Command.MEM）
+ *   → bus_master_enable（Command.MEM|BM，DMA 的前提）
+ *   → tx_setup（1 页描述符环 + 1 页帧缓冲，全部 dma_alloc）
+ *   → tx_start（Cfg9346 解锁 → MaxTxPacketSize → 锁回 → TSAD → CmdTxEnb → TxConfig）
+ *   → 组一帧广播 SpDB 帧 → send_frame（等 DescOwn 清）
+ *   → tx_stop（ChipCmd=0）→ hw_reset（复位实验证明它**不清**环基址，所以每轮都重写）
+ *   → tx_release（归还 DMA 页、恢复 PCI Command）→ 关窗
+ *   → 检查 live DMA / live MMIO 是否归零
+ *
+ * 为什么每轮重新 locate+open_window：让“映射/解除映射”也进入幂等判据。
+ * ECAM 的 map_region 不计入资源统计（那属于扫描面），窗口映射才计。
+ */
+#include "init/core_hardwares/r8169/r8169_tx_hello.h"
+
+#include "init/core_hardwares/r8169/r8169_controller.h"
+#include "init/core_hardwares/r8169/r8169_init_env.h"
+#include "init/core_hardwares/r8169/r8169_locate.h"
+#include "init/core_hardwares/r8169/r8169_regs.h"
+#include "init/init_xsdt.h"       /* g_init_xsdt_pbase */
+#include "init/kernel_mmu.h"      /* mmu_partition */
+#include "init/util/printk.h"     /* init_printk */
+
+namespace R = r8169::regs;
+
+namespace {
+
+constexpr uint8_t  kSpdbEtherTypeHi = 0x88;
+constexpr uint8_t  kSpdbEtherTypeLo = 0xB5;
+constexpr char     kPayload[] = "Hello,World";
+constexpr uint32_t kPayloadLen = sizeof(kPayload) - 1u;   // 不含 NUL
+constexpr uint32_t kMacHeaderLen = 14;
+constexpr uint32_t kFrameLen = kMacHeaderLen + kPayloadLen;
+
+// 3 轮：证明 init/stop/release 可重复，而不是只跑得通一次。
+constexpr uint32_t kLifecycleCycles = 3;
+
+// 单帧等 DescOwn 的预算。真机上 10 ms 量级足够（复位实验里 CmdReset 都是
+// 微秒级自清）；给 100 ms 是为了让“卡住”明确表现为超时而不是慢。
+constexpr uint32_t kTxTimeoutUs = 100000;
+
+void build_hello_frame(uint8_t* frame, const uint8_t mac[6])
+{
+    // Ethernet II：dst[6] + src[6] + ethertype[2] + payload。
+    for (uint32_t i = 0; i < 6; ++i) frame[i] = 0xFF;
+    for (uint32_t i = 0; i < 6; ++i) frame[6 + i] = mac[i];
+    frame[12] = kSpdbEtherTypeHi;
+    frame[13] = kSpdbEtherTypeLo;
+    for (uint32_t i = 0; i < kPayloadLen; ++i) {
+        frame[kMacHeaderLen + i] = static_cast<uint8_t>(kPayload[i]);
+    }
+}
+
+void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
+{
+    mac[0] = static_cast<uint8_t>(mac0);
+    mac[1] = static_cast<uint8_t>(mac0 >> 8);
+    mac[2] = static_cast<uint8_t>(mac0 >> 16);
+    mac[3] = static_cast<uint8_t>(mac0 >> 24);
+    mac[4] = static_cast<uint8_t>(mac4);
+    mac[5] = static_cast<uint8_t>(mac4 >> 8);
+}
+
+} // namespace
+
+namespace r8169 {
+
+bool tx_hello(mmu_partition& mmio_partition)
+{
+    init_printk("r8169: tx_hello: begin (%u cycles: setup->start->hello->"
+                "stop->reset->release)",
+                static_cast<unsigned>(kLifecycleCycles));
+
+    init_platform host(mmio_partition);
+
+    // 设备定位只做一次：ECAM 映射属于扫描面，不参与驱动面的幂等计数。
+    device d{};
+    if (!locate(host, g_init_xsdt_pbase, &d)) {
+        init_printk("r8169: tx_hello: no Realtek Ethernet (class 02/00) "
+                    "on PCIe/ECAM");
+        return false;
+    }
+    if (!d.has_window()) {
+        init_printk("r8169: tx_hello: no MMIO register window (I/O-mapped "
+                    "only) — cannot drive TX");
+        release_ecam(host, &d);
+        return false;
+    }
+
+    init_printk("r8169: tx_hello: device %02x:%02x.%u window=BAR%d "
+                "pa=0x%lx bytes=0x%lx",
+                static_cast<unsigned>(d.bus), static_cast<unsigned>(d.dev),
+                static_cast<unsigned>(d.fn),
+                static_cast<int>(d.window_bar),
+                static_cast<unsigned long>(d.window_pa),
+                static_cast<unsigned long>(d.window_bytes));
+
+    uint32_t n_cycles_ok = 0;
+    uint32_t n_frames_sent = 0;
+    bool ok = true;
+
+    for (uint32_t cycle = 1; cycle <= kLifecycleCycles; ++cycle) {
+        window w{};
+        if (!open_window(host, d, &w)) {
+            init_printk("r8169: tx_hello: cycle %u/%u: open_window failed",
+                        static_cast<unsigned>(cycle),
+                        static_cast<unsigned>(kLifecycleCycles));
+            ok = false;
+            break;
+        }
+
+        controller ctl(host, w.bar, w.bytes, d.config, d.cmd);
+
+        // ── 1. DMA 前提：Command.MEM|BusMaster ──
+        if (ctl.bus_master_enable() != 0) {
+            init_printk("r8169: tx_hello: cycle %u: bus_master_enable failed",
+                        static_cast<unsigned>(cycle));
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+
+        // ── 2. 环与帧缓冲 ──
+        if (ctl.tx_setup() != 0) {
+            init_printk("r8169: tx_hello: cycle %u: tx_setup failed",
+                        static_cast<unsigned>(cycle));
+            ctl.tx_release();
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+
+        // ── 3. 复位一次再编程：每轮都从“确定的复位后状态”起步，
+        //        而不是踩着上一轮的残值。复位不清环基址（真机实测），
+        //        所以下面 tx_start 里的 TSAD 写入是**必需**的。
+        if (ctl.hw_reset() != 0) {
+            init_printk("r8169: tx_hello: cycle %u: hw_reset failed",
+                        static_cast<unsigned>(cycle));
+            ctl.tx_release();
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+
+        // ── 4. 编程 TSAD/ChipCmd/TxConfig ──
+        if (ctl.tx_start() != 0) {
+            init_printk("r8169: tx_hello: cycle %u: tx_start failed",
+                        static_cast<unsigned>(cycle));
+            ctl.tx_stop();
+            ctl.tx_release();
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+
+        // ── 5. 组帧并发出去 ──
+        uint8_t mac[6];
+        mac_from_regs(ctl.r32(R::MAC0), ctl.r32(R::MAC4), mac);
+
+        uint8_t frame[kFrameLen];
+        build_hello_frame(frame, mac);
+
+        const loc_code_t src = ctl.send_frame(frame, kFrameLen, kTxTimeoutUs);
+        if (src == 0) {
+            ++n_frames_sent;
+            // 关键日志行（与 e1000e 同一口径，便于跨驱动对账）
+            init_printk("r8169: tx_hello: cycle %u: sent %uB "
+                        "dst=ff:ff:ff:ff:ff:ff "
+                        "src=%02x:%02x:%02x:%02x:%02x:%02x ethertype=0x88b5 "
+                        "payload=\"%s\"",
+                        static_cast<unsigned>(cycle),
+                        static_cast<unsigned>(kFrameLen),
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                        kPayload);
+        } else {
+            init_printk("r8169: tx_hello: cycle %u: send_frame failed "
+                        "src_loc=0x%lx",
+                        static_cast<unsigned>(cycle),
+                        static_cast<unsigned long>(src));
+            ok = false;
+        }
+
+        // ── 6. 收尾：停 TX → 复位 → 释放 DMA → 关窗 ──
+        ctl.tx_stop();
+        (void)ctl.hw_reset();
+        ctl.tx_release();
+        close_window(host, d, &w);
+
+        // ── 7. 本轮资源必须归零（DMA 页 + 窗口映射）──
+        const uint64_t live_dma  = host.live_dma_allocations();
+        const uint64_t live_mmio = host.live_mmio_mappings();
+        const bool clean = (live_dma == 0) && (live_mmio == 0);
+        if (!clean) {
+            init_printk("r8169: tx_hello: cycle %u: leaked resources "
+                        "(live dma=%lu mmio=%lu), stop",
+                        static_cast<unsigned>(cycle),
+                        static_cast<unsigned long>(live_dma),
+                        static_cast<unsigned long>(live_mmio));
+            ok = false;
+            break;
+        }
+
+        ++n_cycles_ok;
+        init_printk("r8169: tx_hello: cycle %u/%u: done sent_ok=%u "
+                    "live_dma=0 live_mmio=0",
+                    static_cast<unsigned>(cycle),
+                    static_cast<unsigned>(kLifecycleCycles),
+                    static_cast<unsigned>(n_frames_sent));
+    }
+
+    release_ecam(host, &d);
+
+    const bool verdict = ok && (n_cycles_ok == kLifecycleCycles) &&
+                         (n_frames_sent == kLifecycleCycles) &&
+                         (host.live_dma_allocations() == 0) &&
+                         (host.live_mmio_mappings() == 0);
+
+    init_printk("r8169: tx_hello: verdict %s (%u/%u cycles, %u/%u frames, "
+                "live_dma=%lu live_mmio=%lu)",
+                verdict ? "PASS" : "FAIL",
+                static_cast<unsigned>(n_cycles_ok),
+                static_cast<unsigned>(kLifecycleCycles),
+                static_cast<unsigned>(n_frames_sent),
+                static_cast<unsigned>(kLifecycleCycles),
+                static_cast<unsigned long>(host.live_dma_allocations()),
+                static_cast<unsigned long>(host.live_mmio_mappings()));
+
+    return verdict;
+}
+
+} // namespace r8169

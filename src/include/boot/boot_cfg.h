@@ -62,6 +62,7 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.e1000e_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_probe",     BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_reset_experiment", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
+    { "init.leave_with_log.r8169_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
 };
@@ -115,6 +116,8 @@ struct boot_cfg_t {
     bool        leave_with_log_r8169_probe;   // init.leave_with_log.r8169_probe：0/1
     // 复位判据的独立实体机实验（会写假环址并真复位芯片，默认关）
     bool        leave_with_log_r8169_reset_experiment;
+    // 首帧 TX 冒烟（3 轮幂等；会分配 DMA 并真发包，默认关）
+    bool        leave_with_log_r8169_tx_hello;
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
@@ -141,6 +144,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_e1000e_tx_hello = false,
     .leave_with_log_r8169_probe = false,
     .leave_with_log_r8169_reset_experiment = false,
+    .leave_with_log_r8169_tx_hello = false,
     .init_log_gop = false,
     .panic_mvp = 0,
     .panic_dump_target_uuid = { 0 },

@@ -23,6 +23,7 @@
 #include "init/core_hardwares/e1000e/e1000e_tx_hello.h" /* e1000e 第一帧 TX 冒烟 */
 #include "init/core_hardwares/r8169/r8169_probe.h"    /* r8169 契约探针（sink 之前） */
 #include "init/core_hardwares/r8169/r8169_reset_experiment.h" /* r8169 复位判据实体机实验 */
+#include "init/core_hardwares/r8169/r8169_tx_hello.h" /* r8169 首帧 TX 冒烟 */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -77,6 +78,16 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     } else {
         init_printk("r8169: reset_experiment 总闸关闭"
                     "（init.leave_with_log.r8169_reset_experiment=0），跳过");
+    }
+
+    /* ── r8169 首帧 TX 冒烟（第二跳 2c，3 轮幂等）──
+     * 会分配 DMA、置 Command.BusMaster 并真发 3 帧广播 SpDB 帧。
+     * 排在复位实验之后：两者都改设备状态，按“先取证后驱动”的顺序摆。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_tx_hello) {
+        (void)r8169::tx_hello(mmio_partition);
+    } else {
+        init_printk("r8169: tx_hello 总闸关闭"
+                    "（init.leave_with_log.r8169_tx_hello=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;

@@ -14,6 +14,7 @@
  *       init.leave_with_log.e1000e_tx_hello  → bool（e1000e 第一帧 TX 冒烟）
  *       init.leave_with_log.r8169_probe      → bool（r8169 硬件契约探针总闸）
  *       init.leave_with_log.r8169_reset_experiment → bool（r8169 复位判据实体机实验）
+ *       init.leave_with_log.r8169_tx_hello   → bool（r8169 首帧 TX 冒烟，3 轮）
  *       init.log.gop                         → bool（init_printk 的 GOP 后端）
  *       panic.dump.target_volume_uuid        → 36 字符（Phase 4 写进 bbs）
  *     kernel 世界的键保持默认、只计 foreign，不算错误。
@@ -87,6 +88,11 @@ bool apply_entry(const text_cfg_entry* e)
         g_init_boot_cfg.leave_with_log_r8169_reset_experiment = b;
         return true;
     }
+    if (text_cfg_key_is(e, "init.leave_with_log.r8169_tx_hello")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.leave_with_log_r8169_tx_hello = b;
+        return true;
+    }
     if (text_cfg_key_is(e, "init.log.gop")) {
         if (!text_cfg_bool01(e, &b)) return false;
         g_init_boot_cfg.init_log_gop = b;
@@ -151,7 +157,7 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
     init_printk("boot.cfg(init): status=%s applied=%u foreign=%u unknown=%u "
                 "invalid=%u line=%u | log.gop=%u row_hammer=%u e1000e=%u/%u "
-                "r8169=%u/%u",
+                "r8169=%u/%u/%u",
                 text_cfg_status_name((text_cfg_status)g_cfg_stat.status),
                 (unsigned)g_cfg_stat.applied,
                 (unsigned)g_cfg_stat.foreign,
@@ -164,6 +170,9 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                 (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_tx_hello ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_r8169_probe ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_r8169_reset_experiment
+                               ? 1u
+                               : 0u),
+                (unsigned)(g_init_boot_cfg.leave_with_log_r8169_tx_hello
                                ? 1u
                                : 0u));
 
