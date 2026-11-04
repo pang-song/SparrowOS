@@ -148,6 +148,18 @@ public:
     loc_code_t tx_start();
 
     /**
+     * 同一份寄存器编程，但环基址由调用方给（实验用；驱动走 tx_start）。
+     *
+     * 为什么公开：`tx_start` 的编程顺序是**唯一契约**，实验（tx_timeline）
+     * 自己要分配环、要观测每帧时间线，但绝不该抄第二份顺序 —— 抄一份就多
+     * 一个漂移点。2026-11-04 的 Q7 事故正是"顺序"出的问题。
+     *
+     * ⚠️ 调用时机：必须在 PHY bring-up 之后（见台账 Q7）。
+     */
+    loc_code_t tx_program(uint64_t ring_pa);
+
+
+    /**
      * 发一帧（单片段）。
      *
      * 完成判据：**IntrStatus.TxOK**（MMIO，永远与硬件一致），描述符 OWN 被清

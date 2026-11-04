@@ -188,6 +188,23 @@ loc_code_t controller::tx_setup()
 loc_code_t controller::tx_start()
 {
     if (!usable() || tx_desc_ == nullptr) return SRC_LOC();
+    return tx_program(tx_ring_.pa);
+}
+
+/**
+ * 寄存器编程的**唯一一份**（tx_start 与实验共用）。
+ *
+ * 顺序照 Linux `rtl_hw_start()`（r8169_main.c:4104-4134）：
+ *   解锁 Cfg9346 → MaxTxPacketSize → 锁回 → TSAD(先 high 后 low) +
+ *   回读确认 → PCI commit → **ChipCmd=CmdTxEnb** → TxConfig → IntrMask=0 →
+ *   W1C 清挂起位。
+ *
+ * ⚠️ 调用时机由调用方保证（见 r8169_controller.h 与台账 Q7）：
+ *   PHY bring-up 之后才调，否则使能位读回正常但引擎不武装。
+ */
+loc_code_t controller::tx_program(uint64_t ring_pa)
+{
+    if (!usable()) return SRC_LOC();
 
     // ① 解锁 93C46 配置窗口（Linux rtl_unlock_config_regs）。
     w8(R::Cfg9346, static_cast<uint8_t>(D::Cfg9346_Unlock));
@@ -205,7 +222,6 @@ loc_code_t controller::tx_start()
     w8(R::Cfg9346, static_cast<uint8_t>(D::Cfg9346_Lock));
 
     // ④ TX 环基址：Linux 的 magic spell 是**先 high 后 low**。
-    const uint64_t ring_pa = tx_ring_.pa;
     w32(R::TxDescStartAddrHigh, high32(ring_pa));
     w32(R::TxDescStartAddrLow, low32(ring_pa));
 
@@ -238,10 +254,10 @@ loc_code_t controller::tx_start()
     w16(R::IntrMask, 0x0000);
 
     // ⑨ 清掉所有挂起位（W1C = 写 1 清零）。
-    //    为什么必须做：上面 ChipCmd.CmdTxEnb 是在**空环**上置起的，芯片此刻
-    //    去取描述符会看到 OWN=0，于是置 TxDescUnavail 并把 TX DMA 停下；
-    //    真机实测（LpVice 2026-11-04）这个挂起位如果不 W1C 清掉，后续
-    //    TxPoll 门铃不会把引擎重新拉起来——现象就是“OWN 永远不清”。
+    //    只做"把上一任留下的挂起位扫干净"，**不是**完成路径的一部分。
+    //    历史注释曾把"引擎起不来"归因于 TxDescUnavail 没清 —— 2026-11-04
+    //    的 W-C1 实测推翻了它：真机失败时该位一直是 0，真正的原因是使能
+    //    置在了 PHY bring-up 之前（台账 Q7）。
     w16(R::IntrStatus, 0xFFFF);
 
     plat_.log(log_level::info,
