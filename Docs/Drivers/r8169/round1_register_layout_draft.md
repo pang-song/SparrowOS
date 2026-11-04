@@ -2,7 +2,7 @@
 
 > 最终版 — 2026-11-04
 > 状态：**draft**（设计方 2026-11-04 定为「先沉淀版面再动驱动」）
-> 内容 = 真机实测事实 + 与 Linux 7.2.10 契约的对账结论；不含驱动设计决策。
+> 内容 = 真机实测事实 + 与 Linux 7.2.10 契约的对账结论 + 设计方裁定。
 > 证据：`init_log_612cfb7318520836.log` / `init_log_4f93205f2dc5e358.log`
 > 代码：`3ad7b2f`（探针）→ `65a414d`（窗口选第一个内存 BAR）
 
@@ -198,6 +198,13 @@ r8169: probe: verdict PASS (5 pass / 0 fail / 2 skip)
 | 间接窗口残值 | `CSIAR=0x8000f02c`（FLAG 仍立）、`CSIDR=0x0a231028`（= subsys 1028:0a23）、`ERIAR=0x800020e4`、`GPHY_OCP=0x5221087c`、`EFUSEAR=0x009efffb` | 固件最后一次间接访问的遗留。**只读没有触发新访问**（这正验证了「读窗口寄存器不触发」的纪律）；第二轮发起间接访问前要先清 FLAG 语义 |
 | `MCU=0x32` | bit5=`TX_EMPTY`、bit4=`RX_EMPTY` | 固件停得比较干净，但不可依赖 |
 
+> **2026-11-04 设计方动议**：先去固件设置里**关闭 PXE**，再跑一次现有探针
+> （代码零改动，`init.leave_with_log.r8169_probe=1` 即可）取一份「固件没碰过
+> 这颗网卡」的对照基线。预期差异：`TxDescStartAddr*` / `RxDescAddr*` 归零、
+> `MAR0` 归零、`IntrStatus` 无挂起位、`CPlusCmd` 的卸载位清掉。
+> 拿到这两份对照，第二轮「复位后是否真的干净」才有客观判据——否则无法区分
+> 「我们复位成功」与「固件本来就没留东西」。
+
 ---
 
 ## 6. 只读纪律怎么保证的（可复核）
@@ -247,17 +254,40 @@ Tools/tcg-trace/tcg-trace.sh                       # SMP=6 / 4 / 8 → RESULT=KS
 
 ---
 
-## 8. 第二轮未决项（等设计方拍板）
+## 8. 设计方裁定（2026-11-04）
 
-1. **在哪跑驱动**：`init.elf`（像 e1000e 的 `tx_hello`，一次性的第一帧 TX 冒烟）
-   还是 `kernel.elf`（真正的轮询驱动）？两者内存分配器与页表环境不同。
-2. **复位契约**：`ChipCmd.CmdReset` 的置位/等待判据（等 `CmdReset` 自清？
+这两条是**先于代码**的硬边界，第二轮设计不得越过：
+
+### 8.1 错误码：本设备一律 `SRC_LOC()`，不用 KURD
+
+- 设备专属驱动（r8169）的**所有**错误一律 `loc_code_t` + `SRC_LOC()`
+  （`src/include/abi/src_loc.h`：u64 = 路径 hash << 20 | 行号，0 = 成功，
+  宿主端经 `srcloc.json` 还原 `path:line`），**不编排 KURD 拓扑**；
+- 理由：KURD 是**跨子系统契约**（模块码/事件码/reason 由设计方编排，宪法 §3.2）。
+  网卡目前还没有稳定的通用设备模型，此刻给单一型号编排 KURD，等于把
+  RTL8168H 的临时语义钉进全局错误树；将来真要升级，也要等
+  「稳定的通用网卡设备模型」成形再谈；
+- 与既有先例一致：`kernel_mmu` / `page_frame_state_mgr` / `panic_prepare` /
+  `init_v4_adopt` 全是 `loc_code_t` + `SRC_LOC()`（见 `src_loc.h` 头注释的
+  「开发期一边构思代码一边定义错误树既不人类友好、更 AI 友好」原话）；
+- 落地纪律：失败点先 `init_printk` 打人话（带寄存器值与期望值），再
+  `return SRC_LOC();`；上层收到非 0 直接 `init_fatal::halt(rc)`，不解释语义。
+
+### 8.2 运行世界：继续在 `init.elf`
+
+- 驱动留在 init 世界（与 e1000e 探针/`tx_hello` 同一侧），先不迁 `kernel.elf`；
+- 影响：可用 `mmu_partition` 的 UC 映射、`page_allocator_v2`、`init_printk`、
+  `init_fatal::halt`；**不引入**调度器/中断框架/`kpoolmemmgr`。
+
+---
+
+## 9. 第二轮未决项（等设计方拍板）
+
+1. **复位契约**：`ChipCmd.CmdReset` 的置位/等待判据（等 `CmdReset` 自清？
    超时多少？），以及复位后 `Cfg9346` 解锁/改配置/锁回的临界区纪律。
-3. **DMA 环分配**：描述符环内存从哪来（init 的 `page_allocator_v2` /
-   kernel 的 `kpoolmemmgr`），对齐要求（Linux 用 `dma_alloc_coherent` 天然页对齐），
-   以及 IOMMU/DMAR 是否需要先关。
-4. **范围**：第二轮只做 TX 单帧（最小可证伪）还是 TX+RX 轮询一起？
-5. **KURD 拓扑**：`r8169` 的 `module_code` / `event_code` / `reason` 需要设计方编排，
-   AI 只按拓扑生成枚举（宪法 §3.2），不自造。
-6. **PHY 间接访问何时开放**：ERI/OCP/EPHYAR 目前严格禁写；读 PHY 寄存器
+2. **DMA 环分配**：描述符环内存从哪来（init 的 `page_allocator_v2`），
+   对齐要求（Linux 用 `dma_alloc_coherent` 天然页对齐），以及 IOMMU/DMAR
+   是否需要先关。
+3. **范围**：第二轮只做 TX 单帧（最小可证伪）还是 TX+RX 轮询一起？
+4. **PHY 间接访问何时开放**：ERI/OCP/EPHYAR 目前严格禁写；读 PHY 寄存器
    （链路自协商能力、PHY ID）需要先定间接访问的写法与超时。
