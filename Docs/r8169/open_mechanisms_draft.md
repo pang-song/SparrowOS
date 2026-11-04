@@ -112,7 +112,7 @@ IFG/burst 组合）。读数见 `real_mechain_test` 的 clock_ruler 报告。
 | 3.4 | `rtl_eri_set_bits(0xdc, 0x001c)`、`rtl_reset_packet_filter` | `main.c:3574-3576` | 未移植 | RX 过滤 |
 | 3.5 | `rtl_eri_write(0x5f0, 0x4f87)` | `main.c:3578` | 未移植 | 未知（无注释） |
 | 3.6 | ERI `0xc0 = 0`、`0xb8 = 0` | `main.c:3582-3583` | 未移植 | 未知 |
-| 3.7 | `rtl_disable_rxdvgate`（`MISC(0xf0) &= ~BIT(19)`） | `main.c:3580` | 未移植 | RX 数据通路必需 |
+| 3.7 | `rtl_disable_rxdvgate`（`MISC(0xf0) &= ~BIT(19)`） | `main.c:3580` | **已移植**（`r8169_rx.cpp`，2026-11-04） | RX 数据通路必需 —— **真机证实**：固件留下的 `MISC` 里该位是置起的，清掉之后 RX 才通（读数在 test 仓 RX 报告） |
 | 3.8 | MAC OCP 串：`0xe056/0xe052/0xe0d6/0xd420/0xe63e/0xc094/0xc09e` | `main.c:3603-3611` | 未移植 | 未知（厂商调优） |
 | 3.9 | `CPlusCmd` 按 `tp->cp_cmd` 重设、`RxConfig`/`RxMaxSize`/`rtl_set_rx_mode` | `main.c:4104-4136` | 未移植 | RX 为主 |
 | 3.10 | `MaxTxPacketSize` 之外的 `TxConfig` 位（`TXCFG_AUTO_FIFO` 已做） | `main.c:2788` | 已做 | — |
