@@ -45,6 +45,7 @@ add_executable(panic.elf
 
 target_link_libraries(panic.elf PRIVATE
     kspace_base_flags x86_kflags cpp_macro nasm_flags
+    gcc            # libgcc：必须在对象之后（见 cmake/link-options.cmake 注释）
 )
 target_link_options(panic.elf PRIVATE ${PANIC_LINK_OPTS})
 

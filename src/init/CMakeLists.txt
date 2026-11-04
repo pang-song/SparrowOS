@@ -100,6 +100,7 @@ add_executable(init.elf
 target_link_libraries(init.elf PRIVATE
     gnu_efi_iface
     kspace_base_flags x86_kflags cpp_macro nasm_flags
+    gcc            # libgcc：必须在对象之后（见 cmake/link-options.cmake 注释）
 )
 # RavenFS 公共盘面头：由 ravenfs-dkms（pkgrel>=2）安装到 /usr/include/ravenfs/，
 # 直接走系统默认 include 路径（#include <ravenfs/...>）。

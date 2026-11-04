@@ -218,6 +218,7 @@ add_executable(kernel.elf
 target_link_libraries(kernel.elf PRIVATE
     gnu_efi_headers
     kspace_base_flags x86_kflags cpp_macro nasm_flags
+    gcc            # libgcc：必须在对象之后（见 cmake/link-options.cmake 注释）
 )
 target_link_options(kernel.elf PRIVATE ${KERNEL_LINK_OPTS})
 # SCREEN 前端/字体 blob：.incbin 绝对路径（font_packer 产物，与 host 测试同源）

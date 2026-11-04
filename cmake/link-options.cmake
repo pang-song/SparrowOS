@@ -2,11 +2,16 @@
 # =============================================
 
 # 内核 / init 共享链接选项
+#
+# ⚠️ libgcc 不在这里：`-lgcc` 写在 target_link_options 里会被 CMake 放在
+# **所有对象文件之前**，静态库不会被回扫 ⇒ `__udivti3`（以及将来的
+# __divti3/__multi3 等）会报 undefined。libgcc 是**允许**的（宪法 §3.4），
+# 前提是它真的链进去：三个 ELF 各自在 target_link_libraries 里带 `gcc`
+# （CMake 会把 -lgcc 摆在对象之后）。
 set(COMMON_ELF_LINK_OPTS
     -nostdlib
     -fno-use-cxa-atexit
     -static
-    -lgcc
     -Wl,--wrap=__stack_chk_fail
 )
 
