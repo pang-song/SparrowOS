@@ -46,10 +46,9 @@
 #include <stdint.h>
 
 #include "abi/src_loc.h"
+#include "init/core_hardwares/r8169/r8169_platform.h"  /* dma_buffer / log_level */
 
 namespace r8169 {
-
-class platform;
 
 class controller {
 public:
@@ -57,8 +56,12 @@ public:
      * @param plat  平台服务（时间/日志），必须比 controller 活得久。
      * @param bar   已映射的寄存器窗口起点（UC）。
      * @param bytes 窗口尺寸；必须覆盖 0x00..0xff 才接受。
+     * @param pci_cfg 该 function 的 ECAM 窗口（只用于 Command 的 MEM/BM 位）；
+     *                只有走 TX 路径才需要，复位/实验可以不给（nullptr）。
+     * @param pci_cmd 构造时的 PCI Command 原值（tx_release 会原样写回）。
      */
-    controller(platform& plat, volatile uint8_t* bar, uint64_t bytes);
+    controller(platform& plat, volatile uint8_t* bar, uint64_t bytes,
+               volatile uint8_t* pci_cfg = nullptr, uint16_t pci_cmd = 0);
 
     /// 窗口尺寸是否够用（basic space 0x00..0xff）。构造后先查它。
     bool usable() const { return bar_ != nullptr && bytes_ >= 0x100; }
@@ -77,6 +80,59 @@ public:
     static uint32_t reset_poll_budget() { return kResetPollCount; }
     static uint32_t reset_poll_interval_us() { return kResetPollIntervalUs; }
 
+    // ════════════════════════════════════════════════════════════
+    // TX 路径（第二跳 2c）：单环、单片段、纯轮询
+    //
+    // 顺序照 Linux `rtl8169_init_one` / `rtl_hw_start` 的 TX 子集：
+    //   bus_master_enable()  ── PCI Command |= MEM|BusMaster（DMA 的前提）
+    //   tx_setup()           ── 分配描述符环（1 页 = 256×16B）+ 帧缓冲页
+    //   tx_start()           ── 解锁 Cfg9346 → MaxTxPacketSize → 锁回
+    //                           → TSAD(high→low) → ChipCmd.CmdTxEnb
+    //                           → TxConfig(burst/IFG/auto-fifo)
+    //   send_frame()         ── 写描述符 → TxPoll.NPQ 敲门 → 轮询 DescOwn
+    //   tx_stop()            ── ChipCmd = 0（先停，再复位）
+    //   tx_release()         ── 归还 DMA 页
+    //
+    // 为什么 `tx_start` 里不置 CmdRxEnb：本轮只验 TX。RX 环属于第三跳，
+    // 且未初始化的 RX 环基址即使非 0 也不会 DMA（RxEnb=0）。
+    // ════════════════════════════════════════════════════════════
+
+    /// TX 描述符（Linux `struct TxDesc`：opts1/opts2/addr = 16B）。
+    struct tx_desc {
+        volatile uint32_t opts1;
+        volatile uint32_t opts2;
+        volatile uint64_t addr;
+    };
+    static_assert(sizeof(tx_desc) == 16, "r8169 TX 描述符必须是 16 字节");
+
+    /// PCI Command |= MEM | BusMaster；失败（无 pci_cfg）→ SRC_LOC()。
+    loc_code_t bus_master_enable();
+
+    /// 分配环 + 帧缓冲并清零描述符；失败 → SRC_LOC()（不会留下半套分配）。
+    loc_code_t tx_setup();
+
+    /// 编程 TSAD / ChipCmd / TxConfig（见上方顺序）。失败 → SRC_LOC()。
+    loc_code_t tx_start();
+
+    /**
+     * 发一帧（单片段）。成功 = 描述符 DescOwn 在 timeout_us 内被硬件清掉。
+     * 超时/非法参数 → SRC_LOC()，失败点已打日志（含 opts1 / IntrStatus）。
+     */
+    loc_code_t send_frame(const void* frame, uint32_t len, uint32_t timeout_us);
+
+    /// 停 TX（ChipCmd = 0）。不释放 DMA，可与 tx_release 分开调用。
+    void tx_stop();
+
+    /// 释放 tx_setup 分配的 DMA 页并恢复 PCI Command（幂等）。
+    void tx_release();
+
+    /// 已成功完成的帧数（DescOwn 被清）。
+    uint32_t tx_frames_sent() const { return tx_frames_sent_; }
+
+    /// 环容量（描述符个数）与帧缓冲容量，供日志/断言。
+    static uint32_t tx_ring_descriptors() { return kTxDescCount; }
+    static uint32_t tx_frame_bytes() { return kTxFrameBytes; }
+
     // ── 寄存器访问（供实验/后续 TX 路径用；宽度按自然宽度）──────────
     uint8_t  r8(uint32_t off) const;
     uint16_t r16(uint32_t off) const;
@@ -93,10 +149,27 @@ private:
     // Linux 在复位位置位后先 udelay(100) 再进轮询。
     static constexpr uint32_t kResetSettleUs = 100;
 
+    // TX 环：Linux `NUM_TX_DESC = 256`，256 × 16B = 4096 = 整整一页。
+    static constexpr uint32_t kTxDescCount = 256;
+    static constexpr uint64_t kTxRingBytes = kTxDescCount * 16ull;
+    static constexpr uint64_t kTxFrameBytes = 2048;   // 一个页装得下最小帧集
+
     platform& plat_;
     volatile uint8_t* bar_;
     uint64_t bytes_;
     uint32_t reset_polls_ = 0;
+
+    // PCI 配置空间句柄（只用于 Command 的 MEM/BusMaster 位）。
+    volatile uint8_t* pci_cfg_ = nullptr;
+    uint16_t pci_cmd_saved_ = 0;
+    bool pci_cmd_touched_ = false;
+
+    // TX 资源
+    dma_buffer tx_ring_{};
+    dma_buffer tx_frame_{};
+    tx_desc* tx_desc_ = nullptr;
+    uint32_t tx_cur_ = 0;
+    uint32_t tx_frames_sent_ = 0;
 };
 
 } // namespace r8169

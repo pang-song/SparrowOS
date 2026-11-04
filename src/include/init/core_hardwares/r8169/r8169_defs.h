@@ -87,6 +87,19 @@ inline constexpr uint32_t RX_CONFIG_ACCEPT_MASK = 0x3f;
 inline constexpr uint32_t TxInterFrameGapShift = 24;
 inline constexpr uint32_t TxDMAShift = 8;   // DMA burst 值 (0-7) 的移位
 
+// ── TX 路径（第二跳 2c，逐条对 Linux r8169_main.c）──────────────
+// enum rtl_desc_bit（r8169_main.c:582）：描述符 opts1 的高位
+inline constexpr uint32_t DescOwn   = (1u << 31);  // 描述符归 NIC 所有
+inline constexpr uint32_t RingEnd   = (1u << 30);  // 描述符环的最后一个
+inline constexpr uint32_t FirstFrag = (1u << 29);  // 帧的第一个片段
+inline constexpr uint32_t LastFrag  = (1u << 28);  // 帧的最后一个片段
+
+// 环/TxConfig 参数（r8169_main.c:69..76）——TXCFG_AUTO_FIFO /
+// NoEarlyTx / TxPacketMax / EarlySize 已在本文件下方“嵌在寄存器 enum 里的
+// #define 位段”一节定义，这里不重复。
+inline constexpr uint32_t TX_DMA_BURST = 7;        // '7' = unlimited
+inline constexpr uint32_t InterFrameGap = 0x03;    // 3 = 最短帧间隔
+
 // Config1（0x52）
 inline constexpr uint32_t LEDS1 = (1u << 7);
 inline constexpr uint32_t LEDS0 = (1u << 6);
@@ -526,6 +539,14 @@ static_assert(LinkStatus == 0x02u, "PHYstatus.LinkStatus");
 static_assert(FullDup == 0x01u, "PHYstatus.FullDup");
 static_assert(_1000bpsF == 0x10u, "PHYstatus._1000bpsF");
 static_assert(Cfg9346_Unlock == 0xc0u, "Cfg9346.Unlock");
+static_assert(DescOwn == 0x80000000u, "tx desc DescOwn");
+static_assert(RingEnd == 0x40000000u, "tx desc RingEnd");
+static_assert(FirstFrag == 0x20000000u, "tx desc FirstFrag");
+static_assert(LastFrag == 0x10000000u, "tx desc LastFrag");
+static_assert(TX_DMA_BURST == 7u, "TX_DMA_BURST");
+static_assert(InterFrameGap == 0x03u, "InterFrameGap");
+static_assert(TxPacketMax == 0x3fu, "TxPacketMax");
+static_assert(EarlySize == 0x27u, "EarlySize");
 static_assert(xid_from_txconfig(0x54100000u) == 0x541u, "XID 提取");
 static_assert(gmii_from_pci_device(0x8168), "8168 是 gigabit");
 static_assert(!gmii_from_pci_device(0x8136), "8136 是 RTL_CFG_NO_GBIT");
