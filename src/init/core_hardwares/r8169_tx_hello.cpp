@@ -178,32 +178,12 @@ bool tx_hello(mmu_partition& mmio_partition)
             break;
         }
 
-        // ── 3. 复位一次再编程：每轮都从“确定的复位后状态”起步，
-        //        而不是踩着上一轮的残值。复位不清环基址（真机实测），
-        //        所以下面 tx_start 里的 TSAD 写入是**必需**的。
-        if (ctl.hw_reset() != 0) {
-            init_printk("r8169: tx_hello: cycle %u: hw_reset failed",
-                        static_cast<unsigned>(cycle));
-            ctl.tx_release();
-            close_window(host, d, &w);
-            ok = false;
-            break;
-        }
-
-        // ── 4. 编程 TSAD/ChipCmd/TxConfig ──
-        if (ctl.tx_start() != 0) {
-            init_printk("r8169: tx_hello: cycle %u: tx_start failed",
-                        static_cast<unsigned>(cycle));
-            ctl.tx_stop();
-            ctl.tx_release();
-            close_window(host, d, &w);
-            ok = false;
-            break;
-        }
-
-        // ── 4b. PHY 正规 bring-up（复位 → 通告 → 自协商 → 等链路）──
-        //       真机教训（2026-11-04）：不做这步时 PHYstatus=0x04 (link=0)，
-        //       MAC 把描述符攥 ~100 ms 才收工，帧也上不了线。
+        // ── 3. PHY 正规 bring-up（固件 → 复位 → 通告 → 自协商 → 等链路）──
+        //       **必须在 tx_start 之前**：顺序照 Linux（rtl8169_up:5029 →
+        //       rtl8169_init_phy:5037 → rtl_reset_work → rtl_hw_start:4104）。
+        //       `CmdTxEnb` 是请求位，置在 PHY 之前不会武装引擎（台账 Q7）。
+        //       历史教训（2026-11-04）：不做这步时 PHYstatus=0x04 (link=0)，
+        //       帧上不了线。
         phy p(host, ctl);
         if (!p.usable()) {
             init_printk("r8169: tx_hello: cycle %u: PHY channel unusable "
@@ -215,7 +195,7 @@ bool tx_hello(mmu_partition& mmio_partition)
             ok = false;
             break;
         }
-        // ── 4a. 厂商 PHY 固件（全量正式路径的一部分，Linux 在 hw_phy_config
+        // ── 3a. 厂商 PHY 固件（全量正式路径的一部分，Linux 在 hw_phy_config
         //        第一句就播 rtl8168h-2.fw）。缺失只跳过、不失败。
         const int fw_rc = play_phy_firmware(host, p);
         if (fw_rc < 0) {
@@ -266,7 +246,33 @@ bool tx_hello(mmu_partition& mmio_partition)
             }
         }
 
-        // ── 5. 等对端端口稳定，再连发多帧 ──
+        // ── 4. 复位一次再编程：每轮都从“确定的复位后状态”起步，
+        //        而不是踩着上一轮的残值。复位不清环基址（真机实测），
+        //        所以下面 tx_program 里的 TSAD 写入是**必需**的。
+        //        顺序照 Linux：PHY 配置 → hw_reset（清使能）→ hw_start。
+        if (ctl.hw_reset() != 0) {
+            init_printk("r8169: tx_hello: cycle %u: hw_reset failed",
+                        static_cast<unsigned>(cycle));
+            p.power_down();
+            ctl.tx_release();
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+
+        // ── 5. 编程 TSAD / ChipCmd.CmdTxEnb / TxConfig（PHY 之后才置使能）──
+        if (ctl.tx_start() != 0) {
+            init_printk("r8169: tx_hello: cycle %u: tx_start failed",
+                        static_cast<unsigned>(cycle));
+            p.power_down();
+            ctl.tx_stop();
+            ctl.tx_release();
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+
+        // ── 6. 等对端端口稳定，再连发多帧 ──
         if (link) {
             init_printk("r8169: tx_hello: cycle %u: settling %u ms before TX "
                         "(peer port needs time to start forwarding)",
@@ -316,7 +322,7 @@ bool tx_hello(mmu_partition& mmio_partition)
             ok = false;
         }
 
-        // ── 6. 收尾：PHY 正规下电 → 停 TX → MAC 复位 → 释放 DMA → 关窗 ──
+        // ── 7. 收尾：PHY 正规下电 → 停 TX → MAC 复位 → 释放 DMA → 关窗 ──
         //      顺序照 Linux rtl8169_down：phy_stop(PDOWN) 在 MAC 收流/复位之前。
         (void)p.power_down();
         ctl.tx_stop();
@@ -324,7 +330,7 @@ bool tx_hello(mmu_partition& mmio_partition)
         ctl.tx_release();
         close_window(host, d, &w);
 
-        // ── 7. 本轮资源必须归零（DMA 页 + 窗口映射）──
+        // ── 8. 本轮资源必须归零（DMA 页 + 窗口映射）──
         const uint64_t live_dma  = host.live_dma_allocations();
         const uint64_t live_mmio = host.live_mmio_mappings();
         const bool clean = (live_dma == 0) && (live_mmio == 0);

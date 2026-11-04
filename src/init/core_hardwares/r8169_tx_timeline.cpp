@@ -292,63 +292,7 @@ bool tx_timeline(mmu_partition& mmio_partition)
         return false;
     }
 
-    // ── 2. 复位后从确定状态起步，再写环基址（复位不清环址，真机已证）──
-    if (ctl.hw_reset() != 0) {
-        host.log(log_level::error, "tx_timeline: hw_reset failed");
-        ctl.tx_stop();
-        host.dma_free(ring);
-        host.dma_free(frame_buf);
-        host.dma_free(rmon);
-        host.dma_free(rx_guard);
-        close_window(host, d, &w);
-        release_ecam(host, &d);
-        return false;
-    }
-
-    // 编程顺序与 controller::tx_start 完全一致（差别只是环是我们自己分配的）。
-    const uint32_t xid = D::xid_from_txconfig(ctl.r32(R::TxConfig));
-    ctl.w8(R::Cfg9346, static_cast<uint8_t>(D::Cfg9346_Unlock));
-    // 回读只记录、不作判据：真机上回读值不是 0xc0（芯片对这位的实现与
-    // 直觉不一致），但紧接着的 MaxTxPacketSize 写确实生效了 ——
-    // 用回读值判"解锁失败"会给出假警报（2026-11-04 首轮就是这么误报的）。
-    const uint8_t cfg9346_after_unlock = ctl.r8(R::Cfg9346);
-    const uint8_t maxpkt_before = ctl.r8(R::MaxTxPacketSize);
-    if (D::is_8168evl_up(xid)) {
-        ctl.w8(R::MaxTxPacketSize, static_cast<uint8_t>(D::EarlySize));
-    }
-    ctl.w8(R::Cfg9346, static_cast<uint8_t>(D::Cfg9346_Lock));
-
-    ctl.w32(R::TxDescStartAddrHigh, static_cast<uint32_t>(ring.pa >> 32));
-    ctl.w32(R::TxDescStartAddrLow, static_cast<uint32_t>(ring.pa));
-    const uint64_t tsad_back =
-        static_cast<uint64_t>(ctl.r32(R::TxDescStartAddrLow)) |
-        (static_cast<uint64_t>(ctl.r32(R::TxDescStartAddrHigh)) << 32);
-    if (tsad_back != ring.pa) {
-        host.log(log_level::error,
-                 "tx_timeline: TSAD write-back mismatch (wrote 0x%lx read 0x%lx)",
-                 static_cast<unsigned long>(ring.pa),
-                 static_cast<unsigned long>(tsad_back));
-    }
-    (void)ctl.r8(R::ChipCmd);
-    ctl.w8(R::ChipCmd, static_cast<uint8_t>(D::CmdTxEnb));
-    const uint32_t txcfg = (D::TX_DMA_BURST << D::TxDMAShift) |
-                           (D::InterFrameGap << D::TxInterFrameGapShift) |
-                           D::TXCFG_AUTO_FIFO;
-    ctl.w32(R::TxConfig, txcfg);
-    ctl.w16(R::IntrMask, 0x0000);
-    ctl.w16(R::IntrStatus, 0xFFFF);
-
-    host.log(log_level::info,
-             "tx_timeline: setup xid=0x%x maxpkt=0x%02x->0x%02x tsad=0x%lx "
-             "txconfig=0x%08x chipcmd=0x%02x cfg9346_readback=0x%02x",
-             static_cast<unsigned>(xid), static_cast<unsigned>(maxpkt_before),
-             static_cast<unsigned>(ctl.r8(R::MaxTxPacketSize)),
-             static_cast<unsigned long>(ring.pa),
-             static_cast<unsigned>(txcfg),
-             static_cast<unsigned>(ctl.r8(R::ChipCmd)),
-             static_cast<unsigned>(cfg9346_after_unlock));
-
-    // ── 3. PHY bring-up（与 tx_hello 同路径；不 settle）────────────
+    // ── 2. PHY bring-up（顺序照 Linux：PHY 在 hw_reset/tx_program 之前）──
     phy p(host, ctl);
     bool ok = true;
     if (!p.usable()) {
@@ -374,32 +318,30 @@ bool tx_timeline(mmu_partition& mmio_partition)
         if (!link || prc != 0) ok = false;
     }
 
-    // ── 3b. 重新武装 TX 引擎（本轮首测的关键发现）─────────────────
-    // 首次门铃**什么都不会发生**：真机上此时 ChipCmd=0x04、描述符 OWN=1，
-    // 但 MAC 不取描述符；tx_hello 的历史日志显示它每一轮的第一帧都要靠
-    // "recovery stage 2"（ChipCmd 关→开 + 重敲门铃）才动起来，且当时
-    // TxDescUnavail=0、IntrStatus 只有 LinkChg。也就是说：PHY 固件/自协商
-    // 过程中 MAC 的 TX 状态机被复位过，CmdTxEnb 需要**重新来一次 0→1 边沿**
-    // 才真正武装。本实验把这一步显式化并**放在测量之外**，否则每帧都要靠
-    // 自救，时间线就不是"自然状态"了。
+    // ── 3. 复位 + 寄存器编程（顺序照 Linux：PHY 之后才置 CmdTxEnb）──
+    //   2026-11-04 首测时这里没有 PHY 前置，引擎不武装、四信号全不来；
+    //   驱动侧把顺序改成 Linux 式之后（见台账 Q7），这一步不再需要任何
+    //   "重新武装"的补丁 —— 如果将来又出现 mask 缺位，说明顺序又被挪坏了。
     if (ok) {
-        const uint8_t cmd_before_arm = ctl.r8(R::ChipCmd);
-        const uint16_t intr_before_arm = ctl.r16(R::IntrStatus);
-        ctl.w8(R::ChipCmd, 0);
-        (void)ctl.r8(R::ChipCmd);
-        ctl.w8(R::ChipCmd, static_cast<uint8_t>(D::CmdTxEnb));
-        (void)ctl.r8(R::ChipCmd);
-        host.log(log_level::info,
-                 "tx_timeline: re-armed TX engine (chipcmd 0x%02x->0x%02x, "
-                 "intr_before=0x%04x) — 首帧门铃前必须走这一次 0→1 边沿",
-                 static_cast<unsigned>(cmd_before_arm),
-                 static_cast<unsigned>(ctl.r8(R::ChipCmd)),
-                 static_cast<unsigned>(intr_before_arm));
+        if (ctl.hw_reset() != 0) {
+            host.log(log_level::error, "tx_timeline: hw_reset failed");
+            ok = false;
+        } else if (ctl.tx_program(ring.pa) != 0) {
+            host.log(log_level::error, "tx_timeline: tx_program failed");
+            ok = false;
+        } else {
+            host.log(log_level::info,
+                     "tx_timeline: programmed after PHY (ring=0x%lx chipcmd=0x%02x "
+                     "txconfig=0x%08x intr=0x%04x)",
+                     static_cast<unsigned long>(ring.pa),
+                     static_cast<unsigned>(ctl.r8(R::ChipCmd)),
+                     static_cast<unsigned>(ctl.r32(R::TxConfig)),
+                     static_cast<unsigned>(ctl.r16(R::IntrStatus)));
+        }
     }
 
     // ── 4. W-W1 基线 + W-C1 主循环 ────────────────────────────
     auto* desc = static_cast<volatile controller::tx_desc*>(ring.va);
-    auto* frame_va = static_cast<volatile uint8_t*>(frame_buf.va);
     uint8_t mac[6];
     const uint32_t mac0 = ctl.r32(R::MAC0);
     const uint32_t mac4 = ctl.r32(R::MAC4);

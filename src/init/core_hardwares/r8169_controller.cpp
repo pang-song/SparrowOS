@@ -312,22 +312,22 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
     w16(R::IntrStatus, static_cast<uint16_t>(D::TxOK));
     w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
 
-    // ④ 轮询 DescOwn 被硬件清掉 = 这一帧 DMA 完成。
+    // ④ 轮询完成。
     //
-    //   两段式恢复（真机 2026-11-04 实测：先置 CmdTxEnb 时环是空的，芯片
-    //   取描述符看到 OWN=0 → 置 TxDescUnavail 并把 TX DMA 停下；此后光敲门铃
-    //   起不来，必须先把挂起位 W1C 清掉）：
-    //     stage 0：首次门铃（已在上一步写过 TxPoll）
-    //     stage 1：2 ms 后仍卡住且 TxDescUnavail 挂着 → W1C 清 + 再敲门铃
-    //     stage 2：4 ms 后仍卡住 → 关再开 ChipCmd.CmdTxEnb + 再敲门铃
-    //   每一步都打日志，哪种动作有效在真机日志里一眼可见。
+    //   **没有恢复分支**：Linux 的 xmit 路径同样没有（rtl8169_start_xmit 只
+    //   写描述符 + 门铃）。历史上的"两段式恢复"（W1C 挂起位重敲 / 关开
+    //   CmdTxEnb）是在掩盖"使能置早了"这个 bring-up 顺序错误 —— 2026-11-04
+    //   的 W-C1 实测把真因钉死在 Q7：`CmdTxEnb` 必须在 PHY bring-up 之后置位。
+    //   现在顺序对了，自救只会把下一次同样的错误重新藏起来。
+    //   超过 kTxFirstDoorbellUs 仍被 OWN 攥着 → 只**记录**一条诊断，
+    //   继续等满预算；不自救、不重敲门铃。
     const uint64_t start = plat_.now_us();
-    uint32_t stage = 0;
+    bool warned_ignored = false;
     for (;;) {
         const uint32_t st = d->opts1;
         const uint16_t intr_now = r16(R::IntrStatus);
         // ① 主判据：TxOK 置起（W1C 清掉，避免影响下一帧）。
-        // ② 辅助判据：描述符 OWN 已清（可见性可能滞后，命中即成功）。
+        // ② 辅助判据：描述符 OWN 已清（命中即成功）。
         if ((intr_now & D::TxOK) != 0 || (st & D::DescOwn) == 0) {
             const uint16_t intr = r16(R::IntrStatus);
             if ((intr & D::TxErr) != 0) {
@@ -339,12 +339,6 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
                           static_cast<unsigned>(intr));
                 return SRC_LOC();
             }
-            if (stage != 0) {
-                plat_.log(log_level::info,
-                          "tx: frame %u completed after recovery stage %u",
-                          static_cast<unsigned>(idx),
-                          static_cast<unsigned>(stage));
-            }
             if ((intr_now & D::TxOK) != 0) {
                 w16(R::IntrStatus, static_cast<uint16_t>(D::TxOK));
             }
@@ -353,52 +347,36 @@ loc_code_t controller::send_frame(const void* frame, uint32_t len,
             return 0;
         }
 
-        const uint64_t now = plat_.now_us();
-        const uint64_t waited = now - start;
+        const uint64_t waited = plat_.now_us() - start;
 
-        if (stage == 0 && waited >= kTxFirstDoorbellUs) {
-            stage = 1;
-            const uint16_t intr = r16(R::IntrStatus);
-            plat_.log(log_level::info,
-                      "tx: frame %u: still owned after %u us "
-                      "(intr=0x%04x txdescunavail=%u) — recovery A: "
-                      "W1C clear + re-ring",
+        if (!warned_ignored && waited >= kTxFirstDoorbellUs) {
+            warned_ignored = true;
+            // 这组指纹 = "引擎没武装"：OWN 不清 + 无 TxDescUnavail +
+            // IntrStatus 只有 LinkChg + chipcmd 的使能位却还在。
+            plat_.log(log_level::warn,
+                      "tx: frame %u still owned after %u us — doorbell looks "
+                      "ignored (intr=0x%04x chipcmd=0x%02x txdescunavail=%u); "
+                      "check CmdTxEnb placement vs PHY bring-up (Q7), "
+                      "NOT a completion problem",
                       static_cast<unsigned>(idx),
                       static_cast<unsigned>(kTxFirstDoorbellUs),
-                      static_cast<unsigned>(intr),
-                      ((intr & D::TxDescUnavail) != 0) ? 1u : 0u);
-            w16(R::IntrStatus, static_cast<uint16_t>(D::TxDescUnavail));
-            w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
-        } else if (stage == 1 && waited >= kTxSecondRecoveryUs) {
-            stage = 2;
-            plat_.log(log_level::info,
-                      "tx: frame %u: still owned after %u us — recovery B: "
-                      "toggle ChipCmd.CmdTxEnb + re-ring "
-                      "(chipcmd=0x%02x intr=0x%04x)",
-                      static_cast<unsigned>(idx),
-                      static_cast<unsigned>(kTxSecondRecoveryUs),
+                      static_cast<unsigned>(intr_now),
                       static_cast<unsigned>(r8(R::ChipCmd)),
-                      static_cast<unsigned>(r16(R::IntrStatus)));
-            w8(R::ChipCmd, 0);
-            (void)r8(R::ChipCmd);
-            w8(R::ChipCmd, static_cast<uint8_t>(D::CmdTxEnb));
-            w16(R::IntrStatus, static_cast<uint16_t>(D::TxDescUnavail));
-            w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
+                      ((intr_now & D::TxDescUnavail) != 0) ? 1u : 0u);
         }
 
         if (waited >= timeout_us) {
             plat_.log(log_level::error,
                       "tx: frame %u timed out after %u us "
                       "(opts1=0x%08x intr=0x%04x chipcmd=0x%02x "
-                      "mcu=0x%02x txconfig=0x%08x stage=%u)",
+                      "mcu=0x%02x txconfig=0x%08x)",
                       static_cast<unsigned>(idx),
                       static_cast<unsigned>(timeout_us),
                       static_cast<unsigned>(st),
                       static_cast<unsigned>(r16(R::IntrStatus)),
                       static_cast<unsigned>(r8(R::ChipCmd)),
                       static_cast<unsigned>(r8(R::MCU)),
-                      static_cast<unsigned>(r32(R::TxConfig)),
-                      static_cast<unsigned>(stage));
+                      static_cast<unsigned>(r32(R::TxConfig)));
 
             // 诊断（只在失败路径跑）：把**同一个物理页**经平台映射面
             // 重新映射一次（UC），与 PHYACC 窗口的视图比对。两个视图不一致
