@@ -236,7 +236,9 @@ SUT 轮询 5 s，记录：
 
 ## 8. 帧矩阵与工具契约（`real_mechain_test/tools/spdb_tx.py`）
 
-一组六帧，顺序固定，payload `RXW<类别><4 位序号>`，序号按类别自增：
+### 8.1 六类帧
+
+一组六帧，顺序固定，payload 是 **46 B 的 `rx_probe` 结构体**（定义见 §8.2）：
 
 | # | 类别 | dst MAC | EtherType | 线上长度 | 要证的东西 |
 |---|---|---|---|---|---|
@@ -255,23 +257,93 @@ SUT 轮询 5 s，记录：
 `real_mechain_test/machines/<machine>/machine.json`。
 
 **同步策略：不对时。** 对端 `--count 0` 持续循环发（200 ms 一档，Ctrl-C 结束），
-SUT 侧随时开收，靠 payload 里的类别+序号对账 —— W-W3 已确立的口径：编号本身
-就是时间。
+SUT 侧随时开收，靠 payload 里的 `cls + seq (+ run_id)` 对账 —— W-W3 已确立的
+口径：编号本身就是时间。（时间戳只做**差分**，理由见 §8.2 末尾的红线。）
 
-## 9. 屏幕可见（设计方 2026-11-04 要求）
+### 8.2 `rx_probe`：46 B payload 结构体（设计方 2026-11-04 定稿）
 
-实体机 RX 轮次在 `/boot.cfg` 加 `init.log.gop=1`（`machine.json` 默认是 0），
-理由：要现场看收包日志。配套三条纪律：
+动机：既然两端 60 B 帧的 payload 恒为 46 B，就把"识别 + 时序"一次编码进去，
+省掉事后从 payload 反推的环节。
 
-- **热路径不打印**：轮询循环只累加计数（每类收了几帧、最后一个序号、最后一个
-  长度的最小值/最大值、错误位或集），一批收完再打。理由见下一条。
-- **GOP 很慢**：`printk.cpp:105` 走 `init_textconsole::PutString`，逐字符写
-  framebuffer，滚屏还要 memmove。所以**凡是延迟类读数，必须 `init.log.gop=0`**；
-  "收到了几帧/哪几类"这类计数结论不受影响。
-- **落盘照旧**：gop 只是多一个后端（`init_printk` 环形缓冲 → `leave_with_log`
-  dump 到 RavenFS）。真机 `init.uart=0`，屏幕 + 落盘两边都有。
+```
+偏移  类型      字段            含义
+  0   char[4]   magic           "RXW2"（ASCII，tcpdump/grep 仍有肉眼线索）
+  4   u8        ver             2
+  5   u8        cls             类别字符 'B''M''U''X''L''R'
+  6   u16       flags           bit0 = 本类预期被端侧 pad（R 类）
+  8   u32       seq             每类自增，**每次运行从 0 起**
+ 12   u16       payload_len     本帧 payload 实载字节数（L/R 变长靠它）
+ 14   u16       rsv0
+ 16   u64       t_send_ns       PSLaptop CLOCK_MONOTONIC，紧贴 send 之前取
+ 24   u32       interval_ns     本批名义间隔
+ 28   u32       run_id          PSLaptop 侧发包工具**每次运行**的实例 id
+ 32   u8[14]    reserved        补到 46
+```
 
-建议的屏幕输出形状（每类一行 + 汇总，避免刷屏）：
+**端序**：不是"结构体碰巧是小端"，而是**线上格式定义为小端**。两端都是
+x86-64 所以现在天然一致；写死这条是为了将来（大端板子抓包、别人重写解析器）
+时有据可依。SUT 侧解析用 `memcpy` 取字段，不做强转（避免对齐 UB），字段全定宽。
+
+**字段顺序不是随意的，两条用意**：
+
+- `payload_len` 放在偏移 12：R 类真 runt 只有 26 B payload，前 26 B 恰好覆盖到
+  `t_send_ns`（16..24）—— **runt 也能带时间戳**；`interval_ns`/`run_id` 落在
+  26 之外，解析器以 `payload_len` 为准判断"哪些字段可信"。
+  被网卡补 pad 上来的假 runt（`payload_len` 已写死为构造时的 26、尾部全零）
+  同样骗不过这一条。
+- `magic + ver` 在最前：认帧和版本升级都不依赖任何后续字段。
+
+**`run_id` 不是序列号**。`seq` 回答"这一轮里第几帧"（每次运行从 0 起）；
+`run_id` 回答"这是**哪一次运行**"（W-R2 六次开机六次对端，每次都从 `seq=0`
+开始；抓包日志里会同时躺着六个 `seq=0000`，只有 `run_id` 能把它们分开；
+PSLaptop 重启后 monotonic 归零、时间戳倒退时，它是唯一还能用的分组键）。
+默认自动取启动时的 unix 秒，可 `--run-id N` 换成人读的编号。
+
+**时间戳语义 + 一条红线**：
+
+- 帧里放 **`CLOCK_MONOTONIC`**（开机以来、不含睡眠），不是挂钟 —— 挂钟被 NTP
+  拉一下，两帧之差就全废；挂钟只在工具横幅里打一次，用来把人肉时间锚回去。
+- 跨机**只能做差分**：本链路两端没有共同时间基准（RTL8168 没有 PTP、也没有
+  硬件收包时间戳，`r8169_main.c` 里唯一的 "PTP" 是 `:4419` 一句 UDP 端口匹配
+  注释），所以 `t_recv − t_send` 含一个未知常数偏移。
+  - ✅ 能做：到达间隔抖动、乱序、重复、丢失、轮询分辨率（一次 pass 收几帧）、
+    时钟速率比（名义 `interval_ns` vs SUT 实 measured 间隔）；
+  - ❌ 不能做：宣称"单向延迟 = X µs"。
+- SUT 侧的时间戳是**"轮询发现 `OWN=0` 的时刻"**，是到达时刻的**上界**；
+  一次遍历里发现多帧时，这些帧的时间戳会挤在同一个 pass 上 —— 所以必须同时记
+  `pass_idx` / `n_in_pass`，否则离线分析会把"排队"读成"突发"。
+
+## 9. 屏幕输出：**关掉**（设计方 2026-11-04 改判）
+
+最初的决定是"RX 轮次开 `init.log.gop=1`，现场看收包日志"。设计方当晚改判为
+**关掉**，理由是量级不匹配：
+
+- GOP 后端是**逐像素**画字：`textConsole.cpp` 的 `render_glyph()` 每个字符
+  16×32 = 最多 512 次 `InitGop::PutPixel`，而 framebuffer 是 **UC** 映射；
+- 滚屏更贵：`PutChar()` 在光标越界时调 `InitGop::MoveUp()`（把整屏内容往上一
+  格搬，即一次 framebuffer 大小的搬移）再 `Flush()`。按 1920×1080×4B 算就是
+  **8 MB 的 UC 搬移**，量级是**数十毫秒到秒**；
+- 而 RX 实验的帧是 **ms 级**（200 ms 一档已是慢的，消融可能更密）。
+
+⇒ 打印一帧一行会把**测量本身**拖成打印的节奏：既污染时间戳（本实验的核心
+数据），又可能反过来造成 ring 耗尽/丢帧 —— 用观测手段毁掉被测对象。
+
+**结论：RX 全轮次 `init.log.gop=0`（`machine.json` 默认值，不用改）。**
+可见性靠两条原有的路，够用：
+
+1. **落盘日志**：`init_printk` 环形缓冲 → `leave_with_log` dump 到 RavenFS，
+   `run_experiment.sh` 自动拉回来（`/rfs/sparrowOS_logs/init_log_*.log`）；
+2. **对端 tee**：发包工具的每一行都在终端里滚（那台机器没有帧率压力）。
+
+配套纪律不变，而且更硬：
+
+- **热路径绝不打印**：轮询循环只累加计数（每类收了几帧、最后序号、长度
+  min/max、错误位或集、每帧 `t_send_ns/t_recv_ns` 写进数组），收完一批再打。
+- **每类一行 + 一行 verdict**，够人读、也不至于把 dump 撑爆。
+- 屏幕在 RX 轮次是"黑"的，这是**预期现象**，不是 hang。判断机器是否还活着看
+  对端 `spdb_tx` 的计数 / 事后 dump，不靠屏幕。
+
+输出形状（进落盘日志，不是屏幕）：
 
 ```
 r8169: rx: cls B got=24 last_seq=23 len(min/max)=64/64 err=0x000
@@ -300,8 +372,11 @@ r8169: rx: verdict PASS (classes=6/6 want>=6 err_frames=0 rxok=96)
 ```sh
 SUDO_PASS_FILE=<pw> scripts/run_experiment.sh lpvice --yes \
     --set init.leave_with_log.r8169_rx_window=1 \
-    --set init.log.gop=1
+    --set init.log.gop=0
 ```
+
+（`init.log.gop=0` 与 `machine.json` 默认值相同，写出来是为了让"RX 轮次故意
+不看屏"成为显式决定，而不是碰巧没开。）
 
 - 对端（PSLaptop，**独占一个 Konsole 标签页**，不要异步/后台）：
 
@@ -314,15 +389,25 @@ sudo python3 tools/spdb_tx.py --iface <观察位网卡> --matrix \
 （先起对端、再点火 SUT；跑完让你 Ctrl-C。抓包窗口的教训见
 `real_mechain_test/docs/03_ops_lessons.md` 第 10/11 条。）
 
-## 12. 待设计方拍板
+## 12. 已定事项 / 待拍板事项
+
+**已定（2026-11-04）**：
+
+1. payload = `rx_probe` 结构体 + ASCII magic `"RXW2"`（§8.2）。
+2. `t_send_ns` 存**全量 8 B ns**，语义 = PSLaptop 的 `CLOCK_MONOTONIC`。
+3. `run_id` 保留，语义 = **PSLaptop 侧发包工具每次运行的实例 id**（不是序列号）。
+4. R 类按"前缀可解析"处理：`payload_len` 放在偏移 12，真 runt（26 B）也能带
+   `t_send_ns`；超出 `payload_len` 的字段一律视为不可信。
+5. RX 全轮次 `init.log.gop=0`（§9）—— 屏上黑是预期，不是 hang。
+
+**仍待拍板**：
 
 1. 变体选择：字符串键（推荐）/ 六个 bool 闸 / 新加 int 解析器。
 2. 环尺寸：64 × 2048（推荐，128 KiB）/ 照 Linux 256 × 16383（约 4 MiB，init 预算吃不吃得下）。
 3. W-R2 节奏：一次开机一个变量（推荐，6 次开机）/ 先验"同轮改配置"再合并。
 4. §3.3 的"长度含 FCS（期望 64）"是否作为 W-R1 的硬判据。
-5. `init.log.gop=1` 是否只给 RX 轮次（默认 0 保持不变）。
 
 ## 13. 分工
 
 - AI：代码、工具、文档（本草案审定后才动 `src/`）。
-- 设计方：拍板 §12 五条；跑 sudo 命令与实机点火。
+- 设计方：拍板 §12 剩下的四条；跑 sudo 命令与实机点火。
