@@ -50,9 +50,10 @@ constexpr uint32_t kFrameLen =
 // 3 轮：证明 init/stop/release 可重复，而不是只跑得通一次。
 constexpr uint32_t kLifecycleCycles = 3;
 
-// 单帧等 DescOwn 的预算。真机上 10 ms 量级足够（复位实验里 CmdReset 都是
-// 微秒级自清）；给 100 ms 是为了让“卡住”明确表现为超时而不是慢。
-constexpr uint32_t kTxTimeoutUs = 100000;
+// 单帧完成的预算。真机实测：帧其实立刻上线（PSLaptop 抓得到），但
+// IntrStatus.TxOK 要 ~100 ms 才置起 —— 100 ms 预算正好卡在边界，于是每帧
+// 都记成 timeout。给 300 ms 让完成判据与事实一致（超时仍能暴露真卡死）。
+constexpr uint32_t kTxTimeoutUs = 300000;
 
 // PHY 等链路预算：千兆自协商典型 2~3 s，真机实测最长 4.9 s，给 8 s。
 constexpr uint32_t kPhyLinkTimeoutMs = 8000;
