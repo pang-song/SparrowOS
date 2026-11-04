@@ -42,38 +42,37 @@ constexpr uint32_t error_code_bitmap = 0
  * 遍历 gAnalyzer->processor_x64_list，对每个非 BSP 处理器发送 INIT + SIPI，
  * 通过 4 个 checkpoint 观测 AP 启动进度：
  *   realmode_enter → pemode_enter → longmode_enter → init_finished
+ *
+ * 失败处置（2026-11-04 设计方定）：任何前置检查 / checkpoint 失败**第一时间**
+ * 走 kernel.elf 的失败停机手续（panic_v2），不再返回 KURD 让调用方硬撑——
+ * 旧行为是 return fatal + kinit 打印后继续跑，形成「半 SMP」，再由
+ * create_first_kthread 对未到岗的 pid 发 runaway IPI 超时，二次伤害成
+ * 更难懂的 panic（见 Docs/Debug/BUG_ap_bringup_checkpoint_budget.md）。
+ * 因此：本函数正常返回 == 全部 AP 已到岗。
  */
 extern "C" KURD_t ap_init_one_by_one()
 {
-    /* ── KURD 模板 ─────────────────────────────────────────────────── */
-    auto fail_k   = []->KURD_t{ return KURD_t(result_code::FAIL,   0, module_code::INTERRUPT,
-                    INTERRUPT_SUB_MODULES_LOCATIONS::loc_processor, 0,
-                    level_code::ERROR, err_domain::CORE_MODULE); };
-    auto fatal_k  = []->KURD_t{ return KURD_t(result_code::FATAL,  0, module_code::INTERRUPT,
-                    INTERRUPT_SUB_MODULES_LOCATIONS::loc_processor, 0,
-                    level_code::FATAL, err_domain::CORE_MODULE); };
+    /* ── KURD 模板（只剩成功）──────────────────────────────────────
+     * 失败路径一律 panic_v2（不返回），故不再有 fail/fatal 模板。 */
     auto succ_k   = []->KURD_t{ return KURD_t(result_code::SUCCESS, 0, module_code::INTERRUPT,
                     INTERRUPT_SUB_MODULES_LOCATIONS::loc_processor, 0,
                     level_code::INFO, err_domain::CORE_MODULE); };
 
-    KURD_t fail  = fail_k();
-    fail.event_code   = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::EVENT_CODE_APS_INIT;
-    KURD_t fatal = fatal_k();
-    fatal.event_code  = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::EVENT_CODE_APS_INIT;
     KURD_t succ  = succ_k();
     succ.event_code   = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::EVENT_CODE_APS_INIT;
 
     /* ── 前置检查 ─────────────────────────────────────────────────── */
     if ((uint64_t)&AP_realmode_start % 4096) {
-        init_printk("APs_bringup: AP_realmode_start not 4K aligned");
-        fatal.result = result_code::FATAL;
-        return fatal;
+        /* 引导段地址不合法 = bring-up 不可能成功 → 立即停机 */
+        panic_v2(nullptr,
+                 "APs_bringup: AP_realmode_start not 4K aligned (addr=0x%llx)"
+                 " — AP bring-up cannot proceed",
+                 (unsigned long long)(uint64_t)&AP_realmode_start);
     }
     if (gAnalyzer == nullptr) {
-        init_printk("APs_bringup: gAnalyzer is null");
-        fail.result = result_code::RETRY;
-        fail.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::RETRY_REASON_CODE::RETRY_REASON_CODE_DEPENDIES_NOT_INITIALIZED;
-        return fail;
+        panic_v2(nullptr,
+                 "APs_bringup: gAnalyzer is null — ACPI/APIC analyzer not "
+                 "initialized; AP bring-up cannot proceed");
     }
 
     x2apicid_t self_x2apicid = query_x2apicid();
@@ -345,9 +344,8 @@ extern "C" KURD_t ap_init_one_by_one()
     asm volatile("sfence" ::: "memory");
 
     /* ── 逐 AP 唤醒循环 ─────────────────────────────────────────────
-     * 每个 AP 的 processor_id 已在第二遍扫描时从 gs_complex_t slot 读回
-     * ──────────────────────────────────────────────────────────────── */
-    uint64_t ipi_fail_count = 0;
+     * 每个 AP 的 processor_id 已在第二遍扫描时从 gs_complex_t slot 读回。
+     * 任一阶段失败 = bring-up 失败 → panic_v2 立即停机（不回 KURD）。 */
 
     for (auto it = gAnalyzer->processor_x64_list->begin();
          it != gAnalyzer->processor_x64_list->end(); ++it)
@@ -367,13 +365,16 @@ extern "C" KURD_t ap_init_one_by_one()
 
         x2apic::x2apic_driver::raw_send_ipi(icr_sipi);
 
-        /* realmode enter — SIPI 可能未送达，超时则跳过此 AP */
+        /* realmode enter — SIPI 未送达 = bring-up 失败，立即停机 */
         {
             auto st = wait_for_checkpoint(stage_budget_us, observe_realmode, fail_dealing, pid);
             if (st == CHECKPOINT_TIMEOUT) {
-                init_printk("APs_bringup: realmode timeout for APIC %u", (unsigned)proc.apicid);
-                ipi_fail_count++;
-                continue;
+                panic_v2(nullptr,
+                         "APs_bringup: realmode timeout for APIC %u (pid %u, "
+                         "want=0x%x got=0x%x) — AP never started; halting",
+                         (unsigned)proc.apicid, (unsigned)pid,
+                         (unsigned)pid,
+                         (unsigned)realmode_enter_checkpoint.success_word);
             }
         }
 
@@ -387,8 +388,14 @@ extern "C" KURD_t ap_init_one_by_one()
                             (unsigned long)proc.apicid,
                             (unsigned long)pemode_enter_checkpoint.success_word,
                             (unsigned long)pemode_enter_checkpoint.failure_flags);
-                fatal.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::FATAL_REASON::AP_STAGE_FAIL;
-                return fatal;
+                panic_v2(nullptr,
+                         "APs_bringup: pemode %s for APIC %u (want=0x%x got=0x%x "
+                         "flags=0x%x) — halting",
+                         st == CHECKPOINT_FAIL ? "fail" : "timeout",
+                         (unsigned)proc.apicid,
+                         (unsigned)proc.apicid,
+                         (unsigned)pemode_enter_checkpoint.success_word,
+                         (unsigned)pemode_enter_checkpoint.failure_flags);
             }
         }
 
@@ -402,8 +409,14 @@ extern "C" KURD_t ap_init_one_by_one()
                             (unsigned long)(uint32_t)~pid,
                             (unsigned long)longmode_enter_checkpoint.success_word,
                             (unsigned long)longmode_enter_checkpoint.failure_flags);
-                fatal.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::FATAL_REASON::AP_STAGE_FAIL;
-                return fatal;
+                panic_v2(nullptr,
+                         "APs_bringup: longmode %s for pid %u (want=0x%x got=0x%x "
+                         "flags=0x%x) — halting",
+                         st == CHECKPOINT_FAIL ? "fail" : "timeout",
+                         (unsigned)pid,
+                         (unsigned)(uint32_t)~pid,
+                         (unsigned)longmode_enter_checkpoint.success_word,
+                         (unsigned)longmode_enter_checkpoint.failure_flags);
             }
         }
 
@@ -417,15 +430,19 @@ extern "C" KURD_t ap_init_one_by_one()
                             (unsigned long)(uint32_t)~proc.apicid,
                             (unsigned long)init_finish_checkpoint.success_word,
                             (unsigned long)init_finish_checkpoint.failure_flags);
-                fatal.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::FATAL_REASON::AP_STAGE_FAIL;
-                return fatal;
+                panic_v2(nullptr,
+                         "APs_bringup: init_finish %s for APIC %u (want=0x%x "
+                         "got=0x%x flags=0x%x) — halting",
+                         st == CHECKPOINT_FAIL ? "fail" : "timeout",
+                         (unsigned)proc.apicid,
+                         (unsigned)(uint32_t)~proc.apicid,
+                         (unsigned)init_finish_checkpoint.success_word,
+                         (unsigned)init_finish_checkpoint.failure_flags);
             }
         }
     }
 
-    if (ipi_fail_count) {
-        succ.result = result_code::PARTIAL_SUCCESS;
-        succ.reason = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::APS_INIT_RESULTS_CODE::PARTIAL_SUCCESS_CODE::PARTIAL_SUCCESS_CODE_SOME_APS_IPI_TIME_OUT;
-    }
+    /* 走到这里 == 每个 AP 的四个 checkpoint 全部到岗（中途任何失败都已
+     * panic 停机），不再有 PARTIAL_SUCCESS / 「跳过这个 AP」路径。 */
     return succ;
 }

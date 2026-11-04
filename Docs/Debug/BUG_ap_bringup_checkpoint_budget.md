@@ -114,8 +114,12 @@ AP1 在 1ms deadline 后几十 µs 才写 longmode_enter_checkpoint
 3. **失败分支补诊断**：pemode/longmode/init_finish 原本超时静默返回，现打印
    `want/got/flags` —— 本次取证全靠它一句话定位。
 
-> 未改：AP 失败处置策略（`return fatal` + kinit 继续跑）属于设计方裁定范围
-> （见 `BUG_ap_cr0_cpuid_shift_count.md` §6.1），本次不碰。
+> 失败处置（2026-11-04 设计方裁定，本事件后续 commit）：AP 初始化失败**第一时间**
+> 走 kernel.elf 的失败停机手续（`panic_v2`）——不再 `return fatal` + kinit 继续跑
+> （那条路会形成半 SMP，再被 `create_first_kthread` 的 runaway IPI 超时二次伤害）。
+> 因此 `ap_init_one_by_one` 不再返回失败 KURD（正常返回 == 全部 AP 到岗）；
+> `PARTIAL_SUCCESS` 与「realmode 超时跳过此 AP」路径一并移除；前置检查
+> （4K 对齐 / `gAnalyzer` 空）同样立即停机。
 
 ---
 
