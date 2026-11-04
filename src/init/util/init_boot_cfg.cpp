@@ -15,6 +15,7 @@
  *       init.leave_with_log.r8169_probe      → bool（r8169 硬件契约探针总闸）
  *       init.leave_with_log.r8169_reset_experiment → bool（r8169 复位判据实体机实验）
  *       init.leave_with_log.r8169_tx_hello   → bool（r8169 首帧 TX 冒烟，3 轮）
+ *       init.leave_with_log.r8169_phy_firmware → text（PHY 固件在 initramfs 内的路径）
  *       init.log.gop                         → bool（init_printk 的 GOP 后端）
  *       panic.dump.target_volume_uuid        → 36 字符（Phase 4 写进 bbs）
  *     kernel 世界的键保持默认、只计 foreign，不算错误。
@@ -91,6 +92,15 @@ bool apply_entry(const text_cfg_entry* e)
     if (text_cfg_key_is(e, "init.leave_with_log.r8169_tx_hello")) {
         if (!text_cfg_bool01(e, &b)) return false;
         g_init_boot_cfg.leave_with_log_r8169_tx_hello = b;
+        return true;
+    }
+    if (text_cfg_key_is(e, "init.leave_with_log.r8169_phy_firmware")) {
+        // 路径比 UUID 长：单独一份有界拷贝（不套 UUID 的 36 字符上限）。
+        if (e->val_len > BOOT_CFG_PATH_STR_MAX) return false;
+        for (uint32_t i = 0; i < e->val_len; ++i) {
+            g_init_boot_cfg.leave_with_log_r8169_phy_fw[i] = e->val[i];
+        }
+        g_init_boot_cfg.leave_with_log_r8169_phy_fw[e->val_len] = '\0';
         return true;
     }
     if (text_cfg_key_is(e, "init.log.gop")) {

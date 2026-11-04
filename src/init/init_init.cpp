@@ -68,6 +68,7 @@ static constexpr uint64_t INIT_TO_KERNEL_MAGIC = 0x494E494B524E4C48ULL; // "INIK
 // （P3 高半的 Kspace_phyaddr_access_window 资产），本变量绝不改指向它。
 // 放在文件级全局是刻意的：全局裸指针零动态初始化，不违反"禁止全局 C++ 构造"纪律。
 vaddr_t g_phy_window_vbase = 0;
+uint64_t g_initramfs_pa = 0;   // initramfs 物理基址（Phase 2.5 定格）
 
 // ── BSS: 堆位图 ──
 // flat bitmap: 1 bit = 8B，2MB 堆 → 2MB/8 = 262144 bits = 32KB
@@ -288,6 +289,7 @@ static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* 
 
     em->ramfs_base = (uint64_t)ramfs->raw_data;   // PA
     em->ramfs_size = align_up(ramfs->file_size, 4096);
+    g_initramfs_pa = em->ramfs_base;              // 供晚到的业务入口按路径取文件
 
     // 语义态提交：initramfs = kernel_file_property（VFS 消化后可转 user_file）。
     // 防御性页对齐（raw_data 起点/大小不保证 4K 对齐），对齐后覆盖区间 ⊇ 资产区间。

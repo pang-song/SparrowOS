@@ -63,6 +63,7 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.r8169_probe",     BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_reset_experiment", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
+    { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
 };
@@ -83,6 +84,8 @@ inline const boot_cfg_key_spec* boot_cfg_spec_find(const char* key, uint16_t len
 
 // RavenFS volume UUID 的规范文本形态：8-4-4-4-12 = 36 字符（+ NUL）。
 constexpr uint32_t BOOT_CFG_UUID_STR_MAX = 36;
+// initramfs 内文件路径（如 "/firmware/rtl8168h-2.fw"）的上限（+ NUL）。
+constexpr uint32_t BOOT_CFG_PATH_STR_MAX = 96;
 
 // ────────────────────────────────────────────────────────────────
 // 取值落地（init.elf / kernel.elf 各一份同名不同实例）
@@ -118,6 +121,9 @@ struct boot_cfg_t {
     bool        leave_with_log_r8169_reset_experiment;
     // 首帧 TX 冒烟（3 轮幂等；会分配 DMA 并真发包，默认关）
     bool        leave_with_log_r8169_tx_hello;
+    // PHY 厂商固件在 initramfs 内的路径（空串 = 不播放）。
+    // 解压后的裸 .fw 由构建期打进 initramfs（976 B 量级，不压缩）。
+    char        leave_with_log_r8169_phy_fw[BOOT_CFG_PATH_STR_MAX + 1];
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
@@ -145,6 +151,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_r8169_probe = false,
     .leave_with_log_r8169_reset_experiment = false,
     .leave_with_log_r8169_tx_hello = false,
+    .leave_with_log_r8169_phy_fw = { 0 },
     .init_log_gop = false,
     .panic_mvp = 0,
     .panic_dump_target_uuid = { 0 },

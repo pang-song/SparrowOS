@@ -20,6 +20,10 @@
 #include "init/core_hardwares/r8169/r8169_init_env.h"
 #include "init/core_hardwares/r8169/r8169_locate.h"
 #include "init/core_hardwares/r8169/r8169_phy.h"
+#include "init/core_hardwares/r8169/r8169_phy_fw.h"
+#include "init/core_hardwares/r8169/r8169_platform.h"
+#include "init/initramfs_lookup.h"   /* g_initramfs_pa / initramfs_lookup */
+#include "init/util/init_boot_cfg.h" /* PHY 固件路径键 */
 #include "init/core_hardwares/r8169/r8169_regs.h"
 #include "init/init_xsdt.h"       /* g_init_xsdt_pbase */
 #include "init/kernel_mmu.h"      /* mmu_partition */
@@ -66,6 +70,94 @@ void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
     mac[3] = static_cast<uint8_t>(mac0 >> 24);
     mac[4] = static_cast<uint8_t>(mac4);
     mac[5] = static_cast<uint8_t>(mac4 >> 8);
+}
+
+
+// ── 厂商固件回调（Linux r8168g_mdio_write/read 的换算，r8169_main.c:1249-1288）
+// 固件把“写 0x1f”吸收成 page 状态，之后每条访问都带 (page, reg) 过来：
+//   · page == 0xa40（OCP_STD_PHY_BASE>>4）→ 地址 = 0xa400 + reg*2（reg 0..0x1f）
+//   · 其它 page                            → 地址 = (page<<4) | ((reg-0x10)*2)
+//   · page == 0xfc2（MAC MCU 通道）        → 本驱动未实现 OCPAR 通道，直接失败
+// 这样固件里的标准 MII 访问与分页访问都能落到同一对 GPHY_OCP 原语上。
+constexpr uint32_t kStdPhyPage = 0xa40;
+constexpr uint32_t kMacMcuPage = 0xfc2;
+
+bool fw_addr(uint32_t page, uint32_t reg, uint32_t* out)
+{
+    if (out == nullptr) return false;
+    if (page == kMacMcuPage) return false;          // MAC MCU 通道未实现
+    if (page == kStdPhyPage) {
+        if (reg > 0x1f) return false;
+        *out = 0xa400u + reg * 2u;
+        return true;
+    }
+    if (reg < 0x10 || reg > 0x1f) return false;
+    *out = (page << 4) | ((reg - 0x10u) * 2u);
+    return true;
+}
+
+bool fw_write_cb(void* ctx, uint32_t page, uint32_t reg, uint16_t val)
+{
+    auto* p = static_cast<r8169::phy*>(ctx);
+    uint32_t addr = 0;
+    if (!fw_addr(page, reg, &addr)) return false;
+    return p->ocp_write(addr, val);
+}
+
+bool fw_read_cb(void* ctx, uint32_t page, uint32_t reg, uint16_t* out)
+{
+    auto* p = static_cast<r8169::phy*>(ctx);
+    uint32_t addr = 0;
+    if (!fw_addr(page, reg, &addr)) return false;
+    return p->ocp_read(addr, out);
+}
+
+// 延时回调的 ctx 与读写回调不同（读写要 phy，延时要 platform），而
+// r8169_phy_fw 的 ops 只带一个 ctx → 用文件级指针承接（init 单线程、无并发）。
+r8169::init_platform* s_fw_host = nullptr;
+
+void fw_delay_cb(void* /*ctx*/, uint32_t ms)
+{
+    if (s_fw_host != nullptr) {
+        s_fw_host->delay_us(static_cast<uint64_t>(ms) * 1000ull);
+    }
+}
+
+// 从 initramfs 按 boot.cfg 给的路径取固件并播放。返回：
+//   1 = 播过且成功；0 = 没配置/没找到（跳过，不是错误）；-1 = 播了但失败
+int play_phy_firmware(r8169::init_platform& host, r8169::phy& p)
+{
+    const char* path = g_init_boot_cfg.leave_with_log_r8169_phy_fw;
+    if (path[0] == '\0') return 0;
+    if (g_initramfs_pa == 0) return 0;
+
+    const auto* rh = reinterpret_cast<const initramfs_header*>(
+        uintptr_t(PHYACC_VA(g_initramfs_pa)));
+    uint64_t sz = 0;
+    const uint64_t va = initramfs_lookup(rh, path, &sz);
+    if (va == 0 || sz == 0) {
+        init_printk("r8169: phy_fw: %s not found in initramfs (%lu bytes "
+                    "initramfs base=0x%lx)",
+                    path, (unsigned long)sz,
+                    (unsigned long)g_initramfs_pa);
+        return 0;
+    }
+
+    init_printk("r8169: phy_fw: playing %s (%lu bytes from initramfs)",
+                path, (unsigned long)sz);
+
+    // ctx 统一传 phy*；延时回调需要 platform，用一个文件级指针承接
+    //（单线程、无并发，init 世界里一次只播一份固件）。
+    r8169::phy_fw_ops ops{};
+    ops.write = &fw_write_cb;
+    ops.read = &fw_read_cb;
+    ops.delay_ms = &fw_delay_cb;
+    s_fw_host = &host;
+    const bool ok = r8169::run_phy_firmware(
+        reinterpret_cast<const uint8_t*>(uintptr_t(va)),
+        static_cast<uint32_t>(sz), ops, &p);
+    init_printk("r8169: phy_fw: %s", ok ? "done" : "FAILED (see phy: lines)");
+    return ok ? 1 : -1;
 }
 
 } // namespace
@@ -181,6 +273,20 @@ bool tx_hello(mmu_partition& mmio_partition)
             ok = false;
             break;
         }
+        // ── 4a. 厂商 PHY 固件（全量正式路径的一部分，Linux 在 hw_phy_config
+        //        第一句就播 rtl8168h-2.fw）。缺失只跳过、不失败。
+        const int fw_rc = play_phy_firmware(host, p);
+        if (fw_rc < 0) {
+            init_printk("r8169: tx_hello: cycle %u: PHY firmware failed",
+                        static_cast<unsigned>(cycle));
+            p.power_down();
+            ctl.tx_stop();
+            ctl.tx_release();
+            close_window(host, d, &w);
+            ok = false;
+            break;
+        }
+
         {
             uint32_t link_ms = 0;
             bool link = false;
