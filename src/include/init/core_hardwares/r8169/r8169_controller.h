@@ -105,7 +105,19 @@ public:
     // 为什么 `tx_start` 里不置 CmdRxEnb：本轮只验 TX。RX 环属于第三跳，
     // 且未初始化的 RX 环基址即使非 0 也不会 DMA（RxEnb=0）。
     //
+    // ⚠️ 调用时机（2026-11-04 W-C1 实测 + Linux 源码对照，见台账 Q7）
+    // ------------------------------------------------------------
+    //   `CmdTxEnb` 是**请求位**，不是"已就绪"状态位；它必须在 MAC 侧 PHY
+    //   bring-up（固件播放 / 自协商）**之后**置位才算数。顺序错了的指纹是：
+    //   `ChipCmd` 读回 0x04、`TxDescUnavail=0`、`IntrStatus` 只有 LinkChg，
+    //   而描述符 `OWN` 永远不清 —— 门铃被完全忽略，四信号一个都不来。
+    //   Linux 的固定顺序：`rtl_hw_reset` 清使能(:2676) → `rtl8169_init_phy`
+    //   （含固件，:5037）→ `rtl_hw_start` 末尾才写 `CmdTxEnb|CmdRxEnb`(:4131)。
+    //   本驱动目前把这一步提前到了 PHY 之前；tx_hello 靠 send_frame 的两段式
+    //   恢复兜底 —— 那是补丁，不是契约（Q7 的裁定项）。
+    //
     // MaxTxPacketSize 的 XID 分支（2026-11-04 静态关账，W-I5）
+
     // ------------------------------------------------------------
     //   `tx_start` 按 `is_8168evl_up(xid)` 决定是否把 MaxTxPacketSize 写成
     //   `EarlySize`(0x27)。Linux 的该谓词是 VER_34..VER_52（不含 39）；

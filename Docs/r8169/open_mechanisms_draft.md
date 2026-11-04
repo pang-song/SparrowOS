@@ -164,33 +164,83 @@ IFG/burst 组合）。读数见 `real_mechain_test` 的 clock_ruler 报告。
 
 ---
 
-## Q7. `CmdTxEnb` 需要一次 0→1 边沿才真正武装（2026-11-04 新增）
+## Q7. `CmdTxEnb` 是**请求位**：置位必须晚于 PHY bring-up（2026-11-04，实测 + 源码双向确认）
 
-**现象**
-- bring-up 顺序照 Linux（`Cfg9346` 解锁 → `MaxTxPacketSize` → 锁回 → TSAD →
-  `ChipCmd=CmdTxEnb` → `TxConfig`）之后，**首帧门铃什么都不会发生**：
-  描述符 `OWN` 一直是 1、`IntrStatus` 只有 `LinkChg`、`TxDescUnavail=0`、
-  `ChipCmd` 读回仍是 `0x04`（使能位在）。
-- tx_hello 的历史日志里，每一轮的第一帧都靠 **recovery stage 2**
-  （`ChipCmd` 关→开 + 重敲门铃）才动起来 —— 同一个现象，只是被当成"恢复手段"。
-- 显式在 PHY bring-up 之后做一次 `CmdTxEnb` 的 0→1 边沿，随后 12/12 帧正常，
-  四信号 2 圈内全部到齐。
+**一句话**：这一位回答"我们请求开 TX 了吗"，不回答"TX 引擎武装了吗"。而且它有一个
+**必须遵守的顺序**——置位要发生在 MAC 侧 PHY bring-up（固件播放 / 自协商）**之后**。
+顺序错了，位读回仍然是 `0x04`，引擎一个描述符都不取。
 
-**为什么重要**
-- 它把"首帧慢"从"完成语义问题"里摘出去了：不武装时四信号一个都不来，
-  不是"来得很晚"。
-- 现驱动的 `tx_start()` 把 `CmdTxEnb` 写在 PHY bring-up **之前**，而 PHY 固件
-  播放 / 自协商期间 MAC 侧状态机被复位过 —— 使能位"写着"不等于"武装着"。
+---
 
-**待设计方裁定（不是 AI 自行改的）**
-1. 武装动作放哪：`tx_start()` 尾部再补一次边沿？还是在 `open()`/PHY bring-up
-   之后由生命周期负责？
-2. `send_frame` 的两段式恢复要不要保留：如果武装在前面做对了，恢复分支应该
-   永不触发；它现在既是安全网，也是"武装没做对"的遮羞布，日志里看不出来。
+### 实测（tx_timeline，LpVice，2026-11-04）
 
-**验证方法**：在 `tx_start()` 之后读 `ChipCmd`/`IntrStatus`，再做/不做边沿，
-各发一帧对照即可；tx_timeline 的 `tx_timeline.frame` 行里 `mask` 全 0 就是
-"没武装"的特征指纹。
+| 状态 | 描述符 OWN | `IntrStatus` | `TxDescUnavail` | `ChipCmd` | 结果 |
+|---|---|---|---|---|---|
+| 在 phy_fw + 自协商**之前**置使能 | 一直 1 | 只有 `LinkChg` | **0** | `0x04` | 12/12 帧 timeout |
+| link up 之后补 `0x04→0x00→0x04` | 同圈清零 | `TxOK` 置起 | 0 | `0x04` | 12/12 完成，四信号 2 圈内到齐 |
+
+同一份描述符、同一个门铃、同一个寄存器读回值，**唯一差别是使能位有没有在 PHY 之后
+重新置一次**。同一个指纹也出现在 tx_hello 的历史日志里：每一轮的第一帧都要靠
+`recovery stage 2`（`ChipCmd` 关→开 + 重敲门铃）才动。
+
+### 源码（linux-7.2.10，`drivers/net/ethernet/realtek/r8169_main.c`）
+
+```
+rtl8169_up()                    :5029
+    phy_init_hw / phy_resume
+    rtl8169_init_phy()          :5037   ← r8169_hw_phy_config：播固件 + EPHY/ERI 那串
+    rtl_reset_work()            :5040
+        rtl8169_cleanup()       :4269
+            rtl_hw_reset()      :2676  ← ChipCmd = CmdReset，使能位随之清零
+        rtl_hw_start()          :4104
+            rtl_set_rx_tx_desc_registers()      ← TSAD / RxDesc
+            ...
+            RTL_W8(ChipCmd, CmdTxEnb|CmdRxEnb)  :4131  ← **最后一步**才置使能
+```
+
+Linux 的固定顺序是：**复位清使能 → PHY bring-up（含固件）→ 描述符寄存器 →
+最后置使能**。于是每一次生命周期都天然带一个"发生在 PHY 之后"的 0→1 边沿。
+我们的 `tx_start()` 把这一整步（TSAD + `CmdTxEnb` + `TxConfig`）提前到了 PHY 之前 ——
+不是踩了别人的雷，而是**挪走了 Linux 里位置固定的那一步**。
+
+### 判定
+
+1. `CmdTxEnb` = **请求位**；读回 `0x04` 只证明"请求过"，不证明"武装了"。
+2. 真正的契约是**顺序契约**：使能必须在 MAC 侧 PHY bring-up 完成之后置位。
+3. 目前**没有任何寄存器**能自证"武装好了"。唯一判据是发一帧看 `OWN`/`TxOK`；
+   或者认失败指纹：`OWN` 不清 + `TxDescUnavail=0` + `IntrStatus` 只有 `LinkChg`
+   + `chipcmd=0x04`。tx_timeline 里 `mask` 缺位就是这一组指纹。
+
+### 机制级仍开放（候选，别往下猜）
+
+- **A**：固件播放里的 MAC OCP 批写把 MAC 数据通路复位了（我们播的是同一份
+  `rtl8168h-2.fw`）；
+- **B**：PHY 软复位 / 自协商期间 MAC 的时钟或复位域被牵动，使能锁存被清；
+- **C**：使能是**边沿锁存**语义，长期置位后再发生其它事件就失效。
+
+已排除（本轮实测数据直接否掉）：
+
+- `r8168g_wait_ll_share_fifo_ready`（`MCU.LINK_LIST_RDY = BIT(1)`，:375/:5371）——
+  我们每帧日志里 `mcu=0x12 / 0x32`，**bit1 始终为 1**，说明未武装状态下共享 FIFO
+  也是 ready 的，不是它；
+- MAC OCP `0xe8de` 的 `BIT(14)=0 / BIT(15)=1` 握手（:5507/:5510）——只在 probe 的
+  `rtl_hw_init_8168g()`（:5499）里做，与本次现象无关。
+
+### 待设计方裁定
+
+1. **武装放哪**：
+   - A. 把 `tx_start()` 改成 Linux 式顺序（先复位清使能、最后置位），并让生命周期
+     在 PHY bring-up 之后调用它；
+   - B. 保留 `tx_start()` 现状，由 `open()`/bring-up 在 PHY 之后补一次边沿
+     —— 实验里用的就是这个，已验证有效，但属于补丁。
+2. **`send_frame` 的两段式恢复去留**：武装做对之后它应该永不触发。保留它有诊断价值，
+   也有"遮羞布"风险（真没武装时被悄悄救回来，日志里看不出来）。
+   倾向：保留但**降级为只记录、不自救**，让"没武装"暴露成一条醒目的失败。
+
+### 下一步可判定实验
+
+按 A 改 `tx_start()` 的落点后发一帧：若第一帧不再需要恢复、`mask` 完整，
+顺序契约即成立；随后可把恢复分支降级并观察一段时间是否还有触发。
 
 ---
 
