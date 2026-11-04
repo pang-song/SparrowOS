@@ -10,7 +10,8 @@
  * 固定文本前缀 "[INIT] "（标识「初始化阶段文本」），并硬编码【广播】三条腿：
  *   ① 内存环（DmesgRingBuffer_v2 结构化记录；待 soul / 环头下沉 abi/ 后接入）
  *   ② GOP 文本控制台
- *   ③ UART（基址来自 loader 包字段 / kernel 侧资产，不写死 COM1）
+ *   ③ UART（基址来自 loader 包字段 / kernel 侧资产，不写死 COM1；
+ *      受 /boot.cfg 的 init.uart 运行期闸门约束 —— 实体机往往没有外显 UART）
  *
  * 唯一 formatter 仍是 klog::vprintkv2（log/vprintkv2.h，freestanding，双向共用）。
  */
@@ -37,6 +38,21 @@ void init_printk_set_gop(bool enabled);
 // 读回当前状态。存在的唯一理由：需要"临时关屏再恢复"的代码（如行锤实验窗口）
 // 必须能保存现场 —— 直接把 true 写回去会盖掉 /boot.cfg 的 init.log.gop=0。
 bool init_printk_gop_enabled();
+
+// UART 文本后端运行期开关（/boot.cfg 的 init.uart）。
+// 初值 = 编译期 INIT_LOG_UART；init_boot_cfg_load 解析后按配置覆盖。
+//
+// 为什么需要这个闸门：实体机（LpVice / PSLaptop）是没有外显 UART 的现代 PC，
+// 串口顶多是固件遗留的一个"看起来存在"的端口 0x3F8。轮询发送在那种端口上
+// 除了白等 LSR.THRE 没有任何产出，而 init 期一行日几百微秒的量级会累积。
+// 关掉它只影响「上不上串口」：ring_log 照常记录（leave_with_log 落盘仍有效），
+// GOP 后端按 init.log.gop 独立放行。
+// 注意边界：init_fatal 的收尸路径【不】受本开关约束 —— 死给你看的时候必须有话说。
+void init_printk_set_uart(bool enabled);
+
+// 读回当前状态。同 GOP：需要"临时关掉再恢复"的代码必须保存现场，
+// 别把 true 写回去盖掉 /boot.cfg 的 init.uart=0。
+bool init_printk_uart_enabled();
 
 // 便利：printf → 调用方缓冲区（用于循环拼一行等多段组装），返回写入字节数。
 // 与 init_printk 共用同一 formatter；不落环、不广播。

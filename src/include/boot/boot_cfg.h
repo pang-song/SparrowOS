@@ -65,6 +65,7 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.r8169_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_clock_ruler", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
+    { "init.uart", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
 };
@@ -127,6 +128,9 @@ struct boot_cfg_t {
     // PHY 厂商固件在 initramfs 内的路径（空串 = 不播放）。
     // 解压后的裸 .fw 由构建期打进 initramfs（976 B 量级，不压缩）。
     char        leave_with_log_r8169_phy_fw[BOOT_CFG_PATH_STR_MAX + 1];
+    // init.uart：init_printk 的 UART 文本后端（与 kernel 侧 log.uart 独立）。
+    // 实体机是没有外显 UART 的现代 PC —— 这个开关的主要用途就是在那种机器上关掉它。
+    bool        init_log_uart;
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
@@ -156,6 +160,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_r8169_tx_hello = false,
     .leave_with_log_r8169_clock_ruler = false,
     .leave_with_log_r8169_phy_fw = { 0 },
+    .init_log_uart = true,   // = 编译期 INIT_LOG_UART；TCG 取证依赖串口，默认不改
     .init_log_gop = false,
     .panic_mvp = 0,
     .panic_dump_target_uuid = { 0 },

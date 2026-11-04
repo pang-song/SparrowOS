@@ -16,6 +16,7 @@
  *       init.leave_with_log.r8169_reset_experiment → bool（r8169 复位判据实体机实验）
  *       init.leave_with_log.r8169_tx_hello   → bool（r8169 首帧 TX 冒烟，3 轮）
  *       init.leave_with_log.r8169_phy_firmware → text（PHY 固件在 initramfs 内的路径）
+ *       init.uart                            → bool（init_printk 的 UART 后端）
  *       init.log.gop                         → bool（init_printk 的 GOP 后端）
  *       panic.dump.target_volume_uuid        → 36 字符（Phase 4 写进 bbs）
  *     kernel 世界的键保持默认、只计 foreign，不算错误。
@@ -108,6 +109,11 @@ bool apply_entry(const text_cfg_entry* e)
         g_init_boot_cfg.leave_with_log_r8169_phy_fw[e->val_len] = '\0';
         return true;
     }
+    if (text_cfg_key_is(e, "init.uart")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        g_init_boot_cfg.init_log_uart = b;
+        return true;
+    }
     if (text_cfg_key_is(e, "init.log.gop")) {
         if (!text_cfg_bool01(e, &b)) return false;
         g_init_boot_cfg.init_log_gop = b;
@@ -167,11 +173,12 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
         }
     }
 
-    // init_printk 的 GOP 后端是【运行期】开关：配置文件缺省时保持编译期默认，
-    // 有键则按值覆盖（init.log.gop=1 → 打，0 → 不打）。
+    // init_printk 的 UART / GOP 后端都是【运行期】开关：配置文件缺省时保持编译期默认，
+    // 有键则按值覆盖（init.uart=0 → 不上串口，日志仍落环）。
+    init_printk_set_uart(g_init_boot_cfg.init_log_uart);
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
     init_printk("boot.cfg(init): status=%s applied=%u foreign=%u unknown=%u "
-                "invalid=%u line=%u | log.gop=%u row_hammer=%u e1000e=%u/%u "
+                "invalid=%u line=%u | uart=%u log.gop=%u row_hammer=%u e1000e=%u/%u "
                 "r8169=%u/%u/%u/%u",
                 text_cfg_status_name((text_cfg_status)g_cfg_stat.status),
                 (unsigned)g_cfg_stat.applied,
@@ -179,6 +186,7 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                 (unsigned)g_cfg_stat.unknown,
                 (unsigned)g_cfg_stat.invalid,
                 (unsigned)g_cfg_stat.err_line,
+                (unsigned)(g_init_boot_cfg.init_log_uart ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_row_hammer ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_probe ? 1u : 0u),

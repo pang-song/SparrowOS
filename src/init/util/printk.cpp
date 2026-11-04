@@ -3,8 +3,8 @@
 //
 // 流程：固定 "[INIT] " 前缀（调用点不写，全由函数加）→ vprintkv2 写 body
 // → 整条落 ring_log（record_add 截获 {ts_us,seq} → putsk）
-// → 文本后端：UART 仍由编译期宏决定；GOP 改为【运行期】开关
-//   （/boot.cfg 的 init.log.gop），初值 = 编译期 INIT_LOG_GOP。
+// → 文本后端：UART / GOP 两个【运行期】开关，各自独立
+//   （/boot.cfg 的 init.uart / init.log.gop），初值 = 编译期 INIT_LOG_UART / INIT_LOG_GOP。
 //
 // 无 level（固定 INFO）/ 无锁（单线程）/ ts 来自环境提供的 now_ts_us()。
 // ════════════════════════════════════════════════════════════════
@@ -30,6 +30,10 @@ static const char INIT_PREFIX[] = "[INIT] ";    // 初始化阶段固定标记�
 // GOP 运行期开关：常量初始化，无全局构造；init_boot_cfg_load 解析配置后覆盖。
 static bool s_log_gop = (INIT_LOG_GOP != 0);
 
+// UART 运行期开关：编译期宏 INIT_LOG_UART 只决定"这份映像有没有串口后端"
+// （是否 include / 链接 serial_module），跑起来打不打由本 bool 决定。
+static bool s_log_uart = (INIT_LOG_UART != 0);
+
 void init_printk_set_gop(bool enabled)
 {
     s_log_gop = enabled;
@@ -38,6 +42,16 @@ void init_printk_set_gop(bool enabled)
 bool init_printk_gop_enabled()
 {
     return s_log_gop;
+}
+
+void init_printk_set_uart(bool enabled)
+{
+    s_log_uart = enabled;
+}
+
+bool init_printk_uart_enabled()
+{
+    return s_log_uart;
 }
 
 // 文本后端前缀 "[<ts_us>] [<seq>] "（body 自带 [INIT]）—— 手写 u64 十进制，免依赖
@@ -82,9 +96,11 @@ void init_printk(const char* fmt, ...)
     char     pfx[64];
     uint32_t pl = build_text_prefix(pfx, sizeof(pfx), hdr.ts_us, hdr.record_seq);
 #if INIT_LOG_UART
-    polling_puts(pfx, (uint64_t)pl);
-    polling_puts(buf, (uint64_t)total);
-    polling_puts("\r\n", 2);
+    if (s_log_uart) {
+        polling_puts(pfx, (uint64_t)pl);
+        polling_puts(buf, (uint64_t)total);
+        polling_puts("\r\n", 2);
+    }
 #endif
     if (s_log_gop) {
         init_textconsole::PutString(pfx, pl);
