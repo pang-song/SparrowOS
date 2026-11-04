@@ -18,6 +18,7 @@
 
 #include "init/core_hardwares/r8169/r8169_controller.h"
 #include "init/core_hardwares/r8169/r8169_init_env.h"
+#include "init/core_hardwares/r8169/r8169_link.h"
 #include "init/core_hardwares/r8169/r8169_experiment_log.h"
 #include "init/core_hardwares/r8169/r8169_locate.h"
 #include "init/core_hardwares/r8169/r8169_phy.h"
@@ -69,7 +70,9 @@ constexpr uint32_t kPhyLinkTimeoutMs = 8000;
 //
 // ⚠️ 不能缩到 0：落点本身在抖（有 0 ms 也有 0.7 s）。将来 kshell 的常驻
 //    hello 帧如果要把这段初始化延迟算进启动预算，就按这个常量算，别各自拍。
-constexpr uint32_t kLinkSettleMs = 1500;
+//
+// 数值定义已抽到 `r8169_link.h`（RX 实验也要用同一个数，不许抄第二份）。
+constexpr uint32_t kLinkSettleMs = r8169::kPeerForwardSettleMs;
 
 // 每轮连发多帧、覆盖对端转发窗口（单帧踩空就整轮白跑）。
 constexpr uint32_t kFramesPerCycle = 10;
