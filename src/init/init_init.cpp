@@ -13,6 +13,7 @@
 #include "init/util/leave_with_log.h"
 #include "init/util/smbios_scan.h"      // Phase 1a：SMBIOS → 平台事实资产
 #include "init/util/hpet_early.h"
+#include "init/util/init_time.h"        // init_tsc_probe（TSC invariant/标定横幅）
 #include "initramfs/fs_format.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（基址/初始化）
 #include "init/init_fatal.h"
@@ -647,6 +648,13 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     init_hpet_early(hpet_va);   // hpet_va == 0 → 静默跳过
     init_printk("Phase 1: I/O ready (GOP fb=%p HPET=%p)",
                 (void*)fb_va, (void*)hpet_va);
+
+    // ── TSC 能力探测（invariant / TSC-deadline / 频率源）：一行自述横幅 ──
+    //    位置纪律：必须在 init_hpet_early 之后（校准兜底要用 HPET），
+    //    在一切测量/落盘之前（rowhammer 与 r8169 都用它；sink 落盘时
+    //    这行已经在环里，于是「这份日志的时基是什么」可自证）。
+    //    缺能力只降级记账，不 halt —— 见 init_time.h 的头注释。
+    (void)init_tsc_probe();
 
     // ── Phase 2.5：initramfs 原位 mark_used（升格 kernel_file_property）──
     initramfs_mark_used(header, &em);
