@@ -112,10 +112,28 @@ IFG/burst 组合）。读数见 `real_mechain_test` 的 clock_ruler 报告。
 | 3.4 | `rtl_eri_set_bits(0xdc, 0x001c)`、`rtl_reset_packet_filter` | `main.c:3574-3576` | 未移植 | RX 过滤 |
 | 3.5 | `rtl_eri_write(0x5f0, 0x4f87)` | `main.c:3578` | 未移植 | 未知（无注释） |
 | 3.6 | ERI `0xc0 = 0`、`0xb8 = 0` | `main.c:3582-3583` | 未移植 | 未知 |
-| 3.7 | `rtl_disable_rxdvgate`（`MISC(0xf0) &= ~BIT(19)`） | `main.c:3580` | **已移植**（`r8169_rx.cpp`，2026-11-04） | RX 数据通路必需 —— **真机证实**：固件留下的 `MISC` 里该位是置起的，清掉之后 RX 才通（读数在 test 仓 RX 报告） |
+| 3.7 | `rtl_disable_rxdvgate`（`MISC(0xf0) &= ~BIT(19)`） | `main.c:3580` | **已移植**（`r8169_rx.cpp`，2026-11-04） | RX 数据通路必需 —— **因果已由 W-R2 真机证实**：同一切口只改这一处（不清），**一帧都进不来，连对端主机自己的广播/组播帧也进不来** ⇒ 它是"通路闸"，不是"过滤器" |
 | 3.8 | MAC OCP 串：`0xe056/0xe052/0xe0d6/0xd420/0xe63e/0xc094/0xc09e` | `main.c:3603-3611` | 未移植 | 未知（厂商调优） |
-| 3.9 | `CPlusCmd` 按 `tp->cp_cmd` 重设、`RxConfig`/`RxMaxSize`/`rtl_set_rx_mode` | `main.c:4104-4136` | 未移植 | RX 为主 |
+| 3.9 | `CPlusCmd` 按 `tp->cp_cmd` 重设、`RxConfig`/`RxMaxSize`/`rtl_set_rx_mode` | `main.c:4104-4136` | **RxConfig/RxMaxSize/rx_mode 已移植**（`r8169_rx.cpp`）；`CPlusCmd` 未动 | RX 为主 —— W-R2 已把三个旋钮的语义量出来（见下方"RX 过滤三旋钮"） |
 | 3.10 | `MaxTxPacketSize` 之外的 `TxConfig` 位（`TXCFG_AUTO_FIFO` 已做） | `main.c:2788` | 已做 | — |
+
+### RX 过滤三旋钮的实测语义（W-R2，2026-11-04 真机）
+
+三个旋钮彼此正交，而且都**不是"锦上添花"** —— 同一切口只改一个，效果都是
+"整类帧消失"：
+
+| 旋钮 | 关掉/改小之后 | 说明 |
+|---|---|---|
+| `MISC.bit19`（rxdvgate） | **全部消失**（含对端主机的广播/组播） | 数据通路闸门，位置在过滤**之前**；不清它 = MAC 根本不往环里写 |
+| `RxConfig` accept 字段 | accept=0 ⇒ **全部消失**；只留 `AcceptMyPhys` ⇒ 只剩本机单播 | 这是**过滤总闸**；广播/组播/单播各自一位 |
+| `MAR0`（组播 hash） | hash 全 0 + 仍置 `AcceptMulticast` ⇒ **组播消失，广播不受影响** | 组播是"accept 位 + hash"两级：位开只是允许查表 |
+| `RxMaxSize` | 96 ⇒ 60 B 帧照进、1514 B 被拒 | 它是**最大帧长**（含 4 B FCS），不是"缓冲多大"的提示 |
+
+两个附带结论：
+- `accept0` / `no_rxdvgate` 时对端主机自己的 IPv6/MLD 帧也一起消失 ⇒ 那些外来帧
+  是广播/组播（`myphys_only` 同样把它们挡掉），印证"环里的陌生帧 = 主机自己的
+  广播噪声"这条运维结论；
+- `RxMaxSize=96` 时外来帧仍然进得来 ⇒ 它们的线上长度小于 96 B。
 
 **验证顺序建议**：3.2 → 3.1 → 3.5/3.6 → 3.8。每加一条都跑一次
 `tx_hello`（3 轮）+ 观察位抓包，并按 Q1 的方法记录 TxOK 延迟，用数据决定
