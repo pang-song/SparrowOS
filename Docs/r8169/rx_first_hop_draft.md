@@ -219,16 +219,46 @@ MISC(0xf0) &= ~RXDV_GATED_EN        // RXDV_GATED_EN = 1<<19，:425
 
 ### W-R1（一轮开机，单配置）
 
-配置 = 上面 §4/§5/§6 的"Linux 全量"。对端持续循环打六类帧（§8），
-SUT 轮询 5 s，记录：
+配置 = 上面 §2/§4/§5/§6 的"Linux 全量"（变体名 `base`）。记录：
 
-1. 每类的收帧数 / 首个序号 / 长度 / 错误位（**热路径不打印**，见 §10）；
-2. 归还描述符后继续收能不能接上（游标）；
-3. `RxOK` / `RxBufEmpty` / `RxConfig` 读回 / `RxDescAddr` 回读；
-4. 帧长是否含 FCS（§3.3 第 2 条）。
+1. 每类的收帧数 / 首个与最后序号 / 跳号 / 重号 / 长度 min-max / 长度符合预期
+   的帧数 / 错误位或集 / 首帧时刻（**热路径不打印**，见 §9）；
+2. 8 条 sample：`cls / seq / t_send_ns / t_recv_us / pass / n_in_pass`；
+3. RMON 增量（`rx_packets / rx_errors / rx_missed / align_errors`）与
+   `RxConfig` / `RxMaxSize` / `MISC` / `ChipCmd` 的读回（`rx: start ...` 那行）；
+4. 帧长是否含 FCS（§3.3）。
 
-判据：六类里至少 `B`/`U`/`X` 全收、`L` 全收、`M` 按 MAR0 预期、`R` 允许作废
-（见 §8 免责），且 `verdict PASS`。
+判据（**只对 `base` 成立**；其它变体打"判据不适用，只出数据"）：
+`B`/`U`/`X`/`L` 四类都收到 + FCS 硬判据（60 B 类读到 64、`L` 读到 1518）
++ 正常帧错误位为 0；`M`/`R` 只作信息（`R` 大概率被网卡补 pad 成 60 B）。
+
+#### W-R1 的触发顺序：这是**被动**实验
+
+本实验自己**不产流量** —— 帧来自观察位（PSLaptop）的
+`real_mechain_test/tools/spdb_tx.py --matrix --count 0` 持续循环。于是：
+
+```
+1) 先在对端起 spdb_tx.py（独占一个 Konsole 标签页，--count 0 无限发）
+2) 再点火 SUT：run_experiment.sh ... --set init.leave_with_log.r8169_rx_window=1
+```
+
+顺序反了不会挂死，但那一轮什么都测不到 —— 所以实验内部**显式等第一帧**
+（≤ `kStimulusTimeoutMs` = 10 s），并把"等不到"做成一个**有归因的结论**：
+
+| 现象 | 归因提示 |
+|---|---|
+| 10 s 内 0 帧 | 判 `no_stimulus`，日志提示先看对端 `spdb_tx` 是否在跑 |
+| 10 s 内 0 帧，但 RMON `rx_packets` 增量 > 0 | 问题在**环/DMA**，不是对端不发 |
+| 有帧，但某类 0 | 该类帧被 MAC 过滤（正是 W-R2 要量的东西） |
+
+为什么不是"开机就开始数固定 5 s"：对端是人手动起的，与点火时刻没有对齐关系；
+固定窗口会让"收到几帧"变成"对端起得早还是晚"的函数。**等第一帧**把"对端已经
+在发"变成前提，窗口内的计数才有意义。
+
+> **实现状态（2026-11-04，commit `463574c`）**：`r8169_rx.{h,cpp}`（环/轮询）
+> + `r8169_rx_window.{h,cpp}`（本实验）+ 门禁与变体键已落地；变体六个已在数据
+> 表里，但 W-R1 只判 `base`。TCG 冒烟 `RESULT=KSHELL`/0 PANIC（TCG 无此网卡，
+> 走 `no Realtek Ethernet` 分支）。真机验证待对端配合。
 
 ### W-R2（一轮开机一个变体，单变量）
 
@@ -414,20 +444,12 @@ r8169: rx: verdict PASS (classes=6/6 want>=6 err_frames=0 rxok=96)
 
 ## 11. 门禁与运行形状
 
-- 门禁：`init.leave_with_log.r8169_rx_window=1`（默认关）+ `r8169_rx_variant`
+- 门禁：`init.leave_with_log.r8169_rx_window=1`（默认关）+
+  `init.leave_with_log.r8169_rx_variant=<变体名>`（默认 `base`）
 - 日志前缀统一 `r8169: rx:`，末行 `verdict PASS/FAIL`
-- SUT 侧（`real_mechain_test`）：
+- **顺序不能反**：① 对端先发 → ② SUT 后点火（理由见 §7「被动实验的触发顺序」）
 
-```sh
-SUDO_PASS_FILE=<pw> scripts/run_experiment.sh lpvice --yes \
-    --set init.leave_with_log.r8169_rx_window=1 \
-    --set init.log.gop=0
-```
-
-（`init.log.gop=0` 与 `machine.json` 默认值相同，写出来是为了让"RX 轮次故意
-不看屏"成为显式决定，而不是碰巧没开。）
-
-- 对端（PSLaptop，**独占一个 Konsole 标签页**，不要异步/后台）：
+**① 对端（PSLaptop，独占一个 Konsole 标签页，不要异步/后台）：**
 
 ```sh
 sudo python3 tools/spdb_tx.py --iface <观察位网卡> --matrix \
@@ -435,8 +457,21 @@ sudo python3 tools/spdb_tx.py --iface <观察位网卡> --matrix \
      | tee /mnt/huge_data/sparrowOS_logs/LpVice_pkgs/rx_tx.log
 ```
 
-（先起对端、再点火 SUT；跑完让你 Ctrl-C。抓包窗口的教训见
-`real_mechain_test/docs/03_ops_lessons.md` 第 10/11 条。）
+**② SUT（`real_mechain_test`），对端起来之后再执行：**
+
+```sh
+SUDO_PASS_FILE=<pw> scripts/run_experiment.sh lpvice --yes \
+    --set init.leave_with_log.r8169_rx_window=1 \
+    --set init.leave_with_log.r8169_rx_variant=base \
+    --set init.log.gop=0
+```
+
+- `init.log.gop=0` 与 `machine.json` 默认值相同，显式写出来是为了让"RX 轮次
+  故意不看屏"成为决定，而不是碰巧没开（§9）。
+- `--count 0` = 无限发，不靠超时收工；跑完人工 Ctrl-C。窗口给足的教训见
+  `real_mechain_test/docs/03_ops_lessons.md` 第 10/11 条。
+- 一轮约 80 s；`--count 0` 意味着**对端可以先起、跑多轮**，不必每轮重启工具
+  （每轮的帧靠 `run_id` 与 `seq` 区分）。
 
 ## 12. 已定事项 / 待拍板事项
 
