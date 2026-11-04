@@ -108,6 +108,13 @@
   全部按 TSC 重算。**结论落定后：延迟一律以 TSC 为准，HPET 只做超时兜底。**
 - **前置**：无（这是所有其它实验的前置）。
 
+> 实验编排裁定（2026-11-04 设计方）：**W-T1 与 W-T4 允许同一轮开机**顺序做，
+> 但各自独立成段、独立落日志（`experiment=clock_ruler.delay` /
+> `experiment=clock_ruler.poll`），结论分开记；两者共用门禁
+> `/boot.cfg init.leave_with_log.r8169_clock_ruler=1`。
+> 依据：两条都只量平台/CPU，不写设备状态、不依赖链路与对端，归因不会互串；
+> 合轮省掉一次 3.4~5 s 自协商 + 5 s settle 的开机成本。
+
 #### W-T2 同一次事件在两个视图里的「首次可见时刻」
 
 - **已知**：`send_frame` 的超时诊断会把描述符页重新 `map_mmio`（UC）与
