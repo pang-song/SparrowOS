@@ -49,9 +49,10 @@ constexpr uint32_t kFrameLen =
 // 3 轮：证明 init/stop/release 可重复，而不是只跑得通一次。
 constexpr uint32_t kLifecycleCycles = 3;
 
-// 单帧完成的预算。真机实测：帧其实立刻上线（PSLaptop 抓得到），但
-// IntrStatus.TxOK 要 ~100 ms 才置起 —— 100 ms 预算正好卡在边界，于是每帧
-// 都记成 timeout。给 300 ms 让完成判据与事实一致（超时仍能暴露真卡死）。
+// 单帧完成的预算。历史上记的是"TxOK 要 ~100 ms"，于是从 100 ms 放到 300 ms。
+// ⚠️ 2026-11-04 W-C1 实测：真正武装之后 TxOK 是**微秒级**；那 100 ms 来自
+//    引擎未武装的假象（见 Docs/r8169/open_mechanisms_draft.md Q7）。
+//    预算仍然保留 300 ms —— 它现在的职责是"卡死时别立刻误判"，不是迁就延迟。
 constexpr uint32_t kTxTimeoutUs = 300000;
 
 // PHY 等链路预算：千兆自协商典型 2~3 s，真机实测最长 4.9 s，给 8 s。

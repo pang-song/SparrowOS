@@ -49,6 +49,13 @@ r8169: tx_hello: verdict PASS (3/3 cycles, 30 frames sent, fw_ok=1,
    `delay_us` 的粒度放大（PHY 里的 1000 ms 等待实测 ≈1071 ms，存在 ~7% 偏差，
    但不足以解释 100 ms）。
 
+**整条 Q1 已被 W-C1 首轮真机结果改写（2026-11-04）**：引擎**真正武装**之后，
+`TxOK` 与 `OWN` 清在同一圈轮询内出现（上界 = 一个轮询周期），四信号序列在
+**2 圈**内跑完。"~100 ms" 不再复现 —— 它来自**引擎未被武装**的状态（首帧门铃
+被忽略，旧的 tx_hello 靠 recovery stage 2 把它拽起来，代价记在了延迟上）。
+由此 Q1 的候选 1/2/3（FIFO 门限 / EEE / IFG-burst）**失去观测对象**，不再优先；
+新的开放项是 Q7（引擎武装条件）。读数见 `real_mechain_test` 的 tx_timeline 报告。
+
 **候选 4 已按 W-T1 的首轮真机结果排除（2026-11-04）**：`clock_ruler` 用 TSC
 同时量 `delay_us`，秒级档位的偏差在 **ppm 量级**——`delay_us` 的问题是
 ~10 µs 的粒度地板与每次 `now_us` 取值的 ~5 µs 常数开销，**不随 N 增长**。
@@ -82,6 +89,13 @@ IFG/burst 组合）。读数见 `real_mechain_test` 的 clock_ruler 报告。
 - 是否存在比 `IntrStatus.TxOK` 更早、更可靠的"已出 FIFO"信号。
 
 **验证**：见 Q1 的第 1 条（MCU 采样），同一实验即可回答。
+
+**2026-11-04 结论**：`TX_EMPTY` 在"忙"之后回到 1 的时刻**晚于** `TxOK`
+约一个轮询周期，`RX_EMPTY` 侧未被本实验触及。所以：
+- 两位的语义是"FIFO/引擎侧空了"，**不是**更早的完成信号；
+- 原来"在途时 0x12"的读法要修正：`0x12` 说明 `TX_EMPTY=0`（在发），
+  `0x32` 说明发了且空了 —— 但不能反推"空了 = 完成得更早"。
+结论：**仅供参考，不入完成判据**；完成仍用 `IntrStatus.TxOK`。
 
 ---
 
@@ -147,6 +161,36 @@ IFG/burst 组合）。读数见 `real_mechain_test` 的 clock_ruler 报告。
 **待定**：真正的驱动生命周期里，`open/close` 会不会这么频繁地复位 PHY？
 如果不会，那么三轮实验里的 settle 5 s 只是为了迁就"立刻复位又立刻发帧"的
 人造时序；需要在第三跳（RX/常驻驱动）里重新定义生命周期契约。
+
+---
+
+## Q7. `CmdTxEnb` 需要一次 0→1 边沿才真正武装（2026-11-04 新增）
+
+**现象**
+- bring-up 顺序照 Linux（`Cfg9346` 解锁 → `MaxTxPacketSize` → 锁回 → TSAD →
+  `ChipCmd=CmdTxEnb` → `TxConfig`）之后，**首帧门铃什么都不会发生**：
+  描述符 `OWN` 一直是 1、`IntrStatus` 只有 `LinkChg`、`TxDescUnavail=0`、
+  `ChipCmd` 读回仍是 `0x04`（使能位在）。
+- tx_hello 的历史日志里，每一轮的第一帧都靠 **recovery stage 2**
+  （`ChipCmd` 关→开 + 重敲门铃）才动起来 —— 同一个现象，只是被当成"恢复手段"。
+- 显式在 PHY bring-up 之后做一次 `CmdTxEnb` 的 0→1 边沿，随后 12/12 帧正常，
+  四信号 2 圈内全部到齐。
+
+**为什么重要**
+- 它把"首帧慢"从"完成语义问题"里摘出去了：不武装时四信号一个都不来，
+  不是"来得很晚"。
+- 现驱动的 `tx_start()` 把 `CmdTxEnb` 写在 PHY bring-up **之前**，而 PHY 固件
+  播放 / 自协商期间 MAC 侧状态机被复位过 —— 使能位"写着"不等于"武装着"。
+
+**待设计方裁定（不是 AI 自行改的）**
+1. 武装动作放哪：`tx_start()` 尾部再补一次边沿？还是在 `open()`/PHY bring-up
+   之后由生命周期负责？
+2. `send_frame` 的两段式恢复要不要保留：如果武装在前面做对了，恢复分支应该
+   永不触发；它现在既是安全网，也是"武装没做对"的遮羞布，日志里看不出来。
+
+**验证方法**：在 `tx_start()` 之后读 `ChipCmd`/`IntrStatus`，再做/不做边沿，
+各发一帧对照即可；tx_timeline 的 `tx_timeline.frame` 行里 `mask` 全 0 就是
+"没武装"的特征指纹。
 
 ---
 
