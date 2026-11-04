@@ -358,6 +358,26 @@ panic.elf **强制复位**网卡、再用同一块 DMA 环把 panic 转储广播
 `MAR0` / `RxMaxSize` / `RxDescAddr`，直接看**芯片在复位后自己还原了哪些位**，
 不再靠"没验过，所以不敢同轮切换"这种推测。
 
+> **结题（2026-11-04 真机 `verdict PASS`，cycles_ok=4/4）** —— panic 路径成立：
+>
+> 1. **`CmdReset` 只清使能位，不动配置**：复位后读回
+>    `RxConfig=0x0002cf0e`（含芯片自置的 bit17）、`accept=0xe`、
+>    `MAR0/MAR0+4=0xffffffff`、`RxMaxSize=16384`、`RxDescAddr` 原值，
+>    连 `MISC.rxdvgate` 都还是 clear。⇒ W-R2 当时"复位后这些位会不会被
+>    重新置上没有验过"的顾虑解除；panic 侧只需要写回环基址 + 置使能位，
+>    不需要重放整套配置（但仍然写一遍，因为不贵且不依赖这条观察）；
+> 2. **零分配重来可行**：`rearm()`（整环重写 OWN）→ `start()`（只置
+>    `CmdRxEnb`）之后，四个周期都继续收到帧，周期内 `gaps=0 dups=0`；
+> 3. **复位边界只丢帧、不污染后续**：`soft` / `mac_reset` / `reinit` 三个
+>    周期第一次 `start` 的 `first_seq` 连续递增（117→118→120），中间缺的
+>    号正好是复位窗口里对端发的帧；
+> 4. **RX/TX 使能可以共存**：cycle 3 `chipcmd=0x0c`（`TxEnb|RxEnb`），
+>    panic 风格 3 帧 60 B 广播 3/3 发出 —— 这正是 panic 转储广播的形状；
+> 5. **RMON 与描述符逐周期对平**（26=26、11=11、9=9、8=8）：在"先排空
+>    settle backlog 再取基线"的口径下，复位前后都没有白取/漏取。
+>
+> 机器读数在 `real_mechain_test/logs/20261104-2233_lpvice_rx_w3.md`。
+
 ## 8. 帧矩阵与工具契约（`real_mechain_test/tools/spdb_tx.py`）
 
 ### 8.1 六类帧

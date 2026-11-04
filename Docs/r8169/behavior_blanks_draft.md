@@ -498,6 +498,26 @@
   `tx_hello` 打印的 `first frame at N ms after link up` 取数，别另拍。
 - **前置**：W-T1。
 
+### 2.7b 同轮复位后的重收（W-R3，2026-11-04 结题）
+
+**空白**：W-R2 的六个变体是六次独立开机，因为"`CmdReset` 之后 `RxConfig` /
+`MISC.rxdvgate` / `MAR0` 会不会被芯片重新置上"**没验过**。而 panic 路径
+（kernel 用着网卡 → 崩溃 → panic.elf 强制复位 → 用同一块 DMA 环广播转储）
+必须能在**一次开机内**重来，且不能再分配内存。
+
+**结论（真机 `verdict PASS`，4 个周期）**：
+
+- `CmdReset` **只清 `ChipCmd` 的使能位**，配置寄存器原样保留：
+  `RxConfig=0x0002cf0e`（含芯片自置 bit17）、`accept=0xe`、`MAR0` 全 1、
+  `RxMaxSize=16384`、`RxDescAddr` 不变、`MISC.rxdvgate` 仍是 clear；
+- 零分配 `rearm()`（整环重写 `OWN|EOR|len`）+ `start()`（只置 `CmdRxEnb`）
+  之后继续收包，周期内 `gaps=0 dups=0`；RMON 与描述符逐周期对平；
+- `start()` 与 `tx_program()` 都改成只**置**自己那一位之后，
+  `ChipCmd=0x0c` 能同时保持 RX/TX 使能，panic 风格广播 3/3 发出。
+
+⇒ "同轮切换会分不清残留与配置"这条顾虑只对**消融实验**成立（要归因），
+对**驱动生命周期**不成立：复位后配置还在，使能与环基址重写即可。
+
 ### 2.8 第三跳前移：轮询 RX（域内可做）
 
 > 不碰中断也能把 RX 走通并刻画行为；"中断来了能不能正确收"留给 kernel。
