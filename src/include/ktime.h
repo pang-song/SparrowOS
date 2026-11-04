@@ -3,6 +3,7 @@
 #include "abi/os_error_definitions.h"
 #include "abi/arch_code.h"
 #include "exec_env_detect.h"
+#include "util/ns_timer.h"   // timing::raw_time_counter / ns_timer / tsc_counter
 
 typedef  uint64_t miusecond_time_stamp_t;
 
@@ -67,3 +68,16 @@ namespace ktime
         bool is_alarm_set();
     }
 }
+/*
+ * 微观事件计时器（策略模式）已下沉到 util/ns_timer.h —— 它是 init.elf /
+ * kernel.elf / panic.elf 三端通用的设计，不该挂在 kernel 专属的 ktime.h 里。
+ * 这里只做转出，保持本头文件的既有包含点照常可见。
+ *
+ *   用法（kernel 侧）：
+ *       timing::tsc_counter c(tsc_fs_per_cycle);   // fs_per_tick = 0 → 不可用
+ *       timing::ns_timer    t(&c);
+ *       t.start(); ... t.count(); ... t.halt();
+ *
+ * 语义要点：halt() 冻结终值；未启动/标定不可用 → count() 返回 invalid。
+ * 定序与跨核迁移约束写在 ns_timer.h 头注释里，用之前先读。
+ */

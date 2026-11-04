@@ -285,3 +285,16 @@ run_text_cfg_asan: text_cfg_test_asan
 	./text_cfg_test_asan
 
 .PHONY: run_text_cfg run_text_cfg_asan
+
+# ────────────────────────────────────────────────────────────────
+# ns_timer_test — 微观事件计时器（三端共用头 ../include/util/ns_timer.h）
+#   假 counter 注入 tick 序列，不依赖真实 TSC，结果逐位可复现。
+# ────────────────────────────────────────────────────────────────
+NS_TIMER_FLAGS = $(CXXFLAGS) -std=c++23
+ns_timer_test: ns_timer_test.cpp ../include/util/ns_timer.h
+	$(CXX) $(NS_TIMER_FLAGS) -o $@ $< $(LDFLAGS)
+
+run_ns_timer: ns_timer_test
+	./ns_timer_test
+
+.PHONY: run_ns_timer
