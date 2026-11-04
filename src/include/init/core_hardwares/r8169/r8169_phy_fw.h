@@ -79,4 +79,16 @@ struct phy_fw_ops {
 bool run_phy_firmware(const uint8_t* data, uint32_t bytes,
                       const phy_fw_ops& ops, void* ctx);
 
+class init_platform;
+class phy;
+
+/**
+ * init 世界的那一半：boot.cfg 路径 → initramfs 找固件 → 注入回调播放。
+ * 实现见 `r8169_phy_fw_play.cpp`（2026-11-04 从 tx_hello 的匿名 namespace
+ * 搬出来，供第二个实验复用；搬家不改逻辑）。
+ *
+ * @return 1 = 播过且成功；0 = 没配置/没找到（跳过，不是错误）；-1 = 播了但失败
+ */
+int play_phy_firmware(init_platform& host, phy& p);
+
 } // namespace r8169

@@ -78,6 +78,7 @@ set(r8169_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_tx_hello.cpp   # 首帧 TX 冒烟（3 轮幂等）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy.cpp        # PHY 正规 bring-up / 下电
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw.cpp  # PHY 固件播放（opcode 解释器）
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw_play.cpp # 固件播放的 init 半边（取文件/通道换算）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面 + 驱动面）
 )
 
