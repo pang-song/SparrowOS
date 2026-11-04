@@ -324,15 +324,11 @@
 
 #### W-I5 XID 分支与 `0xec` 别名的实际走向
 
-- **已知**：`tx_start` 用 `is_8168evl_up(xid)` 决定是否写 `MaxTxPacketSize`；
-  `0xec` 在 8169 上是 `EarlyTxThres`、在 8168 上是 `MaxTxPacketSize`。
-- **空白**：这台机器上 `evl_up` 是真还是假？若假，`MaxTxPacketSize` 用的是
-  固件残值——残值是多少、够不够 60 B/1514 B？写不同值会不会改变延迟？
-- **实验**：对着 Linux `rtl_hw_start_8168h_1` 的 XID 列表核对日志里的 `xid`
-  （纯静态）；再显式写几档 `MaxTxPacketSize` 跑 W-C1。
-- **判据**：与 Linux 分支一致且残值足够 → 关账；不一致 → 修判据。
-  **这条读代码就能做，成本最低，别拖到上机。**
-- **前置**：无。
+**已刻画（分支那一半），见 `r8169_controller.h` 的「MaxTxPacketSize 的 XID
+分支」段。** 结论：8168h/8111h 落在 `is_8168evl_up()` 区间内 → `evl_up=1`，
+`MaxTxPacketSize` 是**显式写入**（`EarlySize=0x27`），不是固件残值；因此
+「残值够不够」这一问不成立。仅剩「显式写其它值会不会改变延迟」，属 W-C1
+之后的消融项，不再单列一条。
 
 ### 2.6 PHY 与固件
 
