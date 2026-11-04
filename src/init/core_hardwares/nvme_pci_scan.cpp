@@ -350,7 +350,12 @@ bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
                                  (unsigned)cfg_read16(cfg, 0x02),
                                  (unsigned)dg.cmd, (unsigned)dg.lo,
                                  (unsigned)dg.hi);
-                        continue;
+                        /* 调用方要自己枚举 BAR（r8169：BAR0 是 I/O 窗口，
+                         * 寄存器窗口在第一个内存 BAR）时，设备照样交出去，
+                         * bar0_* 置 0 表示“扫描器没给答案”。 */
+                        if (!filter.keep_on_bar0_fail) continue;
+                        bar_pa    = 0;
+                        bar_bytes = 0;
                     }
                     host.log(log_level::info,
                              "%s %u:%u.%u: id=%04x:%04x cmd=0x%04x "
@@ -398,6 +403,7 @@ bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
         0,
         0x4000,
         "NVMe",
+        false,       // NVMe 的寄存器就在 BAR0；探测失败 = 这盘不能用
     };
     return scan_pcie_class(host, xsdt_pa, filter, out);
 }

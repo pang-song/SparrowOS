@@ -155,6 +155,7 @@ bool e1000e_probe(mmu_partition& mmio)
         0x8086,      // vendor: Intel（只要 Intel 的 02/00）
         0x20000,     // BAR0 探测失败兜底：I219 的 128 KiB
         "PCIe",      // 日志 tag（适配器再加 e1000e: 前缀）
+        false,       // I219 寄存器就在 BAR0；探测失败 = 这颗网卡不能用
     };
 
     if (!nvme::scan_pcie_class(host, g_init_xsdt_pbase, filter, &scan)) {

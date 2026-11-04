@@ -213,6 +213,7 @@ bool locate_pcie_device(init_platform& host, uint64_t xsdt_pa,
         0x8086,      // vendor: Intel
         0x20000,     // BAR0 fallback: I219 = 128 KiB
         "PCIe",      // 日志 tag
+        false,       // I219 寄存器就在 BAR0；探测失败 = 这颗网卡不能用
     };
 
     if (!nvme::scan_pcie_class(host, xsdt_pa, filter, scan) ||

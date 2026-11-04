@@ -91,6 +91,18 @@ struct pci_scan_filter {
     uint16_t    vendor_id;
     uint64_t    bar0_fallback_bytes;
     const char* tag;
+    /**
+     * BAR0 探测失败（例如 BAR0 是 I/O 窗口而非内存窗口）时，是否仍把设备
+     * 交给调用方。默认 false = 旧行为：探不到 BAR0 就丢弃该设备。
+     *
+     * 为什么需要这个开关（2026-11-04 LpVice 实测）：RTL8168H 的 BAR0 是
+     * 256B I/O 窗口，寄存器窗口在 **BAR2**（4 KiB 内存 BAR），Linux 也是
+     * `ffs(pci_select_bars(IORESOURCE_MEM)) - 1` 取第一个内存 BAR。若扫描器
+     * 在 BAR0 探测失败处直接丢弃，r8169 连 cfg 指针都拿不到，无法自己枚举
+     * BAR。打开本开关时 bar0_pa / bar0_bytes 置 0，由调用方自行枚举——
+     * BAR 的选择与尺寸探测逻辑仍留在调用方本地，扫描器不替它决定。
+     */
+    bool        keep_on_bar0_fail;
 };
 
 /**
