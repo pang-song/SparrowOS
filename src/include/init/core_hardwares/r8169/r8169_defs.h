@@ -498,6 +498,20 @@ constexpr const chip_info* get_chip_version(uint32_t xid, bool gmii)
     return nullptr;
 }
 
+/// Linux `rtl_is_8168evl_up()`（r8169_main.c:871）：VER_34..VER_52（不含 39）。
+/// 只决定 `MaxTxPacketSize` 写不写 `EarlySize`（`rtl_hw_start_8168` 的写法）。
+///
+/// 为什么放在 defs.h（2026-11-04）：原来是 controller.cpp 内部的一个函数，
+/// 现在 W-C1 的实验要复现同一条 bring-up 路径。规则只该有一处 ——
+/// 这是**纯芯片表判定，不碰硬件**，所以能 constexpr 进这里。
+constexpr bool is_8168evl_up(uint32_t xid)
+{
+    const chip_info* c = get_chip_version(xid, true);
+    return c != nullptr && c->version >= RTL_GIGA_MAC_VER_34 &&
+           c->version != RTL_GIGA_MAC_VER_39 &&
+           c->version <= RTL_GIGA_MAC_VER_52;
+}
+
 /// Linux `rtl8169_get_extended_chip_version()`（r8169_main.c:2473）。
 constexpr const chip_info* get_extended_chip_version(uint32_t xid2)
 {

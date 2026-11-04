@@ -35,18 +35,6 @@ inline void dma_fence()
 inline uint32_t low32(uint64_t v) { return static_cast<uint32_t>(v & 0xFFFFFFFFull); }
 inline uint32_t high32(uint64_t v) { return static_cast<uint32_t>(v >> 32); }
 
-// Linux `rtl_is_8168evl_up()`（r8169_main.c:871）：VER_34..VER_52（不含 39）。
-// 只用来决定 MaxTxPacketSize 写 EarlySize 还是沿用原值 —— 其它变体的
-// bring-up 差异（PHY/固件/卸载）本轮一概不碰。
-bool is_8168evl_up(uint32_t xid)
-{
-    const D::chip_info* c = D::get_chip_version(xid, true);
-    if (c == nullptr) return false;
-    return c->version >= D::RTL_GIGA_MAC_VER_34 &&
-           c->version != D::RTL_GIGA_MAC_VER_39 &&
-           c->version <= D::RTL_GIGA_MAC_VER_52;
-}
-
 } // namespace
 
 controller::controller(platform& plat, volatile uint8_t* bar, uint64_t bytes,
@@ -207,7 +195,7 @@ loc_code_t controller::tx_start()
     // ② MaxTxPacketSize：8168evl_up 写 EarlySize（rtl_hw_start_8168），
     //    其它变体保持原值并打一行——不凭猜测改别人的寄存器。
     const uint32_t xid = D::xid_from_txconfig(r32(R::TxConfig));
-    const bool evl_up = is_8168evl_up(xid);
+    const bool evl_up = D::is_8168evl_up(xid);
     const uint8_t maxpkt_before = r8(R::MaxTxPacketSize);
     if (evl_up) {
         w8(R::MaxTxPacketSize, static_cast<uint8_t>(D::EarlySize));

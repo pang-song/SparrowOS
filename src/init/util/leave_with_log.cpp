@@ -23,6 +23,7 @@
 #include "init/core_hardwares/e1000e/e1000e_tx_hello.h" /* e1000e 第一帧 TX 冒烟 */
 #include "init/core_hardwares/r8169/r8169_probe.h"    /* r8169 契约探针（sink 之前） */
 #include "init/core_hardwares/r8169/r8169_clock_ruler.h" /* r8169 时基尺子实验（W-T1/T4） */
+#include "init/core_hardwares/r8169/r8169_tx_timeline.h" /* r8169 完成语义实验（W-C1/W-W1） */
 #include "init/core_hardwares/r8169/r8169_reset_experiment.h" /* r8169 复位判据实体机实验 */
 #include "init/core_hardwares/r8169/r8169_tx_hello.h" /* r8169 首帧 TX 冒烟 */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
@@ -78,6 +79,16 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     } else {
         init_printk("r8169: clock_ruler 总闸关闭"
                     "（init.leave_with_log.r8169_clock_ruler=0），跳过");
+    }
+
+    /* ── r8169 完成语义（W-C1 四信号 + W-W1 RMON，独立实体机实验）──
+     * 会真发 12 帧、会触发 tally dump。排在复位实验之前：它自己会复位并
+     * 重新 bring-up，且要在"固件留下的残值"上而不是在上一轮实验之后跑。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_tx_timeline) {
+        (void)r8169::tx_timeline(mmio_partition);
+    } else {
+        init_printk("r8169: tx_timeline 总闸关闭"
+                    "（init.leave_with_log.r8169_tx_timeline=0），跳过");
     }
 
     /* ── r8169 复位判据（独立实体机实验，第二跳 2b）──
