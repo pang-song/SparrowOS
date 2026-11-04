@@ -26,6 +26,7 @@
 #include "init/core_hardwares/r8169/r8169_regs.h"
 #include "init/core_hardwares/r8169/r8169_rmon.h"
 #include "init/core_hardwares/r8169/r8169_rx.h"
+#include "init/core_hardwares/r8169/r8169_rx_probe.h"
 #include "init/init_xsdt.h"       /* g_init_xsdt_pbase */
 #include "init/kernel_mmu.h"      /* mmu_partition */
 #include "init/util/printk.h"     /* init_printk */
@@ -59,35 +60,18 @@ constexpr uint32_t kPollGapUs = 1000;
 // 等激励时每 ~1 s 打一行进度（上限几行，不是热路径）。
 constexpr uint32_t kWaitLogStepMs = 1000;
 
-// 以太网头长 / 每帧 FCS 长（判据要用）。
-constexpr uint32_t kEthHeaderLen = 14;
-constexpr uint32_t kFcsLen = 4;
-
-// ── 对端 payload 结构体（与 real_mechain_test/tools/spdb_tx.py 逐字节对齐）──
-// 线上格式定义为小端；两端都是 x86-64 所以直接读。字段全定宽、打包，禁
-// bool/enum/浮点。定义见 kernel 仓 Docs/r8169/rx_first_hop_draft.md §8.2。
-struct rx_probe {
-    char     magic[4];      // "RXW2"
-    uint8_t  ver;           // 2
-    uint8_t  cls;           // 'B' 'M' 'U' 'X' 'L' 'R'
-    uint16_t flags;         // bit0 = 本类预期被端侧 pad
-    uint32_t seq;
-    uint16_t payload_len;   // 本帧 payload 实载字节数
-    uint16_t rsv0;
-    uint64_t t_send_ns;     // 对端 CLOCK_MONOTONIC
-    uint32_t interval_ns;
-    uint32_t run_id;
-    uint8_t  reserved[14];
-} __attribute__((packed));
-static_assert(sizeof(rx_probe) == 46, "rx_probe 必须与 spdb_tx.py 的 46B 对齐");
-
-constexpr uint8_t kProbeVer = 2;
-// 读 t_send_ns 需要 payload 至少覆盖到偏移 24；再加 4B FCS 与 14B 头。
-constexpr uint32_t kMinLenForTimestamp = kEthHeaderLen + 24 + kFcsLen;
-
-// 类别 → 下标（与 spdb_tx.py 的 CLASS_ORDER 一致）。
-constexpr uint32_t kClassCount = 6;
-constexpr char kClassChars[kClassCount] = { 'B', 'M', 'U', 'X', 'L', 'R' };
+// ── 对端 payload 契约 ──
+// 结构体/类别表/解析助手统一放在 `r8169_rx_probe.h`：W-R3 与 9K 巨帧实验
+// 也要读同一份线上格式，复制一份就是多一个悄悄漂移的点。
+using r8169::rxprobe::class_index;
+using r8169::rxprobe::kClassChars;
+using r8169::rxprobe::kClassCount;
+using r8169::rxprobe::kEthHeaderLen;
+using r8169::rxprobe::kFcsLen;
+using r8169::rxprobe::kMatrixClassCount;
+using r8169::rxprobe::kMinLenForTimestamp;
+using r8169::rxprobe::kProbeVer;
+using r8169::rxprobe::rx_probe;
 
 /// 把类别掩码渲染成字母串（"BUXL"），日志里比十六进制好读。
 const char* class_mask_text(uint32_t mask, char* buf)
@@ -98,14 +82,6 @@ const char* class_mask_text(uint32_t mask, char* buf)
     }
     buf[n] = '\0';
     return buf;
-}
-
-int class_index(uint8_t ch)
-{
-    for (uint32_t i = 0; i < kClassCount; ++i) {
-        if (static_cast<uint8_t>(kClassChars[i]) == ch) return static_cast<int>(i);
-    }
-    return -1;
 }
 
 // ── 统计容器（热路径只写这里，不打印）────────────────────────────
@@ -284,7 +260,7 @@ private:
 uint32_t count_classes_with_frames(const class_stat* stats)
 {
     uint32_t n = 0;
-    for (uint32_t i = 0; i < kClassCount; ++i) {
+    for (uint32_t i = 0; i < kMatrixClassCount; ++i) {
         if (stats[i].got > 0) ++n;
     }
     return n;
@@ -512,7 +488,7 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
                     static_cast<unsigned long>(live_mmio));
     }
 
-    for (uint32_t i = 0; i < kClassCount; ++i) {
+    for (uint32_t i = 0; i < kMatrixClassCount; ++i) {
         const class_stat& st = col.stat(i);
         if (st.got == 0) {
             init_printk("r8169: rx: cls %c got=0",
@@ -555,7 +531,7 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
     // 预测不成立也是有效结论（例如"不清 rxdvgate 仍能收"⇒ 台账 Q3 3.7 要改）。
     // 所以 verdict 的含义是"这次观测是否支持预测"，而原始数据每类都照打。
     uint32_t observed_mask = 0;
-    for (uint32_t i = 0; i < kClassCount; ++i) {
+    for (uint32_t i = 0; i < kMatrixClassCount; ++i) {
         if (col.stat(i).got > 0) observed_mask |= (1u << i);
     }
     const uint32_t required_missing = cfg->required_mask & ~observed_mask;
@@ -565,7 +541,7 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
     // （R 类是被对端网卡补 pad 的假 runt，长度对不上属预期，不参与。）
     bool fcs_ok = true;
     uint32_t err_frames = 0;
-    for (uint32_t i = 0; i < kClassCount; ++i) {
+    for (uint32_t i = 0; i < kMatrixClassCount; ++i) {
         if (i == 5u) continue;                 // R
         if (col.stat(i).got == 0) continue;
         if (col.stat(i).len_bad != 0) fcs_ok = false;
