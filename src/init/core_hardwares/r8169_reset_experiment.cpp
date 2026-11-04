@@ -18,6 +18,7 @@
 
 #include "init/core_hardwares/r8169/r8169_controller.h"
 #include "init/core_hardwares/r8169/r8169_defs.h"
+#include "init/core_hardwares/r8169/r8169_experiment_log.h"
 #include "init/core_hardwares/r8169/r8169_init_env.h"
 #include "init/core_hardwares/r8169/r8169_locate.h"
 #include "init/core_hardwares/r8169/r8169_regs.h"
@@ -61,6 +62,10 @@ bool reset_experiment(mmu_partition& mmio_partition)
                 "experiment: writes ring-base canaries, then ChipCmd reset)");
 
     init_platform host(mmio_partition);
+
+    // 时基横幅（W-E1）：复位等待预算是"次数 × 间隔"，降级时钟下它不是时间。
+    log_timebase_banner(host, "reset_experiment");
+
     device d{};
     if (!locate(host, g_init_xsdt_pbase, &d)) {
         init_printk("r8169: reset_experiment: no Realtek Ethernet "

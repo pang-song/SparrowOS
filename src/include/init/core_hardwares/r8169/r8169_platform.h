@@ -54,6 +54,36 @@ enum class log_level : uint8_t {
 };
 
 /**
+ * 时基来源（见 Docs/r8169/behavior_blanks_draft.md 的 W-E1）。
+ *
+ * 为什么要把这件事做成显式查询而不是让实验自己猜：
+ *   · `now_us()` 在 HPET 不可用时是**假时钟**（每次 +1000 µs），只为让超时
+ *     能触发；这种降级下的延迟读数不是测量值，必须能在日志里被一眼识别；
+ *   · TSC 是否标定成功（`init_tsc_fs_per_tick() != 0`）决定了 `timing::ns_timer`
+ *     能不能用；TCG/缺 invariant/未标定三种情况都会走到"不可用"。
+ *   实验输出必须带上这个标记，否则后人会把降级读数当亲测值引用。
+ */
+enum class timebase_source : uint8_t {
+    hpet = 0,   ///< now_us/delay_us 走 HPET：微秒刻度是真实时间
+    fake,       ///< HPET 不可用：now_us 每次 +1000 µs，delay_us 是忙等假循环
+};
+
+/// 时基健康度快照（每次实验开头取一次，落进日志横幅）。
+struct timebase_health {
+    timebase_source source;
+    bool            tsc_calibrated;   ///< init_tsc_fs_per_tick() != 0
+
+    /// 降级 = 延迟类读数只能当超时兜底，不得当测量值。
+    bool degraded() const { return source != timebase_source::hpet; }
+};
+
+/// 稳定的短名，直接进日志（不含机器事实）。
+inline const char* timebase_source_name(timebase_source s)
+{
+    return (s == timebase_source::hpet) ? "hpet" : "fake";
+}
+
+/**
  * 平台服务抽象。
  *
  * 生命周期：platform 对象必须比 controller 活得久；controller 只存裸指针。
@@ -82,6 +112,9 @@ public:
 
     /// 忙等至少 us 微秒（不得睡眠）。
     virtual void delay_us(uint64_t us) = 0;
+
+    /// 时基本体检（HPET / 降级 / TSC 标定）。实验输出必须带上，见 W-E1。
+    virtual timebase_health timebase() = 0;
 
     // ── 日志 ─────────────────────────────────────────────────
     /// 早期世界的日志出口；实现不得分配内存、不得递归调用驱动。

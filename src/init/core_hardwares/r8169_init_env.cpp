@@ -16,6 +16,7 @@
 
 #include "init/kernel_mmu.h"          /* mmu_partition / vm_interval / PHYACC_VA */
 #include "init/page_allocator_v2.h"   /* free_ram_explore / pages_set */
+#include "init/util/init_time.h"      /* init_tsc_fs_per_tick（时基体检） */
 #include "init/util/printk.h"         /* init_printk */
 #include "memory/memory_base.h"       /* KSPACE_RW_UC_ACCESS */
 
@@ -180,6 +181,19 @@ void init_platform::delay_us(uint64_t us)
     for (uint64_t i = 0; i < spin; ++i) {
         asm volatile("" ::: "memory");
     }
+}
+
+// 时基体检（W-E1）。两个来源分别来自哪：
+//   · hpet/fake —— 构造时 `now_ts_us() != 0` 的探测结果（与 now_us 同一判据）；
+//   · tsc       —— init_tsc_fs_per_tick()，内部幂等 probe_tsc_once()，
+//                  未标定/缺 invariant 时返回 0（TCG 就是这一路）。
+// 这里只回答"可不可信"，不参与任何超时判定，也不改变 now_us 的行为。
+timebase_health init_platform::timebase()
+{
+    timebase_health h{};
+    h.source = hpet_ok_ ? timebase_source::hpet : timebase_source::fake;
+    h.tsc_calibrated = (init_tsc_fs_per_tick() != 0);
+    return h;
 }
 
 // ── 日志（两个面共用一个出口）────────────────────────────────

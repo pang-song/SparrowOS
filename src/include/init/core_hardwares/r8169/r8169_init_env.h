@@ -59,6 +59,9 @@ public:
     uint64_t now_us() override;
     void delay_us(uint64_t us) override;
 
+    /// 时基体检：HPET 起没起来（构造时已经探过）+ TSC 是否标定成功。
+    timebase_health timebase() override;
+
     void log(log_level level, const char* fmt, ...) override;
 
     // ── nvme::scan_platform（ACPI/PCIe 扫描面）────────────────

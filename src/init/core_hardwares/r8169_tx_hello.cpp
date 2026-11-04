@@ -18,6 +18,7 @@
 
 #include "init/core_hardwares/r8169/r8169_controller.h"
 #include "init/core_hardwares/r8169/r8169_init_env.h"
+#include "init/core_hardwares/r8169/r8169_experiment_log.h"
 #include "init/core_hardwares/r8169/r8169_locate.h"
 #include "init/core_hardwares/r8169/r8169_phy.h"
 #include "init/core_hardwares/r8169/r8169_phy_fw.h"
@@ -218,6 +219,9 @@ bool tx_hello(mmu_partition& mmio_partition)
                 static_cast<unsigned>(kLifecycleCycles));
 
     init_platform host(mmio_partition);
+
+    // 时基横幅（W-E1）：这一轮的所有超时/延迟读数的可信度前提，只打一行。
+    log_timebase_banner(host, "tx_hello");
 
     // ⚠️ 任何 DMA 之前先关 DMAR（VT-d）。这条是 e1000e_tx_hello 的既定纪律，
     // 本轮漏在 TX 里补上：真机上 DMAR 是**开着的**（日志里 nvme 的

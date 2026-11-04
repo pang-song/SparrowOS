@@ -444,6 +444,12 @@
   真值引用。**这是纯纪律项，实现成本几乎为零。**
 - **前置**：无。
 
+> 实现状态（2026-11-04）：`platform::timebase()` + `log_timebase_banner()`
+> 已落地（见 `r8169_experiment_log.h`）；TCG 冒烟实测可见
+> `timebase=hpet tsc=unavailable`（TCG 有 HPET、无 invariant TSC），
+> 即"TSC 不可用"会先被点名，而不是退化成 0。本条**仍开着**另一半：
+> 真机每条测量输出是否都带上标记，等第一轮 ruler 实验复核。
+
 #### W-E2 TCG 下的"零延迟"陷阱
 
 - **已知**：TCG 下 `init_tsc_fs_per_tick()==0`，`ns_timer.usable()==false`，
@@ -453,6 +459,12 @@
   本实验不出结论"。
 - **判据**：TCG 日志里不存在任何形如 `dt_ns=0` 的实验读数。
 - **前置**：无。
+
+> 实现状态（2026-11-04）：`log_ns_reading()` 已把 `invalid` 渲染成
+> `n/a` + "yields no verdict"，实验侧不再有"把 invalid 当 0 打印"的入口。
+> 但同一判据在**其它子系统**已有既存违例：TCG 串口里 kernel 侧
+> `[AP wake] APn: send=0 ns arrival=0 ns latency=0 ns` 就是时基不可用时
+> 打 0 的旧代码——属 kernel 侧欠账，不在本条范围内，单独立项再修。
 
 ### 2.10 域外（明确不做，只登记边界）
 
