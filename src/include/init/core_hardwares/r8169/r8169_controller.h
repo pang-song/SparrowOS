@@ -155,6 +155,10 @@ public:
      * 一个漂移点。2026-11-04 的 Q7 事故正是"顺序"出的问题。
      *
      * ⚠️ 调用时机：必须在 PHY bring-up 之后（见台账 Q7）。
+     *
+     * ⚠️ 副作用：写 TSAD 会把 MAC 的取描述符指针**复位到环首**，所以本函数
+     *   同时把软件游标 `tx_cur_` 归零。不归零的指纹是 `IntrStatus.TxDescUnavail=1`
+     *   加 `OWN` 不清（MAC 从 0 号看起，软件却写在第 N 号）。
      */
     loc_code_t tx_program(uint64_t ring_pa);
 

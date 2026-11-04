@@ -225,6 +225,17 @@ loc_code_t controller::tx_program(uint64_t ring_pa)
     w32(R::TxDescStartAddrHigh, high32(ring_pa));
     w32(R::TxDescStartAddrLow, low32(ring_pa));
 
+    // ④a 软件游标必须跟着归零：写 TSAD 等于把 MAC 的取描述符指针
+    //     **复位到环首**（0 号描述符），而软件游标是我们自己的状态，芯片
+    //     不会来通知它。两者不同步的指纹很干脆：
+    //       软件写 idx=24 的 OWN=1 → 敲门铃 → MAC 从 idx=0 看到 OWN=0
+    //       → `IntrStatus.TxDescUnavail=1`，帧一个都发不出去。
+    //     2026-11-04 W-W3 复跑时真机踩到：cycle 1 正常发出 24 帧，cycle 2
+    //     在同一个 controller 对象上重新 hw_reset + tx_program 后，24 档
+    //     全被 TxDescUnavail 拒掉（与 Q7 的"没武装"指纹正好相反：那次是
+    //     txdescunavail=0、OWN 不清）。顺序上 TSAD 写完就归零，最不容易漏。
+    tx_cur_ = 0;
+
     // ④b 回读确认基址真的写进去了：写不进去 = 芯片以后从别处取描述符，
     //     现象会伪装成 "TxDescUnavail"，比读回检查难查得多。
     const uint64_t tsad_back =
