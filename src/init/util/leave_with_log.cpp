@@ -26,6 +26,7 @@
 #include "init/core_hardwares/r8169/r8169_tx_timeline.h" /* r8169 完成语义实验（W-C1/W-W1） */
 #include "init/core_hardwares/r8169/r8169_reset_experiment.h" /* r8169 复位判据实体机实验 */
 #include "init/core_hardwares/r8169/r8169_tx_hello.h" /* r8169 首帧 TX 冒烟 */
+#include "init/core_hardwares/r8169/r8169_fwd_window.h" /* r8169 对端转发窗口（W-W3） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -111,6 +112,17 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     } else {
         init_printk("r8169: tx_hello 总闸关闭"
                     "（init.leave_with_log.r8169_tx_hello=0），跳过");
+    }
+
+    /* ── r8169 对端转发窗口（W-W3，独立实体机实验）──
+     * 排在 tx_hello 之后：两者都完整 bring-up 一遍，但本实验**不做 settle**、
+     * 每 100 ms 一档，专门去撞"链路 up 之后对端什么时候才开始转发"这段空白。
+     * 它需要人肉配合：PSLaptop 侧同时跑 tools/spdb_rx.py 抓 0x88B5。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_fwd_window) {
+        (void)r8169::fwd_window(mmio_partition);
+    } else {
+        init_printk("r8169: fwd_window 总闸关闭"
+                    "（init.leave_with_log.r8169_fwd_window=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;
