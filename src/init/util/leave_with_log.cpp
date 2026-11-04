@@ -27,6 +27,7 @@
 #include "init/core_hardwares/r8169/r8169_reset_experiment.h" /* r8169 复位判据实体机实验 */
 #include "init/core_hardwares/r8169/r8169_tx_hello.h" /* r8169 首帧 TX 冒烟 */
 #include "init/core_hardwares/r8169/r8169_fwd_window.h" /* r8169 对端转发窗口（W-W3） */
+#include "init/core_hardwares/r8169/r8169_rx_window.h"   /* r8169 轮询收包闭环（W-R1） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -123,6 +124,21 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     } else {
         init_printk("r8169: fwd_window 总闸关闭"
                     "（init.leave_with_log.r8169_fwd_window=0），跳过");
+    }
+
+    /* ── r8169 轮询收包闭环（W-R1，独立实体机实验）──
+     * **被动**实验：自己不产流量，靠 PSLaptop 侧 `tools/spdb_tx.py --matrix
+     * --count 0` 持续发帧。触发顺序是硬前提：先起对端、再点火这里。
+     * 实验内部会等第一帧（≤10 s），等不到判 no_stimulus 而不是挂死 ——
+     * 所以"忘了起对端"的代价是一轮 80 s，不是一台机器卡住。 */
+    if (g_init_boot_cfg.leave_with_log_r8169_rx_window) {
+        const char* v = g_init_boot_cfg.leave_with_log_r8169_rx_variant;
+        uint32_t vlen = 0;
+        while (v[vlen] != '\0' && vlen < BOOT_CFG_PATH_STR_MAX) ++vlen;
+        (void)r8169::rx_window(mmio_partition, v, vlen);
+    } else {
+        init_printk("r8169: rx_window 总闸关闭"
+                    "（init.leave_with_log.r8169_rx_window=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;

@@ -66,6 +66,8 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.r8169_clock_ruler", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_tx_timeline", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_fwd_window", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
+    { "init.leave_with_log.r8169_rx_window",  BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
+    { "init.leave_with_log.r8169_rx_variant", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.uart", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
@@ -131,6 +133,12 @@ struct boot_cfg_t {
     bool        leave_with_log_r8169_tx_timeline;
     // 对端转发窗口实验（W-W3：链路 up 后 100 ms 步进连发，不 settle，默认关）
     bool        leave_with_log_r8169_fwd_window;
+    // RX 轮询收包闭环（W-R1：**被动**实验 —— 自己不产流量，靠对端持续发帧）
+    bool        leave_with_log_r8169_rx_window;
+    // W-R2 单变量消融选哪个变体（base / no_rxdvgate / accept0 / myphys_only /
+    // maxsize96 / mar0_zero；空串 = base）。字符串而不是整数：现有 boot_cfg
+    // 只有 bool01 与路径字符串两种解析器，加 int 类型是一次 schema 改动。
+    char        leave_with_log_r8169_rx_variant[BOOT_CFG_PATH_STR_MAX + 1];
     // PHY 厂商固件在 initramfs 内的路径（空串 = 不播放）。
     // 解压后的裸 .fw 由构建期打进 initramfs（976 B 量级，不压缩）。
     char        leave_with_log_r8169_phy_fw[BOOT_CFG_PATH_STR_MAX + 1];
@@ -167,6 +175,8 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_r8169_clock_ruler = false,
     .leave_with_log_r8169_tx_timeline = false,
     .leave_with_log_r8169_fwd_window = false,
+    .leave_with_log_r8169_rx_window = false,
+    .leave_with_log_r8169_rx_variant = { 0 },
     .leave_with_log_r8169_phy_fw = { 0 },
     .init_log_uart = true,   // = 编译期 INIT_LOG_UART；TCG 取证依赖串口，默认不改
     .init_log_gop = false,
