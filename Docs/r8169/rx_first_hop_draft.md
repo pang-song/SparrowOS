@@ -1,0 +1,276 @@
+# r8169 第三跳 RX 设计草案（W-R1 轮询收包闭环 + W-R2 前置位消融）
+
+> 状态：**draft**（未编译、未上机；设计方审定前不动代码）
+> 日期：2026-11-04
+> 关联：`behavior_blanks_draft.md` §2.8（W-R1 / W-R2）、`open_mechanisms_draft.md` Q3 3.7/3.9
+> 源码依据：`/mnt/huge_data/custom-kernel/linux-vfio/src/linux-7.2.10/drivers/net/ethernet/realtek/r8169_main.c`
+> （下文 `:NNN` 均指这份；换内核版本要重新对行号）
+> 对端工具：`real_mechain_test/tools/spdb_tx.py`（本草案 §8 的执行体）
+
+---
+
+## 0. 一句话
+
+纯轮询把"能收 + 判据靠谱"证明掉（W-R1），再用**一次开机一个变量**的消融
+产出"哪个位决定哪类帧能收"的表（W-R2）。不碰中断。
+
+## 1. 边界
+
+| 做 | 不做 |
+|---|---|
+| RX 环 / `RxDescAddr` / `RxMaxSize` / `RxConfig` / `MAR0` / `MISC.rxdvgate` | 中断 / NAPI / 多队列 |
+| 描述符 OWN 的回收语义、帧长是否含 FCS | jumbo、VLAN、csum offload |
+| 广播 / 组播 / 单播 / 异 EtherType 四类帧的放行边界 | 驱动生命周期（`open/close`）—— 那是第四跳 |
+
+## 2. 环与缓冲
+
+沿用 Linux 的描述符形状，**只改尺寸**：
+
+```
+struct rx_desc {          // 16B「正常」描述符（不是 jumbo 描述符）
+    uint32_t opts1;       // :583-586  DescOwn=bit31, RingEnd=bit30,
+                          //           FirstFrag=bit29, LastFrag=bit28, 长度=bit13:0
+    uint32_t opts2;       // VLAN tag / 标记位；归还时清 0
+    uint64_t addr;        // 缓冲物理地址（64 位）
+};
+```
+
+- **环**：64 个描述符（Linux `NUM_RX_DESC = 256`，:75），4 KB 对齐
+  （Linux 靠 `dma_alloc_coherent` 拿页对齐；我们的 `dma_buffer` 本就是 4096 对齐）。
+- **缓冲**：每个 2048 B（Linux `R8169_RX_BUF_SIZE = SZ_16K - 1 = 16383`，:73）。
+  理由：init 的 DMA 页预算 + 本实验帧最长 1514 B。**代价**：`RxMaxSize` 只能写
+  2048，而 Linux 写 `R8169_RX_BUF_SIZE + 1 = 16384`（:2802，注释原话
+  "Low hurts. Let's disable the filtering."）。这条差异不是将就，它正好是
+  W-R2 的一个变异（`maxsize96`），还能顺手量出"这个字段到底过滤什么"。
+- 环里**最后一个**描述符 `opts1 |= RingEnd`（:4217）。
+
+## 3. 收一帧的语义（照抄 Linux 的不变量）
+
+### 3.1 MAC 侧写回
+
+MAC 拿到缓冲 → 写帧内容 → 把 `opts1` 改成 `长度 | (错误位) | ...`，**清掉 OWN**。
+所以 RX 的"完成判据"与 TX 相反：
+
+- TX：我们置 OWN=1，MAC 清 0 表示发完；
+- RX：我们置 OWN=1（表示"这个描述符给你了"），MAC 清 0 表示**已经写回**。
+
+### 3.2 我们归还（`rtl8169_mark_to_asic`，:4153-4161）
+
+```
+desc->opts2 = 0;
+dma_wmb();                     // 先让 opts2/addr 可见
+opts1 = DescOwn | (eor) | 缓冲长度;   // 最后才把 OWN 交回去
+```
+
+顺序不能反：OWN 就是"MAC 可以覆盖这块内存了"的旗子，先立旗再写内容 = 让 MAC
+写一半。**缓冲长度写的是缓冲区大小**（Linux 写 `R8169_RX_BUF_SIZE`），不是帧长。
+
+### 3.3 判据（三级，缺一不可）
+
+1. **主判据**：`opts1 & DescOwn == 0` ⇒ 这个描述符有内容。
+2. **长度**：`opts1 & 0x3FFF` 是**含 4 B FCS** 的线上长度
+   （Linux :4764 `pkt_size -= ETH_FCS_LEN`，且它默认不信 NIC 的 RXFCS 特性）
+   ⇒ 我们发 60 B ⇒ **期望读到 64**。这是本实验里**可以当场证伪**的一条：
+   读到 60 就是"不含 FCS"，读到别的数就说明长度语义不是我们想的那样。
+3. **错误位**：`RxRES(1<<21)` 是错误汇总，展开是
+   `RxRWT(1<<22)` / `RxRUNT(1<<20)`（runt，<64B）/ `RxCRC(1<<19)`（:470-476）。
+   只要 `RxRES=1`，先看是哪一位，**不要归因成"丢包"**。
+
+交叉判据：`IntrStatus.RxOK(0x0001)`（:466，W1C）。
+与 TX 的口径差异要记清：TX 主用 `IntrStatus.TxOK`（MMIO 永远一致），RX 主用
+描述符 OWN —— 因为 `RxOK` 是**汇总位**，一次可能覆盖多帧，单靠它数不出帧数；
+但它能证明"MAC 侧真的发生过一次接收事件"，两边一起看才能排除
+"DMA 写回没落地"（OWN 清了但内容是旧的）。
+
+## 4. 寄存器编程顺序（照 `rtl_hw_start`，:4113-4128）
+
+```
+rtl_unlock_config_regs            // Cfg9346 = 0xc0
+rtl_set_rx_max_size               // RxMaxSize = 2048（Linux: 16384，:2802）
+rtl_set_rx_tx_desc_registers      // RxDescAddr **先 high 后 low**（:2290 注释同一段 magic）
+rtl_lock_config_regs              // Cfg9346 = 0x00
+pci_commit                        // 读一个寄存器把 MMIO 推下去
+ChipCmd = CmdTxEnb | CmdRxEnb     // :4113 —— **先使能**
+rtl_init_rxcfg                    // :4114 —— **后配 RxConfig**
+rtl_set_rx_config_features
+rtl_set_rx_mode                   // MAR0 + accept 字段
+IntrMask = 0                      // 轮询模型，沿用 tx_start 的做法
+```
+
+两条要点：
+
+- **RX 的顺序与 TX 相反**：TX 是"先配置后使能"，RX 是"先使能后配置"。照抄，
+  别按"讲道理"重排 —— Q7 的教训就是顺序是有事实依据的。
+- Q7 那条"使能必须晚于 PHY bring-up"在 RX 侧同样成立：整个顺序都在
+  `phy_fw → 自协商 → link up` 之后。
+
+`rtl_init_rxcfg` 的取值按 MAC 版本分支（:2593-2621）。RTL8168h/8111h =
+`VER_46`，落在 `VER_40..VER_52` 分支：
+
+```
+RxConfig = RX128_INT_EN | RX_MULTI_EN | RX_DMA_BURST | RX_EARLY_OFF
+         = (1<<15) | (1<<14) | (7<<8) | (1<<11)
+```
+
+`rx_mode`（accept 字段）默认 `AcceptBroadcast | AcceptMyPhys | AcceptMulticast`
+（:2837），`MAR0/MAR0+4 = 0xffffffff`（组播 hash 全通，:2838），
+PROMISC 才加 `AcceptAllPhys`（:2843-2844）。注意它是
+`(tmp & ~RX_CONFIG_ACCEPT_OK_MASK) | rx_mode`（:2872）——**只改低 4 位**，
+别把 burst/fifo 那些位一起覆盖。
+
+## 5. `rxdvgate`（台账 Q3 3.7）
+
+```
+MISC(0xf0) &= ~RXDV_GATED_EN        // RXDV_GATED_EN = 1<<19，:425
+```
+
+两点必须写进代码注释：
+
+- Linux 在 `rtl_hw_start_8168h_1` 里清它（:3580），而且 `rtl_wol_enable_rx`
+  对 `>= VER_40` **又清一次**（:2770-2773）—— 说明这个位会在掉电/复位之后
+  **被重新置上**。所以它属于"每次 bring-up 都要做的事"，不是一次性开关。
+- 只对 `MISC` 做 read-modify-write，**不要整字写**（同地址还有别的位）。
+
+预期（待实验证伪）：不清它 → 收不到，或者收一部分就停。
+这是 W-R2 的第一格，也是"照抄 Linux 全量"与"最小可用"之间的第一道分水岭。
+
+## 6. 软件游标同步（W-W3 的教训搬到 RX）
+
+写 `RxDescAddr` ⇒ **怀疑** MAC 的取描述符指针复位到环首 ⇒ 软件 `rx_cur_` 必须归零。
+
+- TX 侧这条已经由 `accf8c8` 真机踩实（TSAD 写完不归零 ⇒ `TxDescUnavail`）；
+- **RX 侧仍是假设**：要在 W-R1 的第二次使能上单独验 —— 若不归零也能继续收，
+  说明 MAC 的 RX 读指针行为与 TX 不同，那本身就是一条结论，写进台账。
+- RX 侧"游标错位"的预期指纹：全档收不到，`ChipCmd.RxBufEmpty(bit0)=1`
+  或 `IntrStatus.RxOK` 不涨 —— 与 `rxdvgate` 的指纹**可能不可区分**，所以
+  W-R2 的 `base` 变体必须先把手动归零做对，否则归因会串。
+
+## 7. 实验矩阵
+
+### W-R1（一轮开机，单配置）
+
+配置 = 上面 §4/§5/§6 的"Linux 全量"。对端持续循环打六类帧（§8），
+SUT 轮询 5 s，记录：
+
+1. 每类的收帧数 / 首个序号 / 长度 / 错误位（**热路径不打印**，见 §10）；
+2. 归还描述符后继续收能不能接上（游标）；
+3. `RxOK` / `RxBufEmpty` / `RxConfig` 读回 / `RxDescAddr` 回读；
+4. 帧长是否含 FCS（§3.3 第 2 条）。
+
+判据：六类里至少 `B`/`U`/`X` 全收、`L` 全收、`M` 按 MAR0 预期、`R` 允许作废
+（见 §8 免责），且 `verdict PASS`。
+
+### W-R2（一轮开机一个变体，单变量）
+
+| 变体 | 唯一变量 | 可证伪的预期 |
+|---|---|---|
+| `base` | Linux 全量 | 六类全收 |
+| `no_rxdvgate` | 不清 `MISC.bit19` | 少收或 0 帧 |
+| `accept0` | RxConfig accept = 0 | 0 帧（证 accept 字段是总闸） |
+| `myphys_only` | accept = `AcceptMyPhys` | 广播/组播进不来，单播照进 |
+| `maxsize96` | `RxMaxSize = 96` | 长帧被拒或报错，60 B 仍进 |
+| `mar0_zero` | `MAR0/MAR0+4 = 0`，保留 `AcceptMulticast` | 组播（hash 不命中）进不来 |
+
+**一次开机一个变量。** 不在同一轮里换配置：W-W3 已经证明"复用 controller
+重编程"会踩游标类 bug，混在一轮里结论会被污染。
+（若将来想省开机次数，先单独验"同轮 stop → 改 → enable"的游标行为，再谈合并。）
+
+变体选择：`init.leave_with_log.r8169_rx_variant = "base" | "no_rxdvgate" | ...`
+
+> 为什么用**字符串**键而不是整数键：现有 `boot_cfg` 只有 `bool01` 与路径字符串
+> 两种解析器（`src/init/util/init_boot_cfg.cpp:91-135`），加 int 解析器是一次
+> schema 改动；而字符串通道已经存在（`r8169_phy_firmware` 就用它）。
+> 六个 bool 闸则会让"选了两个"变成歧义 —— 字符串天然互斥。**这条等设计方拍板。**
+
+## 8. 帧矩阵与工具契约（`real_mechain_test/tools/spdb_tx.py`）
+
+一组六帧，顺序固定，payload `RXW<类别><4 位序号>`，序号按类别自增：
+
+| # | 类别 | dst MAC | EtherType | 线上长度 | 要证的东西 |
+|---|---|---|---|---|---|
+| 1 | `B` | `ff:ff:ff:ff:ff:ff` | 0x88B5 | 60 | 广播基线 |
+| 2 | `M` | `01:00:5e:00:53:01` | 0x88B5 | 60 | 组播 / MAR0 hash |
+| 3 | `U` | `--dst-mac`（SUT 的 MAC） | 0x88B5 | 60 | 单播要 `AcceptMyPhys` |
+| 4 | `X` | `ff:ff:ff:ff:ff:ff` | 0x88B6 | 60 | 异 EtherType：MAC 不看它（预期照样进） |
+| 5 | `L` | `ff:ff:ff:ff:ff:ff` | 0x88B5 | 1514 | `RxMaxSize` 边界 |
+| 6 | `R` | `ff:ff:ff:ff:ff:ff` | 0x88B5 | 40 | runt：<64 B 是否被丢 |
+
+**`R` 类免责**：多数网卡 TX 会把不足 60 B 的帧自动补齐，所以"线上真的只有
+40 B"未必成立。若 SUT 读到 64（=60+FCS）而不是 44，就当"硬件补齐了"，
+本用例作废（写进报告，不算失败）。
+
+**SUT 的 MAC 不进 kernel 仓**（宪法 §7.8）：工具用 `--dst-mac` 传，真值在
+`real_mechain_test/machines/<machine>/machine.json`。
+
+**同步策略：不对时。** 对端 `--count 0` 持续循环发（200 ms 一档，Ctrl-C 结束），
+SUT 侧随时开收，靠 payload 里的类别+序号对账 —— W-W3 已确立的口径：编号本身
+就是时间。
+
+## 9. 屏幕可见（设计方 2026-11-04 要求）
+
+实体机 RX 轮次在 `/boot.cfg` 加 `init.log.gop=1`（`machine.json` 默认是 0），
+理由：要现场看收包日志。配套三条纪律：
+
+- **热路径不打印**：轮询循环只累加计数（每类收了几帧、最后一个序号、最后一个
+  长度的最小值/最大值、错误位或集），一批收完再打。理由见下一条。
+- **GOP 很慢**：`printk.cpp:105` 走 `init_textconsole::PutString`，逐字符写
+  framebuffer，滚屏还要 memmove。所以**凡是延迟类读数，必须 `init.log.gop=0`**；
+  "收到了几帧/哪几类"这类计数结论不受影响。
+- **落盘照旧**：gop 只是多一个后端（`init_printk` 环形缓冲 → `leave_with_log`
+  dump 到 RavenFS）。真机 `init.uart=0`，屏幕 + 落盘两边都有。
+
+建议的屏幕输出形状（每类一行 + 汇总，避免刷屏）：
+
+```
+r8169: rx: cls B got=24 last_seq=23 len(min/max)=64/64 err=0x000
+r8169: rx: cls M got=24 last_seq=23 len(min/max)=64/64 err=0x000
+r8169: rx: cls L got=8  last_seq=07 len(min/max)=1518/1518 err=0x000
+r8169: rx: verdict PASS (classes=6/6 want>=6 err_frames=0 rxok=96)
+```
+
+## 10. 失败形态清单（先写下来，免得现场瞎猜）
+
+| 现象 | 先查 |
+|---|---|
+| 0 帧、`RxOK=0`、`RxBufEmpty=1` | `CmdRxEnb` 有没有真置上；`RxDescAddr` 回读；`rxdvgate` |
+| 0 帧、`RxOK` 在涨 | OWN 没被读到（`rx_cur_` 错位 / 环没对齐 / 环基址写在 low/high 顺序错） |
+| 收到但长度比预期大 4 | 正常（FCS 算在长度里） |
+| 长度对但类别统计错 | payload 解析，不是 MAC 的事 |
+| 收到前 N 帧就停 | 环耗尽（没归还描述符） |
+| 只有 `L` 类进不来 | `RxMaxSize` 太小，或被 `RxRES/RxRWT` 拒 |
+
+## 11. 门禁与运行形状
+
+- 门禁：`init.leave_with_log.r8169_rx_window=1`（默认关）+ `r8169_rx_variant`
+- 日志前缀统一 `r8169: rx:`，末行 `verdict PASS/FAIL`
+- SUT 侧（`real_mechain_test`）：
+
+```sh
+SUDO_PASS_FILE=<pw> scripts/run_experiment.sh lpvice --yes \
+    --set init.leave_with_log.r8169_rx_window=1 \
+    --set init.log.gop=1
+```
+
+- 对端（PSLaptop，**独占一个 Konsole 标签页**，不要异步/后台）：
+
+```sh
+sudo python3 tools/spdb_tx.py --iface <观察位网卡> --matrix \
+     --dst-mac <SUT 的 MAC> --count 0 --interval-ms 200 2>&1 \
+     | tee /mnt/huge_data/sparrowOS_logs/LpVice_pkgs/rx_tx.log
+```
+
+（先起对端、再点火 SUT；跑完让你 Ctrl-C。抓包窗口的教训见
+`real_mechain_test/docs/03_ops_lessons.md` 第 10/11 条。）
+
+## 12. 待设计方拍板
+
+1. 变体选择：字符串键（推荐）/ 六个 bool 闸 / 新加 int 解析器。
+2. 环尺寸：64 × 2048（推荐，128 KiB）/ 照 Linux 256 × 16383（约 4 MiB，init 预算吃不吃得下）。
+3. W-R2 节奏：一次开机一个变量（推荐，6 次开机）/ 先验"同轮改配置"再合并。
+4. §3.3 的"长度含 FCS（期望 64）"是否作为 W-R1 的硬判据。
+5. `init.log.gop=1` 是否只给 RX 轮次（默认 0 保持不变）。
+
+## 13. 分工
+
+- AI：代码、工具、文档（本草案审定后才动 `src/`）。
+- 设计方：拍板 §12 五条；跑 sudo 命令与实机点火。
