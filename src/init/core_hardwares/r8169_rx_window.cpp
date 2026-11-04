@@ -187,7 +187,13 @@ public:
         ++st.got;
 
         // seq 连续性：缺号/重号是"轮询或环有问题"的早期信号。
-        if (probe->seq == st.next_expect) {
+        //
+        // ⚠️ 第一帧不能按"从 0 开始连续"判：对端是 `--count 0` 一直发的，
+        //    开机期间它已经发了很多帧，SUT 看到的第一个 seq 一般不是 0。
+        //    拿 0 当起点会把"开机之前的帧"全算成跳号（假阳性）。
+        if (st.got == 1) {
+            st.next_expect = probe->seq + 1;
+        } else if (probe->seq == st.next_expect) {
             ++st.next_expect;
         } else if (probe->seq > st.next_expect) {
             st.gaps += probe->seq - st.next_expect;
