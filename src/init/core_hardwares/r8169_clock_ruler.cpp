@@ -296,16 +296,17 @@ bool run_poll_ruler(r8169::init_platform& host, mmu_partition& mmio_partition,
                  static_cast<unsigned>(r.acc));
     }
 
-    const uint64_t live_dma = host.live_dma_allocations();
-    const uint64_t live_mmio = host.live_mmio_mappings();
     host.dma_free(page);
     r8169::close_window(host, d, &w);
     r8169::release_ecam(host, &d);
 
+    // 归还之后再核对计数：本函数必须一页/一个窗口都不留（round 边界的
+    // live 计数由 clock_ruler 外层再核对一次）。
+    const uint64_t live_dma = host.live_dma_allocations();
+    const uint64_t live_mmio = host.live_mmio_mappings();
     if (live_dma != 0 || live_mmio != 0) {
         host.log(r8169::log_level::error,
-                 "clock_ruler.poll: resource leak before teardown "
-                 "(live_dma=%lu live_mmio=%lu)",
+                 "clock_ruler.poll: resource leak (live_dma=%lu live_mmio=%lu)",
                  static_cast<unsigned long>(live_dma),
                  static_cast<unsigned long>(live_mmio));
         return false;
