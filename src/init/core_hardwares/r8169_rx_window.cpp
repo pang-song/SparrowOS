@@ -89,6 +89,17 @@ constexpr uint32_t kMinLenForTimestamp = kEthHeaderLen + 24 + kFcsLen;
 constexpr uint32_t kClassCount = 6;
 constexpr char kClassChars[kClassCount] = { 'B', 'M', 'U', 'X', 'L', 'R' };
 
+/// 把类别掩码渲染成字母串（"BUXL"），日志里比十六进制好读。
+const char* class_mask_text(uint32_t mask, char* buf)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < kClassCount; ++i) {
+        if ((mask & (1u << i)) != 0) buf[n++] = kClassChars[i];
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
 int class_index(uint8_t ch)
 {
     for (uint32_t i = 0; i < kClassCount; ++i) {
@@ -303,8 +314,8 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
         return false;
     }
 
-    init_printk("r8169: rx: begin (W-R1: variant=%s; PASSIVE — peer must be "
-                "sending; settle=%u ms, stimulus timeout=%u ms, window=%u ms)",
+    init_printk("r8169: rx: begin (variant=%s; PASSIVE — peer must be sending; "
+                "settle=%u ms, stimulus timeout=%u ms, window=%u ms)",
                 cfg->name,
                 static_cast<unsigned>(kPeerSettleMs),
                 static_cast<unsigned>(kStimulusTimeoutMs),
@@ -386,6 +397,16 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
     const volatile uint8_t* rmon_base =
         rmon.valid() ? static_cast<const volatile uint8_t*>(rmon.va) : nullptr;
 
+    {
+        char need[8];
+        char never[8];
+        init_printk("r8169: rx: prediction required=%s forbidden=%s "
+                    "expect_no_frames=%u (判据由数据驱动，不是人肉读)",
+                    class_mask_text(cfg->required_mask, need),
+                    class_mask_text(cfg->forbidden_mask, never),
+                    cfg->expect_no_frames ? 1u : 0u);
+    }
+
     collector col(host);
     const uint64_t t_exp_us = host.now_us();
     bool first_seen = false;
@@ -430,6 +451,11 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
 
             if (first_seen) {
                 if (now_us >= window_end_us) break;
+            } else if (cfg->expect_no_frames) {
+                // 本变体**预期一帧都进不来**：不能"等到第一帧"就走，那样
+                // 只能证明"当时没有帧"，证明不了"过滤生效"。等满整段窗口，
+                // 记录"这段时间里始终 0 帧"。
+                if ((now_us - t_exp_us) / 1000ull >= kStimulusTimeoutMs) break;
             } else {
                 const uint64_t waited_ms = (now_us - t_exp_us) / 1000ull;
                 if (waited_ms >= kStimulusTimeoutMs) {
@@ -524,54 +550,74 @@ bool rx_window(mmu_partition& mmio_partition, const char* variant,
                     static_cast<unsigned long>(s.n_in_pass));
     }
 
-    // W-R1 判据（只对 base 成立；其它变体属 W-R2，届时各带自己的期望表）。
-    const bool is_base = (cfg->name[0] == 'b' && cfg->name[1] == 'a');
-    uint32_t required_missing = 0;
-    if (is_base) {
-        // B / U / X / L 四类必须有；M 预期有但作为信息；R 允许缺席。
-        const uint32_t required[4] = { 0u, 2u, 3u, 4u };   // B, U, X, L
-        for (uint32_t k = 0; k < 4; ++k) {
-            if (col.stat(required[k]).got == 0) ++required_missing;
-        }
+    // ── 判据：变体感知 ──
+    // required/forbidden 是**预测**（来自 Linux 默认行为），不是"想要的结果"：
+    // 预测不成立也是有效结论（例如"不清 rxdvgate 仍能收"⇒ 台账 Q3 3.7 要改）。
+    // 所以 verdict 的含义是"这次观测是否支持预测"，而原始数据每类都照打。
+    uint32_t observed_mask = 0;
+    for (uint32_t i = 0; i < kClassCount; ++i) {
+        if (col.stat(i).got > 0) observed_mask |= (1u << i);
     }
-    // FCS 硬判据：B/U/X 帧长必须 64，L 必须 1518；R 只作信息。
-    const bool fcs_ok = is_base &&
-        (col.stat(0).got == 0 || col.stat(0).len_bad == 0) &&
-        (col.stat(2).got == 0 || col.stat(2).len_bad == 0) &&
-        (col.stat(3).got == 0 || col.stat(3).len_bad == 0) &&
-        (col.stat(4).got == 0 || col.stat(4).len_bad == 0);
-    const uint32_t err_frames =
-        col.stat(0).err_mask | col.stat(2).err_mask |
-        col.stat(3).err_mask | col.stat(4).err_mask;
+    const uint32_t required_missing = cfg->required_mask & ~observed_mask;
+    const uint32_t forbidden_hit = cfg->forbidden_mask & observed_mask;
 
-    const bool verdict = ok && clean && fw_ok && link && first_seen &&
-                         (!is_base || (required_missing == 0 && fcs_ok &&
-                                       err_frames == 0));
+    // FCS 完整性：只要收到了非 R 类的帧，长度就必须符合"含 4B FCS"。
+    // （R 类是被对端网卡补 pad 的假 runt，长度对不上属预期，不参与。）
+    bool fcs_ok = true;
+    uint32_t err_frames = 0;
+    for (uint32_t i = 0; i < kClassCount; ++i) {
+        if (i == 5u) continue;                 // R
+        if (col.stat(i).got == 0) continue;
+        if (col.stat(i).len_bad != 0) fcs_ok = false;
+        err_frames |= col.stat(i).err_mask;
+    }
 
-    init_printk("r8169: rx: verdict %s (variant=%s link=%u frames=%lu own=%lu "
-                "classes=%u/%u required_missing=%u fcs=%s err=0x%03lx "
-                "stimulus_timeout=%u max_in_pass=%lu multi_pass_frames=%lu "
-                "foreign=%lu short=%lu clean=%lu)",
-                verdict ? "PASS" : "FAIL",
-                cfg->name,
-                link ? 1u : 0u,
-                static_cast<unsigned long>(col.frames()),
-                static_cast<unsigned long>(col.own_frames()),
-                static_cast<unsigned>(count_classes_with_frames(col.stat_base())),
-                static_cast<unsigned>(is_base ? 4u : 0u),
-                static_cast<unsigned>(required_missing),
-                fcs_ok ? "ok" : "BAD",
-                static_cast<unsigned long>(err_frames),
-                stimulus_timeout ? 1u : 0u,
-                static_cast<unsigned long>(col.max_in_pass()),
-                static_cast<unsigned long>(col.multi_pass_frames()),
-                static_cast<unsigned long>(col.foreign()),
-                static_cast<unsigned long>(col.too_short()),
-                static_cast<unsigned long>(clean ? 1u : 0u));
+    const bool prediction_ok = cfg->expect_no_frames
+        ? (col.own_frames() == 0)
+        : (required_missing == 0 && forbidden_hit == 0);
 
-    if (!is_base) {
-        init_printk("r8169: rx: variant '%s' ≠ base —— W-R1 判据不适用，"
-                    "本轮只出数据（W-R2 的期望表还没落地）", cfg->name);
+    const bool verdict = ok && clean && fw_ok && link &&
+                         (cfg->expect_no_frames || first_seen) &&
+                         prediction_ok && fcs_ok && (err_frames == 0);
+
+    {
+        char seen[8];
+        init_printk("r8169: rx: verdict %s (variant=%s link=%u frames=%lu "
+                    "own=%lu observed=%s required_missing=0x%02lx "
+                    "forbidden_hit=0x%02lx fcs=%s err=0x%03lx "
+                    "stimulus_timeout=%u max_in_pass=%lu multi_pass_frames=%lu "
+                    "foreign=%lu short=%lu clean=%lu)",
+                    verdict ? "PASS" : "FAIL",
+                    cfg->name,
+                    link ? 1u : 0u,
+                    static_cast<unsigned long>(col.frames()),
+                    static_cast<unsigned long>(col.own_frames()),
+                    class_mask_text(observed_mask, seen),
+                    static_cast<unsigned long>(required_missing),
+                    static_cast<unsigned long>(forbidden_hit),
+                    fcs_ok ? "ok" : "BAD",
+                    static_cast<unsigned long>(err_frames),
+                    stimulus_timeout ? 1u : 0u,
+                    static_cast<unsigned long>(col.max_in_pass()),
+                    static_cast<unsigned long>(col.multi_pass_frames()),
+                    static_cast<unsigned long>(col.foreign()),
+                    static_cast<unsigned long>(col.too_short()),
+                    static_cast<unsigned long>(clean ? 1u : 0u));
+    }
+
+    if (!prediction_ok) {
+        init_printk("r8169: rx: 预测不成立 —— variant=%s required_missing=0x%02lx "
+                    "forbidden_hit=0x%02lx own=%lu。这不是<实验失败>，是"
+                    "有效结论：按 Linux 的默认行为，这次观测对不上，"
+                    "要回头改台账里的假设。",
+                    cfg->name,
+                    static_cast<unsigned long>(required_missing),
+                    static_cast<unsigned long>(forbidden_hit),
+                    static_cast<unsigned long>(col.own_frames()));
+    }
+    if (cfg->expect_no_frames) {
+        init_printk("r8169: rx: 本变体预测<一帧都不进> ⇒ 结论依赖<对端确实在发>；"
+                    "离线用 spdb_tx 日志的 t_send_ns 间隔核一遍对端没断流");
     }
     if (stimulus_timeout) {
         init_printk("r8169: rx: no frames in %u ms —— 先看对端 spdb_tx 是否在跑，"

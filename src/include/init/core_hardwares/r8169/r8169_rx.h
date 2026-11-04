@@ -41,6 +41,12 @@ struct rx_config {
     uint32_t    accept;          ///< RxConfig 低 6 位（AcceptErr..AcceptAllPhys）
     uint32_t    max_size;        ///< RxMaxSize（Linux: 16384）
     uint32_t    mar0;            ///< MAR0 / MAR0+4（组播 hash；Linux: 全 1）
+
+    // ── 该变体"应该看到什么"（W-R2 的判据由数据驱动，不靠人现场读）──
+    // 位 = 类别下标（B=0 M=1 U=2 X=3 L=4 R=5，见 r8169_rx_window.cpp）。
+    uint32_t    required_mask;   ///< 这些类别**必须**收到
+    uint32_t    forbidden_mask;  ///< 这些类别**必须收不到**（被过滤掉）
+    bool        expect_no_frames;///< 强预测：一帧都不该进来（0 帧也是"符合预期"）
 };
 
 /// 变体名 → 配置。未知名返回 nullptr（调用方据此打"未知变体"并跳过）。

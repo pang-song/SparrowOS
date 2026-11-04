@@ -40,13 +40,34 @@ namespace {
 constexpr uint32_t kAcceptBase =
     D::AcceptBroadcast | D::AcceptMulticast | D::AcceptMyPhys;
 
+// 类别位掩码（与 r8169_rx_window.cpp 的 kClassChars 顺序一致）：
+constexpr uint32_t cls_bit(uint32_t i) { return 1u << i; }
+constexpr uint32_t kClsB = cls_bit(0), kClsM = cls_bit(1), kClsU = cls_bit(2),
+                   kClsX = cls_bit(3), kClsL = cls_bit(4), kClsR = cls_bit(5);
+constexpr uint32_t kClsAll = kClsB | kClsM | kClsU | kClsX | kClsL | kClsR;
+
+// 每个变体的"应该看到什么"都来自 Linux 的默认行为，不是猜的：
+//   base          accept=BC|MC|MyPhys + MAR0 全 1 ⇒ B/M/U/X/L 都该进；
+//                 R 是被对端网卡补 pad 的假 runt，允许缺席也允许进；
+//   no_rxdvgate   数据通路被 gate 住 ⇒ 预测一帧都进不来（若进了，Q3 3.7 要改）；
+//   accept0       accept 全关 ⇒ 预测一帧都不进（证 accept 字段是总闸）；
+//   myphys_only   只收本机单播 ⇒ 只有 U 进，其余（含广播的 L/X）全被过滤；
+//   maxsize96     96 B 上限 ⇒ 60 B 类照进，L(1518) 被拒；
+//   mar0_zero     组播 hash 全 0 且 accept 仍含 Multicast ⇒ 组播进不来。
+// B=0 M=1 U=2 X=3 L=4 R=5
 const rx_config kVariants[] = {
-    { "base",         true,  kAcceptBase,                    16384, 0xFFFFFFFFu },
-    { "no_rxdvgate",  false, kAcceptBase,                    16384, 0xFFFFFFFFu },
-    { "accept0",      true,  0u,                             16384, 0xFFFFFFFFu },
-    { "myphys_only",  true,  D::AcceptMyPhys,                16384, 0xFFFFFFFFu },
-    { "maxsize96",    true,  kAcceptBase,                    96,    0xFFFFFFFFu },
-    { "mar0_zero",    true,  kAcceptBase,                    16384, 0u },
+    { "base",        true,  kAcceptBase,    16384, 0xFFFFFFFFu,
+      kClsB | kClsU | kClsX | kClsL, 0u, false },
+    { "no_rxdvgate", false, kAcceptBase,    16384, 0xFFFFFFFFu,
+      0u, kClsAll, true },
+    { "accept0",     true,  0u,             16384, 0xFFFFFFFFu,
+      0u, kClsAll, true },
+    { "myphys_only", true,  D::AcceptMyPhys, 16384, 0xFFFFFFFFu,
+      kClsU, kClsAll & ~kClsU, false },
+    { "maxsize96",   true,  kAcceptBase,    96,    0xFFFFFFFFu,
+      kClsB | kClsM | kClsU | kClsX, kClsL, false },
+    { "mar0_zero",   true,  kAcceptBase,    16384, 0u,
+      kClsB | kClsU | kClsX | kClsL, kClsM, false },
 };
 
 constexpr uint32_t kVariantCount = sizeof(kVariants) / sizeof(kVariants[0]);
