@@ -3,7 +3,10 @@
 > 最终版 — 2026-11-04
 > 状态：**draft**（设计方 2026-11-04 定为「先沉淀版面再动驱动」）
 > 内容 = 真机实测事实 + 与 Linux 7.2.10 契约的对账结论 + 设计方裁定。
-> 证据：`init_log_612cfb7318520836.log` / `init_log_4f93205f2dc5e358.log`
+> 证据：`init_log_144d2965b316d5bf.log`（PXE 关，干净基线）/
+> `init_log_612cfb7318520836.log`（PXE 开）/
+> `init_log_1052a29f20a4239c.log`（LAN 被固件隐藏）/
+> `init_log_4f93205f2dc5e358.log`（第一轮被 I/O BAR 挡下）
 > 代码：`3ad7b2f`（探针）→ `65a414d`（窗口选第一个内存 BAR）
 
 ---
@@ -89,7 +92,9 @@ XID `0x541` 在主表里命中，永远走不到那条路。探针对这些越�
 
 ## 3. 寄存器基线（真机原值）
 
-> ⚠️ 这些是 **固件/上一任驱动留下的值**，不是硅片复位值。UEFI 明显初始化过这块网卡。
+> ⚠️ 下表是 **PXE 开启时**的采样：固件明显初始化过这块网卡（环基址、过滤表、
+> 卸载位都是固件留的）。**关掉 PXE 之后的干净基线见 §5.1 的左右对照**，
+> 第二轮的复位判据应以那一份为参照。
 
 | 偏移 | 名称 | 值 |
 |---|---|---|
@@ -198,12 +203,54 @@ r8169: probe: verdict PASS (5 pass / 0 fail / 2 skip)
 | 间接窗口残值 | `CSIAR=0x8000f02c`（FLAG 仍立）、`CSIDR=0x0a231028`（= subsys 1028:0a23）、`ERIAR=0x800020e4`、`GPHY_OCP=0x5221087c`、`EFUSEAR=0x009efffb` | 固件最后一次间接访问的遗留。**只读没有触发新访问**（这正验证了「读窗口寄存器不触发」的纪律）；第二轮发起间接访问前要先清 FLAG 语义 |
 | `MCU=0x32` | bit5=`TX_EMPTY`、bit4=`RX_EMPTY` | 固件停得比较干净，但不可依赖 |
 
-> **2026-11-04 设计方动议**：先去固件设置里**关闭 PXE**，再跑一次现有探针
-> （代码零改动，`init.leave_with_log.r8169_probe=1` 即可）取一份「固件没碰过
-> 这颗网卡」的对照基线。预期差异：`TxDescStartAddr*` / `RxDescAddr*` 归零、
-> `MAR0` 归零、`IntrStatus` 无挂起位、`CPlusCmd` 的卸载位清掉。
-> 拿到这两份对照，第二轮「复位后是否真的干净」才有客观判据——否则无法区分
-> 「我们复位成功」与「固件本来就没留东西」。
+### 5.1 固件 PXE 开 / 关 两份真机对照（2026-11-04 实测）
+
+设计方关掉 PXE 后重跑同一份探针（代码零改动），得到「固件几乎不碰网卡」的
+基线。**这是第二轮判断「我们的复位是否真的干净」的对照物。**
+
+| 寄存器 | PXE 开（`612cfb73`） | PXE 关（`144d2965`） | 说明 |
+|---|---|---|---|
+| `Command` | `0x0007` | **`0x0000`** | 关 PXE 后固件连设备都不 enable（IO/MEM/BM 全 0） |
+| `TxConfig` | `0x54100800` | `0x57100d00` | XID 都是 `0x541`；`bits[11:8]` 分别是 burst 0 / 5 |
+| `RxConfig` | `0x0002cf0e` | `0x0002480f` | burst 7→0，fifo 阈 6→2，accept 位不同 |
+| `MAR0` | `0x00000040` | `0x00000000` | 组播过滤表被清 |
+| `TxDescStartAddr` | `0x1_1c3f4000` | `0x0` | **TX 环残值消失** |
+| `RxDescAddr` | `0x1_1bfaa000` | `0x0` | **RX 环残值消失** |
+| `CPlusCmd` | `0x2060` | `0x2020` | VLAN 卸载位被清（仍留 RxChkSum+Normal） |
+| `Config2` | `0xbc` | `0x3c` | MSI 使能位（`0x80`）被清 |
+| `Config3` | `0x60` | `0x62` | 低两位变化 |
+| `RxMaxSize` | `0x4000` | `0x1000` | 16 KiB → 4 KiB |
+| `PHYstatus` | `0xf3` | `0x93` | 都 link=1 / 1000 / full；**流控 rx/tx 两位没了** |
+| `PMCH` | `0x70` | `0xf0` | bit7 `D3COLD_NO_PLL_DOWN` 被置 |
+| `CSIDR` / `CSIAR` | `0x0a231028` / `0x8000f02c` | `0x0` / `0x0` | 固件不再用 CSI 读配置空间 |
+| `ERIDR` / `ERIAR` | `0x0000a5de` / `0x800020e4` | `0x0` / `0x0` | 固件不再走 ERI |
+| `GPHY_OCP` | `0x5221087c` | `0x80000000` | 只剩 FLAG 位 |
+| `EPHYAR` | `0x0001068b` | `0x0004854a` | 间接窗口残值不同 |
+| `OCPDR` | `0x00018008` | `0x00040000` | 同上 |
+| `FuncEvent` | `0x0008003f` | `0x0000003f` | bit19 消失 |
+| `MISC_1` | `0x08` | `0x00` | — |
+
+**两版完全相同**（更像端口/硅片固定值，第二轮可当常量预期）：
+`MAC0=0x3442d030`、`MAC4=0x0000a5de`、`IntrStatus=0x0020 (LinkChg)`、
+`Cfg9346=0x10`、`Config1=0xcf`、`Config4=0x11`、`Config5=0x02`、
+`ChipCmd=0x00`、`DLLPR/RDSAR1=0x32000021`、`MCU=0x32`、
+`MaxTxPacketSize=0xff`、`FuncPresetState=0x00000003`、`EFUSEAR=0x009efffb`。
+
+> `EFUSEAR=0x009efffb` 两版一字不差，说明它不是"上一次访问的残留"，更像是
+> 固件（无论 PXE 与否）为了取 MAC 都读过同一处 efuse；这点留给第二轮验证。
+
+**顺带验证了两条代码路径（此前只有 TCG 证据）**：
+
+1. `need_mse` 分支——`Command=0x0000` 时探针自己临时置 `MEM` 才能读窗口，
+   读完恢复 `0x0000`。这是该分支**首次在真机**跑到。
+2. 「无设备优雅退出」——固件里把 LAN 设成 Disabled 时，`10ec:8168` 会
+   **整颗从 PCIe 枚举里消失**（`init_log_1052a29f20a4239c.log`）：
+   ```
+   r8169: probe: begin (contract headers: regs/defs; chip table entries=56)
+   r8169: probe: no Realtek Ethernet (class 02/00) on PCIe/ECAM
+   ```
+   探针不崩、不误判，打一行就退，启动继续。**固件能整颗隐藏设备**这个事实
+   本身也值得记住：遇到"网卡不存在"先怀疑固件设置，别怀疑扫描器。
 
 ---
 
