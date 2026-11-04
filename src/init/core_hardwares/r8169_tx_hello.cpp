@@ -77,44 +77,58 @@ void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
 // 固件把“写 0x1f”吸收成 page 状态，之后每条访问都带 (page, reg) 过来：
 //   · page == 0xa40（OCP_STD_PHY_BASE>>4）→ 地址 = 0xa400 + reg*2（reg 0..0x1f）
 //   · 其它 page                            → 地址 = (page<<4) | ((reg-0x10)*2)
-//   · page == 0xfc2（MAC MCU 通道）        → 本驱动未实现 OCPAR 通道，直接失败
-// 这样固件里的标准 MII 访问与分页访问都能落到同一对 GPHY_OCP 原语上。
+//   · page == 0xfc2（MAC MCU 通道）        → 走 OCPDR(0xb0)，地址 = (page<<4)+reg
+// 真机首跑（2026-11-04）就是在这里失败：固件确实用 MAC MCU 通道写 MAC 侧
+// 寄存器，当时回调直接拒绝 → phy_fw FAILED。现已按 Linux
+// __r8168_mac_ocp_write/read 补齐（单次 32 位写、无 flag 轮询）。
 constexpr uint32_t kStdPhyPage = 0xa40;
 constexpr uint32_t kMacMcuPage = 0xfc2;
 
-bool fw_addr(uint32_t page, uint32_t reg, uint32_t* out)
+// 延时回调的 ctx 与读写回调不同（读写要 phy，延时要 platform），而
+// r8169_phy_fw 的 ops 只带一个 ctx → 用文件级指针承接（init 单线程、无并发）。
+r8169::init_platform* s_fw_host = nullptr;
+bool s_fw_fail_logged = false;
+
+void fw_log_fail(const char* dir, uint32_t page, uint32_t reg, uint32_t val)
 {
-    if (out == nullptr) return false;
-    if (page == kMacMcuPage) return false;          // MAC MCU 通道未实现
-    if (page == kStdPhyPage) {
-        if (reg > 0x1f) return false;
-        *out = 0xa400u + reg * 2u;
-        return true;
-    }
-    if (reg < 0x10 || reg > 0x1f) return false;
-    *out = (page << 4) | ((reg - 0x10u) * 2u);
-    return true;
+    if (s_fw_fail_logged) return;
+    s_fw_fail_logged = true;
+    init_printk("r8169: phy_fw: first failed %s page=0x%x reg=0x%x val=0x%x",
+                dir, static_cast<unsigned>(page), static_cast<unsigned>(reg),
+                static_cast<unsigned>(val));
 }
 
 bool fw_write_cb(void* ctx, uint32_t page, uint32_t reg, uint16_t val)
 {
     auto* p = static_cast<r8169::phy*>(ctx);
-    uint32_t addr = 0;
-    if (!fw_addr(page, reg, &addr)) return false;
-    return p->ocp_write(addr, val);
+    // MAC MCU 段（page 0xfc2）：走 OCPDR，地址 = ocp_base + reg（不减 0x10、不乘 2）
+    // —— Linux r8168_mac_mcu_write，r8169_main.c:1276-1288。
+    bool ok = false;
+    if (page == kMacMcuPage) {
+        ok = p->mac_ocp_write((page << 4) + reg, val);
+    } else if (page == kStdPhyPage) {
+        ok = (reg <= 0x1f) && p->ocp_write(0xa400u + reg * 2u, val);
+    } else if (reg >= 0x10 && reg <= 0x1f) {
+        ok = p->ocp_write((page << 4) | ((reg - 0x10u) * 2u), val);
+    }
+    if (!ok) fw_log_fail("write", page, reg, val);
+    return ok;
 }
 
 bool fw_read_cb(void* ctx, uint32_t page, uint32_t reg, uint16_t* out)
 {
     auto* p = static_cast<r8169::phy*>(ctx);
-    uint32_t addr = 0;
-    if (!fw_addr(page, reg, &addr)) return false;
-    return p->ocp_read(addr, out);
+    bool ok = false;
+    if (page == kMacMcuPage) {
+        ok = p->mac_ocp_read((page << 4) + reg, out);
+    } else if (page == kStdPhyPage) {
+        ok = (reg <= 0x1f) && p->ocp_read(0xa400u + reg * 2u, out);
+    } else if (reg >= 0x10 && reg <= 0x1f) {
+        ok = p->ocp_read((page << 4) | ((reg - 0x10u) * 2u), out);
+    }
+    if (!ok) fw_log_fail("read", page, reg, 0);
+    return ok;
 }
-
-// 延时回调的 ctx 与读写回调不同（读写要 phy，延时要 platform），而
-// r8169_phy_fw 的 ops 只带一个 ctx → 用文件级指针承接（init 单线程、无并发）。
-r8169::init_platform* s_fw_host = nullptr;
 
 void fw_delay_cb(void* /*ctx*/, uint32_t ms)
 {
@@ -153,6 +167,7 @@ int play_phy_firmware(r8169::init_platform& host, r8169::phy& p)
     ops.read = &fw_read_cb;
     ops.delay_ms = &fw_delay_cb;
     s_fw_host = &host;
+    s_fw_fail_logged = false;
     const bool ok = r8169::run_phy_firmware(
         reinterpret_cast<const uint8_t*>(uintptr_t(va)),
         static_cast<uint32_t>(sz), ops, &p);
@@ -204,6 +219,7 @@ bool tx_hello(mmu_partition& mmio_partition)
     uint32_t n_cycles_ok = 0;
     uint32_t n_frames_sent = 0;
     bool ok = true;
+    bool fw_ok = true;   // 配置了固件却播失败 → 降级，最终判 FAIL
 
     for (uint32_t cycle = 1; cycle <= kLifecycleCycles; ++cycle) {
         window w{};
@@ -277,14 +293,13 @@ bool tx_hello(mmu_partition& mmio_partition)
         //        第一句就播 rtl8168h-2.fw）。缺失只跳过、不失败。
         const int fw_rc = play_phy_firmware(host, p);
         if (fw_rc < 0) {
-            init_printk("r8169: tx_hello: cycle %u: PHY firmware failed",
+            // 固件失败不中止：这一轮照样复位/自协商/发帧，好让一次真机
+            // 开机同时告诉我们「哪条固件访问挂了」和「链路/TX 还成不成」。
+            // 但最终 verdict 会因此判 FAIL（不是"全量正式"路径）。
+            fw_ok = false;
+            init_printk("r8169: tx_hello: cycle %u: PHY firmware FAILED "
+                        "(continuing with degraded PHY bring-up)",
                         static_cast<unsigned>(cycle));
-            p.power_down();
-            ctl.tx_stop();
-            ctl.tx_release();
-            close_window(host, d, &w);
-            ok = false;
-            break;
         }
 
         {
@@ -376,18 +391,19 @@ bool tx_hello(mmu_partition& mmio_partition)
 
     release_ecam(host, &d);
 
-    const bool verdict = ok && (n_cycles_ok == kLifecycleCycles) &&
+    const bool verdict = ok && fw_ok && (n_cycles_ok == kLifecycleCycles) &&
                          (n_frames_sent == kLifecycleCycles) &&
                          (host.live_dma_allocations() == 0) &&
                          (host.live_mmio_mappings() == 0);
 
     init_printk("r8169: tx_hello: verdict %s (%u/%u cycles, %u/%u frames, "
-                "live_dma=%lu live_mmio=%lu)",
+                "fw_ok=%u live_dma=%lu live_mmio=%lu)",
                 verdict ? "PASS" : "FAIL",
                 static_cast<unsigned>(n_cycles_ok),
                 static_cast<unsigned>(kLifecycleCycles),
                 static_cast<unsigned>(n_frames_sent),
                 static_cast<unsigned>(kLifecycleCycles),
+                fw_ok ? 1u : 0u,
                 static_cast<unsigned long>(host.live_dma_allocations()),
                 static_cast<unsigned long>(host.live_mmio_mappings()));
 

@@ -69,6 +69,12 @@ public:
     bool mii_read(uint32_t reg, uint16_t* out) { return ocp_read(mii_addr(reg), out); }
     bool mii_write(uint32_t reg, uint16_t val) { return ocp_write(mii_addr(reg), val); }
 
+    // ── MAC OCP 通道（OCPDR 0xb0，用于厂商固件里的 MAC 段）────────
+    //   与 GPHY 通道是**两套寄存器**：OCPDR 单次写即完成，无 flag 轮询
+    //   （Linux __r8168_mac_ocp_write/read，r8169_main.c:1141-1166）。
+    bool mac_ocp_read(uint32_t reg, uint16_t* out);
+    bool mac_ocp_write(uint32_t reg, uint16_t val);
+
     // ── 分页 PHY（reg 取 0x10..0x1f）──────────────────────────
     bool paged_read(uint32_t page, uint32_t reg, uint16_t* out);
     bool paged_write(uint32_t page, uint32_t reg, uint16_t val);

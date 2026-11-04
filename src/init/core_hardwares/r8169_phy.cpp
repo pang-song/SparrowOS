@@ -70,6 +70,24 @@ bool phy::ocp_read(uint32_t addr, uint16_t* out)
     return false;
 }
 
+// MAC OCP：一次 32 位写即完成，读是“再写一次地址、立刻回读”。
+// 注意这条通道**没有** flag 等待，也不走 GPHY_OCP(0xb8)。
+bool phy::mac_ocp_write(uint32_t reg, uint16_t val)
+{
+    if ((reg & 0xFFFF0001u) != 0) return false;   // rtl_ocp_reg_failure
+    ctl_.w32(R::OCPDR, kOcpFlag | ((reg & 0xFFFFu) << 15) | val);
+    return true;
+}
+
+bool phy::mac_ocp_read(uint32_t reg, uint16_t* out)
+{
+    if ((reg & 0xFFFF0001u) != 0) return false;
+    ctl_.w32(R::OCPDR, (reg & 0xFFFFu) << 15);
+    const uint32_t v = ctl_.r32(R::OCPDR);
+    if (out != nullptr) *out = static_cast<uint16_t>(v & 0xFFFFu);
+    return true;
+}
+
 bool phy::paged_read(uint32_t page, uint32_t reg, uint16_t* out)
 {
     if (reg < 0x10u || reg > 0x1Fu) return false;   // 分页访问只覆盖 0x10..0x1f
