@@ -154,10 +154,30 @@ rfs::platform_log("ravenfs sink: DIAG spin end");
    尚未初始化/正被改写的 task 槽位，会表现为随机 ctx。
 3. AP bringup 与定时器/IPI 的交互：冻结总是紧跟在 `[AP wake] AP5` 之后，说明
    时间窗口在 AP 全部唤醒后的首次调度；虚拟时间（HPET/TSC）偏移可能改变竞态窗口。
-4. TCG 与 KVM 的差异：目前只在 TCG 复现；建议用 `Tools/kvm-run/kvm-run.sh` 做
-   对照（若 KVM 不复现，则为 TCG 时序敏感）。
+4. TCG 与 KVM 的差异：~~目前只在 TCG 复现；建议用 `Tools/kvm-run/kvm-run.sh` 做
+   对照（若 KVM 不复现，则为 TCG 时序敏感）~~ → **已实测，见 §7**：KVM 0/400 不复现，
+   TCG 71/100 复现，且 71% 里大半由 `-d in_asm` 落盘放大（去档 2/100）。
 
-## 7. 建议下一步
+## 7. KVM 对照与发病率（2026-11-05 实测，详见测量报告）
+
+完整口径、判据体检与统计检验见 **`Docs/Debug/BUG_ap_bringup_iret_race_incidence.md`**；
+这里只留结论表，避免同一批数字在两处各写一遍。
+
+| 臂 | 命中 / 轮 | 发病率 | Wilson95% |
+|---|---|---|---|
+| TCG 默认档（`-d in_asm,…`） | 71 / 100 | 71.0% | [61.5, 79.0] |
+| TCG 去 `in_asm`（`D_CATS=int`） | 2 / 100 | 2.0% | [0.6, 7.0] |
+| KVM 基线（`kvr`+`kvb`） | 0 / 400 | 0% | [0, 0.95] |
+| KVM 绑 2 核扰动（`taskset -c 0,1`） | 0 / 100 | 0% | [0, 3.7] |
+
+- 同一工作树 / 同一镜像 / 同一 `boot.cfg` / SMP=6；KVM 400 轮全部精确命中
+  `##KSH_READY##` 并走完 `[AP wake] AP5`（不是"早退假绿"）。
+- **判据红线**：到 kshell 只认串口硬编码 `##KSH_READY##`，`kshell>` 提示符不入串口；
+  `kvm-run.sh` 的 `RESULT=` 不可信（它按 `kshell>` 判、默认 `--stop-on` 也没锚点）。
+- 由此：**真机（与 KVM 同档位）几乎见不到本 bug 是符合数据的**，不是"运气好"；
+  但也**不能**因此认为它只存在于 TCG —— 去掉 trace 放大后仍有 2% 的基线命中。
+
+## 8. 建议下一步
 
 1. 用 `--dump-vmcore --mkcore` 抓故障样本，检查故障 vCPU 的 iret 帧与 task 槽位
    内存（确认撕裂点）。
