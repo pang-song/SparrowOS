@@ -11,7 +11,6 @@ set(NVMe_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/NVMe_init_thread.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/NVMe_interrupts.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/NVMe_utils.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Identify_cmd.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/get_set_features.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/io_queue_cmd.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/io_rwc.cpp

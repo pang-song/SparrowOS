@@ -150,12 +150,9 @@ private:
     KURD_t prp_template_build(PRP_template* tpl, uint32_t max_bytes);
     // 静态析构：模板自持页信息，不依赖 controller 实例
     static KURD_t prp_template_destroy(PRP_template* tpl);
-    // Identify wrappers
-    NVMe::command_result_t identify_ctrl(phyaddr_t buf_pa);
-    NVMe::command_result_t identify_ns(uint32_t nsid, phyaddr_t buf_pa);
-    NVMe::command_result_t identify_ns_list(uint32_t nsid, phyaddr_t buf_pa);
-    NVMe::command_result_t identify_ns_indep(uint32_t nsid, phyaddr_t buf_pa);
-    NVMe::command_result_t identify_primary_ctrl_caps(uint16_t cntid, phyaddr_t buf_pa);
+    // Identify：不再有 NVMe_Controller 包装层。调用方直接写
+    //   cmd_submit_and_process(0, NVMe::cmd::identify(nsid, cns, cntid, pa))
+    // （命令构造的词汇与实现统一住在 cmd_build.h，见该文件头部。）
 
     // AER methods
     void aer_submit(uint16_t aer_index, KURD_t& kurd);
@@ -165,11 +162,8 @@ private:
     void aer_handle_io_cmd_specific(uint32_t info);
     void aer_handle_one_shot(uint32_t info);
 
-    // Get/Set Features
-    NVMe::command_result_t get_features_cmd(
-        uint8_t fid, uint8_t sel);
-    NVMe::command_result_t set_features_cmd(
-        uint8_t fid, uint32_t cdw11, phyaddr_t buf_pa);
+    // Get/Set Features 便捷包装（保留：它们装配 features 的 CDW11 语义，
+    // 不是单纯转发；底层一律走 NVMe::cmd::get_features / set_features）
     NVMe::command_result_t get_features_num_queues();
     NVMe::command_result_t set_features_num_queues(uint16_t nsqr, uint16_t ncqr);
     NVMe::command_result_t get_features_int_coalescing();

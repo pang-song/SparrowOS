@@ -47,6 +47,19 @@ src/arch/x86_64/core_hardwares/NVMe/cmd_admin_identify.cpp
                                     cmd_io_maint.cpp
 ```
 
+内核驱动侧的调用形态（第二刀后）：
+
+```
+second_stage_init / offline
+    → cmd_submit_and_process(0, NVMe::cmd::identify(...))     ← 一跳直连
+        → asynchronized_cmd_submit → SQ/CQ/doorbell/中断
+```
+
+纯转发的成员包装（`Identify_cmd.cpp` 的 `do_identify` + 5 个 `identify_*`、
+`get_features_cmd` / `set_features_cmd`）已删除；`get_set_features.cpp` 里
+装配 feature CDW11 的便捷包装保留（它有语义，不是转发）。`create/delete_io_*`、
+`hmb_alloc/hmb_free` 持有资源语义，也不动。
+
 词汇表（`io_cdw12_t` / `wz_cdw12_t` / `dsm_range_t` / `create_*_cdw11_t` …）
 只允许存在于 `cmd_build.h`。原先 `io_queue_cmd.h` 的两张 CDW11 位域与
 `io_rwc.cpp` / `io_fdw.cpp` 内各自抄的 CDW12/DSM 位域已全部删除——两份实现
@@ -82,8 +95,58 @@ src/arch/x86_64/core_hardwares/NVMe/cmd_admin_identify.cpp
 - 该次启动挂了 3 个 NVMe 控制器，init.elf 用共享构造层完成了
   Identify → 建队列 → GPT 读 → RavenFS 挂载（serial 日志 `nvme2n1` 命中卷）。
 
+## 5b. 第二刀：init/shutdown 调用点收敛（同一次交互的后续）
+
+改动：
+- 删除 `Identify_cmd.cpp`（整个文件只有纯转发包装），`NVMe_surface.h` 撤掉
+  5 个 `identify_*` 与 `get/set_features_cmd` 声明；
+- `second_stage_init` / `offline` 的调用点改为直接
+  `cmd_submit_and_process(0, NVMe::cmd::...)`；
+- `get_set_features.cpp` 的 10 个 feature 便捷包装同样直连构造层。
+
+验证（2026-11-05）：
+- `make kernel_resources`：三个 ELF 全过；
+- `Tools/tcg-trace/tcg-trace.sh --tag nvme_init_converge` → `RESULT=KSHELL`；
+- **gdb 取证**（kernel 的 NVMe 日志不进串口，只能走 gdb）：
+  在 `NVMe::cmd::identify` 入口断，三个控制器提交的入参是
+  `nsid=0 cns=0x1 cntid=0 prp1=<各控制器 admin buffer PA>`——与重构前
+  逐字段一致（64B 返回结构走 sret 占 rdi，参数整体右移一位，打印时已修正）。
+
+### 阻塞项：admin identify 超时是**既有问题**，不是重构引入
+
+同判据在 **基线 `HEAD~1`（b9d09b8，重构前）** 上复现一模一样：
+
+| | 重构前基线 | 当前树 |
+|---|---|---|
+| identify 提交 | 3 次，参数正确 | 3 次，参数正确 |
+| `command_result_t.result_type` | **1 = timeout** | **1 = timeout** |
+| `device_init` 返回 | FAIL(8)/ERROR(4) | FAIL(8)/ERROR(4) |
+
+即 `cmd_submit_and_process` 等不到 admin CQE（`status=0xe31` 是 timeout 下的
+未定义字段，不参与判定）。环境：TCG + 发行版 QEMU + 3 个 NVMe 控制器
+（`Tools/kshell-ci/run-ci.sh`）。同一台 VM 里 init.elf 的轮询驱动认盘、挂 RavenFS
+都正常 → 问题落在 kernel 侧的完成通知链（MSI-X 投递 / admin CQ 中断消费），
+**与命令构造层无关**。这条单独排查，不混进本刀。
+
+因此本刀的运行时证据只覆盖到「构造层入参正确」；`io_queue_init` 往后
+（`set_features` / `create_io_cq/sq`）在该环境里跑不到——它们与基线同因被上游的
+identify 超时挡住。
+
+### shutdown 路径（offline / hmb_free / delete_io_*）
+
+运行时**未触发**：`broadcast_shutdown()` 在树里没有调用方，kshell 也没有
+offline 命令，`offline()` 在 `state != CTRL_READY` 时直接早退。本刀对 shutdown
+侧只做了编译级验证 + 与 init 侧同形（`cmd_submit_and_process(0, NVMe::cmd::...)`）。
+要在运行时验它，得先给 shutdown 一条可达路径——单独一件事。
+
+基线 worktree 留在 `/tmp/opencode/nvme_baseline`（`git worktree`，含被
+`.gitignore` 排除的 `cmake/*.cmake`、`outsbmodules/gnu-efi`、
+`src/tests/assets/*.bin` 补件），要清理就 `git worktree remove --force`。
+
 ## 6. 未决项（按严重度）
 
+0. **kernel 侧 admin identify 超时**（既有，见 §5b）：完成通知链断在
+   MSI-X 投递 / admin CQ 中断消费，卡住整个 kernel NVMe init。
 1. **init/panic 侧 DSM 的 LLB 少一块**（历史实现传 `blocks - 1`）。
    规范明确 LLB 是 **1-based**（NVM CS 1.1 §3.3.3），kernel 侧传 `blocks`
    是对的。本次按“重构不改行为”保持两端原样，修正必须单独一笔。

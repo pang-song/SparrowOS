@@ -201,8 +201,9 @@ NVMe::command_result_t NVMe_Controller::hmb_free()
 
     NVMe::features_detail::hmb_cdw11_t dis{};
     dis.ehm = 0;
-    set_features_cmd(NVMe::features::FID_HOST_MEMORY_BUFFER,
-                     dis.raw, 0);
+    // EHM=0 即关闭 HMB（CDW12..15 按规范被控制器忽略）
+    cmd_submit_and_process(0, NVMe::cmd::set_features(
+        NVMe::features::FID_HOST_MEMORY_BUFFER, dis.raw));
 
     FreePagesAllocator::free(hmb_buffer.pbase(), hmb_buffer.byte_cnt());
     hmb_buffer = {};
@@ -313,7 +314,9 @@ KURD_t NVMe_Controller::second_stage_init()
         pr_err("[NVMe] msix_vec_alloc for admin vector failed\n");
         return kurd;
     }
-    { NVMe::command_result_t r = identify_ctrl(admin_buffer.pbase());
+    // Identify Controller：CNS=01h，NSID 在该 CNS 下不使用（Fig 311）
+    { NVMe::command_result_t r = cmd_submit_and_process(
+          0, NVMe::cmd::identify(0, 0x01, 0, admin_buffer.pbase()));
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
         if (r.fields.result_type == NVMe::command_result_types::not_success_kurd)
             return raw_analyze(r.fields.cmd_spcify);
@@ -378,7 +381,9 @@ KURD_t NVMe_Controller::second_stage_init()
         // admin_buffer.pbase 在 pre_init 中已固定，无需重复查询
 
         pr_info("[NVMe] identify_ns ns=%u\n", (uint32_t)ns);
-        NVMe::command_result_t r_ns = identify_ns(ns, admin_buffer.pbase());
+        // Identify Namespace：CNS=00h，NSID = 本命名空间
+        NVMe::command_result_t r_ns = cmd_submit_and_process(
+            0, NVMe::cmd::identify(ns, 0x00, 0, admin_buffer.pbase()));
         if (r_ns.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r_ns.fields.status)) {
             pr_err("[NVMe] ns=%u failed\n", (uint32_t)ns);
             if (r_ns.fields.result_type == NVMe::command_result_types::not_success_kurd)
