@@ -49,9 +49,7 @@
  *
  * ═══════════════════════════════════════════════════════════════════════ */
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
-#include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
-#include "arch/x86_64/core_hardwares/NVMe/io_queue_cmd.h"
-#include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
+#include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include "Scheduler/kthread_abi.h"
 #include <memory/FreePagesAllocator.h>
@@ -251,9 +249,8 @@ void NVMe_Controller::aer_submit(uint16_t aer_index, KURD_t& kurd)
     {
     spinlock_interrupt_about_guard l(sqs[0].sq_lock);
     // Build AER command.
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::ASYNCHRONOUS_EVENT_REQUEST;
-    cmd.fiedls.cid    = cid;
+    NVMe::command::submit_command_common cmd = NVMe::cmd::async_event_request();
+    cmd.fiedls.cid = cid;
 
     auto* sq_ring = (NVMe::command::submit_command_common*)PHYACC_VA(sqs[0].sq_ring);
     uint16_t to_write_idx = sqs[0].tail_idx;

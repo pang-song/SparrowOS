@@ -19,6 +19,14 @@
 # 时间、日志全部由调用者的平台实现提供。init 侧是 nvme_init_env.cpp，
 # panic 侧是 panic_nvme.cpp。
 set(nvme_boot_SOURCE
+    # 命令构造层与 kernel.elf 共用同一批纯函数源文件（见
+    # src/include/arch/x86_64/core_hardwares/NVMe/cmd_build.h）。
+    # 驱动本体（队列/寄存器/平台钩子）仍各自独立，不共享。
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/NVMe/cmd_admin_identify.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/NVMe/cmd_admin_features.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/NVMe/cmd_admin_queue.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/NVMe/cmd_io_rw.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/NVMe/cmd_io_maint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvme_prp.cpp         # PRP1/PRP2
     ${CMAKE_CURRENT_SOURCE_DIR}/nvme_controller.cpp  # 控制器寄存器/队列
     ${CMAKE_CURRENT_SOURCE_DIR}/nvme_io.cpp          # 分片/边界

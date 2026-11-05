@@ -223,9 +223,6 @@ public:
     NVMe::command_result_t set_features_hctm(uint16_t tmt2, uint16_t tmt1);
 
     // IO Queue management
-    NVMe::command_result_t queue_mgmt_cmd(
-        uint8_t opcode, uint16_t qid, uint16_t qsize,
-        uint32_t cdw11, phyaddr_t prp1);
     NVMe::command_result_t create_io_cq(uint16_t qid, uint16_t qsize, bool ien);
     NVMe::command_result_t create_io_sq(uint16_t qid, uint16_t qsize, uint16_t cqid,
                                          uint8_t qprio);

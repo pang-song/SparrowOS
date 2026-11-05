@@ -1,6 +1,12 @@
 # NVMe 驱动模块
 # 包含 NVMe 控制器初始化、命令提交、中断处理、关机下线
 set(NVMe_SOURCE
+    # 纯函数命令构造层（三端共用，init/panic 的 nvme_boot_module 也编译同一批源文件）
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmd_admin_identify.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmd_admin_features.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmd_admin_queue.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmd_io_rw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmd_io_maint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/NVMe_init_and_shutdown.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/NVMe_init_thread.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/NVMe_interrupts.cpp

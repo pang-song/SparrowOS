@@ -1,32 +1,11 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
-#include "arch/x86_64/core_hardwares/NVMe/io_queue_cmd.h"
+#include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
-
-// ============================================================
-// I/O 命令 CDW12 — NVM Command Set 通用字段
-//   Read  (opcode 02h): Section 3.3.4, Figure 52-53
-//   Write (opcode 01h): Section 3.3.6, Figure 69-70
-//   Cmp   (opcode 05h): Section 3.3.1, Figure 25-26
-// ============================================================
-union io_cdw12_t {
-    uint32_t raw;
-    struct {
-        uint32_t nlb     : 16;  // Number of Logical Blocks (0's based)
-        uint32_t cetype  :  4;  // Command Extension Type
-        uint32_t dtype   :  4;  // Directive Type (Write 有; Read/Cmp reserved)
-        uint32_t stc     :  1;  // Storage Tag Check
-        uint32_t rsvd25  :  1;
-        uint32_t prinfo  :  4;  // Protection Information Action + Check (bits 29:26)
-        uint32_t fua     :  1;  // Force Unit Access
-        uint32_t lr      :  1;  // Limited Retry
-    } __attribute__((packed));
-};
-
 
 // ============================================================
 // read_param_error: 参数校验失败时的 KURD
@@ -128,20 +107,9 @@ KURD_t NVMe_Controller::read(BlockDevice* dev, pbuf_t buf,LBA_interval_t interva
     }
 
     // ---- 8. 构造 READ 命令 ----
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::READ;
-    cmd.fiedls.nsid   = nsid;
-    cmd.fiedls.DPTR1  = prp_root.prp1;
-    cmd.fiedls.DPTR2  = prp_root.prp2;
-
-    // SLBA = interval.start (64-bit), CDW10 = 低 32, CDW11 = 高 32
-    cmd.dwords[10] = (uint32_t)(interval.start & 0xFFFFFFFF);
-    cmd.dwords[11] = (uint32_t)(interval.start >> 32);
-
-    // CDW12
-    io_cdw12_t cdw12{};
-    cdw12.nlb = (uint16_t)(count - 1);
-    cmd.dwords[12] = cdw12.raw;
+    NVMe::command::submit_command_common cmd = NVMe::cmd::read(
+        nsid, interval.start, (uint16_t)(count - 1),
+        prp_root.prp1, prp_root.prp2);
 
     // ---- 9. 提交到 I/O 队列 ----
     uint32_t cpu_id = fast_get_processor_id();
@@ -233,17 +201,9 @@ KURD_t NVMe_Controller::write(BlockDevice* dev, pbuf_t buf,LBA_interval_t interv
     if (error_kurd(kurd)) return kurd;
 
     // ---- 8. 构造 WRITE 命令 ----
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::WRITE;
-    cmd.fiedls.nsid   = nsid;
-    cmd.fiedls.DPTR1  = prp_root.prp1;
-    cmd.fiedls.DPTR2  = prp_root.prp2;
-    cmd.dwords[10]    = (uint32_t)(interval.start & 0xFFFFFFFF);
-    cmd.dwords[11]    = (uint32_t)(interval.start >> 32);
-
-    io_cdw12_t cdw12{};
-    cdw12.nlb = (uint16_t)(count - 1);
-    cmd.dwords[12] = cdw12.raw;
+    NVMe::command::submit_command_common cmd = NVMe::cmd::write(
+        nsid, interval.start, (uint16_t)(count - 1),
+        prp_root.prp1, prp_root.prp2);
 
     // ---- 9. 提交 ----
     uint32_t cpu_id = fast_get_processor_id();
@@ -302,18 +262,10 @@ KURD_t NVMe_Controller::compare(BlockDevice* dev, pbuf_t buf,LBA_interval_t inte
     if (error_kurd(kurd)) return kurd;
 
     // ---- 构造 COMPARE 命令 ----
-    // Compare 使用与 Read 相同的 CDW12 布局；PRINFO.PRACT 必须为 0
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::COMPARE;
-    cmd.fiedls.nsid   = nsid;
-    cmd.fiedls.DPTR1  = prp_root.prp1;
-    cmd.fiedls.DPTR2  = prp_root.prp2;
-    cmd.dwords[10]    = (uint32_t)(interval.start & 0xFFFFFFFF);
-    cmd.dwords[11]    = (uint32_t)(interval.start >> 32);
-
-    io_cdw12_t cdw12{};
-    cdw12.nlb = (uint16_t)(count - 1);
-    cmd.dwords[12] = cdw12.raw;
+    // Compare 使用与 Read 相同的 CDW12 布局；PRINFO.PRACT 必须为 0（flags 全零）
+    NVMe::command::submit_command_common cmd = NVMe::cmd::compare(
+        nsid, interval.start, (uint16_t)(count - 1),
+        prp_root.prp1, prp_root.prp2);
 
     uint32_t cpu_id = fast_get_processor_id();
     uint16_t qid    = cpu_id + 1;

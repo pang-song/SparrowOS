@@ -1,6 +1,6 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
-#include "arch/x86_64/core_hardwares/NVMe/io_queue_cmd.h"
+#include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <memory/FreePagesAllocator.h>
@@ -10,26 +10,16 @@
 NVMe::command_result_t
 NVMe_Controller::get_features_cmd(uint8_t fid, uint8_t sel)
 {
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::GET_FEATURES;
-    cmd.fiedls.nsid   = 0;
-    cmd.dwords[10]    = fid | (uint32_t(sel) << 8);
-
-    return cmd_submit_and_process(0, cmd);
+    return cmd_submit_and_process(
+        0, NVMe::cmd::get_features(fid, sel));
 }
 
 NVMe::command_result_t
 NVMe_Controller::set_features_cmd(uint8_t fid, uint32_t cdw11,
                                    phyaddr_t buf_pa)
 {
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::SET_FEATURES;
-    cmd.fiedls.nsid   = 0;
-    cmd.dwords[10]    = fid;
-    cmd.dwords[11]    = cdw11;
-    cmd.fiedls.DPTR1  = buf_pa;
-
-    return cmd_submit_and_process(0, cmd);
+    return cmd_submit_and_process(
+        0, NVMe::cmd::set_features(fid, cdw11, buf_pa));
 }
 
 // ============================================================

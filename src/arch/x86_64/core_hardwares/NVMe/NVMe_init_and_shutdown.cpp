@@ -1,6 +1,6 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
-#include "arch/x86_64/core_hardwares/NVMe/io_queue_cmd.h"
+#include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <memory/FreePagesAllocator.h>
@@ -161,15 +161,13 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
     NVMe::features_detail::hmb_cdw11_t en{};
     en.ehm = 1;
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::SET_FEATURES;
-    cmd.fiedls.nsid   = 0;
-    cmd.dwords[10]    = NVMe::features::FID_HOST_MEMORY_BUFFER;
-    cmd.dwords[11]    = en.raw;
-    cmd.dwords[12]    = mps_units;
-    cmd.dwords[13]    = (uint32_t)desc_pa;
-    cmd.dwords[14]    = (uint32_t)(desc_pa >> 32);
-    cmd.dwords[15]    = 1;
+    NVMe::command::submit_command_common cmd = NVMe::cmd::set_features_extended(
+        NVMe::features::FID_HOST_MEMORY_BUFFER,
+        en.raw,                    // CDW11: EHM
+        mps_units,                 // CDW12: HSIZE（MPS 单位）
+        (uint32_t)desc_pa,         // CDW13: HMDLLA
+        (uint32_t)(desc_pa >> 32), // CDW14: HMDLUA
+        1);                        // CDW15: HMDLEC（1 个描述符）
 
     // 先把描述符写入 HMB 缓冲区头部（控制器可能在命令返回后读取）
     *(NVMe::features_detail::hmb_descriptor_t*)buf = desc;

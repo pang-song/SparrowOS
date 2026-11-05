@@ -23,6 +23,7 @@
 #include "init/core_hardwares/nvme/nvme_controller.h"
 #include "init/core_hardwares/nvme/nvme_hw_contract.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
+#include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 
 namespace nvme {
 
@@ -41,7 +42,6 @@ constexpr uint16_t ONCS_DATASET_MANAGEMENT = 1u << 2;
 constexpr uint16_t ONCS_WRITE_ZEROES       = 1u << 3;
 
 // ── DSM（Dataset Management）属性 ────────────────────────────────
-constexpr uint32_t DSM_ATTR_DEALLOCATE = 1u << 2;
 
 // ── CC 固定字段（本驱动只支持一种组合）──────────────────────────
 constexpr uint32_t CC_IOSQES_64B = 6;   // 2^6 = 64 B
@@ -582,11 +582,8 @@ blk::result controller::admin_identify(uint8_t cns, uint32_t nsid)
 
     zero_bytes(scratch_.va, mps_bytes());
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::IDENTIFY;
-    cmd.fiedls.nsid = nsid;
-    cmd.fiedls.DPTR1 = scratch_.pa;
-    cmd.dwords[10] = static_cast<uint32_t>(cns);
+    NVMe::command::submit_command_common cmd =
+        NVMe::cmd::identify(nsid, cns, 0, scratch_.pa);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
@@ -596,50 +593,42 @@ blk::result controller::set_number_of_queues(uint16_t sq_count, uint16_t cq_coun
         return blk::result(blk::status::bad_param);
     }
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::SET_FEATURES;
-    cmd.dwords[10] = FID_NUMBER_OF_QUEUES;
     // NSQR[15:0] / NCQR[31:16]，都是 0's based。
-    cmd.dwords[11] = ((static_cast<uint32_t>(cq_count) - 1u) << 16) |
-                     (static_cast<uint32_t>(sq_count) - 1u);
+    const uint32_t cdw11 = ((static_cast<uint32_t>(cq_count) - 1u) << 16) |
+                           (static_cast<uint32_t>(sq_count) - 1u);
+    NVMe::command::submit_command_common cmd =
+        NVMe::cmd::set_features(FID_NUMBER_OF_QUEUES, cdw11);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
 blk::result controller::create_io_cq(uint16_t qid, uint16_t entries)
 {
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::CREATE_IO_COMPLETION_QUEUE;
-    cmd.fiedls.DPTR1 = io_.cq.pa;                // CQ 内存基址
-    cmd.dwords[10] = static_cast<uint32_t>(qid) |
-                     ((static_cast<uint32_t>(entries) - 1u) << 16);
-    cmd.dwords[11] = 0x1u;                       // PC=1, IEN=0, IV=0
+    NVMe::command::submit_command_common cmd = NVMe::cmd::create_io_cq(
+        qid, entries,
+        false,   // IEN=0：本环境轮询完成，不要中断
+        0,       // IV=0
+        io_.cq.pa);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
 blk::result controller::create_io_sq(uint16_t qid, uint16_t entries, uint16_t cqid)
 {
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::CREATE_IO_SUBMISSION_QUEUE;
-    cmd.fiedls.DPTR1 = io_.sq.pa;                // SQ 内存基址
-    cmd.dwords[10] = static_cast<uint32_t>(qid) |
-                     ((static_cast<uint32_t>(entries) - 1u) << 16);
-    cmd.dwords[11] = 0x1u | (static_cast<uint32_t>(cqid) << 16);   // PC=1, CQID
+    NVMe::command::submit_command_common cmd = NVMe::cmd::create_io_sq(
+        qid, entries, cqid,
+        0,       // QPRIO=0（本环境单队列，优先级不参与仲裁）
+        io_.sq.pa);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
 blk::result controller::delete_io_sq(uint16_t qid)
 {
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::DELETE_IO_SUBMISSION_QUEUE;
-    cmd.dwords[10] = static_cast<uint32_t>(qid);
+    NVMe::command::submit_command_common cmd = NVMe::cmd::delete_io_sq(qid);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
 blk::result controller::delete_io_cq(uint16_t qid)
 {
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::admin_opcode::DELETE_IO_COMPLETION_QUEUE;
-    cmd.dwords[10] = static_cast<uint32_t>(qid);
+    NVMe::command::submit_command_common cmd = NVMe::cmd::delete_io_cq(qid);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
@@ -768,15 +757,9 @@ blk::result controller::io_transfer(bool is_write, uint32_t nsid,
         return pr;
     }
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = is_write ? NVMe::command::io_opcode::WRITE
-                                 : NVMe::command::io_opcode::READ;
-    cmd.fiedls.nsid = nsid;
-    cmd.fiedls.DPTR1 = prp1;
-    cmd.fiedls.DPTR2 = prp2;
-    cmd.dwords[10] = static_cast<uint32_t>(lba & 0xFFFFFFFFull);
-    cmd.dwords[11] = static_cast<uint32_t>(lba >> 32);
-    cmd.dwords[12] = static_cast<uint32_t>(blocks - 1u) & 0xFFFFu;
+    NVMe::command::submit_command_common cmd =
+        is_write ? NVMe::cmd::write(nsid, lba, static_cast<uint16_t>(blocks - 1u), prp1, prp2)
+                 : NVMe::cmd::read(nsid, lba, static_cast<uint16_t>(blocks - 1u), prp1, prp2);
 
     return execute(io_, cmd, IO_COMMAND_TIMEOUT_US);
 }
@@ -846,9 +829,7 @@ blk::result controller::flush(uint32_t nsid)
         return blk::result(blk::status::not_found);
     }
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::FLUSH;
-    cmd.fiedls.nsid = nsid;
+    NVMe::command::submit_command_common cmd = NVMe::cmd::flush(nsid);
     return execute(io_, cmd, IO_COMMAND_TIMEOUT_US);
 }
 
@@ -878,17 +859,20 @@ blk::result controller::discard(uint32_t nsid, uint64_t lba, uint32_t blocks)
 
     // Dataset Management：1 个 Range，描述符放在 scratch_ 前 16 字节。
     zero_bytes(scratch_.va, 16);
-    auto* range = static_cast<uint8_t*>(scratch_.va);
-    *reinterpret_cast<uint32_t*>(range + 0) = 0;                       // Context Attributes
-    *reinterpret_cast<uint32_t*>(range + 4) = blocks - 1u;             // Length (0's based)
-    *reinterpret_cast<uint64_t*>(range + 8) = lba;                     // Starting LBA
+    // 注意：规范（NVM Command Set Spec 1.1 §3.3.3）LLB 是 1-based，
+    // 这里沿用历史实现传 blocks - 1，比规范少释放一个块。
+    // 重构期保持逐字节不变，偏差单独修（cmd_build_draft.md 未决项）。
+    NVMe::cmd::dsm_range_fill(
+        static_cast<NVMe::cmd::dsm_range_t*>(scratch_.va), lba, blocks - 1u);
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::DATASET_MANAGEMENT;
-    cmd.fiedls.nsid = nsid;
-    cmd.fiedls.DPTR1 = scratch_.pa;
-    cmd.dwords[10] = 0;                          // NR=0（1 个 range）
-    cmd.dwords[11] = DSM_ATTR_DEALLOCATE;
+    NVMe::cmd::dsm_cdw10_t cdw10{};
+    cdw10.nr = 0;                                // 1 个 range
+
+    NVMe::cmd::dsm_cdw11_t cdw11{};
+    cdw11.ad = 1;                                // Deallocate
+
+    NVMe::command::submit_command_common cmd = NVMe::cmd::dataset_management(
+        nsid, cdw10, cdw11, scratch_.pa, 0);
     return map_io_result(execute(io_, cmd, IO_COMMAND_TIMEOUT_US));
 }
 
@@ -916,12 +900,8 @@ blk::result controller::write_zeroes(uint32_t nsid, uint64_t lba, uint32_t block
         return blk::result(blk::status::out_of_range);
     }
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::WRITE_ZEROES;
-    cmd.fiedls.nsid = nsid;
-    cmd.dwords[10] = static_cast<uint32_t>(lba & 0xFFFFFFFFull);
-    cmd.dwords[11] = static_cast<uint32_t>(lba >> 32);
-    cmd.dwords[12] = static_cast<uint32_t>(blocks - 1u) & 0xFFFFu;
+    NVMe::command::submit_command_common cmd = NVMe::cmd::write_zeroes(
+        nsid, lba, static_cast<uint16_t>(blocks - 1u), 0, 0);
     return map_io_result(execute(io_, cmd, IO_COMMAND_TIMEOUT_US));
 }
 

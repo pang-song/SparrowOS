@@ -1,6 +1,6 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
-#include "arch/x86_64/core_hardwares/NVMe/io_queue_cmd.h"
+#include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <memory/FreePagesAllocator.h>
@@ -16,28 +16,6 @@ extern uint32_t logical_processor_count;
 // ============================================================
 static constexpr uint32_t CQ_ENTRY_SIZE = 16;
 static constexpr uint32_t SQ_ENTRY_SIZE = 64;
-
-// ============================================================
-// queue_mgmt_cmd：底层 Admin 命令发送（Create/Delete）
-// ============================================================
-NVMe::command_result_t
-NVMe_Controller::queue_mgmt_cmd(uint8_t opcode, uint16_t qid,
-                                 uint16_t qsize, uint32_t cdw11,
-                                 phyaddr_t prp1)
-{
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = opcode;
-    cmd.fiedls.nsid   = 0;
-    cmd.dwords[10]    = (uint32_t(qsize) << 16) | qid;
-    cmd.dwords[11]    = cdw11;
-
-    if (opcode == NVMe::command::admin_opcode::CREATE_IO_SUBMISSION_QUEUE ||
-        opcode == NVMe::command::admin_opcode::CREATE_IO_COMPLETION_QUEUE) {
-        cmd.fiedls.DPTR1 = prp1;
-    }
-
-    return cmd_submit_and_process(0, cmd);
-}
 
 // ============================================================
 // create_io_cq：完整创建 I/O Completion Queue
@@ -76,15 +54,8 @@ NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsiz
     cqs[qid].head_idx        = 0;
 
     // ---- 4. 发送 Create 命令 ----
-    NVMe::io_queue::create_cq_cdw11_t cdw11;
-    cdw11.raw  = 0;
-    cdw11.pc   = 1;
-    cdw11.ien  = ien ? 1 : 0;
-    cdw11.iv   = qid;
-
-    NVMe::command_result_t r =
-        queue_mgmt_cmd(NVMe::command::admin_opcode::CREATE_IO_COMPLETION_QUEUE,
-                        qid, qsize, cdw11.raw, cq_ring_pa);
+    NVMe::command_result_t r = cmd_submit_and_process(
+        0, NVMe::cmd::create_io_cq(qid, qsize, ien, qid, cq_ring_pa));
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
         // 失败回滚
         msix_vec_free(qid);
@@ -130,15 +101,8 @@ NVMe::command_result_t NVMe_Controller::create_io_sq(uint16_t qid, uint16_t qsiz
     sqs[qid].tail_idx       = 0;
 
     // ---- 4. 发送 Create 命令 ----
-    NVMe::io_queue::create_sq_cdw11_t cdw11;
-    cdw11.raw   = 0;
-    cdw11.pc    = 1;
-    cdw11.qprio = qprio;
-    cdw11.cqid  = cqid;
-
-    NVMe::command_result_t r =
-        queue_mgmt_cmd(NVMe::command::admin_opcode::CREATE_IO_SUBMISSION_QUEUE,
-                        qid, qsize, cdw11.raw, sq_ring_pa);
+    NVMe::command_result_t r = cmd_submit_and_process(
+        0, NVMe::cmd::create_io_sq(qid, qsize, cqid, qprio, sq_ring_pa));
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
         // 失败回滚（内嵌数据无需释放，只回滚外部资源）
         FreePagesAllocator::free(sq_ring_pa, sq_bytes);
@@ -186,8 +150,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
 
     // ---- 2. 发送 Delete 命令 ----
     NVMe::command_result_t r =
-        queue_mgmt_cmd(NVMe::command::admin_opcode::DELETE_IO_SUBMISSION_QUEUE,
-                        qid, 0, 0, 0);
+        cmd_submit_and_process(0, NVMe::cmd::delete_io_sq(qid));
 
     // ---- 3. 释放资源（内嵌数据无需释放，只释放外部 ring）----
     if (sqs[qid].sq_ring != 0) {
@@ -214,8 +177,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
 
     // ---- 1. 发送 Delete 命令 ----
     NVMe::command_result_t r =
-        queue_mgmt_cmd(NVMe::command::admin_opcode::DELETE_IO_COMPLETION_QUEUE,
-                        qid, 0, 0, 0);
+        cmd_submit_and_process(0, NVMe::cmd::delete_io_cq(qid));
 
     // ---- 2. 释放 ring ----
     if (cqs[qid].cq_ring != 0) {
@@ -266,7 +228,7 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
         uint16_t cqid = ((sqid - 1) % iocq_count) + 1;
 
         r = create_io_sq(sqid, IO_SQ_ENTRY_COUNT, cqid,
-                          NVMe::io_queue::SQ_PRIO_HIGH);
+                          NVMe::cmd::sq_prio::HIGH);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
             pr_err("[NVMe] create_io_sq sqid=%u failed\n", (uint32_t)sqid);
             continue;

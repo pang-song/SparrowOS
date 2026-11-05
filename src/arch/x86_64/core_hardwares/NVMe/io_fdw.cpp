@@ -1,66 +1,11 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
-#include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
-#include "arch/x86_64/core_hardwares/NVMe/io_queue_cmd.h"
-#include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
+#include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
 #include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
-
-// ============================================================
-// 命令特定数据结构
-// ============================================================
-
-// FLUSH: opcode 00h — 无数据指针，无命令特定字段
-
-// -------- WRITE ZEROES CDW12 (opcode 08h) --------
-// Figure 82: LR(31), FUA(30), PRINFO(29:26), DEAC(25), STC(24),
-//            NSZ(23), DTYPE(22:20), CETYPE(19:16), NLB(15:00)
-union wz_cdw12_t {
-    uint32_t raw;
-    struct {
-        uint32_t nlb     : 16;  // Number of Logical Blocks (0's based)
-        uint32_t cetype  :  4;  // Command Extension Type
-        uint32_t dtype   :  3;  // Directive Type (bits 22:20)
-        uint32_t nsz     :  1;  // Namespace Zeroes (bit 23)
-        uint32_t stc     :  1;  // Storage Tag Check (must be 0)
-        uint32_t deac    :  1;  // Deallocate (bit 25)
-        uint32_t prinfo  :  4;  // Protection Information (bits 29:26)
-        uint32_t fua     :  1;  // Force Unit Access
-        uint32_t lr      :  1;  // Limited Retry
-    } __attribute__((packed));
-};
-
-// -------- DATASET MANAGEMENT Range Definition (opcode 09h) --------
-// Figure 46: 每 range 16 字节
-//            Bytes 03:00 = CATTR, 07:04 = LLB (1's based), 15:08 = SLBA
-struct dsm_range_t {
-    uint32_t context_attributes;  // CATTR
-    uint32_t length_in_lbs;       // LLB, 1's based
-    uint64_t starting_lba;        // SLBA
-} __attribute__((packed));
-
-// -------- DSM CDW10 (Figure 44) --------
-union dsm_cdw10_t {
-    uint32_t raw;
-    struct {
-        uint32_t nr      :  8;  // Number of Ranges (0's based)
-        uint32_t rsvd    : 24;
-    } __attribute__((packed));
-};
-
-// -------- DSM CDW11 (Figure 45) --------
-union dsm_cdw11_t {
-    uint32_t raw;
-    struct {
-        uint32_t rsvd0   :  1;
-        uint32_t idw     :  1;  // Integral Dataset for Write
-        uint32_t ad      :  1;  // Attribute - Deallocate
-        uint32_t rsvd1   : 29;
-    } __attribute__((packed));
-};
 
 // ============================================================
 // io_cmd_result_kurd: 复用 io_rwc.cpp 的同名模式，此处重定义
@@ -123,11 +68,7 @@ KURD_t NVMe_Controller::flush(BlockDevice* dev, uint64_t flags)
     NVMe_Controller* ctrl = priv->controller;
     uint32_t nsid          = priv->nsid;
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::FLUSH;
-    cmd.fiedls.nsid   = nsid;
-
-    submit_to_io_queue(ctrl, cmd);
+    submit_to_io_queue(ctrl, NVMe::cmd::flush(nsid));
 
     return empty_kurd;
 }
@@ -164,19 +105,9 @@ KURD_t NVMe_Controller::write_zero(BlockDevice* dev,LBA_interval_t interval,uint
     if (count - 1 > 0xFFFF)
         return param_error_wz(0x8);
 
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::WRITE_ZEROES;
-    cmd.fiedls.nsid   = nsid;
-    cmd.dwords[10]    = (uint32_t)(interval.start & 0xFFFFFFFF);
-    cmd.dwords[11]    = (uint32_t)(interval.start >> 32);
-
-    wz_cdw12_t cdw12{};
-    cdw12.nlb = (uint16_t)(count - 1);
-    // DEAC=0（写零，不 deallocate）
-    // NSZ=0, STC=0, PRCHK=0（默认零值）
-    cmd.dwords[12] = cdw12.raw;
-
-    submit_to_io_queue(ctrl, cmd);
+    // DEAC=0（写零，不 deallocate）；NSZ/STC/PRCHK 全零
+    submit_to_io_queue(ctrl, NVMe::cmd::write_zeroes(
+        nsid, interval.start, (uint16_t)(count - 1), 0, 0));
 
     return empty_kurd;
 }
@@ -225,10 +156,9 @@ KURD_t NVMe_Controller::discard(BlockDevice* dev,LBA_interval_t interval,uint64_
     ksetmem_8(range_va, 0, 4096);
 
     // ---- 填充 Range 0 ----
-    auto* range = static_cast<dsm_range_t*>(range_va);
-    range->starting_lba        = interval.start;
-    range->length_in_lbs       = (uint32_t)count;  // 1's based
-    range->context_attributes  = 0;
+    // LLB 是 1-based（NVM Command Set Spec 1.1 §3.3.3），直接传块数。
+    NVMe::cmd::dsm_range_fill(static_cast<NVMe::cmd::dsm_range_t*>(range_va),
+                              interval.start, (uint32_t)count);
 
     // ---- MPS (Memory Page Size) ----
     uint32_t cc       = ctrl->head_regs->controller_configuration;
@@ -243,22 +173,14 @@ KURD_t NVMe_Controller::discard(BlockDevice* dev,LBA_interval_t interval,uint64_
     }
 
     // ---- 构造 DSM 命令 ----
-    NVMe::command::submit_command_common cmd{};
-    cmd.fiedls.opcode = NVMe::command::io_opcode::DATASET_MANAGEMENT;
-    cmd.fiedls.nsid   = nsid;
-    cmd.fiedls.DPTR1  = prp_root.prp1;
-    cmd.fiedls.DPTR2  = prp_root.prp2;
-
-    dsm_cdw10_t cdw10{};
+    NVMe::cmd::dsm_cdw10_t cdw10{};
     cdw10.nr = 0;  // 1 range (0's based)
-    cmd.dwords[10] = cdw10.raw;
 
-    dsm_cdw11_t cdw11{};
+    NVMe::cmd::dsm_cdw11_t cdw11{};
     cdw11.ad = 1;  // Deallocate attribute
-    cmd.dwords[11] = cdw11.raw;
 
-    // ---- 提交 ----
-    submit_to_io_queue(ctrl, cmd);
+    submit_to_io_queue(ctrl, NVMe::cmd::dataset_management(
+        nsid, cdw10, cdw11, prp_root.prp1, prp_root.prp2));
 
     // ---- 清理 ----
     {
