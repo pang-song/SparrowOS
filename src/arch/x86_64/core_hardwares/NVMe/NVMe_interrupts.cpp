@@ -291,12 +291,4 @@ void NVMe_Controller::aer_handle_one_shot(uint32_t info)
     pr_info("[NVMe] AER: One Shot event, info=0x%x\n", info);
 }
 
-// ============================================================
-// Poll thread start
-// ============================================================
-void NVMe_Controller::start_poll_thread(uint16_t qid, KURD_t& kurd)
-{
-    pr_info("[NVMe] Starting poll thread for queue %u\n", (uint32_t)qid);
-    // Poll thread implementation would go here
-    // For now, this is a stub that logs the intent
-}
+

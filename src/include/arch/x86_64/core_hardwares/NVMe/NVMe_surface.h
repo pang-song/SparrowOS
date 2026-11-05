@@ -56,11 +56,6 @@ public:
 
 private:
     NVMe::ctrl_state_t state;
-    static KURD_t default_kurd();
-    static KURD_t default_success();
-    static KURD_t default_failure();
-    static KURD_t default_fatal();
-
     uint32_t ADmin_queue_belonged_processor;
     uint8_t ADmin_queue_vec;
     static constexpr uint16_t DEFAULT_IO_SQ_ENTRY_COUNT = 256;
@@ -149,41 +144,6 @@ private:
     vm_interval hmb_buffer;
     Identity identity{};
     static uint64_t interrupt_handle(interrupt_token_t*token);
-public:
-    bool identity_verify(const Identity* t) const;
-
-    static node* node_array;
-    static uint32_t controllers_count;
-
-    // 外部获取 namespace 列表
-    BlockDevice* get_namespaces()       { return NSs; }
-    uint32_t     get_ns_count()  const  { return NS_count; }
-    NVMe::command_result_t cmd_submit_and_process(
-        uint16_t qid,
-        NVMe::command::submit_command_common cmd
-    );
-    NVMe_Controller(vaddr_t ecam);
-    static KURD_t device_init(NVMe_Controller* dev);
-    KURD_t offline(uint64_t flags);
-    uint16_t asynchronized_cmd_submit(
-        uint16_t qid,
-        NVMe::command::submit_command_common cmd
-    );//返回的是cid
-    bool release_cmd(
-        uint16_t qid,
-        uint64_t cid
-    );
-    void cq_interrupt_handler(uint16_t qid);
-    void ADMIN_CQ_interrupt_handler();
-    void IO_CQ_interrupt_handler(uint32_t proc_id);
-
-    static KURD_t read(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
-    static KURD_t write(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
-    static KURD_t flush(BlockDevice* dev, uint64_t flags);
-    static KURD_t discard(BlockDevice* dev,LBA_interval_t interval,uint64_t flags);
-    static KURD_t write_zero(BlockDevice* dev,LBA_interval_t interval,uint64_t flags);
-    static KURD_t compare(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
-
     // PRP 模板（形态 B：与 BlockDevice 基础接口解绑，NVMe 专属）
     //   上层预建多个模板 → prp_template_fill(segs) → cmd.DPTR1/2 = tpl.prp1/prp2 → 提交
     //   max_bytes=0 → 按 max_transfer_bytes（MDTS 折算）全量
@@ -245,9 +205,42 @@ public:
     // CQID [1, iocq_count], 每个绑定到 CPU (qid-1), 使用 MSI-X vector qid
     // SQID [1, iosq_count], round-robin 匹配到 CQ
     NVMe::command_result_t io_queue_init(uint16_t iosq_count, uint16_t iocq_count);
+    void cq_interrupt_handler(uint16_t qid);
+public:
+    bool identity_verify(const Identity* t) const;
 
-    // Poll thread
-    void start_poll_thread(uint16_t qid, KURD_t& kurd);
+    static node* node_array;
+    static uint32_t controllers_count;
+
+    // 外部获取 namespace 列表
+    BlockDevice* get_namespaces()       { return NSs; }
+    uint32_t     get_ns_count()  const  { return NS_count; }
+    NVMe::command_result_t cmd_submit_and_process(
+        uint16_t qid,
+        NVMe::command::submit_command_common cmd
+    );
+    NVMe_Controller(vaddr_t ecam);
+    static KURD_t device_init(NVMe_Controller* dev);
+    KURD_t offline(uint64_t flags);
+    uint16_t asynchronized_cmd_submit(
+        uint16_t qid,
+        NVMe::command::submit_command_common cmd
+    );//返回的是cid
+    bool release_cmd(
+        uint16_t qid,
+        uint64_t cid
+    );
+    
+
+
+    static KURD_t read(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
+    static KURD_t write(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
+    static KURD_t flush(BlockDevice* dev, uint64_t flags);
+    static KURD_t discard(BlockDevice* dev,LBA_interval_t interval,uint64_t flags);
+    static KURD_t write_zero(BlockDevice* dev,LBA_interval_t interval,uint64_t flags);
+    static KURD_t compare(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
+
+ 
 
 };
 
