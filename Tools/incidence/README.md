@@ -53,5 +53,7 @@ Tools/incidence/reclass.py old.tsv new.tsv
   所以 timeout 给 45s 是安全的，别放大——卡死轮会把战役拖成小时级。
 - 绑核扰动（`taskset -c 0,1 ./run_camp.sh kvm 100 kvp`）已实测 **0/100**，
   「抢占是充分条件」不成立，解读见报告 §4。
+- 去 `in_asm` 档（`D_CATS=int`）已实测 **71% → 2%**（同为 TCG、同镜像）：**默认档的高发病率
+  大半是测量装置自己造的**，定量必须报 `D_CATS`，见报告 §5 / ARSENAL §9.1。
 - 战役**不**重建 RavenFS 测试卷：panic 轮会往卷里留 0 字节 vmcore 文件（inode 消耗），
   量级（百轮内）不影响 mount/时序；要严格 fresh 按报告 §1 的环境说明重建。

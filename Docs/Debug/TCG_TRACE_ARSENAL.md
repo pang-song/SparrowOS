@@ -91,7 +91,7 @@ worktree 里跑即验证该树的构建）· `RAVENFS_NS`（RavenFS 整盘 NS �
 `D_CATS`（`-d` 档位，默认 `in_asm,int,guest_errors,unimp,cpu_reset,pcall`；
 设成 `int` = **去 in_asm 对照档**，只留 `int` 事件——含 `check_exception` 的 `v=/IP=` dump 与
 GS/GDT 指纹，故分类/取证照常，只砍大落盘。用于量化「观测效应本身对时序敏感竞态的放大」，
-口径与结果见 `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md`）。
+口径与结果见 `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md` §5 与本文 §9.1）。
 
 **停止判据（任一命中即停）**：串口命中 `--stop-on` / 串口 `#WF#` 或 `#TB#`（guest 冻结记号，
 独立于 `--stop-on`；`#WF#` = 异常首爆冻结，`#TB#` = 测试分支计划截停，见 `Tools/wraith/`）/
@@ -316,3 +316,22 @@ AP 启动超时）⇒ 比"磁盘不友好"致命得多。代价：时序信息�
 `0xffff800000fe9000 + k*0x5000`，slot[1]=cpu id）与 `GDT=`(=GS+0x2801) 双指纹定 CPU；`SP` → 栈
 → task/hdstack（再对 `task_pool::m_tree` / `belonged_processor_id`）。
 （备而不用：`-d exec` 行自带 vCPU 号 `Trace %d:`；`-dfilter <lo>+<size>` 按 guest PC 过滤且同时门控 `-d cpu`。）
+
+### 9.1 反向读数：摘掉 `in_asm` 会怎样（2026-11-05 量化）
+
+本节此前只裁定「向上升档会改写失败模式」，**向下降档没人测过**。现已用同一工作树 / 同一镜像
+/ SMP=6 量出（`D_CATS` 环境变量入口，`tcg-trace.sh`）：
+
+| 档位 | AP bringup iret 竞态发病率 | 失败形态 |
+|---|---|---|
+| `-d in_asm,int,…`（默认档） | **71 / 100 = 71%** | 交接段读半截 ctx 70 起 + 野栈 RIP 1 起 |
+| `D_CATS=int`（去 in_asm） | **2 / 100 = 2%** | 只剩野栈 RIP 2 起；交接段那 70 起**归零** |
+
+⇒ 默认档的 71% 里绝大部分是**测量装置自己造出来的**：`in_asm` 在 TB 翻译期、vCPU 线程内
+持全局日志锁并 `fflush`（`accel/tcg/translator.c:231`、`util/log.c:90-184`），每轮 85 509 次、
+30 MB；窗口按墙钟被拉长后，另一个核就能在交接窗口里从容读到半截栈。
+
+**所以**：§9 的「只守 `in_asm` 档」仍然成立，但要分清用途——
+**取证/复现**守默认档（把窗口拉到最容易撞），**定量**必须同时报 `D_CATS`（默认档的数字是装置读数，
+不是 bug 的固有发病率），两者不可跨档位横向比较。完整数据、判据体检与二项检验见
+`Docs/Debug/BUG_ap_bringup_iret_race_incidence.md` §5。
