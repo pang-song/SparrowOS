@@ -39,7 +39,8 @@
 #     --selfcheck    只校验 QEMU_BIN 是否带 ioport80 魔法断点补丁（不启动 VM）；
 #                    通过 ⇒ guest outb(0x80,0xDB) 能让整机暂停、可 dump。
 #     -h|--help
-#   环境: SMP(默认 6) BASE(同 --base)
+#   环境: SMP(默认 6) BASE(同 --base) D_CATS(-d 档位，可覆盖做去 trace 对照；
+#         默认 in_asm,int,guest_errors,unimp,cpu_reset,pcall，见 ARSENAL §9)
 #         QEMU_BIN(默认 PATH 里的 qemu-system-x86_64)。⚠️ 跑取证请显式指向打过
 #                 patches/qemu-ioport80-magic-bp.patch 的构建产物，并用 --selfcheck 自检。
 #
@@ -59,7 +60,11 @@ set -uo pipefail
 
 BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"
 SMP="${SMP:-6}"
-D_CATS='in_asm,int,guest_errors,unimp,cpu_reset,pcall'
+# -d 日志档位可用环境变量覆盖（默认档位与档位纪律见 ARSENAL §9）。
+# 对照实验入口：D_CATS=int ⇒ 去掉 in_asm 大落盘，只留 int 事件（含 check_exception
+# 的 v=/IP= dump 与 GS/GDT 指纹）——用于量化「观测效应本身对时序敏感竞态的放大」，
+# 发病率口径见 Docs/Debug/BUG_ap_bringup_iret_race_incidence.md。
+D_CATS="${D_CATS:-in_asm,int,guest_errors,unimp,cpu_reset,pcall}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 
 OUTDIR=""; TAG="trace"; TIMEOUT=90; CAP_GB=3; STOP_ON='PANIC|##KSH_READY##|#WF#'; REPEAT=1

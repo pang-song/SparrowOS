@@ -87,7 +87,11 @@ worktree 里跑即验证该树的构建）· `RAVENFS_NS`（RavenFS 整盘 NS �
 `$BASE/VMresources/ravenfs-data.img`；分支专属测试卷在此切换）·
 `SPARROW_DEBUG_STORE`（大工件仓根）·
 `QEMU_BIN`（默认 PATH 里的 `qemu-system-x86_64`；⚠️ 跑取证请显式指向打过
-`patches/qemu-ioport80-magic-bp.patch` 的构建，并用 `--selfcheck` 自检）· `VMCORE_TIMEOUT`（默认 900s）。
+`patches/qemu-ioport80-magic-bp.patch` 的构建，并用 `--selfcheck` 自检）· `VMCORE_TIMEOUT`（默认 900s）·
+`D_CATS`（`-d` 档位，默认 `in_asm,int,guest_errors,unimp,cpu_reset,pcall`；
+设成 `int` = **去 in_asm 对照档**，只留 `int` 事件——含 `check_exception` 的 `v=/IP=` dump 与
+GS/GDT 指纹，故分类/取证照常，只砍大落盘。用于量化「观测效应本身对时序敏感竞态的放大」，
+口径与结果见 `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md`）。
 
 **停止判据（任一命中即停）**：串口命中 `--stop-on` / 串口 `#WF#` 或 `#TB#`（guest 冻结记号，
 独立于 `--stop-on`；`#WF#` = 异常首爆冻结，`#TB#` = 测试分支计划截停，见 `Tools/wraith/`）/
