@@ -420,7 +420,19 @@ void block_if_equal_cppenter(x64_standard_context_v2 *context)
             }
             waite_queue->push_tail(blocked_task);//这里面会使用task锁保护一下事件切换历程
         }else{
-            context->rax&=(~1);
+            // 谓词已翻（要等的东西已经到了）→ 不阻塞，直接返回。
+            //
+            // 返回值编码见 task.h：bit0=已阻塞唤醒 / bit1=超时，合法取值只有
+            //     0 = 没等（本分支）   1 = 阻塞后被完成唤醒   3 = 阻塞后超时唤醒
+            // 这里【必须整字清零】：rax 进本函数时是 syscall 号
+            // kthread_call_num::block_to_queue_if_equal = 6（0b110）。
+            // 旧写法 `rax &= ~1` 只清 bit0，bit1/bit2 原样留下 → 返回 6，
+            // 调用方拿 `res & 2` 判超时（NVMe cmd_submit_and_process）就会把
+            // 「没等 = 命令已完成」误读成「超时」，把已经完成的命令判成失败。
+            // 实测（2026-11-05 TCG，gdb 断点）：res=6 且 block_tokens[cid]=0，
+            // 三个控制器被误杀两个。0b110 恰好 bit1=1 是纯巧合——
+            // 换个 syscall 号就换个坑，故按契约整字清零，不做位掩码。
+            context->rax = 0;
         }
         
     }
