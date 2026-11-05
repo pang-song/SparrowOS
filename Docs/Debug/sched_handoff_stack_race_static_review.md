@@ -2,6 +2,8 @@
 
 > **状态**：静态审查 + 已复现样本取证（2026-10-28）。**不是修复方案定稿**，是给设计方
 > 排期修复用的完整问题档案。
+> **2026-11-05 更新**：方案 B 已按本文 §7 落地并过 TCG/KVM 各 100 轮验证，见
+> `Docs/Debug/sched_handoff_commit_fix_draft.md`（本文保持为“问题档案”，不改成 spec）。
 > **审查对象**：`master` @ `a386ced`（scheduler 最后改动 `a901e9a`，与
 > `init/trimmed-ravenfs` 分支的 scheduler 同源）。
 > **样本**：`reprov4`（#GP 野 RIP，含 vmcore）· `repro3`（#PF @ `atomic_load_from`）。

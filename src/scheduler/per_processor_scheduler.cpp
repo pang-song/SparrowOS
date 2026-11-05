@@ -202,6 +202,114 @@ void per_processor_scheduler::sleep_tasks_wake()
         }
     }
 }
+task* volatile g_cpu_running[MAX_PROCESSORS_COUNT];
+task* volatile g_cpu_leaving[MAX_PROCESSORS_COUNT];   // [FIX-H1] 正在离开本核栈的任务
+volatile uint8_t g_cpu_in_sched[MAX_PROCESSORS_COUNT];
+uint32_t g_sched_ncpu = 0;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// [FIX-H1] 交接提交区 —— 发布动作必须在「已经不在 prev 的栈上」之后执行
+//
+// 依据样本（TCG 默认档，各带 vmcore/寄存器上下文）：
+//   fx003  #GP @ iretq：iret 帧槽被新属主的 kout 文本覆盖
+//                      （"[NVMe] S26: size=0 zeros, sector_size=1\n" 直接落在 cs/rflags 槽）
+//   fx004/005/007/008  #PF @ atomic_load_from `mov 0xf0(%rax)`：sched() 的局部 to_run
+//                      在发布之后从旧栈重载，已被新属主覆盖成 0 / 0x5d2b271 / 0x1c81
+//   → 只把 snap 搬出旧栈不够：发布之后 sched() 仍在【读】自己的旧栈帧、call 仍在【写】它。
+//
+// 本结构每核一份：帧放静态区，发布函数在静态栈上跑，最后从静态帧 iretq。
+// 发布之后本核对旧栈零读写 ⇒ 新属主再怎么踩旧栈都踩不到交接数据。
+// ═══════════════════════════════════════════════════════════════════════════
+struct sched_commit_area {
+    x64_standard_context_v2 frame;              // 必须是首字段：asm 直接用 &area 当帧指针
+    uint8_t  stack[2048] __attribute__((aligned(16)));  // 发布函数专用栈（16 对齐）
+    per_processor_scheduler* sched;             // 本核调度器（补投 prev 要拿 sched_lock）
+    task*    prev;
+    task*    to_run;
+    uint32_t cpu;
+    uint32_t need_publish;                      // prev && prev != to_run
+};
+static sched_commit_area g_sched_commit[MAX_PROCESSORS_COUNT];
+
+// asm（src/scheduler/yield.asm）：rsp 切到静态提交栈 → call sched_commit_publish →
+// 从 &area->frame 恢复 GPR 并 iretq。不返回。
+extern "C" [[noreturn]] void sched_commit_and_iret(sched_commit_area* a, uint8_t* stack_top);
+
+// 在【静态提交栈】上执行发布：此时本核已不在 prev 的栈上。
+// 语义与旧交接点一致（task_lock 内换登记 + wake_pending 补投），只是发生时机后移。
+extern "C" void sched_commit_publish(sched_commit_area* a)
+{
+    const uint32_t cpu = a->cpu;
+    task* const prev = a->prev;
+    task* const to_run = a->to_run;
+
+    if (a->need_publish && cpu < MAX_PROCESSORS_COUNT) {
+        bool enqueue = false;
+        {
+            spinlock_interrupt_about_guard gp(prev->task_lock);
+            g_cpu_running[cpu] = to_run;      // 本核登记换人（原 :319）
+            if (prev->wake_pending) {
+                prev->wake_pending = false;
+                if (prev->get_state() == task_state_t::blocked) {
+                    prev->priv_ctx.rax = prev->wake_pending_rax;
+                    if (!prev->set_ready())
+                        panic_with_kurd(make_sched_set_state_fatal());
+                    enqueue = true;
+                }
+            }
+        }
+        if (enqueue) {
+            spinlock_interrupt_about_guard gs2(a->sched->sched_lock);
+            KURD_t k = a->sched->insert_ready_task(prev, false);
+            if (error_kurd(k)) panic_with_kurd(k);
+        }
+    }
+    if (cpu < MAX_PROCESSORS_COUNT) {
+        // 到这里本核已在静态栈上、且（need_publish 时）登记/队列都已稳妥：
+        // 现在才允许别的核把 prev 认领走、或让回收者释放 prev 的栈。
+        g_cpu_leaving[cpu] = nullptr;
+        g_cpu_in_sched[cpu] = 0;
+    }
+}
+
+void sched_handoff_init()
+{
+    uint32_t n = logical_processor_count;
+    if (n == 0 || n > MAX_PROCESSORS_COUNT) n = MAX_PROCESSORS_COUNT;
+    g_sched_ncpu = n;
+    for (uint32_t i = 0; i < MAX_PROCESSORS_COUNT; ++i) {
+        g_cpu_running[i] = nullptr;
+        g_cpu_leaving[i] = nullptr;
+        g_cpu_in_sched[i] = 0;
+        g_sched_commit[i].cpu = i;
+        g_sched_commit[i].need_publish = 0;
+    }
+}
+
+int sched_owner_cpu(const task* t)
+{
+    if (!t) return -1;
+    // 未初始化时退化为全界扫描（保证正确性优先于性能）。
+    const uint32_t n = g_sched_ncpu ? g_sched_ncpu : MAX_PROCESSORS_COUNT;
+    for (uint32_t i = 0; i < n; ++i) {
+        if ((const task*)g_cpu_running[i] == t) return (int)i;
+        if ((const task*)g_cpu_leaving[i] == t) return (int)i;   // [FIX-H1] 仍在旧栈上
+    }
+    return -1;
+}
+
+bool sched_running_off_cpu(const task* t, uint32_t self_cpu)
+{
+    if (!t) return false;
+    const uint32_t n = g_sched_ncpu ? g_sched_ncpu : MAX_PROCESSORS_COUNT;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (i == self_cpu) continue;
+        if ((const task*)g_cpu_running[i] == t) return true;
+        if ((const task*)g_cpu_leaving[i] == t) return true;     // [FIX-H1] 还没离开旧栈
+    }
+    return false;
+}
+
 void per_processor_scheduler::sched()
 {
     // ── WRAITH 首爆取证：入口指纹（连锁的「叶」；resched→next_task→sched）──
@@ -257,8 +365,15 @@ void per_processor_scheduler::sched()
             (unsigned long long)wraith::rsp_now());
         panic_with_kurd(default_fatal());
     }
-    // [FIX-F2 / MS-6] 在 to_run->task_lock 内快照上下文；释放锁后再落地。
-    x64_standard_context_v2 snap;
+    // [FIX-F2 / MS-6 / FIX-H1] 在 to_run->task_lock 内把上下文写进【每核静态帧】
+    // （不再是本函数栈上的 snap：那份帧在发布之后会被 prev 栈的新属主覆盖）。
+    const uint32_t cidx = self_cpu < MAX_PROCESSORS_COUNT ? self_cpu : 0;
+    sched_commit_area* const area = &g_sched_commit[cidx];
+    area->cpu = self_cpu;
+    area->prev = prev;
+    area->to_run = to_run;
+    area->sched = this;
+    area->need_publish = (prev && prev != to_run && self_cpu < MAX_PROCESSORS_COUNT) ? 1u : 0u;
     {
     spinlock_interrupt_about_guard g1(to_run->task_lock);
     if (!to_run->set_running())
@@ -268,7 +383,7 @@ void per_processor_scheduler::sched()
     // [FIX-F4] 任务已被调度执行 → 任何先前被延后的唤醒意图已被“正在运行”满足，清除 pending
     // （状态已是 running，后续唤醒不会再置位，故此处无需额外锁）。
     to_run->wake_pending = false;
-    snap = to_run->priv_ctx;   // [FIX-F2/MS-6] 锁内快照（避免与并发 kthread_common_save 撕裂）
+    area->frame = to_run->priv_ctx;   // [FIX-F2/MS-6] 锁内快照（避免与并发 kthread_common_save 撕裂）
     switch(to_run->choose){
         case task::ctx_choose::priv :
         to_run->task_event_shift(task::event_type_t::run_kthread);
@@ -283,39 +398,37 @@ void per_processor_scheduler::sched()
         break;
     }
     }
-    // [FIX-F4 / MS-1/2/4/5] 交接点：prev 不再占用本核。在 prev->task_lock 下原子地
-    //   (a) 把本核登记由 prev 换成 to_run（= prev 已确实切离本核）；
-    //   (b) 若 prev 在“仍在栈上”期间被唤醒过（wake_pending），就地补投到本核 ready 队列。
-    // 与唤醒侧的 task_lock 临界区配对：二者互斥，故“置 pending”与“补投”不会漏、不会重。
-    // 刻意放在 set_clock_by_offset 之后，使“清登记→iretq”的残留窗口缩到最小。
     ktime::heart_beat_alarm::set_clock_by_offset(20000);
-    if (prev && prev != to_run && self_cpu < MAX_PROCESSORS_COUNT) {
-        bool enqueue = false;
-        {
-            spinlock_interrupt_about_guard gp(prev->task_lock);
-            g_cpu_running[self_cpu] = to_run;      // 本核登记换人（清掉 prev）
-            if (prev->wake_pending) {
-                prev->wake_pending = false;
-                if (prev->get_state() == task_state_t::blocked) {
-                    prev->priv_ctx.rax = prev->wake_pending_rax;
-                    if (!prev->set_ready())
-                        panic_with_kurd(make_sched_set_state_fatal());
-                    enqueue = true;
-                }
-            }
-        }
-        if (enqueue) {
-            spinlock_interrupt_about_guard gs2(this->sched_lock);
-            KURD_t k = this->insert_ready_task(prev, false);
-            if (error_kurd(k)) panic_with_kurd(k);
-        }
-    } else if (self_cpu < MAX_PROCESSORS_COUNT) {
+    // ═══════════════════════════════════════════════════════════════════════
+    // [FIX-H1] 交接：从这里开始，本核不得再读写 prev 的栈
+    //
+    // 旧实现把“登记换人 + prev 入队”放在 iretq 之前，而 iretq 的帧、sched() 的局部、
+    // 后续 call 的返回地址全在 prev 的栈上 → 新属主一开跑就踩（样本 fx003..fx008）。
+    //
+    // 新顺序：
+    //   ① 声明 g_cpu_leaving[cpu]=prev（try_take / release_kthread 都会因此延后）；
+    //   ② cli（保持到 iretq；帧里的 RFLAGS 再恢复 IF）；
+    //   ③ 切到每核静态提交栈（asm 里 mov rsp）；
+    //   ④ 在静态栈上发布（登记换人 / 补投 / 清门）；
+    //   ⑤ 从静态帧 iretq —— 旧栈从此零访问。
+    //
+    // prev==to_run / prev==nullptr 时没有“换栈”语义，仍走原来的就地落地路径：
+    // 此时本核仍独占这片栈，没有任何别的核能认领它，旧栈无并发写者。
+    // ═══════════════════════════════════════════════════════════════════════
+    if (area->need_publish) {
+        g_cpu_leaving[self_cpu] = prev;    // ①
+        asm volatile("cli" ::: "memory");  // ②
+        sched_commit_and_iret(area, area->stack + sizeof(area->stack));  // ③④⑤（不返回）
+    }
+    if (self_cpu < MAX_PROCESSORS_COUNT) {
         if ((const task*)g_cpu_running[self_cpu] != to_run)
             g_cpu_running[self_cpu] = to_run;
     }
     // [FIX-F3 / MS-2/14] 提交切换：清本核“正在调度”门（此后本核不再回到本栈）。
+    // （need_publish 路径的这道门在 sched_commit_publish() 里、静态栈上清；
+    //   这里只覆盖 prev==to_run / prev==nullptr 的就地落地路径。）
     if (self_cpu < MAX_PROCESSORS_COUNT) g_cpu_in_sched[self_cpu] = 0;
-    to_run->atomic_load_from(&snap);   // [FIX-F2] 用锁内快照落地
+    to_run->atomic_load_from(&area->frame);   // [FIX-F2/H1] 静态帧落地
 }
 KURD_t per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
 {
@@ -370,42 +483,6 @@ per_processor_scheduler* global_schedulers = nullptr;
 //   依据样本：w13 `0x2C700` / wh02 双核同爆 / wl02 `this=0`
 //   报告：Docs/Debug/WRAITH/WRAITH_multischedule_review.md §0/§4.1/§4.3；WRAITH_static_review.md §2.A
 // ═══════════════════════════════════════════════════════════════════════════
-task* volatile g_cpu_running[MAX_PROCESSORS_COUNT];
-volatile uint8_t g_cpu_in_sched[MAX_PROCESSORS_COUNT];
-uint32_t g_sched_ncpu = 0;
-
-void sched_handoff_init()
-{
-    uint32_t n = logical_processor_count;
-    if (n == 0 || n > MAX_PROCESSORS_COUNT) n = MAX_PROCESSORS_COUNT;
-    g_sched_ncpu = n;
-    for (uint32_t i = 0; i < MAX_PROCESSORS_COUNT; ++i) {
-        g_cpu_running[i] = nullptr;
-        g_cpu_in_sched[i] = 0;
-    }
-}
-
-int sched_owner_cpu(const task* t)
-{
-    if (!t) return -1;
-    // 未初始化时退化为全界扫描（保证正确性优先于性能）。
-    const uint32_t n = g_sched_ncpu ? g_sched_ncpu : MAX_PROCESSORS_COUNT;
-    for (uint32_t i = 0; i < n; ++i) {
-        if ((const task*)g_cpu_running[i] == t) return (int)i;
-    }
-    return -1;
-}
-
-bool sched_running_off_cpu(const task* t, uint32_t self_cpu)
-{
-    if (!t) return false;
-    const uint32_t n = g_sched_ncpu ? g_sched_ncpu : MAX_PROCESSORS_COUNT;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (i == self_cpu) continue;
-        if ((const task*)g_cpu_running[i] == t) return true;
-    }
-    return false;
-}
 
 per_processor_scheduler *get_self_scheduler()
 {

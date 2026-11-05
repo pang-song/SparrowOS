@@ -176,6 +176,9 @@ rfs::platform_log("ravenfs sink: DIAG spin end");
   `kvm-run.sh` 的 `RESULT=` 不可信（它按 `kshell>` 判、默认 `--stop-on` 也没锚点）。
 - 由此：**真机（与 KVM 同档位）几乎见不到本 bug 是符合数据的**，不是"运气好"；
   但也**不能**因此认为它只存在于 TCG —— 去掉 trace 放大后仍有 2% 的基线命中。
+- **2026-11-05 修复已落地**：交接发布搬到静态提交栈（方案 B），修后 TCG 默认档
+  100/100 全绿（修前 71/100）、KVM 100/100 全绿。设计/证据/未决项见
+  `Docs/Debug/sched_handoff_commit_fix_draft.md`。
 
 ## 8. 建议下一步
 
