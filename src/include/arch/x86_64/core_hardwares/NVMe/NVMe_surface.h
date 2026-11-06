@@ -20,6 +20,10 @@
  * base.h 还需要被 init/panic 的硬件契约复用，那里没有 KURD 世界。
  */
 namespace NVMe {
+    // 「本次未提交、没有 cid」的统一返回值。
+    // SQ 深度 <= 1024、cid 是 16 位，0xFFFF 取不到，可安全作哨兵。
+    inline constexpr uint16_t cid_invalid = 0xFFFFu;
+
     inline command_result_t make_not_success_kurd(KURD_t kurd)
     {
         command_result_t r;
@@ -234,10 +238,21 @@ public:
     NVMe_Controller(vaddr_t ecam);
     static KURD_t device_init(NVMe_Controller* dev);
     KURD_t offline(uint64_t flags);
+    // 提交一条命令：有空槽则落 SQE + 敲 SQ doorbell 并回填 cid，返回 true。
+    // 队列满（tail 槽仍被占）**不改任何状态**直接返回 false —— 背压交给调用方。
+    // 槽位语义：flying_slots[cid] 由提交路径置位、由 release_cmd 清除，
+    // 因此「有空槽」= !flying_slots[tail_idx]（不能只看 block_tokens[cid]：
+    // 谓词在中断里就翻了，而 CQE 结果要等 release_cmd 前才被拷走）。
+    bool try_cmd_submit(
+        uint16_t qid,
+        NVMe::command::submit_command_common cmd,
+        uint16_t& cid_out
+    );
+    // 同步/旧路径用的薄包装：满队列时返回 NVMe::cid_invalid（参见下方 KURD）。
     uint16_t asynchronized_cmd_submit(
         uint16_t qid,
         NVMe::command::submit_command_common cmd
-    );//返回的是cid
+    );//返回的是cid；NVMe::cid_invalid 表示队列满、未提交
     bool release_cmd(
         uint16_t qid,
         uint64_t cid

@@ -66,7 +66,20 @@
 NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVMe::command::submit_command_common cmd)
 {
     sq_complex_t& sq = sqs[qid];
-    uint16_t cid= asynchronized_cmd_submit(qid,cmd);
+
+    // 同步路径不背压：调用方本应保证「同一 SQ 的在飞数 < 深度」，满队列说明
+    // 契约被破坏（旧实现会静默覆盖在飞槽）。这里按既有 KURD 拓扑显式失败，
+    // 让错误可见而不是让数据悄悄错位。
+    uint16_t cid = NVMe::cid_invalid;
+    if (!try_cmd_submit(qid, cmd, cid)) {
+        KURD_t kurd(result_code::FAIL,
+                    DEVICES_locs::NVMe_events::submit_command_results::fail_results::
+                        tail_increas_fail_dueto_unrelased_cmd,
+                    module_code::DEVICE, DEVICES_locs::NVMe,
+                    DEVICES_locs::NVMe_events::submit_command,
+                    level_code::ERROR, err_domain::CORE_MODULE);
+        return NVMe::make_not_success_kurd(kurd);
+    }
 
     // [FIX-NVMe-SW] 谓词重判循环（对齐 i8042 publish_seq 的用法）。
     // 第 3 跳后等待队列下放到 SQ，广播范围已收缩到「同一 SQ」，但 per-SQ ≠ per-cid：
@@ -88,21 +101,22 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
     r.fields.result_type = NVMe::command_result_types::command_executed;
     return r;
 }
-uint16_t NVMe_Controller::asynchronized_cmd_submit(uint16_t qid, NVMe::command::submit_command_common cmd)
+bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command_common cmd,
+                                     uint16_t& cid_out)
 {
     sq_complex_t& sq = sqs[qid];
     auto* sq_ring = (NVMe::command::submit_command_common*)PHYACC_VA(sq.sq_ring);
 
-    uint16_t cid;
+    uint16_t new_tail;
     {
         interrupt_guard g;
         spinlock_interrupt_about_guard l(sq.sq_lock);
 
-        if (sq.flying_slots[sq.tail_idx]) {
-            // TODO: queue full handling
-        }
+        // 队列满：tail 指向的槽仍被占（该命令已完成但尚未 release_cmd，
+        // complete_commands_bank[cid] 还没被拷走）。不改任何状态直接返回。
+        if (sq.flying_slots[sq.tail_idx]) return false;
 
-        cid = sq.tail_idx;
+        uint16_t cid = sq.tail_idx;
         sq.flying_slots[cid] = true;
         sq_ring[cid] = cmd;
         sq_ring[cid].fiedls.cid = cid;
@@ -110,9 +124,20 @@ uint16_t NVMe_Controller::asynchronized_cmd_submit(uint16_t qid, NVMe::command::
         sq.block_tokens[cid] = NVMe::entry_block_token;
         sq.accumulated_submit_cmds_count++;
         sq.tail_idx = (sq.tail_idx + 1) % sq.num_of_entries;
+        new_tail = sq.tail_idx;
+        cid_out = cid;
     }
 
-    sq_dorbell_write(qid, sq.tail_idx);
+    // doorbell 在锁外敲：doorbell 值在锁内取好，避免与并发提交争 tail_idx。
+    sq_dorbell_write(qid, new_tail);
+    return true;
+}
+
+uint16_t NVMe_Controller::asynchronized_cmd_submit(uint16_t qid,
+                                                   NVMe::command::submit_command_common cmd)
+{
+    uint16_t cid = NVMe::cid_invalid;
+    (void)try_cmd_submit(qid, cmd, cid);
     return cid;
 }
 bool NVMe_Controller::release_cmd(uint16_t qid, uint64_t cid)
