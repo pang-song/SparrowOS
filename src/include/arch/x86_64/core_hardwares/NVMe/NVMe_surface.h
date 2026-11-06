@@ -1,7 +1,6 @@
 #pragma once
 #include <arch/x86_64/core_hardwares/NVMe/base.h>
 #include <abi/os_error_definitions.h>
-#include <block_device.h>
 #include <lib/Ktemplats.h>
 #include <arch/x86_64/PCIe/base.h>
 #include <memory/AddresSpace.h>
@@ -149,10 +148,8 @@ private:
     head_regs_t* head_regs;
     uint32_t* doorbells;
     uint32_t doorbell_stride_u32;
-    BlockDevice* NSs;
     uint32_t NS_count;
-    // 每 namespace 一个 kblk::gendisk（新块层入口）。与上面的旧 POD 路径并存：
-    // 旧 BlockDevice* NSs 供 kshell/旧 wrapper 继续使用，两者不互相引用。
+    // 每 namespace 一个 kblk::gendisk（块层唯一入口）。
     NVMe_gendisk* gendisks;
     // 每 (qid, slot) 一个 PRP 根记录（kblk::gendisk 用）。
     // 独立分配、按 qid * DEFAULT_IO_SQ_ENTRY_COUNT + slot 索引，
@@ -241,8 +238,7 @@ public:
     static node* node_array;
     static uint32_t controllers_count;
 
-    // 外部获取 namespace 列表
-    BlockDevice* get_namespaces()       { return NSs; }
+    // namespace 数量（= gendisks 数组的稠密填充长度）
     uint32_t     get_ns_count()  const  { return NS_count; }
     // 新块层入口：ns_index 是 0-based **数组下标**（数组稠密，下标不等于
     // nsid-1；NSID 由 Identify 结果保存在 gendisk 内，名字里也带着）。
@@ -257,7 +253,7 @@ public:
      *
      * 「一核一 SQ」的理想是 cpu_id + 1，但控制器授予的队列数可能少于 CPU 数
      * （客户端盘常见），或因创建失败留下空洞。队列管理在类内，提交路径
-     * （含 io_fdw 的静态辅助函数）需要这个选择，故公开为只读查询。
+     * （gendisk 的 pick_qid）需要这个选择，故公开为只读查询。
      */
     uint16_t pick_submit_qid() const;
     NVMe_Controller(vaddr_t ecam);
@@ -282,18 +278,6 @@ public:
         uint16_t qid,
         uint64_t cid
     );
-    
-
-
-    static KURD_t read(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
-    static KURD_t write(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
-    static KURD_t flush(BlockDevice* dev, uint64_t flags);
-    static KURD_t discard(BlockDevice* dev,LBA_interval_t interval,uint64_t flags);
-    static KURD_t write_zero(BlockDevice* dev,LBA_interval_t interval,uint64_t flags);
-    static KURD_t compare(BlockDevice* dev, pbuf_t buf,LBA_interval_t interval, uint64_t flags);
-
- 
-
 };
 
 // ─── 并行初始化 / 并行关机（kthread_ymir / shutdown 调用）───

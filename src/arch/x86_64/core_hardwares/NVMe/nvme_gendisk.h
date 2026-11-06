@@ -9,11 +9,9 @@
  *
  * 与旧路径的关系
  * ═════════════════════════════════════════════════════════════════════════
- * NVMe_Controller::NSs（BlockDevice*，旧 POD + 同步 wrapper）**原样保留**，
- * 本类与之并存、互不引用：
- *   · 旧路径：NVMe_Controller::read/write → cmd_submit_and_process（同步等一条）
- *   · 新路径：kblk::gendisk::submit/wait → 本类三原语（批量、非阻塞投递）
- * 迁移完成后才谈删旧 POD（见 block_device.hpp 文件头）。
+ * 旧 BlockDevice POD + 同步 wrapper（NVMe_Controller::read/write/…）已删除，
+ * 本类是 NVMe namespace 进入块层的**唯一**入口：
+ *   · 块层：kblk::gendisk::submit/wait → 本类三原语（批量、非阻塞投递）
  *
  * cid 约定（必须与 NVMe_surface.h 的 cid_invalid 共存）
  * ═════════════════════════════════════════════════════════════════════════

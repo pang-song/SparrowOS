@@ -3,7 +3,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
-#include "nvme_gendisk.h"   // kblk::gendisk 驱动面（与旧 BlockDevice* NSs 并存）
+#include "nvme_gendisk.h"   // kblk::gendisk 驱动面（块层唯一入口）
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
@@ -62,44 +62,6 @@ static KURD_t alloc_contiguous_pages(KURD_t* kurd_out,
 }
 
 } // anonymous namespace
-
-// ============================================================
-// BlockDeviceOps wrappers
-// ============================================================
-namespace {
-KURD_t nvme_read_op(BlockDevice* dev, uint64_t sector, uint32_t count, void* buf, uint64_t flags)
-{
-    uint32_t sector_size = dev->sector_size;
-    phyaddr_t pbase;
-    KURD_t kurd = KspacePageTable::v_to_phyaddrtraslation(reinterpret_cast<vaddr_t>(buf), pbase);
-    if (error_kurd(kurd)) return kurd;
-    pbuf_t pbuf{pbase, static_cast<uint64_t>(count) * sector_size};
-    LBA_interval_t interval{sector, count};
-    return NVMe_Controller::read(dev, pbuf, interval, flags);
-}
-
-KURD_t nvme_write_op(BlockDevice* dev, uint64_t sector, uint32_t count, void* buf, uint64_t flags)
-{
-    uint32_t sector_size = dev->sector_size;
-    phyaddr_t pbase;
-    KURD_t kurd = KspacePageTable::v_to_phyaddrtraslation(reinterpret_cast<vaddr_t>(buf), pbase);
-    if (error_kurd(kurd)) return kurd;
-    pbuf_t pbuf{pbase, static_cast<uint64_t>(count) * sector_size};
-    LBA_interval_t interval{sector, count};
-    return NVMe_Controller::write(dev, pbuf, interval, flags);
-}
-
-KURD_t nvme_flush_op(BlockDevice* dev, uint64_t flags)
-{
-    return NVMe_Controller::flush(dev, flags);
-}
-
-KURD_t nvme_discard_op(BlockDevice* dev, uint64_t sector, uint32_t count, uint64_t flags)
-{
-    LBA_interval_t interval{sector, count};
-    return NVMe_Controller::discard(dev, interval, flags);
-}
-} // anonymous namespace (wrappers)
 
 // ============================================================
 // wait_for_ready
@@ -216,7 +178,6 @@ NVMe_Controller::NVMe_Controller(vaddr_t ecam) : ecam(ecam)
 {
     sqs   = nullptr;
     cqs   = nullptr;
-    NSs   = nullptr;
     gendisks = nullptr;
     prp_table = nullptr;
     head_regs                = nullptr;
@@ -393,9 +354,8 @@ KURD_t NVMe_Controller::second_stage_init()
     uint32_t nn = id_ctrl->nn;
     if (nn == 0) nn = 1;
     if (nn > 64) nn = 64;
-    NSs    = new BlockDevice[nn]();
     NS_count = 0;
-    // 新块层入口：每 namespace 一个 gendisk，与旧 POD 并存。
+    // 每 namespace 一个 gendisk（块层唯一入口）。
     gendisks = new NVMe_gendisk[nn];
     // gendisk 名字里的控制器序号：**不能用 CNTLID**——QEMU 每个控制器都报
     // cntlid=1，四个盘会全叫 nvme0n1。用 node_array 里的唯一索引。
@@ -465,19 +425,6 @@ KURD_t NVMe_Controller::second_stage_init()
             }
 
             const uint32_t idx = active;
-            NSs[idx].sector_size   = ss;
-            NSs[idx].sector_count  = nsze;
-            NSs[idx].block_device_type = 0;
-            NSs[idx].one_time_read_limit  = max_transfer_bytes;
-            NSs[idx].one_time_write_limit = max_transfer_bytes;
-
-            auto* priv = reinterpret_cast<NVMe_device_private_v2*>(&NSs[idx].private_data);
-            priv->controller = this;
-            priv->nsid = nsid;
-            NSs[idx].ops.read    = nvme_read_op;
-            NSs[idx].ops.write   = nvme_write_op;
-            NSs[idx].ops.flush   = nvme_flush_op;
-            NSs[idx].ops.discard = nvme_discard_op;
 
             pr_info("[NVMe] NS %u: size=%lx sectors, sector_size=%u\n",
                     nsid, nsze, ss);
@@ -811,12 +758,10 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
         uint64_t bytes = align_up(sizeof(cq_complex) * cq_count, 4096);
         FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes);
     }
-    delete[] NSs;
     delete[] gendisks;
     delete[] prp_table;
     sqs = nullptr;
     cqs = nullptr;
-    NSs = nullptr;
     gendisks = nullptr;
     prp_table = nullptr;
     sq_count = 0;
