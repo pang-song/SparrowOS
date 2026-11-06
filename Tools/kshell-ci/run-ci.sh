@@ -12,6 +12,7 @@
 #   QEMU_BIN=/path/to/patched/qemu-system-x86_64   # 必须带 ioport80 补丁
 #   KSHELL_CI_WORK=/tmp/kshell-ci                  # 工作目录
 #   RAVENFS_NS=/path/to/rfs.img                    # RavenFS NS（默认 VMresources/ravenfs-data.img）
+#   BLKTEST_NS=/path/to/blktest.img                # 4GiB GPT 测试盘（默认 VMresources/blktest.img）
 # ════════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -25,6 +26,7 @@ OVMF_PATH="${VM_RESOURCES}/OVMF.fd"
 ROOT_PARTION="${VM_RESOURCES}/arch-root.qcow2"       # 只读命令测试，直接复用（human）
 HUMAN_ESP="${VM_RESOURCES}/efi_partion.img"          # human ESP：只读它，改副本
 RAVENFS_NS="${RAVENFS_NS:-${VM_RESOURCES}/ravenfs-data.img}"  # human 32GiB RavenFS 整盘 NS：只做 overlay 底盘
+BLKTEST_NS="${BLKTEST_NS:-${VM_RESOURCES}/blktest.img}"      # human 4GiB GPT 测试盘：只做 overlay 底盘
 
 MT="${BASE_DIR}/host_tools/mtools/usr/bin"
 ESP_OFF=$((2048 * 512))
@@ -38,6 +40,7 @@ for f in "$OVMF_PATH" "$ROOT_PARTION" "$HUMAN_ESP" "$K/initramfs.img"; do
     [ -f "$f" ] || { echo "缺文件: $f" >&2; exit 1; }
 done
 [ -f "$RAVENFS_NS" ] || { echo "缺文件: $RAVENFS_NS（生成: $BASE_DIR/mk-ravenfs-ns.sh）" >&2; exit 1; }
+[ -f "$BLKTEST_NS" ] || { echo "缺文件: $BLKTEST_NS（生成: $BASE_DIR/mk-blktest-ns.sh）" >&2; exit 1; }
 [ -x "$QEMU_BIN" ] || { echo "找不到 QEMU: $QEMU_BIN（用 QEMU_BIN=... 指定 patched 构建）" >&2; exit 1; }
 command -v "$QEMU_IMG" >/dev/null 2>&1 || { echo "找不到 qemu-img: $QEMU_IMG（可用 QEMU_IMG=... 指定）" >&2; exit 1; }
 
@@ -58,6 +61,11 @@ IMG_Q="$WORK/efi_ci.img@@$ESP_OFF"
 echo "[ci] 为 RavenFS NS 建 qcow2 overlay（backing=$RAVENFS_NS）..."
 rm -f "$WORK/ravenfs.ci.qcow2"
 "$QEMU_IMG" create -f qcow2 -b "$RAVENFS_NS" -F raw "$WORK/ravenfs.ci.qcow2" > /dev/null
+
+# ── 2c) blktest GPT 测试盘 副本（同 overlay 模式；raw 模板永不被 guest 直写）──
+echo "[ci] 为 blktest 测试盘建 qcow2 overlay（backing=$BLKTEST_NS）..."
+rm -f "$WORK/blktest.ci.qcow2"
+"$QEMU_IMG" create -f qcow2 -b "$BLKTEST_NS" -F raw "$WORK/blktest.ci.qcow2" > /dev/null
 
 # ── 3) CPU 参数 ──
 RELEASE_CPU="${RELEASE_CPU:-host,+invtsc,tsc-freq=2995200000,+x2apic}"
@@ -81,6 +89,8 @@ exec "$QEMU_BIN" -no-reboot \
     -device nvme,serial=deadbeef,drive=nvme_disk \
     -drive file="$WORK/ravenfs.ci.qcow2",format=qcow2,if=none,id=ravenfs_disk \
     -device nvme,serial=cafed00d,drive=ravenfs_disk,logical_block_size=4096,physical_block_size=4096 \
+    -drive file="$WORK/blktest.ci.qcow2",format=qcow2,if=none,id=blktest_disk \
+    -device nvme,serial=0xdead0004,drive=blktest_disk \
     -netdev user,id=net0 -device virtio-net-pci,bus=pcie.0,netdev=net0 -m 8192 \
     -cpu "$CPU_ARGS" $KVM_ARGS \
     -serial "file:$WORK/serial.log" -monitor "unix:$WORK/qmp.sock,server,nowait" \

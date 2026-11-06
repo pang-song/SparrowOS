@@ -48,6 +48,25 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 - CI：`initramfs_patch_bootcfg.py` 把它的**副本**后补 `kshell.frontend=3`，只喂 CI 启动脚本。
   即便配错方向也不挂死（guest `debug_cap` 能力门：人类 img→frontend=0 零变化；CI img+stock QEMU→降级）。
 
+## NVMe 设备表（TCG 与 CI 同款 4 块）
+
+| serial | 镜像 | 说明 |
+|---|---|---|
+| `beefdead` | `efi_partion.img`（CI 用副本 `efi_ci.img`） | ESP |
+| `deadbeef` | `arch-root.qcow2` | Linux root（只读复用） |
+| `cafed00d` | `ravenfs-data.img`（CI 用 `ravenfs.ci.qcow2` overlay） | RavenFS 32GiB 4Kn 整盘 NS |
+| `0xdead0004` | `blktest.img`（CI 用 `blktest.ci.qcow2` overlay） | **第 4 块（新增）**：4GiB GPT 测试盘 |
+
+`blktest.img` 布局（2048 扇区起对齐，三个 1GiB 分区）：**p1 = mkswap 分区**（块设备读写
+验收的主目标）、**p2 = Linux fs 类型、前 16MiB 预填 `0x5A`**（给「写入内容 ≠ 原始内容」
+提供非零原始值）、p3 = 备用不格式化。挂载不带 `logical_block_size` → QEMU 默认 512
+（同时覆盖 512e 路径）。
+
+镜像由仓库外的 `~/PS_git/OS_pj_uefi/mk-blktest-ns.sh` 生成（幂等，`--force` 重建，
+`--info` 查看）；`BLKTEST_NS` 环境变量可覆盖路径。CI 侧照 ravenfs 模式建 qcow2
+overlay，**raw 模板永不被 guest 直写**——所以本盘是唯一允许 guest 写的沙盒，
+现有三块盘的参数与 serial 不受影响。
+
 ## 其它文件
 
 - `initramfs_patch_bootcfg.py` —— 后补 `/boot.cfg`（只改副本；`--dump` 可核对）。
