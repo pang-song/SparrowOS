@@ -122,6 +122,7 @@ arg0 = vbase + bbs_pa
 |---|---|---|
 | 冻结本核 PT 环 | 赢家拿到 owner 后 / 败犬挂牌后 / 旁观核 `park_self_slot()` 顶部 | panic 自己的格式化与串口输出会覆盖崩溃前的历史 |
 | 保存现场 | `ctx_is_plausible(ctx)` 才 `panic_frame()` | 坏栈不硬解引用 |
+| 记录调用点 | 普通函数调用（arg0 不是内核指针）：`call_pc = [rbp+8]`、`call_rsp = rbp+8` 写进本核槽 | 没有异常帧时，调用点本身就是唯一现场；dump 之后可从这里回溯栈 |
 | 写遗言 | `klog::vprintkv2` → `will[512]` | 外部第一眼看到"谁、为什么" |
 | 记发动核 | `whistle_blowser_x2apic_id = query_x2apicid()` | 事后定位"哪颗核吹的哨" |
 
@@ -141,14 +142,26 @@ CR3 切回 gKernelSpace（用户进程的低半没有蹦床映射）
 蹦床纪律（`panic_trampoline.asm`）：清 `CR4.PGE` → `mov cr3` 与下一条指令同页 → 立刻
 从 bbs 装 panic 小栈栈顶 → 跳 64TB 入口。
 
-### 3.4 欠账（本架构目前最大的缺口）
+### 3.4 不带上下文的 panic（`panic_v2(nullptr, ...)`）
 
-`panic_v2(nullptr, ...)` 这类**不带上下文**的发动（如 `broadcast_invalidate_tlb`），
-槽里 `ctx` 全零 —— 连 `rsp` 都没有。第 8 节的栈回溯是靠"GS slots[3] → task →
-`priv_stack_base` → 扫返回地址"绕回来的，属于运气好（栈没被切走）。
+`panic_v2(nullptr, ...)` 这类**不带异常帧**的发动（如 `broadcast_invalidate_tlb`），
+槽里 `ctx` 全零。现在改为把**调用点本身**当作现场记下来：
 
-**最低修法**：`ctx == nullptr` 时用三条指令把 `rsp / rbp / __builtin_return_address(0)`
-写进槽；顺手记 `priv_stack_base/pages`。成本可忽略，收益是任何 panic 都能直接 unwind。
+- `panic_cpu_slot::call_pc` = `__builtin_return_address(0)` = `[rbp+8]`，
+  即 `call panic_v2` 之后那条指令的 PC；
+- `panic_cpu_slot::call_rsp` = `rbp+8` = 进入 `panic_v2` 时的 rsp，
+  恰好指向保存 `call_pc` 的栈槽；
+- `__builtin_frame_address(0)` 会强制 GCC 为 `panic_v2` 保留帧指针，
+  Release `-O2` 也不会省掉，因此这两个值的推导不依赖构建配置；
+- 赢家与败犬都写（各自写自己的核槽），但重入的第二次 panic 不会覆盖第一次
+  的证据；`ctx` 合法时两字段保持 0。
+
+全量内存转储之后，可以从 `call_rsp` 起读栈：调用者若保留帧指针，直接沿
+`[rsp+8]` 的 saved rbp 走链；Release 无帧指针时按返回地址扫描或结合 DWARF
+回溯。串口上对应行是 `[panic]   call_pc=... call_rsp=...`。
+
+遗留：只记 PC/RSP 两个词，足够定位调用点与栈顶；更深的帧仍需 dump 里的
+栈内容 + 符号/ DWARF，不在 panic 路径上做。
 
 ---
 
@@ -353,7 +366,7 @@ pid 3 的 shootdown：5 个目标赶不上 → 500 ms 全局 deadline → panic
 
 | # | 欠账 | 影响 |
 |---|---|---|
-| 1 | 无 ctx 的 panic 不存 `rsp` | 栈回溯要靠 task 反查，IST/切栈场景会丢 |
+| 1 | ~~无 ctx 的 panic 不存 `rsp`~~ | 已补 `call_pc` / `call_rsp`（§3.4）；更深帧仍靠 dump 里的栈 + 符号回溯 |
 | 2 | PT 环 128 KiB ≈ 几百 µs；5/22 环无 PSB | 覆盖不到 500 ms 的等待过程；部分核无法冷同步 |
 | 3 | note 无 build-id | 必须靠 `.text` 字节比对认镜像 |
 | 4 | `init_printk` 无运行期上下文断言 | 本案直接诱因 |

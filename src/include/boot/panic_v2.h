@@ -54,13 +54,21 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2*ctx,const char* fm
 // ════════════════════════════════════════════════════════════════
 struct panic_cpu_slot {
     panic_context::x64_context ctx;   // 现场（ctx 合法才填，见 ctx_is_plausible）
+    // 普通函数调用发动的 panic（arg0 不是内核指针）没有异常帧可归一化，
+    // 但调用点本身就是现场：
+    //   call_pc  = panic_v2 的返回地址（调用点之后那条指令）
+    //   call_rsp = 进入 panic_v2 时的 rsp，恰好指向保存 call_pc 的那个栈槽
+    // 全量内存转储之后，可在 dump 里以 call_rsp 为起点回溯调用者栈。
+    // ctx 合法（异常/中断帧）时两者为 0，现场看 ctx。
+    uint64_t call_pc;
+    uint64_t call_rsp;
     uint8_t  flags;                   // 单调 OR 位掩码，唯一发布点
     char     will[512];               // 自己的遗言（含 NUL 位）
 };
 
 // flags 只增不减，一律 __atomic_fetch_or。
 //   HALTED —— 「已进入不可返回停车道，除本槽外不再碰任何内存」。先置（良民证）。
-//   FILLED —— 「本槽 ctx / will 已写完」。后置，读方据此才可读 ctx/will。
+//   FILLED —— 「本槽 ctx / call_pc / call_rsp / will 已写完」。后置，读方据此才可读。
 //   GATED  —— 「被统一停车原语停住」（旁观核，没有遗言，也不该有）。
 //              注意：不只门闩会置它 —— IPI_HALT / NMI 快捷路也走同一个
 //              panic_stop_self()，所以它读作「被叫停」而非「被门闩叫停」。

@@ -149,6 +149,10 @@ void report_slots(uint32_t me)
             pp_puts("[panic]   will: ");
             pp_puts_n(s->will, (uint32_t)sizeof(s->will));
             pp_puts("\r\n");
+            if (s->call_pc != 0)
+                pp_printf("[panic]   call_pc=0x%llx call_rsp=0x%llx\r\n",
+                          (unsigned long long)s->call_pc,
+                          (unsigned long long)s->call_rsp);
         } else {
             // 只挂了牌没写完。GATED 的核留给第二次点卯统一报（否则会重复两遍），
             // 这里只报「败犬挂完牌就死了」—— 写遗言途中二次异常，那是证据。
@@ -294,6 +298,19 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
 {
     asm volatile("cli" ::: "memory");
 
+    // ── 普通函数调用发动的 panic：调用点本身就是现场 ──
+    // arg0 不是内核指针（最常见是 nullptr）时，没有异常帧可归一化。
+    // 用 __builtin_frame_address(0) 读本函数的帧指针（这个内建会强制 GCC
+    // 为本函数保留 rbp，即使 Release -O2 也不省略），于是：
+    //   rbp + 8   = 返回地址槽 = 进入本函数时的 rsp
+    //   [rbp + 8] = 返回地址   = 调用点之后那条指令的 PC
+    // 两个值写进本核槽；全量内存转储之后可在 dump 里以 call_rsp 为起点
+    // 回溯调用者栈。ctx 合法（异常/中断帧）时保持 0，现场看 ctx。
+    const bool     call_frame = !ctx_is_plausible(ctx);
+    const uint64_t call_rbp   = (uint64_t)__builtin_frame_address(0);
+    const uint64_t call_pc    = call_frame ? (uint64_t)__builtin_return_address(0) : 0;
+    const uint64_t call_rsp   = call_frame ? (call_rbp + 8) : 0;
+
     const uint32_t me = self_pid_robust();
     if (g_panic_slots == nullptr || me >= g_panic_ncpu)
         park_forever();                        // 槽未就绪：不跳（跳过去也读不到）
@@ -311,6 +328,9 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
         if (__atomic_fetch_or(&mine->flags, PANIC_SLOT_HALTED, __ATOMIC_ACQ_REL)
                 & PANIC_SLOT_HALTED)
             park_forever();                    // 重入：挂过牌了，不再格式化（防坏栈死循环）
+        // 确认不是重入之后才写调用点：重入的第二次 panic 不能覆盖第一次的证据。
+        mine->call_pc  = call_pc;
+        mine->call_rsp = call_rsp;
         // 确认 panic 身份后立刻冻结本核的 PT 环：后面的写槽/格式化/串口输出
         // 都是 panic 自己产生的噪声，不该覆盖崩溃前的历史。
         pt_blackbox_disable_pid(me);
@@ -331,6 +351,8 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     // 但 PT 环要第一个冻：panic 自己的格式化/串口输出跑起来之后，环里就只剩
     // panic 的噪声了。先清 TraceEn 同时把内部缓冲 flush 干净，崩溃前的尾巴
     // 才真正落在内存里。
+    mine->call_pc  = call_pc;
+    mine->call_rsp = call_rsp;
     pt_blackbox_disable_pid(me);
 
     auto* bbs = g_bbs_pa ? reinterpret_cast<panic_bbs_t*>(g_kernel_phyacc + g_bbs_pa)
