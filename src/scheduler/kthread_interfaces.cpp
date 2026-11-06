@@ -384,7 +384,9 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
     
     scheduler->next_task_with_routine();
 }
-void block_if_equal_cppenter(x64_standard_context_v2 *context)
+// 旧句柄版（调用号 6）：arg0 = bq_id_t，经全局容器查表。
+// 随句柄系统（container / bq_alloc / bq_free / container_lock）一并退役。
+void block_if_equal_byqid_cppenter(x64_standard_context_v2 *context)
 {
     per_processor_scheduler*scheduler=get_self_scheduler();
     task* blocked_task=(task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
@@ -440,6 +442,69 @@ void block_if_equal_cppenter(x64_standard_context_v2 *context)
         scheduler->next_task_with_routine();
     }
 }
+// ── 指针版 block_if_equal（调用号 7）────────────────────────────────────
+// arg0 直接是等待队列本体（Ktemplats::locked_list<task*>*）：无全局容器、
+// 无 bq_id_t 查表，省掉 container_lock 读锁 + rb_map::find 这一整层。
+//
+// 与旧版的三处差异：
+//   1. 第 4 参 = task::event_type_t wait_type（走 rcx 进帧，见 yield.asm 桩注释）。
+//      旧版读 block_queue::queue_event，而 enable_queue 全仓库零调用者
+//      → queue_event 恒为默认值 0（= init），所有等待者都被记成 init 事件。
+//   2. 无超时兜底：不再写 min_wakeup_stamp = now+5s。那条 5s 自扫是
+//      bq_timeout_sweeper 的口粮，而 sweeper 靠全局容器枚举队列——句柄系统
+//      退役它就没了腿。决策（2026-11-06）：超时兜底本就是「中断 CI 自动化
+//      水平不够高」时代的补丁，现在模拟器 + CI 足够密，直接去掉。
+//      代价：丢唤醒 = 任务永久挂起，防线移交 CI，本原语没有第二道保险。
+//   3. 返回值整字赋值、不做位运算。契约只有两个值：
+//      0 = 谓词已翻、没等；1 = 阻塞后被唤醒（不存在 3 = 超时态）。
+void block_if_equal_cppenter(x64_standard_context_v2 *context)
+{
+    per_processor_scheduler* scheduler = get_self_scheduler();
+    task* blocked_task = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    Ktemplats::locked_list<task*>* q =
+        (Ktemplats::locked_list<task*>*)context->rdi;
+    uint64_t* check_address = (uint64_t*)context->rsi;
+    uint64_t block_token    = context->rdx;
+    task::event_type_t wait_type = (task::event_type_t)context->rcx;
+
+    if (q == nullptr) {
+        // 队列指针由调用方给出：null = 调用方编程错误（队列必须先于等待者
+        // 存在）。继续跑会把错误吞成「谓词命中、没等」的假成功。
+        panic_v2(context, "block_if_equal: null wait queue");
+    }
+
+    bool should_block = false;
+    {
+        // 判谓词与入队必须在同一个 q->lock 临界区内（见 util/locked_list.h 头注）：
+        // 唤醒侧「锁内 bq_pop_all → 出锁 bq_flush_pending」与本段互斥，
+        // 因此不存在「读到旧 token 且没被 pop 到」的丢唤醒窗口。
+        spinlock_interrupt_about_guard g(q->lock);
+        if (*check_address == block_token) {
+            context->rax = 1;   // 返回值：1 = 已阻塞（醒来时由唤醒者覆写为 1）
+            spinlock_interrupt_about_guard h(blocked_task->task_lock);
+            kthread_common_save(context, true, blocked_task);
+            if (!blocked_task->set_blocked())
+                panic_with_kurd(context, make_kthreads_set_state_fatal());
+            blocked_task->task_event_shift(wait_type);
+            blocked_task->on_blockers_queue_bit = true;
+            blocked_task->min_wakeup_stamp = 0;   // 0 = 不参与超时弹出（已无 sweeper）
+            if (!q->inner.push_back(blocked_task)) {
+                // 节点分配失败 = 任务已 blocked 却没进队：没有任何路径会来唤它，
+                // 而本原语无超时兜底 → 静默返回就是永久挂起，必须就地炸。
+                panic_v2(context, "block_if_equal: waiter node alloc failed");
+            }
+            should_block = true;
+        } else {
+            // 谓词已翻（要等的东西已经到了）→ 不阻塞，整字清零返回。
+            // 不能做位掩码：rax 进本函数时是调用号 7（0b111），清 bit0 会把
+            // 「没等」返回成 3（旧版里 3 = 超时）——实测坑见旧版同名注释。
+            context->rax = 0;
+        }
+    }
+    if (should_block) {
+        scheduler->next_task_with_routine();
+    }
+}
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
 {
     switch(frame->rax){
@@ -464,6 +529,11 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
             break;
         }
         case kthread_call_num::block_to_queue_if_equal:
+        {
+            block_if_equal_byqid_cppenter(frame);
+            break;
+        }
+        case kthread_call_num::block_if_equal:
         {
             block_if_equal_cppenter(frame);
             break;

@@ -141,6 +141,9 @@ namespace kthread_call_num {
     constexpr uint64_t block = 4;
     constexpr uint64_t block_to_queue = 5;
     constexpr uint64_t block_to_queue_if_equal = 6;
+    // 指针版 block_if_equal：arg0 = Ktemplats::locked_list<task*>*，第 4 参 = wait_type。
+    // 与 6 号并存（C 链接无法重载），待旧句柄路径整体退役后 6 号一并删除。
+    constexpr uint64_t block_if_equal = 7;
 };
 
 constexpr uint8_t DEFAULT_PRIVSTACK_PGS_COUNT = 4;

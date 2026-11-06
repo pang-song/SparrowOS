@@ -28,7 +28,7 @@
  *     返回 cid
  *
  *   [等待/释放] cmd_submit_and_process
- *     block_if_equal(cq.block_queue_id, &block_tokens[cid], entry_block_token)
+ *     block_if_equal_byqid(cq.block_queue_id, &block_tokens[cid], entry_block_token)
  *     release_cmd(qid,cid) → sq_lock → 清 flying_slots + 边界检查
  *     返回 command_result_t
  *
@@ -79,9 +79,9 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
     // 退出条件：res&2（超时）或 本 cid 谓词已变（真完成）。
     uint64_t res;
     do {
-        res = block_if_equal(cq.block_queue_id,
-                             &sq.block_tokens[cid],
-                             NVMe::entry_block_token);
+        res = block_if_equal_byqid(cq.block_queue_id,
+                                   &sq.block_tokens[cid],
+                                   NVMe::entry_block_token);
     } while (!(res & 2) &&
              sq.block_tokens[cid] == NVMe::entry_block_token);
 

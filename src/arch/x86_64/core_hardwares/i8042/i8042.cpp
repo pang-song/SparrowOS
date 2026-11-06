@@ -274,8 +274,9 @@ static volatile bool    i8042_ack_received = false;
 static volatile bool    i8042_led_busy = false;   // LED 下发并发护栏
 
 // ── LED 子系统：延迟请求 + worker 唤醒（IRQ 只置位，实际下发在线程做）──
-static block_queue* i8042_led_subscriber_queue = nullptr;
-static bq_id_t      i8042_led_subscriber_qid = 0;
+// 队列本体直挂：不走 bq_alloc（不入全局容器 → 也就没有 bq_id_t 可传）。
+// 指针版 block_if_equal 的 arg0 就是它，等待侧与唤醒侧共用这同一把 lock。
+static Ktemplats::locked_list<task*>* i8042_led_subscriber_queue = nullptr;
 static u64ka         i8042_led_publish_seq;      // 请求计数（原子，与事件环同型）
 static volatile uint64_t i8042_led_seq_block_token = 0;
 static volatile uint8_t  i8042_led_pending_mask = 0;
@@ -399,8 +400,9 @@ void i8042_request_led(uint8_t mask){
     if(GlobalKernelStatus >= SCHEDUL_READY && i8042_led_subscriber_queue){
         blocked_tasks_clamps_t clamps = {};
         {
-            spinlock_interrupt_about_guard g(i8042_led_subscriber_queue->qlock);
-            i8042_led_subscriber_queue->pop_all(&clamps);
+            // 两段式：锁内只 pop（与等待侧的「判谓词+入队」互斥），出锁再 flush
+            spinlock_interrupt_about_guard g(i8042_led_subscriber_queue->lock);
+            bq_pop_all(i8042_led_subscriber_queue, &clamps);
         }
         bq_flush_pending(&clamps, false);
     }
@@ -413,8 +415,11 @@ static void* i8042_led_worker_main(void* not_use){
         const uint64_t cur = i8042_led_publish_seq.load(atomic_memory_order::acquire);
         if(seen == cur){
             if(i8042_led_subscriber_queue){
-                block_if_equal(i8042_led_subscriber_qid,
-                               (uint64_t*)&i8042_led_seq_block_token, seen);
+                // 第 4 参 wait_type：等的是「别的上下文发布一次 LED 请求」，
+                // 不是外设 IO 完成 → wait_other（记入 accumulates_bank[wait_other]）。
+                block_if_equal(i8042_led_subscriber_queue,
+                               (uint64_t*)&i8042_led_seq_block_token, seen,
+                               task::event_type_t::wait_other);
             } else {
                 kthread_sleep(1000000);
             }
@@ -443,8 +448,10 @@ void i8042_led_worker_init(){
     if(!i8042_present) return;
     spinlock_interrupt_about_guard init_guard(i8042_led_init_lock);
     if(i8042_led_subscriber_queue == nullptr){
-        i8042_led_subscriber_queue = new block_queue;
-        i8042_led_subscriber_qid = bq_alloc(i8042_led_subscriber_queue);
+        // 只 new 本体，不 bq_alloc：LED 队列不进全局容器（句柄系统正逐步退役）。
+        // 后果：bq_timeout_sweeper 扫不到它 → 本路径**无 5s 超时兜底**，
+        // 唤醒只由 i8042_request_led 的 pop+flush 一条路负责。
+        i8042_led_subscriber_queue = new Ktemplats::locked_list<task*>;
     }
     if(i8042_led_tid != INVALID_TID) return;
     kthread_creating_package pkg = {};
@@ -522,7 +529,7 @@ extern "C" void i8042_wait_event(uint64_t last_publish_seq)
     if(i8042_analyzed_buffer_subscriber_queue==nullptr){
         return;
     }
-    block_if_equal(
+    block_if_equal_byqid(
         i8042_analyzed_buffer_subscriber_qid,
         (uint64_t*)&i8042_event_publish_seq_block_token,
         last_publish_seq

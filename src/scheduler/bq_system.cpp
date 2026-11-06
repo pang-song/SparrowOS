@@ -204,6 +204,22 @@ task::event_type_t block_queue::get_queue_event()
     return this->queue_event;
 }
 
+// ── 指针版队列的锁内弹出 ────────────────────────────────────────────────
+// 调用方必须持 q->lock；弹进栈上 clamp 后出锁，再由调用方 bq_flush_pending
+// 批量 set_ready（两段式：锁内只 pop，重活出锁做）——与 block_queue::pop_all
+// 完全同一条纪律，区别只是队列从「句柄查出来的 block_queue」换成本体指针。
+void bq_pop_all(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* batch)
+{
+    if (!q || !batch) return;
+    batch->batch_count = 0;          // 入口复位：clamp 可跨轮复用
+    while (!q->inner.empty()) {
+        if (batch->batch_count >= 64) break;   // 写前判，杜绝 arr[64] 越界
+        task* t = q->inner.pop_front_value();
+        batch->arr[batch->batch_count++] = t;
+    }
+    batch->is_queue_empty = q->inner.empty();
+}
+
 void bq_flush_pending(blocked_tasks_clamps_t *clamp, bool is_timeout)
 {
     if (!clamp || clamp->batch_count == 0) return;

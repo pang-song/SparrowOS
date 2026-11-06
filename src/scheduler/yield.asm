@@ -10,6 +10,7 @@ bits 64
 %define KTHREAD_CALL_BLOCK  4
 %define KTHREAD_CALL_BLOCK_QUEUE  5
 %define KTHREAD_CALL_BLOCK_QUEUE_IF_EQUAL  6
+%define KTHREAD_CALL_BLOCK_IF_EQUAL  7
 idt_style_load:
     ;这里还要根据特权级是不是ring 3进行swapgs
     mov rsp, rdi
@@ -124,9 +125,17 @@ block_queue:
 KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_QUEUE
 
 
+; 旧句柄版：arg0 = bq_id_t（经全局容器查表）。待句柄系统退役后随 6 号一并删除。
+global block_if_equal_byqid
+block_if_equal_byqid:
+KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_QUEUE_IF_EQUAL
+
+; 指针版：arg0 = Ktemplats::locked_list<task*>*，第 4 参 wait_type。
+; 本模板只置 rax=调用号后 int 226，参数寄存器原样进入帧（第 4 参 rcx，
+; x64_standard_context_v2 布局与 vec_demux_common 压栈序一致）。
 global block_if_equal
 block_if_equal:
-KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_QUEUE_IF_EQUAL
+KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL
 
 global gs_offsetptr_dumper
 gs_offsetptr_dumper:

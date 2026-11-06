@@ -3,6 +3,12 @@
 > 最终版 — 2026-07-01
 > 所有决策已在 `git log` 中记录，此文件只写最终结论。
 
+> **迁移期注记（2026-11-06）**：本文所称 `block_if_equal(qid, …)` 现名
+> `block_if_equal_byqid`（调用号 6）。指针版 `block_if_equal`（调用号 7，arg0 =
+> `Ktemplats::locked_list<task*>*`、第 4 参 `wait_type`、**无 5s 超时兜底**）另见
+> `Docs/Sched/block_if_equal_pointer_draft.md`。句柄系统（§1 容器 / §7 超时自扫）计划
+> 整体退役，届时本文降级重写；退役之前，本文仍是对 `block_if_equal_byqid` 的有效契约。
+
 ---
 
 ## 1. 全局容器 + bq_id_t 句柄系统

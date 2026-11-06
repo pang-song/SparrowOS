@@ -2,6 +2,7 @@
 #include "Scheduler/task.h"
 #include "lib/Ktemplats.h"
 #include "util/lock.h"
+#include "util/locked_list.h"      // Ktemplats::locked_list（指针版 block_if_equal 的队列）
 
 struct blocked_tasks_clamps_t {
     uint8_t batch_count;
@@ -29,3 +30,11 @@ public:
 };
 
 void bq_system_init();
+
+/*
+ * 指针版等待队列（Ktemplats::locked_list<task*>）的锁内弹出：
+ *   调用方必须持有 q->lock，弹进栈上 clamp 后**出锁**再 bq_flush_pending
+ *   （两段式：锁内只 pop，重活在锁外做）——与 block_queue::pop_all 同纪律。
+ * 实现见 src/scheduler/bq_system.cpp。
+ */
+void bq_pop_all(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* clamp);

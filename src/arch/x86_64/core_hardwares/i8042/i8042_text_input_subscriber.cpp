@@ -382,7 +382,7 @@ extern "C" uint64_t text_input_get_publish_seq()
 extern "C" void text_input_wait_event(uint64_t last_publish_seq)
 {
     if (!text_input_subscribers_queue) return;
-    block_if_equal(
+    block_if_equal_byqid(
         text_input_subscribers_qid,
         (uint64_t*)&text_input_publish_seq_block_token,
         last_publish_seq);

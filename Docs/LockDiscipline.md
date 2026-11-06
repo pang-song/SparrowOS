@@ -51,27 +51,33 @@
 ### 3.1 全局层级（调度器 / BQ）
 
 ```
-container_lock (bq_lock)  >  qlock (cq_wq_lock)  >  task_lock  >  sched_lock
-       最高                                                        最低
+container_lock (bq_lock)  >  { qlock (cq_wq_lock) | locked_list::lock }  >  task_lock  >  sched_lock
+       最高                  层2 —— 二者同层、互不嵌套                              最低
 ```
 
 - 允许从高层往低层嵌套；**禁止逆向**。
 - 两个**不同**的 `task_lock` 之间没有固定顺序 → 禁止同时持有（ABBA）。
 - `container_lock` 只保护 BQ 池的 `rb_map` 结构，不保护队列状态。
 - `qlock` 保护 `inner_queue` 出入 + 队列状态字段。
-- 详细路径对照（谁在哪个临界区里拿什么）见 `Docs/Sched/block_queue_spec.md` §4。
+- **层2 的两把锁同层**：`qlock` 属句柄版（`block_if_equal_byqid`），`locked_list::lock`
+  属指针版（`block_if_equal`）。二者永不嵌套——一个 task 同一时刻只可能在一条队列上。
+  指针版不查 `container`，故 `container_lock` 不在指针路径上。
+- 详细路径对照（谁在哪个临界区里拿什么）见 `Docs/Sched/block_queue_spec.md` §4 与
+  `Docs/Sched/block_if_equal_pointer_draft.md`。
 
 ### 3.2 子系统锁序
 
 | 子系统 | 锁序 | 权威位置 |
 |--------|------|----------|
-| Scheduler / BQ | `container_lock > qlock > task_lock > sched_lock` | `block_queue_spec.md` §4.1 |
+| Scheduler / BQ（句柄版 `block_if_equal_byqid`） | `container_lock > qlock > task_lock > sched_lock` | `block_queue_spec.md` §4.1 |
+| Scheduler / BQ（指针版 `block_if_equal`） | `locked_list::lock > task_lock > sched_lock`（不碰 `container_lock`） | `block_if_equal_pointer_draft.md` |
 | NVMe | `cq_wq_lock (= cq.wait_queue.qlock) > sq_lock`，禁止逆向 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `sink_lock` 独立单锁，临界区内**禁止**再调 printk（同锁自旋死） | `log/printk.h` |
 | 内存 | **未登记**（见 §八） | — |
 
 > `cq_wq_lock`、`bq_lock` 是**语义别名**不是独立锁：前者 = 该 CQ 的 `wait_queue.qlock`，
 > 后者 = `container_lock`。文档里用别名指方向，代码里认实体。
+> `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
 
 ### 3.3 锁序违规示例
 
@@ -110,6 +116,7 @@ container_lock (bq_lock)  >  qlock (cq_wq_lock)  >  task_lock  >  sched_lock
 |--------|------|----------|------|--------|------|
 | `container_lock`（bq_lock） | rwlock | BQ 池 `rb_map` | scheduler | 最高 | 已冻结 |
 | `block_queue::qlock`（cq_wq_lock） | spinlock | `inner_queue` + 队列状态 | scheduler / NVMe / i8042 | 2 | 已冻结 |
+| `Ktemplats::locked_list<T>::lock`（指针版等待队列，首例 i8042 LED） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 | 2（与 qlock 同层、互不嵌套） | 新增 2026-11-06 |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
 | `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank | NVMe | 子系统内 | 已冻结 |
@@ -162,6 +169,12 @@ container_lock (bq_lock)  >  qlock (cq_wq_lock)  >  task_lock  >  sched_lock
    唤醒的重活出锁做，避免临界区里触发调度。
 4. **等待段开中断**（f7cb822）
    TLB shootdown v4 用 `enable_interrupt_guard` 让等待可中断，根治并行死锁；代价是等待期间不得持 IF=0 锁。
+5. **`locked_list::lock` 必须跨「判谓词 + 入队」整段持有**（2026-11-06）
+   指针版 `block_if_equal` 把 arg0 从 `bq_id_t` 换成队列本体指针：等待侧在 `locked_list::lock`
+   内完成「读谓词 → set_blocked → 入队」，唤醒侧对应「锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。
+   两段必须互斥，否则唤醒者可能恰在「判完谓词、尚未入队」之间把队列 pop 空 → 丢唤醒。
+   而该原语**已无 5s 超时兜底**（自扫依赖全局容器枚举，随句柄系统退役）：丢了唤醒就是
+   任务永久挂起，没有第二道防线——这把锁因此是「正确性锁」而非「性能锁」，不许缩短持有段。
 
 ---
 

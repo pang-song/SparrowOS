@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 #include "Scheduler/scheduler_types.h"
+#include "Scheduler/task.h"                  // task::event_type_t（指针版第 4 参）
+#include "util/locked_list.h"                // Ktemplats::locked_list（指针版 arg0）
 #include "arch/x86_64/abi/pt_regs.h"
 struct kthread_creating_package;
 class task;
@@ -23,7 +25,15 @@ extern "C" {
     void kthread_self_blocked(task_blocked_reason_t reason);
     void kthread_sleep(miusecond_time_stamp_t offset);
     ckurd wakeup_thread(uint64_t tid, bool front_insert = false);
-    uint64_t block_if_equal(bq_id_t qid, uint64_t* checker, uint64_t block_token);
+    // 旧句柄版（调用号 6）：经全局 bq 容器查表拿队列。随句柄系统退役后删除。
+    uint64_t block_if_equal_byqid(bq_id_t qid, uint64_t* checker, uint64_t block_token);
+    // 指针版（调用号 7）：arg0 直接是等待队列本体，无查表、无句柄。
+    //   · 判谓词 + 入队在 q->lock 一个临界区内完成（见 Ktemplats::locked_list 注释）
+    //   · 无超时兜底：本原语睡下去就只有「唤醒者 pop + flush」一条出路
+    //   · wait_type 记入 accumulates_bank 的桶（wait_io/wait_other/…）
+    //   返回值：0 = 谓词已翻、没等；1 = 阻塞后被唤醒
+    uint64_t block_if_equal(Ktemplats::locked_list<task*>* q, uint64_t* checker,
+                            uint64_t block_token, task::event_type_t wait_type);
     uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result);
     ckurd release_kthread(uint64_t tid);
     bq_id_t bq_alloc(block_queue* q);
