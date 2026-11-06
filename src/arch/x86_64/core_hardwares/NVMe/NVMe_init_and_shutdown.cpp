@@ -296,7 +296,6 @@ KURD_t NVMe_Controller::second_stage_init()
     sqs[0].sq_ring = asq_pa;
     cqs[0].cq_ring = acq_pa;
     cqs[0].num_of_entries = DEFAULT_ADMIN_QUEUE_ENTRIES;
-    cqs[0].block_queue_id = bq_alloc(&cqs[0].wait_queue);
 
     pr_info("[NVMe] Controller CAP=%lx nn=\n", (uint64_t)cap.value);
 
@@ -667,8 +666,7 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
                                  align_up((uint32_t)cqs[0].num_of_entries * CQ_ENTRY_SIZE, 4096));
         cqs[0].cq_ring = 0;
     }
-    bq_free(cqs[0].block_queue_id);
-    cqs[0].block_queue_id = 0;
+    // 等待队列不在 CQ 上（第 3 跳下放到每 SQ，随 sqs[] 生命周期），无需释放。
     msix_vec_free(0);
 
     // Free admin buffer

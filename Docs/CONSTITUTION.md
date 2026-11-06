@@ -213,7 +213,8 @@ module_code → in_module_location → event_code → result → reason
 1. **先关中断，再上锁**。禁止「先 lock 再 cli」——普通自旋锁不认 CPU，同核中断重入同一把锁
    会自旋等自己（自死锁）。
 2. **只用 RAII guard**；IF=0 临界区内不睡眠、不等待、不开中断（`enable_interrupt_guard` 禁入）。
-3. 锁序速查：`container_lock > qlock > task_lock > sched_lock`；`cq_wq_lock > sq_lock`。
+3. 锁序速查：`container_lock > qlock > task_lock > sched_lock`；NVMe `cq_lock > sq_lock`
+   （每 SQ 的 `wait_queue.lock` 与 `sq_lock` 不嵌套）。
    跨子系统加锁路径没有成文锁序时，**先补锁序再写代码**，不赌。
 4. **锁的任何改动（新增 / 换类型 / 改保护对象 / 改锁序）必须在同一 commit 内同步
    `Docs/LockDiscipline.md`**；档案里找不到痕迹 = 改动未完成。

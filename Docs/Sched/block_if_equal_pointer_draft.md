@@ -49,8 +49,8 @@
 |---|------|------|
 | 1 | `locked_list` + 指针版签名（调用号 7）+ 旧版改名 `block_if_equal_byqid`（6）+ **i8042 LED worker 试点** | ✅ 2026-11-06 |
 | 2 | **i8042 中断 handler 与线程消费者**：analyzed / char / text_input 三个订阅队列切指针（IRQ 唤醒侧 + 线程等待侧），删对应 `_qid`；新增 `kbdinject` / `kbdcons` 测试入口 | ✅ 2026-11-06 |
-| 3 | NVMe：cq 等待队列下放 per-SQ，中断改「先发布后唤醒」两段式（补独立 `cq_lock` 护环状态） | ⬜ |
-| 4 | 拔 `container` / `bq_alloc` / `bq_free` / `container_lock` + 超时扫描退役 + 删 `block_queue` 死代码（含 i8042 scancode 死队列）+ NVMe `res&2` 死分支 | ⬜ |
+| 3 | NVMe：cq 等待队列下放 per-SQ，中断改「先发布后唤醒」两段式（补独立 `cq_lock` 护环状态） | ✅ 2026-11-06 |
+| 4 | 拔 `container` / `bq_alloc` / `bq_free` / `container_lock` + 超时扫描退役 + 删 `block_queue` 死代码（含 i8042 scancode 死队列） | ⬜ |
 | 5 | 删 `block_if_equal_byqid` 与调用号 6（最后一批调用点迁完才做） | ⬜ |
 
 **顺序说明**：曾讨论「先去超时、再上指针」。实际执行选了「指针先上」——新路径本就不带
@@ -80,7 +80,7 @@ pop `locked_list`」的唯一现成试验场，且其三个消费者线程结构
 - **计数器盲区（记下来免得下次误判）**：kshell 的 `LED ok/fail` 对 worker 不可见——worker
   与 kshell 直下发撞 `i8042_led_busy` 时静默 return 且不计数。故判据用 `dirty` 位 + 队列直读。
 
-## 四、第 2 跳验证记录（2026-11-06）
+## 五、第 2 跳验证记录（2026-11-06）
 
 **范围**：`i8042_analyzed_buffer_subscriber_queue`（真 IRQ `publish_event` 唤醒）、
 `i8042_char_buffer_subscriber_queue`（char 订阅线程唤醒）、`text_input_subscribers_queue`
@@ -129,15 +129,60 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
 2. `i8042_blockable_keyboard_listening` 自带 `kptrace` 栈帧门槛，测试线程用它会静默早返回
    成忙循环；测试消费者直接调 `i8042_char_wait_event` + `read_event_by_seq` 更可靠。
 
-## 五、待办 / 风险
+## 六、第 3 跳验证记录（2026-11-06）
 
-- [ ] 跳 3 的 NVMe 中断两段式要重排锁：现 `cq_wq_lock > sq_lock` 嵌套要拆；`cq_complex`
-      的环状态（`head_idx` / `phase`）今天蹭 `wait_queue.qlock`，下放后需独立 `cq_lock`。
-- [ ] 超时退役后 NVMe `res&2` 超时诊断分支成死码（随跳 4 删）；「控制器挂死」的可观测性
-      移交 CI —— 建议 CI 清单加一条「无任务滞留 blocked 超 N 秒」的断言。
+**范围**：等待队列从 `cq_complex::wait_queue`（句柄版 `block_queue`）下放到
+`sq_complex_t::wait_queue`（指针版 `locked_list<task*>`，内嵌、零分配）；
+`cq_complex` 删掉 `wait_queue` / `block_queue_id`，补独立 `cq_lock` 护环状态；
+`cq_interrupt_handler` 改「段 1 持 `cq_lock` 扫环发布 → 段 2 出锁逐 SQ 唤醒」；
+`io_queue_cmd` / `NVMe_init_and_shutdown` 的 `bq_alloc` / `bq_free` 全部删除。
+
+**为什么必须下沉**：谓词 `block_tokens[cid]` 本来就是每 SQ 一份，队列挂在 CQ 上是
+「SQ 的数据用 CQ 的锁护、用 CQ 的队列等」。一个 CQ 被多条 SQ round-robin 共享时，
+任一 SQ 的完成都会广播唤醒整条 CQ 的等待者（旧 `[FIX-NVMe-SW]` 的重判循环就是给
+这种伪唤醒擦屁股的）。下沉后唤醒范围收缩到真正有完成的那条 SQ；重判循环仍保留
+（per-SQ ≠ per-cid）。
+
+**锁重排**：
+- 旧：`cq_wq_lock`（= `cq.wait_queue.qlock`，兼护 CQ 环状态）`> sq_lock`，唤醒在锁内。
+- 新：`cq_lock > sq_lock`（仅 IRQ 路径）；唤醒段出 `cq_lock` 才做，
+  `wait_queue.lock` 与 `sq_lock` **完全不嵌套**；`bq_flush_pending` 仍在队列锁外。
+- 提交/清理路径只碰 `sq_lock`，不碰 `cq_lock`。
+
+**超时诊断就地删除**：指针版 `block_if_equal` 只返回 0/1，`res&2` 分支在切换当刻就成死码，
+连同上方的 `processed_at_submit` 快照（每次 IO 多拿一次 `sq_lock`）一起删。
+原计划把它留到第 4 跳，但留着等于在读者面前假装「还有超时路径」——它已经不存在了。
+「控制器挂死」的可观测性整体移交 CI（见 §六）。
+
+**验证（3 个 NVMe 控制器，QEMU）**：
+- 编译：`make kernel_resources` 零错误（g++）；`readelf -SW` 无 `.ltext`。
+- 冒烟：`tcg-trace.sh` → `RESULT=KSHELL`。
+- gdb 断点 `block_if_equal_cppenter`（入参是 context 帧，真 arg0 = `context->rdi`）：
+  `wait_type=wait_io(6)` 命中 **ctrl0.sq0 = 78 / ctrl1.sq0 = 78 / ctrl2.sq0 = 78**，
+  **没有任何一次落在非 SQ 队列上**；同时 i8042 两条队列（`wait_other=7`）仍有命中
+  → 第 2 跳路径未回归。
+- 停点直读每控制器 7 条 SQ：每条都有自己的 `wait_queue`（地址间隔恰为
+  `sizeof(sq_complex_t)=0x18C0`，`wait_queue` 偏移 0x1880），`waiters=0`、`qlock=0`；
+  `submit == processed == 78`（无滞留等待者、无未完成命令）；
+  各 CQ `irq == done == 78`、`cq_lock=0`（锁无泄漏）。
+- **未覆盖**：I/O SQ（sqid 1..6）运行期零提交——内核目前没有任何块设备消费者，
+  `nvme_parallel_init_all` 只建队不发 IO。所以「一个 CQ 挂多条 SQ 时只唤醒对应 SQ」
+  这条收益目前只有结构证据（每 SQ 独立队列 + 按 `belonged_cqid` 逐 SQ 唤醒），
+  没有运行期命中。等内核侧出现第一条真实 IO（或加一条块读测试命令）再补测。
+
+## 七、待办 / 风险
+
+- [x] 跳 3 的 NVMe 中断两段式：`cq_wq_lock > sq_lock` 嵌套已拆；`cq_complex` 环状态改用独立
+      `cq_lock`；等待队列已下放 per-SQ。（验证见 §六）
+- [ ] **I/O SQ 运行期路径未覆盖**：内核暂无块设备消费者，sqid 1..6 零提交。需要一条
+      内核侧读测试（kshell 命令或正式 IO 路径）来实测「多 SQ 共享 CQ 时只唤醒对应 SQ」。
+- [ ] `NVMe_Controller::offline` 仍未断言各 SQ `wait_queue` 已空就释放 `sqs[]`（旧路径
+      `bq_free` 同样不唤醒等待者，非本次回归）。真要支持「有关键 IO 时关机」，需要先排空。
+- [ ] 超时退役后「控制器挂死」的可观测性移交 CI —— 建议 CI 清单加一条「无任务滞留
+      blocked 超 N 秒」的断言。
 - [ ] int 226 的 IDT DPL 未核：若 ring3 可达，裸指针 arg0 需补 ring3 约束（现按内核态用）。
 - [x] `wait_type` 取值定稿：i8042 LED/analyzed/char/text_input 全部 `wait_other`（等发布）；
-      NVMe 留 `wait_io`（跳 3）。
+      NVMe 全部 `wait_io`（跳 3 实测 78×3 次命中均为 6）。
 - [ ] `kbdcons` / `kbdinject` 是测试入口（kshell 命令），长期归属：要么并入正式键盘测试
       套件，要么在第 4 跳后随句柄系统一起清理；当前保留，CI 用人肉命令清单驱动。
 - [ ] `i8042_blockable_keyboard_listening` 仍零调用者（真实消费 API 未接线）；其

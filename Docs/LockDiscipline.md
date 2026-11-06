@@ -48,11 +48,15 @@
 
 ## 三、锁序总表
 
-### 3.1 全局层级（调度器 / BQ）
+### 3.1 全局层级（调度器 / BQ / NVMe）
 
 ```
-container_lock (bq_lock)  >  { qlock (cq_wq_lock) | locked_list::lock }  >  task_lock  >  sched_lock
-       最高                  层2 —— 二者同层、互不嵌套                              最低
+调度链：
+container_lock (bq_lock)  >  { qlock | locked_list::lock }  >  task_lock  >  sched_lock
+       最高                    层2 —— 二者同层、互不嵌套                        最低
+
+NVMe（与调度链正交，只在 IRQ/提交路径内部成立）：
+cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之后接 task_lock）
 ```
 
 - 允许从高层往低层嵌套；**禁止逆向**。
@@ -62,8 +66,12 @@ container_lock (bq_lock)  >  { qlock (cq_wq_lock) | locked_list::lock }  >  task
 - **层2 的两把锁同层**：`qlock` 属句柄版（`block_if_equal_byqid`），`locked_list::lock`
   属指针版（`block_if_equal`）。二者永不嵌套——一个 task 同一时刻只可能在一条队列上。
   指针版不查 `container`，故 `container_lock` 不在指针路径上。
-- 详细路径对照（谁在哪个临界区里拿什么）见 `Docs/Sched/block_queue_spec.md` §4 与
-  `Docs/Sched/block_if_equal_pointer_draft.md`。
+- NVMe 的 `cq_lock` / `sq_lock` 是子系统内部锁，**不进调度链**：`cq_lock` 只护 CQ 环状态
+  （仅 IRQ 路径持有），`sq_lock` 护 SQ 环位图与等待谓词；提交/清理路径只碰 `sq_lock`。
+  每 SQ 的 `wait_queue.lock` 与 `sq_lock` **互不嵌套**（中断先出 `sq_lock` 再唤醒），
+  唤醒段出 `wait_queue.lock` 后才接 `task_lock`。
+- 详细路径对照（谁在哪个临界区里拿什么）见 `Docs/Sched/block_queue_spec.md` §4、
+  `Docs/Sched/block_if_equal_pointer_draft.md` 与 `NVMe_interrupts.cpp` 头注释。
 
 ### 3.2 子系统锁序
 
@@ -71,12 +79,13 @@ container_lock (bq_lock)  >  { qlock (cq_wq_lock) | locked_list::lock }  >  task
 |--------|------|----------|
 | Scheduler / BQ（句柄版 `block_if_equal_byqid`） | `container_lock > qlock > task_lock > sched_lock` | `block_queue_spec.md` §4.1 |
 | Scheduler / BQ（指针版 `block_if_equal`） | `locked_list::lock > task_lock > sched_lock`（不碰 `container_lock`） | `block_if_equal_pointer_draft.md` |
-| NVMe | `cq_wq_lock (= cq.wait_queue.qlock) > sq_lock`，禁止逆向 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
+| NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；`wait_queue.lock` 与 `sq_lock` 不嵌套 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `sink_lock` 独立单锁，临界区内**禁止**再调 printk（同锁自旋死） | `log/printk.h` |
 | 内存 | **未登记**（见 §八） | — |
 
-> `cq_wq_lock`、`bq_lock` 是**语义别名**不是独立锁：前者 = 该 CQ 的 `wait_queue.qlock`，
-> 后者 = `container_lock`。文档里用别名指方向，代码里认实体。
+> `bq_lock` 是 `container_lock` 的**语义别名**，不是独立锁；代码里认实体。
+> ~~`cq_wq_lock`~~ 已随第 3 跳消亡：NVMe 的 CQ 不再挂 `block_queue`，改为独立 `cq_lock`，
+> 队列下放到每 SQ 的 `locked_list::lock`。
 > `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
 
 ### 3.3 锁序违规示例
@@ -115,11 +124,12 @@ container_lock (bq_lock)  >  { qlock (cq_wq_lock) | locked_list::lock }  >  task
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
 | `container_lock`（bq_lock） | rwlock | BQ 池 `rb_map` | scheduler | 最高 | 已冻结 |
-| `block_queue::qlock`（cq_wq_lock） | spinlock | `inner_queue` + 队列状态 | scheduler / NVMe | 2 | 已冻结 |
-| `Ktemplats::locked_list<T>::lock`（指针版等待队列；i8042 全部订阅队列：LED / analyzed / char / text_input） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 | 2（与 qlock 同层、互不嵌套） | 新增 2026-11-06 |
+| `block_queue::qlock` | spinlock | `inner_queue` + 队列状态 | scheduler（句柄版，待退役） | 2 | 已冻结 |
+| `Ktemplats::locked_list<T>::lock`（指针版等待队列：i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe | 2（与 qlock 同层、互不嵌套） | 新增 2026-11-06 |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
-| `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank | NVMe | 子系统内 | 已冻结 |
+| `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank / SQ 计数器 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结 |
+| `cq_complex::cq_lock` | spinlock | CQ 环状态：head_idx / phase / is_first_time / 计数器 / doorbell 推进；仅 IRQ 路径持有 | NVMe | NVMe 外层（> `sq_lock`） | 新增 2026-11-06（替代搭车的 `wait_queue.qlock`） |
 | `printk` `sink_lock` | spinlock | 日志环写入（irq-save） | log | 独立 | 已冻结 |
 | `kcirclebufflogMgr::lock` | spinlock | 环缓冲管理 | log | 待补 | 待登记 |
 | `debug_tmp_ring_buff::lock` | spinlock | 调试暂存环（调用方自取） | debug | 待补 | 待登记 |

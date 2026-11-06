@@ -6,7 +6,8 @@
 #include <arch/x86_64/PCIe/base.h>
 #include <memory/AddresSpace.h>
 #include <Scheduler/per_processor_scheduler.h>
-#include <Scheduler/bq_system.h>
+#include <Scheduler/task.h>          // task*（每 SQ 等待队列的元素）
+#include <util/locked_list.h>        // Ktemplats::locked_list（等待队列本体）
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <arch/x86_64/Interrupt_system/Interrupt.h>
 
@@ -85,6 +86,22 @@ private:
         uint64_t flying_slots_raw_map[4];
         alignas(64) uint64_t block_tokens[DEFAULT_IO_SQ_ENTRY_COUNT];
         alignas(64) NVMe::command::complete_command_common complete_commands_bank[DEFAULT_IO_SQ_ENTRY_COUNT];//不复用，为了维护性直接新增内存即可。
+        /*
+         * 本 SQ 的等待队列（第 3 跳：阻塞单位从 CQ 下沉到 SQ）。
+         *
+         * 为什么挂在 SQ 而不是 CQ：等待谓词是 block_tokens[cid]——它本来就是每 SQ
+         * 一份；队列挂在 CQ 时，一个 CQ 被多个 SQ round-robin 共享，任一 SQ 的完成
+         * 都会广播唤醒整条 CQ 的等待者（伪唤醒只能靠调用方重判谓词兜住）。
+         * 下放到 SQ 后，CQ 只负责「发布 CQE + 翻本 SQ 谓词」，唤醒范围收缩到真正
+         * 有完成的那条 SQ。
+         *
+         * 锁纪律：wait_queue.lock 与上面的 sq_lock **不嵌套**——中断侧先把 CQE
+         * payload 与 block_tokens 在 sq_lock 下落好、出锁，再来这里做
+         * 「锁内 bq_pop_all → 出锁 bq_flush_pending」两段式（见
+         * NVMe_interrupts.cpp 头注）；等待侧则在 wait_queue.lock 内读谓词 + 入队。
+         * 队列与 sq_lock 同属一个 cacheline 组，但生命周期一致（随 sqs[] 数组）。
+         */
+        alignas(64) Ktemplats::locked_list<task*> wait_queue;
     };
 
     struct alignas(64) cq_complex {
@@ -93,25 +110,26 @@ private:
         uint16_t cq_head_ptr;
         uint16_t head_idx;
         phyaddr_t cq_ring;   // CQ 物理基址（FPA 分配）；访问经 PHYACC_VA 主窗口（0 = 未分配）
-        // 计数器：仅中断路径（cq_interrupt_handler）单写者累加，诊断观测用，无需额外锁。
+        // 计数器：仅中断路径（cq_interrupt_handler）单写者累加，诊断观测用。
         uint64_t interrupt_count;     // 收到中断的次数
         uint64_t accumulated_count;   // 累计消费的完成条目数
         bool is_first_time;
         bool unprocessed_entry_expect;
         /*
-         * 锁纪律：cq_wq_lock > sq_lock
+         * 锁纪律：cq_lock > sq_lock > wait_queue.lock（后两者之间无嵌套）
          *
-         * cq_wq_lock：只保护本 wait_queue 的 task* 链表头尾出入。
-         *   持有者：仅中断路径（cq_interrupt_handler）。
-         *   提交/清理路径不碰此锁。
+         * cq_lock：只保护本结构里的环状态（head_idx / unprocessed_entry_expect /
+         *   is_first_time / 两个计数器）与 doorbell 推进。持有者：仅中断路径
+         *   （cq_interrupt_handler）。提交/清理路径完全不碰 CQ 状态，只碰 sq_lock。
          *
-         * sq_lock：保护 sq_bitmap、tail_idx、block_tokens[]（等待谓词）与 complete_commands_bank[] 的更新一致性。
-         *   持有者：提交路径（asynchronized_cmd_submit / cmd_submit_and_process）与清理路径（release_cmd）。
+         * 与第 3 跳之前的区别：CQ 环状态过去搭 wait_queue.qlock 的车（因为
+         * pop_all 要持同一把锁），于是被迫形成 cq_wq_lock > sq_lock 的嵌套。
+         * 队列下放到 SQ 后，CQ 不再有「自己的等待队列」，就补一把独立的
+         * cq_lock 专管环状态，唤醒段整体挪到出锁之后。
          *
-         * 禁止逆向（先 sq_lock 再 cq_wq_lock）。
+         * 禁止逆向（先 sq_lock 再 cq_lock）。
          */
-        block_queue wait_queue;
-        uint64_t block_queue_id;
+        alignas(64) spinlock_cpp_t cq_lock;
     };
 
     uint16_t sq_count;
