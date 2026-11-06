@@ -6,8 +6,8 @@
 //
 // 同一份算法被两个世界共用：
 //   · host：initramfs-builder 用 text_cfg_parse 读源文件 → 排序 → 重写；
-//   · freestanding：init.elf / kernel.elf（将来 panic.elf）用同一解析器读
-//     镜像里已规范化的 /boot.cfg。
+//   · freestanding：init.elf / kernel.elf / panic.elf 用同一解析器读
+//     Phase 2.5 解包后的 /boot.cfg 清洗态文本。
 //
 // 纪律：
 //   · 零依赖：无 libc / STL / 堆 / 浮点；只认 ASCII；

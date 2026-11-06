@@ -13,7 +13,7 @@
 panic.elf 的全量内存转储要**落成一个 RavenFS 文件**，所以 panic 世界必须
 自己认盘、自己挂卷。这一阶段只做"认得出、挂得上"：
 
-- ✅ 目标卷身份：`/boot.cfg` 新键 → boot_cfg → bbs v9 二进制 16B
+- ✅ 目标卷身份：`/boot.cfg` 新键 → bbs v10 解包区 PA → panic 自己解析文本
 - ✅ 找卷：遍历**裸 NVMe namespace**，首块 SB 三连判（magic/version/uuid）
 - ✅ 挂载：`ravenfs_entity_t` 构造（SB → 几何 → 位图自检 → inode 数据面 → root inode）
 - ❌ 还没做：写路径（dump 文件）、dump 落点策略、写多少/怎么切
@@ -30,11 +30,12 @@ boot.cfg（仓库根，源形态，带注释）
         │  initramfs_builder：去注释 + 按键字节序排序（不认识键名）
         ▼
 initramfs 内 /boot.cfg（打包形态，纯文本）
-        │  init_boot_cfg：text_cfg 解析 → g_init_boot_cfg.panic_dump_target_uuid[37]
-        │  init Phase 4：utils/uuid::parse_text() → 16 字节
+        │  init Phase 2.5：按实际 size 解包到专属物理页
         ▼
-bbs v9  panic_dump_volume_uuid[16]   （全零 = 未配置）
-        │  panic.elf 读 bbs
+bbs v10  boot_cfg_pa + boot_cfg_size   （0 = 未配置）
+        │  panic.elf 用与 init/kernel 同一套 core 解析文本
+        ▼
+panic.dump.target_volume_uuid → utils/uuid::parse_text() → 16 字节
         ▼
 panic_nvme 裸 NS 列表 → 首块 SB.uuid 比对 → 第一个命中的挂载
 ```
@@ -43,9 +44,11 @@ panic_nvme 裸 NS 列表 → 首块 SB.uuid 比对 → 第一个命中的挂载
 日志落盘与 panic 转储是两条独立链路，共用一个键会让"改一条"必然连坐另一条
 （例如想把 panic 转储换到另一块盘，不该顺带改掉日志落点）。
 
-为什么 bbs 交**二进制**而不是 37 字节文本：bbs 只有一页（v9 之后
-`pure_off=0x3b0`、`iv_off=0x5d8`，还要给纯物理视图和区间描述符留地方），
-而且 panic 的取证路径不该再跑一遍文本解析——解析口径只留 `utils/uuid` 一份。
+为什么 bbs 交 **PA + size** 而不是二进制 UUID：三端统一从同一份清洗态文本
+解析，bbs 不再承载任何已解析结果。解包区由 Phase 2.5 按实际文件大小动态
+分配，bbs 只有一页（还要给纯物理视图和区间描述符留地方），放地址与长度即可。
+文本解析口径只有 `boot_cfg_core + text_cfg` 一份，UUID 转 16 字节仍只走
+`utils/uuid` 一份。
 
 ---
 

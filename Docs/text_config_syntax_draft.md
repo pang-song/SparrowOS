@@ -36,7 +36,7 @@
 | 顺序 | 随意 | **按 key 的字节序升序** |
 | 重复键 | 非法（打包报错） | 不可能出现 |
 | 体积 | 带注释，较大 | 只留有效行 |
-| 落在哪 | 源码树（如 `boot.cfg`） | initramfs 内 `/boot.cfg` |
+| 落在哪 | 源码树（如 `boot.cfg`） | initramfs 内 `/boot.cfg`；init Phase 2.5 按实际大小解包到专属页，三端运行时只读解包区 |
 
 构建期只做「解析 → 排序 → 重写」这一个变换，**不维护任何键表**：
 键名原样保留，语义只在消费端解释。
@@ -127,7 +127,13 @@ kshell.frontend = 1                         log.uart=1
 
 文本是变长行，无法直接对字节流二分。加载时**一次线性扫描**把每条记录切成
 `{key_ptr,key_len,val_ptr,val_len,line}` 写入固定大小索引数组
-（`text_cfg_view`，零拷贝，指向 initramfs 内的原缓冲区）。
+（`text_cfg_view`，零拷贝，指向调用方给的文本缓冲区）。
+
+运行期的文本缓冲区不是 initramfs 原地：init Phase 2.5 解析 `initramfs_lookup`
+返回的真实 `size`，按 `ceil(size/4096)` 动态分配专属物理页并精确拷贝（末页
+余量清零），bbs 只交 `boot_cfg_pa + boot_cfg_size`。init / kernel / panic
+使用同一份 `text_cfg` + `boot_cfg_core` 读这段字节，避免从首尾相接的镜像里
+按固定上限越界读。
 
 之后所有按键查询都是**在索引上二分**（`text_cfg_find`）。
 
@@ -194,7 +200,9 @@ boot.cfg: applied=10 foreign=2 unknown=0 invalid=0 status=ok
 |------|------|
 | 语法本文档 | `Docs/text_config_syntax_draft.md` |
 | 共享解析器（host + 三个 freestanding 映像同一份算法） | `src/include/util/text_cfg.h` / `src/utils/text_cfg.cpp` |
+| 共享解析/落地核心（三端同一批 `.o`） | `src/utils/boot_cfg_core.cpp`（`boot_cfg_apply_text`） |
 | `/boot.cfg` 的键名 / 类型 / 归属 | `src/include/boot/boot_cfg.h`（`BOOT_CFG_SCHEMA`） |
+| 运行期文本来源（三端唯一事实源） | init Phase 2.5 解包区；bbs v10 交 `boot_cfg_pa` + `boot_cfg_size` |
 | 构建期规范化 | `build_utils/initramfs_builder/builder.cpp`（`"canonical": "keyvalue"`） |
 | 宿主验收 | `src/tests/text_cfg_test.cpp` |
 | CI 后补（只改副本） | `Tools/kshell-ci/initramfs_patch_bootcfg.py` |
