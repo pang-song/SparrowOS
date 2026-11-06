@@ -327,10 +327,11 @@ public:
     /// 在本盘坐标系上开一个窗口，写进 out。
     /// 校验：nr_lbas > 0 且 start_lba + nr_lbas <= capacity_lbas()。
     /// 调用方负责 out 的生命周期；窗口之间**不允许嵌套**（v0 不做多层平移）。
+    /// 非 const：窗口会记住本盘并在 submit 时回写队列，语义上不是只读操作。
     status open_window(block_device& out, uint64_t start_lba,
-                       uint64_t nr_lbas, const char* name) const;
+                       uint64_t nr_lbas, const char* name);
     /// 整盘窗口，等价 open_window(out, 0, capacity, name())。
-    block_device whole() const;
+    block_device whole();
 
     // ── 入口（bio::submit / bio::wait 经 block_device 转发到这里）────────
     /// 分片（唯一分片点）+ 启动泵循环。分片失败时一片都没投。

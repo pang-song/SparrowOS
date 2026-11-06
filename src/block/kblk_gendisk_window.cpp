@@ -11,18 +11,17 @@
 namespace kblk {
 
 status gendisk::open_window(block_device& out, uint64_t start_lba,
-                            uint64_t nr_lbas, const char* name) const {
+                            uint64_t nr_lbas, const char* name) {
     if (nr_lbas == 0) return status::bad_param;
     uint64_t cap = capacity_lbas();
     if (start_lba > cap || nr_lbas > cap - start_lba)
         return status::out_of_range; // 窗口越出 gendisk 容量
-    // open_window 是 const 成员但窗口要记住 gendisk*：这里只取地址、不改盘，
-    // const_cast 是唯一通路（block_device 私有构造签名吃的是非 const gendisk&）。
-    out = block_device(const_cast<gendisk&>(*this), start_lba, nr_lbas, name);
+    // 窗口持有非 const gendisk*（submit 时要回写队列），所以本函数不是 const。
+    out = block_device(*this, start_lba, nr_lbas, name);
     return status::ok;
 }
 
-block_device gendisk::whole() const {
+block_device gendisk::whole() {
     block_device d;
     // capacity == 0 时 open_window 因 nr_lbas == 0 失败，d 保持未绑定窗口
     (void)open_window(d, 0, capacity_lbas(), name());
