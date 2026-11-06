@@ -385,15 +385,292 @@ void blk_swap(const line_t* line, exec_log_slice& out)
     (void)FreePagesAllocator::free(pa, alloc_bytes);
 }
 
+// ── blk wt：swap 分区写入 + 回读自校验 ──────────────────────────────────────
+//
+// 它是 `blk` 唯一会【写盘面】的子命令，所以风险等级不在顶层命令表里（那会把
+// list/rd/gpt/swap 一起变成需确认），而是在 handler 内用
+// kshell_v2::confirm_subcommand("blk wt") 做子命令级二次确认。
+//
+// 安全门（任一不满足即返回，一个字节都不写）：
+//   ① part_first 处是 Linux swap 头（magic "SWAPSPACE2" + version == 1）；
+//   ② GPT 里存在 first_lba == part_first 的项，用它的 last_lba 算分区块数；
+//   ③ rel_lba * lbs >= 4096（首 4096 字节是 swap 头，永不写）；
+//   ④ rel_lba + count <= 分区块数；
+//   ⑤ 绝对区间不越出 gendisk 容量（块层自己也会拦，这里提前拒，证据更清楚）。
+//
+// 缓冲区复用规则：读原始内容 → 原地填图案 → 写 → 回读进同一缓冲 → 逐字节比对。
+// 这样「原始内容」只在第一次读后打印，之后缓冲被覆盖是有意的（省一次页分配）。
+
+constexpr uint64_t kWtMaxLbas = 64;   ///< 单次写上限（LBA 数）；与 blk rd 的读上限对齐
+/// 图案：15 字节（sizeof 含 NUL），循环填满目标区间。任务书写的「16 字节」按
+/// 字面串长度落地 —— 汇总行要求的 pattern hex 就是这 15 字节的 30 个字符。
+constexpr char     kWtPattern[] = "SPARROWOS-BLK01";
+constexpr uint32_t kWtPatternBytes = sizeof(kWtPattern) - 1;
+
+/// 字节序列 → 大写十六进制（out 需 2*n+1 字节）。返回写出的字符数。
+uint32_t bytes_to_hex_upper(const uint8_t* p, uint32_t n, char* out)
+{
+    static const char kHex[] = "0123456789ABCDEF";
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        out[k++] = kHex[(p[i] >> 4) & 0xF];
+        out[k++] = kHex[p[i] & 0xF];
+    }
+    out[k] = '\0';
+    return k;
+}
+
+/// 读分区前 >=4096 字节校验 swap 头。ok=false 表示「读都失败」（已打印原因）；
+/// ok=true 时 magic/version 由调用方判定并决定怎么拒绝。
+struct swap_probe_t {
+    bool     ok;
+    bool     magic;
+    uint32_t version;
+};
+
+swap_probe_t probe_swap_header(kblk::block_device& dev, uint64_t first_lba,
+                               uint32_t lbs, exec_log_slice& out, const char* who)
+{
+    swap_probe_t r{false, false, 0};
+    const uint64_t count = (kSwapProbeBytes + lbs - 1) / lbs;
+    const uint64_t bytes = count * (uint64_t)lbs;
+    const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
+
+    KURD_t kurd{};
+    phyaddr_t pa = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
+                                             page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+        out.print(klog::level::ERROR, "[ERROR] %s: page alloc failed (%llu bytes)\n",
+                  who, (unsigned long long)alloc_bytes);
+        return r;
+    }
+    kblk::status st = dev.read(first_lba, count, kblk::pbuf_t{pa, bytes});
+    if (st != kblk::status::ok) {
+        out.print(klog::level::ERROR, "[ERROR] %s: swap header read: %s\n",
+                  who, kblk::status_name(st));
+        (void)FreePagesAllocator::free(pa, alloc_bytes);
+        return r;
+    }
+
+    const uint8_t* buf = (const uint8_t*)PHYACC_VA(pa);
+    static const char kMagic[] = "SWAPSPACE2";
+    bool magic_ok = true;
+    for (uint32_t i = 0; i < 10; ++i) {
+        if (buf[kSwapMagicOffset + i] != (uint8_t)kMagic[i]) { magic_ok = false; break; }
+    }
+    r.ok = true;
+    r.magic = magic_ok;
+    r.version = le32(buf + kSwapVersionOffset);
+    (void)FreePagesAllocator::free(pa, alloc_bytes);
+    return r;
+}
+
+/// `blk wt <ctrl> <ns> <part_first_lba> <rel_lba> <count>` —— swap 分区写入 + 回读。
+void blk_wt(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 7) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: blk wt <ctrl_index> <ns_index> <part_first_lba> "
+                  "<rel_lba> <count>\n");
+        return;
+    }
+    uint64_t ctrl_i = 0, ns_i = 0, part_first = 0, rel = 0, count = 0;
+    if (!token_to_uint64(line->tokens[2], &ctrl_i) ||
+        !token_to_uint64(line->tokens[3], &ns_i) ||
+        !token_to_uint64(line->tokens[4], &part_first) ||
+        !token_to_uint64(line->tokens[5], &rel) ||
+        !token_to_uint64(line->tokens[6], &count)) {
+        out.print(klog::level::ERROR, "[ERROR] blk wt: all args must be numbers\n");
+        return;
+    }
+    if (count == 0 || count > kWtMaxLbas) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] blk wt: count must be 1..%llu\n",
+                  (unsigned long long)kWtMaxLbas);
+        return;
+    }
+
+    kblk::gendisk* d = find_disk(out, ctrl_i, ns_i, "blk wt");
+    if (d == nullptr) return;
+    const kblk::limits& lim = d->get_limits();
+    if (lim.logical_block_size == 0) {
+        out.print(klog::level::ERROR, "[ERROR] blk wt: device not ready (lbs=0)\n");
+        return;
+    }
+    const uint32_t lbs = lim.logical_block_size;
+    kblk::block_device dev = d->whole();
+
+    // ── 安全门 ①：分区首部必须是 Linux swap 头 ──
+    swap_probe_t sp = probe_swap_header(dev, part_first, lbs, out, "blk wt");
+    if (!sp.ok) return;
+    if (!sp.magic || sp.version != 1u) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] blk wt: refused: no linux swap header at lba=%llu "
+                  "(magic=%s version=%u)\n",
+                  (unsigned long long)part_first, sp.magic ? "ok" : "missing",
+                  (unsigned)sp.version);
+        return;
+    }
+
+    // ── 安全门 ②：GPT 项反查分区大小（first_lba 必须精确命中）──
+    kblk::gpt::table t{};
+    kblk::status gst = kblk::status::ok;
+    if (!kblk::gpt::parse(dev, t, gst)) {
+        out.print(klog::level::ERROR, "[ERROR] blk wt: gpt parse: %s (%s)\n",
+                  kblk::status_name(gst), t.why != nullptr ? t.why : "-");
+        return;
+    }
+    uint64_t part_lbas = 0;
+    for (uint32_t i = 0; i < t.count; ++i) {
+        if (t.entries[i].first_lba != part_first) continue;
+        if (t.entries[i].last_lba < part_first) break;   // 坏项：区间反向
+        part_lbas = t.entries[i].last_lba - part_first + 1;
+        break;
+    }
+    if (part_lbas == 0) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] blk wt: refused: no GPT entry with first_lba=%llu\n",
+                  (unsigned long long)part_first);
+        return;
+    }
+
+    // ── 安全门 ③：首 4096 字节是 swap 头，永不写 ──
+    if (rel > (~(uint64_t)0) / (uint64_t)lbs || rel * (uint64_t)lbs < kSwapProbeBytes) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] blk wt: refused: rel_lba=%llu lands inside the first "
+                  "4096 bytes (swap header)\n", (unsigned long long)rel);
+        return;
+    }
+    // ── 安全门 ④：区间不越出分区 ──
+    if (rel + count > part_lbas) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] blk wt: refused: rel=%llu count=%llu exceeds part_lbas=%llu\n",
+                  (unsigned long long)rel, (unsigned long long)count,
+                  (unsigned long long)part_lbas);
+        return;
+    }
+    const uint64_t abs_lba = part_first + rel;
+    // ── 安全门 ⑤：绝对区间不越出 gendisk 容量 ──
+    if (abs_lba + count > d->capacity_lbas()) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] blk wt: refused: abs_lba=%llu count=%llu exceeds capacity=%llu\n",
+                  (unsigned long long)abs_lba, (unsigned long long)count,
+                  (unsigned long long)d->capacity_lbas());
+        return;
+    }
+
+    // 写入前最后一道：子命令级二次确认（顶层命令表里 blk 仍是 SAFE）。
+    if (!kshell_v2::confirm_subcommand("blk wt")) {
+        out.print(klog::level::WARNING, "[blk wt] denied; nothing written\n");
+        return;
+    }
+
+    const uint64_t bytes = count * (uint64_t)lbs;
+    const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
+    KURD_t kurd{};
+    phyaddr_t pa = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
+                                             page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] blk wt: page alloc failed (%llu bytes)\n",
+                  (unsigned long long)alloc_bytes);
+        return;
+    }
+    uint8_t* buf = (uint8_t*)PHYACC_VA(pa);
+
+    // ── 步骤 2：先读原始内容（写前证据：必须与图案不同）──
+    kblk::status st = dev.read(abs_lba, count, kblk::pbuf_t{pa, bytes});
+    if (st != kblk::status::ok) {
+        out.print(klog::level::ERROR, "[ERROR] blk wt: pre-read: %s\n",
+                  kblk::status_name(st));
+        (void)FreePagesAllocator::free(pa, alloc_bytes);
+        return;
+    }
+    out.print(klog::level::INFO,
+              "blk wt: ctrl=%llu ns=%llu part_first=%llu rel=%llu count=%llu "
+              "abs_lba=%llu lbs=%u bytes=%llu\n",
+              (unsigned long long)ctrl_i, (unsigned long long)ns_i,
+              (unsigned long long)part_first, (unsigned long long)rel,
+              (unsigned long long)count, (unsigned long long)abs_lba,
+              (unsigned)lbs, (unsigned long long)bytes);
+
+    char hex[2 * 64 + 1];
+    const uint32_t dump = (bytes < 32u) ? (uint32_t)bytes : 32u;
+    bytes_to_hex_upper(buf, dump, hex);
+    out.print(klog::level::INFO, "original: %s\n", hex);
+
+    // ── 步骤 3：构造图案（循环填满 count*lbs 字节）──
+    for (uint64_t i = 0; i < bytes; ++i) {
+        buf[i] = (uint8_t)kWtPattern[i % kWtPatternBytes];
+    }
+    char phex[2 * kWtPatternBytes + 1];
+    bytes_to_hex_upper((const uint8_t*)kWtPattern, kWtPatternBytes, phex);
+    out.print(klog::level::INFO, "pattern: %s (len=%u, repeated)\n",
+              phex, (unsigned)kWtPatternBytes);
+
+    // ── 步骤 4：写入 ──
+    st = dev.write(abs_lba, count, kblk::pbuf_t{pa, bytes});
+    if (st != kblk::status::ok) {
+        out.print(klog::level::ERROR, "[ERROR] blk wt: write: %s\n",
+                  kblk::status_name(st));
+        (void)FreePagesAllocator::free(pa, alloc_bytes);
+        return;
+    }
+
+    // ── 步骤 5：回读同一区间（复用缓冲）并逐字节比对 ──
+    st = dev.read(abs_lba, count, kblk::pbuf_t{pa, bytes});
+    if (st != kblk::status::ok) {
+        out.print(klog::level::ERROR, "[ERROR] blk wt: readback: %s\n",
+                  kblk::status_name(st));
+        (void)FreePagesAllocator::free(pa, alloc_bytes);
+        return;
+    }
+    bytes_to_hex_upper(buf, dump, hex);
+    out.print(klog::level::INFO, "readback: %s\n", hex);
+
+    const uint64_t kNone = ~(uint64_t)0;
+    uint64_t bad = kNone;
+    for (uint64_t i = 0; i < bytes; ++i) {
+        if (buf[i] != (uint8_t)kWtPattern[i % kWtPatternBytes]) { bad = i; break; }
+    }
+    if (bad == kNone) {
+        out.print(klog::level::INFO, "verify=PASS\n");
+    } else {
+        out.print(klog::level::ERROR, "verify=FAIL at off=%llu\n",
+                  (unsigned long long)bad);
+    }
+
+    // ── 步骤 6：复查 swap 头（走与安全门①相同的检查）──
+    swap_probe_t sp2 = probe_swap_header(dev, part_first, lbs, out, "blk wt(recheck)");
+    const bool intact = sp2.ok && sp2.magic && sp2.version == 1u;
+    out.print(intact ? klog::level::INFO : klog::level::ERROR,
+              "swap_header=%s\n", intact ? "intact" : "BROKEN");
+
+    // ── 步骤 7：机器可读汇总（宿主侧按此行对照）──
+    out.print(klog::level::INFO,
+              "blk wt: ctrl=%llu ns=%llu part_first=%llu rel=%llu count=%llu "
+              "abs_lba=%llu bytes=%llu pattern=%s verify=%s swap_header=%s\n",
+              (unsigned long long)ctrl_i, (unsigned long long)ns_i,
+              (unsigned long long)part_first, (unsigned long long)rel,
+              (unsigned long long)count, (unsigned long long)abs_lba,
+              (unsigned long long)bytes, phex,
+              (bad == kNone) ? "PASS" : "FAIL",
+              intact ? "intact" : "BROKEN");
+
+    (void)FreePagesAllocator::free(pa, alloc_bytes);
+}
+
 KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: blk <list|rd|gpt|swap ...>\n"
+                  "[ERROR] Usage: blk <list|rd|gpt|swap|wt ...>\n"
                   "        blk list\n"
                   "        blk rd <ctrl_index> <ns_index> <lba> <count>\n"
                   "        blk gpt <ctrl_index> <ns_index>\n"
-                  "        blk swap <ctrl_index> <ns_index> <first_lba>\n");
+                  "        blk swap <ctrl_index> <ns_index> <first_lba>\n"
+                  "        blk wt <ctrl_index> <ns_index> <part_first_lba> <rel_lba> "
+                  "<count>   (DANGEROUS)\n");
         return KURD_t{};
     }
     if (tok_is(line->tokens[1], "list")) {
@@ -404,6 +681,8 @@ KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
         blk_gpt(line, out);
     } else if (tok_is(line->tokens[1], "swap")) {
         blk_swap(line, out);
+    } else if (tok_is(line->tokens[1], "wt")) {
+        blk_wt(line, out);
     } else {
         out.print(klog::level::ERROR, "[ERROR] blk: unknown subcommand\n");
     }
@@ -411,7 +690,9 @@ KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
 }
 
 const kshell_v2_cmd_t g_blk_v2_command_table[] = {
-    {"blk", "Block device read-only commands <list|rd|gpt|swap>",
+    // 顶层仍是 SAFE：list/rd/gpt/swap 只读，不能被一起拖进确认流程。
+    // 唯一会写盘面的 `wt` 在 handler 内走 kshell_v2::confirm_subcommand 二次确认。
+    {"blk", "Block device commands <list|rd|gpt|swap|wt> (wt is DANGEROUS)",
         cmd_blk, command_risk_level_t::SAFE, false},
 };
 

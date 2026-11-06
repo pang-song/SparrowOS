@@ -186,6 +186,13 @@ public:
     static KURD_t command_register(const kshell_v2_cmd_t* cmd);
     static KURD_t command_unregister(const char* name);
 
+    // ── 对外接口 ④：子命令级危险确认 ──
+    //   顶层命令登记为 SAFE、只有个别子动作会写盘/改状态时（如 `blk wt`），
+    //   由 handler 在动手前自行调用。提示 emit / 前端问询 / 拒绝计数与顶层
+    //   危险命令走同一条路径（execute() 的 DANGEROUS 分支），前端无需区分。
+    //   返回 true = 已确认；false = 被拒（handler 必须立即返回、不得执行写入）。
+    static bool confirm_subcommand(const char* name);
+
 private:
     // ── 会话生命周期 ──
     static bool  ensure_ready();             // 懒初始化（幂等）：建命令树 / 绑会话环 / 归零计数

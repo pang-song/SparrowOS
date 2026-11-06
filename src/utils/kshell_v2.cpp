@@ -355,6 +355,25 @@ bool kshell_v2::confirm_dangerous(const kshell_v2_cmd_t* cmd)
     return s_front->confirm(s_front->in_ctx, cmd->name);
 }
 
+bool kshell_v2::confirm_subcommand(const char* name)
+{
+    // 与 execute() 的 DANGEROUS 分支逐字同构：先把「策略中立」的提示作为一小段
+    // run 送出去（入档 + 通知前端），再取回答，最后重置切片继续跑本命令。
+    // 这么写的原因：确认问询必须是独立的同步点，否则前端无法把回答与下一条命令分开。
+    if (!s_slice) return false;
+    s_slice->print(klog::level::WARNING,
+                   "[kshell_v2] DANGEROUS: %s — awaiting confirmation",
+                   name != nullptr ? name : "(subcommand)");
+    commit_and_emit();
+    if (s_ring) s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+    else        s_slice->reset(0);
+
+    kshell_v2_cmd_t cmd{};
+    cmd.name = name;
+    if (!confirm_dangerous(&cmd)) { ++s_stats.denied; return false; }
+    return true;
+}
+
 // ── 输出两段 ──
 void kshell_v2::commit_and_emit()
 {
