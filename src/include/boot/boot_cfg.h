@@ -73,7 +73,8 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.uart", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    // ── panic 世界：全量转储目标卷（panic 自己从文本解析）──
+    // ── panic 世界：转储行为总闸 / 全量转储目标卷（panic 自己从文本解析）──
+    { "panic.dump", BOOT_CFG_VAL_U64, BOOT_CFG_OWNER_PANIC },
     { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_PANIC },
 };
 inline constexpr uint32_t BOOT_CFG_SCHEMA_COUNT =
@@ -154,6 +155,11 @@ struct boot_cfg_t {
     bool        init_log_uart;
     bool        init_log_gop;    // init.log.gop：init_printk 的 GOP 文本后端
     uint8_t     panic_mvp;       // panic.mvp：冒烟场景 0=关 1=kernel_start(BSP独舞) 2=AP已落地 3=线程中 4=AP线程中
+    // panic.dump：panic.elf 的转储行为总闸。
+    //   0 = 不转储（默认，panic 只走串口/屏幕出口）
+    //   1 = 全量物理 DRAM 转储（当前唯一实现的档位）
+    //   >1 = 预留：将来若圈定专门转储范围再加；当前 schema 直接判非法、保持默认 0。
+    uint8_t     panic_dump_mode;
     // panic.elf 全量内存转储目标卷（RavenFS volume UUID 文本；空串 = 未配置）
     char        panic_dump_target_uuid[BOOT_CFG_UUID_STR_MAX + 1];
     // pt.ring_shift：每处理器 PT 环大小 = 128 KiB << pt_ring_shift（0..16）
@@ -190,6 +196,7 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .init_log_uart = true,   // = 编译期 INIT_LOG_UART；TCG 取证依赖串口，默认不改
     .init_log_gop = false,
     .panic_mvp = 0,
+    .panic_dump_mode = 0,   // 默认不转储：落盘是重操作，必须显式开启
     .panic_dump_target_uuid = { 0 },
     .pt_ring_shift = 0,
 };

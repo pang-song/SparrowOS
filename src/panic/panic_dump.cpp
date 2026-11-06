@@ -4,6 +4,8 @@
  * 执行体（ELF 布局 / 段白名单 / note 落盘顺序 / 1 MiB 分片）全在
  * `src/utils/fullmemdump.cpp`，本文件**不重复任何一条**。这里只做四件事：
  *
+ *   ⓪ 闸门零：/boot.cfg 的 `panic.dump` 档位（0 = 不转储；1 = 全量）。
+ *      这是"要不要转"的总闸；后面的闸门都只回答"能不能转"。
  *   ① 闸门：大栈 / 纯物理视图 / 物理访问窗 / 已挂载卷，四样缺一样就记原因
  *      返回 false —— panic 的串口/屏幕出口必须先活着，转储是"能转就转"。
  *   ② note 静态部分：从 bbs 搬 CPU 拓扑、GS 复合体基址、kernel 四段。
@@ -67,6 +69,21 @@ bool run(panic_bbs_t* bbs)
     }
     uint8_t target_uuid[16];
     g_report.configured = panic_boot_cfg_target_uuid(target_uuid) ? 1u : 0u;
+
+    // ── 闸门零：/boot.cfg 的 panic.dump 总闸（默认 0 = 不转储）──
+    //   >1 是预留档位：schema 目前把它判非法、保持默认 0，所以正常到不了这里；
+    //   仍在此显式挡住，防止将来 schema 放宽后忘了定义新档位就误跑全量。
+    const uint8_t mode = panic_boot_cfg_dump_mode();
+    g_report.mode = mode;
+    if (mode == 0) {
+        panic_log::printk("panic_dump: off (panic.dump=0)\n");
+        return false;
+    }
+    if (mode != 1) {
+        panic_log::printk("panic_dump: off (panic.dump=%u unsupported)\n",
+                          (unsigned)mode);
+        return false;
+    }
 
     // ── 闸门一：大业务栈 ──
     //   RavenFS 的写路径（extent RMW、8 KiB 片缓冲、B+tree 节点）是按大栈

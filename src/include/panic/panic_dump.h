@@ -20,6 +20,8 @@
 //   · note 静态部分     ← bbs：CPU 拓扑 / GS 复合体 / kernel 四段
 //
 // 前提（缺一不可，缺了就只降级并说清原因，绝不 halt）：
+//   0. /boot.cfg 的 `panic.dump` 档位：0 = 不转储（默认）；1 = 全量；
+//      >1 预留（schema 目前直接判非法，保持默认 0）。
 //   1. 大业务栈在（512 KiB）—— 写路径的 B+tree RMW/片缓冲按大栈设计；
 //   2. bbs 交接了纯净物理视图，且物理访问窗覆盖 [0, dram_top)；
 //   3. panic_rfs 已挂载目标卷。
@@ -39,7 +41,7 @@ struct report {
     uint8_t  configured;    ///< bbs 交接了非零目标卷 UUID
     uint8_t  attempted;     ///< 真的调用了 fullmemdump
     uint8_t  ok;            ///< fullmemdump 返回 0（note 已落盘 = 完成）
-    uint8_t  reserved0;
+    uint8_t  mode;          ///< /boot.cfg 的 panic.dump 档位（0 = 未开启）
     int32_t  rc;            ///< fullmemdump 返回值（0 / 负 -RC_ERR_*）
     uint32_t segs;          ///< 落盘的 PT_LOAD 段数
     uint32_t reserved1;

@@ -208,13 +208,14 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
     {
         const boot_cfg_stat* cs = panic_boot_cfg_stat();
         panic_log::printk("boot.cfg: pa=0x%lx size=%u status=%s applied=%u "
-                          "foreign=%u unknown=%u invalid=%u line=%u\n",
+                          "foreign=%u unknown=%u invalid=%u line=%u dump=%u\n",
                           (unsigned long)bbs->boot_cfg_pa,
                           (unsigned)bbs->boot_cfg_size,
                           text_cfg_status_name((text_cfg_status)cs->status),
                           (unsigned)cfg_applied, (unsigned)cs->foreign,
                           (unsigned)cs->unknown, (unsigned)cs->invalid,
-                          (unsigned)cs->err_line);
+                          (unsigned)cs->err_line,
+                          (unsigned)panic_boot_cfg_dump_mode());
     }
 
     // ── 页框级 MM：在 init 交接的 mem_map 上重建账本 ──

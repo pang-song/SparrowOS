@@ -189,6 +189,25 @@ IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 16 MiB 堆 → MMU 
 
 ## 5. 转储执行体：`src/utils/fullmemdump.cpp`
 
+### 5.0 转储闸门：`/boot.cfg` 的 `panic.dump`
+
+**要不要转**由配置决定，**能不能转**才由运行期闸门决定。前者是业务策略，
+后者是取证路径的降级条件，两者不混。
+
+| 值 | 语义 |
+|---|---|
+| `0` | 不转储（编译期默认；panic 只走串口/屏幕出口） |
+| `1` | 全量物理 DRAM 转储（当前唯一实现的档位） |
+| `>1` | 预留：将来圈定专门转储范围时再定义；schema 目前直接判非法、保持默认 0 |
+
+- 键登记：`src/include/boot/boot_cfg.h` 的 `BOOT_CFG_SCHEMA`，owner = PANIC；
+- 解析/落地：`src/utils/boot_cfg_core.cpp` 的 `apply_entry`（三端共享）；
+- 消费点：`src/panic/panic_boot_cfg.cpp` 暴露 `panic_boot_cfg_dump_mode()`，
+  `panic_dump::run()` 的第一步判它；未开启时打 `panic_dump: off (panic.dump=0)`
+  并直接返回，后面的大栈/物理视图/窗口/卷闸门一概不跑。
+- `panic.dump=0` 时 `panic_rfs` 仍做只读挂载探测（不写盘）：它证明目标卷
+  与文本 UUID 链路可用，是取证面的一部分，不属于"转储"本身。
+
 ### 5.1 为什么是"物理视图 ELF core"
 
 复刻 QEMU `dump-guest-memory(paging=false)` 的契约，下游工具零改动：
@@ -347,8 +366,9 @@ pid 3 的 shootdown：5 个目标赶不上 → 500 ms 全局 deadline → panic
 
 | 档位 | 场景 | 判据 |
 |---|---|---|
-| TCG | `panic.mvp=1`（kernel_start） | 串口出现完整 panic.elf 摘要 + 转储 rc=0 |
-| KVM | `panic.mvp=1/2/3/4` | 同上；`##KSH_READY##` 前 |
+| TCG | `panic.mvp=1` + `panic.dump=1`（kernel_start） | 串口出现完整 panic.elf 摘要 + 转储 rc=0 |
+| TCG | `panic.mvp=1` + `panic.dump=0` | `panic_dump: off (panic.dump=0)`，不调 fullmemdump、不写盘 |
+| KVM | `panic.mvp=1/2/3/4` + `panic.dump=1` | 同上；`##KSH_READY##` 前 |
 | 真机 | 实拍 | `vmcore-inspect` 判 complete=YES；`.core` 可 gdb；PT 环可解 |
 
 ---

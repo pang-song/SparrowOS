@@ -194,6 +194,15 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
         return true;
     }
 
+    // ── panic 世界：转储行为总闸 ──
+    // 目前只有 0（不转储）/ 1（全量转储）两档；>1 是预留档位，尚未定义语义，
+    // 按非法值丢弃（保持默认 0 = 不转储），不猜用户意图。
+    if (text_cfg_key_is(e, "panic.dump")) {
+        if (!text_cfg_u64(e, &u) || u > 1) return false;
+        out->panic_dump_mode = (uint8_t)u;
+        return true;
+    }
+
     // ── panic 世界：全量转储目标卷（panic 自己从同一份文本解析）──
     if (text_cfg_key_is(e, "panic.dump.target_volume_uuid")) {
         if (e->val_len > BOOT_CFG_UUID_STR_MAX) return false;

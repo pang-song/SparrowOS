@@ -6,7 +6,8 @@
 // 本文件只做三件事：
 //   ① 校验 bbs 里的 PA/size 是否落在 panic 物理访问窗内；
 //   ② 调 boot_cfg_apply_text(owner = PANIC)；
-//   ③ 把 `panic.dump.target_volume_uuid` 文本交给 util/uuid 解析。
+//   ③ 把 `panic.dump.target_volume_uuid` 文本交给 util/uuid 解析；
+//   ④ 暴露 `panic.dump` 转储档位（0 = 不转储 / 1 = 全量），供 panic_dump 闸门。
 // 全程无堆、无输出、无异常；失败只回默认，不 halt。
 // ════════════════════════════════════════════════════════════════
 #include "panic/panic_boot_cfg.h"
@@ -59,4 +60,9 @@ bool panic_boot_cfg_target_uuid(uint8_t out[16])
     if (out == nullptr) return false;
     if (g_panic_boot_cfg.panic_dump_target_uuid[0] == '\0') return false;
     return uuid::parse_text(g_panic_boot_cfg.panic_dump_target_uuid, out);
+}
+
+uint8_t panic_boot_cfg_dump_mode()
+{
+    return g_panic_boot_cfg.panic_dump_mode;
 }
