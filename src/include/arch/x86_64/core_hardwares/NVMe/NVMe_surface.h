@@ -252,6 +252,14 @@ public:
         uint16_t qid,
         NVMe::command::submit_command_common cmd
     );
+    /**
+     * 当前 CPU 应使用的 I/O 提交队列号。
+     *
+     * 「一核一 SQ」的理想是 cpu_id + 1，但控制器授予的队列数可能少于 CPU 数
+     * （客户端盘常见），或因创建失败留下空洞。队列管理在类内，提交路径
+     * （含 io_fdw 的静态辅助函数）需要这个选择，故公开为只读查询。
+     */
+    uint16_t pick_submit_qid() const;
     NVMe_Controller(vaddr_t ecam);
     static KURD_t device_init(NVMe_Controller* dev);
     KURD_t offline(uint64_t flags);

@@ -45,8 +45,7 @@ static void
 submit_to_io_queue(NVMe_Controller* ctrl,
                    NVMe::command::submit_command_common cmd)
 {
-    uint32_t cpu_id = fast_get_processor_id();
-    uint16_t qid    = cpu_id + 1;
+    uint16_t qid = ctrl->pick_submit_qid();
     ctrl->cmd_submit_and_process(qid, cmd);
 }
 

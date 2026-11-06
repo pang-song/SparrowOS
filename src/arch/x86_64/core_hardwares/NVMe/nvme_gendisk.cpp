@@ -68,12 +68,8 @@ void NVMe_gendisk::configure(NVMe_Controller* ctrl, uint32_t nsid,
 uint16_t NVMe_gendisk::pick_qid() const
 {
     if (ctrl_ == nullptr) return 0;
-    // 一核一 SQ 的既有布局：qid 0 是 Admin，I/O 从 1 起。
-    uint32_t qid = fast_get_processor_id() + 1;
-    // 兜底：迁移到的核超出控制器实际创建的 I/O 队列数时落到 SQ 1。
-    // 这不是「粘住某队列」，只是让跨核片仍然有队列可走。
-    if (qid >= ctrl_->sq_count) qid = 1;
-    return (uint16_t)qid;
+    // 队列选择下沉到控制器：cpu+1 → 按控制器授予的队列数裁剪 → 跳过未创建的洞。
+    return ctrl_->pick_submit_qid();
 }
 
 kblk::gendisk* NVMe_Controller::get_gendisk(uint32_t ns_index)

@@ -7,6 +7,7 @@
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
 #include <log/printk.h>
+#include <arch/x86_64/cpuid_intel.h>   // fast_get_processor_id()（pick_submit_qid）
 #include "Scheduler/kthread_abi.h"
 
 extern uint32_t logical_processor_count;
@@ -212,8 +213,24 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
         return r;
     }
 
-    // ---- 2. 创建 I/O CQ (qid 1..iocq_count) ----
-    for (uint16_t qid = 1; qid <= iocq_count; qid++) {
+    // Set Features – Number of Queues 的完成 DW0 回报**实际授予数**（0's based）：
+    //   bits 15:0  = NSQR（已分配的 I/O SQ 数 - 1）
+    //   bits 31:16 = NCQR（已分配的 I/O CQ 数 - 1）
+    // 控制器可以少于请求（客户端盘常见，如 16 个 I/O 队列 vs 22 个逻辑核）。
+    // 必须按授予数创建：否则 sq_count 会虚高，提交路径把命令投到从未创建的
+    // 队列（sq_ring == 0）——实体机上就是写空指针 / 等待永不完成的谓词。
+    const uint32_t grant_dw   = (uint32_t)r.fields.cmd_spcify;
+    uint32_t       granted_sq = (grant_dw & 0xFFFFu) + 1u;
+    uint32_t       granted_cq = (grant_dw >> 16) + 1u;
+    if (granted_sq > iosq_count) granted_sq = iosq_count;
+    if (granted_cq > iocq_count) granted_cq = iocq_count;
+    if (granted_sq == 0) granted_sq = 1;
+    if (granted_cq == 0) granted_cq = 1;
+    pr_info("[NVMe] queue grant: sq=%u cq=%u (requested sq=%u cq=%u)\n",
+            granted_sq, granted_cq, (uint32_t)iosq_count, (uint32_t)iocq_count);
+
+    // ---- 2. 创建 I/O CQ (qid 1..granted_cq) ----
+    for (uint16_t qid = 1; qid <= (uint16_t)granted_cq; qid++) {
         r = create_io_cq(qid, IO_CQ_ENTRY_COUNT, true);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
             pr_err("[NVMe] create_io_cq qid=%u failed\n", (uint32_t)qid);
@@ -222,9 +239,9 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
         pr_info("[NVMe] CQ %u created\n", (uint32_t)qid);
     }
 
-    // ---- 3. 创建 I/O SQ (sqid 1..iosq_count), round-robin -> CQ ----
-    for (uint16_t sqid = 1; sqid <= iosq_count; sqid++) {
-        uint16_t cqid = ((sqid - 1) % iocq_count) + 1;
+    // ---- 3. 创建 I/O SQ (sqid 1..granted_sq), round-robin -> CQ ----
+    for (uint16_t sqid = 1; sqid <= (uint16_t)granted_sq; sqid++) {
+        uint16_t cqid = (uint16_t)(((sqid - 1) % granted_cq) + 1);
 
         r = create_io_sq(sqid, IO_SQ_ENTRY_COUNT, cqid,
                           NVMe::cmd::sq_prio::HIGH);
@@ -235,8 +252,33 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
         pr_info("[NVMe] SQ %u (->CQ %u) created\n", (uint32_t)sqid, (uint32_t)cqid);
     }
 
+    // 数组下标上界跟着「实际授予」收缩：pick_submit_qid() / 旧路径都靠
+    // sq_count 判断队列是否存在。创建失败留下的洞由 pick_submit_qid 的
+    // sq_ring 检查兜住。
+    this->sq_count = (uint16_t)(granted_sq + 1);
+    this->cq_count = (uint16_t)(granted_cq + 1);
+
     pr_info("[NVMe] io_queue_init done\n");
     return NVMe::command_result_t{};
+}
+
+// ============================================================
+// pick_submit_qid：选一个「确实存在」的 I/O 提交队列
+// ============================================================
+uint16_t NVMe_Controller::pick_submit_qid() const
+{
+    // 没有 I/O 队列（只有 Admin）：返回 1，让 try_cmd_submit 的 sq_ring==0
+    // 检查把它当成「不可用」拒绝，绝不落到 qid 0 的 Admin 队列上。
+    if (sq_count <= 1) return 1;
+
+    uint32_t qid = fast_get_processor_id() + 1;
+    if (qid >= sq_count) qid = (uint32_t)sq_count - 1;
+
+    // 向下回退到第一个已建好的队列（协商裁剪或创建失败会留洞）。
+    while (qid > 1 &&
+           (sqs[qid].sq_ring == 0 || sqs[qid].num_of_entries == 0))
+        --qid;
+    return (uint16_t)qid;
 }
 
 // ============================================================

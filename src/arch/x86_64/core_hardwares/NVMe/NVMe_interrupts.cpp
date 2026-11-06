@@ -105,6 +105,11 @@ bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command
                                      uint16_t& cid_out)
 {
     sq_complex_t& sq = sqs[qid];
+
+    // 队列未创建（协商裁剪或创建失败留下的洞）：按「不可用」失败，不碰 SQ 环。
+    // 实体机上 sq_ring==0 时 PHYACC_VA(0) 会落到主窗口基址，写进去就是灾难。
+    if (sq.sq_ring == 0 || sq.num_of_entries == 0) return false;
+
     auto* sq_ring = (NVMe::command::submit_command_common*)PHYACC_VA(sq.sq_ring);
 
     uint16_t new_tail;

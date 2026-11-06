@@ -112,8 +112,7 @@ KURD_t NVMe_Controller::read(BlockDevice* dev, pbuf_t buf,LBA_interval_t interva
         prp_root.prp1, prp_root.prp2);
 
     // ---- 9. 提交到 I/O 队列 ----
-    uint32_t cpu_id = fast_get_processor_id();
-    uint16_t qid    = cpu_id + 1;
+    uint16_t qid = ctrl->pick_submit_qid();
     ctrl->cmd_submit_and_process(qid, cmd);
 
     // ---- 10. 清理 PRP ----
@@ -206,8 +205,7 @@ KURD_t NVMe_Controller::write(BlockDevice* dev, pbuf_t buf,LBA_interval_t interv
         prp_root.prp1, prp_root.prp2);
 
     // ---- 9. 提交 ----
-    uint32_t cpu_id = fast_get_processor_id();
-    uint16_t qid    = cpu_id + 1;
+    uint16_t qid = ctrl->pick_submit_qid();
 
     ctrl->cmd_submit_and_process(qid, cmd);
 
@@ -267,8 +265,7 @@ KURD_t NVMe_Controller::compare(BlockDevice* dev, pbuf_t buf,LBA_interval_t inte
         nsid, interval.start, (uint16_t)(count - 1),
         prp_root.prp1, prp_root.prp2);
 
-    uint32_t cpu_id = fast_get_processor_id();
-    uint16_t qid    = cpu_id + 1;
+    uint16_t qid = ctrl->pick_submit_qid();
 
     ctrl->cmd_submit_and_process(qid, cmd);
 
