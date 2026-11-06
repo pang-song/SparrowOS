@@ -23,7 +23,9 @@
 
 kblk::issue_result NVMe_gendisk::try_queue_one(kblk::bio& b, kblk::piece& p)
 {
-    if (ctrl_ == nullptr || ctrl_->state != NVMe::CTRL_READY)
+    // 锁外快检（真正的权威判据在 try_cmd_submit 的 sq_lock 内）。
+    // 这里只是尽早把已进入拆除流程的控制器挡在 PRP 分配之前。
+    if (ctrl_ == nullptr || ctrl_->get_state() != NVMe::CTRL_READY)
         return kblk::issue_result::rejected;
 
     const uint16_t qid = pick_qid();

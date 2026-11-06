@@ -7,10 +7,25 @@ class NVMe_Controller;
 namespace NVMe {
     constexpr uint64_t entry_block_token = ~0ull;
 
+    /*
+     * kernel.elf 控制器生命周期状态（见 Docs/Drivers/NVMe/ctrl_state_machine.mmd）。
+     *
+     *   UNINIT --device_init--> ENABLING --ok--> READY --offline--> OFFLINING --> UNINIT
+     *                                   └--fail--> UNINIT     READY --shutdown--> SHUTTING_DOWN --> SHUTDOWN
+     *
+     * OFFLINING / SHUTTING_DOWN 是瞬态：同一控制器只允许一个拆除者（CAS 进入）。
+     * SHUTDOWN 是 kernel.elf 内的终态 latch（只允许 shutdown 幂等自环），
+     * 但硬件是否可复活由跨映像的 init.elf / panic.elf 各自按寄存器判断。
+     * CTRL_FAULT 目前不在 kernel.elf 状态机里建模（无入度/出度），保留枚举值
+     * 供 init.elf 的错误分支继续使用。
+     */
     enum ctrl_state_t : uint8_t {
         CTRL_UNINIT,
         CTRL_ENABLING,
         CTRL_READY,
+        CTRL_OFFLINING,
+        CTRL_SHUTTING_DOWN,
+        CTRL_SHUTDOWN,
         CTRL_FAULT,
     };
     /*
@@ -376,6 +391,18 @@ namespace DEVICES_locs {
                 constexpr uint16_t bytes_exceed_seg_capacity = 4;
                 constexpr uint16_t entries_exceed_capacity = 5;
                 constexpr uint16_t alloc_fail = 6;
+            }
+        }
+        constexpr uint8_t Shutdown = 15;
+        namespace shutdown_results {
+            namespace fail_reasons {
+                constexpr uint16_t not_ready = 0;                  // 控制器不在 READY
+                constexpr uint16_t busy = 1;                       // 另一个 offline/shutdown 正在进行
+                constexpr uint16_t drain_timeout = 2;              // 排空 5s 硬上限超时
+                constexpr uint16_t io_queue_delete_fail = 3;       // Delete I/O SQ/CQ 失败
+                constexpr uint16_t shst_timeout = 4;               // 等 SHST=10b && ST=0 超时
+                constexpr uint16_t controller_fatal = 5;           // CSTS.CFS=1
+                constexpr uint16_t controller_disable_timeout = 6; // 强制下 EN=0 后 RDY 未落 0
             }
         }
         constexpr uint8_t Offline = 0xff;

@@ -30,6 +30,34 @@ namespace NVMe {
         r.fields.cmd_spcify  = kurd_get_raw(kurd);
         return r;
     }
+
+    /*
+     * 控制器生命周期的原子访问（契约见 ctrl_state_machine.mmd）。
+     *
+     * state 是「读者多、写者少」的控制面变量：提交路径每笔命令读一次，
+     * 生命周期线程只在迁移时写。用 acquire/release 就够了——它保护的不是
+     * 数据区，而是「看到 READY 之后才能看到 READY 之前初始化的 sqs/cqs」。
+     *
+     * 迁移一律用 CAS：同一控制器只允许一个拆除者，且非法的并发迁移
+     * （READY→OFFLINING 与 READY→SHUTTING_DOWN 同时发生）只能有一个成功。
+     */
+    inline ctrl_state_t load_ctrl_state(const ctrl_state_t* p)
+    {
+        return static_cast<ctrl_state_t>(
+            __atomic_load_n(reinterpret_cast<const uint8_t*>(p), __ATOMIC_ACQUIRE));
+    }
+    inline void store_ctrl_state(ctrl_state_t* p, ctrl_state_t v)
+    {
+        __atomic_store_n(reinterpret_cast<uint8_t*>(p), static_cast<uint8_t>(v),
+                         __ATOMIC_RELEASE);
+    }
+    inline bool cas_ctrl_state(ctrl_state_t* p, ctrl_state_t expected, ctrl_state_t desired)
+    {
+        uint8_t e = static_cast<uint8_t>(expected);
+        return __atomic_compare_exchange_n(
+            reinterpret_cast<uint8_t*>(p), &e, static_cast<uint8_t>(desired),
+            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
 }
 
 struct NVMe_device_private {
@@ -76,6 +104,7 @@ private:
     vaddr_t ecam;
     uint32_t mps_shift;            // CC.MPS 固化（second_stage_init 配置后缓存）
     uint32_t max_transfer_bytes;   // MDTS 折算单次传输上限（MDTS=0 → 2MB）
+    uint32_t shutdown_timeout_us;  // max(Identify.RTD3E, 1s)，shutdown 等 SHST 的预算
 
     // 寄存器界面是纯二进制契约，唯一权威定义在 NVMe/base.h 的 NVMe::head_regs_t。
     // 此处只做类作用域别名：类内成员函数/友元继续写 head_regs_t，不重复定义布局，
@@ -158,6 +187,8 @@ private:
 
     void cq_dorbell_write(uint32_t qid, uint32_t value);
     void sq_dorbell_write(uint32_t qid, uint32_t value);
+    // 拆除前的 SQ 封口：逐 SQ 拿一次 sq_lock（见 ctrl_lifecycle_draft.md §3.3）
+    void seal_submission();
     MSIX_entry_t* msix_table;
     uint16_t max_msix_vectors;
     uint64_t* msix_pending_bits_array;
@@ -258,7 +289,15 @@ public:
     uint16_t pick_submit_qid() const;
     NVMe_Controller(vaddr_t ecam);
     static KURD_t device_init(NVMe_Controller* dev);
+    // 生命周期迁移见 Docs/Drivers/NVMe/ctrl_state_machine.mmd：
+    //   offline : READY → OFFLINING → UNINIT（不写 SHN；允许再次 device_init）
+    //   shutdown: READY → SHUTTING_DOWN → SHUTDOWN（写 SHN，保留主机资源）
     KURD_t offline(uint64_t flags);
+    KURD_t shutdown(uint64_t flags);
+    // 生命周期状态（原子读，提交路径/块层用它做闸门与悬垂保护）
+    NVMe::ctrl_state_t get_state() const { return NVMe::load_ctrl_state(&state); }
+    // shutdown 等 SHST 的单控制器预算（并行关机汇总画板用）
+    uint32_t get_shutdown_timeout_us() const { return shutdown_timeout_us; }
     // 提交一条命令：有空槽则落 SQE + 敲 SQ doorbell 并回填 cid，返回 true。
     // 队列满（tail 槽仍被占）**不改任何状态**直接返回 false —— 背压交给调用方。
     // 槽位语义：flying_slots[cid] 由提交路径置位、由 release_cmd 清除，
@@ -284,4 +323,4 @@ public:
 // 每个控制器一个内核线程，结果写入共享 u64 汇报画板；
 // 主线程 ≤5s 轮询画板（每轮 50us），全部成功提前退出。
 void nvme_parallel_init_all();
-void nvme_parallel_offline_all();
+void nvme_parallel_shutdown_all();

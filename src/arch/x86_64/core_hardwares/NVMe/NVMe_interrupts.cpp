@@ -65,6 +65,18 @@
 #include <log/printk.h>
 NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVMe::command::submit_command_common cmd)
 {
+    // 结构约定：旧 BlockDevice 同步 IO 路径删除后，本函数只剩 Admin（qid == 0）
+    // 调用者（Identify / Create-Delete Queue / Set Features / HMB / kshell 诊断）。
+    // 外部 I/O 一律走 try_cmd_submit + 每 SQ 等待队列；非 0 走这里等于绕过闸门，
+    // 因此这里直接拒绝而不是静默放行。
+    if (qid != 0 || sqs == nullptr || sq_count == 0) {
+        KURD_t kurd(result_code::FAIL, 0,
+                    module_code::DEVICE, DEVICES_locs::NVMe,
+                    DEVICES_locs::NVMe_events::submit_command,
+                    level_code::ERROR, err_domain::CORE_MODULE);
+        return NVMe::make_not_success_kurd(kurd);
+    }
+
     sq_complex_t& sq = sqs[qid];
 
     // 同步路径不背压：调用方本应保证「同一 SQ 的在飞数 < 深度」，满队列说明
@@ -104,6 +116,9 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
 bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command_common cmd,
                                      uint16_t& cid_out)
 {
+    // 队列不存在（越界 / offline 已释放 sqs[]）：不碰任何指针。
+    if (sqs == nullptr || qid >= sq_count) return false;
+
     sq_complex_t& sq = sqs[qid];
 
     // 队列未创建（协商裁剪或创建失败留下的洞）：按「不可用」失败，不碰 SQ 环。
@@ -116,6 +131,14 @@ bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command
     {
         interrupt_guard g;
         spinlock_interrupt_about_guard l(sq.sq_lock);
+
+        // 生命周期闸门：外部 I/O（qid != 0）只允许在 READY 提交。
+        // 必须在 sq_lock 内复查——锁外的快检（gendisk 的 try_queue_one）
+        // 可能已经过时，锁内这一句才是唯一权威判据。
+        // qid == 0 不设闸门：初始化 / 拆除 / kshell 诊断本身就在非 READY 状态下
+        // 提交管理命令（见 completion_word_draft.md §9.6）。
+        if (qid != 0 && NVMe::load_ctrl_state(&state) != NVMe::CTRL_READY)
+            return false;
 
         // 队列满：tail 指向的槽仍被占（该命令已完成但尚未 release_cmd，
         // complete_commands_bank[cid] 还没被拷走）。不改任何状态直接返回。

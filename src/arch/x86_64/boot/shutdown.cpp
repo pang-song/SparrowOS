@@ -4,7 +4,7 @@
 // ════════════════════════════════════════════════════════════════
 #include "boot/shutdown.h"
 
-#include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"       // nvme_parallel_offline_all
+#include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"       // nvme_parallel_shutdown_all
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // fly_ipi_send / ipi_package_t
 #include "arch/x86_64/cpuid_intel.h"                       // fast_get_processor_id
 #include "ktime.h"                                              // ktime::get_microsecond_stamp
@@ -23,8 +23,8 @@ static uint64_t ipi_shutdown_func(void*)
 // 50ms 硬上限，超时则跳过剩余 AP，发起者自救
 extern "C" void broadcast_shutdown()
 {
-    // 关机：并行析构/关机所有 NVMe 控制器（每控制器一线程，汇报画板 ≤5s 轮询）
-    nvme_parallel_offline_all();
+    // 关机：并行对所有 NVMe 控制器做 Controller Shutdown（写 SHN、保留主机资源）
+    nvme_parallel_shutdown_all();
 
     uint32_t self = fast_get_processor_id();
     uint32_t nproc = logical_processor_count;

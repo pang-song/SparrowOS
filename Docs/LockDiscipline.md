@@ -68,6 +68,10 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
   （仅 IRQ 路径持有），`sq_lock` 护 SQ 环位图与等待谓词；提交/清理路径只碰 `sq_lock`。
   每 SQ 的 `wait_queue.lock` 与 `sq_lock` **互不嵌套**（中断先出 `sq_lock` 再唤醒），
   唤醒段出 `wait_queue.lock` 后才接 `task_lock`。
+- 控制器生命周期状态 `NVMe_Controller::state` 是**原子变量**（acquire/release，
+  迁移用 CAS），不属于锁登记表。提交闸门在 `sq_lock` 内只读它一次；
+  `offline` / `shutdown` 的封口（`seal_submission`）逐个拿 `sqs[qid].sq_lock`，
+  不新增锁、不改变 `cq_lock > sq_lock` 的层级。
 - 详细路径对照见 `Docs/Sched/block_if_equal_pointer_draft.md` §二 与
   `NVMe_interrupts.cpp` 头注释。
 

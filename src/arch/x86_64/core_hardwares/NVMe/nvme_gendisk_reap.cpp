@@ -77,9 +77,17 @@ bool NVMe_gendisk::try_reap(kblk::bio& b, kblk::piece& p)
 void NVMe_gendisk::wait_one(kblk::bio& b, uint32_t cid)
 {
     (void)b;
+    if (ctrl_ == nullptr || ctrl_->sqs == nullptr)
+        return;
+
+    // UNINIT 表示 offline 已释放 sqs/cqs：绝不能再碰等待谓词。
+    // 直接返回，泵循环随后的全量 try_reap 会把这些片按 io_error 结案。
+    if (ctrl_->get_state() == NVMe::CTRL_UNINIT)
+        return;
+
     uint16_t qid = 0;
     uint16_t slot = 0;
-    if (ctrl_ == nullptr || !split_cid(cid, qid, slot) || qid >= ctrl_->sq_count)
+    if (!split_cid(cid, qid, slot) || qid >= ctrl_->sq_count)
         return;
     NVMe_Controller::sq_complex_t& sq = ctrl_->sqs[qid];
     if (slot >= sq.num_of_entries) return;

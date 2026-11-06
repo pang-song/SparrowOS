@@ -11,6 +11,7 @@
 #include <arch/x86_64/PCIe/base.h>
 #include <arch/x86_64/cpuid_intel.h>
 #include "Scheduler/kthread_abi.h"
+#include "ktime.h"          // shutdown 的 max(RTD3E, 1s) 绝对 deadline
 extern uint32_t logical_processor_count;
 
 NVMe_Controller::node* NVMe_Controller::node_array;
@@ -189,7 +190,8 @@ NVMe_Controller::NVMe_Controller(vaddr_t ecam) : ecam(ecam)
     NS_count                = 0;
     mps_shift               = 12;   // 默认 4K，second_stage_init 配置 CC 后固化
     max_transfer_bytes      = 0;    // identify 后按 MDTS 折算
-    state                   = NVMe::CTRL_UNINIT;
+    shutdown_timeout_us     = 1000 * 1000;  // Identify 读到 RTD3E 前按 1s 兜底
+    NVMe::store_ctrl_state(&state, NVMe::CTRL_UNINIT);
 }
 
 // ============================================================
@@ -209,8 +211,11 @@ KURD_t NVMe_Controller::second_stage_init()
     if (to == 0) to = 10;
 
     // ---- 2. CC.EN = 0, 配置 ----
+    // EN 1→0 与 SHN=0 必须同一笔：若继承来的 CC.SHN 仍为 1，单独清 EN
+    // 会顺带触发一次新的 controller shutdown，而这里要的是纯 Controller Reset。
     NVMe::controler_ctrl_t ctrl{ .value = head_regs->controller_configuration };
     ctrl.field.EN      = 0;
+    ctrl.field.SHN     = 0;
     ctrl.field.IOCQES  = 4;  // CQ entry size: 2^4 = 16
     ctrl.field.IOSQES  = 6;  // SQ entry size: 2^6 = 64
     ctrl.field.CSS     = 0;
@@ -242,7 +247,10 @@ KURD_t NVMe_Controller::second_stage_init()
     head_regs->admin_completion_queue_base = acq_pa;
 
     // ---- 5. CC.EN = 1 ----
-    ctrl.field.EN = 1;
+    // 规范要求 EN=1 与 SHN=0 同一笔：否则继承来的 SHST=10b 会让新 enable
+    // 直接落回 shutdown 状态（"EN=0 时保留 SHST，由单笔 EN=1+SHN=0 复活"）。
+    ctrl.field.EN  = 1;
+    ctrl.field.SHN = 0;
     head_regs->controller_configuration = ctrl.value;
 
     // 固化 MPS（CC.MPS 在 EN=1 后生效，EN=0 阶段已配置）
@@ -312,6 +320,16 @@ KURD_t NVMe_Controller::second_stage_init()
         }
         pr_info("[NVMe] MDTS=%u MPSMIN=%u max_transfer=%u\n",
                 (uint32_t)mdts, (uint32_t)(12 + cap.field.mps_min), max_transfer_bytes);
+    }
+
+    // ---- 8d. shutdown 等待预算：max(RTD3E, 1s) ----
+    // RTD3E 是 Identify Controller 的「最大关机延迟」（微秒）。规范要求主机
+    // 等 SHST 完成时按它给预算，不能拍脑袋压到 5s。RTD3E=0 的盘按 1s 兜底。
+    {
+        const uint32_t rtd3e = id_ctrl->rtd3e;
+        shutdown_timeout_us = rtd3e > 1000u * 1000u ? rtd3e : 1000u * 1000u;
+        pr_info("[NVMe] RTD3E=%u us, shutdown budget=%u us\n",
+                (uint32_t)rtd3e, shutdown_timeout_us);
     }
 
     // ---- 9. I/O 队列 + HMB 初始化 ----
@@ -479,7 +497,9 @@ KURD_t NVMe_Controller::second_stage_init()
         pr_notice("[NVMe] CMB available: LOC=0x%x SZ=0x%x\n", cmbloc, cmbsz);
     }
 
-    state = NVMe::CTRL_READY;
+    // ENABLING → READY 是唯一一条「成功」出口；release 语义保证此前初始化的
+    // sqs/cqs/gendisks 对看到 READY 的提交线程可见。
+    NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
     pr_info("[NVMe] init complete (%u active namespaces, NN=%u)\n",
             (uint32_t)active, (uint32_t)nn);
     return empty_kurd;
@@ -490,8 +510,10 @@ KURD_t NVMe_Controller::second_stage_init()
 // ============================================================
 KURD_t NVMe_Controller::pre_init()
 {
-    if (this->state != NVMe::CTRL_UNINIT)
-        return empty_kurd;
+    // 状态迁移由 device_init 负责（UNINIT → ENABLING，CAS）。这里只做资源准备，
+    // 但保留一条防御：非 ENABLING 直接拒绝，防止将来有人把 pre_init 当初始化入口。
+    if (get_state() != NVMe::CTRL_ENABLING)
+        return wrong_kurd();
 
     // sqs 数组：FreePagesAllocator::alloc（物理连续，含内嵌 complete_commands_bank / flying_slots）
     {
@@ -675,50 +697,81 @@ KURD_t NVMe_Controller::pre_init()
 // ============================================================
 KURD_t NVMe_Controller::device_init(NVMe_Controller* dev)
 {
+    if (dev == nullptr) return wrong_kurd();
+
+    // UNINIT --device_init--> ENABLING（CAS 保证同一控制器只有一个初始化者）。
+    // READY 幂等；SHUTDOWN 是终态 latch，拒绝复活（跨映像复活由 panic.elf 自己负责）；
+    // ENABLING / OFFLINING / SHUTTING_DOWN 并发时拒绝。
+    if (!NVMe::cas_ctrl_state(&dev->state, NVMe::CTRL_UNINIT, NVMe::CTRL_ENABLING)) {
+        if (dev->get_state() == NVMe::CTRL_READY)
+            return empty_kurd;
+        return wrong_kurd();
+    }
+
     KURD_t kurd = dev->pre_init();
-    if (error_kurd(kurd)) return kurd;
-    return dev->second_stage_init();
+    if (!error_kurd(kurd))
+        kurd = dev->second_stage_init();
+
+    if (error_kurd(kurd)) {
+        // ENABLING --init fail--> UNINIT。
+        // 注意：本跳只回滚状态位，已分配的 sqs / prp_table / 队列页尚未逐个
+        // 回收（与 offline 共用一套资源清单，放到资源回收那一跳统一收口）。
+        NVMe::store_ctrl_state(&dev->state, NVMe::CTRL_UNINIT);
+        return kurd;
+    }
+    return empty_kurd;   // second_stage_init 已把状态置 READY
 }
 
 // ============================================================
-// offline
+// seal_submission：拆除前的 SQ 封口
+// ============================================================
+void NVMe_Controller::seal_submission()
+{
+    // 闸门（try_cmd_submit 的 qid != 0 分支）已经挡住新提交，但「已过快检、
+    // 还没进临界区」的提交者可能还在路上。逐 SQ 拿一次锁，保证它们之后在
+    // 锁内一定能看到非 READY 状态并退出。不新增锁序，只复用 sq_lock。
+    for (uint16_t qid = 0; qid < sq_count; qid++) {
+        spinlock_interrupt_about_guard l(sqs[qid].sq_lock);
+        (void)l;
+    }
+}
+
+// ============================================================
+// offline：READY → OFFLINING → UNINIT（不写 SHN）
 // ============================================================
 KURD_t NVMe_Controller::offline(uint64_t flags)
 {
-    if (state != NVMe::CTRL_READY)
-        return empty_kurd;
+    (void)flags;
 
-    KURD_t kurd = empty_kurd;
+    // 只有 READY 能进 OFFLINING（CAS 保证唯一拆除者）。
+    // UNINIT → 幂等 NOOP；其余状态（ENABLING / SHUTTING_DOWN / 另一个
+    // OFFLINING / SHUTDOWN / FAULT）没有 offline 出边，一律拒绝。
+    if (!NVMe::cas_ctrl_state(&state, NVMe::CTRL_READY, NVMe::CTRL_OFFLINING)) {
+        if (get_state() == NVMe::CTRL_UNINIT)
+            return empty_kurd;
+        return wrong_kurd();
+    }
+
+    seal_submission();
+
     // Free IO queues（先删所有 SQ，再删所有 CQ，需要 Admin 队列活着）
     io_queue_free();
-
     // Free HMB（通过 Admin 命令取消，再释放页面）
     hmb_free();
 
-    // ---- 通知控制器关机，等待完成 ----
+    // ---- Controller Reset：EN=0 与 SHN=0 必须同一笔 ----
+    // offline 不写 SHN（SHN 是 shutdown 的语义）。EN 1→0 时若 SHN 仍为 1，
+    // 会顺带触发一次 controller shutdown，破坏「offline 后可重新 device_init」。
     NVMe::controler_ctrl_t ctrl{ .value = head_regs->controller_configuration };
-    ctrl.field.SHN = 1;
-    head_regs->controller_configuration = ctrl.value;
-
-    uint32_t remain_ms = 10000;
-    while (remain_ms > 0) {
-        uint32_t csts = head_regs->controller_status;
-        uint32_t shst = (csts >> 2) & 0x3;
-        if (shst == 2) break;
-        kthread_sleep(1 * 1000);
-        remain_ms--;
-    }
-
-    // ---- 禁用控制器 ----
-    ctrl.value = head_regs->controller_configuration;
-    ctrl.field.EN = 0;
+    ctrl.field.EN  = 0;
     ctrl.field.SHN = 0;
     head_regs->controller_configuration = ctrl.value;
 
     NVMe::cap_reg_t cap{ .value = head_regs->cap };
     uint32_t to = cap.field.to;
     if (to == 0) to = 10;
-    wait_for_ready(head_regs, false, to);
+    if (!wait_for_ready(head_regs, false, to))
+        pr_warn("[NVMe] offline: CSTS.RDY did not fall after Controller Reset\n");
 
     // ---- 控制器已停止，以下安全释放主机端资源 ----
     // Free Admin queue ring
@@ -768,6 +821,90 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
     cq_count = 0;
     NS_count = 0;
 
-    state = NVMe::CTRL_UNINIT;
+    // OFFLINING → UNINIT（稳态）：资源已全部释放，允许再次 device_init。
+    NVMe::store_ctrl_state(&state, NVMe::CTRL_UNINIT);
     return empty_kurd;
+}
+
+// ============================================================
+// shutdown：READY → SHUTTING_DOWN → SHUTDOWN（写 SHN，保留主机资源）
+// ============================================================
+static KURD_t shutdown_fail(uint16_t reason)
+{
+    return KURD_t(result_code::FAIL, reason,
+                  module_code::DEVICE, DEVICES_locs::NVMe,
+                  DEVICES_locs::NVMe_events::Shutdown,
+                  level_code::ERROR, err_domain::CORE_MODULE);
+}
+
+KURD_t NVMe_Controller::shutdown(uint64_t flags)
+{
+    (void)flags;
+    namespace reasons = DEVICES_locs::NVMe_events::shutdown_results::fail_reasons;
+
+    // UNINIT --shutdown--> SHUTDOWN：本映像从未 enable 控制器，硬件没有 SHN
+    // 可写，只落下软件 latch（状态机允许的唯一一条直达边）。
+    if (NVMe::cas_ctrl_state(&state, NVMe::CTRL_UNINIT, NVMe::CTRL_SHUTDOWN))
+        return empty_kurd;
+
+    // SHUTDOWN --shutdown--> SHUTDOWN：幂等自环。
+    const NVMe::ctrl_state_t st = get_state();
+    if (st == NVMe::CTRL_SHUTDOWN)
+        return empty_kurd;
+
+    // READY --shutdown--> SHUTTING_DOWN。
+    if (!NVMe::cas_ctrl_state(&state, NVMe::CTRL_READY, NVMe::CTRL_SHUTTING_DOWN)) {
+        // 瞬态 = 另一个拆除者正在跑（busy）；其余稳态 = 本操作不适用（not_ready）。
+        const NVMe::ctrl_state_t now = get_state();
+        if (now == NVMe::CTRL_ENABLING ||
+            now == NVMe::CTRL_OFFLINING ||
+            now == NVMe::CTRL_SHUTTING_DOWN)
+            return shutdown_fail(reasons::busy);
+        return shutdown_fail(reasons::not_ready);
+    }
+
+    seal_submission();
+
+    // ---- 1. 删除所有 I/O SQ/CQ（设备侧队列；Host ring 页随 io_queue_free 释放）----
+    io_queue_free();
+
+    // ---- 2. CC.SHN = 01b，不碰 EN ----
+    // 规范 §3.6.1：Controller Shutdown 只写 SHN；提前 EN=0 会变成 Controller Reset，
+    // 反而破坏「ready to be powered off」并拖慢关机。
+    NVMe::controler_ctrl_t ctrl{ .value = head_regs->controller_configuration };
+    ctrl.field.SHN = 1;
+    head_regs->controller_configuration = ctrl.value;
+    __sync_synchronize();
+
+    // ---- 3. 等 CSTS.SHST=10b && CSTS.ST=0 && !CSTS.CFS ----
+    // 预算 = max(RTD3E, 1s)（Identify 时已固化）；绝对 deadline，不按轮数。
+    constexpr uint32_t CSTS_CFS_BIT = 1u << 1;
+    constexpr uint32_t CSTS_SHST_MASK = 0x3u << 2;
+    constexpr uint32_t CSTS_ST_BIT = 1u << 6;
+
+    KURD_t result = empty_kurd;
+    uint64_t deadline = ktime::get_microsecond_stamp() + shutdown_timeout_us;
+    for (;;) {
+        const uint32_t csts = head_regs->controller_status;
+        if (csts & CSTS_CFS_BIT) {
+            pr_err("[NVMe] shutdown: CSTS.CFS=1\n");
+            result = shutdown_fail(reasons::controller_fatal);
+            break;
+        }
+        const bool shst_done = ((csts & CSTS_SHST_MASK) == CSTS_SHST_MASK);
+        if (shst_done && (csts & CSTS_ST_BIT) == 0)
+            break;
+        if (ktime::get_microsecond_stamp() >= deadline) {
+            pr_warn("[NVMe] shutdown: SHST timeout (budget=%u us)\n", shutdown_timeout_us);
+            result = shutdown_fail(reasons::shst_timeout);
+            break;
+        }
+        kthread_sleep(1 * 1000);
+    }
+
+    // ---- 4. SHUTTING_DOWN → SHUTDOWN：主机资源（ring / BAR / MSI-X）按设计保留 ----
+    // kernel.elf 内不提供复活入口（device_init 会拒绝 SHUTDOWN）；
+    // 跨映像复活由 panic.elf / 重启后的 init.elf 自己按寄存器重建。
+    NVMe::store_ctrl_state(&state, NVMe::CTRL_SHUTDOWN);
+    return result;
 }

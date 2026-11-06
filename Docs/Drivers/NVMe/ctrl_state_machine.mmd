@@ -1,0 +1,31 @@
+---
+title: NVMe 控制器生命周期（kernel.elf）
+---
+flowchart TB
+    START((" ")):::start
+
+    UNINIT[UNINIT]:::steady
+    ENABLING[ENABLING]:::transient
+    READY[READY]:::steady
+    OFFLINING[OFFLINING]:::transient
+    SHUTTING[SHUTTING_DOWN]:::transient
+    SHUTDOWN[SHUTDOWN]:::terminal
+    FAULT[FAULT]:::reserved
+
+    START --> UNINIT
+    UNINIT -->|device_init| ENABLING
+    ENABLING -->|init ok| READY
+    ENABLING -->|init fail| UNINIT
+    UNINIT -->|offline| UNINIT
+    UNINIT -->|shutdown| SHUTDOWN
+    READY -->|offline| OFFLINING
+    OFFLINING -->|reclaim done| UNINIT
+    READY -->|shutdown| SHUTTING
+    SHUTTING -->|"SHST=10b / timeout / CFS"| SHUTDOWN
+    SHUTDOWN -->|shutdown| SHUTDOWN
+
+    classDef start fill:#333,stroke:#333,color:#fff
+    classDef steady fill:#e8f4ea,stroke:#2f7d3a,stroke-width:2px,color:#123
+    classDef transient fill:#e8f0fb,stroke:#2b5fa8,stroke-width:2px,color:#123
+    classDef terminal fill:#efefef,stroke:#555,stroke-width:2px,color:#123
+    classDef reserved fill:#fff4e5,stroke:#b26a00,stroke-width:2px,stroke-dasharray:6 4,color:#123

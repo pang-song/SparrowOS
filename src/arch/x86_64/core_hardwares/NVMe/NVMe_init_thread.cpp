@@ -362,24 +362,27 @@ static bool reap_threads(uint64_t* tids, uint32_t count)
 }
 
 // ============================================================
-// nvme_offline_thread_entry: 单控制器关机线程（写汇报画板）
+// nvme_shutdown_thread_entry: 单控制器关机线程（写汇报画板）
+//
+// 全局关机走 Controller Shutdown（写 SHN、保留主机资源），不是 offline：
+// offline 的语义是「拆除后可重新 device_init」，与「准备断电」是两条路径。
 // ============================================================
-static KURD_t nvme_offline_thread_entry(void* arg)
+static KURD_t nvme_shutdown_thread_entry(void* arg)
 {
     auto* a = static_cast<nvme_init_thread_arg*>(arg);
     KURD_t r;
     if (!a->ctrl) {
         r = KURD_t(result_code::FAIL, 0,
             module_code::DEVICE, DEVICES_locs::NVMe,
-            DEVICES_locs::NVMe_events::Offline,
+            DEVICES_locs::NVMe_events::Shutdown,
             level_code::ERROR, err_domain::CORE_MODULE);
     } else {
-        r = a->ctrl->offline(0);
+        r = a->ctrl->shutdown(0);
         if (error_kurd(r)) {
-            pr_err("[NVMe] node %u: offline failed, reason=0x%x\n",
+            pr_err("[NVMe] node %u: shutdown failed, reason=0x%x\n",
                    (uint32_t)a->node_index, (uint32_t)r.reason);
         } else {
-            pr_info("[NVMe] node %u: offline OK\n", (uint32_t)a->node_index);
+            pr_info("[NVMe] node %u: shutdown OK\n", (uint32_t)a->node_index);
         }
     }
 
@@ -529,29 +532,40 @@ void nvme_parallel_init_all()
 }
 
 // ============================================================
-// nvme_parallel_offline_all: 并行析构/关机所有 NVMe 控制器
+// nvme_parallel_shutdown_all: 并行关机所有 NVMe 控制器
 //
-// 每个有效控制器并行 spawn 一个线程执行 offline()（释放队列/HMB/
-// 缓冲并通知控制器 SHN 关机），结果写共享 u64 汇报画板，主线程
-// ≤5s 轮询（每轮 50us），全部完成提前退出。供关机路径调用。
+// 每个有效控制器并行 spawn 一个线程执行 shutdown()（删 I/O 队列 → CC.SHN=1
+// → 等 CSTS.SHST=10b；主机资源保留），结果写共享 u64 汇报画板，主线程轮询
+// （每轮 50us），全部完成提前退出。供全局关机路径调用。
+//
+// 画板超时不能再用固定的 5s：单控制器的等待预算是 max(RTD3E, 1s)，
+// 盘报的 RTD3E 可能就超过 5s。这里取所有控制器的最大预算 + 1s 收尸余量。
 // ============================================================
-void nvme_parallel_offline_all()
+void nvme_parallel_shutdown_all()
 {
     if (!NVMe_Controller::node_array || NVMe_Controller::controllers_count == 0) {
-        pr_info("[NVMe] Parallel offline: nothing to do\n");
+        pr_info("[NVMe] Parallel shutdown: nothing to do\n");
         return;
     }
 
-    // 紧凑收集有效控制器（跳过空槽）
+    // 紧凑收集有效控制器（跳过空槽），同时汇总最长的单控制器预算
     const uint32_t total = NVMe_Controller::controllers_count;
     uint32_t live = 0;
+    uint32_t max_shutdown_us = 0;
     for (uint32_t i = 0; i < total; i++) {
-        if (NVMe_Controller::node_array[i].controller) live++;
+        NVMe_Controller* ctrl = NVMe_Controller::node_array[i].controller;
+        if (!ctrl) continue;
+        live++;
+        if (ctrl->get_shutdown_timeout_us() > max_shutdown_us)
+            max_shutdown_us = ctrl->get_shutdown_timeout_us();
     }
     if (live == 0) {
-        pr_warn("[NVMe] Parallel offline: no active controller\n");
+        pr_warn("[NVMe] Parallel shutdown: no active controller\n");
         return;
     }
+    uint64_t board_timeout_us = (uint64_t)max_shutdown_us + 1000 * 1000;
+    if (board_timeout_us < NVME_PARALLEL_TIMEOUT_US)
+        board_timeout_us = NVME_PARALLEL_TIMEOUT_US;
 
     // ---- 汇报画板 + 每线程参数（画板 0 = 进行中）----
     volatile uint64_t* board = new volatile uint64_t[live]();
@@ -570,7 +584,7 @@ void nvme_parallel_offline_all()
 
         KURD_t kurd;
         kthread_creating_package pkg;
-        pkg.func_raw   = (uint64_t)nvme_offline_thread_entry;
+        pkg.func_raw   = (uint64_t)nvme_shutdown_thread_entry;
         pkg.args[0]    = (uint64_t)&args[slot];
         pkg.args[1]    = 0;
         pkg.args[2]    = 0;
@@ -579,7 +593,7 @@ void nvme_parallel_offline_all()
         pkg.launch_pid = fast_get_processor_id();
         tids[slot] = creat_kthread(&pkg, &kurd);
         if (tids[slot] == INVALID_TID || error_kurd(kurd)) {
-            pr_err("[NVMe] Failed to spawn offline thread for node %u\n", (uint32_t)i);
+            pr_err("[NVMe] Failed to spawn shutdown thread for node %u\n", (uint32_t)i);
             board[slot] = NVME_BOARD_FAIL;
         } else {
             spawned++;
@@ -587,21 +601,21 @@ void nvme_parallel_offline_all()
         slot++;
     }
 
-    pr_info("[NVMe] Spawned %u parallel offline thread(s)\n", (uint32_t)spawned);
+    pr_info("[NVMe] Spawned %u parallel shutdown thread(s)\n", (uint32_t)spawned);
 
-    // ---- ≤5s 轮询汇报画板（每轮 50us，全部完成提前退出）----
+    // ---- 按最长单控制器预算轮询画板（每轮 50us，全部完成提前退出）----
     uint32_t ok_count = 0;
     const bool all_ok = poll_report_board(board, live,
-        NVME_PARALLEL_TIMEOUT_US, NVME_PARALLEL_POLL_US, &ok_count);
+        board_timeout_us, NVME_PARALLEL_POLL_US, &ok_count);
 
     klog::printk(all_ok ? klog::level::INFO : klog::level::WARNING,
-                 "[NVMe] Parallel offline: %u/%u OK%s\n",
+                 "[NVMe] Parallel shutdown: %u/%u OK%s\n",
                  (uint32_t)ok_count, (uint32_t)live,
                  all_ok ? " (all down)" : " (timeout/partial fail)");
 
     // ---- 收尸：全部线程退出后才释放画板/参数（防悬垂写）----
     if (!reap_threads(tids, live)) {
-        pr_warn("[NVMe] Parallel offline: straggler thread(s) alive, board/args leaked\n");
+        pr_warn("[NVMe] Parallel shutdown: straggler thread(s) alive, board/args leaked\n");
         return;
     }
     delete[] board;
