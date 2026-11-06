@@ -224,12 +224,15 @@ void kshell_v2::register_builtin_commands()
     extern void register_i8042_kshell_v2_commands();
     // vFB 验收层命令（src/utils/vfb.cpp）
     extern void register_vfb_kshell_v2_commands();
+    // 块设备只读命令（src/block/block_kshell_commands.cpp）
+    extern void register_blk_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
     register_x86_kshell_v2_commands();
     register_i8042_kshell_v2_commands();
     register_vfb_kshell_v2_commands();
+    register_blk_kshell_v2_commands();
 }
 
 // ════════════════════════════════════════════════════════════════
