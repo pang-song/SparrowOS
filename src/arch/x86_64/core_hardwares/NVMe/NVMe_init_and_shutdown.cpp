@@ -3,6 +3,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
+#include "nvme_gendisk.h"   // kblk::gendisk 驱动面（与旧 BlockDevice* NSs 并存）
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
@@ -216,6 +217,8 @@ NVMe_Controller::NVMe_Controller(vaddr_t ecam) : ecam(ecam)
     sqs   = nullptr;
     cqs   = nullptr;
     NSs   = nullptr;
+    gendisks = nullptr;
+    prp_table = nullptr;
     head_regs                = nullptr;
     doorbells               = nullptr;
     doorbell_stride_u32     = 0;
@@ -370,10 +373,28 @@ KURD_t NVMe_Controller::second_stage_init()
     } }
 
     // ---- 10. Identify Namespaces ----
+    // 先固化 Identify Controller 里块层要用的能力位：admin_buffer 马上会被
+    // 逐 namespace 的 Identify 覆盖，之后再读 vwc/oncs 就是读垃圾。
+    //   VWC   bit0  = Volatile Write Cache（有缓存才能谈 FLUSH 意义）
+    //   ONCS  bit2  = Dataset Management（discard）
+    //         bit3  = Write Zeroes
+    const bool vwc_supported  = (id_ctrl->vwc & 0x01u) != 0;
+    const uint16_t oncs       = id_ctrl->oncs;
+    const bool dsm_supported  = (oncs & (1u << 2)) != 0;
+    const bool wz_supported   = (oncs & (1u << 3)) != 0;
+
     uint32_t nn = id_ctrl->nn;
     if (nn > 64) nn = 64;
     NSs    = new BlockDevice[nn]();
     NS_count = nn;
+    // 新块层入口：每 namespace 一个 gendisk，与旧 POD 并存。
+    gendisks = new NVMe_gendisk[nn];
+    // gendisk 名字里的控制器序号：**不能用 CNTLID**——QEMU 每个控制器都报
+    // cntlid=1，四个盘会全叫 nvme0n1。用 node_array 里的唯一索引。
+    uint32_t my_index = 0;
+    for (uint32_t i = 0; i < controllers_count; i++) {
+        if (node_array[i].controller == this) { my_index = i; break; }
+    }
 
     for (uint32_t ns = 1; ns <= nn; ns++) {
         ksetmem_8(reinterpret_cast<void*>(admin_buffer.vbase()), 0, 4096*4);
@@ -412,6 +433,23 @@ KURD_t NVMe_Controller::second_stage_init()
 
         pr_info("[NVMe] NS %u: size=%lx sectors, sector_size=%u\n",
                 (uint32_t)ns, nsze, ss);
+
+        // ── 新块层入口：把设备事实折成 kblk::limits + 容量 ──────────────
+        // 单命令字节上限 = min(MDTS 折算, 16-bit NLB 上限)：
+        //   · max_transfer_bytes 已按 MDTS × CAP.MPSMIN 折算（见上）；
+        //   · NLB 是 16-bit (0's based) ⇒ 单命令最多 65536 个逻辑块。
+        // PRP 容量本身也被 max_transfer_bytes 兜住（同一上限推导）。
+        uint64_t max_hw = max_transfer_bytes;
+        const uint64_t nlb_cap = 65536ull * (uint64_t)ss;
+        if (max_hw == 0 || max_hw > nlb_cap) max_hw = nlb_cap;
+
+        gendisks[ns - 1].configure(
+            this, ns, my_index,
+            ss, mps_shift, max_hw, (uint32_t)IO_SQ_ENTRY_COUNT,
+            vwc_supported, dsm_supported, wz_supported, nsze);
+        pr_info("[NVMe] gendisk %s: lba=%u max_hw=%u cap=%lx flush=%u\n",
+                gendisks[ns - 1].name(), ss, (uint32_t)max_hw,
+                nsze, (uint32_t)vwc_supported);
     }
 
     // Read CMB register info if available
@@ -447,6 +485,13 @@ KURD_t NVMe_Controller::pre_init()
         this->sqs = static_cast<sq_complex_t*>(va);
     }
     this->sq_count = logical_processor_count + 1;
+    // PRP 根记录表：每 (qid, slot) 一个，独立于 sq_complex_t 分配。
+    // 提交成功写入、结案（try_reap）销毁并清零；容量按 IO SQ 深度取上界。
+    {
+        const uint32_t slots = (uint32_t)this->sq_count * DEFAULT_IO_SQ_ENTRY_COUNT;
+        this->prp_table = new prp_root_t[slots]();
+        if (this->prp_table == nullptr) return wrong_kurd();
+    }
     this->sqs[0].flying_slots.enable(this->sqs[0].flying_slots_raw_map, DEFAULT_ADMIN_QUEUE_ENTRIES);
     this->sqs[0].sqid          = 0;
     this->sqs[0].num_of_entries = DEFAULT_ADMIN_QUEUE_ENTRIES;
@@ -693,9 +738,13 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
         FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes);
     }
     delete[] NSs;
+    delete[] gendisks;
+    delete[] prp_table;
     sqs = nullptr;
     cqs = nullptr;
     NSs = nullptr;
+    gendisks = nullptr;
+    prp_table = nullptr;
     sq_count = 0;
     cq_count = 0;
     NS_count = 0;

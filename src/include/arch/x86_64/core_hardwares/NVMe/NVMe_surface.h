@@ -38,6 +38,8 @@ struct NVMe_device_private {
     uint32_t nsid;
 };
 
+namespace kblk { class gendisk; }   // block_device.hpp：只看指针，不拉整层依赖
+class NVMe_gendisk;                  // 每 namespace 一个驱动面（nvme_gendisk.h）
 
 class NVMe_Controller {
 public:
@@ -60,6 +62,10 @@ public:
     };
 
 private:
+    // 驱动原语实现需要直接摸 sqs[]（prp_of_slot / block_tokens /
+    // complete_commands_bank / wait_queue），故对 gendisk 开放内部视图。
+    friend class NVMe_gendisk;
+
     NVMe::ctrl_state_t state;
     uint32_t ADmin_queue_belonged_processor;
     uint8_t ADmin_queue_vec;
@@ -145,6 +151,13 @@ private:
     uint32_t doorbell_stride_u32;
     BlockDevice* NSs;
     uint32_t NS_count;
+    // 每 namespace 一个 kblk::gendisk（新块层入口）。与上面的旧 POD 路径并存：
+    // 旧 BlockDevice* NSs 供 kshell/旧 wrapper 继续使用，两者不互相引用。
+    NVMe_gendisk* gendisks;
+    // 每 (qid, slot) 一个 PRP 根记录（kblk::gendisk 用）。
+    // 独立分配、按 qid * DEFAULT_IO_SQ_ENTRY_COUNT + slot 索引，
+    // **不放进 sq_complex_t**：那会让每 SQ 多 8 KiB，把 sqs 数组推大。
+    prp_root_t* prp_table;
 
     void cq_dorbell_write(uint32_t qid, uint32_t value);
     void sq_dorbell_write(uint32_t qid, uint32_t value);
@@ -231,6 +244,9 @@ public:
     // 外部获取 namespace 列表
     BlockDevice* get_namespaces()       { return NSs; }
     uint32_t     get_ns_count()  const  { return NS_count; }
+    // 新块层入口：ns_index 是 0-based 数组下标（对应 nsid = index + 1）。
+    // 定义放 nvme_gendisk.cpp（返回值需要 NVMe_gendisk 的完整继承关系）。
+    kblk::gendisk* get_gendisk(uint32_t ns_index);
     NVMe::command_result_t cmd_submit_and_process(
         uint16_t qid,
         NVMe::command::submit_command_common cmd

@@ -16,6 +16,9 @@ set(NVMe_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/io_rwc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/io_fdw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/PRPs.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvme_gendisk.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvme_gendisk_queue.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvme_gendisk_reap.cpp
 )
 
 add_library(NVMe_module OBJECT ${NVMe_SOURCE})
