@@ -244,7 +244,8 @@ public:
     // 外部获取 namespace 列表
     BlockDevice* get_namespaces()       { return NSs; }
     uint32_t     get_ns_count()  const  { return NS_count; }
-    // 新块层入口：ns_index 是 0-based 数组下标（对应 nsid = index + 1）。
+    // 新块层入口：ns_index 是 0-based **数组下标**（数组稠密，下标不等于
+    // nsid-1；NSID 由 Identify 结果保存在 gendisk 内，名字里也带着）。
     // 定义放 nvme_gendisk.cpp（返回值需要 NVMe_gendisk 的完整继承关系）。
     kblk::gendisk* get_gendisk(uint32_t ns_index);
     NVMe::command_result_t cmd_submit_and_process(

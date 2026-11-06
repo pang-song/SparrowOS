@@ -383,10 +383,18 @@ KURD_t NVMe_Controller::second_stage_init()
     const bool dsm_supported  = (oncs & (1u << 2)) != 0;
     const bool wz_supported   = (oncs & (1u << 3)) != 0;
 
+    // Identify Controller 的 NN 是「控制器支持的最大 namespace 数」，不是
+    // 「当前活跃数」。按 1..NN 盲扫会得到一堆 nsze=0 的空壳（QEMU 报 NN=64、
+    // 实际只有 1 个），所以这里改用 Active Namespace ID List（CNS=02h）：
+    //   · NSID=0 起查，返回「大于给定 NSID」的活跃 NSID 数组（最多 1024 项）；
+    //   · 数组在最后一项之后补 0；未满 1024 项即表示已到末尾。
+    // 两个数组都按 NN 分配作为上界，但**稠密填充**：NS_count = 实际活跃数，
+    // 因此 get_gendisk(i) 的 i 是数组下标，不再是「nsid = i + 1」。
     uint32_t nn = id_ctrl->nn;
+    if (nn == 0) nn = 1;
     if (nn > 64) nn = 64;
     NSs    = new BlockDevice[nn]();
-    NS_count = nn;
+    NS_count = 0;
     // 新块层入口：每 namespace 一个 gendisk，与旧 POD 并存。
     gendisks = new NVMe_gendisk[nn];
     // gendisk 名字里的控制器序号：**不能用 CNTLID**——QEMU 每个控制器都报
@@ -396,61 +404,126 @@ KURD_t NVMe_Controller::second_stage_init()
         if (node_array[i].controller == this) { my_index = i; break; }
     }
 
-    for (uint32_t ns = 1; ns <= nn; ns++) {
-        ksetmem_8(reinterpret_cast<void*>(admin_buffer.vbase()), 0, 4096*4);
-        // admin_buffer.pbase 在 pre_init 中已固定，无需重复查询
+    // admin_buffer 共 4 页，这里当两个 4 KiB 暂存用：
+    //   page0 —— Identify 命令的输出区（每条 Identify 覆盖整页）
+    //   page1 —— 上一批 NSID 列表的副本（Identify NS 会覆盖 page0，故必须先
+    //            拷出来，才能一边逐个配置 namespace 一边保留列表）
+    uint8_t*  scratch  = reinterpret_cast<uint8_t*>(admin_buffer.vbase());
+    uint32_t* nsid_save = reinterpret_cast<uint32_t*>(scratch + 4096);
 
-        pr_info("[NVMe] identify_ns ns=%u\n", (uint32_t)ns);
-        // Identify Namespace：CNS=00h，NSID = 本命名空间
-        NVMe::command_result_t r_ns = cmd_submit_and_process(
-            0, NVMe::cmd::identify(ns, 0x00, 0, admin_buffer.pbase()));
-        if (r_ns.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r_ns.fields.status)) {
-            pr_err("[NVMe] ns=%u failed\n", (uint32_t)ns);
-            if (r_ns.fields.result_type == NVMe::command_result_types::not_success_kurd)
-                return raw_analyze(r_ns.fields.cmd_spcify);
+    uint32_t active   = 0;   // 已配置的 namespace 数（稠密下标）
+    uint32_t cursor   = 0;   // 下一批 Active List 的起点（上一批最后一个 NSID）
+    bool     overflow = false;
+    while (active < nn) {
+        const uint32_t batch_start = cursor;
+        // ── Identify Active Namespace ID List：CNS=02h ──────────────────
+        ksetmem_8(scratch, 0, 4096);
+        NVMe::command_result_t r_list = cmd_submit_and_process(
+            0, NVMe::cmd::identify(cursor, 0x02, 0, admin_buffer.pbase()));
+        if (r_list.fields.result_type != NVMe::command_result_types::command_executed ||
+            NVMe::status::is_error(r_list.fields.status)) {
+            pr_err("[NVMe] active ns list (cursor=%u) failed\n", cursor);
+            if (r_list.fields.result_type == NVMe::command_result_types::not_success_kurd)
+                return raw_analyze(r_list.fields.cmd_spcify);
             return wrong_kurd();
         }
 
-        NVMe::identify_ns_nvm_t* ns_id = reinterpret_cast<NVMe::identify_ns_nvm_t*>(admin_buffer.vbase());
-        uint64_t nsze  = ns_id->nsze;
-        uint8_t  flbas = ns_id->flbas;
-        uint32_t lfmt  = *(uint32_t*)(reinterpret_cast<uint8_t*>(admin_buffer.vbase()) + 128 + (flbas & 0x0F) * 4);
-        uint32_t ss    = 1u << ((lfmt >> 16) & 0xFF);
+        __builtin_memcpy(nsid_save, scratch, 4096);
+        uint32_t got = 0;
+        while (got < 1024 && nsid_save[got] != 0) ++got;
+        if (got == 0) break;                       // 无更多活跃 namespace
 
-        NSs[ns - 1].sector_size   = ss;
-        NSs[ns - 1].sector_count  = nsze;
-        NSs[ns - 1].block_device_type = 0;
-        NSs[ns - 1].one_time_read_limit  = max_transfer_bytes;
-        NSs[ns - 1].one_time_write_limit = max_transfer_bytes;
+        uint32_t consumed = 0;
+        for (; consumed < got && active < nn; ++consumed) {
+            const uint32_t nsid = nsid_save[consumed];
+            cursor = nsid;                         // 下一批从本项之后继续
 
-        auto* priv = reinterpret_cast<NVMe_device_private_v2*>(&NSs[ns - 1].private_data);
-        priv->controller = this;
-        priv->nsid = ns;
-        NSs[ns - 1].ops.read    = nvme_read_op;
-        NSs[ns - 1].ops.write   = nvme_write_op;
-        NSs[ns - 1].ops.flush   = nvme_flush_op;
-        NSs[ns - 1].ops.discard = nvme_discard_op;
+            ksetmem_8(scratch, 0, 4096);
+            pr_info("[NVMe] identify_ns nsid=%u\n", nsid);
+            // Identify Namespace：CNS=00h，NSID = 本命名空间
+            NVMe::command_result_t r_ns = cmd_submit_and_process(
+                0, NVMe::cmd::identify(nsid, 0x00, 0, admin_buffer.pbase()));
+            if (r_ns.fields.result_type != NVMe::command_result_types::command_executed ||
+                NVMe::status::is_error(r_ns.fields.status)) {
+                pr_err("[NVMe] nsid=%u failed\n", nsid);
+                if (r_ns.fields.result_type == NVMe::command_result_types::not_success_kurd)
+                    return raw_analyze(r_ns.fields.cmd_spcify);
+                return wrong_kurd();
+            }
 
-        pr_info("[NVMe] NS %u: size=%lx sectors, sector_size=%u\n",
-                (uint32_t)ns, nsze, ss);
+            NVMe::identify_ns_nvm_t* ns_id = reinterpret_cast<NVMe::identify_ns_nvm_t*>(scratch);
+            uint64_t nsze  = ns_id->nsze;
+            uint8_t  flbas = ns_id->flbas;
+            uint32_t lfmt  = *(uint32_t*)(scratch + 128 + (flbas & 0x0F) * 4);
+            uint32_t ss    = 1u << ((lfmt >> 16) & 0xFF);
 
-        // ── 新块层入口：把设备事实折成 kblk::limits + 容量 ──────────────
-        // 单命令字节上限 = min(MDTS 折算, 16-bit NLB 上限)：
-        //   · max_transfer_bytes 已按 MDTS × CAP.MPSMIN 折算（见上）；
-        //   · NLB 是 16-bit (0's based) ⇒ 单命令最多 65536 个逻辑块。
-        // PRP 容量本身也被 max_transfer_bytes 兜住（同一上限推导）。
-        uint64_t max_hw = max_transfer_bytes;
-        const uint64_t nlb_cap = 65536ull * (uint64_t)ss;
-        if (max_hw == 0 || max_hw > nlb_cap) max_hw = nlb_cap;
+            // 防御：活跃列表理论上不会给 nsze=0，真遇到就跳过（不占稠密下标）。
+            if (nsze == 0 || ss == 0) {
+                pr_warn("[NVMe] nsid=%u active but empty (nsze=%lx ss=%u), skip\n",
+                        nsid, nsze, ss);
+                continue;
+            }
 
-        gendisks[ns - 1].configure(
-            this, ns, my_index,
-            ss, mps_shift, max_hw, (uint32_t)IO_SQ_ENTRY_COUNT,
-            vwc_supported, dsm_supported, wz_supported, nsze);
-        pr_info("[NVMe] gendisk %s: lba=%u max_hw=%u cap=%lx flush=%u\n",
-                gendisks[ns - 1].name(), ss, (uint32_t)max_hw,
-                nsze, (uint32_t)vwc_supported);
+            const uint32_t idx = active;
+            NSs[idx].sector_size   = ss;
+            NSs[idx].sector_count  = nsze;
+            NSs[idx].block_device_type = 0;
+            NSs[idx].one_time_read_limit  = max_transfer_bytes;
+            NSs[idx].one_time_write_limit = max_transfer_bytes;
+
+            auto* priv = reinterpret_cast<NVMe_device_private_v2*>(&NSs[idx].private_data);
+            priv->controller = this;
+            priv->nsid = nsid;
+            NSs[idx].ops.read    = nvme_read_op;
+            NSs[idx].ops.write   = nvme_write_op;
+            NSs[idx].ops.flush   = nvme_flush_op;
+            NSs[idx].ops.discard = nvme_discard_op;
+
+            pr_info("[NVMe] NS %u: size=%lx sectors, sector_size=%u\n",
+                    nsid, nsze, ss);
+
+            // ── 新块层入口：把设备事实折成 kblk::limits + 容量 ──────────
+            // 单命令字节上限 = min(MDTS 折算, 16-bit NLB 上限)：
+            //   · max_transfer_bytes 已按 MDTS × CAP.MPSMIN 折算（见上）；
+            //   · NLB 是 16-bit (0's based) ⇒ 单命令最多 65536 个逻辑块。
+            // PRP 容量本身也被 max_transfer_bytes 兜住（同一上限推导）。
+            uint64_t max_hw = max_transfer_bytes;
+            const uint64_t nlb_cap = 65536ull * (uint64_t)ss;
+            if (max_hw == 0 || max_hw > nlb_cap) max_hw = nlb_cap;
+
+            gendisks[idx].configure(
+                this, nsid, my_index,
+                ss, mps_shift, max_hw, (uint32_t)IO_SQ_ENTRY_COUNT,
+                vwc_supported, dsm_supported, wz_supported, nsze);
+            pr_info("[NVMe] gendisk %s: lba=%u max_hw=%u cap=%lx flush=%u\n",
+                    gendisks[idx].name(), ss, (uint32_t)max_hw,
+                    nsze, (uint32_t)vwc_supported);
+            ++active;
+        }
+
+        // 数组上界先满了：本批还有没消费的 NSID，记下来后面告警。
+        if (consumed < got) { overflow = true; break; }
+
+        // 列表未填满 ⇒ 已是最后一批。填满则可能还有后续，用 cursor 继续查。
+        if (got < 1024) break;
+        // 防御：保证下一批的起点真的前进了，否则会原地打转。
+        if (cursor <= batch_start) {
+            pr_err("[NVMe] active ns list not advancing (cursor=%u)\n", cursor);
+            return wrong_kurd();
+        }
     }
+
+    if (active == 0) {
+        pr_err("[NVMe] no active namespace found\n");
+        return wrong_kurd();
+    }
+    if (overflow) {
+        // 数组上界用尽：多出来的 namespace 未配置。NN 是控制器声明的上限，
+        // 正常不会到这一步；到了说明 64 的上界该抬了。
+        pr_warn("[NVMe] namespace array cap (%u) reached, extra namespaces ignored\n",
+                (uint32_t)nn);
+    }
+    NS_count = active;
 
     // Read CMB register info if available
     uint32_t cmbloc = head_regs->controller_memory_buffer_location;
@@ -460,7 +533,8 @@ KURD_t NVMe_Controller::second_stage_init()
     }
 
     state = NVMe::CTRL_READY;
-    pr_info("[NVMe] init complete (%u namespaces)\n", (uint32_t)nn);
+    pr_info("[NVMe] init complete (%u active namespaces, NN=%u)\n",
+            (uint32_t)active, (uint32_t)nn);
     return empty_kurd;
 }
 

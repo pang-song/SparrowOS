@@ -76,12 +76,8 @@ void blk_list(exec_log_slice& out)
                 continue;
             }
             const kblk::limits& lim = d->get_limits();
-            // 未就绪（capacity 0）的 gendisk 不是盘：只计数，不缩行。
-            // 实测：QEMU 的 Identify Controller 把 NN 报成 64（最大命名空间数），
-            // 而实际只有 1 个 namespace 活着；按 NN 枚举时其余 63 个的
-            // Identify Namespace 返回全零（nsze=0 → capacity=0）。
-            // 正确做法是驱动侧用 Active Namespace List（CNS=02h）枚举——那属于
-            // NVMe 驱动，不归本命令；这里只如实跳过并报数，不替驱动猜 ns 数。
+            // 防御：驱动已用 Active Namespace List（CNS=02h）枚举，数组中
+            // 不应再有 capacity=0 的空壳；真遇到就如实跳过并计数，不替驱动猜。
             if (lim.logical_block_size == 0 || d->capacity_lbas() == 0) {
                 ++not_ready;
                 continue;

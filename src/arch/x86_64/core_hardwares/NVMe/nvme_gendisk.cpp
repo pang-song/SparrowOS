@@ -6,7 +6,8 @@
  *                （LBA 大小、MPS、MDTS 折算上限、VWC/ONCS 支持位、nsze）
  *                折成块层只认识的 kblk::limits + capacity。
  *   name()       "nvme<ctrl>n<nsid>"，写进对象内固定 char[16]。
- *   get_gendisk() 控制器侧的数组视图（0-based index ↔ nsid = index + 1）。
+ *   get_gendisk() 控制器侧的数组视图（数组稠密：下标 ↔ gendisk，NSID 存在
+ *                对象内并由 name() 体现；不要假设 nsid = index + 1）。
  *
  * 三原语本身在 nvme_gendisk_queue.cpp / nvme_gendisk_reap.cpp，不在这里。
  */
