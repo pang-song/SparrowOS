@@ -11,6 +11,12 @@ set(Block_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kblk_gendisk_split.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kblk_gendisk_pump.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/block_kshell_commands.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpt.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpt_name.cpp
+    # GPT 头/项数组 CRC32。kernel.elf 目前没有链 boot_util_module
+    # （那份只进 init.elf / panic.elf），而 CRC 算法只允许一个副本
+    # （见 util/crc32.h 头注），所以把这个平台中立 TU 直接编进本模块。
+    ${CMAKE_SOURCE_DIR}/src/utils/crc32.cpp
 )
 
 add_library(Block_module OBJECT ${Block_SOURCE})

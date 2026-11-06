@@ -26,6 +26,7 @@
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"                  // strlen_in_kernel / strcmp_in_kernel
 #include "block_device.hpp"
+#include "gpt.h"                            // kblk::gpt 只读解析（GPT + 分区项）
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/phyaddr_accessor.h"
@@ -36,6 +37,14 @@ namespace {
 constexpr uint64_t kRdMaxLbas  = 64;    ///< 单次读上限（LBA 数），超出提示分次
 constexpr uint32_t kDumpBytes  = 64;    ///< 十六进制窗口：前 64 字节
 constexpr uint64_t kPageBytes  = 0x1000;
+
+// Linux swap 头（PAGE_SIZE = 4096 的那套布局）：魔数在 PAGE_SIZE-10。
+constexpr uint64_t kSwapProbeBytes    = 4096;
+constexpr uint32_t kSwapMagicOffset   = 4086;   ///< "SWAPSPACE2"
+constexpr uint32_t kSwapVersionOffset = 1024;
+constexpr uint32_t kSwapLastPageOffset = 1028;
+constexpr uint32_t kSwapUuidOffset    = 1036;
+constexpr uint32_t kSwapUuidBytes     = 16;
 
 bool tok_is(const token_t& t, const char* s)
 {
@@ -204,19 +213,197 @@ void blk_rd(const line_t* line, exec_log_slice& out)
     (void)FreePagesAllocator::free(pa, alloc_bytes);
 }
 
+// ── GPT / swap 子命令的小工具 ───────────────────────────────────────────────
+
+/// ctrl/ns → gendisk；失败时打印原因并返回 nullptr。
+kblk::gendisk* find_disk(exec_log_slice& out, uint64_t ctrl_i, uint64_t ns_i,
+                         const char* who)
+{
+    if (NVMe_Controller::node_array == nullptr ||
+        ctrl_i >= NVMe_Controller::controllers_count) {
+        out.print(klog::level::ERROR, "[ERROR] %s: ctrl_index out of range\n", who);
+        return nullptr;
+    }
+    NVMe_Controller* ctrl = NVMe_Controller::node_array[ctrl_i].controller;
+    if (ctrl == nullptr) {
+        out.print(klog::level::ERROR, "[ERROR] %s: ctrl=%llu not attached\n",
+                  who, (unsigned long long)ctrl_i);
+        return nullptr;
+    }
+    kblk::gendisk* d = ctrl->get_gendisk((uint32_t)ns_i);
+    if (d == nullptr) {
+        out.print(klog::level::ERROR, "[ERROR] %s: ns_index out of range\n", who);
+        return nullptr;
+    }
+    return d;
+}
+
+/// GUID 按 UEFI 文本形式打印：前三个字段是小端，其余按字节序。
+/// 输出 8-4-4-4-12 大写，36 字符 + NUL。
+void guid_to_text(const uint8_t* g, char out[37])
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint32_t n = 0;
+    auto byte = [&](uint8_t b) {
+        out[n++] = hex[(b >> 4) & 0xF];
+        out[n++] = hex[b & 0xF];
+    };
+    for (int i = 3; i >= 0; --i) byte(g[i]);
+    out[n++] = '-';
+    for (int i = 5; i >= 4; --i) byte(g[i]);
+    out[n++] = '-';
+    for (int i = 7; i >= 6; --i) byte(g[i]);
+    out[n++] = '-';
+    for (uint32_t i = 8; i < 10; ++i) byte(g[i]);
+    out[n++] = '-';
+    for (uint32_t i = 10; i < 16; ++i) byte(g[i]);
+    out[n] = '\0';
+}
+
+/// 小端 32 位读取（swap 头字段）。
+uint32_t le32(const uint8_t* p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/// `blk gpt <ctrl> <ns>` —— 打印整盘 GPT 的分区项（只读）。
+void blk_gpt(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 4) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: blk gpt <ctrl_index> <ns_index>\n");
+        return;
+    }
+    uint64_t ctrl_i = 0, ns_i = 0;
+    if (!token_to_uint64(line->tokens[2], &ctrl_i) ||
+        !token_to_uint64(line->tokens[3], &ns_i)) {
+        out.print(klog::level::ERROR, "[ERROR] blk gpt: args must be numbers\n");
+        return;
+    }
+    kblk::gendisk* d = find_disk(out, ctrl_i, ns_i, "blk gpt");
+    if (d == nullptr) return;
+
+    kblk::block_device dev = d->whole();
+    kblk::gpt::table t{};
+    kblk::status st = kblk::status::ok;
+    if (!kblk::gpt::parse(dev, t, st)) {
+        out.print(klog::level::ERROR, "[ERROR] blk gpt: %s (%s)\n",
+                  kblk::status_name(st), t.why != nullptr ? t.why : "-");
+        return;
+    }
+
+    for (uint32_t i = 0; i < t.count; ++i) {
+        const kblk::gpt::entry& e = t.entries[i];
+        char guid[37];
+        guid_to_text(e.type_guid, guid);
+        out.print(klog::level::INFO,
+                  "idx=%u start=%llu end=%llu type=%s name=%s\n",
+                  (unsigned)e.index,
+                  (unsigned long long)e.first_lba,
+                  (unsigned long long)e.last_lba, guid, e.name);
+    }
+    out.print(klog::level::INFO, "total=%u collected=%u\n", (unsigned)t.total,
+              (unsigned)t.count);
+}
+
+/// `blk swap <ctrl> <ns> <first_lba>` —— 读分区前 4096B 校验 Linux swap 头。
+/// **只读**：不写任何盘面字节。
+void blk_swap(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 5) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: blk swap <ctrl_index> <ns_index> <first_lba>\n");
+        return;
+    }
+    uint64_t ctrl_i = 0, ns_i = 0, first = 0;
+    if (!token_to_uint64(line->tokens[2], &ctrl_i) ||
+        !token_to_uint64(line->tokens[3], &ns_i) ||
+        !token_to_uint64(line->tokens[4], &first)) {
+        out.print(klog::level::ERROR, "[ERROR] blk swap: args must be numbers\n");
+        return;
+    }
+    kblk::gendisk* d = find_disk(out, ctrl_i, ns_i, "blk swap");
+    if (d == nullptr) return;
+    const kblk::limits& lim = d->get_limits();
+    if (lim.logical_block_size == 0) {
+        out.print(klog::level::ERROR, "[ERROR] blk swap: device not ready (lbs=0)\n");
+        return;
+    }
+
+    // 512e 盘 = 8 个 LBA，4Kn 盘 = 1 个 LBA；按逻辑块换算凑够 >= 4096 字节。
+    const uint64_t count = (kSwapProbeBytes + lim.logical_block_size - 1) /
+                           lim.logical_block_size;
+    const uint64_t bytes = count * (uint64_t)lim.logical_block_size;
+    const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
+
+    KURD_t kurd{};
+    phyaddr_t pa = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
+                                             page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+        out.print(klog::level::ERROR, "[ERROR] blk swap: page alloc failed (%llu bytes)\n",
+                  (unsigned long long)alloc_bytes);
+        return;
+    }
+
+    kblk::block_device dev = d->whole();
+    kblk::status st = dev.read(first, count, kblk::pbuf_t{pa, bytes});
+    if (st != kblk::status::ok) {
+        out.print(klog::level::ERROR, "[ERROR] blk swap: %s\n", kblk::status_name(st));
+        (void)FreePagesAllocator::free(pa, alloc_bytes);
+        return;
+    }
+
+    const uint8_t* buf = (const uint8_t*)PHYACC_VA(pa);
+    static const char kMagic[] = "SWAPSPACE2";
+    bool magic_ok = true;
+    for (uint32_t i = 0; i < 10; ++i) {
+        if (buf[kSwapMagicOffset + i] != (uint8_t)kMagic[i]) { magic_ok = false; break; }
+    }
+    const uint32_t version = le32(buf + kSwapVersionOffset);
+    if (!magic_ok || version != 1u) {
+        out.print(klog::level::ERROR,
+                  "not a linux swap: magic=%s version=%u (lba=%llu)\n",
+                  magic_ok ? "ok" : "missing", (unsigned)version,
+                  (unsigned long long)first);
+        (void)FreePagesAllocator::free(pa, alloc_bytes);
+        return;
+    }
+
+    const uint64_t last_page = le32(buf + kSwapLastPageOffset);
+    char uuid[33];
+    static const char hex[] = "0123456789abcdef";
+    for (uint32_t i = 0; i < 16; ++i) {
+        uuid[i * 2]     = hex[(buf[kSwapUuidOffset + i] >> 4) & 0xF];
+        uuid[i * 2 + 1] = hex[buf[kSwapUuidOffset + i] & 0xF];
+    }
+    uuid[32] = '\0';
+
+    out.print(klog::level::INFO,
+              "swap: magic=SWAPSPACE2 version=%u last_page=%llu uuid=%s\n",
+              (unsigned)version, (unsigned long long)last_page, uuid);
+    (void)FreePagesAllocator::free(pa, alloc_bytes);
+}
+
 KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: blk <list|rd ...>\n"
+                  "[ERROR] Usage: blk <list|rd|gpt|swap ...>\n"
                   "        blk list\n"
-                  "        blk rd <ctrl_index> <ns_index> <lba> <count>\n");
+                  "        blk rd <ctrl_index> <ns_index> <lba> <count>\n"
+                  "        blk gpt <ctrl_index> <ns_index>\n"
+                  "        blk swap <ctrl_index> <ns_index> <first_lba>\n");
         return KURD_t{};
     }
     if (tok_is(line->tokens[1], "list")) {
         blk_list(out);
     } else if (tok_is(line->tokens[1], "rd")) {
         blk_rd(line, out);
+    } else if (tok_is(line->tokens[1], "gpt")) {
+        blk_gpt(line, out);
+    } else if (tok_is(line->tokens[1], "swap")) {
+        blk_swap(line, out);
     } else {
         out.print(klog::level::ERROR, "[ERROR] blk: unknown subcommand\n");
     }
@@ -224,7 +411,7 @@ KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
 }
 
 const kshell_v2_cmd_t g_blk_v2_command_table[] = {
-    {"blk", "Block device read-only commands <list|rd>",
+    {"blk", "Block device read-only commands <list|rd|gpt|swap>",
         cmd_blk, command_risk_level_t::SAFE, false},
 };
 
