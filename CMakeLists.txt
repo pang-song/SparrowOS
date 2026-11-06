@@ -127,6 +127,10 @@ add_subdirectory(src/arch/x86_64/Processor)
 add_subdirectory(src/arch/x86_64/Interrupts)
 add_subdirectory(src/firmware)
 add_subdirectory(src/scheduler)
+# 三端共用 util：boot_util_module（init/panic）+ boot_cfg_core_module
+# （init/kernel/panic）。必须早于 kernel.elf，后者直接引用
+# $<TARGET_OBJECTS:boot_cfg_core_module>。
+add_subdirectory(src/utils)
 
 add_executable(symbols_dumper
     build_utils/ksymbols_dumper.cpp
@@ -153,7 +157,7 @@ add_executable(kernel.elf
     src/utils/init_printk.cpp
     src/utils/printk.cpp
     src/utils/boot_cfg.cpp
-    src/utils/text_cfg.cpp
+    $<TARGET_OBJECTS:boot_cfg_core_module>
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
     src/utils/vprintkv2.cpp
@@ -243,7 +247,6 @@ endif()
 # 两个镜像装的是同一批「平台中立模块」的 .o，只是各自换平台实现 TU：
 #   · 中立模块先定义（OBJECT 库，按需注入）；
 #   · 再进 init.elf / panic.elf 自己的子档（源文件清单 + 平台钩子）。
-add_subdirectory(src/utils)                 # boot_util_module（init/panic 共用 util）
 add_subdirectory(src/block)                 # Block_module（kernel.elf 世界的块层：gendisk/bio）
 add_subdirectory(src/init/core_hardwares)   # nvme_boot / block / e1000e / init_gop
 add_subdirectory(src/init/ravenfs)          # ravenfs_module（平台中立 FS 核心）

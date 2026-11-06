@@ -203,6 +203,18 @@ struct boot_cfg_stat {
     uint32_t err_line;  // status != ok/empty 时的行号（1-based）
 };
 
+// ────────────────────────────────────────────────────────────────
+// 共享 core（init / kernel / panic 三端同一份实现，见
+// src/utils/boot_cfg_core.cpp）：
+//   text/size 指向一段已清洗文本（构建期 canonical 形态）；owner_mask 指定
+//   本映像消费哪些键。函数先归默认，再解析并按 schema 落地；整份坏 / 单键坏
+//   都只回默认或丢该键，绝不 halt。
+//   返回实际生效键数（仅 owner 命中的键）。
+// ────────────────────────────────────────────────────────────────
+uint32_t boot_cfg_apply_text(const char* text, uint32_t size,
+                             uint8_t owner_mask,
+                             boot_cfg_t* out, boot_cfg_stat* stat);
+
 extern boot_cfg_t     g_boot_cfg;
 extern boot_cfg_stat  g_boot_cfg_stat;
 

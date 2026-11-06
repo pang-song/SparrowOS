@@ -65,7 +65,6 @@ add_executable(init.elf
     ${CMAKE_CURRENT_SOURCE_DIR}/util/stack_trace.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/initramfs_lookup.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/init_fatal.cpp
-    ${CMAKE_SOURCE_DIR}/src/utils/text_cfg.cpp             # 纯文本键值解析（与 kernel 同一份）
     ${CMAKE_SOURCE_DIR}/src/utils/util.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/kcirclebufflogMgr_v2.cpp
 
@@ -89,6 +88,7 @@ add_executable(init.elf
     $<TARGET_OBJECTS:ravenfs_module>     # RavenFS 核心
     $<TARGET_OBJECTS:boot_mm_module>     # 堆 + 页表算法
     $<TARGET_OBJECTS:boot_util_module>   # CMOS/UUID/CRC32/fullmemdump/vm_interval/vprintkv2
+    $<TARGET_OBJECTS:boot_cfg_core_module> # /boot.cfg 解析/落地（三端同一批 .o）
     $<TARGET_OBJECTS:serial_module>      # 三端共用轮询串口
 
     # ── init 私有子系统 ──

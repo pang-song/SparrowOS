@@ -29,3 +29,20 @@ target_include_directories(boot_util_module PRIVATE
 
 # 宪法 §1.3 的标准 freestanding 选项组，见 cmake/interface-flags.cmake §6
 target_link_libraries(boot_util_module PRIVATE freestanding_module_flags)
+
+# ── /boot.cfg 的共享解析/落地核心（init / kernel / panic 三端同一批 .o）──
+# 收进来的是「文本 → schema → boot_cfg_t」这条链，不含任何平台依赖：
+#   · 三端必须看到完全相同的解析与落地行为，因此不能各自把源文件编一遍；
+#   · 新增键只改 boot_cfg_core.cpp 的 apply_entry，不再三端各写一份。
+set(boot_cfg_core_SOURCE
+    ${CMAKE_CURRENT_SOURCE_DIR}/boot_cfg_core.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/text_cfg.cpp
+)
+
+add_library(boot_cfg_core_module OBJECT ${boot_cfg_core_SOURCE})
+
+target_include_directories(boot_cfg_core_module PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/include
+)
+
+target_link_libraries(boot_cfg_core_module PRIVATE freestanding_module_flags)
