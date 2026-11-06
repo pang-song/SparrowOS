@@ -64,9 +64,10 @@
  *   批次正确性  **不假设 CQE 按 SQ 顺序完成**（NVMe 规范不保证）。
  *              wait_one() 只保证「至少一片结案」；正确性靠醒来后的全量
  *              try_reap + 重判。完成顺序只是优化，不是前提。
- *   同队列约束  同一个 bio 的全部 piece 固定在一条提交队列上（首次
- *              try_queue_one 时把 queue_id 钉住）。否则线程跨核迁移会让片
- *              散到不同 SQ，wait_one 就得同时盯多个队列、记账也要跨队列同步。
+ *   队列身份    **bio 不持有任何队列句柄**（块层不认识 SQ / 提交队列）。
+ *              每条 piece 的队列身份由驱动编码进 piece::cid（驱动私有句柄），
+ *              try_reap / wait_one 自己解出来。因此同一 bio 的片可以散在不同
+ *              队列上（线程跨核迁移就自然会发生），块层的记账不依赖队列身份。
  *   记账位置    piece 的 status 由**提交线程**在 try_reap 里收；中断不碰。
  *
  * ═══════════════════════════════════════════════════════════════════════════
@@ -118,8 +119,6 @@ class bio;
 
 /// 驱动侧「无此句柄」的统一值（NVMe cid 是 16 位，取不到这么大）。
 inline constexpr uint32_t CID_INVALID = 0xFFFFFFFFu;
-/// 本 bio 尚未钉住提交队列。
-inline constexpr uint32_t QUEUE_INVALID = 0xFFFFFFFFu;
 
 // ══════════════════════════════════════════════════════════════════════════
 // 单次返回值（F5 决策：先用平铺枚举，块设备实体多起来再升级 KURD）
@@ -186,7 +185,9 @@ struct limits {
 struct piece {
     uint64_t lba = 0;    ///< gendisk 坐标系（已由 block_device 加过 start_lba）
     uint32_t count = 0;  ///< 逻辑块数；flush 可为 0
-    uint32_t cid = CID_INVALID;  ///< 驱动私有句柄（NVMe: SQ 槽号），投出后回填
+    /// 驱动私有句柄，投出后回填。**队列身份也由驱动编码在这里**（NVMe 约定：
+    /// 高 16 位 = qid、低 16 位 = SQ 槽号），块层不解释、只原样回传给 wait_one。
+    uint32_t cid = CID_INVALID;
     uint16_t detail = 0;         ///< 设备原生完成状态（NVMe: 15-bit），诊断用
     status st = status::ok;      ///< 本片结果（首错保留到 bio::result）
     bool inflight = false;       ///< 已投出、尚未结案
@@ -239,8 +240,6 @@ public:
     bio_state state() const { return state_; }
     /// 聚合结果：submit()/wait() 的返回值也会被记在这里（首错保留）。
     status result() const { return result_; }
-    /// 钉住的提交队列（首次 try_queue_one 之后有效）。
-    uint32_t queue_id() const { return queue_id_; }
     /// 切出来的片数。未提交为 0。
     uint32_t piece_count() const { return piece_count_; }
     /// 片数组：未提交 / 未分片时为 nullptr（未分片时内部用单片内联，不外露）。
@@ -256,7 +255,6 @@ private:
     uint64_t disk_lba_ = 0;
     uint64_t count_ = 0;
     pbuf_t buf_{};
-    uint32_t queue_id_ = QUEUE_INVALID;
     uint32_t piece_count_ = 0;
     piece single_{};          ///< 单片内联：未分片时 pieces_ 指向它，零分配
     piece* pieces_ = nullptr; ///< 分片时指向堆数组（owns_pieces_ = true）
@@ -343,17 +341,17 @@ public:
 protected:
     // ── 驱动三原语（锁只出现在这里，本类其余代码不加锁）──────────────────
     //
-    /// 投一片。**首次调用必须把 b.queue_id_ 钉住**，此后该 bio 的所有片都走
-    /// 同一条队列（线程迁移也不得改）。槽位已满返回 full 且**不得**动 p。
+    /// 投一片。驱动自行决定走哪条提交队列，并把它编码进 p.cid（连同槽号）。
+    /// 槽位已满返回 full 且**不得**动 p。
     virtual issue_result try_queue_one(bio& b, piece& p) = 0;
 
     /// 非阻塞结案：已完成则回填 p.st / p.detail、回收驱动槽位、返回 true；
-    /// 仍在飞返回 false。要求 b.queue_id_ 已被钉住。
+    /// 仍在飞返回 false。队列身份从 p.cid 解（由 try_queue_one 回填）。
     /// **不写 p.inflight**（那是块层的账），也**不碰中断路径**。
     virtual bool try_reap(bio& b, piece& p) = 0;
 
-    /// 阻塞到 cid 结案。醒来后调用方**必须重判**：唤醒是按 SQ 广播的，
-    /// 本片可能还没回来。返回只代表「至少有一片结案了」。
+    /// 阻塞到 cid 结案（队列身份由驱动从 cid 解）。醒来后调用方**必须重判**：
+    /// 唤醒是按 SQ 广播的，本片可能还没回来。返回只代表「至少有一片结案了」。
     virtual void wait_one(bio& b, uint32_t cid) = 0;
 
 private:
