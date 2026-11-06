@@ -25,9 +25,11 @@
    代价：丢唤醒 = 任务永久挂起，防线整体移交 CI。
 5. NVMe `block_queue` 从 CQ 下放到每个 SQ（每 SQ 已有自己的 `block_tokens[]`，再补自己的
    等待队列），谓词与守护锁不再跨结构借锁（今天是「SQ 的数据用 CQ 的锁护」）。
-6. 句柄系统（`container` / `bq_alloc` / `bq_free` / `container_lock` / `next_will_alloc_qid`）
-   整体退役；`block_queue` 的死代码（`state` / `enable_queue` / `disable_queue` /
-   `is_queue_ready` / `pop_head` / `queue_event`）一并清除。
+6. 句柄系统整体退役（已完成，2026-11-06 第 4 跳）：`container` / `container_lock` /
+   `bq_id_t` / `bq_alloc` / `bq_free` / `next_will_alloc_qid` / `block_queue` 全部删除，
+   连 `block_if_equal_byqid`（调用号 6）与 `bq_timeout_sweeper` 一起走。
+   现存只剩：`locked_list<task*>` + `block_if_equal`（调用号 7）+
+   `bq_pop_all` / `bq_flush_pending` 两段式。
 
 ## 二、不变量（后续每一跳都必须守住）
 
@@ -50,8 +52,8 @@
 | 1 | `locked_list` + 指针版签名（调用号 7）+ 旧版改名 `block_if_equal_byqid`（6）+ **i8042 LED worker 试点** | ✅ 2026-11-06 |
 | 2 | **i8042 中断 handler 与线程消费者**：analyzed / char / text_input 三个订阅队列切指针（IRQ 唤醒侧 + 线程等待侧），删对应 `_qid`；新增 `kbdinject` / `kbdcons` 测试入口 | ✅ 2026-11-06 |
 | 3 | NVMe：cq 等待队列下放 per-SQ，中断改「先发布后唤醒」两段式（补独立 `cq_lock` 护环状态） | ✅ 2026-11-06 |
-| 4 | 拔 `container` / `bq_alloc` / `bq_free` / `container_lock` + 超时扫描退役 + 删 `block_queue` 死代码（含 i8042 scancode 死队列） | ⬜ |
-| 5 | 删 `block_if_equal_byqid` 与调用号 6（最后一批调用点迁完才做） | ⬜ |
+| 4 | 拔 `container` / `bq_alloc` / `bq_free` / `container_lock` + 超时扫描退役 + 删 `block_queue` 死代码（含 i8042 scancode 死队列）**+ 顺带删 `block_if_equal_byqid` 与调用号 6** | ✅ 2026-11-06 |
+| 5 | ~~删 `block_if_equal_byqid` 与调用号 6~~ | 并入第 4 跳（见下） |
 
 **顺序说明**：曾讨论「先去超时、再上指针」。实际执行选了「指针先上」——新路径本就不带
 超时，旧路径的超时随句柄系统在第 4 跳一并退役，这样并存期间新旧两套只差「指针 vs 句柄」
@@ -62,6 +64,11 @@
 订阅队列迁完（中断 handler 唤醒侧 + 线程消费者等待侧）。理由：i8042 是「真 IRQ 上下文
 pop `locked_list`」的唯一现成试验场，且其三个消费者线程结构简单；NVMe 的 per-SQ 下放
 牵动环状态锁重排（`cq_lock`），留在下一跳整块做。
+
+**第 5 跳并入第 4 跳（2026-11-06）**：原计划把「删 `block_if_equal_byqid`（6 号）」留成
+单独一跳，前提是「最后一批调用点迁完」。实际上第 3 跳之后它已经零调用者，而它的实现
+必须经 `container` 查表——容器一拔，这个函数就没有实现的可能。于是「删容器」和「删
+byqid」只能是同一跳，硬拆会让中间态不可编译（违反 §7.4 bisect-safe）。
 
 ## 四、第 1 跳验证记录（2026-11-06）
 
@@ -170,8 +177,48 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
   这条收益目前只有结构证据（每 SQ 独立队列 + 按 `belonged_cqid` 逐 SQ 唤醒），
   没有运行期命中。等内核侧出现第一条真实 IO（或加一条块读测试命令）再补测。
 
-## 七、待办 / 风险
+## 七、第 4 跳验证记录（2026-11-06）—— 老代码退役
 
+**删除清单**（全部零调用者，逐项确认后删）：
+- `src/scheduler/bq_system.cpp`：`container`（`rb_map<bq_id_t, block_queue*>`）/
+  `container_lock` / `next_will_alloc_qid` / `bq_system_init` / `bq_alloc` / `bq_free` /
+  `block_queue` 全部成员函数（`push_tail` / `enable_queue` / `disable_queue` /
+  `is_queue_ready` / `pop_head` / `pop_timeouts` / `pop_all` / `get_queue_event`）/
+  `bq_timeout_sweeper`。文件只剩 `bq_pop_all` + `bq_flush_pending` + clamp 构造。
+- `block_if_equal_byqid`（旧句柄版 cppenter，调用号 6）与 `yield.asm` 的
+  `block_if_equal_byqid` / `block_queue` 两个桩、`KTHREAD_CALL_BLOCK_QUEUE(_IF_EQUAL)` 宏。
+- `scheduler_types.h`：`BLOCK_QUEUE_SYSTEM_EVENTS` 事件树、`bq_id_t` / `BQ_ID_INVALID`、
+  调用号 5 / 6。**编号不复用**（历史 vmcore / 日志里的 KURD 与调用号要保持可解读）。
+- `bq_timeout_sweeper` 线程与 `if_bq_sweeper` 开关（`kthread_ymir.cpp` / `.h`）。
+- i8042 `i8042_scancode_buffer_subscriber_queue`（只 `new` 从未用的死队列）。
+- `bq_flush_pending` 的 `is_timeout` 参数、`blocked_tasks_clamps_t::is_timeout_mov_early`、
+  `bq_flush_pending` 内的 `0b10` 超时位。唤醒返回码现在恒为 `1`。
+- `block_if_equal` 里对 `min_wakeup_stamp` 的写入（它只服务 sleep_queue）。
+
+**保留 / 有意不动**：
+- `KURD` 里 `TASK_ON_BLOCK_QUEUE` 原因常量：名字带历史包袱，但语义仍是「任务已挂在某条
+  阻塞队列上，外部不得直接唤醒」；改名属于错误树拓扑命名，留给设计方拍。
+- `rb_map<K,V>`：句柄系统是它唯一调用者，但它是纯容器库（Ktemplats RBTree 之上的通用
+  映射），不属于本次退役范围。只把注释里的 `block_queue` 示例换掉。
+
+**为什么第 5 跳并入本跳**：`block_if_equal_byqid` 的实现必须经 `container` 查表；
+容器一删它就没有实现可能。硬拆成两跳会产生「不可编译的中间态」，违反 §7.4。
+
+**验证（QEMU）**：
+- 编译：`make kernel_resources` 零错误（g++）；`readelf -SW` 无 `.ltext`。
+- 符号面：`nm` 中 `block_if_equal_byqid` / `bq_alloc` / `bq_free` / `bq_timeout_sweeper` /
+  `container`（BQ 那个）全部消失；只剩 `block_if_equal` / `bq_pop_all` / `bq_flush_pending`。
+- 冒烟：`tcg-trace.sh` → `RESULT=KSHELL`。
+- kshell CI 回归（i8042 第 2 跳路径，证明退役没伤到指针版）：
+  - `kbdcons start` → `(resident) q_depth=1`
+  - `kbdinject 0x1e/0x9e` → `kbdcons wait` → **`WOKEN rounds 0->1 chars 0->1`**
+  - `kbdchars 4` → `ch='a' src=0x1e flags=0x0000`
+- NVMe（第 3 跳路径，证明阻塞入口换掉后 IO 仍闭环）：3 控制器各
+  `submit == processed == 78`、`irq == done == 78`、每 SQ `waiters=0`、所有锁 `status=0`。
+
+## 八、待办 / 风险
+
+- [x] 跳 4：句柄系统（容器 / 句柄 / qlock / 超时 sweeper / 调用号 6）全部删除。
 - [x] 跳 3 的 NVMe 中断两段式：`cq_wq_lock > sq_lock` 嵌套已拆；`cq_complex` 环状态改用独立
       `cq_lock`；等待队列已下放 per-SQ。（验证见 §六）
 - [ ] **I/O SQ 运行期路径未覆盖**：内核暂无块设备消费者，sqid 1..6 零提交。需要一条
@@ -183,7 +230,8 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
 - [ ] int 226 的 IDT DPL 未核：若 ring3 可达，裸指针 arg0 需补 ring3 约束（现按内核态用）。
 - [x] `wait_type` 取值定稿：i8042 LED/analyzed/char/text_input 全部 `wait_other`（等发布）；
       NVMe 全部 `wait_io`（跳 3 实测 78×3 次命中均为 6）。
-- [ ] `kbdcons` / `kbdinject` 是测试入口（kshell 命令），长期归属：要么并入正式键盘测试
-      套件，要么在第 4 跳后随句柄系统一起清理；当前保留，CI 用人肉命令清单驱动。
+- [ ] `kbdcons` / `kbdinject` 是测试入口（kshell 命令）。第 4 跳后句柄系统已走，它们
+      留下作为「指针版阻塞原语」的回归探针（CI 用人肉命令清单驱动）；若要收编进正式
+      键盘测试套件或删除，另行决定。
 - [ ] `i8042_blockable_keyboard_listening` 仍零调用者（真实消费 API 未接线）；其
       `kptrace` 门槛对「新造线程」误判的问题另案处理。

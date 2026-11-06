@@ -19,7 +19,7 @@
  *   `arch/x86_64/core_hardwares/NVMe/Identify_structues.h` Identify 数据结构
  *
  * 不参考、不复用：
- *   `NVMe_surface.h` 的 NVMe_Controller（线程上下文运行时：锁、block_queue、
+ *   `NVMe_surface.h` 的 NVMe_Controller（线程上下文运行时：锁、等待队列、
  *   MSI-X、每 CPU 队列、并行初始化）。
  *
  * ════════════════════════════════════════════════════════════════

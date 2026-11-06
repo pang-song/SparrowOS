@@ -1,13 +1,20 @@
-# block_queue spec（契约，非日志）
+# block_queue spec（已退役，2026-11-06）
 
 > 最终版 — 2026-07-01
 > 所有决策已在 `git log` 中记录，此文件只写最终结论。
 
-> **迁移期注记（2026-11-06）**：本文所称 `block_if_equal(qid, …)` 现名
-> `block_if_equal_byqid`（调用号 6）。指针版 `block_if_equal`（调用号 7，arg0 =
-> `Ktemplats::locked_list<task*>*`、第 4 参 `wait_type`、**无 5s 超时兜底**）另见
-> `Docs/Sched/block_if_equal_pointer_draft.md`。句柄系统（§1 容器 / §7 超时自扫）计划
-> 整体退役，届时本文降级重写；退役之前，本文仍是对 `block_if_equal_byqid` 的有效契约。
+> ## ⛔ 已退役（2026-11-06，句柄系统退役第 4 跳）——本文是历史契约，不是现行规范
+>
+> 本文描述的**句柄版 BQ 系统已从代码中整体删除**：`container` / `container_lock` /
+> `bq_id_t` / `bq_alloc` / `bq_free` / `block_queue`（`qlock` / `pop_timeouts` /
+> `enable_queue` …）/ `block_if_equal_byqid`（调用号 6）/ `bq_timeout_sweeper`。
+>
+> 现行原语是 `block_if_equal`（调用号 7）：arg0 = `Ktemplats::locked_list<task*>*`，
+> 第 4 参 `wait_type`，**无超时兜底**；只保留 `bq_pop_all` / `bq_flush_pending` 两段式。
+> 现行契约看 `Docs/Sched/block_if_equal_pointer_draft.md` 与 `Docs/LockDiscipline.md`。
+>
+> 本文件保留原因：§1 的「句柄跨边界 vs 指针走热路径」、§7 的超时自扫取舍属于已经付出
+> 代价换来的设计结论，读它比读 git log 快。**不要照它写新代码。**
 
 ---
 

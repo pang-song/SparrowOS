@@ -29,12 +29,9 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "log/printk.h"
-#include "lib/rb_map.h"
 #include "memory/FreePagesAllocator.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：帧自证 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
-extern rb_map<bq_id_t, block_queue*> container;
-extern spinrwlock_cpp_t container_lock;
 namespace {
 constexpr uint64_t kthread_yield_saved_stack_delta = 16 * sizeof(uint64_t);
 spinlock_cpp_t global_tid_lock;
@@ -384,79 +381,18 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
     
     scheduler->next_task_with_routine();
 }
-// 旧句柄版（调用号 6）：arg0 = bq_id_t，经全局容器查表。
-// 随句柄系统（container / bq_alloc / bq_free / container_lock）一并退役。
-void block_if_equal_byqid_cppenter(x64_standard_context_v2 *context)
-{
-    per_processor_scheduler*scheduler=get_self_scheduler();
-    task* blocked_task=(task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
-    uint64_t qid=context->rdi;
-    block_queue**q;
-    block_queue*waite_queue;
-    {
-        spinrwlock_interrupt_about_read_guard l(container_lock);
-        q=container.find(qid);
-        if(q==nullptr){
-            //rax里面放错误码
-        }
-        waite_queue=*q;
-    }
-    uint64_t*check_address=(uint64_t*)context->rsi;
-    uint64_t block_token=context->rdx;
-    bool should_block=false;
-    {
-        spinlock_interrupt_about_guard g(waite_queue->qlock);
-        if(*check_address==block_token)
-        {
-            {
-            context->rax|=1;
-            task::event_type_t qevt=waite_queue->get_queue_event();
-            spinlock_interrupt_about_guard h(blocked_task->task_lock);
-            kthread_common_save(context,true,blocked_task);
-            if (!blocked_task->set_blocked())
-                panic_with_kurd(context, make_kthreads_set_state_fatal());
-            blocked_task->task_event_shift(qevt);
-            blocked_task->on_blockers_queue_bit = true;
-            blocked_task->min_wakeup_stamp = ktime::get_microsecond_stamp() + 5000000;
-            should_block=true;
-            }
-            waite_queue->push_tail(blocked_task);//这里面会使用task锁保护一下事件切换历程
-        }else{
-            // 谓词已翻（要等的东西已经到了）→ 不阻塞，直接返回。
-            //
-            // 返回值编码见 task.h：bit0=已阻塞唤醒 / bit1=超时，合法取值只有
-            //     0 = 没等（本分支）   1 = 阻塞后被完成唤醒   3 = 阻塞后超时唤醒
-            // 这里【必须整字清零】：rax 进本函数时是 syscall 号
-            // kthread_call_num::block_to_queue_if_equal = 6（0b110）。
-            // 旧写法 `rax &= ~1` 只清 bit0，bit1/bit2 原样留下 → 返回 6，
-            // 调用方拿 `res & 2` 判超时（NVMe cmd_submit_and_process）就会把
-            // 「没等 = 命令已完成」误读成「超时」，把已经完成的命令判成失败。
-            // 实测（2026-11-05 TCG，gdb 断点）：res=6 且 block_tokens[cid]=0，
-            // 三个控制器被误杀两个。0b110 恰好 bit1=1 是纯巧合——
-            // 换个 syscall 号就换个坑，故按契约整字清零，不做位掩码。
-            context->rax = 0;
-        }
-        
-    }
-    if(should_block){
-        scheduler->next_task_with_routine();
-    }
-}
-// ── 指针版 block_if_equal（调用号 7）────────────────────────────────────
+// ── 指针版 block_if_equal（调用号 7，唯一的阻塞入口）──────────────────
 // arg0 直接是等待队列本体（Ktemplats::locked_list<task*>*）：无全局容器、
-// 无 bq_id_t 查表，省掉 container_lock 读锁 + rb_map::find 这一整层。
+// 无 bq_id_t 查表、无 container_lock 读锁 + rb_map::find。
 //
-// 与旧版的三处差异：
-//   1. 第 4 参 = task::event_type_t wait_type（走 rcx 进帧，见 yield.asm 桩注释）。
-//      旧版读 block_queue::queue_event，而 enable_queue 全仓库零调用者
-//      → queue_event 恒为默认值 0（= init），所有等待者都被记成 init 事件。
-//   2. 无超时兜底：不再写 min_wakeup_stamp = now+5s。那条 5s 自扫是
-//      bq_timeout_sweeper 的口粮，而 sweeper 靠全局容器枚举队列——句柄系统
-//      退役它就没了腿。决策（2026-11-06）：超时兜底本就是「中断 CI 自动化
-//      水平不够高」时代的补丁，现在模拟器 + CI 足够密，直接去掉。
-//      代价：丢唤醒 = 任务永久挂起，防线移交 CI，本原语没有第二道保险。
+// 契约：
+//   1. 第 4 参 = task::event_type_t wait_type（走 rcx 进帧，见 yield.asm 桩注释），
+//      直接记进任务的事件桶；不再有「从队列对象读事件类型」这条间接路径。
+//   2. 无超时兜底（2026-11-06 决策，第 4 跳彻底删除 sweeper）：
+//      丢唤醒 = 任务永久挂起，防线整体移交 CI。本原语没有第二道保险，
+//      所以「判谓词 + 入队」必须与唤醒侧严格互斥（见 util/locked_list.h 头注）。
 //   3. 返回值整字赋值、不做位运算。契约只有两个值：
-//      0 = 谓词已翻、没等；1 = 阻塞后被唤醒（不存在 3 = 超时态）。
+//      0 = 谓词已翻、没等；1 = 阻塞后被唤醒。
 void block_if_equal_cppenter(x64_standard_context_v2 *context)
 {
     per_processor_scheduler* scheduler = get_self_scheduler();
@@ -487,7 +423,8 @@ void block_if_equal_cppenter(x64_standard_context_v2 *context)
                 panic_with_kurd(context, make_kthreads_set_state_fatal());
             blocked_task->task_event_shift(wait_type);
             blocked_task->on_blockers_queue_bit = true;
-            blocked_task->min_wakeup_stamp = 0;   // 0 = 不参与超时弹出（已无 sweeper）
+            // min_wakeup_stamp 只服务 sleep_queue（kthread_sleep）；阻塞在等待队列上的
+            // 任务不参与任何扫描，无需写它。
             if (!q->inner.push_back(blocked_task)) {
                 // 节点分配失败 = 任务已 blocked 却没进队：没有任何路径会来唤它，
                 // 而本原语无超时兜底 → 静默返回就是永久挂起，必须就地炸。
@@ -497,7 +434,8 @@ void block_if_equal_cppenter(x64_standard_context_v2 *context)
         } else {
             // 谓词已翻（要等的东西已经到了）→ 不阻塞，整字清零返回。
             // 不能做位掩码：rax 进本函数时是调用号 7（0b111），清 bit0 会把
-            // 「没等」返回成 3（旧版里 3 = 超时）——实测坑见旧版同名注释。
+            // 「没等」返回成 3。旧句柄版正是踩了这个坑（res=6 被 NVMe 读成超时），
+            // 历史现场见 Docs/Sched/block_if_equal_pointer_draft.md。
             context->rax = 0;
         }
     }
@@ -526,11 +464,6 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
         case kthread_call_num::block:
         {
             kthread_self_blocked_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::block_to_queue_if_equal:
-        {
-            block_if_equal_byqid_cppenter(frame);
             break;
         }
         case kthread_call_num::block_if_equal:

@@ -22,12 +22,11 @@ void* kthread_ymir(void* null);
 // 其它预置内核线程（定义在各自模块，这里统一声明，供 ymir 派生 / 测试引用）：
 void* burnin_thread(void* arg);
 void* i8042_char_listener_thread(void* arg);
-void* bq_timeout_sweeper(void*);      // 定义于 src/scheduler/bq_system.cpp
 
 // ── 运行模式开关 ─────────────────────────────────────────────
 // 世界选择由启动期 boot_cfg.ymir 决定（见 boot/boot_cfg.h）：
 //   NORMAL  → 业务初始化
 //   TEST_*  → 预留测试分支（当前仅跳过业务初始化，代码由 git 历史兜底）
 
-// 是否派生 BQ 超时扫描线程（“兜底计时器”）；定义在 kthread_ymir.cpp。
-extern bool if_bq_sweeper;
+// 曾经的 `if_bq_sweeper`（BQ 超时扫描线程开关）随句柄系统在 2026-11-06 第 4 跳删除。
+// 现在没有任何超时兜底线程：阻塞原语丢唤醒 = 永久挂起，防线在 CI。

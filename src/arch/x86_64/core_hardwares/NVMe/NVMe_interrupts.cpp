@@ -224,7 +224,7 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
                 bq_pop_all(&sqs[s].wait_queue, &clamp);
             }
             if (clamp.batch_count == 0) break;
-            bq_flush_pending(&clamp, false);
+            bq_flush_pending(&clamp);
             if (clamp.is_queue_empty) break;   // 已弹空且本批已 flush
         }
     }

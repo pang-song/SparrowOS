@@ -280,7 +280,6 @@ extern "C" void kernel_start()
     //中断接管工作
     dmar::Init((dmar::acpi::DMAR_head*)gAcpiVaddrSapceMgr.get_acpi_table("DMAR"));
     main_router=new ioapic_driver(gAnalyzer->io_apic_list->front());
-    bq_system_init();
     {
         // i8042：完整控制器初始化（自检/CTR 稳定读写/强制 XLATE/flush）。
         // 失败按 boot.cfg 的硬性要求决定：require.i8042 → boot fatal（收尸）；

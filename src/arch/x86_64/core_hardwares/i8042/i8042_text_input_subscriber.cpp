@@ -12,7 +12,7 @@ u16ka text_input_event_tail_idx;
 u64ka text_input_publish_seq;
 u64ka text_input_drop_count;
 const text_input_event* text_input_ring_readonly_view = nullptr;
-// text_input 订阅队列：指针版（第 2 跳），本体直挂、无 bq_id_t。
+// text_input 订阅队列：指针版（第 2 跳），本体直挂、无句柄/全局表。
 // 注意：text_input_subscriber_init() 当前在 kthread_ymir.cpp 被注释 —— 本队列运行期
 // 恒为 nullptr（等待侧/唤醒侧都是死路径），本次仅随队列体系做编译级迁移。
 Ktemplats::locked_list<task*>* text_input_subscribers_queue;
@@ -279,7 +279,7 @@ static void publish_one(const text_input_event& ev)
             spinlock_interrupt_about_guard g(text_input_subscribers_queue->lock);
             bq_pop_all(text_input_subscribers_queue, &clamps);
         }
-        bq_flush_pending(&clamps, false);
+        bq_flush_pending(&clamps);
     }
 }
 
@@ -430,7 +430,7 @@ extern "C" void text_input_subscriber_init()
 {
     spinlock_interrupt_about_guard guard(text_input_subscriber_init_lock);
     if (!text_input_subscribers_queue)
-        // 只 new 本体，不 bq_alloc（第 2 跳）
+        // 只 new 本体，无句柄/全局表（第 2 跳；句柄系统已于第 4 跳删除）
         text_input_subscribers_queue = new Ktemplats::locked_list<task*>;
 
     if (!text_input_ring_readonly_view)

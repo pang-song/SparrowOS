@@ -16,7 +16,7 @@
 | 全局表读多写少 | `spinrwlock_cpp_t` + `spinrwlock_interrupt_about_{read,write}_guard` | 写者独占，读者共享；不要用普通 spinlock 把读打串行 |
 | 宁失败不等待（诊断/统计/可能已被中断持有） | `spintrylock_cpp_t` + `spintrylock_try_guard`（失败即退）/ `spintrylock_spin_guard`（自旋） | trylock 是**策略**，不是掩盖锁序问题的手段 |
 | 等待期间必须开中断 | `enable_interrupt_guard` | 只能用于**不持 IF=0 锁**的段；否则开了中断就可能被同核重入打断自己 |
-| 需要「睡到事件发生」 | 不用锁：`block_queue` + task 状态机 | 自旋锁上睡眠 = 必死；见 `Docs/Sched/block_queue_spec.md` |
+| 需要「睡到事件发生」 | 不用锁：`Ktemplats::locked_list<task*>` + task 状态机（`block_if_equal`） | 自旋锁上睡眠 = 必死；见 `Docs/Sched/block_if_equal_pointer_draft.md` §二 |
 | 单写者计数器 / 只读诊断字段 | 不加锁，写注释标「单写者」 | 例：`cq_complex::interrupt_count` 仅中断路径累加 |
 
 **反模式（禁止）：**
@@ -52,8 +52,8 @@
 
 ```
 调度链：
-container_lock (bq_lock)  >  { qlock | locked_list::lock }  >  task_lock  >  sched_lock
-       最高                    层2 —— 二者同层、互不嵌套                        最低
+locked_list::lock  >  task_lock  >  sched_lock
+      最高                             最低
 
 NVMe（与调度链正交，只在 IRQ/提交路径内部成立）：
 cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之后接 task_lock）
@@ -61,47 +61,43 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 
 - 允许从高层往低层嵌套；**禁止逆向**。
 - 两个**不同**的 `task_lock` 之间没有固定顺序 → 禁止同时持有（ABBA）。
-- `container_lock` 只保护 BQ 池的 `rb_map` 结构，不保护队列状态。
-- `qlock` 保护 `inner_queue` 出入 + 队列状态字段。
-- **层2 的两把锁同层**：`qlock` 属句柄版（`block_if_equal_byqid`），`locked_list::lock`
-  属指针版（`block_if_equal`）。二者永不嵌套——一个 task 同一时刻只可能在一条队列上。
-  指针版不查 `container`，故 `container_lock` 不在指针路径上。
+- `locked_list::lock` 保护链表本体出入；「读谓词 → 入队」必须在其内部完成（§七.5）。
+- 句柄系统（`container_lock` / `block_queue::qlock` / `bq_id_t`）已于 2026-11-06 第 4 跳整体
+  退役（§七.7），调度链上不再有它们的位置。
 - NVMe 的 `cq_lock` / `sq_lock` 是子系统内部锁，**不进调度链**：`cq_lock` 只护 CQ 环状态
   （仅 IRQ 路径持有），`sq_lock` 护 SQ 环位图与等待谓词；提交/清理路径只碰 `sq_lock`。
   每 SQ 的 `wait_queue.lock` 与 `sq_lock` **互不嵌套**（中断先出 `sq_lock` 再唤醒），
   唤醒段出 `wait_queue.lock` 后才接 `task_lock`。
-- 详细路径对照（谁在哪个临界区里拿什么）见 `Docs/Sched/block_queue_spec.md` §4、
-  `Docs/Sched/block_if_equal_pointer_draft.md` 与 `NVMe_interrupts.cpp` 头注释。
+- 详细路径对照见 `Docs/Sched/block_if_equal_pointer_draft.md` §二 与
+  `NVMe_interrupts.cpp` 头注释。
 
 ### 3.2 子系统锁序
 
 | 子系统 | 锁序 | 权威位置 |
 |--------|------|----------|
-| Scheduler / BQ（句柄版 `block_if_equal_byqid`） | `container_lock > qlock > task_lock > sched_lock` | `block_queue_spec.md` §4.1 |
-| Scheduler / BQ（指针版 `block_if_equal`） | `locked_list::lock > task_lock > sched_lock`（不碰 `container_lock`） | `block_if_equal_pointer_draft.md` |
+| Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock` | `block_if_equal_pointer_draft.md` §二 |
 | NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；`wait_queue.lock` 与 `sq_lock` 不嵌套 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `sink_lock` 独立单锁，临界区内**禁止**再调 printk（同锁自旋死） | `log/printk.h` |
 | 内存 | **未登记**（见 §八） | — |
 
-> `bq_lock` 是 `container_lock` 的**语义别名**，不是独立锁；代码里认实体。
-> ~~`cq_wq_lock`~~ 已随第 3 跳消亡：NVMe 的 CQ 不再挂 `block_queue`，改为独立 `cq_lock`，
-> 队列下放到每 SQ 的 `locked_list::lock`。
 > `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
+> 三个已消亡的别名：~~`bq_lock`~~（= 旧 `container_lock`）、~~`cq_wq_lock`~~（= 旧
+> `cq.wait_queue.qlock`）、~~`qlock`~~（旧 `block_queue` 的锁）。它们随句柄系统与 CQ 队列
+> 一起被删除，文档不再用别名指方向。
 
 ### 3.3 锁序违规示例
 
 ```
-❌ sched_lock → qlock              // 必须先拿 qlock
-❌ qlock      → container_lock     // 必须先拿 container_lock
-❌ sched_lock → task_lock          // 必须先拿 task_lock
-❌ task_lock  → qlock              // 必须先拿 qlock
-❌ 两个不同 task_lock 无固定顺序   // ABBA
+❌ sched_lock       → task_lock          // 必须先拿 task_lock
+❌ task_lock        → locked_list::lock  // 必须先拿 locked_list::lock
+❌ sq_lock          → cq_lock            // NVMe：必须先拿 cq_lock
+❌ 两个不同 task_lock 无固定顺序         // ABBA
 ```
 
 ### 3.4 出锁后重活
 
 临界区内只做「数据结构搬运」，重活（`set_ready` / 唤醒 / 调度 / 内存分配）一律出锁做。
-范式：`pop_*（锁内）→ 栈上 batch → 出锁后 set_ready`（`block_queue_spec.md` §4.4）。
+范式：`bq_pop_all（锁内）→ 栈上 batch → 出锁后 bq_flush_pending`（`Scheduler/bq_system.cpp`）。
 
 ---
 
@@ -123,9 +119,9 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
-| `container_lock`（bq_lock） | rwlock | BQ 池 `rb_map` | scheduler | 最高 | 已冻结 |
-| `block_queue::qlock` | spinlock | `inner_queue` + 队列状态 | scheduler（句柄版，待退役） | 2 | 已冻结 |
-| `Ktemplats::locked_list<T>::lock`（指针版等待队列：i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe | 2（与 qlock 同层、互不嵌套） | 新增 2026-11-06 |
+| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe | 最高（调度链） | 新增 2026-11-06 |
+| ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
+| ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
 | `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank / SQ 计数器 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结 |
@@ -156,7 +152,7 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
   2. 再写代码；锁序层不确定就先问设计方
 修改锁（类型 / 保护对象 / 锁序）
   1. 同一 commit 内更新本文件（§二 §三 §五 任一命中都要改）
-  2. 若牵动子系统 spec（如 block_queue_spec.md §4），同 commit 一并改
+  2. 若牵动子系统 spec（如 block_if_equal_pointer_draft.md §二），同 commit 一并改
   3. commit message 用 `lock:` 前缀，正文写清「旧序 → 新序 + 为什么」
 删除锁
   1. 从 §五 移除，并在 §七 留一行「何时因何删除」（防止后来者再引入）
@@ -175,8 +171,9 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
    `spinlock_cpp_t + spinlock_interrupt_about_guard`。
 2. **`sink_lock` 必须 irq-save**
    printk 会在 IRQ 上下文被调用（NVMe AER 等）；裸 `lock()` 会「线程持锁 → IRQ 里 printk → 同核自旋死」。
-3. **qlock 只做「搬运」**（block_queue_spec §4.4）
-   唤醒的重活出锁做，避免临界区里触发调度。
+3. **唤醒的重活出锁做**
+   「锁内 pop → 栈上 batch → 出锁 set_ready」自句柄版沿用至今；现行实现见
+   `bq_pop_all` / `bq_flush_pending`（`Scheduler/bq_system.cpp`）。
 4. **等待段开中断**（f7cb822）
    TLB shootdown v4 用 `enable_interrupt_guard` 让等待可中断，根治并行死锁；代价是等待期间不得持 IF=0 锁。
 5. **`locked_list::lock` 必须跨「判谓词 + 入队」整段持有**（2026-11-06）
@@ -190,8 +187,19 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
    「`locked_list::lock` 锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。安全前提是同核不重入：
    等待侧持锁期间走 `spinlock_interrupt_about_guard`（先关中断再拿锁），所以本核中断不会
    在持锁段插入；跨核中断只是在锁上自旋等一小段（临界区内无睡眠、无等锁以外的等待）。
-   `bq_flush_pending` 必须留在锁外——它要拿 `task_lock`（层级锁序 2 > 3），并在其中
+   `bq_flush_pending` 必须留在锁外——它要拿 `task_lock`（层级锁序 1 > 2），并在其中
    `set_ready`/异核入队。
+7. **句柄系统整体删除**（2026-11-06 第 4 跳）
+   `container`（`rb_map<bq_id_t, block_queue*>`）/ `container_lock` / `bq_alloc` / `bq_free` /
+   `next_will_alloc_qid` / `block_queue::qlock` / `block_if_equal_byqid`（调用号 6）/
+   `bq_timeout_sweeper`（5s 兜底自扫）全部删除。删除顺序是「先迁移调用点、后拆地基」：
+   第 1~3 跳把 i8042 与 NVMe 全部换成 `locked_list` 指针版（指针版不带超时），
+   本跳确认零调用者后再连根拔。**不要重新引入全局等待队列句柄表**——等待谓词与队列
+   必须同属一个结构，跨结构借锁/查表正是这一轮退役要消灭的东西。
+8. **超时兜底不再是原语的职责**
+   5s 自扫依赖全局容器枚举，容器一删它就没腿；设计方判断「超时兜底是中断 CI 自动化
+   水平不够时代的补丁」，改为「丢唤醒 = 永久挂起，防线移交 CI」（§七.7 同源决策）。
+   以后要加超时必须先有一个不依赖全局句柄表的枚举机制。
 
 ---
 
@@ -199,7 +207,6 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 
 - 内存子系统整体缺锁序表：`FPA_modify` / `BCB::lock` / `hcb_lock` / `AddresSpace` 三把 /
   `kspace_pagetable_modify_lock` 之间的层级未记录，跨模块加锁路径无法校验。
-- `block_queue_spec.md` §3 写「qlock 只保护链表头尾，不嵌套 task_lock」，但 §4.3 入队路径实为
-  `qlock → task_lock` 三层嵌套。字面张力需澄清：冻结语义应是「**已入队**的 task 状态不再改」，
-  而非「qlock 下绝不拿 task_lock」。建议随 spec 修订时改口径。
+- `block_queue_spec.md` 已随句柄系统冻结（文件顶部有退役横幅），其中 §3/§4 关于
+  `qlock → task_lock` 嵌套的字面张力不再维护——现行路径以 `locked_list::lock` 为准。
 - `spintrylock` 使用点的失败语义（重试间隔/放弃后的返回值）未统一，需一轮审计。

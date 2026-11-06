@@ -39,8 +39,8 @@ public:
     // （= 还没真正切离自己那片内核栈）时置位，绝不 set_ready/异核入队；
     // 由拥有核在 sched() 交接点补投（见 per_processor_scheduler::sched）。
     volatile bool wake_pending = false;
-    // 延迟唤醒时随行携带的 priv_ctx.rax 编码（block_if_equal 的返回，bit0=已阻塞唤醒 /
-    // bit1=超时），确保补投时语义与原即时唤醒一致。
+    // 延迟唤醒时随行携带的 priv_ctx.rax 编码（block_if_equal 的返回：1 = 已阻塞后被唤醒）。
+    // bit1 曾是「超时唤醒」，随 5s 超时兜底一起删除（2026-11-06 第 4 跳）。
     volatile uint64_t wake_pending_rax = 0;
     uint32_t belonged_processor_id;
     spinlock_cpp_t task_lock;

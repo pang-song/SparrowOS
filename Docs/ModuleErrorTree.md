@@ -246,11 +246,11 @@ namespace FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES {
 
 | 成分 | 命名模式 | 示例 |
 |------|----------|------|
-| `in_module_location` 枚举值 | `UPPER_CASE` | `SCHEDULER`, `KTHREADS`, `BLOCK_QUEUE_SYSTEM` |
-| 事件枚举值 | `EVENT_CODE_<NAME>` | `EVENT_CODE_INSERT_READY_TASK`, `EVENT_CODE_PUSH_TAIL` |
+| `in_module_location` 枚举值 | `UPPER_CASE` | `SCHEDULER`, `KTHREADS`, `TASK_POOL` |
+| 事件枚举值 | `EVENT_CODE_<NAME>` | `EVENT_CODE_INSERT_READY_TASK`, `EVENT_CODE_WAKEUP_THREAD` |
 | 公共原因命名空间 | `COMMON_FAIL_REASONS`, `COMMON_FATAL_REASONS` | 固定这两个名字 |
 | 事件私有原因命名空间 | `FAIL_REASONS`, `FATAL_REASONS`, `SUCCESS_REASONS` | 固定这三个名字 |
-| 原因常量 | `UPPER_CASE` | `NULL_TASK_PTR`, `QUEUE_NOT_FOUND` |
+| 原因常量 | `UPPER_CASE` | `NULL_TASK_PTR`, `BAD_TASK_STATE` |
 
 **例外规则：**
 - 结果分组命名空间（`insert_ready_task_results` 等）保持小写，因为它们不直接参与语义枚举，

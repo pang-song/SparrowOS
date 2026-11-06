@@ -21,28 +21,12 @@
 #include "arch/x86_64/mem_init.h"                            // logical_processor_count（panic 探针选核）
 
 // ── 运行模式开关 ──────────────────────────────────────────────
-// 是否派生 BQ 超时扫描线程（“兜底计时器”）。
-// （世界选择已上收为启动期 boot_cfg.ymir，见 boot/boot_cfg.h。）
-bool if_bq_sweeper = true;
+// 世界选择已上收为启动期 boot_cfg.ymir，见 boot/boot_cfg.h。
+// （旧的 `if_bq_sweeper` 开关与其 sweeper 线程已随句柄系统在 2026-11-06 第 4 跳删除。）
 
 // ────────────────────────────────────────────────────────────────
 // 始祖线程
 // ────────────────────────────────────────────────────────────────
-
-// 派生 BQ 超时扫描线程。
-static void spawn_bq_sweeper() {
-    kthread_creating_package pkg = {};
-    pkg.func_raw   = (uint64_t)bq_timeout_sweeper;
-    pkg.args[0]    = (uint64_t)nullptr;
-    pkg.launch_pid = 0;
-    KURD_t kurd2{};
-    uint64_t tid = creat_kthread(&pkg, &kurd2);
-    if (error_kurd(kurd2)) {
-        pr_err("[BQ] sweeper thread spawn failed\n");
-    } else {
-        pr_info("[BQ] sweeper thread tid=%llu\n", (unsigned long long)tid);
-    }
-}
 
 // ── panic 冒烟探针：故意踩空指针，制造一次真正的内核 #PF ──
 // 走 page_fault_handler → panic_v2 → SMP 路径（不是在 asm 桩里冻住）。
@@ -60,7 +44,6 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
 
     if (g_boot_cfg.ymir == ymir_mode_t::NORMAL) {
         // ── 业务初始化 ──
-        if (if_bq_sweeper) spawn_bq_sweeper();
         i8042_post_sched_init();   // 二级启动：控制器成功才起订阅/LED worker（需调度器就绪）
         //pcie_text_praser();
         // 并行初始化所有 NVMe 控制器（每控制器一线程，共享 u64 汇报画板，≤5s 轮询提前退出）

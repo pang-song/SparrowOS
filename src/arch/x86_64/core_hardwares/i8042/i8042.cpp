@@ -166,7 +166,7 @@ static inline void publish_event(uint8_t key_code, uint8_t action, uint16_t flag
             spinlock_interrupt_about_guard g(i8042_analyzed_buffer_subscriber_queue->lock);
             bq_pop_all(i8042_analyzed_buffer_subscriber_queue, &clamps);
         }
-        bq_flush_pending(&clamps, false);
+        bq_flush_pending(&clamps);
     }
 }
 
@@ -259,9 +259,9 @@ union led_status {
         uint8_t res:5;
     }field;
 };
-block_queue* i8042_scancode_buffer_subscriber_queue;
 // analyzed 订阅队列：指针版（第 2 跳）。真 IRQ 上下文（publish_event）唤醒，
-// 等待侧是 char/text 订阅线程 —— 无 bq_id_t、不入容器。
+// 等待侧是 char/text 订阅线程 —— 无句柄、不入全局容器。
+// （同批的 scancode 队列是从未使用的死代码，2026-11-06 第 4 跳随句柄系统删除。）
 Ktemplats::locked_list<task*>* i8042_analyzed_buffer_subscriber_queue;
 led_status key_board_led;
 bool i8042_present = false;   // 控制器探测/初始化是否成功（订阅者空转判断）
@@ -278,7 +278,7 @@ static volatile bool    i8042_ack_received = false;
 static volatile bool    i8042_led_busy = false;   // LED 下发并发护栏
 
 // ── LED 子系统：延迟请求 + worker 唤醒（IRQ 只置位，实际下发在线程做）──
-// 队列本体直挂：不走 bq_alloc（不入全局容器 → 也就没有 bq_id_t 可传）。
+// 队列本体直挂：不入任何全局表、无句柄可传。
 // 指针版 block_if_equal 的 arg0 就是它，等待侧与唤醒侧共用这同一把 lock。
 static Ktemplats::locked_list<task*>* i8042_led_subscriber_queue = nullptr;
 static u64ka         i8042_led_publish_seq;      // 请求计数（原子，与事件环同型）
@@ -408,7 +408,7 @@ void i8042_request_led(uint8_t mask){
             spinlock_interrupt_about_guard g(i8042_led_subscriber_queue->lock);
             bq_pop_all(i8042_led_subscriber_queue, &clamps);
         }
-        bq_flush_pending(&clamps, false);
+        bq_flush_pending(&clamps);
     }
 }
 // LED worker：等待请求 → 下发（线程上下文，可阻塞等 ACK）
@@ -452,9 +452,9 @@ void i8042_led_worker_init(){
     if(!i8042_present) return;
     spinlock_interrupt_about_guard init_guard(i8042_led_init_lock);
     if(i8042_led_subscriber_queue == nullptr){
-        // 只 new 本体，不 bq_alloc：LED 队列不进全局容器（句柄系统正逐步退役）。
-        // 后果：bq_timeout_sweeper 扫不到它 → 本路径**无 5s 超时兜底**，
-        // 唤醒只由 i8042_request_led 的 pop+flush 一条路负责。
+        // 队列本体直挂，无句柄、不进任何全局表。
+        // 本路径**无超时兜底**（2026-11-06 决策）：唤醒只由 i8042_request_led
+        // 的 pop+flush 一条路负责，丢了就是永久挂起，防线在 CI。
         i8042_led_subscriber_queue = new Ktemplats::locked_list<task*>;
     }
     if(i8042_led_tid != INVALID_TID) return;
@@ -622,8 +622,7 @@ KURD_t i8042_init(){
     key_board_led.raw=0;
     i8042_set_leds(key_board_led.raw);   // 开机 LED 全灭（boot 期直接下发，IRQ 已注册）
 
-    i8042_scancode_buffer_subscriber_queue = new block_queue;
-    // 只 new 本体，不 bq_alloc：订阅队列全部退出全局容器（句柄系统退役第 2 跳）
+    // 订阅队列本体直挂：不入全局容器、不需要句柄（第 2 跳起）
     i8042_analyzed_buffer_subscriber_queue = new Ktemplats::locked_list<task*>;
     return KURD_t();
 }

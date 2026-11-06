@@ -7,7 +7,8 @@ namespace Scheduler {
     constexpr uint8_t SCHEDULER          = 1;
     constexpr uint8_t KTHREADS           = 2;
     constexpr uint8_t TASK_POOL          = 3;
-    constexpr uint8_t BLOCK_QUEUE_SYSTEM = 4;
+    // 4 号（BLOCK_QUEUE_SYSTEM）随句柄系统退役，编号不复用：
+    // 历史 vmcore/串口日志里的 KURD 仍以 4 表示旧 BQ 子系统，回收会让旧取证记录错读。
 
     namespace SCHEDULER_EVENTS {
         namespace COMMON_FATAL_REASONS {
@@ -89,33 +90,6 @@ namespace Scheduler {
             namespace FAIL_REASONS {}
         }
     }
-
-    namespace BLOCK_QUEUE_SYSTEM_EVENTS {
-        namespace COMMON_FAIL_REASONS {
-            constexpr uint16_t NULL_PARAM      = 0;
-            constexpr uint16_t INVALID_STATE   = 1;
-            constexpr uint16_t QUEUE_NOT_EMPTY = 2;
-        }
-        constexpr uint8_t EVENT_CODE_PUSH_TAIL    = 1;
-        namespace push_tail_results {
-            namespace FAIL_REASONS {}
-        }
-        constexpr uint8_t EVENT_CODE_ENABLE_QUEUE = 2;
-        namespace enable_queue_results {
-            namespace FAIL_REASONS {}
-        }
-        constexpr uint8_t EVENT_CODE_DISABLE_QUEUE = 3;
-        namespace disable_queue_results {
-            namespace FAIL_REASONS {}
-        }
-        constexpr uint8_t EVENT_CODE_BQ_FREE      = 4;
-        namespace bq_free_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t QUEUE_NOT_FOUND = 3;
-                constexpr uint16_t REMOVE_FAIL     = 4;
-            }
-        }
-    }
 };
 
 enum task_state_t : uint8_t {
@@ -135,14 +109,13 @@ enum task_blocked_reason_t : uint8_t {
 };
 
 namespace kthread_call_num {
+    // 5 = block_to_queue、6 = block_to_queue_if_equal 随句柄系统退役删除，编号不复用
+    // （历史栈回溯/日志里的调用号需要保持可解读；3 = WAIT 从未落地，同此理留空）。
     constexpr uint64_t exit = 0;
     constexpr uint64_t sleep = 1;
     constexpr uint64_t yield = 2;
     constexpr uint64_t block = 4;
-    constexpr uint64_t block_to_queue = 5;
-    constexpr uint64_t block_to_queue_if_equal = 6;
     // 指针版 block_if_equal：arg0 = Ktemplats::locked_list<task*>*，第 4 参 = wait_type。
-    // 与 6 号并存（C 链接无法重载），待旧句柄路径整体退役后 6 号一并删除。
     constexpr uint64_t block_if_equal = 7;
 };
 
@@ -151,9 +124,6 @@ constexpr uint64_t INVALID_TID = ~0ull;
 constexpr miusecond_time_stamp_t DEFALUT_TIMER_SPAN_MIUS = 20000;
 constexpr uint64_t INIT_DEFAULT_RFLAGS = 0x202;
 constexpr uint32_t INVALID_NODE_INDEX = ~0;
-
-typedef uint64_t bq_id_t;
-constexpr bq_id_t BQ_ID_INVALID = ~0u;
 
 enum zombie_observe_results_t {
     ZOMBIE_DEAD,

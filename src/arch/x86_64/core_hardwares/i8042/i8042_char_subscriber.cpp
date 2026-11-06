@@ -9,7 +9,7 @@ u16ka i8042_char_event_tail_idx;
 u64ka i8042_char_publish_seq;
 u64ka i8042_char_drop_count;
 const kbd_char_event* i8042_char_ring_readonly_view = nullptr;
-// char 订阅队列：指针版（第 2 跳），本体直挂、无 bq_id_t。
+// char 订阅队列：指针版（第 2 跳），本体直挂、无句柄/全局表。
 // 唤醒方 = char 订阅线程（publish_char_event）；等待方 = i8042_blockable_keyboard_listening。
 Ktemplats::locked_list<task*>* i8042_char_buffer_subscriber_queue;
 
@@ -199,7 +199,7 @@ static inline void publish_char_event(const kbd_char_event& input)
             spinlock_interrupt_about_guard g(i8042_char_buffer_subscriber_queue->lock);
             bq_pop_all(i8042_char_buffer_subscriber_queue, &clamps);
         }
-        bq_flush_pending(&clamps, false);
+        bq_flush_pending(&clamps);
     }
 }
 
@@ -323,7 +323,7 @@ extern "C" void i8042_char_subscriber_init()
     }
     spinlock_interrupt_about_guard init_guard(i8042_char_subscriber_init_lock);
     if(i8042_char_buffer_subscriber_queue == nullptr){
-        // 只 new 本体，不 bq_alloc：不入全局容器（第 2 跳）
+        // 只 new 本体：不入全局表、无句柄（第 2 跳；句柄系统已于第 4 跳删除）
         i8042_char_buffer_subscriber_queue = new Ktemplats::locked_list<task*>;
     }
     if(i8042_char_ring_readonly_view == nullptr){

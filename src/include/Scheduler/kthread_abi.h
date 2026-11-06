@@ -6,8 +6,6 @@
 #include "arch/x86_64/abi/pt_regs.h"
 struct kthread_creating_package;
 class task;
-struct blocked_tasks_clamps_t;
-class block_queue;
 
 struct kthread_creating_package {
     uint64_t func_raw;
@@ -25,8 +23,6 @@ extern "C" {
     void kthread_self_blocked(task_blocked_reason_t reason);
     void kthread_sleep(miusecond_time_stamp_t offset);
     ckurd wakeup_thread(uint64_t tid, bool front_insert = false);
-    // 旧句柄版（调用号 6）：经全局 bq 容器查表拿队列。随句柄系统退役后删除。
-    uint64_t block_if_equal_byqid(bq_id_t qid, uint64_t* checker, uint64_t block_token);
     // 指针版（调用号 7）：arg0 直接是等待队列本体，无查表、无句柄。
     //   · 判谓词 + 入队在 q->lock 一个临界区内完成（见 Ktemplats::locked_list 注释）
     //   · 无超时兜底：本原语睡下去就只有「唤醒者 pop + flush」一条出路
@@ -36,9 +32,7 @@ extern "C" {
                             uint64_t block_token, task::event_type_t wait_type);
     uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result);
     ckurd release_kthread(uint64_t tid);
-    bq_id_t bq_alloc(block_queue* q);
-    ckurd bq_free(bq_id_t qid);
-    void bq_flush_pending(blocked_tasks_clamps_t* clamp, bool is_timeout);
+    // bq_pop_all / bq_flush_pending 见 Scheduler/bq_system.h（C++ 链接，非 syscall 入口）
     void common_idle();
     extern char allkthread_true_enter;
     // [FIX-F3 / MS-2/14] 取消 [[noreturn]]：每核调度门命中时 resched 会直接返回

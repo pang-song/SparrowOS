@@ -137,7 +137,7 @@ kernel/
 | `task.h` | 任务结构体、状态机 |
 | `task_pool.h` | 任务池（RBTree） |
 | `per_processor_scheduler.h` | 每 CPU 调度器 |
-| `bq_system.h` | Block Queue 系统 |
+| `bq_system.h` | 阻塞唤醒两段式原语（`bq_pop_all` / `bq_flush_pending`） |
 | `kthread_abi.h` | 内核线程 ABI |
 | `sched_handoff.h` / `scheduler_types.h` | 调度交接结构 / 公共类型 |
 

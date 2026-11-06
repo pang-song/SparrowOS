@@ -1,40 +1,44 @@
 #pragma once
 #include "Scheduler/task.h"
-#include "lib/Ktemplats.h"
-#include "util/lock.h"
 #include "util/locked_list.h"      // Ktemplats::locked_list（指针版 block_if_equal 的队列）
+
+/*
+ * 阻塞唤醒的「两段式」搬运原语
+ * ═══════════════════════════════════════════════════════════════════════
+ * 等待侧（`block_if_equal`）在 `locked_list::lock` 内完成
+ *   「读谓词 → set_blocked → 入队」；
+ * 唤醒侧对应
+ *   「锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。
+ *
+ * 为什么锁内只搬、不唤醒：`bq_flush_pending` 要拿 `task_lock` → `sched_lock`，
+ * 还要跨核入就绪队列，属于重活；放在队列锁里会把「正确性锁」的持有段拉长，
+ * 并在 IRQ 上下文里做调度相关操作。见 Docs/LockDiscipline.md §3.4。
+ *
+ * 历史：本文件过去还装着句柄版 `block_queue`（`qlock` / `push_tail` / `pop_timeouts` /
+ * `enable_queue` …）与全局容器 `bq_alloc` / `bq_free` / 5s 超时自扫。那一整套已于
+ * 2026-11-06 第 4 跳整体删除——等待谓词与队列必须同属一个结构，不许跨结构查表借锁。
+ */
 
 struct blocked_tasks_clamps_t {
     uint8_t batch_count;
     bool is_queue_empty;
-    bool is_timeout_mov_early;
     task* arr[64];
     blocked_tasks_clamps_t();
 };
 
-class block_queue {
-    enum state_t { ready, running } state = ready;
-    task::event_type_t queue_event;
-    Ktemplats::list_doubly<task*> inner_queue;
-public:
-    spinlock_cpp_t qlock;
-    block_queue(): state(ready), qlock{}, queue_event{}, inner_queue{} {}
-    KURD_t push_tail(task* t);
-    KURD_t enable_queue(task::event_type_t type);
-    KURD_t disable_queue();
-    task::event_type_t get_queue_event();
-    bool is_queue_ready();
-    task* pop_head();
-    void pop_timeouts(blocked_tasks_clamps_t* batch);
-    void pop_all(blocked_tasks_clamps_t* batch);
-};
-
-void bq_system_init();
-
 /*
  * 指针版等待队列（Ktemplats::locked_list<task*>）的锁内弹出：
  *   调用方必须持有 q->lock，弹进栈上 clamp 后**出锁**再 bq_flush_pending
- *   （两段式：锁内只 pop，重活在锁外做）——与 block_queue::pop_all 同纪律。
+ *   （两段式：锁内只 pop，重活在锁外做）。
  * 实现见 src/scheduler/bq_system.cpp。
  */
 void bq_pop_all(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* clamp);
+
+/*
+ * 批量唤醒：对 clamp 里的每个 task 做「blocked → ready」并跨核入就绪队列。
+ * 必须在队列锁**外**调用；函数内部先整批做状态迁移，再整批跨核入队。
+ *
+ * 唤醒后 priv_ctx.rax = 1（= 已阻塞后唤醒）。task.h 里曾经还有 bit1「超时唤醒」，
+ * 随 5s 超时兜底一起删除；现在本原语没有超时出口，只有「被唤醒」这一条路。
+ */
+void bq_flush_pending(blocked_tasks_clamps_t* clamp);
