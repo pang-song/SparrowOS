@@ -23,6 +23,7 @@
 
 #include "util/fullmemdump.h"              // 执行体（init/panic 共用）
 #include "init/ravenfs/rfs_platform.h"     // rfs::platform_time_now（墙钟）
+#include "panic/panic_boot_cfg.h"          // 目标卷 UUID（从 /boot.cfg 文本解析）
 #include "panic/panic_printk.h"
 #include "panic/panic_rfs.h"               // entity()：已挂载的卷
 #include "panic/panic_stack.h"             // big_active()：写路径的栈前提
@@ -64,16 +65,8 @@ bool run(panic_bbs_t* bbs)
         panic_log::printk("panic_dump: off (no bbs)\n");
         return false;
     }
-    g_report.configured =
-        (bbs->panic_dump_volume_uuid[0] | bbs->panic_dump_volume_uuid[1] |
-         bbs->panic_dump_volume_uuid[2] | bbs->panic_dump_volume_uuid[3] |
-         bbs->panic_dump_volume_uuid[4] | bbs->panic_dump_volume_uuid[5] |
-         bbs->panic_dump_volume_uuid[6] | bbs->panic_dump_volume_uuid[7] |
-         bbs->panic_dump_volume_uuid[8] | bbs->panic_dump_volume_uuid[9] |
-         bbs->panic_dump_volume_uuid[10] | bbs->panic_dump_volume_uuid[11] |
-         bbs->panic_dump_volume_uuid[12] | bbs->panic_dump_volume_uuid[13] |
-         bbs->panic_dump_volume_uuid[14] | bbs->panic_dump_volume_uuid[15])
-            ? 1u : 0u;
+    uint8_t target_uuid[16];
+    g_report.configured = panic_boot_cfg_target_uuid(target_uuid) ? 1u : 0u;
 
     // ── 闸门一：大业务栈 ──
     //   RavenFS 的写路径（extent RMW、8 KiB 片缓冲、B+tree 节点）是按大栈

@@ -15,8 +15,8 @@
 //   · 第一个 uuid 命中的就挂载（ravenfs_entity_t 构造 = 挂载），挂不上则
 //     继续下一个候选 —— 一个坏卷不该挡住后面的好卷。
 //
-// 目标 UUID 来源 = bbs->panic_dump_volume_uuid（v9；init Phase 4 从
-// /boot.cfg 的 `panic.dump.target_volume_uuid` 解析而来）。全零 = 未配置。
+// 目标 UUID 来源 = /boot.cfg 文本（v10；bbs 只交解包区 PA + size，
+// panic 用与 init/kernel 同一套 core 解析 `panic.dump.target_volume_uuid`）。
 //
 // 边界（本阶段）：
 //   · 只做**只读挂载 + 取证面**，不写盘；dump 写路径是下一阶段。
@@ -36,7 +36,7 @@ namespace panic_rfs {
 
 /// 匹配/挂载的取证面（串口上一行就能定位失败在哪一段）。
 struct report {
-    uint8_t  uuid_configured;   ///< bbs 交接了非零 UUID
+    uint8_t  uuid_configured;   ///< 文本里解析出了合法目标 UUID
     uint8_t  matched;           ///< 找到 SB.uuid 命中的裸 NS
     uint8_t  mounted;           ///< ravenfs_entity_t 构造成功（挂载成功）
     uint8_t  reserved0;
@@ -50,10 +50,10 @@ struct report {
 };
 
 /**
- * 按 bbs 的 UUID 找卷并挂载（只读）。
+ * 按 /boot.cfg 里的目标 UUID 找卷并挂载（只读）。
  * @return true = 已挂载（entity() 可用）。
  */
-bool probe(const panic_bbs_t* bbs);
+bool probe();
 
 /// 已挂载的卷（未挂载返回 nullptr）。生命周期到进程结束。
 ravenfs_entity_t* entity();

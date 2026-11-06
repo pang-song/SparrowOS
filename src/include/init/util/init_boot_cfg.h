@@ -23,10 +23,19 @@ struct initramfs_header;
 /// init.elf 的 boot_cfg 活体（常量初始化；boot_cfg_load 前 == BOOT_CFG_DEFAULT）
 extern boot_cfg_t g_init_boot_cfg;
 
+/// Phase 2.5 解包出来的专属物理区（三端唯一事实源）；0 = 未提供。
+extern uint64_t g_init_boot_cfg_pa;
+/// 解包区的实际字节数（来自 initramfs_lookup，不是页大小）。
+extern uint32_t g_init_boot_cfg_size;
+
 /**
- * 从 initramfs 里查 "/boot.cfg" 并解析。
+ * 从 initramfs 里查 "/boot.cfg"，按实际大小解包到专属物理页，再解析。
+ *
+ * 解包的目的：initramfs 内文件首尾相接，运行时三端不能拿一个固定上限
+ * 从原地读（会越过文件边界）。解包后 init / kernel / panic 都只认这一段，
+ * bbs 只交接 PA + 实际字节数。
  *
  * @param ramfs_va initramfs 头的【窗口 VA】（不是 PA；PHYACC_VA(em.ramfs_base)）
- * @return 实际生效的键数；0 = 无文件 / 损坏 / 没有 init 关心的键。
+ * @return 实际生效的键数；0 = 无文件 / 损坏 / 丢弃 / 没有 init 关心的键。
  */
 uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va);

@@ -23,6 +23,9 @@ add_executable(panic.elf
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_stack.cpp   # 两段栈：起始小栈 + 大业务栈
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_time.cpp    # 只读时间源：RTC / TSC(三端) / HPET
 
+    # 启动期配置（bbs 交 PA + size；解析走三端共享 core）
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_boot_cfg.cpp
+
     # 取证：NVMe → RavenFS → 全量转储
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_nvme.cpp    # panic 平台 + 找盘 + 全部裸 NS
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_rfs.cpp     # 按 bbs UUID 找卷 + 只读挂载
@@ -40,6 +43,7 @@ add_executable(panic.elf
     $<TARGET_OBJECTS:ravenfs_module>
     $<TARGET_OBJECTS:boot_mm_module>
     $<TARGET_OBJECTS:boot_util_module>
+    $<TARGET_OBJECTS:boot_cfg_core_module>  # /boot.cfg 解析/落地（三端同一批 .o）
     $<TARGET_OBJECTS:serial_module>
 )
 

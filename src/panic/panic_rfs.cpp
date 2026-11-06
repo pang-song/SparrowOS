@@ -2,7 +2,8 @@
  * panic_rfs.cpp — panic.elf 的 RavenFS 卷定位 + 只读挂载
  *
  * 流程（与 init.elf 的 find_ravenfs_uuid 同口径，只是不经过 env）：
- *   ① 目标 UUID 来自 bbs->panic_dump_volume_uuid（v9）；全零 = 未配置 → 降级。
+ *   ① 目标 UUID 来自 /boot.cfg 文本（v10）；panic 自己用共享 core 解析，
+ *      未配置 / 解析失败 = 降级。
  *   ② 遍历 panic_nvme 收集到的**裸 namespace**（NVMe_controller 直接吐出来的
  *      blk::device，无分区表）：读首块 4 KiB 当 RavenSuperblock。
  *   ③ 三连判 magic[0] / version / uuid[16]；命中即挂载（ravenfs_entity_t 构造），
@@ -28,9 +29,10 @@
 #include "init/ravenfs/rfs_platform.h"        // platform_dma_alloc / platform_log
 #include "init/ravenfs/rfs_volume.h"          // 整盘 → GPT 分区认卷（与 init.elf 同一份）
 #include "init/trimmed_ravenfs_driver.hpp"    // ravenfs_entity_t（构造 = 挂载）
+#include "panic/panic_boot_cfg.h"             // 从 /boot.cfg 文本解析目标卷 UUID
 #include "panic/panic_nvme.h"                 // 裸 namespace 列表
 #include "panic/panic_printk.h"               // panic_log::printk
-#include "util/uuid.h"                        // bbs 的二进制 UUID ↔ 文本（日志）
+#include "util/uuid.h"                        // 二进制 UUID ↔ 文本（日志）
 
 #include <stddef.h>                           // size_t（placement new）
 
@@ -72,25 +74,23 @@ void ensure_partitions()
 
 namespace panic_rfs {
 
-bool probe(const panic_bbs_t* bbs)
+bool probe()
 {
     if (g_entity != nullptr) return true;
 
     shutdown();          // 幂等：空的时候什么都不做
     g_report = report{};
 
-    if (bbs == nullptr) {
-        rfs::platform_log("off (no bbs)");
-        return false;
-    }
-    if (uuid::is_zero(bbs->panic_dump_volume_uuid)) {
+    // 目标 UUID 来自 /boot.cfg 文本（panic 自己解析，不再读 bbs 的二进制字段）。
+    uint8_t target[16];
+    if (!panic_boot_cfg_target_uuid(target)) {
         rfs::platform_log("off (panic.dump.target_volume_uuid unset)");
         return false;
     }
     g_report.uuid_configured = 1;
 
     char want_text[uuid::text_bytes + 1];
-    uuid::format_text(bbs->panic_dump_volume_uuid, want_text);
+    uuid::format_text(target, want_text);
 
     const uint32_t ns_total = panic_nvme::namespace_count();
     if (ns_total == 0) {
@@ -118,7 +118,7 @@ bool probe(const panic_bbs_t* bbs)
 
         rfs_volume::match m{};
         blk::device* hit = rfs_volume::find_in_device(
-            *raw, bbs->panic_dump_volume_uuid, scratch,
+            *raw, target, scratch,
             partitions(), gpt::MAX_ENTRIES, &m);
         if (hit == nullptr) continue;
 

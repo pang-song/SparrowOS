@@ -34,7 +34,7 @@ enum : uint8_t {
 enum : uint8_t {
     BOOT_CFG_OWNER_INIT   = 1u << 0,
     BOOT_CFG_OWNER_KERNEL = 1u << 1,
-    BOOT_CFG_OWNER_PANIC  = 1u << 2,   // 预留：panic.elf 目前不解析配置
+    BOOT_CFG_OWNER_PANIC  = 1u << 2,   // panic.elf 消费（v10 起正式启用）
 };
 
 struct boot_cfg_key_spec {
@@ -53,7 +53,7 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "pt.ring_shift",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
 
-    // ── init 世界：日志落盘 / 行锤总闸 / e1000e+r8169 探针 / panic 交接 ──
+    // ── init 世界：日志落盘 / 行锤总闸 / e1000e+r8169 探针 ──
     { "init.leave_with_log", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.target_partition_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.dump_full_ram",        BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
@@ -73,7 +73,8 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.uart", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
+    // ── panic 世界：全量转储目标卷（panic 自己从文本解析）──
+    { "panic.dump.target_volume_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_PANIC },
 };
 inline constexpr uint32_t BOOT_CFG_SCHEMA_COUNT =
     sizeof(BOOT_CFG_SCHEMA) / sizeof(BOOT_CFG_SCHEMA[0]);

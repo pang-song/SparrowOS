@@ -27,10 +27,15 @@
 
 #include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
+#include "init/kernel_mmu.h"                    // init 世界的 PHYACC_VA
+#include "init/page_allocator_v2.h"             // free_ram_explore / pages_set
 #include "init/util/printk.h"
+#include "util/OS_utils.h"                      // ksystemramcpy / ksetmem_8 / align_up
 #include "util/text_cfg.h"
 
 boot_cfg_t g_init_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
+uint64_t   g_init_boot_cfg_pa = 0;               // 解包区物理基址（0 = 未提供）
+uint32_t   g_init_boot_cfg_size = 0;             // 实际字节数（不是页大小）
 
 namespace {
 
@@ -41,6 +46,8 @@ boot_cfg_stat  g_cfg_stat;
 uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
 {
     g_init_boot_cfg = BOOT_CFG_DEFAULT;
+    g_init_boot_cfg_pa = 0;
+    g_init_boot_cfg_size = 0;
     g_cfg_stat = {};
     g_cfg_stat.status = (uint8_t)text_cfg_status::empty;
 
@@ -55,9 +62,42 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
         return 0;
     }
 
+    // 解析器的合法上限不是分配尺寸：先挡非法文件，再按真实 size 分配。
+    if (cfg_sz > TEXT_CFG_MAX_BYTES) {
+        g_cfg_stat.status = (uint8_t)text_cfg_status::err_too_large;
+        init_printk("boot.cfg: /boot.cfg too large (%lu > %u), keep defaults",
+                    (unsigned long)cfg_sz, (unsigned)TEXT_CFG_MAX_BYTES);
+        return 0;
+    }
+
+    // ── Phase 2.5 解包：按实际字节数动态分配，作为三端唯一事实源 ──
+    // 不在 initramfs 原地读：文件首尾相接，固定上限会越过文件边界。
+    const uint64_t npg   = (cfg_sz + 0xFFF) >> 12;
+    const uint64_t frame = page_allocator_v2::free_ram_explore(npg, 12);
+    if (frame == 0 ||
+        page_allocator_v2::pages_set({frame, npg << 12},
+                                     page_state_t::panic_property) != 0) {
+        init_printk("boot.cfg: unpack alloc failed (size=%lu pages=%lu), "
+                    "keep defaults",
+                    (unsigned long)cfg_sz, (unsigned long)npg);
+        return 0;
+    }
+
+    char* const dst = reinterpret_cast<char*>(PHYACC_VA(frame));
+    ksystemramcpy(reinterpret_cast<void*>(cfg_va), dst, cfg_sz);
+    // 只暴露真实文件长度：末页剩余字节清零，不把上一任页内容带进三端。
+    ksetmem_8(reinterpret_cast<void*>(PHYACC_VA(frame + cfg_sz)), 0,
+              (npg << 12) - cfg_sz);
+
+    g_init_boot_cfg_pa   = frame;
+    g_init_boot_cfg_size = static_cast<uint32_t>(cfg_sz);
+    init_printk("boot.cfg: unpack pa=0x%lx size=%lu pages=%lu",
+                (unsigned long)frame, (unsigned long)cfg_sz,
+                (unsigned long)npg);
+
     // 解析 + 按 schema 落地：与 kernel / panic 共用同一份实现。
-    boot_cfg_apply_text(reinterpret_cast<const char*>(cfg_va),
-                        (uint32_t)cfg_sz, BOOT_CFG_OWNER_INIT,
+    // 解析源就是解包区，不是 initramfs 原地。
+    boot_cfg_apply_text(dst, g_init_boot_cfg_size, BOOT_CFG_OWNER_INIT,
                         &g_init_boot_cfg, &g_cfg_stat);
 
     // init_printk 的 UART / GOP 后端都是【运行期】开关：配置文件缺省时保持编译期默认，

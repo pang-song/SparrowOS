@@ -194,7 +194,7 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
         return true;
     }
 
-    // ── panic 世界：全量转储目标卷（文本，Phase 4 之后由 panic 自己解析）──
+    // ── panic 世界：全量转储目标卷（panic 自己从同一份文本解析）──
     if (text_cfg_key_is(e, "panic.dump.target_volume_uuid")) {
         if (e->val_len > BOOT_CFG_UUID_STR_MAX) return false;
         copy_text(out->panic_dump_target_uuid, e);

@@ -31,9 +31,12 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 //     init Phase 4 把 /boot.cfg 的 `panic.dump.target_volume_uuid`（36 字符文本）
 //     解析成 16 字节二进制写在这里；panic.elf 拿每个裸 NVMe namespace 的首块
 //     RavenSuperblock.uuid 与它比对，第一个匹配的挂载。全零 = 未配置。
-//     为什么交二进制而不是文本：bbs 只有一页，且 panic 的取证路径不该再跑一遍
-//     文本解析（那是 init 的职责）；两边共用 utils/uuid 的同一份解析口径。
-constexpr uint32_t PANIC_BBS_VERSION = 9;
+//     （v10 已删除该字段：三端统一从清洗态文本解析，不再交接解析结果。）
+// v10：三端共享 /boot.cfg 清洗态文本。init Phase 2.5 按**实际文件大小**解包
+//      到专属物理页（page_state_t::panic_property），bbs 只交 PA + 实际字节数；
+//      init / kernel / panic 使用同一套 text_cfg + boot_cfg_core 解析。
+//      panic 自己从文本读 `panic.dump.target_volume_uuid`，不再依赖二进制 UUID。
+constexpr uint32_t PANIC_BBS_VERSION = 10;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -133,9 +136,14 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // panic 侧只读这张表（MCFG/DMAR），不写、不重建；PCIe 枚举本身与 init
     // 共用 nvme_pci_scan.cpp，所以"哪颗盘、BAR 多大"两边不会有第二个答案。
     phyaddr_t xsdt_pa;
-    // ── v9：panic 全量内存转储的目标卷身份（RavenFS volume UUID，二进制 16B）──
-    // 来源：/boot.cfg 的 `panic.dump.target_volume_uuid`（36 字符文本）→
-    // Phase 4 用 utils/uuid 解析后写这里。全零 = 未配置（panic 只降级，不猜）。
-    // panic 侧比对对象是**裸 NVMe namespace** 的首块 superblock，不经分区表。
-    uint8_t   panic_dump_volume_uuid[16];
+    // ── v10：/boot.cfg 清洗态文本（三端唯一事实源）──
+    // init Phase 2.5 按 initramfs_lookup 返回的实际 size 动态解包到专属物理页，
+    // 这里只交接「在哪 + 多长」：
+    //   · boot_cfg_pa   = 解包区物理基址；0 = 未提供（缺失/非法/分配失败）
+    //   · boot_cfg_size = 实际字节数（不是页大小；0 = 未提供）
+    // panic 用与 init/kernel 同一套 text_cfg + boot_cfg_core 解析，不再接收
+    // 任何已解析结果（v9 的二进制卷 UUID 已删除）。
+    phyaddr_t boot_cfg_pa;
+    uint32_t  boot_cfg_size;
+    uint32_t  boot_cfg_reserved;   // 对齐保留，写 0
 };

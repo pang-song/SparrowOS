@@ -1,0 +1,37 @@
+#pragma once
+#include <stdint.h>
+
+#include "abi/panic_v2.h"
+#include "boot/boot_cfg.h"
+
+// ════════════════════════════════════════════════════════════════════
+// panic_boot_cfg — panic.elf 从 bbs 交接的解包区读 /boot.cfg
+//
+// v10 起 bbs 只交 boot_cfg_pa + boot_cfg_size（init Phase 2.5 按实际大小
+// 解包出来的清洗态文本）；panic 不再接收任何预解析结果（如二进制卷 UUID）。
+// 解析与落地走 src/utils/boot_cfg_core.cpp（init / kernel / panic 同一份）。
+//
+// 时序：bbs 自指校验 + vbase 定格之后、panic_rfs::probe() 之前。
+// 失败一律 fail-safe：g_panic_boot_cfg == BOOT_CFG_DEFAULT，不 halt。
+// ════════════════════════════════════════════════════════════════════
+
+/// 解析结果（常量初始化；load 前 == BOOT_CFG_DEFAULT）。
+extern boot_cfg_t g_panic_boot_cfg;
+
+/**
+ * 从 bbs 的 boot_cfg_pa/size 读文本并解析（owner = PANIC）。
+ *
+ * @param bbs   已完成自指校验的 bbs
+ * @param vbase panic 物理访问窗基址（pa_to_va(pa) = vbase + pa）
+ * @return 实际生效键数；0 = 未配置 / 窗口不可用 / 解析失败。
+ */
+uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase);
+
+/// 最近一次 load 的统计（未 load 时为零值 + status=empty）。
+const boot_cfg_stat* panic_boot_cfg_stat();
+
+/**
+ * 把 `panic.dump.target_volume_uuid` 文本解析成 16 字节二进制。
+ * 未配置 / 解析失败返回 false，out 不动。
+ */
+bool panic_boot_cfg_target_uuid(uint8_t out[16]);
