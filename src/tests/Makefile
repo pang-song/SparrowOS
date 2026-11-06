@@ -159,6 +159,7 @@ clean:
 	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../init/pages_alloc.o
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
+	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
 # 依赖：真源 ../utils/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
@@ -298,3 +299,25 @@ run_ns_timer: ns_timer_test
 	./ns_timer_test
 
 .PHONY: run_ns_timer
+
+# ────────────────────────────────────────────────────────────────
+# kblk_block_device_test — 块层宿主单测（gendisk/bio/block_device 全链真实源）
+#   被测：../block/*.cpp（通用块层，零驱动依赖，与 kernel.elf 同一份代码）
+#   fake 驱动：kblk_fake_disk.h；单测自带 operator new/delete
+#             （照 test_kpoolmemmgr/test_main.cpp，否则链接不过）
+#   覆盖：分片数 / count==0 空操作 / flush 单片 / 首错保留 / fail-fast /
+#         full 背压 / not_ready / 窗口三态 / bio 不可拷贝（静态断言）/
+#         read 语法糖 / wait 自动 submit
+# ────────────────────────────────────────────────────────────────
+KBLK_SRCS = ../block/kblk_status.cpp ../block/kblk_bio.cpp \
+            ../block/kblk_block_device.cpp ../block/kblk_gendisk_window.cpp \
+            ../block/kblk_gendisk_split.cpp ../block/kblk_gendisk_pump.cpp
+kblk_block_device_test: kblk_block_device_test.cpp kblk_block_device_test_b.cpp \
+                        kblk_fake_disk.h $(KBLK_SRCS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -o $@ kblk_block_device_test.cpp \
+	       kblk_block_device_test_b.cpp $(KBLK_SRCS) $(LDFLAGS)
+
+run_kblk_block_device_test: kblk_block_device_test
+	./kblk_block_device_test
+
+.PHONY: run_kblk_block_device_test

@@ -207,6 +207,7 @@ add_executable(kernel.elf
     src/utils/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
+    $<TARGET_OBJECTS:Block_module>
     src/arch/x86_64/boot/mem_init.cpp
     src/utils/BuddyControlBlock_foundation.cpp
     src/utils/BCB_fnd_DeepFirst.cpp 
@@ -243,6 +244,7 @@ endif()
 #   · 中立模块先定义（OBJECT 库，按需注入）；
 #   · 再进 init.elf / panic.elf 自己的子档（源文件清单 + 平台钩子）。
 add_subdirectory(src/utils)                 # boot_util_module（init/panic 共用 util）
+add_subdirectory(src/block)                 # Block_module（kernel.elf 世界的块层：gendisk/bio）
 add_subdirectory(src/init/core_hardwares)   # nvme_boot / block / e1000e / init_gop
 add_subdirectory(src/init/ravenfs)          # ravenfs_module（平台中立 FS 核心）
 add_subdirectory(src/init)                  # boot_mm_module + init.elf
