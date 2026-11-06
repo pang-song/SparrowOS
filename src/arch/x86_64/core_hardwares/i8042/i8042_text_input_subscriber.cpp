@@ -12,8 +12,10 @@ u16ka text_input_event_tail_idx;
 u64ka text_input_publish_seq;
 u64ka text_input_drop_count;
 const text_input_event* text_input_ring_readonly_view = nullptr;
-block_queue* text_input_subscribers_queue;
-bq_id_t      text_input_subscribers_qid;
+// text_input 订阅队列：指针版（第 2 跳），本体直挂、无 bq_id_t。
+// 注意：text_input_subscriber_init() 当前在 kthread_ymir.cpp 被注释 —— 本队列运行期
+// 恒为 nullptr（等待侧/唤醒侧都是死路径），本次仅随队列体系做编译级迁移。
+Ktemplats::locked_list<task*>* text_input_subscribers_queue;
 
 // ============================================================
 // 内部状态
@@ -273,8 +275,9 @@ static void publish_one(const text_input_event& ev)
     if (GlobalKernelStatus >= SCHEDUL_READY && text_input_subscribers_queue) {
         blocked_tasks_clamps_t clamps = {};
         {
-            spinlock_interrupt_about_guard g(text_input_subscribers_queue->qlock);
-            text_input_subscribers_queue->pop_all(&clamps);
+            // 两段式：锁内只 pop，出锁再 flush（同 analyzed/char 队列）
+            spinlock_interrupt_about_guard g(text_input_subscribers_queue->lock);
+            bq_pop_all(text_input_subscribers_queue, &clamps);
         }
         bq_flush_pending(&clamps, false);
     }
@@ -382,10 +385,11 @@ extern "C" uint64_t text_input_get_publish_seq()
 extern "C" void text_input_wait_event(uint64_t last_publish_seq)
 {
     if (!text_input_subscribers_queue) return;
-    block_if_equal_byqid(
-        text_input_subscribers_qid,
-        (uint64_t*)&text_input_publish_seq_block_token,
-        last_publish_seq);
+    // 指针版（第 2 跳）：wait_other —— 与 analyzed/char 同判据（设计方 2026-11-06）。
+    block_if_equal(text_input_subscribers_queue,
+                   (uint64_t*)&text_input_publish_seq_block_token,
+                   last_publish_seq,
+                   task::event_type_t::wait_other);
 }
 
 extern "C" uint32_t text_input_batch_read(
@@ -426,8 +430,8 @@ extern "C" void text_input_subscriber_init()
 {
     spinlock_interrupt_about_guard guard(text_input_subscriber_init_lock);
     if (!text_input_subscribers_queue)
-        text_input_subscribers_queue = new block_queue;
-        text_input_subscribers_qid = bq_alloc(text_input_subscribers_queue);
+        // 只 new 本体，不 bq_alloc（第 2 跳）
+        text_input_subscribers_queue = new Ktemplats::locked_list<task*>;
 
     if (!text_input_ring_readonly_view)
         init_readonly_view();

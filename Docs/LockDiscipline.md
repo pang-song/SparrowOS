@@ -115,8 +115,8 @@ container_lock (bq_lock)  >  { qlock (cq_wq_lock) | locked_list::lock }  >  task
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
 | `container_lock`（bq_lock） | rwlock | BQ 池 `rb_map` | scheduler | 最高 | 已冻结 |
-| `block_queue::qlock`（cq_wq_lock） | spinlock | `inner_queue` + 队列状态 | scheduler / NVMe / i8042 | 2 | 已冻结 |
-| `Ktemplats::locked_list<T>::lock`（指针版等待队列，首例 i8042 LED） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 | 2（与 qlock 同层、互不嵌套） | 新增 2026-11-06 |
+| `block_queue::qlock`（cq_wq_lock） | spinlock | `inner_queue` + 队列状态 | scheduler / NVMe | 2 | 已冻结 |
+| `Ktemplats::locked_list<T>::lock`（指针版等待队列；i8042 全部订阅队列：LED / analyzed / char / text_input） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 | 2（与 qlock 同层、互不嵌套） | 新增 2026-11-06 |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
 | `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank | NVMe | 子系统内 | 已冻结 |
@@ -175,6 +175,13 @@ container_lock (bq_lock)  >  { qlock (cq_wq_lock) | locked_list::lock }  >  task
    两段必须互斥，否则唤醒者可能恰在「判完谓词、尚未入队」之间把队列 pop 空 → 丢唤醒。
    而该原语**已无 5s 超时兜底**（自扫依赖全局容器枚举，随句柄系统退役）：丢了唤醒就是
    任务永久挂起，没有第二道防线——这把锁因此是「正确性锁」而非「性能锁」，不许缩短持有段。
+6. **唤醒侧可以在真 IRQ 上下文**（2026-11-06 第 2 跳实测）
+   i8042 `publish_event`（`i8042_cpp_enter` 中断入口 → 解析 → 发布）就在 IRQ 里执行
+   「`locked_list::lock` 锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。安全前提是同核不重入：
+   等待侧持锁期间走 `spinlock_interrupt_about_guard`（先关中断再拿锁），所以本核中断不会
+   在持锁段插入；跨核中断只是在锁上自旋等一小段（临界区内无睡眠、无等锁以外的等待）。
+   `bq_flush_pending` 必须留在锁外——它要拿 `task_lock`（层级锁序 2 > 3），并在其中
+   `set_ready`/异核入队。
 
 ---
 

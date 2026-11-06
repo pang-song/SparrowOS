@@ -115,11 +115,12 @@ extern u64ka i8042_char_publish_seq;
 extern u64ka i8042_char_drop_count;
 extern const kbd_char_event* i8042_char_ring_readonly_view;
 
+// 订阅队列（指针版，2026-11-06 第 2 跳）：本体直挂，不入全局容器、无 bq_id_t。
+// 等待侧 block_if_equal(q, …, wait_other)，唤醒侧锁内 bq_pop_all → 出锁 flush。
+// scancode 队列是死代码（只 new 从未用），随 block_queue 死代码在句柄系统退役跳清除。
 extern block_queue* i8042_scancode_buffer_subscriber_queue;
-extern block_queue* i8042_analyzed_buffer_subscriber_queue;
-extern bq_id_t      i8042_analyzed_buffer_subscriber_qid;
-extern block_queue* i8042_char_buffer_subscriber_queue;
-extern bq_id_t      i8042_char_buffer_subscriber_qid;
+extern Ktemplats::locked_list<task*>* i8042_analyzed_buffer_subscriber_queue;
+extern Ktemplats::locked_list<task*>* i8042_char_buffer_subscriber_queue;
 
 extern "C" bool i8042_read_event_by_seq(uint64_t seq, ps_2_keyboard_event* out_event);
 extern "C" uint64_t i8042_get_publish_seq();
@@ -159,8 +160,8 @@ extern u16ka text_input_event_tail_idx;
 extern u64ka text_input_publish_seq;
 extern u64ka text_input_drop_count;
 extern const text_input_event* text_input_ring_readonly_view;
-extern block_queue* text_input_subscribers_queue;
-extern bq_id_t      text_input_subscribers_qid;
+// 同 analyzed/char：指针版订阅队列（订阅线程当前未启用——init 在 ymir 里被注释）
+extern Ktemplats::locked_list<task*>* text_input_subscribers_queue;
 
 // text_input_event Level 1：单事件
 extern "C" bool   text_input_read_event_by_seq(uint64_t seq, text_input_event* out);

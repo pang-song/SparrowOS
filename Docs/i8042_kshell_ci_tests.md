@@ -38,7 +38,7 @@ QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/Tools/kshell-ci/run-ci.sh
 | # | 命令 | 期望 | 实测 | 结论 |
 |---|------|------|------|------|
 | **T1** 初始化成功 + Set1 | `i8042regs` | `present=1`；CTR: **XLATE=1 / KBIE=1 / KBDDIS=0** | CTR=0x67 → XLATE=1 KBIE=1 KBDDIS=0；present=1 | ✅ PASS |
-| **T2** 扫描码 Set1 兼容 | 注入按键 → `kbdmon`/`kbdchars` | 出现 0x1E(a)… / E0 扩展键 | **CI 注入未落地**（见 §4） | ⚠️ BLOCKED |
+| **T2** 扫描码 Set1 兼容 | `kbdinject 0x1e` → `kbdmon`/`kbdchars` | 出现 0x1E(a)… / E0 扩展键 | 2026-11-06：`kbdinject 0x1e` → `key=0x1e MAKE` / `ch='a' src=0x1e` | ✅ PASS |
 | **T3** 管线健康 | `kbdstatus` | overflow=0 / parser_err=0 | 0 / 0 | ✅ PASS |
 | **T4** LED 硬件通路 | `kbdled caps/num/scroll on` | `set_leds -> OK`，计数增长 | 4/4 全 OK，ok=4 fail=0，current mask 跟随 | ✅ PASS |
 | **T5** 降级路径 | `require.i8042` 缺硬件 | boot fatal | 未测（需无键盘环境，见 §5） | ⏳ TODO |
@@ -59,19 +59,26 @@ T4 输出示例：
    阈值内、无危害，待观察。
 3. CI `run-ci.sh` 原来缺 `-display none`，headless 起不来——**已加**。
 
-## 4. T2 阻塞：QEMU `sendkey` 未落地
+## 4. T2：注入通道已解（2026-11-06）—— guest 内 `WRITE_OBUF`
 
-- 加了宿主侧注入通道（`kshell_ci_driver.py`：命令清单里 `@sendkey a` 这类 `@` 开头的行走
-  QEMU monitor，不进 guest）。
-- monitor 本身正常（`info version` → QEMU 11.0.2）；`sendkey` 命令也发得出去。
-- 但 guest 侧 `evt published` 始终不增——**按键没进 i8042**。且 STOP 期 VM 停着、BQL 忙，
-  注入时机与命令抢跑。
-- 现状：**Set1 兼容性由结构保证**——控制器 `XLATE=1`（T1 已证）+ 事件 parser 未改动 ⇒ 主机侧看到的
-  就是 Set1。真机（有物理键盘）可直接用 `kbdmon` 验证 0x1E/0x4B 等。
+九月结论是「宿主 `sendkey` 进不了 guest」。现已确认不必走宿主注入：**guest 自己两条端口写
+就能造出真 IRQ1**，并落成 kshell 命令 `kbdinject <scancode>`：
+
+```
+outb 0xD2 -> 0x64    # QEMU pckbd.c: KBD_CCMD_WRITE_OBUF（挂起 write_cmd）
+outb <byte> -> 0x60  # 该分支 kbd_queue -> ps2_queue -> ps2_raise_irq -> 真 IRQ1
+                     # write_cmd 用后自动清零，不污染驱动自己的 0x60 写
+```
+
+- **两写必须在同一条 guest 命令内**。拆成两条 kshell 命令会跨 magic-port STOP 窗口，
+  实测偶发挂起被抹掉（`evt published` 恒 0）——这是第 2 跳首轮的失败根因。
+- 实测：`kbdinject 0x1e` → `kbdmon` 见 `key=0x1e MAKE`，`kbdstatus` 的 `evt published` 增长；
+  配 `kbdcons`（char 队列测试消费者）可一路看到 `ch='a' src=0x1e`。
+- 旧路保留：宿主 `@sendkey` 通道仍在驱动脚本里，但不再作为 T2 的验证手段。
 
 ## 5. 后续
 
-1. T2：换注入通道（QMP `input-send-event`，或带显示后端跑，或 kernel 内合成自测字节流）。
+1. T2（已解）：见 §4；真机仍建议用 `kbdmon` 复核物理键盘的 0x1E/0x4B。
 2. T5：构造缺 i8042 的场景（QEMU `-nodefaults` 去 PS/2），配 `require.i8042=1`，验证 boot fatal。
 3. 修 §3.1 的运行期 CTR 读竞态。
 4. 真机 T2/T4 复测。

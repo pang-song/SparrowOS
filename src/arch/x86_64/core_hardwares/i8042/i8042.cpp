@@ -160,8 +160,11 @@ static inline void publish_event(uint8_t key_code, uint8_t action, uint16_t flag
     if(GlobalKernelStatus >= SCHEDUL_READY && i8042_analyzed_buffer_subscriber_queue){
         blocked_tasks_clamps_t clamps = {};
         {
-            spinlock_interrupt_about_guard g(i8042_analyzed_buffer_subscriber_queue->qlock);
-            i8042_analyzed_buffer_subscriber_queue->pop_all(&clamps);
+            // 真 IRQ 上下文两段式（第 2 跳）：锁内只 pop，出锁再 flush。
+            // 与等待侧（i8042_wait_event → block_if_equal 的「判谓词+入队」）互斥，
+            // 这是无超时兜底下防丢唤醒的唯一防线（见 util/locked_list.h 头注）。
+            spinlock_interrupt_about_guard g(i8042_analyzed_buffer_subscriber_queue->lock);
+            bq_pop_all(i8042_analyzed_buffer_subscriber_queue, &clamps);
         }
         bq_flush_pending(&clamps, false);
     }
@@ -257,8 +260,9 @@ union led_status {
     }field;
 };
 block_queue* i8042_scancode_buffer_subscriber_queue;
-block_queue* i8042_analyzed_buffer_subscriber_queue;
-bq_id_t      i8042_analyzed_buffer_subscriber_qid;
+// analyzed 订阅队列：指针版（第 2 跳）。真 IRQ 上下文（publish_event）唤醒，
+// 等待侧是 char/text 订阅线程 —— 无 bq_id_t、不入容器。
+Ktemplats::locked_list<task*>* i8042_analyzed_buffer_subscriber_queue;
 led_status key_board_led;
 bool i8042_present = false;   // 控制器探测/初始化是否成功（订阅者空转判断）
 // LED 可观测计数（kshell 诊断用）
@@ -529,11 +533,14 @@ extern "C" void i8042_wait_event(uint64_t last_publish_seq)
     if(i8042_analyzed_buffer_subscriber_queue==nullptr){
         return;
     }
-    block_if_equal_byqid(
-        i8042_analyzed_buffer_subscriber_qid,
-        (uint64_t*)&i8042_event_publish_seq_block_token,
-        last_publish_seq
-    );
+    // 指针版（第 2 跳）：arg0 = 队列本体；wait_type = wait_other ——
+    // 等的是「中断上下文发布一条解析后事件」（软件发布语义，与 LED 同类判据：
+    // 不是提交出去的 IO 的完成，NVMe 才是 wait_io）。设计方 2026-11-06 拍板：
+    // i8042 三个订阅队列（analyzed/char/text）一律 wait_other。
+    block_if_equal(i8042_analyzed_buffer_subscriber_queue,
+                   (uint64_t*)&i8042_event_publish_seq_block_token,
+                   last_publish_seq,
+                   task::event_type_t::wait_other);
 }
 
 KURD_t i8042_init(){
@@ -616,7 +623,7 @@ KURD_t i8042_init(){
     i8042_set_leds(key_board_led.raw);   // 开机 LED 全灭（boot 期直接下发，IRQ 已注册）
 
     i8042_scancode_buffer_subscriber_queue = new block_queue;
-    i8042_analyzed_buffer_subscriber_queue = new block_queue;
-    i8042_analyzed_buffer_subscriber_qid = bq_alloc(i8042_analyzed_buffer_subscriber_queue);
+    // 只 new 本体，不 bq_alloc：订阅队列全部退出全局容器（句柄系统退役第 2 跳）
+    i8042_analyzed_buffer_subscriber_queue = new Ktemplats::locked_list<task*>;
     return KURD_t();
 }

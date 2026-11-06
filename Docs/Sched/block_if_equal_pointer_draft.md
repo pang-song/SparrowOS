@@ -48,15 +48,20 @@
 | 跳 | 内容 | 状态 |
 |---|------|------|
 | 1 | `locked_list` + 指针版签名（调用号 7）+ 旧版改名 `block_if_equal_byqid`（6）+ **i8042 LED worker 试点** | ✅ 2026-11-06 |
-| 2 | NVMe：cq 等待队列下放 per-SQ，中断改「先发布后唤醒」两段式（补独立 `cq_lock` 护环状态） | ⬜ |
-| 3 | i8042 其余 4 个订阅队列切指针，删对应 `_qid` 全局 | ⬜ |
-| 4 | 拔 `container` / `bq_alloc` / `bq_free` / `container_lock` + 超时扫描退役 + 删 `block_queue` 死代码 + NVMe `res&2` 死分支 | ⬜ |
+| 2 | **i8042 中断 handler 与线程消费者**：analyzed / char / text_input 三个订阅队列切指针（IRQ 唤醒侧 + 线程等待侧），删对应 `_qid`；新增 `kbdinject` / `kbdcons` 测试入口 | ✅ 2026-11-06 |
+| 3 | NVMe：cq 等待队列下放 per-SQ，中断改「先发布后唤醒」两段式（补独立 `cq_lock` 护环状态） | ⬜ |
+| 4 | 拔 `container` / `bq_alloc` / `bq_free` / `container_lock` + 超时扫描退役 + 删 `block_queue` 死代码（含 i8042 scancode 死队列）+ NVMe `res&2` 死分支 | ⬜ |
 | 5 | 删 `block_if_equal_byqid` 与调用号 6（最后一批调用点迁完才做） | ⬜ |
 
 **顺序说明**：曾讨论「先去超时、再上指针」。实际执行选了「指针先上」——新路径本就不带
 超时，旧路径的超时随句柄系统在第 4 跳一并退役，这样并存期间新旧两套只差「指针 vs 句柄」
 这一个变量，试点出问题好二分。试点选 `i8042_led_worker`：单线程、无并发提交、失败只表现
 为 LED 不亮，最容易判定新路径死活。
+
+**跳序调整（2026-11-06，设计方指示）**：原计划第 2 跳做 NVMe，实际改为先把 i8042 全部
+订阅队列迁完（中断 handler 唤醒侧 + 线程消费者等待侧）。理由：i8042 是「真 IRQ 上下文
+pop `locked_list`」的唯一现成试验场，且其三个消费者线程结构简单；NVMe 的 per-SQ 下放
+牵动环状态锁重排（`cq_lock`），留在下一跳整块做。
 
 ## 四、第 1 跳验证记录（2026-11-06）
 
@@ -75,12 +80,65 @@
 - **计数器盲区（记下来免得下次误判）**：kshell 的 `LED ok/fail` 对 worker 不可见——worker
   与 kshell 直下发撞 `i8042_led_busy` 时静默 return 且不计数。故判据用 `dirty` 位 + 队列直读。
 
+## 四、第 2 跳验证记录（2026-11-06）
+
+**范围**：`i8042_analyzed_buffer_subscriber_queue`（真 IRQ `publish_event` 唤醒）、
+`i8042_char_buffer_subscriber_queue`（char 订阅线程唤醒）、`text_input_subscribers_queue`
+（整条链休眠，仅编译级迁移）。三个队列都改成 `locked_list<task*>*`、删 `_qid`、唤醒侧
+「锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」、等待侧指针版 + `wait_other`。
+
+**设计方拍板**：
+1. `wait_type` 三个队列一律 `wait_other`。判据是「等的东西是不是**已提交出去的 IO 的完成**」：
+   i8042 等的是 ring 里被发布的字节，不是 NVMe 那种命令完成，故不是 `wait_io`。
+2. 加 `kbdcons` 测试消费者命令（char 队列等待侧原本零调用者，不造消费者就永远踩不到）。
+
+**突破：绕开宿主 sendkey 的注入通道（顺手解掉九月 T2 死结）**
+
+九月实测宿主 `sendkey` 进不了 guest（`Docs/i8042_kshell_ci_tests.md` §4）。本跳发现
+**guest 内两条端口写就能造出真 IRQ1**，完全不需要宿主注入：
+
+```
+outb 0xD2 -> 0x64    # QEMU pckbd.c: KBD_CCMD_WRITE_OBUF，挂起 write_cmd
+outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> ps2_raise_irq
+                     # write_cmd 用后清零，不污染驱动自己的 0x60 写
+```
+
+落成 `kbdinject <scancode>` 命令（**必须是同一条命令内的两次端口写**：拆成两条 kshell
+命令会跨 magic-port STOP 窗口，实测偶发挂起被抹掉 → `evt_pub` 恒 0，这是第一轮失败的根因）。
+`status` 回读仅作在环证据，IRQ handler 可能已抢先取走。
+
+**验证配置**：`kbdstatus` → `kbdcons start` → `kbdcons status` → `kbdinject 0x1e/0x9e/0x30/0xb0`
+→ `kbdcons wait 3000` → `kbdstatus` / `kbdmon 6` / `kbdchars 6` / `kbdcons status`。
+
+**结果（全绿）**：
+- 编译：`make kernel_resources` 零错误（g++）；`readelf -SW` 无 `.ltext`；两个新命令符号就位。
+- 冒烟：`tcg-trace.sh` → `RESULT=KSHELL`。
+- `kbdcons start` 输出 `(resident) q_depth=1` —— 消费者已真正阻塞在 char 队列。
+- 注入后 `kbdmon` 见 `key=0x1e MAKE`，`kbdstatus` 见 `evt published: 2`。
+- `kbdcons wait` → **`WOKEN rounds 0->1 chars 0->1`**；`kbdchars` 见 `ch='a' src=0x1e`。
+- gdb 停点直读（每个 STOP）：
+  - analyzed 队列 `m_size=1`、等待者 `state=blocked`、**`current_event=7=wait_other`**；
+  - char 队列 `m_size=1`、等待者 `state=blocked`、`event=7`（tid=8 = kbdcons）；
+  - 唤醒瞬间 char 队列 `m_size=1→0`，随后 `kbdcons` 消费完毕重新驻留（`m_size` 回 1）。
+- 锁未泄漏：所有停点 `lock.status=0`。
+
+**方法论教训（写下来免得重踩）**：
+1. **magic-port 的宿主侧 `time.sleep` 不代表 guest 在跑**——driver 是「先发 `@` 行/命令、
+   后 continue」，睡眠时 target 仍 stopped。要让 guest 推进，只能在 guest 内 `kthread_sleep`
+   让出 CPU（`kbdcons start` 驻留等待 / `kbdcons wait` 就是为此）。
+2. `i8042_blockable_keyboard_listening` 自带 `kptrace` 栈帧门槛，测试线程用它会静默早返回
+   成忙循环；测试消费者直接调 `i8042_char_wait_event` + `read_event_by_seq` 更可靠。
+
 ## 五、待办 / 风险
 
-- [ ] 跳 2 的 NVMe 中断两段式要重排锁：现 `cq_wq_lock > sq_lock` 嵌套要拆；`cq_complex`
+- [ ] 跳 3 的 NVMe 中断两段式要重排锁：现 `cq_wq_lock > sq_lock` 嵌套要拆；`cq_complex`
       的环状态（`head_idx` / `phase`）今天蹭 `wait_queue.qlock`，下放后需独立 `cq_lock`。
 - [ ] 超时退役后 NVMe `res&2` 超时诊断分支成死码（随跳 4 删）；「控制器挂死」的可观测性
       移交 CI —— 建议 CI 清单加一条「无任务滞留 blocked 超 N 秒」的断言。
 - [ ] int 226 的 IDT DPL 未核：若 ring3 可达，裸指针 arg0 需补 ring3 约束（现按内核态用）。
-- [ ] `wait_type` 取值待定稿：LED worker = `wait_other`（等别的上下文发布请求）；
-      NVMe = `wait_io`（跳 2）；i8042 事件/字符订阅者跳 3 时定。
+- [x] `wait_type` 取值定稿：i8042 LED/analyzed/char/text_input 全部 `wait_other`（等发布）；
+      NVMe 留 `wait_io`（跳 3）。
+- [ ] `kbdcons` / `kbdinject` 是测试入口（kshell 命令），长期归属：要么并入正式键盘测试
+      套件，要么在第 4 跳后随句柄系统一起清理；当前保留，CI 用人肉命令清单驱动。
+- [ ] `i8042_blockable_keyboard_listening` 仍零调用者（真实消费 API 未接线）；其
+      `kptrace` 门槛对「新造线程」误判的问题另案处理。

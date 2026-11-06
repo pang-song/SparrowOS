@@ -192,6 +192,32 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 错误：led 键非 caps/num/scroll → 'unknown led key'；动作非 on/off/toggle → 'expected on/off/toggle'。\n"
       "  · 仅动键盘灯，无系统副作用。" },
 
+    { "kbdcons",
+      "kbdcons start                 # spawn char 队列测试消费者（等其真正驻留后返回）\n"
+      "kbdcons wait [ms]             # guest 内等一次唤醒（默认 3000ms 预算）\n"
+      "kbdcons status                # 打印消费者计数与队列深度（缺省）",
+      "char 订阅队列的测试消费者（句柄系统退役验证用，设计方 2026-11-06 批准）。\n"
+      "  · start：spawn 一个永久消费者线程，阻塞在 i8042_char_buffer_subscriber_queue（指针版\n"
+      "    block_if_equal，wait_other）；随后在 **guest 内**轮询队列深度直到消费者真正驻留\n"
+      "    （≤5s）才返回。必须如此：CI 宿主侧 sleep 时 target 仍是 stopped，只有 guest 自己\n"
+      "    kthread_sleep 让出 CPU，别的线程才会跑。\n"
+      "  · wait：在 guest 内 sleep 轮询，直到 rounds 增加或超预算 → 输 WOKEN / TIMEOUT。\n"
+      "  · status：alive / rounds（被唤醒次数）/ chars（累计消费字符）/ q_depth /\n"
+      "    char_pub_seq。\n"
+      "  · 无 stop：消费者内部 while(true) 自持；把 stop 标志塞进「判谓词→入队」之间会引入\n"
+      "    丢唤醒窗口（无超时兜底），不为测试命令冒这个险。线程阻塞驻留零成本。\n"
+      "  · 配套注入用 kbdinject；纯测试，无系统副作用。" },
+
+    { "kbdinject",
+      "kbdinject <scancode 0x00..0xFF>   # 例: kbdinject 0x1e   ('a' make)",
+      "在 guest 内合成一个键盘扫描码并触发**真 IRQ1**（i8042 第 2 跳 CI 注入器）。\n"
+      "  · 实现：outb 0xD2 → 0x64（QEMU 控制器命令 WRITE_OBUF，挂起 write_cmd），\n"
+      "    紧接着 outb <scancode> → 0x60（字节入输出缓冲 → ps2_raise_irq → IRQ1）。\n"
+      "  · 两写必须是同一条命令：分两条 kshell 命令会跨 magic-port STOP 窗口，实测偶发\n"
+      "    挂起被抹掉（evt_pub 恒 0）。\n"
+      "  · 回读 STATUS(0x64) 打印 OBF，仅作在环证据——IRQ handler 可能已抢先取走。\n"
+      "  · 0x1E='a' make、0x9E='a' break、0x30='b' make。纯测试，无系统副作用。" },
+
     // ── x86 架构诊断（x86_kshell_commands.cpp）──
     { "cpuid",
       "cpuid <leaf> [subleaf]\n"

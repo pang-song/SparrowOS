@@ -9,8 +9,9 @@ u16ka i8042_char_event_tail_idx;
 u64ka i8042_char_publish_seq;
 u64ka i8042_char_drop_count;
 const kbd_char_event* i8042_char_ring_readonly_view = nullptr;
-block_queue* i8042_char_buffer_subscriber_queue;
-bq_id_t      i8042_char_buffer_subscriber_qid;
+// char 订阅队列：指针版（第 2 跳），本体直挂、无 bq_id_t。
+// 唤醒方 = char 订阅线程（publish_char_event）；等待方 = i8042_blockable_keyboard_listening。
+Ktemplats::locked_list<task*>* i8042_char_buffer_subscriber_queue;
 
 namespace {
 // char 环：FPA 分配 4 页（16B × 1024 = 16KB）。i8042_char_ring = 内核可写视图；
@@ -194,8 +195,9 @@ static inline void publish_char_event(const kbd_char_event& input)
     if(GlobalKernelStatus >= SCHEDUL_READY && i8042_char_buffer_subscriber_queue){
         blocked_tasks_clamps_t clamps = {};
         {
-            spinlock_interrupt_about_guard g(i8042_char_buffer_subscriber_queue->qlock);
-            i8042_char_buffer_subscriber_queue->pop_all(&clamps);
+            // 两段式：锁内只 pop（与等待侧「判谓词+入队」互斥），出锁再 flush
+            spinlock_interrupt_about_guard g(i8042_char_buffer_subscriber_queue->lock);
+            bq_pop_all(i8042_char_buffer_subscriber_queue, &clamps);
         }
         bq_flush_pending(&clamps, false);
     }
@@ -304,11 +306,12 @@ extern "C" void i8042_char_wait_event(uint64_t last_publish_seq)
     if(i8042_char_buffer_subscriber_queue == nullptr){
         return;
     }
-    block_if_equal_byqid(
-        i8042_char_buffer_subscriber_qid,
-        (uint64_t*)&i8042_char_publish_seq_block_token,
-        last_publish_seq
-    );
+    // 指针版（第 2 跳）：wait_other —— 等「char 订阅线程发布一条字符」（软件发布语义，
+    // 与 analyzed/LED 同判据；设计方 2026-11-06 定：i8042 三队列一律 wait_other）。
+    block_if_equal(i8042_char_buffer_subscriber_queue,
+                   (uint64_t*)&i8042_char_publish_seq_block_token,
+                   last_publish_seq,
+                   task::event_type_t::wait_other);
 }
 
 extern "C" void i8042_char_subscriber_init()
@@ -320,8 +323,8 @@ extern "C" void i8042_char_subscriber_init()
     }
     spinlock_interrupt_about_guard init_guard(i8042_char_subscriber_init_lock);
     if(i8042_char_buffer_subscriber_queue == nullptr){
-        i8042_char_buffer_subscriber_queue = new block_queue;
-        i8042_char_buffer_subscriber_qid = bq_alloc(i8042_char_buffer_subscriber_queue);
+        // 只 new 本体，不 bq_alloc：不入全局容器（第 2 跳）
+        i8042_char_buffer_subscriber_queue = new Ktemplats::locked_list<task*>;
     }
     if(i8042_char_ring_readonly_view == nullptr){
         if(!i8042_char_ring_init()){
