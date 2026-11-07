@@ -104,9 +104,11 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # 供同目录 qmp-*.
 REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 # 设备表：ESP(serial=beefdead) / Linux root(deadbeef) / RavenFS 整盘 NS(cafed00d, 32GiB 4Kn raw)
 #         / blktest GPT 测试盘(0xdead0004, 4GiB, QEMU 默认 512 逻辑块 = 512e 路径)
+#         / kernel 日志卷(0xdead0005, 8GiB RavenFS v2.0 整盘 NS, 4Kn)
 ESP="$VM/efi_partion.img"
 RAVENFS_NS="${RAVENFS_NS:-$VM/ravenfs-data.img}"   # 32GiB RavenFS 整盘 NS（4Kn，无分区表）
 BLKTEST_NS="${BLKTEST_NS:-$VM/blktest.img}"       # 4GiB GPT 测试盘（p1 mkswap / p2 头 16MiB 填 0x5A / p3 备用）
+RFS_KERNEL_NS="${RFS_KERNEL_NS:-$VM/rfs-kernel.img}"  # 8GiB RavenFS v2.0 kernel 日志卷（4Kn）
 OFF=$((2048 * 512))                       # GPT 分区1起始扇区 2048 → 字节偏移
 BOOTLOADER="$BASE/edk2/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
 
@@ -152,10 +154,11 @@ if [ -z "$OUTDIR" ]; then
 fi
 mkdir -p "$OUTDIR"
 for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$REPO_ROOT/initramfs.img" \
-         "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS" "$BLKTEST_NS"; do
+         "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS" "$BLKTEST_NS" "$RFS_KERNEL_NS"; do
   [ -e "$f" ] || { echo "缺少: $f" >&2; \
                    [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
                    [ "$f" = "$BLKTEST_NS" ] && echo "      生成: $BASE/mk-blktest-ns.sh" >&2; \
+                   [ "$f" = "$RFS_KERNEL_NS" ] && echo "      生成: $BASE/mk-rfs-kernel-ns.sh" >&2; \
                    exit 1; }
 done
 
@@ -190,6 +193,8 @@ run_one() {
     -device nvme,serial=cafed00d,drive=ravenfs_disk,logical_block_size=4096,physical_block_size=4096 \
     -drive file="$BLKTEST_NS",format=raw,if=none,id=blktest_disk \
     -device nvme,serial=0xdead0004,drive=blktest_disk \
+    -drive file="$RFS_KERNEL_NS",format=raw,if=none,id=rfs_kernel_disk \
+    -device nvme,serial=0xdead0005,drive=rfs_kernel_disk,logical_block_size=4096,physical_block_size=4096 \
     -netdev user,id=net0 -m 8192 \
     -cpu "max,+x2apic" -serial stdio -display none -monitor none \
     "${FWCFG_ARG[@]}" \

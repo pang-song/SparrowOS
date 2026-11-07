@@ -1,6 +1,6 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7：无卷降级 + 先脚手架后固化）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.1：无卷降级 + 先脚手架后固化）
 
-> 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写）
+> 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘）
 > 定位：**直接移植 `src/init/ravenfs` 裁剪核心**，kshell 线程单线程独占 FS。
 > 双卷隔离：kernel 日志卷与 init/panic 卷物理分离；kernel 永不写 panic 卷。
 > **无卷可退**：日志卷缺失 / 设备不在 / 挂载失败都是**正常降级状态**，不是错误假设。
@@ -23,6 +23,7 @@
 | D7 | I/O 原语信任 `kblk` 的 bio submit + wait。 |
 | **D8** | **不默认日志卷存在**：先发现、再挂载；每一步失败都有具名状态与可见输出，kshell 全程照常可用。 |
 | **D9** | **先脚手架后固化**：fs 驱动在 `fs` 命令面上用 kshell CI 测绿并冷却，再收口为日志后端；日志层不得成为 fs 的第一个测试用例。 |
+| **D10** | **启动自动探测一次 + 允许重试**（P7 已定）：kshell 启动按配置自动走一次 §2 探测，失败不阻塞；此后只靠显式 `log mount` 重试。 |
 
 ---
 
@@ -454,8 +455,8 @@ commit():
 | **P4** | `log flush` 是否执行完整 commit（close/reopen）？ | **是**；否则宿主看不到当前进度 |
 | **P5** | kglog 文件是否沿用 init 的 88B 头 + 原始环？ | **是**；复用 `logtext.py` |
 | **P6** | 关机命令是新增 `shutdown`，还是挂到现有 UEFI/NVMe 路径？ | 新增 kshell `shutdown`，内部先日志收尾再调 UEFI/NVMe |
-| **P7** | 启动时就试一次探测，还是必须人工 `log mount`？ | 启动试一次（失败不阻塞）；已有 `nvme online`/`offline` 说明设备可动态变化，故保留重试入口 |
-| **P8** | `log status` 是否显示设备 serial？ | 显示枚举序号 + UUID 前 8 字节即可；完整机器标识留在 `real_mechain_test` |
+| **P7** | 启动时就试一次探测，还是必须人工 `log mount`？ | ~~建议~~ **已定（D10）**：启动自动试一次（失败不阻塞）；保留显式 `log mount` 重试 |
+| **P8** | `log status` 是否显示设备 serial？ | **已定：否**——设计方判定过度设计（2026-11-07）。先把环境搭起来再说；状态里只给枚举序号 + 失败 reason |
 | **P9** | S1 用例清单放哪？ | `Tools/kshell-ci/cases/fs_*.txt` + 一个 `run-fs-ci.sh` 薄封装，作为 S2 的回归入口 |
 
 ---
@@ -479,6 +480,28 @@ commit():
 
 ---
 
+## 15. VM 环境盘（已落地，2026-11-07）
+
+日志卷的 VM 侧物理前提：**第五块 NVMe NS**，与 init/panic 卷（`cafed00d`）不同盘。
+
+| 项 | 值 |
+|---|---|
+| 映像 | `<BASE>/VMresources/rfs-kernel.img`，8 GiB，稀疏文件 |
+| 格式 | RavenFS **v2.0**（`mkfs.ravenfs` 当前唯一格式），label `kernel_log` |
+| 生成 | `<BASE>/mk-rfs-kernel-ns.sh`（`mk-ravenfs-ns.sh` 的薄封装，`--force` 重建换 UUID） |
+| serial | `0xdead0005`（既有：`beefdead` ESP / `deadbeef` root / `cafed00d` init·panic 卷 / `0xdead0004` blktest） |
+| 块大小 | 4Kn（`logical_block_size=4096,physical_block_size=4096`），同 `cafed00d` 形态 |
+| 挂载点 | `VMtest.sh`、`Tools/tcg-trace/tcg-trace.sh`、`Tools/kshell-ci/run-ci.sh`（CI 走 qcow2 overlay，raw 模板不被 guest 直写） |
+
+- 已验证：`tcg-trace.sh` 五盘下 `RESULT=KSHELL`；kshell `nvme list` 见
+  `idx=4 serial=0xdead0005 capacity_lbas=2097152`（= 8 GiB / 4 KiB）。
+- UUID 是本机测试值，建完看 `mk-rfs-kernel-ns.sh --info`；真机侧的卷 UUID 归 `real_mechain_test`。
+- CI 里 raw 模板不被写：每轮 overlay 从干净模板起（`rfs-kernel.ci.qcow2`）。
+  TCG 人类路径直接挂 raw，模板会被 guest 写脏 → 需要干净盘时
+  `./mk-rfs-kernel-ns.sh --force` 重建。
+
+---
+
 ## 变更记录
 
 | 日期 | 变更 |
@@ -488,3 +511,4 @@ commit():
 | 2026-11-07 | v5 双卷隔离：删除 T1；新增卷隔离硬不变量。 |
 | 2026-11-07 | v6 kshell 层细化：kglog 降级为按需原始转储；kshell_log 改为单线程环形 + 生产/消费游标 + 追尾 drain + 文本落盘；删除 writer kthread / 队列。 |
 | 2026-11-07 | **v7 按设计方反馈**：①取消"日志卷默认存在"假设——新增 §2 发现/挂载/降级状态机（`DISABLED` / `NO_DEVICE` / `REFUSED_GUARD` / `MOUNT_FAILED` / `READY` / `IO_ERROR`）、具名失败 reason、失败态零写入与显式重试（KR-02/16/17/19、A8/A11/A12/A13）；②新增 §3 实施顺序——先用 `fs` 命令面在 kshell CI 上把驱动测绿并冷却（S1），再收口为 `rfs_log_backend`（S2），最后固化日志基础设施（S3），并把"调用面 ⊆ CI 绿色用例面"写成硬判据（KR-18、A14/A15、M0–M2）。 |
+| 2026-11-07 | **v7.1 设计方拍板 + 环境落地**：P7 定为 D10（启动自动探测一次 + 显式重试）；P8 否决（serial 展示属过度设计，先搭环境）；新增 §15 VM 环境盘——第五块 NVMe NS `0xdead0005`（8GiB RavenFS v2.0，`mk-rfs-kernel-ns.sh` 生成），已接入 `VMtest.sh` / `tcg-trace.sh` / `run-ci.sh` 三处并验证（`RESULT=KSHELL`，`nvme list` 见 idx4、capacity 2097152×4K）。 |

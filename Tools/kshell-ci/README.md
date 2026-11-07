@@ -48,14 +48,15 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 - CI：`initramfs_patch_bootcfg.py` 把它的**副本**后补 `kshell.frontend=3`，只喂 CI 启动脚本。
   即便配错方向也不挂死（guest `debug_cap` 能力门：人类 img→frontend=0 零变化；CI img+stock QEMU→降级）。
 
-## NVMe 设备表（TCG 与 CI 同款 4 块）
+## NVMe 设备表（TCG 与 CI 同款 5 块）
 
 | serial | 镜像 | 说明 |
 |---|---|---|
 | `beefdead` | `efi_partion.img`（CI 用副本 `efi_ci.img`） | ESP |
 | `deadbeef` | `arch-root.qcow2` | Linux root（只读复用） |
-| `cafed00d` | `ravenfs-data.img`（CI 用 `ravenfs.ci.qcow2` overlay） | RavenFS 32GiB 4Kn 整盘 NS |
+| `cafed00d` | `ravenfs-data.img`（CI 用 `ravenfs.ci.qcow2` overlay） | RavenFS 32GiB 4Kn 整盘 NS（init/panic 卷） |
 | `0xdead0004` | `blktest.img`（CI 用 `blktest.ci.qcow2` overlay） | **第 4 块（新增）**：4GiB GPT 测试盘 |
+| `0xdead0005` | `rfs-kernel.img`（CI 用 `rfs-kernel.ci.qcow2` overlay） | **第 5 块（新增）**：8GiB RavenFS **v2.0** 整盘 NS（4Kn），kernel.elf 专用日志卷 |
 
 `blktest.img` 布局（2048 扇区起对齐，三个 1GiB 分区）：**p1 = mkswap 分区**（块设备读写
 验收的主目标）、**p2 = Linux fs 类型、前 16MiB 预填 `0x5A`**（给「写入内容 ≠ 原始内容」
