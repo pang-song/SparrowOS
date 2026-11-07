@@ -205,6 +205,38 @@ void mount::shutdown()
 /* ════════════════════════════════════════════════════════════════
  * inode 读写（direct 态数据面）
  * ════════════════════════════════════════════════════════════════ */
+
+/**
+ * inode 8K 片的 RMW 缓冲（W7.5）。
+ *
+ * 纪律与 `rfs_extent.cpp` 的 `node_mem` 相同：8K 级缓冲一律走堆 + RAII，
+ * 退出即还，**不占调用者线程栈**。
+ *
+ * 为什么必须走堆：这块缓冲曾经是 `uint8_t piece[piece_bytes]`。kshell 线程的
+ * 私有内核栈默认只有 4 页（16 KiB），而挂载链本身已经要 `mount::boot` 4.2 KiB
+ * + `fr_allocator::load` 4.2 KiB，再从 `mount::boot` 掉进 `inode_read` 时叠上
+ * 这 8.2 KiB，直接踩到栈底 guard page（2026-11-07 实测 #PF，CR2 = guard 末字节）。
+ * 根因是这块 8K 片放错了地方，不是栈分配器少给页：`stack_alloc(4)` 给的是
+ * 4 页可用 + 1 页 guard，账目正确。
+ *
+ * 为什么按调用分配而不是挂到 mount 上：一次 RMW 用完即还，不需要让每个挂载卷
+ * 常驻 8 KiB；且 inode_read/inode_write 只互相独立调用（read 的 callee 只有
+ * locate/read_piece），不存在同一缓冲被重入使用的情况。
+ */
+namespace {
+
+struct piece_mem {
+    uint8_t* p = new uint8_t[piece_bytes];
+    piece_mem() = default;
+    ~piece_mem() { delete[] p; }
+    piece_mem(const piece_mem&) = delete;
+    piece_mem& operator=(const piece_mem&) = delete;
+    bool ok() const { return p != nullptr; }
+    uint8_t* data() const { return p; }
+};
+
+} // namespace
+
 bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out)
 {
     if (out == nullptr) return false;
@@ -212,10 +244,11 @@ bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out)
     uint64_t piece_blk = 0, off = 0;
     if (!m.inode_plane_.locate(m, ino, &piece_blk, &off)) return false;
 
-    uint8_t piece[piece_bytes];
-    if (!m.io_.read_piece(piece_blk, piece)) return false;
+    piece_mem piece;
+    if (!piece.ok()) return false;
+    if (!m.io_.read_piece(piece_blk, piece.data())) return false;
 
-    __builtin_memcpy(out, piece + off, inode_bytes);
+    __builtin_memcpy(out, piece.data() + off, inode_bytes);
     return true;
 }
 
@@ -225,11 +258,12 @@ bool inode_write(mount& m, uint64_t ino, const raven_Inode_t& in)
     if (!m.inode_plane_.locate(m, ino, &piece_blk, &off)) return false;
 
     /* 8K 片 RMW：同片的其它 31 个 inode 不能被顺手覆盖 */
-    uint8_t piece[piece_bytes];
-    if (!m.io_.read_piece(piece_blk, piece)) return false;
+    piece_mem piece;
+    if (!piece.ok()) return false;
+    if (!m.io_.read_piece(piece_blk, piece.data())) return false;
 
-    __builtin_memcpy(piece + off, &in, inode_bytes);
-    return m.io_.write_piece(piece_blk, piece);
+    __builtin_memcpy(piece.data() + off, &in, inode_bytes);
+    return m.io_.write_piece(piece_blk, piece.data());
 }
 
 /* ════════════════════════════════════════════════════════════════
