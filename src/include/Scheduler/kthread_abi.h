@@ -11,6 +11,20 @@ struct kthread_creating_package {
     uint64_t func_raw;
     uint64_t args[5];
     uint32_t launch_pid;
+    /*
+     * 私有内核栈页数（0 = DEFAULT_PRIVSTACK_PGS_COUNT）。
+     *
+     * 为什么需要按线程给：kshell 现在要在本线程里跑 RavenFS 挂载/读写。
+     * ravenfs 核心的 inode_read / inode_write / file_pread 单帧就 8 KiB 级，
+     * mount 链把「kshell 55 + handler + mount_volume ~2.5K + mount::boot 4.6K
+     * + inode_read 8.2K」叠起来，16 KiB 默认栈会踩进 guard page（实测 #PF，
+     * CR2 = 栈底 guard 最后一字节）。只给 kshell 16 页（64 KiB），其余线程
+     * 保持默认，不把整个调度器的栈预算拉大。
+     *
+     * 默认成员初始化保证 `kthread_creating_package pkg;` 的老调用点也不会
+     * 读到垃圾值（仍走默认页数）。
+     */
+    uint8_t stack_pages = 0;
 };
 
 extern "C" {

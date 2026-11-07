@@ -66,6 +66,9 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
                 kp.func_raw   = (uint64_t)kshell_v2::main_loop;
                 kp.args[0]    = (uint64_t)fe;              // 仅用 arg0：前端结构体指针
                 kp.launch_pid = 0;
+                // kshell 现在承载 RavenFS 命令：inode_read/mount::boot 等服务
+                // 单帧 4–8 KiB，16 KiB 默认栈实测溢出到 guard page。给 64 KiB。
+                kp.stack_pages = 16;
                 KURD_t k2{};
                 uint64_t tid = creat_kthread(&kp, &k2);
                 (void)tid;
