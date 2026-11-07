@@ -840,8 +840,16 @@ void operator delete(void* ptr) noexcept {
     kpoolmemmgr_t::kfree(ptr);
 }
 
+// sized delete（`_ZdlPvm` / `_ZdaPvm`）绝不能留空。
+//
+// GCC 对**非平凡析构类型**的 `delete p` / `delete[] p` 会发出带 size 的版本
+// （C++14 sized deallocation）。此前这两个是空实现，于是：
+//   · `delete[] gendisks`（NVMe_gendisk 有虚析构）静默不释放整块数组，
+//     每轮 `nvme offline → online` 泄漏 5,640 B（2026-11-07 CI 实测）；
+//   · 全内核另有 22 处 sized scalar delete 同样不生效。
+// kpool 的 kfree 只认指针，不需要 size，忽略即可。
 void operator delete(void* ptr, size_t) noexcept {
-
+    kpoolmemmgr_t::kfree(ptr);
 }
 
 void operator delete[](void* ptr) noexcept {
@@ -849,7 +857,7 @@ void operator delete[](void* ptr) noexcept {
 }
 
 void operator delete[](void* ptr, size_t) noexcept {
-
+    kpoolmemmgr_t::kfree(ptr);
 }
 
 // 放置 new 操作符
