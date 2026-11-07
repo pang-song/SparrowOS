@@ -53,8 +53,9 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
   会污染人类路径——画面太美不敢看。
 - 故 CI 全走**副本 + 专用脚本**：`run-ci.sh` 只 `cp` 人类 ESP 到 `$WORK/efi_ci.img`、只后补
   `$WORK/initramfs.ci.img`，人类工件零字节改动。
-- **前端选择键 `kshell.frontend`** 只活在 `boot.cfg`（仓库根的源文件 → 构建期打包进 `initramfs.img`）；CI 只改镜像**副本**，不碰仓库里的 `boot.cfg`，也不碰 `initramfs_config.json`
-  源配置——后补工具直接改**构建产物**。
+- **前端选择键 `kshell.frontend`** 只活在 `var/boot.cfg`（本地覆盖，gitignored；默认值见
+  `configs/boot.cfg.default` → 构建期打包进 `initramfs.img`）；CI 只改镜像**副本**，不碰
+  `var/boot.cfg`，也不碰 `initramfs_config.json` 源配置——后补工具直接改**构建产物**。
 - **双向自洽（能力门）**：人类 img(frontend=none) 跑 patched QEMU → 零变化；
   CI img(frontend=3) 跑 stock QEMU → `debug_cap` 探测 false → 降级，**绝不挂死**。
 

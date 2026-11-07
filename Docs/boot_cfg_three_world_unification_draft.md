@@ -42,7 +42,10 @@
 ## 二、目标数据流
 
 ```
-源码树 boot.cfg（带注释）
+configs/boot.cfg.default（tracked 默认值，带注释）
+        │  首次 clone / 手动删除时复制到 var/boot.cfg（存在则不覆盖）
+        ▼
+var/boot.cfg（本地/实机覆盖，带上注释；.gitignore 的 /var/）
    │ 构建期 initramfs-builder：去注释 / 规范化 / 按 key 字节序排序
    ▼
 initramfs.img 内 /boot.cfg（清洗态，纯文本）

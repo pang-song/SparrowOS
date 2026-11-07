@@ -36,7 +36,7 @@
 | 顺序 | 随意 | **按 key 的字节序升序** |
 | 重复键 | 非法（打包报错） | 不可能出现 |
 | 体积 | 带注释，较大 | 只留有效行 |
-| 落在哪 | 源码树（如 `boot.cfg`） | initramfs 内 `/boot.cfg`；init Phase 2.5 按实际大小解包到专属页，三端运行时只读解包区 |
+| 落在哪 | `configs/boot.cfg.default`（tracked 默认值）/ `var/boot.cfg`（本地覆盖，gitignored） | initramfs 内 `/boot.cfg`；init Phase 2.5 按实际大小解包到专属页，三端运行时只读解包区 |
 
 构建期只做「解析 → 排序 → 重写」这一个变换，**不维护任何键表**：
 键名原样保留，语义只在消费端解释。

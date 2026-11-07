@@ -73,6 +73,14 @@ outsbmodules/
 cscope.*
 tags
 
+# 例外：仓库内手写的 CMake helper（上面的 *.cmake 规则针对生成文件）
+!/cmake/ensure_boot_cfg.cmake
+
+# ── 本地 / 实机数据（不进 git）──────────────────
+# var/boot.cfg：本次机器/本次实验的启动配置（默认值见 configs/boot.cfg.default）。
+# 实机测试会改它，属于 §7.8 的“机器事实”，不应被追踪。
+/var/
+
 # ── 日志 / 备份 / 临时文件 ───────────────────────
 *log.txt
 *.log

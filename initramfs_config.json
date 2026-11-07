@@ -29,7 +29,7 @@
     {
       "dest_path": "/boot.cfg",
       "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "boot.cfg",
+      "src_relative_path": "var/boot.cfg",
       "canonical": "keyvalue"
     }
   ],

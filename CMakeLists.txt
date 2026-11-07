@@ -61,12 +61,29 @@ add_custom_target(ksymbols
     DEPENDS ${CMAKE_BINARY_DIR}/symbols_dumper
     COMMENT "Generating kernel symbols table"
 )
+# ── boot.cfg：tracked 默认值 + 本地覆盖 ─────────────────────────
+# 规则：configs/boot.cfg.default 是被追踪的保守默认值；
+#       var/boot.cfg 属于本地/实机数据（.gitignore 的 /var/），实机测试会改它。
+# 构建前只在缺失时补齐，绝不覆盖已经存在的 var/boot.cfg。
+if(NOT EXISTS ${CMAKE_SOURCE_DIR}/var/boot.cfg)
+    file(MAKE_DIRECTORY ${CMAKE_SOURCE_DIR}/var)
+    configure_file(${CMAKE_SOURCE_DIR}/configs/boot.cfg.default
+                   ${CMAKE_SOURCE_DIR}/var/boot.cfg COPYONLY)
+    message(STATUS "boot.cfg: created var/boot.cfg from configs/boot.cfg.default")
+endif()
+add_custom_target(boot_cfg_local
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}
+            -P ${CMAKE_SOURCE_DIR}/cmake/ensure_boot_cfg.cmake
+    COMMENT "Ensuring var/boot.cfg exists (never overwrites)"
+)
+
 add_custom_target(initramfs 
     COMMAND ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder initramfs_config.json
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder
     COMMENT "Building initramfs image"
 )
+add_dependencies(initramfs boot_cfg_local)
 add_dependencies(ksymbols symbols_dumper init.elf kernel.elf)
 
 add_dependencies(kernel_resources initramfs) 
