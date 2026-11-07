@@ -193,15 +193,34 @@ struct mount {
     name_plane    name_plane_;   ///< W7.6：root 目录名字数据面映射（只读，长名尾部）
     pending_frees pending_;      ///< W6：inode 提交后再释放的物理区间
     bool     mounted = false;
+    uint64_t mount_start_s = 0;  ///< 本次挂载的墙钟秒（system_mount_time_accumulate 用）
 
     /**
      * 挂载。
      * @param res 0 = RC_OK；否则 RC_ERR_*（正数）。res 非空。
      * 失败时对象已 shutdown，可安全析构。
+     *
+     * 挂载成功后会回写 Primary SB 的卷生命周期字段（挂载收据）。这是本驱动
+     * **唯一一处挂载期写盘**；写失败只降级（打日志），不改挂载结果。
      */
     bool boot(blk::device* dev, int* res);
 
-    /// 卸载：释放分配器内存态（含窗口页）+ scratch。幂等。
+    /**
+     * 卷生命周期字段回写（Primary SB = 设备字节 0，读改写 + 重算 crc + flush）。
+     *   is_mount = true  → latest_mount_time = now；system_mount_counter++；
+     *                      上次会话没有干净收据（max(latest_mount, latest_syn) >
+     *                      latest_umount）时 abnormal_shutdown_counts++；
+     *                      mount_start_s = now。
+     *   is_mount = false → latest_umount_time = now；latest_syn_time = 同一个 now
+     *                      （设计方口径 2026-11-07：本驱动不做周期 syn 戳，
+     *                      latest_syn 就写最后一次干净卸载时刻）；
+     *                      system_mount_time_accumulate += now - mount_start_s。
+     * 无墙钟（posix_s == 0）、SB 正身/crc 复核失败、I/O 失败 → 返回 false，
+     * 盘上一个字节都不动。
+     */
+    bool write_lifecycle(bool is_mount);
+
+    /// 卸载：回写干净卸载收据 → 释放分配器内存态（含窗口页）+ scratch。幂等。
     void shutdown();
 
     /// 析构即卸载（RAII）：避免持有者只 delete 不 shutdown 时漏掉窗口/scratch。

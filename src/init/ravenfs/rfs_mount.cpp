@@ -24,6 +24,111 @@
 namespace rfs {
 
 /* ════════════════════════════════════════════════════════════════
+ * mount::write_lifecycle — 卷生命周期字段回写（Primary SB）
+ *
+ * 参照 `../ravenfs/linux/super.c` 的 ravenfs_sb_write_lifecycle，但按裁剪版
+ * 的单卷/单线程模型收窄：
+ *   · 只写 Primary SB（设备字节 0），Backup SB 不随动（与 ko 同口径）；
+ *   · born 恒为 mkfs 值，tools_mount_* 属工具端，本驱动一个字节都不碰；
+ *   · 写前重读 + 重验 magic/version/crc：盘可能在本会话期间被外部工具改过，
+ *     验不过就拒写 —— 绝不把一份已损坏的 SB 重新盖章认证；
+ *   · 时间未知（posix_s == 0，RTC 读失败）时整笔跳过，保留旧值/0 哨兵。
+ *
+ * 为什么 mount 也写盘（与"W1 挂载只读"的旧说法不同）：
+ *   卷生命周期字段是**观测面**，不写就等于每次挂载都丢失会话记录；而真正
+ *   让掉电可判断的是 latest_umount 收据。设计方 2026-11-07 明确要求补齐。
+ *   代价 = 挂载/卸载各 1×4K 写 + 一次 flush，与 Linux 侧一致。
+ *
+ * 失败语义：返回 false 只表示"这次收据没写上"，挂载/卸载结果不受影响。
+ * ════════════════════════════════════════════════════════════════ */
+bool mount::write_lifecycle(bool is_mount)
+{
+    uint8_t* page = io_.page_va();
+    if (page == nullptr) return false;
+    const uint64_t per = fs_block_bytes / io_.lbs();
+    if (per == 0) return false;
+
+    if (!io_.read_lba(0, per, page)) {
+        platform_log("ravenfs: lifecycle %s: read SB failed",
+                     is_mount ? "mount" : "umount");
+        return false;
+    }
+    auto* disk = reinterpret_cast<RavenSuperblock*>(page);
+
+    if (disk->magic[0] != RFS_SB_MAGIC_W0 || disk->version != RAVENFS_VERSION) {
+        platform_log("ravenfs: lifecycle %s refused (SB magic/version changed)",
+                     is_mount ? "mount" : "umount");
+        return false;
+    }
+    {
+        const uint32_t stored = disk->crc32;
+        disk->crc32 = 0;
+        const uint32_t calc = crc32_compute(disk, sizeof(*disk));
+        disk->crc32 = stored;
+        if (stored != calc) {
+            platform_log("ravenfs: lifecycle %s refused (SB crc mismatch "
+                         "stored=0x%08x calc=0x%08x)",
+                         is_mount ? "mount" : "umount",
+                         (unsigned)stored, (unsigned)calc);
+            return false;
+        }
+    }
+
+    wall_clock_point_t now{};
+    platform_time_now(&now);
+    const uint64_t t = now.posix_s;
+    if (t == 0) {
+        platform_log("ravenfs: lifecycle %s skipped (no wall clock)",
+                     is_mount ? "mount" : "umount");
+        return false;
+    }
+
+    if (is_mount) {
+        /* 上次会话是否缺收据：max(latest_mount, latest_syn) > latest_umount。
+         * latest_mount 也参与判据，覆盖"挂载后、首次落盘前就掉电"的会话
+         * （此时 latest_syn 还停在上一次干净值）。 */
+        const uint64_t prev_mount = disk->latest_mount_time;
+        const uint64_t prev_syn   = disk->latest_syn_time;
+        const uint64_t prev_umount = disk->latest_umount_time;
+        if (prev_mount != 0 &&
+            ((prev_mount > prev_umount) || (prev_syn > prev_umount))) {
+            ++disk->abnormal_shutdown_counts;
+        }
+        disk->latest_mount_time = t;
+        ++disk->system_mount_counter;
+        mount_start_s = t;
+    } else {
+        disk->latest_umount_time = t;
+        if (mount_start_s != 0 && t > mount_start_s) {
+            disk->system_mount_time_accumulate += t - mount_start_s;
+        }
+        /* 设计方口径（2026-11-07）：本驱动不做 30s 周期 syn 戳，"latest_syn"
+         * 就写最后一次干净卸载时刻 —— 于是正常挂载/卸载后
+         * max(latest_mount, latest_syn) == latest_umount，sbinfo 不再误报 WARN；
+         * 真掉电会话则由 latest_mount > latest_umount 判出来。 */
+        disk->latest_syn_time = t;
+    }
+
+    disk->crc32 = 0;
+    disk->crc32 = crc32_compute(disk, sizeof(*disk));
+
+    if (!io_.write_lba(0, per, disk)) {
+        platform_log("ravenfs: lifecycle %s: write SB failed",
+                     is_mount ? "mount" : "umount");
+        return false;
+    }
+    if (!io_.flush()) {
+        platform_log("ravenfs: lifecycle %s: flush failed",
+                     is_mount ? "mount" : "umount");
+        return false;
+    }
+
+    /* 采纳到内存态：后续 sync 以这份为基底，不会把刚写的生命周期字段抹回去 */
+    sb = *disk;
+    return true;
+}
+
+/* ════════════════════════════════════════════════════════════════
  * mount::boot — 挂载
  * ════════════════════════════════════════════════════════════════ */
 bool mount::boot(blk::device* dev, int* res)
@@ -190,6 +295,11 @@ bool mount::boot(blk::device* dev, int* res)
                      (unsigned long)name_plane_.pieces(),
                      (unsigned long)name_plane_.bytes());
     }
+
+    /* ── 卷生命周期：挂载收据（Primary SB）──
+     * 放在全部校验通过之后：挂不上就不该在盘上记一次"我来过"。写失败只降级
+     * （打日志），不改挂载结果 —— 时间戳是诊断面，不是挂载前提。 */
+    (void)write_lifecycle(true);
     return true;
 }
 
@@ -199,11 +309,15 @@ void mount::shutdown()
      * io 最后关。W6：未 flush 的 pending 区间直接丢弃——只泄漏，绝不提前 free。 */
     pending_.drop();
     fr_alloc_.shutdown();      /* 兜底 best-effort 落盘：可能还要用映射面 */
+    /* 干净卸载收据：fr 的兜底 sync 已落盘，io 还没关。只有 mounted = true 才
+     * 代表一次真挂载会话的结束；boot 失败回滚 / 重复 shutdown 都不写。 */
+    if (mounted) (void)write_lifecycle(false);
     inode_plane_.shutdown();
     name_plane_.shutdown();
     blk_alloc_.shutdown();
     io_.shutdown();
     mounted = false;
+    mount_start_s = 0;
 }
 
 /* ════════════════════════════════════════════════════════════════

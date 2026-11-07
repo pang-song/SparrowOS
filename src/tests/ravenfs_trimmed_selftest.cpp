@@ -11,6 +11,8 @@
  *   · 子模式 `w3` / `w4` / `w5` / `w6` / `w75`：fresh 卷上单跑 dentry 套件 /
  *     entity 句柄面套件 / inline+direct 文件数据面套件 / extent 树套件 /
  *     inode 数据面 direct+tree + fr grow 套件（`selftest <fresh64MiB.img> w75`）。
+ *   · 子模式 `life`：卷生命周期（挂载/卸载收据 + 掉电判据）——
+ *     见 rfs_mount.cpp 的 write_lifecycle。
  *
  * 编译（宿主）：
  *   g++ -std=c++23 -DUSER_MODE -g -O0 -fsanitize=address,undefined -I src/include \
@@ -4286,6 +4288,110 @@ void w76_suite(fake_device* dev, const char* img_path)
 
 } // namespace
 
+namespace {
+
+/* ════════════════════════════════════════════════════════════════
+ * 卷生命周期（W0）：挂载收据 / 干净卸载收据 / 异常关机计数
+ *
+ * 直接读写设备字节 0 的 Primary SB（不经 mount），对账 rfs_mount.cpp 的
+ * write_lifecycle 三条规则：
+ *   · 挂载  → system_mount_counter++、latest_mount_time = now；
+ *   · 卸载  → latest_umount_time = now、latest_syn_time 对齐同刻、累计挂载时长；
+ *   · 上次会话缺收据（max(mount, syn) > umount）→ 下次挂载 abnormal++。
+ * ════════════════════════════════════════════════════════════════ */
+int g_w0_fail = 0;
+
+void w0_check(bool ok, const char* what)
+{
+    printf("[W0] %-64s %s\n", what, ok ? "PASS" : "FAIL");
+    if (!ok) ++g_w0_fail;
+}
+
+inline uint64_t w0_max(uint64_t a, uint64_t b) { return (a > b) ? a : b; }
+
+bool w0_read_sb(fake_device& dev, RavenSuperblock* out)
+{
+    __builtin_memset(out, 0, sizeof(*out));
+    return dev.read(0, 1, (uint64_t)(uintptr_t)out).ok();
+}
+
+bool w0_write_sb(fake_device& dev, const RavenSuperblock* in)
+{
+    RavenSuperblock tmp = *in;
+    tmp.crc32 = 0;
+    tmp.crc32 = rfs::crc32_compute(&tmp, sizeof(tmp));
+    return dev.write(0, 1, (uint64_t)(uintptr_t)&tmp).ok();
+}
+
+void w0_lifecycle(fake_device& dev)
+{
+    printf("== W0 卷生命周期套件 ==\n");
+
+    RavenSuperblock sb0{};
+    if (!w0_read_sb(dev, &sb0)) {
+        w0_check(false, "读初始 Primary SB");
+        return;
+    }
+    const uint64_t base_counter = sb0.system_mount_counter;
+    const uint64_t base_accum   = sb0.system_mount_time_accumulate;
+    const uint64_t base_abnorm  = sb0.abnormal_shutdown_counts;
+
+    /* A. 干净挂载：计数器 +1、latest_mount = now、累计时长未动 */
+    {
+        rfs::mount m;
+        int rc = -1;
+        const bool ok = m.boot(&dev, &rc);
+        w0_check(ok && rc == RC_OK, "A. 干净卷挂载成功");
+
+        RavenSuperblock s{};
+        w0_check(w0_read_sb(dev, &s), "A. 挂载后读回 Primary SB");
+        w0_check(s.system_mount_counter == base_counter + 1,
+                 "A. system_mount_counter += 1");
+        w0_check(s.latest_mount_time != 0, "A. latest_mount_time 已写");
+        w0_check(s.system_mount_time_accumulate == base_accum,
+                 "A. 挂载阶段不累计挂载时长");
+        w0_check(s.abnormal_shutdown_counts == base_abnorm,
+                 "A. 干净卷不误记异常关机");
+        w0_check(s.born_time == sb0.born_time, "A. born 恒为 mkfs 值");
+
+        /* B. 干净卸载：latest_umount 落盘、latest_syn 对齐、累计时长不倒退 */
+        m.shutdown();
+        RavenSuperblock u{};
+        w0_check(w0_read_sb(dev, &u), "B. 卸载后读回 Primary SB");
+        w0_check(u.latest_umount_time != 0 &&
+                     u.latest_umount_time >= u.latest_mount_time,
+                 "B. latest_umount_time ≥ latest_mount_time");
+        w0_check(u.latest_syn_time == u.latest_umount_time,
+                 "B. latest_syn_time 对齐 last_umount（设计方口径）");
+        w0_check(u.system_mount_time_accumulate >= base_accum,
+                 "B. system_mount_time_accumulate 单调");
+        w0_check(w0_max(u.latest_mount_time, u.latest_syn_time) <=
+                     u.latest_umount_time,
+                 "B. 干净会话无 latest > umount（sbinfo 不报 WARN）");
+    }
+
+    /* C. 模拟掉电：上次会话只有挂载戳、没有卸载戳 → 下次挂载 abnormal++ */
+    {
+        RavenSuperblock c{};
+        w0_check(w0_read_sb(dev, &c), "C. 读回 SB 以伪造掉电会话");
+        c.latest_mount_time = c.latest_umount_time + 100;   /* 缺收据的会话 */
+        c.latest_syn_time   = c.latest_umount_time;
+        w0_check(w0_write_sb(dev, &c), "C. 伪造掉电会话写回");
+
+        rfs::mount m;
+        int rc = -1;
+        w0_check(m.boot(&dev, &rc) && rc == RC_OK, "C. 掉电后重新挂载成功");
+
+        RavenSuperblock s{};
+        w0_check(w0_read_sb(dev, &s), "C. 挂载后读回 SB");
+        w0_check(s.abnormal_shutdown_counts == c.abnormal_shutdown_counts + 1,
+                 "C. abnormal_shutdown_counts += 1");
+        m.shutdown();
+    }
+}
+
+} // namespace
+
 int main(int argc, char** argv)
 {
     if (argc < 2) {
@@ -4303,6 +4409,13 @@ int main(int argc, char** argv)
            (unsigned)dev.logical_block_size(),
            (unsigned long)dev.block_count(),
            (unsigned long)(dev.block_count() * host_lbs / (1024 * 1024)));
+
+    /* ── W0 子模式：卷生命周期（挂载/卸载收据 + 掉电判据），不碰其他套件 ── */
+    if (argc > 2 && __builtin_strcmp(argv[2], "life") == 0) {
+        w0_lifecycle(dev);
+        printf("== 结果: w0=%s ==\n", (g_w0_fail == 0) ? "PASS" : "FAIL");
+        return (g_w0_fail == 0) ? 0 : 1;
+    }
 
     /* ① 公共 API 路径：构造 = 挂载 */
     int res = -1;

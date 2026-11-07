@@ -429,7 +429,8 @@ RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
     `rc=0`、`size=2097240`（88 + 2MiB）、`xxh64=48092fd3c6b23b8b`，与工具内独立的
     一次性 `xxh64_seed0`（连续副本）**完全相同**；重复运行同卷（open 已存在 +
     truncate(0)）结果一致。
-  · **宿主读回**（`src/tests/ravenfs_readback_verify.cpp`，只读挂载）：
+  · **宿主读回**（`src/tests/ravenfs_readback_verify.cpp`，数据面只读；挂载仍会写
+    卷生命周期收据，见 §W7.7）：
     `READBACK len=2097240 xxh64=48092fd3c6b23b8b`，带期望值参数时退出码 0；
     故意给错 len / 错 hash 时退出码 1（负例已验）。
   · **边界**：`hdr == nullptr` 退化分支（头取 payload 前 88B）与 `payload_bytes == 0`
@@ -714,3 +715,40 @@ punch/truncate 通用，一律不裁剪。其余任何需要缩水的地方，�
 | **W6** | extent 回退：B+tree map/unmap（左融合/三分支）+ punch/truncate 通用 | sink 在碎片化卷上写 2MiB（direct 分配失败→extent），stage 标记 | 碎片卷 pwrite 成功；punch 读零；truncate 缩容释放；树节点读回校验 |
 | **W7** | `leave_with_log_sink` 正式写 `/init.log` + 端到端 | sink 走完整写路径返回 **0**；串口 `##KSH_READY##` | 宿主读回 `/init.log`，与 ring_log 快照（88B header + 2MiB payload）**逐字节一致**（M1 全指标） |
 | **W7.5** | inode 数据面 direct+tree + fr 用尽扩容（参考 god：`fs_allocator.cpp:696-740` grow_locked、`ravenfs_juvenile.cpp:800-880` flush/映射重建与 fr 区重分配、`Bptree_inode_data_extent_*` 节点） | 系统测试：填满 inode 后 grow 仍能写新日志（tree 态重挂载可读），sink 继续返回 0 | 宿主：1023→grow→碎片→tree→重挂载读写；fr 区扩容；回滚注入；W2–W7 回归 |
+
+---
+
+### W7.7 卷生命周期回写（2026-11-07，设计方要求）
+
+**背景**：`../ravenfs/linux/super.c` 的 ko 侧会维护 `latest_mount/syn/umount` +
+`system_mount_counter/time_accumulate` + `abnormal_shutdown_counts`；裁剪版驱动此前
+**一处都没写**，所以 sbinfo 在真卷上只能看到 mkfs 留下的 0 哨兵，或出现
+`latest_syn > latest_umount → WARN 非正常关机` 的假警报（2026-11-07 实盘即如此）。
+
+**规则**（`mount::write_lifecycle`，`src/init/ravenfs/rfs_mount.cpp`）：
+
+| 时机 | 写入 | 备注 |
+|---|---|---|
+| 挂载成功（`boot` 尾部） | `latest_mount_time=now`；`system_mount_counter++`；若 `latest_mount != 0 && max(latest_mount, latest_syn) > latest_umount` → `abnormal_shutdown_counts++`；`mount_start_s=now` | 上次会话缺收据才记异常；`latest_mount` 也参与判据，覆盖"挂载后未落盘即掉电" |
+| 干净卸载（`shutdown`，`mounted==true`） | `latest_umount_time=now`；`latest_syn_time=now`（**对齐同刻**）；`system_mount_time_accumulate += now - mount_start_s` | 设计方口径：本驱动不做 30 s 周期 syn 戳，`latest_syn` 就写最后一次干净卸载时刻 |
+
+**纪律**（与 ko 侧对位）：
+
+- 只写 Primary SB（设备字节 0），Backup SB 不随动；`born`、`tools_mount_*` 一个字节都不碰；
+- 写前重读 SB + 重验 magic/version/crc32，验不过拒写（绝不把已损坏的 SB 重新盖章）；
+- 无墙钟（`platform_time_now` 的 `posix_s == 0`）→ 整笔跳过，保留旧值；
+- 写失败只降级（`platform_log`），不改挂载/卸载结果；
+- `boot` 失败回滚与重复 `shutdown` 不写（`mounted` 闸门）；
+- 写完后把盘面副本采纳回 `mount::sb`，后续 `sync` 不会把生命周期字段抹回去。
+
+**代价**：挂载/卸载各 1×4K 写 + 一次 `flush`（与 Linux 侧一致）。数据面语义不变，
+但"挂载全程只读"的旧说法作废 —— 仅 `mount::boot` 的**校验阶段**只读。
+
+**验收**：
+
+- 宿主 `selftest <fresh64MiB.img> life`：干净挂载/卸载、`latest_syn == latest_umount`、
+  伪造掉电会话后 `abnormal_shutdown_counts += 1`，全 PASS；
+- panic.elf（TCG，`panic.mvp=1`）`panic.dump=1` 全量转储 8.59 GB → `rc=0` →
+  `panic_rfs: unmounted (dma pages returned=260)`；随后 sbinfo：
+  `system_mount = 2 次 / 24 秒`、`state = 干净卸载历史`、`checks: 12 ok, 0 warn`；
+- 同一镜像改前基线：`latest_* = never(0)`、`system_mount = 0 次`。
