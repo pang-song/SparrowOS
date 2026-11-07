@@ -247,6 +247,56 @@ phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark
     return 0;
 }
 
+bool panic_pmem_free(phyaddr_t pa, uint64_t pages)
+{
+    if (!g_ready || pages == 0) return false;
+    if ((pa & 0xFFFull) != 0) return false;
+    if (pages > 0xFFFFFFFFull) return false;
+
+    // journal 是后进先出的：从最近一条倒着找。同 pa 被反复借/还时，只有最新的
+    // 未归还记录才对应"当前这次占用"。
+    for (uint32_t i = g_journal_count; i > 0; --i) {
+        panic_pmem_journal_entry& e = g_journal[i - 1];
+        if (e.mark != static_cast<uint8_t>(page_state_t::panic_property)) continue;
+        if (e.pa != pa || e.pages != static_cast<uint32_t>(pages)) continue;
+
+        // 反解区间下标（alloc 时已按区间扫过；这里只是把坐标算回来）。
+        const interval_t* iv = nullptr;
+        for (uint64_t k = 0; k < g_interval_count; ++k) {
+            const interval_t& it = g_intervals[k];
+            const phyaddr_t end = it.base + (it.numof4kbpgs << 12);
+            if (pa >= it.base && pa < end) {
+                iv = &it;
+                break;
+            }
+        }
+        if (iv == nullptr) continue;
+
+        const uint64_t off = (pa - iv->base) >> 12;
+        if (off + pages > iv->numof4kbpgs) continue;
+
+        const page_state_t old = static_cast<page_state_t>(e.old_state);
+        const uint64_t idx = iv->baseidx_in_memmap + off;
+        for (uint64_t p = 0; p < pages; ++p) {
+            g_pages[idx + p].state = old;
+        }
+
+        // 账本与 alloc 对称：alloc 时 want→mark，这里 mark→old。
+        if (static_cast<uint32_t>(e.mark) < 16) {
+            g_stats.by_state[static_cast<uint32_t>(e.mark)] -= pages;
+        }
+        if (old == page_state_t::reserved) {
+            g_stats.reserved_pages += pages;
+        } else if (static_cast<uint32_t>(old) < 16) {
+            g_stats.by_state[static_cast<uint32_t>(old)] += pages;
+        }
+
+        e.mark = panic_pmem_journal_freed;   // 作废：保留 pa/pages 供事后对账
+        return true;
+    }
+    return false;
+}
+
 const panic_pmem_stats* panic_pmem_get_stats()
 {
     return &g_stats;

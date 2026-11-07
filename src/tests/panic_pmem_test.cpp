@@ -169,6 +169,35 @@ int main()
               "journal entry fields");
     }
 
+    // ── 6b. free：按 journal 还原 old_state；重复 free / 非本模块 run 都是 no-op ──
+    {
+        bench b;
+        fill_mixed(b);
+        CHECK(panic_pmem_init(&b.desc), "init free");
+        const uint64_t base_pp =
+            panic_pmem_get_stats()->by_state[(unsigned)page_state_t::panic_property];
+
+        const phyaddr_t pa = panic_pmem_alloc(2, 12, page_state_t::panic_property);
+        CHECK(pa == kBase0, "free: alloc 2 at interval head");
+        CHECK(b.get(0) == page_state_t::panic_property &&
+              b.get(1) == page_state_t::panic_property, "free: alloc marks run");
+        CHECK(panic_pmem_get_stats()->by_state[(unsigned)page_state_t::panic_property] ==
+              base_pp + 2, "free: alloc updates ledger");
+
+        CHECK(panic_pmem_free(pa, 2), "free: returns true");
+        CHECK(b.get(0) == page_state_t::free && b.get(1) == page_state_t::free,
+              "free: restores pre-alloc state");
+        CHECK(panic_pmem_get_stats()->by_state[(unsigned)page_state_t::panic_property] ==
+              base_pp, "free: restores ledger");
+        CHECK(!panic_pmem_free(pa, 2), "free: double free is a no-op");
+        CHECK(!panic_pmem_free(pa + 0x5000, 1), "free: unknown pa rejected");
+
+        const phyaddr_t pg = panic_pmem_alloc(1, 12, page_state_t::kernel_pgtable);
+        CHECK(pg != 0, "free: alloc pgtable run");
+        CHECK(!panic_pmem_free(pg, 1), "free: refuses kernel_pgtable run");
+    }
+
+
     // ── 7. 坏区间必须拒绝 ──
     {
         bench b;

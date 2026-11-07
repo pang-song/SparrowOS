@@ -45,11 +45,14 @@ struct panic_pmem_stats {
     uint64_t journal_overflow;   ///< journal 满后未能记录的 run 数
 };
 
+/// journal 里 mark 的「已归还」记号（不是合法 page_state_t，故不会与真状态撞值）。
+inline constexpr uint8_t panic_pmem_journal_freed = 0xFF;
+
 struct panic_pmem_journal_entry {
     uint64_t pa;          ///< run 物理基址
     uint32_t pages;       ///< 页数
     uint8_t  old_state;   ///< 被改标前的状态
-    uint8_t  mark;        ///< 改标后的状态（panic_property / kernel_pgtable）
+    uint8_t  mark;        ///< 改标后的状态；panic_pmem_journal_freed = 已归还
     uint16_t reserved;
 };
 
@@ -64,6 +67,21 @@ bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase);
 // 分配 pages 页连续物理内存，基址按 2^align_log2 对齐。
 // mark 只接受 panic_property / kernel_pgtable；其它值返回 0。
 phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark);
+
+/**
+ * @brief 归还一次 panic_pmem_alloc 的 run（按 journal 里记下的 old_state 翻回）。
+ *
+ * 只归还本模块分配、且 mark = panic_property 的 run —— kernel_pgtable 是页表
+ * 资产的标记，panic 世界没有理由把它翻回 free。命中即把 journal 条目标成
+ * panic_pmem_journal_freed（重复 free / 再次借用同一 pa 的旧记录都不会再动账本），
+ * 返回 true；未命中（不是本模块分配 / 记录被 journal 容量挤掉 / 已归还）返回
+ * false，调用方按「没归还」处理即可，绝不能因此 halt。
+ *
+ * 为什么不回退游标：panic 的消费顺序是单向的（见 kOrder），归还只让账本恢复
+ * 真实；本次 panic 会话不会把这些页再发出去，也不需要"下一个使用者"。
+ * 单线程、无锁、不可重入。
+ */
+bool panic_pmem_free(phyaddr_t pa, uint64_t pages);
 
 // 统计 / journal（journal 返回内部静态数组，单线程只读）。
 const panic_pmem_stats* panic_pmem_get_stats();

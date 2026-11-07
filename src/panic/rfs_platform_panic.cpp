@@ -4,8 +4,9 @@
  * 契约见 `init/ravenfs/rfs_platform.h`，本 TU 只实现四个函数：
  *   · platform_dma_alloc — panic_pmem 分配物理连续页（mark = panic_property），
  *     经 bbs 物理访问窗（vbase + pa）拿 CPU VA；返回前整段清零。
- *   · platform_dma_free  — **空实现**：panic 是终态，页框账本已经把这些页标成
- *     panic_property，回收没有下一个使用者，反而要改 mem_map（第二处故障源）。
+ *   · platform_dma_free  — 交回 panic_pmem（按 journal 还原改标前的状态）。
+ *     只有走完「转储 → 卸载手续」的路径才会调到这里；panic-in-panic 直接 halt，
+ *     不存在"终态不回收"的例外。
  *   · platform_log       — klog::vprintkv2 格式化到栈缓冲，交 panic_log::printk
  *     （前缀 "rfs: "，串口上可与 init.elf 的 RavenFS 日志并排对账）。
  *   · platform_time_now  — panic_time_now（RTC 锚点 + TSC/HPET 外推）→
@@ -19,7 +20,8 @@
  * 与 init.elf 那份的唯一实质差别 = 页框来源与窗口：
  *   init  → page_allocator_v2::free_ram_explore + PHYACC_VA
  *   panic → panic_pmem_alloc + g_pa_window_vbase
- * 状态标记也不同：init 标 dma（以后还会还），panic 标 panic_property（终态）。
+ * 状态标记也不同：init 标 dma（以后还会还），panic 标 panic_property（本次 panic
+ * 会话独占）；归还也只是本次会话内的账本还原，不跨会话复用。
  */
 #include "init/ravenfs/rfs_platform.h"
 
@@ -72,7 +74,11 @@ bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
 
 void platform_dma_free(dma_mem m)
 {
-    (void)m;   // 终态不回收：见文件头
+    if (!m.valid()) return;
+    /* 页数反算与 platform_dma_alloc 同式：bytes 在分配时已向页取整，
+     * 这里整除以 4K —— 非整页的残值只可能是调用方伪造的 dma_mem，按没归还处理。 */
+    if ((m.bytes & (kPageBytes - 1)) != 0) return;
+    (void)panic_pmem_free(m.pa, m.bytes >> 12);
 }
 
 void platform_log(const char* fmt, ...)
