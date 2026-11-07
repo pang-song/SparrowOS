@@ -159,6 +159,11 @@ target_compile_definitions(symbols_dumper PRIVATE
 )
 
 # 内核可执行文件
+# rfs_kshell_module 先定义（kernel.elf 直接引用其 OBJECT 文件）；同目录下的
+# ravenfs_module / block_module 由后面的 add_subdirectory 定义，生成表达式在
+# generate 阶段解析，顺序不影响。
+add_subdirectory(src/fs/rfs_kshell)
+
 add_executable(kernel.elf
     src/arch/x86_64/boot/panic_frame.cpp
     src/arch/x86_64/boot/kinit.cpp
@@ -229,6 +234,12 @@ add_executable(kernel.elf
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
     $<TARGET_OBJECTS:Block_module>
+    # RavenFS 裁剪版核心（平台中立）。平台四钩子由 rfs_kshell_module 提供。
+    # 只注入核心：rfs_volume.cpp（裸设备扫卷 + init 方言 GPT/分区视图）拆到
+    # ravenfs_volume_module，只给 init.elf / panic.elf。kernel.elf 的认卷是
+    # kblk::gendisk 窗口，不需要第二份 init 世界 GPT 解析器。
+    $<TARGET_OBJECTS:ravenfs_module>
+    $<TARGET_OBJECTS:rfs_kshell_module>
     src/arch/x86_64/boot/mem_init.cpp
     src/utils/BuddyControlBlock_foundation.cpp
     src/utils/BCB_fnd_DeepFirst.cpp 

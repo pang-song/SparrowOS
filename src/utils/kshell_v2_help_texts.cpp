@@ -421,6 +421,26 @@ const kshell_v2_help_t g_help_texts[] = {
       "    同名 tag 不允许并存；每块占一槽（MAX_VFB 满亦失败）。tag 以 'big' 开头走大帧策略（4MB 对齐）。\n"
       "  · del/info：键先按十进制 id 试，再按 tag 精确匹配；找不到报 not found。\n"
       "  · 未知子命令打印用法提示。（dump 子命令为预留，未实现。）" },
+
+    // ── RavenFS 测试脚手架（fs/rfs_kshell）──
+    { "rfs_trimmed",
+      "rfs_trimmed list\n"
+      "rfs_trimmed vol\n"
+      "rfs_trimmed mount <gendisk>|<gendisk>p<N> [as X:]\n"
+      "rfs_trimmed umount <X:> [--force]\n"
+      "  示例: rfs_trimmed list\n"
+      "  示例: rfs_trimmed mount nvme4n1\n"
+      "  示例: rfs_trimmed mount nvme5n1p1 as C:\n"
+      "  示例: rfs_trimmed umount C:",
+      "RavenFS 裁剪版核心的 kshell 测试脚手架（M1：挂载/卸载/独占/生命周期闸门）。\n"
+      "  · 选择器只有两种拼法：<gendisk>（整盘）或 <gendisk>p<N>（GPT 第 N 项，N 从 1 起）；\n"
+      "    不接受 :N 别名、不接受只给 p1，非法即 bad_device_spec。\n"
+      "  · 盘符 A:–Z: 是【本命令】自己的 26 个命名空间（与未来 FAT/rfs 完全体互不共享）；\n"
+      "    不给 as 时取最小空闲字母；最多同时挂 4 个卷。\n"
+      "  · mount 先 pin 控制器再只读 probe 超级块；任何失败零副作用（不占盘符/不留 pin）。\n"
+      "  · umount 先析构 entity（提交 + sync）再放 pin；M1 无文件句柄，--force 与普通卸载等价。\n"
+      "  · list 会按 控制器→namespace→整盘/各 GPT 分区 打印窗口与已挂盘符；pin 列可对账。\n"
+      "  · mount / umount 会改状态并可能写盘，执行前需二次确认（CI 回 yes）。" },
 };
 
 constexpr unsigned HELP_TEXT_COUNT = sizeof(g_help_texts) / sizeof(g_help_texts[0]);

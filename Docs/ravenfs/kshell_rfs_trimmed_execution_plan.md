@@ -33,6 +33,7 @@
 | E5 | `open` 保留"不存在即创建"（entity 现状），帮助文本写明 | P4 拆分留到后续。 |
 | E6 | 盘符/句柄表是 `rfs_kshell` 模块静态状态，**不加锁**（单线程 kshell） | v2.1 D9/§9。 |
 | E7 | 新增测试盘 `rfs-multi.img`：4Kn GPT，p1–p4 为独立 RavenFS v2.0 卷，p5 非 RFS | 覆盖"同盘多分区"与"非 RFS 负例"；整盘 RFS 用现有 `rfs-kernel.img`。 |
+| E8 | kshell 线程私有栈 **64 KiB**（16 页），其余 kthread 保持默认 16 KiB | RavenFS 核心单帧实测：`inode_read`/`inode_write` 8256 B、`mount::boot` 4656 B；16 KiB 栈在 mount 链上溢出到 guard page（实测 #PF，CR2=栈底 guard）。用 `kthread_creating_package::stack_pages` 按线程指定，不全局放大。 |
 
 ---
 
@@ -114,10 +115,10 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 | M1-02 | 空 | `rfs_trimmed vol` | 空表（表头可有一行，不含 `win=`） |
 | M1-03 | 空 | `rfs_trimmed mount nvme4n1` (C) | `ok letter=A win=nvme4n1 label=kernel_log lbs=4096 lbas=2097152` |
 | M1-04 | M1-03 | `rfs_trimmed mount nvme4n1` (C) | `already_mounted`；`vol` 仍只有 A: |
-| M1-05 | M1-03 | `rfs_trimmed umount A:` (C) + remount `as C:` (C) | 卸载 `ok`；重挂 `letter=C` |
-| M1-06 | M1-05 | `rfs_trimmed mount nvme5n1p1 as C:` (C) | `letter_busy`；无状态变化 |
-| M1-07 | M1-05 | `rfs_trimmed mount nvme5n1p1` (C) | `ok letter=A`（最小空闲字母） |
-| M1-08 | M1-07 | `rfs_trimmed mount nvme5n1p2` / `p3` (C) | 分别 `ok`，字母 B、C；三个 `vol` 行 label 各不相同 |
+| M1-05 | M1-03 | `rfs_trimmed umount A:` (C) + remount `as C:` (C) + `umount C:` (C) | 卸载 `ok`；重挂 `letter=C`；再卸载让 A/B/C 全部空闲 |
+| M1-06 | M1-05（C: 仍占用时） | `rfs_trimmed mount nvme5n1p1 as C:` (C) | `letter_busy`；无状态变化 |
+| M1-07 | M1-05 结束后（A/B/C 空闲） | `rfs_trimmed mount nvme5n1p1` (C) | `ok letter=A`（最小空闲字母） |
+| M1-08 | M1-07 | `rfs_trimmed mount nvme5n1p2` / `p3` (C) | 分别 `ok`，字母 B、C；三个 `vol` 行 label 各不相同；控制器 5 `pin=3`（**每卷一钉**，不是每控制器一钉） |
 | M1-09 | M1-08 | `rfs_trimmed mount nvme5n1p5` (C) | `probe_magic`；`vol` 仍 3 卷；下一合法挂载仍可用 A/B/C 中空位 |
 | M1-10 | M1-08 | `rfs_trimmed mount nvme5n1p99` (C) | `no_such_part`；零副作用 |
 | M1-11 | M1-08 | `rfs_trimmed mount nvme5n1` (C) | `window_overlap`（与已挂 p1..p3 相交）；**不得**变成 `probe_magic` |
@@ -145,6 +146,17 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 - `Tools/tcg-trace/tcg-trace.sh --timeout 120` 至少一次 `RESULT=KSHELL`。
 - 复核组无 blocker（Major 必须修，Minor 记录到 M2 待办）。
 - PM 复看 diff：无越界改动、无测试脚本混入生产代码、`run-ci.sh` 只新增盘。
+
+### 4.4 M1 验收记录（2026-11-07）
+
+| 项 | 结果 |
+|---|---|
+| 黑盒矩阵 | **31/31 PASS**，6 boots，wall 150s（`Tools/kshell-ci/cases/rfs_m1_blackbox.sh`） |
+| 覆盖 | 枚举 / 整盘挂载 / 重复挂载 / 无 GPT / 盘符 busy / 同盘三分区 / 非 RFS / 不存在分区 / 整盘重叠 / 非法选择器 / 4 卷上限 / offline+shutdown 闸门 / 拒绝后仍可挂载 / offline 后 ctrl_not_ready / online 恢复 / shutdown 终态 |
+| 零副作用 | 每个负例同时断言 `vol` 行数与 `nvme list` 的 `pin` 列不变 |
+| TCG | `RESULT=KSHELL`（`--tag rfs-m1`） |
+| 复核 | 无 blocker；已修 M-1（list 非 READY 不发 I/O）、M-2（rfs_volume 拆分）、m-1（双层 `[ERROR]`）、m-2（`bad_letter`）、m-3（GPT reason）、m-6（大小写 P） |
+| 栈 | 默认 kthread 16 KiB 在 mount 链溢出；kshell 改 64 KiB（E8），根因 `inode_read` 8256 B + `mount::boot` 4656 B + `mount_volume` 2520 B |
 
 ---
 

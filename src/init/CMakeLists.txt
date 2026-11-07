@@ -86,6 +86,7 @@ add_executable(init.elf
     $<TARGET_OBJECTS:nvme_boot_module>   # 轮询 NVMe 驱动本体
     $<TARGET_OBJECTS:block_module>       # GPT + 分区视图
     $<TARGET_OBJECTS:ravenfs_module>     # RavenFS 核心
+    $<TARGET_OBJECTS:ravenfs_volume_module> # 裸设备/GPT 认卷（init 方言）
     $<TARGET_OBJECTS:boot_mm_module>     # 堆 + 页表算法
     $<TARGET_OBJECTS:boot_util_module>   # CMOS/UUID/CRC32/fullmemdump/vm_interval/vprintkv2
     $<TARGET_OBJECTS:boot_cfg_core_module> # /boot.cfg 解析/落地（三端同一批 .o）

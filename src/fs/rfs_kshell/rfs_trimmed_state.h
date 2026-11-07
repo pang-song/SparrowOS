@@ -1,0 +1,100 @@
+#pragma once
+/**
+ * rfs_trimmed_state.h — `rfs_trimmed` 命令自己的卷表 / 挂载状态机。
+ *
+ * 归属（草案 v2.1 D9/§4.0）：26 个盘符与 4 个并发卷上限都是**本命令**的配额，
+ * 不是系统级 FS registry；将来 FAT / rfs 完全体各有一套互不相干的字母表。
+ * 状态是模块静态的（无锁，只有 kshell 线程使用），对象一律 placement new 到
+ * 槽内静态存储，卸载时显式析构并清零——禁全局 C++ 构造（宪法 §3.4）。
+ *
+ * 本头只暴露命令层需要的最小面：挂载/卸载、卷表只读遍历、窗口占用查询。
+ */
+#include <stdint.h>
+
+#include "block_device.hpp"
+#include "init/trimmed_ravenfs_driver.hpp"
+#include "rfs_blkdev_kblk.h"
+
+namespace rfs_trimmed {
+
+enum class vol_state : uint8_t {
+    free = 0,
+    mounted,
+    dead,
+};
+
+constexpr uint32_t kMaxLetters = 26;
+constexpr uint32_t kMaxMountedVolumes = 4;
+
+/// 一个盘符槽。字段口径见草案 §4.1；存储数组保证 kfs_blkdev / entity 的
+/// 生命周期不依赖全局构造函数。
+struct volume_slot {
+    vol_state  state;
+    char       letter;              ///< 'A'..'Z'；free 时为 0
+    char       win_name[32];        ///< 窗口名（块层 name_ 指向它，生命周期=槽）
+    char       disk_name[16];       ///< "nvme2n1"（整盘名，诊断口径）
+    int32_t    part_index;          ///< -1 = 整盘；>0 = GPT 项序号
+    uint32_t   ctrl_idx;            ///< node_array 下标（仅诊断）
+    uint16_t   pcie_seg;
+    uint8_t    pcie_bus;
+    uint8_t    pcie_dev;
+    uint8_t    pcie_func;
+
+    kblk::block_device win;         ///< 挂载目标（值拷贝）
+    uint64_t   capacity_lbas;       ///< 窗口容量（LBA）
+    uint32_t   lbs;                 ///< 窗口逻辑块大小
+    uint32_t   fs_version;          ///< SB version（probe 读出）
+    char       label[49];           ///< SB volume_name（截断）
+    char       uuid[37];            ///< SB uuid 规范文本 8-4-4-4-12
+    uint32_t   open_handles;        ///< M1 恒 0；M2 起为 umount 门禁
+
+    rfs_kshell::kfs_blkdev* dev;    ///< placement new 到 dev_storage
+    ravenfs_entity_t*    fs;        ///< placement new 到 fs_storage
+
+    alignas(16) unsigned char dev_storage[sizeof(rfs_kshell::kfs_blkdev)];
+    alignas(16) unsigned char fs_storage[sizeof(ravenfs_entity_t)];
+};
+
+constexpr uint32_t kSlotCount = kMaxLetters;
+
+/// 只读卷表（命令层遍历用）。
+const volume_slot* slot_table();
+uint32_t mounted_count();
+const volume_slot* slot_for_letter(char letter);
+
+/// 窗口是否已被某个卷占用（同一 gendisk + 区间相交）。返回占用者盘符，
+/// 未占用返回 0。整盘窗口与任何分区窗口天然相交。
+char mounted_letter_for(const char* disk_name, uint64_t start_lba,
+                        uint64_t nr_lbas);
+
+const char* vol_state_name(vol_state s);
+
+struct mount_result {
+    bool ok = false;
+    char letter = 0;        ///< 成功时的盘符
+    char reason[40] = {};   ///< 草案 §7.2 的具名 reason
+    char detail[128] = {};  ///< 可选细节（冲突盘符 / 读到的 magic 等）
+};
+
+struct umount_result {
+    bool ok = false;
+    char letter = 0;        ///< 成功时卸载的盘符
+    char win_name[32] = {}; ///< 成功时被回收的窗口名
+    char reason[40] = {};
+    char detail[128] = {};
+};
+
+/**
+ * 挂载一个窗口。
+ * @param spec   设备选择器原文：`<gendisk>` 或 `<gendisk>p<N>`（已 NUL 结尾）
+ * @param letter 显式盘符（'A'..'Z'），0 = 自动取最小空闲字母
+ *
+ * 顺序是契约（草案 §7.2 / TR-02）：解析 → 查盘 → 控制器 READY → GPT →
+ * 几何 → 重叠 → 字母 → 容量 → pin → probe → entity 构造。任何失败零副作用。
+ */
+mount_result mount_volume(const char* spec, char letter);
+
+/// 卸载盘符；M1 无句柄，`force` 与普通卸载等价（只保留参数语义）。
+umount_result umount_letter(char letter, bool force);
+
+} // namespace rfs_trimmed

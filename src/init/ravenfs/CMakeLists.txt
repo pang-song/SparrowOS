@@ -13,7 +13,6 @@
 # =====================================================
 
 set(ravenfs_SOURCE
-    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_volume.cpp     # 裸设备 → 整盘/GPT 分区认卷
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_io.cpp         # 块 I/O 核心
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_mount.cpp      # 挂载/超级块
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_iplane.cpp     # inode 平面
@@ -33,3 +32,15 @@ target_include_directories(ravenfs_module PRIVATE
 
 # 宪法 §1.3 的标准 freestanding 选项组，见 cmake/interface-flags.cmake §6
 target_link_libraries(ravenfs_module PRIVATE freestanding_module_flags)
+
+# rfs_volume.cpp 是「裸设备 → 整盘/GPT 分区认卷」的 init/panic 入口，依赖
+# init 世界的 blk::device + gpt::read_table + partition_device。它不进
+# ravenfs_module：kernel.elf 的认卷走 kblk::gendisk 窗口，不该把 init 方言的
+# GPT/分区块设备拖进内核镜像。init.elf / panic.elf 额外注入本库。
+add_library(ravenfs_volume_module OBJECT
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_volume.cpp
+)
+target_include_directories(ravenfs_volume_module PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/include
+)
+target_link_libraries(ravenfs_volume_module PRIVATE freestanding_module_flags)
