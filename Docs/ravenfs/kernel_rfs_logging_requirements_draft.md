@@ -1,8 +1,9 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.4：常驻文件 + 卷租约 + 单键启用）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.5：常驻文件 + 卷租约 + 文本 drain）
 
 > 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘；
 > v7.2 按设计方 2026-11-07 六条拍板收口：单键启用 / 一 boot 一文件 / 只 shutdown 卸载 /
-> `exit` 守卫 / `mount_by_uuid` / kglog 可选路径）
+> `exit` 守卫 / `mount_by_uuid` / kglog 可选路径；
+> v7.5 记录 M3 落地事实：salt 取墙钟微秒 hex、文件打开/句柄钉、P/C 与 drain 触发点）
 > 定位：**直接移植 `src/init/ravenfs` 裁剪核心**，kshell 线程单线程独占 FS。
 > 双卷隔离：kernel 日志卷与 init/panic 卷物理分离；kernel 永不写 panic 卷。
 > **无卷可退**：日志卷缺失 / 设备不在 / 挂载失败都是**正常降级状态**，不是错误假设。
@@ -436,6 +437,40 @@ M2 只交付状态机 + 卷租约（不开文件、不接环）：
 - 启动自动探测失败时另打一行 `kshell_log: state=... reason=...`（DISABLED 且
   "键本来就没配"时不刷屏）。
 
+### 6.2 M3 输出契约（文件 / 环游标）
+
+M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
+
+```
+[INFO] log status: file=%s salt=%s open=%u size=%llu handle=%llu
+[INFO] log status: ring=P=%llu C=%llu undrained=%llu records=%llu dropped=%llu pre_ready=%llu
+```
+
+- `file=` 只在真正走到「开文件」这一步后出现（`salt` 有值）；`salt` 是
+  **本 boot 墙钟微秒的 hex**：`posix_s*1e6 + ns/1000`，无 RTC 时从 `0` 起、
+  撞名 `+1`，同 boot 重挂复用同一个 salt（D12）。
+- `size=` 是**逻辑 EOF（追加偏移）**，不是盘上已提交 inode 的 size；M3 只
+  pwrite 数据块，`close()` 提交属 M4。
+- `handle=` 是钉在 1024 槽表里的句柄号；`rfs_trimmed handles` 能看到
+  `hold=kshell_log` 与同一条路径（KR-21）。
+- `ring=` 是原始记录环的两层账：`P` = soul 生产里程，`C` = 下一条未落盘
+  记录起点，`records` = 已渲染条数，`dropped` = 因 IO_ERROR / 单条过大被拒
+  的条数，`pre_ready` = READY 之前只进环未落盘的条数。
+- 启动横幅 READY 行追加 `file=%s size=%llu`（尾部字段，M2 断言不受影响）。
+
+**drain 触发点（P2 已拍板）：**
+
+| 触发 | 实现位置 |
+|---|---|
+| 每条记录入环前容量闸（KR-07） | `kshell_v2::commit_slice_to_ring()` → `rfs_log_ring_guard(len)` |
+| 每条命令结束 | 同上，切片末尾 `rfs_log_ring_slice_done()` |
+| 手动 `log flush` / 关机 | M4 |
+
+- 切片逐条入环，所以单条过大的命令天然被「逐记录」拆分；`guard` 只在
+  `P−C+span > buffSize` 时同步 drain，drain 失败即 `IO_ERROR` 并拒写。
+- 非 READY 时 guard 只放行入环（可回绕）并计 `pre_ready`；`IO_ERROR` 起
+  拒写并计 `dropped`（KR-13：停止落盘、不覆盖未落盘数据）。
+
 ---
 
 ## 7. 运行模型
@@ -598,7 +633,7 @@ M2 只交付状态机 + 卷租约（不开文件、不接环）：
 | **M0** | fs 命令面 + `kblk`→`blk::device` 垫片 + strict mount（`fs` 命令可挂实验卷） | TCG 下 `fs attach` + `fs ls` 成功 |
 | **M1** | **S1 用例集**：正向 + 负例（设备缺失 / 非 RavenFS / SB 坏 / scratch 不足 / 回滚）全部进 kshell CI | `Tools/kshell-ci` 全绿、可无人工复跑；冷却期无回归 → **S1 冻结** |
 | **M2** | `rfs_log_backend` 收口 + §2 状态机 + `log status` / `log mount`（**暂不接环**；无 `log umount`） | A8/A11/A12/A13/A14 通过 |
-| **M3** | kshell_log 环 + 生产/消费游标 + 文本 drain | A2/A3 |
+| **M3** | kshell_log 环 + 生产/消费游标 + 文本 drain（**已落地 2026-11-07**） | A2/A3 |
 | **M4** | 手动 flush + 关机 commit + kglog 命令 | A4/A5/A9 |
 | **M5** | 双卷隔离守卫复核 + 崩溃回归 | A6/A7 |
 | **M6** | 实机接入 + 宿主校验 | A10 |
@@ -677,6 +712,7 @@ M2 只交付状态机 + 卷租约（不开文件、不接环）：
 | 2026-11-07 | v6 kshell 层细化：kglog 降级为按需原始转储；kshell_log 改为单线程环形 + 生产/消费游标 + 追尾 drain + 文本落盘；删除 writer kthread / 队列。 |
 | 2026-11-07 | **v7 按设计方反馈**：①取消"日志卷默认存在"假设——新增 §2 发现/挂载/降级状态机（`DISABLED` / `NO_DEVICE` / `REFUSED_GUARD` / `MOUNT_FAILED` / `READY` / `IO_ERROR`）、具名失败 reason、失败态零写入与显式重试（KR-02/16/17/19、A8/A11/A12/A13）；②新增 §3 实施顺序——先用 `fs` 命令面在 kshell CI 上把驱动测绿并冷却（S1），再收口为 `rfs_log_backend`（S2），最后固化日志基础设施（S3），并把"调用面 ⊆ CI 绿色用例面"写成硬判据（KR-18、A14/A15、M0–M2）。 |
 | 2026-11-07 | **v7.1 设计方拍板 + 环境落地**：P7 定为 D10（启动自动探测一次 + 显式重试）；P8 否决（serial 展示属过度设计，先搭环境）；新增 §15 VM 环境盘——第五块 NVMe NS `0xdead0005`（8GiB RavenFS v2.0，`mk-rfs-kernel-ns.sh` 生成），已接入 `VMtest.sh` / `tcg-trace.sh` / `run-ci.sh` 三处并验证（`RESULT=KSHELL`，`nvme list` 见 idx4、capacity 2097152×4K）。 |
+| 2026-11-07 | **v7.5 M3 落地**：`kshell_log_<salt>.txt` 在 READY 时建/开并钉句柄；salt = 本 boot 墙钟微秒 hex（无 RTC 从 0 起、撞名 +1、同 boot 重挂复用）；原始环逐条渲染 `[ts] [seq] [LEVEL  ] body` 后 pwrite；drain 触发为「每记录容量闸 + 每命令结束」（P2）；**不**做 commit（`close()` 提交与 shutdown 收尾归 M4），因此 M3 的 A2 只验证「数据块内是可读文本」，盘上 inode 落定要等 M4。 |
 | 2026-11-07 | **v7.2 设计方六条拍板 + kglog 更正**：①`kshell_log.target_uuid` 单键、空 = 不启用（D11/KR-01）；②一个 boot 一个 `kshell_log_<salt>.txt`，salt 用启动墙钟保证每 boot 唯一、同 boot 重挂续写（D12/KR-05）；③删除 `log umount`，只有 `shutdown` 卸载（D13/KR-09）；④有租约时 `exit` 拒绝并提示 `shutdown`（KR-22/§7.6）；⑤按 UUID 找卷只留 `mount_volume_by_uuid` 一份实现（KR-23/§2.3）；⑥落盘全文本 + 原始环 P/C 分层，互不替代（§4.1/§5）。另：kglog 改为 `kglog [<X:><abs>]` + 全局 `default_kglog_path`，默认借用日志卷，且为**瞬时 open→truncate→pwrite→close**，与 kshell_log 的常驻模型区分（D14/§4.2/KR-11）。新增卷租约 / 句柄钉（KR-20/21），并记录 entity 的 inode 唯一提交点是 `close()` 这一约束（§5.3）。 |
 | 2026-11-07 | **v7.3 双卷守卫加强**：设计方明确"日志卷坚决不能共用 init 或 panic 卷"。①新增专门状态 `REFUSED_SHARED_VOLUME`（取代原 panic-only 的 `REFUSED_GUARD`），覆盖日志 UUID == init / panic 任一目标；②判定提前到 kshell 启动、任何设备 I/O 之前（§2.7），`REFUSED_SHARED_VOLUME` 为本次 boot 终态；③挂载后再用实际 SB UUID 复查（第二道闸）；④记录实现方式：守卫直接走 `boot_blob_praser.hpp` 的 `find_by_key()` / `get_uuid()`，不依赖 `BOOT_CFG_SCHEMA` 的 owner 落地（原扩 owner 方案作废）；⑤新键不再登记 `BOOT_CFG_SCHEMA`——`kshell_log.target_uuid` 现场 `find_by_key`/`get_uuid` 取值，旧 schema 保留不拆不扩（D16）。 |
 | 2026-11-07 | **v7.4 M2 落地**：`rfs_log_backend` 收口 —— blob 三 UUID 守卫（配置层 + SB 复查双闸）、`mount_volume_by_uuid` 挂载、`/sparrowOS_logs/` 目录退卷根、`volume_hold(kshell_log)`；命令面 `log status` / `log mount`，`log umount` 不存在。补齐 §6.1 输出契约；机制侧新增 `mount_result.candidates` 供 `NO_DEVICE` 状态显示候选数。本阶段不开文件、不接环（M3）。 |

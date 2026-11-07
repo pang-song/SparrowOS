@@ -1,0 +1,51 @@
+# log M3 黑盒：日志文件 / 句柄钉 / 环游标 / 文本 drain
+@case LOG-M3-1 READY 且本 boot 日志文件已打开
+@cmd log status
+@has log status: state=READY
+@has hold=kshell_log
+@has log status: dir=/sparrowOS_logs fallback=0
+@regex log status: file=/sparrowOS_logs/kshell_log_[0-9a-f]+\.txt salt=[0-9a-f]+ open=1 size=[1-9][0-9]* handle=[1-9][0-9]*
+@has log status: ring=P=
+@not dropped=[1-9]
+
+@case LOG-M3-2 日志句柄钉在 kshell_log 名下
+@cmd rfs_trimmed handles
+@has hold=kshell_log
+@regex path=/sparrowOS_logs/kshell_log_[0-9a-f]+\.txt
+
+@case LOG-M3-3 命令输出逐条 drain，C 追上 P
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd help
+@cmd log status
+@regex log status: ring=P=([0-9]+) C=\1 undrained=0 records=[2-9][0-9]* dropped=0 pre_ready=0
+
+@case LOG-M3-4 继续记录不重复、不中断
+@cmd log status
+@has log status: state=READY
+@regex log status: ring=P=([0-9]+) C=\1 undrained=0
+@not state=IO_ERROR
+
+@case LOG-M3-5 卷租约仍拒 umount
+@cmd rfs_trimmed umount A:
+@has volume_held
+@has owner=kshell_log
+
+# 句柄号：boot 探测是启动后第一个拿句柄的人，干净启动必为 slot0/gen1 = 1024。
+# 这里借 pinned 句柄做只读回读，证明盘上数据块里是文本而不是原始环字节。
+@case LOG-M3-6 落盘内容是可读文本
+@cmd help
+@cmd rfs_trimmed pread 1024 0 64
+@has rfs_trimmed pread: ok
+@has |# kshell_log sta|
+@cmd rfs_trimmed pread 1024 96 64
+@has ] [INFO 

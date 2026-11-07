@@ -137,11 +137,14 @@ void* kshell_v2::main_loop(void* arg)
 
 #ifdef KERNEL_MODE
     // ── 日志卷自动探测一次（D10）──
-    //   配置 / 守卫 / 挂载 / 目录 / 卷租约全部在日志后端里完成；失败只落
-    //   具名状态，不阻塞本循环。放在 ready 标记之前，保证标记出现时日志
-    //   卷的结论已经确定（CI 断言不会看到"半初始化"状态）。
+    //   配置 / 守卫 / 挂载 / 目录 / 卷租约 / 日志文件全部在日志后端里完成；
+    //   失败只落具名状态，不阻塞本循环。放在 ready 标记之前，保证标记出现时
+    //   日志卷的结论已经确定（CI 断言不会看到"半初始化"状态）。
+    //   先交环再探测：后端要拿 P 作为 `C = P` 的起点（§7.1 第 4 条）。
     {
+        extern void rfs_log_attach_ring(DmesgRingBuffer_v2* ring);
         extern void rfs_log_boot_probe();
+        rfs_log_attach_ring(s_ring);
         rfs_log_boot_probe();
     }
 
@@ -406,15 +409,27 @@ void kshell_v2::commit_slice_to_ring()
 {
     if (!s_ring || !s_slice) return;
     // 逐条灌入：环自盖 ts/seq（record_add 生成），切片是只读遍历。
+    // 入环前过日志层的容量闸（KR-07）：READY 时可能同步 drain 腾空间，
+    // IO_ERROR / 单条过大时拒写本条 —— 屏幕输出不受影响（emit_slice_to_front
+    // 仍在后面照常执行）。
     struct sink_ctx { DmesgRingBuffer_v2* ring; };
     sink_ctx ctx{ s_ring };
     s_slice->for_each([](const exec_log_record* rec, void* ud) {
         sink_ctx* c = static_cast<sink_ctx*>(ud);
+#ifdef KERNEL_MODE
+        extern int rfs_log_ring_guard(uint32_t body_len);
+        if (!rfs_log_ring_guard(rec->len)) return;
+#endif
         c->ring->record_add(rec->len, rec->level);
         c->ring->putsk(const_cast<char*>(rec->body), rec->len);
     }, &ctx);
     ++s_stats.slices_committed;
     s_stats.records_persisted += (uint64_t)s_slice->record_count();
+#ifdef KERNEL_MODE
+    // P2：命令边界是天然持久化点 —— 切片入环后 drain 一次。
+    extern void rfs_log_ring_slice_done();
+    rfs_log_ring_slice_done();
+#endif
 }
 
 void kshell_v2::emit_slice_to_front()

@@ -1,5 +1,5 @@
 /**
- * rfs_log_kshell.cpp — kshell `log` 命令（M2：status / mount）。
+ * rfs_log_kshell.cpp — kshell `log` 命令（M3：status / mount）。
  *
  * 契约：Docs/ravenfs/kernel_rfs_logging_requirements_draft.md 草案 §6。
  *   · `log status` 永远可用，是日志子系统唯一的必答命令；
@@ -10,7 +10,10 @@
  *   [INFO] log status: state=%s reason=%s conflict=%s
  *   [INFO] log status: target=%s blob=%s guard=init:%s,panic:%s
  *   [INFO] log status: volume=%c win=%s label=%s uuid=%s hold=%s
- *   [INFO] log status: dir=%s fallback=%u candidates=%u
+ *   [INFO] log status: probe=candidates=%u
+ *   [INFO] log status: dir=%s fallback=%u
+ *   [INFO] log status: file=%s salt=%s open=%u size=%llu handle=%llu     ← M3
+ *   [INFO] log status: ring=P=%llu C=%llu undrained=%llu records=%llu dropped=%llu pre_ready=%llu
  *   [INFO] log status: detail=%s
  *   [INFO] log mount: ok state=READY letter=%c win=%s uuid=%s dir=%s hold=%s
  *   [INFO] log mount: ok state=READY (already_ready)
@@ -58,6 +61,27 @@ void print_status(exec_log_slice& out)
         out.print(klog::level::INFO,
                   "log status: dir=%s fallback=%u\n",
                   s.dir, (unsigned)s.dir_fallback);
+    }
+    // M3：文件与环游标。salt 只在真正走到"开文件"这一步后才有值。
+    if (s.salt[0] != '\0' || s.file_open) {
+        out.print(klog::level::INFO,
+                  "log status: file=%s salt=%s open=%u size=%llu handle=%llu\n",
+                  s.file_path[0] != '\0' ? s.file_path : "-",
+                  s.salt[0] != '\0' ? s.salt : "-",
+                  (unsigned)s.file_open,
+                  (unsigned long long)s.file_size,
+                  (unsigned long long)s.handle);
+    }
+    if (s.ring_attached) {
+        out.print(klog::level::INFO,
+                  "log status: ring=P=%llu C=%llu undrained=%llu records=%llu "
+                  "dropped=%llu pre_ready=%llu\n",
+                  (unsigned long long)s.p_mileage,
+                  (unsigned long long)s.c_mileage,
+                  (unsigned long long)s.undrained_bytes,
+                  (unsigned long long)s.records_written,
+                  (unsigned long long)s.records_dropped,
+                  (unsigned long long)s.records_before_ready);
     }
     if (s.detail[0] != '\0') {
         out.print(klog::level::INFO, "log status: detail=%s\n", s.detail);
