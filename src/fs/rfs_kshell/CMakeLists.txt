@@ -7,7 +7,8 @@
 #                              printk / ktime 墙钟）；
 #   · rfs_blkdev_kblk.{h,cpp}  blk::device（init 方言）→ 一个 kblk::block_device
 #                              窗口的适配器；
-#   · rfs_trimmed_state.{h,cpp} 26 盘符槽 / 4 卷上限 / pin 配对；
+#   · rfs_trimmed_handles.{h,cpp} 1024 槽句柄表（generation + slot，所有盘符共用）；
+#   · rfs_trimmed_state.{h,cpp} 26 盘符槽 / 4 卷上限 / pin 配对 / dead 语义；
 #   · rfs_trimmed_kshell.cpp   命令面 + 注册。
 #
 # GPT 解析器只有一份（src/block/gpt.h，不在 src/include 下），故显式加
@@ -20,6 +21,7 @@
 set(rfs_kshell_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_platform_kernel.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_blkdev_kblk.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_handles.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_kshell.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/uuid.cpp

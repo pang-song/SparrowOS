@@ -15,6 +15,8 @@
 #include "init/trimmed_ravenfs_driver.hpp"
 #include "rfs_blkdev_kblk.h"
 
+class NVMe_Controller;
+
 namespace rfs_trimmed {
 
 enum class vol_state : uint8_t {
@@ -46,7 +48,15 @@ struct volume_slot {
     uint32_t   fs_version;          ///< SB version（probe 读出）
     char       label[49];           ///< SB volume_name（截断）
     char       uuid[37];            ///< SB uuid 规范文本 8-4-4-4-12
-    uint32_t   open_handles;        ///< M1 恒 0；M2 起为 umount 门禁
+    uint32_t   open_handles;        ///< 该卷当前打开的句柄数（umount 门禁）
+
+    /**
+     * 挂载时钉住的控制器（try_pin_fs / unpin_fs / get_state 的同一身份）。
+     * 不在 umount 时按 ctrl_idx 回查 node_array：控制器 online/offline 迁移后
+     * node_array 身份可能变化，按索引回查会漏掉 unpin；裸指针由 pin 保证
+     * 生命周期覆盖整个挂载期（有钉时 offline/shutdown 被驱动拒绝）。
+     */
+    NVMe_Controller* ctrl;
 
     rfs_kshell::kfs_blkdev* dev;    ///< placement new 到 dev_storage
     ravenfs_entity_t*    fs;        ///< placement new 到 fs_storage
@@ -55,12 +65,33 @@ struct volume_slot {
     alignas(16) unsigned char fs_storage[sizeof(ravenfs_entity_t)];
 };
 
+// 槽内存储按 16 字节对齐；对象自身对齐要求超过它就会踩坏相邻槽（复核 m-8）。
+static_assert(alignof(ravenfs_entity_t) <= 16,
+              "ravenfs_entity_t over-aligned for volume_slot::fs_storage");
+static_assert(alignof(rfs_kshell::kfs_blkdev) <= 16,
+              "kfs_blkdev over-aligned for volume_slot::dev_storage");
+
 constexpr uint32_t kSlotCount = kMaxLetters;
 
 /// 只读卷表（命令层遍历用）。
 const volume_slot* slot_table();
 uint32_t mounted_count();
 const volume_slot* slot_for_letter(char letter);
+
+/// 可变访问：盘符存在（mounted/dead）时写 *out 并返回 true；free/非法返回 false。
+bool volume_by_letter(char letter, volume_slot** out);
+
+/// 按槽下标取可变卷槽（句柄里的 vol 字段用）；越界返回 nullptr。
+volume_slot* volume_by_index(uint32_t index);
+
+/**
+ * 动词前的控制器存活复查（草案 §1.3 / TR-11）：`ctrl` 为空或状态不是 READY
+ * 时把卷置 `dead` 并返回 false——调用方报 dead_volume，且**不得再碰 FS/块对象**。
+ */
+bool volume_check_alive(volume_slot* slot);
+
+/// entity 返回码（正数 RC_ERR_*）→ 符号名；命令层用来拼 `rc_<NAME>`。
+const char* rc_name(int rc);
 
 /// 窗口是否已被某个卷占用（同一 gendisk + 区间相交）。返回占用者盘符，
 /// 未占用返回 0。整盘窗口与任何分区窗口天然相交。
@@ -82,6 +113,8 @@ struct umount_result {
     char win_name[32] = {}; ///< 成功时被回收的窗口名
     char reason[40] = {};
     char detail[128] = {};
+    uint32_t closed_handles = 0; ///< --force 成功 close 的句柄数
+    uint32_t failed_closes  = 0; ///< --force 中 close 失败条数（entity 析构兜底提交）
 };
 
 /**
@@ -94,7 +127,8 @@ struct umount_result {
  */
 mount_result mount_volume(const char* spec, char letter);
 
-/// 卸载盘符；M1 无句柄，`force` 与普通卸载等价（只保留参数语义）。
+/// 卸载盘符。有打开句柄时普通卸载拒绝（handles_open）；`force` 先 close 全部
+/// 句柄再析构 entity。dead 卷只允许 `force`（普通卸载报 dead_volume）。
 umount_result umount_letter(char letter, bool force);
 
 } // namespace rfs_trimmed

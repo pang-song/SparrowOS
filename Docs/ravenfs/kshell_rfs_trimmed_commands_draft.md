@@ -85,8 +85,11 @@ RavenFS 的额外判据（对**窗口**而言）：
 ├───────────────────────────────────────────────────────────────┤
 │ rfs_trimmed_state          ★ 本命令的命令级全局状态（见 §4.0）    │
 │   · 盘符表 volume_slot[26]                                      │
-│   · 句柄表 handle_slot[1024]（所有盘符共用）                     │
-│   · 挂载/卸载、open/close、动词转发、状态机与互锁                 │
+│   · 挂载/卸载、状态机与互锁                                      │
+├───────────────────────────────────────────────────────────────┤
+│ rfs_trimmed_handles        ★ 句柄表 handle_slot[1024]（所有盘符共用）│
+│   · generation + slot 编码、stale 检测、open/close 记账           │
+│   · 动词转发（entity 方法直接由命令层调用，句柄表只负责生命周期）   │
 ├───────────────────────────────────────────────────────────────┤
 │ ravenfs_entity_t           裁剪版 FS 核心（平台中立，已存在）      │
 │   open/read/write/pread/pwrite/truncate/punch_hole/lseek/sync    │
@@ -171,11 +174,12 @@ public:
 建议形态（目录名待拍板，见 §14 P1）：
 
 ```
-src/fs/ravenfs_kshell/          （新目录，需设计方批准）
+src/fs/rfs_kshell/              （实际目录；新目录已由 PM 代行批准）
   CMakeLists.txt                → OBJECT 库 rfs_kshell_module
   rfs_platform_kernel.cpp       P-B
   rfs_blkdev_kblk.{h,cpp}       P-C
-  rfs_trimmed_state.{h,cpp}     §4 §5 §7
+  rfs_trimmed_state.{h,cpp}     §4 §7（卷表 / mount / umount）
+  rfs_trimmed_handles.{h,cpp}   §5（1024 句柄表）
   rfs_trimmed_kshell.cpp        §6 命令面 + 帮助文本
 ```
 
@@ -275,7 +279,6 @@ struct handle_slot {
     uint8_t  vol;               // volume_slot 下标（0..25）
     living_file_t file;         // ★ entity.open 的结果，原样保存
     char     path[192];         // 打开时的卷内绝对路径快照（诊断/回显）
-    uint64_t opened_at_us;      // 仅诊断
 };
 ```
 
@@ -421,8 +424,24 @@ free ─────────► mounted ────────────
 
 ### 7.3 动词失败 reason
 
-`bad_handle` / `stale_handle` / `dead_volume` / `volume_gone`（盘符不存在）/
-`rc_<NAME>`（entity 返回负 `RC_ERR_*`）/ `too_large` / `handle_table_full`。
+| reason | 触发 |
+|---|---|
+| `bad_handle` | 句柄不是合法编码（0 / generation 0 / 参数解析失败） |
+| `stale_handle` | 编码合法，但槽已释放或 generation 不匹配（槽复用后旧句柄） |
+| `dead_volume` | 卷的控制器已非 READY（掉线）；动词不碰 FS/块对象，只允许 `umount --force` |
+| `volume_gone` | 盘符不存在 / 未挂载（句柄所属卷已回收） |
+| `bad_device_spec` | `<X:path>` 拼法非法（字母、`:`、路径首字符 `/` 任一不符） |
+| `path_too_long` | `<X:path>` 拼法合法，但命令层路径缓冲只有 191 字节（不含 NUL） |
+| `too_large` | 单次 I/O `len > kIoBytes`（64 KiB，BSS 静态缓冲） |
+| `bad_len` | 长度/图案参数解析失败（`byte` 只收 1..255） |
+| `bad_offset` | 偏移参数解析失败（或 `seek` 的 whence 不是 `set\|cur\|end`；当前词法器不接受负偏移） |
+| `handle_table_full` | 1024 槽全占（不扩容；open 刚拿到的 entity 句柄会立刻 close） |
+| `handles_open` | 普通 `umount` 时该卷仍有打开句柄；`detail = count=N`，命令层另行列前几个句柄 |
+| `rc_<NAME>` | entity 返回负 `RC_ERR_*`，取符号名（复用 `rc_name`），如 `rc_BUSY` |
+
+`stat` 的 size 不是 FS 提供的新接口：`cur = lseek(h,0,cur)` →
+`size = lseek(h,0,end)` → `lseek(h,cur,set)` 还原游标；任一步失败打 `rc_<NAME>`，
+游标尽力还原到进入时的位置（草案 §6.2 同款换算）。
 
 ---
 

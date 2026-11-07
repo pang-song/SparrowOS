@@ -73,17 +73,31 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 ```
 [INFO] rfs_trimmed mount: ok letter=%c win=%s label=%s uuid=%s lbs=%u lbas=%llu
 [INFO] rfs_trimmed umount: ok letter=%c win=%s
+[INFO] rfs_trimmed umount: open handle=%llu vol=%c path=%s
+[INFO] rfs_trimmed umount: open ... (%u more)
+[INFO] rfs_trimmed umount: force closed=%u failed=%u
 [INFO] rfs_trimmed vol: %c win=%s label=%s uuid=%s handles=%u state=%s
-[INFO] rfs_trimmed open: ok handle=%llu win=%s d_ino=%llu path=%s size=%lld
+[INFO] rfs_trimmed open: ok handle=%llu vol=%c win=%s d_ino=%llu path=%s size=%lld
 [INFO] rfs_trimmed close: ok handle=%llu
+[INFO] rfs_trimmed handles: open=%u
+[INFO] rfs_trimmed handles: handle=%llu vol=%c path=%s
+[INFO] rfs_trimmed stat: handle=%llu vol=%c path=%s d_ino=%llu size=%lld cursor=%lld state=%s
 [INFO] rfs_trimmed read: ok handle=%llu bytes=%lld
+[INFO] rfs_trimmed pread: ok handle=%llu bytes=%lld
 [INFO] rfs_trimmed write: ok handle=%llu bytes=%lld
+[INFO] rfs_trimmed pwrite: ok handle=%llu bytes=%lld
 [INFO] rfs_trimmed seek: ok handle=%llu cursor=%lld
+[INFO] rfs_trimmed trunc: ok handle=%llu size=%lld
+[INFO] rfs_trimmed punch: ok handle=%llu off=%llu len=%llu
+[INFO] rfs_trimmed mkdir: ok win=%s path=%s
 [INFO] rfs_trimmed sync: ok win=%s
-[ERROR] rfs_trimmed <verb>: %s: <reason>[ (<detail>)]
+[INFO]   0x%08llx: <16 bytes hex> |<ASCII>|     ← read/pread 的续行，无 rfs_trimmed 前缀
+[ERROR] rfs_trimmed <verb>: <selector-or-handle>: <reason>[ (<detail>)]
 ```
 
 - `mount` 失败必须是**单行**，`%s` 为设备选择器原文，`reason` 取 v2.1 §7.2 的具名值。
+- hexdump 是**续行**（最多 4096 B / 256 行），断言时必须把它和上一行 `read: ok` 视为同一命令块。
+- `umount --force` 只有在真的关过句柄时才多打一行 `force closed/failed`。
 - 零副作用断言靠"随后 `vol` / `nvme list` 的 pin 列不变"完成，不靠隐含行为。
 - 所有输出走 `exec_log_slice::print`，一次命令 = 一个输出块。
 
@@ -187,10 +201,10 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 | M2-07 | `seek hA 0 end`；再 `write hA 4096 0xC3` | 末尾追加；`stat` size 增加 4096 |
 | M2-08 | `read hA 65537`（>64 KiB） | `too_large`；游标不变 |
 | M2-09 | `trunc hA 16384`；`seek hA 0 set` + `read hA 16384` | 读回 16384；尾部按语义为空洞/零 |
-| M2-10 | `punch hA 4096 4096`；`read` 该区间 | 读零；size 不变 |
+| M2-10 | `punch hA 4096 4096`；`seek hA 4096 set` + `read` 该区间 | 读零；size 不变 |
 | M2-11 | `mkdir A:/m2dir`（两次） | 第一次 `ok`，第二次幂等 `ok` |
-| M2-12 | `sync A:` | `ok`；`umount A:` 后重挂 `as A:`，`open A:/m2_a.txt` + `read` | 内容与 M2-06/07 后一致（持久化） |
-| M2-13 | 有 4 卷且至少 3 句柄 | `nvme offline 4` / `shutdown 4` (C) | 均 `fs_mounted`；`nvme list` 状态 READY、pin=1 |
+| M2-12 | `close hA` → `sync A:` | `ok`；`umount A:` 后重挂 `as A:`，`open A:/m2_a.txt` + `read` | 内容与 M2-06/07 后一致（持久化） |
+| M2-13 | 有 4 卷且至少 3 句柄 | `nvme offline 4` / `shutdown 4` (C) | 均 `fs_mounted`；`nvme list` 状态 READY、pin=4（每卷两钉） |
 | M2-14 | M2-13 之后 | 对 A/B/C 各做一次 `write` + `seek` + `read` | 全部成功且内容正确（**闸门拒绝后正常 IO 不被影响**） |
 | M2-15 | 有打开句柄时 `umount B:` (C) | 拒绝，列出未关闭句柄；卷仍 mounted |
 | M2-16 | `close` B 的句柄后 `umount B:` (C) | `ok`；`vol` 少一行；`nvme list` pin 减 1 |
@@ -206,6 +220,17 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 - 复核组重点检查：句柄 ABA、pin/unpin 配对、umount 与析构顺序、`dead` 卷越界访问、
   `kIoBytes` 边界、`RC_ERR_*` 与 reason 映射。
 - `make kernel_resources` + `tcg-trace RESULT=KSHELL`。
+
+### 5.4 M2 验收记录（2026-11-07）
+
+| 项 | 结果 |
+|---|---|
+| 句柄/IO 矩阵 | **11/11 PASS**（`m2_io`：复杂 4 卷挂载、1024/1025/1026 三卷句柄共存、rc_BUSY、写读图案、pwrite/pread 游标、末尾追加、too_large、trunc/punch、mkdir/sync、handles_open、卸载重挂持久化） |
+| 闸门矩阵 | **5/5 PASS**（`m2_gate`：offline/shutdown `fs_mounted`、拒绝后正常 IO、写 0x77 读回、close/重开持久化、`umount --force` 清句柄、旧 handle `stale_handle`、重挂数据仍在） |
+| M1 回归 | **31/31 PASS**（M2 构建上重跑 M1 A–F 全组） |
+| TCG | `RESULT=KSHELL`（`--tag rfs-m2`） |
+| 复核 | 无 blocker；已修 M-1（§3 输出契约补全）、M-2（矩阵 M2-10/12/13 修正）、m-1（handle 42 位别名）、m-2（代次回绕）、m-3（force closed/failed 行）、m-5（`path_too_long`）、m-9（草案结构同步） |
+| 已知限制 | CI 邮箱 `OUT_MAX=16 KiB` 会截断 4 KiB hexdump（256 行）；断言以 `read: ok bytes=` + 可见前缀为准。`handle_table_full` 需 1024 个同时打开的不同文件，未纳入本轮（记录为可选压力）。 |
 
 ---
 

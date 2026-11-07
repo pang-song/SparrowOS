@@ -16,6 +16,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "gpt.h"                              // kblk::gpt（src/block，非 include 根）
 #include "init/ravenfs/rfs_platform.h"
+#include "rfs_trimmed_handles.h"
 #include "util/OS_utils.h"                    // strlen_in_kernel / strcmp_in_kernel / ksetmem_8
 #include "util/uuid.h"
 #include "log/vprintkv2.h"
@@ -230,6 +231,8 @@ bool ctrl_index_from_name(const char* s, uint32_t* out)
     return true;
 }
 
+} // namespace
+
 const char* rc_name(int rc)
 {
     switch (rc) {
@@ -256,6 +259,8 @@ const char* rc_name(int rc)
     default:                  return "UNKNOWN";
     }
 }
+
+namespace {
 
 void zero_slot(volume_slot* s)
 {
@@ -298,6 +303,37 @@ const volume_slot* slot_for_letter(char letter)
 {
     if (letter < 'A' || letter > 'Z') return nullptr;
     return &g_slots[(uint32_t)(letter - 'A')];
+}
+
+bool volume_by_letter(char letter, volume_slot** out)
+{
+    if (out == nullptr) return false;
+    *out = nullptr;
+    if (letter < 'A' || letter > 'Z') return false;
+    volume_slot* s = &g_slots[(uint32_t)(letter - 'A')];
+    if (s->state == vol_state::free) return false;
+    *out = s;
+    return true;
+}
+
+volume_slot* volume_by_index(uint32_t index)
+{
+    if (index >= kSlotCount) return nullptr;
+    return &g_slots[index];
+}
+
+bool volume_check_alive(volume_slot* slot)
+{
+    if (slot == nullptr || slot->state == vol_state::free) return false;
+    if (slot->state == vol_state::dead) return false;
+    NVMe_Controller* c = slot->ctrl;
+    if (c == nullptr || c->get_state() != NVMe::CTRL_READY) {
+        /* 控制器掉线（shutdown/FAULT/被拆）：卷置 dead，后续动词一律拒绝。
+         * 这里只读控制器状态，不碰 FS/块对象（它们脚下的队列可能已经失效）。 */
+        slot->state = vol_state::dead;
+        return false;
+    }
+    return true;
 }
 
 char mounted_letter_for(const char* disk_name, uint64_t start_lba,
@@ -560,6 +596,7 @@ mount_result mount_volume(const char* spec, char want_letter)
 
     // ── 13) 提交槽 ──────────────────────────────────────────────────────
     slot->win = win;
+    slot->ctrl = loc.ctrl;
     slot->capacity_lbas = nr;
     slot->lbs = lbs;
     slot->open_handles = 0;
@@ -572,39 +609,56 @@ mount_result mount_volume(const char* spec, char want_letter)
     return ok;
 }
 
-umount_result umount_letter(char letter, bool /*force*/)
+umount_result umount_letter(char letter, bool force)
 {
     umount_result r{};
-    if (letter < 'A' || letter > 'Z') {
-        set_reason(r.reason, sizeof(r.reason), "volume_gone");
-        return r;
-    }
-    volume_slot* slot = &g_slots[(uint32_t)(letter - 'A')];
-    if (slot->state == vol_state::free) {
+    volume_slot* slot = nullptr;
+    if (!volume_by_letter(letter, &slot)) {
         set_reason(r.reason, sizeof(r.reason), "volume_gone");
         return r;
     }
 
-    NVMe_Controller* ctrl = nullptr;
-    if (NVMe_Controller::node_array != nullptr &&
-        slot->ctrl_idx < NVMe_Controller::controllers_count) {
-        ctrl = NVMe_Controller::node_array[slot->ctrl_idx].controller;
+    /* 控制器掉线：卷已不可 I/O；只允许 --force 清场（草案 §4.2 第 6 条）。 */
+    const bool alive = volume_check_alive(slot);
+    if (!alive && !force) {
+        set_reason(r.reason, sizeof(r.reason), "dead_volume");
+        return r;
     }
 
     r.letter = slot->letter;
     copy_str(r.win_name, sizeof(r.win_name), slot->win_name);
 
-    /* ① entity 析构（提交未 close 的 inode + sync）——必须早于 unpin； */
+    const uint32_t vol_index = (uint32_t)(letter - 'A');
+
+    /* ① 句柄门禁：普通卸载看到打开句柄就拒绝；--force 逐个 close 后清场。 */
+    if (!alive || slot->open_handles > 0 || handle_count_for_vol(vol_index) > 0) {
+        const uint32_t n = handle_count_for_vol(vol_index);
+        if (!force && n > 0) {
+            set_reason(r.reason, sizeof(r.reason), "handles_open");
+            set_text(r.detail, sizeof(r.detail), "count=%u", (unsigned)n);
+            return r;
+        }
+        if (force) {
+            uint32_t closed = 0;
+            uint32_t failed = 0;
+            handles_close_vol(vol_index, &closed, &failed);
+            r.closed_handles = closed;
+            r.failed_closes = failed;
+        }
+    }
+    slot->open_handles = 0;
+
+    /* ② entity 析构（提交未 close 的 inode + sync）——必须早于 unpin； */
     if (slot->fs != nullptr) {
         slot->fs->~ravenfs_entity_t();
         slot->fs = nullptr;
     }
-    /* ② 适配器析构；③ 放钉；④ 清槽（盘符回收）。 */
+    /* ③ 适配器析构；④ 放钉（按挂载时钉住的那个控制器实例）；⑤ 清槽。 */
     if (slot->dev != nullptr) {
         slot->dev->~kfs_blkdev();
         slot->dev = nullptr;
     }
-    if (ctrl != nullptr) ctrl->unpin_fs();
+    if (slot->ctrl != nullptr) slot->ctrl->unpin_fs();
     zero_slot(slot);
 
     r.ok = true;
