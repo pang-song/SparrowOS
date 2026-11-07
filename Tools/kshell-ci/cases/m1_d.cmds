@@ -1,0 +1,36 @@
+# ════════════════════════════════════════════════════════════════════════
+# M1 黑盒 · Boot group D（卷数上限 4 / 释放后复用）
+# ════════════════════════════════════════════════════════════════════════
+
+@case M1-D1 挂满 4 卷：p1=A p2=B p3=C 整盘 nvme4n1=D
+@cmd rfs_trimmed mount nvme5n1p1
+@has rfs_trimmed mount: ok letter=A win=nvme5n1p1 label=rfs_p1
+@cmd rfs_trimmed mount nvme5n1p2
+@has rfs_trimmed mount: ok letter=B win=nvme5n1p2 label=rfs_p2
+@cmd rfs_trimmed mount nvme5n1p3
+@has rfs_trimmed mount: ok letter=C win=nvme5n1p3 label=rfs_p3
+@cmd rfs_trimmed mount nvme4n1
+@has rfs_trimmed mount: ok letter=D win=nvme4n1 label=kernel_log
+@cmd rfs_trimmed vol
+@volcount 4
+@volrows 4
+@cmd nvme list
+@snapshotpin 5
+
+@case M1-D2 第 5 个卷：too_many_volumes，vol 仍 4 行，pin 不变
+@cmd rfs_trimmed mount nvme5n1p4
+@has too_many_volumes
+@cmd rfs_trimmed vol
+@volcount 4
+@volrows 4
+@cmd nvme list
+@pinsame 5
+
+@case M1-D3 释放 A: 后 p4 可复用该槽位
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme5n1p1
+@cmd rfs_trimmed mount nvme5n1p4
+@has rfs_trimmed mount: ok letter=A win=nvme5n1p4 label=rfs_p4
+@cmd rfs_trimmed vol
+@volcount 4
+@volrows 4

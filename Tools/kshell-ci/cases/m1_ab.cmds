@@ -1,0 +1,87 @@
+# ════════════════════════════════════════════════════════════════════════
+# M1 黑盒 · Boot group A（枚举）+ B（整盘挂载 / 独占 / 卸载）
+# 一次干净启动；mount 状态在启动时归零。
+# ════════════════════════════════════════════════════════════════════════
+
+@case M1-A1 干净启动枚举：整盘 + 三个 GPT 盘的窗口，全部 mounted=-
+@cmd rfs_trimmed list
+@has win=nvme4n1 whole lbs=4096 lbas=2097152 mounted=-
+@has win=nvme5n1p1
+@has win=nvme5n1p2
+@has win=nvme5n1p3
+@has win=nvme5n1p4
+@has win=nvme5n1p5
+@has win=nvme3n1p1
+@has win=nvme3n1p2
+@has win=nvme3n1p3
+@notregex mounted=[A-Z]
+
+@case M1-A2 干净启动 vol：空表，无 win= 行
+@cmd rfs_trimmed vol
+@has rfs_trimmed vol: mounts=0
+@notregex win=
+
+@case M1-B1 整盘挂载：ok letter=A label=kernel_log
+@cmd rfs_trimmed mount nvme4n1
+@regex rfs_trimmed mount: ok letter=A win=nvme4n1 label=kernel_log uuid=[0-9a-f-]{36} lbs=4096 lbas=2097152
+
+@case M1-B2 同一整盘重复挂载：already_mounted，vol 仍 1 行
+@cmd rfs_trimmed mount nvme4n1
+@has already_mounted
+@cmd rfs_trimmed vol
+@volcount 1
+@volrows 1
+
+@case M1-B3 整盘 RFS 无 GPT：mount nvme4n1p1 -> bad_gpt，零副作用
+@cmd rfs_trimmed mount nvme4n1p1
+@regex rfs_trimmed mount: nvme4n1p1: bad_gpt
+@cmd rfs_trimmed vol
+@volcount 1
+@cmd nvme list
+@pin 4 1
+
+@case M1-B4 A: 已用时 mount nvme4n1 as C:（同一窗口优先报 already_mounted）
+@cmd rfs_trimmed mount nvme4n1 as C:
+@has already_mounted
+@cmd rfs_trimmed vol
+@volcount 1
+
+@case M1-B4d 不同窗口但盘符被占：mount nvme5n1p1 as A: -> letter_busy
+@cmd rfs_trimmed mount nvme5n1p1 as A:
+@has letter_busy
+@cmd rfs_trimmed vol
+@volcount 1
+@cmd nvme list
+@pin 4 1
+
+@case M1-B4b 卸载后显式指定已占盘符 C:：letter_busy
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed mount nvme4n1 as C:
+@has rfs_trimmed mount: ok letter=C win=nvme4n1
+@cmd rfs_trimmed mount nvme5n1p1 as C:
+@has letter_busy
+@cmd rfs_trimmed vol
+@volcount 1
+@has rfs_trimmed vol: C win=nvme4n1
+
+@case M1-B4c 恢复自动盘符 A：
+@cmd rfs_trimmed umount C:
+@has rfs_trimmed umount: ok letter=C win=nvme4n1
+@cmd rfs_trimmed mount nvme4n1
+@has rfs_trimmed mount: ok letter=A win=nvme4n1
+
+@case M1-B5 卸载 A：：vol 空，控制器 4 pin=0
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed vol
+@volcount 0
+@volrows 0
+@cmd nvme list
+@pin 4 0
+
+@case M1-B6 卸载不存在的卷：volume_gone，零副作用
+@cmd rfs_trimmed umount Z:
+@has volume_gone
+@cmd rfs_trimmed vol
+@volcount 0

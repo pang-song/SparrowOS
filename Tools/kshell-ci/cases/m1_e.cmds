@@ -1,0 +1,71 @@
+# ════════════════════════════════════════════════════════════════════════
+# M1 黑盒 · Boot group E（生命周期闸门：offline/shutdown 被 pin 拒绝 → 恢复）
+# 全程只碰控制器 5；E7 用控制器 4 做「无挂载」对照。
+# ════════════════════════════════════════════════════════════════════════
+
+@case M1-E1 有挂载时 nvme offline 5：fs_mounted，pin=1，state 仍 READY
+@cmd rfs_trimmed mount nvme5n1p1
+@has rfs_trimmed mount: ok letter=A win=nvme5n1p1 label=rfs_p1
+@cmd nvme offline 5
+@has fs_mounted
+@cmd rfs_trimmed vol
+@volcount 1
+@cmd nvme list
+@pin 5 1
+@state 5 READY
+
+@case M1-E2 有挂载时 nvme shutdown 5：fs_mounted，state 仍 READY
+@cmd nvme shutdown 5
+@has fs_mounted
+@cmd nvme list
+@pin 5 1
+@state 5 READY
+
+@case M1-E3 两次拒绝零副作用：vol 仍有挂载，p2 仍能挂
+@cmd rfs_trimmed vol
+@volcount 1
+@volrows 1
+@cmd rfs_trimmed mount nvme5n1p2
+@has rfs_trimmed mount: ok letter=B win=nvme5n1p2 label=rfs_p2
+
+@case M1-E4 全部卸载后 offline 5 成功：pin=0，state UNINIT
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme5n1p1
+@cmd rfs_trimmed umount B:
+@has rfs_trimmed umount: ok letter=B win=nvme5n1p2
+@cmd rfs_trimmed vol
+@volcount 0
+@cmd nvme list
+@pin 5 0
+@cmd nvme offline 5
+@has READY -> UNINIT (ok)
+@cmd nvme list
+@state 5 UNINIT
+@pin 5 0
+
+@case M1-E5 UNINIT 控制器挂载：ctrl_not_ready (state=UNINIT)，零副作用
+@cmd rfs_trimmed mount nvme5n1p1
+@has ctrl_not_ready
+@has state=UNINIT
+@cmd rfs_trimmed vol
+@volcount 0
+@cmd nvme list
+@pin 5 0
+
+@case M1-E6 online 5 恢复 READY 后可正常挂载
+@cmd nvme online 5
+@has UNINIT -> READY (ok)
+@cmd rfs_trimmed mount nvme5n1p1
+@has rfs_trimmed mount: ok letter=A win=nvme5n1p1 label=rfs_p1
+@cmd rfs_trimmed vol
+@volcount 1
+
+@case M1-E7 对照：控制器 4 无挂载时 offline 4 成功
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme5n1p1
+@cmd nvme offline 4
+@has [nvme] offline: 1/1 controller(s) ok
+@cmd nvme list
+@state 4 UNINIT
+@cmd nvme online 4
+@has UNINIT -> READY (ok)

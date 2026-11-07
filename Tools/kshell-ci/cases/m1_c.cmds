@@ -1,0 +1,71 @@
+# ════════════════════════════════════════════════════════════════════════
+# M1 黑盒 · Boot group C（同盘多分区 / 独占窗口 / 非法选择器 / pin 口径）
+# ════════════════════════════════════════════════════════════════════════
+
+@case M1-C1 挂 nvme5n1p1 -> A，label=rfs_p1，固定 UUID
+@cmd rfs_trimmed mount nvme5n1p1
+@regex rfs_trimmed mount: ok letter=A win=nvme5n1p1 label=rfs_p1 uuid=a1a1a1a1-1111-4111-8111-111111111111 lbs=4096 lbas=131072
+
+@case M1-C2 挂 nvme5n1p2 -> B，label=rfs_p2
+@cmd rfs_trimmed mount nvme5n1p2
+@regex rfs_trimmed mount: ok letter=B win=nvme5n1p2 label=rfs_p2 uuid=b2b2b2b2-2222-4222-8222-222222222222 lbs=4096 lbas=131072
+
+@case M1-C3 挂 nvme5n1p3 -> C，label=rfs_p3
+@cmd rfs_trimmed mount nvme5n1p3
+@regex rfs_trimmed mount: ok letter=C win=nvme5n1p3 label=rfs_p3 uuid=c3c3c3c3-3333-4333-8333-333333333333 lbs=4096 lbas=131072
+
+@case M1-C4 vol 恰 3 行，label/uuid 互不相同
+@cmd rfs_trimmed vol
+@volcount 3
+@volrows 3
+@has rfs_trimmed vol: A win=nvme5n1p1 label=rfs_p1 uuid=a1a1a1a1-1111-4111-8111-111111111111
+@has rfs_trimmed vol: B win=nvme5n1p2 label=rfs_p2 uuid=b2b2b2b2-2222-4222-8222-222222222222
+@has rfs_trimmed vol: C win=nvme5n1p3 label=rfs_p3 uuid=c3c3c3c3-3333-4333-8333-333333333333
+@cmd nvme list
+@snapshotpin 5
+
+@case M1-C5 非 RFS 分区 p5：probe_magic，vol 仍 3 行，pin 不变
+@cmd rfs_trimmed mount nvme5n1p5
+@has probe_magic
+@cmd rfs_trimmed vol
+@volcount 3
+@volrows 3
+@cmd nvme list
+@pinsame 5
+
+@case M1-C6 p99 不存在：no_such_part，零副作用
+@cmd rfs_trimmed mount nvme5n1p99
+@has no_such_part
+@cmd rfs_trimmed vol
+@volcount 3
+@cmd nvme list
+@pinsame 5
+
+@case M1-C7 整盘与已挂分区重叠：window_overlap（不得是 probe_magic）
+@cmd rfs_trimmed mount nvme5n1
+@has window_overlap
+@not probe_magic
+@cmd rfs_trimmed vol
+@volcount 3
+@cmd nvme list
+@pinsame 5
+
+@case M1-C8 非法选择器：四个 bad_device_spec + nosuchdisk -> no_such_disk，零副作用
+@cmd rfs_trimmed mount nvme5n1:1
+@has nvme5n1:1: bad_device_spec
+@cmd rfs_trimmed mount p1
+@has p1: bad_device_spec
+@cmd rfs_trimmed mount nvme5n1p0
+@has nvme5n1p0: bad_device_spec
+@cmd rfs_trimmed mount nvme5n1px
+@has nvme5n1px: bad_device_spec
+@cmd rfs_trimmed mount nosuchdisk
+@has nosuchdisk: no_such_disk
+@cmd rfs_trimmed vol
+@volcount 3
+@cmd nvme list
+@pinsame 5
+
+@case M1-C9 三个分区挂载时控制器 5 的 pin 语义（每卷一钉：3）
+@cmd nvme list
+@pin 5 3

@@ -1,0 +1,21 @@
+# ════════════════════════════════════════════════════════════════════════
+# M1 黑盒 · Boot group F（nvme shutdown 的终态行为：不可复活）
+# 只碰控制器 4。
+# ════════════════════════════════════════════════════════════════════════
+
+@case M1-F1 shutdown 终态：挂载时拒绝 -> 卸载后成功 -> 挂载 ctrl_not_ready -> online 拒绝
+@cmd rfs_trimmed mount nvme4n1
+@has rfs_trimmed mount: ok letter=A win=nvme4n1 label=kernel_log
+@cmd nvme shutdown 4
+@has fs_mounted
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme4n1
+@cmd nvme shutdown 4
+@has READY -> SHUTDOWN (ok)
+@cmd rfs_trimmed mount nvme4n1
+@has ctrl_not_ready
+@cmd nvme online 4
+@has SHUTDOWN is a terminal latch
+@cmd nvme list
+@state 4 SHUTDOWN
+@pin 4 0
