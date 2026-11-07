@@ -37,6 +37,7 @@ target_link_libraries(boot_util_module PRIVATE freestanding_module_flags)
 set(boot_cfg_core_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/boot_cfg_core.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/text_cfg.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/boot_blob_praser.cpp
 )
 
 add_library(boot_cfg_core_module OBJECT ${boot_cfg_core_SOURCE})

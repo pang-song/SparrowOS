@@ -75,6 +75,12 @@ struct text_cfg_report {
 text_cfg_report text_cfg_parse(const char* buf, uint32_t size,
                                text_cfg_view* out, bool require_sorted);
 
+// 同上，但显式指定本次允许的输入字节上限。
+// 宿主读“带注释的源形态”时可以放宽；运行期读打包形态仍应走默认上限。
+text_cfg_report text_cfg_parse_ex(const char* buf, uint32_t size,
+                                  text_cfg_view* out, bool require_sorted,
+                                  uint32_t max_bytes);
+
 // 按键查找。
 //   v->sorted == true  → 二分；
 //   v->sorted == false → 线性兜底（源文件没排序时也能查，最多 64 条）。

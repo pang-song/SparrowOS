@@ -54,6 +54,14 @@ int text_cfg_key_cmp(const char* a, uint16_t an, const char* b, uint16_t bn)
 text_cfg_report text_cfg_parse(const char* buf, uint32_t size,
                                text_cfg_view* out, bool require_sorted)
 {
+    return text_cfg_parse_ex(buf, size, out, require_sorted,
+                             TEXT_CFG_MAX_BYTES);
+}
+
+text_cfg_report text_cfg_parse_ex(const char* buf, uint32_t size,
+                                  text_cfg_view* out, bool require_sorted,
+                                  uint32_t max_bytes)
+{
     text_cfg_report rep{ text_cfg_status::ok, 0 };
     if (out == nullptr) return { text_cfg_status::err_charset, 0 };
 
@@ -66,7 +74,7 @@ text_cfg_report text_cfg_parse(const char* buf, uint32_t size,
         rep.status = text_cfg_status::empty;
         return rep;
     }
-    if (size > TEXT_CFG_MAX_BYTES) {
+    if (size > max_bytes) {
         return { text_cfg_status::err_too_large, 0 };
     }
 

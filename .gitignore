@@ -24,6 +24,7 @@ kspace_vm_table_test
 operation_log_dump
 build_utils/ksymbols_dumper
 build_utils/initramfs_builder/initramfs-builder
+build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder
 user_utils/physmem_timing
 initramfs.img
 initramfs.tar.gz

@@ -14,8 +14,9 @@ include(cmake/interface-flags.cmake) # INTERFACE 库：可复用编译选项分�
 # 全局头文件路径（根 cmake 所有目标共享）
 include_directories("${CMAKE_SOURCE_DIR}/src/include")
 
-# Initramfs builder target
+# Initramfs builder target + /boot.cfg blob builder（独立宿主程序）
 add_subdirectory(build_utils/initramfs_builder)
+add_subdirectory(build_utils/boot_cfg_blob_builder)
 # 添加gnu-efi作为外部项目
 include(ExternalProject)
 ExternalProject_Add(
@@ -77,6 +78,29 @@ add_custom_target(boot_cfg_local
     COMMENT "Ensuring var/boot.cfg exists (never overwrites)"
 )
 
+# ── /boot.cfg 的 blob（新格式；与旧 /boot.cfg 文本文件明确区分）────
+# 时序：
+#   boot_cfg_local（保证源存在）
+#     → boot_cfg_blob_builder（独立构建器，产出 var/boot.cfg.blob）
+#     → initramfs-builder（只负责把 blob 装进镜像）
+#
+# boot_cfg_blob 的 OUTPUT 依赖构建器可执行文件与源文本：
+#   · 构建器源码/链接变化 → 重新生成；
+#   · var/boot.cfg 被改动   → 重新生成。
+# initramfs 是 custom target，每次都会先按依赖链刷新 blob，再打包。
+set(BOOT_CFG_BLOB ${CMAKE_SOURCE_DIR}/var/boot.cfg.blob)
+add_custom_command(
+    OUTPUT ${BOOT_CFG_BLOB}
+    COMMAND $<TARGET_FILE:boot_cfg_blob_builder>
+            ${CMAKE_SOURCE_DIR}/var/boot.cfg
+            ${BOOT_CFG_BLOB}
+    DEPENDS boot_cfg_blob_builder ${CMAKE_SOURCE_DIR}/var/boot.cfg
+    COMMENT "Building /boot.cfg blob (boot_cfg_blob v1)"
+    VERBATIM
+)
+add_custom_target(boot_cfg_blob DEPENDS ${BOOT_CFG_BLOB})
+add_dependencies(boot_cfg_blob boot_cfg_local)
+
 add_custom_target(initramfs 
     COMMAND ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder initramfs_config.json
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -84,6 +108,7 @@ add_custom_target(initramfs
     COMMENT "Building initramfs image"
 )
 add_dependencies(initramfs boot_cfg_local)
+add_dependencies(initramfs boot_cfg_blob)
 add_dependencies(ksymbols symbols_dumper init.elf kernel.elf)
 
 add_dependencies(kernel_resources initramfs) 
