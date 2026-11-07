@@ -879,7 +879,10 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
     // ---- 3. 等 CSTS.SHST=10b && CSTS.ST=0 && !CSTS.CFS ----
     // 预算 = max(RTD3E, 1s)（Identify 时已固化）；绝对 deadline，不按轮数。
     constexpr uint32_t CSTS_CFS_BIT = 1u << 1;
-    constexpr uint32_t CSTS_SHST_MASK = 0x3u << 2;
+    constexpr uint32_t CSTS_SHST_SHIFT = 2;
+    // 「Shutdown Complete」= SHST=10b（值 2），不是 11b。规范 §3.6.1 / Figure 42：
+    // 00b = 未开始，01b = 进行中，10b = 完成，11b = 保留。
+    constexpr uint32_t CSTS_SHST_COMPLETE = 0x2u;
     constexpr uint32_t CSTS_ST_BIT = 1u << 6;
 
     KURD_t result = empty_kurd;
@@ -891,7 +894,8 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
             result = shutdown_fail(reasons::controller_fatal);
             break;
         }
-        const bool shst_done = ((csts & CSTS_SHST_MASK) == CSTS_SHST_MASK);
+        const bool shst_done =
+            (((csts >> CSTS_SHST_SHIFT) & 0x3u) == CSTS_SHST_COMPLETE);
         if (shst_done && (csts & CSTS_ST_BIT) == 0)
             break;
         if (ktime::get_microsecond_stamp() >= deadline) {
