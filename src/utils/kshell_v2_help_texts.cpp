@@ -149,6 +149,59 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 逐批快照：每轮在短临界区内拷 32 条 VM_DESC 到栈，出临界区后再打印，避免持锁/关中断进堆。\n"
       "  · 若 kspace_vm_table 尚未就绪，打印错误并原样返回。" },
 
+    { "meminfo",
+      "meminfo [-v]\n"
+      "  示例: meminfo\n"
+      "  示例: meminfo -v",
+      "内存资源三本账快照（offline 前后对照用）：\n"
+      "  · FPA：总预算 / 空闲 / 已用（占比），以及 alloc/free/fail/lock_try_fail 计数；\n"
+      "    -v 追加逐 BCB 的 free_bytes。\n"
+      "  · HEAP：在线堆数/容量、used/total 与占比、alloc/free/fail/oom 计数；\n"
+      "    -v 追加逐堆明细（idx 0 = first_linekd_heap）。\n"
+      "  · MMU：gKernelSpace 已映射字节、VM 区间数与跨度、MAP_PHYSICAL 字节，\n"
+      "    以及 kernel.elf 侧页表页 live 数（自 pgtable_page_alloc 起算）。\n"
+      "  · 口径：先采样后打印；FPA free 与堆 used 是无锁快照（输出带 '~'），\n"
+      "    多核运行中只作趋势参考，不作强一致判据。纯只读。" },
+
+    // ── PCIe ECAM 诊断（pcie_kshell_commands.cpp）──
+    { "lspci",
+      "lspci [-n] [-s <BDF>] [-f raw|parse|both[:len]] [-v|-vv|-vvv] [-B]\n"
+      "  示例: lspci\n"
+      "  示例: lspci -s 00:06.0 -f parse -vv\n"
+      "  示例: lspci -s 00:06.0 -f both:4096\n"
+      "  示例: lspci -s 00:06.0 -f raw:64",
+      "只读遍历 ACPI MCFG 映射的 ECAM，打印 PCI 功能；不触发 NVMe 注册回调。\n"
+      "  · 默认：一行一台功能（BDF / class / vendor:device / header type）。\n"
+      "  · -s：过滤。接受 [seg:]bus:dev.func、[seg:]bus:dev、[seg:]bus:。\n"
+      "  · -f raw[:len]：ECAM 原始十六进制；len 为十进制（也可写 0x..），\n"
+      "    范围 4..4096 且 4 对齐，默认 256（例：raw:64 = 64 字节）。\n"
+      "  · -f parse：把 256B 快照按 PCIe/base.h 结构体逐字段解码；-v 只看头字段，\n"
+      "    -vv 加 PM/MSI/MSI-X/PCIe 标准能力，-vvv 再加 0x100+ 扩展能力（AER/DSN/ACS/SR-IOV）。\n"
+      "  · -f both[:len]：先解析、后原始。raw/both 要求 -s 精确到 dev.func。\n"
+      "  · -B：BAR 大小探测（写全 1 读掩码再恢复），会临时关闭 Command.MEM/IO 解码，\n"
+      "    属破坏性操作，需二次确认；同样要求 -s 精确到 dev.func。\n"
+      "  · 所有读取走 32 位 MMIO（ECAM 只保证 32 位访问）。" },
+
+    // ── NVMe 控制器诊断（nvme_kshell_commands.cpp）──
+    { "nvme",
+      "nvme list\n"
+      "nvme regs [idx]\n"
+      "nvme regs [idx] raw <off_dword> <count>\n"
+      "  示例: nvme list\n"
+      "  示例: nvme regs 0\n"
+      "  示例: nvme regs 0 raw 0 8",
+      "只读打印 kernel.elf 内的 NVMe 控制器视图（不改状态、不写寄存器）。\n"
+      "  · list：每台控制器的 BDF、软件状态（UNINIT/ENABLING/READY/OFFLINING/\n"
+      "    SHUTTING_DOWN/SHUTDOWN）、sq/cq 数、namespace 数、BAR0 物理/虚拟地址、\n"
+      "    Identify 得到的 vid:did/cntlid/model/serial，以及每个 gendisk 的名字与容量。\n"
+      "  · regs：按 NVMe::head_regs_t（BAR0 0x0000-0x0FFF）解码 CAP/VS/INTMS/INTMC/\n"
+      "    CC/CSTS/AQA/ASQ/ACQ/CMBLOC/CMBSZ/NSSD/CRTO，并打印软件侧队列计数与\n"
+      "    shutdown 预算。\n"
+      "  · regs raw：从 dword 偏移 off 起扫描 count 个 32 位寄存器（off<1024、\n"
+      "    count<=256）。\n"
+      "  · idx 缺省为 0。OFFLINING/SHUTTING_DOWN 允许读，但会先提示瞬态。\n"
+      "  · BAR0 未映射（head_regs 为空或 bar_intervals[0].vpn==0）时拒绝读寄存器。" },
+
     // ── i8042 键盘（i8042_kshell_v2.cpp）──
     { "i8042regs",
       "i8042regs\n"
