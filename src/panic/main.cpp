@@ -5,13 +5,12 @@
 #include "panic/panic_mmu.h"                           // 重建 init 的 P4（复用 kernel_mmu）
 #include "panic/panic_time.h"                          // 只读时间源（RTC / TSC / HPET）
 #include "panic/panic_nvme.h"                          // NVMe（dump 信道；与 init 同一份驱动）
-#include "panic/panic_boot_cfg.h"                      // bbs 解包区 → /boot.cfg（三端共享解析）
+#include "panic/panic_boot_cfg.h"                      // bbs 解包区 → /boot.cfg.blob（三端共享解析）
 #include "panic/panic_rfs.h"                           // RavenFS（dump 落点；按 UUID 找卷）
 #include "panic/panic_dump.h"                          // 全量内存转储（DRAM → .vmcore）
 #include "panic/panic_stack.h"                        // 两段栈：起始小栈 + 大业务栈
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
-#include "util/text_cfg.h"                            // text_cfg_status_name（boot.cfg 横幅）
 
 // 中断/描述符表的核心数据结构一律复用 kernel/init 的既有件，不在 panic 世界
 // 另起一套（自造轮子的字段顺序/位域迟早和内核那份分叉）：
@@ -201,20 +200,19 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
     // 串口先挂（快路，永远拿得到完整一行），屏幕后挂（慢半拍也不影响串口）。
     panic_serial_backend_attach();
 
-    // ── /boot.cfg：bbs 交的解包区（v10）就在物理窗里，直接读同一份文本 ──
-    //   必须在 panic_rfs::probe() 之前：目标卷 UUID 现在由 panic 自己从文本解析。
-    //   解析走三端共享 core；失败只回默认（不 halt）。
+    // ── /boot.cfg.blob：bbs 交的解包区（v10）就在物理窗里，直接读同一份 blob ──
+    //   必须在 panic_rfs::probe() 之前：目标卷 UUID 现在由 panic 自己从 blob 解析。
+    //   校验/解析走三端共享 core；失败只回默认（不 halt）。
     const uint32_t cfg_applied = panic_boot_cfg_load(bbs, g_pa_window_vbase);
     {
         const boot_cfg_stat* cs = panic_boot_cfg_stat();
         panic_log::printk("boot.cfg: pa=0x%lx size=%u status=%s applied=%u "
-                          "foreign=%u unknown=%u invalid=%u line=%u dump=%u\n",
+                          "foreign=%u unknown=%u invalid=%u dump=%u\n",
                           (unsigned long)bbs->boot_cfg_pa,
                           (unsigned)bbs->boot_cfg_size,
-                          text_cfg_status_name((text_cfg_status)cs->status),
+                          boot_cfg_status_name(cs->status),
                           (unsigned)cfg_applied, (unsigned)cs->foreign,
                           (unsigned)cs->unknown, (unsigned)cs->invalid,
-                          (unsigned)cs->err_line,
                           (unsigned)panic_boot_cfg_dump_mode());
     }
 

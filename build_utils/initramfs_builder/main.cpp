@@ -18,7 +18,7 @@ static void usage(const char* prog) {
         "  --root DIR         等价 --var PROJECT_ROOT=DIR；临时 config 副本\n"
         "                     放在别处时用它（两个都给时 --root 优先）\n"
         "  --file DEST=SRC    替换 dest_path 为 DEST 的那一项的源文件\n"
-        "                     （如 --file /boot.cfg=/tmp/boot.ci.cfg），可重复；\n"
+        "                     （如 --file /boot.cfg.blob=/tmp/boot.ci.blob），可重复；\n"
         "                     DEST 必须已存在，打错直接报错\n"
         "  --out PATH         覆盖 out_put_path：最终镜像写到 PATH（相对 cwd）\n"
         "  -h, --help         本帮助\n"

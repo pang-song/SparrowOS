@@ -36,7 +36,7 @@
 | 顺序 | 随意 | **按 key 的字节序升序** |
 | 重复键 | 非法（打包报错） | 不可能出现 |
 | 体积 | 带注释，较大 | 只留有效行 |
-| 落在哪 | `configs/boot.cfg.default`（tracked 默认值）/ `var/boot.cfg`（本地覆盖，gitignored） | initramfs 内 `/boot.cfg`；init Phase 2.5 按实际大小解包到专属页，三端运行时只读解包区 |
+| 落在哪 | `configs/boot.cfg.default`（tracked 默认值）/ `var/boot.cfg`（本地覆盖，gitignored） | initramfs 内 `/boot.cfg.blob`（64B 头 + 偏移表 + canonical text）；init Phase 2.5 按实际大小解包到专属页，三端运行时只读解包区 |
 
 构建期只做「解析 → 排序 → 重写」这一个变换，**不维护任何键表**：
 键名原样保留，语义只在消费端解释。
@@ -101,7 +101,7 @@ key2=value2      # 行尾注释
 4. **按 key 的字节序（无符号逐字节比较，前缀短的在前）升序排列。**
 
 ```
-# 源形态（boot.cfg）                        # 打包形态（镜像内 /boot.cfg）
+# 源形态（boot.cfg）                        # canonical text（blob 内文本区）
 # 日志后端                                  init.leave_with_log=1
 init.leave_with_log = 1                     init.leave_with_log.dump_full_ram=0
 init.log.gop = 0                            init.log.gop=0
@@ -200,12 +200,14 @@ boot.cfg: applied=10 foreign=2 unknown=0 invalid=0 status=ok
 |------|------|
 | 语法本文档 | `Docs/text_config_syntax_draft.md` |
 | 共享解析器（host + 三个 freestanding 映像同一份算法） | `src/include/util/text_cfg.h` / `src/utils/text_cfg.cpp` |
-| 共享解析/落地核心（三端同一批 `.o`） | `src/utils/boot_cfg_core.cpp`（`boot_cfg_apply_text`） |
+| 共享解析/落地核心（三端同一批 `.o`） | `src/utils/boot_cfg_core.cpp`（`boot_cfg_apply_blob`） |
+| `/boot.cfg.blob` 线格式与校验 | `src/include/abi/boot_cfg_blob.h` + `src/utils/boot_blob_praser.cpp` |
 | `/boot.cfg` 的键名 / 类型 / 归属 | `src/include/boot/boot_cfg.h`（`BOOT_CFG_SCHEMA`） |
-| 运行期文本来源（三端唯一事实源） | init Phase 2.5 解包区；bbs v10 交 `boot_cfg_pa` + `boot_cfg_size` |
-| 构建期规范化 | `build_utils/initramfs_builder/builder.cpp`（`"canonical": "keyvalue"`） |
+| 运行期 blob 来源（三端唯一事实源） | init Phase 2.5 解包区；bbs v10 交 `boot_cfg_pa` + `boot_cfg_size` |
+| 构建期打包（源文本 → blob） | `build_utils/boot_cfg_blob_builder/` |
+| 构建期规范化（旧纯文本模式，仅历史路径） | `build_utils/initramfs_builder/builder.cpp`（`"canonical": "keyvalue"`） |
 | 宿主验收 | `src/tests/text_cfg_test.cpp` |
-| CI 后补（只改副本） | `Tools/kshell-ci/initramfs_patch_bootcfg.py` |
+| CI 后补（只改副本里的 `/boot.cfg.blob`） | `Tools/kshell-ci/initramfs_patch_bootcfg.py` |
 
 新增一个键 = **两处**：
 

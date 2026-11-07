@@ -1,9 +1,9 @@
 // ════════════════════════════════════════════════════════════════
-// boot_cfg_core.cpp — /boot.cfg 的共享解析与落地核心
+// boot_cfg_core.cpp — /boot.cfg.blob 的共享解析与落地核心
 //
 // 三端（init.elf / kernel.elf / panic.elf）共用这一份实现：
-//   · 输入只有「一段已清洗的文本 + 长度」，不关心这段文本从哪来；
-//   · 解析器 = util/text_cfg（与构建期同一份算法）；
+//   · 输入只有「一段完整连续加载的 boot_cfg_blob + 长度」，不关心从哪来；
+//   · 完整性 / 语法 = boot_blob_praser（头 / 校验和 / 记录不变量）；
 //   · 键表 / 类型 / 归属 = boot/boot_cfg.h 的 BOOT_CFG_SCHEMA；
 //   · 落地 = 本文件唯一一份 apply_entry（新增键只改这里，不再三端各写一份）。
 //
@@ -16,12 +16,10 @@
 // ════════════════════════════════════════════════════════════════
 #include "boot/boot_cfg.h"
 
-#include "util/text_cfg.h"
+#include "boot_blob_praser.hpp"
+#include "util/text_cfg.h"   // bool01 / u64 / key_is（对 blob 切片的类型解释）
 
 namespace {
-
-// 解析视图（约 1.6 KiB）：静态存放，不进深栈。
-text_cfg_view g_cfg_view;
 
 // 有界拷贝文本值。调用方已保证 val_len <= 目标容量。
 void copy_text(char* dst, const text_cfg_entry* e)
@@ -33,7 +31,7 @@ void copy_text(char* dst, const text_cfg_entry* e)
 }
 
 // 单键落地。返回 true = 已消费且值合法；false = 类型错/越界（调用方计 invalid）。
-// 只有 owner 命中本映像的键会走到这里（调度在 boot_cfg_apply_text 里）。
+// 只有 owner 命中本映像的键会走到这里（调度在 boot_cfg_apply_blob 里）。
 bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
 {
     bool     b = false;
@@ -215,7 +213,12 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
 
 }  // namespace
 
-uint32_t boot_cfg_apply_text(const char* text, uint32_t size,
+const char* boot_cfg_status_name(uint8_t status)
+{
+    return blob_praser::status_name(static_cast<int>(status));
+}
+
+uint32_t boot_cfg_apply_blob(const uint8_t* blob, uint32_t size,
                              uint8_t owner_mask,
                              boot_cfg_t* out, boot_cfg_stat* stat)
 {
@@ -224,20 +227,46 @@ uint32_t boot_cfg_apply_text(const char* text, uint32_t size,
     // 幂等：先归默认；任何失败都停在这个状态。
     *out  = BOOT_CFG_DEFAULT;
     *stat = boot_cfg_stat{};
-    stat->status = (uint8_t)text_cfg_status::empty;
+    stat->status = 0;   // prase_status::ok
 
-    const text_cfg_report rep = text_cfg_parse(
-        text, size, &g_cfg_view, /*require_sorted=*/true);
-    stat->status   = (uint8_t)rep.status;
-    stat->err_line = rep.line;
-
-    if (rep.status != text_cfg_status::ok &&
-        rep.status != text_cfg_status::empty) {
-        return 0;                          // 整份坏 → 默认
+    if (blob == nullptr || size < sizeof(boot_cfg_blob_header)) {
+        stat->status = static_cast<uint8_t>(blob_praser::prase_status::err_argument);
+        return 0;
     }
 
-    for (uint16_t i = 0; i < g_cfg_view.count; ++i) {
-        const text_cfg_entry& ent = g_cfg_view.entries[i];
+    const auto* hdr = reinterpret_cast<const boot_cfg_blob_header*>(blob);
+    if (hdr->file_bytes < sizeof(boot_cfg_blob_header) ||
+        hdr->file_bytes > size) {
+        // 调用方只保证 [blob, blob+size)；头部声明的长度越界即不可信，
+        // 不能交给解析器去读（那会踩到区间之外）。
+        stat->status = static_cast<uint8_t>(blob_praser::prase_status::err_file_size);
+        return 0;
+    }
+
+    // 构造期已完成：整文件读一遍（趟雷 #PF）、两个 FNV-1a 64、
+    // 偏移表对齐、逐条 `key=value\n` 语法与 key 升序。
+    int rc = 0;
+    blob_praser cfg(const_cast<boot_cfg_blob_header*>(hdr), &rc);
+    stat->status = static_cast<uint8_t>(rc);
+    if (!cfg.ok()) return 0;                       // 整份坏 → 默认
+
+    // 按 schema 逐条落地：blob 是按键升序的，遍历顺序即文件顺序。
+    const uint32_t n = cfg.count();
+    for (uint32_t i = 0; i < n; ++i) {
+        const char* key = nullptr;
+        const char* val = nullptr;
+        uint32_t klen = 0, vlen = 0;
+        if (!cfg.entry_at(i, &key, &klen, &val, &vlen)) {
+            ++stat->invalid;                       // 构造期已保证不会发生
+            continue;
+        }
+
+        // 复用 text_cfg 的“切片 → 类型”助手：它们只读指针 + 长度，
+        // 不要求 NUL 结尾，因此 blob 的 value 切片可以直接喂。
+        const text_cfg_entry ent{ key, val,
+                                  static_cast<uint16_t>(klen),
+                                  static_cast<uint16_t>(vlen), 0 };
+
         const boot_cfg_key_spec* spec = boot_cfg_spec_find(ent.key, ent.key_len);
         if (!spec) {                       // schema 里根本没有：多半是笔误
             ++stat->unknown;

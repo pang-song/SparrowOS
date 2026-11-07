@@ -5,11 +5,12 @@
 #include "boot/boot_cfg.h"
 
 // ════════════════════════════════════════════════════════════════════
-// panic_boot_cfg — panic.elf 从 bbs 交接的解包区读 /boot.cfg
+// panic_boot_cfg — panic.elf 从 bbs 交接的解包区读 /boot.cfg.blob
 //
 // v10 起 bbs 只交 boot_cfg_pa + boot_cfg_size（init Phase 2.5 按实际大小
-// 解包出来的清洗态文本）；panic 不再接收任何预解析结果（如二进制卷 UUID）。
-// 解析与落地走 src/utils/boot_cfg_core.cpp（init / kernel / panic 同一份）。
+// 解包出来的 boot_cfg_blob v1）；panic 不再接收任何预解析结果
+// （如二进制卷 UUID）。校验/解析与落地走 boot_blob_praser +
+// src/utils/boot_cfg_core.cpp（init / kernel / panic 同一份）。
 //
 // 时序：bbs 自指校验 + vbase 定格之后、panic_rfs::probe() 之前。
 // 失败一律 fail-safe：g_panic_boot_cfg == BOOT_CFG_DEFAULT，不 halt。
@@ -19,7 +20,7 @@
 extern boot_cfg_t g_panic_boot_cfg;
 
 /**
- * 从 bbs 的 boot_cfg_pa/size 读文本并解析（owner = PANIC）。
+ * 从 bbs 的 boot_cfg_pa/size 读 blob 并解析（owner = PANIC）。
  *
  * @param bbs   已完成自指校验的 bbs
  * @param vbase panic 物理访问窗基址（pa_to_va(pa) = vbase + pa）

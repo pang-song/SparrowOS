@@ -1,9 +1,10 @@
 #pragma once
 /**
- * init_boot_cfg.h — init.elf 侧的 /boot.cfg 落地（复用 kernel 的共享契约）
+ * init_boot_cfg.h — init.elf 侧的 /boot.cfg.blob 落地（复用 kernel 的共享契约）
  *
- * 键名 / key id / blob 布局 / magic 的【唯一来源】仍是 boot/boot_cfg.h：
- * init.elf 只 include 它，不复制任何键表或线格式定义。
+ * 键名 / schema / blob 布局 / magic 的【唯一来源】仍是
+ * boot/boot_cfg.h + abi/boot_cfg_blob.h：init.elf 只 include 它们，
+ * 不复制任何键表或线格式定义。
  *
  * 与 kernel.elf 的 g_boot_cfg 关系：
  *   · 同一个 boot_cfg_t 类型，落在各自的 .bss（同名不同实例）；
@@ -29,11 +30,11 @@ extern uint64_t g_init_boot_cfg_pa;
 extern uint32_t g_init_boot_cfg_size;
 
 /**
- * 从 initramfs 里查 "/boot.cfg"，按实际大小解包到专属物理页，再解析。
+ * 从 initramfs 里查 "/boot.cfg.blob"，按实际大小解包到专属物理页，再解析。
  *
  * 解包的目的：initramfs 内文件首尾相接，运行时三端不能拿一个固定上限
  * 从原地读（会越过文件边界）。解包后 init / kernel / panic 都只认这一段，
- * bbs 只交接 PA + 实际字节数。
+ * bbs 只交接 PA + 实际字节数（blob 形态，不再是裸文本）。
  *
  * @param ramfs_va initramfs 头的【窗口 VA】（不是 PA；PHYACC_VA(em.ramfs_base)）
  * @return 实际生效的键数；0 = 无文件 / 损坏 / 丢弃 / 没有 init 关心的键。

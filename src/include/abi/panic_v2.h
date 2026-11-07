@@ -136,12 +136,12 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // panic 侧只读这张表（MCFG/DMAR），不写、不重建；PCIe 枚举本身与 init
     // 共用 nvme_pci_scan.cpp，所以"哪颗盘、BAR 多大"两边不会有第二个答案。
     phyaddr_t xsdt_pa;
-    // ── v10：/boot.cfg 清洗态文本（三端唯一事实源）──
+    // ── v10：/boot.cfg.blob 解包区（三端唯一事实源）──
     // init Phase 2.5 按 initramfs_lookup 返回的实际 size 动态解包到专属物理页，
     // 这里只交接「在哪 + 多长」：
     //   · boot_cfg_pa   = 解包区物理基址；0 = 未提供（缺失/非法/分配失败）
     //   · boot_cfg_size = 实际字节数（不是页大小；0 = 未提供）
-    // panic 用与 init/kernel 同一套 text_cfg + boot_cfg_core 解析，不再接收
+    // panic 用与 init/kernel 同一套 blob_praser + boot_cfg_core 解析，不再接收
     // 任何已解析结果（v9 的二进制卷 UUID 已删除）。
     phyaddr_t boot_cfg_pa;
     uint32_t  boot_cfg_size;

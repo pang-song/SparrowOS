@@ -27,10 +27,9 @@
       "src_relative_path": "HZK24"
     },
     {
-      "dest_path": "/boot.cfg",
+      "dest_path": "/boot.cfg.blob",
       "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "var/boot.cfg",
-      "canonical": "keyvalue"
+      "src_relative_path": "var/boot.cfg.blob"
     }
   ],
   "out_put_path": {

@@ -1,8 +1,8 @@
 /**
- * init_boot_cfg.cpp — init.elf 侧解析 /boot.cfg（纯文本键值，字符串键）
+ * init_boot_cfg.cpp — init.elf 侧解析 /boot.cfg.blob（boot_cfg_blob v1）
  *
  * 设计边界：
- *   · 格式与运行期规则只认 Docs/text_config_syntax_draft.md；
+ *   · 线格式 / 校验 / 解析只认 abi/boot_cfg_blob.h + boot_blob_praser；
  *     键名 / 类型 / 归属只认 boot/boot_cfg.h 的 BOOT_CFG_SCHEMA ——
  *     本文件不登记键表、不定义线格式。
  *   · 只落地 owner 含 INIT 的键：
@@ -20,18 +20,19 @@
  *       init.log.gop                         → bool（init_printk 的 GOP 后端）
  *       panic.dump.target_volume_uuid        → 36 字符（Phase 4 写进 bbs）
  *     kernel 世界的键保持默认、只计 foreign，不算错误。
- *   · 任何损坏（语法/排序/类型）都只丢弃该键或整体回默认，
+ *   · 任何损坏（校验和 / 语法 / 类型）都只丢弃该键或整体回默认，
  *     绝不 init_fatal —— 日志功能坏了不能拖垮启动。
  */
 #include "init/util/init_boot_cfg.h"
 
+#include "abi/boot_cfg_blob.h"
+#include "boot_blob_praser.hpp"                 // prase_status（超大文件时记账）
 #include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
 #include "init/kernel_mmu.h"                    // init 世界的 PHYACC_VA
 #include "init/page_allocator_v2.h"             // free_ram_explore / pages_set
 #include "init/util/printk.h"
 #include "util/OS_utils.h"                      // ksystemramcpy / ksetmem_8 / align_up
-#include "util/text_cfg.h"
 
 boot_cfg_t g_init_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
 uint64_t   g_init_boot_cfg_pa = 0;               // 解包区物理基址（0 = 未提供）
@@ -49,24 +50,27 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     g_init_boot_cfg_pa = 0;
     g_init_boot_cfg_size = 0;
     g_cfg_stat = {};
-    g_cfg_stat.status = (uint8_t)text_cfg_status::empty;
+    g_cfg_stat.status = 0;   // blob_praser::prase_status::ok
 
     if (ramfs_va == nullptr) {
         return 0;
     }
 
     uint64_t cfg_sz = 0;
-    const uint64_t cfg_va = initramfs_lookup(ramfs_va, "/boot.cfg", &cfg_sz);
+    const uint64_t cfg_va =
+        initramfs_lookup(ramfs_va, "/boot.cfg.blob", &cfg_sz);
     if (cfg_va == 0 || cfg_sz == 0) {
         // 缺失是正常状态（老镜像 / 只想跑默认值），不报警。
         return 0;
     }
 
-    // 解析器的合法上限不是分配尺寸：先挡非法文件，再按真实 size 分配。
-    if (cfg_sz > TEXT_CFG_MAX_BYTES) {
-        g_cfg_stat.status = (uint8_t)text_cfg_status::err_too_large;
-        init_printk("boot.cfg: /boot.cfg too large (%lu > %u), keep defaults",
-                    (unsigned long)cfg_sz, (unsigned)TEXT_CFG_MAX_BYTES);
+    // 结构上限：先挡明显异常的文件，再按真实 size 分配。
+    if (cfg_sz > BOOT_CFG_BLOB_MAX_BYTES) {
+        g_cfg_stat.status =
+            (uint8_t)blob_praser::prase_status::err_file_size;
+        init_printk("boot.cfg: /boot.cfg.blob too large (%lu > %u), "
+                    "keep defaults",
+                    (unsigned long)cfg_sz, (unsigned)BOOT_CFG_BLOB_MAX_BYTES);
         return 0;
     }
 
@@ -97,7 +101,8 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
 
     // 解析 + 按 schema 落地：与 kernel / panic 共用同一份实现。
     // 解析源就是解包区，不是 initramfs 原地。
-    boot_cfg_apply_text(dst, g_init_boot_cfg_size, BOOT_CFG_OWNER_INIT,
+    boot_cfg_apply_blob(reinterpret_cast<const uint8_t*>(dst),
+                        g_init_boot_cfg_size, BOOT_CFG_OWNER_INIT,
                         &g_init_boot_cfg, &g_cfg_stat);
 
     // init_printk 的 UART / GOP 后端都是【运行期】开关：配置文件缺省时保持编译期默认，
@@ -105,14 +110,13 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     init_printk_set_uart(g_init_boot_cfg.init_log_uart);
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
     init_printk("boot.cfg(init): status=%s applied=%u foreign=%u unknown=%u "
-                "invalid=%u line=%u | uart=%u log.gop=%u row_hammer=%u e1000e=%u/%u "
+                "invalid=%u | uart=%u log.gop=%u row_hammer=%u e1000e=%u/%u "
                 "r8169=%u/%u/%u/%u/%u/%u rx=%u/%s rxrst=%u jumbo=%u",
-                text_cfg_status_name((text_cfg_status)g_cfg_stat.status),
+                boot_cfg_status_name(g_cfg_stat.status),
                 (unsigned)g_cfg_stat.applied,
                 (unsigned)g_cfg_stat.foreign,
                 (unsigned)g_cfg_stat.unknown,
                 (unsigned)g_cfg_stat.invalid,
-                (unsigned)g_cfg_stat.err_line,
                 (unsigned)(g_init_boot_cfg.init_log_uart ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_row_hammer ? 1u : 0u),

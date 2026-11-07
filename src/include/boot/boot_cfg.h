@@ -2,17 +2,19 @@
 #include <stdint.h>
 
 // ════════════════════════════════════════════════════════════════
-// boot_cfg — 启动期 override 配置（纯文本键值，字符串键）
+// boot_cfg — 启动期 override 配置（boot_cfg_blob v1，字符串键）
 //
-// 格式（源形态 / 打包形态 / 错误码）见 Docs/text_config_syntax_draft.md。
-// 本头只负责三件事：
+// 线格式（64B 头 / 偏移表 / 两个 FNV-1a 64 校验）见 abi/boot_cfg_blob.h；
+// 只读解析器见 boot_blob_praser.hpp。本头只负责三件事：
 //   ① 键名 / 类型 / 归属的【唯一注册表】BOOT_CFG_SCHEMA；
 //   ② 取值落地结构 boot_cfg_t + 编译期默认 BOOT_CFG_DEFAULT；
 //   ③ kernel 侧加载入口 boot_cfg_load()。
 //
-// 与旧二进制 blob 的区别（2026-11 设计方拍板）：
-//   · 产物是去注释、按键字节序排序的纯文本，键名原样保留，人可读；
-//   · 构建器不再认识任何键（只做"解析→排序→重写"），因此不存在第三份
+// 与旧纯文本形态的区别（2026-11 设计方拍板）：
+//   · 镜像里是 blob（头 + 偏移表 + canonical 文本），不再是裸文本；
+//   · 读取端先用 blob_praser 校验 magic / 版本 / 校验和 / 记录语法，
+//     再按 schema 落地；键名仍然原样保留，人可读；
+//   · 构建器不再认识任何键（只做"解析→排序→打包"），因此不存在第三份
 //     键表；新增键不再需要改构建器 / 装配 / 补丁工具；
 //   · 值一律按 schema 类型解析，类型错 / 越界 = 丢弃 + 计数，绝不强转。
 //
@@ -207,28 +209,30 @@ struct boot_cfg_stat {
     uint32_t foreign;   // schema 有、但属于别的映像
     uint32_t unknown;   // schema 里根本没有（多半是笔误）
     uint32_t invalid;   // 类型错 / 越界，已丢弃
-    uint8_t  status;    // text_cfg_status 原值
-    uint32_t err_line;  // status != ok/empty 时的行号（1-based）
+    uint8_t  status;    // blob_praser::prase_status 原值（0 = ok）
 };
+
+// 解析状态 → 稳定短名（取 blob_praser::prase_status；未知值返回 err_unknown）。
+const char* boot_cfg_status_name(uint8_t status);
 
 // ────────────────────────────────────────────────────────────────
 // 共享 core（init / kernel / panic 三端同一份实现，见
 // src/utils/boot_cfg_core.cpp）：
-//   text/size 指向一段已清洗文本（构建期 canonical 形态）；owner_mask 指定
-//   本映像消费哪些键。函数先归默认，再解析并按 schema 落地；整份坏 / 单键坏
+//   blob/size 指向一段**完整连续加载**的 boot_cfg_blob（v1 布局）；
+//   owner_mask 指定本映像消费哪些键。函数先用 blob_praser 校验整份文件
+//   （含 FNV-1a 64 与逐条记录语法），再按 schema 落地；整份坏 / 单键坏
 //   都只回默认或丢该键，绝不 halt。
 //   返回实际生效键数（仅 owner 命中的键）。
 // ────────────────────────────────────────────────────────────────
-uint32_t boot_cfg_apply_text(const char* text, uint32_t size,
+uint32_t boot_cfg_apply_blob(const uint8_t* blob, uint32_t size,
                              uint8_t owner_mask,
                              boot_cfg_t* out, boot_cfg_stat* stat);
 
 extern boot_cfg_t     g_boot_cfg;
 extern boot_cfg_stat  g_boot_cfg_stat;
 
-// 载入一次（幂等）：g_asset_table["initramfs movable"] → 主窗口重链 →
-// initramfs_lookup("/boot.cfg") → text_cfg_parse(require_sorted=true) →
-// 按 schema 逐键落地。
+// 载入一次（幂等）：bbs boot_cfg_pa/size → PHYACC_VA → boot_cfg_apply_blob
+// （blob_praser 校验整份文件 → 按 schema 逐键落地）。
 // 调用点：exec_env_prepare 内、init_panic_early_support()（PhyAddrAccessor 就绪）
 //         之后、init_output_subsystem() 之前。解析静默。
 // 返回实际生效键数；0 = 无文件 / 损坏（此时 g_boot_cfg == 默认）。

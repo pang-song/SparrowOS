@@ -36,9 +36,11 @@ AI / CI 管线经常需要：换一份 config、把 `boot.cfg` 换成测试变�
 现在这三件事都不碰入库文件：
 
 ```sh
-# 1) boot.cfg 变体 + 输出到工作目录
+# 1) boot.cfg.blob 变体 + 输出到工作目录
+#    （config 里 /boot.cfg.blob 的源是打包好的 blob；文本请先用
+#      build_utils/boot_cfg_blob_builder 转换成 blob）
 initramfs-builder initramfs_config.json \
-    --file /boot.cfg=/tmp/boot.ci.cfg \
+    --file /boot.cfg.blob=/tmp/boot.ci.blob \
     --out /tmp/ci.img
 
 # 2) 临时 config（放在别处）+ 明确 PROJECT_ROOT
