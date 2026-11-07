@@ -94,6 +94,33 @@ mount_result fail_detail(const char* reason, const char* fmt, ...)
     return r;
 }
 
+hold_result hold_fail(const char* reason)
+{
+    hold_result r{};
+    set_reason(r.reason, sizeof(r.reason), reason);
+    return r;
+}
+
+hold_result hold_fail_detail(const char* reason, const char* fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+
+hold_result hold_fail_detail(const char* reason, const char* fmt, ...)
+{
+    hold_result r{};
+    set_reason(r.reason, sizeof(r.reason), reason);
+    if (fmt != nullptr) {
+        va_list ap;
+        va_start(ap, fmt);
+        const uint64_t packed =
+            klog::vprintkv2(fmt, ap, r.detail, (uint32_t)sizeof(r.detail));
+        va_end(ap);
+        uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
+        if (n >= sizeof(r.detail)) n = (uint32_t)sizeof(r.detail) - 1;
+        r.detail[n] = '\0';
+    }
+    return r;
+}
+
 const char* ctrl_state_name(NVMe::ctrl_state_t s)
 {
     switch (s) {
@@ -231,6 +258,113 @@ bool ctrl_index_from_name(const char* s, uint32_t* out)
     return true;
 }
 
+// ── 按 UUID 找卷：只读 probe 一个窗口（v2.2 D14）──────────────────────
+enum class uuid_probe : uint8_t {
+    match,
+    no_match,
+    not_rfs,     ///< magic / version / world_base 不符：不是可挂的 RavenFS 窗口
+    io_error,    ///< DMA 分配失败或底层读失败
+};
+
+uuid_probe probe_window_uuid(kblk::gendisk* disk, uint64_t start, uint64_t nr,
+                             const char* win_name, const uint8_t want[16])
+{
+    if (disk == nullptr) return uuid_probe::io_error;
+    const kblk::limits& lim = disk->get_limits();
+    const uint32_t lbs = lim.logical_block_size;
+    if (lbs == 0 || (4096u % lbs) != 0) return uuid_probe::not_rfs;
+
+    kblk::block_device win;
+    if (disk->open_window(win, start, nr, win_name) != kblk::status::ok) {
+        return uuid_probe::io_error;
+    }
+
+    uint32_t align = lim.dma_alignment;
+    if (align < 4096) align = 4096;
+    rfs::dma_mem mem{};
+    if (!rfs::platform_dma_alloc(4096, align, &mem)) {
+        return uuid_probe::io_error;
+    }
+
+    const uint64_t sb_lbas = 4096u / lbs;
+    const kblk::status ps = win.read(0, sb_lbas, kblk::pbuf_t{mem.pa, 4096});
+    uuid_probe res = uuid_probe::io_error;
+    if (ps == kblk::status::ok) {
+        const auto* sb = static_cast<const RavenSuperblock*>(mem.va);
+        if (sb->magic[0] != RFS_SB_MAGIC_W0 || sb->version != RAVENFS_VERSION ||
+            sb->world_base_lba * (uint64_t)lbs != 4096u) {
+            res = uuid_probe::not_rfs;
+        } else {
+            res = uuid::equal(sb->uuid, want) ? uuid_probe::match
+                                              : uuid_probe::no_match;
+        }
+    }
+    rfs::platform_dma_free(mem);
+    return res;
+}
+
+/// 按枚举序扫描全部窗口，命中时把 mount_volume 可吃下的 spec 写进 out。
+/// io_err 非空时，任何窗口的 I/O 失败都会置 true（用来区分 no_such_uuid
+/// 与 probe_io）。
+bool scan_for_uuid(const uint8_t want[16], char* spec, uint32_t spec_cap,
+                   bool* io_err)
+{
+    if (io_err != nullptr) *io_err = false;
+    if (NVMe_Controller::node_array == nullptr ||
+        NVMe_Controller::controllers_count == 0) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+        NVMe_Controller* c = NVMe_Controller::node_array[i].controller;
+        if (c == nullptr) continue;
+        for (uint32_t j = 0; j < c->get_ns_count(); ++j) {
+            kblk::gendisk* d = c->get_gendisk(j);
+            if (d == nullptr) continue;
+
+            char win_name[32];
+            copy_str(win_name, sizeof(win_name), d->name());
+
+            // 整盘窗口
+            switch (probe_window_uuid(d, 0, d->capacity_lbas(), win_name, want)) {
+            case uuid_probe::match:
+                copy_str(spec, spec_cap, d->name());
+                return true;
+            case uuid_probe::io_error:
+                if (io_err != nullptr) *io_err = true;
+                break;
+            default:
+                break;
+            }
+
+            // GPT 分区窗口
+            kblk::block_device whole = d->whole();
+            kblk::gpt::table table{};
+            kblk::status gst = kblk::status::ok;
+            if (!kblk::gpt::parse(whole, table, gst)) continue;
+            for (uint32_t k = 0; k < table.count; ++k) {
+                const kblk::gpt::entry& e = table.entries[k];
+                if (e.last_lba < e.first_lba) continue;
+                const uint64_t nr = e.last_lba - e.first_lba + 1;
+                set_text(win_name, sizeof(win_name), "%sp%u", d->name(),
+                         (unsigned)e.index);
+                switch (probe_window_uuid(d, e.first_lba, nr, win_name, want)) {
+                case uuid_probe::match:
+                    set_text(spec, spec_cap, "%sp%u", d->name(),
+                             (unsigned)e.index);
+                    return true;
+                case uuid_probe::io_error:
+                    if (io_err != nullptr) *io_err = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 const char* rc_name(int rc)
@@ -322,6 +456,47 @@ volume_slot* volume_by_index(uint32_t index)
     return &g_slots[index];
 }
 
+hold_owner volume_hold_owner(const volume_slot* slot)
+{
+    return (slot == nullptr) ? hold_owner::none : slot->hold;
+}
+
+hold_result volume_hold(char letter, hold_owner who)
+{
+    if (who == hold_owner::none) return hold_fail("bad_owner");
+
+    volume_slot* slot = nullptr;
+    if (!volume_by_letter(letter, &slot)) return hold_fail("volume_gone");
+    if (slot->hold == who) {                       // 幂等
+        hold_result r{}; r.ok = true; return r;
+    }
+    if (slot->hold != hold_owner::none) {
+        return hold_fail_detail("volume_held", "owner=%s",
+                                hold_owner_name(slot->hold));
+    }
+    if (!volume_check_alive(slot)) return hold_fail("dead_volume");
+
+    slot->hold = who;
+    hold_result r{}; r.ok = true; return r;
+}
+
+hold_result volume_release(char letter, hold_owner who)
+{
+    if (who == hold_owner::none) return hold_fail("bad_owner");
+
+    volume_slot* slot = nullptr;
+    if (!volume_by_letter(letter, &slot)) return hold_fail("volume_gone");
+    if (slot->hold == hold_owner::none) {           // 幂等
+        hold_result r{}; r.ok = true; return r;
+    }
+    if (slot->hold != who) {
+        return hold_fail_detail("volume_held", "owner=%s",
+                                hold_owner_name(slot->hold));
+    }
+    slot->hold = hold_owner::none;
+    hold_result r{}; r.ok = true; return r;
+}
+
 bool volume_check_alive(volume_slot* slot)
 {
     if (slot == nullptr || slot->state == vol_state::free) return false;
@@ -357,6 +532,15 @@ const char* vol_state_name(vol_state s)
     case vol_state::free:    return "free";
     case vol_state::mounted: return "mounted";
     case vol_state::dead:    return "dead";
+    }
+    return "?";
+}
+
+const char* hold_owner_name(hold_owner who)
+{
+    switch (who) {
+    case hold_owner::none:       return "none";
+    case hold_owner::kshell_log: return "kshell_log";
     }
     return "?";
 }
@@ -600,6 +784,7 @@ mount_result mount_volume(const char* spec, char want_letter)
     slot->capacity_lbas = nr;
     slot->lbs = lbs;
     slot->open_handles = 0;
+    slot->hold = hold_owner::none;
     slot->letter = (char)('A' + idx);
     slot->state = vol_state::mounted;
 
@@ -607,6 +792,30 @@ mount_result mount_volume(const char* spec, char want_letter)
     ok.ok = true;
     ok.letter = slot->letter;
     return ok;
+}
+
+mount_result mount_volume_by_uuid(const char* uuid_text, char want_letter)
+{
+    uint8_t want[16];
+    if (uuid_text == nullptr || uuid_text[0] == '\0' ||
+        !uuid::parse_text(uuid_text, want) || uuid::is_zero(want)) {
+        return fail_detail("bad_uuid", "want canonical 8-4-4-4-12");
+    }
+    if (NVMe_Controller::node_array == nullptr ||
+        NVMe_Controller::controllers_count == 0) {
+        return fail("no_ctrl");
+    }
+
+    char spec[40];
+    bool io_err = false;
+    if (!scan_for_uuid(want, spec, sizeof(spec), &io_err)) {
+        if (io_err) return fail_detail("probe_io", "uuid scan read failed");
+        return fail_detail("no_such_uuid", "%s", uuid_text);
+    }
+
+    // 命中之后复用完整挂载顺序（几何 → 重叠 → 字母 → 容量 → pin → probe → entity）。
+    // 这里会再读一次 SB；只读、无副作用，换取的是一份挂载逻辑而不是两份。
+    return mount_volume(spec, want_letter);
 }
 
 umount_result umount_letter(char letter, bool force)
@@ -618,15 +827,24 @@ umount_result umount_letter(char letter, bool force)
         return r;
     }
 
+    r.letter = slot->letter;
+    copy_str(r.win_name, sizeof(r.win_name), slot->win_name);
+
+    /* 外部租约：普通卸载与 --force 都拒绝（v2.2 D13）。即使卷已 dead，
+     * 也要先由持有者 release，否则清场会把日志侧正在用的对象拆掉。 */
+    if (slot->hold != hold_owner::none) {
+        set_reason(r.reason, sizeof(r.reason), "volume_held");
+        set_text(r.detail, sizeof(r.detail), "owner=%s",
+                 hold_owner_name(slot->hold));
+        return r;
+    }
+
     /* 控制器掉线：卷已不可 I/O；只允许 --force 清场（草案 §4.2 第 6 条）。 */
     const bool alive = volume_check_alive(slot);
     if (!alive && !force) {
         set_reason(r.reason, sizeof(r.reason), "dead_volume");
         return r;
     }
-
-    r.letter = slot->letter;
-    copy_str(r.win_name, sizeof(r.win_name), slot->win_name);
 
     const uint32_t vol_index = (uint32_t)(letter - 'A');
 

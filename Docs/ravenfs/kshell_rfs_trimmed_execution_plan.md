@@ -72,15 +72,16 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 
 ```
 [INFO] rfs_trimmed mount: ok letter=%c win=%s label=%s uuid=%s lbs=%u lbas=%llu
+[INFO] rfs_trimmed mount_uuid: ok letter=%c win=%s label=%s uuid=%s lbs=%u lbas=%llu
 [INFO] rfs_trimmed umount: ok letter=%c win=%s
 [INFO] rfs_trimmed umount: open handle=%llu vol=%c path=%s
 [INFO] rfs_trimmed umount: open ... (%u more)
 [INFO] rfs_trimmed umount: force closed=%u failed=%u
-[INFO] rfs_trimmed vol: %c win=%s label=%s uuid=%s handles=%u state=%s
+[INFO] rfs_trimmed vol: %c win=%s label=%s uuid=%s handles=%u hold=%s state=%s
 [INFO] rfs_trimmed open: ok handle=%llu vol=%c win=%s d_ino=%llu path=%s size=%lld
 [INFO] rfs_trimmed close: ok handle=%llu
 [INFO] rfs_trimmed handles: open=%u
-[INFO] rfs_trimmed handles: handle=%llu vol=%c path=%s
+[INFO] rfs_trimmed handles: handle=%llu vol=%c hold=%s path=%s
 [INFO] rfs_trimmed stat: handle=%llu vol=%c path=%s d_ino=%llu size=%lld cursor=%lld state=%s
 [INFO] rfs_trimmed read: ok handle=%llu bytes=%lld
 [INFO] rfs_trimmed pread: ok handle=%llu bytes=%lld
@@ -171,6 +172,23 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 | TCG | `RESULT=KSHELL`（`--tag rfs-m1`） |
 | 复核 | 无 blocker；已修 M-1（list 非 READY 不发 I/O）、M-2（rfs_volume 拆分）、m-1（双层 `[ERROR]`）、m-2（`bad_letter`）、m-3（GPT reason）、m-6（大小写 P） |
 | 栈 | **事故与更正（2026-11-07）**：16 KiB 栈在 mount 链上触底，最初按 E8 把 kshell 临时加到 64 KiB；设计方指出应先查“哪个分配没做对”，并明确块暂存应走 `platform_dma_alloc` 而非 `new[]`/栈。复核结论：`stack_alloc(4)` 账目正确（4 页可用 + 1 页 guard，CR2 恰在 guard 末字节 = 真的用满 16 KiB）；真正错的是 `rfs::inode_read/inode_write` 的 8 KiB inode 片放在栈上。改为 `io::piece_`（DMA）后 E8 撤回，kshell 恢复 16 KiB。 |
+
+### 4.5 v2.2 机制增量（mount_uuid / 租约 / 句柄钉）
+
+| ID | 前置 | 命令/动作 | 期望 |
+|---|---|---|---|
+| V22-01 | 干净启动 | `rfs_trimmed mount_uuid <rfs-kernel 的 UUID>` (C) | `ok letter=A win=nvme4n1 label=kernel_log uuid=<同一 UUID>` |
+| V22-02 | V22-01 | `rfs_trimmed vol` | 该行带 `hold=none` |
+| V22-03 | V22-01 | 同 UUID 再挂 | `already_mounted`；零副作用 |
+| V22-04 | 干净 | `mount_uuid 11111111-1111-4111-8111-111111111111` | `no_such_uuid` |
+| V22-05 | 干净 | `mount_uuid not-a-uuid` | `bad_uuid`；不弹二次确认前就拒绝 |
+| V22-06 | 已挂 | `mount_uuid <uuid> as Z:` | `letter=Z`（显式字母仍生效） |
+| V22-07 | 持租约（由日志层/测试钩子置位） | `umount X:` 与 `umount X: --force` | 均 `volume_held (owner=kshell_log)`；`vol` / `pin` 不变 |
+| V22-08 | 持租约 + 钉句柄 | `close <h>` | `handle_held (owner=kshell_log)`；句柄仍在 `handles` |
+| V22-09 | release 后 | `umount X:` | `ok`；`vol` 少一行；`pin` 减 1 |
+
+> V22-07/08 在日志层落地前没有 CLI 入口；本轮先随日志层 S2 的联调用例一起跑，
+> 不阻塞 V22-01–06（机制本体已可编译 + TCG 冒烟）。
 
 ---
 

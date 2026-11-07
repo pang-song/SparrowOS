@@ -28,6 +28,15 @@ enum class vol_state : uint8_t {
 constexpr uint32_t kMaxLetters = 26;
 constexpr uint32_t kMaxMountedVolumes = 4;
 
+/// 外部租约持有者（草案 v2.2 D13）。0 = 无租约；新增消费者必须在此登记，
+/// 不允许在调用点写魔数。`vol` / `handles` 输出用 hold_owner_name()。
+enum class hold_owner : uint8_t {
+    none = 0,
+    kshell_log = 1,
+};
+
+const char* hold_owner_name(hold_owner who);
+
 /// 一个盘符槽。字段口径见草案 §4.1；存储数组保证 kfs_blkdev / entity 的
 /// 生命周期不依赖全局构造函数。
 struct volume_slot {
@@ -49,6 +58,7 @@ struct volume_slot {
     char       label[49];           ///< SB volume_name（截断）
     char       uuid[37];            ///< SB uuid 规范文本 8-4-4-4-12
     uint32_t   open_handles;        ///< 该卷当前打开的句柄数（umount 门禁）
+    hold_owner hold;                ///< 外部租约；非 none 时 umount（含 --force）拒绝
 
     /**
      * 挂载时钉住的控制器（try_pin_fs / unpin_fs / get_state 的同一身份）。
@@ -117,6 +127,14 @@ struct umount_result {
     uint32_t failed_closes  = 0; ///< --force 中 close 失败条数（entity 析构兜底提交）
 };
 
+/// 卷租约操作结果（v2.2 D13）。失败 reason：bad_owner / volume_gone /
+/// dead_volume / volume_held（detail 带 owner）。
+struct hold_result {
+    bool ok = false;
+    char reason[40] = {};
+    char detail[128] = {};
+};
+
 /**
  * 挂载一个窗口。
  * @param spec   设备选择器原文：`<gendisk>` 或 `<gendisk>p<N>`（已 NUL 结尾）
@@ -129,6 +147,26 @@ mount_result mount_volume(const char* spec, char letter);
 
 /// 卸载盘符。有打开句柄时普通卸载拒绝（handles_open）；`force` 先 close 全部
 /// 句柄再析构 entity。dead 卷只允许 `force`（普通卸载报 dead_volume）。
+/// **有外部租约时一律拒绝（含 force），reason=volume_held**（v2.2 D13）。
 umount_result umount_letter(char letter, bool force);
+
+/**
+ * 按 RavenFS volume UUID 挂载（v2.2 D14）。
+ * 枚举顺序与 list 一致（控制器 → namespace → 整盘 / GPT 分区窗口）；
+ * 每个候选只读 probe SB，命中后复用 mount_volume() 的完整挂载顺序。
+ * 失败 reason：bad_uuid（文本非法/全零）/ no_ctrl / no_such_uuid /
+ * probe_io（扫描期 DMA 或读盘失败）/ 以及 mount_volume 的其余 reason。
+ */
+mount_result mount_volume_by_uuid(const char* uuid_text, char letter = 0);
+
+/// 取卷租约。who 不得为 none；同 owner 重复取 = 幂等成功；不同 owner → volume_held。
+/// 卷不存在 / dead → volume_gone / dead_volume。租约只挡 umount，不挡读写。
+hold_result volume_hold(char letter, hold_owner who);
+
+/// 放卷租约。who 必须是当前 owner（否则 volume_held）；未持有 = 幂等成功。
+hold_result volume_release(char letter, hold_owner who);
+
+/// 只读查询；slot 为空返回 none。
+hold_owner volume_hold_owner(const volume_slot* slot);
 
 } // namespace rfs_trimmed

@@ -1,6 +1,8 @@
-# kshell `rfs_trimmed` 文件系统测试命令 — 设计草案 v2.1
+# kshell `rfs_trimmed` 文件系统测试命令 — 设计草案 v2.2
 
-> 状态：**draft**（2026-11-07 立 v1；v2 按设计方审核意见修订；v2.1 拍板 P3/P10）
+> 状态：**draft**（2026-11-07 立 v1；v2 按设计方审核意见修订；v2.1 拍板 P3/P10；
+> v2.2 按设计方 2026-11-07 反馈新增**卷租约 / 句柄钉 / `mount_by_uuid`** 三项机制，
+> 以支撑 kernel 日志层复用本命令的盘符与句柄表）
 > 定位：**S1「fs 验证脚手架」的命令面**（见 `kernel_rfs_logging_requirements_draft.md` §3）。
 > 不做什么：不做 VFS / 路径树 / 挂载点 / 权限 / 并发；不做日志落盘；不改 RavenFS 算法。
 > 真值边界：盘面结构 / 布局在 `../ravenfs/`；驱动契约在
@@ -25,6 +27,9 @@
 | **D10**（v2） | **挂载目标 = `block_device` 窗口**：一块盘上可能有多个 RavenFS 分区，也存在 RavenFS 占满整盘的情况，两种都必须能挂。 |
 | **D11**（v2.1） | **盘符空间按命令隔离**：`rfs_trimmed` 自己的 26 个字母，与将来 FAT / rfs 完全体等命令的 26 个字母**互不共享、互不冲突**。主命令名一眼可分，作用域就是命令名。 |
 | **D12**（v2.1） | **设备选择器只有两种拼法**：`<gendisk>`（整盘）与 `<gendisk>p<N>`（GPT 分区）。不接受别名/模糊匹配。 |
+| **D13**（v2.2） | **卷租约 / 句柄钉**：外部消费者（当前只有 `kshell_log`）可以 `volume_hold()` / `handle_hold()`；被持有的卷 `umount`（含 `--force`）拒绝，被钉的句柄 `close` 拒绝。租约的取得与释放属**消费者策略**，本命令只提供机制与诊断可见性。 |
+| **D14**（v2.2） | **`mount_by_uuid` 机制**：按 RavenFS volume UUID 找窗口并挂载，**全内核只有这一份实现**；消费者不再自己枚举 gendisk / GPT / 读 SB。 |
+| **D15**（v2.2） | **契约边界不变**：`rfs_trimmed` 仍只是 FS 测试脚手架；日志层复用它的 `state`/`handles`，但"何时挂载/卸载、何时 drain"由 kshell 日志策略决定（见 `kernel_rfs_logging_requirements_draft.md` D15）。 |
 
 ---
 
@@ -229,6 +234,7 @@ struct volume_slot {
     kfs_blkdev*         dev;        // 适配器；placement new 到槽内存储
     ravenfs_entity_t*   fs;         // placement new 到槽内存储
     uint32_t   open_handles;        // 该卷当前打开的句柄数（umount 门禁）
+    uint8_t    hold_owner;          // 0=无租约；1=kshell_log（有租约时 umount 拒绝）
 };
 ```
 
@@ -247,11 +253,38 @@ struct volume_slot {
    DMA scratch + SB/位图窗 + 句柄表；26 个字母只是命名池，不是内存预算。
 5. `umount` 有打开句柄 → 拒绝并列出句柄（`--force` 语义见 §14 P6）。
 6. 卷处于 `dead`（控制器掉线）→ 只允许 `umount --force`（尽力 close + sync 失败容忍）。
+7. **有租约的卷不允许卸载**（D13）：普通与 `--force` 都拒绝，reason `volume_held`，
+   detail 带 owner 名（如 `owner=kshell_log`）。`--force` 不能覆盖外部租约——它只覆盖
+   "本命令自己打开的句柄"。
+8. 有租约的卷仍可正常读写；租约只挡"卸载"和"关闭被钉句柄"，不影响 `read/write/sync`。
 
 ### 4.3 为什么盘符不是身份
 
 盘符是**会话命名**（给人用），不写盘、不持久化、重启即失效。
 卷身份仍是 SB 里的 UUID；显示 UUID 只是便于人眼比对（机器专属真值归 `real_mechain_test`）。
+
+### 4.4 按 UUID 挂载（v2.2 机制，D14）
+
+```cpp
+// 返回与 mount_volume 同构；成功时盘符/窗口名/几何都从实际命中窗口来。
+mount_result mount_volume_by_uuid(const char* uuid_text, char letter = 0);
+```
+
+语义：
+
+1. 枚举顺序与 `list` 完全一致（控制器序 → 命名空间序 → 整盘 / GPT 分区窗口）；
+2. 每个候选**只读** probe SB（不写、不建目录），UUID 文本按规范格式比较 16 字节；
+3. 命中后复用 `mount_volume()` 的完整挂载顺序（几何 → 重叠 → 字母 → 容量 → pin →
+   entity 构造），**不另写一份挂载逻辑**；
+4. 无命中 → `no_such_uuid`；多个命中 → 取枚举序第一个并在 detail 标 `first_of=N`
+   （正常盘面不该出现，出现要能看见）；
+5. 只读 probe 仍遵守 §7.2 的失败 reason（`probe_io` / `probe_magic` / `unsupported_lbs`）；
+6. 消费者侧（kshell_log）在调用前先做配置层守卫：目标 UUID == panic 目标 → 不调用。
+
+**为什么不是主命令**：它不是给人日常敲的动词，是给日志层用的机制入口；`mount <dev>`
+仍是主路径，不增加 `mount --uuid` 语法（避免两套选择器）。S1 期保留一个**诊断动词**
+`rfs_trimmed mount_uuid <uuid> [as X:]`，专门让 CI 在日志层上线前把这个机制测绿；
+S2 冷却后可下架（下架不影响 `mount_volume_by_uuid` 的机制身份）。
 
 ---
 
@@ -277,6 +310,7 @@ struct handle_slot {
     uint32_t generation;
     bool     in_use;
     uint8_t  vol;               // volume_slot 下标（0..25）
+    uint8_t  hold_owner;        // 0=无钉；1=kshell_log（close 拒绝）
     living_file_t file;         // ★ entity.open 的结果，原样保存
     char     path[192];         // 打开时的卷内绝对路径快照（诊断/回显）
 };
@@ -292,15 +326,22 @@ struct handle_slot {
 4. 句柄**不带**别的动词状态：`lseek` 只调用 `entity.lseek()`，游标住在 entity 的
    文件表里（`file_t::cursor`），kshell 不另存副本（避免两份游标分叉）。
 5. 句柄表 **1024 项、所有盘符共用**；满了 → `handle_table_full`，不扩容。
+6. **被钉句柄**（`hold_owner != 0`）只有持有者能关：命令面 `close` 报 `handle_held`；
+   `handles` 输出带 `hold=` 字段，便于人眼确认日志句柄在哪。
 
 ### 5.3 生命周期
 
 ```
 open  → 若 slot 空闲: generation++ (从 1 起) → 入表 → 返回 handle
-close → entity.close(file) → 清槽（in_use=false）→ 卷 open_handles--
-umount(卷) → 先拒绝（有句柄）；--force 时逐个 close → 再析构 entity → unpin
-控制器 DEAD → 句柄保留为"不可用"（动词一律报 dead_volume），umount --force 清场
+close → 若 hold_owner != 0: 拒绝（handle_held）；否则 entity.close(file) → 清槽 → 卷 open_handles--
+umount(卷) → 有租约直接拒绝（volume_held，含 --force）；否则先拒有句柄；--force 逐个 close → 再析构 entity → unpin
+控制器 DEAD → 句柄保留为"不可用"（动词一律报 dead_volume）；有租约时 umount --force 仍拒绝
 ```
+
+- `handles_close_vol()` **跳过** `hold_owner != 0` 的槽，并计入 `failed_closes`；
+  调用方（umount --force）遇到租约根本不会走到这里。
+- 租约/钉的 owner 编号由 `rfs_trimmed` 定义（当前 `0=none`、`1=kshell_log`）；
+  新消费者必须先在表里登记 owner，不允许直接写魔数。
 
 ---
 
@@ -323,8 +364,9 @@ umount(卷) → 先拒绝（有句柄）；--force 时逐个 close → 再析构
 | 动词 | 语法 | 语义 | 写盘 | 需确认 |
 |---|---|---|---|---|
 | `list` | `rfs_trimmed list` | 控制器 → gendisk → 窗口（整盘 / 各 GPT 分区）全景：状态 / 名字 / lbs / 容量 / 可挂否 / 已挂盘符 | — | 否 |
-| `vol` | `rfs_trimmed vol` | 已挂载卷表：盘符 / 窗口名 / 整盘名+分区 / label / uuid / 句柄数 | — | 否 |
+| `vol` | `rfs_trimmed vol` | 已挂载卷表：盘符 / 窗口名 / 整盘名+分区 / label / uuid / 句柄数 / **租约 owner** | — | 否 |
 | `mount` | `rfs_trimmed mount <dev> [as X:]` | 可挂闸门 → probe SB（只读）→ pin 控制器 → placement new entity | ✅（挂载会写 SB 时间戳） | **是** |
+| `mount_uuid` | `rfs_trimmed mount_uuid <uuid> [as X:]` | 按 volume UUID 枚举窗口 → 命中后走 `mount` 同一顺序；无命中 `no_such_uuid`（S1 诊断动词，v2.2） | ✅ | **是** |
 | `umount` | `rfs_trimmed umount <X:> [--force]` | close 门禁 → entity 析构（提交 + sync）→ unpin → 回收盘符 | ✅ | **是** |
 | `open` | `rfs_trimmed open <X:path>` | `entity.open()`；**存在则打开、不存在则创建**（见 §14 P4） | ✅（创建时） | **是** |
 | `close` | `rfs_trimmed close <h>` | `entity.close()` → 释放句柄 | ✅ | 否 |
@@ -338,7 +380,7 @@ umount(卷) → 先拒绝（有句柄）；--force 时逐个 close → 再析构
 | `mkdir` | `rfs_trimmed mkdir <X:path>` | `entity.mkdir()`（幂等） | ✅ | 否（幂等且不删数据） |
 | `sync` | `rfs_trimmed sync <X:>` | `entity.sync()`（位图 → fr 快照 → SB → flush） | ✅ | 否 |
 | `stat` | `rfs_trimmed stat <h>` | 打印 path / d_ino / 当前游标 / 文件大小 / 卷状态 | — | 否 |
-| `handles` | `rfs_trimmed handles` | 句柄表快照（handle / 盘符 / 路径 / 卷） | — | 否 |
+| `handles` | `rfs_trimmed handles` | 句柄表快照（handle / 盘符 / 路径 / 卷 / **钉 owner**） | — | 否 |
 
 `stat` 的 size 实现：`cur = lseek(h,0,cur)` → `size = lseek(h,0,end)` →
 `lseek(h,cur,set)`（entity 没有 statfs/stat 接口，v0 用游标换算；**会短暂改动游标**，
@@ -404,7 +446,8 @@ free ─────────► mounted ────────────
 | reason | 触发 |
 |---|---|
 | `no_ctrl` | `node_array == nullptr` / 空表 |
-| `bad_device_spec` | 选择器不是 `<gendisk>` 或 `<gendisk>p<N>`（不做模糊匹配） |
+| `bad_device_spec` | 选择器不是 `<gendisk>` 或 `<gendisk>p<N>`（不做模糊匹配）；或 `mount_uuid` 的字母参数非法 |
+| `bad_uuid` | `mount_uuid` 的 UUID 文本不是规范 8-4-4-4-12 或为全零（v2.2） |
 | `no_such_disk` | 选择器的整盘名在枚举里找不到 |
 | `no_such_part` | 指定了 `pN`，但 GPT 里没有该项 |
 | `bad_gpt` | GPT 头/项数组结构非法或 CRC 不匹配 |
@@ -419,6 +462,8 @@ free ─────────► mounted ────────────
 | `probe_io` | 读窗口 SB 失败（附 `blk::status`） |
 | `probe_magic` / `probe_version` | SB magic / version 不符（附读到的值） |
 | `mount_rc_<NAME>` | entity 构造返回正数 `RC_ERR_*`，原名透传 |
+| `no_such_uuid` | `mount_volume_by_uuid` 枚举完所有窗口都没有该 UUID（v2.2） |
+| `volume_held` | 目标卷有外部租约（`hold_owner != 0`）；`umount` 普通/`--force` 都拒绝，detail 带 owner（v2.2） |
 
 失败必须**零副作用**：不占盘符、不占句柄、不放着 pin、不留半构造对象（槽清零）。
 
@@ -438,6 +483,7 @@ free ─────────► mounted ────────────
 | `handle_table_full` | 1024 槽全占（不扩容；open 刚拿到的 entity 句柄会立刻 close） |
 | `handles_open` | 普通 `umount` 时该卷仍有打开句柄；`detail = count=N`，命令层另行列前几个句柄 |
 | `rc_<NAME>` | entity 返回负 `RC_ERR_*`，取符号名（复用 `rc_name`），如 `rc_BUSY` |
+| `handle_held` | 句柄被外部钉住（`hold_owner != 0`），`close` 拒绝；detail 带 owner（v2.2） |
 
 `stat` 的 size 不是 FS 提供的新接口：`cur = lseek(h,0,cur)` →
 `size = lseek(h,0,end)` → `lseek(h,cur,set)` 还原游标；任一步失败打 `rc_<NAME>`，
@@ -468,6 +514,17 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 命令层职责退化为**可读性**：`nvme offline` 被拒时打印
 `refused: FS still mounted (pin=N); umount it first, nothing was torn down`。
 `nvme list` 增加 `pin` 列，CI 直接断言计数。
+
+**租约 ≠ pin（v2.2）**：两把锁在不同层，不能互相替代——
+
+| | pin（`fs_pin_count`） | 租约（`hold_owner`） |
+|---|---|---|
+| 层 | 驱动 / 控制器 | 命令会话 / 卷表 |
+| 挡什么 | `nvme offline` / `nvme shutdown` 拆除设备 | `rfs_trimmed umount`（含 `--force`） |
+| 谁释放 | `umount` 最后一步 `unpin_fs()` | 持有者显式 `volume_release()` |
+
+日志层的正确姿势：挂载成功后先 `volume_hold`，再开文件；关机收尾先 drain/commit，
+**先 release 再 umount**；`nvme` 的拆除由 umount 内部的 unpin 自然放行。
 
 驱动侧完整顺序（pin 侧二次读状态、拆除侧 CAS 后复查）见
 `Docs/Drivers/NVMe/ctrl_lifecycle_draft.md` §3.4 —— 本文不重复，只引用。
@@ -518,6 +575,9 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 | **TR-14** | 单次 I/O ≤ `kIoBytes`（64 KiB，BSS 静态缓冲）；超出报 `too_large`。 |
 | **TR-15** | 命令可被 kshell CI 无人工驱动（纯文本输入/输出，无交互式补全依赖）。 |
 | **TR-16**（v2） | 状态表属于本命令：不引入系统级 FS registry；新 FS 命令自带独立表。 |
+| **TR-17**（v2.2） | 提供 `mount_volume_by_uuid()`；按 UUID 找窗口/读 SB 只允许这一份实现，挂载顺序复用 `mount_volume()`。 |
+| **TR-18**（v2.2） | 提供卷租约 `volume_hold/release` 与句柄钉 `handle_hold/release`；有租约的 `umount`（含 `--force`）必须拒绝，被钉句柄的 `close` 必须拒绝。 |
+| **TR-19**（v2.2） | 租约/钉状态必须在 `vol` / `handles` 输出里可见（owner 名，不输出魔数）。 |
 
 ---
 
@@ -541,6 +601,9 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 | A14 | 掉线语义 | 强制把控制器置非 READY（测试钩子/后续手段）→ 卷 `dead`，动词拒绝且无越界访问 |
 | A15 | CI 可跑 | 上述用例写成 `Tools/kshell-ci` 命令清单，全绿 |
 | A16 | 内存 | 挂 1 卷 / 挂 4 卷各一次 `meminfo`，增量与 §4.2 的预估同量级 |
+| A17 | 按 UUID 挂载（v2.2） | `mount_volume_by_uuid` 命中唯一卷 → 得到盘符；无命中 → `no_such_uuid`；坏 SB → 对应 probe reason；全程只读探测 |
+| A18 | 卷租约 / 句柄钉（v2.2） | 持租约后 `umount X:` 与 `umount X: --force` 均 `volume_held`；钉住句柄后 `close` → `handle_held`；release 后两者恢复 |
+| A19 | 拒绝零副作用（v2.2） | 被租约拒绝的 umount 不关句柄、不动 entity、unpin 计数不变；`vol` / `nvme list` 前后一致 |
 
 ---
 
@@ -597,11 +660,14 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 
 ---
 
-## 16. 与日志草案（v7）的衔接
+## 16. 与日志草案（v7.2）的衔接
 
-- 本文件 = **S1**。S1 的门槛是 §12 的 A1–A16 全绿 + 冷却。
-- 冻结后只把 `ravenfs_entity_t` 的调用子集收成 `rfs_log_backend`（open/append/sync/close），
-  **日志层不 include 本文件的命令层**；命令层可以继续留着做诊断。
+- 本文件 = **S1**。S1 的门槛是 §12 的 A1–A19 全绿 + 冷却。
+- 冻结后只把 `ravenfs_entity_t` 的调用子集收成 `rfs_log_backend`（open/append/sync/close）。
+- **日志层复用本文件的 `state` / `handles`（D13/D15）**：日志卷占一个盘符、日志文件占一个
+  句柄、两者挂租约/钉；但**不调用命令层的动词 handler、不依赖文本输出格式**。
+  换言之：共享的是机制与表，不是 CLI 语义。
+- 按 UUID 找卷走 `mount_volume_by_uuid()`（D14），日志层不复制枚举/probe。
 - 本文件的 `kfs_blkdev` 与 `rfs_platform_kernel` 是两者共用的地基 —— 所以它们必须
   先于日志层稳定，这也正是"先脚手架后固化"的意义。
 
@@ -613,4 +679,4 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 |---|---|
 | 2026-11-07 | v1 立文：定 `rfs_trimmed` 单顶层命令 + 动词分派；盘符 A–Z；u64 句柄（generation+slot）；盘符表/句柄表；四前置件；`nvme offline` 互锁；M0–M8 里程碑。 |
 | 2026-11-07 | **v2 按设计方审核意见**：①取消"单例"措辞——26 盘符 / 1024 句柄是本**命令**的配额，所有盘符共用一张句柄表；状态归属命令，未来 FAT / rfs 完全体各自独立一套（D9/§4.0/TR-16/P10/R10）；②挂载目标从"gendisk 整盘"改为 **`block_device` 窗口**——支持整盘 RavenFS 与同盘多分区，新增 `pN` 选择器、GPT 枚举、窗口重叠拒绝（D10/§1.2/§4.2/§6.3/TR-05/§7.2/A4/A5/R8/R9）。 |
-| 2026-11-07 | **v2.1 拍板**：P10 定为 D11——盘符空间按命令隔离，各命令 26 个字母独立不共享；P3 定为 D12——选择器只用 `<gendisk>` / `<gendisk>p<N>`，不接受别名或只给分区号，非法即 `bad_device_spec`。 |
+| 2026-11-07 | **v2.2 拍板 + 机制落地**：①`rfs_trimmed` 提供卷租约 `volume_hold/release` 与句柄钉 `handle_hold/release`；有租约的 `umount`（含 `--force`）报 `volume_held`，被钉句柄的 `close` 报 `handle_held`（D13）；②新增 `mount_volume_by_uuid()` 机制，并在 S1 期保留诊断动词 `rfs_trimmed mount_uuid <uuid> [as X:]`（D14）；③`vol` / `handles` 输出新增 `hold=` 字段（TR-19）；④新增验收 A17–A19 与执行计划 §4.5（V22-01–09）。 |

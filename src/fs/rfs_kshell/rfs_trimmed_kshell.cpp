@@ -363,9 +363,10 @@ void cmd_vol(exec_log_slice& out)
         if (s.state == vol_state::free) continue;
         out.print(klog::level::INFO,
                   "rfs_trimmed vol: %c win=%s label=%s uuid=%s "
-                  "handles=%u state=%s\n",
+                  "handles=%u hold=%s state=%s\n",
                   s.letter, s.win_name, s.label, s.uuid,
-                  (unsigned)s.open_handles, vol_state_name(s.state));
+                  (unsigned)s.open_handles, hold_owner_name(s.hold),
+                  vol_state_name(s.state));
     }
 }
 
@@ -436,6 +437,79 @@ KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
     }
     out.print(klog::level::INFO,
               "rfs_trimmed mount: ok letter=%c win=%s label=%s uuid=%s "
+              "lbs=%u lbas=%llu\n",
+              s->letter, s->win_name, s->label, s->uuid,
+              (unsigned)s->lbs, (unsigned long long)s->capacity_lbas);
+    return KURD_t{};
+}
+
+// ── mount_uuid：按 UUID 挂载（S1 诊断动词，供日志层上线前验证 D14）────────
+KURD_t cmd_mount_uuid(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "rfs_trimmed mount_uuid: usage: rfs_trimmed mount_uuid "
+                  "<uuid> [as X:]\n");
+        return KURD_t{};
+    }
+
+    char uuid_text[64];
+    if (!copy_token(line->tokens[2], uuid_text, sizeof(uuid_text))) {
+        out.print(klog::level::ERROR,
+                  "rfs_trimmed mount_uuid: %.40s: bad_uuid\n",
+                  line->tokens[2].str);
+        return KURD_t{};
+    }
+
+    char letter = 0;
+    if (line->token_count >= 4) {
+        if (!tok_is(line->tokens[3], "as") || line->token_count < 5) {
+            out.print(klog::level::ERROR,
+                      "rfs_trimmed mount_uuid: usage: rfs_trimmed mount_uuid "
+                      "<uuid> [as X:]\n");
+            return KURD_t{};
+        }
+        if (!parse_letter_token(line->tokens[4], &letter)) {
+            out.print(klog::level::ERROR,
+                      "rfs_trimmed mount_uuid: %.8s: bad_device_spec "
+                      "(want letter X:)\n",
+                      line->tokens[4].str);
+            return KURD_t{};
+        }
+        if (line->token_count > 5) {
+            out.print(klog::level::ERROR,
+                      "rfs_trimmed mount_uuid: usage: rfs_trimmed mount_uuid "
+                      "<uuid> [as X:]\n");
+            return KURD_t{};
+        }
+    }
+
+    if (!kshell_v2::confirm_subcommand("rfs_trimmed mount_uuid")) {
+        return KURD_t{};
+    }
+
+    mount_result r = mount_volume_by_uuid(uuid_text, letter);
+    if (!r.ok) {
+        if (r.detail[0] != '\0') {
+            out.print(klog::level::ERROR,
+                      "rfs_trimmed mount_uuid: %s: %s (%s)\n",
+                      uuid_text, r.reason, r.detail);
+        } else {
+            out.print(klog::level::ERROR,
+                      "rfs_trimmed mount_uuid: %s: %s\n",
+                      uuid_text, r.reason);
+        }
+        return KURD_t{};
+    }
+
+    const volume_slot* s = slot_for_letter(r.letter);
+    if (s == nullptr) {
+        out.print(klog::level::ERROR,
+                  "rfs_trimmed mount_uuid: %s: volume_gone\n", uuid_text);
+        return KURD_t{};
+    }
+    out.print(klog::level::INFO,
+              "rfs_trimmed mount_uuid: ok letter=%c win=%s label=%s uuid=%s "
               "lbs=%u lbas=%llu\n",
               s->letter, s->win_name, s->label, s->uuid,
               (unsigned)s->lbs, (unsigned long long)s->capacity_lbas);
@@ -616,6 +690,14 @@ KURD_t cmd_close(const line_t* line, exec_log_slice& out)
     volume_slot* vs = nullptr;
     if (!fetch_handle(out, "close", sel, h, &hs, &vs)) return KURD_t{};
 
+    /* 外部钉住的句柄只能由持有者解钉后再 close（v2.2 D13）。 */
+    if (hs->hold != hold_owner::none) {
+        out.print(klog::level::ERROR,
+                  "rfs_trimmed close: %s: handle_held (owner=%s)\n",
+                  sel, hold_owner_name(hs->hold));
+        return KURD_t{};
+    }
+
     const int rc = vs->fs->close(hs->file);
     if (rc < 0) {
         print_rc_error(out, "close", sel, rc);
@@ -638,9 +720,9 @@ void cmd_handles(exec_log_slice& out)
         const handle_slot* hs = handle_slot_at(i);
         if (hs == nullptr || !hs->in_use) continue;
         out.print(klog::level::INFO,
-                  "rfs_trimmed handles: handle=%llu vol=%c path=%s\n",
+                  "rfs_trimmed handles: handle=%llu vol=%c hold=%s path=%s\n",
                   (unsigned long long)handle_number(i, hs->generation),
-                  (char)('A' + hs->vol), hs->path);
+                  (char)('A' + hs->vol), hold_owner_name(hs->hold), hs->path);
     }
 }
 
@@ -1114,6 +1196,7 @@ void print_usage_all(exec_log_slice& out)
               "Usage: rfs_trimmed <verb> ...\n"
               "  list | vol\n"
               "  mount <gendisk>|<gendisk>p<N> [as X:] | umount <X:> [--force]\n"
+              "  mount_uuid <uuid> [as X:]   (S1 diagnostic)\n"
               "  open <X:path> | close <h> | handles | stat <h>\n"
               "  read <h> <len> | pread <h> <off> <len>\n"
               "  write <h> <len> [byte] | pwrite <h> <off> <len> [byte]\n"
@@ -1134,6 +1217,8 @@ KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
         cmd_vol(out);
     } else if (tok_is(line->tokens[1], "mount")) {
         return cmd_mount(line, out);
+    } else if (tok_is(line->tokens[1], "mount_uuid")) {
+        return cmd_mount_uuid(line, out);
     } else if (tok_is(line->tokens[1], "umount")) {
         return cmd_umount(line, out);
     } else if (tok_is(line->tokens[1], "open")) {
@@ -1171,8 +1256,8 @@ KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
 
 const kshell_v2_cmd_t g_rfs_trimmed_v2_command_table[] = {
     {"rfs_trimmed",
-     "RavenFS test scaffold <list|vol|mount|umount|open|close|handles|"
-     "stat|read|pread|write|pwrite|seek|trunc|punch|mkdir|sync>",
+     "RavenFS test scaffold <list|vol|mount|mount_uuid|umount|open|close|"
+     "handles|stat|read|pread|write|pwrite|seek|trunc|punch|mkdir|sync>",
      cmd_rfs_trimmed, command_risk_level_t::SAFE, false},
 };
 

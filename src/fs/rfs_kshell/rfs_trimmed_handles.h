@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "init/trimmed_ravenfs_driver.hpp"
+#include "rfs_trimmed_state.h"   // hold_owner（卷租约 / 句柄钉共用 owner 编号）
 
 namespace rfs_trimmed {
 
@@ -27,6 +28,7 @@ struct handle_slot {
     bool          in_use;
     uint32_t      generation;   ///< 首次分配 = 1，槽复用 +1
     uint8_t       vol;          ///< volume_slot 下标（0..25）
+    hold_owner     hold;         ///< 外部钉；非 none 时 close 拒绝（v2.2 D13）
     living_file_t file;         ///< entity.open 的返回值，原样保存
     char          path[kHandlePathMax];  ///< 打开时的卷内绝对路径快照
 };
@@ -35,6 +37,7 @@ enum class handle_state : uint8_t {
     ok = 0,
     bad,        ///< 不是合法句柄编码（0 / generation 0）
     stale,      ///< 编码合法但槽已释放或 generation 不符
+    held,       ///< 槽被别的 owner 钉住（handle_hold/release 用）
 };
 
 /// 编码一个（槽下标, 代次）为对外 u64。
@@ -60,6 +63,19 @@ handle_state handle_alloc(uint32_t slot_index, uint32_t vol,
 
 /// 释放（close 成功后调用）；无效/陈旧 handle 是 no-op。generation 不动。
 void handle_free(uint64_t h);
+
+/**
+ * 句柄钉（v2.2 D13）。被钉句柄的命令面 `close` 拒绝（handle_held）。
+ * who 不得为 none；同 owner 重复钉 = 幂等 ok；不同 owner → held；
+ * handle 非法/陈旧 → bad/stale。
+ */
+handle_state handle_hold(uint64_t h, hold_owner who);
+
+/// 解钉。who 必须是当前 owner（否则 held）；未钉 = 幂等 ok。
+handle_state handle_release(uint64_t h, hold_owner who);
+
+/// 只读查询；s 为空返回 none。
+hold_owner handle_hold_owner(const handle_slot* s);
 
 /// 某卷当前打开的句柄数。
 uint32_t handle_count_for_vol(uint32_t vol);
