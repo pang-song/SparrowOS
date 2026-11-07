@@ -7,7 +7,7 @@
 
 | 工具 | 作用 |
 |------|------|
-| `initramfs_patch_bootcfg.py` | 后补 initramfs **副本**里的 `/boot.cfg`（如 `--set kshell.frontend=3`）；`--dump` 可核对 |
+| `initramfs_patch_bootcfg.py` | 后补 initramfs **副本**里的 `/boot.cfg.blob`（如 `--set kshell.frontend=3`）；`--dump` 可核对 |
 | `run-ci.sh` | CI 启动脚本：复制 ESP + 塞补丁副本 + 起 patched QEMU（`-s -S`，gdb 桩在 :1234） |
 | `kshell_ci_driver.py` | 宿主 gdb 驱动：监听 STOP → 读输出 / 按 `req_kind` 回写命令或 yes/no |
 | （QEMU 侧）`Tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch` | 给 QEMU 加：`ioport80` 写 `0xDB`→`vm_stop`；只读能力端口 `0x0F8` |
@@ -54,8 +54,9 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 - 故 CI 全走**副本 + 专用脚本**：`run-ci.sh` 只 `cp` 人类 ESP 到 `$WORK/efi_ci.img`、只后补
   `$WORK/initramfs.ci.img`，人类工件零字节改动。
 - **前端选择键 `kshell.frontend`** 只活在 `var/boot.cfg`（本地覆盖，gitignored；默认值见
-  `configs/boot.cfg.default` → 构建期打包进 `initramfs.img`）；CI 只改镜像**副本**，不碰
-  `var/boot.cfg`，也不碰 `initramfs_config.json` 源配置——后补工具直接改**构建产物**。
+  `configs/boot.cfg.default` → 构建期打包成 `/boot.cfg.blob` 进 `initramfs.img`）；CI 只改
+  镜像**副本**，不碰 `var/boot.cfg`，也不碰 `initramfs_config.json` 源配置——后补工具直接改
+  **构建产物**里的 blob（解析 → 改键 → 重新排序打包 → 校验和自检）。
 - **双向自洽（能力门）**：人类 img(frontend=none) 跑 patched QEMU → 零变化；
   CI img(frontend=3) 跑 stock QEMU → `debug_cap` 探测 false → 降级，**绝不挂死**。
 

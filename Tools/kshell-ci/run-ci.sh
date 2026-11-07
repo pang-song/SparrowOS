@@ -52,7 +52,7 @@ command -v "$QEMU_IMG" >/dev/null 2>&1 || { echo "找不到 qemu-img: $QEMU_IMG�
 
 mkdir -p "$WORK"
 
-# ── 1) initramfs 副本 + 后补 boot_cfg（kshell.frontend=3）──
+# ── 1) initramfs 副本 + 后补 /boot.cfg.blob（kshell.frontend=3）──
 echo "[ci] 后补 initramfs 副本 ..."
 python3 "$K/Tools/kshell-ci/initramfs_patch_bootcfg.py" \
     "$K/initramfs.img" "$WORK/initramfs.ci.img" --set kshell.frontend=3
