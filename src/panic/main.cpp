@@ -343,7 +343,8 @@ extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
 
     // ── RavenFS：dump 的落点（按 bbs 交接的卷 UUID 找裸 NS 并挂载）──
     //   必须在 NVMe 之后：它消费 panic_nvme 收集到的裸 namespace 列表。
-    //   只读挂载（不写盘）；失败只降级，遗言/屏幕照旧。
+    //   数据面只读；挂载会写卷生命周期收据（Primary SB），dump 之后走卸载手续。
+    //   失败只降级，遗言/屏幕照旧。
     //   RavenFS 的 8 KiB 片缓冲/B+tree RMW 是按大栈设计的（实测挂载路径
     //   18.9 KiB、写路径更深）；大栈没建起来时显式跳过，不赌 16 KiB 装得下。
     const bool big_stack = panic_stack_big_active();
@@ -406,6 +407,24 @@ extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
     //   闸门（大栈 / 纯物理视图 / 物理窗 / 已挂载卷）都在 panic_dump 里，
     //   缺一样就只打原因并继续走 halt —— 取证路径绝不因为转储失败而掉出口。
     (void)panic_dump::run(bbs);
+
+    // ── 转储后的卸载手续 ──
+    //   顺序：dump 写盘/提交之后 → entity 析构提交兜底 + sync → mount 写干净
+    //   卸载收据（latest_umount / latest_syn 对齐 / system_mount 累计）→
+    //   platform_dma_free 把 FS 的 DMA scratch 还给 panic_pmem。
+    //   放在 halt 之前：先拿到 dump，再把账清干净；卸载失败只影响收据，不影响出口。
+    const uint64_t before_unmount_property =
+        panic_pmem_get_stats()->by_state[(unsigned)page_state_t::panic_property];
+    panic_rfs::shutdown();
+    {
+        // 只看本步归还了多少页：panic_property 里还混着 panic_nvme 的 DMA 页，
+        // 绝对值不是判据。RavenFS 的归还量 = scratch（≤1024 页）+ 4K 页(1) +
+        // 8K 片(2) [+ 位图窗口页 1，若数据面用过]；探测缓冲更早在找卷结束时就归还。
+        panic_log::printk("panic_rfs: unmounted (dma pages returned=%lu)\n",
+                          (unsigned long)(before_unmount_property -
+                                          panic_pmem_get_stats()->by_state[
+                                              (unsigned)page_state_t::panic_property]));
+    }
 
     if (panic_stack_big_active()) {
         const panic_big_stack_info* bs = panic_stack_get();

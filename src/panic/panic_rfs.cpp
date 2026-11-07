@@ -13,13 +13,18 @@
  * 自称是那个卷"，几何/位图/inode 数据面/root inode 都要靠 mount 逐项验；能挂上
  * 才说明后面 dump 写路径有可用的盘上结构。
  *
- * 只读性：mount::boot 全程只读（SB → 几何 → 位图流式自检 → inode 数据面 →
- * root inode），不写盘。真正会写盘的是 entity 析构里的 sync() —— panic 世界
- * 不析构（走到 halt 为止），shutdown() 只留给宿主自测；这一点在
- * panic_rfs::shutdown() 的注释里明说。
+ * 只读性（2026-11-07 修订）：**数据面只读，卷生命周期字段例外**。
+ *   · mount::boot 现在会回写 Primary SB 的卷生命周期字段（挂载收据：latest_mount
+ *     / system_mount_counter / 异常关机计数），见 rfs_mount.cpp；
+ *   · dump 完成后 main 会调 panic_rfs::shutdown() 走卸载手续：entity 析构提交
+ *     元数据（sync），mount::shutdown 写干净卸载收据（latest_umount、把 latest_syn
+ *     对齐到同一时刻），然后把 FS 的 DMA scratch（1 MiB + 4K + 8K）与本次探测
+ *     缓冲还给 panic_pmem。
+ *   · 也就是说：panic 不再是"挂上到 halt 为止、一个字节都不写"的旧模型——只有
+ *     dump 通道本身仍是"能写就写、失败只降级"，卸载手续不改变故障现场的其他内存。
  *
  * 内存：卷对象与 RBTree 节点走 panic 堆（16 MiB）；SB 探测缓冲与 FS 的 DMA
- * scratch 走 panic_pmem（物理连续页，mark = panic_property，终态不回收）。
+ * scratch 走 panic_pmem（物理连续页，mark = panic_property），用完即还。
  *
  * 失败一律降级：没配置 / 没盘 / 没有卷命中 / 挂载失败 —— 打日志返回 false，
  * 串口与屏幕出口不受影响。
@@ -150,9 +155,13 @@ bool probe()
                           (unsigned)m.part_index, want_text,
                           (unsigned long)g_report.sb_total_blocks,
                           (unsigned long)g_report.sb_world_base_lba);
+        /* 探测缓冲只服务"找卷"：挂载成功后不再需要，立即还给 ledger
+         * （后续若卸载手续也走完，panic_property 页全部回笼）。 */
+        rfs::platform_dma_free(buf);
         return true;
     }
 
+    rfs::platform_dma_free(buf);
     rfs::platform_log("off (no volume matched target=%s)", want_text);
     return false;
 }
@@ -169,9 +178,12 @@ const report* get()
 
 void shutdown()
 {
-    // 注意：entity 析构 = 卸载，内部会 sync（写位图/fr/SB）并 flush 设备。
-    // panic 世界刻意不走到这里（挂上之后一直用到 halt）：取证路径不该在
-    // 崩溃后的盘上留下新写入。本函数只服务宿主自测/后续复用。
+    // 卸载手续（dump 之后由 main 调用；也服务宿主自测/重复 probe）：
+    //   entity 析构 = 未 close 句柄兜底提交 + sync（位图 → fr/SB → flush）；
+    //   mount::shutdown 随后写「干净卸载收据」（latest_umount / system_mount 累计 /
+    //   latest_syn 对齐），再拆分配器与 io —— 后者的 platform_dma_free 会把
+    //   1 MiB scratch + 4K 页 + 8K 片还给 panic_pmem。
+    // 幂等：g_entity 为空时什么都不做。
     if (g_entity != nullptr) {
         delete g_entity;
         g_entity = nullptr;

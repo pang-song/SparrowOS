@@ -1,4 +1,4 @@
-# panic.elf 的 RavenFS（按 UUID 找卷 + 只读挂载）
+# panic.elf 的 RavenFS（按 UUID 找卷 + 挂载；数据面只读，生命周期字段回写）
 
 > 状态：draft — 2026-10-31 落地；TCG + KVM（panic.mvp=1）均已挂上同一个卷。
 > 尚未过冷却，不升 spec。
@@ -83,12 +83,14 @@ inode 数据面 / root inode 都得靠 mount 逐项验；能挂上才说明后�
 | 钩子 | init.elf | panic.elf |
 |---|---|---|
 | `platform_dma_alloc` | `page_allocator_v2::free_ram_explore` + `PHYACC_VA`，mark=dma | `panic_pmem_alloc` + `vbase + pa`，mark=**panic_property** |
-| `platform_dma_free` | `pages_set(free)` | **空实现**（终态不回收） |
+| `platform_dma_free` | `pages_set(free)` | `panic_pmem_free`（按 journal 还原改标前状态；转储后的卸载手续里归还 scratch） |
 | `platform_log` | `init_printk` | `panic_log::printk`（前缀 `rfs: `） |
 | `platform_time_now` | `init_time_now` | `panic_time_now`（RTC 锚点 + TSC/HPET，posix_s=0 表示无墙钟） |
 
-状态标记的差别是有意的：init 的 DMA 页以后要还，panic 的页框账本一旦标成
-`panic_property` 就不再被后续分配偷走（也不回收），与 `panic_nvme` 的 DMA 页同一口径。
+状态标记的差别是有意的：init 的 DMA 页以后要还，panic 的页框账本标成
+`panic_property`（与 `panic_nvme` 的 DMA 页同一口径）。panic 不再是"终态不回收"：
+转储结束后的卸载手续会把 RavenFS 的 scratch 还给 `panic_pmem`（按 journal 还原到
+分配前的状态），panic_property 上只剩 `panic_nvme` 自己的长期占用。
 
 ---
 
@@ -99,8 +101,9 @@ inode 数据面 / root inode 都得靠 mount 逐项验；能挂上才说明后�
   一次分配扫完所有 NS；命中/不命中都只**拿指针读头部字段**，不把 4 KiB 的
   `RavenSuperblock` 拷到栈上。分区视图 16 个走 BSS + placement new，
   不占 panic 小栈。
-- FS 的 DMA scratch：1 MiB（`rfs_io` 的阶梯回退 512K/256K/64K 仍在）。
-- 全部来自 `panic_pmem`（物理连续 + 物理窗清零），失败只降级。
+- FS 的 DMA scratch：1 MiB（`rfs_io` 的阶梯回退 512K/256K/64K 仍在）+ 4K 页 + 8K 片。
+- 全部来自 `panic_pmem`（物理连续 + 物理窗清零），失败只降级；**转储后的卸载手续
+  会逐项归还**（`panic_pmem_free`），探测用的 64 KiB 缓冲在找卷结束时就已归还。
 
 ### 5.1 栈：跑在大业务栈上（512 KiB，上下有洞）
 
@@ -135,8 +138,8 @@ QEMU 日志与反汇编对出来的账目：
   pmem 账本 → 16 MiB 堆 → MMU 重建 → 申请/映射大栈
 [entry.asm 切栈]
 [大业务栈 512 KiB]
-  时间源 → NVMe（全部控制器/裸 NS）→ RavenFS（按 UUID 找卷 + 只读挂载）
-        → 屏幕 → 遗言 → halt
+  时间源 → NVMe（全部控制器/裸 NS）→ RavenFS（按 UUID 找卷 + 挂载）
+        → 屏幕 → 遗言 → 全量转储 → **RavenFS 卸载手续** → halt
 ```
 
 RavenFS 必须在 NVMe 之后（消费裸 NS 列表），也就自动满足"MMU 之后"（BAR 映射）
@@ -144,12 +147,20 @@ RavenFS 必须在 NVMe 之后（消费裸 NS 列表），也就自动满足"MMU 
 
 ---
 
-## 7. 只读性
+## 7. 读写边界（2026-11-07 修订）
 
-`mount::boot` 全程只读。**真正会写盘的是 `~ravenfs_entity_t()` 里的 sync()**
-（位图 → fr/SB → flush）——所以 panic 世界挂上之后**从不析构**，一路用到 halt：
-取证路径不该在崩溃后的盘上留下新写入。`panic_rfs::shutdown()` 只服务宿主自测，
-注释里写死了这条语义。
+- **校验阶段只读**：`mount::boot` 的 SB 三连验 / 几何 / 位图流式自检 / inode 数据面 /
+  root inode 全部只读。
+- **挂载收据**：校验通过后写一次 Primary SB 的卷生命周期字段（`latest_mount_time`、
+  `system_mount_counter`、必要时 `abnormal_shutdown_counts`）——这是"我来过"的记录，
+  与 Linux ko 同口径；规则见 `trimmed_ravenfs_port_draft.md` §W7.7。
+- **转储**：`open → truncate(0) → pwrite → close → sync`，与 init 同一套路径。
+- **卸载手续**（`main` 在 dump 之后调用 `panic_rfs::shutdown()`）：entity 析构做
+  兜底提交 + `sync`；`mount::shutdown` 写干净卸载收据（`latest_umount_time`，
+  并把 `latest_syn_time` 对齐到同一时刻）→ 拆分配器 → `platform_dma_free` 把
+  1 MiB scratch + 4K 页 + 8K 片 + 分配器窗口页还给 `panic_pmem`。
+- 旧说法"panic 挂上之后从不析构、一个字节都不写"作废：panic-in-panic（向量桩）
+  仍然直接 halt，但正常取证主线会走完卸载再 halt。
 
 ---
 
@@ -210,3 +221,44 @@ KVM（`/tmp/opencode/tcg/kvm_prfs/kvmtest.serial`）：同一卷、同一结论
 | 多卷 | 只挂第一个命中 | 与 init 同口径；挂载失败继续试下一个候选 |
 | 失败清理 | 不做 unlink | 盐化名字保证不覆盖旧转储 |
 | 真机 | 未验 | BARE + 真实 NVMe 上跑一轮（KVM/TCG 都验过了） |
+
+---
+
+## 10. 2026-11-07 补丁：dma_free 接线 + 转储后卸载手续
+
+设计方指出的三件事（原文要点）：① panic.elf 的 `platform_dma_free` 没接好；
+② panic.elf 也要在转储后走卸载手续；③ trimmed FS 驱动必须维护卷生命周期字段
+（`system_mount` 次数/时长、`latest_mount` / `latest_umount`，`latest_syn` 写最后
+一次 `latest_umount`）。
+
+落地：
+
+| 项 | 改动 | 文件 |
+|---|---|---|
+| `platform_dma_free` | 新增 `panic_pmem_free(pa, pages)`：按 journal 还原改标前状态、把 journal 条目标成 freed（重复 free 是 no-op）；`platform_dma_free` 反算页数后转调 | `src/panic/panic_pmem.{h,cpp}` / `src/panic/rfs_platform_panic.cpp` |
+| 探测缓冲 | `panic_rfs::probe()` 的 64 KiB 缓冲在找卷结束（命中/不命中）即归还 | `src/panic/panic_rfs.cpp` |
+| 卸载手续 | `panic_dump::run()` 之后调用 `panic_rfs::shutdown()`：entity 提交 + sync → mount 写干净卸载收据 → DMA scratch 归还；串口打印归还页数 | `src/panic/main.cpp` / `src/panic/panic_rfs.cpp` |
+| 卷生命周期 | `mount::write_lifecycle`（挂载/卸载各一次）+ `mount_start_s` | `src/init/ravenfs/rfs_mount.cpp` / `rfs_internal.h` |
+
+TCG 验收（`RAVENFS_NS=.../ravenfs-data-rfsport.img`）：
+
+```
+rfs: fullmemdump: persisted name=sparrowOS_full_mem_ceba509230632c.vmcore size=8589395132 ...
+panic_dump: rc=0 name=... bytes=8589393920 segs=16 ...
+panic_rfs: unmounted (dma pages returned=260)
+```
+
+sbinfo（同一镜像，改前 `latest_* = never(0)`、`system_mount = 0 次`）：
+
+```
+latest_mount   : 2026-11-07 20:51:04 (1794055864)
+latest_syn     : 2026-11-07 20:51:28 (1794055888)
+latest_umount  : 2026-11-07 20:51:28 (1794055888)
+abnormal_shutdown_counts: 0
+system_mount   : 2 次 / 24 秒
+state          : 干净卸载历史（latest_umount ≥ max(latest_mount, latest_syn)）
+checks: 12 ok, 0 bad, 0 warn
+```
+
+`panic.dump=0` 的降级路径同样验过（`unmounted (dma pages returned=259)`，少 1 页 =
+没有数据面读写时位图窗口页尚未惰性分配）。M1 挂载黑盒回归 `m1_ab` **11/11 PASS**。

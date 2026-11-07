@@ -184,7 +184,8 @@ IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 16 MiB 堆 → MMU 
 ### 4.2 stage2（大业务栈）
 
 ```
-时间源（只读） → NVMe → RavenFS（只读挂载+写路径）→ 屏幕 → 摘要 → 全量转储 → halt
+时间源（只读） → NVMe → RavenFS（挂载 + 写路径）→ 屏幕 → 摘要 → 全量转储
+             → RavenFS 卸载手续 → halt
 ```
 
 **降级矩阵**（任何一层失败都不 halt，只掉对应出口）：
@@ -218,8 +219,9 @@ IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 16 MiB 堆 → MMU 
 - 消费点：`src/panic/panic_boot_cfg.cpp` 暴露 `panic_boot_cfg_dump_mode()`，
   `panic_dump::run()` 的第一步判它；未开启时打 `panic_dump: off (panic.dump=0)`
   并直接返回，后面的大栈/物理视图/窗口/卷闸门一概不跑。
-- `panic.dump=0` 时 `panic_rfs` 仍做只读挂载探测（不写盘）：它证明目标卷
-  与文本 UUID 链路可用，是取证面的一部分，不属于"转储"本身。
+- `panic.dump=0` 时 `panic_rfs` 仍做挂载探测：它证明目标卷与文本 UUID 链路可用，
+  是取证面的一部分，不属于"转储"本身。挂载/卸载会写卷生命周期收据（Primary SB），
+  数据面不动（见 `panic_rfs_draft.md` §7）。
 
 ### 5.1 为什么是"物理视图 ELF core"
 
