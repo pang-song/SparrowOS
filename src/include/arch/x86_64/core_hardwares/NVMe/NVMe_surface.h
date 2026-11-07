@@ -298,6 +298,18 @@ public:
     NVMe::ctrl_state_t get_state() const { return NVMe::load_ctrl_state(&state); }
     // shutdown 等 SHST 的单控制器预算（并行关机汇总画板用）
     uint32_t get_shutdown_timeout_us() const { return shutdown_timeout_us; }
+
+    // ── 诊断只读视图（kshell nvme list/regs 用；2026-11-07 设计方批准）──
+    // 只暴露“读”能力：不提供任何写寄存器/改状态的入口。
+    const Identity&          get_identity() const     { return identity; }
+    const NVMe::head_regs_t* get_head_regs() const    { return head_regs; }
+    uint16_t                 get_sq_count() const     { return sq_count; }
+    uint16_t                 get_cq_count() const     { return cq_count; }
+    /// BAR[idx] 的映射区间；idx>=6 或未映射时返回全零（vpn==0）。
+    vm_interval              get_bar_interval(uint32_t idx) const {
+        if (idx >= 6) { vm_interval none{}; return none; }
+        return bar_intervals[idx];
+    }
     // 提交一条命令：有空槽则落 SQE + 敲 SQ doorbell 并回填 cid，返回 true。
     // 队列满（tail 槽仍被占）**不改任何状态**直接返回 false —— 背压交给调用方。
     // 槽位语义：flying_slots[cid] 由提交路径置位、由 release_cmd 清除，

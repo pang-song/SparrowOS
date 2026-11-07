@@ -17,6 +17,8 @@ set(NVMe_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/nvme_gendisk.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvme_gendisk_queue.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvme_gendisk_reap.cpp
+    # kshell `nvme list / nvme regs`（只读诊断；不进 init/panic 世界）
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvme_kshell_commands.cpp
 )
 
 add_library(NVMe_module OBJECT ${NVMe_SOURCE})
