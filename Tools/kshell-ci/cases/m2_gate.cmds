@@ -1,0 +1,68 @@
+# ════════════════════════════════════════════════════════════════════════
+# M2 黑盒 · offline/shutdown 闸门与拒绝后的正常 IO
+# 一次干净启动；A=nvme4n1。
+# ════════════════════════════════════════════════════════════════════════
+
+@case M2-G1 有句柄时 offline/shutdown 均被拒，状态仍 READY，pin=1
+@cmd rfs_trimmed mount nvme4n1
+@has rfs_trimmed mount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed open A:/gate.txt
+@has rfs_trimmed open: ok handle=1024 vol=A win=nvme4n1
+@cmd rfs_trimmed write 1024 1024 0x5A
+@has rfs_trimmed write: ok handle=1024 bytes=1024
+@cmd nvme offline 4
+@has fs_mounted
+@cmd nvme shutdown 4
+@has fs_mounted
+@cmd nvme list
+@pin 4 1
+@state 4 READY
+
+@case M2-G2 闸门拒绝后正常 IO 不受影响：读回 5a，写 0x77 后 pread 1024 读到 77
+@cmd rfs_trimmed seek 1024 0 set
+@cmd rfs_trimmed read 1024 1024
+@has rfs_trimmed read: ok handle=1024 bytes=1024
+@has 0x00000000: 5a 5a 5a 5a
+@cmd rfs_trimmed write 1024 1024 0x77
+@has rfs_trimmed write: ok handle=1024 bytes=1024
+@cmd rfs_trimmed pread 1024 1024 1024
+@has rfs_trimmed pread: ok handle=1024 bytes=1024
+@has 0x00000000: 77 77 77 77
+
+@case M2-G3 close/重开持久化：size 2048，首 1 KiB 仍 5a
+@cmd rfs_trimmed close 1024
+@has rfs_trimmed close: ok handle=1024
+@cmd rfs_trimmed open A:/gate.txt
+@has rfs_trimmed open: ok handle=2048 vol=A win=nvme4n1 d_ino=1 path=/gate.txt size=2048
+@cmd rfs_trimmed seek 2048 0 set
+@cmd rfs_trimmed read 2048 1024
+@has 0x00000000: 5a 5a 5a 5a
+@cmd rfs_trimmed close 2048
+@has rfs_trimmed close: ok handle=2048
+
+@case M2-G4 umount --force 清句柄；旧 handle stale；随后 volume_gone
+@cmd rfs_trimmed open A:/force.txt
+@has rfs_trimmed open: ok handle=3072 vol=A win=nvme4n1
+@cmd rfs_trimmed umount A: --force
+@has rfs_trimmed umount: ok letter=A win=nvme4n1
+@has rfs_trimmed umount: force closed=1 failed=0
+@cmd rfs_trimmed handles
+@has rfs_trimmed handles: open=0
+@cmd rfs_trimmed read 3072 1024
+@has rfs_trimmed read: 3072: stale_handle
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: A:: volume_gone
+
+@case M2-G5 重挂后旧数据仍在
+@cmd rfs_trimmed mount nvme4n1
+@has rfs_trimmed mount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed open A:/gate.txt
+@has rfs_trimmed open: ok handle=4096 vol=A win=nvme4n1 d_ino=1 path=/gate.txt size=2048
+@cmd rfs_trimmed seek 4096 0 set
+@cmd rfs_trimmed read 4096 1024
+@has 0x00000000: 5a 5a 5a 5a
+@cmd rfs_trimmed close 4096
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed vol
+@volcount 0

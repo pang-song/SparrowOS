@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-m1_parse.py — rfs_trimmed M1 黑盒用例清单的「命令生成 + 断言判定」工具。
+m1_parse.py — rfs_trimmed M1/M2 黑盒用例清单的「命令生成 + 断言判定」工具。
 
 清单格式（.cmds，由 rfs_m1_blackbox.sh 使用）：
 
@@ -293,7 +293,7 @@ def main():
             npass += 1
             print("PASS %s %s" % (cid, desc))
 
-    print("M1 PASS %d/%d" % (npass, len(results)))
+    print("RFS PASS %d/%d" % (npass, len(results)))
     return 0 if npass == len(results) else 1
 
 

@@ -1,6 +1,7 @@
 #!/bin/bash
 # ════════════════════════════════════════════════════════════════════════
-# rfs_m1_blackbox.sh —— rfs_trimmed M1 黑盒矩阵（测试组专用，不改生产代码）
+# rfs_m1_blackbox.sh —— rfs_trimmed M1/M2 黑盒矩阵（测试组专用，不改生产代码）
+# 清单：m1_*.cmds / m2_*.cmds；语法见 m1_parse.py 头注。
 #
 # 每个 m1_*.cmds = 一次干净启动（mount 状态在启动时归零），用例清单由
 # m1_parse.py 解释：@cmd 生成 guest 命令表，@has/@pin/@volcount 等做断言。
@@ -145,7 +146,7 @@ TOTAL_DT=$(( $(date +%s) - START_TS ))
 NPASS=$(grep -c '^PASS ' "$ALL_RESULTS" 2>/dev/null || true)
 NCASE=$(grep -cE '^(PASS|FAIL) ' "$ALL_RESULTS" 2>/dev/null || true)
 {
-    echo "M1 PASS ${NPASS}/${NCASE}"
+    echo "RFS PASS ${NPASS}/${NCASE}"
     echo "boots=${BOOTS} wall=${TOTAL_DT}s"
     grep -E '^(FAIL) ' "$ALL_RESULTS" || true
 } | tee "$OUT/summary.txt"

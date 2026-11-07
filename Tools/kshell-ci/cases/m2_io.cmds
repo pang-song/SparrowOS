@@ -1,0 +1,133 @@
+# ════════════════════════════════════════════════════════════════════════
+# M2 黑盒 · 句柄 + 读写业务（复杂挂载：4 卷）
+# 复用 rfs_m1_blackbox.sh / m1_parse.py 的清单语法。
+# 一次干净启动；A=nvme4n1 B=p1 C=p2 D=p3。
+# ════════════════════════════════════════════════════════════════════════
+
+@case M2-A 复杂挂载：4 卷
+@cmd rfs_trimmed mount nvme4n1
+@has rfs_trimmed mount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed mount nvme5n1p1
+@has rfs_trimmed mount: ok letter=B win=nvme5n1p1
+@cmd rfs_trimmed mount nvme5n1p2
+@has rfs_trimmed mount: ok letter=C win=nvme5n1p2
+@cmd rfs_trimmed mount nvme5n1p3
+@has rfs_trimmed mount: ok letter=D win=nvme5n1p3
+@cmd rfs_trimmed vol
+@volcount 4
+
+@case M2-B 三卷各开一个句柄：1024/1025/1026，共享表
+@cmd rfs_trimmed open A:/m2_a.txt
+@has rfs_trimmed open: ok handle=1024 vol=A win=nvme4n1
+@cmd rfs_trimmed open B:/m2_b.txt
+@has rfs_trimmed open: ok handle=1025 vol=B win=nvme5n1p1
+@cmd rfs_trimmed open C:/m2_c.txt
+@has rfs_trimmed open: ok handle=1026 vol=C win=nvme5n1p2
+@cmd rfs_trimmed handles
+@has rfs_trimmed handles: open=3
+@has handle=1024 vol=A path=/m2_a.txt
+@has handle=1025 vol=B path=/m2_b.txt
+@has handle=1026 vol=C path=/m2_c.txt
+
+@case M2-C 同一 inode 重复 open：rc_BUSY，不新增句柄
+@cmd rfs_trimmed open B:/m2_b.txt
+@has rfs_trimmed open: B:/m2_b.txt: rc_BUSY
+@cmd rfs_trimmed handles
+@has rfs_trimmed handles: open=3
+
+@case M2-D 两卷写不同图案，互不影响
+@cmd rfs_trimmed write 1024 8192 0x5A
+@has rfs_trimmed write: ok handle=1024 bytes=8192
+@cmd rfs_trimmed write 1025 4096 0xA5
+@has rfs_trimmed write: ok handle=1025 bytes=4096
+@cmd rfs_trimmed seek 1024 0 set
+@has rfs_trimmed seek: ok handle=1024 cursor=0
+@cmd rfs_trimmed read 1024 1024
+@has rfs_trimmed read: ok handle=1024 bytes=1024
+@has 0x00000000: 5a 5a 5a 5a
+@cmd rfs_trimmed seek 1025 0 set
+@cmd rfs_trimmed read 1025 1024
+@has 0x00000000: a5 a5 a5 a5
+
+@case M2-E pwrite 4096/1024=0x33：0 段仍 5a，4096 段 33，游标不动
+@cmd rfs_trimmed pwrite 1024 4096 1024 0x33
+@has rfs_trimmed pwrite: ok handle=1024 bytes=1024
+@cmd rfs_trimmed pread 1024 0 1024
+@has 0x00000000: 5a 5a 5a 5a
+@cmd rfs_trimmed pread 1024 4096 1024
+@has 0x00000000: 33 33 33 33
+@cmd rfs_trimmed stat 1024
+@has rfs_trimmed stat: handle=1024 vol=A path=/m2_a.txt d_ino=1 size=8192 cursor=1024 state=mounted
+
+@case M2-F 末尾追加：size 8192 -> 9216；随后 too_large 不动游标
+@cmd rfs_trimmed seek 1024 0 end
+@has rfs_trimmed seek: ok handle=1024 cursor=8192
+@cmd rfs_trimmed write 1024 1024 0xC3
+@has rfs_trimmed write: ok handle=1024 bytes=1024
+@cmd rfs_trimmed stat 1024
+@has rfs_trimmed stat: handle=1024 vol=A path=/m2_a.txt d_ino=1 size=9216 cursor=9216 state=mounted
+@cmd rfs_trimmed read 1024 65537
+@has rfs_trimmed read: 1024: too_large (limit=65536)
+@cmd rfs_trimmed stat 1024
+@has size=9216 cursor=9216
+
+@case M2-G trunc 16384 + punch 4096：区间读零，size 不变
+@cmd rfs_trimmed trunc 1024 16384
+@has rfs_trimmed trunc: ok handle=1024 size=16384
+@cmd rfs_trimmed seek 1024 0 set
+@cmd rfs_trimmed read 1024 1024
+@has 0x00000000: 5a 5a 5a 5a
+@cmd rfs_trimmed punch 1024 4096 4096
+@has rfs_trimmed punch: ok handle=1024 off=4096 len=4096
+@cmd rfs_trimmed pread 1024 4096 1024
+@has 0x00000000: 00 00 00 00
+@cmd rfs_trimmed stat 1024
+@has size=16384
+
+@case M2-H mkdir 幂等 + sync
+@cmd rfs_trimmed mkdir A:/m2dir
+@has rfs_trimmed mkdir: ok win=nvme4n1 path=/m2dir
+@cmd rfs_trimmed mkdir A:/m2dir
+@has rfs_trimmed mkdir: ok win=nvme4n1 path=/m2dir
+@cmd rfs_trimmed sync A:
+@has rfs_trimmed sync: ok win=nvme4n1
+
+@case M2-I 有句柄时 umount B 被拒；close 后成功
+@cmd rfs_trimmed umount B:
+@has rfs_trimmed umount: B:: handles_open (count=1)
+@has rfs_trimmed umount: open handle=1025 vol=B path=/m2_b.txt
+@cmd rfs_trimmed close 1025
+@has rfs_trimmed close: ok handle=1025
+@cmd rfs_trimmed umount B:
+@has rfs_trimmed umount: ok letter=B win=nvme5n1p1
+@cmd rfs_trimmed handles
+@has rfs_trimmed handles: open=2
+
+@case M2-J 卸载重挂持久化：size 16384，首 1 KiB 仍 5a
+@cmd rfs_trimmed close 1024
+@has rfs_trimmed close: ok handle=1024
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed mount nvme4n1
+@has rfs_trimmed mount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed open A:/m2_a.txt
+@has rfs_trimmed open: ok handle=2048 vol=A win=nvme4n1 d_ino=1 path=/m2_a.txt size=16384
+@cmd rfs_trimmed seek 2048 0 set
+@cmd rfs_trimmed read 2048 1024
+@has 0x00000000: 5a 5a 5a 5a
+@cmd rfs_trimmed stat 2048
+@has rfs_trimmed stat: handle=2048 vol=A path=/m2_a.txt d_ino=1 size=16384 cursor=1024 state=mounted
+
+@case M2-K 收尾：关闭 C 的句柄后全部卸载，vol 空
+@cmd rfs_trimmed close 2048
+@has rfs_trimmed close: ok handle=2048
+@cmd rfs_trimmed umount A:
+@has rfs_trimmed umount: ok letter=A win=nvme4n1
+@cmd rfs_trimmed close 1026
+@has rfs_trimmed close: ok handle=1026
+@cmd rfs_trimmed umount C:
+@has rfs_trimmed umount: ok letter=C win=nvme5n1p2
+@cmd rfs_trimmed umount D:
+@has rfs_trimmed umount: ok letter=D win=nvme5n1p3
+@cmd rfs_trimmed vol
+@volcount 0
