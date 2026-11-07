@@ -190,6 +190,8 @@ const kshell_v2_help_t g_help_texts[] = {
       "nvme online   <all|idx|[seg:]bus:dev.func>\n"
       "nvme offline  <all|idx|[seg:]bus:dev.func>\n"
       "nvme shutdown <all|idx|[seg:]bus:dev.func>\n"
+      "nvme pin <idx>\n"
+      "nvme unpin <idx>\n"
       "  示例: nvme list\n"
       "  示例: nvme regs 0\n"
       "  示例: nvme regs 0 raw 0 8\n"
@@ -214,6 +216,9 @@ const kshell_v2_help_t g_help_texts[] = {
       "    主机资源（ring/BAR/MSI-X）保留；kernel.elf 内是终态，不能再 online。需确认。\n"
       "  · online：UNINIT → device_init → READY（重建队列/namespace/BAR）。\n"
       "    READY 幂等 NOOP；SHUTDOWN 拒绝（跨映像复活归 panic.elf / 重启）。\n"
+      "  · pin/unpin：诊断桩，模拟「有 FS 挂载钉住本控制器」。pin 成功后\n"
+      "    offline/shutdown 会被拒绝（reason=fs_mounted），直到 unpin；\n"
+      "    与未来 rfs_trimmed 挂载共用同一本 fs_pin_count 账。\n"
       "  · idx 缺省为 0。OFFLINING/SHUTTING_DOWN 允许读，但会先提示瞬态。\n"
       "  · BAR0 未映射（head_regs 为空或 bar_intervals[0].vpn==0）时拒绝读寄存器；\n"
       "    offline 之后要看硬件状态请用 lspci（ECAM 不依赖 BAR 映射）。" },

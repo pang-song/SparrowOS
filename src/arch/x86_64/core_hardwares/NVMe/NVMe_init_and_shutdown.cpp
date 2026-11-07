@@ -193,6 +193,7 @@ NVMe_Controller::NVMe_Controller(vaddr_t ecam) : ecam(ecam)
     mps_shift               = 12;   // 默认 4K，second_stage_init 配置 CC 后固化
     max_transfer_bytes      = 0;    // identify 后按 MDTS 折算
     shutdown_timeout_us     = 1000 * 1000;  // Identify 读到 RTD3E 前按 1s 兜底
+    fs_pin_count            = 0;            // 无人挂载
     NVMe::store_ctrl_state(&state, NVMe::CTRL_UNINIT);
 }
 
@@ -741,11 +742,66 @@ void NVMe_Controller::seal_submission()
 }
 
 // ============================================================
+// FS 挂载钉住（防呆账本）—— 与 offline/shutdown 的 CAS 配对
+// ============================================================
+static KURD_t offline_fail(uint16_t reason)
+{
+    return KURD_t(result_code::FAIL, reason,
+                  module_code::DEVICE, DEVICES_locs::NVMe,
+                  DEVICES_locs::NVMe_events::Offline,
+                  level_code::ERROR, err_domain::CORE_MODULE);
+}
+
+bool NVMe_Controller::try_pin_fs()
+{
+    // 「先读状态 → 加计数 → 再读状态」是这里唯一正确的顺序：
+    //   · 迁移先发生：第二读看到非 READY，回滚计数并失败；
+    //   · pin 先发生：迁移方的 CAS 之前/之后都能看到非 0 计数而拒绝。
+    // 中间那一读不是为了性能，而是因为状态没有和计数合成一个字（不做打包 CAS）。
+    if (NVMe::load_ctrl_state(&state) != NVMe::CTRL_READY)
+        return false;
+
+    __atomic_add_fetch(&fs_pin_count, 1u, __ATOMIC_ACQ_REL);
+
+    if (NVMe::load_ctrl_state(&state) == NVMe::CTRL_READY)
+        return true;
+
+    __atomic_sub_fetch(&fs_pin_count, 1u, __ATOMIC_ACQ_REL);
+    return false;
+}
+
+void NVMe_Controller::unpin_fs()
+{
+    // 下溢只可能来自调用方重复 unpin：**不改账**（把「还有人钉着」改写成 0
+    // 就等于替真正的挂载者销账），只留痕。
+    const uint32_t before =
+        __atomic_load_n(reinterpret_cast<const uint32_t*>(&fs_pin_count),
+                        __ATOMIC_ACQUIRE);
+    if (before == 0) {
+        pr_err("[NVMe] unpin_fs underflow: no pin to release\n");
+        return;
+    }
+    __atomic_sub_fetch(&fs_pin_count, 1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t NVMe_Controller::get_fs_pin_count() const
+{
+    return __atomic_load_n(reinterpret_cast<const uint32_t*>(&fs_pin_count),
+                           __ATOMIC_ACQUIRE);
+}
+
+// ============================================================
 // offline：READY → OFFLINING → UNINIT（不写 SHN）
 // ============================================================
 KURD_t NVMe_Controller::offline(uint64_t flags)
 {
     (void)flags;
+    namespace reasons = DEVICES_locs::NVMe_events::offline_results::fail_reasons;
+
+    // ── 防呆门 ①：有挂载的 FS 钉住本控制器 → 拒绝拆除 ──
+    // 必须先于 CAS：否则状态已迁到 OFFLINING，挂载者会在 I/O 中途撞上拆队列。
+    if (get_fs_pin_count() != 0)
+        return offline_fail(reasons::fs_mounted);
 
     // 只有 READY 能进 OFFLINING（CAS 保证唯一拆除者）。
     // UNINIT → 幂等 NOOP；其余状态（ENABLING / SHUTTING_DOWN / 另一个
@@ -754,6 +810,14 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
         if (get_state() == NVMe::CTRL_UNINIT)
             return empty_kurd;
         return wrong_kurd();
+    }
+
+    // ── 防呆门 ②：CAS 与门 ① 之间可能有 pin 抢先 ──
+    // 此刻状态已非 READY，新 pin 不可能成功，所以计数只会减少；
+    // 还没封口、没释放任何资源，回滚到 READY 是安全的。
+    if (get_fs_pin_count() != 0) {
+        NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
+        return offline_fail(reasons::fs_mounted);
     }
 
     seal_submission();
@@ -890,6 +954,12 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
     (void)flags;
     namespace reasons = DEVICES_locs::NVMe_events::shutdown_results::fail_reasons;
 
+    // ── 防呆门 ①：有挂载的 FS 钉住本控制器 → 拒绝关机 ──
+    // shutdown 保留主机资源、不 unmap BAR，但设备侧队列被删，挂着的 FS 同样
+    // 不能继续 I/O；统一按「先 umount 再关机」处理，不做半开状态。
+    if (get_fs_pin_count() != 0)
+        return shutdown_fail(reasons::fs_mounted);
+
     // UNINIT --shutdown--> SHUTDOWN：本映像从未 enable 控制器，硬件没有 SHN
     // 可写，只落下软件 latch（状态机允许的唯一一条直达边）。
     if (NVMe::cas_ctrl_state(&state, NVMe::CTRL_UNINIT, NVMe::CTRL_SHUTDOWN))
@@ -909,6 +979,13 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
             now == NVMe::CTRL_SHUTTING_DOWN)
             return shutdown_fail(reasons::busy);
         return shutdown_fail(reasons::not_ready);
+    }
+
+    // ── 防呆门 ②：CAS 与门 ① 之间可能有 pin 抢先 ──
+    // 状态已非 READY，新 pin 不可能成功；尚未拆队列，回滚安全。
+    if (get_fs_pin_count() != 0) {
+        NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
+        return shutdown_fail(reasons::fs_mounted);
     }
 
     seal_submission();

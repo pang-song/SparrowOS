@@ -15,10 +15,10 @@
 |---|---|
 | **D1** | 初期**不接日志管线**；先做 `rfs_trimmed` 命令族，在 kshell 上手工/CI 验证 fs 驱动。 |
 | **D2** | 起点是 `NVMe_Controller::node_array`：控制器有 UNINIT / READY / … 等多种状态，块设备（gendisk）随之有"可用/不可用"。命令面必须如实反映这个差异。 |
-| **D3** | `mount` 在**块设备**之上尝试挂载，成功后获得一个**盘符**（`A:`–`Z:`，允许多个并存）。 |
+| **D3** | `mount` 在**块设备**之上尝试挂载，成功后获得一个**盘符**（`A:`–`Z:`，允许存在多个盘符，但是一个盘符必须只能对应一个挂载的fs实体）。 |
 | **D4** | `umount` 按盘符卸载；盘符回收。 |
 | **D5** | 挂载后的 open **就是** `ravenfs_entity_t::open()`（返回 `living_file_t`），不另造打开语义。 |
-| **D6** | kshell 侧把文件句柄压成**一个 u64 数字**；数字背后是"盘符 + 路径快照"，映射表**单例**。 |
+| **D6** | kshell 侧把文件句柄压成**一个 u64 数字**；数字背后是"盘符 + 路径快照"，映射表**单例**，是这个命令下所有已经挂载实体共用的句柄资源。 |
 | **D7** | 后续动词（read / write / truncate / punch_hole / lseek …）统一形如「动词 + 句柄 + 参数」。 |
 | **D8** | 本节命令是**测试脚手架**，不是内核 FS 服务：唯一使用者 = kshell 线程。 |
 
@@ -58,7 +58,7 @@
 `nvme offline` 会删 SQ/CQ、释放 BAR 与分配长度；控制器对象本身保留，但
 **gendisk 的 limits 与队列不再可用**。因此：
 
-- 挂载成功后，命令层必须**钉住**该控制器：`nvme offline/shutdown` 在有挂载时拒绝；
+- 挂载成功后，必须**在控制器上钉住**（`try_pin_fs()`）：`nvme offline/shutdown` 见钉即拒；
 - 每次 FS I/O 前复查 `ctrl->get_state() == READY`，不是就地把卷置 `DEAD` 并拒绝 I/O；
 - 绝不用 gendisk 指针去跨 `offline` 调用（v0 用"拒绝 offline"兜住）。
 
@@ -371,23 +371,34 @@ free ─────────► mounted ────────────
 
 ---
 
-## 8. 与 `nvme` 生命周期命令的互锁
+## 8. 与 `nvme` 生命周期命令的互锁（已在驱动层落地）
 
-`nvme offline` / `nvme shutdown` 会拆掉卷脚下的队列与 BAR。v0 的兜底是**拒绝**：
+`nvme offline` / `nvme shutdown` 会拆掉卷脚下的队列与 BAR。防呆**住在控制器里**，
+不在命令层（否则内核内部任何 offline 路径都绕得过去）：
 
 ```
-nvme offline <all|idx|bdf>
-  → 若 rfs_trimmed_volumes_on_ctrl(idx) > 0:
-        打印 "refused: ctrl=2 has mounted volume(s) B:, C:; run `rfs_trimmed umount B:` first"
-        不做任何拆解
+NVMe_Controller::fs_pin_count            // 原子引用计数
+  try_pin_fs()  ← mount 成功路径调用（仅 READY 可钉）
+  unpin_fs()    ← umount 全流程结束时调用
+  offline()/shutdown()：计数非 0 → 拒绝，reason=fs_mounted，零副作用
 ```
 
-- 查询函数由 registry 导出（`uint32_t rfs_trimmed_volumes_on_ctrl(uint32_t)`），
-  修改点在 `nvme_kshell_commands.cpp`（命令面，不是驱动状态机）。
-- 同一判据在 `rfs_trimmed_mount` 里也查一次（防"查完就 offline"的竞态窗口；
-  kshell 单线程下这个窗口实际不存在，但留下断言式复查）。
-- 未来若有内核内部主动 offline 路径，必须同样调用该查询（文档层面的纪律，
-  不在本批实现）。
+对挂载者的要求：
+
+1. `mount` 顺序：**先 `try_pin_fs()`，失败即拒挂**；成功后才 probe SB / 构造 entity。
+   pin 失败 → `ctrl_not_ready`（此时已保证不会与 offline 竞态）。
+2. `umount` 顺序：close 全部句柄 → entity 析构（提交 + sync）→ **最后** `unpin_fs()`。
+   entity 还活着时不能放钉。
+3. mount 失败的所有路径都要 `unpin_fs()`（包括 probe 失败、entity 构造失败）。
+4. 卷处于 `dead`（控制器已被外部拆解）→ 只允许 `umount --force`；此时 unpin 仍要执行
+   （计数下溢只报错不改账，见驱动侧契约）。
+
+命令层职责退化为**可读性**：`nvme offline` 被拒时打印
+`refused: FS still mounted (pin=N); umount it first, nothing was torn down`。
+`nvme list` 增加 `pin` 列，CI 直接断言计数。
+
+驱动侧完整顺序（pin 侧二次读状态、拆除侧 CAS 后复查）见
+`Docs/Drivers/NVMe/ctrl_lifecycle_draft.md` §3.4 —— 本文不重复，只引用。
 
 ---
 
@@ -428,7 +439,7 @@ nvme offline <all|idx|bdf>
 | **TR-07** | 句柄表定长、单例、无锁；槽复用必须换 generation，旧句柄报 `stale_handle`。 |
 | **TR-08** | `read/write/pread/pwrite/seek/trunc/punch` 只准转调 entity 对应方法，不自造语义。 |
 | **TR-09** | 任何写盘动词执行前必须 `confirm_subcommand()` 二次确认；拒绝时零写入。 |
-| **TR-10** | 有挂载卷时 `nvme offline/shutdown` 必须拒绝并提示先 `umount`。 |
+| **TR-10** | `mount` 必须先 `try_pin_fs()` 成功才允许 probe/构造；任何失败路径必须 `unpin_fs()`；`umount` 最后一步才放钉。有钉时 `offline/shutdown` 必须被驱动拒绝。 |
 | **TR-11** | 挂载卷的控制器掉线 → 卷置 `dead`，所有动词拒绝且不访问已释放资源。 |
 | **TR-12** | 所有输出走 `exec_log_slice`；错误行含动词 + reason + 关键参数。 |
 | **TR-13** | 不在 IRQ / 自旋锁 / IF=0 上下文调用 FS；registry 无锁。 |

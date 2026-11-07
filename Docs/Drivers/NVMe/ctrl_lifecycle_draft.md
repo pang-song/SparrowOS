@@ -129,6 +129,43 @@ seal_submission();
 
 `aer_submit` 目前是死路径；将来启用时必须同样过闸门（它当前直接写 SQ，绕过 `try_cmd_submit`）。
 
+### 3.4 FS 挂载钉住（`fs_pin_count`，2026-11-07）
+
+外部还有一类使用者比 bio 活得更久：**已挂载的文件系统**。它在控制器上持有
+namespace 的 `gendisk`，并会反复发 I/O；一旦 `offline`/`shutdown` 拆掉队列与
+BAR，这个使用者立刻悬垂，且**无法在提交路径上拒绝**（它拿到的是块层对象，
+不是命令）。所以在控制器上放一本引用计数账：
+
+```cpp
+uint32_t fs_pin_count;                       // 原子读写；只在 READY 时可 +1
+
+bool try_pin_fs();                           // 挂载者：钉住
+void unpin_fs();                             // 卸载者：放钉（下溢只报错，不改账）
+uint32_t get_fs_pin_count() const;           // 诊断/闸门共用口径
+```
+
+**顺序（唯一正确写法，双方都按这个来）**：
+
+```
+pin 侧： 读 state == READY → fs_pin_count++ → 再读 state == READY？
+                                         ├─ 是 → 钉住成功
+                                         └─ 否 → fs_pin_count--，失败返回
+拆除侧： fs_pin_count != 0 → 拒绝
+        CAS(READY → OFFLINING/SHUTTING_DOWN)
+        再查 fs_pin_count != 0 → 回滚状态 → 拒绝（此时新 pin 已不可能成功）
+```
+
+两侧夹逼保证：要么 pin 先成功、拆除方看得到计数；要么拆除先成功、pin 方第二读
+看到非 READY 并回滚。中间不需要新锁，也不与 `sq_lock` 嵌套。
+
+拒绝时的 KURD：`nvme offline` → `NVMe_events::Offline` + `reason=fs_mounted(1)`；
+`nvme shutdown` → `NVMe_events::Shutdown` + `reason=fs_mounted(7)`。
+**拒绝发生在 CAS 之前**，所以控制器状态与盘面都保持原样（零副作用）。
+
+> 归属：计数只说「有人钉着」，不说是谁；谁钉的由挂载者（`rfs_trimmed` 的卷表）
+> 负责。`nvme pin/unpin <idx>` 是诊断桩，与将来挂载共用同一本账，用于在 FS 层
+> 落地前就能验证这条防呆链路。
+
 ---
 
 ## 4. 排空判据
@@ -364,6 +401,8 @@ kernel.elf `shutdown` 保留的主机资源是 kernel.elf 虚拟地址空间里�
 nvme online   <all|idx|[seg:]bus:dev.func>
 nvme offline  <all|idx|[seg:]bus:dev.func>
 nvme shutdown <all|idx|[seg:]bus:dev.func>
+nvme pin      <idx>          # 诊断桩：模拟 FS 挂载钉住
+nvme unpin    <idx>
 ```
 
 - `seg:` 可省略（省略时只按 bus/dev/func 匹配；多段命中则报错要求消歧）；
@@ -407,8 +446,15 @@ nvme shutdown <all|idx|[seg:]bus:dev.func>
 | `shst_timeout` | 4 | 等 `SHST=10b && ST=0` 超时 |
 | `controller_fatal` | 5 | `CSTS.CFS=1` |
 | `controller_disable_timeout` | 6 | 强制下 `EN=0` 后 `RDY` 未落 0 |
+| `fs_mounted` | 7 | 有已挂载 FS 钉住控制器（`fs_pin_count != 0`），防呆拒绝 |
 
 事件码 `Shutdown = 15`；`Offline = 0xff` 保持不变。
+
+`Offline` 事件现在有最小 reason 拓扑（§3.4 落地时新增）：
+
+| reason | 值 | 语义 |
+|---|---:|---|
+| `fs_mounted` | 1 | 有已挂载 FS 钉住控制器，拒绝拆除且零副作用 |
 
 ### 10.2 未决项
 
@@ -416,10 +462,9 @@ nvme shutdown <all|idx|[seg:]bus:dev.func>
    `dev.func`，省略 `seg` 时按 bus/dev/func 匹配、多命中报错。
 2. **`node_array`**：已按设计方口径确定 offline 后**不变**（它是暂时的全局索引定位结构）。
 3. **panic.elf 的 MMIO 诊断**：暂不做，等 bug 复现再补。
-4. **`Offline` 事件的 reason 拓扑**：`Offline = 0xff` 目前没有专属 `fail_reasons`。
-   第一跳里 offline 的非法状态迁移返回 `wrong_kurd()`（无 reason 细分）；
+4. **`Offline` 事件的 reason 拓扑**：`Offline = 0xff` 目前只有 §3.4 引入的
+   `fs_mounted(1)`；其余失败（非法状态迁移）仍返回 `wrong_kurd()`（无 reason 细分）。
    若以后 kshell 需要区分 `busy` / `not_ready`，由设计方编排 reason 后再补。
-   （当前 kshell 对 offline 失败只打印原始 KURD；shutdown 失败能解出 reason 名。）
 5. **排空计数器**：`device_inflight / host_inflight / bios_inflight` 尚未加入，
    `offline` / `shutdown` 目前依赖 `delete_io_sq` 的逐槽 500ms 兜底；
    `help nvme` 已在 offline 条目里写明这一点，不假装已有 5s 硬上限。

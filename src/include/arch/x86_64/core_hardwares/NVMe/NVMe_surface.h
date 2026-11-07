@@ -170,6 +170,20 @@ private:
         alignas(64) spinlock_cpp_t cq_lock;
     };
 
+    /*
+     * 文件系统挂载钉住计数（防呆账本，原子读写）。
+     *
+     * 为什么放在控制器上：挂载者（rfs_trimmed）拿的是本控制器的 namespace
+     * gendisk；一旦 offline/shutdown 拆掉队列与 BAR，挂着的 FS 立刻悬垂。
+     * 因此「有挂载 → 禁止拆」这条判断必须住在控制器里，而不是住在 kshell
+     * 命令层（否则内核内部任何 offline 路径都绕得过去）。
+     *
+     * 语义：
+     *   · 只在 state == READY 时允许加计数（try_pin_fs 内部复查状态，见实现）；
+     *   · offline/shutdown 在迁移 READY → * 之前检查，非 0 即拒绝并回滚；
+     *   · 计数只表示「有挂载者」，不表示「谁」——归属由挂载者的卷表负责。
+     */
+    uint32_t fs_pin_count;
     uint16_t sq_count;
     sq_complex_t* sqs;
     // sqs[]/cqs[] 的**分配**长度。注意与 sq_count/cq_count 区分：
@@ -303,6 +317,21 @@ public:
     KURD_t shutdown(uint64_t flags);
     // 生命周期状态（原子读，提交路径/块层用它做闸门与悬垂保护）
     NVMe::ctrl_state_t get_state() const { return NVMe::load_ctrl_state(&state); }
+
+    /*
+     * FS 挂载钉住（见 fs_pin_count 字段注释）。
+     *
+     * try_pin_fs : 成功 = 调用者现在有权把本控制器的 gendisk 当块设备长期持有；
+     *              失败 = 控制器不在 READY（或刚发生迁移），调用者不得持有。
+     * unpin_fs   : 与 try_pin_fs 严格配对；下溢是调用方 bug，只报错不改账。
+     * get_fs_pin_count : 只读诊断值（`nvme list` 与离线判定共用同一口径）。
+     *
+     * 配对的时机由挂载者决定：mount 成功路径 pin、umount 全流程结束 unpin；
+     * 拆解路径（offline/shutdown）只在计数归零时才允许推进。
+     */
+    bool     try_pin_fs();
+    void     unpin_fs();
+    uint32_t get_fs_pin_count() const;
     // shutdown 等 SHST 的单控制器预算（并行关机汇总画板用）
     uint32_t get_shutdown_timeout_us() const { return shutdown_timeout_us; }
 

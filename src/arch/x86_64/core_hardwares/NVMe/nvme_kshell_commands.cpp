@@ -76,7 +76,7 @@ void nvme_list(exec_log_slice& out)
     }
 
     out.print(klog::level::INFO,
-              "idx  BDF               state         sq/cq  ns  bar0(pa)           bar0(va)\n");
+              "idx  BDF               state         sq/cq  ns  pin  bar0(pa)           bar0(va)\n");
 
     for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
         const auto& node = NVMe_Controller::node_array[i];
@@ -91,12 +91,13 @@ void nvme_list(exec_log_slice& out)
 
         const vm_interval bar0 = c->get_bar_interval(0);
         out.print(klog::level::INFO,
-                  "%u    %04x:%02x:%02x.%x  %-13s %u/%-3u %u   0x%llx         0x%llx\n",
+                  "%u    %04x:%02x:%02x.%x  %-13s %u/%-3u %u   %u    0x%llx         0x%llx\n",
                   (unsigned)i, (unsigned)node.pcie_seg, (unsigned)node.pcie_bus,
                   (unsigned)node.pcie_dev, (unsigned)node.pcie_func,
                   state_name(c->get_state()),
                   (unsigned)c->get_sq_count(), (unsigned)c->get_cq_count(),
                   (unsigned)c->get_ns_count(),
+                  (unsigned)c->get_fs_pin_count(),
                   (unsigned long long)bar0.pbase(),
                   (unsigned long long)bar0.vbase());
 
@@ -309,8 +310,27 @@ const char* shutdown_reason_name(uint16_t r)
         case reasons::shst_timeout:               return "shst_timeout";
         case reasons::controller_fatal:           return "controller_fatal";
         case reasons::controller_disable_timeout: return "controller_disable_timeout";
+        case reasons::fs_mounted:                 return "fs_mounted";
         default:                                  return "?";
     }
+}
+
+const char* offline_reason_name(uint16_t r)
+{
+    namespace reasons = DEVICES_locs::NVMe_events::offline_results::fail_reasons;
+    switch (r) {
+        case reasons::fs_mounted: return "fs_mounted";
+        default:                  return "?";
+    }
+}
+
+const char* lifecycle_reason_name(uint8_t event, uint16_t reason)
+{
+    if (event == DEVICES_locs::NVMe_events::Shutdown)
+        return shutdown_reason_name(reason);
+    if (event == DEVICES_locs::NVMe_events::Offline)
+        return offline_reason_name(reason);
+    return "non-lifecycle event";
 }
 
 int hex_nibble(char c)
@@ -504,12 +524,11 @@ void print_cc_csts(NVMe_Controller* c, exec_log_slice& out)
 
 void report_kurd(const char* verb, uint32_t idx, KURD_t k, exec_log_slice& out)
 {
-    const bool is_shutdown = (k.event_code == DEVICES_locs::NVMe_events::Shutdown);
     out.print(klog::level::ERROR,
               "[nvme] %s nvme%u FAILED kurd=0x%016llx event=%u reason=%u (%s)\n",
               verb, (unsigned)idx, (unsigned long long)kurd_get_raw(k),
               (unsigned)k.event_code, (unsigned)k.reason,
-              is_shutdown ? shutdown_reason_name(k.reason) : "non-shutdown event");
+              lifecycle_reason_name(k.event_code, k.reason));
 }
 
 // 返回 true = 到达目标终态且 KURD 无错（幂等 NOOP 也算 true）。
@@ -587,9 +606,16 @@ bool do_lifecycle_one(lifecycle_op_t op, uint32_t idx, exec_log_slice& out)
             const NVMe::ctrl_state_t after = c->get_state();
             if (error_kurd(k)) {
                 report_kurd("offline", idx, k, out);
-                out.print(klog::level::ERROR,
-                          "      -> state=%s (reclaim completed with failure)\n",
-                          state_name(after));
+                if (k.reason == DEVICES_locs::NVMe_events::offline_results::fail_reasons::fs_mounted) {
+                    out.print(klog::level::ERROR,
+                              "      -> refused: FS still mounted (pin=%u); "
+                              "umount it first, nothing was torn down\n",
+                              (unsigned)c->get_fs_pin_count());
+                } else {
+                    out.print(klog::level::ERROR,
+                              "      -> state=%s (reclaim completed with failure)\n",
+                              state_name(after));
+                }
                 return false;
             }
             out.print(klog::level::INFO, "      -> %s -> %s (ok)\n",
@@ -617,9 +643,16 @@ bool do_lifecycle_one(lifecycle_op_t op, uint32_t idx, exec_log_slice& out)
             const NVMe::ctrl_state_t after = c->get_state();
             if (error_kurd(k)) {
                 report_kurd("shutdown", idx, k, out);
-                out.print(klog::level::ERROR,
-                          "      -> state=%s (shutdown completed with failure)\n",
-                          state_name(after));
+                if (k.reason == DEVICES_locs::NVMe_events::shutdown_results::fail_reasons::fs_mounted) {
+                    out.print(klog::level::ERROR,
+                              "      -> refused: FS still mounted (pin=%u); "
+                              "umount it first, nothing was torn down\n",
+                              (unsigned)c->get_fs_pin_count());
+                } else {
+                    out.print(klog::level::ERROR,
+                              "      -> state=%s (shutdown completed with failure)\n",
+                              state_name(after));
+                }
                 return false;
             }
             out.print(klog::level::INFO, "      -> %s -> %s (ok)\n",
@@ -668,6 +701,42 @@ void nvme_lifecycle(lifecycle_op_t op, const line_t* line, exec_log_slice& out)
     }
 }
 
+// ── pin / unpin（诊断桩，非生产接口）────────────────────────────
+// FS 层（rfs_trimmed）落地前，用它验证「有挂载 → 拒绝 offline/shutdown」
+// 这条防呆链路。pin 会**真的**占住计数：此后 offline/shutdown 被拒绝，
+// 直到 unpin。它与未来的挂载者共用同一本账（fs_pin_count），不是影子计数。
+void nvme_pin(const line_t* line, bool want_pin, exec_log_slice& out)
+{
+    const char* verb = want_pin ? "pin" : "unpin";
+    uint64_t v = 0;
+    if (line->token_count < 3 || !token_to_uint64(line->tokens[2], &v) ||
+        v >= NVMe_Controller::controllers_count) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: nvme %s <idx>  (idx < %u)\n",
+                  verb, (unsigned)NVMe_Controller::controllers_count);
+        return;
+    }
+    NVMe_Controller* c = NVMe_Controller::node_array[v].controller;
+    if (c == nullptr) {
+        out.print(klog::level::ERROR, "[ERROR] nvme %s: idx %u detached\n",
+                  verb, (unsigned)v);
+        return;
+    }
+    if (want_pin) {
+        const NVMe::ctrl_state_t st = c->get_state();
+        if (!c->try_pin_fs()) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] nvme pin %u refused: state=%s (need READY)\n",
+                      (unsigned)v, state_name(st));
+            return;
+        }
+    } else {
+        c->unpin_fs();   // 下溢由 unpin_fs 自己报错留痕，不改账
+    }
+    out.print(klog::level::INFO, "[nvme] %s nvme%u: pins=%u\n",
+              verb, (unsigned)v, (unsigned)c->get_fs_pin_count());
+}
+
 }  // namespace
 
 KURD_t cmd_nvme(const line_t* line, exec_log_slice& out)
@@ -675,7 +744,7 @@ KURD_t cmd_nvme(const line_t* line, exec_log_slice& out)
     if (line->token_count < 2) {
         out.print(klog::level::ERROR,
                   "[ERROR] Usage: nvme <list|regs [idx] [raw <off_dword> <count>]"
-                  "|online|offline|shutdown <all|idx|[seg:]bus:dev.func>>\n");
+                  "|online|offline|shutdown|pin|unpin <...>>\n");
         return KURD_t{};
     }
 
@@ -716,6 +785,12 @@ KURD_t cmd_nvme(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
+    // ── pin / unpin（诊断桩：模拟 FS 挂载钉住，验证 offline/shutdown 防呆）──
+    if (tok_is(line->tokens[1], "pin") || tok_is(line->tokens[1], "unpin")) {
+        nvme_pin(line, tok_is(line->tokens[1], "pin"), out);
+        return KURD_t{};
+    }
+
     // ── 生命周期（online / offline / shutdown）──
     lifecycle_op_t op;
     bool is_lifecycle = true;
@@ -740,7 +815,7 @@ KURD_t cmd_nvme(const line_t* line, exec_log_slice& out)
 }
 
 const kshell_v2_cmd_t g_nvme_v2_command_table[] = {
-    {"nvme", "NVMe controller diagnostics <list|regs|online|offline|shutdown>",
+    {"nvme", "NVMe controller diagnostics <list|regs|online|offline|shutdown|pin|unpin>",
         cmd_nvme, command_risk_level_t::SAFE, false},
 };
 

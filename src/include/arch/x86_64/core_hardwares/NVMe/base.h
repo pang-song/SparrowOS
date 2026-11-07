@@ -403,9 +403,15 @@ namespace DEVICES_locs {
                 constexpr uint16_t shst_timeout = 4;               // 等 SHST=10b && ST=0 超时
                 constexpr uint16_t controller_fatal = 5;           // CSTS.CFS=1
                 constexpr uint16_t controller_disable_timeout = 6; // 强制下 EN=0 后 RDY 未落 0
+                constexpr uint16_t fs_mounted = 7;                 // 有已挂载 FS 钉住控制器（防呆拒绝）
             }
         }
         constexpr uint8_t Offline = 0xff;
+        namespace offline_results {
+            namespace fail_reasons {
+                constexpr uint16_t fs_mounted = 1;                 // 有已挂载 FS 钉住控制器（防呆拒绝）
+            }
+        }
     }
 }
 
