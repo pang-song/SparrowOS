@@ -16,19 +16,22 @@
  * 直接对 `/boot.cfg.blob` 调 `find_by_key()` / `get_uuid()`；守卫的三条 UUID
  * 全部按同一方式取值、按 16 字节比较（§2.7）。
  *
- * M2 → M3 的分界：
+ * M2 → M3 → M4 的分界：
  *   · M2（已落地）：状态机、卷租约、`log status` / `log mount`。
- *   · M3（本文件）：boot 内唯一的 `kshell_log_<salt>.txt`、句柄钉、原始环
+ *   · M3（已落地）：boot 内唯一的 `kshell_log_<salt>.txt`、句柄钉、原始环
  *     P/C 游标、文本 drain。文件内容全部是可读文本（§4.1/KR-06）。
+ *   · M4（本文件）：`log flush`（drain + commit + reopen）、`shutdown`
+ *     （drain + commit + 释放句柄钉 / 卷租约 + umount）、`exit` 租约守卫、
+ *     `kglog` 瞬时原始转储 + 全局 `default_kglog_path`（§4.2 / §5.3 / §7.3）。
  *
  * 环的所有权在 kshell 侧：`kshell_v2` 在进入命令循环前调用
  * `rfs_log_attach_ring()` 把会话持久环交给本层；本层只读 soul / buff，
  * 不拥有环、不生产记录。生产侧在每条记录入环前调用
  * `rfs_log_ring_guard()` 让本层有机会先 drain（KR-07 无疏漏）。
  *
- * 落盘 / 提交的分界：drain 只 pwrite 数据块，不提交 inode。commit
- * （sync → close → sync → reopen）与关机收尾属 M4；M3 的验收是
- * "文件按记录逐条追加、P/C 可观测"。
+ * 落盘 / 提交的分界：drain 只 pwrite 数据块，不提交 inode。commit 走
+ * §5.3 的顺序 `sync → close → sync → (reopen)`；`close()` 是 inode 的
+ * 唯一提交点，所以 flush 会更换句柄号（卷租约不变）。
  */
 #include <stdint.h>
 
@@ -121,6 +124,73 @@ void mount_now();
 /// 只读状态快照（`log status` 永远可用）；调用时刷新 P/C/文件大小等运行期字段。
 const status_view& status();
 
+// ════════════════════════════════════════════════════════════════════
+// M4：提交 / 关机 / kglog
+// ════════════════════════════════════════════════════════════════════
+
+struct flush_result {
+    bool     ok;
+    char     reason[40];    ///< ok=false 时非空（not_ready / io_error / commit_*）
+    char     detail[64];
+    uint64_t bytes;         ///< 提交后的文件大小
+    uint64_t handle;        ///< reopen 后的新句柄（close 会换号）
+};
+
+struct shutdown_result {
+    log_state state_before;
+    bool      drained;
+    bool      committed;
+    bool      lease_released;
+    bool      unmounted;
+    char      reason[40];    ///< 任一步失败时的首个具名 reason
+    char      detail[96];
+    uint64_t  bytes;         ///< 关机前文件大小
+    char      uuid[37];
+    char      file_path[96];
+};
+
+struct kglog_result {
+    bool     ok;
+    char     reason[40];
+    char     detail[96];
+    char     path[96];      ///< 回显实际写入路径（含盘符前缀）
+    uint64_t bytes;         ///< 88B 头 + 环有效前缀
+    uint64_t records;
+};
+
+/**
+ * `log flush`（KR-08 / §5.3）：drain → sync → close（提交 inode）→ sync →
+ * reopen + lseek(end)。只有 READY 允许；其它状态只报错、不改状态机。
+ */
+flush_result flush_now();
+
+/**
+ * `shutdown` 的日志收尾（KR-09 / §7.3）：drain（READY）→ commit（close，
+ * 不 reopen）→ 释放句柄钉 → 释放卷租约 → umount。非 READY 时跳过 drain，
+ * 但**仍释放已持有的租约 / 句柄并卸载**（否则 exit 守卫会永久锁死）。
+ * 成功后状态归 DISABLED（本 boot 内唯一出口）。
+ */
+shutdown_result shutdown_finalize();
+
+/**
+ * `kglog [<X:><abs>]`（KR-11 / §4.2）：把全局内核环（`kernel_ring()`）按
+ * `[88B header][环有效前缀]` 瞬时写入目标文件。
+ *   · spec 为空 = 用 `default_kglog_path`（未就绪时该指针为空 → 报错）；
+ *   · 命令自己 `open → truncate(0) → pwrite → close`，不取租约、不钉句柄、
+ *     不参与 P/C；`close()` 即 inode 提交点。
+ */
+kglog_result kglog_now(const char* spec);
+
+/// `default_kglog_path`：READY 时指向静态缓冲 `<letter>:/sparrowOS_logs/kglog.bin`，
+/// 其余状态为 nullptr（无参 kglog 不猜落点）。指向静态存储，无全局构造。
+extern char* default_kglog_path;
+
+/**
+ * `exit` 守卫（KR-22）：日志卷仍持租约时返回盘符，否则返回 0。
+ * kshell 主循环看到非 0 → 拒绝退出并提示 `shutdown`。
+ */
+int lease_letter();
+
 } // namespace rfs_log
 
 // ── 供 kshell_v2 主循环 / 环生产端调用的链接名 ─────────────────────────
@@ -140,3 +210,7 @@ int rfs_log_ring_guard(uint32_t body_len);
 
 /// 一条命令的输出切片全部入环之后调用：P2 定为"每条命令结束 drain 一次"。
 void rfs_log_ring_slice_done();
+
+/// `exit` 守卫（供给 kshell_v2 主循环，utils 层不包含 FS 头）：
+/// 返回日志卷盘符（'A'..'Z'），无租约 / 已 shutdown 返回 0。
+int rfs_log_lease_letter();

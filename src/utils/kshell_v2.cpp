@@ -170,7 +170,27 @@ void* kshell_v2::main_loop(void* arg)
         if (s_line.token_count == 0) continue;
         ++s_stats.lines_in;
 
-        if (token_is(s_line.tokens[0], "exit")) break;   // 内建退出
+        // ── 内建退出 + 日志卷租约守卫（KR-22 / §7.6）──
+        //   租约还挂着时不允许线程先死：否则卷永远是被钉住的、句柄的 inode
+        //   停在未提交状态，`nvme offline/shutdown` 也会被 fs_mounted 拒绝。
+        //   唯一出口是 `shutdown`（它先 drain+commit+umount，再复位）。
+        if (token_is(s_line.tokens[0], "exit"))
+        {
+#ifdef KERNEL_MODE
+            extern int rfs_log_lease_letter();
+            const int lease = rfs_log_lease_letter();
+            if (lease != 0)
+            {
+                s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+                s_slice->print(klog::level::WARNING,
+                               "refused: kshell_log holds %c:; use shutdown\n",
+                               (char)lease);
+                commit_and_emit();
+                continue;
+            }
+#endif
+            break;
+        }
 
         // ── ② 执行（handler 往 s_slice 记业务日志）──
         //   每条命令运行前：切片 seq 基准 ← 会话环当前条目计数。

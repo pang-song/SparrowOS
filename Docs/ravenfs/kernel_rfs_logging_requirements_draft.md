@@ -1,9 +1,11 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.5：常驻文件 + 卷租约 + 文本 drain）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.6：commit / 关机 / kglog）
 
 > 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘；
 > v7.2 按设计方 2026-11-07 六条拍板收口：单键启用 / 一 boot 一文件 / 只 shutdown 卸载 /
 > `exit` 守卫 / `mount_by_uuid` / kglog 可选路径；
-> v7.5 记录 M3 落地事实：salt 取墙钟微秒 hex、文件打开/句柄钉、P/C 与 drain 触发点）
+> v7.5 记录 M3 落地事实：salt 取墙钟微秒 hex、文件打开/句柄钉、P/C 与 drain 触发点；
+> v7.6 记录 M4 落地事实：flush 的 close/reopen、shutdown 收尾顺序、kglog 88B 头、
+> 关机后的抢屏 + x86 复位兜底）
 > 定位：**直接移植 `src/init/ravenfs` 裁剪核心**，kshell 线程单线程独占 FS。
 > 双卷隔离：kernel 日志卷与 init/panic 卷物理分离；kernel 永不写 panic 卷。
 > **无卷可退**：日志卷缺失 / 设备不在 / 挂载失败都是**正常降级状态**，不是错误假设。
@@ -464,12 +466,34 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 |---|---|
 | 每条记录入环前容量闸（KR-07） | `kshell_v2::commit_slice_to_ring()` → `rfs_log_ring_guard(len)` |
 | 每条命令结束 | 同上，切片末尾 `rfs_log_ring_slice_done()` |
-| 手动 `log flush` / 关机 | M4 |
+| 手动 `log flush` | `flush_now()`：drain → commit(reopen) |
+| 关机 | `shutdown_finalize()`：drain → commit(不 reopen) |
 
 - 切片逐条入环，所以单条过大的命令天然被「逐记录」拆分；`guard` 只在
   `P−C+span > buffSize` 时同步 drain，drain 失败即 `IO_ERROR` 并拒写。
 - 非 READY 时 guard 只放行入环（可回绕）并计 `pre_ready`；`IO_ERROR` 起
   拒写并计 `dropped`（KR-13：停止落盘、不覆盖未落盘数据）。
+
+### 6.3 M4 输出契约（flush / kglog / exit 守卫）
+
+```
+[INFO]  log flush: ok state=READY handle=%llu size=%llu
+[ERROR] log flush: state=%s reason=%s detail=%s
+[INFO]  kglog: ok path=%s bytes=%llu records=%llu
+[ERROR] kglog: reason=%s detail=%s
+[WARNING] refused: kshell_log holds %c:; use shutdown
+```
+
+- `log flush` 只在 READY 成功；`reason=not_ready|io_error|commit_sync|commit_close|reopen|...`。
+  `handle=` 是 **close/reopen 之后的新句柄号**（`close()` 是 inode 提交点，句柄号会变，
+  卷租约与文件名不变）。
+- `kglog` 的 `path` 原样回显 `<X:><abs>`（无参时回显 `default_kglog_path`）；
+  `bytes` = 88B 头 + 环有效前缀，`records` = 落盘时的 `accumulate_record_count`。
+- `exit` 守卫在租约仍被 `kshell_log` 持有时打印拒绝行并**留在命令循环**；
+  无租约 / 已 shutdown 时行为不变。
+- `shutdown` 本身不产生切片输出（它不返回）：日志收尾结果通过串口与
+  「抢占 GOP 左上角」的硬编码横幅给出，随后按 `0xCF9 → i8042 0xFE → 三重故障`
+  复位，**绝不回到 kshell**。任何收尾失败也只体现在横幅里，不假装成功。
 
 ---
 
@@ -503,7 +527,15 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 ⑥ 才允许 NVMe shutdown/offline / UEFI reset（沿用既有路径）
 ```
 
-非 `READY` 时跳过 ②–⑤，直接 ⑥。
+非 `READY` 时不 drain / 不 commit；但**只要租约还在**（典型：`IO_ERROR`），
+仍执行 ④–⑤（释放句柄钉 / 租约 / umount）再 ⑥ —— 否则 `exit` 守卫会永久
+锁死，缺陷比"跳过收尾"更大。
+
+**M4 落地（v7.6）**：⑥ 之后的行为按设计方 2026-11-07 拍板：先用硬编码 GOP
+从屏幕左上角打印"长按电源键可安全复位"+ 收尾结果（同时写串口留痕），再按
+`0xCF9 → i8042 0xFE → 三重故障` 顺序尝试复位；**任何情况下都不返回 kshell**
+（日志卷已卸载，回去只会产生"看似在跑、实际没落盘"的假象）。kernel 里目前
+没有可用的 UEFI runtime reset 接线，所以三重故障是最终兜底。
 
 - **执行者**（D15）：①–⑤ 是 **kshell 日志策略**；`rfs_trimmed` 只提供
   `mount_volume_by_uuid` / `volume_release` / `umount` 这些机制，不主动收尾。
@@ -716,3 +748,4 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | 2026-11-07 | **v7.2 设计方六条拍板 + kglog 更正**：①`kshell_log.target_uuid` 单键、空 = 不启用（D11/KR-01）；②一个 boot 一个 `kshell_log_<salt>.txt`，salt 用启动墙钟保证每 boot 唯一、同 boot 重挂续写（D12/KR-05）；③删除 `log umount`，只有 `shutdown` 卸载（D13/KR-09）；④有租约时 `exit` 拒绝并提示 `shutdown`（KR-22/§7.6）；⑤按 UUID 找卷只留 `mount_volume_by_uuid` 一份实现（KR-23/§2.3）；⑥落盘全文本 + 原始环 P/C 分层，互不替代（§4.1/§5）。另：kglog 改为 `kglog [<X:><abs>]` + 全局 `default_kglog_path`，默认借用日志卷，且为**瞬时 open→truncate→pwrite→close**，与 kshell_log 的常驻模型区分（D14/§4.2/KR-11）。新增卷租约 / 句柄钉（KR-20/21），并记录 entity 的 inode 唯一提交点是 `close()` 这一约束（§5.3）。 |
 | 2026-11-07 | **v7.3 双卷守卫加强**：设计方明确"日志卷坚决不能共用 init 或 panic 卷"。①新增专门状态 `REFUSED_SHARED_VOLUME`（取代原 panic-only 的 `REFUSED_GUARD`），覆盖日志 UUID == init / panic 任一目标；②判定提前到 kshell 启动、任何设备 I/O 之前（§2.7），`REFUSED_SHARED_VOLUME` 为本次 boot 终态；③挂载后再用实际 SB UUID 复查（第二道闸）；④记录实现方式：守卫直接走 `boot_blob_praser.hpp` 的 `find_by_key()` / `get_uuid()`，不依赖 `BOOT_CFG_SCHEMA` 的 owner 落地（原扩 owner 方案作废）；⑤新键不再登记 `BOOT_CFG_SCHEMA`——`kshell_log.target_uuid` 现场 `find_by_key`/`get_uuid` 取值，旧 schema 保留不拆不扩（D16）。 |
 | 2026-11-07 | **v7.4 M2 落地**：`rfs_log_backend` 收口 —— blob 三 UUID 守卫（配置层 + SB 复查双闸）、`mount_volume_by_uuid` 挂载、`/sparrowOS_logs/` 目录退卷根、`volume_hold(kshell_log)`；命令面 `log status` / `log mount`，`log umount` 不存在。补齐 §6.1 输出契约；机制侧新增 `mount_result.candidates` 供 `NO_DEVICE` 状态显示候选数。本阶段不开文件、不接环（M3）。 |
+| 2026-11-07 | **v7.6 M4 落地**：①`log flush` 按 §5.3 顺序 `sync → close(提交 inode) → sync → reopen`，句柄号迁移、卷租约与文件名不变；②`shutdown` = drain → commit（不 reopen）→ 释放句柄钉 → 释放卷租约 → umount → 状态归 `DISABLED`；`IO_ERROR` 下也释放租约（否则 `exit` 守卫永久锁死）；③`exit` 守卫：租约仍被持有 → 打印 `refused: kshell_log holds <X:>; use shutdown` 并留在命令循环；④`kglog [<X:><abs>]`：全局 `kernel_ring()` 按 `[88B leave_with_log_header][环有效前缀]` 瞬时 `open → truncate(0) → pwrite → close`，`default_kglog_path` 指向静态缓冲；⑤关机终点按设计方拍板：硬编码 GOP 左上角横幅 + 串口留痕，随后 `0xCF9 → i8042 0xFE → 三重故障` 复位，**绝不返回 kshell**。新增 `Tools/kshell-ci/cases/log_m4.cmds`（9 例）。 |

@@ -17,8 +17,13 @@
  * 生产者（kshell 会话环）在每条记录入环前调用 `rfs_log_ring_guard()`，
  * 由本层决定"先 drain 腾空间"还是"拒绝本条"（KR-07 无疏漏）。
  *
- * 本阶段不做提交：pwrite 只改数据块与句柄内 inode 映像，`close()` 才是
- * inode 的提交点（§5.3）。`log flush` / `shutdown` 收尾属 M4。
+ * 提交（M4，§5.3）：`sync → close → sync → reopen`。`close()` 是 inode 的
+ * 唯一提交点，所以 flush 会更换句柄号；卷租约与文件名不变。关机的收尾顺序
+ * 见 §7.3：drain → commit（不 reopen）→ 释放句柄钉 → 释放卷租约 → umount。
+ *
+ * kglog（§4.2）是独立落点：全局内核环（`kernel_ring()`）按
+ * `[88B leave_with_log_header][环有效前缀]` 瞬时写盘，不取租约、不钉句柄、
+ * 不参与 P/C；`close()` 即提交点。
  */
 #include "rfs_log_backend.h"
 
@@ -29,7 +34,9 @@
 #include "boot/panic_v2.h"                      // panic_v2_bbs()
 #include "boot_blob_praser.hpp"                 // find_by_key / get_uuid
 #include "init/ravenfs/rfs_platform.h"          // platform_time_now（salt 用墙钟）
+#include "init/util/leave_with_log.h"           // leave_with_log_header（kglog 88B 头）
 #include "kcirclebufflogMgr.h"                  // DmesgRingBuffer_v2 / log_record_head_t
+#include "log/init_printk.h"                    // kernel_ring()（kglog 的全局环）
 #include "log/printk.h"                         // klog::printk
 #include "log/vprintkv2.h"                      // klog::vprintkv2
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
@@ -82,6 +89,9 @@ uint64_t g_salt_value = 0;
 char     g_salt_text[24] = {};
 char     g_file_path[96] = {};
 char     g_text[kTextChunk];
+
+/// `default_kglog_path` 的静态落点（§4.2：指向静态缓冲，禁全局构造函数）。
+char g_kglog_default[96] = {};
 
 void copy_str(char* dst, uint32_t cap, const char* src)
 {
@@ -488,6 +498,18 @@ bool drain_now()
     return true;
 }
 
+/// `<letter>:<dir>/kglog.bin`（§4.2 D14：默认借用 kshell_log 的卷与目录）。
+/// dir 退卷根时自然成为 `<letter>:/kglog.bin`，不产生双斜杠。
+void set_default_kglog_path(char letter)
+{
+    const char* dir = (g_status.dir[0] != '\0') ? g_status.dir : "/";
+    const uint32_t n = (uint32_t)strlen_in_kernel(dir);
+    const bool slash = (n > 0 && dir[n - 1] == '/');
+    set_text(g_kglog_default, sizeof(g_kglog_default),
+             slash ? "%c:%skglog.bin" : "%c:%s/kglog.bin", letter, dir);
+    default_kglog_path = g_kglog_default;
+}
+
 /// 打开 / 创建本 boot 的日志文件，并把句柄纳入 1024 槽表后钉住。
 /// 任何失败自行回滚已取得的句柄；调用方负责回滚卷租约。
 bool open_log_file(volume_slot* vs)
@@ -580,10 +602,183 @@ bool open_log_file(volume_slot* vs)
         g_status.handle    = g_handle;
         copy_str(g_status.salt, sizeof(g_status.salt), g_salt_text);
         copy_str(g_status.file_path, sizeof(g_status.file_path), g_file_path);
+        set_default_kglog_path(vs->letter);
         return true;
     }
 
     return fail_io("salt_collision", "open");
+}
+
+// ════════════════════════════════════════════════════════════════════
+// M4：commit（§5.3）/ flush / shutdown / kglog
+// ════════════════════════════════════════════════════════════════════
+
+/// commit 之后重新打开同一路径并把句柄重新钉住（卷租约不变，句柄号会变）。
+bool reopen_after_commit(volume_slot* vs)
+{
+    ravenfs_entity_t* fs = vs->fs;
+    if (fs == nullptr) return fail_io("volume_gone", "reopen");
+
+    living_file_t f = fs->open(g_file_path);
+    if (f.err < 0) return fail_io("reopen", rc_name(-f.err));
+
+    int64_t size = -1;
+    if (!file_size(fs, f, &size)) {
+        fs->close(f);
+        return fail_io("file_size", "reopen");
+    }
+
+    uint32_t slot_index = 0;
+    if (!handle_find_free_slot(&slot_index)) {
+        fs->close(f);
+        return fail_io("handle_table_full", "reopen");
+    }
+    uint64_t h = 0;
+    if (handle_alloc(slot_index, (uint32_t)(vs->letter - 'A'), f,
+                     g_file_path, &h) != handle_state::ok) {
+        fs->close(f);
+        return fail_io("handle_table_full", "reopen");
+    }
+    ++vs->open_handles;
+
+    if (handle_hold(h, hold_owner::kshell_log) != handle_state::ok) {
+        handle_free(h);
+        if (vs->open_handles > 0) --vs->open_handles;
+        fs->close(f);
+        return fail_io("handle_hold", "reopen");
+    }
+
+    g_handle    = h;
+    g_file_open = true;
+    g_file_off  = (size > 0) ? (uint64_t)size : 0;
+    return true;
+}
+
+/**
+ * §5.3 的提交顺序：sync（位图）→ close（inode）→ sync（fr / SB）→ reopen。
+ * `reopen=false` 用于关机（不再继续记录）。任何一步失败 → IO_ERROR。
+ * 已在 IO_ERROR 时也可以调用：它会尽量把已写数据块的 inode 提交掉。
+ */
+bool commit_file(bool reopen)
+{
+    if (!g_file_open) return true;
+
+    volume_slot* vs = volume_by_index(g_vol_index);
+    if (vs == nullptr || vs->fs == nullptr) {
+        return fail_io("volume_gone", "commit");
+    }
+    handle_slot* hs = nullptr;
+    if (handle_lookup(g_handle, &hs) != handle_state::ok) {
+        return fail_io("handle_stale", "commit");
+    }
+
+    const living_file_t f = hs->file;
+    const uint64_t old_handle = g_handle;
+
+    // ① 先落位图 / 元数据账本（顺序不能反）。
+    int rc = vs->fs->sync();
+    if (rc < 0) return fail_io("commit_sync", rc_name(rc));
+
+    // ② 释放句柄钉 + 表槽：命令面的 close 拒绝钉住的句柄，这里是内部收尾。
+    (void)handle_release(old_handle, hold_owner::kshell_log);
+    handle_free(old_handle);
+    if (vs->open_handles > 0) --vs->open_handles;
+    g_handle    = 0;
+    g_file_open = false;
+
+    // ③ close = inode 唯一提交点。
+    rc = vs->fs->close(f);
+    if (rc < 0) return fail_io("commit_close", rc_name(rc));
+
+    // ④ fr / SB 落盘。
+    rc = vs->fs->sync();
+    if (rc < 0) return fail_io("commit_sync", rc_name(rc));
+
+    if (!reopen) return true;
+    return reopen_after_commit(vs);
+}
+
+/// 把全局内核环按 `[88B header][有效前缀]` 写进一个文件（kglog 的唯一落盘实现）。
+bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
+{
+    DmesgRingBuffer_v2* ring = kernel_ring();
+    if (ring == nullptr) {
+        copy_str(out.reason, sizeof(out.reason), "no_ring");
+        copy_str(out.detail, sizeof(out.detail), "kernel_ring");
+        return false;
+    }
+    const DmesgRingBuffer_soul* soul = ring->get_soul();
+    if (soul == nullptr || soul->buff == nullptr || soul->buffSize == 0) {
+        copy_str(out.reason, sizeof(out.reason), "no_ring");
+        copy_str(out.detail, sizeof(out.detail), "ring_unbound");
+        return false;
+    }
+
+    const uint64_t size    = soul->buffSize;
+    const uint64_t mileage = soul->accumulate_mileage;
+    const uint64_t valid   = (mileage < size) ? mileage : size;
+    const uint64_t start_mileage = mileage - valid;
+    const uint64_t start   = start_mileage % size;
+    const uint64_t first   = (size - start < valid) ? (size - start) : valid;
+    const uint64_t second  = valid - first;
+
+    leave_with_log_header hdr = {};
+    hdr.magic         = LEAVE_WITH_LOG_MAGIC;
+    hdr.version       = LEAVE_WITH_LOG_VERSION;
+    hdr.header_bytes  = sizeof(leave_with_log_header);
+    hdr.payload_bytes = valid;
+    hdr.total_bytes   = sizeof(leave_with_log_header) + valid;
+    hdr.record_count  = soul->accumulate_record_count;
+    hdr.mileage       = mileage;
+    hdr.buff_size     = size;
+    copy_str(hdr.target_uuid, sizeof(hdr.target_uuid), vs->uuid);
+
+    living_file_t f = vs->fs->open(path);
+    if (f.err < 0) {
+        copy_str(out.reason, sizeof(out.reason), "file_open");
+        copy_str(out.detail, sizeof(out.detail), rc_name(-f.err));
+        return false;
+    }
+
+    // 创建或原地截断覆写（open 本身不截断，§4.2）。
+    int rc = vs->fs->truncate(f, 0);
+    if (rc < 0) {
+        vs->fs->close(f);
+        copy_str(out.reason, sizeof(out.reason), "truncate");
+        copy_str(out.detail, sizeof(out.detail), rc_name(rc));
+        return false;
+    }
+
+    const uint8_t* base = static_cast<const uint8_t*>(soul->buff);
+    uint64_t off = 0;
+    const struct { const uint8_t* p; uint64_t n; } segs[3] = {
+        { reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr) },
+        { base + start, first },
+        { base, second },
+    };
+    for (uint32_t i = 0; i < 3; ++i) {
+        if (segs[i].n == 0) continue;
+        const int64_t w = vs->fs->pwrite(f, segs[i].p, segs[i].n, off);
+        if (w < 0 || (uint64_t)w != segs[i].n) {
+            vs->fs->close(f);
+            copy_str(out.reason, sizeof(out.reason), "pwrite");
+            copy_str(out.detail, sizeof(out.detail),
+                     (w < 0) ? rc_name(-(int)w) : "short_write");
+            return false;
+        }
+        off += segs[i].n;
+    }
+
+    rc = vs->fs->close(f);              // close = inode 提交点（命令返回即持久）
+    if (rc < 0) {
+        copy_str(out.reason, sizeof(out.reason), "close");
+        copy_str(out.detail, sizeof(out.detail), rc_name(rc));
+        return false;
+    }
+
+    out.bytes   = off;
+    out.records = hdr.record_count;
+    return true;
 }
 
 /// 挂载成功后的公共收尾：字段快照 + 第二道闸 + 目录 + 卷租约 + 日志文件。
@@ -891,6 +1086,151 @@ const status_view& status()
     return g_status;
 }
 
+// ════════════════════════════════════════════════════════════════════
+// M4：提交 / 关机 / kglog
+// ════════════════════════════════════════════════════════════════════
+
+char* default_kglog_path = nullptr;
+
+int lease_letter()
+{
+    if (g_status.hold != hold_owner::none && g_status.letter != 0) {
+        return (int)g_status.letter;
+    }
+    return 0;
+}
+
+flush_result flush_now()
+{
+    flush_result r{};
+    if (g_status.state != log_state::ready || !g_file_open) {
+        copy_str(r.reason, sizeof(r.reason),
+                 (g_status.state == log_state::io_error) ? "io_error" : "not_ready");
+        copy_str(r.detail, sizeof(r.detail), state_name(g_status.state));
+        return r;
+    }
+
+    if (!drain_now()) {
+        copy_str(r.reason, sizeof(r.reason), g_status.reason);
+        copy_str(r.detail, sizeof(r.detail), g_status.detail);
+        return r;
+    }
+    if (!commit_file(true)) {
+        copy_str(r.reason, sizeof(r.reason), g_status.reason);
+        copy_str(r.detail, sizeof(r.detail), g_status.detail);
+        return r;
+    }
+
+    r.ok     = true;
+    r.bytes  = g_file_off;
+    r.handle = g_handle;
+    return r;
+}
+
+shutdown_result shutdown_finalize()
+{
+    shutdown_result r{};
+    r.state_before = g_status.state;
+    copy_str(r.uuid, sizeof(r.uuid), g_status.uuid);
+
+    // ① READY 才 drain；② commit（不 reopen）：
+    //    即使已 IO_ERROR，也要尽量把已写数据块的 inode 提交掉（close 是提交点）。
+    if (g_status.state == log_state::ready) {
+        r.drained = drain_now();
+    } else {
+        r.drained = true;
+    }
+    if (g_file_open) {
+        r.committed = commit_file(false);
+    } else {
+        r.committed = true;
+    }
+    r.bytes = g_file_off;
+    copy_str(r.file_path, sizeof(r.file_path), g_file_path);
+
+    if (!r.committed && r.reason[0] == '\0') {
+        copy_str(r.reason, sizeof(r.reason), g_status.reason);
+        copy_str(r.detail, sizeof(r.detail), g_status.detail);
+    }
+
+    // ③ 释放卷租约（必须先于 umount；否则 umount 以 volume_held 拒绝自己）。
+    const char letter = g_status.letter;
+    if (letter != 0 && g_status.hold != hold_owner::none) {
+        const hold_result hr = volume_release(letter, hold_owner::kshell_log);
+        r.lease_released = hr.ok;
+        if (!hr.ok && r.reason[0] == '\0') {
+            copy_str(r.reason, sizeof(r.reason), hr.reason);
+            copy_str(r.detail, sizeof(r.detail), hr.detail);
+        }
+    } else {
+        r.lease_released = true;
+    }
+    g_status.hold = hold_owner::none;
+
+    // ④ umount：这是本 boot 内唯一卸载点（D13 / KR-09）。
+    if (letter != 0) {
+        const umount_result u = umount_letter(letter, false);
+        r.unmounted = u.ok;
+        if (!u.ok && r.reason[0] == '\0') {
+            copy_str(r.reason, sizeof(r.reason), u.reason);
+            copy_str(r.detail, sizeof(r.detail), u.detail);
+        }
+    } else {
+        r.unmounted = true;
+    }
+
+    // ⑤ 状态归 DISABLED：READY 的唯一出口，也是 exit 守卫放行的依据。
+    reset_runtime();
+    g_status.state = log_state::disabled;
+    copy_str(g_status.reason, sizeof(g_status.reason), "shutdown");
+    default_kglog_path = nullptr;
+    g_kglog_default[0] = '\0';
+    return r;
+}
+
+kglog_result kglog_now(const char* spec)
+{
+    kglog_result r{};
+    if (spec == nullptr || spec[0] == '\0') {
+        spec = default_kglog_path;
+        if (spec == nullptr) {
+            copy_str(r.reason, sizeof(r.reason), "no_default");
+            copy_str(r.detail, sizeof(r.detail), "kshell_log not ready");
+            return r;
+        }
+    }
+
+    // 只接受 `<X:><abs path>`：盘符 + 冒号 + 卷内绝对路径。
+    if (!(spec[0] >= 'A' && spec[0] <= 'Z') || spec[1] != ':' || spec[2] != '/') {
+        copy_str(r.reason, sizeof(r.reason), "bad_path");
+        copy_str(r.detail, sizeof(r.detail), "want <X:>/abs");
+        return r;
+    }
+    const char letter = spec[0];
+    char path[96];
+    copy_str(path, sizeof(path), spec + 2);
+    set_text(r.path, sizeof(r.path), "%c:%s", letter, path);
+
+    volume_slot* vs = nullptr;
+    if (!volume_by_letter(letter, &vs) || vs == nullptr ||
+        vs->state != vol_state::mounted || vs->fs == nullptr) {
+        copy_str(r.reason, sizeof(r.reason), "volume_not_mounted");
+        copy_str(r.detail, sizeof(r.detail), "kglog target");
+        return r;
+    }
+    if (!volume_check_alive(vs)) {
+        copy_str(r.reason, sizeof(r.reason), "dead_volume");
+        copy_str(r.detail, sizeof(r.detail), "kglog target");
+        return r;
+    }
+
+    if (!dump_kernel_ring_file(vs, path, r)) {
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
 } // namespace rfs_log
 
 // ════════════════════════════════════════════════════════════════════
@@ -952,4 +1292,9 @@ int rfs_log_ring_guard(uint32_t body_len)
 void rfs_log_ring_slice_done()
 {
     (void)rfs_log::drain_now();
+}
+
+int rfs_log_lease_letter()
+{
+    return rfs_log::lease_letter();
 }

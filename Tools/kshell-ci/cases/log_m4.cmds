@@ -1,0 +1,72 @@
+# log M4 黑盒：flush 提交 / kglog 瞬时转储 / exit 租约守卫
+# 说明：shutdown 会复位整机、永不返回 kshell，因此不放进本清单；
+#       它由单独一轮启动 + serial.log 验收（见 Docs §7.3 / A9）。
+
+@case LOG-M4-1 前置：READY 且文件已打开
+@cmd log status
+@has log status: state=READY
+@has hold=kshell_log
+@regex log status: file=.* open=1 size=[1-9][0-9]* handle=[1-9][0-9]*
+
+@case LOG-M4-2 log flush = drain + close(提交 inode) + reopen
+@cmd log flush
+@has log flush: ok state=READY
+@regex log flush: ok state=READY handle=[1-9][0-9]* size=[1-9][0-9]*
+@cmd log status
+@has log status: state=READY
+@has open=1
+@not state=IO_ERROR
+
+@case LOG-M4-3 flush 后继续记录不重复、不中断
+@cmd help
+@cmd help
+@cmd log status
+@regex log status: ring=P=([0-9]+) C=\1 undrained=0
+@not dropped=[1-9]
+@not state=IO_ERROR
+
+@case LOG-M4-4 连续两次 flush（句柄迁移后仍能 reopen）
+@cmd log flush
+@has log flush: ok state=READY
+@cmd log flush
+@has log flush: ok state=READY
+@cmd log status
+@has log status: state=READY
+@has open=1
+@has hold=kshell_log
+
+@case LOG-M4-5 kglog 无参 → default_kglog_path
+@cmd kglog
+@regex kglog: ok path=[A-Z]:/sparrowOS_logs/kglog\.bin bytes=([1-9][0-9]*) records=[0-9]+
+@not kglog: reason=
+
+@case LOG-M4-6 kglog 显式 <X:><abs> 覆写
+@cmd kglog A:/sparrowOS_logs/kglog_explicit.bin
+@regex kglog: ok path=A:/sparrowOS_logs/kglog_explicit\.bin bytes=([8-9][0-9]|[1-9][0-9]{2,}) records=[0-9]+
+@not kglog: reason=
+
+@case LOG-M4-7 kglog 文件头是 88B leave_with_log_header
+# 干净启动时 kshell_log 占 slot0/gen1 = 1024；kglog 不占句柄，所以这里是 1025。
+@cmd rfs_trimmed open A:/sparrowOS_logs/kglog.bin
+@has rfs_trimmed open: ok handle=1025
+@cmd rfs_trimmed pread 1025 0 8
+@has |LWL1
+@cmd rfs_trimmed close 1025
+@has rfs_trimmed close: ok
+
+@case LOG-M4-8 kglog 是瞬时落点：不留下常驻句柄
+@cmd rfs_trimmed handles
+@not path=/sparrowOS_logs/kglog.bin
+@not path=/sparrowOS_logs/kglog_explicit.bin
+
+@case LOG-M4-9 有租约时 exit 拒绝并提示 shutdown
+@cmd exit
+@has refused: kshell_log holds A:; use shutdown
+@cmd log status
+@has log status: state=READY
+
+@case LOG-M4-10 拒绝 exit 之后日志继续工作
+@cmd help
+@cmd log status
+@regex log status: ring=P=([0-9]+) C=\1 undrained=0
+@not state=IO_ERROR
