@@ -273,13 +273,409 @@ void nvme_regs_raw(uint32_t idx, uint32_t off, uint32_t count, exec_log_slice& o
     }
 }
 
+// ── 生命周期命令（online / offline / shutdown）───────────────────
+//
+// 语义与顺序以 Docs/Drivers/NVMe/ctrl_lifecycle_draft.md 为唯一权威：
+//   online   : UNINIT → device_init → READY（READY 幂等 NOOP；SHUTDOWN 拒绝）
+//   offline  : READY → offline() → UNINIT（不写 SHN；释放到可重新 device_init）
+//   shutdown : READY → shutdown() → SHUTDOWN（写 SHN；主机资源保留，kernel.elf 内
+//              终态，不能复活）
+//
+// 危险点：
+//   · offline 会拆掉块设备，后续 `blk` 访问返回 not_ready；拆前确认；
+//   · shutdown 是不可逆 latch（本映像内），同样确认；
+//   · online 只是重建资源，不写 SHN，不需要确认——它正是 offline 的复位手段。
+
+enum class lifecycle_op_t : uint8_t { online, offline, shutdown };
+
+const char* lifecycle_op_name(lifecycle_op_t op)
+{
+    switch (op) {
+        case lifecycle_op_t::online:   return "online";
+        case lifecycle_op_t::offline:  return "offline";
+        case lifecycle_op_t::shutdown: return "shutdown";
+    }
+    return "?";
+}
+
+const char* shutdown_reason_name(uint16_t r)
+{
+    namespace reasons = DEVICES_locs::NVMe_events::shutdown_results::fail_reasons;
+    switch (r) {
+        case reasons::not_ready:                  return "not_ready";
+        case reasons::busy:                       return "busy";
+        case reasons::drain_timeout:              return "drain_timeout";
+        case reasons::io_queue_delete_fail:       return "io_queue_delete_fail";
+        case reasons::shst_timeout:               return "shst_timeout";
+        case reasons::controller_fatal:           return "controller_fatal";
+        case reasons::controller_disable_timeout: return "controller_disable_timeout";
+        default:                                  return "?";
+    }
+}
+
+int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool parse_hex_span_u32(const char* p, size_t n, uint32_t* out)
+{
+    if (n == 0 || n > 8)
+        return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int d = hex_nibble(p[i]);
+        if (d < 0) return false;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return true;
+}
+
+struct target_bdf_t {
+    uint16_t seg;
+    uint8_t  bus;
+    uint8_t  dev;
+    uint8_t  func;
+    bool     has_seg;
+};
+
+// 只接受 [seg:]bus:dev.func（与 `lspci -s` 的精确形式一致；生命周期命令拒绝
+// “按总线批量”，避免一条命令误伤同总线上无关设备）。
+bool parse_target_bdf(const token_t& t, target_bdf_t* out)
+{
+    size_t colon[2] = {0, 0};
+    int    nc = 0;
+    size_t dot = t.len;
+    for (size_t i = 0; i < t.len; ++i) {
+        const char c = t.str[i];
+        if (c == ':') {
+            if (nc >= 2) return false;
+            colon[nc++] = i;
+        } else if (c == '.') {
+            if (dot != t.len) return false;
+            dot = i;
+        }
+    }
+    if (nc == 0 || dot == t.len || dot < (size_t)(nc == 2 ? colon[1] : colon[0]))
+        return false;
+
+    size_t seg_n = 0, bus_n = 0, dev_n = 0, func_n = 0;
+    const char* seg_p = nullptr;
+    if (nc == 2) {
+        seg_p = t.str;
+        seg_n = colon[0];
+        bus_n = colon[1] - colon[0] - 1;
+        dev_n = dot - colon[1] - 1;
+    } else {
+        bus_n = colon[0];
+        dev_n = dot - colon[0] - 1;
+    }
+    func_n = t.len - dot - 1;
+
+    uint32_t seg = 0, bus = 0, dev = 0, func = 0;
+    if (nc == 2) {
+        if (!parse_hex_span_u32(seg_p, seg_n, &seg) || seg > 0xFFFF) return false;
+    }
+    const size_t bus_off = (nc == 2) ? colon[0] + 1 : 0;
+    if (!parse_hex_span_u32(t.str + bus_off, bus_n, &bus) || bus > 0xFF) return false;
+    if (!parse_hex_span_u32(t.str + dot - dev_n, dev_n, &dev) || dev > 0x1F) return false;
+    if (!parse_hex_span_u32(t.str + dot + 1, func_n, &func) || func > 0x7) return false;
+
+    out->seg = (uint16_t)seg;
+    out->bus = (uint8_t)bus;
+    out->dev = (uint8_t)dev;
+    out->func = (uint8_t)func;
+    out->has_seg = (nc == 2);
+    return true;
+}
+
+constexpr uint32_t kMaxTargets = 64;
+
+// 目标解析：all | <idx> | [seg:]bus:dev.func。失败时已打印原因。
+bool collect_targets(const line_t* line, lifecycle_op_t op, uint32_t* idxs,
+                     uint32_t* count, exec_log_slice& out)
+{
+    *count = 0;
+    if (NVMe_Controller::node_array == nullptr ||
+        NVMe_Controller::controllers_count == 0) {
+        out.print(klog::level::WARNING, "[nvme] no controller present\n");
+        return false;
+    }
+
+    const token_t& t = line->tokens[2];
+    if (tok_is(t, "all")) {
+        for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+            if (NVMe_Controller::node_array[i].controller == nullptr) {
+                out.print(klog::level::WARNING,
+                          "[nvme] skip idx %u: detached (controller=null)\n",
+                          (unsigned)i);
+                continue;
+            }
+            if (*count >= kMaxTargets) break;
+            idxs[(*count)++] = i;
+        }
+        if (*count == 0) {
+            out.print(klog::level::WARNING, "[nvme] no live controller to operate\n");
+            return false;
+        }
+        return true;
+    }
+
+    uint64_t v = 0;
+    if (token_to_uint64(t, &v)) {
+        if (v >= NVMe_Controller::controllers_count) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] nvme: controller index %llu out of range (0..%u)\n",
+                      (unsigned long long)v,
+                      (unsigned)(NVMe_Controller::controllers_count - 1));
+            return false;
+        }
+        if (NVMe_Controller::node_array[v].controller == nullptr) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] nvme: idx %llu detached (controller=null)\n",
+                      (unsigned long long)v);
+            return false;
+        }
+        idxs[0] = (uint32_t)v;
+        *count = 1;
+        return true;
+    }
+
+    target_bdf_t want{};
+    if (!parse_target_bdf(t, &want)) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] nvme %s: bad target (want all|<idx>|[seg:]bus:dev.func)\n",
+                  lifecycle_op_name(op));
+        return false;
+    }
+
+    uint32_t matched = 0;
+    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+        const auto& node = NVMe_Controller::node_array[i];
+        if (node.controller == nullptr) continue;
+        if (node.pcie_bus != want.bus || node.pcie_dev != want.dev ||
+            node.pcie_func != want.func)
+            continue;
+        if (want.has_seg && node.pcie_seg != want.seg)
+            continue;
+        if (matched >= kMaxTargets) break;
+        idxs[matched++] = i;
+    }
+    if (matched == 0) {
+        out.print(klog::level::WARNING,
+                  "[nvme] no matching controller for %.32s\n", t.str);
+        return false;
+    }
+    if (matched > 1) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] nvme: target matched %u controllers; use seg or index\n",
+                  (unsigned)matched);
+        return false;
+    }
+    *count = matched;
+    return true;
+}
+
+// 读硬件侧 CC/CSTS（BAR 仍映射时才有意义）。
+void print_cc_csts(NVMe_Controller* c, exec_log_slice& out)
+{
+    const NVMe::head_regs_t* r = c->get_head_regs();
+    const vm_interval bar0 = c->get_bar_interval(0);
+    if (r == nullptr || bar0.vpn == 0) {
+        out.print(klog::level::WARNING,
+                  "      hw: BAR0 not mapped; hardware state unavailable "
+                  "(use `lspci -f parse -s <BDF>`)\n");
+        return;
+    }
+    const uint32_t cc = r->controller_configuration;
+    const uint32_t csts = r->controller_status;
+    out.print(klog::level::INFO,
+              "      hw: CC=0x%08x EN=%u SHN=%u | CSTS=0x%08x RDY=%u CFS=%u "
+              "SHST=%u ST=%u\n",
+              (unsigned)cc, (unsigned)(cc & 0x1u), (unsigned)((cc >> 14) & 0x3u),
+              (unsigned)csts, (unsigned)(csts & 0x1u),
+              (unsigned)((csts >> 1) & 0x1u), (unsigned)((csts >> 2) & 0x3u),
+              (unsigned)((csts >> 6) & 0x1u));
+}
+
+void report_kurd(const char* verb, uint32_t idx, KURD_t k, exec_log_slice& out)
+{
+    const bool is_shutdown = (k.event_code == DEVICES_locs::NVMe_events::Shutdown);
+    out.print(klog::level::ERROR,
+              "[nvme] %s nvme%u FAILED kurd=0x%016llx event=%u reason=%u (%s)\n",
+              verb, (unsigned)idx, (unsigned long long)kurd_get_raw(k),
+              (unsigned)k.event_code, (unsigned)k.reason,
+              is_shutdown ? shutdown_reason_name(k.reason) : "non-shutdown event");
+}
+
+// 返回 true = 到达目标终态且 KURD 无错（幂等 NOOP 也算 true）。
+bool do_lifecycle_one(lifecycle_op_t op, uint32_t idx, exec_log_slice& out)
+{
+    NVMe_Controller* c = NVMe_Controller::node_array[idx].controller;
+    if (c == nullptr) {
+        out.print(klog::level::ERROR, "[nvme] idx %u detached\n", (unsigned)idx);
+        return false;
+    }
+    const NVMe::ctrl_state_t before = c->get_state();
+    const auto& node = NVMe_Controller::node_array[idx];
+    out.print(klog::level::INFO,
+              "nvme%u (%04x:%02x:%02x.%x) %s: state=%s\n",
+              (unsigned)idx, (unsigned)node.pcie_seg, (unsigned)node.pcie_bus,
+              (unsigned)node.pcie_dev, (unsigned)node.pcie_func,
+              lifecycle_op_name(op), state_name(before));
+
+    switch (op) {
+        case lifecycle_op_t::online: {
+            if (before == NVMe::CTRL_READY) {
+                out.print(klog::level::INFO,
+                          "      -> already READY (idempotent, noop)\n");
+                return true;
+            }
+            if (before == NVMe::CTRL_SHUTDOWN) {
+                out.print(klog::level::ERROR,
+                          "      -> refused: SHUTDOWN is a terminal latch in "
+                          "kernel.elf (revive only via panic.elf or reboot)\n");
+                return false;
+            }
+            if (before != NVMe::CTRL_UNINIT) {
+                out.print(klog::level::ERROR,
+                          "      -> refused: transient/busy state %s\n",
+                          state_name(before));
+                return false;
+            }
+            KURD_t k = NVMe_Controller::device_init(c);
+            const NVMe::ctrl_state_t after = c->get_state();
+            if (error_kurd(k)) {
+                report_kurd("online", idx, k, out);
+                out.print(klog::level::ERROR, "      -> state=%s (init failed)\n",
+                          state_name(after));
+                return false;
+            }
+            out.print(klog::level::INFO, "      -> %s -> %s (ok)\n",
+                      state_name(before), state_name(after));
+            out.print(klog::level::INFO,
+                      "      sq/cq=%u/%u ns=%u\n",
+                      (unsigned)c->get_sq_count(), (unsigned)c->get_cq_count(),
+                      (unsigned)c->get_ns_count());
+            print_cc_csts(c, out);
+            return true;
+        }
+
+        case lifecycle_op_t::offline: {
+            if (before == NVMe::CTRL_UNINIT) {
+                out.print(klog::level::INFO,
+                          "      -> already UNINIT (idempotent, noop)\n");
+                return true;
+            }
+            if (before == NVMe::CTRL_SHUTDOWN) {
+                out.print(klog::level::ERROR,
+                          "      -> refused: SHUTDOWN has no offline edge "
+                          "(host resources already released/retained by design)\n");
+                return false;
+            }
+            if (before != NVMe::CTRL_READY) {
+                out.print(klog::level::ERROR,
+                          "      -> refused: transient/busy state %s\n",
+                          state_name(before));
+                return false;
+            }
+            KURD_t k = c->offline(0);
+            const NVMe::ctrl_state_t after = c->get_state();
+            if (error_kurd(k)) {
+                report_kurd("offline", idx, k, out);
+                out.print(klog::level::ERROR,
+                          "      -> state=%s (reclaim completed with failure)\n",
+                          state_name(after));
+                return false;
+            }
+            out.print(klog::level::INFO, "      -> %s -> %s (ok)\n",
+                      state_name(before), state_name(after));
+            out.print(klog::level::INFO,
+                      "      BAR0 unmapped; hardware state now only visible "
+                      "through `lspci -f parse -s <BDF>`\n");
+            return true;
+        }
+
+        case lifecycle_op_t::shutdown: {
+            if (before == NVMe::CTRL_SHUTDOWN) {
+                out.print(klog::level::INFO,
+                          "      -> already SHUTDOWN (idempotent, noop)\n");
+                print_cc_csts(c, out);
+                return true;
+            }
+            if (before != NVMe::CTRL_READY && before != NVMe::CTRL_UNINIT) {
+                out.print(klog::level::ERROR,
+                          "      -> refused: transient/busy state %s\n",
+                          state_name(before));
+                return false;
+            }
+            KURD_t k = c->shutdown(0);
+            const NVMe::ctrl_state_t after = c->get_state();
+            if (error_kurd(k)) {
+                report_kurd("shutdown", idx, k, out);
+                out.print(klog::level::ERROR,
+                          "      -> state=%s (shutdown completed with failure)\n",
+                          state_name(after));
+                return false;
+            }
+            out.print(klog::level::INFO, "      -> %s -> %s (ok)\n",
+                      state_name(before), state_name(after));
+            out.print(klog::level::INFO,
+                      "      host resources retained (ring/BAR/MSI-X); "
+                      "kernel.elf will not revive this controller\n");
+            print_cc_csts(c, out);
+            return true;
+        }
+    }
+    return false;
+}
+
+void nvme_lifecycle(lifecycle_op_t op, const line_t* line, exec_log_slice& out)
+{
+    uint32_t idxs[kMaxTargets];
+    uint32_t count = 0;
+    if (!collect_targets(line, op, idxs, &count, out))
+        return;
+
+    // 子命令级确认：顶层 `nvme` 仍是 SAFE（list/regs 只读），只有真正会
+    // 破坏设备可用性的 offline/shutdown 才问一次。
+    if (op != lifecycle_op_t::online) {
+        const char* what = (op == lifecycle_op_t::offline) ? "nvme offline"
+                                                           : "nvme shutdown";
+        if (!kshell_v2::confirm_subcommand(what))
+            return;
+    }
+
+    uint32_t ok = 0, failed = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        // 计数口径：KURD 成功且终态到达才算 ok（幂等 NOOP 也算）。
+        if (do_lifecycle_one(op, idxs[i], out)) ++ok; else ++failed;
+    }
+
+    if (failed == 0) {
+        out.print(klog::level::INFO,
+                  "[nvme] %s: %u/%u controller(s) ok\n",
+                  lifecycle_op_name(op), (unsigned)ok, (unsigned)count);
+    } else {
+        out.print(klog::level::WARNING,
+                  "[nvme] %s: %u ok, %u failed (of %u)\n",
+                  lifecycle_op_name(op), (unsigned)ok, (unsigned)failed,
+                  (unsigned)count);
+    }
+}
+
 }  // namespace
 
 KURD_t cmd_nvme(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: nvme <list|regs [idx] [raw <off_dword> <count>]>\n");
+                  "[ERROR] Usage: nvme <list|regs [idx] [raw <off_dword> <count>]"
+                  "|online|offline|shutdown <all|idx|[seg:]bus:dev.func>>\n");
         return KURD_t{};
     }
 
@@ -320,12 +716,31 @@ KURD_t cmd_nvme(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
+    // ── 生命周期（online / offline / shutdown）──
+    lifecycle_op_t op;
+    bool is_lifecycle = true;
+    if (tok_is(line->tokens[1], "online"))        op = lifecycle_op_t::online;
+    else if (tok_is(line->tokens[1], "offline"))  op = lifecycle_op_t::offline;
+    else if (tok_is(line->tokens[1], "shutdown")) op = lifecycle_op_t::shutdown;
+    else is_lifecycle = false;
+
+    if (is_lifecycle) {
+        if (line->token_count < 3) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] Usage: nvme %s <all|idx|[seg:]bus:dev.func>\n",
+                      lifecycle_op_name(op));
+            return KURD_t{};
+        }
+        nvme_lifecycle(op, line, out);
+        return KURD_t{};
+    }
+
     out.print(klog::level::ERROR, "[ERROR] nvme: unknown subcommand\n");
     return KURD_t{};
 }
 
 const kshell_v2_cmd_t g_nvme_v2_command_table[] = {
-    {"nvme", "NVMe controller diagnostics <list|regs [idx] [raw <off> <count>]>",
+    {"nvme", "NVMe controller diagnostics <list|regs|online|offline|shutdown>",
         cmd_nvme, command_risk_level_t::SAFE, false},
 };
 

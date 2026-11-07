@@ -187,10 +187,16 @@ const kshell_v2_help_t g_help_texts[] = {
       "nvme list\n"
       "nvme regs [idx]\n"
       "nvme regs [idx] raw <off_dword> <count>\n"
+      "nvme online   <all|idx|[seg:]bus:dev.func>\n"
+      "nvme offline  <all|idx|[seg:]bus:dev.func>\n"
+      "nvme shutdown <all|idx|[seg:]bus:dev.func>\n"
       "  示例: nvme list\n"
       "  示例: nvme regs 0\n"
-      "  示例: nvme regs 0 raw 0 8",
-      "只读打印 kernel.elf 内的 NVMe 控制器视图（不改状态、不写寄存器）。\n"
+      "  示例: nvme regs 0 raw 0 8\n"
+      "  示例: nvme offline 3\n"
+      "  示例: nvme online 00:05.0",
+      "list/regs 只读；online/offline/shutdown 是生命周期操作（契约见\n"
+      "Docs/Drivers/NVMe/ctrl_lifecycle_draft.md）。\n"
       "  · list：每台控制器的 BDF、软件状态（UNINIT/ENABLING/READY/OFFLINING/\n"
       "    SHUTTING_DOWN/SHUTDOWN）、sq/cq 数、namespace 数、BAR0 物理/虚拟地址、\n"
       "    Identify 得到的 vid:did/cntlid/model/serial，以及每个 gendisk 的名字与容量。\n"
@@ -199,8 +205,18 @@ const kshell_v2_help_t g_help_texts[] = {
       "    shutdown 预算。\n"
       "  · regs raw：从 dword 偏移 off 起扫描 count 个 32 位寄存器（off<1024、\n"
       "    count<=256）。\n"
+      "  · offline：READY → UNINIT。不写 SHN，排空/删队列/Controller Reset（EN=0 与\n"
+      "    SHN=0 同笔）后释放 admin ring/buffer、sqs/cqs、gendisks、prp_table，\n"
+      "    清 PCI BusMaster 并解除 BAR 映射；之后可再 online。会拆掉块设备，需确认。\n"
+      "    注意：排空仍用 delete_io_sq 的逐槽 500ms 兜底（inflight 计数器尚未落地），\n"
+      "    有在飞 I/O 时命令可能明显变慢，不是 5s 硬上限。\n"
+      "  · shutdown：READY → SHUTDOWN。写 CC.SHN=01b，等 CSTS.SHST=10b && ST=0，\n"
+      "    主机资源（ring/BAR/MSI-X）保留；kernel.elf 内是终态，不能再 online。需确认。\n"
+      "  · online：UNINIT → device_init → READY（重建队列/namespace/BAR）。\n"
+      "    READY 幂等 NOOP；SHUTDOWN 拒绝（跨映像复活归 panic.elf / 重启）。\n"
       "  · idx 缺省为 0。OFFLINING/SHUTTING_DOWN 允许读，但会先提示瞬态。\n"
-      "  · BAR0 未映射（head_regs 为空或 bar_intervals[0].vpn==0）时拒绝读寄存器。" },
+      "  · BAR0 未映射（head_regs 为空或 bar_intervals[0].vpn==0）时拒绝读寄存器；\n"
+      "    offline 之后要看硬件状态请用 lspci（ECAM 不依赖 BAR 映射）。" },
 
     // ── i8042 键盘（i8042_kshell_v2.cpp）──
     { "i8042regs",

@@ -1,9 +1,9 @@
 # offline 观测命令（lspci / nvme / meminfo）设计草案
 
-> **状态**：草案 / 三条命令第一跳已落地并过编译，TCG 与 CI 实测待独立复验
+> **状态**：草案 / 三条观测命令已落地并通过独立复验；`nvme online/offline/shutdown`
+> 入口见同批 `ctrl_lifecycle_draft.md`（观测面先行，生命周期命令后落）
 > **日期**：2026-11-07
 > **动机**：`ctrl_lifecycle_draft.md` 的 offline/shutdown 需要一个“offline 前后可对照”的观测面。
-> 本批只做观测，不做 `nvme offline` / `nvme shutdown` 的 kshell 入口。
 
 ---
 

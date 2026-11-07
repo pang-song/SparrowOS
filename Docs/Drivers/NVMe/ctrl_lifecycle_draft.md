@@ -193,12 +193,15 @@ seal_submission();
 6. Delete 所有 I/O CQ
 7. HMB disable（若已启用）
 8. Controller Reset：单笔 CC（EN=0, SHN=0）→ 等 RDY=0
-9. PCI command.BusMaster=0                   ← 待补
+9. PCI command.BusMaster=0                   ← 已落地（释放宿主页之前）
 10. mask 所有 MSI-X
 11. 释放 admin ring / admin buffer / HMB / sqs / cqs / prp_table / gendisks
-12. BAR unmap                                ← 待补
+    （sqs/cqs 按**分配长度**归还，不用 io_queue_init 收缩后的 sq_count/cq_count）
+12. BAR unmap（`Kspace_phyaddr_direct_unmap` + 清 head_regs/doorbells/MSI-X 指针）← 已落地
 13. msix_vec_free
 14. state = UNINIT
+
+回收失败不提前返回：记录第一条错误，继续还完能还的资源，最后把错误交回去。
 ```
 
 要点：
@@ -338,10 +341,10 @@ kernel.elf `shutdown` 保留的主机资源是 kernel.elf 虚拟地址空间里�
 | 6 | admin buffer | 释放 | 检查 `vpn != 0` |
 | 7 | HMB | disable + 释放 | 检查 `hmb_buffer.vbase() != 0` |
 | 8 | MSI-X 向量 | `msix_vec_free` | 逐个释放；mask 全部 entry |
-| 9 | BAR 映射 | **未释放** | `Kspace_phyaddr_direct_unmap` |
-| 10 | PCI `command` | **未恢复** | 清 BusMaster；释放 DMA 页前必须做 |
-| 11 | `node_array` / 控制器对象 | **未回收** | 由 `nvme_parallel_offline_all` 按策略回收 |
-| 12 | `controllers_count` / `node_array` 指针 | **未清** | 明确 offline 是单向还是可重扫 |
+| 9 | BAR 映射 | ✅ 已释放 | `Kspace_phyaddr_direct_unmap`，随后清 head_regs/doorbells/MSI-X 指针 |
+| 10 | PCI `command` | ✅ 已清 BusMaster | 在释放任何宿主页之前做 |
+| 11 | `node_array` / 控制器对象 | 保留 | 设计方口径：offline 后 `node_array` 不变，作为全局索引定位结构 |
+| 12 | `controllers_count` / `node_array` 指针 | 保留 | 同上；`nvme online` 复用同一对象重新 `device_init` |
 
 ---
 
@@ -351,8 +354,22 @@ kernel.elf `shutdown` 保留的主机资源是 kernel.elf 虚拟地址空间里�
 
 | 命令 | 硬件动作 | kernel.elf 后状态 | 能否复活 |
 |---|---|---|---|
-| `nvme offline` | 关闸 → 排空 → 删队列 → CLR → 释放资源 | `UNINIT` | ✅ |
+| `nvme online` | `device_init`：pre_init（重映射 BAR）+ §3.5 全量初始化 + 建 I/O 队列 | `READY` | —（READY 幂等 NOOP；`SHUTDOWN` 拒绝） |
+| `nvme offline` | 关闸 → 排空 → 删队列 → CLR → 释放资源（含 BAR unmap / BusMaster=0） | `UNINIT` | ✅ |
 | `nvme shutdown` | 关闸 → 排空 → 删队列 → SHN → 等 SHST/ST | `CTRL_SHUTDOWN` | ❌ kernel.elf；✅ panic.elf / 重启 |
+
+命令形式（2026-11-07 落地）：
+
+```text
+nvme online   <all|idx|[seg:]bus:dev.func>
+nvme offline  <all|idx|[seg:]bus:dev.func>
+nvme shutdown <all|idx|[seg:]bus:dev.func>
+```
+
+- `seg:` 可省略（省略时只按 bus/dev/func 匹配；多段命中则报错要求消歧）；
+- BDF 必须是完整 `dev.func`（拒绝按总线批量，避免误伤同总线设备）；
+- 顶层 `nvme` 仍注册为 SAFE（list/regs 只读）；`offline`/`shutdown` 在 handler
+  内走 `confirm_subcommand("nvme offline"/"nvme shutdown")`，`online` 不需确认。
 | `shutdown`（全局） | 先 `nvme shutdown all`，再广播 AP，BSP `rt_shutdown()` | 机器退出 | — |
 | `pcie tree` | 只读拓扑 | — | — |
 
@@ -395,14 +412,19 @@ kernel.elf `shutdown` 保留的主机资源是 kernel.elf 虚拟地址空间里�
 
 ### 10.2 未决项
 
-1. **命令形式**：`nvme online|offline|shutdown <B:D.F>` 的参数解析细节（是否允许 `seg:` 前缀）。
+1. ~~**命令形式**~~：已定（见 §9.1）：`all|<idx>|[seg:]bus:dev.func`，BDF 必须完整
+   `dev.func`，省略 `seg` 时按 bus/dev/func 匹配、多命中报错。
 2. **`node_array`**：已按设计方口径确定 offline 后**不变**（它是暂时的全局索引定位结构）。
 3. **panic.elf 的 MMIO 诊断**：暂不做，等 bug 复现再补。
 4. **`Offline` 事件的 reason 拓扑**：`Offline = 0xff` 目前没有专属 `fail_reasons`。
    第一跳里 offline 的非法状态迁移返回 `wrong_kurd()`（无 reason 细分）；
    若以后 kshell 需要区分 `busy` / `not_ready`，由设计方编排 reason 后再补。
+   （当前 kshell 对 offline 失败只打印原始 KURD；shutdown 失败能解出 reason 名。）
 5. **排空计数器**：`device_inflight / host_inflight / bios_inflight` 尚未加入，
-   `offline` / `shutdown` 目前依赖 `delete_io_sq` 的逐槽 500ms 兜底。
+   `offline` / `shutdown` 目前依赖 `delete_io_sq` 的逐槽 500ms 兜底；
+   `help nvme` 已在 offline 条目里写明这一点，不假装已有 5s 硬上限。
+6. **`device_init` 失败路径的资源回收**：仍只回滚状态位（与 offline 共用同一套
+   资源清单，留待统一收口）；当前 `nvme online` 失败后再次 online 可能泄漏。
 
 ---
 
@@ -411,9 +433,10 @@ kernel.elf `shutdown` 保留的主机资源是 kernel.elf 虚拟地址空间里�
 1. ✅ `nvme: 引入生命周期状态机（OFFLINING / SHUTTING_DOWN / SHUTDOWN）与原子闸门`
    —— 已落地：enum、原子 load/store/CAS、`qid != 0` 闸门、`device_init` 迁移、
    `offline` 不写 SHN、`shutdown` 按 §3.6.1、EN/SHN 同笔修复、并行关机改走 shutdown
-2. `nvme: offline 排空计数与 5s deadline（device_inflight / 4.2 强制下）`
-3. `nvme: offline 资源回收补全（BAR / BusMaster / 删除结果汇总）`
-4. `nvme: kshell 新增 nvme offline / nvme shutdown`
+2. ⏳ `nvme: offline 排空计数与 5s deadline（device_inflight / 4.2 强制下）` —— 未落地
+3. ✅ `nvme: offline 资源回收补全（BAR unmap / BusMaster / 分配长度归还 / 错误汇总）`
+   —— 已落地；`device_init` 失败路径回收仍待统一收口
+4. ✅ `nvme: kshell 新增 nvme online / offline / shutdown` —— 已落地
 5. `pcie: kshell 新增 pcie tree（输出 sink 化，修非 0 起始段）`
 6. `kshell: 新增全局 shutdown（DANGEROUS）`
 7. `init/panic: reset_controller / enable_controller 的 SHN/EN 同笔修复`
