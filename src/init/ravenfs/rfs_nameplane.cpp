@@ -155,7 +155,6 @@ bool name_plane::read(mount& m, uint64_t off, uint32_t len, void* out) const
     if (!contains(off, len)) return false;
 
     auto* p = static_cast<uint8_t*>(out);
-    uint8_t blk[fs_block_bytes];
     while (len != 0) {
         const uint64_t lblock = off >> 12;
         const uint32_t boff   = static_cast<uint32_t>(off & 0xFFFu);
@@ -164,7 +163,8 @@ bool name_plane::read(mount& m, uint64_t off, uint32_t len, void* out) const
 
         uint64_t phys = 0;
         if (!phys_of(lblock, &phys)) return false;
-        if (!m.io_.read_block(phys, blk)) return false;
+        uint8_t* blk = nullptr;             /* io 的 4K DMA 暂存页，用完即弃 */
+        if (!m.io_.read_block_dma(phys, &blk)) return false;
 
         __builtin_memcpy(p, blk + boff, chunk);
         p   += chunk;

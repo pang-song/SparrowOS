@@ -427,9 +427,10 @@ int fr_allocator::load(mount* m)
     const uint64_t base = RFS_IDP_FR_CTL_PTR(m->sb.inode_data_fr_ctl);
     if (base == RFS_IDP_FR_CTL_PTR_INVALID) return RC_ERR_STATE;   /* 有效 FS 恒有 fr 区 */
 
-    /* 块头先按单块读（hdr 恒在首 64B），再据此决定整段块数（W7.5 多块快照） */
-    uint8_t page[fs_block_bytes];
-    if (!m->io_.read_block(base, page)) return RC_ERR_IO;
+    /* 块头先按单块读（hdr 恒在首 64B），再据此决定整段块数（W7.5 多块快照）。
+     * 用 io 的 4K DMA 暂存页，避免在调用栈上摊 4K 块缓冲。 */
+    uint8_t* page = nullptr;
+    if (!m->io_.read_block_dma(base, &page)) return RC_ERR_IO;
 
     inode_data_fr_snapshot_hdr h;
     __builtin_memcpy(&h, page, sizeof(h));
@@ -718,16 +719,22 @@ int fr_allocator::sync()
         return RC_ERR_IO;
     }
 
-    RavenSuperblock next = m.sb;
-    if (ip_dirty) next.inode_data_ctl = m.inode_plane_.built_ctl();
-    RFS_IDP_PIECE_SET_COUNT(next.inode_data_plane_pieces_count, m.inode_plane_.pieces());
-    RFS_IDP_FR_CTL_SET_PTR(next.inode_data_fr_ctl, snap_base);
-    RFS_IDP_FR_SET_COUNT(next.inode_data_fr_count, count);
-    next.crc32 = 0;
-    next.crc32 = crc32_compute(&next, sizeof(next));
+    RavenSuperblock* next = reinterpret_cast<RavenSuperblock*>(m.io_.page_va());
+    if (next == nullptr) {
+        if (move) (void)m.blk_alloc_.free_run(snap_base, snap_blocks);
+        m.inode_plane_.abort(m);
+        return RC_ERR_STATE;
+    }
+    *next = m.sb;
+    if (ip_dirty) next->inode_data_ctl = m.inode_plane_.built_ctl();
+    RFS_IDP_PIECE_SET_COUNT(next->inode_data_plane_pieces_count, m.inode_plane_.pieces());
+    RFS_IDP_FR_CTL_SET_PTR(next->inode_data_fr_ctl, snap_base);
+    RFS_IDP_FR_SET_COUNT(next->inode_data_fr_count, count);
+    next->crc32 = 0;
+    next->crc32 = crc32_compute(next, sizeof(*next));
 
     const uint64_t per = fs_block_bytes / m.io_.lbs();
-    if (per == 0 || !m.io_.write_lba(0, per, &next)) {
+    if (per == 0 || !m.io_.write_lba(0, per, next)) {
         if (move) (void)m.blk_alloc_.free_run(snap_base, snap_blocks);
         m.inode_plane_.abort(m);
         return RC_ERR_IO;
@@ -741,7 +748,7 @@ int fr_allocator::sync()
     region_base_   = snap_base;
     region_blocks_ = snap_blocks;
     capacity_      = count;
-    m.sb           = next;
+    m.sb           = *next;
     dirty_         = false;
 
     if (!m.io_.flush()) return RC_ERR_IO;

@@ -53,6 +53,24 @@ struct geom {
  *
  * 失败语义：返回 false 即本次 I/O 未完成；调用方按 RC_ERR_IO 处理。
  * 不做重试、不做缓存、不做地址合法性校验（契约同 blk::device）。
+ *
+ * ── 暂存缓冲的归属（DMA 纪律）────────────────────────────────────
+ * 与盘面块数据打交道、且**生命周期 = 整个挂载期**的暂存缓冲，一律走
+ * `platform_dma_alloc`（物理连续、可作设备目标），挂在 io 上，mount 时一次
+ * 分配、shutdown 一次归还：
+ *   · scratch_  64K..1M  批量/4K/8K 的通用 DMA 中转（read_lba/write_lba）；
+ *   · page_     4K       单块暂存（boot 位图自检 / fr load / nameplane / SB 副本）；
+ *   · piece_    8K       inode 片 RMW（inode_read/inode_write 直接对设备读写）。
+ * 它们**绝不能**再放回线程栈或 `new[]`：前者会叠穿内核栈（2026-11-07 事故），
+ * 后者既不是 DMA 可见、失败时又是 `operator new` panic 而不是可回滚的 false。
+ *
+ * 例外（保持 `new[]`）：按调用分配的**变长**缓冲（fr 快照区最多数百 KB、
+ * extent/dentry 的 8K 节点缓冲）。它们不与设备直接交换地址（先经 scratch_
+ * 中转），且 panic.elf 的 platform_dma_free 是空实现——按调用 DMA 分配会在
+ * panic 现场逐次泄漏。这类缓冲的生命周期纪律见 rfs_extent.cpp 的 node_mem。
+ *
+ * 单线程世界：page_/piece_ 是每卷一份的共享暂存，调用方只允许「读/写一块 →
+ * 立刻用完」，不得跨调用持有，也不得在持有期间再进入会使用同一块的路径。
  */
 class io {
 public:
@@ -95,9 +113,20 @@ public:
     uint64_t scratch_pa() const { return scratch_.pa; }
     uint64_t scratch_size() const { return scratch_.bytes; }
 
+    /// 4K 单块暂存页（DMA）。成功时 *out 指向 page_ 的 CPU 地址。
+    bool read_block_dma(uint64_t blk, uint8_t** out);
+    uint8_t* page_va() const { return static_cast<uint8_t*>(page_.va); }
+
+    /// 8K 片暂存（DMA）：直接对设备读/写，不经 scratch、无 memcpy。
+    bool read_piece_dma(uint64_t blk);
+    bool write_piece_dma(uint64_t blk);
+    uint8_t* piece_va() const { return static_cast<uint8_t*>(piece_.va); }
+
 private:
     blk::device* dev_ = nullptr;
     dma_mem      scratch_{};
+    dma_mem      page_{};     ///< 4K 单块暂存（DMA）
+    dma_mem      piece_{};    ///< 8K inode 片暂存（DMA）
     uint32_t     lbs_ = 4096;
     uint64_t     world_base_lba_ = 1;
 };

@@ -47,6 +47,18 @@ bool io::init(blk::device* dev, uint32_t lbs)
         }
         want >>= 1;
     }
+
+    /* 暂存页 / inode 片：同样必须物理连续（DMA 可见），与卷同生命周期。
+     * 一次挂载各分配一次，失败就整体回滚（调用方按 RC_ERR_IO 处理）。 */
+    if (!platform_dma_alloc(fs_block_bytes, align, &page_)) {
+        shutdown();
+        return false;
+    }
+    if (!platform_dma_alloc(piece_bytes, align, &piece_)) {
+        shutdown();
+        return false;
+    }
+
     platform_log("rfs_io: dma scratch = %lu KiB (target %lu KiB)",
                  (unsigned long)(want >> 10),
                  (unsigned long)(scratch_bytes >> 10));
@@ -55,9 +67,17 @@ bool io::init(blk::device* dev, uint32_t lbs)
 
 void io::shutdown()
 {
+    if (page_.valid()) {
+        platform_dma_free(page_);
+    }
+    if (piece_.valid()) {
+        platform_dma_free(piece_);
+    }
     if (scratch_.valid()) {
         platform_dma_free(scratch_);
     }
+    page_ = dma_mem{};
+    piece_ = dma_mem{};
     scratch_ = dma_mem{};
     dev_ = nullptr;
 }
@@ -205,6 +225,45 @@ bool io::flush()
 {
     if (dev_ == nullptr) return false;
     return dev_->flush().ok();
+}
+
+/* ── DMA 直通暂存（page_ 4K / piece_ 8K）──────────────────────────
+ * 这两条路径把 page_/piece_ 的**物理地址**直接交给设备：不经过 scratch_，
+ * 也不做 CPU 侧 memcpy。调用方拿到的是 page_/piece_ 的 CPU 地址，用完即弃。
+ * 单线程 + 每卷一份，调用方不得跨调用持有（见 io 类注释）。
+ */
+bool io::read_block_dma(uint64_t blk, uint8_t** out)
+{
+    if (out != nullptr) *out = nullptr;
+    if (dev_ == nullptr || !page_.valid() || out == nullptr) return false;
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+
+    if (!dev_->read(world_base_lba_ + blk * per_block, per_block, page_.pa).ok()) {
+        return false;
+    }
+    *out = static_cast<uint8_t*>(page_.va);
+    return true;
+}
+
+bool io::read_piece_dma(uint64_t blk)
+{
+    if (dev_ == nullptr || !piece_.valid()) return false;
+    if ((blk & 1ULL) != 0) return false;   /* 8K 片起点必须 2 块对齐 */
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+    return dev_->read(world_base_lba_ + blk * per_block, 2 * per_block,
+                      piece_.pa).ok();
+}
+
+bool io::write_piece_dma(uint64_t blk)
+{
+    if (dev_ == nullptr || !piece_.valid()) return false;
+    if ((blk & 1ULL) != 0) return false;
+    const uint64_t per_block = fs_block_bytes / lbs_;
+    if (per_block == 0) return false;
+    return dev_->write(world_base_lba_ + blk * per_block, 2 * per_block,
+                       piece_.pa).ok();
 }
 
 } // namespace rfs

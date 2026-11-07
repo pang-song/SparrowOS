@@ -33,7 +33,7 @@
 | E5 | `open` 保留"不存在即创建"（entity 现状），帮助文本写明 | P4 拆分留到后续。 |
 | E6 | 盘符/句柄表是 `rfs_kshell` 模块静态状态，**不加锁**（单线程 kshell） | v2.1 D9/§9。 |
 | E7 | 新增测试盘 `rfs-multi.img`：4Kn GPT，p1–p4 为独立 RavenFS v2.0 卷，p5 非 RFS | 覆盖"同盘多分区"与"非 RFS 负例"；整盘 RFS 用现有 `rfs-kernel.img`。 |
-| E8 | ~~kshell 线程私有栈 64 KiB（16 页）~~ **已撤回（2026-11-07，设计方否决）**；kshell 恢复默认 16 KiB，其余 kthread 不变 | 原判断把症状当根因：不是栈分配器少给页，而是 `rfs::inode_read`/`inode_write` 把 **8 KiB inode 片**（`uint8_t piece[piece_bytes]`）放在栈上，与 `mount::boot` 4.2 KiB、`fr_allocator::load` 4.2 KiB 叠加后耗尽 16 KiB。8K 片改为**堆上按调用分配**（`rfs_mount.cpp` 的 `piece_mem`，与 `rfs_extent.cpp` 的 `node_mem` 同一纪律），栈不再放大。`stack_alloc` 的账目实测正确：4 页可用 + 1 页 guard。 |
+| E8 | ~~kshell 线程私有栈 64 KiB（16 页）~~ **已撤回（2026-11-07，设计方否决）**；kshell 恢复默认 16 KiB，其余 kthread 不变 | 原判断把症状当根因：不是栈分配器少给页，而是 `rfs::inode_read`/`inode_write` 把 **8 KiB inode 片**（`uint8_t piece[piece_bytes]`）放在栈上，与 `mount::boot` 4.2 KiB、`fr_allocator::load` 4.2 KiB 叠加后耗尽 16 KiB。按设计方口径，块暂存一律走 `platform_dma_alloc`：`io::piece_`（8K）与 `io::page_`（4K）随挂载各分配一次，inode RMW 直接对设备 PA 读写；栈不再放大。`stack_alloc` 的账目实测正确：4 页可用 + 1 页 guard。 |
 
 ---
 
@@ -170,7 +170,7 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 | 零副作用 | 每个负例同时断言 `vol` 行数与 `nvme list` 的 `pin` 列不变 |
 | TCG | `RESULT=KSHELL`（`--tag rfs-m1`） |
 | 复核 | 无 blocker；已修 M-1（list 非 READY 不发 I/O）、M-2（rfs_volume 拆分）、m-1（双层 `[ERROR]`）、m-2（`bad_letter`）、m-3（GPT reason）、m-6（大小写 P） |
-| 栈 | **事故与更正（2026-11-07）**：16 KiB 栈在 mount 链上触底，最初按 E8 把 kshell 临时加到 64 KiB；设计方指出应先查“哪个分配没做对”。复核结论：`stack_alloc(4)` 账目正确（4 页可用 + 1 页 guard，CR2 恰在 guard 末字节 = 真的用满 16 KiB）；真正错的是 `rfs::inode_read/inode_write` 的 8 KiB inode 片放在栈上。该片改为堆上按调用分配后，E8 撤回，kshell 恢复 16 KiB。 |
+| 栈 | **事故与更正（2026-11-07）**：16 KiB 栈在 mount 链上触底，最初按 E8 把 kshell 临时加到 64 KiB；设计方指出应先查“哪个分配没做对”，并明确块暂存应走 `platform_dma_alloc` 而非 `new[]`/栈。复核结论：`stack_alloc(4)` 账目正确（4 页可用 + 1 页 guard，CR2 恰在 guard 末字节 = 真的用满 16 KiB）；真正错的是 `rfs::inode_read/inode_write` 的 8 KiB inode 片放在栈上。改为 `io::piece_`（DMA）后 E8 撤回，kshell 恢复 16 KiB。 |
 
 ---
 
@@ -228,7 +228,8 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 | 句柄/IO 矩阵 | **11/11 PASS**（`m2_io`：复杂 4 卷挂载、1024/1025/1026 三卷句柄共存、rc_BUSY、写读图案、pwrite/pread 游标、末尾追加、too_large、trunc/punch、mkdir/sync、handles_open、卸载重挂持久化） |
 | 闸门矩阵 | **5/5 PASS**（`m2_gate`：offline/shutdown `fs_mounted`、拒绝后正常 IO、写 0x77 读回、close/重开持久化、`umount --force` 清句柄、旧 handle `stale_handle`、重挂数据仍在） |
 | M1 回归 | **31/31 PASS**（M2 构建上重跑 M1 A–F 全组） |
-| 栈复测（E8 撤回后） | kshell 恢复默认 16 KiB 后重跑全量：**47/47 PASS**，7 boots / 80 s，无 `#PF`。改前 static 最坏链 `mount_volume`+`mount::boot`+`inode_read` = 15.2 KiB（触 guard）；改后 `inode_read` **8 B**、`inode_write` **64 B**，可达最坏链 `mount_volume`+`mount::boot`+`fr_allocator::load` ≈ 11.2 KiB，余量 ~4.8 KiB。4K 级缓冲（`mount::boot`/`fr_allocator::load`/`sync`）仍在栈上，合计 ≤ 8.6 KiB，未再叠加 8K 片。 |
+| 栈复测（E8 撤回后） | kshell 恢复默认 16 KiB 后重跑全量：**47/47 PASS**，7 boots / 80 s，无 `#PF`。改前 static 最坏链 `mount_volume`+`mount::boot`+`inode_read` = 15.2 KiB（触 guard）；改后 `inode_read` **8 B**、`inode_write` **64 B**，可达最坏链 `mount_volume`+`mount::boot`+`fr_allocator::load` ≈ 3 KiB。4K/8K 块暂存全部归 `io`（`page_`/`piece_`，`platform_dma_alloc`，每卷一份），栈上不再有块缓冲；写路径仍有 4K 级 bounce（`rfs_file` 的 zero/direct/suffix），不在 mount 链上，16 KiB 有余量。 |
+| DMA 化复测（2026-11-07） | `io::page_`(4K)/`io::piece_`(8K) 改 `platform_dma_alloc` 后：M2 **16/16 PASS**（`m2_io` 11 + `m2_gate` 5；按设计方要求本轮 M1 掠过）、宿主自测 `w2/w3/w4/w5/w6/w75` 全 PASS（ASan+UBSan）、`tcg-trace --tag rfs-dma` → `RESULT=KSHELL`。块缓冲归属纪律写在 `rfs_internal.h` 的 `io` 类注释。 |
 | TCG | `RESULT=KSHELL`（`--tag rfs-m2`；E8 撤回后 `--tag rfs-16k-r1/r2`） |
 | 复核 | 无 blocker；已修 M-1（§3 输出契约补全）、M-2（矩阵 M2-10/12/13 修正）、m-1（handle 42 位别名）、m-2（代次回绕）、m-3（force closed/failed 行）、m-5（`path_too_long`）、m-9（草案结构同步） |
 | 已知限制 | CI 邮箱 `OUT_MAX=16 KiB` 会截断 4 KiB hexdump（256 行）；断言以 `read: ok bytes=` + 可见前缀为准。`handle_table_full` 需 1024 个同时打开的不同文件，未纳入本轮（记录为可选压力）。 |

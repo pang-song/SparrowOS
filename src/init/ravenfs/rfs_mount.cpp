@@ -53,9 +53,13 @@ bool mount::boot(blk::device* dev, int* res)
     if (sb.magic[0] != RFS_SB_MAGIC_W0) return fail(RC_ERR_MAGIC);
     if (sb.version != RAVENFS_VERSION)  return fail(RC_ERR_VERSION);
     {
-        RavenSuperblock tmp = sb;
-        tmp.crc32 = 0;
-        if (crc32_compute(&tmp, sizeof(tmp)) != sb.crc32) return fail(RC_ERR_CRC);
+        /* SB 是 4K 块：清零副本用 io 的 DMA 暂存页，不再在栈上摊 4K
+         * （暂存缓冲归属与纪律见 rfs_internal.h 的 io 注释）。 */
+        auto* tmp = reinterpret_cast<RavenSuperblock*>(io_.page_va());
+        if (tmp == nullptr) return fail(RC_ERR_STATE);
+        *tmp = sb;
+        tmp->crc32 = 0;
+        if (crc32_compute(tmp, sizeof(*tmp)) != sb.crc32) return fail(RC_ERR_CRC);
     }
 
     /* ── world_base_lba：FS_block[0] 必须恰好落在设备 4K 偏移上 ── */
@@ -91,10 +95,10 @@ bool mount::boot(blk::device* dev, int* res)
      * 与尾垫 [total_blocks, bitmap_blocks×32768) 位恒 1；验完即弃。
      * 位图内存态归窗口分配器（blk_alloc_，单 4K 窗 + hint），按需换入换出。 */
     {
-        uint8_t page[fs_block_bytes];
+        uint8_t* page = nullptr;
         const uint64_t bits_total = g.bitmap_blocks * bitmap_window_bits;
         for (uint64_t b = 0; b < g.bitmap_blocks; ++b) {
-            if (!io_.read_block(g.bitmap_start + b, page)) return fail(RC_ERR_IO);
+            if (!io_.read_block_dma(g.bitmap_start + b, &page)) return fail(RC_ERR_IO);
 
             const uint64_t lo = b * bitmap_window_bits;
             const uint64_t hi = lo + bitmap_window_bits;
@@ -207,36 +211,12 @@ void mount::shutdown()
  * ════════════════════════════════════════════════════════════════ */
 
 /**
- * inode 8K 片的 RMW 缓冲（W7.5）。
+ * inode 读写（direct 态数据面）
  *
- * 纪律与 `rfs_extent.cpp` 的 `node_mem` 相同：8K 级缓冲一律走堆 + RAII，
- * 退出即还，**不占调用者线程栈**。
- *
- * 为什么必须走堆：这块缓冲曾经是 `uint8_t piece[piece_bytes]`。kshell 线程的
- * 私有内核栈默认只有 4 页（16 KiB），而挂载链本身已经要 `mount::boot` 4.2 KiB
- * + `fr_allocator::load` 4.2 KiB，再从 `mount::boot` 掉进 `inode_read` 时叠上
- * 这 8.2 KiB，直接踩到栈底 guard page（2026-11-07 实测 #PF，CR2 = guard 末字节）。
- * 根因是这块 8K 片放错了地方，不是栈分配器少给页：`stack_alloc(4)` 给的是
- * 4 页可用 + 1 页 guard，账目正确。
- *
- * 为什么按调用分配而不是挂到 mount 上：一次 RMW 用完即还，不需要让每个挂载卷
- * 常驻 8 KiB；且 inode_read/inode_write 只互相独立调用（read 的 callee 只有
- * locate/read_piece），不存在同一缓冲被重入使用的情况。
- */
-namespace {
-
-struct piece_mem {
-    uint8_t* p = new uint8_t[piece_bytes];
-    piece_mem() = default;
-    ~piece_mem() { delete[] p; }
-    piece_mem(const piece_mem&) = delete;
-    piece_mem& operator=(const piece_mem&) = delete;
-    bool ok() const { return p != nullptr; }
-    uint8_t* data() const { return p; }
-};
-
-} // namespace
-
+ * 8K 片 RMW 用 `io` 的 DMA 片暂存（piece_）：设备直接读/写到它的物理地址，
+ * 不再经过栈或 `new[]`，也不再多一次 scratch→CPU 的 8K memcpy。
+ * 归属与纪律见 rfs_internal.h 的 io 注释。
+ * ════════════════════════════════════════════════════════════════ */
 bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out)
 {
     if (out == nullptr) return false;
@@ -244,11 +224,11 @@ bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out)
     uint64_t piece_blk = 0, off = 0;
     if (!m.inode_plane_.locate(m, ino, &piece_blk, &off)) return false;
 
-    piece_mem piece;
-    if (!piece.ok()) return false;
-    if (!m.io_.read_piece(piece_blk, piece.data())) return false;
+    if (!m.io_.read_piece_dma(piece_blk)) return false;
+    const uint8_t* piece = m.io_.piece_va();
+    if (piece == nullptr) return false;
 
-    __builtin_memcpy(out, piece.data() + off, inode_bytes);
+    __builtin_memcpy(out, piece + off, inode_bytes);
     return true;
 }
 
@@ -258,12 +238,12 @@ bool inode_write(mount& m, uint64_t ino, const raven_Inode_t& in)
     if (!m.inode_plane_.locate(m, ino, &piece_blk, &off)) return false;
 
     /* 8K 片 RMW：同片的其它 31 个 inode 不能被顺手覆盖 */
-    piece_mem piece;
-    if (!piece.ok()) return false;
-    if (!m.io_.read_piece(piece_blk, piece.data())) return false;
+    if (!m.io_.read_piece_dma(piece_blk)) return false;
+    uint8_t* piece = m.io_.piece_va();
+    if (piece == nullptr) return false;
 
-    __builtin_memcpy(piece.data() + off, &in, inode_bytes);
-    return m.io_.write_piece(piece_blk, piece.data());
+    __builtin_memcpy(piece + off, &in, inode_bytes);
+    return m.io_.write_piece_dma(piece_blk);
 }
 
 /* ════════════════════════════════════════════════════════════════
