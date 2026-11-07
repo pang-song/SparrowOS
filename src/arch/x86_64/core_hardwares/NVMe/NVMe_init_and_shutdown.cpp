@@ -575,15 +575,20 @@ KURD_t NVMe_Controller::pre_init()
             header->bars[bar_idx] = bar.value;
             __sync_synchronize();
             if (bar_size > 0 && bar_base != 0) {
+                // PCIe 允许小于 4KiB 的 BAR（典型是 MSI-X / 厂商窗口，256B 量级）。
+                // 内核只按整页映射，页数必须向上取整：直接 bar_size>>12 对这类
+                // BAR 会得到 0，被 Kspace_pinterval_alloc_and_map 判 BAD_INTERVAL，
+                // 整个控制器 init 随之失败（外部表现为 UNINIT / ns=0 / 无 gendisk）。
+                const uint64_t bar_pages = align_up(bar_size, 4096) >> 12;
                 vm_interval bar_interval = {
-                    .vpn = 0, .ppn = bar_base >> 12, .npages = bar_size >> 12,
+                    .vpn = 0, .ppn = bar_base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
                 vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd);
                 if (!error_kurd(kurd)) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;
                     bar_intervals[bar_idx].ppn = bar_base >> 12;
-                    bar_intervals[bar_idx].npages = bar_size >> 12;
+                    bar_intervals[bar_idx].npages = bar_pages;
                     bar_intervals[bar_idx].access = KSPACE_RW_UC_ACCESS;
                 } else return kurd;
             }
@@ -600,15 +605,17 @@ KURD_t NVMe_Controller::pre_init()
             header->bars[bar_idx] = bar.value;
             __sync_synchronize();
             if (bar_size > 0 && base != 0) {
+                // 同 64-bit 分支：<4KiB 的 BAR 不能按 bar_size>>12 截断成 0 页。
+                const uint64_t bar_pages = align_up(bar_size, 4096) >> 12;
                 vm_interval bar_interval = {
-                    .vpn = 0, .ppn = base >> 12, .npages = bar_size >> 12,
+                    .vpn = 0, .ppn = base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
                 vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd);
                 if (!error_kurd(kurd)) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;
                     bar_intervals[bar_idx].ppn = base >> 12;
-                    bar_intervals[bar_idx].npages = bar_size >> 12;
+                    bar_intervals[bar_idx].npages = bar_pages;
                     bar_intervals[bar_idx].access = KSPACE_RW_UC_ACCESS;
                 } else return kurd;
             }
