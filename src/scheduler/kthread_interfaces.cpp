@@ -490,13 +490,9 @@ ckurd kthread_init(task *t, kthread_creating_package *p)
     t->priv_ctx.r9  = p->args[4];
     KURD_t kurd;
     if (!t->priv_stack_base) {
-        // 0 = 走调度器默认栈；kshell 这类要跑 FS 深调用链的线程显式给大栈
-        // （原因见 kthread_creating_package::stack_pages 注释）。
-        const uint8_t want = p->stack_pages ? p->stack_pages
-                                            : DEFAULT_PRIVSTACK_PGS_COUNT;
-        t->priv_stack_base = stack_alloc(&kurd, want);
+        t->priv_stack_base = stack_alloc(&kurd, DEFAULT_PRIVSTACK_PGS_COUNT);
         if (error_kurd(kurd)) return kurd_get_raw(kurd);
-        t->priv_stack_pages = want;
+        t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
     }
     t->priv_ctx.core_ctx.idtctx.iret.rsp = t->priv_stack_base + (t->priv_stack_pages << 12) - 64;
     t->priv_ctx.core_ctx.idtctx.iret.rip = (uint64_t)&allkthread_true_enter;
