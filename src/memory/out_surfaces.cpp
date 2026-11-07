@@ -588,12 +588,12 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
 #endif
 }
 // 栈分配：_4kbpgscount = 可用页数（不含 guard page）
-// 返回 priv_stack_base（栈顶，4K对齐）
-// 布局（高位→低位）：
-//   base + 4K * _4kbpgscount - 64B     — 初始RSP
-//   [base, base + 4K * _4kbpgscount)   — 可用栈空间（RSP 向下增长到 base）
-//   base                                 — 栈顶（priv_stack_base）
+// 返回 base —— **可用区低端**（4K 对齐），不是栈顶；新线程初始 rsp 由调用方
+// 算成 base + 4K * pages - 64（见 kthread_init）。
+// 布局（低→高）：
 //   [base - 4K, base)                    — guard page（未映射，#PF not-present）
+//   [base, base + 4K * _4kbpgscount)     — 可用栈空间（RSP 向下增长到 base）
+//   base + 4K * _4kbpgscount - 64        — 初始 RSP
 vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount)
 {
 #ifdef USER_MODE

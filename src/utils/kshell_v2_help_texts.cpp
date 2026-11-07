@@ -110,8 +110,9 @@ const kshell_v2_help_t g_help_texts[] = {
       "  示例: stackalloc 8            # 32KB 栈",
       "分配一段内核栈（stack_alloc），成功打印 top/bottom/guard_page。\n"
       "  · pages 必须为 1~256（否则拒绝）。\n"
-      "  · 布局：stack_alloc 返回栈底（高地址）；其下 pages 页可用，再下一页为保护页（guard）。\n"
-      "  · 输出中 stack_top = bottom - pages*4096，guard_end = top - 4096。\n"
+      "  · 布局（低→高）：guard 页 [bottom-4096, bottom) 未映射；可用区 [bottom, top)。\n"
+      "    stack_alloc 返回 **bottom（低地址）**，top = bottom + pages*4096。\n"
+      "  · 新线程初始 rsp = top - 64（见 kthread_init）；向低地址增长，触 bottom 即 #PF。\n"
       "  · 用途：为新建内核线程/测试准备栈空间。" },
 
     { "kvread",

@@ -413,6 +413,11 @@ KURD_t cmd_stackalloc(const line_t* line, exec_log_slice& out) {
         return KURD_t{};
     }
 
+    // 布局（低→高）：
+    //   [bottom-4096, bottom)  guard（未映射）
+    //   [bottom, top)          可用栈页；top = bottom + pages*4096
+    //   top - 64               新线程初始 rsp（kthread_init 同式）
+    // stack_alloc 返回 bottom（低地址），不是栈顶——此处曾把方向写反。
     KURD_t kurd;
     vaddr_t stack_bottom = stack_alloc(&kurd, pages);
     if (error_kurd(kurd) || stack_bottom == 0) {
@@ -421,13 +426,12 @@ KURD_t cmd_stackalloc(const line_t* line, exec_log_slice& out) {
         return kurd;
     }
 
-    // stack_alloc 返回栈底（高地址），之下有 pages 页 + 1 页缓冲
-    vaddr_t stack_top = stack_bottom - (pages * 4096);
-    vaddr_t guard_end = stack_top - 4096;
+    vaddr_t stack_top = stack_bottom + (pages * 4096);
+    vaddr_t guard_page = stack_bottom - 4096;
 
     out.print(klog::level::INFO, "[stackalloc] top=0x%llx  bottom=0x%llx  guard_page=0x%llx\n",
               (unsigned long long)stack_top, (unsigned long long)stack_bottom,
-              (unsigned long long)guard_end);
+              (unsigned long long)guard_page);
     return kurd;
 }
 
