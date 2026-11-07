@@ -21,12 +21,14 @@ ymir.mode = 0
 #   CI 路径不靠这里，而是对镜像副本后补 kshell.frontend=3。
 kshell.frontend = 1
 # ── kernel 日志卷（blob-native 键：不登记 BOOT_CFG_SCHEMA）──────────
-# RavenFS volume UUID（规范 8-4-4-4-12）；不写 / 空 = 不启用。
+# RavenFS volume UUID（规范 8-4-4-4-12）；空 = 不启用（这是全树默认）。
 # 必须同时不同于 init 与 panic 的目标卷 UUID，否则 kshell 日志进入
 # REFUSED_SHARED_VOLUME（不探测、不挂载、零写入）。
 # 本键由 kernel 在 kshell 启动时现场 find_by_key / get_uuid 读取；
 # 不进 boot_cfg_t，也不出现在 boot_cfg_report() 的 applied 统计里。
-# kshell_log.target_uuid = 00000000-0000-0000-0000-000000000000
+# 留成"存在但为空"而不是整行注释：机器 profile 的覆盖项必须能在 base 里
+# 找到同名键（real_mechain_test/tools/bootcfg.py 用这个判拼写错误）。
+kshell_log.target_uuid =
 # 本次启动的硬指标（B 段）：1 = 要求 i8042 初始化成功，否则 boot fatal。
 #   不写 = 不强制。注：i8042 本身由 init 初始化，判定在 kernel 首跳。
 # require.i8042 = 0
