@@ -58,6 +58,7 @@ extern "C" int strcmp_in_kernel(const char* a, const char* b, uint32_t max_strle
 void register_mem_kshell_v2_commands()  {}
 void register_intr_kshell_v2_commands() {}
 void register_x86_kshell_v2_commands()  {}
+void register_rfs_log_kshell_v2_commands() {}
 
 // （框架已补 kshell_v2::stats() 定义（src/utils/kshell_v2.cpp），测试内补桩已删除）
 

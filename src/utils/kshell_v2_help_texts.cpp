@@ -471,6 +471,26 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 需二次确认（CI 回 yes）：mount / umount / open / write / pwrite / trunc / punch；\n"
       "    list / vol / close / handles / stat / read / pread / seek / mkdir / sync 不需要。" },
 
+    // ── kshell 日志卷（rfs_log_kshell.cpp）──
+    { "log",
+      "log status\n"
+      "log mount\n"
+      "  示例: log status\n"
+      "  示例: log mount",
+      "kshell 日志卷控制（M2：状态机 + 卷租约；文件 / 环落盘属 M3）。\n"
+      "  · 配置键 kshell_log.target_uuid（/boot.cfg.blob，单键）：存在且 get_uuid 成功 = 启用；\n"
+      "    缺失 / 空 / 非法 / blob 校验失败 = DISABLED（status 里给 reason 与 blob 状态）。\n"
+      "  · 启动时自动探测一次（失败只落状态，不阻塞 kshell）；此后只有 log mount 能重试。\n"
+      "  · 三 UUID 守卫：目标 UUID 等于 init.leave_with_log.target_partition_uuid 或\n"
+      "    panic.dump.target_volume_uuid 任一 → REFUSED_SHARED_VOLUME（本 boot 终态，\n"
+      "    零设备 I/O、零写入、log mount 重试也不放行）。\n"
+      "  · 状态：DISABLED / NO_DEVICE / REFUSED_SHARED_VOLUME / MOUNT_FAILED / READY。\n"
+      "    READY = 卷已按 UUID 挂载 + /sparrowOS_logs/ 就绪（失败退卷根并标 fallback）+\n"
+      "    卷租约已取（hold=kshell_log）。\n"
+      "  · 不提供 log umount：卷租约持有期间 rfs_trimmed umount 一律 volume_held；\n"
+      "    卸载只发生在 shutdown 收尾（后续里程碑）。\n"
+      "  · log status 在任何状态都可用；log mount 只读探测 + 正常挂载，不改写其他卷。" },
+
 };
 
 constexpr unsigned HELP_TEXT_COUNT = sizeof(g_help_texts) / sizeof(g_help_texts[0]);

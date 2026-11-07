@@ -1,4 +1,4 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.2：常驻文件 + 卷租约 + 单键启用）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.4：常驻文件 + 卷租约 + 单键启用）
 
 > 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘；
 > v7.2 按设计方 2026-11-07 六条拍板收口：单键启用 / 一 boot 一文件 / 只 shutdown 卸载 /
@@ -412,6 +412,30 @@ commit():
 - **`exit` 守卫**：日志卷持租约时，`exit` 拒绝并打印
   `refused: kshell_log holds <X:>; use shutdown`；无租约时行为不变（§7.6）。
 
+### 6.1 M2 输出契约（M2 落地时报文，供 CI 断言）
+
+M2 只交付状态机 + 卷租约（不开文件、不接环）：
+
+```
+[INFO] log status: state=%s reason=%s conflict=%s
+[INFO] log status: target=%s blob=%s guard=init:%s,panic:%s
+[INFO] log status: volume=%c win=%s label=%s uuid=%s hold=%s      ← 仅有卷时
+[INFO] log status: probe=candidates=%u                            ← 目标 UUID 合法时
+[INFO] log status: dir=%s fallback=%u                             ← 仅有目录时
+[INFO] log status: detail=%s                                      ← 仅有 detail 时
+[INFO] log mount: ok state=READY letter=%c win=%s uuid=%s dir=%s hold=%s
+[INFO] log mount: ok state=READY (already_ready)
+[ERROR] log mount: state=%s reason=%s conflict=%s detail=%s
+```
+
+- `reason=-` / `conflict=-` 表示该字段无内容（不用空串，便于逐 token 断言）。
+- `blob=%s` 取 `blob_praser::status_name()`（`ok` / `err_file_checksum` / …）。
+- `guard=init:absent|invalid|ok,panic:...` 是 §2.7 第 2 条的可观测面，不许静默。
+- `candidates=` 是 `mount_volume_by_uuid()` 只读 probe 过的窗口数（机制侧新增
+  `mount_result.candidates`，日志层不自己枚举设备，KR-23）。
+- 启动自动探测失败时另打一行 `kshell_log: state=... reason=...`（DISABLED 且
+  "键本来就没配"时不刷屏）。
+
 ---
 
 ## 7. 运行模型
@@ -655,3 +679,4 @@ commit():
 | 2026-11-07 | **v7.1 设计方拍板 + 环境落地**：P7 定为 D10（启动自动探测一次 + 显式重试）；P8 否决（serial 展示属过度设计，先搭环境）；新增 §15 VM 环境盘——第五块 NVMe NS `0xdead0005`（8GiB RavenFS v2.0，`mk-rfs-kernel-ns.sh` 生成），已接入 `VMtest.sh` / `tcg-trace.sh` / `run-ci.sh` 三处并验证（`RESULT=KSHELL`，`nvme list` 见 idx4、capacity 2097152×4K）。 |
 | 2026-11-07 | **v7.2 设计方六条拍板 + kglog 更正**：①`kshell_log.target_uuid` 单键、空 = 不启用（D11/KR-01）；②一个 boot 一个 `kshell_log_<salt>.txt`，salt 用启动墙钟保证每 boot 唯一、同 boot 重挂续写（D12/KR-05）；③删除 `log umount`，只有 `shutdown` 卸载（D13/KR-09）；④有租约时 `exit` 拒绝并提示 `shutdown`（KR-22/§7.6）；⑤按 UUID 找卷只留 `mount_volume_by_uuid` 一份实现（KR-23/§2.3）；⑥落盘全文本 + 原始环 P/C 分层，互不替代（§4.1/§5）。另：kglog 改为 `kglog [<X:><abs>]` + 全局 `default_kglog_path`，默认借用日志卷，且为**瞬时 open→truncate→pwrite→close**，与 kshell_log 的常驻模型区分（D14/§4.2/KR-11）。新增卷租约 / 句柄钉（KR-20/21），并记录 entity 的 inode 唯一提交点是 `close()` 这一约束（§5.3）。 |
 | 2026-11-07 | **v7.3 双卷守卫加强**：设计方明确"日志卷坚决不能共用 init 或 panic 卷"。①新增专门状态 `REFUSED_SHARED_VOLUME`（取代原 panic-only 的 `REFUSED_GUARD`），覆盖日志 UUID == init / panic 任一目标；②判定提前到 kshell 启动、任何设备 I/O 之前（§2.7），`REFUSED_SHARED_VOLUME` 为本次 boot 终态；③挂载后再用实际 SB UUID 复查（第二道闸）；④记录实现方式：守卫直接走 `boot_blob_praser.hpp` 的 `find_by_key()` / `get_uuid()`，不依赖 `BOOT_CFG_SCHEMA` 的 owner 落地（原扩 owner 方案作废）；⑤新键不再登记 `BOOT_CFG_SCHEMA`——`kshell_log.target_uuid` 现场 `find_by_key`/`get_uuid` 取值，旧 schema 保留不拆不扩（D16）。 |
+| 2026-11-07 | **v7.4 M2 落地**：`rfs_log_backend` 收口 —— blob 三 UUID 守卫（配置层 + SB 复查双闸）、`mount_volume_by_uuid` 挂载、`/sparrowOS_logs/` 目录退卷根、`volume_hold(kshell_log)`；命令面 `log status` / `log mount`，`log umount` 不存在。补齐 §6.1 输出契约；机制侧新增 `mount_result.candidates` 供 `NO_DEVICE` 状态显示候选数。本阶段不开文件、不接环（M3）。 |

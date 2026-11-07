@@ -307,9 +307,10 @@ uuid_probe probe_window_uuid(kblk::gendisk* disk, uint64_t start, uint64_t nr,
 /// io_err 非空时，任何窗口的 I/O 失败都会置 true（用来区分 no_such_uuid
 /// 与 probe_io）。
 bool scan_for_uuid(const uint8_t want[16], char* spec, uint32_t spec_cap,
-                   bool* io_err)
+                   bool* io_err, uint32_t* candidates)
 {
     if (io_err != nullptr) *io_err = false;
+    if (candidates != nullptr) *candidates = 0;
     if (NVMe_Controller::node_array == nullptr ||
         NVMe_Controller::controllers_count == 0) {
         return false;
@@ -326,6 +327,7 @@ bool scan_for_uuid(const uint8_t want[16], char* spec, uint32_t spec_cap,
             copy_str(win_name, sizeof(win_name), d->name());
 
             // 整盘窗口
+            if (candidates != nullptr) ++*candidates;
             switch (probe_window_uuid(d, 0, d->capacity_lbas(), win_name, want)) {
             case uuid_probe::match:
                 copy_str(spec, spec_cap, d->name());
@@ -348,6 +350,7 @@ bool scan_for_uuid(const uint8_t want[16], char* spec, uint32_t spec_cap,
                 const uint64_t nr = e.last_lba - e.first_lba + 1;
                 set_text(win_name, sizeof(win_name), "%sp%u", d->name(),
                          (unsigned)e.index);
+                if (candidates != nullptr) ++*candidates;
                 switch (probe_window_uuid(d, e.first_lba, nr, win_name, want)) {
                 case uuid_probe::match:
                     set_text(spec, spec_cap, "%sp%u", d->name(),
@@ -808,14 +811,20 @@ mount_result mount_volume_by_uuid(const char* uuid_text, char want_letter)
 
     char spec[40];
     bool io_err = false;
-    if (!scan_for_uuid(want, spec, sizeof(spec), &io_err)) {
-        if (io_err) return fail_detail("probe_io", "uuid scan read failed");
-        return fail_detail("no_such_uuid", "%s", uuid_text);
+    uint32_t candidates = 0;
+    if (!scan_for_uuid(want, spec, sizeof(spec), &io_err, &candidates)) {
+        mount_result r = io_err
+                             ? fail_detail("probe_io", "uuid scan read failed")
+                             : fail_detail("no_such_uuid", "%s", uuid_text);
+        r.candidates = candidates;
+        return r;
     }
 
     // 命中之后复用完整挂载顺序（几何 → 重叠 → 字母 → 容量 → pin → probe → entity）。
     // 这里会再读一次 SB；只读、无副作用，换取的是一份挂载逻辑而不是两份。
-    return mount_volume(spec, want_letter);
+    mount_result r = mount_volume(spec, want_letter);
+    r.candidates = candidates;
+    return r;
 }
 
 umount_result umount_letter(char letter, bool force)

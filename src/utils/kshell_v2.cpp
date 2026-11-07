@@ -136,6 +136,15 @@ void* kshell_v2::main_loop(void* arg)
         return nullptr;
 
 #ifdef KERNEL_MODE
+    // ── 日志卷自动探测一次（D10）──
+    //   配置 / 守卫 / 挂载 / 目录 / 卷租约全部在日志后端里完成；失败只落
+    //   具名状态，不阻塞本循环。放在 ready 标记之前，保证标记出现时日志
+    //   卷的结论已经确定（CI 断言不会看到"半初始化"状态）。
+    {
+        extern void rfs_log_boot_probe();
+        rfs_log_boot_probe();
+    }
+
     // ── 启动探针（CI / TCG 冒烟停止判据）──
     // kshell 提示符只画在 GOP 屏幕上，不会进串口；串口需要一个明确的“shell 已
     // 就绪”锚点。这里直写 COM1（不走 kout / textConsole：SCREEN 前端下那会碾屏），
@@ -232,6 +241,8 @@ void kshell_v2::register_builtin_commands()
     extern void register_nvme_kshell_v2_commands();
     // RavenFS 测试脚手架（src/fs/rfs_kshell/rfs_trimmed_kshell.cpp）
     extern void register_rfs_trimmed_kshell_v2_commands();
+    // kshell 日志卷控制（src/fs/rfs_kshell/rfs_log_kshell.cpp）
+    extern void register_rfs_log_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
@@ -242,6 +253,7 @@ void kshell_v2::register_builtin_commands()
     register_pcie_kshell_v2_commands();
     register_nvme_kshell_v2_commands();
     register_rfs_trimmed_kshell_v2_commands();
+    register_rfs_log_kshell_v2_commands();
 }
 
 // ════════════════════════════════════════════════════════════════

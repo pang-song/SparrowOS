@@ -9,7 +9,9 @@
 #                              窗口的适配器；
 #   · rfs_trimmed_handles.{h,cpp} 1024 槽句柄表（generation + slot，所有盘符共用）；
 #   · rfs_trimmed_state.{h,cpp} 26 盘符槽 / 4 卷上限 / pin 配对 / dead 语义；
-#   · rfs_trimmed_kshell.cpp   命令面 + 注册。
+#   · rfs_trimmed_kshell.cpp   命令面 + 注册；
+#   · rfs_log_backend.{h,cpp}  kshell 日志卷后端（M2：状态机 + 卷租约，暂不接环）；
+#   · rfs_log_kshell.cpp       `log status` / `log mount` 命令。
 #
 # GPT 解析器只有一份（src/block/gpt.h，不在 src/include 下），故显式加
 # src/block 到私有 include 路径；不复制 CRC/端序实现。
@@ -24,6 +26,8 @@ set(rfs_kshell_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_handles.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_kshell.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_log_backend.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_log_kshell.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/uuid.cpp
 )
 

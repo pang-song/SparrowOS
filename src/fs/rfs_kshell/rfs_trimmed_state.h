@@ -115,6 +115,7 @@ struct mount_result {
     char letter = 0;        ///< 成功时的盘符
     char reason[40] = {};   ///< 草案 §7.2 的具名 reason
     char detail[128] = {};  ///< 可选细节（冲突盘符 / 读到的 magic 等）
+    uint32_t candidates = 0;///< mount_volume_by_uuid：只读 probe 过的候选窗口数
 };
 
 struct umount_result {
