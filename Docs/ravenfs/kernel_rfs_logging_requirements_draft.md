@@ -1,6 +1,8 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.1：无卷降级 + 先脚手架后固化）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.2：常驻文件 + 卷租约 + 单键启用）
 
-> 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘）
+> 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘；
+> v7.2 按设计方 2026-11-07 六条拍板收口：单键启用 / 一 boot 一文件 / 只 shutdown 卸载 /
+> `exit` 守卫 / `mount_by_uuid` / kglog 可选路径）
 > 定位：**直接移植 `src/init/ravenfs` 裁剪核心**，kshell 线程单线程独占 FS。
 > 双卷隔离：kernel 日志卷与 init/panic 卷物理分离；kernel 永不写 panic 卷。
 > **无卷可退**：日志卷缺失 / 设备不在 / 挂载失败都是**正常降级状态**，不是错误假设。
@@ -18,12 +20,18 @@
 | D2 | **双卷隔离**：init/panic 用它们自己的卷；kernel 用独立日志卷；互不挂载。 |
 | D3 | 不担心突然断电；按正常关机设计。 |
 | D4 | 关机必须先平稳卸载 kernel 日志卷，再 shutdown / offline 块设备。 |
-| D5 | **kglog 降级**：内核全局环只做"按需原始转储"，一个命令，固定路径，创建或覆盖。 |
+| D5 | **kglog 降级**：内核全局环只做"按需原始转储"，一个命令；默认路径 `default_kglog_path`，可选显式 `<X:><abs>`，创建或截断覆写（D14）。 |
 | D6 | **kshell_log 为主**：环形缓冲 + 显式生产/消费游标；单线程；文本落盘；无疏漏。 |
 | D7 | I/O 原语信任 `kblk` 的 bio submit + wait。 |
 | **D8** | **不默认日志卷存在**：先发现、再挂载；每一步失败都有具名状态与可见输出，kshell 全程照常可用。 |
 | **D9** | **先脚手架后固化**：fs 驱动在 `fs` 命令面上用 kshell CI 测绿并冷却，再收口为日志后端；日志层不得成为 fs 的第一个测试用例。 |
 | **D10** | **启动自动探测一次 + 允许重试**（P7 已定）：kshell 启动按配置自动走一次 §2 探测，失败不阻塞；此后只靠显式 `log mount` 重试。 |
+| **D11** | **`kshell_log.target_uuid` 是单键**：键存在且值非空 = 启用；缺省 / 空串 = 不启用（`DISABLED`）。不另设开关键（设计方 2026-11-07）。 |
+| **D12** | **一个 boot 一个常驻日志文件** `kshell_log_<salt>.txt`；`<salt>` 必须保证**每次 boot 不同**；同一 boot 内挂载重试**续写同一文件**，不换名。 |
+| **D13** | **只有 `shutdown` 卸载日志卷**：删除 `log umount`。持有日志卷租约时，`exit` 拒绝并提示改用 `shutdown`（设计方 2026-11-07）。 |
+| **D14** | **`kglog [<X:><abs path>]`**：无参覆写到全局 `default_kglog_path`；有参覆写到指定路径。默认路径借用 kshell_log 卷（`<log-letter>:/sparrowOS_logs/kglog.bin`）；暂不提供修改默认路径的命令。 |
+| **D15** | **机制 / 策略分离**：日志层与 `rfs_trimmed` 命令面**共用** `state`（盘符）/ `handles`（句柄）这套会话级数据结构，但"何时挂载、取租约、drain、关机收尾"属 **kshell 日志策略**；`rfs_trimmed` 只提供机制与只读诊断，不替日志层做决定。 |
+| **D16** | **新配置键不再登记 `BOOT_CFG_SCHEMA`**（设计方 2026-11-07）：`boot.cfg.blob` 时代新键一律"现场 `find_by_key` 取值 + 自行校验"；schema 是原语不完善时期的过渡层，**旧键保留、不拆、不扩**。 |
 
 ---
 
@@ -45,7 +53,10 @@
 
 1. kernel 不得挂载 / 写入 init/panic 卷。
 2. init/panic 不得挂载 kernel 日志卷。
-3. 两个目标 UUID 必须不同；相同 → kernel 拒绝挂载日志卷并报错。
+3. **日志卷 UUID 必须同时不同于 init 目标卷与 panic 目标卷**（即
+   `kshell_log.target_uuid` ∉ {`init.leave_with_log.target_partition_uuid`,
+   `panic.dump.target_volume_uuid`}）；任一相同 → 专门状态 `REFUSED_SHARED_VOLUME`，
+   **不探测、不挂载、零写入**。该判定在 kshell 启动、任何设备 I/O 之前完成（§2.7）。
 4. kernel 日志卷损坏不得影响 panic.elf 的挂载与转储。
 5. **日志卷不存在是合法运行态**：任何缺失 / 失败都不得 panic、不得阻塞 kshell、
    不得改动其他块设备（探测只读）。
@@ -63,9 +74,9 @@
 
 | 状态 | 含义 | kshell 可用 | 会写盘 | `log status` 至少显示 |
 |---|---|---|---|---|
-| `DISABLED` | `boot.cfg` 开关关 / 无配置 | ✅ | ❌ | 开关来源、未探测原因 |
+| `DISABLED` | `kshell_log.target_uuid` 缺失 / 空串 / 格式非法，或 blob 校验失败（`blob_status` 可见） | ✅ | ❌ | 键来源、`blob_status`、未探测原因 |
 | `NO_DEVICE` | 开关开，但没有任何块设备携带目标 UUID（含控制器 offline / 无命名空间） | ✅ | ❌ | 目标 UUID、枚举到的设备数 |
-| `REFUSED_GUARD` | UUID 命中，但等于 init/panic 目标 → 主动拒绝 | ✅ | ❌ | 两条 UUID、守卫命中 |
+| `REFUSED_SHARED_VOLUME` | 配置层命中：日志 UUID 等于 **init 或 panic 目标卷 UUID**（任一） → 主动拒绝，**不枚举、不探测** | ✅ | ❌ | 三条 UUID、命中的是 `init` / `panic` / `both` |
 | `MOUNT_FAILED` | 设备存在，strict mount 失败（非 RavenFS / SB 校验失败 / 参数不支持 / scratch 分配失败 / blk 报错） | ✅ | ❌ | 设备标识、KURD、失败阶段 |
 | `READY` | 挂载成功，目录可用（`dir_fallback=false`）或退卷根（`dir_fallback=true`） | ✅ | ✅ | 卷 UUID、目录、文件句柄状态 |
 | `IO_ERROR` | 曾在 `READY`，运行期 drain / flush / commit 失败 → 停止落盘 | ✅ | ❌（不再写） | 首个错误的 KURD、停止时的 P/C、已写字节 |
@@ -73,20 +84,26 @@
 转移规则：
 
 ```
-DISABLED ──(配置开 + `log mount`)──> 探测
+DISABLED ──(键非空 + `log mount`)──> 配置守卫
+配置守卫 ──日志 UUID == init/panic 目标──> REFUSED_SHARED_VOLUME   // 先于任何设备 I/O
+配置守卫 ──三 UUID 不冲突────────────> 探测
 探测 ──无候选──────────────────────> NO_DEVICE
-探测 ──UUID 命中但 == panic 目标────> REFUSED_GUARD
 探测 ──有候选, strict mount 失败───> MOUNT_FAILED
 探测 ──mount + 目录就绪───────────> READY
 READY ──任一 FS I/O 失败──────────> IO_ERROR
-NO_DEVICE / REFUSED_GUARD / MOUNT_FAILED / IO_ERROR
+NO_DEVICE / MOUNT_FAILED / IO_ERROR
         ──(`log mount` 显式重试)──> 探测        // 唯一允许离开失败态的入口
-READY ──(`log umount`)──────────> DISABLED     // 主动收工，或关机流程用
+REFUSED_SHARED_VOLUME                   // 本 boot 内终态：配置不可变，重试也不放行
+READY ──(`shutdown` 内部收尾)──> DISABLED     // 唯一出口；命令面无 log umount
 ```
 
-- **不自动重试**：失败态只靠显式 `log mount` 重试；避免后台偷偷探测干扰 CI 复现。
+- **不自动重试**：可重试失败态（`NO_DEVICE` / `MOUNT_FAILED` / `IO_ERROR`）只靠显式
+  `log mount`；避免后台偷偷探测干扰 CI 复现。`REFUSED_SHARED_VOLUME` **不可重试**——
+  配置在本 boot 内不变，重试只会重复撞闸。
 - **不自动升级**：`NO_DEVICE` 之后即便用户 `nvme online` 了新控制器，也要手动 `log mount`。
 - `IO_ERROR` 是终态（本次开机内），因为错误根因未知；只允许降级为"只读状态报告"。
+- **`READY` / `IO_ERROR` 都没有命令面卸载路径**（D13）：日志卷的 umount 只发生在
+  §7.3 的 `shutdown` 收尾里。删掉 `log umount` 后，状态机少一条 `READY → DISABLED` 边。
 
 ### 2.3 发现（probe）纪律
 
@@ -94,10 +111,18 @@ READY ──(`log umount`)──────────> DISABLED     // 主动
 2. **来源**：`kblk` 控制器 / 命名空间枚举清单；候选 = 当前可用的全部命名空间。
 3. **顺序**：按枚举序（控制器序 → 命名空间序），**顺序稳定**，便于 CI 复现与日志比对。
 4. **单次尝试**：每个候选只读一次 SB；失败直接换下一个，不重试、不退避等待。
-5. **守卫优先于挂载**：先比对 UUID 再决定是否调用 mount；命中 panic 目标 → `REFUSED_GUARD`，
-   连 mount 都不试（避免把 panic 卷的元数据读进 scratch 后产生任何意外写窗口）。
+5. **守卫先于一切设备 I/O**：配置层先比对三条 UUID（日志 / init / panic）；
+   命中任一 → `REFUSED_SHARED_VOLUME`，**连枚举都不做**，更不会把 init/panic 卷的元数据
+   读进 scratch。挂载成功后再用**实际 SB UUID** 复查一次（§2.7 第二道闸）。
 6. **UUID 为空 / 格式非法** → 配置错误，直接 `DISABLED` 并在状态里标明 `config_invalid`。
 7. 探测**不登记为卷**、不占用盘符（与 `porting_decisions.md` D1 的盘符表无耦合）。
+8. **按 UUID 找卷只有一份实现**（D15）：统一走
+   `rfs_trimmed::mount_volume_by_uuid()`（枚举 → 窗口 → 只读 SB probe → 比对 UUID →
+   复用 `mount_volume` 的挂载顺序）。日志层**不自己**枚举 gendisk / GPT / 读 SB——
+   否则等于把 §2.3 再写一份，两份 probe 必然漂移。
+9. **守卫在配置层先判**：三值都经 `blob_praser` 从 `/boot.cfg.blob` 取——
+   `find_by_key()` 判存在，`get_uuid()` 解析成 16 字节再比较；任一相同 →
+   `REFUSED_SHARED_VOLUME`，不进入探测。不经过 `BOOT_CFG_SCHEMA` 的 owner 落地。
 
 ### 2.4 挂载失败的具名原因（`MOUNT_FAILED` 的 reason）
 
@@ -111,7 +136,7 @@ READY ──(`log umount`)──────────> DISABLED     // 主动
 | `unsupported_ctrl` | mount 参数要求的缓存模式 / ctrl 位 kernel 不支持（K3/K4 未定项） |
 | `no_scratch` | 连续 scratch 分配失败（含全部回退档） |
 | `blk_error` | 底层 `kblk` bio 报错（带 KURD） |
-| `guard_conflict` | §2.3 第 5 条的收口位置（应与 `REFUSED_GUARD` 同源） |
+| `guard_conflict` | §2.3 第 5 条的收口位置（应与 `REFUSED_SHARED_VOLUME` 同源；实际挂载前配置层已拦，走到这里说明 SB 复查才发现） |
 
 要求：**任何**一条都不得回滚成"静默当作没有配置"。状态 + 屏幕一行 + KURD 至少一路可见。
 
@@ -121,7 +146,9 @@ READY ──(`log umount`)──────────> DISABLED     // 主动
 |---|---|
 | `/sparrowOS_logs/` 创建失败 | 退卷根，`READY` + `dir_fallback=true`，状态里注明 |
 | 目录存在但不可写（pwrite EIO） | → `IO_ERROR` |
-| 文件 `kshell_<boot>.log` 创建 / open 失败 | → `IO_ERROR`（不换名重试） |
+| 文件 `kshell_log_<salt>.txt` 创建 / open 失败 | → `IO_ERROR`（不换名重试） |
+| 首次打开时目标名已存在（salt 撞车，常见于无 RTC） | 关句柄 → salt 后缀 +1 → 重开；连续失败 → `IO_ERROR` |
+| 同一 boot 内挂载重试（§2.2 的 `log mount`） | 打开**同名**文件 → `lseek(end)` → 从当前 `P` 续写，不截断 |
 | 运行期 `sync()` 失败 | → `IO_ERROR`，保留 C 不动 |
 | kglog 命令执行失败 | **不改状态**，只报错（kglog 是辅助落点，不配影响主状态机） |
 
@@ -133,7 +160,66 @@ READY ──(`log umount`)──────────> DISABLED     // 主动
   3. 在进入 `READY` 时打印一行"落盘起点 = 当前 P"（避免误以为从开机第一行就有）。
 - 这是"无疏漏"的**边界声明**：无疏漏只覆盖 `READY` 之后的生产记录；
   未就绪期间的证据靠屏幕 / 内存环 / kglog（若之后能挂上）承载。
-- kglog 在非 `READY` 状态同样不可用（它也写同一个卷）；命令只报错，不假装成功。
+- kglog **不挂在日志状态机上**：无参时目标 = `default_kglog_path`（只有 `READY` 才设过），
+  所以非 `READY` 无参必失败；带明确 `<X:><abs>` 时只要该卷已由 `rfs_trimmed` 挂载就能用
+  （D14）。命令只报错，不假装成功。
+
+### 2.7 启动期三 UUID 守卫（`REFUSED_SHARED_VOLUME`，专门状态）
+
+> 设计方 2026-11-07：**日志卷坚决不能共用 init 或 panic 使用的卷**。
+
+判定（kshell 启动、任何设备 I/O 之前；三值均取自 `blob_praser`，见下方取值方式）：
+
+```
+T = kshell_log.target_uuid
+I = init.leave_with_log.target_partition_uuid
+P = panic.dump.target_volume_uuid
+
+T 空 / 缺失 / 非法  → DISABLED（config_invalid）
+T == I 或 T == P    → REFUSED_SHARED_VOLUME（detail: conflict=init|panic|both）
+否则                → 允许进入 §2.2 的探测
+```
+
+规则细节：
+
+1. **比较的是解析后的 16 字节**，不是文本：大小写不影响判定；但 `get_uuid` 只接受
+   **规范 8-4-4-4-12** 写法（不接受省略连字符 / 花括号 / 其他变体）。
+2. **I / P 空或非法 → 不参与比较**（该项本来就没有可命中的卷）；但要在
+   `log status` 里显示 `guard_keys=init:absent|invalid|ok,panic:...`，不许静默。
+   区分方式：`find_by_key()` 返回 `nullptr` = `absent`；非空但 `get_uuid()` 失败 = `invalid`。
+3. **不看 `init.leave_with_log` / `panic.dump` 开关**：卷的身份不因为本次没启用就
+   变成普通数据卷。这是保守判定；设计方若要求"只在开关打开时才拒"，再改这一条。
+4. `REFUSED_SHARED_VOLUME` 是**本次 boot 的终态**：配置不可变，`log mount` 重试也会
+   先撞同一道闸；`log status` 必须能解释原因。
+5. **第二道闸（防配置与盘面漂移）**：`mount_volume_by_uuid` 成功返回后，拿
+   `volume_slot` 里的 **实际 SB UUID** 再与 I / P 比一次；命中 → 立即 umount 并转
+   `REFUSED_SHARED_VOLUME`。正常情况第一道闸已拦，第二道只兜底。
+6. **blob 自身校验失败**（`blob_praser` 非 `ok`）→ `find_by_key` 必然全空，按
+   `DISABLED` 处理；但 `log status` 要显示 `blob_status=<status_name>`，不能与
+   "键本来就没配"混为一谈。
+
+**取值方式（`boot.cfg.blob` 革新后）**：守卫**不再依赖 `BOOT_CFG_SCHEMA` 的 owner 落地**，
+直接对 blob 调底层原语：
+
+- blob 来源与 `boot_cfg_load()` 相同：`panic_v2_bbs()->boot_cfg_pa/size`
+  → `PHYACC_VA` → `blob_praser cfg((boot_cfg_blob_header*)va, &rc)`；
+- 三键一律 `blob_praser::get_uuid(cfg, key, &blob_uuid)`，比较 **16 字节**；
+- 只想判存在性时用 `find_by_key()`；注意 value **以 `'\n'` 结束、不是 NUL 结尾**，
+  不能当 C 字符串，解析交给 `get_uuid` / `get_int`；
+- 因此 `init.leave_with_log.target_partition_uuid` /
+  `panic.dump.target_volume_uuid` 的 **owner mask 不需要改** —— 守卫绕开 owner 落地，
+  直接读线格式。上一版"扩 owner 为 `INIT|KERNEL`"的方案作废。
+
+补充：
+
+- **新键不进 `BOOT_CFG_SCHEMA`**（D16，设计方 2026-11-07）：`kshell_log.target_uuid`
+  不登记、不进 `boot_cfg_t`、不计入 `boot_cfg_report()`。启用条件只有一个：
+  blob 里该键存在且 `get_uuid` 成功。schema 是原语不完善时期的过渡层，不扩。
+- **旧 schema 保留、不拆**：现有键（含 init / panic 的 UUID）继续走
+  `boot_cfg_apply_blob` + owner 落地；只有**新键**走 blob-native。两套读法在同一份
+  blob 上并存，互不干扰。
+- blob 在 kshell 启动时必须仍可访问：init Phase 2.5 解包页是 `panic_property`，
+  kernel 的 `boot_cfg_load()` 已在用同一段；日志初始化复用同一 `pa/size`，不复制字节。
 
 ---
 
@@ -198,22 +284,49 @@ S1 阶段出现"接口不够用"时，改 `porting_decisions.md` 的待定项，
   - 不变量：`0 ≤ P − C ≤ buffSize`。
 - **落盘形态**：**全部可读文本**，逐条
   `[<ts_us>] [<seq>] [<LEVEL  >] <body>\n`。
+- **文件名**：`<日志目录>/kshell_log_<salt>.txt`（D12）；一个 boot 一个文件。
+- **`<salt>` 语义**（D12）：代表"这一次 boot"，**不是**每次挂载尝试。
+  - 来源：kshell 启动时采一次的墙钟（RTC 秒 + 亚秒），转 hex；
+  - 无 RTC（`posix_s == 0`）或重名时：**后缀 +1 直到不撞车**；
+  - 不用裸 rdtsc 当身份（TSC 每次上电归零，跨 boot 不唯一）。
+- **常驻与续写**：boot 内的日志文件一旦打开，语义上就"常驻"；挂载重试打开同一文件、
+  `lseek(end)` 续写。**注意实体约束**：`ravenfs_entity_t` 的唯一 inode 提交点是
+  `close()`（`sync()` 不遍历句柄），所以每次 `commit()` 会 close + reopen——
+  "常驻"指文件与卷的租约，不指句柄编号恒定（§5.3）。
 - **无疏漏**：生产前检查 `P − C` 是否会被新记录追尾；会 → 先 drain 再写。
   绝不覆盖未落盘数据。
+- **字符串化与游标分层**（设计方 2026-11-07）：落盘内容**全部是文本**；`P`/`C` 是
+  **原始记录**的生产/消费游标，属于另一层实现。文本渲染发生在 drain，`C` 只保证
+  "每条原始记录都被渲染过且只渲染一次"，不表示文件里存的是原始字节。
 - **前置条件**：状态必须为 `READY`；非 `READY` 时只生产不落盘（§2.6）。
 
 ### 4.2 kglog（辅）
 
 - **载体**：从 init 继承到 kernel 的全局内核环（`kernel_ring()`，2 MiB）。
 - **不连续落盘**；不关心回绕 / 丢失。
-- **一个命令**：把**原始缓冲区**按预设路径创建或原地覆写。
-- 固定路径（建议）：`/sparrowOS_logs/kglog.bin`。
-- 文件形态（建议）：沿用 init 的 `[88B header][raw ring]`，宿主 `logtext.py` 可直接读。
-- 状态要求：`READY`；否则只报错（§2.6）。
+- **命令**：`kglog [<X:><abs path>]`（D14）；无参用 `default_kglog_path`，有参用给定路径。
+- **全局变量**：`char* default_kglog_path;`
+  - 日志卷进入 `READY` 时指向 `<log-letter>:/sparrowOS_logs/kglog.bin`；
+  - 未启用 / 未就绪时为 `nullptr`——无参 `kglog` 只报错，不猜落点；
+  - 指向**静态缓冲**（不建全局构造函数，宪法 §3.4）；路径改动由日志初始化显式写入。
+  - 暂不提供修改默认路径的命令（设计方 2026-11-07）。
+- **文件形态**：沿用 init 的 `[88B header][raw ring]`；创建或**原地截断覆写**
+  （`truncate(file, 0)` 后再写，`open` 本身不截断）。
+- **盘符来源**：目标卷必须已由 `rfs_trimmed` 挂载并持有盘符；路径里的 `<X:>` 与句柄
+  解析走同一套命令级规则。无参时借用 kshell_log 的卷。
+- **瞬时生命周期**（与 kshell_log 的根本区别）：`kglog` 每次运行都是
+  `open → truncate(0) → pwrite(整段 88B 头 + 原始环) → close`，**不留常驻句柄、
+  不取卷租约、不参与 P/C**。`close()` 正好是 entity 的 inode 提交点，所以这一条命令
+  返回时文件已经持久化；不需要后续 flush。
+- **与 kshell_log 无关**：kglog 不是文本、不参与 `P`/`C`，是独立落点；它失败不改日志
+  状态机（§2.5 已有同款口径）。
 
 ---
 
 ## 5. kshell_log 环模型
+
+> 本节只讲**原始记录环**的生产 / 消费；文件里只有 §4.1 的文本。
+> `P` / `C` 与"文本已写到文件哪"是两层账，互不替代（D15 的分层口径）。
 
 ### 5.1 生产
 
@@ -265,6 +378,9 @@ commit():
 ```
 
 - 顺序不能反：先位图、再 inode、最后 SB。
+- **为什么必须 close**：`ravenfs_entity_t` 的 inode **唯一提交点是 `close()`**
+  （析构兜底提交）；`sync()` 不遍历打开句柄。所以"常驻文件"在 commit 窗口内会短暂
+  close + reopen——**卷租约不变**，句柄钉需迁移到 reopen 后的新句柄。
 - 手动 `log flush` = drain + commit（可继续记录）。
 - 关机 = drain + commit + 不再 reopen + unmount。
 - commit 任一步失败 → `IO_ERROR`，不再尝试写入。
@@ -285,16 +401,16 @@ commit():
 
 | 命令 | 语义 | 非 `READY` 时 |
 |---|---|---|
-| `log status` | 状态机当前态、UUID、设备、目录、P/C、未落盘字节、文件大小、错误 KURD、`records_before_ready` | **始终可用**，这是唯一必须永远可用的命令 |
+| `log status` | 状态机当前态、UUID、设备、目录、`<salt>` / 文件名、P/C、未落盘字节、文件大小、错误 KURD、`records_before_ready`、租约持有者 | **始终可用**，这是唯一必须永远可用的命令 |
 | `log mount` | 按配置（或在 `READY`/`IO_ERROR` 前允许一次显式重试）走 §2.2 探测 | 允许，失败就更新状态 |
-| `log umount` | drain + commit + unmount → `DISABLED` | 允许，幂等成功 |
-| `log flush` | drain + commit | 只报错，不改变状态 |
-| `kglog` | 原始环 → `/sparrowOS_logs/kglog.bin` | 只报错 |
+| `log flush` | drain + commit（close/reopen，可继续记录） | 只报错，不改变状态 |
+| `kglog [<X:><abs path>]` | 原始环 → 指定路径；无参 → `default_kglog_path`；截断覆写 | 只报错 |
 
-- 屏幕 / 键盘路径必须可用（KR-15），不依赖串口。
-- `log status` 在 `DISABLED` 时也要说明**为什么**没开（开关关 / config_invalid）。
-- `log mount` 是危险命令？否 —— 它只读探测 + 正常挂载，不破坏其他卷；`log umount` 也不是，
-  但关机命令继续沿用 confirm。
+- **删除 `log umount`**（D13）：卸载只发生在 `shutdown` 收尾（§7.3）；命令面不再提供。
+- `log status` 在 `DISABLED` 时也要说明**为什么**没开（键缺失 / 空值 / config_invalid）。
+- `log mount` 是危险命令？否 —— 它只读探测 + 正常挂载，不破坏其他卷。
+- **`exit` 守卫**：日志卷持租约时，`exit` 拒绝并打印
+  `refused: kshell_log holds <X:>; use shutdown`；无租约时行为不变（§7.6）。
 
 ---
 
@@ -302,11 +418,14 @@ commit():
 
 ### 7.1 kshell 启动
 
-1. 启动即进入 `DISABLED` 或尝试一次探测（取决于 `boot.cfg` 开关），**不阻塞启动**。
+1. 启动即读 `kshell_log.target_uuid`：缺失 / 空串 → `DISABLED`，**不探测**（D11）。
 2. NVMe 未 READY / 控制器 offline 时探测必然 `NO_DEVICE` —— 记录状态，等人工 `log mount`。
-3. 探测成功 → 守卫检查 → strict mount → 目录（失败退卷根）→ 建 `kshell_<boot>.log`。
-4. 打开后保持句柄；`C = P`（只记录就绪之后）。
-5. 任一环节失败 → 状态 + 一行屏幕提示 + KURD，继续进命令循环。
+3. 先走 §2.7 三 UUID 守卫（命中 → `REFUSED_SHARED_VOLUME`，不探测）→
+   `rfs_trimmed::mount_volume_by_uuid()` → 目录（失败退卷根）→
+   `volume_hold(letter, kshell_log)`（**取租约**）→ 建/开 `kshell_log_<salt>.txt`
+   → `handle_hold(h, kshell_log)`（**钉句柄**）→ 实际 SB UUID 复查（第二道闸）。
+4. 打开后保持句柄；`C = P`（只记录就绪之后）；`default_kglog_path` 指向该卷。
+5. 任一环节失败 → 状态 + 一行屏幕提示 + KURD，继续进命令循环；已取的租约/句柄回滚。
 
 ### 7.2 运行期
 
@@ -320,12 +439,18 @@ commit():
 ① 停止接收新日志
 ② 若状态 == READY：drain()
 ③ sync() → close() → sync()   // 提交 inode / fr / SB
-④ entity 析构 / unmount
+④ 释放句柄钉 → 释放卷租约（volume_release）→ entity 析构 / unmount
 ⑤ flush 设备
-⑥ 才允许 NVMe shutdown/offline / UEFI reset
+⑥ 才允许 NVMe shutdown/offline / UEFI reset（沿用既有路径）
 ```
 
-非 `READY` 时跳过 ②③④，直接 ⑤。
+非 `READY` 时跳过 ②–⑤，直接 ⑥。
+
+- **执行者**（D15）：①–⑤ 是 **kshell 日志策略**；`rfs_trimmed` 只提供
+  `mount_volume_by_uuid` / `volume_release` / `umount` 这些机制，不主动收尾。
+- **顺序硬约束**：④ 的 `unpin_fs()` 必须是 umount 的最后一步（已有驱动契约）；
+  租约必须先释放，否则 umount 会以 `volume_held` 拒绝自己。
+- **这是唯一 umount 点**（D13）；`exit` / 线程结束 / 命令面都不卸载。
 
 ### 7.4 kernel 崩溃
 
@@ -340,31 +465,44 @@ commit():
 - panic.elf 照旧 strict mount 自己的卷，写全量内存转储。
 - 与本课题的 kernel 日志驱动没有共享卷、没有共享挂载状态。
 
+### 7.6 `exit` 守卫
+
+- 日志卷持有租约期间，命令面 `exit` **不退出**：打印
+  `refused: kshell_log holds <X:>; use shutdown`，回到命令循环（D13）。
+- 无租约（`DISABLED` / 挂载失败 / 已 shutdown）→ `exit` 行为不变。
+- 目的：防止"卷还钉着、句柄还开着，线程先死"——那会让 `nvme offline/shutdown`
+  永久被 `fs_mounted` 拒绝，且文件 inode 停在未提交状态。
+- `shutdown` 内部走 §7.3 收尾后才允许真正退出 / reset。
+
 ---
 
 ## 8. 功能需求
 
 | 编号 | 需求 |
 |---|---|
-| **KR-01** | `boot.cfg` 提供独立开关与 kernel 日志卷 UUID；默认关。 |
+| **KR-01** | `boot.cfg` 单键 `kshell_log.target_uuid`：值非空 = 启用；缺失 / 空串 = 不启用。 |
 | **KR-02** | 启动期探测 + strict mount；**任何**失败只降级为具名状态，不 panic、不阻塞 kshell。 |
-| **KR-03** | 配置守卫：kernel 日志 UUID == panic 目标 UUID → `REFUSED_GUARD`，连 mount 都不试。 |
+| **KR-03** | 配置守卫：日志 UUID 等于 **init 或 panic 任一**目标 UUID → `REFUSED_SHARED_VOLUME`；在配置层判定，不枚举、不读盘。 |
 | **KR-04** | 目录 `/sparrowOS_logs/`；缺失则建；建失败退卷根并标记 `dir_fallback`。 |
-| **KR-05** | kshell 日志文件每轮唯一，绝不覆盖。 |
+| **KR-05** | 一个 boot 一个 `kshell_log_<salt>.txt`；`<salt>` 每次 boot 唯一、绝不覆盖；同 boot 重挂续写同名文件。 |
 | **KR-06** | kshell_log 必须全部转成可读文本落盘。 |
 | **KR-07** | kshell_log 生产/消费游标；生产追尾必须先 drain，绝不覆盖未落盘数据。 |
 | **KR-08** | 手动 `log flush`：drain + commit。 |
-| **KR-09** | 关机命令：drain + commit + 卸载，再关块设备。 |
+| **KR-09** | `shutdown` 命令：drain + commit + 释放租约 + 卸载，再关块设备；**这是唯一卸载点**。 |
 | **KR-10** | `log status`：状态机、P/C、未落盘字节、文件大小、错误状态；**任何状态都可用**。 |
-| **KR-11** | `kglog`：原始环缓冲按固定路径创建/覆写；非 `READY` 只报错。 |
+| **KR-11** | `kglog [<X:><abs path>]`：瞬时 `open→truncate→pwrite→close`；无参用 `default_kglog_path`；目标卷未挂载只报错。 |
 | **KR-12** | kernel 永不挂载 / 写入 init/panic 卷。 |
 | **KR-13** | 任一 FS I/O 失败 → 停止落盘、置 `IO_ERROR`、继续运行；不覆盖未落盘数据。 |
 | **KR-14** | 宿主可只读读回 `kshell_*.log` 文本与 `kglog.bin`。 |
 | **KR-15** | 所有控制命令在屏幕/键盘路径可用，不依赖串口。 |
-| **KR-16** | 探测只读：`NO_DEVICE` / `REFUSED_GUARD` / `MOUNT_FAILED` 三个失败态，盘面必须**零写入**。 |
+| **KR-16** | 探测只读：`NO_DEVICE` / `REFUSED_SHARED_VOLUME` / `MOUNT_FAILED` 三个失败态，盘面必须**零写入**。 |
 | **KR-17** | 失败态可显式重试：`log mount` 从任一失败态回到探测；`READY` 后 `C = P`，不产生半截文件。 |
 | **KR-18** | 日志层调用面 ⊆ S1 CI 绿色用例面（§3.3），每一处调用可追溯到用例编号。 |
 | **KR-19** | 未就绪期间的输出必须屏幕可见并计数，不得假装已落盘。 |
+| **KR-20** | 日志卷必须持**卷租约**：`rfs_trimmed` 的 `umount`（含 `--force`）在有租约时以 `volume_held` 拒绝；只有 `shutdown` 能释放。 |
+| **KR-21** | 日志文件句柄必须**钉住**：`rfs_trimmed close` 对钉住句柄报 `handle_held`；`handles --force` 类路径不得关闭它。 |
+| **KR-22** | 有租约时 `exit` 拒绝并提示 `shutdown`；不得让线程先死、卷和 pin 永久挂着。 |
+| **KR-23** | 按 UUID 找卷只允许一份实现（`mount_volume_by_uuid`）；日志层不复制设备/GPT/SB 枚举。 |
 
 ---
 
@@ -396,7 +534,7 @@ commit():
 | R4 | drain 失败后环满 | 停止新记录并报错；不覆盖未落盘数据 |
 | R5 | 运行期 extent 树 / 位图窗口写入 | 只影响 kernel 日志卷；必要时限制 direct-only |
 | R6 | kernel 日志卷崩溃变脏 | 不影响 panic；宿主只读或重建 |
-| R7 | 配置误指同一卷 | KR-03 硬拒绝 |
+| R7 | 配置误指 init / panic 卷 | KR-03 硬拒绝（`REFUSED_SHARED_VOLUME`），配置层先判 + SB 复查双闸；§2.7 |
 | R8 | kglog 快照尾部不一致 | 接受；kglog 不要求完整性 |
 | R9 | 关机路径分散 | 统一收尾钩子 / 关机命令内显式调用 |
 | R10 | 无串口 | `log status` 走屏幕；关机打确认行 |
@@ -415,9 +553,9 @@ commit():
 | A2 | kshell 文本完整 | 盘上文本与前端输出逐条一致；无截断、无乱序 |
 | A3 | 无疏漏 | 构造超过环容量的输出：生产追尾自动 drain；最终文本完整 |
 | A4 | 手动 flush | flush 后宿主能读到当前进度；继续记录不重复 |
-| A5 | kglog | 命令生成固定路径原始转储；可被宿主工具解析 |
+| A5 | kglog | 命令生成原始转储（无参 → 默认路径；带参 → 指定路径）；宿主工具可解析；命令返回后已持久化 |
 | A6 | 卷隔离 | kernel 运行前后 panic 卷哈希不变 |
-| A7 | 配置守卫 | 两 UUID 相同 → `REFUSED_GUARD`，且对 panic 卷零写入 |
+| A7 | 配置守卫 | 日志 UUID 分别等于 init / panic / 两者 → 均 `REFUSED_SHARED_VOLUME`，`conflict=` 正确，且对两个卷零写入、零枚举 |
 | A8 | 负例·无设备 | 开关开但无目标 UUID / 控制器 offline → kshell 正常，`log status=NO_DEVICE` |
 | A9 | 关机顺序 | 日志卷先 drain+commit+unmount，再 NVMe shutdown |
 | A10 | 实机 | 一轮正常关机 + 宿主读回两块盘 |
@@ -435,7 +573,7 @@ commit():
 |---|---|---|
 | **M0** | fs 命令面 + `kblk`→`blk::device` 垫片 + strict mount（`fs` 命令可挂实验卷） | TCG 下 `fs attach` + `fs ls` 成功 |
 | **M1** | **S1 用例集**：正向 + 负例（设备缺失 / 非 RavenFS / SB 坏 / scratch 不足 / 回滚）全部进 kshell CI | `Tools/kshell-ci` 全绿、可无人工复跑；冷却期无回归 → **S1 冻结** |
-| **M2** | `rfs_log_backend` 收口 + §2 状态机 + `log status` / `log mount` / `log umount`（**暂不接环**） | A8/A11/A12/A13/A14 通过 |
+| **M2** | `rfs_log_backend` 收口 + §2 状态机 + `log status` / `log mount`（**暂不接环**；无 `log umount`） | A8/A11/A12/A13/A14 通过 |
 | **M3** | kshell_log 环 + 生产/消费游标 + 文本 drain | A2/A3 |
 | **M4** | 手动 flush + 关机 commit + kglog 命令 | A4/A5/A9 |
 | **M5** | 双卷隔离守卫复核 + 崩溃回归 | A6/A7 |
@@ -453,11 +591,14 @@ commit():
 | **P2** | 除追尾/手动/关机外，是否每条命令结束都主动 drain？ | **是**：命令边界天然是持久化点，且能减少追尾；代价是每条命令一次同步写 |
 | **P3** | 单条记录超过环容量怎么办？ | 生产端拆成多条连续记录；不拒绝 |
 | **P4** | `log flush` 是否执行完整 commit（close/reopen）？ | **是**；否则宿主看不到当前进度 |
-| **P5** | kglog 文件是否沿用 init 的 88B 头 + 原始环？ | **是**；复用 `logtext.py` |
-| **P6** | 关机命令是新增 `shutdown`，还是挂到现有 UEFI/NVMe 路径？ | 新增 kshell `shutdown`，内部先日志收尾再调 UEFI/NVMe |
+| **P5** | kglog 文件是否沿用 init 的 88B 头 + 原始环？ | **是**；复用 `logtext.py`。已定：瞬时 `open→truncate→pwrite→close`，不留句柄（D14/§4.2） |
+| **P6** | 关机命令是新增 `shutdown`，还是挂到现有 UEFI/NVMe 路径？ | **已定（D13）**：新增 kshell `shutdown`，内部先日志收尾再调 UEFI/NVMe；`exit` 有租约时拒绝 |
 | **P7** | 启动时就试一次探测，还是必须人工 `log mount`？ | ~~建议~~ **已定（D10）**：启动自动试一次（失败不阻塞）；保留显式 `log mount` 重试 |
 | **P8** | `log status` 是否显示设备 serial？ | **已定：否**——设计方判定过度设计（2026-11-07）。先把环境搭起来再说；状态里只给枚举序号 + 失败 reason |
 | **P9** | S1 用例清单放哪？ | `Tools/kshell-ci/cases/fs_*.txt` + 一个 `run-fs-ci.sh` 薄封装，作为 S2 的回归入口 |
+| **P10** | 日志卷占 1 盘符 + 1 卷位 + 1 句柄，CI 矩阵（干净启动空表 / 字母 A / 4 卷上限 / pin 计数）怎么处理？ | **CI fixture 不写 `kshell_log.target_uuid`**（等价默认关），M1/M2 矩阵不动；专测日志的用例单独一轮开机并显式建状态 |
+| **P11** | `shutdown` 收尾后做什么？只 `EFI_RT_SVS::rt_shutdown()`，还是同时先 `nvme shutdown`？ | 先只做 UEFI reset（日志已 flush/unmount）；NVMe SHN 由既有 `nvme shutdown` 命令单独覆盖，避免一条命令混两个不可逆动作 |
+| **P12** | 卷租约是否需要多个持有者（现在设计为单 owner）？ | 单 owner（`kshell_log`）；将来多消费者再升级为 refcount，不预留复杂度 |
 
 ---
 
@@ -512,3 +653,5 @@ commit():
 | 2026-11-07 | v6 kshell 层细化：kglog 降级为按需原始转储；kshell_log 改为单线程环形 + 生产/消费游标 + 追尾 drain + 文本落盘；删除 writer kthread / 队列。 |
 | 2026-11-07 | **v7 按设计方反馈**：①取消"日志卷默认存在"假设——新增 §2 发现/挂载/降级状态机（`DISABLED` / `NO_DEVICE` / `REFUSED_GUARD` / `MOUNT_FAILED` / `READY` / `IO_ERROR`）、具名失败 reason、失败态零写入与显式重试（KR-02/16/17/19、A8/A11/A12/A13）；②新增 §3 实施顺序——先用 `fs` 命令面在 kshell CI 上把驱动测绿并冷却（S1），再收口为 `rfs_log_backend`（S2），最后固化日志基础设施（S3），并把"调用面 ⊆ CI 绿色用例面"写成硬判据（KR-18、A14/A15、M0–M2）。 |
 | 2026-11-07 | **v7.1 设计方拍板 + 环境落地**：P7 定为 D10（启动自动探测一次 + 显式重试）；P8 否决（serial 展示属过度设计，先搭环境）；新增 §15 VM 环境盘——第五块 NVMe NS `0xdead0005`（8GiB RavenFS v2.0，`mk-rfs-kernel-ns.sh` 生成），已接入 `VMtest.sh` / `tcg-trace.sh` / `run-ci.sh` 三处并验证（`RESULT=KSHELL`，`nvme list` 见 idx4、capacity 2097152×4K）。 |
+| 2026-11-07 | **v7.2 设计方六条拍板 + kglog 更正**：①`kshell_log.target_uuid` 单键、空 = 不启用（D11/KR-01）；②一个 boot 一个 `kshell_log_<salt>.txt`，salt 用启动墙钟保证每 boot 唯一、同 boot 重挂续写（D12/KR-05）；③删除 `log umount`，只有 `shutdown` 卸载（D13/KR-09）；④有租约时 `exit` 拒绝并提示 `shutdown`（KR-22/§7.6）；⑤按 UUID 找卷只留 `mount_volume_by_uuid` 一份实现（KR-23/§2.3）；⑥落盘全文本 + 原始环 P/C 分层，互不替代（§4.1/§5）。另：kglog 改为 `kglog [<X:><abs>]` + 全局 `default_kglog_path`，默认借用日志卷，且为**瞬时 open→truncate→pwrite→close**，与 kshell_log 的常驻模型区分（D14/§4.2/KR-11）。新增卷租约 / 句柄钉（KR-20/21），并记录 entity 的 inode 唯一提交点是 `close()` 这一约束（§5.3）。 |
+| 2026-11-07 | **v7.3 双卷守卫加强**：设计方明确"日志卷坚决不能共用 init 或 panic 卷"。①新增专门状态 `REFUSED_SHARED_VOLUME`（取代原 panic-only 的 `REFUSED_GUARD`），覆盖日志 UUID == init / panic 任一目标；②判定提前到 kshell 启动、任何设备 I/O 之前（§2.7），`REFUSED_SHARED_VOLUME` 为本次 boot 终态；③挂载后再用实际 SB UUID 复查（第二道闸）；④记录实现方式：守卫直接走 `boot_blob_praser.hpp` 的 `find_by_key()` / `get_uuid()`，不依赖 `BOOT_CFG_SCHEMA` 的 owner 落地（原扩 owner 方案作废）；⑤新键不再登记 `BOOT_CFG_SCHEMA`——`kshell_log.target_uuid` 现场 `find_by_key`/`get_uuid` 取值，旧 schema 保留不拆不扩（D16）。 |

@@ -3,6 +3,8 @@
 > 状态：**draft（已落地，待冷却）** —— 两跳代码提交已通过编译 + TCG 验证，
 > 但尚未经历冷却期，仍按 draft 对待，不是契约
 > 日期：2026-11-06
+> 后续：2026-11-07 线格式改为 `boot_cfg_blob` v1，且 `BOOT_CFG_SCHEMA` 停止扩张；
+> 见 §十（本节之前的"文本"口径只作历史）。
 > 范围：第一改 —— 统一 init / kernel / panic 三端对 `/boot.cfg` 的读取来源与解析代码
 > 关联：`Docs/text_config_syntax_draft.md`（语法本体，不变）
 
@@ -277,3 +279,31 @@ freestanding_module_flags
    unification 只负责数据与代码的统一（同一文本、同一 schema、同一 core）。
 3. **不加 CRC**：第一改不着急；损坏由 `text_cfg` 的语法/排序校验暴露，
    位翻转属于更后面的独立议题。
+
+---
+
+## 十、后续演化（2026-11-07）：blob v1 + schema 停止扩张
+
+> 本节只记后续事实，不回溯改写上文；上文是"文本 + schema 落地"那一跳的历史口径。
+
+1. **线格式已换为 `boot_cfg_blob` v1**：镜像内是 `/boot.cfg.blob`；解析器是
+   `src/include/boot_blob_praser.hpp`，三端落地入口是 `boot_cfg_apply_blob()`。
+   上文 §二 的"清洗态文本"与 §五 的 `boot_cfg_apply_text` 仅作历史口径。
+2. **`BOOT_CFG_SCHEMA` 停止扩张**（设计方 2026-11-07）：它是原语
+   （`find_by_key` / `get_uuid` / `get_int`）不完善时期的过渡层。**新键不再登记
+   schema**，消费方在使用点现场查：
+
+   ```cpp
+   blob_praser cfg((boot_cfg_blob_header*)va, &rc);
+   blob_uuid u{};
+   if (blob_praser::get_uuid(cfg, "kshell_log.target_uuid", &u)) { ... }
+   ```
+
+   - value 以 `'\n'` 结束、**不是 NUL 结尾**；
+   - 只判存在用 `find_by_key()`，解析交给 `get_uuid` / `get_int`；
+   - 值非法 / 缺失 / blob 校验失败由消费方自己给出具名拒绝状态。
+3. **旧 schema 保留、不拆**：现有键与 `boot_cfg_t` / `boot_cfg_report()` 不动；
+   不做的只是"为新键加 schema 行 + apply 分支"。
+4. **代价**：新键不出现在 `boot_cfg_report()` 的 applied / foreign / invalid 统计里；
+   这是接受的代价。需要可见性时由消费方在自己的状态输出里报（例如 `log status`
+   的 `blob_status` / `guard_keys`）。
