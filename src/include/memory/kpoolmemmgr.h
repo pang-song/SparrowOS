@@ -89,6 +89,37 @@ namespace MEMMODULE_LOCATIONS {
 //   - 精确 used_bytes / entry_count 统计
 // ════════════════════════════════════════════════════════════════
 
+/**
+ * 堆分配器的只读汇总快照（kshell `meminfo` 用）。
+ *
+ * 口径（务必按此理解数字）：
+ *   · used_bytes  = Σ HCB_v2::used_bytes()（用户 payload 累计），
+ *                   不含每个 data_meta 头（8B）与对齐浪费；
+ *   · total_bytes = Σ 在线 HCB 的 total_size_（默认每堆 2 MiB）；
+ *   · 读取不加 hcb_lock —— 多核运行中是非原子快照，只作诊断参考。
+ */
+struct kpool_usage_t {
+    uint32_t heap_capacity;   ///< 容量：1 + 每 CPU 16 个动态堆（多堆启用时）
+    uint32_t heap_online;
+    uint64_t used_bytes;
+    uint64_t total_bytes;
+    uint64_t stat_alloc;
+    uint64_t stat_free;
+    uint64_t stat_alloc_fail;
+    uint64_t stat_oom;
+};
+
+/// 单个堆的明细（`meminfo -v` 用）。idx==0 表示 first_linekd_heap。
+struct kpool_heap_info_t {
+    uint32_t idx;
+    uint64_t used_bytes;
+    uint64_t total_bytes;
+    uint64_t stat_alloc;
+    uint64_t stat_free;
+    uint64_t stat_alloc_fail;
+    uint64_t stat_oom;
+};
+
 class kpoolmemmgr_t {
 #ifdef TEST_MODE
 public:
@@ -210,6 +241,11 @@ public:
     static VM_DESC heap_area_bitmaps;
 
 public:
+    // ── 诊断快照（只读；不加 hcb_lock，多核并发下为近似值）──
+    static kpool_usage_t get_usage();
+    /// 把最多 cap 个在线堆写入 out，返回实际写入数。idx==0 为 first_linekd_heap。
+    static uint32_t      get_usage_detail(kpool_heap_info_t* out, uint32_t cap);
+
     static void* kalloc(uint64_t size, KURD_t& no_succes_report,
                         alloc_flags_t flags = default_flags);
     static void* realloc(void* ptr, KURD_t& no_succes_report,

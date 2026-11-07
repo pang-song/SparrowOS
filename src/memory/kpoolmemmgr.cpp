@@ -183,6 +183,86 @@ KURD_t kpoolmemmgr_t::free_heap(uint32_t idx)
     return HCB_ARRAY[idx].offline();
 }
 
+// ── 诊断快照 ──
+//
+// 只读、不加锁：每个堆的 used_bytes/stat_* 由所属 CPU 更新，跨核读取是
+// 非原子快照。`meminfo` 的价值是“同一台机器 offline 前后的相对变化”，
+// 不是强一致账本；要精确判泄漏，按 ctrl_lifecycle_draft.md §9.2 用驱动
+// 本地 live 计数。
+kpool_usage_t kpoolmemmgr_t::get_usage()
+{
+    kpool_usage_t u{};
+
+    // first_linekd_heap 永远存在（Init 时 linktime_init 已置 valid）。
+    if (first_linekd_heap.valid) {
+        u.heap_capacity     = 1;
+        u.heap_online      += 1;
+        u.used_bytes       += first_linekd_heap.used_bytes();
+        u.total_bytes      += first_linekd_heap.total_size_;
+        u.stat_alloc       += first_linekd_heap.stat_alloc;
+        u.stat_free        += first_linekd_heap.stat_free;
+        u.stat_alloc_fail  += first_linekd_heap.stat_alloc_fail;
+        u.stat_oom         += first_linekd_heap.stat_oom;
+    }
+
+    if (!is_muli_heap_enabled || HCB_ARRAY == nullptr)
+        return u;
+
+    const uint64_t dynamic = (uint64_t)logical_processor_count
+                           * (1u << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
+    u.heap_capacity += (uint32_t)dynamic;
+
+    for (uint64_t i = 0; i < dynamic; ++i) {
+        if (!HCB_ARRAY[i].valid)
+            continue;
+        u.heap_online      += 1;
+        u.used_bytes       += HCB_ARRAY[i].used_bytes();
+        u.total_bytes      += HCB_ARRAY[i].total_size_;
+        u.stat_alloc       += HCB_ARRAY[i].stat_alloc;
+        u.stat_free        += HCB_ARRAY[i].stat_free;
+        u.stat_alloc_fail  += HCB_ARRAY[i].stat_alloc_fail;
+        u.stat_oom         += HCB_ARRAY[i].stat_oom;
+    }
+    return u;
+}
+
+uint32_t kpoolmemmgr_t::get_usage_detail(kpool_heap_info_t* out, uint32_t cap)
+{
+    if (out == nullptr || cap == 0)
+        return 0;
+
+    uint32_t n = 0;
+    if (first_linekd_heap.valid && n < cap) {
+        out[n].idx             = 0;
+        out[n].used_bytes      = first_linekd_heap.used_bytes();
+        out[n].total_bytes     = first_linekd_heap.total_size_;
+        out[n].stat_alloc      = first_linekd_heap.stat_alloc;
+        out[n].stat_free       = first_linekd_heap.stat_free;
+        out[n].stat_alloc_fail = first_linekd_heap.stat_alloc_fail;
+        out[n].stat_oom        = first_linekd_heap.stat_oom;
+        ++n;
+    }
+
+    if (!is_muli_heap_enabled || HCB_ARRAY == nullptr)
+        return n;
+
+    const uint64_t dynamic = (uint64_t)logical_processor_count
+                           * (1u << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
+    for (uint64_t i = 0; i < dynamic && n < cap; ++i) {
+        if (!HCB_ARRAY[i].valid)
+            continue;
+        out[n].idx             = (uint32_t)(i + 1);
+        out[n].used_bytes      = HCB_ARRAY[i].used_bytes();
+        out[n].total_bytes     = HCB_ARRAY[i].total_size_;
+        out[n].stat_alloc      = HCB_ARRAY[i].stat_alloc;
+        out[n].stat_free       = HCB_ARRAY[i].stat_free;
+        out[n].stat_alloc_fail = HCB_ARRAY[i].stat_alloc_fail;
+        out[n].stat_oom        = HCB_ARRAY[i].stat_oom;
+        ++n;
+    }
+    return n;
+}
+
 // ── kalloc ──
 void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags_t flags)
 {

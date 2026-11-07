@@ -21,6 +21,7 @@
 #include "memory/all_pages_arr.h"
 #include "memory/kpoolmemmgr.h"
 #include "memory/AddresSpace.h"
+#include "memory/pgtable_page.h"
 
 // ── 辅助 ────────────────────────────────────────────────────────
 
@@ -606,6 +607,168 @@ KURD_t cmd_vminfo(const line_t* line, exec_log_slice& out) {
     return KURD_t{};
 }
 
+// ── meminfo ───────────────────────────────────────────────────
+//
+// 观测 offline 效果的三本账：FPA（物理页）、heap（kpoolmemmgr）、MMU（内核
+// 虚拟区间 + 页表页）。
+//
+// 关键口径（不在输出里展开，写在这里给维护者）：
+//   · 先采样、后打印：exec_log_slice::print 每条都会 operator new，边打边采
+//     等于把观测工具自己的噪音算进结果；
+//   · FPA free 是无锁扫描（get_free_bytes 头注已声明“只在静默时有意义”），
+//     多核运行中是近似值 → 输出加 '~'；
+//   · 堆 used/total 同样是无锁快照；
+//   · 页表页计数只覆盖 kernel.elf 侧 pgtable_page_alloc 之后分配（init.elf 建
+//     的早期页表不在内）。
+
+struct mem_sample_t {
+    uint64_t    fpa_total;
+    uint64_t    fpa_free;
+    fpa_stats   fpa;
+    kpool_usage_t heap;
+    uint64_t    kernel_occupied;
+    uint64_t    vm_count;
+    uint64_t    vm_bytes;
+    uint64_t    vm_phys_bytes;
+    uint64_t    pgtable_pages;
+};
+
+void sample_memory(mem_sample_t* s)
+{
+    s->fpa_total = FreePagesAllocator::get_total_budget_bytes();
+    s->fpa_free  = FreePagesAllocator::get_free_bytes();
+    s->fpa       = FreePagesAllocator::get_fpa_stats_all();
+    s->heap      = kpoolmemmgr_t::get_usage();
+    s->kernel_occupied = gKernelSpace ? gKernelSpace->get_occupyied_size() : 0;
+    s->pgtable_pages   = pgtable_page_live_count();
+
+    s->vm_count = 0;
+    s->vm_bytes = 0;
+    s->vm_phys_bytes = 0;
+
+    if (kspace_vm_table == nullptr)
+        return;
+
+    constexpr uint32_t BATCH = 32;
+    VM_DESC batch[BATCH];
+    vaddr_t cursor = 0;
+    bool    first  = true;
+    for (;;) {
+        const uint32_t n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t bytes = batch[i].end - batch[i].start;
+            s->vm_bytes += bytes;
+            if (batch[i].map_type == VM_DESC::MAP_PHYSICAL)
+                s->vm_phys_bytes += bytes;
+        }
+        s->vm_count += n;
+        cursor = batch[n - 1].start;
+        first  = false;
+    }
+}
+
+void print_pct(uint64_t used, uint64_t total, exec_log_slice& out)
+{
+    if (total == 0) {
+        out.print(klog::level::INFO, "  (ratio: n/a)\n");
+        return;
+    }
+    const uint64_t pct_x100 = (used * 10000ull) / total;
+    out.print(klog::level::INFO, "  ratio = %llu.%02llu%%\n",
+              (unsigned long long)(pct_x100 / 100),
+              (unsigned long long)(pct_x100 % 100));
+}
+
+KURD_t cmd_meminfo(const line_t* line, exec_log_slice& out)
+{
+    bool verbose = false;
+    for (size_t i = 1; i < line->token_count; ++i) {
+        if (tok_eq(line->tokens[i], "-v")) verbose = true;
+        else {
+            out.print(klog::level::ERROR,
+                      "[ERROR] Usage: meminfo [-v]\n");
+            return KURD_t{};
+        }
+    }
+
+    mem_sample_t s{};
+    sample_memory(&s);                 // 必须在任何 print 之前
+
+    const uint64_t fpa_used = s.fpa_total > s.fpa_free ? s.fpa_total - s.fpa_free : 0;
+
+    out.print(klog::level::INFO, "=== FPA (FreePagesAllocator) ===\n");
+    out.print(klog::level::INFO,
+              "  budget = %llu bytes (0x%llx)\n"
+              "  free  ~= %llu bytes   used ~= %llu bytes\n",
+              (unsigned long long)s.fpa_total, (unsigned long long)s.fpa_total,
+              (unsigned long long)s.fpa_free, (unsigned long long)fpa_used);
+    print_pct(fpa_used, s.fpa_total, out);
+    out.print(klog::level::INFO,
+              "  calls: alloc=%llu free=%llu fail=%llu lock_try_fail=%llu "
+              "bcb_scan_max=%llu\n",
+              (unsigned long long)s.fpa.alloc_count,
+              (unsigned long long)s.fpa.free_count,
+              (unsigned long long)s.fpa.alloc_fail,
+              (unsigned long long)s.fpa.lock_try_fail,
+              (unsigned long long)s.fpa.bcb_scan_max);
+
+    if (verbose && FreePagesAllocator::BCBS != nullptr) {
+        for (uint64_t i = 0; i < FreePagesAllocator::BCB_count; ++i)
+            out.print(klog::level::INFO, "  bcb[%llu] free=%llu bytes\n",
+                      (unsigned long long)i,
+                      (unsigned long long)FreePagesAllocator::BCBS[i].free_bytes());
+    }
+
+    out.print(klog::level::INFO, "=== HEAP (kpoolmemmgr) ===\n");
+    out.print(klog::level::INFO,
+              "  heaps: online=%u / capacity=%u\n"
+              "  used=%llu bytes / total=%llu bytes\n",
+              (unsigned)s.heap.heap_online, (unsigned)s.heap.heap_capacity,
+              (unsigned long long)s.heap.used_bytes,
+              (unsigned long long)s.heap.total_bytes);
+    print_pct(s.heap.used_bytes, s.heap.total_bytes, out);
+    out.print(klog::level::INFO,
+              "  calls: alloc=%llu free=%llu fail=%llu oom=%llu\n",
+              (unsigned long long)s.heap.stat_alloc,
+              (unsigned long long)s.heap.stat_free,
+              (unsigned long long)s.heap.stat_alloc_fail,
+              (unsigned long long)s.heap.stat_oom);
+
+    if (verbose) {
+        kpool_heap_info_t infos[64];
+        const uint32_t n = kpoolmemmgr_t::get_usage_detail(infos,
+                            sizeof(infos) / sizeof(infos[0]));
+        for (uint32_t i = 0; i < n; ++i) {
+            out.print(klog::level::INFO,
+                      "  heap[%u] used=%llu / %llu  alloc=%llu free=%llu fail=%llu oom=%llu\n",
+                      (unsigned)infos[i].idx,
+                      (unsigned long long)infos[i].used_bytes,
+                      (unsigned long long)infos[i].total_bytes,
+                      (unsigned long long)infos[i].stat_alloc,
+                      (unsigned long long)infos[i].stat_free,
+                      (unsigned long long)infos[i].stat_alloc_fail,
+                      (unsigned long long)infos[i].stat_oom);
+        }
+        if (n == sizeof(infos) / sizeof(infos[0]))
+            out.print(klog::level::INFO, "  (heap detail truncated at 64)\n");
+    }
+
+    out.print(klog::level::INFO, "=== MMU (kernel virtual space) ===\n");
+    out.print(klog::level::INFO,
+              "  gKernelSpace mapped = %llu bytes\n"
+              "  vm intervals = %llu, span = %llu bytes, physical-mapped = %llu bytes\n"
+              "  page-table pages live = %llu (since kernel.elf) = %llu bytes\n",
+              (unsigned long long)s.kernel_occupied,
+              (unsigned long long)s.vm_count,
+              (unsigned long long)s.vm_bytes,
+              (unsigned long long)s.vm_phys_bytes,
+              (unsigned long long)s.pgtable_pages,
+              (unsigned long long)(s.pgtable_pages * 4096ull));
+
+    return KURD_t{};
+}
+
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
 //   （原先集中在 utils/kshell_commands_regist.cpp 的 g_mem_command_table
@@ -641,6 +804,8 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_phymem,      command_risk_level_t::SAFE, false},
     {"vminfo",      "Print VM interval mapping table",
         cmd_vminfo,      command_risk_level_t::SAFE, false},
+    {"meminfo",     "Memory resource snapshot: FPA / heap / MMU [-v for detail]",
+        cmd_meminfo,     command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t MEM_V2_CMD_COUNT =

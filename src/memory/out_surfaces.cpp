@@ -417,6 +417,17 @@ KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
 // ================================================================
 // 页表页专用分配/释放轮子（声明见 memory/pgtable_page.h）
 // ================================================================
+
+// 诊断计数器：只服务 `meminfo` 的 MMU 段，不参与任何分配决策。
+// early 阶段分配的页表页永驻（free 为 no-op），因此 free 只在真正归还时
+// 递减 → 计数天然包含早期驻留页，语义是“本映像当前持有的页表页”。
+static uint64_t g_pgtable_live = 0;
+
+uint64_t pgtable_page_live_count()
+{
+    return __atomic_load_n(&g_pgtable_live, __ATOMIC_RELAXED);
+}
+
 phyaddr_t pgtable_page_alloc(buddy_alloc_params params, KURD_t& kurd)
 {
     constexpr uint64_t _4KB_SIZE = 0x1000;
@@ -429,6 +440,7 @@ phyaddr_t pgtable_page_alloc(buddy_alloc_params params, KURD_t& kurd)
                       level_code::ERROR, err_domain::CORE_MODULE);
         return 0;
     }
+    __atomic_add_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
     return (phyaddr_t)p;
 #else
     phyaddr_t p = 0;
@@ -450,6 +462,7 @@ phyaddr_t pgtable_page_alloc(buddy_alloc_params params, KURD_t& kurd)
     }
     // 整页清零（rep stosq，经主窗口）
     ksetmem_64((void*)PHYACC_VA(p), 0, _4KB_SIZE);
+    __atomic_add_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
     return p;
 #endif
 }
@@ -459,17 +472,22 @@ KURD_t pgtable_page_free(phyaddr_t base)
     constexpr uint64_t _4KB_SIZE = 0x1000;
 #ifdef USER_MODE
     munmap((void*)base, _4KB_SIZE);
+    __atomic_sub_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
     return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
                   MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES, 0,
                   level_code::INFO, err_domain::CORE_MODULE);
 #else
     if (page_frame_state_mgr::early_alloc_open()) [[unlikely]] {
         // early 阶段分配的页表页生命周期 = 内核，不可释放（no-op）
+        // 计数随之只增不减：它们仍然是本映像持有的页表页。
         return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
                       MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES, 0,
                       level_code::INFO, err_domain::CORE_MODULE);
     }
-    return FreePagesAllocator::free(base, _4KB_SIZE);
+    KURD_t r = FreePagesAllocator::free(base, _4KB_SIZE);
+    if (!error_kurd(r))
+        __atomic_sub_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
+    return r;
 #endif
 }
 
