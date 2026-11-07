@@ -172,6 +172,13 @@ private:
 
     uint16_t sq_count;
     sq_complex_t* sqs;
+    // sqs[]/cqs[] 的**分配**长度。注意与 sq_count/cq_count 区分：
+    //   · pre_init 按 logical_processor_count+1 / 初始 cq_count 分配；
+    //   · io_queue_init 会把 sq_count/cq_count 收缩到控制器实际授予数。
+    // FreePagesAllocator::free 必须按分配长度归还，否则授予数小于 CPU 数时
+    // 会漏掉尾部若干页（offline → online 每轮泄漏一次）。
+    uint16_t sqs_alloc_count;
+    uint16_t cqs_alloc_count;
     uint16_t cq_count;
     cq_complex* cqs;
     head_regs_t* head_regs;

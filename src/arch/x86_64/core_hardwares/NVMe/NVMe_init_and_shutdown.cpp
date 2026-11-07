@@ -179,6 +179,8 @@ NVMe_Controller::NVMe_Controller(vaddr_t ecam) : ecam(ecam)
 {
     sqs   = nullptr;
     cqs   = nullptr;
+    sqs_alloc_count = 0;
+    cqs_alloc_count = 0;
     gendisks = nullptr;
     prp_table = nullptr;
     head_regs                = nullptr;
@@ -528,6 +530,7 @@ KURD_t NVMe_Controller::pre_init()
         this->sqs = static_cast<sq_complex_t*>(va);
     }
     this->sq_count = logical_processor_count + 1;
+    this->sqs_alloc_count = this->sq_count;   // 分配长度；io_queue_init 之后 sq_count 会收缩
     // PRP 根记录表：每 (qid, slot) 一个，独立于 sq_complex_t 分配。
     // 提交成功写入、结案（try_reap）销毁并清零；容量按 IO SQ 深度取上界。
     {
@@ -635,6 +638,7 @@ KURD_t NVMe_Controller::pre_init()
                 msix_ctrl.fields.enable = true;
                 this->max_msix_vectors = msix_ctrl.fields.table_size + 1;
                 this->cq_count = 1+min(this->max_msix_vectors-1,logical_processor_count);
+                this->cqs_alloc_count = this->cq_count;   // 分配长度（同上）
                 {
                     const uint64_t bytes = sizeof(cq_complex) * this->cq_count;
                     const uint64_t pages = align_up(bytes, 4096) >> 12;
@@ -774,42 +778,67 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
         pr_warn("[NVMe] offline: CSTS.RDY did not fall after Controller Reset\n");
 
     // ---- 控制器已停止，以下安全释放主机端资源 ----
+    // 先断设备 DMA 再释放宿主页：控制器已 EN=0 且 RDY=0，但 PCI 层面的 BusMaster
+    // 仍可能让残留事务写内存。释放任何可能被设备读写的页之前必须清掉
+    // Command.BusMaster（ctrl_lifecycle_draft.md §5 第 9 步）。
+    {
+        pci_header_endpoint_t* header = reinterpret_cast<pci_header_endpoint_t*>(ecam);
+        pci_command_t command = { .value = header->command };
+        command.fields.bus_master = 0;
+        header->command = command.value;
+        __sync_synchronize();
+    }
+
+    // 回收失败不提前返回：已经拆一半的控制器留在半残状态更危险。
+    // 记录第一条错误，继续把能还的都还掉，最后再把错误交回去。
+    KURD_t result = empty_kurd;
+    auto note = [&result](KURD_t k) {
+        if (error_kurd(k) && !error_kurd(result))
+            result = k;
+    };
+
     // Free Admin queue ring
     if (sqs[0].sq_ring != 0) {
-        FreePagesAllocator::free(sqs[0].sq_ring,
-                                 align_up((uint32_t)sqs[0].num_of_entries * SQ_ENTRY_SIZE, 4096));
+        note(FreePagesAllocator::free(
+            sqs[0].sq_ring,
+            align_up((uint32_t)sqs[0].num_of_entries * SQ_ENTRY_SIZE, 4096)));
         sqs[0].sq_ring = 0;
     }
     if (cqs[0].cq_ring != 0) {
-        FreePagesAllocator::free(cqs[0].cq_ring,
-                                 align_up((uint32_t)cqs[0].num_of_entries * CQ_ENTRY_SIZE, 4096));
+        note(FreePagesAllocator::free(
+            cqs[0].cq_ring,
+            align_up((uint32_t)cqs[0].num_of_entries * CQ_ENTRY_SIZE, 4096)));
         cqs[0].cq_ring = 0;
     }
     // 等待队列不在 CQ 上（第 3 跳下放到每 SQ，随 sqs[] 生命周期），无需释放。
-    msix_vec_free(0);
+    note(msix_vec_free(0));
 
     // Free admin buffer
     if (admin_buffer.vpn != 0) {
-        FreePagesAllocator::free(admin_buffer.pbase(), admin_buffer.byte_cnt());
+        note(FreePagesAllocator::free(admin_buffer.pbase(), admin_buffer.byte_cnt()));
         admin_buffer.vpn = 0;
         admin_buffer.ppn = 0;
         admin_buffer.npages = 0;
     }
 
-    // Mask all MSI-X table entries（向量已在 io_queue_free + 上一步释放完毕）
+    // Mask all MSI-X table entries（向量已在 io_queue_free + 上一步释放完毕）。
+    // 必须在 BAR unmap 之前做：表在 BAR 里。
     if (msix_table) {
         for (uint32_t i = 0; i < max_msix_vectors; i++)
             msix_table[i].vector_control |= 1;
+        __sync_synchronize();
     }
 
-    // sqs/cqs 数组分配在主窗口（PHYACC_VA），物理基址 = VA - main_window_vbase
+    // sqs/cqs 数组分配在主窗口（PHYACC_VA），物理基址 = VA - main_window_vbase。
+    // 归还长度用**分配时**的长度（sqs_alloc_count/cqs_alloc_count），不是
+    // io_queue_init 收缩后的 sq_count/cq_count。
     {
-        uint64_t bytes = align_up(sizeof(sq_complex_t) * sq_count, 4096);
-        FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes);
+        uint64_t bytes = align_up(sizeof(sq_complex_t) * sqs_alloc_count, 4096);
+        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes));
     }
     {
-        uint64_t bytes = align_up(sizeof(cq_complex) * cq_count, 4096);
-        FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes);
+        uint64_t bytes = align_up(sizeof(cq_complex) * cqs_alloc_count, 4096);
+        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes));
     }
     delete[] gendisks;
     delete[] prp_table;
@@ -819,11 +848,30 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
     prp_table = nullptr;
     sq_count = 0;
     cq_count = 0;
+    sqs_alloc_count = 0;
+    cqs_alloc_count = 0;
     NS_count = 0;
+
+    // ---- BAR unmap ----
+    // 所有 MMIO 访问结束（寄存器、doorbell、MSI-X 表都在 BAR 里）后才解除映射。
+    // 解除后 head_regs/doorbells/msix_table 全部悬垂，必须一并清空；
+    // `nvme regs` 靠 bar_intervals[0].vpn==0 拒绝读，不会踩空。
+    for (uint32_t i = 0; i < 6; i++) {
+        if (bar_intervals[i].vpn == 0)
+            continue;
+        note(Kspace_phyaddr_direct_unmap(bar_intervals[i]));
+        bar_intervals[i] = vm_interval{};
+    }
+    head_regs = nullptr;
+    doorbells = nullptr;
+    msix_table = nullptr;
+    msix_pending_bits_array = nullptr;
+    max_msix_vectors = 0;
+    doorbell_stride_u32 = 0;
 
     // OFFLINING → UNINIT（稳态）：资源已全部释放，允许再次 device_init。
     NVMe::store_ctrl_state(&state, NVMe::CTRL_UNINIT);
-    return empty_kurd;
+    return result;
 }
 
 // ============================================================
