@@ -11,12 +11,12 @@
  *   r8169_reset_experiment.cpp）的职责，不是驱动路径的一部分。
  *   驱动只提供可复用的原语与判据；实验负责在真机上把结论打出来。
  */
-#include "init/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 
-#include "init/core_hardwares/r8169/r8169_defs.h"
-#include "init/core_hardwares/r8169/r8169_locate.h"      /* cfg_read16/cfg_write16 */
-#include "init/core_hardwares/r8169/r8169_platform.h"
-#include "init/core_hardwares/r8169/r8169_regs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_cfg.h"  /* cfg_read16/cfg_write16 */
+#include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 
 namespace R = r8169::regs;
 namespace D = r8169::defs;

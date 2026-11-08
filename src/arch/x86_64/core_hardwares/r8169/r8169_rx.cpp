@@ -4,10 +4,10 @@
  * 契约与论证见 `Docs/r8169/rx_first_hop_draft.md`。本文件把最有价值的三段
  * 判断就地写成注释：寄存器顺序、OWN 归还顺序、游标归零。
  */
-#include "init/core_hardwares/r8169/r8169_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_rx.h"
 
-#include "init/core_hardwares/r8169/r8169_defs.h"
-#include "init/core_hardwares/r8169/r8169_regs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 
 namespace R = r8169::regs;
 namespace D = r8169::defs;

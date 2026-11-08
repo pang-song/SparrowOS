@@ -17,7 +17,7 @@
  *     不引 printk / 分配器 / 全局对象；
  *   · 横幅每实验一行，不随样本数增长（§1.4 日志预算）。
  */
-#include "init/core_hardwares/r8169/r8169_platform.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
 #include "util/ns_timer.h"
 
 namespace r8169 {

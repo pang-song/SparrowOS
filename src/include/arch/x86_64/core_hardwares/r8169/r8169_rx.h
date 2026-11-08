@@ -24,8 +24,8 @@
  */
 #include <stdint.h>
 
-#include "init/core_hardwares/r8169/r8169_controller.h"
-#include "init/core_hardwares/r8169/r8169_platform.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
 
 namespace r8169 {
 

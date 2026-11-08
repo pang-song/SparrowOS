@@ -33,7 +33,7 @@
 #include <stdint.h>
 
 #include "init/core_hardwares/nvme/nvme_pci_scan.h"
-#include "init/core_hardwares/r8169/r8169_platform.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
 
 class mmu_partition;
 

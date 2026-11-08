@@ -26,7 +26,7 @@
 #include "init/core_hardwares/r8169/r8169_experiment_log.h"
 #include "init/core_hardwares/r8169/r8169_init_env.h"
 #include "init/core_hardwares/r8169/r8169_locate.h"
-#include "init/core_hardwares/r8169/r8169_regs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "init/init_xsdt.h"       /* g_init_xsdt_pbase */
 #include "init/kernel_mmu.h"      /* mmu_partition */
 #include "init/util/printk.h"     /* init_printk */

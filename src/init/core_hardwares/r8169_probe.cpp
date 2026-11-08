@@ -41,8 +41,8 @@
  */
 #include "init/core_hardwares/r8169/r8169_probe.h"
 
-#include "init/core_hardwares/r8169/r8169_regs.h"
-#include "init/core_hardwares/r8169/r8169_defs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
 #include "init/core_hardwares/r8169/r8169_init_env.h"  /* 共用 init 平台适配器 */
 #include "init/core_hardwares/r8169/r8169_locate.h"    /* 定位 + BAR 版面 + 开窗 */
 #include "init/init_xsdt.h"                           /* g_init_xsdt_pbase */

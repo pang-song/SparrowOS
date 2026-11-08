@@ -12,7 +12,7 @@
  *   · 所有下标先判界再动，绝不靠“固件一定合法”；
  *   · 回调指针为空 = 失败，不静默跳过。
  */
-#include "init/core_hardwares/r8169/r8169_phy_fw.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_phy_fw.h"
 
 namespace r8169 {
 namespace {

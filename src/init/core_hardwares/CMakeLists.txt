@@ -74,25 +74,28 @@ target_include_directories(e1000e_module PRIVATE
 
 target_link_libraries(e1000e_module PRIVATE freestanding_module_flags)
 
-# ── r8169（仅 init.elf）───────────────────────────────
+# ── r8169（init.elf）──────────────────────────────────
+# 共享核心（controller / phy / phy_fw / rmon / rx）已搬到
+# src/arch/x86_64/core_hardwares/r8169/，由 init.elf 与 kernel.elf 各自编译
+# 同一份源；本文件只列 init 侧实验 wrapper 与平台适配器。
 # 第一跳：只读寄存器版面探针 + scan 面平台适配器。同样依赖 UEFI 世界的
-# PCIe 定位，panic 侧不上网；第二跳的纯轮询驱动落地时在此扩源。
+# PCIe 定位，panic 侧不上网。
 set(r8169_SOURCE
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_controller.cpp # 控制器核心
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_rmon.cpp       # RMON 计数器
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_rx.cpp         # RX 环 + 轮询收包
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy.cpp        # PHY 正规 bring-up / 下电
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy_fw.cpp     # PHY 固件播放（opcode 解释器）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_probe.cpp     # 硬件契约探针
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_locate.cpp    # 定位 + BAR 版面 + 开窗（共享）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_controller.cpp # 控制器核心（本轮 = 复位契约）
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_locate.cpp    # 定位 + BAR 版面 + 开窗
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_reset_experiment.cpp # 复位判据（实体机实验）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_clock_ruler.cpp # 时基尺子（W-T1 + W-T4 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_rmon.cpp       # RMON 计数器 dump 协议（W-W1 共享基建）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_tx_timeline.cpp # 完成语义（W-C1 + W-W1 实验）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_tx_hello.cpp   # 首帧 TX 冒烟（3 轮幂等）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_fwd_window.cpp # 对端转发窗口（W-W3 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_rx.cpp         # RX 环 + 轮询收包（第三跳驱动半边）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_rx_window.cpp  # 轮询收包闭环（W-R1 实验）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_rx_reset.cpp    # 同轮复位后重收（W-R3 实验）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_jumbo.cpp        # 9K 巨帧收发（W-J1 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy.cpp        # PHY 正规 bring-up / 下电
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw.cpp  # PHY 固件播放（opcode 解释器）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw_play.cpp # 固件播放的 init 半边（取文件/通道换算）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面 + 驱动面）
 )

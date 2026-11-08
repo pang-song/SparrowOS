@@ -15,10 +15,10 @@
  * 返回三态（调用方必须区分"没配置"与"配了但失败"）：
  *    1 = 播过且成功；0 = 没配置/没找到（跳过，不是错误）；-1 = 播了但失败
  */
-#include "init/core_hardwares/r8169/r8169_phy_fw.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_phy_fw.h"
 
 #include "init/core_hardwares/r8169/r8169_init_env.h"
-#include "init/core_hardwares/r8169/r8169_phy.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "init/initramfs_lookup.h"       /* g_initramfs_pa / initramfs_lookup */
 #include "init/kernel_mmu.h"             /* PHYACC_VA */
 #include "init/util/init_boot_cfg.h"     /* PHY 固件路径键 */

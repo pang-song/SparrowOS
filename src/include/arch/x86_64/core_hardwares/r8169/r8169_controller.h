@@ -55,7 +55,7 @@
 #include <stdint.h>
 
 #include "abi/src_loc.h"
-#include "init/core_hardwares/r8169/r8169_platform.h"  /* dma_buffer / log_level */
+#include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"  /* dma_buffer / log_level */
 
 namespace r8169 {
 

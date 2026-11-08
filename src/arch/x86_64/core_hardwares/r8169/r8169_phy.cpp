@@ -6,11 +6,11 @@
  *   ② 每次间接访问都必须等 flag 翻转，超时立刻失败（不重试、不猜值）；
  *   ③ 失败点先打人话（含地址/读写值/耗时），再 SRC_LOC()。
  */
-#include "init/core_hardwares/r8169/r8169_phy.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 
-#include "init/core_hardwares/r8169/r8169_controller.h"
-#include "init/core_hardwares/r8169/r8169_platform.h"
-#include "init/core_hardwares/r8169/r8169_regs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 
 namespace R = r8169::regs;
 

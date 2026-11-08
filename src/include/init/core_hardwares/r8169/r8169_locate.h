@@ -21,42 +21,15 @@
  */
 #include <stdint.h>
 
+#include "arch/x86_64/core_hardwares/r8169/r8169_cfg.h"
 #include "init/core_hardwares/nvme/nvme_pci_scan.h"
 
 namespace r8169 {
 
 class init_platform;
 
-// ── ECAM 配置空间访问（自然宽度；16 位写走 32 位 RMW）─────────────
-// 有些 ECAM 实现只保证 32 位访问，所以不直接写 16 位。
-inline uint8_t cfg_read8(volatile uint8_t* cfg, uint32_t off)
-{
-    return *reinterpret_cast<volatile uint8_t*>(cfg + off);
-}
-
-inline uint16_t cfg_read16(volatile uint8_t* cfg, uint32_t off)
-{
-    return *reinterpret_cast<volatile uint16_t*>(cfg + off);
-}
-
-inline uint32_t cfg_read32(volatile uint8_t* cfg, uint32_t off)
-{
-    return *reinterpret_cast<volatile uint32_t*>(cfg + off);
-}
-
-inline void cfg_write32(volatile uint8_t* cfg, uint32_t off, uint32_t value)
-{
-    *reinterpret_cast<volatile uint32_t*>(cfg + off) = value;
-}
-
-inline void cfg_write16(volatile uint8_t* cfg, uint32_t off, uint16_t value)
-{
-    const uint32_t aligned = off & ~3u;
-    const uint32_t shift   = (off & 2u) * 8u;
-    uint32_t v = cfg_read32(cfg, aligned);
-    v = (v & ~(0xFFFFu << shift)) | (static_cast<uint32_t>(value) << shift);
-    *reinterpret_cast<volatile uint32_t*>(cfg + aligned) = v;
-}
+// ECAM 配置空间访问原语见 r8169_cfg.h（cfg_read8/16/32、cfg_write16/32），
+// 由共享核心与 init 定位层共用。配置空间访问纪律写在那里。
 
 // ── BAR 版面 ─────────────────────────────────────────────────────
 struct bar_desc {

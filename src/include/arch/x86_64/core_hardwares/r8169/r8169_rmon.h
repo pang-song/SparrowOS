@@ -23,8 +23,8 @@
  * 的 `struct rtl8169_counters`（8168 段；8125 新增字段在 0x40 之后，本芯片
  * 不消费）。
  */
-#include "init/core_hardwares/r8169/r8169_controller.h"
-#include "init/core_hardwares/r8169/r8169_platform.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
 
 namespace r8169 {
 

@@ -5,9 +5,9 @@
  * `r8169_tx_timeline.cpp`，只把"谁在用"变成参数（`who`），行为一字未改。
  * 抽出动机见头文件 —— W-W3 的三方对账必须与 W-W1 共用同一份 dump 逻辑。
  */
-#include "init/core_hardwares/r8169/r8169_rmon.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
 
-#include "init/core_hardwares/r8169/r8169_regs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 
 namespace R = r8169::regs;
 
