@@ -428,6 +428,7 @@ dump: phase=3 seq=896 acked=16 frames=22489 bytes=8019456 retrans=21593
 |---|---|---|
 | `s` | 同一 seq 连丢 8 次（洞补不上的形状） | `retrans == 8`、`max_lag ≤ 2×burst` |
 | `l` | `limit` 在段中间截断 + 丢最后一个短帧 | 镜像前缀逐字节一致、越过预算的部分未被写 |
+| `x` | 某个 seq 永远收不到 | 32 轮后返回 `ack_timeout`，不挂死、不跳到 END |
 
 对照组（同一 harness，只把两处改回旧行为）：
 `retrans=168 / 8`、`max_lag=127` → 放大 21 倍；修后 `retrans=8`、
