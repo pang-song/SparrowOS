@@ -44,6 +44,25 @@ loc_code_t dump_stop(platform& plat);
 /// 是否有 dump 线程（含已结束但未收尸的）。
 bool dump_active();
 
+/// 把引擎线程的日志环里**还没吐过**的行按时间顺序吐出来（供 `r8169 dump log`）。
+///
+/// 为什么需要单独一个口子：`kernel_platform::log` 的 sink 只在命令执行期间
+/// 绑定（`sink_scope`），dump 线程里打的日志落的是全局环，**到不了** kshell
+/// 日志卷。所以引擎的逐秒进度行只能先存进本模块的文本环，再由命令上下文
+/// 打印一遍才算落盘。
+///
+/// 带读游标：同一轮里敲几次 `dump log` 不会重复吐同一行（重复会让趋势分析
+/// 把同一秒算两遍）。
+///
+/// @param fn      每行回调（line 是 NUL 结尾的 C 串）
+/// @param skipped 非空时写回「因为环被覆盖而永久丢失」的行数（0 = 没丢）
+/// @return 本次吐出的行数
+uint32_t dump_log_drain(void (*fn)(void* ctx, const char* line), void* ctx,
+                        uint32_t* skipped);
+
+/// 清空日志环（`dump_start` 会调，游标一并归零；命令层一般不需要自己调）。
+void dump_log_reset();
+
 uint64_t dump_tid();
 
 }  // namespace kernel

@@ -135,6 +135,32 @@ int rx_poll_cb(void*, uint8_t* buf, uint32_t cap, uint32_t timeout_us,
 
 uint64_t now_us_cb(void*) { return ktime::get_microsecond_stamp(); }
 
+// ── 引擎线程日志环 ──────────────────────────────────────────────────
+// 为什么需要它：`kernel_platform::log` 只有在**命令上下文**里才有 sink
+// （`sink_scope` 在命令返回时 `rebind_sink(nullptr)`）。dump 线程里打的日志
+// 落到全局环（`klog::printk`），而 kshell 日志卷只 drain 会话环 —— 于是引擎
+// 每秒的进度行到不了日志文件（M2c 复跑实证：`dump: spawned` 在，`memdump: ...`
+// 全丢）。这里自带一个文本环，`r8169 dump log` 在命令上下文吐出来，
+// 行才真正落盘，且 dump 线程卡死时环里留下的最后几行就是现场。
+//
+// 容量 160 B × 1024 行 ≈ 160 KiB BSS，逐秒一行时约 17 分钟（全量转储 ~9 分钟）。
+constexpr uint32_t kLogLineBytes = 160;
+constexpr uint32_t kLogRingLines = 1024;
+char g_log_ring[kLogRingLines][kLogLineBytes];
+volatile uint64_t g_log_head = 0;   // 已写入行数（单调；读侧据此推窗口）
+uint64_t g_log_read = 0;            // `dump log` 的读游标（只在命令上下文动）
+
+void log_ring_push(const char* s, uint32_t n)
+{
+    if (n >= kLogLineBytes)
+        n = kLogLineBytes - 1u;
+    const uint64_t head = __atomic_load_n(&g_log_head, __ATOMIC_RELAXED);
+    char* dst = g_log_ring[head % kLogRingLines];
+    for (uint32_t i = 0; i < n; ++i) dst[i] = s[i];
+    for (uint32_t i = n; i < kLogLineBytes; ++i) dst[i] = '\0';
+    __atomic_store_n(&g_log_head, head + 1ull, __ATOMIC_RELEASE);
+}
+
 void log_cb(void*, const char* fmt, ...)
 {
     char tmp[192];
@@ -147,6 +173,7 @@ void log_cb(void*, const char* fmt, ...)
     if (n >= sizeof(tmp))
         n = sizeof(tmp) - 1u;
     tmp[n] = '\0';
+    log_ring_push(tmp, n);
     active_platform().log(log_level::info, "%s", tmp);
 }
 
@@ -240,7 +267,37 @@ bool reap_finished(kernel_platform& plat)
 
 }  // namespace
 
+uint32_t dump_log_drain(void (*fn)(void* ctx, const char* line), void* ctx,
+                        uint32_t* skipped)
+{
+    if (skipped != nullptr)
+        *skipped = 0;
+    if (fn == nullptr)
+        return 0;
+    const uint64_t head = __atomic_load_n(&g_log_head, __ATOMIC_ACQUIRE);
+    uint64_t from = g_log_read;
+    const uint64_t oldest = (head > kLogRingLines) ? (head - kLogRingLines) : 0;
+    if (from > head)
+        from = head;                       // 环被 `dump mem` reset 过
+    if (from < oldest) {
+        if (skipped != nullptr)            // 环被覆盖：这几行永远拿不到了
+            *skipped = static_cast<uint32_t>(oldest - from);
+        from = oldest;
+    }
+    for (uint64_t i = from; i < head; ++i)
+        fn(ctx, &g_log_ring[i % kLogRingLines][0]);
+    g_log_read = head;
+    return static_cast<uint32_t>(head - from);
+}
+
+void dump_log_reset()
+{
+    __atomic_store_n(&g_log_head, 0ull, __ATOMIC_RELEASE);
+    g_log_read = 0;
+}
+
 bool dump_active() { return g_tid != 0; }
+
 
 uint64_t dump_tid() { return g_tid; }
 
@@ -286,6 +343,7 @@ loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
 
     b->dump = spdb_md_progress{};
     b->dump_stop = 0;
+    dump_log_reset();     // 新一轮从干净的日志环开始（否则会混上一轮的行）
     g_l2_cursor = __atomic_load_n(&b->l2.published, __ATOMIC_ACQUIRE);
 
     KURD_t kurd{};

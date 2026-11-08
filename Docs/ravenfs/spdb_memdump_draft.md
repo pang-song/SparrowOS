@@ -484,3 +484,10 @@ dump: phase=3 seq=896 acked=16 frames=22489 bytes=8019456 retrans=21593
 会自己污染测量。1 s 窗口在 60 MB/s 上 ~6700 帧，分辨率优于 0.5%，
 既能看趋势又能定位卡死发生在第几秒；要更细改常量即可（不建议 < 200 ms）。
 
+**取回方式（容易踩的坑）**：`kernel_platform::log` 的 sink 只在**命令执行期间**
+绑定（`sink_scope` 在命令返回时 `rebind_sink(nullptr)`），所以 dump 线程里打的
+日志落的是全局环，**进不了** kshell 日志卷 —— M2c 复跑实证：`dump: spawned`
+在日志里，`memdump: ...` 一行都没有。引擎的逐秒行因此先存进
+`r8169_kernel_dump.cpp` 的 1024 行文本环，再由 `r8169 dump log` 在命令上下文
+吐一遍才落盘。这条也解释了为什么"日志里看不到进度"不能当作"引擎没在跑"。
+

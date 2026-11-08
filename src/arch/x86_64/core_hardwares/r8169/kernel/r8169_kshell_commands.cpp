@@ -1163,9 +1163,36 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
+    if (tok_is(line->tokens[2], "log")) {
+        // dump 线程的日志到不了日志卷（sink 只在命令期间绑定），
+        // 必须在命令上下文把环再吐一遍，行才落盘。
+        struct emit_ctx {
+            exec_log_slice* out;
+        } e{&out};
+        uint32_t skipped = 0;
+        const uint32_t n = r8169::kernel::dump_log_drain(
+            [](void* p, const char* text) {
+                static_cast<emit_ctx*>(p)->out->print(klog::level::INFO,
+                                                     "dump| %s\n", text);
+            },
+            &e, &skipped);
+        if (skipped != 0)
+            out.print(klog::level::WARNING,
+                      "r8169 dump log: 环被覆盖，丢了 %u 行（读游标落后于 1024 行窗口）\n",
+                      skipped);
+        if (n == 0) {
+            out.print(klog::level::INFO,
+                      "r8169 dump log: 没有新行（上一轮已吐过；`dump mem` 会重置环）\n");
+        } else {
+            out.print(klog::level::INFO,
+                      "r8169 dump log: %u 行（旧的在上）\n", n);
+        }
+        return KURD_t{};
+    }
+
     if (!tok_is(line->tokens[2], "mem")) {
         out.print(klog::level::ERROR,
-                  "[ERROR] r8169 dump: unknown action (mem / stats / stop)\n");
+                  "[ERROR] r8169 dump: unknown action (mem / stats / log / stop)\n");
         return KURD_t{};
     }
 
