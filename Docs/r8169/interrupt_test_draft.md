@@ -1007,7 +1007,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | **M0.0** | 隔离基座：共享源清单单份 + 目录/宏/CI 守卫 | — | ✅ 2026-11-08 `0dc119e` |
 | **M0.1** | `r8169_bring_up()` 纯搬家（`poll_test` 改为调用） | 无（纯重构） | ✅ 2026-11-08（编译 + TCG；实机逐行对比待跑） |
 | **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | ✅ 2026-11-08（编译 + TCG；实机幂等待跑） |
-| **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | ✅ 2026-11-08（编译 + TCG + 宿主单测；实机待跑） |
+| **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | ✅ 2026-11-08（编译 + TCG + 宿主单测 + **实机 PASS**） |
 | **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | 编译 + TCG + 实机 spawn/reap |
 | **M1** | **RX 中断闭环 → `rx_worker` → L0 日志**（本跳目标） | 中断 + 线程联动 | 见 §13.6 |
 | **M1.1** | 异常路径：阶段超时 / abort / `offline_quiesce` | 故障注入 | 人为卡死能 1 s 内收场 |
@@ -1090,8 +1090,11 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
   （`addr`/`data`/vector control）→ `out_interrupt_vec_alloc` / `free`。
 - 释放顺序与失败回滚是本跳的重点：申请一半就失败必须能干净退回。
 - 判据：宿主单测用已归档的真机 cap dump 解析布局；实机/TCG 上
-  alloc → program → mask 全源 → free 全通，`isr_count==0`（没有源放开），
-  clean 计数归零。
+  alloc → program → mask 全源 → free 全通，`isr_count==0`（没有源放开）。
+  资源判据要写准：设备**在线期间** `dma_live` 恒为结构值（TX 环 + TX 帧 +
+  RX 环 + 256 RX 缓冲 = 259）、`mmio_live` 至少 1（BAR 窗口），所以
+  「归零」只在 `offline` 之后成立；MSI-X 本跳的正确判据是
+  **`dma_live` 前后不变、`mmio_live` on 后 +1 / off 后 −1**。
 - 为什么单列：MSI-X 的失败形态全是「当时看着没事、后面莫名其妙」
   （table 没映射、entry 地址写错漏、vector 没释放），越早隔离越省事。
 - 不做：任何事件位、任何 ISR 逻辑。
@@ -1109,8 +1112,11 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
     `real_mechain_test/data/r8169_msix_cfgspace_lpvice_0000-03-00.0.txt`；
     宿主单测默认用脱敏合成夹具，需要真值时把该路径作为 argv[1] 传入。
   - 已过编译 + TCG + 宿主单测（PASS，含真机 dump 用例）；
-    **实机 `msix on → off` 与 live 归零尚未执行**（金属路径只有 i8042 键盘，
-    需人在机器前，见 `real_mechain_test/docs/06_kshell_log_metal_runbook_draft.md`）。
+    **实机 PASS（2026-11-08）**：两轮 `msix on → off` 均 OK，`stray_irqs=0`，
+    向量 `0x22 → 0x23`（释放后可重分配），`dma_live` 全程 259 不变、
+    `mmio_live` on 后 +1 / off 后 −1，`offline` 收尾 `live=0/0`。
+    机器原值与原始日志见 `real_mechain_test`
+    （`logs/20261108-1549_lpvice_m03_msix.md`）。
 
 ### 13.4 M0.4 — `rx_worker` 骨架（无中断）
 
