@@ -996,7 +996,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | 里程碑 | 内容 | 新增机制 | 判据 |
 |---|---|---|---|
 | **M0.0** | 隔离基座：共享源清单单份 + 目录/宏/CI 守卫 | — | ✅ 2026-11-08 `0dc119e` |
-| **M0.1** | `r8169_bring_up()` 纯搬家（`poll_test` 改为调用） | 无（纯重构） | `poll_test` 实机行为逐行不变 |
+| **M0.1** | `r8169_bring_up()` 纯搬家（`poll_test` 改为调用） | 无（纯重构） | ✅ 2026-11-08（编译 + TCG；实机逐行对比待跑） |
 | **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | 编译 + TCG + 实机幂等 |
 | **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | 宿主 cap 解析单测 + 实机 clean 归零 |
 | **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | 编译 + TCG + 实机 spawn/reap |
@@ -1015,6 +1015,13 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
   bring-up（§12.8 禁止项）。先搬家，再叠中断，顺序永不打折。
 - 判据：`poll_test` 实机日志与搬家前**逐行一致**（同一台机、同一对端）。
 - 不做：任何行为改动、任何 kernel 层改动。
+- 落地状态（2026-11-08）：`bring_up_check()` + `bring_up()` 已进共享核心
+  （`r8169_bring_up.{h,cpp}`，进 `cmake/r8169_core_sources.cmake`），
+  `poll_test` 改为调用，日志文本除前缀由 `params.tag` 给出外一字未改。
+  唯一偏差：RMON/scratch 的 DMA 分配挪到 `bring_up()` 之前（原来是夹在
+  `rx.setup()` 与首次 `hw_reset` 之间），符合「设备没被碰过时回滚最便宜」
+  的原意；成功路径日志不变。已过编译 + TCG `RESULT=KSHELL`，
+  **实机逐行对比尚未执行**。
 
 ### 13.2 M0.2 — `online / offline` 骨架（无中断）
 

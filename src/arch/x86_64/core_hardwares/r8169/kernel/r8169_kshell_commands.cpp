@@ -22,13 +22,13 @@
 #include "util/OS_utils.h"                        /* strcmp_in_kernel */
 
 #include "arch/x86_64/PCIe/pcie_config.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_bring_up.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
-#include "arch/x86_64/core_hardwares/r8169/r8169_phy_fw.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rx.h"
@@ -54,7 +54,7 @@ constexpr uint32_t kJumboWithFcs = kJumboWire + r8169::rxprobe::kFcsLen;      //
 constexpr uint32_t kRmonBytes = 4096;
 
 // 第一跳只接受 LpVice 上的 RTL8168h/8111h（XID 0x541 / VER_46）。
-constexpr uint32_t kAcceptedXid = 0x541u;
+// 闸门本体已搬进共享核心 `r8169::bring_up_check()`（一处定义，两个世界共用）。
 
 constexpr uint16_t kPciVendorRealtek = 0x10ECu;
 constexpr uint16_t kPciDeviceRtl8168 = 0x8168u;
@@ -352,24 +352,9 @@ bool poll_test(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
     bool ok = true;
     bool touched = false;          // 只有真的 reset/碰过 PHY 才走完整关机
 
-    // ③' 芯片校验：映射后、reset 前
-    const uint32_t txconfig = ctl.r32(R::TxConfig);
-    const uint32_t xid = D::xid_from_txconfig(txconfig);
-    const bool gmii = D::gmii_from_pci_device(dev.device_id);
-    const D::chip_info* chip = D::get_chip_version(xid, gmii);
-    const char* chip_name = (chip != nullptr && chip->name != nullptr)
-                          ? chip->name : "unknown";
-    plat.log(r8169::log_level::info,
-             "poll_test: xid=0x%03x chip=%s (txconfig=0x%08x, accepted xid=0x%03x)",
-             (unsigned)xid, chip_name, (unsigned)txconfig, (unsigned)kAcceptedXid);
-
-    if (xid != kAcceptedXid || chip == nullptr ||
-        chip->version != D::RTL_GIGA_MAC_VER_46) {
-        plat.log(r8169::log_level::error,
-                 "poll_test: unsupported chip (first hop only accepts xid=0x541 "
-                 "= RTL8168h/8111h); nothing was reset");
+    // ③' 芯片校验：映射后、reset 前（共享核心，无副作用）
+    if (!r8169::bring_up_check(plat, ctl, dev.device_id, "poll_test"))
         ok = false;
-    }
 
     // ③'' 固件预检（fail-fast：分配 DMA / reset / 碰 PHY 之前）
     r8169::kernel::phy_fw_blob fw{};
@@ -386,22 +371,12 @@ bool poll_test(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
         }
     }
 
-    // ④ DMA 资源（失败时设备还没被碰过，回滚最便宜）
-    if (ok && ctl.bus_master_enable() != 0) {
-        plat.log(r8169::log_level::error, "poll_test: bus_master_enable failed");
-        ok = false;
-    }
-    if (ok && ctl.tx_setup() != 0) {
-        plat.log(r8169::log_level::error, "poll_test: tx_setup failed");
-        ok = false;
-    }
-    if (ok && rx.setup() != 0) {
-        plat.log(r8169::log_level::error, "poll_test: rx.setup failed");
-        ok = false;
-    }
-
+    // ④ 测试专用 DMA（RMON 计数页 + 巨帧 scratch）
+    //    放在 bring_up() 之前：分配失败时设备还没被碰过，回滚最便宜。
     r8169::dma_buffer rmon{};
     r8169::dma_buffer scratch{};
+    bool link = false;
+    bool fw_ok = false;
     if (ok) {
         rmon = plat.dma_alloc(kRmonBytes, 4096);
         scratch = plat.dma_alloc(kJumboWire, 8);
@@ -411,71 +386,25 @@ bool poll_test(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
         }
     }
 
-    // ⑤ 第一次 hw_reset：清掉固件/PXE 可能留下的别人的环
+    // ⑤..⑩ bring-up 顺序整体在共享核心：
+    //    bus_master → tx_setup → rx.setup → hw_reset#1 → PHY 固件/自协商
+    //    → hw_reset#2 → rx.start → 固定 CPlusCmd → tx_start。
+    //    kernel 的 online() 调**同一个**函数，不允许出现第二份顺序
+    //    （Docs/r8169/interrupt_test_draft.md §12.5）。
     if (ok) {
-        touched = true;
-        if (ctl.hw_reset() != 0) {
-            plat.log(r8169::log_level::error, "poll_test: first hw_reset failed");
-            ok = false;
-        }
-    }
+        r8169::bring_up_params bp{};
+        bp.fw_data = fw.data;
+        bp.fw_bytes = fw.bytes;
+        bp.rx_cfg = r8169::rx_config_by_name("base", 4);
+        bp.rx_name = "base";
+        bp.link_timeout_ms = kPhyLinkTimeoutMs;
+        bp.tag = "poll_test";
 
-    // ⑥ PHY bring-up（固件 → 自协商 → 等链路）
-    bool link = false;
-    bool fw_ok = false;
-    if (ok) {
-        fw_ok = r8169::play_phy_firmware_bytes(plat, p, fw.data, fw.bytes);
-        if (!fw_ok) {
-            plat.log(r8169::log_level::error, "poll_test: PHY firmware playback FAILED");
-            ok = false;
-        } else {
-            uint32_t waited_ms = 0;
-            if (p.reset_and_autoneg(kPhyLinkTimeoutMs, &waited_ms, &link) != 0) {
-                plat.log(r8169::log_level::error,
-                         "poll_test: reset_and_autoneg failed");
-                ok = false;
-            }
-            plat.log(r8169::log_level::info,
-                     "phy: fw=ok link=%u after %u ms (PHYstatus=0x%02x)",
-                     link ? 1u : 0u, waited_ms,
-                     (unsigned)ctl.r8(R::PHYstatus));
-            if (!link) {
-                // 链路没起时 MAC 会攥住描述符，继续只会产出假失败（Q7）
-                plat.log(r8169::log_level::error,
-                         "poll_test: link down — skipping RX/TX (would be false negatives)");
-                ok = false;
-            }
-        }
-    }
-
-    // ⑦ 第二次 hw_reset（Q7：使能位必须在 PHY 之后置）
-    if (ok && ctl.hw_reset() != 0) {
-        plat.log(r8169::log_level::error, "poll_test: second hw_reset failed");
-        ok = false;
-    }
-
-    // ⑧ RX 启动
-    const r8169::rx_config* cfg = r8169::rx_config_by_name("base", 4);
-    if (ok && (cfg == nullptr || rx.start(*cfg) != 0)) {
-        plat.log(r8169::log_level::error, "poll_test: rx.start(base) failed");
-        ok = false;
-    }
-
-    // ⑨ 显式固定 CPlusCmd：清 RxVlan（标签保留在帧内）
-    if (ok) {
-        const uint16_t cp_before = ctl.r16(R::CPlusCmd);
-        const uint16_t cp_after = (uint16_t)(cp_before & ~(uint16_t)D::RxVlan);
-        if (cp_after != cp_before)
-            ctl.w16(R::CPlusCmd, cp_after);
-        plat.log(r8169::log_level::info,
-                 "rx: cpluscmd 0x%04x -> 0x%04x (RxVlan cleared)",
-                 (unsigned)cp_before, (unsigned)ctl.r16(R::CPlusCmd));
-    }
-
-    // ⑩ TX 启动
-    if (ok && ctl.tx_start() != 0) {
-        plat.log(r8169::log_level::error, "poll_test: tx_start failed");
-        ok = false;
+        const r8169::bring_up_result br = r8169::bring_up(plat, ctl, rx, p, bp);
+        link = br.link;
+        fw_ok = br.fw_ok;
+        touched = br.touched;
+        ok = br.ok;
     }
 
     // ⑪ 排空窗口前的积压（不计数）

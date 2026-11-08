@@ -15,6 +15,7 @@
 
 set(R8169_CORE_SOURCES
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_controller.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_bring_up.cpp   # bring-up 顺序（复位/PHY/环启动）
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_rmon.cpp
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_rx.cpp
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy.cpp
