@@ -258,6 +258,7 @@ add_executable(kernel.elf
     src/utils/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
+    $<TARGET_OBJECTS:r8169_kernel_module>
     $<TARGET_OBJECTS:Block_module>
     # RavenFS 裁剪版核心（平台中立）。平台四钩子由 rfs_kshell_module 提供。
     # 只注入核心：rfs_volume.cpp（裸设备扫卷 + init 方言 GPT/分区视图）拆到
