@@ -140,15 +140,42 @@ bool next_chunk(const spdb_md_request* req, stream_cursor& cur, chunk& out)
     }
 }
 
-/// 按逻辑序号重新定位（重传用）。O(段数)；重传是低频路径。
+/// 按逻辑序号重新定位（重传用）。
+///
+/// 不能沿 `next_chunk` 重走：那条路是 O(seq)，重传一来就退化成 O(seq²)。
+/// 这里直接查「段的帧数账本」——每段出
+/// `ceil(min(size, 剩余 limit) / kDataBytes)` 帧——找到所在段后算段内偏移。
+/// 复杂度 O(段数)，与 seq 大小无关。
+///
+/// 语义必须与 `next_chunk` 逐字节一致（含 `limit_bytes` 在段中间截断）。
 bool locate_seq(const spdb_md_request* req, uint64_t seq, chunk& out)
 {
-    stream_cursor cur{};
-    uint64_t i = 0;
-    while (next_chunk(req, cur, out)) {
-        if (i == seq)
+    uint64_t base = 0;   // 本段之前的帧号
+    uint64_t budget = (req->limit_bytes != 0) ? req->limit_bytes : ~0ull;
+
+    for (uint64_t i = 0; i < req->segs_count; ++i) {
+        const phymem_segment& s = req->segs[i];
+        if (!seg_usable(req, s))
+            continue;
+
+        // limit 把这一段截短时，段内可用字节就是剩下的预算。
+        const uint64_t seg_len = (s.size < budget) ? s.size : budget;
+        const uint64_t nframes = (seg_len + kDataBytes - 1) / kDataBytes;
+
+        if (seq < base + nframes) {
+            const uint64_t off = (seq - base) * kDataBytes;
+            uint64_t len = seg_len - off;
+            if (len > kDataBytes)
+                len = kDataBytes;
+            out.pa = s.start + off;
+            out.len = static_cast<uint32_t>(len);
             return true;
-        ++i;
+        }
+
+        base += nframes;
+        budget -= seg_len;
+        if (budget == 0)
+            return false;   // 预算耗尽：next_chunk 也停在这里
     }
     return false;
 }
