@@ -158,28 +158,36 @@ t≥5 s    没有应答 → abort(reason=NO_RECEIVER)，整体失败
 发送端把 kind 2 的区间按 PA 顺序**串成一条逻辑流**，按 payload 大小切块：
 
 ```
-seq = 0
-for seg in dumpable_segments (按 PA 升序):
-    for off in [0, seg.bytes) step payload_cap:
-        data.pa    = seg.pa + off
-        data.bytes = min(payload_cap, seg.bytes - off)
-        data.seq   = seq++
-        payload    = memcpy(窗口 VA + pa, bytes)
-        tx(frame)
-        if (seq % burst == 0) { checkpoint; wait_ack; 补发缺失; }
+seq = 0; last_sent = 0; cum = 0
+while (还有未发送的数据) or (cum <= last_sent):
+    if (cum > last_sent):              # 上一轮已补齐 → 才允许发新数据
+        装一个 burst（≤16 帧），一次性 tx_submit（流水）
+        last_sent = seq - 1
+    checkpoint(last_sent); ack = wait_ack()
+    cum = ack.cum_seq
+    if (cum <= last_sent):             # 有缺口：**不发新数据**，只补洞
+        补发 [cum, min(last_sent, ack.sack_base + 63)] 里位图为 0 的 seq
+        连续 32 轮 cum 不动 → ack_timeout 退出
 ```
+
+**缺口优先（deficit）是硬规则**：只要 `cum` 还落在 `last_sent` 之内，就
+不产生任何新 seq。否则 `last_sent` 单调前进，而 SACK 只有 64 位，
+补发窗口会跟着 `last_sent` 一起膨胀 —— M2c 的活锁（§13）。
 
 - `payload_cap = min(mtu, 9000) - 28`（9K 时理论 8972；取 8960 对齐，
   帧长 9002 B，留 12 B 余量）；
 - **每帧自说明**：`pa/bytes/seq` 都在头里，接收端不依赖"到达顺序 = 流顺序"；
 - **重传比率**：默认 `burst = 16`（每 16 帧一次 checkpoint）。这个比率在
-  probe_ack 里由接收端回报，可调（8/16/32），是唯一的流控参数；
+  probe_ack 里由接收端回报，可调 1..16（上限由 16 个数据 slot 决定，
+  §5.1 表里的 burst 32 只是理论外推）——它是唯一的流控参数；
 - **重传不缓存 payload**：源是物理内存，重发就是**重读同一个 PA 再发**，
   不需要 8×9K 的帧缓存队列。单线程、零分配、panic 可复用；
 - 接收端 `ack`：
   - `cum_seq`：小于它的都收到了；
   - `sack_base + 64 bit`：最近 64 个 seq 的接收位图；
-  - 发送端只补发 `[cum_seq, last_sent]` 里位图为 0 的 seq；
+  - 发送端只补发 `[cum_seq, min(last_sent, sack_base + 63)]` 里位图为 0 的
+    seq。窗口外的 ack 无法表态，不猜、不重发 —— 留到下一轮 checkpoint
+    再判断（那时 `sack_base` 已随 `cum` 前移）；
 - 重复帧（seq < cum_seq）接收端只 `pwrite` 到同一 PA，天然幂等；计数即可。
 
 ### 5.1 吞吐与空转率（256 entry 环 / 9K 帧 / 1 Gbps）
@@ -383,18 +391,70 @@ dump: phase=3 seq=896 acked=16 frames=22489 bytes=8019456 retrans=21593
 
 **这不是链路问题**：SUT 侧 `tx_err=0`，网卡把每一帧都"发完"了。
 
-### 13.3 改法（未实施）
+### 13.3 改法（已实施，2026-11-08）
 
-1. 补发窗口收敛到 SACK 能表达的范围：
-   `cum .. min(last_seq, sack_base + 63)`；
-2. 检测到缺口时**停止发新数据**，先补平（deficit 模式）；
-3. 接收端显式放大 `SO_RCVBUF`（9K 帧 × 1 Gbps，默认缓冲不够）；
-4. 判据加一条：`retrans / frames < 5%`。这条数超了，说明是策略病。
+四条都落地了，对应 kernel `03bcbba` / `2800b97`、`real_mechain_test` `32b131e`。
 
-### 13.4 顺带暴露的驱动债
+1. **补发窗口夹到 SACK 能表达的范围**
+   `resend_missing()` 的补发上界 = `min(last_seq, sack_base + 63)`。
+   窗口外的帧 ack 根本没法表态，旧代码一律当"没收到"重发 —— 这正是放大器。
+   现在窗口外的不猜，留给下一轮 checkpoint（那时 `sack_base` 已随 `cum` 前移）。
 
-同一次事故里，`tx_reap_isr` 的 `bq_pop_all` 在一个 `entry` 的等待队列上 pop 到了
-**已被回收的节点**（毒指针 → #GP）。根因与修法需要在 `Docs/LockDiscipline.md` 补一条（本次未改该档案）：**等待队列节点是堆分配的，而 ISR 里 `free_node` 会走 `kfree`**。
-`kfree` 只用 `spintrylock_*`（不关中断），与 `kalloc` 共用同一把 `hcb_lock`——
-ISR 路径碰堆，与本项目「中断上下文不做分配/释放」的纪律直接冲突。
+2. **缺口优先（deficit）**
+   `fill_holes()` 在 `cum <= last_seq`（有洞）时**不发新数据**，只补 SACK
+   窗口内的洞；补齐（`cum > last_seq`）才允许下一个 burst。
+   同一个洞连续 `kDeficitStallLimit = 32` 轮 `cum` 不动 → 带 `ack_timeout`
+   退出，不再无限重试。这条是治本：`last_seq` 不再单调前进，窗口就没有
+   膨胀的机会。
+   顺带删掉收尾里「最多补 3 轮」的循环 —— 主循环已保证每轮退出无缺口，
+   那个循环既冗余，又会在补不满时静默放行去发 END。
+
+3. **接收端放大 socket 缓冲**
+   `SO_RCVBUFFORCE` 64 MiB（失败退回 `SO_RCVBUF`），并打印生效值。
+   同时修了接收端两处「尾号」语义：`last_seq` 取 max（重传会回退）、
+   DONE 的缺口判定改用 END 帧声明的 `last_seq`（尾部整段丢帧原来会被
+   误判成"全收到"）。
+
+4. **判据**
+   `retrans / frames < 5%`：接收端 summary 打印百分比并告警；SUT 侧
+   `r8169 dump stats` 也带上百分比。
+
+另外把 `locate_seq` 从 O(seq) 改成 O(段数)（`bce2a84`）：重传每次都要
+重新定位，旧实现沿 `next_chunk` 从头走，风暴中退化成 O(seq²)。
+
+宿主回归 `src/tests/spdb_memdump_host.cpp` 增加了两个模式：
+
+| 模式 | 注入 | 断言 |
+|---|---|---|
+| `s` | 同一 seq 连丢 8 次（洞补不上的形状） | `retrans == 8`、`max_lag ≤ 2×burst` |
+| `l` | `limit` 在段中间截断 + 丢最后一个短帧 | 镜像前缀逐字节一致、越过预算的部分未被写 |
+
+对照组（同一 harness，只把两处改回旧行为）：
+`retrans=168 / 8`、`max_lag=127` → 放大 21 倍；修后 `retrans=8`、
+`max_lag=15`。这就是 M2c 现场 96% 重传率的可复现缩影。
+
+### 13.4 还没做的（记账，不算已还）
+
+- **checkpoint 没有序号**：`send_checkpoint` 超时会重发同一个 checkpoint，
+  接收端就会回多份 ack；这些旧 ack 可能被下一轮 `wait_op` 当成新回复。
+  现在只是"多补一轮、多花点带宽"，不会错判完成（`cum` 单调）。
+  彻底解法是给 checkpoint/ack 加一个 token 回显 —— 那是**改线上 ABI**，
+  要设计方拍板，不在本次范围内。
+- **接收端仍是单线程 `recv → pwrite`**：缓冲放大只是把盖子抬高，没有
+  消除瓶颈。真要跑满 1 Gbps 得拆收/写两段，或直接 `recvmmsg` 批收。
+- 重传仍是「一帧一 wait」，没有像新数据那样流水。缺口优先之后重传是
+  低频路径（<5%），暂时不值得为它加复杂度。
+
+### 13.5 顺带暴露的驱动债
+
+同一次事故里，`tx_reap_isr → bq_pop_all` 在一个 entry 的等待队列上取到了
+毒指针 → #GP。**归因后来修正过**：节点不是「被释放后仍挂链」，而是 kpool
+位图丢位把同一段内存发了两次，节点的 `next` 被第二个主人覆盖（取证见
+`Docs/Debug/BUG_kpool_bitmap_shift64_silent_skip.md`，记账见
+`Docs/MemoryManagement/HCB_v2.1_欠账账本_draft.md` 的 D10）。
+**队列逻辑本身是自洽的**。
+
+但这条债仍然成立：等待队列节点是堆分配的，而 ISR 里 `free_node` 会走
+`kfree`；`kfree` 只用 `spintrylock_*`（不关中断），与 `kalloc` 共用同一把
+`hcb_lock` —— ISR 路径碰堆，与「中断上下文不做分配/释放」的纪律冲突。
 治本方向：entry 内嵌固定等待者槽，或改侵入式链表（节点内嵌在 task 里）。
