@@ -3,9 +3,16 @@
  *
  * 被测：`../utils/spdb_memdump.cpp`（与 kernel.elf 同一份源）。
  * 假接收端实现线格式（probe/meta/data/checkpoint/end），把 payload 按 PA
- * 落到镜像里，并在 ACK 里报告 cum + 64 位 SACK。两个用例：
+ * 落到镜像里，并在 ACK 里报告 cum + 64 位 SACK。四个用例：
  *   ./spdb_memdump_host       干净链路：镜像逐字节比对 + note 字节数对账
- *   ./spdb_memdump_host d     故意丢 seq=0：验证重传路径与幂等写
+ *   ./spdb_memdump_host d     丢 seq=0 一次：验证重传路径与幂等写
+ *   ./spdb_memdump_host s     丢 seq=16 八次：验证缺口优先（不再发新数据）
+ *   ./spdb_memdump_host l     limit 在段中间截断 + 丢最后一个短帧
+ *
+ * 三个不变量（任何模式都必须成立）：
+ *   · retrans 恰好等于注入的丢包次数（多一次都说明在洪泛）；
+ *   · 接收端 max_lag = max_seq_seen - first_missing 不得越过 2×burst；
+ *   · 镜像逐字节一致，且没被写到的区域保持 0xEE。
  *
  * 不含机器事实；时间/日志全部是本地桩。
  */
@@ -22,10 +29,14 @@
 namespace md = spdb::md;
 
 static constexpr uint32_t kEth = 14;
-static constexpr uint64_t kWinBytes = 2ull * 1024 * 1024;
+static constexpr uint64_t kWinBytes = 4ull * 1024 * 1024;
+// 段 A 故意开到 2 MB：流要够长，重传窗口才有机会「扩散」——
+// 38 帧的短流跑不出 M2c 的形状（旧实现 3 轮收尾就报缺帧了）。
 static constexpr uint64_t kSegABase = 0x1000;
-static constexpr uint64_t kSegASize = 0x40000;
-static constexpr uint64_t kSegBBase = 0x50000;
+static constexpr uint64_t kSegASize = 0x200000;
+static constexpr uint64_t kMmioBase = 0x280000;
+static constexpr uint64_t kMmioSize = 0x8000;
+static constexpr uint64_t kSegBBase = 0x300000;
 static constexpr uint64_t kSegBSize = 0x10000;
 
 struct fake_rx {
@@ -37,8 +48,9 @@ struct fake_rx {
     uint32_t last_seq = 0;
     uint64_t bytes = 0;
     uint32_t frames = 0;
-    bool drop_first_data = false;
-    bool dropped = false;
+    std::vector<uint32_t> drop_budget;  // 按 seq 记「还要吞掉几次」
+    uint32_t max_seq_seen = 0;
+    uint32_t max_lag = 0;               // max_seq_seen - first_missing() 的峰值
     md::note note{};
     std::vector<md::memseg> segs;
     std::vector<md::kseg> ksegs;
@@ -89,9 +101,17 @@ static bool seg_contains(uint64_t pa, uint32_t len) {
 }
 
 static uint32_t first_missing() {
-    for (uint32_t i = 0; i <= g_rx.last_seq; ++i)
+    // 注意：不能只扫到 last_seq —— last_seq 是「见过的最大 seq」，
+    // 尾部帧缺失时 last_seq 恰好就是最后一个到达的，会漏判。
+    for (uint32_t i = 0; i <= g_rx.max_seq_seen; ++i)
         if (i >= g_rx.got.size() || g_rx.got[i] == 0) return i;
-    return g_rx.last_seq + 1;
+    return g_rx.max_seq_seen + 1;
+}
+
+static void note_lag() {
+    const uint32_t cum = first_missing();
+    const uint32_t lag = (g_rx.max_seq_seen >= cum) ? g_rx.max_seq_seen - cum : 0;
+    if (lag > g_rx.max_lag) g_rx.max_lag = lag;
 }
 
 static void reply_ack() {
@@ -103,6 +123,7 @@ static void reply_ack() {
     a->h.hdr_bytes = sizeof(md::ack); a->h.session = g_rx.session;
     a->cum_seq = first_missing();
     a->sack_base = a->cum_seq;
+    note_lag();
     a->words = 2;
     for (uint32_t i = 0; i < 64; ++i) {
         const uint32_t s = a->sack_base + i;
@@ -112,15 +133,15 @@ static void reply_ack() {
     enqueue(f, kEth + sizeof(md::ack));
 }
 
-static void reply_done() {
+static void reply_done(uint32_t declared_last) {
     uint8_t f[64] = {};
     put_eth(f, nullptr);
     auto* d = reinterpret_cast<md::done*>(f + kEth);
     d->h.magic=md::kMagic; d->h.version=md::kVersion; d->h.stream=md::kStream;
     d->h.op=(uint8_t)md::op::done; d->h.hdr_bytes=sizeof(md::done);
     d->h.session=g_rx.session;
-    d->last_seq=g_rx.last_seq;
-    d->status = (first_missing() > g_rx.last_seq) ? (uint32_t)md::status::ok
+    d->last_seq=declared_last;
+    d->status = (first_missing() > declared_last) ? (uint32_t)md::status::ok
                                                   : (uint32_t)md::status::missing_frames;
     enqueue(f, kEth + sizeof(md::done));
 }
@@ -160,14 +181,18 @@ static void rx_frame(const uint8_t* f, uint32_t len) {
                    (unsigned long)d->pa, d->bytes);
             break;
         }
-        if (g_rx.drop_first_data && !g_rx.dropped && d->seq == 0) {
-            g_rx.dropped = true;   // 模拟丢帧
+        if (d->seq < g_rx.drop_budget.size() && g_rx.drop_budget[d->seq] != 0) {
+            --g_rx.drop_budget[d->seq];   // 模拟丢帧（可指定同一 seq 连丢几次）
             break;
         }
         memcpy(g_rx.out.data() + d->pa, pl, d->bytes);
         if (g_rx.got.size() < d->seq + 1) g_rx.got.resize(d->seq + 1, 0);
         g_rx.got[d->seq] = 1;
-        g_rx.last_seq = d->seq;
+        // last_seq 必须单调：重传会让 d->seq 回退，老的赋值方式会把
+        // first_missing() 一起拽回去（实机接收端也栽在同一行）。
+        if (d->seq > g_rx.max_seq_seen) g_rx.max_seq_seen = d->seq;
+        g_rx.last_seq = g_rx.max_seq_seen;
+        note_lag();
         g_rx.bytes += d->bytes;
         g_rx.frames++;
         break;
@@ -175,9 +200,12 @@ static void rx_frame(const uint8_t* f, uint32_t len) {
     case md::op::checkpoint:
         reply_ack();
         break;
-    case md::op::end:
-        reply_done();
+    case md::op::end: {
+        const auto* e = reinterpret_cast<const md::end_frame*>(f + kEth);
+        reply_done((len >= kEth + sizeof(md::end_frame)) ? e->last_seq
+                                                         : g_rx.last_seq);
         break;
+    }
     default:
         break;
     }
@@ -206,17 +234,31 @@ static void log_fn(void*, const char* fmt, ...) {
 }
 
 int main(int argc, char** argv) {
-    const bool drop = (argc > 1 && argv[1][0] == 'd');
+    const char* mode = (argc > 1) ? argv[1] : "";
+    const bool drop  = (mode[0] == 'd');   // 丢 seq=0 一次
+    const bool storm = (mode[0] == 's');   // 丢 seq=16 八次：重传窗口扩散的形状
+    const bool limit = (mode[0] == 'l');   // limit 在段中间截断 + 丢最后那个短帧
+
+    // 流长度（帧数）：limit 模式下最后一段被截断，帧数要重算。
+    const uint64_t kLimitBytes = 200000;
+    const uint32_t kNframes =
+        limit ? (uint32_t)((kLimitBytes + 8959) / 8960)
+              : (uint32_t)((kSegASize + kSegBSize + 8959) / 8960);
 
     g_rx.mem.assign(kWinBytes, 0);
     for (uint64_t i = 0; i < kWinBytes; ++i) g_rx.mem[i] = (uint8_t)(i * 131 + 7);
     g_rx.out.assign(kWinBytes, 0xEE);
     g_rx.ksegs.resize(4);
-    g_rx.drop_first_data = drop;
+
+    g_rx.drop_budget.assign(kNframes, 0);
+    uint32_t expect_retrans = 0;
+    if (drop) { g_rx.drop_budget[0] = 1; expect_retrans = 1; }
+    if (storm) { g_rx.drop_budget[16] = 8; expect_retrans = 8; }
+    if (limit) { g_rx.drop_budget[kNframes - 1] = 1; expect_retrans = 1; }
 
     std::vector<phymem_segment> segs = {
         {kSegABase, kSegASize, OS_KERNEL_DATA},
-        {0x80000,    0x8000,   EFI_MEMORY_MAPPED_IO},   // 必须跳过
+        {kMmioBase,  kMmioSize, EFI_MEMORY_MAPPED_IO},  // 必须跳过
         {kSegBBase,  kSegBSize, freeSystemRam},
     };
 
@@ -234,7 +276,7 @@ int main(int argc, char** argv) {
     req.src_mac[0]=2; req.src_mac[5]=1;
     req.session = 0;
     req.burst = 16;
-    req.limit_bytes = 0;
+    req.limit_bytes = limit ? kLimitBytes : 0;
     req.stop = nullptr;
 
     spdb_md_progress prog{};
@@ -243,27 +285,37 @@ int main(int argc, char** argv) {
     pf.now_us=now_us; pf.log=log_fn;
 
     const int rc = spdb_memdump_run(&pf, &req, &prog);
-    printf("rc=%d phase=%lu seq=%lu acked=%lu frames=%lu bytes=%lu retrans=%lu\n",
+    printf("rc=%d phase=%lu seq=%lu acked=%lu frames=%lu bytes=%lu retrans=%lu "
+           "max_lag=%u\n",
            rc, (unsigned long)prog.phase, (unsigned long)prog.seq,
            (unsigned long)prog.acked, (unsigned long)prog.frames,
-           (unsigned long)prog.bytes, (unsigned long)prog.retrans);
+           (unsigned long)prog.bytes, (unsigned long)prog.retrans,
+           g_rx.max_lag);
 
     if (rc != 0) return 1;
 
-    // 逐字节比对可 dump 段
+    // 逐字节比对「本该被转储的那部分」
+    const uint64_t expect = limit ? kLimitBytes : (kSegASize + kSegBSize);
+    uint64_t covered = 0;
     for (const auto& s : segs) {
         if (!mem_type_is_dumpable_ram(s.type)) continue;
-        if (memcmp(g_rx.out.data() + s.start, g_rx.mem.data() + s.start, s.size) != 0) {
+        uint64_t n = s.size;
+        if (limit && covered + n > kLimitBytes) n = kLimitBytes - covered;
+        if (memcmp(g_rx.out.data() + s.start, g_rx.mem.data() + s.start, n) != 0) {
             printf("MISMATCH seg pa=0x%lx size=0x%lx\n",
-                   (unsigned long)s.start, (unsigned long)s.size);
+                   (unsigned long)s.start, (unsigned long)n);
             return 1;
         }
+        // 段内超出预算的部分必须没被写过
+        for (uint64_t i = s.start + n; i < s.start + s.size; ++i)
+            if (g_rx.out[i] != 0xEE) { printf("overrun seg pa=0x%lx\n",
+                                              (unsigned long)s.start); return 1; }
+        covered += n;
     }
     // MMIO 段必须没被写
-    for (uint64_t i = 0x80000; i < 0x88000; ++i)
+    for (uint64_t i = kMmioBase; i < kMmioBase + kMmioSize; ++i)
         if (g_rx.out[i] != 0xEE) { printf("MMIO seg written!\n"); return 1; }
 
-    const uint64_t expect = kSegASize + kSegBSize;
     if (prog.bytes != expect) { printf("bytes %lu != %lu\n",
         (unsigned long)prog.bytes, (unsigned long)expect); return 1; }
     if (g_rx.note.all_dump_bytes_count != expect) {
@@ -271,8 +323,22 @@ int main(int argc, char** argv) {
             (unsigned long)g_rx.note.all_dump_bytes_count, (unsigned long)expect); return 1;
     }
     if (g_rx.segs.size() != 2) { printf("memsegs=%zu\n", g_rx.segs.size()); return 1; }
-    if (drop && prog.retrans == 0) { printf("expected retrans>0\n"); return 1; }
 
-    printf("OK (%s)\n", drop ? "with one dropped frame" : "clean");
+    // 重传次数必须等于注入的丢包次数（多一次都说明在洪泛）。
+    if (prog.retrans != expect_retrans) {
+        printf("retrans=%lu != %u\n", (unsigned long)prog.retrans,
+               expect_retrans);
+        return 1;
+    }
+
+    // 核心不变量：接收端看到的「最大 seq - 第一个缺口」不得越过一个 burst。
+    // 旧实现每轮都发新 burst，这个 lag 会随轮数单调增长（M2c 的窗口扩散）。
+    if (g_rx.max_lag > req.burst * 2) {
+        printf("window spread: max_lag=%u > %u\n", g_rx.max_lag,
+               req.burst * 2);
+        return 1;
+    }
+
+    printf("OK (%s)\n", mode[0] ? mode : "clean");
     return 0;
 }

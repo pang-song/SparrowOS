@@ -29,6 +29,9 @@ constexpr uint64_t kProbeBudgetUs   = 5ull * 1000ull * 1000ull;
 constexpr uint32_t kAckTimeoutUs    = 50u * 1000u;
 constexpr uint32_t kAckRetries      = 3;
 
+/// 缺口优先模式下，同一个洞连续多少轮 cum 不动就判死（约 32 × RTT）。
+constexpr uint32_t kDeficitStallLimit = 32;
+
 /// meta 帧里能装多少条 memseg（payload 8960 B / 24 B = 373）。
 constexpr uint32_t kSegPerFrame =
     (kDataBytes - 0u) / static_cast<uint32_t>(sizeof(md::memseg));
@@ -544,10 +547,24 @@ bool ack_says_received(const md::ack& a, uint32_t seq)
 }
 
 /// 重发 [from, to] 里 ack 判定缺失的帧；重读同一 PA。
+///
+/// **上界必须夹到 SACK 能表达的范围（sack_base + 63）**：超出这个范围
+/// ack 无法表态，旧实现一律当"没收到"整段重发 —— 这就是 M2c 里补发窗口
+/// 跟着 last_seq 一起膨胀的放大器。夹住之后，窗口外的帧留给下一轮
+/// checkpoint（那时 sack_base 会随 cum 前移）再判断。
 bool resend_missing(run_ctx& c, const md::ack& a, uint64_t from, uint64_t to,
                     uint64_t* retrans, uint64_t* frames)
 {
-    for (uint64_t s = from; s <= to; ++s) {
+    if (from > to)
+        return true;
+
+    uint64_t hi = static_cast<uint64_t>(a.sack_base) + 63ull;
+    if (hi < from)
+        hi = from;      // ack 信息不足时，至少把第一个洞补一次
+    if (hi > to)
+        hi = to;
+
+    for (uint64_t s = from; s <= hi; ++s) {
         if (ack_says_received(a, static_cast<uint32_t>(s)))
             continue;
         chunk ch{};
@@ -562,6 +579,44 @@ bool resend_missing(run_ctx& c, const md::ack& a, uint64_t from, uint64_t to,
         ++(*frames);
     }
     return true;
+}
+
+/// 缺口优先（deficit）：只要 `cum` 还落在 `last_seq` 之内，就**不发新数据**，
+/// 只把 SACK 能表达的缺口补平。
+///
+/// 为什么必须这样：旧循环每轮「补洞」和「发新 burst」并行。第一个洞只要
+/// 补不上，`last_seq` 就单调前进，补发窗口跟着膨胀；而 SACK 只有 64 位，
+/// 更远的帧一律判"没收到" → 越补越多 → 接收端缓冲溢出 → 越丢越多。
+/// M2c 现场 `retrans=21593 / frames=22489`（≈96%）就是这条活锁。
+///
+/// 判死：连续 `kDeficitStallLimit` 轮 `cum` 原地不动，说明这个洞补不上，
+/// 直接带 `ack_timeout` 退出 —— 继续重试只会把链路再淹一次。
+///
+/// @return 0 = 已补齐（cum > last_seq）；非 0 = `md::status` 的整数值。
+int fill_holes(run_ctx& c, uint64_t last_seq, uint64_t* acked, uint64_t* frames,
+               uint64_t* bytes, uint64_t* retrans)
+{
+    uint32_t stalled = 0;
+    for (;;) {
+        if (stop_requested(c.req))
+            return static_cast<int>(md::status::stopped);
+
+        md::ack a{};
+        if (!send_checkpoint(c, last_seq, *frames, *bytes, &a))
+            return static_cast<int>(md::status::ack_timeout);
+
+        const uint64_t before = *acked;
+        *acked = a.cum_seq;
+        if (*acked > last_seq)
+            return 0;                       // 没有缺口
+
+        stalled = (*acked > before) ? 0u : stalled + 1u;
+        if (stalled >= kDeficitStallLimit)
+            return static_cast<int>(md::status::ack_timeout);
+
+        if (!resend_missing(c, a, *acked, last_seq, retrans, frames))
+            return static_cast<int>(md::status::tx_error);
+    }
 }
 
 }  // namespace
@@ -621,6 +676,8 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
             return fail(c, md::status::stopped, seq, acked, frames, bytes,
                         retrans);
 
+        // 有新数据才装 burst。装不到 = 流已经发完，转入收尾；
+        // 但**上一次 burst 的缺口必须先补平**（由下面的 fill_holes 保证）。
         chunk chunks[spdb_md_window];
         const uint64_t first = seq;
         uint32_t n = 0;
@@ -639,39 +696,23 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
         if (!send_burst(c, first, chunks, n))
             return fail(c, md::status::tx_error, seq, acked, frames, bytes,
                         retrans);
-
         last_seq = seq - 1;
-        md::ack a{};
-        if (!send_checkpoint(c, last_seq, frames, bytes, &a))
-            return fail(c, md::status::ack_timeout, seq, acked, frames, bytes,
-                        retrans);
-        acked = a.cum_seq;
 
-        if (!resend_missing(c, a, acked, last_seq, &retrans, &frames))
-            return fail(c, md::status::tx_error, seq, acked, frames, bytes,
-                        retrans);
+        // 缺口优先：补齐了才允许发下一个 burst —— 这是「不再洪泛」的关键。
+        const int frc = fill_holes(c, last_seq, &acked, &frames, &bytes,
+                                   &retrans);
+        if (frc != 0)
+            return fail(c, static_cast<md::status>(frc), seq, acked, frames,
+                        bytes, retrans);
 
         progress_store(c, spdb_md_phase::data, seq, acked, frames, bytes,
                        retrans);
     }
 
-    // ── 收尾前对账：把剩余缺口补平再 END ──
+    // 走到这里 = 所有帧都发完，且每轮退出时 cum 都已越过当时的 last_seq。
+    // 收尾不再重复补洞，只把最后的对账状态写进进度。
     progress_store(c, spdb_md_phase::finish, seq, acked, frames, bytes,
                    retrans);
-    if (last_seq != ~0ull) {
-        for (uint32_t round = 0; round < kAckRetries; ++round) {
-            md::ack a{};
-            if (!send_checkpoint(c, last_seq, frames, bytes, &a))
-                return fail(c, md::status::end_timeout, seq, acked, frames,
-                            bytes, retrans);
-            acked = a.cum_seq;
-            if (acked > last_seq)
-                break;
-            if (!resend_missing(c, a, acked, last_seq, &retrans, &frames))
-                return fail(c, md::status::tx_error, seq, acked, frames, bytes,
-                            retrans);
-        }
-    }
 
     // ── 阶段 3：END / DONE ──
     md::done dn{};
@@ -708,6 +749,13 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
                     retrans);
 
     progress_store(c, spdb_md_phase::done, seq, acked, frames, bytes, retrans);
-    log_line(c, "memdump: done (receiver acked)");
+    if (c.plat->log != nullptr) {
+        const uint64_t denom = (frames != 0) ? frames : 1ull;
+        c.plat->log(c.plat->ctx,
+                    "memdump: done frames=%lu retrans=%lu (%lu%%) bytes=%lu",
+                    (unsigned long)frames, (unsigned long)retrans,
+                    (unsigned long)(retrans * 100ull / denom),
+                    (unsigned long)bytes);
+    }
     return 0;
 }

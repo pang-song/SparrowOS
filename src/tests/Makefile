@@ -312,7 +312,9 @@ run_r8169_l2_codec: r8169_l2_codec_test
 # spdb_memdump_host — SpDB 流 04 发送引擎的宿主闭环（假接收端）
 #   被测：../utils/spdb_memdump.cpp —— 与 kernel.elf 同一份源。
 #   run_spdb_memdump       : 干净链路（镜像逐字节 + note 字节数对账）
-#   run_spdb_memdump_drop  : 故意丢 seq=0，验证重传与幂等写
+#   run_spdb_memdump_drop  : 丢 seq=0 一次，验证重传与幂等写
+#   run_spdb_memdump_storm : 丢 seq=16 八次，验证重传窗口不扩散
+#   run_spdb_memdump_limit : limit 在段中间截断 + 丢最后一个短帧
 # ────────────────────────────────────────────────────────────────
 SPDB_MD_SRCS = ../utils/spdb_memdump.cpp
 spdb_memdump_host: spdb_memdump_host.cpp $(SPDB_MD_SRCS)
@@ -324,7 +326,13 @@ run_spdb_memdump: spdb_memdump_host
 run_spdb_memdump_drop: spdb_memdump_host
 	./spdb_memdump_host d
 
-.PHONY: run_spdb_memdump run_spdb_memdump_drop
+run_spdb_memdump_storm: spdb_memdump_host
+	./spdb_memdump_host s
+
+run_spdb_memdump_limit: spdb_memdump_host
+	./spdb_memdump_host l
+
+.PHONY: run_spdb_memdump run_spdb_memdump_drop run_spdb_memdump_storm run_spdb_memdump_limit
 
 # ────────────────────────────────────────────────────────────────
 # kpool_bitmap_test — kpool 位图"整段置位/清位"的宿主回归
