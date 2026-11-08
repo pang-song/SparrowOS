@@ -28,6 +28,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
@@ -578,6 +579,8 @@ void print_usage(exec_log_slice& out)
               "          r8169 online <BDF> [intr]  bring device up (keeps it up)\n"
               "          r8169 offline            bring it down + free resources\n"
               "          r8169 msix on|off        MSI-X pipeline (M0.3: no event source)\n"
+              "          r8169 board on|off|dump  shared board (heap object, M0.4)\n"
+
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
 
@@ -717,6 +720,69 @@ KURD_t do_msix(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+KURD_t do_board(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 board on|off|dump\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    const r8169::kernel::board_heap_usage before = r8169::kernel::heap_usage();
+
+    if (tok_is(line->tokens[2], "on")) {
+        if (!kshell_v2::confirm_subcommand("r8169 board on"))
+            return KURD_t{};
+        const bool ok = r8169::kernel::board_create();
+        out.print(ok ? klog::level::INFO : klog::level::ERROR,
+                  "r8169 board on: %s | heap used %lu -> %lu (alloc=%lu free=%lu)\n",
+                  ok ? "OK" : "FAILED (already exists or no heap)",
+                  (unsigned long)before.used_bytes,
+                  (unsigned long)r8169::kernel::heap_usage().used_bytes,
+                  (unsigned long)before.stat_alloc,
+                  (unsigned long)before.stat_free);
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[2], "off")) {
+        if (!kshell_v2::confirm_subcommand("r8169 board off"))
+            return KURD_t{};
+        r8169::kernel::board_destroy();
+        const auto after = r8169::kernel::heap_usage();
+        out.print(klog::level::INFO,
+                  "r8169 board off: done | heap used %lu -> %lu (alloc=%lu free=%lu)\n",
+                  (unsigned long)before.used_bytes, (unsigned long)after.used_bytes,
+                  (unsigned long)after.stat_alloc, (unsigned long)after.stat_free);
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[2], "dump")) {
+        const r8169::kernel::r8169_board* b = r8169::kernel::board();
+        if (b == nullptr) {
+            out.print(klog::level::ERROR, "r8169 board dump: no board\n");
+            return KURD_t{};
+        }
+        out.print(klog::level::INFO,
+                  "board: phase=%lu stop=%lu fatal=%lu wake=%lu\n"
+                  "board: worker tid=%lu cpu=%lu rounds=%lu frames=%lu hb=%lu\n"
+                  "board: log head=%lu tail=%lu dropped=%lu\n",
+                  (unsigned long)b->phase, (unsigned long)b->stop,
+                  (unsigned long)b->fatal, (unsigned long)b->wake_seq,
+                  (unsigned long)b->worker_tid, (unsigned long)b->worker_cpu,
+                  (unsigned long)b->worker_rounds, (unsigned long)b->worker_frames,
+                  (unsigned long)b->worker_hb_us,
+                  (unsigned long)b->log_head, (unsigned long)b->log_tail,
+                  (unsigned long)b->log_dropped);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::ERROR, "[ERROR] r8169 board: unknown action (on/off/dump)\n");
+    return KURD_t{};
+}
+
 KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
@@ -732,10 +798,12 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_offline(line, out);
     if (tok_is(line->tokens[1], "msix"))
         return do_msix(line, out);
+    if (tok_is(line->tokens[1], "board"))
+        return do_board(line, out);
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline / msix)\n");
+              "(poll_test / online / offline / msix / board)\n");
     return KURD_t{};
 }
 

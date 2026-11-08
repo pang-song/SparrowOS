@@ -560,15 +560,36 @@ IntrMitigate = 0x0000
 
 ### 8.1 生存期
 
+> **2026-11-08 设计方拍板：画板改为「堆对象 + 静态指针」**，不再整块放 BSS。
+> 落地：`kernel/r8169_board.{h,cpp}`，`r8169 board on|off|dump`。
+
 ```cpp
-alignas(64) static interrupt_test_ctx g_it_ctx;   // BSS，不堆分配
+static r8169_board* g_board = nullptr;   // BSS 里只有这一个指针
 ```
 
-- 画板、platform、驱动上下文、L2 环全在静态存储；收尸失败时孤儿线程仍可安全写；
+为什么改（原来是 `alignas(64) static interrupt_test_ctx g_it_ctx;`）：
+
+1. **跨轮不残留**：上一轮崩在 `phase=running`，下一轮不复位就会把旧状态当新状态
+   读。堆对象值初始化天然清零，不依赖"记得调 `board_reset()`"这种人工纪律；
+2. **事后仍可寻址**：ELF 里 `g_board` 是固定符号，vmcore 读指针再解引用即可；
+   整块放 BSS 只少一次解引用，不带来额外能力；
+3. **大小可调**：日志环容量将来要跟 L0/L1/L2 级别与压测时长挂钩。
+
+配套纪律（缺一条就别上堆）：
+
+- **ISR 里绝不分配、绝不触碰画板**：`kpoolmemmgr::kalloc` 要拿 HCB 锁；
+  M1 的 ISR 只做门铃，只碰 BSS 里的谓词/计数；
+- `board_destroy()` 之后 `g_board` 必须为 `nullptr` —— 指针为空是"没有画板"的
+  唯一判据（先摘指针再 `delete`，遍历者看不到半死的对象）；
+- **分配在碰设备之前**，失败 fail-fast；
+- 画板是 `rx_waitq` 与日志环所在处：**worker 活着时禁止 `board off`**。
+
+其余生存期约束不变：
+
 - **驱动上下文必须比 `online()` 的栈帧活得久**：`controller / rx_ring /
-  tx_channel / platform` 都放在 `g_it_ctx.driver` 里（placement-new），
-  因为 `online()` 返回后 `rx_worker` 还在用它们；绝不能是 `online` 的局部变量；
-- 一次开机一个实例；`run_state` CAS `FREE → RUNNING`。
+  tx_channel / platform` 都放在静态存储里（placement-new），因为 `online()`
+  返回后 `rx_worker` 还在用它们；绝不能是 `online` 的局部变量；
+- 一次开机一个实例；`run_state`（M1 起）CAS `FREE → RUNNING`。
 
 ### 8.2 字段（示意）
 
