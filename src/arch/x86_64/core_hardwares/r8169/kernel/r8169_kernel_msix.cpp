@@ -273,15 +273,32 @@ loc_code_t msix_arm(platform& plat, controller& ctl, uint16_t mask)
     // ② 清掉上一任留下的挂起位（W1C），别开门就吃一发旧的。
     ctl.w16(R::IntrStatus, 0xFFFF);
 
-    // ③ 总闸：Enable=1 + FunctionMask=0。
+    // ③ 解除表项 Mask。MSI-X 有**两级** mask：表项 Vector Control.Mask
+    //    与 capability 的 Function Mask。msix_up 为安全把全表都置了 Mask，
+    //    program_entry 也保持 Mask；只开 FunctionMask 而不管表项位，
+    //    中断永远发不出来（arm 看着 OK，包一帧都不进 ISR）。
+    MSIX_entry_t* e0 = entry_at(0);
+    if (e0 == nullptr) {
+        ctl.w16(R::IntrMask, before);
+        plat.log(log_level::error, "msix: arm cannot reach entry[0]");
+        return SRC_LOC();
+    }
+    e0->vector_control &= ~1u;                 // 0 = unmasked
+    fence();
+
+    // ④ 总闸：Enable=1 + FunctionMask=0。
     const uint16_t cap = static_cast<uint16_t>(g_msix.layout.cap_offset + 2);
     if (!pcie_cfg::write16(g_msix.bdf, cap, 0x8000u)) {
+        e0->vector_control |= 1u;              // 回滚表项闸
+        fence();
         ctl.w16(R::IntrMask, before);
         plat.log(log_level::error, "msix: arm write Message Control failed");
         return SRC_LOC();
     }
     const uint16_t rb = pcie_cfg::read16(g_msix.bdf, cap);
     if ((rb & 0xC000u) != 0x8000u) {
+        e0->vector_control |= 1u;
+        fence();
         ctl.w16(R::IntrMask, before);
         plat.log(log_level::error,
                  "msix: arm readback 0x%04x (want Enable=1 FunctionMask=0)", rb);
@@ -290,9 +307,11 @@ loc_code_t msix_arm(platform& plat, controller& ctl, uint16_t mask)
 
     g_msix.armed = true;
     plat.log(log_level::info,
-             "msix: armed mask=0x%04x (IntrMask 0x%04x -> 0x%04x, ctrl=0x%04x)",
+             "msix: armed mask=0x%04x (IntrMask 0x%04x -> 0x%04x, ctrl=0x%04x, "
+             "entry[0].vc=0x%08x)",
              (unsigned)mask, (unsigned)before,
-             (unsigned)ctl.r16(R::IntrMask), (unsigned)rb);
+             (unsigned)ctl.r16(R::IntrMask), (unsigned)rb,
+             (unsigned)e0->vector_control);
     return 0;
 }
 
@@ -305,7 +324,15 @@ loc_code_t msix_disarm(platform& plat, controller& ctl)
     ctl.w16(R::IntrMask, 0x0000);
     // ② 清挂起，避免"关了闸还挂着一发"。
     ctl.w16(R::IntrStatus, 0xFFFF);
-    // ③ 再关总闸：Enable=1 + FunctionMask=1（Enable 位留给 msix_down 去清）。
+    // ③ 掩掉表项闸（entry 0 是唯一在用的）。
+    if (g_msix.map_va != nullptr) {
+        MSIX_entry_t* e0 = entry_at(0);
+        if (e0 != nullptr) {
+            e0->vector_control |= 1u;
+            fence();
+        }
+    }
+    // ④ 再关总闸：Enable=1 + FunctionMask=1（Enable 位留给 msix_down 去清）。
     if (g_msix.layout.present)
         (void)pcie_cfg::write16(g_msix.bdf,
                                 static_cast<uint16_t>(g_msix.layout.cap_offset + 2),
