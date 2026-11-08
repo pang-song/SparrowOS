@@ -48,23 +48,37 @@ constexpr uint64_t kReapBudgetUs = 1000ull * 1000ull;
 /// 收尸轮询间隔：短睡眠，别把 CPU 让出去太久（kshell 还要响应）。
 constexpr uint64_t kReapPollUs = 1000ull;
 
-/// 只数帧的消费者：M0.4 不解析内容。
-class count_sink final : public rx_consumer {
+/// M1a 的消费者：严格化 + 发布到 L2；不再只数帧。
+/// 回调里不加锁、不打印、不分配——`l2_publish_frame` 只做拷贝/哈希/写槽。
+class l2_sink final : public rx_consumer {
 public:
+    explicit l2_sink(rx_l2_ring& l2) : l2_(l2) {}
+
     void on_frame(const rx_frame_info& f) override
     {
         ++frames_;
         bytes_ += f.len_with_fcs;
-        if (f.status != 0) ++err_;
+        const l2_publish_result r = l2_publish_frame(l2_, f);
+        if (r == l2_publish_result::dropped) {
+            ++dropped_;
+        } else {
+            ++published_;
+            if (r == l2_publish_result::other) ++other_;
+        }
     }
     uint32_t frames() const { return frames_; }
     uint32_t bytes() const { return bytes_; }
-    uint32_t err() const { return err_; }
+    uint32_t published() const { return published_; }
+    uint32_t other() const { return other_; }
+    uint32_t dropped() const { return dropped_; }
 
 private:
+    rx_l2_ring& l2_;
     uint32_t frames_ = 0;
     uint32_t bytes_ = 0;
-    uint32_t err_ = 0;
+    uint32_t published_ = 0;
+    uint32_t other_ = 0;
+    uint32_t dropped_ = 0;
 };
 
 /// 格式化一行写进画板。时间戳由调用方给（采样瞬间），这里不补。
@@ -110,10 +124,14 @@ void drain_once()
     rx_ring* rx = online_rx();
     const uint64_t t0 = ktime::get_microsecond_stamp();
 
-    count_sink sink;
+    l2_sink sink(b->l2);
     uint32_t got = 0;
     if (rx != nullptr && rx->ready())
         got = rx->poll(rx_ring::kDescCount, sink);
+
+    // 批量发布完再统一唤醒：一次 kick 只惊动订阅者一次，不是每帧一次。
+    if (sink.published() != 0)
+        l2_wake_all(b->l2);
 
     const uint64_t t1 = ktime::get_microsecond_stamp();
 
@@ -125,10 +143,11 @@ void drain_once()
     const uint64_t rounds = __atomic_add_fetch(&b->worker_rounds, 1ull, __ATOMIC_RELAXED);
 
     // cpu 只作观测：调度器没有绑核能力（见头文件）。
-    board_logf(t1, "round=%lu cpu=%lu drained=%u bytes=%u err=%u cost_us=%lu ring=%s",
+    board_logf(t1,
+               "round=%lu cpu=%lu drained=%u bytes=%u pub=%u other=%u drop=%u cost_us=%lu ring=%s",
                (unsigned long)rounds,
                (unsigned long)fast_get_processor_id(),
-               got, sink.bytes(), sink.err(),
+               got, sink.bytes(), sink.published(), sink.other(), sink.dropped(),
                (unsigned long)(t1 - t0),
                (rx != nullptr && rx->ready()) ? "ready" : "none");
 }

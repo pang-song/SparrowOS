@@ -293,6 +293,19 @@ run_r8169_msix_decode: r8169_msix_decode_test
 .PHONY: run_r8169_msix_decode
 
 # ────────────────────────────────────────────────────────────────
+# r8169_l2_codec_test — L2 纯解码（宿主，无内核依赖）
+#   被测：../include/.../r8169/kernel/r8169_l2_codec.h（头内 inline）
+#   需要 -DR8169_KERNEL_LAYER（该头有隔离守卫）。
+# ────────────────────────────────────────────────────────────────
+r8169_l2_codec_test: r8169_l2_codec_test.cpp
+	$(CXX) $(CXXFLAGS) -std=c++23 -DR8169_KERNEL_LAYER=1 -o $@ $<
+
+run_r8169_l2_codec: r8169_l2_codec_test
+	./r8169_l2_codec_test
+
+.PHONY: run_r8169_l2_codec
+
+# ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
 #   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md

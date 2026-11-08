@@ -37,6 +37,7 @@
 
 #include "util/lock.h"
 #include "util/locked_list.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_l2.h"
 
 class task;
 
@@ -83,6 +84,9 @@ struct r8169_board {
     volatile uint64_t log_tail = 0;
     volatile uint64_t log_dropped = 0;
     board_line        lines[kBoardLogCapacity];
+
+    // ── L2 事件环（M1a：worker 单写，订阅者各持 cursor）────
+    rx_l2_ring l2;
 
     // ── 等待队列（RX 唤醒）────────────────────────────────
     Ktemplats::locked_list<task*> rx_waitq;

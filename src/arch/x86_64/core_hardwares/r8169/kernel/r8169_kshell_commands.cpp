@@ -794,14 +794,27 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
         out.print(klog::level::INFO,
                   "board: phase=%lu stop=%lu fatal=%lu wake=%lu\n"
                   "board: worker tid=%lu cpu=%lu rounds=%lu frames=%lu hb=%lu\n"
-                  "board: log head=%lu tail=%lu dropped=%lu\n",
+                  "board: log head=%lu tail=%lu dropped=%lu\n"
+                  "board: l2 pub=%lu other=%lu drop=%lu (short=%lu len=%lu status=%lu frag=%lu)\n"
+                  "board: l2 capture ipv4=%llu ipv6=%llu arp=%llu spdb=%llu\n",
                   (unsigned long)b->phase, (unsigned long)b->stop,
                   (unsigned long)b->fatal, (unsigned long)b->wake_seq,
                   (unsigned long)b->worker_tid, (unsigned long)b->worker_cpu,
                   (unsigned long)b->worker_rounds, (unsigned long)b->worker_frames,
                   (unsigned long)b->worker_hb_us,
                   (unsigned long)b->log_head, (unsigned long)b->log_tail,
-                  (unsigned long)b->log_dropped);
+                  (unsigned long)b->log_dropped,
+                  (unsigned long)b->l2.published,
+                  (unsigned long)b->l2.other,
+                  (unsigned long)b->l2.strict_drop,
+                  (unsigned long)b->l2.drop_short,
+                  (unsigned long)b->l2.drop_len,
+                  (unsigned long)b->l2.drop_status,
+                  (unsigned long)b->l2.drop_frag,
+                  (unsigned long long)b->l2.capture[0].seq,
+                  (unsigned long long)b->l2.capture[1].seq,
+                  (unsigned long long)b->l2.capture[2].seq,
+                  (unsigned long long)b->l2.capture[3].seq);
         return KURD_t{};
     }
 

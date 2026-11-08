@@ -34,6 +34,8 @@ bool board_create()
     if (b == nullptr)
         return false;
 
+    l2_init(b->l2);   // capture.seq = ~0 等“空”语义不能靠零初始化
+
     g_board = b;
     return true;
 }
