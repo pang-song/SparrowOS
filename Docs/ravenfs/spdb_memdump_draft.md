@@ -1,0 +1,274 @@
+# SpDB memdump：全量内存转储协议草案（流 04）
+
+> 状态：**draft**（2026-11-08，按设计方给的骨架展开；未实现）
+> 骨架来源：`kernel/var/tmp.txt`（设计方原文）
+> 关联：`Docs/ravenfs/spdb_roadmap.md`（流号 04 = memdump）、
+> `src/include/abi/sparrowos_vmcore.h`（note ABI）、
+> `src/utils/fullmemdump.cpp`（段筛选与落盘判据）、
+> `src/include/memory/memory_base.h::mem_type_is_dumpable_ram()`（唯一筛选标准）、
+> `src/init/phase_4_panic_prepare.cpp`（内核四段/GS 交接）、
+> `Docs/r8169/tx_ping_m2_draft.md`（M2a 的 TX/RX 基础）。
+> 接收端实现与机器事实只在 `real_mechain_test` 仓。
+
+---
+
+## 0. 设计方骨架（原文照录，作为本草案的边界）
+
+> 内存转储协议我想设计的是确认接收端，输出端。输出端协议开始先确认接收端存在，
+> 5s 内受到 echo 就进行下一轮，元数据传输（尤其是那个物理内存区间表，init.elf
+> 清洗的那个表，和 kernel.elf 的 .text/.rodata/.data/.bss 四段的 vminterval），
+> 数据传输（每一帧都是自描述了，物理地址区间，当然还有序列号等信息，以及每 xx
+> 包一次检查有没有接收端的重传要求，一个比率。必须要是单线程，因为这个设计是
+> 需要 panic.elf 兼容的）。
+>
+> 接收端用 C++（要直接对接数据结构）。
+> fullmem 的来源参考现在那个 fullmemdump 的筛选标准。
+
+本草案把这句话展开成可实现的帧格式、状态机与判据；**没有新增任何筛选标准**。
+
+---
+
+## 1. 传输层与帧长
+
+- EtherType **0x88B5**（SpDB），`stream = 4`（memdump）——不新开 EtherType；
+- 数据帧：`14 (Eth) + 32 (hdr+data) + 8960 (payload) = 9006 B` ≤ 9014（9K 线长）；
+- **SUT 需要接收**的控制帧（`probe_ack / meta_ack / ack / done / abort`）
+  总长必须 **≤ 64 B（含 14 B 以太头）**。这是硬约束：kernel.elf 的 L2 事件
+  只带 64 B 帧头快照，超过就得扩 `kL2HeadBytes`（或另开交付路径）。
+  当前最大的是 `ack`（58 B）。
+- 发送端自己发的 `probe / meta / end` 不受 64 B 限制（`meta` 要装下区间表，
+  最长可到 9K）；它们不经过 SUT 的 RX 交付路径。
+- 全部字段 **小端**（两侧都是 x86_64，但显式写死，避免以后宿主工具踩坑）。
+
+## 2. 线上格式（`src/include/abi/spdb_memdump.h`，待批后落地）
+
+设计原则与 `sparrowos_vmcore.h` 相同：**接收端 include 同一份头**，字段改一处
+两侧编译期炸，不复制结构体。该头只依赖 `<stdint.h>`，不拉内核头。
+
+```cpp
+namespace spdb::md {
+
+inline constexpr uint16_t kEtherType = 0x88B5;
+inline constexpr uint8_t  kMagic     = 0x53;   // 'S'
+inline constexpr uint8_t  kVersion   = 1;
+inline constexpr uint8_t  kStream    = 4;
+
+enum class op : uint8_t {
+    probe = 1, probe_ack = 2,      // 阶段 0：确认接收端
+    meta = 3, meta_ack = 4,        // 阶段 1：元数据
+    data = 5,                      // 阶段 2：数据
+    checkpoint = 6, ack = 7,       // 每 burst 一次对账/重传
+    end = 8, done = 9,             // 阶段 3：收尾
+    abort = 10,
+};
+
+struct hdr {                       // 12 B
+    uint8_t  magic;                // 0x53
+    uint8_t  version;              // 1
+    uint8_t  stream;               // 4
+    uint8_t  op;                   // op
+    uint16_t flags;
+    uint16_t hdr_bytes;            // 本 op 的头长（自描述，可跳过未知 op）
+    uint32_t session;              // 会话号（发送端生成，一轮一个）
+};
+
+struct probe { hdr h; uint32_t nonce; uint16_t mtu; uint16_t burst; };            // 20 B
+struct probe_ack { hdr h; uint32_t nonce; uint16_t mtu; uint16_t burst;
+                   uint32_t status; };                                            // 24 B
+
+// 元数据：kind = 1 note / 2 memsegs / 3 ksegs；index/count 支持分片
+struct meta  { hdr h; uint32_t kind; uint32_t index; uint32_t count;
+               uint32_t bytes; };                                                 // 28 B
+struct meta_ack { hdr h; uint32_t kind; uint32_t index; uint32_t status; };       // 24 B
+
+// 数据：每帧自描述（PA + 长度 + 序号）
+struct data  { hdr h; uint64_t pa; uint32_t seq; uint16_t bytes; uint16_t flags; };// 32 B
+//   flags bit0 = zero-page（无 payload，接收端留洞）
+//   flags bit1 = last-of-segment（诊断用，不参与判据）
+
+struct checkpoint { hdr h; uint32_t last_seq; uint32_t frames; uint32_t bytes; };// 24 B
+struct ack { hdr h; uint32_t cum_seq;    // 小于它的 seq 全部收到
+             uint32_t sack_base;         // 位图起点 = 最近一个 burst 起点
+             uint16_t words;             // 固定 2（64 个 seq）
+             uint16_t reserved;
+             uint32_t sack[2]; };// 44 B → 14+44 = 58 ≤ 64
+struct end  { hdr h; uint32_t last_seq; uint32_t frames; uint64_t bytes;
+              uint32_t elapsed_ms; uint32_t reserved; };                         // 40 B
+struct done { hdr h; uint32_t last_seq; uint32_t status; };                      // 20 B
+struct abort{ hdr h; uint32_t reason; };                                         // 16 B
+
+// ── 元数据载荷：与内核结构一一对应，但去掉位域，字段显式 ──
+struct memseg { uint64_t pa; uint64_t bytes; uint32_t type; uint32_t reserved; }; // 24 B
+struct kseg   { uint64_t vpn, ppn, npages; uint32_t access_bits, reserved; };     // 32 B
+struct note   {                                                                  // 176 B
+    uint64_t dump_start_posix_s;
+    uint32_t start_dump_ns, end_dump_ns;
+    uint64_t dump_end_posix_s;
+    uint64_t all_dump_bytes_count;
+    uint32_t logical_processor_count;
+    uint32_t executor_x2apic_id;
+    uint64_t gs_complex_base;
+    kseg     kintervals[4];        // 下标同 SPARROWOS_KSEG_TEXT/DATA/RODATA/BSS
+};
+static_assert(sizeof(note) == 176);   // 与 SparrowOS_note_struct_t 同尺寸
+}
+```
+
+`access_bits` 编码（与 `pgaccess` 一一对应，写入方转换）：
+`bit0 is_kernel / bit1 writeable / bit2 readable / bit3 executable / bit4 global /
+bits[7:5] cache_strategy(UC=0,WC=1,WT=4,WP=5,WB=6,UC-=7)`。
+
+## 3. 阶段 0：确认接收端存在（5 s）
+
+```
+t=0      PROBE(nonce)  ──>                        （广播或发往给定 dmac）
+        每 200 ms 重发一次
+t<5 s    <── PROBE_ACK(nonce, mtu, burst)
+        收到且 nonce 一致 → 会话建立，进入阶段 1
+t≥5 s    没有应答 → abort(reason=NO_RECEIVER)，整体失败
+```
+
+- PROBE 用**给定 dmac**单播；不用广播（接收端和发送端是点对点直连）；
+- `mtu` 由接收端回报（PSLaptop 侧 9000），发送端取 `min(本端, 对端)`；
+- `burst` = 接收端建议的每批帧数（默认 16，受 SO_RCVBUF 限制）；
+- 5 s 是**总预算**，不是单次超时；panic 世界同样遵守，避免挂死。
+
+## 4. 阶段 1：元数据（来源 = fullmemdump 的同一套）
+
+三块元数据，**原样使用现有唯一标准**，不新增筛选：
+
+| kind | 内容 | 内核来源 | 线上类型 |
+|---|---|---|---|
+| 1 | `SparrowOS_note_struct_t`（时间窗口留 0，结束时回填） | `panic_v2_bbs()->kimg_4_sges` / `GS_complex_base` / `logical_processor_count` | `note` (176 B) |
+| 2 | 纯物理内存区间表 | `phymem_segments[phymem_segments_count]`，逐条按 `mem_type_is_dumpable_ram()` 过滤、`size>0` | `memseg[]` (24 B/条) |
+| 3 | kernel 四段 vminterval | 同上 bbs 的 `kimg_4_sges[4]`（TEXT/DATA/RODATA/BSS） | `kseg[4]` (32 B/条) |
+
+- 与 `fullmemdump()` 的段选择**逐字对齐**：`mem_type_is_dumpable_ram(s.type) &&
+  s.size != 0`，不做合并、不排序（视图片本身有序；接收端按 PA 写文件，不依赖顺序）；
+- kind 2 的条目数在典型机器上是几十到一两百条，`8960/24 ≈ 373` 条/帧，
+  一帧通常够；`index/count` 仍然保留，防止极端机器；
+- 每片 `meta` 都要 `meta_ack`；超时 50 ms，重试 3 次，仍失败 → abort。
+
+**为什么元数据必须单独一轮**：接收端要先知道"哪些 PA 是合法可写的、
+文件要 ftruncate 到多大"，才能对 data 帧做边界检查。data 帧本身也自描述
+（PA 在每帧里），但接收端仍要用区间表拒绝越界 PA，不能盲信发送端。
+
+## 5. 阶段 2：数据（自描述 + 比率对账）
+
+发送端把 kind 2 的区间按 PA 顺序**串成一条逻辑流**，按 payload 大小切块：
+
+```
+seq = 0
+for seg in dumpable_segments (按 PA 升序):
+    for off in [0, seg.bytes) step payload_cap:
+        data.pa    = seg.pa + off
+        data.bytes = min(payload_cap, seg.bytes - off)
+        data.seq   = seq++
+        payload    = memcpy(窗口 VA + pa, bytes)
+        tx(frame)
+        if (seq % burst == 0) { checkpoint; wait_ack; 补发缺失; }
+```
+
+- `payload_cap = min(mtu, 9000) - 32`（9K 时理论 8968；取 8960 对齐，
+  帧长 9006 B，留 8 B 余量）；
+- **每帧自说明**：`pa/bytes/seq` 都在头里，接收端不依赖"到达顺序 = 流顺序"；
+- **重传比率**：默认 `burst = 16`（每 16 帧一次 checkpoint）。这个比率在
+  probe_ack 里由接收端回报，可调（8/16/32），是唯一的流控参数；
+- **重传不缓存 payload**：源是物理内存，重发就是**重读同一个 PA 再发**，
+  不需要 8×9K 的帧缓存队列。单线程、零分配、panic 可复用；
+- 接收端 `ack`：
+  - `cum_seq`：小于它的都收到了；
+  - `sack_base + 64 bit`：最近 64 个 seq 的接收位图；
+  - 发送端只补发 `[cum_seq, last_sent]` 里位图为 0 的 seq；
+- 重复帧（seq < cum_seq）接收端只 `pwrite` 到同一 PA，天然幂等；计数即可。
+
+## 6. 阶段 3：收尾
+
+```
+END {last_seq, frames, bytes, elapsed_ms}
+  └─> 接收端核对：收到的 seq 连续、字节数 = Σ memseg、fsync 完成
+      <── DONE {last_seq, status}
+  └─> 失败路径：接收端回 done(status=MISSING)，发送端按 ack 补发后重发 END
+```
+
+- **不做整图哈希**：与 `sparrowos_vmcore.h` 同一口径——dump 的写路径本身
+  就在被转储的 DRAM 里跑，在线 dump 更是移动靶，对移动靶算哈希没有意义。
+  完整性靠「seq 连续 + 字节数对平 + 接收端 fsync 成功」；panic 世界若以后
+  需要更强的完成凭证，再单独加（不改变本协议骨架）；
+- 接收端 `ftruncate` 到 `dram_top`（= max(pa+bytes)），文件稀疏，
+  空段天然是洞；`fsync` 成功后才回 DONE。
+
+## 7. 单线程 / panic.elf 兼容的引擎边界
+
+引擎（`src/utils/spdb_memdump.cpp`，名字待定）**不知道**自己在哪个世界：
+
+```cpp
+struct md_platform {
+    void*    ctx;
+    // 发一帧；0 = 已交给 NIC（kernel: cookie 完成 / panic: 轮询完成）
+    int      (*tx)(void* ctx, const void* frame, uint32_t len);
+    // 收控制帧：返回 0 = 收到一帧（只可能是 ≤64B 的控制帧）
+    int      (*rx_poll)(void* ctx, uint8_t* buf, uint32_t cap,
+                        uint32_t timeout_us, uint32_t* out_len);
+    uint64_t (*now_us)(void* ctx);
+    void     (*log)(void* ctx, const char* fmt, ...);   // 或定长行回调
+};
+int spdb_memdump_run(md_platform* plat, const md_request* req);
+```
+
+- 引擎内**没有线程、没有锁、没有堆**；状态全在栈/静态；
+- kernel.elf 的实现：`tx = tx_submit + tx_wait`（ISR 路径）；
+  `rx_poll` = 轮询 L2 事件环里 `stream=4` 的控制帧；
+- panic.elf 的实现：`tx = send_frame`（共享核轮询）+ `rx_poll = rx_ring::poll`
+  直接在 panic 上下文收（没有 worker、没有中断）；窗口基址用
+  `bbs->panic_img_paddr_access_window.vbase()`；
+- init.elf 的实现：同一份 `fullmemdump` 世界的窗口基址，用于"装机后立刻 dump"；
+- panic 侧需要把 r8169 的**环物理地址/MAC/窗口**通过 bbs 交接（照 NVMe 的
+  `panic_nvme` 先例）——这是后续一跳，不在本协议里发明第二套 DMA 初始化。
+
+## 8. 接收端（PSLaptop，C++）
+
+- AF_PACKET + `ETH_P_ALL`/0x88B5，绑定接口；按 `magic/stream/session` 过滤；
+- 输出两个文件：
+  - `<out>.img`：**稀疏裸物理镜像**，`pwrite(fd, payload, len, pa)`，
+    `ftruncate(dram_top)`。文件偏移 = PA，缺口就是不可 dump 区间；
+  - `<out>.meta`：`note` + `memseg[]` + `kseg[]` + 会话统计（版本、时间、
+    burst、重传次数、CRC）。接收端直接 `reinterpret_cast<const spdb::md::note*>`，
+    与内核 ABI 同头；
+- 数据面：预分配 9K 接收缓冲 + 批量 `recv`（或 `recvmmsg`），单线程循环；
+  ACK 在 checkpoint 时回，不逐帧回；
+- 边界检查：`pa+bytes` 必须落在某个 `memseg` 内，否则计数丢弃（不写文件）；
+- 退出条件：END→DONE 后 fsync；空闲 5 s 未收到帧 → 关闭会话并保留现场。
+
+## 9. 失败 / 超时 / 幂等
+
+| 事件 | 发送端 | 接收端 |
+|---|---|---|
+| probe 无应答 5 s | abort(NO_RECEIVER) | — |
+| meta_ack 超时 50 ms ×3 | abort(META_TIMEOUT) | 保留已收元数据，等下一轮 probe |
+| checkpoint ack 超时 50 ms ×3 | 重发整个 burst（按 cum_seq） | 丢弃重复 seq |
+| 接收端重启 | 下一次 checkpoint 收不到 ack → abort | 新 session 覆盖旧文件 |
+| END 后 DONE 超时 | 重发 END ×3 → abort | 保留文件，不写完成标记 |
+| 会话空闲 >5 s | — | 关闭会话（文件保留） |
+
+## 10. 落地顺序（建议）
+
+| 步 | 内容 | 判据 |
+|---|---|---|
+| M2b | 9K 单帧 TX（`tx jumbo`），对端 MTU 9000 抓包 | 9014 B 帧到达、完成时间 ~72 µs |
+| M2c | ABI 头 + 引擎骨架 + 接收端 C++，**dump 1 MiB**，burst=4 | `.img` 与 `.meta` 可读，CRC/段数对平 |
+| M2d | burst=16 + 重传路径（人为丢一帧）+ 全量 dump | 断点补发后文件完整、无缺 seq |
+| M2e | panic.elf 侧 r8169 交接 + 无中断 dump | panic 现场能落一份 `.img` |
+
+## 11. 待设计方拍板
+
+1. **输出文件形态**：稀疏裸物理镜像（偏移=PA）够不够？还是接收端要顺带生成
+   ELF core 包装（复用 `Tools/tcg-trace/vmcore-mkcore.py` 的思路）？
+2. **burst 默认值**：16 是否合适（16×9K=144 KiB，默认 `rmem_max` 208 KiB）；
+   要不要在 probe_ack 里让接收端按自己的 socket 缓冲回报？
+3. **zero-page 优化**（`data.flags bit0`）：跳全零页 + 接收端留洞，
+   能显著缩短 32 GiB 的空闲内存传输；要不要进 v1？
+4. **image_crc 口径**：在线 dump 的哈希只做统计、不做判据（与 vmcore note
+   一致），panic dump 才作为完成凭证——确认这个双口径。
+5. **协议引擎放哪**：`src/utils/`（与 `fullmemdump.cpp` 同模块，init/panic 已编）
+   还是独立模块再让 kernel 链接？涉及三世界的构建清单。
