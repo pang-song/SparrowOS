@@ -1169,8 +1169,12 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
     保留；`offline` 收尾 `live=0/0`。
   - 实机还确认了两件事：`launch_cpu=0` 而实际跑在 `cpu=1`（绑核不存在，
     判据不得固定 CPU 号）；画板每轮 `on` +10888 B、`off` 全额退回，
-    但 `used_bytes` 每轮多 16~17 B 稳定漂移 —— 不是画板（10888 B 的漏
-    早就露出来了），单独做纯 alloc/free 实验才能定性。
+    但 `used_bytes` 每轮多 16~17 B 稳定漂移。
+  - ⚠️ **该漂移已按设计方 2026-11-08 指示归档为缺陷，暂不深究**：
+    `Docs/Debug/BUG_heap_live_drift_alloc_free.md`（对象本身不漏，
+    但 live 计数每轮 +1；是统计错还是真泄漏未定）。
+    判据不变：**固定次数 alloc/free 之后 `used_bytes` 必须精确回到初值**，
+    在缺陷修掉之前，本跳的"不泄漏"结论只到"10888 B 对象是对称的"这一层。
   - 报告与原始日志：`real_mechain_test` `6cff855`
     （`logs/20261108-1609_lpvice_m04_board_worker.md`）。
 
