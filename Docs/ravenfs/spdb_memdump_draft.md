@@ -459,3 +459,28 @@ dump: phase=3 seq=896 acked=16 frames=22489 bytes=8019456 retrans=21593
 `kfree`；`kfree` 只用 `spintrylock_*`（不关中断），与 `kalloc` 共用同一把
 `hcb_lock` —— ISR 路径碰堆，与「中断上下文不做分配/释放」的纪律冲突。
 治本方向：entry 内嵌固定等待者槽，或改侵入式链表（节点内嵌在 task 里）。
+
+### 13.6 逐秒对数（第二次复跑前的取证手段）
+
+第一次实机复跑暴露了新的形状：`retrans/frames = 28%`、线上只跑到 ~61 MB/s
+（≈488 Mbps，链路一半利用率），最后卡在 `tx_wait`，而接收端 `retrans=0`、
+`drops` 未知。累计数只能给出"28%"，回答不了两个关键问题：
+
+- 28% 是**每帧独立的固定概率**，还是**随时间爬升**（= 有资源在耗尽）？
+- 丢在**线上/TX**，还是**接收端 socket 队列**？
+
+所以两侧各加一条 1 s 窗口的增量日志（字段与判读见
+`real_mechain_test/docs/r8169_m2c_memdump_runbook_draft.md` §4.1）：
+
+- SUT：`spdb_memdump.cpp` 的 `kProgressLogIntervalUs`，每窗口打印
+  `frames / retx% / uniq / rate / lag / burst / cp`；
+- 接收端：每窗口打印 `data / retx% / drops / pkt / pwrite / rate`。
+
+判读靠**减法**而不是比例：`frames(发出) − data(收到) − drops(队列满丢弃)`
+每窗口应 ≈ 0；不为 0 的部分才是真的丢在发送侧或线上。
+
+粒度选择：burst=16 时「每 8 个 burst」只有 ~26 ms、140 s 要写 5000+ 行，
+而日志的 pwrite 就发生在被测量的那个线程里（klog → kshell 环 → rfs），
+会自己污染测量。1 s 窗口在 60 MB/s 上 ~6700 帧，分辨率优于 0.5%，
+既能看趋势又能定位卡死发生在第几秒；要更细改常量即可（不建议 < 200 ms）。
+

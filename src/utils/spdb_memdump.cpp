@@ -32,6 +32,16 @@ constexpr uint32_t kAckRetries      = 3;
 /// 缺口优先模式下，同一个洞连续多少轮 cum 不动就判死（约 32 × RTT）。
 constexpr uint32_t kDeficitStallLimit = 32;
 
+/// 进度日志的窗口长度：**每 1 s 落一行本窗口的增量**。
+///
+/// 为什么不是「每 8 个 burst」：burst=16 时一个窗口线上只占 ~26 ms
+/// （16 × 9 KB @ 60 MB/s），140 s 的转储会写 5000+ 行。日志走
+/// klog → kshell 环 → rfs 落盘，pwrite 就发生在**被测量的那个线程**里，
+/// 等于自己踩测速仪器一脚，还会把 kshell 日志淹掉。
+/// 1 s 的窗口在 60 MB/s 上有 ~6700 帧，重传率的分辨率优于 0.5%，
+/// 足够回答「丢包率是不是随时间上升」以及「卡死发生在第几秒」。
+constexpr uint64_t kProgressLogIntervalUs = 1ull * 1000ull * 1000ull;
+
 /// meta 帧里能装多少条 memseg（payload 8960 B / 24 B = 373）。
 constexpr uint32_t kSegPerFrame =
     (kDataBytes - 0u) / static_cast<uint32_t>(sizeof(md::memseg));
@@ -190,6 +200,7 @@ struct run_ctx {
     uint32_t                session;
     uint32_t                burst;
     uint64_t                t0_us;
+    uint64_t                cp_rounds;   ///< 已发出的 checkpoint 轮数（含补洞轮）
 };
 
 inline void log_line(run_ctx& c, const char* text)
@@ -604,6 +615,7 @@ int fill_holes(run_ctx& c, uint64_t last_seq, uint64_t* acked, uint64_t* frames,
         md::ack a{};
         if (!send_checkpoint(c, last_seq, *frames, *bytes, &a))
             return static_cast<int>(md::status::ack_timeout);
+        ++c.cp_rounds;
 
         const uint64_t before = *acked;
         *acked = a.cum_seq;
@@ -669,6 +681,15 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
     uint64_t acked = 0;
     uint64_t last_seq = ~0ull;
 
+    // 进度日志的窗口基线（见 kProgressLogIntervalUs 的注释）。
+    uint64_t bursts = 0;
+    uint64_t log_prev_us = c.t0_us;
+    uint64_t prev_frames = 0;
+    uint64_t prev_retrans = 0;
+    uint64_t prev_bytes = 0;
+    uint64_t prev_cp = 0;
+    uint64_t prev_bursts = 0;
+
     progress_store(c, spdb_md_phase::data, 0, 0, 0, 0, 0);
 
     for (;;) {
@@ -696,6 +717,7 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
         if (!send_burst(c, first, chunks, n))
             return fail(c, md::status::tx_error, seq, acked, frames, bytes,
                         retrans);
+        ++bursts;
         last_seq = seq - 1;
 
         // 缺口优先：补齐了才允许发下一个 burst —— 这是「不再洪泛」的关键。
@@ -707,6 +729,48 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
 
         progress_store(c, spdb_md_phase::data, seq, acked, frames, bytes,
                        retrans);
+
+        // ── 每秒一行「本窗口」增量 ─────────────────────────────────
+        // 累计数看不出「丢包率是否随时间上升」，而这正是 M2c 复跑要回答的：
+        //   · retx% 逐窗口爬升 → 有个资源在耗尽（接收端 socket 缓冲 / 描述符 /
+        //     ack 处理不过来），修法是流控而不是重发；
+        //   · retx% 平稳在某个值 → 每帧独立的固定丢包概率，修法在驱动/线缆。
+        // `burst` 与 `cp`（checkpoint 轮数）同时给出：正常时两者都 ≈ 窗口内
+        // 的 burst 数；cp 远大于 burst = 每个洞都多花了几轮 ACK，即 ack 侧变慢。
+        const uint64_t now_us = c.plat->now_us(c.plat->ctx);
+        if (now_us - log_prev_us >= kProgressLogIntervalUs) {
+            const uint64_t dt_us = now_us - log_prev_us;
+            const uint64_t w_frames = frames - prev_frames;
+            const uint64_t w_retx = retrans - prev_retrans;
+            const uint64_t w_bytes = bytes - prev_bytes;
+            const uint64_t pct = (w_frames != 0) ? (w_retx * 100ull / w_frames) : 0;
+            const uint64_t kbs = (dt_us != 0) ? (w_bytes * 1000ull / dt_us) : 0;
+            const uint64_t ls = (seq == 0) ? 0 : (seq - 1);
+            const uint64_t lag = (acked < ls) ? (ls - acked) : 0;
+            if (c.plat->log != nullptr)
+                c.plat->log(c.plat->ctx,
+                            "memdump: t=%lums win=%lums burst=%lu frames=%lu "
+                            "retx=%lu (%lu%%) uniq=%lu rate=%luKB/s seq=%lu "
+                            "ack=%lu lag=%lu cp=%lu",
+                            (unsigned long)((now_us - c.t0_us) / 1000ull),
+                            (unsigned long)(dt_us / 1000ull),
+                            (unsigned long)(bursts - prev_bursts),
+                            (unsigned long)w_frames,
+                            (unsigned long)w_retx,
+                            (unsigned long)pct,
+                            (unsigned long)(w_frames - w_retx),
+                            (unsigned long)kbs,
+                            (unsigned long)ls,
+                            (unsigned long)acked,
+                            (unsigned long)lag,
+                            (unsigned long)(c.cp_rounds - prev_cp));
+            log_prev_us = now_us;
+            prev_frames = frames;
+            prev_retrans = retrans;
+            prev_bytes = bytes;
+            prev_cp = c.cp_rounds;
+            prev_bursts = bursts;
+        }
     }
 
     // 走到这里 = 所有帧都发完，且每轮退出时 cum 都已越过当时的 last_seq。
