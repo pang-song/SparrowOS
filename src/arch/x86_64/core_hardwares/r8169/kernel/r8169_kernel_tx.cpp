@@ -76,6 +76,7 @@ struct tx_ring_state {
     volatile uint64_t not_contig;
     volatile uint64_t doorbells;
     volatile uint64_t bad_len;
+    volatile uint64_t last_pa;       ///< 最近提交帧的物理地址（诊断 >4G/DAC）
     volatile uint32_t ready;
 };
 
@@ -113,6 +114,7 @@ void tx_reset()
     __atomic_store_n(&g_tx.not_contig, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.doorbells, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.bad_len, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.last_pa, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.ready, 1u, __ATOMIC_RELEASE);
 }
 
@@ -229,6 +231,7 @@ loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
     }
 
     // ── 门铃（单帧一次；8168 的"连续提交门铃丢失" quirk 留到高吞吐再补）──
+    __atomic_store_n(&g_tx.last_pa, static_cast<uint64_t>(pa), __ATOMIC_RELAXED);
     ctl->w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
     __atomic_add_fetch(&g_tx.submitted, 1ull, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_tx.doorbells, 1ull, __ATOMIC_RELAXED);
@@ -328,6 +331,7 @@ tx_stats tx_current()
     s.dirty_seq = __atomic_load_n(&g_tx.dirty, __ATOMIC_RELAXED);
     s.in_flight = static_cast<uint32_t>(s.cur_seq - s.dirty_seq);
     s.ready = __atomic_load_n(&g_tx.ready, __ATOMIC_ACQUIRE);
+    s.last_pa = __atomic_load_n(&g_tx.last_pa, __ATOMIC_RELAXED);
     return s;
 }
 

@@ -67,6 +67,7 @@ struct tx_stats {
     uint64_t bad_len = 0;
     uint64_t cur_seq = 0;       ///< 已提交尾（单调序号）
     uint64_t dirty_seq = 0;     ///< MAC 已消费头（单调序号）
+    uint64_t last_pa = 0;       ///< 最近一次提交的帧物理地址（查 >4G / DAC 用）
     uint32_t in_flight = 0;     ///< cur_seq - dirty_seq
     uint32_t ready = 0;
 };

@@ -35,6 +35,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_l2.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_isr.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
@@ -161,6 +162,22 @@ void log_ring_push(const char* s, uint32_t n)
     __atomic_store_n(&g_log_head, head + 1ull, __ATOMIC_RELEASE);
 }
 
+/// 把一行格式化后压进文本环（不落 platform.log）。
+void log_ring_printf(const char* fmt, ...)
+{
+    char tmp[192];
+    va_list ap;
+    va_start(ap, fmt);
+    const uint64_t packed =
+        klog::vprintkv2(fmt, ap, tmp, static_cast<uint32_t>(sizeof(tmp)));
+    va_end(ap);
+    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+    if (n >= sizeof(tmp))
+        n = sizeof(tmp) - 1u;
+    tmp[n] = '\0';
+    log_ring_push(tmp, n);
+}
+
 void log_cb(void*, const char* fmt, ...)
 {
     char tmp[192];
@@ -175,6 +192,32 @@ void log_cb(void*, const char* fmt, ...)
     tmp[n] = '\0';
     log_ring_push(tmp, n);
     active_platform().log(log_level::info, "%s", tmp);
+
+    // 引擎的逐秒行后面再跟一行 TX/ISR 快照：把「发出去的」和「芯片报的」
+    // 对齐到同一秒。判据：
+    //   · sub/cmp 同步增长、fl 很小   → 提交侧没积压（帧确实交给 MAC 了）；
+    //   · full 涨得快                 → 环满，引擎被自己的描述符挡住；
+    //   · err / st 的 TxDescUnavail   → 芯片报了发送侧异常；
+    //   · pa 落在 >4 GB               → 描述符地址超出 32 位（DAC 没开就会
+    //                                   读错内存，表现为对面 CRC 错 + 静默丢帧）。
+    if (tmp[0] == 'm' && tmp[1] == 'e' && tmp[2] == 'm') {
+        const tx_stats ts = tx_current();
+        const isr_stats& is = isr_current();
+        log_ring_printf("tx| sub=%lu cmp=%lu fl=%lu full=%lu dbell=%lu "
+                        "ncontig=%lu badlen=%lu pa=0x%lx | isr irq=%lu tx=%lu "
+                        "err=%lu oth=%lu stray=%lu st=0x%04x",
+                        (unsigned long)ts.submitted,
+                        (unsigned long)ts.completed, (unsigned long)ts.in_flight,
+                        (unsigned long)ts.full_waits,
+                        (unsigned long)ts.doorbells,
+                        (unsigned long)ts.not_contig,
+                        (unsigned long)ts.bad_len,
+                        (unsigned long)ts.last_pa,
+                        (unsigned long)is.irqs, (unsigned long)is.tx,
+                        (unsigned long)is.tx_err, (unsigned long)is.other,
+                        (unsigned long)is.stray,
+                        static_cast<unsigned>(is.last_status));
+    }
 }
 
 spdb_md_platform make_platform()
