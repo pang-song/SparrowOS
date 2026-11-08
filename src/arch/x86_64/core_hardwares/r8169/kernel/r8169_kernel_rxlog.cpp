@@ -197,12 +197,14 @@ void write_footer(platform& plat, uint32_t idx)
     const uint64_t packed = vformat(
         ftr, (uint32_t)sizeof(ftr),
         "# end_us=%lu status=complete matched=%lu logged=%lu dropped=%lu "
-        "lost=%lu torn=%lu bad=%lu trunc=%lu last_seq=%lu last_n=%lu\n",
+        "lost=%lu torn=%lu bad=%lu trunc=%lu start=%lu cursor=%lu "
+        "last_seq=%lu last_n=%lu\n",
         (unsigned long)ktime::get_microsecond_stamp(),
         (unsigned long)st.matched, (unsigned long)st.logged,
         (unsigned long)b->rx_text[idx].dropped,
         (unsigned long)st.lost, (unsigned long)st.torn,
         (unsigned long)st.bad, (unsigned long)st.truncated,
+        (unsigned long)st.start_seq, (unsigned long)st.cursor,
         (unsigned long)st.last_seq, (unsigned long)st.last_n);
 
     uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);

@@ -861,18 +861,32 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
         rc = r8169::kernel::rx_worker_stop(plat);
     } else if (tok_is(line->tokens[2], "kick")) {
         rc = r8169::kernel::rx_worker_kick(plat);
+        // kick 只是唤醒 worker；drain 是另一个核上的事。给一个调度窗口，
+        // 让「这次 kick 到底发布了多少帧」能在同一条输出里看见——否则
+        // operator 只能靠猜「帧是不是已经进 L2 了」。
+        kthread_sleep(2000);
     } else {
         out.print(klog::level::ERROR,
                   "[ERROR] r8169 worker: unknown action (start/stop/kick)\n");
         return KURD_t{};
     }
 
+    r8169::kernel::r8169_board* b = r8169::kernel::board();
+    const unsigned long pub = (b != nullptr)
+                                  ? (unsigned long)b->l2.published : 0ul;
+    const unsigned long subs = (unsigned long)r8169::kernel::rx_sub_active_count();
     out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
-              "r8169 worker: %s (rc=0x%lx) active=%u tid=%lu faults=0x%x\n",
+              "r8169 worker: %s (rc=0x%lx) active=%u tid=%lu faults=0x%x "
+              "l2_published=%lu sub_active=%lu\n",
               rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
               r8169::kernel::rx_worker_active() ? 1u : 0u,
               (unsigned long)r8169::kernel::rx_worker_tid(),
-              r8169::kernel::rx_worker_faults());
+              r8169::kernel::rx_worker_faults(), pub, subs);
+    if (rc == 0 && subs == 0 && pub != 0) {
+        out.print(klog::level::WARNING,
+                  "r8169 worker kick: 当前没有订阅者，这 %lu 条事件只留在 L2 环里；"
+                  "先 `r8169 sub start` 再发包/踢\n", pub);
+    }
     return KURD_t{};
 }
 
@@ -942,13 +956,15 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
             out.print(klog::level::INFO,
                       "sub[%u] %s: tid=%lu ready=%u alive=%u matched=%lu "
                       "logged=%lu drop=%lu lost=%lu torn=%lu bad=%lu trunc=%lu "
-                      "last_seq=%lu last_n=%lu max_block_us=%lu\n",
+                      "start=%lu cursor=%lu last_seq=%lu last_n=%lu "
+                      "max_block_us=%lu\n",
                       (unsigned)i, name,
                       (unsigned long)st.tid, (unsigned)st.ready,
                       (unsigned)st.alive, (unsigned long)st.matched,
                       (unsigned long)st.logged, (unsigned long)ring.dropped,
                       (unsigned long)st.lost, (unsigned long)st.torn,
                       (unsigned long)st.bad, (unsigned long)st.truncated,
+                      (unsigned long)st.start_seq, (unsigned long)st.cursor,
                       (unsigned long)st.last_seq, (unsigned long)st.last_n,
                       (unsigned long)st.max_block_us);
 
@@ -1009,6 +1025,26 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
                   (unsigned long)logged_total,
                   (unsigned long)lost_total,
                   (unsigned long)torn_total);
+
+        // delta != 0 有两种成因，日志要能直接区分，不让人去猜：
+        //   · 订阅者还没跑完最后一批 → 再等一下、再跑一次 stats；
+        //   · 事件是在订阅者 start 之前发布的（cursor 一开始就等于 published）
+        //     → 跳过的历史不会补发，需要重新发包 + kick。
+        if (delta != 0) {
+            const uint64_t start0 =
+                __atomic_load_n(&b->subs[0].start_seq, __ATOMIC_RELAXED);
+            if (start0 != 0 && matched_total == 0) {
+                out.print(klog::level::WARNING,
+                          "balance: 未消费的事件都在 sub start 之前发布"
+                          "（start=%lu）——订阅者不追溯历史；"
+                          "请重新发包后再 `r8169 worker kick`\n",
+                          (unsigned long)start0);
+            } else {
+                out.print(klog::level::WARNING,
+                          "balance: delta 非 0 可能是订阅者还没处理完——"
+                          "稍等再跑一次 `r8169 sub stats`\n");
+            }
+        }
         return KURD_t{};
     }
 

@@ -1356,6 +1356,12 @@ r8169 offline
 ```
 
 - `sub start` 要求 `worker` 已启动；重复 start 拒绝；
+- **订阅者不追溯历史**：`sub start` 时把 cursor 对齐到当前 `published`，
+  此前已发布的帧不会补发。每个订阅者把 `start / cursor` 记进观测槽，
+  `sub stats` / footer 都打印，用来一眼区分「没收到」和「启动前就发完了」；
+- `worker kick` 打印 `l2_published` 与 `sub_active`：`sub_active=0` 时踢出来的
+  事件只留在环里，没有消费者（实测踩坑：先 kick 后 start → 四个订阅者
+  全部 `matched=0` 而 `published=70`）；
 - `worker stop` 在订阅者活着时拒绝（先 `sub stop`）；
 - `board off` 在 worker 或订阅者活着时拒绝；
 - `offline` 顺序：先停订阅者 → 停 worker → 拆 MSI-X → 还环；

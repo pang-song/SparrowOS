@@ -48,6 +48,8 @@ struct rx_sub_state {
     volatile uint64_t tid = 0;       ///< 0 = 未启动
     volatile uint32_t ready = 0;     ///< 已把 cursor 对齐到当前 published
     volatile uint32_t alive = 0;     ///< 线程仍在循环里
+    volatile uint64_t start_seq = 0; ///< 启动时对齐到的 published（之前的事件被跳过）
+    volatile uint64_t cursor = 0;    ///< 已经读到的 published 位置（= 消费进度）
     volatile uint64_t matched = 0;   ///< EtherType 命中的事件数
     volatile uint64_t logged = 0;    ///< 成功写进文本环的行数
     volatile uint64_t lost = 0;      ///< L2 环被套圈跳过的条数

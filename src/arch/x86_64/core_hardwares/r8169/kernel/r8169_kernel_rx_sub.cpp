@@ -196,7 +196,11 @@ KURD_t rx_sub_entry(void* arg)
     const uint16_t filter = kRxSubEtherTypes[idx];
 
     // 跳过启动前的积压：订阅者只看它 ready 之后发布的事件。
+    // `start_seq`/`cursor` 都记进观测槽——启动前 kick 过的帧会在这里留下
+    // “start_seq = published、matched = 0”的指纹，正是本次实机踩到的形态。
     uint64_t cursor = __atomic_load_n(&l2.published, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&st.start_seq, cursor, __ATOMIC_RELAXED);
+    __atomic_store_n(&st.cursor, cursor, __ATOMIC_RELAXED);
     __atomic_store_n(&st.ready, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&st.alive, 1u, __ATOMIC_RELEASE);
 
@@ -215,6 +219,8 @@ KURD_t rx_sub_entry(void* arg)
                 __atomic_add_fetch(&st.lost, rr.lost, __ATOMIC_RELAXED);
             if (rr.torn != 0)
                 __atomic_add_fetch(&st.torn, rr.torn, __ATOMIC_RELAXED);
+            // 每批都报进度：stats 里 cursor vs published 一眼看出订阅者是否跟上。
+            __atomic_store_n(&st.cursor, cursor, __ATOMIC_RELAXED);
             if (rr.n == 0)
                 break;
 
@@ -311,11 +317,12 @@ bool reap_all(platform& plat, bool verbose)
         if (verbose) {
             plat.log(log_level::info,
                      "sub[%u] %s: reaped tid=%lu matched=%lu logged=%lu "
-                     "lost=%lu torn=%lu drop=%lu",
+                     "lost=%lu torn=%lu drop=%lu start=%lu cursor=%lu",
                      i, rx_sub_name(i), (unsigned long)tid,
                      (unsigned long)st.matched, (unsigned long)st.logged,
                      (unsigned long)st.lost, (unsigned long)st.torn,
-                     (unsigned long)b->rx_text[i].dropped);
+                     (unsigned long)b->rx_text[i].dropped,
+                     (unsigned long)st.start_seq, (unsigned long)st.cursor);
         }
     }
     if (ok)
@@ -386,6 +393,8 @@ loc_code_t rx_sub_start(platform& plat)
     for (uint32_t i = 0; i < kRxSubCount; ++i) {
         rx_sub_state& st = b->subs[i];
         st.tid = 0;
+        st.start_seq = 0;
+        st.cursor = 0;
         st.ready = 0;
         st.alive = 0;
         st.matched = 0;
@@ -455,8 +464,20 @@ loc_code_t rx_sub_start(platform& plat)
         kthread_sleep(kPollSliceUs);
     }
 
-    plat.log(log_level::info,
-             "sub: 4/4 ready (ipv4/ipv6/arp/spdb) — 等 worker kick 或多播流量");
+    // 启动前已经发布的事件会被 cursor 跳过（订阅者不追溯历史）。把这件事
+    // 明说出来：实机最容易踩的坑就是「先 kick、后 start」，此时四个订阅者
+    // 全部 matched=0 而 published 早已非 0，光看 counters 很难判断。
+    const uint64_t start_seq =
+        __atomic_load_n(&b->subs[0].start_seq, __ATOMIC_RELAXED);
+    if (start_seq != 0) {
+        plat.log(log_level::warn,
+                 "sub: 4/4 ready — 跳过启动前已发布的 %lu 条事件；"
+                 "要观测新帧请现在再发一包并 `r8169 worker kick`",
+                 (unsigned long)start_seq);
+    } else {
+        plat.log(log_level::info,
+                 "sub: 4/4 ready (ipv4/ipv6/arp/spdb) — 等 worker kick 或多播流量");
+    }
 
     // 落盘是观测面，不是测试前提：卷不可用时 log=disabled，测试照跑。
     (void)rxlog_begin(plat);
