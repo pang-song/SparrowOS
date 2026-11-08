@@ -2,6 +2,7 @@
 #include "memory/all_pages_arr.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/AddresSpace.h"
+#include "boot/panic_v2.h"
 #include "util/OS_utils.h"
 #include <cstring>
 
@@ -110,8 +111,18 @@ bool kpoolmemmgr_t::HCB_v2::bitmap_test(uint64_t bit_idx) const
     return (*word >> (bit_idx % 64)) & 1ULL;
 }
 
+// ── 一个字内的掩码 ────────────────────────────────────────────────
+// batch == 64 时必须单独给 ~0ull：`1ULL << 64` 是 UB，x86-64 的 shl 按 64
+// 取模（实际移 0 位），于是 (1-1) = 0，mask 归零 —— 整字被静默跳过。
+// 2026-11-08 的事故复盘见 Docs/Debug/BUG_kpool_bitmap_shift64_silent_skip.md。
+inline uint64_t batch_mask(uint64_t batch, uint64_t bi)
+{
+    return (batch == 64) ? ~0ull : (((1ull << batch) - 1ull) << bi);
+}
+
 void kpoolmemmgr_t::HCB_v2::bitmap_set(uint64_t bit_idx, uint64_t count)
 {
+    if (count == 0) return;
     uint64_t* words = (uint64_t*)bitmap_va_;
     uint64_t end = bit_idx + count;
     for (uint64_t i = bit_idx; i < end; ) {
@@ -119,14 +130,14 @@ void kpoolmemmgr_t::HCB_v2::bitmap_set(uint64_t bit_idx, uint64_t count)
         uint64_t bi = i % 64;
         uint64_t batch = end - i;
         if (batch > 64 - bi) batch = 64 - bi;
-        uint64_t mask = ((1ULL << batch) - 1) << bi;
-        words[wi] |= mask;
+        words[wi] |= batch_mask(batch, bi);
         i += batch;
     }
 }
 
 void kpoolmemmgr_t::HCB_v2::bitmap_clear(uint64_t bit_idx, uint64_t count)
 {
+    if (count == 0) return;
     uint64_t* words = (uint64_t*)bitmap_va_;
     uint64_t end = bit_idx + count;
     for (uint64_t i = bit_idx; i < end; ) {
@@ -134,8 +145,7 @@ void kpoolmemmgr_t::HCB_v2::bitmap_clear(uint64_t bit_idx, uint64_t count)
         uint64_t bi = i % 64;
         uint64_t batch = end - i;
         if (batch > 64 - bi) batch = 64 - bi;
-        uint64_t mask = ((1ULL << batch) - 1) << bi;
-        words[wi] &= ~mask;
+        words[wi] &= ~batch_mask(batch, bi);
         i += batch;
     }
 }
@@ -556,6 +566,19 @@ KURD_t kpoolmemmgr_t::HCB_v2::alloc(void*& addr, uint32_t size, alloc_flags_t fl
 
     // Mark full run (align_pad + data) in bitmap
     uint32_t total_use = align_pad + need_bits;
+
+    // 安全网：目标 run 必须整段为 0。位图一旦与账本分叉（历史上 `batch == 64`
+    // 的 mask 归零导致中段从未置位，见 Docs/Debug/BUG_kpool_bitmap_shift64_silent_skip.md），
+    // 这里会在"第一次重复发放"就地炸掉，而不是等两个主人互相写烂之后再 #GP。
+    for (uint64_t k = 0; k < total_use; ++k) {
+        if (bitmap_test(out_idx + k)) {
+            panic_v2(nullptr,
+                     "kpool: run not free (idx=%lu k=%lu size=%u) — bitmap drift",
+                     (unsigned long)out_idx, (unsigned long)k,
+                     (unsigned)size);
+        }
+    }
+
     bitmap_set(out_idx, total_use);
 
     // Update scan cache

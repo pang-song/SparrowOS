@@ -324,6 +324,24 @@ run_spdb_memdump_drop: spdb_memdump_host
 .PHONY: run_spdb_memdump run_spdb_memdump_drop
 
 # ────────────────────────────────────────────────────────────────
+# kpool_bitmap_test — kpool 位图"整段置位/清位"的宿主回归
+#   被测：../memory/kpoolmemmgr_HCBv2.cpp（与 kernel.elf 同一份源，-DTEST_MODE）
+#   历史：batch==64 时 (1ULL<<64) 是 UB，mask 归零，整字被静默跳过 →
+#         180KB 的画板在位图里只剩首 2 位 + 尾 50 位 →
+#         allocator 把活内存又发一次 → TX 等待队列节点被覆盖 → #GP。
+#         复盘：Docs/Debug/BUG_kpool_bitmap_shift64_silent_skip.md
+# ────────────────────────────────────────────────────────────────
+KPOOL_BITMAP_SRCS = ../memory/kpoolmemmgr_HCBv2.cpp ../os_error_definitions.cpp
+kpool_bitmap_test: kpool_bitmap_test.cpp $(KPOOL_BITMAP_SRCS)
+	$(CXX) $(KPOOL_FLAGS) -ffunction-sections -fdata-sections \
+	    -o $@ $^ -Wl,--gc-sections
+
+run_kpool_bitmap: kpool_bitmap_test
+	./kpool_bitmap_test
+
+.PHONY: run_kpool_bitmap
+
+# ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
 #   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md
