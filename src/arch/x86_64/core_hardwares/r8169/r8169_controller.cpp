@@ -157,7 +157,7 @@ loc_code_t controller::bus_master_enable()
     return 0;
 }
 
-loc_code_t controller::tx_setup()
+loc_code_t controller::tx_setup(bool with_frame_buffer)
 {
     if (!usable()) return SRC_LOC();
     if (tx_ring_.valid() || tx_frame_.valid()) {
@@ -168,11 +168,13 @@ loc_code_t controller::tx_setup()
     tx_ring_ = plat_.dma_alloc(kTxRingBytes, 4096);
     if (!tx_ring_.valid()) return SRC_LOC();
 
-    tx_frame_ = plat_.dma_alloc(kTxFrameBytes, 8);
-    if (!tx_frame_.valid()) {
-        plat_.dma_free(tx_ring_);
-        tx_ring_ = dma_buffer{};
-        return SRC_LOC();
+    if (with_frame_buffer) {
+        tx_frame_ = plat_.dma_alloc(kTxFrameBytes, 8);
+        if (!tx_frame_.valid()) {
+            plat_.dma_free(tx_ring_);
+            tx_ring_ = dma_buffer{};
+            return SRC_LOC();
+        }
     }
 
     tx_desc_ = static_cast<tx_desc*>(tx_ring_.va);
@@ -184,13 +186,22 @@ loc_code_t controller::tx_setup()
     tx_cur_ = 0;
     tx_frames_sent_ = 0;
 
-    plat_.log(log_level::info,
-              "tx: ring %u desc x 16B @pa=0x%lx (align 4096), frame buf "
-              "0x%lx bytes @pa=0x%lx",
-              static_cast<unsigned>(kTxDescCount),
-              static_cast<unsigned long>(tx_ring_.pa),
-              static_cast<unsigned long>(tx_frame_.bytes),
-              static_cast<unsigned long>(tx_frame_.pa));
+    if (with_frame_buffer) {
+        plat_.log(log_level::info,
+                  "tx: ring %u desc x 16B @pa=0x%lx (align 4096), frame buf "
+                  "0x%lx bytes @pa=0x%lx",
+                  static_cast<unsigned>(kTxDescCount),
+                  static_cast<unsigned long>(tx_ring_.pa),
+                  static_cast<unsigned long>(tx_frame_.bytes),
+                  static_cast<unsigned long>(tx_frame_.pa));
+    } else {
+        // kernel 零拷贝路径：帧缓冲由调用方持有，没有 bounce 页。
+        plat_.log(log_level::info,
+                  "tx: ring %u desc x 16B @pa=0x%lx (align 4096), no frame buf "
+                  "(zero-copy: caller's buffer is the DMA source)",
+                  static_cast<unsigned>(kTxDescCount),
+                  static_cast<unsigned long>(tx_ring_.pa));
+    }
     return 0;
 }
 

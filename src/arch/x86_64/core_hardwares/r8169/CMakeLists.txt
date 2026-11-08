@@ -58,6 +58,9 @@ set(r8169_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rx_sub.cpp    # 四个 RX 订阅者（M1a）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rxlog.cpp     # 每类纯文本落盘（M1a）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rx.cpp       # rx_worker 骨架（M0.4）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_tx.cpp       # TX 通道（M2a：零拷贝 + per-entry waitq）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_icmp.cpp     # ICMP echo 载荷（M2a 首个 TX 用例）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_fullup.cpp   # 完全体 bring-up（M2a）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kshell_commands.cpp # kshell `r8169`
 )
 

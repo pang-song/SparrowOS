@@ -36,6 +36,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_bring_up.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
@@ -119,6 +120,7 @@ void teardown_all(platform& plat)
             off_intrstatus = ctl.r16(R::IntrStatus);
         }
         rx_at().release();          // 归还 RX 环/缓冲
+        tx_teardown();              // TX token 归 FREE（先于环释放）
         ctl.tx_release();           // 归还 TX 环/帧缓冲（并把 ctor 的 Command 写回）
 
         phy_at().~phy();
@@ -296,6 +298,8 @@ loc_code_t online(const pcie_cfg::bdf_t& bdf, const online_opts& opts)
     bp.rx_name = "base";
     bp.link_timeout_ms = 8000;
     bp.tag = "online";
+    // kernel 世界走零拷贝：不分配 16 KiB bounce 页，帧缓冲归提交方。
+    bp.tx_frame_buffer = false;
 
     const bring_up_result br = bring_up(plat, ctl, rx, p, bp);
     g_ctx.touched = br.touched;
@@ -310,10 +314,14 @@ loc_code_t online(const pcie_cfg::bdf_t& bdf, const online_opts& opts)
     ctl.w16(R::IntrMask, 0x0000);
     ctl.w16(R::IntrStatus, 0xFFFF);
 
+    // TX 通道：环已由 bring_up→tx_start 编程好，这里只清 kernel 层的
+    // token/游标（描述符内容由 tx_submit 逐帧写）。
+    tx_reset();
+
     g_ctx.st = driver_state::online_poll;
     plat.log(log_level::info,
              "online: state=ONLINE_POLL intr=0 link=1 fw=1 "
-             "(arm: IntrMask=0x0000 IntrStatus=0xFFFF)");
+             "(arm: IntrMask=0x0000 IntrStatus=0xFFFF; tx zero-copy ready)");
     return 0;
 }
 

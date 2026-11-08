@@ -6,9 +6,11 @@
 #  error "r8169 kernel-only header included outside kernel layer"
 #endif
 /**
- * r8169_kernel_isr.h — 唯一中断向量的处理体（M1b：先 TX，后 RX）
+ * r8169_kernel_isr.h — 唯一中断向量的处理体（M2a：先 TX，后 RX）
  *
- * 本跳只有 RX 一个事件源；TX 完成段留好位置，等 TX 通道落地再接。
+ * 两个事件源共用这一条向量：TX 完成与 RX 到达。TX 段无条件扫
+ * `dirty..cur`；RX 段只敲门铃。顺序先 TX 后 RX（短活在前，且 RX 的
+ * 门铃可能引起一次调度）。
  *
  * 为什么 ISR 里只做门铃、不做收包
  * -----------------------------
@@ -38,15 +40,21 @@ namespace r8169 {
 namespace kernel {
 
 /// 本跳放开的芯片侧中断位（`IntrMask`）。
-/// 不含 `TxOK` / `TxErr`：TX 通道还没有，开了也只会进 stray 计数。
 constexpr uint16_t kRxIntrMask =
     static_cast<uint16_t>(defs::RxOK | defs::RxErr |
                           defs::RxOverflow | defs::RxFIFOOver);
+
+/// TX 完成组（M2a）。`TxErr` 只用于计数与诊断，不单独拿它做完成判据
+/// （完成判据是描述符 OWN 清，见 `r8169_kernel_tx.cpp`）。
+constexpr uint16_t kTxIntrMask =
+    static_cast<uint16_t>(defs::TxOK | defs::TxErr);
 
 /// ISR 观测计数（单写者 = 该向量的 CPU；kshell 只读快照）。
 struct isr_stats {
     volatile uint64_t irqs;        ///< 读到非零 IntrStatus 并处理过的次数
     volatile uint64_t rx;          ///< RX 位命中次数（= rx_doorbell_ring 次数）
+    volatile uint64_t tx;          ///< TX 位命中次数（= 完成中断次数）
+    volatile uint64_t tx_err;      ///< 其中 IntrStatus.TxErr 置位的次数
     volatile uint64_t link;        ///< LinkChg 次数（位没使能，正常恒 0）
     volatile uint64_t other;       ///< 读到但没处理的位（诊断用）
     volatile uint64_t stray;       ///< 进来了但没有一个可处理位

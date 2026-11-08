@@ -142,7 +142,11 @@ public:
     loc_code_t bus_master_enable();
 
     /// 分配环 + 帧缓冲并清零描述符；失败 → SRC_LOC()（不会留下半套分配）。
-    loc_code_t tx_setup();
+    ///
+    /// @param with_frame_buffer  false = 只分配描述符环（kernel 零拷贝路径：
+    ///        帧缓冲由调用方提供，不需要 16 KiB 的 bounce 页）。此时
+    ///        `send_frame()` 不可用（它依赖那块页），提交走 kernel TX 通道。
+    loc_code_t tx_setup(bool with_frame_buffer = true);
 
     /// 编程 TSAD / ChipCmd / TxConfig（见上方顺序）。失败 → SRC_LOC()。
     loc_code_t tx_start();
@@ -191,6 +195,13 @@ public:
     /// 环容量（描述符个数）与帧缓冲容量，供日志/断言。
     static uint32_t tx_ring_descriptors() { return kTxDescCount; }
     static uint32_t tx_frame_bytes() { return kTxFrameBytes; }
+
+    /// 环基地址（kernel 零拷贝路径写描述符用）。
+    ///
+    /// 所有权不变：环仍归 controller，`tx_release()` 归还；kernel 层只是
+    /// 在 bring-up 之后借这块 4 KiB 写 opts1/opts2/addr。返回 nullptr =
+    /// `tx_setup()` 尚未成功。
+    tx_desc* tx_ring_descs() const { return tx_desc_; }
 
     // ── 寄存器访问（供实验/后续 TX 路径用；宽度按自然宽度）──────────
     uint8_t  r8(uint32_t off) const;

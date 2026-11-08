@@ -78,7 +78,7 @@ bring_up_result bring_up(platform& plat, controller& ctl, rx_ring& rx, phy& p,
         plat.log(log_level::error, "%s: bus_master_enable failed", tag);
         return out;
     }
-    if (ctl.tx_setup() != 0) {
+    if (ctl.tx_setup(params.tx_frame_buffer) != 0) {
         plat.log(log_level::error, "%s: tx_setup failed", tag);
         return out;
     }

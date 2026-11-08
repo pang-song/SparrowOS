@@ -18,6 +18,7 @@
  * 抢 DMA、改 Command、让链路 down/up 一次，恢复审核只需把常量改回 true。
  */
 #include "Scheduler/kthread_abi.h"       /* kthread_sleep（sub stats 采样前让出） */
+#include "ktime.h"                       /* ktime::get_microsecond_stamp */
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
 #include "log/exec_log_slice.h"
@@ -32,11 +33,13 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_isr.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_icmp.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rxlog.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
@@ -164,6 +167,77 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
     out->bus = (uint8_t)bus;
     out->dev = (uint8_t)dev;
     out->func = (uint8_t)func;
+    return true;
+}
+
+// ── MAC / IPv4 / 十进制解析（M2a 的 `tx ping` 用）─────────────────
+
+/// "aa:bb:cc:dd:ee:ff" 或 "aa-bb-..."（6 段十六进制，1..2 位）。
+bool parse_mac(const token_t& t, uint8_t out[6])
+{
+    if (out == nullptr)
+        return false;
+    size_t start = 0;
+    uint32_t part = 0;
+    for (size_t i = 0; i <= t.len; ++i) {
+        const bool sep = (i == t.len) || t.str[i] == ':' || t.str[i] == '-';
+        if (!sep)
+            continue;
+        if (part >= 6)
+            return false;
+        uint32_t v = 0;
+        if (!parse_hex_span(t.str + start, i - start, &v) || v > 0xFFu)
+            return false;
+        out[part++] = (uint8_t)v;
+        start = i + 1;
+    }
+    return part == 6;
+}
+
+/// 点分十进制 IPv4 → 主机字节序。
+bool parse_ipv4(const token_t& t, uint32_t* out)
+{
+    if (out == nullptr)
+        return false;
+    uint32_t v = 0;
+    uint32_t part = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= t.len; ++i) {
+        const bool sep = (i == t.len) || t.str[i] == '.';
+        if (!sep)
+            continue;
+        if (part >= 4 || i == start || (i - start) > 3)
+            return false;
+        uint32_t octet = 0;
+        for (size_t k = start; k < i; ++k) {
+            const char c = t.str[k];
+            if (c < '0' || c > '9')
+                return false;
+            octet = octet * 10u + (uint32_t)(c - '0');
+        }
+        if (octet > 255u)
+            return false;
+        v = (v << 8) | octet;
+        ++part;
+        start = i + 1;
+    }
+    *out = v;
+    return part == 4;
+}
+
+/// 十进制无符号整数（0..0x7FFFFFFF）。
+bool parse_u32_dec(const token_t& t, uint32_t* out)
+{
+    if (out == nullptr || t.len == 0 || t.len > 9)
+        return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < t.len; ++i) {
+        const char c = t.str[i];
+        if (c < '0' || c > '9')
+            return false;
+        v = v * 10u + (uint32_t)(c - '0');
+    }
+    *out = v;
     return true;
 }
 
@@ -598,12 +672,15 @@ void print_usage(exec_log_slice& out)
     out.print(klog::level::ERROR,
               "[ERROR] Usage:\n"
               "          r8169 poll_test <BDF>     first-hop poll test (bye on exit)\n"
-              "          r8169 online <BDF> [intr]  bring device up (keeps it up)\n"
+              "          r8169 online <BDF> [bare]  full bring-up: online+board+worker\n"
+              "                                    +4 sub+msix on+arm (bare=仅 online)\n"
               "          r8169 offline            bring it down + free resources\n"
-              "          r8169 msix on|arm|off    MSI-X pipeline; arm = RX 中断门铃（M1b）\n"
+              "          r8169 msix on|arm|off    MSI-X pipeline; arm = RX|TX 事件源（M2a）\n"
               "          r8169 board on|off|dump  shared board (heap object, M0.4)\n"
-              "          r8169 worker start|stop rx_worker（M1b：ISR 敲铃，无手工 kick）\n"
+              "          r8169 worker start|stop rx_worker（ISR 敲铃，无手工 kick）\n"
               "          r8169 sub start|stats|stop   4 RX subscribers (M1a)\n"
+              "          r8169 tx ping <dmac> <sip> <dip> [count] [gap_ms] [payload]\n"
+              "          r8169 tx stats           TX 通道计数（零拷贝 + per-entry waitq）\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
 
@@ -652,25 +729,30 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
-    r8169::kernel::online_opts opts{};
-    if (line->token_count >= 4) {
-        if (!tok_is(line->tokens[3], "intr")) {
+    // 默认「完全体」：online + board + worker + 4 sub + msix on + arm。
+    // `bare` 退回 M1 的单步世界（只把设备拉起来），调试顺序问题时才用。
+    bool bare = false;
+    for (uint32_t i = 3; i < line->token_count; ++i) {
+        if (tok_is(line->tokens[i], "bare")) {
+            bare = true;
+        } else {
             out.print(klog::level::ERROR,
-                      "[ERROR] r8169 online: unknown option (only `intr`)\n");
+                      "[ERROR] r8169 online: unknown option (only `bare`)\n");
             return KURD_t{};
         }
-        opts.init_interrupts = true;
     }
 
-    if (!confirm_r8169("r8169 online"))
+    if (!confirm_r8169(bare ? "r8169 online (bare)" : "r8169 online (full)"))
         return KURD_t{};
 
     r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
     sink_scope scope(plat, out);
 
-    const loc_code_t rc = r8169::kernel::online(bdf, opts);
+    const loc_code_t rc = bare ? r8169::kernel::online(bdf, r8169::kernel::online_opts{})
+                               : r8169::kernel::full_up(bdf);
     out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
-              "r8169 online: %s (rc=0x%lx)\n",
+              "r8169 online%s: %s (rc=0x%lx)\n",
+              bare ? " (bare)" : " (full)",
               rc == 0 ? "OK" : "FAILED", (unsigned long)rc);
     return KURD_t{};
 }
@@ -789,13 +871,203 @@ KURD_t do_msix(const line_t* line, exec_log_slice& out)
     const r8169::kernel::isr_stats& isr = r8169::kernel::isr_current();
     out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
               "r8169 msix %s: %s (rc=0x%lx) | dma_live=%lu mmio_live=%lu | "
-              "isr irqs=%lu rx=%lu stray=%lu other=%lu no_ctl=%lu last=0x%04x\n",
+              "isr irqs=%lu tx=%lu rx=%lu stray=%lu other=%lu no_ctl=%lu last=0x%04x\n",
               on ? "on" : (arm ? "arm" : "off"),
               rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
               (unsigned long)rs.dma_live(), (unsigned long)rs.mmio_live(),
-              (unsigned long)isr.irqs, (unsigned long)isr.rx,
-              (unsigned long)isr.stray, (unsigned long)isr.other,
-              (unsigned long)isr.no_ctl, (unsigned)isr.last_status);
+              (unsigned long)isr.irqs, (unsigned long)isr.tx,
+              (unsigned long)isr.rx, (unsigned long)isr.stray,
+              (unsigned long)isr.other, (unsigned long)isr.no_ctl,
+              (unsigned)isr.last_status);
+    return KURD_t{};
+}
+
+KURD_t do_tx(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage:\n"
+                  "          r8169 tx stats\n"
+                  "          r8169 tx ping <dst-mac> <src-ip> <dst-ip> "
+                  "[count] [interval_ms] [payload_bytes]\n");
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[2], "stats")) {
+        const r8169::kernel::tx_stats s = r8169::kernel::tx_current();
+        const r8169::kernel::isr_stats& isr = r8169::kernel::isr_current();
+        out.print(klog::level::INFO,
+                  "tx: ready=%u cur=%lu dirty=%lu in_flight=%u\n"
+                  "tx: submitted=%lu completed=%lu full_waits=%lu "
+                  "not_contig=%lu bad_len=%lu doorbells=%lu\n"
+                  "tx: irq isr=%lu tx=%lu tx_err=%lu rx=%lu stray=%lu\n",
+                  s.ready ? 1u : 0u,
+                  (unsigned long)s.cur_seq, (unsigned long)s.dirty_seq,
+                  s.in_flight,
+                  (unsigned long)s.submitted, (unsigned long)s.completed,
+                  (unsigned long)s.full_waits, (unsigned long)s.not_contig,
+                  (unsigned long)s.bad_len, (unsigned long)s.doorbells,
+                  (unsigned long)isr.irqs, (unsigned long)isr.tx,
+                  (unsigned long)isr.tx_err, (unsigned long)isr.rx,
+                  (unsigned long)isr.stray);
+        return KURD_t{};
+    }
+
+    if (!tok_is(line->tokens[2], "ping")) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 tx: unknown action (stats / ping)\n");
+        return KURD_t{};
+    }
+
+    if (line->token_count < 6) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 tx ping <dst-mac> <src-ip> <dst-ip> "
+                  "[count] [interval_ms] [payload_bytes]\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::icmp_echo_params p{};
+    if (!parse_mac(line->tokens[3], p.dst_mac)) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 tx ping: bad dst-mac (aa:bb:cc:dd:ee:ff)\n");
+        return KURD_t{};
+    }
+    if (!parse_ipv4(line->tokens[4], &p.src_ip) ||
+        !parse_ipv4(line->tokens[5], &p.dst_ip)) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 tx ping: bad src/dst IPv4 (a.b.c.d)\n");
+        return KURD_t{};
+    }
+
+    uint32_t count = 1;
+    uint32_t interval_ms = 0;
+    uint32_t payload = 32;
+    if (line->token_count >= 7 && !parse_u32_dec(line->tokens[6], &count)) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 tx ping: bad count\n");
+        return KURD_t{};
+    }
+    if (line->token_count >= 8 && !parse_u32_dec(line->tokens[7], &interval_ms)) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 tx ping: bad interval_ms\n");
+        return KURD_t{};
+    }
+    if (line->token_count >= 9 && !parse_u32_dec(line->tokens[8], &payload)) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 tx ping: bad payload\n");
+        return KURD_t{};
+    }
+    if (count == 0 || count > 1000) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 tx ping: count 1..1000\n");
+        return KURD_t{};
+    }
+    if (interval_ms > 60000) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 tx ping: interval_ms 0..60000\n");
+        return KURD_t{};
+    }
+    if (payload > 1400) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 tx ping: payload 0..1400\n");
+        return KURD_t{};
+    }
+
+    if (r8169::kernel::state() != r8169::kernel::driver_state::online_poll) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 tx ping: device offline — run `r8169 online` first\n");
+        return KURD_t{};
+    }
+    // 没有 arm 就没有 TX 完成中断，`tx_wait` 会永久阻塞（本原语无超时）。
+    // 与其让 kshell 挂死，不如在入口说清楚。
+    if (!r8169::kernel::msix_armed()) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 tx ping: MSI-X 未 arm（无完成中断）— "
+                  "先 `r8169 online <BDF>` 或 `r8169 msix on` + `r8169 msix arm`\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    r8169::controller* ctl = r8169::kernel::online_controller();
+    if (ctl == nullptr) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 tx ping: no controller\n");
+        return KURD_t{};
+    }
+    uint8_t src_mac[6];
+    mac_from_regs(ctl->r32(R::MAC0), ctl->r32(R::MAC4), src_mac);
+    for (uint32_t i = 0; i < 6; ++i)
+        p.src_mac[i] = src_mac[i];
+
+    p.id = 0x5350;              // 'SP'：对端回包会原样带回
+    p.payload_bytes = payload;
+
+    uint8_t* frame = r8169::kernel::icmp_static_frame();
+    uint32_t sent = 0;
+    uint32_t failed = 0;
+
+    out.print(klog::level::INFO,
+              "tx ping: dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x "
+              "count=%lu interval=%lu ms payload=%lu\n",
+              p.dst_mac[0], p.dst_mac[1], p.dst_mac[2],
+              p.dst_mac[3], p.dst_mac[4], p.dst_mac[5],
+              p.src_mac[0], p.src_mac[1], p.src_mac[2],
+              p.src_mac[3], p.src_mac[4], p.src_mac[5],
+              (unsigned long)count, (unsigned long)interval_ms,
+              (unsigned long)payload);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        p.seq = (uint16_t)(i + 1u);
+        const uint32_t len =
+            r8169::kernel::icmp_build_echo(frame,
+                                           r8169::kernel::icmp_static_capacity(), p);
+        if (len == 0) {
+            out.print(klog::level::ERROR, "[ERROR] tx ping: build failed\n");
+            break;
+        }
+
+        r8169::kernel::tx_cookie cookie{};
+        const uint64_t t0 = ktime::get_microsecond_stamp();
+        loc_code_t rc = r8169::kernel::tx_submit(plat, frame, len, &cookie);
+        const uint64_t t1 = ktime::get_microsecond_stamp();
+        if (rc != 0) {
+            ++failed;
+            out.print(klog::level::ERROR,
+                      "tx ping[%lu]: submit FAILED (rc=0x%lx) seq=%u len=%u\n",
+                      (unsigned long)(i + 1u), (unsigned long)rc,
+                      (unsigned)p.seq, (unsigned)len);
+            break;
+        }
+
+        rc = r8169::kernel::tx_wait(plat, &cookie);
+        const uint64_t t2 = ktime::get_microsecond_stamp();
+        if (rc != 0) {
+            ++failed;
+            out.print(klog::level::ERROR,
+                      "tx ping[%lu]: wait FAILED (rc=0x%lx) entry=%u\n",
+                      (unsigned long)(i + 1u), (unsigned long)rc,
+                      (unsigned)cookie.entry);
+            break;
+        }
+        ++sent;
+
+        // 每帧一行：submit 与 wait 的时间分开，门铃是否被立刻受理一眼可见。
+        out.print(klog::level::INFO,
+                  "tx ping[%lu]: seq=%u len=%u entry=%u submit_us=%lu wait_us=%lu\n",
+                  (unsigned long)(i + 1u), (unsigned)p.seq, (unsigned)len,
+                  (unsigned)cookie.entry,
+                  (unsigned long)(t1 - t0), (unsigned long)(t2 - t1));
+
+        if ((i + 1u) < count && interval_ms != 0)
+            kthread_sleep((uint64_t)interval_ms * 1000ull);
+    }
+
+    const r8169::kernel::tx_stats s = r8169::kernel::tx_current();
+    out.print(sent == count ? klog::level::INFO : klog::level::ERROR,
+              "r8169 tx ping: %s sent=%lu/%lu failed=%lu | cur=%lu dirty=%lu "
+              "submitted=%lu completed=%lu full_waits=%lu not_contig=%lu\n"
+              "     回包应进 ipv4 订阅者；随后跑 `r8169 sub stats` 对账\n",
+              (sent == count) ? "OK" : "FAILED",
+              (unsigned long)sent, (unsigned long)count, (unsigned long)failed,
+              (unsigned long)s.cur_seq, (unsigned long)s.dirty_seq,
+              (unsigned long)s.submitted, (unsigned long)s.completed,
+              (unsigned long)s.full_waits, (unsigned long)s.not_contig);
     return KURD_t{};
 }
 
@@ -1132,16 +1404,18 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_worker(line, out);
     if (tok_is(line->tokens[1], "sub"))
         return do_sub(line, out);
+    if (tok_is(line->tokens[1], "tx"))
+        return do_tx(line, out);
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline / msix / board / worker / sub)\n");
+              "(poll_test / online / offline / msix / board / worker / sub / tx)\n");
     return KURD_t{};
 }
 
 const kshell_v2_cmd_t g_r8169_v2_command_table[] = {
     {"r8169",
-     "RTL8168 <poll_test <BDF> | online <BDF> [intr] | offline>",
+     "RTL8168 <poll_test <BDF> | online <BDF> [bare] | offline | tx ping|stats>",
      cmd_r8169, command_risk_level_t::SAFE, false},
 };
 

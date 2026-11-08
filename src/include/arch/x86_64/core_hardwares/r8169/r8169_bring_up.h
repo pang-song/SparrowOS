@@ -55,6 +55,10 @@ struct bring_up_params {
     const char*       rx_name = "base";    ///< 只用于日志（与 rx_cfg 对应）
     uint32_t          link_timeout_ms = 0; ///< 自协商等链路的预算
     const char*       tag = "bring_up";    ///< 日志前缀（poll_test / online）
+
+    /// false = 不分配 16 KiB bounce 帧缓冲（kernel 零拷贝路径）。见
+    /// `controller::tx_setup(bool)`。
+    bool              tx_frame_buffer = true;
 };
 
 /**

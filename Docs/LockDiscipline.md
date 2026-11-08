@@ -82,6 +82,7 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 | Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock` | `block_if_equal_pointer_draft.md` §二 |
 | NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；`wait_queue.lock` 与 `sq_lock` 不嵌套 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `sink_lock` 独立单锁，临界区内**禁止**再调 printk（同锁自旋死） | `log/printk.h` |
+| r8169 TX | `tx.ring_lock` 独立；与 `tx_entry[].waitq.lock` **不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | `r8169_kernel_tx.cpp` 头注释 |
 | 内存 | **未登记**（见 §八） | — |
 
 > `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
@@ -126,7 +127,7 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
-| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue` + r8169 `rx_waitq` / `l2.waitq`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe / r8169 | 最高（调度链） | 新增 2026-11-06；r8169 两队列补登 2026-11-08 |
+| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue` + r8169 `rx_waitq` / `l2.waitq` / `tx_entry[256].waitq`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe / r8169 | 最高（调度链） | 新增 2026-11-06；r8169 队列补登 2026-11-08；TX entry 队列补登 2026-11-08（M2a） |
 | ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
 | ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
@@ -134,6 +135,7 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 | `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank / SQ 计数器 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结 |
 | `cq_complex::cq_lock` | spinlock | CQ 环状态：head_idx / phase / is_first_time / 计数器 / doorbell 推进；仅 IRQ 路径持有 | NVMe | NVMe 外层（> `sq_lock`） | 新增 2026-11-06（替代搭车的 `wait_queue.qlock`） |
 | r8169 `board.log_lock` | spinlock | 画板日志环（多写者；锁内只 memcpy，不格式化） | r8169 | 最低；不得在其它 r8169 锁内获取 | 新增 2026-11-08 |
+| r8169 `tx.ring_lock` | spinlock | TX 描述符环写入 + `cur/dirty` + `tx_entry.block_token/owner` | r8169 | r8169 内层；**与 `tx_entry[].waitq.lock` 不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | 新增 2026-11-08（M2a） |
 | `printk` `sink_lock` | spinlock | 日志环写入（irq-save） | log | 独立 | 已冻结 |
 | `kcirclebufflogMgr::lock` | spinlock | 环缓冲管理 | log | 待补 | 待登记 |
 | `debug_tmp_ring_buff::lock` | spinlock | 调试暂存环（调用方自取） | debug | 待补 | 待登记 |

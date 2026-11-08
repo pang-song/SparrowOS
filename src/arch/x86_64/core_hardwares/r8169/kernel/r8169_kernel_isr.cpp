@@ -1,13 +1,14 @@
 /**
- * r8169_kernel_isr.cpp — 唯一中断向量的处理体（M1b）
+ * r8169_kernel_isr.cpp — 唯一中断向量的处理体（M2a：先 TX，后 RX）
  *
  * 形状照 NVMe 的 CQ 完成路径：锁内翻谓词 → 出锁 pop/flush。差别只在
  * "完成记录"的来源：NVMe 每个完成带一条 CQE 自带 CID；r8169 没有逐槽
- * 完成记录，一个 TxOK 可能覆盖多条完成，所以 TX 段将来必须扫
- * `dirty..cur`，不能"一个中断处理一个槽"。本跳 TX 通道还没落地，先留空段。
+ * 完成记录，一个 TxOK 可能覆盖多条完成，所以 TX 段**无条件扫**
+ * `dirty..cur`，不能"一个中断处理一个槽"。
  *
  * 本文件只碰静态存储：
  *   · 控制器 → `online_controller()`（静态 placement-new 的对象）；
+ *   · TX 环/entry → `tx_reap_isr()`（BSS）；
  *   · RX 门铃 → `rx_doorbell_ring()`（BSS 里的 seq + waitq）；
  *   · 计数 → 本文件的 `g_isr`。
  * 一个堆指针都不解引用 —— 画板可能已经被 `board_destroy()` 释放。
@@ -17,6 +18,7 @@
 
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 
@@ -49,10 +51,17 @@ uint64_t r8169_isr(interrupt_token_t*)
 
     uint16_t ack = 0;
 
-    // ── ① TX 完成（下一笔接 TX 通道）──────────────────────────
-    //    落地后在这里：扫 dirty..cur → 写 cookie → 翻 token → 逐 entry pop。
-    //    注意：TX 段要**无条件扫**，不能只在 TxOK 置位时扫 —— TxOK 是 W1C
-    //    单 bit，丢一次边沿就会有一批完成没人唤醒。
+    // ── ① TX 完成：**无条件**扫 dirty..cur ───────────────────────
+    //    TxOK 是 W1C 单 bit：不能"只在 TxOK 置位时才扫"。一次边沿丢失
+    //    （或同一次中断被 RX/别的源先 ack 掉）就会有一批完成没人唤醒。
+    //    环空时这段只是几次比较，代价可忽略。
+    tx_reap_isr();
+    if ((st & kTxIntrMask) != 0) {
+        __atomic_add_fetch(&g_isr.tx, 1ull, __ATOMIC_RELAXED);
+        if ((st & D::TxErr) != 0)
+            __atomic_add_fetch(&g_isr.tx_err, 1ull, __ATOMIC_RELAXED);
+        ack |= static_cast<uint16_t>(st & kTxIntrMask);
+    }
 
     // ── ② RX：只敲门铃，环仍归 rx_worker ─────────────────────
     const uint16_t rx = static_cast<uint16_t>(st & kRxIntrMask);

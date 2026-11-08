@@ -429,89 +429,108 @@ for (;;) {
 
 ---
 
-## 6. TX 数据流：submitter 组 + per-slot token
+## 6. TX 数据流：零拷贝 + per-entry 等待队列（M2a 定稿）
+
+> 2026-11-08 第三号裁定（`rx_delivery_draft.md` §0.3）取代早先的
+> 「每槽 16 KiB 专用缓冲 + 批量提交」。本节按**代码现状**写。
 
 ### 6.1 结构
 
 ```cpp
-struct tx_channel {
-    platform* plat;
-    controller* ctl;
-    dma_buffer ring;                 // 256 × 16 B
-    dma_buffer frame[kTxBufCount];   // 每块 16 KiB，支持多帧在飞
-    tx_desc* desc;
-    volatile uint64_t token[256];    // FREE / BUSY / ABORT / 完成码
-    volatile uint64_t free_bufs;     // 帧缓冲池剩余数
-    Ktemplats::locked_list<task*> waitq;
-    spinlock_cpp_t ring_lock;        // cur/dirty/描述符/token/free_bufs
-    uint32_t cur, dirty;
+struct tx_entry {
+    volatile uint64_t block_token;   // FREE / BUSY（等待谓词字）
+    tx_cookie*        owner;         // 在飞时指向调用方 cookie
+    Ktemplats::locked_list<task*> waitq;  // 本条描述符专用队列
+};
+
+struct tx_ring_state {
+    tx_entry entry[256];
+    volatile uint64_t cur;           // 已提交尾（单调）
+    volatile uint64_t dirty;         // MAC 已消费头（单调）
+    spinlock_cpp_t ring_lock;        // desc 写入 + cur/dirty/token/owner
+};
+
+struct tx_cookie {                   // 调用方分配，一帧一个
+    volatile uint64_t done;          // 0=在飞 / 1=完成（等待谓词）
+    volatile uint64_t status;        // 完成码
+    uint32_t          entry;         // 提交时由驱动回填
 };
 ```
 
-- 环深 256，但**在飞帧数**由 `kTxBufCount` 限制（建议 16）；
-- 每个 submitter 提交前先拿一块帧缓冲；拿不到就阻塞在 `free_bufs` 上；
-- `online` 负责分配环/缓冲并 `tx_program(ring.pa)`（Q7 顺序契约的唯一一份实现）；
-- `offline` 释放环/缓冲。
+- 描述符环复用 `controller` 已分配并编程的那条（256 × 16 B），
+  kernel 层不另分配；**没有** 16 KiB bounce 页（`tx_setup(false)`）；
+- 环满（`entry[cur].block_token == BUSY`）是唯一背压，阻塞在**目标 entry
+  自己的 waitq** 上；没有环级队列、没有 `free_seq`；
+- 一帧一描述符：`opts1 = len | FirstFrag | LastFrag | (RingEnd if 255)`；
+- `online` 负责 `tx_program(ring.pa)`（Q7 顺序契约的唯一一份实现）；
+  `offline` 先 `tx_teardown()` 再 `tx_release()`。
 
-### 6.2 提交（TX submitter，任意 N 个）
+### 6.2 提交（零拷贝，立即返回）
 
 ```
 for (;;) {
     lock(ring_lock);
-    if (free_bufs > 0 && 有空 slot) {
-        slot = cur % 256;
-        buf  = 取一块 frame[];
-        free_bufs--;
-        fill desc[slot]: opts2=0 / addr=buf.pa / opts1(len|FirstFrag|LastFrag)
-        token[slot] = BUSY;
-        置 DescOwn; wmb; cur++;
+    e = entry[cur % 256];
+    if (e.block_token == FREE) {
+        pa = kernel_va_to_phys_contiguous(frame, len);   // 失败 → 提交失败，不拷贝
+        desc[cur%256] = { opts2=0, addr=pa, opts1(len|FF|LF) };
+        wmb; desc[cur%256].opts1 |= DescOwn;
+        e.owner = cookie; cookie->{done=0,status=0,entry}=…;
+        e.block_token = BUSY; cur++;
         unlock;
-        w16(IntrStatus, TxOK); w8(TxPoll, NPQ);
-        break;
+        w8(TxPoll, NPQ);          // 单帧一次门铃
+        return;
     }
     unlock;
-    block_if_equal(&waitq, &free_bufs, 0, wait_io);   // 环满/池空
-    if (abort) return;
+    block_if_equal(&e.waitq, &e.block_token, BUSY, wait_io);  // 环满：等这条 entry
 }
-block_if_equal(&waitq, &token[slot], BUSY, wait_io);
-if (token[slot] == ABORT || abort) { 释放 buf; return; }
-// 完成：归还 buf，free_bufs++（锁内），下一帧
 ```
 
-- **环满/池空是第二个谓词**（draft §2.2 item 2）：不能只等 token；
-- 提交与 ISR 都用 `ring_lock` 保护 `cur/dirty/token/free_bufs`；
-- token 翻转必须在 `bq_pop_all` 之前，带 release 屏障；
-- 多个 submitter 同时等待时，一次完成会 `bq_pop_all` 唤醒全部，
-  各自重判自己的谓词（伪唤醒由循环消化）。
+- **队列归 entry、谓词归 cookie**：等完成用
+  `block_if_equal(&entry[cookie->entry].waitq, &cookie->done, 0, wait_io)`。
+  若拿 `entry.block_token` 当完成谓词，entry 被下一帧重写时会吃掉本次完成；
+- 非连续缓冲 → `not_contig++` + 返回错误，**不拷贝、不兜底**；
+- 长度 < 60 B 直接拒收（补 pad 是提交方责任，ICMP 构造器已补）。
+- 一次提交一帧、一个门铃；批量提交已否决（9K 帧下 ROI 低）。
 
-### 6.3 ISR 完成
+### 6.3 ISR 完成（无条件扫描）
 
 ```
-lock(ring_lock)
-for (i = dirty; i != cur; ++i) {
-    if (desc[i].opts1 的 OWN 已清) {
-        token[i] = 完成码;      // 0x100 | err
-        dirty = i+1;
+for (;;) {
+    n = 0;
+    lock(ring_lock);
+    while (dirty != cur && n < 32 && desc[dirty%256].OWN == 0) {
+        e = entry[dirty%256];
+        e.owner->status = 0;
+        store(&e.owner->done, 1, release);   // 先写 payload 再翻谓词
+        e.owner = nullptr;
+        e.block_token = FREE;
+        dirty++;
+        done_idx[n++] = slot;
     }
+    unlock;
+    for (i < n) { lock(entry[done_idx[i]].waitq.lock); bq_pop_all; unlock;
+                  bq_flush_pending; }        // 出 ring_lock 之后才唤醒
+    if (n < 32) break;
 }
-unlock
-lock(waitq.lock) → bq_pop_all → unlock → bq_flush_pending
 ```
 
-- 一次 `TxOK` 可能对应多条完成（draft §2.2 item 3），所以从 `dirty` 扫到 `cur`；
-- **帧缓冲由提交者在 token 完成后归还**（它知道自己拿的是哪一块），
-  ISR 不碰缓冲池计数；这样缓冲生命周期只有一个所有者；
-- `TxDescUnavail` 不开中断，只作为状态位读；
-- 8168 连续发包的门铃丢失 quirk：提交侧每帧敲一次门铃，不在 ISR 补敲
+- **无条件扫**，不以 `IntrStatus.TxOK` 置位为前提：TxOK 是 W1C 单 bit，
+  丢一次边沿就会有一批完成没人唤醒；
+- `ring_lock` 与 `entry[].waitq.lock` **不嵌套**（锁内只收索引，锁外 pop/flush）；
+- 一次 `TxOK` 可对应多条完成，所以按 `dirty..cur` 整段扫；
+- 8168 连续发包的门铃丢失 quirk：提交侧每帧敲一次门铃，ISR 不补敲
   （单帧/低频场景先不处理；将来高吞吐再按 Linux 补）。
 
-### 6.4 submitter 组的行为
+### 6.4 M2a 的 submitter：kshell `tx ping`
 
-- kshell spawn N 个 submitter，每个带 `index`；
-- 每个发 `kFramesPerSubmitter` 帧，载荷沿用 `poll_test` 的 B/L/J
-  （tag 里带 submitter index + seq，便于对端按来源核对）；
-- 对端需要把期望帧数从 4 改成 `N × kFramesPerSubmitter`（`spdb_rx.py --count`）；
-- submitter 的 verdict：自己的帧全部完成、无 abort、无 TxErr。
+- 不 spawn submitter 线程：`r8169 tx ping` 在 kshell 线程里
+  「构造 → submit → wait → 睡 interval」循环，**节奏是人给的**；
+- 帧缓冲是 ICMP 模块的静态 BSS 单帧（直映射窗内，翻译免检），
+  一帧在飞，天然复用安全；
+- `count` / `interval_ms` 控制频率；对端回包走 RX 链进 ipv4 订阅者，
+  用 `r8169 sub stats` 对账；
+- 高级 submitter 组（N 线程、每线程 seq、对端按来源核对）留到吞吐阶段。
 
 ---
 
@@ -530,26 +549,34 @@ lock(waitq.lock) → bq_pop_all → unlock → bq_flush_pending
 ### 7.2 事件位
 
 ```
-irq_mask = RxOK | RxErr | TxOK | TxErr | LinkChg = 0x0027
+irq_mask = RxOK | RxErr | RxOverflow | RxFIFOOver | TxOK | TxErr = 0x005f
 IntrMitigate = 0x0000
 ```
 
-`RxOverflow / RxFIFOOver / TxDescUnavail / SWInt / PCSTimeout / SYSErr` 不开。
+`TxDescUnavail / SWInt / PCSTimeout / SYSErr / LinkChg` 不开。
+（`LinkChg` 在 v1 只做 ISR 计数：位没使能，正常恒 0。）
 `SYSErr` 在 8168 上会无故置位，不作判据。
 
-### 7.3 单寄存器、多写者：shadow + 锁
+**v1 不掩码**：`msix_arm` 一次写 `IntrMask`，ISR 处理完 W1C 只回写
+处理过的位；不做「进 ISR 先掩、出 ISR 重开」的 shadow RMW。
+理由：RX 侧 worker 每次 drain 整条环，一帧一个 `RxOK` 边沿天然合并成
+一批；TX 侧完成判据是描述符 OWN，不依赖 `TxOK` 边沿（ISR 无条件扫）。
+真出现中断风暴（`isr` 远大于帧数）再上影子字。
+
+### 7.3 单寄存器、多写者：v1 只有一个写者
 
 | 写者 | 时机 | 位 |
 |---|---|---|
-| ISR | 进入掩本次；TX 处理完重开 TX 位 | 按观察 |
-| `rx_worker` | 扫完重开 RX 位 | `RxOK|RxErr|LinkChg` |
-| `online` | ARM 一次写 `0x0027` | 全部 |
-| `offline` | 写 0 | 全部 |
+| `msix_arm`（命令线程） | 一次写 `0x005f` | RX 组 + TX 组 |
+| `msix_disarm` / `offline` | 写 0 | 全部 |
+| ISR | 只 W1C `IntrStatus`，**不改** `IntrMask` | 处理过的位 |
+| `rx_worker` | 不改 `IntrMask` | — |
 | kshell 测试层 | 从不 | — |
 
-`r8169_intr_mask_lock` 保护 `shadow + IntrMask` 的 RMW；临界区只有几条指令，
-不嵌套 waitq / token / 日志。TX 位由 ISR 重开、RX 位由 worker 重开，位集不相交，
-这是 draft §5.1 规则 2「或引入掩码引用计数」的**按方向所有权**解法。
+M1b 曾按「ISR 掩 RX、worker 扫完重开」设计过 shadow + `intr_mask_lock`；
+实机证明不需要（M1b PASS：`isr=34 rx=34 stray=0`），v1 因此**不引入**
+第二把锁。若将来真的需要掩码 RMW，必须先在 `LockDiscipline.md` 登记
+`intr_mask_lock` 的位置（不得嵌套进 waitq/token/日志）。
 
 ### 7.4 ISR 早退
 

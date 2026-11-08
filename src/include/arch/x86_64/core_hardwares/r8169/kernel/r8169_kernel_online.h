@@ -118,5 +118,22 @@ rx_ring* online_rx();
 /// 所以在 teardown 的最后一步（对象析构）之前一直有效。
 controller* online_controller();
 
+/**
+ * 完全体 bring-up（M2a）：`online` + 画板 + rx_worker + 四个订阅者 +
+ * MSI-X 管线 + arm（RX|TX 两组位）。
+ *
+ * 为什么单独一个函数：M1b 的实机节拍是六条命令（online / board on /
+ * worker start / sub start / msix on / msix arm），顺序错一步就是
+ * "中断没来 / 订阅者不追溯 / 消息被表项丢掉"这类难查的假象。把顺序
+ * 钉进一个函数，命令面只暴露 `r8169 online <BDF>`，调试时才用
+ * `r8169 online <BDF> bare` 退回单步。
+ *
+ * 失败时**整体回滚**：已建的管线先拆、线程先停、画板先释放、设备
+ * offline，返回时状态与调用前一致（offline）。
+ *
+ * @return 0 = 全链路就绪；非 0 = SRC_LOC()，失败点已打日志。
+ */
+loc_code_t full_up(const pcie_cfg::bdf_t& bdf);
+
 }  // namespace kernel
 }  // namespace r8169

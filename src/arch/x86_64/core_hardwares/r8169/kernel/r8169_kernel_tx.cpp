@@ -1,0 +1,335 @@
+// ── 隔离守卫（Docs/r8169/interrupt_test_draft.md §12）──────────────
+// 本文件是 kernel 专有层：可以有锁/线程/中断，但接口只在 kernel.elf 里可见。
+#if !defined(R8169_KERNEL_LAYER)
+#  error "r8169 kernel tx must be compiled with R8169_KERNEL_LAYER"
+#endif
+
+/**
+ * r8169_kernel_tx.cpp — TX 通道（M2a）
+ *
+ * 设计正本：`Docs/r8169/rx_delivery_draft.md` §0.3 / §2.1。
+ * 本文件只实现「提交 → 门铃 → ISR 收割 → 唤醒」这一条链，不掺 RX。
+ *
+ * 三个关键顺序（写死，不要"顺手优化"）
+ * ---------------------------------
+ *   ① 提交：先写 opts2/addr/长度+分段位，`fence`，最后才置 DescOwn；
+ *   ② 完成：ISR 先写 `cookie->status` / `cookie->done`（release），再翻
+ *      `block_token=FREE`；等待者观察到 done 时状态已可见；
+ *   ③ 唤醒：`ring_lock` 内只翻 token/收索引，**出锁后**才逐 entry
+ *      「锁内 pop → 出锁 flush」；不在 ring_lock 里嵌套 waitq.lock。
+ *
+ * 为什么环复用 `controller` 的那条
+ * -----------------------------
+ *   `bring_up()` 已经分配 256 × 16 B 的环并用 `tx_program()` 把 TSAD 指过去。
+ *   kernel 层再分配一条环只会多一次 `tx_program()` 和一份所有权，收益为零。
+ *   §0.2 的 16 KiB 专用帧池在零拷贝裁定下删除；kernel 路径的
+ *   `tx_setup(false)` 连那块缓冲都不分配（poll_test/init 世界仍要它）。
+ */
+
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
+
+#include "Scheduler/bq_system.h"        /* blocked_tasks_clamps_t / bq_pop_all / bq_flush_pending */
+#include "Scheduler/kthread_abi.h"      /* block_if_equal */
+#include "Scheduler/task.h"             /* task::event_type_t */
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+#include "memory/AddresSpace.h"         /* kernel_va_to_phys_contiguous */
+
+namespace R = r8169::regs;
+namespace D = r8169::defs;
+
+namespace r8169 {
+namespace kernel {
+
+namespace {
+
+/// block_token 的两个值。用 0/1 而不是指针值：等待谓词直接比字。
+constexpr uint64_t kFree = 0;
+constexpr uint64_t kBusy = 1;
+
+/// 一帧一描述符的长度上限：环/缓冲都是 16 KiB 量级（与 RX 同）。
+constexpr uint32_t kMinFrameBytes = 60;
+constexpr uint32_t kMaxFrameBytes = 16384;
+
+/// ISR 单轮最多收多少个完成（栈上索引数组上限）。超过则下一轮继续，
+/// 不把 256 个下标压进中断栈。
+constexpr uint32_t kReapBatch = 32;
+
+struct tx_entry {
+    volatile uint64_t block_token;   ///< kFree / kBusy（等待谓词字）
+    tx_cookie*        owner;         ///< 在飞时指向调用方 cookie
+    Ktemplats::locked_list<task*> waitq;  ///< 本条描述符专用队列
+};
+
+struct tx_ring_state {
+    tx_entry entry[kTxDescCount];
+    volatile uint64_t cur;           ///< 已提交尾（单调）
+    volatile uint64_t dirty;         ///< MAC 已消费头（单调）
+    spinlock_cpp_t    ring_lock;     ///< 保护 desc 写入 + cur/dirty/token/owner
+
+    // 观测计数（单写者：提交侧写 submitted/full_waits/...，ISR 写 completed）
+    volatile uint64_t submitted;
+    volatile uint64_t completed;
+    volatile uint64_t full_waits;
+    volatile uint64_t not_contig;
+    volatile uint64_t doorbells;
+    volatile uint64_t bad_len;
+    volatile uint32_t ready;
+};
+
+tx_ring_state g_tx;
+
+inline uint32_t idx_of(uint64_t seq)
+{
+    return static_cast<uint32_t>(seq & (kTxDescCount - 1u));
+}
+
+inline void dma_fence()
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+}  // namespace
+
+bool tx_ready()
+{
+    return __atomic_load_n(&g_tx.ready, __ATOMIC_ACQUIRE) != 0;
+}
+
+void tx_reset()
+{
+    // 只允许在环已就绪、没有在飞提交时调用（online 成功之后）。
+    for (uint32_t i = 0; i < kTxDescCount; ++i) {
+        g_tx.entry[i].block_token = kFree;
+        g_tx.entry[i].owner = nullptr;
+    }
+    __atomic_store_n(&g_tx.cur, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tx.dirty, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tx.submitted, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.completed, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.full_waits, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.not_contig, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.doorbells, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.bad_len, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.ready, 1u, __ATOMIC_RELEASE);
+}
+
+void tx_teardown()
+{
+    if (__atomic_load_n(&g_tx.ready, __ATOMIC_ACQUIRE) == 0)
+        return;
+
+    __atomic_store_n(&g_tx.ready, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < kTxDescCount; ++i) {
+        g_tx.entry[i].block_token = kFree;
+        g_tx.entry[i].owner = nullptr;
+    }
+    __atomic_store_n(&g_tx.cur, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tx.dirty, 0ull, __ATOMIC_RELEASE);
+}
+
+loc_code_t tx_setup_check(platform& plat)
+{
+    if (!tx_ready()) {
+        plat.log(log_level::error, "tx: channel not ready (run `r8169 online`)");
+        return SRC_LOC();
+    }
+    controller* ctl = online_controller();
+    if (ctl == nullptr || ctl->tx_ring_descs() == nullptr) {
+        plat.log(log_level::error, "tx: controller/ring missing");
+        return SRC_LOC();
+    }
+    if (controller::tx_ring_descriptors() != kTxDescCount) {
+        // 两条环容量若分叉，"环满"与 ISR 扫描的边界就错了。
+        plat.log(log_level::error, "tx: ring capacity mismatch (%u != %u)",
+                 static_cast<unsigned>(controller::tx_ring_descriptors()),
+                 static_cast<unsigned>(kTxDescCount));
+        return SRC_LOC();
+    }
+    return 0;
+}
+
+loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
+                     tx_cookie* cookie)
+{
+    if (cookie == nullptr || frame == nullptr) {
+        plat.log(log_level::error, "tx: submit with null frame/cookie");
+        return SRC_LOC();
+    }
+    if (len < kMinFrameBytes || len > kMaxFrameBytes) {
+        __atomic_add_fetch(&g_tx.bad_len, 1ull, __ATOMIC_RELAXED);
+        plat.log(log_level::error,
+                 "tx: bad frame length %u (want %u..%u; caller pads to 60 B)",
+                 static_cast<unsigned>(len),
+                 static_cast<unsigned>(kMinFrameBytes),
+                 static_cast<unsigned>(kMaxFrameBytes));
+        return SRC_LOC();
+    }
+
+    const loc_code_t pre = tx_setup_check(plat);
+    if (pre != 0)
+        return pre;
+
+    // 零拷贝的唯一前提：线性缓冲在物理上真的连续。失败就报错，不拷贝。
+    phyaddr_t pa = 0;
+    if (!kernel_va_to_phys_contiguous(reinterpret_cast<vaddr_t>(frame), len, &pa)) {
+        __atomic_add_fetch(&g_tx.not_contig, 1ull, __ATOMIC_RELAXED);
+        plat.log(log_level::error,
+                 "tx: frame buffer is not physically contiguous / not mapped "
+                 "(va=0x%lx len=%u) — zero-copy submit refuses to bounce",
+                 static_cast<unsigned long>(reinterpret_cast<uintptr_t>(frame)),
+                 static_cast<unsigned>(len));
+        return SRC_LOC();
+    }
+
+    controller* ctl = online_controller();
+    controller::tx_desc* desc = ctl->tx_ring_descs();
+
+    // ── 等目标 entry 空出来（环满时**阻塞在这条 entry 自己的队列上**）──
+    for (;;) {
+        uint32_t idx = 0;
+        {
+            spinlock_interrupt_about_guard g(g_tx.ring_lock);
+            idx = idx_of(__atomic_load_n(&g_tx.cur, __ATOMIC_RELAXED));
+            tx_entry& e = g_tx.entry[idx];
+            if (__atomic_load_n(&e.block_token, __ATOMIC_ACQUIRE) == kFree) {
+                // 仍是 FREE：现在就占住它，写描述符，推进 cur。
+                e.owner = cookie;
+                cookie->done = 0;
+                cookie->status = 0;
+                cookie->entry = idx;
+
+                controller::tx_desc* d = &desc[idx];
+                d->opts2 = 0;                     // 不做 VLAN / 校验和卸载
+                d->addr = pa;
+                uint32_t opts1 = len & 0xFFFFu;
+                opts1 |= D::FirstFrag | D::LastFrag;   // 一帧一描述符（裁定）
+                if (idx == (kTxDescCount - 1u))
+                    opts1 |= D::RingEnd;
+                d->opts1 = opts1;
+                dma_fence();
+                d->opts1 = opts1 | D::DescOwn;    // 交所有权给 NIC，最后一步
+                dma_fence();
+
+                __atomic_store_n(&e.block_token, kBusy, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_tx.cur, g_tx.cur + 1ull, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+
+        // 目标 entry 在飞：等它的完成路径把 token 翻回 FREE。
+        // 队列归 entry、谓词也是 entry 的 token —— 醒来后回到循环顶部重判 cur。
+        __atomic_add_fetch(&g_tx.full_waits, 1ull, __ATOMIC_RELAXED);
+        tx_entry& wait_entry = g_tx.entry[idx];
+        (void)block_if_equal(&wait_entry.waitq,
+                             (uint64_t*)&wait_entry.block_token, kBusy,
+                             task::event_type_t::wait_io);
+    }
+
+    // ── 门铃（单帧一次；8168 的"连续提交门铃丢失" quirk 留到高吞吐再补）──
+    ctl->w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
+    __atomic_add_fetch(&g_tx.submitted, 1ull, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_tx.doorbells, 1ull, __ATOMIC_RELAXED);
+    return 0;
+}
+
+loc_code_t tx_wait(platform& plat, tx_cookie* cookie)
+{
+    if (cookie == nullptr || cookie->entry >= kTxDescCount) {
+        plat.log(log_level::error, "tx: wait with bad cookie");
+        return SRC_LOC();
+    }
+
+    // 谓词归 cookie、队列归 entry（§0.3 的实现约束）：
+    // 拿 entry.block_token 当谓词会在"entry 被下一帧重写"时吃掉本次完成。
+    tx_entry& e = g_tx.entry[cookie->entry];
+    (void)block_if_equal(&e.waitq, (uint64_t*)&cookie->done, 0ull,
+                         task::event_type_t::wait_io);
+
+    const uint64_t st = __atomic_load_n(&cookie->status, __ATOMIC_ACQUIRE);
+    if (st != 0) {
+        plat.log(log_level::error, "tx: frame on entry %u finished with status 0x%lx",
+                 static_cast<unsigned>(cookie->entry),
+                 static_cast<unsigned long>(st));
+        return SRC_LOC();
+    }
+    return 0;
+}
+
+void tx_reap_isr()
+{
+    if (__atomic_load_n(&g_tx.ready, __ATOMIC_ACQUIRE) == 0)
+        return;
+
+    controller* ctl = online_controller();
+    if (ctl == nullptr)
+        return;
+    controller::tx_desc* desc = ctl->tx_ring_descs();
+    if (desc == nullptr)
+        return;
+
+    // 分批：ring_lock 只用来翻 token/收索引；唤醒在锁外做。
+    uint32_t done_idx[kReapBatch];
+    for (;;) {
+        uint32_t n = 0;
+        {
+            spinlock_interrupt_about_guard g(g_tx.ring_lock);
+            while (__atomic_load_n(&g_tx.dirty, __ATOMIC_RELAXED) !=
+                       __atomic_load_n(&g_tx.cur, __ATOMIC_RELAXED) &&
+                   n < kReapBatch) {
+                const uint32_t idx = idx_of(__atomic_load_n(&g_tx.dirty,
+                                                            __ATOMIC_RELAXED));
+                if ((desc[idx].opts1 & D::DescOwn) != 0)
+                    break;                       // 这一帧还没发完，后面的更没完
+                tx_entry& e = g_tx.entry[idx];
+                if (e.owner != nullptr) {
+                    // 先写 payload，再翻谓词（release）：等待者看到 done 时
+                    // status 一定已可见。
+                    e.owner->status = 0;
+                    __atomic_store_n(&e.owner->done, 1ull, __ATOMIC_RELEASE);
+                    e.owner = nullptr;
+                }
+                __atomic_store_n(&e.block_token, kFree, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_tx.dirty, g_tx.dirty + 1ull, __ATOMIC_RELEASE);
+                done_idx[n++] = idx;
+            }
+        }
+
+        // 出 ring_lock 之后逐 entry 两段式唤醒（不嵌套 ring_lock）。
+        for (uint32_t i = 0; i < n; ++i) {
+            blocked_tasks_clamps_t clamps;
+            {
+                tx_entry& e = g_tx.entry[done_idx[i]];
+                spinlock_interrupt_about_guard w(e.waitq.lock);
+                bq_pop_all(&e.waitq, &clamps);
+            }
+            bq_flush_pending(&clamps);
+        }
+
+        if (n != 0)
+            __atomic_add_fetch(&g_tx.completed, n, __ATOMIC_RELAXED);
+        if (n < kReapBatch)
+            break;
+    }
+}
+
+tx_stats tx_current()
+{
+    tx_stats s{};
+    s.submitted = __atomic_load_n(&g_tx.submitted, __ATOMIC_RELAXED);
+    s.completed = __atomic_load_n(&g_tx.completed, __ATOMIC_RELAXED);
+    s.full_waits = __atomic_load_n(&g_tx.full_waits, __ATOMIC_RELAXED);
+    s.not_contig = __atomic_load_n(&g_tx.not_contig, __ATOMIC_RELAXED);
+    s.doorbells = __atomic_load_n(&g_tx.doorbells, __ATOMIC_RELAXED);
+    s.bad_len = __atomic_load_n(&g_tx.bad_len, __ATOMIC_RELAXED);
+    s.cur_seq = __atomic_load_n(&g_tx.cur, __ATOMIC_RELAXED);
+    s.dirty_seq = __atomic_load_n(&g_tx.dirty, __ATOMIC_RELAXED);
+    s.in_flight = static_cast<uint32_t>(s.cur_seq - s.dirty_seq);
+    s.ready = __atomic_load_n(&g_tx.ready, __ATOMIC_ACQUIRE);
+    return s;
+}
+
+}  // namespace kernel
+}  // namespace r8169
