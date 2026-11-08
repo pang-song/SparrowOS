@@ -1029,7 +1029,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | **M0.1** | `r8169_bring_up()` 纯搬家（`poll_test` 改为调用） | 无（纯重构） | ✅ 2026-11-08（编译 + TCG；实机逐行对比待跑） |
 | **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | ✅ 2026-11-08（编译 + TCG；实机幂等待跑） |
 | **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | ✅ 2026-11-08（编译 + TCG + 宿主单测 + **实机 PASS**） |
-| **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | 编译 + TCG + 实机 spawn/reap |
+| **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | ✅ 2026-11-08（编译 + TCG；实机待跑） |
 | **M1** | **RX 中断闭环 → `rx_worker` → L0 日志**（本跳目标） | 中断 + 线程联动 | 见 §13.6 |
 | **M1.1** | 异常路径：阶段超时 / abort / `offline_quiesce` | 故障注入 | 人为卡死能 1 s 内收场 |
 | **M2.1** | L2 事件环 + 订阅者（仍无 TX） | publish/subscribe | 订阅者 `lost=0`、序号连续 |
@@ -1148,6 +1148,22 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 - 画板、日志环、`rx_waitq` 全部落静态 BSS（§8.1），本跳把它们的生存期先立住。
 - 判据：TCG + 实机 spawn/reap 成功；L0 行数 == 踢的次数；abort 后 1 s 内退出。
 - 不做：中断、L2、订阅者、TX。
+- 落地状态（2026-11-08）：
+  - `kernel/r8169_kernel_rx.{h,cpp}`：worker 入口 + start/stop/kick；
+  - 等待协议照 i8042 订阅者：`block_if_equal(&board->rx_waitq, &wake_seq, seen,
+    wait_other)`；唤醒是 `wake_seq++` → 锁内 `bq_pop_all` → 出锁
+    `bq_flush_pending`（先 pop 后 flush 是硬纪律）；
+  - 循环里两处 `if (stop)`：进阻塞前一次、醒来后一次 —— 停止请求本身
+    就是一次唤醒，醒来必须先看它；
+  - 伪唤醒（`wake_seq == seen`）直接回到等待，不做假工作；
+  - 收尸预算 1 s，超预算**不收尸、不清 tid**，保留现场交给上层（草案 §9.2）；
+  - `offline()` 里先停 worker 再拆 MSI-X 再还环 —— 环被 release 之后
+    worker 再 drain 就是 UAF；
+  - `board off` 在 worker 活着时直接拒绝。
+  - **调度器绑核能力已确认不存在**（`creat_kthread` 无 CPU 参数，
+    `belonged_processor_id` 是调度时被写的），所以 `worker_cpu` 只作观测，
+    判据里不出现「必须绑到 X 核」。
+  - 已过编译 + TCG；**实机 spawn/reap 尚未执行**。
 
 ### 13.5 M1 — RX 中断闭环（本跳目标）
 

@@ -53,6 +53,7 @@ set(r8169_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_msix_decode.cpp     # MSI-X cap 纯解码（宿主可测）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_msix.cpp     # MSI-X 管线（M0.3，不接事件源）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_board.cpp           # 共享画板（堆 + 静态指针，M0.4）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rx.cpp       # rx_worker 骨架（M0.4）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kshell_commands.cpp # kshell `r8169`
 )
 

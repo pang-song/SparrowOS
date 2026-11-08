@@ -31,6 +31,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
@@ -580,7 +581,7 @@ void print_usage(exec_log_slice& out)
               "          r8169 offline            bring it down + free resources\n"
               "          r8169 msix on|off        MSI-X pipeline (M0.3: no event source)\n"
               "          r8169 board on|off|dump  shared board (heap object, M0.4)\n"
-
+              "          r8169 worker start|stop|kick  rx_worker skeleton (M0.4)\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
 
@@ -748,6 +749,14 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
     }
 
     if (tok_is(line->tokens[2], "off")) {
+        // 画板是 worker 的等待队列与日志环所在处：它还活着时释放画板 =
+        // 让线程等在已释放的内存上。
+        if (r8169::kernel::rx_worker_active()) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 board off: worker still running — "
+                      "run `r8169 worker stop` first\n");
+            return KURD_t{};
+        }
         if (!kshell_v2::confirm_subcommand("r8169 board off"))
             return KURD_t{};
         r8169::kernel::board_destroy();
@@ -783,6 +792,43 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+KURD_t do_worker(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 worker start|stop|kick\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    loc_code_t rc = 0;
+    if (tok_is(line->tokens[2], "start")) {
+        if (!kshell_v2::confirm_subcommand("r8169 worker start"))
+            return KURD_t{};
+        rc = r8169::kernel::rx_worker_start(plat);
+    } else if (tok_is(line->tokens[2], "stop")) {
+        if (!kshell_v2::confirm_subcommand("r8169 worker stop"))
+            return KURD_t{};
+        rc = r8169::kernel::rx_worker_stop(plat);
+    } else if (tok_is(line->tokens[2], "kick")) {
+        rc = r8169::kernel::rx_worker_kick(plat);
+    } else {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 worker: unknown action (start/stop/kick)\n");
+        return KURD_t{};
+    }
+
+    out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "r8169 worker: %s (rc=0x%lx) active=%u tid=%lu faults=0x%x\n",
+              rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
+              r8169::kernel::rx_worker_active() ? 1u : 0u,
+              (unsigned long)r8169::kernel::rx_worker_tid(),
+              r8169::kernel::rx_worker_faults());
+    return KURD_t{};
+}
+
 KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
@@ -800,10 +846,12 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_msix(line, out);
     if (tok_is(line->tokens[1], "board"))
         return do_board(line, out);
+    if (tok_is(line->tokens[1], "worker"))
+        return do_worker(line, out);
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline / msix / board)\n");
+              "(poll_test / online / offline / msix / board / worker)\n");
     return KURD_t{};
 }
 

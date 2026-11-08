@@ -47,6 +47,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_rx.h"
 
 namespace r8169 {
 namespace kernel {
@@ -106,6 +107,10 @@ const pcie_cfg::bdf_t* current_bdf();
 /// 当前在线设备的定位结果（offline 时为 nullptr）。
 /// MSI-X 需要 `bars` 里的 BAR4 基址，所以必须暴露定位结论而不是只暴露 BDF。
 const kernel_device* online_device();
+
+/// 当前在线设备的 RX 环（offline 时为 nullptr）。
+/// rx_worker 要 drain 它，所以环对象必须能被同层模块取到；所有权仍在 online。
+rx_ring* online_rx();
 
 }  // namespace kernel
 }  // namespace r8169
