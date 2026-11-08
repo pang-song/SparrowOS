@@ -1100,7 +1100,7 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
         const uint64_t age_ms = (last == 0 || now < last) ? 0 : (now - last) / 1000;
         out.print(klog::level::INFO,
                   "dump: tid=%lu phase=%lu session=0x%08lx\n"
-                  "dump: seq=%lu acked=%lu frames=%lu bytes=%lu MiB retrans=%lu\n"
+                  "dump: seq=%lu acked=%lu frames=%lu bytes=%lu KiB retrans=%lu\n"
                   "dump: last_err=%lu age_ms=%lu%s\n",
                   (unsigned long)r8169::kernel::dump_tid(),
                   (unsigned long)__atomic_load_n(&b->dump.phase, __ATOMIC_RELAXED),
@@ -1108,7 +1108,7 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
                   (unsigned long)__atomic_load_n(&b->dump.seq, __ATOMIC_RELAXED),
                   (unsigned long)__atomic_load_n(&b->dump.acked, __ATOMIC_RELAXED),
                   (unsigned long)__atomic_load_n(&b->dump.frames, __ATOMIC_RELAXED),
-                  (unsigned long)(__atomic_load_n(&b->dump.bytes, __ATOMIC_RELAXED) >> 20),
+                  (unsigned long)(__atomic_load_n(&b->dump.bytes, __ATOMIC_RELAXED) >> 10),
                   (unsigned long)__atomic_load_n(&b->dump.retrans, __ATOMIC_RELAXED),
                   (unsigned long)__atomic_load_n(&b->dump.last_err, __ATOMIC_RELAXED),
                   (unsigned long)age_ms,
