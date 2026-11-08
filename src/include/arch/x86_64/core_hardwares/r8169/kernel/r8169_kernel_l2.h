@@ -117,6 +117,23 @@ enum class l2_publish_result : uint8_t {
     dropped = 2,   ///< 严格化失败，未发布
 };
 
+/// `l2_read_batch` 的结果（订阅者/控制通道共用）。
+struct l2_read_result {
+    uint32_t n = 0;      ///< 本次读到的事件数
+    uint64_t lost = 0;   ///< 被套圈跳过的事件数
+    uint64_t torn = 0;   ///< stamp 复读不一致/槽未就绪的次数
+};
+
+/**
+ * 从 `cursor` 起读最多 `max` 条事件。
+ *
+ * 单生产者、多消费者：`cursor` 由调用方持有（每个消费者一份），本函数
+ * 只读不写共享状态。套圈（落后超过 kL2Capacity）会跳过并计 `lost`；
+ * 槽 stamp 前后不一致计 `torn`，都**不阻塞**。
+ */
+l2_read_result l2_read_batch(rx_l2_ring& l2, uint64_t& cursor,
+                             rx_l2_event* out, uint32_t max);
+
 /**
  * 在 worker 的 `rx_consumer::on_frame` 里调用。
  *

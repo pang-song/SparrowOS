@@ -157,5 +157,44 @@ void l2_wake_all(rx_l2_ring& l2)
     bq_flush_pending(&clamps);
 }
 
+l2_read_result l2_read_batch(rx_l2_ring& l2, uint64_t& cursor,
+                             rx_l2_event* out, uint32_t max)
+{
+    l2_read_result r{};
+    if (out == nullptr || max == 0)
+        return r;
+
+    const uint64_t pub = __atomic_load_n(&l2.published, __ATOMIC_ACQUIRE);
+    if (cursor >= pub)
+        return r;
+
+    if (pub - cursor > kL2Capacity) {
+        r.lost += pub - kL2Capacity - cursor;
+        cursor = pub - kL2Capacity;
+    }
+
+    while (cursor < pub && r.n < max) {
+        const rx_l2_slot& slot = l2.slots[cursor % kL2Capacity];
+        const uint64_t s1 = __atomic_load_n(&slot.stamp, __ATOMIC_ACQUIRE);
+        if (s1 != cursor + 1) {
+            ++r.torn;          // 还没写好 / 已被套圈覆盖
+            ++cursor;
+            continue;
+        }
+
+        rx_l2_event ev = slot.ev;
+        const uint64_t s2 = __atomic_load_n(&slot.stamp, __ATOMIC_ACQUIRE);
+        if (s2 != s1 || ev.seq != cursor) {
+            ++r.torn;
+            ++cursor;
+            continue;
+        }
+
+        out[r.n++] = ev;
+        ++cursor;
+    }
+    return r;
+}
+
 }  // namespace kernel
 }  // namespace r8169

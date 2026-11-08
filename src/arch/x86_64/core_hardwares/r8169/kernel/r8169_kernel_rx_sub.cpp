@@ -138,49 +138,6 @@ uint32_t format_line(char* dst, uint32_t cap, uint64_t n,
     return len;
 }
 
-struct read_result {
-    uint32_t n = 0;
-    uint64_t lost = 0;
-    uint64_t torn = 0;
-};
-
-/// 从 cursor 起读最多 max 条；套圈跳过并计 lost，stamp 复读不一致计 torn。
-read_result l2_read_batch(rx_l2_ring& l2, uint64_t& cursor,
-                          rx_l2_event* out, uint32_t max)
-{
-    read_result r{};
-
-    const uint64_t pub = __atomic_load_n(&l2.published, __ATOMIC_ACQUIRE);
-    if (cursor >= pub) return r;
-
-    if (pub - cursor > kL2Capacity) {
-        r.lost += pub - kL2Capacity - cursor;
-        cursor = pub - kL2Capacity;
-    }
-
-    while (cursor < pub && r.n < max) {
-        const rx_l2_slot& slot = l2.slots[cursor % kL2Capacity];
-        const uint64_t s1 = __atomic_load_n(&slot.stamp, __ATOMIC_ACQUIRE);
-        if (s1 != cursor + 1) {
-            ++r.torn;          // 还没写好 / 已被套圈覆盖
-            ++cursor;
-            continue;
-        }
-
-        rx_l2_event ev = slot.ev;
-        const uint64_t s2 = __atomic_load_n(&slot.stamp, __ATOMIC_ACQUIRE);
-        if (s2 != s1 || ev.seq != cursor) {
-            ++r.torn;
-            ++cursor;
-            continue;
-        }
-
-        out[r.n++] = ev;
-        ++cursor;
-    }
-    return r;
-}
-
 KURD_t rx_sub_entry(void* arg)
 {
     const uint32_t idx = (uint32_t)(uintptr_t)arg;
@@ -214,7 +171,7 @@ KURD_t rx_sub_entry(void* arg)
 
         rx_l2_event batch[8];
         for (;;) {
-            const read_result rr = l2_read_batch(l2, cursor, batch, 8);
+            const l2_read_result rr = l2_read_batch(l2, cursor, batch, 8);
             if (rr.lost != 0)
                 __atomic_add_fetch(&st.lost, rr.lost, __ATOMIC_RELAXED);
             if (rr.torn != 0)
