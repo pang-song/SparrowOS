@@ -55,6 +55,7 @@ set(r8169_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_board.cpp           # 共享画板（堆 + 静态指针，M0.4）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_l2.cpp        # L2 帧事件环（M1a）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rx_sub.cpp    # 四个 RX 订阅者（M1a）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rxlog.cpp     # 每类纯文本落盘（M1a）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rx.cpp       # rx_worker 骨架（M0.4）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kshell_commands.cpp # kshell `r8169`
 )

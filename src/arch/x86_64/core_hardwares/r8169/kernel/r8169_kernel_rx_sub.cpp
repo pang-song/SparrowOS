@@ -37,6 +37,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_l2.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rxlog.h"
 
 namespace r8169 {
 namespace kernel {
@@ -456,6 +457,9 @@ loc_code_t rx_sub_start(platform& plat)
 
     plat.log(log_level::info,
              "sub: 4/4 ready (ipv4/ipv6/arp/spdb) — 等 worker kick 或多播流量");
+
+    // 落盘是观测面，不是测试前提：卷不可用时 log=disabled，测试照跑。
+    (void)rxlog_begin(plat);
     return 0;
 }
 
@@ -479,6 +483,9 @@ loc_code_t rx_sub_stop(platform& plat)
     l2_wake_all(b->l2);   // bump wake_seq + pop/flush；stop 不伪造数据事件
 
     const bool ok = reap_all(plat, true);
+
+    // 收尸成功才写 footer；失败保留“无 footer = 不完整”的证据。
+    rxlog_finish(plat, ok);
     return ok ? 0 : SRC_LOC();
 }
 

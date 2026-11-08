@@ -28,6 +28,7 @@ set(rfs_kshell_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_kshell.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_log_backend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_log_kshell.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_aux_log.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/uuid.cpp
 )
 

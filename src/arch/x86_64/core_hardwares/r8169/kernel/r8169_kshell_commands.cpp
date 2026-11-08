@@ -35,6 +35,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rxlog.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
@@ -891,10 +892,13 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
             return KURD_t{};
         const loc_code_t rc = r8169::kernel::rx_sub_start(plat);
         out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
-                  "r8169 sub start: %s (rc=0x%lx) active=%u faults=0x%x\n",
+                  "r8169 sub start: %s (rc=0x%lx) active=%u faults=0x%x "
+                  "log=%s run=%u\n",
                   rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
                   (unsigned)r8169::kernel::rx_sub_active_count(),
-                  r8169::kernel::rx_sub_faults());
+                  r8169::kernel::rx_sub_faults(),
+                  r8169::kernel::rxlog_active() ? "ready" : "disabled",
+                  (unsigned)r8169::kernel::rxlog_run());
         return KURD_t{};
     }
 
@@ -919,6 +923,11 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
 
         // 给四个订阅者一个调度窗口，把上一批 kick 的事件处理完。
         kthread_sleep(2000);
+
+        // 有落盘通道时先把环搬进文件（并回显每类前 4 行）；没有则下面
+        // 的 sample pop 直接从内存环取，环里其余行保持不动。
+        if (r8169::kernel::rxlog_active())
+            r8169::kernel::rxlog_drain(plat, true);
 
         uint64_t matched_total = 0;
         uint64_t logged_total  = 0;

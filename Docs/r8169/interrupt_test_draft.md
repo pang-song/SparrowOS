@@ -852,7 +852,8 @@ struct rx_text_ring {
 };
 ```
 
-4 × 128 × ~226 B ≈ 116 KiB，全部并进画板那一次堆分配（不增加 alloc/free 对数）。
+4 × 128 × 258 B ≈ 132 KiB，全部并进画板那一次堆分配（不增加 alloc/free 对数）；
+加上 L2 环（256 槽 + 4 个 2 KiB capture）约 37 KiB，画板总增量约 170 KiB。
 
 #### 文件格式（纯文本，无二进制头）
 
@@ -862,7 +863,7 @@ struct rx_text_ring {
 # start_us=<ktime> l2_cap=256
 # fields: n seq len i head hash ktime_us wake_us desc status vlan
 rx n=0 seq=3 len=60 i=0 head=ffffffffffff0011223344550800 hash=8f3c1a2e ktime_us=... wake_us=... desc=3 status=0x... vlan=none
-full n=0 seq=3 hex=ffffffffffff...
+full seq=3 len=60 trunc=0 hex=ffffffffffff...
 # end_us=<ktime> status=complete matched=8 logged=8 dropped=0 lost=0 torn=0 last_seq=31 last_n=7
 ```
 
@@ -897,6 +898,8 @@ full n=0 seq=3 hex=ffffffffffff...
   也不需要在 `shutdown` 时额外处理未关闭句柄。
 - 代价：每个 drain tick 每文件一次 open/close。本测试帧率下可接受；
   将来压测再改常驻句柄 + 周期 commit（另一个决策）。
+- 落地接口：`src/include/log/aux_text_log.h`（`available` / `compose_path` /
+  `append`），实现在 `src/fs/rfs_kshell/rfs_aux_log.cpp`；只允许 kshell 线程调用。
 
 #### 为什么不用 `exec_log_slice`
 
