@@ -1,4 +1,10 @@
 #pragma once
+
+// ── 隔离守卫（Docs/r8169/interrupt_test_draft.md §12）──────────────
+// 本头只允许 kernel 专有层使用；共享核心 include 它会直接编译失败。
+#if !defined(R8169_KERNEL_LAYER)
+#  error "r8169 kernel-only header included outside kernel layer"
+#endif
 /**
  * r8169_kernel_fw.h — kernel 侧取 PHY 厂商固件（initramfs 资产）
  *
@@ -16,6 +22,7 @@
 #include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
 
 namespace r8169 {
+namespace kernel {
 
 struct phy_fw_blob {
     const uint8_t* data = nullptr;
@@ -35,4 +42,5 @@ struct phy_fw_blob {
 loc_code_t kernel_load_phy_firmware(platform& plat, const char* path,
                                     phy_fw_blob* out);
 
+}  // namespace kernel
 }  // namespace r8169

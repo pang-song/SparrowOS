@@ -10,7 +10,7 @@
  * 日志前缀统一 `[r8169] `，与 kshell 命令输出同一族；只允许在阶段边界打印，
  * 不得进每帧/每轮询的热路径。
  */
-#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_env.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
 
 #include "abi/os_error_definitions.h"            /* error_kurd */
 #include "ktime.h"                               /* get_microsecond_stamp / tsc_fs_per_cycle */
@@ -25,6 +25,7 @@
 #include <stdarg.h>
 
 namespace r8169 {
+namespace kernel {
 
 namespace {
 
@@ -200,4 +201,5 @@ void kernel_platform::log(log_level level, const char* fmt, ...)
         klog::printk(to_klog_level(level), "[r8169] %s", body);
 }
 
+}  // namespace kernel
 }  // namespace r8169

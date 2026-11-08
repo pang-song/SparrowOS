@@ -1,3 +1,12 @@
+// ── 隔离守卫（Docs/r8169/interrupt_test_draft.md §12）──────────────
+// 本文件是共享核心：纯轮询、无锁、无线程、无中断，只依赖 r8169::platform。
+#if defined(R8169_KERNEL_LAYER)
+#  error "shared r8169 core must not be compiled as kernel layer"
+#endif
+#if !defined(R8169_CORE_TU)
+#  error "shared r8169 core must be compiled with R8169_CORE_TU"
+#endif
+
 /**
  * r8169_phy_fw_play_core.cpp — 固件播放的共享半边（kernel / init 同一份）
  *

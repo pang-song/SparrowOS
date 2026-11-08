@@ -9,9 +9,10 @@
  *
  * 本文件不判断芯片型号，也不碰 reset/PHY/DMA：那是命令编排层的事。
  */
-#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_locate.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 
 namespace r8169 {
+namespace kernel {
 namespace {
 
 constexpr uint16_t kOffVendor    = 0x00;
@@ -183,4 +184,5 @@ void kernel_release(platform& plat, kernel_device* d)
     restore_command(d->bdf, d);
 }
 
+}  // namespace kernel
 }  // namespace r8169

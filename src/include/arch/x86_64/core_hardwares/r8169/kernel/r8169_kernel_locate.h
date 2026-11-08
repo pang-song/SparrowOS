@@ -1,4 +1,10 @@
 #pragma once
+
+// ── 隔离守卫（Docs/r8169/interrupt_test_draft.md §12）──────────────
+// 本头只允许 kernel 专有层使用；共享核心 include 它会直接编译失败。
+#if !defined(R8169_KERNEL_LAYER)
+#  error "r8169 kernel-only header included outside kernel layer"
+#endif
 /**
  * r8169_kernel_locate.h — kernel.elf 侧的设备定位 + BAR 窗口
  *
@@ -20,6 +26,7 @@
 #include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
 
 namespace r8169 {
+namespace kernel {
 
 struct kernel_device {
     pcie_cfg::bdf_t bdf{};
@@ -78,4 +85,5 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
 /// 若 locate 临时打开过 Command.MEM，会写回进入 locate 时的 Command 值。
 void kernel_release(platform& plat, kernel_device* d);
 
+}  // namespace kernel
 }  // namespace r8169

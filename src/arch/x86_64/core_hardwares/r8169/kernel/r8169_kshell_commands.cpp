@@ -24,9 +24,9 @@
 #include "arch/x86_64/PCIe/pcie_config.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
-#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_env.h"
-#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_fw.h"
-#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_locate.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy_fw.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
@@ -160,7 +160,7 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
 
 // ── 中断源：INTx + MSI + MSI-X 全关 ──────────────────────────────
 
-void quiet_interrupts(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf,
+void quiet_interrupts(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf,
                       uint16_t cmd_orig)
 {
     if (!pcie_cfg::write16(bdf, 0x04, (uint16_t)(cmd_orig | 0x0400u)))
@@ -309,7 +309,7 @@ void build_frame(uint8_t* frame, uint32_t len, const uint8_t mac[6],
 
 // ── 全链路 ───────────────────────────────────────────────────────
 
-bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
+bool poll_test(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
 {
     // ① BDF 预检（身份 + 原始 Command；BAR 里的 XID 留到映射后再读）
     const uint16_t vendor = pcie_cfg::read16(bdf, 0x00);
@@ -338,8 +338,8 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
     quiet_interrupts(plat, bdf, pci_cmd_orig);
 
     // ③ BAR 探测 + 映射
-    r8169::kernel_device dev{};
-    if (r8169::kernel_locate(plat, bdf, &dev) != 0) {
+    r8169::kernel::kernel_device dev{};
+    if (r8169::kernel::kernel_locate(plat, bdf, &dev) != 0) {
         plat.log(r8169::log_level::error, "poll_test: locate failed");
         (void)pcie_cfg::write16(bdf, 0x04, pci_cmd_orig);
         return false;
@@ -372,9 +372,9 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
     }
 
     // ③'' 固件预检（fail-fast：分配 DMA / reset / 碰 PHY 之前）
-    r8169::phy_fw_blob fw{};
+    r8169::kernel::phy_fw_blob fw{};
     if (ok) {
-        const loc_code_t fw_rc = r8169::kernel_load_phy_firmware(
+        const loc_code_t fw_rc = r8169::kernel::kernel_load_phy_firmware(
             plat, "/firmware/rtl8168h-2.fw", &fw);
         if (fw_rc != 0 || !fw.valid()) {
             plat.log(r8169::log_level::error,
@@ -635,11 +635,11 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
 
     // 解映射在前：kernel_release 会写回 locate 进入时的 Command（含它临时打开的
     // MEM 位），随后我们再写 pci_cmd_orig —— 保证"最后写的是固件原值"。
-    r8169::kernel_release(plat, &dev);
+    r8169::kernel::kernel_release(plat, &dev);
     (void)pcie_cfg::write16(bdf, 0x04, pci_cmd_orig);
 
     const bool clean = plat.clean();
-    const r8169::kernel_platform::resource_stats& rs = plat.resources();
+    const r8169::kernel::kernel_platform::resource_stats& rs = plat.resources();
 
     if (touched) {
         plat.log(r8169::log_level::info,
@@ -698,7 +698,7 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
     if (!kshell_v2::confirm_subcommand("r8169 poll_test"))
         return KURD_t{};
 
-    r8169::kernel_platform plat(&out);
+    r8169::kernel::kernel_platform plat(&out);
     (void)poll_test(plat, bdf);
     return KURD_t{};
 }

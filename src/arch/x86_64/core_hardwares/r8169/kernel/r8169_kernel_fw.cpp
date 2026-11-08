@@ -10,7 +10,7 @@
  * 不做任何拷贝：返回的是 initramfs 映射窗口内的只读指针。initramfs 资产
  * 不 deal（别的消费方也可能要读；dispose 的时机归 basic_init）。
  */
-#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_fw.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
 
 #include "abi/asset_names.h"
 #include "abi/boot.h"                            /* movable_file_entry_t */
@@ -19,6 +19,7 @@
 #include "memory/main_phyaddr_access_window.h"   /* PHYACC_VA */
 
 namespace r8169 {
+namespace kernel {
 
 loc_code_t kernel_load_phy_firmware(platform& plat, const char* path,
                                     phy_fw_blob* out)
@@ -74,4 +75,5 @@ loc_code_t kernel_load_phy_firmware(platform& plat, const char* path,
     return 0;
 }
 
+}  // namespace kernel
 }  // namespace r8169

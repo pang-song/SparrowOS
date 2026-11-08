@@ -75,18 +75,15 @@ target_include_directories(e1000e_module PRIVATE
 target_link_libraries(e1000e_module PRIVATE freestanding_module_flags)
 
 # ── r8169（init.elf）──────────────────────────────────
-# 共享核心（controller / phy / phy_fw / rmon / rx）已搬到
-# src/arch/x86_64/core_hardwares/r8169/，由 init.elf 与 kernel.elf 各自编译
-# 同一份源；本文件只列 init 侧实验 wrapper 与平台适配器。
+# 共享核心（controller / phy / phy_fw / rmon / rx）的源清单唯一一份：
+# cmake/r8169_core_sources.cmake，由 init.elf / panic.elf / kernel.elf 三个
+# 世界各自编译。本文件只列 init 侧实验 wrapper 与平台适配器，绝不列共享核心
+# 文件（否则会出现第二份清单，漂移从这里开始）。
 # 第一跳：只读寄存器版面探针 + scan 面平台适配器。同样依赖 UEFI 世界的
 # PCIe 定位，panic 侧不上网。
+include(${CMAKE_SOURCE_DIR}/cmake/r8169_core_sources.cmake)
+
 set(r8169_SOURCE
-    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_controller.cpp # 控制器核心
-    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_rmon.cpp       # RMON 计数器
-    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_rx.cpp         # RX 环 + 轮询收包
-    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy.cpp        # PHY 正规 bring-up / 下电
-    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy_fw.cpp     # PHY 固件播放（opcode 解释器）
-    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy_fw_play_core.cpp # 通道/分页换算 + 回调注入
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_probe.cpp     # 硬件契约探针
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_locate.cpp    # 定位 + BAR 版面 + 开窗
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_reset_experiment.cpp # 复位判据（实体机实验）
@@ -101,12 +98,19 @@ set(r8169_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面 + 驱动面）
 )
 
-add_library(r8169_module OBJECT ${r8169_SOURCE})
+# 共享核心（init.elf 世界的一份 .o；同一份源，编译选项与 kernel 不同）
+add_library(r8169_core_init OBJECT ${R8169_CORE_SOURCES})
+target_include_directories(r8169_core_init PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/include
+)
+target_link_libraries(r8169_core_init PRIVATE freestanding_module_flags)
+target_compile_definitions(r8169_core_init PRIVATE R8169_CORE_TU=1)
 
+# init 世界的实验 wrapper + 平台适配器
+add_library(r8169_module OBJECT ${r8169_SOURCE})
 target_include_directories(r8169_module PRIVATE
     ${CMAKE_SOURCE_DIR}/src/include
 )
-
 target_link_libraries(r8169_module PRIVATE freestanding_module_flags)
 
 # ── UEFI GOP 帧缓冲（仅 init.elf）──────────────────────

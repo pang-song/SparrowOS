@@ -1,4 +1,10 @@
 #pragma once
+
+// ── 隔离守卫（Docs/r8169/interrupt_test_draft.md §12）──────────────
+// 本头只允许 kernel 专有层使用；共享核心 include 它会直接编译失败。
+#if !defined(R8169_KERNEL_LAYER)
+#  error "r8169 kernel-only header included outside kernel layer"
+#endif
 /**
  * r8169_kernel_env.h — kernel.elf 的 r8169 平台实现
  *
@@ -28,6 +34,7 @@
 class exec_log_slice;
 
 namespace r8169 {
+namespace kernel {
 
 class kernel_platform final : public platform {
 public:
@@ -75,4 +82,5 @@ private:
     resource_stats resources_{};
 };
 
+}  // namespace kernel
 }  // namespace r8169
