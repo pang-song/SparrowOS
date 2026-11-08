@@ -182,6 +182,32 @@ for seg in dumpable_segments (按 PA 升序):
   - 发送端只补发 `[cum_seq, last_sent]` 里位图为 0 的 seq；
 - 重复帧（seq < cum_seq）接收端只 `pwrite` 到同一 PA，天然幂等；计数即可。
 
+### 5.1 吞吐与空转率（256 entry 环 / 9K 帧 / 1 Gbps）
+
+一帧（payload 8960，线上含前导 8B + FCS 4B + IFG 12B）= **8998 B ≈ 72.0 µs**，
+有效载荷速率 **124.5 MB/s**（≈ 996 Mbps）。32 GiB 的纯线速下限是 **4.6 min**。
+
+| 模式 | 空闲率 | 有效速率 | 32 GiB 用时 |
+|---|---:|---:|---:|
+| 逐帧 `submit → wait`（不流水） | ~20%（每帧多 18 µs ISR/唤醒） | 99.6 MB/s | 5.8 min |
+| burst 8 + ACK（RTT 50–100 µs） | 8–15% | 106–114 MB/s | 5.0–5.4 min |
+| **burst 16 + ACK** | **4–8%** | **114–119 MB/s** | **4.8–5.0 min** |
+| burst 32 + ACK | 2–4% | 119–122 MB/s | 4.7–4.8 min |
+
+结论（也是对本节算法的一条硬要求）：
+
+- **必须流水**：一个 burst 的 16 帧先全部 `tx_submit`，再按序 `tx_wait`；
+  否则每帧多出的 18 µs 完成中断/唤醒会把空闲率抬到 20%
+  （32 GiB 多花约 1.2 min）。M2a 实测 `wait_us=18–48`（74 B 帧）就是这条的输入。
+- **burst 16 合适**：ACK 往返（50–100 µs）摊到 1.16 ms 的 burst 上只剩 4–8%；
+  再往上加收益递减，且接收端 socket 缓冲开始吃紧
+  （16×9K=144 KiB，默认 `rmem_max` 只有 208 KiB）。
+- **256 entry 环不是瓶颈**：窗口只用到 16 条（6%），环深留的是以后大窗口/多会话的余量；
+  真正的上界是"接收端能缓冲多少"和"多久对一次账"。
+- 流水要求同一时刻有 16 块帧缓冲在飞，所以引擎要带 **16 × 9024 B ≈ 141 KiB 静态缓冲**
+  （零拷贝，BSS，不分配）。按 seq % 窗口复用；一个 burst 内不复用，跨 burst
+  在 `tx_wait` 全部返回后才复用。
+
 ## 6. 阶段 3：收尾
 
 ```
@@ -200,7 +226,10 @@ END {last_seq, frames, bytes, elapsed_ms}
 
 ## 7. 单线程 / panic.elf 兼容的引擎边界
 
-引擎（`src/utils/spdb_memdump.cpp`，名字待定）**不知道**自己在哪个世界：
+引擎放 **`src/utils/spdb_memdump.{h,cpp}`**（与 `fullmemdump.cpp` 同模块）：
+三世界编同一份，且以后它就是 SparrowOS 侧 SpDB 客户端的核心组件之一
+（kshell-over-SpDB / logcat / gdbstub 都会复用同一套"确认对端 → 元数据 →
+数据 → 对账"骨架）。**不知道**自己在哪个世界：
 
 ```cpp
 struct md_platform {
@@ -228,17 +257,37 @@ int spdb_memdump_run(md_platform* plat, const md_request* req);
 
 ## 8. 接收端（PSLaptop，C++）
 
+### 8.1 传输期：稀疏裸物理镜像
+
 - AF_PACKET + `ETH_P_ALL`/0x88B5，绑定接口；按 `magic/stream/session` 过滤；
 - 输出两个文件：
   - `<out>.img`：**稀疏裸物理镜像**，`pwrite(fd, payload, len, pa)`，
     `ftruncate(dram_top)`。文件偏移 = PA，缺口就是不可 dump 区间；
+    这是**传输期格式**——幂等、可重传、不需要顺序；
   - `<out>.meta`：`note` + `memseg[]` + `kseg[]` + 会话统计（版本、时间、
-    burst、重传次数、CRC）。接收端直接 `reinterpret_cast<const spdb::md::note*>`，
-    与内核 ABI 同头；
+    burst、重传次数）。直接 `reinterpret_cast<const spdb::md::note*>`。
 - 数据面：预分配 9K 接收缓冲 + 批量 `recv`（或 `recvmmsg`），单线程循环；
   ACK 在 checkpoint 时回，不逐帧回；
 - 边界检查：`pa+bytes` 必须落在某个 `memseg` 内，否则计数丢弃（不写文件）；
 - 退出条件：END→DONE 后 fsync；空闲 5 s 未收到帧 → 关闭会话并保留现场。
+
+### 8.2 收尾清洗：稀疏镜像 → ELF core（复用 `sparrowos_vmcore.h`）
+
+传输完成后（或边收边做）由接收端的 clean 阶段把 `.img + .meta` 转成标准
+ELF64 CORE，**布局与 note 直接复用 `src/include/abi/sparrowos_vmcore.h`**：
+
+- 每个 `memseg` 一个 `PT_LOAD`：`p_vaddr = p_paddr = seg.pa`，
+  `p_filesz = seg.bytes`，`p_offset` 连续（与 `fullmemdump()` 同构，
+  `Tools/tcg-trace/vmcore-mkcore.py` / `gdb kernel.elf <core>` 直接吃）；
+- note：`Elf64_Nhdr{namesz=8, descsz=176, type=0x53504D44}` + `"SPARROW\0"`
+  + `SparrowOS_note_struct_t`，**整条 note 最后写**（"note 有效 = 完成"，
+  与现有实现同一语义）；
+- `kintervals[4]` 来自 `.meta` 的 `note`（发送端已从 `panic_v2_bbs()` 取到）；
+- 清洗器**不重新推导**任何字段，只做搬运与长度对齐——与 `fullmemdump()`
+  唯一不同的是数据来源（网络镜像而不是 RavenFS 写入）。
+
+> 代价：ELF core 的 PT_LOAD 是**密排**的，dumpable RAM 有多大文件就多大
+> （32 GiB 机器 ≈ 30+ GiB 文件）。稀疏 `.img` 只是传输期省磁盘的中间态。
 
 ## 9. 失败 / 超时 / 幂等
 
@@ -256,19 +305,18 @@ int spdb_memdump_run(md_platform* plat, const md_request* req);
 | 步 | 内容 | 判据 |
 |---|---|---|
 | M2b | 9K 单帧 TX（`tx jumbo`），对端 MTU 9000 抓包 | 9014 B 帧到达、完成时间 ~72 µs |
-| M2c | ABI 头 + 引擎骨架 + 接收端 C++，**dump 1 MiB**，burst=4 | `.img` 与 `.meta` 可读，CRC/段数对平 |
-| M2d | burst=16 + 重传路径（人为丢一帧）+ 全量 dump | 断点补发后文件完整、无缺 seq |
-| M2e | panic.elf 侧 r8169 交接 + 无中断 dump | panic 现场能落一份 `.img` |
+| M2c | `abi/spdb_memdump.h` + 引擎骨架 + 接收端 C++，**dump 1 MiB**，burst=4 | `.img`/`.meta` 可读，seq/字节数对平 |
+| M2d | burst=16 流水 + 重传路径（人为丢一帧）+ 全量 dump | 补发后文件完整、空闲率 4–8% |
+| M2e | 接收端 clean：稀疏镜像 → ELF core（复用 vmcore note） | `gdb kernel.elf <core>` 能打开、kintervals 正确 |
+| M2f | panic.elf 侧 r8169 交接 + 无中断 dump | panic 现场能落一份 `.img` |
 
 ## 11. 待设计方拍板
 
-1. **输出文件形态**：稀疏裸物理镜像（偏移=PA）够不够？还是接收端要顺带生成
-   ELF core 包装（复用 `Tools/tcg-trace/vmcore-mkcore.py` 的思路）？
-2. **burst 默认值**：16 是否合适（16×9K=144 KiB，默认 `rmem_max` 208 KiB）；
-   要不要在 probe_ack 里让接收端按自己的 socket 缓冲回报？
-3. **zero-page 优化**（`data.flags bit0`）：跳全零页 + 接收端留洞，
-   能显著缩短 32 GiB 的空闲内存传输；要不要进 v1？
-4. **image_crc 口径**：在线 dump 的哈希只做统计、不做判据（与 vmcore note
-   一致），panic dump 才作为完成凭证——确认这个双口径。
-5. **协议引擎放哪**：`src/utils/`（与 `fullmemdump.cpp` 同模块，init/panic 已编）
-   还是独立模块再让 kernel 链接？涉及三世界的构建清单。
+1. **zero-page 优化**（`data.flags bit0`）：跳全零页 + 接收端留洞，
+   能显著缩短 32 GiB 空闲内存的传输；要不要进 v1？
+2. **哈希口径**：在线 dump 不做整图哈希（与 vmcore note 一致），
+   panic dump 是否需要单独的完成凭证？如果需要，放在 `end` 里还是只在本地统计？
+3. **clean 的时机**：接收端收完一次性清洗（磁盘需要 ≈ RAM 大小的空闲），
+   还是边收边写 ELF（省一份中间文件，但重传/乱序会让偏移计算变复杂）？
+4. **`burst` 是否自适应**：固定 16，还是按 ACK 延迟/缺帧率在 8/16/32 之间调
+   （接收端在 `probe_ack` 里回报上限）？
