@@ -1121,6 +1121,36 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
                   (unsigned long)age_ms,
                   (age_ms > 5000 && r8169::kernel::dump_active())
                       ? "  [注意：>5s 没有进度更新]" : "");
+
+        // 卡住时把 TX/ISR 现场一起打出来。判据：
+        //   · submitted == completed、in_flight 很小 → 帧都「发完」了，
+        //     丢包发生在对面或线上；
+        //   · in_flight 卡在某个值 / completed 落后 → 描述符没被收割，
+        //     是我们自己的 TX 路径（tx_wait 等的就是它）；
+        //   · tx_err / last_status 里的 TxDescUnavail → 芯片报了发送侧错误。
+        // 这三种形状对应完全不同的修法，别靠猜。
+        if (age_ms > 5000 && r8169::kernel::dump_active()) {
+            const r8169::kernel::tx_stats ts = r8169::kernel::tx_current();
+            const r8169::kernel::isr_stats& is = r8169::kernel::isr_current();
+            out.print(klog::level::WARNING,
+                      "dump: tx submitted=%lu completed=%lu cur=%lu dirty=%lu "
+                      "in_flight=%u full_waits=%lu doorbells=%lu\n"
+                      "dump: isr irqs=%lu tx=%lu tx_err=%lu other=%lu stray=%lu "
+                      "last_status=0x%04x\n",
+                      (unsigned long)ts.submitted,
+                      (unsigned long)ts.completed,
+                      (unsigned long)ts.cur_seq,
+                      (unsigned long)ts.dirty_seq,
+                      (unsigned)ts.in_flight,
+                      (unsigned long)ts.full_waits,
+                      (unsigned long)ts.doorbells,
+                      (unsigned long)is.irqs,
+                      (unsigned long)is.tx,
+                      (unsigned long)is.tx_err,
+                      (unsigned long)is.other,
+                      (unsigned long)is.stray,
+                      (unsigned)is.last_status);
+        }
         return KURD_t{};
     }
 
