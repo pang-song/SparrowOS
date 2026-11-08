@@ -315,6 +315,7 @@ run_r8169_l2_codec: r8169_l2_codec_test
 #   run_spdb_memdump_drop  : 丢 seq=0 一次，验证重传与幂等写
 #   run_spdb_memdump_storm : 丢 seq=16 八次，验证重传窗口不扩散
 #   run_spdb_memdump_limit : limit 在段中间截断 + 丢最后一个短帧
+#   run_spdb_memdump_stuck : 洞永远补不上，必须判死（ack_timeout）而不是活锁
 # ────────────────────────────────────────────────────────────────
 SPDB_MD_SRCS = ../utils/spdb_memdump.cpp
 spdb_memdump_host: spdb_memdump_host.cpp $(SPDB_MD_SRCS)
@@ -332,7 +333,10 @@ run_spdb_memdump_storm: spdb_memdump_host
 run_spdb_memdump_limit: spdb_memdump_host
 	./spdb_memdump_host l
 
-.PHONY: run_spdb_memdump run_spdb_memdump_drop run_spdb_memdump_storm run_spdb_memdump_limit
+run_spdb_memdump_stuck: spdb_memdump_host
+	./spdb_memdump_host x
+
+.PHONY: run_spdb_memdump run_spdb_memdump_drop run_spdb_memdump_storm run_spdb_memdump_limit run_spdb_memdump_stuck
 
 # ────────────────────────────────────────────────────────────────
 # kpool_bitmap_test — kpool 位图"整段置位/清位"的宿主回归

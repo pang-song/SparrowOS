@@ -8,6 +8,7 @@
  *   ./spdb_memdump_host d     丢 seq=0 一次：验证重传路径与幂等写
  *   ./spdb_memdump_host s     丢 seq=16 八次：验证缺口优先（不再发新数据）
  *   ./spdb_memdump_host l     limit 在段中间截断 + 丢最后一个短帧
+ *   ./spdb_memdump_host x     某个 seq 永远收不到：必须在 32 轮后判死退出
  *
  * 三个不变量（任何模式都必须成立）：
  *   · retrans 恰好等于注入的丢包次数（多一次都说明在洪泛）；
@@ -238,6 +239,7 @@ int main(int argc, char** argv) {
     const bool drop  = (mode[0] == 'd');   // 丢 seq=0 一次
     const bool storm = (mode[0] == 's');   // 丢 seq=16 八次：重传窗口扩散的形状
     const bool limit = (mode[0] == 'l');   // limit 在段中间截断 + 丢最后那个短帧
+    const bool stuck = (mode[0] == 'x');   // 某个 seq 永远收不到：必须判死，不能无限重试
 
     // 流长度（帧数）：limit 模式下最后一段被截断，帧数要重算。
     const uint64_t kLimitBytes = 200000;
@@ -255,6 +257,7 @@ int main(int argc, char** argv) {
     if (drop) { g_rx.drop_budget[0] = 1; expect_retrans = 1; }
     if (storm) { g_rx.drop_budget[16] = 8; expect_retrans = 8; }
     if (limit) { g_rx.drop_budget[kNframes - 1] = 1; expect_retrans = 1; }
+    if (stuck) { g_rx.drop_budget[16] = 0xFFFFFFFFu; }
 
     std::vector<phymem_segment> segs = {
         {kSegABase, kSegASize, OS_KERNEL_DATA},
@@ -291,6 +294,17 @@ int main(int argc, char** argv) {
            (unsigned long)prog.acked, (unsigned long)prog.frames,
            (unsigned long)prog.bytes, (unsigned long)prog.retrans,
            g_rx.max_lag);
+
+    if (stuck) {
+        // 缺口优先 + 32 轮无进展判死：必须是 ack_timeout，不是活锁。
+        if (rc != static_cast<int>(md::status::ack_timeout)) {
+            printf("stuck: rc=%d，期望 ack_timeout(%d)\n", rc,
+                   static_cast<int>(md::status::ack_timeout));
+            return 1;
+        }
+        printf("OK (x: stalled -> ack_timeout after retries)\n");
+        return 0;
+    }
 
     if (rc != 0) return 1;
 
