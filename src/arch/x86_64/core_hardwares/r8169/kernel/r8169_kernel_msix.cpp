@@ -32,6 +32,11 @@
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  /* out_interrupt_vec_alloc/free */
 #include "arch/x86_64/PCIe/base.h"                /* MSIX_entry_t */
 #include "arch/x86_64/PCIe/pcie_config.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_isr.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+
+namespace R = r8169::regs;
 
 namespace r8169 {
 namespace kernel {
@@ -42,13 +47,6 @@ msix_state g_msix{};
 
 /// 表项结构体大小（PCIe 规范固定 16 B）。
 constexpr uint64_t kMsixEntryBytes = 16;
-
-/// M0.3 期间不该有任何中断进来。真进来了就记账，由上层日志暴露。
-uint64_t r8169_msix_unexpected(interrupt_token_t*)
-{
-    ++g_msix.stray_irqs;
-    return 0;
-}
 
 inline MSIX_entry_t* entry_at(uint32_t index)
 {
@@ -103,6 +101,7 @@ void log_layout(platform& plat, const msix_layout& L)
 }  // namespace
 
 bool msix_active() { return g_msix.active; }
+bool msix_armed()  { return g_msix.armed; }
 const msix_state& msix_current() { return g_msix; }
 
 // ── 建立 ───────────────────────────────────────────────────────
@@ -194,9 +193,13 @@ loc_code_t msix_up(platform& plat, const kernel_device& dev)
     fence();
 
     // ⑤ 申请向量
+    //
+    // handler 从 M1b 起就是真正的 ISR。这一步不放开任何事件源
+    // （FunctionMask=1 + IntrMask=0），所以 handler 不会被打到；
+    // 一旦被打到，ISR 会把"没有可处理位"记进 isr_stats.stray。
     g_msix.processor_id = fast_get_processor_id();
     __uint128_t priv = (__uint128_t)(uint64_t)(uintptr_t)&g_msix;
-    interrupt_token_t token = { priv, 0, r8169_msix_unexpected };
+    interrupt_token_t token = { priv, 0, r8169_isr };
     KURD_t kurd{};
     const uint8_t vec = out_interrupt_vec_alloc(&token, g_msix.processor_id, &kurd);
     if (error_kurd(kurd) || vec == INVALID_INTERRUPT_VEC) {
@@ -250,6 +253,71 @@ loc_code_t msix_up(platform& plat, const kernel_device& dev)
     return 0;
 }
 
+// ── 放开 / 收回事件源（M1b）────────────────────────────────────
+loc_code_t msix_arm(platform& plat, controller& ctl, uint16_t mask)
+{
+    if (!g_msix.active) {
+        plat.log(log_level::error,
+                 "msix: arm before up — run `r8169 msix on` first");
+        return SRC_LOC();
+    }
+    if (mask == 0) {
+        plat.log(log_level::error, "msix: arm with empty mask");
+        return SRC_LOC();
+    }
+
+    // ① 二级闸：芯片侧 IntrMask。此刻 FunctionMask 仍为 1，消息出不去。
+    const uint16_t before = ctl.r16(R::IntrMask);
+    ctl.w16(R::IntrMask, mask);
+
+    // ② 清掉上一任留下的挂起位（W1C），别开门就吃一发旧的。
+    ctl.w16(R::IntrStatus, 0xFFFF);
+
+    // ③ 总闸：Enable=1 + FunctionMask=0。
+    const uint16_t cap = static_cast<uint16_t>(g_msix.layout.cap_offset + 2);
+    if (!pcie_cfg::write16(g_msix.bdf, cap, 0x8000u)) {
+        ctl.w16(R::IntrMask, before);
+        plat.log(log_level::error, "msix: arm write Message Control failed");
+        return SRC_LOC();
+    }
+    const uint16_t rb = pcie_cfg::read16(g_msix.bdf, cap);
+    if ((rb & 0xC000u) != 0x8000u) {
+        ctl.w16(R::IntrMask, before);
+        plat.log(log_level::error,
+                 "msix: arm readback 0x%04x (want Enable=1 FunctionMask=0)", rb);
+        return SRC_LOC();
+    }
+
+    g_msix.armed = true;
+    plat.log(log_level::info,
+             "msix: armed mask=0x%04x (IntrMask 0x%04x -> 0x%04x, ctrl=0x%04x)",
+             (unsigned)mask, (unsigned)before,
+             (unsigned)ctl.r16(R::IntrMask), (unsigned)rb);
+    return 0;
+}
+
+loc_code_t msix_disarm(platform& plat, controller& ctl)
+{
+    if (!g_msix.active)
+        return 0;                                  // 幂等
+
+    // ① 先关二级闸：芯片不再拉中断线。
+    ctl.w16(R::IntrMask, 0x0000);
+    // ② 清挂起，避免"关了闸还挂着一发"。
+    ctl.w16(R::IntrStatus, 0xFFFF);
+    // ③ 再关总闸：Enable=1 + FunctionMask=1（Enable 位留给 msix_down 去清）。
+    if (g_msix.layout.present)
+        (void)pcie_cfg::write16(g_msix.bdf,
+                                static_cast<uint16_t>(g_msix.layout.cap_offset + 2),
+                                0xC000u);
+
+    const bool was = g_msix.armed;
+    g_msix.armed = false;
+    if (was)
+        plat.log(log_level::info, "msix: disarmed (IntrMask=0, function masked)");
+    return 0;
+}
+
 // ── 拆除 ───────────────────────────────────────────────────────
 loc_code_t msix_down(platform& plat)
 {
@@ -258,7 +326,14 @@ loc_code_t msix_down(platform& plat)
         return 0;
     }
 
-    // ① 先关 Enable + 置 Function Mask
+    // ⓪ 先收回事件源：M1b 起 ISR 会敲 RX 门铃，必须"不会再有人敲门"之后再拆。
+    if (g_msix.active) {
+        controller* ctl = online_controller();
+        if (ctl != nullptr)
+            (void)msix_disarm(plat, *ctl);
+    }
+
+    // ① 关 Enable + 置 Function Mask
     if (g_msix.layout.present) {
         (void)pcie_cfg::write16(g_msix.bdf,
                                 (uint16_t)(g_msix.layout.cap_offset + 2),
@@ -292,13 +367,13 @@ loc_code_t msix_down(platform& plat)
                  (unsigned long)g_msix.map_pa);
     }
 
-    const uint64_t stray = g_msix.stray_irqs;
-    g_msix = msix_state{};
+    const isr_stats& isr = isr_current();
+    plat.log((isr.stray == 0 && isr.no_ctl == 0) ? log_level::info : log_level::error,
+             "msix: down (isr irqs=%lu rx=%lu stray=%lu no_ctl=%lu)",
+             (unsigned long)isr.irqs, (unsigned long)isr.rx,
+             (unsigned long)isr.stray, (unsigned long)isr.no_ctl);
 
-    plat.log(stray == 0 ? log_level::info : log_level::error,
-             "msix: down (stray_irqs=%lu%s)",
-             (unsigned long)stray,
-             stray == 0 ? "" : " — 掩码纪律有漏，查 IntrMask/FunctionMask");
+    g_msix = msix_state{};
     return 0;
 }
 

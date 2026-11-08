@@ -112,5 +112,11 @@ const kernel_device* online_device();
 /// rx_worker 要 drain 它，所以环对象必须能被同层模块取到；所有权仍在 online。
 rx_ring* online_rx();
 
+/// 当前在线设备的控制器（offline / 拆除中为 nullptr）。
+///
+/// **ISR 安全**：只返回静态对象的指针，不解引用堆。判据用 `build_stage`，
+/// 所以在 teardown 的最后一步（对象析构）之前一直有效。
+controller* online_controller();
+
 }  // namespace kernel
 }  // namespace r8169

@@ -51,7 +51,8 @@ set(r8169_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_fw.cpp      # initramfs 资产 → PHY 固件字节
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_online.cpp   # online/offline 生命周期（M0.2，无中断）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_msix_decode.cpp     # MSI-X cap 纯解码（宿主可测）
-    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_msix.cpp     # MSI-X 管线（M0.3，不接事件源）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_msix.cpp     # MSI-X 管线（M0.3 建，M1b arm）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_isr.cpp      # 唯一中断向量（M1b：TX 先、RX 后）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_board.cpp           # 共享画板（堆 + 静态指针，M0.4）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_l2.cpp        # L2 帧事件环（M1a）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_rx_sub.cpp    # 四个 RX 订阅者（M1a）

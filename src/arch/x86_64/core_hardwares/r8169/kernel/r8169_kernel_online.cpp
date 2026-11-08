@@ -92,16 +92,18 @@ void teardown_all(platform& plat)
     if (g_stage == build_stage::objects) {
         controller& ctl = ctl_at();
 
-        // ① 先停 rx_worker：它是 RX 环的唯一读者，环被 release 之后再 drain
-        //    就是 UAF。哪怕收尸失败也必须先返回错误（这里没有第二条路可选）。
-        if (rx_worker_active())
-            (void)rx_worker_stop(plat);
-
-        // ② 再拆中断管线：向量与表映射属于"上层"，必须在设备还能被访问时
-        //    归还 —— 解映射之后再写 Message Control 就是 #PF。
+        // ① 先拆中断管线（含 disarm）：M1b 起 RX 门铃由 ISR 敲，必须先让
+        //    "不会再有人敲门"成立，再停 worker。msix_down 内部先写
+        //    IntrMask=0、再关 FunctionMask、最后才释放向量——顺序反过来就会
+        //    出现"向量已归还、芯片仍发消息"的窗口。
         //    只有真的建过才拆，否则会打一行误导性的 "already down"。
         if (msix_active())
             (void)msix_down(plat);
+
+        // ② 再停 rx_worker：它是 RX 环的唯一读者，环被 release 之后再 drain
+        //    就是 UAF。哪怕收尸失败也必须先返回错误（这里没有第二条路可选）。
+        if (rx_worker_active())
+            (void)rx_worker_stop(plat);
 
         if (g_ctx.touched) {
             (void)phy_at().power_down();
@@ -362,6 +364,15 @@ rx_ring* online_rx()
     if (g_ctx.st == driver_state::offline || g_stage != build_stage::objects)
         return nullptr;
     return &rx_at();
+}
+
+controller* online_controller()
+{
+    // 判据用 `g_stage`，不用 `g_ctx.st`：teardown 过程中状态字可能已经先改，
+    // 但对象析构在本函数返回之后才做；这期间 ISR 仍需要一个可用指针。
+    if (g_stage != build_stage::objects)
+        return nullptr;
+    return &ctl_at();
 }
 
 }  // namespace kernel

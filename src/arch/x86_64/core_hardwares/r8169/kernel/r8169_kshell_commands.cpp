@@ -29,6 +29,7 @@
 #include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_isr.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
@@ -599,9 +600,9 @@ void print_usage(exec_log_slice& out)
               "          r8169 poll_test <BDF>     first-hop poll test (bye on exit)\n"
               "          r8169 online <BDF> [intr]  bring device up (keeps it up)\n"
               "          r8169 offline            bring it down + free resources\n"
-              "          r8169 msix on|off        MSI-X pipeline (M0.3: no event source)\n"
+              "          r8169 msix on|arm|off    MSI-X pipeline; arm = RX 中断门铃（M1b）\n"
               "          r8169 board on|off|dump  shared board (heap object, M0.4)\n"
-              "          r8169 worker start|stop|kick  rx_worker skeleton (M0.4)\n"
+              "          r8169 worker start|stop rx_worker（M1b：ISR 敲铃，无手工 kick）\n"
               "          r8169 sub start|stats|stop   4 RX subscribers (M1a)\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
@@ -733,15 +734,19 @@ KURD_t do_msix(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: r8169 msix on|off   (device must be online)\n");
+                  "[ERROR] Usage: r8169 msix on|arm|off   (device must be online)\n"
+                  "        on  = 建管线，FunctionMask=1，不放开事件源\n"
+                  "        arm = 放开 RX 位 + FunctionMask=0（要求先 on）\n"
+                  "        off = 收回事件源并拆管线\n");
         return KURD_t{};
     }
 
     const bool on = tok_is(line->tokens[2], "on");
     const bool off = tok_is(line->tokens[2], "off");
-    if (!on && !off) {
+    const bool arm = tok_is(line->tokens[2], "arm");
+    if (!on && !off && !arm) {
         out.print(klog::level::ERROR,
-                  "[ERROR] r8169 msix: unknown action (only `on` / `off`)\n");
+                  "[ERROR] r8169 msix: unknown action (on / arm / off)\n");
         return KURD_t{};
     }
 
@@ -751,21 +756,46 @@ KURD_t do_msix(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
-    if (!confirm_r8169(on ? "r8169 msix on" : "r8169 msix off"))
+    if (!confirm_r8169(on ? "r8169 msix on"
+                          : (arm ? "r8169 msix arm" : "r8169 msix off")))
         return KURD_t{};
 
     r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
     sink_scope scope(plat, out);
 
-    const loc_code_t rc = on
-        ? r8169::kernel::msix_up(plat, *r8169::kernel::online_device())
-        : r8169::kernel::msix_down(plat);
+    loc_code_t rc = 0;
+    if (on) {
+        rc = r8169::kernel::msix_up(plat, *r8169::kernel::online_device());
+    } else if (off) {
+        rc = r8169::kernel::msix_down(plat);
+    } else {
+        r8169::controller* ctl = r8169::kernel::online_controller();
+        if (ctl == nullptr) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 msix arm: no controller (offline?)\n");
+            return KURD_t{};
+        }
+        if (!r8169::kernel::msix_active()) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 msix arm: pipeline not up — run `r8169 msix on`\n");
+            return KURD_t{};
+        }
+        // 新一轮测试：ISR 计数从 0 起，判据里"中断确实来过"才有意义。
+        r8169::kernel::isr_reset();
+        rc = r8169::kernel::msix_arm(plat, *ctl, r8169::kernel::kRxIntrMask);
+    }
 
     const auto& rs = plat.resources();
+    const r8169::kernel::isr_stats& isr = r8169::kernel::isr_current();
     out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
-              "r8169 msix %s: %s (rc=0x%lx) | dma_live=%lu mmio_live=%lu\n",
-              on ? "on" : "off", rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
-              (unsigned long)rs.dma_live(), (unsigned long)rs.mmio_live());
+              "r8169 msix %s: %s (rc=0x%lx) | dma_live=%lu mmio_live=%lu | "
+              "isr irqs=%lu rx=%lu stray=%lu other=%lu no_ctl=%lu last=0x%04x\n",
+              on ? "on" : (arm ? "arm" : "off"),
+              rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
+              (unsigned long)rs.dma_live(), (unsigned long)rs.mmio_live(),
+              (unsigned long)isr.irqs, (unsigned long)isr.rx,
+              (unsigned long)isr.stray, (unsigned long)isr.other,
+              (unsigned long)isr.no_ctl, (unsigned)isr.last_status);
     return KURD_t{};
 }
 
@@ -840,7 +870,8 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
                   "board: l2 pub=%lu other=%lu drop=%lu (short=%lu len=%lu status=%lu frag=%lu)\n"
                   "board: l2 capture ipv4=%s ipv6=%s arp=%s spdb=%s (- = 未抓到)\n",
                   (unsigned long)b->phase, (unsigned long)b->stop,
-                  (unsigned long)b->fatal, (unsigned long)b->wake_seq,
+                  (unsigned long)b->fatal,
+                  (unsigned long)r8169::kernel::rx_doorbell_seq(),
                   (unsigned long)b->worker_tid, (unsigned long)b->worker_cpu,
                   (unsigned long)b->worker_rounds, (unsigned long)b->worker_frames,
                   (unsigned long)b->worker_hb_us,
@@ -865,7 +896,7 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: r8169 worker start|stop|kick\n");
+                  "[ERROR] Usage: r8169 worker start|stop\n");
         return KURD_t{};
     }
 
@@ -873,7 +904,6 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
     sink_scope scope(plat, out);
 
     loc_code_t rc = 0;
-    bool is_kick = false;
     if (tok_is(line->tokens[2], "start")) {
         if (!confirm_r8169("r8169 worker start"))
             return KURD_t{};
@@ -889,16 +919,9 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
         if (!confirm_r8169("r8169 worker stop"))
             return KURD_t{};
         rc = r8169::kernel::rx_worker_stop(plat);
-    } else if (tok_is(line->tokens[2], "kick")) {
-        is_kick = true;
-        rc = r8169::kernel::rx_worker_kick(plat);
-        // kick 只是唤醒 worker；drain 是另一个核上的事。给一个调度窗口，
-        // 让「这次 kick 到底发布了多少帧」能在同一条输出里看见——否则
-        // operator 只能靠猜「帧是不是已经进 L2 了」。
-        kthread_sleep(2000);
     } else {
         out.print(klog::level::ERROR,
-                  "[ERROR] r8169 worker: unknown action (start/stop/kick)\n");
+                  "[ERROR] r8169 worker: unknown action (start/stop)\n");
         return KURD_t{};
     }
 
@@ -913,11 +936,6 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
               r8169::kernel::rx_worker_active() ? 1u : 0u,
               (unsigned long)r8169::kernel::rx_worker_tid(),
               r8169::kernel::rx_worker_faults(), pub, subs);
-    if (rc == 0 && is_kick && subs == 0 && pub != 0) {
-        out.print(klog::level::WARNING,
-                  "r8169 worker kick: 当前没有订阅者，这 %lu 条事件只留在 L2 环里；"
-                  "先 `r8169 sub start` 再发包/踢\n", pub);
-    }
     return KURD_t{};
 }
 
@@ -966,7 +984,7 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
             return KURD_t{};
         }
 
-        // 给四个订阅者一个调度窗口，把上一批 kick 的事件处理完。
+        // 给四个订阅者一个调度窗口，把上一批门铃的事件处理完。
         kthread_sleep(2000);
 
         // 有落盘通道时先把环搬进文件（并回显每类前 4 行）；没有则下面
@@ -1035,6 +1053,15 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
                   (unsigned long)b->l2.drop_status,
                   (unsigned long)b->l2.drop_frag);
 
+        const r8169::kernel::isr_stats& isr = r8169::kernel::isr_current();
+        out.print(klog::level::INFO,
+                  "irq: isr=%lu rx=%lu stray=%lu other=%lu no_ctl=%lu "
+                  "last=0x%04x armed=%u\n",
+                  (unsigned long)isr.irqs, (unsigned long)isr.rx,
+                  (unsigned long)isr.stray, (unsigned long)isr.other,
+                  (unsigned long)isr.no_ctl, (unsigned)isr.last_status,
+                  r8169::kernel::msix_armed() ? 1u : 0u);
+
         out.print(klog::level::INFO,
                   "worker: rounds=%lu frames=%lu | sub active=%u faults=0x%x\n",
                   (unsigned long)b->worker_rounds,
@@ -1060,7 +1087,7 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
         // delta != 0 有两种成因，日志要能直接区分，不让人去猜：
         //   · 订阅者还没跑完最后一批 → 再等一下、再跑一次 stats；
         //   · 事件是在订阅者 start 之前发布的（cursor 一开始就等于 published）
-        //     → 跳过的历史不会补发，需要重新发包 + kick。
+        //     → 跳过的历史不会补发，需要重新发包（ISR 门铃）。
         if (delta != 0) {
             const uint64_t start0 =
                 __atomic_load_n(&b->subs[0].start_seq, __ATOMIC_RELAXED);
@@ -1068,7 +1095,7 @@ KURD_t do_sub(const line_t* line, exec_log_slice& out)
                 out.print(klog::level::WARNING,
                           "balance: 未消费的事件都在 sub start 之前发布"
                           "（start=%lu）——订阅者不追溯历史；"
-                          "请重新发包后再 `r8169 worker kick`\n",
+                          "确认 `r8169 msix arm` 已打开后重新发包\n",
                           (unsigned long)start0);
             } else {
                 out.print(klog::level::WARNING,

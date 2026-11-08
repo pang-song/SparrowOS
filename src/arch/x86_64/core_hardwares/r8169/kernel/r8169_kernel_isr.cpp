@@ -1,0 +1,98 @@
+/**
+ * r8169_kernel_isr.cpp — 唯一中断向量的处理体（M1b）
+ *
+ * 形状照 NVMe 的 CQ 完成路径：锁内翻谓词 → 出锁 pop/flush。差别只在
+ * "完成记录"的来源：NVMe 每个完成带一条 CQE 自带 CID；r8169 没有逐槽
+ * 完成记录，一个 TxOK 可能覆盖多条完成，所以 TX 段将来必须扫
+ * `dirty..cur`，不能"一个中断处理一个槽"。本跳 TX 通道还没落地，先留空段。
+ *
+ * 本文件只碰静态存储：
+ *   · 控制器 → `online_controller()`（静态 placement-new 的对象）；
+ *   · RX 门铃 → `rx_doorbell_ring()`（BSS 里的 seq + waitq）；
+ *   · 计数 → 本文件的 `g_isr`。
+ * 一个堆指针都不解引用 —— 画板可能已经被 `board_destroy()` 释放。
+ */
+
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_isr.h"
+
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+
+namespace R = r8169::regs;
+namespace D = r8169::defs;
+
+namespace r8169 {
+namespace kernel {
+
+namespace {
+
+isr_stats g_isr{};
+
+}  // namespace
+
+uint64_t r8169_isr(interrupt_token_t*)
+{
+    controller* ctl = online_controller();
+    if (ctl == nullptr) {
+        // 拆除竞态：向量理论上在 msix_down 里已释放，走到这里说明有人没按序。
+        // 不 panic（ISR 里 panic 会把整机带走），记账让命令层暴露。
+        __atomic_add_fetch(&g_isr.no_ctl, 1ull, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint16_t st = ctl->r16(R::IntrStatus);
+    __atomic_store_n(&g_isr.last_status, st, __ATOMIC_RELAXED);
+    if (st == 0)
+        return 0;
+
+    uint16_t ack = 0;
+
+    // ── ① TX 完成（下一笔接 TX 通道）──────────────────────────
+    //    落地后在这里：扫 dirty..cur → 写 cookie → 翻 token → 逐 entry pop。
+    //    注意：TX 段要**无条件扫**，不能只在 TxOK 置位时扫 —— TxOK 是 W1C
+    //    单 bit，丢一次边沿就会有一批完成没人唤醒。
+
+    // ── ② RX：只敲门铃，环仍归 rx_worker ─────────────────────
+    const uint16_t rx = static_cast<uint16_t>(st & kRxIntrMask);
+    if (rx != 0) {
+        __atomic_add_fetch(&g_isr.rx, 1ull, __ATOMIC_RELAXED);
+        rx_doorbell_ring();
+        ack |= rx;
+    }
+
+    if ((st & D::LinkChg) != 0) {
+        __atomic_add_fetch(&g_isr.link, 1ull, __ATOMIC_RELAXED);
+        ack |= static_cast<uint16_t>(D::LinkChg);
+    }
+
+    if (ack == 0) {
+        // 没有可处理位：只可能是掩码纪律漏了（或者位定义对不上）。
+        __atomic_add_fetch(&g_isr.stray, 1ull, __ATOMIC_RELAXED);
+        return TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
+    }
+
+    const uint16_t unhandled = static_cast<uint16_t>(st & ~ack);
+    if (unhandled != 0)
+        __atomic_add_fetch(&g_isr.other, 1ull, __ATOMIC_RELAXED);
+
+    // W1C：只回写处理过的位。没处理的位留着，下一轮还能在 last_status 里看到。
+    ctl->w16(R::IntrStatus, ack);
+    __atomic_add_fetch(&g_isr.irqs, 1ull, __ATOMIC_RELAXED);
+
+    return TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
+}
+
+const isr_stats& isr_current()
+{
+    return g_isr;
+}
+
+void isr_reset()
+{
+    g_isr = isr_stats{};
+}
+
+}  // namespace kernel
+}  // namespace r8169

@@ -31,7 +31,9 @@
  *   · `phase / stop / fatal`：kshell 写 → 线程读；`fatal` 反向。
  *   · `worker_*`：worker 单写，kshell 只读 —— 单写者，不需要锁。
  *   · 日志环：多个 worker 都可能写 ⇒ `log_lock` 保护，锁内只 memcpy。
- *   · `rx_waitq` 与 `wake_seq`：见 r8169_kernel_rx.h 的等待/唤醒协议。
+ *   · RX 门铃（worker 唤醒）**已搬出画板**，见 `r8169_kernel_rx.h`：
+ *     M1b 起敲铃的是 ISR，而画板在 `board_destroy()` 之后可能已经释放，
+ *     ISR 解引用堆指针就是 UAF。门铃必须落在静态存储里。
  */
 #include <stdint.h>
 
@@ -70,7 +72,6 @@ struct r8169_board {
     volatile uint64_t phase = 0;      ///< board_phase
     volatile uint64_t stop = 0;       ///< 非 0 ⇒ 线程应退出
     volatile uint64_t fatal = 0;      ///< 非 0 ⇒ 有线程报不可继续
-    volatile uint64_t wake_seq = 0;   ///< RX 唤醒序号（谓词）
 
     // ── worker 观测槽（单写者）────────────────────────────
     volatile uint64_t worker_tid = 0;
@@ -94,9 +95,6 @@ struct r8169_board {
     volatile uint32_t sub_started = 0;   ///< 已 spawn 的位图（诊断用）
     rx_sub_state      subs[kRxSubCount];
     rx_text_ring      rx_text[kRxSubCount];
-
-    // ── 等待队列（RX 唤醒）────────────────────────────────
-    Ktemplats::locked_list<task*> rx_waitq;
 };
 
 /**

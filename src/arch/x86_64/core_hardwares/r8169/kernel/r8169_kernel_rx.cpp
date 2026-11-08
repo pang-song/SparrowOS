@@ -96,24 +96,39 @@ void board_logf(uint64_t ktime_us, const char* fmt, ...)
     board_log_at(ktime_us, tmp, n);
 }
 
-/// 唤醒所有等待者：先推序号，再「锁内 pop → 出锁 flush」。
-void wake_rx(platform& plat)
-{
-    r8169_board* b = board();
-    if (b == nullptr) {
-        plat.log(log_level::warn, "rx: wake without board (worker 已停?)");
-        return;
-    }
+/// RX 门铃的谓词与等待队列。
+///
+/// **必须在静态存储（BSS）**：M1b 起敲铃的是 ISR，而画板是堆对象，
+/// `board_destroy()` 之后解引用就是 UAF；静态对象的生命周期 = 内核，
+/// 且零初始化、不需要构造函数。
+struct rx_doorbell_state {
+    volatile uint64_t seq;
+    Ktemplats::locked_list<task*> waitq;
+};
+rx_doorbell_state g_rx_door;
 
-    __atomic_fetch_add(&b->wake_seq, 1ull, __ATOMIC_RELEASE);
+}  // namespace
+
+/// 唤醒所有等 RX 门铃的人：先推序号，再「锁内 pop → 出锁 flush」。
+/// ISR 安全：不分配、不打日志、不碰画板。
+void rx_doorbell_ring()
+{
+    __atomic_fetch_add(&g_rx_door.seq, 1ull, __ATOMIC_RELEASE);
 
     blocked_tasks_clamps_t clamps = {};
     {
-        spinlock_interrupt_about_guard g(b->rx_waitq.lock);
-        bq_pop_all(&b->rx_waitq, &clamps);
+        spinlock_interrupt_about_guard g(g_rx_door.waitq.lock);
+        bq_pop_all(&g_rx_door.waitq, &clamps);
     }
     bq_flush_pending(&clamps);
 }
+
+uint64_t rx_doorbell_seq()
+{
+    return __atomic_load_n(&g_rx_door.seq, __ATOMIC_RELAXED);
+}
+
+namespace {
 
 void drain_once()
 {
@@ -129,7 +144,7 @@ void drain_once()
     if (rx != nullptr && rx->ready())
         got = rx->poll(rx_ring::kDescCount, sink);
 
-    // 批量发布完再统一唤醒：一次 kick 只惊动订阅者一次，不是每帧一次。
+    // 批量发布完再统一唤醒：一次门铃只惊动订阅者一次，不是每帧一次。
     if (sink.published() != 0)
         l2_wake_all(b->l2);
 
@@ -166,15 +181,15 @@ KURD_t rx_worker_entry(void*)
         if (__atomic_load_n(&b->stop, __ATOMIC_ACQUIRE) != 0)
             break;
 
-        const uint64_t seen = __atomic_load_n(&b->wake_seq, __ATOMIC_ACQUIRE);
-        block_if_equal(&b->rx_waitq, (uint64_t*)&b->wake_seq, seen,
+        const uint64_t seen = __atomic_load_n(&g_rx_door.seq, __ATOMIC_ACQUIRE);
+        block_if_equal(&g_rx_door.waitq, (uint64_t*)&g_rx_door.seq, seen,
                        task::event_type_t::wait_other);
 
         if (__atomic_load_n(&b->stop, __ATOMIC_ACQUIRE) != 0)
             break;
 
         // 伪唤醒（序号没动）：回去继续等，不做假工作。
-        if (__atomic_load_n(&b->wake_seq, __ATOMIC_ACQUIRE) == seen)
+        if (__atomic_load_n(&g_rx_door.seq, __ATOMIC_ACQUIRE) == seen)
             continue;
 
         drain_once();
@@ -254,7 +269,7 @@ loc_code_t rx_worker_stop(platform& plat)
 
     __atomic_store_n(&b->phase, (uint64_t)board_phase::stopping, __ATOMIC_RELEASE);
     __atomic_store_n(&b->stop, 1ull, __ATOMIC_RELEASE);
-    wake_rx(plat);   // 停止请求本身就是一次唤醒
+    rx_doorbell_ring();   // 停止请求本身就是一次唤醒
 
     const uint64_t tid = g_worker_tid;
     const uint64_t deadline = ktime::get_microsecond_stamp() + kReapBudgetUs;
@@ -283,16 +298,6 @@ loc_code_t rx_worker_stop(platform& plat)
     plat.log(log_level::info, "rx: worker tid=%lu reaped (rounds=%lu frames=%lu)",
              (unsigned long)tid,
              (unsigned long)b->worker_rounds, (unsigned long)b->worker_frames);
-    return 0;
-}
-
-loc_code_t rx_worker_kick(platform& plat)
-{
-    if (g_worker_tid == INVALID_TID) {
-        plat.log(log_level::error, "rx: kick without worker");
-        return SRC_LOC();
-    }
-    wake_rx(plat);
     return 0;
 }
 

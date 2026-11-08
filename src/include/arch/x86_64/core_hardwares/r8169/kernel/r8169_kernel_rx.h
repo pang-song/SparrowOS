@@ -6,28 +6,31 @@
 #  error "r8169 kernel-only header included outside kernel layer"
 #endif
 /**
- * r8169_kernel_rx.h — `rx_worker` 骨架（M0.4：**软件踢，无中断**）
+ * r8169_kernel_rx.h — `rx_worker` + RX 门铃（M1b：只由 ISR 敲铃，无手工 kick）
  *
- * 本跳只证明"线程能起来、能等、能被叫醒、能收尸"，**不接中断**：
- *   · 唤醒由 `rx_worker_kick()`（kshell 手工）触发，不是 ISR；
- *   · worker 每轮 drain 一次 RX 环，把摘要写进画板日志环；
- *   · 环里有没有帧都算通过 —— 有帧说明 ring/poll 路径也顺带验了，
- *     没帧说明"空环也不卡"。
- *
- * 等待/唤醒协议（照抄 i8042 订阅者的成熟写法）
- * -----------------------------------------
- *   · 谓词：`board->wake_seq`（单调序号）。等待者记下自己看到的 `seen`；
- *   · `block_if_equal(&board->rx_waitq, (uint64_t*)&wake_seq, seen, wait_other)`
+ * 门铃（worker 唤醒）**在静态存储里**，不在画板：
+ *   · 谓词：`gate.seq`（单调序号）。等待者记下自己看到的 `seen`；
+ *   · `block_if_equal(&gate.waitq, (uint64_t*)&gate.seq, seen, wait_other)`
  *     —— 判谓词与入队在 `q->lock` 同一个临界区内完成；
- *   · 唤醒者：`wake_seq++` → **锁内** `bq_pop_all` → **出锁** `bq_flush_pending`。
+ *   · 唤醒者：`seq++` → **锁内** `bq_pop_all` → **出锁** `bq_flush_pending`。
  *     先 pop 后 flush 是硬纪律（`bq_flush_pending` 要拿 task_lock/sched_lock）；
  *   · 本原语**没有超时兜底**：丢一次唤醒 = worker 永久挂起。所以停止路径
  *     也必须走同一套唤醒，不能"设个标志就算停了"。
  *
+ * 为什么门铃不能放画板（堆）：
+ *   M1b 起敲铃的是 ISR。画板在 `board_destroy()` 之后可能已经释放，ISR 解引用
+ *   堆指针就是 UAF；而静态对象的生命周期 = 内核，且零初始化、无构造函数。
+ *   画板只留 `l2` / worker 统计这些**只有线程**碰的东西。
+ *
+ * 两个敲铃者，同一个函数：
+ *   · ISR（`r8169_kernel_isr.cpp`）：正常路径，M1b 起 RX 只由它敲；
+ *   · `rx_worker_stop()`：停止请求本身也要走一次门铃（否则等待者永远不醒）。
+ *   不是两条路径 —— 只是同一个 `rx_doorbell_ring()` 的两个调用者。
+ *
  * 为什么 worker 单独一个线程而不是在 ISR 里干活
  * -----------------------------------------
- *   ISR 里不能睡眠、不能分配、不能碰锁以外的东西；drain 会调用
- *   `rx_ring::poll`（拷贝 + 归还描述符）。M1 的 ISR 只做门铃。
+ *   ISR 里不能睡眠、不能分配；drain 会调用
+ *   `rx_ring::poll`（拷贝 + 归还描述符）并发布 L2。ISR 只做门铃。
  *
  * 调度器事实（M0.4 已确认，别再写依赖它的判据）
  * -----------------------------------------
@@ -64,8 +67,16 @@ loc_code_t rx_worker_start(platform& plat);
  */
 loc_code_t rx_worker_stop(platform& plat);
 
-/// 手工踢一次（M0.4 用它代替 ISR 门铃）。
-loc_code_t rx_worker_kick(platform& plat);
+/**
+ * 敲 RX 门铃：`seq++` → 锁内 `bq_pop_all` → 出锁 `bq_flush_pending`。
+ *
+ * **ISR 安全**：不分配、不打日志、不碰画板；只碰静态的 seq/waitq。
+ * 没有 worker 在等也是 no-op（seq 照加，下一次 worker 起来会立刻看到变化）。
+ */
+void rx_doorbell_ring();
+
+/// 门铃序号快照（诊断用；只读）。
+uint64_t rx_doorbell_seq();
 
 /// 模块内故障位（board 丢失等）。0 = 无异常。不占用 KURD 拓扑。
 uint32_t rx_worker_faults();
