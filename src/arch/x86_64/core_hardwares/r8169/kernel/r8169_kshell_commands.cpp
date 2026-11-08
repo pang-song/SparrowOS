@@ -12,9 +12,10 @@
  *   `touched` 标记保证「固件预检失败」这类早期退出真的不碰设备
  *   （不 reset、不写 PHY、不碰 ChipCmd）。
  *
- * 风险等级：顶层登记为 SAFE（与 nvme / blk 同法），子命令内部走
- * `confirm_subcommand("r8169 poll_test")` —— 它会抢 DMA、改 Command、
- * 让链路 down/up 一次。
+ * 风险等级：顶层登记为 SAFE（与 nvme / blk 同法）；子命令确认统一走
+ * `confirm_r8169()`，由编译期常量 `kR8169ConfirmSubcommands` 决定是否真的
+ * 弹 yes/no（2026-11-08 设计方拍板：实体机联调期间不弹）。这些子命令会
+ * 抢 DMA、改 Command、让链路 down/up 一次，恢复审核只需把常量改回 true。
  */
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
@@ -160,6 +161,22 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
     out->dev = (uint8_t)dev;
     out->func = (uint8_t)func;
     return true;
+}
+
+// ── 子命令确认闸（2026-11-08 设计方拍板）──────────────────────────
+// 实体机联调期间 r8169 的子命令一律按 SAFE 跑：每次动设备都多一次 yes/no
+// 交互，一轮十几条命令就要多按十几次，纯属浪费上机时间。
+//
+// 但确认机制本身不拆——只把开关收成一个编译期常量：想恢复交互审核，
+// 把这里改回 true 即可，八个调用点不用动。
+// 注意顶层 `shutdown` 仍是 DANGEROUS（走命令表的 risk_level），不受本开关影响。
+constexpr bool kR8169ConfirmSubcommands = false;
+
+bool confirm_r8169(const char* name)
+{
+    if (!kR8169ConfirmSubcommands)
+        return true;
+    return kshell_v2::confirm_subcommand(name);
 }
 
 // ── 中断源静默：已搬到 r8169::kernel::quiet_interrupts（在线模块）────────
@@ -599,7 +616,7 @@ KURD_t do_poll_test(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
-    if (!kshell_v2::confirm_subcommand("r8169 poll_test"))
+    if (!confirm_r8169("r8169 poll_test"))
         return KURD_t{};
 
     // poll_test 自带一整套 bring-up/teardown；设备已经由 online 拉着时再跑
@@ -640,7 +657,7 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
         opts.init_interrupts = true;
     }
 
-    if (!kshell_v2::confirm_subcommand("r8169 online"))
+    if (!confirm_r8169("r8169 online"))
         return KURD_t{};
 
     r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
@@ -668,7 +685,7 @@ KURD_t do_offline(const line_t* line, exec_log_slice& out)
     }
 
     // 设备在线时下线会抢总线、停链路 —— 和 online 一样要确认。
-    if (!kshell_v2::confirm_subcommand("r8169 offline"))
+    if (!confirm_r8169("r8169 offline"))
         return KURD_t{};
 
     r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
@@ -703,7 +720,7 @@ KURD_t do_msix(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
-    if (!kshell_v2::confirm_subcommand(on ? "r8169 msix on" : "r8169 msix off"))
+    if (!confirm_r8169(on ? "r8169 msix on" : "r8169 msix off"))
         return KURD_t{};
 
     r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
@@ -735,7 +752,7 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
     const r8169::kernel::board_heap_usage before = r8169::kernel::heap_usage();
 
     if (tok_is(line->tokens[2], "on")) {
-        if (!kshell_v2::confirm_subcommand("r8169 board on"))
+        if (!confirm_r8169("r8169 board on"))
             return KURD_t{};
         const bool ok = r8169::kernel::board_create();
         out.print(ok ? klog::level::INFO : klog::level::ERROR,
@@ -757,7 +774,7 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
                       "run `r8169 worker stop` first\n");
             return KURD_t{};
         }
-        if (!kshell_v2::confirm_subcommand("r8169 board off"))
+        if (!confirm_r8169("r8169 board off"))
             return KURD_t{};
         r8169::kernel::board_destroy();
         const auto after = r8169::kernel::heap_usage();
@@ -805,11 +822,11 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
 
     loc_code_t rc = 0;
     if (tok_is(line->tokens[2], "start")) {
-        if (!kshell_v2::confirm_subcommand("r8169 worker start"))
+        if (!confirm_r8169("r8169 worker start"))
             return KURD_t{};
         rc = r8169::kernel::rx_worker_start(plat);
     } else if (tok_is(line->tokens[2], "stop")) {
-        if (!kshell_v2::confirm_subcommand("r8169 worker stop"))
+        if (!confirm_r8169("r8169 worker stop"))
             return KURD_t{};
         rc = r8169::kernel::rx_worker_stop(plat);
     } else if (tok_is(line->tokens[2], "kick")) {
