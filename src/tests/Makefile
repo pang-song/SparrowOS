@@ -277,6 +277,22 @@ run_pcie_type0_bars: pcie_type0_bars_test
 .PHONY: run_pcie_type0_bars
 
 # ────────────────────────────────────────────────────────────────
+# r8169_msix_decode_test — MSI-X cap 解码（宿主，纯函数）
+#   被测：../arch/x86_64/core_hardwares/r8169/kernel/r8169_msix_decode.cpp
+#   与 kernel.elf 同一份源。需要 -DR8169_KERNEL_LAYER（该头有隔离守卫）。
+#   可选参数：一个 `lspci -xxx` 风格的真机配置空间文件（真值在
+#   real_mechain_test 仓，不在这里）。
+# ────────────────────────────────────────────────────────────────
+R8169_MSIX_SRCS = ../arch/x86_64/core_hardwares/r8169/kernel/r8169_msix_decode.cpp
+r8169_msix_decode_test: r8169_msix_decode_test.cpp $(R8169_MSIX_SRCS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -DR8169_KERNEL_LAYER=1 -o $@ $^ $(LDFLAGS)
+
+run_r8169_msix_decode: r8169_msix_decode_test
+	./r8169_msix_decode_test
+
+.PHONY: run_r8169_msix_decode
+
+# ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
 #   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md

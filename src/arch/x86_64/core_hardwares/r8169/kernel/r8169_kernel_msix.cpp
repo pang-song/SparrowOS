@@ -1,0 +1,306 @@
+/**
+ * r8169_kernel_msix.cpp — MSI-X 管线（M0.3：不接事件源）
+ *
+ * 逐步骤与"为什么是这个顺序"
+ * ------------------------
+ *   1. **快照配置空间再解析**：解码器是纯函数（`msix_decode`），给它 256 B
+ *      副本而不是让它自己去读 —— 宿主单测能编同一份代码，真机路径也不会
+ *      因为"读一半被改动"而解析出半新半旧的 cap。
+ *   2. **先据解码结果校验 BIR 指向的 BAR**：`kernel_locate` 只映射了第一个
+ *      可用内存 BAR（这颗芯片是 BAR2，4 KiB）。MSI-X 表在 **BAR4**，所以这里
+ *      必须自己从 `dev.bars` 取 BAR4 的基址再单独映射。直接拿 BAR2 去加
+ *      table_offset 会得到"看起来能读、写的却不是一个东西"的假成功。
+ *   3. **映射表 → 全表项置 Mask**：表刚映射进来时内容可能是固件/前一个驱动
+ *      留下的（Linux 就跑过这张表）。不先全 mask 就编程 entry，中间任何一刻
+ *      都可能带着旧 addr/data 被使能。
+ *   4. **申请向量**：先拿到向量号，才能把 addr/data 写对；申请失败就解映射退出。
+ *   5. **编程 entry 0**：地址/数据按 NVMe 那份已验证的时序写
+ *      （upper → addr → upper=0 → data），然后**保持 Mask**——M0.3 不放事件。
+ *   6. **最后才 Enable**：`ctrl = Enable | FunctionMask`。Function Mask 为 1
+ *      时即使硬件发消息也会被 function 级丢弃，这是"管线通了但不收事件"的
+ *      双保险（另一道是芯片 `IntrMask=0`）。
+ *
+ * 反序拆除：Enable=0 → 全 Mask → 释放向量 → 解映射。先关 enable 再释放向量，
+ * 否则向量归还后硬件还可能往那个向量号发消息。
+ */
+
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
+
+#include <arch/x86_64/cpuid_intel.h>              /* fast_get_processor_id / tran_get_x2apic_id */
+#include "abi/os_error_definitions.h"             /* error_kurd */
+#include "arch/x86_64/Interrupt_system/Interrupt.h"             /* interrupt_token_t */
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  /* out_interrupt_vec_alloc/free */
+#include "arch/x86_64/PCIe/base.h"                /* MSIX_entry_t */
+#include "arch/x86_64/PCIe/pcie_config.h"
+
+namespace r8169 {
+namespace kernel {
+
+namespace {
+
+msix_state g_msix{};
+
+/// 表项结构体大小（PCIe 规范固定 16 B）。
+constexpr uint64_t kMsixEntryBytes = 16;
+
+/// M0.3 期间不该有任何中断进来。真进来了就记账，由上层日志暴露。
+uint64_t r8169_msix_unexpected(interrupt_token_t*)
+{
+    ++g_msix.stray_irqs;
+    return 0;
+}
+
+inline MSIX_entry_t* entry_at(uint32_t index)
+{
+    // map_mmio 返回的是 volatile 视图；表项是普通 UC 内存，按 NVMe 的既有
+    // 做法转成非 volatile 结构体指针（访问顺序靠 mfence 保证，不靠 volatile）。
+    const volatile void* cv = g_msix.map_va;
+    void* raw = const_cast<void*>(cv);
+    auto* base = reinterpret_cast<MSIX_entry_t*>(raw);
+    if (base == nullptr) return nullptr;
+    // map_va 是"表起点"（map_mmio 已处理页内 delta），所以直接按索引偏移。
+    return base + index;
+}
+
+inline void fence() { asm volatile("mfence" ::: "memory"); }
+
+void mask_entry(MSIX_entry_t* e)
+{
+    e->vector_control |= 1u;
+    fence();
+}
+
+/// 编程地址/数据；**保持 Mask**。时序照 NVMe 那份（d6749eb7 实测过的顺序）。
+void program_entry(MSIX_entry_t* e, uint32_t x2apic_id, uint8_t vec)
+{
+    const uint32_t addr = 0xFEE00000u | ((x2apic_id & 0xFFu) << 12);
+    const uint32_t upper = x2apic_id & ~0xFFu;
+
+    e->vector_control |= 1u;
+    fence();
+    e->message_upper_addr = upper;
+    e->message_addr = addr;
+    e->message_upper_addr = 0;
+    e->message_data = vec;
+    e->vector_control |= 1u;      // 明确保持 masked（M0.3 不放事件）
+    fence();
+}
+
+void log_layout(platform& plat, const msix_layout& L)
+{
+    plat.log(log_level::info,
+             "msix: cap=0x%02x ctrl=0x%04x vectors=%u enable=%u fmask=%u "
+             "(chain %u hop(s))",
+             (unsigned)L.cap_offset, (unsigned)L.ctrl, (unsigned)L.vectors,
+             L.enabled ? 1u : 0u, L.function_masked ? 1u : 0u,
+             (unsigned)L.hops);
+    plat.log(log_level::info,
+             "msix: table bir=%u off=0x%03x | pba bir=%u off=0x%03x",
+             (unsigned)L.table_bir, (unsigned)L.table_offset,
+             (unsigned)L.pba_bir, (unsigned)L.pba_offset);
+}
+
+}  // namespace
+
+bool msix_active() { return g_msix.active; }
+const msix_state& msix_current() { return g_msix; }
+
+// ── 建立 ───────────────────────────────────────────────────────
+loc_code_t msix_up(platform& plat, const kernel_device& dev)
+{
+    if (g_msix.active) {
+        plat.log(log_level::error, "msix: already active — run `r8169 msix off` first");
+        return SRC_LOC();
+    }
+
+    // ① 配置空间快照 + 纯解码
+    uint8_t snap[256];
+    if (dev.config == nullptr) {
+        plat.log(log_level::error, "msix: no ECAM window (locate 未成功?)");
+        return SRC_LOC();
+    }
+    for (uint32_t i = 0; i < sizeof(snap); ++i)
+        snap[i] = pcie_cfg::read8(dev.bdf, (uint16_t)i);
+
+    msix_layout L{};
+    const msix_decode_status st = msix_decode(snap, (uint32_t)sizeof(snap), &L);
+    if (st != msix_decode_status::ok) {
+        plat.log(log_level::error,
+                 "msix: config-space decode failed (status=%u)",
+                 (unsigned)st);
+        return SRC_LOC();
+    }
+    if (!L.present) {
+        plat.log(log_level::error, "msix: this function has no MSI-X capability");
+        return SRC_LOC();
+    }
+    log_layout(plat, L);
+
+    // ② 表格所在 BAR 必须已探测且是内存 BAR
+    if (L.table_bir >= 6) {
+        plat.log(log_level::error, "msix: table BIR=%u out of range", (unsigned)L.table_bir);
+        return SRC_LOC();
+    }
+    const pcie_type0::bar_probe& tb = dev.bars.bars[L.table_bir];
+    if (!tb.valid || !tb.assigned ||
+        (tb.kind != pcie_type0::bar_kind::mem32 &&
+         tb.kind != pcie_type0::bar_kind::mem64)) {
+        plat.log(log_level::error,
+                 "msix: table BAR%u is not an assigned memory BAR "
+                 "(kind=%u valid=%u assigned=%u)",
+                 (unsigned)L.table_bir, (unsigned)tb.kind,
+                 tb.valid ? 1u : 0u, tb.assigned ? 1u : 0u);
+        return SRC_LOC();
+    }
+
+    const uint64_t table_pa = tb.base + L.table_offset;
+    const uint64_t table_bytes = (uint64_t)L.vectors * kMsixEntryBytes;
+    if (L.table_offset + table_bytes > tb.size) {
+        plat.log(log_level::error,
+                 "msix: table [0x%lx+0x%lx) exceeds BAR%u size 0x%lx",
+                 (unsigned long)L.table_offset, (unsigned long)table_bytes,
+                 (unsigned)L.table_bir, (unsigned long)tb.size);
+        return SRC_LOC();
+    }
+
+    // ③ 映射表
+    volatile void* va = plat.map_mmio(table_pa, table_bytes);
+    if (va == nullptr) {
+        plat.log(log_level::error, "msix: mapping table pa=0x%lx failed",
+                 (unsigned long)table_pa);
+        return SRC_LOC();
+    }
+    g_msix.map_pa = table_pa;
+    g_msix.map_bytes = table_bytes;
+    g_msix.map_va = va;
+    g_msix.table_pa = table_pa;
+    g_msix.table_bytes = table_bytes;
+    g_msix.layout = L;
+    g_msix.bdf = dev.bdf;
+    plat.log(log_level::info,
+             "msix: table pa=0x%lx bytes=%lu mapped (BAR%u base=0x%lx)",
+             (unsigned long)table_pa, (unsigned long)table_bytes,
+             (unsigned)L.table_bir, (unsigned long)tb.base);
+
+    // ④ 全表项先 Mask：表里可能躺着前一个驱动留下的 addr/data
+    for (uint32_t i = 0; i < L.vectors; ++i) {
+        MSIX_entry_t* e = entry_at(i);
+        if (e == nullptr) {
+            (void)msix_down(plat);
+            return SRC_LOC();
+        }
+        e->vector_control |= 1u;
+    }
+    fence();
+
+    // ⑤ 申请向量
+    g_msix.processor_id = fast_get_processor_id();
+    __uint128_t priv = (__uint128_t)(uint64_t)(uintptr_t)&g_msix;
+    interrupt_token_t token = { priv, 0, r8169_msix_unexpected };
+    KURD_t kurd{};
+    const uint8_t vec = out_interrupt_vec_alloc(&token, g_msix.processor_id, &kurd);
+    if (error_kurd(kurd) || vec == INVALID_INTERRUPT_VEC) {
+        plat.log(log_level::error,
+                 "msix: out_interrupt_vec_alloc failed (proc=%u)",
+                 (unsigned)g_msix.processor_id);
+        (void)msix_down(plat);
+        return SRC_LOC();
+    }
+    g_msix.vector = vec;
+
+    const uint32_t apic = tran_get_x2apic_id(g_msix.processor_id);
+    if (apic == 0xFFFFFFFFu) {
+        plat.log(log_level::error, "msix: cannot resolve x2apic id for proc=%u",
+                 (unsigned)g_msix.processor_id);
+        (void)msix_down(plat);
+        return SRC_LOC();
+    }
+    g_msix.x2apic_id = apic;
+
+    // ⑥ 编程 entry 0（保持 Mask）
+    MSIX_entry_t* e0 = entry_at(0);
+    program_entry(e0, apic, vec);
+    plat.log(log_level::info,
+             "msix: vec=0x%02x proc=%u apic=%u entry[0] addr=0x%08x data=0x%02x "
+             "vc=0x%08x (masked)",
+             (unsigned)vec, (unsigned)g_msix.processor_id, (unsigned)apic,
+             (unsigned)e0->message_addr, (unsigned)e0->message_data,
+             (unsigned)e0->vector_control);
+
+    // ⑦ 最后 Enable：Function Mask=1 ⇒ 即使硬件发消息也会被丢弃
+    uint16_t ctrl = 0x8000u | 0x4000u;      // Enable | FunctionMask
+    if (!pcie_cfg::write16(dev.bdf, (uint16_t)(L.cap_offset + 2), ctrl)) {
+        plat.log(log_level::error, "msix: writing Message Control failed");
+        (void)msix_down(plat);
+        return SRC_LOC();
+    }
+    const uint16_t readback = pcie_cfg::read16(dev.bdf, (uint16_t)(L.cap_offset + 2));
+    if ((readback & 0xC000u) != 0xC000u) {
+        plat.log(log_level::error,
+                 "msix: ctrl readback 0x%04x (want Enable|FunctionMask)",
+                 (unsigned)readback);
+        (void)msix_down(plat);
+        return SRC_LOC();
+    }
+
+    g_msix.active = true;
+    plat.log(log_level::info,
+             "msix: up — ctrl=0x%04x, function masked, no event source open",
+             (unsigned)readback);
+    return 0;
+}
+
+// ── 拆除 ───────────────────────────────────────────────────────
+loc_code_t msix_down(platform& plat)
+{
+    if (!g_msix.active && g_msix.map_va == nullptr && g_msix.vector == 0xFF) {
+        plat.log(log_level::info, "msix: already down (idempotent, no-op)");
+        return 0;
+    }
+
+    // ① 先关 Enable + 置 Function Mask
+    if (g_msix.layout.present) {
+        (void)pcie_cfg::write16(g_msix.bdf,
+                                (uint16_t)(g_msix.layout.cap_offset + 2),
+                                0x4000u);      // Enable=0, FunctionMask=1
+    }
+
+    // ② 全表项 Mask
+    if (g_msix.map_va != nullptr) {
+        for (uint32_t i = 0; i < g_msix.layout.vectors; ++i) {
+            MSIX_entry_t* e = entry_at(i);
+            if (e != nullptr) e->vector_control |= 1u;
+        }
+        fence();
+    }
+
+    // ③ 释放向量
+    if (g_msix.vector != 0xFF) {
+        const KURD_t kurd = out_interrupt_vec_free(g_msix.vector, g_msix.processor_id);
+        if (error_kurd(kurd))
+            plat.log(log_level::warn, "msix: vector 0x%02x free reported error",
+                     (unsigned)g_msix.vector);
+        else
+            plat.log(log_level::info, "msix: vector 0x%02x released",
+                     (unsigned)g_msix.vector);
+    }
+
+    // ④ 解映射表
+    if (g_msix.map_va != nullptr) {
+        plat.unmap_mmio(g_msix.map_va, g_msix.map_bytes);
+        plat.log(log_level::info, "msix: table unmapped (pa=0x%lx)",
+                 (unsigned long)g_msix.map_pa);
+    }
+
+    const uint64_t stray = g_msix.stray_irqs;
+    g_msix = msix_state{};
+
+    plat.log(stray == 0 ? log_level::info : log_level::error,
+             "msix: down (stray_irqs=%lu%s)",
+             (unsigned long)stray,
+             stray == 0 ? "" : " — 掩码纪律有漏，查 IntrMask/FunctionMask");
+    return 0;
+}
+
+}  // namespace kernel
+}  // namespace r8169

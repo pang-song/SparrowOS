@@ -1007,7 +1007,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | **M0.0** | 隔离基座：共享源清单单份 + 目录/宏/CI 守卫 | — | ✅ 2026-11-08 `0dc119e` |
 | **M0.1** | `r8169_bring_up()` 纯搬家（`poll_test` 改为调用） | 无（纯重构） | ✅ 2026-11-08（编译 + TCG；实机逐行对比待跑） |
 | **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | ✅ 2026-11-08（编译 + TCG；实机幂等待跑） |
-| **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | 宿主 cap 解析单测 + 实机 clean 归零 |
+| **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | ✅ 2026-11-08（编译 + TCG + 宿主单测；实机待跑） |
 | **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | 编译 + TCG + 实机 spawn/reap |
 | **M1** | **RX 中断闭环 → `rx_worker` → L0 日志**（本跳目标） | 中断 + 线程联动 | 见 §13.6 |
 | **M1.1** | 异常路径：阶段超时 / abort / `offline_quiesce` | 故障注入 | 人为卡死能 1 s 内收场 |
@@ -1095,6 +1095,22 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 - 为什么单列：MSI-X 的失败形态全是「当时看着没事、后面莫名其妙」
   （table 没映射、entry 地址写错漏、vector 没释放），越早隔离越省事。
 - 不做：任何事件位、任何 ISR 逻辑。
+- 落地状态（2026-11-08）：
+  - `kernel/r8169_msix_decode.{h,cpp}`：**纯**解码（吃 256 B 配置空间快照），
+    宿主单测 `src/tests/r8169_msix_decode_test.cpp` 与 kernel.elf 编同一份源码；
+  - `kernel/r8169_kernel_msix.{h,cpp}`：映射表 → 全表项 Mask → 申请向量 →
+    编程 entry 0（保持 Mask）→ `Enable|FunctionMask`；
+  - 表在 **BAR4**（`kernel_locate` 只映射第一个内存 BAR＝BAR2），所以 MSI-X
+    自己从 `dev.bars` 取 BAR4 基址再单独 `map_mmio`；
+  - 子命令 `r8169 msix on|off`（要求设备已 online），输出带
+    `dma_live/mmio_live`，便于不看 offline 也能判资源归零；
+  - 意外中断记账：`stray_irqs` 恒应为 0，非 0 即掩码纪律有漏。
+  - **真机配置空间原值不进本仓**（CONSTITUTION §7.8），放在
+    `real_mechain_test/data/r8169_msix_cfgspace_lpvice_0000-03-00.0.txt`；
+    宿主单测默认用脱敏合成夹具，需要真值时把该路径作为 argv[1] 传入。
+  - 已过编译 + TCG + 宿主单测（PASS，含真机 dump 用例）；
+    **实机 `msix on → off` 与 live 归零尚未执行**（金属路径只有 i8042 键盘，
+    需人在机器前，见 `real_mechain_test/docs/06_kshell_log_metal_runbook_draft.md`）。
 
 ### 13.4 M0.4 — `rx_worker` 骨架（无中断）
 

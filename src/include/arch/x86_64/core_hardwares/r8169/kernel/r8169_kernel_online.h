@@ -45,6 +45,7 @@
 #include "abi/src_loc.h"
 #include "arch/x86_64/PCIe/pcie_config.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_platform.h"
 
 namespace r8169 {
@@ -101,6 +102,10 @@ driver_state state();
 
 /// 当前状态对应的 BDF（offline 时为 nullptr）。
 const pcie_cfg::bdf_t* current_bdf();
+
+/// 当前在线设备的定位结果（offline 时为 nullptr）。
+/// MSI-X 需要 `bars` 里的 BAR4 基址，所以必须暴露定位结论而不是只暴露 BDF。
+const kernel_device* online_device();
 
 }  // namespace kernel
 }  // namespace r8169

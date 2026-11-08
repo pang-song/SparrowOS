@@ -33,6 +33,7 @@
 #include "arch/x86_64/PCIe/pcie_config.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_bring_up.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
@@ -88,6 +89,13 @@ void teardown_all(platform& plat)
 
     if (g_stage == build_stage::objects) {
         controller& ctl = ctl_at();
+
+        // 先拆中断管线再停 MAC：向量与表映射属于"上层"，必须在设备还能被
+        // 访问时归还 —— 解映射之后再写 Message Control 就是 #PF。
+        // 只有真的建过才拆，否则会打一行误导性的 "already down"。
+        if (msix_active())
+            (void)msix_down(plat);
+
         if (g_ctx.touched) {
             (void)phy_at().power_down();
             ctl.w8(R::ChipCmd, 0);
@@ -325,6 +333,11 @@ driver_state state() { return g_ctx.st; }
 const pcie_cfg::bdf_t* current_bdf()
 {
     return (g_ctx.st == driver_state::offline) ? nullptr : &g_ctx.bdf;
+}
+
+const kernel_device* online_device()
+{
+    return (g_ctx.st == driver_state::offline) ? nullptr : &g_dev;
 }
 
 }  // namespace kernel

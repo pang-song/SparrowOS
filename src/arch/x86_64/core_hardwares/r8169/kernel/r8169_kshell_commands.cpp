@@ -28,6 +28,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
@@ -576,6 +577,7 @@ void print_usage(exec_log_slice& out)
               "          r8169 poll_test <BDF>     first-hop poll test (bye on exit)\n"
               "          r8169 online <BDF> [intr]  bring device up (keeps it up)\n"
               "          r8169 offline            bring it down + free resources\n"
+              "          r8169 msix on|off        MSI-X pipeline (M0.3: no event source)\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
 
@@ -675,6 +677,46 @@ KURD_t do_offline(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+KURD_t do_msix(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 msix on|off   (device must be online)\n");
+        return KURD_t{};
+    }
+
+    const bool on = tok_is(line->tokens[2], "on");
+    const bool off = tok_is(line->tokens[2], "off");
+    if (!on && !off) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 msix: unknown action (only `on` / `off`)\n");
+        return KURD_t{};
+    }
+
+    if (r8169::kernel::state() == r8169::kernel::driver_state::offline) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 msix: device is offline — run `r8169 online` first\n");
+        return KURD_t{};
+    }
+
+    if (!kshell_v2::confirm_subcommand(on ? "r8169 msix on" : "r8169 msix off"))
+        return KURD_t{};
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    const loc_code_t rc = on
+        ? r8169::kernel::msix_up(plat, *r8169::kernel::online_device())
+        : r8169::kernel::msix_down(plat);
+
+    const auto& rs = plat.resources();
+    out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "r8169 msix %s: %s (rc=0x%lx) | dma_live=%lu mmio_live=%lu\n",
+              on ? "on" : "off", rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
+              (unsigned long)rs.dma_live(), (unsigned long)rs.mmio_live());
+    return KURD_t{};
+}
+
 KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
@@ -688,10 +730,12 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_online(line, out);
     if (tok_is(line->tokens[1], "offline"))
         return do_offline(line, out);
+    if (tok_is(line->tokens[1], "msix"))
+        return do_msix(line, out);
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline)\n");
+              "(poll_test / online / offline / msix)\n");
     return KURD_t{};
 }
 
