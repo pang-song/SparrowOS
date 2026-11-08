@@ -702,6 +702,33 @@ KURD_t do_offline(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+/// `rx_l2_capture::seq` 的文字化：未抓到是 ~0ull，打成 "-"。
+/// 不能直接打数字——seq 0 是合法值（第一条发布的事件就是该类首帧），
+/// 打 `ipv6=0` 会被读成「没抓到」，正是本轮实机日志里的歧义。
+void capture_text(uint64_t seq, char* out, uint32_t cap)
+{
+    if (out == nullptr || cap == 0) return;
+    if (seq == ~0ull) {
+        out[0] = '-';
+        out[1] = '\0';
+        return;
+    }
+    char tmp[24];
+    uint32_t n = 0;
+    if (seq == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (seq != 0 && n < (uint32_t)sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (uint32_t)(seq % 10ull));
+            seq /= 10ull;
+        }
+    }
+    uint32_t i = 0;
+    while (n != 0 && i + 1 < cap)
+        out[i++] = tmp[--n];
+    out[i] = '\0';
+}
+
 KURD_t do_msix(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 3) {
@@ -801,12 +828,17 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR, "r8169 board dump: no board\n");
             return KURD_t{};
         }
+        char cap0[24], cap1[24], cap2[24], cap3[24];
+        capture_text(b->l2.capture[0].seq, cap0, (uint32_t)sizeof(cap0));
+        capture_text(b->l2.capture[1].seq, cap1, (uint32_t)sizeof(cap1));
+        capture_text(b->l2.capture[2].seq, cap2, (uint32_t)sizeof(cap2));
+        capture_text(b->l2.capture[3].seq, cap3, (uint32_t)sizeof(cap3));
         out.print(klog::level::INFO,
                   "board: phase=%lu stop=%lu fatal=%lu wake=%lu\n"
                   "board: worker tid=%lu cpu=%lu rounds=%lu frames=%lu hb=%lu\n"
                   "board: log head=%lu tail=%lu dropped=%lu\n"
                   "board: l2 pub=%lu other=%lu drop=%lu (short=%lu len=%lu status=%lu frag=%lu)\n"
-                  "board: l2 capture ipv4=%llu ipv6=%llu arp=%llu spdb=%llu\n",
+                  "board: l2 capture ipv4=%s ipv6=%s arp=%s spdb=%s (- = 未抓到)\n",
                   (unsigned long)b->phase, (unsigned long)b->stop,
                   (unsigned long)b->fatal, (unsigned long)b->wake_seq,
                   (unsigned long)b->worker_tid, (unsigned long)b->worker_cpu,
@@ -821,10 +853,7 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
                   (unsigned long)b->l2.drop_len,
                   (unsigned long)b->l2.drop_status,
                   (unsigned long)b->l2.drop_frag,
-                  (unsigned long long)b->l2.capture[0].seq,
-                  (unsigned long long)b->l2.capture[1].seq,
-                  (unsigned long long)b->l2.capture[2].seq,
-                  (unsigned long long)b->l2.capture[3].seq);
+                  cap0, cap1, cap2, cap3);
         return KURD_t{};
     }
 
@@ -844,6 +873,7 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
     sink_scope scope(plat, out);
 
     loc_code_t rc = 0;
+    bool is_kick = false;
     if (tok_is(line->tokens[2], "start")) {
         if (!confirm_r8169("r8169 worker start"))
             return KURD_t{};
@@ -860,6 +890,7 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
             return KURD_t{};
         rc = r8169::kernel::rx_worker_stop(plat);
     } else if (tok_is(line->tokens[2], "kick")) {
+        is_kick = true;
         rc = r8169::kernel::rx_worker_kick(plat);
         // kick 只是唤醒 worker；drain 是另一个核上的事。给一个调度窗口，
         // 让「这次 kick 到底发布了多少帧」能在同一条输出里看见——否则
@@ -882,7 +913,7 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
               r8169::kernel::rx_worker_active() ? 1u : 0u,
               (unsigned long)r8169::kernel::rx_worker_tid(),
               r8169::kernel::rx_worker_faults(), pub, subs);
-    if (rc == 0 && subs == 0 && pub != 0) {
+    if (rc == 0 && is_kick && subs == 0 && pub != 0) {
         out.print(klog::level::WARNING,
                   "r8169 worker kick: 当前没有订阅者，这 %lu 条事件只留在 L2 环里；"
                   "先 `r8169 sub start` 再发包/踢\n", pub);
