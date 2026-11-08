@@ -14,6 +14,8 @@ set(r8169_kernel_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw_play_core.cpp # 通道/分页换算 + 回调注入
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kernel_env.cpp   # kernel 平台（DMA/MMIO/时间/日志）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kernel_locate.cpp # BDF → ECAM → BAR → UC 窗口
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kernel_fw.cpp     # initramfs 资产 → PHY 固件字节
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kshell_commands.cpp # kshell `r8169 poll_test`
 )
 
 add_library(r8169_kernel_module OBJECT ${r8169_kernel_SOURCE})

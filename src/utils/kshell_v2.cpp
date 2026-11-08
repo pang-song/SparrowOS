@@ -262,6 +262,8 @@ void kshell_v2::register_builtin_commands()
     extern void register_pcie_kshell_v2_commands();
     // NVMe 控制器诊断命令（src/arch/x86_64/core_hardwares/NVMe/nvme_kshell_commands.cpp）
     extern void register_nvme_kshell_v2_commands();
+    // RTL8168 第一跳轮询测试（src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp）
+    extern void register_r8169_kshell_v2_commands();
     // RavenFS 测试脚手架（src/fs/rfs_kshell/rfs_trimmed_kshell.cpp）
     extern void register_rfs_trimmed_kshell_v2_commands();
     // kshell 日志卷控制（src/fs/rfs_kshell/rfs_log_kshell.cpp）
@@ -275,6 +277,7 @@ void kshell_v2::register_builtin_commands()
     register_blk_kshell_v2_commands();
     register_pcie_kshell_v2_commands();
     register_nvme_kshell_v2_commands();
+    register_r8169_kshell_v2_commands();
     register_rfs_trimmed_kshell_v2_commands();
     register_rfs_log_kshell_v2_commands();
 }

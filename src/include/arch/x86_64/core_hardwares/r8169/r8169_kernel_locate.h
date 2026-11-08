@@ -39,6 +39,9 @@ struct kernel_device {
     // BAR 版面全量证据（含 mask / 高半槽）
     pcie_type0::result bars{};
 
+    // 该 function 的 4 KiB ECAM 页（global_container 持有映射，本对象只借用）
+    volatile uint8_t* config = nullptr;
+
     // 选中的寄存器窗口
     int      window_bar = -1;
     uint64_t window_pa = 0;

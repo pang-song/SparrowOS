@@ -1,0 +1,715 @@
+/**
+ * r8169_kshell_commands.cpp — kshell `r8169`
+ *
+ * 第一跳只有一个子命令 `poll_test <BDF>`：按 BDF 定位 → 全链路初始化 →
+ * 轮询 RX 巨帧 / TX 4 帧 → verdict → 直接关机。设计契约见
+ * `Docs/r8169/kshell_r8169_command_draft.md`（draft）。本文件只做编排，
+ * 不重复写寄存器时序——时序归共享核心（controller / rx / phy / rmon）。
+ *
+ * 为什么整条链路都在一个函数里、用 `ok` 链推进：
+ *   失败点很多，但收尾只有一套（§3.1 直接关机）。链式推进保证任何失败
+ *   都落到同一个 teardown，而不是每个 return 前手写不同的清理序列。
+ *   `touched` 标记保证「固件预检失败」这类早期退出真的不碰设备
+ *   （不 reset、不写 PHY、不碰 ChipCmd）。
+ *
+ * 风险等级：顶层登记为 SAFE（与 nvme / blk 同法），子命令内部走
+ * `confirm_subcommand("r8169 poll_test")` —— 它会抢 DMA、改 Command、
+ * 让链路 down/up 一次。
+ */
+#include "shell/kshell_v2.h"
+#include "shell/kshell_commands.h"
+#include "log/exec_log_slice.h"
+#include "util/OS_utils.h"                        /* strcmp_in_kernel */
+
+#include "arch/x86_64/PCIe/pcie_config.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_env.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_fw.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_kernel_locate.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_phy_fw.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_rx_probe.h"
+
+namespace R = r8169::regs;
+namespace D = r8169::defs;
+
+namespace {
+
+// ── 节拍（草案 §2.1 的常量表；要调参就改这里并单独提交）──────────
+constexpr uint32_t kPhyLinkTimeoutMs = 8000;
+constexpr uint32_t kPeerSettleMs = 1500;      // W-W3 实测 0.7 s × 2
+constexpr uint32_t kRxWindowMs = 3000;
+constexpr uint32_t kPollGapUs = 1000;
+constexpr uint32_t kPollBudget = r8169::rx_ring::kDescCount;
+constexpr uint32_t kTxTimeoutUs = 300000;
+constexpr uint32_t kTxNormalLen = 60;
+constexpr uint32_t kTxJumboFrames = 3;
+constexpr uint32_t kJumboMtu = 9000;
+constexpr uint32_t kJumboWire = kJumboMtu + r8169::rxprobe::kEthHeaderLen;   // 9014
+constexpr uint32_t kJumboWithFcs = kJumboWire + r8169::rxprobe::kFcsLen;      // 9018
+constexpr uint32_t kRmonBytes = 4096;
+
+// 第一跳只接受 LpVice 上的 RTL8168h/8111h（XID 0x541 / VER_46）。
+constexpr uint32_t kAcceptedXid = 0x541u;
+
+constexpr uint16_t kPciVendorRealtek = 0x10ECu;
+constexpr uint16_t kPciDeviceRtl8168 = 0x8168u;
+constexpr uint8_t  kClassNetwork = 0x02u;
+constexpr uint8_t  kClassEthernet = 0x00u;
+
+// ── 小工具 ────────────────────────────────────────────────────────
+
+bool tok_is(const token_t& t, const char* s)
+{
+    const size_t n = (size_t)strlen_in_kernel(s);
+    return t.len == n && strcmp_in_kernel(t.str, s, (uint32_t)n) == 0;
+}
+
+bool parse_hex_span(const char* p, size_t n, uint32_t* out)
+{
+    if (out == nullptr || n == 0 || n > 8)
+        return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9')      d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+}
+
+/**
+ * BDF 语法与 lspci -s 一致：[seg:]bus:dev[.func]。
+ * func 缺省 0（`2:1` 与 `2:1.0` 等价）；至少一个冒号，避免段数歧义。
+ */
+bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
+{
+    if (out == nullptr || t.len == 0)
+        return false;
+
+    const char* parts[3] = { nullptr, nullptr, nullptr };
+    size_t lens[3] = { 0, 0, 0 };
+    int np = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < t.len; ++i) {
+        if (t.str[i] != ':')
+            continue;
+        if (np >= 2)
+            return false;                     // 冒号多于两个
+        parts[np] = t.str + start;
+        lens[np] = i - start;
+        ++np;
+        start = i + 1;
+    }
+    if (np == 0)
+        return false;
+    parts[np] = t.str + start;
+    lens[np] = t.len - start;
+    ++np;
+
+    const char* bus_s = parts[0];
+    size_t bus_n = lens[0];
+    uint16_t seg = 0;
+    if (np == 3) {
+        uint32_t v = 0;
+        if (!parse_hex_span(parts[0], lens[0], &v) || v > 0xFFFFu)
+            return false;
+        seg = (uint16_t)v;
+        bus_s = parts[1];
+        bus_n = lens[1];
+    }
+
+    // dev 段可能带 ".func"
+    const char* dev_s = parts[np - 1];
+    size_t dev_n = lens[np - 1];
+    const char* func_s = nullptr;
+    size_t func_n = 0;
+    for (size_t i = 0; i < dev_n; ++i) {
+        if (dev_s[i] == '.') {
+            func_s = dev_s + i + 1;
+            func_n = dev_n - i - 1;
+            dev_n = i;
+            break;
+        }
+    }
+
+    uint32_t bus = 0, dev = 0, func = 0;
+    if (!parse_hex_span(bus_s, bus_n, &bus) || bus > 0xFFu)
+        return false;
+    if (!parse_hex_span(dev_s, dev_n, &dev) || dev > 31u)
+        return false;
+    if (func_s != nullptr &&
+        (!parse_hex_span(func_s, func_n, &func) || func > 7u))
+        return false;
+
+    out->seg = seg;
+    out->bus = (uint8_t)bus;
+    out->dev = (uint8_t)dev;
+    out->func = (uint8_t)func;
+    return true;
+}
+
+// ── 中断源：INTx + MSI + MSI-X 全关 ──────────────────────────────
+
+void quiet_interrupts(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf,
+                      uint16_t cmd_orig)
+{
+    if (!pcie_cfg::write16(bdf, 0x04, (uint16_t)(cmd_orig | 0x0400u)))
+        plat.log(r8169::log_level::warn, "irq: Command write failed (INTx not disabled)");
+
+    const uint16_t status = pcie_cfg::read16(bdf, 0x06);
+    unsigned msi = 0, msix = 0, hops = 0;
+
+    if ((status & 0x0010u) != 0) {
+        uint8_t cap = (uint8_t)(pcie_cfg::read8(bdf, 0x34) & 0xFCu);
+        while (cap >= 0x40u && hops < 48u) {
+            const uint8_t id = pcie_cfg::read8(bdf, cap);
+            const uint8_t next = (uint8_t)(pcie_cfg::read8(bdf, (uint16_t)(cap + 1)) & 0xFCu);
+            ++hops;
+
+            if (id == 0x05u) {                       // MSI
+                const uint16_t c = pcie_cfg::read16(bdf, (uint16_t)(cap + 2));
+                if ((c & 0x0001u) != 0)
+                    (void)pcie_cfg::write16(bdf, (uint16_t)(cap + 2),
+                                            (uint16_t)(c & ~0x0001u));
+                ++msi;
+            } else if (id == 0x11u) {                // MSI-X
+                const uint16_t c = pcie_cfg::read16(bdf, (uint16_t)(cap + 2));
+                if ((c & 0x8000u) != 0)
+                    (void)pcie_cfg::write16(bdf, (uint16_t)(cap + 2),
+                                            (uint16_t)(c & ~0x8000u));
+                ++msix;
+            }
+
+            if (next == 0 || next == cap)
+                break;
+            cap = next;
+        }
+    }
+
+    plat.log(r8169::log_level::info,
+             "irq: INTx disabled; msi_cap=%u msix_cap=%u (cap chain %u hop(s))",
+             msi, msix, hops);
+}
+
+// ── RX 收集器（只累加，不打印；口径见草案 §7.1）─────────────────
+
+using r8169::rxprobe::class_index;
+using r8169::rxprobe::kClassCount;
+using r8169::rxprobe::kEthHeaderLen;
+using r8169::rxprobe::kFcsLen;
+using r8169::rxprobe::kProbeVer;
+using r8169::rxprobe::rx_probe;
+
+class discard_sink : public r8169::rx_consumer {
+public:
+    void on_frame(const r8169::rx_frame_info&) override { ++n_; }
+    uint32_t n() const { return n_; }
+private:
+    uint32_t n_ = 0;
+};
+
+struct cls_count {
+    uint32_t got = 0;
+    uint32_t len_min = 0xFFFFu;
+    uint32_t len_max = 0;
+    uint32_t len_bad = 0;
+    uint32_t err_mask = 0;
+    uint32_t gaps = 0;
+    uint32_t dups = 0;
+    uint32_t expect = 0;
+};
+
+class blj_collector : public r8169::rx_consumer {
+public:
+    void on_frame(const r8169::rx_frame_info& f) override
+    {
+        ++descs_;
+        const uint32_t err = f.status & (D::RxRES | D::RxRUNT | D::RxCRC | D::RxRWT);
+        if (f.len_with_fcs < kEthHeaderLen + sizeof(rx_probe) + kFcsLen) {
+            ++foreign_;
+            return;
+        }
+        const auto* pr = reinterpret_cast<const rx_probe*>(f.data + kEthHeaderLen);
+        if (pr->magic[0] != 'R' || pr->magic[1] != 'X' ||
+            pr->magic[2] != 'W' || pr->magic[3] != '2' ||
+            pr->ver != kProbeVer) {
+            ++foreign_;
+            return;
+        }
+        const int ci = class_index(pr->cls);
+        if (ci < 0) { ++foreign_; return; }
+
+        cls_count& c = cls_[(uint32_t)ci];
+        if (c.got == 0) c.expect = pr->seq + 1;
+        else if (pr->seq == c.expect) ++c.expect;
+        else if (pr->seq > c.expect) { c.gaps += pr->seq - c.expect; c.expect = pr->seq + 1; }
+        else ++c.dups;
+
+        ++c.got;
+        if (f.len_with_fcs < c.len_min) c.len_min = f.len_with_fcs;
+        if (f.len_with_fcs > c.len_max) c.len_max = f.len_with_fcs;
+        if (f.len_with_fcs != want_len(pr->cls)) ++c.len_bad;
+        c.err_mask |= err;
+    }
+
+    const cls_count& cls(uint8_t ch) const
+    {
+        return cls_[(uint32_t)class_index(ch)];
+    }
+    uint32_t descs() const { return descs_; }
+    uint32_t foreign() const { return foreign_; }
+
+private:
+    static uint32_t want_len(uint8_t cls)
+    {
+        if (cls == 'J') return kJumboWithFcs;
+        if (cls == 'L') return 1514u + kFcsLen;
+        return 60u + kFcsLen;
+    }
+
+    cls_count cls_[kClassCount]{};
+    uint32_t descs_ = 0;
+    uint32_t foreign_ = 0;
+};
+
+// ── 帧构造 ───────────────────────────────────────────────────────
+
+void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
+{
+    mac[0] = (uint8_t)(mac0);
+    mac[1] = (uint8_t)(mac0 >> 8);
+    mac[2] = (uint8_t)(mac0 >> 16);
+    mac[3] = (uint8_t)(mac0 >> 24);
+    mac[4] = (uint8_t)(mac4);
+    mac[5] = (uint8_t)(mac4 >> 8);
+}
+
+void build_frame(uint8_t* frame, uint32_t len, const uint8_t mac[6],
+                 const char* tag, uint32_t seq)
+{
+    for (uint32_t i = 0; i < 6; ++i) frame[i] = 0xFF;
+    for (uint32_t i = 0; i < 6; ++i) frame[6 + i] = mac[i];
+    frame[12] = 0x88;
+    frame[13] = 0xB5;
+    uint32_t n = 0;
+    while (tag[n] != '\0') { frame[kEthHeaderLen + n] = (uint8_t)tag[n]; ++n; }
+    frame[kEthHeaderLen + n] = (uint8_t)('0' + (seq % 10));
+    for (uint32_t i = kEthHeaderLen + n + 1; i < len; ++i) frame[i] = 0;
+}
+
+// ── 全链路 ───────────────────────────────────────────────────────
+
+bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
+{
+    // ① BDF 预检（身份 + 原始 Command；BAR 里的 XID 留到映射后再读）
+    const uint16_t vendor = pcie_cfg::read16(bdf, 0x00);
+    const uint16_t device = pcie_cfg::read16(bdf, 0x02);
+    const uint8_t class_base = pcie_cfg::read8(bdf, 0x0B);
+    const uint8_t class_sub = pcie_cfg::read8(bdf, 0x0A);
+    const uint16_t pci_cmd_orig = pcie_cfg::read16(bdf, 0x04);
+
+    plat.log(r8169::log_level::info,
+             "poll_test: bdf=%04x:%02x:%02x.%x vendor=%04x device=%04x "
+             "class=%02x/%02x cmd=0x%04x",
+             (unsigned)bdf.seg, (unsigned)bdf.bus, (unsigned)bdf.dev,
+             (unsigned)bdf.func, (unsigned)vendor, (unsigned)device,
+             (unsigned)class_base, (unsigned)class_sub,
+             (unsigned)pci_cmd_orig);
+
+    if (vendor != kPciVendorRealtek || device != kPciDeviceRtl8168 ||
+        class_base != kClassNetwork || class_sub != kClassEthernet) {
+        plat.log(r8169::log_level::error,
+                 "poll_test: not a supported RTL8168 ethernet function "
+                 "(want 10ec:8168 class 02/00)");
+        return false;
+    }
+
+    // ② 关中断源（在任何 DMA 使能之前）
+    quiet_interrupts(plat, bdf, pci_cmd_orig);
+
+    // ③ BAR 探测 + 映射
+    r8169::kernel_device dev{};
+    if (r8169::kernel_locate(plat, bdf, &dev) != 0) {
+        plat.log(r8169::log_level::error, "poll_test: locate failed");
+        (void)pcie_cfg::write16(bdf, 0x04, pci_cmd_orig);
+        return false;
+    }
+
+    r8169::controller ctl(plat, dev.bar, dev.window_bytes, dev.config, pci_cmd_orig);
+    r8169::rx_ring rx(plat, ctl);
+    r8169::phy p(plat, ctl);
+
+    bool ok = true;
+    bool touched = false;          // 只有真的 reset/碰过 PHY 才走完整关机
+
+    // ③' 芯片校验：映射后、reset 前
+    const uint32_t txconfig = ctl.r32(R::TxConfig);
+    const uint32_t xid = D::xid_from_txconfig(txconfig);
+    const bool gmii = D::gmii_from_pci_device(dev.device_id);
+    const D::chip_info* chip = D::get_chip_version(xid, gmii);
+    const char* chip_name = (chip != nullptr && chip->name != nullptr)
+                          ? chip->name : "unknown";
+    plat.log(r8169::log_level::info,
+             "poll_test: xid=0x%03x chip=%s (txconfig=0x%08x, accepted xid=0x%03x)",
+             (unsigned)xid, chip_name, (unsigned)txconfig, (unsigned)kAcceptedXid);
+
+    if (xid != kAcceptedXid || chip == nullptr ||
+        chip->version != D::RTL_GIGA_MAC_VER_46) {
+        plat.log(r8169::log_level::error,
+                 "poll_test: unsupported chip (first hop only accepts xid=0x541 "
+                 "= RTL8168h/8111h); nothing was reset");
+        ok = false;
+    }
+
+    // ③'' 固件预检（fail-fast：分配 DMA / reset / 碰 PHY 之前）
+    r8169::phy_fw_blob fw{};
+    if (ok) {
+        const loc_code_t fw_rc = r8169::kernel_load_phy_firmware(
+            plat, "/firmware/rtl8168h-2.fw", &fw);
+        if (fw_rc != 0 || !fw.valid()) {
+            plat.log(r8169::log_level::error,
+                     "poll_test: PHY firmware missing — refusing to test");
+            ok = false;
+        } else {
+            plat.log(r8169::log_level::info,
+                     "poll_test: PHY firmware ready (%u bytes)", fw.bytes);
+        }
+    }
+
+    // ④ DMA 资源（失败时设备还没被碰过，回滚最便宜）
+    if (ok && ctl.bus_master_enable() != 0) {
+        plat.log(r8169::log_level::error, "poll_test: bus_master_enable failed");
+        ok = false;
+    }
+    if (ok && ctl.tx_setup() != 0) {
+        plat.log(r8169::log_level::error, "poll_test: tx_setup failed");
+        ok = false;
+    }
+    if (ok && rx.setup() != 0) {
+        plat.log(r8169::log_level::error, "poll_test: rx.setup failed");
+        ok = false;
+    }
+
+    r8169::dma_buffer rmon{};
+    r8169::dma_buffer scratch{};
+    if (ok) {
+        rmon = plat.dma_alloc(kRmonBytes, 4096);
+        scratch = plat.dma_alloc(kJumboWire, 8);
+        if (!rmon.valid() || !scratch.valid()) {
+            plat.log(r8169::log_level::error, "poll_test: RMON/scratch DMA failed");
+            ok = false;
+        }
+    }
+
+    // ⑤ 第一次 hw_reset：清掉固件/PXE 可能留下的别人的环
+    if (ok) {
+        touched = true;
+        if (ctl.hw_reset() != 0) {
+            plat.log(r8169::log_level::error, "poll_test: first hw_reset failed");
+            ok = false;
+        }
+    }
+
+    // ⑥ PHY bring-up（固件 → 自协商 → 等链路）
+    bool link = false;
+    bool fw_ok = false;
+    if (ok) {
+        fw_ok = r8169::play_phy_firmware_bytes(plat, p, fw.data, fw.bytes);
+        if (!fw_ok) {
+            plat.log(r8169::log_level::error, "poll_test: PHY firmware playback FAILED");
+            ok = false;
+        } else {
+            uint32_t waited_ms = 0;
+            if (p.reset_and_autoneg(kPhyLinkTimeoutMs, &waited_ms, &link) != 0) {
+                plat.log(r8169::log_level::error,
+                         "poll_test: reset_and_autoneg failed");
+                ok = false;
+            }
+            plat.log(r8169::log_level::info,
+                     "phy: fw=ok link=%u after %u ms (PHYstatus=0x%02x)",
+                     link ? 1u : 0u, waited_ms,
+                     (unsigned)ctl.r8(R::PHYstatus));
+            if (!link) {
+                // 链路没起时 MAC 会攥住描述符，继续只会产出假失败（Q7）
+                plat.log(r8169::log_level::error,
+                         "poll_test: link down — skipping RX/TX (would be false negatives)");
+                ok = false;
+            }
+        }
+    }
+
+    // ⑦ 第二次 hw_reset（Q7：使能位必须在 PHY 之后置）
+    if (ok && ctl.hw_reset() != 0) {
+        plat.log(r8169::log_level::error, "poll_test: second hw_reset failed");
+        ok = false;
+    }
+
+    // ⑧ RX 启动
+    const r8169::rx_config* cfg = r8169::rx_config_by_name("base", 4);
+    if (ok && (cfg == nullptr || rx.start(*cfg) != 0)) {
+        plat.log(r8169::log_level::error, "poll_test: rx.start(base) failed");
+        ok = false;
+    }
+
+    // ⑨ 显式固定 CPlusCmd：清 RxVlan（标签保留在帧内）
+    if (ok) {
+        const uint16_t cp_before = ctl.r16(R::CPlusCmd);
+        const uint16_t cp_after = (uint16_t)(cp_before & ~(uint16_t)D::RxVlan);
+        if (cp_after != cp_before)
+            ctl.w16(R::CPlusCmd, cp_after);
+        plat.log(r8169::log_level::info,
+                 "rx: cpluscmd 0x%04x -> 0x%04x (RxVlan cleared)",
+                 (unsigned)cp_before, (unsigned)ctl.r16(R::CPlusCmd));
+    }
+
+    // ⑩ TX 启动
+    if (ok && ctl.tx_start() != 0) {
+        plat.log(r8169::log_level::error, "poll_test: tx_start failed");
+        ok = false;
+    }
+
+    // ⑪ 排空窗口前的积压（不计数）
+    discard_sink discard;
+    if (ok) {
+        for (;;) {
+            if (rx.poll(kPollBudget, discard) == 0) break;
+        }
+        plat.log(r8169::log_level::info,
+                 "rx: drained %u settled frame(s) before baseline (not counted)",
+                 discard.n());
+    }
+
+    const uint8_t* rmon_base = rmon.valid()
+        ? static_cast<const uint8_t*>(rmon.va) : nullptr;
+
+    // ⑫ RMON 基线
+    r8169::rmon_snapshot rx_before{};
+    if (ok) {
+        (void)r8169::rmon_dump(plat, ctl, rmon, "poll_test", "rx-before");
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        rx_before = r8169::rmon_read(rmon_base);
+    }
+
+    // ⑬ RX 窗口
+    blj_collector col;
+    if (ok) {
+        plat.log(r8169::log_level::info,
+                 "rx: window %u ms (peer must send B/L/J, MTU 9000 for J)",
+                 kRxWindowMs);
+        const uint64_t t_end = plat.now_us() + (uint64_t)kRxWindowMs * 1000ull;
+        while (plat.now_us() < t_end) {
+            (void)rx.poll(kPollBudget, col);
+            plat.delay_us(kPollGapUs);
+        }
+    }
+
+    // ⑭ RMON 增量
+    if (ok) {
+        (void)r8169::rmon_dump(plat, ctl, rmon, "poll_test", "rx-after");
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const r8169::rmon_snapshot after = r8169::rmon_read(rmon_base);
+        plat.log(r8169::log_level::info,
+                 "rx: rmon delta rx_packets=%lu rx_errors=%lu (descriptors=%u)",
+                 (unsigned long)(after.rx_packets - rx_before.rx_packets),
+                 (unsigned long)(after.rx_errors - rx_before.rx_errors),
+                 col.descs());
+    }
+
+    const cls_count& b = col.cls('B');
+    const cls_count& l = col.cls('L');
+    const cls_count& j = col.cls('J');
+    if (ok) {
+        plat.log(r8169::log_level::info,
+                 "rx: B got=%u len=%u/%u bad=%u gaps=%u dups=%u err=0x%03x",
+                 b.got, b.len_min, b.len_max, b.len_bad, b.gaps, b.dups,
+                 b.err_mask);
+        plat.log(r8169::log_level::info,
+                 "rx: L got=%u len=%u/%u bad=%u gaps=%u dups=%u err=0x%03x",
+                 l.got, l.len_min, l.len_max, l.len_bad, l.gaps, l.dups,
+                 l.err_mask);
+        plat.log(r8169::log_level::info,
+                 "rx: J got=%u len=%u/%u bad=%u gaps=%u dups=%u err=0x%03x "
+                 "| foreign=%u",
+                 j.got, j.len_min, j.len_max, j.len_bad, j.gaps, j.dups,
+                 j.err_mask, col.foreign());
+    }
+
+    const bool rx_ok = ok &&
+        (b.got > 0) && (l.got > 0) && (j.got > 0) &&
+        (j.len_min == kJumboWithFcs) && (j.len_max == kJumboWithFcs) &&
+        (b.len_bad == 0) && (l.len_bad == 0) && (j.len_bad == 0) &&
+        (b.err_mask == 0) && (l.err_mask == 0) && (j.err_mask == 0) &&
+        (b.gaps == 0) && (l.gaps == 0) && (j.gaps == 0) &&
+        (b.dups == 0) && (l.dups == 0) && (j.dups == 0);
+
+    // ⑮ TX：1×60 B + 3×9014 B
+    uint32_t tx_sent = 0;
+    r8169::rmon_snapshot tx_before{};
+    if (ok) {
+        uint8_t mac[6];
+        mac_from_regs(ctl.r32(R::MAC0), ctl.r32(R::MAC4), mac);
+        auto* frame = static_cast<uint8_t*>(scratch.va);
+
+        if (rmon_base != nullptr) {
+            (void)r8169::rmon_dump(plat, ctl, rmon, "poll_test", "tx-before");
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            tx_before = r8169::rmon_read(rmon_base);
+        }
+
+        build_frame(frame, kTxNormalLen, mac, "TN60", 0);
+        if (ctl.send_frame(frame, kTxNormalLen, kTxTimeoutUs) == 0)
+            ++tx_sent;
+        plat.delay_us(200000);
+
+        for (uint32_t f = 0; f < kTxJumboFrames; ++f) {
+            build_frame(frame, kJumboWire, mac, "TJ9K", f);
+            if (ctl.send_frame(frame, kJumboWire, kTxTimeoutUs) == 0)
+                ++tx_sent;
+            if (f + 1u < kTxJumboFrames)
+                plat.delay_us(200000);
+        }
+        plat.log(r8169::log_level::info,
+                 "tx: sent %u/%u (1x%uB + %ux%uB)",
+                 tx_sent, kTxJumboFrames + 1u, kTxNormalLen,
+                 kTxJumboFrames, kJumboWire);
+    }
+
+    // ⑯ RMON 增量
+    long tx_delta = -1;
+    long txerr_delta = -1;
+    if (ok) {
+        (void)r8169::rmon_dump(plat, ctl, rmon, "poll_test", "tx-after");
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const r8169::rmon_snapshot after = r8169::rmon_read(rmon_base);
+        tx_delta = (long)(after.tx_packets - tx_before.tx_packets);
+        txerr_delta = (long)(after.tx_errors - tx_before.tx_errors);
+        plat.log(r8169::log_level::info,
+                 "tx: rmon delta tx_packets=%ld tx_errors=%ld",
+                 tx_delta, txerr_delta);
+    }
+
+    const bool tx_ok = ok &&
+        (tx_sent == kTxJumboFrames + 1u) &&
+        (tx_delta == (long)(kTxJumboFrames + 1u)) &&
+        (txerr_delta == 0);
+
+    // ⑱ 收尾：直接关机（§3.1）。先停 MAC，再还 DMA —— 顺序即正确性。
+    uint8_t off_chipcmd = 0, off_phystatus = 0;
+    uint16_t off_cpluscmd = 0, off_intrmask = 0, off_intrstatus = 0;
+
+    if (touched) {
+        (void)p.power_down();
+        ctl.w8(R::ChipCmd, 0);
+        (void)ctl.hw_reset();
+        ctl.w16(R::IntrMask, 0x0000);
+        ctl.w16(R::IntrStatus, 0xFFFF);
+    }
+
+    rx.release();                    // 停 MAC 后归还 RX 环/缓冲
+    ctl.tx_release();                // 归还 TX 环/帧缓冲（并把 ctor 的 Command 写回）
+
+    if (scratch.valid()) plat.dma_free(scratch);
+    if (rmon.valid()) plat.dma_free(rmon);
+
+    // pci_cmd_orig 最后写一次：tx_release 写回的是构造值，中间可能被改过
+    (void)pcie_cfg::write16(bdf, 0x04, pci_cmd_orig);
+
+    if (touched && dev.bar != nullptr) {
+        off_chipcmd = ctl.r8(R::ChipCmd);
+        off_phystatus = ctl.r8(R::PHYstatus);
+        off_cpluscmd = ctl.r16(R::CPlusCmd);
+        off_intrmask = ctl.r16(R::IntrMask);
+        off_intrstatus = ctl.r16(R::IntrStatus);
+    }
+
+    r8169::kernel_release(plat, &dev);
+
+    const bool clean = plat.clean();
+    const r8169::kernel_platform::resource_stats& rs = plat.resources();
+
+    if (touched) {
+        plat.log(r8169::log_level::info,
+                 "offline: chipcmd=0x%02x phystatus=0x%02x cpluscmd=0x%04x "
+                 "intrmask=0x%04x intrstatus=0x%04x",
+                 (unsigned)off_chipcmd, (unsigned)off_phystatus,
+                 (unsigned)off_cpluscmd, (unsigned)off_intrmask,
+                 (unsigned)off_intrstatus);
+    }
+    plat.log(r8169::log_level::info,
+             "clean: dma_allocs=%lu frees=%lu mmio_maps=%lu unmaps=%lu",
+             (unsigned long)rs.dma_allocs, (unsigned long)rs.dma_frees,
+             (unsigned long)rs.mmio_maps, (unsigned long)rs.mmio_unmaps);
+
+    const bool verdict = link && fw_ok && rx_ok && tx_ok && clean;
+    plat.log(verdict ? r8169::log_level::info : r8169::log_level::error,
+             "poll_test: verdict %s (bdf=%04x:%02x:%02x.%x rx=%u tx=%u "
+             "link=%u fw=%u clean=%u)",
+             verdict ? "PASS" : "FAIL",
+             (unsigned)bdf.seg, (unsigned)bdf.bus, (unsigned)bdf.dev,
+             (unsigned)bdf.func,
+             rx_ok ? 1u : 0u, tx_ok ? 1u : 0u, link ? 1u : 0u,
+             fw_ok ? 1u : 0u, clean ? 1u : 0u);
+    return verdict;
+}
+
+// ── handler ──────────────────────────────────────────────────────
+
+KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count < 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 poll_test <BDF>   (e.g. 3:00.0)\n");
+        return KURD_t{};
+    }
+
+    if (!tok_is(line->tokens[1], "poll_test")) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169: unknown subcommand (only poll_test)\n");
+        return KURD_t{};
+    }
+
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 poll_test <BDF>   (e.g. 3:00.0)\n");
+        return KURD_t{};
+    }
+
+    pcie_cfg::bdf_t bdf{};
+    if (!parse_bdf(line->tokens[2], &bdf)) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 poll_test: bad BDF (want [seg:]bus:dev[.func])\n");
+        return KURD_t{};
+    }
+
+    if (!kshell_v2::confirm_subcommand("r8169 poll_test"))
+        return KURD_t{};
+
+    r8169::kernel_platform plat(&out);
+    (void)poll_test(plat, bdf);
+    return KURD_t{};
+}
+
+const kshell_v2_cmd_t g_r8169_v2_command_table[] = {
+    {"r8169",
+     "RTL8168 first-hop poll test <poll_test [seg:]bus:dev.func>",
+     cmd_r8169, command_risk_level_t::SAFE, false},
+};
+
+}  // namespace
+
+void register_r8169_kshell_v2_commands()
+{
+    kshell_v2::command_register_table(
+        g_r8169_v2_command_table,
+        sizeof(g_r8169_v2_command_table) / sizeof(g_r8169_v2_command_table[0]));
+}

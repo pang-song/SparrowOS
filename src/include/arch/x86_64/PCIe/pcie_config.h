@@ -48,7 +48,8 @@ bool present(const bdf_t& bdf);
  * 路径都不应导入此函数。
  */
 bool write32(const bdf_t& bdf, uint16_t off, uint32_t value);
-/// 16 位写：RMW 两字节，只用于 Command 寄存器的保存/恢复。
+/// 16 位写：RMW 两字节。只用于 Command 与 MSI/MSI-X 控制寄存器的
+/// Enable 位开关（驱动 bring-up 的一次性静默），调用方负责保存/恢复。
 bool write16(const bdf_t& bdf, uint16_t off, uint16_t value);
 
 /// 把 [0, len) 配置空间读进快照缓冲。len 必须是 4 对齐且 <= 4096。

@@ -76,9 +76,8 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
     }
 
     // ③ BAR 版面（probe 契约见 pcie_type0_bars.h）
-    const loc_code_t probe_rc = pcie_type0::probe(
-        reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(cfg_va)),
-        &out->bars);
+    out->config = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(cfg_va));
+    const loc_code_t probe_rc = pcie_type0::probe(out->config, &out->bars);
     if (probe_rc != 0) {
         plat.log(log_level::error,
                  "locate: pcie_type0::probe failed (hdr=0x%02x cmd_before=0x%04x cmd_after=0x%04x)",
