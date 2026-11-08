@@ -1029,7 +1029,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | **M0.1** | `r8169_bring_up()` 纯搬家（`poll_test` 改为调用） | 无（纯重构） | ✅ 2026-11-08（编译 + TCG；实机逐行对比待跑） |
 | **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | ✅ 2026-11-08（编译 + TCG；实机幂等待跑） |
 | **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | ✅ 2026-11-08（编译 + TCG + 宿主单测 + **实机 PASS**） |
-| **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | ✅ 2026-11-08（编译 + TCG；实机待跑） |
+| **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | ✅ 2026-11-08（编译 + TCG + **实机 PASS**） |
 | **M1** | **RX 中断闭环 → `rx_worker` → L0 日志**（本跳目标） | 中断 + 线程联动 | 见 §13.6 |
 | **M1.1** | 异常路径：阶段超时 / abort / `offline_quiesce` | 故障注入 | 人为卡死能 1 s 内收场 |
 | **M2.1** | L2 事件环 + 订阅者（仍无 TX） | publish/subscribe | 订阅者 `lost=0`、序号连续 |
@@ -1163,7 +1163,16 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
   - **调度器绑核能力已确认不存在**（`creat_kthread` 无 CPU 参数，
     `belonged_processor_id` 是调度时被写的），所以 `worker_cpu` 只作观测，
     判据里不出现「必须绑到 X 核」。
-  - 已过编译 + TCG；**实机 spawn/reap 尚未执行**。
+  - 已过编译 + TCG + **实机 PASS（2026-11-08）**：`rounds=3` == kick 次数，
+    三轮 drain 共 36 帧（环里真有包，poll/归还描述符顺带走通）；重复
+    `worker start` 被拒；`stop` 后 `active=0`、`tid` 归零、`rounds/frames`
+    保留；`offline` 收尾 `live=0/0`。
+  - 实机还确认了两件事：`launch_cpu=0` 而实际跑在 `cpu=1`（绑核不存在，
+    判据不得固定 CPU 号）；画板每轮 `on` +10888 B、`off` 全额退回，
+    但 `used_bytes` 每轮多 16~17 B 稳定漂移 —— 不是画板（10888 B 的漏
+    早就露出来了），单独做纯 alloc/free 实验才能定性。
+  - 报告与原始日志：`real_mechain_test` `6cff855`
+    （`logs/20261108-1609_lpvice_m04_board_worker.md`）。
 
 ### 13.5 M1 — RX 中断闭环（本跳目标）
 
