@@ -86,6 +86,7 @@ set(r8169_SOURCE
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_rx.cpp         # RX 环 + 轮询收包
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy.cpp        # PHY 正规 bring-up / 下电
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy_fw.cpp     # PHY 固件播放（opcode 解释器）
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/r8169/r8169_phy_fw_play_core.cpp # 通道/分页换算 + 回调注入
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_probe.cpp     # 硬件契约探针
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_locate.cpp    # 定位 + BAR 版面 + 开窗
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_reset_experiment.cpp # 复位判据（实体机实验）

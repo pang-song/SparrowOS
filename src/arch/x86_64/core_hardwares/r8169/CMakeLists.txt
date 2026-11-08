@@ -11,6 +11,7 @@ set(r8169_kernel_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_rx.cpp           # RX 环 + 轮询收包
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy.cpp          # PHY bring-up / 下电
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw.cpp       # PHY 固件播放（opcode 解释器）
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw_play_core.cpp # 通道/分页换算 + 回调注入
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kernel_env.cpp   # kernel 平台（DMA/MMIO/时间/日志）
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kernel_locate.cpp # BDF → ECAM → BAR → UC 窗口
 )

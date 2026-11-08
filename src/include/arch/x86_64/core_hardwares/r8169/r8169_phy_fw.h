@@ -81,6 +81,21 @@ bool run_phy_firmware(const uint8_t* data, uint32_t bytes,
 
 class init_platform;
 class phy;
+class platform;
+
+/**
+ * 用已解析出的固件字节播放（kernel / init 共用）。
+ *
+ * 只做「固件头校验 + opcode 解释 + 通道/分页地址换算 + 注入 phy 访问」，
+ * 不认识文件系统、不分配、不持有指针。文件从哪里来（init 的 boot.cfg 路径 /
+ * kernel 的资产表）由两个世界的薄层各自负责。
+ *
+ * @param plat 延时与日志出口（实现不得在回调里做重活）。
+ * @return true = 格式合法且全部 opcode 按序执行成功；false = 任一步失败
+ *         （首个失败点已通过 plat.log 打印 ch/page/reg/val）。
+ */
+bool play_phy_firmware_bytes(platform& plat, phy& p,
+                             const uint8_t* data, uint32_t bytes);
 
 /**
  * init 世界的那一半：boot.cfg 路径 → initramfs 找固件 → 注入回调播放。
