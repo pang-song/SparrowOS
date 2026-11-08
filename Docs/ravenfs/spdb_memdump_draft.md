@@ -354,3 +354,47 @@ dump: last_err=0 age_ms=0
 ```
 
 接收端落盘后 `cmp` 对应 PA 区间 + `.meta` 的 note/memseg 对账。
+
+---
+
+## 13. 首次实机复盘：重传窗口扩散（2026-11-08）
+
+实机第一次跑（limit=0）没跑完就 panic 了。取证结论（机器事实与原始数据在
+`real_mechain_test/logs/20261108-1952_lpvice_m2c_panic_postmortem.md`）里有两条，
+其中**协议层这条是本文的债**：
+
+### 13.1 症状
+
+```
+dump: phase=3 seq=896 acked=16 frames=22489 bytes=8019456 retrans=21593
+```
+
+接收端 `.meta`：1258 帧到达、791 个唯一帧（88%）、`cum_seq` 卡在 16。
+
+### 13.2 机制
+
+`resend_missing()` 的补发窗口是 `cum .. last_seq`：
+
+- 第一个空洞（seq=16）只要没补上，**每一轮都把 `16..last_seq` 里所有未被
+  SACK 标记的帧重发一遍**；
+- 而 64 位 SACK 只覆盖 `sack_base .. sack_base+63`，更远的一律判"没收到"；
+- 于是一边补、一边发新 burst，窗口随 `last_seq` 单调增长（后期 ≥800 帧/轮），
+  接收端 socket 缓冲持续溢出 → 越补越丢 → 活锁。
+
+**这不是链路问题**：SUT 侧 `tx_err=0`，网卡把每一帧都"发完"了。
+
+### 13.3 改法（未实施）
+
+1. 补发窗口收敛到 SACK 能表达的范围：
+   `cum .. min(last_seq, sack_base + 63)`；
+2. 检测到缺口时**停止发新数据**，先补平（deficit 模式）；
+3. 接收端显式放大 `SO_RCVBUF`（9K 帧 × 1 Gbps，默认缓冲不够）；
+4. 判据加一条：`retrans / frames < 5%`。这条数超了，说明是策略病。
+
+### 13.4 顺带暴露的驱动债
+
+同一次事故里，`tx_reap_isr` 的 `bq_pop_all` 在一个 `entry` 的等待队列上 pop 到了
+**已被回收的节点**（毒指针 → #GP）。根因与修法需要在 `Docs/LockDiscipline.md` 补一条（本次未改该档案）：**等待队列节点是堆分配的，而 ISR 里 `free_node` 会走 `kfree`**。
+`kfree` 只用 `spintrylock_*`（不关中断），与 `kalloc` 共用同一把 `hcb_lock`——
+ISR 路径碰堆，与本项目「中断上下文不做分配/释放」的纪律直接冲突。
+治本方向：entry 内嵌固定等待者槽，或改侵入式链表（节点内嵌在 task 里）。
