@@ -35,6 +35,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_bring_up.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
@@ -328,6 +329,16 @@ loc_code_t offline()
              (unsigned)g_ctx.bdf.seg, (unsigned)g_ctx.bdf.bus,
              (unsigned)g_ctx.bdf.dev, (unsigned)g_ctx.bdf.func,
              (unsigned)g_ctx.st);
+
+    // 订阅者必须死在 ring 释放之前：它们还活着时 teardown 会 free 掉 L2/画板，
+    // 随后收尸就是 UAF。收尸失败就停在 online 态，把现场留给人工处理。
+    if (rx_sub_active()) {
+        if (rx_sub_stop(plat) != 0) {
+            plat.log(log_level::error,
+                     "offline: subscriber reap failed — 保留现场，不继续拆");
+            return SRC_LOC();
+        }
+    }
 
     teardown_all(plat);            // 内部会把 g_ctx 复位成 offline
     plat.log(log_level::info, "offline: state=OFFLINE");

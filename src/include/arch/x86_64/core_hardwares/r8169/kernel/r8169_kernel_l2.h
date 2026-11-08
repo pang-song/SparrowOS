@@ -91,6 +91,7 @@ struct rx_l2_capture {
 /// L2 环本体（放进画板，随画板一次堆分配）。
 struct rx_l2_ring {
     volatile uint64_t published;   ///< 下一个要分配的 seq（= 已发布条数）
+    volatile uint64_t wake_seq;    ///< 唤醒序号（worker 每批 +1；stop 路径也 +1）
     rx_l2_slot        slots[kL2Capacity];
     rx_l2_capture     capture[kL2ClassCount];
 
@@ -127,8 +128,14 @@ enum class l2_publish_result : uint8_t {
 l2_publish_result l2_publish_frame(rx_l2_ring& l2, const rx_frame_info& f);
 
 /**
- * 一次 drain 结束后调用：锁内 `bq_pop_all` → 出锁 `bq_flush_pending`。
- * 调用前 `published` 必须已经推进（release）；本函数不碰 `published`。
+ * 一次 drain 结束后调用：**先 bump `wake_seq`**，再锁内 `bq_pop_all` →
+ * 出锁 `bq_flush_pending`。
+ *
+ * 为什么用独立的 `wake_seq` 而不是 `published` 作等待谓词：
+ *   `published` 只有 worker 一个写者；stop 路径也要唤醒订阅者，如果它去
+ *   改 `published` 就会变成第二个写者（和 worker 的 store 竞争、还会在数据
+ *   序列里留一个没有槽的洞）。独立 `wake_seq` 只做原子 +1，worker 与 stop
+ *   都可以安全推进；数据游标仍然是 `published`。
  */
 void l2_wake_all(rx_l2_ring& l2);
 

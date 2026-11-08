@@ -46,6 +46,7 @@ constexpr uint32_t kL2CaptureBytes = 2048;  ///< 每类首帧 capture（超出�
 
 /// capture / event 的 flags。
 constexpr uint16_t kL2FlagCaptureTrunc = 1u << 0;
+constexpr uint16_t kL2FlagVlan         = 1u << 1;   ///< 帧里有 802.1Q/802.1ad 标签
 
 inline uint16_t l2_read_be16(const uint8_t* p)
 {
@@ -93,7 +94,8 @@ inline const char* l2_class_name(uint32_t idx)
 
 struct l2_decode {
     uint16_t    ethertype = 0;   ///< 有效 EtherType（VLAN 取内层）
-    uint16_t    vlan_tci  = 0;   ///< 0 = 无标签
+    uint16_t    vlan_tci  = 0;   ///< 线上 TCI（tagged 为 true 时有效）
+    bool        tagged    = false;
     rx_l2_class cls       = rx_l2_class::other;
 };
 
@@ -112,6 +114,7 @@ inline l2_decode l2_decode_frame(const uint8_t* p, uint32_t len)
         len >= 18) {
         d.vlan_tci  = l2_read_be16(p + 14);
         d.ethertype = l2_read_be16(p + 16);
+        d.tagged    = true;
     }
     d.cls = l2_classify_ethertype(d.ethertype);
     return d;

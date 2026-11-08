@@ -17,6 +17,7 @@
  * 弹 yes/no（2026-11-08 设计方拍板：实体机联调期间不弹）。这些子命令会
  * 抢 DMA、改 Command、让链路 down/up 一次，恢复审核只需把常量改回 true。
  */
+#include "Scheduler/kthread_abi.h"       /* kthread_sleep（sub stats 采样前让出） */
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
 #include "log/exec_log_slice.h"
@@ -33,6 +34,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
@@ -599,6 +601,7 @@ void print_usage(exec_log_slice& out)
               "          r8169 msix on|off        MSI-X pipeline (M0.3: no event source)\n"
               "          r8169 board on|off|dump  shared board (heap object, M0.4)\n"
               "          r8169 worker start|stop|kick  rx_worker skeleton (M0.4)\n"
+              "          r8169 sub start|stats|stop   4 RX subscribers (M1a)\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
 
@@ -766,8 +769,14 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
     }
 
     if (tok_is(line->tokens[2], "off")) {
-        // 画板是 worker 的等待队列与日志环所在处：它还活着时释放画板 =
-        // 让线程等在已释放的内存上。
+        // 画板是 worker/订阅者的等待队列、L2 环、文本环所在处：
+        // 任一线程还活着时释放画板 = 让线程等在已释放的内存上。
+        if (r8169::kernel::rx_sub_active()) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 board off: subscribers still running — "
+                      "run `r8169 sub stop` first\n");
+            return KURD_t{};
+        }
         if (r8169::kernel::rx_worker_active()) {
             out.print(klog::level::ERROR,
                       "[ERROR] r8169 board off: worker still running — "
@@ -839,6 +848,13 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
             return KURD_t{};
         rc = r8169::kernel::rx_worker_start(plat);
     } else if (tok_is(line->tokens[2], "stop")) {
+        // 订阅者还活着时不能停生产者：它们会永远等在 L2 上。
+        if (r8169::kernel::rx_sub_active()) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 worker stop: subscribers still running — "
+                      "run `r8169 sub stop` first\n");
+            return KURD_t{};
+        }
         if (!confirm_r8169("r8169 worker stop"))
             return KURD_t{};
         rc = r8169::kernel::rx_worker_stop(plat);
@@ -856,6 +872,139 @@ KURD_t do_worker(const line_t* line, exec_log_slice& out)
               r8169::kernel::rx_worker_active() ? 1u : 0u,
               (unsigned long)r8169::kernel::rx_worker_tid(),
               r8169::kernel::rx_worker_faults());
+    return KURD_t{};
+}
+
+KURD_t do_sub(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 sub start|stats|stop\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    if (tok_is(line->tokens[2], "start")) {
+        if (!confirm_r8169("r8169 sub start"))
+            return KURD_t{};
+        const loc_code_t rc = r8169::kernel::rx_sub_start(plat);
+        out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+                  "r8169 sub start: %s (rc=0x%lx) active=%u faults=0x%x\n",
+                  rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
+                  (unsigned)r8169::kernel::rx_sub_active_count(),
+                  r8169::kernel::rx_sub_faults());
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[2], "stop")) {
+        if (!confirm_r8169("r8169 sub stop"))
+            return KURD_t{};
+        const loc_code_t rc = r8169::kernel::rx_sub_stop(plat);
+        out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+                  "r8169 sub stop: %s (rc=0x%lx) active=%u faults=0x%x\n",
+                  rc == 0 ? "OK" : "FAILED", (unsigned long)rc,
+                  (unsigned)r8169::kernel::rx_sub_active_count(),
+                  r8169::kernel::rx_sub_faults());
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[2], "stats")) {
+        r8169::kernel::r8169_board* b = r8169::kernel::board();
+        if (b == nullptr) {
+            out.print(klog::level::ERROR, "r8169 sub stats: no board\n");
+            return KURD_t{};
+        }
+
+        // 给四个订阅者一个调度窗口，把上一批 kick 的事件处理完。
+        kthread_sleep(2000);
+
+        uint64_t matched_total = 0;
+        uint64_t logged_total  = 0;
+        uint64_t lost_total    = 0;
+        uint64_t torn_total    = 0;
+
+        for (uint32_t i = 0; i < r8169::kernel::kRxSubCount; ++i) {
+            const r8169::kernel::rx_sub_state& st = b->subs[i];
+            const r8169::kernel::rx_text_ring& ring = b->rx_text[i];
+            const char* name = r8169::kernel::rx_sub_name(i);
+
+            out.print(klog::level::INFO,
+                      "sub[%u] %s: tid=%lu ready=%u alive=%u matched=%lu "
+                      "logged=%lu drop=%lu lost=%lu torn=%lu bad=%lu trunc=%lu "
+                      "last_seq=%lu last_n=%lu max_block_us=%lu\n",
+                      (unsigned)i, name,
+                      (unsigned long)st.tid, (unsigned)st.ready,
+                      (unsigned)st.alive, (unsigned long)st.matched,
+                      (unsigned long)st.logged, (unsigned long)ring.dropped,
+                      (unsigned long)st.lost, (unsigned long)st.torn,
+                      (unsigned long)st.bad, (unsigned long)st.truncated,
+                      (unsigned long)st.last_seq, (unsigned long)st.last_n,
+                      (unsigned long)st.max_block_us);
+
+            matched_total += st.matched;
+            logged_total  += st.logged;
+            lost_total    += st.lost;
+            torn_total    += st.torn;
+
+            char linebuf[r8169::kernel::kRxLineBytes];
+            uint32_t n = 0;
+            uint32_t shown = 0;
+            while (shown < 4 &&
+                   r8169::kernel::rx_text_pop(b->rx_text[i], linebuf,
+                                              (uint32_t)sizeof(linebuf), &n)) {
+                out.print(klog::level::INFO, "  [%s] %s\n", name, linebuf);
+                ++shown;
+            }
+
+            const uint64_t pending =
+                __atomic_load_n(&ring.head, __ATOMIC_ACQUIRE) -
+                __atomic_load_n(&ring.tail, __ATOMIC_ACQUIRE);
+            if (pending > 0) {
+                out.print(klog::level::INFO, "  [%s] ... pending=%lu\n",
+                          name, (unsigned long)pending);
+            }
+        }
+
+        out.print(klog::level::INFO,
+                  "l2: published=%lu wake=%lu other=%lu strict_drop=%lu "
+                  "(short=%lu len=%lu status=%lu frag=%lu)\n",
+                  (unsigned long)b->l2.published,
+                  (unsigned long)b->l2.wake_seq,
+                  (unsigned long)b->l2.other,
+                  (unsigned long)b->l2.strict_drop,
+                  (unsigned long)b->l2.drop_short,
+                  (unsigned long)b->l2.drop_len,
+                  (unsigned long)b->l2.drop_status,
+                  (unsigned long)b->l2.drop_frag);
+
+        out.print(klog::level::INFO,
+                  "worker: rounds=%lu frames=%lu | sub active=%u faults=0x%x\n",
+                  (unsigned long)b->worker_rounds,
+                  (unsigned long)b->worker_frames,
+                  (unsigned)r8169::kernel::rx_sub_active_count(),
+                  r8169::kernel::rx_sub_faults());
+
+        const uint64_t consumed = matched_total + b->l2.other;
+        const long long delta =
+            (long long)b->l2.published - (long long)consumed;
+        out.print(klog::level::INFO,
+                  "balance: sum(matched)=%lu + other=%lu = %lu vs published=%lu "
+                  "(delta=%lld) logged=%lu lost=%lu torn=%lu\n",
+                  (unsigned long)matched_total,
+                  (unsigned long)b->l2.other,
+                  (unsigned long)consumed,
+                  (unsigned long)b->l2.published,
+                  (long long)delta,
+                  (unsigned long)logged_total,
+                  (unsigned long)lost_total,
+                  (unsigned long)torn_total);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::ERROR,
+              "[ERROR] r8169 sub: unknown action (start/stats/stop)\n");
     return KURD_t{};
 }
 
@@ -878,10 +1027,12 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_board(line, out);
     if (tok_is(line->tokens[1], "worker"))
         return do_worker(line, out);
+    if (tok_is(line->tokens[1], "sub"))
+        return do_sub(line, out);
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline / msix / board / worker)\n");
+              "(poll_test / online / offline / msix / board / worker / sub)\n");
     return KURD_t{};
 }
 

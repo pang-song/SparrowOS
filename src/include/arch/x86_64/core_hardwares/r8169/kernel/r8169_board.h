@@ -38,6 +38,7 @@
 #include "util/lock.h"
 #include "util/locked_list.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_l2.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
 
 class task;
 
@@ -87,6 +88,12 @@ struct r8169_board {
 
     // ── L2 事件环（M1a：worker 单写，订阅者各持 cursor）────
     rx_l2_ring l2;
+
+    // ── 四个 RX 订阅者（M1a）──────────────────────────────
+    volatile uint64_t sub_stop = 0;      ///< 非 0 ⇒ 订阅者退出
+    volatile uint32_t sub_started = 0;   ///< 已 spawn 的位图（诊断用）
+    rx_sub_state      subs[kRxSubCount];
+    rx_text_ring      rx_text[kRxSubCount];
 
     // ── 等待队列（RX 唤醒）────────────────────────────────
     Ktemplats::locked_list<task*> rx_waitq;

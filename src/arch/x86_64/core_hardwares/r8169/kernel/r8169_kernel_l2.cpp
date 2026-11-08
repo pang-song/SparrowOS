@@ -52,6 +52,7 @@ void capture_first(rx_l2_ring& l2, uint32_t cls,
 void l2_init(rx_l2_ring& l2)
 {
     l2.published   = 0;
+    l2.wake_seq    = 0;
     l2.other       = 0;
     l2.strict_drop = 0;
     l2.drop_short  = 0;
@@ -118,7 +119,7 @@ l2_publish_result l2_publish_frame(rx_l2_ring& l2, const rx_frame_info& f)
     ev.desc_index   = (uint16_t)f.desc_index;
     ev.test_run     = tag.run;
     ev.test_ordinal = tag.ordinal;
-    ev.flags        = 0;
+    ev.flags        = d.tagged ? kL2FlagVlan : 0;
 
     const uint32_t head_n = (len < kL2HeadBytes) ? len : kL2HeadBytes;
     for (uint32_t i = 0; i < kL2HeadBytes; ++i)
@@ -145,6 +146,9 @@ l2_publish_result l2_publish_frame(rx_l2_ring& l2, const rx_frame_info& f)
 
 void l2_wake_all(rx_l2_ring& l2)
 {
+    // 多写者安全的唤醒序号：worker 每批 +1，stop 路径也 +1。
+    __atomic_add_fetch(&l2.wake_seq, 1ull, __ATOMIC_RELEASE);
+
     blocked_tasks_clamps_t clamps = {};
     {
         spinlock_interrupt_about_guard g(l2.waitq.lock);

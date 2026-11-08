@@ -836,7 +836,7 @@ kshell 线程（sub stats / sub stop）
 #### 环结构（示意）
 
 ```cpp
-constexpr uint32_t kRxLineBytes    = 224;
+constexpr uint32_t kRxLineBytes    = 256;
 constexpr uint32_t kRxLineCapacity = 128;   // 每订阅者
 
 struct rx_text_line {
@@ -1316,13 +1316,17 @@ rx_worker（唯一描述符消费者）
   poll 返回后：锁内 bq_pop_all(l2.waitq) → 出锁 bq_flush_pending
 
 subscriber[i]（四个固定过滤器）
-  block_if_equal(&l2.waitq, &published, cursor, wait_other)
+  seen = l2.wake_seq                     // 先记谓词，再读数据
+  block_if_equal(&l2.waitq, &wake_seq, seen, wait_other)
   醒来按 cursor 批量读；落后超过环深 → 跳到最旧可用项 + lost++
   EtherType == filter → vprintkv2 一行 → rx_text_ring[i]
   cursor += n
 ```
 
 - L2 是**单生产者 + 多消费者**；每个订阅者独立 cursor，慢订阅者只丢自己的；
+- 等待谓词是独立的 `l2.wake_seq`（worker 每批 +1，`sub stop` 也 +1），
+  不是 `published`：`published` 只有 worker 一个写者，stop 若去改它就会变成
+  第二个写者，还会在数据序列里留一个没有槽的洞；
 - L2 不做协议过滤：四个订阅者都看同一份事件流，各自按 EtherType 过滤；
   四类互斥，所以每帧只会进一个文件；
 - `other`（非四类）由 worker 计数，不写文件；
