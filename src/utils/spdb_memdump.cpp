@@ -1,0 +1,686 @@
+// ── 三世界共用（init.elf / kernel.elf / panic.elf）──────────────────
+// 本文件不许 include 任何平台头：时间/日志/TX/RX 全部经 spdb_md_platform。
+/**
+ * spdb_memdump.cpp — SpDB 流 04 发送引擎（单线程）
+ *
+ * 协议与判据见 `Docs/ravenfs/spdb_memdump_draft.md`；线上布局见
+ * `abi/spdb_memdump.h`。本文件只实现状态机与组帧，不碰寄存器/中断。
+ *
+ * 三个"必须流水"的地方（数字见草案 §5.1）：
+ *   ① 数据：一个 burst 的帧先全部 tx_post，再按序 tx_wait；
+ *   ② checkpoint/ack：每 burst 一次，摊到 1.16 ms 的线时上只剩 4–8% 空转；
+ *   ③ 重传不缓存 payload：按 seq 走一遍区间表重新定位 PA，重读重发。
+ *
+ * 单线程纪律：数据/控制帧缓冲是文件内 BSS；没有锁、没有分配、没有线程。
+ */
+
+#include "util/spdb_memdump.h"
+
+namespace md = spdb::md;
+
+namespace {
+
+constexpr uint32_t kEthBytes   = md::kEthHeaderBytes;      // 14
+constexpr uint32_t kDataBytes  = md::kDataPayload;         // 8960
+constexpr uint32_t kFrameBytes = kEthBytes + sizeof(md::data) + kDataBytes;
+
+constexpr uint32_t kProbeIntervalUs = 200u * 1000u;
+constexpr uint64_t kProbeBudgetUs   = 5ull * 1000ull * 1000ull;
+constexpr uint32_t kAckTimeoutUs    = 50u * 1000u;
+constexpr uint32_t kAckRetries      = 3;
+
+/// meta 帧里能装多少条 memseg（payload 8960 B / 24 B = 373）。
+constexpr uint32_t kSegPerFrame =
+    (kDataBytes - 0u) / static_cast<uint32_t>(sizeof(md::memseg));
+
+/// 16 个数据窗口 + 1 个控制帧。控制帧要装下 meta 的区间表，所以也按 9K 开。
+alignas(64) uint8_t g_data[spdb_md_window][kFrameBytes];
+alignas(64) uint8_t g_ctrl[kFrameBytes];
+
+inline uint64_t load_u64(const volatile uint64_t* p)
+{
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+
+inline void store_u64(volatile uint64_t* p, uint64_t v)
+{
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
+
+inline bool stop_requested(const spdb_md_request* req)
+{
+    return req->stop != nullptr && load_u64(req->stop) != 0;
+}
+
+inline void put_eth(uint8_t* f, const uint8_t dst[6], const uint8_t src[6])
+{
+    for (uint32_t i = 0; i < 6; ++i) f[i] = dst[i];
+    for (uint32_t i = 0; i < 6; ++i) f[6u + i] = src[i];
+    f[12] = 0x88;
+    f[13] = 0xB5;
+}
+
+inline void init_hdr(md::hdr& h, md::op op, uint16_t hdr_bytes, uint32_t session)
+{
+    h.magic = md::kMagic;
+    h.version = md::kVersion;
+    h.stream = md::kStream;
+    h.op = static_cast<uint8_t>(op);
+    h.flags = 0;
+    h.hdr_bytes = hdr_bytes;
+    h.session = session;
+}
+
+inline uint32_t pad_ctrl_to_min(uint32_t len)
+{
+    for (uint32_t i = len; i < 60; ++i) g_ctrl[i] = 0;
+    return (len < 60) ? 60u : len;
+}
+
+/// 可 dump 的段（与 fullmemdump 同一判据，不新增标准）。
+inline bool seg_keep(const phymem_segment& s)
+{
+    return mem_type_is_dumpable_ram(s.type) && s.size != 0;
+}
+
+/// 再叠一层本世界的物理访问窗检查：窗外不读（MMIO 洞会让转储变 #PF）。
+inline bool seg_usable(const spdb_md_request* req, const phymem_segment& s)
+{
+    if (!seg_keep(s))
+        return false;
+    if (req->window_bytes == 0)
+        return true;
+    return s.start < req->window_bytes &&
+           s.size <= req->window_bytes - s.start;
+}
+
+/// 数据流游标（按 pure view 顺序把可 dump 段串成一条逻辑流）。
+struct stream_cursor {
+    uint64_t seg = 0;
+    uint64_t off = 0;
+    uint64_t bytes = 0;   ///< 唯一载荷字节数（不含重传）
+};
+
+struct chunk {
+    uint64_t pa = 0;
+    uint32_t len = 0;
+};
+
+bool next_chunk(const spdb_md_request* req, stream_cursor& cur, chunk& out)
+{
+    for (;;) {
+        if (cur.seg >= req->segs_count)
+            return false;
+        const phymem_segment& s = req->segs[cur.seg];
+        if (!seg_usable(req, s)) {
+            ++cur.seg;
+            cur.off = 0;
+            continue;
+        }
+        if (cur.off >= s.size) {
+            ++cur.seg;
+            cur.off = 0;
+            continue;
+        }
+
+        const uint64_t remain = s.size - cur.off;
+        uint64_t len = (remain > kDataBytes) ? kDataBytes : remain;
+        if (req->limit_bytes != 0) {
+            if (cur.bytes >= req->limit_bytes)
+                return false;
+            const uint64_t left = req->limit_bytes - cur.bytes;
+            if (len > left) len = left;
+        }
+
+        out.pa = s.start + cur.off;
+        out.len = static_cast<uint32_t>(len);
+        cur.off += len;
+        cur.bytes += len;
+        return true;
+    }
+}
+
+/// 按逻辑序号重新定位（重传用）。O(段数)；重传是低频路径。
+bool locate_seq(const spdb_md_request* req, uint64_t seq, chunk& out)
+{
+    stream_cursor cur{};
+    uint64_t i = 0;
+    while (next_chunk(req, cur, out)) {
+        if (i == seq)
+            return true;
+        ++i;
+    }
+    return false;
+}
+
+struct run_ctx {
+    const spdb_md_platform* plat;
+    const spdb_md_request*  req;
+    spdb_md_progress*       prog;
+    uint32_t                session;
+    uint32_t                burst;
+    uint64_t                t0_us;
+};
+
+inline void log_line(run_ctx& c, const char* text)
+{
+    if (c.plat != nullptr && c.plat->log != nullptr)
+        c.plat->log(c.plat->ctx, "%s", text);
+}
+
+void progress_store(run_ctx& c, spdb_md_phase phase, uint64_t seq,
+                    uint64_t acked, uint64_t frames, uint64_t bytes,
+                    uint64_t retrans)
+{
+    if (c.prog == nullptr)
+        return;
+    store_u64(&c.prog->phase, static_cast<uint64_t>(phase));
+    store_u64(&c.prog->seq, seq);
+    store_u64(&c.prog->acked, acked);
+    store_u64(&c.prog->frames, frames);
+    store_u64(&c.prog->bytes, bytes);
+    store_u64(&c.prog->retrans, retrans);
+    store_u64(&c.prog->last_update_us, c.plat->now_us(c.plat->ctx));
+}
+
+int fail(run_ctx& c, md::status st, uint64_t seq, uint64_t acked,
+         uint64_t frames, uint64_t bytes, uint64_t retrans)
+{
+    progress_store(c, spdb_md_phase::failed, seq, acked, frames, bytes, retrans);
+    if (c.prog != nullptr)
+        store_u64(&c.prog->last_err, static_cast<uint64_t>(st));
+    return static_cast<int>(st);
+}
+
+/// 发一个控制帧（probe/checkpoint/end/meta），同步等完成。
+bool send_ctrl(run_ctx& c, const uint8_t* frame, uint32_t len)
+{
+    if (c.plat->tx_post(c.plat->ctx, frame, len, spdb_md_ctrl_slot) != 0)
+        return false;
+    return c.plat->tx_wait(c.plat->ctx, spdb_md_ctrl_slot, 0) == 0;
+}
+
+/// 收一个与本次会话匹配的控制帧；timeout 内没有就返回 false。
+bool rx_ctl(run_ctx& c, uint32_t timeout_us, uint8_t* out, uint32_t cap,
+            uint32_t* out_len)
+{
+    const uint64_t deadline = c.plat->now_us(c.plat->ctx) + timeout_us;
+    for (;;) {
+        if (stop_requested(c.req))
+            return false;
+        const uint64_t now = c.plat->now_us(c.plat->ctx);
+        if (now >= deadline)
+            return false;
+        const uint32_t left = static_cast<uint32_t>(deadline - now);
+        if (c.plat->rx_poll(c.plat->ctx, out, cap, left, out_len) != 0)
+            return false;
+
+        if (*out_len < kEthBytes + sizeof(md::hdr))
+            continue;
+        const auto* h = reinterpret_cast<const md::hdr*>(out + kEthBytes);
+        if (h->magic != md::kMagic || h->version != md::kVersion ||
+            h->stream != md::kStream || h->session != c.session)
+            continue;
+        return true;
+    }
+}
+
+/// 等某个 op 的控制帧；期间收到 abort 直接失败。
+bool wait_op(run_ctx& c, md::op want, uint32_t timeout_us, void* out_struct,
+             uint32_t struct_bytes, md::status* abort_reason)
+{
+    uint8_t buf[64];
+    const uint64_t deadline = c.plat->now_us(c.plat->ctx) + timeout_us;
+    for (;;) {
+        const uint64_t now = c.plat->now_us(c.plat->ctx);
+        if (now >= deadline)
+            return false;
+        const uint32_t left = static_cast<uint32_t>(deadline - now);
+        uint32_t n = 0;
+        if (!rx_ctl(c, left, buf, sizeof(buf), &n))
+            return false;
+
+        const auto* h = reinterpret_cast<const md::hdr*>(buf + kEthBytes);
+        const uint32_t avail = n - kEthBytes;
+        if (h->op == static_cast<uint8_t>(md::op::abort) &&
+            avail >= sizeof(md::abort_frame)) {
+            const auto* a =
+                reinterpret_cast<const md::abort_frame*>(buf + kEthBytes);
+            if (abort_reason != nullptr)
+                *abort_reason = static_cast<md::status>(a->reason);
+            return false;
+        }
+        if (h->op != static_cast<uint8_t>(want))
+            continue;
+        if (h->hdr_bytes < struct_bytes || avail < struct_bytes)
+            continue;
+        __builtin_memcpy(out_struct, buf + kEthBytes, struct_bytes);
+        return true;
+    }
+}
+
+// ── 阶段 0：确认接收端 ────────────────────────────────────────────
+bool do_probe(run_ctx& c)
+{
+    const uint32_t nonce = c.session ^ 0xA5A5A5A5u;
+    const uint64_t deadline = c.plat->now_us(c.plat->ctx) + kProbeBudgetUs;
+
+    while (c.plat->now_us(c.plat->ctx) < deadline) {
+        if (stop_requested(c.req))
+            return false;
+
+        uint8_t* f = g_ctrl;
+        put_eth(f, c.req->dst_mac, c.req->src_mac);
+        auto* p = reinterpret_cast<md::probe*>(f + kEthBytes);
+        init_hdr(p->h, md::op::probe, sizeof(md::probe), c.session);
+        p->nonce = nonce;
+        p->mtu = static_cast<uint16_t>(md::kMaxL2Payload);
+        p->burst = static_cast<uint16_t>(c.burst);
+        if (!send_ctrl(c, f, pad_ctrl_to_min(kEthBytes + sizeof(md::probe))))
+            return false;
+
+        md::probe_ack pa{};
+        md::status abort_st = md::status::ok;
+        if (wait_op(c, md::op::probe_ack, kProbeIntervalUs, &pa, sizeof(pa),
+                    &abort_st) &&
+            pa.nonce == nonce) {
+            if (static_cast<md::status>(pa.status) != md::status::ok)
+                return false;
+            if (pa.burst != 0 && pa.burst < c.burst)
+                c.burst = pa.burst;
+            if (c.burst == 0)
+                c.burst = 1;
+            return true;
+        }
+        if (abort_st != md::status::ok) {
+            if (c.prog != nullptr)
+                store_u64(&c.prog->last_err, static_cast<uint64_t>(abort_st));
+            return false;
+        }
+    }
+    return false;
+}
+
+// ── 阶段 1：元数据 ────────────────────────────────────────────────
+/**
+ * 组 meta 头并发送；**payload 必须已经写在 g_ctrl 的载荷区**
+ * （`kEthBytes + sizeof(md::meta)` 之后）。重试时缓冲原样重发。
+ */
+bool send_meta_built(run_ctx& c, md::meta_kind kind, uint32_t index,
+                     uint32_t count, uint32_t bytes)
+{
+    uint8_t* f = g_ctrl;
+    put_eth(f, c.req->dst_mac, c.req->src_mac);
+    auto* m = reinterpret_cast<md::meta*>(f + kEthBytes);
+    init_hdr(m->h, md::op::meta, sizeof(md::meta), c.session);
+    m->kind = static_cast<uint32_t>(kind);
+    m->index = index;
+    m->count = count;
+    m->bytes = bytes;
+
+    const uint32_t len = kEthBytes + sizeof(md::meta) + bytes;
+    for (uint32_t attempt = 0; attempt < kAckRetries; ++attempt) {
+        if (!send_ctrl(c, f, len))
+            return false;
+        md::meta_ack ma{};
+        md::status abort_st = md::status::ok;
+        if (wait_op(c, md::op::meta_ack, kAckTimeoutUs, &ma, sizeof(ma),
+                    &abort_st) &&
+            ma.kind == static_cast<uint32_t>(kind) && ma.index == index &&
+            static_cast<md::status>(ma.status) == md::status::ok)
+            return true;
+        if (abort_st != md::status::ok)
+            return false;
+    }
+    return false;
+}
+
+uint8_t* meta_payload()
+{
+    return g_ctrl + kEthBytes + sizeof(md::meta);
+}
+
+bool do_meta(run_ctx& c)
+{
+    // ① note（176 B）：静态部分来自调用方。
+    md::note n{};
+    if (c.req->note != nullptr) {
+        const SparrowOS_note_struct_t& src = *c.req->note;
+        n.dump_start_posix_s = src.dump_start_posix_s;
+        n.start_dump_ns = src.start_dump_ns;
+        n.end_dump_ns = src.end_dump_ns;
+        n.dump_end_posix_s = src.dump_end_posix_s;
+        n.all_dump_bytes_count = src.all_dump_bytes_count;
+        n.logical_processor_count = src.logical_processor_count;
+        n.executor_x2apic_id = src.executor_x2apic_id;
+        n.gs_complex_base = src.GS_complex_base;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const vm_interval& iv = src.kintervals[i];
+            n.kintervals[i].vpn = iv.vpn;
+            n.kintervals[i].ppn = iv.ppn;
+            n.kintervals[i].npages = iv.npages;
+            const pgaccess& a = iv.access;
+            uint32_t bits = 0;
+            bits |= a.is_kernel ? (1u << 0) : 0u;
+            bits |= a.is_writeable ? (1u << 1) : 0u;
+            bits |= a.is_readable ? (1u << 2) : 0u;
+            bits |= a.is_executable ? (1u << 3) : 0u;
+            bits |= a.is_global ? (1u << 4) : 0u;
+            bits |= (static_cast<uint32_t>(a.cache_strategy) & 0x7u) << 5;
+            n.kintervals[i].access_bits = bits;
+        }
+    }
+    // all_dump_bytes_count：按与数据流相同的筛选/limit 预算一遍。
+    {
+        uint64_t total = 0;
+        for (uint64_t i = 0; i < c.req->segs_count; ++i) {
+            const phymem_segment& s = c.req->segs[i];
+            if (!seg_usable(c.req, s))
+                continue;
+            if (c.req->limit_bytes != 0 &&
+                total + s.size > c.req->limit_bytes) {
+                total = c.req->limit_bytes;
+                break;
+            }
+            total += s.size;
+        }
+        n.all_dump_bytes_count = total;
+    }
+    __builtin_memcpy(meta_payload(), &n, sizeof(n));
+    if (!send_meta_built(c, md::meta_kind::note, 0, 1, sizeof(n)))
+        return false;
+
+    // ② 物理区间表：与 fullmemdump 同一筛选，直接编进 meta 载荷区。
+    uint32_t kept_total = 0;
+    for (uint64_t i = 0; i < c.req->segs_count; ++i)
+        if (seg_usable(c.req, c.req->segs[i])) ++kept_total;
+    if (kept_total == 0)
+        return false;
+    // count = 帧数（不是条目数）：接收端按 index/count 组装分片。
+    const uint32_t seg_frames =
+        (kept_total + kSegPerFrame - 1u) / kSegPerFrame;
+
+    auto* batch = reinterpret_cast<md::memseg*>(meta_payload());
+    uint32_t in_batch = 0;
+    uint32_t index = 0;
+    for (uint64_t i = 0; i < c.req->segs_count; ++i) {
+        const phymem_segment& s = c.req->segs[i];
+        if (!seg_usable(c.req, s))
+            continue;
+        batch[in_batch].pa = s.start;
+        batch[in_batch].bytes = s.size;
+        batch[in_batch].type = static_cast<uint32_t>(s.type);
+        batch[in_batch].reserved = 0;
+        ++in_batch;
+        if (in_batch == kSegPerFrame) {
+            if (!send_meta_built(c, md::meta_kind::memsegs, index, seg_frames,
+                                 in_batch * sizeof(md::memseg)))
+                return false;
+            ++index;
+            in_batch = 0;
+        }
+    }
+    if (in_batch != 0) {
+        if (!send_meta_built(c, md::meta_kind::memsegs, index, seg_frames,
+                             in_batch * sizeof(md::memseg)))
+            return false;
+    }
+
+    // ③ 内核四段（与 note.kintervals 同源；单独一份便于接收端对账）。
+    __builtin_memcpy(meta_payload(), n.kintervals, sizeof(n.kintervals));
+    if (!send_meta_built(c, md::meta_kind::ksegs, 0, 1,
+                         sizeof(n.kintervals)))
+        return false;
+
+    return true;
+}
+
+// ── 阶段 2：数据 ──────────────────────────────────────────────────
+/// 把一块 chunk 组进 slot 并提交（不等待）。
+bool post_data(run_ctx& c, uint64_t seq, const chunk& ch, uint32_t slot)
+{
+    uint8_t* f = g_data[slot];
+    put_eth(f, c.req->dst_mac, c.req->src_mac);
+    auto* d = reinterpret_cast<md::data*>(f + kEthBytes);
+    init_hdr(d->h, md::op::data, sizeof(md::data), c.session);
+    d->pa = ch.pa;
+    d->seq = static_cast<uint32_t>(seq);
+    d->bytes = static_cast<uint16_t>(ch.len);
+    d->flags = 0;
+
+    const auto* src = reinterpret_cast<const uint8_t*>(
+        static_cast<uintptr_t>(c.req->window_vbase + ch.pa));
+    __builtin_memcpy(f + kEthBytes + sizeof(md::data), src, ch.len);
+
+    return c.plat->tx_post(c.plat->ctx, f,
+                           kEthBytes + sizeof(md::data) + ch.len, slot) == 0;
+}
+
+bool wait_slot(run_ctx& c, uint32_t slot)
+{
+    return c.plat->tx_wait(c.plat->ctx, slot, 0) == 0;
+}
+
+/// 一个 burst：先全部 post，再按序 wait（流水是空转率的关键）。
+bool send_burst(run_ctx& c, uint64_t first_seq, const chunk* chunks, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t slot =
+            static_cast<uint32_t>((first_seq + i) % spdb_md_window);
+        if (!post_data(c, first_seq + i, chunks[i], slot))
+            return false;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t slot =
+            static_cast<uint32_t>((first_seq + i) % spdb_md_window);
+        if (!wait_slot(c, slot))
+            return false;
+    }
+    return true;
+}
+
+/// 发 checkpoint 并等 ack（失败重发 checkpoint）。
+bool send_checkpoint(run_ctx& c, uint64_t last_seq, uint64_t frames,
+                     uint64_t bytes, md::ack* out_ack)
+{
+    for (uint32_t attempt = 0; attempt < kAckRetries; ++attempt) {
+        uint8_t* f = g_ctrl;
+        put_eth(f, c.req->dst_mac, c.req->src_mac);
+        auto* cp = reinterpret_cast<md::checkpoint*>(f + kEthBytes);
+        init_hdr(cp->h, md::op::checkpoint, sizeof(md::checkpoint), c.session);
+        cp->last_seq = static_cast<uint32_t>(last_seq);
+        cp->frames = static_cast<uint32_t>(frames);
+        cp->bytes = static_cast<uint32_t>(bytes);
+        if (!send_ctrl(c, f, pad_ctrl_to_min(kEthBytes + sizeof(md::checkpoint))))
+            return false;
+
+        md::status abort_st = md::status::ok;
+        if (wait_op(c, md::op::ack, kAckTimeoutUs, out_ack, sizeof(*out_ack),
+                    &abort_st))
+            return true;
+        if (abort_st != md::status::ok)
+            return false;
+    }
+    return false;
+}
+
+bool ack_says_received(const md::ack& a, uint32_t seq)
+{
+    if (seq < a.cum_seq)
+        return true;
+    if (seq < a.sack_base)
+        return false;
+    const uint32_t bit = seq - a.sack_base;
+    if (bit >= 64)
+        return false;
+    return ((a.sack[bit / 32] >> (bit % 32)) & 1u) != 0;
+}
+
+/// 重发 [from, to] 里 ack 判定缺失的帧；重读同一 PA。
+bool resend_missing(run_ctx& c, const md::ack& a, uint64_t from, uint64_t to,
+                    uint64_t* retrans, uint64_t* frames)
+{
+    for (uint64_t s = from; s <= to; ++s) {
+        if (ack_says_received(a, static_cast<uint32_t>(s)))
+            continue;
+        chunk ch{};
+        if (!locate_seq(c.req, s, ch))
+            continue;
+        const uint32_t slot = static_cast<uint32_t>(s % spdb_md_window);
+        if (!post_data(c, s, ch, slot))
+            return false;
+        if (!wait_slot(c, slot))
+            return false;
+        ++(*retrans);
+        ++(*frames);
+    }
+    return true;
+}
+
+}  // namespace
+
+int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
+                     spdb_md_progress* prog)
+{
+    if (plat == nullptr || req == nullptr || prog == nullptr ||
+        plat->tx_post == nullptr || plat->tx_wait == nullptr ||
+        plat->rx_poll == nullptr || plat->now_us == nullptr)
+        return static_cast<int>(md::status::bad_state);
+
+    run_ctx c{};
+    c.plat = plat;
+    c.req = req;
+    c.prog = prog;
+    c.session = (req->session != 0)
+                    ? req->session
+                    : static_cast<uint32_t>(plat->now_us(plat->ctx) ^ 0x5DB5A5A5u);
+    c.burst = (req->burst != 0) ? req->burst : spdb_md_window;
+    if (c.burst > spdb_md_window)
+        c.burst = spdb_md_window;
+    c.t0_us = plat->now_us(plat->ctx);
+    store_u64(&c.prog->session, c.session);
+
+    // ── 阶段 0 ──
+    progress_store(c, spdb_md_phase::probe, 0, 0, 0, 0, 0);
+    if (!do_probe(c)) {
+        const bool stopped = stop_requested(req);
+        return fail(c, stopped ? md::status::stopped : md::status::no_receiver,
+                    0, 0, 0, 0, 0);
+    }
+    log_line(c, "memdump: receiver alive (probe_ack)");
+
+    // ── 阶段 1 ──
+    progress_store(c, spdb_md_phase::meta, 0, 0, 0, 0, 0);
+    if (!do_meta(c)) {
+        const bool stopped = stop_requested(req);
+        return fail(c, stopped ? md::status::stopped : md::status::meta_timeout,
+                    0, 0, 0, 0, 0);
+    }
+    log_line(c, "memdump: metadata acked (note + memsegs + ksegs)");
+
+    // ── 阶段 2 ──
+    stream_cursor cur{};
+    uint64_t seq = 0;
+    uint64_t frames = 0;
+    uint64_t bytes = 0;
+    uint64_t retrans = 0;
+    uint64_t acked = 0;
+    uint64_t last_seq = ~0ull;
+
+    progress_store(c, spdb_md_phase::data, 0, 0, 0, 0, 0);
+
+    for (;;) {
+        if (stop_requested(req))
+            return fail(c, md::status::stopped, seq, acked, frames, bytes,
+                        retrans);
+
+        chunk chunks[spdb_md_window];
+        const uint64_t first = seq;
+        uint32_t n = 0;
+        while (n < c.burst) {
+            chunk ch{};
+            if (!next_chunk(req, cur, ch))
+                break;
+            chunks[n++] = ch;
+            ++frames;
+            bytes += ch.len;
+            ++seq;
+        }
+        if (n == 0)
+            break;
+
+        if (!send_burst(c, first, chunks, n))
+            return fail(c, md::status::tx_error, seq, acked, frames, bytes,
+                        retrans);
+
+        last_seq = seq - 1;
+        md::ack a{};
+        if (!send_checkpoint(c, last_seq, frames, bytes, &a))
+            return fail(c, md::status::ack_timeout, seq, acked, frames, bytes,
+                        retrans);
+        acked = a.cum_seq;
+
+        if (!resend_missing(c, a, acked, last_seq, &retrans, &frames))
+            return fail(c, md::status::tx_error, seq, acked, frames, bytes,
+                        retrans);
+
+        progress_store(c, spdb_md_phase::data, seq, acked, frames, bytes,
+                       retrans);
+    }
+
+    // ── 收尾前对账：把剩余缺口补平再 END ──
+    progress_store(c, spdb_md_phase::finish, seq, acked, frames, bytes,
+                   retrans);
+    if (last_seq != ~0ull) {
+        for (uint32_t round = 0; round < kAckRetries; ++round) {
+            md::ack a{};
+            if (!send_checkpoint(c, last_seq, frames, bytes, &a))
+                return fail(c, md::status::end_timeout, seq, acked, frames,
+                            bytes, retrans);
+            acked = a.cum_seq;
+            if (acked > last_seq)
+                break;
+            if (!resend_missing(c, a, acked, last_seq, &retrans, &frames))
+                return fail(c, md::status::tx_error, seq, acked, frames, bytes,
+                            retrans);
+        }
+    }
+
+    // ── 阶段 3：END / DONE ──
+    md::done dn{};
+    bool done_ok = false;
+    for (uint32_t attempt = 0; attempt < kAckRetries && !done_ok; ++attempt) {
+        uint8_t* f = g_ctrl;
+        put_eth(f, req->dst_mac, req->src_mac);
+        auto* e = reinterpret_cast<md::end_frame*>(f + kEthBytes);
+        init_hdr(e->h, md::op::end, sizeof(md::end_frame), c.session);
+        e->last_seq = static_cast<uint32_t>((last_seq == ~0ull) ? 0 : last_seq);
+        e->frames = static_cast<uint32_t>(frames);
+        e->bytes = bytes;
+        const uint64_t elapsed = c.plat->now_us(c.plat->ctx) - c.t0_us;
+        e->elapsed_ms = static_cast<uint32_t>(elapsed / 1000ull);
+        e->reserved = 0;
+        if (!send_ctrl(c, f, pad_ctrl_to_min(kEthBytes + sizeof(md::end_frame))))
+            return fail(c, md::status::tx_error, seq, acked, frames, bytes,
+                        retrans);
+
+        md::status abort_st = md::status::ok;
+        if (wait_op(c, md::op::done, kAckTimeoutUs, &dn, sizeof(dn), &abort_st)) {
+            if (static_cast<md::status>(dn.status) == md::status::ok) {
+                done_ok = true;
+                break;
+            }
+            return fail(c, static_cast<md::status>(dn.status), seq, acked,
+                        frames, bytes, retrans);
+        }
+        if (abort_st != md::status::ok)
+            return fail(c, abort_st, seq, acked, frames, bytes, retrans);
+    }
+    if (!done_ok)
+        return fail(c, md::status::end_timeout, seq, acked, frames, bytes,
+                    retrans);
+
+    progress_store(c, spdb_md_phase::done, seq, acked, frames, bytes, retrans);
+    log_line(c, "memdump: done (receiver acked)");
+    return 0;
+}

@@ -17,6 +17,8 @@ set(boot_util_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/uuid.cpp              # UUID 文本/二进制（RavenFS 卷标识）
     ${CMAKE_CURRENT_SOURCE_DIR}/crc32.cpp             # CRC32：RavenFS SB/fr + GPT
     ${CMAKE_CURRENT_SOURCE_DIR}/fullmemdump.cpp       # 全量物理 RAM → vmcore
+    # spdb_memdump.cpp 暂只进 kernel.elf（M2c 先做 kshell 侧）；panic.elf 的
+    # BSS 预算要单独核，等 panic 侧 r8169 交接那一跳再加进本模块。
     ${CMAKE_CURRENT_SOURCE_DIR}/vm_interval_pages.cpp # vm_interval::to_pages_info
     ${CMAKE_CURRENT_SOURCE_DIR}/vprintkv2.cpp         # 三世界共用 formatter（零依赖）
 )

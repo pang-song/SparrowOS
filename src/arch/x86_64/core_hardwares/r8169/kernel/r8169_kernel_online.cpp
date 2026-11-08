@@ -36,6 +36,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_dump.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_bring_up.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
@@ -92,6 +93,11 @@ void teardown_all(platform& plat)
 
     if (g_stage == build_stage::objects) {
         controller& ctl = ctl_at();
+
+        // ⓪ 先停 dump 线程：它持有 TX 环、读 L2 环、等 TX 完成中断。
+        //    在拆 msix / 释放环之前必须让它退出（stop 会置标志并收尸）。
+        if (dump_active())
+            (void)dump_stop(plat);
 
         // ① 先拆中断管线（含 disarm）：M1b 起 RX 门铃由 ISR 敲，必须先让
         //    "不会再有人敲门"成立，再停 worker。msix_down 内部先写

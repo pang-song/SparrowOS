@@ -39,6 +39,7 @@
 
 #include "util/lock.h"
 #include "util/locked_list.h"
+#include "util/spdb_memdump.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_l2.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
 
@@ -95,6 +96,15 @@ struct r8169_board {
     volatile uint32_t sub_started = 0;   ///< 已 spawn 的位图（诊断用）
     rx_sub_state      subs[kRxSubCount];
     rx_text_ring      rx_text[kRxSubCount];
+
+    // ── 全量内存转储（M2c）────────────────────────────────
+    // dump 线程是唯一写者；kshell 只读。相位/序号/字节数都在这里，
+    // 命令层**不设超时、不做失败判定**——进度不涨就是进度不涨，由人判断。
+    spdb_md_progress  dump;
+    volatile uint64_t dump_stop = 0;     ///< 非 0 ⇒ dump 线程尽快退出
+    volatile uint64_t dump_tid = 0;      ///< 0 = 没有线程；INVALID_TID 语义见 dump_active()
+    uint8_t           dump_dst_mac[6] = {};
+    uint32_t          dump_burst = 0;
 };
 
 /**

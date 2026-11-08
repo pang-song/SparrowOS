@@ -61,6 +61,7 @@ set(r8169_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_tx.cpp       # TX 通道（M2a：零拷贝 + per-entry waitq）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_icmp.cpp     # ICMP echo 载荷（M2a 首个 TX 用例）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_fullup.cpp   # 完全体 bring-up（M2a）
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_dump.cpp     # 全量内存转储线程（M2c）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kshell_commands.cpp # kshell `r8169`
 )
 

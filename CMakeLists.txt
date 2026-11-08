@@ -208,6 +208,7 @@ add_executable(kernel.elf
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
     src/utils/vprintkv2.cpp
+    src/utils/spdb_memdump.cpp
     src/utils/debug_tmp_ring_buff.cpp
     src/utils/exec_log_slice.cpp
     src/utils/kshell_v2.cpp

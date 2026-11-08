@@ -33,6 +33,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_isr.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_dump.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_icmp.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
@@ -681,6 +682,8 @@ void print_usage(exec_log_slice& out)
               "          r8169 sub start|stats|stop   4 RX subscribers (M1a)\n"
               "          r8169 tx ping <dmac> <sip> <dip> [count] [gap_ms] [payload]\n"
               "          r8169 tx stats           TX 通道计数（零拷贝 + per-entry waitq）\n"
+              "          r8169 dump mem <dmac> [burst] [limit_mb]  全量内存转储（M2c）\n"
+              "          r8169 dump stats|stop   转储进度 / 叫停（不判失败）\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
 
@@ -1071,6 +1074,103 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+KURD_t do_dump(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage:\n"
+                  "          r8169 dump mem <dst-mac> [burst] [limit_mb]\n"
+                  "          r8169 dump stats\n"
+                  "          r8169 dump stop\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+
+    if (tok_is(line->tokens[2], "stats")) {
+        const r8169::kernel::r8169_board* b = r8169::kernel::board();
+        if (b == nullptr) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 dump stats: no board\n");
+            return KURD_t{};
+        }
+        const uint64_t now = ktime::get_microsecond_stamp();
+        const uint64_t last = __atomic_load_n(&b->dump.last_update_us,
+                                              __ATOMIC_RELAXED);
+        const uint64_t age_ms = (last == 0 || now < last) ? 0 : (now - last) / 1000;
+        out.print(klog::level::INFO,
+                  "dump: tid=%lu phase=%lu session=0x%08lx\n"
+                  "dump: seq=%lu acked=%lu frames=%lu bytes=%lu MiB retrans=%lu\n"
+                  "dump: last_err=%lu age_ms=%lu%s\n",
+                  (unsigned long)r8169::kernel::dump_tid(),
+                  (unsigned long)__atomic_load_n(&b->dump.phase, __ATOMIC_RELAXED),
+                  (unsigned long)__atomic_load_n(&b->dump.session, __ATOMIC_RELAXED),
+                  (unsigned long)__atomic_load_n(&b->dump.seq, __ATOMIC_RELAXED),
+                  (unsigned long)__atomic_load_n(&b->dump.acked, __ATOMIC_RELAXED),
+                  (unsigned long)__atomic_load_n(&b->dump.frames, __ATOMIC_RELAXED),
+                  (unsigned long)(__atomic_load_n(&b->dump.bytes, __ATOMIC_RELAXED) >> 20),
+                  (unsigned long)__atomic_load_n(&b->dump.retrans, __ATOMIC_RELAXED),
+                  (unsigned long)__atomic_load_n(&b->dump.last_err, __ATOMIC_RELAXED),
+                  (unsigned long)age_ms,
+                  (age_ms > 5000 && r8169::kernel::dump_active())
+                      ? "  [注意：>5s 没有进度更新]" : "");
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[2], "stop")) {
+        sink_scope scope(plat, out);
+        const loc_code_t rc = r8169::kernel::dump_stop(plat);
+        out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+                  "r8169 dump stop: %s (rc=0x%lx)\n",
+                  rc == 0 ? "OK" : "FAILED", (unsigned long)rc);
+        return KURD_t{};
+    }
+
+    if (!tok_is(line->tokens[2], "mem")) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 dump: unknown action (mem / stats / stop)\n");
+        return KURD_t{};
+    }
+
+    if (line->token_count < 4) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 dump mem <dst-mac> [burst] [limit_mb]\n");
+        return KURD_t{};
+    }
+
+    uint8_t dst_mac[6];
+    if (!parse_mac(line->tokens[3], dst_mac)) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 dump mem: bad dst-mac (aa:bb:cc:dd:ee:ff)\n");
+        return KURD_t{};
+    }
+
+    uint32_t burst = 16;
+    uint32_t limit_mb = 0;
+    if (line->token_count >= 5 && !parse_u32_dec(line->tokens[4], &burst)) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 dump mem: bad burst\n");
+        return KURD_t{};
+    }
+    if (line->token_count >= 6 && !parse_u32_dec(line->tokens[5], &limit_mb)) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 dump mem: bad limit_mb\n");
+        return KURD_t{};
+    }
+    if (burst == 0 || burst > 16) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 dump mem: burst 1..16\n");
+        return KURD_t{};
+    }
+
+    sink_scope scope(plat, out);
+    const loc_code_t rc =
+        r8169::kernel::dump_start(plat, dst_mac, burst,
+                                  (uint64_t)limit_mb << 20);
+    out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "r8169 dump mem: %s (rc=0x%lx) — 进度看 `r8169 dump stats`\n",
+              rc == 0 ? "started" : "FAILED", (unsigned long)rc);
+    return KURD_t{};
+}
+
 KURD_t do_board(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 3) {
@@ -1101,6 +1201,12 @@ KURD_t do_board(const line_t* line, exec_log_slice& out)
     if (tok_is(line->tokens[2], "off")) {
         // 画板是 worker/订阅者的等待队列、L2 环、文本环所在处：
         // 任一线程还活着时释放画板 = 让线程等在已释放的内存上。
+        if (r8169::kernel::dump_active()) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 board off: dump thread still running — "
+                      "run `r8169 dump stop` first\n");
+            return KURD_t{};
+        }
         if (r8169::kernel::rx_sub_active()) {
             out.print(klog::level::ERROR,
                       "[ERROR] r8169 board off: subscribers still running — "
@@ -1406,10 +1512,12 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_sub(line, out);
     if (tok_is(line->tokens[1], "tx"))
         return do_tx(line, out);
+    if (tok_is(line->tokens[1], "dump"))
+        return do_dump(line, out);
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline / msix / board / worker / sub / tx)\n");
+              "(poll_test / online / offline / msix / board / worker / sub / tx / dump)\n");
     return KURD_t{};
 }
 

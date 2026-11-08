@@ -31,11 +31,11 @@
 ## 1. 传输层与帧长
 
 - EtherType **0x88B5**（SpDB），`stream = 4`（memdump）——不新开 EtherType；
-- 数据帧：`14 (Eth) + 32 (hdr+data) + 8960 (payload) = 9006 B` ≤ 9014（9K 线长）；
+- 数据帧：`14 (Eth) + 28 (hdr+data) + 8960 (payload) = 9002 B` ≤ 9014（9K 线长）；
 - **SUT 需要接收**的控制帧（`probe_ack / meta_ack / ack / done / abort`）
   总长必须 **≤ 64 B（含 14 B 以太头）**。这是硬约束：kernel.elf 的 L2 事件
   只带 64 B 帧头快照，超过就得扩 `kL2HeadBytes`（或另开交付路径）。
-  当前最大的是 `ack`（58 B）。
+  当前最大的是 `ack`（14 + 32 = 46 B）。
 - 发送端自己发的 `probe / meta / end` 不受 64 B 限制（`meta` 要装下区间表，
   最长可到 9K）；它们不经过 SUT 的 RX 交付路径。
 - 全部字段 **小端**（两侧都是 x86_64，但显式写死，避免以后宿主工具踩坑）。
@@ -82,7 +82,7 @@ struct meta  { hdr h; uint32_t kind; uint32_t index; uint32_t count;
 struct meta_ack { hdr h; uint32_t kind; uint32_t index; uint32_t status; };       // 24 B
 
 // 数据：每帧自描述（PA + 长度 + 序号）
-struct data  { hdr h; uint64_t pa; uint32_t seq; uint16_t bytes; uint16_t flags; };// 32 B
+struct data  { hdr h; uint64_t pa; uint32_t seq; uint16_t bytes; uint16_t flags; };// 28 B
 //   flags bit0 = zero-page（无 payload，接收端留洞）
 //   flags bit1 = last-of-segment（诊断用，不参与判据）
 
@@ -91,7 +91,7 @@ struct ack { hdr h; uint32_t cum_seq;    // 小于它的 seq 全部收到
              uint32_t sack_base;         // 位图起点 = 最近一个 burst 起点
              uint16_t words;             // 固定 2（64 个 seq）
              uint16_t reserved;
-             uint32_t sack[2]; };// 44 B → 14+44 = 58 ≤ 64
+             uint32_t sack[2]; };// 32 B → 14+32 = 46 ≤ 64
 struct end  { hdr h; uint32_t last_seq; uint32_t frames; uint64_t bytes;
               uint32_t elapsed_ms; uint32_t reserved; };                         // 40 B
 struct done { hdr h; uint32_t last_seq; uint32_t status; };                      // 20 B
@@ -169,8 +169,8 @@ for seg in dumpable_segments (按 PA 升序):
         if (seq % burst == 0) { checkpoint; wait_ack; 补发缺失; }
 ```
 
-- `payload_cap = min(mtu, 9000) - 32`（9K 时理论 8968；取 8960 对齐，
-  帧长 9006 B，留 8 B 余量）；
+- `payload_cap = min(mtu, 9000) - 28`（9K 时理论 8972；取 8960 对齐，
+  帧长 9002 B，留 12 B 余量）；
 - **每帧自说明**：`pa/bytes/seq` 都在头里，接收端不依赖"到达顺序 = 流顺序"；
 - **重传比率**：默认 `burst = 16`（每 16 帧一次 checkpoint）。这个比率在
   probe_ack 里由接收端回报，可调（8/16/32），是唯一的流控参数；
@@ -320,3 +320,37 @@ ELF64 CORE，**布局与 note 直接复用 `src/include/abi/sparrowos_vmcore.h`*
    还是边收边写 ELF（省一份中间文件，但重传/乱序会让偏移计算变复杂）？
 4. **`burst` 是否自适应**：固定 16，还是按 ACK 延迟/缺帧率在 8/16/32 之间调
    （接收端在 `probe_ack` 里回报上限）？
+
+---
+
+## 12. 实现落点（M2c，2026-11-08）
+
+已落地（未实机）：
+
+| 组件 | 位置 | 状态 |
+|---|---|---|
+| 线上 ABI | `src/include/abi/spdb_memdump.h` | 完成（packed + 尺寸/偏移 static_assert） |
+| 发送引擎 | `src/utils/spdb_memdump.{h,cpp}` | 完成；单线程/无锁/无堆；`md_platform` 抽象 |
+| kernel 平台 | `r8169_kernel_dump.cpp` | 完成：TX=零拷贝+ISR，RX=L2 事件环控制帧 |
+| 画板进度 | `r8169_board.h::dump` | 完成：phase/seq/acked/frames/bytes/retrans/last_err/age |
+| 命令面 | `r8169_kshell_commands.cpp` | `r8169 dump mem <dmac> [burst] [limit_mb] / stats / stop` |
+| 宿主闭环 | `src/tests/spdb_memdump_host.cpp` | PASS：干净链路 + 人为丢帧重传 |
+| 接收端 C++ | `real_mechain_test`（待写） | 未完成 |
+
+命令语义：
+
+- `dump mem` **立即返回**（只 spawn 线程）；进度靠 `dump stats` 轮询，
+  命令层不设超时、不做失败判定；
+- `dump stats` 打印 `age_ms`（距上次进度更新），>5 s 只提示、不判死；
+- `dump stop` 置位后按 2 s 预算收尸；`offline` 也会先停 dump；
+- `burst` 上限 16（= 引擎窗口）；`limit_mb` 用于小流量联调（0 = 全量）。
+
+判据（第一次实机跑 1 MiB）：
+
+```
+dump: ready=1 phase=3 session=0x...
+dump: seq=N acked=N frames=N bytes=1 MiB retrans=0
+dump: last_err=0 age_ms=0
+```
+
+接收端落盘后 `cmp` 对应 PA 区间 + `.meta` 的 note/memseg 对账。

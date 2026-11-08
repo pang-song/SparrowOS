@@ -306,6 +306,24 @@ run_r8169_l2_codec: r8169_l2_codec_test
 .PHONY: run_r8169_l2_codec
 
 # ────────────────────────────────────────────────────────────────
+# spdb_memdump_host — SpDB 流 04 发送引擎的宿主闭环（假接收端）
+#   被测：../utils/spdb_memdump.cpp —— 与 kernel.elf 同一份源。
+#   run_spdb_memdump       : 干净链路（镜像逐字节 + note 字节数对账）
+#   run_spdb_memdump_drop  : 故意丢 seq=0，验证重传与幂等写
+# ────────────────────────────────────────────────────────────────
+SPDB_MD_SRCS = ../utils/spdb_memdump.cpp
+spdb_memdump_host: spdb_memdump_host.cpp $(SPDB_MD_SRCS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -I ../include -o $@ $^
+
+run_spdb_memdump: spdb_memdump_host
+	./spdb_memdump_host
+
+run_spdb_memdump_drop: spdb_memdump_host
+	./spdb_memdump_host d
+
+.PHONY: run_spdb_memdump run_spdb_memdump_drop
+
+# ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
 #   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md

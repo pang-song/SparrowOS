@@ -1,0 +1,352 @@
+// ── 隔离守卫（Docs/r8169/interrupt_test_draft.md §12）──────────────
+#if !defined(R8169_KERNEL_LAYER)
+#  error "r8169 kernel dump must be compiled with R8169_KERNEL_LAYER"
+#endif
+
+/**
+ * r8169_kernel_dump.cpp — kshell 全量内存转储（M2c）
+ *
+ * 分工：
+ *   · 引擎 `src/utils/spdb_memdump.cpp`：单线程状态机（probe/meta/data/end），
+ *     三世界共用，不碰寄存器/中断；
+ *   · 本文件：kernel.elf 的 `spdb_md_platform` 实现 + 线程生命周期。
+ *
+ * TX：`tx_submit`（零拷贝、立即返回）+ `tx_wait`（ISR 唤醒）。
+ *     引擎负责流水（先提交整 burst 再等），本文件只按 slot 存 cookie。
+ * RX：ACK/DONE 都是 ≤64 B 的控制帧，从 L2 事件环里按自己的 cursor 取；
+ *     L2 的唯一生产者仍是 rx_worker。
+ * 时间：ktime；日志：走 kernel_platform（切片不在时落 printk）。
+ */
+
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_dump.h"
+
+#include <stdarg.h>
+
+#include <arch/x86_64/cpuid_intel.h>      /* fast_get_x2apic_id */
+#include "ktime.h"
+#include "log/vprintkv2.h"
+#include "Scheduler/kthread_abi.h"
+#include "Scheduler/task.h"
+#include "boot/panic_v2.h"
+#include "abi/panic_v2.h"
+#include "memory/memory_base.h"
+#include "arch/x86_64/mem_init.h"         /* Kspace_phyaddr_access_window */
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_l2.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_msix.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+#include "util/spdb_memdump.h"
+
+namespace R = r8169::regs;
+
+namespace r8169 {
+namespace kernel {
+
+namespace {
+
+constexpr uint64_t kDumpReapBudgetUs = 2000ull * 1000ull;
+constexpr uint64_t kDumpReapPollUs = 1000ull;
+constexpr uint32_t kDumpSlots = spdb_md_ctrl_slot + 1;   // 16 数据 + 1 控制
+
+uint64_t g_tid = 0;
+tx_cookie g_cookie[kDumpSlots];
+
+// 线程内使用的请求参数（spawn 前由命令线程填好）。
+uint64_t g_dump_limit_bytes = 0;
+uint64_t g_l2_cursor = 0;
+
+void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
+{
+    mac[0] = static_cast<uint8_t>(mac0);
+    mac[1] = static_cast<uint8_t>(mac0 >> 8);
+    mac[2] = static_cast<uint8_t>(mac0 >> 16);
+    mac[3] = static_cast<uint8_t>(mac0 >> 24);
+    mac[4] = static_cast<uint8_t>(mac4);
+    mac[5] = static_cast<uint8_t>(mac4 >> 8);
+}
+
+// ── 平台回调 ────────────────────────────────────────────────────────
+int tx_post_cb(void*, const void* frame, uint32_t len, uint32_t slot)
+{
+    if (slot >= kDumpSlots)
+        return -1;
+    return tx_submit(active_platform(), frame, len, &g_cookie[slot]) == 0 ? 0 : -1;
+}
+
+int tx_wait_cb(void*, uint32_t slot, uint32_t)
+{
+    if (slot >= kDumpSlots)
+        return -1;
+    return tx_wait(active_platform(), &g_cookie[slot]) == 0 ? 0 : -1;
+}
+
+/**
+ * 从 L2 事件环里收一帧 SpDB 控制帧。
+ *
+ * 只看快照里已有的字节（控制帧 ≤64 B，正好是 kL2HeadBytes）；更长的帧
+ * 不是本协议的控制帧，直接跳过。cursor 是线程私有的。
+ */
+int rx_poll_cb(void*, uint8_t* buf, uint32_t cap, uint32_t timeout_us,
+               uint32_t* out_len)
+{
+    r8169_board* b = board();
+    if (b == nullptr || buf == nullptr || out_len == nullptr)
+        return -1;
+
+    uint64_t& cursor = g_l2_cursor;   // 单线程 dump，文件内静态即可
+    const uint64_t deadline = ktime::get_microsecond_stamp() + timeout_us;
+
+    for (;;) {
+        rx_l2_event evs[8];
+        for (;;) {
+            const l2_read_result rr = l2_read_batch(b->l2, cursor, evs, 8);
+            if (rr.n == 0)
+                break;
+            for (uint32_t i = 0; i < rr.n; ++i) {
+                const rx_l2_event& ev = evs[i];
+                if (ev.ethertype != 0x88B5)
+                    continue;
+                if (ev.len < 14 + sizeof(spdb::md::hdr) || ev.len > kL2HeadBytes)
+                    continue;
+                const auto* h = reinterpret_cast<const spdb::md::hdr*>(
+                    ev.head + 14);
+                if (h->magic != spdb::md::kMagic ||
+                    h->stream != spdb::md::kStream)
+                    continue;
+                uint32_t n = ev.len;
+                if (n > cap)
+                    n = cap;
+                for (uint32_t k = 0; k < n; ++k)
+                    buf[k] = ev.head[k];
+                *out_len = n;
+                return 0;
+            }
+        }
+
+        if (ktime::get_microsecond_stamp() >= deadline)
+            return -1;
+        kthread_sleep(100);   // 100 us：控制帧频率是"每 burst 一帧"
+    }
+}
+
+uint64_t now_us_cb(void*) { return ktime::get_microsecond_stamp(); }
+
+void log_cb(void*, const char* fmt, ...)
+{
+    char tmp[192];
+    va_list ap;
+    va_start(ap, fmt);
+    const uint64_t packed =
+        klog::vprintkv2(fmt, ap, tmp, static_cast<uint32_t>(sizeof(tmp)));
+    va_end(ap);
+    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+    if (n >= sizeof(tmp))
+        n = sizeof(tmp) - 1u;
+    tmp[n] = '\0';
+    active_platform().log(log_level::info, "%s", tmp);
+}
+
+spdb_md_platform make_platform()
+{
+    spdb_md_platform p{};
+    p.ctx = nullptr;
+    p.tx_post = &tx_post_cb;
+    p.tx_wait = &tx_wait_cb;
+    p.rx_poll = &rx_poll_cb;
+    p.now_us = &now_us_cb;
+    p.log = &log_cb;
+    return p;
+}
+
+KURD_t dump_entry(void*)
+{
+    r8169_board* b = board();
+    kernel_platform& plat = active_platform();
+    if (b == nullptr) {
+        plat.log(log_level::error, "dump: board gone");
+        return KURD_t{};
+    }
+
+    if (phymem_segments == nullptr || phymem_segments_count == 0) {
+        plat.log(log_level::error, "dump: no pure memory view");
+        b->dump.last_err =
+            static_cast<uint64_t>(spdb::md::status::bad_state);
+        b->dump.phase = static_cast<uint64_t>(spdb_md_phase::failed);
+        return KURD_t{};
+    }
+
+    // 元数据静态部分：与 vmcore note 同源（init 交接的 bbs）。
+    SparrowOS_note_struct_t note{};
+    note.executor_x2apic_id = fast_get_x2apic_id();
+    if (const panic_bbs_t* bbs = panic_v2_bbs()) {
+        note.logical_processor_count = bbs->logical_processor_count;
+        note.GS_complex_base = bbs->GS_complex_base;
+        for (uint32_t i = 0; i < 4; ++i)
+            note.kintervals[i] = bbs->kimg_4_sges[i];
+    }
+
+    spdb_md_request req{};
+    req.segs = phymem_segments;
+    req.segs_count = phymem_segments_count;
+    req.note = &note;
+    req.window_vbase = Kspace_phyaddr_access_window.vbase();
+    req.window_bytes = Kspace_phyaddr_access_window.byte_cnt();
+    for (uint32_t i = 0; i < 6; ++i)
+        req.dst_mac[i] = b->dump_dst_mac[i];
+    controller* ctl = online_controller();
+    if (ctl != nullptr)
+        mac_from_regs(ctl->r32(R::MAC0), ctl->r32(R::MAC4), req.src_mac);
+    req.session = 0;   // 引擎用 now_us 生成
+    req.burst = b->dump_burst;
+    req.limit_bytes = 0;   // 由 dump_start 写进 dump 的 bytes 预算（见下）
+    req.stop = &b->dump_stop;
+
+    // limit 通过一个静态变量传进来（spawn 参数只有 8 字节）。
+    req.limit_bytes = g_dump_limit_bytes;
+
+    spdb_md_platform pf = make_platform();
+    const int rc = spdb_memdump_run(&pf, &req, &b->dump);
+
+    b->dump.last_err = static_cast<uint64_t>(rc);
+    b->dump.phase = static_cast<uint64_t>(
+        (rc == 0) ? spdb_md_phase::done : spdb_md_phase::failed);
+    plat.log(rc == 0 ? log_level::info : log_level::error,
+             "dump: thread done rc=%d err=%lu session=0x%lx",
+             rc, static_cast<unsigned long>(b->dump.last_err),
+             static_cast<unsigned long>(b->dump.session));
+    return KURD_t{};
+}
+
+bool reap_finished(kernel_platform& plat)
+{
+    if (g_tid == 0)
+        return true;
+    zombie_observe_results_t zr = ZOMBIE_ALIVE;
+    (void)zombie_observe(g_tid, &zr);
+    if (zr != ZOMBIE_DEAD && zr != ZOMBIE_TID_NOT_FOUND)
+        return false;
+    (void)release_kthread(g_tid);
+    plat.log(log_level::info, "dump: tid=%lu reaped", (unsigned long)g_tid);
+    g_tid = 0;
+    r8169_board* b = board();
+    if (b != nullptr)
+        b->dump_tid = 0;
+    return true;
+}
+
+}  // namespace
+
+bool dump_active() { return g_tid != 0; }
+
+uint64_t dump_tid() { return g_tid; }
+
+loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
+                      uint32_t burst, uint64_t limit_bytes)
+{
+    r8169_board* b = board();
+    if (b == nullptr) {
+        plat.log(log_level::error,
+                 "dump: no board — run `r8169 online <BDF>` first");
+        return SRC_LOC();
+    }
+    if (g_tid != 0) {
+        // 上一轮已结束但没报道：先尝试收尸，收不掉就拒绝。
+        if (!reap_finished(active_platform())) {
+            plat.log(log_level::error,
+                     "dump: previous tid=%lu still running — `r8169 dump stop`",
+                     (unsigned long)g_tid);
+            return SRC_LOC();
+        }
+    }
+    if (!tx_ready()) {
+        plat.log(log_level::error, "dump: TX channel not ready");
+        return SRC_LOC();
+    }
+    if (!msix_armed()) {
+        plat.log(log_level::error,
+                 "dump: MSI-X not armed — no TX completion interrupt");
+        return SRC_LOC();
+    }
+    if (!rx_worker_active()) {
+        plat.log(log_level::error,
+                 "dump: rx_worker not running — ACK frames would be lost");
+        return SRC_LOC();
+    }
+
+    for (uint32_t i = 0; i < 6; ++i)
+        b->dump_dst_mac[i] = dst_mac[i];
+    b->dump_burst = (burst == 0) ? spdb_md_window : burst;
+    if (b->dump_burst > spdb_md_window)
+        b->dump_burst = spdb_md_window;
+    g_dump_limit_bytes = limit_bytes;
+
+    b->dump = spdb_md_progress{};
+    b->dump_stop = 0;
+    g_l2_cursor = __atomic_load_n(&b->l2.published, __ATOMIC_ACQUIRE);
+
+    KURD_t kurd{};
+    kthread_creating_package pkg{};
+    pkg.func_raw = (uint64_t)(uintptr_t)&dump_entry;
+    pkg.args[0] = 0;
+    pkg.launch_pid = fast_get_processor_id();
+
+    const uint64_t tid = creat_kthread(&pkg, &kurd);
+    if (tid == INVALID_TID || error_kurd(kurd)) {
+        plat.log(log_level::error, "dump: creat_kthread failed");
+        return SRC_LOC();
+    }
+
+    g_tid = tid;
+    b->dump_tid = tid;
+    plat.log(log_level::info,
+             "dump: spawned tid=%lu burst=%u limit=%lu MB dst=%02x:%02x:%02x:%02x:%02x:%02x",
+             (unsigned long)tid, (unsigned)b->dump_burst,
+             (unsigned long)(limit_bytes >> 20),
+             dst_mac[0], dst_mac[1], dst_mac[2], dst_mac[3], dst_mac[4],
+             dst_mac[5]);
+    return 0;
+}
+
+loc_code_t dump_stop(platform& plat)
+{
+    r8169_board* b = board();
+    if (b != nullptr)
+        __atomic_store_n(&b->dump_stop, 1ull, __ATOMIC_RELEASE);
+    if (g_tid == 0)
+        return 0;
+
+    const uint64_t deadline = ktime::get_microsecond_stamp() + kDumpReapBudgetUs;
+    bool reaped = false;
+    for (;;) {
+        zombie_observe_results_t zr = ZOMBIE_ALIVE;
+        (void)zombie_observe(g_tid, &zr);
+        if (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND) {
+            reaped = true;
+            break;
+        }
+        if (ktime::get_microsecond_stamp() > deadline)
+            break;
+        kthread_sleep(kDumpReapPollUs);
+    }
+
+    if (!reaped) {
+        plat.log(log_level::error,
+                 "dump: tid=%lu did not exit within %lu us — 保留现场",
+                 (unsigned long)g_tid, (unsigned long)kDumpReapBudgetUs);
+        return SRC_LOC();
+    }
+
+    (void)release_kthread(g_tid);
+    plat.log(log_level::info, "dump: tid=%lu reaped (stop)", (unsigned long)g_tid);
+    g_tid = 0;
+    if (b != nullptr)
+        b->dump_tid = 0;
+    return 0;
+}
+
+}  // namespace kernel
+}  // namespace r8169
