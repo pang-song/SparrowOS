@@ -1098,18 +1098,25 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
         const uint64_t last = __atomic_load_n(&b->dump.last_update_us,
                                               __ATOMIC_RELAXED);
         const uint64_t age_ms = (last == 0 || now < last) ? 0 : (now - last) / 1000;
+        // 重传率是策略健康的唯一廉价指标：正常链路应该是个位数，
+        // 一旦上百就说明在洪泛（M2c 现场 96%）。判据见 spdb_memdump_draft §13.3。
+        const uint64_t wire_frames =
+            __atomic_load_n(&b->dump.frames, __ATOMIC_RELAXED);
+        const uint64_t retx = __atomic_load_n(&b->dump.retrans, __ATOMIC_RELAXED);
+        const uint64_t retx_pct = (wire_frames != 0) ? (retx * 100ull / wire_frames) : 0;
         out.print(klog::level::INFO,
                   "dump: tid=%lu phase=%lu session=0x%08lx\n"
-                  "dump: seq=%lu acked=%lu frames=%lu bytes=%lu KiB retrans=%lu\n"
+                  "dump: seq=%lu acked=%lu frames=%lu bytes=%lu KiB retrans=%lu (%lu%%)\n"
                   "dump: last_err=%lu age_ms=%lu%s\n",
                   (unsigned long)r8169::kernel::dump_tid(),
                   (unsigned long)__atomic_load_n(&b->dump.phase, __ATOMIC_RELAXED),
                   (unsigned long)__atomic_load_n(&b->dump.session, __ATOMIC_RELAXED),
                   (unsigned long)__atomic_load_n(&b->dump.seq, __ATOMIC_RELAXED),
                   (unsigned long)__atomic_load_n(&b->dump.acked, __ATOMIC_RELAXED),
-                  (unsigned long)__atomic_load_n(&b->dump.frames, __ATOMIC_RELAXED),
+                  (unsigned long)wire_frames,
                   (unsigned long)(__atomic_load_n(&b->dump.bytes, __ATOMIC_RELAXED) >> 10),
-                  (unsigned long)__atomic_load_n(&b->dump.retrans, __ATOMIC_RELAXED),
+                  (unsigned long)retx,
+                  (unsigned long)retx_pct,
                   (unsigned long)__atomic_load_n(&b->dump.last_err, __ATOMIC_RELAXED),
                   (unsigned long)age_ms,
                   (age_ms > 5000 && r8169::kernel::dump_active())
