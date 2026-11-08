@@ -582,6 +582,10 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
                  "tx: sent %u/%u (1x%uB + %ux%uB)",
                  tx_sent, kTxJumboFrames + 1u, kTxNormalLen,
                  kTxJumboFrames, kJumboWire);
+
+        // RMON 的 tx_packets 在 TxOK 之后还要一小段才落账。真机首跑就是在
+        // 最后一帧发完立刻 dump，少记了 1 帧（delta=3/4）。给一个 settle。
+        plat.delay_us(200000);
     }
 
     // ⑯ RMON 增量
@@ -613,6 +617,14 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
         (void)ctl.hw_reset();
         ctl.w16(R::IntrMask, 0x0000);
         ctl.w16(R::IntrStatus, 0xFFFF);
+
+        // 读回必须在任何 release 之前：tx_release 会把 Command 写回固件原值
+        // （真机基线常是 0x0000），MEM 解码一关，后面读到的全是 0xff。
+        off_chipcmd = ctl.r8(R::ChipCmd);
+        off_phystatus = ctl.r8(R::PHYstatus);
+        off_cpluscmd = ctl.r16(R::CPlusCmd);
+        off_intrmask = ctl.r16(R::IntrMask);
+        off_intrstatus = ctl.r16(R::IntrStatus);
     }
 
     rx.release();                    // 停 MAC 后归还 RX 环/缓冲
@@ -620,14 +632,6 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
 
     if (scratch.valid()) plat.dma_free(scratch);
     if (rmon.valid()) plat.dma_free(rmon);
-
-    if (touched && dev.bar != nullptr) {
-        off_chipcmd = ctl.r8(R::ChipCmd);
-        off_phystatus = ctl.r8(R::PHYstatus);
-        off_cpluscmd = ctl.r16(R::CPlusCmd);
-        off_intrmask = ctl.r16(R::IntrMask);
-        off_intrstatus = ctl.r16(R::IntrStatus);
-    }
 
     // 解映射在前：kernel_release 会写回 locate 进入时的 Command（含它临时打开的
     // MEM 位），随后我们再写 pci_cmd_orig —— 保证"最后写的是固件原值"。
