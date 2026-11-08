@@ -97,6 +97,16 @@ struct hcb_test_setup {
         free(data_va);
         free(bitmap_va);
     }
+
+    /// 位图里还剩多少空闲位（不读私有 cache_，直接数位图）。
+    uint64_t free_bits() const {
+        const uint64_t total_bits = data_size / kpoolmemmgr_t::BYTES_PER_BIT;
+        const uint64_t* w = reinterpret_cast<const uint64_t*>(bitmap_va);
+        uint64_t used = 0;
+        for (uint64_t i = 0; i < (total_bits + 63) / 64; ++i)
+            used += static_cast<uint64_t>(__builtin_popcountll(w[i]));
+        return total_bits - used;
+    }
 };
 
 // ===== 校验宏 =====
@@ -175,9 +185,8 @@ void test_min_alloc() {
 }
 
 void test_next_fit_wrap() {
-    printf("[test] next_fit_wrap (fill heap, free middle, verify reuse)...\n");
+    printf("[test] next_fit_wrap (next-fit 前进 + 绕回后复用中间空洞)...\n");
     hcb_test_setup s;
-    // 分配并释放来验证 next-fit wrap-around
     void* p1, *p2, *p3;
     KURD_t k1 = s.hcb.alloc(p1, 64, alloc_flags_t{});
     KURD_t k2 = s.hcb.alloc(p2, 64, alloc_flags_t{});
@@ -188,11 +197,27 @@ void test_next_fit_wrap() {
     k2 = s.hcb.free(p2);
     CHECK_KURD(k2);
 
-    // 再分配 — 应重用 p2 的位置 (next-fit)
+    // next-fit 语义：游标在 p3 之后，所以下一次分配**不该**回填 p2 的洞
+    // （旧版本这里断言 "p4 == p2"，那是 first-fit/best-hole 的期望，
+    //   在任何一版实现上都不成立 —— 2026-11-08 修断言）。
     void* p4;
     KURD_t k4 = s.hcb.alloc(p4, 64, alloc_flags_t{});
     CHECK_KURD(k4);
-    CHECK(p4 == p2, "next-fit should reuse p2");
+    CHECK(p4 != p1 && p4 != p3, "next-fit 不得复用仍在使用的块");
+
+    // 逼一次绕回：把洞以外的空闲位一次吃干净，剩下的唯一空洞就是 p2。
+    uint64_t fb = s.free_bits();
+    const uint64_t hole_bits = (64 + 8 + 7) / 8;   // 64 B 块 = 9 bits
+    if (fb > hole_bits + 8) {
+        uint32_t big = (uint32_t)((fb - hole_bits) * 8 - 8);
+        void* filler = nullptr;
+        CHECK_KURD(s.hcb.alloc(filler, big, alloc_flags_t{}));
+        void* p5 = nullptr;
+        CHECK_KURD(s.hcb.alloc(p5, 64, alloc_flags_t{}));
+        CHECK(p5 == p2, "绕回后应复用中间空洞 p2");
+        s.hcb.free(filler);
+        s.hcb.free(p5);
+    }
 
     s.hcb.free(p1); s.hcb.free(p4); s.hcb.free(p3);
     CHECK_FLUSH(s.hcb);

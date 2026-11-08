@@ -26,19 +26,22 @@ BCB_test: $(BCB_OBJS)
 	$(CXX) -o $@ $(BCB_OBJS) $(LDFLAGS)
 
 # test_kpoolmemmgr
+#   注意：这里曾经引用 `kpoolmemmgr_HCBv3.cpp`，文件改名成 HCBv2 之后本目标就
+#   一直编不过 —— 套件在树里"看着有覆盖"，实际从没跑过（2026-11-08 发现）。
+#   现在改成与 kernel.elf 同一份 TU，并接上 run_kpool_suite。
 KPOOL_FLAGS = $(BASE_FLAGS) -DTEST_MODE -Wno-unused-variable
-test_kpoolmemmgr/test_main.o: test_kpoolmemmgr/test_main.cpp
-	$(CXX) $(KPOOL_FLAGS) -c -o $@ $<
-../memory/kpoolmemmgr_HCBv3.o: ../memory/kpoolmemmgr_HCBv3.cpp
-	$(CXX) $(KPOOL_FLAGS) -c -o $@ $<
-../memory/kpoolmemmgr.o: ../memory/kpoolmemmgr.cpp
-	$(CXX) $(KPOOL_FLAGS) -c -o $@ $<
-KPOOL_OBJS = test_kpoolmemmgr/test_main.o \
-             ../memory/kpoolmemmgr_HCBv3.o \
-             ../memory/kpoolmemmgr.o \
-             $(SHARED_OBJS)
-test_kpoolmemmgr.x: $(KPOOL_OBJS)
-	$(CXX) -o $@ $(KPOOL_OBJS) $(LDFLAGS)
+KPOOL_SUITE_SRCS = test_kpoolmemmgr/test_main.cpp \
+                   ../memory/kpoolmemmgr_HCBv2.cpp \
+                   ../os_error_definitions.cpp \
+                   panic_stub.cpp
+test_kpoolmemmgr.x: $(KPOOL_SUITE_SRCS)
+	$(CXX) $(KPOOL_FLAGS) -ffunction-sections -fdata-sections \
+	    -o $@ $^ $(LDFLAGS) -Wl,--gc-sections
+
+run_kpool_suite: test_kpoolmemmgr.x
+	./test_kpoolmemmgr.x
+
+.PHONY: run_kpool_suite
 
 # BCB_foundation_test
 FND_OBJS = BCB_foundation_test.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o $(SHARED_OBJS)
