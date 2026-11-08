@@ -261,6 +261,22 @@ run_e1000e_pch_classify: e1000e_pch_classify_test
 .PHONY: run_e1000e_pch_classify
 
 # ────────────────────────────────────────────────────────────────
+# pcie_type0_bars_test — type-0 BAR 版面探测（宿主，假 ECAM 设备模型）
+#   被测：../arch/x86_64/core_hardwares/PCIe/pcie_type0_bars.cpp
+#   与 kernel.elf 同一份源；通过 detail::probe_with_ops 注入假配置空间。
+#   覆盖：I/O、32 位、64 位（含高半槽）、未实现、未分配、非 type-0、
+#         Command 恢复失败、稀疏 mask、>16 MiB。
+# ────────────────────────────────────────────────────────────────
+PTB_SRCS = ../arch/x86_64/core_hardwares/PCIe/pcie_type0_bars.cpp
+pcie_type0_bars_test: pcie_type0_bars_test.cpp $(PTB_SRCS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -o $@ $^ $(LDFLAGS)
+
+run_pcie_type0_bars: pcie_type0_bars_test
+	./pcie_type0_bars_test
+
+.PHONY: run_pcie_type0_bars
+
+# ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
 #   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md
