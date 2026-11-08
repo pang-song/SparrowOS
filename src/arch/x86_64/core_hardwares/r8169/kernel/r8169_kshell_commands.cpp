@@ -28,6 +28,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_env.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_fw.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_locate.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_online.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
@@ -158,48 +159,7 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
     return true;
 }
 
-// ── 中断源：INTx + MSI + MSI-X 全关 ──────────────────────────────
-
-void quiet_interrupts(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf,
-                      uint16_t cmd_orig)
-{
-    if (!pcie_cfg::write16(bdf, 0x04, (uint16_t)(cmd_orig | 0x0400u)))
-        plat.log(r8169::log_level::warn, "irq: Command write failed (INTx not disabled)");
-
-    const uint16_t status = pcie_cfg::read16(bdf, 0x06);
-    unsigned msi = 0, msix = 0, hops = 0;
-
-    if ((status & 0x0010u) != 0) {
-        uint8_t cap = (uint8_t)(pcie_cfg::read8(bdf, 0x34) & 0xFCu);
-        while (cap >= 0x40u && hops < 48u) {
-            const uint8_t id = pcie_cfg::read8(bdf, cap);
-            const uint8_t next = (uint8_t)(pcie_cfg::read8(bdf, (uint16_t)(cap + 1)) & 0xFCu);
-            ++hops;
-
-            if (id == 0x05u) {                       // MSI
-                const uint16_t c = pcie_cfg::read16(bdf, (uint16_t)(cap + 2));
-                if ((c & 0x0001u) != 0)
-                    (void)pcie_cfg::write16(bdf, (uint16_t)(cap + 2),
-                                            (uint16_t)(c & ~0x0001u));
-                ++msi;
-            } else if (id == 0x11u) {                // MSI-X
-                const uint16_t c = pcie_cfg::read16(bdf, (uint16_t)(cap + 2));
-                if ((c & 0x8000u) != 0)
-                    (void)pcie_cfg::write16(bdf, (uint16_t)(cap + 2),
-                                            (uint16_t)(c & ~0x8000u));
-                ++msix;
-            }
-
-            if (next == 0 || next == cap)
-                break;
-            cap = next;
-        }
-    }
-
-    plat.log(r8169::log_level::info,
-             "irq: INTx disabled; msi_cap=%u msix_cap=%u (cap chain %u hop(s))",
-             msi, msix, hops);
-}
+// ── 中断源静默：已搬到 r8169::kernel::quiet_interrupts（在线模块）────────
 
 // ── RX 收集器（只累加，不打印；口径见草案 §7.1）─────────────────
 
@@ -335,7 +295,7 @@ bool poll_test(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
     }
 
     // ② 关中断源（在任何 DMA 使能之前）
-    quiet_interrupts(plat, bdf, pci_cmd_orig);
+    r8169::kernel::quiet_interrupts(plat, bdf, pci_cmd_orig);
 
     // ③ BAR 探测 + 映射
     r8169::kernel::kernel_device dev{};
@@ -597,23 +557,32 @@ bool poll_test(r8169::kernel::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
 
 // ── handler ──────────────────────────────────────────────────────
 
-KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
+// 把日志接到本条命令的切片，出口自动解绑：切片是 handler 的栈对象，
+// 在线单例活得更久，不解绑就是跨命令的悬垂指针。
+struct sink_scope {
+    explicit sink_scope(r8169::kernel::kernel_platform& plat, exec_log_slice& out)
+        : plat_(plat) { plat_.rebind_sink(&out); }
+    ~sink_scope() { plat_.rebind_sink(nullptr); }
+    sink_scope(const sink_scope&) = delete;
+    sink_scope& operator=(const sink_scope&) = delete;
+private:
+    r8169::kernel::kernel_platform& plat_;
+};
+
+void print_usage(exec_log_slice& out)
 {
-    if (line == nullptr || line->token_count < 2) {
-        out.print(klog::level::ERROR,
-                  "[ERROR] Usage: r8169 poll_test <BDF>   (e.g. 3:00.0)\n");
-        return KURD_t{};
-    }
+    out.print(klog::level::ERROR,
+              "[ERROR] Usage:\n"
+              "          r8169 poll_test <BDF>     first-hop poll test (bye on exit)\n"
+              "          r8169 online <BDF> [intr]  bring device up (keeps it up)\n"
+              "          r8169 offline            bring it down + free resources\n"
+              "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
+}
 
-    if (!tok_is(line->tokens[1], "poll_test")) {
-        out.print(klog::level::ERROR,
-                  "[ERROR] r8169: unknown subcommand (only poll_test)\n");
-        return KURD_t{};
-    }
-
+KURD_t do_poll_test(const line_t* line, exec_log_slice& out)
+{
     if (line->token_count < 3) {
-        out.print(klog::level::ERROR,
-                  "[ERROR] Usage: r8169 poll_test <BDF>   (e.g. 3:00.0)\n");
+        print_usage(out);
         return KURD_t{};
     }
 
@@ -627,14 +596,108 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
     if (!kshell_v2::confirm_subcommand("r8169 poll_test"))
         return KURD_t{};
 
+    // poll_test 自带一整套 bring-up/teardown；设备已经由 online 拉着时再跑
+    // 会把它脚下的环和 DMA 复位掉，随后 `r8169 offline` 面对的就是过期对象。
+    if (r8169::kernel::state() != r8169::kernel::driver_state::offline) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 poll_test: device is online — "
+                  "run `r8169 offline` first\n");
+        return KURD_t{};
+    }
+
     r8169::kernel::kernel_platform plat(&out);
     (void)poll_test(plat, bdf);
     return KURD_t{};
 }
 
+KURD_t do_online(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        print_usage(out);
+        return KURD_t{};
+    }
+
+    pcie_cfg::bdf_t bdf{};
+    if (!parse_bdf(line->tokens[2], &bdf)) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 online: bad BDF (want [seg:]bus:dev[.func])\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::online_opts opts{};
+    if (line->token_count >= 4) {
+        if (!tok_is(line->tokens[3], "intr")) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 online: unknown option (only `intr`)\n");
+            return KURD_t{};
+        }
+        opts.init_interrupts = true;
+    }
+
+    if (!kshell_v2::confirm_subcommand("r8169 online"))
+        return KURD_t{};
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    const loc_code_t rc = r8169::kernel::online(bdf, opts);
+    out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "r8169 online: %s (rc=0x%lx)\n",
+              rc == 0 ? "OK" : "FAILED", (unsigned long)rc);
+    return KURD_t{};
+}
+
+KURD_t do_offline(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count > 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 offline: takes no arguments\n");
+        return KURD_t{};
+    }
+
+    if (r8169::kernel::state() == r8169::kernel::driver_state::offline) {
+        out.print(klog::level::INFO,
+                  "r8169 offline: already offline (nothing to do)\n");
+        return KURD_t{};
+    }
+
+    // 设备在线时下线会抢总线、停链路 —— 和 online 一样要确认。
+    if (!kshell_v2::confirm_subcommand("r8169 offline"))
+        return KURD_t{};
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    const loc_code_t rc = r8169::kernel::offline();
+    out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "r8169 offline: %s (rc=0x%lx)\n",
+              rc == 0 ? "OK" : "FAILED", (unsigned long)rc);
+    return KURD_t{};
+}
+
+KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count < 2) {
+        print_usage(out);
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[1], "poll_test"))
+        return do_poll_test(line, out);
+    if (tok_is(line->tokens[1], "online"))
+        return do_online(line, out);
+    if (tok_is(line->tokens[1], "offline"))
+        return do_offline(line, out);
+
+    out.print(klog::level::ERROR,
+              "[ERROR] r8169: unknown subcommand "
+              "(poll_test / online / offline)\n");
+    return KURD_t{};
+}
+
 const kshell_v2_cmd_t g_r8169_v2_command_table[] = {
     {"r8169",
-     "RTL8168 first-hop poll test <poll_test [seg:]bus:dev.func>",
+     "RTL8168 <poll_test <BDF> | online <BDF> [intr] | offline>",
      cmd_r8169, command_risk_level_t::SAFE, false},
 };
 

@@ -77,6 +77,10 @@ public:
         return resources_.dma_live() == 0 && resources_.mmio_live() == 0;
     }
 
+/// 命令入口把日志接到本次命令的切片；命令出口必须传 nullptr 解除。
+/// 切片是 handler 的栈对象，跨命令持有就是悬垂指针。
+void rebind_sink(exec_log_slice* sink) { sink_ = sink; }
+
 private:
     exec_log_slice* sink_;
     resource_stats resources_{};

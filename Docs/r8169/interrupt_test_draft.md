@@ -197,6 +197,15 @@ worker 与测试订阅者之间只通过 **L2 事件环** 接触，不共享描�
 - `QUARANTINED` → 下一次命令拒绝，提示重启；
 - 不做「热重配」，不做运行中改 MTU/组大小。
 
+具体的重复语义（M0.2 已落地并实测前的约定）：
+
+| 调用 | 行为 |
+|---|---|
+| `online` 时再次 `online` | **错误**：提示先 `offline`，不碰设备 |
+| `offline` 时再次 `offline` | **幂等**：返回成功并说明本来就没上线 |
+| 设备 online 时跑 `poll_test` | **拒绝**：poll_test 自带整套 bring-up/teardown，会把在线对象脚下的环复位掉 |
+| `online(init_interrupts=1)`（M1 前） | **错误**：明确说未实现，不静默降级 |
+
 ---
 
 ## 4. 测试编排：`interrupt_test`
@@ -997,7 +1006,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 |---|---|---|---|
 | **M0.0** | 隔离基座：共享源清单单份 + 目录/宏/CI 守卫 | — | ✅ 2026-11-08 `0dc119e` |
 | **M0.1** | `r8169_bring_up()` 纯搬家（`poll_test` 改为调用） | 无（纯重构） | ✅ 2026-11-08（编译 + TCG；实机逐行对比待跑） |
-| **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | 编译 + TCG + 实机幂等 |
+| **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | ✅ 2026-11-08（编译 + TCG；实机幂等待跑） |
 | **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | 宿主 cap 解析单测 + 实机 clean 归零 |
 | **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | 编译 + TCG + 实机 spawn/reap |
 | **M1** | **RX 中断闭环 → `rx_worker` → L0 日志**（本跳目标） | 中断 + 线程联动 | 见 §13.6 |
@@ -1006,6 +1015,33 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | **M2.2** | `tx_channel`（token / 环满谓词 / 帧池）+ TX submitter | 提交-完成 rendezvous | 宿主 token 单测 + TCG |
 | **M2.3** | ISR 完成扫描 + N×M 混合压测 + 与对端对账 | 并发编排 | §10.2 全项对上 |
 | **M3** | 长稳 + `real_mechain_test` 报告 + 文档升 spec | — | 真机长跑无 PANIC |
+
+### 13.0 里程碑免测判据：init.elf 回归什么时候必要
+
+> 2026-11-08 设计方确认：**不**为每个里程碑都上机跑一遍 init.elf 回归。
+
+每个里程碑收尾时对比 `sha256 init.elf`：
+
+| 情况 | 处理 |
+|---|---|
+| **逐字节不变** | 免 init 实机回归；把 sha 写进 commit message |
+| **变了** | 必须实机回归（开机到 `kshell>` 即可，不必跑实验） |
+
+为什么这条判据成立（三条可验证的事实，而不是"我觉得没事"）：
+
+1. **init 侧的 r8169 实验默认全关**：`var/boot.cfg` 里
+   `init.leave_with_log.r8169_*`（probe / reset_experiment / tx_hello /
+   clock_ruler / tx_timeline / fwd_window / rx_window / rx_reset / jumbo）
+   全为 `0`。共享核心虽然在 init.elf 里，正常启动时**没有调用者**。
+2. **TCG 跑的是同一个 init.elf**：能到 `kshell>` 就说明 UEFI 入口、探硬件、
+   建页表、加载 kernel.elf、跳转这一整段没被破坏。
+3. 于是剩下的唯一风险是「链接输入变了导致镜像变了」，而这条用 sha 直接回答。
+
+必须重新判定（即视同"变了"）的三种情形：
+
+- `cmake/r8169_core_sources.cmake` 或共享核心文件被改动；
+- init 侧开始调用共享核心的新函数；
+- **panic 接入 r8169**（§12.6）—— panic 世界的实机行为 TCG 替不了。
 
 ### 13.1 M0.1 — `bring_up()` 纯搬家
 
@@ -1036,6 +1072,17 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
   `dma_allocs==dma_frees`、`mmio_maps==mmio_unmaps`；重复 `online` 返回错误码
   而不是踩内存。
 - 不做：中断、线程、MSI-X。`poll_test` 一个字不动。
+- 落地状态（2026-11-08）：`kernel/r8169_kernel_online.{h,cpp}` 已落地。
+  对象（controller / rx_ring / phy）与平台单例全部落静态存储
+  （`alignas` + placement new，禁全局构造函数），因为它们的生存期必须跨
+  kshell 命令；日志切片是 handler 栈对象，用 `rebind_sink()` 在入口挂、出口解。
+  `quiet_interrupts()` 一并从 kshell 文件搬进本模块（poll_test 改调它，行为不变）。
+  子命令 `r8169 online <BDF> [intr]` / `r8169 offline` 已暴露（§14 第 9 条）。
+  `init_interrupts=1` 返回明确错误，不静默降级。
+  `poll_test` 增加一条互斥检查：设备已 online 时拒绝执行（否则会把在线对象
+  脚下的环复位掉，随后的 `offline` 面对的就是过期对象）。
+  已过编译 + TCG；**实机幂等与资源归零尚未执行**。
+  init.elf 未重建（mtime 早于同次构建的 kernel.elf，init 侧输入零改动）。
 
 ### 13.3 M0.3 — MSI-X 管线（无事件源）
 
@@ -1128,6 +1175,8 @@ supervise 循环只盯 `rx_worker` 与日志环。
    （建议本跳不动 `poll_test`，只让新命令用 online。）
 9. `online/offline` 是否要同时暴露成 `r8169 online <BDF> [intr]` / `r8169 offline` 子命令，
    方便手工调试？还是本跳只作为 `interrupt_test` 的内部生命周期、不扩命令面？
+   **（已定 2026-11-08：暴露。理由：M0.2 的验收项——幂等、资源归零——
+   没有可调用面就无法在真机上验。收回只是删两处注册项。）**
 10. §12 的隔离方案是否认可：共享源清单单份 + `kernel/` 子目录 +
     `R8169_CORE_TU` / `R8169_KERNEL_LAYER` 宏 + CI 符号检查？
     **（已定：2026-11-08 落地并提交 `0dc119e`，本条转为记录）**

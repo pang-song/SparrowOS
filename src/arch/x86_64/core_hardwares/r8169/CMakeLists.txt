@@ -49,6 +49,7 @@ set(r8169_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_env.cpp     # kernel 平台（DMA/MMIO/时间/日志）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_locate.cpp  # BDF → ECAM → BAR → UC 窗口
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_fw.cpp      # initramfs 资产 → PHY 固件字节
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kernel_online.cpp   # online/offline 生命周期（M0.2，无中断）
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/r8169_kshell_commands.cpp # kshell `r8169`
 )
 
