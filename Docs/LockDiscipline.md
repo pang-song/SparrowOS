@@ -120,16 +120,20 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 ## 五、锁登记表（锁分法正本）
 
 > 改动任何锁（新增、删类型、改保护对象、改锁序）**必须同步更新此表**，否则视为未完成。
+>
+> r8169 的 `l2.ring`（单生产者 + 槽 stamp）与 `rx_text_ring[4]`（SPSC）
+> 是**无锁**结构，不登记为锁；等待者队列见 `locked_list` 行。
 
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
-| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe | 最高（调度链） | 新增 2026-11-06 |
+| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue` + r8169 `rx_waitq` / `l2.waitq`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe / r8169 | 最高（调度链） | 新增 2026-11-06；r8169 两队列补登 2026-11-08 |
 | ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
 | ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
 | `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank / SQ 计数器 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结 |
 | `cq_complex::cq_lock` | spinlock | CQ 环状态：head_idx / phase / is_first_time / 计数器 / doorbell 推进；仅 IRQ 路径持有 | NVMe | NVMe 外层（> `sq_lock`） | 新增 2026-11-06（替代搭车的 `wait_queue.qlock`） |
+| r8169 `board.log_lock` | spinlock | 画板日志环（多写者；锁内只 memcpy，不格式化） | r8169 | 最低；不得在其它 r8169 锁内获取 | 新增 2026-11-08 |
 | `printk` `sink_lock` | spinlock | 日志环写入（irq-save） | log | 独立 | 已冻结 |
 | `kcirclebufflogMgr::lock` | spinlock | 环缓冲管理 | log | 待补 | 待登记 |
 | `debug_tmp_ring_buff::lock` | spinlock | 调试暂存环（调用方自取） | debug | 待补 | 待登记 |
