@@ -381,6 +381,19 @@ static constexpr pgaccess PG_RWX ={1,1,1,1,1,WB};
 static constexpr pgaccess PG_R ={1,0,1,0,1,WB};
 static KURD_t Init();
 static KURD_t v_to_phyaddrtraslation(vaddr_t vaddr,phyaddr_t& result);
+/**
+ * 同一次 walk，但返回**带页内偏移**的完整物理地址，并回传命中页的尺寸。
+ *
+ * 为什么不能直接拿 v_to_phyaddrtraslation 的结果加 `vaddr & 0xFFF`：
+ * 它只回页基址。2 MiB / 1 GiB 大页下页内偏移分别是 `& 0x1FFFFF` /
+ * `& 0x3FFFFFFF`，用 4 KiB 的偏移去补会整段差一个页内偏移量，
+ * 连续性判定于是把每一页都判成“断点”。
+ *
+ * 另外补查 4 KiB 分支的 present 位：底层 walker 对 PTE 只看原始值、
+ * 不查存在位，未映射页也会“成功”返回一个垃圾页框。
+ */
+static KURD_t v_to_phyaddrtraslation_full(vaddr_t vaddr, phyaddr_t& result,
+                                          uint32_t& page_size);
 };
 extern "C" void shift_addresSpace(AddressSpace* new_address_space);
 struct uspace_tlb_shutdown_infopak
@@ -397,3 +410,22 @@ extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval);
 extern "C" KURD_t Kspace_phyaddr_direct_unmap(vm_interval interval);
 extern "C" KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t* pak);
 extern "C" int userspace_compatible_phymem_direct_map_disable();
+
+/**
+ * kernel_va_to_phys_contiguous — 高半内核 VA 区间 → 物理地址（要求物理连续）。
+ *
+ * 第一版边界（2026-11-08 设计方裁定）：
+ *   · 只认高半内核地址（`is_addr_kernel_address`）；低半/用户地址 → false；
+ *   · 整段落在 `Kspace_phyaddr_access_window`（[0, dram_top) 的直映射窗）内：
+ *     **免检**，`pa = pbase + (va - vbase)` —— 窗口按定义就是恒等映射；
+ *   · 窗口外：从 va 到 va+len-1 逐 **4 KiB 边界**取样翻译，要求
+ *     `(pa_i - va_i)` 恒定；任一页未映射、或出现断点 → false；
+ *   · **不兜底、不拷贝**：false 就是 false，调用方自己决定报错还是降级。
+ *
+ * 为什么只采页边界：同一页内部天然连续，断点只可能出现在页边界上。
+ *
+ * 语境：线程上下文（读页表，不睡眠）。本函数不保证并发 unmap 下的稳定性——
+ * 调用方必须保证这块内存在用完之后才释放/重映射。
+ */
+extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
+                                             phyaddr_t* out_pa);

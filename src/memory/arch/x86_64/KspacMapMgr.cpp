@@ -10,6 +10,7 @@
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "panic.h"
 #include "arch/x86_64/cpuid_intel.h"
+#include "arch/x86_64/mem_init.h"      /* Kspace_phyaddr_access_window（直映射窗边界） */
 #include "ktime.h"
 spinlock_cpp_t kspace_pagetable_modify_lock;
 int VM_vaddr_cmp(VM_DESC *a, VM_DESC *b)
@@ -555,6 +556,85 @@ KURD_t KspacePageTable::v_to_phyaddrtraslation(vaddr_t vaddr, phyaddr_t &result)
             }
     }
 }
+
+KURD_t KspacePageTable::v_to_phyaddrtraslation_full(vaddr_t vaddr,
+                                                   phyaddr_t& result,
+                                                   uint32_t& page_size)
+{
+    PageTableEntryUnion entry = {0};
+    uint32_t ps = 0;
+    KURD_t st = v_to_phyaddrtraslation_entry(vaddr, entry, ps);
+    if (st.result != result_code::SUCCESS) return st;
+
+    switch (ps) {
+    case _4KB_SIZE:
+        // 4K 分支的 walker 只看 PTE 原始值、不查 present：未映射页也会
+        // “成功”返回一个垃圾页框。这里必须补查，否则连续性判定会把
+        // 没映射的页当成合法物理页（后果是往里做 DMA，或者读坏页表邻页）。
+        if (entry.pte.present != ENTRY_PRESENT) return default_failure();
+        result = (static_cast<phyaddr_t>(entry.pte.page_addr) << 12) |
+                 (vaddr & (_4KB_SIZE - 1));
+        break;
+    case _2MB_SIZE:
+        result = (static_cast<phyaddr_t>(entry.pde2MB._2mb_Addr) << 21) |
+                 (vaddr & (_2MB_SIZE - 1));
+        break;
+    case _1GB_SIZE:
+        result = (static_cast<phyaddr_t>(entry.pdpte1GB._1GB_Addr) << 30) |
+                 (vaddr & (_1GB_SIZE - 1));
+        break;
+    default:
+        return default_failure();
+    }
+
+    page_size = ps;
+    return default_success();
+}
+
+/**
+ * kernel_va_to_phys_contiguous — 高半内核 VA 区间 → 物理地址（要求连续）。
+ * 契约见 AddresSpace.h 的声明处；这里只写判定口径。
+ */
+extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
+                                             phyaddr_t* out_pa)
+{
+    if (out_pa == nullptr || len == 0) return false;
+    // 第一版只认高半内核地址：低半走用户 AddressSpace，语义不是这个函数。
+    if (!is_addr_kernel_address(reinterpret_cast<void*>(va))) return false;
+    if (len > ~0ull - va) return false;                    // va+len 溢出
+
+    // ① 直映射窗内免检：[0, dram_top) 按定义恒等，窗口 VA 连续 ⇔ PA 连续。
+    const vaddr_t wbase = Kspace_phyaddr_access_window.vbase();
+    const uint64_t wbytes = Kspace_phyaddr_access_window.byte_cnt();
+    if (wbytes != 0 && va >= wbase && (va - wbase) <= wbytes &&
+        len <= wbytes - (va - wbase)) {
+        *out_pa = Kspace_phyaddr_access_window.pbase() + (va - wbase);
+        return true;
+    }
+
+    // ② 窗外逐 4 KiB 边界取样。只采边界：一页内部天然连续，断点只可能
+    //    落在页边界上；采满整段既慢又证明不了更多。
+    phyaddr_t base = 0;
+    uint32_t ps = 0;
+    if (KspacePageTable::v_to_phyaddrtraslation_full(va, base, ps).result
+            != result_code::SUCCESS)
+        return false;
+
+    const uint64_t delta = base - va;          // 期望的「PA - VA」常量
+    const vaddr_t end = va + len;
+    for (vaddr_t v = (va & ~0xFFFull) + 0x1000; v < end; v += 0x1000) {
+        phyaddr_t p = 0;
+        uint32_t ps_i = 0;
+        if (KspacePageTable::v_to_phyaddrtraslation_full(v, p, ps_i).result
+                != result_code::SUCCESS)
+            return false;
+        if ((p - v) != delta) return false;
+    }
+
+    *out_pa = base;
+    return true;
+}
+
 /**
  * @brief 虚拟地址比较函数
  * 如果地址段有重复，则返回0,
