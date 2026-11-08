@@ -11,9 +11,11 @@
 >
 > 本文件只写机制，不写真机 MAC / 物理地址 / IP。
 >
-> **当前目标：M1（§13.5）** —— 不唤起任何 TX/RX 线程组，只验证
-> `RX ISR → rx_worker → kshell_log` 一条链。下面 §0 / §1 描述的是
-> **M2.3 目标态**（含线程组与 L2 订阅者）；里程碑阶梯与每跳判据看 §13。
+> **当前目标：M1a（§13.5a）→ M1b（§13.5）**。
+> M1a 先上线 L2 事件环 + 四个 RX 订阅者 + 每类文本日志，**仍用软件
+> `worker kick` 喂，不接中断**；M1b 再把门铃换成 ISR。两步都不唤起 TX 组。
+> 下面 §0 / §1 描述的是 **M2.3 目标态**（含 TX 组与完整并发编排）；
+> 里程碑阶梯与每跳判据看 §13。
 
 ---
 
@@ -221,11 +223,12 @@ r8169 interrupt_test <BDF>
   `confirm_subcommand("r8169 interrupt_test")`。
 - 组大小、窗口、预算全为编译期常量：
   - `kTxSubmitters = 1`（可加到 N）— **M2.2 才生效**
-  - `kRxSubscribers = 1`（可加到 M）— **M2.1 才生效**
+  - `kRxSubscribers = 4`（IPv4/IPv6/ARP/SpDB，固定四类）— **M1a 生效**
   - `kFramesPerSubmitter = 4`
   - `kTestWindowMs = 3000`
-- M1 形态（§13.7）：`kEnableTxGroups/kEnableRxSubscribers/kEnableL2Ring`
-  全 `false`，命令面不变、参数不变，只是编进去的东西少。
+- M1a/M1b 形态（§13.7）：先用手动 `r8169 sub` 子命令控制节拍；
+  `kEnableTxGroups=false`，`kEnableRxSubscribers/kEnableL2Ring=true`。
+  自动 `interrupt_test` 编排留 M1c。
 
 ### 4.2 时序
 
@@ -766,7 +769,7 @@ bool reap_one(uint64_t tid, uint64_t budget_us) {
 | 级别 | 内容 | 何时 |
 |---|---|---|
 | **L0**（恒开） | 每帧一行判别量：`dir / ktime_us / seq / len / desc_idx / status 位 / 头 16B hex / 负载 hash` | 全程 |
-| **L1**（采样） | 整帧 hex | 每方向前 8 帧 |
+| **L1**（采样） | 整帧 hex | M1a 起：**每类第一帧**（2 KiB capture 槽，§10.3） |
 | **L2**（触发） | 整帧 hex + 环上下文 + RMON/计数快照 | 仅 mismatch / hash 不符 / 环满丢帧 |
 
 - 分级常量 `R8169_ITR_LOG_LEVEL` 放 kernel 层
@@ -800,7 +803,112 @@ tx seq=17 len=1518 desc=17 st=OWN=0 head=... hash=8f3c1a2e ktime=18415002 submit
 - **校验和 / offload 全程关闭**，payload 逐字节（hash）比，责任明确归驱动。
   开了 offload 等于把判定权交给硬件，那时连「hash 不符」都解释不了。
   真要用，硬件 checksum verdict 只能当附加证人记一次，不得替代逐字节比。
-- 待确认（小项）：对端脚本用 FNV-1a 32 还是 CRC32，**那边用什么就跟什么**。
+- **已定（2026-11-08）：hash 用 FNV-1a 32**，覆盖整帧 `[0, len_without_fcs)`
+  （含以太网头、不含 FCS）。对端脚本必须同一实现；`spdb_tx.py` 当前没有
+  hash，需要在对端补上，字段名与本侧一致。
+
+### 10.3 落盘：定长文本环 + kshell 单线程写文本（设计方 2026-11-08 拍板）
+
+> 结论：**四个订阅者各一个定长文本环；线程只写内存，kshell 负责落盘。**
+> 不用 `exec_log_slice` 当订阅者的写缓冲（理由见本节末），也不新增文件系统驱动。
+
+#### 数据路径
+
+```
+subscriber[i]（内核线程）
+   vprintkv2 → 栈缓冲（≤ kRxLineBytes）
+   → rx_text_ring[i]（SPSC，无锁，有界，满则丢新行 + dropped++）
+kshell 线程（sub stats / sub stop）
+   → 逐行取出 → open → lseek(end) → write → close
+   → <日志目录>/r8169_<salt>_r<run>_rx<i>_<class>.txt
+```
+
+- 生产者只有该订阅者线程，消费者只有 kshell 线程，SPSC 语义；
+  `head/tail` 用 acquire/release，**不需要锁**；
+- `sub stats` 可以在订阅者活着时 drain（SPSC 允许单生产者/单消费者并发），
+  但 **footer 只在 `sub stop` 收尸成功后写**；线程没收尸就不写 footer，
+  文件自然表现为"不完整"；
+  - 如果要求严格“回收后再消费”，把 `sub stats` 的 drain 改成只读 counters、
+    只在 `sub stop` 收尸后 drain 即可；环容量 128 在本测试速率下够一轮。
+- 环满丢**新**行并计数（`dropped`），不覆盖未消费行——与 kshell_log
+  的"无疏漏"口径一致：宁可明确丢，不静默覆盖。
+
+#### 环结构（示意）
+
+```cpp
+constexpr uint32_t kRxLineBytes    = 224;
+constexpr uint32_t kRxLineCapacity = 128;   // 每订阅者
+
+struct rx_text_line {
+    uint16_t len;
+    char     text[kRxLineBytes];
+};
+
+struct rx_text_ring {
+    volatile uint64_t head = 0;   // 生产者
+    volatile uint64_t tail = 0;   // 消费者
+    uint64_t          dropped = 0;
+    rx_text_line      lines[kRxLineCapacity];
+};
+```
+
+4 × 128 × ~226 B ≈ 116 KiB，全部并进画板那一次堆分配（不增加 alloc/free 对数）。
+
+#### 文件格式（纯文本，无二进制头）
+
+```
+# r8169 rxlog v1
+# run=1 salt=<salt> bdf=<BDF> class=ipv4 ethertype=0x0800 sub=0
+# start_us=<ktime> l2_cap=256
+# fields: n seq len i head hash ktime_us wake_us desc status vlan
+rx n=0 seq=3 len=60 i=0 head=ffffffffffff0011223344550800 hash=8f3c1a2e ktime_us=... wake_us=... desc=3 status=0x... vlan=none
+full n=0 seq=3 hex=ffffffffffff...
+# end_us=<ktime> status=complete matched=8 logged=8 dropped=0 lost=0 torn=0 last_seq=31 last_n=7
+```
+
+- `n` = 本类第几帧（连续无跳 = 日志没漏）；`seq` = L2 全局发布序号；
+  `i` = 对端帧尾测试头的序号（有则记，无则 `-`）；`len` **不含 FCS**，
+  与对端 `spdb_tx.py` 的 `len=` 同口径（RTL 描述符长度含 FCS，驱动减 4）。
+- `head` 16 B = 目的 MAC(6) + 源 MAC(6) + EtherType(2) + VLAN TCI(2)；
+  有效 EtherType 与 `vlan=` 另列，保证带标签帧也能对账。
+- `hash` = FNV-1a 32，覆盖整帧 `[0, len_without_fcs)`，含以太网头、不含 FCS。
+- `full` 行：worker 在归还描述符前抓**每类第一帧**（2 KiB capture 槽），
+  kshell 渲染成 hex。订阅者拿不到描述符，全帧只能在 worker 侧抓；
+  超过 2 KiB 的帧标 `trunc=1`。
+- **没有 `# end_...` footer 的文件 = 不完整**（崩溃 / 收尸失败 / 写盘失败），
+  不能用来判 PASS。
+
+#### 命名与生命周期
+
+- 同一 `kshell_log.target_uuid` 卷、同一日志目录，和 `kshell_log_<salt>.txt`
+  做兄弟文件；**不新增配置键、不新增卷**。
+- `<salt>` 用 kshell_log 的 boot salt；`<run>` 是 boot 内递增的本次测试序号。
+- 文件名全部 ASCII：`r8169_<salt>_r<run>_rx0_ipv4.txt` 等四个。
+- `kshell_log` 非 READY 时：`log=disabled(<reason>)`，不建文件、不报错；
+  屏幕/kshell_log 只留 sample 与 counters。
+- 写盘失败：该文件标记 `sink=io_error`，后续不再尝试；测试继续跑，
+  footer 不写，summary 里明确报出来。
+
+#### 写入方式与崩溃语义
+
+- `open → lseek(end) → write → close`，每块提交。原因：
+  `ravenfs_entity_t::open()` 对同一 inode 已有句柄返回 `-RC_ERR_BUSY`；
+  `close()` 才是 inode 唯一提交点。短块提交 = 崩溃最多丢最后一个未提交块，
+  也不需要在 `shutdown` 时额外处理未关闭句柄。
+- 代价：每个 drain tick 每文件一次 open/close。本测试帧率下可接受；
+  将来压测再改常驻句柄 + 周期 commit（另一个决策）。
+
+#### 为什么不用 `exec_log_slice`
+
+1. 它的头注写明「单线程 by construction；禁止在其它线程触碰；要跨线程传递
+   请先落持久层记录」——订阅者写、kshell 读，正是它明确禁止的用法。
+2. 构造/析构/`reset()` 私有，`friend` 只有 `kshell_v2`；r8169 层造不出四个实例。
+3. `print()` 每条一次 `operator new` + `vprintkv2`，单条上限 1024 B；
+   在订阅者热路径里逐帧分配会污染延迟测量、放大已归档的 16 B/alloc 漂移，
+   且链表无上限。全帧 hex（>1024 B）也放不进一条。
+
+`exec_log_slice` 继续只做它该做的事：`interrupt_test` 的摘要/sample 写进
+handler 的 `out`，进 kshell_log；不跨线程。
 
 ---
 
@@ -812,8 +920,9 @@ tx seq=17 len=1518 desc=17 st=OWN=0 head=... hash=8f3c1a2e ktime=18415002 submit
 | `tx_channel::ring_lock` | spinlock | `cur/dirty/描述符/token/free_bufs` | 独立；出锁后才 block |
 | `tx_channel::waitq.lock` | `locked_list` | TX 等待者 | 调度链：`locked_list > task_lock > sched_lock` |
 | `rx_waitq.lock` | `locked_list` | rx_worker 等待者 | 同上 |
-| `l2.lock` | spinlock | L2 ring + `publish_seq` | 独立；出锁后才 flush |
 | `l2.waitq.lock` | `locked_list` | RX subscriber 等待者 | 同上 |
+| `l2.ring` | **无锁**（单生产者 + 槽 stamp） | 事件槽 / `published` | 不参与锁序；生产者在 release 后才唤醒 |
+| `rx_text_ring[i]` | **无锁**（SPSC） | 文本行 / `head-tail` | 不参与锁序；生产者在 release 后才可见 |
 | `board.log_lock` | spinlock | 日志环 | 最低；不得在其它 r8169 锁内获取 |
 
 硬规则：锁内不睡眠、不 `bq_flush_pending`、不 printk、不分配；
@@ -1015,13 +1124,13 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 
 ## 13. 里程碑阶梯（每跳可编译 + TCG `RESULT=KSHELL`）
 
-> **设计方 2026-11-08 划定（M1 边界）**：M1 **不唤起任何 TX / RX 线程组**，
-> 只验证 `RX ISR → rx_worker → kshell_log` 这一条链，把「中断投递 +
-> worker 生命周期 + 描述符回收 + 日志通路」单独证明。
-> L2 事件环、订阅者、TX channel 与线程组整体后移到 M2。
+> **设计方 2026-11-08 划定（M1a / M1b 边界）**：先把 L2 事件环 + 四个
+> RX 订阅者 + 每类文本日志单独做成一跳（M1a，仍用软件 `worker kick`），
+> 再把 ISR 门铃接上同一套订阅者（M1b）。两步都不唤起 TX 组。
 >
-> 理由：一次只引入**一类**新机制（中断 / 线程 / 并发组），失败时能立刻定位到层；
-> 把「路径通不通」和「并发编排对不对」两个变量拆开验。
+> 理由：一次只引入**一类**新机制（发布/订阅 / 中断 / 并发编排），失败时能
+> 立刻定位到层；把「路径通不通」「中断通不通」「并发编排对不对」拆开验。
+> TX channel 与 TX submitter 后移 M2.2。
 
 | 里程碑 | 内容 | 新增机制 | 判据 |
 |---|---|---|---|
@@ -1030,9 +1139,10 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | **M0.2** | `online/offline` 骨架，`init_interrupts=false` | 状态机 + 生命周期 | ✅ 2026-11-08（编译 + TCG；实机幂等待跑） |
 | **M0.3** | MSI-X 管线：表映射 / entry 编程 / 向量申请释放 | MSI-X | ✅ 2026-11-08（编译 + TCG + 宿主单测 + **实机 PASS**） |
 | **M0.4** | `rx_worker` 骨架（软件踢，无中断） | 线程 + 唤醒 + 收尸 | ✅ 2026-11-08（编译 + TCG + **实机 PASS**） |
-| **M1** | **RX 中断闭环 → `rx_worker` → L0 日志**（本跳目标） | 中断 + 线程联动 | 见 §13.6 |
+| **M1a** | **L2 事件环 + 四个 RX 订阅者 + 每类文本日志**（软件踢，无中断） | publish/subscribe + 四类过滤 + 文本环 | 见 §13.5a |
+| **M1b** | **RX 中断闭环**：ISR 门铃接上 M1a 的同一套订阅者 | 中断 + 线程联动 | 见 §13.6 |
 | **M1.1** | 异常路径：阶段超时 / abort / `offline_quiesce` | 故障注入 | 人为卡死能 1 s 内收场 |
-| **M2.1** | L2 事件环 + 订阅者（仍无 TX） | publish/subscribe | 订阅者 `lost=0`、序号连续 |
+| **M2.1** | 订阅者扩展（按类型队列 / 更大规模；仍无 TX） | demux / 压测 | 扩展后 `lost=0`、序号连续 |
 | **M2.2** | `tx_channel`（token / 环满谓词 / 帧池）+ TX submitter | 提交-完成 rendezvous | 宿主 token 单测 + TCG |
 | **M2.3** | ISR 完成扫描 + N×M 混合压测 + 与对端对账 | 并发编排 | §10.2 全项对上 |
 | **M3** | 长稳 + `real_mechain_test` 报告 + 文档升 spec | — | 真机长跑无 PANIC |
@@ -1178,7 +1288,100 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
   - 报告与原始日志：`real_mechain_test` `6cff855`
     （`logs/20261108-1609_lpvice_m04_board_worker.md`）。
 
-### 13.5 M1 — RX 中断闭环（本跳目标）
+### 13.5a M1a — L2 事件环 + 四个 RX 订阅者（软件踢，无中断）
+
+> 设计方 2026-11-08 拍板：`rx_worker` 已实机验证，下一跳先上线
+> RX_subscribers 组线程，按 EtherType 各订阅一类，四个刚好：
+> IPv4 `0x0800` / IPv6 `0x86DD` / ARP `0x0806` / SpDB `0x88B5`。
+> 仍用 `worker kick` 喂，不接中断；中断留给 M1b。
+
+#### 组成
+
+| 环节 | 来源 / 新增 |
+|---|---|
+| `bring_up` / `online` / `rx_worker` | M0.1–M0.4 |
+| L2 事件环 | 新增 `kernel/r8169_kernel_l2.{h,cpp}` |
+| 四个订阅者 + 文本环 | 新增 `kernel/r8169_kernel_rx_sub.{h,cpp}` |
+| 每类文本落盘 | 新增 `kernel/r8169_kernel_rxlog.{h,cpp}` + 日志层的 aux 文本 API（§10.3） |
+| `r8169 sub` 命令面 | 新增（手动节拍，见下） |
+
+#### 数据流
+
+```
+rx_worker（唯一描述符消费者）
+  poll → 严格校验（FS/LS、RxRES/RxCRC/RxRUNT/RxRWT==0、len 范围）
+       → 去 FCS → 分类 EtherType（含一层 VLAN）
+       → FNV-1a 32 + head 16B + 帧尾测试头
+       → 写 L2 槽（seq / stamp）→ published++
+  poll 返回后：锁内 bq_pop_all(l2.waitq) → 出锁 bq_flush_pending
+
+subscriber[i]（四个固定过滤器）
+  block_if_equal(&l2.waitq, &published, cursor, wait_other)
+  醒来按 cursor 批量读；落后超过环深 → 跳到最旧可用项 + lost++
+  EtherType == filter → vprintkv2 一行 → rx_text_ring[i]
+  cursor += n
+```
+
+- L2 是**单生产者 + 多消费者**；每个订阅者独立 cursor，慢订阅者只丢自己的；
+- L2 不做协议过滤：四个订阅者都看同一份事件流，各自按 EtherType 过滤；
+  四类互斥，所以每帧只会进一个文件；
+- `other`（非四类）由 worker 计数，不写文件；
+- VLAN：外层 `0x8100/0x88A8` 时取内层 EtherType，日志记 `vlan=<tci>`。
+
+#### 命令面（手动节拍）
+
+> 设计方 2026-11-08：先用手动子命令，不上自动 `interrupt_test` 编排——
+> 这样才能自由控制“对端什么时候发、本端什么时候踢”。
+
+```
+r8169 online <BDF>
+r8169 board on
+r8169 worker start
+r8169 sub start          # 起四个订阅者；写文件头（日志卷 READY 时）
+（对端按四类发帧）
+r8169 worker kick        # 视需要多次；一次 drain 最多 256 描述符
+r8169 sub stats          # drain 文本环 → 文件，打 per-class counters
+r8169 sub stop           # stop 谓词++ → pop/flush → 收尸 → 最后 drain → footer
+r8169 worker stop
+r8169 board dump
+r8169 board off
+r8169 offline
+```
+
+- `sub start` 要求 `worker` 已启动；重复 start 拒绝；
+- `worker stop` 在订阅者活着时拒绝（先 `sub stop`）；
+- `board off` 在 worker 或订阅者活着时拒绝；
+- `offline` 顺序：先停订阅者 → 停 worker → 拆 MSI-X → 还环；
+- 四个过滤器是编译期常量，不加命令参数。
+
+#### 验收判据
+
+1. 四个订阅者 spawn 成功，`ready=1`；重复 `sub start` 被拒；
+2. `worker_rounds == kick 次数`；
+3. 每类 `matched` == 对端该类发送数（测试窗口内）；`sum(matched) + other == published`；
+4. 低速率下每类 `logged == matched`、`lost=0`、`torn=0`；环满时 `dropped` 明确计数；
+5. 四个文件都有 header 与 footer；`n` 连续；逐帧 `len/head/hash/i` 与对端日志对上；
+6. `sub stop` 四个线程 1 s 内全部收尸；`offline` 收尾 `live=0/0`；
+7. TCG `RESULT=KSHELL`；无日志卷时 `log=disabled`，但 counters 与 sample 仍可判路径；
+8. 全程**未** spawn TX 组；只有四个固定 RX 订阅者。
+
+#### 不做
+
+- ISR / 门铃（M1b）；TX channel / submitter（M2.2）；完整帧池/refcount；
+- 每类型队列 demux（M2.1 再议）；自动 `interrupt_test` 编排（M1c）。
+
+#### 分笔落地（每笔可编译 + TCG）
+
+| 笔 | 内容 | 判据 |
+|---|---|---|
+| 1 | L2 事件环 + worker 发布；`board dump` 显示 `published` | 编译 + TCG；`board dump` 计数 |
+| 2 | 四个订阅者 + 文本环 + `sub start/stats/stop`（先只上屏/样本） | 编译 + TCG + 实机 counters |
+| 3 | aux 文本落盘 + 四个 `.txt` + header/footer + 每类首帧 capture | 编译 + TCG（无卷降级）+ 实机文件对账 |
+
+> 每笔单独 commit；第 1 笔不引入任何线程，第 2 笔不引入任何文件 I/O，
+> 第 3 笔才把 FS 接进来——失败时能立刻定位到“发布/订阅”还是“落盘”。
+
+### 13.5 M1b — RX 中断闭环（在 M1a 之上接 ISR）
 
 组成（全部是前面里程碑的拼装，不引入新机制）：
 
@@ -1188,58 +1391,65 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 | `online/offline` 状态机 | M0.2（本跳把 `init_interrupts=true` 接上） |
 | MSI-X 表 + 向量 | M0.3 |
 | `rx_worker` 生命周期 | M0.4 |
+| L2 事件环 + 四个订阅者 + 文本日志 | M1a |
 | ISR 门铃 + 唤醒 | 新增（唯一新代码，见 §5.1） |
-| L0 帧级日志 | §10.1 |
 
 - `online(init_interrupts=true)`：`bring_up()` → MSI-X → spawn `rx_worker`
   → ARM（**只放开 RX 相关事件位**，TX 侧保持 mask）。
 - ISR 只做门铃：读 `IntrStatus` → 写回清 → mask RX 源 → `rx_wake_seq++`
   → 唤醒；不做任何收包、不打印、不分配。
-- `rx_worker`：drain → 每帧出 L0 行（§10.1）→ 归还描述符 → 重开 RX mask。
-- kshell：supervise，`drain_board_log(out)` 把环搬进 `exec_log_slice`，
-  按 §9.1 预算判超时，结束走 `offline()`。
-- **本跳的「消费者」就是日志环**：L2 事件环不实现。M2.1 再把 L2 插在
-  `rx_worker` 的 drain 出口上，届时「写日志」退化成订阅者之一的观测点——
-  接缝位置现在就定死，M2 不许改 drain 的上游语义。
+- `rx_worker`：drain → 严格化 → 发布 L2 → 归还描述符 → 重开 RX mask。
+- **M1a 已实现 L2 + 四个订阅者；M1b 只把 `worker kick` 换成 ISR 门铃，
+  订阅者 / 文本环 / 落盘一行不改。** 这样失败时只可能是 ISR/掩码，
+  不会是发布/订阅/日志。
 
-### 13.6 M1 验收判据（缺一不算过）
+### 13.6 M1b 验收判据（缺一不算过）
 
-1. 对端（PSLaptop）按类发 B/L/J 各若干帧；
-2. 每帧 L0 行的 `seq / len / 头 16B / hash` 与对端日志**逐项对上**（§10.2）；
-3. RMON rx 增量 == L0 行数（第三方证人，§10.2）；
+> M1b 是“M1a 的四类订阅路径 + ISR 门铃”。M1a 的 per-class 对账判据
+> （§13.5a 第 1–8 条）继续有效；本表只列 ISR 新增项。
+
+1. 对端（PSLaptop）按 EtherType 发 IPv4 / IPv6 / ARP / SpDB 各若干帧；
+2. 每帧 L0 行的 `seq / len / 头 16B / hash / i` 与对端日志**逐项对上**（§10.2）；
+3. RMON rx 增量 == L0 行数 + `other`（第三方证人，§10.2）；
 4. `isr_count>0`、`rx_irq_count>0`；spurious 只报告不判负；
-5. `rx_worker` 收尸成功，`offline()` 后 clean 计数归零；
+5. `rx_worker` 与四个订阅者全部收尸成功，`offline()` 后 clean 计数归零；
 6. TCG `RESULT=KSHELL`，实机无 PANIC、无 UAF；
-7. 全程**未** spawn 任何 TX/RX 组，`nm` 证明 TX channel 与 L2 符号未被引用。
+7. 全程**未** spawn TX 组；`nm` 证明 TX channel 符号未被引用（RX 订阅者是
+   M1a 的固定四个，不算“组”）。
 
 ### 13.7 命令面与开关
 
-`r8169 interrupt_test <BDF>` 保持唯一参数。M1 形态由编译期常量决定，
-不新增子命令、不加运行时开关：
+`r8169 interrupt_test <BDF>` 保持唯一参数。M1a/M1b 阶段先用手动子命令
+（`online / board / worker / sub`）控制节拍；自动编排是 M1c。
+
+M1c 的 `interrupt_test` 形态由编译期常量决定，不新增运行时开关：
 
 ```cpp
 constexpr bool kEnableTxGroups        = false;  // M2.2 打开
-constexpr bool kEnableRxSubscribers   = false;  // M2.1 打开
-constexpr bool kEnableL2Ring          = false;  // M2.1 打开
+constexpr bool kEnableRxSubscribers   = true;   // M1a 起打开
+constexpr bool kEnableL2Ring          = true;   // M1a 起打开
 ```
 
-M1 的 `interrupt_test` = §4.2 流程里 spawn 两组的步骤被编译期裁掉，
-supervise 循环只盯 `rx_worker` 与日志环。
+M1a/M1b 不开 TX 组；`interrupt_test` 自动编排（spawn/stop/reap/supervise）
+留到 M1c，届时复用同一套 `sub` 实现，只加阶段预算与 verdict。
 
 ---
 
 ## 14. 需要设计方拍板的点
 
-> **已定（2026-11-08）**：M1 不唤起任何 TX/RX 组，只验证
-> `RX ISR → rx_worker → kshell_log`；L2、订阅者、TX 组后移 M2（§13）。
-> 因此原第 3、5 条（组大小、TX 帧池）**顺延到 M2.2 再定**，本跳不阻塞。
+> **已定（2026-11-08）**：M1 拆成 **M1a**（L2 事件环 + 四个 RX 订阅者 +
+> 每类文本日志，仍用软件踢）与 **M1b**（ISR 门铃接上同一套订阅者）。
+> M1a 的日志容器用定长文本环（§10.3），**不用 `exec_log_slice`**；
+> 命令面先用手动 `r8169 sub` 子命令，自动 `interrupt_test` 编排留 M1c。
+> M1a/M1b 不唤起 TX 组；TX 帧池顺延 M2.2。
 
 1. `online/offline` 放 kshell 线程、接受 bring-up 不在 kshell 超时保护内，是否确认？
 2. `rx_worker` 由 `online(init_interrupts=true)` spawn、`offline` 按 `intr_active`
    叫停，是否确认？
-3. ~~组默认 `1 TX + 1 RX`~~ —— 顺延到 M2.2（M1 无组）。
+3. ~~组默认 `1 TX + 1 RX`~~ —— M1a/M1b 只有四个固定 RX 订阅者，
+   无 TX 组；TX 帧池顺延到 M2.2。
 4. L2 事件只带「元数据 + 前 64 B 帧头快照」，完整帧池/refcount 留到下一跳，
-   是否接受？（M2.1 落地，本跳不用）
+   是否接受？（**M1a 落地**；全帧只抓每类首帧，见 §10.3）
 5. ~~TX 帧缓冲池 `kTxBufCount`~~ —— 顺延到 M2.2。
 6. 阶段预算表（§9.1）是否按这个数值？
 7. 收尸失败走 `offline_quiesce`（停 MAC/mask，不释放环），是否认可？
@@ -1254,12 +1464,19 @@ supervise 循环只盯 `rx_worker` 与日志环。
     **（已定：2026-11-08 落地并提交 `0dc119e`，本条转为记录）**
 11. `poll_test` 的 bring-up 序列是否先抽成共享 `r8169_bring_up()`（纯搬家，
     不改行为），作为隔离基座的第 0 跳？
-12. §10.1 / §10.2 的取证口径已定（L0 恒开 + 头 8 帧全文 + 触发式全文、
-    内容对账、RMON 作第三方证人、offload 全程关）。剩一个小子项：
-    对端脚本的 hash 用 FNV-1a 32 还是 CRC32，**按 PSLaptop 脚本现有实现跟**。
-13. §13 的里程碑阶梯（M0.1 → M0.4 → M1 → M1.1 → M2.x → M3）是否认可？
-    特别是 M0.3（MSI-X 管线单列，不接事件源）与 M0.4（worker 先由软件踢）
-    这两个「半成品就验收」的切法。
+12. §10.1 / §10.2 的取证口径已定（L0 恒开 + 每类首帧全文、内容对账、
+    RMON 作第三方证人、offload 全程关）。hash 项**已定：FNV-1a 32**
+    覆盖整帧 `[0, len_without_fcs)`，对端脚本同实现（`spdb_tx.py` 需补）。
+13. §13 的里程碑阶梯已改为 M0.1 → M0.4 → **M1a** → **M1b** → M1.1 →
+    M2.x → M3；M0.3（MSI-X 单列）与 M0.4（worker 先软件踢）的切法保留。
+14. 四个订阅者固定为 IPv4/IPv6/ARP/SpDB，编译期常量，不加命令参数
+    —— **已定（2026-11-08）**。
+15. 文本环容量/行宽（128 × 224 B）与文件名
+    `r8169_<salt>_r<run>_rx<i>_<class>.txt` —— **已定（2026-11-08）**，
+    实机后可调常量，不改命令面。
+16. 对端帧尾测试头（`magic "RXT1"` + `run_id` + 序号）与“帧长 ≥ 60 B，
+    不依赖网卡补 padding” —— 待对端脚本确认；`spdb_tx.py` 目前没有
+    hash，也没有这个尾头，需要在 `real_mechain_test` 侧补。
 
 ---
 
