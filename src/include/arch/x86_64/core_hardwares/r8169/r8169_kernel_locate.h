@@ -42,6 +42,10 @@ struct kernel_device {
     // 该 function 的 4 KiB ECAM 页（global_container 持有映射，本对象只借用）
     volatile uint8_t* config = nullptr;
 
+    // 本次 locate 是否临时打开了 Command.MEM（固件/PXE 可能留 0）。
+    // 为真时 kernel_release 会写回 command（进入 locate 时的值）。
+    bool opened_mse = false;
+
     // 选中的寄存器窗口
     int      window_bar = -1;
     uint64_t window_pa = 0;
@@ -53,6 +57,10 @@ struct kernel_device {
 
 /**
  * 定位 BDF 指向的 type-0 设备，探测 BAR 版面并映射第一个可用的内存 BAR。
+ *
+ * 若进入时 Command.MEM 为 0（固件/PXE 关了解码），本函数会临时置上并回读确认，
+ * 否则 BAR 读全是 0xffffffff（真机首跑踩过）。该位的恢复由 `kernel_release`
+ * 负责写回进入时的 `command`；命令层收尾仍会再写一次真正的 pci_cmd_orig。
  *
  * @return 0 = 成功（`out->has_window()` 为真）；非 0 = SRC_LOC()。
  *         失败时已通过 platform 打过原因，`out` 保留已探测到的证据。
@@ -67,6 +75,7 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
                          kernel_device* out);
 
 /// 解除窗口映射并清空窗口字段（幂等；不释放 ECAM，它归 global_container）。
+/// 若 locate 临时打开过 Command.MEM，会写回进入 locate 时的 Command 值。
 void kernel_release(platform& plat, kernel_device* d);
 
 }  // namespace r8169

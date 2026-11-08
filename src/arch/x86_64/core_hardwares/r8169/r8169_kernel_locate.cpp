@@ -24,6 +24,16 @@ constexpr uint16_t kOffSubClass  = 0x0A;
 constexpr uint16_t kOffBaseClass = 0x0B;
 constexpr uint16_t kOffSubsysVen = 0x2C;
 constexpr uint16_t kOffSubsysDev = 0x2E;
+constexpr uint16_t kCmdMemorySpace = 0x0002u;
+
+/// 把 locate 临时打开的 MEM 解码写回原值（早退/释放共用；幂等）。
+void restore_command(const pcie_cfg::bdf_t& bdf, kernel_device* d)
+{
+    if (d == nullptr || !d->opened_mse)
+        return;
+    (void)pcie_cfg::write16(bdf, kOffCommand, d->command);
+    d->opened_mse = false;
+}
 
 const char* bar_kind_name(pcie_type0::bar_kind kind)
 {
@@ -77,6 +87,25 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
 
     // ③ BAR 版面（probe 契约见 pcie_type0_bars.h）
     out->config = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(cfg_va));
+
+    // ②' 打开 Command.MEM。固件/PXE 可能把解码全关（真机首次跑就是 cmd=0x0000），
+    //     此时 BAR 仍在、但任何 MMIO 读都是 0xffffffff —— 后面读 TxConfig 会得到
+    //     假 XID。init 的 open_window 会做这一步，kernel 侧不能省。
+    if ((out->command & kCmdMemorySpace) == 0) {
+        const uint16_t want = (uint16_t)(out->command | kCmdMemorySpace);
+        if (!pcie_cfg::write16(bdf, kOffCommand, want) ||
+            (pcie_cfg::read16(bdf, kOffCommand) & kCmdMemorySpace) == 0) {
+            plat.log(log_level::error,
+                     "locate: cannot enable Command.Memory (cmd=0x%04x)",
+                     (unsigned)out->command);
+            return SRC_LOC();
+        }
+        out->opened_mse = true;
+        plat.log(log_level::info,
+                 "locate: Command.Memory was off (cmd=0x%04x) -> enabled for BAR access",
+                 (unsigned)out->command);
+    }
+
     const loc_code_t probe_rc = pcie_type0::probe(out->config, &out->bars);
     if (probe_rc != 0) {
         plat.log(log_level::error,
@@ -84,6 +113,7 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
                  (unsigned)out->bars.header_type,
                  (unsigned)out->bars.command_before,
                  (unsigned)out->bars.command_after);
+        restore_command(bdf, out);
         return probe_rc;
     }
 
@@ -102,6 +132,7 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
     if (idx < 0 || idx >= 6) {
         plat.log(log_level::error,
                  "locate: no valid && assigned memory BAR (only I/O or unassigned)");
+        restore_command(bdf, out);
         return SRC_LOC();
     }
 
@@ -111,6 +142,7 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
         plat.log(log_level::error,
                  "locate: map_mmio failed bar=%d base=0x%lx size=0x%lx",
                  idx, (unsigned long)b.base, (unsigned long)b.size);
+        restore_command(bdf, out);
         return SRC_LOC();
     }
 
@@ -148,6 +180,7 @@ void kernel_release(platform& plat, kernel_device* d)
     d->window_bar = -1;
     d->window_pa = 0;
     d->window_bytes = 0;
+    restore_command(d->bdf, d);
 }
 
 }  // namespace r8169

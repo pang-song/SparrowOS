@@ -621,9 +621,6 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
     if (scratch.valid()) plat.dma_free(scratch);
     if (rmon.valid()) plat.dma_free(rmon);
 
-    // pci_cmd_orig 最后写一次：tx_release 写回的是构造值，中间可能被改过
-    (void)pcie_cfg::write16(bdf, 0x04, pci_cmd_orig);
-
     if (touched && dev.bar != nullptr) {
         off_chipcmd = ctl.r8(R::ChipCmd);
         off_phystatus = ctl.r8(R::PHYstatus);
@@ -632,7 +629,10 @@ bool poll_test(r8169::kernel_platform& plat, const pcie_cfg::bdf_t& bdf)
         off_intrstatus = ctl.r16(R::IntrStatus);
     }
 
+    // 解映射在前：kernel_release 会写回 locate 进入时的 Command（含它临时打开的
+    // MEM 位），随后我们再写 pci_cmd_orig —— 保证"最后写的是固件原值"。
     r8169::kernel_release(plat, &dev);
+    (void)pcie_cfg::write16(bdf, 0x04, pci_cmd_orig);
 
     const bool clean = plat.clean();
     const r8169::kernel_platform::resource_stats& rs = plat.resources();
