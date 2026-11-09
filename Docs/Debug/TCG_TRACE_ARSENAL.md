@@ -4,6 +4,9 @@
 > 任何"随机/竞态/风暴"类问题都先来这里取武器。具体 bug 的战报另开文档
 > （如 `Docs/Debug/WRAITH/WRAITH.md`），只引用本文档，不复制武器库。
 > **建立**：2026-09-15。**配套代码**：`Tools/tcg-trace/`。
+> **边界**：本文只管**抓样本**（产出 `.trace` / `.serial` / `.vmcore`）。
+> 拿到 dump 之后的**离线打捞**（阶段 DAG / `facts.json` / 判据 / 报告骨架）
+> 在 `Docs/Postmortem/`，这里不复制其内容。
 
 > ## ⚠️ 权威声明（强一致 · 交接用）
 > 本文档是 TCG+trace 取证工具集的 **唯一权威**。`Tools/tcg-trace/README.md` 只是

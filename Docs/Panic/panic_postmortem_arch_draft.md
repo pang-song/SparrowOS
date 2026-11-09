@@ -284,6 +284,10 @@ gdb 会按寄存器结构解析并报错）。布局用 `static_assert` 双向�
 
 ## 7. 离线取证链
 
+> **边界**：本节只说明"生产者交出了什么、消费端大致怎么用"。
+> **离线分析工具集**（阶段划分 / `facts.json` 契约 / 判据 / 报告骨架）的唯一权威是
+> `Docs/Postmortem/postmortem_automation_draft.md`，本节不复制其内容。
+
 | 步骤 | 工具 | 产出 |
 |---|---|---|
 | 1. 体检 | `Tools/vmcore-inspect/` | 是否完整/自洽、note 全字段、4 段是否 in_dump |
@@ -292,9 +296,12 @@ gdb 会按寄存器结构解析并报错）。布局用 `static_assert` 双向�
 | 4. PT 解码 | （本轮临时工具，见 §8） | 每核指令流 |
 | 5. 栈回溯 | 返回地址集合扫描 / 以后做 `Tools/panic-unwind/` | 调用链 |
 
-**镜像必须对得上**：note 里没有 build-id，目前靠 `.text` 字节比对（dump 里
-`paddr = kintervals[TEXT].ppn<<12` 与 ELF 的 `.text` 首 64 B 相同）确认。这是欠账，
-见 §9。
+**镜像必须对得上**：note 里**还没有** build-id，目前靠 `.text` 字节比对（dump 里
+`paddr = kintervals[TEXT].ppn<<12` 与 ELF 的 `.text` 首 64 B 相同）确认。
+注：身份指纹已经在运行时闭环——init Phase 3a 把 `NT_GNU_BUILD_ID` + 四段源字节
+FNV 做成资产 `kernel_build_id_struct blob 0x70`（`abi/kernel_identity.h`），
+kernel 认领到 `.bss` 的 `g_kernel_identity`；**但 note desc 里还没有它**，
+所以"dump 自带身份"这条路仍是欠账（见 `Docs/Postmortem/` §6 欠账 1）。
 
 ---
 
