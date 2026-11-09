@@ -236,11 +236,16 @@ triage（便宜，且可能一票否决）：
 | `seg_fnv64[4]`（四段**源字节** FNV-1a） | init 真的把**这些字节**搬进了内存 | 对"重编只改调试信息"不误杀 |
 | `image_bytes` | 与 initramfs 条目长度对账（可能含尾部对齐填充，**不作硬判据**） | — |
 
-来源：`kernel_identity_t`（`src/include/abi/kernel_identity.h`），init Phase 3a
-从 kimg 抄出、登记为资产 `"kernel_build_id_struct blob 0x70"`，kernel 再拷进
-`.bss`（`g_kernel_identity`）。**为什么不靠 kimg 或 PT_NOTE 现读**：
-build-id 在 PT_NOTE 段、不是 PT_LOAD，init 只搬四段的话它永远进不了 DRAM；
-kimg 是 `kernel_file_property`，panic 的页框回收表里有它（只是排最后）。
+来源：`kernel_identity_t`（`src/include/abi/kernel_identity.h`）。init Phase 3a
+在加载 kernel.elf 时从 kimg 抄出（PT_NOTE 里的 build-id + 边拷段边算的四段源字节
+FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原样搬进
+`panic_bbs_t.kernel_id`（bbs v11）；转储时原样搬进 note 的 `kernel_id` 字段
+（note v2，descsz 288）。
+
+**不再存在循环依赖**：早先身份只在 `.bss` 的 `g_kernel_identity` 里，`gate A` 要读它
+就得先有符号、先有一份 kernel.elf——而"这份 elf 对不对"正是要回答的问题。身份进 note
+之后，`gate A` 完全不依赖符号。v1 老 dump（descsz 176）没有该字段，如实降级为
+"身份未知"，不许拿 `.text` 前 64 B 猜出来的结果冒充。
 
 ### 4.2 判读矩阵（不要压成一个布尔）
 
@@ -280,7 +285,8 @@ kimg 是 `kernel_file_property`，panic 的页框回收表里有它（只是排�
 
 | # | 欠账 | 影响 | 出路 |
 |---|---|---|---|
-| 1 | note desc 只有 176 B，没有身份字段 | 真机 dump 拿不到 `build_id`，只能靠 `.text` 头 64 B 瞎猜 | desc **尾部追加** → 208 B；`descsz` 即版本号，旧 dump 仍可解析 |
+| ~~1~~ | ~~note desc 只有 176 B，没有身份字段~~ **（2026-11-09 已修）** | 已消除：真机 dump 可直接读 `build_id`，`gate A` 不再依赖符号 | note v2：desc 176 → **288**，尾部追加 `kernel_identity_t`；`descsz` 即版本号，v1 老 dump 仍可解析并按"身份未知"降级。链路：phase_3a 资产 → `panic_bbs_t.kernel_id`（bbs v11）→ `note.kernel_id`，全程原样搬运不重算 |
+| 1b | 网络 dump 的 `spdb::md::note` 仍是 176 B 的 v1 子集 | r8169 网络转储拿不到身份，只剩四段与拓扑 | 线格式扩展成 v2（payload 176→288），与 `SparrowOS_note_struct_t` 同步——**独立一笔**（协议载荷尺寸变化，不与本笔混） |
 | 2 | `vmcore-mkcore.py` 的 V→P 取自串口 `[assets_remap]` 行 | 多条资产区间重叠时"第一个命中"会选错段：实测把 `kspace_up_half` 解到错误 PA，产出的 core 是**空的**（`LOAD=0`） | (a) 取"覆盖该地址的最小段"（一行）；(b) 加 `--from-note` 走 `kintervals`（治本，也是真机唯一可行路径） |
 | 3 | `kernel.elf` 无 `.eh_frame` | 做不了真 unwind | 放回 `.eh_frame` 或开 `-fno-omit-frame-pointer`（需拍板） |
 | 4 | 用户态多根未支持 | 用户线程栈不可读 | 按 task 的 CR3 各自建根（成本高，先判死） |
@@ -295,6 +301,7 @@ kimg 是 `kernel_file_property`，panic 的页框回收表里有它（只是排�
 |---|---|---|
 | 宿主单测 | `facts.json` 解析 / 2×2 判读 / 时间线合并 | `src/tests/` 全绿 |
 | TCG | `--dump-always --mkcore` 抓一份 KSHELL 态 dump | stage 0/1/2/3/5 全 `ok`；gdb 能读 `.bss` 全局 |
+| TCG | 启动日志（前日志时代） | 三处 `kernel identity` 行的 `build_id` 与 `readelf -n kernel.elf` 逐字节一致：`Phase 3a`（init 加载时）、`panic_prepare ... handed=yes`（bbs 交接）、`[self_introspection]`（kernel.elf 自述） |
 | TCG | 故意把 `--elf` 换成另一份 kernel.elf | gate B 拒跑；`--allow-mismatch` 出报告且带水印 |
 | 真机 | 一份真 panic dump | stage 0 三判据全绿；stage 2 三源对上；报告能让第二个人复核 |
 | 真机 | 老 dump（note 176 B，无身份字段） | 不报错，走"降级：身份未知"路径 |

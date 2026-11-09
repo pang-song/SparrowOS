@@ -265,7 +265,10 @@ IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 16 MiB 堆 → MMU 
 
 ---
 
-## 6. note ABI（`src/include/abi/sparrowos_vmcore.h`，176 B）
+## 6. note ABI（`src/include/abi/sparrowos_vmcore.h`，288 B；v1 = 176 B）
+
+`descsz` 就是版本号：176 = v1（无身份字段），288 = v2（尾部追加 `kernel_id`）。
+读取方对两个尺寸都要能吃；v1 读进来 `kernel_id` 全零 → 按"身份未知"降级。
 
 | 字段 | 含义 |
 |---|---|
@@ -276,6 +279,16 @@ IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 16 MiB 堆 → MMU 
 | `executor_x2apic_id` | 执行转储的处理器（= 吹哨核，bbs 交接） |
 | `GS_complex_base` | GS 复合体物理基址 |
 | `kintervals[4]` | kernel .text/.data/.rodata/.bss 的 v↔p |
+| `kernel_id`（v2） | `kernel_identity_t`：build_id + 四段源字节 FNV-1a + image_bytes |
+
+`kernel_id` 的来源链是**一路原样搬运、从不重算**：
+`phase_3a`（加载 kernel.elf 时从 kimg 读 PT_NOTE / 边拷段边算 FNV）
+→ 资产 `kernel_build_id_struct blob 0x70` → `phase_4` 搬进 `panic_bbs_t.kernel_id`（bbs v11）
+→ 转储时搬进 `note.kernel_id`。
+
+为什么必须进 note：要读 `.bss` 的 `g_kernel_identity` 得先知道符号地址，也就得先有一份
+kernel.elf——而"这份 elf 对不对"正是要回答的问题，**循环依赖**。身份进 note 之后，
+离线工具不依赖任何符号就能拿到 build_id，再用它去校验候选 elf。
 
 owner `"SPARROW"`、type `"SPMD"`（**不能写 1**：CORE 命名空间里 1 = NT_PRSTATUS，
 gdb 会按寄存器结构解析并报错）。布局用 `static_assert` 双向钉死。
@@ -296,8 +309,9 @@ gdb 会按寄存器结构解析并报错）。布局用 `static_assert` 双向�
 | 4. PT 解码 | （本轮临时工具，见 §8） | 每核指令流 |
 | 5. 栈回溯 | 返回地址集合扫描 / 以后做 `Tools/panic-unwind/` | 调用链 |
 
-**镜像必须对得上**：note 里**还没有** build-id，目前靠 `.text` 字节比对（dump 里
-`paddr = kintervals[TEXT].ppn<<12` 与 ELF 的 `.text` 首 64 B 相同）确认。
+**镜像必须对得上**：note v2 的 `kernel_id` 直接给出 `build_id` 与四段源字节 FNV-1a，
+离线工具不依赖符号即可认领 kernel.elf（v1 老 dump 没有该字段，只能退化为
+`.text` 首 64 B 字节比对）。判读矩阵见 `Docs/Postmortem/postmortem_automation_draft.md` §4。
 注：身份指纹已经在运行时闭环——init Phase 3a 把 `NT_GNU_BUILD_ID` + 四段源字节
 FNV 做成资产 `kernel_build_id_struct blob 0x70`（`abi/kernel_identity.h`），
 kernel 认领到 `.bss` 的 `g_kernel_identity`；**但 note desc 里还没有它**，
