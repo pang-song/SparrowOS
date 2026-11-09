@@ -155,8 +155,18 @@ loc_code_t tx_setup_check(platform& plat)
     return 0;
 }
 
-loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
-                     tx_cookie* cookie)
+namespace {
+
+/**
+ * 占一张描述符并写入（**不敲门铃**）：`tx_submit` 与 `tx_submit_many` 的公共体。
+ *
+ * 为什么拆出来（2026-11-10）：合并门铃要求"多帧写完才敲一次"，而写描述符这
+ * 60 行是文件头 ① 写死的顺序，复制一份就等于两条实现。这里是**纯搬家**：
+ * 行为与拆分前 `tx_submit` 的前半段逐位一致（含 bad_len / not_contig /
+ * full_waits 计数与失败日志），门铃与 submitted 计数仍留在调用方。
+ */
+loc_code_t tx_submit_one(platform& plat, const void* frame, uint32_t len,
+                         tx_cookie* cookie)
 {
     if (cookie == nullptr || frame == nullptr) {
         plat.log(log_level::error, "tx: submit with null frame/cookie");
@@ -232,8 +242,24 @@ loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
                              task::event_type_t::wait_io);
     }
 
-    // ── 门铃（单帧一次；8168 的"连续提交门铃丢失" quirk 留到高吞吐再补）──
     __atomic_store_n(&g_tx.last_pa, static_cast<uint64_t>(pa), __ATOMIC_RELAXED);
+    return 0;
+}
+
+}  // namespace
+
+loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
+                     tx_cookie* cookie)
+{
+    const loc_code_t rc = tx_submit_one(plat, frame, len, cookie);
+    if (rc != 0)
+        return rc;
+
+    controller* ctl = online_controller();
+    if (ctl == nullptr)   // 刚过 tx_submit_one 里的 tx_setup_check；这里只兜并发 offline
+        return SRC_LOC();
+
+    // ── 门铃（单帧一次；批量路径见 `tx_submit_many`）──
     ctl->w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
     __atomic_add_fetch(&g_tx.submitted, 1ull, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_tx.doorbells, 1ull, __ATOMIC_RELAXED);
