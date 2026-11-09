@@ -5,7 +5,7 @@
 > **性质**：本目录的**唯一权威**——工具集规格、阶段划分、机器可读契约都写在这里。
 > `Tools/postmortem/` 只放实现与薄壳 README，**不复述**判据。
 > **纪律：改工具 ⇒ 同一回合改本文**；两处冲突以本文为准并立刻修正薄壳。
-> **配套代码**：`Tools/postmortem/`（已落地 stage 0）、`Tools/vmcore-inspect/`、
+> **配套代码**：`Tools/postmortem/`（stage 0/1/2/3 已落地，4 为 triage）、`Tools/vmcore-inspect/`、
 > `Tools/tcg-trace/vmcore-mkcore.py`、`Tools/wraith/`、`Tools/tcg-trace/ring-dump.py`。
 
 ---
@@ -69,8 +69,9 @@ Tools/postmortem/
   pm-mkcore.py       vmcore-mkcore.py 的 --from-note 封装（见 §6 欠账 2）
   pm-pt.cpp          libipt 封装：单环全解（**等宿主装 libipt**；triage 不需要
                      libipt，已在 pm-dump 里 —— 它只是读内存）
-  pm-timeline.py     时间线合并骨架：只认事件形状，不认业务（见 §3.5）
-  stage_*.py         各阶段判定（吃 facts.json，各写自己的小 JSON）
+  pm-timeline.py     时间线合并骨架：只认事件形状，不认业务（见 §3.5，未落地）
+  stage_0..4.py      各阶段判定（吃 facts.json，各写自己的小 JSON）
+  selftest.py        宿主自测：用真实 kernel.elf 合成一份匹配转储，跑全链路并断言
   events/            业务自定的事件源适配器（**不在契约内**；附 README 约定）
   render.py          facts.json + stages/*.json → report.md
   facts.schema.json  facts.json 的机器可读契约（schema_version 在此）
