@@ -136,7 +136,11 @@ def main(argv):
     pas[".bss"] = bss_pa
     bss_end = bss_pa + secs[".bss"]["size"]
     bbs_pa = align_up(bss_end, 0x1000)
-    dram_top = bbs_pa + 0x1000
+    # 页表三页：PD / PT / "堆"（槽位数组住在这里 —— 故意不放 .bss，
+    # 这样 stage 2 必须真的走页表才能读到，而不是靠四段贴图蒙对）。
+    ptbl_pa = align_up(bbs_pa + 0x1000, 0x1000)
+    pd_pa, pt_pa, heap_pa = ptbl_pa, ptbl_pa + 0x1000, ptbl_pa + 0x2000
+    dram_top = heap_pa + 0x1000
 
     # ── 四段源字节 FNV（.bss 是 NOBITS，掩码位留 0） ──
     seg_fnv, seg_bytes, mask = [0] * 4, [0] * 4, 0
@@ -193,7 +197,7 @@ def main(argv):
 
     # ── .bss 里的符号与槽位 ──
     bss = bytearray(secs[".bss"]["size"])
-    slots_va = secs[".bss"]["addr"] + 0x100000
+    slots_va = 0xFFFF800002000000      # 四段之外的内核 VA（故意选在 .bss 之外，逼着走页表）
     slot_bytes = bytearray(784 * 4)
     specs = [(0, 0, b""),
              (1, HALTED | GATED, b""),
@@ -215,13 +219,28 @@ def main(argv):
             struct.pack_into("<I", bss, off, val)
         else:
             struct.pack_into("<Q", bss, off, val)
-    off_slots = slots_va - secs[".bss"]["addr"]
-    bss[off_slots:off_slots + len(slot_bytes)] = slot_bytes
+    # 页表：PDPT 住在 .bss 的 kspace_up_half 符号处；PD/PT 指向 ptbl 的两页。
+    #   index = (va - KSPACE_BASE) >> 30 = 0
+    #   PD 索引 = (va >> 21) & 0x1FF = 6 ，PT 索引 = (va >> 12) & 0x1FF = 0
+    kuh_va = syms.get("kspace_up_half")
+    if kuh_va is None:
+        raise SystemExit("elf 里找不到符号 kspace_up_half")
+    pdpt_off = kuh_va - secs[".bss"]["addr"]
+    pdpt = bytearray(4096)
+    pd_idx = (slots_va >> 30) if False else ((slots_va - 0xFFFF800000000000) >> 30)
+    struct.pack_into("<Q", pdpt, pd_idx * 8, pd_pa | 1)
+    bss[pdpt_off:pdpt_off + 4096] = pdpt
+    pd = bytearray(4096)
+    pt = bytearray(4096)
+    pde_i = (slots_va >> 21) & 0x1FF
+    pte_i = (slots_va >> 12) & 0x1FF
+    struct.pack_into("<Q", pd, pde_i * 8, pt_pa | 1)
+    struct.pack_into("<Q", pt, pte_i * 8, heap_pa | 1)
 
     # ── 拼 ELF core ──
     # 每个 PT_LOAD 各自带 p_offset（core dump 不要求段间 offset 连续或同 delta）。
     note_blob = struct.pack("<III", 8, 288, NOTE_TYPE) + OWNER + bytes(note_desc)
-    phnum = 4
+    phnum = 5
     ehdr_sz = 64
     note_off = ehdr_sz + phnum * 56
     data_off = align_up(note_off + len(note_blob), 0x1000)
@@ -231,7 +250,14 @@ def main(argv):
             + raw[secs[".rodata"]["off"]:][:secs[".rodata"]["size"]])
     bss_off = align_up(data_off + len(seg1), 0x1000)
     bbs_off = align_up(bss_off + len(bss), 0x1000)
-    total_bytes = len(seg1) + len(bss) + len(bbs)
+    ptbl_off = align_up(bbs_off + len(bbs), 0x1000)
+    slot_page = bytearray(0x1000)
+    slot_page[:len(slot_bytes)] = slot_bytes
+    if os.environ.get("PM_SELFTEST_DEBUG"):
+        print("[debug] slot_bytes[1568+264]=%d page[1568+264]=%d len=%d"
+              % (slot_bytes[1568 + 264], slot_page[1568 + 264], len(slot_bytes)))
+    ptbl = bytes(pd) + bytes(pt) + bytes(slot_page)
+    total_bytes = len(seg1) + len(bss) + len(bbs) + len(ptbl)
     struct.pack_into("<Q", note_desc, 24, total_bytes)
     note_blob = struct.pack("<III", 8, 288, NOTE_TYPE) + OWNER + bytes(note_desc)
 
@@ -244,6 +270,7 @@ def main(argv):
         ph(PT_LOAD, data_off, text_pa, len(seg1)),
         ph(PT_LOAD, bss_off, bss_pa, len(bss)),
         ph(PT_LOAD, bbs_off, bbs_pa, len(bbs)),
+        ph(PT_LOAD, ptbl_off, pd_pa, len(ptbl)),
     ])
 
     ehdr = bytearray(64)
@@ -263,6 +290,8 @@ def main(argv):
         fp.write(bytes(bss))
         fp.write(b"\x00" * (bbs_off - fp.tell()))
         fp.write(bytes(bbs))
+        fp.write(b"\x00" * (ptbl_off - fp.tell()))
+        fp.write(ptbl)
 
     facts_path = os.path.join(tmp, "facts.json")
     subprocess.run([pm_dump, dump, "--elf", elf_path, "--json", facts_path,

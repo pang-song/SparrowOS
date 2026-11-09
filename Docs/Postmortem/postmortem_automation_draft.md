@@ -145,6 +145,11 @@ g_panic_slots[i].flags          HALTED / FILLED / GATED（单调 OR）
 `flags` 是单调 OR 的位掩码，`HALTED` 是"安全"判据、`FILLED` 是"可读"判据，
 **两者不可混用**（见 `src/include/boot/panic_v2.h`）。
 
+**槽位数组在堆里，不在四段里**（2026-11-09 实测）：`g_panic_slots = new
+panic_cpu_slot[ncpu]`，所以"按 note 的 kintervals 贴图"读不到它 —— 必须先按
+`kspace_up_half` 走一次页表。`pm-dump` 现在两种都试：先四段（快、不用页表），
+再逐页走表；走表失败就如实 `unavailable`，不猜、不跨段拼。
+
 ### 3.2 stage 1：虚拟视角
 
 - 根 = `kspace_up_half`（扁平 PDPTE，17 位索引，1 GiB 粒度）。**这是硬件正在用的

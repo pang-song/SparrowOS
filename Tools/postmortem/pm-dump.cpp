@@ -178,6 +178,54 @@ struct Dump {
         }
         return false;
     }
+    /// 单页翻译：根 = kspace_up_half（扁平 PDPTE，17 位索引，1 GiB 粒度）。
+    bool walk_page(uint64_t pdpt_pa, uint64_t va, uint64_t* pa) const
+    {
+        if (pdpt_pa == 0 || va < 0xFFFF800000000000ULL) return false;
+        const uint64_t idx = (va - 0xFFFF800000000000ULL) >> 30;
+        if (idx >= (256ull * 512)) return false;
+        uint64_t e = 0;
+        if (!read_pa(pdpt_pa + idx * 8, &e, 8) || (e & 1) == 0) return false;
+        if (e & 0x80) { // 1 GiB
+            *pa = (e & 0x000fffffc0000000ULL) | (va & 0x3FFFFFFFULL);
+            return true;
+        }
+        const uint64_t pd = e & 0x000ffffffffff000ULL;
+        const uint64_t di = (va >> 21) & 0x1FF;
+        if (!read_pa(pd + di * 8, &e, 8) || (e & 1) == 0) return false;
+        if (e & 0x80) { // 2 MiB
+            const uint64_t large = (e & 0x000fffffffe00000ULL) | (va & 0x1FFFFFULL);
+            // 2 MiB 页的 PA 是 2 MiB 对齐的，dump 的段也按 2 MiB 对齐 → 直接读。
+            *pa = large;
+            return true;
+        }
+        const uint64_t pt = e & 0x000ffffffffff000ULL;
+        const uint64_t ti = (va >> 12) & 0x1FF;
+        if (!read_pa(pt + ti * 8, &e, 8) || (e & 1) == 0) return false;
+        *pa = (e & 0x000ffffffffff000ULL) | (va & 0xFFFULL);
+        return true;
+    }
+    /// 读任意内核 VA：先查四段（快），再走页表（堆 / 栈 / 槽位都在这里）。
+    /// 走表失败就如实返回 false —— 不猜、不跨段拼。
+    bool read_va(const SparrowOS_note_struct_t& n, uint64_t pdpt_pa, uint64_t va,
+                 void* dst, uint64_t len) const
+    {
+        if (len == 0) return true;
+        if (read_kva(n, va, dst, len)) return true;
+        if (pdpt_pa == 0) return false;
+        // 逐页：一页的 PA 可能是任意物理帧，不能假设连续。
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        uint64_t done = 0;
+        while (done < len) {
+            uint64_t pa = 0;
+            if (!walk_page(pdpt_pa, va + done, &pa)) return false;
+            const uint64_t in_page = 4096 - ((va + done) & 0xFFF);
+            const uint64_t chunk = std::min<uint64_t>(in_page, len - done);
+            if (!read_pa(pa, out + done, chunk)) return false;
+            done += chunk;
+        }
+        return true;
+    }
 };
 
 struct Check {
@@ -535,7 +583,8 @@ std::string cstr(const char* p, size_t cap)
     return std::string(p, n);
 }
 
-PanicFacts read_panic(const Dump& d, const SparrowOS_note_struct_t& nd, const ElfInfo& elf)
+PanicFacts read_panic(const Dump& d, const SparrowOS_note_struct_t& nd,
+                      const ElfInfo& elf, uint64_t pdpt_pa)
 {
     PanicFacts pf;
     auto get = [&](const char* name) -> uint64_t {
@@ -549,10 +598,10 @@ PanicFacts read_panic(const Dump& d, const SparrowOS_note_struct_t& nd, const El
         pf.why = "候选 elf 里找不到 g_panic_owner / g_panic_ncpu / g_panic_slots";
         return pf;
     }
-    if (!d.read_kva(nd, s_owner, &pf.owner_raw, sizeof(pf.owner_raw)) ||
-        !d.read_kva(nd, s_ncpu, &pf.ncpu, sizeof(pf.ncpu)) ||
-        !d.read_kva(nd, s_slots, &pf.slots_va, sizeof(pf.slots_va))) {
-        pf.why = "符号地址落在四段（kintervals）之外 —— 段布局与候选 elf 不一致";
+    if (!d.read_va(nd, pdpt_pa, s_owner, &pf.owner_raw, sizeof(pf.owner_raw)) ||
+        !d.read_va(nd, pdpt_pa, s_ncpu, &pf.ncpu, sizeof(pf.ncpu)) ||
+        !d.read_va(nd, pdpt_pa, s_slots, &pf.slots_va, sizeof(pf.slots_va))) {
+        pf.why = "符号地址读不出来 —— 段布局与候选 elf 不一致，或页表里没有映射";
         return pf;
     }
     if (pf.ncpu == 0 || pf.ncpu > 1024) {
@@ -570,7 +619,7 @@ PanicFacts read_panic(const Dump& d, const SparrowOS_note_struct_t& nd, const El
         s.index = i;
         panic_cpu_slot slot{};
         const uint64_t va = pf.slots_va + static_cast<uint64_t>(i) * sizeof(panic_cpu_slot);
-        if (!d.read_kva(nd, va, &slot, sizeof(slot))) {
+        if (!d.read_va(nd, pdpt_pa, va, &slot, sizeof(slot))) {
             pf.why = "槽数组读越界（slots 指针或 ncpu 与镜像不符）";
             return pf;
         }
@@ -855,6 +904,17 @@ int main(int argc, char** argv)
     if (is_ours) bbs = scan_bbs(d);
 
     const bool image_trusted = (verdict == "same_file" || verdict == "same_code");
+
+    // 页表根：kspace_up_half 在 .bss，靠四段就能定位（不需要再走一次页表）。
+    uint64_t pdpt_pa = 0;
+    if (have_elf && image_trusted && is_ours) {
+        auto it = elf.syms.find("kspace_up_half");
+        if (it != elf.syms.end()) {
+            uint64_t pa = 0;
+            if (d.va_to_pa(nd, it->second, &pa)) pdpt_pa = pa;
+        }
+    }
+
     PanicFacts panic;
     if (!have_elf) {
         panic.why = "未提供候选 kernel.elf：槽位/owner 需要符号地址（stage 2 可降级为只看 bbs）";
@@ -864,7 +924,7 @@ int main(int argc, char** argv)
         panic.why = "镜像未验明（" + verdict +
                     "）：按错 elf 的符号地址读槽位，只会得到像模像样的错结论";
     } else {
-        panic = read_panic(d, nd, elf);
+        panic = read_panic(d, nd, elf, pdpt_pa);
     }
 
     /* ── 4. 写 facts.json ── */
