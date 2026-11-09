@@ -67,7 +67,8 @@ Tools/postmortem/
   pm-dump.cpp        stage 0/2/3 的读取器（由 Tools/vmcore-inspect 升格；
                      直接 include src/include/abi/*.h）→ facts.json
   pm-mkcore.py       vmcore-mkcore.py 的 --from-note 封装（见 §6 欠账 2）
-  pm-pt.cpp          libipt 封装：triage + 单环全解
+  pm-pt.cpp          libipt 封装：单环全解（**等宿主装 libipt**；triage 不需要
+                     libipt，已在 pm-dump 里 —— 它只是读内存）
   pm-timeline.py     时间线合并骨架：只认事件形状，不认业务（见 §3.5）
   stage_*.py         各阶段判定（吃 facts.json，各写自己的小 JSON）
   events/            业务自定的事件源适配器（**不在契约内**；附 README 约定）
@@ -238,6 +239,11 @@ triage（便宜，且可能一票否决）：
 5. 产物 `cpu, tsc, ip, func+off, file:line, packet_kind`，行号用 `addr2line -f`
    （快）；**不要把 inline 展开当调用栈**。
 
+**triage 已落地（2026-11-09）**：`stage_4.py` 读 `g_pt_capable` /
+`global_pt_blackboxes` / `g_pt_blackbox_count`，逐环给出 state、CTL 位
+（TraceEn / OS / CR3Filter / MTC / TSC）、环区间与 tail。没开 PT 就整段判死。
+**全解仍未接**：宿主没有 libipt —— 这不是设计取舍，是环境欠账，单列在 §6。
+
 **必须写死的预期**：128 KiB 环 ≈ 几百 µs（真机实测）。它能回答
 "panic 是被哪条指令序列打出来的"，**不能**回答"几分钟前就停了的流为什么停"。
 不写这句，下一轮还会有人拿 PT 去解分钟级的问题。
@@ -365,7 +371,8 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 | 4 | 用户态多根未支持 | 用户线程栈不可读 | 按 task 的 CR3 各自建根（成本高，先判死） |
 | 5 | PT 环 128 KiB ≈ 几百 µs | 覆盖不到分钟级等待 | 抬 `pt.ring_shift`（内存代价）或接受"只解 panic 路径" |
 | 6 | `panic_cpu_slot` 无时间戳 | 核间先后只能靠逻辑顺序 | panic 瞬间加一个 `rdtsc` 快照 |
-| 7 | 时间线扩展只有契约、无实现（`pm-timeline.py` / `events/` 未落） | 交叉印证此刻仍靠手工；不挡固定阶段 | 先写合并骨架 + `kglog` 示例适配器，其余适配器跟着战役写（§3.5） |
+| 7 | 宿主没有 libipt | PT 只能 triage，不能逐条出 `cpu, tsc, ip, func+off` | 装 `libipt`（pacman）后接 `pm-pt.cpp`；`--dump-vmcore` 的 QEMU 侧不受影响 |
+| 8 | 时间线扩展只有契约、无实现（`pm-timeline.py` / `events/` 未落） | 交叉印证此刻仍靠手工；不挡固定阶段 | 先写合并骨架 + `kglog` 示例适配器，其余适配器跟着战役写（§3.5） |
 
 ---
 
@@ -400,6 +407,7 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 4. **时间线扩展**（可选，不占 DAG 位置）：工具只交付事件 schema + 合并骨架
    （`pm-timeline.py` + `events/README.md`）；适配器跟着具体战役写，不进本仓契约。
 5. **stage 4**（PT triage → 按需全解）。
+   （2026-11-09：triage 已落地；全解卡在宿主 libipt。）
 
 成熟度：本文是 draft。跑过**三份**真机 dump（含一份 note 176 B 的老 dump）
 再谈 `_spec.md`。

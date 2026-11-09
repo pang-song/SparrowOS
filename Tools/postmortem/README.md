@@ -16,7 +16,7 @@
 | 2 | 谁吹的哨：bbs 遗言 / 哨核 / 逐核槽位 | ✅ `pm-dump` + `stage_2.py` |
 | 1 | 虚拟视角：用 note 的 kintervals 建稀疏 core 给 gdb | ✅ `stage_1.py` + `pm-mkcore.py` |
 | 3 | 线程与栈：阶段判据、三路枚举、体检、CFI 帧链 | 见文档 §3.3 |
-| 4 | PT：先 triage 再按需全解 | 见文档 §3.5 |
+| 4 | PT：先 triage 再按需全解 | ✅ triage（`stage_4.py`）；全解等 libipt |
 
 设计边界（为什么不做一个大程序）：文档 §2。一句话——依赖面不重叠，
 "只想看遗言"不该被迫装 libipt。
@@ -101,6 +101,14 @@ build-postmortem/pm-dump dump.vmcore --elf kernel.elf --json facts.json
 
 判读矩阵（文档 §4.2）落在 `identity.verdict`：`same_file` / `same_code` /
 `tampered` / `different` / `unknown`。
+
+stage 4 的全解（libipt 解码）**当前不可用**：宿主没有 libipt 头/库。
+triage 不需要 libipt（只是读内存里的 blackbox/ctl），所以先把它做完：
+
+```sh
+# 看这次开机到底开没开 PT、环在哪、CTL 配了什么
+python3 -m json.tool out/<stem>/stages/stage4.json
+```
 
 ---
 

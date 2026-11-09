@@ -209,14 +209,20 @@ def main(argv):
         if w:
             slot_bytes[base + 265:base + 265 + len(w)] = w
         struct.pack_into("<Q", slot_bytes, base + 136, 0xFFFF800000D9404F if i == 2 else 0)
+    # PT triage 的假对象：两个环，一个 running、一个 prepared。
+    boxes_va = slots_va + 0xE00
     for name, val in (("g_panic_slots", slots_va), ("g_panic_ncpu", 4),
-                      ("g_panic_owner", 3)):
+                      ("g_panic_owner", 3),
+                      ("global_pt_blackboxes", boxes_va), ("g_pt_blackbox_count", 2),
+                      ("g_pt_capable", 1)):
         va = syms.get(name)
         if va is None:
             raise SystemExit("elf 里找不到符号 %s（需要带 .symtab 的 kernel.elf）" % name)
         off = va - secs[".bss"]["addr"]
-        if name == "g_panic_owner" or name == "g_panic_ncpu":
+        if name in ("g_panic_owner", "g_panic_ncpu", "g_pt_blackbox_count"):
             struct.pack_into("<I", bss, off, val)
+        elif name == "g_pt_capable":
+            bss[off] = val
         else:
             struct.pack_into("<Q", bss, off, val)
     # 页表：PDPT 住在 .bss 的 kspace_up_half 符号处；PD/PT 指向 ptbl 的两页。
@@ -253,6 +259,19 @@ def main(argv):
     ptbl_off = align_up(bbs_off + len(bbs), 0x1000)
     slot_page = bytearray(0x1000)
     slot_page[:len(slot_bytes)] = slot_bytes
+    # pt_blackbox 两个（48 B each）：ring_interval(32) ctl(8) tail(4) verify(1) state(1)
+    box_off = 0xE00
+    struct.pack_into("<QQQ", slot_page, box_off, (heap_pa >> 12), (heap_pa >> 12),
+                     (0x20000 >> 12))
+    struct.pack_into("<Q", slot_page, box_off + 32, (1 << 0) | (1 << 2) | (1 << 7) |
+                     (1 << 9) | (1 << 10))
+    struct.pack_into("<I", slot_page, box_off + 40, 0x1234)
+    slot_page[box_off + 46] = 2  # running
+    box1 = box_off + 48
+    struct.pack_into("<QQQ", slot_page, box1, (heap_pa >> 12), (heap_pa >> 12),
+                     (0x20000 >> 12))
+    struct.pack_into("<Q", slot_page, box1 + 32, 0)
+    slot_page[box1 + 46] = 1  # prepared
     if os.environ.get("PM_SELFTEST_DEBUG"):
         print("[debug] slot_bytes[1568+264]=%d page[1568+264]=%d len=%d"
               % (slot_bytes[1568 + 264], slot_page[1568 + 264], len(slot_bytes)))
@@ -335,6 +354,15 @@ def main(argv):
     want(s2["counts"]["gated"] == 1, "GATED 计数应为 1")
     want(s2["counts"]["halted_only"] == 1, "败犬计数应为 1")
     want(s2["who"]["owner_pid"] == 2, "赢家 pid 应为 2")
+
+    stage4 = os.path.join(tmp, "stage4.json")
+    subprocess.run([sys.executable, os.path.join(self_dir, "stage_4.py"), facts_path,
+                    "--out", stage4], check=True, stdout=subprocess.DEVNULL)
+    s4 = json.load(open(stage4))
+    want(s4["status"] == "ok", "stage4 status 应为 ok，实际 %s" % s4["status"])
+    want(s4["triage"]["enabled_boxes"] == 1, "应恰好 1 个环使能")
+    want(s4["triage"]["count"] == 2, "应看到 2 个环")
+    want(s4["full_decode"]["status"] == "unavailable", "全解应如实标 unavailable")
 
     if fails:
         print("SELFTEST FAILED（产物在 %s）" % tmp)

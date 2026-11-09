@@ -40,6 +40,7 @@
 #include "abi/panic_v2.h"      // panic_bbs_t（stage 2：谁吹的哨）
 #include "abi/sparrowos_vmcore.h"
 #include "boot/panic_v2.h"     // panic_cpu_slot / PANIC_SLOT_*
+#include "arch/x86_64/intel_processor_trace.h"  // pt_blackbox / pt_ctl 位域
 
 namespace {
 
@@ -639,6 +640,78 @@ PanicFacts read_panic(const Dump& d, const SparrowOS_note_struct_t& nd,
     return pf;
 }
 
+/* ── stage 4：PT（triage —— 先回答"这次开机到底开没开"） ────── */
+
+struct PtBoxFacts {
+    uint32_t index = 0;
+    uint64_t ring_pbase = 0, ring_bytes = 0;
+    uint64_t ctl = 0;
+    uint32_t tail_offset = 0;
+    uint8_t verify_status = 0;
+    uint8_t state = 0;
+};
+
+struct PtFacts {
+    bool available = false;
+    std::string why;
+    uint8_t capable = 0;
+    uint32_t count = 0;
+    uint64_t boxes_va = 0;
+    std::vector<PtBoxFacts> boxes;
+};
+
+PtFacts read_pt(const Dump& d, const SparrowOS_note_struct_t& nd, const ElfInfo& elf,
+                uint64_t pdpt_pa)
+{
+    PtFacts pf;
+    auto get = [&](const char* name) -> uint64_t {
+        auto it = elf.syms.find(name);
+        return it == elf.syms.end() ? 0 : it->second;
+    };
+    const uint64_t s_cap = get("g_pt_capable");
+    const uint64_t s_boxes = get("global_pt_blackboxes");
+    const uint64_t s_count = get("g_pt_blackbox_count");
+    if (s_cap == 0 || s_boxes == 0 || s_count == 0) {
+        pf.why = "候选 elf 里找不到 g_pt_capable / global_pt_blackboxes / g_pt_blackbox_count";
+        return pf;
+    }
+    if (!d.read_va(nd, pdpt_pa, s_cap, &pf.capable, 1) ||
+        !d.read_va(nd, pdpt_pa, s_count, &pf.count, sizeof(pf.count)) ||
+        !d.read_va(nd, pdpt_pa, s_boxes, &pf.boxes_va, sizeof(pf.boxes_va))) {
+        pf.why = "PT 全局量读不出来（符号地址与镜像不符，或页表无映射）";
+        return pf;
+    }
+    if (pf.count > 4096) {
+        pf.why = "g_pt_blackbox_count 不合理（" + u64s(pf.count) + "）";
+        return pf;
+    }
+    if (pf.capable && pf.boxes_va == 0) {
+        pf.available = true; // 有能力但没分配：triage 结论就是"没开"
+        pf.count = 0;
+        return pf;
+    }
+    pf.boxes.reserve(pf.count);
+    for (uint32_t i = 0; i < pf.count; ++i) {
+        pt_blackbox box{};
+        const uint64_t va = pf.boxes_va + static_cast<uint64_t>(i) * sizeof(pt_blackbox);
+        if (!d.read_va(nd, pdpt_pa, va, &box, sizeof(box))) {
+            pf.why = "blackbox 数组读越界";
+            return pf;
+        }
+        PtBoxFacts f;
+        f.index = i;
+        f.ring_pbase = box.ring_interval.pbase();
+        f.ring_bytes = box.ring_interval.byte_cnt();
+        f.ctl = box.ctl;
+        f.tail_offset = box.tail_offset;
+        f.verify_status = box.verify_status;
+        f.state = static_cast<uint8_t>(box.state);
+        pf.boxes.push_back(f);
+    }
+    pf.available = true;
+    return pf;
+}
+
 } // namespace
 
 /* ── main ───────────────────────────────────────────────────────── */
@@ -927,6 +1000,17 @@ int main(int argc, char** argv)
         panic = read_panic(d, nd, elf, pdpt_pa);
     }
 
+    PtFacts pt;
+    if (!have_elf) {
+        pt.why = "未提供候选 kernel.elf：PT 黑匣子要符号地址";
+    } else if (!is_ours) {
+        pt.why = "不是 SparrowOS 转储";
+    } else if (!image_trusted) {
+        pt.why = "镜像未验明：" + verdict + "（读 PT 状态也等于读错地址）";
+    } else {
+        pt = read_pt(d, nd, elf, pdpt_pa);
+    }
+
     /* ── 4. 写 facts.json ── */
 
     if (note.found) {
@@ -1057,6 +1141,35 @@ int main(int argc, char** argv)
             j.ku64("cs", s.cs);
             j.ku64("cr2", s.cr2);
             j.ku64("cr3", s.cr3);
+            j.close_obj();
+        }
+        j.close_arr();
+    }
+    j.close_obj();
+
+    j.kobj("pt");
+    j.kbool("available", pt.available);
+    if (!pt.available) {
+        j.kstr("why", pt.why);
+    } else {
+        j.ku64("capable", pt.capable);
+        j.ku64("count", pt.count);
+        j.ku64("boxes_va", pt.boxes_va);
+        j.karr("boxes");
+        for (const auto& b : pt.boxes) {
+            j.elem_obj();
+            j.ku64("index", b.index);
+            j.ku64("state", b.state);
+            j.kbool("trace_en", (b.ctl & pt_ctl::TraceEn) != 0);
+            j.kbool("os", (b.ctl & pt_ctl::OS) != 0);
+            j.kbool("cr3_filter", (b.ctl & pt_ctl::CR3Filter) != 0);
+            j.kbool("mtc", (b.ctl & pt_ctl::MTCEn) != 0);
+            j.kbool("tsc", (b.ctl & pt_ctl::TSCEn) != 0);
+            j.ku64("ctl", b.ctl);
+            j.ku64("ring_pbase", b.ring_pbase);
+            j.ku64("ring_bytes", b.ring_bytes);
+            j.ku64("tail_offset", b.tail_offset);
+            j.ku64("verify_status", b.verify_status);
             j.close_obj();
         }
         j.close_arr();
