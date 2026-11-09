@@ -29,6 +29,7 @@
 #include "Scheduler/task.h"
 #include "boot/panic_v2.h"
 #include "abi/panic_v2.h"
+#include "KImage_Introspection.h"         /* g_kernel_identity / kernel_identity_known */
 #include "memory/memory_base.h"
 #include "arch/x86_64/mem_init.h"         /* Kspace_phyaddr_access_window */
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
@@ -258,7 +259,12 @@ KURD_t dump_entry(void*)
         note.GS_complex_base = bbs->GS_complex_base;
         for (uint32_t i = 0; i < 4; ++i)
             note.kintervals[i] = bbs->kimg_4_sges[i];
+        note.kernel_id = bbs->kernel_id;   // v2：身份原样搬，不重算
     }
+    // bbs 里没有（老 init / 资产缺失）时退到 kernel 自己 `.bss` 的那一份：
+    // 两者本来就是同一份资产，这里只是"别因为一次交接失败就把身份丢掉"。
+    if (!kernel_identity_is_usable(&note.kernel_id) && kernel_identity_known())
+        note.kernel_id = g_kernel_identity;
 
     spdb_md_request req{};
     req.segs = phymem_segments;

@@ -813,6 +813,19 @@ void fill_kernel_identity(panic_bbs_t* bbs)
             bbs->GS_complex_base = static_cast<const vm_interval*>(e->data)->pbase();
     }
 
+    // ── kernel.elf 镜像身份（bbs v11）──
+    // 原样搬 phase_3a 在加载 kernel.elf 时抄出的那份（build_id + 四段源字节
+    // FNV-1a）。**这里绝不重算**：段字节此刻早已被搬进 DRAM，重算只会得到
+    // "运行中的内存"的指纹，而不是"init 搬进去的那份文件"的指纹，两者语义
+    // 不同且后者才对得上 offline 的那份 kernel.elf。
+    bbs->kernel_id = kernel_identity_t{};
+    if (const asset_entry_t* e = g_asset_registry->read(asset_names::kernel_build_id_struct)) {
+        if (e->data != nullptr) {
+            const kernel_identity_t* id = static_cast<const kernel_identity_t*>(e->data);
+            if (kernel_identity_is_usable(id)) bbs->kernel_id = *id;
+        }
+    }
+
     init_printk("panic_prepare: kernel identity segs=%u/4 gs=0x%lx",
                 (unsigned)got, (unsigned long)bbs->GS_complex_base);
 }

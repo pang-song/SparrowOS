@@ -155,7 +155,7 @@ constexpr uint32_t fmd_nhdr_bytes = 12;
 /* note 的 owner / desc 尺寸 / type 全部来自 abi/sparrowos_vmcore.h —— 宿主
  * 解析工具读同一份常量，本地不再出现第二处字面量。 */
 constexpr uint32_t fmd_note_name_bytes = SPARROWOS_VMCORE_NOTE_OWNER_BYTES;   ///< "SPARROW\0" = 8
-constexpr uint32_t fmd_note_desc_bytes = sizeof(SparrowOS_note_struct_t);   ///< 176
+constexpr uint32_t fmd_note_desc_bytes = sizeof(SparrowOS_note_struct_t);   ///< 288（v2）
 constexpr uint32_t fmd_note_raw_bytes  = fmd_nhdr_bytes + fmd_note_name_bytes +
                                          fmd_note_desc_bytes;   ///< 196（天然 4B 对齐）
 
@@ -623,8 +623,8 @@ int fullmemdump(fullmemdump_info_t* pkt)
     if (pkt->time_fn != nullptr) pkt->time_fn(&t1);
 
     /* ── 7. SPARROW note：全部段落盘后才写（有效 note = 完成印章）──
-     * desc 的静态部分由调用方预填（CPU 拓扑 / GS 复合体基址 / 内核四段），
-     * 时间窗口与 all_dump_bytes_count 在这里回填；写完才 close/sync。 */
+     * desc 的静态部分由调用方预填（CPU 拓扑 / GS 复合体基址 / 内核四段 /
+     * 镜像身份），时间窗口与 all_dump_bytes_count 在这里回填；写完才 close/sync。 */
     {
         SparrowOS_note_struct_t nd{};
         if (pkt->os_note != nullptr) nd = *pkt->os_note;

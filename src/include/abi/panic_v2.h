@@ -1,5 +1,6 @@
 #pragma once
 #include "memory/memory_base.h"
+#include "abi/kernel_identity.h"   // kernel_identity_t（v11：转储 note 的镜像身份）
 #include "bl_to_init_abi.h" 
 
 // panic BBS（big blackboard / 黑板）—— init.elf 预建、kernel 填遗言、panic.elf 消费。
@@ -36,7 +37,12 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 //      到专属物理页（page_state_t::panic_property），bbs 只交 PA + 实际字节数；
 //      init / kernel / panic 使用同一套 text_cfg + boot_cfg_core 解析。
 //      panic 自己从文本读 `panic.dump.target_volume_uuid`，不再依赖二进制 UUID。
-constexpr uint32_t PANIC_BBS_VERSION = 10;
+// v11：新增 kernel_id —— 这次跑的 kernel.elf 的镜像身份（build_id + 四段源
+//      字节 FNV-1a，`kernel_identity_t`）。init Phase 4 从 phase_3a 登记的资产
+//      原样搬进来；panic / kernel 转储时再原样搬进 SPARROW note 的
+//      `kernel_id` 字段。谁都不许自己"重新算一次"：这三处一旦分叉，事后就
+//      没法判断是哪一环在说谎。
+constexpr uint32_t PANIC_BBS_VERSION = 11;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -146,4 +152,10 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     phyaddr_t boot_cfg_pa;
     uint32_t  boot_cfg_size;
     uint32_t  boot_cfg_reserved;   // 对齐保留，写 0
+    // ── v11：kernel.elf 镜像身份（phase_3a 资产原样搬入）──
+    // 语义：**这是 init 加载的那份 kernel.elf 的自述**，不是转储者现算的。
+    // 全零 / kernel_identity_is_usable() 为假 = 未知（老 init 或资产缺失）。
+    // 落点：panic / kernel 的 fullmemdump 原样搬进 note.kernel_id，离线工具
+    // 用它校验候选 kernel.elf（见 Docs/Postmortem/postmortem_automation_draft.md §4）。
+    kernel_identity_t kernel_id;
 };

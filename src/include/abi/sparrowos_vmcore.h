@@ -9,14 +9,20 @@
  *
  * 盘上形态（一段 note，位于 ELF 的 PT_NOTE 段内）：
  *
- *     Elf64_Nhdr{ namesz = 8, descsz = 176, type = 0x53504D44 }   // "SPMD"
+ *     Elf64_Nhdr{ namesz = 8, descsz = 288, type = 0x53504D44 }   // "SPMD"
  *     name = "SPARROW\0"
- *     desc = SparrowOS_note_struct_t（本文件，176 B）
+ *     desc = SparrowOS_note_struct_t（本文件，288 B；v1 = 176 B）
  *
  * 识别顺序（外部工具照此判断"是不是 SparrowOS 的全量内存转储"）：
  *     1. ELF 层：ET_CORE / EM_X86_64 / PT_LOAD 的 p_vaddr == p_paddr；
  *     2. note 层：owner name == "SPARROW" 且 type == 0x53504D44；
- *     3. desc 层：descsz == 176，把它当 SparrowOS_note_struct_t 读。
+ *     3. desc 层：descsz ∈ { 176, 288 }，把它当 SparrowOS_note_struct_t 读。
+ *
+ * descsz 就是**版本号**（没有独立的 version 字段，避免两份真相）：
+ *   176 = v1（无身份字段，2026-11 之前的转储都能读到）
+ *   288 = v2（尾部追加 kernel_identity_t）
+ * 读到 v1 时，本结构体在调用方是零初始化的 → `kernel_id` 全零 →
+ * `kernel_identity_is_usable()` 为假 → 判"身份未知"。降级路径不需要特判。
  *
  * 语义：这不是完整性凭证，是 **"找根导航图"**。外部工具拿到一份 8 GiB 的
  * core，先靠本 note 判断"是不是我们的转储"，再靠 desc 里的时间窗口 / CPU
@@ -43,6 +49,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "memory/memory_base.h"   // vm_interval / phyaddr_t / pgaccess
+#include "abi/kernel_identity.h"  // kernel_identity_t（note v2 的身份字段）
 
 /* ── note 帧常量（写入方与解析方共用，改一处即可） ── */
 
@@ -58,8 +65,10 @@ inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_OWNER_BYTES = sizeof(SPARROWOS_V
  */
 inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_TYPE = 0x53504D44u;
 
-/// note desc（SparrowOS_note_struct_t）的盘上字节数
-inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_DESC_BYTES = 176;
+/// note desc（SparrowOS_note_struct_t）的盘上字节数 —— 同时是版本号。
+/// v1（176 B，无身份字段）仍可解析；见文件头"descsz 就是版本号"。
+inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_DESC_BYTES    = 288;   ///< v2（当前）
+inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1 = 176;   ///< v1（历史）
 
 /**
  * kintervals[] 的下标契约 —— 顺序是 ABI 的一部分，**不得调换**。
@@ -74,12 +83,12 @@ enum sparrowos_kernel_segment_index : uint32_t {
 inline constexpr uint32_t SPARROWOS_KSEG_COUNT = 4;
 
 /**
- * SPARROW note 的 desc（盘上 176 B）。
+ * SPARROW note 的 desc（盘上 288 B；v1 = 176 B）。
  *
- * 写入方：静态部分（CPU 拓扑 / GS 复合体基址 / 内核四段）由调用方预填，
- *         时间窗口与 all_dump_bytes_count 由 fullmemdump() 在数据段落盘前后
- *         回填；整条 desc 在最后一步随 note 一次性写盘。
- * 读取方：按本类型 reinterpret（descsz 必须等于 176），
+ * 写入方：静态部分（CPU 拓扑 / GS 复合体基址 / 内核四段 / 镜像身份）由调用方
+ *         预填，时间窗口与 all_dump_bytes_count 由 fullmemdump() 在数据段落盘
+ *         前后回填；整条 desc 在最后一步随 note 一次性写盘。
+ * 读取方：按本类型 reinterpret（descsz ∈ {176, 288}），
  *         kintervals 就是 vm_interval（含 pgaccess 位域，同头解析）。
  *
  * 字段语义：
@@ -92,6 +101,14 @@ inline constexpr uint32_t SPARROWOS_KSEG_COUNT = 4;
  *                                        每个处理器的 panic 上下文挂在里面，
  *                                        是"从 core 里找回各 CPU 现场"的入口
  *   kintervals[4]                        内核四段物理安置（下标见上面枚举）
+ *   kernel_id                            v2：这次跑的到底是哪份 kernel.elf
+ *                                        （build_id + 四段源字节 FNV-1a）。
+ *                                        全零 = 身份未知（v1 老 dump / init 没交接）。
+ *
+ * 为什么身份必须进 note（而不是只留在 `.bss` 的 `g_kernel_identity`）：
+ *   读 `.bss` 要先知道符号地址 → 先要一份 kernel.elf → 而"这份 elf 对不对"
+ *   正是要回答的问题。循环依赖。身份进 note 之后，离线工具**不依赖任何符号**
+ *   就能拿到 build_id，再用它去校验候选 elf —— 闭环从这里闭合。
  */
 struct SparrowOS_note_struct_t {
     uint64_t dump_start_posix_s;    ///< t0：POSIX epoch 秒（数据段开写前）
@@ -103,6 +120,7 @@ struct SparrowOS_note_struct_t {
     uint32_t executor_x2apic_id;    ///< 执行本次 dump 的处理器
     phyaddr_t GS_complex_base;      ///< GS 复合体物理基址
     vm_interval kintervals[SPARROWOS_KSEG_COUNT]; ///< 内核四段（顺序见枚举）
+    kernel_identity_t kernel_id;    ///< v2：镜像身份（全零 = 未知）
 };
 
 /* ── 布局锁：任何一侧改字段，另一侧编译期即炸 ─────────────────────── */
@@ -119,5 +137,8 @@ static_assert(offsetof(SparrowOS_note_struct_t, logical_processor_count) == 32, 
 static_assert(offsetof(SparrowOS_note_struct_t, executor_x2apic_id) == 36,  "note 布局漂移");
 static_assert(offsetof(SparrowOS_note_struct_t, GS_complex_base)    == 40,  "note 布局漂移");
 static_assert(offsetof(SparrowOS_note_struct_t, kintervals)         == 48,  "note 布局漂移");
+static_assert(offsetof(SparrowOS_note_struct_t, kernel_id)          == 176, "note v2 身份字段必须紧接 v1 尾部");
 static_assert(sizeof(SparrowOS_note_struct_t) == SPARROWOS_VMCORE_NOTE_DESC_BYTES,
               "SparrowOS_note_struct_t 盘上布局变化需同步宿主解析工具与 note descsz");
+static_assert(SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1 == 176,
+              "v1 尺寸是历史事实，不许跟着 v2 一起改");

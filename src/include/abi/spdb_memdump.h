@@ -245,7 +245,9 @@ struct kseg {                       // 32 B
     uint32_t reserved;
 };
 
-/// 与 `SparrowOS_note_struct_t` 同尺寸、同字段（176 B）。
+/// 与 `SparrowOS_note_struct_t` 的 **v1 前缀**同尺寸、同字段（176 B）。
+/// ⚠ 线格式仍是 v1 子集：note v2 尾部的 `kernel_identity_t` 尚未随线上扩展
+/// （欠账见 Docs/Postmortem/postmortem_automation_draft.md §6 的 1b）。
 struct note {
     uint64_t dump_start_posix_s;
     uint32_t start_dump_ns;
@@ -272,7 +274,9 @@ static_assert(sizeof(done) == 20, "done 布局漂移");
 static_assert(sizeof(abort_frame) == 16, "abort 布局漂移");
 static_assert(sizeof(memseg) == 24, "memseg 布局漂移");
 static_assert(sizeof(kseg) == 32, "kseg 布局漂移");
-static_assert(sizeof(note) == 176, "note 必须与 SparrowOS_note_struct_t 同尺寸");
+static_assert(sizeof(note) == 176, "note 必须是 SparrowOS_note_struct_t 的 v1 前缀（176 B）");
+static_assert(SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1 == sizeof(note),
+              "线格式 note 与 abi 的 v1 尺寸必须一致");
 
 static_assert(offsetof(data, pa) == 12, "data.pa 偏移漂移");
 static_assert(offsetof(note, kintervals) == 48, "note.kintervals 偏移漂移");

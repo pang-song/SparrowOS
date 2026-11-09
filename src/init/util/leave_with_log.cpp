@@ -301,6 +301,19 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
                 if (const vm_interval* iv = read_iv(asset_names::kernel_bss))
                     note.kintervals[SPARROWOS_KSEG_BSS] = *iv;
 
+                /* v2：镜像身份。phase_3a 在加载 kernel.elf 时抄出的那份资产，
+                 * 这里原样搬进 note —— 不重算（重算 = 对不上文件）。 */
+                if (g_asset_registry != nullptr) {
+                    if (const asset_entry_t* e =
+                            g_asset_registry->read(asset_names::kernel_build_id_struct)) {
+                        if (e->data != nullptr) {
+                            const kernel_identity_t* kid =
+                                static_cast<const kernel_identity_t*>(e->data);
+                            if (kernel_identity_is_usable(kid)) note.kernel_id = *kid;
+                        }
+                    }
+                }
+
                 fullmemdump_info_t pkt{};
                 pkt.pure_view        = view;
                 pkt.segs_count       = segcnt;

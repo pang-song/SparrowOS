@@ -19,7 +19,7 @@
  *   1. ELF 层：magic/ELF64/LSB、e_type == ET_CORE、e_machine == EM_X86_64、
  *      每个 PT_LOAD 的 p_vaddr == p_paddr（非 paging 的物理地址视图）；
  *   2. note 层：PT_NOTE 里存在 owner == "SPARROW" 且 type == 0x53504D44 的 note；
- *   3. desc 层：descsz == 176（SparrowOS_note_struct_t）。
+ *   3. desc 层：descsz ∈ { 176, 288 }（v1 / v2，SparrowOS_note_struct_t）。
  *   三条全中才算 YES；只中前两条会明确报"结构对但 desc 尺寸不符"。
  *
  * 完成语义（不信任任何自报标志，只看两条物理事实）：
@@ -193,7 +193,8 @@ void scan_note_blob(const std::vector<uint8_t>& buf, uint64_t blob_off,
             hit->nh       = nh;
             hit->note_off = blob_off + pos;
             hit->desc_off = blob_off + desc_at;
-            hit->descsz_ok = (nh.n_descsz == SPARROWOS_VMCORE_NOTE_DESC_BYTES);
+            hit->descsz_ok = (nh.n_descsz == SPARROWOS_VMCORE_NOTE_DESC_BYTES ||
+                              nh.n_descsz == SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1);
             const uint32_t copy = (nh.n_descsz < sizeof(SparrowOS_note_struct_t))
                                       ? nh.n_descsz
                                       : static_cast<uint32_t>(sizeof(SparrowOS_note_struct_t));
@@ -434,9 +435,10 @@ int main(int argc, char** argv)
             std::printf("位置             : PT_NOTE[%" PRIu64 "]，nhdr @ %s，desc @ %s\n",
                         hit.phdr_idx, hexs(hit.note_off).c_str(),
                         hexs(hit.desc_off).c_str());
-            std::printf("namesz / descsz  : %u / %u（期望 %u）\n",
+            std::printf("namesz / descsz  : %u / %u（期望 %u，兼容 v1=%u）\n",
                         hit.nh.n_namesz, hit.nh.n_descsz,
-                        SPARROWOS_VMCORE_NOTE_DESC_BYTES);
+                        SPARROWOS_VMCORE_NOTE_DESC_BYTES,
+                        SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1);
             std::printf("type             : 0x%08x（\"SPMD\"）\n", hit.nh.n_type);
             std::printf("owner            : \"%s\"\n", SPARROWOS_VMCORE_NOTE_OWNER);
         }
@@ -483,6 +485,43 @@ int main(int argc, char** argv)
                             access_str(iv.access).c_str(),
                             cache_name(iv.access.cache_strategy),
                             in_dump ? "yes" : "NO");
+            }
+
+            std::printf("\n-- kernel 身份（note v2 尾部追加字段）--\n");
+            if (!kernel_identity_is_usable(&nd.kernel_id)) {
+                std::printf("身份             : 未知（note v1 / init 未交接 / 全零）\n");
+                std::printf("                   此时【不得】用它去认领 kernel.elf；\n");
+                std::printf("                   只能靠 .text 字节比对（退化为旧口径）。\n");
+            } else {
+                std::string bid;
+                const uint32_t n = (nd.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+                                       ? KERNEL_BUILD_ID_MAX
+                                       : nd.kernel_id.build_id_len;
+                static const char k_digits[] = "0123456789abcdef";
+                for (uint32_t i = 0; i < n; ++i) {
+                    bid += k_digits[(nd.kernel_id.build_id[i] >> 4) & 0xF];
+                    bid += k_digits[nd.kernel_id.build_id[i] & 0xF];
+                }
+                std::printf("layout_version   : %u（struct_bytes=%u）\n",
+                            nd.kernel_id.layout_version, nd.kernel_id.struct_bytes);
+                std::printf("build_id (len=%u): %s\n", n,
+                            (n != 0) ? bid.c_str() : "(none：该构建未打 --build-id)");
+                std::printf("seg_hash_mask    : 0x%x（位 i = seg_fnv64[i] 有效）\n",
+                            nd.kernel_id.seg_hash_mask);
+                std::printf("image_bytes      : %s B\n",
+                            u64s(nd.kernel_id.image_bytes).c_str());
+                for (uint32_t i = 0; i < KERNEL_IDENTITY_SEG_COUNT; ++i) {
+                    const bool valid =
+                        (nd.kernel_id.seg_hash_mask & KERNEL_IDENTITY_HASH_VALID(i)) != 0;
+                    char fnv[24];
+                    if (valid)
+                        std::snprintf(fnv, sizeof(fnv), "0x%016" PRIx64,
+                                      nd.kernel_id.seg_fnv64[i]);
+                    else
+                        std::snprintf(fnv, sizeof(fnv), "%s", "(无源字节)");
+                    std::printf("[%u] %-8s bytes=%-10" PRIu64 " fnv64=%s\n",
+                                i, k_kseg_name[i], nd.kernel_id.seg_bytes[i], fnv);
+                }
             }
         }
 
@@ -554,10 +593,32 @@ int main(int argc, char** argv)
                 }
             }
         }
+        // ── 镜像身份（note v2）──
+        // v1 不是错误：老 dump 本来就没有身份字段，只能降级。
+        if (hit.nh.n_descsz == SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1) {
+            add_check(grade::warn, "note v1（176 B）：无身份字段，镜像身份未知");
+        } else if (kernel_identity_is_usable(&nd.kernel_id)) {
+            add_check(grade::ok,
+                      std::string("note v2 身份可用：layout_version=") +
+                          u64s(nd.kernel_id.layout_version) +
+                          "，build_id_len=" + u64s(nd.kernel_id.build_id_len) +
+                          "，有效段指纹=" +
+                          u64s(static_cast<uint64_t>(
+                              __builtin_popcount(nd.kernel_id.seg_hash_mask))) +
+                          "/4");
+            // 身份是自述，不等于"配的 elf 对"——那要拿 build_id/seg_fnv64 去比。
+            if (nd.kernel_id.build_id_len == 0)
+                add_check(grade::warn,
+                          "该 kernel.elf 没打 --build-id（身份只能靠 seg_fnv64[4]）");
+        } else {
+            add_check(grade::warn,
+                      "note v2 但身份字段不可用（全零 / 版本不符）→ 按未知处理");
+        }
     } else if (hit.found) {
         add_check(grade::fail,
                   "SPARROW note 的 desc 尺寸不是 " +
-                      u64s(SPARROWOS_VMCORE_NOTE_DESC_BYTES) +
+                      u64s(SPARROWOS_VMCORE_NOTE_DESC_BYTES) + " 或 " +
+                      u64s(SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1) +
                       "（盘上布局与工具不匹配）");
     }
 

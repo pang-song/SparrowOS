@@ -122,6 +122,9 @@ bool run(panic_bbs_t* bbs)
     note.GS_complex_base         = bbs->GS_complex_base;
     for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i)
         note.kintervals[i] = bbs->kimg_4_sges[i];
+    // v2：镜像身份原样搬（init Phase 4 从 phase_3a 资产抄进 bbs，这里不重算）。
+    // 全零 = 未知；note 里会表现为 kernel_identity_is_usable() 为假。
+    note.kernel_id = bbs->kernel_id;
 
     fullmemdump_info_t pkt{};
     pkt.pure_view   = const_cast<phymem_segment*>(pure_view_of(bbs));
