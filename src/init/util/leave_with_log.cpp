@@ -336,6 +336,23 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
                             (unsigned)note.logical_processor_count,
                             (unsigned)note.executor_x2apic_id,
                             (unsigned long)note.GS_complex_base);
+
+                char bid_hex[2 * KERNEL_BUILD_ID_MAX + 1];
+                static const char k_digits[] = "0123456789abcdef";
+                const uint32_t bid_n =
+                    (note.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+                        ? KERNEL_BUILD_ID_MAX
+                        : note.kernel_id.build_id_len;
+                for (uint32_t i = 0; i < bid_n; ++i) {
+                    bid_hex[2 * i]     = k_digits[(note.kernel_id.build_id[i] >> 4) & 0xF];
+                    bid_hex[2 * i + 1] = k_digits[note.kernel_id.build_id[i] & 0xF];
+                }
+                bid_hex[2 * bid_n] = '\0';
+                init_printk("fullmemdump: note v2 identity build_id=%s segs=%u/4 "
+                            "usable=%s",
+                            (bid_n != 0) ? bid_hex : "(none)",
+                            (unsigned)__builtin_popcount(note.kernel_id.seg_hash_mask),
+                            kernel_identity_is_usable(&note.kernel_id) ? "yes" : "NO");
                 dump_ok = (drc == 0);
             }
         }

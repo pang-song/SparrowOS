@@ -650,6 +650,27 @@ int fullmemdump(fullmemdump_info_t* pkt)
                          &nd, sizeof(nd));
         if (!fmd_pwrite(pkt->fs, f, note, sizeof(note), our_note_off))
             return close_fail(-RC_ERR_IO, "写 SPARROW note");
+
+        // note 写成功 = 身份字段真的进了盘。把这行打进日志：不必等离线工具，
+        // 现场就能确认"这次转储带了 build_id"（前日志时代唯一可读的旁证）。
+        {
+            char hex[2 * KERNEL_BUILD_ID_MAX + 1];
+            char* p = hex;
+            const uint32_t n = (nd.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+                                   ? KERNEL_BUILD_ID_MAX
+                                   : nd.kernel_id.build_id_len;
+            static const char k_digits[] = "0123456789abcdef";
+            for (uint32_t i = 0; i < n; ++i) {
+                *p++ = k_digits[(nd.kernel_id.build_id[i] >> 4) & 0xF];
+                *p++ = k_digits[nd.kernel_id.build_id[i] & 0xF];
+            }
+            *p = '\0';
+            rfs::platform_log("fullmemdump: note v2 descsz=%u build_id=%s segs=%u/4 usable=%s",
+                              (unsigned)fmd_note_desc_bytes,
+                              (n != 0) ? hex : "(none)",
+                              (unsigned)__builtin_popcount(nd.kernel_id.seg_hash_mask),
+                              kernel_identity_is_usable(&nd.kernel_id) ? "yes" : "NO");
+        }
     }
 
     /* ── 8. 提交：close = inode 唯一提交点；sync = 位图 → fr → SB ── */

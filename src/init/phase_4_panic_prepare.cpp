@@ -819,15 +819,37 @@ void fill_kernel_identity(panic_bbs_t* bbs)
     // "运行中的内存"的指纹，而不是"init 搬进去的那份文件"的指纹，两者语义
     // 不同且后者才对得上 offline 的那份 kernel.elf。
     bbs->kernel_id = kernel_identity_t{};
+    bool id_ok = false;
     if (const asset_entry_t* e = g_asset_registry->read(asset_names::kernel_build_id_struct)) {
         if (e->data != nullptr) {
             const kernel_identity_t* id = static_cast<const kernel_identity_t*>(e->data);
-            if (kernel_identity_is_usable(id)) bbs->kernel_id = *id;
+            if (kernel_identity_is_usable(id)) {
+                bbs->kernel_id = *id;
+                id_ok = true;
+            }
         }
     }
 
-    init_printk("panic_prepare: kernel identity segs=%u/4 gs=0x%lx",
-                (unsigned)got, (unsigned long)bbs->GS_complex_base);
+    // build_id 打成人读的十六进制（freestanding 没有 snprintf）。
+    // 这一行是实机/CI 日志里唯一能在"前日志时代"（kshell 起不来、GOP 前端
+    // 还没接管）证明 note 身份字段真的存在过的证据。
+    char hex[2 * KERNEL_BUILD_ID_MAX + 1];
+    const uint32_t bid_n = (bbs->kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+                               ? KERNEL_BUILD_ID_MAX
+                               : bbs->kernel_id.build_id_len;
+    for (uint32_t i = 0; i < bid_n; ++i) {
+        static const char k_digits[] = "0123456789abcdef";
+        hex[2 * i]     = k_digits[(bbs->kernel_id.build_id[i] >> 4) & 0xF];
+        hex[2 * i + 1] = k_digits[bbs->kernel_id.build_id[i] & 0xF];
+    }
+    hex[2 * bid_n] = '\0';
+
+    init_printk("panic_prepare: kernel identity segs=%u/4 gs=0x%lx "
+                "build_id=%s image_bytes=0x%lx handed=%s",
+                (unsigned)got, (unsigned long)bbs->GS_complex_base,
+                (bid_n != 0) ? hex : "(none)",
+                (unsigned long)bbs->kernel_id.image_bytes,
+                id_ok ? "yes" : "NO(note 将标身份未知)");
 }
 
 // ════════════════════════════════════════════════════════════════════════

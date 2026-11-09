@@ -126,6 +126,27 @@ bool run(panic_bbs_t* bbs)
     // 全零 = 未知；note 里会表现为 kernel_identity_is_usable() 为假。
     note.kernel_id = bbs->kernel_id;
 
+    // 前日志时代的"身份存在性"证据：panic 世界里 kshell/前端都没了，串口这行
+    // 是唯一能证明 note 里确实带了 build_id 的活体记录（转储本身另行取证）。
+    {
+        char hex[2 * KERNEL_BUILD_ID_MAX + 1];
+        static const char k_digits[] = "0123456789abcdef";
+        const uint32_t n = (note.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+                               ? KERNEL_BUILD_ID_MAX
+                               : note.kernel_id.build_id_len;
+        for (uint32_t i = 0; i < n; ++i) {
+            hex[2 * i]     = k_digits[(note.kernel_id.build_id[i] >> 4) & 0xF];
+            hex[2 * i + 1] = k_digits[note.kernel_id.build_id[i] & 0xF];
+        }
+        hex[2 * n] = '\0';
+        panic_log::printk("panic_dump: note v2 identity build_id=%s segs=%u/4 "
+                          "image_bytes=0x%lx usable=%s\n",
+                          (n != 0) ? hex : "(none)",
+                          (unsigned)__builtin_popcount(note.kernel_id.seg_hash_mask),
+                          (unsigned long)note.kernel_id.image_bytes,
+                          kernel_identity_is_usable(&note.kernel_id) ? "yes" : "NO");
+    }
+
     fullmemdump_info_t pkt{};
     pkt.pure_view   = const_cast<phymem_segment*>(pure_view_of(bbs));
     pkt.segs_count  = bbs->phymem_segments_count;

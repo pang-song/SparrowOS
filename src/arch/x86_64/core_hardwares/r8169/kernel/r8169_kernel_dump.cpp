@@ -266,6 +266,26 @@ KURD_t dump_entry(void*)
     if (!kernel_identity_is_usable(&note.kernel_id) && kernel_identity_known())
         note.kernel_id = g_kernel_identity;
 
+    // "身份字段存在过"的活体证据：dump 前留一行（网络 dump 没有串口旁证，
+    // 日志就是唯一的地方）。
+    {
+        char hex[2 * KERNEL_BUILD_ID_MAX + 1];
+        static const char k_digits[] = "0123456789abcdef";
+        const uint32_t n = (note.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+                               ? KERNEL_BUILD_ID_MAX
+                               : note.kernel_id.build_id_len;
+        for (uint32_t i = 0; i < n; ++i) {
+            hex[2 * i]     = k_digits[(note.kernel_id.build_id[i] >> 4) & 0xF];
+            hex[2 * i + 1] = k_digits[note.kernel_id.build_id[i] & 0xF];
+        }
+        hex[2 * n] = '\0';
+        plat.log(log_level::info,
+                 "dump: note v2 identity build_id=%s segs=%u/4 usable=%s",
+                 (n != 0) ? hex : "(none)",
+                 (unsigned)__builtin_popcount(note.kernel_id.seg_hash_mask),
+                 kernel_identity_is_usable(&note.kernel_id) ? "yes" : "NO");
+    }
+
     spdb_md_request req{};
     req.segs = phymem_segments;
     req.segs_count = phymem_segments_count;
