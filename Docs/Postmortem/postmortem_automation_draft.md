@@ -32,13 +32,16 @@
 > **拿到一份转储，能不能在不着手改代码、不重跑机器、不依赖上次会话记忆的前提下，
 > 复现出因果链，并让第二个人只靠报告里的原始值就能复核。**
 
-由此推出两条硬约束，贯穿全部阶段：
+由此推出三条硬约束，贯穿全部阶段：
 
 1. **工具只产出"事实 + 指纹"，不产出因果结论。**
    结论区在报告里留空由人填。工具一旦替你下结论，错了也不会有人发现。
 2. **每个阶段都要能独立失败。**
    退出码三态：`ok` / `partial` / `unavailable(reason)`。一个阶段挂了不许拖垮整份
    报告——`unavailable` 本身就是证据（"这项没法回答，因为……"）。
+3. **业务面只给骨架，不给内容。**
+   事件源、日志载体、字段含义随业务变（r8169 战役就是活例，见 §3.5）。契约只能钉
+   "事件长什么样、什么情况下不许合并"，钉不住"这次该去读哪份日志"。
 
 ---
 
@@ -59,12 +62,15 @@
 
 ```
 Tools/postmortem/
-  run.sh             唯一入口：run.sh <dump> [--stage 0,2] [--all] [--elf K] [--allow-mismatch]
+  run.sh             唯一入口：run.sh <dump> [--stage 0,2] [--all] [--elf K]
+                     [--allow-mismatch] [--events <dir>]
   pm-dump.cpp        stage 0/2/3 的读取器（由 Tools/vmcore-inspect 升格；
                      直接 include src/include/abi/*.h）→ facts.json
-  pm-mkcore.py       vmcore-mkcore.py 的 --from-note 封装（见 §10 欠账 2）
+  pm-mkcore.py       vmcore-mkcore.py 的 --from-note 封装（见 §6 欠账 2）
   pm-pt.cpp          libipt 封装：triage + 单环全解
+  pm-timeline.py     时间线合并骨架：只认事件形状，不认业务（见 §3.5）
   stage_*.py         各阶段判定（吃 facts.json，各写自己的小 JSON）
+  events/            业务自定的事件源适配器（**不在契约内**；附 README 约定）
   render.py          facts.json + stages/*.json → report.md
   facts.schema.json  facts.json 的机器可读契约（schema_version 在此）
 ```
@@ -78,6 +84,7 @@ out/<dump-stem>/
   core.virtual       stage 1 产物（稀疏；gdb 用）
   stk/*.txt          gdb 批处理**原始输出**（原样保留，不加工）
   pt/cpuNN.tsv       PT 解码结果
+  timeline/*.tsv     各时钟域的原始事件 + 合并结果（仅当接了适配器才有；见 §3.5）
   stages/*.json      各阶段结论（ok / partial / unavailable + reason）
   report.md          骨架 + 事实 + 判据；结论区留空
 ```
@@ -87,7 +94,7 @@ out/<dump-stem>/
 
 ---
 
-## 3. 五阶段 DAG
+## 3. 五阶段 DAG + 一个开放性扩展
 
 顺序按"每步都能独立出结论"排，不按代码依赖排。
 
@@ -97,11 +104,15 @@ out/<dump-stem>/
 | 2 | **遗言与槽位** | facts | `stages/who.json`：真吹哨核、各核状态、败犬 | `g_panic_slots == nullptr`（早期 panic）→ 退化为单源 |
 | 1 | **虚拟视角** | facts + kernel.elf | `core.virtual` | 页表可疑/镜像不符 → gate B 拒跑 |
 | 3 | **线程与栈** | facts + core | `stages/threads.json`：阶段判据、三路枚举、体检、CFI 帧链（断链处退化为候选帧链 + 置信度） | 无 CFI → 只能给"候选帧链 + 置信度" |
-| 5 | **时间线合成** | facts + 外部日志 | `stages/timeline.json` | 缺外部日志 → 只画 dump 自带的 t0/t1 |
 | 4 | **PT** | facts + libipt | `stages/pt.json` + `pt/*.tsv` | PT 未开 / 环无 PSB → 判死，写明理由 |
 
-编号沿用"先做 0/2，再做 1/3，最后 4；5 可与 3 并行"。**执行顺序 ≠ 编号**，
-`run.sh --all` 按 0 → 2 → 1 → 3 → 5 → 4 跑。
+编号沿用"先做 0/2，再做 1/3，最后 4"。**执行顺序 ≠ 编号**，`run.sh --all` 按
+0 → 2 → 1 → 3 → 4 跑。
+
+**原编号 5「时间线合成」已剪枝**（2026-11-09 设计方裁定）：它的输入是业务日志，
+载体随业务变，写进 DAG 就等于写一份明年一定过期的清单。但它仍是排查 bug 的重要
+仪式，所以降为**开放式扩展点**（§3.5）——剪掉的是"固定阶段"这个身份，不是这件事。
+DAG 只剩 0/2/1/3/4，标题里的"五阶段"到这次才真的对得上（此前把 5 也算进去，是六个）。
 
 ### 3.0 stage 0：自证
 
@@ -193,22 +204,7 @@ PT_LOAD 描述的映射范围与事实不符。`.debug_frame` 绕开整个问题
 **过滤而不是全扫**：只分析"正在跑的 + 体检异常的 + 栈里出现 panic 路径地址的"。
 在 8 GiB 里对所有线程做全量内容分析没有意义。
 
-### 3.4 stage 5：时间线合成
-
-这是"交叉印证"的落点，也是唯一需要外部输入的一步：
-
-```
-note.t0 / t1                 dump 自己知道的两端
-bbs 里的只读时间源            HPET / RTC 采样
-PT 的内核 TSC                粗粒度，仅用于核间排序
-外部日志（--event-file）      接收端逐秒窗口、init 日志的 µs 里程……
-```
-
-输出一条统一时间轴，自动标注：**最后一个已知事件** / **dump 开始** / **dump 结束**。
-这条能一句话回答"停流到 dump 之间机器到底活了多久"——而这往往是定性
-"先挂死后 panic"还是"panic 直接打下来"的关键。
-
-### 3.5 stage 4：PT
+### 3.4 stage 4：PT
 
 **两段式，默认只做 triage。**
 
@@ -232,6 +228,55 @@ triage（便宜，且可能一票否决）：
 **必须写死的预期**：128 KiB 环 ≈ 几百 µs（真机实测）。它能回答
 "panic 是被哪条指令序列打出来的"，**不能**回答"几分钟前就停了的流为什么停"。
 不写这句，下一轮还会有人拿 PT 去解分钟级的问题。
+
+### 3.5 时间线合成（开放式扩展，不在 DAG 内）
+
+> 原 stage 5，2026-11-09 设计方裁定**从固定阶段里剪掉**。剪掉的是"固定阶段"这个
+> 身份，不是"把几条线摊在一条轴上"这件事——它仍然是排查 bug 的重要仪式。
+
+**载体为什么不能枚举**。业务时间线的记录载体**不确定、多变**，它随业务走、不随
+dump 走。r8169 战役是活例：每条实验有自己的门禁键
+（`init.leave_with_log.r8169_clock_ruler` / `r8169_rx_window` / `r8169_rx_variant`）、
+自己的标签（`experiment=clock_ruler.delay`）、自己的行格式（"一行装下时间戳 + 若干
+寄存器值"），还受 dmesg ring 预算纪律约束——逐样本落日志会把真正有用的行挤掉
+（`Docs/r8169/behavior_blanks_draft.md` §1.4）。下一场战役换一批键、换一套字段，
+几乎是必然。把这些写进契约，等于每年回来改一次，而且改之前所有人都在按过期清单
+找日志。
+
+内核侧唯一**线格式稳定**的载体是 `kglog`：`[88 B header][原始环]`，环内每条记录带
+`{ts_us, record_seq, level}`（复用 `Tools/logtext/logtext.py`；
+`Docs/ravenfs/kernel_rfs_logging_requirements_draft.md` §4.2 / P5）。所以本文只肯
+把它写成**示例适配器**，其余一律不猜。
+
+而且"有内存副本、带时间戳"不等于"能对齐"：`ts_us` 来自 `now_ts_us()`——有 HPET
+时是"HPET 自使能以来"的微秒，没有 HPET 时**直接返回 0**（`src/init/util/hpet_early.cpp`
+的 `now_ts_us`）——所以这一列可能整列是 0，此时只剩 `record_seq` 能定序。同时
+`leave_with_log_header` 里**没有墙钟锚点**，只有 magic / version / payload / records /
+mileage / buff_size / target_uuid。结论：kglog 天然只能做 boot 内相对排序；要跟 note
+的 POSIX `t0` 对齐，必须另找锚点，找不到就得如实写"仅相对序"。这就是 §1 第 3 条
+硬约束的具体样子。
+
+**固定部分（工具必须做，与业务无关）**
+
+1. **事件形状**：`(clock_domain, ts, source_id, seq, core?, text, kv?)`，
+   `clock_domain ∈ {tsc, hpet_us, posix, host_arrival}` 由适配器**显式声明**。
+   `ts` 落**原始 tick / 原始 µs**，换算参数另列——只落"我算好的 ns"等于把换算藏进
+   二进制，事后无法复核（同 r8169 §1.1 的纪律）。
+2. **合并诚实性**：跨时钟域必须给锚点；没锚点 → **不许交错排序**，按域分轨并标
+   `partial`。宁可在报告里写"这两条线无法对齐"，也不要给一条看起来连续的假时间线。
+3. **dump 自带骨架**：`note.t0/t1`、bbs 的只读时间源（`hpet_mmio_pa`）、PT 的逐核
+   TSC 由 stage 0 / 4 直接进 `facts.json`，**不依赖任何适配器**。它永远能回答
+   "停流到 dump 之间机器活了多久"——而这往往是定性"先挂死后 panic"还是"panic
+   直接打下来"的关键。
+4. **三处标注**：最后一个已知事件 / dump 开始 / dump 结束。
+
+**不定部分（业务自己写）**：抓什么算"事件"、从哪个载体读、字段怎么解释。适配器
+就是普通脚本——读自己的日志，按上面第 1 条的形状吐 JSON，放 `events/` 下。约定
+只有一条：**适配器失败不拖垮核心阶段**（§1 第 2 条），缺它时退回"只有 dump 骨架"，
+那不算失败。
+
+入口：`run.sh --events <dir>`。`--all` **不包含**它——零适配器也必须能跑完全部
+固定阶段。
 
 ---
 
@@ -285,9 +330,12 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 - ❌ 分析过程中改 dump（全程只读；core 用稀疏副本）。
 - ❌ 用"扫 magic + 硬编码偏移"找结构体（`panic_bbs_t.will` 在 v10 里**不在**偏移
   20，这就是教训）。一律 include `abi/` 头用 `offsetof`。
-- ❌ 拿串口文本当 V→P 权威（见 §10 欠账 2 的现场事故）。
+- ❌ 拿串口文本当 V→P 权威（见 §6 欠账 2 的现场事故）。
 - ❌ 对全部线程做全量栈内容分析。
 - ❌ 默认对全部 PT 环做全解。
+- ❌ 内置业务日志解析器。载体随业务变（§3.5）；工具只认适配器吐出的事件形状，
+  唯一例外是线格式稳定的 `kglog`，且只以示例适配器身份出现。
+- ❌ 无时钟锚点时把不同时钟域的事件交错排序（§3.5）。
 - ❌ 把机器事实（MAC / IP / 序列号 / 某次实验的原始读数）写进 kernel 仓
   （宪法 §七.8）。
 
@@ -300,10 +348,11 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 | ~~1~~ | ~~note desc 只有 176 B，没有身份字段~~ **（2026-11-09 已修）** | 已消除：真机 dump 可直接读 `build_id`，`gate A` 不再依赖符号 | note v2：desc 176 → **288**，尾部追加 `kernel_identity_t`；`descsz` 即版本号，v1 老 dump 仍可解析并按"身份未知"降级。链路：phase_3a 资产 → `panic_bbs_t.kernel_id`（bbs v11）→ `note.kernel_id`，全程原样搬运不重算 |
 | 1b | 网络 dump 的 `spdb::md::note` 仍是 176 B 的 v1 子集 | r8169 网络转储拿不到身份，只剩四段与拓扑 | 线格式扩展成 v2（payload 176→288），与 `SparrowOS_note_struct_t` 同步——**独立一笔**（协议载荷尺寸变化，不与本笔混） |
 | 2 | `vmcore-mkcore.py` 的 V→P 取自串口 `[assets_remap]` 行 | 多条资产区间重叠时"第一个命中"会选错段：实测把 `kspace_up_half` 解到错误 PA，产出的 core 是**空的**（`LOAD=0`） | (a) 取"覆盖该地址的最小段"（一行）；(b) 加 `--from-note` 走 `kintervals`（治本，也是真机唯一可行路径） |
-| 3 | `kernel.elf` 无 `.eh_frame` | 做不了真 unwind | 放回 `.eh_frame` 或开 `-fno-omit-frame-pointer`（需拍板） |
+| 3 | ~~`kernel.elf` 无 `.eh_frame`~~ **（2026-11-09 已修）** | gdb 真 unwind 可用 | 改走 `.debug_frame`（`-fno-asynchronous-unwind-tables`，commit `8a29b18`）。剩余空白只剩**内核内 unwind**（panic 现场自己走 CFI）：需 `.eh_frame` 独立成段 + init 多搬一段，契约级，单独一笔 |
 | 4 | 用户态多根未支持 | 用户线程栈不可读 | 按 task 的 CR3 各自建根（成本高，先判死） |
 | 5 | PT 环 128 KiB ≈ 几百 µs | 覆盖不到分钟级等待 | 抬 `pt.ring_shift`（内存代价）或接受"只解 panic 路径" |
 | 6 | `panic_cpu_slot` 无时间戳 | 核间先后只能靠逻辑顺序 | panic 瞬间加一个 `rdtsc` 快照 |
+| 7 | 时间线扩展只有契约、无实现（`pm-timeline.py` / `events/` 未落） | 交叉印证此刻仍靠手工；不挡固定阶段 | 先写合并骨架 + `kglog` 示例适配器，其余适配器跟着战役写（§3.5） |
 
 ---
 
@@ -311,11 +360,12 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 
 | 档 | 场景 | 判据 |
 |---|---|---|
-| 宿主单测 | `facts.json` 解析 / 2×2 判读 / 时间线合并 | `src/tests/` 全绿 |
-| TCG | `--dump-always --mkcore` 抓一份 KSHELL 态 dump | stage 0/1/2/3/5 全 `ok`；gdb 能读 `.bss` 全局 |
+| 宿主单测 | `facts.json` 解析 / 2×2 判读 / 事件 schema 与"无锚点分轨" | `src/tests/` 全绿 |
+| TCG | `--dump-always --mkcore` 抓一份 KSHELL 态 dump | stage 0/1/2/3 全 `ok`；gdb 能读 `.bss` 全局；不接适配器时时间线只给 dump 骨架（不算失败） |
 | TCG | 启动日志（前日志时代） | 三处 `kernel identity` 行的 `build_id` 与 `readelf -n kernel.elf` 逐字节一致：`Phase 3a`（init 加载时）、`panic_prepare ... handed=yes`（bbs 交接）、`[self_introspection]`（kernel.elf 自述） |
 | TCG | 故意把 `--elf` 换成另一份 kernel.elf | gate B 拒跑；`--allow-mismatch` 出报告且带水印 |
 | 构建产物 | 每份 kernel.elf 自带 CFI 与 DWARF | `readelf -SW` 里 `.debug_frame` / `.debug_info` / `.debug_line` / `.symtab` 四段齐全；`gdb -batch -ex "maintenance info sections"` 能看到 `.debug_frame`；`.init_array` / `.tdata` / `.gcc_except_table` 一个都不许有（`kld.ld` 的 `/DISCARD/`） |
+| 宿主单测 | 两个时钟域、只给其中一个锚点 | 分轨输出 + `stages/timeline.json` = `partial`，不出现交错排序 |
 | 真机 | 一份真 panic dump | stage 0 三判据全绿；stage 2 三源对上；报告能让第二个人复核 |
 | 真机 | 老 dump（note 176 B，无身份字段） | 不报错，走"降级：身份未知"路径 |
 
@@ -326,7 +376,8 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 1. **stage 0 + 2**（遗言/槽位/吹哨核/身份）——半天量级，且当场就能出结论。
 2. **stage 1**（`--from-note` 的 mkcore）+ gdb 自证（先 `x/10i $pc` 证明能按虚拟地址读）。
 3. **stage 3**（阶段判据 + 三路枚举 + 体检 + 候选帧链）。
-4. **stage 5**（时间线，可与 3 并行）。
+4. **时间线扩展**（可选，不占 DAG 位置）：工具只交付事件 schema + 合并骨架
+   （`pm-timeline.py` + `events/README.md`）；适配器跟着具体战役写，不进本仓契约。
 5. **stage 4**（PT triage → 按需全解）。
 
 成熟度：本文是 draft。跑过**三份**真机 dump（含一份 note 176 B 的老 dump）
