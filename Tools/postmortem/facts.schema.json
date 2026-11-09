@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sparrowos.local/schemas/facts.schema.json",
+  "title": "postmortem facts.json",
+  "description": "pm-dump 写出的唯一机器可读事实源。只增不改：新字段尾部追加、schema_version 自增；渲染器遇未知字段必须忽略。",
+  "type": "object",
+  "required": ["schema_version", "tool", "input", "checks"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+
+    "tool": {
+      "type": "object",
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+
+    "input": {
+      "type": "object",
+      "required": ["path", "bytes"],
+      "properties": {
+        "path": { "type": "string" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+
+    "note": {
+      "type": ["object", "null"],
+      "description": "SPARROW note；null = 不是我们的转储 / 没有 PT_NOTE。descsz 就是版本号（176=v1 / 288=v2）。",
+      "required": ["descsz", "version"],
+      "properties": {
+        "descsz": { "type": "integer", "enum": [176, 288] },
+        "version": { "type": "string", "enum": ["v1", "v2"] },
+        "note_off": { "type": "integer" },
+        "desc_off": { "type": "integer" },
+        "t0": { "type": "integer" },
+        "t0_ns": { "type": "integer", "minimum": 0, "maximum": 999999999 },
+        "t1_ns": { "type": "integer", "minimum": 0, "maximum": 999999999 },
+        "t1": { "type": "integer" },
+        "all_dump_bytes": { "type": "integer" },
+        "logical_processor_count": { "type": "integer" },
+        "executor_x2apic_id": { "type": "integer" },
+        "gs_complex_base": { "type": "integer" },
+        "kintervals": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": ["name", "vbase", "pbase", "bytes"],
+            "properties": {
+              "name": { "type": "string", "enum": [".text", ".data", ".rodata", ".bss"] },
+              "vbase": { "type": "integer" },
+              "pbase": { "type": "integer" },
+              "bytes": { "type": "integer" },
+              "access": { "type": "integer", "description": "pgaccess 原始位，2 B" }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+
+    "elf": {
+      "type": ["object", "null"],
+      "description": "候选 kernel.elf（--elf 给出时）。seg_hash_mask 位 i 置位 = seg_fnv64[i] 有效（.bss 无源字节，恒 0）。",
+      "required": ["path", "ok"],
+      "properties": {
+        "path": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "why": { "type": "string" },
+        "bytes": { "type": "integer" },
+        "build_id": { "type": "string", "description": "hex；空 = 该 ELF 没打 build-id" },
+        "seg_hash_mask": { "type": "integer" },
+        "seg_fnv64": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 },
+        "seg_bytes": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 }
+      },
+      "additionalProperties": true
+    },
+
+    "identity": {
+      "type": "object",
+      "description": "镜像身份 2×2 判读的原料与结论。verdict: same_file / same_code / tampered / different / unknown。",
+      "required": ["note_usable", "verdict", "verdict_source", "detail"],
+      "properties": {
+        "note_usable": { "type": "boolean" },
+        "note_build_id": { "type": "string" },
+        "note_image_bytes": { "type": "integer" },
+        "note_seg_hash_mask": { "type": "integer" },
+        "note_seg_fnv64": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 },
+        "note_seg_bytes": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 },
+        "dump_seg_hash_mask": { "type": "integer", "description": "v1 兜底：从 dump 字节现算的段" },
+        "dump_seg_fnv64": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 },
+        "verdict": { "type": "string", "enum": ["same_file", "same_code", "tampered", "different", "unknown"] },
+        "verdict_source": { "type": "string", "enum": ["note", "content", "none"] },
+        "detail": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+
+    "checks": {
+      "type": "array",
+      "description": "逐条自洽检查。grade: ok / warn / fail。id 稳定、可供脚本引用。",
+      "items": {
+        "type": "object",
+        "required": ["id", "grade", "text"],
+        "properties": {
+          "id": { "type": "string" },
+          "grade": { "type": "string", "enum": ["ok", "warn", "fail"] },
+          "text": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    },
+
+    "loads": {
+      "type": "array",
+      "description": "PT_LOAD 列表（p_vaddr == p_paddr 的物理视图）。",
+      "items": {
+        "type": "object",
+        "required": ["paddr", "filesz", "memsz", "off"],
+        "properties": {
+          "paddr": { "type": "integer" },
+          "filesz": { "type": "integer" },
+          "memsz": { "type": "integer" },
+          "off": { "type": "integer" }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

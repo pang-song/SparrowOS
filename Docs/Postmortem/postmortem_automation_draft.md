@@ -5,7 +5,7 @@
 > **性质**：本目录的**唯一权威**——工具集规格、阶段划分、机器可读契约都写在这里。
 > `Tools/postmortem/` 只放实现与薄壳 README，**不复述**判据。
 > **纪律：改工具 ⇒ 同一回合改本文**；两处冲突以本文为准并立刻修正薄壳。
-> **配套代码**：`Tools/postmortem/`（待建）、`Tools/vmcore-inspect/`、
+> **配套代码**：`Tools/postmortem/`（已落地 stage 0）、`Tools/vmcore-inspect/`、
 > `Tools/tcg-trace/vmcore-mkcore.py`、`Tools/wraith/`、`Tools/tcg-trace/ring-dump.py`。
 
 ---
@@ -374,6 +374,8 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 ## 8. 落地顺序（每步都能独立出结论）
 
 1. **stage 0 + 2**（遗言/槽位/吹哨核/身份）——半天量级，且当场就能出结论。
+   （2026-11-09：stage 0 已落地 —— `pm-dump` 出 `facts.json`，`stage_0.py` 判读，
+   `render.py` 出报告骨架；首个真实样本是 note v1 的老 dump，走的是"身份未知"降级路径。）
 2. **stage 1**（`--from-note` 的 mkcore）+ gdb 自证（先 `x/10i $pc` 证明能按虚拟地址读）。
 3. **stage 3**（阶段判据 + 三路枚举 + 体检 + 候选帧链）。
 4. **时间线扩展**（可选，不占 DAG 位置）：工具只交付事件 schema + 合并骨架

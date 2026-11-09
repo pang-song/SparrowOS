@@ -5,6 +5,8 @@
 # ── 编译输出目录 ──────────────────────────────────
 out/
 /build/
+# 宿主工具（vmcore-inspect / postmortem）的独立构建目录
+/build-*/
 
 # ── in-source CMake 构建中间产物 ──────────────────
 src/**/CMakeFiles/

@@ -1,0 +1,796 @@
+/**
+ * pm-dump.cpp — 转储事实读取器（postmortem stage 0/2/3 的输入层）
+ *
+ * 契约：Docs/Postmortem/postmortem_automation_draft.md §2/§3/§4
+ *   · 只产出**事实 + 指纹**，不下因果结论（结论区留给 stage_*.py 与人）；
+ *   · 盘上布局只认 src/include/abi/ 下的头 —— 与写入方共用同一份结构体与
+ *     static_assert，改字段两边一起编译期炸，不存在"工具忘了跟"。
+ *   · 不解析 CPU 寄存器、不做符号化、不建虚拟视图：那是 stage 1/3 与 gdb 的活。
+ *
+ * 用法：
+ *   pm-dump <dump.vmcore> [--elf kernel.elf] [--json facts.json] [--quiet]
+ *
+ *   --elf    给一份候选 kernel.elf。给了才做镜像身份对账（§4）：
+ *            build_id（PT_NOTE 里的 NT_GNU_BUILD_ID）+ 四段源字节 FNV-1a，
+ *            v1 老 dump（note 176 B）则退化为"用 dump 里的字节现算再比"。
+ *   --json   输出路径；缺省写 stdout。
+ *
+ * 退出码：0 = facts 已写出（判定结论在 JSON 里，不在退出码里）；
+ *         2 = 用法错误 / 打不开输入 / 连 ELF 头都读不出来。
+ *
+ * 为什么退出码不承担判定：stage 之间只通过 JSON 通信，一个阶段失败要能让
+ * 其余阶段照跑（§1 硬约束 2）。"这不是 SparrowOS 转储"是**结论**，不是崩溃。
+ */
+#include <elf.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "abi/kernel_identity.h"
+#include "abi/sparrowos_vmcore.h"
+
+namespace {
+
+/* ── 小工具 ─────────────────────────────────────────────────────── */
+
+bool pread_all(int fd, void* buf, size_t len, uint64_t off)
+{
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    while (len > 0) {
+        const ssize_t n = ::pread(fd, p, len, static_cast<off_t>(off));
+        if (n <= 0) return false;
+        p += n;
+        len -= static_cast<size_t>(n);
+        off += static_cast<uint64_t>(n);
+    }
+    return true;
+}
+
+std::string hex(const uint8_t* p, size_t n)
+{
+    static const char k[] = "0123456789abcdef";
+    std::string s;
+    s.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        s.push_back(k[p[i] >> 4]);
+        s.push_back(k[p[i] & 0xF]);
+    }
+    return s;
+}
+
+std::string u64s(uint64_t v) { return std::to_string(v); }
+
+/* ── 极简 JSON 输出器（无第三方依赖） ──────────────────────────── */
+
+std::string jq(const std::string& v)
+{
+    std::string o = "\"";
+    for (unsigned char c : v) {
+        switch (c) {
+        case '"':  o += "\\\""; break;
+        case '\\': o += "\\\\"; break;
+        case '\n': o += "\\n";  break;
+        case '\r': o += "\\r";  break;
+        case '\t': o += "\\t";  break;
+        default:
+            if (c < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof(b), "\\u%04x", c);
+                o += b;
+            } else {
+                o += static_cast<char>(c);
+            }
+        }
+    }
+    o += "\"";
+    return o;
+}
+
+class JBuf {
+public:
+    std::string b;
+    std::vector<char> first{1};
+
+    void pre()
+    {
+        if (!first.back()) b += ',';
+        first.back() = 0;
+    }
+    void kstr(const char* k, const std::string& v) { pre(); b += jq(k) + ":" + jq(v); }
+    void kraw(const char* k, const std::string& v) { pre(); b += jq(k) + ":" + v; }
+    void ku64(const char* k, uint64_t v) { pre(); b += jq(k) + ":" + std::to_string(v); }
+    void ki64(const char* k, int64_t v) { pre(); b += jq(k) + ":" + std::to_string(v); }
+    void kbool(const char* k, bool v) { pre(); b += jq(k) + ":" + (v ? "true" : "false"); }
+    void knull(const char* k) { pre(); b += jq(k) + ":null"; }
+    void kobj(const char* k) { pre(); b += jq(k) + ":{"; first.push_back(1); }
+    void karr(const char* k) { pre(); b += jq(k) + ":["; first.push_back(1); }
+    void close_obj() { b += '}'; first.pop_back(); }
+    void close_arr() { b += ']'; first.pop_back(); }
+    void elem(const std::string& v) { pre(); b += v; }
+    void elem_str(const std::string& v) { pre(); b += jq(v); }
+    /// 数组元素是个对象：先 pre()（父容器记逗号），再开新一层。
+    void elem_obj() { pre(); b += '{'; first.push_back(1); }
+};
+
+/* ── 转储侧 ─────────────────────────────────────────────────────── */
+
+struct Load {
+    uint64_t off, vaddr, paddr, filesz, memsz;
+};
+
+struct Dump {
+    int fd = -1;
+    uint64_t size = 0;
+    std::vector<Load> loads;
+    std::vector<std::pair<uint64_t, uint64_t>> note_ranges; ///< PT_NOTE: (off, filesz)
+
+    /// 物理地址区间 → 文件偏移。PA 视图是 dump 的唯一视角（p_vaddr == p_paddr）。
+    bool pa_to_off(uint64_t pa, uint64_t len, uint64_t* off) const
+    {
+        for (const auto& l : loads) {
+            if (pa >= l.paddr && pa + len <= l.paddr + l.filesz) {
+                *off = l.off + (pa - l.paddr);
+                return true;
+            }
+        }
+        return false;
+    }
+    bool read_pa(uint64_t pa, void* dst, uint64_t len) const
+    {
+        uint64_t off = 0;
+        if (!pa_to_off(pa, len, &off)) return false;
+        return pread_all(fd, dst, len, off);
+    }
+    /// 虚拟地址 → PA：只能靠 note 的四段（kintervals）贴图，不做页表行走。
+    bool va_to_pa(const SparrowOS_note_struct_t& n, uint64_t va, uint64_t* pa) const
+    {
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            const uint64_t vb = n.kintervals[i].vbase();
+            const uint64_t bytes = n.kintervals[i].byte_cnt();
+            if (bytes != 0 && va >= vb && va < vb + bytes) {
+                *pa = n.kintervals[i].pbase() + (va - vb);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct Check {
+    std::string id;
+    std::string grade; ///< ok / warn / fail
+    std::string text;
+};
+
+void add_check(std::vector<Check>& v, const char* id, bool ok, std::string text,
+               bool warn_only = false)
+{
+    v.push_back({id, ok ? "ok" : (warn_only ? "warn" : "fail"), std::move(text)});
+}
+
+/* ── note ───────────────────────────────────────────────────────── */
+
+struct NoteHit {
+    bool found = false;
+    bool descsz_ok = false;
+    uint64_t note_off = 0;
+    uint64_t desc_off = 0;
+    Elf64_Nhdr nh{};
+    SparrowOS_note_struct_t desc{};
+};
+
+uint32_t align4(uint32_t v) { return (v + 3u) & ~3u; }
+
+void scan_note_blob(const std::vector<uint8_t>& buf, uint64_t blob_off, NoteHit* hit)
+{
+    uint64_t pos = 0;
+    while (pos + sizeof(Elf64_Nhdr) <= buf.size()) {
+        Elf64_Nhdr nh{};
+        std::memcpy(&nh, buf.data() + pos, sizeof(nh));
+        const uint64_t name_at = pos + sizeof(Elf64_Nhdr);
+        const uint64_t desc_at = name_at + align4(nh.n_namesz);
+        const uint64_t next = desc_at + align4(nh.n_descsz);
+        if (desc_at > buf.size() || next > buf.size()) return;
+
+        const bool owner_match =
+            nh.n_namesz >= 7 && nh.n_namesz <= SPARROWOS_VMCORE_NOTE_OWNER_BYTES &&
+            std::memcmp(buf.data() + name_at, SPARROWOS_VMCORE_NOTE_OWNER, 7) == 0;
+
+        if (owner_match && !hit->found) {
+            hit->found = true;
+            hit->nh = nh;
+            hit->note_off = blob_off + pos;
+            hit->desc_off = blob_off + desc_at;
+            hit->descsz_ok = (nh.n_descsz == SPARROWOS_VMCORE_NOTE_DESC_BYTES ||
+                              nh.n_descsz == SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1);
+            const uint32_t copy = (nh.n_descsz < sizeof(SparrowOS_note_struct_t))
+                                      ? nh.n_descsz
+                                      : static_cast<uint32_t>(sizeof(SparrowOS_note_struct_t));
+            std::memcpy(&hit->desc, buf.data() + desc_at, copy);
+        }
+        pos = next;
+    }
+}
+
+/* ── 候选 kernel.elf ────────────────────────────────────────────── */
+
+struct ElfSec {
+    std::string name;
+    uint32_t type = 0;
+    uint64_t addr = 0, off = 0, size = 0;
+};
+
+struct ElfInfo {
+    bool ok = false;
+    std::string why;
+    uint64_t size = 0;
+    uint8_t build_id[KERNEL_BUILD_ID_MAX]{};
+    uint32_t build_id_len = 0;
+    std::map<std::string, ElfSec> secs;
+    uint64_t seg_fnv64[KERNEL_IDENTITY_SEG_COUNT]{};
+    uint64_t seg_bytes[KERNEL_IDENTITY_SEG_COUNT]{};
+    uint32_t seg_hash_mask = 0;
+};
+
+/// note 的 descsz 就是版本号；v1 没有身份字段。
+bool note_identity_usable(const NoteHit& hit)
+{
+    return hit.found && hit.descsz_ok &&
+           kernel_identity_is_usable(&hit.desc.kernel_id) &&
+           hit.desc.kernel_id.build_id_len != 0;
+}
+
+/* ── 四段源字节 FNV（与 init phase_3a 同一算法、同一取段规则） ──── */
+
+struct KSegSpec {
+    const char* name;
+    bool prefix;
+    uint32_t kseg;
+};
+
+constexpr KSegSpec k_kseg_spec[SPARROWOS_KSEG_COUNT] = {
+    {".text", true, SPARROWOS_KSEG_TEXT},
+    {".data", false, SPARROWOS_KSEG_DATA},
+    {".rodata", false, SPARROWOS_KSEG_RODATA},
+    {".bss", false, SPARROWOS_KSEG_BSS},
+};
+
+uint64_t fnv_update(uint64_t h, const uint8_t* p, size_t n)
+{
+    constexpr uint64_t kPrime = 0x100000001b3ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= kPrime;
+    }
+    return h;
+}
+
+constexpr uint64_t k_fnv_offset = 0xcbf29ce484222325ULL;
+
+uint64_t fnv_file_range(int fd, uint64_t off, uint64_t len)
+{
+    static uint8_t buf[1 << 20];
+    uint64_t h = k_fnv_offset;
+    while (len > 0) {
+        const size_t n = static_cast<size_t>(len > sizeof(buf) ? sizeof(buf) : len);
+        if (!pread_all(fd, buf, n, off)) return 0;
+        h = fnv_update(h, buf, n);
+        off += n;
+        len -= n;
+    }
+    return h;
+}
+
+/**
+ * 段匹配规则必须与 init phase_3a 的门闩一致：`.text` 前缀（兼容 .text_main），
+ * 其余精确命中。这里额外偏向"精确名优先"，避免将来出现 .text.foo 时选错。
+ */
+const ElfSec* find_kseg(const ElfInfo& e, const KSegSpec& s)
+{
+    auto exact = e.secs.find(s.name);
+    if (exact != e.secs.end()) return &exact->second;
+    if (!s.prefix) return nullptr;
+    for (const auto& kv : e.secs) {
+        if (kv.first.rfind(s.name, 0) == 0) return &kv.second;
+    }
+    return nullptr;
+}
+
+bool load_elf(const char* path, ElfInfo* out)
+{
+    const int fd = ::open(path, O_RDONLY);
+    if (fd < 0) {
+        out->why = "打不开";
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        out->why = "fstat 失败";
+        return false;
+    }
+    out->size = static_cast<uint64_t>(st.st_size);
+    std::vector<uint8_t> f(out->size);
+    if (!pread_all(fd, f.data(), f.size(), 0)) {
+        ::close(fd);
+        out->why = "读取失败";
+        return false;
+    }
+    ::close(fd);
+
+    if (f.size() < sizeof(Elf64_Ehdr) || std::memcmp(f.data(), ELFMAG, SELFMAG) != 0) {
+        out->why = "不是 ELF";
+        return false;
+    }
+    Elf64_Ehdr eh{};
+    std::memcpy(&eh, f.data(), sizeof(eh));
+    if (eh.e_shnum == 0 || eh.e_shstrndx >= eh.e_shnum ||
+        eh.e_shoff + static_cast<uint64_t>(eh.e_shnum) * sizeof(Elf64_Shdr) > f.size()) {
+        out->why = "没有可用的节表";
+        return false;
+    }
+
+    std::vector<Elf64_Shdr> shs(eh.e_shnum);
+    std::memcpy(shs.data(), f.data() + eh.e_shoff, shs.size() * sizeof(Elf64_Shdr));
+    const Elf64_Shdr& shstr = shs[eh.e_shstrndx];
+    if (shstr.sh_offset + shstr.sh_size > f.size()) {
+        out->why = "节名表越界";
+        return false;
+    }
+    const char* names = reinterpret_cast<const char*>(f.data() + shstr.sh_offset);
+
+    for (uint32_t i = 0; i < eh.e_shnum; ++i) {
+        const uint64_t noff = shs[i].sh_name;
+        if (noff >= shstr.sh_size) continue;
+        ElfSec s;
+        s.name = names + noff;
+        s.type = shs[i].sh_type;
+        s.addr = shs[i].sh_addr;
+        s.off = shs[i].sh_offset;
+        s.size = shs[i].sh_size;
+        if (s.off + s.size > f.size() && s.type != SHT_NOBITS) continue; // 截断的候选
+        out->secs.emplace(s.name, s);
+    }
+
+    /* 四段源字节 FNV：取段规则与 phase_3a 一致（.text 前缀 / 其余精确） */
+    for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+        const ElfSec* s = find_kseg(*out, k_kseg_spec[i]);
+        if (s == nullptr) continue;
+        out->seg_bytes[i] = s->size;
+        if (s->type == SHT_NOBITS) continue; // .bss：文件里没有源字节
+        out->seg_fnv64[i] =
+            fnv_update(k_fnv_offset, f.data() + s->off, static_cast<size_t>(s->size));
+        out->seg_hash_mask |= KERNEL_IDENTITY_HASH_VALID(i);
+    }
+
+    /* build-id：PT_NOTE 里的 NT_GNU_BUILD_ID */
+    if (eh.e_phoff + static_cast<uint64_t>(eh.e_phnum) * sizeof(Elf64_Phdr) <= f.size()) {
+        std::vector<Elf64_Phdr> phs(eh.e_phnum);
+        std::memcpy(phs.data(), f.data() + eh.e_phoff, phs.size() * sizeof(Elf64_Phdr));
+        for (const auto& ph : phs) {
+            if (ph.p_type != PT_NOTE) continue;
+            if (ph.p_offset + ph.p_filesz > f.size()) continue;
+            uint64_t pos = 0;
+            const uint8_t* base = f.data() + ph.p_offset;
+            while (pos + sizeof(Elf64_Nhdr) <= ph.p_filesz) {
+                Elf64_Nhdr nh{};
+                std::memcpy(&nh, base + pos, sizeof(nh));
+                const uint64_t name_at = pos + sizeof(Elf64_Nhdr);
+                const uint64_t desc_at = name_at + align4(nh.n_namesz);
+                const uint64_t next = desc_at + align4(nh.n_descsz);
+                if (desc_at > ph.p_filesz || next > ph.p_filesz) break;
+                if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 &&
+                    std::memcmp(base + name_at, "GNU", 4) == 0 &&
+                    nh.n_descsz <= KERNEL_BUILD_ID_MAX) {
+                    out->build_id_len = nh.n_descsz;
+                    std::memcpy(out->build_id, base + desc_at, nh.n_descsz);
+                }
+                pos = next;
+            }
+        }
+    }
+
+    out->ok = true;
+    return true;
+}
+
+} // namespace
+
+/* ── main ───────────────────────────────────────────────────────── */
+
+int main(int argc, char** argv)
+{
+    const char* dump_path = nullptr;
+    const char* elf_path = nullptr;
+    const char* json_path = nullptr;
+    bool quiet = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "--elf") == 0 && i + 1 < argc) {
+            elf_path = argv[++i];
+        } else if (std::strcmp(a, "--json") == 0 && i + 1 < argc) {
+            json_path = argv[++i];
+        } else if (std::strcmp(a, "--quiet") == 0) {
+            quiet = true;
+        } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
+            std::printf(
+                "用法: pm-dump <dump.vmcore> [--elf kernel.elf] [--json facts.json] [--quiet]\n"
+                "\n"
+                "  读出 stage 0 的事实（note / 镜像身份对账 / 自洽检查），写成 facts.json。\n"
+                "  结论不在这里下 —— 由 stage_*.py 消费 facts.json 判定。\n"
+                "\n"
+                "退出码: 0=facts 已写出  2=用法/IO 失败\n");
+            return 0;
+        } else if (a[0] != '-' && dump_path == nullptr) {
+            dump_path = a;
+        } else {
+            std::fprintf(stderr, "多余的参数: %s（--help 查看用法）\n", a);
+            return 2;
+        }
+    }
+    if (dump_path == nullptr) {
+        std::fprintf(stderr, "缺少输入文件；--help 查看用法\n");
+        return 2;
+    }
+
+    Dump d;
+    d.fd = ::open(dump_path, O_RDONLY);
+    if (d.fd < 0) {
+        std::fprintf(stderr, "打开 %s 失败: %s\n", dump_path, std::strerror(errno));
+        return 2;
+    }
+    struct stat st{};
+    if (::fstat(d.fd, &st) != 0) {
+        std::fprintf(stderr, "fstat %s 失败\n", dump_path);
+        ::close(d.fd);
+        return 2;
+    }
+    d.size = static_cast<uint64_t>(st.st_size);
+
+    std::vector<Check> checks;
+    JBuf j;
+    j.b = "{";
+    j.first[0] = 1;
+    j.ku64("schema_version", 1);
+    j.kobj("tool");
+    j.kstr("name", "pm-dump");
+    j.kstr("version", "0.1.0");
+    j.close_obj();
+    j.kobj("input");
+    j.kstr("path", dump_path);
+    j.ku64("bytes", d.size);
+    j.close_obj();
+
+    /* ── 1. ELF 头 + phdr ── */
+    Elf64_Ehdr eh{};
+    const bool ehdr_ok = d.size >= sizeof(eh) && pread_all(d.fd, &eh, sizeof(eh), 0) &&
+                         std::memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0;
+    if (!ehdr_ok) {
+        std::fprintf(stderr, "%s: 不是 ELF 文件\n", dump_path);
+        ::close(d.fd);
+        return 2;
+    }
+
+    add_check(checks, "elf.class64", eh.e_ident[EI_CLASS] == ELFCLASS64, "ELF64 类");
+    add_check(checks, "elf.lsb", eh.e_ident[EI_DATA] == ELFDATA2LSB, "小端序");
+    add_check(checks, "elf.type_core", eh.e_type == ET_CORE,
+              "e_type == ET_CORE（内存转储，不是可执行文件）");
+    add_check(checks, "elf.machine", eh.e_machine == EM_X86_64, "e_machine == EM_X86_64");
+    add_check(checks, "elf.phentsize", eh.e_phentsize == sizeof(Elf64_Phdr),
+              "e_phentsize == 56");
+
+    bool phdr_ok = eh.e_phnum != 0 &&
+                   eh.e_phoff + static_cast<uint64_t>(eh.e_phnum) * sizeof(Elf64_Phdr) <=
+                       d.size;
+    if (phdr_ok) {
+        std::vector<Elf64_Phdr> phs(eh.e_phnum);
+        phdr_ok = pread_all(d.fd, phs.data(), phs.size() * sizeof(Elf64_Phdr), eh.e_phoff);
+        if (phdr_ok) {
+            for (const auto& ph : phs) {
+                if (ph.p_type == PT_LOAD) {
+                    d.loads.push_back({ph.p_offset, ph.p_vaddr, ph.p_paddr, ph.p_filesz,
+                                       ph.p_memsz});
+                } else if (ph.p_type == PT_NOTE) {
+                    d.note_ranges.emplace_back(ph.p_offset, ph.p_filesz);
+                }
+            }
+        }
+    }
+    add_check(checks, "elf.phdrs", phdr_ok, "program header 表可读");
+
+    /* ── 2. note ── */
+    NoteHit note;
+    if (phdr_ok) {
+        for (const auto& r : d.note_ranges) {
+            if (r.second == 0 || r.second > (1u << 20) || r.first + r.second > d.size) continue;
+            std::vector<uint8_t> blob(r.second);
+            if (!pread_all(d.fd, blob.data(), blob.size(), r.first)) continue;
+            scan_note_blob(blob, r.first, &note);
+        }
+    }
+    add_check(checks, "note.present", note.found, "SPARROW note 存在（owner/type 匹配）");
+    if (note.found) {
+        add_check(checks, "note.descsz", note.descsz_ok,
+                  "descsz ∈ {176, 288}（" + u64s(note.nh.n_descsz) + " B）");
+        add_check(checks, "note.type", note.nh.n_type == SPARROWOS_VMCORE_NOTE_TYPE,
+                  "note type == 0x53504D44");
+    }
+
+    const SparrowOS_note_struct_t& nd = note.desc;
+    const bool is_ours = note.found && note.descsz_ok &&
+                         note.nh.n_type == SPARROWOS_VMCORE_NOTE_TYPE &&
+                         note.nh.n_namesz == SPARROWOS_VMCORE_NOTE_OWNER_BYTES;
+    add_check(checks, "dump.is_sparrowos", is_ours,
+              is_ours ? "判定为 SparrowOS 全量内存转储" : "不是 SparrowOS 转储");
+
+    if (is_ours) {
+        add_check(checks, "note.complete", nd.dump_end_posix_s != 0,
+                  "dump 已完成（note 最后写，dump_end != 0）");
+        add_check(checks, "note.time_order",
+                  nd.dump_start_posix_s <= nd.dump_end_posix_s, "时间窗口 t0 <= t1");
+        add_check(checks, "note.ns_range",
+                  nd.start_dump_ns < 1000000000u && nd.end_dump_ns < 1000000000u,
+                  "纳秒字段落在 [0, 1e9)");
+        uint64_t sum = 0;
+        bool phys = true, load_nonempty = true;
+        for (const auto& l : d.loads) {
+            sum += l.filesz;
+            if (l.vaddr != l.paddr) phys = false;
+            if (l.filesz == 0) load_nonempty = false;
+        }
+        add_check(checks, "note.bytes_sum", sum == nd.all_dump_bytes_count,
+                  "all_dump_bytes_count == Σ PT_LOAD p_filesz");
+        add_check(checks, "loads.phys", phys, "所有 PT_LOAD 的 p_vaddr == p_paddr（物理视图）");
+        if (!load_nonempty) add_check(checks, "loads.nonempty", false, "存在 p_filesz=0 的 PT_LOAD");
+
+        uint64_t data_end = 0;
+        for (const auto& l : d.loads) data_end = std::max(data_end, l.off + l.filesz);
+        add_check(checks, "file.size", data_end == d.size,
+                  "文件尺寸 == 最后一段末尾（无截断、无尾巴）");
+        add_check(checks, "note.lpc", nd.logical_processor_count > 0 &&
+                                          nd.logical_processor_count <= 1024,
+                  "logical_processor_count 合理");
+
+        auto covered = [&](uint64_t pa, uint64_t len) {
+            for (const auto& l : d.loads) {
+                if (pa >= l.paddr && pa + len <= l.paddr + l.filesz) return true;
+            }
+            return false;
+        };
+        add_check(checks, "note.gs_in_dump", covered(nd.GS_complex_base, 8),
+                  "GS_complex_base 落在某个 PT_LOAD 内");
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            const uint64_t pa = nd.kintervals[i].pbase();
+            const uint64_t bytes = nd.kintervals[i].byte_cnt();
+            add_check(checks, ("note.kseg_in_dump[" + std::to_string(i) + "]").c_str(),
+                      bytes != 0 && covered(pa, bytes),
+                      std::string("kintervals[") + std::to_string(i) + "] (" +
+                          k_kseg_spec[i].name + ") 完整落在某个 PT_LOAD 内");
+        }
+    }
+
+    /* ── 3. 候选 elf + 身份对账（§4） ── */
+    ElfInfo elf;
+    const bool have_elf = elf_path != nullptr && load_elf(elf_path, &elf);
+    if (elf_path != nullptr && !have_elf) {
+        add_check(checks, "elf.candidate", false, "候选 kernel.elf 不可用：" + elf.why);
+    }
+
+    uint64_t elf_seg_fnv64[SPARROWOS_KSEG_COUNT]{};
+    uint64_t elf_seg_bytes[SPARROWOS_KSEG_COUNT]{};
+    uint32_t elf_seg_mask = 0;
+    if (have_elf) {
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            elf_seg_fnv64[i] = elf.seg_fnv64[i];
+            elf_seg_bytes[i] = elf.seg_bytes[i];
+        }
+        elf_seg_mask = elf.seg_hash_mask;
+    }
+    const bool note_id = is_ours && note_identity_usable(note);
+    const kernel_identity_t& nid = nd.kernel_id;
+
+    // v1 兜底：用 dump 里的字节现算四段 FNV，再与候选 elf 对账（§4.1 的"旧口径"）。
+    uint64_t dump_seg_fnv64[SPARROWOS_KSEG_COUNT]{};
+    uint32_t dump_seg_mask = 0;
+    if (is_ours && have_elf) {
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            const ElfSec* s = find_kseg(elf, k_kseg_spec[i]);
+            if (s == nullptr || s->type == SHT_NOBITS || s->size == 0) continue;
+            uint64_t off = 0;
+            if (!d.pa_to_off(nd.kintervals[i].pbase(), s->size, &off)) continue;
+            dump_seg_fnv64[i] = fnv_file_range(d.fd, off, s->size);
+            dump_seg_mask |= KERNEL_IDENTITY_HASH_VALID(i);
+        }
+    }
+
+    std::string verdict = "unknown";
+    std::string verdict_src = "none";
+    std::string verdict_detail;
+    if (have_elf && note_id) {
+        verdict_src = "note";
+        const bool bid_match = nid.build_id_len == elf.build_id_len &&
+                               std::memcmp(nid.build_id, elf.build_id, elf.build_id_len) == 0;
+        bool seg_match = (nid.seg_hash_mask & elf_seg_mask) != 0;
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            const uint32_t bit = KERNEL_IDENTITY_HASH_VALID(i);
+            if ((nid.seg_hash_mask & bit) == 0 || (elf_seg_mask & bit) == 0) continue;
+            if (nid.seg_fnv64[i] != elf_seg_fnv64[i] || nid.seg_bytes[i] != elf_seg_bytes[i])
+                seg_match = false;
+        }
+        if (bid_match && seg_match) {
+            verdict = "same_file";
+            verdict_detail = "build_id 与四段源字节 FNV 全部一致";
+        } else if (!bid_match && seg_match) {
+            verdict = "same_code";
+            verdict_detail = "build_id 不同、四段源字节一致（同代码、不同构建产物）";
+        } else if (bid_match && !seg_match) {
+            verdict = "tampered";
+            verdict_detail = "build_id 一致但段字节不同（同一文件、内存内容被改）";
+        } else {
+            verdict = "different";
+            verdict_detail = "build_id 与段字节都不同";
+        }
+    } else if (have_elf && is_ours) {
+        verdict_src = "content";
+        bool any = false, all = true;
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            const uint32_t bit = KERNEL_IDENTITY_HASH_VALID(i);
+            if ((dump_seg_mask & bit) == 0 || (elf_seg_mask & bit) == 0) continue;
+            any = true;
+            if (dump_seg_fnv64[i] != elf_seg_fnv64[i]) all = false;
+        }
+        if (any && all) {
+            verdict = "same_code";
+            verdict_detail = "note 无身份（v1）：dump 内四段字节与候选 elf 一致";
+        } else if (any) {
+            verdict = "different";
+            verdict_detail = "note 无身份（v1）：dump 内四段字节与候选 elf 不一致";
+        } else {
+            verdict = "unknown";
+            verdict_detail = "note 无身份且段字节不可比（候选 elf 段不可达）";
+        }
+    } else if (!have_elf) {
+        verdict_detail = "未提供候选 kernel.elf，身份无从对账";
+    }
+
+    /* ── 4. 写 facts.json ── */
+
+    if (note.found) {
+        j.kobj("note");
+        j.ku64("descsz", note.nh.n_descsz);
+        j.kstr("version", note.nh.n_descsz == SPARROWOS_VMCORE_NOTE_DESC_BYTES ? "v2" : "v1");
+        j.ku64("note_off", note.note_off);
+        j.ku64("desc_off", note.desc_off);
+        j.ku64("t0", nd.dump_start_posix_s);
+        j.ku64("t0_ns", nd.start_dump_ns);
+        j.ku64("t1_ns", nd.end_dump_ns);
+        j.ku64("t1", nd.dump_end_posix_s);
+        j.ku64("all_dump_bytes", nd.all_dump_bytes_count);
+        j.ku64("logical_processor_count", nd.logical_processor_count);
+        j.ku64("executor_x2apic_id", nd.executor_x2apic_id);
+        j.ku64("gs_complex_base", nd.GS_complex_base);
+        j.karr("kintervals");
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            j.elem_obj();
+            j.kstr("name", k_kseg_spec[i].name);
+            j.ku64("vbase", nd.kintervals[i].vbase());
+            j.ku64("pbase", nd.kintervals[i].pbase());
+            j.ku64("bytes", nd.kintervals[i].byte_cnt());
+            uint16_t acc_bits = 0;
+            static_assert(sizeof(nd.kintervals[i].access) == 2, "pgaccess 位域 2B");
+            std::memcpy(&acc_bits, &nd.kintervals[i].access, 2);
+            j.ku64("access", acc_bits);
+            j.close_obj();
+        }
+        j.close_arr();
+        j.close_obj();
+    } else {
+        j.knull("note");
+    }
+
+    if (elf_path != nullptr) {
+        j.kobj("elf");
+        j.kstr("path", elf_path);
+        j.kbool("ok", have_elf);
+        if (!have_elf) j.kstr("why", elf.why);
+        j.ku64("bytes", elf.size);
+        j.kstr("build_id", have_elf ? hex(elf.build_id, elf.build_id_len) : "");
+        j.ku64("seg_hash_mask", elf_seg_mask);
+        j.karr("seg_fnv64");
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) j.elem(u64s(elf_seg_fnv64[i]));
+        j.close_arr();
+        j.karr("seg_bytes");
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) j.elem(u64s(elf_seg_bytes[i]));
+        j.close_arr();
+        j.close_obj();
+    } else {
+        j.knull("elf");
+    }
+
+    j.kobj("identity");
+    j.kbool("note_usable", note_id);
+    j.kstr("note_build_id", note_id ? hex(nid.build_id, nid.build_id_len) : "");
+    j.ku64("note_image_bytes", note_id ? nid.image_bytes : 0);
+    j.ku64("note_seg_hash_mask", note_id ? nid.seg_hash_mask : 0);
+    j.karr("note_seg_fnv64");
+    for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i)
+        j.elem(u64s(note_id ? nid.seg_fnv64[i] : 0));
+    j.close_arr();
+    j.karr("note_seg_bytes");
+    for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i)
+        j.elem(u64s(note_id ? nid.seg_bytes[i] : 0));
+    j.close_arr();
+    j.ku64("dump_seg_hash_mask", dump_seg_mask);
+    j.karr("dump_seg_fnv64");
+    for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) j.elem(u64s(dump_seg_fnv64[i]));
+    j.close_arr();
+    j.kstr("verdict", verdict);
+    j.kstr("verdict_source", verdict_src);
+    j.kstr("detail", verdict_detail);
+    j.close_obj();
+
+    j.karr("checks");
+    for (const auto& c : checks) {
+        j.elem_obj();
+        j.kstr("id", c.id);
+        j.kstr("grade", c.grade);
+        j.kstr("text", c.text);
+        j.close_obj();
+    }
+    j.close_arr();
+
+    j.karr("loads");
+    for (const auto& l : d.loads) {
+        j.elem_obj();
+        j.ku64("paddr", l.paddr);
+        j.ku64("filesz", l.filesz);
+        j.ku64("memsz", l.memsz);
+        j.ku64("off", l.off);
+        j.close_obj();
+    }
+    j.close_arr();
+    j.b += "}\n";
+
+    ::close(d.fd);
+
+    bool wrote = false;
+    if (json_path != nullptr) {
+        FILE* fp = std::fopen(json_path, "w");
+        if (fp == nullptr) {
+            std::fprintf(stderr, "写 %s 失败: %s\n", json_path, std::strerror(errno));
+            return 2;
+        }
+        wrote = std::fwrite(j.b.data(), 1, j.b.size(), fp) == j.b.size();
+        std::fclose(fp);
+        if (!wrote) return 2;
+    } else {
+        std::fwrite(j.b.data(), 1, j.b.size(), stdout);
+    }
+
+    if (!quiet) {
+        const char* v = verdict.c_str();
+        std::fprintf(stderr,
+                     "pm-dump: is_sparrowos=%d complete=%d identity=%s(source=%s)\n",
+                     is_ours ? 1 : 0,
+                     (is_ours && nd.dump_end_posix_s != 0) ? 1 : 0, v,
+                     verdict_src.c_str());
+        int fail = 0, warn = 0;
+        for (const auto& c : checks) {
+            if (c.grade == "fail") ++fail;
+            if (c.grade == "warn") ++warn;
+        }
+        std::fprintf(stderr, "pm-dump: checks fail=%d warn=%d\n", fail, warn);
+    }
+    return 0;
+}
