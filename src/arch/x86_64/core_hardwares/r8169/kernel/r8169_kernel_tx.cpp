@@ -75,6 +75,7 @@ struct tx_ring_state {
     volatile uint64_t full_waits;
     volatile uint64_t not_contig;
     volatile uint64_t doorbells;
+    volatile uint64_t rekicks;       ///< ISR 补敲次数（只在「回收过 + 仍有在途」时 +1）
     volatile uint64_t bad_len;
     volatile uint64_t last_pa;       ///< 最近提交帧的物理地址（诊断 >4G/DAC）
     volatile uint32_t ready;
@@ -113,6 +114,7 @@ void tx_reset()
     __atomic_store_n(&g_tx.full_waits, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.not_contig, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.doorbells, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tx.rekicks, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.bad_len, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.last_pa, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tx.ready, 1u, __ATOMIC_RELEASE);
@@ -275,6 +277,7 @@ void tx_reap_isr()
 
     // 分批：ring_lock 只用来翻 token/收索引；唤醒在锁外做。
     uint32_t done_idx[kReapBatch];
+    bool reaped = false;
     for (;;) {
         uint32_t n = 0;
         {
@@ -311,10 +314,35 @@ void tx_reap_isr()
             bq_flush_pending(&clamps);
         }
 
-        if (n != 0)
+        if (n != 0) {
+            reaped = true;
             __atomic_add_fetch(&g_tx.completed, n, __ATOMIC_RELAXED);
+        }
         if (n < kReapBatch)
             break;
+    }
+
+    // ── 补敲门铃：Linux `rtl_tx()` 的 8168 quirk workaround ──────────
+    // 原文（r8169_main.c:4744）：
+    //   "8168 hack: TxPoll requests are lost when the Tx packets are
+    //    too close. Let's kick an extra TxPoll request when a burst of
+    //    start_xmit activity is detected."
+    //
+    // 判据与 Linux 一致：**这一轮真的回收到了东西**（否则是空转），且回收后
+    // 环里**仍有 OWN=1 的在途描述符**——那说明 MAC 手里还压着没取走的帧，
+    // 补一次 `TxPoll=NPQ` 让它重新扫环。丢一次门铃的后果是那张描述符一直
+    // OWN=1；前面几帧的 TxOK 中断照来，这里就能把它捞回来。
+    //
+    // 为什么不在提交侧每帧多敲一次：正常路径已经是每帧一次，再多敲只会在
+    // 「上一帧的门铃还没被消化」时更堵；这里要的是「漏了才补」。
+    // 为什么放在锁外：ring_lock 内不做 MMIO（见 §3.3 锁纪律）。
+    if (reaped) {
+        const uint64_t dirty = __atomic_load_n(&g_tx.dirty, __ATOMIC_ACQUIRE);
+        const uint64_t cur = __atomic_load_n(&g_tx.cur, __ATOMIC_ACQUIRE);
+        if (cur != dirty) {
+            ctl->w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
+            __atomic_add_fetch(&g_tx.rekicks, 1ull, __ATOMIC_RELAXED);
+        }
     }
 }
 
@@ -326,6 +354,7 @@ tx_stats tx_current()
     s.full_waits = __atomic_load_n(&g_tx.full_waits, __ATOMIC_RELAXED);
     s.not_contig = __atomic_load_n(&g_tx.not_contig, __ATOMIC_RELAXED);
     s.doorbells = __atomic_load_n(&g_tx.doorbells, __ATOMIC_RELAXED);
+    s.rekicks = __atomic_load_n(&g_tx.rekicks, __ATOMIC_RELAXED);
     s.bad_len = __atomic_load_n(&g_tx.bad_len, __ATOMIC_RELAXED);
     s.cur_seq = __atomic_load_n(&g_tx.cur, __ATOMIC_RELAXED);
     s.dirty_seq = __atomic_load_n(&g_tx.dirty, __ATOMIC_RELAXED);

@@ -903,7 +903,7 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out)
         out.print(klog::level::INFO,
                   "tx: ready=%u cur=%lu dirty=%lu in_flight=%u\n"
                   "tx: submitted=%lu completed=%lu full_waits=%lu "
-                  "not_contig=%lu bad_len=%lu doorbells=%lu\n"
+                  "not_contig=%lu bad_len=%lu doorbells=%lu rekicks=%lu\n"
                   "tx: irq isr=%lu tx=%lu tx_err=%lu rx=%lu stray=%lu\n",
                   s.ready ? 1u : 0u,
                   (unsigned long)s.cur_seq, (unsigned long)s.dirty_seq,
@@ -911,6 +911,7 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out)
                   (unsigned long)s.submitted, (unsigned long)s.completed,
                   (unsigned long)s.full_waits, (unsigned long)s.not_contig,
                   (unsigned long)s.bad_len, (unsigned long)s.doorbells,
+                  (unsigned long)s.rekicks,
                   (unsigned long)isr.irqs, (unsigned long)isr.tx,
                   (unsigned long)isr.tx_err, (unsigned long)isr.rx,
                   (unsigned long)isr.stray);
@@ -1138,7 +1139,7 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
             const r8169::kernel::isr_stats& is = r8169::kernel::isr_current();
             out.print(klog::level::WARNING,
                       "dump: tx submitted=%lu completed=%lu cur=%lu dirty=%lu "
-                      "in_flight=%u full_waits=%lu doorbells=%lu\n"
+                      "in_flight=%u full_waits=%lu doorbells=%lu rekicks=%lu\n"
                       "dump: isr irqs=%lu tx=%lu tx_err=%lu other=%lu stray=%lu "
                       "last_status=0x%04x\n",
                       (unsigned long)ts.submitted,
@@ -1148,6 +1149,7 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
                       (unsigned)ts.in_flight,
                       (unsigned long)ts.full_waits,
                       (unsigned long)ts.doorbells,
+                      (unsigned long)ts.rekicks,
                       (unsigned long)is.irqs,
                       (unsigned long)is.tx,
                       (unsigned long)is.tx_err,

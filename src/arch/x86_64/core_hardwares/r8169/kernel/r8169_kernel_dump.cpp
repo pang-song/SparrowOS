@@ -206,12 +206,13 @@ void log_cb(void*, const char* fmt, ...)
         const tx_stats ts = tx_current();
         const isr_stats& is = isr_current();
         log_ring_printf("tx| sub=%lu cmp=%lu fl=%lu full=%lu dbell=%lu "
-                        "ncontig=%lu badlen=%lu pa=0x%lx | isr irq=%lu tx=%lu "
-                        "err=%lu oth=%lu stray=%lu st=0x%04x",
+                        "rekick=%lu ncontig=%lu badlen=%lu pa=0x%lx | isr irq=%lu "
+                        "tx=%lu err=%lu oth=%lu stray=%lu st=0x%04x",
                         (unsigned long)ts.submitted,
                         (unsigned long)ts.completed, (unsigned long)ts.in_flight,
                         (unsigned long)ts.full_waits,
                         (unsigned long)ts.doorbells,
+                        (unsigned long)ts.rekicks,
                         (unsigned long)ts.not_contig,
                         (unsigned long)ts.bad_len,
                         (unsigned long)ts.last_pa,

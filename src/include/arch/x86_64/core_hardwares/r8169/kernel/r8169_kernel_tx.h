@@ -63,7 +63,8 @@ struct tx_stats {
     uint64_t completed = 0;
     uint64_t full_waits = 0;    ///< 因目标 entry 仍是 BUSY 而阻塞的次数
     uint64_t not_contig = 0;    ///< VA→PA 非连续/未映射，提交被拒的次数
-    uint64_t doorbells = 0;
+    uint64_t doorbells = 0;     ///< 提交侧门铃次数（正常路径：每帧一次）
+    uint64_t rekicks = 0;       ///< ISR 追加门铃次数（8168「门铃丢失」quirk 的补敲）
     uint64_t bad_len = 0;
     uint64_t cur_seq = 0;       ///< 已提交尾（单调序号）
     uint64_t dirty_seq = 0;     ///< MAC 已消费头（单调序号）

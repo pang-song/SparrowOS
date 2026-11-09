@@ -519,8 +519,15 @@ for (;;) {
   丢一次边沿就会有一批完成没人唤醒；
 - `ring_lock` 与 `entry[].waitq.lock` **不嵌套**（锁内只收索引，锁外 pop/flush）；
 - 一次 `TxOK` 可对应多条完成，所以按 `dirty..cur` 整段扫；
-- 8168 连续发包的门铃丢失 quirk：提交侧每帧敲一次门铃，ISR 不补敲
-  （单帧/低频场景先不处理；将来高吞吐再按 Linux 补）。
+- 8168 连续发包的门铃丢失 quirk：提交侧仍是**每帧一次**；ISR 在
+  「本轮回收到了东西 **且** 环里仍有 OWN=1 的在途」时**补敲一次**
+  `TxPoll = NPQ`（Linux `rtl_tx()` 的 8168 hack，`r8169_main.c:4744`：
+  "TxPoll requests are lost when the Tx packets are too close"）。
+  2026-11-09 落地：判据照抄 Linux，位置在 `tx_reap_isr()` 尾部、`ring_lock`
+  之外，计数 `tx.rekicks`（`tx|` 逐秒行与 `r8169 tx stats` 都带出）。
+  **为什么不是"提交侧多敲"**：正常路径已经每帧一次，多敲只会在上一帧门铃
+  还没被消化时更堵；这个 hack 要的是"漏了才补"，所以判据必须挂在
+  "还有 OWN=1 的在途"上，而不是挂在帧数/频率上。
 
 ### 6.4 M2a 的 submitter：kshell `tx ping`
 
