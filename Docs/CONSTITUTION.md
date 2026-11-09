@@ -444,7 +444,8 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 | KURD `src_loc` 解码 | `build_utils/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
 | 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
 | VM 启动（人类路径） | `VMtest.sh` | `Docs/CICD/kshell_magic_port.md` §3 |
-| 真机安装 / 一键 | `../installandtestonthismechain.sh`、`onekey_local_test.sh` | 同上 |
+| 真机安装（LpVice 等） | **必须走机器 profile 管线**：`../real_mechain_test/scripts/build_sparrow_image.sh <machine>` → `scripts/deploy_sparrow_esp.sh <machine> --apply`（机器专属 `/boot.cfg.blob` + `/firmware/rtl8168h-2.fw` 由 `machines/<m>/machine.json` 叠加） | `real_mechain_test/scripts/`、`machines/<m>/machine.json` |
+| 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`、`onekey_local_test.sh`（直接拷 `kernel/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
 
 **CI 隔离三纪律**（否则污染人类路径）：
 
