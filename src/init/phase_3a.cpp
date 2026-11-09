@@ -1,5 +1,7 @@
 #include "init/phase_3.h"
 #include "abi/asset_names.h"
+#include "abi/kernel_identity.h"              // kernel_identity_t（身份资产）
+#include "abi/sparrowos_vmcore.h"             // SPARROWOS_KSEG_*（段下标契约）
 #include "init/page_allocator_v2.h"
 #include "init/init_fatal.h"
 #include "init/initramfs_lookup.h"
@@ -16,6 +18,8 @@
 // 分区 map 失败 / 资产重复）都直接 init_fatal::halt(SRC_LOC())，仅成功路径返回 0。
 //   - 四段 kernel_code/data/rodata/bss → "kernel_* mem"（vm_interval desc）
 //   - kIMG（kernel.elf 瞬态文件映像）→ "kimg movable"（movable_file_entry_t desc）
+//   - kernel 身份（NT_GNU_BUILD_ID + 四段源字节 FNV-1a）→
+//     "kernel_build_id_struct blob 0x70"（kernel_identity_t，载体 kernel_persisit）
 //   - 入口点 → 经 entry_vaddr_out 直出（init 内部消费，不进 handoff 资产注册表）
 //   - 四段最高 VA → 经 kernel_vaddr_top_out 直出（init_main 转交 phase_3b set_arena）
 // ctx/header 管线退居幕后（偶然复杂度），调用点从容器按 arg0 取资产。
@@ -33,6 +37,79 @@
 //
 // 依赖：kld.ld 下每个主段独立成 LOAD（section ⊇ LOAD 1:1），p_paddr 写回即整段真实 PA。
 //
+// ════════════════════════════════════════════════════════════════════════
+// kernel 身份采集（本函数顺手做的第 5 件事）
+// ════════════════════════════════════════════════════════════════════════
+// 本函数是**唯一**同时握着"kernel.elf 完整文件映像（kimg）"与"四段真实物理
+// 安置"的时刻，所以身份指纹必须在这里抄出来：
+//   · NT_GNU_BUILD_ID 位于 PT_NOTE 段，**不是 PT_LOAD** —— 我们只搬四个内核段，
+//     不在这里抄一份，那 20 字节永远进不了 DRAM，也就永远不在转储里；
+//   · kimg 里虽然也有它，但 kimg 的页状态是 kernel_file_property，panic 侧的
+//     页框回收表里有它（只是排最后），不能当持久载体。
+// 落地：一个 kernel_persisit 页 + 资产 "kernel_build_id_struct blob 0x70"。
+// 消费方：kernel（KImage_Introspection 拷进 .bss 自检）、以后的 panic（搬进
+// SPARROW note 给离线工具认祖归宗）。
+//
+namespace {
+
+/// ELF note 头。gnu-efi 的 elf.h 没带 Nhdr，本文件自己定义（只有这里用）。
+struct elf_note_hdr_t { uint32_t namesz; uint32_t descsz; uint32_t type; };
+
+constexpr uint32_t k_nt_gnu_build_id = 3;   ///< NT_GNU_BUILD_ID（desc = 原始哈希字节）
+constexpr uint64_t k_note_align      = 4;   ///< name/desc 均 4B 对齐
+
+inline uint64_t note_align4(uint64_t v) { return (v + k_note_align - 1) & ~(k_note_align - 1); }
+
+/// 从 kimg 的 ELF 文件映像里读 NT_GNU_BUILD_ID。
+/// 返回 false **不 halt**：老构建可能没打 build-id，此时身份退化成"只有段指纹"，
+/// 工具侧有对应的降级判读（见 Docs/Panic/postmortem_automation_draft.md 2×2 表）。
+bool read_gnu_build_id(const uint8_t* elf, uint64_t elf_bytes,
+                       uint8_t out[KERNEL_BUILD_ID_MAX], uint32_t* out_len)
+{
+    if (out_len) *out_len = 0;
+    if (elf == nullptr || elf_bytes < sizeof(Elf64_Ehdr)) return false;
+    const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(elf);
+    if (eh->e_phentsize != sizeof(Elf64_Phdr)) return false;
+
+    const uint64_t ph_tbl = eh->e_phoff;
+    const uint64_t ph_end = ph_tbl + uint64_t(eh->e_phnum) * sizeof(Elf64_Phdr);
+    if (ph_tbl > elf_bytes || ph_end > elf_bytes) return false;
+
+    for (Elf64_Half i = 0; i < eh->e_phnum; ++i) {
+        const Elf64_Phdr* ph = reinterpret_cast<const Elf64_Phdr*>(
+            elf + ph_tbl + uint64_t(i) * sizeof(Elf64_Phdr));
+        if (ph->p_type != PT_NOTE) continue;
+        const uint64_t off = ph->p_offset, bytes = ph->p_filesz;
+        if (off > elf_bytes || bytes > elf_bytes - off) continue;
+
+        const uint8_t* cur = elf + off;
+        uint64_t remain = bytes;
+        while (remain >= sizeof(elf_note_hdr_t)) {
+            elf_note_hdr_t nh;
+            __builtin_memcpy(&nh, cur, sizeof(nh));
+            const uint64_t desc_at = sizeof(nh) + note_align4(nh.namesz);
+            const uint64_t total   = desc_at + note_align4(nh.descsz);
+            if (total > remain) break;              // 尾部残片：不信，退出
+
+            const char* name = reinterpret_cast<const char*>(cur + sizeof(nh));
+            const bool is_gnu = (nh.namesz == 4) && name[0] == 'G' && name[1] == 'N' &&
+                                name[2] == 'U' && name[3] == '\0';
+            if (is_gnu && nh.type == k_nt_gnu_build_id) {
+                const uint32_t n = (nh.descsz > KERNEL_BUILD_ID_MAX)
+                                   ? KERNEL_BUILD_ID_MAX : nh.descsz;
+                __builtin_memcpy(out, cur + desc_at, n);
+                if (out_len) *out_len = n;
+                return n != 0;
+            }
+            cur    += total;
+            remain -= total;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early_mem* em,
                                 const BootInfoHeader_v2* /*header*/, uint64_t* entry_vaddr_out,
                                 vaddr_t* kernel_vaddr_top_out) {
@@ -95,18 +172,24 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         bool        prefix;      // true=前缀匹配（.text 兼容 .text_main）
         const char* log_name;    // 日志/失败提示用的段名（资产树名另记 asset_name）
         const char* asset_name;  // 进资产树的多arg 名字（arg0 + arg1 路由）
+        uint32_t    kseg;        // SPARROWOS_KSEG_*：身份指纹 seg_fnv64[] 的下标契约
     };
     // 段语义与 memory_base.h 的 KSPACE_* 常量对齐：
     //   .text→KSPACE_RX（RX） / .rodata→KSPACE_R（R） / .data·.bss→KSPACE_RW（RW）。
     // 这里按 sh_flags 现算而不是硬查表：既覆盖同样语义，又能兼容
     // .text_main 这类前缀命中的变体段（flags 真值源在 ELF 里，不在我们手里）。
     const sec_target_t k_sec_targets[] = {
-        { ".text",   true,  "kernel_code",   asset_names::kernel_code   },
-        { ".data",   false, "kernel_data",   asset_names::kernel_data   },
-        { ".rodata", false, "kernel_rodata", asset_names::kernel_rodata },
-        { ".bss",    false, "kernel_bss",    asset_names::kernel_bss    },
+        { ".text",   true,  "kernel_code",   asset_names::kernel_code,   SPARROWOS_KSEG_TEXT   },
+        { ".data",   false, "kernel_data",   asset_names::kernel_data,   SPARROWOS_KSEG_DATA   },
+        { ".rodata", false, "kernel_rodata", asset_names::kernel_rodata, SPARROWOS_KSEG_RODATA },
+        { ".bss",    false, "kernel_bss",    asset_names::kernel_bss,    SPARROWOS_KSEG_BSS    },
     };
     constexpr int k_sec_count = 4;
+
+    // 身份指纹累加器：load_section 边拷边算，不额外扫一遍 kimg。
+    kernel_identity_t ident{};
+    ident.struct_bytes   = sizeof(kernel_identity_t);
+    ident.layout_version = KERNEL_IDENTITY_LAYOUT_VERSION;
 
     // 名字匹配：prefix ? 前缀 : 精确
     auto sec_name_hit = [](const char* sname, const sec_target_t& tg) -> bool {
@@ -121,7 +204,8 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     // 加载单个命中段：PT_LOAD 确认 → 内核区间确认 → 分配/拷贝/清零 →
     // kernel_partition->map → 资产树
     // 失败即 halt（无降级路径）：打印出错点 + 位置戳后停机，仅成功路径正常返回。
-    auto load_section = [&](Elf64_Shdr& sh, const char* log_name, const char* asset_name) -> void {
+    auto load_section = [&](Elf64_Shdr& sh, const char* log_name, const char* asset_name,
+                            uint32_t kseg) -> void {
         auto fail_halt = [&](const char* why) {
             init_printk("Phase 3a: %s: %s", log_name, why);
             init_fatal::halt(SRC_LOC());
@@ -182,13 +266,19 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
             fail_halt("pages_set failed");
         if (sh.sh_type == SHT_NOBITS) {
             ksetmem_8((void*)(uint64_t)PHYACC_VA(pa), 0, sz);   // .bss：清零
+            // NOBITS 在文件里没有源字节，对它算 FNV 没有意义 → 只记大小，掩码位留 0。
         } else {
-            ksystemramcpy((void*)(uint64_t)PHYACC_VA(kimg_pbase + sh.sh_offset),
-                          (void*)(uint64_t)PHYACC_VA(pa), sh.sh_size);
+            void* src = (void*)(uint64_t)PHYACC_VA(kimg_pbase + sh.sh_offset);
+            ksystemramcpy(src, (void*)(uint64_t)PHYACC_VA(pa), sh.sh_size);
             if (sz > sh.sh_size) {
                 ksetmem_8((void*)(uint64_t)PHYACC_VA(pa + sh.sh_size), 0, sz - sh.sh_size);
             }
+            // 身份指纹：算的是**源字节**（kimg 里那份刚要搬进去的东西），
+            // 与搬运共用同一个指针，不额外扫一遍文件。
+            ident.seg_fnv64[kseg] = kernel_identity_fnv1a64(src, sh.sh_size);
+            ident.seg_hash_mask  |= KERNEL_IDENTITY_HASH_VALID(kseg);
         }
+        ident.seg_bytes[kseg] = sh.sh_size;
 
         // 写回真实 PA 到所属 LOAD 的 p_paddr（kld.ld 下段⊇LOAD 1:1，整段即真实 PA）
         owner->p_paddr = pa;
@@ -226,7 +316,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
             const char* sname = shstrtab + shdr[si].sh_name;
             if (!sec_name_hit(sname, tg)) continue;
             matched = true;
-            load_section(shdr[si], tg.log_name, tg.asset_name);   // 失败内部 halt
+            load_section(shdr[si], tg.log_name, tg.asset_name, tg.kseg);   // 失败内部 halt
             break;
         }
         if (!matched) {
@@ -240,6 +330,57 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     //     此后高半 VA 分配一律走 vbase_alloc_map 的 gap search，不再有全局
     //     bump 指针（旧 g_va_alloc_base 已随 legacy VA 分配器一并退场）。
     if (kernel_vaddr_top_out) *kernel_vaddr_top_out = align_up(kernel_vaddr_top, 0x200000);
+
+    // ---- 4.5 kernel 身份资产（kernel_build_id_struct blob 0x70）----
+    //      为什么放在四段加载之后：段指纹是在 load_section 里边拷边算的，
+    //      到这里才凑齐。为什么放在这里而不是 phase_4：phase_4 手里没有
+    //      kimg 文件映像（build-id 只在 PT_NOTE 里，全流程只有本函数能看到它）。
+    {
+        ident.image_bytes = kelf_sz;
+        uint32_t bid_len = 0;
+        if (!read_gnu_build_id(elf_base, kelf_sz, ident.build_id, &bid_len)) {
+            // 不 halt：没有 build-id 只意味着身份退化成"只有段指纹"，
+            // 转储本身仍然有价值。工具侧据此降级（见 2×2 判读表）。
+            init_printk("Phase 3a: kernel.elf has no NT_GNU_BUILD_ID "
+                        "(identity = seg hashes only)");
+        }
+        ident.build_id_len = bid_len;
+
+        // 载体必须是 kernel_persisit：资产树只是"名字→指针"，不保页；
+        // 落在 kernel_file_property / tmp 上的话，清算一到就成悬垂指针。
+        phyaddr_t id_pa = page_allocator_v2::free_ram_explore(1, 12);
+        if (id_pa == 0) {
+            init_printk("Phase 3a: kernel identity OOM");
+            init_fatal::halt(SRC_LOC());
+        }
+        if (page_allocator_v2::pages_set({id_pa, 4096},
+                                         page_state_t::kernel_persisit) != 0) {
+            init_printk("Phase 3a: kernel identity pages_set failed");
+            init_fatal::halt(SRC_LOC());
+        }
+        kernel_identity_t* id = reinterpret_cast<kernel_identity_t*>(
+            (uint64_t)PHYACC_VA(id_pa));
+        *id = ident;
+
+        if (!asset_reg_add(asset_names::kernel_build_id_struct, id)) {
+            init_printk("Phase 3a: asset dup: kernel_build_id_struct");
+            init_fatal::halt(SRC_LOC());
+        }
+
+        // 一行说清"这次跑的到底是哪份 kernel.elf"——CI 与实机复盘的第一手证据。
+        char hex[2 * KERNEL_BUILD_ID_MAX + 1];
+        static const char k_digits[] = "0123456789abcdef";
+        for (uint32_t i = 0; i < bid_len; ++i) {
+            hex[2 * i]     = k_digits[(ident.build_id[i] >> 4) & 0xF];
+            hex[2 * i + 1] = k_digits[ident.build_id[i] & 0xF];
+        }
+        hex[2 * bid_len] = '\0';
+        init_printk("Phase 3a: kernel identity: build_id=%s segs=%u/4 "
+                    "image_bytes=0x%lx p=0x%lx",
+                    (bid_len != 0) ? hex : "(none)",
+                    (unsigned)__builtin_popcount(ident.seg_hash_mask),
+                    (unsigned long)ident.image_bytes, (unsigned long)id_pa);
+    }
 
     // ---- 5. kIMG 作为 movable 资产（不再专用映射——init 世界窗口已覆盖） ----
     //      movable_file_entry_t{ base_ppn, size }：offset 0 起即文件内容，

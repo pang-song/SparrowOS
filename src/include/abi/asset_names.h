@@ -16,12 +16,19 @@
 
 namespace asset_names {
 
-    // ── phase_3a：kernel.elf 四段 + kimg ──
+    // ── phase_3a：kernel.elf 四段 + kimg + kernel 身份 ──
     inline constexpr const char* kernel_code   = "kernel_code mem";
     inline constexpr const char* kernel_data   = "kernel_data mem";
     inline constexpr const char* kernel_rodata = "kernel_rodata mem";
     inline constexpr const char* kernel_bss    = "kernel_bss mem";
     inline constexpr const char* kimg          = "kimg movable";
+    // kernel_build_id_struct（blob）：kernel.elf 的身份指纹 = NT_GNU_BUILD_ID
+    //   + 四段源字节 FNV-1a + 文件长度。布局见 abi/kernel_identity.h。
+    //   为什么必须由 init 交接而不是事后回读：build-id 在 PT_NOTE 段，不是
+    //   PT_LOAD，init 只搬四段的话它永远进不了 DRAM；kimg 里虽然有，但那是
+    //   kernel_file_property，panic 侧的页框回收名单里有它。
+    //   ⚠ 名字里写死的 0x70 必须与 kernel_identity.h 的 static_assert 一致。
+    inline constexpr const char* kernel_build_id_struct = "kernel_build_id_struct blob 0x70";
 
     // ── phase_3b：十资产 ──
     inline constexpr const char* fpa_bitmaps     = "fpa_bitmaps movable";
@@ -92,6 +99,7 @@ namespace asset_names {
     // ── 全名总表（mem_init 全局遍历用；注册序 = 数组序）──
     inline constexpr const char* all[] = {
         kernel_code, kernel_data, kernel_rodata, kernel_bss, kimg,
+        kernel_build_id_struct,
         fpa_bitmaps, pages_arr, ring_log, ksymbols, initramfs,
         gop_framebuffer, hpet_mmio, gs_complexes, hdstacks, phyaddr_window,
         gop_info,
