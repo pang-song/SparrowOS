@@ -140,7 +140,9 @@ def main(argv):
     # 这样 stage 2 必须真的走页表才能读到，而不是靠四段贴图蒙对）。
     ptbl_pa = align_up(bbs_pa + 0x1000, 0x1000)
     pd_pa, pt_pa, heap_pa = ptbl_pa, ptbl_pa + 0x1000, ptbl_pa + 0x2000
-    dram_top = heap_pa + 0x1000
+    gs_pa = ptbl_pa + 0x3000
+    GS_COMPLEX_BYTES = 20480          # sizeof(gs_complex_t) = 5 页（stride 同值）
+    dram_top = gs_pa + GS_COMPLEX_BYTES
 
     # ── 四段源字节 FNV（.bss 是 NOBITS，掩码位留 0） ──
     seg_fnv, seg_bytes, mask = [0] * 4, [0] * 4, 0
@@ -158,7 +160,7 @@ def main(argv):
     struct.pack_into("<Q", note_desc, 16, 1794200001)  # t1
     struct.pack_into("<Q", note_desc, 32, 4)           # lpc
     struct.pack_into("<I", note_desc, 36, 2)           # executor x2apic
-    struct.pack_into("<Q", note_desc, 40, bss_pa + 0x1000)  # GS_complex_base
+    struct.pack_into("<Q", note_desc, 40, gs_pa)  # GS_complex_base
     for i, n in enumerate(seg_names):
         vb = secs[n]["addr"]
         base = i * 32 + 48
@@ -190,7 +192,7 @@ def main(argv):
     struct.pack_into("<Q", bbs, 208, 0x400000050000)   # stack top
     struct.pack_into("<QQ", bbs, 216, 0, 0)
     struct.pack_into("<IIQ", bbs, 232, 0, 7, dram_top)  # segs_cnt / flags / dram_top
-    struct.pack_into("<Q", bbs, 248, bss_pa + 0x1000)   # GS_complex_base
+    struct.pack_into("<Q", bbs, 248, gs_pa)             # GS_complex_base
     struct.pack_into("<Q", bbs, 256, 0)                 # pages_arr_base
     will = b"selftest: synthetic will (#PF in kernel_context)"
     bbs[352:352 + len(will)] = will
@@ -210,7 +212,9 @@ def main(argv):
             slot_bytes[base + 265:base + 265 + len(w)] = w
         struct.pack_into("<Q", slot_bytes, base + 136, 0xFFFF800000D9404F if i == 2 else 0)
     # PT triage 的假对象：两个环，一个 running、一个 prepared。
-    boxes_va = slots_va + 0xE00
+    boxes_va = slots_va + 0xF00
+    # stage 3 的假对象：pid 0 上登记一个 task（A 路）
+    task_va = slots_va + 0xD00
     for name, val in (("g_panic_slots", slots_va), ("g_panic_ncpu", 4),
                       ("g_panic_owner", 3),
                       ("global_pt_blackboxes", boxes_va), ("g_pt_blackbox_count", 2),
@@ -225,6 +229,11 @@ def main(argv):
             bss[off] = val
         else:
             struct.pack_into("<Q", bss, off, val)
+    cpu_running_va = syms.get("g_cpu_running")
+    if cpu_running_va is None:
+        raise SystemExit("elf 里找不到符号 g_cpu_running")
+    struct.pack_into("<Q", bss, cpu_running_va - secs[".bss"]["addr"], task_va)
+
     # 页表：PDPT 住在 .bss 的 kspace_up_half 符号处；PD/PT 指向 ptbl 的两页。
     #   index = (va - KSPACE_BASE) >> 30 = 0
     #   PD 索引 = (va >> 21) & 0x1FF = 6 ，PT 索引 = (va >> 12) & 0x1FF = 0
@@ -259,8 +268,19 @@ def main(argv):
     ptbl_off = align_up(bbs_off + len(bbs), 0x1000)
     slot_page = bytearray(0x1000)
     slot_page[:len(slot_bytes)] = slot_bytes
+    # task 结构（416 B）：public 字段 + priv_ctx.core_ctx.idtctx.iret
+    task_off = 0xD00
+    struct.pack_into("<I", slot_page, task_off + 16, 0)       # belonged_processor_id
+    struct.pack_into("<I", slot_page, task_off + 240, 0)      # choose = priv
+    struct.pack_into("<Q", slot_page, task_off + 216, task_va)  # priv_stack_base
+    struct.pack_into("<I", slot_page, task_off + 224, 1)      # priv_stack_pages
+    # priv_ctx @32, iret @+128：rip / cs / rflags / rsp / ss
+    struct.pack_into("<Q", slot_page, task_off + 32 + 128, 0xFFFF800000000000)  # rip
+    struct.pack_into("<Q", slot_page, task_off + 32 + 136, 0x08)                # cs
+    struct.pack_into("<Q", slot_page, task_off + 32 + 152, task_va + 0x800)     # rsp
+
     # pt_blackbox 两个（48 B each）：ring_interval(32) ctl(8) tail(4) verify(1) state(1)
-    box_off = 0xE00
+    box_off = 0xF00
     struct.pack_into("<QQQ", slot_page, box_off, (heap_pa >> 12), (heap_pa >> 12),
                      (0x20000 >> 12))
     struct.pack_into("<Q", slot_page, box_off + 32, (1 << 0) | (1 << 2) | (1 << 7) |
@@ -275,7 +295,9 @@ def main(argv):
     if os.environ.get("PM_SELFTEST_DEBUG"):
         print("[debug] slot_bytes[1568+264]=%d page[1568+264]=%d len=%d"
               % (slot_bytes[1568 + 264], slot_page[1568 + 264], len(slot_bytes)))
-    ptbl = bytes(pd) + bytes(pt) + bytes(slot_page)
+    gs_page = bytearray(GS_COMPLEX_BYTES)
+    struct.pack_into("<Q", gs_page, 18792, slots_va + 0xE00)  # gs_complex_t::stacks_ptr
+    ptbl = bytes(pd) + bytes(pt) + bytes(slot_page) + bytes(gs_page)
     total_bytes = len(seg1) + len(bss) + len(bbs) + len(ptbl)
     struct.pack_into("<Q", note_desc, 24, total_bytes)
     note_blob = struct.pack("<III", 8, 288, NOTE_TYPE) + OWNER + bytes(note_desc)
@@ -354,6 +376,25 @@ def main(argv):
     want(s2["counts"]["gated"] == 1, "GATED 计数应为 1")
     want(s2["counts"]["halted_only"] == 1, "败犬计数应为 1")
     want(s2["who"]["owner_pid"] == 2, "赢家 pid 应为 2")
+
+    stage1 = os.path.join(tmp, "stages", "stage1.json")
+    subprocess.run([sys.executable, os.path.join(self_dir, "stage_1.py"),
+                    "--facts", facts_path, "--stage0", stage0,
+                    "--elf", elf_path, "--out-dir", tmp],
+                   check=True, stdout=subprocess.DEVNULL)
+    s1 = json.load(open(stage1))
+    want(s1["status"] in ("ok", "partial"), "stage1 不应失败：%s" % s1.get("status"))
+    want(s1.get("core") and os.path.getsize(s1["core"]) > 0, "stage1 应产出非空 core")
+
+    stage3 = os.path.join(tmp, "stage3.json")
+    subprocess.run([sys.executable, os.path.join(self_dir, "stage_3.py"), facts_path,
+                    "--out", stage3], check=True, stdout=subprocess.DEVNULL)
+    s3 = json.load(open(stage3))
+    want(s3["status"] == "ok", "stage3 status 应为 ok，实际 %s" % s3["status"])
+    want(s3["phase"] == "AP_BRINGUP", "阶段判据应为 AP_BRINGUP，实际 %s" % s3["phase"])
+    c0 = next((c for c in s3["cores"] if c["pid"] == 0), None)
+    want(c0 and c0.get("has_task"), "pid 0 应登记在跑任务")
+    want(c0 and c0.get("rsp_in_stack"), "pid 0 的 rsp 应落在登记栈内")
 
     stage4 = os.path.join(tmp, "stage4.json")
     subprocess.run([sys.executable, os.path.join(self_dir, "stage_4.py"), facts_path,

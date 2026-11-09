@@ -10,8 +10,8 @@
 #   ./run.sh <dump.vmcore> [选项]
 #     --elf PATH          候选 kernel.elf（给了才做镜像身份对账）
 #     --out DIR           输出目录（默认 out/<dump 文件名去后缀>）
-#     --stage LIST        只跑这些阶段，逗号分隔（当前：0,2,1,4）
-#     --all               跑全部已实现阶段（当前：0,2,1,4）
+#     --stage LIST        只跑这些阶段，逗号分隔（当前：0,2,1,3,4）
+#     --all               跑全部已实现阶段（当前：0,2,1,3,4）
 #     --allow-mismatch    镜像未验明仍放行 gate B（报告打水印）
 #     --no-build          不自动构建（默认缺二进制时 cmake 构建一次）
 #     --quiet             少打印
@@ -29,7 +29,7 @@ PM_DUMP="$BUILD_DIR/pm-dump"
 DUMP=""
 ELF=""
 OUT=""
-STAGES="0,2,1,4"
+STAGES="0,2,1,3,4"
 ALL=0
 ALLOW_MISMATCH=0
 DO_BUILD=1
@@ -113,6 +113,11 @@ fi
 if want_stage 2; then
     python3 "$SELF_DIR/stage_2.py" "$OUT/facts.json" \
         --out "$OUT/stages/stage2.json" || die "stage 2 失败"
+fi
+
+if want_stage 3; then
+    python3 "$SELF_DIR/stage_3.py" "$OUT/facts.json" \
+        --out "$OUT/stages/stage3.json" || die "stage 3 失败"
 fi
 
 if want_stage 4; then

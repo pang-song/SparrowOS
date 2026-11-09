@@ -65,19 +65,18 @@ def main(argv):
     note = facts.get("note") or {}
     out_core = os.path.join(args.out_dir, "core.virtual")
     out_json = os.path.join(args.out_dir, "stages", "stage1.json")
+    produced = {"v": False}
 
     def emit(status, reasons, extra=None):
         doc = {
             "stage": 1,
             "status": status,
-            "core": out_core if status == "ok" else None,
+            "core": out_core if produced["v"] else None,
             "reasons": reasons,
             "identity_verdict": (facts.get("identity") or {}).get("verdict", "unknown"),
         }
         if extra:
             doc.update(extra)
-        if status != "ok":
-            doc["core"] = None
         os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
         with open(out_json, "w", encoding="utf-8") as fp:
             json.dump(doc, fp, ensure_ascii=False, indent=2)
@@ -102,6 +101,7 @@ def main(argv):
         return emit("failed", ["pm-mkcore 失败（退出码 %d）：%s"
                                % (proc.returncode, (proc.stderr or proc.stdout).strip()[-400:])])
 
+    produced["v"] = True
     loads = core_loads(out_core)
     missing = []
     for k in note.get("kintervals", []):

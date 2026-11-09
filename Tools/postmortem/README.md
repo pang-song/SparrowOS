@@ -15,7 +15,7 @@
 | 0 | 自证：是不是我们的转储、完不完整、**配的 kernel.elf 对不对** | ✅ `pm-dump` + `stage_0.py` |
 | 2 | 谁吹的哨：bbs 遗言 / 哨核 / 逐核槽位 | ✅ `pm-dump` + `stage_2.py` |
 | 1 | 虚拟视角：用 note 的 kintervals 建稀疏 core 给 gdb | ✅ `stage_1.py` + `pm-mkcore.py` |
-| 3 | 线程与栈：阶段判据、三路枚举、体检、CFI 帧链 | 见文档 §3.3 |
+| 3 | 线程与栈：阶段判据、A/C 两路枚举、栈体检 | ✅ A+C（`stage_3.py`）；B 路（任务树）未支持 |
 | 4 | PT：先 triage 再按需全解 | ✅ triage（`stage_4.py`）；全解等 libipt |
 
 设计边界（为什么不做一个大程序）：文档 §2。一句话——依赖面不重叠，

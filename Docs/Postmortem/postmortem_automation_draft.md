@@ -189,6 +189,17 @@ g_panic_ncpu != 0 | g_cpu_running[] 非空 | task_pool 树根存在
 
 C 路是判"AP 卡在 bring-up"的**唯一可靠入口**，不依赖调度器是否健康。
 
+**落地状态（2026-11-09）**：A 路与 C 路已落地（`stage_3.py`）：
+- 阶段判据用两个布尔就能切开，不需要猜：`g_panic_ncpu == 0` → `EARLY`；
+  `!g_panic_aps_launched` → `AP_BRINGUP`；其余 → `SCHED_UP`；
+- A 路读 `g_cpu_running[pid]` → `task`，只取 public 字段（`belonged_processor_id`
+  / `priv_stack_base` / `priv_stack_pages` / `priv_ctx` 的 iret 三元组）；
+  `tid`/`current_event` 是 private，目前读不到（不为此改内核头）；
+- 体检先做能做的：`rsp` 是否落在登记栈内 / 是否越过栈底（guard）、栈顶 256 B
+  里有没有非规范地址。**过滤而不是全扫** —— 只体检正在跑的核。
+- **B 路未支持**：`task_pool` 的 RB 树是 `Ktemplats` 内部布局，没有稳定 ABI
+  快照；硬读等于把实现细节写成契约。报告里如实标 `unavailable`。
+
 **CFI 已就位（2026-11-09）**：`-fno-asynchronous-unwind-tables` 让 gcc 把 CFI 写进
 **`.debug_frame`**（`SHF_ALLOC=0`：只进文件、不进映像），`kld.ld` 显式列举该段保住段名，
 gdb 直接认——当前 `kernel.elf` 里 2823 条 FDE，`gdb` 的 `maintenance info sections`
@@ -371,8 +382,9 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 | 4 | 用户态多根未支持 | 用户线程栈不可读 | 按 task 的 CR3 各自建根（成本高，先判死） |
 | 5 | PT 环 128 KiB ≈ 几百 µs | 覆盖不到分钟级等待 | 抬 `pt.ring_shift`（内存代价）或接受"只解 panic 路径" |
 | 6 | `panic_cpu_slot` 无时间戳 | 核间先后只能靠逻辑顺序 | panic 瞬间加一个 `rdtsc` 快照 |
-| 7 | 宿主没有 libipt | PT 只能 triage，不能逐条出 `cpu, tsc, ip, func+off` | 装 `libipt`（pacman）后接 `pm-pt.cpp`；`--dump-vmcore` 的 QEMU 侧不受影响 |
-| 8 | 时间线扩展只有契约、无实现（`pm-timeline.py` / `events/` 未落） | 交叉印证此刻仍靠手工；不挡固定阶段 | 先写合并骨架 + `kglog` 示例适配器，其余适配器跟着战役写（§3.5） |
+| 7 | `task_pool` 的 RB 树未支持（B 路） | 只能看"正在跑的"，看不到阻塞/睡眠任务 | 给树节点一份导出布局（或加一个 snapshot 接口），再读；不硬读内部结构 |
+| 8 | 宿主没有 libipt | PT 只能 triage，不能逐条出 `cpu, tsc, ip, func+off` | 装 `libipt`（pacman）后接 `pm-pt.cpp`；`--dump-vmcore` 的 QEMU 侧不受影响 |
+| 9 | 时间线扩展只有契约、无实现（`pm-timeline.py` / `events/` 未落） | 交叉印证此刻仍靠手工；不挡固定阶段 | 先写合并骨架 + `kglog` 示例适配器，其余适配器跟着战役写（§3.5） |
 
 ---
 
@@ -404,6 +416,7 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
    真机样本在 `--allow-mismatch` 下产出 79 个 LOAD / 47 MB 数据，gdb 能反汇编
    `.text` 并按符号读 `.bss`。寄存器仍缺 —— 见 §6 欠账。）
 3. **stage 3**（阶段判据 + 三路枚举 + 体检 + 候选帧链）。
+   （2026-11-09：阶段判据 + A/C 两路 + 栈体检已落地；B 路与 CFI 帧链待做。）
 4. **时间线扩展**（可选，不占 DAG 位置）：工具只交付事件 schema + 合并骨架
    （`pm-timeline.py` + `events/README.md`）；适配器跟着具体战役写，不进本仓契约。
 5. **stage 4**（PT triage → 按需全解）。

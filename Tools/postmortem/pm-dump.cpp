@@ -41,6 +41,9 @@
 #include "abi/sparrowos_vmcore.h"
 #include "boot/panic_v2.h"     // panic_cpu_slot / PANIC_SLOT_*
 #include "arch/x86_64/intel_processor_trace.h"  // pt_blackbox / pt_ctl 位域
+#include "arch/x86_64/abi/GS_complex.h"         // gs_complex_t / 硬件栈布局
+#include "Scheduler/task.h"                     // task（public 字段的布局）
+#include "Scheduler/sched_handoff.h"            // g_cpu_running[]
 
 namespace {
 
@@ -712,6 +715,136 @@ PtFacts read_pt(const Dump& d, const SparrowOS_note_struct_t& nd, const ElfInfo&
     return pf;
 }
 
+/* ── stage 3：线程与栈 ─────────────────────────────────────────── */
+
+constexpr uint64_t TASK_RIP_OFF =
+    offsetof(x64_standard_context_v2, core_ctx) + offsetof(idt_core_ctx, iret) +
+    offsetof(iret_complex_context, rip);
+constexpr uint64_t TASK_RSP_OFF =
+    offsetof(x64_standard_context_v2, core_ctx) + offsetof(idt_core_ctx, iret) +
+    offsetof(iret_complex_context, rsp);
+constexpr uint64_t TASK_CS_OFF =
+    offsetof(x64_standard_context_v2, core_ctx) + offsetof(idt_core_ctx, iret) +
+    offsetof(iret_complex_context, cs);
+
+bool is_canonical(uint64_t v)
+{
+    const uint64_t top = v >> 47;
+    return top == 0 || top == 0x1FFFF;
+}
+
+struct CoreThread {
+    uint32_t pid = 0;
+    bool has_task = false;
+    uint64_t task_va = 0;
+    bool task_read = false;
+    uint32_t belonged_pid = 0;
+    uint32_t choose = 0;
+    uint64_t stack_base = 0;
+    uint32_t stack_pages = 0;
+    uint64_t rip = 0, rsp = 0, cs = 0;
+    bool rsp_in_stack = false;
+    bool rsp_below_base = false;
+    uint32_t noncanon_in_stack = 0;
+    bool stack_scan_ok = false;
+    uint64_t hw_stacks_va = 0;
+    bool hw_stacks_read = false;
+};
+
+struct ThreadsFacts {
+    bool available = false;
+    std::string why;
+    uint32_t ncpu = 0;
+    bool aps_launched = false;
+    std::vector<CoreThread> cores;
+};
+
+ThreadsFacts read_threads(const Dump& d, const SparrowOS_note_struct_t& nd,
+                          const ElfInfo& elf, uint64_t pdpt_pa)
+{
+    ThreadsFacts tf;
+    auto get = [&](const char* name) -> uint64_t {
+        auto it = elf.syms.find(name);
+        return it == elf.syms.end() ? 0 : it->second;
+    };
+    const uint64_t s_running = get("g_cpu_running");
+    const uint64_t s_ncpu = get("g_panic_ncpu");
+    const uint64_t s_aps = get("g_panic_aps_launched");
+    if (s_running == 0 || s_ncpu == 0) {
+        tf.why = "候选 elf 里找不到 g_cpu_running / g_panic_ncpu";
+        return tf;
+    }
+    if (!d.read_va(nd, pdpt_pa, s_ncpu, &tf.ncpu, sizeof(tf.ncpu))) {
+        tf.why = "g_panic_ncpu 读不出来";
+        return tf;
+    }
+    if (tf.ncpu == 0 || tf.ncpu > 1024) {
+        tf.why = "g_panic_ncpu 不合理（" + u64s(tf.ncpu) + "）";
+        return tf;
+    }
+    if (s_aps != 0) d.read_va(nd, pdpt_pa, s_aps, &tf.aps_launched, 1);
+
+    const uint64_t gs_base = nd.GS_complex_base;
+    for (uint32_t i = 0; i < tf.ncpu; ++i) {
+        CoreThread c;
+        c.pid = i;
+        uint64_t tva = 0;
+        if (d.read_va(nd, pdpt_pa, s_running + i * 8, &tva, 8) && tva != 0) {
+            c.has_task = true;
+            c.task_va = tva;
+            // 不构造 task 对象（构造/析构在内核里，宿主链接不到）：
+            // 直接按 offsetof 从原始字节里取 public 字段。
+            std::vector<uint8_t> tbuf(sizeof(task), 0);
+            if (d.read_va(nd, pdpt_pa, tva, tbuf.data(), tbuf.size())) {
+                c.task_read = true;
+                auto trd32 = [&](uint64_t off) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, tbuf.data() + off, 4);
+                    return v;
+                };
+                auto trd64 = [&](uint64_t off) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, tbuf.data() + off, 8);
+                    return v;
+                };
+                const uint64_t ctx = offsetof(task, priv_ctx);
+                c.belonged_pid = trd32(offsetof(task, belonged_processor_id));
+                c.choose = trd32(offsetof(task, choose));
+                c.stack_base = trd64(offsetof(task, priv_stack_base));
+                c.stack_pages = trd32(offsetof(task, priv_stack_pages));
+                c.rip = trd64(ctx + TASK_RIP_OFF);
+                c.rsp = trd64(ctx + TASK_RSP_OFF);
+                c.cs = trd64(ctx + TASK_CS_OFF) & 0xFFFF;
+                const uint64_t top = c.stack_base + (uint64_t)c.stack_pages * 4096;
+                c.rsp_in_stack = c.stack_base != 0 && c.rsp >= c.stack_base && c.rsp < top;
+                c.rsp_below_base = c.stack_base != 0 && c.rsp < c.stack_base;
+                // 栈体检：只扫 rsp 之上 256 B（过滤，不全扫；§3.3）
+                if (c.rsp != 0 && is_canonical(c.rsp)) {
+                    uint64_t words[32]{};
+                    if (d.read_va(nd, pdpt_pa, c.rsp, words, sizeof(words))) {
+                        c.stack_scan_ok = true;
+                        for (uint64_t w : words)
+                            if (w != 0 && !is_canonical(w)) ++c.noncanon_in_stack;
+                    }
+                }
+            }
+        }
+        // 每核硬件栈（GS 复合体里）——C 路入口，不依赖调度器是否健康
+        if (gs_base != 0) {
+            const uint64_t cx_pa = gs_base + (uint64_t)i * GS_COMPLEX_STRIDE;
+            per_processor_hardware_stack_t* sp = nullptr;
+            if (d.read_pa(cx_pa + offsetof(gs_complex_t, stacks_ptr), &sp, sizeof(sp)) &&
+                sp != nullptr) {
+                c.hw_stacks_va = reinterpret_cast<uint64_t>(sp);
+                c.hw_stacks_read = true;
+            }
+        }
+        tf.cores.push_back(c);
+    }
+    tf.available = true;
+    return tf;
+}
+
 } // namespace
 
 /* ── main ───────────────────────────────────────────────────────── */
@@ -1000,6 +1133,17 @@ int main(int argc, char** argv)
         panic = read_panic(d, nd, elf, pdpt_pa);
     }
 
+    ThreadsFacts threads;
+    if (!have_elf) {
+        threads.why = "未提供候选 kernel.elf：线程表要符号地址";
+    } else if (!is_ours) {
+        threads.why = "不是 SparrowOS 转储";
+    } else if (!image_trusted) {
+        threads.why = "镜像未验明（" + verdict + "）：按错 elf 的符号读 task 结构只会得到错现场";
+    } else {
+        threads = read_threads(d, nd, elf, pdpt_pa);
+    }
+
     PtFacts pt;
     if (!have_elf) {
         pt.why = "未提供候选 kernel.elf：PT 黑匣子要符号地址";
@@ -1141,6 +1285,39 @@ int main(int argc, char** argv)
             j.ku64("cs", s.cs);
             j.ku64("cr2", s.cr2);
             j.ku64("cr3", s.cr3);
+            j.close_obj();
+        }
+        j.close_arr();
+    }
+    j.close_obj();
+
+    j.kobj("threads");
+    j.kbool("available", threads.available);
+    if (!threads.available) {
+        j.kstr("why", threads.why);
+    } else {
+        j.ku64("ncpu", threads.ncpu);
+        j.kbool("aps_launched", threads.aps_launched);
+        j.karr("cores");
+        for (const auto& c : threads.cores) {
+            j.elem_obj();
+            j.ku64("pid", c.pid);
+            j.kbool("has_task", c.has_task);
+            j.ku64("task_va", c.task_va);
+            j.kbool("task_read", c.task_read);
+            j.ku64("belonged_pid", c.belonged_pid);
+            j.ku64("choose", c.choose);
+            j.ku64("stack_base", c.stack_base);
+            j.ku64("stack_pages", c.stack_pages);
+            j.ku64("rip", c.rip);
+            j.ku64("rsp", c.rsp);
+            j.ku64("cs", c.cs);
+            j.kbool("rsp_in_stack", c.rsp_in_stack);
+            j.kbool("rsp_below_base", c.rsp_below_base);
+            j.kbool("stack_scan_ok", c.stack_scan_ok);
+            j.ku64("noncanon_in_stack", c.noncanon_in_stack);
+            j.ku64("hw_stacks_va", c.hw_stacks_va);
+            j.kbool("hw_stacks_read", c.hw_stacks_read);
             j.close_obj();
         }
         j.close_arr();
