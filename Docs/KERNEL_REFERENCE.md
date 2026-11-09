@@ -206,15 +206,26 @@ __KImgSize = 128M
   VRAM (rwx): origin = KImgvbase, length = 128M
   init  (rx): origin = 0x4000, length = 1M (AP bootstrap)
 
-段：
-  .ap_bootstrap_*   → init 区域     ← AP 启动代码（物理地址）
-  .text              → VRAM
-  .rodata            → VRAM
-  .data              → VRAM
-  .bss               → VRAM
-  .heap (NOLOAD)     → VRAM (4M)
-  .klog (NOLOAD)     → VRAM (2M)
+段（实测 `readelf -SW`，2026-11-09）：
+  .ap_bootstrap_text/.rodata/.data/.stack → init 区域（AP 启动，PA 低地址）
+  .panic_trampoline  → tramp 区域（VA == PA == 0x80000，E4/E5 切 CR3 的落点）
+  .text              → VRAM  (RX，起始 2M 对齐)
+  .data              → VRAM  (RW)
+  .rodata            → VRAM  (R，首尾 2M 对齐)
+  .bss               → VRAM  (RW，NOBITS，2M 对齐)
+  .note              → PT_NOTE（`.note.gnu.build-id`；`*(.note.*)` 抓不到
+                       `.note.gnu.property`，ld 自行合并后丢弃，属已知现象）
+  .debug_info/.debug_abbrev/.debug_line/.debug_str/.debug_aranges/
+  .debug_ranges/.debug_frame/.debug_loc/.debug_addr
+                     → 非装载（sh_addr=0，不进任何 PT_LOAD，不占 DRAM）
+  .symtab/.strtab/.comment → 非装载
 ```
+
+CFI 走 `.debug_frame`（`-fno-asynchronous-unwind-tables`），不走 `.eh_frame`：
+后者带 SHF_ALLOC，必须挂进 PT_LOAD 才有合法地址，而 init 只搬四个命名段。
+kld.ld 的 `/DISCARD/` 显式拒绝 `.init_array`/`.tdata`/`.gcc_except_table` 等
+宪法 §3.4 禁止清单对应的段；`.ltext` 故意**不**在 DISCARD 里（clang orphan
+陷阱必须暴露，见 §1.2 事故复盘）。
 
 ### init.elf（`init.ld`）
 

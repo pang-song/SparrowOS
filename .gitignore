@@ -75,7 +75,18 @@ cscope.*
 tags
 
 # 例外：仓库内手写的 CMake helper（上面的 *.cmake 规则针对生成文件）
+#
+# ⚠ 2026-11-09 补齐：`.gitignore` 的 `*.cmake` 本意是排除生成文件，但例外表
+# 当时只列了 ensure_boot_cfg.cmake，导致下面三份**手写构建配置**从未入过库
+# （新克隆根本没法构建，改旗标也进不了历史）：
+#   toolchain.cmake        工具链发现（NASM / _GNU_SOURCE）
+#   compile-options.cmake  优化档、代码模型、CFI 走向
+#   interface-flags.cmake  各模块共用的 freestanding 旗标
+# link-options.cmake / r8169_core_sources.cmake 在规则生效前就已入库，不受影响。
 !/cmake/ensure_boot_cfg.cmake
+!/cmake/toolchain.cmake
+!/cmake/compile-options.cmake
+!/cmake/interface-flags.cmake
 
 # ── 本地 / 实机数据（不进 git）──────────────────
 # var/boot.cfg：本次机器/本次实验的启动配置（默认值见 configs/boot.cfg.default）。

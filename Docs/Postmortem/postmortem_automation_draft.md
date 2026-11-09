@@ -96,7 +96,7 @@ out/<dump-stem>/
 | 0 | **自证** | dump | `facts.json`：note 全字段、PT_LOAD 对账、镜像身份三判据 | 截断/note 全零 → 直接判"未完成"，后面全停 |
 | 2 | **遗言与槽位** | facts | `stages/who.json`：真吹哨核、各核状态、败犬 | `g_panic_slots == nullptr`（早期 panic）→ 退化为单源 |
 | 1 | **虚拟视角** | facts + kernel.elf | `core.virtual` | 页表可疑/镜像不符 → gate B 拒跑 |
-| 3 | **线程与栈** | facts + core | `stages/threads.json`：阶段判据、三路枚举、体检、候选帧链 | 无 `.eh_frame` → 只能给"候选帧链 + 置信度" |
+| 3 | **线程与栈** | facts + core | `stages/threads.json`：阶段判据、三路枚举、体检、CFI 帧链（断链处退化为候选帧链 + 置信度） | 无 CFI → 只能给"候选帧链 + 置信度" |
 | 5 | **时间线合成** | facts + 外部日志 | `stages/timeline.json` | 缺外部日志 → 只画 dump 自带的 t0/t1 |
 | 4 | **PT** | facts + libipt | `stages/pt.json` + `pt/*.tsv` | PT 未开 / 环无 PSB → 判死，写明理由 |
 
@@ -164,11 +164,23 @@ g_panic_ncpu != 0 | g_cpu_running[] 非空 | task_pool 树根存在
 
 C 路是判"AP 卡在 bring-up"的**唯一可靠入口**，不依赖调度器是否健康。
 
-**真 unwinding 现在做不了**（`kernel.elf` 没有 `.eh_frame`，`kld.ld` 的 DISCARD
-里有它；也没开 `-fno-omit-frame-pointer`）。所以产物只能叫
-**"候选帧链 + 置信度"**，每条候选标注：8 B 对齐、落在 `.text` 哪个函数、
-该地址前缀指令是不是 `call` 尾字节。要真 unwind，只有两条路（需设计方拍板）：
-放出 `.eh_frame`，或开 `-fno-omit-frame-pointer` 承担寄存器压力。
+**CFI 已就位（2026-11-09）**：`-fno-asynchronous-unwind-tables` 让 gcc 把 CFI 写进
+**`.debug_frame`**（`SHF_ALLOC=0`：只进文件、不进映像），`kld.ld` 显式列举该段保住段名，
+gdb 直接认——当前 `kernel.elf` 里 2823 条 FDE，`gdb` 的 `maintenance info sections`
+能看到 `.debug_frame`。
+
+为什么是 `.debug_frame` 而不是 `.eh_frame`：`.eh_frame` 带 `SHF_ALLOC`，必须挂进某个
+PT_LOAD 才有合法地址，而 init 只搬 `.text/.data/.rodata/.bss` 四个命名段。两条路都是坑：
+折进 `.rodata` → 段名丢了，gdb 按段名找 CFI，等于一份都没有（这就是 2026-11-09 之前
+的真实状态，"没有 `.eh_frame`"只是表象）；独立成 alloc 段 → 那截 VA 没人搬、没人映射，
+PT_LOAD 描述的映射范围与事实不符。`.debug_frame` 绕开整个问题。
+
+代价：**没有内存内的 CFI**，内核自己不能 unwind。将来要让 panic 现场自己 unwind，
+得把 `.eh_frame` 独立成段 + 让 init 多搬一段，属契约级改动，单独一笔。
+
+已知边界：15 个 NASM `.asm` 没有 CFI（nasm 不产），回溯到上下文切换 / 中断入口
+（`yield.asm` 的 `block_if_equal`、异常入口）会断在那儿。C++ 侧帧完整。
+候选帧链那套启发式（8 B 对齐、`call` 尾字节、置信度）仍然保留，作为 CFI 断链后的兜底。
 
 **体检项比"栈内容"值钱**（按性价比排序）：
 
@@ -303,6 +315,7 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 | TCG | `--dump-always --mkcore` 抓一份 KSHELL 态 dump | stage 0/1/2/3/5 全 `ok`；gdb 能读 `.bss` 全局 |
 | TCG | 启动日志（前日志时代） | 三处 `kernel identity` 行的 `build_id` 与 `readelf -n kernel.elf` 逐字节一致：`Phase 3a`（init 加载时）、`panic_prepare ... handed=yes`（bbs 交接）、`[self_introspection]`（kernel.elf 自述） |
 | TCG | 故意把 `--elf` 换成另一份 kernel.elf | gate B 拒跑；`--allow-mismatch` 出报告且带水印 |
+| 构建产物 | 每份 kernel.elf 自带 CFI 与 DWARF | `readelf -SW` 里 `.debug_frame` / `.debug_info` / `.debug_line` / `.symtab` 四段齐全；`gdb -batch -ex "maintenance info sections"` 能看到 `.debug_frame`；`.init_array` / `.tdata` / `.gcc_except_table` 一个都不许有（`kld.ld` 的 `/DISCARD/`） |
 | 真机 | 一份真 panic dump | stage 0 三判据全绿；stage 2 三源对上；报告能让第二个人复核 |
 | 真机 | 老 dump（note 176 B，无身份字段） | 不报错，走"降级：身份未知"路径 |
 

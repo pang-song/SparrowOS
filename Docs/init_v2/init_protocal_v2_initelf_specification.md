@@ -378,7 +378,7 @@ kernel.elf 的 FreePageAllocator
 | `.comment` 查询 | `KImage.vbase + sh_offset` | 是 |
 | `.note.gnu.build-id` 查询 | `.note` 段 + PT_NOTE PHDR | 需 `--build-id` 链接 |
 | Section 表全量查询 | `Shdr` 表 | 是（KImage_Introspection 已实现） |
-| DWARF 栈回溯 | `.eh_frame` / `.debug_frame` | 需 `.eh_frame` 编译支持（待发布） |
+| DWARF 栈回溯 | `.debug_frame`（非装载，从 kernel.elf 文件读） | 是（2026-11-09 起随构建产出；NASM 汇编无 CFI） |
 | `.debug_*` 调试信息 | `.debug_info` 等 | 需要 DWARF 解析器 |
 
 ---
