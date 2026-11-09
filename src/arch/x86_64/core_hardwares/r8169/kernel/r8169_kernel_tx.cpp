@@ -164,9 +164,14 @@ namespace {
  * 60 行是文件头 ① 写死的顺序，复制一份就等于两条实现。这里是**纯搬家**：
  * 行为与拆分前 `tx_submit` 的前半段逐位一致（含 bad_len / not_contig /
  * full_waits 计数与失败日志），门铃与 submitted 计数仍留在调用方。
+ *
+ * @param kick_before_block 等槽位之前先补敲一次门铃。只有批量路径传 true：
+ *                          批内"已写好的描述符"还没被 MAC 看见过，卡在等一张
+ *                          永远轮不到的 entry 上时，补敲是唯一能把它推下去的
+ *                          东西。单帧路径传 false —— 它每帧都敲，没有这个盲区。
  */
 loc_code_t tx_submit_one(platform& plat, const void* frame, uint32_t len,
-                         tx_cookie* cookie)
+                         tx_cookie* cookie, bool kick_before_block)
 {
     if (cookie == nullptr || frame == nullptr) {
         plat.log(log_level::error, "tx: submit with null frame/cookie");
@@ -235,6 +240,15 @@ loc_code_t tx_submit_one(platform& plat, const void* frame, uint32_t len,
 
         // 目标 entry 在飞：等它的完成路径把 token 翻回 FREE。
         // 队列归 entry、谓词也是 entry 的 token —— 醒来后回到循环顶部重判 cur。
+        //
+        // 批内补敲（仅批量路径）：这个 entry 之所以 BUSY，是**上一批**的帧还没被
+        // MAC 收走；而本批已经写好的那些描述符同样可能还没被扫过 —— 不补这一下，
+        // 就没人再去叫 MAC，等的这张 entry 永远不会完成，线程死在这条 waitq 上。
+        // 位置：`ring_lock` 之外（锁内不做 MMIO，见 LockDiscipline §3.3）。
+        if (kick_before_block) {
+            ctl->w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
+            __atomic_add_fetch(&g_tx.doorbells, 1ull, __ATOMIC_RELAXED);
+        }
         __atomic_add_fetch(&g_tx.full_waits, 1ull, __ATOMIC_RELAXED);
         tx_entry& wait_entry = g_tx.entry[idx];
         (void)block_if_equal(&wait_entry.waitq,
@@ -251,7 +265,7 @@ loc_code_t tx_submit_one(platform& plat, const void* frame, uint32_t len,
 loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
                      tx_cookie* cookie)
 {
-    const loc_code_t rc = tx_submit_one(plat, frame, len, cookie);
+    const loc_code_t rc = tx_submit_one(plat, frame, len, cookie, false);
     if (rc != 0)
         return rc;
 
@@ -263,6 +277,52 @@ loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
     ctl->w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
     __atomic_add_fetch(&g_tx.submitted, 1ull, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_tx.doorbells, 1ull, __ATOMIC_RELAXED);
+    return 0;
+}
+
+loc_code_t tx_submit_many(platform& plat, const tx_batch_item* items,
+                          uint32_t n, uint32_t* posted)
+{
+    if (posted != nullptr)
+        *posted = 0;
+    if (n == 0)
+        return 0;
+    if (items == nullptr) {
+        plat.log(log_level::error, "tx: batch with null items (n=%u)",
+                 static_cast<unsigned>(n));
+        return SRC_LOC();
+    }
+
+    // 逐帧写描述符（每帧自己的等待谓词不变），**整个循环只在最后敲一次门铃**。
+    // 中途失败就停在这一帧：前面那些已经 OWN=1，必须照样敲出去当孤儿也得让
+    // 它们发完/被收割，否则它们会一直占着 entry。
+    uint32_t done = 0;
+    for (; done < n; ++done) {
+        if (tx_submit_one(plat, items[done].frame, items[done].len,
+                          items[done].cookie, true) != 0)
+            break;
+        __atomic_add_fetch(&g_tx.submitted, 1ull, __ATOMIC_RELAXED);
+    }
+    if (posted != nullptr)
+        *posted = done;
+
+    if (done == 0)
+        return SRC_LOC();   // 一帧都没进去，没有门铃可敲（失败点已在 tx_submit_one 打过）
+
+    controller* ctl = online_controller();
+    if (ctl == nullptr)
+        return SRC_LOC();
+
+    // ── 整批一次门铃：合并路径的全部意义就在这一行 ──
+    ctl->w8(R::TxPoll, static_cast<uint8_t>(D::NPQ));
+    __atomic_add_fetch(&g_tx.doorbells, 1ull, __ATOMIC_RELAXED);
+
+    if (done != n) {
+        plat.log(log_level::error,
+                 "tx: batch posted %u/%u (已敲门铃，剩余帧未提交)",
+                 static_cast<unsigned>(done), static_cast<unsigned>(n));
+        return SRC_LOC();
+    }
     return 0;
 }
 

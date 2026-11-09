@@ -683,7 +683,8 @@ void print_usage(exec_log_slice& out)
               "          r8169 sub start|stats|stop   4 RX subscribers (M1a)\n"
               "          r8169 tx ping <dmac> <sip> <dip> [count] [gap_ms] [payload]\n"
               "          r8169 tx stats           TX 通道计数（零拷贝 + per-entry waitq）\n"
-              "          r8169 dump mem <dmac> [burst] [limit_mb] <l2_payload>  全量内存转储（M2c）\n"
+              "          r8169 dump mem <dmac> [burst] [limit_mb] <l2_payload> [--merge]\n"
+              "                                    全量内存转储（M2c；--merge=整批一个门铃）\n"
               "          r8169 dump stats|stop   转储进度 / 叫停（不判失败）\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
@@ -1204,13 +1205,33 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
 
     if (line->token_count < 4) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: r8169 dump mem <dst-mac> [burst] [limit_mb] <l2_payload>\n"
-                  "        l2_payload 必填：提议的数据帧 L2 载荷（128..9000，不含 14B 以太头）\n");
+                  "[ERROR] Usage: r8169 dump mem <dst-mac> [burst] [limit_mb] <l2_payload> [--merge]\n"
+                  "        l2_payload 必填：提议的数据帧 L2 载荷（128..9000，不含 14B 以太头）\n"
+                  "        --merge    整批只敲一次门铃（默认逐帧一个门铃；两条路径同镜像并存）\n");
+        return KURD_t{};
+    }
+
+    // `--merge` 是**位置无关**的开关：先滤掉，剩下的按位置解析。
+    const token_t* arg[4];          // dst-mac / burst / limit_mb / l2_payload
+    uint32_t narg = 0;
+    bool merge = false;
+    for (size_t i = 3; i < line->token_count; ++i) {
+        if (tok_is(line->tokens[i], "--merge")) {
+            merge = true;
+            continue;
+        }
+        if (narg < sizeof(arg) / sizeof(arg[0]))
+            arg[narg] = &line->tokens[i];
+        ++narg;
+    }
+    if (narg == 0) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: r8169 dump mem <dst-mac> [burst] [limit_mb] <l2_payload> [--merge]\n");
         return KURD_t{};
     }
 
     uint8_t dst_mac[6];
-    if (!parse_mac(line->tokens[3], dst_mac)) {
+    if (!parse_mac(*arg[0], dst_mac)) {
         out.print(klog::level::ERROR,
                   "[ERROR] r8169 dump mem: bad dst-mac (aa:bb:cc:dd:ee:ff)\n");
         return KURD_t{};
@@ -1219,17 +1240,17 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
     uint32_t burst = 16;
     uint32_t limit_mb = 0;
     uint32_t l2_propose = 0;
-    if (line->token_count >= 5 && !parse_u32_dec(line->tokens[4], &burst)) {
+    if (narg >= 2 && !parse_u32_dec(*arg[1], &burst)) {
         out.print(klog::level::ERROR, "[ERROR] r8169 dump mem: bad burst\n");
         return KURD_t{};
     }
-    if (line->token_count >= 6 && !parse_u32_dec(line->tokens[5], &limit_mb)) {
+    if (narg >= 3 && !parse_u32_dec(*arg[2], &limit_mb)) {
         out.print(klog::level::ERROR, "[ERROR] r8169 dump mem: bad limit_mb\n");
         return KURD_t{};
     }
     // 帧尺寸没有默认值：默认值就是下一处硬编码，而 9K 在 r8169 上坏帧率高。
     // 显式给，且这个数只是**提议**——对端 probe_ack 里点头的那个才算数。
-    if (line->token_count < 7 || !parse_u32_dec(line->tokens[6], &l2_propose)) {
+    if (narg < 4 || !parse_u32_dec(*arg[3], &l2_propose)) {
         out.print(klog::level::ERROR,
                   "[ERROR] r8169 dump mem: 缺 l2_payload"
                   "（提议的数据帧 L2 载荷，例如 4000 / 9000）\n");
@@ -1252,10 +1273,11 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
     sink_scope scope(plat, out);
     const loc_code_t rc =
         r8169::kernel::dump_start(plat, dst_mac, burst,
-                                  (uint64_t)limit_mb << 20, l2_propose);
+                                  (uint64_t)limit_mb << 20, l2_propose, merge);
     out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
-              "r8169 dump mem: %s (rc=0x%lx) — 进度看 `r8169 dump stats`\n",
-              rc == 0 ? "started" : "FAILED", (unsigned long)rc);
+              "r8169 dump mem: %s (rc=0x%lx) merge=%s — 进度看 `r8169 dump stats`\n",
+              rc == 0 ? "started" : "FAILED", (unsigned long)rc,
+              merge ? "on" : "off");
     return KURD_t{};
 }
 

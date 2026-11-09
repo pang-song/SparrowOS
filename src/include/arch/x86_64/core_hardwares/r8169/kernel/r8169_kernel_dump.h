@@ -37,10 +37,15 @@ namespace kernel {
  * @param l2_propose    提议的数据帧 L2 载荷（不含 14 B 以太头；**必填**）。
  *                      实际帧长由接收端在 probe_ack 里点头，引擎按
  *                      "64 对齐(l2 - 28)" 切帧；这里只校验协议区间。
+ * @param merge         true = 合并发送路径（整批一个 burst 只敲一次门铃，
+ *                      见 `r8169_kernel_tx.h` 的 `tx_submit_many`）；
+ *                      false = 逐帧门铃，与旧版逐位相同。
+ *                      两条路径同一镜像里并存，A/B 只看这一个开关；
+ *                      起跑后会打 `dump: spawned ... merge=0/1` 落档。
  */
 loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
                       uint32_t burst, uint64_t limit_bytes,
-                      uint32_t l2_propose);
+                      uint32_t l2_propose, bool merge);
 
 /// 叫停并收尸（幂等）。未启动时返回 0。
 loc_code_t dump_stop(platform& plat);

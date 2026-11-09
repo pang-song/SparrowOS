@@ -62,6 +62,56 @@ uint64_t g_dump_limit_bytes = 0;
 uint32_t g_dump_l2_propose = 0;   ///< 提议的数据帧 L2 载荷（命令层已校验）
 uint64_t g_l2_cursor = 0;
 
+// ── 合并发送路径（`r8169 dump mem --merge`，2026-11-10 设计方「合并流派」）──
+//
+// 引擎的契约写在 `util/spdb_memdump.h` 头注里：TX 分 `tx_post`（非阻塞提交）
+// 与 `tx_wait`（等完成）两步，**先提交整 burst、再按序等完成**（流水是 1 Gbps
+// 空转率的关键）。平台因此可以在两次回调之间攒帧：`tx_post` 只登记，
+// 等到第一次 `tx_wait`（= 引擎把这批都提交完了）再一次性交给
+// `tx_submit_many()` —— 整批只敲一次门铃。
+//
+// 不开 `--merge` 时这段完全不参与：`tx_post_cb` 直接 `tx_submit`，行为与
+// 旧版逐位相同。同一个镜像里两条路径并存，A/B 只看这一个开关。
+bool g_dump_merge = false;
+
+struct pending_frame {
+    const void* frame;
+    uint32_t    len;
+    uint32_t    slot;
+};
+pending_frame g_pending[kDumpSlots];
+uint32_t      g_pending_n = 0;
+
+/// 把攒下的帧一次交给 TX 通道（整批一个门铃）。没有攒下帧时是空操作。
+///
+/// @return 0 = 全部交出；非 0 = 有帧交不出去（`tx_submit_many` 已打失败点）
+int flush_pending()
+{
+    if (g_pending_n == 0)
+        return 0;
+
+    tx_batch_item items[kDumpSlots];
+    for (uint32_t i = 0; i < g_pending_n; ++i) {
+        items[i].frame  = g_pending[i].frame;
+        items[i].len    = g_pending[i].len;
+        items[i].cookie = &g_cookie[g_pending[i].slot];
+    }
+    const uint32_t n = g_pending_n;
+    g_pending_n = 0;   // 先清再交：`tx_submit_many` 里可能阻塞，重入不能重交
+
+    uint32_t posted = 0;
+    const loc_code_t rc = tx_submit_many(active_platform(), items, n, &posted);
+    if (rc != 0) {
+        active_platform().log(log_level::error,
+                              "dump: batch post 失败（%u/%u 帧已交出，"
+                              "剩下的不提交、由 ISR 收割已交出的）",
+                              static_cast<unsigned>(posted),
+                              static_cast<unsigned>(n));
+        return -1;
+    }
+    return 0;
+}
+
 void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
 {
     mac[0] = static_cast<uint8_t>(mac0);
@@ -77,12 +127,40 @@ int tx_post_cb(void*, const void* frame, uint32_t len, uint32_t slot)
 {
     if (slot >= kDumpSlots)
         return -1;
-    return tx_submit(active_platform(), frame, len, &g_cookie[slot]) == 0 ? 0 : -1;
+
+    if (!g_dump_merge)
+        return tx_submit(active_platform(), frame, len, &g_cookie[slot]) == 0 ? 0 : -1;
+
+    // 攒批：帧先不交给硬件，等第一次 `tx_wait`（= 引擎把整 burst 提交完了）再一起交。
+    //
+    // 两道兜底，都是"契约被破坏时别静默丢帧"：
+    //   · 同一 slot 再次出现 = 引擎没等上一批就又提交了 → 先把上一批交出去，
+    //     否则第一帧会被覆盖、永远发不出去；
+    //   · 攒满 = 一批超过了 TX 通道的 slot 数 → 同样先交。
+    bool conflict = false;
+    for (uint32_t i = 0; i < g_pending_n; ++i) {
+        if (g_pending[i].slot == slot) {
+            conflict = true;
+            break;
+        }
+    }
+    if ((conflict || g_pending_n >= kDumpSlots) && flush_pending() != 0)
+        return -1;
+
+    g_pending[g_pending_n].frame = frame;
+    g_pending[g_pending_n].len = len;
+    g_pending[g_pending_n].slot = slot;
+    ++g_pending_n;
+    return 0;
 }
 
 int tx_wait_cb(void*, uint32_t slot, uint32_t)
 {
     if (slot >= kDumpSlots)
+        return -1;
+    // 合并路径：引擎"先整批提交、再按序等"，所以**第一次 wait 就是"这批提交
+    // 完了"的信号** —— 在这里把攒下的帧一次交出去（整批一个门铃）。
+    if (g_dump_merge && flush_pending() != 0)
         return -1;
     return tx_wait(active_platform(), &g_cookie[slot]) == 0 ? 0 : -1;
 }
@@ -375,7 +453,7 @@ uint64_t dump_tid() { return g_tid; }
 
 loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
                       uint32_t burst, uint64_t limit_bytes,
-                      uint32_t l2_propose)
+                      uint32_t l2_propose, bool merge)
 {
     r8169_board* b = board();
     if (b == nullptr) {
@@ -428,6 +506,10 @@ loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
 
     b->dump = spdb_md_progress{};
     b->dump_stop = 0;
+    // 发送路径按本次命令的开关走。上一轮若留下没收尾的攒批帧（引擎在 post 与
+    // wait 之间被叫停），直接丢弃 —— 它们从没交给硬件，没有资源要回收。
+    g_dump_merge = merge;
+    g_pending_n = 0;
     dump_log_reset();     // 新一轮从干净的日志环开始（否则会混上一轮的行）
     g_l2_cursor = __atomic_load_n(&b->l2.published, __ATOMIC_ACQUIRE);
 
@@ -447,10 +529,10 @@ loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
     b->dump_tid = tid;
     plat.log(log_level::info,
              "dump: spawned tid=%lu burst=%u l2_propose=%u limit=%lu MB "
-             "dst=%02x:%02x:%02x:%02x:%02x:%02x",
+             "merge=%d dst=%02x:%02x:%02x:%02x:%02x:%02x",
              (unsigned long)tid, (unsigned)b->dump_burst,
              (unsigned)l2_propose,
-             (unsigned long)(limit_bytes >> 20),
+             (unsigned long)(limit_bytes >> 20), merge ? 1 : 0,
              dst_mac[0], dst_mac[1], dst_mac[2], dst_mac[3], dst_mac[4],
              dst_mac[5]);
     return 0;

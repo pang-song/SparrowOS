@@ -63,7 +63,7 @@ struct tx_stats {
     uint64_t completed = 0;
     uint64_t full_waits = 0;    ///< 因目标 entry 仍是 BUSY 而阻塞的次数
     uint64_t not_contig = 0;    ///< VA→PA 非连续/未映射，提交被拒的次数
-    uint64_t doorbells = 0;     ///< 提交侧门铃次数（正常路径：每帧一次）
+    uint64_t doorbells = 0;     ///< 提交侧门铃次数（单帧路径每帧一次；`--merge` 批量路径每批一次）
     uint64_t rekicks = 0;       ///< ISR 追加门铃次数（8168「门铃丢失」quirk 的补敲）
     uint64_t bad_len = 0;
     uint64_t cur_seq = 0;       ///< 已提交尾（单调序号）
@@ -96,6 +96,40 @@ void tx_teardown();
  */
 loc_code_t tx_submit(platform& plat, const void* frame, uint32_t len,
                      tx_cookie* cookie);
+
+/// 批量提交的一条：帧地址 + 长度 + 完成凭据（cookie 由调用方分配并保证活到完成）。
+struct tx_batch_item {
+    const void* frame;
+    uint32_t    len;
+    tx_cookie*  cookie;
+};
+
+/**
+ * 批量提交：一次占 n 张描述符，**整批只在最后敲一次门铃**。
+ *
+ * 为什么要有它（设计方 2026-11-10「合并流派」）：现在每帧一次 `TxPoll`，一个
+ * 16 帧的 burst 就是 16 次 MMIO 写，正好落在 Linux 8168 quirk 说的
+ * "TxPoll requests are lost when the Tx packets are too close"
+ * （`r8169_main.c:4744`）里 —— 后面那些门铃敲在 MAC 还没消化上一次的时刻。
+ * 合并成"整批一次"是把这段窗口从 16 次压到 1 次；**效果只认实机 A/B**
+ * （`r8169 dump mem --merge`），不靠推理。
+ *
+ * 语义（与 `tx_submit` 逐条对齐，只差门铃次数）：
+ *   · 每帧仍走零拷贝校验、一帧一描述符、环满时**在目标 entry 自己的队列上阻塞**
+ *     （"内部消费不过来内部阻塞"，与单帧路径同一条等待谓词）；
+ *   · 等槽位之前会先补敲一次门铃：批量路径下"已写好的描述符"可能还没被 MAC
+ *     看见过，若卡在等一张永远轮不到的 entry 上，就没有任何完成事件能唤醒它 ——
+ *     补敲是这条路上唯一的自愈手段（单帧路径不需要：它每帧都敲过）；
+ *   · 整批成功 → 敲一次门铃；中途失败 → **已交出去的帧照样敲出去**（否则它们
+ *     一直 OWN=1，没人等也没人收），`*posted` 写回真正交出的帧数，返回非 0。
+ *     调用方**不要**再去 `tx_wait` 那些帧：那会把"提交失败"变成"无界等待"
+ *     （`tx_wait` 没有超时）。
+ *
+ * @param posted 非空时写回成功交出的帧数（失败时 0 < *posted < n）。
+ * @return 0 = n 帧全部交给 NIC；非 0 = 部分/全部失败，失败点已打日志。
+ */
+loc_code_t tx_submit_many(platform& plat, const tx_batch_item* items,
+                          uint32_t n, uint32_t* posted);
 
 /**
  * 等一帧完成（谓词 `cookie->done != 0`，队列归 `entry[cookie->entry]`）。
