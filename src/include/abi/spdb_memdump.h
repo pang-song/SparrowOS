@@ -15,9 +15,10 @@
  *   · 全部字段 **小端**；两侧都是 x86_64；结构体一律 `pack(1)`，
  *     线上偏移 = 声明顺序，不允许编译器插 padding；
  *   · `hdr_bytes` 让接收端能跳过不认识的 op；
- *   · 发送端自己发的 probe/meta/end 可到 9K；**接收端要回的控制帧
- *     必须 ≤ 64 B（含 14 B 以太头）** —— kernel.elf 的 L2 事件只带
- *     64 B 帧头快照。当前最大是 `ack`（14 + 32 = 46 B）。
+ *   · 发送端自己发的 probe/meta/end 最大可到协商出的 `l2_payload`（上限
+ *     `kMaxL2Payload`）；**接收端要回的控制帧必须 ≤ 64 B（含 14 B 以太头）**
+ *     —— kernel.elf 的 L2 事件只带 64 B 帧头快照。当前最大是 `ack`
+ *     （14 + 32 = 46 B）。
  *
  * ── 为什么独立于 sparrowos_vmcore.h ────────────────────────────────
  *   vmcore note 是**盘上** ELF core 的 ABI（含 vm_interval 位域、RAVENFS
@@ -41,16 +42,23 @@ namespace md {
 
 inline constexpr uint16_t kEtherType = 0x88B5;
 inline constexpr uint8_t  kMagic     = 0x53;   // 'S'
-inline constexpr uint8_t  kVersion   = 1;
+/// v2：`probe/probe_ack` 的尺寸字段改名为 `l2_payload` 并改为**协商语义**
+///     （v1 是"我的 MTU 能力"+ 接收端硬编码 9000，发送端回了也不用）。
+inline constexpr uint8_t  kVersion   = 2;
 inline constexpr uint8_t  kStream    = 4;      // SpDB 流号：memdump
 inline constexpr uint16_t kEthHeaderBytes = 14;
 
-/// 一帧 L2 载荷上限（不含 FCS）。9K MTU → 9000；帧长 = 14 + L2 载荷。
+/**
+ * 一帧 L2 载荷的**协议上限**（不含 FCS）。
+ *
+ * 只用来给静态缓冲定上界；**每一轮实际用多大由 probe/probe_ack 协商**，
+ * 任何环节都不许把这个数当成"本次要发的帧长"。两端网卡/驱动能力不同
+ * （r8169 对 9K 巨帧的损坏率高、e1000e 侧上限也不同），定值即错。
+ */
 inline constexpr uint32_t kMaxL2Payload = 9000;
-/// 数据帧载荷上限：L2 载荷减去 data 头（28 B）。
-inline constexpr uint32_t kMaxDataPayload = kMaxL2Payload - 28;   // 8972
-/// 引擎实际取整（64 B 对齐，留 4 B 余量）。
-inline constexpr uint32_t kDataPayload = 8960;
+
+/// 协商下限：至少装得下 data 头 + 一个 64 B 对齐的载荷（128-28 → 64）。
+inline constexpr uint32_t kMinL2Payload = 128;
 
 enum class op : uint8_t {
     probe     = 1,   ///< 发送端：确认接收端存在
@@ -101,19 +109,33 @@ struct hdr {
     uint32_t session;     ///< 会话号
 };
 
+/**
+ * 尺寸协商（阶段 0 的唯一实质内容）。
+ *
+ * 发送端**提议**自己将要用的数据帧 L2 载荷（不含 14 B 以太头），
+ * 接收端按自己的接收能力回**接受值**。规则：
+ *
+ *   1. `probe_ack.l2_payload` 必须 ≤ `probe.l2_payload`；
+ *      回更大的值 = 对端没有在协商（v1 的硬编码 9000），发送端按协议错中止；
+ *   2. `l2_payload == 0` = 明确拒绝，发送端以 `status::no_space` 失败；
+ *   3. 发送端最终用它回的那个值切帧：`data 载荷 = 64 对齐(l2_payload - 28)`。
+ *      之后**所有**组帧（data/meta/probe/end）都从这一个数派生，没有第二处常量。
+ *
+ * burst 同一套规则：接收端回 ≤ 请求值，发送端再夹到自己的窗口。
+ */
 struct probe {                      // 20 B
     hdr      h;
     uint32_t nonce;
-    uint16_t mtu;                   ///< 发送端 MTU（L2 载荷上限）
-    uint16_t burst;                 ///< 发送端默认 burst
+    uint16_t l2_payload;            ///< 提议：数据帧 L2 载荷（不含以太头）
+    uint16_t burst;                 ///< 提议：每批帧数
 };
 
 struct probe_ack {                  // 24 B
     hdr      h;
     uint32_t nonce;
-    uint16_t mtu;                   ///< 接收端可接收的 L2 载荷上限
-    uint16_t burst;                 ///< 接收端建议的最大 burst
-    uint32_t status;                ///< status
+    uint16_t l2_payload;            ///< 接受：≤ 请求值；0 = 拒绝
+    uint16_t burst;                 ///< 接受：≤ 请求值
+    uint32_t status;                ///< status（no_space = 尺寸不接受）
 };
 
 struct meta {                       // 28 B
@@ -186,6 +208,22 @@ struct abort_frame {                // 16 B
     hdr      h;
     uint32_t reason;                ///< status
 };
+
+/**
+ * 由**协商出的** L2 载荷推导每帧数据载荷（发送端切帧规则，接收端用它核对）。
+ *
+ * `data` 头 28 B，剩下的向下取 64 B 对齐（memcpy/向量化的自然粒度）。
+ * 这是该协议里**唯一**的切帧规则：元数据分片数、重传定位、帧缓冲长度
+ * 全部从这里派生，别处不许再出现字面量（v1 的 8960 就是反例）。
+ *
+ * @return 0 = 协商值小到切不出帧（发送端应判 no_space）
+ */
+inline constexpr uint32_t data_payload_for(uint32_t l2_payload)
+{
+    if (l2_payload <= sizeof(data))
+        return 0;
+    return (l2_payload - static_cast<uint32_t>(sizeof(data))) & ~63u;
+}
 
 // ── 元数据载荷 ────────────────────────────────────────────────────
 

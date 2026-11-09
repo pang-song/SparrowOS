@@ -316,6 +316,8 @@ run_r8169_l2_codec: r8169_l2_codec_test
 #   run_spdb_memdump_storm : 丢 seq=16 八次，验证重传窗口不扩散
 #   run_spdb_memdump_limit : limit 在段中间截断 + 丢最后一个短帧
 #   run_spdb_memdump_stuck : 洞永远补不上，必须判死（ack_timeout）而不是活锁
+#   run_spdb_memdump_neg   : 尺寸协商降级（提议 4000，接收端只能 1500）
+#   run_spdb_memdump_refuse: 接收端拒绝尺寸（l2_payload=0）→ no_space
 # ────────────────────────────────────────────────────────────────
 SPDB_MD_SRCS = ../utils/spdb_memdump.cpp
 spdb_memdump_host: spdb_memdump_host.cpp $(SPDB_MD_SRCS)
@@ -336,7 +338,13 @@ run_spdb_memdump_limit: spdb_memdump_host
 run_spdb_memdump_stuck: spdb_memdump_host
 	./spdb_memdump_host x
 
-.PHONY: run_spdb_memdump run_spdb_memdump_drop run_spdb_memdump_storm run_spdb_memdump_limit run_spdb_memdump_stuck
+run_spdb_memdump_neg: spdb_memdump_host
+	./spdb_memdump_host n
+
+run_spdb_memdump_refuse: spdb_memdump_host
+	./spdb_memdump_host r
+
+.PHONY: run_spdb_memdump run_spdb_memdump_drop run_spdb_memdump_storm run_spdb_memdump_limit run_spdb_memdump_stuck run_spdb_memdump_neg run_spdb_memdump_refuse
 
 # ────────────────────────────────────────────────────────────────
 # kpool_bitmap_test — kpool 位图"整段置位/清位"的宿主回归

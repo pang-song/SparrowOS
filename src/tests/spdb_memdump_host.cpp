@@ -9,11 +9,14 @@
  *   ./spdb_memdump_host s     丢 seq=16 八次：验证缺口优先（不再发新数据）
  *   ./spdb_memdump_host l     limit 在段中间截断 + 丢最后一个短帧
  *   ./spdb_memdump_host x     某个 seq 永远收不到：必须在 32 轮后判死退出
+ *   ./spdb_memdump_host n     协商降级：提议 4000，接收端只能 1500
+ *   ./spdb_memdump_host r     接收端拒绝尺寸（l2_payload=0）→ no_space
  *
- * 三个不变量（任何模式都必须成立）：
+ * 四个不变量（任何模式都必须成立）：
  *   · retrans 恰好等于注入的丢包次数（多一次都说明在洪泛）；
  *   · 接收端 max_lag = max_seq_seen - first_missing 不得越过 2×burst；
  *   · 镜像逐字节一致，且没被写到的区域保持 0xEE。
+ *   · **所有线上帧长 ≤ 协商值 + 14**（帧尺寸只能来自协商，不能来自常量）。
  *
  * 不含机器事实；时间/日志全部是本地桩。
  */
@@ -60,6 +63,11 @@ struct fake_rx {
 static fake_rx g_rx;
 static uint64_t g_now = 1000;
 
+// ── 协商桩：接收端的"能力"和发送端的"提议"分开配 ──────────────────
+static uint32_t g_rx_l2_cap = 4000;      ///< 接收端能收的 L2 载荷
+static uint32_t g_rx_burst_cap = 16;     ///< 接收端建议的 burst 上限
+static uint32_t g_max_frame_seen = 0;    ///< 线上最长帧（含 14 B 以太头）
+
 static void put_eth(uint8_t* f, const uint8_t* src) {
     static const uint8_t dst[6] = {0x02,0,0,0,0,2};
     static const uint8_t zero[6] = {0};
@@ -81,7 +89,15 @@ static void reply_probe_ack(const md::probe& p) {
     a->h = p.h; a->h.op = (uint8_t)md::op::probe_ack;
     a->h.hdr_bytes = sizeof(md::probe_ack);
     a->nonce = p.nonce;
-    a->mtu = 9000; a->burst = 16; a->status = (uint32_t)md::status::ok;
+    // 真实接收端的规则：能收多大就说多大，绝不回比请求更大的值；
+    // 0 = 明确拒绝。
+    a->l2_payload = (p.l2_payload < g_rx_l2_cap)
+                        ? p.l2_payload
+                        : (uint16_t)g_rx_l2_cap;
+    a->burst = (p.burst < g_rx_burst_cap) ? p.burst : (uint16_t)g_rx_burst_cap;
+    // 与真实接收端一致：拒绝时 status 也要给 no_space（发送端按 status 判）。
+    a->status = (a->l2_payload == 0) ? (uint32_t)md::status::no_space
+                                     : (uint32_t)md::status::ok;
     enqueue(f, kEth + sizeof(md::probe_ack));
 }
 
@@ -149,6 +165,7 @@ static void reply_done(uint32_t declared_last) {
 
 static void rx_frame(const uint8_t* f, uint32_t len) {
     if (len < kEth + sizeof(md::hdr)) return;
+    if (len > g_max_frame_seen) g_max_frame_seen = len;
     const auto* h = reinterpret_cast<const md::hdr*>(f + kEth);
     if (h->magic != md::kMagic || h->stream != md::kStream) return;
     if (g_rx.session == 0) g_rx.session = h->session;
@@ -240,12 +257,23 @@ int main(int argc, char** argv) {
     const bool storm = (mode[0] == 's');   // 丢 seq=16 八次：重传窗口扩散的形状
     const bool limit = (mode[0] == 'l');   // limit 在段中间截断 + 丢最后那个短帧
     const bool stuck = (mode[0] == 'x');   // 某个 seq 永远收不到：必须判死，不能无限重试
+    const bool down  = (mode[0] == 'n');   // 协商降级：提议 4000，接收端只能 1500
+    const bool refuse= (mode[0] == 'r');   // 接收端拒绝尺寸 → no_space
+
+    // 帧尺寸：发送端提议 + 接收端能力，最终取较小者。这里不再出现 8960/9000。
+    const uint32_t kPropose = 4000;
+    if (down) g_rx_l2_cap = 1500;
+    if (refuse) g_rx_l2_cap = 0;
+    const uint32_t kAccept = (kPropose < g_rx_l2_cap) ? kPropose : g_rx_l2_cap;
+    const uint32_t kDataBytes = md::data_payload_for(kAccept);
+    // 拒绝模式（cap=0）压根到不了数据阶段，给个 1 只为避免算帧数时除零。
+    const uint32_t kNframesDiv = (kDataBytes != 0) ? kDataBytes : 1u;
 
     // 流长度（帧数）：limit 模式下最后一段被截断，帧数要重算。
     const uint64_t kLimitBytes = 200000;
     const uint32_t kNframes =
-        limit ? (uint32_t)((kLimitBytes + 8959) / 8960)
-              : (uint32_t)((kSegASize + kSegBSize + 8959) / 8960);
+        limit ? (uint32_t)((kLimitBytes + kNframesDiv - 1) / kNframesDiv)
+              : (uint32_t)((kSegASize + kSegBSize + kNframesDiv - 1) / kNframesDiv);
 
     g_rx.mem.assign(kWinBytes, 0);
     for (uint64_t i = 0; i < kWinBytes; ++i) g_rx.mem[i] = (uint8_t)(i * 131 + 7);
@@ -280,6 +308,7 @@ int main(int argc, char** argv) {
     req.session = 0;
     req.burst = 16;
     req.limit_bytes = limit ? kLimitBytes : 0;
+    req.l2_propose = kPropose;
     req.stop = nullptr;
 
     spdb_md_progress prog{};
@@ -289,11 +318,23 @@ int main(int argc, char** argv) {
 
     const int rc = spdb_memdump_run(&pf, &req, &prog);
     printf("rc=%d phase=%lu seq=%lu acked=%lu frames=%lu bytes=%lu retrans=%lu "
-           "max_lag=%u\n",
+           "max_lag=%u l2=%lu data=%lu max_frame=%u\n",
            rc, (unsigned long)prog.phase, (unsigned long)prog.seq,
            (unsigned long)prog.acked, (unsigned long)prog.frames,
            (unsigned long)prog.bytes, (unsigned long)prog.retrans,
-           g_rx.max_lag);
+           g_rx.max_lag, (unsigned long)prog.l2_payload,
+           (unsigned long)prog.data_payload, g_max_frame_seen);
+
+    if (refuse) {
+        // 接收端回 l2_payload=0：必须是 no_space，不能"自己挑个尺寸继续发"。
+        if (rc != static_cast<int>(md::status::no_space)) {
+            printf("refuse: rc=%d，期望 no_space(%d)\n", rc,
+                   static_cast<int>(md::status::no_space));
+            return 1;
+        }
+        printf("OK (r: refuse -> no_space)\n");
+        return 0;
+    }
 
     if (stuck) {
         // 缺口优先 + 32 轮无进展判死：必须是 ack_timeout，不是活锁。
@@ -307,6 +348,19 @@ int main(int argc, char** argv) {
     }
 
     if (rc != 0) return 1;
+
+    // 协商结果必须是两端能力的交集，且线上帧长不得超过它。
+    if (prog.l2_payload != kAccept || prog.data_payload != kDataBytes) {
+        printf("negotiation: l2=%lu data=%lu，期望 %u/%u\n",
+               (unsigned long)prog.l2_payload,
+               (unsigned long)prog.data_payload, kAccept, kDataBytes);
+        return 1;
+    }
+    if (g_max_frame_seen > kAccept + kEth) {
+        printf("frame too long: %u > %u (l2=%u)\n", g_max_frame_seen,
+               kAccept + kEth, kAccept);
+        return 1;
+    }
 
     // 逐字节比对「本该被转储的那部分」
     const uint64_t expect = limit ? kLimitBytes : (kSegASize + kSegBSize);

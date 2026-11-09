@@ -46,6 +46,7 @@
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rx_probe.h"
+#include "abi/spdb_memdump.h"            /* 帧尺寸提议的协议区间（kMin/kMaxL2Payload） */
 
 namespace R = r8169::regs;
 namespace D = r8169::defs;
@@ -682,7 +683,7 @@ void print_usage(exec_log_slice& out)
               "          r8169 sub start|stats|stop   4 RX subscribers (M1a)\n"
               "          r8169 tx ping <dmac> <sip> <dip> [count] [gap_ms] [payload]\n"
               "          r8169 tx stats           TX 通道计数（零拷贝 + per-entry waitq）\n"
-              "          r8169 dump mem <dmac> [burst] [limit_mb]  全量内存转储（M2c）\n"
+              "          r8169 dump mem <dmac> [burst] [limit_mb] <l2_payload>  全量内存转储（M2c）\n"
               "          r8169 dump stats|stop   转储进度 / 叫停（不判失败）\n"
               "        BDF = [seg:]bus:dev[.func], e.g. 3:00.0\n");
 }
@@ -1079,7 +1080,7 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
     if (line->token_count < 3) {
         out.print(klog::level::ERROR,
                   "[ERROR] Usage:\n"
-                  "          r8169 dump mem <dst-mac> [burst] [limit_mb]\n"
+                  "          r8169 dump mem <dst-mac> [burst] [limit_mb] <l2_payload>\n"
                   "          r8169 dump stats\n"
                   "          r8169 dump stop\n");
         return KURD_t{};
@@ -1107,6 +1108,7 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
         out.print(klog::level::INFO,
                   "dump: tid=%lu phase=%lu session=0x%08lx\n"
                   "dump: seq=%lu acked=%lu frames=%lu bytes=%lu KiB retrans=%lu (%lu%%)\n"
+                  "dump: l2=%lu data=%lu (协商值；0 = 还没过 probe)\n"
                   "dump: last_err=%lu age_ms=%lu%s\n",
                   (unsigned long)r8169::kernel::dump_tid(),
                   (unsigned long)__atomic_load_n(&b->dump.phase, __ATOMIC_RELAXED),
@@ -1117,6 +1119,8 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
                   (unsigned long)(__atomic_load_n(&b->dump.bytes, __ATOMIC_RELAXED) >> 10),
                   (unsigned long)retx,
                   (unsigned long)retx_pct,
+                  (unsigned long)__atomic_load_n(&b->dump.l2_payload, __ATOMIC_RELAXED),
+                  (unsigned long)__atomic_load_n(&b->dump.data_payload, __ATOMIC_RELAXED),
                   (unsigned long)__atomic_load_n(&b->dump.last_err, __ATOMIC_RELAXED),
                   (unsigned long)age_ms,
                   (age_ms > 5000 && r8169::kernel::dump_active())
@@ -1198,7 +1202,8 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
 
     if (line->token_count < 4) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: r8169 dump mem <dst-mac> [burst] [limit_mb]\n");
+                  "[ERROR] Usage: r8169 dump mem <dst-mac> [burst] [limit_mb] <l2_payload>\n"
+                  "        l2_payload 必填：提议的数据帧 L2 载荷（128..9000，不含 14B 以太头）\n");
         return KURD_t{};
     }
 
@@ -1211,6 +1216,7 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
 
     uint32_t burst = 16;
     uint32_t limit_mb = 0;
+    uint32_t l2_propose = 0;
     if (line->token_count >= 5 && !parse_u32_dec(line->tokens[4], &burst)) {
         out.print(klog::level::ERROR, "[ERROR] r8169 dump mem: bad burst\n");
         return KURD_t{};
@@ -1219,16 +1225,32 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR, "[ERROR] r8169 dump mem: bad limit_mb\n");
         return KURD_t{};
     }
+    // 帧尺寸没有默认值：默认值就是下一处硬编码，而 9K 在 r8169 上坏帧率高。
+    // 显式给，且这个数只是**提议**——对端 probe_ack 里点头的那个才算数。
+    if (line->token_count < 7 || !parse_u32_dec(line->tokens[6], &l2_propose)) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 dump mem: 缺 l2_payload"
+                  "（提议的数据帧 L2 载荷，例如 4000 / 9000）\n");
+        return KURD_t{};
+    }
     if (burst == 0 || burst > 16) {
         out.print(klog::level::ERROR,
                   "[ERROR] r8169 dump mem: burst 1..16\n");
+        return KURD_t{};
+    }
+    if (l2_propose < spdb::md::kMinL2Payload ||
+        l2_propose > spdb::md::kMaxL2Payload) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 dump mem: l2_payload %u..%u\n",
+                  (unsigned)spdb::md::kMinL2Payload,
+                  (unsigned)spdb::md::kMaxL2Payload);
         return KURD_t{};
     }
 
     sink_scope scope(plat, out);
     const loc_code_t rc =
         r8169::kernel::dump_start(plat, dst_mac, burst,
-                                  (uint64_t)limit_mb << 20);
+                                  (uint64_t)limit_mb << 20, l2_propose);
     out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
               "r8169 dump mem: %s (rc=0x%lx) — 进度看 `r8169 dump stats`\n",
               rc == 0 ? "started" : "FAILED", (unsigned long)rc);

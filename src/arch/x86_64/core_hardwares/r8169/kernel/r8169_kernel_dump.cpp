@@ -58,6 +58,7 @@ tx_cookie g_cookie[kDumpSlots];
 
 // 线程内使用的请求参数（spawn 前由命令线程填好）。
 uint64_t g_dump_limit_bytes = 0;
+uint32_t g_dump_l2_propose = 0;   ///< 提议的数据帧 L2 载荷（命令层已校验）
 uint64_t g_l2_cursor = 0;
 
 void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
@@ -273,6 +274,7 @@ KURD_t dump_entry(void*)
     req.session = 0;   // 引擎用 now_us 生成
     req.burst = b->dump_burst;
     req.limit_bytes = 0;   // 由 dump_start 写进 dump 的 bytes 预算（见下）
+    req.l2_propose = g_dump_l2_propose;
     req.stop = &b->dump_stop;
 
     // limit 通过一个静态变量传进来（spawn 参数只有 8 字节）。
@@ -345,7 +347,8 @@ bool dump_active() { return g_tid != 0; }
 uint64_t dump_tid() { return g_tid; }
 
 loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
-                      uint32_t burst, uint64_t limit_bytes)
+                      uint32_t burst, uint64_t limit_bytes,
+                      uint32_t l2_propose)
 {
     r8169_board* b = board();
     if (b == nullptr) {
@@ -376,6 +379,17 @@ loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
                  "dump: rx_worker not running — ACK frames would be lost");
         return SRC_LOC();
     }
+    // 提议值只做区间检查；真正的帧长由对端在 probe_ack 里点头（见
+    // spdb_memdump_draft §3.1）。这里拒绝"没给"和"超过协议上限"。
+    if (l2_propose < spdb::md::kMinL2Payload ||
+        l2_propose > spdb::md::kMaxL2Payload) {
+        plat.log(log_level::error,
+                 "dump: l2_propose=%u 越界（%u..%u）",
+                 (unsigned)l2_propose,
+                 (unsigned)spdb::md::kMinL2Payload,
+                 (unsigned)spdb::md::kMaxL2Payload);
+        return SRC_LOC();
+    }
 
     for (uint32_t i = 0; i < 6; ++i)
         b->dump_dst_mac[i] = dst_mac[i];
@@ -383,6 +397,7 @@ loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
     if (b->dump_burst > spdb_md_window)
         b->dump_burst = spdb_md_window;
     g_dump_limit_bytes = limit_bytes;
+    g_dump_l2_propose = l2_propose;
 
     b->dump = spdb_md_progress{};
     b->dump_stop = 0;
@@ -404,8 +419,10 @@ loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
     g_tid = tid;
     b->dump_tid = tid;
     plat.log(log_level::info,
-             "dump: spawned tid=%lu burst=%u limit=%lu MB dst=%02x:%02x:%02x:%02x:%02x:%02x",
+             "dump: spawned tid=%lu burst=%u l2_propose=%u limit=%lu MB "
+             "dst=%02x:%02x:%02x:%02x:%02x:%02x",
              (unsigned long)tid, (unsigned)b->dump_burst,
+             (unsigned)l2_propose,
              (unsigned long)(limit_bytes >> 20),
              dst_mac[0], dst_mac[1], dst_mac[2], dst_mac[3], dst_mac[4],
              dst_mac[5]);

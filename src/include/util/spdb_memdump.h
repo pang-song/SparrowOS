@@ -9,7 +9,8 @@
  *
  * 阶段（设计方骨架，见 Docs/ravenfs/spdb_memdump_draft.md）：
  *
- *   probe  ── PROBE，5 s 内收到 PROBE_ACK 才继续
+ *   probe  ── PROBE（提议帧尺寸 + burst），5 s 内收到 PROBE_ACK 才继续；
+ *             尺寸以**对端接受值**为准，之后所有帧长从这里派生
  *   meta   ── note(176B) + 物理区间表 memseg[] + 内核四段 kseg[4]
  *   data   ── 每帧自描述 PA/len/seq；每 burst 帧一次 CHECKPOINT/ACK；
  *             缺帧按 seq 重发（重读同一 PA，不缓存 payload）
@@ -51,6 +52,16 @@ struct spdb_md_request {
     uint32_t                      session = 0;      ///< 0 = 引擎用 now_us 生成
     uint32_t                      burst = 0;        ///< 0 = 16
     uint64_t                      limit_bytes = 0;  ///< 0 = 全部可 dump RAM
+    /**
+     * 提议的数据帧 L2 载荷（不含 14 B 以太头），**必填**。
+     *
+     * 引擎不许有默认值：实际帧长只能由 probe/probe_ack 协商出来
+     * （对端能力不同，且硬编码 9K 在 r8169 上损坏率高）。合法区间
+     * `[md::kMinL2Payload, md::kMaxL2Payload]`，越界直接 `bad_state`。
+     * 最终用了多大看 `prog->l2_payload` / `prog->data_payload`。
+     * panic 世界移植时这个值由调用方定死（那边没有反复实验的余地）。
+     */
+    uint32_t                      l2_propose = 0;
     volatile uint64_t*            stop = nullptr;   ///< 非 0 = 尽快退出
 };
 
@@ -65,6 +76,8 @@ struct spdb_md_progress {
     volatile uint64_t last_err = 0;       ///< spdb::md::status
     volatile uint64_t last_update_us = 0; ///< 最近一次进度刷新
     volatile uint64_t session = 0;        ///< 本次会话号（接收端日志对账用）
+    volatile uint64_t l2_payload = 0;     ///< 协商后的帧 L2 载荷（0 = 未协商）
+    volatile uint64_t data_payload = 0;   ///< 协商后每帧数据载荷（64 对齐）
 };
 
 /**

@@ -21,8 +21,10 @@ namespace md = spdb::md;
 namespace {
 
 constexpr uint32_t kEthBytes   = md::kEthHeaderBytes;      // 14
-constexpr uint32_t kDataBytes  = md::kDataPayload;         // 8960
-constexpr uint32_t kFrameBytes = kEthBytes + sizeof(md::data) + kDataBytes;
+/// 帧缓冲的编译期上界：只按协议上限开 BSS，**不代表本次帧长**。
+/// 本轮实际帧长全部由 `run_ctx::l2_payload`（协商值）派生。
+constexpr uint32_t kFrameBytes =
+    kEthBytes + sizeof(md::data) + md::data_payload_for(md::kMaxL2Payload);
 
 constexpr uint32_t kProbeIntervalUs = 200u * 1000u;
 constexpr uint64_t kProbeBudgetUs   = 5ull * 1000ull * 1000ull;
@@ -42,11 +44,14 @@ constexpr uint32_t kDeficitStallLimit = 32;
 /// 足够回答「丢包率是不是随时间上升」以及「卡死发生在第几秒」。
 constexpr uint64_t kProgressLogIntervalUs = 1ull * 1000ull * 1000ull;
 
-/// meta 帧里能装多少条 memseg（payload 8960 B / 24 B = 373）。
-constexpr uint32_t kSegPerFrame =
-    (kDataBytes - 0u) / static_cast<uint32_t>(sizeof(md::memseg));
+/// meta 帧里能装多少条 memseg：**按协商出的载荷算**，不写死。
+inline uint32_t segs_per_frame(uint32_t data_bytes)
+{
+    const uint32_t n = data_bytes / static_cast<uint32_t>(sizeof(md::memseg));
+    return (n != 0) ? n : 1u;
+}
 
-/// 16 个数据窗口 + 1 个控制帧。控制帧要装下 meta 的区间表，所以也按 9K 开。
+/// 16 个数据窗口 + 1 个控制帧。控制帧要装下 meta 的区间表，所以也按协议上限开。
 alignas(64) uint8_t g_data[spdb_md_window][kFrameBytes];
 alignas(64) uint8_t g_ctrl[kFrameBytes];
 
@@ -119,7 +124,8 @@ struct chunk {
     uint32_t len = 0;
 };
 
-bool next_chunk(const spdb_md_request* req, stream_cursor& cur, chunk& out)
+bool next_chunk(const spdb_md_request* req, stream_cursor& cur, chunk& out,
+                uint32_t data_bytes)
 {
     for (;;) {
         if (cur.seg >= req->segs_count)
@@ -137,7 +143,7 @@ bool next_chunk(const spdb_md_request* req, stream_cursor& cur, chunk& out)
         }
 
         const uint64_t remain = s.size - cur.off;
-        uint64_t len = (remain > kDataBytes) ? kDataBytes : remain;
+        uint64_t len = (remain > data_bytes) ? data_bytes : remain;
         if (req->limit_bytes != 0) {
             if (cur.bytes >= req->limit_bytes)
                 return false;
@@ -157,11 +163,12 @@ bool next_chunk(const spdb_md_request* req, stream_cursor& cur, chunk& out)
 ///
 /// 不能沿 `next_chunk` 重走：那条路是 O(seq)，重传一来就退化成 O(seq²)。
 /// 这里直接查「段的帧数账本」——每段出
-/// `ceil(min(size, 剩余 limit) / kDataBytes)` 帧——找到所在段后算段内偏移。
+/// `ceil(min(size, 剩余 limit) / data_bytes)` 帧——找到所在段后算段内偏移。
 /// 复杂度 O(段数)，与 seq 大小无关。
 ///
 /// 语义必须与 `next_chunk` 逐字节一致（含 `limit_bytes` 在段中间截断）。
-bool locate_seq(const spdb_md_request* req, uint64_t seq, chunk& out)
+bool locate_seq(const spdb_md_request* req, uint64_t seq, chunk& out,
+                uint32_t data_bytes)
 {
     uint64_t base = 0;   // 本段之前的帧号
     uint64_t budget = (req->limit_bytes != 0) ? req->limit_bytes : ~0ull;
@@ -173,13 +180,13 @@ bool locate_seq(const spdb_md_request* req, uint64_t seq, chunk& out)
 
         // limit 把这一段截短时，段内可用字节就是剩下的预算。
         const uint64_t seg_len = (s.size < budget) ? s.size : budget;
-        const uint64_t nframes = (seg_len + kDataBytes - 1) / kDataBytes;
+        const uint64_t nframes = (seg_len + data_bytes - 1) / data_bytes;
 
         if (seq < base + nframes) {
-            const uint64_t off = (seq - base) * kDataBytes;
+            const uint64_t off = (seq - base) * data_bytes;
             uint64_t len = seg_len - off;
-            if (len > kDataBytes)
-                len = kDataBytes;
+            if (len > data_bytes)
+                len = data_bytes;
             out.pa = s.start + off;
             out.len = static_cast<uint32_t>(len);
             return true;
@@ -199,6 +206,9 @@ struct run_ctx {
     spdb_md_progress*       prog;
     uint32_t                session;
     uint32_t                burst;
+    uint32_t                l2_payload;     ///< 协商后的帧 L2 载荷
+    uint32_t                data_bytes;     ///< 每帧数据载荷（见 spdb_md_data_payload）
+    uint32_t                segs_per_frame; ///< meta 分片容量（由 data_bytes 派生）
     uint64_t                t0_us;
     uint64_t                cp_rounds;   ///< 已发出的 checkpoint 轮数（含补洞轮）
 };
@@ -300,10 +310,23 @@ bool wait_op(run_ctx& c, md::op want, uint32_t timeout_us, void* out_struct,
     }
 }
 
-// ── 阶段 0：确认接收端 ────────────────────────────────────────────
+// ── 阶段 0：确认接收端 + 协商帧尺寸 ───────────────────────────────
+/**
+ * 阶段 0 的唯一实质内容：把"我打算发多大的帧"讲清楚，让对方点头或压小。
+ *
+ * 为什么不能像 v1 那样发送端自己定 9000：两端网卡不同（r8169 侧 9K 巨帧
+ * 的坏帧率高，e1000e 侧上限受接口 MTU 限制）。帧长必须落到两端能力的
+ * 交集上，而且**交集的上界只有对端知道**。
+ *
+ * 失败语义（都写进 prog->last_err，宿主/真机都按一个数判）：
+ *   · 对端回 0        → no_space（明确拒绝这个尺寸）
+ *   · 对端回 > 请求值 → bad_frame（没在协商：v1 接收端硬编码 9000）
+ *   · 对端回 < 下限   → no_space（切不出帧）
+ */
 bool do_probe(run_ctx& c)
 {
     const uint32_t nonce = c.session ^ 0xA5A5A5A5u;
+    const uint32_t propose = c.req->l2_propose;
     const uint64_t deadline = c.plat->now_us(c.plat->ctx) + kProbeBudgetUs;
 
     while (c.plat->now_us(c.plat->ctx) < deadline) {
@@ -315,7 +338,7 @@ bool do_probe(run_ctx& c)
         auto* p = reinterpret_cast<md::probe*>(f + kEthBytes);
         init_hdr(p->h, md::op::probe, sizeof(md::probe), c.session);
         p->nonce = nonce;
-        p->mtu = static_cast<uint16_t>(md::kMaxL2Payload);
+        p->l2_payload = static_cast<uint16_t>(propose);
         p->burst = static_cast<uint16_t>(c.burst);
         if (!send_ctrl(c, f, pad_ctrl_to_min(kEthBytes + sizeof(md::probe))))
             return false;
@@ -325,12 +348,45 @@ bool do_probe(run_ctx& c)
         if (wait_op(c, md::op::probe_ack, kProbeIntervalUs, &pa, sizeof(pa),
                     &abort_st) &&
             pa.nonce == nonce) {
-            if (static_cast<md::status>(pa.status) != md::status::ok)
+            const md::status st = static_cast<md::status>(pa.status);
+            if (st != md::status::ok) {
+                // 对端主动拒绝（当前唯一来源：它接受不了这个尺寸 = no_space）；
+                // 原样带出去，别让上机的人看到"no_receiver"去查网线。
+                if (c.prog != nullptr)
+                    store_u64(&c.prog->last_err, static_cast<uint64_t>(st));
                 return false;
-            if (pa.burst != 0 && pa.burst < c.burst)
-                c.burst = pa.burst;
-            if (c.burst == 0)
-                c.burst = 1;
+            }
+
+            if (pa.l2_payload == 0) {
+                if (c.prog != nullptr)
+                    store_u64(&c.prog->last_err, static_cast<uint64_t>(md::status::no_space));
+                return false;
+            }
+            if (pa.l2_payload > propose) {
+                // 唯一会走到这里的现实场景：对端还是 v1（无条件回 9000）。
+                // 与其"接受"一个自己没提议的尺寸，不如直接中止 —— 否则
+                // 下一次上机又是一轮莫名的大帧损坏。
+                log_line(c, "memdump: probe_ack l2 大于提议 —— 对端没在协商 (v1?)");
+                if (c.prog != nullptr)
+                    store_u64(&c.prog->last_err, static_cast<uint64_t>(md::status::bad_frame));
+                return false;
+            }
+            if (pa.l2_payload < md::kMinL2Payload || pa.burst == 0 ||
+                pa.burst > c.burst) {
+                if (c.prog != nullptr)
+                    store_u64(&c.prog->last_err, static_cast<uint64_t>(md::status::bad_frame));
+                return false;
+            }
+
+            c.l2_payload = pa.l2_payload;
+            c.data_bytes = md::data_payload_for(c.l2_payload);
+            if (c.data_bytes == 0) {
+                if (c.prog != nullptr)
+                    store_u64(&c.prog->last_err, static_cast<uint64_t>(md::status::no_space));
+                return false;
+            }
+            c.segs_per_frame = segs_per_frame(c.data_bytes);
+            c.burst = pa.burst;
             return true;
         }
         if (abort_st != md::status::ok) {
@@ -439,7 +495,7 @@ bool do_meta(run_ctx& c)
         return false;
     // count = 帧数（不是条目数）：接收端按 index/count 组装分片。
     const uint32_t seg_frames =
-        (kept_total + kSegPerFrame - 1u) / kSegPerFrame;
+        (kept_total + c.segs_per_frame - 1u) / c.segs_per_frame;
 
     auto* batch = reinterpret_cast<md::memseg*>(meta_payload());
     uint32_t in_batch = 0;
@@ -453,7 +509,7 @@ bool do_meta(run_ctx& c)
         batch[in_batch].type = static_cast<uint32_t>(s.type);
         batch[in_batch].reserved = 0;
         ++in_batch;
-        if (in_batch == kSegPerFrame) {
+        if (in_batch == c.segs_per_frame) {
             if (!send_meta_built(c, md::meta_kind::memsegs, index, seg_frames,
                                  in_batch * sizeof(md::memseg)))
                 return false;
@@ -579,7 +635,7 @@ bool resend_missing(run_ctx& c, const md::ack& a, uint64_t from, uint64_t to,
         if (ack_says_received(a, static_cast<uint32_t>(s)))
             continue;
         chunk ch{};
-        if (!locate_seq(c.req, s, ch))
+        if (!locate_seq(c.req, s, ch, c.data_bytes))
             continue;
         const uint32_t slot = static_cast<uint32_t>(s % spdb_md_window);
         if (!post_data(c, s, ch, slot))
@@ -641,6 +697,14 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
         plat->rx_poll == nullptr || plat->now_us == nullptr)
         return static_cast<int>(md::status::bad_state);
 
+    // 提议的帧尺寸必须由调用方给全，且落在协议区间内。
+    // 引擎不提供默认值：默认值就是下一处硬编码。
+    if (req->l2_propose < md::kMinL2Payload ||
+        req->l2_propose > md::kMaxL2Payload)
+        return static_cast<int>(md::status::bad_state);
+    if (md::data_payload_for(req->l2_propose) == 0)
+        return static_cast<int>(md::status::bad_state);
+
     run_ctx c{};
     c.plat = plat;
     c.req = req;
@@ -657,11 +721,28 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
     // ── 阶段 0 ──
     progress_store(c, spdb_md_phase::probe, 0, 0, 0, 0, 0);
     if (!do_probe(c)) {
-        const bool stopped = stop_requested(req);
-        return fail(c, stopped ? md::status::stopped : md::status::no_receiver,
-                    0, 0, 0, 0, 0);
+        // do_probe 会把**具体原因**写进 last_err（no_space / bad_frame /
+        // 对端 abort）。以前这里一律盖成 no_receiver，把"对端拒了尺寸"
+        // 和"对端不存在"混成一条 —— 上机时正是最需要区分的两件事。
+        md::status st = md::status::no_receiver;
+        if (stop_requested(req))
+            st = md::status::stopped;
+        else if (prog->last_err != 0)
+            st = static_cast<md::status>(prog->last_err);
+        return fail(c, st, 0, 0, 0, 0, 0);
     }
     log_line(c, "memdump: receiver alive (probe_ack)");
+    if (c.prog != nullptr) {
+        store_u64(&c.prog->l2_payload, c.l2_payload);
+        store_u64(&c.prog->data_payload, c.data_bytes);
+    }
+    if (c.plat->log != nullptr)
+        c.plat->log(c.plat->ctx,
+                    "memdump: negotiated l2=%u data=%u (%u segs/meta) burst=%u "
+                    "(proposed l2=%u)",
+                    (unsigned)c.l2_payload, (unsigned)c.data_bytes,
+                    (unsigned)c.segs_per_frame, (unsigned)c.burst,
+                    (unsigned)req->l2_propose);
 
     // ── 阶段 1 ──
     progress_store(c, spdb_md_phase::meta, 0, 0, 0, 0, 0);
@@ -704,7 +785,7 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
         uint32_t n = 0;
         while (n < c.burst) {
             chunk ch{};
-            if (!next_chunk(req, cur, ch))
+            if (!next_chunk(req, cur, ch, c.data_bytes))
                 break;
             chunks[n++] = ch;
             ++frames;

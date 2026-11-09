@@ -34,9 +34,13 @@ namespace kernel {
  * @param dst_mac       接收端 MAC
  * @param burst         每批帧数（0 = 16；上限 16）
  * @param limit_bytes   0 = 全部可 dump RAM；非 0 = 只发前 N 字节（调试）
+ * @param l2_propose    提议的数据帧 L2 载荷（不含 14 B 以太头；**必填**）。
+ *                      实际帧长由接收端在 probe_ack 里点头，引擎按
+ *                      "64 对齐(l2 - 28)" 切帧；这里只校验协议区间。
  */
 loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
-                      uint32_t burst, uint64_t limit_bytes);
+                      uint32_t burst, uint64_t limit_bytes,
+                      uint32_t l2_propose);
 
 /// 叫停并收尸（幂等）。未启动时返回 0。
 loc_code_t dump_stop(platform& plat);

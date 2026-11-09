@@ -31,13 +31,19 @@
 ## 1. 传输层与帧长
 
 - EtherType **0x88B5**（SpDB），`stream = 4`（memdump）——不新开 EtherType；
-- 数据帧：`14 (Eth) + 28 (hdr+data) + 8960 (payload) = 9002 B` ≤ 9014（9K 线长）；
+- 数据帧长 **不是常量**：`14 (Eth) + 28 (hdr+data) + data_payload`，其中
+  `data_payload = 64 对齐(协商 l2_payload - 28)`（§3.1）。两条边界：
+  - `l2_payload ≤ kMaxL2Payload = 9000`（协议上限，只用来定静态缓冲）；
+  - `l2_payload ≥ kMinL2Payload = 128`。
+  举例：协商 4000 ⇒ payload 3968 ⇒ 线上 4010 B；协商 1500 ⇒ 1472 / 1514 B。
+  统一用 `md::data_payload_for(l2)` 算，**任何地方不许再写字面量**
+  （v1 的 `kDataPayload = 8960` 已删除，见 §14）。
 - **SUT 需要接收**的控制帧（`probe_ack / meta_ack / ack / done / abort`）
   总长必须 **≤ 64 B（含 14 B 以太头）**。这是硬约束：kernel.elf 的 L2 事件
   只带 64 B 帧头快照，超过就得扩 `kL2HeadBytes`（或另开交付路径）。
   当前最大的是 `ack`（14 + 32 = 46 B）。
-- 发送端自己发的 `probe / meta / end` 不受 64 B 限制（`meta` 要装下区间表，
-  最长可到 9K）；它们不经过 SUT 的 RX 交付路径。
+- 发送端自己发的 `probe / meta / end` 同样不得超过协商出的 `l2_payload`；
+  它们不经过 SUT 的 RX 交付路径。
 - 全部字段 **小端**（两侧都是 x86_64，但显式写死，避免以后宿主工具踩坑）。
 
 ## 2. 线上格式（`src/include/abi/spdb_memdump.h`，待批后落地）
@@ -50,11 +56,11 @@ namespace spdb::md {
 
 inline constexpr uint16_t kEtherType = 0x88B5;
 inline constexpr uint8_t  kMagic     = 0x53;   // 'S'
-inline constexpr uint8_t  kVersion   = 1;
+inline constexpr uint8_t  kVersion   = 2;      // v2：尺寸字段改协商语义
 inline constexpr uint8_t  kStream    = 4;
 
 enum class op : uint8_t {
-    probe = 1, probe_ack = 2,      // 阶段 0：确认接收端
+    probe = 1, probe_ack = 2,      // 阶段 0：确认接收端 + 尺寸协商
     meta = 3, meta_ack = 4,        // 阶段 1：元数据
     data = 5,                      // 阶段 2：数据
     checkpoint = 6, ack = 7,       // 每 burst 一次对账/重传
@@ -64,7 +70,7 @@ enum class op : uint8_t {
 
 struct hdr {                       // 12 B
     uint8_t  magic;                // 0x53
-    uint8_t  version;              // 1
+    uint8_t  version;              // 2
     uint8_t  stream;               // 4
     uint8_t  op;                   // op
     uint16_t flags;
@@ -72,8 +78,8 @@ struct hdr {                       // 12 B
     uint32_t session;              // 会话号（发送端生成，一轮一个）
 };
 
-struct probe { hdr h; uint32_t nonce; uint16_t mtu; uint16_t burst; };            // 20 B
-struct probe_ack { hdr h; uint32_t nonce; uint16_t mtu; uint16_t burst;
+struct probe { hdr h; uint32_t nonce; uint16_t l2_payload; uint16_t burst; };      // 20 B
+struct probe_ack { hdr h; uint32_t nonce; uint16_t l2_payload; uint16_t burst;
                    uint32_t status; };                                            // 24 B
 
 // 元数据：kind = 1 note / 2 memsegs / 3 ksegs；index/count 支持分片
@@ -118,20 +124,60 @@ static_assert(sizeof(note) == 176);   // 与 SparrowOS_note_struct_t 同尺寸
 `bit0 is_kernel / bit1 writeable / bit2 readable / bit3 executable / bit4 global /
 bits[7:5] cache_strategy(UC=0,WC=1,WT=4,WP=5,WB=6,UC-=7)`。
 
-## 3. 阶段 0：确认接收端存在（5 s）
+## 3. 阶段 0：确认接收端存在 + 尺寸协商（5 s）
 
 ```
-t=0      PROBE(nonce)  ──>                        （广播或发往给定 dmac）
+t=0      PROBE(nonce, l2_payload=提议, burst=提议)  ──>
         每 200 ms 重发一次
-t<5 s    <── PROBE_ACK(nonce, mtu, burst)
+t<5 s    <── PROBE_ACK(nonce, l2_payload=接受, burst=接受, status)
         收到且 nonce 一致 → 会话建立，进入阶段 1
 t≥5 s    没有应答 → abort(reason=NO_RECEIVER)，整体失败
 ```
 
 - PROBE 用**给定 dmac**单播；不用广播（接收端和发送端是点对点直连）；
-- `mtu` 由接收端回报（PSLaptop 侧 9000），发送端取 `min(本端, 对端)`；
-- `burst` = 接收端建议的每批帧数（默认 16，受 SO_RCVBUF 限制）；
+- `burst` 同一套规则：接收端回 ≤ 请求值（它的 socket 缓冲决定），发送端再夹
+  到自己的窗口（16）；
 - 5 s 是**总预算**，不是单次超时；panic 世界同样遵守，避免挂死。
+
+### 3.1 为什么尺寸必须协商（2026-11-09 设计方拍板）
+
+两端网卡的巨帧能力和"能不能扛住"都不同：实测 r8169 → e1000e 一路上，
+**9K 巨帧的坏帧率极高**（`real_mechain_test/logs/20261109-0005_*`：头 75 s
+`nic_crc 658/s`，同一形状两轮复现），而 60 B 控制帧**一帧不丢**。所以：
+
+1. **拒绝硬编码**。v1 的三处定值全部删掉：
+   - 引擎 `kDataPayload = 8960` → 改成按协商值算（§1 的 `data_payload_for`）；
+   - 发送端 `probe.mtu = kMaxL2Payload` → 改成**提议**值，来自调用方；
+   - 接收端 `probe_ack.mtu = 9000`（无条件）→ 改成按**接口 MTU** 回接受值。
+2. **协商语义**（写进 ABI 头，v2）：
+   - `probe_ack.l2_payload ≤ probe.l2_payload`；回更大的值 = 对端没在协商
+     （v1 硬编码），发送端按 `bad_frame` **中止**，绝不"接受了再说"；
+   - `0` = 明确拒绝 → 发送端 `no_space`；
+   - 发送端用回的那个值切帧，之后**所有**帧长都从它派生。
+3. **提议值从哪来（实验阶段）**：kshell 命令行显式给
+   （`r8169 dump mem <mac> [burst] [limit_mb] <l2_payload>`），
+   **引擎没有默认值** —— 默认值就是下一处硬编码。9K 想复现就显式写 9000，
+   想避开 r8169 的巨帧损坏区就写 4000（线上 4010 B < `MaxTxPacketSize`
+   的 `EarlySize` 4992 B，early-TX 不触发 —— E1 假设，见
+   `real_mechain_test/logs/20261109-0005_lpvice_m2c_burst_ab.md` §7）。
+4. **panic 世界（无反复实验余地）**：移植时由调用方把提议值定死在一个常量里，
+   并写进那一轮的 commit message；引擎侧契约不变（照样要求 >0 且过协商）。
+
+接收端的接受值**不猜**：`SIOCGIFMTU` 读接口 MTU。运营侧忘了
+`ip link set <if> mtu 9000` 的后果因此变成"协商降到 1500 继续跑"，
+而不是 AF_PACKET `EMSGSIZE` / 静默丢帧。
+
+### 3.2 失败语义
+
+| 对端回 | 发送端 | 原因 |
+|---|---|---|
+| `status != ok` | 以该 status 失败 | 对端主动拒绝 |
+| `l2_payload == 0` | `no_space` | 明确不接受这个尺寸 |
+| `l2_payload > 提议` | `bad_frame` | 没在协商（v1 接收端） |
+| `l2_payload < 128` 或 `burst ∉ [1, 提议]` | `bad_frame` | 协议违约 |
+
+失败原因**原样写进 `prog->last_err`**（不再统一盖成 `no_receiver`）——
+"对端拒了尺寸"和"对端不存在"是上机排查时最需要区分的两件事。
 
 ## 4. 阶段 1：元数据（来源 = fullmemdump 的同一套）
 
@@ -145,8 +191,9 @@ t≥5 s    没有应答 → abort(reason=NO_RECEIVER)，整体失败
 
 - 与 `fullmemdump()` 的段选择**逐字对齐**：`mem_type_is_dumpable_ram(s.type) &&
   s.size != 0`，不做合并、不排序（视图片本身有序；接收端按 PA 写文件，不依赖顺序）；
-- kind 2 的条目数在典型机器上是几十到一两百条，`8960/24 ≈ 373` 条/帧，
-  一帧通常够；`index/count` 仍然保留，防止极端机器；
+- kind 2 的条目数在典型机器上是几十到一两百条，条/帧 = `data_payload / 24`
+  （协商 4000 时 165 条；9K 时 373 条），一帧通常够；`index/count` 仍然保留，
+  防止极端机器；
 - 每片 `meta` 都要 `meta_ack`；超时 50 ms，重试 3 次，仍失败 → abort。
 
 **为什么元数据必须单独一轮**：接收端要先知道"哪些 PA 是合法可写的、
@@ -174,12 +221,12 @@ while (还有未发送的数据) or (cum <= last_sent):
 不产生任何新 seq。否则 `last_sent` 单调前进，而 SACK 只有 64 位，
 补发窗口会跟着 `last_sent` 一起膨胀 —— M2c 的活锁（§13）。
 
-- `payload_cap = min(mtu, 9000) - 28`（9K 时理论 8972；取 8960 对齐，
-  帧长 9002 B，留 12 B 余量）；
+- `payload_cap = data_payload_for(协商 l2_payload)`；`meta` 每帧条数
+  `= payload_cap / sizeof(memseg)`，两者都随协商值变（协商 4000 时 165 条/帧）；
 - **每帧自说明**：`pa/bytes/seq` 都在头里，接收端不依赖"到达顺序 = 流顺序"；
 - **重传比率**：默认 `burst = 16`（每 16 帧一次 checkpoint）。这个比率在
-  probe_ack 里由接收端回报，可调 1..16（上限由 16 个数据 slot 决定，
-  §5.1 表里的 burst 32 只是理论外推）——它是唯一的流控参数；
+  probe_ack 里由接收端回报（≤ 发送端提议），可调 1..16（上限由 16 个数据
+  slot 决定，§5.1 表里的 burst 32 只是理论外推）——它是唯一的流控参数；
 - **重传不缓存 payload**：源是物理内存，重发就是**重读同一个 PA 再发**，
   不需要 8×9K 的帧缓存队列。单线程、零分配、panic 可复用；
 - 接收端 `ack`：
@@ -190,10 +237,15 @@ while (还有未发送的数据) or (cum <= last_sent):
     再判断（那时 `sack_base` 已随 `cum` 前移）；
 - 重复帧（seq < cum_seq）接收端只 `pwrite` 到同一 PA，天然幂等；计数即可。
 
-### 5.1 吞吐与空转率（256 entry 环 / 9K 帧 / 1 Gbps）
+### 5.1 吞吐与空转率（256 entry 环 / 1 Gbps）
 
-一帧（payload 8960，线上含前导 8B + FCS 4B + IFG 12B）= **8998 B ≈ 72.0 µs**，
-有效载荷速率 **124.5 MB/s**（≈ 996 Mbps）。32 GiB 的纯线速下限是 **4.6 min**。
+下表按**上线当初的 9K 帧**算（payload 8960，线上含前导 8B + FCS 4B + IFG 12B
+= **8998 B ≈ 72.0 µs**，有效载荷速率 **124.5 MB/s**，32 GiB 的纯线速下限 4.6 min）。
+协商到更小的帧时，每帧的固定开销（前导/FCS/IFG/以太头/头结构）摊得更重：
+线上每帧固定 66 B，所以效率是 `payload / (payload + 66)`。8960 → 99.3%，
+3968（协商 4000）→ 98.4%，1472（协商 1500）→ 95.7%。
+**降帧长主要买的是"别丢帧"，代价是几个百分点的线速** —— 这正是这一版
+把尺寸做成协商参数的原因：M2c 的丢失量（10%）远大于这点开销。
 
 | 模式 | 空闲率 | 有效速率 | 32 GiB 用时 |
 |---|---:|---:|---:|
@@ -212,9 +264,10 @@ while (还有未发送的数据) or (cum <= last_sent):
   （16×9K=144 KiB，默认 `rmem_max` 只有 208 KiB）。
 - **256 entry 环不是瓶颈**：窗口只用到 16 条（6%），环深留的是以后大窗口/多会话的余量；
   真正的上界是"接收端能缓冲多少"和"多久对一次账"。
-- 流水要求同一时刻有 16 块帧缓冲在飞，所以引擎要带 **16 × 9024 B ≈ 141 KiB 静态缓冲**
-  （零拷贝，BSS，不分配）。按 seq % 窗口复用；一个 burst 内不复用，跨 burst
-  在 `tx_wait` 全部返回后才复用。
+- 流水要求同一时刻有 16 块帧缓冲在飞，所以引擎要带
+  **16 × (14 + 28 + 8960) ≈ 141 KiB 静态缓冲**（协议上限开的 BSS，实际只用
+  协商值那一段；零拷贝，不分配）。按 seq % 窗口复用；一个 burst 内不复用，
+  跨 burst 在 `tx_wait` 全部返回后才复用。
 
 ## 6. 阶段 3：收尾
 
@@ -341,8 +394,8 @@ ELF64 CORE，**布局与 note 直接复用 `src/include/abi/sparrowos_vmcore.h`*
 | 发送引擎 | `src/utils/spdb_memdump.{h,cpp}` | 完成；单线程/无锁/无堆；`md_platform` 抽象 |
 | kernel 平台 | `r8169_kernel_dump.cpp` | 完成：TX=零拷贝+ISR，RX=L2 事件环控制帧 |
 | 画板进度 | `r8169_board.h::dump` | 完成：phase/seq/acked/frames/bytes/retrans/last_err/age |
-| 命令面 | `r8169_kshell_commands.cpp` | `r8169 dump mem <dmac> [burst] [limit_mb] / stats / stop` |
-| 宿主闭环 | `src/tests/spdb_memdump_host.cpp` | PASS：干净链路 + 人为丢帧重传 |
+| 命令面 | `r8169_kshell_commands.cpp` | `r8169 dump mem <dmac> [burst] [limit_mb] <l2_payload> / stats / stop` |
+| 宿主闭环 | `src/tests/spdb_memdump_host.cpp` | PASS：干净链路 + 丢帧重传 + 尺寸协商降级/拒绝 |
 | 接收端 C++ | `real_mechain_test`（待写） | 未完成 |
 
 命令语义：
@@ -350,8 +403,10 @@ ELF64 CORE，**布局与 note 直接复用 `src/include/abi/sparrowos_vmcore.h`*
 - `dump mem` **立即返回**（只 spawn 线程）；进度靠 `dump stats` 轮询，
   命令层不设超时、不做失败判定；
 - `dump stats` 打印 `age_ms`（距上次进度更新），>5 s 只提示、不判死；
+  同时打印**协商后的** `l2` / `data`（0 = 还没过 probe）；
 - `dump stop` 置位后按 2 s 预算收尸；`offline` 也会先停 dump；
-- `burst` 上限 16（= 引擎窗口）；`limit_mb` 用于小流量联调（0 = 全量）。
+- `burst` 上限 16（= 引擎窗口）；`limit_mb` 用于小流量联调（0 = 全量）；
+- `l2_payload` **必填**（128..9000）：那是**提议**值，实际帧长由 probe_ack 定。
 
 判据（第一次实机跑 1 MiB）：
 
@@ -490,4 +545,61 @@ dump: phase=3 seq=896 acked=16 frames=22489 bytes=8019456 retrans=21593
 在日志里，`memdump: ...` 一行都没有。引擎的逐秒行因此先存进
 `r8169_kernel_dump.cpp` 的 1024 行文本环，再由 `r8169 dump log` 在命令上下文
 吐一遍才落盘。这条也解释了为什么"日志里看不到进度"不能当作"引擎没在跑"。
+
+---
+
+## 14. 硬编码清理：帧尺寸改为协商（2026-11-09）
+
+设计方反馈（原文）：
+
+> 貌似代码里面有很多硬编码9k巨帧的现象，这不好。首先第一是必须拒绝硬编码，
+> 其二是协商阶段得输出端和输入端协商一个大小，毕竟实际上两个机器的巨帧MTU
+> 不一样，并且r8169在9k巨帧上损坏率巨高，开头必须协商好，主要是发送端发一个
+> 未来主要数据包大小，然后接收端看能否接受。虽然中间TX发的控制包一般都很小。
+
+### 14.1 清掉的硬编码
+
+| 位置 | v1 | v2 |
+|---|---|---|
+| `abi/spdb_memdump.h` | `kDataPayload = 8960`、`kMaxDataPayload` | 删除；`data_payload_for(l2)` 纯函数 |
+| `utils/spdb_memdump.cpp` | `kDataBytes = md::kDataPayload` 用于切帧 / 重传定位 / meta 分片 | 全部改成 `run_ctx::data_bytes`（协商值） |
+| `utils/spdb_memdump.cpp` | `probe.mtu = kMaxL2Payload`（发送端自说自话） | `probe.l2_payload = req->l2_propose`（调用方给） |
+| 接收端 `reply_probe_ack` | `a->mtu = 9000`（无条件） | `min(probe.l2_payload, SIOCGIFMTU)` |
+| 接收端 `a->burst = kDefaultBurst(16)` | 硬编码 | `min(probe.burst, rcvbuf 推出的上限)` |
+| `r8169 dump mem` | 没有帧尺寸参数 | `l2_payload` **必填**，引擎无默认值 |
+
+`kMaxL2Payload = 9000` 保留，但语义收窄为**协议上限**：只用于定静态缓冲
+（`g_data[16][kFrameBytes]`），不参与任何一次实际组帧。
+
+### 14.2 不再"回显不了"的语义
+
+v1 的 `probe_ack.mtu` 是"我的能力"，发送端取 min 看似无害，但实际是
+**接收端单方面降级**，而且发送端根本没读它。v2 要求两端都按同一条规则说话：
+提议 → 接受（≤ 提议）→ 发送端按接受值切帧，并把协商结果打进日志：
+
+```
+memdump: negotiated l2=4000 data=3968 (165 segs/meta) burst=16 (proposed l2=4000)
+negotiate: ask l2=4000 burst=16 | caps l2=9000 burst=1243 -> accept l2=4000 burst=16
+```
+
+### 14.3 回归
+
+宿主闭环新增两个模式（`src/tests/Makefile`）：
+
+| 模式 | 注入 | 断言 |
+|---|---|---|
+| `n` | 提议 4000，接收端只能 1500 | `prog.l2=1500 / data=1472`，线上最长帧 1514 |
+| `r` | 接收端回 `l2_payload=0` | 返回 `no_space`，不自行挑尺寸继续发 |
+
+所有模式都额外断言 `max_frame ≤ 协商值 + 14`（帧长只能来自协商）与
+`prog.l2_payload / data_payload` 等于两端能力的交集。
+
+### 14.4 还没验的
+
+- **真机**：下一轮上机要同时看两侧日志 —— SUT 的 `negotiated l2=...` 与接收端
+  的 `negotiate: ask ... -> accept ...`。两边数字不一致 = 有一侧没走协商。
+- **E1 假设本身**（4000 是否能让 `nic_crc` 归零）未验；这一版只是把
+  "能不能试 4000" 变成了一个命令行参数，而不是改常量重编。
+- **panic 世界的提议值**：移植那一跳定死，并按 §7 的三世界纪律在 commit
+  message 里记录所选值与理由。
 
