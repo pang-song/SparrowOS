@@ -345,7 +345,7 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 | 级别 | 要求 | 判据 |
 |------|------|------|
 | **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或源码内 `make kernel_resources` 零错误 |
-| **目标** | 每一跳能摸到运行时 | `Tools/tcg-trace/tcg-trace.sh` 末行 `RESULT=KSHELL`（串口出现 `kshell>`） |
+| **目标** | 每一跳能摸到运行时 | `Tools/tcg-trace/tcg-trace.sh` 末行 `RESULT=KSHELL`（**判据锚点 = 串口 `##KSH_READY##`**，不是 `kshell>`） |
 | **推荐** | 跑一轮只读 CI 命令清单 | `Tools/kshell-ci/` 驱动，输出无 PANIC |
 
 - 某跳确实跑不了 TCG（如纯头文件改动）→ 在 commit message 里写「未跑 TCG + 原因」，不许沉默。
@@ -436,7 +436,7 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 | 目的 | 入口 | 权威文档 |
 |------|------|----------|
 | 构建内核产物 | 源码内 `make kernel_resources`（`/usr/bin/c++` = g++ 16.x，已核实，产物落源码根、TCG 直接读）；或 `cmake --build build-gcc`（须显式装回源码根） | `CMakeLists.txt` / `cmake/` |
-| TCG 冒烟 / 取证 | `Tools/tcg-trace/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；`--stop-on 'kshell>'`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
+| TCG 冒烟 / 取证 | `Tools/tcg-trace/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；`--stop-on '##KSH_READY##'`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
 | kshell 无人值守驱动 | `Tools/kshell-ci/run-ci.sh` + `kshell_ci_driver.py`（魔法断点 `outb(0xDB,0x80)` + gdb 桩） | `Docs/CICD/kshell_magic_port.md` |
 | KVM 抓取（含 ring 打捞） | `Tools/kvm-run/kvm-run.sh` | `Tools/kvm-run/README.md` |
 | 调度器验收（截停后栈检查） | `Tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
@@ -452,6 +452,19 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
   不写 `VMresources/efi_partion.img`、不改 `/boot/esp`、不改 `initramfs_config.json`。
 - 前端选择键 `kshell.frontend` 只活在后补的 `boot.cfg` 里，不进源配置。
 - 能力门双向自洽：人类镜像跑 patched QEMU 零变化；CI 镜像跑 stock QEMU 必须降级、绝不挂死。
+
+**「到运行时」的判据锚点**（踩过一次，写死在这里）：`kshell>` 提示符只画到
+GOP 屏幕（`src/utils/kshell_v2_screen.cpp`），**永不入串口**。所以：
+
+- `--stop-on 'kshell>'` 等不到东西，只会白等满 `--timeout`（默认 90 s），
+  然后因为分类用的是串口里的 `##KSH_READY##` 而仍然打印 `RESULT=KSHELL`
+  —— **末行看着是绿的，实际是超时**（`REASON=TIMEOUT`）。
+- 唯一可信锚点：串口出现 `##KSH_READY##`（kernel 侧显式打印的标记）。
+  脚本默认 `--stop-on`（`PANIC|##KSH_READY##|#WF#`）已含它，想显式写就写
+  `--stop-on '##KSH_READY##'`。
+- 判绿要同时看 `RESULT=KSHELL` **和** `REASON=MATCH`；`REASON=TIMEOUT`
+  一律按"没确认到运行时"处理。交叉验证见
+  `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md` §2.1。
 
 ---
 
