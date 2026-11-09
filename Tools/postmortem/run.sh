@@ -92,10 +92,12 @@ PY
 
 # ── stage 0：读事实 ──
 say "run.sh: pm-dump → $OUT/facts.json"
+mm_flag=""
+[ "$ALLOW_MISMATCH" -eq 1 ] && mm_flag="--allow-mismatch"
 if [ -n "$ELF" ]; then
-    "$PM_DUMP" "$DUMP" --elf "$ELF" --json "$OUT/facts.json" || die "pm-dump 失败"
+    "$PM_DUMP" "$DUMP" --elf "$ELF" --json "$OUT/facts.json" $mm_flag || die "pm-dump 失败"
 else
-    "$PM_DUMP" "$DUMP" --json "$OUT/facts.json" || die "pm-dump 失败"
+    "$PM_DUMP" "$DUMP" --json "$OUT/facts.json" $mm_flag || die "pm-dump 失败"
 fi
 
 want_stage() {

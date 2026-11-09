@@ -52,7 +52,10 @@ cmake --build build-postmortem
 ./Tools/postmortem/run.sh dump.vmcore --out out/mydump --stage 0
 ```
 
-stage 1 需要镜像验明（gate B）——它要用 `kspace_up_half` 的符号地址去走页表：
+stage 1/3/4 都要符号地址（gate B）：`kspace_up_half`、`g_cpu_running`、
+`g_pt_capable`……镜像没验明时，按错 elf 的符号读内存只会得到"像模像样的错现场"。
+所以默认拒跑；`--allow-mismatch` 放行但**每条结论打水印**（`watermark` 字段 +
+报告理由行），口径与 stage 0 的 gate B 一致：
 
 ```sh
 # 镜像不同的 dump 仍想要 core：打水印放行

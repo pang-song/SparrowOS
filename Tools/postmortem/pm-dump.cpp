@@ -855,6 +855,7 @@ int main(int argc, char** argv)
     const char* elf_path = nullptr;
     const char* json_path = nullptr;
     bool quiet = false;
+    bool allow_mismatch = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -864,9 +865,12 @@ int main(int argc, char** argv)
             json_path = argv[++i];
         } else if (std::strcmp(a, "--quiet") == 0) {
             quiet = true;
+        } else if (std::strcmp(a, "--allow-mismatch") == 0) {
+            allow_mismatch = true;
         } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
             std::printf(
-                "用法: pm-dump <dump.vmcore> [--elf kernel.elf] [--json facts.json] [--quiet]\n"
+                "用法: pm-dump <dump.vmcore> [--elf kernel.elf] [--json facts.json]\n"
+                "               [--allow-mismatch] [--quiet]\n"
                 "\n"
                 "  读出 stage 0 的事实（note / 镜像身份对账 / 自洽检查），写成 facts.json。\n"
                 "  结论不在这里下 —— 由 stage_*.py 消费 facts.json 判定。\n"
@@ -1111,9 +1115,13 @@ int main(int argc, char** argv)
 
     const bool image_trusted = (verdict == "same_file" || verdict == "same_code");
 
+    // 符号化闸：镜像验明才默认读；--allow-mismatch 与 gate B 的口径一致
+    // （stage 1 已经在跑水印路径，stage 3/4 不能偷偷更严格）。
+    const bool symbol_ok = image_trusted || allow_mismatch;
+
     // 页表根：kspace_up_half 在 .bss，靠四段就能定位（不需要再走一次页表）。
     uint64_t pdpt_pa = 0;
-    if (have_elf && image_trusted && is_ours) {
+    if (have_elf && symbol_ok && is_ours) {
         auto it = elf.syms.find("kspace_up_half");
         if (it != elf.syms.end()) {
             uint64_t pa = 0;
@@ -1126,7 +1134,7 @@ int main(int argc, char** argv)
         panic.why = "未提供候选 kernel.elf：槽位/owner 需要符号地址（stage 2 可降级为只看 bbs）";
     } else if (!is_ours) {
         panic.why = "不是 SparrowOS 转储";
-    } else if (!image_trusted) {
+    } else if (!symbol_ok) {
         panic.why = "镜像未验明（" + verdict +
                     "）：按错 elf 的符号地址读槽位，只会得到像模像样的错结论";
     } else {
@@ -1138,7 +1146,7 @@ int main(int argc, char** argv)
         threads.why = "未提供候选 kernel.elf：线程表要符号地址";
     } else if (!is_ours) {
         threads.why = "不是 SparrowOS 转储";
-    } else if (!image_trusted) {
+    } else if (!symbol_ok) {
         threads.why = "镜像未验明（" + verdict + "）：按错 elf 的符号读 task 结构只会得到错现场";
     } else {
         threads = read_threads(d, nd, elf, pdpt_pa);
@@ -1149,7 +1157,7 @@ int main(int argc, char** argv)
         pt.why = "未提供候选 kernel.elf：PT 黑匣子要符号地址";
     } else if (!is_ours) {
         pt.why = "不是 SparrowOS 转储";
-    } else if (!image_trusted) {
+    } else if (!symbol_ok) {
         pt.why = "镜像未验明：" + verdict + "（读 PT 状态也等于读错地址）";
     } else {
         pt = read_pt(d, nd, elf, pdpt_pa);
@@ -1353,6 +1361,7 @@ int main(int argc, char** argv)
     }
     j.close_obj();
 
+    j.kbool("symbols_trusted", image_trusted);
     j.karr("checks");
     for (const auto& c : checks) {
         j.elem_obj();

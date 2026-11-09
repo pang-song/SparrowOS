@@ -32,6 +32,8 @@ def main(argv):
     args = ap.parse_args(argv)
 
     facts = load(args.facts)
+    if facts.get("symbols_trusted") is False:
+        pass  # 水印在下面 emit 里统一加
     th = facts.get("threads") or {}
     reasons = []
     checks = []
@@ -54,6 +56,11 @@ def main(argv):
             "cores": (th.get("cores") or []),
             "input": facts.get("input") or {},
         }
+        if facts.get("symbols_trusted") is False:
+            doc["watermark"] = ("镜像未验明（%s）：符号化结论不可当作事实 —— 只用于"
+                                "排查符号地址是否对上" % (facts.get("identity") or {}).get(
+                                    "verdict", "unknown"))
+            doc["reasons"].insert(0, doc["watermark"])
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as fp:
             json.dump(doc, fp, ensure_ascii=False, indent=2)
