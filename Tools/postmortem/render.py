@@ -118,9 +118,39 @@ def main(argv):
              % (ident.get("verdict", "unknown"), ident.get("verdict_source", "none"),
                 ident.get("detail", "")))
 
+    bbs = facts.get("bbs") or {}
+    panic = facts.get("panic") or {}
+    if bbs.get("found") or panic.get("available"):
+        L.append("## 3. 谁吹的哨（stage 2）\n")
+        rows = [["吹哨核 x2APIC", "0x%x" % bbs.get("whistle_x2apic_id", 0)],
+                ["执行转储的核", "0x%x" % note.get("executor_x2apic_id", 0)],
+                ["bbs 版本 / PA", "%s / 0x%x" % (bbs.get("version", "?"),
+                                                bbs.get("pa", 0))],
+                ["遗言", bbs.get("will") or "（空）"]]
+        if panic.get("available"):
+            rows.append(["g_panic_owner", "%s（赢家 pid=%s）" % (
+                panic.get("owner_raw", 0),
+                panic.get("owner_pid") if panic.get("owner_raw") else "—")])
+            rows.append(["g_panic_ncpu", str(panic.get("ncpu", 0))])
+        else:
+            rows.append(["逐核槽位", "不可读：%s" % (panic.get("why") or "未知")])
+        L.append(table(["项", "值"], rows))
+        L.append("")
+        slots = panic.get("slots") or []
+        if slots:
+            L.append("### 逐核槽位（flags 单调 OR）\n")
+            L.append(table(["pid", "flags", "HALTED", "FILLED", "GATED", "rip", "遗言"],
+                           [[s.get("index"), "0x%x" % s.get("flags", 0),
+                             "Y" if s.get("flags", 0) & 1 else "",
+                             "Y" if s.get("flags", 0) & 2 else "",
+                             "Y" if s.get("flags", 0) & 4 else "",
+                             "0x%x" % s.get("rip", 0),
+                             (s.get("will") or "")[:40]] for s in slots]))
+            L.append("")
+
     checks = facts.get("checks") or []
     if checks:
-        L.append("## 3. 自洽检查\n")
+        L.append("## 4. 自洽检查\n")
         icon = {"ok": "OK", "warn": "WARN", "fail": "FAIL"}
         L.append(table(["", "id", "说明"],
                        [[icon.get(c.get("grade"), "?"), "`%s`" % c.get("id"),
@@ -128,7 +158,7 @@ def main(argv):
         L.append("")
 
     if stages:
-        L.append("## 4. 阶段结论\n")
+        L.append("## 5. 阶段结论\n")
         rows = []
         for num in sorted(stages, key=lambda x: (str(x).isdigit(), x)):
             s = stages[num]
@@ -140,7 +170,7 @@ def main(argv):
         L.append(table(["stage", "status", "gate", "理由"], rows))
         L.append("")
 
-    L.append("## 5. 结论（待填）\n")
+    L.append("## 6. 结论（待填）\n")
     L.append("```")
     L.append("直接原因：")
     L.append("为什么不是别的：")
@@ -148,7 +178,7 @@ def main(argv):
     L.append("反证 / 已知边界：")
     L.append("```\n")
 
-    L.append("## 6. 复核入口\n")
+    L.append("## 7. 复核入口\n")
     L.append("```sh")
     L.append("# 事实（本文所有数字的来源）")
     L.append("python3 -m json.tool %s" % os.path.join(args.out_dir, "facts.json"))

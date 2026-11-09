@@ -10,8 +10,8 @@
 #   ./run.sh <dump.vmcore> [选项]
 #     --elf PATH          候选 kernel.elf（给了才做镜像身份对账）
 #     --out DIR           输出目录（默认 out/<dump 文件名去后缀>）
-#     --stage LIST        只跑这些阶段，逗号分隔（当前：0）
-#     --all               跑全部已实现阶段（当前：0）
+#     --stage LIST        只跑这些阶段，逗号分隔（当前：0,2）
+#     --all               跑全部已实现阶段（当前：0,2）
 #     --allow-mismatch    镜像未验明仍放行 gate B（报告打水印）
 #     --no-build          不自动构建（默认缺二进制时 cmake 构建一次）
 #     --quiet             少打印
@@ -29,7 +29,7 @@ PM_DUMP="$BUILD_DIR/pm-dump"
 DUMP=""
 ELF=""
 OUT=""
-STAGES="0"
+STAGES="0,2"
 ALL=0
 ALLOW_MISMATCH=0
 DO_BUILD=1
@@ -64,8 +64,10 @@ if [ -z "$OUT" ]; then
 fi
 mkdir -p "$OUT/stages" || die "建不了输出目录 $OUT"
 
-# ── 构建（只在缺二进制时做一次；工具是宿主的，不进内核构建） ──
-if [ ! -x "$PM_DUMP" ] && [ "$DO_BUILD" -eq 1 ]; then
+# ── 构建（缺二进制或源码更新时做一次；工具是宿主的，不进内核构建） ──
+STALE=0
+if [ -x "$PM_DUMP" ] && [ "$SELF_DIR/pm-dump.cpp" -nt "$PM_DUMP" ]; then STALE=1; fi
+if { [ ! -x "$PM_DUMP" ] || [ "$STALE" -eq 1 ]; } && [ "$DO_BUILD" -eq 1 ]; then
     say "run.sh: 构建 Tools/postmortem → $BUILD_DIR"
     cmake -S "$SELF_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release >/dev/null || die "cmake 配置失败"
     cmake --build "$BUILD_DIR" -j >/dev/null || die "构建失败"
@@ -106,6 +108,11 @@ if want_stage 0; then
     [ "$ALLOW_MISMATCH" -eq 1 ] && extra="--allow-mismatch"
     python3 "$SELF_DIR/stage_0.py" "$OUT/facts.json" \
         --out "$OUT/stages/stage0.json" $extra || die "stage 0 失败"
+fi
+
+if want_stage 2; then
+    python3 "$SELF_DIR/stage_2.py" "$OUT/facts.json" \
+        --out "$OUT/stages/stage2.json" || die "stage 2 失败"
 fi
 
 # ── 渲染（总是渲染：哪怕只有 stage 0，也要有一份可贴的报告骨架） ──

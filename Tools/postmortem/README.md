@@ -13,7 +13,7 @@
 | 阶段 | 干什么 | 现状 |
 |---|---|---|
 | 0 | 自证：是不是我们的转储、完不完整、**配的 kernel.elf 对不对** | ✅ `pm-dump` + `stage_0.py` |
-| 2 | 谁吹的哨：bbs 遗言 / 哨核 / 逐核槽位 | 见文档 §3.1 |
+| 2 | 谁吹的哨：bbs 遗言 / 哨核 / 逐核槽位 | ✅ `pm-dump` + `stage_2.py` |
 | 1 | 虚拟视角：用 note 的 kintervals 建稀疏 core 给 gdb | 见文档 §3.2 |
 | 3 | 线程与栈：阶段判据、三路枚举、体检、CFI 帧链 | 见文档 §3.3 |
 | 4 | PT：先 triage 再按需全解 | 见文档 §3.5 |
@@ -91,7 +91,23 @@ build-postmortem/pm-dump dump.vmcore --elf kernel.elf --json facts.json
 
 ---
 
-## 5. 不做什么
+## 5. 自测（合成一份"完美匹配"的转储）
+
+真机 dump 的 kernel.elf 经常已经丢了，而 stage 2/3 的符号路径**只有镜像匹配时才该跑**。
+没有匹配样本，这条路就永远没被验证过。`selftest.py` 拿真实 `kernel.elf` 合成一份
+最小转储（note v2 + 真实段字节 + 一页 bbs + 4 个槽位），跑完整链路并断言判读：
+
+```sh
+cmake -S Tools/postmortem -B build-postmortem && cmake --build build-postmortem
+python3 Tools/postmortem/selftest.py            # --keep 保留中间产物
+```
+
+它验证的是：身份 `same_file` → gate B 放行 → bbs 找到 → 槽位读出 → 恰好 1 个
+FILLED / 1 个 GATED / 1 个败犬、赢家 pid 与 `g_panic_owner-1` 一致。
+
+---
+
+## 6. 不做什么
 
 - ❌ 自动下因果结论（报告里结论区是空表头）。
 - ❌ 把"身份未知"当失败 —— 那是老 dump 的正常路径，gate A 照跑。

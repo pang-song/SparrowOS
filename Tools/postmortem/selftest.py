@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""selftest.py —— postmortem stage 0/2 的宿主自测（合成一份"完美匹配"的转储）
+
+为什么需要它：真机 dump 的 kernel.elf 往往已经丢了（或者又被重编过），
+而 stage 2/3 的符号路径**只有在镜像匹配时才该跑**。没有一份匹配的样本，
+这条路就永远没被验证过 —— 这正是"工具写完就算完"的典型事故。
+
+做法：拿一份真实 kernel.elf，按它自己的段与符号，合成一份最小转储：
+  · note v2（真 build_id + 四段源字节 FNV，取段规则与 phase_3a 一致）；
+  · .text/.data/.rodata 原样、.bss 全零；
+  · 一页 bbs（magic/version/will/whistle/kimg_4_sges/窗口）；
+  · .bss 里塞 g_panic_ncpu / g_panic_owner / g_panic_slots 与 4 个槽位
+    （2 = 赢家 FILLED，1 = GATED，3 = 败犬 HALTED，0 = 无事）。
+然后跑 pm-dump + stage_0 + stage_2，断言判读结果。
+
+这不是"用合成数据糊弄验收"：合成的是**输入形状**，判据仍然走真实代码路径。
+真机样本的验收仍是文档 §7 的"三份真机 dump"。
+"""
+import argparse
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+PT_LOAD, PT_NOTE = 1, 4
+ET_CORE, EM_X86_64 = 4, 62
+NOTE_TYPE = 0x53504D44
+OWNER = b"SPARROW\x00"
+PANIC_BBS_MAGIC = 0x50414E4943424253
+PANIC_BBS_VERSION = 11
+HALTED, FILLED, GATED = 1, 2, 4
+
+
+def fnv1a64(buf):
+    h = 0xCBF29CE484222325
+    for b in buf:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def read_elf(path):
+    with open(path, "rb") as fp:
+        f = fp.read()
+    if f[:4] != b"\x7fELF":
+        raise SystemExit("%s: 不是 ELF" % path)
+    e_shoff = struct.unpack_from("<Q", f, 0x28)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", f, 0x3A)
+    shstr_off = struct.unpack_from("<Q", f, e_shoff + e_shstrndx * e_shentsize + 0x18)[0]
+    shstr = f[shstr_off:]
+    secs = {}
+    for i in range(e_shnum):
+        o = e_shoff + i * e_shentsize
+        name, typ, flags, addr, off, size = struct.unpack_from("<IIQQQQ", f, o)
+        nm = shstr[name:].split(b"\x00")[0].decode()
+        secs[nm] = {"type": typ, "addr": addr, "off": off, "size": size}
+    syms = {}
+    for i in range(e_shnum):
+        o = e_shoff + i * e_shentsize
+        typ = struct.unpack_from("<I", f, o + 4)[0]
+        if typ != 2:  # SHT_SYMTAB
+            continue
+        stridx = struct.unpack_from("<I", f, o + 0x28)[0]
+        so = struct.unpack_from("<Q", f, e_shoff + stridx * e_shentsize + 0x18)[0]
+        ss = struct.unpack_from("<Q", f, e_shoff + stridx * e_shentsize + 0x20)[0]
+        strs = f[so:so + ss]
+        ent_off = struct.unpack_from("<Q", f, o + 0x18)[0]
+        ent_sz = struct.unpack_from("<Q", f, o + 0x20)[0]
+        cnt = ent_sz // 24
+        for k in range(cnt):
+            nm, info, _oth, shndx, val, _sz = struct.unpack_from(
+                "<IBBHQQ", f, ent_off + k * 24)
+            if shndx == 0 or nm == 0 or nm >= ss:
+                continue
+            name = strs[nm:].split(b"\x00")[0].decode()
+            if name and (name not in syms or (info >> 4) == 1):
+                syms[name] = val
+        break
+    # build-id
+    e_phoff = struct.unpack_from("<Q", f, 0x20)[0]
+    e_phnum = struct.unpack_from("<H", f, 0x38)[0]
+    build_id = b""
+    for i in range(e_phnum):
+        o = e_phoff + i * 56
+        p_type, _, p_off, _, _, p_filesz, _, _ = struct.unpack_from("<IIQQQQQQ", f, o)
+        if p_type != PT_NOTE:
+            continue
+        pos = 0
+        while pos + 12 <= p_filesz:
+            namesz, descsz, ntype = struct.unpack_from("<III", f, p_off + pos)
+            na = pos + 12
+            da = na + ((namesz + 3) & ~3)
+            nx = da + ((descsz + 3) & ~3)
+            if da > p_filesz or nx > p_filesz:
+                break
+            if ntype == 3 and namesz == 4 and f[p_off + na:p_off + na + 3] == b"GNU":
+                build_id = f[p_off + da:p_off + da + descsz]
+            pos = nx
+    return f, secs, syms, build_id
+
+
+def align_up(v, a):
+    return (v + a - 1) & ~(a - 1)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--elf", default="kernel.elf")
+    ap.add_argument("--pm-dump", default="build-postmortem/pm-dump")
+    ap.add_argument("--keep", action="store_true", help="保留中间产物便于排查")
+    args = ap.parse_args(argv)
+
+    self_dir = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.abspath(os.path.join(self_dir, "../.."))
+    elf_path = args.elf if os.path.isabs(args.elf) else os.path.join(repo, args.elf)
+    pm_dump = args.pm_dump if os.path.isabs(args.pm_dump) else os.path.join(repo, args.pm_dump)
+    if not os.path.isfile(pm_dump):
+        raise SystemExit("缺 %s（先 cmake -S Tools/postmortem -B build-postmortem && cmake --build）"
+                         % pm_dump)
+
+    raw, secs, syms, build_id = read_elf(elf_path)
+    seg_names = [".text", ".data", ".rodata", ".bss"]
+    for n in seg_names:
+        if n not in secs:
+            raise SystemExit("elf 缺少 %s" % n)
+
+    text_pa = 0x1000000
+    pas = {}
+    cur = text_pa
+    for n in seg_names[:3]:
+        pas[n] = cur
+        cur = align_up(cur + secs[n]["size"], 0x1000)
+    bss_pa = 0x2000000
+    pas[".bss"] = bss_pa
+    bss_end = bss_pa + secs[".bss"]["size"]
+    bbs_pa = align_up(bss_end, 0x1000)
+    dram_top = bbs_pa + 0x1000
+
+    # ── 四段源字节 FNV（.bss 是 NOBITS，掩码位留 0） ──
+    seg_fnv, seg_bytes, mask = [0] * 4, [0] * 4, 0
+    for i, n in enumerate(seg_names):
+        s = secs[n]
+        seg_bytes[i] = s["size"]
+        if s["type"] != 8:  # SHT_NOBITS
+            seg_fnv[i] = fnv1a64(raw[s["off"]:s["off"] + s["size"]])
+            mask |= 1 << i
+
+    note_desc = bytearray(288)
+    struct.pack_into("<Q", note_desc, 0, 1794200000)   # t0
+    struct.pack_into("<I", note_desc, 8, 1000)         # t0_ns
+    struct.pack_into("<I", note_desc, 12, 5000)        # t1_ns
+    struct.pack_into("<Q", note_desc, 16, 1794200001)  # t1
+    struct.pack_into("<Q", note_desc, 32, 4)           # lpc
+    struct.pack_into("<I", note_desc, 36, 2)           # executor x2apic
+    struct.pack_into("<Q", note_desc, 40, bss_pa + 0x1000)  # GS_complex_base
+    for i, n in enumerate(seg_names):
+        vb = secs[n]["addr"]
+        base = i * 32 + 48
+        struct.pack_into("<QQQ", note_desc, base, vb >> 12, pas[n] >> 12,
+                         align_up(secs[n]["size"], 0x1000) >> 12)
+        struct.pack_into("<H", note_desc, base + 24, 0x61D)
+    # kernel_id @176
+    struct.pack_into("<II", note_desc, 176, 0x70, 1)
+    struct.pack_into("<I", note_desc, 184, len(build_id))
+    note_desc[188:188 + len(build_id)] = build_id
+    struct.pack_into("<I", note_desc, 208, mask)
+    struct.pack_into("<Q", note_desc, 216, len(raw))   # image_bytes
+    for i in range(4):
+        struct.pack_into("<Q", note_desc, 224 + i * 8, seg_fnv[i])
+        struct.pack_into("<Q", note_desc, 256 + i * 8, seg_bytes[i])
+
+    # ── bbs 页 ──
+    bbs = bytearray(0x1000)
+    struct.pack_into("<QIIIII", bbs, 0, PANIC_BBS_MAGIC, PANIC_BBS_VERSION, 4, 2, 0, 0)
+    for i, n in enumerate(seg_names):
+        vb = secs[n]["addr"]
+        base = 32 + i * 32
+        struct.pack_into("<QQQ", bbs, base, vb >> 12, pas[n] >> 12,
+                         align_up(secs[n]["size"], 0x1000) >> 12)
+        struct.pack_into("<H", bbs, base + 24, 0x61D)
+    struct.pack_into("<QQQ", bbs, 160, 0x3FFD40000000 >> 12, 0, dram_top >> 12)  # window
+    struct.pack_into("<Q", bbs, 192, 0x400000000000)   # entry
+    struct.pack_into("<Q", bbs, 200, bbs_pa - 0x1000)  # table root（随便一个 PA）
+    struct.pack_into("<Q", bbs, 208, 0x400000050000)   # stack top
+    struct.pack_into("<QQ", bbs, 216, 0, 0)
+    struct.pack_into("<IIQ", bbs, 232, 0, 7, dram_top)  # segs_cnt / flags / dram_top
+    struct.pack_into("<Q", bbs, 248, bss_pa + 0x1000)   # GS_complex_base
+    struct.pack_into("<Q", bbs, 256, 0)                 # pages_arr_base
+    will = b"selftest: synthetic will (#PF in kernel_context)"
+    bbs[352:352 + len(will)] = will
+
+    # ── .bss 里的符号与槽位 ──
+    bss = bytearray(secs[".bss"]["size"])
+    slots_va = secs[".bss"]["addr"] + 0x100000
+    slot_bytes = bytearray(784 * 4)
+    specs = [(0, 0, b""),
+             (1, HALTED | GATED, b""),
+             (2, HALTED | FILLED, b"selftest: winner will"),
+             (3, HALTED, b"")]
+    for i, flags, w in specs:
+        base = i * 784
+        slot_bytes[base + 264] = flags
+        if w:
+            slot_bytes[base + 265:base + 265 + len(w)] = w
+        struct.pack_into("<Q", slot_bytes, base + 136, 0xFFFF800000D9404F if i == 2 else 0)
+    for name, val in (("g_panic_slots", slots_va), ("g_panic_ncpu", 4),
+                      ("g_panic_owner", 3)):
+        va = syms.get(name)
+        if va is None:
+            raise SystemExit("elf 里找不到符号 %s（需要带 .symtab 的 kernel.elf）" % name)
+        off = va - secs[".bss"]["addr"]
+        if name == "g_panic_owner" or name == "g_panic_ncpu":
+            struct.pack_into("<I", bss, off, val)
+        else:
+            struct.pack_into("<Q", bss, off, val)
+    off_slots = slots_va - secs[".bss"]["addr"]
+    bss[off_slots:off_slots + len(slot_bytes)] = slot_bytes
+
+    # ── 拼 ELF core ──
+    # 每个 PT_LOAD 各自带 p_offset（core dump 不要求段间 offset 连续或同 delta）。
+    note_blob = struct.pack("<III", 8, 288, NOTE_TYPE) + OWNER + bytes(note_desc)
+    phnum = 4
+    ehdr_sz = 64
+    note_off = ehdr_sz + phnum * 56
+    data_off = align_up(note_off + len(note_blob), 0x1000)
+
+    seg1 = (raw[secs[".text"]["off"]:][:secs[".text"]["size"]]
+            + raw[secs[".data"]["off"]:][:secs[".data"]["size"]]
+            + raw[secs[".rodata"]["off"]:][:secs[".rodata"]["size"]])
+    bss_off = align_up(data_off + len(seg1), 0x1000)
+    bbs_off = align_up(bss_off + len(bss), 0x1000)
+    total_bytes = len(seg1) + len(bss) + len(bbs)
+    struct.pack_into("<Q", note_desc, 24, total_bytes)
+    note_blob = struct.pack("<III", 8, 288, NOTE_TYPE) + OWNER + bytes(note_desc)
+
+    def ph(p_type, p_off, p_vaddr, p_filesz, p_flags=0):
+        return struct.pack("<IIQQQQQQ", p_type, p_flags, p_off, p_vaddr, p_vaddr,
+                           p_filesz, p_filesz, 0)
+
+    phdrs = b"".join([
+        ph(PT_NOTE, note_off, 0, len(note_blob), 4),
+        ph(PT_LOAD, data_off, text_pa, len(seg1)),
+        ph(PT_LOAD, bss_off, bss_pa, len(bss)),
+        ph(PT_LOAD, bbs_off, bbs_pa, len(bbs)),
+    ])
+
+    ehdr = bytearray(64)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4], ehdr[5], ehdr[6] = 2, 1, 1
+    struct.pack_into("<HHI", ehdr, 16, ET_CORE, EM_X86_64, 1)
+    struct.pack_into("<QQQ", ehdr, 24, 0, ehdr_sz, 0)
+    struct.pack_into("<HHHHHH", ehdr, 52, 64, 56, phnum, 0, 0, 0)
+
+    tmp = tempfile.mkdtemp(prefix="pm-selftest-")
+    dump = os.path.join(tmp, "synth.vmcore")
+    with open(dump, "wb") as fp:
+        fp.write(bytes(ehdr) + phdrs + note_blob)
+        fp.write(b"\x00" * (data_off - fp.tell()))
+        fp.write(seg1)
+        fp.write(b"\x00" * (bss_off - fp.tell()))
+        fp.write(bytes(bss))
+        fp.write(b"\x00" * (bbs_off - fp.tell()))
+        fp.write(bytes(bbs))
+
+    facts_path = os.path.join(tmp, "facts.json")
+    subprocess.run([pm_dump, dump, "--elf", elf_path, "--json", facts_path,
+                    "--quiet"], check=True)
+    facts = json.load(open(facts_path))
+
+    fails = []
+
+    def want(cond, what):
+        if not cond:
+            fails.append(what)
+
+    want(all(c["grade"] != "fail" for c in facts["checks"]),
+         "有 fail 检查：%s" % [c["id"] for c in facts["checks"] if c["grade"] == "fail"])
+    want(facts["identity"]["verdict"] == "same_file",
+         "身份判读应为 same_file，实际 %s" % facts["identity"]["verdict"])
+    want(facts["bbs"]["found"], "bbs 未找到")
+    want(facts["bbs"]["will"] == will.decode(), "bbs 遗言不符")
+    want(facts["bbs"]["whistle_x2apic_id"] == 2, "吹哨核不符")
+    want(facts["panic"]["available"], "槽位不可读：%s" % facts["panic"].get("why"))
+    want(facts["panic"]["ncpu"] == 4, "ncpu 不符")
+    want(facts["panic"]["owner_raw"] == 3, "owner 不符")
+    slots = {s["index"]: s["flags"] for s in facts["panic"]["slots"]}
+    want(slots.get(2) == HALTED | FILLED, "槽 2 应为 HALTED|FILLED")
+    want(slots.get(1) == HALTED | GATED, "槽 1 应为 HALTED|GATED")
+    want(slots.get(3) == HALTED, "槽 3 应为 HALTED-only")
+
+    stage0 = os.path.join(tmp, "stage0.json")
+    subprocess.run([sys.executable, os.path.join(self_dir, "stage_0.py"), facts_path,
+                    "--out", stage0], check=True, stdout=subprocess.DEVNULL)
+    s0 = json.load(open(stage0))
+    want(s0["status"] == "ok", "stage0 status 应为 ok，实际 %s" % s0["status"])
+    want(s0["gates"]["B"] == "run", "gate B 应放行")
+
+    stage2 = os.path.join(tmp, "stage2.json")
+    subprocess.run([sys.executable, os.path.join(self_dir, "stage_2.py"), facts_path,
+                    "--out", stage2], check=True, stdout=subprocess.DEVNULL)
+    s2 = json.load(open(stage2))
+    want(s2["status"] == "ok", "stage2 status 应为 ok，实际 %s" % s2["status"])
+    want(s2["counts"]["filled"] == 1, "FILLED 计数应为 1")
+    want(s2["counts"]["gated"] == 1, "GATED 计数应为 1")
+    want(s2["counts"]["halted_only"] == 1, "败犬计数应为 1")
+    want(s2["who"]["owner_pid"] == 2, "赢家 pid 应为 2")
+
+    if fails:
+        print("SELFTEST FAILED（产物在 %s）" % tmp)
+        for f in fails:
+            print("  - " + f)
+        return 1
+    print("SELFTEST OK（合成转储 %d B，%s）" % (os.path.getsize(dump),
+                                               "产物保留在 " + tmp if args.keep else "已清理"))
+    if not args.keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        print("  dump=%s" % dump)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

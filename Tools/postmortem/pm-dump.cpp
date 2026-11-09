@@ -37,7 +37,9 @@
 #include <vector>
 
 #include "abi/kernel_identity.h"
+#include "abi/panic_v2.h"      // panic_bbs_t（stage 2：谁吹的哨）
 #include "abi/sparrowos_vmcore.h"
+#include "boot/panic_v2.h"     // panic_cpu_slot / PANIC_SLOT_*
 
 namespace {
 
@@ -164,6 +166,18 @@ struct Dump {
         }
         return false;
     }
+    /// 读内核 VA（要求整段落在同一个 kinterval 里 —— 跨段读一律当"不可读"）。
+    bool read_kva(const SparrowOS_note_struct_t& n, uint64_t va, void* dst, uint64_t len) const
+    {
+        for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+            const uint64_t vb = n.kintervals[i].vbase();
+            const uint64_t bytes = n.kintervals[i].byte_cnt();
+            if (bytes != 0 && va >= vb && va + len <= vb + bytes) {
+                return read_pa(n.kintervals[i].pbase() + (va - vb), dst, len);
+            }
+        }
+        return false;
+    }
 };
 
 struct Check {
@@ -237,6 +251,7 @@ struct ElfInfo {
     uint8_t build_id[KERNEL_BUILD_ID_MAX]{};
     uint32_t build_id_len = 0;
     std::map<std::string, ElfSec> secs;
+    std::map<std::string, uint64_t> syms;   ///< 名字 → st_value（VA）
     uint64_t seg_fnv64[KERNEL_IDENTITY_SEG_COUNT]{};
     uint64_t seg_bytes[KERNEL_IDENTITY_SEG_COUNT]{};
     uint32_t seg_hash_mask = 0;
@@ -373,6 +388,31 @@ bool load_elf(const char* path, ElfInfo* out)
         out->seg_hash_mask |= KERNEL_IDENTITY_HASH_VALID(i);
     }
 
+    /* 符号表：stage 2/3 要按名字取全局地址（槽位 / owner / 线程表）。 */
+    for (uint32_t i = 0; i < eh.e_shnum; ++i) {
+        if (shs[i].sh_type != SHT_SYMTAB) continue;
+        if (shs[i].sh_link >= eh.e_shnum) break;
+        const Elf64_Shdr& strh = shs[shs[i].sh_link];
+        if (strh.sh_offset + strh.sh_size > f.size()) break;
+        const uint64_t cnt = shs[i].sh_size / sizeof(Elf64_Sym);
+        if (shs[i].sh_offset + cnt * sizeof(Elf64_Sym) > f.size()) break;
+        const char* strs = reinterpret_cast<const char*>(f.data() + strh.sh_offset);
+        for (uint64_t k = 0; k < cnt; ++k) {
+            Elf64_Sym sy{};
+            std::memcpy(&sy, f.data() + shs[i].sh_offset + k * sizeof(Elf64_Sym),
+                        sizeof(sy));
+            if (sy.st_shndx == SHN_UNDEF || sy.st_name == 0 || sy.st_name >= strh.sh_size)
+                continue;
+            const char* nm = strs + sy.st_name;
+            if (nm[0] == '\0') continue;
+            auto it = out->syms.find(nm);
+            if (it == out->syms.end() || (ELF64_ST_BIND(sy.st_info) == STB_GLOBAL &&
+                                          sy.st_value != 0))
+                out->syms[nm] = sy.st_value;
+        }
+        break; // 一份 symtab 足够
+    }
+
     /* build-id：PT_NOTE 里的 NT_GNU_BUILD_ID */
     if (eh.e_phoff + static_cast<uint64_t>(eh.e_phnum) * sizeof(Elf64_Phdr) <= f.size()) {
         std::vector<Elf64_Phdr> phs(eh.e_phnum);
@@ -402,6 +442,152 @@ bool load_elf(const char* path, ElfInfo* out)
 
     out->ok = true;
     return true;
+}
+
+/* ── stage 2：bbs（谁吹的哨） ───────────────────────────────────── */
+
+struct BbsHit {
+    bool found = false;
+    uint64_t pa = 0;
+    uint64_t off = 0;
+    uint32_t candidates = 0; ///< magic 命中且能读成整页的候选数（诊断用）
+    panic_bbs_t b{};
+};
+
+/**
+ * bbs 是 init 分配的一整页（page_allocator_v2，4K 对齐），首个字段就是 magic。
+ * 于是扫描可以只落在**页对齐**的 PA 上：.text 里那些 `mov rax, PANICBBS` 的
+ * 立即数永远不会被误判（它们不在页首），比全量搜 8 字节快两个数量级且更稳。
+ */
+bool bbs_plausible(const panic_bbs_t& b)
+{
+    if (b.magic != PANIC_BBS_MAGIC) return false;
+    if (b.version < 1 || b.version > PANIC_BBS_VERSION) return false;
+    if (b.logical_processor_count == 0 || b.logical_processor_count > 1024) return false;
+    if (b.dram_top == 0) return false;
+    const uint64_t wv = b.panic_img_paddr_access_window.vbase();
+    const uint64_t wb = b.panic_img_paddr_access_window.byte_cnt();
+    if (wv == 0 || wb < b.dram_top) return false;
+    if (b.GS_complex_base >= b.dram_top) return false;
+    return true;
+}
+
+BbsHit scan_bbs(const Dump& d)
+{
+    BbsHit hit;
+    constexpr uint64_t kPage = 4096;
+    constexpr uint64_t kChunk = 4u << 20;
+    std::vector<uint8_t> buf(kChunk);
+    for (const auto& l : d.loads) {
+        if (l.filesz < sizeof(panic_bbs_t)) continue;
+        const uint64_t seg_end = l.off + l.filesz;
+        for (uint64_t cs = l.off; cs < seg_end; cs += kChunk) {
+            const uint64_t n = std::min<uint64_t>(kChunk, seg_end - cs);
+            if (!pread_all(d.fd, buf.data(), n, cs)) break;
+            const uint64_t pa_at = cs - l.off + l.paddr;
+            for (uint64_t i = (kPage - (pa_at % kPage)) % kPage; i + 8 <= n; i += kPage) {
+                uint64_t magic = 0;
+                std::memcpy(&magic, buf.data() + i, 8);
+                if (magic != PANIC_BBS_MAGIC) continue;
+                panic_bbs_t b{};
+                const uint64_t fo = cs + i;
+                if (i + sizeof(panic_bbs_t) <= n) {
+                    std::memcpy(&b, buf.data() + i, sizeof(b));
+                } else if (!pread_all(d.fd, &b, sizeof(b), fo)) {
+                    continue;
+                }
+                ++hit.candidates;
+                if (bbs_plausible(b)) {
+                    hit.found = true;
+                    hit.pa = pa_at + i;
+                    hit.off = fo;
+                    hit.b = b;
+                    return hit;
+                }
+            }
+        }
+    }
+    return hit;
+}
+
+struct SlotFacts {
+    uint32_t index = 0;
+    uint8_t flags = 0;
+    std::string will;
+    uint64_t call_pc = 0, call_rsp = 0;
+    uint64_t rip = 0, rsp = 0, cs = 0, cr2 = 0, cr3 = 0;
+    bool read_ok = false;
+};
+
+struct PanicFacts {
+    bool available = false;
+    std::string why;
+    uint32_t ncpu = 0;
+    uint32_t owner_raw = 0;
+    uint64_t slots_va = 0;
+    std::vector<SlotFacts> slots;
+};
+
+std::string cstr(const char* p, size_t cap)
+{
+    size_t n = 0;
+    while (n < cap && p[n] != '\0') ++n;
+    return std::string(p, n);
+}
+
+PanicFacts read_panic(const Dump& d, const SparrowOS_note_struct_t& nd, const ElfInfo& elf)
+{
+    PanicFacts pf;
+    auto get = [&](const char* name) -> uint64_t {
+        auto it = elf.syms.find(name);
+        return it == elf.syms.end() ? 0 : it->second;
+    };
+    const uint64_t s_owner = get("g_panic_owner");
+    const uint64_t s_ncpu = get("g_panic_ncpu");
+    const uint64_t s_slots = get("g_panic_slots");
+    if (s_owner == 0 || s_ncpu == 0 || s_slots == 0) {
+        pf.why = "候选 elf 里找不到 g_panic_owner / g_panic_ncpu / g_panic_slots";
+        return pf;
+    }
+    if (!d.read_kva(nd, s_owner, &pf.owner_raw, sizeof(pf.owner_raw)) ||
+        !d.read_kva(nd, s_ncpu, &pf.ncpu, sizeof(pf.ncpu)) ||
+        !d.read_kva(nd, s_slots, &pf.slots_va, sizeof(pf.slots_va))) {
+        pf.why = "符号地址落在四段（kintervals）之外 —— 段布局与候选 elf 不一致";
+        return pf;
+    }
+    if (pf.ncpu == 0 || pf.ncpu > 1024) {
+        pf.why = "g_panic_ncpu 不合理（" + u64s(pf.ncpu) + "）—— 符号地址对不上";
+        return pf;
+    }
+    if (pf.slots_va == 0) {
+        pf.available = true; // 早期 panic：槽数组未分配，退化为单源（bbs.will）
+        pf.why = "g_panic_slots == nullptr（早期 panic，槽未就绪）";
+        return pf;
+    }
+    pf.slots.reserve(pf.ncpu);
+    for (uint32_t i = 0; i < pf.ncpu; ++i) {
+        SlotFacts s;
+        s.index = i;
+        panic_cpu_slot slot{};
+        const uint64_t va = pf.slots_va + static_cast<uint64_t>(i) * sizeof(panic_cpu_slot);
+        if (!d.read_kva(nd, va, &slot, sizeof(slot))) {
+            pf.why = "槽数组读越界（slots 指针或 ncpu 与镜像不符）";
+            return pf;
+        }
+        s.flags = slot.flags;
+        s.will = cstr(slot.will, sizeof(slot.will));
+        s.call_pc = slot.call_pc;
+        s.call_rsp = slot.call_rsp;
+        s.rip = slot.ctx.rip;
+        s.rsp = slot.ctx.rsp;
+        s.cs = slot.ctx.cs;
+        s.cr2 = slot.ctx.cr2;
+        s.cr3 = slot.ctx.cr3;
+        s.read_ok = true;
+        pf.slots.push_back(std::move(s));
+    }
+    pf.available = true;
+    return pf;
 }
 
 } // namespace
@@ -664,6 +850,23 @@ int main(int argc, char** argv)
         verdict_detail = "未提供候选 kernel.elf，身份无从对账";
     }
 
+    /* ── 3b. stage 2：bbs（谁吹的哨）+ 逐核槽位 ── */
+    BbsHit bbs;
+    if (is_ours) bbs = scan_bbs(d);
+
+    const bool image_trusted = (verdict == "same_file" || verdict == "same_code");
+    PanicFacts panic;
+    if (!have_elf) {
+        panic.why = "未提供候选 kernel.elf：槽位/owner 需要符号地址（stage 2 可降级为只看 bbs）";
+    } else if (!is_ours) {
+        panic.why = "不是 SparrowOS 转储";
+    } else if (!image_trusted) {
+        panic.why = "镜像未验明（" + verdict +
+                    "）：按错 elf 的符号地址读槽位，只会得到像模像样的错结论";
+    } else {
+        panic = read_panic(d, nd, elf);
+    }
+
     /* ── 4. 写 facts.json ── */
 
     if (note.found) {
@@ -738,6 +941,66 @@ int main(int argc, char** argv)
     j.kstr("verdict", verdict);
     j.kstr("verdict_source", verdict_src);
     j.kstr("detail", verdict_detail);
+    j.close_obj();
+
+    if (bbs.found) {
+        j.kobj("bbs");
+        j.kbool("found", true);
+        j.ku64("pa", bbs.pa);
+        j.ku64("file_off", bbs.off);
+        j.ku64("candidates", bbs.candidates);
+        j.ku64("version", bbs.b.version);
+        j.kbool("version_supported", bbs.b.version <= PANIC_BBS_VERSION);
+        j.ku64("logical_processor_count", bbs.b.logical_processor_count);
+        j.ku64("whistle_x2apic_id", bbs.b.whistle_blowser_x2apic_id);
+        j.kstr("will", cstr(bbs.b.will, sizeof(bbs.b.will)));
+        j.ku64("will_bytes", cstr(bbs.b.will, sizeof(bbs.b.will)).size());
+        j.ku64("dram_top", bbs.b.dram_top);
+        j.ku64("gs_complex_base", bbs.b.GS_complex_base);
+        j.ku64("mem_view_flags", bbs.b.mem_view_flags);
+        j.ku64("pages_arr_entries", bbs.b.pages_arr_entries);
+        j.ku64("panic_table_root", bbs.b.panic_table_root);
+        j.ku64("panic_entry", bbs.b.panic_img_entry_addr);
+        j.ku64("panic_stack_top", bbs.b.panic_stack_top);
+        j.kobj("window");
+        j.ku64("vbase", bbs.b.panic_img_paddr_access_window.vbase());
+        j.ku64("bytes", bbs.b.panic_img_paddr_access_window.byte_cnt());
+        j.close_obj();
+        j.close_obj();
+    } else {
+        j.kobj("bbs");
+        j.kbool("found", false);
+        j.ku64("candidates", bbs.candidates);
+        j.close_obj();
+    }
+
+    j.kobj("panic");
+    j.kbool("available", panic.available);
+    if (!panic.available) {
+        j.kstr("why", panic.why);
+    } else {
+        j.ku64("ncpu", panic.ncpu);
+        j.ku64("owner_raw", panic.owner_raw);
+        j.ku64("owner_pid", panic.owner_raw != 0 ? panic.owner_raw - 1 : 0);
+        j.ku64("slots_va", panic.slots_va);
+        if (!panic.why.empty()) j.kstr("note", panic.why);
+        j.karr("slots");
+        for (const auto& s : panic.slots) {
+            j.elem_obj();
+            j.ku64("index", s.index);
+            j.ku64("flags", s.flags);
+            j.kstr("will", s.will);
+            j.ku64("call_pc", s.call_pc);
+            j.ku64("call_rsp", s.call_rsp);
+            j.ku64("rip", s.rip);
+            j.ku64("rsp", s.rsp);
+            j.ku64("cs", s.cs);
+            j.ku64("cr2", s.cr2);
+            j.ku64("cr3", s.cr3);
+            j.close_obj();
+        }
+        j.close_arr();
+    }
     j.close_obj();
 
     j.karr("checks");
