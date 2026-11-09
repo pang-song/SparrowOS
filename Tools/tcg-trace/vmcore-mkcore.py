@@ -18,11 +18,14 @@
 #   只报告不落盘（旧版会盲写 -> 一个野 PTE 就能把稀疏文件顶到 768GiB）。
 #
 # 用法:
-#   vmcore-mkcore.py <vmcore> <serial> [--kernel KERNEL_ELF] [--out CORE]
+#   vmcore-mkcore.py <vmcore> [serial] [--kernel KERNEL_ELF] [--out CORE]
 #                    [--pdpt-phys 0x..] [--skip-alias] [--with-phys]
-#                    [--report FILE] [--max-suspicious N]
+#                    [--report FILE] [--max-suspicious N] [--from-note]
 #     <vmcore>   dump-guest-memory 产物(ELF, 物理)
 #     <serial>   同次 panic 串口（取 assets_remap：kernel_bss 等 v->p）
+#     --from-note  不给 serial：从 SPARROW note 的 kintervals 取 v->p
+#                  （真机唯一可行路径 —— 串口日志不会跟着 dump 一起回来）。
+#                  代价：没有物理段类型表，非 RAM 映射只能记 UNKNOWN，不区分 MMIO。
 #     --kernel   解析符号 kspace_up_half（默认 ./kernel.elf）
 #     --pdpt-phys 直接给 kspace_up_half 物理基址（跳过符号/资产推导）
 #     --skip-alias    跳过 assets 里名为 phyaddr_window 的整段 PA 恒等别名
@@ -84,6 +87,40 @@ def v2p_assets(segs, v):
     return None
 
 
+NOTE_TYPE = 0x53504D44
+KSEG_NAMES = ['.text', '.data', '.rodata', '.bss']
+
+
+def parse_sparrow_note(mm, phdrs):
+    """从 PT_NOTE 里取 SPARROW note 的 kintervals → [(name, vbase, pbase, bytes)]。
+
+    这是 --from-note 的全部输入：四段就够定位 kspace_up_half（它在 .bss）。
+    盘上布局与 src/include/abi/sparrowos_vmcore.h 一致（v1/v2 前 176B 同形）。
+    """
+    for p in phdrs:
+        if p[0] != PT_NOTE:
+            continue
+        blob = mm[p[2]:p[2] + p[5]]
+        pos = 0
+        while pos + 12 <= len(blob):
+            namesz, descsz, ntype = struct.unpack_from('<III', blob, pos)
+            na = pos + 12
+            da = na + ((namesz + 3) & ~3)
+            nx = da + ((descsz + 3) & ~3)
+            if da > len(blob) or nx > len(blob):
+                break
+            if ntype == NOTE_TYPE and blob[na:na + 7] == b'SPARROW' and descsz >= 176:
+                desc = blob[da:da + descsz]
+                out = []
+                for i in range(4):
+                    vpn, ppn, npg, _acc = struct.unpack_from('<QQQQ', desc, 48 + i * 32)
+                    out.append((KSEG_NAMES[i], (vpn & 0xFFFFFFFFFFFFF) << 12,
+                                (ppn & 0xFFFFFFFFFFFFF) << 12, npg << 12))
+                return out, descsz
+            pos = nx
+    return None, 0
+
+
 def sym_vaddr(kernel, name):
     out = subprocess.run(['nm', '-n', kernel], capture_output=True, text=True)
     for ln in out.stdout.splitlines():
@@ -95,7 +132,10 @@ def sym_vaddr(kernel, name):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('vmcore'); ap.add_argument('serial')
+    ap.add_argument('vmcore')
+    ap.add_argument('serial', nargs='?')
+    ap.add_argument('--from-note', action='store_true',
+                    help='没有串口：用 SPARROW note 的 kintervals 做 v->p（真机路径）')
     ap.add_argument('--kernel', default='kernel.elf')
     ap.add_argument('--out')
     ap.add_argument('--pdpt-phys', default=None)
@@ -107,8 +147,33 @@ def main():
                     help='健康态跑出的 report；其中的非 RAM 映射视为预期，不再报异常')
     ap.add_argument('--max-suspicious', type=int, default=40)
     a = ap.parse_args()
+    if not a.serial and not a.from_note:
+        sys.exit('[mkcore] 需要 serial（assets_remap）或用 --from-note 从 note 取 v->p')
     out = a.out or (a.vmcore + '.core')
-    segs = parse_assets(a.serial)
+    segs = parse_assets(a.serial) if a.serial else []
+
+    # ── 2. 解析 vmcore 的 RAM 段(物理真值) 与 NOTE ─────────────────────
+    f = open(a.vmcore, 'rb'); mm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+    eh = struct.unpack_from('<16sHHIQQQIHHHHHH', mm, 0)
+    phoff, phentsize, phnum = eh[5], eh[9], eh[10]
+    phdrs = []
+    for i in range(phnum):
+        phdrs.append(struct.unpack_from('<IIQQQQQQ', mm, phoff + i * phentsize))
+    ram = [(p[3], p[3] + p[5], p[2]) for p in phdrs if p[0] == PT_LOAD]   # (start,end,foff)
+    note = next((p for p in phdrs if p[0] == PT_NOTE), None)
+    note_bytes = mm[note[2]:note[2] + note[5]] if note else b''
+    ram.sort()
+
+    # ── 0b. --from-note：用 note 的四段代替 assets_remap ──────────────
+    if a.from_note:
+        note_segs, descsz = parse_sparrow_note(mm, phdrs)
+        if not note_segs:
+            sys.exit('[mkcore] --from-note：这份转储没有 SPARROW note '
+                     '（init 侧转储可能没写 note，给 serial 走旧路径）')
+        segs = note_segs
+        print('[mkcore] note v%s：四段 v->p 已取（%s）'
+              % ('2' if descsz == 288 else '1',
+                 ', '.join('%s %#x->%#x' % (n, v, p) for n, v, p, _ in segs)))
 
     # ── 1. 定位 kspace_up_half 物理基址 ────────────────────────────────
     if a.pdpt_phys:
@@ -122,17 +187,6 @@ def main():
             sys.exit("[mkcore] kspace_up_half v=%#x 不在 serial assets 内（用 --pdpt-phys）" % v)
     print("[mkcore] kspace_up_half phys = %#x" % pdpt_phys)
 
-    # ── 2. 解析 vmcore 的 RAM 段(物理真值) 与 NOTE ─────────────────────
-    f = open(a.vmcore, 'rb'); mm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
-    eh = struct.unpack_from('<16sHHIQQQIHHHHHH', mm, 0)
-    phoff, phentsize, phnum = eh[5], eh[9], eh[10]
-    phdrs = []
-    for i in range(phnum):
-        phdrs.append(struct.unpack_from('<IIQQQQQQ', mm, phoff + i * phentsize))
-    ram = [(p[3], p[3] + p[5], p[2]) for p in phdrs if p[0] == PT_LOAD]   # (start,end,foff)
-    note = next((p for p in phdrs if p[0] == PT_NOTE), None)
-    note_bytes = mm[note[2]:note[2] + note[5]] if note else b''
-    ram.sort()
 
     def ram_ok(pa):
         for s, e, _ in ram:
@@ -156,12 +210,35 @@ def main():
         for nm, vb, pb, sz in segs:
             if 'phyaddr_window' in nm:
                 skip_alias.append((vb, vb + sz))
+        if a.from_note and not skip_alias:
+            # 没有 assets 名单：直接读变量 Kspace_phyaddr_access_window（vm_interval）
+            # —— 它自己就是"物理窗口映到哪段虚拟地址"的权威描述。
+            vw = sym_vaddr(a.kernel, 'Kspace_phyaddr_access_window')
+            pw = v2p_assets(segs, vw) if vw is not None else None
+            raw = paddr_bytes(pw, 32) if pw is not None else None
+            if raw:
+                vpn, ppn, npg = struct.unpack_from('<QQQ', raw, 0)
+                vb = (vpn & 0xFFFFFFFFFFFFF) << 12
+                sz = npg << 12
+                # 值要过一遍常识闸：符号地址对不上时这里会读出垃圾，
+                # 一个"垃圾窗口"能把整张内核映射全跳过（实测踩过）。
+                if 0xFFFF800000000000 <= vb < 0xFFFF800000000000 + (1 << 47) \
+                        and 0 < sz <= (1 << 36):
+                    skip_alias.append((vb, vb + sz))
+                    print('[mkcore] --skip-alias：跳过物理窗口 %#x..%#x（%d MiB）'
+                          % (vb, vb + sz, sz >> 20))
+                else:
+                    print('[mkcore] ⚠ Kspace_phyaddr_access_window 读数不合理'
+                          '（v=%#x sz=%#x）—— 符号地址可能对不上，改用 p==0 规则' % (vb, sz))
     def aliased(v):
         return any(s <= v < e for s, e in skip_alias)
 
-    pmsegs = parse_segments(a.serial)
+    pmsegs = parse_segments(a.serial) if a.serial else []
     def classify(pa):
-        """帧不在 RAM 段时的性质: MMIO(设备/保留) vs ANOMALY(真异常)."""
+        """帧不在 RAM 段时的性质: MMIO(设备/保留) vs ANOMALY(真异常).
+        没有串口（--from-note）时无从判断 → UNKNOWN，只报告不落盘。"""
+        if not pmsegs:
+            return 'UNKNOWN'
         for s, e, t in pmsegs:
             if s <= pa < e:
                 return 'MMIO' if t not in RAM_TYPES else 'ANOMALY'
@@ -194,8 +271,13 @@ def main():
         uncache = ci in UNCACHE
         if not ram_ok(p):
             stats['skipped'] += 1
-            if uncache or classify(p) == 'MMIO':
+            cls = classify(p)
+            if uncache or cls == 'MMIO':
                 stats['n_mmio'] += 1
+                if len(mmio) < a.max_suspicious:
+                    mmio.append((v, p, size, kind))
+            elif cls == 'UNKNOWN':
+                stats['n_unknown'] = stats.get('n_unknown', 0) + 1
                 if len(mmio) < a.max_suspicious:
                     mmio.append((v, p, size, kind))
             elif v in baseline:
@@ -251,6 +333,19 @@ def main():
             merged[-1] = (mv, mp, msz + sz, mk)
         else:
             merged.append((v, p, sz, kind))
+    if a.skip_alias and a.from_note and not skip_alias:
+        # 兜底：内核半段的"物理窗口"就是 PA 从 0 起、≥1GiB 的那一段。
+        # 物理窗口是"常数 v-p 偏移"的一族段（可能被 1G 大页切成多段），
+        # 所以先由 p==0 的那段反解出偏移，再把同偏移的都丢掉。
+        alias_offsets = {r[0] - r[1] for r in merged if r[1] == 0 and r[2] >= (1 << 30)}
+        before = len(merged)
+        if alias_offsets:
+            merged = [r for r in merged
+                      if not ((r[0] - r[1]) in alias_offsets and r[1] < (1 << 37))]
+        if len(merged) != before:
+            print('[mkcore] --skip-alias：按 v-p 偏移 %s 跳过 %d 段物理窗口别名'
+                  % ([hex(x) for x in alias_offsets], before - len(merged)))
+
     print("[mkcore] walk: pdpte=%d(1G=%d) pde2M=%d pte4K=%d | regions=%d -> merged=%d | skipped=%d"
           % (stats['pdpte'], stats['pdpte_1g'], stats['pde_2m'], stats['pte_4k'],
              len(regions), len(merged), stats['skipped']))
@@ -306,6 +401,9 @@ def main():
           % (out, len(loads), len(note_bytes), used / 1048576.0, missing, PA_BASE))
     print("[mkcore] 非 RAM 映射: MMIO/设备=%d(合法,UC+保留)  基线已知=%d  真异常=%d"
           % (stats['n_mmio'], stats['n_known'], stats['n_anom']))
+    if stats.get('n_unknown'):
+        print("[mkcore] 无串口：%d 条非 RAM 映射性质未知（不落盘、不判异常）"
+              % stats['n_unknown'])
     if stats['n_unc_ram']:
         print("[mkcore] 提示: %d 条 phys 在 RAM 内却标不可缓存(UC/UC-)" % stats['n_unc_ram'])
     if anomalies:

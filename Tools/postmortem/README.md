@@ -14,7 +14,7 @@
 |---|---|---|
 | 0 | 自证：是不是我们的转储、完不完整、**配的 kernel.elf 对不对** | ✅ `pm-dump` + `stage_0.py` |
 | 2 | 谁吹的哨：bbs 遗言 / 哨核 / 逐核槽位 | ✅ `pm-dump` + `stage_2.py` |
-| 1 | 虚拟视角：用 note 的 kintervals 建稀疏 core 给 gdb | 见文档 §3.2 |
+| 1 | 虚拟视角：用 note 的 kintervals 建稀疏 core 给 gdb | ✅ `stage_1.py` + `pm-mkcore.py` |
 | 3 | 线程与栈：阶段判据、三路枚举、体检、CFI 帧链 | 见文档 §3.3 |
 | 4 | PT：先 triage 再按需全解 | 见文档 §3.5 |
 
@@ -51,6 +51,19 @@ cmake --build build-postmortem
 # 指定产物目录 / 只看某个阶段
 ./Tools/postmortem/run.sh dump.vmcore --out out/mydump --stage 0
 ```
+
+stage 1 需要镜像验明（gate B）——它要用 `kspace_up_half` 的符号地址去走页表：
+
+```sh
+# 镜像不同的 dump 仍想要 core：打水印放行
+./Tools/postmortem/run.sh dump.vmcore --elf other.elf --allow-mismatch
+gdb kernel.elf out/<stem>/core.virtual
+```
+
+注意：SparrowOS 转储里**没有 NT_PRSTATUS**（寄存器在 GS 复合体 / panic 槽位里，
+不在 ELF note 里），所以 gdb 会警告 "Couldn't find general-purpose registers"。
+读内存、反汇编、按符号查全局都正常；`$rip` 这类要等 stage 3 把槽位上下文
+合成进去（后续）。
 
 产物布局（每份 dump 一个目录，可 diff、可复跑）：
 

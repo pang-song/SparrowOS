@@ -154,6 +154,14 @@ g_panic_slots[i].flags          HALTED / FILLED / GATED（单调 OR）
 - 健全性闸（已有）：页表项解析出的物理帧不在 dump 的 RAM 段内 → 只报告不落盘。
 - **多根不做**：用户态线程的栈在各自 CR3 里，本阶段如实写"未支持"，
   不许拿内核根的翻译结果冒充。
+- **真机没有串口**：旧入口 `vmcore-mkcore.py` 从 `[assets_remap]` 取 V→P，
+  真机 dump 拿回来时串口日志不在身边。`--from-note` 改取 note 的 kintervals
+  （四段就够定位 `kspace_up_half`，它在 `.bss`）；代价是没有物理段类型表，
+  非 RAM 映射只能记 `UNKNOWN`，不冒充"合法 MMIO"。
+- 物理窗口那 10 GB 级恒等别名默认跳过：有符号时读
+  `Kspace_phyaddr_access_window` 自述的范围；符号对不上时退回"常数 `v-p`
+  偏移 + `p==0` 起头"的规则（实测踩过：符号错位读出的垃圾窗口会把整张内核
+  映射全跳过，产出一份 `LOAD=0` 的空 core）。
 
 ### 3.3 stage 3：线程世代与栈
 
@@ -380,6 +388,9 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
    `selftest.py` 用真实 kernel.elf 合成的匹配转储（验证符号路径、槽位位掩码与
    `g_panic_owner` 判读）。）
 2. **stage 1**（`--from-note` 的 mkcore）+ gdb 自证（先 `x/10i $pc` 证明能按虚拟地址读）。
+   （2026-11-09 已落地：`pm-mkcore.py` + `stage_1.py`。四段虚拟地址覆盖检查通过；
+   真机样本在 `--allow-mismatch` 下产出 79 个 LOAD / 47 MB 数据，gdb 能反汇编
+   `.text` 并按符号读 `.bss`。寄存器仍缺 —— 见 §6 欠账。）
 3. **stage 3**（阶段判据 + 三路枚举 + 体检 + 候选帧链）。
 4. **时间线扩展**（可选，不占 DAG 位置）：工具只交付事件 schema + 合并骨架
    （`pm-timeline.py` + `events/README.md`）；适配器跟着具体战役写，不进本仓契约。
