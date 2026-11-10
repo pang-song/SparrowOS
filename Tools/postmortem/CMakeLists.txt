@@ -33,3 +33,27 @@ target_include_directories(pm-dump PRIVATE
 # memory_base.h 里有历史遗留的聚合初始化，-Wmissing-field-initializers 会刷屏；
 # 该告警与工具本身无关，不在这里修内核头。
 target_compile_options(pm-dump PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+
+# ── pm-pt：PT 全解（stage 4 的 decode 半段） ──────────────────────────
+# 需要 Intel libipt。它不在发行版里（pacman / AUR 都没有），所以本机自己构建，
+# 用 -DLIBIPT_ROOT=<目录> 或环境变量 LIBIPT_ROOT 指过去。
+# ⚠ 绝对路径不进仓库：找不到就只是不构建 pm-pt，其它阶段照跑。
+# LIBIPT_ROOT 指向 libipt 的**构建目录**（源码树 build 之后：
+# include/intel-pt.h 是生成物，lib/libipt.so.2 在那）。装到系统前缀时也可以指前缀。
+find_path(LIBIPT_INCLUDE_DIR intel-pt.h
+    HINTS ${LIBIPT_ROOT} $ENV{LIBIPT_ROOT}
+    PATH_SUFFIXES include libipt/include)
+find_library(LIBIPT_LIBRARY ipt
+    HINTS ${LIBIPT_ROOT} $ENV{LIBIPT_ROOT}
+    PATH_SUFFIXES lib build)
+if(LIBIPT_INCLUDE_DIR AND LIBIPT_LIBRARY)
+    message(STATUS "libipt: ${LIBIPT_LIBRARY}")
+    add_executable(pm-pt pm-pt.cpp)
+    target_include_directories(pm-pt PRIVATE
+        "${SPARROWOS_KERNEL_ROOT}/src/include" "${LIBIPT_INCLUDE_DIR}")
+    target_link_libraries(pm-pt PRIVATE "${LIBIPT_LIBRARY}")
+    target_compile_options(pm-pt PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_compile_definitions(pm-pt PRIVATE HAVE_LIBIPT=1)
+else()
+    message(STATUS "libipt 未找到（-DLIBIPT_ROOT=... 或环境变量 LIBIPT_ROOT）→ 跳过 pm-pt")
+endif()

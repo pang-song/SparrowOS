@@ -254,7 +254,23 @@ triage（便宜，且可能一票否决）：
 **triage 已落地（2026-11-09）**：`stage_4.py` 读 `g_pt_capable` /
 `global_pt_blackboxes` / `g_pt_blackbox_count`，逐环给出 state、CTL 位
 （TraceEn / OS / CR3Filter / MTC / TSC）、环区间与 tail。没开 PT 就整段判死。
-**全解仍未接**：宿主没有 libipt —— 这不是设计取舍，是环境欠账，单列在 §6。
+
+**包级全解已落地（2026-11-10）**：`pm-pt` 用 libipt 解每个环的包流 →
+`pt/<ring>.tsv` + `pt/summary.json` + `pt/symbols.tsv`（addr2line 批量，
+带 `file:line`）。范围边界写死：
+
+- **包级，不做指令级重建**。指令级要 x86 解码器（libipt 的 insn_decoder +
+  `pt_image`），本工具不碰。包级能回答"panic 附近在哪些地址之间跳、当时 TSC/CR3
+  是多少"，不能回答"从入口到 panic 走了哪条指令序列"。
+- 环的拼接按 `tail_offset`（硬件 OutputOffset = 下一个写入点）从 tail 处切两段，
+  直接从 0 解会把一半旧数据当新数据。
+- IP 压缩还原（update_16/32/48 取或、sext_48 符号扩展）自己实现，不 include
+  libipt 的私有头 `pt_last_ip.h`；**对账**：真机环上与 `ptdump --lastip` 逐包比，
+  18978 个 IP 包 0 处不一致。
+- libipt 不在发行版里（pacman / AUR 都没有），要自己构建，用
+  `-DLIBIPT_ROOT=<libipt 构建目录>` 或环境变量 `LIBIPT_ROOT` 指过去。
+  **该绝对路径是机器事实，不进本仓**（宪法 §7.8）；没给就不构建 pm-pt，
+  stage 4 退回 triage-only 并写明原因。
 
 **必须写死的预期**：128 KiB 环 ≈ 几百 µs（真机实测）。它能回答
 "panic 是被哪条指令序列打出来的"，**不能**回答"几分钟前就停了的流为什么停"。
@@ -384,7 +400,8 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 | 5 | PT 环 128 KiB ≈ 几百 µs | 覆盖不到分钟级等待 | 抬 `pt.ring_shift`（内存代价）或接受"只解 panic 路径" |
 | 6 | `panic_cpu_slot` 无时间戳 | 核间先后只能靠逻辑顺序 | panic 瞬间加一个 `rdtsc` 快照 |
 | 7 | `task_pool` 的 RB 树未支持（B 路） | 只能看"正在跑的"，看不到阻塞/睡眠任务 | 给树节点一份导出布局（或加一个 snapshot 接口），再读；不硬读内部结构 |
-| 8 | 宿主没有 libipt | PT 只能 triage，不能逐条出 `cpu, tsc, ip, func+off` | 装 `libipt`（pacman）后接 `pm-pt.cpp`；`--dump-vmcore` 的 QEMU 侧不受影响 |
+| 8b | PT 环的定位靠符号（`global_pt_blackboxes`） | 镜像不符时连环在哪都读不到，包级全解跑不了 | 像找 bbs 那样按 PSB 模式（`02 82`×8，**16 B 对齐**）扫转储兜底；注意 `02 83` 是 ext-stop，不是 PSB |
+| ~~8~~ | ~~宿主没有 libipt~~ **（2026-11-10 已解决）** | 已消除：包级全解可用 | libipt 不在 pacman / AUR，自己构建；`-DLIBIPT_ROOT=<构建目录>`（路径不进仓）。剩余空白：**指令级重建**未做（要 insn_decoder + `pt_image`），以及 PMI 侧边信息没有 |
 | 9 | 时间线扩展只有契约、无实现（`pm-timeline.py` / `events/` 未落） | 交叉印证此刻仍靠手工；不挡固定阶段 | 先写合并骨架 + `kglog` 示例适配器，其余适配器跟着战役写（§3.5） |
 
 ---
@@ -401,6 +418,7 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 | 宿主单测 | 两个时钟域、只给其中一个锚点 | 分轨输出 + `stages/timeline.json` = `partial`，不出现交错排序 |
 | 真机 | 一份真 panic dump | stage 0 三判据全绿；stage 2 三源对上；报告能让第二个人复核 |
 | 真机 | 老 dump（note 176 B，无身份字段） | 不报错，走"降级：身份未知"路径 |
+| TCG/真机 | PT 环包级全解 | `pt/<ring>.tsv` 有 PSB 同步点、`tsc/mtc` 列非空、IP 能被 addr2line 解出 `file:line`；与 `ptdump --lastip` 的 IP 序列逐包一致（真机环 18978 包 0 差异） |
 
 ---
 
@@ -421,7 +439,7 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 4. **时间线扩展**（可选，不占 DAG 位置）：工具只交付事件 schema + 合并骨架
    （`pm-timeline.py` + `events/README.md`）；适配器跟着具体战役写，不进本仓契约。
 5. **stage 4**（PT triage → 按需全解）。
-   （2026-11-09：triage 已落地；全解卡在宿主 libipt。）
+   （2026-11-09 triage 落地；2026-11-10 包级全解落地 —— `pm-pt`，libipt 自建。）
 
 成熟度：本文是 draft。跑过**三份**真机 dump（含一份 note 176 B 的老 dump）
 再谈 `_spec.md`。

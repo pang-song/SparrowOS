@@ -142,7 +142,9 @@ def main(argv):
     pd_pa, pt_pa, heap_pa = ptbl_pa, ptbl_pa + 0x1000, ptbl_pa + 0x2000
     gs_pa = ptbl_pa + 0x3000
     GS_COMPLEX_BYTES = 20480          # sizeof(gs_complex_t) = 5 页（stride 同值）
-    dram_top = gs_pa + GS_COMPLEX_BYTES
+    ring_pa = ptbl_pa + 0x8000        # PT 环（2 页）：前 0x100 是"垃圾"，尾部是真包
+    RING_BYTES = 0x2000
+    dram_top = ring_pa + RING_BYTES
 
     # ── 四段源字节 FNV（.bss 是 NOBITS，掩码位留 0） ──
     seg_fnv, seg_bytes, mask = [0] * 4, [0] * 4, 0
@@ -281,23 +283,36 @@ def main(argv):
 
     # pt_blackbox 两个（48 B each）：ring_interval(32) ctl(8) tail(4) verify(1) state(1)
     box_off = 0xF00
-    struct.pack_into("<QQQ", slot_page, box_off, (heap_pa >> 12), (heap_pa >> 12),
-                     (0x20000 >> 12))
+    # ring0：真包流，tail 指向垃圾之后（验证环形拼接）
+    struct.pack_into("<QQQ", slot_page, box_off, (ring_pa >> 12), (ring_pa >> 12),
+                     (RING_BYTES >> 12))
     struct.pack_into("<Q", slot_page, box_off + 32, (1 << 0) | (1 << 2) | (1 << 7) |
                      (1 << 9) | (1 << 10))
-    struct.pack_into("<I", slot_page, box_off + 40, 0x1234)
-    slot_page[box_off + 46] = 2  # running
+    struct.pack_into("<I", slot_page, box_off + 40, 0x100)   # tail_offset
+    slot_page[box_off + 45] = 2  # running（state @ ring32 + ctl 8 + tail 4 + verify 1）
     box1 = box_off + 48
-    struct.pack_into("<QQQ", slot_page, box1, (heap_pa >> 12), (heap_pa >> 12),
-                     (0x20000 >> 12))
+    struct.pack_into("<QQQ", slot_page, box1, (ring_pa >> 12), (ring_pa >> 12),
+                     (RING_BYTES >> 12))
     struct.pack_into("<Q", slot_page, box1 + 32, 0)
-    slot_page[box1 + 46] = 1  # prepared
+    slot_page[box1 + 45] = 1  # prepared
     if os.environ.get("PM_SELFTEST_DEBUG"):
         print("[debug] slot_bytes[1568+264]=%d page[1568+264]=%d len=%d"
               % (slot_bytes[1568 + 264], slot_page[1568 + 264], len(slot_bytes)))
     gs_page = bytearray(GS_COMPLEX_BYTES)
     struct.pack_into("<Q", gs_page, 18792, slots_va + 0xE00)  # gs_complex_t::stacks_ptr
-    ptbl = bytes(pd) + bytes(pt) + bytes(slot_page) + bytes(gs_page)
+    # PT 包流（编码按 libipt 的 pt_opcodes.h：PSB=02 82×8 —— 注意是 82 不是 83，
+    # 02 83 是 ext-stop；MTC=59+1、TSC=19+7、TIP=(ipc<<5)|0x0d + 8B、
+    # TIP.PGD=(ipc<<5)|0x01 + 8B、PSBEND=02 23）
+    psb = b"\x02\x82" * 8
+    mtc = bytes([0x59, 0x09])
+    tsc = bytes([0x19]) + struct.pack("<Q", 0x11223344556677)[:7]
+    tip = bytes([0xC0 | 0x0D]) + struct.pack("<Q", 0xFFFF800000005F64)
+    tip_pgd = bytes([0xC0 | 0x01]) + struct.pack("<Q", 0xFFFF80000000666D)
+    psbend = b"\x02\x23"
+    ring = b"\xff" * 0x100 + psb + mtc + tsc + tip + tip_pgd + psbend \
+        + psb + mtc + tsc + tip + psbend
+    ring = ring.ljust(RING_BYTES, b"\x00")
+    ptbl = bytes(pd) + bytes(pt) + bytes(slot_page) + bytes(gs_page) + ring
     total_bytes = len(seg1) + len(bss) + len(bbs) + len(ptbl)
     struct.pack_into("<Q", note_desc, 24, total_bytes)
     note_blob = struct.pack("<III", 8, 288, NOTE_TYPE) + OWNER + bytes(note_desc)
@@ -360,14 +375,15 @@ def main(argv):
     want(slots.get(1) == HALTED | GATED, "槽 1 应为 HALTED|GATED")
     want(slots.get(3) == HALTED, "槽 3 应为 HALTED-only")
 
-    stage0 = os.path.join(tmp, "stage0.json")
+    sd = os.path.join(tmp, "stages")
+    stage0 = os.path.join(sd, "stage0.json")
     subprocess.run([sys.executable, os.path.join(self_dir, "stage_0.py"), facts_path,
                     "--out", stage0], check=True, stdout=subprocess.DEVNULL)
     s0 = json.load(open(stage0))
     want(s0["status"] == "ok", "stage0 status 应为 ok，实际 %s" % s0["status"])
     want(s0["gates"]["B"] == "run", "gate B 应放行")
 
-    stage2 = os.path.join(tmp, "stage2.json")
+    stage2 = os.path.join(sd, "stage2.json")
     subprocess.run([sys.executable, os.path.join(self_dir, "stage_2.py"), facts_path,
                     "--out", stage2], check=True, stdout=subprocess.DEVNULL)
     s2 = json.load(open(stage2))
@@ -377,7 +393,7 @@ def main(argv):
     want(s2["counts"]["halted_only"] == 1, "败犬计数应为 1")
     want(s2["who"]["owner_pid"] == 2, "赢家 pid 应为 2")
 
-    stage1 = os.path.join(tmp, "stages", "stage1.json")
+    stage1 = os.path.join(sd, "stage1.json")
     subprocess.run([sys.executable, os.path.join(self_dir, "stage_1.py"),
                     "--facts", facts_path, "--stage0", stage0,
                     "--elf", elf_path, "--out-dir", tmp],
@@ -386,7 +402,7 @@ def main(argv):
     want(s1["status"] in ("ok", "partial"), "stage1 不应失败：%s" % s1.get("status"))
     want(s1.get("core") and os.path.getsize(s1["core"]) > 0, "stage1 应产出非空 core")
 
-    stage3 = os.path.join(tmp, "stage3.json")
+    stage3 = os.path.join(sd, "stage3.json")
     subprocess.run([sys.executable, os.path.join(self_dir, "stage_3.py"), facts_path,
                     "--out", stage3], check=True, stdout=subprocess.DEVNULL)
     s3 = json.load(open(stage3))
@@ -396,14 +412,23 @@ def main(argv):
     want(c0 and c0.get("has_task"), "pid 0 应登记在跑任务")
     want(c0 and c0.get("rsp_in_stack"), "pid 0 的 rsp 应落在登记栈内")
 
-    stage4 = os.path.join(tmp, "stage4.json")
+    stage4 = os.path.join(sd, "stage4.json")
     subprocess.run([sys.executable, os.path.join(self_dir, "stage_4.py"), facts_path,
                     "--out", stage4], check=True, stdout=subprocess.DEVNULL)
     s4 = json.load(open(stage4))
     want(s4["status"] == "ok", "stage4 status 应为 ok，实际 %s" % s4["status"])
     want(s4["triage"]["enabled_boxes"] == 1, "应恰好 1 个环使能")
     want(s4["triage"]["count"] == 2, "应看到 2 个环")
-    want(s4["full_decode"]["status"] == "unavailable", "全解应如实标 unavailable")
+    fd = s4.get("full_decode") or {}
+    want(fd.get("status") in ("ok", "unavailable"),
+         "全解状态应是 ok/unavailable，实际 %s" % fd.get("status"))
+    if fd.get("status") == "ok":
+        want(sum(r.get("packets", 0) for r in fd.get("rings", [])) > 0,
+             "全解应至少解出一个包")
+    else:
+        # 没接 libipt 时只能 unavailable，不能假装解过
+        want("libipt" in (fd.get("reason") or "") or "pm-pt" in (fd.get("reason") or ""),
+             "全解 unavailable 要写清是 libipt/pm-pt 的原因：%s" % fd.get("reason"))
 
     if fails:
         print("SELFTEST FAILED（产物在 %s）" % tmp)

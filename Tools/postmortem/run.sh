@@ -55,6 +55,10 @@ done
 
 [ -n "$DUMP" ] || die "缺少输入文件（--help 查看用法）"
 [ -f "$DUMP" ] || die "找不到 $DUMP"
+if [ -n "$ELF" ]; then
+    [ -f "$ELF" ] || die "找不到 --elf $ELF"
+    ELF="$(readlink -f "$ELF")"      # 绝对路径：后面要交给 addr2line / pm-dump
+fi
 
 if [ -z "$OUT" ]; then
     stem="$(basename "$DUMP")"

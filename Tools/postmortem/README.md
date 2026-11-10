@@ -16,7 +16,7 @@
 | 2 | 谁吹的哨：bbs 遗言 / 哨核 / 逐核槽位 | ✅ `pm-dump` + `stage_2.py` |
 | 1 | 虚拟视角：用 note 的 kintervals 建稀疏 core 给 gdb | ✅ `stage_1.py` + `pm-mkcore.py` |
 | 3 | 线程与栈：阶段判据、A/C 两路枚举、栈体检 | ✅ A+C（`stage_3.py`）；B 路（任务树）未支持 |
-| 4 | PT：先 triage 再按需全解 | ✅ triage（`stage_4.py`）；全解等 libipt |
+| 4 | PT：先 triage 再按需全解 | ✅ triage + 包级全解（`stage_4.py` + `pm-pt`） |
 
 设计边界（为什么不做一个大程序）：文档 §2。一句话——依赖面不重叠，
 "只想看遗言"不该被迫装 libipt。
@@ -105,13 +105,36 @@ build-postmortem/pm-dump dump.vmcore --elf kernel.elf --json facts.json
 判读矩阵（文档 §4.2）落在 `identity.verdict`：`same_file` / `same_code` /
 `tampered` / `different` / `unknown`。
 
-stage 4 的全解（libipt 解码）**当前不可用**：宿主没有 libipt 头/库。
-triage 不需要 libipt（只是读内存里的 blackbox/ctl），所以先把它做完：
+### stage 4：triage + 包级全解
+
+triage 不需要 libipt（只是读内存里的 blackbox/ctl），直接跑：
 
 ```sh
-# 看这次开机到底开没开 PT、环在哪、CTL 配了什么
-python3 -m json.tool out/<stem>/stages/stage4.json
+python3 -m json.tool out/<stem>/stages/stage4.json     # 开没开、环在哪、CTL 配了什么
 ```
+
+全解要 **libipt** —— 它不在 pacman / AUR 里，得自己构建（源码：Intel 的
+`libipt`，BSD-3-Clause）。**构建目录的绝对路径不进本仓**（宪法 §7.8 机器事实），
+配置时临时指过去：
+
+```sh
+cmake -S /path/to/libipt -B /path/to/libipt/build      # 自己的位置，别写进仓库
+cmake -S Tools/postmortem -B build-postmortem -DLIBIPT_ROOT=/path/to/libipt/build
+cmake --build build-postmortem
+```
+
+产出：
+
+```
+out/<stem>/pt/
+  ring<cpu>.tsv      idx / off / kind / ip / tsc / mtc / cr3 / cpu
+  symbols.tsv        ip → 函数名 + file:line（addr2line 批量，一次进程）
+  summary.json       每环的包数 / IP 数 / PSB 数 / OVF 数 / TSC 首尾 / 错误
+```
+
+**范围边界**：只做**包级**（TIP/FUP/TNT/PIP/TSC/MTC…），不做指令级重建 ——
+后者要 x86 解码器，是另一件事。所以它回答"panic 附近在哪些地址之间跳"，
+不回答"从入口到 panic 走了哪条指令序列"。
 
 ---
 
