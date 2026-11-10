@@ -544,8 +544,27 @@ const char* hold_owner_name(hold_owner who)
     switch (who) {
     case hold_owner::none:       return "none";
     case hold_owner::kshell_log: return "kshell_log";
+    case hold_owner::kshell_dump:return "kshell_dump";
     }
     return "?";
+}
+
+/* dump 的整卷独占标记：静态单字，只在命令/ymir 上下文读写（单线程）。 */
+static char g_dump_busy_letter = 0;
+
+char dump_busy_letter()
+{
+    return g_dump_busy_letter;
+}
+
+void dump_busy_set(char letter)
+{
+    g_dump_busy_letter = letter;
+}
+
+void dump_busy_clear()
+{
+    g_dump_busy_letter = 0;
 }
 
 mount_result mount_volume(const char* spec, char want_letter)

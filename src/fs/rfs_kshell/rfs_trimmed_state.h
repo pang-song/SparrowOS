@@ -33,9 +33,21 @@ constexpr uint32_t kMaxMountedVolumes = 4;
 enum class hold_owner : uint8_t {
     none = 0,
     kshell_log = 1,
+    kshell_dump = 2,
 };
 
 const char* hold_owner_name(hold_owner who);
+
+/* ── 整卷独占标记：dump 线程在独立线程里跑 fullmemdump ───────────────
+ * 与 hold 分开的两件事：
+ *   · hold 挡 umount（外部租约），单 owner；
+ *   · busy 挡**所有**动词（entity 是单线程契约，kshell 不能在 dump
+ *     线程持卷期间 open/write/sync 同一个 entity）。
+ * 只由 kshell / ymir 的 spawn 侧置位，dump 线程本身不碰；
+ * 收尸侧（命令上下文）负责清除。0 = 没有整卷转储在跑。 */
+char dump_busy_letter();
+void dump_busy_set(char letter);
+void dump_busy_clear();
 
 /// 一个盘符槽。字段口径见草案 §4.1；存储数组保证 kfs_blkdev / entity 的
 /// 生命周期不依赖全局构造函数。
