@@ -22,6 +22,13 @@ extern "C" phyaddr_t get_phyaddr_for_Kbss(vaddr_t vaddr);
 //   seg_hash_mask 的位 i 为 0 → 段 i 是 SHT_NOBITS（.bss），源字节无意义。
 extern kernel_identity_t g_kernel_identity;
 
+/// 内核四段在运行期的物理安置（init Phase 3a 经资产表交接；note 的
+/// kintervals[] 直接搬这四份）。下标映射见 abi/sparrowos_vmcore.h。
+extern vm_interval running_code;
+extern vm_interval running_rodata;
+extern vm_interval running_data;
+extern vm_interval running_bss;
+
 /// init 没交接时的占位（struct_bytes = 0 ⇒ kernel_identity_is_usable 为 false）
 inline bool kernel_identity_known() {
     return kernel_identity_is_usable(&g_kernel_identity);

@@ -31,6 +31,25 @@ uint32_t NVMe_Controller::cq_dorbell_read(uint32_t qid)
 {
     return doorbells[((uint32_t)qid * 2 + 1) * doorbell_stride_u32];
 }
+
+NVMe_Controller::io_counters_t NVMe_Controller::get_io_counters() const
+{
+    io_counters_t c{};
+    if (sqs != nullptr) {
+        for (uint16_t q = 0; q < sq_count; ++q) {
+            c.submit += __atomic_load_n(
+                &sqs[q].accumulated_submit_cmds_count, __ATOMIC_RELAXED);
+            c.processed += __atomic_load_n(
+                &sqs[q].accumulated_processed_cmds_count, __ATOMIC_RELAXED);
+        }
+    }
+    if (cqs != nullptr) {
+        for (uint16_t q = 0; q < cq_count; ++q) {
+            c.irq += __atomic_load_n(&cqs[q].interrupt_count, __ATOMIC_RELAXED);
+        }
+    }
+    return c;
+}
 void NVMe_Controller::msix_enable(uint32_t x2apic_id, uint16_t msix_vec, uint8_t cpu_vec)
 {
     MSIX_entry_t& entry=this->msix_table[msix_vec];

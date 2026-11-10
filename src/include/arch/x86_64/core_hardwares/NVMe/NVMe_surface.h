@@ -341,6 +341,19 @@ public:
     const NVMe::head_regs_t* get_head_regs() const    { return head_regs; }
     uint16_t                 get_sq_count() const     { return sq_count; }
     uint16_t                 get_cq_count() const     { return cq_count; }
+
+    /**
+     * 累计 I/O 计数快照（诊断只读）：Σ 各 SQ 的 submit/processed + Σ 各 CQ 的
+     * 中断次数。用于 `rfs_trimmed dump stats` 在转储前后对账——
+     * 「提交数 == 处理数」而中断数长期不动 = 完成靠伪唤醒/轮询在兜底；
+     * 两条都不动 = 队列卡死。只做 relaxed 读，不加锁，不承诺与某一毫秒共振。
+     */
+    struct io_counters_t {
+        uint64_t submit;
+        uint64_t processed;
+        uint64_t irq;
+    };
+    io_counters_t get_io_counters() const;
     /// BAR[idx] 的映射区间；idx>=6 或未映射时返回全零（vpn==0）。
     vm_interval              get_bar_interval(uint32_t idx) const {
         if (idx >= 6) { vm_interval none{}; return none; }
