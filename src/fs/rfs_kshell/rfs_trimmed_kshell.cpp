@@ -20,6 +20,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "rfs_trimmed_handles.h"
 #include "rfs_trimmed_state.h"
+#include "rfs_trimmed_dump.h"
 
 namespace {
 
@@ -118,6 +119,7 @@ enum class resolve_result : uint8_t {
     stale_handle,
     dead_volume,
     volume_gone,
+    volume_busy,
 };
 
 resolve_result resolve_handle(uint64_t h, handle_slot** out_hs,
@@ -134,6 +136,10 @@ resolve_result resolve_handle(uint64_t h, handle_slot** out_hs,
     }
     /* dead 复查在碰 FS/块对象之前；失败即把卷置 dead（草案 TR-11）。 */
     if (!volume_check_alive(vs)) return resolve_result::dead_volume;
+
+    /* dump 线程独占本卷：entity 是单线程契约，任何句柄动词都不许进。 */
+    if (dump_busy_letter() != 0 && dump_busy_letter() == vs->letter)
+        return resolve_result::volume_busy;
 
     *out_hs = hs;
     *out_vs = vs;
@@ -159,11 +165,15 @@ bool fetch_handle(exec_log_slice& out, const char* verb, const char* sel,
     case resolve_result::volume_gone:
         print_error(out, verb, sel, "volume_gone");
         return false;
+    case resolve_result::volume_busy:
+        print_error(out, verb, sel, "volume_busy",
+                    "rfs_trimmed dump is running on this volume");
+        return false;
     }
     return false;
 }
 
-/// 盘符 → 已挂载且存活的卷；否则打印 volume_gone / dead_volume。
+/// 盘符 → 已挂载且存活的卷；否则打印 volume_gone / dead_volume / volume_busy。
 bool fetch_volume(exec_log_slice& out, const char* verb, const char* sel,
                   char letter, volume_slot** vs)
 {
@@ -173,6 +183,11 @@ bool fetch_volume(exec_log_slice& out, const char* verb, const char* sel,
     }
     if (!volume_check_alive(*vs)) {
         print_error(out, verb, sel, "dead_volume");
+        return false;
+    }
+    if (dump_busy_letter() != 0 && dump_busy_letter() == (*vs)->letter) {
+        print_error(out, verb, sel, "volume_busy",
+                    "rfs_trimmed dump is running on this volume");
         return false;
     }
     return true;
@@ -1189,6 +1204,147 @@ KURD_t cmd_sync(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ── dump：整卷转储（独立线程；kshell 只负责生成/观察/收尸）─────────────
+/// `D` / `D:` 都收（dump 是唯一允许省略冒号的形式，命令要短）。
+bool parse_dump_letter(const token_t& t, char* out)
+{
+    if (t.len == 2 && t.str[1] == ':') {
+        char c = t.str[0];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c < 'A' || c > 'Z') return false;
+        *out = c;
+        return true;
+    }
+    if (t.len == 1) {
+        char c = t.str[0];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c < 'A' || c > 'Z') return false;
+        *out = c;
+        return true;
+    }
+    return false;
+}
+
+struct dump_log_ctx {
+    exec_log_slice* out;
+};
+
+void dump_log_line(void* ctx, const char* line)
+{
+    dump_log_ctx* c = static_cast<dump_log_ctx*>(ctx);
+    if (c != nullptr && c->out != nullptr)
+        c->out->print(klog::level::INFO, "dump| %s\n", line);
+}
+
+KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
+{
+    /* 每个 dump 子命令都先尝试收尸：死线程 + 卷租约 + busy 一起清。 */
+    const bool reaped = dump_reap_if_finished();
+    (void)reaped;
+
+    if (line->token_count == 3 && tok_is(line->tokens[2], "stats")) {
+        dump_stats_view sv{};
+        dump_stats(&sv);
+        if (sv.phase == dump_phase::idle && !sv.active) {
+            out.print(klog::level::INFO, "rfs_trimmed dump stats: idle (no dump)\n");
+            return KURD_t{};
+        }
+        out.print(klog::level::INFO,
+                  "rfs_trimmed dump stats: state=%s tid=%llu letter=%c "
+                  "done=%llu/%lluMiB age=%llums rc=%d\n",
+                  dump_phase_name(sv.phase), (unsigned long long)sv.tid,
+                  sv.letter != 0 ? sv.letter : '-',
+                  (unsigned long long)(sv.done_bytes >> 20),
+                  (unsigned long long)(sv.total_bytes >> 20),
+                  (unsigned long long)sv.age_ms, sv.rc);
+        out.print(klog::level::INFO,
+                  "rfs_trimmed dump stats: name=%s segs=%llu "
+                  "free_before=%lluMiB free_after=%lluMiB\n",
+                  sv.name[0] != '\0' ? sv.name : "-",
+                  (unsigned long long)sv.segs,
+                  (unsigned long long)(sv.free_before >> 8),
+                  (unsigned long long)(sv.free_after >> 8));
+        out.print(klog::level::INFO,
+                  "rfs_trimmed dump stats: nvme submit=%llu processed=%llu irq=%llu "
+                  "(delta sub=%llu proc=%llu irq=%llu)\n",
+                  (unsigned long long)sv.nvme_submit,
+                  (unsigned long long)sv.nvme_processed,
+                  (unsigned long long)sv.nvme_irq,
+                  (unsigned long long)(sv.nvme_submit - sv.nvme_submit_base),
+                  (unsigned long long)(sv.nvme_processed - sv.nvme_processed_base),
+                  (unsigned long long)(sv.nvme_irq - sv.nvme_irq_base));
+        if (sv.active && sv.phase == dump_phase::running && sv.age_ms > 5000) {
+            out.print(klog::level::WARNING,
+                      "rfs_trimmed dump stats: STALL age=%llums "
+                      "（看 nvme 三项是否还在动；不动=完成路径卡住）\n",
+                      (unsigned long long)sv.age_ms);
+        }
+        return KURD_t{};
+    }
+
+    if (line->token_count == 3 && tok_is(line->tokens[2], "log")) {
+        dump_log_ctx ctx{&out};
+        uint32_t skipped = 0;
+        const uint32_t n = dump_log_drain(&dump_log_line, &ctx, &skipped);
+        if (skipped != 0)
+            out.print(klog::level::WARNING,
+                      "rfs_trimmed dump log: ring overwrote %u lines\n",
+                      (unsigned)skipped);
+        out.print(klog::level::INFO,
+                  "rfs_trimmed dump log: %u lines (oldest first)\n", (unsigned)n);
+        /* 最后一条 dump 子命令顺手收尸（若线程已死）。 */
+        if (dump_reap_if_finished())
+            out.print(klog::level::INFO,
+                      "rfs_trimmed dump log: thread reaped, volume released\n");
+        return KURD_t{};
+    }
+
+    if (line->token_count == 3 && tok_is(line->tokens[2], "stop")) {
+        char reason[112] = {};
+        if (dump_stop(reason, sizeof(reason))) {
+            dump_stats_view sv{};
+            dump_stats(&sv);
+            out.print(klog::level::INFO,
+                      "rfs_trimmed dump stop: ok (phase=%s, volume released)\n",
+                      dump_phase_name(sv.phase));
+        } else {
+            out.print(klog::level::ERROR,
+                      "rfs_trimmed dump stop: %s\n", reason);
+        }
+        return KURD_t{};
+    }
+
+    if (line->token_count != 3) {
+        print_usage(out, "dump",
+                    "rfs_trimmed dump <X:> | dump stats | dump log | dump stop");
+        return KURD_t{};
+    }
+
+    char sel[16];
+    token_text(line->tokens[2], sel, sizeof(sel));
+    char letter = 0;
+    if (!parse_dump_letter(line->tokens[2], &letter)) {
+        print_error(out, "dump", sel, "bad_device_spec", "want letter X: or X");
+        return KURD_t{};
+    }
+
+    /* 不弹 confirm：文件名带盐（永不覆盖旧文件）、空间闸门在 open 之前，
+     * 且这条命令本身就是明确意图。保持「一条命令触发」的体感。 */
+    dump_start_result r{};
+    if (!dump_start(letter, &r)) {
+        print_error(out, "dump", sel, "refused", r.reason);
+        return KURD_t{};
+    }
+    out.print(klog::level::INFO,
+              "rfs_trimmed dump: spawned tid=%llu letter=%c free=%lluMiB "
+              "need=%lluMiB segs=%u\n"
+              "  progress: rfs_trimmed dump stats | log | stop\n",
+              (unsigned long long)r.tid, letter,
+              (unsigned long long)(r.free_blocks >> 8),
+              (unsigned long long)(r.need_blocks >> 8), (unsigned)r.segs);
+    return KURD_t{};
+}
+
 // ── 分派 ───────────────────────────────────────────────────────────────
 void print_usage_all(exec_log_slice& out)
 {
@@ -1202,11 +1358,16 @@ void print_usage_all(exec_log_slice& out)
               "  write <h> <len> [byte] | pwrite <h> <off> <len> [byte]\n"
               "  seek <h> <off> [set|cur|end]\n"
               "  trunc <h> <size> | punch <h> <off> <len>\n"
-              "  mkdir <X:path> | sync <X:>\n");
+              "  mkdir <X:path> | sync <X:>\n"
+              "  dump <X:> | dump stats | dump log | dump stop\n");
 }
 
 KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
 {
+    /* 任意 rfs_trimmed 命令都顺手收尸：dump 线程已死就释放栈 + 卷租约 +
+     * busy 标记，避免忘记跑 `dump log/stop` 时卷永远不可用。 */
+    (void)dump_reap_if_finished();
+
     if (line->token_count < 2) {
         print_usage_all(out);
         return KURD_t{};
@@ -1247,6 +1408,8 @@ KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
         return cmd_mkdir(line, out);
     } else if (tok_is(line->tokens[1], "sync")) {
         return cmd_sync(line, out);
+    } else if (tok_is(line->tokens[1], "dump")) {
+        return cmd_dump(line, out);
     } else {
         out.print(klog::level::ERROR,
                   "rfs_trimmed: unknown subcommand\n");
@@ -1257,7 +1420,8 @@ KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
 const kshell_v2_cmd_t g_rfs_trimmed_v2_command_table[] = {
     {"rfs_trimmed",
      "RavenFS test scaffold <list|vol|mount|mount_uuid|umount|open|close|"
-     "handles|stat|read|pread|write|pwrite|seek|trunc|punch|mkdir|sync>",
+     "handles|stat|read|pread|write|pwrite|seek|trunc|punch|mkdir|sync|"
+     "dump>",
      cmd_rfs_trimmed, command_risk_level_t::SAFE, false},
 };
 

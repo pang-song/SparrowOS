@@ -1086,6 +1086,24 @@ const status_view& status()
     return g_status;
 }
 
+bool target_uuid(uint8_t out[16])
+{
+    if (out == nullptr) return false;
+    load_config();
+    if (g_status.cfg.target != cfg_key::ok) return false;
+    for (uint32_t i = 0; i < 16; ++i) out[i] = g_target_uuid[i];
+    return true;
+}
+
+bool panic_target_uuid(uint8_t out[16])
+{
+    if (out == nullptr) return false;
+    load_config();
+    if (g_status.cfg.panic != cfg_key::ok) return false;
+    for (uint32_t i = 0; i < 16; ++i) out[i] = g_panic_uuid[i];
+    return true;
+}
+
 // ════════════════════════════════════════════════════════════════════
 // M4：提交 / 关机 / kglog
 // ════════════════════════════════════════════════════════════════════
@@ -1273,6 +1291,14 @@ int rfs_log_ring_guard(uint32_t body_len)
 
     if (used + span <= size) return 1;
 
+    // dump 线程在跑：日志卷零写，不做追尾 drain；环满时**丢新记录**而不是
+    // 让环覆盖旧记录（覆盖会让后端 C 游标失效，收尸后 drain 必报 ring_desync）。
+    // 正常情况下 dump 线程自己的行走私有环，这里的记录只来自 kshell/其它线程。
+    if (rfs_trimmed::dump_busy_letter() != 0) {
+        ++g_records_dropped;
+        return 0;
+    }
+
     // 追尾：先 drain 腾空间（同步；命令延迟含落盘时间，NR-03 已接受）。
     if (!drain_now()) {
         ++g_records_dropped;
@@ -1291,6 +1317,8 @@ int rfs_log_ring_guard(uint32_t body_len)
 
 void rfs_log_ring_slice_done()
 {
+    // dump 期间推迟落盘：日志卷在整个转储窗口零写（命令边界也不 drain）。
+    if (rfs_trimmed::dump_busy_letter() != 0) return;
     (void)rfs_log::drain_now();
 }
 

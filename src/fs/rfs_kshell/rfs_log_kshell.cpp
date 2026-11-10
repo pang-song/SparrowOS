@@ -58,6 +58,17 @@ void fmt_text(char* dst, uint32_t cap, const char* fmt, ...)
     dst[n] = '\0';
 }
 
+/// dump 线程在跑：任何会写日志卷的显式命令都拒绝（自动 drain 已在后端推迟）。
+bool refuse_if_dump_active(exec_log_slice& out, const char* verb)
+{
+    if (dump_busy_letter() == 0) return false;
+    out.print(klog::level::ERROR,
+              "%s: dump_running (letter=%c) — 转储期间日志卷零写；"
+              "先 `rfs_trimmed dump stop` 或等它结束\n",
+              verb, dump_busy_letter());
+    return true;
+}
+
 void print_status(exec_log_slice& out)
 {
     const status_view& s = status();
@@ -190,6 +201,7 @@ KURD_t cmd_log(const line_t* line, exec_log_slice& out)
                       "log mount: usage: log mount\n");
             return KURD_t{};
         }
+        if (refuse_if_dump_active(out, "log mount")) return KURD_t{};
         const log_state before = status().state;
         mount_now();
         print_mount_result(out, before);
@@ -202,6 +214,7 @@ KURD_t cmd_log(const line_t* line, exec_log_slice& out)
                       "log flush: usage: log flush\n");
             return KURD_t{};
         }
+        if (refuse_if_dump_active(out, "log flush")) return KURD_t{};
         print_flush_result(out, flush_now());
         return KURD_t{};
     }
@@ -218,6 +231,7 @@ KURD_t cmd_kglog(const line_t* line, exec_log_slice& out)
                   "kglog: usage: kglog [<X:><abs path>]\n");
         return KURD_t{};
     }
+    if (refuse_if_dump_active(out, "kglog")) return KURD_t{};
     const char* spec = nullptr;
     if (line->token_count == 2) {
         spec = line->tokens[1].str;
@@ -251,8 +265,8 @@ KURD_t cmd_kglog(const line_t* line, exec_log_slice& out)
 KURD_t cmd_reset(const line_t* line, exec_log_slice& out)
 {
     (void)line;
-    (void)out;   // 不经过切片：本命令不会返回主循环
 
+    if (refuse_if_dump_active(out, "reset")) return KURD_t{};
     const shutdown_result r = shutdown_finalize();
 
     char l_state[192];

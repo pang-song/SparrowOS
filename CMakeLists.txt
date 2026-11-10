@@ -208,6 +208,7 @@ add_executable(kernel.elf
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
     src/utils/vprintkv2.cpp
+    src/utils/fullmemdump.cpp     # 三世界共用执行体：kernel.elf 侧由 rfs_trimmed dump 调用
     src/utils/spdb_memdump.cpp
     src/utils/debug_tmp_ring_buff.cpp
     src/utils/exec_log_slice.cpp

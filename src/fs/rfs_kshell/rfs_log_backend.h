@@ -124,6 +124,14 @@ void mount_now();
 /// 只读状态快照（`log status` 永远可用）；调用时刷新 P/C/文件大小等运行期字段。
 const status_view& status();
 
+/**
+ * 配置里的两个目标卷 UUID（16 字节；调用时确保 boot cfg 已加载）。
+ * 返回 false = 键 absent / invalid / 全零 —— 与 §2.7 的 cfg_key 判定同一口径。
+ * 用途：`rfs_trimmed dump` 在启动前做「目标卷 != 日志卷」的硬隔离。
+ */
+bool target_uuid(uint8_t out[16]);
+bool panic_target_uuid(uint8_t out[16]);
+
 // ════════════════════════════════════════════════════════════════════
 // M4：提交 / 关机 / kglog
 // ════════════════════════════════════════════════════════════════════

@@ -443,11 +443,14 @@ const kshell_v2_help_t g_help_texts[] = {
       "rfs_trimmed punch <h> <off> <len>\n"
       "rfs_trimmed mkdir <X:path>\n"
       "rfs_trimmed sync <X:>\n"
+      "rfs_trimmed dump <X:>              # 独立线程整卷转储，立即返回\n"
+      "rfs_trimmed dump stats | log | stop\n"
       "  示例: rfs_trimmed mount nvme4n1\n"
       "  示例: rfs_trimmed open A:/m2.txt\n"
       "  示例: rfs_trimmed write 1025 4096 0x5A\n"
       "  示例: rfs_trimmed read 1025 4096\n"
-      "  示例: rfs_trimmed stat 1025",
+      "  示例: rfs_trimmed stat 1025\n"
+      "  示例: rfs_trimmed dump D:",
       "RavenFS 裁剪版核心的 kshell 测试脚手架（M2：句柄 + 读写动词）。\n"
       "  · 选择器只有两种拼法：<gendisk>（整盘）或 <gendisk>p<N>（GPT 第 N 项，N 从 1 起）；\n"
       "    不接受 :N 别名、不接受只给 p1，非法即 bad_device_spec。\n"
@@ -468,7 +471,12 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 卷可能被外部消费者（当前只有 kshell_log）持租约：此时 umount 普通/--force 都报\n"
       "    volume_held；被钉住的句柄 close 报 handle_held。vol / handles 输出带 hold= 字段。\n"
       "  · 控制器掉线后卷置 dead，动词一律报 dead_volume，只允许 umount --force 清场。\n"
+      "  · dump <X:> 在独立 kthread 里写整机 DRAM（卷根 runtime_dump_<salt>.core），\n"
+      "    启动前查可分配空闲块（不够 no_space，不建文件）；目标卷命中日志卷 UUID 直接拒绝。\n"
+      "    dump 期间本卷 volume_busy（其它动词一律拒绝），日志卷零写（drain 推迟到收尸后）；\n"
+      "    dump stats 看进度/NVMe 账，dump log 把线程私有环吐进 kshell 日志，dump stop 收尸。\n"
       "  · 需二次确认（CI 回 yes）：mount / umount / open / write / pwrite / trunc / punch；\n"
+      "    dump 不弹确认（文件名带盐、空间闸门在 open 之前；一条命令即触发）；\n"
       "    list / vol / close / handles / stat / read / pread / seek / mkdir / sync 不需要。" },
 
     // ── kshell 日志卷（rfs_log_kshell.cpp）──
