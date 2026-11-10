@@ -10,7 +10,7 @@
  * 为什么每次 append 都 open → lseek(end) → write → close：
  *   · `ravenfs_entity_t::open()` 对同一 inode 已有打开句柄返回 -RC_ERR_BUSY；
  *   · `close()` 才是 inode 的唯一提交点。短块提交 = 崩溃最多丢最后一块，
- *     也不需要在 `shutdown` 时额外处理未关闭句柄。
+ *     也不需要在 `reset` 时额外处理未关闭句柄。
  *
  * 线程契约：**只允许 kshell 线程调用**（RavenFS 是 kshell 单线程独占）。
  * 任何 IRQ / worker / subscriber 线程都不得碰本接口。

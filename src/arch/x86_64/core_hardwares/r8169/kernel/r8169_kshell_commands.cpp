@@ -249,7 +249,7 @@ bool parse_u32_dec(const token_t& t, uint32_t* out)
 //
 // 但确认机制本身不拆——只把开关收成一个编译期常量：想恢复交互审核，
 // 把这里改回 true 即可，八个调用点不用动。
-// 注意顶层 `shutdown` 仍是 DANGEROUS（走命令表的 risk_level），不受本开关影响。
+// 注意顶层 `reset` 仍是 DANGEROUS（走命令表的 risk_level），不受本开关影响。
 constexpr bool kR8169ConfirmSubcommands = false;
 
 bool confirm_r8169(const char* name)

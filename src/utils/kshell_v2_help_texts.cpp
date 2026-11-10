@@ -488,7 +488,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "    READY = 卷已按 UUID 挂载 + /sparrowOS_logs/ 就绪（失败退卷根并标 fallback）+\n"
       "    卷租约已取（hold=kshell_log）。\n"
       "  · 不提供 log umount：卷租约持有期间 rfs_trimmed umount 一律 volume_held；\n"
-      "    卸载只发生在 shutdown 收尾（后续里程碑）。\n"
+      "    卸载只发生在 reset 收尾（后续里程碑）。\n"
       "  · log status 在任何状态都可用；log mount 只读探测 + 正常挂载，不改写其他卷。" },
 
     // ── RTL8168 第一跳（r8169_kshell_commands.cpp）──

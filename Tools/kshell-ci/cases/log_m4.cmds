@@ -1,5 +1,5 @@
 # log M4 黑盒：flush 提交 / kglog 瞬时转储 / exit 租约守卫
-# 说明：shutdown 会复位整机、永不返回 kshell，因此不放进本清单；
+# 说明：reset 会复位整机、永不返回 kshell，因此不放进本清单；
 #       它由单独一轮启动 + serial.log 验收（见 Docs §7.3 / A9）。
 
 @case LOG-M4-1 前置：READY 且文件已打开
@@ -59,9 +59,9 @@
 @not path=/sparrowOS_logs/kglog.bin
 @not path=/sparrowOS_logs/kglog_explicit.bin
 
-@case LOG-M4-9 有租约时 exit 拒绝并提示 shutdown
+@case LOG-M4-9 有租约时 exit 拒绝并提示 reset
 @cmd exit
-@has refused: kshell_log holds A:; use shutdown
+@has refused: kshell_log holds A:; use reset
 @cmd log status
 @has log status: state=READY
 

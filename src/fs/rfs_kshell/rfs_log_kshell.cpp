@@ -1,15 +1,15 @@
 /**
  * rfs_log_kshell.cpp — kshell 日志命令面（M4：status / mount / flush / kglog
- *                        + shutdown + exit 守卫）
+ *                        + reset + exit 守卫）
  *
  * 契约：Docs/ravenfs/kernel_rfs_logging_requirements_draft.md 草案 §6 / §7.3。
  *   · `log status` 永远可用，是日志子系统唯一的必答命令；
  *   · `log mount` 只读探测 + 正常挂载，不破坏其他卷 → SAFE，不问确认；
  *   · `log flush` = drain + commit + reopen（§5.3，可继续记录）；
  *   · `kglog [<X:><abs>]` = 全局内核环瞬时转储（§4.2，独立落点）；
- *   · `shutdown` = drain + commit + 释放租约 + umount，然后抢屏提示并复位，
+ *   · `reset` = drain + commit + 释放租约 + umount，然后抢屏提示并复位，
  *     **绝不回到 kshell**（D13 / KR-09 / §7.3）；
- *   · 不提供 `log umount`：卸载只发生在 `shutdown` 收尾。
+ *   · 不提供 `log umount`：卸载只发生在 `reset` 收尾。
  *
  * 输出字段（稳定、供 CI 断言）：
  *   [INFO] log status: state=%s reason=%s conflict=%s
@@ -240,10 +240,15 @@ KURD_t cmd_kglog(const line_t* line, exec_log_slice& out)
 }
 
 /**
- * `shutdown`：日志收尾完成后直接抢屏 + 复位，**不返回 kshell**。
+ * `reset`：日志收尾完成后直接抢屏 + 复位，**不返回 kshell**。
  * 提示同时写串口（无屏 / CI 仍可取证）与 GOP 左上角（操作者在真机上看得到）。
+ *
+ * 命名（设计方 2026-11-10）：这条命令的终点是 x86 复位（0xCF9 → i8042 0xFE
+ * → 三重故障），不是 ACPI 关机 —— 真机与 LpVice 实测都只是复位。旧名
+ * `shutdown` 会让人以为它会断电，故改名为 `reset`；日志收尾（drain/commit/
+ * umount）不变，仍属本命令的前半段。
  */
-KURD_t cmd_shutdown(const line_t* line, exec_log_slice& out)
+KURD_t cmd_reset(const line_t* line, exec_log_slice& out)
 {
     (void)line;
     (void)out;   // 不经过切片：本命令不会返回主循环
@@ -274,7 +279,7 @@ KURD_t cmd_shutdown(const line_t* line, exec_log_slice& out)
 
     const char* lines[6];
     uint32_t n = 0;
-    lines[n++] = "SHUTDOWN: kshell log finalize";
+    lines[n++] = "RESET: kshell log finalize";
     lines[n++] = l_state;
     lines[n++] = l_file;
     if (warn) lines[n++] = l_warn;
@@ -299,9 +304,9 @@ const kshell_v2_cmd_t g_rfs_log_v2_command_table[] = {
     {"kglog",
      "Dump kernel ring to <X:>/abs (default_kglog_path when omitted)",
      cmd_kglog, command_risk_level_t::SAFE, false},
-    {"shutdown",
+    {"reset",
      "Finalize kernel log volume, then reset (never returns to kshell)",
-     cmd_shutdown, command_risk_level_t::DANGEROUS, true},
+     cmd_reset, command_risk_level_t::DANGEROUS, true},
 };
 
 } // namespace

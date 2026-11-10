@@ -20,7 +20,7 @@
  *   · M2（已落地）：状态机、卷租约、`log status` / `log mount`。
  *   · M3（已落地）：boot 内唯一的 `kshell_log_<salt>.txt`、句柄钉、原始环
  *     P/C 游标、文本 drain。文件内容全部是可读文本（§4.1/KR-06）。
- *   · M4（本文件）：`log flush`（drain + commit + reopen）、`shutdown`
+ *   · M4（本文件）：`log flush`（drain + commit + reopen）、`reset`
  *     （drain + commit + 释放句柄钉 / 卷租约 + umount）、`exit` 租约守卫、
  *     `kglog` 瞬时原始转储 + 全局 `default_kglog_path`（§4.2 / §5.3 / §7.3）。
  *
@@ -165,7 +165,7 @@ struct kglog_result {
 flush_result flush_now();
 
 /**
- * `shutdown` 的日志收尾（KR-09 / §7.3）：drain（READY）→ commit（close，
+ * `reset` 的日志收尾（KR-09 / §7.3）：drain（READY）→ commit（close，
  * 不 reopen）→ 释放句柄钉 → 释放卷租约 → umount。非 READY 时跳过 drain，
  * 但**仍释放已持有的租约 / 句柄并卸载**（否则 exit 守卫会永久锁死）。
  * 成功后状态归 DISABLED（本 boot 内唯一出口）。
@@ -187,7 +187,7 @@ extern char* default_kglog_path;
 
 /**
  * `exit` 守卫（KR-22）：日志卷仍持租约时返回盘符，否则返回 0。
- * kshell 主循环看到非 0 → 拒绝退出并提示 `shutdown`。
+ * kshell 主循环看到非 0 → 拒绝退出并提示 `reset`。
  */
 int lease_letter();
 

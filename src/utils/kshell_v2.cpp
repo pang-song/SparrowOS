@@ -173,7 +173,7 @@ void* kshell_v2::main_loop(void* arg)
         // ── 内建退出 + 日志卷租约守卫（KR-22 / §7.6）──
         //   租约还挂着时不允许线程先死：否则卷永远是被钉住的、句柄的 inode
         //   停在未提交状态，`nvme offline/shutdown` 也会被 fs_mounted 拒绝。
-        //   唯一出口是 `shutdown`（它先 drain+commit+umount，再复位）。
+        //   唯一出口是 `reset`（它先 drain+commit+umount，再复位）。
         if (token_is(s_line.tokens[0], "exit"))
         {
 #ifdef KERNEL_MODE
@@ -183,7 +183,7 @@ void* kshell_v2::main_loop(void* arg)
             {
                 s_slice->reset(s_ring->get_soul()->accumulate_record_count);
                 s_slice->print(klog::level::WARNING,
-                               "refused: kshell_log holds %c:; use shutdown\n",
+                               "refused: kshell_log holds %c:; use reset\n",
                                (char)lease);
                 commit_and_emit();
                 continue;

@@ -7,7 +7,7 @@
  *   ③ mount_volume_by_uuid()（唯一一份按 UUID 找卷实现，KR-23）
  *   ④ 实际 SB UUID 复查（第二道闸，防配置与盘面漂移）
  *   ⑤ 建 /sparrowOS_logs/（失败退卷根 + dir_fallback）
- *   ⑥ volume_hold(kshell_log)（KR-20：shutdown 之前 umount 一律被拒）
+ *   ⑥ volume_hold(kshell_log)（KR-20：reset 之前 umount 一律被拒）
  *   ⑦ 建 / 开 `kshell_log_<salt>.txt` + 句柄钉（M3，KR-05/KR-21）
  *   ⑧ `C = P`（只记录就绪之后的记录）
  *
