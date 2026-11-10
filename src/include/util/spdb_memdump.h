@@ -50,7 +50,7 @@ struct spdb_md_request {
     uint8_t                       dst_mac[6] = {};
     uint8_t                       src_mac[6] = {};
     uint32_t                      session = 0;      ///< 0 = 引擎用 now_us 生成
-    uint32_t                      burst = 0;        ///< 0 = 16
+    uint32_t                      burst = 0;        ///< 0 = spdb_md_window
     uint64_t                      limit_bytes = 0;  ///< 0 = 全部可 dump RAM
     /**
      * 提议的数据帧 L2 载荷（不含 14 B 以太头），**必填**。
@@ -96,9 +96,15 @@ struct spdb_md_platform {
     void (*log)(void* ctx, const char* fmt, ...) = nullptr;
 };
 
-/// 引擎占用的帧缓冲：16 个数据窗口 + 1 个控制帧。由引擎静态持有（BSS）。
-constexpr uint32_t spdb_md_window = 16;
-constexpr uint32_t spdb_md_ctrl_slot = 16;
+/// 引擎占用的帧缓冲：N 个数据窗口 + 1 个控制帧。由引擎静态持有（BSS）。
+///
+/// 为什么是 64：SACK 只有 64 位（`sack_base + 63` 是协议能表态的最远一帧，
+/// 见 `resend_missing()` 的夹取），窗口超过 64 之后"补洞"和"对账"就落不到
+/// 同一个范围里 —— 64 是这套协议不改线上 ABI 的前提下的**上限**。
+/// 2026-11-10 由 16 提到 64：4K 分片下 burst 16 每批只带 64 KiB，而每批要
+/// 停一次等 checkpoint/ACK；实机 4K 轮被压在 0.1–1.2 MB/s，瓶颈不在链路。
+constexpr uint32_t spdb_md_window = 64;
+constexpr uint32_t spdb_md_ctrl_slot = spdb_md_window;
 
 /**
  * 跑一轮完整的内存转储。

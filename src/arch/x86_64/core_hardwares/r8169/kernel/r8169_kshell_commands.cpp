@@ -1256,9 +1256,10 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
                   "（提议的数据帧 L2 载荷，例如 4000 / 9000）\n");
         return KURD_t{};
     }
-    if (burst == 0 || burst > 16) {
+    if (burst == 0 || burst > r8169::kernel::dump_max_burst()) {
         out.print(klog::level::ERROR,
-                  "[ERROR] r8169 dump mem: burst 1..16\n");
+                  "[ERROR] r8169 dump mem: burst 1..%u\n",
+                  (unsigned)r8169::kernel::dump_max_burst());
         return KURD_t{};
     }
     if (l2_propose < spdb::md::kMinL2Payload ||

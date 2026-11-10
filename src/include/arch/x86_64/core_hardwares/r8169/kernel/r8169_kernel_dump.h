@@ -32,7 +32,7 @@ namespace kernel {
  * 前置：`online` 完全体就绪（board / rx_worker / msix armed / tx ready）。
  *
  * @param dst_mac       接收端 MAC
- * @param burst         每批帧数（0 = 16；上限 16）
+ * @param burst         每批帧数（0 = 引擎窗口；合法 1..`dump_max_burst()`）
  * @param limit_bytes   0 = 全部可 dump RAM；非 0 = 只发前 N 字节（调试）
  * @param l2_propose    提议的数据帧 L2 载荷（不含 14 B 以太头；**必填**）。
  *                      实际帧长由接收端在 probe_ack 里点头，引擎按
@@ -46,6 +46,10 @@ namespace kernel {
 loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
                       uint32_t burst, uint64_t limit_bytes,
                       uint32_t l2_propose, bool merge);
+
+/// burst 的合法上界 = 引擎窗口 `spdb_md_window`（协议侧是 SACK 的 64 位）。
+/// 由实现文件从 `util/spdb_memdump.h` 取，命令层不再抄第二处硬编码。
+uint32_t dump_max_burst();
 
 /// 叫停并收尸（幂等）。未启动时返回 0。
 loc_code_t dump_stop(platform& plat);

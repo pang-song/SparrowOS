@@ -51,7 +51,7 @@ inline uint32_t segs_per_frame(uint32_t data_bytes)
     return (n != 0) ? n : 1u;
 }
 
-/// 16 个数据窗口 + 1 个控制帧。控制帧要装下 meta 的区间表，所以也按协议上限开。
+/// N 个数据窗口 + 1 个控制帧。控制帧要装下 meta 的区间表，所以也按协议上限开。
 alignas(64) uint8_t g_data[spdb_md_window][kFrameBytes];
 alignas(64) uint8_t g_ctrl[kFrameBytes];
 

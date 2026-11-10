@@ -451,6 +451,8 @@ bool dump_active() { return g_tid != 0; }
 
 uint64_t dump_tid() { return g_tid; }
 
+uint32_t dump_max_burst() { return spdb_md_window; }
+
 loc_code_t dump_start(platform& plat, const uint8_t dst_mac[6],
                       uint32_t burst, uint64_t limit_bytes,
                       uint32_t l2_propose, bool merge)
