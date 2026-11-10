@@ -71,12 +71,46 @@ struct fullmemdump_info_t {
     const char*       dir_path;     ///< 只接受 NULL/""/"/"（trimmed 无 mkdir）
     char*             name;         ///< 非空 = 指定名（≤40B）；空 = 函数合成
     const char*       name_prefix;  ///< name 为空时的前缀（null/空 → "memdump"）
+    /**
+     * name 为空时的后缀（含点，null/空 → ".vmcore"）。
+     * 只影响自动名；调用方给了 name 就完全不动它。runtime_dump 用 ".core"。
+     */
+    const char*       name_suffix;
     vaddr_t           phyaddr_access_window_base; ///< PA→VA 基址（三世界各自的主窗口）
     ravenfs_entity_t* fs;           ///< 已挂载卷（借入；函数不析构）
     const void*       notes;        ///< 可选：已拼好的 ELF note 字节流
     uint64_t          notes_bytes;  ///< notes 字节数（0 = 不带调用方 notes）
     fmd_time_fn       time_fn;      ///< 唯一时间入口（null → 时间字段置 0）
     SparrowOS_note_struct_t* os_note; ///< 调用方预填静态部分；时间/字节数由本函数回填
+
+    /* ── 可选出口（null = 保持旧行为）──────────────────────────────
+     * 独立线程调用时，平台日志/进度/停止都必须由调用方接管：
+     * engine 不再依赖"当前线程恰好能被 klog / 命令切片看见"。
+     */
+    /// 每行完整日志（已格式化、不含换行）。null → 仍走 rfs::platform_log。
+    void (*log_line)(void* ctx, const char* line);
+    void* log_ctx;
+    /// 数据段写进度的低频心跳（每个 1 MiB 分片一次）。null = 不报告。
+    void (*progress)(void* ctx, uint64_t done, uint64_t total);
+    void* progress_ctx;
+    /// 非 null 时每个 1 MiB 分片前读一次；非 0 → 收尾并返回 -RC_ERR_STATE
+    /// （文件已 close+sync，note 未写 = 不算完成；调用方按自己的 stop 旗标判 cancelled）。
+    const uint64_t* stop;
 };
+
+/// 段筛选 + 总额测量（与 fullmemdump 内部同一判据，给"写盘前空间闸门"用）。
+struct fullmemdump_measure_t {
+    uint32_t segs;          ///< 实际会写出的 PT_LOAD 数
+    uint64_t data_bytes;    ///< Σ 可 dump 段字节（= note.all_dump_bytes_count）
+    uint64_t top;           ///< 段表最大物理终点
+    uint64_t skipped;       ///< 视图里被跳过（非 RAM / 空段）的条目数
+};
+
+/**
+ * 只做段筛选与计数，不碰盘、不分配。纯函数，可在任何世界调用。
+ * 判据与 fullmemdump() 共用 mem_type_is_dumpable_ram()，不得另立标准。
+ */
+void fullmemdump_measure(const phymem_segment* view, uint64_t count,
+                         fullmemdump_measure_t* out);
 
 int fullmemdump(fullmemdump_info_t* pkt);

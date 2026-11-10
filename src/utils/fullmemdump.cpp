@@ -27,6 +27,10 @@
 
 #include <ravenfs/rc.hpp>
 
+#include "log/vprintkv2.h"   // 调用方给了 log_line 时，行格式化在本文件完成
+
+#include <stdarg.h>
+
 /* ════════════════════════════════════════════════════════════════════
  * fullmemdump —— 整机物理 DRAM → 与 QEMU `.vmcore` 同构的 ELF core
  *
@@ -258,6 +262,38 @@ inline const uint8_t* fmd_pa_ptr(vaddr_t base, uint64_t pa)
 
 char g_fmd_name[fmd_name_cap + 1];   ///< 自动名缓冲（单线程世界，静态足够）
 
+/**
+ * 唯一日志出口：调用方给了 log_line 就交给它（独立线程自带文本环），
+ * 否则维持旧行为走平台日志。行在本文件格式化一次，下游只搬运。
+ */
+void fmd_log(fullmemdump_info_t* pkt, const char* fmt, ...)
+{
+    if (pkt != nullptr && pkt->log_line != nullptr) {
+        char line[192];
+        va_list ap;
+        va_start(ap, fmt);
+        const uint64_t packed = klog::vprintkv2(fmt, ap, line, sizeof(line));
+        va_end(ap);
+        uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
+        if (n >= sizeof(line)) n = (uint32_t)sizeof(line) - 1;
+        line[n] = '\0';
+        pkt->log_line(pkt->log_ctx, line);
+        return;
+    }
+
+    va_list ap;
+    va_start(ap, fmt);
+    /* platform_log 自己的格式串是可变参数入口：这里用 vprintkv2 先落成一行，
+     * 再交给平台，避免把 va_list 继续往下传（平台钩子只有 printf 形态）。 */
+    char line[192];
+    const uint64_t packed = klog::vprintkv2(fmt, ap, line, sizeof(line));
+    va_end(ap);
+    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
+    if (n >= sizeof(line)) n = (uint32_t)sizeof(line) - 1;
+    line[n] = '\0';
+    rfs::platform_log("%s", line);
+}
+
 struct fmd_salt_mix {
     uint64_t tsc;
     uint64_t segs;
@@ -292,21 +328,20 @@ uint32_t fmd_strlen(const char* s)
  *   "sparrowOS_full_mem"（18）→ 14 hex → 40B
  * @return 0 = 前缀太长（放不下 8 位盐 + 后缀）
  */
-uint32_t fmd_name_hex_digits(const char* prefix)
+uint32_t fmd_name_hex_digits(const char* prefix, const char* suffix)
 {
     const uint32_t plen = fmd_strlen(prefix);
-    constexpr uint32_t suffix_len = 7;   /* ".vmcore" */
+    const uint32_t slen = fmd_strlen(suffix);
     constexpr uint32_t min_hex    = 8;
-    if (plen + 1 + min_hex + suffix_len > fmd_name_cap) return 0;
-    uint32_t hex = fmd_name_cap - plen - 1 - suffix_len;
+    if (plen + 1 + min_hex + slen > fmd_name_cap) return 0;
+    uint32_t hex = fmd_name_cap - plen - 1 - slen;
     if (hex > 16) hex = 16;
     return hex;
 }
 
 void fmd_make_name(uint64_t salt, const char* prefix, uint32_t hex_digits,
-                   char out[fmd_name_cap + 1])
+                   const char* suffix, char out[fmd_name_cap + 1])
 {
-    static const char suffix[] = ".vmcore";
     uint32_t n = 0;
     while (prefix[n] != '\0') { out[n] = prefix[n]; ++n; }
     out[n++] = '_';
@@ -317,8 +352,9 @@ void fmd_make_name(uint64_t salt, const char* prefix, uint32_t hex_digits,
     for (uint32_t i = 0; i < hex_digits; ++i) out[n + i] = hex[skip + i];
     n += hex_digits;
 
-    for (uint32_t i = 0; i < 7; ++i) out[n + i] = suffix[i];
-    n += 7;
+    const uint32_t slen = fmd_strlen(suffix);
+    for (uint32_t i = 0; i < slen; ++i) out[n + i] = suffix[i];
+    n += slen;
     out[n] = '\0';
 }
 
@@ -332,22 +368,44 @@ bool fmd_pwrite(ravenfs_entity_t* fs, living_file_t f,
 
 } // namespace
 
+void fullmemdump_measure(const phymem_segment* view, uint64_t count,
+                         fullmemdump_measure_t* out)
+{
+    if (out == nullptr) return;
+    *out = fullmemdump_measure_t{};
+    if (view == nullptr) return;
+
+    for (uint64_t i = 0; i < count; ++i) {
+        const phymem_segment& s = view[i];
+        if (!fmd_ram_type(s.type) || s.size == 0) { ++out->skipped; continue; }
+        if (s.start > ~0ULL - s.size || out->data_bytes > ~0ULL - s.size) {
+            /* 溢出：与 fullmemdump 内部同一判据 —— 交给调用方拒绝，不在这里猜。 */
+            ++out->skipped;
+            continue;
+        }
+        ++out->segs;
+        out->data_bytes += s.size;
+        const uint64_t end = s.start + s.size;
+        if (end > out->top) out->top = end;
+    }
+}
+
 int fullmemdump(fullmemdump_info_t* pkt)
 {
     if (pkt == nullptr || pkt->fs == nullptr || pkt->pure_view == nullptr ||
         pkt->segs_count == 0) {
-        rfs::platform_log("fullmemdump: 参数非法");
+        fmd_log(pkt, "fullmemdump: 参数非法");
         return -RC_ERR_STATE;
     }
     if (pkt->notes == nullptr && pkt->notes_bytes != 0) {
-        rfs::platform_log("fullmemdump: notes 为空但长度=%lu",
+        fmd_log(pkt, "fullmemdump: notes 为空但长度=%lu",
                           (unsigned long)pkt->notes_bytes);
         return -RC_ERR_STATE;
     }
     if (pkt->dir_path != nullptr && pkt->dir_path[0] != '\0') {
         const char* d = pkt->dir_path;
         if (!(d[0] == '/' && d[1] == '\0')) {
-            rfs::platform_log("fullmemdump: dir_path=%s 不支持（trimmed 只有根目录）", d);
+            fmd_log(pkt, "fullmemdump: dir_path=%s 不支持（trimmed 只有根目录）", d);
             return -RC_ERR_NOT_SUPPORTED;
         }
     }
@@ -361,11 +419,11 @@ int fullmemdump(fullmemdump_info_t* pkt)
         const phymem_segment& s = pkt->pure_view[i];
         if (!fmd_ram_type(s.type) || s.size == 0) { ++skipped; continue; }
         if (s.start > ~0ULL - s.size) {
-            rfs::platform_log("fullmemdump: seg[%lu] 地址溢出", (unsigned long)i);
+            fmd_log(pkt, "fullmemdump: seg[%lu] 地址溢出", (unsigned long)i);
             return -RC_ERR_STATE;
         }
         if (data_bytes > ~0ULL - s.size) {
-            rfs::platform_log("fullmemdump: 总字节溢出");
+            fmd_log(pkt, "fullmemdump: 总字节溢出");
             return -RC_ERR_STATE;
         }
         const uint64_t end = s.start + s.size;
@@ -374,11 +432,11 @@ int fullmemdump(fullmemdump_info_t* pkt)
         if (end > top) top = end;
     }
     if (nsegs == 0) {
-        rfs::platform_log("fullmemdump: 没有可 dump 的 RAM 段");
+        fmd_log(pkt, "fullmemdump: 没有可 dump 的 RAM 段");
         return -RC_ERR_STATE;
     }
     if ((uint64_t)nsegs + 1 > 0xFFFF) {
-        rfs::platform_log("fullmemdump: 段数 %u 超过 e_phnum 上限", (unsigned)nsegs);
+        fmd_log(pkt, "fullmemdump: 段数 %u 超过 e_phnum 上限", (unsigned)nsegs);
         return -RC_ERR_STATE;
     }
 
@@ -394,7 +452,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
     const uint64_t note_total = caller_pad + fmd_note_raw_bytes;
     const uint64_t data_off = note_off + note_total;
     if (data_bytes > (uint64_t)INT64_MAX - data_off) {
-        rfs::platform_log("fullmemdump: dump 超过 INT64_MAX");
+        fmd_log(pkt, "fullmemdump: dump 超过 INT64_MAX");
         return -RC_ERR_STATE;
     }
     const uint64_t total_bytes = data_off + data_bytes;
@@ -404,11 +462,14 @@ int fullmemdump(fullmemdump_info_t* pkt)
     char* name = caller_named ? pkt->name : g_fmd_name;
     const char* prefix = (pkt->name_prefix != nullptr && pkt->name_prefix[0] != '\0')
                              ? pkt->name_prefix : "memdump";
+    const char* suffix = (pkt->name_suffix != nullptr && pkt->name_suffix[0] != '\0')
+                             ? pkt->name_suffix : ".vmcore";
     uint32_t name_hex = 0;
     if (!caller_named) {
-        name_hex = fmd_name_hex_digits(prefix);
+        name_hex = fmd_name_hex_digits(prefix, suffix);
         if (name_hex == 0) {
-            rfs::platform_log("fullmemdump: 名字前缀太长 prefix=%s", prefix);
+            fmd_log(pkt, "fullmemdump: 名字前缀+后缀太长 prefix=%s suffix=%s",
+                    prefix, suffix);
             return -RC_ERR_NAME_LEN;
         }
     }
@@ -416,7 +477,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
         uint32_t n = 0;
         while (name[n] != '\0') ++n;
         if (n > fmd_name_cap) {
-            rfs::platform_log("fullmemdump: 指定名超过 %uB", (unsigned)fmd_name_cap);
+            fmd_log(pkt, "fullmemdump: 指定名超过 %uB", (unsigned)fmd_name_cap);
             return -RC_ERR_NAME_LEN;
         }
         const uint32_t p = (name[0] == '/') ? 1u : 0u;
@@ -432,16 +493,16 @@ int fullmemdump(fullmemdump_info_t* pkt)
     for (uint32_t attempt = 0; attempt < attempts; ++attempt) {
         if (!caller_named)
             fmd_make_name(fmd_salt(nsegs, data_bytes, top, attempt),
-                          prefix, name_hex, g_fmd_name);
+                          prefix, name_hex, suffix, g_fmd_name);
 
         f = pkt->fs->open(name);
         if (!f.valid()) {
-            rfs::platform_log("fullmemdump: open(%s) 失败 err=%d", name, f.err);
+            fmd_log(pkt, "fullmemdump: open(%s) 失败 err=%d", name, f.err);
             return (f.err < 0) ? f.err : -RC_ERR_STATE;
         }
         const int64_t sz = pkt->fs->lseek(f, 0, ravenfs_entity_t::seek_end);
         if (sz < 0) {
-            rfs::platform_log("fullmemdump: lseek(%s) 失败 rc=%ld", name, (long)sz);
+            fmd_log(pkt, "fullmemdump: lseek(%s) 失败 rc=%ld", name, (long)sz);
             (void)pkt->fs->close(f);
             return (int)sz;
         }
@@ -449,38 +510,38 @@ int fullmemdump(fullmemdump_info_t* pkt)
 
         const int crc = pkt->fs->close(f);
         if (crc != 0) {
-            rfs::platform_log("fullmemdump: close(%s) 失败 rc=%d", name, crc);
+            fmd_log(pkt, "fullmemdump: close(%s) 失败 rc=%d", name, crc);
             return (crc < 0) ? crc : -RC_ERR_IO;
         }
         if (caller_named) {
-            rfs::platform_log("fullmemdump: 指定名已存在 name=%s size=%ld",
+            fmd_log(pkt, "fullmemdump: 指定名已存在 name=%s size=%ld",
                               name, (long)sz);
             return -RC_ERR_EXIST;
         }
-        rfs::platform_log("fullmemdump: 名字冲突 name=%s size=%ld（%u/%u）",
+        fmd_log(pkt, "fullmemdump: 名字冲突 name=%s size=%ld（%u/%u）",
                           name, (long)sz, attempt + 1, fmd_name_attempts);
     }
     if (!adopted) {
-        rfs::platform_log("fullmemdump: %u 次仍撞上旧文件，放弃", fmd_name_attempts);
+        fmd_log(pkt, "fullmemdump: %u 次仍撞上旧文件，放弃", fmd_name_attempts);
         return -RC_ERR_EXIST;
     }
     if (!caller_named) pkt->name = g_fmd_name;   /* 回填选中名，便于调用方打日志 */
 
     int rc = pkt->fs->truncate(f, 0);
     if (rc != 0) {
-        rfs::platform_log("fullmemdump: truncate(0) 失败 rc=%d", rc);
+        fmd_log(pkt, "fullmemdump: truncate(0) 失败 rc=%d", rc);
         (void)pkt->fs->close(f);
         return (rc < 0) ? rc : -RC_ERR_STATE;
     }
 
     auto close_fail = [&](int code, const char* what) -> int {
         (void)pkt->fs->close(f);
-        rfs::platform_log("fullmemdump: %s 失败 code=%d（文件保留，note 未写=不算完成）",
+        fmd_log(pkt, "fullmemdump: %s 失败 code=%d（文件保留，note 未写=不算完成）",
                           what, code);
         return code;
     };
 
-    rfs::platform_log("fullmemdump: begin name=%s keep=%u skip=%lu data=%lu MiB "
+    fmd_log(pkt, "fullmemdump: begin name=%s keep=%u skip=%lu data=%lu MiB "
                       "top=0x%lx phnum=%u",
                       name, (unsigned)nsegs, (unsigned long)skipped,
                       (unsigned long)(data_bytes >> 20), (unsigned long)top,
@@ -490,7 +551,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
         for (uint64_t i = 0; i < pkt->segs_count; ++i) {
             const phymem_segment& s = pkt->pure_view[i];
             if (!fmd_ram_type(s.type) || s.size == 0) continue;
-            rfs::platform_log("fullmemdump: seg[%u] pa=0x%lx len=0x%lx type=%s",
+            fmd_log(pkt, "fullmemdump: seg[%u] pa=0x%lx len=0x%lx type=%s",
                               (unsigned)k, (unsigned long)s.start,
                               (unsigned long)s.size, fmd_type_name(s.type));
             ++k;
@@ -596,19 +657,33 @@ int fullmemdump(fullmemdump_info_t* pkt)
         const uint8_t* src = fmd_pa_ptr(pkt->phyaddr_access_window_base, s.start);
         uint64_t done = 0;
         while (done < s.size) {
+            /* 独立线程的停止点：1 MiB 粒度足够（一次 pwrite 的实耗）。 */
+            if (pkt->stop != nullptr &&
+                __atomic_load_n(const_cast<uint64_t*>(pkt->stop),
+                                __ATOMIC_RELAXED) != 0) {
+                fmd_log(pkt, "fullmemdump: stop requested after %lu MiB"
+                             "（文件保留，note 未写=不算完成）",
+                        (unsigned long)(done_total >> 20));
+                (void)pkt->fs->close(f);
+                (void)pkt->fs->sync();
+                return -RC_ERR_STATE;
+            }
+
             uint64_t chunk = s.size - done;
             if (chunk > fmd_chunk_bytes) chunk = fmd_chunk_bytes;
 
             if (!fmd_pwrite(pkt->fs, f, src + done, chunk, off + done)) {
-                rfs::platform_log("fullmemdump: 段 pa=0x%lx 写失败 off=0x%lx",
+                fmd_log(pkt, "fullmemdump: 段 pa=0x%lx 写失败 off=0x%lx",
                                   (unsigned long)s.start,
                                   (unsigned long)(off + done));
                 return close_fail(-RC_ERR_IO, "写段数据");
             }
             done += chunk;
             done_total += chunk;
+            if (pkt->progress != nullptr)
+                pkt->progress(pkt->progress_ctx, done_total, data_bytes);
             if (done_total >= next_log || done_total == data_bytes) {
-                rfs::platform_log("fullmemdump: progress %lu/%lu MiB",
+                fmd_log(pkt, "fullmemdump: progress %lu/%lu MiB",
                                   (unsigned long)(done_total >> 20),
                                   (unsigned long)(data_bytes >> 20));
                 next_log += fmd_progress_bytes;
@@ -665,7 +740,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
                 *p++ = k_digits[nd.kernel_id.build_id[i] & 0xF];
             }
             *p = '\0';
-            rfs::platform_log("fullmemdump: note v2 descsz=%u build_id=%s segs=%u/4 usable=%s",
+            fmd_log(pkt, "fullmemdump: note v2 descsz=%u build_id=%s segs=%u/4 usable=%s",
                               (unsigned)fmd_note_desc_bytes,
                               (n != 0) ? hex : "(none)",
                               (unsigned)__builtin_popcount(nd.kernel_id.seg_hash_mask),
@@ -676,16 +751,16 @@ int fullmemdump(fullmemdump_info_t* pkt)
     /* ── 8. 提交：close = inode 唯一提交点；sync = 位图 → fr → SB ── */
     rc = pkt->fs->close(f);
     if (rc != 0) {
-        rfs::platform_log("fullmemdump: close 失败 rc=%d", rc);
+        fmd_log(pkt, "fullmemdump: close 失败 rc=%d", rc);
         return (rc < 0) ? rc : -RC_ERR_IO;
     }
     rc = pkt->fs->sync();
     if (rc != 0) {
-        rfs::platform_log("fullmemdump: sync 失败 rc=%d", rc);
+        fmd_log(pkt, "fullmemdump: sync 失败 rc=%d", rc);
         return (rc < 0) ? rc : -RC_ERR_IO;
     }
 
-    rfs::platform_log("fullmemdump: persisted name=%s size=%lu segs=%u top=0x%lx "
+    fmd_log(pkt, "fullmemdump: persisted name=%s size=%lu segs=%u top=0x%lx "
                       "dump_start_s=%lu start_ns=%lu end_ns=%lu dump_end_s=%lu",
                       name, (unsigned long)total_bytes, (unsigned)nsegs,
                       (unsigned long)top,
