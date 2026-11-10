@@ -51,6 +51,22 @@ public:
     blk_allocator(const blk_allocator&) = delete;
     blk_allocator& operator=(const blk_allocator&) = delete;
 
+    /// 可分配区的空间账（只读观察口；与 alloc_soft / alloc_aligned 的扫描范围同口径）。
+    struct space {
+        uint64_t data_start;   ///< 可分配区首块（含）
+        uint64_t data_end;     ///< 可分配区尾块（开）
+        uint64_t free_blocks;  ///< [data_start, data_end) 内空闲块数
+        uint64_t largest_run;  ///< 同区间内最长连续空闲 run（块）
+    };
+
+    /**
+     * 扫全卷位图，统计可分配区的空闲总量与最大连续区间。
+     * 会先把 dirty 窗落盘（不这样做，盘面位图就不是权威账）。
+     * 成本：32 GiB 卷 = 256 个 4K 窗 = 1 MiB 位图读，几十毫秒。
+     * @return RC_OK / RC_ERR_STATE / RC_ERR_IO
+     */
+    int space_scan(space* out);
+
     /// boot 后调用：绑定 mount 并推导 hint = 数据区首块。先 shutdown，幂等。
     bool init(mount* m);
 

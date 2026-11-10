@@ -168,9 +168,20 @@ public:
      * 全卷落盘：脏 block 位图 → inode 数据面 fr 快照 → SB(crc) → dev->flush()。
      * 文件 inode 由 close 提交（析构会在 sync 前替未 close 的句柄做同样的事）；
      * sync 本身不遍历句柄。已完成的操作（写入返回成功）不依赖本调用；本调用
-     * 只保证“分配器账本与超级块”在盘面上自洽。
+     * 只保证"分配器账本与超级块"在盘面上自洽。
      */
     int sync();
+
+    /// 卷空间账（只读）：可分配区范围 / 空闲块 / 最大连续空闲 run。
+    /// 与写路径的分配器同口径；会先把 dirty 位图窗落盘。
+    /// @return 0 = 成功；负数 = -RC_ERR_*
+    struct space_info_t {
+        uint64_t data_start;   ///< 可分配区首块（含）
+        uint64_t data_end;     ///< 可分配区尾块（开）
+        uint64_t free_blocks;  ///< 空闲块数
+        uint64_t largest_run;  ///< 最长连续空闲 run（块）
+    };
+    int space_info(space_info_t* out);
 
 private:
     /**

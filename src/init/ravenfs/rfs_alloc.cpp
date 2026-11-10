@@ -120,6 +120,48 @@ int blk_allocator::sync()
     return RC_OK;
 }
 
+int blk_allocator::space_scan(space* out)
+{
+    if (m_ == nullptr || out == nullptr) return RC_ERR_STATE;
+    *out = space{};
+    out->data_start = data_start_;
+    out->data_end   = data_end_;
+    if (data_start_ >= data_end_) return RC_OK;
+
+    /* 先把 dirty 窗落盘：盘面位图才是权威账，扫内存残留会少算他处已占块。 */
+    const int src = sync();
+    if (src != RC_OK) return src;
+
+    uint64_t free_blocks = 0;
+    uint64_t run = 0;
+    uint64_t largest = 0;
+
+    uint64_t i = data_start_;
+    while (i < data_end_) {
+        const uint64_t win  = i / bitmap_window_bits;
+        const uint64_t woff = win * bitmap_window_bits;
+        const uint64_t seg_end = min_u64(data_end_, woff + bitmap_window_bits);
+        if (!load_window(win)) return RC_ERR_IO;
+
+        for (uint64_t p = i; p < seg_end; ++p) {
+            const uint64_t lp = p - woff;
+            const bool used = ((win_[lp >> 3] >> (lp & 7)) & 1u) != 0;
+            if (used) {
+                run = 0;
+            } else {
+                ++free_blocks;
+                ++run;
+                if (run > largest) largest = run;
+            }
+        }
+        i = seg_end;
+    }
+
+    out->free_blocks = free_blocks;
+    out->largest_run = largest;
+    return RC_OK;
+}
+
 /**
  * 在 [from, to) 内找首个长度 ≥ need 且起点按 align（块）对齐的连续空闲 run
  * （不落窗、不标位）。align == 1 即旧的“任意位置”语义。

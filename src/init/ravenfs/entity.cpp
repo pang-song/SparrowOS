@@ -414,3 +414,18 @@ int ravenfs_entity_t::sync()
 
     return 0;
 }
+
+int ravenfs_entity_t::space_info(space_info_t* out)
+{
+    if (mnt_ == nullptr || out == nullptr) return -RC_ERR_STATE;
+
+    rfs::blk_allocator::space sp{};
+    const int rc = mnt_->blk_alloc_.space_scan(&sp);
+    if (rc != RC_OK) return -rc;
+
+    out->data_start  = sp.data_start;
+    out->data_end    = sp.data_end;
+    out->free_blocks = sp.free_blocks;
+    out->largest_run = sp.largest_run;
+    return 0;
+}
