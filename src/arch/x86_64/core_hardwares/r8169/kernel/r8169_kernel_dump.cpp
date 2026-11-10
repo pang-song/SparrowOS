@@ -52,7 +52,7 @@ namespace {
 
 constexpr uint64_t kDumpReapBudgetUs = 2000ull * 1000ull;
 constexpr uint64_t kDumpReapPollUs = 1000ull;
-constexpr uint32_t kDumpSlots = spdb_md_ctrl_slot + 1;   // 16 数据 + 1 控制
+constexpr uint32_t kDumpSlots = spdb_md_ctrl_slot + 1;   // N 数据 + 1 控制
 
 uint64_t g_tid = 0;
 tx_cookie g_cookie[kDumpSlots];
