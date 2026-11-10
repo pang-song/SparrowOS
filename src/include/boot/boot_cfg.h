@@ -108,9 +108,10 @@ constexpr uint32_t BOOT_CFG_PATH_STR_MAX = 96;
 
 // kthread_ymir 世界选择
 enum class ymir_mode_t : uint8_t {
-    NORMAL      = 0,   // 业务初始化（默认）
-    TEST_MMU    = 1,   // 预留：MMU 压测分支
-    TEST_WRAITH = 2,   // 预留：WRAITH 验收分支
+    NORMAL        = 0,   // 业务初始化（默认）
+    TEST_MMU      = 1,   // 预留：MMU 压测分支
+    TEST_WRAITH   = 2,   // 预留：WRAITH 验收分支
+    TEST_MEMDUMP  = 3,   // 启动期整卷转储（目标卷 = panic.dump.target_volume_uuid）
 };
 
 struct boot_cfg_t {

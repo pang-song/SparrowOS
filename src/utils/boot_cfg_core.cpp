@@ -51,7 +51,7 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
 
     // ── kernel 世界：世界选择 / shell 前端 ──
     if (text_cfg_key_is(e, "ymir.mode")) {
-        if (!text_cfg_u64(e, &u) || u > (uint64_t)ymir_mode_t::TEST_WRAITH) return false;
+        if (!text_cfg_u64(e, &u) || u > (uint64_t)ymir_mode_t::TEST_MEMDUMP) return false;
         out->ymir = (ymir_mode_t)u;
         return true;
     }

@@ -18,6 +18,7 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep
 #include "boot/boot_cfg.h"                                   // g_boot_cfg（ymir 世界选择）
+#include "boot/memdump_boot.h"                               // TEST_MEMDUMP 启动期转储
 #include "arch/x86_64/mem_init.h"                            // logical_processor_count（panic 探针选核）
 
 // ── 运行模式开关 ──────────────────────────────────────────────
@@ -39,6 +40,45 @@ static void* panic_probe_thread(void*)
     return nullptr;
 }
 
+/// Shell 世界（迁移期）：boot_cfg.kshell.frontend ⊕ 能力门 选前端。
+/// NORMAL 与 TEST_MEMDUMP 收尾都会走这里，故单独成函数。
+static void spawn_kshell_frontend()
+{
+    //   SCREEN：工厂 kshell_v2_screen_frontend() 【自带一次性组装】
+    //     （ShellScreen 构造于主 FB → head=5 → read_seq 对齐 publish → 静态前端填充），
+    //     本处只负责 spawn；顺序天然满足——i8042_post_sched_init / NVMe init 在此之前，
+    //     主 FB（UEFI_inherited_gop_fb）在 exec_env_prepare 即就绪。
+    //     ⚠ SCREEN 生效时【不要经 kout 打日志】（kout 绕过去等架空；textConsole
+    //       还活着会碾屏）——只在 spawn 失败（无 shell 可护）时才落 kout。
+    //   ci_magicbp：能力门（补丁 QEMU）；不满足 / 前端未落地 → 无 shell（v1 已下线）。
+    kshell_v2_frontend_id_t fid = kshell_v2_frontend_select();
+    const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
+    if (fe) {
+        kthread_creating_package kp = {};
+        kp.func_raw   = (uint64_t)kshell_v2::main_loop;
+        kp.args[0]    = (uint64_t)fe;              // 仅用 arg0：前端结构体指针
+        kp.launch_pid = 0;
+        // 注意：kshell 曾因 RavenFS 把 8K inode 片放在栈上而临时把私有栈
+        // 加到 64 KiB（commit eded5bd）。根因修在 ravenfs 侧（rfs_mount.cpp
+        // 的 piece_mem：8K 片走堆、退出即还），此处回到默认 4 页 16 KiB。
+        // 将来若再遇到栈触底，先查是不是新代码把大缓冲放回了栈上，
+        // 不要先用“加大栈”掩盖。
+        KURD_t k2{};
+        uint64_t tid = creat_kthread(&kp, &k2);
+        (void)tid;
+        if (error_kurd(k2))
+            pr_err("[KSHELL-V2] frontend spawn failed\n");
+        else if (fid != kshell_v2_frontend_id_t::SCREEN)
+            pr_info("[KSHELL-V2] spawned, frontend=%s\n", fe->name);
+        // SCREEN：静默（屏幕自会说话；kout 不入此局）
+    } else {
+        // kshell_v1 已下线：无可用 kshell_v2 前端时不再兜底旧 shell。
+        // （正常路径由 boot_cfg.kshell.frontend 选 SCREEN / CI_MAGICBP。）
+        pr_warn("[KSHELL-V2] no frontend available; shell disabled\n");
+    }
+}
+
+
 void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"（出自进击的巨人）
     (void)null;
 
@@ -50,41 +90,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         nvme_parallel_init_all();
         //text_input_subscriber_init();
 
-        // ── Shell 世界（迁移期）：boot_cfg.kshell.frontend ⊕ 能力门 选前端 ──
-        //   SCREEN：工厂 kshell_v2_screen_frontend() 【自带一次性组装】
-        //     （ShellScreen 构造于主 FB → head=5 → read_seq 对齐 publish → 静态前端填充），
-        //     本处只负责 spawn；顺序天然满足——i8042_post_sched_init / NVMe init 在此之前，
-        //     主 FB（UEFI_inherited_gop_fb）在 exec_env_prepare 即就绪。
-        //     ⚠ SCREEN 生效时【不要经 kout 打日志】（kout 绕过去等架空；textConsole
-        //       还活着会碾屏）——只在 spawn 失败（无 shell 可护）时才落 kout。
-        //   ci_magicbp：能力门（补丁 QEMU）；不满足 / 前端未落地 → 无 shell（v1 已下线）。
-        {
-            kshell_v2_frontend_id_t fid = kshell_v2_frontend_select();
-            const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
-            if (fe) {
-                kthread_creating_package kp = {};
-                kp.func_raw   = (uint64_t)kshell_v2::main_loop;
-                kp.args[0]    = (uint64_t)fe;              // 仅用 arg0：前端结构体指针
-                kp.launch_pid = 0;
-                // 注意：kshell 曾因 RavenFS 把 8K inode 片放在栈上而临时把私有栈
-                // 加到 64 KiB（commit eded5bd）。根因修在 ravenfs 侧（rfs_mount.cpp
-                // 的 piece_mem：8K 片走堆、退出即还），此处回到默认 4 页 16 KiB。
-                // 将来若再遇到栈触底，先查是不是新代码把大缓冲放回了栈上，
-                // 不要先用“加大栈”掩盖。
-                KURD_t k2{};
-                uint64_t tid = creat_kthread(&kp, &k2);
-                (void)tid;
-                if (error_kurd(k2))
-                    pr_err("[KSHELL-V2] frontend spawn failed\n");
-                else if (fid != kshell_v2_frontend_id_t::SCREEN)
-                    pr_info("[KSHELL-V2] spawned, frontend=%s\n", fe->name);
-                // SCREEN：静默（屏幕自会说话；kout 不入此局）
-            } else {
-                // kshell_v1 已下线：无可用 kshell_v2 前端时不再兜底旧 shell。
-                // （正常路径由 boot_cfg.kshell.frontend 选 SCREEN / CI_MAGICBP。）
-                pr_warn("[KSHELL-V2] no frontend available; shell disabled\n");
-            }
-        }
+        spawn_kshell_frontend();
 
         // ── panic 冒烟探针按场景 spawn（3=线程中 / 4=AP 线程中）──
         if (g_boot_cfg.panic_mvp >= 3) {
@@ -99,6 +105,16 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
                 pr_info("[panic.mvp] probe thread tid=%llu launch_pid=%u\n",
                         (unsigned long long)probe_tid, (unsigned)kp.launch_pid);
         }
+    } else if (g_boot_cfg.ymir == ymir_mode_t::TEST_MEMDUMP) {
+        // ── TCG 启动期整卷转储 ──
+        // 先让 NVMe 就绪（dump 需要块设备）；目标卷来自 boot.cfg 的
+        // panic.dump.target_volume_uuid，与日志卷硬隔离（见 memdump_boot_test）。
+        pr_info("[YMIR] mode=TEST_MEMDUMP (boot-time full-RAM dump)\n");
+        i8042_post_sched_init();
+        nvme_parallel_init_all();
+        memdump_boot_test();
+        // 不 spawn shell：本模式的唯一目的是串口取证；跑完让 ymir 睡死，
+        // 现场（卷已挂载、dump 文件已提交）留给 QEMU/gdb 或宿主 rfs_admin。
     } else {
         // 测试分支（TEST_MMU / TEST_WRAITH）：代码由 git 历史兜底（见 kthread_ymir.h），
         // 当前仅跳过业务初始化，作为后续测试场景的落点。
