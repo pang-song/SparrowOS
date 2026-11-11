@@ -8,6 +8,11 @@ out/
 # 宿主工具（vmcore-inspect / postmortem）的独立构建目录
 /build-*/
 
+# ── 文档渲染产物（绘图工具导出）──────────────────────
+# 等同编译产物：源图在绘图工具里维护，导出图体积大且不可 diff，不进历史。
+Docs/abi/page_table_switch.png
+Docs/abi/pagetable_switch.drawio.svg
+
 # ── in-source CMake 构建中间产物 ──────────────────
 src/**/CMakeFiles/
 build_utils/*/CMakeFiles/
