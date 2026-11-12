@@ -1,7 +1,7 @@
 # r8169 TX 实验模式（txlab）设计草案
 
 > 状态：**draft**（设计模型，不是契约；设计方拍板前不动代码）
-> 日期：2026-11-11
+> 日期：2026-11-11（2026-11-12 剪枝：删论证，只留操作指令与机制事实）
 > 关联：
 > - `Docs/r8169/tx_ping_m2_draft.md`（M2a：TX/RX 第一条真实通路）
 > - `Docs/r8169/interrupt_test_draft.md`（ISR / MSI-X / online-offline 生命周期）
@@ -10,7 +10,7 @@
 > - `Docs/LockDiscipline.md`（锁登记表；txlab 不新增锁）
 > - Linux `drivers/net/ethernet/realtek/r8169_main.c`（机制正本，行号见 §15）
 >
-> 本文只写机制，**不写真机 MAC / 物理地址 / IP**。机器事实与实验报告在
+> 本文只写机制与操作；真机 MAC / 物理地址 / IP 等机器事实落
 > `real_mechain_test` 仓（宪法 §7.8）。
 
 ---
@@ -24,49 +24,33 @@
 - **txlab**：只做 TX 的纯实验模型。无 RX 服务、无 worker、ISR 只记账（计数器 +
   内存事件环），kshell 用一条命令驱动单线程按指定门铃策略发带 `u64 id` 的帧。
 
-目的不是"再跑一次 A/B"，而是把 **门铃频率 / 门铃相位 / 在飞深度 / 帧尺寸**
-四个变量拆开，得到一张能落到机制上的判定矩阵。
+目的：把 **门铃频率 / 门铃相位 / 在飞深度 / 帧尺寸** 四个变量拆开，得到一张
+能落到机制上的判定矩阵（§8 / §9）。
 
 ---
 
-## 1. 边界
+## 1. 实现范围
 
-| 做 | 不做 |
-|---|---|
-| `/boot.cfg` 新增 `r8169.mode`（0=work 1=txlab），启动期一次读入、运行期不可变 | 运行中热切换模式（ISR 变体在 online 时绑定，切模式等于重建中断） |
-| `online` 按模式选择 ISR 变体与设备使能面 | 新增第二个 TX 环 / 重编 `TSAD` |
-| txlab 固定缓冲（256 片，各 3 页连续）、确定性内容、id 进线上 payload | 把 txlab 硬编码成 `ymir.mode` 分支（会丢 kshell） |
-| 双事件环：submit 环（线程写）+ completion 环（ISR 写），单写者无锁 | 共享一个 MPSC 环（要锁，破坏时序） |
-| kshell 命令 `r8169 txlab ...` 同步驱动一轮实验 | 常驻后台自动跑、定时器触发 |
-| 接收端按 id 做集合对齐 | 跨机时钟同步 / PTP（不需要，id 就是 join key） |
-| txlab 只服务 kernel.elf 世界 | txlab 进 panic.elf（引擎的 panic 兼容性不因此改变） |
+- `/boot.cfg` 新增 `r8169.mode`（0=work 1=txlab），启动期一次读入、运行期不可变；
+- `online` 按模式选择 ISR 变体与设备使能面；
+- txlab 固定缓冲（256 片，各 3 页连续）、确定性内容、id 进线上 payload；
+- 双事件环：submit 环（线程写）+ completion 环（ISR 写），单写者无锁；
+- kshell 命令 `r8169 txlab ...` 同步驱动一轮实验；
+- 接收端按 id 做集合对齐；
+- txlab 作用域 = kernel.elf 世界（panic.elf 保持现状，引擎的 panic 兼容性不变）。
 
 ---
 
-## 2. 为什么不放进 `ymir.mode`
+## 2. 模式键归属
 
-`ymir.mode` 是 **kthread_ymir 的世界选择**（`src/include/boot/boot_cfg.h:110`，
-消费点 `src/arch/x86_64/boot/kthread_ymir.cpp:85/108`）：
-
-```
-NORMAL       = 0   // 业务初始化
-TEST_MMU     = 1
-TEST_WRAITH  = 2
-TEST_MEMDUMP = 3   // 启动期整卷转储，替代正常 bring-up
-```
-
-它替换的是**启动流程本身**（`TEST_MEMDUMP` 直接去转储整卷），一旦进去，
-正常的调度/日志/kshell 编排就不再是原来那套。实体机测试最值钱的恰恰是
-kshell 这条人工可控通道（魔法断点、逐秒日志、`dump log` 游标、现场收尸），
-把它换掉等于把"可观测"换成"只能看结果"。
-
-`r8169.mode` 是**单个驱动的运行形态**，与 ymir 正交：kshell、调度器、日志、
-panic 通道全部保持原样，只换 r8169 的 ISR 与设备使能面。所以：
+`r8169.mode` 是**单个驱动的运行形态**，与 `ymir.mode`（kthread_ymir 的世界选择，
+`src/include/boot/boot_cfg.h:110`，消费点 `src/arch/x86_64/boot/kthread_ymir.cpp:85/108`）
+正交：kshell、调度器、日志、panic 通道保持原样，只换 r8169 的 ISR 与设备使能面。
 
 - 新增键 `r8169.mode`，owner = `BOOT_CFG_OWNER_KERNEL`（`boot_cfg.h:52` 附近的
   `BOOT_CFG_SCHEMA`）；
-- 约束：`txlab` 只在 `ymir.mode == NORMAL` 下有意义；两者组合无定义，
-  `online` 时若发现 `ymir != NORMAL` 直接拒绝并打日志，不静默降级。
+- `txlab` 只在 `ymir.mode == NORMAL` 下生效；`online` 时若 `ymir != NORMAL`
+  直接拒绝并打日志（含两项实际值）。
 
 ---
 
@@ -90,7 +74,7 @@ enum class r8169_mode_t : uint8_t {
 - `boot_cfg` 是机器 profile 的一部分：具体某台机器写哪个值，属于
   `real_mechain_test/machines/<m>/machine.json`，不进本仓（宪法 §7.8）。
 
-### 3.2 消费点：`online`，不是启动期
+### 3.2 消费点：`online`
 
 模式在 `r8169 online <BDF>` 时读取并作用于 bring-up：
 
@@ -103,19 +87,16 @@ r8169 online 3:00.0
        不 spawn worker、不订阅；ISR 绑定 txlab 变体
 ```
 
-理由：
-
-1. 设备可能不在（BDF 写错/换机器）——启动期不碰设备，失败留在命令里；
-2. 模式只影响 r8169 这一个子系统，不该在全局启动流程里分叉；
-3. `online` 的日志横幅必须带 `mode=work|txlab` 与 `build_id`，让事后能从
-   一行里认出这条日志属于哪个实验（现有横幅已有 build_id）。
+- 设备操作只发生在 `online`；启动期不碰设备，BDF 写错/换机器的失败留在命令里；
+- `online` 日志横幅带 `mode=work|txlab` 与 `build_id`，让事后能从一行日志认出
+  属于哪个实验（现有横幅已有 build_id）。
 
 ### 3.3 运行期不可变
 
-ISR 变体（work 的完整 TX/RX vs txlab 的只记账）在 `online` 时绑定，
-运行中不切换。要换模式 = `offline` → 改 boot.cfg → 重启。
+ISR 变体（work 的完整 TX/RX vs txlab 的只记账）在 `online` 时绑定。
+换模式流程 = `offline` → 改 boot.cfg → 重启。
 
-### 3.4 错误语义（不许静默降级）
+### 3.4 错误语义（显式报错）
 
 | 情形 | 行为 |
 |---|---|
@@ -134,11 +115,11 @@ ISR 变体（work 的完整 TX/RX vs txlab 的只记账）在 `online` 时绑定
 | RX 环 / 缓冲 | 256 × 16 KiB | 不分配 |
 | RX 订阅者 / `rx_worker` | 有 | 无 |
 | MSI-X 向量 | 1 条，TX+RX 事件位 | 1 条，只使能 `TxOK/TxErr/TxDescUnavail` |
-| ISR 职责 | 扫 TX 完成 + 唤醒 worker/等待者 + L2 分类 | 扫 TX 完成 + 追加事件记录 + 计数器；**不碰调度器** |
+| ISR 职责 | 扫 TX 完成 + 唤醒 worker/等待者 + L2 分类 | 扫 TX 完成 + 追加事件记录 + 计数器（§7） |
 | 门铃策略 | `tx_submit_many`（整批一次，可选补敲） | 由实验参数显式指定（单帧/批量/延迟） |
 | 帧来源 | 任意物理内存（dump 源） | 固定缓冲池（256 片，确定性内容） |
 | 上层业务 | `dump mem` / `dump stats` / `dump log` | `txlab run` / `txlab dump` / `txlab stats` |
-| panic.elf 复用 | 引擎是 panic 兼容的 | 不可用（实验模型） |
+| panic.elf 复用 | 引擎是 panic 兼容的 | 作用域 = kernel.elf（§1） |
 
 > 关键差异一句话：**work 的 ISR 是"业务中断"，txlab 的 ISR 是"示波器"。**
 
@@ -149,23 +130,22 @@ ISR 变体（work 的完整 TX/RX vs txlab 的只记账）在 `online` 时绑定
 ### 5.1 环与缓冲
 
 - 环沿用 `controller` 已编程的那条（`kTxDescCount = 256`，16 B/条，4 KiB，
-  256 B 对齐）。硬件只有一个 `TxDescStartAddr`（Linux `:262-263`），
-  重编环基址必须停 TX，不值得为实验开第二条环。
+  256 B 对齐）；硬件只有一个 `TxDescStartAddr`（Linux `:262-263`）。
 - 缓冲：`dma_alloc` 一次，**256 片 × 3 页（12 KiB）连续**，全零后按槽预填；
   置 `page_state_t::dma` 占住，永不释放给其他用途。
   - 4K 档只用第一页（线上 4010 B）；
   - 9K 档用满三页（线上 9002 B）；
-  - 一个槽 12 KiB 是为了让两档共用同一套槽位映射，不必分两次分配。
-- **不硬编码物理地址**：PA 在 `txlab run` 横幅里打印（每次上机不同），
+  - 每槽 12 KiB，两档共用同一套槽位映射。
+- 物理地址不写死：PA 在 `txlab run` 横幅里打印（每次上机不同），
   机器事实落 `real_mechain_test`。
 
 ### 5.2 id 与帧格式
 
-id 是三条观察线的唯一锚点，必须**进线上 payload**：
+id 是三条观察线的唯一锚点，进线上 payload：
 
 ```
 id    = epoch * 256 + slot        // slot = id % 256，epoch 每绕环一圈 +1
-约束  : 在飞帧数 ≤ 256（否则会覆盖 MAC 还没取走的槽）
+约束  : 在飞帧数 ≤ 256
 ```
 
 L2 payload 固定头（偏移相对**以太网 payload 起点**，即 14 B 之后）：
@@ -181,10 +161,10 @@ L2 payload 固定头（偏移相对**以太网 payload 起点**，即 14 B 之�
 [28..]   确定性模式：byte[i] = (slot * 31 + i * 7) & 0xFF
 ```
 
-- 头部校验与模式区放在 id 之后：FCS 通过的帧，id 一定完整；模式区用来
-  发现"FCS 过了但内容不对"（理论上不该发生，发生了就是新线索）。
-- 提交时刻进 payload，等于在线上带一个单向时钟样本：接收端按 id 对齐后，
-  用全程最小延迟估计时钟偏移，其余样本看抖动。**不需要跨机对时。**
+- 头部校验紧跟 id 之后：FCS 通过的帧，id 必完整；模式区用于发现"FCS 过了但
+  内容不对"的帧；
+- 提交时刻进 payload = 线上单向时钟样本：接收端按 id 对齐后，用全程最小延迟
+  估计时钟偏移，其余样本看抖动。
 
 ### 5.3 描述符写法（与 work 完全相同）
 
@@ -196,10 +176,10 @@ L2 payload 固定头（偏移相对**以太网 payload 起点**，即 14 B 之�
 ```
 
 - `DescOwn` 是硬件唯一可见的"发到哪"（Linux `:582`）；
-- `RingEnd` 只解决 255 号回绕，每次复用到 255 都要重置（Linux `:4351`）；
-- 门铃是 `TxPoll = NPQ` 命令，不是 tail 寄存器（Linux `:4551` / `:2713`）。
+- `RingEnd` 每次复用到 255 号都要重置（Linux `:4351`）；
+- 门铃是 `TxPoll = NPQ` 命令（Linux `:4551` / `:2713`）。
 
-txlab 唯一需要的"新原始面"是：**写描述符但不敲门铃**，以及**单独敲门铃**。
+txlab 需要的新原始面：**写描述符但不敲门铃**，以及**单独敲门铃**。
 前者在 `tx_submit_one` 里已经是私有函数，暴露成 `txlab_*` 即可（§12 第 1 笔）。
 
 ---
@@ -234,54 +214,49 @@ u64 complete_tsc; u32 opts1_snapshot; u32 in_flight;
 ```
 
 - `intr_status` 是本次 ISR 读到的 `IntrStatus`（Linux `:462-467`：
-  `TxOK 0x0004` / `TxErr 0x0008` / `TxDescUnavail 0x0080`）；
-- **必须带 `intr_status`**：`DescOwn=0` 只表示"MAC 用完这条描述符"，
-  不表示"线上帧是好的"。TX 描述符没有错误状态位。
-- `complete_tsc` 是 ISR 观察到的时刻，是真实完成时刻的**上界**（MAC 清
-  OWN 到 ISR 读到之间有一段）。MSI-X 下这段很小，但不为零。
+  `TxOK 0x0004` / `TxErr 0x0008` / `TxDescUnavail 0x0080`），必填；
+  TX 描述符没有错误状态位，`DescOwn=0` 仅代表 MAC 用完该描述符，帧质量由
+  `intr_status` 判；
+- `complete_tsc` 是 ISR 观察到的时刻，是真实完成时刻的**上界**（MAC 清 OWN
+  到 ISR 读到之间有一段，MSI-X 下很小但不为零）。
 
 ### 6.3 接收端
 
 - 复用/派生一个最小 AF_PACKET 接收工具（照 `spdb_memdump_server` 的
   "include 同一份 ABI 头"的纪律），记录：到达 TSC/`SO_TIMESTAMPNS`、id、
-  payload 头部校验结果、模式区比对结果、接口 MTU、NIC 的 `crc/missed`。
-- **坏 FCS 帧不会交给 socket**，所以 receiver 读到的是"好帧集合"。
-  id 的缺口由发送侧 issue 集合减去接收集合得到；缺口里有多少是坏 FCS，
-  由 NIC 计数器给出。这和 memdump 报告里 `传输 − 好帧 − crc` 口径一致，
-  只是现在能精确到 id 区间。
+  payload 头部校验结果、模式区比对结果、接口 MTU、NIC 的 `crc/missed`；
+- 坏 FCS 帧不进 socket，receiver 读到的是"好帧集合"。id 缺口 = 发送侧 issue
+  集合 − 接收集合；缺口里坏 FCS 的数量由 NIC 计数器给出。口径与 memdump 报告
+  的 `传输 − 好帧 − crc` 一致，只是现在能精确到 id 区间。
 
 ### 6.4 环的容量与刷新
 
 - 两环各 64K 条（32 B × 64K = 2 MiB），一次性 `dma_alloc`；
 - 一轮实验按 ≤ 32K 帧一批，批末 `txlab dump` 把两环落到 kshell 日志卷；
-- 因此环不需要跨越整轮，避免 100k 帧 × 2 MiB 起步的分配。
+- 环不跨轮。
 
 ---
 
 ## 7. ISR 特化
 
-txlab 的 ISR（同一向量，不同实现）：
+txlab 的 ISR（同一向量，不同实现）只做以下四件事：
 
 ```
-读 IntrStatus → ack 所有已置位的中断（W1C）   ← 必须 ack 全部，否则中断风暴
+读 IntrStatus → W1C ack 全部已置位的中断
 若 (TxOK | TxErr | TxDescUnavail)：
     从 dirty 扫到 cur，遇到 DescOwn=1 停
     每收一条：追加 completion 记录（§6.2）
-不调用任何调度器接口（不 block_if_equal / 不 bq_flush_pending）
-不碰 RX、不碰 L2、不打日志、不碰画板
+写计数器
 ```
 
-**为什么 ISR 不唤醒实验线程**：实验线程用 `pause` 自旋等完成（见 §11），
-ISR 只写环和计数器。这样"提交→完成"的测量里不含唤醒延迟，ISR 的行为也
-只剩"读状态、写 32 B、加计数器"——这就是"把 ISR 当示波器"的含义。
-
-代价要写在报告里：自旋线程的 CPU/缓存负载与 work 模式的阻塞等待不同，
-所以 txlab 的绝对时延不能直接和 `dump mem` 的读数比，**只有 txlab 内部
-各档之间可比**。
+- 实验线程用 `pause` 自旋等完成（§11），ISR 只写环和计数器，"提交→完成"
+  测量里不含唤醒延迟；
+- 报告口径：自旋线程的 CPU/缓存负载与 work 模式的阻塞等待不同，
+  **txlab 的绝对时延只在 txlab 内部各档之间可比**（与 `dump mem` 读数不可比）。
 
 ---
 
-## 8. 实验矩阵（本设计存在的理由）
+## 8. 实验矩阵
 
 | 档 | 描述符写 | 门铃 | 在飞深度 | 目的 |
 |---|---|---|---|---|
@@ -292,10 +267,8 @@ ISR 只写环和计数器。这样"提交→完成"的测量里不含唤醒延�
 | **E** | **逐条，固定** | **写完延迟 d 再敲** | 1 | **直接探 "too close" 窗口** |
 
 - 尺寸档：4010 B（< `EarlySize` 4992）与 9002 B（>）各跑一遍；
-- `E` 档 `d ∈ {0, 1, 10, 100, 1000} µs`，是整张矩阵的核心：描述符写法不动，
-  只动门铃时刻。如果坏帧率是 d 的单调函数，Linux 的 8168 quirk
-  （`:4744`）就被直接证实；如果与 d 无关、只与尺寸或在飞深度相关，
-  矛头就指向 early-TX / 描述符预取，而不是门铃；
+- E 档 `d ∈ {0, 1, 10, 100, 1000} µs`，矩阵核心：描述符写法不动，只动门铃时刻；
+  判定口径见 §9；
 - 每档 10 万帧、重复 3 次、单轮 < 10 s。
 
 ---
@@ -329,7 +302,7 @@ r8169 offline
 - `run` 立即返回、进度在画板，与 `dump mem` 同形（命令层不设超时、不做
   失败判定）；
 - `dump` 有读游标，同一轮多次敲只吐新增；
-- 所有参数都是运行时值，不写死在代码里（避免"默认值就是下一处硬编码"）。
+- 所有参数都是运行时值，不写死在代码里。
 
 ---
 
@@ -347,9 +320,8 @@ offline       → 停 ISR → 等在飞归零 → 释放事件环/缓冲/环
 ```
 
 - 实验线程自旋用 `pause`，每轮检查 `done_counter >= target`、停止位、超时；
-- 停止位必须是原子读，且**线程自己退出**，不靠强杀（与 `dump mem` 的
-  "tid did not exit" 教训一致）；
-- `offline` 必须能把事件环也释放掉；`resources().live()` 归零作为收尾判据
+- 停止位原子读；线程在批边界自行退出（同 `dump mem` 的 tid 退出纪律）；
+- `offline` 释放事件环；`resources().live()` 归零作为收尾判据
   （现有 `online/offline` 已有这套自检）。
 
 ---
@@ -369,18 +341,14 @@ offline       → 停 ISR → 等在飞归零 → 释放事件环/缓冲/环
 
 ---
 
-## 13. 这个模型不能回答什么
+## 13. 定位与前提
 
-| 问题 | 为什么不能 |
-|---|---|
-| RX/ACK 与 TX 交织的影响 | txlab 的 ISR 不服务 RX，实验里也没有回包 |
-| 引擎的重传/活锁 | txlab 是纯发送，不带 SACK/缺口补齐 |
-| `dump mem` 的端到端吞吐 | 自旋线程 + 无 RX，与业务形态不同 |
-| 缓存一致性 | x86 一致域，本模型不做 flush 也不该做 |
-| PHY/固件/链路质量 | 那是另一层，txlab 只假设链路已 up |
-
-> 定位：txlab 是**分量测试**，不是 `dump mem` 的替代。它负责把 TX 单体
-> 里"门铃相位 / 环压力 / 尺寸阈值"三件事分开；集成行为仍要在 work 模式下验。
+- **定位**：txlab 是 TX 单体的分量测试，把"门铃相位 / 环压力 / 尺寸阈值"三件
+  事分开；集成行为（RX/ACK 交织、引擎重传、`dump mem` 端到端吞吐）在 work
+  模式下验。
+- **前提**：链路已 up；PHY / 固件 / 链路质量为另一层，txlab 不涉及。
+- **读数口径**：txlab 绝对时延只在 txlab 内部各档之间可比（§7）。
+- x86 缓存一致域，描述符与缓冲不做 flush。
 
 ---
 
