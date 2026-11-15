@@ -11,7 +11,10 @@
 > 宿主参考模型逐操作对拍；**尚未**接 mount / I/O / kernel 锁。
 > 修订 4：2026-11-15 设计方要求「更真实场景：mkfs + rfs_admin 灌 GTAV + 随机删造碎片，
 > 并测 blk_group SMP / inode_space 读写争用」——交付并发测试与真实镜像只读靶场
-> （§4.5）；量化 D4 gap（1.96M 块）、1.5× slack 余量、HCB 实测 ~13 MiB。
+> （§4.5）；量化 D4 gap（1.96M 块）、1.5× slack 余量、元素区实测 ~13 MiB。
+> 修订 7：2026-11-15 设计方追问 kernel.elf 是否绕过 kpoolmemmgr —— 拍板**分层**：
+> bulk 元素区走 FPA（不是 DMA 语义），小对象走 kpoolmemmgr；核心层只管 `attach`
+> 好的页组。§6.3 措辞修正，§6.6 重写为决策 + 依据。
 > 修订 6：2026-11-15 设计方指出 `blk_slice` / `blk_group` / `fr_space` 的 init 参数太杂、
 > `rfs_hcb` 与 kernel 的 `kpoolmemmgr` HCB 撞名 —— 统一改为 cfg 结构体 + 元素区，
 > 类名改 `rfs_elem_region`（不持有内存）；宿主测试统一 aligned_alloc/free。
@@ -41,7 +44,7 @@
    O(1) `size()`/O(n) `check()`。算法与 ravenfs 仓 C 轮子同源，但**不引那份源码**。
 2. **内存不改 init 映像 ABI**：不动 `INIT_HEAP_SIZE` / `INIT_IMAGE_SIZE` /
    `PlayOSLoaderPkg` 的 `INIT_IMAGE_VA_SIZE`。分配器挂载时**一次性**要一段自己的
-   HCB（页级、`platform_dma_alloc`），大小由**挂载期预分析**算出；运行期不扩张，
+   元素区（页级 bulk），大小由**挂载期预分析**算出；运行期不扩张，
    不够就 `RC_ERR_STATE`。
 3. **锁用 `Scheduler/sleep_sync.h` 的 `kmutex` / `krwlock`**（commit `ab7a638`），
    与 god 的 `std::mutex` / `std::shared_mutex` 语义一一对应；`init.elf` / `panic.elf`
@@ -183,7 +186,7 @@
 | W8 | `std::vector` | **仅** `wring_tail` 一处（L768 `drop.reserve`） | 无 | **不需要**（不移植 wring_tail） |
 | W9 | 异常 / `bad_alloc` | 所有 insert 的失败通道 | `-fno-exceptions`；`new` 硬停 | 改成返回值（§5） |
 | W10 | `container_of` | 侵入式树取载荷 | 已不需要：`Hooks::owner` 用 `offsetof(成员名)`（编译器内建，无 UB） | **不需要** |
-| W11 | 整卷位图装载 + 4K 对齐切片 | `slice_config_t` 要求 `slice_base` 4K 对齐 | trimmed 只有 4K 窗口 | **缺**（随 HCB 一起，§6） |
+| W11 | 整卷位图装载 + 4K 对齐切片 | `slice_config_t` 要求 `slice_base` 4K 对齐 | trimmed 只有 4K 窗口 | **缺**（随元素区一起，§6） |
 | W12 | 排序（heapsort） | D3 的物理重叠校验 | 无 `<algorithm>` | **缺（~40 行）** |
 | W13 | CPU id | router 的 per-CPU preferred | `fast_get_processor_id()` | 有（需 `extern "C"` 桥 5 行） |
 | W14 | crc32 / 时间 / log | 快照、SB、诊断 | `util/crc32.h`、`util/wall_clock.h`、`rfs::platform_log` | 有 |
@@ -202,7 +205,7 @@
 | 物理重叠校验 O(n²) 双层循环 | `:165-172` | 挂载期一遍 + 下标数组排序 O(n log n)（W12） |
 | `prepare()` 整数组遍历 / `inode_plane_base/end` 全扫 | `:182-188`、`:319` | `first()` / `last()` |
 | 逻辑尾只认 `ext_[n_-1]`（"假定稠密有序"由数组下标保证） | `:227`、`:259-260` | 树尾 = 最大 lblk，由结构保证 |
-| 造数组失败 = `new[]` 硬停 | `:76` | HCB 元素取不到 → `RC_ERR_STATE`，树一位没动 |
+| 造数组失败 = `new[]` 硬停 | `:76` | 元素区取不到 → `RC_ERR_STATE`，树一位没动 |
 
 代价如实写清（都在轮子里补，不改调用方）：
 
@@ -217,7 +220,7 @@
    对位 `inode_extent_less`）。
 3. **元素内存变大**：`Node` = 4 指针 + bool + `T`（24 B）≈ 56 B，对比扁平 24 B/条 ≈ 2.3×。
    极端 1M 条是 56 MiB vs 24 MiB——但这只在"真有一百万条映射"时才付，且数组版要先付出
-   24 MiB **连续**分配 + 翻倍拷贝。HCB 按挂载期数出的 `E_ext` 精确给（§6.4）。
+   24 MiB **连续**分配 + 翻倍拷贝。元素区按挂载期数出的 `E_ext` 精确给（§6.4）。
 4. **`erase(iterator)` 用不上**：`RBTree::erase(const T&)` 按值探针即可（Compare 只认 lblk）。
 5. **仍不引入 `extract` 轮子**：那是 `wring_tail` 的（§1.1 ①），本轮不移植。
 
@@ -284,7 +287,7 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 
 | | 侵入式树（§4.1） | `Ktemplats::RBTree`（选它） |
 |---|---|---|
-| 元素内存 | 调用方给（`container_of` 取载荷） | 树自己 `allocate_node`（`virtual`，可覆写成从 HCB 池取） |
+| 元素内存 | 调用方给（`container_of` 取载荷） | 树自己 `allocate_node`（`virtual`，可覆写成从元素区池取） |
 | 一个元素挂多棵树 | 支持（member hook） | 不支持 |
 | bound | 有 | **缺，补 ~15 行** |
 | 适配工作量 | `container_of` + 节点内嵌 + C/C++ 混编 | 一个子类（覆写 alloc/dealloc）+ 一个 `Compare` 函数 |
@@ -325,7 +328,7 @@ protected:
 | `fs_allocator_t`（block 组） | `blk_group` | 2^n 片数推导 / 末片非空 / `per_slice_bits`、per-CPU preferred、分配 `try_lock` 忙则换片、定点对阻塞抢、跨片释放、跨片锚定续圈 |
 | `inode_data_plane_t` | `inode_space` | fr 主从树 best-fit/幂等释放/不合并、extent 稠密无洞校验、`locate` 翻译、`grow` 取片→extent→fr 的顺序与回滚 |
 | `std::set` / `boost::intrusive` | `Ktemplats::RBTreeIntrusive` / `Ktemplats::RBTree` | 一元素双钩子；extent 节点池；`upper_bound_by` + `allocate_node` 判空（§4.3） |
-| HCB（§6） | `rfs_elem_region` + 各池空闲链 | bump 一次要够；**稳态零分配**；池空 → `RC_ERR_STATE` 且树不动 |
+| 元素区（§6） | `rfs_elem_region` + 各池空闲链 | bump 一次要够；**稳态零分配**；池空 → `RC_ERR_STATE` 且树不动 |
 
 **刻意未移植**（与 §1.1 一致）：`wring_tail`、`DEFRAG` / `alloc_hard_longest_first`、
 跨片软分配（`soft_alloc` / `block_alloc_soft`）。`block_occupy_soft` 与 `block_free`
@@ -374,7 +377,7 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 /tmp/opencode/rfs_alloc_core_test [seed]
 ```
 
-覆盖：HCB 边界；fr 装载负例 / 池空原子失败 / **30 万 op** 与区间模型逐条对拍；
+覆盖：元素区边界；fr 装载负例 / 池空原子失败 / **30 万 op** 与区间模型逐条对拍；
 extent 树 `upper_bound_by` / 节点池；block 片 **12 万 op**（alloc 与位图模型逐结果对拍、
 free 重叠拒绝、soft_occupy、test_interval）；4 片路由 **8 万 op**（逐片 dump 与全局位图
 对拍、排空、逐块榨干再全还）；inode 面全域 `locate` 对拍 + grow 扩尾合并 + 块耗尽
@@ -405,7 +408,7 @@ g++ -std=c++23 -O1 -g -fsanitize=thread -DUSER_MODE -I src/include \
 
 做法：**只读**打开镜像 → 现有 `rfs::mount` 解析 SB/位图/iplane/fr → 把盘上真值喂给
 `blk_group` / `inode_space` → 逐片、逐 extent、逐 fr、逐 inum 对拍 → 在真实位图上跑
-随机 alloc/free/occupy，用位图 oracle 查双发 → 打印 HCB 标定值。
+随机 alloc/free/occupy，用位图 oracle 查双发 → 打印元素区标定值。
 
 镜像（一次性资产，放 `/mnt/huge_data`，不进 git）：
 
@@ -440,10 +443,10 @@ EOF
    「`data_start_` 被 inode 平面上界钉死」；新核心按位图权威，34,445 个 run 全部可见。
 2. **1.5× slack 够用**：50k 随机 op 下块池高水位 **35,222**，`1.5×E_blk=51,731`；
    fr 池高水位 **55,510**，`1.5×E_fr≈83,263`。两组都在 1.5× 内。
-3. **HCB 实测**（32G GTAV 碎片盘）：
+3. **元素区实测**（32G GTAV 碎片盘）：
    - block：位图副本 1 MiB + 34,445 × 88 B ≈ 2.9 MiB；1.5× ≈ 4.4 MiB；
    - inode：55,509 × 88 B ≈ 4.7 MiB；1.5× + extent 节点 ≈ 8 MiB；
-   - 合计 ~13 MiB，远大于 init `.heap` 的 2 MiB —— 继续证明必须自开 HCB（§6.1）。
+   - 合计 ~13 MiB，远大于 init `.heap` 的 2 MiB —— 继续证明必须自开元素区（§6.1）。
 4. **只读证明**：测试前后 `stat` 的 `st_size/st_mtime` 必须一致（`##IMG_READONLY_OK##`）。
 5. **几何一致性**：cpu=1/4/8 三种片数下，逐片 dump 都与盘上位图逐位一致；
    `E_blk` 随片数略变（34,443 / 34,445 / 34,448），符合「跨片 run 被边界切开」。
@@ -513,7 +516,7 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 | `free_interval` 纯插入 | +1 | **是**（唯一可能失败的运行期点） |
 | `free_interval` 融合 1 邻 | 0 | 取空闲链，零分配 |
 | `free_interval` 融合 2 邻 | −1 | 零分配（还 1 个） |
-| `alloc` 切分 | +1 | 取空闲链；空才要 HCB |
+| `alloc` 切分 | +1 | 取空闲链；空才要元素区 |
 | `alloc` 刚好用尽 | −1 | 零分配 |
 | 从树挂/摘 | 0 | **永不 OOM**（侵入式插入不分配） |
 | `grow` 加 fr | +1 | 挂载期/增长期，失败退片（同原型 #6） |
@@ -532,7 +535,7 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 
 ---
 
-## 6. 内存轮子：挂载期一次性 HCB
+## 6. 内存轮子：挂载期一次性元素区
 
 ### 6.1 决定：不改 init 映像 ABI
 
@@ -541,10 +544,10 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 - 调 `init_v4.ld` 的 `INIT_HEAP_SIZE` / `INIT_IMAGE_SIZE`；
 - 调 `edk2/PlayOSLoaderPkg/Kernelaffairs.h` 的 `INIT_IMAGE_VA_SIZE`（loader 逐段校验
   `p_vaddr + p_memsz ≤ base + size`，改了必须重编 bootloader）；
-- 在运行期向堆/页框追加 HCB。
+- 在运行期向堆/页框追加元素区。
 
 理由（设计方 2026-11-15）：**"乱改这种 ABI 契约不现实；看到内存不够，就另开自己的
-HCB，提前在业务逻辑里预分析规划。"** 且 `init.elf` 的 `.heap` 是 **2 MiB 链接期
+元素区，提前在业务逻辑里预分析规划。"** 且 `init.elf` 的 `.heap` 是 **2 MiB 链接期
 arena**（`init_v4.ld:51`），按 24 GiB 脏卷的用量估算必然假性 OOM（元素 2.4 MiB +
 位图 768 KiB），扩它要连环改三处并重编 loader，收益不匹配。
 
@@ -572,13 +575,18 @@ void platform_dma_free(rfs::dma_mem m);
 - `src/panic/rfs_platform_panic.cpp:45`
 - `src/fs/rfs_kshell/rfs_platform_kernel.cpp:28`
 
-⇒ **HCB 的页从 `platform_dma_alloc` 要，不新增平台钩子、不碰 init 堆。**
+⇒ **元素区的 bulk 页从现成页钩子要，不碰 init 堆。**
+
+> 注意：元素区是**纯 CPU 元数据**，不需要设备可见、不需要物理连续，只要 4K 对齐。
+> 现在借 `platform_dma_alloc` 是因为它是三世界唯一现成的"bulk 页"入口；接线时可
+> 视情况改名为 `platform_pages_alloc(bytes, align, state)`（顺带把 `page_state_t::fs_meta`
+> 定下来），语义更准确。**核心层不调用它**，只 `attach` 调用方给的页组。
 
 > 记账口径：这三份实现会按用途标页状态（init=`dma`、panic=`panic_property`、
 > kernel=`kernel_pinned`）。若将来要区分"FS 元数据"，加一个 `fs_meta` 状态即可；
 > 本轮沿用现有状态，不新增枚举。
 
-### 6.4 HCB 大小：挂载期预分析，一次要够
+### 6.4 元素区大小：挂载期预分析，一次要够
 
 挂载时本来就要读整卷位图并建树，**顺手把"要多少元素"数出来**，不需要估：
 
@@ -598,7 +606,7 @@ need = bitmap_bytes                    // 位图副本，768 KiB @24 GiB
 ```
 
 `slack` 是**运行期碎片增长的预算**：`free_interval` 纯插入每次 +1 条，理论上可碎片化
-到 `total_blocks / 2`。所以 HCB 不追求覆盖最坏情况，而是：
+到 `total_blocks / 2`。所以元素区不追求覆盖最坏情况，而是：
 
 - 挂载时按 `E_*` 的 1.25–2 倍给余量（业务侧可配）；
 - **耗尽即 `RC_ERR_STATE`**，并在 `platform_log` 里打出"哪类元素耗尽 + 当前条数"；
@@ -614,10 +622,12 @@ need = bitmap_bytes                    // 位图副本，768 KiB @24 GiB
 | fr 元素 | 数 MiB 内 |
 | **合计** | **~6 MiB**（不含 slack） |
 
+32 GiB 脏卷（GTAV 删 40%）实测 ~13 MiB —— 见 §4.5 与 §6.6 的容量核对。
+
 ### 6.5 元素区形态（`rfs_elem_region`，不叫 HCB）与"本轮不动"清单
 
 ```
-struct rfs_elem_region {         // 挂载期一次 platform_dma_alloc，attach 进来
+struct rfs_elem_region {         // 挂载期一次 bulk 页，attach 进来
     uint8_t* base;               // 页组首地址（4K 对齐）
     uint64_t bytes;              // 总字节
     uint64_t off;                // bump 游标
@@ -638,18 +648,45 @@ struct rfs_elem_region {         // 挂载期一次 platform_dma_alloc，attach 
   （注释自己写着"防 operator new OOM 是 `__builtin_trap`"），切到 `rfs_elem_region` 后应改成
   "按 `hdr.capacity` 算实际大小，不够就 `RC_ERR_STATE`"。
 
-### 6.6 为什么不是每类元素各开一个 kpool HCB
+### 6.6 决定：分层——**小对象走 kpoolmemmgr，bulk 元素区走 FPA**
 
-`kpoolmemmgr` 的 HCB 是**页级、per-CPU、带自己的位图**的通用堆，适合"杂项小对象"；
-FS 元数据要的是"**一次性、有上限、可精确核算、生命周期等于挂载**"。用通用堆会：
+设计方 2026-11-15 追问："你规划确定在 kernel.elf 里面不走 kpoolmemmgr 的统一机制？
+而是自己管理？关键是 kpoolmemmgr 天生分片机制，alloc 时候快路径 SMP 友好。"
 
-- 每分配带 `data_meta` 开销（8 B/次）；
-- 无法在挂载前回答"这块卷要多少内存"；
-- 与 per-CPU 亲和/online 策略耦合，破坏"分配器纯内存、单线程可测"的性质。
+先把边界说清：核心层**不管理任何页**，"页从哪来"是 mount / 世界层的决定。上一版
+把它写成"从 `platform_dma_alloc` 来"，是过粗的措辞，不是"绕过 kpoolmemmgr"的决策。
 
-所以 FS 自持 HCB，页从现成钩子来，分配逻辑二十行。
+对 kpoolmemmgr 的实际核对（`src/memory/kpoolmemmgr*.cpp`）：
 
----
+- 分片是真的：per-CPU 热点堆 `try_lock` → 全局扫描 → `first_linekd_heap` 兜底自旋；
+  地址反查 `(ptr - heap_area.start) / 2MiB` 是 O(1)；
+- 但它分的是**内存**，FS 要分的是**块号空间**。即使元素内存来自 per-CPU 堆，
+  `blk_slice` / `blk_group` 的块号分片一行都省不掉——两件事正交；
+- 我们的元素内存是**挂载期单线程一次性 bulk、稳态零分配**。快路径根本不到堆里；
+  真到了，就说明"稳态零分配"这个不变量被破坏了；
+- 硬约束：`Mem_module` 只链进 `kernel.elf`（`CMakeLists.txt:244`），而
+  `ravenfs_module` 要同时链进 init / panic / kernel。核心直接 `kalloc` ⇒ 另外两个
+  世界链接失败 ⇒ 只能加桩 ⇒ 又是按世界分叉；
+- 容量对不上：单个 HCB 数据区 2 MiB，`alloc` 里 `search_bytes > total_size_` 直接
+  `SIZE_TOO_LARGE` ⇒ **单次分配上限约 2 MiB**；对齐上限 32 KiB。32G 实测块池
+  1.5× ≈ 4.5 MiB、fr 池 ≈ 7.3 MiB，两个**连续数组**都放不进一个堆；
+- 长寿命 bulk 会占掉 ~7 个 2 MiB 堆（每 CPU 共 16 个），挤的是通用小对象；
+  13 MiB 的 FS 元数据正是 FPA 的设计目标。
+
+⇒ **决策（设计方拍板）**：
+
+| 用途 | 机制 |
+|---|---|
+| bulk 元素区（位图副本 / 块元素 / extent 节点 / fr 元素，~13 MiB） | **FPA bulk 页**（`kernel_pinned`，后续可加 `fs_meta`），mount 一次要够、attach 给 `rfs_elem_region` |
+| 小对象（`mount`、`blk_slice` 数组、控制块、nameplane 头） | **`kpoolmemmgr_t::kalloc` / `kfree`**，走统一账本 |
+| 核心层（`rfs_alloc_core.cpp`） | 只认 `attach` 好的页组，**不 include 任何堆/页头文件** |
+
+这样 kpoolmemmgr 的"统一机制"覆盖它擅长的部分，bulk 不被 2 MiB 天花板和通用堆
+碎片绑架；同一份核心 `.o` 仍能三世界链接。
+
+若将来要连 bulk 也走 kpoolmemmgr（保留全部原意）：需要把 `fr_space` / `blk_slice`
+的池从"一个连续数组"改成 chunk 链表，并在 kernel 侧写一个 kpoolmemmgr-backed
+region provider。约 200 行核心改动 + 3 个测试回归，可行但不推荐。
 
 ## 7. 锁：直接用可睡眠原语（`ab7a638`）
 
@@ -666,7 +703,7 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 ### 7.2 为什么用睡眠锁而不是自旋锁
 
 - god 的临界区语义就是"可睡"（历史原因：`std::set` 的堆分配可能缺页）；
-- 换成 HCB 之后临界区其实不会睡，但**保持语义对位**比省几纳秒重要：
+- 换成元素区之后临界区其实不会睡，但**保持语义对位**比省几纳秒重要：
   翻译时不需要重新论证"这里能不能睡"，减少漂移；
 - 内核已有 `kmutex` / `krwlock`（含 FIFO 严格交接、读者批唤醒、不惊群），
   自旋锁留给 IRQ / IF=0 路径（`LockDiscipline.md` 的分工）。
@@ -719,7 +756,7 @@ kernel 锁钩子 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
 4. **W4 块组**：`frag.img` 的 `space free_blocks` 与 `rfs_admin df` 一致（±元数据块）；
    多切片与单切片（`RFS_ALLOC_SLICES=1`）结果一致。
 5. **D3/D4**：按 `trimmed_dirty_volume_defects_draft.md` §4.5 / §5.5 原样执行。
-6. **HCB**：挂载期预分析值与实际元素数打印对账；元素耗尽返回 `RC_ERR_STATE`
+6. **元素区**：挂载期预分析值与实际元素数打印对账；元素耗尽返回 `RC_ERR_STATE`
    且树状态不变（故障注入：把 slack 配成 0）。
 7. **锁**：宿主 `pthread` 后端跑多线程压力（片锁争用 + 锁序断言）；
    `kernel.elf` 上跑 kshell 并发两路 mount/umount；`TEST_SYNC` 回归不退化。
@@ -729,7 +766,7 @@ kernel 锁钩子 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
 9. **并发**：`rfs_alloc_core_mt_test` 在 ASan+UBSan 与 **TSan** 下全绿；块绝不双发、
    inode 终态 `free_total` 复原、`fr_check`/`extent_ok` 通过。
 10. **真实碎片镜像**：`rfs_alloc_core_image_test` 在 32 GiB GTAV 碎片盘（删 40%）上全绿；
-    已量化 D4 的 1.96M 块 gap、1.5× slack 余量、HCB ~13 MiB 实测；镜像只读（mtime 不变）。
+    已量化 D4 的 1.96M 块 gap、1.5× slack 余量、元素区 ~13 MiB 实测；镜像只读（mtime 不变）。
 11. **真实镜像并发**：同一张盘上 blk_group 4 线程（原子位图，峰值 36,776，双发 0）+
     inode_space 4 写/2 读（终态 `free_total` 复原）；ASan+UBSan 与 TSan 均全绿。
 
@@ -739,10 +776,10 @@ kernel 锁钩子 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
 
 | 项 | 说明 |
 |---|---|
-| HCB slack 缺省值 | 1.25× 还是 2×？由 24 GiB 脏卷实测碎片增长决定，先按 1.5× 试 |
-| 位图副本的 4K 对齐 | `slice_base` 要求 4K 对齐；HCB 首地址 4K 对齐 + 切片起点按 32768 bit 倍数切即可满足，需在 W4 里加断言 |
+| 元素区 slack 缺省值 | 1.25× 还是 2×？由 24 GiB 脏卷实测碎片增长决定，先按 1.5× 试 |
+| 位图副本的 4K 对齐 | `slice_base` 要求 4K 对齐；元素区首地址 4K 对齐 + 切片起点按 32768 bit 倍数切即可满足，需在 W4 里加断言 |
 | 42 处 `new[]` 的清理 | 本轮不动；`rfs_alloc.cpp:511` 的 4096 块魔数是第一批候选（`rfs_iplane.cpp:75` 随 W3.5 自然消失） |
 | `Ktemplats::RBTree` 的 `size()` | O(n) 递归遍历（`Ktemplats.h:704`）；extent 树自己维护 `n_ext_` 计数，热路径不许调 `size()` |
-| extent 节点内存膨胀 | 56 B/条 vs 扁平 24 B/条（≈2.3×）；HCB 按 `E_ext` 精确给，1M 条极端态才会真付 |
-| `panic.elf` 侧 ravenfs | panic 场景没有 24 GiB 脏卷，HCB 按同一代码路径但预期小得多；若真不够，返回 `RC_ERR_STATE` 而不是 halt |
+| extent 节点内存膨胀 | 56 B/条 vs 扁平 24 B/条（≈2.3×）；元素区按 `E_ext` 精确给，1M 条极端态才会真付 |
+| `panic.elf` 侧 ravenfs | panic 场景没有 24 GiB 脏卷，元素区按同一代码路径但预期小得多；若真不够，返回 `RC_ERR_STATE` 而不是 halt |
 | 锁的公平性 | `kmutex` 是 FIFO 严格交接；若将来发现"分配器短临界区被长等待拖慢"，再评估 `try_lock` 换片（router 已按此设计） |
