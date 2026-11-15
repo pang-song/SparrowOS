@@ -10,6 +10,8 @@ bits 64
 %define KTHREAD_CALL_BLOCK  4
 ; 5 / 6 号（旧 BQ 句柄系统）随 2026-11-06 第 4 跳删除，编号不复用。
 %define KTHREAD_CALL_BLOCK_IF_EQUAL  7
+; 8 号：带等待标签（第 5 参 r8）的阻塞入口；7 号保留给既有驱动。
+%define KTHREAD_CALL_BLOCK_IF_EQUAL_TAGGED  8
 idt_style_load:
     ;这里还要根据特权级是不是ring 3进行swapgs
     mov rsp, rdi
@@ -125,6 +127,11 @@ KTREAD_CALL_TEMPLATE KTHREAD_CALL_WAIT
 global block_if_equal
 block_if_equal:
 KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL
+
+; 带标签版：参数同上，第 5 参 wait_kind 走 r8，模板只置 rax 后 int 226。
+global block_if_equal_tagged
+block_if_equal_tagged:
+KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL_TAGGED
 
 global gs_offsetptr_dumper
 gs_offsetptr_dumper:

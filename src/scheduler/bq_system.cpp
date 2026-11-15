@@ -51,6 +51,7 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp)
         const task_state_t st = t->get_state();
         if (st != task_state_t::blocked) {
             // 已 ready/running/zombie/init：无需（也不可）唤醒，避免重复入队 [MS-7/MS-8]。
+            t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
             clamp->arr[i] = nullptr;
             continue;
         }
@@ -59,12 +60,14 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp)
             // 绝此刻 set_ready/异核入队；改为 wake_pending，交由其拥有核在 sched() 交接点补投。
             t->wake_pending = true;
             t->wake_pending_rax = rax_enc;
+            t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
             clamp->arr[i] = nullptr;   // 本项不参与第二轮入队
             continue;
         }
         t->priv_ctx.rax = rax_enc;
         t->set_ready();
         t->on_blockers_queue_bit = false;
+        t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
         t->task_event_shift(task::event_type_t::offline);
     }
 

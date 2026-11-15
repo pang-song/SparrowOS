@@ -397,7 +397,8 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
                                   Ktemplats::locked_list<task*>* q,
                                   uint64_t* check_address,
                                   uint64_t block_token,
-                                  task::event_type_t wait_type)
+                                  task::event_type_t wait_type,
+                                  uint8_t wait_kind)
 {
     per_processor_scheduler* scheduler = get_self_scheduler();
     task* blocked_task = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
@@ -422,6 +423,7 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
                 panic_with_kurd(context, make_kthreads_set_state_fatal());
             blocked_task->task_event_shift(wait_type);
             blocked_task->on_blockers_queue_bit = true;
+            blocked_task->wait_kind = wait_kind;
             // min_wakeup_stamp 只服务 sleep_queue（kthread_sleep）；阻塞在等待队列上的
             // 任务不参与任何扫描，无需写它。
             if (!q->inner.push_back(blocked_task)) {
@@ -449,7 +451,24 @@ void block_if_equal_cppenter(x64_standard_context_v2 *context)
                           (Ktemplats::locked_list<task*>*)context->rdi,
                           (uint64_t*)context->rsi,
                           context->rdx,
-                          (task::event_type_t)context->rcx);
+                          (task::event_type_t)context->rcx,
+                          (uint8_t)sync_wait_kind_t::wait_generic);
+}
+
+// 调用号 8：与 7 同一段入队临界区，额外写入第 5 参等待标签。
+// 标签只允许 none/generic/reader/writer；非法值属于调用方编程错误。
+void block_if_equal_tagged_cppenter(x64_standard_context_v2 *context)
+{
+    const uint64_t kind = context->r8;
+    if (kind > (uint64_t)sync_wait_kind_t::wait_writer)
+        panic_v2(context, "block_if_equal_tagged: illegal wait_kind=%llu",
+                 (unsigned long long)kind);
+    block_if_equal_commit(context,
+                          (Ktemplats::locked_list<task*>*)context->rdi,
+                          (uint64_t*)context->rsi,
+                          context->rdx,
+                          (task::event_type_t)context->rcx,
+                          (uint8_t)kind);
 }
 
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
@@ -480,9 +499,16 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
             block_if_equal_cppenter(frame);
             break;
         }
+        case kthread_call_num::block_if_equal_tagged:
+        {
+            block_if_equal_tagged_cppenter(frame);
+            break;
+        }
         default:
         {
-            //panic
+            // 坏调用号以前静默 iret 返回，调用方会以为成功；ABI 扩展后必须显式炸。
+            panic_v2(frame, "unknown kthread call number rax=0x%llx",
+                     (unsigned long long)frame->rax);
         }
     }
 }

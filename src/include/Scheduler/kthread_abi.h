@@ -30,6 +30,12 @@ extern "C" {
     //   返回值：0 = 谓词已翻、没等；1 = 阻塞后被唤醒
     uint64_t block_if_equal(Ktemplats::locked_list<task*>* q, uint64_t* checker,
                             uint64_t block_token, task::event_type_t wait_type);
+    // 带等待标签版（调用号 8）：参数同 block_if_equal，另加第 5 参
+    // wait_kind（sync_wait_kind_t）。标签在 trap 内、task_lock 下写入，
+    // 与入队同一临界区；出队时由 bq_flush_pending 清零。
+    uint64_t block_if_equal_tagged(Ktemplats::locked_list<task*>* q, uint64_t* checker,
+                                   uint64_t block_token, task::event_type_t wait_type,
+                                   uint64_t wait_kind);
     uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result);
     ckurd release_kthread(uint64_t tid);
     // bq_pop_all / bq_flush_pending 见 Scheduler/bq_system.h（C++ 链接，非 syscall 入口）

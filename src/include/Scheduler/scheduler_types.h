@@ -108,6 +108,16 @@ enum task_blocked_reason_t : uint8_t {
     no_job
 };
 
+// 等待队列标签：只在任务挂在等待队列上期间有效（on_blockers_queue_bit==true），
+// 入队时写、出队时清、排队期间冻结。FIFO 读写锁靠它区分队首是读者还是写者，
+// 从而只醒「连续的读者」或「一个写者」，不广播整条队列。
+enum sync_wait_kind_t : uint8_t {
+    wait_none = 0,
+    wait_generic,
+    wait_reader,
+    wait_writer
+};
+
 namespace kthread_call_num {
     // 5 = block_to_queue、6 = block_to_queue_if_equal 随句柄系统退役删除，编号不复用
     // （历史栈回溯/日志里的调用号需要保持可解读；3 = WAIT 从未落地，同此理留空）。
@@ -117,6 +127,9 @@ namespace kthread_call_num {
     constexpr uint64_t block = 4;
     // 指针版 block_if_equal：arg0 = Ktemplats::locked_list<task*>*，第 4 参 = wait_type。
     constexpr uint64_t block_if_equal = 7;
+    // 带等待标签版：参数同 7，另加第 5 参 r8 = sync_wait_kind_t。
+    // 睡眠锁（kmutex/krwlock/ksemaphore）用它入队；7 号继续服务既有驱动。
+    constexpr uint64_t block_if_equal_tagged = 8;
 };
 
 constexpr uint8_t DEFAULT_PRIVSTACK_PGS_COUNT = 4;

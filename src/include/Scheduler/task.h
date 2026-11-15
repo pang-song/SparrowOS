@@ -35,6 +35,10 @@ public:
     };
 
     bool on_blockers_queue_bit = false;
+    // 等待队列标签（sync_wait_kind_t）：仅在 on_blockers_queue_bit==true 期间有效。
+    // 由 block_if_equal_tagged 在 task_lock 内写入，bq_flush_pending 出队时清零；
+    // 排队期间冻结，唤醒侧可在持有队列锁时只读它来决定醒几个。
+    uint8_t wait_kind = 0;
     // [FIX-F4 / MS-1/4] 延迟唤醒位：唤醒者发现本任务「仍登记在某个核的 g_cpu_running[]」
     // （= 还没真正切离自己那片内核栈）时置位，绝不 set_ready/异核入队；
     // 由拥有核在 sched() 交接点补投（见 per_processor_scheduler::sched）。
