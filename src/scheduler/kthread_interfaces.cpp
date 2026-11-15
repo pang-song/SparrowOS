@@ -393,15 +393,14 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
 //      所以「判谓词 + 入队」必须与唤醒侧严格互斥（见 util/locked_list.h 头注）。
 //   3. 返回值整字赋值、不做位运算。契约只有两个值：
 //      0 = 谓词已翻、没等；1 = 阻塞后被唤醒。
-void block_if_equal_cppenter(x64_standard_context_v2 *context)
+static void block_if_equal_commit(x64_standard_context_v2 *context,
+                                  Ktemplats::locked_list<task*>* q,
+                                  uint64_t* check_address,
+                                  uint64_t block_token,
+                                  task::event_type_t wait_type)
 {
     per_processor_scheduler* scheduler = get_self_scheduler();
     task* blocked_task = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
-    Ktemplats::locked_list<task*>* q =
-        (Ktemplats::locked_list<task*>*)context->rdi;
-    uint64_t* check_address = (uint64_t*)context->rsi;
-    uint64_t block_token    = context->rdx;
-    task::event_type_t wait_type = (task::event_type_t)context->rcx;
 
     if (q == nullptr) {
         // 队列指针由调用方给出：null = 调用方编程错误（队列必须先于等待者
@@ -443,6 +442,16 @@ void block_if_equal_cppenter(x64_standard_context_v2 *context)
         scheduler->next_task_with_routine();
     }
 }
+
+void block_if_equal_cppenter(x64_standard_context_v2 *context)
+{
+    block_if_equal_commit(context,
+                          (Ktemplats::locked_list<task*>*)context->rdi,
+                          (uint64_t*)context->rsi,
+                          context->rdx,
+                          (task::event_type_t)context->rcx);
+}
+
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
 {
     switch(frame->rax){
