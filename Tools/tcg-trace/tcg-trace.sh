@@ -102,10 +102,12 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # 供同目录 qmp-*.
 # kernel 产物（init.elf/initramfs.img/kernel.elf）固定取脚本所在仓库根：
 # BASE 只管共享资源。worktree 里跑 tcg-trace 即验证该树的构建，不串 master。
 REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
+# 实验用 initramfs 覆盖（boot.cfg 后补 / 不同 mode）；默认仍是本树构建产物。
+INITRAMFS_IMG="${INITRAMFS_IMG:-$REPO_ROOT/initramfs.img}"
 # 设备表：ESP(serial=beefdead) / Linux root(deadbeef) / RavenFS 整盘 NS(cafed00d, 32GiB 4Kn raw)
 #         / blktest GPT 测试盘(0xdead0004, 4GiB, QEMU 默认 512 逻辑块 = 512e 路径)
 #         / kernel 日志卷(0xdead0005, 8GiB RavenFS v2.0 整盘 NS, 4Kn)
-ESP="$VM/efi_partion.img"
+ESP="${ESP:-$VM/efi_partion.img}"
 RAVENFS_NS="${RAVENFS_NS:-$VM/ravenfs-data.img}"   # 32GiB RavenFS 整盘 NS（4Kn，无分区表）
 BLKTEST_NS="${BLKTEST_NS:-$VM/blktest.img}"       # 4GiB GPT 测试盘（p1 mkswap / p2 头 16MiB 填 0x5A / p3 备用）
 RFS_KERNEL_NS="${RFS_KERNEL_NS:-$VM/rfs-kernel.img}"  # 8GiB RavenFS v2.0 kernel 日志卷（4Kn）
@@ -153,7 +155,7 @@ if [ -z "$OUTDIR" ]; then
   else OUTDIR="$VM/traces"; fi
 fi
 mkdir -p "$OUTDIR"
-for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$REPO_ROOT/initramfs.img" \
+for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$INITRAMFS_IMG" \
          "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS" "$BLKTEST_NS" "$RFS_KERNEL_NS"; do
   [ -e "$f" ] || { echo "缺少: $f" >&2; \
                    [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
@@ -164,7 +166,7 @@ done
 
 stage_esp() {
   "$MT/mmd"   -i "$ESP@@$OFF" ::/EFI ::/EFI/BOOT 2>/dev/null || true
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/initramfs.img" ::/initramfs.img          >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$INITRAMFS_IMG" ::/initramfs.img          >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/init.elf"       ::/init.elf               >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$BOOTLOADER"                 ::/EFI/BOOT/BOOTX64.efi   >/dev/null
 }
@@ -223,6 +225,8 @@ run_one() {
   # 先分类（在杀 QEMU 之前），再决定是否需要内存转储
   local res=OTHER
   if   [ "$reason" = MAGICBP ]; then res=FAULT
+  elif grep -q '##SYNC_PASS##' "$ser" 2>/dev/null; then res=SYNC_PASS
+  elif grep -q '##SYNC_FAIL'   "$ser" 2>/dev/null; then res=SYNC_FAIL
   elif grep -qE 'kshell>|##KSH_READY##' "$ser" 2>/dev/null; then res=KSHELL
   elif grep -q 'PANIC'   "$ser" 2>/dev/null; then res=PANIC
   elif [ "$reason" = TIMEOUT ]; then res=HANG

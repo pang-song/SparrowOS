@@ -46,6 +46,8 @@ BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"   # 共享资源根（VMresources/hos
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 同 tcg-trace：kernel 产物固定取脚本所在仓库根，worktree 里跑即验证该树
 REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
+# 实验用 initramfs 覆盖（boot.cfg 后补 / 不同 mode）；默认仍是本树构建产物。
+INITRAMFS_IMG="${INITRAMFS_IMG:-$REPO_ROOT/initramfs.img}"
 QEMU_BIN="${QEMU_BIN:-/home/PS/PS_git/qemu/build/qemu-system-x86_64}"
 SMP="${SMP:-6}"
 CPU="${CPU:-host,+invtsc}"
@@ -84,7 +86,7 @@ VM="$BASE/VMresources"
 MT="$BASE/host_tools/mtools/usr/bin"
 TCGDIR="$REPO_ROOT/Tools/tcg-trace"      # 复用 QMP/转储/打捞 python 助手
 # 设备表：ESP(serial=beefdead) / Linux root(deadbeef) / RavenFS 整盘 NS(cafed00d, 32GiB 4Kn raw)
-ESP="$VM/efi_partion.img"
+ESP="${ESP:-$VM/efi_partion.img}"
 RAVENFS_NS="${RAVENFS_NS:-$VM/ravenfs-data.img}"   # 32GiB RavenFS 整盘 NS（4Kn，无分区表）
 OFF=$((2048 * 512))
 BOOTLOADER="$BASE/edk2/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
@@ -129,7 +131,7 @@ if [ -z "$OUTDIR" ]; then
   if [ -d "$(dirname "$STORE")" ]; then OUTDIR="$STORE/traces"; else OUTDIR="$VM/traces"; fi
 fi
 mkdir -p "$OUTDIR"
-for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$REPO_ROOT/initramfs.img" \
+for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$INITRAMFS_IMG" \
          "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS"; do
   [ -e "$f" ] || { echo "缺少: $f" >&2; \
                    [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
@@ -138,7 +140,7 @@ done
 
 stage_esp() {
   "$MT/mmd"   -i "$ESP@@$OFF" ::/EFI ::/EFI/BOOT 2>/dev/null || true
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/initramfs.img" ::/initramfs.img        >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$INITRAMFS_IMG" ::/initramfs.img        >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/init.elf"       ::/init.elf             >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$BOOTLOADER"                 ::/EFI/BOOT/BOOTX64.efi >/dev/null
 }
@@ -182,6 +184,8 @@ run_one() {
   # 分类
   local res=OTHER
   if   [ "$reason" = MAGICBP ]; then res=FAULT
+  elif grep -q '##SYNC_PASS##' "$ser" 2>/dev/null; then res=SYNC_PASS
+  elif grep -q '##SYNC_FAIL'   "$ser" 2>/dev/null; then res=SYNC_FAIL
   elif grep -q 'kshell>' "$ser" 2>/dev/null; then res=KSHELL
   elif grep -q 'PANIC'   "$ser" 2>/dev/null; then res=PANIC
   elif [ "$reason" = TIMEOUT ]; then res=HANG
