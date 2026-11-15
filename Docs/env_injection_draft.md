@@ -85,6 +85,38 @@
 3. **可能失败的能力必须能失败**：返回 `bool` / `nullptr`；**绝不在回调里
    trap / halt / panic**。回滚责任在调用方。
 
+### 2.1 本仓库已有的三种注入方式（2026-11-16 盘点）
+
+| 范式 | 代表 | 耦合方式 | 多实例 | 多世界 | 失败语义 |
+|---|---|---|---|---|---|
+| **符号注入** | `rfs::platform_dma_alloc/free/log/time_now` | 链接期符号 | **否**（每镜像一份） | 每世界一个 TU | 可失败 |
+| **虚接口注入**（ABC + 派生） | `nvme::platform`、`e1000e::platform`、`r8169::platform`、`timing::raw_time_counter` | 类型（基类） | **是**（controller 存 `platform*`） | init / kernel / panic 各一份派生 | 可失败 |
+| **回调表注入**（本草案） | 拟用于 `rfs` | 数据（POD 函数指针） | 是 | 工厂返回 `static const env` | 可失败 |
+
+事实核对：
+
+- NVMe：`nvme::init_platform`（init）、`panic_platform`（panic）；kernel 用另一套
+  `NVMe_Controller`，不走这份驱动。
+- r8169：`r8169::init_platform`（init）、`r8169::kernel_platform`（kernel）。
+- e1000e：只有 `e1000e::init_platform`（init）。
+- 三者都把 `platform&` / `platform*` 存进 controller（`host_` / `plat_`），
+  所以**多实例注入在驱动层已经成立**。
+
+结论：
+
+1. **驱动层不是符号注入**，已经是数据耦合的虚接口；`rfs` 是唯一的符号注入。
+2. **不要**把驱动压平成 `rfs_env_t`：它们需要 `map_mmio/unmap_mmio/delay_us/
+   fine_counter/timebase` 这类强类型、驱动专属能力，ABC 是合适的工具。
+3. 真正该统一的是**公共能力的类型定义**。当前存在的重复：
+   - 3 份 `struct dma_buffer`（nvme / e1000e / r8169）+ 1 份 `rfs::dma_mem`；
+   - 3 份 `enum class log_level` + `rfs` 的 `platform_log`；
+   - 2 份 `scan_platform` 的 `log` 签名逐字重复（`panic_nvme.cpp` 注释自己写了
+     “两个基类的 log 签名逐字相同，一个 override 同时满足两边”）。
+   应抽成一套 `sys_*_ops` 公共定义，让 `rfs_env_t` 与驱动平台**共用类型**，
+   而不是每种方言各写一遍。
+4. 驱动只提供 `dma_alloc`（物理连续）是**对的**：DMA 缓冲必须物理连续。
+   FS 需要的是“只要 VA”的 `bulk` / `meta`，两类不能合并成同一个 `alloc`。
+
 ### 反模式（评审时直接打回）
 
 - 把配置（容量、超时、策略）塞进 env —— 那是入参，不是能力；
