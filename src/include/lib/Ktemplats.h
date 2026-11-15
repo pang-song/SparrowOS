@@ -271,6 +271,8 @@ protected:
     Node* bst_insert(const T& val, Node*& subroot, Node* parent_node) {
         if (subroot == nullptr) {
             subroot = allocate_node(val);
+            /* 池空/分配失败：整条 insert 返回 false，树一位不动（2026-11-15）。 */
+            if (subroot == nullptr) return nullptr;
             subroot->parent = parent_node;  // 设置父节点指针
             return subroot;
         }
@@ -498,6 +500,9 @@ public:
     {
         if(root==nullptr){
             root=allocate_node(value);
+            /* 2026-11-15：allocate_node 可返回 nullptr（池空/内存不足）。
+             * 旧实现直接 root->is_red 会空指针解引用；现在失败即树不动。 */
+            if(root==nullptr)return false;
             root->is_red=false;
             return true;
         }
@@ -695,6 +700,41 @@ public:
             cur = (c < 0) ? cur->right : cur->left;
         }
         return nullptr;
+    }
+
+    /* 首个「严格大于目标键」的节点（2026-11-15，extent 翻译树用）。
+     * cmp 与 find_by 同口径：cmp(cur->data) 返回「当前节点 vs 目标键」的序。
+     *   cmp <= 0 → 当前 ≤ 目标，右寻；cmp > 0 → 当前是候选，记下后左寻更小。
+     * 无候选返回 end()。 */
+    template<typename KeyCompare>
+    iterator upper_bound_by(KeyCompare cmp) {
+        Node* cur = root;
+        Node* best = nullptr;
+        while (cur) {
+            int c = cmp(cur->data);
+            if (c <= 0) {
+                cur = cur->right;
+            } else {
+                best = cur;
+                cur = cur->left;
+            }
+        }
+        return iterator(best, this);
+    }
+    template<typename KeyCompare>
+    const_iterator upper_bound_by(KeyCompare cmp) const {
+        const Node* cur = root;
+        const Node* best = nullptr;
+        while (cur) {
+            int c = cmp(cur->data);
+            if (c <= 0) {
+                cur = cur->right;
+            } else {
+                best = cur;
+                cur = cur->left;
+            }
+        }
+        return const_iterator(best, this);
     }
     // 基本操作
     size_t size() const

@@ -1,11 +1,14 @@
 # RavenFS 分配器移植 — 底层轮子调研与内存/锁策略（草案）
 
-> 状态：**draft — W1（侵入式红黑树）已落地，其余未落地**（2026-11-15 立）
+> 状态：**draft — W1 与「用户态翻译核心」已落地；mount / kernel 接线未做**（2026-11-15 立）
 > 修订 1：2026-11-15 设计方审核 —— extent 翻译树**改判为移植**（§3.2，用内核
 > `Ktemplats::RBTree`）；补 §1.1 把"舍掉的 wring_tail / DEFRAG / 软分配跨片"
 > 三样东西写清定义与不移植理由。
 > 修订 2：2026-11-15 设计方二次拍板 —— 侵入式红黑树**进 `Ktemplats.h`、返回值一律
 > bool**（§4.1）；已随百万级随机增删混沌测试交付，W1 关闭。
+> 修订 3：2026-11-15 设计方要求「先做成用户态可以链接测试的版本，先做用户态单测」——
+> 交付 `rfs_alloc_core.{h,cpp}`（§4.4），把 W2/W3/W3.5/W4 的**纯内存逻辑**一次落地，
+> 宿主参考模型逐操作对拍；**尚未**接 mount / I/O / kernel 锁。
 > 定位：把 `ravenfs/include/ravenfs/fs_allocator.hpp`（上帝类原型）的**语义**翻译进
 > SparrowOS 内核模块 `kernel/src/init/ravenfs/` 之前，先把"缺哪些轮子、轮子怎么用、
 > 内存从哪来、锁怎么给"这三件事写死。
@@ -162,7 +165,7 @@
 | # | 轮子 | 需求来源 | 现状 | 判定 |
 |---|---|---|---|---|
 | W1 | **侵入式 RB 树**（节点内嵌 / 零分配 / bound / bool 返回） | fr 主树 + 从树（一元素挂两树） | **已落地** `Ktemplats::RBTreeIntrusive`（§4.1） | **已交付**（百万混沌全绿） |
-| W2 | 有序树 `lower_bound`/`upper_bound` | fr 主树（lower）；extent 树（upper） | `RBTreeIntrusive` 已有；`Ktemplats::RBTree` 仍无 bound | fr 用它；extent 树用 `RBTree` + **补 `upper_bound_by`（~15 行）** |
+| W2 | 有序树 `lower_bound`/`upper_bound` | fr 主树（lower）；extent 树（upper） | `RBTreeIntrusive` 已有；`Ktemplats::RBTree` 已补 `upper_bound_by`（2026-11-15，~25 行） | fr 用侵入式；extent 树用 `RBTree` + `upper_bound_by`（§4.4） |
 | W3 | `erase(iterator)` / `erase(key)` | fr 主树；extent 树 | `RBTree` 只有 `erase(const T&)`（按值，需探针） | fr 走 W1；extent 树用按值版（Compare 只认 lblk） |
 | W4 | **元素存储（可失败、稳态零分配）** | 侵入式树的元素内存 | `operator new` OOM 硬停；`kpoolmemmgr` 可失败 | **缺**（§6） |
 | W5 | **锁**：`std::mutex` / `std::shared_mutex` + guards | 每片 `slice_lock`；inode 面双锁 | `kmutex` / `krwlock` 已落地（`ab7a638`） | **有**（§7） |
@@ -291,6 +294,62 @@ protected:
 
 注意 `size()` 是 O(n) 递归遍历（`Ktemplats.h:704`）：树里维护一个自己的 `n_ext_` 计数，
 **不要**在热路径调 `size()`。
+
+---
+
+### 4.4 用户态翻译核心（本次交付：`rfs_alloc_core`）
+
+设计方口径：**先把 fs_allocator 的语义翻成用户态可链接、可单测的版本**，再接 mount/IO。
+因此本轮新增两个**纯内存**文件（不 include `rfs_platform.h` / `rfs_internal.h` / `mount`）：
+
+| 文件 | 内容 |
+|---|---|
+| `src/include/init/ravenfs/rfs_alloc_core.h` | `rfs_hcb` / `fr_space` / `rfs_extent_tree` / `blk_slice` / `blk_group` / `inode_space` 的接口与不变量 |
+| `src/init/ravenfs/rfs_alloc_core.cpp` | 逐条翻译 god 的 `mgr_slice_t` / `inode_data_plane_t` / router |
+| `src/tests/rfs_alloc_core_test.cpp` | 宿主参考模型对拍 + 随机差分 + 故障注入 |
+
+翻译对位表：
+
+| god | 本轮 | 语义保留点 |
+|---|---|---|
+| `mgr_slice_t` | `blk_slice` | 全局位号、主从双树（侵入式）、best-fit 头部上挖、`free_interval` 邻接融合、`soft_occupy` 锚定前缀、`test_interval` 双查 |
+| `fs_allocator_t`（block 组） | `blk_group` | 2^n 片数推导 / 末片非空 / `per_slice_bits`、per-CPU preferred、分配 `try_lock` 忙则换片、定点对阻塞抢、跨片释放、跨片锚定续圈 |
+| `inode_data_plane_t` | `inode_space` | fr 主从树 best-fit/幂等释放/不合并、extent 稠密无洞校验、`locate` 翻译、`grow` 取片→extent→fr 的顺序与回滚 |
+| `std::set` / `boost::intrusive` | `Ktemplats::RBTreeIntrusive` / `Ktemplats::RBTree` | 一元素双钩子；extent 节点池；`upper_bound_by` + `allocate_node` 判空（§4.3） |
+| HCB（§6） | `rfs_hcb` + 各池空闲链 | bump 一次要够；**稳态零分配**；池空 → `RC_ERR_STATE` 且树不动 |
+
+**刻意未移植**（与 §1.1 一致）：`wring_tail`、`DEFRAG` / `alloc_hard_longest_first`、
+跨片软分配（`soft_alloc` / `block_alloc_soft`）。`block_occupy_soft` 与 `block_free`
+按完整版保留（trimmed 的 `occupy_tail` / `free_run` 是它们的单段退化形态）。
+
+失败模型（对位 §5.3）：
+
+- `free_interval` 纯插入 = 净 +1，先 `pool_take()` 再动树；池空 → `RC_ERR_STATE`，树不动；
+- 融合 1/2 邻、alloc 切分 = 复用被摘元素（净 ≤ 0），零分配；
+- `grow`：先备 fr 元素 → 改 extent → 扩上界 → 插 fr；任一步失败退片、`pieces` 不动；
+- 元素池容量由调用方（挂载期预分析）给；`blk_group::init` 的 `slack_per_slice`
+  就是 §6.4 的 slack 入口。
+
+锁：**目前只做了宿主/空实现两档**（`USER_MODE` = `std::mutex` / `std::shared_mutex`；
+其余 = 空实现）。**这是本轮唯一未闭合的世界边界**：`kernel.elf` 必须接
+`kmutex` / `krwlock`，而 init/panic 要空实现；同一批 `.o` 同时链进三个世界，
+所以接线时应改成 `rfs_platform.h` 的**链接期 lock 钩子**（不能靠编译期宏，
+否则 kernel 会静默用到空锁）。`rfs_alloc_core.h` 文件末尾已写 TODO。
+
+宿主验收（ASAN+UBSAN）：
+
+```
+g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+    -DUSER_MODE -I src/include src/tests/rfs_alloc_core_test.cpp \
+    src/init/ravenfs/rfs_alloc_core.cpp -o /tmp/opencode/rfs_alloc_core_test
+/tmp/opencode/rfs_alloc_core_test [seed]
+```
+
+覆盖：HCB 边界；fr 装载负例 / 池空原子失败 / **30 万 op** 与区间模型逐条对拍；
+extent 树 `upper_bound_by` / 节点池；block 片 **12 万 op**（alloc 与位图模型逐结果对拍、
+free 重叠拒绝、soft_occupy、test_interval）；4 片路由 **8 万 op**（逐片 dump 与全局位图
+对拍、排空、逐块榨干再全还）；inode 面全域 `locate` 对拍 + grow 扩尾合并 + 块耗尽
+`NO_BLOCK` + extent 节点池空回滚。多 seed 全绿（约 21 s / seed，含 ASAN）。
 
 ---
 
@@ -505,16 +564,18 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 |---|---|---|---|
 | W0 | `rfs_rb_compat.h`：`container_of` + errno→`RC_*` | ~40 行新增 | 0.5 d |
 | W1 | `Ktemplats::RBTreeIntrusive` + 宿主单测/百万混沌（**已完成**） | `Ktemplats.h` ~330 行 + 测试 ~520 行 | ✅ |
-| W2 | `rfs_hcb`：页组 + bump + 空闲链 + 预分析算大小 | ~150 行 | 1.5 d |
-| W3 | `fr_allocator` 双 owning 树 → 单元素双钩子；`load/alloc/contains` 改用 bound | 重写 ~150 行 | 1 d |
-| W3.5 | `iplane` 扁平数组 → `extent_tree_t : Ktemplats::RBTree<ip_extent, ip_extent_cmp>`：补 `upper_bound_by` + `allocate_node` 判空；节点来自 HCB 池；删扩容 / `1<<20` 上限 / O(n²) | 新增 ~80 行，删 ~60 行 | 1 d |
-| W4 | 块组 `mgr_slice_t` + router 移植（整卷位图 + 4K 切片 + 每片 `kmutex` + per-CPU preferred） | 新增 ~600 行，删窗口实现 ~400 行 | 3 d |
+| W2 | `rfs_hcb`：页组 + bump + 空闲链（**宿主核心已交付**，§4.4；页源接线待做） | ~80 行 + 池 | ◐ |
+| W3 | fr 双 owning 树 → 单元素双钩子（**宿主核心已交付**；存储层 load/sync 接线待做） | `fr_space` ~260 行 | ◐ |
+| W3.5 | extent 树（**宿主核心已交付**）：`upper_bound_by` + `allocate_node` 判空 + 节点池 + `locate`/`grow`；iplane 落盘接线待做 | `rfs_extent_tree` ~110 行 | ◐ |
+| W4 | 块组 `mgr_slice_t` + router（**宿主核心已交付**；替换窗口位图实现待做） | `blk_slice`+`blk_group` ~520 行 | ◐ |
 | W5 | D4：`meta_floor_` 只保 `root_dentry_blk + 2`，位图权威 | 改 ~20 行 | 0.5 d |
 | W6 | D3：上限 `bitmap_start / 2` + 下标数组 heapsort 查物理重叠 | ~50 行 | 0.5 d |
 | W7 | D5（本文件顺带登记）：fr 装载/分配/查含去线性扫描 | 随 W3 | — |
 | W8 | 宿主自测（`-DUSER_MODE`）+ kshell 走查 | 验证 | 1 d |
 
 约 **9.5 人日**；真正新写的代码不到 1,100 行，其余是复用与删减。
+W2–W4 的纯内存逻辑已一次交付（§4.4），剩余是**接线**：页源 / 挂载装载 / 落盘 /
+kernel 锁钩子 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
 
 ---
 
@@ -536,6 +597,9 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
    且树状态不变（故障注入：把 slack 配成 0）。
 7. **锁**：宿主 `pthread` 后端跑多线程压力（片锁争用 + 锁序断言）；
    `kernel.elf` 上跑 kshell 并发两路 mount/umount；`TEST_SYNC` 回归不退化。
+8. **用户态翻译核心（本轮）**：`rfs_alloc_core_test` 全绿 —— fr 30 万 op / block 12 万 op /
+   路由 8 万 op 与参考模型逐操作对拍；装载负例、重叠拒绝、池空原子失败、grow 回滚
+   全部覆盖；ASAN+UBSAN 多 seed。
 
 ---
 
