@@ -734,4 +734,466 @@ public:
 private:
     // ...
 };
+
+/* ════════════════════════════════════════════════════════════════════════
+ * RBIntrusiveNode / RBTreeIntrusive —— 侵入式红黑树（零分配）
+ *
+ * 与上面的 RBTree 分工（两者互不影响，RBTree 一行未改）：
+ *   · RBTree           —— 容器**拥有**节点：allocate_node/deallocate_node 可覆写成
+ *                         池分配，insert 自动建节点、clear 自动释放；
+ *   · RBTreeIntrusive  —— 节点**嵌在调用方元素里**，轮子不分配、不释放、也不提供
+ *                         任何分配接口。同一元素可嵌多个节点 → 同时挂多棵树
+ *                         （分配器「主树 by_base + 从树 by_size」的地基）。
+ *
+ * 返回值纪律：**所有成功/失败一律 bool**（true = 成功），不再返回 errno / 结果码。
+ *   · insert 等键 → false，树一位不动（key 唯一契约）；
+ *   · erase  未命中 → false；
+ *   · check  不变量被破坏 → false。
+ *   查找类返回 T*（nullptr = 未命中）——那不是「成功/失败」，是「有没有」，与
+ *   find/first/next 的家常写法一致。
+ *
+ * 模板参数：
+ *   T       —— 元素类型（void* 到 T 的还原由 Hooks 负责）；
+ *   Hooks   —— 双向映射，两个 static 内联函数：
+ *                static RBIntrusiveNode& node(T& v);       // 值 → 节点
+ *                static T& owner(RBIntrusiveNode& n);      // 节点 → 值
+ *              两者必须互逆；owner 一律写成
+ *              `*reinterpret_cast<T*>((char*)&n - offsetof(T, hook))`（零成本）。
+ *              为什么不做成成员指针模板参数：成员指针 → 偏移只能靠取空指针
+ *              成员地址（UB，UBSan 会报警），而 offsetof(成员名) 是编译器内建，
+ *              是这条链路上唯一干净的口子。
+ *   Compare —— int (*)(const T&, const T&)：a<b 返负、a==b 返 0、a>b 返正。
+ *
+ * 用法（一条区间同时挂两棵树）：
+ *   struct run { uint64_t base, len; RBIntrusiveNode by_base, by_size; };
+ *   struct hooks_base {
+ *       static RBIntrusiveNode& node(run& r) { return r.by_base; }
+ *       static run& owner(RBIntrusiveNode& n) {
+ *           return *reinterpret_cast<run*>((char*)&n - offsetof(run, by_base));
+ *       }
+ *   };
+ *   static int cmp_base(const run& a, const run& b) { ... }
+ *   Ktemplats::RBTreeIntrusive<run, hooks_base, cmp_base> by_pos;
+ *   by_pos.insert(r);                       // false = 等键
+ *   run* lo = by_pos.lower_bound(probe);     // 首个 ≥ probe
+ *   by_pos.erase(r);
+ *
+ * 纪律：
+ *   · 元素存储与生命周期全归调用方；erase 只摘链，不碰元素内存；
+ *   · clear() 只把根置空（不回调任何释放），复用元素前需自行 insert；
+ *   · cmp **不得**读 left/right/parent/is_red（树内部字段）；
+ *   · 单线程无锁；并发场景由调用方用 kmutex/krwlock 或 spinlock 包住。
+ * ════════════════════════════════════════════════════════════════════════ */
+struct RBIntrusiveNode {
+    RBIntrusiveNode* left;
+    RBIntrusiveNode* right;
+    RBIntrusiveNode* parent;
+    bool             is_red;   /* true = 红，false = 黑 */
+};
+
+template <typename T, typename Hooks, int (*Compare)(const T&, const T&)>
+class RBTreeIntrusive {
+public:
+    using Node = RBIntrusiveNode;
+
+    RBTreeIntrusive() = default;
+    RBTreeIntrusive(const RBTreeIntrusive&) = delete;
+    RBTreeIntrusive& operator=(const RBTreeIntrusive&) = delete;
+
+    /* ── 基本操作 ── */
+
+    /* 插入（键唯一）：false = 等键已存在，树与 value 的节点均不改动。 */
+    bool insert(T& value)
+    {
+        Node& node = Hooks::node(value);
+        Node** link = &root_;
+        Node* parent = nullptr;
+
+        while (*link) {
+            parent = *link;
+            const int c = Compare(value, Hooks::owner(*parent));
+            if (c < 0)      link = &parent->left;
+            else if (c > 0) link = &parent->right;
+            else            return false;
+        }
+        node.parent = parent;
+        node.left = nullptr;
+        node.right = nullptr;
+        node.is_red = true;
+        *link = &node;
+        insert_fixup(&node);
+        ++count_;
+        return true;
+    }
+
+    /* 删除（按值查找）：false = 该键不在树中（不做任何改动）。 */
+    bool erase(T& value)
+    {
+        Node* target = find_node(value);
+        if (target == nullptr) return false;
+        erase_node(target);
+        --count_;
+        return true;
+    }
+
+    /* 摘掉全部节点：只清根与计数，**不释放、不改元素的链接字段**。 */
+    void clear()
+    {
+        root_ = nullptr;
+        count_ = 0;
+    }
+
+    /* ── 查找 ── */
+
+    T* find(const T& probe)
+    {
+        Node* n = find_node(probe);
+        return n ? &Hooks::owner(*n) : nullptr;
+    }
+    const T* find(const T& probe) const
+    {
+        const Node* n = find_node(probe);
+        return n ? &Hooks::owner(const_cast<Node&>(*n)) : nullptr;
+    }
+    bool contains(const T& probe) const { return find_node(probe) != nullptr; }
+
+    /* 首个 ≥ probe（lower_bound）/ 首个 > probe（upper_bound）；无则 nullptr。 */
+    T* lower_bound(const T& probe)
+    {
+        Node* n = lower_bound_node(probe);
+        return n ? &Hooks::owner(*n) : nullptr;
+    }
+    T* upper_bound(const T& probe)
+    {
+        Node* n = upper_bound_node(probe);
+        return n ? &Hooks::owner(*n) : nullptr;
+    }
+
+    /* 最左 / 最右；空树 nullptr。 */
+    T* first()
+    {
+        if (root_ == nullptr) return nullptr;
+        return &Hooks::owner(*subtree_min(root_));
+    }
+    T* last()
+    {
+        if (root_ == nullptr) return nullptr;
+        return &Hooks::owner(*subtree_max(root_));
+    }
+
+    /* 中序后继 / 前驱；到头 nullptr。 */
+    T* next(T& value)
+    {
+        Node* n = successor(&Hooks::node(value));
+        return n ? &Hooks::owner(*n) : nullptr;
+    }
+    T* prev(T& value)
+    {
+        Node* n = predecessor(&Hooks::node(value));
+        return n ? &Hooks::owner(*n) : nullptr;
+    }
+
+    /* ── 规模 ── */
+    size_t size() const { return count_; }   /* O(1)（对比 RBTree::size() 是 O(n)） */
+    bool   empty() const { return root_ == nullptr; }
+
+    /* ── 不变量自检（O(n)）──
+     * 校验：父子指针自洽（根 parent==nullptr）、颜色合法、红红不相邻、
+     * 黑高一致、中序严格递增（cmp>0）、根为黑、节点计数与 count_ 一致。
+     * 仅调试/单测使用（O(n) + 递归），热路径勿调。 */
+    bool check() const
+    {
+        if (root_ != nullptr) {
+            if (root_->parent != nullptr) return false;
+            if (root_->is_red) return false;
+        }
+        const T* prev_value = nullptr;
+        size_t visited = 0;
+        int black_height = 0;
+        return check_rec(root_, nullptr, prev_value, visited, black_height) &&
+               visited == count_;
+    }
+
+private:
+    Node* root_ = nullptr;
+    size_t count_ = 0;
+
+    static Node* subtree_min(Node* n)
+    {
+        while (n->left) n = n->left;
+        return n;
+    }
+    static Node* subtree_max(Node* n)
+    {
+        while (n->right) n = n->right;
+        return n;
+    }
+    static Node* successor(Node* n)
+    {
+        if (n->right) return subtree_min(n->right);
+        Node* p = n->parent;
+        while (p && n == p->right) { n = p; p = p->parent; }
+        return p;
+    }
+    static Node* predecessor(Node* n)
+    {
+        if (n->left) return subtree_max(n->left);
+        Node* p = n->parent;
+        while (p && n == p->left) { n = p; p = p->parent; }
+        return p;
+    }
+
+    Node* find_node(const T& probe) const
+    {
+        Node* cur = root_;
+        while (cur) {
+            const int c = Compare(probe, Hooks::owner(*cur));
+            if (c == 0) return cur;
+            cur = (c < 0) ? cur->left : cur->right;
+        }
+        return nullptr;
+    }
+    Node* lower_bound_node(const T& probe) const
+    {
+        Node* cur = root_;
+        Node* best = nullptr;
+        while (cur) {
+            if (Compare(Hooks::owner(*cur), probe) < 0) {   /* cur < probe → 右寻 */
+                cur = cur->right;
+            } else {                                        /* cur ≥ probe → 记候选、左寻更小 */
+                best = cur;
+                cur = cur->left;
+            }
+        }
+        return best;
+    }
+    Node* upper_bound_node(const T& probe) const
+    {
+        Node* cur = root_;
+        Node* best = nullptr;
+        while (cur) {
+            if (Compare(Hooks::owner(*cur), probe) <= 0) {  /* cur ≤ probe → 右寻 */
+                cur = cur->right;
+            } else {
+                best = cur;
+                cur = cur->left;
+            }
+        }
+        return best;
+    }
+
+    /* ── 旋转 ── */
+    void rotate_left(Node* node)
+    {
+        Node* right = node->right;
+        Node* parent = node->parent;
+
+        node->right = right->left;
+        if (right->left) right->left->parent = node;
+        right->parent = parent;
+        if (!parent)             root_ = right;
+        else if (node == parent->left)  parent->left = right;
+        else                            parent->right = right;
+        right->left = node;
+        node->parent = right;
+    }
+    void rotate_right(Node* node)
+    {
+        Node* left = node->left;
+        Node* parent = node->parent;
+
+        node->left = left->right;
+        if (left->right) left->right->parent = node;
+        left->parent = parent;
+        if (!parent)             root_ = left;
+        else if (node == parent->right) parent->right = left;
+        else                            parent->left = left;
+        left->right = node;
+        node->parent = left;
+    }
+
+    /* 插入后修复：自 node 上溯处理红红冲突（CLRS 三种 case 的镜像版）。 */
+    void insert_fixup(Node* node)
+    {
+        Node* parent;
+        while ((parent = node->parent) && parent->is_red) {
+            Node* gparent = parent->parent;   /* 父红 ⇒ 父非根 ⇒ 祖父存在 */
+            Node* uncle;
+            if (parent == gparent->left) {
+                uncle = gparent->right;
+                if (uncle && uncle->is_red) {             /* case 1：叔红 → 上推 */
+                    parent->is_red = false;
+                    uncle->is_red = false;
+                    gparent->is_red = true;
+                    node = gparent;
+                    continue;
+                }
+                if (node == parent->right) {              /* case 2：折向 → 先左旋 */
+                    rotate_left(parent);
+                    node = parent;
+                    parent = node->parent;
+                }
+                parent->is_red = false;                  /* case 3：直向 → 右旋 */
+                gparent->is_red = true;
+                rotate_right(gparent);
+            } else {
+                uncle = gparent->left;
+                if (uncle && uncle->is_red) {
+                    parent->is_red = false;
+                    uncle->is_red = false;
+                    gparent->is_red = true;
+                    node = gparent;
+                    continue;
+                }
+                if (node == parent->left) {
+                    rotate_right(parent);
+                    node = parent;
+                    parent = node->parent;
+                }
+                parent->is_red = false;
+                gparent->is_red = true;
+                rotate_left(gparent);
+            }
+        }
+        root_->is_red = false;   /* 根恒黑 */
+    }
+
+    void transplant(Node* u, Node* v)
+    {
+        if (!u->parent)                 root_ = v;
+        else if (u == u->parent->left)  u->parent->left = v;
+        else                            u->parent->right = v;
+        if (v) v->parent = u->parent;
+    }
+
+    /* 双黑修复：x 处少一层黑（x 可 nullptr，parent 为 x 的父）。 */
+    void erase_fixup(Node* x, Node* parent)
+    {
+        while (x != root_ && (!x || !x->is_red)) {
+            Node* w;
+            if (parent->left == x) {                       /* x 是左孩子 */
+                w = parent->right;
+                if (w == nullptr) {                        /* 防御：合法树不可达 */
+                    x = parent;
+                    parent = x->parent;
+                    continue;
+                }
+                if (w->is_red) {                           /* case 1 */
+                    w->is_red = false;
+                    parent->is_red = true;
+                    rotate_left(parent);
+                    w = parent->right;
+                }
+                if ((!w->left || !w->left->is_red) &&
+                    (!w->right || !w->right->is_red)) {
+                    w->is_red = true;                      /* case 2 */
+                    x = parent;
+                    parent = x->parent;
+                } else {
+                    if (!w->right || !w->right->is_red) {
+                        if (w->left) w->left->is_red = false;   /* case 3 */
+                        w->is_red = true;
+                        rotate_right(w);
+                        w = parent->right;
+                    }
+                    w->is_red = parent->is_red;            /* case 4 */
+                    parent->is_red = false;
+                    if (w->right) w->right->is_red = false;
+                    rotate_left(parent);
+                    x = root_;
+                    break;
+                }
+            } else {                                       /* 镜像 */
+                w = parent->left;
+                if (w == nullptr) {
+                    x = parent;
+                    parent = x->parent;
+                    continue;
+                }
+                if (w->is_red) {
+                    w->is_red = false;
+                    parent->is_red = true;
+                    rotate_right(parent);
+                    w = parent->left;
+                }
+                if ((!w->right || !w->right->is_red) &&
+                    (!w->left || !w->left->is_red)) {
+                    w->is_red = true;
+                    x = parent;
+                    parent = x->parent;
+                } else {
+                    if (!w->left || !w->left->is_red) {
+                        if (w->right) w->right->is_red = false;
+                        w->is_red = true;
+                        rotate_left(w);
+                        w = parent->left;
+                    }
+                    w->is_red = parent->is_red;
+                    parent->is_red = false;
+                    if (w->left) w->left->is_red = false;
+                    rotate_right(parent);
+                    x = root_;
+                    break;
+                }
+            }
+        }
+        if (x) x->is_red = false;
+    }
+
+    void erase_node(Node* node)
+    {
+        Node* y = node;
+        Node* x;
+        Node* xparent;
+        bool y_was_red = node->is_red;
+
+        if (!node->left) {                                 /* ≤1 孩子 */
+            x = node->right;
+            xparent = node->parent;
+            transplant(node, node->right);
+        } else if (!node->right) {
+            x = node->left;
+            xparent = node->parent;
+            transplant(node, node->left);
+        } else {                                           /* 两个孩子 → 中序后继顶上 */
+            y = subtree_min(node->right);
+            y_was_red = y->is_red;
+            x = y->right;
+            if (y->parent == node) {
+                xparent = y;
+            } else {
+                xparent = y->parent;
+                transplant(y, y->right);
+                y->right = node->right;
+                y->right->parent = y;
+            }
+            transplant(node, y);
+            y->left = node->left;
+            y->left->parent = y;
+            y->is_red = node->is_red;
+        }
+        if (!y_was_red) erase_fixup(x, xparent);
+    }
+
+    static bool check_rec(const Node* n, const Node* parent,
+                          const T*& prev, size_t& visited, int& black_height)
+    {
+        if (n == nullptr) { black_height = 1; return true; }
+        if (n->parent != parent) return false;
+        if (n->is_red && parent && parent->is_red) return false;   /* 红红不相邻 */
+        ++visited;
+
+        int left_height = 0;
+        if (!check_rec(n->left, n, prev, visited, left_height)) return false;
+        const T& value = Hooks::owner(const_cast<Node&>(*n));
+        if (prev && Compare(*prev, value) >= 0) return false;      /* 中序严格递增 */
+        prev = &value;
+        int right_height = 0;
+        if (!check_rec(n->right, n, prev, visited, right_height)) return false;
+        if (left_height != right_height) return false;             /* 黑高一致 */
+        black_height = left_height + (n->is_red ? 0 : 1);
+        return true;
+    }
+};
+
 } // namespace Ktemplats

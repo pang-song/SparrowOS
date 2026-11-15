@@ -1,9 +1,11 @@
 # RavenFS 分配器移植 — 底层轮子调研与内存/锁策略（草案）
 
-> 状态：**draft — 调研结论，尚未落地代码**（2026-11-15 立）
-> 修订：2026-11-15 设计方审核 —— extent 翻译树**改判为移植**（§3.2，用内核
+> 状态：**draft — W1（侵入式红黑树）已落地，其余未落地**（2026-11-15 立）
+> 修订 1：2026-11-15 设计方审核 —— extent 翻译树**改判为移植**（§3.2，用内核
 > `Ktemplats::RBTree`）；补 §1.1 把"舍掉的 wring_tail / DEFRAG / 软分配跨片"
 > 三样东西写清定义与不移植理由。
+> 修订 2：2026-11-15 设计方二次拍板 —— 侵入式红黑树**进 `Ktemplats.h`、返回值一律
+> bool**（§4.1）；已随百万级随机增删混沌测试交付，W1 关闭。
 > 定位：把 `ravenfs/include/ravenfs/fs_allocator.hpp`（上帝类原型）的**语义**翻译进
 > SparrowOS 内核模块 `kernel/src/init/ravenfs/` 之前，先把"缺哪些轮子、轮子怎么用、
 > 内存从哪来、锁怎么给"这三件事写死。
@@ -19,12 +21,12 @@
 
 > **不重写轮子，先收编现成的；不扩 ABI，内存一次要够；锁用新做的可睡眠原语。**
 
-三条具体结论：
+四条具体结论：
 
-1. **侵入式红黑树不用新写**：`../../../ravenfs/include/linux/ravenfs_rbtree_intrusive.h` +
-   `../../../ravenfs/linux/ravenfs_rbtree_intrusive.c`（158 + 421 行）已经是平台中立、零分配、
-   key 唯一、带 `lower_bound`/`upper_bound`/`first`/`last`/`next`/`prev` 的成品，
-   Linux KO 在用、有 O(n) 自检。**只需把它的 errno 返回换成 `rc.hpp` 的 `RC_*`。**
+1. **侵入式红黑树已经落地**：`Ktemplats::RBTreeIntrusive`（`src/include/lib/Ktemplats.h`，
+   2026-11-15 设计方拍板：放 `Ktemplats.h`、返回值一律 bool）——零分配、节点内嵌、
+   同一元素可挂多棵树、带 `lower_bound`/`upper_bound`/`first`/`last`/`next`/`prev`/
+   O(1) `size()`/O(n) `check()`。算法与 ravenfs 仓 C 轮子同源，但**不引那份源码**。
 2. **内存不改 init 映像 ABI**：不动 `INIT_HEAP_SIZE` / `INIT_IMAGE_SIZE` /
    `PlayOSLoaderPkg` 的 `INIT_IMAGE_VA_SIZE`。分配器挂载时**一次性**要一段自己的
    HCB（页级、`platform_dma_alloc`），大小由**挂载期预分析**算出；运行期不扩张，
@@ -159,8 +161,8 @@
 
 | # | 轮子 | 需求来源 | 现状 | 判定 |
 |---|---|---|---|---|
-| W1 | **侵入式 RB 树**（member hook / 零分配 / lower+upper_bound / iterator_to） | 从树；主树亦可 | 内核无；**仓库有现成 C 轮子** | **复用**（§4.1） |
-| W2 | 有序树 `lower_bound`/`upper_bound` | fr 主树（lower）；extent 树（upper） | `Ktemplats::RBTree` 有迭代器与 `successor`/`predecessor`，**无 bound** | fr 走 W1；extent 树用 `RBTree` + **补 `upper_bound_by`（~15 行）** |
+| W1 | **侵入式 RB 树**（节点内嵌 / 零分配 / bound / bool 返回） | fr 主树 + 从树（一元素挂两树） | **已落地** `Ktemplats::RBTreeIntrusive`（§4.1） | **已交付**（百万混沌全绿） |
+| W2 | 有序树 `lower_bound`/`upper_bound` | fr 主树（lower）；extent 树（upper） | `RBTreeIntrusive` 已有；`Ktemplats::RBTree` 仍无 bound | fr 用它；extent 树用 `RBTree` + **补 `upper_bound_by`（~15 行）** |
 | W3 | `erase(iterator)` / `erase(key)` | fr 主树；extent 树 | `RBTree` 只有 `erase(const T&)`（按值，需探针） | fr 走 W1；extent 树用按值版（Compare 只认 lblk） |
 | W4 | **元素存储（可失败、稳态零分配）** | 侵入式树的元素内存 | `operator new` OOM 硬停；`kpoolmemmgr` 可失败 | **缺**（§6） |
 | W5 | **锁**：`std::mutex` / `std::shared_mutex` + guards | 每片 `slice_lock`；inode 面双锁 | `kmutex` / `krwlock` 已落地（`ab7a638`） | **有**（§7） |
@@ -168,7 +170,7 @@
 | W7 | 双链 `fs_run_dlist_t` | `all_dump` 出参 | 同上 | 可用 |
 | W8 | `std::vector` | **仅** `wring_tail` 一处（L768 `drop.reserve`） | 无 | **不需要**（不移植 wring_tail） |
 | W9 | 异常 / `bad_alloc` | 所有 insert 的失败通道 | `-fno-exceptions`；`new` 硬停 | 改成返回值（§5） |
-| W10 | `container_of` | 侵入式树取载荷 | 内核无（只有 `offsetof` 用于 static_assert） | **缺（2 行宏）** |
+| W10 | `container_of` | 侵入式树取载荷 | 已不需要：`Hooks::owner` 用 `offsetof(成员名)`（编译器内建，无 UB） | **不需要** |
 | W11 | 整卷位图装载 + 4K 对齐切片 | `slice_config_t` 要求 `slice_base` 4K 对齐 | trimmed 只有 4K 窗口 | **缺**（随 HCB 一起，§6） |
 | W12 | 排序（heapsort） | D3 的物理重叠校验 | 无 `<algorithm>` | **缺（~40 行）** |
 | W13 | CPU id | router 的 per-CPU preferred | `fast_get_processor_id()` | 有（需 `extern "C"` 桥 5 行） |
@@ -213,25 +215,48 @@
 
 ## 4. 现成可复用资产
 
-### 4.1 侵入式红黑树（W1 的主体）
+### 4.1 侵入式红黑树（W1 的主体）—— **已落地 `Ktemplats::RBTreeIntrusive`**
 
-`../../../ravenfs/include/linux/ravenfs_rbtree_intrusive.h`（158 行）+
-`../../../ravenfs/linux/ravenfs_rbtree_intrusive.c`（421 行）：
+2026-11-15 设计方二次拍板（覆盖上一版的"C 轮子 + errno→RC"方案）：
 
-- 节点 `struct rfs_rb_node { left/right/parent/color }` 嵌在调用方元素里；
-  同一元素可嵌多个节点 ⇒ **一条 fr 区间同时挂 `by_base` 与 `by_size` 两棵树**；
-- 零分配：轮子内不出现任何分配接口，元素内存全归调用方；
-- key 唯一：`insert` 拒绝 `cmp==0` 的重复键（树不动）；
-- 提供 `first/last/next/prev/lower_bound/upper_bound` + `rfs_rb_check`（O(n) 自检）；
-- 头注释已声明 C(gnu11) / C++(c++17) 双编，只 include 一个平台头。
+> "侵入式红黑树轮子代码进入 `src/include/lib/Ktemplats.h`，返回值一律通过 bool
+> 表示成功失败。"
 
-**移植时必须改的两处**（其余原样）：
+落地形态（`Ktemplats.h`，紧接 `RBTree` 之后；**`RBTree` 一行未改**）：
 
-1. 依赖 `ravenfs_platform.h` → 换成模块自己的极简头（`u8..u64`、`container_of`、
-   `RC_*`），**不再 include 任何 Linux 头**；
-2. `-EEXIST` / `-ENOENT` / `-EINVAL` 返回 → `RC_ERR_EXIST` / `RC_ERR_NOT_FOUND` /
-   `RC_ERR_STATE`（按设计方口径：**错误码统一走 `rc.hpp`，KURD 只在 kernel.elf 边界**）。
-   改动点只有 `insert`、`check` 与两处 bound 的空返回路径。
+| 项 | 决定 |
+|---|---|
+| 位置 | `src/include/lib/Ktemplats.h`（与 `RBTree` 同文件，头文件即轮子，无 `.cpp`） |
+| 节点 | `struct RBIntrusiveNode { left; right; parent; bool is_red; }`（32 B） |
+| 返回 | **全部 bool**：`insert` 等键 → false 且树不动；`erase` 未命中 → false；`check` 破坏 → false。查找类返回 `T*`（nullptr = 未命中） |
+| 模板参数 | `<T, Hooks, Compare>`：`Hooks::node(T&)→Node&` 与 `Hooks::owner(Node&)→T&` 双向映射；`Compare` 仍是 `int(*)(const T&, const T&)`（与 `RBTree` 同风格） |
+| 为什么不用成员指针模板参数 | 成员指针 → 偏移只能靠"取空指针的成员地址"（UB、UBSan 报），而 `offsetof(成员名)` 是编译器内建 —— 所以映射交给 Hooks 两个 2 行的 static 函数（零成本） |
+| 规模 | `size()` O(1)（`RBTree::size()` 是 O(n) 递归，别混用） |
+| 自检 | `check()`：父子自洽 / 颜色合法 / 红红不相邻 / 黑高一致 / 中序严格递增 / 根黑 / 计数一致 |
+
+与 ravenfs 仓 C 轮子的关系：算法同源（CLRS insert + delete 双黑修复，parent 指针版），
+但**不引那份 C 源码**，也不再需要 `ravenfs_platform.h`、`container_of` 宏、errno 映射。
+那份 C 轮子继续留作 Linux KO 侧实现（两边的"真值"仍是同一套不变量）。
+
+**验收（这次一并落地）**：`src/tests/rbtree_intrusive_test.cpp`
+
+```
+g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+    -I src/include src/tests/rbtree_intrusive_test.cpp -o /tmp/opencode/rbtree_intrusive_test
+/tmp/opencode/rbtree_intrusive_test [seed]
+```
+
+三层判据（ASAN+UBSAN 必开）：
+
+1. 边界单测：空树、单点、顺序 1000、逆序 5000、两头交替、删根、重复键、bound 边界、`clear` 复用；
+2. 双挂单测：一条元素同时挂 `by_base` / `by_size`，两棵树分别与 `std::set` 全序对拍，
+   交替使用"从先摘主后"与"主先摘从后"两种摘挂顺序；
+3. **百万次随机增删混沌**（大魔王）：1M key 宇宙 / 1,000,000 op，`std::set` 做 oracle，
+   逐 op 对账 size、每 4096 op 全树 `check()`、每 65536 op 全量中序对拍，
+   收尾随机全量排空 + 空树再删必 false；另加 4096 key / 20 万 op 的高翻台补刀。
+   节点池故意预填垃圾链接（0x1/0x2/0x3），证明轮子不依赖"干净节点"。
+
+多条 seed 全绿（`0x5eed1234` + 12 个随机 seed），单次约 4 s（含 ASAN）。
 
 ### 4.2 其余可参考件
 
@@ -479,7 +504,7 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 | 步 | 内容 | 产出 | 预估 |
 |---|---|---|---|
 | W0 | `rfs_rb_compat.h`：`container_of` + errno→`RC_*` | ~40 行新增 | 0.5 d |
-| W1 | 收编侵入式树（去平台头、改返回码）+ 单元自测 | 复用 579 行，改 ~20 行 | 0.5 d |
+| W1 | `Ktemplats::RBTreeIntrusive` + 宿主单测/百万混沌（**已完成**） | `Ktemplats.h` ~330 行 + 测试 ~520 行 | ✅ |
 | W2 | `rfs_hcb`：页组 + bump + 空闲链 + 预分析算大小 | ~150 行 | 1.5 d |
 | W3 | `fr_allocator` 双 owning 树 → 单元素双钩子；`load/alloc/contains` 改用 bound | 重写 ~150 行 | 1 d |
 | W3.5 | `iplane` 扁平数组 → `extent_tree_t : Ktemplats::RBTree<ip_extent, ip_extent_cmp>`：补 `upper_bound_by` + `allocate_node` 判空；节点来自 HCB 池；删扩容 / `1<<20` 上限 / O(n²) | 新增 ~80 行，删 ~60 行 | 1 d |
@@ -495,8 +520,10 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 
 ## 9. 验收
 
-1. **W1 树**：`rfs_rb_check` 全绿；同元素双挂两棵树、摘挂顺序（从先主后 / 主先从后）
-   与 god 一致；`lower_bound` / `upper_bound` 与 STL 对拍（宿主）。
+1. **W1 树**：`rbtree_intrusive_test` 三层全绿 —— 边界单测、双挂（从先主后/主先从后）、
+   **1,000,000 op 随机增删混沌**（std::set oracle + 周期 `check()` + 全量中序对拍 +
+   随机排空），ASAN+UBSAN 下多条 seed 通过；`lower_bound`/`upper_bound`/`next`/`prev`
+   逐 op 与 STL 对拍。
 2. **W3 fr**：装载 1M 条目 ≤ 100 ms（对比现在 O(n²) 不可完成）；best-fit 与 god 逐条对拍。
 3. **W3.5 extent 树**：与现扁平数组实现**逐条对拍**——`frag.img`（tree 态）与
    `direct.img`（direct 态）的 `dump_extents` 顺序/内容一致、`prepare` 落盘字节一致；
