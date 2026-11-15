@@ -19,6 +19,7 @@
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep
 #include "boot/boot_cfg.h"                                   // g_boot_cfg（ymir 世界选择）
 #include "boot/memdump_boot.h"                               // TEST_MEMDUMP 启动期转储
+#include "Scheduler/sleep_sync_selftest.h"                   // TEST_SYNC 合成回归
 #include "arch/x86_64/mem_init.h"                            // logical_processor_count（panic 探针选核）
 
 // ── 运行模式开关 ──────────────────────────────────────────────
@@ -115,6 +116,13 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         memdump_boot_test();
         // 不 spawn shell：本模式的唯一目的是串口取证；跑完让 ymir 睡死，
         // 现场（卷已挂载、dump 文件已提交）留给 QEMU/gdb 或宿主 rfs_admin。
+    } else if (g_boot_cfg.ymir == ymir_mode_t::TEST_SYNC) {
+        // ── 睡眠同步原语合成回归（kmutex / krwlock / ksemaphore）──
+        // 只验原语：FIFO 交接 / try_lock / 读者批唤醒 / 计数守恒。
+        // 串口标记：##SYNC_READY## / ##SYNC_PASS## / ##SYNC_FAIL:<reason>##。
+        pr_info("[YMIR] mode=TEST_SYNC\n");
+        sleep_sync_selftest();
+        // 跑完不 spawn shell：本模式唯一目的是串口取证，留给 QEMU/gdb。
     } else {
         // 测试分支（TEST_MMU / TEST_WRAITH）：代码由 git 历史兜底（见 kthread_ymir.h），
         // 当前仅跳过业务初始化，作为后续测试场景的落点。

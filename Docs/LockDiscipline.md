@@ -17,6 +17,7 @@
 | 宁失败不等待（诊断/统计/可能已被中断持有） | `spintrylock_cpp_t` + `spintrylock_try_guard`（失败即退）/ `spintrylock_spin_guard`（自旋） | trylock 是**策略**，不是掩盖锁序问题的手段 |
 | 等待期间必须开中断 | `enable_interrupt_guard` | 只能用于**不持 IF=0 锁**的段；否则开了中断就可能被同核重入打断自己 |
 | 需要「睡到事件发生」 | 不用锁：`Ktemplats::locked_list<task*>` + task 状态机（`block_if_equal`） | 自旋锁上睡眠 = 必死；见 `Docs/Sched/block_if_equal_pointer_draft.md` §二 |
+| 线程态、临界区可能较长（含堆分配 / STL 节点），允许睡眠 | `kmutex` / `krwlock` / `ksemaphore` + 配套 guard（`Scheduler/sleep_sync.h`） | FIFO 点唤醒、不惊群；**禁止**在 IRQ / IF=0 内使用；见 §三.4 |
 | 单写者计数器 / 只读诊断字段 | 不加锁，写注释标「单写者」 | 例：`cq_complex::interrupt_count` 仅中断路径累加 |
 
 **反模式（禁止）：**
@@ -42,6 +43,9 @@
 | `spinlock_interrupt_about_guard` | ctor 先 `cli` 再 `lock`；dtor 先 `unlock` 再还原 IF |
 | `spinrwlock_interrupt_about_read_guard` / `..._write_guard` | 同上，读写两版 |
 | `spintrylock_cpp_t` + `spintrylock_try_guard` / `spintrylock_spin_guard` | 尝试型锁，失败返回 / 自旋 |
+| `kmutex` + `kmutex_guard` | 可睡眠互斥（FIFO 严格交接；`try_lock` 非阻塞、不排队） |
+| `krwlock` + `krwlock_shared_guard` / `krwlock_unique_guard` | 可睡眠读写锁（FIFO；队首连续读者批唤醒，写者单个交接） |
+| `ksemaphore` + `ksemaphore_guard` | 可睡眠计数信号量（P 只能线程态；post 可在 IRQ） |
 | ~~`reentrant_spinlock_cpp_t`~~ | **已弃用**（commit c4a7438），不再新增调用点 |
 
 ---
@@ -103,6 +107,26 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 
 临界区内只做「数据结构搬运」，重活（`set_ready` / 唤醒 / 调度 / 内存分配）一律出锁做。
 范式：`bq_pop_all（锁内）→ 栈上 batch → 出锁后 bq_flush_pending`（`Scheduler/bq_system.cpp`）。
+点唤醒同源：`bq_pop_head` / `bq_pop_head_n` 锁内只弹队首，出锁才 flush。
+
+### 3.5 睡眠锁的层级（独立于自旋锁）
+
+`kmutex` / `krwlock` / `ksemaphore` **不进入**上面的自旋锁层级；它们自己按子系统
+总序拿取。硬规则：
+
+```
+跨子系统睡眠锁：先有书面总序再写代码；无总序 = 禁止嵌套。
+RavenFS full driver（待接线，先登记预期序）：
+    fr_lock_ (write) > extent_lock_ (write)
+    fr_lock_ (write) > slice_lock[i] (try 或 lock)
+    slice_lock[i] 之间永不嵌套；extent_lock_ 与 slice_lock 永不嵌套
+```
+
+- 允许「持睡眠锁 → 取短自旋锁」（例如堆内部锁）；禁止反向「持 IF=0 自旋锁 → 取睡眠锁」。
+- `try_lock` 是**非阻塞探针**：忙则 false、不排队、不保证 FIFO；只用于「忙则换片」这类策略。
+- IRQ / IPI / fault handler 内只能 `ksemaphore::post` 这类不睡眠的唤醒侧；
+  `lock` / `wait` / `lock_shared` 一律线程态（`sleep_sync.cpp` 有 `local_irq_enabled` 断言）。
+- 睡眠锁不支持递归、不支持读锁升级写锁、无优先级继承（`owner` 字段留给以后）。
 
 ---
 
@@ -128,6 +152,7 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
 | `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue` + r8169 `rx_waitq` / `l2.waitq` / `tx_entry[256].waitq`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe / r8169 | 最高（调度链） | 新增 2026-11-06；r8169 队列补登 2026-11-08；TX entry 队列补登 2026-11-08（M2a） |
+| `kmutex` / `krwlock` / `ksemaphore` 各自的 `locked_list::lock` | spinlock | 原语状态字段 + 等待队列 inner | scheduler（`sleep_sync`） | 睡眠锁自身；不进自旋锁层级 | **新增 2026-11-15**；FIFO 点唤醒，`wait_kind` 标签 |
 | ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
 | ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
@@ -210,6 +235,11 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
    5s 自扫依赖全局容器枚举，容器一删它就没腿；设计方判断「超时兜底是中断 CI 自动化
    水平不够时代的补丁」，改为「丢唤醒 = 永久挂起，防线移交 CI」（§七.7 同源决策）。
    以后要加超时必须先有一个不依赖全局句柄表的枚举机制。
+9. **睡眠锁只做 FIFO 点唤醒，不广播**（2026-11-15）
+   `kmutex` 用 `bq_pop_head` 严格交接；`ksemaphore` 每个 permit 交给队首；
+   `krwlock` 用 `task::wait_kind` 标签，一次只醒队首连续的读者或一个写者。
+   `bq_pop_all` 继续留给 i8042/NVMe/r8169 的广播语义，两者不混。
+   调用号 8 `block_if_equal_tagged` 在 trap 内、`task_lock` 下写标签，与入队同一临界区。
 
 ---
 

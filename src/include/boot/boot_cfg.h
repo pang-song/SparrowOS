@@ -112,6 +112,7 @@ enum class ymir_mode_t : uint8_t {
     TEST_MMU      = 1,   // 预留：MMU 压测分支
     TEST_WRAITH   = 2,   // 预留：WRAITH 验收分支
     TEST_MEMDUMP  = 3,   // 启动期整卷转储（目标卷 = panic.dump.target_volume_uuid）
+    TEST_SYNC     = 4,   // 睡眠同步原语合成回归（##SYNC_PASS## / ##SYNC_FAIL##）
 };
 
 struct boot_cfg_t {

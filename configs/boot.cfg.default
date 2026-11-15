@@ -15,7 +15,7 @@
 log.uart = 1
 # init_printk 的 GOP 文本控制台（滚屏极慢，默认关）
 log.gop  = 1
-# kthread_ymir 世界：0=normal 1=test_mmu 2=test_wraith
+# kthread_ymir 世界：0=normal 1=test_mmu 2=test_wraith 3=test_memdump 4=test_sync
 ymir.mode = 0
 # shell 前端：0=none 1=screen 2=spdb_net 3=ci_magicbp
 #   CI 路径不靠这里，而是对镜像副本后补 kshell.frontend=3。

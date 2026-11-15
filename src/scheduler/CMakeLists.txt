@@ -3,6 +3,8 @@ set(Scheduler_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/per_processor_scheduler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kthread_interfaces.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bq_system.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/sleep_sync.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/sleep_sync_selftest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/task_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/task.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/yield.asm

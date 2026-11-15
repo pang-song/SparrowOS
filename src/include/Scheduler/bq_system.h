@@ -35,6 +35,15 @@ struct blocked_tasks_clamps_t {
 void bq_pop_all(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* clamp);
 
 /*
+ * FIFO 点唤醒：调用方必须持 q->lock，从**队首**弹出 1 个 / 至多 n 个
+ * 到栈上 clamp，出锁后再 bq_flush_pending。与 bq_pop_all 的广播相对：
+ * 睡眠锁（kmutex/ksemaphore/krwlock）只醒该醒的人，不惊群。
+ */
+bool bq_pop_head(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* clamp);
+uint32_t bq_pop_head_n(Ktemplats::locked_list<task*>* q,
+                       blocked_tasks_clamps_t* clamp, uint32_t n);
+
+/*
  * 批量唤醒：对 clamp 里的每个 task 做「blocked → ready」并跨核入就绪队列。
  * 必须在队列锁**外**调用；函数内部先整批做状态迁移，再整批跨核入队。
  *

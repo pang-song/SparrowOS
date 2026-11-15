@@ -37,8 +37,33 @@ void bq_pop_all(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* batch)
     batch->is_queue_empty = q->inner.empty();
 }
 
-void bq_flush_pending(blocked_tasks_clamps_t *clamp)
+// FIFO 点唤醒：只动队首。与 bq_pop_all 同一两段式纪律（锁内只搬，锁外 flush）。
+bool bq_pop_head(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* batch)
 {
+    if (!q || !batch) return false;
+    batch->batch_count = 0;
+    if (!q->inner.empty()) {
+        batch->arr[0] = q->inner.pop_front_value();
+        batch->batch_count = 1;
+    }
+    batch->is_queue_empty = q->inner.empty();
+    return batch->batch_count != 0;
+}
+
+uint32_t bq_pop_head_n(Ktemplats::locked_list<task*>* q,
+                       blocked_tasks_clamps_t* batch, uint32_t n)
+{
+    if (!q || !batch || n == 0) return 0;
+    batch->batch_count = 0;
+    while (n-- && !q->inner.empty()) {
+        if (batch->batch_count >= 64) break;   // 与 bq_pop_all 同一 clamp 上限
+        batch->arr[batch->batch_count++] = q->inner.pop_front_value();
+    }
+    batch->is_queue_empty = q->inner.empty();
+    return batch->batch_count;
+}
+
+void bq_flush_pending(blocked_tasks_clamps_t *clamp){
     if (!clamp || clamp->batch_count == 0) return;
 
     // 唤醒返回码：1 = 已阻塞后被唤醒。bit1（= 超时唤醒）已随 5s 兜底删除。
