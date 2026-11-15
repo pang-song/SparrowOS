@@ -12,6 +12,7 @@
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/scheduler_types.h"
 #include "arch/x86_64/mem_init.h"
+#include "arch/x86_64/core_hardwares/serial_port.h"   // polling_puts：直写 COM1，绕过日志开关
 #include "ktime.h"
 #include "log/printk.h"
 #include "util/OS_utils.h"
@@ -23,6 +24,14 @@ constexpr uint64_t kPhaseBudgetUs = 20ull * 1000 * 1000;   // 单阶段 20s 上�
 constexpr uint64_t kPollUs        = 500;
 
 static inline uint64_t now_us() { return ktime::get_microsecond_stamp(); }
+
+// TEST_SYNC 的判据必须直写 COM1：内核日志后端在 ymir 阶段不保证还往 UART 打。
+static void serial_puts(const char* s)
+{
+    uint64_t n = 0;
+    while (s[n]) ++n;
+    polling_puts(s, n);
+}
 
 static inline uint32_t worker_cpu(uint32_t i)
 {
@@ -461,10 +470,10 @@ struct stress_ctx {
     u64ka      failed;
     u64ka      readers_active;
     u64ka      writer_flag;
-    uint64_t   m_counter;
-    uint64_t   sem_counter;
-    uint32_t   n;
-    uint32_t   iters;
+    uint64_t   m_counter = 0;
+    uint64_t   sem_counter = 0;
+    uint32_t   n = 0;
+    uint32_t   iters = 0;
 };
 
 struct stress_arg {
@@ -557,7 +566,7 @@ static const char* test_stress()
 
 void sleep_sync_selftest()
 {
-    pr_info("##SYNC_READY##\n");
+    serial_puts("##SYNC_READY##\r\n");
 
     const char* fail = test_mutex_fifo();
     if (!fail) fail = test_mutex_try();
@@ -565,6 +574,11 @@ void sleep_sync_selftest()
     if (!fail) fail = test_sem_fifo();
     if (!fail) fail = test_stress();
 
-    if (fail) pr_info("##SYNC_FAIL:%s##\n", fail);
-    else      pr_info("##SYNC_PASS##\n");
+    if (fail) {
+        serial_puts("##SYNC_FAIL:");
+        serial_puts(fail);
+        serial_puts("##\r\n");
+    } else {
+        serial_puts("##SYNC_PASS##\r\n");
+    }
 }
