@@ -29,6 +29,11 @@
 - 排期见本目录 `spdb_roadmap.md`。
 - **移植决策台账**见本目录 `porting_decisions.md`（2026-09-25 立）：把「原型 → 可堪一用 fs 命令」之间的
   设计迷雾落成逐条决策（已定 / 待定 / 阻塞），一点一点定。
+- **分配器移植前置调研**见本目录 `allocator_port_wheels_draft.md`（2026-11-15 立）：
+  `fs_allocator.hpp` 翻译进内核缺哪些轮子（侵入式红黑树 / 元素池 / 锁）、
+  内存预算怎么给（挂载期一次性 HCB、不改 init 映像 ABI）、锁怎么用
+  （`Scheduler/sleep_sync.h` 的 `kmutex`/`krwlock`）。
+- **trimmed 驱动缺陷台账**见本目录 `trimmed_dirty_volume_defects_draft.md`（D1–D4）。
 
 ## ⚠️ 不要再做的事
 - 不要把 kernel 侧当 RavenFS **结构/布局真值**——真值在 `ravenfs/`。
