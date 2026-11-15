@@ -12,6 +12,9 @@
 > 修订 4：2026-11-15 设计方要求「更真实场景：mkfs + rfs_admin 灌 GTAV + 随机删造碎片，
 > 并测 blk_group SMP / inode_space 读写争用」——交付并发测试与真实镜像只读靶场
 > （§4.5）；量化 D4 gap（1.96M 块）、1.5× slack 余量、HCB 实测 ~13 MiB。
+> 修订 6：2026-11-15 设计方指出 `blk_slice` / `blk_group` / `fr_space` 的 init 参数太杂、
+> `rfs_hcb` 与 kernel 的 `kpoolmemmgr` HCB 撞名 —— 统一改为 cfg 结构体 + 元素区，
+> 类名改 `rfs_elem_region`（不持有内存）；宿主测试统一 aligned_alloc/free。
 > 修订 5：2026-11-15 真实镜像上再补 **SMP / 读写争用相位** —— blk_group 4 线程
 > （原子位图查双发）峰值 36,776；inode_space 4 写 + 2 读，终态 fr 复原；ASan 与
 > TSan（含完整 mount 解析）均全绿。
@@ -310,7 +313,7 @@ protected:
 
 | 文件 | 内容 |
 |---|---|
-| `src/include/init/ravenfs/rfs_alloc_core.h` | `rfs_hcb` / `fr_space` / `rfs_extent_tree` / `blk_slice` / `blk_group` / `inode_space` 的接口与不变量 |
+| `src/include/init/ravenfs/rfs_alloc_core.h` | `rfs_elem_region` / `fr_space` / `rfs_extent_tree` / `blk_slice` / `blk_group` / `inode_space` 的接口与不变量 |
 | `src/init/ravenfs/rfs_alloc_core.cpp` | 逐条翻译 god 的 `mgr_slice_t` / `inode_data_plane_t` / router |
 | `src/tests/rfs_alloc_core_test.cpp` | 宿主参考模型对拍 + 随机差分 + 故障注入 |
 
@@ -322,11 +325,31 @@ protected:
 | `fs_allocator_t`（block 组） | `blk_group` | 2^n 片数推导 / 末片非空 / `per_slice_bits`、per-CPU preferred、分配 `try_lock` 忙则换片、定点对阻塞抢、跨片释放、跨片锚定续圈 |
 | `inode_data_plane_t` | `inode_space` | fr 主从树 best-fit/幂等释放/不合并、extent 稠密无洞校验、`locate` 翻译、`grow` 取片→extent→fr 的顺序与回滚 |
 | `std::set` / `boost::intrusive` | `Ktemplats::RBTreeIntrusive` / `Ktemplats::RBTree` | 一元素双钩子；extent 节点池；`upper_bound_by` + `allocate_node` 判空（§4.3） |
-| HCB（§6） | `rfs_hcb` + 各池空闲链 | bump 一次要够；**稳态零分配**；池空 → `RC_ERR_STATE` 且树不动 |
+| HCB（§6） | `rfs_elem_region` + 各池空闲链 | bump 一次要够；**稳态零分配**；池空 → `RC_ERR_STATE` 且树不动 |
 
 **刻意未移植**（与 §1.1 一致）：`wring_tail`、`DEFRAG` / `alloc_hard_longest_first`、
 跨片软分配（`soft_alloc` / `block_alloc_soft`）。`block_occupy_soft` 与 `block_free`
 按完整版保留（trimmed 的 `occupy_tail` / `free_run` 是它们的单段退化形态）。
+
+**接口形态（修订 6）**：初始化一律「cfg 结构体 + 元素区」，不再堆裸参数：
+
+```cpp
+rfs_fr_cfg            { ranges, count, total_inodes, capacity };
+rfs_blk_slice_cfg     { bits, origin, count, capacity };
+rfs_blk_group_cfg     { bitmap, nbits, cpu_slots, min_slice_bits, cpu_id, slack_per_slice };
+rfs_inode_space_cfg   { pieces, extents, extent_count, fr, fr_count, ... };
+
+int fr_space::init(const rfs_fr_cfg&, rfs_elem_region*);
+int blk_slice::init(const rfs_blk_slice_cfg&, rfs_elem_region*);   // shutdown() 对位
+int blk_group::init(const rfs_blk_group_cfg&, rfs_elem_region*);
+int rfs_extent_tree::init(rfs_elem_region*, uint64_t capacity);    // 只有一个参数，留在位
+int inode_space::init(const rfs_inode_space_cfg&, rfs_elem_region*, blk_group* owner = nullptr);
+```
+
+元素区**不持有内存**：kernel.elf 由 mount `platform_dma_alloc` 后 `attach`，卸载
+`platform_dma_free`；宿主单测自己 `aligned_alloc` / `free`。同一份 `.o` 三世界通吃，
+不需要编译期宏。名字叫 `rfs_elem_region` 而不是 HCB，避免与 `kpoolmemmgr` 的
+Heap Control Block（多堆、2 MiB/堆）混淆。
 
 失败模型（对位 §5.3）：
 
@@ -591,14 +614,16 @@ need = bitmap_bytes                    // 位图副本，768 KiB @24 GiB
 | fr 元素 | 数 MiB 内 |
 | **合计** | **~6 MiB**（不含 slack） |
 
-### 6.5 HCB 形态与"本轮不动"清单
+### 6.5 元素区形态（`rfs_elem_region`，不叫 HCB）与"本轮不动"清单
 
 ```
-struct rfs_hcb {                 // 挂载期一次 platform_dma_alloc
+struct rfs_elem_region {         // 挂载期一次 platform_dma_alloc，attach 进来
     uint8_t* base;               // 页组首地址（4K 对齐）
     uint64_t bytes;              // 总字节
+    uint64_t off;                // bump 游标
     // 分区：位图 | 块元素池 | extent 节点池 | fr 元素池
     // 每个元素池内部：空闲链（回收的元素不还给页，也不还给池）
+    // 注意：**不是** kpoolmemmgr 的 HCB，也不走内核堆；本类不持有内存。
 };
 ```
 
@@ -608,9 +633,9 @@ struct rfs_hcb {                 // 挂载期一次 platform_dma_alloc
   `rfs_extent.cpp` 节点、`rfs_alloc.cpp:519/669` 的快照缓冲）。它们在 OOM 时仍然是
   trap/halt；本轮只保证**分配器新增路径**可失败。
   **例外（随 W3.5 消失）**：`rfs_iplane.cpp:75` 的 ext 扩容 `new ip_extent[nc]`——
-  extent 换成 `Ktemplats::RBTree` 后由 HCB 节点池供节点，取不到即 `RC_ERR_STATE`。
+  extent 换成 `Ktemplats::RBTree` 后由 `rfs_elem_region` 节点池供节点，取不到即 `RC_ERR_STATE`。
 - 由此可以后续清理的一个魔数：`rfs_alloc.cpp:511` 的"fr 快照 ≤ 4096 块"规模防御
-  （注释自己写着"防 operator new OOM 是 `__builtin_trap`"），切到 HCB 后应改成
+  （注释自己写着"防 operator new OOM 是 `__builtin_trap`"），切到 `rfs_elem_region` 后应改成
   "按 `hdr.capacity` 算实际大小，不够就 `RC_ERR_STATE`"。
 
 ### 6.6 为什么不是每类元素各开一个 kpool HCB
@@ -665,7 +690,7 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 |---|---|---|---|
 | W0 | `rfs_rb_compat.h`：`container_of` + errno→`RC_*` | ~40 行新增 | 0.5 d |
 | W1 | `Ktemplats::RBTreeIntrusive` + 宿主单测/百万混沌（**已完成**） | `Ktemplats.h` ~330 行 + 测试 ~520 行 | ✅ |
-| W2 | `rfs_hcb`：页组 + bump + 空闲链（**宿主核心已交付**，§4.4；页源接线待做） | ~80 行 + 池 | ◐ |
+| W2 | `rfs_elem_region`：页组 + bump + 空闲链（**宿主核心已交付**，§4.4；页源接线待做） | ~80 行 + 池 | ◐ |
 | W3 | fr 双 owning 树 → 单元素双钩子（**宿主核心已交付**；存储层 load/sync 接线待做） | `fr_space` ~260 行 | ◐ |
 | W3.5 | extent 树（**宿主核心已交付**）：`upper_bound_by` + `allocate_node` 判空 + 节点池 + `locate`/`grow`；iplane 落盘接线待做 | `rfs_extent_tree` ~110 行 | ◐ |
 | W4 | 块组 `mgr_slice_t` + router（**宿主核心已交付**；替换窗口位图实现待做） | `blk_slice`+`blk_group` ~520 行 | ◐ |

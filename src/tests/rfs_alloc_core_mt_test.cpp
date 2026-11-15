@@ -177,9 +177,12 @@ void blk_worker(blk_ctx& c, uint32_t cpu, uint64_t ops, uint64_t seed)
 
 static void test_blk_group_mt(uint64_t ops, uint64_t seed)
 {
-    alignas(4096) static uint8_t hcb_mem[96 << 20];
-    rfs::rfs_hcb hcb;
-    hcb.init(hcb_mem, sizeof(hcb_mem));
+    /* 宿主：元素区就是一块 malloc 来的页组（内核里换 platform_dma_alloc）。 */
+    const uint64_t region_bytes = 96ULL << 20;
+    uint8_t* region_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, region_bytes));
+    CHECK(region_mem != nullptr);
+    rfs::rfs_elem_region region;
+    region.attach(region_mem, region_bytes);
 
     const uint64_t bmp_bytes = ((kBits / 8 + 4095) / 4096) * 4096;
     uint8_t* bmp = static_cast<uint8_t*>(std::aligned_alloc(4096, bmp_bytes));
@@ -210,8 +213,8 @@ static void test_blk_group_mt(uint64_t ops, uint64_t seed)
     }
 
     rfs::blk_group g;
-    CHECK_EQ(g.init(bmp, kBits, kCpu, kMsb, &hcb,
-                    []() -> uint32_t { return tl_cpu; }, 16384), RC_OK);
+    CHECK_EQ(g.init({bmp, kBits, kCpu, kMsb,
+                     []() -> uint32_t { return tl_cpu; }, 16384}, &region), RC_OK);
     CHECK_EQ(g.free_total(), initial_free);
     CHECK_EQ(g.slice_count(), 4);
 
@@ -246,6 +249,8 @@ static void test_blk_group_mt(uint64_t ops, uint64_t seed)
                 (unsigned long long)g.elem_used(),
                 (unsigned long long)g.elem_capacity());
     std::free(bmp);
+    region.detach();
+    std::free(region_mem);
     std::printf("##MT_BLK_PASS##\n");
     std::fflush(stdout);
 }
@@ -375,9 +380,11 @@ void reader_worker(ino_ctx& c, uint64_t ops, uint64_t seed)
 
 static void test_inode_mt(uint64_t ops, uint64_t seed)
 {
-    alignas(4096) static uint8_t hcb_mem[64 << 20];
-    rfs::rfs_hcb hcb;
-    hcb.init(hcb_mem, sizeof(hcb_mem));
+    const uint64_t region_bytes = 64ULL << 20;
+    uint8_t* region_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, region_bytes));
+    CHECK(region_mem != nullptr);
+    rfs::rfs_elem_region region;
+    region.attach(region_mem, region_bytes);
 
     const rfs::rfs_inode_extent ext[] = {
         {kExt0Lblk, kExt0Phys, kExt0Len},
@@ -385,7 +392,7 @@ static void test_inode_mt(uint64_t ops, uint64_t seed)
     };
     const rfs::rfs_fr_range fr[] = {{1, kInodes - 1}};
 
-    rfs::rfs_inode_cfg cfg{};
+    rfs::rfs_inode_space_cfg cfg{};
     cfg.pieces = kPieces;
     cfg.extents = ext;
     cfg.extent_count = 2;
@@ -396,7 +403,7 @@ static void test_inode_mt(uint64_t ops, uint64_t seed)
     cfg.grow_batch_pieces = 1;
 
     rfs::inode_space ip;
-    CHECK_EQ(ip.init(cfg, &hcb, nullptr), RC_OK);
+    CHECK_EQ(ip.init(cfg, &region, nullptr), RC_OK);
     CHECK_EQ(ip.free_total(), kInodes - 1);
 
     std::vector<std::atomic<uint8_t>> used(kInodes);
@@ -435,6 +442,9 @@ static void test_inode_mt(uint64_t ops, uint64_t seed)
                 (unsigned long long)ip.fr_entry_count(),
                 (unsigned long long)ip.fr_pool_used(),
                 (unsigned long long)ip.fr_pool_capacity());
+    ip.shutdown();          /* 先拆树（元素在 region 里），再还 region */
+    region.detach();
+    std::free(region_mem);
     std::printf("##MT_INODE_PASS##\n");
     std::fflush(stdout);
 }

@@ -33,23 +33,23 @@ inline bool add_overflow(uint64_t a, uint64_t b, uint64_t* out)
 } // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
- * rfs_hcb
+ * rfs_elem_region
  * ════════════════════════════════════════════════════════════════════════ */
-void rfs_hcb::init(uint8_t* base, uint64_t bytes)
+void rfs_elem_region::attach(uint8_t* base, uint64_t bytes)
 {
     base_ = base;
     bytes_ = (base != nullptr) ? bytes : 0;
     off_ = 0;
 }
 
-void rfs_hcb::reset()
+void rfs_elem_region::detach()
 {
     base_ = nullptr;
     bytes_ = 0;
     off_ = 0;
 }
 
-void* rfs_hcb::alloc(uint64_t bytes, uint64_t align)
+void* rfs_elem_region::alloc(uint64_t bytes, uint64_t align)
 {
     if (base_ == nullptr || bytes == 0) return nullptr;
     if (align == 0) align = 8;
@@ -165,27 +165,29 @@ void fr_space::clear()
     inited_ = false;
 }
 
-int fr_space::init(rfs_hcb* hcb, const rfs_fr_range* ranges, uint64_t count,
-                   uint64_t total_inodes, uint64_t capacity)
+int fr_space::init(const rfs_fr_cfg& cfg, rfs_elem_region* region)
 {
     clear();
-    if (hcb == nullptr || total_inodes == 0) return RC_ERR_STATE;
+    const rfs_fr_range* ranges = cfg.ranges;
+    const uint64_t count = cfg.count;
+    uint64_t capacity = cfg.capacity ? cfg.capacity : count;
+    if (region == nullptr || cfg.total_inodes == 0) return RC_ERR_STATE;
     if (count != 0 && ranges == nullptr) return RC_ERR_STATE;
     if (capacity < count) capacity = count;   /* 至少容纳初始条目 */
 
     if (capacity != 0) {
         pool_ = static_cast<rfs_fr_elem*>(
-            hcb->alloc(capacity * sizeof(rfs_fr_elem), alignof(rfs_fr_elem)));
+            region->alloc(capacity * sizeof(rfs_fr_elem), alignof(rfs_fr_elem)));
         if (pool_ == nullptr) return RC_ERR_STATE;
         pool_cap_ = capacity;
     }
-    total_inodes_ = total_inodes;
+    total_inodes_ = cfg.total_inodes;
 
     for (uint64_t i = 0; i < count; ++i) {
         const rfs_fr_range f = ranges[i];
         if (f.len == 0) continue;                          /* god 同：零长跳过 */
         if (f.base == 0) goto fail;                        /* idx0 归 root */
-        if (f.base >= total_inodes || f.len > total_inodes - f.base) goto fail;
+        if (f.base >= cfg.total_inodes || f.len > cfg.total_inodes - f.base) goto fail;
 
         {
             rfs_fr_elem probe{};
@@ -338,7 +340,7 @@ bool fr_space::check() const
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * rfs_extent_tree — 容器拥有节点，池在 HCB
+ * rfs_extent_tree — 容器拥有节点，池在 elem_region
  * ════════════════════════════════════════════════════════════════════════ */
 int rfs_ip_cmp(const rfs_inode_extent& a, const rfs_inode_extent& b)
 {
@@ -347,14 +349,14 @@ int rfs_ip_cmp(const rfs_inode_extent& a, const rfs_inode_extent& b)
     return 0;
 }
 
-int rfs_extent_tree::init(rfs_hcb* hcb, uint64_t capacity)
+int rfs_extent_tree::init(rfs_elem_region* region, uint64_t capacity)
 {
     reset();
-    if (hcb == nullptr) return RC_ERR_STATE;
+    if (region == nullptr) return RC_ERR_STATE;
     if (capacity == 0) capacity = 1;
-    Node* pool = static_cast<Node*>(hcb->alloc(capacity * sizeof(Node), alignof(Node)));
+    Node* pool = static_cast<Node*>(region->alloc(capacity * sizeof(Node), alignof(Node)));
     if (pool == nullptr) return RC_ERR_STATE;
-    hcb_ = hcb;
+    region_ = region;
     pool_ = pool;
     cap_ = capacity;
     bump_ = 0;
@@ -371,7 +373,7 @@ void rfs_extent_tree::reset()
     used_ = 0;
     pool_ = nullptr;
     cap_ = 0;
-    hcb_ = nullptr;
+    region_ = nullptr;
 }
 
 rfs_extent_tree::Node* rfs_extent_tree::allocate_node(const rfs_inode_extent& val)
@@ -385,7 +387,7 @@ rfs_extent_tree::Node* rfs_extent_tree::allocate_node(const rfs_inode_extent& va
     } else {
         return nullptr;            /* 池空：insert 返回 false，树不动 */
     }
-    (void)hcb_;                    /* 池页由 hcb_ 持有；此处仅生命周期占位 */
+    (void)region_;                 /* 池页由 region_ 持有；此处仅生命周期占位 */
     new (n) Node(val);             /* Node 构造：data + 链接字段初始化 */
     ++used_;
     return n;
@@ -477,11 +479,14 @@ void blk_slice::free_elem(rfs_blk_elem* e)
     pool_give(e);
 }
 
-int blk_slice::enable(const uint8_t* bits, uint64_t origin, uint64_t count,
-                      rfs_hcb* hcb, uint64_t capacity)
+int blk_slice::init(const rfs_blk_slice_cfg& cfg, rfs_elem_region* region)
 {
+    const uint8_t* bits = cfg.bits;
+    const uint64_t origin = cfg.origin;
+    const uint64_t count = cfg.count;
+    uint64_t capacity = cfg.capacity;
     if (workable_) return RC_ERR_STATE;
-    if (bits == nullptr || count == 0 || hcb == nullptr) return RC_ERR_STATE;
+    if (bits == nullptr || count == 0 || region == nullptr) return RC_ERR_STATE;
     if (count > ~0ULL - origin) return RC_ERR_STATE;
 
     /* 第一遍：数极大空闲 run（用于精确申请池；不够 = 失败原子）。 */
@@ -497,7 +502,7 @@ int blk_slice::enable(const uint8_t* bits, uint64_t origin, uint64_t count,
      * 可能第一次插入。容量为 0 才是真的「不许再插」（故障注入 / 只读片）。 */
     if (capacity != 0) {
         pool_ = static_cast<rfs_blk_elem*>(
-            hcb->alloc(capacity * sizeof(rfs_blk_elem), alignof(rfs_blk_elem)));
+            region->alloc(capacity * sizeof(rfs_blk_elem), alignof(rfs_blk_elem)));
         if (pool_ == nullptr) return RC_ERR_STATE;
         pool_cap_ = capacity;
     }
@@ -516,12 +521,12 @@ int blk_slice::enable(const uint8_t* bits, uint64_t origin, uint64_t count,
         const uint64_t len = i - start;
 
         rfs_blk_elem* e = pool_take();
-        if (e == nullptr) { disable(); return RC_ERR_STATE; }
+        if (e == nullptr) { shutdown(); return RC_ERR_STATE; }
         e->base = origin_ + start;
         e->len = len;
         if (!insert_both(e)) {          /* 位图扫描保证 base 唯一 */
             pool_give(e);
-            disable();
+            shutdown();
             return RC_ERR_STATE;
         }
         free_count_ += len;
@@ -531,7 +536,7 @@ int blk_slice::enable(const uint8_t* bits, uint64_t origin, uint64_t count,
     return RC_OK;
 }
 
-void blk_slice::disable()
+void blk_slice::shutdown()
 {
     if (!workable_ && pool_ == nullptr) return;
     while (rfs_blk_elem* e = pos_.first()) free_elem(e);
@@ -773,12 +778,16 @@ bool blk_slice::check() const
 /* ════════════════════════════════════════════════════════════════════════
  * blk_group — 路由
  * ════════════════════════════════════════════════════════════════════════ */
-int blk_group::init(const uint8_t* bitmap, uint64_t nbits, uint32_t cpu_slots,
-                    uint64_t min_slice_bits, rfs_hcb* hcb,
-                    uint32_t (*cpu_id)(), uint64_t slack_per_slice)
+int blk_group::init(const rfs_blk_group_cfg& cfg, rfs_elem_region* region)
 {
+    const uint8_t* bitmap = cfg.bitmap;
+    const uint64_t nbits = cfg.nbits;
+    uint32_t cpu_slots = cfg.cpu_slots;
+    const uint64_t min_slice_bits = cfg.min_slice_bits;
+    const uint64_t slack_per_slice = cfg.slack_per_slice;
+    uint32_t (*cpu_id)() = cfg.cpu_id;
     if (slices_ != nullptr) return RC_ERR_STATE;
-    if (bitmap == nullptr || nbits == 0 || hcb == nullptr) return RC_ERR_STATE;
+    if (bitmap == nullptr || nbits == 0 || region == nullptr) return RC_ERR_STATE;
     const uint64_t msb = min_slice_bits ? min_slice_bits : 32768;
     if ((msb & 7) != 0) return RC_ERR_STATE;             /* 片起点必须整字节 */
     if (cpu_slots == 0) cpu_slots = 1;
@@ -801,10 +810,10 @@ int blk_group::init(const uint8_t* bitmap, uint64_t nbits, uint32_t cpu_slots,
     }
 
     blk_slice* slices = static_cast<blk_slice*>(
-        hcb->alloc(n * sizeof(blk_slice), alignof(blk_slice)));
+        region->alloc(n * sizeof(blk_slice), alignof(blk_slice)));
     if (slices == nullptr) return RC_ERR_STATE;
     uint32_t* preferred = static_cast<uint32_t*>(
-        hcb->alloc((uint64_t)cpu_slots * sizeof(uint32_t), alignof(uint32_t)));
+        region->alloc((uint64_t)cpu_slots * sizeof(uint32_t), alignof(uint32_t)));
     if (preferred == nullptr) return RC_ERR_STATE;
 
     for (uint64_t i = 0; i < n; ++i) new (&slices[i]) blk_slice();
@@ -828,10 +837,9 @@ int blk_group::init(const uint8_t* bitmap, uint64_t nbits, uint32_t cpu_slots,
             while (b < cnt &&
                    (((bitmap[(begin + b) >> 3] >> ((begin + b) & 7)) & 1u) == 0)) ++b;
         }
-        if (slices[i].enable(bitmap + (begin >> 3), begin, cnt, hcb,
-                             runs + slack_per_slice) != RC_OK) {
-            goto fail;
-        }
+        const rfs_blk_slice_cfg scfg{bitmap + (begin >> 3), begin, cnt,
+                                     runs + slack_per_slice};
+        if (slices[i].init(scfg, region) != RC_OK) goto fail;
     }
 
     slices_ = slices;
@@ -966,14 +974,15 @@ uint64_t blk_group::elem_capacity() const
 /* ════════════════════════════════════════════════════════════════════════
  * inode_space — fr + extent + grow
  * ════════════════════════════════════════════════════════════════════════ */
-int inode_space::init(const rfs_inode_cfg& cfg, rfs_hcb* hcb, blk_group* owner)
+int inode_space::init(const rfs_inode_space_cfg& cfg, rfs_elem_region* region,
+                      blk_group* owner)
 {
     shutdown();
-    if (hcb == nullptr || cfg.pieces == 0) return RC_ERR_STATE;
+    if (region == nullptr || cfg.pieces == 0) return RC_ERR_STATE;
     if (cfg.extent_count == 0 || cfg.extents == nullptr) return RC_ERR_STATE;
 
     const uint64_t ext_cap = cfg.ext_capacity ? cfg.ext_capacity : cfg.extent_count;
-    if (ext_.init(hcb, ext_cap) != RC_OK) return RC_ERR_STATE;
+    if (ext_.init(region, ext_cap) != RC_OK) return RC_ERR_STATE;
 
     /* 翻译面校验：稠密无洞、lblk/phys/length 全偶、Σ = pieces×2。 */
     uint64_t expect_lblk = 0;
@@ -990,8 +999,8 @@ int inode_space::init(const rfs_inode_cfg& cfg, rfs_hcb* hcb, blk_group* owner)
     {
         if (cfg.pieces > (~0ULL / 32ULL)) goto fail;
         const uint64_t total = cfg.pieces * 32ULL;
-        const uint64_t fr_cap = cfg.fr_capacity ? cfg.fr_capacity : cfg.fr_count;
-        if (fr_.init(hcb, cfg.fr, cfg.fr_count, total, fr_cap) != RC_OK) goto fail;
+        const rfs_fr_cfg fcfg{cfg.fr, cfg.fr_count, total, cfg.fr_capacity};
+        if (fr_.init(fcfg, region) != RC_OK) goto fail;
     }
 
     owner_ = owner;

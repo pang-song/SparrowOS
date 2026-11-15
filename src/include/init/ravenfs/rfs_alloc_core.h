@@ -11,11 +11,11 @@
  *                定点对阻塞抢锁、跨片释放 / 跨片锚定续圈）；
  *   · inode 面：fr 主从红黑树（best-fit、幂等释放、不合并）+ extent 翻译树
  *               （append-only、逻辑尾邻接扩尾）+ grow 增片；
- *   · 元素内存：HCB（挂载期一次要够、bump + 空闲链、**稳态零分配**）。
+ *   · 元素内存：rfs_elem_region（挂载期一次要够、bump + 空闲链、**稳态零分配**）。
  *
  * 与 god 的三处**刻意差异**（均属内核化，不改变语义）：
  *   1. 从树用 Ktemplats::RBTreeIntrusive（节点嵌在元素里，零分配），
- *      元素本身来自 HCB；FREE/切分需要的新元素一律「先备后用」；
+ *      元素本身来自 rfs_elem_region；FREE/切分需要的新元素一律「先备后用」；
  *   2. extent 树用 Ktemplats::RBTree（容器拥有节点），节点池覆写
  *      allocate_node/deallocate_node；insert 失败返回 false，树不动；
  *   3. 不移植 wring_tail / DEFRAG / 跨片软分配：本层不提供对应入口。
@@ -103,21 +103,32 @@ private:
 };
 
 /* ════════════════════════════════════════════════════════════════════════
- * HCB — 挂载期一次要够的元素内存（页组 + bump）
+ * rfs_elem_region — 挂载期一次要够的**元素内存区**（页组 + bump）
  *
- * 分配全在挂载/建树期完成；运行期只从各池的**空闲链**取还，不再向 HCB 要。
- * HCB 只做「连续页组里的 8 字节对齐 bump」，不做释放 —— 释放语义属于池。
- * 线程安全：HCB 本身无锁；只在装配期（单线程）使用。
+ * 名字不叫 HCB：kernel.elf 的 HCB 是 kpoolmemmgr 的 Heap Control Block
+ * （每 CPU 多堆、2 MiB/堆、位图空闲管理）。本类**不是**那层东西，也不走
+ * kpoolmemmgr：它是 mount 期按预分析一次要到的连续页组，只做 8 字节对齐
+ * bump，不做释放。把它叫 HCB 会让人误以为走了内核堆。
+ *
+ * 归属：本类**不持有**内存（无 malloc / 无 platform_dma_alloc）。
+ *   · kernel.elf：mount 用 platform_dma_alloc 要页组，attach 进来；卸载时
+ *     platform_dma_free；
+ *   · 宿主单测：测试自己 aligned_alloc / free（见 src/tests/*）。
+ * 这样同一份 .o 在 init / panic / kernel 三世界里都不用编译期宏。
+ *
+ * 分配全在挂载/建树期完成；运行期只从各池的**空闲链**取还，不再向本区要。
+ * 线程安全：无锁；只在装配期（单线程）使用。
  * ════════════════════════════════════════════════════════════════════════ */
-class rfs_hcb {
+class rfs_elem_region {
 public:
-    rfs_hcb() = default;
-    rfs_hcb(const rfs_hcb&) = delete;
-    rfs_hcb& operator=(const rfs_hcb&) = delete;
+    rfs_elem_region() = default;
+    rfs_elem_region(const rfs_elem_region&) = delete;
+    rfs_elem_region& operator=(const rfs_elem_region&) = delete;
 
-    /// 绑定页组（调用方保证 4K 对齐、已清零、生命周期覆盖整个挂载）。
-    void init(uint8_t* base, uint64_t bytes);
-    void reset();
+    /// 绑定页组（调用方保证生命周期覆盖整个挂载期；不要求已清零）。
+    void attach(uint8_t* base, uint64_t bytes);
+    /// 解绑（不动内存；free 由调用方负责）。
+    void detach();
 
     /// bump 一段；bytes==0 返回 nullptr（调用方按「没有」处理）；空间不足 nullptr。
     void* alloc(uint64_t bytes, uint64_t align = 8);
@@ -184,20 +195,22 @@ using rfs_fr_pos_tree  = Ktemplats::RBTreeIntrusive<rfs_fr_elem, rfs_fr_base_hoo
 using rfs_fr_size_tree = Ktemplats::RBTreeIntrusive<rfs_fr_elem, rfs_fr_size_hooks,
                                                    rfs_fr_cmp_size>;
 
+struct rfs_fr_cfg {
+    const rfs_fr_range* ranges = nullptr;  ///< 初始空闲段（可空，count=0）
+    uint64_t count = 0;                     ///< 初始空闲段条数
+    uint64_t total_inodes = 0;              ///< 合法 inode 空间 [0, total)
+    uint64_t capacity = 0;                  ///< 元素池上限；0 → count
+};
+
 class fr_space {
 public:
     fr_space() = default;
     fr_space(const fr_space&) = delete;
     fr_space& operator=(const fr_space&) = delete;
 
-    /**
-     * 建池 + 装载。
-     * @param capacity 元素池上限（≥ 非零条目数；余量供运行期纯插入）
-     * @param total_inodes 合法 inode 空间 [0, total)
-     * @return RC_OK / RC_ERR_STATE（池空 / 越界 / 重叠；失败后树为空、池复原）
-     */
-    int init(rfs_hcb* hcb, const rfs_fr_range* ranges, uint64_t count,
-             uint64_t total_inodes, uint64_t capacity);
+    /// 建池 + 装载。
+    /// @return RC_OK / RC_ERR_STATE（池空 / 越界 / 重叠；失败后树为空、池复原）
+    int init(const rfs_fr_cfg& cfg, rfs_elem_region* region);
 
     /// 拆树并把元素全部归还池（幂等）。
     void clear();
@@ -242,7 +255,7 @@ private:
     bool         insert_both(rfs_fr_elem* e);        ///< 主先从后；失败回滚主
     void         erase_both(rfs_fr_elem* e);         ///< 先从主后
 
-    rfs_fr_elem* pool_ = nullptr;      ///< 池首（HCB 连续数组）
+    rfs_fr_elem* pool_ = nullptr;      ///< 池首（elem_region 连续数组）
     rfs_fr_elem* free_list_ = nullptr; ///< 空闲链
     rfs_fr_elem* reserved_ = nullptr;  ///< grow 预取槽
     uint64_t     pool_cap_ = 0;
@@ -257,7 +270,7 @@ private:
 };
 
 /* ════════════════════════════════════════════════════════════════════════
- * inode 翻译面 — extent 树（key = lblk，容器拥有节点，节点池在 HCB）
+ * inode 翻译面 — extent 树（key = lblk，容器拥有节点，节点池在 elem_region）
  * ════════════════════════════════════════════════════════════════════════ */
 struct rfs_inode_extent {
     uint64_t lblk;      ///< 逻辑 4K 块起点（偶、稠密无洞）
@@ -273,9 +286,9 @@ public:
 
     /**
      * @param capacity 节点池上限（≥ 初始 extent 条数；余量供 grow 追加）
-     * @return RC_OK / RC_ERR_STATE（HCB 不够）
+     * @return RC_OK / RC_ERR_STATE（region 不够）
      */
-    int init(rfs_hcb* hcb, uint64_t capacity);
+    int init(rfs_elem_region* region, uint64_t capacity);
     void reset();                                 ///< clear + 节点全部回池
     uint64_t in_use() const { return used_; }
     uint64_t capacity() const { return cap_; }
@@ -288,7 +301,7 @@ protected:
     void  deallocate_node(Node* node) override;
 
 private:
-    rfs_hcb* hcb_ = nullptr;
+    rfs_elem_region* region_ = nullptr;
     Node*    pool_ = nullptr;
     Node*    free_list_ = nullptr;
     uint64_t cap_ = 0;
@@ -299,7 +312,7 @@ private:
 /* ════════════════════════════════════════════════════════════════════════
  * block 片 — mgr_slice_t 翻译（全局位号、位粒度、主从侵入树）
  *
- * 与 god 的差异只有容器与内存：元素来自本片自己的 HCB 池；所有操作在
+ * 与 god 的差异只有容器与内存：元素来自本片自己的 elem_region 池；所有操作在
  * **调用方持片锁**下执行（本类不自锁）。enable 一次性消费调用方位图切片，
  * 之后不再引用它（与 god「借阅非持有」一致）。
  *
@@ -341,25 +354,24 @@ using rfs_blk_pos_tree  = Ktemplats::RBTreeIntrusive<rfs_blk_elem, rfs_blk_base_
 using rfs_blk_size_tree = Ktemplats::RBTreeIntrusive<rfs_blk_elem, rfs_blk_size_hooks,
                                                     rfs_blk_cmp_size>;
 
+struct rfs_blk_slice_cfg {
+    const uint8_t* bits = nullptr;   ///< 本片位图源（1=占用）；调用返回后不再引用
+    uint64_t origin = 0;             ///< 本片在全局位号系的起点
+    uint64_t count = 0;              ///< 本片位数
+    uint64_t capacity = 0;           ///< 元素池上限（0 → 初始 run 数；余量供切分）
+};
+
 class blk_slice {
 public:
     blk_slice() = default;
     blk_slice(const blk_slice&) = delete;
     blk_slice& operator=(const blk_slice&) = delete;
 
-    /**
-     * 从位图切片建双树。
-     * @param bits      本片位图源（1=占用）；函数返回后不再引用
-     * @param origin    本片在全局位号系的起点
-     * @param count     本片位数
-     * @param capacity  本片元素池上限（≥ 初始极大空闲 run 数；余量供切分）
-     * @return RC_OK / RC_ERR_STATE（参数非法 / 池不够）
-     */
-    int enable(const uint8_t* bits, uint64_t origin, uint64_t count,
-               rfs_hcb* hcb, uint64_t capacity);
+    /// 从位图切片建双树。@return RC_OK / RC_ERR_STATE（参数非法 / 池不够）
+    int init(const rfs_blk_slice_cfg& cfg, rfs_elem_region* region);
 
-    /// 拆树、元素回池（幂等）。enable 的对位。
-    void disable();
+    /// 拆树、元素回池（幂等）。init 的对位。
+    void shutdown();
 
     /// 硬分配：片内 best-fit + 头部上挖 + 2^align_log2 对齐；不部分分配。
     /// 池空（需要劈出新余段）→ RC_ERR_STATE，树不动。
@@ -422,24 +434,23 @@ private:
  * 与「末片非空」约束；per = ceil(ceil(nbits/n)/min_slice_bits)*min_slice_bits。
  * 每片一把 rfs_mutex；分配 try_lock 忙则换片，定点对阻塞抢；绝不双持片锁。
  * ════════════════════════════════════════════════════════════════════════ */
+struct rfs_blk_group_cfg {
+    const uint8_t* bitmap = nullptr;  ///< 整卷位图（1=占用）；4K 对齐；只读
+    uint64_t nbits = 0;               ///< 位数
+    uint32_t cpu_slots = 1;           ///< per-CPU preferred 槽数（≥1）
+    uint64_t min_slice_bits = 32768;  ///< 片下限（位）；生产 = 1 个位图块
+    uint32_t (*cpu_id)() = nullptr;   ///< 取当前 CPU；nullptr → 恒 0（宿主单测）
+    uint64_t slack_per_slice = 0;     ///< 每片元素池在初始 run 数之外的余量
+};
+
 class blk_group {
 public:
     blk_group() = default;
     blk_group(const blk_group&) = delete;
     blk_group& operator=(const blk_group&) = delete;
 
-    /**
-     * @param bitmap        整卷位图（1=占用）；4K 对齐；enable 期间只读
-     * @param nbits         位数
-     * @param cpu_slots     per-CPU preferred 槽数（≥1）
-     * @param min_slice_bits 片下限（位）；生产 = 32768
-     * @param hcb           片数组 / preferred / 各片元素池都从这里取
-     * @param cpu_id        取当前 CPU（可为 nullptr → 恒 0，宿主单测用）
-     * @param slack_per_slice 每片元素池在「初始 run 数」之外的余量（运行期切分用）
-     */
-    int init(const uint8_t* bitmap, uint64_t nbits, uint32_t cpu_slots,
-             uint64_t min_slice_bits, rfs_hcb* hcb,
-             uint32_t (*cpu_id)() = nullptr, uint64_t slack_per_slice = 0);
+    /// 片数组 / preferred / 各片元素池都从 region 取。
+    int init(const rfs_blk_group_cfg& cfg, rfs_elem_region* region);
 
     /// 硬分配（单片完成、不跨片）。
     /// @return RC_OK / RC_ERR_NO_BLOCK（全片无空间）/ RC_ERR_STATE（参数非法或
@@ -461,7 +472,7 @@ public:
     uint64_t per_slice_bits() const { return per_slice_bits_; }
     uint32_t cpu_slots() const { return cpu_slots_; }
     uint32_t preferred_of(uint32_t cpu) const;
-    /// 各片元素池的 bump 高水位 / 容量（HCB 标定用）。
+    /// 各片元素池的 bump 高水位 / 容量（region 标定用）。
     uint64_t elem_used() const;
     uint64_t elem_capacity() const;
     blk_slice* slice(uint32_t i) { return (i < slice_count_) ? &slices_[i] : nullptr; }
@@ -487,7 +498,7 @@ private:
  *   free/test = fr 写/读。
  * append-only：运行期只 grow 追加 / 扩尾，不改已有 extent 的映射。
  * ════════════════════════════════════════════════════════════════════════ */
-struct rfs_inode_cfg {
+struct rfs_inode_space_cfg {
     uint64_t pieces = 0;
     const rfs_inode_extent* extents = nullptr;
     uint64_t extent_count = 0;
@@ -511,7 +522,8 @@ public:
     ~inode_space() { shutdown(); }
 
     /// owner = block 路由（grow 取/退片）；可为 nullptr（纯只读测试）。
-    int init(const rfs_inode_cfg& cfg, rfs_hcb* hcb, blk_group* owner = nullptr);
+    int init(const rfs_inode_space_cfg& cfg, rfs_elem_region* region,
+             blk_group* owner = nullptr);
     void shutdown();
 
     int locate(uint64_t inum, rfs_inode_loc* out) const;
@@ -559,6 +571,7 @@ private:
  *     由于同一批 .o 同时链进 init.elf / panic.elf（无 Scheduler），
  *     最终形态应是 rfs_platform.h 的**链接期** lock 钩子（init/panic 空实现、
  *     kernel 真实现），而不是编译期宏 —— 否则 kernel.elf 会静默用到空锁。
- *   · rfs_hcb 的页组改由 platform_dma_alloc 提供（大小 = 挂载期预分析）。
+ *   · rfs_elem_region 的页组由 mount 用 platform_dma_alloc 提供
+ *     （大小 = 挂载期预分析）；本层只 attach，不分配、不释放。
  *   · 挂载期把位图 / extent / fr 快照喂给 blk_group / inode_space。
  * ═══════════════════════════════════════════════════════════════════════ */
