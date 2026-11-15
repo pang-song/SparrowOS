@@ -1,0 +1,217 @@
+# 环境注入：顶层实体注入「回调表」范式（草案）
+
+> 最终版 — 2026-11-15
+> 状态：**draft，未落地**。适用范围**不限于 RavenFS**：这是 SparrowOS 内所有
+> 「需要宿主能力、但核心必须世界中立」的顶层实体的统一注入方式。
+> 设计方 2026-11-15 定调：*"以后的环境注入都走顶层实体注入环境结构体以及一大堆
+> 回调的方式，这个范式极大可能会被迁移。"*
+
+---
+
+## 0. 一句话
+
+**顶层实体（entity）构造时注入一个只读的 `env` 能力表；核心不再链接任何
+`platform_*` 符号，也不再 include 任何世界头文件。**
+
+“环境是实例的属性”，不是“可执行文件的属性”。
+
+---
+
+## 1. 为什么废弃符号注入
+
+现状（`rfs_platform.h`）是四个自由函数，每个世界提供一个实现 TU，靠链接期符号
+绑定。它能跑，但有四个结构性问题：
+
+| # | 问题 | 具体后果 |
+|---|---|---|
+| 1 | 环境绑定在**可执行文件**上 | 一个镜像只能有一套环境：kshell 不能同时挂两个卷且各用不同预算/日志落点；宿主一个测试二进制不能跑两套后端 |
+| 2 | 每个测试 TU 必须定义全套符号 | 无法按实例注入“第 5 次分配失败”；两套 mock 互相污染 |
+| 3 | 分配失败走 `operator new` | init `__builtin_trap()`、panic `heap_halt()`、kernel `panic_v2()`；**“挂载时堆不够”= 打停机器**，不是错误码 |
+| 4 | 依赖不可见 | 读 `rfs::mount` 看不出它要页、要堆、要时钟；加一个钩子要改 5 个 TU |
+
+第 3 条是当前真实缺陷：`entity.cpp:62` 的 `new rfs::mount()`。
+
+---
+
+## 2. 范式
+
+```
+                世界层（init.elf / panic.elf / kernel.elf / host）
+                          │  工厂：env_init() / env_panic() / env_kernel()
+                          │  返回 static const env（或栈上临时 env）
+                          ▼
+            ┌──────────── rfs_env_t（只读能力表，POD）────────────┐
+            │ void* ctx                                          │
+            │ pages_alloc / pages_free      （页框，带 PA）        │
+            │ bulk / meta : rfs_mem_source  （只要 VA 的内存源）   │
+            │ log / now                     （世界出口）           │
+            └────────────────────────────────────────────────────┘
+                          │ 构造时注入（一个指针）
+                          ▼
+                顶层实体（ravenfs_entity_t / 未来的 blk_entity_t …）
+                          │ 内部存一份 const rfs_env_t*
+                          ▼
+                核心（mount / io / 分配器核心）
+                          │ 只调 env->fn(env->ctx, ...)
+                          ▼
+                绝不再出现 platform_* 符号
+```
+
+### 三条铁律
+
+1. **能力表不是状态垃圾桶**：env 只放 ops + 一个 `ctx`。所有状态放 `ctx`，或由
+   被注入方自己持有。env 成员只增不减，≤ 8 项。
+2. **只读、静态、按指针传**：工厂返回 `const rfs_env_t*`；构造后不改字段。
+3. **可能失败的能力必须能失败**：返回 `bool` / `nullptr`；**绝不在回调里
+   trap / halt / panic**。回滚责任在调用方。
+
+### 反模式（评审时直接打回）
+
+- 把配置（容量、超时、策略）塞进 env —— 那是入参，不是能力；
+- env 里放 `void*` 万能字段给业务乱用；
+- 回调返回 `void` 然后内部 `halt`；
+- 工厂返回**栈上** env（生命周期短于实体）；
+- 核心保留“env == nullptr 就用全局默认”的后门（等于没注入）。
+
+---
+
+## 3. 契约
+
+### 3.1 内存：两类，别混
+
+| 源 | 语义 | 用途 | 失败 |
+|---|---|---|---|
+| `pages_alloc(bytes, align_log2)` | 页粒度、**物理连续**、清零、返回 `{va, pa, bytes}` | DMA scratch、需要 PA 的场景 | `false` |
+| `bulk` (`rfs_mem_source`) | 只要 VA、大块、可跨页 | 位图副本、分配器 slab | `nullptr` |
+| `meta` (`rfs_mem_source`) | 只要 VA、小对象、对齐 | mount、slice 数组、控制块 | `nullptr` |
+
+`rfs_mem_source` 的形状（分配器核心只认这个，不认识 `rfs_env_t`）：
+
+```cpp
+struct rfs_mem_source {
+    void*  ctx;
+    void*  (*alloc)(void* ctx, uint64_t bytes, uint64_t align);
+    void   (*free)(void* ctx, void* p, uint64_t bytes);
+};
+```
+
+对齐参数 `align` 是字节数，必须是 2 的幂；`pages_alloc` 用 `align_log2`（与
+`FreePagesAllocator::alloc` / `page_allocator_v2` 的口径一致，省一次换算）。
+
+### 3.2 所有权与生命周期
+
+- **谁 alloc 谁 free**；实体析构必须把自己拿到的全部归还（含 slab）。
+- env 本身不持有内存；它指向的静态状态由世界层保证活到进程结束。
+- 实体可以保存 `const rfs_env_t*`，但**不得**保存工厂返回值的副本（POD 指针除外）。
+
+### 3.3 线程
+
+env 回调**不承诺线程安全**；串行化由调用方负责（FS 用 `fr > extent > slice` 锁序）。
+如果某个回调内部要加锁，它必须处在锁序的最底层，并在文档里写明。
+
+### 3.4 日志与时间
+
+- `log(ctx, fmt, ...)`：varargs；允许格式化；不要求可重入；成员必须带
+  `__attribute__((format(printf, 2, 3)))` 保住编译期格式检查。
+- `now(ctx, wall_clock_point_t*)`：一次调用 = 一个相干瞬间；`posix_s == 0` = 无时钟。
+
+### 3.5 ABI
+
+树内静态链接，暂不做版本号；但字段**只允许尾部追加**，不重排。若将来跨镜像/插件，
+再加 `uint32_t abi_version` 与 `uint32_t struct_size`（放在最前）。
+
+---
+
+## 4. RavenFS 的落点（第一个迁移对象）
+
+### 4.1 头文件
+
+```
+src/include/init/ravenfs/rfs_env.h      ← 新：POD + 函数指针，世界中立
+src/include/init/ravenfs/rfs_platform.h ← 保留，降级为兼容层（薄适配器）
+```
+
+`rfs_env.h` 只 include `<stdint.h>` 与 `util/wall_clock.h`，**不** include
+`FreePagesAllocator` / `page_allocator_v2` / `kpoolmemmgr` / `printk`。
+
+### 4.2 驱动签名
+
+```cpp
+ravenfs_entity_t(blk::device* dev, const rfs_env_t* env, int* res);
+```
+
+`dev` 是**借入的设备**，`env` 是**借入的能力表**；两者的生命周期都必须覆盖实体。
+`env == nullptr` → `RC_ERR_STATE`（不设默认环境）。
+
+### 4.3 各世界工厂
+
+| 世界 | 工厂 | pages / bulk 来源 | meta 来源 | log / now |
+|---|---|---|---|---|
+| init.elf | `rfs_env_init()` | `page_allocator_v2` | `init_heap::alloc`（2 MiB） | `init_printk` / `init_time_now` |
+| panic.elf | `rfs_env_panic()` | `panic_pmem_alloc` | panic 堆（16 MiB） | panic 控制台 / `panic_time_now` |
+| kernel.elf | `rfs_env_kernel()` | `FreePagesAllocator`（`kernel_pinned`） | `kpoolmemmgr_t::kalloc/kfree` | `printk` / `ktime` |
+| host 测试 | `rfs_env_host()` | `aligned_alloc` | `malloc` | `printf` / `CLOCK_REALTIME` |
+
+工厂返回 `static const rfs_env_t`，`ctx` 可为 `nullptr`。
+
+### 4.4 迁移阶段（每阶段独立可编译、可测）
+
+| 阶段 | 内容 | 风险 |
+|---|---|---|
+| E1 | `rfs_env.h` + 四工厂；`entity/mount/io` 收 `const rfs_env_t*`；log / now / pages 走 env；旧 `platform_*` 留薄适配器 | 70 余处机械替换；一次提交内完成，避免半迁移 |
+| E2 | 分配器核心吃 `env->bulk`；fr / blk_slice / extent 改**可增长 slab 池**（见 allocator draft §5.3） | 锁内增长、失败面、锁序 |
+| E3 | `mount` / `iplane` / `dentry` 的 `new[]` → `env->meta`；`new rfs::mount()` → placement new | 失败面从 trap 变成 `RC_ERR_STATE` |
+| E4 | 锁进 env（方案未定，见 §5） | 存储/类型污染 |
+
+E1 期间允许 `platform_*` 与 `env` 并存；**E1 结束时**，核心 TU 里不允许再有
+`platform_*` 调用（用 `grep` 做验收）。
+
+---
+
+## 5. 锁：为什么暂不进 env（待定）
+
+`kmutex` / `krwlock` 需要**真实存储**，而 `blk_slice` 要求每片内联一把，不能靠
+一次分配。三种候选：
+
+| 方案 | 做法 | 代价 |
+|---|---|---|
+| a | env 给 `alignas(64) uint8_t storage[128]` + `mutex_init/lock/unlock/trylock` | env 里出现“类型”，不再是纯 ops；`sizeof(kmutex)` 一旦超 128 要改 ABI |
+| b | 保持“三份 `.o` 各一份实现”的链接期钩子 | 仍是按世界分叉，但只在锁这一处 |
+| c | 锁对象走 `env->meta_alloc` | 每片多一次分配 + 多一个失败面；片锁在 init 期拿，可接受 |
+
+**当前倾向 b**：先把内存/日志/时间这三样收干净，锁单独一轮再定。理由：锁的正确性
+（睡眠 vs 自旋、锁序、IRQ 上下文）比“注入形式统一”更值钱，不能在范式迁移里顺手改。
+
+---
+
+## 6. 迁移到其他子系统的检查清单
+
+- [ ] 该子系统的**顶层实体**是谁？构造参数里已经有 `dev` / `ctx` 吗？
+- [ ] 它现在 include 了哪些世界头？逐个映射成 ops（页 / 堆 / 日志 / 时间 / 中断 / DMA）。
+- [ ] 哪些是**状态**（→ `ctx`），哪些是**能力**（→ ops）？
+- [ ] 每个可能失败的 ops，失败面在哪里回滚？有没有中途 `halt`？
+- [ ] 析构是否把 alloc 全还清？有没有“进程结束再说”的泄漏？
+- [ ] 有没有隐藏全局状态（静态变量、单例、符号）？有就先拆。
+- [ ] 测试能否**按实例**注入失败（例如第 N 次 alloc 返回 null）？
+
+---
+
+## 7. 验收（E1 完成时）
+
+1. `grep -rn "platform_" src/init/ravenfs src/fs/rfs_kshell/rfs_trimmed_state.cpp`
+   只剩兼容层与注释；
+2. 三个世界 + 宿主自测用各自的 `rfs_env_*()` 工厂，同一份核心 `.o` 链接通过；
+3. 宿主测试能构造“第 N 次 meta_alloc 失败”的 env，`ravenfs_entity_t` 返回
+   `RC_ERR_STATE` 而不是 trap；
+4. 同一测试进程内可同时存在两个实体，各用不同 env（单元测试断言互不干扰）；
+5. freestanding 编译：核心 TU 不因 `rfs_env.h` 引入宿主头。
+
+---
+
+## 8. 未决
+
+1. 锁方案 a / b / c（§5）。
+2. `rfs_page_mem` 与现有 `rfs::dma_mem` 是否直接合并（建议合并并更名，避免两套同形结构）。
+3. env 是否允许 `ctx == nullptr`（建议允许，要求各回调自己处理）。
+4. 是否现在就把 `abi_version` / `struct_size` 放进去（当前倾向前，但会破坏“纯函数指针表”的干净感）。
+5. `env` 的所有权：世界层静态 vs 实体复制一份（当前倾向静态 + 借用）。
