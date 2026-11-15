@@ -1,6 +1,6 @@
 # RavenFS 分配器移植 — 底层轮子调研与内存/锁策略（草案）
 
-> 状态：**draft — W1 与「用户态翻译核心」已落地；mount / kernel 接线未做**（2026-11-15 立）
+> 状态：**draft — W1 / 用户态核心 / 并发 / 真实镜像靶场已落地；mount / kernel 接线未做**（2026-11-15 立）
 > 修订 1：2026-11-15 设计方审核 —— extent 翻译树**改判为移植**（§3.2，用内核
 > `Ktemplats::RBTree`）；补 §1.1 把"舍掉的 wring_tail / DEFRAG / 软分配跨片"
 > 三样东西写清定义与不移植理由。
@@ -9,6 +9,9 @@
 > 修订 3：2026-11-15 设计方要求「先做成用户态可以链接测试的版本，先做用户态单测」——
 > 交付 `rfs_alloc_core.{h,cpp}`（§4.4），把 W2/W3/W3.5/W4 的**纯内存逻辑**一次落地，
 > 宿主参考模型逐操作对拍；**尚未**接 mount / I/O / kernel 锁。
+> 修订 4：2026-11-15 设计方要求「更真实场景：mkfs + rfs_admin 灌 GTAV + 随机删造碎片，
+> 并测 blk_group SMP / inode_space 读写争用」——交付并发测试与真实镜像只读靶场
+> （§4.5）；量化 D4 gap（1.96M 块）、1.5× slack 余量、HCB 实测 ~13 MiB。
 > 定位：把 `ravenfs/include/ravenfs/fs_allocator.hpp`（上帝类原型）的**语义**翻译进
 > SparrowOS 内核模块 `kernel/src/init/ravenfs/` 之前，先把"缺哪些轮子、轮子怎么用、
 > 内存从哪来、锁怎么给"这三件事写死。
@@ -353,6 +356,91 @@ free 重叠拒绝、soft_occupy、test_interval）；4 片路由 **8 万 op**（
 
 ---
 
+### 4.5 并发与真实碎片镜像靶场（本轮新增）
+
+#### A. SMP / 读写争用（`src/tests/rfs_alloc_core_mt_test.cpp`）
+
+| 项 | 内容 |
+|---|---|
+| blk_group | 4 线程（每线程唯一 `cpu_id`）并发 `alloc_hard` / `free_run` / `occupy_soft`；原子位图检查**绝不双发同一块**；终态逐位复原 |
+| inode_space | 4 写线程 `alloc` / `free_inode` + 2 读线程 `locate` / `dump_extents` / `dump_fr` / `test_inode`；extent 固定，不混入 grow |
+| sanitizer | ASan+UBSan 与 **TSan** 两套都跑；TSan 零报告 |
+| 结果 | 40k op/线程（可调）：blk alloc/free/occ 6.3万/7.3万/1.1万；inode 8.1万 alloc + 16 万 locate；终态 free_total 复原、`fr_check`/`extent_ok` 通过 |
+
+```
+g++ -std=c++23 -O1 -g -fsanitize=thread -DUSER_MODE -I src/include \
+    src/tests/rfs_alloc_core_mt_test.cpp src/init/ravenfs/rfs_alloc_core.cpp \
+    -pthread -o /tmp/opencode/rfs_alloc_core_mt_tsan
+/tmp/opencode/rfs_alloc_core_mt_tsan [seed] [ops]
+```
+另用 `-fsanitize=address,undefined` 同源再跑一遍。
+
+#### B. 真实碎片镜像只读靶场（`src/tests/rfs_alloc_core_image_test.cpp`）
+
+做法：**只读**打开镜像 → 现有 `rfs::mount` 解析 SB/位图/iplane/fr → 把盘上真值喂给
+`blk_group` / `inode_space` → 逐片、逐 extent、逐 fr、逐 inum 对拍 → 在真实位图上跑
+随机 alloc/free/occupy，用位图 oracle 查双发 → 打印 HCB 标定值。
+
+镜像（一次性资产，放 `/mnt/huge_data`，不进 git）：
+
+```
+truncate -s 32G /mnt/huge_data/rfs-frag32.img
+mkfs.ravenfs -f --label=gta-frag /mnt/huge_data/rfs-frag32.img
+rfs_admin /mnt/huge_data/rfs-frag32.img cpin "/mnt/huge_data/GTAV Source" /GTAV
+# 外部生成删除清单（script 内不做随机），删 40% 文件
+find "/mnt/huge_data/GTAV Source" -type f | shuf -n <40%> | sed 's#^./#/GTAV/#' > /tmp/rm.list
+rfs_admin /mnt/huge_data/rfs-frag32.img script - <<'EOF'
+#!rfs-script v1
+rm --batch /tmp/rm.list --fail-fast
+EOF
+```
+
+实测（GTAV 18 GiB / 138,772 文件，删 55,508 个）：
+
+| 指标 | 灌入后 | 删 40% 后 |
+|---|---|---|
+| free blocks | 3,891,134 | **5,850,478** |
+| 极大空闲 run（`E_blk`，cpu=4） | 5 | **34,445** |
+| 最长 run | 2,096,895 | 2,096,895 |
+| inode 片 / inode 总数 | 4,987 / 159,584 | 同 |
+| fr 条目 / 空闲 inode | 1 / 29 | **55,509 / 55,537** |
+| extent 条数 | 4,950 | 4,950 |
+
+关键发现：
+
+1. **D4 的量化证据**：同一张碎片盘，位图权威账 `free_all=5,850,478`，
+   现有 `blk_allocator::space_scan` 只数到 `3,891,197` —— **1,959,281 块空闲位
+   落在当前 `data_start_ = inode_plane_end` 之下**。这正是 W5/D4 要修的
+   「`data_start_` 被 inode 平面上界钉死」；新核心按位图权威，34,445 个 run 全部可见。
+2. **1.5× slack 够用**：50k 随机 op 下块池高水位 **35,222**，`1.5×E_blk=51,731`；
+   fr 池高水位 **55,510**，`1.5×E_fr≈83,263`。两组都在 1.5× 内。
+3. **HCB 实测**（32G GTAV 碎片盘）：
+   - block：位图副本 1 MiB + 34,445 × 88 B ≈ 2.9 MiB；1.5× ≈ 4.4 MiB；
+   - inode：55,509 × 88 B ≈ 4.7 MiB；1.5× + extent 节点 ≈ 8 MiB；
+   - 合计 ~13 MiB，远大于 init `.heap` 的 2 MiB —— 继续证明必须自开 HCB（§6.1）。
+4. **只读证明**：测试前后 `stat` 的 `st_size/st_mtime` 必须一致（`##IMG_READONLY_OK##`）。
+5. **几何一致性**：cpu=1/4/8 三种片数下，逐片 dump 都与盘上位图逐位一致；
+   `E_blk` 随片数略变（34,443 / 34,445 / 34,448），符合「跨片 run 被边界切开」。
+6. **grow**：8 轮 × 4 片，extent 4,950 → 4,958（真实物理不邻接，逐条追加），
+   `free_blocks` 每轮 −8，新片 `locate` 正确；读只改内存，不写盘。
+
+```
+g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+    -DUSER_MODE -I src/include src/tests/rfs_alloc_core_image_test.cpp \
+    src/init/ravenfs/rfs_io.cpp src/init/ravenfs/rfs_mount.cpp \
+    src/init/ravenfs/rfs_iplane.cpp src/init/ravenfs/rfs_nameplane.cpp \
+    src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_dentry.cpp \
+    src/init/ravenfs/rfs_file.cpp src/init/ravenfs/rfs_extent.cpp \
+    src/init/ravenfs/entity.cpp src/init/ravenfs/rfs_alloc_core.cpp \
+    src/utils/crc32.cpp -o /tmp/opencode/rfs_alloc_core_image_test
+/tmp/opencode/rfs_alloc_core_image_test /mnt/huge_data/rfs-frag32.img 50000 4
+```
+
+**边界**：这是「真实初始态 + 内存分配」的靶场，不是持久化端到端。写回位图/fr/extent
+再 `rfs_admin audit/df` 仍要等 W4/W3.5 接线（见 §8 W8）。
+
+---
+
 ## 5. 失败模型：原型怎么允许分配失败（以及它的空白）
 
 ### 5.1 原型只有 7 个"允许失败"的点
@@ -571,7 +659,7 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 | W5 | D4：`meta_floor_` 只保 `root_dentry_blk + 2`，位图权威 | 改 ~20 行 | 0.5 d |
 | W6 | D3：上限 `bitmap_start / 2` + 下标数组 heapsort 查物理重叠 | ~50 行 | 0.5 d |
 | W7 | D5（本文件顺带登记）：fr 装载/分配/查含去线性扫描 | 随 W3 | — |
-| W8 | 宿主自测（`-DUSER_MODE`）+ kshell 走查 | 验证 | 1 d |
+| W8 | 宿主自测（`-DUSER_MODE`）+ 并发/真实镜像靶场（**已完成**，§4.5）+ kshell 走查（待接线） | 3 个测试 TU | ◐ |
 
 约 **9.5 人日**；真正新写的代码不到 1,100 行，其余是复用与删减。
 W2–W4 的纯内存逻辑已一次交付（§4.4），剩余是**接线**：页源 / 挂载装载 / 落盘 /
@@ -600,6 +688,10 @@ kernel 锁钩子 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
 8. **用户态翻译核心（本轮）**：`rfs_alloc_core_test` 全绿 —— fr 30 万 op / block 12 万 op /
    路由 8 万 op 与参考模型逐操作对拍；装载负例、重叠拒绝、池空原子失败、grow 回滚
    全部覆盖；ASAN+UBSAN 多 seed。
+9. **并发**：`rfs_alloc_core_mt_test` 在 ASan+UBSan 与 **TSan** 下全绿；块绝不双发、
+   inode 终态 `free_total` 复原、`fr_check`/`extent_ok` 通过。
+10. **真实碎片镜像**：`rfs_alloc_core_image_test` 在 32 GiB GTAV 碎片盘（删 40%）上全绿；
+    已量化 D4 的 1.96M 块 gap、1.5× slack 余量、HCB ~13 MiB 实测；镜像只读（mtime 不变）。
 
 ---
 

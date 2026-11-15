@@ -947,6 +947,22 @@ uint32_t blk_group::preferred_of(uint32_t cpu) const
     return preferred_[cpu];
 }
 
+uint64_t blk_group::elem_used() const
+{
+    if (slices_ == nullptr) return 0;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < slice_count_; ++i) sum += slices_[i].pool_used();
+    return sum;
+}
+
+uint64_t blk_group::elem_capacity() const
+{
+    if (slices_ == nullptr) return 0;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < slice_count_; ++i) sum += slices_[i].capacity();
+    return sum;
+}
+
 /* ════════════════════════════════════════════════════════════════════════
  * inode_space — fr + extent + grow
  * ════════════════════════════════════════════════════════════════════════ */
@@ -1057,7 +1073,9 @@ int inode_space::grow()
 
 int inode_space::grow_locked()
 {
-    if (owner_ == nullptr) return RC_ERR_STATE;
+    /* 没有 block 路由 = 只读/纯内存靶场：把「用尽」如实回给 alloc（NO_INODE），
+     * 而不是伪装成 STATE。 */
+    if (owner_ == nullptr) return RC_ERR_NO_INODE;
 
     /* 先按 batch 取片（2k 块、8K 对齐），失败逐级折半到 1（god 同）。 */
     uint32_t k = grow_batch_ ? grow_batch_ : 1;
@@ -1171,6 +1189,18 @@ uint64_t inode_space::fr_entry_count() const
 {
     rfs_rwlock_shared lk(fr_lock_);
     return fr_.entry_count();
+}
+
+uint64_t inode_space::fr_pool_used() const
+{
+    rfs_rwlock_shared lk(fr_lock_);
+    return fr_.pool_used();
+}
+
+uint64_t inode_space::fr_pool_capacity() const
+{
+    rfs_rwlock_shared lk(fr_lock_);
+    return fr_.capacity();
 }
 
 uint64_t inode_space::dump_fr(rfs_fr_range* out, uint64_t cap) const

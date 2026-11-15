@@ -225,6 +225,8 @@ public:
     uint64_t entry_count() const { return count_; }
     uint64_t free_count() const { return free_; }
     uint64_t capacity() const { return pool_cap_; }
+    /// 池 bump 高水位（= 历史最大同时元素数；free 复用不增长）。
+    uint64_t pool_used() const { return pool_used_; }
     bool     inited() const { return inited_; }
 
     /// 按 base 升序导出（最多 cap 条）；返回实际条数。
@@ -381,6 +383,8 @@ public:
     uint64_t origin() const { return origin_; }
     uint64_t bits() const { return bits_; }
     uint64_t capacity() const { return pool_cap_; }
+    /// 池 bump 高水位（= 历史最大同时元素数）。
+    uint64_t pool_used() const { return pool_used_; }
     bool     workable() const { return workable_; }
     /// 双树一致性 + 空闲总量自检（O(n)，调试/单测用）。
     bool check() const;
@@ -457,6 +461,9 @@ public:
     uint64_t per_slice_bits() const { return per_slice_bits_; }
     uint32_t cpu_slots() const { return cpu_slots_; }
     uint32_t preferred_of(uint32_t cpu) const;
+    /// 各片元素池的 bump 高水位 / 容量（HCB 标定用）。
+    uint64_t elem_used() const;
+    uint64_t elem_capacity() const;
     blk_slice* slice(uint32_t i) { return (i < slice_count_) ? &slices_[i] : nullptr; }
     const blk_slice* slice(uint32_t i) const
     {
@@ -522,6 +529,8 @@ public:
     uint64_t free_total() const;
     uint64_t extent_count() const;
     uint64_t fr_entry_count() const;
+    uint64_t fr_pool_used() const;
+    uint64_t fr_pool_capacity() const;
     uint64_t dump_fr(rfs_fr_range* out, uint64_t cap) const;
     uint64_t dump_extents(rfs_inode_extent* out, uint64_t cap) const;
     bool fr_check() const;      ///< 单测：fr 双树一致性
