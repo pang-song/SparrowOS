@@ -22,7 +22,7 @@
  *       src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_dentry.cpp \
  *       src/init/ravenfs/rfs_file.cpp src/init/ravenfs/rfs_extent.cpp \
  *       src/init/ravenfs/entity.cpp src/init/ravenfs/rfs_alloc_core.cpp \
- *       -o /tmp/opencode/rfs_alloc_core_image_test
+ *       src/utils/crc32.cpp -pthread -o /tmp/opencode/rfs_alloc_core_image_test
  *
  * 运行：
  *   /tmp/opencode/rfs_alloc_core_image_test <image> [ops] [cpu_slots]
@@ -42,10 +42,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <set>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -159,6 +161,7 @@ namespace {
 } while (0)
 
 static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;
+static thread_local uint32_t img_tl_cpu = 0;
 static void rng_seed(uint64_t s) { g_rng = s ? s : 0x9E3779B97F4A7C15ULL; }
 static uint64_t rng_next()
 {
@@ -224,6 +227,86 @@ static uint64_t bitmap_free(const uint8_t* bm, uint64_t nbits, uint64_t begin, u
     uint64_t n = 0;
     for (uint64_t i = begin; i < end; ++i) if (!bit_get(bm, i)) ++n;
     return n;
+}
+
+/* ── 真实镜像上的 SMP 相位：原子位图 oracle + 每线程唯一 cpu_id ── */
+struct img_mt_ctx {
+    rfs::blk_group* g = nullptr;
+    uint64_t nbits = 0;
+    std::vector<std::atomic<uint8_t>>* bits = nullptr;
+    std::atomic<uint64_t> overlap{0};
+    std::atomic<uint64_t> allocs{0};
+    std::atomic<uint64_t> frees{0};
+    std::atomic<uint64_t> occ{0};
+};
+
+static bool img_claim(img_mt_ctx& c, uint64_t base, uint64_t len)
+{
+    for (uint64_t i = 0; i < len; ++i) {
+        uint8_t expected = 0;
+        if (!(*c.bits)[base + i].compare_exchange_strong(expected, 1)) {
+            c.overlap.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    return true;
+}
+static void img_release(img_mt_ctx& c, uint64_t base, uint64_t len)
+{
+    for (uint64_t i = 0; i < len; ++i)
+        (*c.bits)[base + i].store(0, std::memory_order_relaxed);
+}
+
+static void img_blk_worker(img_mt_ctx& c, uint32_t cpu, uint64_t ops, uint64_t seed)
+{
+    img_tl_cpu = cpu;
+    uint64_t st = seed ? seed : 1;
+    auto rnd = [&]() { st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+                        return st * 0x2545F4914F6CDD1DULL; };
+    std::vector<std::pair<uint64_t, uint64_t>> live;
+    live.reserve(2048);
+    for (uint64_t op = 0; op < ops; ++op) {
+        const uint64_t roll = rnd() % 100;
+        const bool must_free = !live.empty() && live.size() >= 2048;
+        if ((roll < 55 && !must_free) || live.empty()) {
+            const uint64_t need = 1 + rnd() % 64;
+            const uint8_t align = (uint8_t)(rnd() % 4);
+            uint64_t base = 0;
+            const int rc = c.g->alloc_hard(need, align, &base);
+            if (rc == RC_OK) {
+                if (!img_claim(c, base, need)) return;
+                live.push_back({base, need});
+                c.allocs.fetch_add(1, std::memory_order_relaxed);
+            } else if (rc != RC_ERR_NO_BLOCK) {
+                die("image mt alloc rc", rc, 0);
+            }
+        } else if (roll < 85) {
+            const uint64_t i = rnd() % live.size();
+            const auto r = live[i];
+            live[i] = live.back();
+            live.pop_back();
+            img_release(c, r.first, r.second);
+            CHECK_EQ(c.g->free_run(r.first, r.second), RC_OK);
+            c.frees.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            const uint64_t base = rnd() % (c.nbits - 64);
+            const uint64_t want = 1 + rnd() % 32;
+            uint64_t rest = 0;
+            const int rc = c.g->occupy_soft(base, want, &rest);
+            if (rc == RC_OK) {
+                const uint64_t got = want - rest;
+                if (!img_claim(c, base, got)) return;
+                live.push_back({base, got});
+                c.occ.fetch_add(1, std::memory_order_relaxed);
+            } else if (rc != RC_ERR_NO_BLOCK) {
+                die("image mt occupy rc", rc, 0);
+            }
+        }
+    }
+    for (const auto& r : live) {
+        img_release(c, r.first, r.second);
+        CHECK_EQ(c.g->free_run(r.first, r.second), RC_OK);
+    }
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -313,7 +396,8 @@ static void block_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes
     std::memcpy(bm2, bm_src, bm_bytes);
 
     rfs::blk_group g2;
-    CHECK_EQ(g2.init(bm2, nbits, cpu_slots, msb, &hcb2, nullptr, slack), RC_OK);
+    CHECK_EQ(g2.init(bm2, nbits, cpu_slots, msb, &hcb2,
+                     []() -> uint32_t { return img_tl_cpu; }, slack), RC_OK);
     std::printf("##IMG_BLK_POOL## cap_expected=%llu cap_actual=%llu "
                 "elem=%llu slice=%llu\n",
                 (unsigned long long)cap_expect,
@@ -409,6 +493,37 @@ static void block_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes
     }
     CHECK_EQ(std::memcmp(oracle.data(), bm_src, bm_bytes), 0);
     CHECK_EQ(g2.free_total(), free_all);
+
+    /* ── SMP 相位：同一张真实位图，4 线程唯一 cpu_id 并发 ── */
+    {
+        std::vector<std::atomic<uint8_t>> abits(nbits);
+        for (uint64_t i = 0; i < nbits; ++i)
+            abits[i].store(bit_get(bm_src, i) ? 1 : 0, std::memory_order_relaxed);
+        img_mt_ctx mc;
+        mc.g = &g2;
+        mc.nbits = nbits;
+        mc.bits = &abits;
+        const uint64_t mt_ops = std::max<uint64_t>(ops / 2, 10000);
+        std::vector<std::thread> th;
+        for (uint32_t i = 0; i < cpu_slots && i < 8; ++i)
+            th.emplace_back(img_blk_worker, std::ref(mc), i, mt_ops, 0xA11C0000ULL + i);
+        for (auto& t : th) t.join();
+        CHECK_EQ(mc.overlap.load(), 0);
+        CHECK(mc.allocs.load() > 0 && mc.frees.load() > 0);
+        for (uint64_t i = 0; i < nbits; ++i) {
+            const uint8_t want = bit_get(bm_src, i) ? 1 : 0;
+            if (abits[i].load(std::memory_order_relaxed) != want)
+                die("image mt bit mismatch", i, 0);
+        }
+        CHECK_EQ(g2.free_total(), free_all);
+        std::printf("##IMG_BLK_MT_STATE## threads=%u ops=%llu alloc=%llu free=%llu "
+                    "occ=%llu pool_peak=%llu\n",
+                    cpu_slots, (unsigned long long)mt_ops,
+                    (unsigned long long)mc.allocs.load(),
+                    (unsigned long long)mc.frees.load(),
+                    (unsigned long long)mc.occ.load(),
+                    (unsigned long long)g2.elem_used());
+    }
 
     const uint64_t peak = g2.elem_used();
     const uint64_t elem_budget = (uint64_t)e_blk * 3 / 2 + (uint64_t)p.n * 16;
@@ -610,6 +725,198 @@ static void inode_suite(const rfs::mount& m, uint64_t ops)
 }
 
 /* ══════════════════════════════════════════════════════════════════════
+ * ②b inode_space 读写争用（真实 fr 55k 条目）
+ * ══════════════════════════════════════════════════════════════════════ */
+namespace {
+
+struct img_ino_mt_ctx {
+    rfs::inode_space* ip = nullptr;
+    const rfs::mount* m = nullptr;
+    std::vector<std::atomic<uint8_t>>* used = nullptr;
+    uint64_t total = 0;
+    const std::vector<rfs::rfs_inode_extent>* ext = nullptr;
+    std::atomic<uint64_t> overlap{0};
+    std::atomic<uint64_t> allocs{0};
+    std::atomic<uint64_t> frees{0};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> bad_locate{0};
+    std::atomic<uint64_t> bad_ext{0};
+};
+
+static void img_ino_writer(img_ino_mt_ctx& c, uint64_t ops, uint64_t seed)
+{
+    uint64_t st = seed ? seed : 1;
+    auto rnd = [&]() { st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+                        return st * 0x2545F4914F6CDD1DULL; };
+    std::vector<uint64_t> live;
+    live.reserve(512);
+    for (uint64_t op = 0; op < ops; ++op) {
+        const bool must_free = !live.empty() && live.size() >= 256;
+        if ((rnd() % 100 < 55 && !must_free) || live.empty()) {
+            uint64_t ino = 0;
+            const int rc = c.ip->alloc(&ino);
+            if (rc == RC_OK) {
+                uint8_t expected = 0;
+                if (!(*c.used)[ino].compare_exchange_strong(expected, 1)) {
+                    c.overlap.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                live.push_back(ino);
+                c.allocs.fetch_add(1, std::memory_order_relaxed);
+            } else if (rc != RC_ERR_NO_INODE) {
+                die("image inode mt alloc rc", rc, 0);
+            }
+        } else {
+            const uint64_t i = rnd() % live.size();
+            const uint64_t ino = live[i];
+            live[i] = live.back();
+            live.pop_back();
+            uint8_t expected = 1;
+            if (!(*c.used)[ino].compare_exchange_strong(expected, 0)) {
+                c.overlap.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            CHECK_EQ(c.ip->free_inode(ino), RC_OK);
+            c.frees.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    for (uint64_t ino : live) {
+        uint8_t expected = 1;
+        if (!(*c.used)[ino].compare_exchange_strong(expected, 0)) {
+            c.overlap.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        CHECK_EQ(c.ip->free_inode(ino), RC_OK);
+    }
+}
+
+static void img_ino_reader(img_ino_mt_ctx& c, uint64_t ops, uint64_t seed)
+{
+    uint64_t st = seed ? seed : 1;
+    auto rnd = [&]() { st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+                        return st * 0x2545F4914F6CDD1DULL; };
+    std::vector<rfs::rfs_inode_extent> got(c.ext->size() + 8);
+    std::vector<rfs::rfs_fr_range> fr(120000);
+    for (uint64_t op = 0; op < ops; ++op) {
+        const uint64_t ino = rnd() % c.total;
+        rfs::rfs_inode_loc loc{};
+        CHECK_EQ(c.ip->locate(ino, &loc), RC_OK);
+        uint64_t blk = 0, off = 0;
+        if (!c.m->inode_plane_.locate(*c.m, ino, &blk, &off) ||
+            loc.blkbase != blk || loc.inblk_offset != off) {
+            c.bad_locate.fetch_add(1, std::memory_order_relaxed);
+        }
+        const uint64_t ne = c.ip->dump_extents(got.data(), got.size());
+        if (ne != c.ext->size() || std::memcmp(got.data(), c.ext->data(),
+                                               (size_t)ne * sizeof(rfs::rfs_inode_extent)) != 0) {
+            c.bad_ext.fetch_add(1, std::memory_order_relaxed);
+        }
+        (void)c.ip->dump_fr(fr.data(), fr.size());
+        (void)c.ip->test_inode(ino);
+        c.reads.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+} // namespace
+
+static void inode_mt_suite(const rfs::mount& m, uint64_t ops)
+{
+    const rfs::iplane& ip_src = m.inode_plane_;
+    const uint64_t pieces = ip_src.pieces();
+    const uint64_t total = pieces * 32;
+    const uint32_t n_ext = ip_src.extent_count();
+    std::vector<rfs::rfs_inode_extent> ext(n_ext);
+    for (uint32_t i = 0; i < n_ext; ++i) {
+        const rfs::ip_extent* e = ip_src.extent_at(i);
+        ext[i] = {e->lblk, e->phys, e->length};
+    }
+    const uint64_t n_fr = m.fr_alloc_.entry_count();
+    std::vector<rfs::rfs_fr_range> fr(n_fr + 8);
+    {
+        std::vector<inode_dataplane_coordinate_free_range_t> raw(n_fr + 8);
+        CHECK_EQ(m.fr_alloc_.dump(raw.data(), raw.size()), n_fr);
+        for (uint64_t i = 0; i < n_fr; ++i) fr[i] = {raw[i].base, raw[i].len};
+    }
+
+    const uint64_t mt_ops = std::max<uint64_t>(ops / 4, 8000);
+    const uint64_t fr_cap = n_fr + mt_ops * 6 + 4096;
+    const uint64_t ext_cap = (uint64_t)n_ext + 16;
+    const uint64_t hcb_bytes = round_up(
+        fr_cap * sizeof(rfs::rfs_fr_elem) +
+        ext_cap * sizeof(rfs::rfs_extent_tree::Node) + 4u * 1024 * 1024, 4096);
+    uint8_t* hcb_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, hcb_bytes));
+    CHECK(hcb_mem != nullptr);
+    rfs::rfs_hcb hcb;
+    hcb.init(hcb_mem, hcb_bytes);
+
+    rfs::rfs_inode_cfg cfg{};
+    cfg.pieces = pieces;
+    cfg.extents = ext.data();
+    cfg.extent_count = n_ext;
+    cfg.fr = fr.data();
+    cfg.fr_count = n_fr;
+    cfg.fr_capacity = fr_cap;
+    cfg.ext_capacity = ext_cap;
+    cfg.grow_batch_pieces = 1;
+
+    rfs::inode_space ip;
+    CHECK_EQ(ip.init(cfg, &hcb, nullptr), RC_OK);
+    const uint64_t free0 = ip.free_total();
+
+    std::vector<uint8_t> init_used(total, 1);
+    for (uint64_t i = 0; i < n_fr; ++i)
+        for (uint64_t u = fr[i].base; u < fr[i].base + fr[i].len; ++u)
+            init_used[u] = 0;
+    init_used[0] = 1;
+    std::vector<std::atomic<uint8_t>> used(total);
+    for (uint64_t i = 0; i < total; ++i)
+        used[i].store(init_used[i], std::memory_order_relaxed);
+
+    img_ino_mt_ctx c;
+    c.ip = &ip;
+    c.m = &m;
+    c.used = &used;
+    c.total = total;
+    c.ext = &ext;
+
+    std::vector<std::thread> th;
+    for (uint32_t i = 0; i < 4; ++i)
+        th.emplace_back(img_ino_writer, std::ref(c), mt_ops, 0xB00C0000ULL + i);
+    for (uint32_t i = 0; i < 2; ++i)
+        th.emplace_back(img_ino_reader, std::ref(c), mt_ops * 2, 0xB10C0000ULL + i);
+    for (auto& t : th) t.join();
+
+    CHECK_EQ(c.overlap.load(), 0);
+    CHECK_EQ(c.bad_locate.load(), 0);
+    CHECK_EQ(c.bad_ext.load(), 0);
+    CHECK(c.allocs.load() > 0 && c.reads.load() > 0);
+
+    for (uint64_t i = 1; i < total; ++i) {
+        if (used[i].load(std::memory_order_relaxed) != init_used[i])
+            die("image inode mt state mismatch", i, init_used[i]);
+    }
+    CHECK_EQ(ip.free_total(), free0);
+    CHECK(ip.fr_check());
+    CHECK(ip.extent_ok());
+
+    std::printf("##IMG_INODE_MT_STATE## threads=4w+2r ops=%llu alloc=%llu free=%llu "
+                "reads=%llu free_inodes=%llu fr_entries=%llu pool=%llu/%llu\n",
+                (unsigned long long)mt_ops,
+                (unsigned long long)c.allocs.load(),
+                (unsigned long long)c.frees.load(),
+                (unsigned long long)c.reads.load(),
+                (unsigned long long)ip.free_total(),
+                (unsigned long long)ip.fr_entry_count(),
+                (unsigned long long)ip.fr_pool_used(),
+                (unsigned long long)ip.fr_pool_capacity());
+
+    ip.shutdown();
+    std::free(hcb_mem);
+    std::printf("##IMG_INODE_MT_PASS##\n");
+    std::fflush(stdout);
+}
+
+/* ══════════════════════════════════════════════════════════════════════
  * ③ grow：用真实位图取片，验证追加/扩尾 + 新片 locate
  * ══════════════════════════════════════════════════════════════════════ */
 static void grow_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes,
@@ -760,6 +1067,7 @@ int main(int argc, char** argv)
 
     block_suite(bm_src, nbits, bm_bytes, cpu_slots, ops);
     inode_suite(m, ops);
+    inode_mt_suite(m, ops);
     grow_suite(bm_src, nbits, bm_bytes, cpu_slots, m, 8);
 
     struct stat st1 {};

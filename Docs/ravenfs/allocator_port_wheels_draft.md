@@ -12,6 +12,9 @@
 > 修订 4：2026-11-15 设计方要求「更真实场景：mkfs + rfs_admin 灌 GTAV + 随机删造碎片，
 > 并测 blk_group SMP / inode_space 读写争用」——交付并发测试与真实镜像只读靶场
 > （§4.5）；量化 D4 gap（1.96M 块）、1.5× slack 余量、HCB 实测 ~13 MiB。
+> 修订 5：2026-11-15 真实镜像上再补 **SMP / 读写争用相位** —— blk_group 4 线程
+> （原子位图查双发）峰值 36,776；inode_space 4 写 + 2 读，终态 fr 复原；ASan 与
+> TSan（含完整 mount 解析）均全绿。
 > 定位：把 `ravenfs/include/ravenfs/fs_allocator.hpp`（上帝类原型）的**语义**翻译进
 > SparrowOS 内核模块 `kernel/src/init/ravenfs/` 之前，先把"缺哪些轮子、轮子怎么用、
 > 内存从哪来、锁怎么给"这三件事写死。
@@ -432,9 +435,19 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
     src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_dentry.cpp \
     src/init/ravenfs/rfs_file.cpp src/init/ravenfs/rfs_extent.cpp \
     src/init/ravenfs/entity.cpp src/init/ravenfs/rfs_alloc_core.cpp \
-    src/utils/crc32.cpp -o /tmp/opencode/rfs_alloc_core_image_test
+    src/utils/crc32.cpp -pthread -o /tmp/opencode/rfs_alloc_core_image_test
 /tmp/opencode/rfs_alloc_core_image_test /mnt/huge_data/rfs-frag32.img 50000 4
 ```
+
+同一张盘上的并发相位（测试内自动执行）：
+
+- **blk_group**：4 线程、每线程唯一 `cpu_id`、原子位图逐位 CAS；25k op/线程，
+  alloc 41,590 / free 43,417 / occupy 10,014，池峰值 **36,776**，双发计数 0，
+  终态逐位回到盘上初值；TSan 无报告。
+- **inode_space**：4 写线程（alloc/free_inode）+ 2 读线程（locate/dump_extents/
+  dump_fr），12.5k op/线程；25,497 次 alloc、50,000 次 locate，终态
+  `free_total=55,537` 复原、`fr_check`/`extent_ok` 通过；池峰值 55,509。
+- 上述相位在 **ASan+UBSan** 与 **TSan**（含完整 mount 解析）下都跑过；TSan 一次约 2 min。
 
 **边界**：这是「真实初始态 + 内存分配」的靶场，不是持久化端到端。写回位图/fr/extent
 再 `rfs_admin audit/df` 仍要等 W4/W3.5 接线（见 §8 W8）。
@@ -692,6 +705,8 @@ kernel 锁钩子 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
    inode 终态 `free_total` 复原、`fr_check`/`extent_ok` 通过。
 10. **真实碎片镜像**：`rfs_alloc_core_image_test` 在 32 GiB GTAV 碎片盘（删 40%）上全绿；
     已量化 D4 的 1.96M 块 gap、1.5× slack 余量、HCB ~13 MiB 实测；镜像只读（mtime 不变）。
+11. **真实镜像并发**：同一张盘上 blk_group 4 线程（原子位图，峰值 36,776，双发 0）+
+    inode_space 4 写/2 读（终态 `free_total` 复原）；ASan+UBSan 与 TSan 均全绿。
 
 ---
 
