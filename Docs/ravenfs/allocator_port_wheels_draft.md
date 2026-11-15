@@ -1,6 +1,9 @@
 # RavenFS 分配器移植 — 底层轮子调研与内存/锁策略（草案）
 
 > 状态：**draft — 调研结论，尚未落地代码**（2026-11-15 立）
+> 修订：2026-11-15 设计方审核 —— extent 翻译树**改判为移植**（§3.2，用内核
+> `Ktemplats::RBTree`）；补 §1.1 把"舍掉的 wring_tail / DEFRAG / 软分配跨片"
+> 三样东西写清定义与不移植理由。
 > 定位：把 `ravenfs/include/ravenfs/fs_allocator.hpp`（上帝类原型）的**语义**翻译进
 > SparrowOS 内核模块 `kernel/src/init/ravenfs/` 之前，先把"缺哪些轮子、轮子怎么用、
 > 内存从哪来、锁怎么给"这三件事写死。
@@ -29,6 +32,10 @@
 3. **锁用 `Scheduler/sleep_sync.h` 的 `kmutex` / `krwlock`**（commit `ab7a638`），
    与 god 的 `std::mutex` / `std::shared_mutex` 语义一一对应；`init.elf` / `panic.elf`
    空实现、宿主 `pthread`、`kernel.elf` 真实现。
+4. **inode 面的 extent 翻译树也换**（2026-11-15 设计方审核改口，见 §3.2）：不新写轮子，
+   用内核现成的 `Ktemplats::RBTree`（只补 `upper_bound` 与 `allocate_node` 判空两处）；
+   换掉 trimmed 的扁平数组后，扩尾 `new[]`、`1<<20` 条数魔数、O(n²) 物理重叠校验
+   一并消失。
 
 ---
 
@@ -42,13 +49,77 @@
 | 搬**语义与不变量**（位图权威、区间不重叠、成对维护主从树、grow 退片） | ✅ |
 | 搬**类与容器**（`std::set`、`boost::intrusive`、`std::list`/`forward_list`、`std::vector`） | ❌ |
 | 搬**分片 + router + 每片锁** | ✅（目标是完全体，SMP 要能扩） |
-| 搬 `wring_tail` / `DEFRAG` / 软分配跨片 | ❌（内核侧无消费者；连带省掉 `std::vector` + `set::extract` 两个轮子） |
-| 搬 inode 面的 **extent 翻译树** | ❌（trimmed 的扁平稠密数组语义等价，见 §3.2） |
+| 搬 `wring_tail` / `DEFRAG` / 软分配跨片 | ❌（内核侧无消费者；定义见 §1.1。连带省掉 `std::vector` + `set::extract` 两个轮子） |
+| 搬 inode 面的 **extent 翻译树** | ✅（2026-11-15 改：只需 `Ktemplats::RBTree`，换掉数组上限/扩尾/二次方校验，见 §3.2） |
 | 搬 inode 面的 **fr 主从树** | ✅（这是 D5 的根，必须换） |
 
 > 判据来自 `trimmed_dirty_volume_defects_draft.md`：D3/D4 不是"缺完整体"，是
 > trimmed 自己加了两个与参考实现相悖的启发式（`4096 + O(n²)`、把
 > `inode_plane_end` 当分配下界）。翻译语义即可修，不必搬复杂度。
+
+### 1.1 被舍掉的三样东西到底是什么
+
+上一版只写了"不移植"，没写"那是什么"，这里补齐（免得后来人以为是三坨同样量级的复杂度）。
+三者**互不相干**：一个离线运维件、一个初始化模式、一个分配策略。
+
+#### ① `wring_tail` — inode 面离线"拧水"（尾收缩）
+
+`inode_data_plane_t::wring_tail(out_released_pieces, dry_run)`（`fs_allocator.cpp:752`）：
+
+- **只动尾巴**：只有 fr 的**最大 base 区间**正好顶到逻辑末端
+  （`tail.base + tail.len == pieces*32`）才收；被已用 inum 占住就原样返回 `RC_OK`（`*out=0`）。
+- `new_pieces = ceil(tail_base / 32)`：含最后一个已用 inum 的**整片保留**，
+  其余整片释放；`released == 0`（尾巴落在末片内）也直接返回。
+- 翻译面：删/裁 `lblk >= new_lblk_end` 的 extent；跨界的**至多一条**用
+  `set::extract` + `insert(node_handle)` 原地改长（节点复用、零分配）。
+- 空闲面：尾区间 `[tail_base, old_end)` 裁成 `[tail_base, new_end)`；主从树按
+  "从先摘 → 主提取 → 改长 → 主回插 → 从挂回"操作，`fr_free_` 扣减。
+- 释放出来的物理块逐段 `owner_->block_free(phys, len)`（fr 仍持 → fr → block）。
+- **纪律：从不搬 inode**（任何在用 inum 的物理位置一位不动），内部空闲一律保留——
+  否则重新上线后第一次 `inode_alloc` 就会撞上增片。
+- 唯一可能分配点：`std::vector drop` 的 `reserve`（失败 = 尚未变更任何状态）。
+
+⇒ **不移植**：这是离线运维入口（上帝类的 `inode_plane_wring_tail`），trimmed 没有这个
+命令，也没有"缩卷"需求。连带 `std::vector` 与 `set::extract`/`insert(node_handle)` 两个
+轮子整体不需要（§3.1 的 W8 / §2 第 2 条）。
+
+#### ② `DEFRAG` — 分配器**初始化模式**（不是函数）
+
+`enum slices_mode_t`（`include/ravenfs/alloc_mode.hpp`）：`RUNTIME`（默认）/ `DEFRAG`。
+`DEFRAG` 只改两件事，且只作用于 **block 组**：
+
+1. ctor 把 block 组**压成单分片**（没有 preferred 轮转、没有跨片）；
+2. `block_alloc_hard` 改走 `mgr_slice_t::alloc_hard_longest_first`（吃**最长**空闲段、
+   从段头取），而不是 best-fit（最小够用）。
+
+目的：离线碎片缓解时让数据往大空洞里堆、把小碎片往后留（顺序写沿同一大段头部推进、
+容易融合）。
+
+⇒ **本轮不移植**：等于"一个 `uint8_t mode_` + 一个三目分支 + 片数推导处一个 if"，不是轮子；
+内核侧先只做 `RUNTIME`。哪天要用，加模式位即可，无需新容器。
+
+#### ③ 软分配跨片 — "一次请求凑多段不连续"
+
+两层，别混：
+
+- **片内** `mgr_slice_t::soft_alloc(align_log2, bitscount, runs, sat)`（`fs_allocator.cpp:537`）：
+  从**从树小端**（len 升序）逐段消费，**碎片优先**、整段优先、只有最后一段不足才劈头；
+  多段 `run` 用 `push_front` 构建进同一条调用方链；**允许部分交付**（Σ len < bitscount 也算
+  `RC_OK`），`all_satisfied` 只是布尔归类；片内一位未扣 → `RC_ERR_NO_BLOCK`。
+- **跨片** `fs_allocator_t::block_alloc_soft(require_count, align_log2, runs)`
+  （`fs_allocator_router.cpp:278`）：自 preferred 片起逐片调上面的片内版，按 Σ len 累计，
+  凑满提前收敛；穷尽所有片仍不够 → `block_intervals_free(runs)` 逐段回滚，
+  **all-or-nothing** 返回 `RC_ERR_NO_BLOCK`。
+- 配套还有 `block_occupy_soft`（锚定把 `blkbase` 起的前缀往上顶，撞占用即停；只有"恰好
+  顶到片尾"才解锁上一片、锁下一片续圈 ⇒ 最多产出一段跨片连续 run）与
+  `block_intervals_free`（多段链逐段 `block_free`，释放不可逆、已消费段不回滚）。
+  消费者是 `direct_file_ops.cpp:82/97` 与 `name_data_plane.cpp:139`。
+
+⇒ **不移植**：trimmed 已经有**形态等价**的东西——`blk_allocator::alloc_soft(want, base, got)`
+（单段、允许部分交付），在 `rfs_file.cpp:403` 是**逐 extent 循环**调用的：
+"一次逻辑写拆成多段物理映射"这件事由**文件层自己拆 extent** 完成，
+不需要分配器把多段攒成一条链再整体回滚。若将来真需要"一次调用返回多段、失败全回滚"，
+再补聚合层（连带 `fs_run_list_t` 前插链 + 回滚），本轮不立项。
 
 ---
 
@@ -75,6 +146,10 @@
    翻倍（trimmed 现在就是这么干的，见 `rfs_alloc.h:243-244`）。
 2. **`extract` / `insert(node_handle)` 只为 `wring_tail` 服务**。不移植 wring_tail
    ⇒ 该需求整体消失。
+3. **extent 树是 set 的真子集**：只用 `upper_bound`（locate：第一个 lblk > target 再回退一格）、
+   `insert`、按 key `erase`、中序迭代（`dump_extents` / `prepare` 落盘）。
+   `size()` 只在审计里（`:860`），`clear()` 只在析构/失败回滚里。
+   ⇒ 不需要 member hook，也不需要第二棵树（`fr` 才有"一元素挂两树"的需求）。
 
 ---
 
@@ -85,8 +160,8 @@
 | # | 轮子 | 需求来源 | 现状 | 判定 |
 |---|---|---|---|---|
 | W1 | **侵入式 RB 树**（member hook / 零分配 / lower+upper_bound / iterator_to） | 从树；主树亦可 | 内核无；**仓库有现成 C 轮子** | **复用**（§4.1） |
-| W2 | 有序树 `lower_bound`/`upper_bound` | 主树、extent 树 | `Ktemplats::RBTree` 有迭代器与 `successor`/`predecessor`，**无 lower/upper_bound** | 被 W1 覆盖 |
-| W3 | `erase(iterator)` | 主树 | `RBTree` 只有 `erase(const T&)`（按值，需探针） | 被 W1 覆盖 |
+| W2 | 有序树 `lower_bound`/`upper_bound` | fr 主树（lower）；extent 树（upper） | `Ktemplats::RBTree` 有迭代器与 `successor`/`predecessor`，**无 bound** | fr 走 W1；extent 树用 `RBTree` + **补 `upper_bound_by`（~15 行）** |
+| W3 | `erase(iterator)` / `erase(key)` | fr 主树；extent 树 | `RBTree` 只有 `erase(const T&)`（按值，需探针） | fr 走 W1；extent 树用按值版（Compare 只认 lblk） |
 | W4 | **元素存储（可失败、稳态零分配）** | 侵入式树的元素内存 | `operator new` OOM 硬停；`kpoolmemmgr` 可失败 | **缺**（§6） |
 | W5 | **锁**：`std::mutex` / `std::shared_mutex` + guards | 每片 `slice_lock`；inode 面双锁 | `kmutex` / `krwlock` 已落地（`ab7a638`） | **有**（§7） |
 | W6 | 前插单链 `fs_run_list_t` | `free_intervals` / `soft_alloc` 出参 | `Ktemplats::list_doubly`（owning）；仓库有 `ravenfs_run_list.h` | 可用 |
@@ -98,17 +173,41 @@
 | W12 | 排序（heapsort） | D3 的物理重叠校验 | 无 `<algorithm>` | **缺（~40 行）** |
 | W13 | CPU id | router 的 per-CPU preferred | `fast_get_processor_id()` | 有（需 `extern "C"` 桥 5 行） |
 | W14 | crc32 / 时间 / log | 快照、SB、诊断 | `util/crc32.h`、`util/wall_clock.h`、`rfs::platform_log` | 有 |
-| W15 | 每片节点池 / 空闲元素链 | W4 的落地形态 | 无 | **缺**（§6） |
-| W16 | 其余 42 处 `new[]`（iplane ext、dentry 节点、extent 节点、fr 缓冲） | 现有 trimmed 代码 | OOM 时 trap/halt | **本轮不动**（§6.5） |
+| W15 | 每片节点池 / 空闲元素链 / extent 节点池 | W4 的落地形态；extent 树节点 | 无 | **缺**（§6） |
+| W16 | 其余 42 处 `new[]`（dentry 节点、extent 节点、fr 缓冲…） | 现有 trimmed 代码 | OOM 时 trap/halt | **本轮不动**（§6.5；iplane 那处随 W3.5 消失） |
 
-### 3.2 为什么 inode 面的 extent 翻译树不换
+### 3.2 为什么 extent 翻译树要换（2026-11-15 设计方审核改口）
 
-trimmed 的 `iplane` 用**扁平数组 + 二分 locate**（`rfs_iplane.cpp`），数组按 lblk
-稠密、只追加（`new_lblk = pieces_ * 2` 永远在逻辑尾）。god 用 RB 树是为了支持
-`wring_tail` 的尾裁剪与非稠密插入；trimmed 两者都不做。
+上一版判"扁平数组语义等价、不必换"，**被否**。现在定：**换**。理由不是"god 用树所以照抄"，
+而是数组那一侧为了自保挂了一串魔数与二次方校验，换树之后这些**整体消失**：
 
-⇒ **扁数组本身就是合法的完全体表示**（缓存局部性更好），D3 只需把校验从
-"O(n²) + 4096 魔数"改回"O(n log n) + 按盘面规模给上限"。
+| 数组带来的东西 | 位置 | 换成树之后 |
+|---|---|---|
+| 扩尾翻倍 `new ip_extent[nc]` + 全量拷贝 | `rfs_iplane.cpp:73-81` | 消失（一元素一节点，来一个取一个） |
+| 条数上限 `n_ >= 1<<20` 魔数 | `:150` | 消失 |
+| 物理重叠校验 O(n²) 双层循环 | `:165-172` | 挂载期一遍 + 下标数组排序 O(n log n)（W12） |
+| `prepare()` 整数组遍历 / `inode_plane_base/end` 全扫 | `:182-188`、`:319` | `first()` / `last()` |
+| 逻辑尾只认 `ext_[n_-1]`（"假定稠密有序"由数组下标保证） | `:227`、`:259-260` | 树尾 = 最大 lblk，由结构保证 |
+| 造数组失败 = `new[]` 硬停 | `:76` | HCB 元素取不到 → `RC_ERR_STATE`，树一位没动 |
+
+代价如实写清（都在轮子里补，不改调用方）：
+
+1. **`Ktemplats::RBTree` 两处缺口**：
+   - 无 `lower_bound`/`upper_bound` → 加模板成员 `upper_bound_by(KeyCompare cmp)`
+     （与既有 `find_by` 同风格：`cmp(cur->data)` 返回 `cur` 与目标键的序，~15 行）；
+   - `bst_insert` 里 `subroot = allocate_node(val); subroot->parent = ...` **不判空** →
+     加三行：`allocate_node` 返回 `nullptr` 时整条 `insert` 返回 `false`（不动树）。
+     这正好接上 §5.3 的"先备后用"：池空 → insert 失败 → 调用方回滚。
+2. **`Compare` 是函数指针模板参数**（`int (*)(const T&, const T&)`），不是函子：
+   写一个 `static int ip_extent_cmp(const ip_extent&, const ip_extent&)`（只比 `lblk`，
+   对位 `inode_extent_less`）。
+3. **元素内存变大**：`Node` = 4 指针 + bool + `T`（24 B）≈ 56 B，对比扁平 24 B/条 ≈ 2.3×。
+   极端 1M 条是 56 MiB vs 24 MiB——但这只在"真有一百万条映射"时才付，且数组版要先付出
+   24 MiB **连续**分配 + 翻倍拷贝。HCB 按挂载期数出的 `E_ext` 精确给（§6.4）。
+4. **`erase(iterator)` 用不上**：`RBTree::erase(const T&)` 按值探针即可（Compare 只认 lblk）。
+5. **仍不引入 `extract` 轮子**：那是 `wring_tail` 的（§1.1 ①），本轮不移植。
+
+锁不变：仍然 `extent_lock_`（`krwlock`），锁序 `fr > extent`（§7）。
 
 ---
 
@@ -141,6 +240,32 @@ trimmed 的 `iplane` 用**扁平数组 + 二分 locate**（`rfs_iplane.cpp`）�
 | `../../../ravenfs/linux/ravenfs_allocator_slice.c` | 724 | **块组 C 版完整翻译范本**（`mgr_slice_t` 逐方法对位 + 节点池 `rfs_slice_alloc`） |
 | `../../../ravenfs/include/linux/ravenfs_run_list.h` | 208 | `fs_run_list_t` / `dlist` 的 C 等价物，分配器可注入 |
 | `../../../ravenfs/include/linux/ravenfs_rbtree_owning.h` + `../../../ravenfs/linux/ravenfs_rbtree_owning.c` | 130 + 206 | owning 变体（复用同一套 rebalance）；本移植用不上，留作参考 |
+
+### 4.3 extent 树用内核自己的 `Ktemplats::RBTree`，不用侵入式树
+
+两条路都通，选后者是为了**少接一层转接**：
+
+| | 侵入式树（§4.1） | `Ktemplats::RBTree`（选它） |
+|---|---|---|
+| 元素内存 | 调用方给（`container_of` 取载荷） | 树自己 `allocate_node`（`virtual`，可覆写成从 HCB 池取） |
+| 一个元素挂多棵树 | 支持（member hook） | 不支持 |
+| bound | 有 | **缺，补 ~15 行** |
+| 适配工作量 | `container_of` + 节点内嵌 + C/C++ 混编 | 一个子类（覆写 alloc/dealloc）+ 一个 `Compare` 函数 |
+
+extent 树**不需要**"一元素挂两树"（那是 fr 的特权），也不需要跨语言复用；
+元素生命周期与树完全同步（挂载期建、卸载期拆）。所以直接子类化内核树：
+
+```
+struct extent_tree_t : Ktemplats::RBTree<ip_extent, ip_extent_cmp> {
+    rfs_pool* pool;
+protected:
+    Node* allocate_node(const ip_extent& v) override { /* pool.take()，空返回 nullptr */ }
+    void  deallocate_node(Node* n) override        { /* pool.give(n) */ }
+};
+```
+
+注意 `size()` 是 O(n) 递归遍历（`Ktemplats.h:704`）：树里维护一个自己的 `n_ext_` 计数，
+**不要**在热路径调 `size()`。
 
 ---
 
@@ -259,7 +384,7 @@ run3  读 fr 快照 → 条目数
 
 need = bitmap_bytes                    // 位图副本，768 KiB @24 GiB
      + E_blk × sizeof(blk_elem)        // 8 + 8 + 2×32 = 80 B
-     + E_ext × sizeof(ext_elem)        // 24 B
+     + E_ext × sizeof(ext_node)        // ~56 B（RBTree Node：4 指针 + bool + T）
      + E_fr  × sizeof(fr_elem)         // 80 B
      + slack                           // 见下
 ```
@@ -277,7 +402,7 @@ need = bitmap_bytes                    // 位图副本，768 KiB @24 GiB
 |---|---|
 | 位图副本 | 768 KiB |
 | 块组元素（30k × 80 B） | 2.4 MiB |
-| inode extent（5k × 24 B） | 120 KiB |
+| inode extent 元素（5k × 56 B） | ~280 KiB |
 | fr 元素 | 数 MiB 内 |
 | **合计** | **~6 MiB**（不含 slack） |
 
@@ -287,16 +412,18 @@ need = bitmap_bytes                    // 位图副本，768 KiB @24 GiB
 struct rfs_hcb {                 // 挂载期一次 platform_dma_alloc
     uint8_t* base;               // 页组首地址（4K 对齐）
     uint64_t bytes;              // 总字节
-    // 分区：位图 | 块元素池 | extent 数组 | fr 元素池
+    // 分区：位图 | 块元素池 | extent 节点池 | fr 元素池
     // 每个元素池内部：空闲链（回收的元素不还给页，也不还给池）
 };
 ```
 
 - 元素池 = "bump 分配 + 空闲链"：`take()` 先空闲链后 bump；`give()` 进空闲链。
   稳态零分配，无锁语义依赖（池与片绑定时受片锁保护）。
-- **本轮不动**：trimmed 现有 42 处 `new[]`（`rfs_iplane.cpp:75` 的 ext 扩容、
-  `rfs_dentry.cpp` 节点、`rfs_extent.cpp` 节点、`rfs_alloc.cpp:519/669` 的快照缓冲）。
-  它们在 OOM 时仍然是 trap/halt；本轮只保证**分配器新增路径**可失败。
+- **本轮不动**：trimmed 现有 42 处 `new[]` 里的绝大多数（`rfs_dentry.cpp` 节点、
+  `rfs_extent.cpp` 节点、`rfs_alloc.cpp:519/669` 的快照缓冲）。它们在 OOM 时仍然是
+  trap/halt；本轮只保证**分配器新增路径**可失败。
+  **例外（随 W3.5 消失）**：`rfs_iplane.cpp:75` 的 ext 扩容 `new ip_extent[nc]`——
+  extent 换成 `Ktemplats::RBTree` 后由 HCB 节点池供节点，取不到即 `RC_ERR_STATE`。
 - 由此可以后续清理的一个魔数：`rfs_alloc.cpp:511` 的"fr 快照 ≤ 4096 块"规模防御
   （注释自己写着"防 operator new OOM 是 `__builtin_trap`"），切到 HCB 后应改成
   "按 `hdr.capacity` 算实际大小，不够就 `RC_ERR_STATE`"。
@@ -355,13 +482,14 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 | W1 | 收编侵入式树（去平台头、改返回码）+ 单元自测 | 复用 579 行，改 ~20 行 | 0.5 d |
 | W2 | `rfs_hcb`：页组 + bump + 空闲链 + 预分析算大小 | ~150 行 | 1.5 d |
 | W3 | `fr_allocator` 双 owning 树 → 单元素双钩子；`load/alloc/contains` 改用 bound | 重写 ~150 行 | 1 d |
+| W3.5 | `iplane` 扁平数组 → `extent_tree_t : Ktemplats::RBTree<ip_extent, ip_extent_cmp>`：补 `upper_bound_by` + `allocate_node` 判空；节点来自 HCB 池；删扩容 / `1<<20` 上限 / O(n²) | 新增 ~80 行，删 ~60 行 | 1 d |
 | W4 | 块组 `mgr_slice_t` + router 移植（整卷位图 + 4K 切片 + 每片 `kmutex` + per-CPU preferred） | 新增 ~600 行，删窗口实现 ~400 行 | 3 d |
 | W5 | D4：`meta_floor_` 只保 `root_dentry_blk + 2`，位图权威 | 改 ~20 行 | 0.5 d |
 | W6 | D3：上限 `bitmap_start / 2` + 下标数组 heapsort 查物理重叠 | ~50 行 | 0.5 d |
 | W7 | D5（本文件顺带登记）：fr 装载/分配/查含去线性扫描 | 随 W3 | — |
 | W8 | 宿主自测（`-DUSER_MODE`）+ kshell 走查 | 验证 | 1 d |
 
-约 **8.5 人日**；真正新写的代码不到 1,000 行，其余是复用与删减。
+约 **9.5 人日**；真正新写的代码不到 1,100 行，其余是复用与删减。
 
 ---
 
@@ -370,12 +498,16 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 1. **W1 树**：`rfs_rb_check` 全绿；同元素双挂两棵树、摘挂顺序（从先主后 / 主先从后）
    与 god 一致；`lower_bound` / `upper_bound` 与 STL 对拍（宿主）。
 2. **W3 fr**：装载 1M 条目 ≤ 100 ms（对比现在 O(n²) 不可完成）；best-fit 与 god 逐条对拍。
-3. **W4 块组**：`frag.img` 的 `space free_blocks` 与 `rfs_admin df` 一致（±元数据块）；
+3. **W3.5 extent 树**：与现扁平数组实现**逐条对拍**——`frag.img`（tree 态）与
+   `direct.img`（direct 态）的 `dump_extents` 顺序/内容一致、`prepare` 落盘字节一致；
+   `locate` 对 0..inode_count 全域逐 inum 与二分版一致；造 1M 条映射的合成盘能挂上
+   （旧实现会撞 `1<<20` 或 `new[]`）；池打空时返回 `RC_ERR_STATE` 且树未变。
+4. **W4 块组**：`frag.img` 的 `space free_blocks` 与 `rfs_admin df` 一致（±元数据块）；
    多切片与单切片（`RFS_ALLOC_SLICES=1`）结果一致。
-4. **D3/D4**：按 `trimmed_dirty_volume_defects_draft.md` §4.5 / §5.5 原样执行。
-5. **HCB**：挂载期预分析值与实际元素数打印对账；元素耗尽返回 `RC_ERR_STATE`
+5. **D3/D4**：按 `trimmed_dirty_volume_defects_draft.md` §4.5 / §5.5 原样执行。
+6. **HCB**：挂载期预分析值与实际元素数打印对账；元素耗尽返回 `RC_ERR_STATE`
    且树状态不变（故障注入：把 slack 配成 0）。
-6. **锁**：宿主 `pthread` 后端跑多线程压力（片锁争用 + 锁序断言）；
+7. **锁**：宿主 `pthread` 后端跑多线程压力（片锁争用 + 锁序断言）；
    `kernel.elf` 上跑 kshell 并发两路 mount/umount；`TEST_SYNC` 回归不退化。
 
 ---
@@ -386,6 +518,8 @@ FS 元数据要的是"**一次性、有上限、可精确核算、生命周期�
 |---|---|
 | HCB slack 缺省值 | 1.25× 还是 2×？由 24 GiB 脏卷实测碎片增长决定，先按 1.5× 试 |
 | 位图副本的 4K 对齐 | `slice_base` 要求 4K 对齐；HCB 首地址 4K 对齐 + 切片起点按 32768 bit 倍数切即可满足，需在 W4 里加断言 |
-| 42 处 `new[]` 的清理 | 本轮不动；`rfs_alloc.cpp:511` 的 4096 块魔数是第一批候选 |
+| 42 处 `new[]` 的清理 | 本轮不动；`rfs_alloc.cpp:511` 的 4096 块魔数是第一批候选（`rfs_iplane.cpp:75` 随 W3.5 自然消失） |
+| `Ktemplats::RBTree` 的 `size()` | O(n) 递归遍历（`Ktemplats.h:704`）；extent 树自己维护 `n_ext_` 计数，热路径不许调 `size()` |
+| extent 节点内存膨胀 | 56 B/条 vs 扁平 24 B/条（≈2.3×）；HCB 按 `E_ext` 精确给，1M 条极端态才会真付 |
 | `panic.elf` 侧 ravenfs | panic 场景没有 24 GiB 脏卷，HCB 按同一代码路径但预期小得多；若真不够，返回 `RC_ERR_STATE` 而不是 halt |
 | 锁的公平性 | `kmutex` 是 FIFO 严格交接；若将来发现"分配器短临界区被长等待拖慢"，再评估 `try_lock` 换片（router 已按此设计） |
