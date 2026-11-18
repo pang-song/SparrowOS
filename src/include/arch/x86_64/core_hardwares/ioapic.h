@@ -79,7 +79,6 @@ public:
         uint8_t trigger_mode:1;
         uint8_t polarity:1;
     };
-    KURD_t irq_regist(uint8_t rte,uint16_t remmap_idx,bool polarity);
     KURD_t irq_regist(uint8_t rte,compact_flag flag);
     KURD_t irq_unregist(uint8_t rte);
 };

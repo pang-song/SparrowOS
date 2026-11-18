@@ -555,6 +555,11 @@ KURD_t KspacePageTable::v_to_phyaddrtraslation(vaddr_t vaddr, phyaddr_t &result)
                 return default_success();
             }
     }
+    // page_size 只可能来自页表 PS 位（4K/2M/1G）；走到这里是页表项损坏。
+    KURD_t fatal = default_fatal();
+    fatal.event_code = EVENT_CODE_TRAN_TO_PHY_ENTRY;
+    fatal.reason = tran_to_phy_entry_results::FATAL_REASONS::REASON_CODE_UNREACHABLE_CODE;
+    return fatal;
 }
 
 KURD_t KspacePageTable::v_to_phyaddrtraslation_full(vaddr_t vaddr,

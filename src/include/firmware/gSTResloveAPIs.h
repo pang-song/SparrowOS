@@ -171,6 +171,6 @@ public:
     // 定格的 g_init_xsdt_pbase，随 arch->XSDT_base 穿越）
     // 内部负责映射 ACPI 段到内核 VA 空间
     int Init(phyaddr_t xsdt_pa);
-    void* get_acpi_table(char* signature);
+    void* get_acpi_table(const char* signature);
 };
 extern acpimgr_t gAcpiVaddrSapceMgr;

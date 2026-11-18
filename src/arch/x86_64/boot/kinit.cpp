@@ -64,7 +64,7 @@ static volatile uint64_t* g_wake_send_tsc   = nullptr;
 static volatile uint64_t* g_wake_arrive_tsc = nullptr;
 
 void ipi_start_sched(x64_standard_context_v2* ctx){
-    ctx=nullptr;
+    (void)ctx;
     uint32_t self_processor_id=fast_get_processor_id();
     //init_printk("processor id %u start scheduling\n", self_processor_id);
     // 唤醒时延观测：到岗戳按 processor_id 落槽（代替上面注释掉的 printk）
@@ -118,6 +118,12 @@ void create_first_kthread(){
     pkg.launch_pid = fast_get_processor_id();
     KURD_t kurd = KURD_t();
     uint64_t kthread_ymir_tid = creat_kthread(&pkg, &kurd);
+    if (error_kurd(kurd)) {
+        init_printk("[FATAL] create kthread_ymir failed kurd=0x%lx",
+                    (unsigned long)kurd_get_raw(kurd));
+        init_fatal::halt(SRC_LOC());
+    }
+    (void)kthread_ymir_tid;
 
     // ── AP 唤醒时延汇报：等到岗戳齐（每 AP 限时 5s），换算 ns 打印后释放 ──
     // tsc_fs_per_cycle = fs/cycle；fs_per_ns = 1e6 fs/ns。

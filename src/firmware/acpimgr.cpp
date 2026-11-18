@@ -102,7 +102,7 @@ int acpimgr_t::Init(phyaddr_t xsdt_pa)
     return 0;
 }
 
-void* acpimgr_t::get_acpi_table(char* signature)
+void* acpimgr_t::get_acpi_table(const char* signature)
 {
     if (!acpi_seg_vbase) return nullptr;
 

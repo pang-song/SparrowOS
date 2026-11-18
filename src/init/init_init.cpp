@@ -48,10 +48,6 @@ extern "C" void init_jump_to_kernel(x64_standard_context_v2* ctx);
 // ============================================================================
 // 前向声明 & 常量
 // ============================================================================
-#define OS_INVALID_PARAMETER (-5)
-#define OS_ACPI_NOT_FOUNED   (-6)
-#define OS_OUT_OF_MEMORY     (-7)
-#define OS_SUCCESS           0
 
 // 入口在 gs_complex_load_gdt_tss + iretq 中实现（替代 shift_kernel）
 // 初始 RFLAGS（与 create_kthread 一致）：IF=1, IOPL=0, 保留位 1
