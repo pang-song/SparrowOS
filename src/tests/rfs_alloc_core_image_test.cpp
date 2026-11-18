@@ -16,12 +16,13 @@
  *
  * 编译（宿主；镜像只读，不需要 ASAN 才能跑，但建议开）：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
- *       -DUSER_MODE -I src/include src/tests/rfs_alloc_core_image_test.cpp \
+ *       -I src/include src/tests/rfs_alloc_core_image_test.cpp \
  *       src/init/ravenfs/rfs_io.cpp src/init/ravenfs/rfs_mount.cpp \
  *       src/init/ravenfs/rfs_iplane.cpp src/init/ravenfs/rfs_nameplane.cpp \
  *       src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_dentry.cpp \
  *       src/init/ravenfs/rfs_file.cpp src/init/ravenfs/rfs_extent.cpp \
  *       src/init/ravenfs/entity.cpp src/init/ravenfs/rfs_alloc_core.cpp \
+ *       src/tests/rfs_lock_host.cpp \
  *       src/utils/crc32.cpp -pthread -o /tmp/opencode/rfs_alloc_core_image_test
  *
  * 运行：

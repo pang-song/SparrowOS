@@ -74,6 +74,9 @@ add_executable(init.elf
 
     # 平台钩子（本世界实现，核心 TU 在共享 OBJECT 库里）
     ${CMAKE_CURRENT_SOURCE_DIR}/ravenfs/rfs_platform_init.cpp
+    # 锁钩子（init/panic 共用 no-op 源码；**不进 ravenfs_module**：kernel.elf
+    # 也链该库，放进去会与 kmutex 实现撞符号）。见 rfs_lock.h 头注释。
+    ${CMAKE_CURRENT_SOURCE_DIR}/ravenfs/rfs_lock_nop.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/core_hardwares/nvme_init_env.cpp  # NVMe init 平台 + 找盘
 
     # 处理器 / 内存原语

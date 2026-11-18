@@ -401,18 +401,18 @@ malloc 后端的 `heap_env_t`；kernel 世界给 kpoolmemmgr 包装的可失败�
 - 固有权衡：free 路径也是 insert，所以在**持续 OOM**下 free 本身会 `RC_ERR_STATE`
   （与 god 的 `std::set::insert` 可抛同源）；调用方重试，分配器不自旋等内存。
 
-锁：**目前只做了宿主/空实现两档**（`USER_MODE` = `std::mutex` / `std::shared_mutex`；
-其余 = 空实现）。**这是本轮唯一未闭合的世界边界**：`kernel.elf` 必须接
-`kmutex` / `krwlock`，而 init/panic 要空实现；同一批 `.o` 同时链进三个世界，
-所以接线时应改成 `rfs_platform.h` 的**链接期 lock 钩子**（不能靠编译期宏，
-否则 kernel 会静默用到空锁）。`rfs_alloc_core.h` 文件末尾已写 TODO。
+锁：编译期的 `#if USER_MODE` 分叉**已删除**，改为 `rfs_lock.h` 的**链接期
+钩子**（§7.1）：存储内联、实现按世界各链一份 TU（init/panic = no-op、
+kernel = `kmutex`/`krwlock`、宿主 = `std::mutex`/`std::shared_mutex`）。
+`kernel.elf` 的实体类型与预算由 `static_assert` 在构建期看住。
 
 宿主验收（ASAN+UBSAN）：
 
 ```
 g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-    -DUSER_MODE -I src/include src/tests/rfs_alloc_core_test.cpp \
-    src/init/ravenfs/rfs_alloc_core.cpp -o /tmp/opencode/rfs_alloc_core_test
+    -I src/include src/tests/rfs_alloc_core_test.cpp \
+    src/init/ravenfs/rfs_alloc_core.cpp src/tests/rfs_lock_host.cpp \
+    -o /tmp/opencode/rfs_alloc_core_test
 /tmp/opencode/rfs_alloc_core_test [seed]
 ```
 
@@ -436,8 +436,9 @@ free 重叠拒绝、soft_occupy、test_interval）；4 片路由 **8 万 op**（
 | 结果 | 40k op/线程（可调）：blk alloc/free/occ 6.3万/7.3万/1.1万；inode 8.1万 alloc + 16 万 locate；终态 free_total 复原、`fr_check`/`extent_ok` 通过 |
 
 ```
-g++ -std=c++23 -O1 -g -fsanitize=thread -DUSER_MODE -I src/include \
+g++ -std=c++23 -O1 -g -fsanitize=thread -I src/include \
     src/tests/rfs_alloc_core_mt_test.cpp src/init/ravenfs/rfs_alloc_core.cpp \
+    src/tests/rfs_lock_host.cpp \
     -pthread -o /tmp/opencode/rfs_alloc_core_mt_tsan
 /tmp/opencode/rfs_alloc_core_mt_tsan [seed] [ops]
 ```
@@ -494,12 +495,13 @@ EOF
 
 ```
 g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-    -DUSER_MODE -I src/include src/tests/rfs_alloc_core_image_test.cpp \
+    -I src/include src/tests/rfs_alloc_core_image_test.cpp \
     src/init/ravenfs/rfs_io.cpp src/init/ravenfs/rfs_mount.cpp \
     src/init/ravenfs/rfs_iplane.cpp src/init/ravenfs/rfs_nameplane.cpp \
     src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_dentry.cpp \
     src/init/ravenfs/rfs_file.cpp src/init/ravenfs/rfs_extent.cpp \
     src/init/ravenfs/entity.cpp src/init/ravenfs/rfs_alloc_core.cpp \
+    src/tests/rfs_lock_host.cpp \
     src/utils/crc32.cpp -pthread -o /tmp/opencode/rfs_alloc_core_image_test
 /tmp/opencode/rfs_alloc_core_image_test /mnt/huge_data/rfs-frag32.img 50000 4
 ```
@@ -614,19 +616,59 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 `alloc / calloc / alloc_alignlog2 / calloc_alignlog2 / free`；本层只用
 `alloc_alignlog2` + `free`，对齐取 `alignof(Node)`。
 
-## 7. 锁：直接用可睡眠原语（`ab7a638`）
+## 7. 锁：可睡眠原语 + **链接期钩子**（`ab7a638`；2026-11-18 定案）
 
-### 7.1 映射
+### 7.1 形态：存储在本层，实现按世界链接一份 TU
 
-| god 里的类型 | `init.elf` / `panic.elf` | 宿主自测（`-DUSER_MODE`） | `kernel.elf` |
-|---|---|---|---|
-| `std::mutex`（每片 `slice_lock`） | no-op（+ 自检计数） | `std::mutex` | **`kmutex`** |
-| `std::shared_mutex`（inode 面 fr / extent） | no-op（+ 自检计数） | `std::shared_mutex` | **`krwlock`** |
-| `std::shared_lock` / `std::unique_lock` | no-op guard | std guard | `krwlock_shared_guard` / `krwlock_unique_guard` |
+2026-11-18 之前这里是 `#if defined(USER_MODE)` 的编译期分叉（宿主 = std 锁、
+其余 = 空实现）。**已作废**：编译期分叉有两个洞 —— kernel 一旦忘了换就静默
+用空锁；同一份 `.o` 也没法在不引 `Scheduler` 符号的前提下链进 init/panic。
 
-`kmutex::try_lock` 正好对上 router 的"忙则换片"（`sleep_sync.h` 头注释即为此写）。
+现在 `src/include/init/ravenfs/rfs_lock.h` 只给：
 
-### 7.2 为什么用睡眠锁而不是自旋锁
+- 固定字节的存储（`rfs_mutex` / `rfs_rwlock`，128 B、64 B 对齐）+ 成员方法；
+- 一组自由函数钩子（`rfs_mutex_lock` / `rfs_rwlock_lock_shared` / …）；
+- `rfs_lock_impl_name()` / `rfs_lock_violations()` 两个自证/诊断钩子。
+
+每个镜像链接**恰好一份**实现 TU：
+
+| 世界 | 实现 TU | 实际类型 |
+|---|---|---|
+| `init.elf` | `src/init/ravenfs/rfs_lock_nop.cpp` | no-op + 配平计数 |
+| `panic.elf` | 同一份 `.cpp`（各自编一份 `.o`） | no-op + 配平计数 |
+| `kernel.elf` | `src/fs/rfs_kshell/rfs_lock_kernel.cpp` | **`kmutex` / `krwlock`** |
+| 宿主单测 | `src/tests/rfs_lock_host.cpp` | `std::mutex` / `std::shared_mutex` |
+
+**实现 TU 不进 `ravenfs_module`**：kernel.elf 同时链 ravenfs_module 与
+rfs_kshell_module，放进去就是「no-op + kmutex」两份定义。漏了实现 TU 的镜像
+会在**链接期**报未定义符号 —— 这正是选链接期钩子而不是 env 回调表的原因
+（回调表漏填 = 运行期空指针，静默降级）。
+
+### 7.2 为什么不是 `env_properties.h` 的锁子表（被否决的方案）
+
+候选是「锁也像 `heap_env_t` 那样进 env」。否决理由（设计方 2026-11-18）：
+
+> 还是维持 b，因为有睡眠锁的环境可难找，恐怕 b 钩子更友好。
+
+具体不适配点：
+
+- 锁与 heap 不同 —— 它要「对象存储 + 就地构造」。env 子表要么把存储几何
+  （bytes/align）暴露给每个消费者，要么改成世界 `create/destroy` 句柄
+  （每片一次分配 + 新失败面 + 一层间接）。
+- 有可睡眠锁的世界只有 kernel；init / panic / 每个宿主测试都在给「没有锁」
+  写样板，注入面的收益接近零。
+- 漏填 env 表是**运行期**故障；漏链接钩子 TU 是**链接期**故障，后者更符合
+  「不让 kernel 静默用空锁」的目标。
+
+### 7.3 映射与预算
+
+`kmutex::try_lock` 正好对上 router 的「忙则换片」（`sleep_sync.h` 头注释即为此写）。
+
+存储预算 128 B / 64 B 对齐，实测：`std::mutex` 40、`std::shared_mutex` 56、
+`kmutex` 56、`krwlock` 64。每个世界在自己的 TU 里 `static_assert` 这条预算 ——
+将来 `kmutex` 长大，先红的是 **kernel.elf 的编译**，不是运行期对象截断。
+
+### 7.4 为什么用睡眠锁而不是自旋锁
 
 - god 的临界区语义就是"可睡"（历史原因：`std::set` 的堆分配可能缺页）；
 - 换成注入 heap 之后临界区其实不会睡，但**保持语义对位**比省几纳秒重要：
@@ -634,7 +676,7 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 - 内核已有 `kmutex` / `krwlock`（含 FIFO 严格交接、读者批唤醒、不惊群），
   自旋锁留给 IRQ / IF=0 路径（`LockDiscipline.md` 的分工）。
 
-### 7.3 契约（必须与实现同 commit 写进 `LockDiscipline.md` §3.5）
+### 7.5 契约（必须与实现同 commit 写进 `LockDiscipline.md` §3.5）
 
 1. 分配器入口**只允许线程上下文**（kshell 线程 / 未来 VFS 线程）；
    禁止 IRQ / IPI / #PF 上下文进入。
@@ -642,7 +684,8 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
    `LockDiscipline` §3.5）；禁止反序。
 3. 临界区内**不做 I/O**（与 god 一致：快照先 dump 到调用方缓冲，出锁再落盘）。
 4. `init.elf` / `panic.elf` 的 no-op 以"同一时刻只有一个执行流进入 ravenfs"为
-   **平台承诺**；no-op 实现仍保留 lock/unlock 配平计数，防静默吞 bug。
+   **平台承诺**；no-op 实现仍保留 lock/unlock 配平计数（`rfs_lock_violations()`），
+   防静默吞 bug；各世界启动时应打印 `rfs_lock_impl_name()` 自证。
 5. 对象生命周期长于所有等待者；卸载前不得有等待者。
 
 ---
@@ -660,10 +703,12 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 | W5 | D4：`meta_floor_` 只保 `root_dentry_blk + 2`，位图权威 | 改 ~20 行 | 0.5 d |
 | W6 | D3：上限 `bitmap_start / 2` + 下标数组 heapsort 查物理重叠 | ~50 行 | 0.5 d |
 | W7 | D5（本文件顺带登记）：fr 装载/分配/查含去线性扫描 | 随 W3 | — |
-| W8 | 宿主自测（`-DUSER_MODE`）+ 并发/真实镜像靶场（**已完成**，§4.5）+ kshell 走查（待接线） | 3 个测试 TU | ◐ |
+| W8 | 宿主自测 + 并发/真实镜像靶场（**已完成**，§4.5）+ kshell 走查（待接线） | 3 个测试 TU | ◐ |
 
 W2–W4 的纯内存逻辑已按修订 10 交付（§4.4：heap 注入 + 主 owning/副侵入）。
-剩余是：挂载装载 / 落盘 / kernel 锁钩子 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
+剩余是：挂载装载 / 落盘 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
+锁钩子已四端就位（§7），kernel.elf / init.elf / panic.elf 三个镜像都已在构建期
+编译对应实现 TU。
 
 ---
 

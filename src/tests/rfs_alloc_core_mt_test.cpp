@@ -16,13 +16,15 @@
  *      fr_check / extent_ok 通过，locate 恒等于静态映射。
  *
  * 编译（TSan）：
- *   g++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=thread -DUSER_MODE \
+ *   g++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=thread \
  *       -I src/include src/tests/rfs_alloc_core_mt_test.cpp \
- *       src/init/ravenfs/rfs_alloc_core.cpp -pthread -o /tmp/opencode/rfs_alloc_core_mt_tsan
+ *       src/init/ravenfs/rfs_alloc_core.cpp src/tests/rfs_lock_host.cpp \
+ *       -pthread -o /tmp/opencode/rfs_alloc_core_mt_tsan
  * 编译（ASan+UBSan）：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
- *       -DUSER_MODE -I src/include src/tests/rfs_alloc_core_mt_test.cpp \
- *       src/init/ravenfs/rfs_alloc_core.cpp -pthread -o /tmp/opencode/rfs_alloc_core_mt_asan
+ *       -I src/include src/tests/rfs_alloc_core_mt_test.cpp \
+ *       src/init/ravenfs/rfs_alloc_core.cpp src/tests/rfs_lock_host.cpp \
+ *       -pthread -o /tmp/opencode/rfs_alloc_core_mt_asan
  * 运行：<binary> [seed] [ops_per_thread]
  *
  * 通过标志：##MT_BLK_PASS## ##MT_INODE_PASS## ##MT_ALL_PASS##
@@ -468,8 +470,17 @@ int main(int argc, char** argv)
     const uint64_t seed = (argc > 1) ? std::strtoull(argv[1], nullptr, 0) : 0x5EED7777ULL;
     const uint64_t ops  = (argc > 2) ? std::strtoull(argv[2], nullptr, 0) : 40000ULL;
     rng_seed(seed);
-    std::printf("seed=0x%llx ops/thread=%llu\n",
-                (unsigned long long)seed, (unsigned long long)ops);
+    std::printf("seed=0x%llx ops/thread=%llu lock_impl=%s\n",
+                (unsigned long long)seed, (unsigned long long)ops,
+                rfs::rfs_lock_impl_name());
+
+    /* 并发测试必须链接真锁实现：误链 no-op（或别的世界）时立刻红，
+     * 而不是让 TSan 去猜「为什么没有竞争」。 */
+    if (std::strncmp(rfs::rfs_lock_impl_name(), "std::", 5) != 0) {
+        std::printf("##FAIL## lock_impl=%s（宿主测试必须链 rfs_lock_host.cpp）\n",
+                    rfs::rfs_lock_impl_name());
+        return 1;
+    }
 
     test_blk_group_mt(ops, seed);
     test_inode_mt(ops, seed);

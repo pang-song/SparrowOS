@@ -336,6 +336,11 @@ int blk_slice::init(const rfs_blk_slice_cfg& cfg, const heap_env_t* heap)
     if (bits == nullptr || count == 0 || !heap_usable(heap)) return RC_ERR_STATE;
     if (count > ~0ULL - origin) return RC_ERR_STATE;
 
+    /* 锁与树同寿：先构造（世界实现决定它在 storage 上放什么），
+     * 失败路径统一走 shutdown() 对位 destroy。 */
+    lock.init();
+    lock_inited_ = true;
+
     pos_.init(heap);
     size_.clear();
 
@@ -366,6 +371,10 @@ int blk_slice::init(const rfs_blk_slice_cfg& cfg, const heap_env_t* heap)
 
 void blk_slice::shutdown()
 {
+    if (lock_inited_) {
+        lock.destroy();
+        lock_inited_ = false;
+    }
     size_.clear();
     pos_.reset();
     origin_ = 0;
@@ -797,6 +806,11 @@ int inode_space::init(const rfs_inode_space_cfg& cfg, const heap_env_t* heap,
     if (!heap_usable(heap) || cfg.pieces == 0) return RC_ERR_STATE;
     if (cfg.extent_count == 0 || cfg.extents == nullptr) return RC_ERR_STATE;
 
+    /* 两把读写锁与 inode_space 同寿；之后的失败路径统一走 shutdown()。 */
+    fr_lock_.init();
+    ext_lock_.init();
+    locks_inited_ = true;
+
     if (ext_.init(heap) != RC_OK) return RC_ERR_STATE;
 
     /* 翻译面校验：稠密无洞、lblk/phys/length 全偶、Σ = pieces×2。 */
@@ -824,16 +838,17 @@ int inode_space::init(const rfs_inode_space_cfg& cfg, const heap_env_t* heap,
     return RC_OK;
 
 fail:
-    ext_.reset();
-    fr_.clear();
-    owner_ = nullptr;
-    grow_batch_ = 1;
-    pieces_ = 0;
+    shutdown();          /* 树 + 两把锁一起回到未初始化态（幂等） */
     return RC_ERR_STATE;
 }
 
 void inode_space::shutdown()
 {
+    if (locks_inited_) {
+        ext_lock_.destroy();                /* 与 init 反序：ext → fr */
+        fr_lock_.destroy();
+        locks_inited_ = false;
+    }
     fr_.clear();
     ext_.reset();
     owner_ = nullptr;

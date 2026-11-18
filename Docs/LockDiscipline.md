@@ -122,6 +122,12 @@ RavenFS full driver（待接线，先登记预期序）：
     slice_lock[i] 之间永不嵌套；extent_lock_ 与 slice_lock 永不嵌套
     fr > extent > slice > heap_env_t（树节点在持锁下向注入 heap 申请）
     heap 回调内部若加锁（kpoolmemmgr HCB）必须位于最底层，且不得回调 FS
+
+RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs_lock.h`）：
+    init.elf / panic.elf → no-op（+ 配平计数）
+    kernel.elf           → kmutex / krwlock
+    宿主单测             → std::mutex / std::shared_mutex
+锁序与上下文纪律不随实现改变；实现 TU 不得进 ravenfs_module（见 draft §7）。
 ```
 
 - 允许「持睡眠锁 → 取短自旋锁」（例如堆内部锁）；禁止反向「持 IF=0 自旋锁 → 取睡眠锁」。

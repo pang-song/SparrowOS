@@ -1,5 +1,5 @@
 /**
- * rfs_alloc_core_test.cpp — fs_allocator 翻译的宿主单测（-DUSER_MODE）
+ * rfs_alloc_core_test.cpp — fs_allocator 翻译的宿主单测
  *
  * 被测：src/init/ravenfs/rfs_alloc_core.cpp
  *   ① heap_env_t 注入（对齐 / 计数 / 第 N 次分配失败）
@@ -13,9 +13,12 @@
  * 判据：每个原语都与「朴素参考模型」逐操作对拍；随机差分 + 边界 + 故障注入。
  * ASAN+UBSAN 必开。编译：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
- *       -DUSER_MODE -I src/include -I ../ravenfs/include \
+ *       -I src/include -I ../ravenfs/include \
  *       src/tests/rfs_alloc_core_test.cpp \
- *       src/init/ravenfs/rfs_alloc_core.cpp -o /tmp/opencode/rfs_alloc_core_test
+ *       src/init/ravenfs/rfs_alloc_core.cpp \
+ *       src/tests/rfs_lock_host.cpp -o /tmp/opencode/rfs_alloc_core_test
+ *   （锁实现是链接期钩子：宿主必须链接 rfs_lock_host.cpp（std::mutex），
+ *    init/panic 链 no-op，kernel 链 kmutex —— 见 rfs_lock.h）
  * 运行：/tmp/opencode/rfs_alloc_core_test [seed]
  *
  * 通过标志：
@@ -969,7 +972,8 @@ int main(int argc, char** argv)
 {
     const uint64_t seed = (argc > 1) ? std::strtoull(argv[1], nullptr, 0) : 0x5EED2026ULL;
     rng_seed(seed);
-    std::printf("seed=0x%llx\n", (unsigned long long)seed);
+    std::printf("seed=0x%llx lock_impl=%s\n",
+                (unsigned long long)seed, rfs::rfs_lock_impl_name());
 
     test_heap();
     test_fr();

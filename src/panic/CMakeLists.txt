@@ -31,6 +31,9 @@ add_executable(panic.elf
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_rfs.cpp     # 按 bbs UUID 找卷 + 只读挂载
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_dump.cpp    # DRAM → .vmcore
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_platform_panic.cpp  # RavenFS 平台钩子（panic 世界）
+    # RavenFS 锁钩子（panic 与 init 同一份 no-op 源码，各编一份 .o；
+    # 不进 ravenfs_module，理由见 rfs_lock.h）
+    ${CMAKE_SOURCE_DIR}/src/init/ravenfs/rfs_lock_nop.cpp
 
     # 文本落地（与 kernel 同一份源码）
     ${CMAKE_SOURCE_DIR}/src/utils/shell_screen.cpp      # UTF-8/全半角/滚动

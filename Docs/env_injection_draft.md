@@ -241,26 +241,40 @@ ravenfs_entity_t(blk::device* dev, const rfs_env_t* env, int* res);
 | E1 | `rfs_env.h` + 四工厂；`entity/mount/io` 收 `const rfs_env_t*`；log / now / pages 走 env；旧 `platform_*` 留薄适配器 | 70 余处机械替换；一次提交内完成，避免半迁移 |
 | E2 | 分配器核心吃 `env->bulk`；fr / blk_slice / extent 改**可增长 slab 池**（见 allocator draft §5.3） | 锁内增长、失败面、锁序 |
 | E3 | `mount` / `iplane` / `dentry` 的 `new[]` → `env->meta`；`new rfs::mount()` → placement new | 失败面从 trap 变成 `RC_ERR_STATE` |
-| E4 | 锁进 env（方案未定，见 §5） | 存储/类型污染 |
+| E4 | ~~锁进 env~~ → **不做**：锁走链接期钩子（§5，2026-11-18 定案） | 无 |
 
 E1 期间允许 `platform_*` 与 `env` 并存；**E1 结束时**，核心 TU 里不允许再有
 `platform_*` 调用（用 `grep` 做验收）。
 
 ---
 
-## 5. 锁：为什么暂不进 env（待定）
+## 5. 锁：**不进 env**，保持链接期钩子（2026-11-18 定案）
 
 `kmutex` / `krwlock` 需要**真实存储**，而 `blk_slice` 要求每片内联一把，不能靠
 一次分配。三种候选：
 
 | 方案 | 做法 | 代价 |
 |---|---|---|
-| a | env 给 `alignas(64) uint8_t storage[128]` + `mutex_init/lock/unlock/trylock` | env 里出现“类型”，不再是纯 ops；`sizeof(kmutex)` 一旦超 128 要改 ABI |
-| b | 保持“三份 `.o` 各一份实现”的链接期钩子 | 仍是按世界分叉，但只在锁这一处 |
+| a | env 给 `alignas(64) uint8_t storage[128]` + ops 表 | env 里出现存储几何；每个世界（含每个宿主测试）都要填一张表 |
+| b | **链接期钩子**：本层给存储，每个镜像链接恰好一份实现 TU | 按世界分叉，但只在锁这一处；漏 TU 是链接期错误 |
 | c | 锁对象走 `env->meta_alloc` | 每片多一次分配 + 多一个失败面；片锁在 init 期拿，可接受 |
 
-**当前倾向 b**：先把内存/日志/时间这三样收干净，锁单独一轮再定。理由：锁的正确性
-（睡眠 vs 自旋、锁序、IRQ 上下文）比“注入形式统一”更值钱，不能在范式迁移里顺手改。
+**定为 b**（设计方 2026-11-18：*"还是维持 b，因为有睡眠锁的环境可难找，恐怕 b
+钩子更友好"*）。
+
+理由：
+
+1. 锁与 heap 不同 —— 它要「对象存储 + 就地构造」，env 表只能把存储几何
+   （bytes/align）或 `create/destroy` 句柄塞进来，两者都不比链接期钩子简单。
+2. 有可睡眠锁的世界只有 kernel；init / panic / 宿主测试都在给「没有锁」写样板，
+   注入面的收益接近零。
+3. 失败形态：env 表漏填 = 运行期空指针、静默退化；钩子漏 TU = 链接期未定义符号。
+   后者才守得住「kernel 不会静默用空锁」。
+
+落地：`src/include/init/ravenfs/rfs_lock.h` 给 `rfs_mutex` / `rfs_rwlock` 的
+固定字节存储与钩子声明；实现分四份（init/panic = no-op、kernel = kmutex/krwlock、
+宿主 = std 锁），**不得进 `ravenfs_module`**（kernel.elf 也链它）。详见
+`Docs/ravenfs/allocator_port_wheels_draft.md` §7。
 
 ---
 
@@ -290,7 +304,7 @@ E1 期间允许 `platform_*` 与 `env` 并存；**E1 结束时**，核心 TU 里
 
 ## 8. 未决
 
-1. 锁方案 a / b / c（§5）。
+1. ~~锁方案 a / b / c~~ → 已定案 b（§5）。
 2. `rfs_page_mem` 与现有 `rfs::dma_mem` 是否直接合并（建议合并并更名，避免两套同形结构）。
 3. env 是否允许 `ctx == nullptr`（建议允许，要求各回调自己处理）。
 4. 是否现在就把 `abi_version` / `struct_size` 放进去（当前倾向前，但会破坏“纯函数指针表”的干净感）。

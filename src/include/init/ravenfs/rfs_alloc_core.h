@@ -37,9 +37,10 @@
  * 世界边界：
  *   · 本文件**不 include** rfs_platform.h / rfs_internal.h / mount / I/O；
  *     宿主单测直接链接 rfs_alloc_core.cpp，自备一个 heap_env_t；
- *   · 锁只在本层出现（USER_MODE = std::mutex/std::shared_mutex；
- *     init/panic = 空实现）。**kernel.elf 接线时必须换成 kmutex/krwlock**，
- *     见文件末尾 TODO。
+ *   · 锁只在本层出现，**存储内联、实现按世界链接期注入**：本文件只 include
+ *     rfs_lock.h 的存储与钩子声明；std::mutex / kmutex / no-op 各自一份 TU
+ *     （init/panic = no-op，kernel = kmutex/krwlock，宿主单测 = std::mutex）。
+ *     为什么不用 env 回调表，见 rfs_lock.h 头注释。
  *   · 错误码统一 RC_*（ravenfs/rc.hpp）；成功 = RC_OK，失败树/位图状态不变
  *     （「先备后用」；释放类不可逆的路径除外，逐条注明）。
  */
@@ -51,72 +52,9 @@
 #include "ravenfs/rc.hpp"
 #include "abi/env_properties.h"
 #include "lib/Ktemplats.h"
-
-#if defined(USER_MODE)
-#include <mutex>
-#include <shared_mutex>
-#endif
+#include "init/ravenfs/rfs_lock.h"   /* rfs_mutex / rfs_rwlock 存储 + 世界钩子 */
 
 namespace rfs {
-
-/* ════════════════════════════════════════════════════════════════════════
- * 锁（世界选择）
- *
- * USER_MODE  → 与 god 对位的可睡眠原语；
- * 其余世界   → 空实现（init.elf / panic.elf 的「同一时刻只有一个执行流」
- *              平台承诺）。kernel.elf 不能沿用空实现：接线时按
- *              Docs/ravenfs/allocator_port_wheels_draft.md §7 换成
- *              Scheduler/sleep_sync.h 的 kmutex / krwlock（RAII guard 同形）。
- * ════════════════════════════════════════════════════════════════════════ */
-#if defined(USER_MODE)
-using rfs_mutex  = std::mutex;
-using rfs_rwlock = std::shared_mutex;
-#else
-class rfs_mutex {
-public:
-    void lock() {}
-    bool try_lock() { return true; }
-    void unlock() {}
-};
-class rfs_rwlock {
-public:
-    void lock() {}
-    void unlock() {}
-    void lock_shared() {}
-    void unlock_shared() {}
-};
-#endif
-
-/**
- * 极小 RAII guard（避免依赖 <mutex> 的 lock_guard 在非 USER_MODE 世界缺席）。
- */
-class rfs_mutex_guard {
-public:
-    explicit rfs_mutex_guard(rfs_mutex& m) : m_(m) { m_.lock(); }
-    ~rfs_mutex_guard() { m_.unlock(); }
-    rfs_mutex_guard(const rfs_mutex_guard&) = delete;
-    rfs_mutex_guard& operator=(const rfs_mutex_guard&) = delete;
-private:
-    rfs_mutex& m_;
-};
-class rfs_rwlock_shared {
-public:
-    explicit rfs_rwlock_shared(rfs_rwlock& l) : l_(l) { l_.lock_shared(); }
-    ~rfs_rwlock_shared() { l_.unlock_shared(); }
-    rfs_rwlock_shared(const rfs_rwlock_shared&) = delete;
-    rfs_rwlock_shared& operator=(const rfs_rwlock_shared&) = delete;
-private:
-    rfs_rwlock& l_;
-};
-class rfs_rwlock_unique {
-public:
-    explicit rfs_rwlock_unique(rfs_rwlock& l) : l_(l) { l_.lock(); }
-    ~rfs_rwlock_unique() { l_.unlock(); }
-    rfs_rwlock_unique(const rfs_rwlock_unique&) = delete;
-    rfs_rwlock_unique& operator=(const rfs_rwlock_unique&) = delete;
-private:
-    rfs_rwlock& l_;
-};
 
 /* ════════════════════════════════════════════════════════════════════════
  * 主树基座：容器拥有节点，节点内存来自注入的 heap_env_t
@@ -559,6 +497,7 @@ private:
     uint64_t free_count_ = 0;
     uint64_t hint_ = 0;      ///< 只进不退（保留 god 字段；分配结果不依赖它）
     bool     workable_ = false;
+    bool     lock_inited_ = false;   ///< rfs_mutex_init 已调过（shutdown 对位 destroy）
 };
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -700,16 +639,19 @@ private:
     rfs_extent_tree ext_;
     mutable rfs_rwlock fr_lock_;
     mutable rfs_rwlock ext_lock_;
+    bool locks_inited_ = false;   ///< 两把 rwlock 已 init（shutdown 对位 destroy）
 };
 
 } // namespace rfs
 
 /* ═══════════════════════════════════════════════════════════════════════
  * TODO(kernel 接线，W4/W8)：把本文件加入 ravenfs_module 之前必须先做：
- *   · rfs_mutex / rfs_rwlock 换成 sleep_sync.h 的 kmutex / krwlock；
- *     由于同一批 .o 同时链进 init.elf / panic.elf（无 Scheduler），
- *     最终形态应是 rfs_platform.h 的**链接期** lock 钩子（init/panic 空实现、
- *     kernel 真实现），而不是编译期宏 —— 否则 kernel.elf 会静默用到空锁。
+ *   · 锁实现已按链接期钩子就位（rfs_lock.h）：
+ *       init.elf / panic.elf → rfs_lock_nop.cpp（no-op + 配平计数）
+ *       kernel.elf           → rfs_lock_kernel.cpp（kmutex / krwlock）
+ *       宿主单测             → rfs_lock_host.cpp（std::mutex / std::shared_mutex）
+ *     实现 TU **不得**进 ravenfs_module（kernel.elf 也链该库，会撞符号），
+ *     必须按镜像加进各自 executable 的源文件表；漏了就是链接期未定义符号。
  *   · heap_env_t 由挂载入口（rfs_env.h 的 heap 表）注入；kernel 世界应给
  *     可失败、线程安全的堆（kpoolmemmgr 包装），满足本层「alloc 返回 nullptr
  *     = 可回滚」的契约。

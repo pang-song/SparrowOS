@@ -22,6 +22,7 @@
 
 set(rfs_kshell_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_platform_kernel.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_lock_kernel.cpp   # RavenFS 锁钩子（kmutex/krwlock）
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_blkdev_kblk.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_handles.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_trimmed_state.cpp
