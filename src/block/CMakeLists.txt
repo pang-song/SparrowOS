@@ -31,7 +31,6 @@ target_compile_options(Block_module PRIVATE
     -fno-use-cxa-atexit
     -fno-exceptions
     -fno-threadsafe-statics
-    -fno-builtin
     -fno-rtti
     -fno-PIC
     -mgeneral-regs-only

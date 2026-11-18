@@ -34,7 +34,6 @@ target_compile_options(NVMe_module PRIVATE
     -fno-use-cxa-atexit
     -fno-exceptions
     -fno-threadsafe-statics
-    -fno-builtin
     -fno-rtti
     -fno-PIC
     -mgeneral-regs-only

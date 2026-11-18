@@ -55,7 +55,7 @@ kernel/
 - `-Wall -Wextra` - 启用常见警告和额外警告
 - `-ffreestanding` - 独立环境编译
 - `-fno-exceptions` - 禁用异常处理
-- `-fno-builtin` - 禁用内置函数
+- ~~`-fno-builtin`~~ - 已移除（2026-11-18）：memcpy/memmove/memset/memcmp 由 wheels.asm 自备，交回编译器优化与诊断
 - `-fno-rtti` - 禁用运行时类型信息
 - `-static` - 静态链接
 - `-DKERNEL_MODE` - 内核模式宏定义
@@ -77,7 +77,7 @@ kernel/
 - `-ffreestanding` - 独立环境链接
 - `-fno-use-cxa-atexit` - 禁用 atexit 机制
 - `-fno-exceptions` - 禁用异常处理
-- `-fno-builtin` - 禁用内置函数
+- ~~`-fno-builtin`~~ - 已移除（2026-11-18）：memcpy/memmove/memset/memcmp 由 wheels.asm 自备，交回编译器优化与诊断
 - `-static` - 静态链接
 - `-lgcc` - 链接 GCC 库
 - `-T kld.ld` - 指定链接脚本

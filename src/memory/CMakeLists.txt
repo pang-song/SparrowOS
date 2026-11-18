@@ -31,7 +31,6 @@ ${CMAKE_CURRENT_SOURCE_DIR}/../include
         -fno-use-cxa-atexit
         -fno-exceptions
         -fno-threadsafe-statics
-        -fno-builtin
         -fno-rtti
         -fno-PIC
         -mgeneral-regs-only

@@ -16,7 +16,7 @@ target_include_directories(serial_module PRIVATE
 
 target_compile_options(serial_module PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>: -nostdlib -ffreestanding -fno-use-cxa-atexit
-    -fno-exceptions -fno-threadsafe-statics -fno-builtin -fno-rtti -fno-PIC
+    -fno-exceptions -fno-threadsafe-statics -fno-rtti -fno-PIC
     -mgeneral-regs-only -mno-red-zone -fno-stack-protector
     -DKERNEL_MODE -DPGLV_4
     $<$<CONFIG:Debug>:-g -O0 -gdwarf-4>

@@ -149,7 +149,14 @@ extern "C" {
 #endif
 
 typedef uint64_t size_t;
-void* memmove(void* dest, const void* src, size_t n);   /* 重叠安全；wheels.asm 提供 */
+#ifdef __cplusplus
+/* 与 glibc string.h 的 `__THROW` 声明对齐：去掉 -fno-builtin 后两个声明会同时
+ * 可见，异常说明符不一致会报错（宿主工具 json_praser 会碰到）。 */
+void* memmove(void* dest, const void* src, size_t n) noexcept;
+#else
+void* memmove(void* dest, const void* src, size_t n);
+#endif
+/* 重叠安全；wheels.asm 提供 */
 void linearTBSerialDelete(//这是一个对于线性表删除一段连续项,起始索引a,结束索引b的函数
     uint64_t*TotalEntryCount,
     uint64_t a,

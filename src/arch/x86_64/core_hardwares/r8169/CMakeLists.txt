@@ -25,7 +25,6 @@ function(r8169_apply_kernel_flags target)
         -fno-use-cxa-atexit
         -fno-exceptions
         -fno-threadsafe-statics
-        -fno-builtin
         -fno-rtti
         -fno-PIC
         -mgeneral-regs-only

@@ -62,7 +62,7 @@ target_compile_options(freestanding_module_flags INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:
     -nostdlib -ffreestanding -fno-use-cxa-atexit
     -fno-exceptions -fno-threadsafe-statics
-    -fno-builtin -fno-rtti -fno-PIC
+    -fno-rtti -fno-PIC
     -mgeneral-regs-only -mno-red-zone -fno-stack-protector
     -DKERNEL_MODE -DPGLV_4
     $<$<CONFIG:Debug>:-g -O0 -gdwarf-4>

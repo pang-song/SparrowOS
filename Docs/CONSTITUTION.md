@@ -84,13 +84,21 @@ src/<module>/CMakeLists.txt 定义 Xxx_module OBJECT 库
 ```
 -nostdlib -ffreestanding
 -fno-use-cxa-atexit -fno-exceptions -fno-threadsafe-statics
--fno-builtin -fno-rtti -fno-PIC
+-fno-rtti -fno-PIC
 -mgeneral-regs-only -mno-red-zone -fno-stack-protector
 -DKERNEL_MODE -DPGLV_4
 -DPRINT_OUT                     # 仅需要 kout 输出的模块
 $<$<CONFIG:Debug>:-g -O0 -gdwarf-4>
 $<$<CONFIG:Release>:-O2>
 ```
+
+**`-fno-builtin` 已移除（2026-11-18 修宪）。** 理由：它把 `memcpy` /
+`memmove` / `memset` / `memcmp` 从编译器视野里摘掉——既不做常量长度内联，
+也不报 `-Wrestrict` / `-Wstringop-overflow`。名字标准化之后，这些函数由
+`src/arch/x86_64/wheels.asm` 自备（GPR-only、`rep movs/stos`、DF 恒 0），
+init / panic / kernel 三镜像同源，不落 libgcc 的 SSE 实现；宿主测试与工具
+用 libc 同名符号，语义一致。若将来有镜像不链 `wheels.asm`，必须自行提供
+这四个符号，否则在链接期报未定义（优于静默生成 SSE 的 libgcc 版本）。
 
 **例外（2026-10-31 修宪）：`init.elf` 自身的源文件不受 `-mgeneral-regs-only` 约束。**
 
