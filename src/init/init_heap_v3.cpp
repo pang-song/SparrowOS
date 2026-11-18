@@ -74,7 +74,11 @@ void init_heap::bitmap_set(uint64_t bit_idx, uint64_t count)
         uint64_t bi = i % 64;
         uint64_t batch = end - i;
         if (batch > 64 - bi) batch = 64 - bi;
-        uint64_t mask = ((1ULL << batch) - 1) << bi;
+        /* batch==64 只在 bi==0 时出现：`1ULL << 64` 在 x86 上被 CL 掩成
+         * `1ULL << 0`，mask 变成 0，整字一位都不置 → 大分配跨过的中间字
+         * 仍是“空闲”，后续小分配会落进已交付的内存（2026-11-19 实测：
+         * 4632B 的 mount 对象中段被 RBTree 节点覆盖）。 */
+        uint64_t mask = (batch == 64) ? ~0ULL : (((1ULL << batch) - 1) << bi);
         words[wi] |= mask;
         i += batch;
     }
@@ -89,7 +93,9 @@ void init_heap::bitmap_clear(uint64_t bit_idx, uint64_t count)
         uint64_t bi = i % 64;
         uint64_t batch = end - i;
         if (batch > 64 - bi) batch = 64 - bi;
-        uint64_t mask = ((1ULL << batch) - 1) << bi;
+        /* 与 bitmap_set 同因：batch==64 ⇒ `1ULL << 64` UB（x86 掩成 <<0），
+         * mask 为 0 → 整字不清，free 大块后中间字仍被标 used（泄漏）。 */
+        uint64_t mask = (batch == 64) ? ~0ULL : (((1ULL << batch) - 1) << bi);
         words[wi] &= ~mask;
         i += batch;
     }
