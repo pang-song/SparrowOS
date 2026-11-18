@@ -817,7 +817,9 @@ void *operator new(size_t size, alloc_flags_t flags)
 void *operator new[](size_t size)
 {
     KURD_t kurd;
-    void* result= kpoolmemmgr_t::kalloc(size,kurd,default_flags);
+    // 必须走 wrapper：它负责在 kalloc 期间关中断。直调 kalloc 会让"持 hcb_lock
+    // 且 IF=1"的窗口暴露给同核中断（NVMe CQ ISR 里会 kfree → 同一把锁 → 自死锁）。
+    void* result= __wrapped_heap_alloc(size,&kurd,default_flags);
     if(error_kurd(kurd)||result==nullptr){
         panic_v2(nullptr, "new operator failed kurd=0x%llx",
                  (unsigned long long)kurd_get_raw(kurd));
@@ -837,7 +839,7 @@ void *operator new[](size_t size, alloc_flags_t flags)
 }
 
 void operator delete(void* ptr) noexcept {
-    kpoolmemmgr_t::kfree(ptr);
+    __wrapped_heap_free(ptr);
 }
 
 // sized delete（`_ZdlPvm` / `_ZdaPvm`）绝不能留空。
@@ -849,15 +851,15 @@ void operator delete(void* ptr) noexcept {
 //   · 全内核另有 22 处 sized scalar delete 同样不生效。
 // kpool 的 kfree 只认指针，不需要 size，忽略即可。
 void operator delete(void* ptr, size_t) noexcept {
-    kpoolmemmgr_t::kfree(ptr);
+    __wrapped_heap_free(ptr);
 }
 
 void operator delete[](void* ptr) noexcept {
-    kpoolmemmgr_t::kfree(ptr);
+    __wrapped_heap_free(ptr);
 }
 
 void operator delete[](void* ptr, size_t) noexcept {
-    kpoolmemmgr_t::kfree(ptr);
+    __wrapped_heap_free(ptr);
 }
 
 // 放置 new 操作符
