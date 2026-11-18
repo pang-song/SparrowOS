@@ -144,9 +144,16 @@ struct kshell_v2_cmd_t
     // ── 帮助文本（中文，注册时由 kshell_v2_help_lookup(name) 回填；缺口为 nullptr）──
     //   usage  : 用法行（调用形式/参数/示例），可多行（'\n' 分隔）
     //   detail : 详细说明（语义/行为/注意/危险点），可多行
-    // 尾部新字段 ⇒ 既有 5 元素的聚合初始化不受影响（缺项值初始化为 nullptr）。
-    const char*          usage;
-    const char*          detail;
+    //
+    // 为什么带默认成员初值而不是靠聚合初始化的"缺项补零"：
+    //   语义上 `{name, desc, handler, risk, need}` 确实会把尾部补成 nullptr，
+    //   但 -Wextra 的 -Wmissing-field-initializers 不看这条语义，每张命令表
+    //   （~9 个翻译单元、上百条）都会刷一对警告，把真问题淹掉。写成缺省值后
+    //   "省略即 nullptr" 由类型本身保证，编译期零噪音，各命令表也不必逐条补
+    //   `nullptr, nullptr` 这种纯仪式填充。
+    //   （C++14 起带 NSDMI 的类仍是聚合体，这些命令表的聚合初始化写法不变。）
+    const char*          usage  = nullptr;
+    const char*          detail = nullptr;
 };
 
 // ── 命令注册：以【运行时红黑树】为唯一事实，两条来源腿 ──
