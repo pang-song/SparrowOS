@@ -561,6 +561,75 @@ static void test_blk_slice()
     s.shutdown();
     CHECK(!s.workable());
 
+    /* ── alloc_soft：hint 起扫 / 部分交付 / 回卷 / largest_run ── */
+    {
+        alignas(4096) static uint8_t sbits[4096];
+        bitmap_model sm;
+        sm.init(32768);
+        std::memset(sm.bits.data(), 0xFF, sm.bits.size());
+        sm.mark(100, 100, false);          /* [100,200) */
+        sm.mark(500, 1000, false);         /* [500,1500) */
+        std::memcpy(sbits, sm.bits.data(), sizeof(sbits));
+
+        rfs::blk_slice so;
+        CHECK_EQ(so.init({sbits, 0, 32768}, &heap), RC_OK);
+        CHECK_EQ(so.hint(), 0);
+        CHECK_EQ(so.largest_run(), 1000);
+
+        uint64_t sb = 0, sg = 0;
+        CHECK_EQ(so.alloc_soft(10, &sb, &sg), RC_OK);
+        CHECK_EQ(sb, 100); CHECK_EQ(sg, 10); CHECK_EQ(so.hint(), 110);
+        CHECK_EQ(so.largest_run(), 1000);          /* 大 run 还没动 */
+        CHECK_EQ(so.alloc_soft(1000, &sb, &sg), RC_OK);
+        CHECK_EQ(sb, 110); CHECK_EQ(sg, 90); CHECK_EQ(so.hint(), 200);
+        CHECK_EQ(so.largest_run(), 1000);
+        CHECK_EQ(so.alloc_soft(3, &sb, &sg), RC_OK);
+        CHECK_EQ(sb, 500); CHECK_EQ(sg, 3); CHECK_EQ(so.hint(), 503);
+        CHECK_EQ(so.largest_run(), 997);
+        CHECK_EQ(so.free_count(), 997);
+
+        /* 吃干两段 → 空片；再用 free_interval 造一个 hint 之前的 run 验回卷 */
+        CHECK_EQ(so.alloc_soft(2000, &sb, &sg), RC_OK);
+        CHECK_EQ(sb, 503); CHECK_EQ(sg, 997); CHECK_EQ(so.hint(), 1500);
+        CHECK_EQ(so.largest_run(), 0);
+        CHECK_EQ(so.free_count(), 0);
+        CHECK_EQ(so.alloc_soft(1, &sb, &sg), RC_ERR_NO_BLOCK);
+        CHECK_EQ(sg, 0);
+
+        CHECK_EQ(so.free_interval(50, 10), RC_OK);     /* hint 已到 1500 */
+        CHECK_EQ(so.hint(), 1500);
+        CHECK_EQ(so.largest_run(), 10);
+        CHECK_EQ(so.alloc_soft(5, &sb, &sg), RC_OK);   /* 回卷命中 [50,60) */
+        CHECK_EQ(sb, 50); CHECK_EQ(sg, 5);
+        CHECK_EQ(so.hint(), 1500);                     /* 只进不退：不因回卷倒退 */
+        CHECK_EQ(so.largest_run(), 5);
+        CHECK(so.check());
+        so.shutdown();
+    }
+
+    /* alloc_soft 的 OOM 原子性：切两段需 spare，备不出 → STATE 且树不动 */
+    {
+        alignas(4096) static uint8_t hbits[4096];
+        std::memset(hbits, 0xFF, sizeof(hbits));
+        for (uint64_t i = 10; i < 30; ++i) hbits[i >> 3] &= (uint8_t)~(1u << (i & 7));
+        rfs::blk_slice eo;
+        CHECK_EQ(eo.init({hbits, 0, 32768}, &heap), RC_OK);
+        CHECK_EQ(eo.free_count(), 20);
+        const uint64_t stop = hh.allocs;
+        hh.fail_after = stop;
+        uint64_t sb = 0, sg = 0;
+        CHECK_EQ(eo.alloc_soft(4, &sb, &sg), RC_ERR_STATE);  /* 左 10 右 6 两段 */
+        CHECK_EQ(eo.free_count(), 20);
+        CHECK(eo.check());
+        hh.fail_after = ~0ULL;
+
+        CHECK_EQ(eo.alloc_soft(4, &sb, &sg), RC_OK);
+        CHECK_EQ(sb, 10); CHECK_EQ(sg, 4);
+        CHECK_EQ(eo.free_count(), 16);
+        CHECK(eo.check());
+        eo.shutdown();
+    }
+
     /* ── 整片占用：free_interval 首次插入向 heap 要节点 ── */
     {
         static uint8_t full[4096];
@@ -671,6 +740,15 @@ static void test_group()
     CHECK_EQ(g.preferred_of(0), 0);
     group_compare(g, m, 1);
 
+    /* largest_run：初始图案里每片首尾各占 32 位 ⇒ 没有 run 跨片边界，
+     * 组内 max 与全局模型 max 必须相等。 */
+    {
+        uint64_t model_max = 0;
+        for (auto& r : m.free_runs())
+            if (r.len > model_max) model_max = r.len;
+        CHECK_EQ(g.largest_run(), model_max);
+    }
+
     /* preferred 观察：让 cpu1 先分配，成功后 preferred[1] 应保持 1。 */
     const uint32_t cpu_holder = 1;
     rfs::blk_group* gp = &g;
@@ -735,23 +813,31 @@ static void test_group()
     live.clear();
     group_compare(g, m, 0xEEEEEEEE);
 
-    /* 把剩余空闲全部硬分配掉，直到 NO_BLOCK；再全部还回。 */
+    /* 把剩余空闲全部软分配掉（每次 ≤1000、允许跨片路由与部分交付），
+     * 直到 NO_BLOCK；再全部还回。这一步同时验证 alloc_soft 的推进性：
+     * 每轮至少拿到 1 块，且拿到的一定是当时全空闲的区间。 */
     uint64_t free_bits = 0;
     for (auto& r : m.free_runs()) free_bits += r.len;
     uint64_t got_bits = 0;
     std::vector<std::pair<uint64_t, uint64_t>> drain;
     while (true) {
-        uint64_t b = 0;
-        if (g.alloc_hard(1, 0, &b) != RC_OK) break;
-        CHECK(m.all_free(b, 1));
-        m.set(b, true);
-        drain.push_back({b, 1});
-        ++got_bits;
+        uint64_t b = 0, n = 0;
+        const int rc = g.alloc_soft(1000, &b, &n);
+        if (rc == RC_ERR_NO_BLOCK) break;
+        CHECK_EQ(rc, RC_OK);
+        CHECK(n >= 1 && n <= 1000);
+        CHECK(b + n <= nbits);
+        CHECK(m.all_free(b, n));
+        m.mark(b, n, true);
+        drain.push_back({b, n});
+        got_bits += n;
     }
     CHECK_EQ(got_bits, free_bits);
+    CHECK_EQ(g.free_total(), 0);
+    CHECK_EQ(g.largest_run(), 0);
     for (auto& r : drain) {
-        CHECK_EQ(g.free_run(r.first, 1), RC_OK);
-        m.set(r.first, false);
+        CHECK_EQ(g.free_run(r.first, r.second), RC_OK);
+        m.mark(r.first, r.second, false);
     }
     group_compare(g, m, 0xDDDDDDDD);
 

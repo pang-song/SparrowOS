@@ -432,6 +432,106 @@ int blk_slice::alloc_hard(uint8_t align_log2, uint64_t need, uint64_t* out_base)
     return RC_ERR_NO_BLOCK;
 }
 
+/* ════════════════════════════════════════════════════════════════════════
+ * 软分配 — 驱动专用（trimmed 的 alloc_soft 语义）
+ *
+ * 与 god 的 block_alloc_soft（跨片、碎片优先、all-or-nothing）不同：
+ *   · 这里只做「单片内、从 hint 起、允许部分交付」，因为 trimmed 的调用方
+ *     按每次 ≤ want 的段循环填洞，要的是「每轮至少前进 1 块」；
+ *   · 分片路由由 blk_group 逐片尝试，单分片世界自然退化为片内语义。
+ * ════════════════════════════════════════════════════════════════════════ */
+int blk_slice::alloc_soft(uint64_t want, uint64_t* out_base, uint64_t* got)
+{
+    if (!workable_ || out_base == nullptr || got == nullptr || want == 0)
+        return RC_ERR_STATE;
+    *got = 0;
+
+    const uint64_t slice_end = origin_ + bits_;
+    uint64_t start = 0;
+    uint64_t run_end = 0;
+    bool found = false;
+
+    /* ① hint 起：先看 hint 落在哪个 run 里（左邻），否则 hint 之后首个 run。 */
+    {
+        rfs_blk_elem probe{};
+        probe.base = hint_;
+        rfs_blk_elem* left = pos_.prev_probe(probe);
+        if (left != nullptr && left->base + left->len > hint_) {
+            start   = hint_;
+            run_end = left->base + left->len;
+            found   = true;
+        } else {
+            rfs_blk_elem* right = pos_.lower_bound_probe(probe);
+            if (right != nullptr) {
+                start   = right->base;
+                run_end = right->base + right->len;
+                found   = true;
+            }
+        }
+    }
+    /* ② 回卷：hint 之后没有空闲 run → 从片首第一个 run 再来。 */
+    if (!found) {
+        rfs_blk_elem probe{};
+        probe.base = origin_;
+        rfs_blk_elem* first = pos_.lower_bound_probe(probe);
+        if (first == nullptr) return RC_ERR_NO_BLOCK;
+        start   = first->base;
+        run_end = first->base + first->len;
+    }
+    if (start < origin_) start = origin_;
+    if (start >= slice_end) return RC_ERR_NO_BLOCK;
+
+    uint64_t take = want;
+    if (take > run_end - start) take = run_end - start;
+    if (take > slice_end - start) take = slice_end - start;
+    if (take == 0) return RC_ERR_NO_BLOCK;
+
+    /* ③ 从所在 run 里切掉 [start, start+take)：左/右余段至多 2 条，先备后用。 */
+    rfs_blk_elem* e = nullptr;
+    {
+        rfs_blk_elem probe{};
+        probe.base = start;
+        rfs_blk_elem* eq = pos_.lower_bound_probe(probe);
+        e = (eq != nullptr && eq->base == start) ? eq : pos_.prev_probe(probe);
+    }
+    if (e == nullptr || start < e->base || start >= e->base + e->len)
+        return RC_ERR_STATE;                             /* 索引自相矛盾：不动树 */
+
+    const uint64_t iv_base = e->base;
+    const uint64_t iv_len  = e->len;
+    const uint64_t iv_end  = iv_base + iv_len;
+    const uint64_t left_len  = start - iv_base;
+    const uint64_t right_base = start + take;
+    const uint64_t right_len = iv_end - right_base;
+    const uint32_t inserts = ((left_len != 0) ? 1u : 0u) +
+                             ((right_len != 0) ? 1u : 0u);
+
+    if (inserts != 0 && !pos_.prepare(inserts)) {
+        pos_.trim();
+        return RC_ERR_STATE;                             /* OOM：树一位不动 */
+    }
+    if (!unlink(iv_base, iv_len)) {
+        pos_.trim();
+        return RC_ERR_STATE;
+    }
+    if (left_len != 0)  (void)link(iv_base, left_len);
+    if (right_len != 0) (void)link(right_base, right_len);
+    pos_.trim();
+
+    free_count_ -= take;
+    if (start + take > hint_) hint_ = start + take;       /* 只进不退 */
+    *out_base = start;
+    *got      = take;
+    return RC_OK;
+}
+
+uint64_t blk_slice::largest_run() const
+{
+    auto& tree = const_cast<rfs_blk_size_tree&>(size_);
+    rfs_blk_elem* last = tree.last();
+    return (last != nullptr) ? last->len : 0;
+}
+
 int blk_slice::free_interval(uint64_t base, uint64_t len)
 {
     if (!workable_) return RC_ERR_STATE;
@@ -702,6 +802,32 @@ int blk_group::alloc_hard(uint64_t count, uint8_t align_log2, uint64_t* out_base
     return saw_state ? RC_ERR_STATE : RC_ERR_NO_BLOCK;
 }
 
+int blk_group::alloc_soft(uint64_t want, uint64_t* out_base, uint64_t* got)
+{
+    if (slices_ == nullptr || out_base == nullptr || got == nullptr || want == 0)
+        return RC_ERR_STATE;
+    *got = 0;
+
+    const uint32_t cpu = (cpu_id_ != nullptr) ? (cpu_id_() % cpu_slots_) : 0;
+    bool saw_state = false;
+    for (uint32_t round = 0; round < slice_count_; ++round) {
+        const uint32_t idx = (preferred_[cpu] + round) % slice_count_;
+        blk_slice& s = slices_[idx];
+        if (!s.lock.try_lock()) continue;                /* 忙则换片 */
+        uint64_t base = 0, got_n = 0;
+        const int rc = s.alloc_soft(want, &base, &got_n);
+        s.lock.unlock();
+        if (rc == RC_OK) {
+            preferred_[cpu] = idx;
+            *out_base = base;
+            *got = got_n;
+            return RC_OK;
+        }
+        if (rc != RC_ERR_NO_BLOCK) saw_state = true;     /* OOM 等：继续换片 */
+    }
+    return saw_state ? RC_ERR_STATE : RC_ERR_NO_BLOCK;
+}
+
 int blk_group::free_run(uint64_t base, uint64_t count)
 {
     if (count == 0) return RC_OK;
@@ -772,6 +898,19 @@ uint64_t blk_group::free_total() const
         sum += s.free_count();
     }
     return sum;
+}
+
+uint64_t blk_group::largest_run() const
+{
+    if (slices_ == nullptr) return 0;
+    uint64_t best = 0;
+    for (uint32_t i = 0; i < slice_count_; ++i) {
+        blk_slice& s = const_cast<blk_slice&>(slices_[i]);
+        rfs_mutex_guard g(s.lock);
+        const uint64_t n = s.largest_run();
+        if (n > best) best = n;
+    }
+    return best;
 }
 
 uint32_t blk_group::preferred_of(uint32_t cpu) const

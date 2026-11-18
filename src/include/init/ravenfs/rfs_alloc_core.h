@@ -456,6 +456,18 @@ public:
     /// OOM（需要劈出新余段且备不出节点）→ RC_ERR_STATE，树不动。
     int alloc_hard(uint8_t align_log2, uint64_t need, uint64_t* out_base);
 
+    /**
+     * 软分配（**驱动专用**，不是 god 的 `block_alloc_soft`）：从 hint_ 起
+     * 找首个空闲块，把它所在连续空闲 run **最多 want 块**整段占下；扫到片尾
+     * 无果则回卷到片首再扫一次。语义对位 trimmed 现有 `blk_allocator::alloc_soft`
+     * （碎片卷上每次至少拿到 1 块，调用方循环榨取）。
+     *
+     * @param got 成功时 = 实占块数 ∈ [1, want]（run 比 want 短就只占 run）。
+     * @return RC_OK / RC_ERR_NO_BLOCK（整片无空闲位）/ RC_ERR_STATE（参数非法，
+     *         或切两段余量时备不出节点；后者树一位不动）。
+     */
+    int alloc_soft(uint64_t want, uint64_t* out_base, uint64_t* got);
+
     /// 释放 + 邻接融合；重叠 → RC_ERR_OVERLAP，越界 → RC_ERR_STATE。
     /// 纯插入且 OOM → RC_ERR_STATE，树不动。
     int free_interval(uint64_t base, uint64_t len);
@@ -473,6 +485,10 @@ public:
     uint64_t free_count() const { return free_count_; }
     uint64_t origin() const { return origin_; }
     uint64_t bits() const { return bits_; }
+    /// 当前最大空闲区间长度（空片 = 0）；size 树末元素，O(log n)。
+    uint64_t largest_run() const;
+    /// 软分配的内部游标（只进不退；诊断/自测用，不构成契约）。
+    uint64_t hint() const { return hint_; }
     /// 当前空闲区间元素数。
     uint64_t elem_live() const { return pos_.live(); }
     /// 当前待用节点数（正常操作窗口之外恒为 0）。
@@ -533,6 +549,10 @@ public:
     ///         某片 OOM；*out 均不动）
     int alloc_hard(uint64_t count, uint8_t align_log2, uint64_t* out_base);
 
+    /// 软分配（hint 起扫、允许部分交付；逐片按 preferred 顺序尝试）。
+    /// 单分片世界（trimmed）与片内语义等价。
+    int alloc_soft(uint64_t want, uint64_t* out_base, uint64_t* got);
+
     /// 跨片区间释放（物理连续 run 可跨片）。释放不可逆：已处理段不回滚。
     int free_run(uint64_t base, uint64_t count);
 
@@ -544,6 +564,8 @@ public:
     bool test_block(uint64_t blk) const;
 
     uint64_t free_total() const;
+    /// 全组最大连续空闲块数（逐片取 max；单分片 = 片内最大 run）。
+    uint64_t largest_run() const;
     uint32_t slice_count() const { return slice_count_; }
     uint64_t per_slice_bits() const { return per_slice_bits_; }
     uint32_t cpu_slots() const { return cpu_slots_; }

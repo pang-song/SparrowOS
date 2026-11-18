@@ -146,11 +146,16 @@
   `block_intervals_free`（多段链逐段 `block_free`，释放不可逆、已消费段不回滚）。
   消费者是 `direct_file_ops.cpp:82/97` 与 `name_data_plane.cpp:139`。
 
-⇒ **不移植**：trimmed 已经有**形态等价**的东西——`blk_allocator::alloc_soft(want, base, got)`
-（单段、允许部分交付），在 `rfs_file.cpp:403` 是**逐 extent 循环**调用的：
-"一次逻辑写拆成多段物理映射"这件事由**文件层自己拆 extent** 完成，
-不需要分配器把多段攒成一条链再整体回滚。若将来真需要"一次调用返回多段、失败全回滚"，
-再补聚合层（连带 `fs_run_list_t` 前插链 + 回滚），本轮不立项。
+⇒ **不移植 god 的跨片软分配**：trimmed 已经有**形态等价**的东西——
+`blk_allocator::alloc_soft(want, base, got)`（单段、允许部分交付），在
+`rfs_file.cpp:403` 是**逐 extent 循环**调用的： "一次逻辑写拆成多段物理映射"
+这件事由**文件层自己拆 extent** 完成，不需要分配器把多段攒成一条链再整体回滚。
+若将来真需要"一次调用返回多段、失败全回滚"，再补聚合层（连带 `fs_run_list_t`
+前插链 + 回滚），本轮不立项。
+
+接线时这条能力落在核心的 `blk_slice::alloc_soft` / `blk_group::alloc_soft`
+（2026-11-18 补）：**hint 起扫、单片内、部分交付**，与 god 的 `soft_alloc`
+（碎片优先 + 多段链）不是同一个东西，注释里已写清；单分片世界与片内语义等价。
 
 ---
 
@@ -368,8 +373,13 @@ protected:
 | 元素与节点 | `heap_env_t` + `rfs_nodetree` | 主树 insert 真分配 / erase 立即归还；操作前 `prepare(n)`、操作后 `trim()` |
 
 **刻意未移植**（与 §1.1 一致）：`wring_tail`、`DEFRAG` / `alloc_hard_longest_first`、
-跨片软分配（`soft_alloc` / `block_alloc_soft`）。`block_occupy_soft` 与 `block_free`
-按完整版保留（trimmed 的 `occupy_tail` / `free_run` 是它们的单段退化形态）。
+god 的跨片软分配（`soft_alloc` / `block_alloc_soft`）。`block_occupy_soft` 与
+`block_free` 按完整版保留（trimmed 的 `occupy_tail` / `free_run` 是它们的单段退化形态）。
+
+**驱动专用的补充 API**（2026-11-18，接 trimmed 时补）：
+`blk_slice::alloc_soft` / `blk_group::alloc_soft`（hint 起扫、部分交付、单分片
+等价片内语义）、`blk_slice/group::largest_run`（`space_info` 的 largest_run）、
+`blk_slice::hint`（诊断）。它们不是 god 的 `block_alloc_soft`，见 §1.1 ③。
 
 **接口形态（修订 6）**：初始化一律「cfg 结构体 + 元素区」，不再堆裸参数：
 
