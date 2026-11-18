@@ -71,10 +71,10 @@ SECTION .ap_bootstrap_data
 
 ; 定义两个check_point结构体
 realmode_enter_checkpoint:
-    resb check_point_size
+    times check_point_size db 0
 
 pemode_enter_checkpoint:
-    resb check_point_size
+    times check_point_size db 0
 assigned_processor_id:
     dd 0
 assigned_cr3:

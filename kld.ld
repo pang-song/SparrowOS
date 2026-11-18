@@ -107,11 +107,14 @@ SECTIONS {
         . = ALIGN(2M);
     } > VRAM :bss
 
-    /* NOTE 段（PT_NOTE，非 PT_LOAD；但仍可经文件镜像访问）*/
+    /* NOTE 段（PT_NOTE，非 PT_LOAD；但仍可经文件镜像访问）。
+       同时挂一个只读 PT_LOAD：ld 对 SHF_ALLOC 段只认 PT_LOAD，只挂
+       PT_NOTE 会报 "allocated section .note not in segment"。
+       notes_load 不改变加载语义——init 只搬四个命名段，note 不进 DRAM。 */
     .note : {
         *(.note.gnu.build-id)
         *(.note.*)
-    } > VRAM :notes
+    } > VRAM :notes :notes_load
 
     /* ── 调试信息段（非装载，只存在于文件里）─────────────────────────────
        为什么显式列举而不是继续靠 orphan：这些段此前一个字都没写在脚本里，
@@ -161,4 +164,5 @@ PHDRS {
     rodata PT_LOAD FLAGS(4 | 0x100);    /* PF_R (R) */
     bss PT_LOAD FLAGS(6 | 0x100);
     notes PT_NOTE;
+    notes_load PT_LOAD FLAGS(4);   /* 仅为消除 alloc section 不在 PT_LOAD 的告警 */
 }

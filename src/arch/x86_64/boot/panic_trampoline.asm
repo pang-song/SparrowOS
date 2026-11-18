@@ -34,7 +34,7 @@ panic_trampoline:
 
     ; ── 清 CR4.PGE（bit7）：否则 global 条目在换 CR3 后残留 ──
     mov r8, cr4
-    and r8, 0xFFFFFF7F
+    btr r8, 7
     mov cr4, r8
 
     ; ── 换页表：纯加载，不读页表 ──

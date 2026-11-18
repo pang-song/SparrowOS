@@ -93,7 +93,7 @@ protected:
 public:
     list_doubly() = default;
 
-    ~list_doubly() {
+    virtual ~list_doubly() {
         clear();
     }
 
