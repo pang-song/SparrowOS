@@ -93,6 +93,11 @@
 
 #include <ravenfs/rc.hpp>
 
+/* 本世界（init.elf）的环境装配表：定义在 src/init/ravenfs/rfs_platform_init.cpp。 */
+namespace rfs {
+const rfs_env_t* env();
+}
+
 namespace {
 
 /// 落盘头长度：leave_with_log_header 恒 88B（static_assert 在 leave_with_log.h）
@@ -528,7 +533,7 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
 
     /* ① 挂载 */
     int eres = RC_ERR_STATE;
-    ravenfs_entity_t fs(target, &eres);
+    ravenfs_entity_t fs(target, &eres, rfs::env());
     if (eres != RC_OK) {
         if (eres == 0) eres = RC_ERR_STATE;   /* 防御：失败绝不翻译成 0 */
         rfs::platform_log("ravenfs sink: 挂载失败 res=%d（uuid=%s）", eres,

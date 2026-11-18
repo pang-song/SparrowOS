@@ -26,6 +26,14 @@
 #include "log/vprintkv2.h"
 #include "init/ravenfs/rfs_platform.h"
 
+/* ── 环境装配（rfs_env_t）：与上面四个自由函数并存的第二形态 ──
+ * 自由函数是迁移期回退路径（env == nullptr 时核心仍走它们），
+ * 本文件新增的五张表是生产路径：构造 entity 时一次传入。
+ * 两者共用同一批底层实现语义，不引入任何新行为。 */
+#include "abi/env_page_space.h"        /* page_space_4k：字节/ppn 对齐换算 */
+#include "init/init_heap_v3.h"         /* g_init_heap（含 align_require_log2） */
+#include "init/ravenfs/rfs_env.h"      /* rfs_env_t / rfs_env_complete */
+
 namespace rfs {
 
 bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
@@ -96,6 +104,221 @@ void platform_time_now(wall_clock_point_t* out)
      * 的时间"和"日志文件的时间"会互相矛盾，取证时没法用。
      * init_time_now 自己处理空指针与懒初始化，这里不重复判空/缓存。 */
     init_time_now(out);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * rfs_env_t 装配（生产路径）
+ * ══════════════════════════════════════════════════════════════════
+ * 五张表各自是「自由函数的表化版本」，映射关系：
+ *   log    ← klog::vprintkv2 + init_printk（同 platform_log，级别不参与分流：
+ *            init_printk 本身无 level，这是该世界的既有事实）
+ *   clock  ← init_time_now（同 platform_time_now）
+ *   page   ← page_allocator_v2::free_ram_explore + pages_set(dma)
+ *   window ← PHYACC_VA（init 自己的 g_phy_window_vbase）
+ *   heap   ← g_init_heap（init.elf 的全局 operator new 就是它）
+ *
+ * ctx 一律给 nullptr：本世界没有多实例，表也按"一世界一份"绑定全局。
+ * ══════════════════════════════════════════════════════════════════ */
+namespace {
+
+constexpr uint64_t kBadPpn = ~0ull;
+
+/* ─────────────── 日志 ─────────────── */
+void env_log(void* /*ctx*/, log_level_t /*level*/, const char* fmt, ...)
+{
+    char buf[klog::LOG_LINE_MAX];
+
+    va_list ap;
+    va_start(ap, fmt);
+    const uint64_t packed = klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    va_end(ap);
+
+    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
+    if (n >= (uint32_t)sizeof(buf)) n = (uint32_t)sizeof(buf) - 1;
+
+    init_printk("%.*s", (int)n, buf);
+}
+
+const log_env_t g_log_env = {nullptr, &env_log};
+
+/* ─────────────── 墙钟 ─────────────── */
+void env_clock_now(void* /*ctx*/, uint64_t* posix_s, uint32_t* nanoseconds)
+{
+    wall_clock_point_t t{};
+    init_time_now(&t);
+    if (posix_s != nullptr) *posix_s = t.posix_s;
+    if (nanoseconds != nullptr) *nanoseconds = t.nanoseconds;
+}
+
+const wall_clock_env_t g_clock_env = {nullptr, &env_clock_now};
+
+/* ─────────────── 页框 ─────────────── */
+/* 字节对齐 log2 → 分配器能吃的形式；上限 30（1 GiB）与 free_ram_explore 同口径。 */
+void zero_pa(phyaddr_t pa, uint64_t bytes)
+{
+    auto* z = reinterpret_cast<volatile uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(pa)));
+    for (uint64_t i = 0; i < bytes; ++i) z[i] = 0;
+}
+
+/**
+ * 分配 pgcount 页物理连续页并标 dma；返回 pa（0 = 失败）。
+ * 与 platform_dma_alloc 的差别只有一处：不在这里决定是否清零。
+ */
+phyaddr_t explore_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
+{
+    if (pgcount == 0) return 0;
+    const phyaddr_t pa = page_allocator_v2::free_ram_explore(pgcount,
+                                                             align_byte_log2);
+    if (pa == 0) return 0;
+    if (page_allocator_v2::pages_set(
+            {pa, pgcount << page_space_4k::pg_size_log2},
+            page_state_t::dma) != 0) {
+        return 0;
+    }
+    if (zero) zero_pa(pa, pgcount << page_space_4k::pg_size_log2);
+    return pa;
+}
+
+uint64_t env_page_alloc(void* /*ctx*/, uint64_t pgcount)
+{
+    const phyaddr_t pa = explore_pages(pgcount, page_space_4k::pg_size_log2,
+                                       false);
+    return (pa == 0) ? kBadPpn
+                     : (pa >> page_space_4k::pg_size_log2);
+}
+
+uint64_t env_page_calloc(void* /*ctx*/, uint64_t pgcount)
+{
+    const phyaddr_t pa = explore_pages(pgcount, page_space_4k::pg_size_log2,
+                                       true);
+    return (pa == 0) ? kBadPpn
+                     : (pa >> page_space_4k::pg_size_log2);
+}
+
+/**
+ * alloc_alignlog2 的 align_log2 在 **ppn 坐标**上；分配器要的是字节坐标。
+ * 换算交给 page_space_4k（唯一的口径来源），这里只挡掉超出 1 GiB 的请求。
+ */
+uint64_t env_page_alloc_align(void* /*ctx*/, uint64_t pgcount,
+                              uint8_t align_log2)
+{
+    if (align_log2 > 18) return kBadPpn;   /* 1 << (12+18) = 1 GiB 上限 */
+    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+        page_space_4k::ppn_align_bytes(align_log2));
+    const phyaddr_t pa = explore_pages(pgcount, byte_log2, false);
+    return (pa == 0) ? kBadPpn
+                     : (pa >> page_space_4k::pg_size_log2);
+}
+
+uint64_t env_page_calloc_align(void* /*ctx*/, uint64_t pgcount,
+                               uint8_t align_log2)
+{
+    if (align_log2 > 18) return kBadPpn;
+    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+        page_space_4k::ppn_align_bytes(align_log2));
+    const phyaddr_t pa = explore_pages(pgcount, byte_log2, true);
+    return (pa == 0) ? kBadPpn
+                     : (pa >> page_space_4k::pg_size_log2);
+}
+
+void env_page_free(void* /*ctx*/, uint64_t base_ppn, uint64_t pgcount)
+{
+    if (base_ppn == kBadPpn || pgcount == 0) return;
+    (void)page_allocator_v2::pages_set(
+        {base_ppn << page_space_4k::pg_size_log2,
+         pgcount << page_space_4k::pg_size_log2},
+        page_state_t::free);
+}
+
+const page_alloc_env_t g_page_env = {
+    nullptr,
+    page_space_4k::pg_size_log2,
+    &env_page_alloc,
+    &env_page_calloc,
+    &env_page_alloc_align,
+    &env_page_calloc_align,
+    &env_page_free,
+};
+
+/* ─────────────── 物理窗 ─────────────── */
+void* env_ram_va(void* /*ctx*/, uint64_t pa)
+{
+    /* init 的窗是 [0, dram_top) 整段铺开（phase_3a 的 init_table），
+     * PHYACC_VA 是纯加法；与 platform_dma_alloc 的取 va 同一条路径。 */
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+}
+
+const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
+
+/* ─────────────── 堆 ─────────────── */
+void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
+{
+    if (size == 0) return nullptr;
+    if (size > 0xFFFFFFFFull) return nullptr;      /* init_heap 尺寸域是 u32 */
+    /* init_heap 的 align_require_log2 上限 15（32 KiB）。超出的请求**返回
+     * nullptr** 而不是悄悄降级——降级会给出不满足调用方要求的指针。 */
+    if (align_log2 > 15) return nullptr;
+
+    alloc_flags_t flags = default_flags;
+    flags.align_require_log2 = align_log2;
+    return g_init_heap.alloc((uint32_t)size, flags);
+}
+
+void* env_heap_alloc(void* /*ctx*/, uint64_t size)
+{
+    return heap_alloc_aligned(size, 3);            /* 8B，堆的默认对齐 */
+}
+
+void* env_heap_calloc(void* /*ctx*/, uint64_t size)
+{
+    void* p = heap_alloc_aligned(size, 3);
+    if (p != nullptr) __builtin_memset(p, 0, (size_t)size);
+    return p;
+}
+
+void* env_heap_alloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+{
+    return heap_alloc_aligned(size, align_log2);
+}
+
+void* env_heap_calloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+{
+    void* p = heap_alloc_aligned(size, align_log2);
+    if (p != nullptr) __builtin_memset(p, 0, (size_t)size);
+    return p;
+}
+
+void env_heap_free(void* /*ctx*/, void* ptr)
+{
+    if (ptr == nullptr) return;
+    (void)g_init_heap.free(ptr);
+}
+
+const heap_env_t g_heap_env = {
+    nullptr,
+    &env_heap_alloc,
+    &env_heap_calloc,
+    &env_heap_alloc_align,
+    &env_heap_calloc_align,
+    &env_heap_free,
+};
+
+/* ─────────────── 聚合 ─────────────── */
+const rfs_env_t g_rfs_env = {
+    .log    = &g_log_env,
+    .clock  = &g_clock_env,
+    .page   = &g_page_env,
+    .window = &g_window_env,
+    .heap   = &g_heap_env,
+};
+
+} // namespace
+
+const rfs_env_t* env()
+{
+    /* 表是常量初始化，无全局构造函数；env() 不做懒初始化。 */
+    return &g_rfs_env;
 }
 
 } // namespace rfs

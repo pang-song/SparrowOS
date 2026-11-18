@@ -41,6 +41,11 @@
 
 #include <stddef.h>                           // size_t（placement new）
 
+/* 本世界（panic.elf）的环境装配表：定义在 src/panic/rfs_platform_panic.cpp。 */
+namespace rfs {
+const rfs_env_t* env();
+}
+
 // placement new：必须在全局命名空间声明（定义在 backend_screen.cpp）。
 void* operator new(size_t, void* p) noexcept;
 
@@ -137,7 +142,7 @@ bool probe()
         // 构造 = 挂载：SB 三连验 → 几何 → 位图自检 → inode 数据面 → root inode。
         // 失败时对象处于未挂载态（析构不做 I/O），直接丢弃继续下一个候选。
         int rc = RC_ERR_STATE;
-        ravenfs_entity_t* e = new ravenfs_entity_t(hit, &rc);
+        ravenfs_entity_t* e = new ravenfs_entity_t(hit, &rc, rfs::env());
         g_report.mount_rc = rc;
         if (rc != RC_OK) {
             rfs::platform_log("mount %s failed rc=%d, trying next", hit->name(),

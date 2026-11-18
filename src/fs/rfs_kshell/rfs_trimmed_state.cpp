@@ -22,6 +22,11 @@
 #include "log/vprintkv2.h"
 #include "ravenfs/disk_struct_v2.0.h"
 
+/* 本世界（kernel.elf）的环境装配表：定义在 src/fs/rfs_kshell/rfs_platform_kernel.cpp。 */
+namespace rfs {
+const rfs_env_t* env();
+}
+
 namespace rfs_trimmed {
 
 using rfs_kshell::kfs_blkdev;
@@ -788,7 +793,7 @@ mount_result mount_volume(const char* spec, char want_letter)
     // ── 12) 构造适配器 + entity（placement new 到槽内存储）───────────────
     slot->dev = new (slot->dev_storage) rfs_kshell::kfs_blkdev(win);
     int res = RC_ERR_STATE;
-    slot->fs = new (slot->fs_storage) ravenfs_entity_t(slot->dev, &res);
+    slot->fs = new (slot->fs_storage) ravenfs_entity_t(slot->dev, &res, rfs::env());
     if (res != RC_OK) {
         const char* name = rc_name(res);
         rollback_after_pin(slot, loc.ctrl);

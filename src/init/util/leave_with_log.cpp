@@ -33,6 +33,13 @@
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
+/* 本世界（init.elf）的环境装配表：定义在 src/init/ravenfs/rfs_platform_init.cpp。
+ * 不放进 rfs_platform.h 头里是为了让三个世界各自的同名符号互不干扰
+ * （三个 TU 分别只链接进 init.elf / panic.elf / kernel.elf）。 */
+namespace rfs {
+const rfs_env_t* env();
+}
+
 bool init_leave_with_log(mmu_partition& mmio_partition,
                          uint32_t logical_processor_count)
 {
@@ -267,7 +274,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
             dump_ok = false;
         } else {
             int eres = RC_ERR_STATE;
-            ravenfs_entity_t fs(target, &eres);   // 作用域结束 = 卸载 + sync
+            ravenfs_entity_t fs(target, &eres, rfs::env());   // 作用域结束 = 卸载 + sync
             if (eres != RC_OK) {
                 init_printk("fullmemdump: RavenFS 挂载失败 res=%d", eres);
                 dump_ok = false;
