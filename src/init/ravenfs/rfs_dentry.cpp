@@ -475,14 +475,16 @@ inline bool is_invalid52(uint64_t v) { return v == invalid52; }
 /// 8K 节点缓冲（RAII；init 栈深度不可控 → 堆；惰性分配）
 struct node_slot {
     uint8_t* p = nullptr;
-    node_slot() = default;
-    ~node_slot() { delete[] p; }
+    const heap_env_t* heap = nullptr;
+    explicit node_slot(const heap_env_t* h = nullptr) : heap(h) {}
+    ~node_slot() { rfs_heap_free(heap, p); }
     node_slot(const node_slot&) = delete;
     node_slot& operator=(const node_slot&) = delete;
 
     uint8_t* get()
     {
-        if (p == nullptr) p = new uint8_t[dentry_node_bytes];
+        if (p == nullptr)
+            p = static_cast<uint8_t*>(rfs_heap_alloc(heap, dentry_node_bytes));
         return p;
     }
 };
@@ -686,7 +688,8 @@ struct dend_journal {
     uint32_t n = 0;
 
     ~dend_journal() { release(); }
-    dend_journal() = default;
+    const heap_env_t* heap = nullptr;
+    explicit dend_journal(const heap_env_t* h = nullptr) : heap(h) {}
     dend_journal(const dend_journal&) = delete;
     dend_journal& operator=(const dend_journal&) = delete;
 
@@ -697,7 +700,7 @@ struct dend_journal {
             if (e[i].blk == blk) return true;
         }
         if (n >= cap || original == nullptr) return false;
-        uint8_t* p = new uint8_t[dentry_node_bytes];
+        uint8_t* p = static_cast<uint8_t*>(rfs_heap_alloc(heap, dentry_node_bytes));
         if (p == nullptr) return false;
         __builtin_memcpy(p, original, dentry_node_bytes);
         e[n].blk  = blk;
@@ -716,7 +719,7 @@ struct dend_journal {
 
     void release()
     {
-        for (uint32_t i = 0; i < n; ++i) delete[] e[i].data;
+        for (uint32_t i = 0; i < n; ++i) rfs_heap_free(heap, e[i].data);
         n = 0;
     }
 };
@@ -765,7 +768,7 @@ int reparent_children(mount& m, const uint8_t* sib_buf, uint64_t sib_blk)
 {
     const auto* sib = reinterpret_cast<const Bptree_ddentry_inner_node_t*>(sib_buf);
     const uint16_t cnt = node_count(sib->meta);
-    node_slot cb;
+    node_slot cb(m.heap());
     uint8_t* cbuf = cb.get();
     if (cbuf == nullptr) return RC_ERR_STATE;
 
@@ -788,7 +791,7 @@ int reparent_children(mount& m, const uint8_t* sib_buf, uint64_t sib_blk)
  */
 void reparent_undo(mount& m, uint64_t sib_blk, uint64_t victim_blk)
 {
-    node_slot sb, cb;
+    node_slot sb(m.heap()), cb(m.heap());
     uint8_t* sbuf = sb.get();
     uint8_t* cbuf = cb.get();
     if (sbuf == nullptr || cbuf == nullptr) return;
@@ -839,7 +842,7 @@ int refresh_hint_chain(mount& m, dend_journal& jr, const dentry_trace& tr, const
     uint64_t cur_blk = tr.blocks[tr.depth - 1];
     uint64_t cur_max = node_max_hash(leaf_buf);
 
-    node_slot pb;
+    node_slot pb(m.heap());
     for (int level = (int)tr.depth - 2; level >= 0; --level) {
         uint8_t* pbuf = pb.get();
         if (pbuf == nullptr) return RC_ERR_STATE;
@@ -896,9 +899,9 @@ int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
     const uint64_t root_reserved = pool.blk[tr.depth];
 
     node_slot inner_bufs[dentry_max_levels];     /* 内层 victim 缓冲（叶层复用 leaf_buf） */
-    node_slot sib_slot;
-    node_slot root_slot;
-
+    for (uint32_t i = 0; i < dentry_max_levels; ++i) inner_bufs[i].heap = m.heap();
+    node_slot sib_slot(m.heap());
+    node_slot root_slot(m.heap());
     struct rep_pair {
         uint64_t sib;
         uint64_t victim;
@@ -978,7 +981,7 @@ int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
 
             /* 真旧后继的 prev 改指新叶（根叶无真后继，god :114 同语义） */
             if (!victim_is_root && !is_invalid52(old_next) && old_next != 0) {
-                node_slot xb;
+                node_slot xb(m.heap());
                 uint8_t* xbuf = xb.get();
                 if (xbuf == nullptr) return fail(RC_ERR_STATE, false);
                 const int xrc = read_node(m, old_next, xbuf, nullptr);
@@ -1114,7 +1117,7 @@ int resolve_dir(mount& m, const parsed_path& pp, dir_ref* dir)
     for (uint32_t i = 0; i < pp.dir_len; ++i) comp[i] = pp.dir[i];
     comp[pp.dir_len] = '\0';
 
-    node_slot nb;
+    node_slot nb(m.heap());
     uint8_t* buf = nb.get();
     if (buf == nullptr) return RC_ERR_STATE;
 
@@ -1132,8 +1135,8 @@ int resolve_dir(mount& m, const parsed_path& pp, dir_ref* dir)
 
     const auto* din = reinterpret_cast<const raven_dir_Inode_t*>(&in);
     if (din->name_data_ctl != RFS_ND_CTL_INACTIVE) {
-        rfs::platform_log("rfs_dentry: 子目录 %s 带名字数据面，"
-                          "trimmed 不支持在其下解析长名", comp);
+        rfs_log(m.env, LOG_LEVEL_WARNING,
+                "rfs_dentry: 子目录 %s 带名字数据面，trimmed 不支持在其下解析长名", comp);
         return RC_ERR_NOT_SUPPORTED;
     }
     if (in.data_root == PTR_INVALID) return RC_ERR_STATE;
@@ -1160,7 +1163,7 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino)
     rc = resolve_dir(m, pp, &dir);
     if (rc != RC_OK) return rc;
 
-    node_slot nb;
+    node_slot nb(m.heap());
     uint8_t* buf = nb.get();
     if (buf == nullptr) return RC_ERR_STATE;
 
@@ -1207,7 +1210,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     if (rc != RC_OK) return rc;
 
     /* ── 1. 走到目标叶并做零副作用拒绝：重名 ── */
-    node_slot nb;
+    node_slot nb(m.heap());
     uint8_t* buf = nb.get();
     if (buf == nullptr) return RC_ERR_STATE;
 
@@ -1244,7 +1247,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
     inode.data_root = PTR_INVALID;                       /* inline 空文件 */
     /* 创建时间戳：三者同刻（POSIX 惯例）。不写就是 1970-01-01，
      * 宿主打捞日志时无法区分哪份是哪次——见 rfs_internal.h 的 inode_touch_*。 */
-    inode_touch_create(inode);
+    inode_touch_create(inode, m.env);
     if (!inode_write(m, ino, inode)) {
         (void)m.fr_alloc_.free_inode(ino);               /* 回滚：槽位归还 */
         return RC_ERR_IO;
@@ -1252,7 +1255,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino)
 
     /* ── 4. 叶内插入（先在栈/堆缓冲改，落盘前失败无残留）+ 提交 ── */
     const uint64_t hash = dentry_name_hash(name);
-    dend_journal jr;
+    dend_journal jr(m.heap());
     if (!jr.record(tr.blocks[leaf_level], buf)) {        /* 原貌先入账（回滚用） */
         (void)m.fr_alloc_.free_inode(ino);
         return RC_ERR_STATE;
@@ -1338,7 +1341,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
     if (rc != RC_OK) return rc;
 
     /* ── 1. 走叶 + 重名拒绝（零副作用） ── */
-    node_slot nb;
+    node_slot nb(m.heap());
     uint8_t* buf = nb.get();
     if (buf == nullptr) return RC_ERR_STATE;
 
@@ -1367,7 +1370,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
         return rc;
     }
 
-    node_slot leaf_slot;
+    node_slot leaf_slot(m.heap());
     uint8_t* lbuf = leaf_slot.get();
     if (lbuf == nullptr) {
         (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
@@ -1396,7 +1399,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
     RFS_MODE_XATTR_SET(in.mode_xattr, 0744, RFS_XATTR_NONE);
     in.size      = 0;
     in.data_root = root_blk;                              /* dir 视图：ddentry 树根 */
-    inode_touch_create(in);
+    inode_touch_create(in, m.env);
     {
         auto* d = reinterpret_cast<raven_dir_Inode_t*>(&in);
         d->name_data_ctl               = RFS_ND_CTL_INACTIVE;
@@ -1440,7 +1443,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
 
     auto* leaf = reinterpret_cast<Bptree_ddentry_leaf_node_t*>(buf);
     const uint64_t hash = dentry_name_hash(name);
-    dend_journal jr;
+    dend_journal jr(m.heap());
     if (!jr.record(tr.blocks[leaf_level], buf)) return fail_after_dir(RC_ERR_STATE);
 
     leaf_insert_entry(leaf, count, tr.child_idx[leaf_level], hash, ino, name, name_len);
@@ -1466,7 +1469,7 @@ int dentry_tree_depth(mount& m, uint32_t* out_depth)
     if (!m.mounted) return RC_ERR_STATE;
 
     uint64_t cur = m.g.root_dentry_blk;
-    node_slot nb;
+    node_slot nb(m.heap());
     for (uint32_t level = 1; level <= dentry_max_levels; ++level) {
         uint8_t* buf = nb.get();
         if (buf == nullptr) return RC_ERR_STATE;
@@ -1566,7 +1569,7 @@ int stats_node(mount& m, uint64_t blk, uint32_t level, uint64_t parent, bool is_
     if (level >= dentry_max_levels) return RC_ERR_STATE;
     if (++ws->visited > 20000) return RC_ERR_STATE;
 
-    node_slot nb;
+    node_slot nb(m.heap());
     uint8_t* buf = nb.get();
     if (buf == nullptr) return RC_ERR_STATE;
 

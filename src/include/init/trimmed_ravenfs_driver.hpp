@@ -67,6 +67,7 @@
  */
 #include <stdint.h>
 #include "core_hardwares/block_device.h"
+#include "init/ravenfs/rfs_env.h"
 #include "lib/Ktemplats.h"
 #include <ravenfs/rc.hpp>
 #include <ravenfs/disk_struct_v2.0.h>
@@ -85,8 +86,11 @@ public:
      *
      * @param dev  借入的块设备；生命周期必须覆盖本对象。
      * @param res  0 = 成功；正数 = RC_ERR_*；可为 nullptr。
+     * @param env  环境装配（日志 / 墙钟 / 页框 / 物理窗 / 堆），借入；
+     *             生命周期必须覆盖本对象。默认 nullptr = 迁移期的旧形态
+     *             （仍走 rfs_platform.h 的自由函数），见 rfs_env.h「接线条款」。
      */
-    ravenfs_entity_t(blk::device* dev, int* res);
+    ravenfs_entity_t(blk::device* dev, int* res, const rfs_env_t* env = nullptr);
 
     /**
      * 析构 = 卸载。
@@ -213,6 +217,7 @@ private:
     }
 
     blk::device*      dev_ = nullptr;  /* 借入 */
+    const rfs_env_t*  env_ = nullptr;  /* 借入；env_properties.h 那包能力，见 rfs_env.h */
     rfs::mount*       mnt_ = nullptr;  /* 本移植的内部挂载态（定义在 rfs_internal.h） */
     Ktemplats::RBTree<file_t, file_ino_cmp> files_;
 };

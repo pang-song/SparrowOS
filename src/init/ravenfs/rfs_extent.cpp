@@ -28,7 +28,7 @@
  *      直接调用方（宿主单测/无句柄场景）退回立即 free，与 W5 的 sup==nullptr
  *      同口径。
  *   3. **节点缓冲走堆**：init 栈深度不可控（W2 审核已记 4K 栈缓冲的依赖），
- *      8K 节点缓冲一律 `new uint8_t[8192]` + RAII，退出即还。
+ *      8K 节点缓冲一律走注入的堆（rfs_heap_alloc）+ RAII，退出即还。
  *
  * W7.5（inode 数据面映射树复用）：同一套轮子按 `bptree_kind` 服务两种盘上映射面
  *   （普通文件区段树 / 全局 inode 数据面），差别只有 256-bit 魔数（magics.h）；
@@ -94,8 +94,10 @@ inline uint64_t min_u64(uint64_t a, uint64_t b) { return (a < b) ? a : b; }
 /// 8K 节点缓冲（RAII；init 栈深度不可控 → 堆）
 struct node_mem {
     uint8_t* p = nullptr;
-    node_mem() : p(new uint8_t[extent_node_bytes]) {}
-    ~node_mem() { delete[] p; }
+    const heap_env_t* heap = nullptr;
+    explicit node_mem(const heap_env_t* h)
+        : p(static_cast<uint8_t*>(rfs_heap_alloc(h, extent_node_bytes))), heap(h) {}
+    ~node_mem() { rfs_heap_free(heap, p); }
     node_mem(const node_mem&) = delete;
     node_mem& operator=(const node_mem&) = delete;
     bool ok() const { return p != nullptr; }
@@ -177,7 +179,7 @@ int node_free(mount& m, uint64_t blk) { return m.blk_alloc_.free_run(blk, extent
 int refresh_key_chain(mount& m, bptree_kind kind, uint64_t blk)
 {
     uint64_t cur = blk;
-    node_mem cb, pb;
+    node_mem cb(m.heap()), pb(m.heap());
     if (!cb.ok() || !pb.ok()) return RC_ERR_STATE;
 
     for (int hop = 0; hop < 64; ++hop) {
@@ -225,7 +227,7 @@ struct split_result {
 split_result leaf_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_t prealloc_blk)
 {
     split_result res;
-    node_mem vb, nb;
+    node_mem vb(m.heap()), nb(m.heap());
     if (!vb.ok() || !nb.ok()) { res.rc = RC_ERR_STATE; return res; }
 
     res.rc = read_node(m, kind, victim_blk, vb.data(), nullptr);
@@ -260,7 +262,7 @@ split_result leaf_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_
     if (!m.io_.write_piece(victim_blk, vb.data())) { res.rc = RC_ERR_IO; return res; }
 
     if (!victim_is_root && !is_invalid52(old_next)) {
-        node_mem xb;
+        node_mem xb(m.heap());
         if (!xb.ok()) { res.rc = RC_ERR_STATE; return res; }
         res.rc = read_node(m, kind, old_next, xb.data(), nullptr);
         if (res.rc != RC_OK) return res;
@@ -279,7 +281,7 @@ split_result leaf_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_
 split_result inner_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_t prealloc_blk)
 {
     split_result res;
-    node_mem vb, nb;
+    node_mem vb(m.heap()), nb(m.heap());
     if (!vb.ok() || !nb.ok()) { res.rc = RC_ERR_STATE; return res; }
 
     res.rc = read_node(m, kind, victim_blk, vb.data(), nullptr);
@@ -310,7 +312,7 @@ split_result inner_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64
     for (uint16_t i = 0; i < copy_count; ++i) {
         const uint64_t child = RFS_PTR_ADDR(ni->extents[i].sub_node_ptr);
         if (is_invalid52(child)) { res.rc = RC_ERR_STATE; return res; }
-        node_mem cb;
+        node_mem cb(m.heap());
         if (!cb.ok()) { res.rc = RC_ERR_STATE; return res; }
         res.rc = read_node(m, kind, child, cb.data(), nullptr);
         if (res.rc != RC_OK) return res;
@@ -335,7 +337,7 @@ int apply_parent_split(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t
     if (parent_split == nullptr) return RC_ERR_STATE;
     *parent_split = false;
 
-    node_mem pb, hb;
+    node_mem pb(m.heap()), hb(m.heap());
     if (!pb.ok() || !hb.ok()) return RC_ERR_STATE;
     int rc = read_node(m, kind, parent_blk, pb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -371,7 +373,7 @@ int new_root_inner(mount& m, bptree_kind kind, uint64_t low_blk, uint64_t low_ke
                    uint64_t owner_ino, uint64_t* root_blk, uint64_t prealloc_blk)
 {
     if (root_blk == nullptr) return RC_ERR_STATE;
-    node_mem rb, hb;
+    node_mem rb(m.heap()), hb(m.heap());
     if (!rb.ok() || !hb.ok()) return RC_ERR_STATE;
 
     __builtin_memset(rb.data(), 0, extent_node_bytes);
@@ -390,7 +392,7 @@ int new_root_inner(mount& m, bptree_kind kind, uint64_t low_blk, uint64_t low_ke
     RFS_PTR_SET_FREE(nr->extents[1].sub_node_ptr, 0);
 
     /* 两子去 root 标志、父指新根 */
-    node_mem cb;
+    node_mem cb(m.heap());
     if (!cb.ok()) return RC_ERR_STATE;
     rc = read_node(m, kind, low_blk, cb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -438,7 +440,7 @@ int split_cascade(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_tr
         int guard = 0;
         while (parent_split) {
             if (++guard > 64) return RC_ERR_STATE;
-            node_mem pn;
+            node_mem pn(m.heap());
             if (!pn.ok()) return RC_ERR_STATE;
             rc = read_node(m, kind, cur_parent, pn.data(), nullptr);
             if (rc != RC_OK) return rc;
@@ -460,7 +462,7 @@ int split_cascade(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_tr
             }
             if (is_invalid52(grand)) return RC_ERR_STATE;
 
-            node_mem gb;
+            node_mem gb(m.heap());
             if (!gb.ok()) return RC_ERR_STATE;
             rc = read_node(m, kind, grand, gb.data(), nullptr);
             if (rc != RC_OK) return rc;
@@ -502,7 +504,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
     (void)owner_ino;      /* 根收缩由 balance_from 收尾，本函数不碰 inode */
     (void)root_blk;
 
-    node_mem pb, cb, nb;
+    node_mem pb(m.heap()), cb(m.heap()), nb(m.heap());
     if (!pb.ok() || !cb.ok() || !nb.ok()) return RC_ERR_STATE;
 
     int rc = read_node(m, kind, parent_blk, pb.data(), nullptr);
@@ -542,7 +544,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
         for (uint16_t i = 0; i < cnt; ++i) {
             const uint64_t cblk = RFS_PTR_ADDR(node->extents[i].sub_node_ptr);
             if (is_invalid52(cblk)) return RC_ERR_STATE;
-            node_mem xb;
+            node_mem xb(m.heap());
             if (!xb.ok()) return RC_ERR_STATE;
             int r = read_node(m, kind, cblk, xb.data(), nullptr);
             if (r != RC_OK) return r;
@@ -588,7 +590,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                 RFS_PTR_SET_ADDR(child->meta.ptrs[2], RFS_PTR_ADDR(neighbor->meta.ptrs[2]));
                 const uint64_t next_blk = RFS_PTR_ADDR(neighbor->meta.ptrs[2]);
                 if (!is_invalid52(next_blk)) {
-                    node_mem xb;
+                    node_mem xb(m.heap());
                     if (!xb.ok()) return RC_ERR_STATE;
                     rc = read_node(m, kind, next_blk, xb.data(), nullptr);
                     if (rc != RC_OK) return rc;
@@ -605,7 +607,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                 RFS_PTR_SET_ADDR(child->meta.ptrs[1], RFS_PTR_ADDR(neighbor->meta.ptrs[1]));
                 const uint64_t prev_blk = RFS_PTR_ADDR(neighbor->meta.ptrs[1]);
                 if (!is_invalid52(prev_blk)) {
-                    node_mem xb;
+                    node_mem xb(m.heap());
                     if (!xb.ok()) return RC_ERR_STATE;
                     rc = read_node(m, kind, prev_blk, xb.data(), nullptr);
                     if (rc != RC_OK) return rc;
@@ -651,7 +653,8 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
             reinterpret_cast<Bptree_extent_inner_node_t*>(cb.data());
         Bptree_extent_inner_node_t* neighbor =
             reinterpret_cast<Bptree_extent_inner_node_t*>(nb.data());
-        extent_hint_t* merged = new extent_hint_t[(uint64_t)total];
+        extent_hint_t* merged = static_cast<extent_hint_t*>(
+            rfs_heap_alloc(m.heap(), (uint64_t)total * sizeof(extent_hint_t)));
         if (merged == nullptr) return RC_ERR_STATE;
         if (idx == 0) {
             __builtin_memcpy(merged, child->extents,
@@ -679,7 +682,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
             RFS_PP_SET_COUNT(neighbor->meta.parent_ptr, left_count);
             RFS_PP_SET_COUNT(child->meta.parent_ptr, right_count);
         }
-        delete[] merged;
+        rfs_heap_free(m.heap(), merged);
         rc = reparent_children(child, child_blk,
                                (uint16_t)RFS_PP_COUNT(child->meta.parent_ptr));
         if (rc != RC_OK) return rc;
@@ -693,7 +696,8 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
             reinterpret_cast<Bptree_extent_leaf_node_t*>(cb.data());
         Bptree_extent_leaf_node_t* neighbor =
             reinterpret_cast<Bptree_extent_leaf_node_t*>(nb.data());
-        extent_t* merged = new extent_t[(uint64_t)total];
+        extent_t* merged = static_cast<extent_t*>(
+            rfs_heap_alloc(m.heap(), (uint64_t)total * sizeof(extent_t)));
         if (merged == nullptr) return RC_ERR_STATE;
         if (idx == 0) {
             __builtin_memcpy(merged, child->extents, (uint64_t)child_count * sizeof(extent_t));
@@ -715,7 +719,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
             RFS_PP_SET_COUNT(neighbor->meta.parent_ptr, left_count);
             RFS_PP_SET_COUNT(child->meta.parent_ptr, right_count);
         }
-        delete[] merged;
+        rfs_heap_free(m.heap(), merged);
         if (!m.io_.write_piece(child_blk, cb.data())) return RC_ERR_IO;
         if (!m.io_.write_piece(neighbor_blk, nb.data())) return RC_ERR_IO;
     }
@@ -734,7 +738,7 @@ int root_shrink(mount& m, bptree_kind kind, uint64_t* root_blk, uint64_t owner_i
     if (root_blk == nullptr) return RC_ERR_STATE;
     const uint64_t old_root = *root_blk;
 
-    node_mem rb, cb;
+    node_mem rb(m.heap()), cb(m.heap());
     if (!rb.ok() || !cb.ok()) return RC_ERR_STATE;
     int rc = read_node(m, kind, old_root, rb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -778,7 +782,7 @@ int root_shrink(mount& m, bptree_kind kind, uint64_t* root_blk, uint64_t owner_i
 int balance_from(mount& m, bptree_kind kind, uint64_t child_blk, uint64_t owner_ino, uint64_t* root_blk)
 {
     uint64_t cur = child_blk;
-    node_mem cb, pb, rb;
+    node_mem cb(m.heap()), pb(m.heap()), rb(m.heap());
     if (!cb.ok() || !pb.ok() || !rb.ok()) return RC_ERR_STATE;
 
     for (int hop = 0; hop < 64; ++hop) {
@@ -843,7 +847,7 @@ int balance_from(mount& m, bptree_kind kind, uint64_t child_blk, uint64_t owner_
 int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_t owner_ino,
                           uint64_t* root_blk)
 {
-    node_mem lb, xb;
+    node_mem lb(m.heap()), xb(m.heap());
     if (!lb.ok() || !xb.ok()) return RC_ERR_STATE;
     int rc = read_node(m, kind, leaf_blk, lb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -898,7 +902,7 @@ int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_
 int merge_prev_leaf_last(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_t& ext,
                          uint64_t owner_ino, uint64_t* root_blk)
 {
-    node_mem lb, pb;
+    node_mem lb(m.heap()), pb(m.heap());
     if (!lb.ok() || !pb.ok()) return RC_ERR_STATE;
     int rc = read_node(m, kind, leaf_blk, lb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -936,15 +940,18 @@ struct u64vec {
     uint64_t* v = nullptr;
     uint32_t  n = 0;
     uint32_t  cap = 0;
-    ~u64vec() { delete[] v; }
+    const heap_env_t* heap = nullptr;
+    explicit u64vec(const heap_env_t* h) : heap(h) {}
+    ~u64vec() { rfs_heap_free(heap, v); }
     bool push(uint64_t x)
     {
         if (n == cap) {
             const uint32_t nc = (cap == 0) ? 16 : (cap * 2);
-            uint64_t* nv = new uint64_t[nc];
+            uint64_t* nv = static_cast<uint64_t*>(
+                rfs_heap_alloc(heap, (uint64_t)nc * sizeof(uint64_t)));
             if (nv == nullptr) return false;
             for (uint32_t i = 0; i < n; ++i) nv[i] = v[i];
-            delete[] v;
+            rfs_heap_free(heap, v);
             v = nv;
             cap = nc;
         }
@@ -971,7 +978,7 @@ struct u64vec {
 int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, u64vec* layers)
 {
     if (leaves == nullptr || layers == nullptr) return RC_ERR_STATE;
-    node_mem buf;
+    node_mem buf(m.heap());
     if (!buf.ok()) return RC_ERR_STATE;
 
     /* 最左叶：根沿 extents[0] 下钻 */
@@ -1007,7 +1014,7 @@ int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, 
     /* 逐层去重 + 展开祖先；layers 累积**每一层**的节点块（含根） */
     layers->sort_unique();
 
-    u64vec level;                     /* 当前层 */
+    u64vec level(m.heap());            /* 当前层 */
     for (uint32_t i = 0; i < layers->n; ++i) {
         if (!level.push(layers->v[i])) return RC_ERR_STATE;
     }
@@ -1018,7 +1025,7 @@ int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, 
         for (uint32_t i = 0; i < level.n; ++i) {
             if (!layers->push(level.v[i])) return RC_ERR_STATE;   /* 记本层 */
         }
-        u64vec next;
+        u64vec next(m.heap());
         saw_root = false;
         for (uint32_t i = 0; i < level.n; ++i) {
             int rc = read_node(m, kind, level.v[i], buf.data(), nullptr);
@@ -1051,7 +1058,7 @@ int extent_new_root_leaf(mount& m, uint64_t owner_ino, uint64_t* root_blk, bptre
     int rc = node_alloc(m, &blk);
     if (rc != RC_OK) return rc;
 
-    node_mem buf;
+    node_mem buf(m.heap());
     if (!buf.ok()) { (void)node_free(m, blk); return RC_ERR_STATE; }
     node_meta_init(kind, buf.data(), 0, false, true, owner_ino);
     Bptree_meta_t* meta = reinterpret_cast<Bptree_meta_t*>(buf.data());
@@ -1071,7 +1078,7 @@ int extent_walk(mount& m, uint64_t root_blk, uint64_t lblk, extent_trace* tr, bp
     if (tr == nullptr) return RC_ERR_STATE;
     tr->depth = 0;
     tr->leaf_hit = false;
-    node_mem buf;
+    node_mem buf(m.heap());
     if (!buf.ok()) return RC_ERR_STATE;
 
     uint64_t cur = root_blk;
@@ -1129,7 +1136,7 @@ int extent_lookup(mount& m, uint64_t root_blk, uint64_t lblk, uint64_t* phys, bp
     if (rc != RC_OK) return rc;
     if (!tr.leaf_hit) return RC_ERR_NOT_FOUND;
 
-    node_mem lb;
+    node_mem lb(m.heap());
     if (!lb.ok()) return RC_ERR_STATE;
     rc = read_node(m, kind, tr.blocks[tr.depth - 1], lb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -1157,7 +1164,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
     const uint64_t leaf_blk = tr.blocks[tr.depth - 1];
     const uint16_t glb = tr.child_idx[tr.depth - 1];
 
-    node_mem lb;
+    node_mem lb(m.heap());
     if (!lb.ok()) return RC_ERR_STATE;
     rc = read_node(m, kind, leaf_blk, lb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -1196,7 +1203,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
     if (!L && !R && pos == count && !RFS_PP_IS_ROOT(leaf->meta.parent_ptr)) {
         const uint64_t next_blk = RFS_PTR_ADDR(leaf->meta.ptrs[2]);
         if (!is_invalid52(next_blk)) {
-            node_mem xb;
+            node_mem xb(m.heap());
             if (!xb.ok()) return RC_ERR_STATE;
             rc = read_node(m, kind, next_blk, xb.data(), nullptr);
             if (rc != RC_OK) return rc;
@@ -1329,7 +1336,7 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
     const uint64_t leaf_blk = tr.blocks[tr.depth - 1];
     const uint16_t glb = tr.child_idx[tr.depth - 1];
 
-    node_mem lb;
+    node_mem lb(m.heap());
     if (!lb.ok()) return RC_ERR_STATE;
     rc = read_node(m, kind, leaf_blk, lb.data(), nullptr);
     if (rc != RC_OK) return rc;
@@ -1432,11 +1439,11 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
 int extent_release_tree(mount& m, uint64_t root_blk, uint64_t owner_ino, bptree_kind kind)
 {
     if (is_invalid52(root_blk)) return RC_ERR_STATE;
-    u64vec leaves, layers;
+    u64vec leaves(m.heap()), layers(m.heap());
     int rc = collect_tree(m, kind, root_blk, &leaves, &layers);
     if (rc != RC_OK) return rc;
 
-    node_mem buf;
+    node_mem buf(m.heap());
     if (!buf.ok()) return RC_ERR_STATE;
 
     /* 数据区间：逐叶逐记录挂账（inode 提交后 free） */
@@ -1466,7 +1473,7 @@ int extent_release_tree_nodes(mount& m, uint64_t root_blk, uint64_t owner_ino,
                               bptree_kind kind)
 {
     if (is_invalid52(root_blk)) return RC_ERR_STATE;
-    u64vec leaves, layers;
+    u64vec leaves(m.heap()), layers(m.heap());
     int rc = collect_tree(m, kind, root_blk, &leaves, &layers);
     if (rc != RC_OK) return rc;
     for (uint32_t i = 0; i < leaves.n; ++i) {
@@ -1481,7 +1488,7 @@ int extent_release_tree_nodes(mount& m, uint64_t root_blk, uint64_t owner_ino,
 int extent_discard_tree(mount& m, uint64_t root_blk, bptree_kind kind)
 {
     if (is_invalid52(root_blk)) return RC_ERR_STATE;
-    u64vec leaves, layers;
+    u64vec leaves(m.heap()), layers(m.heap());
     int rc = collect_tree(m, kind, root_blk, &leaves, &layers);
     if (rc != RC_OK) return rc;
 
@@ -1495,12 +1502,18 @@ int extent_discard_tree(mount& m, uint64_t root_blk, bptree_kind kind)
  * ════════════════════════════════════════════════════════════════ */
 extent_scan::~extent_scan()
 {
-    delete[] buf_;
+    rfs_heap_free(heap_, buf_);
     buf_ = nullptr;
 }
 
 int extent_scan::begin(mount& m, uint64_t root_blk, uint64_t from_lblk, bptree_kind kind)
 {
+    /* 复用同一个 scan 对象跨世界时，旧缓冲必须按**旧的**堆归还。 */
+    if (heap_ != m.heap()) {
+        rfs_heap_free(heap_, buf_);
+        buf_ = nullptr;
+    }
+    heap_ = m.heap();
     leaf_ = root_blk;
     idx_ = 0;
     count_ = 0;
@@ -1525,7 +1538,7 @@ int extent_scan::next(mount& m, extent_t* out)
     if (end_) return 0;
 
     if (buf_ == nullptr) {
-        buf_ = new uint8_t[extent_node_bytes];
+        buf_ = static_cast<uint8_t*>(rfs_heap_alloc(heap_, extent_node_bytes));
         if (buf_ == nullptr) return -RC_ERR_STATE;
     }
     for (;;) {

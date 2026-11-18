@@ -58,8 +58,8 @@ bool blk_allocator::init(mount* m)
      * 归还的元数据空洞永久钉死（inode 平面尾后面紧跟 dentry 根时尤其明显）。 */
     const uint64_t floor = (m->g.inode_plane_end != 0) ? m->g.inode_plane_end : 1;
     uint64_t ds = floor;
-    const uint64_t fr_end = m->fr_alloc_.region_base() + m->fr_alloc_.region_blocks();
-    if (fr_end > ds) ds = fr_end;                /* 当前 fr 区：扫描起点保守上界 */
+    /* 实验（memdump 压测发现）：不再把当前 fr 快照区计入扫描起点。
+     * 它由位图标 used 保护，是可搬迁区；计入后 free 空间会被钉在 fr 之下。 */
     if (ds < m->g.root_dentry_blk + 2) ds = m->g.root_dentry_blk + 2;
     if (ds >= m->g.bitmap_start) return false;   /* 几何自相矛盾：结构区吃光数据区 */
 
@@ -78,7 +78,9 @@ void blk_allocator::shutdown()
          * 的双引用风险，与 §5.1「只允许泄漏」纪律相悖——能落则落，失败只泄漏。 */
         (void)sync();
     }
-    platform_dma_free(win_mem_);
+    /* 归还窗口页：用**分配它时**的 env（m_ 可能已经被清空，
+     * 但 free 必须落在同一个页框池上）——m_ 为 nullptr 时只能退回旧路径。 */
+    rfs_dma_free((m_ != nullptr) ? m_->env : nullptr, win_mem_);
     win_mem_    = dma_mem{};
     win_        = nullptr;
     win_idx_    = 0;
@@ -102,7 +104,7 @@ bool blk_allocator::load_window(uint64_t win)
         dirty_ = false;
     }
     if (!win_mem_.valid()) {   /* 惰性拿窗口页：恰好 1 页 */
-        if (!platform_dma_alloc(bitmap_window_bytes, 4096, &win_mem_)) return false;
+        if (!rfs_dma_alloc(m_->env, bitmap_window_bytes, 4096, &win_mem_)) return false;
         win_ = static_cast<uint8_t*>(win_mem_.va);
     }
     if (!m_->io_.read_block(m_->g.bitmap_start + win, win_)) return false;
@@ -481,44 +483,49 @@ int fr_allocator::load(mount* m)
         h.magic[1] != INODE_DATA_FR_SNAPSHOT_MAGIC2 ||
         h.magic[2] != INODE_DATA_FR_SNAPSHOT_MAGIC3 ||
         h.magic[3] != INODE_DATA_FR_SNAPSHOT_MAGIC4) {
-        platform_log("ravenfs: fr snapshot magic mismatch at block=%lu",
-                     (unsigned long)base);
+        rfs_log(m->env, LOG_LEVEL_ERROR,
+                "ravenfs: fr snapshot magic mismatch at block=%lu",
+                (unsigned long)base);
         return RC_ERR_MAGIC;
     }
     /* 条目数与 SB 交叉校验（盘侧契约：hdr.entry_count == SB.inode_data_fr_count） */
     if (h.entry_count != RFS_IDP_FR_COUNT(m->sb.inode_data_fr_count)) {
-        platform_log("ravenfs: fr entry_count=%lu ≠ SB.inode_data_fr_count=%lu",
-                     (unsigned long)h.entry_count,
-                     (unsigned long)RFS_IDP_FR_COUNT(m->sb.inode_data_fr_count));
+        rfs_log(m->env, LOG_LEVEL_ERROR,
+                "ravenfs: fr entry_count=%lu ≠ SB.inode_data_fr_count=%lu",
+                (unsigned long)h.entry_count,
+                (unsigned long)RFS_IDP_FR_COUNT(m->sb.inode_data_fr_count));
         return RC_ERR_STATE;
     }
 
     /* W7.5：快照区可多块，容量由 hdr.capacity 决定；条目数必须 ≤ 容量，
      * 且整段（hdr + 全部条目）不得超出本区块数（防越界读 / 越界覆盖）。 */
     if (h.capacity < h.entry_count) {
-        platform_log("ravenfs: fr capacity=%lu < entry_count=%lu at block=%lu",
-                     (unsigned long)h.capacity, (unsigned long)h.entry_count,
-                     (unsigned long)base);
+        rfs_log(m->env, LOG_LEVEL_ERROR,
+                "ravenfs: fr capacity=%lu < entry_count=%lu at block=%lu",
+                (unsigned long)h.capacity, (unsigned long)h.entry_count,
+                (unsigned long)base);
         return RC_ERR_STATE;
     }
     const uint64_t blocks = snapshot_blocks(h.capacity);
     const uint64_t entry_bytes =
         sizeof(h) + h.entry_count * sizeof(inode_dataplane_coordinate_free_range_t);
     /* 规模防御：16MiB（4096 块）≫ 任何真实 inode 面碎片量（1M 条目）；
-     * 防「损坏的 capacity 诱导超大堆分配」——init.elf 的 operator new OOM 是
-     * __builtin_trap，不能把盘面垃圾变成停机。 */
+     * 防「损坏的 capacity 诱导超大堆分配」——堆经 env 注入，OOM 返回 NULL
+     * （可回滚），但不能把盘面垃圾变成一次 16MiB 的无谓分配。 */
     if (blocks == 0 || blocks > 4096 || blocks * fs_block_bytes < entry_bytes ||
         base + blocks > m->g.bitmap_start) {
-        platform_log("ravenfs: fr region invalid base=%lu cap=%lu blocks=%lu",
-                     (unsigned long)base, (unsigned long)h.capacity,
-                     (unsigned long)blocks);
+        rfs_log(m->env, LOG_LEVEL_ERROR,
+                "ravenfs: fr region invalid base=%lu cap=%lu blocks=%lu",
+                (unsigned long)base, (unsigned long)h.capacity,
+                (unsigned long)blocks);
         return RC_ERR_STATE;
     }
 
     /* 整段读入堆（1..N 块；1024 inode 的碎片上限 3 块 ≈ 12KB） */
-    uint8_t* buf = new uint8_t[blocks * fs_block_bytes];
+    uint8_t* buf = static_cast<uint8_t*>(
+        rfs_heap_alloc(m->heap(), (uint64_t)blocks * fs_block_bytes));
     if (buf == nullptr) return RC_ERR_STATE;
-    if (!m->io_.read_blocks(base, blocks, buf)) { delete[] buf; return RC_ERR_IO; }
+    if (!m->io_.read_blocks(base, blocks, buf)) { rfs_heap_free(m->heap(), buf); return RC_ERR_IO; }
 
     /* crc32：hdr.crc32 置零后覆盖 hdr + 全部有效条目（与盘侧 mkfs/sbinfo 同口径） */
     {
@@ -531,9 +538,10 @@ int fr_allocator::load(mount* m)
         hc.crc32 = stored;
         __builtin_memcpy(buf, &hc, sizeof(hc));        /* 原 hdr 复位 */
         if (calc != stored) {
-            platform_log("ravenfs: fr snapshot crc mismatch at block=%lu (stored=%#x calc=%#x)",
-                         (unsigned long)base, (unsigned)stored, (unsigned)calc);
-            delete[] buf;
+            rfs_log(m->env, LOG_LEVEL_ERROR,
+                    "ravenfs: fr snapshot crc mismatch at block=%lu (stored=%#x calc=%#x)",
+                    (unsigned long)base, (unsigned)stored, (unsigned)calc);
+            rfs_heap_free(m->heap(), buf);
             return RC_ERR_CRC;
         }
     }
@@ -548,9 +556,10 @@ int fr_allocator::load(mount* m)
         if (ent.len == 0) continue;
         if (ent.base == 0 || ent.base >= m->inode_count() ||
             ent.len > m->inode_count() - ent.base) {
-            platform_log("ravenfs: fr entry %lu out of range (base=%lu len=%lu)",
-                         (unsigned long)i, (unsigned long)ent.base, (unsigned long)ent.len);
-            delete[] buf;
+            rfs_log(m->env, LOG_LEVEL_ERROR,
+                    "ravenfs: fr entry %lu out of range (base=%lu len=%lu)",
+                    (unsigned long)i, (unsigned long)ent.base, (unsigned long)ent.len);
+            rfs_heap_free(m->heap(), buf);
             m_ = nullptr;
             return RC_ERR_STATE;
         }
@@ -558,8 +567,9 @@ int fr_allocator::load(mount* m)
         auto it = pos_.begin();
         while (it != pos_.end() && it->base < ent.base) ++it;
         if (it != pos_.end() && it->base < ent.base + ent.len) {      /* 与后继重叠 */
-            platform_log("ravenfs: fr entry %lu overlaps successor", (unsigned long)i);
-            delete[] buf;
+            rfs_log(m->env, LOG_LEVEL_ERROR,
+                    "ravenfs: fr entry %lu overlaps successor", (unsigned long)i);
+            rfs_heap_free(m->heap(), buf);
             m_ = nullptr;
             return RC_ERR_STATE;
         }
@@ -567,20 +577,21 @@ int fr_allocator::load(mount* m)
             auto prev = it;
             --prev;
             if (prev->base + prev->len > ent.base) {                  /* 与前驱重叠 */
-                platform_log("ravenfs: fr entry %lu overlaps predecessor", (unsigned long)i);
-                delete[] buf;
+                rfs_log(m->env, LOG_LEVEL_ERROR,
+                        "ravenfs: fr entry %lu overlaps predecessor", (unsigned long)i);
+                rfs_heap_free(m->heap(), buf);
                 m_ = nullptr;
                 return RC_ERR_STATE;
             }
         }
         if (!insert_both(ent.base, ent.len)) {
-            delete[] buf;
+            rfs_heap_free(m->heap(), buf);
             m_ = nullptr;
             return RC_ERR_STATE;
         }
         fr_free_ += ent.len;
     }
-    delete[] buf;
+    rfs_heap_free(m->heap(), buf);
 
     region_base_   = base;
     region_blocks_ = blocks;
@@ -666,7 +677,7 @@ int fr_allocator::write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint6
     /* 多块快照（W7.5）：容量不再是单块 252 条，整段缓冲必须走堆。
      * 3 块 ≈ 12KB（1024 inode 的碎片上限），不构成 init/panic 现场负担。 */
     const uint64_t bytes = blocks * fs_block_bytes;
-    uint8_t* buf = new uint8_t[bytes];
+    uint8_t* buf = static_cast<uint8_t*>(rfs_heap_alloc(m.heap(), bytes));
     if (buf == nullptr) return RC_ERR_STATE;
     __builtin_memset(buf, 0, bytes);
 
@@ -686,13 +697,13 @@ int fr_allocator::write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint6
         inode_dataplane_coordinate_free_range_t ent{it->base, it->len};
         __builtin_memcpy(buf + sizeof(h) + n * sizeof(ent), &ent, sizeof(ent));
     }
-    if (n != count) { delete[] buf; return RC_ERR_STATE; }   /* 双树失配：内部错误 */
+    if (n != count) { rfs_heap_free(m.heap(), buf); return RC_ERR_STATE; }   /* 双树失配：内部错误 */
 
     h.crc32 = crc32_compute(buf, sizeof(h) + count * sizeof(inode_dataplane_coordinate_free_range_t));
     __builtin_memcpy(buf, &h, sizeof(h));                    /* 带 crc 的 hdr 落回页首 */
 
     const bool ok = m.io_.write_blocks(base, blocks, buf);
-    delete[] buf;
+    rfs_heap_free(m.heap(), buf);
     return ok ? RC_OK : RC_ERR_IO;
 }
 

@@ -25,6 +25,7 @@
  *   finalize() 在 SB 成功换根之后调用：旧树节点挂 mount.pending_（延迟释放）。
  */
 #include <stdint.h>
+#include "init/ravenfs/rfs_env.h"
 #include "ravenfs/disk_struct_v2.0.h"   /* RFS_IDP_* 坐标宏（唯一真相源） */
 
 namespace rfs {
@@ -99,6 +100,7 @@ private:
     bool push(uint64_t lblk, uint64_t phys, uint64_t length);
     void clear();
 
+    const heap_env_t* heap_ = nullptr;  ///< 堆能力（init 时取自 mount；nullptr = 迁移期旧路径）
     ip_extent* ext_ = nullptr;      ///< lblk 升序映射表（堆，append-only）
     uint32_t   n_   = 0;
     uint32_t   cap_ = 0;

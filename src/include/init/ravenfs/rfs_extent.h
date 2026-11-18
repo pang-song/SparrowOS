@@ -151,6 +151,7 @@ private:
     uint16_t idx_    = 0;
     uint16_t count_  = 0;
     uint8_t* buf_    = nullptr;   ///< 当前叶节点副本（8K，惰性分配）
+    const heap_env_t* heap_ = nullptr;  ///< 堆能力（begin 时取自 mount；nullptr = 迁移期旧路径）
     bool     loaded_ = false;
     bool     end_    = false;
     bptree_kind kind_ = bptree_kind::file_extent;  ///< W7.5：跨 next() 保持期望种类

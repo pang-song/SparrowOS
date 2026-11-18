@@ -34,10 +34,11 @@ namespace rfs {
 bool pending_frees::grow()
 {
     const uint32_t nc = (cap_ == 0) ? 32 : (cap_ * 2);
-    pending_free* nv = new pending_free[nc];
+    pending_free* nv = static_cast<pending_free*>(
+        rfs_heap_alloc(heap_, (uint64_t)nc * sizeof(pending_free)));
     if (nv == nullptr) return false;
     for (uint32_t i = 0; i < n_; ++i) nv[i] = v_[i];
-    delete[] v_;
+    rfs_heap_free(heap_, v_);
     v_   = nv;
     cap_ = nc;
     return true;
@@ -69,7 +70,7 @@ void pending_frees::flush(mount& m, uint64_t ino)
 
 void pending_frees::drop()
 {
-    delete[] v_;
+    rfs_heap_free(heap_, v_);
     v_   = nullptr;
     n_   = 0;
     cap_ = 0;
@@ -127,8 +128,9 @@ struct seg_list {
     extent_t* v   = nullptr;
     uint32_t  n   = 0;
     uint32_t  cap = 0;
-    ~seg_list() { delete[] v; }
-    seg_list() = default;
+    const heap_env_t* heap = nullptr;
+    explicit seg_list(const heap_env_t* h) : heap(h) {}
+    ~seg_list() { rfs_heap_free(heap, v); }
     seg_list(const seg_list&) = delete;
     seg_list& operator=(const seg_list&) = delete;
 
@@ -136,10 +138,11 @@ struct seg_list {
     {
         if (n == cap) {
             const uint32_t nc = (cap == 0) ? 8 : (cap * 2);
-            extent_t* nv = new extent_t[nc];
+            extent_t* nv = static_cast<extent_t*>(
+                rfs_heap_alloc(heap, (uint64_t)nc * sizeof(extent_t)));
             if (nv == nullptr) return false;
             for (uint32_t i = 0; i < n; ++i) nv[i] = v[i];
-            delete[] v;
+            rfs_heap_free(heap, v);
             v = nv;
             cap = nc;
         }
@@ -585,7 +588,7 @@ int64_t inline_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
     int rc = extent_new_root_leaf(m, owner_ino, &root);
     if (rc != RC_OK) return -rc;
 
-    seg_list segs;
+    seg_list segs(m.heap());
     /* 写域不覆盖 block0 → 先把 inline 内容物化到 block0（god phase1/phase3 同款） */
     if (d0 >= 1) {
         rc = alloc_map_hole(m, &root, owner_ino, 0, 1, false, 0, &segs);
@@ -648,7 +651,7 @@ int64_t direct_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
         return -rc;
     }
 
-    seg_list segs;
+    seg_list segs(m.heap());
     uint64_t cur = oldceil;
     /* 先重认物理尾前缀（调用方在换 run 失败时已归还，这里重新占） */
     if (newceil > oldceil) {
@@ -711,7 +714,7 @@ int64_t extent_pwrite_dispatch(mount& m, raven_Inode_t& in, uint64_t offset,
     const uint64_t d0  = offset / fb;
     const uint64_t d1  = (end + fb - 1) / fb;
 
-    seg_list segs;
+    seg_list segs(m.heap());
     int rc = alloc_holes(m, &root, owner_ino, d0, d1, &segs);
     if (rc != RC_OK) {
         (void)rollback_segments(m, &root, owner_ino, &segs, 0);
@@ -914,21 +917,23 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
          * direct_to_extent 只把旧 direct run 按一条记录映射进树（块仍被引用：
          * 不拷贝、不 free），只为新增的洞分配块。
          * superseded 保持空：旧 run 已由树引用，调用方不得再 free（见 rfs_file.h）。 */
-        platform_log("rfs_file: tail-blocked ino=%llu old_blocks=%llu extra=%llu "
-                     "got=%llu size=%llu -> extent",
-                     (unsigned long long)owner_ino, (unsigned long long)oldceil,
-                     (unsigned long long)extra, (unsigned long long)got,
-                     (unsigned long long)in.size);
+        rfs_log(m.env, LOG_LEVEL_WARNING,
+                "rfs_file: tail-blocked ino=%llu old_blocks=%llu extra=%llu "
+                "got=%llu size=%llu -> extent",
+                (unsigned long long)owner_ino, (unsigned long long)oldceil,
+                (unsigned long long)extra, (unsigned long long)got,
+                (unsigned long long)in.size);
 
         const int64_t done = direct_to_extent(m, in, offset, user, len, newsize,
                                               owner_ino);
         if (done >= 0) {
-            platform_log("rfs_file: direct->extent ino=%llu old_blocks=%llu "
-                         "new_blocks=%llu root=%llu size=%llu",
-                         (unsigned long long)owner_ino, (unsigned long long)oldceil,
-                         (unsigned long long)ceil_blocks(in.size),
-                         (unsigned long long)in.data_root,
-                         (unsigned long long)in.size);
+            rfs_log(m.env, LOG_LEVEL_INFO,
+                    "rfs_file: direct->extent ino=%llu old_blocks=%llu "
+                    "new_blocks=%llu root=%llu size=%llu",
+                    (unsigned long long)owner_ino, (unsigned long long)oldceil,
+                    (unsigned long long)ceil_blocks(in.size),
+                    (unsigned long long)in.data_root,
+                    (unsigned long long)in.size);
         }
         return done;
     }
@@ -945,7 +950,7 @@ int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
                     uint64_t owner_ino)
 {
     const int64_t r = file_pwrite_impl(m, in, offset, buf, len, superseded, owner_ino);
-    if (r > 0) inode_touch_modify(in);
+    if (r > 0) inode_touch_modify(in, m.env);
     return r;
 }
 
@@ -1253,10 +1258,11 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
         extent_trace tr;
         rc = extent_walk(m, root, 0, &tr);
         if (rc == RC_OK && tr.depth == 1) {
-            uint8_t* lbuf = new uint8_t[extent_node_bytes];
+            uint8_t* lbuf = static_cast<uint8_t*>(
+                rfs_heap_alloc(m.heap(), extent_node_bytes));
             if (lbuf == nullptr) { in.data_root = root; return -RC_ERR_STATE; }
             if (!m.io_.read_piece(tr.blocks[0], lbuf)) {
-                delete[] lbuf;
+                rfs_heap_free(m.heap(), lbuf);
                 in.data_root = root;
                 return -RC_ERR_IO;
             }
@@ -1270,7 +1276,7 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
                     collapse_base = extent_phys_of(e0);
                 }
             }
-            delete[] lbuf;
+            rfs_heap_free(m.heap(), lbuf);
         } else if (rc != RC_OK) {
             in.data_root = root;
             return -rc;
@@ -1294,7 +1300,7 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
 int file_truncate(mount& m, raven_Inode_t& in, uint64_t new_size, uint64_t owner_ino)
 {
     const int rc = file_truncate_impl(m, in, new_size, owner_ino);
-    if (rc == 0) inode_touch_modify(in);
+    if (rc == 0) inode_touch_modify(in, m.env);
     return rc;
 }
 

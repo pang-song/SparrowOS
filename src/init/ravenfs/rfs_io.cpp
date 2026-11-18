@@ -23,16 +23,17 @@ io::~io()
     shutdown();
 }
 
-bool io::init(blk::device* dev, uint32_t lbs)
+bool io::init(mount& m, blk::device* dev, uint32_t lbs)
 {
     if (dev == nullptr) return false;
 
-    /* 幂等：重复 init 先放掉上一份 scratch，避免泄漏 */
+    /* 幂等：重复 init 先放掉上一份 scratch，避免泄漏（用**旧的** env 归还）。 */
     shutdown();
 
     dev_ = dev;
     lbs_ = (lbs != 0) ? lbs : 4096;
     world_base_lba_ = 1;   /* 挂载读 SB 后由 set_world_base_lba 覆盖 */
+    env_ = m.env;          /* 三块缓冲的归属世界（nullptr = 旧平台自由函数） */
 
     uint32_t align = dev->dma_alignment();
     if (align < 4096) align = 4096;
@@ -40,7 +41,7 @@ bool io::init(blk::device* dev, uint32_t lbs)
     /* 阶梯分配：1 MiB → 512K → 256K → 64K。free_ram_explore 要求物理连续，
      * 启动早期不一定拿得到 1 MiB；拿不到就退，绝不因此挂载失败。 */
     uint64_t want = scratch_bytes;
-    while (!platform_dma_alloc(want, align, &scratch_)) {
+    while (!rfs_dma_alloc(env_, want, align, &scratch_)) {
         if (want <= scratch_min_bytes) {
             dev_ = nullptr;
             return false;
@@ -50,36 +51,38 @@ bool io::init(blk::device* dev, uint32_t lbs)
 
     /* 暂存页 / inode 片：同样必须物理连续（DMA 可见），与卷同生命周期。
      * 一次挂载各分配一次，失败就整体回滚（调用方按 RC_ERR_IO 处理）。 */
-    if (!platform_dma_alloc(fs_block_bytes, align, &page_)) {
+    if (!rfs_dma_alloc(env_, fs_block_bytes, align, &page_)) {
         shutdown();
         return false;
     }
-    if (!platform_dma_alloc(piece_bytes, align, &piece_)) {
+    if (!rfs_dma_alloc(env_, piece_bytes, align, &piece_)) {
         shutdown();
         return false;
     }
 
-    platform_log("rfs_io: dma scratch = %lu KiB (target %lu KiB)",
-                 (unsigned long)(want >> 10),
-                 (unsigned long)(scratch_bytes >> 10));
+    rfs_log(env_, LOG_LEVEL_INFO,
+            "rfs_io: dma scratch = %lu KiB (target %lu KiB)",
+            (unsigned long)(want >> 10),
+            (unsigned long)(scratch_bytes >> 10));
     return true;
 }
 
 void io::shutdown()
 {
     if (page_.valid()) {
-        platform_dma_free(page_);
+        rfs_dma_free(env_, page_);
     }
     if (piece_.valid()) {
-        platform_dma_free(piece_);
+        rfs_dma_free(env_, piece_);
     }
     if (scratch_.valid()) {
-        platform_dma_free(scratch_);
+        rfs_dma_free(env_, scratch_);
     }
     page_ = dma_mem{};
     piece_ = dma_mem{};
     scratch_ = dma_mem{};
     dev_ = nullptr;
+    env_ = nullptr;
 }
 
 bool io::read_sb(void* dst)

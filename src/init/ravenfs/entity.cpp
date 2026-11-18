@@ -22,6 +22,8 @@
  * 句柄表 key = d_ino（Ktemplats::RBTree），表内每个 file_t 自带 256B inode 映像，
  * 不是全局元数据缓存（契约 §“句柄内持有 disk_data”）。
  */
+#include <new>   /* placement new：mount 由注入的堆交出内存 */
+
 #include "init/trimmed_ravenfs_driver.hpp"
 #include "init/ravenfs/rfs_internal.h"
 #include "init/ravenfs/rfs_dentry.h"
@@ -47,28 +49,40 @@ bool name_is_dot_or_dotdot(const char* path)
 
 } // namespace
 
-ravenfs_entity_t::ravenfs_entity_t(blk::device* dev, int* res)
+ravenfs_entity_t::ravenfs_entity_t(blk::device* dev, int* res, const rfs_env_t* env)
 {
     /* 公共契约允许 res == nullptr；内部一律用局部码兜底 */
     int local_res = RC_ERR_STATE;
     int* out = (res != nullptr) ? res : &local_res;
 
+    /* 注入校验：给了 env 就必须是整套——五张表都在、每张表的回调指针都非空。
+     * 一张半空的表比没有表更危险，调用方迟早撞到 null 函数指针。 */
+    if (env != nullptr && !rfs_env_complete(env)) {
+        *out = RC_ERR_STATE;
+        return;
+    }
+
+    env_ = env;
     dev_ = dev;
     if (dev_ == nullptr) {
         *out = RC_ERR_STATE;
         return;
     }
 
-    mnt_ = new rfs::mount();
-    if (mnt_ == nullptr) {
+    /* mount 自身经堆能力取得（env 未注入 → 退回链接期 operator new）。 */
+    void* raw = rfs_heap_alloc(env_ != nullptr ? env_->heap : nullptr,
+                               sizeof(rfs::mount));
+    if (raw == nullptr) {
         /* rc.hpp 无「无资源」专用码：拿不到堆只报内部状态异常 */
         *out = RC_ERR_STATE;
         return;
     }
+    mnt_ = new (raw) rfs::mount();
 
-    if (!mnt_->boot(dev_, out)) {
+    if (!mnt_->boot(dev_, out, env_)) {
         /* boot 失败时自身已 shutdown；这里只回收对象 */
-        delete mnt_;
+        mnt_->~mount();
+        rfs_heap_free(env_ != nullptr ? env_->heap : nullptr, raw);
         mnt_ = nullptr;
         return;
     }
@@ -96,7 +110,8 @@ ravenfs_entity_t::~ravenfs_entity_t()
 
     (void)sync();                  /* 位图 → fr（含 SB）→ flush */
 
-    delete mnt_;
+    mnt_->~mount();
+    rfs_heap_free(env_ != nullptr ? env_->heap : nullptr, mnt_);
     mnt_ = nullptr;
 }
 

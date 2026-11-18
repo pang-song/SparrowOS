@@ -45,7 +45,7 @@ inline bool phys_range_ok(uint64_t phys, uint64_t length, const geom& g)
  * ════════════════════════════════════════════════════════════════ */
 void iplane::clear()
 {
-    delete[] ext_;
+    rfs_heap_free(heap_, ext_);
     ext_ = nullptr;
     n_   = 0;
     cap_ = 0;
@@ -72,10 +72,11 @@ bool iplane::push(uint64_t lblk, uint64_t phys, uint64_t length)
 {
     if (n_ == cap_) {
         const uint32_t nc = (cap_ == 0) ? 8 : (cap_ * 2);
-        ip_extent* nv = new ip_extent[nc];
+        ip_extent* nv = static_cast<ip_extent*>(
+            rfs_heap_alloc(heap_, (uint64_t)nc * sizeof(ip_extent)));
         if (nv == nullptr) return false;
         for (uint32_t i = 0; i < n_; ++i) nv[i] = ext_[i];
-        delete[] ext_;
+        rfs_heap_free(heap_, ext_);
         ext_ = nv;
         cap_ = nc;
     }
@@ -89,6 +90,8 @@ bool iplane::push(uint64_t lblk, uint64_t phys, uint64_t length)
 int iplane::init(mount& m)
 {
     shutdown();
+
+    heap_ = m.heap();
 
     const uint64_t ctl = m.sb.inode_data_ctl;
     const uint64_t ptr = RFS_IDP_CTL_PTR(ctl);
@@ -123,16 +126,50 @@ int iplane::init(mount& m)
 
             const uint64_t phys = RFS_PTR_ADDR(e.block_base);
             /* 不变量：偶对齐 / length 偶且 > 0 / 逻辑稠密（无洞、不重叠、有序） */
-            if (e.length == 0 || (e.length & 1ULL) != 0) return RC_ERR_STATE;
-            if ((e.fblkbase & 1ULL) != 0 || (phys & 1ULL) != 0) return RC_ERR_STATE;
-            if (e.fblkbase != expect) return RC_ERR_STATE;   /* 洞 / 乱序 / 重叠 */
+            if (e.length == 0 || (e.length & 1ULL) != 0) {
+                rfs_log(m.env, LOG_LEVEL_ERROR,
+                        "ravenfs: iplane tree bad length=%llu (extent #%u)",
+                        (unsigned long long)e.length, (unsigned)n_);
+                return RC_ERR_STATE;
+            }
+            if ((e.fblkbase & 1ULL) != 0 || (phys & 1ULL) != 0) {
+                rfs_log(m.env, LOG_LEVEL_ERROR,
+                        "ravenfs: iplane tree bad align lblk=%llu phys=%llu (extent #%u)",
+                        (unsigned long long)e.fblkbase,
+                        (unsigned long long)phys, (unsigned)n_);
+                return RC_ERR_STATE;
+            }
+            if (e.fblkbase != expect) {
+                rfs_log(m.env, LOG_LEVEL_ERROR,
+                        "ravenfs: iplane tree non-dense fblk=%llu expect=%llu (extent #%u)",
+                        (unsigned long long)e.fblkbase,
+                        (unsigned long long)expect, (unsigned)n_);
+                return RC_ERR_STATE;
+            }
             if (e.fblkbase > ~0ULL - e.length) return RC_ERR_STATE;
-            if (!phys_range_ok(phys, e.length, m.g)) return RC_ERR_STATE;
-            if (n_ >= 4096) return RC_ERR_STATE;             /* 规模防御（O(n²) 物理重叠校验） */
+            if (!phys_range_ok(phys, e.length, m.g)) {
+                rfs_log(m.env, LOG_LEVEL_ERROR,
+                        "ravenfs: iplane tree phys out of range phys=%llu len=%llu (extent #%u)",
+                        (unsigned long long)phys,
+                        (unsigned long long)e.length, (unsigned)n_);
+                return RC_ERR_STATE;
+            }
+            if (n_ >= (1u << 20)) {
+                rfs_log(m.env, LOG_LEVEL_ERROR,
+                        "ravenfs: iplane tree too many extents (>%u) pieces=%llu",
+                        (unsigned)n_, (unsigned long long)pieces);
+                return RC_ERR_STATE;
+            }
             if (!push(e.fblkbase, phys, e.length)) return RC_ERR_STATE;
             expect += e.length;
         }
-        if (expect != pieces * 2ULL) return RC_ERR_STATE;    /* Σlength 必须 == pieces×2 */
+        if (expect != pieces * 2ULL) {
+            rfs_log(m.env, LOG_LEVEL_ERROR,
+                    "ravenfs: iplane tree sum=%llu != pieces*2=%llu (extents=%u)",
+                    (unsigned long long)expect,
+                    (unsigned long long)(pieces * 2ULL), (unsigned)n_);
+            return RC_ERR_STATE;
+        }
 
         /* 物理区间两两不重叠（条数很小；不排序，直接 O(n²)） */
         for (uint32_t i = 0; i < n_; ++i) {

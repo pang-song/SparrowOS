@@ -15,7 +15,9 @@
  */
 #include <stdint.h>
 #include "util/crc32.h"
+#include "abi/env_page_space.h"
 #include "init/core_hardwares/block_device.h"
+#include "init/ravenfs/rfs_env.h"
 #include "init/ravenfs/rfs_platform.h"
 #include "init/ravenfs/rfs_alloc.h"
 #include "init/ravenfs/rfs_iplane.h"
@@ -34,6 +36,146 @@ inline constexpr uint64_t inode_bytes     = 256;    ///< raven_Inode_t
  * 分配要物理连续：拿不到按 512K/256K/64K 阶梯回退（见 rfs_io.cpp::init）。 */
 inline constexpr uint64_t scratch_bytes     = 1 * 1024 * 1024;
 inline constexpr uint64_t scratch_min_bytes = 64 * 1024;
+
+struct mount;
+
+/* ════════════════════════════════════════════════════════════════
+ * 环境分派层 —— 四个平台自由函数的「env 优先」入口
+ *
+ * 语义统一：env（或其上的某张子表）为空 → 退回 rfs_platform.h 的旧自由函数，
+ * 逐字节保持迁移期行为；env 齐备 → 走世界注入的表。两条路径都能跑通，这一跳
+ * 不删兼容分支（接线条款见 rfs_env.h）。
+ *
+ * 为什么都做成 inline 小函数而不是宏：调用点要能按名传 mount 的 env，宏会把
+ * 参数求值两次；这些 helper 无状态，编译器在 env 为编译期 nullptr 时直接消掉
+ * 分支。
+ * ════════════════════════════════════════════════════════════════ */
+
+/**
+ * 日志分派。level 取 LOG_LEVEL_*（abi/env_properties.h）；旧路径的
+ * platform_log 没有级别参数，丢弃 level —— 这是"世界还没接线"时唯一可行的
+ * 保真做法（旧世界自己决定格式与出口）。
+ *
+ * varargs 转发说明：platform_log 与 log_env_t::log **都只收 `...`，没有
+ * va_list 变体**，所以这里无法 va_start/va_end 二次转发。改用 GCC 的
+ * `__builtin_va_arg_pack()`：inline helper 把调用方的参数包原样透传给下游，
+ * 零格式化、零截断、零中间缓冲（格式化仍由目标出口自己做，与直呼完全同形）。
+ * 代价：本函数**必须**被内联 —— 用 always_inline 钉死，否则大函数（如
+ * mount::boot）里 GCC 会按成本模型放弃内联并报 invalid use of va_arg_pack。
+ * 也不可用于非 GCC 编译器；本项目内核/宿主自测均为 g++，符合宪法 §1.2。
+ */
+inline __attribute__((always_inline)) void
+rfs_log(const rfs_env_t* env, uint8_t level, const char* fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+inline __attribute__((always_inline)) void
+rfs_log(const rfs_env_t* env, uint8_t level, const char* fmt, ...)
+{
+    if (env != nullptr && env->log != nullptr && env->log->log != nullptr) {
+        env->log->log(env->log->ctx, level, fmt, __builtin_va_arg_pack());
+    } else {
+        platform_log(fmt, __builtin_va_arg_pack());
+    }
+}
+
+/**
+ * 墙钟分派。env->clock->now 与 platform_time_now 同一契约（一次调用 = 一个
+ * 相干瞬间；posix_s == 0 = 本世界无墙钟），见 util/wall_clock.h。
+ * 类型对齐已静态确认：wall_clock_point_t::nanoseconds 是 uint32_t，
+ * wall_clock_env_t::now 的第三个入参正是 uint32_t*。
+ */
+inline void rfs_time_now(const rfs_env_t* env, wall_clock_point_t* out)
+{
+    if (out == nullptr) return;
+    if (env == nullptr || env->clock == nullptr || env->clock->now == nullptr) {
+        platform_time_now(out);
+        return;
+    }
+    env->clock->now(env->clock->ctx, &out->posix_s, &out->nanoseconds);
+}
+
+/**
+ * DMA 两表（page + window）是否可用 —— alloc 与 free **必须**共用这一条判据，
+ * 否则会出现「alloc 走了旧路径、free 走进 env 池」的跨池归还（同一批页被两份
+ * 账本各算一次，比泄漏更糟）。任何一项缺失都退回旧路径。
+ */
+inline bool rfs_dma_env_usable(const rfs_env_t* env)
+{
+    if (env == nullptr || env->page == nullptr || env->window == nullptr) return false;
+    if (env->page->calloc == nullptr || env->page->calloc_alignlog2 == nullptr ||
+        env->page->free == nullptr)
+        return false;
+    if (env->page->pg_size_log2 != page_space_4k::pg_size_log2) return false;
+    if (env->window->ram_va == nullptr) return false;
+    return true;
+}
+
+/**
+ * 物理连续 DMA 缓冲分派。env 路径 = page（页框 PA）+ window（PA→VA）两张表
+ * 拼出 dma_mem，与 platform_dma_alloc 的输出结构完全同形。
+ *
+ * 清零：用 calloc 族而不是 alloc —— 旧 platform_dma_alloc 在返回前就把整段
+ * 写 0（三世界 8 份实现一致），调用方也依赖这一点（例如网卡 RMON 页靠全零
+ * 做受控回退）。这里必须逐字节对齐旧行为；省掉那次清零是单独一跳的优化。
+ *
+ * 对齐：align 由设备 dma_alignment 决定，必须尊重（否则设备收到不合规 PA）。
+ * 因此 calloc 也走 _alignlog2 变体，align_ppn 就是 page_space_4k 换算出的
+ * ppn 坐标对齐；align_ppn == 0（4K 对齐）时退回普通 calloc。
+ *
+ * 页框大小守卫见 rfs_dma_env_usable：page_space_4k 的 to_pa / page_count 是
+ * 编译期常量口径，世界若给的不是 4K 页框，换算会整段错位 —— 退回旧路径。
+ */
+inline bool rfs_dma_alloc(const rfs_env_t* env, uint64_t bytes, uint32_t align,
+                          dma_mem* out)
+{
+    if (out == nullptr) return false;
+    *out = dma_mem{};
+
+    if (!rfs_dma_env_usable(env)) {
+        return platform_dma_alloc(bytes, align, out);
+    }
+    if (bytes == 0) return false;
+
+    const uint64_t pages     = page_space_4k::page_count(bytes);
+    const uint8_t  align_ppn = page_space_4k::align_ppn_log2(align);
+    if (pages == 0) return false;
+
+    const uint64_t ppn = (align_ppn == 0)
+                             ? env->page->calloc(env->page->ctx, pages)
+                             : env->page->calloc_alignlog2(env->page->ctx, pages,
+                                                           align_ppn);
+    if (!page_space_4k::valid(ppn)) return false;
+
+    const uint64_t pa = page_space_4k::to_pa(ppn);
+    void* va = env->window->ram_va(env->window->ctx, pa);
+    if (va == nullptr) {
+        /* 拿不到 VA 的页框无人能用：立刻归还，别把它记成一次泄漏 */
+        env->page->free(env->page->ctx, ppn, pages);
+        return false;
+    }
+
+    out->va    = va;
+    out->pa    = pa;
+    out->bytes = page_space_4k::bytes_of(pages);
+    return true;
+}
+
+/// 归还 rfs_dma_alloc 的结果；无效值（va == nullptr）no-op，与旧路径同语义。
+inline void rfs_dma_free(const rfs_env_t* env, dma_mem m)
+{
+    if (!m.valid()) return;
+
+    /* 判据与 rfs_dma_alloc 共用 rfs_dma_env_usable：不可用时那块内存就是
+     * platform_dma_alloc 给的，只能还给 platform。 */
+    if (!rfs_dma_env_usable(env)) {
+        platform_dma_free(m);
+        return;
+    }
+
+    const uint64_t pages = m.bytes >> page_space_4k::pg_size_log2;
+    if (pages == 0) return;
+    env->page->free(env->page->ctx, m.pa >> page_space_4k::pg_size_log2, pages);
+}
 
 /// 从 SB 推导出的几何。所有块号都是 FS_block 坐标（0 = SB 之后第一块）。
 struct geom {
@@ -79,7 +221,15 @@ public:
     io(const io&) = delete;
     io& operator=(const io&) = delete;
 
-    bool init(blk::device* dev, uint32_t lbs);
+    /**
+     * 绑定设备并分配三块常驻 DMA 暂存（scratch / page / piece）。
+     *
+     * @param m   mount 本体的前身：只用它的 env（env == nullptr = 迁移期旧路径，
+     *            三块缓冲仍走 platform_dma_alloc）。
+     * @param dev 借入的块设备；失败时内部已回滚并把 dev_ 置空。
+     * @param lbs 设备逻辑块大小；0 按 4096 处理。
+     */
+    bool init(mount& m, blk::device* dev, uint32_t lbs);
     void shutdown();
 
     /// 挂载读 SB 后才知道 world_base_lba；之前只允许 read_sb / read_lba。
@@ -129,9 +279,11 @@ private:
     dma_mem      piece_{};    ///< 8K inode 片暂存（DMA）
     uint32_t     lbs_ = 4096;
     uint64_t     world_base_lba_ = 1;
-};
 
-struct mount;
+    /** 分配这三块缓冲的那个世界的 env（init 时从 mount 取，shutdown 归还时用）。
+     *  必须与分配时同一份，否则会把 init 页框池的页还给别的池子。 */
+    const rfs_env_t* env_ = nullptr;
+};
 
 /**
  * 延迟释放账本（W6）：extent 树 unmap / truncate 缩容 / 整树回收产生的物理区间。
@@ -167,8 +319,12 @@ public:
     uint32_t count() const { return n_; }
     uint64_t blocks_for(uint64_t ino) const;
 
+    /// 堆能力注入（mount::boot 调用一次，必须早于任何 add）。
+    void set_heap(const heap_env_t* h) { heap_ = h; }
+
 private:
     bool grow();
+    const heap_env_t* heap_ = nullptr;  ///< 由 mount::boot 注入；nullptr = 迁移期旧路径
     pending_free* v_ = nullptr;
     uint32_t n_   = 0;
     uint32_t cap_ = 0;
@@ -184,6 +340,16 @@ struct mount {
     io    io_;
     geom  g{};
     RavenSuperblock sb{};
+
+    /**
+     * 环境装配（借入；nullptr = 迁移期的旧路径）。
+     * 由 ravenfs_entity_t 构造函数校验后转交，生命周期与本挂载相同。
+     */
+    const rfs_env_t* env = nullptr;
+
+    /// 堆能力视图：env 未注入时为 nullptr，核心据此退回链接期 operator new。
+    const heap_env_t* heap() const { return (env != nullptr) ? env->heap : nullptr; }
+
     /* 分配器内存态（W2）：block 位图 = 单个 4K 窗口（平台 DMA 分配，物理连续，
      * 不走 init 的 2MB 堆——32GiB 全量位图 1MiB 常驻曾是 W1 审核必修 1 的前兆）；
      * mount 不再常驻全量位图，自检已降级为流式单页扫描（验完即弃）。 */
@@ -203,7 +369,7 @@ struct mount {
      * 挂载成功后会回写 Primary SB 的卷生命周期字段（挂载收据）。这是本驱动
      * **唯一一处挂载期写盘**；写失败只降级（打日志），不改挂载结果。
      */
-    bool boot(blk::device* dev, int* res);
+    bool boot(blk::device* dev, int* res, const rfs_env_t* env = nullptr);
 
     /**
      * 卷生命周期字段回写（Primary SB = 设备字节 0，读改写 + 重算 crc + flush）。
@@ -267,7 +433,8 @@ bool inode_write(mount& m, uint64_t ino, const raven_Inode_t& in);
  * 直接落盘。后果：所有由 init 写出的日志在宿主眼里都是 1970-01-01，
  * 打捞时只能靠内容猜"哪个是刚才那次实验"。
  *
- * 时钟唯一来源：platform_time_now()（= init_time_now，RTC 锚定 + TSC/HPET 外推，
+ * 时钟唯一来源：rfs_time_now()（env 注入时走 env->clock，否则退回
+ * platform_time_now() = init_time_now，RTC 锚定 + TSC/HPET 外推，
  * 见 init/util/init_time.h）。RTC 读失败时 posix_s = 0 —— 那是"这台机器没有
  * 可用墙钟"，与"根本没写"在宿主上看起来一样，但至少这里不再人为制造 0。
  *
@@ -275,11 +442,14 @@ bool inode_write(mount& m, uint64_t ino, const raven_Inode_t& in);
  *   · create            → mtime = ctime = atime = now（新文件三者同刻）
  *   · write / truncate  → mtime = ctime = now，atime 不动
  *     （本裁剪版不做读时间戳；Linux 侧也走 relatime，读不动 mtime）
+ *
+ * env 入参：这两个 helper 本身不持有 mount，调用方（rfs_dentry / rfs_file）
+ * 都有 `mount& m`，传 m.env 即可；nullptr = 迁移期旧路径。
  * ════════════════════════════════════════════════════════════════ */
-inline void inode_touch_create(raven_Inode_t& in)
+inline void inode_touch_create(raven_Inode_t& in, const rfs_env_t* env)
 {
     wall_clock_point_t now{};
-    platform_time_now(&now);
+    rfs_time_now(env, &now);
     in.mtime      = now.posix_s;
     in.ctime      = now.posix_s;
     in.atime      = now.posix_s;
@@ -288,10 +458,10 @@ inline void inode_touch_create(raven_Inode_t& in)
     in.a_ns_stamp = now.nanoseconds;
 }
 
-inline void inode_touch_modify(raven_Inode_t& in)
+inline void inode_touch_modify(raven_Inode_t& in, const rfs_env_t* env)
 {
     wall_clock_point_t now{};
-    platform_time_now(&now);
+    rfs_time_now(env, &now);
     in.mtime      = now.posix_s;
     in.ctime      = now.posix_s;
     in.m_ns_stamp = now.nanoseconds;

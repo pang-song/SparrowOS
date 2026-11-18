@@ -49,15 +49,16 @@ bool mount::write_lifecycle(bool is_mount)
     if (per == 0) return false;
 
     if (!io_.read_lba(0, per, page)) {
-        platform_log("ravenfs: lifecycle %s: read SB failed",
-                     is_mount ? "mount" : "umount");
+        rfs_log(env, LOG_LEVEL_ERROR, "ravenfs: lifecycle %s: read SB failed",
+                is_mount ? "mount" : "umount");
         return false;
     }
     auto* disk = reinterpret_cast<RavenSuperblock*>(page);
 
     if (disk->magic[0] != RFS_SB_MAGIC_W0 || disk->version != RAVENFS_VERSION) {
-        platform_log("ravenfs: lifecycle %s refused (SB magic/version changed)",
-                     is_mount ? "mount" : "umount");
+        rfs_log(env, LOG_LEVEL_ERROR,
+                "ravenfs: lifecycle %s refused (SB magic/version changed)",
+                is_mount ? "mount" : "umount");
         return false;
     }
     {
@@ -66,20 +67,22 @@ bool mount::write_lifecycle(bool is_mount)
         const uint32_t calc = crc32_compute(disk, sizeof(*disk));
         disk->crc32 = stored;
         if (stored != calc) {
-            platform_log("ravenfs: lifecycle %s refused (SB crc mismatch "
-                         "stored=0x%08x calc=0x%08x)",
-                         is_mount ? "mount" : "umount",
-                         (unsigned)stored, (unsigned)calc);
+            rfs_log(env, LOG_LEVEL_ERROR,
+                    "ravenfs: lifecycle %s refused (SB crc mismatch "
+                    "stored=0x%08x calc=0x%08x)",
+                    is_mount ? "mount" : "umount",
+                    (unsigned)stored, (unsigned)calc);
             return false;
         }
     }
 
     wall_clock_point_t now{};
-    platform_time_now(&now);
+    rfs_time_now(env, &now);
     const uint64_t t = now.posix_s;
     if (t == 0) {
-        platform_log("ravenfs: lifecycle %s skipped (no wall clock)",
-                     is_mount ? "mount" : "umount");
+        rfs_log(env, LOG_LEVEL_WARNING,
+                "ravenfs: lifecycle %s skipped (no wall clock)",
+                is_mount ? "mount" : "umount");
         return false;
     }
 
@@ -113,13 +116,13 @@ bool mount::write_lifecycle(bool is_mount)
     disk->crc32 = crc32_compute(disk, sizeof(*disk));
 
     if (!io_.write_lba(0, per, disk)) {
-        platform_log("ravenfs: lifecycle %s: write SB failed",
-                     is_mount ? "mount" : "umount");
+        rfs_log(env, LOG_LEVEL_ERROR, "ravenfs: lifecycle %s: write SB failed",
+                is_mount ? "mount" : "umount");
         return false;
     }
     if (!io_.flush()) {
-        platform_log("ravenfs: lifecycle %s: flush failed",
-                     is_mount ? "mount" : "umount");
+        rfs_log(env, LOG_LEVEL_ERROR, "ravenfs: lifecycle %s: flush failed",
+                is_mount ? "mount" : "umount");
         return false;
     }
 
@@ -131,15 +134,19 @@ bool mount::write_lifecycle(bool is_mount)
 /* ════════════════════════════════════════════════════════════════
  * mount::boot — 挂载
  * ════════════════════════════════════════════════════════════════ */
-bool mount::boot(blk::device* dev, int* res)
+bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
 {
     if (res == nullptr) return false;      /* 内部契约：res 非空 */
     *res = RC_ERR_STATE;                   /* 兜底：任何未显式赋值的出口都是 STATE */
 
     if (dev == nullptr) return false;
 
-    /* 允许在同一对象上重挂：先释放上一轮的分配器 / scratch，避免覆盖泄漏 */
+    /* 允许在同一对象上重挂：先按**旧的** env 释放上一轮分配器 / scratch，
+     * 再切换 env —— 否则新旧堆不一致时会还错池子。 */
     shutdown();
+
+    env = env_in;
+    pending_.set_heap(heap());
 
     /* 统一失败出口：先回滚（释放 scratch / 分配器），再落错误码 */
     auto fail = [this, res](int code) -> bool {
@@ -148,7 +155,7 @@ bool mount::boot(blk::device* dev, int* res)
         return false;
     };
 
-    if (!io_.init(dev, dev->logical_block_size())) return fail(RC_ERR_IO);
+    if (!io_.init(*this, dev, dev->logical_block_size())) return fail(RC_ERR_IO);
 
     g.lbs = io_.lbs();
 
@@ -214,9 +221,10 @@ bool mount::boot(blk::device* dev, int* res)
             for (uint64_t i = s_from; i < s_to; ++i) {
                 const uint64_t li = i - lo;
                 if ((page[li >> 3] & (uint8_t)(1u << (li & 7))) == 0) {
-                    platform_log("ravenfs: bitmap self check failed at bit=%lu (byte=%lu val=0x%02x)",
-                                 (unsigned long)i, (unsigned long)(li >> 3),
-                                 (unsigned)page[li >> 3]);
+                    rfs_log(env, LOG_LEVEL_ERROR,
+                            "ravenfs: bitmap self check failed at bit=%lu (byte=%lu val=0x%02x)",
+                            (unsigned long)i, (unsigned long)(li >> 3),
+                            (unsigned)page[li >> 3]);
                     return fail(RC_ERR_BITMAP_SELF);
                 }
             }
@@ -226,9 +234,10 @@ bool mount::boot(blk::device* dev, int* res)
             for (uint64_t i = t_from; i < t_to; ++i) {
                 const uint64_t li = i - lo;
                 if ((page[li >> 3] & (uint8_t)(1u << (li & 7))) == 0) {
-                    platform_log("ravenfs: bitmap tail check failed at bit=%lu (byte=%lu val=0x%02x)",
-                                 (unsigned long)i, (unsigned long)(li >> 3),
-                                 (unsigned)page[li >> 3]);
+                    rfs_log(env, LOG_LEVEL_ERROR,
+                            "ravenfs: bitmap tail check failed at bit=%lu (byte=%lu val=0x%02x)",
+                            (unsigned long)i, (unsigned long)(li >> 3),
+                            (unsigned)page[li >> 3]);
                     return fail(RC_ERR_BITMAP_SELF);
                 }
             }
@@ -262,38 +271,43 @@ bool mount::boot(blk::device* dev, int* res)
     mounted = true;
     *res = RC_OK;
 
-    platform_log("ravenfs: mounted dev=%s lbs=%u world_base_lba=%lu total_blocks=%lu "
-                 "bitmap_start=%lu bitmap_blocks=%lu inode_base=%lu inode_pieces=%lu "
-                 "inodes=%lu root_dentry=%lu",
-                 dev->name(),
-                 (unsigned)g.lbs,
-                 (unsigned long)g.world_base_lba,
-                 (unsigned long)g.total_blocks,
-                 (unsigned long)g.bitmap_start,
-                 (unsigned long)g.bitmap_blocks,
-                 (unsigned long)g.inode_plane_base,
-                 (unsigned long)g.inode_pieces,
-                 (unsigned long)inode_count(),
-                 (unsigned long)g.root_dentry_blk);
+    rfs_log(env, LOG_LEVEL_INFO,
+            "ravenfs: mounted dev=%s lbs=%u world_base_lba=%lu total_blocks=%lu "
+            "bitmap_start=%lu bitmap_blocks=%lu inode_base=%lu inode_pieces=%lu "
+            "inodes=%lu root_dentry=%lu",
+            dev->name(),
+            (unsigned)g.lbs,
+            (unsigned long)g.world_base_lba,
+            (unsigned long)g.total_blocks,
+            (unsigned long)g.bitmap_start,
+            (unsigned long)g.bitmap_blocks,
+            (unsigned long)g.inode_plane_base,
+            (unsigned long)g.inode_pieces,
+            (unsigned long)inode_count(),
+            (unsigned long)g.root_dentry_blk);
 
-    platform_log("ravenfs: inode data plane mode=%s extents=%u pieces=%lu",
-                 inode_plane_.disk_is_direct() ? "direct" : "tree",
-                 (unsigned)inode_plane_.extent_count(),
-                 (unsigned long)inode_plane_.pieces());
+    rfs_log(env, LOG_LEVEL_INFO,
+            "ravenfs: inode data plane mode=%s extents=%u pieces=%lu",
+            inode_plane_.disk_is_direct() ? "direct" : "tree",
+            (unsigned)inode_plane_.extent_count(),
+            (unsigned long)inode_plane_.pieces());
 
-    platform_log("ravenfs: root inode type=%u link_count=%u size=%lu",
-                 (unsigned)RFS_INO1_GET_TYPE(root.word1),
-                 (unsigned)root.link_count,
-                 (unsigned long)root.size);
+    rfs_log(env, LOG_LEVEL_INFO,
+            "ravenfs: root inode type=%u link_count=%u size=%lu",
+            (unsigned)RFS_INO1_GET_TYPE(root.word1),
+            (unsigned)root.link_count,
+            (unsigned long)root.size);
 
     if (name_plane_.empty()) {
-        platform_log("ravenfs: name data plane empty (无长名或未分配)");
+        rfs_log(env, LOG_LEVEL_INFO,
+                "ravenfs: name data plane empty (无长名或未分配)");
     } else {
-        platform_log("ravenfs: name data plane mode=%s extents=%u pieces=%lu bytes=%lu",
-                     name_plane_.disk_direct() ? "direct" : "tree",
-                     (unsigned)name_plane_.extent_count(),
-                     (unsigned long)name_plane_.pieces(),
-                     (unsigned long)name_plane_.bytes());
+        rfs_log(env, LOG_LEVEL_INFO,
+                "ravenfs: name data plane mode=%s extents=%u pieces=%lu bytes=%lu",
+                name_plane_.disk_direct() ? "direct" : "tree",
+                (unsigned)name_plane_.extent_count(),
+                (unsigned long)name_plane_.pieces(),
+                (unsigned long)name_plane_.bytes());
     }
 
     /* ── 卷生命周期：挂载收据（Primary SB）──

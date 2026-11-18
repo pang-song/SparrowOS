@@ -24,7 +24,7 @@ namespace rfs {
 
 void name_plane::shutdown()
 {
-    delete[] ext_;
+    rfs_heap_free(heap_, ext_);
     ext_     = nullptr;
     n_       = 0;
     cap_     = 0;
@@ -36,10 +36,11 @@ bool name_plane::push(uint64_t lblk, uint64_t phys, uint64_t length)
 {
     if (n_ == cap_) {
         const uint32_t nc = (cap_ == 0) ? 8 : (cap_ * 2);
-        nd_extent* nv = new nd_extent[nc];
+        nd_extent* nv = static_cast<nd_extent*>(
+            rfs_heap_alloc(heap_, (uint64_t)nc * sizeof(nd_extent)));
         if (nv == nullptr) return false;
         for (uint32_t i = 0; i < n_; ++i) nv[i] = ext_[i];
-        delete[] ext_;
+        rfs_heap_free(heap_, ext_);
         ext_ = nv;
         cap_ = nc;
     }
@@ -53,6 +54,8 @@ bool name_plane::push(uint64_t lblk, uint64_t phys, uint64_t length)
 int name_plane::init(mount& m)
 {
     shutdown();
+
+    heap_ = m.heap();
 
     raven_Inode_t raw{};
     if (!inode_read(m, RFS_ROOT_INODE_IDX, &raw)) return RC_ERR_IO;

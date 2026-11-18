@@ -25,6 +25,7 @@
  *   · `read()` 供 ddentry 名字比较/校验回读外置尾部（≤512B，跨至多 2 块）。
  */
 #include <stdint.h>
+#include "init/ravenfs/rfs_env.h"
 #include "ravenfs/disk_struct_v2.0.h"
 
 namespace rfs {
@@ -81,6 +82,7 @@ private:
     bool phys_of(uint64_t lblock, uint64_t* phys) const;
 
     nd_extent* ext_ = nullptr;
+    const heap_env_t* heap_ = nullptr;  ///< 堆能力（init 时取自 mount；nullptr = 迁移期旧路径）
     uint32_t   n_   = 0;
     uint32_t   cap_ = 0;
 
