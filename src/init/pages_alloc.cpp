@@ -70,7 +70,7 @@ void basic_allocator::fill_memory_holes()
             uint64_t hole_pages = (next_start - current_end) / 0x1000;
             
             EFI_MEMORY_DESCRIPTORX64 hole_desc;
-            ksetmem_8(&hole_desc, 0, sizeof(EFI_MEMORY_DESCRIPTORX64));
+            __builtin_memset(&hole_desc, 0, sizeof(hole_desc));
             hole_desc.Type = PHY_MEM_TYPE::OS_MEMSEG_HOLE;
             hole_desc.PhysicalStart = current_end;
             hole_desc.NumberOfPages = hole_pages;
@@ -251,7 +251,7 @@ int basic_allocator::pages_set(mem_interval interval, PHY_MEM_TYPE type)
             // 添加前部保留段（如果有）
             if (front_start < front_end) {
                 EFI_MEMORY_DESCRIPTORX64 front_desc;
-                ksetmem_8(&front_desc, 0, sizeof(EFI_MEMORY_DESCRIPTORX64));
+                __builtin_memset(&front_desc, 0, sizeof(front_desc));
                 front_desc.Type = orig_type;
                 front_desc.PhysicalStart = front_start;
                 front_desc.NumberOfPages = (front_end - front_start) / 0x1000;
@@ -262,7 +262,7 @@ int basic_allocator::pages_set(mem_interval interval, PHY_MEM_TYPE type)
             // 添加中间设置类型段（如果有）
             if (mid_start < mid_end) {
                 EFI_MEMORY_DESCRIPTORX64 mid_desc;
-                ksetmem_8(&mid_desc, 0, sizeof(EFI_MEMORY_DESCRIPTORX64));
+                __builtin_memset(&mid_desc, 0, sizeof(mid_desc));
                 mid_desc.Type = type;
                 mid_desc.PhysicalStart = mid_start;
                 mid_desc.NumberOfPages = (mid_end - mid_start) / 0x1000;
@@ -273,7 +273,7 @@ int basic_allocator::pages_set(mem_interval interval, PHY_MEM_TYPE type)
             // 添加后部保留段（如果有）
             if (back_start < back_end) {
                 EFI_MEMORY_DESCRIPTORX64 back_desc;
-                ksetmem_8(&back_desc, 0, sizeof(EFI_MEMORY_DESCRIPTORX64));
+                __builtin_memset(&back_desc, 0, sizeof(back_desc));
                 back_desc.Type = orig_type;
                 back_desc.PhysicalStart = back_start;
                 back_desc.NumberOfPages = (back_end - back_start) / 0x1000;

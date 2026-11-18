@@ -11,10 +11,11 @@ extern "C" void idt_style_load(x64_standard_context_v2* context);
 extern "C" void fred_uctx_load(x64_standard_context_v2* context);
 extern "C" void fred_pctx_load(x64_standard_context_v2* context);
 
-task::task()
-{
-    ksetmem_8(this, 0, sizeof(task));
-}
+/* 逐字段默认初值（见 task.h 的 NSDMI），不再整对象 memset：
+ * task 含 spinlock_cpp_t（用户提供构造函数），清零代替构造是 UB；
+ * 而整对象 memset 又会把成员的构造结果一并覆盖。字段清单化后，
+ * 「零值」语义不变，且新增成员忘了给初值时编译器会提示放宽的检查。 */
+task::task() = default;
 
 bool task::usage_of_search_set_tid(uint64_t new_tid)
 {

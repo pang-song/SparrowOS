@@ -337,7 +337,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy,vm_interval* VM_intervals_bc
     if (!statistics_arr || !processors_preffered_bcb_idx) {
         return fatal;
     }
-    ksetmem_8(statistics_arr, 0, processor_count * sizeof(fpa_stats));
+    __builtin_memset(statistics_arr, 0, processor_count * sizeof(fpa_stats));
     ksetmem_64(processors_preffered_bcb_idx, ~0ULL, processor_count * sizeof(uint64_t));
     page_frame_state_mgr::early_alloc_close();
     return success;

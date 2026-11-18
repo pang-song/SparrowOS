@@ -404,9 +404,11 @@ const char* rc_name(int rc)
 
 namespace {
 
+/// 清槽 = 重新值初始化整个槽（对已析构 fs/dev 的槽调用）。
+/// 不能用 memset：volume_slot 含非平凡成员，清零会跳过它们的构造。
 void zero_slot(volume_slot* s)
 {
-    ksetmem_8(s, 0, sizeof(*s));
+    new (s) volume_slot();
 }
 
 /// pin 之后的统一回滚：先析构已构造对象（没构造的指针为 null），再 unpin，

@@ -46,16 +46,16 @@ public:
     // 延迟唤醒时随行携带的 priv_ctx.rax 编码（block_if_equal 的返回：1 = 已阻塞后被唤醒）。
     // bit1 曾是「超时唤醒」，随 5s 超时兜底一起删除（2026-11-06 第 4 跳）。
     volatile uint64_t wake_pending_rax = 0;
-    uint32_t belonged_processor_id;
+    uint32_t belonged_processor_id = 0;
     spinlock_cpp_t task_lock;
-    miusecond_time_stamp_t min_wakeup_stamp;
-    x64_standard_context_v2 priv_ctx;
-    vaddr_t priv_stack_base;
-    uint32_t priv_stack_pages;
-    u_ctx_t* uctx;
+    miusecond_time_stamp_t min_wakeup_stamp = 0;
+    x64_standard_context_v2 priv_ctx = {};
+    vaddr_t priv_stack_base = 0;
+    uint32_t priv_stack_pages = 0;
+    u_ctx_t* uctx = nullptr;
 
     enum ctx_choose { priv, u_ctx, vCPU };
-    ctx_choose choose;
+    ctx_choose choose = priv;
 
     task();
     bool usage_of_search_set_tid(uint64_t new_tid);
@@ -76,12 +76,12 @@ public:
     task_state_t get_state();
 
 private:
-    event_type_t current_event;
-    task_state_t task_state;
-    uint64_t tid;
-    miusecond_time_stamp_t current_event_start_stamp;
-    miusecond_time_stamp_t accumulates_time_bank[event_type_COUNT];
-    uint64_t accumulates_counters_bank[event_type_COUNT];
+    event_type_t current_event = event_type_t::init;
+    task_state_t task_state = task_state_t::init;
+    uint64_t tid = 0;
+    miusecond_time_stamp_t current_event_start_stamp = 0;
+    miusecond_time_stamp_t accumulates_time_bank[event_type_COUNT] = {};
+    uint64_t accumulates_counters_bank[event_type_COUNT] = {};
 
     friend class task_pool;
 };

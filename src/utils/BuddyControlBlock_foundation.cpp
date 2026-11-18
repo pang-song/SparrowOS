@@ -21,7 +21,7 @@ void BuddyControlBlock_foundation::pure_init(
     const uint64_t u64_count  = (total_bits + 63) >> 6;
 
     bitmap = reinterpret_cast<uint64_t*>(bitmap_va);
-    ksetmem_8(bitmap, 0, u64_count * sizeof(uint64_t));
+    __builtin_memset(bitmap, 0, u64_count * sizeof(uint64_t));
     state=STATE_ADULT;
     node_write(1, NODE_FREE);
 

@@ -126,7 +126,7 @@ KURD_t huge_bitmap::second_stage_init()
     bitmap=(uint64_t*)malloc(bitmap_size_in_64bit_units*sizeof(uint64_t));
     #endif
     if(!bitmap){
-        ksetmem_8(bitmap, 0, bitmap_size_in_64bit_units*sizeof(uint64_t));
+        __builtin_memset(bitmap, 0, bitmap_size_in_64bit_units*sizeof(uint64_t));
     }
     return ret;
 }

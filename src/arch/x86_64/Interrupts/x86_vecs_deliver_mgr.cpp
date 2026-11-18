@@ -220,7 +220,7 @@ void vec_demux::real_init()
     early_init();
 
     /* ── 清零软中断函数表 ── */
-    ksetmem_8(soft_interrupt_functions, 0, sizeof(soft_interrupt_functions));
+    __builtin_memset(soft_interrupt_functions, 0, sizeof(soft_interrupt_functions));
     extern void kthread_call_cpp_enter(x64_standard_context_v2 *frame);
     extern void asm_panic_cpp_enter(x64_standard_context_v2 *frame);
     extern void suprious_interrupt_cpp_enter(x64_standard_context_v2 *frame);
@@ -323,7 +323,7 @@ KURD_t vec_demux::free_vec(uint8_t vec, uint32_t processor_id)
             fail_k.reason = fail_reason_code::VEC_NOT_ALLOCED;
             return fail_k;
         }
-        ksetmem_8(slice + vec, 0, sizeof(interrupt_token_t));
+        __builtin_memset(slice + vec, 0, sizeof(interrupt_token_t));
     }
     return success_k;
 }

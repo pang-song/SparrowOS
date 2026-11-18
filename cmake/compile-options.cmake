@@ -10,6 +10,16 @@ endif()
 # 代码模型（仅 CXX）
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mcmodel=large")
 
+# 「用清零代替构造」是静默 UB：类型一旦长出非平凡成员（如 f3885a9 后的
+# locked_list，vptr 只在构造函数里写），memset 之后再使用就是 vptr=0 跳飞。
+# 提成 error，逼调用方改成构造（placement new / 正确初值）。
+#
+# 覆盖面：只对「编译器看得到类型」的 memset 生效（memset / __builtin_memset
+# 的实参是指向具体类型的对象/指针）。ksetmem_8(void*, ...) 把类型擦掉了，
+# 编译器无从判断——所以结构体清零一律写 __builtin_memset(&obj, 0, sizeof obj)，
+# 裸字节区（FPA 页、DMA ring、位图数组）才继续用 ksetmem_8。
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror=class-memaccess")
+
 # Debug / Release 模式（只加到 C/CXX 变量上，不污染 ASM_NASM）
 #
 # 调试信息与优化档**解耦**：-g -gdwarf-4 两个档位都带。

@@ -112,5 +112,5 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
 
 blocked_tasks_clamps_t::blocked_tasks_clamps_t()
 {
-    ksetmem_8(this,0,sizeof(blocked_tasks_clamps_t));
+    __builtin_memset(this, 0, sizeof(blocked_tasks_clamps_t));
 }

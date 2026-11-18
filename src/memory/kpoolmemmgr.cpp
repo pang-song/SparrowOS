@@ -5,6 +5,7 @@
 #include "panic.h"
 #include "boot/panic_v2.h"
 #include "memory/kpoolmemmgr.h"
+#include <new>          /* placement new：HCB 数组 / first_linekd_heap 就地构造 */
 #ifdef TEST_MODE
 #include <sys/mman.h>
 #include <cstring>
@@ -58,6 +59,9 @@ KURD_t kpoolmemmgr_t::default_fatal()  { KURD_t k=default_kurd(); k=set_fatal_re
 
 void kpoolmemmgr_t::Init()
 {
+    /* first_linekd_heap 是 BSS 对象：零初始化不等于构造（成员带构造函数）。
+     * 显式构造后再灌初值，避免「BSS 全零」这条假设随类型演化而失效。 */
+    new (&first_linekd_heap) HCB_v2();
     first_linekd_heap.linktime_init();
 }
 
@@ -89,7 +93,8 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
                                PROT_READ|PROT_WRITE,
                                MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     if (HCB_ARRAY == MAP_FAILED) { return fail; }
-    memset(HCB_ARRAY, 0, sizeof(HCB_v2) * hcb_count);
+    for (uint64_t i = 0; i < hcb_count; ++i)
+        new (&HCB_ARRAY[i]) HCB_v2();
 
     void* heap_mem = mmap(nullptr, heap_area_size + bitmap_area_size,
                            PROT_READ|PROT_WRITE,
@@ -110,7 +115,11 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
         if(error_kurd(kurd))
             return kurd;
     }
-    ksetmem_8(HCB_ARRAY, 0, hcb_count * sizeof(HCB_v2));
+    /* mmap / pgs_valloc 只给「可读写的全零页」，不跑构造：HCB_v2 含
+     * spintrylock 等带构造函数的成员，必须逐个 placement new（同时完成
+     * 数值清零）。见 Ktemplats.h 头注「构造纪律」。 */
+    for (uint64_t i = 0; i < hcb_count; ++i)
+        new (&HCB_ARRAY[i]) HCB_v2();
 
     heap_area.start = kspace_vm_table->alloc_available_space(heap_area_size, 0);
     if (heap_area.start == 0) {

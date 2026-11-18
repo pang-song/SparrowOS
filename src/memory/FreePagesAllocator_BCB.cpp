@@ -139,7 +139,7 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
             suggest_order_free_page_index[i][j] = INVALID_INBCB_INDEX;
         suggest_order_cache_cursor[i] = 0;
     }
-    ksetmem_8(&statistics, 0, sizeof(statistics));
+    __builtin_memset(&statistics, 0, sizeof(statistics));
 
     // 依据 page_frame_state_mgr（收养自 init 的 pages_arr 账本）写实 order-0 叶子位图：
     // 本 BCB 管理物理区间 [base, base + 2^max_support_order 页)，逐页查账本状态，

@@ -46,7 +46,7 @@ EFI_TIME EFI_RT_SVS::rt_time_get()
     status = efi_call2((void*)get_time, (UINT64)&time, (UINT64)NULL);
     if(status != EFI_SUCCESS)
     {
-        ksetmem_8(&time, 0, sizeof(EFI_TIME));
+        __builtin_memset(&time, 0, sizeof(time));
     }
     return time;
 }
