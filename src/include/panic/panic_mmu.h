@@ -23,9 +23,9 @@
 // 绝不 halt —— panic 世界的串口/屏幕出口必须先活着。
 // ════════════════════════════════════════════════════════════════════
 
-// 从 bbs 重建 P4。vbase = 物理访问窗基址（= bbs->panic_img_paddr_access_window.vbase()）。
+// 从 bbs 重建 P4。物理访问窗基址统一取 g_pa_window_vbase。
 // 成功返回 true，之后 panic_mmu_probe_map() 可用。
-bool panic_mmu_rebuild(const panic_bbs_t* bbs, uint64_t vbase);
+bool panic_mmu_rebuild(const panic_bbs_t* bbs);
 
 // 运行期映射探针：向 panic_pmem 要 1 页 → 运行期分区 vbase_alloc_map →
 // 写读回环校验。成功说明"页框分配 + 页表页分配 + map + 窗访问"整条链是通的。

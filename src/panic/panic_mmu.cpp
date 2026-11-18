@@ -148,7 +148,7 @@ const mmu_platform* mmu_platform_current()
 // ============================================================================
 // panic_mmu_rebuild — init 怎么建，这里就怎么建
 // ============================================================================
-bool panic_mmu_rebuild(const panic_bbs_t* bbs, uint64_t vbase)
+bool panic_mmu_rebuild(const panic_bbs_t* bbs)
 {
     g_rebuild_ok = false;
     g_stats = panic_mmu_stats{};

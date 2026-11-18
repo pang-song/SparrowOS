@@ -14,7 +14,6 @@ uint64_t init_textconsole::fb_backend_index = ~0ULL;
 void init_textconsole::render_glyph(int m, int n, unsigned char ch)
 {
     uint16_t idx = glyph_index[ch];
-    const int glyph_width = 16;
     const int glyph_height = 32;
     const int bytes_per_row = 2;
     
@@ -150,8 +149,7 @@ void init_textconsole::PutChar(char ch)
 void init_textconsole::PutString(const char* s,uint64_t len)
 {
     if (!ready || s == nullptr) return;
-    uint64_t left=len;
-    for (const char* p = s; *p&& len; ++p,len--) {
+    for (const char* p = s; *p && len; ++p, --len) {
         PutChar(*p);
     }
 }

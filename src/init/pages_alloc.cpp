@@ -324,7 +324,6 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
     }
     
     const uint64_t alignment = 1ull << align_log2;
-    const uint64_t required_pages = (size + 0xFFF) / 0x1000; // 向上取整到 4KB
     
     // 从 privious_alloc_end 开始扫描
     uint64_t search_start = privious_alloc_end;
@@ -520,7 +519,6 @@ void basic_allocator::print_now_segs()
         return;
     }
     
-   init_printk("");
    init_printk("========================================");
    init_printk("Current Memory Map Segments (%lu entries)", (unsigned long)memory_map->size());
    init_printk("========================================");
@@ -627,7 +625,6 @@ void basic_allocator::print_now_segs()
     }
     
    init_printk("========================================");
-   init_printk("");
 }
 // ================================================================
 // pages_set_from_table — 消费占用声明单（basic_allocator 侧唯一读者）

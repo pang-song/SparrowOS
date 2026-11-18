@@ -1299,7 +1299,7 @@ extern "C" void utlb_invalidate_ipis(uspace_tlb_shutdown_infopak* pak)
         }
 
         if (!made_progress) {
-            for (volatile int p = 0; p < 8; p++)
+            for (volatile int p = 0; p < 8; p = p + 1)
                 asm volatile("pause");
         }
     }

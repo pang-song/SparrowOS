@@ -41,7 +41,7 @@ void rtc_read_time(macro_tm* out) {
 
     for (int i = 0; i < 10; i++) {
         if (!uip_busy()) break;
-        for (volatile int j = 0; j < 100; j++) asm("pause");
+        for (volatile int j = 0; j < 100; j = j + 1) asm("pause");
     }
 
     uint8_t sb   = cmos_in(REG_STATUSB);

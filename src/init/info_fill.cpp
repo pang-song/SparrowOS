@@ -33,7 +33,6 @@ static const char* memtype_str(PHY_MEM_TYPE t) {
 }
 
 static void dump_header_v2(const init_to_kernel_header_v2* h, vaddr_t pkt_va) {
-    init_printk("");
     init_printk("=== init_to_kernel_header_v2 @ va 0x%lx ===", (unsigned long)pkt_va);
     init_printk("  magic=0x%lx  self_pages=%lx", (unsigned long)h->magic, (unsigned long)h->self_pages_count);
     init_printk("  phymem_segments=%lx @off 0x%lx", (unsigned long)h->phymem_segment_count, (unsigned long)h->phymem_segments);
@@ -74,7 +73,6 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, vaddr_t pkt_va) {
     }
 
     init_printk("========================================");
-    init_printk("");
 }
 
 // ============================================================================

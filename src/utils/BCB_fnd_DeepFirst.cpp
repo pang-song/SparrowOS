@@ -227,10 +227,8 @@ KURD_t BCB_fnd_DeepFirst::split(
 
     KURD_t success = default_success();
     KURD_t error   = default_error();
-    KURD_t fatal   = default_fatal();
     success.event_code = SPLIT;
     error.event_code   = SPLIT;
-    fatal.event_code   = SPLIT;
 
     if (order > max_order || target_order > order) {
         error.reason = common_fail_reasons::ORDER_OUT_OF_RANGE;
@@ -311,10 +309,8 @@ KURD_t BCB_fnd_DeepFirst::order_occupy_try(
 {
     using namespace OCCUPY_TRY_RESULTS::fail_reasons;
 
-    KURD_t success = default_success();
     KURD_t error   = default_error();
-    success.event_code = OCCUPY_TRY;
-    error.event_code   = OCCUPY_TRY;
+    error.event_code = OCCUPY_TRY;
 
     uint64_t idx = order_offset_to_idx(order, offset);
 

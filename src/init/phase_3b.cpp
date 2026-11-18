@@ -67,7 +67,7 @@ static loc_code_t kpart_map(p3b_ctx& ctx, const char* name, phyaddr_t pbase,
 //      池预算 = 3bit × 总空闲页（与 BCB 时代同款），从 page_allocator_v2 挖取并
 //      pages_set(kernel_persisit) 钉住（kernel 侧 free_segs 不包含池页，不会双分配），
 //      再清零。此处只映射 + 塞入资产，kernel FPA 在池上自行规划/雕刻自己的位图。
-static loc_code_t build_fpa_bitmaps(p3b_ctx& ctx, const char* name) {
+static loc_code_t build_fpa_bitmaps(p3b_ctx&, const char* name) {
     const uint64_t total_pages = page_allocator_v2::total_page_count();
     uint64_t sz  = align_up((total_pages * 3 + 7) >> 3, 0x1000);   // 3bit × 总空闲页
     if (sz == 0) { init_printk("Phase 3b: fpa pool size 0"); return SRC_LOC(); }
@@ -84,12 +84,11 @@ static loc_code_t build_fpa_bitmaps(p3b_ctx& ctx, const char* name) {
 // ---- pages_arr（mem）：page_allocator_v2 的 mem_map 状态数组缓冲，整体穿越 ----
 //      mem_map 是唯一物理内存账本（1B/页，语义态 = page_state_t）。init() 内已 self-mark
 //      kernel_persisit；此处只映射 + 塞入资产，kernel 收养后按语义态自建分配器。
-static loc_code_t build_pages_arr(p3b_ctx& ctx, const char* name) {
+static loc_code_t build_pages_arr(p3b_ctx&, const char* name) {
     phyaddr_t p  = page_allocator_v2::get_mem_map_pbase();
     uint64_t  sz = align_up(page_allocator_v2::total_page_count(), 0x1000);  // sizeof(page)==1
     if (!p || sz == 0) { init_printk("Phase 3b: pages_arr not ready"); return SRC_LOC(); }
-    uint64_t npg = sz >> 12;
-    
+
     asset_reg_add(name, new movable_file_entry_t{.base_ppn=p>>12,.size=sz });
     init_printk("Phase 3b: pages_arr: p=0x%lx sz=0x%lx", (unsigned long)p, (unsigned long)sz);
     return 0;

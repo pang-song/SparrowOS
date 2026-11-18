@@ -266,7 +266,7 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
     //   重建 + 对账只读（adopt 台账、mmu_walk 逐段核 PA）；
     //   运行期新映射走同根上的第二个分区（probe 证明"页框→页表→map→访问"全通）。
     if (ledger_ok && heap_ok) {
-        if (panic_mmu_rebuild(bbs, g_pa_window_vbase)) {
+        if (panic_mmu_rebuild(bbs)) {
             (void)panic_mmu_probe_map();
         }
     } else if (ledger_ok) {
