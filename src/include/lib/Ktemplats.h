@@ -55,7 +55,14 @@ protected:
     node* m_tail = nullptr;
     size_t m_size = 0;
 
-    node* alloc_node(const T& val) {
+    /* 节点分配钩子：与 RBTree::allocate_node / deallocate_node 同形。
+     * 默认走全局 new/delete（宿主与既有内核用户不变）；需要环境注入的子类
+     * 继承后覆写这两个虚函数，用自己持有的 heap 分配节点。
+     *
+     * 纪律：派生类若把节点内存换成 env heap，**必须在自己的析构函数里先
+     * clear()**。因为基类析构期动态类型已回退，free_node 会解析到基类的 deallocate_node
+     * delete，用它去释放 env heap 的指针是错的。 */
+    virtual node* allocate_node(const T& val) {
         void* mem = new node();
         if (!mem) return nullptr;
         node* n = reinterpret_cast<node*>(mem);
@@ -65,7 +72,7 @@ protected:
         return n;
     }
 
-    void free_node(node* n) {
+    virtual void deallocate_node(node* n) {
         if (!n) return;
         n->value.~T();
         delete n;
@@ -103,7 +110,7 @@ public:
     }
 
     bool push_front(const T& val) {
-        node* n = alloc_node(val);
+        node* n = allocate_node(val);
         if (!n) return false;
 
         n->next = m_head;
@@ -118,7 +125,7 @@ public:
     }
 
     bool push_back(const T& val) {
-        node* n = alloc_node(val);
+        node* n = allocate_node(val);
         if (!n) return false;
 
         n->prev = m_tail;
@@ -140,7 +147,7 @@ public:
             m_head->prev = nullptr;
         else
             m_tail = nullptr;
-        free_node(n);
+        deallocate_node(n);
         --m_size;
     }
     T pop_front_value()
@@ -153,7 +160,7 @@ public:
         else
             m_tail = nullptr;
         T val = n->value;
-        free_node(n);
+        deallocate_node(n);
         --m_size;
         return val;
     }
@@ -165,7 +172,7 @@ public:
             m_tail->next = nullptr;
         else
             m_head = nullptr;
-        free_node(n);
+        deallocate_node(n);
         --m_size;
     }
     T pop_back_value()
@@ -178,7 +185,7 @@ public:
         else
             m_head = nullptr;
         T val = n->value;
-        free_node(n);
+        deallocate_node(n);
         --m_size;
         return val;
     }
@@ -186,7 +193,7 @@ public:
         node* cur = m_head;
         while (cur) {
             node* next = cur->next;
-            free_node(cur);
+            deallocate_node(cur);
             cur = next;
         }
         m_head = nullptr;

@@ -23,7 +23,8 @@ KURD_t per_processor_scheduler::sleep_queue_t::insert(task* task_ptr)
 {
     if (task_ptr == nullptr) return KURD_t();
 
-    node* n = alloc_node(task_ptr);
+    node* n = allocate_node(task_ptr);
+    if (n == nullptr) return KURD_t();       /* 注入堆可失败 */
 
     if (!m_head) {
         m_head = m_tail = n;
