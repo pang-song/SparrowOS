@@ -19,8 +19,8 @@
  * 提交。失败一律先回滚本次分配/映射再返回，句柄 inode 保持旧语义（树根若因分裂/
  * 收缩变化，句柄映像跟着改成当前根——映射内容与失败前逐块一致）。
  *
- * freestanding 纪律（宪法 §3）：只用 __builtin_memcpy / __builtin_memset，
- * 不用 __builtin_memmove（W3 实测会落成 libc memmove，init.elf 链接失败）。
+ * freestanding 纪律（宪法 §3）：拷贝用 __builtin_memcpy / __builtin_memset，
+ * 重叠搬移用 __builtin_memmove（memmove 由 wheels.asm 提供）。
  * 本文件的拷贝区间互不重叠，普通 memcpy 语义足够（树内搬移见 rfs_extent.cpp）。
  */
 #include "init/ravenfs/rfs_file.h"

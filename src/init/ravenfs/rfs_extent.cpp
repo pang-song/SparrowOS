@@ -35,8 +35,9 @@
  *   节点布局逐字节同构，**没有**第二份树实现。读节点必须按期望种类校验魔数。
  *
  * freestanding 纪律（宪法 §3 / W3 教训）：
- *   · 不用 __builtin_memmove（init.elf 落成 libc memmove → 链接失败），
- *     叶内条目搬移一律走本文件的 `move_bytes`（字节级、按重叠方向）。
+ *   · 叶内条目搬移用 __builtin_memmove：重叠安全，且 init/kernel/panic 的
+ *     memmove 现由 wheels.asm 提供（GPR-only、DF 恒 0），不再落 libc。
+ *     旧版曾因 init.elf 链接失败而自写 `move_bytes`，已收编。
  *   · packed 节点条目不能绑非 const 引用：一律先拷贝成本地 extent_t / hint。
  */
 #include "init/ravenfs/rfs_extent.h"
@@ -103,19 +104,6 @@ struct node_mem {
     bool ok() const { return p != nullptr; }
     uint8_t* data() const { return p; }
 };
-
-/// 重叠安全的字节搬移（替代 __builtin_memmove；见文件头纪律）
-void move_bytes(void* dst, const void* src, uint64_t n)
-{
-    if (dst == src || n == 0) return;
-    uint8_t* d = static_cast<uint8_t*>(dst);
-    const uint8_t* s = static_cast<const uint8_t*>(src);
-    if (d < s) {
-        for (uint64_t i = 0; i < n; ++i) d[i] = s[i];
-    } else {
-        for (uint64_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
-    }
-}
 
 bool magics_ok(bptree_kind kind, const Bptree_meta_t& meta)
 {
@@ -356,7 +344,7 @@ int apply_parent_split(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t
     parent->extents[victim_idx].key = low_key;
     const uint16_t pos = (uint16_t)(victim_idx + 1);
     if (pos < count) {
-        move_bytes(&parent->extents[pos + 1], &parent->extents[pos],
+        __builtin_memmove(&parent->extents[pos + 1], &parent->extents[pos],
                    (uint64_t)(count - pos) * sizeof(extent_hint_t));
     }
     parent->extents[pos].key = high_key;
@@ -569,7 +557,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                 __builtin_memcpy(&child->extents[child_count], neighbor->extents,
                                  (uint64_t)neighbor_count * sizeof(extent_hint_t));
             } else {
-                move_bytes(&child->extents[neighbor_count], &child->extents[0],
+                __builtin_memmove(&child->extents[neighbor_count], &child->extents[0],
                            (uint64_t)child_count * sizeof(extent_hint_t));
                 __builtin_memcpy(&child->extents[0], neighbor->extents,
                                  (uint64_t)neighbor_count * sizeof(extent_hint_t));
@@ -600,7 +588,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                     if (!m.io_.write_piece(next_blk, xb.data())) return RC_ERR_IO;
                 }
             } else {
-                move_bytes(&child->extents[neighbor_count], &child->extents[0],
+                __builtin_memmove(&child->extents[neighbor_count], &child->extents[0],
                            (uint64_t)child_count * sizeof(extent_t));
                 __builtin_memcpy(&child->extents[0], neighbor->extents,
                                  (uint64_t)neighbor_count * sizeof(extent_t));
@@ -626,7 +614,7 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
         /* 父：删邻居 hint，保留的 child hint key = 合并后 max */
         const uint16_t del_idx = (idx == 0) ? 1 : (uint16_t)(idx - 1);
         if ((uint16_t)(del_idx + 1) < parent_count) {
-            move_bytes(&parent->extents[del_idx], &parent->extents[del_idx + 1],
+            __builtin_memmove(&parent->extents[del_idx], &parent->extents[del_idx + 1],
                        (uint64_t)(parent_count - del_idx - 1) * sizeof(extent_hint_t));
         }
         RFS_PP_SET_COUNT(parent->meta.parent_ptr, (uint16_t)(parent_count - 1));
@@ -877,7 +865,7 @@ int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_
     /* 顺序纪律：先删后继首项（此时该逻辑区间变洞 = 只泄漏），再扩本叶末项。
      * 反序会在崩溃窗口里出现「两条记录映射同一批物理块」（双引用）——不可接受。 */
     if ((uint16_t)(ncnt - 1) > 0) {
-        move_bytes(&next->extents[0], &next->extents[1],
+        __builtin_memmove(&next->extents[0], &next->extents[1],
                    (uint64_t)(ncnt - 1) * sizeof(extent_t));
     }
     next->extents[ncnt - 1] = extent_t{};
@@ -1235,7 +1223,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
         ng.length = (r.fblkbase + r.length) - g.fblkbase;
         leaf->extents[glb] = ng;
         if ((uint16_t)(pos + 1) < count) {
-            move_bytes(&leaf->extents[pos], &leaf->extents[pos + 1],
+            __builtin_memmove(&leaf->extents[pos], &leaf->extents[pos + 1],
                        (uint64_t)(count - pos - 1) * sizeof(extent_t));
         }
         leaf->extents[count - 1] = extent_t{};
@@ -1297,7 +1285,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
     }
 
     if (pos < count) {
-        move_bytes(&leaf->extents[pos + 1], &leaf->extents[pos],
+        __builtin_memmove(&leaf->extents[pos + 1], &leaf->extents[pos],
                    (uint64_t)(count - pos) * sizeof(extent_t));
     }
     leaf->extents[pos] = ext;
@@ -1356,7 +1344,7 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
     if (ext.length == rec.length) {
         /* ── full：整条删（欠载 → 平衡链） ── */
         if ((uint16_t)(glb + 1) < count) {
-            move_bytes(&leaf->extents[glb], &leaf->extents[glb + 1],
+            __builtin_memmove(&leaf->extents[glb], &leaf->extents[glb + 1],
                        (uint64_t)(count - glb - 1) * sizeof(extent_t));
         }
         leaf->extents[count - 1] = extent_t{};
@@ -1416,7 +1404,7 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
     leaf->extents[glb] = left;
     const uint16_t ipos = (uint16_t)(glb + 1);
     if (ipos < count) {
-        move_bytes(&leaf->extents[ipos + 1], &leaf->extents[ipos],
+        __builtin_memmove(&leaf->extents[ipos + 1], &leaf->extents[ipos],
                    (uint64_t)(count - ipos) * sizeof(extent_t));
     }
     leaf->extents[ipos] = right;

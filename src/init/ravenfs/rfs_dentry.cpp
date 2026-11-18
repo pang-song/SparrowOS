@@ -180,18 +180,6 @@ struct dir_ref {
 
 int resolve_dir(mount& m, const parsed_path& pp, dir_ref* dir);
 
-/* 叶内条目搬移（替换 __builtin_memmove：init.elf 无 libc，memmove 会落成
- * 未定义符号）。字节级、方向按重叠关系选择；叶缓冲 ≤8K，成本可忽略。 */
-void move_entry_bytes(uint8_t* dst, const uint8_t* src, uint64_t bytes)
-{
-    if (dst == src || bytes == 0) return;
-    if (dst < src) {
-        for (uint64_t i = 0; i < bytes; ++i) dst[i] = src[i];
-    } else {
-        for (uint64_t i = bytes; i > 0; --i) dst[i - 1] = src[i - 1];
-    }
-}
-
 /* 条目名 vs 目标名：先比公共前缀，再比长度（god dentry_name_cmp 对位）。
  *
  * W7.6：条目名 = 内联 name[0..min(40,len)) +（len>40 时）名字数据面外置尾部。
@@ -819,7 +807,7 @@ void leaf_insert_entry(Bptree_ddentry_leaf_node_t* leaf, uint32_t count, uint32_
     if (at < count) {
         auto* base = reinterpret_cast<uint8_t*>(&leaf->entries[0]);
         const uint64_t ent_bytes = sizeof(ddentry_t);
-        move_entry_bytes(base + (uint64_t)(at + 1) * ent_bytes,
+        __builtin_memmove(base + (uint64_t)(at + 1) * ent_bytes,
                          base + (uint64_t)at * ent_bytes,
                          (uint64_t)(count - at) * ent_bytes);
     }
@@ -1041,7 +1029,7 @@ int split_cascade(mount& m, dend_journal& jr, const dentry_trace& tr,
 
         p->hints[idx].hash_max = low_max;
         if ((uint32_t)idx + 1 < pcnt) {
-            move_entry_bytes(reinterpret_cast<uint8_t*>(&p->hints[idx + 2]),
+            __builtin_memmove(reinterpret_cast<uint8_t*>(&p->hints[idx + 2]),
                              reinterpret_cast<uint8_t*>(&p->hints[idx + 1]),
                              (uint64_t)(pcnt - idx - 1) * sizeof(ddentry_hint_t));
         }

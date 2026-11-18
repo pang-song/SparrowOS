@@ -81,14 +81,7 @@ shell_screen_t* g_screen      = nullptr;
 kshell_v2_frontend g_frontend = {};
 int          g_factory_state  = 0;   // 0=未造 1=就绪 2=失败（缓存，不再重试）
 
-// ── 零依赖字节工具（内核无通用 memmove 声明；行内编辑全是重叠搬移）──
-void bytes_copy(char* d, const char* s, size_t n) { for (size_t i = 0; i < n; ++i) d[i] = s[i]; }
-void bytes_move(char* d, const char* s, size_t n)   // memmove 语义
-{
-    if (d == s || n == 0) return;
-    if (d < s) { for (size_t i = 0; i < n; ++i) d[i] = s[i]; }
-    else       { for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1]; }
-}
+// ── 字节工具（wheels.asm 已提供 GPR-only memcpy/memmove；行内编辑是重叠搬移）──
 int u64_to_dec(char* p, uint64_t v)                // 无 printf 依赖的十进制
 {
     char t[20];
@@ -403,7 +396,7 @@ void push_history(screen_ctx* c, const char* s, size_t n)
     }
     char* e = new char[n + 1];
     if (!e) return;
-    bytes_copy(e, s, n);
+    __builtin_memcpy(e, s, n);
     e[n] = '\0';
     c->hist[c->hist_count++] = e;
     c->hist_pos = (int)c->hist_count;                            // 入库后恒回活行
@@ -419,7 +412,7 @@ void history_move(screen_ctx* c, char* buf, size_t cap, int dir)
         {
             int n = c->len;
             if (n > (int)kshell_v2_cfg::LINE_MAX - 1) n = (int)kshell_v2_cfg::LINE_MAX - 1;
-            bytes_copy(c->live_stash, buf, (size_t)n);
+            __builtin_memcpy(c->live_stash, buf, (size_t)n);
             c->live_stash[n] = '\0';
             c->live_len = n;
             c->hist_pos = (int)c->hist_count - 1;
@@ -437,7 +430,7 @@ void history_move(screen_ctx* c, char* buf, size_t cap, int dir)
     {
         int n = c->live_len;
         if ((size_t)n >= cap) n = (int)cap - 1;
-        bytes_copy(buf, c->live_stash, (size_t)n);
+        __builtin_memcpy(buf, c->live_stash, (size_t)n);
         buf[n] = '\0';
         c->len = c->cur = n;
         return;
@@ -445,7 +438,7 @@ void history_move(screen_ctx* c, char* buf, size_t cap, int dir)
     const char* e = c->hist[c->hist_pos];
     int n = 0;
     while (e[n] && (size_t)n < cap - 1) ++n;                     // 条目本就 ≤ edit_cap；防御钳制
-    bytes_copy(buf, e, (size_t)n);
+    __builtin_memcpy(buf, e, (size_t)n);
     buf[n] = '\0';
     c->len = c->cur = n;                                         // 光标默认行尾
 }
@@ -479,7 +472,7 @@ int edit_key(screen_ctx* c, char* buf, size_t cap, const key_t& k)
         case kact::backspace:
             if (c->cur > 0)
             {
-                bytes_move(buf + (c->cur - 1), buf + c->cur, (size_t)(c->len - c->cur));
+                __builtin_memmove(buf + (c->cur - 1), buf + c->cur, (size_t)(c->len - c->cur));
                 --c->cur; --c->len; buf[c->len] = '\0';
                 exited_browse(); activity(); redraw_edit(c, buf);
             }
@@ -488,7 +481,7 @@ int edit_key(screen_ctx* c, char* buf, size_t cap, const key_t& k)
         case kact::del:
             if (c->cur < c->len)
             {
-                bytes_move(buf + c->cur, buf + c->cur + 1, (size_t)(c->len - c->cur - 1));
+                __builtin_memmove(buf + c->cur, buf + c->cur + 1, (size_t)(c->len - c->cur - 1));
                 --c->len; buf[c->len] = '\0';
                 exited_browse(); activity(); redraw_edit(c, buf);
             }
@@ -516,7 +509,7 @@ int edit_key(screen_ctx* c, char* buf, size_t cap, const key_t& k)
                 return -1;
             }
             if (c->cur < c->len)
-                bytes_move(buf + c->cur + 1, buf + c->cur, (size_t)(c->len - c->cur));
+                __builtin_memmove(buf + c->cur + 1, buf + c->cur, (size_t)(c->len - c->cur));
             buf[c->cur] = k.c;
             ++c->cur; ++c->len;
             exited_browse(); activity(); redraw_edit(c, buf);      // 只有 insert 模式
