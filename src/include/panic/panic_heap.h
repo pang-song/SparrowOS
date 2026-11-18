@@ -19,7 +19,7 @@
 //   · 失败 = 没有堆，MMU 重建与屏幕整块降级（串口照旧），绝不 halt；
 //   · OOM 在 panic 世界不可恢复：operator new 打一行日志后停住，
 //     绝不返回 nullptr 让调用方踩空。想优雅降级的调用方先用 free_bytes()
-//     做预算闸门（屏幕矩阵即如此）。
+//     做预算闸门（屏幕矩阵即如此），或走 panic_heap_try_alloc（返 nullptr）。
 // ════════════════════════════════════════════════════════════════════
 
 // 建堆。vbase = 物理访问窗基址，pa_limit = 窗的物理上界（bbs->dram_top）。
@@ -30,3 +30,18 @@ bool     panic_heap_ready();
 uint64_t panic_heap_capacity();    ///< 数据面字节数（16 MiB）
 uint64_t panic_heap_free_bytes();  ///< 剩余可分配字节（按 8B 粒度折算）
 uint64_t panic_heap_used_bytes();  ///< 当前存活分配的 payload 累计
+
+/**
+ * 可失败的分配入口（2026-11-18 新增，给环境注入用）。
+ *
+ * 为什么需要它：全局 operator new 的契约是「OOM 停住」，而 ravenfs 分配器
+ * 的失败原子要求「拿不到就返回 nullptr，树/位图一位不动」。同一块堆上并存
+ * 两种语义：调用方自己决定要哪一种 —— 想停机用 operator new，想回滚用这里。
+ *
+ *   · 堆未建好 / size 超 4GiB / 真 OOM → 返回 nullptr，**不打印、不停机**；
+ *   · 归还用 panic_heap_free（与 operator delete 同一条 free 路径）；
+ *   · 对齐分配仍由调用方用「多要一块 + 原指针存前面」包装（panic_heap.h
+ *     不导出 g_panic_heap，拿不到 alloc_flags_t 的重载）。
+ */
+void* panic_heap_try_alloc(uint64_t size);
+void  panic_heap_free(void* ptr);

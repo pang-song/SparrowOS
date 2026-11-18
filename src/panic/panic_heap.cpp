@@ -127,6 +127,20 @@ void* operator new(size_t n)
 
 void* operator new[](size_t n) { return ::operator new(n); }
 
+/* ── 可失败入口（ravenfs 环境注入用；OOM 不停机）────────────────────
+ * 与 operator new 共用同一块堆与同一条 free 路径，只是把失败翻译成 nullptr。
+ * 注意：size 超 4GiB 也按失败处理（init_heap 的尺寸域是 u32）。 */
+void* panic_heap_try_alloc(uint64_t size)
+{
+    if (!g_ready || size == 0 || size > 0xFFFFFFFFull) return nullptr;
+    return g_panic_heap.alloc((uint32_t)size);
+}
+
+void panic_heap_free(void* p)
+{
+    if (p != nullptr) g_panic_heap.free(p);
+}
+
 // 归还真正回到堆：init_heap::free 会清位图 + 归并扫描游标，可复用。
 void operator delete(void* p) noexcept      { g_panic_heap.free(p); }
 void operator delete(void* p, size_t) noexcept { g_panic_heap.free(p); }

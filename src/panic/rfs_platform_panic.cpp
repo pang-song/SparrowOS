@@ -33,18 +33,14 @@
 
 /* ── 环境装配（rfs_env_t）：与上面四个自由函数并存的第二形态 ──
  * 四张表照搬自由函数的实现口径（页框 = panic_pmem、窗 = g_pa_window_vbase、
- * 日志 = panic_log、墙钟 = panic_time_now）；heap 表走本世界的全局
- * operator new/delete（panic_heap.cpp 的 16 MiB 堆，OOM 直接停机是既有语义）。 */
+ * 日志 = panic_log、墙钟 = panic_time_now）；heap 表走
+ * panic_heap_try_alloc/panic_heap_free（panic_heap.cpp 的 16 MiB 堆，**可失败**：
+ * 失败返回 nullptr，不停机——ravenfs 分配器的失败原子依赖这一点）。 */
 #include "abi/env_page_space.h"        /* page_space_4k：字节/ppn 对齐换算 */
 #include "init/ravenfs/rfs_env.h"      /* rfs_env_t / rfs_env_complete */
+#include "panic/panic_heap.h"          /* panic_heap_try_alloc / panic_heap_free */
 
-#include <stddef.h>                    /* size_t：operator new 签名 */
-
-// panic.elf 的全局 operator new/delete（定义在 panic_heap.cpp）。
-// panic_heap.h 不导出它们，这里按替换式分配函数的标准签名自行声明。
-void* operator new(size_t size);
-void operator delete(void* ptr) noexcept;
-void operator delete(void* ptr, size_t) noexcept;
+#include <stddef.h>
 
 // bbs 物理访问窗基址（panic.elf 的唯一口径，main.cpp 定义）。
 extern vaddr_t g_pa_window_vbase;
@@ -236,12 +232,15 @@ void* env_ram_va(void* /*ctx*/, uint64_t pa)
 const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
 
 /* ─────────────── 堆 ───────────────
- * panic 的堆只有 ::operator new / delete 两个入口（panic_heap.h 不导出
- * g_panic_heap），因此对齐分配用「多要一块 + 在原指针前保存原始地址」实现：
+ * 对齐分配仍用「多要一块 + 在原指针前保存原始地址」：panic_heap.h 不导出
+ * g_panic_heap，拿不到带 alloc_flags_t 的入口，只能自己抬对齐。
  *   [原始 raw 指针][padding][对齐后的用户区]
  * free 只认 alloc 系的原返回值——按契约它拿到的正是用户区起点，读回头的
  * 8 字节就是 raw，能真正还给堆。所有 alloc/calloc（包括非对齐的）都走
  * 这条路，保证 free 的解读方式唯一。
+ *
+ * 与 operator new 的唯一差别：分配失败返回 nullptr（panic_heap_try_alloc），
+ * 不 halt —— ravenfs 核心据此返回 RC_ERR_STATE 并保持树/位图不动。
  */
 void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
 {
@@ -252,7 +251,8 @@ void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
     if (size > ~0ull - align - sizeof(void*)) return nullptr;
 
     auto* raw = static_cast<uint8_t*>(
-        ::operator new((size_t)(size + align + sizeof(void*))));
+        panic_heap_try_alloc(size + align + sizeof(void*)));
+    if (raw == nullptr) return nullptr;
 
     const uintptr_t base = reinterpret_cast<uintptr_t>(raw) + sizeof(void*);
     const uintptr_t p = (base + (align - 1)) & ~(uintptr_t)(align - 1);
@@ -287,7 +287,7 @@ void* env_heap_calloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
 void env_heap_free(void* /*ctx*/, void* ptr)
 {
     if (ptr == nullptr) return;
-    ::operator delete(reinterpret_cast<void**>(ptr)[-1]);
+    panic_heap_free(reinterpret_cast<void**>(ptr)[-1]);
 }
 
 const heap_env_t g_heap_env = {

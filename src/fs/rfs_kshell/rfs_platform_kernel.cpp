@@ -12,6 +12,13 @@
  *
  * 纪律：单线程、不重试；失败只表示「没拿到」，回滚归调用方。分配与 printk
  * 都要求可睡眠/非 IRQ 上下文——本文件只被 rfs_trimmed 的 kshell 线程调用。
+ *
+ * 堆的失败语义（2026-11-18 修）：**分配失败必须返回 nullptr**，不得走
+ * `::operator new`（它失败时 panic_v2）。ravenfs 分配器的失败原子
+ * （树/位图一位不动 + RC_ERR_STATE）完全建立在这个契约上；如果这里 panic，
+ * 「卷太碎 / 堆不够」会从可回滚错误变成停机。所以本 TU 直接走 kpoolmemmgr
+ * 的 KURD 接口 `__wrapped_heap_alloc`（它负责在 kalloc 期间关中断），
+ * 由这里把 KURD/空指针统一翻译成 nullptr。
  */
 #include <cstdarg>
 #include <cstddef>
@@ -26,15 +33,10 @@
 
 /* ── 环境装配（rfs_env_t）：与上面四个自由函数并存的第二形态 ──
  * 页框 = FreePagesAllocator（kernel_pinned）、窗 = PHYACC_VA、日志 = klog::printk、
- * 墙钟 = ktime::GetTime_in_os、堆 = 内核全局 operator new/delete
- * （kpoolmemmgr，OOM 由 operator new 直接 panic —— 内核既有语义）。 */
+ * 墙钟 = ktime::GetTime_in_os、堆 = kpoolmemmgr（可失败，见下方 heap_alloc_aligned）。 */
 #include "abi/env_page_space.h"        /* page_space_4k：字节/ppn 对齐换算 */
 #include "init/ravenfs/rfs_env.h"      /* rfs_env_t / rfs_env_complete */
-
-// kernel.elf 的全局 operator new/delete（定义在 memory/out_surfaces.cpp）。
-void* operator new(size_t size);
-void operator delete(void* ptr) noexcept;
-void operator delete(void* ptr, size_t) noexcept;
+#include "memory/kpoolmemmgr.h"        /* __wrapped_heap_alloc/free + alloc_flags_t */
 
 namespace rfs {
 
@@ -131,7 +133,7 @@ void platform_time_now(wall_clock_point_t* out)
  * 与 init / panic 两份同构，差别只在底层出口：
  *   page   → FreePagesAllocator（kernel_pinned，OOM 通过 KURD 上报）
  *   window → PHYACC_VA（main_window_vbase）
- *   heap   → 内核全局 operator new/delete
+ *   heap   → kpoolmemmgr（__wrapped_heap_alloc，失败返 nullptr，不 panic）
  * ══════════════════════════════════════════════════════════════════ */
 namespace {
 
@@ -268,25 +270,30 @@ void* env_ram_va(void* /*ctx*/, uint64_t pa)
 const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
 
 /* ─────────────── 堆 ───────────────
- * 内核 operator new 只有 size 与 alloc_flags_t 两种入口，而 kshell 这条 TU 不该
- * 直接依赖 kpoolmemmgr 的 flag 语义；对齐分配用「多要一块 + 原指针存在前面」
- * 实现，free 一律回读那 8 字节：所有 alloc 系都走同一形态，解读方式唯一。
+ * 直接走 kpoolmemmgr 的 KURD 入口，**不经过 operator new**：operator new 在
+ * 内核里失败即 panic_v2，而 ravenfs 核心需要「失败 = 返回 nullptr」才能做
+ * 失败原子（prepare/trim、树不动、返回 RC_ERR_STATE）。
+ *
+ * 对齐由 alloc_flags_t::align_require_log2 交给 kpoolmemmgr 自己处理——
+ * 不再用「多要一块 + 原指针存前面」的包装：那种形态的 free 必须回读头部，
+ * 一旦和 ::operator delete 混用就会还错指针。
  */
 void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
 {
     if (size == 0) return nullptr;
     if (align_log2 < 3) align_log2 = 3;
     if (align_log2 > 32) return nullptr;
-    const uint64_t align = 1ull << align_log2;
-    if (size > ~0ull - align - sizeof(void*)) return nullptr;
 
-    auto* raw = static_cast<uint8_t*>(
-        ::operator new((size_t)(size + align + sizeof(void*))));
+    alloc_flags_t flags = default_flags;
+    flags.align_require_log2 = align_log2;
 
-    const uintptr_t base = reinterpret_cast<uintptr_t>(raw) + sizeof(void*);
-    const uintptr_t p = (base + (align - 1)) & ~(uintptr_t)(align - 1);
-    reinterpret_cast<void**>(p)[-1] = raw;
-    return reinterpret_cast<void*>(p);
+    KURD_t kurd{};
+    void* p = __wrapped_heap_alloc(size, &kurd, flags);
+    if (error_kurd(kurd) || p == nullptr) {
+        if (p != nullptr) __wrapped_heap_free(p);   /* 理论不可达：防御 */
+        return nullptr;
+    }
+    return p;
 }
 
 void* env_heap_alloc(void* /*ctx*/, uint64_t size)
@@ -316,7 +323,7 @@ void* env_heap_calloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
 void env_heap_free(void* /*ctx*/, void* ptr)
 {
     if (ptr == nullptr) return;
-    ::operator delete(reinterpret_cast<void**>(ptr)[-1]);
+    __wrapped_heap_free(ptr);
 }
 
 const heap_env_t g_heap_env = {
