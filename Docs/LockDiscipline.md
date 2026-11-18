@@ -169,7 +169,7 @@ RavenFS full driver（待接线，先登记预期序）：
 | `interrupt_manage_lock` | spinlock | 中断信息通路（低频全局大锁） | arch | 待补 | 待登记 |
 | `FPA_modify` | spinlock | FPA 元数据 | memory | 待补 | 待登记 |
 | `BuddyControlBlock::lock` | trylock | BCB 空闲链表 | memory | 待补 | 待登记 |
-| `hcb_lock` | trylock | heap 控制块 | memory | 待补 | 待登记 |
+| `hcb_lock` | trylock | heap 控制块 | memory | **必须 irq-save**：`kalloc/kfree` 持它时同核中断会重入（NVMe CQ ISR → `bq_pop_all` → `operator delete` → `kfree`）；已用 `spintrylock_*_interrupt_about_guard` | 2026-11-17 止血（KVM 自死锁） |
 | `AddresSpace::lock`（两处）、`GMlock`、`kspace_pagetable_modify_lock` | rwlock / spinlock | 地址空间 / 页表结构 | memory | 待补 | 待登记 |
 | `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
 | `textConsole` 锁（实例 + `runtime_service_create_lock`） | trylock | GOP 控制台 / 创建 | console | 待补 | 待登记 |
@@ -245,8 +245,14 @@ RavenFS full driver（待接线，先登记预期序）：
 
 ## 八、待办（未成文锁序）
 
-- 内存子系统整体缺锁序表：`FPA_modify` / `BCB::lock` / `hcb_lock` / `AddresSpace` 三把 /
+- 内存子系统整体缺锁序表：`FPA_modify` / `BCB::lock` / `AddresSpace` 三把 /
   `kspace_pagetable_modify_lock` 之间的层级未记录，跨模块加锁路径无法校验。
+  （`hcb_lock` 已于 2026-11-17 补上 IRQ 语义，见登记表；它与上述几把的层级仍未成文。）
+- **中断内不碰堆**（结构性未做，2026-11-17 记录）：NVMe CQ ISR 在
+  `wait_queue.lock` 内 `bq_pop_all` → `operator delete` → `kfree`，于是一旦
+  堆锁不是 irq-save，就构成 `wait_queue.lock → hcb_lock` 的中断内锁链。
+  当前靠 `hcb_lock` 自身 irq-save 止血；根治方向是 ISR 里不释放节点
+  （延迟归还 / 节点池化），以及 `sched()` 不要在 `sched_lock` 里 free ready 队列节点。
 - `block_queue_spec.md` 已随句柄系统冻结（文件顶部有退役横幅），其中 §3/§4 关于
   `qlock → task_lock` 嵌套的字面张力不再维护——现行路径以 `locked_list::lock` 为准。
 - `spintrylock` 使用点的失败语义（重试间隔/放弃后的返回值）未统一，需一轮审计。

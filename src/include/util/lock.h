@@ -122,3 +122,32 @@ class spintrylock_try_guard{
     bool is_locked() const;
     ~spintrylock_try_guard();
 };
+/**
+ * spintrylock 的「关中断」版本。
+ *
+ * 为什么必须有：上面两个 guard 只 lock/unlock，不动 IF。持锁期间同核中断若
+ * 也走同一把锁（典型：堆锁 + 中断里 kfree），被中断者永远回不来 —— 自死锁。
+ *
+ * 语义与 spinlock_interrupt_about_guard 一致：
+ *   构造 = 记住 IF → 关中断 → lock（try 版失败也保持关中断到析构）；
+ *   析构 = unlock → 还原 IF。
+ */
+class spintrylock_spin_interrupt_about_guard{
+    spintrylock_cpp_t& lock_ref;
+    lock_flags flag;
+    public:
+    explicit spintrylock_spin_interrupt_about_guard(spintrylock_cpp_t& lock);
+    spintrylock_spin_interrupt_about_guard(const spintrylock_spin_interrupt_about_guard&) = delete;
+    spintrylock_spin_interrupt_about_guard&operator=(const spintrylock_spin_interrupt_about_guard&)=delete;
+    ~spintrylock_spin_interrupt_about_guard();
+};
+class spintrylock_try_interrupt_about_guard{
+    spintrylock_cpp_t* lock_ref;
+    lock_flags flag;
+    public:
+    explicit spintrylock_try_interrupt_about_guard(spintrylock_cpp_t* lock);
+    spintrylock_try_interrupt_about_guard(const spintrylock_try_interrupt_about_guard&) = delete;
+    spintrylock_try_interrupt_about_guard&operator=(const spintrylock_try_interrupt_about_guard&)=delete;
+    bool is_locked() const;
+    ~spintrylock_try_interrupt_about_guard();
+};

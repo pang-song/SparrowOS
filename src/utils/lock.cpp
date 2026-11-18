@@ -229,3 +229,55 @@ spintrylock_try_guard::~spintrylock_try_guard()
         lock_ref->unlock();
     }
 }
+spintrylock_spin_interrupt_about_guard::spintrylock_spin_interrupt_about_guard(spintrylock_cpp_t &lock)
+    : lock_ref(lock)
+{
+    // 先关中断再等锁：持这组锁的调用方（堆分配 / 释放）随时可能被同核中断
+    // 打断，而中断里同样会走 kfree → 同一把锁。
+    flag.if_enable_accept_interrupt=get_if_enable_accept_interrupt();
+    #ifdef KERNEL_MODE
+    disable_interrupts();
+    #endif
+    lock_ref.lock();
+}
+spintrylock_spin_interrupt_about_guard::~spintrylock_spin_interrupt_about_guard()
+{
+    lock_ref.unlock();
+    #ifdef KERNEL_MODE
+    if(flag.if_enable_accept_interrupt){
+        enable_interrupts();
+    }else{
+        disable_interrupts();
+    }
+    #endif
+}
+spintrylock_try_interrupt_about_guard::spintrylock_try_interrupt_about_guard(spintrylock_cpp_t *lock)
+    : lock_ref(nullptr)
+{
+    // try 失败也保持关中断到析构：调用方紧接着会去试下一把锁（同一轮扫描），
+    // 中途开中断只会让"扫描到拿锁"这段重新变成可被打断的窗口。
+    flag.if_enable_accept_interrupt=get_if_enable_accept_interrupt();
+    #ifdef KERNEL_MODE
+    disable_interrupts();
+    #endif
+    if (lock && lock->try_lock()) {
+        lock_ref = lock;
+    }
+}
+bool spintrylock_try_interrupt_about_guard::is_locked() const
+{
+    return lock_ref;
+}
+spintrylock_try_interrupt_about_guard::~spintrylock_try_interrupt_about_guard()
+{
+    if(lock_ref){
+        lock_ref->unlock();
+    }
+    #ifdef KERNEL_MODE
+    if(flag.if_enable_accept_interrupt){
+        enable_interrupts();
+    }else{
+        disable_interrupts();
+    }
+    #endif
+}

@@ -289,7 +289,7 @@ void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags
         // Phase 1: 本 CPU 热点堆（优先，cache 亲和）
         for (uint32_t i = hotspot_start; i < hotspot_end; ++i) {
             HCB_v2* hcb = &HCB_ARRAY[i];
-            { spintrylock_try_guard _g(&hcb->hcb_lock);
+            { spintrylock_try_interrupt_about_guard _g(&hcb->hcb_lock);
             if (!_g.is_locked()) continue;
 
             if (!hcb->valid) {
@@ -308,7 +308,7 @@ void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags
         for (uint32_t i = 0; i < hcb_count; ++i) {
             if (i >= hotspot_start && i < hotspot_end) continue;
             HCB_v2* hcb = &HCB_ARRAY[i];
-            { spintrylock_try_guard _g(&hcb->hcb_lock);
+            { spintrylock_try_interrupt_about_guard _g(&hcb->hcb_lock);
             if (!_g.is_locked()) continue;
 
             if (!hcb->valid) {
@@ -325,7 +325,7 @@ void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags
     }
 
     // Phase 3: first_linekd_heap fallback（自旋等待）
-    { spintrylock_spin_guard _g(first_linekd_heap.hcb_lock);
+    { spintrylock_spin_interrupt_about_guard _g(first_linekd_heap.hcb_lock);
     contain = first_linekd_heap.alloc(ptr, size, flags);
     if (success_all_kurd(contain)) {
         no_succes_report = contain;
@@ -358,7 +358,7 @@ void* kpoolmemmgr_t::realloc(void* ptr, KURD_t& no_succes_report, uint64_t size,
     }
     KURD_t contain;
     {// 锁定目标 HCB（自旋等待）
-        spintrylock_spin_guard _g(hcb->hcb_lock);
+        spintrylock_spin_interrupt_about_guard _g(hcb->hcb_lock);
         contain = hcb->realloc(ptr, size, flags);
     }
     if (!success_all_kurd(contain)) {
@@ -383,7 +383,7 @@ void kpoolmemmgr_t::clear(void* ptr)
     if (!ptr) return;
     HCB_v2* hcb = find_hcb_by_address(ptr);
     if (!hcb) return;
-    spintrylock_spin_guard _g(hcb->hcb_lock);
+    spintrylock_spin_interrupt_about_guard _g(hcb->hcb_lock);
     hcb->clear(ptr);
 }
 
@@ -395,7 +395,7 @@ void kpoolmemmgr_t::kfree(void* ptr)
     if (!hcb) return;
 
     // 锁定目标 HCB（自旋等待）
-    spintrylock_spin_guard _g(hcb->hcb_lock);
+    spintrylock_spin_interrupt_about_guard _g(hcb->hcb_lock);
 
     KURD_t contain = hcb->free(ptr);
     if (contain.result == result_code::FATAL && contain.level == level_code::FATAL) {
