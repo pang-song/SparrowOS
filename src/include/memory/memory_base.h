@@ -269,6 +269,7 @@ struct buddy_alloc_params{
 constexpr buddy_alloc_params BUDDY_ALLOC_DEFAULT_FLAG{
     .numa = 0,
     .try_lock_always_try = 0,
+    .must_down_4gb = 0,
     .align_log2 = 12
 };
 constexpr buddy_alloc_params BUDDY_ALLOC_ALWAYS_TRY{

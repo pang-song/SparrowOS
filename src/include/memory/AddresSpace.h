@@ -245,6 +245,7 @@ public:
 static constexpr alloc_flags_t specify_alloc_flag={
     .force_first_linekd_heap=true,
     .is_when_realloc_force_new_addr=false,
+    .align_require_log2=3
 };
 protected:
     Node* allocate_node(const VM_DESC& val) override
