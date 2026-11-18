@@ -93,6 +93,9 @@ section .text
 
 ; ── 公共解复用：保存全部 GPR → 标好 self/canary → 交给 C++ 打印并停机 ──
 vec_demux_common:
+    ; DF 契约：memset/memcpy/memmove 可能临时 std（wheels.asm），中断/异常
+    ; 落在该区间内时这里必须先把 DF 清掉，否则后续 rep 串操作方向错误。
+    cld
     ; 入口栈：[rsp] = 向量号（桩压入），[rsp+8] = errcode 或 rip
     PUSH_GPRS
     ; 此刻：[rsp+0..119] = GPR，[rsp+120] = 向量号槽，[rsp+128] = errcode/rip

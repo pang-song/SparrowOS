@@ -249,6 +249,19 @@ libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 
 - 搜索路径：`-I src/ -I src/arch/x86_64/boot/`
 - 入口/异常/原子操作的汇编集中在既有文件，不新开“临时 asm”
 
+**DF（方向标志）契约**：
+
+- 内核常态 **DF=0**。`wheels.asm` 的 `memmove` 在重叠后向路径会临时
+  `std` + 反向 `rep movsb`，`rep` 后立刻 `cld`（与 Linux
+  `arch/x86/lib/memmove_64.S` 的 `MEMMOVE_BYTES` 一致）。
+- **每一个会进入 C/C++ 处理体的中断/异常入口，第一条指令必须是 `cld`**
+  （Linux `idtentry` 宏同样如此）。原因：中断、NMI 或 `rep movsb`
+  中途的 #PF 都可能落在 DF=1 窗口内；入口不清 DF，后续 `rep movs/stos/
+  cmps` 会反向执行，属于静默数据损坏。
+- 新增入口桩（IDT、FRED、AP、panic 世界）时，`cld` 必须写在宏/公共
+  解复用体最前面；只做现场冻结并 `hlt`、不调用 C 代码的早期 32 位桩可
+  豁免，但要在注释里写明理由。
+
 ---
 
 ## 四、已知陷阱（考古已确认，别重踩）

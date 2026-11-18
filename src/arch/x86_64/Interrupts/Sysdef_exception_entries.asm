@@ -65,7 +65,11 @@ extern panic_nmi_park_fast
 extern g_panic_park_latched
 
 ; --- 异常入口宏（无错误码） ---
+; cld 必须在最前面：memmove 的重叠后向路径会临时 std，若异常/中断
+; 落在 rep movsb 区间内（例如 #PF），这里不先清 DF，后续 rep 串操作
+; 就会按倒序执行。Linux 的 idtentry 宏同样以 cld 开头。
 %macro EXCEPTION_ENTRY 2
+    cld
     sub rsp, 8
     push rbp
     push r15
@@ -135,6 +139,7 @@ extern g_panic_park_latched
 
 ; --- 异常入口宏（带错误码） ---
 %macro EXCEPTION_ENTRY_WITH_ERRCODE 2
+    cld
     push rbp
     push r15
     push r14
@@ -213,6 +218,9 @@ breakpoint_bare_enter:
 global nmi_bare_enter
 extern nmi_cpp_enter
 nmi_bare_enter:
+    ; NMI 可能在 memmove 的 std 区间内到来；自锁存快捷路径不经过
+    ; EXCEPTION_ENTRY 宏，所以这里单独清 DF。
+    cld
     ; ── NMI 自锁存：已有一个停车者时，不压异常帧，直接记录并停 ──
     ;   不压帧是关键：否则每次 NMI 都在 IST 栈上再叠一层，~186 次就溢出。
     cmp byte [rel g_panic_park_latched], 0
@@ -277,6 +285,7 @@ extern fred_user_cpp_enter
 extern fred_base
 align 4096
 fred_base:
+    cld                              ; DF 契约：见 EXCEPTION_ENTRY 注释
     push rbp
     push r15
     push r14
@@ -321,6 +330,7 @@ fred_base:
 global fred_supervisor_entry
 extern fred_supervisor_cpp_entry
 fred_supervisor_entry:
+    cld                              ; DF 契约：见 EXCEPTION_ENTRY 注释
     push rbp
     push r15
     push r14
@@ -387,6 +397,7 @@ vec_demux_table:
 VEC_OFFSET equ 15 * 8          ; vec 在 15 个 GPR 之下
 
 vec_demux_common:
+    cld                              ; DF 契约：见 EXCEPTION_ENTRY 注释
     push rbp
     push r15
     push r14

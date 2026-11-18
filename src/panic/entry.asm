@@ -42,6 +42,7 @@ extern panic_gdtr                  ; GDTR（C 侧 panic_gdtr，指向 g_panic_gd
 section .text
 align 16
 _panic_entry:
+    cld                              ; panic 世界从 DF=0 起步
     ; GDTR 由 C 侧给出：limit = 3*8-1，base = &g_panic_gdt[0]
     ; （表在 .data，可写：段寄存器重装会让 CPU 回写描述符的 Accessed 位，
     ;   只读映射下 mov ds 会直接 #PF(W=1) —— 2026-10-30 TCG 实测。）
@@ -97,6 +98,9 @@ panic_vec_stub_%+v:
 ; rax，即结构体首字段；rbp 之后紧跟硬件压的 iret（rip/cs/rflags/rsp/ss），
 ; 与 core_ctx.idtctx 对齐。向量号已由桩压在 iret 之前 = core_ctx.num。
 panic_vec_common:
+    ; DF 契约：memmove 重叠路径会临时 std；panic 世界的 IDT 入口同样
+    ; 必须先把 DF 清掉（与 kernel 侧入口一致）。
+    cld
     push rbp
     push r15
     push r14

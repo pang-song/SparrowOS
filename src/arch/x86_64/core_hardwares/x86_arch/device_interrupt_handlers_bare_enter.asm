@@ -2,6 +2,8 @@ section .text
 
 %macro INTERRUPT_ENTRY_WITH_ERRCODE 1
 
+    ; DF 契约：memmove 重叠路径会临时 std，入口必须先 cld
+    cld
     push rbp
     push r15
     push r14

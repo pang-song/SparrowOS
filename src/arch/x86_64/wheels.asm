@@ -200,13 +200,17 @@ memcpy:
 ; void *memmove(void *dest, const void *src, size_t n)
 ; ================================================================
 ; 为什么需要它：memcpy 的契约要求区间不重叠；ravenfs / 内核行编辑等场景
-; 天然有重叠搬移。旧实现是 ksystemramcpy(src, dest, n)（参数顺序与标准相反，
-; 且用 std 倒序 rep movsb，复制期间 DF=1——同核中断 ISR 会继承这个方向位）。
+; 天然有重叠搬移。
 ;
-; 本实现：
-;   · 非重叠/后向安全 → 前向 rep movsb（快路径，DF 始终 0）；
-;   · 真重叠（dst > src 且 src+n > dst）→ 逐字节倒序拷贝。慢，但这是
-;     少见路径；正确性优先，且不碰 DF。
+; 本实现（对齐 Linux arch/x86/lib/memmove_64.S 的 MEMMOVE_BYTES 路径）：
+;   · 非重叠/后向安全 → 前向 rep movsb（DF 保持 0）；
+;   · 真重叠（dst > src 且 src+n > dst）→ 指针移到末尾，std + 反向
+;     rep movsb，完成后立即 cld。
+;
+; ⚠ DF=1 只在这条 rep 指令区间内存在。期间可能到来中断、NMI，也可能
+;   在 rep movsb 中途踩到 #PF——所以【每一个进入 C/C++ 处理体的中断/
+;   异常入口都必须在最前面 cld】（见 CONSTITUTION.md §3.5）。这是本实现
+;   的配套契约，不是可选项。Linux 的 idtentry 宏开头同样有 cld。
 ; ================================================================
 global memmove
 memmove:
@@ -224,14 +228,14 @@ memmove:
     cmp     rcx, rdi
     jbe     .forward            ; 区间不相交
 
-    ; 重叠慢路径：从尾到头。rcx 先归一化为下标（n-1 .. 0）
+    ; 重叠：从末尾倒序 rep movsb。rdi/rsi 指向各自区间的最后一个字节，
+    ; DF=1 让 rep 递减；rep 结束后必须立刻 cld 再返回。
+    lea     rdi, [rdi + rdx - 1]
+    lea     rsi, [rsi + rdx - 1]
     mov     rcx, rdx
-.back:
-    dec     rcx
-    mov     r8b, [rsi + rcx]
-    mov     [rdi + rcx], r8b
-    test    rcx, rcx
-    jnz     .back
+    std
+    rep movsb
+    cld
     ret
 
 .forward:
