@@ -163,6 +163,8 @@ clean:
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
+	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
+	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
 # 依赖：真源 ../utils/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
@@ -425,3 +427,47 @@ run_kblk_block_device_test: kblk_block_device_test
 	./kblk_block_device_test
 
 .PHONY: run_kblk_block_device_test
+
+# ────────────────────────────────────────────────────────────────
+# wheels_host_test — wheels.asm 用户态正确性 + 性能对比
+#   正确性：独立逐字节参考实现差分 + canary + DF 检查 + guard-page fork
+#   性能：wheels-asm / 旧 asm 逐字节原语 / C -O0 / C -O2(no-builtin) /
+#         C -O2(builtin，可能折叠成 mem* 调用) / glibc(dlsym)
+#   注意：本测试在可执行文件里定义 mem*，宿主 libc 的调用会解析到
+#         wheels.asm 的符号；glibc 坐标必须经 dlsym(RTLD_NEXT) 取。
+# ────────────────────────────────────────────────────────────────
+WHEELS_TEST_FLAGS = $(BASE_FLAGS) -std=c++23 -O2 -fno-builtin -fno-stack-protector \
+                    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+
+wheels_host_test.o: wheels_host_test.cpp
+	$(CXX) $(WHEELS_TEST_FLAGS) -c -o $@ $<
+
+wheels_host_asm.o: ../arch/x86_64/wheels.asm
+	nasm -f elf64 -g -F dwarf -o $@ $<
+
+wheels_bench_primitive.o: wheels_bench_primitive.asm
+	nasm -f elf64 -g -F dwarf -o $@ $<
+
+wheels_bench_variants_o0.o: wheels_bench_variants.cpp
+	$(CXX) $(WHEELS_TEST_FLAGS) -O0 -DVBENCH_SUFFIX=_o0 -c -o $@ $<
+
+wheels_bench_variants_o2.o: wheels_bench_variants.cpp
+	$(CXX) $(WHEELS_TEST_FLAGS) -O2 -DVBENCH_SUFFIX=_o2 -c -o $@ $<
+
+# builtin 组故意不加 -fno-builtin：考察 GCC 把逐字节循环折叠成 mem* 调用后的性能
+wheels_bench_variants_o2b.o: wheels_bench_variants.cpp
+	$(CXX) $(BASE_FLAGS) -std=c++23 -O2 -fno-stack-protector \
+	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 \
+	    -DVBENCH_SUFFIX=_o2b -c -o $@ $<
+
+WHEELS_TEST_OBJS = wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o \
+                   wheels_bench_variants_o0.o wheels_bench_variants_o2.o \
+                   wheels_bench_variants_o2b.o
+
+wheels_host_test: $(WHEELS_TEST_OBJS)
+	$(CXX) -o $@ $(WHEELS_TEST_OBJS) -ldl
+
+run_wheels_host_test: wheels_host_test
+	./wheels_host_test
+
+.PHONY: run_wheels_host_test
