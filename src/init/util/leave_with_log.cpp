@@ -250,20 +250,12 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
                     "（init.leave_with_log.row_hammer_attackt_reasearch=0），跳过");
     }
 
-    /* 上面这一步又往 ring 里写了若干条记录；header 里的里程/条数快照必须跟着
-     * 刷新 —— 否则读回方按 mileage 重建环形顺序时，会把这些新记录当成
-     * "尚未提交的尾巴"丢掉。payload 是本刻的活体缓冲，header 就必须是本刻口径。 */
-    h.record_count = soul->accumulate_record_count;
-    h.mileage      = soul->accumulate_mileage;
-
-    const int rc = init_leave_with_log_sink(
-        &h, soul->buff, soul->buffSize, h.target_uuid, target);
-    init_printk("leave_with_log: sink rc=%d", rc);
-
-    /* ── 可选：sink 之后再落一份全量物理 RAM（RavenFS 上的 .vmcore）──
+    /* ── 可选：在 sink 之前先落一份全量物理 RAM（RavenFS 上的 .vmcore）──
      * 只在 /boot.cfg 的 init.leave_with_log.dump_full_ram=1 时执行。
      * 必须在 env.shutdown() 之前：target 的控制器/命名空间还活着。
-     * fullmemdump 自己会挂载/卸载一个 entity；sink 的 entity 已析构、盘已 sync。 */
+     * fullmemdump 自己会挂载/卸载一个 entity，与 sink 的实体互不相干。
+     * 顺序放在 sink 之前：这样转储过程自己产生的记录也能进这次落盘的 ring
+     * （header 快照已随之移到 sink 之前刷新，见下方）。 */
     bool dump_ok = true;
     if (g_init_boot_cfg.leave_with_log_dump_full_ram) {
         uint64_t segcnt = 0;
@@ -364,7 +356,16 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
             }
         }
     }
+    /* 最后一次 ring 写入可能就是上面的转储过程；header 的里程/条数快照必须
+     * 在 sink 之前刷新 —— 否则读回方按 mileage 重建环形顺序时，会把这些记录
+     * 当成"尚未提交的尾巴"丢掉。payload 是本刻的活体缓冲，header 就必须是
+     * 本刻口径。 */
+    h.record_count = soul->accumulate_record_count;
+    h.mileage      = soul->accumulate_mileage;
 
+    const int rc = init_leave_with_log_sink(
+        &h, soul->buff, soul->buffSize, h.target_uuid, target);
+    init_printk("leave_with_log: sink rc=%d", rc);
     env.shutdown();   // 出函数必须关机所有 NVMe
     return (rc == 0) && dump_ok;
 }
