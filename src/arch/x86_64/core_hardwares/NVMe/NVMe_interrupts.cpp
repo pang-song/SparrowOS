@@ -108,7 +108,7 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
     }
 
     NVMe::command_result_t r;
-    ksystemramcpy(&sq.complete_commands_bank[cid],&r,16);
+    memmove(&r, &sq.complete_commands_bank[cid], 16);
     release_cmd(qid,cid);
     r.fields.result_type = NVMe::command_result_types::command_executed;
     return r;

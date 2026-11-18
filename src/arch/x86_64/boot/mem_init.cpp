@@ -250,7 +250,7 @@ static KURD_t load_low_half_segments()
 
         // ---- 实际加载：文件内容 → 链接物理地址（经主窗口） ----
         if (ph->p_filesz > 0) {
-            ksystemramcpy(elf_b + ph->p_offset, (void*)PHYACC_VA(pa), ph->p_filesz);
+            memmove((void*)PHYACC_VA(pa), elf_b + ph->p_offset, ph->p_filesz);
         }
         if (ph->p_memsz > ph->p_filesz) {
             ksetmem_8((void*)PHYACC_VA(pa + ph->p_filesz), 0, ph->p_memsz - ph->p_filesz);

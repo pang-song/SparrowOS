@@ -181,8 +181,7 @@ bool PhyAddrAccessor::paddr_memcpy(phyaddr_t dest, phyaddr_t src, uint64_t size)
 
     vaddr_t src_va  = BASIC_interval.vbase() + (src  - BASIC_interval.pbase());
     vaddr_t dest_va = BASIC_interval.vbase() + (dest - BASIC_interval.pbase());
-    ksystemramcpy(reinterpret_cast<void*>(src_va),
-                  reinterpret_cast<void*>(dest_va), size);
+    memmove(reinterpret_cast<void*>(dest_va), reinterpret_cast<void*>(src_va), size);
     return true;
 }
 

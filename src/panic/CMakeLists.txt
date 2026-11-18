@@ -38,7 +38,7 @@ add_executable(panic.elf
     # 文本落地（与 kernel 同一份源码）
     ${CMAKE_SOURCE_DIR}/src/utils/shell_screen.cpp      # UTF-8/全半角/滚动
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
-    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/wheels.asm      # ksetmem_* / ksystemramcpy
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/wheels.asm      # ksetmem_* / memmove
 
     # ── 平台中立模块（与 init.elf 同一批 .o）──
     $<TARGET_OBJECTS:nvme_boot_module>

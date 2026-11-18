@@ -190,14 +190,14 @@ phyaddr_t build_init_to_kernel_header(
 
     // ---- phymem_segments ----
     if (seg_sz && seg_view)
-        ksystemramcpy(seg_view, base + segs_off, seg_sz);
+        memmove(base + segs_off, seg_view, seg_sz);
 
     // ---- free_segs_descriptors_table：索引式描述符，逐字拷贝，无需重定位 ----
     //     in_pure_memview_idx → phymem_segments 下标（纯洁视图逐字拷贝）
     //     baseidx_in_memmap   → pages_arr mem 资产内 mem_map 条目下标
     //     下标在两世界解析一致，kernel 直接据下标重建 free 区间。
     if (freeseg_sz && free_segs)
-        ksystemramcpy(free_segs, base + freesegs_off, freeseg_sz);
+        memmove(base + freesegs_off, free_segs, freeseg_sz);
 
     // ---- properties：name 串 + entries + desc blob（name/data 存包内偏移） ----
     if (props_count && g_asset_registry) {
@@ -209,8 +209,8 @@ phyaddr_t build_init_to_kernel_header(
             const uint64_t blob_off = blob_cursor;
             const uint64_t bsz      = plan[i].blob_sz;
 
-            ksystemramcpy(it->name, base + name_off, strlen_in_kernel(it->name) + 1);
-            ksystemramcpy(it->data, base + blob_off, bsz);
+            memmove(base + name_off, it->name, strlen_in_kernel(it->name) + 1);
+            memmove(base + blob_off, it->data, bsz);
 
             dst_ent[i].name = reinterpret_cast<char*>(name_off);
             dst_ent[i].data = reinterpret_cast<void*>(blob_off);

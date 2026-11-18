@@ -139,8 +139,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         init_printk("Phase 3a: kimg pages_set failed"); init_fatal::halt(SRC_LOC());
     }
     // lookup 返回与 rh 同一地址空间（rh 是窗口 VA，故这里也是 VA），不能再套窗口
-    ksystemramcpy((void*)(uint64_t)kelf_in_ramfs_va,
-                  (void*)(uint64_t)PHYACC_VA(kimg_pbase), kelf_sz);
+    memmove((void*)(uint64_t)PHYACC_VA(kimg_pbase), (void*)(uint64_t)kelf_in_ramfs_va, kelf_sz);
     ksetmem_8((void*)(uint64_t)PHYACC_VA(kimg_pbase + kelf_sz), 0, (kelf_pages << 12) - kelf_sz);
     init_printk("Phase 3a: kernel.elf (transient) at 0x%lx size=%lx",
                 (unsigned long)kimg_pbase, (unsigned long)kelf_sz);
@@ -269,7 +268,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
             // NOBITS 在文件里没有源字节，对它算 FNV 没有意义 → 只记大小，掩码位留 0。
         } else {
             void* src = (void*)(uint64_t)PHYACC_VA(kimg_pbase + sh.sh_offset);
-            ksystemramcpy(src, (void*)(uint64_t)PHYACC_VA(pa), sh.sh_size);
+            memmove((void*)(uint64_t)PHYACC_VA(pa), src, sh.sh_size);
             if (sz > sh.sh_size) {
                 ksetmem_8((void*)(uint64_t)PHYACC_VA(pa + sh.sh_size), 0, sz - sh.sh_size);
             }

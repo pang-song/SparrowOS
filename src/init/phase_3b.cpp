@@ -153,7 +153,7 @@ static loc_code_t build_ksymbols(p3b_ctx& ctx, const char* name) {
     if (!p) { init_printk("Phase 3b: sym OOM"); return SRC_LOC(); }
     // ksymbols = 从 initramfs 解包出的文件 → kernel_file_property
     if (page_allocator_v2::pages_set({p, sz}, page_state_t::kernel_file_property) != 0) return SRC_LOC();
-    ksystemramcpy((void*)(uint64_t)sym_in_ramfs_va, (void*)(uint64_t)PHYACC_VA(p), sym_sz);
+    memmove((void*)(uint64_t)PHYACC_VA(p), (void*)(uint64_t)sym_in_ramfs_va, sym_sz);
     asset_reg_add(name, new movable_file_entry_t{ .base_ppn = p >> 12, .size = sym_sz });
     // 异常取证：解包后的 ksymbols 同时给 init 自己的栈回溯用（只记物理描述，
     // 查表走 PHYACC_VA 窗口）。phase 3b 之前异常只有裸地址，属预期降级。
@@ -203,7 +203,7 @@ static loc_code_t build_gop(p3b_ctx& ctx, const char* name) {
         init_printk("Phase 3b: GOP fb: p=0x%lx v=0x%lx", (unsigned long)fb_p, (unsigned long)fb_v);
 
         // 过渡：iv.arch_info.gop_info 仍保留（v1 kernel 消费路径未迁移）
-        ksystemramcpy(gfx, &ctx.iv->arch_info.gop_info, sizeof(*gfx));
+        memmove(&ctx.iv->arch_info.gop_info, gfx, sizeof(*gfx));
         break;
     }
     return 0;

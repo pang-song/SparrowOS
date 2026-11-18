@@ -146,7 +146,7 @@ extern "C" {
 #endif
 
 typedef uint64_t size_t;
-void ksystemramcpy(void*src,void*dest,size_t length);
+void* memmove(void* dest, const void* src, size_t n);   /* 重叠安全；wheels.asm 提供 */
 void linearTBSerialDelete(//这是一个对于线性表删除一段连续项,起始索引a,结束索引b的函数
     uint64_t*TotalEntryCount,
     uint64_t a,

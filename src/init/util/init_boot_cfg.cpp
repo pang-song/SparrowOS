@@ -32,7 +32,7 @@
 #include "init/kernel_mmu.h"                    // init 世界的 PHYACC_VA
 #include "init/page_allocator_v2.h"             // free_ram_explore / pages_set
 #include "init/util/printk.h"
-#include "util/OS_utils.h"                      // ksystemramcpy / ksetmem_8 / align_up
+#include "util/OS_utils.h"                      // memmove / ksetmem_8 / align_up
 
 boot_cfg_t g_init_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
 uint64_t   g_init_boot_cfg_pa = 0;               // 解包区物理基址（0 = 未提供）
@@ -88,7 +88,7 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     }
 
     char* const dst = reinterpret_cast<char*>(PHYACC_VA(frame));
-    ksystemramcpy(reinterpret_cast<void*>(cfg_va), dst, cfg_sz);
+    memmove(dst, reinterpret_cast<void*>(cfg_va), cfg_sz);
     // 只暴露真实文件长度：末页剩余字节清零，不把上一任页内容带进三端。
     ksetmem_8(reinterpret_cast<void*>(PHYACC_VA(frame + cfg_sz)), 0,
               (npg << 12) - cfg_sz);

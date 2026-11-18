@@ -137,12 +137,12 @@ loc_code_t asset_table_t::pour(const init_to_kernel_header_analyzed* pkg)
 
         const uint64_t name_len = strlen_in_kernel(src.name);
         char* name_cp = new char[name_len + 1];
-        ksystemramcpy(const_cast<char*>(src.name), name_cp, name_len + 1);
+        memmove(name_cp, const_cast<char*>(src.name), name_len + 1);
 
         void* data_cp = nullptr;
         if (dsz) {
             data_cp = new uint8_t[dsz];
-            ksystemramcpy(src.data, data_cp, dsz);
+            memmove(data_cp, src.data, dsz);
         }
 
         new_entries[i] = asset_table_entry{

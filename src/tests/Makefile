@@ -166,7 +166,7 @@ clean:
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
 # 依赖：真源 ../utils/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
-#       ss_gop_stubs.cpp 补 ksetmem_*/ksystemramcpy；assets/ 由 font_packer.py 生成。
+#       ss_gop_stubs.cpp 补 ksetmem_*；assets/ 由 font_packer.py 生成。
 SS_FLAGS = -g -O2 -pthread -Ishims -I../include -I/usr/include/efi \
            -Wno-return-type -Wno-multichar -Wno-unused-parameter -Wno-unused-variable
 assets/unifont_plane0.bin:

@@ -17,7 +17,7 @@
  * 调用方（gendisk::pump）必须全量 try_reap 后重判。
  */
 #include "nvme_gendisk.h"
-#include <util/OS_utils.h>            // ksystemramcpy
+#include <util/OS_utils.h>            // memmove
 #include <Scheduler/kthread_abi.h>    // block_if_equal
 #include <Scheduler/task.h>           // task::event_type_t
 
@@ -58,7 +58,7 @@ bool NVMe_gendisk::try_reap(kblk::bio& b, kblk::piece& p)
     if (sq.block_tokens[slot] == NVMe::entry_block_token) return false;
 
     NVMe::command::complete_command_common cqe{};
-    ksystemramcpy(&sq.complete_commands_bank[slot], &cqe, sizeof(cqe));
+    memmove(&cqe, &sq.complete_commands_bank[slot], sizeof(cqe));
 
     const uint16_t native_status = (uint16_t)(cqe.fields.status & 0x7FFFu);
     p.detail = native_status;                      // 15-bit 原生状态，诊断用

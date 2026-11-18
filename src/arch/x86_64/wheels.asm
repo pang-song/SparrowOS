@@ -104,50 +104,6 @@ strncmp_in_kernel:
     ret
 
 ; ================================================================
-; void ksystemramcpy(void *src, void *dest, size_t length)
-; ================================================================
-; C 版本: 逐字节循环或 memcpy → 分支预测惩罚。
-;
-; 硬件加速: rep movsb 一次复制整块内存。
-; 支持重叠区域: src < dest 时从后往前复制 (std)。
-;
-; System V: rdi = src, rsi = dest, rdx = length
-; ================================================================
-global ksystemramcpy
-ksystemramcpy:
-    mov     rcx, rdx            ; length → count
-    test    rcx, rcx
-    jz      .zero
-
-    cmp     rdi, rsi            ; src < dest?
-    jae     .forward
-
-    ; src < dest: 检查重叠 src + length > dest
-    mov     r8, rdi
-    add     r8, rcx             ; r8 = src + length
-    cmp     r8, rsi             ; src + length > dest?
-    jbe     .forward            ; 无重叠 → forward
-
-    ; 有重叠且 src < dest → 从后往前复制
-    xchg    rdi, rsi            ; rdi = dest, rsi = src
-    add     rsi, rcx
-    dec     rsi                 ; rsi = src + length - 1
-    add     rdi, rcx
-    dec     rdi                 ; rdi = dest + length - 1
-    std                         ; 方向 = 递减
-    rep movsb
-    cld                         ; 恢复方向
-    ret
-
-.forward:
-    xchg    rdi, rsi            ; rdi = dest, rsi = src
-    cld
-    rep movsb
-
-.zero:
-    ret
-
-; ================================================================
 ; void ksetmem_8(void *ptr, uint8_t value, uint64_t size_in_byte)
 ; void ksetmem_16(void *ptr, uint16_t value, uint64_t size_in_byte)
 ; void ksetmem_32(void *ptr, uint32_t value, uint64_t size_in_byte)
@@ -238,6 +194,51 @@ memcpy:
     cld
     rep movsb
     mov     rax, r8             ; 返回原始 dest
+    ret
+
+; ================================================================
+; void *memmove(void *dest, const void *src, size_t n)
+; ================================================================
+; 为什么需要它：memcpy 的契约要求区间不重叠；ravenfs / 内核行编辑等场景
+; 天然有重叠搬移。旧实现是 ksystemramcpy(src, dest, n)（参数顺序与标准相反，
+; 且用 std 倒序 rep movsb，复制期间 DF=1——同核中断 ISR 会继承这个方向位）。
+;
+; 本实现：
+;   · 非重叠/后向安全 → 前向 rep movsb（快路径，DF 始终 0）；
+;   · 真重叠（dst > src 且 src+n > dst）→ 逐字节倒序拷贝。慢，但这是
+;     少见路径；正确性优先，且不碰 DF。
+; ================================================================
+global memmove
+memmove:
+    ; rdi = dest, rsi = src, rdx = n
+    mov     rax, rdi            ; 返回值 = dest
+    test    rdx, rdx
+    jz      .done
+
+    cmp     rdi, rsi
+    jbe     .forward            ; dest <= src：前向复制永远安全
+
+    ; dest > src：仅当 src + n > dest 才重叠
+    mov     rcx, rsi
+    add     rcx, rdx
+    cmp     rcx, rdi
+    jbe     .forward            ; 区间不相交
+
+    ; 重叠慢路径：从尾到头。rcx 先归一化为下标（n-1 .. 0）
+    mov     rcx, rdx
+.back:
+    dec     rcx
+    mov     r8b, [rsi + rcx]
+    mov     [rdi + rcx], r8b
+    test    rcx, rcx
+    jnz     .back
+    ret
+
+.forward:
+    mov     rcx, rdx
+    cld
+    rep movsb
+.done:
     ret
 
 ; ================================================================

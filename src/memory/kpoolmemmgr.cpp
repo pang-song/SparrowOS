@@ -375,7 +375,7 @@ void* kpoolmemmgr_t::realloc(void* ptr, KURD_t& no_succes_report, uint64_t size,
         void* new_ptr = kalloc(size, no_succes_report, flags);
         if (new_ptr) {
             data_meta* meta = (data_meta*)((uint8_t*)ptr - sizeof(data_meta));
-            ksystemramcpy(ptr, new_ptr, meta->data_size < size ? meta->data_size : size);
+            memmove(new_ptr, ptr, meta->data_size < size ? meta->data_size : size);
             kfree(ptr);
             return new_ptr;
         }

@@ -140,7 +140,7 @@ void RawFB_t::MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color)
     for (int y = 0; y < height - dy; ++y) {
         uint8_t* dst = base + static_cast<uint64_t>(y0 + y) * pitch_bytes + static_cast<uint64_t>(x0) * sizeof(uint32_t);
         uint8_t* src = base + static_cast<uint64_t>(y0 + y + dy) * pitch_bytes + static_cast<uint64_t>(x0) * sizeof(uint32_t);
-        ksystemramcpy(src, dst, row_bytes);
+        memmove(dst, src, row_bytes);
     }
 
     // 填充底部区域
@@ -192,7 +192,7 @@ void RawFB_t::Blit(Vec2i pos, const GfxImage* img)
 
     const uint64_t row_copy_bytes = static_cast<uint64_t>(copy_w) * bytes_per_pixel;
     for (uint32_t row = 0; row < copy_h; ++row) {
-        ksystemramcpy(const_cast<uint8_t*>(src), dst, row_copy_bytes);
+        memmove(dst, const_cast<uint8_t*>(src), row_copy_bytes);
         src += src_row_bytes;
         dst += dst_pitch_bytes;
     }

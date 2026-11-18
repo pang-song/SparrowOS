@@ -49,7 +49,7 @@ public:
     void MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color);
 
     // Image blit
-    // Blit：底层用ksysramcopy复制，调用者应该知晓像素格式合适渲染
+    // Blit：底层用 memmove 逐行搬移，调用者应该知晓像素格式合适渲染
     void Blit(Vec2i pos, const GfxImage* img);
 
 private:

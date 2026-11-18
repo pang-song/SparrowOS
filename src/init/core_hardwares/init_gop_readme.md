@@ -126,4 +126,4 @@ constexpr uint32_t COLOR_BLUE    = 0xFF0000FF;
 
 - `abi/os_error_definitions.h` - 错误码定义
 - `efi.h` - UEFI 类型定义
-- `util/OS_utils.h` - 内存操作函数 (ksetmem_64, ksystemramcpy)
+- `util/OS_utils.h` - 内存操作函数 (ksetmem_64, memmove)

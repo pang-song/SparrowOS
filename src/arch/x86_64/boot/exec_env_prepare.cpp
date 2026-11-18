@@ -71,8 +71,8 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
 
     if (phymem_segments_count) {
         phymem_segments = new phymem_segment[phymem_segments_count];
-        ksystemramcpy(an->phymem_segments, phymem_segments,
-                      phymem_segments_count * sizeof(phymem_segment));
+        memmove(phymem_segments, an->phymem_segments,
+                phymem_segments_count * sizeof(phymem_segment));
     }
 
     // 一等字段：free_segs_descriptors_table 由 page_frame_state_mgr::adopt 拷贝

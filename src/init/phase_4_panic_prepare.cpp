@@ -106,8 +106,7 @@ loc_code_t copy_trampoline_from_kimg()
 
         uint8_t* dst = reinterpret_cast<uint8_t*>(PHYACC_VA(PANIC_TRAMPOLINE_PA));
         ksetmem_8(dst, 0, 0x1000);
-        ksystemramcpy(const_cast<uint8_t*>(elf + sh[i].sh_offset), dst,
-                      sh[i].sh_size);
+        memmove(dst, const_cast<uint8_t*>(elf + sh[i].sh_offset), sh[i].sh_size);
         init_printk("panic_prepare: trampoline @0x%lx size=0x%lx (from section '%s')",
                     (unsigned long)PANIC_TRAMPOLINE_PA, (unsigned long)sh[i].sh_size,
                     TRAMPOLINE_SECTION);
@@ -182,8 +181,8 @@ loc_code_t load_panic_image(mmu_partition* p4, const ctx_early_mem* em,
             return SRC_LOC();
         }
         if (ph[i].p_filesz > 0) {
-            ksystemramcpy(const_cast<uint8_t*>(elf + ph[i].p_offset),
-                          reinterpret_cast<void*>(PHYACC_VA(pa)), ph[i].p_filesz);
+            memmove(reinterpret_cast<void*>(PHYACC_VA(pa)),
+                    const_cast<uint8_t*>(elf + ph[i].p_offset), ph[i].p_filesz);
         }
         if (sz > ph[i].p_filesz) {
             ksetmem_8(reinterpret_cast<void*>(PHYACC_VA(pa + ph[i].p_filesz)), 0,
@@ -704,8 +703,8 @@ void fill_mem_view_handoff(panic_bbs_t* bbs, const phymem_segment* view,
     }
 
     // 逐字拷贝纯物理视图（来源是 init 主窗口 VA，目标在 bbs 页内）。
-    ksystemramcpy(const_cast<phymem_segment*>(view),
-                  reinterpret_cast<uint8_t*>(bbs) + pure_off, pure_bytes);
+    memmove(reinterpret_cast<uint8_t*>(bbs) + pure_off,
+            const_cast<phymem_segment*>(view), pure_bytes);
 
     interval_t* ivs = reinterpret_cast<interval_t*>(
         reinterpret_cast<uint8_t*>(bbs) + iv_off);
