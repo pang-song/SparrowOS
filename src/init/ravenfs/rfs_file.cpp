@@ -60,7 +60,7 @@ void pending_frees::flush(mount& m, uint64_t ino)
     uint32_t w = 0;
     for (uint32_t i = 0; i < n_; ++i) {
         if (v_[i].ino == ino) {
-            (void)m.blk_alloc_.free_run(v_[i].base, v_[i].blocks);
+            (void)m.blk_free(v_[i].base, v_[i].blocks);
         } else {
             v_[w++] = v_[i];
         }
@@ -119,7 +119,7 @@ inline extent_t make_extent(uint64_t fblk, uint64_t len, uint64_t phys)
 int defer_range(mount& m, uint64_t owner_ino, uint64_t base, uint64_t blocks)
 {
     if (blocks == 0) return RC_OK;
-    if (owner_ino == 0) return m.blk_alloc_.free_run(base, blocks);
+    if (owner_ino == 0) return m.blk_free(base, blocks);
     return m.pending_.add(owner_ino, base, blocks) ? RC_OK : RC_ERR_STATE;
 }
 
@@ -334,7 +334,7 @@ int rollback_segments(mount& m, uint64_t* root, uint64_t owner_ino, seg_list* se
         const extent_t e = segs->v[i - 1];
         const int rc = extent_unmap(m, root, owner_ino, e);
         if (rc == RC_OK) {
-            (void)m.blk_alloc_.free_run(extent_phys_of(e), e.length);
+            (void)m.blk_free(extent_phys_of(e), e.length);
         } else if (first_err == RC_OK) {
             first_err = rc;
         }
@@ -354,7 +354,7 @@ void undo_map(mount& m, uint64_t* root, uint64_t owner_ino, const extent_t& e,
 {
     const int rc = extent_unmap(m, root, owner_ino, e);
     if (rc == RC_OK || rc == RC_ERR_NOT_FOUND) {
-        if (free_phys) (void)m.blk_alloc_.free_run(extent_phys_of(e), e.length);
+        if (free_phys) (void)m.blk_free(extent_phys_of(e), e.length);
     }
 }
 
@@ -377,7 +377,7 @@ int alloc_map_hole(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t l0,
         if (use_anchor) {
             use_anchor = false;
             uint64_t got = 0;
-            const int rc = m.blk_alloc_.occupy_tail(anchor_phys_end - 1, need, &got);
+            const int rc = m.blk_occupy_tail(anchor_phys_end - 1, need, &got);
             if (rc == RC_ERR_IO || rc == RC_ERR_STATE) {
                 (void)rollback_segments(m, root, owner_ino, segs, mark);
                 return rc;
@@ -403,7 +403,7 @@ int alloc_map_hole(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t l0,
         }
 
         uint64_t b = 0, got = 0;
-        const int rc = m.blk_alloc_.alloc_soft(need, &b, &got);
+        const int rc = m.blk_alloc_soft(need, &b, &got);
         if (rc != RC_OK) {
             (void)rollback_segments(m, root, owner_ino, segs, mark);
             return rc;
@@ -656,7 +656,7 @@ int64_t direct_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
     /* 先重认物理尾前缀（调用方在换 run 失败时已归还，这里重新占） */
     if (newceil > oldceil) {
         uint64_t got = 0;
-        const int orc = m.blk_alloc_.occupy_tail(base + oldceil - 1, newceil - oldceil, &got);
+        const int orc = m.blk_occupy_tail(base + oldceil - 1, newceil - oldceil, &got);
         if (orc == RC_ERR_IO || orc == RC_ERR_STATE) {
             (void)extent_discard_tree(m, root);
             return -orc;
@@ -828,7 +828,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
 
         const uint64_t newceil = ceil_blocks(newsize);
         uint64_t base = 0;
-        const int rc = m.blk_alloc_.alloc_contiguous(newceil, &base);
+        const int rc = m.blk_alloc(newceil, 0, &base);
         if (rc == RC_OK) {
             new_run_plan plan{};
             plan.base        = base;
@@ -841,7 +841,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
             plan.user        = user;
 
             if (!build_new_run(m.io_, plan)) {
-                (void)m.blk_alloc_.free_run(base, newceil);
+                (void)m.blk_free(base, newceil);
                 return -RC_ERR_IO;
             }
             in.size      = newsize;
@@ -873,13 +873,13 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
         /* (b) 增长：先尝试物理尾原地扩（occupy_tail 前缀认领） */
         const uint64_t extra = newceil - oldceil;
         const uint64_t tail  = base + oldceil;
-        const uint64_t avail = (tail < m.blk_alloc_.data_end())
-                                   ? m.blk_alloc_.data_end() - tail
+        const uint64_t avail = (tail < m.data_end_)
+                                   ? m.data_end_ - tail
                                    : 0;
         uint64_t got = 0;
         int orc = RC_ERR_NO_BLOCK;
         if (extra <= avail) {
-            orc = m.blk_alloc_.occupy_tail(base + oldceil - 1, extra, &got);
+            orc = m.blk_occupy_tail(base + oldceil - 1, extra, &got);
             if (orc == RC_ERR_IO || orc == RC_ERR_STATE) return -orc;
         }
 
@@ -887,18 +887,18 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
             if (offset > in.size) {
                 const uint64_t old_gap_end = min_u64(offset, oldceil * fb);
                 if (!zero_direct_range(m.io_, base, in.size, old_gap_end)) {
-                    (void)m.blk_alloc_.free_run(tail, got);
+                    (void)m.blk_free(tail, got);
                     return -RC_ERR_IO;
                 }
             }
             if (!write_new_suffix(m.io_, base, oldceil, newceil, offset, end, user)) {
-                (void)m.blk_alloc_.free_run(tail, got);
+                (void)m.blk_free(tail, got);
                 return -RC_ERR_IO;
             }
             const uint64_t old_user_end = min_u64(end, oldceil * fb);
             if (offset < old_user_end) {
                 if (!write_direct_range(m.io_, base, offset, old_user_end, user)) {
-                    (void)m.blk_alloc_.free_run(tail, got);
+                    (void)m.blk_free(tail, got);
                     return -RC_ERR_IO;
                 }
             }
@@ -907,7 +907,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
         }
 
         /* 部分认领也要先归还（它们从未被 inode 引用），再走零搬移转 extent */
-        if (got > 0) (void)m.blk_alloc_.free_run(tail, got);
+        if (got > 0) (void)m.blk_free(tail, got);
 
         /* (c) 尾被占 / 认领不足 → **零搬移转 extent**。
          *

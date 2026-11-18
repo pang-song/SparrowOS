@@ -667,15 +667,14 @@ private:
 } // namespace rfs
 
 /* ═══════════════════════════════════════════════════════════════════════
- * TODO(kernel 接线，W4/W8)：把本文件加入 ravenfs_module 之前必须先做：
- *   · 锁实现已按链接期钩子就位（rfs_lock.h）：
+ * 接线状态（W4，2026-11-18）：
+ *   · 本文件已加入 ravenfs_module；锁实现按链接期钩子分世界：
  *       init.elf / panic.elf → rfs_lock_nop.cpp（no-op + 配平计数）
  *       kernel.elf           → rfs_lock_kernel.cpp（kmutex / krwlock）
  *       宿主单测             → rfs_lock_host.cpp（std::mutex / std::shared_mutex）
- *     实现 TU **不得**进 ravenfs_module（kernel.elf 也链该库，会撞符号），
- *     必须按镜像加进各自 executable 的源文件表；漏了就是链接期未定义符号。
- *   · heap_env_t 由挂载入口（rfs_env.h 的 heap 表）注入；kernel 世界应给
- *     可失败、线程安全的堆（kpoolmemmgr 包装），满足本层「alloc 返回 nullptr
- *     = 可回滚」的契约。
- *   · 挂载期把位图 / extent / fr 快照喂给 blk_group / inode_space。
+ *     实现 TU 不进 ravenfs_module（kernel.elf 也链该库，会撞符号）。
+ *   · blk_group 已由 mount::boot 接线（单分片、位图全量常驻、meta_sync 落盘，
+ *     见 rfs_internal.h 的 mount 分配器内存态）。
+ *   · fr_space / inode_space 尚未替换旧 fr_allocator / iplane 的存储层
+ *     （W3 / W3.5 的 load/sync 仍是旧实现）。
  * ═══════════════════════════════════════════════════════════════════════ */

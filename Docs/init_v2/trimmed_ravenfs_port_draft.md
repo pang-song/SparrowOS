@@ -34,7 +34,8 @@ M1 是接线验收；M2 是负载验收。两者共用同一套 pwrite，不允�
 src/include/init/ravenfs/
   rfs_platform.h     平台钩子：DMA 分配/释放、日志（init / panic 各一个实现 TU）
   rfs_internal.h     io / geom / mount / inode_read/write（W1 冻结）
-  rfs_alloc.h        block(1 分片) + inode 数据面 + fr（W2）
+  rfs_alloc.h        inode 数据面 + fr（W2；块分配已换芯到 rfs_alloc_core）
+  rfs_alloc_core.h   纯内存核心：blk_group（单分片）/ fr_space / inode_space
   rfs_dentry.h       dentry 查找/插入（W3）
   rfs_file.h         inline/direct/extent 数据面（W5/W6）
 src/init/ravenfs/
@@ -42,7 +43,7 @@ src/init/ravenfs/
   rfs_io.cpp              blk::device + 64KB DMA scratch；4K/8K/批量
   rfs_mount.cpp           SB 三连验 / 几何 / 位图 / root inode / inode 分配入口
   rfs_iplane.cpp          W7.5 inode 数据面映射面：direct/tree 两态 + grow + 提交
-  rfs_alloc.cpp           位图/单分片区间分配 + inode fr
+  rfs_alloc.cpp           inode fr 快照 load/sync；块操作走 mount::blk_*（常驻位图 + meta_sync）
   rfs_dentry.cpp          XXH64 + 根叶查找/插入
   rfs_file.cpp            direct（W5）/ extent（W6）/ punch/truncate
   entity.cpp              公共头实现：open/close/read/write/sync/析构兜底

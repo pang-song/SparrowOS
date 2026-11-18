@@ -1,11 +1,11 @@
 #pragma once
 /**
- * rfs_internal.h — 裁剪版 RavenFS 的内部契约（W1：io / geom / mount；W2：挂 allocator）
+ * rfs_internal.h — 裁剪版 RavenFS 的内部契约（W1：io / geom / mount；W4：blk_group + 常驻位图）
  *
  * 定位：
  *   · 只给 src/init/ravenfs/ 下的 .cpp 与宿主自测用，不进公共头；
  *   · 盘结构真值只用 <ravenfs/disk_struct_v2.0.h> / <ravenfs/rc.hpp>；
- *   · 单线程、同步、无锁；有堆；无异常/RTTI。
+ *   · 单线程、同步；堆由 env 注入（mount 要求非空 heap）；无异常/RTTI。
  *
  * 数据地址契约：
  *   · blk::device 的 read/write 收物理地址；本层所有数据经 64KB DMA scratch
@@ -20,6 +20,7 @@
 #include "init/ravenfs/rfs_env.h"
 #include "init/ravenfs/rfs_platform.h"
 #include "init/ravenfs/rfs_alloc.h"
+#include "init/ravenfs/rfs_alloc_core.h"
 #include "init/ravenfs/rfs_iplane.h"
 #include "init/ravenfs/rfs_nameplane.h"
 #include "ravenfs/disk_struct_v2.0.h"
@@ -36,6 +37,14 @@ inline constexpr uint64_t inode_bytes     = 256;    ///< raven_Inode_t
  * 分配要物理连续：拿不到按 512K/256K/64K 阶梯回退（见 rfs_io.cpp::init）。 */
 inline constexpr uint64_t scratch_bytes     = 1 * 1024 * 1024;
 inline constexpr uint64_t scratch_min_bytes = 64 * 1024;
+
+/* ── 位图粒度：1 个盘上位图块 = 4K × 8bit = 32768 bit（128MiB 数据区）──
+ * mkfs v2.0 的几何（每 32768 块一个位图块）与 blk_group 单分片的片下限
+ * 都用这一对常量；`bitmap_block_bytes` 必须等于 fs_block_bytes（下面有
+ * static_assert 锁死）。名字从 W2 的 bitmap_window_* 改来——窗口分配器已在
+ * W4 换芯时删除，这个常量现在描述的是「一个位图块的粒度」，不再是内存窗口。 */
+inline constexpr uint64_t bitmap_block_bytes = 4096;
+inline constexpr uint64_t bitmap_block_bits  = bitmap_block_bytes * 8;  ///< 32768 bit
 
 struct mount;
 
@@ -332,7 +341,8 @@ private:
 
 /**
  * 一个已挂载卷的内部状态（entity 通过 pimpl 持有）。
- * W1：SB 三连验 + 几何 + root inode；W2：block 位图窗口分配器 + inode 数据面 fr；
+ * W1：SB 三连验 + 几何 + root inode；
+ * W4：块分配 = blk_group 单分片 + 全量常驻位图 + meta_sync 落盘；
  * W6：延迟释放账本（extent 树 / punch / truncate）；
  * W7.5：inode 数据面映射面（direct / tree 两态）+ fr 用尽动态扩容。
  */
@@ -350,16 +360,91 @@ struct mount {
     /// 堆能力视图：env 未注入时为 nullptr，核心据此退回链接期 operator new。
     const heap_env_t* heap() const { return (env != nullptr) ? env->heap : nullptr; }
 
-    /* 分配器内存态（W2）：block 位图 = 单个 4K 窗口（平台 DMA 分配，物理连续，
-     * 不走 init 的 2MB 堆——32GiB 全量位图 1MiB 常驻曾是 W1 审核必修 1 的前兆）；
-     * mount 不再常驻全量位图，自检已降级为流式单页扫描（验完即弃）。 */
-    blk_allocator blk_alloc_;
-    fr_allocator  fr_alloc_;
+    /* ── 分配器内存态（W4：块分配器换芯，2026-11-18）──
+     *
+     * 位图**全量常驻**：mount 一次读完整幅位图到 4K 对齐的堆缓冲，整个挂载
+     * 会话只改内存（blk_group 的区间树 + 位图缓冲两份必须同步）；只有
+     * `meta_sync()` / umount 才把位图写回盘。崩溃窗口因此扩大到整个挂载
+     * 会话（设计方批准的取舍：掉电只泄漏，不双发）。
+     *
+     * 单分片：cpu_slots = 1、cpu_id = nullptr、min_slice_bits = 1 个位图块
+     * → slice_count() == 1。trimmed 是单线程世界，不做多核分片路由。
+     *
+     * 可分配区域 [data_start_, data_end_)：
+     *   · meta_floor_ = max(inode_plane_end, root_dentry_blk + 2, 1)
+     *     —— **不可搬迁**结构的硬下界；低于它的块即使位图漏标也绝不外发；
+     *   · data_end_ = bitmap_start（位图区起点，开区间）。
+     *   · 位图里 [0, meta_floor) 正常应恒为 used；blk_alloc 的越界守卫是
+     *     防「位图漏标踩元数据」的最后一道闸（命中 = 回滚 + RC_ERR_STATE）。
+     */
+    uint8_t* bitmap_ = nullptr;             ///< 常驻；4K 对齐；大小 = bitmap_blocks × 4K
+    uint64_t bitmap_bytes_ = 0;
+    uint64_t meta_floor_ = 0;               ///< = max(inode_plane_end, root_dentry_blk + 2, 1)
+    uint64_t data_start_ = 0;               ///< = meta_floor_
+    uint64_t data_end_   = 0;               ///< = g.bitmap_start
+    uint64_t blk_free_overlap_ = 0;         ///< 幂等释放吞掉的重叠次数（诊断）
+    blk_group blocks_;                      ///< 块组（单分片）：区间树 + 位图两份账
+
+    fr_allocator  fr_alloc_;     ///< inode 数据面 fr（快照 load / sync 仍在本类）
     iplane        inode_plane_;  ///< W7.5：inode 数据面映射面（direct / tree 两态）
     name_plane    name_plane_;   ///< W7.6：root 目录名字数据面映射（只读，长名尾部）
     pending_frees pending_;      ///< W6：inode 提交后再释放的物理区间
     bool     mounted = false;
     uint64_t mount_start_s = 0;  ///< 本次挂载的墙钟秒（system_mount_time_accumulate 用）
+
+    /* ── 块操作的全部入口（调用点只允许走这里，不直接碰 blocks_）──
+     *
+     * 每一层都把「区间树」与「常驻位图」两份账同步；失败原子性由
+     * blk_group 的 prepare/trim 保证，位图只在树操作成功之后才改。
+     */
+
+    /// 硬分配：best-fit + 2^align_log2 对齐。成功后校验落点不越出
+    /// [meta_floor_, data_end_)；越界 = 位图漏标 → 回滚树并 RC_ERR_STATE。
+    /// @return RC_OK / RC_ERR_NO_BLOCK / RC_ERR_STATE
+    int blk_alloc(uint64_t count, uint8_t align_log2, uint64_t* base);
+
+    /// 软分配（hint 起扫、允许部分交付），语义对位 blk_group::alloc_soft。
+    /// @return RC_OK（*got ∈ [1, want]）/ RC_ERR_NO_BLOCK / RC_ERR_STATE
+    int blk_alloc_soft(uint64_t want, uint64_t* base, uint64_t* got);
+
+    /// 物理尾锚定认领：从 after_base 的紧邻块起认领 ≤ count 的连续空闲前缀。
+    /// @return RC_OK（*got ≥ 1，可能 < count）/ RC_ERR_NO_BLOCK（*got = 0）/
+    ///         RC_ERR_STATE（参数非法 / 落在不可搬迁结构区）
+    int blk_occupy_tail(uint64_t after_base, uint64_t count, uint64_t* got);
+
+    /// 释放 [base, base+count)。**幂等**：整段已空闲（RC_ERR_OVERLAP）按成功
+    /// 返回并累加 blk_free_overlap_ ——既有 46 处调用点依赖重复释放不报错。
+    /// 部分重叠时 blk_group 不会释放任何一段（只泄漏，不误放他人块）。
+    /// @return RC_OK / RC_ERR_STATE（越出数据区）
+    int blk_free(uint64_t base, uint64_t count);
+
+    /// 某块是否已占用（越界 false）。
+    bool blk_test(uint64_t blk) const;
+
+    /// 常驻位图整幅写回盘面（无 dirty 概念）。@return RC_OK / RC_ERR_IO
+    int blk_bitmap_flush();
+
+    /**
+     * 元数据提交的**唯一落盘点**（幂等）：
+     *   位图 → 映射树节点 → fr 快照 → flush → 单块换 SB → flush
+     * （前四步由 fr_allocator::sync 编排；此处再补一次位图兜底与设备 flush）
+     * → `blk_bitmap_flush()` → `io_.flush()`。
+     *
+     * 为什么位图是最后一次兜底：fr sync 的 ③ 已经写过一次位图，但失败返回
+     * 之前可能又分配过块；重复整幅写代价 = bitmap_blocks×4K，换来「任何一步
+     * 失败后重试」都不会留下盘面旧位图（重试幂等）。
+     */
+    int meta_sync();
+
+    /// 可分配区空间账（只读；字段与旧 blk_allocator::space 同口径）。
+    struct space_info {
+        uint64_t data_start;
+        uint64_t data_end;
+        uint64_t free_blocks;
+        uint64_t largest_run;
+    };
+    /// @return RC_OK / RC_ERR_STATE（未挂载）
+    int space_scan(space_info* out);
 
     /**
      * 挂载。
@@ -386,7 +471,7 @@ struct mount {
      */
     bool write_lifecycle(bool is_mount);
 
-    /// 卸载：回写干净卸载收据 → 释放分配器内存态（含窗口页）+ scratch。幂等。
+    /// 卸载：回写干净卸载收据 → fr 兜底 → 位图整幅写回 → 拆块组 → 还位图 → scratch。幂等。
     void shutdown();
 
     /// 析构即卸载（RAII）：避免持有者只 delete 不 shutdown 时漏掉窗口/scratch。

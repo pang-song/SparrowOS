@@ -29,8 +29,15 @@
  *     参考实现的类、容器、分配器、缓存一律不 include、不链接。
  *
  * ── 实现备忘（不构成公共契约）────────────────────────────────────
- *   · block 分配器固定 **1 分片**（不做多核分片路由）；其余分配器逻辑
- *     按原型移植（inode 数据面 extent/fr、软硬分配语义保持）。
+ *   · block 分配器 = `blk_group`（god fs_allocator 的 block 组翻译）：
+ *     **god best-fit** + 2^align_log2 对齐、软分配允许部分交付、物理尾锚定
+ *     认领（occupy_soft）、释放邻接融合 + 重叠幂等。固定 **1 分片**：
+ *     cpu_slots = 1、cpu_id = nullptr、min_slice_bits = 一个位图块，
+ *     `slice_count() == 1`（trimmed 单线程世界，不做多核分片路由）。
+ *   · 位图**全量常驻内存**：mount 一次读入 4K 对齐堆缓冲，块操作只改内存
+ *     （位图 + blk_group 区间树两份同步）；只有 `meta_sync()` / umount 才
+ *     把位图整幅写回盘面。崩溃窗口因此 = 整个挂载会话（设计方批准：掉电只
+ *     泄漏，不双发）。
  *   · 全链路无元数据缓存：inode 只活在句柄里，B+tree 节点按需直读盘。
  *
  * ════════════════════════════════════════════════════════════════════
@@ -87,8 +94,11 @@ public:
      * @param dev  借入的块设备；生命周期必须覆盖本对象。
      * @param res  0 = 成功；正数 = RC_ERR_*；可为 nullptr。
      * @param env  环境装配（日志 / 墙钟 / 页框 / 物理窗 / 堆），借入；
-     *             生命周期必须覆盖本对象。默认 nullptr = 迁移期的旧形态
-     *             （仍走 rfs_platform.h 的自由函数），见 rfs_env.h「接线条款」。
+     *             生命周期必须覆盖本对象。**必须完整**（rfs_env_complete），
+     *             尤其 **heap 不可为空**：块分配器的位图全量常驻内存，mount
+     *             在 heap() == nullptr 时直接 RC_ERR_STATE 失败（不再有
+     *             operator new 的迁移期路径：那在 init/panic 世界是 panic，
+     *             不可回滚）。宿主测试用 src/tests/rfs_host_env.h 注入。
      */
     ravenfs_entity_t(blk::device* dev, int* res, const rfs_env_t* env = nullptr);
 
@@ -169,12 +179,31 @@ public:
     int64_t lseek(living_file_t file, int64_t offset, int whence);
 
     /**
-     * 全卷落盘：脏 block 位图 → inode 数据面 fr 快照 → SB(crc) → dev->flush()。
+     * 全卷落盘：位图 → 映射树节点 → inode 数据面 fr 快照 → flush →
+     * 单块换 SB(crc) → flush。幂等（clean 时只做最后两次兜底写/flush）。
      * 文件 inode 由 close 提交（析构会在 sync 前替未 close 的句柄做同样的事）；
      * sync 本身不遍历句柄。已完成的操作（写入返回成功）不依赖本调用；本调用
      * 只保证"分配器账本与超级块"在盘面上自洽。
+     *
+     * 语义与 `meta_sync()` 相同（本函数转调它），保留名字是为了兼容既有调用点。
      */
     int sync();
+
+    /**
+     * 显式元数据提交（推荐给业务调用）。契约（2026-11-18 定案）：
+     *   ① 位图（常驻内存的整幅）→ ② 映射树节点 → ③ fr 快照 →
+     *   ④ flush → ⑤ 单块写 SB → ⑥ finalize 旧结构 → ⑦ flush。
+     * 幂等：重复调用在 clean 状态下只做兜底位图写 + flush。
+     *
+     * 为什么需要它：块分配器的位图只在内存里改，**整个挂载会话**都可能是
+     * "盘面旧位图 + 内存新账"。高风险操作（准备掉电、交接给别的世界、
+     * 大批量写入之后的检查点）必须显式调用本函数，否则掉电后磁盘可能把
+     * 已分配块重新发放（设计方接受这个窗口，但要求有显式落盘点）。
+     * umount 必经（析构里会兜底调用）。
+     *
+     * @return 0 = 成功；负数 = -RC_ERR_*（任一步失败原码返回，重试安全）
+     */
+    int meta_sync();
 
     /// 卷空间账（只读）：可分配区范围 / 空闲块 / 最大连续空闲 run。
     /// 与写路径的分配器同口径；会先把 dirty 位图窗落盘。

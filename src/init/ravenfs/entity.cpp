@@ -9,8 +9,9 @@
  *             旧 run（W5）→ 摘表；
  *   · 析构  = 兜底提交（对仍未 close 的句柄逐个 inode_write + 释放挂账 run）
  *             + sync + 拆 mount；
- *   · sync  = 位图（blk_alloc_.sync）→ fr（fr_alloc_.sync，内部按需写 SB）→
- *             dev->flush()；任一步失败即返回对应 -RC_ERR_*；
+ *   · sync  = mount::meta_sync（位图 → 映射树节点 → fr 快照 → flush →
+ *             单块换 SB → flush）；任一步失败即返回对应 -RC_ERR_*；
+ *             显式 meta_sync() 是同一入口，语义见 trimmed_ravenfs_driver.hpp；
  *   · W5/W6 数据面 = read/write/pread/pwrite/lseek/truncate/punch_hole 全部接线
  *     rfs_file（inline / direct / extent 三形态）；truncate 扩缩、回迁 inline /
  *     坍缩 direct、punch 三分支都在数据面完成；
@@ -101,7 +102,7 @@ ravenfs_entity_t::~ravenfs_entity_t()
         file_t& h = *it;
         if (rfs::inode_write(*mnt_, h.d_ino, h.disk_data)) {
             for (uint32_t i = 0; i < h.delayed_count; ++i)
-                (void)mnt_->blk_alloc_.free_run(h.delayed[i].base, h.delayed[i].blocks);
+                (void)mnt_->blk_free(h.delayed[i].base, h.delayed[i].blocks);
             mnt_->pending_.flush(*mnt_, h.d_ino);
         }
         h.delayed_count = 0;
@@ -218,7 +219,7 @@ int ravenfs_entity_t::close(living_file_t file)
      * free 失败只泄漏（位图仍标 used），不回滚已提交的 inode。
      * W6：extent 树节点 / punch / truncate 的待释放区间同刻 flush。 */
     for (uint32_t i = 0; i < h->delayed_count; ++i)
-        (void)mnt_->blk_alloc_.free_run(h->delayed[i].base, h->delayed[i].blocks);
+        (void)mnt_->blk_free(h->delayed[i].base, h->delayed[i].blocks);
     h->delayed_count = 0;
     mnt_->pending_.flush(*mnt_, h->d_ino);
 
@@ -272,7 +273,7 @@ int64_t ravenfs_entity_t::write(living_file_t file, const void* buf, uint64_t le
                 h->delayed[h->delayed_count].blocks = sup.blocks;
                 ++h->delayed_count;
             } else {
-                (void)mnt_->blk_alloc_.free_run(sup.base, sup.blocks);
+                (void)mnt_->blk_free(sup.base, sup.blocks);
             }
         }
     }
@@ -315,7 +316,7 @@ int64_t ravenfs_entity_t::pwrite(living_file_t file, const void* buf, uint64_t l
             h->delayed[h->delayed_count].blocks = sup.blocks;
             ++h->delayed_count;
         } else {
-            (void)mnt_->blk_alloc_.free_run(sup.base, sup.blocks);
+            (void)mnt_->blk_free(sup.base, sup.blocks);
         }
     }
     return n;
@@ -414,28 +415,25 @@ int ravenfs_entity_t::sync()
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
 
-    /* 契约顺序：脏 block 位图 → inode 数据面 fr 快照（内部按需写 SB）→ flush。
-     * 每一步失败立刻返回对应 RC —— 后面的步骤依赖前面的盘面状态，
-     * 继续往下写只会把“账本半新旧”扩大成双引用风险（draft §5.1）。 */
-    int rc = mnt_->blk_alloc_.sync();
-    if (rc != RC_OK) return -rc;
+    /* 元数据提交的唯一落盘点已收口到 mount::meta_sync（位图 → 映射树节点
+     * → fr 快照 → flush → 单块换 SB → flush），此处只做错误码符号转换。 */
+    const int rc = mnt_->meta_sync();
+    return (rc == RC_OK) ? 0 : -rc;
+}
 
-    rc = mnt_->fr_alloc_.sync();   /* 条目数变化时在内部追写 SB（crc 重算） */
-    if (rc != RC_OK) return -rc;
-
-    /* SB 本身没有别的脏字段：几何由 boot 推导，不写；分配器账本已由上面两步
-     * 落盘（fr 内按需提交）。这里只需要把设备写缓存刷到介质。 */
-    if (!mnt_->io_.flush()) return -RC_ERR_IO;
-
-    return 0;
+int ravenfs_entity_t::meta_sync()
+{
+    if (mnt_ == nullptr) return -RC_ERR_STATE;
+    const int rc = mnt_->meta_sync();
+    return (rc == RC_OK) ? 0 : -rc;
 }
 
 int ravenfs_entity_t::space_info(space_info_t* out)
 {
     if (mnt_ == nullptr || out == nullptr) return -RC_ERR_STATE;
 
-    rfs::blk_allocator::space sp{};
-    const int rc = mnt_->blk_alloc_.space_scan(&sp);
+    rfs::mount::space_info sp{};
+    const int rc = mnt_->space_scan(&sp);
     if (rc != RC_OK) return -rc;
 
     out->data_start  = sp.data_start;

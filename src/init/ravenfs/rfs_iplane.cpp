@@ -242,18 +242,18 @@ int iplane::grow(mount& m, uint32_t batch_pieces)
          *    的 hint 扫描，在 fr 快照区 / 对齐留白之后经常落不到尾块，于是
          *    “连续空间”也会退化成 tree 态。这里用地址定向的 occupy_tail 先把
          *    尾块认下来；只认到一部分则原样退回（零副作用）。 */
-        if (tail_phys >= m.blk_alloc_.meta_floor() &&
-            tail_phys < m.blk_alloc_.data_end()) {
+        if (tail_phys >= m.meta_floor_ &&
+            tail_phys < m.data_end_) {
             uint64_t got = 0;
-            const int trc = m.blk_alloc_.occupy_tail(tail_phys - 1, want, &got);
+            const int trc = m.blk_occupy_tail(tail_phys - 1, want, &got);
             if (trc == RC_ERR_IO) return trc;
             if (trc == RC_OK && got == want) { blk = tail_phys; break; }
             if (trc == RC_OK && got > 0) {
-                (void)m.blk_alloc_.free_run(tail_phys, got);   /* 部分认领退回 */
+                (void)m.blk_free(tail_phys, got);   /* 部分认领退回 */
             }
         }
 
-        const int rc = m.blk_alloc_.alloc_aligned(want, 2, &blk);
+        const int rc = m.blk_alloc(want, 1, &blk);
         if (rc == RC_OK) break;
         if (rc != RC_ERR_NO_BLOCK) return rc;
         if (k <= 1) return RC_ERR_NO_BLOCK;
@@ -274,7 +274,7 @@ int iplane::grow(mount& m, uint32_t batch_pieces)
     }
     if (!merged) {
         if (!push(new_lblk, blk, add_len)) {
-            (void)m.blk_alloc_.free_run(blk, add_len);      /* 退片 */
+            (void)m.blk_free(blk, add_len);      /* 退片 */
             return RC_ERR_STATE;
         }
     }
@@ -292,7 +292,7 @@ int iplane::grow(mount& m, uint32_t batch_pieces)
         m.g.inode_pieces = pieces_;
         if (merged) ext_[n_ - 1].length -= add_len;
         else        --n_;
-        (void)m.blk_alloc_.free_run(blk, add_len);          /* 退片 */
+        (void)m.blk_free(blk, add_len);          /* 退片 */
         return frc;
     }
 

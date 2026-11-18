@@ -55,6 +55,7 @@
 #include "init/core_hardwares/block_device.h"
 #include "init/ravenfs/rfs_internal.h"
 #include "init/ravenfs/rfs_alloc_core.h"
+#include "rfs_host_env.h"
 
 namespace {
 
@@ -137,38 +138,6 @@ private:
 };
 
 } // namespace
-
-/* ── 宿主平台钩子：VA 当 PA（同 ravenfs_trimmed_selftest）── */
-namespace rfs {
-void platform_time_now(wall_clock_point_t* out)
-{
-    if (out == nullptr) return;
-    struct timespec ts {};
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) { out->posix_s = 0; out->nanoseconds = 0; return; }
-    out->posix_s = (uint64_t)ts.tv_sec;
-    out->nanoseconds = (uint32_t)ts.tv_nsec;
-}
-bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
-{
-    if (out == nullptr || bytes == 0) return false;
-    *out = dma_mem{};
-    uint64_t a = align ? align : 4096;
-    if (a < 4096) a = 4096;
-    const uint64_t rounded = (bytes + a - 1) / a * a;
-    void* p = std::aligned_alloc((size_t)a, (size_t)rounded);
-    if (p == nullptr) return false;
-    memset(p, 0, (size_t)rounded);
-    out->va = p; out->pa = (uint64_t)(uintptr_t)p; out->bytes = rounded;
-    return true;
-}
-void platform_dma_free(dma_mem m) { if (m.valid()) std::free(m.va); }
-void platform_log(const char* fmt, ...)
-{
-    va_list ap; va_start(ap, fmt);
-    printf("[rfs] "); vprintf(fmt, ap); printf("\n");
-    va_end(ap);
-}
-} // namespace rfs
 
 namespace {
 
@@ -1001,7 +970,7 @@ int main(int argc, char** argv)
 
     rfs::mount m;
     int res = -1;
-    if (!m.boot(&dev, &res)) {
+    if (!m.boot(&dev, &res, rfs_host_env())) {
         std::printf("挂载失败 res=%d\n", res);
         return 2;
     }
@@ -1014,8 +983,8 @@ int main(int argc, char** argv)
     std::memset(bm_src, 0, (size_t)round_up(bm_bytes, 4096));
     CHECK(m.io_.read_blocks(m.g.bitmap_start, m.g.bitmap_blocks, bm_src));
 
-    rfs::blk_allocator::space sp{};
-    const int sp_rc = m.blk_alloc_.space_scan(&sp);
+    rfs::mount::space_info sp{};
+    const int sp_rc = m.space_scan(&sp);
 
     const uint64_t free_all = bitmap_free(bm_src, nbits, 0, nbits);
     uint64_t free_data = 0;

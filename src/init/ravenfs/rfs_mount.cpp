@@ -8,10 +8,11 @@
  *   ④ world_base_lba 换算校验：world_base_lba × lbs 必须恰为 4096（FS_block 恒 4K）
  *   ⑤ 几何推导：位图在块世界尾部，inode 数据面在头部（W7.5：direct 单段
  *      或 tree 态映射树——由 iplane::init 解析并校验不变量）
- *   ⑥ 位图流式自检（W2：单页扫「已占用区」结构不变性——结构区/尾垫位恒 1，
- *      验完即弃、不驻内存；位图内存态归窗口分配器 blk_alloc_）
+ *   ⑥ 位图全量常驻（W4）：一次读入 4K 对齐堆缓冲，并在缓冲上自检位图区/
+ *      尾垫位恒 1；整个会话只改内存，meta_sync/umount 才整幅写回
  *   ⑦ root inode（契约硬编码索引 0）必须是 DIR 且带有效 dentry 根
- *   ⑧ inode 数据面 fr 装载（magic / crc32 / 条目数交叉校验）+ block 分配器初始化
+ *   ⑧ inode 数据面 fr 装载（magic / crc32 / 条目数交叉校验）+ blk_group
+ *      单分片初始化（meta_floor / data 区间）
  *
  * inode 访问（W7.5：direct + tree 两态）：
  *   inode 逻辑索引 → iplane::locate（映射面唯一换算入口）→ 8K 片 + 片内 256B
@@ -132,6 +133,203 @@ bool mount::write_lifecycle(bool is_mount)
 }
 
 /* ════════════════════════════════════════════════════════════════
+ * 常驻位图读写helper（纯内存）
+ *
+ * bitmap_set 只接受**已经过守卫**的区间（[meta_floor_, data_end)）；越界
+ * 是调用方 bug，本层不重复检查（blk_* 每个入口都先验过）。
+ * 8 位整字节 fast path：头/尾按位掩码，中间整段 __builtin_memset。
+ * ════════════════════════════════════════════════════════════════ */
+static_assert(bitmap_block_bytes == fs_block_bytes,
+              "位图块必须是 1 个 FS_block（4K）");
+
+namespace {
+
+void bitmap_set(uint8_t* bm, uint64_t base, uint64_t len, bool used)
+{
+    if (bm == nullptr || len == 0) return;
+    uint64_t i = base;
+    const uint64_t end = base + len;
+
+    const uint8_t fill = used ? 0xFFu : 0x00u;
+    const uint8_t bit  = 1u;
+
+    /* 头：补齐到字节边界 */
+    while (i < end && (i & 7u) != 0) {
+        if (used) bm[i >> 3] |= (uint8_t)(bit << (i & 7));
+        else      bm[i >> 3] &= (uint8_t)~(bit << (i & 7));
+        ++i;
+    }
+    /* 中：整字节 */
+    const uint64_t bytes = (end - i) >> 3;
+    if (bytes != 0) {
+        __builtin_memset(bm + (i >> 3), fill, (size_t)bytes);
+        i += bytes << 3;
+    }
+    /* 尾：剩余位 */
+    while (i < end) {
+        if (used) bm[i >> 3] |= (uint8_t)(bit << (i & 7));
+        else      bm[i >> 3] &= (uint8_t)~(bit << (i & 7));
+        ++i;
+    }
+}
+
+} // namespace
+
+/* ════════════════════════════════════════════════════════════════
+ * mount::blk_* — 块操作的全部入口（调用点不直接碰 blocks_）
+ *
+ * 两份账必须同步：blk_group 的主从区间树是「找块」的索引，常驻位图是
+ * 「盘面写回」的权威副本。失败原子性由 blk_group 的 prepare/trim 保证；
+ * 位图只在树操作成功之后才改。落到数据区外的结果一律回滚 + STATE
+ * （位图漏标 = 盘面病态，绝不放行去踩元数据）。
+ * ════════════════════════════════════════════════════════════════ */
+int mount::blk_alloc(uint64_t count, uint8_t align_log2, uint64_t* base)
+{
+    if (base == nullptr || count == 0) return RC_ERR_STATE;
+
+    uint64_t b = 0;
+    const int rc = blocks_.alloc_hard(count, align_log2, &b);
+    if (rc != RC_OK) return rc;                       /* 树未动，位图未动 */
+
+    if (b < meta_floor_ || b > data_end_ || count > data_end_ - b) {
+        /* 位图漏标：块树认为空闲、但落点踩到不可搬迁结构 / 位图区。
+         * 回滚树（把这段重新记为空闲），位图保持不动，报内部状态异常。 */
+        (void)blocks_.free_run(b, count);
+        rfs_log(env, LOG_LEVEL_ERROR,
+                "ravenfs: blk_alloc out of data region base=%lu count=%lu "
+                "floor=%lu end=%lu (bitmap under-marked?)",
+                (unsigned long)b, (unsigned long)count,
+                (unsigned long)meta_floor_, (unsigned long)data_end_);
+        return RC_ERR_STATE;
+    }
+
+    bitmap_set(bitmap_, b, count, true);
+    *base = b;
+    return RC_OK;
+}
+
+int mount::blk_alloc_soft(uint64_t want, uint64_t* base, uint64_t* got)
+{
+    if (base == nullptr || got == nullptr || want == 0) return RC_ERR_STATE;
+    *got = 0;
+
+    uint64_t b = 0, n = 0;
+    const int rc = blocks_.alloc_soft(want, &b, &n);
+    if (rc != RC_OK) return rc;
+
+    if (n == 0 || n > want || b < meta_floor_ || b > data_end_ ||
+        n > data_end_ - b) {
+        if (n != 0) (void)blocks_.free_run(b, n);
+        rfs_log(env, LOG_LEVEL_ERROR,
+                "ravenfs: blk_alloc_soft out of data region base=%lu got=%lu "
+                "floor=%lu end=%lu (bitmap under-marked?)",
+                (unsigned long)b, (unsigned long)n,
+                (unsigned long)meta_floor_, (unsigned long)data_end_);
+        return RC_ERR_STATE;
+    }
+
+    bitmap_set(bitmap_, b, n, true);
+    *base = b;
+    *got  = n;
+    return RC_OK;
+}
+
+int mount::blk_occupy_tail(uint64_t after_base, uint64_t count, uint64_t* got)
+{
+    if (got == nullptr || count == 0) return RC_ERR_STATE;
+    *got = 0;
+    if (after_base == ~0ULL) return RC_ERR_STATE;      /* 尾块号溢出 */
+
+    const uint64_t tail = after_base + 1;              /* 已持有 run 的紧邻块 */
+    if (tail < meta_floor_) return RC_ERR_STATE;       /* 不可搬迁结构区禁占 */
+    if (tail >= data_end_) return RC_ERR_NO_BLOCK;     /* 物理尾已在数据区尽头 */
+
+    /* blk_group::occupy_soft 的 rest 入 = 已满足量（此处 0），出 = 缺口。
+     * 跨出数据区尾的部分位图恒 used，认领会自然停在边界前。 */
+    uint64_t rest = 0;
+    const int rc = blocks_.occupy_soft(tail, count, &rest);
+    if (rc != RC_OK) return rc;                        /* NO_BLOCK / STATE 原码 */
+
+    const uint64_t g = count - rest;
+    if (g == 0) return RC_ERR_NO_BLOCK;                /* 防御：契约上不会到这 */
+    if (tail > data_end_ || g > data_end_ - tail) {
+        (void)blocks_.free_run(tail, g);
+        rfs_log(env, LOG_LEVEL_ERROR,
+                "ravenfs: blk_occupy_tail out of data region tail=%lu got=%lu "
+                "end=%lu (bitmap under-marked?)",
+                (unsigned long)tail, (unsigned long)g, (unsigned long)data_end_);
+        return RC_ERR_STATE;
+    }
+
+    bitmap_set(bitmap_, tail, g, true);
+    *got = g;
+    return RC_OK;
+}
+
+int mount::blk_free(uint64_t base, uint64_t count)
+{
+    if (count == 0) return RC_ERR_STATE;               /* 旧语义：空释放是参数错 */
+    if (base < meta_floor_ || base > data_end_ || count > data_end_ - base)
+        return RC_ERR_STATE;                           /* 结构区 / 位图区禁碰 */
+
+    const int rc = blocks_.free_run(base, count);
+    if (rc == RC_OK) {
+        bitmap_set(bitmap_, base, count, false);
+        return RC_OK;
+    }
+    if (rc == RC_ERR_OVERLAP) {
+        /* 幂等释放：区间整段已空闲（或部分重叠）。既有 46 处调用点依赖
+         * 「重复释放不报错」；重叠段不重复清位（位本来就是 0，清了也无害，
+         * 但不做无谓的位图写）。部分重叠时核心一块都没释放，只泄漏不双发。 */
+        ++blk_free_overlap_;
+        return RC_OK;
+    }
+    return rc;                                         /* OOM 等：位图不动 */
+}
+
+bool mount::blk_test(uint64_t blk) const
+{
+    return blocks_.test_block(blk);
+}
+
+int mount::blk_bitmap_flush()
+{
+    if (bitmap_ == nullptr || g.bitmap_blocks == 0) return RC_ERR_STATE;
+    return io_.write_blocks(g.bitmap_start, g.bitmap_blocks, bitmap_)
+               ? RC_OK
+               : RC_ERR_IO;
+}
+
+int mount::meta_sync()
+{
+    if (!mounted) return RC_ERR_STATE;
+
+    /* fr_allocator::sync 内部顺序（唯一编排点）：
+     *   ① 映射树节点 → ② fr 快照（必要时换区）→ ③ 位图落盘 →
+     *   ④ flush → 单块换 SB → ⑤ finalize（旧结构挂 pending）。
+     * 第 ③ 步已经调用过 blk_bitmap_flush；这里再补一次是兜底幂等：
+     * 本函数返回前位图必须与内存态一致，失败重试也安全。 */
+    int rc = fr_alloc_.sync();
+    if (rc != RC_OK) return rc;
+
+    rc = blk_bitmap_flush();
+    if (rc != RC_OK) return rc;
+
+    return io_.flush() ? RC_OK : RC_ERR_IO;
+}
+
+int mount::space_scan(space_info* out)
+{
+    if (out == nullptr) return RC_ERR_STATE;
+    if (bitmap_ == nullptr || !mounted) return RC_ERR_STATE;
+    out->data_start  = data_start_;
+    out->data_end    = data_end_;
+    out->free_blocks = blocks_.free_total();
+    out->largest_run = blocks_.largest_run();
+    return RC_OK;
+}
+
+/* ════════════════════════════════════════════════════════════════
  * mount::boot — 挂载
  * ════════════════════════════════════════════════════════════════ */
 bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
@@ -186,7 +384,7 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
     if (g.total_blocks == 0) return fail(RC_ERR_STATE);
 
     /* 位图占块世界尾部：每 32768 块（4K × 8bit）一个 4K 位图块 */
-    g.bitmap_blocks = (g.total_blocks + 32767) / 32768;
+    g.bitmap_blocks = (g.total_blocks + bitmap_block_bits - 1) / bitmap_block_bits;
     if (g.bitmap_blocks == 0 || g.bitmap_blocks > g.total_blocks) {
         return fail(RC_ERR_STATE);
     }
@@ -202,44 +400,47 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
         if (irc != RC_OK) return fail(irc);
     }
 
-    /* ── 位图流式自检（W2：不常驻内存）──
-     * 单页缓冲逐块扫：只保留结构不变性检查——结构区 [bitmap_start, total_blocks)
-     * 与尾垫 [total_blocks, bitmap_blocks×32768) 位恒 1；验完即弃。
-     * 位图内存态归窗口分配器（blk_alloc_，单 4K 窗 + hint），按需换入换出。 */
+    /* ── 位图全量常驻（W4 换芯，2026-11-18）──
+     * 一次读完整幅位图到 4K 对齐的堆缓冲，整个挂载会话只改内存；只有
+     * meta_sync()/umount 才写回盘面（崩溃窗口 = 整个会话，设计方批准）。
+     * 堆必须由 env 注入：没有堆就没有常驻位图，直接 RC_ERR_STATE
+     * （宿主测试统一注入 src/tests/rfs_host_env.h；未迁移的世界不该静默
+     * 走 operator new —— 那条路径在 init/panic 是 panic，不可回滚）。 */
     {
-        uint8_t* page = nullptr;
-        const uint64_t bits_total = g.bitmap_blocks * bitmap_window_bits;
-        for (uint64_t b = 0; b < g.bitmap_blocks; ++b) {
-            if (!io_.read_block_dma(g.bitmap_start + b, &page)) return fail(RC_ERR_IO);
+        const heap_env_t* h = heap();
+        if (h == nullptr) {
+            rfs_log(env, LOG_LEVEL_ERROR,
+                    "ravenfs: mount needs an injected heap for resident bitmap");
+            return fail(RC_ERR_STATE);
+        }
+        bitmap_bytes_ = g.bitmap_blocks * fs_block_bytes;
+        bitmap_ = static_cast<uint8_t*>(
+            h->alloc_alignlog2(h->ctx, bitmap_bytes_, 12));   /* 4K 对齐 */
+        if (bitmap_ == nullptr) return fail(RC_ERR_STATE);
+        if (!io_.read_blocks(g.bitmap_start, g.bitmap_blocks, bitmap_))
+            return fail(RC_ERR_IO);
 
-            const uint64_t lo = b * bitmap_window_bits;
-            const uint64_t hi = lo + bitmap_window_bits;
-
-            /* 本页内属于结构区 [bitmap_start, total_blocks) 的位 */
-            const uint64_t s_from = (lo > g.bitmap_start) ? lo : g.bitmap_start;
-            const uint64_t s_to   = (hi < g.total_blocks) ? hi : g.total_blocks;
-            for (uint64_t i = s_from; i < s_to; ++i) {
-                const uint64_t li = i - lo;
-                if ((page[li >> 3] & (uint8_t)(1u << (li & 7))) == 0) {
-                    rfs_log(env, LOG_LEVEL_ERROR,
-                            "ravenfs: bitmap self check failed at bit=%lu (byte=%lu val=0x%02x)",
-                            (unsigned long)i, (unsigned long)(li >> 3),
-                            (unsigned)page[li >> 3]);
-                    return fail(RC_ERR_BITMAP_SELF);
-                }
+        /* 结构不变性自检（在常驻缓冲上做，不再逐块读 DMA 页）：
+         * [bitmap_start, total_blocks) = 位图区自身、[total_blocks, 尾垫)
+         * 必须位恒 1。位图其余位（数据区）不在这里断言 —— 那是 mkfs / 运行期
+         * 的账，挂载只验「位图自己的保护区」。 */
+        const uint64_t bits_total = g.bitmap_blocks * bitmap_block_bits;
+        for (uint64_t i = g.bitmap_start; i < g.total_blocks; ++i) {
+            if ((bitmap_[i >> 3] & (uint8_t)(1u << (i & 7))) == 0) {
+                rfs_log(env, LOG_LEVEL_ERROR,
+                        "ravenfs: bitmap self check failed at bit=%lu (byte=%lu val=0x%02x)",
+                        (unsigned long)i, (unsigned long)(i >> 3),
+                        (unsigned)bitmap_[i >> 3]);
+                return fail(RC_ERR_BITMAP_SELF);
             }
-            /* 本页内属于尾垫 [total_blocks, bits_total) 的位 */
-            const uint64_t t_from = (lo > g.total_blocks) ? lo : g.total_blocks;
-            const uint64_t t_to   = (hi < bits_total) ? hi : bits_total;
-            for (uint64_t i = t_from; i < t_to; ++i) {
-                const uint64_t li = i - lo;
-                if ((page[li >> 3] & (uint8_t)(1u << (li & 7))) == 0) {
-                    rfs_log(env, LOG_LEVEL_ERROR,
-                            "ravenfs: bitmap tail check failed at bit=%lu (byte=%lu val=0x%02x)",
-                            (unsigned long)i, (unsigned long)(li >> 3),
-                            (unsigned)page[li >> 3]);
-                    return fail(RC_ERR_BITMAP_SELF);
-                }
+        }
+        for (uint64_t i = g.total_blocks; i < bits_total; ++i) {
+            if ((bitmap_[i >> 3] & (uint8_t)(1u << (i & 7))) == 0) {
+                rfs_log(env, LOG_LEVEL_ERROR,
+                        "ravenfs: bitmap tail check failed at bit=%lu (byte=%lu val=0x%02x)",
+                        (unsigned long)i, (unsigned long)(i >> 3),
+                        (unsigned)bitmap_[i >> 3]);
+                return fail(RC_ERR_BITMAP_SELF);
             }
         }
     }
@@ -265,26 +466,50 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
         if (frc != RC_OK) return fail(frc);
     }
 
-    /* ── block 位图窗口分配器（W2）：hint = 数据区首块（结构区上界）── */
-    if (!blk_alloc_.init(this)) return fail(RC_ERR_STATE);
+    /* ── 块组（W4 换芯，2026-11-18）：单分片、位图全量常驻 ──
+     * meta_floor_ 是**不可搬迁**结构的硬下界：inode 平面物理上界 /
+     * root dentry 叶（2 块）/ 块 0 的 SB 区。fr 快照区不钉进来（可搬迁，
+     * 由位图标 used 保护）。data_start_ 只是扫描起点；越界守卫在 blk_alloc。 */
+    meta_floor_ = g.inode_plane_end;
+    if (meta_floor_ < g.root_dentry_blk + 2) meta_floor_ = g.root_dentry_blk + 2;
+    if (meta_floor_ < 1) meta_floor_ = 1;
+    data_start_ = meta_floor_;
+    data_end_   = g.bitmap_start;
+    if (data_start_ >= data_end_) return fail(RC_ERR_STATE);
+
+    {
+        rfs_blk_group_cfg bcfg{};
+        bcfg.bitmap         = bitmap_;
+        bcfg.nbits          = g.bitmap_blocks * bitmap_block_bits;
+        bcfg.cpu_slots      = 1;                 /* 单分片：trimmed 单线程世界 */
+        bcfg.min_slice_bits = bitmap_block_bits; /* 一个位图块 = 片区下限 */
+        bcfg.cpu_id         = nullptr;
+        const int brc = blocks_.init(bcfg, heap());
+        if (brc != RC_OK) return fail(brc);
+    }
 
     mounted = true;
     *res = RC_OK;
 
     rfs_log(env, LOG_LEVEL_INFO,
             "ravenfs: mounted dev=%s lbs=%u world_base_lba=%lu total_blocks=%lu "
-            "bitmap_start=%lu bitmap_blocks=%lu inode_base=%lu inode_pieces=%lu "
-            "inodes=%lu root_dentry=%lu",
+            "bitmap_start=%lu bitmap_blocks=%lu bitmap=%luB shard=1 lock=%s "
+            "inode_base=%lu inode_pieces=%lu inodes=%lu root_dentry=%lu "
+            "data=[%lu,%lu)",
             dev->name(),
             (unsigned)g.lbs,
             (unsigned long)g.world_base_lba,
             (unsigned long)g.total_blocks,
             (unsigned long)g.bitmap_start,
             (unsigned long)g.bitmap_blocks,
+            (unsigned long)bitmap_bytes_,
+            rfs_lock_impl_name(),
             (unsigned long)g.inode_plane_base,
             (unsigned long)g.inode_pieces,
             (unsigned long)inode_count(),
-            (unsigned long)g.root_dentry_blk);
+            (unsigned long)g.root_dentry_blk,
+            (unsigned long)data_start_,
+            (unsigned long)data_end_);
 
     rfs_log(env, LOG_LEVEL_INFO,
             "ravenfs: inode data plane mode=%s extents=%u pieces=%lu",
@@ -319,16 +544,30 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
 
 void mount::shutdown()
 {
-    /* 分配器先拆（fr 的兜底落盘可能还要写 SB；blk 的窗口页靠它释放），
-     * io 最后关。W6：未 flush 的 pending 区间直接丢弃——只泄漏，绝不提前 free。 */
+    /* 顺序是契约（W4 换芯后重排）：
+     * ① 未提交的 pending 区间直接丢弃——只泄漏，绝不提前 free；
+     * ② fr 兜底落盘（可能还要分配/释放块 → blocks_ 必须还活着）；
+     * ③ 干净卸载收据（io_ 还开着）；
+     * ④ 映射面 / 名字面（不再碰块）；
+     * ⑤ 位图整幅写回（best-effort；失败只泄漏，不双发）；
+     * ⑥ 拆块组 → 还常驻位图 → 关 io。
+     * 顺序错了会让 fr 的兜底 sync 用到已拆的 group / 已归还的位图。幂等。 */
     pending_.drop();
-    fr_alloc_.shutdown();      /* 兜底 best-effort 落盘：可能还要用映射面 */
-    /* 干净卸载收据：fr 的兜底 sync 已落盘，io 还没关。只有 mounted = true 才
-     * 代表一次真挂载会话的结束；boot 失败回滚 / 重复 shutdown 都不写。 */
+    fr_alloc_.shutdown();      /* 兜底 best-effort 落盘：可能还要用映射面与块组 */
     if (mounted) (void)write_lifecycle(false);
     inode_plane_.shutdown();
     name_plane_.shutdown();
-    blk_alloc_.shutdown();
+    if (bitmap_ != nullptr) (void)blk_bitmap_flush();
+    blocks_.shutdown();
+    if (bitmap_ != nullptr) {
+        const heap_env_t* h = heap();
+        if (h != nullptr) h->free(h->ctx, bitmap_);
+    }
+    bitmap_ = nullptr;
+    bitmap_bytes_ = 0;
+    meta_floor_ = 0;
+    data_start_ = 0;
+    data_end_ = 0;
     io_.shutdown();
     mounted = false;
     mount_start_s = 0;

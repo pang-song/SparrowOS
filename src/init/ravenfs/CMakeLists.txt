@@ -17,7 +17,8 @@ set(ravenfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_mount.cpp      # 挂载/超级块
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_iplane.cpp     # inode 平面
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_nameplane.cpp  # 名字平面
-    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_alloc.cpp      # 分配器
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_alloc.cpp      # 分配器（fr 快照 / 块操作包装）
+    ${CMAKE_CURRENT_SOURCE_DIR}/rfs_alloc_core.cpp # 纯内存核心（blk_group / fr_space / inode_space）
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_dentry.cpp     # 目录项
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_file.cpp       # 文件读写
     ${CMAKE_CURRENT_SOURCE_DIR}/rfs_extent.cpp     # 扩展区

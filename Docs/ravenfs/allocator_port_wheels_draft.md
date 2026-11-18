@@ -626,6 +626,82 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 `alloc / calloc / alloc_alignlog2 / calloc_alignlog2 / free`；本层只用
 `alloc_alignlog2` + `free`，对齐取 `alignof(Node)`。
 
+---
+
+## 6.5 位图权威与 `meta_sync`（2026-11-18 定案）
+
+> 本节记录 W4 块分配器换芯（删 `blk_allocator`、直用 `blk_group`）时对
+> 「位图什么时候落盘」的最终裁决；与 §6 的 heap 决策配套。
+
+### 6.5.1 位图全量常驻内存
+
+- mount 一次 `read_blocks(bitmap_start, bitmap_blocks)` 把**整幅**位图读进
+  `heap()->alloc_alignlog2(..., 12)` 的 4K 对齐缓冲，整个挂载会话常驻。
+- 块操作 = `mount::blk_*` 包装：先动 `blk_group` 的主从区间树（找块），成功
+  之后再改位图缓冲（两份账同步）；失败原子性由 `blk_group` 的
+  `prepare(n)` / `trim()` 保证，位图只在树操作成功后才改。
+- **没有中途回写、没有 dirty 窗**：`blk_bitmap_flush()` 就是整幅写
+  （`bitmap_blocks × 4K`，2 TiB 卷 = 64 MiB）。这是设计方明确接受的代价：
+  崩溃窗口从「单窗」扩大到**整个挂载会话**——掉电只泄漏，绝不双发
+  （盘面旧位图把已分配块当空闲 → 数据可能被覆盖；但同一块不会被两个
+  inode 同时引用，因为 inode 提交本身也只在 `meta_sync` 落盘）。
+
+### 6.5.2 `meta_sync` 是唯一的元数据落盘点
+
+顺序（硬）：
+
+```
+位图 → 映射树节点 → fr 快照 → flush → 单块写 SB（crc 重算）→ flush
+```
+
+实现上由 `fr_allocator::sync()` 编排前五步（③ 已经调用 `blk_bitmap_flush`），
+`mount::meta_sync()` 再补一次位图兜底 + `io_.flush()`，因此**幂等**：
+clean 状态下重复调用只做整幅位图写 + flush，失败重试安全。
+
+- `ravenfs_entity_t::sync()` 保留名字，转调 `mount::meta_sync()`；
+- 公共头新增 `ravenfs_entity_t::meta_sync()`（业务显式调用；高风险操作前
+  必须先落一次）；
+- **umount 必经**：`mount::shutdown()` = pending drop → fr 兜底 sync →
+  干净卸载收据 → iplane/nameplane shutdown → 位图整幅写 → 拆块组 →
+  还位图缓冲 → io shutdown。顺序错了会让 fr 兜底 sync 用到已拆的 group。
+
+### 6.5.3 单分片配置
+
+`blk_group` 的固定参数（trimmed 单线程世界）：
+
+```
+cpu_slots      = 1
+cpu_id         = nullptr        /* 恒 0 */
+min_slice_bits = 32768          /* 一个位图块 */
+→ slice_count() == 1
+```
+
+不做多核 preferred 路由；`blk_group` 的 try_lock/换片逻辑在单分片下退化为
+「拿 1 把片锁」——锁实现仍按世界链接（init/panic = noop，kernel = kmutex）。
+
+### 6.5.4 `block 0..meta_floor` 防呆
+
+`meta_floor_ = max(inode_plane_end, root_dentry_blk + 2, 1)` 是**不可搬迁**
+结构的硬下界；`data_start_ = meta_floor_`，`data_end_ = bitmap_start`。
+mkfs v2.0 会把 `[0, META_END)`、位图区自身、尾垫都标 used，因此正常卷上
+`[0, meta_floor)` 位图恒 1。即便如此，`blk_alloc` / `blk_alloc_soft` /
+`blk_occupy_tail` 仍在成功后复核落点：出界 = 位图漏标 → `free_run` 回滚树、
+位图不动、返回 `RC_ERR_STATE`。这是「盘面病态绝不放行去踩元数据」的最后
+一道闸，不给自动修复。
+
+### 6.5.5 幂等释放与 overlap 计数
+
+旧 `blk_allocator::free_run` 对已空闲区间直接清位、不报错；现有 46 处调用点
+（句柄 delayed run、pending 簿记、grow 失败退片……）依赖这条语义。
+`blk_group::free_interval` 对**整段已空闲/与空闲段重叠**返回
+`RC_ERR_OVERLAP`，因此 `mount::blk_free` 把 `RC_ERR_OVERLAP` **按幂等成功
+返回 `RC_OK`**，并累加 `blk_free_overlap_`（诊断用，不构成盘面契约）。
+
+注意部分重叠时核心**一块都不释放**（只泄漏，不误放他人块）；这与旧实现
+「按位清整段」不同，属于换芯后更保守的失败面，已验证不影响现存调用点。
+
+---
+
 ## 7. 锁：可睡眠原语 + **链接期钩子**（`ab7a638`；2026-11-18 定案）
 
 ### 7.1 形态：存储在本层，实现按世界链接一份 TU
@@ -709,14 +785,16 @@ rfs_kshell_module，放进去就是「no-op + kmutex」两份定义。漏了实�
 | W2 | **作废**（元素区删除）；改为 `rfs_nodetree`：`heap_env_t` + 虚钩子 + prepare/trim（已交付宿主核心） | `rfs_alloc_core.h` ~90 行 | ✅ |
 | W3 | fr：主 owning（by base，heap 节点）+ 副侵入（by size）；幂等释放 / 不合并 / OOM 原子失败（已交付宿主核心；存储层 load/sync 接线待做） | `fr_space` ~280 行 | ◐ |
 | W3.5 | extent 树：`upper_bound_by` + heap 节点 + `locate`/`grow`（已交付宿主核心；iplane 落盘接线待做） | `rfs_extent_tree` ~110 行 | ◐ |
-| W4 | 块组 `mgr_slice_t` + router：主 owning + 副侵入、片数组由 heap 申请（已交付宿主核心；替换窗口位图实现待做） | `blk_slice`+`blk_group` ~560 行 | ◐ |
+| W4 | 块组 `mgr_slice_t` + router：主 owning + 副侵入、片数组由 heap 申请（**已完成**：宿主核心 + mount 接线，替换窗口位图实现，见 §6.5） | `blk_slice`+`blk_group` ~560 行 | ✅ |
 | W5 | D4：`meta_floor_` 只保 `root_dentry_blk + 2`，位图权威 | 改 ~20 行 | 0.5 d |
 | W6 | D3：上限 `bitmap_start / 2` + 下标数组 heapsort 查物理重叠 | ~50 行 | 0.5 d |
 | W7 | D5（本文件顺带登记）：fr 装载/分配/查含去线性扫描 | 随 W3 | — |
 | W8 | 宿主自测 + 并发/真实镜像靶场（**已完成**，§4.5）+ kshell 走查（待接线） | 3 个测试 TU | ◐ |
 
 W2–W4 的纯内存逻辑已按修订 10 交付（§4.4：heap 注入 + 主 owning/副侵入）。
-剩余是：挂载装载 / 落盘 / 现有 `rfs_alloc.cpp`、`rfs_iplane.cpp` 的替换。
+W4 的挂载接线（常驻位图 + `blk_group` + `meta_sync`）已于 2026-11-18 落地
+（§6.5）；W3 / W3.5 的存储层 load/sync 仍在旧 `fr_allocator` / `iplane` 里，
+尚未换成 `fr_space` / `rfs_extent_tree`。
 锁钩子已四端就位（§7），kernel.elf / init.elf / panic.elf 三个镜像都已在构建期
 编译对应实现 TU。
 

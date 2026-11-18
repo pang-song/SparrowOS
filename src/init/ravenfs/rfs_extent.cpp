@@ -170,10 +170,10 @@ int read_node(mount& m, bptree_kind kind, uint64_t blk, void* buf, bool* is_leaf
 /// 分配一个 8K 节点块（2 块、2 块对齐）。失败 → RC_ERR_NO_BLOCK。
 int node_alloc(mount& m, uint64_t* blk)
 {
-    return m.blk_alloc_.alloc_aligned(extent_node_blocks, extent_node_align, blk);
+    return m.blk_alloc(extent_node_blocks, 1, blk);   /* 2 块对齐 = align_log2 1 */
 }
 
-int node_free(mount& m, uint64_t blk) { return m.blk_alloc_.free_run(blk, extent_node_blocks); }
+int node_free(mount& m, uint64_t blk) { return m.blk_free(blk, extent_node_blocks); }
 
 /* ── 父链 key 刷新（god extent_refresh_key_chain 对位）── */
 int refresh_key_chain(mount& m, bptree_kind kind, uint64_t blk)

@@ -67,7 +67,7 @@ public:
 
     /**
      * fr 用尽时增片（god `inode_data_plane_t::grow_locked` 对位）：
-     *   · 2k 块、8K 对齐（alloc_aligned(2k, 2)），失败 k 折半重试到 1；
+     *   · 2k 块、8K 对齐（blk_alloc(2k, 1)，align_log2 = 1 块），失败 k 折半重试到 1；
      *   · 先试**物理尾**（与最后一条映射紧邻 → 扩尾合并；这也是 god 的
      *     merge 分支），否则插入新 extent（lblk = pieces×2）；
      *   · 映射落位后再把 [old_pieces×32, k×32) 计入 fr（god 同序）；

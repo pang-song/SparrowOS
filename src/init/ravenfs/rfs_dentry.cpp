@@ -548,7 +548,7 @@ int read_node(mount& m, uint64_t blk, void* buf, bool* is_leaf)
 /// 分配一个 8K 节点块（2 块、2 块对齐）。
 int node_alloc(mount& m, uint64_t* blk)
 {
-    return m.blk_alloc_.alloc_aligned(dentry_node_blocks, dentry_node_align, blk);
+    return m.blk_alloc(dentry_node_blocks, 1, blk);   /* 2 块对齐 = align_log2 1 */
 }
 
 /**
@@ -746,7 +746,7 @@ struct dend_pool {
 
     void free_all(mount& m)
     {
-        for (uint32_t i = 0; i < n; ++i) (void)m.blk_alloc_.free_run(blk[i], dentry_node_blocks);
+        for (uint32_t i = 0; i < n; ++i) (void)m.blk_free(blk[i], dentry_node_blocks);
         n = 0;
     }
 
@@ -755,7 +755,7 @@ struct dend_pool {
     {
         if (from >= n) return;
         for (uint32_t i = from; i < n; ++i)
-            (void)m.blk_alloc_.free_run(blk[i], dentry_node_blocks);
+            (void)m.blk_free(blk[i], dentry_node_blocks);
         n = from;
     }
 };
@@ -1373,7 +1373,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
     node_slot leaf_slot(m.heap());
     uint8_t* lbuf = leaf_slot.get();
     if (lbuf == nullptr) {
-        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.blk_free(root_blk, dentry_node_blocks);
         (void)m.fr_alloc_.free_inode(ino);
         return RC_ERR_STATE;
     }
@@ -1385,7 +1385,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
         RFS_PTR_SET_ADDR(lf->meta.ptrs[2], RFS_MASK52);
     }
     if (!m.io_.write_piece(root_blk, lbuf)) {
-        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.blk_free(root_blk, dentry_node_blocks);
         (void)m.fr_alloc_.free_inode(ino);
         return RC_ERR_IO;
     }
@@ -1410,7 +1410,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
                          sizeof(d->possible_inline_free_ranges));
     }
     if (!inode_write(m, ino, in)) {
-        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.blk_free(root_blk, dentry_node_blocks);
         (void)m.fr_alloc_.free_inode(ino);
         return RC_ERR_IO;
     }
@@ -1418,7 +1418,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
     /* ── 5. 父目录计数 guard：size++ 且 link_count++（新条目是 DIR） ── */
     raven_Inode_t p0{};
     if (!inode_read(m, parent.ino, &p0)) {
-        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.blk_free(root_blk, dentry_node_blocks);
         (void)m.fr_alloc_.free_inode(ino);
         return RC_ERR_IO;
     }
@@ -1427,7 +1427,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
         ++p1.size;
         ++p1.link_count;
         if (!inode_write(m, parent.ino, p1)) {
-            (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+            (void)m.blk_free(root_blk, dentry_node_blocks);
             (void)m.fr_alloc_.free_inode(ino);
             return RC_ERR_IO;
         }
@@ -1436,7 +1436,7 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino)
     /* ── 6. 条目插入（叶满则分裂）+ 任何失败逆序回滚 ── */
     auto fail_after_dir = [&](int code) -> int {
         if (!inode_write(m, parent.ino, p0)) return RC_ERR_IO;
-        (void)m.blk_alloc_.free_run(root_blk, dentry_node_blocks);
+        (void)m.blk_free(root_blk, dentry_node_blocks);
         (void)m.fr_alloc_.free_inode(ino);
         return code;
     };

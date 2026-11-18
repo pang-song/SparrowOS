@@ -1,12 +1,11 @@
 /**
- * rfs_alloc.cpp — 裁剪版 RavenFS 的分配器实现（W2）
+ * rfs_alloc.cpp — 裁剪版 RavenFS 的 inode 数据面 fr 分配器实现（W2 / W7.5）
  *
- * 两件东西（设计方 2026-10-28 二次拍板）：
- *   ① blk_allocator — block 位图**窗口**分配器：位图内存态 = 单个 4K 窗
- *      （1 盘上位图块 = 32768 bit = 128MiB 数据区）+ 单调 hint。换窗前
- *      dirty 必先回写；free 直接切窗清位（无懒返还、无批量状态）；跨窗 run
- *      按窗边界分段循环处理。盘上位图格式零改动。
- *   ② fr_allocator — inode 数据面空闲区间（扁快照）内存态：装载 / 分配 / 写回。
+ * 2026-11-18（W4 换芯）：**block 位图窗口分配器 blk_allocator 已整体删除**。
+ * 块操作改走 mount 的 blk_* 包装 → `blk_group`（单分片、位图全量常驻，
+ * 见 rfs_internal.h 的 mount 分配器内存态注释）；本文件只保留 fr。
+ *
+ * fr_allocator — inode 数据面空闲区间（扁快照）内存态：装载 / 分配 / 写回。
  *
  * W7.5（inode 数据面 direct+tree + fr 用尽扩容）：
  *   · 位图分配器拆出 **两个下界**：`meta_floor_`（不可搬迁 = inode 数据面物理
@@ -23,400 +22,6 @@
 #include "ravenfs/magics.h"
 
 namespace rfs {
-
-/* 位图窗口 = 1 个 4K 盘上位图块：与 rfs_internal.h 的 fs_block_bytes 锁死同源 */
-static_assert(fs_block_bytes == bitmap_window_bytes, "位图窗口必须恰为 1 个 FS_block");
-
-namespace {
-
-inline uint64_t min_u64(uint64_t a, uint64_t b) { return (a < b) ? a : b; }
-
-} // namespace
-
-/* ════════════════════════════════════════════════════════════════
- * blk_allocator — block 位图窗口分配器
- * ════════════════════════════════════════════════════════════════ */
-bool blk_allocator::init(mount* m)
-{
-    shutdown();
-    if (m == nullptr) return false;
-    if (m->g.bitmap_start == 0 || m->g.bitmap_blocks == 0) return false;
-
-    /* 数据区首块 = **不可搬迁**结构区上界：root dentry 叶（2 块）/ inode 数据面
-     * 物理上界（direct 段尾或 tree 态各 extent 的最大 phys+length）。
-     * mkfs 的 Backup SB 散布在数据区里、位图恒标 used，分配扫描会自然跳过，
-     * 不计入结构区上界。
-     *
-     * W7.5：**fr 快照区不再计入**。它是 god 语义里的可搬迁区（每次条目数变化
-     * 都由 sync 换新块 + SB 换指针 + 释放旧区）；若把它的当前位置钉进 data_start，
-     * 旧区块就永远不能被 free/复用，「物理尾邻接 grow」也永远不可达。当前 fr 区
-     * 仍由位图标 used 保护——分配器只可能拿到**空闲位**，不会踩到它。 */
-    /* 硬 guard = **不可搬迁**结构的下界：inode 数据面物理上界。
-     * 其余元数据（dentry 树节点、fr 快照区）都是可搬迁 / 可回收的：它们**当前**
-     * 占用的块由位图标 used 保护，旧位置释放后应当能被复用（W7.5 的「物理尾
-     * 邻接 grow」与 fr 换区都依赖这一点）。把「扫描起点」当硬 guard 会把已经
-     * 归还的元数据空洞永久钉死（inode 平面尾后面紧跟 dentry 根时尤其明显）。 */
-    const uint64_t floor = (m->g.inode_plane_end != 0) ? m->g.inode_plane_end : 1;
-    uint64_t ds = floor;
-    /* 实验（memdump 压测发现）：不再把当前 fr 快照区计入扫描起点。
-     * 它由位图标 used 保护，是可搬迁区；计入后 free 空间会被钉在 fr 之下。 */
-    if (ds < m->g.root_dentry_blk + 2) ds = m->g.root_dentry_blk + 2;
-    if (ds >= m->g.bitmap_start) return false;   /* 几何自相矛盾：结构区吃光数据区 */
-
-    m_          = m;
-    meta_floor_ = floor;
-    data_start_ = ds;
-    data_end_   = m->g.bitmap_start;
-    hint_       = ds;    /* hint 初值 = 数据区首块（随分配单调推进，free 不回退） */
-    return true;
-}
-
-void blk_allocator::shutdown()
-{
-    if (m_ != nullptr) {
-        /* 兜底 best-effort 落盘：dirty 窗丢弃会造成「盘面标空闲、run 已外发」
-         * 的双引用风险，与 §5.1「只允许泄漏」纪律相悖——能落则落，失败只泄漏。 */
-        (void)sync();
-    }
-    /* 归还窗口页：用**分配它时**的 env（m_ 可能已经被清空，
-     * 但 free 必须落在同一个页框池上）——m_ 为 nullptr 时只能退回旧路径。 */
-    rfs_dma_free((m_ != nullptr) ? m_->env : nullptr, win_mem_);
-    win_mem_    = dma_mem{};
-    win_        = nullptr;
-    win_idx_    = 0;
-    win_valid_  = false;
-    dirty_      = false;
-    m_          = nullptr;
-    hint_       = 0;
-    meta_floor_ = 0;
-    data_start_ = 0;
-    data_end_   = 0;
-}
-
-bool blk_allocator::load_window(uint64_t win)
-{
-    if (m_ == nullptr) return false;
-    if (win_valid_ && win == win_idx_) return true;
-
-    /* 淘汰纪律：载入新窗前，旧窗 dirty 必先回写 */
-    if (win_valid_ && dirty_) {
-        if (!m_->io_.write_block(m_->g.bitmap_start + win_idx_, win_)) return false;
-        dirty_ = false;
-    }
-    if (!win_mem_.valid()) {   /* 惰性拿窗口页：恰好 1 页 */
-        if (!rfs_dma_alloc(m_->env, bitmap_window_bytes, 4096, &win_mem_)) return false;
-        win_ = static_cast<uint8_t*>(win_mem_.va);
-    }
-    if (!m_->io_.read_block(m_->g.bitmap_start + win, win_)) return false;
-    win_idx_   = win;
-    win_valid_ = true;
-    return true;
-}
-
-int blk_allocator::sync()
-{
-    if (m_ == nullptr) return RC_ERR_STATE;
-    if (!win_valid_ || !dirty_) return RC_OK;
-    if (!m_->io_.write_block(m_->g.bitmap_start + win_idx_, win_)) return RC_ERR_IO;
-    dirty_ = false;
-    return RC_OK;
-}
-
-int blk_allocator::space_scan(space* out)
-{
-    if (m_ == nullptr || out == nullptr) return RC_ERR_STATE;
-    *out = space{};
-    out->data_start = data_start_;
-    out->data_end   = data_end_;
-    if (data_start_ >= data_end_) return RC_OK;
-
-    /* 先把 dirty 窗落盘：盘面位图才是权威账，扫内存残留会少算他处已占块。 */
-    const int src = sync();
-    if (src != RC_OK) return src;
-
-    uint64_t free_blocks = 0;
-    uint64_t run = 0;
-    uint64_t largest = 0;
-
-    uint64_t i = data_start_;
-    while (i < data_end_) {
-        const uint64_t win  = i / bitmap_window_bits;
-        const uint64_t woff = win * bitmap_window_bits;
-        const uint64_t seg_end = min_u64(data_end_, woff + bitmap_window_bits);
-        if (!load_window(win)) return RC_ERR_IO;
-
-        for (uint64_t p = i; p < seg_end; ++p) {
-            const uint64_t lp = p - woff;
-            const bool used = ((win_[lp >> 3] >> (lp & 7)) & 1u) != 0;
-            if (used) {
-                run = 0;
-            } else {
-                ++free_blocks;
-                ++run;
-                if (run > largest) largest = run;
-            }
-        }
-        i = seg_end;
-    }
-
-    out->free_blocks = free_blocks;
-    out->largest_run = largest;
-    return RC_OK;
-}
-
-/**
- * 在 [from, to) 内找首个长度 ≥ need 且起点按 align（块）对齐的连续空闲 run
- * （不落窗、不标位）。align == 1 即旧的“任意位置”语义。
- * 扫描按窗分段推进：游标越过窗边界即切窗换入（此阶段窗口不 dirty）。
- * 整字（64bit）快扫 + 混杂字逐位，兼顾 32GiB 卷的回扫开销。
- */
-int blk_allocator::find_free_run(uint64_t need, uint64_t align, uint64_t from,
-                                 uint64_t to, uint64_t* out)
-{
-    if (from >= to) return RC_ERR_NO_BLOCK;
-    if (align == 0) align = 1;
-
-    uint64_t run_start = from;
-    uint64_t run_len   = 0;
-    uint64_t i = from;
-
-    /* run 内是否已能容纳一个对齐的 need 长区间 */
-    auto fits = [&]() -> bool {
-        if (run_len < need) return false;
-        const uint64_t a = (align <= 1)
-                               ? run_start
-                               : ((run_start + align - 1) / align) * align;
-        if (a > run_start + run_len - need) return false;
-        *out = a;
-        return true;
-    };
-
-    while (i < to) {
-        const uint64_t win  = i / bitmap_window_bits;
-        const uint64_t woff = win * bitmap_window_bits;
-        const uint64_t win_scan_end = min_u64(to, woff + bitmap_window_bits);
-        if (!load_window(win)) return RC_ERR_IO;
-        const uint64_t seg_bits = win_scan_end - woff;   /* 本窗可扫位数 */
-
-        while (i < win_scan_end) {
-            const uint64_t li = i - woff;                /* 窗内位偏移 */
-            uint64_t nbits = 0;
-            bool     chunk_free = false;
-
-            if ((li & 63u) == 0 && li + 64 <= seg_bits) {
-                uint64_t w;
-                __builtin_memcpy(&w, win_ + (li >> 3), 8);   /* 窗页 4K 对齐，整字对齐读 */
-                if (w == ~0ULL) { run_len = 0; i += 64; run_start = i; continue; }
-                if (w != 0) {   /* 混杂字：逐位处理 */
-                    for (uint64_t b = 0; b < 64; ++b) {
-                        const uint64_t p = i + b;
-                        if ((win_[(p - woff) >> 3] >> ((p - woff) & 7)) & 1u) {
-                            run_len = 0;
-                            run_start = p + 1;
-                        } else if (++run_len >= need && fits()) {
-                            return RC_OK;
-                        }
-                    }
-                    i += 64;
-                    continue;
-                }
-                nbits = 64;
-                chunk_free = true;
-            } else {
-                nbits = 1;
-                chunk_free = ((win_[li >> 3] >> (li & 7)) & 1u) == 0;
-            }
-
-            if (chunk_free) {
-                run_len += nbits;
-                if (run_len >= need && fits()) return RC_OK;
-            } else {
-                run_len = 0;
-                run_start = i + nbits;
-            }
-            i += nbits;
-        }
-    }
-    return RC_ERR_NO_BLOCK;
-}
-
-/** 把 [base, base+count) 置 used / 清 free；按窗边界分段，段内首/尾字节用掩码。 */
-int blk_allocator::mark_range(uint64_t base, uint64_t count, bool used)
-{
-    const uint64_t end = base + count;
-    uint64_t i = base;
-    while (i < end) {
-        const uint64_t win  = i / bitmap_window_bits;
-        const uint64_t woff = win * bitmap_window_bits;
-        if (!load_window(win)) return RC_ERR_IO;
-        const uint64_t seg_end = min_u64(end, woff + bitmap_window_bits);
-
-        const uint64_t lo = i - woff;            /* 段首窗内位 */
-        const uint64_t hi = seg_end - woff;      /* 段尾窗内位（开） */
-        const uint64_t fb = lo >> 3;
-        const uint64_t lb = (hi - 1) >> 3;
-        const uint8_t head_mask = (uint8_t)(0xFFu << (lo & 7));
-        const uint8_t tail_mask = (uint8_t)(0xFFu >> (7 - ((hi - 1) & 7)));
-
-        if (fb == lb) {
-            const uint8_t m = (uint8_t)(head_mask & tail_mask);
-            if (used) win_[fb] |= m; else win_[fb] &= (uint8_t)~m;
-        } else if (used) {
-            win_[fb] |= head_mask;
-            __builtin_memset(win_ + fb + 1, 0xFF, (size_t)(lb - fb - 1));
-            win_[lb] |= tail_mask;
-        } else {
-            win_[fb] &= (uint8_t)~head_mask;
-            __builtin_memset(win_ + fb + 1, 0x00, (size_t)(lb - fb - 1));
-            win_[lb] &= (uint8_t)~tail_mask;
-        }
-        dirty_ = true;
-        i = seg_end;
-    }
-    return RC_OK;
-}
-
-/**
- * 在 [base, base+count) 内找**首个占用位**（occupy_tail 前缀认领的半程）。
- * @return false = 窗口 I/O 失败；true 且 *off = 相对偏移（无占用位时 = count）。
- * 整字快扫只看段内位（段界 = min(区间尾, 窗尾)），不得越段取样。
- */
-bool blk_allocator::first_used(uint64_t base, uint64_t count, uint64_t* off)
-{
-    const uint64_t end = base + count;
-    uint64_t i = base;
-    while (i < end) {
-        const uint64_t win  = i / bitmap_window_bits;
-        const uint64_t woff = win * bitmap_window_bits;
-        if (!load_window(win)) return false;
-        const uint64_t seg_end  = min_u64(end, woff + bitmap_window_bits);
-        const uint64_t seg_bits = seg_end - woff;
-
-        uint64_t p = i;
-        while (p < seg_end) {
-            const uint64_t lp = p - woff;
-            if ((lp & 63u) == 0 && lp + 64 <= seg_bits) {
-                uint64_t w;
-                __builtin_memcpy(&w, win_ + (lp >> 3), 8);
-                if (w != 0) {
-                    for (uint64_t b = 0; b < 64; ++b) {
-                        if ((w >> b) & 1u) { *off = (p + b) - base; return true; }
-                    }
-                }
-                p += 64;
-            } else {
-                if ((win_[lp >> 3] >> (lp & 7)) & 1u) { *off = p - base; return true; }
-                ++p;
-            }
-        }
-        i = seg_end;
-    }
-    *off = count;
-    return true;
-}
-
-int blk_allocator::alloc_contiguous(uint64_t count, uint64_t* base)
-{
-    return alloc_aligned(count, 1, base);
-}
-
-int blk_allocator::alloc_aligned(uint64_t count, uint64_t align, uint64_t* base)
-{
-    if (m_ == nullptr || base == nullptr) return RC_ERR_STATE;
-    if (count == 0) return RC_ERR_STATE;
-    if (align == 0) align = 1;
-    if (align > count) return RC_ERR_STATE;           /* 对齐需求大于自身长度：无解 */
-    if (count > data_end_ - data_start_) return RC_ERR_NO_BLOCK;   /* 需求超数据区 */
-
-    /* hint 夹紧到数据区（正常恒真；防御性收敛，绝不指回结构区） */
-    if (hint_ < data_start_ || hint_ > data_end_) hint_ = data_start_;
-
-    /* 两遍扫描：① 从 hint 顺扫到数据区尾 ② 从数据区首块回扫到 hint */
-    const uint64_t pass_from[2] = { hint_, data_start_ };
-    const uint64_t pass_to[2]   = { data_end_, hint_ };
-    for (int p = 0; p < 2; ++p) {
-        uint64_t found = 0;
-        const int rc = find_free_run(count, align, pass_from[p], pass_to[p], &found);
-        if (rc == RC_ERR_IO) return rc;
-        if (rc != RC_OK) continue;
-
-        const int mrc = mark_range(found, count, true);   /* 先标 used：崩溃只泄漏不双发 */
-        if (mrc != RC_OK) return mrc;
-        *base = found;
-        if (found + count > hint_) hint_ = found + count;  /* 单调推进 */
-        return RC_OK;
-    }
-    return RC_ERR_NO_BLOCK;
-}
-
-int blk_allocator::alloc_soft(uint64_t want, uint64_t* base, uint64_t* got)
-{
-    if (m_ == nullptr || base == nullptr || got == nullptr) return RC_ERR_STATE;
-    if (want == 0) return RC_ERR_STATE;
-    *got = 0;
-
-    if (hint_ < data_start_ || hint_ > data_end_) hint_ = data_start_;
-
-    const uint64_t pass_from[2] = { hint_, data_start_ };
-    const uint64_t pass_to[2]   = { data_end_, hint_ };
-    for (int p = 0; p < 2; ++p) {
-        uint64_t found = 0;
-        const int rc = find_free_run(1, 1, pass_from[p], pass_to[p], &found);
-        if (rc == RC_ERR_IO) return rc;
-        if (rc != RC_OK) continue;
-
-        /* 从首个空闲块起量本 run 的长度（遇首个占用位即止），最多 want 块 */
-        const uint64_t avail = data_end_ - found;
-        const uint64_t w = (want < avail) ? want : avail;
-        uint64_t off = 0;
-        if (!first_used(found, w, &off)) return RC_ERR_IO;
-        const uint64_t n = (off == 0) ? 1 : off;      /* found 恒空闲 → off ≥ 1；防御 */
-
-        const int mrc = mark_range(found, n, true);
-        if (mrc != RC_OK) return mrc;
-        *base = found;
-        *got  = n;
-        if (found + n > hint_) hint_ = found + n;
-        return RC_OK;
-    }
-    return RC_ERR_NO_BLOCK;
-}
-
-int blk_allocator::occupy_tail(uint64_t after_base, uint64_t count, uint64_t* got)
-{
-    if (m_ == nullptr || got == nullptr) return RC_ERR_STATE;
-    if (count == 0) return RC_ERR_STATE;
-    *got = 0;
-
-    const uint64_t tail = after_base + 1;                 /* 物理尾的紧邻块 */
-    if (tail < meta_floor_) return RC_ERR_STATE;           /* 不可搬迁结构区禁占 */
-    if (tail >= data_end_) return RC_ERR_NO_BLOCK;         /* 物理尾已在数据区尽头 */
-
-    /* 前缀认领（对齐真 block_occupy_soft）：能占多少占多少，遇首个占用位即止。
-     * 请求跨出数据区尾时按可用量收敛（越界块本属位图/结构区，恒 used）。 */
-    uint64_t avail = data_end_ - tail;
-    const uint64_t want = (count < avail) ? count : avail;
-
-    uint64_t off = 0;
-    if (!first_used(tail, want, &off)) return RC_ERR_IO;   /* 窗口 I/O 失败 */
-    if (off == 0) return RC_ERR_NO_BLOCK;                  /* 一位未占（前缀断在首块） */
-
-    const int rc = mark_range(tail, off, true);
-    if (rc != RC_OK) return rc;
-    *got = off;                                            /* ∈ [1, count]，调用方必须检查 */
-    if (tail + off > hint_) hint_ = tail + off;
-    return RC_OK;
-}
-
-int blk_allocator::free_run(uint64_t base, uint64_t count)
-{
-    if (m_ == nullptr) return RC_ERR_STATE;
-    if (count == 0) return RC_ERR_STATE;
-    if (base < meta_floor_ || base + count > data_end_) return RC_ERR_STATE;  /* 结构区禁碰 */
-
-    /* 目标不在窗内 = 直接切窗过去清位（无懒返还）；hint 不回退 */
-    return mark_range(base, count, false);
-}
 
 /* ════════════════════════════════════════════════════════════════
  * fr_allocator — inode 数据面空闲区间（主从双红黑树，忠实翻译上帝类）
@@ -744,7 +349,7 @@ int fr_allocator::sync()
     uint64_t snap_blocks = region_blocks_;
     if (move) {
         uint64_t nb = 0;
-        rc = m.blk_alloc_.alloc_aligned(need_blocks, 1, &nb);
+        rc = m.blk_alloc(need_blocks, 0, &nb);
         if (rc != RC_OK) { m.inode_plane_.abort(m); return rc; }
         snap_base   = nb;
         snap_blocks = need_blocks;
@@ -752,29 +357,29 @@ int fr_allocator::sync()
 
     rc = write_snapshot(m, snap_base, snap_blocks, count);
     if (rc != RC_OK) {
-        if (move) (void)m.blk_alloc_.free_run(snap_base, snap_blocks);
+        if (move) (void)m.blk_free(snap_base, snap_blocks);
         m.inode_plane_.abort(m);
         return rc;
     }
 
     /* ③ 提交期新分配的位图落盘（树节点 / 新快照区） */
-    rc = m.blk_alloc_.sync();
+    rc = m.blk_bitmap_flush();
     if (rc != RC_OK) {
-        if (move) (void)m.blk_alloc_.free_run(snap_base, snap_blocks);
+        if (move) (void)m.blk_free(snap_base, snap_blocks);
         m.inode_plane_.abort(m);
         return rc;
     }
 
     /* ④ 结构先落盘，再单块换 SB */
     if (!m.io_.flush()) {
-        if (move) (void)m.blk_alloc_.free_run(snap_base, snap_blocks);
+        if (move) (void)m.blk_free(snap_base, snap_blocks);
         m.inode_plane_.abort(m);
         return RC_ERR_IO;
     }
 
     RavenSuperblock* next = reinterpret_cast<RavenSuperblock*>(m.io_.page_va());
     if (next == nullptr) {
-        if (move) (void)m.blk_alloc_.free_run(snap_base, snap_blocks);
+        if (move) (void)m.blk_free(snap_base, snap_blocks);
         m.inode_plane_.abort(m);
         return RC_ERR_STATE;
     }
@@ -788,7 +393,7 @@ int fr_allocator::sync()
 
     const uint64_t per = fs_block_bytes / m.io_.lbs();
     if (per == 0 || !m.io_.write_lba(0, per, next)) {
-        if (move) (void)m.blk_alloc_.free_run(snap_base, snap_blocks);
+        if (move) (void)m.blk_free(snap_base, snap_blocks);
         m.inode_plane_.abort(m);
         return RC_ERR_IO;
     }
