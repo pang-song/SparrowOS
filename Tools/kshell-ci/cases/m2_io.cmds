@@ -25,9 +25,9 @@
 @has rfs_trimmed open: ok handle=1026 vol=C win=nvme5n1p2
 @cmd rfs_trimmed handles
 @has rfs_trimmed handles: open=3
-@has handle=1024 vol=A path=/m2_a.txt
-@has handle=1025 vol=B path=/m2_b.txt
-@has handle=1026 vol=C path=/m2_c.txt
+@has handle=1024 vol=A hold=none path=/m2_a.txt
+@has handle=1025 vol=B hold=none path=/m2_b.txt
+@has handle=1026 vol=C hold=none path=/m2_c.txt
 
 @case M2-C 同一 inode 重复 open：rc_BUSY，不新增句柄
 @cmd rfs_trimmed open B:/m2_b.txt
