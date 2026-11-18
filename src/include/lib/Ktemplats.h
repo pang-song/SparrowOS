@@ -232,9 +232,11 @@ public:
         bool is_red;
         T data;  // 存储实际数据
         
-        // 可以加扩展点
-        Node(const T& val) : data(val), parent(nullptr), 
-                              left(nullptr), right(nullptr), is_red(true) {}
+        // 初始化顺序必须与声明顺序一致（parent/left/right/is_red/data）：
+        // 否则 -Wreorder 会在内核构建里刷屏（rfs_alloc_core 实例化 RBTree 后
+        // 首次进入 kernel.elf）。
+        Node(const T& val) : parent(nullptr), left(nullptr), right(nullptr),
+                              is_red(true), data(val) {}
     };
     
     
