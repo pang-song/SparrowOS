@@ -206,7 +206,7 @@ public:
     int meta_sync();
 
     /// 卷空间账（只读）：可分配区范围 / 空闲块 / 最大连续空闲 run。
-    /// 与写路径的分配器同口径；会先把 dirty 位图窗落盘。
+    /// 与写路径的分配器同口径；直接读常驻位图派生账，不做 I/O。
     /// @return 0 = 成功；负数 = -RC_ERR_*
     struct space_info_t {
         uint64_t data_start;   ///< 可分配区首块（含）

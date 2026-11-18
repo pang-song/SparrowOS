@@ -3,29 +3,43 @@
  *
  * 干什么：
  *   · fake blk::device（镜像文件 + pread/pwrite，LBS/对齐恒 4K）；
- *   · 宿主版 rfs::platform_dma_alloc/free/log（aligned_alloc，VA 当 PA）；
+ *   · 环境注入：统一用 `rfs_host_env()`（rfs_host_env.cpp，VA==PA 页框 + malloc
+ *     堆 + stderr 日志）。W4 换芯后 mount 要求非空 heap，nullptr 直接
+ *     RC_ERR_STATE —— 不再有 operator new 的迁移期后门；
  *   · 默认跑三段：① 公共 API 路径 ravenfs_entity_t 构造（= 挂载）—— 验契约面；
  *             ② 直接 rfs::mount 一遍 —— 打印几何（entity 不暴露内部态）；
- *             ③ W2 段 —— 位图窗口分配器 + fr 装载/分配/写回 +
- *                重挂载流式自检（按卷尺寸选 64MiB 单窗套件 / 32GiB 多窗套件）。
+ *             ③ W2 段 —— blk_group 块分配（best-fit）+ 常驻位图 +
+ *                fr 装载/分配/写回 + 重挂载流式自检（按卷尺寸选 64MiB / 32GiB 套件）。
  *   · 子模式 `w3` / `w4` / `w5` / `w6` / `w75`：fresh 卷上单跑 dentry 套件 /
  *     entity 句柄面套件 / inline+direct 文件数据面套件 / extent 树套件 /
  *     inode 数据面 direct+tree + fr grow 套件（`selftest <fresh64MiB.img> w75`）。
  *   · 子模式 `life`：卷生命周期（挂载/卸载收据 + 掉电判据）——
  *     见 rfs_mount.cpp 的 write_lifecycle。
+ *   · 子模式 `space` / `memdump`：空间账打印（碎片化确认）/ 脏碎片卷上的
+ *     模拟全量内存转储压测（见 §memdump 块内注释）。
  *
- * 编译（宿主）：
- *   g++ -std=c++23 -DUSER_MODE -g -O0 -fsanitize=address,undefined -I src/include \
+ * 编译（宿主，kernel/ 下）：
+ *   g++ -std=c++23 -DUSER_MODE -g -O1 -fsanitize=address,undefined -I src/include \
  *       src/tests/ravenfs_trimmed_selftest.cpp \
+ *       src/tests/rfs_host_env.cpp src/tests/rfs_lock_host.cpp \
  *       src/init/ravenfs/rfs_io.cpp src/init/ravenfs/rfs_mount.cpp \
- *       src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_iplane.cpp \
- *       src/init/ravenfs/rfs_dentry.cpp src/init/ravenfs/rfs_file.cpp \
+ *       src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_alloc_core.cpp \
+ *       src/init/ravenfs/rfs_iplane.cpp src/init/ravenfs/rfs_dentry.cpp \
+ *       src/init/ravenfs/rfs_nameplane.cpp src/init/ravenfs/rfs_file.cpp \
  *       src/init/ravenfs/rfs_extent.cpp src/init/ravenfs/entity.cpp \
+ *       src/utils/crc32.cpp \
  *       -o /tmp/opencode/rfs_selftest
  *
  * 期望：geom 断言全部从 SB 自洽推导（不写死卷尺寸），64MiB 与 32GiB 镜像都应
- *   res=0 geom=PASS w2=PASS；打印的窗口/hint 用来确认位图走的是单 4K 窗口
- *   分配器（W2 二次拍板）而不是全量内存位图。
+ *   res=0 geom=PASS w2=PASS。
+ *
+ * W4 换芯（2026-11-18）对 W2 段的影响：块分配器从「4K 位图窗口 + hint 扫描」
+ * 换成 blk_group（best-fit + 邻接融合、位图全量常驻）后：
+ *   · hint / 换窗 / dirty 窗回写这些概念随 blk_allocator 删除，对应断言改成
+ *     「space_scan 空闲账 delta」「blk_bitmap_flush 后盘面位图对拍」；
+ *   · best-fit 的落点由**空闲 run 集合**决定，而 mkfs backup 是随机散布的——
+ *     所以 b/d/g 这些要精确落点的用例先「填满 → 释放一段受控竞技场」，
+ *     让每次分配只有一个 run 可选，断言精确可复现（见 w2_prepare_arena）。
  *
  * ⚠️ W2/W3/W4 段都会改写镜像（分配器账本 + fr 快照 + dentry/inode），且假设卷是
  *   mkfs 后的初始态；重复运行前必须重新 truncate + mkfs。
@@ -50,6 +64,7 @@
 #include "init/ravenfs/rfs_file.h"
 #include "init/ravenfs/rfs_extent.h"
 #include "ravenfs/magics.h"
+#include "rfs_host_env.h"
 
 namespace {
 
@@ -174,64 +189,12 @@ private:
 
 } // namespace
 
-/* ── 宿主平台钩子：VA 当 PA（单地址空间，设备就是 pread/pwrite）── */
-namespace rfs {
-
-/* 时间戳钩子：宿主直接用 libc 的 CLOCK_REALTIME —— 秒和纳秒一次取到，
- * 与 rfs_platform.h 的契约逐字对位（取不到 = posix_s 0，不编时间）。 */
-void platform_time_now(wall_clock_point_t* out)
-{
-    if (out == nullptr) return;
-    struct timespec ts {};
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
-        out->posix_s     = 0;
-        out->nanoseconds = 0;
-        return;
-    }
-    out->posix_s     = (uint64_t)ts.tv_sec;
-    out->nanoseconds = (uint32_t)ts.tv_nsec;
-}
-
-bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
-{
-    if (out == nullptr) return false;
-    *out = dma_mem{};
-    if (bytes == 0) return false;
-
-    uint64_t a = (align != 0) ? align : 4096;
-    if (a < 4096) a = 4096;
-    const uint64_t rounded = (bytes + a - 1) / a * a;
-
-    void* p = std::aligned_alloc((size_t)a, (size_t)rounded);
-    if (p == nullptr) return false;
-    memset(p, 0, (size_t)rounded);
-
-    out->va    = p;
-    out->pa    = (uint64_t)(uintptr_t)p;
-    out->bytes = rounded;
-    return true;
-}
-
-void platform_dma_free(dma_mem m)
-{
-    if (!m.valid()) return;
-    std::free(m.va);
-}
-
-void platform_log(const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    printf("[rfs] ");
-    vprintf(fmt, ap);
-    printf("\n");
-    va_end(ap);
-}
-
-} // namespace rfs
+/* ── 宿主平台钩子：已整体改用 rfs_host_env.cpp（rfs_host_env.h 头注有口径）。
+ *    本文件此前自带一份 platform_time_now/dma/log 的拷贝——W4 换芯要求注入
+ *    完整 env 后与共享资产重复定义（链接期冲突），删除，统一走 rfs_host_env。 ── */
 
 /* ════════════════════════════════════════════════════════════════
- * W2 自测：位图窗口分配器 + inode 数据面 fr + 重挂载流式自检
+ * W2 自测：blk_group 块分配（best-fit + 常驻位图）+ inode 数据面 fr + 重挂载流式自检
  * ════════════════════════════════════════════════════════════════ */
 namespace {
 
@@ -250,7 +213,7 @@ bool w2_fill_up(rfs::mount& m)
     uint64_t n = 1ull << 20;
     for (int guard = 0; guard < 64; ) {
         uint64_t fb = 0;
-        const int rc = m.blk_alloc_.alloc_contiguous(n, &fb);
+        const int rc = m.blk_alloc(n, 0, &fb);
         if (rc == RC_OK) { guard = 0; continue; }
         if (rc != RC_ERR_NO_BLOCK) return false;
         if (n == 1) return true;
@@ -260,22 +223,56 @@ bool w2_fill_up(rfs::mount& m)
     return false;
 }
 
-/* 64MiB 单窗套件：a 分配+边界读回 / b occupy_tail 三态（全有/被占/部分认领） /
- * c fr {1,1023}→{2,1022} / d free_run 后同区间再分配 / g 重挂载（已有分配卷）流式自检。 */
+/* 在 fresh 卷上找一段「当前空闲、长度 ≥ need」的连续区间（起点/全长回报）。
+ * 逐块 blk_test 扫描会**自动跳过** mkfs backup 等已占块 —— 竞技场绝不包含
+ * 别人的结构（直接对 [data_start, +need) 释放会把 backup SB 一起放出去）。 */
+bool w2_find_run(rfs::mount& m, uint64_t need, uint64_t* out_base, uint64_t* out_len)
+{
+    uint64_t b = m.data_start_;
+    while (b < m.data_end_) {
+        if (m.blk_test(b)) { ++b; continue; }
+        uint64_t e = b;
+        while (e < m.data_end_ && !m.blk_test(e)) ++e;
+        if (e - b >= need) { *out_base = b; *out_len = e - b; return true; }
+        b = e;
+    }
+    return false;
+}
+
+/* W4 换芯后的确定性前置：填满整个数据区 → 归还一段 fresh 时空闲的受控区间。
+ * 此后 best-fit 的每次分配都只有这一个 run 可选，落点断言精确可复现
+ * （否则 mkfs backup 的随机散布会让 run 集合随镜像漂移，best-fit 落点跟着漂）。 */
+bool w2_prepare_arena(rfs::mount& m, uint64_t need, uint64_t* arena_base,
+                      uint64_t* arena_len)
+{
+    if (!w2_find_run(m, need, arena_base, arena_len)) return false;
+    if (!w2_fill_up(m)) return false;
+    return m.blk_free(*arena_base, *arena_len) == RC_OK;
+}
+
+/* 64MiB 套件：a 分配+边界读回 / 竞技场 / b occupy_tail 三态（全有/被占/部分认领） /
+ * c fr {1,1023}→{2,1022} / d blk_free 后同区间再分配 / g 重挂载（已有分配卷）流式自检。 */
 void w2_small(rfs::mount& m)
 {
-    printf("== W2 小卷套件（单窗，位图 1 块）==\n");
+    printf("== W2 小卷套件（64MiB，位图 1 块常驻）==\n");
     int rc;
 
-    /* a. 分配 512 块连续 + 读回边界检查 */
+    /* a. 分配 512 块连续 + 读回边界检查（fresh 卷：位置随 backup 散布，断言下限） */
+    rfs::mount::space_info si{};
+    const bool si0 = m.space_scan(&si) == RC_OK;
+    const uint64_t free0 = si.free_blocks;
     uint64_t base = 0;
-    rc = m.blk_alloc_.alloc_contiguous(512, &base);
+    rc = m.blk_alloc(512, 0, &base);
     /* mkfs 的 Backup SB 由随机 UUID 散布，可能落在数据区前段且恒标 used；
      * 此时首个空闲 run 合法地 > data_start。断言下限而非严格相等（test-only 硬化）。 */
-    w2_check(rc == RC_OK && base >= m.blk_alloc_.data_start() &&
-                 base + 512 <= m.blk_alloc_.data_end(),
-             "a. alloc_contiguous(512) 落在数据区内（≥ data_start）");
-    w2_check(m.blk_alloc_.hint() == base + 512, "a. hint 单调推进到 run 尾");
+    w2_check(rc == RC_OK && base >= m.data_start_ &&
+                 base + 512 <= m.data_end_,
+             "a. blk_alloc(512) 落在数据区内（≥ data_start）");
+    /* 换芯取代 hint 断言：hint（窗口扫描游标）随 blk_allocator 删除。等价不变量
+     * 是「树与位图两份账同步」——分配成功后空闲账必须恰好减 512。 */
+    const bool si1 = m.space_scan(&si) == RC_OK;
+    w2_check(si0 && si1 && free0 - si.free_blocks == 512,
+             "a. 分配后 space_scan 空闲账恰好 -512（树/位图两份账同步）");
     {
         uint8_t wbuf[4096], rbuf[4096];
         __builtin_memset(wbuf, 0xA5, sizeof(wbuf));
@@ -291,19 +288,30 @@ void w2_small(rfs::mount& m)
         w2_check(io_ok, "a. 首/尾块写读回逐字节一致");
     }
 
-    /* b. occupy_tail：原地扩尾成功 / 被占失败两分支 */
+    /* a2. 竞技场：填满全区 → 归还一段受控区间（见 w2_prepare_arena 注释）。
+     *     b/d/g 的落点断言从这里开始才是确定的；a 的 512 块仍归本测试持有。 */
+    uint64_t arena_base = 0, arena_len = 0;
+    const bool arena_ok = w2_prepare_arena(m, 2048, &arena_base, &arena_len);
+    w2_check(arena_ok, "a2. 竞技场就绪（fresh 找 run → 填满 → 归还受控区间）");
+    if (arena_ok) {
+        rc = m.blk_alloc(512, 0, &base);
+        w2_check(rc == RC_OK && base == arena_base,
+                 "a2. 竞技场内首分配 base == 竞技场首块（唯一 run）");
+    }
+
+    /* b. occupy_tail：原地扩尾成功 / 被占失败两分支（竞技场内确定） */
     uint64_t got = 0;
-    rc = m.blk_alloc_.occupy_tail(base + 511, 1, &got);
+    rc = m.blk_occupy_tail(base + 511, 1, &got);
     w2_check(rc == RC_OK && got == 1, "b. occupy_tail 紧邻物理尾扩 1 块成功");
 
     uint64_t xbase = 0;
-    rc = m.blk_alloc_.alloc_contiguous(10, &xbase);
+    rc = m.blk_alloc(10, 0, &xbase);
     w2_check(rc == RC_OK && xbase == base + 513, "b. 邻接 alloc 落在扩尾块之后");
-    rc = m.blk_alloc_.occupy_tail(base + 512, 1, &got);
+    rc = m.blk_occupy_tail(base + 512, 1, &got);
     w2_check(rc == RC_ERR_NO_BLOCK, "b. occupy_tail 尾被占 → RC_ERR_NO_BLOCK");
-    rc = m.blk_alloc_.free_run(xbase, 10);
-    w2_check(rc == RC_OK, "b. free_run 释放邻接段");
-    rc = m.blk_alloc_.occupy_tail(base + 512, 10, &got);
+    rc = m.blk_free(xbase, 10);
+    w2_check(rc == RC_OK, "b. blk_free 释放邻接段");
+    rc = m.blk_occupy_tail(base + 512, 10, &got);
     w2_check(rc == RC_OK && got == 10, "b. 释放后同区间扩尾成功");
 
     /* b2. 回归（主会话审核发现）：验证区间落在整字内、但同字**区间外**有占用位
@@ -313,9 +321,9 @@ void w2_small(rfs::mount& m)
         uint64_t s = base + 300;              /* 仍是本 run 占用的中段 */
         uint64_t L = 64;                      /* ≥64：保证区间内含整字起点 */
         if (((s + L) & 63u) == 0) ++L;        /* 区间尾非 64 对齐；s+L 仍被占用 */
-        rc = m.blk_alloc_.free_run(s, L);
+        rc = m.blk_free(s, L);
         bool ok = (rc == RC_OK);
-        rc = m.blk_alloc_.occupy_tail(s - 1, L, &got);
+        rc = m.blk_occupy_tail(s - 1, L, &got);
         ok = ok && rc == RC_OK && got == L;
         w2_check(ok, "b2. 段外占用位不干扰 occupy_tail（字快扫段边界回归）");
     }
@@ -324,14 +332,13 @@ void w2_small(rfs::mount& m)
      *     AL_BLK_OCCUPY_PARTIAL）：前缀断时 RC_OK + *got < count，且只占前缀。 */
     {
         const uint64_t u = base + 400;        /* 仍被占用区中段 */
-        const uint64_t hint_before = m.blk_alloc_.hint();
-        rc = m.blk_alloc_.free_run(u, 5);
+        rc = m.blk_free(u, 5);
         bool ok = (rc == RC_OK);
-        rc = m.blk_alloc_.occupy_tail(u - 1, 10, &got);
+        rc = m.blk_occupy_tail(u - 1, 10, &got);
         ok = ok && rc == RC_OK && got == 5;
-        ok = ok && m.blk_alloc_.hint() == hint_before;   /* 认领位在 hint 之下：不回退 */
-        /* 位图落盘核对：认领的 5 块确实置 used（sync 后读原始位图块） */
-        ok = ok && m.blk_alloc_.sync() == RC_OK;
+        /* 位图落盘核对：认领的 5 块确实置 used（flush 后读原始位图块）。
+         * （原地 hint 不回退断言随窗口分配器删除——best-fit 没有扫描游标。） */
+        ok = ok && m.blk_bitmap_flush() == RC_OK;
         {
             uint8_t bmp[4096];
             const uint64_t wblk = m.g.bitmap_start + (u / 32768);
@@ -360,22 +367,22 @@ void w2_small(rfs::mount& m)
     rc = m.fr_alloc_.sync();
     w2_check(rc == RC_OK, "c. fr 写回快照区");
 
-    /* d. free_run 后同区间可再分配（直接切窗清位语义；填满全区逼出回扫） */
+    /* d. blk_free 后同区间可再分配（竞技场内：填满全区逼出唯一可选 run） */
     w2_check(w2_fill_up(m), "d. 填满数据区（自适应块长至 NO_BLOCK）");
     uint64_t again = 0;
-    rc = m.blk_alloc_.alloc_contiguous(1, &again);
+    rc = m.blk_alloc(1, 0, &again);
     w2_check(rc == RC_ERR_NO_BLOCK, "d. 数据区满 → RC_ERR_NO_BLOCK");
-    rc = m.blk_alloc_.free_run(base, 512);
-    w2_check(rc == RC_OK, "d. free_run(512) 直接切窗清位");
-    rc = m.blk_alloc_.alloc_contiguous(512, &again);
-    w2_check(rc == RC_OK && again == base, "d. 同区间再分配命中（回扫）");
-    rc = m.blk_alloc_.sync();
-    w2_check(rc == RC_OK, "d. dirty 窗回写（sync）");
+    rc = m.blk_free(base, 512);
+    w2_check(rc == RC_OK, "d. blk_free(512) 清位（树+位图同步）");
+    rc = m.blk_alloc(512, 0, &again);
+    w2_check(rc == RC_OK && again == base, "d. 同区间再分配命中（唯一 run）");
+    rc = m.blk_bitmap_flush();
+    w2_check(rc == RC_OK, "d. 位图整幅回写盘面（blk_bitmap_flush）");
 
     /* g. 重挂载：流式自检（已有分配卷）+ fr 持久化 + 冷启动不重复发放 */
     rfs::mount m2;
     int r2 = -1;
-    const bool ok2 = m2.boot(m.io_.dev(), &r2);
+    const bool ok2 = m2.boot(m.io_.dev(), &r2, rfs_host_env());
     w2_check(ok2 && r2 == RC_OK, "g. 重挂载（已有分配卷）流式自检通过");
     if (ok2) {
         inode_dataplane_coordinate_free_range_t fr2{};
@@ -384,11 +391,11 @@ void w2_small(rfs::mount& m)
                  fr2.base == 2 && fr2.len == m2.inode_count() - 2,
                  "g. 重挂载 fr 装载仍 {2, 1022}（写回持久化）");
         uint64_t nb = 0;
-        rc = m2.blk_alloc_.alloc_contiguous(1, &nb);
+        rc = m2.blk_alloc(1, 0, &nb);
         w2_check(rc == RC_ERR_NO_BLOCK, "g. 冷启动后全区满 → 已分配块不重复发放");
-        rc = m2.blk_alloc_.free_run(base, 512);
-        w2_check(rc == RC_OK, "g. 重挂载上 free_run");
-        rc = m2.blk_alloc_.alloc_contiguous(512, &nb);
+        rc = m2.blk_free(base, 512);
+        w2_check(rc == RC_OK, "g. 重挂载上 blk_free");
+        rc = m2.blk_alloc(512, 0, &nb);
         w2_check(rc == RC_OK && nb == base, "g. 重挂载同区间再分配命中");
 
         /* c2. 主从双红树行为（忠实 god inode 面）：best-fit / 幂等 free / 邻接不合并 */
@@ -416,72 +423,88 @@ void w2_small(rfs::mount& m)
     }
 }
 
-/* 32GiB 多窗套件：e 跨窗 run / 远端换窗 / 切窗清位后再分配命中 /
- * f 脏窗淘汰回写 + 重挂载确认 / g 冷启动不重复发放。 */
+/* 32GiB 套件（位图 256 块全量常驻）：e 竞技场内跨位图块边界的 run /
+ * e 竞技场尾段 free→再分配精确命中 / f 位图整幅回写 + 重挂载逐位对拍 /
+ * g 冷启动不重复发放 + free→再分配命中。
+ *
+ * 换芯说明：旧套件验的是「跨 128MiB 窗边界 / 换窗 / dirty 窗淘汰回写」——窗口
+ * 概念随 blk_allocator 删除。等价覆盖改成：① 跨**位图块**边界（32768 块 =
+ * 128MiB，bitmap_set 跨 4K 位图块 + 回写后两个位图块逐位对拍）；② 256 块
+ * 位图整幅回写。落点断言全靠 w2_prepare_arena 受控（best-fit + mkfs backup
+ * 随机散布下，不控竞技场就没有可复现的精确断言）。 */
 void w2_big(rfs::mount& m)
 {
-    printf("== W2 大卷套件（多窗，32GiB）==\n");
-    const uint64_t ds = m.blk_alloc_.data_start();
+    printf("== W2 大卷套件（>256MiB，位图多块常驻）==\n");
     int rc;
 
-    /* ① 近端 alloc + 跨 128MiB 窗边界的 run */
-    const uint64_t a_count = 32768 - ds - 100;      /* 结束点落在窗 0 内、距边界 100 */
+    /* ① 竞技场 ≥40000 块：装下「a_count（跨第一个位图块边界+100）+ 邻接 512」，
+     *    fresh 扫描自动跳过 backup 占用块（绝不把别人的结构放进竞技场）。 */
+    uint64_t arena_base = 0, arena_len = 0;
+    const bool arena_ok = w2_prepare_arena(m, 40000, &arena_base, &arena_len);
+    w2_check(arena_ok, "e. 竞技场就绪（fresh 找 run → 填满 → 归还 ≥40000 块）");
+    if (!arena_ok) return;
+
+    /* arena 之后的第一个位图块边界：a 一路跨过它（跨界 100 块）。 */
+    const uint64_t bnd  = ((arena_base / 32768) + 1) * 32768;
+    const uint64_t a_count = bnd - arena_base + 100;
+    if (a_count + 512 > arena_len) {
+        w2_check(false, "e. 竞技场容不下跨边界 a_count（几何意外）");
+        return;
+    }
+
+    /* ② 跨边界 run + 邻接 512（竞技场唯一 run → best-fit 落点精确） */
     uint64_t a = 0;
-    rc = m.blk_alloc_.alloc_contiguous(a_count, &a);
-    w2_check(rc == RC_OK && a == ds, "e. 近端 alloc base == 数据区首块");
+    rc = m.blk_alloc(a_count, 0, &a);
+    w2_check(rc == RC_OK && a == arena_base && a + a_count > bnd &&
+                 a <= bnd,
+             "e. 跨位图块边界 run：base == 竞技场首块且覆盖边界");
 
     uint64_t b = 0;
-    rc = m.blk_alloc_.alloc_contiguous(512, &b);
-    w2_check(rc == RC_OK && b == ds + a_count &&
-             b < 32768 && b + 512 > 32768, "e. alloc(512) 跨 128MiB 窗边界（分段处理）");
+    rc = m.blk_alloc(512, 0, &b);
+    w2_check(rc == RC_OK && b == a + a_count, "e. 邻接 alloc(512) 落在跨边界 run 之后");
 
-    /* ② 推进到 128MiB 边界，再 alloc 远端（>128MiB 外）强制换窗 */
-    uint64_t c = 0;
-    const uint64_t c_need = 131072 - m.blk_alloc_.hint();
-    rc = m.blk_alloc_.alloc_contiguous(c_need, &c);
-    w2_check(rc == RC_OK && c + c_need == 131072, "e. 大段推进至 128MiB 边界");
-
-    uint64_t d = 0;
-    rc = m.blk_alloc_.alloc_contiguous(512, &d);
-    w2_check(rc == RC_OK && d == 131072, "e. 远端 alloc 落 window 4（>128MiB，强制换窗）");
-
-    /* ③ 先填满剩余（D 仍占用）→ 再 free 远端块（当前窗在尾部，切窗回 window 4
-     *    清位）→ 再分配 512 必须命中被清位的远端区间（两遍扫描的回扫路径） */
+    /* ③ 填满剩余（竞技场尾巴 + 全区）→ 归还竞技场尾段 512 → 再分配精确命中。
+     *    （旧「远端换窗」的等价物：受控区间 free → best-fit 命中该区间。） */
     w2_check(w2_fill_up(m), "e. 填满剩余数据区（自适应块长至 NO_BLOCK）");
-    rc = m.blk_alloc_.free_run(d, 512);
-    w2_check(rc == RC_OK, "e. free 远端 run（切窗清位）");
-    uint64_t g = 0;
-    rc = m.blk_alloc_.alloc_contiguous(512, &g);
-    w2_check(rc == RC_OK && g == d, "e. 切窗清位后再分配命中远端原区间");
+    const uint64_t tail = arena_base + arena_len - 512;
+    rc = m.blk_free(tail, 512);
+    w2_check(rc == RC_OK, "e. 归还竞技场尾段 512（我们持有：填满后归还）");
+    uint64_t d = 0;
+    rc = m.blk_alloc(512, 0, &d);
+    w2_check(rc == RC_OK && d == tail, "e. 尾段再分配精确命中（唯一 run）");
 
-    rc = m.blk_alloc_.sync();
-    w2_check(rc == RC_OK, "f. dirty 窗回写（sync）");
+    /* ④ 位图整幅回写（256 块 = 1 MiB 一次写） */
+    rc = m.blk_bitmap_flush();
+    w2_check(rc == RC_OK, "f. 位图整幅回写盘面（blk_bitmap_flush）");
 
-    /* ④ 重挂载：流式自检 + 窗淘汰/回写验证（window 0 的 A/B 位仍占用）+ 冷启动 */
+    /* ⑤ 重挂载：流式自检 + 盘面位图逐位对拍（a 跨界 → 两个位图块都被写到）+ 冷启动 */
     rfs::mount m2;
     int r2 = -1;
-    const bool ok2 = m2.boot(m.io_.dev(), &r2);
-    w2_check(ok2 && r2 == RC_OK, "f/g. 重挂载流式自检通过（多窗卷）");
+    const bool ok2 = m2.boot(m.io_.dev(), &r2, rfs_host_env());
+    w2_check(ok2 && r2 == RC_OK, "f/g. 重挂载流式自检通过（多块位图卷）");
     if (ok2) {
-        uint8_t page0[4096] = {}, page1[4096] = {};
-        const bool rb = m2.io_.read_block(m2.g.bitmap_start + 0, page0) &&
-                        m2.io_.read_block(m2.g.bitmap_start + 1, page1);
-        /* 位 i（FS 块号）落在窗 k = i>>15 的位图块里，窗内位 = i − k×32768 */
-        auto bitset = [&page0, &page1](uint64_t blkno) {
-            const uint64_t li = blkno & (rfs::bitmap_window_bits - 1);
-            const uint8_t* pg = (blkno / rfs::bitmap_window_bits == 0) ? page0 : page1;
-            return ((pg[li >> 3] >> (li & 7)) & 1u) != 0;
+        /* 位 i（FS 块号）落在位图块 k = i>>15 里，块内位 = i − k×32768。
+         * 按需读对应位图块：a 可能跨在 k(bnd−1) 与 k(bnd) 两块上，
+         * D 段在竞技场尾（可能 >2 块位图）——不写死块号。 */
+        auto bitset = [&m2](uint64_t blkno) {
+            uint8_t page[4096];
+            const uint64_t wb = m2.g.bitmap_start + blkno / rfs::bitmap_block_bits;
+            if (!m2.io_.read_block(wb, page)) return false;
+            const uint64_t li = blkno & (rfs::bitmap_block_bits - 1);
+            return ((page[li >> 3] >> (li & 7)) & 1u) != 0;
         };
-        w2_check(rb && bitset(a) && bitset(a + a_count - 1) && bitset(b) && bitset(b + 511),
-                 "f. 窗淘汰回写：近端 A/B 位重挂载后仍占用");
+        /* bnd−1 与 bnd 分属两个位图块：跨界 run 的两半都必须回写到位 */
+        const bool rb = bitset(a) && bitset(bnd - 1) && bitset(bnd);
+        w2_check(rb && bitset(b + 511) && bitset(d) && bitset(d + 511),
+                 "f. 整幅回写对拍：跨边界 A/B 与尾段 D 位重挂载后仍占用");
 
         uint64_t nb = 0;
-        rc = m2.blk_alloc_.alloc_contiguous(1, &nb);
+        rc = m2.blk_alloc(1, 0, &nb);
         w2_check(rc == RC_ERR_NO_BLOCK, "g. 冷启动全区满 → 已分配块不重复发放");
-        rc = m2.blk_alloc_.free_run(a, a_count);
-        w2_check(rc == RC_OK, "g. 近端 free_run（切窗回近端）");
-        rc = m2.blk_alloc_.alloc_contiguous(a_count, &nb);
-        w2_check(rc == RC_OK && nb == a, "g. 近端同区间再分配命中");
+        rc = m2.blk_free(a, a_count);
+        w2_check(rc == RC_OK, "g. 近端 free(a_count)（竞技场归还）");
+        rc = m2.blk_alloc(a_count, 0, &nb);
+        w2_check(rc == RC_OK && nb == a, "g. 近端同区间再分配命中（唯一 run）");
         m2.shutdown();
     }
 }
@@ -598,7 +621,7 @@ void w3_suite(rfs::mount& m)
         const bool sync_ok = (m.fr_alloc_.sync() == RC_OK);
         rfs::mount m2;
         int r2 = -1;
-        const bool boot_ok = m2.boot(m.io_.dev(), &r2) && r2 == RC_OK;
+        const bool boot_ok = m2.boot(m.io_.dev(), &r2, rfs_host_env()) && r2 == RC_OK;
         bool hit = false;
         if (boot_ok) {
             uint64_t got = 0;
@@ -755,7 +778,7 @@ void w3d_suite(rfs::mount& m)
         const bool sync_ok = (m.fr_alloc_.sync() == RC_OK);
         rfs::mount m2;
         int r2 = -1;
-        const bool boot_ok = m2.boot(m.io_.dev(), &r2) && r2 == RC_OK;
+        const bool boot_ok = m2.boot(m.io_.dev(), &r2, rfs_host_env()) && r2 == RC_OK;
         bool ok = false;
         if (boot_ok) {
             uint64_t d = 0, f = 0;
@@ -814,7 +837,7 @@ void w3b_suite(fake_device* dev)
 
     rfs::mount m;
     int res = -1;
-    if (!m.boot(dev, &res) || res != RC_OK) {
+    if (!m.boot(dev, &res, rfs_host_env()) || res != RC_OK) {
         w3b_check(false, "0. 挂载 fresh 卷");
         return;
     }
@@ -924,14 +947,14 @@ void w3b_suite(fake_device* dev)
     /* 7. sync + 重挂载：400 个名字仍全部命中、树结构不变 */
     {
         const bool sync_ok = (m.fr_alloc_.sync() == RC_OK);
-        const bool bsync = (m.blk_alloc_.sync() == RC_OK);
+        const bool bsync = (m.blk_bitmap_flush() == RC_OK);
         rfs::dentry_stats st1{};
         const bool st_ok = rfs::dentry_tree_stats(m, &st1) == RC_OK;
         m.shutdown();
 
         rfs::mount m2;
         int r2 = -1;
-        const bool boot_ok = m2.boot(dev, &r2) && r2 == RC_OK;
+        const bool boot_ok = m2.boot(dev, &r2, rfs_host_env()) && r2 == RC_OK;
         rfs::dentry_stats st2{};
         const bool st2_ok = boot_ok && rfs::dentry_tree_stats(m2, &st2) == RC_OK;
         const bool hit = st2_ok && w3b_lookup_all(m2, w3b_files);
@@ -983,7 +1006,7 @@ struct w3c_tree {
 
 void w3c_release(rfs::mount& m, w3c_tree* t)
 {
-    for (uint64_t b : t->nodes) (void)m.blk_alloc_.free_run(b, 2);
+    for (uint64_t b : t->nodes) (void)m.blk_free(b, 2);
     t->nodes.clear();
     t->leaf_max.clear();
 }
@@ -1019,14 +1042,25 @@ bool w3c_build(rfs::mount& m, uint32_t leaves, uint32_t last_cnt, w3c_tree* t)
     leaf_blks.reserve(leaves);
     for (uint32_t i = 0; i < leaves; ++i) {
         uint64_t blk = 0;
-        if (m.blk_alloc_.alloc_aligned(2, 2, &blk) != RC_OK) return false;
+        const int brc = m.blk_alloc(2, 1, &blk);
+        if (brc != RC_OK) {
+            printf("     build 失败 leaf#%u blk_alloc rc=%d floor=%lu ds=%lu de=%lu\n",
+                   i, brc, (unsigned long)m.meta_floor_, (unsigned long)m.data_start_,
+                   (unsigned long)m.data_end_);
+            return false;
+        }
         t->nodes.push_back(blk);
         leaf_blks.push_back(blk);
     }
     const bool single = (leaves == 1);
     uint64_t root_blk = leaf_blks[0];
     if (!single) {
-        if (m.blk_alloc_.alloc_aligned(2, 2, &root_blk) != RC_OK) return false;
+        const int brc = m.blk_alloc(2, 1, &root_blk);
+        if (brc != RC_OK) {
+            printf("     build 失败 inner blk_alloc rc=%d floor=%lu\n",
+                   brc, (unsigned long)m.meta_floor_);
+            return false;
+        }
         t->nodes.push_back(root_blk);
     }
 
@@ -1107,7 +1141,7 @@ bool w3c_build(rfs::mount& m, uint32_t leaves, uint32_t last_cnt, w3c_tree* t)
 /// 用来证明分裂不会漏块：成功分裂新增的 used 块必须恰等于新节点块数。
 uint64_t w3c_used_blocks(rfs::mount& m)
 {
-    if (m.blk_alloc_.sync() != RC_OK) return ~0ULL;
+    if (m.blk_bitmap_flush() != RC_OK) return ~0ULL;
     std::vector<uint8_t> bm((size_t)(m.g.bitmap_blocks * rfs::fs_block_bytes));
     if (!m.io_.read_blocks(m.g.bitmap_start, m.g.bitmap_blocks, bm.data())) return ~0ULL;
     uint64_t used = 0;
@@ -1148,7 +1182,7 @@ void w3c_run(const char* label, fake_device* dev, uint32_t leaves, uint32_t last
 {
     rfs::mount m;
     int res = -1;
-    if (!m.boot(dev, &res) || res != RC_OK) {
+    if (!m.boot(dev, &res, rfs_host_env()) || res != RC_OK) {
         w3c_check(false, label);
         return;
     }
@@ -1220,9 +1254,18 @@ void w3c_run(const char* label, fake_device* dev, uint32_t leaves, uint32_t last
         std::vector<fill_blk> filler;
         for (int guard = 0; ok && guard < 200000; ++guard) {
             uint64_t b = 0, got = 0;
-            const int frc = m.blk_alloc_.alloc_soft(1u << 20, &b, &got);
+            const int frc = m.blk_alloc_soft(1u << 20, &b, &got);
             if (frc == RC_ERR_NO_BLOCK) break;
-            if (frc != RC_OK) { ok = false; break; }
+            if (frc != RC_OK) {
+                /* 异常中断（非 NO_BLOCK）：把已交付的 run 一并打出来对账 */
+                printf("     [%s] fill 异常中断 rc=%d iter=%d delivered:",
+                       label, frc, guard);
+                for (auto& f : filler)
+                    printf(" [%lu,+%lu)", f.base, f.got);
+                printf("\n");
+                ok = false;
+                break;
+            }
             filler.push_back(fill_blk{b, got});
         }
 
@@ -1230,7 +1273,7 @@ void w3c_run(const char* label, fake_device* dev, uint32_t leaves, uint32_t last
         bool opened = false;
         for (auto& f : filler) {
             if ((f.base & 1ULL) == 0 && f.got >= 2) {
-                ok = ok && m.blk_alloc_.free_run(f.base, 2) == RC_OK;
+                ok = ok && m.blk_free(f.base, 2) == RC_OK;
                 f.base += 2;
                 f.got  -= 2;
                 opened = true;
@@ -1249,6 +1292,16 @@ void w3c_run(const char* label, fake_device* dev, uint32_t leaves, uint32_t last
 
         if (rc != RC_ERR_NO_BLOCK) {
             printf("     [%s] alloc-fail rc=%d（want %d）\n", label, rc, RC_ERR_NO_BLOCK);
+            uint64_t tf = 0, bf = 0, mm = 0, first = ~0ULL;
+            for (uint64_t b = m.data_start_; b < m.data_end_; ++b) {
+                const bool tu = m.blk_test(b);
+                const bool bu = ((m.bitmap_[b >> 3] >> (b & 7)) & 1u) != 0;
+                if (!tu) ++tf;
+                if (!bu) ++bf;
+                if (tu != bu) { if (!mm) first = b; ++mm; }
+            }
+            printf("     [%s] 分配失败后对账: tree_free=%lu bitmap_free=%lu "
+                   "mismatch=%lu first=%lu\n", label, tf, bf, mm, first);
             ok = false;
         }
         if (s2 != RC_OK || after.depth != before.depth || after.entries != before.entries ||
@@ -1264,9 +1317,9 @@ void w3c_run(const char* label, fake_device* dev, uint32_t leaves, uint32_t last
             ok = false;
         }
         for (auto& f : filler) {
-            if (f.got != 0) (void)m.blk_alloc_.free_run(f.base, f.got);
+            if (f.got != 0) (void)m.blk_free(f.base, f.got);
         }
-        (void)m.blk_alloc_.sync();
+        (void)m.blk_bitmap_flush();
         printf("     [%s] alloc-fail: rc=%d used=%lu→%lu（filled_runs=%lu）\n", label, rc,
                (unsigned long)used0, (unsigned long)used2, (unsigned long)filler.size());
     }
@@ -1310,12 +1363,12 @@ void w3c_run(const char* label, fake_device* dev, uint32_t leaves, uint32_t last
     }
 
     if (ok) {
-        const bool bsync = m.blk_alloc_.sync() == RC_OK;
+        const bool bsync = m.blk_bitmap_flush() == RC_OK;
         m.shutdown();
         rfs::mount m2;
         int r2 = -1;
         rfs::dentry_stats st2{};
-        const bool boot_ok = m2.boot(dev, &r2) && r2 == RC_OK;
+        const bool boot_ok = m2.boot(dev, &r2, rfs_host_env()) && r2 == RC_OK;
         const bool st2_ok = boot_ok && rfs::dentry_tree_stats(m2, &st2) == RC_OK;
         uint64_t probe = 0;
         const bool hit = st2_ok && rfs::dentry_lookup(m2, nm, &probe) == RC_OK;
@@ -1369,7 +1422,7 @@ bool w4_peek_inode(blk::device* dev, uint64_t ino, raven_Inode_t* out)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         m.shutdown();
         return false;
     }
@@ -1383,7 +1436,7 @@ bool w4_poke_inode(blk::device* dev, uint64_t ino, const raven_Inode_t& in)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         m.shutdown();
         return false;
     }
@@ -1412,7 +1465,7 @@ void w4_suite(blk::device* dev)
     uint64_t ino = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/init.log");
         bool ok = (res == RC_OK) && f.valid() && f.err == 0 &&
                   f.fs == &fs && f.d_ino == 1;
@@ -1434,7 +1487,7 @@ void w4_suite(blk::device* dev)
     /* 3. close 后再 open 命中（同 ino）；重复 close → STATE */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t a = fs.open("/init.log");
         living_file_t b = fs.open("/init.log");
         const bool busy_ok = (res == RC_OK) && a.valid() &&
@@ -1462,7 +1515,7 @@ void w4_suite(blk::device* dev)
         raven_Inode_t in{};
         const bool size0 = w4_peek_inode(dev, ino, &in) && in.size == 0;
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/init.log");
         const bool ok = size0 && (res == RC_OK) && f.valid() &&
                         f.d_ino == ino && f.err == 0;
@@ -1475,7 +1528,7 @@ void w4_suite(blk::device* dev)
     {
         bool ok = w4_make_inline_dirty(dev, ino);
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/init.log");
         ok = ok && (res == RC_OK) && f.valid();
         ok = ok && fs.truncate(f, 0) == 0;
@@ -1497,14 +1550,14 @@ void w4_suite(blk::device* dev)
         bool ok = w4_make_inline_dirty(dev, ino);
         {
             int res = -1;
-            ravenfs_entity_t fs(dev, &res);
+            ravenfs_entity_t fs(dev, &res, rfs_host_env());
             living_file_t f = fs.open("/init.log");
             ok = ok && (res == RC_OK) && f.valid() && f.d_ino == ino;
             ok = ok && fs.truncate(f, 0) == 0;
             /* 不 close：留给 ~ravenfs_entity_t 兜底提交 */
         }
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/init.log");
         ok = ok && (res == RC_OK) && f.valid() && f.d_ino == ino && f.err == 0;
         ok = ok && fs.close(f) == 0;
@@ -1519,7 +1572,7 @@ void w4_suite(blk::device* dev)
     /* 7. open 名字边界（契约）："." / ".." → NAME_INVALID，且不建文件 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t a = fs.open("/.");
         living_file_t b = fs.open("/..");
         const bool ok = (res == RC_OK) &&
@@ -1552,13 +1605,13 @@ bool w5_bit_used(blk::device* dev, uint64_t blk)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         m.shutdown();
         return false;
     }
     uint8_t page[4096];
-    const uint64_t win = blk / rfs::bitmap_window_bits;
-    const uint64_t off = blk % rfs::bitmap_window_bits;
+    const uint64_t win = blk / rfs::bitmap_block_bits;
+    const uint64_t off = blk % rfs::bitmap_block_bits;
     const bool ok = m.io_.read_block(m.g.bitmap_start + win, page);
     const bool used = ok && (((page[off >> 3] >> (off & 7)) & 1u) != 0);
     m.shutdown();
@@ -1570,7 +1623,7 @@ bool w5_used_bits(blk::device* dev, uint64_t* out)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         m.shutdown();
         return false;
     }
@@ -1581,8 +1634,8 @@ bool w5_used_bits(blk::device* dev, uint64_t* out)
             m.shutdown();
             return false;
         }
-        for (uint64_t b = 0; b < rfs::bitmap_window_bits; ++b) {
-            const uint64_t blk = i * rfs::bitmap_window_bits + b;
+        for (uint64_t b = 0; b < rfs::bitmap_block_bits; ++b) {
+            const uint64_t blk = i * rfs::bitmap_block_bits + b;
             if (blk >= m.sb.total_blocks) break;
             count += (uint64_t)((page[b >> 3] >> (b & 7)) & 1u);
         }
@@ -1615,7 +1668,7 @@ void w5_case1_inline(fake_device* dev)
 
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_inline");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -1632,7 +1685,7 @@ void w5_case1_inline(fake_device* dev)
     }
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_inline");
         uint8_t rb[200] = {};
         ok = ok && res == RC_OK && f.valid();
@@ -1657,7 +1710,7 @@ void w5_case2_direct(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_big");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -1675,7 +1728,7 @@ void w5_case2_direct(fake_device* dev)
     }
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_big");
         std::vector<uint8_t> rb((size_t)(88 + plen));
         ok = ok && res == RC_OK && f.valid();
@@ -1702,7 +1755,7 @@ void w5_case3_rmw(fake_device* dev)
     uint64_t ino = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_rmw");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -1714,7 +1767,7 @@ void w5_case3_rmw(fake_device* dev)
         std::vector<uint8_t> want = pat;
         __builtin_memcpy(want.data() + 4000, mid.data(), mid.size());
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_rmw");
         std::vector<uint8_t> rb(n);
         ok = ok && res == RC_OK && f.valid();
@@ -1737,7 +1790,7 @@ uint64_t w5_overwrite_delta(fake_device* dev, const char* path, uint64_t size)
     for (int i = 0; i < 4096; ++i) blk[i] = (uint8_t)(i * 7 + 1);
 
     int res = -1;
-    ravenfs_entity_t fs(dev, &res);
+    ravenfs_entity_t fs(dev, &res, rfs_host_env());
     living_file_t f = fs.open(path);
     if (res != RC_OK || !f.valid()) return UINT64_MAX;
     if (fs.pwrite(f, pat.data(), size, 0) != (int64_t)size) return UINT64_MAX;
@@ -1779,22 +1832,29 @@ void w5_case5_tail(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_tail");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
         ok = ok && fs.pwrite(f, init.data(), init.size(), 0) == (int64_t)init.size();
         ok = ok && fs.close(f) == 0 && fs.sync() == 0;
     }
-    /* mkfs 的 Backup SB 随机散布在数据区里，可能恰好紧跟初始 run 的物理尾；
-     * 那种情况下第一次 append 会走“新 run 重拷”，掩盖尾锚定。这里重写同一文件
-     * （每次分配 hint 前移）直到拿到 tail 之后仍空闲的初始 run，最多 8 次。 */
+    /* mkfs 的 Backup SB 随机散布 + 前序用例切碎的 run：决定 8×64K 能否全程
+     * 尾锚定的是「初始落点后方的连续空闲长度」（短 run 中途 tail-blocked →
+     * 零搬移转 extent → data_root 变 → 本用例失效）。W4 换芯后落点由
+     * best-fit/hint 决定，短 run 出现率升高（5a 曾随机翻车）：
+     *   · 就绪判据从旧的「+1 空闲」加强为「后方连续空闲 ≥ napp×16 块」；
+     *   · 未就绪时把当前 run 的剩余空闲**整段吃进本文件**（anchored occupy
+     *     就地扩、不会转 extent；soft_occupy 会把 hint 推到 run 尾 = 障碍块），
+     *     下一轮 truncate 后 alloc_soft 从障碍之后起扫 —— 每次尝试跨过一整段
+     *     run，而不是旧逻辑每次只挪一个块（8 次根本走不出去）。 */
+    const uint64_t need_after = (uint64_t)napp * (chunk / 4096);   /* 128 块 */
     uint64_t base0 = 0, blocks0 = 0;
     bool tail_ready = false;
-    for (int attempt = 0; attempt < 8 && !tail_ready; ++attempt) {
+    for (int attempt = 0; attempt < 16 && !tail_ready; ++attempt) {
         if (attempt > 0) {
             int res = -1;
-            ravenfs_entity_t fs(dev, &res);
+            ravenfs_entity_t fs(dev, &res, rfs_host_env());
             living_file_t f = fs.open("/w5_tail");
             const bool r = (res == RC_OK) && f.valid() &&
                            fs.truncate(f, 0) == 0 &&
@@ -1806,13 +1866,35 @@ void w5_case5_tail(fake_device* dev)
         raven_Inode_t in{};
         if (!w4_peek_inode(dev, ino, &in)) break;
         if (!rfs::file_direct_run(in, &base0, &blocks0) || blocks0 != 1) break;
-        tail_ready = !w5_bit_used(dev, base0 + 1);
+
+        uint64_t tail_free = 0;                 /* 落点后方连续空闲块数 */
+        while (tail_free < need_after) {
+            const uint64_t p = base0 + 1 + tail_free;
+            if (p >= dev->block_count() - 1 || w5_bit_used(dev, p)) break;
+            ++tail_free;
+        }
+        if (tail_free >= need_after) { tail_ready = true; break; }
+
+        /* 短 run：吃掉剩余（≤127 块，chunks 缓冲装得下）→ 下一轮从障碍后起扫。
+         * tail_free==0（落点右侧紧贴障碍）时无需吃：hint 已经在障碍上，
+         * 下一轮重写自然跳过去。 */
+        if (tail_free > 0) {
+            int res = -1;
+            ravenfs_entity_t fs(dev, &res, rfs_host_env());
+            living_file_t f = fs.open("/w5_tail");
+            const uint64_t grow_bytes = tail_free * 4096;
+            const bool g = (res == RC_OK) && f.valid() &&
+                           fs.pwrite(f, chunks.data(), grow_bytes, 4096) ==
+                               (int64_t)grow_bytes &&
+                           fs.close(f) == 0 && fs.sync() == 0;
+            if (!g) break;
+        }
     }
     ok = ok && tail_ready;
     uint64_t total_written = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_tail");
         ok = ok && res == RC_OK && f.valid();
         for (int i = 0; i < napp; ++i) {
@@ -1835,7 +1917,7 @@ void w5_case5_tail(fake_device* dev)
     }
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_tail");
         std::vector<uint8_t> rb((size_t)(4096 + napp * chunk));
         ok = ok && res == RC_OK && f.valid();
@@ -1855,7 +1937,7 @@ void w5_case5_tail(fake_device* dev)
         bool okb = true;
         rfs::mount m;
         int r = -1;
-        if (!m.boot(dev, &r) || r != RC_OK) {
+        if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
             okb = false;
         } else {
             uint64_t pino = 0;
@@ -1872,7 +1954,7 @@ void w5_case5_tail(fake_device* dev)
 
             /* 占住 base+2：append 需要 3 个新块，occupy_tail 只能认领 base+1 */
             uint64_t got = 0;
-            okb = okb && m.blk_alloc_.occupy_tail(oldbase + 1, 1, &got) == RC_OK &&
+            okb = okb && m.blk_occupy_tail(oldbase + 1, 1, &got) == RC_OK &&
                    got == 1;
 
             std::vector<uint8_t> more(3 * 4096);
@@ -1889,7 +1971,7 @@ void w5_case5_tail(fake_device* dev)
             const uint64_t newbase = in.data_root;
 
             /* 旧 run 仍是树的数据块；重认领的 base+1（前缀）也已映射；blocker 仍 used */
-            okb = okb && m.blk_alloc_.sync() == RC_OK;
+            okb = okb && m.blk_bitmap_flush() == RC_OK;
             okb = okb && w5_bit_used(dev, oldbase);
             okb = okb && w5_bit_used(dev, oldbase + 1);
             okb = okb && w5_bit_used(dev, oldbase + 2);
@@ -1905,8 +1987,8 @@ void w5_case5_tail(fake_device* dev)
 
             /* 只归还测试自己占的 blocker（base+2）；旧 run / 前缀已归树引用，
              * 直接 free 会造悬垂——孤儿树留盘，本卷一次性使用。 */
-            (void)m.blk_alloc_.free_run(oldbase + 2, 1);
-            okb = okb && m.blk_alloc_.sync() == RC_OK;
+            (void)m.blk_free(oldbase + 2, 1);
+            okb = okb && m.blk_bitmap_flush() == RC_OK;
             m.shutdown();
         }
         w5_check(okb, "5b. occupy_tail 部分认领：零搬移转 extent，数据一致");
@@ -1923,7 +2005,7 @@ void w5_case6_hole(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_hole");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -1937,7 +2019,7 @@ void w5_case6_hole(fake_device* dev)
     }
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_hole");
         std::vector<uint8_t> zero(hole, 0xEE);
         ok = ok && res == RC_OK && f.valid();
@@ -1961,7 +2043,7 @@ void w5_case7_cursor(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_cur");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.write(f, data.data(), data.size()) == (int64_t)data.size();
@@ -1999,7 +2081,7 @@ void w5_case8_truncate(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_trunc");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -2014,13 +2096,13 @@ void w5_case8_truncate(fake_device* dev)
         ok = ok && rfs::file_direct_run(in, &base, &blocks) && blocks == 2;
         rfs::mount m;
         int r = -1;
-        if (m.boot(dev, &r) && r == RC_OK) free0 = m.fr_alloc_.free_inodes();
+        if (m.boot(dev, &r, rfs_host_env()) && r == RC_OK) free0 = m.fr_alloc_.free_inodes();
         else ok = false;
         m.shutdown();
     }
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_trunc");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.truncate(f, 0) == 0;
@@ -2038,7 +2120,7 @@ void w5_case8_truncate(fake_device* dev)
     {
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         if (m.mounted) {
             ok = ok && m.fr_alloc_.free_inodes() == free0;   /* fr 不动 */
             m.shutdown();
@@ -2051,7 +2133,7 @@ void w5_case8_truncate(fake_device* dev)
     for (int i = 0; i < 88; ++i) d88[i] = (uint8_t)(i * 3 + 1);
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w5_trunc");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.pwrite(f, d88, 88, 0) == 88;
@@ -2079,7 +2161,7 @@ void w5_case9_failure(fake_device* dev)
         uint64_t ino = 0;
         {
             int res = -1;
-            ravenfs_entity_t fs(dev, &res);
+            ravenfs_entity_t fs(dev, &res, rfs_host_env());
             living_file_t f = fs.open("/w5_fail");
             ok = ok && res == RC_OK && f.valid();
             ino = f.d_ino;
@@ -2092,23 +2174,23 @@ void w5_case9_failure(fake_device* dev)
         {
             rfs::mount m;
             int r = -1;
-            ok = ok && m.boot(dev, &r) && r == RC_OK;
+            ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
             if (m.mounted) {
                 for (int guard = 0; guard < 100000; ++guard) {
                     uint64_t b = 0, got = 0;
-                    const int rc = m.blk_alloc_.alloc_soft(1ull << 20, &b, &got);
+                    const int rc = m.blk_alloc_soft(1ull << 20, &b, &got);
                     if (rc == RC_ERR_NO_BLOCK) break;
                     if (rc != RC_OK) { ok = false; break; }
                     filler.push_back({b, got});
                 }
-                ok = ok && m.blk_alloc_.sync() == RC_OK;
+                ok = ok && m.blk_bitmap_flush() == RC_OK;
                 m.shutdown();
             }
         }
 
         {
             int res = -1;
-            ravenfs_entity_t fs(dev, &res);
+            ravenfs_entity_t fs(dev, &res, rfs_host_env());
             living_file_t f = fs.open("/w5_fail");
             ok = ok && res == RC_OK && f.valid();
             const uint8_t one = 0x7E;
@@ -2135,10 +2217,10 @@ void w5_case9_failure(fake_device* dev)
         {
             rfs::mount m;
             int r = -1;
-            ok = ok && m.boot(dev, &r) && r == RC_OK;
+            ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
             if (m.mounted) {
-                for (auto& x : filler) (void)m.blk_alloc_.free_run(x.first, x.second);
-                ok = ok && m.blk_alloc_.sync() == RC_OK;
+                for (auto& x : filler) (void)m.blk_free(x.first, x.second);
+                ok = ok && m.blk_bitmap_flush() == RC_OK;
                 m.shutdown();
             }
         }
@@ -2151,7 +2233,7 @@ void w5_case9_failure(fake_device* dev)
         bool ok = true;
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         if (m.mounted) {
             uint64_t ino = 0;
             raven_Inode_t in{};
@@ -2169,7 +2251,7 @@ void w5_case9_failure(fake_device* dev)
             ok = ok && hw == 88;
 
             uint64_t used0 = 0, used1 = 0;
-            const int s0 = m.blk_alloc_.sync();
+            const int s0 = m.blk_bitmap_flush();
             const bool u0 = w5_used_bits(dev, &used0);
             ok = ok && s0 == RC_OK && u0;
 
@@ -2186,7 +2268,7 @@ void w5_case9_failure(fake_device* dev)
             const int64_t rd = rfs::file_pread(m, in, 0, rb, 88);
             ok = ok && rd == 88 && w5_bytes_eq(rb, d88, 88);
 
-            const int s1 = m.blk_alloc_.sync();
+            const int s1 = m.blk_bitmap_flush();
             const bool u1 = w5_used_bits(dev, &used1);
             ok = ok && s1 == RC_OK && u1;
             if (used0 != used1) printf("     9b: used0=%lu used1=%lu\n",
@@ -2221,7 +2303,7 @@ void w5_case9_failure(fake_device* dev)
         bool ok = true;
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         if (m.mounted) {
             uint64_t ino = 0;
             raven_Inode_t in{};
@@ -2242,7 +2324,7 @@ void w5_case9_failure(fake_device* dev)
              * （前面的用例留下的数据块）则 occupy_tail 报 NO_BLOCK——两种都
              * 让 append 必须走“新 run + 拷旧数据”，这正是本用例要覆盖的路径。 */
             uint64_t got = 0;
-            const int orc = m.blk_alloc_.occupy_tail(base, 1, &got);
+            const int orc = m.blk_occupy_tail(base, 1, &got);
             const bool blocker_ours = (orc == RC_OK && got == 1);
             if (!(blocker_ours || (orc == RC_ERR_NO_BLOCK && got == 0)))
                 printf("     9c: occupy rc=%d got=%lu base=%lu\n", orc,
@@ -2250,7 +2332,7 @@ void w5_case9_failure(fake_device* dev)
             ok = ok && (blocker_ours || (orc == RC_ERR_NO_BLOCK && got == 0));
 
             uint64_t used0 = 0, used1 = 0;
-            const int s0 = m.blk_alloc_.sync();
+            const int s0 = m.blk_bitmap_flush();
             const bool u0 = w5_used_bits(dev, &used0);
             ok = ok && s0 == RC_OK && u0;
 
@@ -2274,7 +2356,7 @@ void w5_case9_failure(fake_device* dev)
             const int64_t rd = rfs::file_pread(m, in, 0, rb.data(), rb.size());
             ok = ok && rd == 4096 && w5_bytes_eq(rb.data(), first.data(), first.size());
 
-            const int s1 = m.blk_alloc_.sync();
+            const int s1 = m.blk_bitmap_flush();
             const bool u1 = w5_used_bits(dev, &used1);
             ok = ok && s1 == RC_OK && u1;
             if (used0 != used1) printf("     9c: used0=%lu used1=%lu\n",
@@ -2306,8 +2388,8 @@ void w5_case9_failure(fake_device* dev)
             ok = ok && w5_bytes_eq(rall.data(), want.data(), want.size());
 
             /* 旧 run 已被树引用（不 free）；仅归还测试自己认领的 blocker */
-            if (blocker_ours) (void)m.blk_alloc_.free_run(base + 1, 1);
-            ok = ok && m.blk_alloc_.sync() == RC_OK;
+            if (blocker_ours) (void)m.blk_free(base + 1, 1);
+            ok = ok && m.blk_bitmap_flush() == RC_OK;
             m.shutdown();
         }
         w5_check(ok, "9c. direct 尾被占转 extent 中途 IO 失败：旧 run 不变、重试成功");
@@ -2438,7 +2520,7 @@ bool w6_dump_file(fake_device* dev, uint64_t ino, w6_dump* d)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         printf("     w75_view boot failed res=%d\n", r);
         m.shutdown();
         return false;
@@ -2460,7 +2542,7 @@ bool w6_dump_root(fake_device* dev, uint64_t root, w6_dump* d)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         printf("     w75_view boot failed res=%d\n", r);
         m.shutdown();
         return false;
@@ -2476,7 +2558,7 @@ bool w6_bitmap(fake_device* dev, std::vector<uint8_t>* out)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         printf("     w75_view boot failed res=%d\n", r);
         m.shutdown();
         return false;
@@ -2498,8 +2580,8 @@ uint64_t w6_used_bits(const std::vector<uint8_t>& bm, uint64_t total_blocks)
 {
     uint64_t n = 0;
     for (uint64_t blk = 0; blk < total_blocks; ++blk) {
-        const uint64_t win = blk / rfs::bitmap_window_bits;
-        const uint64_t off = blk % rfs::bitmap_window_bits;
+        const uint64_t win = blk / rfs::bitmap_block_bits;
+        const uint64_t off = blk % rfs::bitmap_block_bits;
         const uint64_t byte = win * rfs::fs_block_bytes + (off >> 3);
         if (byte >= bm.size()) break;
         n += (uint64_t)((bm[byte] >> (off & 7)) & 1u);
@@ -2509,8 +2591,8 @@ uint64_t w6_used_bits(const std::vector<uint8_t>& bm, uint64_t total_blocks)
 
 bool w6_bit_set(const std::vector<uint8_t>& bm, uint64_t blk, bool* used)
 {
-    const uint64_t win = blk / rfs::bitmap_window_bits;
-    const uint64_t off = blk % rfs::bitmap_window_bits;
+    const uint64_t win = blk / rfs::bitmap_block_bits;
+    const uint64_t off = blk % rfs::bitmap_block_bits;
     const uint64_t byte = win * rfs::fs_block_bytes + (off >> 3);
     if (byte >= bm.size()) return false;
     *used = (((bm[byte] >> (off & 7)) & 1u) != 0);
@@ -2522,21 +2604,21 @@ bool w6_fragment(fake_device* dev, uint64_t stride, uint32_t* marked)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         printf("     w75_view boot failed res=%d\n", r);
         m.shutdown();
         return false;
     }
-    const uint64_t ds = m.blk_alloc_.data_start();
-    const uint64_t de = m.blk_alloc_.data_end();
+    const uint64_t ds = m.data_start_;
+    const uint64_t de = m.data_end_;
     uint32_t n = 0;
     for (uint64_t b = ds + stride - 1; b < de; b += stride) {
         uint64_t got = 0;
-        const int rc = m.blk_alloc_.occupy_tail(b - 1, 1, &got);
+        const int rc = m.blk_occupy_tail(b - 1, 1, &got);
         if (rc == RC_OK && got == 1) ++n;
         else if (rc == RC_ERR_IO || rc == RC_ERR_STATE) { m.shutdown(); return false; }
     }
-    const bool ok = (m.blk_alloc_.sync() == RC_OK);
+    const bool ok = (m.blk_bitmap_flush() == RC_OK);
     m.shutdown();
     *marked = n;
     return ok;
@@ -2547,7 +2629,7 @@ bool w6_read_match(fake_device* dev, const char* path, uint64_t off,
                    const std::vector<uint8_t>& want)
 {
     int res = -1;
-    ravenfs_entity_t fs(dev, &res);
+    ravenfs_entity_t fs(dev, &res, rfs_host_env());
     living_file_t f = fs.open(path);
     if (res != RC_OK || !f.valid()) return false;
     std::vector<uint8_t> got(want.size(), 0xAA);
@@ -2568,7 +2650,7 @@ bool w6_prepare(fake_device* dev, uint64_t* direct_ino, uint64_t* inline_ino,
     for (int i = 0; i < 88; ++i) inl[i] = (uint8_t)(0x30 + (i * 7) % 200);
 
     int res = -1;
-    ravenfs_entity_t fs(dev, &res);
+    ravenfs_entity_t fs(dev, &res, rfs_host_env());
     if (res != RC_OK) return false;
     living_file_t a = fs.open("/w6_direct");
     living_file_t b = fs.open("/w6_inline");
@@ -2602,7 +2684,7 @@ void w6_case1_fragmented(fake_device* dev)
 
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_big");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -2648,7 +2730,7 @@ void w6_case2_invariant(fake_device* dev)
     uint64_t ino = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_big");
         if (res != RC_OK || !f.valid()) { w6_check(false, "2. 映射不变量"); return; }
         ino = f.d_ino;
@@ -2685,12 +2767,12 @@ void w6_case2b_map_forms(fake_device* dev)
     {
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         if (!ok) { m.shutdown(); w6_check(false, "2b. map 四形态"); return; }
 
         ok = ok && rfs::extent_new_root_leaf(m, 0, &root) == RC_OK;
-        ok = ok && m.blk_alloc_.alloc_contiguous(6, &R) == RC_OK;
-        ok = ok && m.blk_alloc_.alloc_contiguous(6, &S) == RC_OK;
+        ok = ok && m.blk_alloc(6, 0, &R) == RC_OK;
+        ok = ok && m.blk_alloc(6, 0, &S) == RC_OK;
 
         auto ext = [](uint64_t l, uint64_t n, uint64_t p) {
             extent_t e{};
@@ -2713,7 +2795,7 @@ void w6_case2b_map_forms(fake_device* dev)
         /* 重叠防御：起点落在既有记录内 → OVERLAP */
         ok = ok && rfs::extent_map(m, &root, 0, ext(99, 1, R + 1)) == RC_ERR_OVERLAP;
 
-        ok = ok && m.blk_alloc_.sync() == RC_OK;
+        ok = ok && m.blk_bitmap_flush() == RC_OK;
         m.shutdown();
     }
 
@@ -2751,7 +2833,7 @@ void w6_case3_punch(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_punch");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -2778,7 +2860,7 @@ void w6_case3_punch(fake_device* dev)
     /* head：挖记录 0 首块；tail：挖记录 1 末块；mid：挖记录 1 中间块 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_punch");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.punch_hole(f, 0, 4096) == 0;         /* head [0,5) */
@@ -2796,7 +2878,7 @@ void w6_case3_punch(fake_device* dev)
     /* 洞读零 + 邻块不变 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_punch");
         ok = ok && res == RC_OK && f.valid();
         uint8_t z[4096];
@@ -2821,7 +2903,7 @@ void w6_case3_punch(fake_device* dev)
     /* 第四形态（整条记录删除）：punch 覆盖记录 [6,10) 全部 4 块 → 记录 3 → 2 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_punch");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.punch_hole(f, 6 * 4096, 4 * 4096) == 0;
@@ -2833,7 +2915,7 @@ void w6_case3_punch(fake_device* dev)
          d2.mapped_blocks() == BLOCKS - 8;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_punch");
         ok = ok && res == RC_OK && f.valid();
         uint8_t z[4 * 4096];
@@ -2851,7 +2933,7 @@ void w6_case3_punch(fake_device* dev)
         std::vector<uint8_t> fill(4 * 4096);
         w5_fill_pattern(fill, 219);
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_punch");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.pwrite(f, fill.data(), fill.size(), 6 * 4096) ==
@@ -2863,7 +2945,7 @@ void w6_case3_punch(fake_device* dev)
              d3.mapped_blocks() == BLOCKS - 4;
         uint8_t t[4096];
         int res2 = -1;
-        ravenfs_entity_t fs2(dev, &res2);
+        ravenfs_entity_t fs2(dev, &res2, rfs_host_env());
         living_file_t g = fs2.open("/w6_punch");
         ok = ok && res2 == RC_OK && g.valid();
         ok = ok && fs2.pread(g, t, 4096, 7 * 4096) == 4096 &&
@@ -2886,7 +2968,7 @@ void w6_case4_truncate(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_sparse");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -2911,7 +2993,7 @@ void w6_case4_truncate(fake_device* dev)
     /* 缩到 10 块：整块域 [10,16) 释放（6 块），记录 [6,16) 缩成 [6,10) */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_sparse");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.truncate(f, 10 * 4096) == 0;
@@ -2949,7 +3031,7 @@ void w6_case4_truncate(fake_device* dev)
     /* 读回：保留段一致（块 5 = 洞读零），EOF 短读 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_sparse");
         ok = ok && res == RC_OK && f.valid();
         uint8_t t[4096];
@@ -2965,7 +3047,7 @@ void w6_case4_truncate(fake_device* dev)
     /* extent 稀疏扩容：只推进 size，零分配、读零 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_sparse");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.truncate(f, 13 * 4096) == 0;
@@ -2977,7 +3059,7 @@ void w6_case4_truncate(fake_device* dev)
     ok = ok && used2 == used1;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_sparse");
         ok = ok && res == RC_OK && f.valid();
         uint8_t z[3 * 4096];
@@ -2990,7 +3072,7 @@ void w6_case4_truncate(fake_device* dev)
     /* 缩到 0：数据块 + 树节点块全部归还 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_sparse");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.truncate(f, 0) == 0;
@@ -3030,7 +3112,7 @@ void w6_case4b_toinline(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_toinline");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -3046,7 +3128,7 @@ void w6_case4b_toinline(fake_device* dev)
 
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_toinline");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.truncate(f, 100) == 0;
@@ -3087,7 +3169,7 @@ void w6_case5_multilevel(fake_device* dev)
 
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         if (res != RC_OK || !f.valid())
             printf("     case5: open res=%d err=%d\n", res, f.err);
@@ -3145,7 +3227,7 @@ void w6_case5b_cross_leaf(fake_device* dev)
     {
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         if (!ok) { m.shutdown(); w6_check(false, "5b. 跨叶融合"); return; }
         ok = ok && rfs::extent_new_root_leaf(m, 0, &root) == RC_OK;
 
@@ -3153,8 +3235,8 @@ void w6_case5b_cross_leaf(fake_device* dev)
          * 中间的 G+1 留空当“桥” → 回填后前驱末项会同时与叶 2 首项紧贴，
          * 一口覆盖 merge_prev_leaf_last + merge_next_leaf_first 的三连跨叶情形。 */
         uint64_t G = 0;
-        ok = ok && m.blk_alloc_.alloc_contiguous(3, &G) == RC_OK;
-        ok = ok && m.blk_alloc_.free_run(G + 1, 1) == RC_OK;   /* 桥块保持空闲 */
+        ok = ok && m.blk_alloc(3, 0, &G) == RC_OK;
+        ok = ok && m.blk_free(G + 1, 1) == RC_OK;   /* 桥块保持空闲 */
 
         auto ext = [](uint64_t l, uint64_t p) {
             extent_t e{};
@@ -3173,12 +3255,18 @@ void w6_case5b_cross_leaf(fake_device* dev)
                 p = G + 2;
             } else {
                 uint64_t pair = 0;
-                if (m.blk_alloc_.alloc_contiguous(2, &pair) != RC_OK) {
+                if (m.blk_alloc(2, 0, &pair) != RC_OK) {
                     printf("     case5b: alloc fail at %u\n", i);
                     ok = false; break;
                 }
                 p = pair;
-                (void)m.blk_alloc_.free_run(pair + 1, 1);   /* 留 1 块空隙，保证不相邻 */
+                /* gap = pair+1 **捏住不放**（W4 换芯后的新做法）。
+                 * 旧手法是 free(pair+1) 留洞——那只对窗口分配器的 hint/next-fit
+                 * 成立：best-fit 会立刻把 1 块的洞并回 run 尾（洞与右邻段相邻），
+                 * 下一对 alloc 就从洞起步 → 相邻 → 记录提前融合（实测 338 条被
+                 * 吞成 5 条）。现在 gap 保持占用：它既不是任何记录的物理块，
+                 * 也不可能被回收去填缝——「隔一块别人的块」比「隔一块空闲」
+                 * 对构造更强。 */
             }
             phys[i] = p;
             const int mrc = rfs::extent_map(m, &root, 0, ext(i, p));
@@ -3197,7 +3285,7 @@ void w6_case5b_cross_leaf(fake_device* dev)
         }
         /* 桥块占回（物理紧贴记录 167 的尾）→ 以逻辑 168 映射 → 跨叶左融合 */
         uint64_t got = 0;
-        const int orc = m.blk_alloc_.occupy_tail(phys[167], 1, &got);
+        const int orc = m.blk_occupy_tail(phys[167], 1, &got);
         if (orc != RC_OK || got != 1)
             printf("     case5b: occupy rc=%d got=%lu\n", orc, (unsigned long)got);
         ok = ok && orc == RC_OK && got == 1;
@@ -3209,7 +3297,7 @@ void w6_case5b_cross_leaf(fake_device* dev)
         if (!ok) printf("     case5b: root=%lu G=%lu\n", (unsigned long)root,
                         (unsigned long)G);
 
-        ok = ok && m.blk_alloc_.sync() == RC_OK;
+        ok = ok && m.blk_bitmap_flush() == RC_OK;
         m.shutdown();
     }
 
@@ -3244,7 +3332,7 @@ void w6_case6_direct_migrate(fake_device* dev, uint64_t ino,
     uint64_t wdelta = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_direct");
         ok = ok && res == RC_OK && f.valid();
         const uint64_t w0 = dev->write_bytes();
@@ -3279,7 +3367,7 @@ void w6_case7_inline_migrate(fake_device* dev, uint64_t ino)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_inline");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.pwrite(f, more.data(), more.size(), 88) == (int64_t)more.size();
@@ -3307,7 +3395,7 @@ void w6_case8_failure(fake_device* dev)
     uint64_t ino = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -3323,42 +3411,50 @@ void w6_case8_failure(fake_device* dev)
         std::vector<std::pair<uint64_t, uint64_t>> filler;
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         if (m.mounted) {
             for (int guard = 0; guard < 100000; ++guard) {
                 uint64_t b = 0, got = 0;
-                const int rc = m.blk_alloc_.alloc_soft(1ull << 20, &b, &got);
+                const int rc = m.blk_alloc_soft(1ull << 20, &b, &got);
                 if (rc == RC_ERR_NO_BLOCK) break;
                 if (rc != RC_OK) { ok = false; break; }
                 filler.push_back({b, got});
             }
-            ok = ok && m.blk_alloc_.sync() == RC_OK;
+            ok = ok && m.blk_bitmap_flush() == RC_OK;
             m.shutdown();
         }
 
-        int res = -1;
-        ravenfs_entity_t fs(dev, &res);
-        living_file_t f = fs.open("/w6_multi");
-        ok = ok && res == RC_OK && f.valid();
-        uint8_t one[4096];
-        __builtin_memset(one, 0x5A, sizeof(one));
-        const int64_t n = fs.pwrite(f, one, sizeof(one), 800 * 4096);
-        if (n != -RC_ERR_NO_BLOCK) printf("     8a: full-volume rc=%ld\n", (long)n);
-        ok = ok && n == -RC_ERR_NO_BLOCK;
-        ok = ok && fs.close(f) == 0;
+        /* 卷满态下的 NO_BLOCK 写。⚠ entity 必须有自己的作用域：它持有的常驻
+         * 位图是「卷满」时刻的快照，W4 换芯后 umount/任意 sync 都整幅写回——
+         * 若让它活过下面 m2 的释放，析构时会把全 1 位图盖回去（旧窗口分配器
+         * 有 dirty 位、stale sync 是 no-op，所以这个生命周期越界以前无害）。 */
+        {
+            int res = -1;
+            ravenfs_entity_t fs(dev, &res, rfs_host_env());
+            living_file_t f = fs.open("/w6_multi");
+            ok = ok && res == RC_OK && f.valid();
+            uint8_t one[4096];
+            __builtin_memset(one, 0x5A, sizeof(one));
+            const int64_t n = fs.pwrite(f, one, sizeof(one), 800 * 4096);
+            if (n != -RC_ERR_NO_BLOCK) printf("     8a: full-volume rc=%ld\n", (long)n);
+            ok = ok && n == -RC_ERR_NO_BLOCK;
+            ok = ok && fs.close(f) == 0;
+        }                          /* ← fs 析构（sync+umount）在 m2 释放之前完成 */
 
         rfs::mount m2;
         int r2 = -1;
-        ok = ok && m2.boot(dev, &r2) && r2 == RC_OK;
+        ok = ok && m2.boot(dev, &r2, rfs_host_env()) && r2 == RC_OK;
         if (m2.mounted) {
-            for (auto& x : filler) (void)m2.blk_alloc_.free_run(x.first, x.second);
-            ok = ok && m2.blk_alloc_.sync() == RC_OK;
+            for (auto& x : filler) (void)m2.blk_free(x.first, x.second);
+            ok = ok && m2.blk_bitmap_flush() == RC_OK;
             m2.shutdown();
         }
         printf("     8a: filler=%lu\n", (unsigned long)filler.size());
     }
+
     w6_dump after_alloc;
     ok = ok && w6_dump_file(dev, ino, &after_alloc);
+
     printf("     8a: entries before=%lu after=%lu mapped %lu→%lu\n",
            (unsigned long)before.ext.size(), (unsigned long)after_alloc.ext.size(),
            (unsigned long)before.mapped_blocks(),
@@ -3378,7 +3474,7 @@ void w6_case8_failure(fake_device* dev)
         std::vector<uint8_t> two(2 * 4096);
         w5_fill_pattern(two, 701);
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         const int64_t sz0 = fs.lseek(f, 0, ravenfs_entity_t::seek_end);
@@ -3421,7 +3517,7 @@ void w6_case8_failure(fake_device* dev)
         std::vector<uint8_t> two(2 * 4096);
         w5_fill_pattern(two, 702);
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.pwrite(f, two.data(), two.size(), 800 * 4096) ==
@@ -3441,7 +3537,7 @@ void w6_case9_bytes(fake_device* dev)
     uint64_t ino = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         if (res != RC_OK || !f.valid()) { w6_check(false, "9. 字节计数"); return; }
         ino = f.d_ino;
@@ -3454,7 +3550,7 @@ void w6_case9_bytes(fake_device* dev)
     uint64_t ov_write = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         const uint64_t w0 = dev->write_bytes();
@@ -3469,7 +3565,7 @@ void w6_case9_bytes(fake_device* dev)
     uint64_t full_read = 0;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         std::vector<uint8_t> rb((size_t)(mapped * 4096));
@@ -3499,7 +3595,7 @@ void w6_case11_grow(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_grow");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -3516,7 +3612,7 @@ void w6_case11_grow(fake_device* dev)
            RFS_INO1_GET_DIRECT(in.word1) ? "direct" : "extent");
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_grow");
         ok = ok && res == RC_OK && f.valid();
         std::vector<uint8_t> z(5000, 0xEE);
@@ -3538,7 +3634,7 @@ void w6_case10_balance(fake_device* dev)
     bool ok = true;
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         ino = f.d_ino;
@@ -3550,7 +3646,7 @@ void w6_case10_balance(fake_device* dev)
 
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         ok = ok && fs.truncate(f, 400 * 4096) == 0;
@@ -3574,7 +3670,7 @@ void w6_case10_balance(fake_device* dev)
     /* 前 400 块数据保持原样 */
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open("/w6_multi");
         ok = ok && res == RC_OK && f.valid();
         std::vector<uint8_t> rb(4096);
@@ -3676,7 +3772,7 @@ bool w75_view_read(fake_device* dev, w75_view* v)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) {
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) {
         printf("     w75_view boot failed res=%d\n", r);
         m.shutdown();
         return false;
@@ -3692,7 +3788,7 @@ bool w75_view_read(fake_device* dev, w75_view* v)
     v->fr_cap     = m.fr_alloc_.capacity();
     v->fr_entry   = m.fr_alloc_.entry_count();
     v->fr_free    = m.fr_alloc_.free_inodes();
-    v->data_start = m.blk_alloc_.data_start();
+    v->data_start = m.data_start_;
     m.shutdown();
     return true;
 }
@@ -3702,11 +3798,11 @@ bool w75_view_read(fake_device* dev, w75_view* v)
  * 的空洞（物理尾邻接），所以「卷满」必须把这些洞也吃掉，否则 grow 仍能成功。 */
 bool w75_fill_all(rfs::mount& m)
 {
-    uint64_t b = m.blk_alloc_.meta_floor();
-    const uint64_t ds = m.blk_alloc_.data_start();
+    uint64_t b = m.meta_floor_;
+    const uint64_t ds = m.data_start_;
     while (b < ds) {
         uint64_t got = 0;
-        const int rc = m.blk_alloc_.occupy_tail(b - 1, ds - b, &got);
+        const int rc = m.blk_occupy_tail(b - 1, ds - b, &got);
         if (rc == RC_ERR_IO || rc == RC_ERR_STATE) return false;
         if (rc == RC_OK && got > 0) { b += got; continue; }
         ++b;                                  /* 该块已用：跳过 */
@@ -3719,7 +3815,7 @@ bool w75_create_range(fake_device* dev, uint32_t from, uint32_t n, uint64_t* out
                       int* out_err)
 {
     int res = -1;
-    ravenfs_entity_t fs(dev, &res);
+    ravenfs_entity_t fs(dev, &res, rfs_host_env());
     if (res != RC_OK) { if (out_err) *out_err = res; return false; }
     for (uint32_t i = 0; i < n; ++i) {
         char name[16];
@@ -3744,7 +3840,7 @@ bool w75_write_read(fake_device* dev, const char* path, uint8_t seed)
 
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open(path);
         if (res != RC_OK || !f.valid()) return false;
         const bool w = fs.pwrite(f, pat.data(), pat.size(), 0) == (int64_t)pat.size();
@@ -3754,7 +3850,7 @@ bool w75_write_read(fake_device* dev, const char* path, uint8_t seed)
     }
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t f = fs.open(path);
         if (res != RC_OK || !f.valid()) return false;
         std::vector<uint8_t> got(pat.size(), 0xEE);
@@ -3792,7 +3888,7 @@ void w75_suite(fake_device* dev)
     {
         std::vector<uint8_t> sp_pat(4 * 4096, 0x5A);
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t sp = fs.open("/w75_spacer");
         ok = ok && res == RC_OK && sp.valid();
         ok = ok && fs.pwrite(sp, sp_pat.data(), sp_pat.size(), 0) == (int64_t)sp_pat.size();
@@ -3814,7 +3910,7 @@ void w75_suite(fake_device* dev)
     }
     {
         int res = -1;
-        ravenfs_entity_t fs(dev, &res);
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
         living_file_t sp = fs.open("/w75_spacer");
         ok = ok && res == RC_OK && sp.valid();
         ok = ok && fs.truncate(sp, 0) == 0;
@@ -3846,7 +3942,7 @@ void w75_suite(fake_device* dev)
         rfs::mount m;
         int r = -1;
         rfs::dentry_stats st{};
-        const bool bok = m.boot(dev, &r) && r == RC_OK &&
+        const bool bok = m.boot(dev, &r, rfs_host_env()) && r == RC_OK &&
                          rfs::dentry_tree_stats(m, &st) == RC_OK &&
                          st.entries == 1024 && st.depth >= 2;
         printf("     dentry: entries=%lu depth=%u leaves=%u inner=%u\n",
@@ -3873,14 +3969,14 @@ void w75_suite(fake_device* dev)
         /* 占住当前物理尾块（plane 上界 = 68）→ 邻接分支不可用 */
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         const uint64_t tail = m.g.inode_plane_end;
         uint64_t got = 0;
-        const int rc = m.blk_alloc_.occupy_tail(tail - 1, 1, &got);
+        const int rc = m.blk_occupy_tail(tail - 1, 1, &got);
         /* 尾块本来就可能被 mkfs 的 Backup SB 占用（随机散布在 [68,bitmap_start)）
          * —— "已被占" 同样是我们要的前置态，不算失败。 */
         const bool tail_blocked = (rc == RC_OK && got == 1) || (rc == RC_ERR_NO_BLOCK);
-        ok = ok && tail_blocked && m.blk_alloc_.sync() == RC_OK;
+        ok = ok && tail_blocked && m.blk_bitmap_flush() == RC_OK;
         printf("     占住物理尾块 %lu（grow 只能拿到不邻接的 8K run）\n",
                (unsigned long)tail);
         m.shutdown();
@@ -3949,7 +4045,7 @@ void w75_suite(fake_device* dev)
     {
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         const uint64_t pieces0 = m.g.inode_pieces;
         const uint64_t root0   = m.inode_plane_.disk_ptr();
         uint64_t ino = 0;
@@ -3987,7 +4083,7 @@ void w75_suite(fake_device* dev)
     {
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         const uint64_t n = m.inode_count();
         for (uint64_t i = 1; i < n; i += 2) {
             if (m.fr_alloc_.contains(i)) continue;
@@ -4013,7 +4109,7 @@ void w75_suite(fake_device* dev)
              v.fr_blocks == blocks_after;
         rfs::mount m2;
         int r2 = -1;
-        if (m2.boot(dev, &r2) && r2 == RC_OK) {
+        if (m2.boot(dev, &r2, rfs_host_env()) && r2 == RC_OK) {
             ok = ok && m2.fr_alloc_.contains(1) && !m2.fr_alloc_.contains(2) &&
                  m2.fr_alloc_.entry_count() == entries;
             m2.shutdown();
@@ -4028,7 +4124,7 @@ void w75_suite(fake_device* dev)
     {
         rfs::mount m;
         int r = -1;
-        ok = ok && m.boot(dev, &r) && r == RC_OK;
+        ok = ok && m.boot(dev, &r, rfs_host_env()) && r == RC_OK;
         uint64_t ino = 0;
         int rc = RC_OK;
         while ((rc = m.fr_alloc_.alloc(1, &ino)) == RC_OK) { /* 抽干 fr */ }
@@ -4071,7 +4167,7 @@ void w75_suite(fake_device* dev)
         ok = ok && dev->write(lba, 1, (uint64_t)(uintptr_t)node).ok();
         int r = -1;
         rfs::mount m;
-        const bool bad_magic = !m.boot(dev, &r) && r == RC_ERR_STATE;
+        const bool bad_magic = !m.boot(dev, &r, rfs_host_env()) && r == RC_ERR_STATE;
         m.shutdown();
         ok = ok && bad_magic;
 
@@ -4081,7 +4177,7 @@ void w75_suite(fake_device* dev)
         {
             rfs::mount m2;
             int r2 = -1;
-            ok = ok && m2.boot(dev, &r2) && r2 == RC_OK;
+            ok = ok && m2.boot(dev, &r2, rfs_host_env()) && r2 == RC_OK;
             m2.shutdown();
         }
 
@@ -4095,7 +4191,7 @@ void w75_suite(fake_device* dev)
         ok = ok && dev->write(0, 1, (uint64_t)(uintptr_t)&sb).ok();
         int r3 = -1;
         rfs::mount m3;
-        const bool bad_sum = !m3.boot(dev, &r3) && r3 == RC_ERR_STATE;
+        const bool bad_sum = !m3.boot(dev, &r3, rfs_host_env()) && r3 == RC_ERR_STATE;
         m3.shutdown();
         ok = ok && bad_sum;
         printf("     负例: bad magic→%d, pieces+1→%d (RC_ERR_STATE=%d)\n",
@@ -4142,7 +4238,7 @@ bool w76_probe_long(fake_device* dev)
 {
     rfs::mount m;
     int r = -1;
-    if (!m.boot(dev, &r) || r != RC_OK) { m.shutdown(); return false; }
+    if (!m.boot(dev, &r, rfs_host_env()) || r != RC_OK) { m.shutdown(); return false; }
     char nm[RAVENFS_MAX_NAME_LEN + 1];
     w76_long_name(nm, 0);
     uint64_t ino = 0;
@@ -4157,7 +4253,7 @@ void w76_suite(fake_device* dev, const char* img_path)
 
     rfs::mount m;
     int res = -1;
-    const bool mb = m.boot(dev, &res);
+    const bool mb = m.boot(dev, &res, rfs_host_env());
     w76_check(mb && res == RC_OK, "0. 挂载 god 长名卷（名字面初始化跟在 root inode 后）");
     if (!mb || res != RC_OK) { m.shutdown(); return; }
 
@@ -4235,7 +4331,7 @@ void w76_suite(fake_device* dev, const char* img_path)
         m.shutdown();
         rfs::mount m2;
         int r2 = -1;
-        const bool rb = m2.boot(dev, &r2) && r2 == RC_OK;
+        const bool rb = m2.boot(dev, &r2, rfs_host_env()) && r2 == RC_OK;
         char nm[RAVENFS_MAX_NAME_LEN + 1];
         w76_long_name(nm, 42);
         uint64_t ino = 0;
@@ -4259,7 +4355,7 @@ void w76_suite(fake_device* dev, const char* img_path)
             if (ok) {
                 rfs::mount mb;
                 int rb = -1;
-                ok = mb.boot(&bad, &rb) && rb == RC_OK;
+                ok = mb.boot(&bad, &rb, rfs_host_env()) && rb == RC_OK;
                 if (ok) {
                     raven_Inode_t raw{};
                     ok = rfs::inode_read(mb, RFS_ROOT_INODE_IDX, &raw);
@@ -4274,7 +4370,7 @@ void w76_suite(fake_device* dev, const char* img_path)
 
                 rfs::mount mb2;
                 int rb2 = -1;
-                const bool b2 = ok && mb2.boot(&bad, &rb2);
+                const bool b2 = ok && mb2.boot(&bad, &rb2, rfs_host_env());
                 mb2.shutdown();
                 printf("     负例(副本): pieces+1 → boot=%d res=%d (STATE=%d)\n",
                        (int)b2, rb2, RC_ERR_STATE);
@@ -4340,7 +4436,7 @@ void w0_lifecycle(fake_device& dev)
     {
         rfs::mount m;
         int rc = -1;
-        const bool ok = m.boot(&dev, &rc);
+        const bool ok = m.boot(&dev, &rc, rfs_host_env());
         w0_check(ok && rc == RC_OK, "A. 干净卷挂载成功");
 
         RavenSuperblock s{};
@@ -4380,7 +4476,7 @@ void w0_lifecycle(fake_device& dev)
 
         rfs::mount m;
         int rc = -1;
-        w0_check(m.boot(&dev, &rc) && rc == RC_OK, "C. 掉电后重新挂载成功");
+        w0_check(m.boot(&dev, &rc, rfs_host_env()) && rc == RC_OK, "C. 掉电后重新挂载成功");
 
         RavenSuperblock s{};
         w0_check(w0_read_sb(dev, &s), "C. 挂载后读回 SB");
@@ -4392,8 +4488,262 @@ void w0_lifecycle(fake_device& dev)
 
 } // namespace
 
+/* ════════════════════════════════════════════════════════════════
+ * memdump 子模式：在「脏且碎片化」的卷上模拟一次全量内存转储
+ *
+ * 用法：selftest <image> memdump [MiB]
+ *
+ * 形态对齐真实 panic/fullmemdump 路径：
+ *   · 根目录创建一个巨大的连续顺序写文件（默认 8192 MiB）；
+ *   · 内容按 4 KiB 块、以「全局块号」为种子的 xorshift64 生成，不可压缩、
+ *     与块号一一对应，便于任意偏移抽查；
+ *   · 写完全程流式算 XXH64(seed=0)，close + sync 后换一次挂载；
+ *   · 重新打开：整份顺序回读算 XXH64 对拍，再随机抽 pread 若干 4K 对拍。
+ *
+ * 卷必须先被别人弄脏：推荐 rfs_admin cpin 一棵小文件很多的目录树，然后随机
+ * rm 掉一批文件（见 Docs / 测试记录），确认 space_info 的 largest_run 远小于
+ * 转储体积后再跑本模式。本模式不负责造碎片，只测「碎片上写大文件」。
+ * ════════════════════════════════════════════════════════════════ */
+namespace {
+
+inline uint64_t memdump_xs64(uint64_t* s)
+{
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+/* 4096B 块内容只由“全局块号”决定，因此任意偏移都能独立重算对拍。 */
+void memdump_fill_block(uint8_t* p, uint64_t global_block)
+{
+    uint64_t s = global_block * 0x9E3779B97F4A7C15ull + 0xD1B54A32D192ED03ull;
+    for (uint64_t i = 0; i < 4096; i += 8) {
+        const uint64_t v = memdump_xs64(&s);
+        __builtin_memcpy(p + i, &v, 8);
+    }
+}
+
+double memdump_now()
+{
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+constexpr const char* memdump_path = "/sparrowOS_full_mem_sim.vmcore";
+
+int memdump_suite(fake_device* dev, uint64_t mib)
+{
+    const uint64_t total = mib * 1024ull * 1024ull;
+    const uint64_t chunk = 4ull * 1024 * 1024;   /* 4 MiB，4K 对齐 */
+    if (total == 0 || total % 4096 != 0) {
+        fprintf(stderr, "[memdump] 体积必须是 4K 的整数倍\n");
+        return 2;
+    }
+
+    printf("== memdump 套件：模拟全量内存转储 %llu MiB → %s ==\n",
+           (unsigned long long)mib, memdump_path);
+
+    /* 0) 写前空间账：碎片化程度由 largest_run 直接给出（截断器同口径）。 */
+    bool ok = true;
+    {
+        int res = -1;
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
+        ravenfs_entity_t::space_info_t si {};
+        const int src = (res == RC_OK) ? fs.space_info(&si) : -1;
+        {
+            rfs::mount gm;
+            int gr = -1;
+            if (gm.boot(dev, &gr, rfs_host_env()) && gr == RC_OK) {
+                printf("[memdump] geom total=%llu bm=[%llu,%llu) data_start=%llu data_end=%llu\n",
+                       (unsigned long long)gm.g.total_blocks,
+                       (unsigned long long)gm.g.bitmap_start,
+                       (unsigned long long)(gm.g.bitmap_start + gm.g.bitmap_blocks),
+                       (unsigned long long)gm.data_start_,
+                       (unsigned long long)gm.data_end_);
+                gm.shutdown();
+            }
+        }
+        printf("[memdump] 写前 data=[%llu,%llu) free=%llu blocks (%.1f MiB) largest_run=%llu blocks (%.1f MiB)\n",
+               (unsigned long long)si.data_start,
+               (unsigned long long)si.data_end,
+               (unsigned long long)si.free_blocks,
+               (double)si.free_blocks * 4096.0 / (1024 * 1024),
+               (unsigned long long)si.largest_run,
+               (double)si.largest_run * 4096.0 / (1024 * 1024));
+        if (res != RC_OK || src != 0) {
+            printf("[memdump] 空间账读取失败 res=%d rc=%d\n", res, src);
+            return 1;
+        }
+        ok = ok && si.free_blocks * 4096ull >= total;
+        if (!ok)
+            printf("[memdump] 空闲不足：需要 %llu MiB\n",
+                   (unsigned long long)(total / (1024 * 1024)));
+    }
+
+    /* 1) 顺序写 + 流式 hash */
+    uint64_t write_hash = 0;
+    uint64_t ino = 0;
+    double tw0 = memdump_now(), tw1 = 0;
+    {
+        int res = -1;
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
+        ok = ok && res == RC_OK;
+        if (!ok) { printf("[memdump] 挂载失败 res=%d\n", res); return 1; }
+
+        living_file_t f = fs.open(memdump_path);
+        ok = ok && f.valid();
+        if (ok) {
+            ino = f.d_ino;
+            ok = ok && fs.truncate(f, 0) == 0;
+            std::vector<uint8_t> buf((size_t)chunk);
+            rfs::xxh64_state st;
+            rfs::xxh64_reset(&st);
+
+            uint64_t off = 0;
+            while (ok && off < total) {
+                const uint64_t n = (total - off < chunk) ? (total - off) : chunk;
+                const uint64_t blk0 = off / 4096;
+                for (uint64_t b = 0; b < n / 4096; ++b)
+                    memdump_fill_block(buf.data() + b * 4096, blk0 + b);
+                const int64_t w = fs.pwrite(f, buf.data(), n, off);
+                if (w != (int64_t)n) {
+                    printf("[memdump] pwrite 失败 off=%llu want=%llu got=%lld\n",
+                           (unsigned long long)off, (unsigned long long)n,
+                           (long long)w);
+                    ok = false;
+                    break;
+                }
+                rfs::xxh64_update(&st, buf.data(), n);
+                off += n;
+            }
+            write_hash = rfs::xxh64_digest(&st);
+            ok = ok && fs.close(f) == 0;
+            ok = ok && fs.sync() == 0;
+            tw1 = memdump_now();
+            printf("[memdump] 写完成 size=%llu xxh64=%016llx %.1f MiB/s (%.1f s)\n",
+                   (unsigned long long)off, (unsigned long long)write_hash,
+                   off / (1024.0 * 1024.0) / (tw1 - tw0), tw1 - tw0);
+        }
+    }
+
+    /* 2) 形态核验：大文件应落到 extent 态；统计区段数与树高。 */
+    {
+        raven_Inode_t in {};
+        if (w4_peek_inode(dev, ino, &in)) {
+            printf("[memdump] inode size=%llu direct=%u data_root=%llu\n",
+                   (unsigned long long)in.size,
+                   (unsigned)RFS_INO1_GET_DIRECT(in.word1),
+                   (unsigned long long)in.data_root);
+            ok = ok && in.size == total;
+            if (RFS_INO1_GET_DIRECT(in.word1) == 0) {
+                w6_dump d;
+                if (w6_dump_file(dev, ino, &d)) {
+                    printf("[memdump] extents=%zu depth=%d leaves=%d inner=%d "
+                           "invariant=%s\n",
+                           d.ext.size(), d.depth, d.leaves, d.inner,
+                           d.invariant ? "yes" : "NO");
+                    ok = ok && d.invariant;
+                } else {
+                    printf("[memdump] extent 树遍历失败\n");
+                    ok = false;
+                }
+            } else {
+                printf("[memdump] 警告：转储仍是 direct 态（largest_run 覆盖全文件）\n");
+            }
+        } else {
+            printf("[memdump] inode 读取失败\n");
+            ok = false;
+        }
+    }
+
+    /* 3) 换一次挂载，整份回读 + 流式 hash 对拍 */
+    uint64_t read_hash = 0;
+    double tr0 = memdump_now(), tr1 = 0;
+    {
+        int res = -1;
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
+        ok = ok && res == RC_OK;
+        living_file_t f = fs.open(memdump_path);
+        ok = ok && f.valid();
+        if (ok) {
+            std::vector<uint8_t> buf((size_t)chunk);
+            std::vector<uint8_t> pat((size_t)chunk);
+            rfs::xxh64_state st;
+            rfs::xxh64_reset(&st);
+            uint64_t off = 0;
+            while (ok && off < total) {
+                const uint64_t n = (total - off < chunk) ? (total - off) : chunk;
+                const int64_t r = fs.pread(f, buf.data(), n, off);
+                if (r != (int64_t)n) {
+                    printf("[memdump] pread 失败 off=%llu want=%llu got=%lld\n",
+                           (unsigned long long)off, (unsigned long long)n,
+                           (long long)r);
+                    ok = false;
+                    break;
+                }
+                const uint64_t blk0 = off / 4096;
+                for (uint64_t b = 0; b < n / 4096; ++b)
+                    memdump_fill_block(pat.data() + b * 4096, blk0 + b);
+                if (__builtin_memcmp(buf.data(), pat.data(), n) != 0) {
+                    printf("[memdump] 内容不符 off=%llu\n",
+                           (unsigned long long)off);
+                    ok = false;
+                    break;
+                }
+                rfs::xxh64_update(&st, buf.data(), n);
+                off += n;
+            }
+            read_hash = rfs::xxh64_digest(&st);
+            tr1 = memdump_now();
+            printf("[memdump] 回读完成 xxh64=%016llx %.1f MiB/s (%.1f s)\n",
+                   (unsigned long long)read_hash,
+                   total / (1024.0 * 1024.0) / (tr1 - tr0), tr1 - tr0);
+            ok = ok && read_hash == write_hash;
+
+            /* 随机偏移抽查（独立于顺序读的寻址路径；必须在 close 之前） */
+            uint64_t seed = 0x5EED5EEDull;
+            int spot_bad = 0;
+            for (int i = 0; i < 64; ++i) {
+                const uint64_t blk = memdump_xs64(&seed) % (total / 4096);
+                uint8_t got[4096], want[4096];
+                memdump_fill_block(want, blk);
+                if (fs.pread(f, got, 4096, blk * 4096) != 4096 ||
+                    __builtin_memcmp(got, want, 4096) != 0)
+                    ++spot_bad;
+            }
+            printf("[memdump] 随机 4K 抽查 64 处：%s\n",
+                   spot_bad ? "有错" : "全对");
+            ok = ok && spot_bad == 0;
+            ok = ok && fs.close(f) == 0;
+        }
+    }
+
+    /* 4) 写后空间账（不变量：free 减少 ≈ 文件块数 + 元数据块） */
+    {
+        int res = -1;
+        ravenfs_entity_t fs(dev, &res, rfs_host_env());
+        ravenfs_entity_t::space_info_t si {};
+        if (res == RC_OK && fs.space_info(&si) == 0)
+            printf("[memdump] 写后 free=%llu blocks largest_run=%llu blocks\n",
+                   (unsigned long long)si.free_blocks,
+                   (unsigned long long)si.largest_run);
+    }
+
+    printf("== 结果: memdump=%s size=%llu xxh64=%016llx ==\n",
+           ok ? "PASS" : "FAIL", (unsigned long long)total,
+           (unsigned long long)write_hash);
+    return ok ? 0 : 1;
+}
+
+} // namespace
+
 int main(int argc, char** argv)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);   /* 崩溃/注入场景下日志不丢 */
     if (argc < 2) {
         fprintf(stderr, "用法: %s <ravenfs 镜像>\n", argv[0]);
         return 2;
@@ -4417,15 +4767,43 @@ int main(int argc, char** argv)
         return (g_w0_fail == 0) ? 0 : 1;
     }
 
+    /* ── space 子模式：只读打印几何 + 可分配区空间账（碎片化确认）── */
+    if (argc > 2 && __builtin_strcmp(argv[2], "space") == 0) {
+        int res = -1;
+        ravenfs_entity_t fs(&dev, &res, rfs_host_env());
+        ravenfs_entity_t::space_info_t si {};
+        if (res != RC_OK || fs.space_info(&si) != 0) {
+            printf("space: 失败 res=%d\n", res);
+            return 1;
+        }
+        printf("space: total_blocks=%llu data=[%llu,%llu) free=%llu blocks "
+               "(%.1f MiB) largest_run=%llu blocks (%.1f MiB)\n",
+               (unsigned long long)dev.block_count() - 1,
+               (unsigned long long)si.data_start,
+               (unsigned long long)si.data_end,
+               (unsigned long long)si.free_blocks,
+               (double)si.free_blocks * 4096.0 / (1024 * 1024),
+               (unsigned long long)si.largest_run,
+               (double)si.largest_run * 4096.0 / (1024 * 1024));
+        return 0;
+    }
+
+    /* ── memdump 子模式：脏且碎片化的卷上模拟全量内存转储 ── */
+    if (argc > 2 && __builtin_strcmp(argv[2], "memdump") == 0) {
+        uint64_t mib = 8192;
+        if (argc > 3) mib = (uint64_t)strtoull(argv[3], nullptr, 10);
+        return memdump_suite(&dev, mib);
+    }
+
     /* ① 公共 API 路径：构造 = 挂载 */
     int res = -1;
-    ravenfs_entity_t fs(&dev, &res);
+    ravenfs_entity_t fs(&dev, &res, rfs_host_env());
     printf("res=%d%s\n", res, (res == RC_OK) ? " (RC_OK)" : " (失败)");
 
     /* ② 直接 mount 一份，把几何打出来（entity 不暴露内部态） */
     rfs::mount m;
     int mres = -1;
-    if (!m.boot(&dev, &mres)) {
+    if (!m.boot(&dev, &mres, rfs_host_env())) {
         printf("mount 失败: res=%d\n", mres);
         return 1;
     }
@@ -4436,11 +4814,11 @@ int main(int argc, char** argv)
     printf("geom.inode_pieces=%lu\n", (unsigned long)m.g.inode_pieces);
     printf("geom.root_dentry=%lu\n", (unsigned long)m.g.root_dentry_blk);
     printf("geom.inode_count=%lu\n", (unsigned long)m.inode_count());
-    printf("blk_alloc: window_bits=%lu data_start=%lu data_end=%lu hint=%lu\n",
-           (unsigned long)rfs::bitmap_window_bits,
-           (unsigned long)m.blk_alloc_.data_start(),
-           (unsigned long)m.blk_alloc_.data_end(),
-           (unsigned long)m.blk_alloc_.hint());
+    printf("blk_alloc: bitmap_block_bits=%lu data_start=%lu data_end=%lu meta_floor=%lu\n",
+           (unsigned long)rfs::bitmap_block_bits,
+           (unsigned long)m.data_start_,
+           (unsigned long)m.data_end_,
+           (unsigned long)m.meta_floor_);
     printf("fr_alloc: region_base=%lu region_blocks=%lu entry_count=%lu\n",
            (unsigned long)m.fr_alloc_.region_base(),
            (unsigned long)m.fr_alloc_.region_blocks(),

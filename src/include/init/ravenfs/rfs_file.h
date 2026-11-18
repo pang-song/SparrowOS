@@ -27,7 +27,8 @@
  *     data_root 恒 PTR_INVALID、direct 位恒 0。
  *
  * 数据面纪律（draft §5）：
- *   · 新块先由 blk_allocator 标 used（崩溃只泄漏，不双发）→ 写数据 →
+ *   · 新块先由 mount::blk_alloc 标 used（内存位图 + blk_group 区间树两份同步；
+ *     崩溃只泄漏，不双发）→ 写数据 →
  *     inode 由 entity close/析构提交；pwrite 只改句柄内的 inode 映像。
  *   · 失败逆序回滚：本次分配/认领的块全部 free_run 后再返回错误；inode 映像
  *     保持旧态，不会指向未写数据。
