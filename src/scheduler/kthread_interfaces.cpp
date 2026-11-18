@@ -61,14 +61,14 @@ static inline KURD_t make_kthreads_set_state_fatal()
         Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::STATE_TRANSITION_FAIL);
 }
 
-static inline void panic_with_kurd(x64_standard_context_v2 *frame, KURD_t kurd,char*message=nullptr)
+[[noreturn]] static inline void panic_with_kurd(x64_standard_context_v2 *frame, KURD_t kurd,char*message=nullptr)
 {
     panic_v2(frame, "%s kurd=0x%llx",
              (message ? message : "(no message)"),
              (unsigned long long)kurd_get_raw(kurd));
 }
 
-static inline void panic_with_kurd(KURD_t kurd,char*message=nullptr)
+[[noreturn]] static inline void panic_with_kurd(KURD_t kurd,char*message=nullptr)
 {
     panic_v2(nullptr, "%s kurd=0x%llx",
              (message ? message : "(no message)"),
@@ -194,7 +194,9 @@ KURD_t task_launch(task *t, uint32_t pid)
 
     return kurd;
 }
-[[noreturn]] void kthread_yield_true_enter(x64_standard_context_v2*context)
+// 同任务就地落地（prev == to_run）时 next_task_with_routine() 会正常返回，
+// 由 ivec 继续 iretq；因此本函数不能标 [[noreturn]]。
+void kthread_yield_true_enter(x64_standard_context_v2*context)
 {
 
     per_processor_scheduler&scheduler=*get_self_scheduler();
@@ -302,6 +304,8 @@ extern "C" void resched(x64_standard_context_v2 *frame)
             panic_with_kurd(context, make_kthreads_set_state_fatal());
     }
     scheduler.next_task_with_routine();
+    panic_with_kurd(context, make_kthreads_set_state_fatal(),
+                    (char*)"scheduler returned after exit (zombie task)");
 }
 [[noreturn]] void kthread_self_blocked_cppenter(x64_standard_context_v2* context)
 {
@@ -314,6 +318,8 @@ extern "C" void resched(x64_standard_context_v2 *frame)
             panic_with_kurd(context, make_kthreads_set_state_fatal());
     }
     scheduler.next_task_with_routine();
+    panic_with_kurd(context, make_kthreads_set_state_fatal(),
+                    (char*)"scheduler returned after block (blocked task)");
 }
 ckurd wakeup_thread(uint64_t tid, bool front_insert){
     interrupt_guard g;
@@ -380,6 +386,8 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
     }
     
     scheduler->next_task_with_routine();
+    panic_with_kurd(context, make_kthreads_set_state_fatal(),
+                    (char*)"scheduler returned after sleep (blocked task)");
 }
 // ── 指针版 block_if_equal（调用号 7，唯一的阻塞入口）──────────────────
 // arg0 直接是等待队列本体（Ktemplats::locked_list<task*>*）：无全局容器、
