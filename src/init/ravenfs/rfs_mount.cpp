@@ -467,12 +467,18 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
     }
 
     /* ── 块组（W4 换芯，2026-11-18）：单分片、位图全量常驻 ──
-     * meta_floor_ 是**不可搬迁**结构的硬下界：inode 平面物理上界 /
-     * root dentry 叶（2 块）/ 块 0 的 SB 区。fr 快照区不钉进来（可搬迁，
-     * 由位图标 used 保护）。data_start_ 只是扫描起点；越界守卫在 blk_alloc。 */
-    meta_floor_ = g.inode_plane_end;
-    if (meta_floor_ < g.root_dentry_blk + 2) meta_floor_ = g.root_dentry_blk + 2;
-    if (meta_floor_ < 1) meta_floor_ = 1;
+     * 位图是块归属的唯一权威（D4）：inode 片 / fr 快照区 / 根 dentry 的当前
+     * 占用都由位图 used 保护，旧位置释放后可以被复用。
+     *
+     * ── D4/W5 拍板（设计方 2026-11-18）：meta_floor_ = 1，只保块 0 SB 区 ──
+     * 曾取 max(root_dentry_blk + 2, 1)，前提是「根 dentry 恒在低地址」——但根树
+     * 一增长/建新根就搬家（trimmed w3 建新根到 7078、w75 1024 文件后到 74），
+     * 重挂载后 floor 跳到中高地址，位图明明说 [67, floor) 空闲，best-fit 落
+     * 下去就被越界守卫按「位图漏标」打成 RC_ERR_STATE，整个分配器瘫痪。
+     * 这与 D4「位图是块归属的唯一权威」直接冲突：根 dentry 的块在被分配的
+     * 当一刻就已标 used，由位图覆盖；下面 §5.4 断言第 ③ 条补上逐块证明。
+     * 落点守卫因此只剩「块 0（SB）+ 位图区」两头，地址无关，不随根搬家漂移。 */
+    meta_floor_ = 1;
     data_start_ = meta_floor_;
     data_end_   = g.bitmap_start;
     if (data_start_ >= data_end_) return fail(RC_ERR_STATE);
@@ -488,6 +494,70 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
         if (brc != RC_OK) return fail(brc);
     }
 
+    /* ── D4 §5.4 安全断言：位图权威不能变成「踩元数据」──
+     * 分配下界只保块 0（拍板 2026-11-18：floor 不再含根 dentry 地址区间——根会
+     * 搬家，地址 floor 必然漂移），所以必须在挂载时证明：
+     *   ① inode 平面每条 extent 的物理块；
+     *   ② 当前 fr 快照区占用的块；
+     *   ③ 根 dentry 叶（root_dentry_blk 起 2 块）；
+     * 在盘面位图里都是 used。否则分配器会把它们当空闲发出去，写路径直接
+     * 覆盖元数据。校验失败 = 脏卷/漏标，拒绝挂载（RC_ERR_STATE），不猜不修。
+     * 直接读常驻位图（此时单线程、group 刚建好，位图与树同源）。 */
+    {
+        auto find_free_bit = [this](uint64_t base, uint64_t len,
+                                    uint64_t* out) -> bool {
+            for (uint64_t i = 0; i < len; ++i) {
+                const uint64_t b = base + i;
+                if (b >= g.total_blocks) { *out = b; return true; }
+                if ((bitmap_[b >> 3] & (uint8_t)(1u << (b & 7))) == 0) {
+                    *out = b;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (uint32_t i = 0; i < inode_plane_.extent_count(); ++i) {
+            const ip_extent* e = inode_plane_.extent_at(i);
+            if (e == nullptr) continue;
+            uint64_t bad = 0;
+            if (find_free_bit(e->phys, e->length, &bad)) {
+                rfs_log(env, LOG_LEVEL_ERROR,
+                        "ravenfs: inode extent bitmap under-marked phys=%lu "
+                        "len=%lu free_bit=%lu (extent #%u) — refuse mount",
+                        (unsigned long)e->phys, (unsigned long)e->length,
+                        (unsigned long)bad, (unsigned)i);
+                return fail(RC_ERR_STATE);
+            }
+        }
+
+        const uint64_t fr_base = fr_alloc_.region_base();
+        const uint64_t fr_blocks = fr_alloc_.region_blocks();
+        if (fr_base != 0 && fr_blocks != 0) {
+            uint64_t bad = 0;
+            if (find_free_bit(fr_base, fr_blocks, &bad)) {
+                rfs_log(env, LOG_LEVEL_ERROR,
+                        "ravenfs: fr snapshot bitmap under-marked base=%lu "
+                        "blocks=%lu free_bit=%lu — refuse mount",
+                        (unsigned long)fr_base, (unsigned long)fr_blocks,
+                        (unsigned long)bad);
+                return fail(RC_ERR_STATE);
+            }
+        }
+
+        /* ③ 根 dentry 叶（2 块）。它原来由地址 floor（root+2）保护，拍板后归
+         * 位图权威——根会搬家，地址区间不可作判据，这里逐块证明盘面已标 used。 */
+        {
+            uint64_t bad = 0;
+            if (find_free_bit(g.root_dentry_blk, 2, &bad)) {
+                rfs_log(env, LOG_LEVEL_ERROR,
+                        "ravenfs: root dentry bitmap under-marked root=%lu "
+                        "free_bit=%lu — refuse mount",
+                        (unsigned long)g.root_dentry_blk, (unsigned long)bad);
+                return fail(RC_ERR_STATE);
+            }
+        }
+    }
     mounted = true;
     *res = RC_OK;
 
@@ -557,7 +627,9 @@ void mount::shutdown()
     if (mounted) (void)write_lifecycle(false);
     inode_plane_.shutdown();
     name_plane_.shutdown();
-    if (bitmap_ != nullptr) (void)blk_bitmap_flush();
+    /* 位图只在**成功挂载过**的会话结束时回写：boot 失败路径上盘面没有被
+     * 改过（失败前不做任何块分配），写回只会多一次无谓 I/O。 */
+    if (mounted && bitmap_ != nullptr) (void)blk_bitmap_flush();
     blocks_.shutdown();
     if (bitmap_ != nullptr) {
         const heap_env_t* h = heap();

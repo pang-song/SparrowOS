@@ -352,12 +352,13 @@ struct mount {
     RavenSuperblock sb{};
 
     /**
-     * 环境装配（借入；nullptr = 迁移期的旧路径）。
+     * 环境装配（借入；nullptr = 未注入，boot 会在需要堆时拒绝挂载）。
      * 由 ravenfs_entity_t 构造函数校验后转交，生命周期与本挂载相同。
      */
     const rfs_env_t* env = nullptr;
 
-    /// 堆能力视图：env 未注入时为 nullptr，核心据此退回链接期 operator new。
+    /// 堆能力视图：env 未注入时为 nullptr。块分配器的位图常驻需要它，
+    /// boot 会因此返回 RC_ERR_STATE（不再有 operator new 的迁移期后门）。
     const heap_env_t* heap() const { return (env != nullptr) ? env->heap : nullptr; }
 
     /* ── 分配器内存态（W4：块分配器换芯，2026-11-18）──
@@ -371,15 +372,18 @@ struct mount {
      * → slice_count() == 1。trimmed 是单线程世界，不做多核分片路由。
      *
      * 可分配区域 [data_start_, data_end_)：
-     *   · meta_floor_ = max(inode_plane_end, root_dentry_blk + 2, 1)
-     *     —— **不可搬迁**结构的硬下界；低于它的块即使位图漏标也绝不外发；
+     *   · meta_floor_ = 1（设计方拍板 2026-11-18）——只含**块 0 的 SB 区**。
+     *     不再钉任何地址区间：inode 平面（D4）与根 dentry（W5 追加拍板）的
+     *     当前占用都由位图 used 保护 + boot §5.4 三条断言逐块证明。根树增长
+     *     会搬家（w3/w75 实测），地址 floor 必然漂移，钉上去轻则丢空间、
+     *     重则 best-fit 落到 floor 之下被守卫打成 STATE（分配器瘫痪）。
      *   · data_end_ = bitmap_start（位图区起点，开区间）。
-     *   · 位图里 [0, meta_floor) 正常应恒为 used；blk_alloc 的越界守卫是
-     *     防「位图漏标踩元数据」的最后一道闸（命中 = 回滚 + RC_ERR_STATE）。
+     *   · blk_alloc 的落点守卫只剩两头：落进 [0, floor) 或 ≥ data_end = 位图
+     *     漏标（命中 = 回滚树 + RC_ERR_STATE）。
      */
     uint8_t* bitmap_ = nullptr;             ///< 常驻；4K 对齐；大小 = bitmap_blocks × 4K
     uint64_t bitmap_bytes_ = 0;
-    uint64_t meta_floor_ = 0;               ///< = max(inode_plane_end, root_dentry_blk + 2, 1)
+    uint64_t meta_floor_ = 0;               ///< = 1（拍板 2026-11-18：只保块 0 SB 区；根 dentry 归 §5.4 断言③）
     uint64_t data_start_ = 0;               ///< = meta_floor_
     uint64_t data_end_   = 0;               ///< = g.bitmap_start
     uint64_t blk_free_overlap_ = 0;         ///< 幂等释放吞掉的重叠次数（诊断）

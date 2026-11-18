@@ -679,15 +679,36 @@ min_slice_bits = 32768          /* 一个位图块 */
 不做多核 preferred 路由；`blk_group` 的 try_lock/换片逻辑在单分片下退化为
 「拿 1 把片锁」——锁实现仍按世界链接（init/panic = noop，kernel = kmutex）。
 
-### 6.5.4 `block 0..meta_floor` 防呆
+### 6.5.4 `block 0..meta_floor` 防呆 + D4 安全断言
 
-`meta_floor_ = max(inode_plane_end, root_dentry_blk + 2, 1)` 是**不可搬迁**
-结构的硬下界；`data_start_ = meta_floor_`，`data_end_ = bitmap_start`。
-mkfs v2.0 会把 `[0, META_END)`、位图区自身、尾垫都标 used，因此正常卷上
-`[0, meta_floor)` 位图恒 1。即便如此，`blk_alloc` / `blk_alloc_soft` /
-`blk_occupy_tail` 仍在成功后复核落点：出界 = 位图漏标 → `free_run` 回滚树、
-位图不动、返回 `RC_ERR_STATE`。这是「盘面病态绝不放行去踩元数据」的最后
-一道闸，不给自动修复。
+`meta_floor_ = 1`（**设计方拍板 2026-11-18**，覆盖 draft 初版的
+`max(root_dentry_blk + 2, 1)`）：只保**块 0 的 SB 区**，不钉任何地址区间。
+演进脉络（三次收窄，都是「位图权威」压过「地址区间」）：
+
+1. 旧值 `max(inode_plane_end, root_dentry+2, 1)` —— D4 根因（tree 态卷物理
+   上界把可分配区钉在盘尾，32 GiB frag 盘实测只认 16.2 MiB）；
+2. W4 初版去掉 `inode_plane_end`、保留 `root_dentry+2` —— 前提是「根 dentry
+   恒在低地址」。**宿主自测打脸**：根树增长/建新根就搬家（trimmed w3 建新根
+   到 7078、w75 1024 文件后到 74），重挂载后 floor 跳到中高地址，位图明明说
+   `[67, floor)` 空闲，best-fit 落下去就被守卫按「位图漏标」打成
+   `RC_ERR_STATE` —— 整个分配器瘫痪（比丢空间更糟，w3c/w75 全套级联失败）；
+3. 现值 `1`：根 dentry 的块在被分配的当一刻就已标 used，位图本来就覆盖它，
+   地址区间只是冗余且会漂移的第二道账。`data_start_ = meta_floor_`，
+   `data_end_ = bitmap_start`。
+
+位图是块归属的唯一权威：inode 片 / fr 快照区 / 根 dentry 的**当前**占用由
+位图 used 保护，旧位置释放后可以被复用（这是 D4 修复的前提）。因此 boot
+末尾必须做 §5.4 的**三条**断言（**拒绝挂载，不自动修盘**）：
+
+1. inode 平面每条 extent 的物理块在位图里都是 used；
+2. 当前 fr 快照区占用的块在位图里都是 used；
+3. 根 dentry 叶（`root_dentry_blk` 起 2 块）在位图里都是 used
+   （接替被拍掉的地址 floor 保护，2026-11-18 追加）。
+
+`blk_alloc` / `blk_alloc_soft` / `blk_occupy_tail` 成功后还会复核落点
+（`[meta_floor_, data_end)`）：出界 = 位图漏标 → `free_run` 回滚树、位图
+不动、返回 `RC_ERR_STATE`，作为最后一道闸（floor=1 后实际只剩「块 0 +
+位图区」两头，地址无关）。
 
 ### 6.5.5 幂等释放与 overlap 计数
 
@@ -786,7 +807,7 @@ rfs_kshell_module，放进去就是「no-op + kmutex」两份定义。漏了实�
 | W3 | fr：主 owning（by base，heap 节点）+ 副侵入（by size）；幂等释放 / 不合并 / OOM 原子失败（已交付宿主核心；存储层 load/sync 接线待做） | `fr_space` ~280 行 | ◐ |
 | W3.5 | extent 树：`upper_bound_by` + heap 节点 + `locate`/`grow`（已交付宿主核心；iplane 落盘接线待做） | `rfs_extent_tree` ~110 行 | ◐ |
 | W4 | 块组 `mgr_slice_t` + router：主 owning + 副侵入、片数组由 heap 申请（**已完成**：宿主核心 + mount 接线，替换窗口位图实现，见 §6.5） | `blk_slice`+`blk_group` ~560 行 | ✅ |
-| W5 | D4：`meta_floor_` 只保 `root_dentry_blk + 2`，位图权威 | 改 ~20 行 | 0.5 d |
+| W5 | D4：`meta_floor_` = **1**（只保块 0 SB 区；拍板 2026-11-18 覆盖初版 root+2——根会搬家，钉地址区间会把 best-fit 打成 STATE 瘫痪），位图权威 + §5.4 **三条**断言（含根 dentry）（**已完成**，随 W4 换芯 + 宿主自测回归） | `rfs_mount.cpp` boot | ✅ |
 | W6 | D3：上限 `bitmap_start / 2` + 下标数组 heapsort 查物理重叠 | ~50 行 | 0.5 d |
 | W7 | D5（本文件顺带登记）：fr 装载/分配/查含去线性扫描 | 随 W3 | — |
 | W8 | 宿主自测 + 并发/真实镜像靶场（**已完成**，§4.5）+ kshell 走查（待接线） | 3 个测试 TU | ◐ |

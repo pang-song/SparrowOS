@@ -212,6 +212,11 @@ int main(int argc, char** argv)
 
     rfs::mount::space_info sp{};
     check(m.space_scan(&sp) == RC_OK, "space_scan");
+    /* D4/W5 回归钉（设计方拍板 2026-11-18）：floor 只保块 0 SB 区（=1），
+     * 绝不再按地址钉任何区间——inode_plane_end（D4）与 root_dentry+2（根会
+     * 搬家，w3/w75 实测：钉上去 best-fit 落到 floor 下 → STATE 瘫痪）都不行。 */
+    check(m.meta_floor_ == 1, "meta_floor == 1（只保块 0 SB 区）",
+          m.meta_floor_, 1);
     check(sp.data_start == m.meta_floor_ && sp.data_end == m.g.bitmap_start,
           "space_scan 区间 = [meta_floor, bitmap_start)", sp.data_start, sp.data_end);
     check(sp.free_blocks == m_free, "space_scan free_blocks == 位图模型",
@@ -342,8 +347,6 @@ int main(int argc, char** argv)
         }
     }
 
-    const rfs::mount::space_info sp_before = sp;
-    (void)sp_before;
     rfs::mount::space_info sp_now{};
     check(m.space_scan(&sp_now) == RC_OK, "卸载前 space_scan");
     const uint64_t overlap_total = m.blk_free_overlap_;
