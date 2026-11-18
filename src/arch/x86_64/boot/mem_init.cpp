@@ -156,6 +156,10 @@ static KURD_t remap_hdstacks(const vm_interval& hd)
         .access          = hd.access,
         .committed_full  = true,
         .is_vaddr_alloced = false,
+        // 这块领地由 VM 表直接登记（非地址空间管理器分配），按 VM_DESC 的约定
+        // is_out_bound_protective 只在 is_vaddr_alloced=1 时有意义，此处恒为 0。
+        // 显式写出而非留空：聚合初始化缺项会触发 -Wmissing-field-initializers。
+        .is_out_bound_protective = false,
     };
     if (kspace_vm_table->insert(territory) != OS_SUCCESS) return placeholder_fail();
 
@@ -363,10 +367,14 @@ KURD_t mem_init(){
     {
     const asset_table_entry*fpa_bitmap=g_asset_table->read(asset_names::fpa_bitmaps);
     movable_file_entry_t*fpa_pinterval=(movable_file_entry_t*)fpa_bitmap->data;
+    // access 显式写出（通常用不上）：FreePagesAllocator::Init 只取 vbase()/byte_cnt()
+    // 定位位图池，权限位不参与；留空会触发 -Wmissing-field-initializers，且零值
+    // pgaccess 等于"不可读不可写 UC"，容易被误读成有意的权限设置。
     vm_interval fpa_vinterval={
         .vpn=PHYACC_VA(fpa_pinterval->base_ppn<<12)>>12,
         .ppn=fpa_pinterval->base_ppn,
-        .npages=align_up(fpa_pinterval->size,0x1000)>>12
+        .npages=align_up(fpa_pinterval->size,0x1000)>>12,
+        .access=pgaccess{}
     };
     bsp_init_kurd=FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT,&fpa_vinterval);
     if(error_kurd(bsp_init_kurd)){

@@ -145,11 +145,20 @@ bool is_addr_kernel_address(void *addr)
 }
 int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval interval)
 {
+    // 权限位与三个标志位显式写出，不留空：
+    //   · 下游 vm_interval_to_pages_info(result, VM_DESC) 只读 start/end/phys_start，
+    //     下面这些字段一次都不参与运算；
+    //   · 但"省略即补零"会触发 -Wmissing-field-initializers，而零值 pgaccess 恰好
+    //     等于「内核不可读不可写 UC 页」——留空会让人误以为那是一处有意的权限配置。
     VM_DESC tmp = {
         .start = interval.vbase(),
         .end = interval.vbase() + interval.byte_cnt(),
         .map_type = VM_DESC::MAP_NONE,
         .phys_start = interval.pbase(),
+        .access = pgaccess{},
+        .committed_full = false,
+        .is_vaddr_alloced = false,
+        .is_out_bound_protective = false,
     };
     return vm_interval_to_pages_info(result, tmp);
 }
