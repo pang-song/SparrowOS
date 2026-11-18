@@ -2,22 +2,24 @@
  * rfs_alloc_core_test.cpp — fs_allocator 翻译的宿主单测（-DUSER_MODE）
  *
  * 被测：src/init/ravenfs/rfs_alloc_core.cpp
- *   ① rfs_elem_region（bump / 对齐 / 耗尽）
- *   ② fr_space（主从侵入树：best-fit / 幂等释放 / 不合并 / 装载拒绝 / 池空原子失败）
- *   ③ rfs_extent_tree（RBTree + upper_bound_by + 节点池 + find_cover）
- *   ④ blk_slice（mgr_slice_t：best-fit 头部下挖 / 对齐 / 融合 / soft_occupy / 池空）
+ *   ① heap_env_t 注入（对齐 / 计数 / 第 N 次分配失败）
+ *   ② fr_space（主树 owning/dynamic + 副树侵入：best-fit / 幂等释放 / 不合并 /
+ *      装载拒绝 / OOM 原子失败）
+ *   ③ rfs_extent_tree（RBTree + upper_bound_by + heap 节点 + find_cover）
+ *   ④ blk_slice（mgr_slice_t：best-fit 头部下挖 / 对齐 / 融合 / soft_occupy / OOM）
  *   ⑤ blk_group（片数推导 / per-CPU preferred / 跨片释放 / 跨片锚定）
  *   ⑥ inode_space（fr + extent + locate + grow；增片失败回滚）
  *
  * 判据：每个原语都与「朴素参考模型」逐操作对拍；随机差分 + 边界 + 故障注入。
  * ASAN+UBSAN 必开。编译：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
- *       -DUSER_MODE -I src/include src/tests/rfs_alloc_core_test.cpp \
+ *       -DUSER_MODE -I src/include -I ../ravenfs/include \
+ *       src/tests/rfs_alloc_core_test.cpp \
  *       src/init/ravenfs/rfs_alloc_core.cpp -o /tmp/opencode/rfs_alloc_core_test
  * 运行：/tmp/opencode/rfs_alloc_core_test [seed]
  *
  * 通过标志：
- *   ##REGION_PASS## ##FR_PASS## ##EXT_PASS## ##BLK_PASS## ##GROUP_PASS##
+ *   ##HEAP_PASS## ##FR_PASS## ##EXT_PASS## ##BLK_PASS## ##GROUP_PASS##
  *   ##INODE_PASS## ##ALL_PASS##
  */
 #include <cstdint>
@@ -63,37 +65,96 @@ static uint64_t rng_next()
 static uint64_t rng_below(uint64_t b) { return b ? (rng_next() % b) : 0; }
 
 /* ══════════════════════════════════════════════════════════════════════
- * ① rfs_elem_region
+ * ① 宿主 heap_env_t：malloc 后端 + 第 N 次分配失败注入
  * ══════════════════════════════════════════════════════════════════════ */
-static void test_region()
+struct host_heap {
+    uint64_t allocs = 0;
+    uint64_t frees = 0;
+    uint64_t fail_after = ~0ULL;   /* allocs >= fail_after → 返回 NULL */
+    uint64_t fail_once_at = ~0ULL; /* 恰好这一次分配返回 NULL（模拟瞬时 OOM） */
+    uint64_t live = 0;
+};
+
+static uint64_t round_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+
+static void* host_alloc(void* ctx, uint64_t size)
 {
-    alignas(4096) static uint8_t page[4096];
-    rfs::rfs_elem_region h;
-    h.attach(page, sizeof(page));
-    CHECK_EQ(h.capacity(), sizeof(page));
-    CHECK_EQ(h.used(), 0);
+    host_heap* h = static_cast<host_heap*>(ctx);
+    if (h->allocs >= h->fail_after) return nullptr;
+    if (h->allocs == h->fail_once_at) { h->fail_once_at = ~0ULL; return nullptr; }
+    void* p = std::malloc(size);
+    if (p != nullptr) { ++h->allocs; ++h->live; }
+    return p;
+}
 
-    void* a = h.alloc(1, 8);
-    CHECK(a == page);
-    void* b = h.alloc(1, 8);
-    CHECK(b == page + 8);
-    void* c = h.alloc(8, 64);
-    CHECK(reinterpret_cast<uintptr_t>(c) % 64 == 0);
-    CHECK_EQ(reinterpret_cast<uintptr_t>(c), reinterpret_cast<uintptr_t>(page + 64));
+static void* host_calloc(void* ctx, uint64_t size)
+{
+    host_heap* h = static_cast<host_heap*>(ctx);
+    if (h->allocs >= h->fail_after) return nullptr;
+    if (h->allocs == h->fail_once_at) { h->fail_once_at = ~0ULL; return nullptr; }
+    void* p = std::calloc(1, size);
+    if (p != nullptr) { ++h->allocs; ++h->live; }
+    return p;
+}
 
-    std::memset(page, 0, sizeof(page));
-    rfs::rfs_elem_region h2;
-    h2.attach(page, 128);
-    CHECK(h2.alloc(120, 8) == page);
-    CHECK(h2.alloc(16, 8) == nullptr);          /* 不够：nullptr */
-    CHECK(h2.alloc(0, 8) == nullptr);
-    CHECK(h2.alloc(8, 3) == nullptr);           /* 非 2 幂对齐 */
-    CHECK_EQ(h2.used(), 120);
+static void* host_alloc_alignlog2(void* ctx, uint64_t size, uint8_t log2)
+{
+    host_heap* h = static_cast<host_heap*>(ctx);
+    if (h->allocs >= h->fail_after) return nullptr;
+    if (h->allocs == h->fail_once_at) { h->fail_once_at = ~0ULL; return nullptr; }
+    const uint64_t align = 1ULL << log2;
+    void* p = std::aligned_alloc(align, round_up(size, align));
+    if (p != nullptr) { ++h->allocs; ++h->live; }
+    return p;
+}
 
-    h2.attach(nullptr, 0);
-    CHECK(h2.alloc(1, 8) == nullptr);
+static void* host_calloc_alignlog2(void* ctx, uint64_t size, uint8_t log2)
+{
+    void* p = host_alloc_alignlog2(ctx, size, log2);
+    if (p != nullptr) std::memset(p, 0, size);
+    return p;
+}
 
-    std::printf("##REGION_PASS##\n");
+static void host_free(void* ctx, void* p)
+{
+    if (p == nullptr) return;
+    host_heap* h = static_cast<host_heap*>(ctx);
+    ++h->frees;
+    if (h->live != 0) --h->live;
+    std::free(p);
+}
+
+static heap_env_t make_heap(host_heap& h)
+{
+    heap_env_t e{};
+    e.ctx = &h;
+    e.alloc = host_alloc;
+    e.calloc = host_calloc;
+    e.alloc_alignlog2 = host_alloc_alignlog2;
+    e.calloc_alignlog2 = host_calloc_alignlog2;
+    e.free = host_free;
+    return e;
+}
+
+static void test_heap()
+{
+    host_heap h;
+    heap_env_t e = make_heap(h);
+
+    void* p = e.alloc_alignlog2(e.ctx, 1, 9);           /* 512B 对齐 */
+    CHECK(p != nullptr);
+    CHECK_EQ(reinterpret_cast<uintptr_t>(p) % 512, 0);
+    e.free(e.ctx, p);
+    CHECK_EQ(h.allocs, 1);
+    CHECK_EQ(h.frees, 1);
+    CHECK_EQ(h.live, 0);
+
+    /* 第 N 次分配失败：可回滚的 nullptr */
+    h.fail_after = h.allocs;
+    CHECK(e.alloc(e.ctx, 16) == nullptr);
+    CHECK(h.live == 0);
+
+    std::printf("##HEAP_PASS##\n");
     std::fflush(stdout);
 }
 
@@ -167,15 +228,14 @@ static void fr_compare(const rfs::fr_space& fr, const fr_model& m, uint64_t line
 
 static void test_fr()
 {
-    alignas(4096) static uint8_t region_mem[8 << 20];
-    rfs::rfs_elem_region region;
-    region.attach(region_mem, sizeof(region_mem));
+    host_heap hh;
+    heap_env_t heap = make_heap(hh);
 
     /* ── 装载 + 拒绝负例 ── */
     {
         rfs::fr_space fr;
         const rfs::rfs_fr_range good[] = {{1, 10}, {20, 5}, {31, 2}};
-        CHECK_EQ(fr.init({good, 3, 100, 8}, &region), RC_OK);
+        CHECK_EQ(fr.init({good, 3, 100}, &heap), RC_OK);
         CHECK_EQ(fr.entry_count(), 3);
         CHECK_EQ(fr.free_count(), 17);
         CHECK(fr.contains(1) && fr.contains(10) && fr.contains(20) && fr.contains(32));
@@ -183,29 +243,33 @@ static void test_fr()
         CHECK(fr.check());
 
         const rfs::rfs_fr_range bad0[] = {{0, 5}};
-        CHECK_EQ(fr.init({bad0, 1, 100, 4}, &region), RC_ERR_STATE);
+        CHECK_EQ(fr.init({bad0, 1, 100}, &heap), RC_ERR_STATE);
         CHECK_EQ(fr.entry_count(), 0);
         const rfs::rfs_fr_range bad_range[] = {{95, 6}};
-        CHECK_EQ(fr.init({bad_range, 1, 100, 4}, &region), RC_ERR_STATE);
+        CHECK_EQ(fr.init({bad_range, 1, 100}, &heap), RC_ERR_STATE);
         const rfs::rfs_fr_range overlap[] = {{1, 10}, {5, 3}};
-        CHECK_EQ(fr.init({overlap, 2, 100, 4}, &region), RC_ERR_STATE);
+        CHECK_EQ(fr.init({overlap, 2, 100}, &heap), RC_ERR_STATE);
         const rfs::rfs_fr_range adj[] = {{10, 5}, {15, 5}};      /* 邻接合法 */
-        CHECK_EQ(fr.init({adj, 2, 100, 4}, &region), RC_OK);
+        CHECK_EQ(fr.init({adj, 2, 100}, &heap), RC_OK);
         CHECK_EQ(fr.entry_count(), 2);
         const rfs::rfs_fr_range zero[] = {{1, 0}, {5, 2}};
-        CHECK_EQ(fr.init({zero, 2, 100, 4}, &region), RC_OK);
+        CHECK_EQ(fr.init({zero, 2, 100}, &heap), RC_OK);
         CHECK_EQ(fr.entry_count(), 1);
     }
 
-    /* ── 池空：free_inode 必须原子失败 ── */
+    /* ── OOM：free_inode 必须原子失败（heap 不再给节点） ── */
     {
         rfs::fr_space fr;
-        CHECK_EQ(fr.init({nullptr, 0, 100, 0}, &region), RC_OK);
+        CHECK_EQ(fr.init({nullptr, 0, 100}, &heap), RC_OK);
         uint64_t ino = 0;
         CHECK_EQ(fr.alloc(&ino), RC_ERR_NO_INODE);
-        CHECK_EQ(fr.free_inode(1), RC_ERR_STATE);
+
+        const uint64_t stop = hh.allocs;
+        hh.fail_after = stop;
+        CHECK_EQ(fr.free_inode(1), RC_ERR_STATE);       /* 备不出节点 */
         CHECK_EQ(fr.entry_count(), 0);
         CHECK(fr.check());
+        hh.fail_after = ~0ULL;
     }
 
     /* ── 随机差分（30 万 op）── */
@@ -213,7 +277,7 @@ static void test_fr()
         rfs::fr_space fr;
         const uint64_t total = 20000;
         const rfs::rfs_fr_range init[] = {{1, 19999}};
-        CHECK_EQ(fr.init({init, 1, total, 20000}, &region), RC_OK);
+        CHECK_EQ(fr.init({init, 1, total}, &heap), RC_OK);
 
         fr_model m;
         m.total = total;
@@ -246,9 +310,14 @@ static void test_fr()
             if ((op & 0x3FF) == 0) fr_compare(fr, m, op);
         }
         fr_compare(fr, m, 0xFFFFFFFF);
-        std::printf("##FR_STATE## alloc=%llu free=%llu idem=%llu entries=%llu\n",
+        std::printf("##FR_STATE## alloc=%llu free=%llu idem=%llu entries=%llu "
+                    "nodes=%llu spare=%llu peak=%llu heap_allocs=%llu\n",
                     (unsigned long long)n_alloc, (unsigned long long)n_free,
-                    (unsigned long long)n_idem, (unsigned long long)fr.entry_count());
+                    (unsigned long long)n_idem, (unsigned long long)fr.entry_count(),
+                    (unsigned long long)fr.node_live(),
+                    (unsigned long long)fr.node_spare(),
+                    (unsigned long long)fr.node_peak(),
+                    (unsigned long long)hh.allocs);
     }
 
     std::printf("##FR_PASS##\n");
@@ -260,17 +329,17 @@ static void test_fr()
  * ══════════════════════════════════════════════════════════════════════ */
 static void test_extent()
 {
-    alignas(4096) static uint8_t mem[8 << 20];
-    rfs::rfs_elem_region region;
-    region.attach(mem, sizeof(mem));
+    host_heap hh;
+    heap_env_t heap = make_heap(hh);
 
-    /* 池容量 = 条目数：装满是刻意边界；grow 追加必然失败。 */
+    /* 先证明 OOM 原子失败：只允许 3 个节点，第 4 条 insert 必失败。 */
     rfs::rfs_extent_tree t;
-    CHECK_EQ(t.init(&region, 3), RC_OK);
+    CHECK_EQ(t.init(&heap), RC_OK);
+    hh.fail_after = hh.allocs + 3;
     CHECK(t.insert({0, 100, 8}));
     CHECK(t.insert({8, 200, 16}));
     CHECK(t.insert({24, 400, 8}));
-    CHECK(t.insert({32, 500, 8}) == false);          /* 池空：树不动 */
+    CHECK(t.insert({32, 500, 8}) == false);          /* OOM：树不动 */
     CHECK_EQ(t.in_use(), 3);
     CHECK_EQ(t.find_cover(0)->phys, 100);
     CHECK_EQ(t.find_cover(7)->phys, 100);
@@ -281,7 +350,8 @@ static void test_extent()
     CHECK(t.find_cover(32) == nullptr);
     CHECK(t.find_cover(999) == nullptr);
     CHECK_EQ(t.erase({8, 200, 16}), true);
-    CHECK(t.insert({8, 900, 16}));                   /* 节点回池后重用 */
+    hh.fail_after = ~0ULL;
+    CHECK(t.insert({8, 900, 16}));                   /* 删除后重新分配仍可插入（heap 正常时） */
     CHECK_EQ(t.find_cover(8)->phys, 900);
     t.clear();
     CHECK_EQ(t.in_use(), 0);
@@ -381,9 +451,8 @@ static void slice_compare(const rfs::blk_slice& s, const bitmap_model& m,
 
 static void test_blk_slice()
 {
-    alignas(4096) static uint8_t mem[32 << 20];
-    rfs::rfs_elem_region region;
-    region.attach(mem, sizeof(mem));
+    host_heap hh;
+    heap_env_t heap = make_heap(hh);
 
     const uint64_t bits = 32768;             /* 1 个位图块 */
     alignas(4096) static uint8_t bmp[4096];
@@ -402,7 +471,7 @@ static void test_blk_slice()
     std::memcpy(bmp, m.bits.data(), sizeof(bmp));
 
     rfs::blk_slice s;
-    CHECK_EQ(s.init({bmp, 0, bits, 32768}, &region), RC_OK);
+    CHECK_EQ(s.init({bmp, 0, bits}, &heap), RC_OK);
     CHECK_EQ(s.free_count(), [&] { uint64_t x = 0; for (auto& r : m.free_runs()) x += r.len; return x; }());
     CHECK(s.check());
     slice_compare(s, m, 0, bits, 1);
@@ -489,12 +558,12 @@ static void test_blk_slice()
     s.shutdown();
     CHECK(!s.workable());
 
-    /* ── 整片占用 + 容量：free_interval 首次插入需要池 ── */
+    /* ── 整片占用：free_interval 首次插入向 heap 要节点 ── */
     {
         static uint8_t full[4096];
         std::memset(full, 0xFF, sizeof(full));
         rfs::blk_slice f;
-        CHECK_EQ(f.init({full, 0, 32768, 16}, &region), RC_OK);
+        CHECK_EQ(f.init({full, 0, 32768}, &heap), RC_OK);
         CHECK_EQ(f.free_count(), 0);
         CHECK_EQ(f.free_interval(100, 4), RC_OK);
         CHECK_EQ(f.free_count(), 4);
@@ -502,35 +571,41 @@ static void test_blk_slice()
         CHECK_EQ(f.alloc_hard(0, 4, &out), RC_OK);
         CHECK_EQ(out, 100);
 
-        /* 容量 0：free_interval 必须原子失败 */
+        /* OOM：free_interval 必须原子失败（树一位不动） */
         rfs::blk_slice z;
-        CHECK_EQ(z.init({full, 0, 32768, 0}, &region), RC_OK);
+        CHECK_EQ(z.init({full, 0, 32768}, &heap), RC_OK);
         CHECK_EQ(z.free_count(), 0);
+        const uint64_t stop = hh.allocs;
+        hh.fail_after = stop;
         CHECK_EQ(z.free_interval(100, 4), RC_ERR_STATE);
         CHECK_EQ(z.free_count(), 0);
         CHECK(z.check());
+        hh.fail_after = ~0ULL;
     }
 
-    /* ── 元素池耗尽：需要劈两段时没有 spare → RC_ERR_STATE，树不动 ── */
+    /* ── 切两段时备不出 spare → RC_ERR_STATE，树不动 ── */
     {
         static uint8_t hole[4096];
         std::memset(hole, 0xFF, sizeof(hole));
         for (uint64_t i = 1; i < 8; ++i) hole[i >> 3] &= (uint8_t)~(1u << (i & 7));
         /* 位 0 占用、[1,8) 是唯一空闲 run（len 7）。 */
         rfs::blk_slice e;
-        CHECK_EQ(e.init({hole, 0, 32768, 1}, &region), RC_OK);
+        CHECK_EQ(e.init({hole, 0, 32768}, &heap), RC_OK);
         CHECK_EQ(e.free_count(), 7);
         /* alloc 2 块、2 块对齐 → s=2，左余 [1,1)、右余 [4,4) 需要 spare；
-         * 容量 1 的元素已在树里 → 池空：RC_ERR_STATE 且树不动。 */
+         * 此时 heap 不给节点 → 先备后用的 prepare 失败：RC_ERR_STATE 且树不动。 */
         uint64_t got = 0;
+        const uint64_t stop = hh.allocs;
+        hh.fail_after = stop;
         CHECK_EQ(e.alloc_hard(1, 2, &got), RC_ERR_STATE);
         CHECK_EQ(e.free_count(), 7);
         CHECK(e.check());
+        hh.fail_after = ~0ULL;
 
         rfs::blk_slice e2;
-        CHECK_EQ(e2.init({hole, 0, 32768, 2}, &region), RC_OK);
+        CHECK_EQ(e2.init({hole, 0, 32768}, &heap), RC_OK);
         const uint64_t before = e2.free_count();
-        CHECK_EQ(e2.alloc_hard(1, 2, &got), RC_OK);        /* 容量 2：成功 */
+        CHECK_EQ(e2.alloc_hard(1, 2, &got), RC_OK);        /* heap 恢复：成功 */
         CHECK_EQ(got, 2);
         CHECK_EQ(e2.free_count(), before - 2);
         CHECK(e2.check());
@@ -559,9 +634,8 @@ static void group_compare(const rfs::blk_group& g, const bitmap_model& m, uint64
 
 static void test_group()
 {
-    alignas(4096) static uint8_t mem[64 << 20];
-    rfs::rfs_elem_region region;
-    region.attach(mem, sizeof(mem));
+    host_heap hh;
+    heap_env_t heap = make_heap(hh);
 
     const uint64_t msb = 32768;
     const uint64_t nbits = msb * 4;           /* 4 片 */
@@ -587,7 +661,7 @@ static void test_group()
 
     rfs::blk_group g;
     CHECK_EQ(g.init({bmp, nbits, 4, msb,
-                     []() -> uint32_t { return 0; }, 8192}, &region), RC_OK);
+                     []() -> uint32_t { return 0; }}, &heap), RC_OK);
     CHECK_EQ(g.slice_count(), 4);
     CHECK_EQ(g.per_slice_bits(), msb);
     CHECK_EQ(g.cpu_slots(), 4);
@@ -692,9 +766,8 @@ static void test_group()
  * ══════════════════════════════════════════════════════════════════════ */
 static void test_inode()
 {
-    alignas(4096) static uint8_t mem[64 << 20];
-    rfs::rfs_elem_region region;
-    region.attach(mem, sizeof(mem));
+    host_heap hh;
+    heap_env_t heap = make_heap(hh);
 
     /* ── 纯只读：3 条 extent + 全空闲 fr ── */
     {
@@ -710,11 +783,9 @@ static void test_inode()
         cfg.extent_count = 3;
         cfg.fr = fr;
         cfg.fr_count = 1;
-        cfg.fr_capacity = 4096;
-        cfg.ext_capacity = 16;
 
         rfs::inode_space ip;
-        CHECK_EQ(ip.init(cfg, &region, nullptr), RC_OK);
+        CHECK_EQ(ip.init(cfg, &heap, nullptr), RC_OK);
         CHECK_EQ(ip.pieces(), 64);
         CHECK_EQ(ip.free_total(), 64 * 32 - 1);
         CHECK_EQ(ip.extent_count(), 3);
@@ -766,7 +837,7 @@ static void test_inode()
         bad.extents = bad_ext;
         bad.extent_count = 2;
         rfs::inode_space ip2;
-        CHECK_EQ(ip2.init(bad, &region, nullptr), RC_ERR_STATE);
+        CHECK_EQ(ip2.init(bad, &heap, nullptr), RC_ERR_STATE);
         CHECK_EQ(ip2.pieces(), 0);
     }
 
@@ -786,7 +857,7 @@ static void test_inode()
 
         rfs::blk_group grp;
         CHECK_EQ(grp.init({bmp, nbits, 1, 32768,
-                           []() -> uint32_t { return 0; }, 4096}, &region), RC_OK);
+                           []() -> uint32_t { return 0; }}, &heap), RC_OK);
 
         const rfs::rfs_inode_extent ext[] = {{0, 100, 32}};   /* 16 片 = 512 inode */
         const rfs::rfs_fr_range fr[] = {{1, 16 * 32 - 1}};
@@ -796,12 +867,10 @@ static void test_inode()
         cfg.extent_count = 1;
         cfg.fr = fr;
         cfg.fr_count = 1;
-        cfg.fr_capacity = 4096;
-        cfg.ext_capacity = 8;
         cfg.grow_batch_pieces = 4;
 
         rfs::inode_space ip;
-        CHECK_EQ(ip.init(cfg, &region, &grp), RC_OK);
+        CHECK_EQ(ip.init(cfg, &heap, &grp), RC_OK);
 
         /* 用尽 511 个空闲 inode */
         for (uint64_t k = 1; k < 16 * 32; ++k) {
@@ -854,7 +923,7 @@ static void test_inode()
 
         rfs::blk_group grp;
         CHECK_EQ(grp.init({bmp, nbits, 1, 32768,
-                           []() -> uint32_t { return 0; }, 4096}, &region), RC_OK);
+                           []() -> uint32_t { return 0; }}, &heap), RC_OK);
         const uint64_t free_before = grp.free_total();
 
         const rfs::rfs_inode_extent ext[] = {{0, 100, 2}};    /* 1 片 = 32 inode */
@@ -865,18 +934,23 @@ static void test_inode()
         cfg.extent_count = 1;
         cfg.fr = fr;
         cfg.fr_count = 1;
-        cfg.fr_capacity = 64;
-        cfg.ext_capacity = 1;        /* 节点池只够初始 1 条：grow 追加必失败 */
         cfg.grow_batch_pieces = 1;
 
         rfs::inode_space ip;
-        CHECK_EQ(ip.init(cfg, &region, &grp), RC_OK);
+        CHECK_EQ(ip.init(cfg, &heap, &grp), RC_OK);
         uint64_t ino = 0;
         for (uint64_t k = 1; k < 32; ++k) {
             CHECK_EQ(ip.alloc(&ino), RC_OK);
         }
-        /* 注意：物理上 102 与逻辑尾 2 不相邻 → 必然走「新增 extent」→ 节点池空 */
+        /* 注意：物理上 102 与逻辑尾 2 不相邻 → 必然走「新增 extent」。
+         * 注入 OOM：fr 预取若需要新节点就先放行一次，随后的 extent insert
+         * 向 heap 要节点时失败 → grow 回滚块、fr/pieces/ext 全不动。 */
+        const bool fr_needs_node = (ip.fr_node_spare() == 0);
+        /* 一次性失败：只打掉 extent 那次分配，随后的回滚 free 仍能拿到节点
+         * （持续 OOM 下 free 也失败，是 owning 树的固有权衡）。 */
+        hh.fail_once_at = hh.allocs + (fr_needs_node ? 1 : 0);
         CHECK_EQ(ip.alloc(&ino), RC_ERR_STATE);
+        hh.fail_once_at = ~0ULL;
         CHECK_EQ(ip.pieces(), 1);
         CHECK_EQ(ip.extent_count(), 1);
         CHECK_EQ(grp.free_total(), free_before);          /* 块已退回 */
@@ -897,7 +971,7 @@ int main(int argc, char** argv)
     rng_seed(seed);
     std::printf("seed=0x%llx\n", (unsigned long long)seed);
 
-    test_region();
+    test_heap();
     test_fr();
     test_extent();
     test_blk_slice();

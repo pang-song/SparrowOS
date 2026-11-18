@@ -120,6 +120,8 @@ RavenFS full driver（待接线，先登记预期序）：
     fr_lock_ (write) > extent_lock_ (write)
     fr_lock_ (write) > slice_lock[i] (try 或 lock)
     slice_lock[i] 之间永不嵌套；extent_lock_ 与 slice_lock 永不嵌套
+    fr > extent > slice > heap_env_t（树节点在持锁下向注入 heap 申请）
+    heap 回调内部若加锁（kpoolmemmgr HCB）必须位于最底层，且不得回调 FS
 ```
 
 - 允许「持睡眠锁 → 取短自旋锁」（例如堆内部锁）；禁止反向「持 IF=0 自旋锁 → 取睡眠锁」。

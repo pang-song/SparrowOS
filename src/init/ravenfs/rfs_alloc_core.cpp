@@ -6,15 +6,14 @@
  *   · juvenile_god/fs_allocator_router.cpp （片数推导 / preferred / 定点对）
  *
  * 三条内核化纪律（与 god 的差异全部集中在这里）：
- *   1. 元素来自 HCB 池：需要新元素时**先 take、后动树**；take 失败 = RC_ERR_STATE
- *      且树一位不动。切分/融合的净变化优先复用「已被摘下的元素」。
- *   2. 从树是侵入式（同一元素挂两棵），插入不分配，因此不存在 god 的
- *      「主树成功、从树抛异常」两阶段泄漏窗口。
+ *   1. 主树 owning、副树侵入：一条区间只占一块内存（主树 Node 的 data），
+ *      副树的钩子就在这块 data 里。插入 = 主树先、从树后；删除相反。
+ *   2. 主树节点来自注入的 heap_env_t：insert 真分配、erase 立即归还；
+ *      一次操作要插 n 条就先 prepare(n) 预占待用节点，结束后 trim 归还余量
+ *      （失败原子，树里不藏内存）。
  *   3. 释放类不可逆路径（free_interval 已消费段）不回滚，与 god 同语义。
  */
 #include "init/ravenfs/rfs_alloc_core.h"
-
-#include <new>   /* placement new：extent 节点池 */
 
 namespace rfs {
 
@@ -23,52 +22,17 @@ namespace rfs {
  * ════════════════════════════════════════════════════════════════════════ */
 namespace {
 
-inline bool add_overflow(uint64_t a, uint64_t b, uint64_t* out)
+/// heap 是否可用于本层（alloc/free 两向都必须有）。
+inline bool heap_usable(const heap_env_t* heap)
 {
-    if (a > ~0ULL - b) return true;
-    *out = a + b;
-    return false;
+    return heap != nullptr && heap->alloc_alignlog2 != nullptr &&
+           heap->free != nullptr;
 }
 
 } // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
- * rfs_elem_region
- * ════════════════════════════════════════════════════════════════════════ */
-void rfs_elem_region::attach(uint8_t* base, uint64_t bytes)
-{
-    base_ = base;
-    bytes_ = (base != nullptr) ? bytes : 0;
-    off_ = 0;
-}
-
-void rfs_elem_region::detach()
-{
-    base_ = nullptr;
-    bytes_ = 0;
-    off_ = 0;
-}
-
-void* rfs_elem_region::alloc(uint64_t bytes, uint64_t align)
-{
-    if (base_ == nullptr || bytes == 0) return nullptr;
-    if (align == 0) align = 8;
-    if ((align & (align - 1)) != 0) return nullptr;   /* 非 2 的幂 */
-
-    const uint64_t mask = align - 1;
-    if (off_ > ~0ULL - mask) return nullptr;
-    uint64_t start = (off_ + mask) & ~mask;
-    if (start < off_) return nullptr;                 /* 回绕 */
-    uint64_t end = 0;
-    if (add_overflow(start, bytes, &end)) return nullptr;
-    if (end > bytes_) return nullptr;
-
-    off_ = end;
-    return base_ + start;
-}
-
-/* ════════════════════════════════════════════════════════════════════════
- * fr_space — 主从双侵入树
+ * fr_space — 主树 owning/dynamic（by base）+ 副树侵入式（by size）
  * ════════════════════════════════════════════════════════════════════════ */
 int rfs_fr_cmp_base(const rfs_fr_elem& a, const rfs_fr_elem& b)
 {
@@ -85,102 +49,67 @@ int rfs_fr_cmp_size(const rfs_fr_elem& a, const rfs_fr_elem& b)
     return 0;
 }
 
-rfs_fr_elem* fr_space::pool_take()
+bool fr_space::link(uint64_t base, uint64_t len)
 {
-    if (reserved_ != nullptr) {          /* grow 预取优先（先备后用） */
-        rfs_fr_elem* e = reserved_;
-        reserved_ = nullptr;
-        return e;
+    rfs_fr_elem probe{};
+    probe.base = base;
+    probe.len = len;
+
+    if (!pos_.insert(probe)) return false;          /* 主树先（唯一真相源） */
+    rfs_fr_elem* stored = pos_.find(probe);         /* 节点里的那份 data */
+    if (stored == nullptr || !size_.insert(*stored)) {
+        (void)pos_.erase(probe);                    /* 回滚主树 */
+        return false;
     }
-    if (free_list_ != nullptr) {
-        rfs_fr_elem* e = free_list_;
-        free_list_ = e->next_free;
-        return e;
-    }
-    if (pool_used_ < pool_cap_) return &pool_[pool_used_++];
-    return nullptr;
+    ++count_;
+    free_ += len;
+    return true;
 }
 
-void fr_space::pool_give(rfs_fr_elem* e)
+bool fr_space::unlink(uint64_t base, uint64_t len)
 {
-    if (e == nullptr) return;
-    e->next_free = free_list_;
-    free_list_ = e;
+    rfs_fr_elem probe{};
+    probe.base = base;
+    probe.len = len;
+
+    rfs_fr_elem* stored = pos_.find(probe);
+    if (stored == nullptr) return false;
+    size_.erase(*stored);                           /* 从树先 */
+    (void)pos_.erase(probe);                        /* 主树后（归还节点） */
+    if (count_ != 0) --count_;
+    free_ -= len;
+    return true;
 }
 
 bool fr_space::reserve()
 {
-    if (reserved_ != nullptr) return true;
-    reserved_ = pool_take();
-    return reserved_ != nullptr;
+    return pos_.prepare(1);
 }
 
 void fr_space::unreserve()
 {
-    if (reserved_ != nullptr) {
-        pool_give(reserved_);
-        reserved_ = nullptr;
-    }
-}
-
-bool fr_space::insert_both(rfs_fr_elem* e)
-{
-    if (!pos_.insert(*e)) return false;      /* 主树先（唯一真相源） */
-    if (!size_.insert(*e)) {                 /* 从树后（派生索引；等键不应发生） */
-        pos_.erase(*e);
-        return false;
-    }
-    return true;
-}
-
-void fr_space::erase_both(rfs_fr_elem* e)
-{
-    size_.erase(*e);                         /* 从树先 */
-    pos_.erase(*e);                          /* 主树后 */
-}
-
-void fr_space::free_elem(rfs_fr_elem* e)
-{
-    erase_both(e);
-    pool_give(e);
+    pos_.trim();                                    /* 未用的预取节点还 heap */
 }
 
 void fr_space::clear()
 {
-    while (rfs_fr_elem* e = pos_.first()) free_elem(e);
-    pos_.clear();
-    size_.clear();
-    if (reserved_ != nullptr) {
-        pool_give(reserved_);
-        reserved_ = nullptr;
-    }
-    pool_ = nullptr;
-    free_list_ = nullptr;
-    reserved_ = nullptr;
-    pool_cap_ = 0;
-    pool_used_ = 0;
+    size_.clear();                                  /* 只清根，不碰元素 */
+    pos_.reset();                                   /* 节点全部还 heap */
     count_ = 0;
     free_ = 0;
     total_inodes_ = 0;
     inited_ = false;
 }
 
-int fr_space::init(const rfs_fr_cfg& cfg, rfs_elem_region* region)
+int fr_space::init(const rfs_fr_cfg& cfg, const heap_env_t* heap)
 {
     clear();
     const rfs_fr_range* ranges = cfg.ranges;
     const uint64_t count = cfg.count;
-    uint64_t capacity = cfg.capacity ? cfg.capacity : count;
-    if (region == nullptr || cfg.total_inodes == 0) return RC_ERR_STATE;
+    if (!heap_usable(heap) || cfg.total_inodes == 0) return RC_ERR_STATE;
     if (count != 0 && ranges == nullptr) return RC_ERR_STATE;
-    if (capacity < count) capacity = count;   /* 至少容纳初始条目 */
 
-    if (capacity != 0) {
-        pool_ = static_cast<rfs_fr_elem*>(
-            region->alloc(capacity * sizeof(rfs_fr_elem), alignof(rfs_fr_elem)));
-        if (pool_ == nullptr) return RC_ERR_STATE;
-        pool_cap_ = capacity;
-    }
+    pos_.init(heap);
     total_inodes_ = cfg.total_inodes;
 
     for (uint64_t i = 0; i < count; ++i) {
@@ -192,24 +121,13 @@ int fr_space::init(const rfs_fr_cfg& cfg, rfs_elem_region* region)
         {
             rfs_fr_elem probe{};
             probe.base = f.base;
-            rfs_fr_elem* it = pos_.lower_bound(probe);
+            rfs_fr_elem* it = pos_.lower_bound_probe(probe);
             if (it != nullptr && it->base < f.base + f.len) goto fail;   /* 后继重叠 */
-            rfs_fr_elem* prev = (it != nullptr) ? pos_.prev(*it) : pos_.last();
+            rfs_fr_elem* prev = pos_.prev_probe(probe);
             if (prev != nullptr && prev->base + prev->len > f.base) goto fail; /* 前驱重叠 */
         }
 
-        {
-            rfs_fr_elem* e = pool_take();
-            if (e == nullptr) goto fail;
-            e->base = f.base;
-            e->len = f.len;
-            if (!insert_both(e)) {
-                pool_give(e);
-                goto fail;
-            }
-        }
-        ++count_;
-        free_ += f.len;
+        if (!link(f.base, f.len)) goto fail;
     }
 
     inited_ = true;
@@ -230,19 +148,19 @@ int fr_space::alloc(uint64_t* out_inum)
     const uint64_t l = e->len;
     if (l == 0) return RC_ERR_STATE;          /* 内部错误 */
 
-    erase_both(e);
+    /* 先备后用：头部下挖要插 1 条余段，先把节点要到手；
+     * unlink 会立即把旧节点还给 heap，但那次释放不能反过来当 newNode 用
+     * （否则又变成隐形池）。 */
+    if (l > 1 && !pos_.prepare(1)) return RC_ERR_STATE;
+    if (!unlink(b, l)) { pos_.trim(); return RC_ERR_STATE; }
     if (l > 1) {
-        e->base = b + 1;                      /* 头部下挖：余段 base 前移 */
-        e->len = l - 1;
-        if (!insert_both(e)) {                /* 侵入式不会分配，等键不应发生 */
-            pool_give(e);
+        if (!link(b + 1, l - 1)) {            /* 头部下挖：余段 base 前移 */
+            (void)link(b, l);                 /* 内部不变量被破坏，尽量复原 */
+            pos_.trim();
             return RC_ERR_STATE;
         }
-    } else {
-        pool_give(e);
-        --count_;
     }
-    --free_;
+    pos_.trim();
     *out_inum = b;
     return RC_OK;
 }
@@ -254,17 +172,10 @@ int fr_space::free_inode(uint64_t inum)
     if (inum >= total_inodes_) return RC_OK;               /* 越界忽略（god 同） */
     if (contains(inum)) return RC_OK;                      /* 幂等 */
 
-    rfs_fr_elem* e = pool_take();
-    if (e == nullptr) return RC_ERR_STATE;                 /* 先备后用：树不动 */
-    e->base = inum;
-    e->len = 1;
-    if (!insert_both(e)) {
-        pool_give(e);
-        return RC_ERR_STATE;
-    }
-    ++count_;
-    ++free_;
-    return RC_OK;
+    if (!pos_.prepare(1)) return RC_ERR_STATE;             /* 先备后用：树不动 */
+    const bool ok = link(inum, 1);
+    pos_.trim();
+    return ok ? RC_OK : RC_ERR_STATE;
 }
 
 int fr_space::add_range(uint64_t base, uint64_t len)
@@ -277,23 +188,16 @@ int fr_space::add_range(uint64_t base, uint64_t len)
     {
         rfs_fr_elem probe{};
         probe.base = base;
-        rfs_fr_elem* it = pos_.lower_bound(probe);
+        rfs_fr_elem* it = pos_.lower_bound_probe(probe);
         if (it != nullptr && it->base < base + len) return RC_ERR_STATE;
-        rfs_fr_elem* prev = (it != nullptr) ? pos_.prev(*it) : pos_.last();
+        rfs_fr_elem* prev = pos_.prev_probe(probe);
         if (prev != nullptr && prev->base + prev->len > base) return RC_ERR_STATE;
     }
 
-    rfs_fr_elem* e = pool_take();
-    if (e == nullptr) return RC_ERR_STATE;
-    e->base = base;
-    e->len = len;
-    if (!insert_both(e)) {
-        pool_give(e);
-        return RC_ERR_STATE;
-    }
-    ++count_;
-    free_ += len;
-    return RC_OK;
+    if (!pos_.prepare(1)) return RC_ERR_STATE;
+    const bool ok = link(base, len);
+    pos_.trim();
+    return ok ? RC_OK : RC_ERR_STATE;
 }
 
 bool fr_space::contains(uint64_t inum) const
@@ -301,46 +205,47 @@ bool fr_space::contains(uint64_t inum) const
     if (!inited_) return false;
     rfs_fr_elem probe{};
     probe.base = inum;
-    fr_space* self = const_cast<fr_space*>(this);
-    rfs_fr_elem* it = self->pos_.upper_bound(probe);     /* 首个 base > inum */
-    rfs_fr_elem* prev = (it != nullptr) ? self->pos_.prev(*it) : self->pos_.last();
+    const rfs_fr_elem* prev = pos_.lower_bound_probe(probe);
+    if (prev == nullptr || prev->base != inum) prev = pos_.prev_probe(probe);
     return prev != nullptr && inum < prev->base + prev->len;
 }
 
 uint64_t fr_space::dump(rfs_fr_range* out, uint64_t cap) const
 {
     if (out == nullptr || cap == 0) return 0;
-    fr_space* self = const_cast<fr_space*>(this);
     uint64_t n = 0;
-    for (rfs_fr_elem* e = self->pos_.first(); e != nullptr && n < cap; e = self->pos_.next(*e)) {
-        out[n].base = e->base;
-        out[n].len = e->len;
-        ++n;
+    for (rfs_fr_pos_tree::const_iterator it = pos_.cbegin();
+         it != pos_.cend() && n < cap; ++it, ++n) {
+        out[n].base = it->base;
+        out[n].len = it->len;
     }
     return n;
 }
 
 bool fr_space::check() const
 {
-    if (!pos_.check() || !size_.check()) return false;
-    fr_space* self = const_cast<fr_space*>(this);
+    if (!size_.check()) return false;
+    if (pos_.live() != count_) return false;
+
     uint64_t n = 0;
     uint64_t sum = 0;
     uint64_t prev_end = 0;
-    for (rfs_fr_elem* e = self->pos_.first(); e != nullptr; e = self->pos_.next(*e)) {
-        if (n != 0 && e->base < prev_end) return false;     /* 不重叠 */
-        if (e->len == 0) return false;
-        if (e->base >= total_inodes_ || e->len > total_inodes_ - e->base) return false;
-        prev_end = e->base + e->len;
-        sum += e->len;
-        if (self->size_.find(*e) == nullptr) return false;  /* 从 ⊆ 主 */
+    for (rfs_fr_pos_tree::const_iterator it = pos_.cbegin();
+         it != pos_.cend(); ++it) {
+        const rfs_fr_elem& e = *it;
+        if (n != 0 && e.base < prev_end) return false;     /* 不重叠 */
+        if (e.len == 0) return false;
+        if (e.base >= total_inodes_ || e.len > total_inodes_ - e.base) return false;
+        prev_end = e.base + e.len;
+        sum += e.len;
+        if (size_.find(e) == nullptr) return false;        /* 从 ⊆ 主 */
         ++n;
     }
     return n == count_ && sum == free_;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * rfs_extent_tree — 容器拥有节点，池在 elem_region
+ * rfs_extent_tree — 容器拥有节点，节点来自 heap
  * ════════════════════════════════════════════════════════════════════════ */
 int rfs_ip_cmp(const rfs_inode_extent& a, const rfs_inode_extent& b)
 {
@@ -349,56 +254,11 @@ int rfs_ip_cmp(const rfs_inode_extent& a, const rfs_inode_extent& b)
     return 0;
 }
 
-int rfs_extent_tree::init(rfs_elem_region* region, uint64_t capacity)
+int rfs_extent_tree::init(const heap_env_t* heap)
 {
-    reset();
-    if (region == nullptr) return RC_ERR_STATE;
-    if (capacity == 0) capacity = 1;
-    Node* pool = static_cast<Node*>(region->alloc(capacity * sizeof(Node), alignof(Node)));
-    if (pool == nullptr) return RC_ERR_STATE;
-    region_ = region;
-    pool_ = pool;
-    cap_ = capacity;
-    bump_ = 0;
-    used_ = 0;
-    free_list_ = nullptr;
+    if (!heap_usable(heap)) return RC_ERR_STATE;
+    Base::init(heap);                  /* reset + 绑定 */
     return RC_OK;
-}
-
-void rfs_extent_tree::reset()
-{
-    Base::clear();                 /* 逐节点 deallocate_node → 回空闲链 */
-    free_list_ = nullptr;
-    bump_ = 0;
-    used_ = 0;
-    pool_ = nullptr;
-    cap_ = 0;
-    region_ = nullptr;
-}
-
-rfs_extent_tree::Node* rfs_extent_tree::allocate_node(const rfs_inode_extent& val)
-{
-    Node* n = nullptr;
-    if (free_list_ != nullptr) {
-        n = free_list_;
-        free_list_ = n->right;     /* 空闲链复用 right 字段（节点已不在树内） */
-    } else if (bump_ < cap_) {
-        n = &pool_[bump_++];
-    } else {
-        return nullptr;            /* 池空：insert 返回 false，树不动 */
-    }
-    (void)region_;                 /* 池页由 region_ 持有；此处仅生命周期占位 */
-    new (n) Node(val);             /* Node 构造：data + 链接字段初始化 */
-    ++used_;
-    return n;
-}
-
-void rfs_extent_tree::deallocate_node(Node* node)
-{
-    if (node == nullptr) return;
-    node->right = free_list_;
-    free_list_ = node;
-    if (used_ != 0) --used_;
 }
 
 const rfs_inode_extent* rfs_extent_tree::find_cover(uint64_t lblk) const
@@ -439,80 +299,53 @@ int rfs_blk_cmp_size(const rfs_blk_elem& a, const rfs_blk_elem& b)
     return 0;
 }
 
-rfs_blk_elem* blk_slice::pool_take()
+bool blk_slice::link(uint64_t base, uint64_t len)
 {
-    if (free_list_ != nullptr) {
-        rfs_blk_elem* e = free_list_;
-        free_list_ = e->next_free;
-        return e;
-    }
-    if (pool_used_ < pool_cap_) return &pool_[pool_used_++];
-    return nullptr;
-}
+    rfs_blk_elem probe{};
+    probe.base = base;
+    probe.len = len;
 
-void blk_slice::pool_give(rfs_blk_elem* e)
-{
-    if (e == nullptr) return;
-    e->next_free = free_list_;
-    free_list_ = e;
-}
-
-bool blk_slice::insert_both(rfs_blk_elem* e)
-{
-    if (!pos_.insert(*e)) return false;
-    if (!size_.insert(*e)) {
-        pos_.erase(*e);
+    if (!pos_.insert(probe)) return false;
+    rfs_blk_elem* stored = pos_.find(probe);
+    if (stored == nullptr || !size_.insert(*stored)) {
+        (void)pos_.erase(probe);
         return false;
     }
     return true;
 }
 
-void blk_slice::erase_both(rfs_blk_elem* e)
+bool blk_slice::unlink(uint64_t base, uint64_t len)
 {
-    size_.erase(*e);
-    pos_.erase(*e);
+    rfs_blk_elem probe{};
+    probe.base = base;
+    probe.len = len;
+
+    rfs_blk_elem* stored = pos_.find(probe);
+    if (stored == nullptr) return false;
+    size_.erase(*stored);
+    (void)pos_.erase(probe);
+    return true;
 }
 
-void blk_slice::free_elem(rfs_blk_elem* e)
-{
-    erase_both(e);
-    pool_give(e);
-}
-
-int blk_slice::init(const rfs_blk_slice_cfg& cfg, rfs_elem_region* region)
+int blk_slice::init(const rfs_blk_slice_cfg& cfg, const heap_env_t* heap)
 {
     const uint8_t* bits = cfg.bits;
     const uint64_t origin = cfg.origin;
     const uint64_t count = cfg.count;
-    uint64_t capacity = cfg.capacity;
     if (workable_) return RC_ERR_STATE;
-    if (bits == nullptr || count == 0 || region == nullptr) return RC_ERR_STATE;
+    if (bits == nullptr || count == 0 || !heap_usable(heap)) return RC_ERR_STATE;
     if (count > ~0ULL - origin) return RC_ERR_STATE;
 
-    /* 第一遍：数极大空闲 run（用于精确申请池；不够 = 失败原子）。 */
-    uint64_t runs = 0;
-    for (uint64_t i = 0; i < count;) {
-        const bool used = ((bits[i >> 3] >> (i & 7)) & 1u) != 0;
-        if (used) { ++i; continue; }
-        ++runs;
-        while (i < count && (((bits[i >> 3] >> (i & 7)) & 1u) == 0)) ++i;
-    }
-    if (capacity < runs) capacity = runs;
-    /* 即使当前 runs==0（整片占用），只要给了容量也要建池：运行期 free_interval
-     * 可能第一次插入。容量为 0 才是真的「不许再插」（故障注入 / 只读片）。 */
-    if (capacity != 0) {
-        pool_ = static_cast<rfs_blk_elem*>(
-            region->alloc(capacity * sizeof(rfs_blk_elem), alignof(rfs_blk_elem)));
-        if (pool_ == nullptr) return RC_ERR_STATE;
-        pool_cap_ = capacity;
-    }
+    pos_.init(heap);
+    size_.clear();
 
     origin_ = origin;
     bits_ = count;
     free_count_ = 0;
     hint_ = origin;
 
-    /* 第二遍：建双树。 */
+    /* 扫描位图、建双树。空位图（runs==0）也允许：运行期 free_interval
+     * 仍可从 heap 取节点插入。 */
     for (uint64_t i = 0; i < count;) {
         const bool used = ((bits[i >> 3] >> (i & 7)) & 1u) != 0;
         if (used) { ++i; continue; }
@@ -520,12 +353,7 @@ int blk_slice::init(const rfs_blk_slice_cfg& cfg, rfs_elem_region* region)
         while (i < count && (((bits[i >> 3] >> (i & 7)) & 1u) == 0)) ++i;
         const uint64_t len = i - start;
 
-        rfs_blk_elem* e = pool_take();
-        if (e == nullptr) { shutdown(); return RC_ERR_STATE; }
-        e->base = origin_ + start;
-        e->len = len;
-        if (!insert_both(e)) {          /* 位图扫描保证 base 唯一 */
-            pool_give(e);
+        if (!link(origin_ + start, len)) {   /* 位图扫描保证 base 唯一；失败=OOM */
             shutdown();
             return RC_ERR_STATE;
         }
@@ -538,14 +366,8 @@ int blk_slice::init(const rfs_blk_slice_cfg& cfg, rfs_elem_region* region)
 
 void blk_slice::shutdown()
 {
-    if (!workable_ && pool_ == nullptr) return;
-    while (rfs_blk_elem* e = pos_.first()) free_elem(e);
-    pos_.clear();
     size_.clear();
-    pool_ = nullptr;
-    free_list_ = nullptr;
-    pool_cap_ = 0;
-    pool_used_ = 0;
+    pos_.reset();
     origin_ = 0;
     bits_ = 0;
     free_count_ = 0;
@@ -567,7 +389,8 @@ int blk_slice::alloc_hard(uint8_t align_log2, uint64_t need, uint64_t* out_base)
     for (rfs_blk_elem* e = size_.lower_bound(probe); e != nullptr; e = size_.next(*e)) {
         if (e->len < need) break;                       /* 防御：升序不应发生 */
         const uint64_t iv_base = e->base;
-        const uint64_t iv_end = iv_base + e->len;
+        const uint64_t iv_len = e->len;
+        const uint64_t iv_end = iv_base + iv_len;
         if (iv_base > ~0ULL - mask) continue;
         const uint64_t s = (iv_base + mask) & ~mask;    /* 头部上挖 + 对齐 */
         if (s < iv_base || s > iv_end || need > iv_end - s) continue;
@@ -575,25 +398,22 @@ int blk_slice::alloc_hard(uint8_t align_log2, uint64_t need, uint64_t* out_base)
         const uint64_t left_len = s - iv_base;
         const uint64_t right_base = s + need;
         const uint64_t right_len = iv_end - right_base;
+        const uint64_t inserts = ((left_len != 0) ? 1u : 0u) +
+                                 ((right_len != 0) ? 1u : 0u);
 
-        /* 切两段 = 净 +1 元素：先备后用（失败树不动）。 */
-        rfs_blk_elem* spare = nullptr;
-        if (left_len != 0 && right_len != 0) {
-            spare = pool_take();
-            if (spare == nullptr) return RC_ERR_STATE;
+        /* 先备后用：本次要插几条，就先从 heap 要几个节点（失败树不动）。 */
+        if (inserts != 0 && !pos_.prepare(inserts)) {
+            pos_.trim();
+            return RC_ERR_STATE;
         }
 
-        erase_both(e);
-        if (left_len != 0 && right_len != 0) {
-            e->base = iv_base;          e->len = left_len;  insert_both(e);
-            spare->base = right_base;   spare->len = right_len; insert_both(spare);
-        } else if (left_len != 0) {
-            e->base = iv_base;          e->len = left_len;  insert_both(e);
-        } else if (right_len != 0) {
-            e->base = right_base;       e->len = right_len; insert_both(e);
-        } else {
-            pool_give(e);               /* 刚好用尽：净 −1 */
+        if (!unlink(iv_base, iv_len)) {
+            pos_.trim();
+            return RC_ERR_STATE;
         }
+        if (left_len != 0) (void)link(iv_base, left_len);
+        if (right_len != 0) (void)link(right_base, right_len);
+        pos_.trim();                                    /* 还掉没用掉的待用节点 */
 
         free_count_ -= need;
         if (right_base > hint_) hint_ = right_base;     /* 只进不退 */
@@ -615,41 +435,29 @@ int blk_slice::free_interval(uint64_t base, uint64_t len)
 
     rfs_blk_elem probe{};
     probe.base = base;
-    rfs_blk_elem* it = pos_.lower_bound(probe);          /* 首个 base' ≥ base */
-    rfs_blk_elem* left = (it != nullptr) ? pos_.prev(*it) : pos_.last();
+    rfs_blk_elem* it = pos_.lower_bound_probe(probe);     /* 首个 base' ≥ base */
+    rfs_blk_elem* left = pos_.prev_probe(probe);          /* 最大 base' < base */
 
     if (left != nullptr && left->base + left->len > base) return RC_ERR_OVERLAP;
     if (it != nullptr && it->base < base + len) return RC_ERR_OVERLAP;
 
-    const bool merge_left = (left != nullptr) && (left->base + left->len == base);
-    const bool merge_right = (it != nullptr) && (it->base == base + len);
-    const uint64_t new_base = merge_left ? left->base : base;
-    const uint64_t new_end = merge_right ? (it->base + it->len) : (base + len);
+    const uint64_t left_base = (left != nullptr) ? left->base : 0;
+    const uint64_t left_len = (left != nullptr) ? left->len : 0;
+    const uint64_t right_base = (it != nullptr) ? it->base : 0;
+    const uint64_t right_len = (it != nullptr) ? it->len : 0;
 
-    if (!merge_left && !merge_right) {
-        rfs_blk_elem* e = pool_take();                   /* 纯插入：先备后用 */
-        if (e == nullptr) return RC_ERR_STATE;
-        e->base = new_base;
-        e->len = new_end - new_base;
-        insert_both(e);
-    } else if (merge_left && merge_right) {
-        erase_both(left);
-        erase_both(it);
-        pool_give(it);                                   /* 净 −1 */
-        left->base = new_base;
-        left->len = new_end - new_base;
-        insert_both(left);
-    } else if (merge_left) {
-        erase_both(left);
-        left->base = new_base;
-        left->len = new_end - new_base;
-        insert_both(left);
-    } else {
-        erase_both(it);
-        it->base = new_base;
-        it->len = new_end - new_base;
-        insert_both(it);
-    }
+    const bool merge_left = (left != nullptr) && (left_base + left_len == base);
+    const bool merge_right = (it != nullptr) && (right_base == base + len);
+    const uint64_t new_base = merge_left ? left_base : base;
+    const uint64_t new_end = merge_right ? (right_base + right_len) : (base + len);
+
+    /* 不论纯插入还是融合，最终都要插 1 条合并段：先备好节点再动树。
+     * （unlink 立即还 heap，不能拿那次释放当本次 insert 的内存。） */
+    if (!pos_.prepare(1)) { pos_.trim(); return RC_ERR_STATE; }
+    if (merge_left) (void)unlink(left_base, left_len);
+    if (merge_right) (void)unlink(right_base, right_len);
+    (void)link(new_base, new_end - new_base);
+    pos_.trim();
 
     free_count_ += len;
     return RC_OK;
@@ -668,40 +476,38 @@ int blk_slice::soft_occupy(uint64_t base, uint64_t len, uint64_t* rest)
 
     rfs_blk_elem probe{};
     probe.base = base;
-    rfs_blk_elem* hit = pos_.upper_bound(probe);         /* 首个 base' > base */
-    rfs_blk_elem* e = (hit != nullptr) ? pos_.prev(*hit) : pos_.last();
+    rfs_blk_elem* lb = pos_.lower_bound_probe(probe);     /* 首个 base' ≥ base */
+    rfs_blk_elem* e = (lb != nullptr && lb->base == base) ? lb : pos_.prev_probe(probe);
     if (e == nullptr || base >= e->base + e->len) {
         *rest = len;                                     /* base 处于占用位 */
         return RC_ERR_NO_BLOCK;
     }
 
-    const uint64_t iv_end = e->base + e->len;
+    const uint64_t iv_base = e->base;
+    const uint64_t iv_len = e->len;
+    const uint64_t iv_end = iv_base + iv_len;
     uint64_t claimed = iv_end - base;
     if (claimed > real) claimed = real;
     if (base + claimed > slice_end) claimed = slice_end - base;
 
-    const uint64_t left_len = base - e->base;
+    const uint64_t left_len = base - iv_base;
     const uint64_t right_base = base + claimed;
     const uint64_t right_len = iv_end - right_base;
+    const uint64_t inserts = ((left_len != 0) ? 1u : 0u) +
+                             ((right_len != 0) ? 1u : 0u);
 
-    rfs_blk_elem* spare = nullptr;
-    if (left_len != 0 && right_len != 0) {
-        spare = pool_take();
-        if (spare == nullptr) return RC_ERR_STATE;
+    if (inserts != 0 && !pos_.prepare(inserts)) {
+        pos_.trim();
+        return RC_ERR_STATE;
     }
 
-    erase_both(e);
-    if (left_len != 0 && right_len != 0) {
-        e->len = left_len;                              /* 复用原元素作左段 */
-        insert_both(e);
-        spare->base = right_base; spare->len = right_len; insert_both(spare);
-    } else if (left_len != 0) {
-        e->len = left_len;      insert_both(e);
-    } else if (right_len != 0) {
-        e->base = right_base;   e->len = right_len;  insert_both(e);
-    } else {
-        pool_give(e);
+    if (!unlink(iv_base, iv_len)) {
+        pos_.trim();
+        return RC_ERR_STATE;
     }
+    if (left_len != 0) (void)link(iv_base, left_len);
+    if (right_len != 0) (void)link(right_base, right_len);
+    pos_.trim();
 
     free_count_ -= claimed;
     if (base + claimed > hint_) hint_ = base + claimed;
@@ -719,75 +525,69 @@ int blk_slice::test_interval(bool val, uint64_t base, uint64_t len) const
     }
     if (len == 0) return RC_OK;
 
-    blk_slice* self = const_cast<blk_slice*>(this);
     rfs_blk_elem probe{};
     probe.base = base;
 
     if (!val) {
-        rfs_blk_elem* it = self->pos_.upper_bound(probe);
-        rfs_blk_elem* prev = (it != nullptr) ? self->pos_.prev(*it) : self->pos_.last();
-        if (prev == nullptr) return RC_ERR_NOT_FOUND;
-        return (prev->base <= base && base + len <= prev->base + prev->len)
-                   ? RC_OK : RC_ERR_NOT_FOUND;
+        const rfs_blk_elem* cand = pos_.lower_bound_probe(probe);
+        if (cand == nullptr || cand->base != base) cand = pos_.prev_probe(probe);
+        if (cand == nullptr || base >= cand->base + cand->len) return RC_ERR_NOT_FOUND;
+        return (base + len <= cand->base + cand->len) ? RC_OK : RC_ERR_NOT_FOUND;
     }
 
-    rfs_blk_elem* it = self->pos_.lower_bound(probe);    /* 首个 base' ≥ base */
+    const rfs_blk_elem* it = pos_.lower_bound_probe(probe);   /* 首个 base' ≥ base */
     if (it != nullptr && it->base < base + len) return RC_ERR_NOT_FOUND;
-    if (it != nullptr) {
-        rfs_blk_elem* prev = self->pos_.prev(*it);
-        if (prev != nullptr && prev->base + prev->len > base) return RC_ERR_NOT_FOUND;
-    } else {
-        rfs_blk_elem* last = self->pos_.last();
-        if (last != nullptr && last->base + last->len > base) return RC_ERR_NOT_FOUND;
-    }
+    const rfs_blk_elem* prev = pos_.prev_probe(probe);        /* 最大 base' < base */
+    if (prev != nullptr && prev->base + prev->len > base) return RC_ERR_NOT_FOUND;
     return RC_OK;
 }
 
 uint64_t blk_slice::dump(rfs_blk_run* out, uint64_t cap) const
 {
     if (out == nullptr || cap == 0) return 0;
-    blk_slice* self = const_cast<blk_slice*>(this);
     uint64_t n = 0;
-    for (rfs_blk_elem* e = self->pos_.first(); e != nullptr && n < cap;
-         e = self->pos_.next(*e)) {
-        out[n].base = e->base;
-        out[n].len = e->len;
-        ++n;
+    for (rfs_blk_pos_tree::const_iterator it = pos_.cbegin();
+         it != pos_.cend() && n < cap; ++it, ++n) {
+        out[n].base = it->base;
+        out[n].len = it->len;
     }
     return n;
 }
 
 bool blk_slice::check() const
 {
-    if (!pos_.check() || !size_.check()) return false;
-    blk_slice* self = const_cast<blk_slice*>(this);
+    if (!size_.check()) return false;
+
     uint64_t sum = 0;
     uint64_t prev_end = origin_;
-    for (rfs_blk_elem* e = self->pos_.first(); e != nullptr; e = self->pos_.next(*e)) {
-        if (e->base < prev_end) return false;
-        if (e->len == 0) return false;
-        if (e->base < origin_ || e->base > origin_ + bits_ ||
-            e->len > origin_ + bits_ - e->base) return false;
-        prev_end = e->base + e->len;
-        sum += e->len;
-        if (self->size_.find(*e) == nullptr) return false;
+    uint64_t n = 0;
+    for (rfs_blk_pos_tree::const_iterator it = pos_.cbegin();
+         it != pos_.cend(); ++it) {
+        const rfs_blk_elem& e = *it;
+        if (e.base < prev_end) return false;
+        if (e.len == 0) return false;
+        if (e.base < origin_ || e.base > origin_ + bits_ ||
+            e.len > origin_ + bits_ - e.base) return false;
+        prev_end = e.base + e.len;
+        sum += e.len;
+        if (size_.find(e) == nullptr) return false;
+        ++n;
     }
-    return sum == free_count_;
+    return n == pos_.live() && sum == free_count_;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
  * blk_group — 路由
  * ════════════════════════════════════════════════════════════════════════ */
-int blk_group::init(const rfs_blk_group_cfg& cfg, rfs_elem_region* region)
+int blk_group::init(const rfs_blk_group_cfg& cfg, const heap_env_t* heap)
 {
     const uint8_t* bitmap = cfg.bitmap;
     const uint64_t nbits = cfg.nbits;
     uint32_t cpu_slots = cfg.cpu_slots;
     const uint64_t min_slice_bits = cfg.min_slice_bits;
-    const uint64_t slack_per_slice = cfg.slack_per_slice;
     uint32_t (*cpu_id)() = cfg.cpu_id;
     if (slices_ != nullptr) return RC_ERR_STATE;
-    if (bitmap == nullptr || nbits == 0 || region == nullptr) return RC_ERR_STATE;
+    if (bitmap == nullptr || nbits == 0 || !heap_usable(heap)) return RC_ERR_STATE;
     const uint64_t msb = min_slice_bits ? min_slice_bits : 32768;
     if ((msb & 7) != 0) return RC_ERR_STATE;             /* 片起点必须整字节 */
     if (cpu_slots == 0) cpu_slots = 1;
@@ -810,11 +610,16 @@ int blk_group::init(const rfs_blk_group_cfg& cfg, rfs_elem_region* region)
     }
 
     blk_slice* slices = static_cast<blk_slice*>(
-        region->alloc(n * sizeof(blk_slice), alignof(blk_slice)));
+        heap->alloc_alignlog2(heap->ctx, n * sizeof(blk_slice),
+                              rfs_align_log2(alignof(blk_slice))));
     if (slices == nullptr) return RC_ERR_STATE;
     uint32_t* preferred = static_cast<uint32_t*>(
-        region->alloc((uint64_t)cpu_slots * sizeof(uint32_t), alignof(uint32_t)));
-    if (preferred == nullptr) return RC_ERR_STATE;
+        heap->alloc_alignlog2(heap->ctx, (uint64_t)cpu_slots * sizeof(uint32_t),
+                              rfs_align_log2(alignof(uint32_t))));
+    if (preferred == nullptr) {
+        heap->free(heap->ctx, slices);
+        return RC_ERR_STATE;
+    }
 
     for (uint64_t i = 0; i < n; ++i) new (&slices[i]) blk_slice();
     for (uint32_t i = 0; i < cpu_slots; ++i)
@@ -829,17 +634,8 @@ int blk_group::init(const rfs_blk_group_cfg& cfg, rfs_elem_region* region)
         /* begin 是 msb（默认 32768 bit = 4K）的倍数 ⇒ 位图指针保持 4K 对齐。 */
         if ((reinterpret_cast<uintptr_t>(bitmap + (begin >> 3)) & 4095ULL) != 0) goto fail;
 
-        uint64_t runs = 0;
-        for (uint64_t b = 0; b < cnt;) {
-            const bool used = ((bitmap[(begin + b) >> 3] >> ((begin + b) & 7)) & 1u) != 0;
-            if (used) { ++b; continue; }
-            ++runs;
-            while (b < cnt &&
-                   (((bitmap[(begin + b) >> 3] >> ((begin + b) & 7)) & 1u) == 0)) ++b;
-        }
-        const rfs_blk_slice_cfg scfg{bitmap + (begin >> 3), begin, cnt,
-                                     runs + slack_per_slice};
-        if (slices[i].init(scfg, region) != RC_OK) goto fail;
+        const rfs_blk_slice_cfg scfg{bitmap + (begin >> 3), begin, cnt};
+        if (slices[i].init(scfg, heap) != RC_OK) goto fail;
     }
 
     slices_ = slices;
@@ -848,11 +644,31 @@ int blk_group::init(const rfs_blk_group_cfg& cfg, rfs_elem_region* region)
     cpu_slots_ = cpu_slots;
     per_slice_bits_ = per;
     cpu_id_ = cpu_id;
+    heap_ = heap;
     return RC_OK;
 
 fail:
     for (uint64_t i = 0; i < n; ++i) slices[i].~blk_slice();
+    heap->free(heap->ctx, preferred);
+    heap->free(heap->ctx, slices);
     return RC_ERR_STATE;
+}
+
+void blk_group::shutdown()
+{
+    if (heap_ != nullptr && slices_ != nullptr) {
+        for (uint32_t i = 0; i < slice_count_; ++i) slices_[i].~blk_slice();
+        heap_->free(heap_->ctx, slices_);
+    }
+    if (heap_ != nullptr && preferred_ != nullptr)
+        heap_->free(heap_->ctx, preferred_);
+    slices_ = nullptr;
+    preferred_ = nullptr;
+    slice_count_ = 0;
+    cpu_slots_ = 0;
+    per_slice_bits_ = 0;
+    cpu_id_ = nullptr;
+    heap_ = nullptr;
 }
 
 int blk_group::alloc_hard(uint64_t count, uint8_t align_log2, uint64_t* out_base)
@@ -872,7 +688,7 @@ int blk_group::alloc_hard(uint64_t count, uint8_t align_log2, uint64_t* out_base
             *out_base = out;
             return RC_OK;
         }
-        if (rc != RC_ERR_NO_BLOCK) saw_state = true;     /* 池空等：记下后继续换片 */
+        if (rc != RC_ERR_NO_BLOCK) saw_state = true;     /* OOM 等：记下后继续换片 */
     }
     return saw_state ? RC_ERR_STATE : RC_ERR_NO_BLOCK;
 }
@@ -913,7 +729,7 @@ int blk_group::occupy_soft(uint64_t base, uint64_t count, uint64_t* rest)
             const int rc = s.soft_occupy(base, remain, &left);
             if (rc != RC_OK) {
                 if (rc != RC_ERR_NO_BLOCK && rest != nullptr) *rest = remain;
-                if (rc != RC_OK && rc != RC_ERR_NO_BLOCK) return rc;  /* 池空等透传 */
+                if (rc != RC_OK && rc != RC_ERR_NO_BLOCK) return rc;  /* OOM 等透传 */
                 break;                                   /* 锚点即占用 → 前缀断 */
             }
         }
@@ -959,30 +775,29 @@ uint64_t blk_group::elem_used() const
 {
     if (slices_ == nullptr) return 0;
     uint64_t sum = 0;
-    for (uint32_t i = 0; i < slice_count_; ++i) sum += slices_[i].pool_used();
+    for (uint32_t i = 0; i < slice_count_; ++i) sum += slices_[i].elem_live();
     return sum;
 }
 
-uint64_t blk_group::elem_capacity() const
+uint64_t blk_group::elem_peak() const
 {
     if (slices_ == nullptr) return 0;
     uint64_t sum = 0;
-    for (uint32_t i = 0; i < slice_count_; ++i) sum += slices_[i].capacity();
+    for (uint32_t i = 0; i < slice_count_; ++i) sum += slices_[i].elem_peak();
     return sum;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
  * inode_space — fr + extent + grow
  * ════════════════════════════════════════════════════════════════════════ */
-int inode_space::init(const rfs_inode_space_cfg& cfg, rfs_elem_region* region,
+int inode_space::init(const rfs_inode_space_cfg& cfg, const heap_env_t* heap,
                       blk_group* owner)
 {
     shutdown();
-    if (region == nullptr || cfg.pieces == 0) return RC_ERR_STATE;
+    if (!heap_usable(heap) || cfg.pieces == 0) return RC_ERR_STATE;
     if (cfg.extent_count == 0 || cfg.extents == nullptr) return RC_ERR_STATE;
 
-    const uint64_t ext_cap = cfg.ext_capacity ? cfg.ext_capacity : cfg.extent_count;
-    if (ext_.init(region, ext_cap) != RC_OK) return RC_ERR_STATE;
+    if (ext_.init(heap) != RC_OK) return RC_ERR_STATE;
 
     /* 翻译面校验：稠密无洞、lblk/phys/length 全偶、Σ = pieces×2。 */
     uint64_t expect_lblk = 0;
@@ -991,7 +806,7 @@ int inode_space::init(const rfs_inode_space_cfg& cfg, rfs_elem_region* region,
         if (e.length == 0 || (e.length & 1ULL) || (e.lblk & 1ULL) || (e.phys & 1ULL))
             goto fail;
         if (e.lblk != expect_lblk) goto fail;
-        if (!ext_.insert(e)) goto fail;                  /* 节点池空 / 等键 */
+        if (!ext_.insert(e)) goto fail;                  /* OOM / 等键 */
         expect_lblk = e.lblk + e.length;
     }
     if (expect_lblk != cfg.pieces * 2ULL) goto fail;
@@ -999,8 +814,8 @@ int inode_space::init(const rfs_inode_space_cfg& cfg, rfs_elem_region* region,
     {
         if (cfg.pieces > (~0ULL / 32ULL)) goto fail;
         const uint64_t total = cfg.pieces * 32ULL;
-        const rfs_fr_cfg fcfg{cfg.fr, cfg.fr_count, total, cfg.fr_capacity};
-        if (fr_.init(fcfg, region) != RC_OK) goto fail;
+        const rfs_fr_cfg fcfg{cfg.fr, cfg.fr_count, total};
+        if (fr_.init(fcfg, heap) != RC_OK) goto fail;
     }
 
     owner_ = owner;
@@ -1092,13 +907,13 @@ int inode_space::grow_locked()
     for (;;) {
         const int rc = owner_->alloc_hard((uint64_t)k * 2ULL, 1, &blk);
         if (rc == RC_OK) break;
-        if (rc == RC_ERR_STATE) return RC_ERR_STATE;     /* 池空等：折半无意义 */
+        if (rc == RC_ERR_STATE) return RC_ERR_STATE;     /* OOM 等：折半无意义 */
         if (k <= 1) return RC_ERR_NO_BLOCK;
         k >>= 1;
         if (k == 0) k = 1;
     }
 
-    /* 先备后用：fr 元素在 extent 变更前占住；失败退片、树不动。 */
+    /* 先备后用：fr 节点在 extent 变更前备好；失败退片、树不动。 */
     if (!fr_.reserve()) {
         (void)owner_->free_run(blk, (uint64_t)k * 2ULL);
         return RC_ERR_STATE;
@@ -1114,12 +929,13 @@ int inode_space::grow_locked()
             --last;
             if (last->lblk + last->length == new_lblk &&
                 last->phys + last->length == blk) {
+                /* erase 会立刻还 heap，下面的 insert 需要新节点：先备后用。 */
+                if (!ext_.prepare(1)) goto rollback;
                 const rfs_inode_extent oldv = *last;
                 rfs_inode_extent ne = oldv;
                 ne.length += (uint64_t)k * 2ULL;
-                (void)ext_.erase(oldv);                  /* 节点回池 → 下列 insert 必成功 */
-                if (!ext_.insert(ne)) {                  /* 仍失败：原样插回 */
-                    (void)ext_.insert(oldv);
+                (void)ext_.erase(oldv);
+                if (!ext_.insert(ne)) {                  /* 已备节点，正常不可达 */
                     goto rollback;
                 }
                 merged = true;
@@ -1130,11 +946,11 @@ int inode_space::grow_locked()
             ne.lblk = new_lblk;
             ne.phys = blk;
             ne.length = (uint64_t)k * 2ULL;
-            if (!ext_.insert(ne)) goto rollback;         /* 池空：树不动 */
+            if (!ext_.insert(ne)) goto rollback;         /* OOM：树不动 */
         }
     }
 
-    /* extent 已落位：先扩合法上界，再用预取元素插 fr（必成功）。
+    /* extent 已落位：先扩合法上界，再用预取节点插 fr（必成功）。
      * 注：本函数只从 fr 写锁内进入（alloc / grow），此处**不得**再取 fr_lock_。 */
     {
         const uint64_t old_total = pieces_ * 32ULL;
@@ -1162,10 +978,14 @@ rollback_extent:
             --last;
             if (last->lblk + last->length == new_lblk + (uint64_t)k * 2ULL) {
                 if (last->length > (uint64_t)k * 2ULL) {
-                    rfs_inode_extent ne = *last;
-                    ne.length -= (uint64_t)k * 2ULL;
-                    (void)ext_.erase(*last);
-                    (void)ext_.insert(ne);
+                    /* shrink 后要重新 insert：先备节点（本路径因 fr 已预取，
+                     * 正常不可达；备不到就保持原样，宁可多一段也不丢节点）。 */
+                    if (ext_.prepare(1)) {
+                        rfs_inode_extent ne = *last;
+                        ne.length -= (uint64_t)k * 2ULL;
+                        (void)ext_.erase(*last);
+                        (void)ext_.insert(ne);
+                    }
                 } else {
                     (void)ext_.erase(*last);
                 }
@@ -1200,16 +1020,28 @@ uint64_t inode_space::fr_entry_count() const
     return fr_.entry_count();
 }
 
-uint64_t inode_space::fr_pool_used() const
+uint64_t inode_space::fr_node_live() const
 {
     rfs_rwlock_shared lk(fr_lock_);
-    return fr_.pool_used();
+    return fr_.node_live();
 }
 
-uint64_t inode_space::fr_pool_capacity() const
+uint64_t inode_space::fr_node_spare() const
 {
     rfs_rwlock_shared lk(fr_lock_);
-    return fr_.capacity();
+    return fr_.node_spare();
+}
+
+uint64_t inode_space::fr_node_peak() const
+{
+    rfs_rwlock_shared lk(fr_lock_);
+    return fr_.node_peak();
+}
+
+uint64_t inode_space::ext_node_peak() const
+{
+    rfs_rwlock_shared lk(ext_lock_);
+    return ext_.node_peak();
 }
 
 uint64_t inode_space::dump_fr(rfs_fr_range* out, uint64_t cap) const

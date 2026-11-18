@@ -59,6 +59,34 @@ namespace {
 
 constexpr uint64_t host_lbs = 4096;
 
+/* ── 宿主 heap_env_t：malloc 后端（多线程下 malloc 本身线程安全） ── */
+static uint64_t img_round_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+static void* img_alloc(void*, uint64_t n) { return std::malloc(n); }
+static void* img_calloc(void*, uint64_t n) { return std::calloc(1, n); }
+static void* img_alloc_alignlog2(void*, uint64_t n, uint8_t log2)
+{
+    const uint64_t a = 1ULL << log2;
+    return std::aligned_alloc(a, img_round_up(n, a));
+}
+static void* img_calloc_alignlog2(void* ctx, uint64_t n, uint8_t log2)
+{
+    void* p = img_alloc_alignlog2(ctx, n, log2);
+    if (p != nullptr) std::memset(p, 0, n);
+    return p;
+}
+static void img_free(void*, void* p) { std::free(p); }
+static heap_env_t make_img_heap()
+{
+    heap_env_t e{};
+    e.ctx = nullptr;
+    e.alloc = img_alloc;
+    e.calloc = img_calloc;
+    e.alloc_alignlog2 = img_alloc_alignlog2;
+    e.calloc_alignlog2 = img_calloc_alignlog2;
+    e.free = img_free;
+    return e;
+}
+
 /* ── 只读 fake device：镜像文件当裸盘；O_RDONLY 保证测试绝不写盘 ── */
 class fake_device : public blk::device {
 public:
@@ -333,28 +361,14 @@ static void block_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes
     }
     const uint64_t free_all = bitmap_free(bm_src, nbits, 0, nbits);
 
-    /* 每片统一 slack（接口是标量）：4× 最大片 run 数 + 1024，足够测高水位。 */
-    const uint64_t slack = std::max<uint64_t>(max_runs_i * 4 + 1024, ops + 4096);
-    const uint64_t cap_expect = e_blk + (uint64_t)p.n * slack;
-
-    const uint64_t region_bytes = round_up(
-        bm_bytes + (uint64_t)p.n * sizeof(rfs::blk_slice) +
-        (uint64_t)cpu_slots * sizeof(uint32_t) +
-        cap_expect * sizeof(rfs::rfs_blk_elem) + 8u * 1024 * 1024, 4096);
-    uint8_t* region_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, region_bytes));
-    CHECK(region_mem != nullptr);
-    rfs::rfs_elem_region region;
-    region.attach(region_mem, region_bytes);
-
-    uint8_t* bm = static_cast<uint8_t*>(region.alloc(bm_bytes, 4096));
+    /* 主树节点按需向 heap 要：不再有容量/slack 概念。 */
+    heap_env_t heap = make_img_heap();
+    uint8_t* bm = static_cast<uint8_t*>(std::aligned_alloc(4096, img_round_up(bm_bytes, 4096)));
     CHECK(bm != nullptr);
     std::memcpy(bm, bm_src, bm_bytes);
 
     rfs::blk_group g;
-    CHECK_EQ(g.init({bm, nbits, cpu_slots, msb, nullptr,
-                     /*slack*/ 0}, &region), RC_OK);   /* 先按「每片 runs+0」建，随后看容量 */
-    /* 上面 slack=0 只能建精确初始树；为了后续切分，实际容量会不够。
-     * 因此这里只做对拍，随机 ops 用第二个带 slack 的组。 */
+    CHECK_EQ(g.init({bm, nbits, cpu_slots, msb, nullptr}, &heap), RC_OK);
     CHECK_EQ(g.free_total(), free_all);
     CHECK_EQ(g.slice_count(), p.n);
     CHECK_EQ(g.per_slice_bits(), p.per);
@@ -382,26 +396,17 @@ static void block_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes
                 (unsigned long long)e_blk, (unsigned long long)max_run,
                 (unsigned long long)free_all);
 
-    /* 随机 ops 组：带 4× slack + 1024/片；位图 oracle 检测双发。 */
-    const uint64_t region2_bytes = round_up(
-        bm_bytes + (uint64_t)p.n * sizeof(rfs::blk_slice) +
-        (uint64_t)cpu_slots * sizeof(uint32_t) +
-        cap_expect * sizeof(rfs::rfs_blk_elem) + 8u * 1024 * 1024, 4096);
-    uint8_t* region2_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, region2_bytes));
-    CHECK(region2_mem != nullptr);
-    rfs::rfs_elem_region region2;
-    region2.attach(region2_mem, region2_bytes);
-    uint8_t* bm2 = static_cast<uint8_t*>(region2.alloc(bm_bytes, 4096));
+    /* 随机 ops 组：位图 oracle 检测双发。 */
+    heap_env_t heap2 = make_img_heap();
+    uint8_t* bm2 = static_cast<uint8_t*>(std::aligned_alloc(4096, img_round_up(bm_bytes, 4096)));
     CHECK(bm2 != nullptr);
     std::memcpy(bm2, bm_src, bm_bytes);
 
     rfs::blk_group g2;
     CHECK_EQ(g2.init({bm2, nbits, cpu_slots, msb,
-                      []() -> uint32_t { return img_tl_cpu; }, slack}, &region2), RC_OK);
-    std::printf("##IMG_BLK_POOL## cap_expected=%llu cap_actual=%llu "
-                "elem=%llu slice=%llu\n",
-                (unsigned long long)cap_expect,
-                (unsigned long long)g2.elem_capacity(),
+                      []() -> uint32_t { return img_tl_cpu; }}, &heap2), RC_OK);
+    std::printf("##IMG_BLK_NODES## initial_elem=%llu elem_size=%llu slice_size=%llu\n",
+                (unsigned long long)g2.elem_used(),
                 (unsigned long long)sizeof(rfs::rfs_blk_elem),
                 (unsigned long long)sizeof(rfs::blk_slice));
 
@@ -525,18 +530,17 @@ static void block_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes
                     (unsigned long long)g2.elem_used());
     }
 
-    const uint64_t peak = g2.elem_used();
+    const uint64_t peak = g2.elem_peak();
     const uint64_t elem_budget = (uint64_t)e_blk * 3 / 2 + (uint64_t)p.n * 16;
     std::printf("##IMG_BLK_STATE## alloc=%llu free=%llu occupy=%llu noblock=%llu "
-                "pool_peak=%llu cap=%llu 1.5x_E_blk_initial=%llu "
-                "fits_initial_1.5x=%d\n",
+                "elem_peak=%llu 1.5x_E_blk_initial=%llu fits_initial_1.5x=%d\n",
                 (unsigned long long)allocs, (unsigned long long)frees,
                 (unsigned long long)occ, (unsigned long long)noblock,
-                (unsigned long long)peak, (unsigned long long)g2.elem_capacity(),
+                (unsigned long long)peak,
                 (unsigned long long)elem_budget, peak <= elem_budget ? 1 : 0);
 
-    std::free(region_mem);
-    std::free(region2_mem);
+    std::free(bm);
+    std::free(bm2);
     std::printf("##IMG_BLK_PASS##\n");
     std::fflush(stdout);
 }
@@ -598,15 +602,7 @@ static void inode_suite(const rfs::mount& m, uint64_t ops)
         for (uint64_t i = 0; i < n_fr; ++i) fr[i] = {raw[i].base, raw[i].len};
     }
 
-    const uint64_t fr_cap = n_fr * 3 / 2 + 65536;   /* 大余量：测高水位，不靠它证明 1.5x */
-    const uint64_t ext_cap = (uint64_t)n_ext * 2 + 64;
-    const uint64_t region_bytes = round_up(
-        fr_cap * sizeof(rfs::rfs_fr_elem) +
-        ext_cap * sizeof(rfs::rfs_extent_tree::Node) + 4u * 1024 * 1024, 4096);
-    uint8_t* region_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, region_bytes));
-    CHECK(region_mem != nullptr);
-    rfs::rfs_elem_region region;
-    region.attach(region_mem, region_bytes);
+    heap_env_t heap = make_img_heap();
 
     rfs::rfs_inode_space_cfg cfg{};
     cfg.pieces = pieces;
@@ -614,12 +610,10 @@ static void inode_suite(const rfs::mount& m, uint64_t ops)
     cfg.extent_count = n_ext;
     cfg.fr = fr.data();
     cfg.fr_count = n_fr;
-    cfg.fr_capacity = fr_cap;
-    cfg.ext_capacity = ext_cap;
     cfg.grow_batch_pieces = 4;
 
     rfs::inode_space ip;
-    CHECK_EQ(ip.init(cfg, &region, nullptr), RC_OK);
+    CHECK_EQ(ip.init(cfg, &heap, nullptr), RC_OK);
     CHECK_EQ(ip.pieces(), pieces);
     CHECK_EQ(ip.extent_count(), n_ext);
     CHECK_EQ(ip.fr_entry_count(), n_fr);
@@ -657,11 +651,11 @@ static void inode_suite(const rfs::mount& m, uint64_t ops)
         CHECK_EQ(loc.inblk_offset, off);
     }
     std::printf("##IMG_INODE_LAYOUT## pieces=%llu inodes=%llu extents=%u fr_entries=%llu "
-                "fr_free=%llu region_bytes=%llu\n",
+                "fr_free=%llu node_live=%llu\n",
                 (unsigned long long)pieces, (unsigned long long)total_inodes,
                 n_ext, (unsigned long long)n_fr,
                 (unsigned long long)ip.free_total(),
-                (unsigned long long)region_bytes);
+                (unsigned long long)ip.fr_node_live());
 
     /* 真实碎片下的 fr 随机差分 */
     fr_model model;
@@ -712,14 +706,13 @@ static void inode_suite(const rfs::mount& m, uint64_t ops)
         uint64_t s = 0; for (auto& kv : model.pos) s += kv.second; return s;
     }());
     std::printf("##IMG_INODE_STATE## alloc=%llu free=%llu idem=%llu entries=%llu "
-                "pool_peak=%llu pool_cap=%llu\n",
+                "node_live=%llu node_peak=%llu\n",
                 (unsigned long long)n_alloc, (unsigned long long)n_free,
                 (unsigned long long)n_idem, (unsigned long long)ip.fr_entry_count(),
-                (unsigned long long)ip.fr_pool_used(),
-                (unsigned long long)ip.fr_pool_capacity());
+                (unsigned long long)ip.fr_node_live(),
+                (unsigned long long)ip.fr_node_peak());
 
-    ip.shutdown();          /* 先拆树，再释放元素区页组（析构顺序） */
-    std::free(region_mem);
+    ip.shutdown();          /* 拆树：节点全部还 heap */
     std::printf("##IMG_INODE_PASS##\n");
     std::fflush(stdout);
 }
@@ -839,15 +832,7 @@ static void inode_mt_suite(const rfs::mount& m, uint64_t ops)
     }
 
     const uint64_t mt_ops = std::max<uint64_t>(ops / 4, 8000);
-    const uint64_t fr_cap = n_fr + mt_ops * 6 + 4096;
-    const uint64_t ext_cap = (uint64_t)n_ext + 16;
-    const uint64_t region_bytes = round_up(
-        fr_cap * sizeof(rfs::rfs_fr_elem) +
-        ext_cap * sizeof(rfs::rfs_extent_tree::Node) + 4u * 1024 * 1024, 4096);
-    uint8_t* region_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, region_bytes));
-    CHECK(region_mem != nullptr);
-    rfs::rfs_elem_region region;
-    region.attach(region_mem, region_bytes);
+    heap_env_t heap = make_img_heap();
 
     rfs::rfs_inode_space_cfg cfg{};
     cfg.pieces = pieces;
@@ -855,12 +840,10 @@ static void inode_mt_suite(const rfs::mount& m, uint64_t ops)
     cfg.extent_count = n_ext;
     cfg.fr = fr.data();
     cfg.fr_count = n_fr;
-    cfg.fr_capacity = fr_cap;
-    cfg.ext_capacity = ext_cap;
     cfg.grow_batch_pieces = 1;
 
     rfs::inode_space ip;
-    CHECK_EQ(ip.init(cfg, &region, nullptr), RC_OK);
+    CHECK_EQ(ip.init(cfg, &heap, nullptr), RC_OK);
     const uint64_t free0 = ip.free_total();
 
     std::vector<uint8_t> init_used(total, 1);
@@ -900,18 +883,17 @@ static void inode_mt_suite(const rfs::mount& m, uint64_t ops)
     CHECK(ip.extent_ok());
 
     std::printf("##IMG_INODE_MT_STATE## threads=4w+2r ops=%llu alloc=%llu free=%llu "
-                "reads=%llu free_inodes=%llu fr_entries=%llu pool=%llu/%llu\n",
+                "reads=%llu free_inodes=%llu fr_entries=%llu nodes=%llu/%llu\n",
                 (unsigned long long)mt_ops,
                 (unsigned long long)c.allocs.load(),
                 (unsigned long long)c.frees.load(),
                 (unsigned long long)c.reads.load(),
                 (unsigned long long)ip.free_total(),
                 (unsigned long long)ip.fr_entry_count(),
-                (unsigned long long)ip.fr_pool_used(),
-                (unsigned long long)ip.fr_pool_capacity());
+                (unsigned long long)ip.fr_node_live(),
+                (unsigned long long)ip.fr_node_peak());
 
     ip.shutdown();
-    std::free(region_mem);
     std::printf("##IMG_INODE_MT_PASS##\n");
     std::fflush(stdout);
 }
@@ -930,22 +912,13 @@ static void grow_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes,
         const uint64_t end = std::min<uint64_t>(begin + p.per, nbits);
         e_blk += bitmap_runs(bm_src, nbits, begin, end).size();
     }
-    const uint64_t slack = 4096;      /* grow 8 块/次，留足切分元素 */
-    const uint64_t cap = e_blk + (uint64_t)p.n * slack;
-    const uint64_t region_bytes = round_up(
-        bm_bytes + (uint64_t)p.n * sizeof(rfs::blk_slice) +
-        (uint64_t)cpu_slots * sizeof(uint32_t) +
-        cap * sizeof(rfs::rfs_blk_elem) + 8u * 1024 * 1024, 4096);
-    uint8_t* region_mem = static_cast<uint8_t*>(std::aligned_alloc(4096, region_bytes));
-    CHECK(region_mem != nullptr);
-    rfs::rfs_elem_region region;
-    region.attach(region_mem, region_bytes);
-    uint8_t* bm = static_cast<uint8_t*>(region.alloc(bm_bytes, 4096));
+    heap_env_t heap = make_img_heap();
+    uint8_t* bm = static_cast<uint8_t*>(std::aligned_alloc(4096, img_round_up(bm_bytes, 4096)));
     CHECK(bm != nullptr);
     std::memcpy(bm, bm_src, bm_bytes);
 
     rfs::blk_group g;
-    CHECK_EQ(g.init({bm, nbits, cpu_slots, msb, nullptr, slack}, &region), RC_OK);
+    CHECK_EQ(g.init({bm, nbits, cpu_slots, msb, nullptr}, &heap), RC_OK);
 
     const rfs::iplane& ip_src = m.inode_plane_;
     const uint32_t n_ext = ip_src.extent_count();
@@ -968,12 +941,10 @@ static void grow_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes,
     cfg.extent_count = n_ext;
     cfg.fr = fr.data();
     cfg.fr_count = n_fr;
-    cfg.fr_capacity = n_fr + rounds + 64;
-    cfg.ext_capacity = n_ext + rounds + 8;
     cfg.grow_batch_pieces = 4;
 
     rfs::inode_space ip;
-    CHECK_EQ(ip.init(cfg, &region, &g), RC_OK);
+    CHECK_EQ(ip.init(cfg, &heap, &g), RC_OK);
 
     const uint64_t free_before = g.free_total();
     uint64_t pieces = ip.pieces();
@@ -1003,7 +974,7 @@ static void grow_suite(const uint8_t* bm_src, uint64_t nbits, uint64_t bm_bytes,
                 (unsigned long long)g.free_total());
 
     ip.shutdown();
-    std::free(region_mem);
+    std::free(bm);
     std::printf("##IMG_GROW_PASS##\n");
     std::fflush(stdout);
 }
