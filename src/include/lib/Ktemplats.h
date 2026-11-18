@@ -40,6 +40,18 @@ public:
  *  - Intrusive-free (node owned by list)
  *  - Uses allocator from Ktemplats
  *  - Suitable for kernel object lists (VM_DESC, tasks, devices, etc.)
+ *
+ * ⚠️ 构造纪律（f3885a9 起，2026-11-18）：本类是**多态类型**（节点分配是
+ *    虚钩子），实例 **必须真的被构造**（普通定义 / placement new）。
+ *    「原始内存 + 清零」不再等价于构造：
+ *      · FPA 页 + ksetmem / kalloc + memset 得到的 struct，内嵌本类成员时
+ *        vptr 是 0，第一次 push_back/pop 就 #PF（cr2=0）；
+ *      · BSS 全局对象同理——全局 C++ 构造函数在本项目不执行，需要在 bring-up
+ *        时显式 `new (&g) T();`；
+ *      · 值初始化临时量（`T{}` 后赋值）**不会**把 vptr 拷过去（隐式拷贝赋值
+ *        不复制 vptr），只能用于已构造实例的数值复位。
+ *    已知的 BSS / 原始内存站点（NVMe `sqs[]`、r8169 `g_tx` / `g_rx_door` 等）
+ *    一律在 bring-up 时显式构造；新增站点照此办理。
  */
 template<typename T>
 class list_doubly
