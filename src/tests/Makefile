@@ -1,5 +1,5 @@
 CXX = g++
-BASE_FLAGS = -g -O2 -pthread -I../include -I/usr/include/efi -Wno-return-type -Wno-multichar -Wno-unused-parameter
+BASE_FLAGS = -g -O2 -pthread -I../include -I/usr/include/efi -Wno-return-type -Wno-multichar -Wno-unused-parameter -Werror=class-memaccess
 CXXFLAGS = $(BASE_FLAGS) -Wno-unused-variable
 LDFLAGS = -lpthread
 

@@ -28,6 +28,7 @@
 | 10 | 一次交互一个逻辑变更；重构与功能不混 commit；message 只写 what/why/ref | §7 |
 | 11 | 每一跳 commit 必须可编译，目标过 TCG 摸到运行时（`RESULT=KSHELL`） | §7.4 |
 | 12 | 仓库分工：kernel 仓只放代码与纯工程文档；实机实验报告、机器隐私数据（MAC / 序列号 / IP / 凭据）、寄存器与内存原始采样、日志路径一律进 `real_mechain_test` 仓 | §7.8 |
+| 13 | 禁止「清零代替构造」：非平凡类型必须真构造；结构体清零一律 `__builtin_memset(&obj, 0, sizeof obj)`，由 `-Werror=class-memaccess` 兜底 | §3.4 |
 
 ---
 
@@ -91,6 +92,11 @@ src/<module>/CMakeLists.txt 定义 Xxx_module OBJECT 库
 $<$<CONFIG:Debug>:-g -O0 -gdwarf-4>
 $<$<CONFIG:Release>:-O2>
 ```
+
+**`-Werror=class-memaccess` 是强制项（2026-11-18 修宪）**，在
+`cmake/compile-options.cmake` 的 `CMAKE_CXX_FLAGS` 里全局设置，覆盖所有
+CMake 目标（含宿主工具）；不要在各模块 CMakeLists 里再重复写，也不要
+按构建类型关掉。口径与写法见 §3.4.1。
 
 **`-fno-builtin` 已移除（2026-11-18 修宪）。** 理由：它把 `memcpy` /
 `memmove` / `memset` / `memcmp` 从编译器视野里摘掉——既不做常量长度内联，
@@ -239,9 +245,49 @@ module_code → in_module_location → event_code → result → reason
 ❌ libc / libc++ 标准库函数
 ❌ 全局 C++ 构造函数（静态初始化顺序未定义）
    → 用 placement new 手动初始化全局对象
+❌ 用清零代替构造（memset / ksetmem_* 落到非平凡类型上）
+   → 原始页 / BSS 上的对象必须 placement new，或在 bring-up 显式构造
 ```
 
 libgcc：允许（整数除法、memcpy 等底层辅助）；`__stack_chk_fail` 只允许经 `--wrap` 劫持到 panic。
+
+#### 3.4.1 「清零 ≠ 构造」与 `-Werror=class-memaccess`（2026-11-18 修宪）
+
+**为什么**：`f3885a9` 起 `list_doubly` 是多态类型，vptr 只在构造函数里写。
+「原始内存 + 清零」不再等于「已构造的对象」——NVMe `sqs[]` 的启动期
+`#PF cr2=0` 就是 FPA 页 + `ksetmem_8` 之后直接 `push_back` 的后果。
+GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可见**时生效：
+`ksetmem_8(void*, ...)` 在函数签名处就把类型擦掉了，于是 UB 一路静默到运行期。
+
+**强制机制**：`cmake/compile-options.cmake` 全局设置
+`-Werror=class-memaccess`（`CMAKE_CXX_FLAGS`，覆盖所有 CMake 目标，包括宿主
+工具；模块各自内联的选项里不重复写）。**该类警告 = 构建失败，不可协商。**
+
+**写法（四条，违反即返工）**：
+
+1. **结构体 / 对象清零**一律写 `__builtin_memset(&obj, 0, sizeof obj)`，
+   让类型回到编译器视野。**禁止** `ksetmem_8(&obj, ...)`、`memset((void*)&obj, ...)`
+   这类把类型擦掉的写法。
+2. **裸字节区**（DMA ring、位图数组、FPA 物理页、PHYACC 窗口）才允许
+   `ksetmem_8/16/32/64`；调用点注释须能看出这是字节区，不是对象。
+3. **非平凡类型**（多态 / 成员带构造函数）：
+   - 原始内存或 BSS 上的实例必须 `new (ptr) T()`，或在 bring-up 入口
+     显式构造（参照 `NVMe_Controller::pre_init`、`kpoolmemmgr_t::Init`、
+     `r8169::kernel::board_create`）；
+   - 值初始化临时量再赋值（`obj = T{}`）**不会**复制 vptr（隐式拷贝赋值
+     不复制 vptr），只能用于已构造实例的数值复位；
+   - 析构同理：先析构，再处理存储。
+4. **禁止绕过**：不得新增 `-Wno-class-memaccess` / `#pragma GCC diagnostic
+   ignored` / `void*` 强转来压掉该类错误。确需对原始内存清零时，写
+   `static_cast<void*>(...)` 并在注释里写明「这是字节区」与大小来源。
+
+**已知正确样例**（改代码前先看）：`Ktemplats.h` 头注「构造纪律」、
+`NVMe_init_and_shutdown.cpp::pre_init`、`kpoolmemmgr.cpp`（HCB 数组 /
+`first_linekd_heap`）、`r8169_board.cpp::board_create`。
+
+**一般化**：不设全局 `-Werror`（历史噪声多、会淹没真问题）；但任何被确认为
+「真实缺陷前兆」的警告类别，必须用 `-Werror=<类别>` 固定下来，并在同一批
+清洗中让该类别归零——`class-memaccess` 是第一例，后续按此办理。
 
 ### 3.5 ASM 纪律
 
