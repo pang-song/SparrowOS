@@ -99,8 +99,9 @@ void board_logf(uint64_t ktime_us, const char* fmt, ...)
 /// RX 门铃的谓词与等待队列。
 ///
 /// **必须在静态存储（BSS）**：M1b 起敲铃的是 ISR，而画板是堆对象，
-/// `board_destroy()` 之后解引用就是 UAF；静态对象的生命周期 = 内核，
-/// 且零初始化、不需要构造函数。
+/// `board_destroy()` 之后解引用就是 UAF；静态对象的生命周期 = 内核。
+/// 但「零初始化」不再等于「可用」：waitq 是多态类型（f3885a9 起），vptr
+/// 只在构造函数里写，故 bring-up 时必须 rx_doorbell_construct()。
 struct rx_doorbell_state {
     volatile uint64_t seq;
     Ktemplats::locked_list<task*> waitq;
@@ -108,6 +109,11 @@ struct rx_doorbell_state {
 rx_doorbell_state g_rx_door;
 
 }  // namespace
+
+void rx_doorbell_construct()
+{
+    new (&g_rx_door) rx_doorbell_state();
+}
 
 /// 唤醒所有等 RX 门铃的人：先推序号，再「锁内 pop → 出锁 flush」。
 /// ISR 安全：不分配、不打日志、不碰画板。

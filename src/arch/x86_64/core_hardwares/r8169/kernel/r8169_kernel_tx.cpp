@@ -95,6 +95,13 @@ inline void dma_fence()
 
 }  // namespace
 
+void tx_construct()
+{
+    /* BSS 只保证全零，不跑构造。g_tx 每个 entry 内嵌多态 locked_list，
+     * vptr 必须由构造函数落下（见 Ktemplats.h 头注「构造纪律」）。 */
+    new (&g_tx) tx_ring_state();
+}
+
 bool tx_ready()
 {
     return __atomic_load_n(&g_tx.ready, __ATOMIC_ACQUIRE) != 0;

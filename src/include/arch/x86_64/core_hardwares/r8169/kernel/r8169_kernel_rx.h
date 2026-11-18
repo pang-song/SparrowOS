@@ -75,6 +75,16 @@ loc_code_t rx_worker_stop(platform& plat);
  */
 void rx_doorbell_ring();
 
+/**
+ * bring-up 时显式构造门铃状态（board_create 调用一次）。
+ *
+ * 门铃对象在 BSS（生命周期 = 内核，ISR 打铃时画板可能已销毁），但
+ * `locked_list<task*> waitq` 自 f3885a9 起是多态类型：BSS 的零初始化
+ * **不写 vptr**，全局 C++ 构造函数在本项目也不执行。不显式构造就直接
+ * block_if_equal → push_back 会经 vptr=0 跳飞（#PF cr2=0）。
+ */
+void rx_doorbell_construct();
+
 /// 门铃序号快照（诊断用；只读）。
 uint64_t rx_doorbell_seq();
 

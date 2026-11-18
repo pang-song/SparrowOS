@@ -76,6 +76,16 @@ struct tx_stats {
 /// 提交前置检查（环已就绪、长度合法）。
 loc_code_t tx_setup_check(platform& plat);
 
+/**
+ * bring-up 时显式构造 TX 环状态（board_create 调用一次）。
+ *
+ * `g_tx` 是 BSS 对象，每个 `tx_entry` 内嵌 `locked_list<task*> waitq`
+ * （多态，f3885a9 起）。零初始化不写 vptr，必须先显式构造，否则第一个
+ * 等待 TX 描述符的线程经 vptr=0 跳飞。构造会值初始化清零，等价于原先
+ * 依赖的 BSS 全零语义。
+ */
+void tx_construct();
+
 /// `online()` 成功后调用：清游标/统计，标记 ready。要求环已由共享核心编程。
 void tx_reset();
 

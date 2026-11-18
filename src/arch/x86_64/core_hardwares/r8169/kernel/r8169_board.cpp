@@ -14,6 +14,8 @@
 
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_board.h"
 
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "memory/kpoolmemmgr.h"
 
 namespace r8169 {
@@ -33,6 +35,13 @@ bool board_create()
     r8169_board* b = new r8169_board();   // 值初始化：状态字与环清零
     if (b == nullptr)
         return false;
+
+    /* BSS 的 TX 环 / RX 门铃只是「全零」，不是「已构造」：内嵌的
+     * locked_list<task*> 是多态类型，vptr 必须显式构造（Ktemplats.h
+     * 「构造纪律」）。这里是唯一的 bring-up 入口，且在 worker/ISR 起跑前，
+     * 重建也不会踩到等待者。 */
+    tx_construct();
+    rx_doorbell_construct();
 
     l2_init(b->l2);   // capture.seq = ~0 等“空”语义不能靠零初始化
 
