@@ -60,4 +60,16 @@ void platform_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
  */
 void platform_time_now(wall_clock_point_t* out);
 
+/**
+ * init 世界专用：归还 FS 专用堆（g_fs_heap）的物理页。
+ *
+ * page_allocator_v2 的页状态账本跨世界交接（init → kernel 共用同一份
+ * all_pages_arr）；FS 堆页若一直挂在 dma 态，kernel 接班后永远拿不回来。
+ * 调用时机 = sink 收尾、`ravenfs_entity_t` 析构之后（堆内分配必须已全部归还）。
+ * 仍有残留时拒绝返还（宁可漏在 dma 态，不把活页交给 page_allocator）。
+ *
+ * panic / 宿主世界不实现也不调用本函数。
+ */
+void fs_heap_teardown();
+
 } // namespace rfs

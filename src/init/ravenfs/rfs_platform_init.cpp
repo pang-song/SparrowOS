@@ -115,7 +115,8 @@ void platform_time_now(wall_clock_point_t* out)
  *   clock  ← init_time_now（同 platform_time_now）
  *   page   ← page_allocator_v2::free_ram_explore + pages_set(dma)
  *   window ← PHYACC_VA（init 自己的 g_phy_window_vbase）
- *   heap   ← g_init_heap（init.elf 的全局 operator new 就是它）
+ *   heap   ← g_fs_heap（页分配器托管的 FS 专用堆，见下方「堆」段；
+ *            与 init.elf 全局 operator new 的 g_init_heap 刻意分离）
  *
  * ctx 一律给 nullptr：本世界没有多实例，表也按"一世界一份"绑定全局。
  * ══════════════════════════════════════════════════════════════════ */
@@ -251,7 +252,80 @@ void* env_ram_va(void* /*ctx*/, uint64_t pa)
 
 const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
 
-/* ─────────────── 堆 ─────────────── */
+/* ─────────────── 堆（FS 专用，页分配器托管）───────────────
+ * 为什么不再用 g_init_heap：FS 的堆需求由**盘面数据量**决定，不能和 init
+ * 主堆抢固定预算。真实脏卷的 fr 快照可达数万条；两棵 RBTree 节点 ≈ 96 B/条，
+ * 46,258 条 ≈ 4.4 MiB，再加常驻位图 640 KiB + 快照缓冲 724 KiB + iplane，
+ * 2 MiB 的 init 堆必爆（2026-11-19 实测：#UD @ operator new trap）。
+ *
+ * 做法：向 page_allocator_v2 要 32 MiB 连续页（state=dma，不再被它发放），
+ * 用 init_heap_v3 的算法在其上建第二个堆；env->heap 指向它。
+ * **不动 init.ld**：init 的 2 MiB 主堆继续服务其余 init 逻辑，两者互不挤占。
+ *
+ * 容量依据：fr 硬上限（4096 块快照 ≈ 1M 条）理论上要 ~100 MiB；32 MiB 覆盖
+ * ~30 万条，远超当前真实脏卷（4.6 万条）。超限时 insert 返回 false，
+ * 挂载失败且盘面一位不改——不会踩内存、不会假成功。
+ */
+constexpr uint64_t kFsHeapBytes        = 32ull << 20;
+constexpr uint64_t kFsHeapBitmapBytes  = kFsHeapBytes / 8 / 8;  /* 1 bit = 8B */
+alignas(64) uint8_t g_fs_heap_bitmap[kFsHeapBitmapBytes];
+init_heap g_fs_heap;
+bool      g_fs_heap_ready = false;
+phyaddr_t g_fs_heap_pa    = 0;
+uint64_t  g_fs_heap_pages = 0;
+
+bool fs_heap_bringup()
+{
+    if (g_fs_heap_ready) return true;
+
+    const uint64_t pages = kFsHeapBytes >> 12;
+    const phyaddr_t pa = page_allocator_v2::free_ram_explore(pages, 12);
+    if (pa == 0) return false;
+    /* 标记为 dma：这块内存由 FS 堆独占，page_allocator 不得再发出去 */
+    if (page_allocator_v2::pages_set({pa, pages << 12}, page_state_t::dma) != 0)
+        return false;
+
+    auto* va = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    g_fs_heap.linktime_init((vaddr_t)(uintptr_t)va, (uint32_t)kFsHeapBytes,
+                            (vaddr_t)(uintptr_t)g_fs_heap_bitmap);
+    g_fs_heap_pa    = pa;
+    g_fs_heap_pages = pages;
+    g_fs_heap_ready = true;
+    return true;
+}
+
+/**
+ * 返还 FS 堆的物理页（init 世界在 sink 收尾时调用一次）。
+ *
+ * 为什么必须显式 teardown：page_allocator_v2 的页状态账本**跨世界交接**
+ * （init → kernel 的 all_pages_arr 是同一份物理内存的表）。FS 堆页如果一直
+ * 挂在 dma 态，kernel 接班后这 32 MiB 永远不可用；必须先归还成 free。
+ *
+ * 返还前置条件：堆内分配必须已全部归还（entity 析构顺序保证这一点）。
+ * 仍有残留就**不返还**——把仍被引用的页交给 page_allocator 是直接踩内存，
+ * 宁可这 32 MiB 漏在 dma 态，也不制造二次故障。
+ */
+void fs_heap_teardown_impl()
+{
+    if (!g_fs_heap_ready) return;
+
+    const uint64_t used = (uint64_t)g_fs_heap.total_size() - g_fs_heap.free_bytes();
+    if (used != 0) {
+        rfs::platform_log("ravenfs heap: teardown 发现 %lu B 未归还，保留 %lu 页不返还",
+                          (unsigned long)used, (unsigned long)g_fs_heap_pages);
+        return;
+    }
+
+    (void)page_allocator_v2::pages_set(
+        {g_fs_heap_pa, g_fs_heap_pages << 12}, page_state_t::free);
+    /* 一行凭证：账本已交还给下一个世界（kernel 的 all_pages_arr 接班）。 */
+    rfs::platform_log("ravenfs heap: 归还 %lu 页到 page_allocator_v2",
+                      (unsigned long)g_fs_heap_pages);
+    g_fs_heap_pa    = 0;
+    g_fs_heap_pages = 0;
+    g_fs_heap_ready = false;
+}
+
 void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
 {
     if (size == 0) return nullptr;
@@ -259,10 +333,11 @@ void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
     /* init_heap 的 align_require_log2 上限 15（32 KiB）。超出的请求**返回
      * nullptr** 而不是悄悄降级——降级会给出不满足调用方要求的指针。 */
     if (align_log2 > 15) return nullptr;
+    if (!fs_heap_bringup()) return nullptr;
 
     alloc_flags_t flags = default_flags;
     flags.align_require_log2 = align_log2;
-    return g_init_heap.alloc((uint32_t)size, flags);
+    return g_fs_heap.alloc((uint32_t)size, flags);
 }
 
 void* env_heap_alloc(void* /*ctx*/, uint64_t size)
@@ -291,8 +366,8 @@ void* env_heap_calloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
 
 void env_heap_free(void* /*ctx*/, void* ptr)
 {
-    if (ptr == nullptr) return;
-    (void)g_init_heap.free(ptr);
+    if (ptr == nullptr || !g_fs_heap_ready) return;
+    (void)g_fs_heap.free(ptr);
 }
 
 const heap_env_t g_heap_env = {
@@ -314,6 +389,13 @@ const rfs_env_t g_rfs_env = {
 };
 
 } // namespace
+
+/* 外部链接的收尾入口（匿名 namespace 里的实现只在本 TU 可见）。
+ * sink 在 entity 析构之后调用一次，见 rfs_platform.h。 */
+void fs_heap_teardown()
+{
+    fs_heap_teardown_impl();
+}
 
 const rfs_env_t* env()
 {

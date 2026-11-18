@@ -71,6 +71,15 @@ int fr_allocator::load(mount* m)
 {
     shutdown();
     if (m == nullptr) return RC_ERR_STATE;
+
+    /* 树的节点内存属于核心堆账：绑定注入堆后才允许插入（见 rfs_alloc.h
+     * fr_pos_tree 的注释）。没有堆直接拒绝，不退回 ::operator new。 */
+    const heap_env_t* tree_heap = m->heap();
+    if (tree_heap == nullptr || tree_heap->alloc == nullptr)
+        return RC_ERR_STATE;
+    pos_.bind_heap(tree_heap);
+    size_.bind_heap(tree_heap);
+
     if (!RFS_IDP_FR_CTL_RSV0_OK(m->sb.inode_data_fr_ctl)) return RC_ERR_STATE;
 
     const uint64_t base = RFS_IDP_FR_CTL_PTR(m->sb.inode_data_fr_ctl);
@@ -155,6 +164,12 @@ int fr_allocator::load(mount* m)
      * len==0 条目跳过；base==0（root）拒绝；越界 / 与前驱后继重叠拒绝；
      * 纯邻接合法（god 的 lower_bound 前驱/自身判定对位：本实现按主树线性定位）。 */
     m_ = m;
+    /* 快照由 god dump_fr 按主树 base 升序写出；真实脏卷 46k 条时，
+     * 「每条从 pos_.begin() 线性 lower_bound」是纯 O(n²)（TCG 下分钟级）。
+     * 单调快路径：ent.base > 已插入最大 base ⇒ lower_bound 必为 end()；
+     * 非升序输入回退原线性查找，语义（前驱/后继重叠判定）不变。 */
+    uint64_t max_base = 0;
+    bool     have_max = false;
     for (uint64_t i = 0; i < h.entry_count; ++i) {
         inode_dataplane_coordinate_free_range_t ent;
         __builtin_memcpy(&ent, buf + sizeof(h) + i * sizeof(ent), sizeof(ent));
@@ -169,7 +184,7 @@ int fr_allocator::load(mount* m)
             return RC_ERR_STATE;
         }
         /* lower_bound(base)：主树升序首个 base >= ent.base */
-        auto it = pos_.begin();
+        auto it = (have_max && ent.base > max_base) ? pos_.end() : pos_.begin();
         while (it != pos_.end() && it->base < ent.base) ++it;
         if (it != pos_.end() && it->base < ent.base + ent.len) {      /* 与后继重叠 */
             rfs_log(m->env, LOG_LEVEL_ERROR,
@@ -195,6 +210,10 @@ int fr_allocator::load(mount* m)
             return RC_ERR_STATE;
         }
         fr_free_ += ent.len;
+        if (!have_max || ent.base > max_base) {
+            max_base = ent.base;
+            have_max = true;
+        }
     }
     rfs_heap_free(m->heap(), buf);
 

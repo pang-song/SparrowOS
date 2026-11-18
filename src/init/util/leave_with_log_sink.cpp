@@ -475,6 +475,20 @@ int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
 
 } // namespace
 
+/**
+ * sink 收尾守卫：把 FS 专用堆的物理页还给 page_allocator_v2。
+ *
+ * 必须是 RAII：本函数有十余条早退路径（挂载失败 / open 失败 / 写失败 /
+ * 校验失败），逐条手写 teardown 必漏。声明顺序保证 `ravenfs_entity_t fs`
+ * 先析构（还清堆内分配），本守卫后跑（返还页）——顺序反了就是把活页交给
+ * page_allocator，见 rfs_platform.h 的 fs_heap_teardown 契约。
+ */
+namespace {
+struct fs_heap_release_guard {
+    ~fs_heap_release_guard() { rfs::fs_heap_teardown(); }
+};
+} // namespace
+
 extern "C" __attribute__((weak))
 int init_leave_with_log_sink(const leave_with_log_header* hdr,
                              const void* payload,
@@ -482,6 +496,8 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
                              const char* target_uuid,
                              blk::device* target)
 {
+    const fs_heap_release_guard heap_guard{};
+
     if (target == nullptr) {
         rfs::platform_log("ravenfs sink: 目标设备为空，无法挂载（uuid=%s）",
                           (target_uuid != nullptr) ? target_uuid : "");

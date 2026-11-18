@@ -20,7 +20,9 @@
  *     再单块写 SB 换指针，旧区延迟释放**（掉电只会留孤儿区 = 泄漏）。
  */
 #include <stdint.h>
+#include <new>                          /* placement new：RBTree 节点走注入堆 */
 #include "init/ravenfs/rfs_platform.h"
+#include "abi/env_properties.h"         /* heap_env_t */
 #include "lib/Ktemplats.h"
 #include "ravenfs/disk_struct_v2.0.h"
 
@@ -68,6 +70,73 @@ struct fr_interval {
  * 必须是具外部链接的函数：Ktemplats::RBTree 的 Compare 是模板非类型参数。 */
 int cmp_fr_pos(const fr_interval& a, const fr_interval& b);    ///< base 升序（唯一）
 int cmp_fr_size(const fr_interval& a, const fr_interval& b);   ///< (len,base) 升序
+
+/**
+ * fr 的 RBTree 节点**必须走注入堆**（rfs_env.h 接线条款：分配器节点缓冲属于
+ * 核心堆账，不属于世界的 ::operator new）。默认 RBTree 用 `new Node`：
+ *   · init 世界 → 全局 operator new → 2 MiB 的 init 堆，OOМ 是 trap；
+ *   · 真实脏卷（46k 条 fr）两棵树 ≈ 4.4 MB，必爆。
+ * 因此派生两个树类型，把 allocate_node / deallocate_node 覆写到 env heap：
+ * OOM 变成可回滚的 nullptr（insert 返回 false），盘面一位不动。
+ *
+ * 析构纪律（Ktemplats.h 头注）：RBTree 基类没有虚析构，节点释放只能靠
+ * **派生类析构先 clear()**；否则成员树析构时节点全部泄漏。heap_ 是派生类
+ * 成员，析构顺序在基类之后……所以 clear() 必须在 ~fr_*_tree 函数体内、
+ * heap_ 仍然有效时完成。
+ */
+class fr_pos_tree : public Ktemplats::RBTree<fr_interval, cmp_fr_pos> {
+public:
+    ~fr_pos_tree() { this->clear(); }
+    void bind_heap(const heap_env_t* h) { heap_ = h; }
+
+protected:
+    using Base = Ktemplats::RBTree<fr_interval, cmp_fr_pos>;
+    using Node = typename Base::Node;
+    Node* allocate_node(const fr_interval& val) override
+    {
+        if (heap_ == nullptr || heap_->alloc == nullptr) return nullptr;
+        void* p = heap_->alloc(heap_->ctx, sizeof(Node));
+        if (p == nullptr) return nullptr;
+        return new (p) Node(val);
+    }
+    void deallocate_node(Node* n) override
+    {
+        if (n == nullptr) return;
+        n->~Node();
+        if (heap_ != nullptr && heap_->free != nullptr)
+            heap_->free(heap_->ctx, n);
+    }
+
+private:
+    const heap_env_t* heap_ = nullptr;
+};
+
+class fr_size_tree : public Ktemplats::RBTree<fr_interval, cmp_fr_size> {
+public:
+    ~fr_size_tree() { this->clear(); }
+    void bind_heap(const heap_env_t* h) { heap_ = h; }
+
+protected:
+    using Base = Ktemplats::RBTree<fr_interval, cmp_fr_size>;
+    using Node = typename Base::Node;
+    Node* allocate_node(const fr_interval& val) override
+    {
+        if (heap_ == nullptr || heap_->alloc == nullptr) return nullptr;
+        void* p = heap_->alloc(heap_->ctx, sizeof(Node));
+        if (p == nullptr) return nullptr;
+        return new (p) Node(val);
+    }
+    void deallocate_node(Node* n) override
+    {
+        if (n == nullptr) return;
+        n->~Node();
+        if (heap_ != nullptr && heap_->free != nullptr)
+            heap_->free(heap_->ctx, n);
+    }
+
+private:
+    const heap_env_t* heap_ = nullptr;
+};
 
 /**
  * inode 数据面 fr：主从双红黑树的装载 / best-fit 分配 / 幂等释放 / 写回。
@@ -134,8 +203,8 @@ private:
     int write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint64_t count);
 
     mount* m_ = nullptr;
-    Ktemplats::RBTree<fr_interval, cmp_fr_pos>  pos_;       ///< 主树：base 唯一
-    Ktemplats::RBTree<fr_interval, cmp_fr_size> size_;      ///< 从树：(len,base)
+    fr_pos_tree  pos_;                                      ///< 主树：base 唯一
+    fr_size_tree size_;                                     ///< 从树：(len,base)
     uint64_t entry_count_   = 0;
     uint64_t fr_free_       = 0;   ///< 空闲 inode 总数（god fr_free_ 对位）
     uint64_t region_base_   = 0;   ///< 快照区首块（SB.inode_data_fr_ctl.ptr）
