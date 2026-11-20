@@ -60,23 +60,38 @@ loc_code_t full_up(const pcie_cfg::bdf_t& bdf)
 {
     kernel_platform& plat = active_platform();
 
-    // ① 设备本身。online 失败时它已经自己回滚到 offline。
-    const loc_code_t dev_rc = online(bdf, online_opts{});
-    if (dev_rc != 0)
-        return dev_rc;
-
+    // ① 画板 —— **必须先于 online**。
+    //
+    //    `board_create()` 里的 `tx_construct()` 对 BSS 上的 TX 环做 placement
+    //    new：它重建 g_tx，**把 `ready` 归零**（构造就是初值）。而 `ready=1`
+    //    的唯一发布点是 `online()` 末尾的 `tx_reset()`。所以顺序只能是
+    //    「建板 → online」；反过来（先 online 再建板）会把刚竖起来的 ready
+    //    抹掉，症状是 `r8169 dump mem` / `tx ping` 一律
+    //    "TX channel not ready"（2026-11-20 实机撞到：
+    //    `0a6da37` 把 tx_construct 塞进 board_create 之后，full 路径的
+    //    online→board 顺序就再也没跑通过）。
+    //
+    //    画板本身不访问设备（r8169_board.h 头注："分配发生在碰设备之前"），
+    //    提前到第一步没有副作用；失败就 fail-fast，不留半套状态。
     bool board_made = false;
-    bool ok = true;
-
-    // ② 画板（可能上一轮已经建过：存在就复用，不重复分配）。
     if (board() == nullptr) {
         if (board_create()) {
             board_made = true;
         } else {
             plat.log(log_level::error, "full: board_create failed");
-            ok = false;
+            return SRC_LOC();
         }
     }
+
+    // ② 设备本身。online 失败时它已经自己回滚到 offline。
+    const loc_code_t dev_rc = online(bdf, online_opts{});
+    if (dev_rc != 0) {
+        if (board_made)
+            board_destroy();
+        return dev_rc;
+    }
+
+    bool ok = true;
 
     // ③ worker（RX 环唯一读者）
     if (ok && !rx_worker_active()) {

@@ -39,7 +39,14 @@ bool board_create()
     /* BSS 的 TX 环 / RX 门铃只是「全零」，不是「已构造」：内嵌的
      * locked_list<task*> 是多态类型，vptr 必须显式构造（Ktemplats.h
      * 「构造纪律」）。这里是唯一的 bring-up 入口，且在 worker/ISR 起跑前，
-     * 重建也不会踩到等待者。 */
+     * 重建也不会踩到等待者。
+     *
+     * ⚠️ 顺序契约：本函数必须在 `online()` **之前**调用。
+     * `tx_construct()` 重建 g_tx 就把 `ready` 归零（构造即初值），而
+     * `ready=1` 的发布点是 `online()` 末尾的 `tx_reset()`。先 online 再建板
+     * = 把 ready 抹掉，表现为 `dump mem` / `tx ping` 一律
+     * "TX channel not ready"（2026-11-20 实机事故：0a6da37 引入本函数后，
+     * full 路径仍是 online→board，整条 TX 实验链静默失效 3 天）。 */
     tx_construct();
     rx_doorbell_construct();
 
