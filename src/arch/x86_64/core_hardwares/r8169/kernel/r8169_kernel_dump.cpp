@@ -126,8 +126,17 @@ void mac_from_regs(uint32_t mac0, uint32_t mac4, uint8_t mac[6])
 }
 
 // ── 平台回调 ────────────────────────────────────────────────────────
+
+/// 定义在文件后段（tally 采样器）；`tx_post_cb` 要在这里调用它。
+void tally_sample(bool force);
+
 int tx_post_cb(void*, const void* frame, uint32_t len, uint32_t slot)
 {
+    // tally 采样挂在这里而不是引擎进度行上：进度行只在「一个 burst + 补洞
+    // 都成功」之后才打，引擎一卡就断流，而那正是最该采样的窗口。
+    // `tx_post` 每提交一帧都会走，墙钟 1 秒闸门保证稳定 1 Hz。
+    tally_sample(false);
+
     if (slot >= kDumpSlots)
         return -1;
 
@@ -263,53 +272,98 @@ void log_ring_printf(const char* fmt, ...)
     log_ring_push(tmp, n);
 }
 
-// ── 欠载计数器：DTCCR tally dump ────────────────────────────────────
+/// 纯格式化到调用方缓冲（不碰日志环）—— 给命令层即时回显用。
+uint32_t format_into(char* buf, uint32_t cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const uint64_t packed = klog::vprintkv2(fmt, ap, buf, cap);
+    va_end(ap);
+    return static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+}
+
+// ── tally 计数器采样（DTCCR）────────────────────────────────────────
 //
-// 为什么要它：`TxUndrn` 是这颗芯片唯一明确署名 "underrun" 的观测面。
-//   · TX 描述符**没有**任何错误状态位（opts1 只有 OWN/EOR/FS/LS/LGSEN/
-//     MSS/len），"哪一帧欠载"从环里查不出来，只能按秒拿计数对账；
-//   · ISR 的 TER(bit3) 在 8168B 手册里只写 "aborted due to excessive
-//     collisions"，全双工下不会触发，它是否兼报欠载**未知**，不能当判据。
+// 为什么要它：`TxUndrn` 是这颗芯片唯一署名 "underrun" 的观测面
+// （8168B 寄存器手册 §2.2："Tx underrun and discard packets"）。TX 描述符
+// 没有错误状态位，ISR 的 TER 只报 excessive collisions（全双工不会置位），
+// 所以"帧在线上坏掉"在发送侧只剩这一个窗口可看。
 //
-// 两条硬约束（都是先查清楚才敢写的前提）：
-//   1. **tally dump 要求接收器使能**。Linux `rtl8169_update_counters`：
-//      "Some chips are unable to dump tally counters when the receiver is
-//       disabled." → 采样点必须在 work 模式（RxEnb=1）；RxEnb 关掉时只报
-//      一次跳过，不硬来。这也是 txlab 那类纯 TX 模式读不到欠载计数的原因。
-//   2. `TxUndrn` 是 **16 位**：4K 分片无合并档约 2000/s，**33 s 就回绕**。
-//      所以必须每秒采一次 —— 正好挂在引擎的逐秒行上，不额外加节拍。
+// **只读 TxUndrn 是不诚实的**：它天然可以是 0，而 0 有两种完全不同的含义
+// ——"真的没欠载"和"根本没读到"。所以同一次 dump 必须把 `TxOk` 一起读出来
+// 当证人：`TxOk` 要跟着 `tx submitted` 涨，否则这条 DMA 通路就是坏的，
+// `undrn=0` 不能当结论。首采还会把前 16 B 原始字节打出来，布局不对时一眼
+// 能看穿（8168H 沿用 8168B 的 13 项布局是**推断**，不是手册保证）。
 //
-// `CounterDump` 是非破坏性快照；清零是 `CounterReset`，这里绝不用。
-constexpr uint64_t kTallyDumpTimeoutUs = 10ull * 1000ull;   // Linux: 10us × 1000 次
+// 采样时刻必须与引擎进度解耦：引擎一进 `fill_holes` 就不再打进度行，而那
+// 正是要采样的那几十秒（2026-11-20 的 4K 轮：3 个采样点全落在数据开跑
+// 之前的同一毫秒里）。所以采样挂在 `tx_post`（每提交一帧都会走）上，用
+// **墙钟** 1 秒闸门；另外在 `dump stats` 与引擎返回前各强制采一次。
+//
+// 并发：dump 线程与 kshell（`dump stats`）可能同时进来 → 忙标志串行化，
+// 抢不到就跳过本次。宁可少一个采样点，也不要两个写者同时改 DTCCR。
+//
+// `CounterDump`(bit3) 是非破坏性快照；清零是 `CounterReset`(bit0)，这里不用。
+constexpr uint64_t kTallySampleIntervalUs = 1000ull * 1000ull;
+constexpr uint64_t kTallyDumpTimeoutUs = 10ull * 1000ull;
 
 alignas(64) uint8_t g_tally[D::TallyBytes];   // CntrAddr 要求 64 B 对齐
 uint64_t g_tally_pa = 0;
 bool     g_tally_pa_ok = false;
-bool     g_tally_baselined = false;    ///< 是否已取过基线（首次只取基线不算增量）
+bool     g_tally_baselined = false;   ///< 是否已取过基线（首次只取基线不算增量）
+bool     g_tally_raw_done = false;    ///< 原始字节是否已打（只打一次）
 bool     g_tally_skip_warned = false;
 bool     g_tally_fail_warned = false;
+bool     g_tally_suspect_warned = false;
 uint16_t g_undrn_prev = 0;
-uint64_t g_undrn_total = 0;            ///< 绕回已展开的累计（本次 dump 会话内）
+uint64_t g_undrn_total = 0;
+uint64_t g_tally_next_us = 0;
+volatile uint32_t g_tally_busy = 0;   ///< 采样互斥（dump 线程 vs kshell）
 
-/// 读一次欠载计数器（非破坏性快照）。成功返回 true 并写 `*out`。
+struct tally_snapshot {
+    uint64_t txok;
+    uint64_t txer;
+    uint16_t txabt;
+    uint16_t undrn;
+};
+
+inline uint16_t rd_le16(const uint8_t* p)
+{
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t rd_le32(const uint8_t* p)
+{
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint64_t rd_le64(const uint8_t* p)
+{
+    return static_cast<uint64_t>(rd_le32(p)) |
+           (static_cast<uint64_t>(rd_le32(p + 4)) << 32);
+}
+
+/// 触发一次 DTCCR dump 并把四个字段解出来。不做节流、不打印、不判死。
 ///
-/// 调用点保证：work 模式、RxEnb=1、引擎线程上下文（单线程，无并发读者）。
-bool tally_read_underrun(controller* ctl, uint16_t* out)
+/// 调用点保证：RxEnb=1（tally dump 要求接收器使能，见 Linux
+/// `rtl8169_update_counters` 的注释）、已持有 `g_tally_busy`。
+bool tally_dump_once(controller* ctl, tally_snapshot* out)
 {
     if (!g_tally_pa_ok) {
         // BSS 里 64 B 对齐的 64 B 对象必然落在一页之内 → 物理连续。
-        // 失败只可能是映射面本身坏了，那就一直失败（由调用方报一次）。
         if (!kernel_va_to_phys_contiguous(reinterpret_cast<vaddr_t>(g_tally),
                                           D::TallyBytes, &g_tally_pa))
             return false;
         g_tally_pa_ok = true;
     }
 
-    // 每次 dump 都重写一遍地址，顺序照抄 Linux `rtl8169_do_counters()`：
-    // High → PCI commit → Low(地址) → Low(地址|命令)。省掉这几笔 MMIO 没有
-    // 任何收益，而"命令完成后地址位是否保留"手册没写死 —— 不赌。
+    // 每次重写地址，顺序照抄 Linux `rtl8169_do_counters()`：
+    // High → PCI commit → Low(地址) → Low(地址|命令)。
     ctl->w32(R::CounterAddrHigh, static_cast<uint32_t>(g_tally_pa >> 32));
-    (void)ctl->r8(R::ChipCmd);   // PCI commit（Linux rtl_pci_commit）
+    (void)ctl->r8(R::ChipCmd);   // PCI commit（rtl_pci_commit）
     ctl->w32(R::CounterAddrLow, static_cast<uint32_t>(g_tally_pa));
     ctl->w32(R::CounterAddrLow,
              static_cast<uint32_t>(g_tally_pa) | D::CounterDump);
@@ -322,10 +376,113 @@ bool tally_read_underrun(controller* ctl, uint16_t* out)
             return false;
     }
 
-    *out = static_cast<uint16_t>(g_tally[D::TallyTxUnderrunOffset]) |
-           static_cast<uint16_t>(
-               static_cast<uint16_t>(g_tally[D::TallyTxUnderrunOffset + 1u]) << 8);
+    out->txok = rd_le64(&g_tally[D::TallyTxOkOffset]);
+    out->txer = rd_le64(&g_tally[D::TallyTxErrorOffset]);
+    out->txabt = rd_le16(&g_tally[D::TallyTxAbortOffset]);
+    out->undrn = rd_le16(&g_tally[D::TallyTxUnderrunOffset]);
     return true;
+}
+
+/// 一次采集的结果。`busy` 是并发退让，不算故障；其余三种都要报出来，
+/// 因为它们区分的是"没采到"的不同原因 —— 混成一个 false 就没法诊断。
+enum class tally_rc : uint8_t {
+    ok = 0,
+    busy,      ///< 另一个上下文正在采（dump 线程 vs kshell），本次让路
+    no_dev,    ///< 控制器不在（offline / 未 online）
+    rx_off,    ///< RxEnb=0：tally dump 在这个状态下读不出来（Linux 同款限制）
+    timeout,   ///< CounterDump 没有自清
+};
+
+/// 采集一次（含基线与 16 位回绕展开）。不打印。
+tally_rc tally_acquire(tally_snapshot* s, uint16_t* delta)
+{
+    if (__atomic_exchange_n(&g_tally_busy, 1u, __ATOMIC_ACQUIRE) != 0)
+        return tally_rc::busy;
+
+    tally_rc rc = tally_rc::no_dev;
+    controller* ctl = online_controller();
+    if (ctl != nullptr) {
+        const uint8_t chip = ctl->r8(R::ChipCmd);
+        if ((chip & D::CmdRxEnb) == 0 || chip == 0xFFu) {
+            rc = tally_rc::rx_off;
+        } else if (!tally_dump_once(ctl, s)) {
+            rc = tally_rc::timeout;
+        } else {
+            if (!g_tally_baselined) {
+                // 首次只取基线：计数器是**开机以来**累计的，把历史值算进来
+                // 没有意义。
+                g_tally_baselined = true;
+                g_undrn_prev = s->undrn;
+            }
+            *delta = static_cast<uint16_t>(s->undrn - g_undrn_prev);
+            g_undrn_prev = s->undrn;
+            g_undrn_total += *delta;
+            rc = tally_rc::ok;
+        }
+    }
+
+    __atomic_store_n(&g_tally_busy, 0u, __ATOMIC_RELEASE);
+    return rc;
+}
+
+/// 采样一次并打到日志环。`force` = 跳过 1 秒闸门（引擎退出 / 命令层强制）。
+///
+/// 输出（首采多一行原始字节，用于核对 8168H 的 tally 布局）：
+///   tally| raw 0x........ 0x........ 0x........ 0x........
+///   tally| ok=<TxOk> er=<TxER> abt=<TxAbt> undrn=<会话累计> d=<本秒>
+///
+/// 自证：`ok` 必须跟着提交数涨。`ok==0 && sub>0` 会额外打一条 SUSPECT ——
+/// 意思是这条 DMA 通路根本没读到东西，此时 undrn 的任何值都不可用。
+void tally_sample(bool force)
+{
+    const uint64_t now = ktime::get_microsecond_stamp();
+    if (!force && now < g_tally_next_us)
+        return;
+    g_tally_next_us = now + kTallySampleIntervalUs;
+
+    tally_snapshot s{};
+    uint16_t d = 0;
+    const tally_rc rc = tally_acquire(&s, &d);
+    if (rc == tally_rc::busy)
+        return;
+
+    if (rc != tally_rc::ok) {
+        // 每种原因只报一次，避免每秒刷屏；`busy` 不算故障，不报。
+        if (rc == tally_rc::rx_off && !g_tally_skip_warned) {
+            g_tally_skip_warned = true;
+            log_ring_printf("tally| skipped: rx disabled — tally dump 读不出");
+        } else if (rc != tally_rc::rx_off && !g_tally_fail_warned) {
+            g_tally_fail_warned = true;
+            log_ring_printf("tally| dump failed (%s) — 读数不可用",
+                            (rc == tally_rc::no_dev) ? "no controller"
+                                                     : "counter dump timeout");
+        }
+        return;
+    }
+
+    if (!g_tally_raw_done) {
+        g_tally_raw_done = true;
+        log_ring_printf("tally| raw 0x%08x 0x%08x 0x%08x 0x%08x",
+                        static_cast<unsigned>(rd_le32(&g_tally[0])),
+                        static_cast<unsigned>(rd_le32(&g_tally[4])),
+                        static_cast<unsigned>(rd_le32(&g_tally[8])),
+                        static_cast<unsigned>(rd_le32(&g_tally[12])));
+    }
+
+    log_ring_printf("tally| ok=%lu er=%lu abt=%lu undrn=%lu d=%lu",
+                    static_cast<unsigned long>(s.txok),
+                    static_cast<unsigned long>(s.txer),
+                    static_cast<unsigned long>(s.txabt),
+                    static_cast<unsigned long>(g_undrn_total),
+                    static_cast<unsigned long>(d));
+
+    // 自证：通路活着的话 TxOk 一定跟着提交数走。
+    const uint64_t sub = tx_current().submitted;
+    if (s.txok == 0 && sub != 0 && !g_tally_suspect_warned) {
+        g_tally_suspect_warned = true;
+        log_ring_printf("tally| SUSPECT ok=0 而 sub=%lu — dump 通路没读到东西",
+                        static_cast<unsigned long>(sub));
+    }
 }
 
 void log_cb(void*, const char* fmt, ...)
@@ -368,38 +525,6 @@ void log_cb(void*, const char* fmt, ...)
                         (unsigned long)is.tx_err, (unsigned long)is.other,
                         (unsigned long)is.stray,
                         static_cast<unsigned>(is.last_status));
-
-        // 欠载计数器：与逐秒行同一秒采样。16 位计数器必须每秒采一次（见
-        // `tally_read_underrun` 上方约束 2）；`undrn` 是本次会话累计（已展开
-        // 16 位回绕），`d` 是这一秒的增量。
-        controller* ctl = online_controller();
-        const uint8_t chip = (ctl != nullptr) ? ctl->r8(R::ChipCmd) : 0;
-        if (ctl == nullptr || (chip & D::CmdRxEnb) == 0 || chip == 0xFFu) {
-            if (!g_tally_skip_warned) {
-                g_tally_skip_warned = true;
-                log_ring_printf("tally| skipped: rx disabled (chipcmd=0x%02x)",
-                                static_cast<unsigned>(chip));
-            }
-        } else {
-            uint16_t u = 0;
-            if (tally_read_underrun(ctl, &u)) {
-                if (!g_tally_baselined) {
-                    // 首次只取基线：把开机以来的累计当成本轮起点，否则第一秒
-                    // 会把历史值全算进来。
-                    g_tally_baselined = true;
-                    g_undrn_prev = u;
-                }
-                const uint16_t d = static_cast<uint16_t>(u - g_undrn_prev);
-                g_undrn_prev = u;
-                g_undrn_total += d;
-                log_ring_printf("tally| undrn=%lu d=%lu",
-                                (unsigned long)g_undrn_total,
-                                (unsigned long)d);
-            } else if (!g_tally_fail_warned) {
-                g_tally_fail_warned = true;
-                log_ring_printf("tally| dump failed (timeout/not armed)");
-            }
-        }
     }
 }
 
@@ -497,6 +622,10 @@ KURD_t dump_entry(void*)
              "dump: thread done rc=%d err=%lu session=0x%lx",
              rc, static_cast<unsigned long>(b->dump.last_err),
              static_cast<unsigned long>(b->dump.session));
+
+    // 收尾强制采一次：引擎一失败就不再走 tx_post，逐秒采样也跟着停，
+    // 而"这一轮欠载了多少"正是跑完之后最需要的那个数。
+    tally_sample(true);
     return KURD_t{};
 }
 
@@ -549,6 +678,42 @@ void dump_log_reset()
 }
 
 bool dump_active() { return g_tid != 0; }
+
+/// 立即采一次 tally 计数器并格式化到调用方缓冲（供 `r8169 dump stats`）。
+///
+/// 为什么要"随时可采"：引擎卡死/失败之后，逐秒采样也跟着停；而"这一轮到底
+/// 欠载了多少次"偏偏是跑完之后最想知道的那一个数。计数器是非破坏性的，
+/// 命令层读一次不影响后续采样。
+///
+/// @return 写入长度（不含 NUL）；0 = 没采到，`buf` 里有原因说明。
+uint32_t dump_tally_report(char* buf, uint32_t cap)
+{
+    if (buf == nullptr || cap < 64)
+        return 0;
+
+    tally_snapshot s{};
+    uint16_t d = 0;
+    const tally_rc rc = tally_acquire(&s, &d);
+    if (rc != tally_rc::ok) {
+        const char* why = "unknown";
+        switch (rc) {
+        case tally_rc::busy:    why = "busy（另一个上下文正在采，稍后再敲）"; break;
+        case tally_rc::no_dev:  why = "no controller（先 r8169 online）"; break;
+        case tally_rc::rx_off:  why = "rx disabled（tally dump 要求 RxEnb=1）"; break;
+        case tally_rc::timeout: why = "counter dump timeout"; break;
+        case tally_rc::ok:      break;
+        }
+        return format_into(buf, cap, "tally: 读取失败 — %s", why);
+    }
+
+    return format_into(buf, cap,
+                       "tally: ok=%lu er=%lu abt=%lu undrn=%lu d=%lu",
+                       static_cast<unsigned long>(s.txok),
+                       static_cast<unsigned long>(s.txer),
+                       static_cast<unsigned long>(s.txabt),
+                       static_cast<unsigned long>(g_undrn_total),
+                       static_cast<unsigned long>(d));
+}
 
 
 uint64_t dump_tid() { return g_tid; }

@@ -57,6 +57,16 @@ loc_code_t dump_stop(platform& plat);
 /// 是否有 dump 线程（含已结束但未收尸的）。
 bool dump_active();
 
+/// 立即采一次 tally 计数器（TxOk/TxER/TxAbt/TxUndrn）并**格式化到调用方缓冲**。
+///
+/// 供 `r8169 dump stats` 用：引擎卡死或失败之后逐秒采样会随 `tx_post` 一起
+/// 停，而"这一轮究竟欠载了多少"正是跑完之后最需要的那个数。计数器是
+/// **非破坏性**的（`CounterDump`，不是 `CounterReset`），随时读都不影响后续采样。
+///
+/// @param buf 输出缓冲；@param cap 总容量（含结尾 NUL），< 64 直接拒绝
+/// @return 写入长度（不含 NUL）；0 = 没采到，`buf` 里写着原因
+uint32_t dump_tally_report(char* buf, uint32_t cap);
+
 /// 把引擎线程的日志环里**还没吐过**的行按时间顺序吐出来（供 `r8169 dump log`）。
 ///
 /// 为什么需要单独一个口子：`kernel_platform::log` 的 sink 只在命令执行期间

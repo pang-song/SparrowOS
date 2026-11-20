@@ -91,7 +91,10 @@ inline constexpr uint32_t CounterDump = 0x08;
 // and discard packets (only possible on jumbo frames)"）。TX 描述符没有错误位，
 // 所以"哪一帧欠载"查不出来，只能按秒对账。
 inline constexpr uint32_t TallyBytes = 64;
-inline constexpr uint32_t TallyTxUnderrunOffset = 62;   // 16-bit，小端
+inline constexpr uint32_t TallyTxOkOffset = 0;          // u64
+inline constexpr uint32_t TallyTxErrorOffset = 16;      // u64（abort+carrier lost+underrun+collision）
+inline constexpr uint32_t TallyTxAbortOffset = 60;      // u16
+inline constexpr uint32_t TallyTxUnderrunOffset = 62;   // u16，小端
 
 // Cfg9346Bits（Cfg9346, 0x50，低 2 位有效）
 inline constexpr uint32_t Cfg9346_Lock = 0x00;
@@ -581,7 +584,12 @@ static_assert(Cfg9346_Unlock == 0xc0u, "Cfg9346.Unlock");
 static_assert(CounterReset == 0x01u, "DumpCounterCommand.CounterReset");
 static_assert(CounterDump == 0x08u, "DumpCounterCommand.CounterDump");
 static_assert(TallyBytes == 64u, "tally counter block bytes");
+static_assert(TallyTxOkOffset == 0u, "tally TxOk offset");
+static_assert(TallyTxErrorOffset == 16u, "tally TxER offset");
+static_assert(TallyTxAbortOffset == 60u, "tally TxAbt offset");
 static_assert(TallyTxUnderrunOffset == 62u, "tally TxUndrn offset");
+static_assert(TallyTxOkOffset + 8u <= TallyBytes, "tally TxOk 在块内");
+static_assert(TallyTxErrorOffset + 8u <= TallyBytes, "tally TxER 在块内");
 static_assert(TallyTxUnderrunOffset + 2u <= TallyBytes, "tally TxUndrn 在块内");
 static_assert((TallyBytes & (TallyBytes - 1u)) == 0u, "tally 块 64 B 对齐");
 static_assert(DescOwn == 0x80000000u, "tx desc DescOwn");

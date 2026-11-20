@@ -1158,6 +1158,16 @@ KURD_t do_dump(const line_t* line, exec_log_slice& out)
                       (unsigned long)is.stray,
                       (unsigned)is.last_status);
         }
+
+        // tally 计数器：**无条件**在命令上下文里现采一次（不等 1 秒闸门）。
+        // 引擎卡死/失败之后逐秒采样会随 tx_post 一起停，而"这一轮欠载了多少"
+        // 正是跑完之后最需要的那个数。`TxOk` 是自证量：它必须跟着 submitted
+        // 涨，否则这条 DMA 通路根本读不出东西，undrn 的任何值都不可用。
+        {
+            char tally_buf[192];
+            if (r8169::kernel::dump_tally_report(tally_buf, sizeof(tally_buf)) != 0)
+                out.print(klog::level::INFO, "dump: %s\n", tally_buf);
+        }
         return KURD_t{};
     }
 
