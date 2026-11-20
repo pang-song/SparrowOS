@@ -558,13 +558,22 @@ bool wait_slot(run_ctx& c, uint32_t slot)
     return c.plat->tx_wait(c.plat->ctx, slot, 0) == 0;
 }
 
+/// 一批的墙钟分解（微秒）。为什么要有它（2026-11-21）：1.5k 实机轮每批
+/// ≈ 19 ms，而 64 帧在 1 Gbps 上只占 0.78 ms。这 18 ms 花在「写描述符」
+/// 「等完成」「补洞的 checkpoint 往返」三者中的哪一个，现有的
+/// `burst/frames/rate` 三个数分不出来 —— 而这三个方向对应三种完全不同的修法。
+struct burst_timing {
+    uint64_t post_us;      ///< 64 张描述符写进环 + 一次门铃
+    uint64_t wait_us;      ///< 等这一批全部完成
+    uint64_t max_wait_us;  ///< 其中最长的**单次** tx_wait（真睡的那一次）
+};
+
 /// 一个 burst：先全部 post，再**倒序** wait（从批尾往批首收）。
 ///
 /// 为什么倒着等（设计方 2026-11-21）：`tx_wait` 是阻塞等待，一次真睡就要
 /// 付一次「ISR 唤醒任务」的固定代价。正向等的话，批内每一帧都会各睡一次
 /// —— 2026-11-20 的 1.5k 实机轮（`memdump_1.5k_merge_r2`）量到 3,300 fps、
-/// 4.5 MB/s：帧长 1514 B 的线上时间只有 12 µs，而一次唤醒约 300 µs，于是
-/// 64 帧被拖成 20.8 ms，链路 96% 的时间在空转。同一台机同一条线上 9 KB 帧
+/// 4.5 MB/s：帧长 1514 B 的线上时间只有 12 µs。同一台机同一条线上 9 KB 帧
 /// 却是 100 MB/s —— 差别只在"一次唤醒能摊到几帧"。
 ///
 /// 倒序之后只有**第一次** wait 会真的睡（等批尾），其余 62 次谓词已置位、
@@ -575,19 +584,38 @@ bool wait_slot(run_ctx& c, uint32_t slot)
 /// `cookie->done` 一旦置位，同批更早的那些在**同一次**回收里必然已被置位，
 /// 后续 `tx_wait` 不是"赌它完成了"，而是确定性地看到已置位的谓词。
 /// 错误检查一个不少：每帧照样走 `tx_wait`，`status != 0` 照样报。
-bool send_burst(run_ctx& c, uint64_t first_seq, const chunk* chunks, uint32_t n)
+///
+/// 2026-11-21 复跑结论（`memdump_1.5k_merge_r4`）：吞吐**没有变化**
+/// （中位仍是 3,392 fps）。所以上面那段"唤醒代价"的推断是错的，倒序等
+/// 留着只是不再做无用功；真正的 19 ms 要靠 `burst_timing` 分出来。
+bool send_burst(run_ctx& c, uint64_t first_seq, const chunk* chunks, uint32_t n,
+                burst_timing* tm)
 {
+    const uint64_t t_post0 = c.plat->now_us(c.plat->ctx);
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t slot =
             static_cast<uint32_t>((first_seq + i) % spdb_md_window);
         if (!post_data(c, first_seq + i, chunks[i], slot))
             return false;
     }
+    const uint64_t t_wait0 = c.plat->now_us(c.plat->ctx);
+
+    uint64_t max_wait = 0;
     for (uint32_t k = n; k-- > 0;) {
         const uint32_t slot =
             static_cast<uint32_t>((first_seq + k) % spdb_md_window);
+        const uint64_t w0 = c.plat->now_us(c.plat->ctx);
         if (!wait_slot(c, slot))
             return false;
+        const uint64_t dt = c.plat->now_us(c.plat->ctx) - w0;
+        if (dt > max_wait)
+            max_wait = dt;
+    }
+
+    if (tm != nullptr) {
+        tm->post_us = t_wait0 - t_post0;
+        tm->wait_us = c.plat->now_us(c.plat->ctx) - t_wait0;
+        tm->max_wait_us = max_wait;
     }
     return true;
 }
@@ -786,6 +814,11 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
     uint64_t prev_bytes = 0;
     uint64_t prev_cp = 0;
     uint64_t prev_bursts = 0;
+    // 窗口内的墙钟分解（微秒，累加）
+    uint64_t w_post_us = 0;
+    uint64_t w_wait_us = 0;
+    uint64_t w_fill_us = 0;
+    uint64_t w_maxwait_us = 0;
 
     progress_store(c, spdb_md_phase::data, 0, 0, 0, 0, 0);
 
@@ -811,15 +844,22 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
         if (n == 0)
             break;
 
-        if (!send_burst(c, first, chunks, n))
+        burst_timing tm{};
+        if (!send_burst(c, first, chunks, n, &tm))
             return fail(c, md::status::tx_error, seq, acked, frames, bytes,
                         retrans);
         ++bursts;
         last_seq = seq - 1;
+        w_post_us += tm.post_us;
+        w_wait_us += tm.wait_us;
+        if (tm.max_wait_us > w_maxwait_us)
+            w_maxwait_us = tm.max_wait_us;
 
         // 缺口优先：补齐了才允许发下一个 burst —— 这是「不再洪泛」的关键。
+        const uint64_t t_fill0 = c.plat->now_us(c.plat->ctx);
         const int frc = fill_holes(c, last_seq, &acked, &frames, &bytes,
                                    &retrans);
+        w_fill_us += c.plat->now_us(c.plat->ctx) - t_fill0;
         if (frc != 0)
             return fail(c, static_cast<md::status>(frc), seq, acked, frames,
                         bytes, retrans);
@@ -861,12 +901,36 @@ int spdb_memdump_run(const spdb_md_platform* plat, const spdb_md_request* req,
                             (unsigned long)acked,
                             (unsigned long)lag,
                             (unsigned long)(c.cp_rounds - prev_cp));
+
+            // 第二条：把这一秒的墙钟拆到三个候选瓶颈上（每批均值）。
+            // 判读口径：
+            //   · post 大   → 写描述符/页表翻译/门铃本身贵；
+            //   · wait 大且 maxwait ≈ wait/burst → 一批只真睡一次，
+            //     那问题在"最后那一帧多久才完成"（MAC 供帧或被 ISR 拖）；
+            //   · wait 大但 maxwait 小 → 64 次 wait 都在睡，唤醒路径有问题；
+            //   · fill 大   → checkpoint/ACK 往返，跟帧长无关的固定开销。
+            {
+                const uint64_t wb = bursts - prev_bursts;
+                const uint64_t d = (wb != 0) ? wb : 1ull;
+                if (c.plat->log != nullptr)
+                    c.plat->log(c.plat->ctx,
+                                "memdump: timing post=%luus wait=%luus "
+                                "maxwait=%luus fill=%luus (每批均值)",
+                                (unsigned long)(w_post_us / d),
+                                (unsigned long)(w_wait_us / d),
+                                (unsigned long)w_maxwait_us,
+                                (unsigned long)(w_fill_us / d));
+            }
             log_prev_us = now_us;
             prev_frames = frames;
             prev_retrans = retrans;
             prev_bytes = bytes;
             prev_cp = c.cp_rounds;
             prev_bursts = bursts;
+            w_post_us = 0;
+            w_wait_us = 0;
+            w_fill_us = 0;
+            w_maxwait_us = 0;
         }
     }
 

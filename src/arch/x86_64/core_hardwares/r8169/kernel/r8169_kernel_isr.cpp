@@ -21,6 +21,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+#include "ktime.h"                      /* get_microsecond_stamp：ISR 墙钟计时 */
 
 namespace R = r8169::regs;
 namespace D = r8169::defs;
@@ -34,7 +35,9 @@ isr_stats g_isr{};
 
 }  // namespace
 
-uint64_t r8169_isr(interrupt_token_t*)
+/// ISR 本体。拆出来只为让 `r8169_isr` 能在入口/出口各取一次时间戳，
+/// 而不用在每个提前返回点都补一遍记账。
+static uint64_t isr_body(interrupt_token_t*)
 {
     controller* ctl = online_controller();
     if (ctl == nullptr) {
@@ -91,6 +94,36 @@ uint64_t r8169_isr(interrupt_token_t*)
     __atomic_add_fetch(&g_isr.irqs, 1ull, __ATOMIC_RELAXED);
 
     return TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
+}
+
+/**
+ * ISR 计时包装。
+ *
+ * 为什么要它（2026-11-21）：`memdump_1.5k_merge_r4` 上把「一批 64 帧只睡
+ * 一次」改完（`send_burst` 倒序等）之后，吞吐**一点没变**（3,300 fps），
+ * 而 9 KB 帧能跑到 11,171 fps。所以"每帧一次任务唤醒"不是瓶颈 —— 剩下的
+ * 候选里最值得先量的是**中断处理体本身的墙钟时长**：
+ *   · 若 `us_total / us_entries` ≈ 300 µs，那 3,300 次/秒就把一个核吃满，
+ *     一切"再优化提交/等待"都是白费，方向要改成"让 ISR 变短"；
+ *   · 若只有几微秒，中断就无罪，方向回到提交/等待/checkpoint 往返。
+ *
+ * 计时用 rdtsc 派生的微秒时钟（与 MMIO 轮询同一套），两次调用
+ * 远小于被测对象本身，不会把结论测歪。
+ */
+uint64_t r8169_isr(interrupt_token_t* token)
+{
+    const uint64_t t0 = ktime::get_microsecond_stamp();
+    const uint64_t ret = isr_body(token);
+    const uint64_t dt = ktime::get_microsecond_stamp() - t0;
+
+    __atomic_add_fetch(&g_isr.us_total, dt, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_isr.us_entries, 1ull, __ATOMIC_RELAXED);
+    uint64_t cur = __atomic_load_n(&g_isr.us_max, __ATOMIC_RELAXED);
+    while (dt > cur &&
+           !__atomic_compare_exchange_n(&g_isr.us_max, &cur, dt, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    return ret;
 }
 
 const isr_stats& isr_current()

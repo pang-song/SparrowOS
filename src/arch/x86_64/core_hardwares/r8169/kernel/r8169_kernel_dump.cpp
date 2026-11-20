@@ -507,7 +507,9 @@ void log_cb(void*, const char* fmt, ...)
     //   · err / st 的 TxDescUnavail   → 芯片报了发送侧异常；
     //   · pa 落在 >4 GB               → 描述符地址超出 32 位（DAC 没开就会
     //                                   读错内存，表现为对面 CRC 错 + 静默丢帧）。
-    if (tmp[0] == 'm' && tmp[1] == 'e' && tmp[2] == 'm') {
+    // 只对「每秒的 memdump: t=… 行」跟一条快照；同秒里的
+    // `memdump: timing …`（墙钟分解）不再重复触发一次。
+    if (tmp[0] == 'm' && tmp[1] == 'e' && tmp[9] == 't' && tmp[10] == '=') {
         const tx_stats ts = tx_current();
         const isr_stats& is = isr_current();
         log_ring_printf("tx| sub=%lu cmp=%lu fl=%lu full=%lu dbell=%lu "
@@ -525,6 +527,15 @@ void log_cb(void*, const char* fmt, ...)
                         (unsigned long)is.tx_err, (unsigned long)is.other,
                         (unsigned long)is.stray,
                         static_cast<unsigned>(is.last_status));
+
+        // 中断体的墙钟：`平均` 才是判据。若平均 ≈ 每帧耗时的量级（几百 µs），
+        // 那 3,300 次/秒就把一个核吃满，提交/等待再怎么改都没用，方向必须是
+        // 「让 ISR 变短」；若只有几微秒，中断无罪，继续查 checkpoint 往返。
+        const uint64_t entries = is.us_entries;
+        log_ring_printf("isr| n=%lu avg=%luus max=%luus",
+                        (unsigned long)entries,
+                        (unsigned long)((entries != 0) ? is.us_total / entries : 0),
+                        (unsigned long)is.us_max);
     }
 }
 

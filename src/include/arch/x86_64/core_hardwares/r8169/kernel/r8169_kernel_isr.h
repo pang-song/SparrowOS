@@ -59,6 +59,9 @@ struct isr_stats {
     volatile uint64_t other;       ///< 读到但没处理的位（诊断用）
     volatile uint64_t stray;       ///< 进来了但没有一个可处理位
     volatile uint64_t no_ctl;      ///< 控制器已不在（拆除竞态，正常恒 0）
+    volatile uint64_t us_total;    ///< **入口到出口**累计墙钟微秒（含空转返回）
+    volatile uint64_t us_max;      ///< 单次最长墙钟微秒
+    volatile uint64_t us_entries;  ///< 计过时的次数（= 进入 ISR 的次数）
     volatile uint16_t last_status; ///< 最近一次读到的 IntrStatus
 };
 
