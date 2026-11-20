@@ -68,6 +68,31 @@ inline constexpr uint32_t HPQ = 0x80;   // 高优先级队列 poll 命令
 inline constexpr uint32_t NPQ = 0x40;   // 低优先级队列 poll 命令
 inline constexpr uint32_t FSWInt = 0x01; // 强制软中断
 
+// DTCCR 命令位（写进 CounterAddrLow 的低位；8168B 寄存器手册 §2.2）
+//
+//   · CounterDump  → 芯片把 13 项 tally 计数器 DMA 到 CntrAddr，完成后自清。
+//                    **非破坏性快照**：Linux `rtl8169_update_counters` 就靠它
+//                    做 ethtool 统计，所以反复 dump 不会丢历史值；
+//   · CounterReset → 清零。Linux 只在 `rtl8169_init_counter_offsets` 里用一次。
+//
+// 本仓目前只用 Dump，绝不用 Reset（用 Reset 就等于把"开机以来的累计"抹掉，
+// 现场只能靠我们自己记的基线，没有收益）。
+inline constexpr uint32_t CounterReset = 0x01;
+inline constexpr uint32_t CounterDump = 0x08;
+
+// Tally 计数器块：DTCCR 的目标缓冲，固定 64 B、**64 B 对齐**（CntrAddr[5:0] 被忽略）。
+// 13 项布局照 Linux `struct rtl8169_counters`（8168B 手册 §2.2 给的是同一套）：
+//
+//   0 TxOk(u64)   8 RxOk(u64)   16 TxER(u64)   24 RxEr(u32)   28 MissPkt(u16)
+//   30 FAE(u16)   32 Tx1Col(u32) 36 TxMCol(u32) 40 RxOkPhy(u64) 48 RxOkBrd(u64)
+//   56 RxOkMul(u32) 60 TxAbt(u16) **62 TxUndrn(u16)**
+//
+// `TxUndrn` 是这套硬件里唯一明确署名 "underrun" 的观测面（原文："Tx underrun
+// and discard packets (only possible on jumbo frames)"）。TX 描述符没有错误位，
+// 所以"哪一帧欠载"查不出来，只能按秒对账。
+inline constexpr uint32_t TallyBytes = 64;
+inline constexpr uint32_t TallyTxUnderrunOffset = 62;   // 16-bit，小端
+
 // Cfg9346Bits（Cfg9346, 0x50，低 2 位有效）
 inline constexpr uint32_t Cfg9346_Lock = 0x00;
 inline constexpr uint32_t Cfg9346_Unlock = 0xc0;
@@ -553,6 +578,12 @@ static_assert(LinkStatus == 0x02u, "PHYstatus.LinkStatus");
 static_assert(FullDup == 0x01u, "PHYstatus.FullDup");
 static_assert(_1000bpsF == 0x10u, "PHYstatus._1000bpsF");
 static_assert(Cfg9346_Unlock == 0xc0u, "Cfg9346.Unlock");
+static_assert(CounterReset == 0x01u, "DumpCounterCommand.CounterReset");
+static_assert(CounterDump == 0x08u, "DumpCounterCommand.CounterDump");
+static_assert(TallyBytes == 64u, "tally counter block bytes");
+static_assert(TallyTxUnderrunOffset == 62u, "tally TxUndrn offset");
+static_assert(TallyTxUnderrunOffset + 2u <= TallyBytes, "tally TxUndrn 在块内");
+static_assert((TallyBytes & (TallyBytes - 1u)) == 0u, "tally 块 64 B 对齐");
 static_assert(DescOwn == 0x80000000u, "tx desc DescOwn");
 static_assert(RingEnd == 0x40000000u, "tx desc RingEnd");
 static_assert(FirstFrag == 0x20000000u, "tx desc FirstFrag");

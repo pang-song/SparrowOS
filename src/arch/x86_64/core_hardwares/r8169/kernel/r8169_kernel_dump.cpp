@@ -40,10 +40,13 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_controller.h"
+#include "arch/x86_64/core_hardwares/r8169/r8169_defs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
+#include "memory/AddresSpace.h"           /* kernel_va_to_phys_contiguous */
 #include "util/spdb_memdump.h"
 
 namespace R = r8169::regs;
+namespace D = r8169::defs;
 
 namespace r8169 {
 namespace kernel {
@@ -224,9 +227,11 @@ uint64_t now_us_cb(void*) { return ktime::get_microsecond_stamp(); }
 // 全丢）。这里自带一个文本环，`r8169 dump log` 在命令上下文吐出来，
 // 行才真正落盘，且 dump 线程卡死时环里留下的最后几行就是现场。
 //
-// 容量 160 B × 1024 行 ≈ 160 KiB BSS，逐秒一行时约 17 分钟（全量转储 ~9 分钟）。
+// 容量 160 B × 2048 行 ≈ 320 KiB BSS。逐秒现在是 3 行（`memdump:` + `tx|` +
+// `tally|`），约 11 分钟覆盖，比全量转储的 ~9 分钟留出余量；多出来的那行
+// `tally|` 是欠载计数器，16 位必须每秒采，不能稀释成"每 5 秒一行"。
 constexpr uint32_t kLogLineBytes = 160;
-constexpr uint32_t kLogRingLines = 1024;
+constexpr uint32_t kLogRingLines = 2048;
 char g_log_ring[kLogRingLines][kLogLineBytes];
 volatile uint64_t g_log_head = 0;   // 已写入行数（单调；读侧据此推窗口）
 uint64_t g_log_read = 0;            // `dump log` 的读游标（只在命令上下文动）
@@ -256,6 +261,71 @@ void log_ring_printf(const char* fmt, ...)
         n = sizeof(tmp) - 1u;
     tmp[n] = '\0';
     log_ring_push(tmp, n);
+}
+
+// ── 欠载计数器：DTCCR tally dump ────────────────────────────────────
+//
+// 为什么要它：`TxUndrn` 是这颗芯片唯一明确署名 "underrun" 的观测面。
+//   · TX 描述符**没有**任何错误状态位（opts1 只有 OWN/EOR/FS/LS/LGSEN/
+//     MSS/len），"哪一帧欠载"从环里查不出来，只能按秒拿计数对账；
+//   · ISR 的 TER(bit3) 在 8168B 手册里只写 "aborted due to excessive
+//     collisions"，全双工下不会触发，它是否兼报欠载**未知**，不能当判据。
+//
+// 两条硬约束（都是先查清楚才敢写的前提）：
+//   1. **tally dump 要求接收器使能**。Linux `rtl8169_update_counters`：
+//      "Some chips are unable to dump tally counters when the receiver is
+//       disabled." → 采样点必须在 work 模式（RxEnb=1）；RxEnb 关掉时只报
+//      一次跳过，不硬来。这也是 txlab 那类纯 TX 模式读不到欠载计数的原因。
+//   2. `TxUndrn` 是 **16 位**：4K 分片无合并档约 2000/s，**33 s 就回绕**。
+//      所以必须每秒采一次 —— 正好挂在引擎的逐秒行上，不额外加节拍。
+//
+// `CounterDump` 是非破坏性快照；清零是 `CounterReset`，这里绝不用。
+constexpr uint64_t kTallyDumpTimeoutUs = 10ull * 1000ull;   // Linux: 10us × 1000 次
+
+alignas(64) uint8_t g_tally[D::TallyBytes];   // CntrAddr 要求 64 B 对齐
+uint64_t g_tally_pa = 0;
+bool     g_tally_pa_ok = false;
+bool     g_tally_baselined = false;    ///< 是否已取过基线（首次只取基线不算增量）
+bool     g_tally_skip_warned = false;
+bool     g_tally_fail_warned = false;
+uint16_t g_undrn_prev = 0;
+uint64_t g_undrn_total = 0;            ///< 绕回已展开的累计（本次 dump 会话内）
+
+/// 读一次欠载计数器（非破坏性快照）。成功返回 true 并写 `*out`。
+///
+/// 调用点保证：work 模式、RxEnb=1、引擎线程上下文（单线程，无并发读者）。
+bool tally_read_underrun(controller* ctl, uint16_t* out)
+{
+    if (!g_tally_pa_ok) {
+        // BSS 里 64 B 对齐的 64 B 对象必然落在一页之内 → 物理连续。
+        // 失败只可能是映射面本身坏了，那就一直失败（由调用方报一次）。
+        if (!kernel_va_to_phys_contiguous(reinterpret_cast<vaddr_t>(g_tally),
+                                          D::TallyBytes, &g_tally_pa))
+            return false;
+        g_tally_pa_ok = true;
+    }
+
+    // 每次 dump 都重写一遍地址，顺序照抄 Linux `rtl8169_do_counters()`：
+    // High → PCI commit → Low(地址) → Low(地址|命令)。省掉这几笔 MMIO 没有
+    // 任何收益，而"命令完成后地址位是否保留"手册没写死 —— 不赌。
+    ctl->w32(R::CounterAddrHigh, static_cast<uint32_t>(g_tally_pa >> 32));
+    (void)ctl->r8(R::ChipCmd);   // PCI commit（Linux rtl_pci_commit）
+    ctl->w32(R::CounterAddrLow, static_cast<uint32_t>(g_tally_pa));
+    ctl->w32(R::CounterAddrLow,
+             static_cast<uint32_t>(g_tally_pa) | D::CounterDump);
+
+    // 等 CounterDump 自清（Linux `rtl_counters_cond` 同一判据）。
+    const uint64_t deadline = ktime::get_microsecond_stamp() + kTallyDumpTimeoutUs;
+    while ((ctl->r32(R::CounterAddrLow) &
+            (D::CounterReset | D::CounterDump)) != 0) {
+        if (ktime::get_microsecond_stamp() >= deadline)
+            return false;
+    }
+
+    *out = static_cast<uint16_t>(g_tally[D::TallyTxUnderrunOffset]) |
+           static_cast<uint16_t>(
+               static_cast<uint16_t>(g_tally[D::TallyTxUnderrunOffset + 1u]) << 8);
+    return true;
 }
 
 void log_cb(void*, const char* fmt, ...)
@@ -298,6 +368,38 @@ void log_cb(void*, const char* fmt, ...)
                         (unsigned long)is.tx_err, (unsigned long)is.other,
                         (unsigned long)is.stray,
                         static_cast<unsigned>(is.last_status));
+
+        // 欠载计数器：与逐秒行同一秒采样。16 位计数器必须每秒采一次（见
+        // `tally_read_underrun` 上方约束 2）；`undrn` 是本次会话累计（已展开
+        // 16 位回绕），`d` 是这一秒的增量。
+        controller* ctl = online_controller();
+        const uint8_t chip = (ctl != nullptr) ? ctl->r8(R::ChipCmd) : 0;
+        if (ctl == nullptr || (chip & D::CmdRxEnb) == 0 || chip == 0xFFu) {
+            if (!g_tally_skip_warned) {
+                g_tally_skip_warned = true;
+                log_ring_printf("tally| skipped: rx disabled (chipcmd=0x%02x)",
+                                static_cast<unsigned>(chip));
+            }
+        } else {
+            uint16_t u = 0;
+            if (tally_read_underrun(ctl, &u)) {
+                if (!g_tally_baselined) {
+                    // 首次只取基线：把开机以来的累计当成本轮起点，否则第一秒
+                    // 会把历史值全算进来。
+                    g_tally_baselined = true;
+                    g_undrn_prev = u;
+                }
+                const uint16_t d = static_cast<uint16_t>(u - g_undrn_prev);
+                g_undrn_prev = u;
+                g_undrn_total += d;
+                log_ring_printf("tally| undrn=%lu d=%lu",
+                                (unsigned long)g_undrn_total,
+                                (unsigned long)d);
+            } else if (!g_tally_fail_warned) {
+                g_tally_fail_warned = true;
+                log_ring_printf("tally| dump failed (timeout/not armed)");
+            }
+        }
     }
 }
 
