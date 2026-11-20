@@ -558,7 +558,23 @@ bool wait_slot(run_ctx& c, uint32_t slot)
     return c.plat->tx_wait(c.plat->ctx, slot, 0) == 0;
 }
 
-/// 一个 burst：先全部 post，再按序 wait（流水是空转率的关键）。
+/// 一个 burst：先全部 post，再**倒序** wait（从批尾往批首收）。
+///
+/// 为什么倒着等（设计方 2026-11-21）：`tx_wait` 是阻塞等待，一次真睡就要
+/// 付一次「ISR 唤醒任务」的固定代价。正向等的话，批内每一帧都会各睡一次
+/// —— 2026-11-20 的 1.5k 实机轮（`memdump_1.5k_merge_r2`）量到 3,300 fps、
+/// 4.5 MB/s：帧长 1514 B 的线上时间只有 12 µs，而一次唤醒约 300 µs，于是
+/// 64 帧被拖成 20.8 ms，链路 96% 的时间在空转。同一台机同一条线上 9 KB 帧
+/// 却是 100 MB/s —— 差别只在"一次唤醒能摊到几帧"。
+///
+/// 倒序之后只有**第一次** wait 会真的睡（等批尾），其余 62 次谓词已置位、
+/// 立即返回，一批只剩一次唤醒。
+///
+/// 正确性不靠硬件顺序，靠回收器：`tx_reap_isr` 只沿 `dirty → cur` 递增推进
+/// （`if (desc[idx].opts1 & DescOwn) break;` 就是这条假设）。所以批尾的
+/// `cookie->done` 一旦置位，同批更早的那些在**同一次**回收里必然已被置位，
+/// 后续 `tx_wait` 不是"赌它完成了"，而是确定性地看到已置位的谓词。
+/// 错误检查一个不少：每帧照样走 `tx_wait`，`status != 0` 照样报。
 bool send_burst(run_ctx& c, uint64_t first_seq, const chunk* chunks, uint32_t n)
 {
     for (uint32_t i = 0; i < n; ++i) {
@@ -567,9 +583,9 @@ bool send_burst(run_ctx& c, uint64_t first_seq, const chunk* chunks, uint32_t n)
         if (!post_data(c, first_seq + i, chunks[i], slot))
             return false;
     }
-    for (uint32_t i = 0; i < n; ++i) {
+    for (uint32_t k = n; k-- > 0;) {
         const uint32_t slot =
-            static_cast<uint32_t>((first_seq + i) % spdb_md_window);
+            static_cast<uint32_t>((first_seq + k) % spdb_md_window);
         if (!wait_slot(c, slot))
             return false;
     }
