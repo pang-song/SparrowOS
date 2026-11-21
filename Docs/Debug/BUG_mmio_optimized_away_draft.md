@@ -61,6 +61,14 @@ make -j22 kernel.elf
 > 所以“标准 Release”实际是 `-O3`；要真 `-O2` 必须显式覆盖
 > `CMAKE_CXX_FLAGS_RELEASE`。E1 的诚实标注是 `-O3`（+`-DNDEBUG`）。
 
+> ✅ **已修（2026-11-21）**：`cmake/compile-options.cmake` 现在先清空 CMake 内置的
+> `RELEASE` / `MINSIZEREL` / `RELWITHDEBINFO` 三组 flag，Release 的唯一优化档
+> 就是 `-O2`；并且只接受 `Debug` / `Release` 两个构建类型，其余直接 FATAL_ERROR，
+> 不留“暗档”。不注入 `-DNDEBUG`（全树无运行期 `assert()`，57 处全是
+> `static_assert`，编译期求值、任何档位都验）。验证：Release 配置的
+> `flags.make` 里只剩 `-O2 -g -gdwarf-4`，无 `-O3`、无 `-DNDEBUG`。
+> 本文 §2 的 O0/O1/O2/O3 对照数据是修复前的构建，结论不受影响。
+
 ### 2.2 `ioapic_driver::set_rte_raw`：高 32 位整段消失
 
 源码（`src/arch/x86_64/core_hardwares/x86_arch/ioapic.cpp:82`）：
