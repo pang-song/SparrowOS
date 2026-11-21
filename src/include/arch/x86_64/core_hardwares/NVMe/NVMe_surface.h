@@ -195,8 +195,8 @@ private:
     uint16_t cqs_alloc_count;
     uint16_t cq_count;
     cq_complex* cqs;
-    head_regs_t* head_regs;
-    uint32_t* doorbells;
+    head_regs_t* head_regs;             // 字段已 volatile（见 base.h），指针无需再加
+    volatile uint32_t* doorbells;       // MMIO：doorbell 写不可被合并/删除
     uint32_t doorbell_stride_u32;
     uint32_t NS_count;
     // 每 namespace 一个 kblk::gendisk（块层唯一入口）。

@@ -212,6 +212,13 @@ C++ 的 observable behavior 里没有“写这个地址有硬件副作用”。�
 条件跳回）。volatile 已足够，**未**额外加编译屏障。O2 TCG：`RESULT=KSHELL` /
 `REASON=MATCH`。
 
+**已整改证据（2026-11-21，NVMe）**：`NVMe::head_regs_t` 全部字段 volatile
+（布局/sizeof/offset 不变，static_assert 仍通过；选字段而非指针，避免
+`wait_for_ready` / `get_head_regs` 签名改动），`doorbells` 改 `volatile uint32_t*`，
+doorbell 写前加 `asm volatile("" ::: "memory")`（mfence 保留在其后）。O2 kernel.elf
+反汇编 `second_stage_init`：CC(0x14)←EN0、AQA(0x24)、ASQ(0x28)、ACQ(0x30)、
+CC(0x14)←EN1、INTMS(0x0c)←0 六笔全部还在；doorbell 写后 `mfence` 仍在。
+
 ### 5.2 运行验证（必须）
 
 - TCG：`kbdstatus` 的 `events` 随按键增长；`kbdinject 0x3a` 能触发真实 IRQ1；
@@ -231,7 +238,7 @@ C++ 的 observable behavior 里没有“写这个地址有硬件副作用”。�
 - [x] `ioapic.h`：`regs_head` 字段 volatile（选用 `volatile regs_head*`，布局不变）
 - [x] `ioapic.cpp`：`set_rte_raw` / `irq_regist` 顺序保持（四档反汇编证明 volatile 已足够，未加编译屏障）
 - [x] `ioapic.cpp` 构造函数：逐引脚屏蔽循环在 O1/O2/O3 均保留
-- [ ] NVMe：`head_regs`、`doorbells` volatile 化；doorbell 写前加编译屏障
+- [x] NVMe：`head_regs_t` 字段 + `doorbells` volatile 化；doorbell 写前加编译屏障
 - [ ] r8169：MSI-X 表项访问加编译屏障；修正注释
 - [ ] 端口 I/O：自建 `inb/outb`（带 memory clobber）
 - [ ] 全树扫描非 volatile MMIO 结构体

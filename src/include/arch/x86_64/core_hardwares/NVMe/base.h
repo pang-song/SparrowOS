@@ -40,39 +40,45 @@ namespace NVMe {
      *   - packed：寄存器之间不允许编译器插入对齐空洞
      *   - 禁止添加/删除字段、禁止重排；保留区必须原样保留
      *   - static_assert 校验总长 0x1000（下方），偏移变化即编译期爆错
+     *   - 每个寄存器字段都带 volatile：这些地址是 MMIO，读写有硬件副作用。
+     *     不加 volatile 时 -O1 起编译器可做死存储消除 / 合并 / 重排；CC/AQA/
+     *     ASQ/ACQ/INTMS 写序列被重排或吞掉，控制器就起不来
+     *     （见 Docs/Debug/BUG_mmio_optimized_away_draft.md §3.2）。
+     *     选「字段 volatile」而不是把指针声明成 volatile T*：布局/尺寸不变，
+     *     且不影响现有签名（wait_for_ready(head_regs_t*)、get_head_regs()）。
      */
     struct head_regs_t {
-        uint64_t cap;
-        uint32_t vs;
-        uint32_t interrupt_mask_set;
-        uint32_t interrupt_mask_clear;
-        uint32_t controller_configuration;
-        uint32_t reserved0;
-        uint32_t controller_status;
-        uint32_t nvm_subsystem_reset;
-        uint32_t admin_queue_attributes;
-        uint64_t admin_submission_queue_base;
-        uint64_t admin_completion_queue_base;
-        uint32_t controller_memory_buffer_location;
-        uint32_t controller_memory_buffer_size;
-        uint32_t boot_partion_info;
-        uint32_t boot_partion_read_select;
-        uint64_t boot_partion_memory_buffer_location;
-        uint64_t controller_memory_buffer_space_control;
-        uint32_t controller_memory_buffer_status;
-        uint32_t controller_memoty_buffer_elastic_buffer_size;
-        uint32_t controller_memory_buffer_sustained_write_throughput;
-        uint32_t NVM_subsystem_shutdown;
-        uint32_t controller_ready_timeouts;
-        uint32_t reserved1[869];
-        uint32_t PMRCAP;
-        uint32_t PMRCTL;
-        uint32_t PMRSTS;
-        uint32_t PMREBS;
-        uint32_t PMRSWTP;
-        uint32_t PMRMSCL;
-        uint32_t PMRMSCU;
-        uint32_t reserved2[121];
+        volatile uint64_t cap;
+        volatile uint32_t vs;
+        volatile uint32_t interrupt_mask_set;
+        volatile uint32_t interrupt_mask_clear;
+        volatile uint32_t controller_configuration;
+        volatile uint32_t reserved0;
+        volatile uint32_t controller_status;
+        volatile uint32_t nvm_subsystem_reset;
+        volatile uint32_t admin_queue_attributes;
+        volatile uint64_t admin_submission_queue_base;
+        volatile uint64_t admin_completion_queue_base;
+        volatile uint32_t controller_memory_buffer_location;
+        volatile uint32_t controller_memory_buffer_size;
+        volatile uint32_t boot_partion_info;
+        volatile uint32_t boot_partion_read_select;
+        volatile uint64_t boot_partion_memory_buffer_location;
+        volatile uint64_t controller_memory_buffer_space_control;
+        volatile uint32_t controller_memory_buffer_status;
+        volatile uint32_t controller_memoty_buffer_elastic_buffer_size;
+        volatile uint32_t controller_memory_buffer_sustained_write_throughput;
+        volatile uint32_t NVM_subsystem_shutdown;
+        volatile uint32_t controller_ready_timeouts;
+        volatile uint32_t reserved1[869];
+        volatile uint32_t PMRCAP;
+        volatile uint32_t PMRCTL;
+        volatile uint32_t PMRSTS;
+        volatile uint32_t PMREBS;
+        volatile uint32_t PMRSWTP;
+        volatile uint32_t PMRMSCL;
+        volatile uint32_t PMRMSCU;
+        volatile uint32_t reserved2[121];
     } __attribute__((packed));
     static_assert(sizeof(head_regs_t) == 0x1000, "NVMe head_regs must cover BAR0 0x0000-0x0FFF");
     static_assert(offsetof(head_regs_t, cap)                             == 0x000, "CAP offset");

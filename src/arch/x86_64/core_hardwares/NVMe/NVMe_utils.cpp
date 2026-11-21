@@ -9,15 +9,26 @@
 //   SQyTDBL @ BAR0 + 1000h + ((2*y)   * (4 << CAP.DSTRD))
 //   CQyHDBL @ BAR0 + 1000h + ((2*y+1) * (4 << CAP.DSTRD))
 //   stride = 4 << DSTRD (bytes),  = 1 << DSTRD (uint32_t units)
+//
+// 写序纪律（BUG_mmio_optimized_away_draft.md §4.2）：
+//   队列内存写 → 编译屏障 → doorbell 写 → mfence
+// · 编译屏障挡的是**编译器**：doorbell 是 volatile，但队列写是普通内存，
+//   没有屏障时 GCC 仍可把 doorbell 挪到队列写之前（"先响铃后填表"）。
+// · mfence 挡的是 **CPU**：保证 doorbell 前的写在本核之外可见的次序。
+//   两者职责不同，缺一不可；mfence 不挡编译器。
 // ============================================================
+#define NVME_MMIO_COMPILER_BARRIER() asm volatile("" ::: "memory")
+
 void NVMe_Controller::sq_dorbell_write(uint32_t qid, uint32_t value)
 {
+    NVME_MMIO_COMPILER_BARRIER();
     doorbells[(uint32_t)qid * 2 * doorbell_stride_u32] = value;
     asm volatile("mfence" ::: "memory");
 }
 
 void NVMe_Controller::cq_dorbell_write(uint32_t qid, uint32_t value)
 {
+    NVME_MMIO_COMPILER_BARRIER();
     doorbells[((uint32_t)qid * 2 + 1) * doorbell_stride_u32] = value;
     asm volatile("mfence" ::: "memory");
 }
