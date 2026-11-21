@@ -19,7 +19,7 @@
 #include "shell/kshell_commands.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
-#include <sys/io.h>
+#include "arch/x86_64/port_io.h"
 
 // ── 修饰键位（与 i8042.cpp 同步）──
 static constexpr uint8_t MOD_SHIFT  = 1 << 0;

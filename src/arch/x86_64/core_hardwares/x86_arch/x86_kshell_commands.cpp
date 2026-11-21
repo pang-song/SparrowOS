@@ -19,7 +19,7 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
-#include <sys/io.h>
+#include "arch/x86_64/port_io.h"
 
 // ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
 // kshell_v2 不再经由该头提供这些常量；按值就地复刻，保持 KURD 的

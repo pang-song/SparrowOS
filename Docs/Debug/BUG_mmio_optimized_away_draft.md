@@ -219,6 +219,14 @@ doorbell 写前加 `asm volatile("" ::: "memory")`（mfence 保留在其后）�
 反汇编 `second_stage_init`：CC(0x14)←EN0、AQA(0x24)、ASQ(0x28)、ACQ(0x30)、
 CC(0x14)←EN1、INTMS(0x0c)←0 六笔全部还在；doorbell 写后 `mfence` 仍在。
 
+**已整改证据（2026-11-21，端口 I/O / r8169 MSI-X）**：新建
+`src/include/arch/x86_64/port_io.h`（inb/inw/inl/outb/outw/outl，全部
+`asm volatile ... : "memory"`）；全树 8 个直接吃 `<sys/io.h>` 的 TU 全部切换，
+`serial_port.cpp` 的私有 inb/outb 也改用同一封装。`r8169_kernel_msix.cpp` 的
+表项指针改 `volatile MSIX_entry_t*`，mask/program 序列两侧加编译屏障，
+“不靠 volatile、靠 mfence”的注释已删。Debug/Release 构建通过，O2 TCG
+`RESULT=KSHELL` / `REASON=MATCH`。
+
 ### 5.2 运行验证（必须）
 
 - TCG：`kbdstatus` 的 `events` 随按键增长；`kbdinject 0x3a` 能触发真实 IRQ1；
@@ -239,8 +247,8 @@ CC(0x14)←EN1、INTMS(0x0c)←0 六笔全部还在；doorbell 写后 `mfence` �
 - [x] `ioapic.cpp`：`set_rte_raw` / `irq_regist` 顺序保持（四档反汇编证明 volatile 已足够，未加编译屏障）
 - [x] `ioapic.cpp` 构造函数：逐引脚屏蔽循环在 O1/O2/O3 均保留
 - [x] NVMe：`head_regs_t` 字段 + `doorbells` volatile 化；doorbell 写前加编译屏障
-- [ ] r8169：MSI-X 表项访问加编译屏障；修正注释
-- [ ] 端口 I/O：自建 `inb/outb`（带 memory clobber）
+- [x] r8169：MSI-X 表项访问加编译屏障；修正注释
+- [x] 端口 I/O：自建 `inb/outb`（带 memory clobber），全树不再包含 `<sys/io.h>`
 - [ ] 全树扫描非 volatile MMIO 结构体
 - [ ] 三档反汇编断言脚本（可放进 `Tools/`）
 - [ ] TCG 键盘/NVMe/r8169 自检

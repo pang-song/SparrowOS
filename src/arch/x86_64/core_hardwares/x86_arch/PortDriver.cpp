@@ -4,7 +4,7 @@
 #include "util/OS_utils.h"
 #include "Scheduler/kthread_abi.h"
 #include "arch/x86_64/cpuid_intel.h"
-#include <sys/io.h>
+#include "arch/x86_64/port_io.h"
 #include "exec_env_detect.h"
 // 串口基址与轮询收发在 serial_module（三端共用，见 PortDriver.h 的包含）。
 // 本文件只剩 kernel 独有部分：运行时发送环 + 服务线程 + 数字格式化。

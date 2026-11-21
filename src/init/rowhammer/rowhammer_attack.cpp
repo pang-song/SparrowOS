@@ -52,7 +52,7 @@
 #include "init/util/printk.h"
 #include "memory/memory_base.h"         /* KSPACE_RW_UC_ACCESS */
 
-#include <sys/io.h>                     /* inl/outl：D0:F0 配置空间（与 init_time 同源） */
+#include "arch/x86_64/port_io.h"    /* inl/outl：D0:F0 配置空间（带 "memory" clobber） */
 
 /* 单调微秒时基（HPET）。契约写在 init/util/hpet_early.h：没有 HPET 时恒 0。
  * 只取声明、不引整套 printk 基础设施 —— init_time.cpp 就是同一写法。

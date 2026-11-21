@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h> 
-#include <sys/io.h>
+#include "arch/x86_64/port_io.h"
 #include "util/OS_utils.h"
 #include "abi/os_error_definitions.h"
 #include <Scheduler/bq_system.h>

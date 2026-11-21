@@ -48,39 +48,45 @@ msix_state g_msix{};
 /// 表项结构体大小（PCIe 规范固定 16 B）。
 constexpr uint64_t kMsixEntryBytes = 16;
 
-inline MSIX_entry_t* entry_at(uint32_t index)
+inline volatile MSIX_entry_t* entry_at(uint32_t index)
 {
-    // map_mmio 返回的是 volatile 视图；表项是普通 UC 内存，按 NVMe 的既有
-    // 做法转成非 volatile 结构体指针（访问顺序靠 mfence 保证，不靠 volatile）。
-    const volatile void* cv = g_msix.map_va;
-    void* raw = const_cast<void*>(cv);
-    auto* base = reinterpret_cast<MSIX_entry_t*>(raw);
-    if (base == nullptr) return nullptr;
+    // MSI-X 表项是 MMIO（UC 内存），必须保持 volatile 视图：
+    // 只靠 mfence 挡不住编译器做死存储消除/重排（draft §4.2/§4.3）。
     // map_va 是"表起点"（map_mmio 已处理页内 delta），所以直接按索引偏移。
+    auto* base = reinterpret_cast<volatile MSIX_entry_t*>(g_msix.map_va);
+    if (base == nullptr) return nullptr;
     return base + index;
 }
 
 inline void fence() { asm volatile("mfence" ::: "memory"); }
 
-void mask_entry(MSIX_entry_t* e)
+// 编译屏障：表项写序列（upper → addr → upper=0 → data → ctrl）不容许编译器
+// 重排或合并。mfence 只保证 CPU 侧可见顺序，不约束编译器。
+inline void compiler_barrier() { asm volatile("" ::: "memory"); }
+
+void mask_entry(volatile MSIX_entry_t* e)
 {
+    compiler_barrier();
     e->vector_control |= 1u;
+    compiler_barrier();
     fence();
 }
 
 /// 编程地址/数据；**保持 Mask**。时序照 NVMe 那份（d6749eb7 实测过的顺序）。
-void program_entry(MSIX_entry_t* e, uint32_t x2apic_id, uint8_t vec)
+void program_entry(volatile MSIX_entry_t* e, uint32_t x2apic_id, uint8_t vec)
 {
     const uint32_t addr = 0xFEE00000u | ((x2apic_id & 0xFFu) << 12);
     const uint32_t upper = x2apic_id & ~0xFFu;
 
+    compiler_barrier();
     e->vector_control |= 1u;
-    fence();
+    compiler_barrier();
     e->message_upper_addr = upper;
     e->message_addr = addr;
     e->message_upper_addr = 0;
     e->message_data = vec;
     e->vector_control |= 1u;      // 明确保持 masked（M0.3 不放事件）
+    compiler_barrier();
     fence();
 }
 
@@ -183,7 +189,7 @@ loc_code_t msix_up(platform& plat, const kernel_device& dev)
 
     // ④ 全表项先 Mask：表里可能躺着前一个驱动留下的 addr/data
     for (uint32_t i = 0; i < L.vectors; ++i) {
-        MSIX_entry_t* e = entry_at(i);
+        volatile MSIX_entry_t* e = entry_at(i);
         if (e == nullptr) {
             (void)msix_down(plat);
             return SRC_LOC();
@@ -221,7 +227,7 @@ loc_code_t msix_up(platform& plat, const kernel_device& dev)
     g_msix.x2apic_id = apic;
 
     // ⑥ 编程 entry 0（保持 Mask）
-    MSIX_entry_t* e0 = entry_at(0);
+    volatile MSIX_entry_t* e0 = entry_at(0);
     program_entry(e0, apic, vec);
     plat.log(log_level::info,
              "msix: vec=0x%02x proc=%u apic=%u entry[0] addr=0x%08x data=0x%02x "
@@ -277,7 +283,7 @@ loc_code_t msix_arm(platform& plat, controller& ctl, uint16_t mask)
     //    与 capability 的 Function Mask。msix_up 为安全把全表都置了 Mask，
     //    program_entry 也保持 Mask；只开 FunctionMask 而不管表项位，
     //    中断永远发不出来（arm 看着 OK，包一帧都不进 ISR）。
-    MSIX_entry_t* e0 = entry_at(0);
+    volatile MSIX_entry_t* e0 = entry_at(0);
     if (e0 == nullptr) {
         ctl.w16(R::IntrMask, before);
         plat.log(log_level::error, "msix: arm cannot reach entry[0]");
@@ -326,7 +332,7 @@ loc_code_t msix_disarm(platform& plat, controller& ctl)
     ctl.w16(R::IntrStatus, 0xFFFF);
     // ③ 掩掉表项闸（entry 0 是唯一在用的）。
     if (g_msix.map_va != nullptr) {
-        MSIX_entry_t* e0 = entry_at(0);
+        volatile MSIX_entry_t* e0 = entry_at(0);
         if (e0 != nullptr) {
             e0->vector_control |= 1u;
             fence();
@@ -370,7 +376,7 @@ loc_code_t msix_down(platform& plat)
     // ② 全表项 Mask
     if (g_msix.map_va != nullptr) {
         for (uint32_t i = 0; i < g_msix.layout.vectors; ++i) {
-            MSIX_entry_t* e = entry_at(i);
+            volatile MSIX_entry_t* e = entry_at(i);
             if (e != nullptr) e->vector_control |= 1u;
         }
         fence();

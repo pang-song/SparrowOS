@@ -3,7 +3,7 @@
  * @brief MC146818 CMOS RTC 驱动（仅读取，不写硬件）
  */
 #include "arch/x86_64/core_hardwares/rtc.h"
-#include <sys/io.h>
+#include "arch/x86_64/port_io.h"
 
 #define RTC_ADDR  0x70
 #define RTC_DATA  0x71

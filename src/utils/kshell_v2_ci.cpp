@@ -11,7 +11,7 @@
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2_ci.h"
 #include "log/exec_log_slice.h"   // exec_log_slice / exec_log_record / klog::level
-#include <sys/io.h>                // outb（端口 I/O）
+#include "arch/x86_64/port_io.h"  // outb（端口 I/O，自带 "memory" clobber）
 
 // ── 共享信箱实例（.bss；零初始化）──
 extern "C" {

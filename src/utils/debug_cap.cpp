@@ -5,7 +5,7 @@
 // 只读端口、无副作用；结果缓存，任意上下文可调（不取锁 —— 单次缓存探测）。
 // ════════════════════════════════════════════════════════════════
 #include "arch/x86_64/abi/debug_cap.h"
-#include <sys/io.h>   // inl（glibc <sys/io.h> 提供 static __inline 的内联 asm 版）
+#include "arch/x86_64/port_io.h"   // inl（本树自带，带 "memory" clobber）
 
 namespace
 {
