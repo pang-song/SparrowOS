@@ -205,6 +205,13 @@ C++ 的 observable behavior 里没有“写这个地址有硬件副作用”。�
 - `ioapic_driver` 构造函数：屏蔽写次数 ≥ `max_redirection_entries`（或保留循环）。
 - NVMe：doorbell 写与队列写之间必须有编译屏障；`head_regs` 关键写不得被合并。
 
+**已整改证据（2026-11-21，ioapic）**：`ioapic_driver::head` 改为
+`volatile regs_head*`（结构体布局/尺寸不变）。g++ 单 TU 反汇编 O0/O1/O2/O3：
+`set_rte_raw` 四次写（select高→window高→select低→window低）全在，high 在前；
+`irq_regist`（O2/O3 内联后）同样四写有序；构造函数掩码循环保留（`add $0x2` +
+条件跳回）。volatile 已足够，**未**额外加编译屏障。O2 TCG：`RESULT=KSHELL` /
+`REASON=MATCH`。
+
 ### 5.2 运行验证（必须）
 
 - TCG：`kbdstatus` 的 `events` 随按键增长；`kbdinject 0x3a` 能触发真实 IRQ1；
@@ -221,9 +228,9 @@ C++ 的 observable behavior 里没有“写这个地址有硬件副作用”。�
 
 ## 6. 待办清单
 
-- [ ] `ioapic.h`：`regs_head` 字段 volatile（或 `volatile regs_head*`）
-- [ ] `ioapic.cpp`：`set_rte_raw` / `irq_regist` 加编译屏障
-- [ ] `ioapic.cpp` 构造函数：恢复逐引脚屏蔽
+- [x] `ioapic.h`：`regs_head` 字段 volatile（选用 `volatile regs_head*`，布局不变）
+- [x] `ioapic.cpp`：`set_rte_raw` / `irq_regist` 顺序保持（四档反汇编证明 volatile 已足够，未加编译屏障）
+- [x] `ioapic.cpp` 构造函数：逐引脚屏蔽循环在 O1/O2/O3 均保留
 - [ ] NVMe：`head_regs`、`doorbells` volatile 化；doorbell 写前加编译屏障
 - [ ] r8169：MSI-X 表项访问加编译屏障；修正注释
 - [ ] 端口 I/O：自建 `inb/outb`（带 memory clobber）

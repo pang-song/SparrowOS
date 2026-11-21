@@ -26,7 +26,7 @@ ioapic_driver::ioapic_driver(APICtb_analyzed_structures::io_apic_structure *entr
     };
     ioapic_regs_interval.vpn=0;
     vaddr_t ioapic_vaddr = Kspace_pinterval_alloc_and_map(ioapic_regs_interval, &kurd);
-    head=reinterpret_cast<regs_head*>(ioapic_vaddr);
+    head=reinterpret_cast<volatile regs_head*>(ioapic_vaddr);
     ioapic_regs_interval.vpn = ioapic_vaddr >> 12;
     //belonged_dmar=dmar::dmar_table[dmar::special_locations[dmar::ioapic_idx].dmar_id];
     if(error_kurd(kurd)){

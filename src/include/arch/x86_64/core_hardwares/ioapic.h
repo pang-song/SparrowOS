@@ -34,7 +34,12 @@ class ioapic_driver {
         uint32_t reserved[3];
         uint32_t window_reg;
     };
-    regs_head* head;
+    // 指向的寄存器块必须 volatile：IOREGSEL/IOWIN 是硬件副作用，
+    // 非 volatile 时 -O1 起会被 DSE/合并/重排（见
+    // Docs/Debug/BUG_mmio_optimized_away_draft.md §2）。
+    // 选「指针 volatile」而不是「成员 volatile」：结构体本身布局/尺寸不变，
+    // 且本类所有访问都经 head，改动面仅此一行。
+    volatile regs_head* head;
     union RTE_remmap_union {
         uint64_t value;
         struct {
