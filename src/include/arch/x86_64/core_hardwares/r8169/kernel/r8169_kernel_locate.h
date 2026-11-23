@@ -46,6 +46,10 @@ struct kernel_device {
     // BAR 版面全量证据（含 mask / 高半槽）
     pcie_type0::result bars{};
 
+    // PCI Express capability 在 config space 里的偏移（0 = 没找到）。
+    // rmon 取证要读/清 DevSta（RW1C），缓存在这里免得每次重走 cap 链。
+    uint8_t pcie_cap = 0;
+
     // 该 function 的 4 KiB ECAM 页（global_container 持有映射，本对象只借用）
     volatile uint8_t* config = nullptr;
 
@@ -84,6 +88,19 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
 /// 解除窗口映射并清空窗口字段（幂等；不释放 ECAM，它归 global_container）。
 /// 若 locate 临时打开过 Command.MEM，会写回进入 locate 时的 Command 值。
 void kernel_release(platform& plat, kernel_device* d);
+
+/**
+ * 读一次 PCIe Device Status 并把它清掉（RW1C），返回**清除前**的值。
+ *
+ * 为什么需要：PCA（Correctable Error Detected）/ UR（Unsupported Request）等
+ * 位是**粘滞**的，不清就一直显示"上电以来发生过"。TX 压测时若 UR 在涨，等于
+ * 设备 DMA 读主机内存被拒绝 —— 那是"帧被中止"的直接证据，比 MAC 的 tally
+ * 计数更靠底层（`tx_underrun` 为 0 也可能只是这颗芯片不记该项）。
+ *
+ * 边界：只碰 config space；cap = 0（locate 没找到 PCIe capability）时直接
+ * 返回 0，不做任何读写。
+ */
+uint16_t pcie_devsta_read_clear(const pcie_cfg::bdf_t& bdf, uint8_t cap);
 
 }  // namespace kernel
 }  // namespace r8169

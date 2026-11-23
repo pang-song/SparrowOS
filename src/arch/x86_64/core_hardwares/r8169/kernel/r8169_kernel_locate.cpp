@@ -48,7 +48,112 @@ const char* bar_kind_name(pcie_type0::bar_kind kind)
     }
 }
 
+/**
+ * 在 capability 链里找 PCI Express capability（ID 0x10）；找不到返回 0。
+ * 遍历上限 48 跳，与 MSI-X 解码同一口径。
+ */
+uint8_t find_pcie_cap(const pcie_cfg::bdf_t& bdf, uint16_t status)
+{
+    if ((status & 0x0010u) == 0)          // Status[4] = Capabilities List
+        return 0;
+
+    uint8_t ptr = static_cast<uint8_t>(pcie_cfg::read8(bdf, 0x34) & 0xFCu);
+    for (uint32_t hop = 0; ptr != 0 && hop < 48u; ++hop) {
+        if (pcie_cfg::read8(bdf, ptr) == 0x10u)
+            return ptr;
+        ptr = static_cast<uint8_t>(
+            pcie_cfg::read8(bdf, static_cast<uint16_t>(ptr + 1u)) & 0xFCu);
+    }
+    return 0;
+}
+
+/**
+ * PCIe Device Control：读原值 → 把 MaxReadReq 设成 4096 B → 回读确认。
+ *
+ * 为什么必须设（2026-11-23，真机取证后的裁定）：
+ *   1. `tx_start()` 把 `MaxTxPacketSize`(0xec) 写成 `EarlySize=0x27`
+ *      (= 4992 B)。这是 **early transmit 阈值**：MAC 在整帧取完前就开始发，
+ *      9K 帧因此永远站在欠载窗口边上（8168B 手册：`TxUndrn` "only possible
+ *      on jumbo frames"）。
+ *   2. 窗口有多宽由 PCIe 读请求能力决定。Linux 在 `rtl_jumbo_config()` 里
+ *      **无条件** `pcie_set_readrq(4096)`（r8169_main.c:2627-2659），
+ *      而本驱动此前从不碰 DevCtl —— 真机实测停在 **512 B**（DevCtl[14:12]=2）。
+ *   3. 真机现象与机制吻合：9K 压测里每个窗口只发出十几帧就卡死，接收端 NIC
+ *      记到大量 CRC 错（坏 FCS = 帧被中途截断），而发送侧 MAC 的
+ *      `tx_err/tx_abt/tx_undrn` 全为 0 —— 数据供不上，MAC 悄悄放弃。
+ *      同一台机上 Linux（READRQ=4096、0xec 同为 0x27）9K 双向正常。
+ *   所以这里按 Linux 的取值把 MaxReadReq 提到 4096 B；MaxPayload 保持
+ *   设备/固件协商值不动（Linux 也是 128 B，动它要和上游链路一起谈）。
+ *
+ * 位置：`Command.Memory` 打开之前、BAR probe 之前 —— 只碰 config space。
+ * 该字段是 PCIe 层设置，跨 MAC 复位保持，设一次即可；重复调用幂等
+ * （已等于 4096 时不再写）。
+ *
+ * 边界：init.elf 侧实验路径暂不设（本轮的压测走 kernel 侧 `online`）；
+ * 若要统一，另立一笔，不在这个 commit 里顺手扩散。
+ */
+void setup_pcie_devctl(platform& plat, const pcie_cfg::bdf_t& bdf, uint16_t status,
+                       uint8_t* cap_out)
+{
+    const uint8_t cap = find_pcie_cap(bdf, status);
+    if (cap_out != nullptr) *cap_out = cap;
+    if (cap == 0) {
+        plat.log(log_level::info,
+                 "locate: pcie: no PCIe capability in chain (status=0x%04x)",
+                 static_cast<unsigned>(status));
+        return;
+    }
+
+    const uint16_t devctl_off = static_cast<uint16_t>(cap + 0x08u);
+    const uint32_t devcap = pcie_cfg::read32(bdf, static_cast<uint16_t>(cap + 0x04u));
+    const uint16_t devsta = pcie_cfg::read16(bdf, static_cast<uint16_t>(cap + 0x0au));
+    const uint16_t before = pcie_cfg::read16(bdf, devctl_off);
+
+    // MaxReadReq 编码：128 B << n（n=5 → 4096 B），与 Linux
+    // pcie_set_readrq(4096) 落到的是同一个值。
+    constexpr uint32_t kMaxReadReq4096N = 5u;
+    const uint16_t want = static_cast<uint16_t>(
+        (before & ~(0x7u << 12)) | (kMaxReadReq4096N << 12));
+
+    uint16_t after = before;
+    if (want != before) {
+        (void)pcie_cfg::write16(bdf, devctl_off, want);
+        after = pcie_cfg::read16(bdf, devctl_off);
+    }
+
+    const uint32_t rq_before = 128u << ((before >> 12) & 0x7u);
+    const uint32_t rq_after  = 128u << ((after  >> 12) & 0x7u);
+    const uint32_t max_payload = 128u << ((after >> 5) & 0x7u);
+
+    plat.log(log_level::info,
+             "locate: pcie cap=0x%02x devctl 0x%04x -> 0x%04x "
+             "max_read_req %u -> %u B max_payload=%u B devsta=0x%04x "
+             "devcap=0x%08x ok=%u",
+             static_cast<unsigned>(cap),
+             static_cast<unsigned>(before), static_cast<unsigned>(after),
+             static_cast<unsigned>(rq_before), static_cast<unsigned>(rq_after),
+             static_cast<unsigned>(max_payload),
+             static_cast<unsigned>(devsta), static_cast<unsigned>(devcap),
+             ((after & (0x7u << 12)) == (kMaxReadReq4096N << 12)) ? 1u : 0u);
+
+    // 取证基线：把上面那行里已经记录的粘滞状态清掉，之后 rmon 读到的
+    // 就是"本轮活动造成的"增量。W1C：写回读到的值即清零。
+    if (devsta != 0)
+        (void)pcie_cfg::write16(bdf, static_cast<uint16_t>(cap + 0x0au), devsta);
+}
+
 }  // namespace
+
+uint16_t pcie_devsta_read_clear(const pcie_cfg::bdf_t& bdf, uint8_t cap)
+{
+    if (cap == 0)
+        return 0;
+    const uint16_t devsta_off = static_cast<uint16_t>(cap + 0x0au);
+    const uint16_t v = pcie_cfg::read16(bdf, devsta_off);
+    if (v != 0)
+        (void)pcie_cfg::write16(bdf, devsta_off, v);
+    return v;
+}
 
 loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
                          kernel_device* out)
@@ -88,6 +193,10 @@ loc_code_t kernel_locate(platform& plat, const pcie_cfg::bdf_t& bdf,
 
     // ③ BAR 版面（probe 契约见 pcie_type0_bars.h）
     out->config = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(cfg_va));
+
+    // ③' PCIe DevCtl：取原值 → MaxReadReq 提到 4096 B → 回读确认 → 清 DevSta。
+    //     放在打开 Command.Memory 与 BAR probe 之前：只碰 config space。
+    setup_pcie_devctl(plat, bdf, out->status, &out->pcie_cap);
 
     // ②' 打开 Command.MEM。固件/PXE 可能把解码全关（真机首次跑就是 cmd=0x0000），
     //     此时 BAR 仍在、但任何 MMIO 读都是 0xffffffff —— 后面读 TxConfig 会得到
