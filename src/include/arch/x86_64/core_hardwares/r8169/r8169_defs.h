@@ -236,6 +236,12 @@ inline constexpr uint32_t RX_DMA_BURST = (7u << RXCFG_DMA_SHIFT);
 inline constexpr uint32_t NoEarlyTx = 0x3f;      // Max value: no early transmit
 inline constexpr uint32_t TxPacketMax = (8064 >> 7);
 inline constexpr uint32_t EarlySize = 0x27;
+// 本驱动的 early-transmit 阈值（0xec）默认值，单位 128 B，取值 0..0x3f。
+// 默认取 Linux 对 8168evl_up 的 `EarlySize`(0x27 = 4992 B)：2026-11-23 的两轮
+// 消融证明这一位会显著改变 9K 行为（0x27 坏帧、0x3f 死锁），但同晚的"同一
+// 二进制复跑 + 纯 Linux 端到端对照"把坏帧成因指向链路而不是这一位（判定见
+// real_mechain_test 报告）。所以默认回到与 Linux 一致，旋钮留给链路验收后扫档。
+inline constexpr uint32_t EarlyTxThreshold = 0x27;
 
 // LTR / ALDPS（r8169_main.c:338）
 inline constexpr uint32_t ALDPS_LTR_EN = bit(0);

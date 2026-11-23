@@ -248,13 +248,27 @@ loc_code_t controller::tx_program(uint64_t ring_pa)
     // ① 解锁 93C46 配置窗口（Linux rtl_unlock_config_regs）。
     w8(R::Cfg9346, static_cast<uint8_t>(D::Cfg9346_Unlock));
 
-    // ② MaxTxPacketSize：8168evl_up 写 EarlySize（rtl_hw_start_8168），
-    //    其它变体保持原值并打一行——不凭猜测改别人的寄存器。
+    // ② MaxTxPacketSize(0xec) = early-transmit 阈值（实验旋钮，2026-11-23）。
+    //
+    // 两轮真机消融的结果（台账 Q8）：
+    //   · `0x27`(4992 B) —— Linux 对 8168evl_up 的取值。9K 帧下开火后还要再取
+    //     ~4 KB，当时实测大量坏 FCS（接收端 `nic_crc` ≈ 收包数的一半）；
+    //   · `0x3f`(NoEarlyTx) —— 要求整帧驻留 FIFO，而帧（线上 9098 B）大于
+    //     TX FIFO，实测 **死锁**（描述符永不完成、`data=0`）。
+    // 但同晚的"同一二进制复跑 + 纯 Linux 端到端对照"显示坏 FCS 与该位没有
+    // 因果关系（同一条链路在 stock Linux 下同样出现），成因判定归
+    // real_mechain_test 的报告。因此默认值回到 Linux 的 0x27，旋钮只留给
+    // 链路验收通过之后重新扫档 —— 那时它才是单变量。
+    //
+    // `maxpkt_override_` 由 kshell `r8169 mxpkt` 设置（online 之后生效需重新
+    // online）。实验结束后这个旋钮要么固化成一个值、要么整段删除。
     const uint32_t xid = D::xid_from_txconfig(r32(R::TxConfig));
     const bool evl_up = D::is_8168evl_up(xid);
     const uint8_t maxpkt_before = r8(R::MaxTxPacketSize);
     if (evl_up) {
-        w8(R::MaxTxPacketSize, static_cast<uint8_t>(D::EarlySize));
+        const uint8_t want = (maxpkt_override_ != 0) ? maxpkt_override_
+                                                     : uint8_t(D::EarlyTxThreshold);
+        w8(R::MaxTxPacketSize, want);
     }
 
     // ③ 锁回配置窗口（Linux rtl_lock_config_regs）。

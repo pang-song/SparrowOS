@@ -678,6 +678,7 @@ void print_usage(exec_log_slice& out)
               "                                    +4 sub+msix on+arm (bare=仅 online)\n"
               "          r8169 offline            bring it down + free resources\n"
               "          r8169 rmon               one tally dump (read-only); 2nd call prints Δ\n"
+              "          r8169 mxpkt [0xNN]       early-tx threshold (0xec); needs offline\n"
               "          r8169 msix on|arm|off    MSI-X pipeline; arm = RX|TX 事件源（M2a）\n"
               "          r8169 board on|off|dump  shared board (heap object, M0.4)\n"
               "          r8169 worker start|stop rx_worker（ISR 敲铃，无手工 kick）\n"
@@ -918,6 +919,72 @@ KURD_t do_rmon(const line_t* line, exec_log_slice& out)
     g_rmon_have_last = true;
 
     plat.dma_free(blk);
+    return KURD_t{};
+}
+
+/**
+ * `r8169 mxpkt [0xNN]` —— early-transmit 阈值（0xec）实验旋钮。
+ *
+ * 无参数：打印当前覆盖值与默认值。
+ * 带参数：要求设备 offline（值在 `tx_start()` 里写进 0xec），设置后重新
+ *         `r8169 online <BDF>` 才生效。
+ *
+ * 为什么做成运行时旋钮：0xec 的有效区间取决于 TX FIFO 容量，而容量没有公开
+ * 文档。0x27 实测坏帧、0x3f 实测死锁，中间哪一档最好只能在一次启动里扫完，
+ * 每档重启一次机器不现实。
+ */
+KURD_t do_mxpkt(const line_t* line, exec_log_slice& out)
+{
+    const uint8_t cur = r8169::kernel::maxpkt_override();
+
+    if (line->token_count <= 2) {
+        out.print(klog::level::INFO,
+                  "r8169 mxpkt: override=0x%02x default=0x%02x "
+                  "(0x%02x = driver default; 单位 128 B)\n",
+                  static_cast<unsigned>(cur),
+                  static_cast<unsigned>(D::EarlyTxThreshold),
+                  static_cast<unsigned>(cur == 0 ? D::EarlyTxThreshold : cur));
+        return KURD_t{};
+    }
+
+    uint32_t v = 0;
+    const token_t& t = line->tokens[2];
+    bool ok = false;
+    if (t.len > 2 && t.str[0] == '0' && (t.str[1] == 'x' || t.str[1] == 'X')) {
+        for (uint32_t i = 2; i < t.len; ++i) {
+            const char c = t.str[i];
+            if (c >= '0' && c <= '9')      v = (v << 4) | (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') v = (v << 4) | (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v = (v << 4) | (uint32_t)(c - 'A' + 10);
+            else { ok = false; break; }
+            ok = true;
+        }
+    } else {
+        for (uint32_t i = 0; i < t.len; ++i) {
+            const char c = t.str[i];
+            if (c < '0' || c > '9') { ok = false; break; }
+            v = v * 10u + (uint32_t)(c - '0');
+            ok = true;
+        }
+    }
+    if (!ok || v > 0x3fu) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 mxpkt: 需要 0..0x3f 的值（十进制或 0xNN）\n");
+        return KURD_t{};
+    }
+
+    if (r8169::kernel::state() != r8169::kernel::driver_state::offline) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 mxpkt: 设备在线 —— 先 `r8169 offline`，"
+                  "设置后再 `r8169 online <BDF>`\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::set_maxpkt_override(static_cast<uint8_t>(v));
+    out.print(klog::level::INFO,
+              "r8169 mxpkt: override=0x%02x (%u B @128 B 单位) — "
+              "下次 `r8169 online` 生效\n",
+              static_cast<unsigned>(v), static_cast<unsigned>(v * 128u));
     return KURD_t{};
 }
 
@@ -1729,6 +1796,8 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_offline(line, out);
     if (tok_is(line->tokens[1], "rmon"))
         return do_rmon(line, out);
+    if (tok_is(line->tokens[1], "mxpkt"))
+        return do_mxpkt(line, out);
     if (tok_is(line->tokens[1], "msix"))
         return do_msix(line, out);
     if (tok_is(line->tokens[1], "board"))
@@ -1744,7 +1813,7 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline / rmon / msix / board / worker / sub / tx / dump)\n");
+              "(poll_test / online / offline / rmon / mxpkt / msix / board / worker / sub / tx / dump)\n");
     return KURD_t{};
 }
 

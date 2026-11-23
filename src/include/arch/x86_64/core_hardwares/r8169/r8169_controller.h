@@ -75,6 +75,13 @@ public:
     /// 窗口尺寸是否够用（basic space 0x00..0xff）。构造后先查它。
     bool usable() const { return bar_ != nullptr && bytes_ >= 0x100; }
 
+    /**
+     * 实验旋钮：`MaxTxPacketSize`(0xec) 的写入值（0 = 用驱动默认）。
+     * 必须在 `tx_start()` 之前设置；`online` 会在构造后立即灌入。
+     */
+    void set_max_tx_packet_size(uint8_t v) { maxpkt_override_ = v; }
+    uint8_t max_tx_packet_size() const { return maxpkt_override_; }
+
 
     /**
      * 硬复位：`ChipCmd = CmdReset` → 等自清（100 × 100 µs）。
@@ -267,6 +274,7 @@ private:
     volatile uint8_t* bar_;
     uint64_t bytes_;
     uint32_t reset_polls_ = 0;
+    uint8_t  maxpkt_override_ = 0;   ///< 0 = 用默认（见 tx_program ②）
 
     // PCI 配置空间句柄（只用于 Command 的 MEM/BusMaster 位）。
     volatile uint8_t* pci_cfg_ = nullptr;

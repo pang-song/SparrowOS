@@ -119,6 +119,22 @@ rx_ring* online_rx();
 controller* online_controller();
 
 /**
+ * 实验旋钮：`MaxTxPacketSize`(0xec) 的覆盖值（0 = 用驱动默认）。
+ *
+ * 为什么要在 online 之前设：controller 是 online 时才构造的，而这个值
+ * 决定 `tx_program()` 写 0xec 的内容。存于 kernel 层、构造后灌进 controller。
+ *
+ * 9K 帧的取值约束（2026-11-23 真机两轮实测）：
+ *   · 阈值必须 > "帧长 − FIFO"，否则开火后取不完 → 欠载 → 坏 FCS
+ *     （`0x27`=4992 B 实测：接收端 CRC 错约一半）；
+ *   · 阈值不能要求整帧驻留 FIFO，否则帧比 FIFO 大 → 死锁
+ *     （`0x3f`="no early" 实测：16 个描述符永不完成）；
+ *   · 所以正确方向是**贴着 FIFO 容量开**（`0x3e`=7936 B）。
+ */
+uint8_t maxpkt_override();
+void set_maxpkt_override(uint8_t v);
+
+/**
  * 完全体 bring-up（M2a）：`online` + 画板 + rx_worker + 四个订阅者 +
  * MSI-X 管线 + arm（RX|TX 两组位）。
  *

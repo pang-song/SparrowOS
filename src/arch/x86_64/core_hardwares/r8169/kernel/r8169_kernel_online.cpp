@@ -59,6 +59,11 @@ alignas(alignof(phy))             unsigned char g_phy_mem[sizeof(phy)];
 
 bool g_plat_ready = false;
 
+// ── 实验旋钮：0xec（early-transmit 阈值）的覆盖值，0 = 用驱动默认 ──
+// 为什么放在 kernel 层而不是 controller 里：旋钮要在 online **之前**设置，
+// 而 controller 对象是 online 时才构造的。这里的值在构造后立刻灌进 controller。
+uint8_t g_maxpkt_override = 0;
+
 inline kernel_platform& plat_at() { return *reinterpret_cast<kernel_platform*>(g_plat_mem); }
 inline controller&      ctl_at()  { return *reinterpret_cast<controller*>(g_ctl_mem); }
 inline rx_ring&         rx_at()   { return *reinterpret_cast<rx_ring*>(g_rx_mem); }
@@ -275,6 +280,7 @@ loc_code_t online(const pcie_cfg::bdf_t& bdf, const online_opts& opts)
     // ④ 构造三个对象（静态存储；此后才允许调它们的方法）
     controller& ctl = *new (static_cast<void*>(g_ctl_mem))
         controller(plat, g_dev.bar, g_dev.window_bytes, g_dev.config, pci_cmd_orig);
+    ctl.set_max_tx_packet_size(g_maxpkt_override);
     rx_ring& rx = *new (static_cast<void*>(g_rx_mem)) rx_ring(plat, ctl);
     phy& p = *new (static_cast<void*>(g_phy_mem)) phy(plat, ctl);
     g_stage = build_stage::objects;
@@ -387,6 +393,16 @@ controller* online_controller()
     if (g_stage != build_stage::objects)
         return nullptr;
     return &ctl_at();
+}
+
+uint8_t maxpkt_override()
+{
+    return g_maxpkt_override;
+}
+
+void set_maxpkt_override(uint8_t v)
+{
+    g_maxpkt_override = v;
 }
 
 }  // namespace kernel
