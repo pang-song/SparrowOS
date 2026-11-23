@@ -86,6 +86,25 @@ void controller::w32(uint32_t off, uint32_t v)
     *reinterpret_cast<volatile uint32_t*>(bar_ + off) = v;
 }
 
+bool controller::eri_read(uint32_t addr, uint32_t* out)
+{
+    if (!usable() || out == nullptr) return false;
+
+    // 读命令：FLAG=0 + type=EXGMAC + mask=1111 + 地址。
+    w32(R::ERIAR, (addr & ~D::EriarFlag) | D::EriarMask1111 | D::EriarExgmac);
+
+    // 轮询到 FLAG 置位再取数据。x86 上 UC 的写→读同设备是有序的，
+    // 不需要额外的屏障。
+    for (uint32_t i = 0; i < kEriPollCount; ++i) {
+        if ((r32(R::ERIAR) & D::EriarFlag) != 0) {
+            *out = r32(R::ERIDR);
+            return true;
+        }
+        plat_.delay_us(kEriPollIntervalUs);
+    }
+    return false;
+}
+
 loc_code_t controller::hw_reset()
 {
     if (!usable()) return SRC_LOC();

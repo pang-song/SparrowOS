@@ -128,6 +128,30 @@ inline constexpr uint32_t LastFrag  = (1u << 28);  // 帧的最后一个片段
 inline constexpr uint32_t TX_DMA_BURST = 7;        // '7' = unlimited
 inline constexpr uint32_t InterFrameGap = 0x03;    // 3 = 最短帧间隔
 
+// ── ERI（ExGMAC 扩展寄存器空间）访问 ────────────────────────────
+// Linux r8169_main.c:391-407。ERI 不是 BAR0 直映射寄存器：先往 ERIAR
+// 下命令（读=FLAG 位 0，写=FLAG 位 1），再轮询 ERIAR.FLAG，最后读 ERIDR。
+// 驱动目前**只读**这条通道（取证用），不写任何 ERI 寄存器。
+inline constexpr uint32_t EriarFlag     = 0x80000000;  // 命令完成 / 数据就绪
+inline constexpr uint32_t EriarMask1111 = 0x0000f000;  // 整个 32 位参与访问
+inline constexpr uint32_t EriarExgmac   = 0x00000000;  // type = 0 << 16
+
+// 8168G/H 及以后芯片的 FIFO 参数寄存器（ERI 空间内地址）。
+// 原厂驱动 r8168_n.c 在置 TxConfig.bit7 的同一处写这四个地址；
+// 字段语义**未公开**（Linux 原话："Exact meaning of FIFO values isn't
+// known."），所以这里只记录地址，不解释位含义。
+inline constexpr uint32_t EriFifoRx        = 0x00c8;
+inline constexpr uint32_t EriFifoTx        = 0x00e8;
+inline constexpr uint32_t EriFifoPauseLow  = 0x00cc;
+inline constexpr uint32_t EriFifoPauseHigh = 0x00d0;
+
+// 原厂（r8168_n.c，CFG_METHOD_21…37 = 8168G/H 一代）对上面四个地址写入的
+// 参考值。**只用于只读取证日志并排对照，不参与任何判定/分支。**
+inline constexpr uint32_t FifoRxVendor        = 0x00080002;  // 0xc8
+inline constexpr uint32_t FifoTxVendor        = 0x00100006;  // 0xe8
+inline constexpr uint32_t FifoPauseLowVendor  = 0x38;        // 0xcc 低字节
+inline constexpr uint32_t FifoPauseHighVendor = 0x48;        // 0xd0 低字节
+
 // Config1（0x52）
 inline constexpr uint32_t LEDS1 = (1u << 7);
 inline constexpr uint32_t LEDS0 = (1u << 6);
@@ -598,6 +622,11 @@ static_assert(FirstFrag == 0x20000000u, "tx desc FirstFrag");
 static_assert(LastFrag == 0x10000000u, "tx desc LastFrag");
 static_assert(TX_DMA_BURST == 7u, "TX_DMA_BURST");
 static_assert(InterFrameGap == 0x03u, "InterFrameGap");
+static_assert(EriarFlag == 0x80000000u, "ERIAR.FLAG");
+static_assert(EriarMask1111 == 0xf000u, "ERIAR mask 1111");
+static_assert(EriFifoRx == 0xc8u && EriFifoTx == 0xe8u, "ERI FIFO 地址");
+static_assert(EriFifoPauseLow == 0xccu && EriFifoPauseHigh == 0xd0u,
+              "ERI pause 阈值地址");
 static_assert(TxPacketMax == 0x3fu, "TxPacketMax");
 static_assert(EarlySize == 0x27u, "EarlySize");
 static_assert(xid_from_txconfig(0x54100000u) == 0x541u, "XID 提取");

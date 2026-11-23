@@ -75,6 +75,7 @@ public:
     /// 窗口尺寸是否够用（basic space 0x00..0xff）。构造后先查它。
     bool usable() const { return bar_ != nullptr && bytes_ >= 0x100; }
 
+
     /**
      * 硬复位：`ChipCmd = CmdReset` → 等自清（100 × 100 µs）。
      * 成功 = 复位位在预算内自清。**不做任何重试**。
@@ -211,6 +212,23 @@ public:
     void     w16(uint32_t off, uint16_t v);
     void     w32(uint32_t off, uint32_t v);
 
+    /**
+     * 只读一次 ERI（ExGMAC 扩展寄存器空间，**不是** BAR0 直映射）。
+     *
+     * 时序照 Linux `_rtl_eri_read`：写 `ERIAR = addr | mask1111 | type` →
+     * 轮询 `ERIAR.FLAG` 置位（100 × 100 µs）→ 读 `ERIDR`。
+     *
+     * 边界：
+     *   · **只做读**，不提供写入口 —— 0xc8/0xe8 等地址的位语义未公开，
+     *     在拿到"原值是多少"的实测证据前不允许写；
+     *   · 不改变任何驱动状态，失败只返回 false，不置错误码、不打日志：
+     *     调用方决定这是"取证缺一项"还是"设备没响应"。
+     *   · 超时预算是固定的 10 ms，与 Linux 同粒度；MAC 未就绪时会走满。
+     *
+     * @return true = 已读到并写入 *out；false = 窗口不可用 / 预算内 FLAG 未置位。
+     */
+    bool eri_read(uint32_t addr, uint32_t* out);
+
 private:
     // 复位等待预算：Linux rtl_loop_wait_low(&rtl_chipcmd_cond, 100, 100)。
     // 2026-11-04 设计方拍板：粒度与次数照这个来（100 × 100 µs ≈ 10 ms）。
@@ -218,6 +236,10 @@ private:
     static constexpr uint32_t kResetPollIntervalUs = 100;
     // Linux 在复位位置位后先 udelay(100) 再进轮询。
     static constexpr uint32_t kResetSettleUs = 100;
+
+    // ERI 读等待预算：Linux `rtl_loop_wait_high(&rtl_eriar_cond, 100, 100)`。
+    static constexpr uint32_t kEriPollCount = 100;
+    static constexpr uint32_t kEriPollIntervalUs = 100;
 
     // 首次门铃到“判定芯片卡在 TxDescUnavail”之间的观察窗口。
     // 真机上正常一帧是微秒级；给 2 ms 是为了让“卡住”很快暴露而不是

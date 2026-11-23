@@ -677,6 +677,7 @@ void print_usage(exec_log_slice& out)
               "          r8169 online <BDF> [bare]  full bring-up: online+board+worker\n"
               "                                    +4 sub+msix on+arm (bare=仅 online)\n"
               "          r8169 offline            bring it down + free resources\n"
+              "          r8169 rmon               one tally dump (read-only); 2nd call prints Δ\n"
               "          r8169 msix on|arm|off    MSI-X pipeline; arm = RX|TX 事件源（M2a）\n"
               "          r8169 board on|off|dump  shared board (heap object, M0.4)\n"
               "          r8169 worker start|stop rx_worker（ISR 敲铃，无手工 kick）\n"
@@ -815,6 +816,109 @@ void capture_text(uint64_t seq, char* out, uint32_t cap)
     while (n != 0 && i + 1 < cap)
         out[i++] = tmp[--n];
     out[i] = '\0';
+}
+
+// `r8169 rmon` 的上一次快照（零初始化 POD；无全局构造函数）。
+r8169::rmon_snapshot g_rmon_last{};
+bool g_rmon_have_last = false;
+
+/**
+ * `r8169 rmon` —— 只读一次硬件 tally 计数器，并与上一次调用做差。
+ *
+ * 为什么需要（2026-11-23）：TX 压测的丢帧/坏帧要在**不改变设备行为**的
+ * 前提下，拿硬件自己记的账。判据三项：
+ *   · `tx_underrun` —— 8168B 手册原文 "only possible on jumbo frames"，
+ *     正是 9K 载荷 + `EarlySize=0x27`(4992 B) 这个组合的失败指纹；
+ *   · `tx_errors`   —— 含 Tx abort / carrier lost / underrun / collision；
+ *   · `tx_aborted`  —— 重传超限。
+ * 若压测前后这三项增长，问题在发送侧（DMA/PCIe/阈值），不在对端。
+ *
+ * 用法：夹着压测跑两次，第二次会多打一行 Δ
+ *     r8169 rmon
+ *     r8169 dump mem <dmac> <burst> <limit> <l2>
+ *     （等 `dump stats` 显示完成）
+ *     r8169 rmon
+ *
+ * 边界：要求设备在线（dump 需要 BusMaster 与已映射的窗口）；只触发一次标准
+ * tally dump（与 poll_test / tx_timeline 走同一份 `rmon_dump`），不改配置。
+ * 静态快照只存数值、不持有任何指针，且是零初始化的 POD（无全局构造函数）。
+ */
+KURD_t do_rmon(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count > 2) {
+        out.print(klog::level::ERROR, "[ERROR] r8169 rmon: takes no arguments\n");
+        return KURD_t{};
+    }
+
+    r8169::controller* ctl = r8169::kernel::online_controller();
+    if (ctl == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 rmon: device offline — run `r8169 online <BDF>` first\n");
+        return KURD_t{};
+    }
+
+    r8169::kernel::kernel_platform& plat = r8169::kernel::active_platform();
+    sink_scope scope(plat, out);
+
+    // ① 先取 PCIe DevSta（RW1C）：UR / CED 等粘滞位自上次清零以来的增量。
+    //    这是"帧被中止"的直接证据通道，先于任何其他动作读取。
+    if (const r8169::kernel::kernel_device* dev = r8169::kernel::online_device()) {
+        if (dev->pcie_cap != 0) {
+            const uint16_t ds = r8169::kernel::pcie_devsta_read_clear(
+                dev->bdf, dev->pcie_cap);
+            plat.log(r8169::log_level::info,
+                     "rmon: devsta=0x%04x ced=%u nfe=%u fe=%u ur=%u aux=%u trn=%u "
+                     "(已清零，下一行是本次之前的累计)",
+                     static_cast<unsigned>(ds),
+                     static_cast<unsigned>(ds & 0x1u),
+                     static_cast<unsigned>((ds >> 1) & 0x1u),
+                     static_cast<unsigned>((ds >> 2) & 0x1u),
+                     static_cast<unsigned>((ds >> 3) & 0x1u),
+                     static_cast<unsigned>((ds >> 4) & 0x1u),
+                     static_cast<unsigned>((ds >> 5) & 0x1u));
+        }
+    }
+
+    r8169::dma_buffer blk = plat.dma_alloc(kRmonBytes, 4096);
+    if (!blk.valid()) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 rmon: dma_alloc(%u) failed\n",
+                  static_cast<unsigned>(kRmonBytes));
+        return KURD_t{};
+    }
+
+    if (!r8169::rmon_dump(plat, *ctl, blk, "rmon", "now")) {
+        out.print(klog::level::WARNING,
+                  "[WARN] r8169 rmon: tally dump timed out — counters unreliable\n");
+        plat.dma_free(blk);
+        return KURD_t{};
+    }
+
+    const r8169::rmon_snapshot s =
+        r8169::rmon_read(static_cast<const uint8_t*>(blk.va));
+    r8169::rmon_log(plat, "rmon", "now", s);
+
+    if (g_rmon_have_last) {
+        // 差值用有符号打印：计数器回绕/清零（复位）时能直接看出负数，
+        // 比无符号的巨大正数更容易识破。
+        plat.log(r8169::log_level::info,
+                 "rmon: delta tx_pkt=%lld rx_pkt=%lld tx_err=%lld rx_err=%lld "
+                 "tx_abt=%lld tx_undrn=%lld",
+                 static_cast<long long>(s.tx_packets - g_rmon_last.tx_packets),
+                 static_cast<long long>(s.rx_packets - g_rmon_last.rx_packets),
+                 static_cast<long long>(s.tx_errors - g_rmon_last.tx_errors),
+                 static_cast<long long>(static_cast<int64_t>(s.rx_errors) -
+                                        static_cast<int64_t>(g_rmon_last.rx_errors)),
+                 static_cast<long long>(static_cast<int32_t>(s.tx_aborted) -
+                                        static_cast<int32_t>(g_rmon_last.tx_aborted)),
+                 static_cast<long long>(static_cast<int32_t>(s.tx_underrun) -
+                                        static_cast<int32_t>(g_rmon_last.tx_underrun)));
+    }
+    g_rmon_last = s;
+    g_rmon_have_last = true;
+
+    plat.dma_free(blk);
+    return KURD_t{};
 }
 
 KURD_t do_msix(const line_t* line, exec_log_slice& out)
@@ -1623,6 +1727,8 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_online(line, out);
     if (tok_is(line->tokens[1], "offline"))
         return do_offline(line, out);
+    if (tok_is(line->tokens[1], "rmon"))
+        return do_rmon(line, out);
     if (tok_is(line->tokens[1], "msix"))
         return do_msix(line, out);
     if (tok_is(line->tokens[1], "board"))
@@ -1638,13 +1744,13 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::ERROR,
               "[ERROR] r8169: unknown subcommand "
-              "(poll_test / online / offline / msix / board / worker / sub / tx / dump)\n");
+              "(poll_test / online / offline / rmon / msix / board / worker / sub / tx / dump)\n");
     return KURD_t{};
 }
 
 const kshell_v2_cmd_t g_r8169_v2_command_table[] = {
     {"r8169",
-     "RTL8168 <poll_test <BDF> | online <BDF> [bare] | offline | tx ping|stats>",
+     "RTL8168 <poll_test <BDF> | online <BDF> [bare] | offline | rmon | tx ping|stats>",
      cmd_r8169, command_risk_level_t::SAFE, false},
 };
 
