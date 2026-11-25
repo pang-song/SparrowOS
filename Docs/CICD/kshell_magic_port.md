@@ -20,7 +20,8 @@
 ## 2. 端到端用法
 
 ### 前置（一次性）
-- **重编内核**：`cd kernel && make kernel_resources` → 产 `kernel.elf` / `init.elf` / `initramfs.img`。
+- **重编内核**：`kernel/scripts/build_image.sh` → 产 `out/human/initramfs.img` /
+  `out/human/init.elf`（`build-gcc/kernel.elf` 供符号化）。
   （若本次改过 `CMakeLists.txt` 的源列表，务必重编。）
 - **重编 patched QEMU**：把上面的补丁打进 `~/PS_git/qemu`，构建出
   `~/PS_git/qemu/build/qemu-system-x86_64`（**CI 必须用这份**）。
@@ -54,7 +55,7 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 ## 3. 为什么这么设计（与主路径隔离）
 
 - 人类路径 `VMtest.sh`（写 `VMresources/efi_partion.img`）与 `installandtestonthismechain.sh`
-  （写真机 `/boot/esp`）吃的是 **`kernel/initramfs.img` + 那个 ESP**。若 CI 直接改这些**配置文件/工件**，
+  （写真机 `/boot/esp`）吃的是 **`kernel/out/human/initramfs.img` + 那个 ESP**。若 CI 直接改这些**配置文件/工件**，
   会污染人类路径——画面太美不敢看。
 - 故 CI 全走**副本 + 专用脚本**：`run-ci.sh` 只 `cp` 人类 ESP 到 `$WORK/efi_ci.img`、只后补
   `$WORK/initramfs.ci.img`，人类工件零字节改动。

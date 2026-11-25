@@ -18,7 +18,7 @@
 #                                 [--wait-ms N] [--finish NONE|RESET]
 #                                 [--timeout SEC] [--work DIR] [--tag NAME]
 #   QEMU_BIN=/path/to/qemu-system-x86_64      # 默认 PATH 里的 stock 构建
-#   INITRAMFS=/path/to/initramfs.img          # 默认本树 initramfs.img
+#   INITRAMFS=/path/to/initramfs.img          # 默认本树 out/human/initramfs.img
 #
 # 退出码: 0 = ##SCRIPT_DONE## 且 status=OK 且 failed/unknown/parse_err 全 0
 #         1 = 脚本跑完但判红（status=ABORT 或计数非 0）
@@ -32,7 +32,8 @@ VM_RESOURCES="${BASE}/VMresources"
 MT="${BASE}/host_tools/mtools/usr/bin"
 ESP_OFF=$((2048 * 512))
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
-INITRAMFS="${INITRAMFS:-${K}/initramfs.img}"
+INITRAMFS="${INITRAMFS:-${K}/out/human/initramfs.img}"
+INIT_ELF="${INIT_ELF:-${K}/out/human/init.elf}"
 
 MODE="tcg"; SCRIPT="/scripts/smoke.txt"; ECHO_SINK="UART"; REVIEW_SINK="UART"
 WAIT_MS=1000; FINISH="NONE"; TIMEOUT=180; TAG="script"; WORK="${KSHELL_SCRIPT_WORK:-/tmp/kshell-script}"
@@ -80,7 +81,7 @@ cp "${VM_RESOURCES}/efi_partion.img" "$WORK/efi.script.img"
 "$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
     "$WORK/initramfs.script.img" ::/initramfs.img >/dev/null || exit 2
 "$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
-    "${K}/init.elf" ::/init.elf >/dev/null || exit 2
+    "$INIT_ELF" ::/init.elf >/dev/null || exit 2
 
 # ── 3) 起 stock QEMU ──
 SER="$WORK/${TAG}.serial"

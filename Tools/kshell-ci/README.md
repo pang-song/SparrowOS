@@ -44,7 +44,7 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 
 ## CI 路径 vs 人类路径（不互相污染）
 
-- 人类：`kernel/initramfs.img`（`VMtest.sh` / `installandtestonthismechain.sh` 吃它）。
+- 人类：`kernel/out/human/initramfs.img`（`VMtest.sh` / `installandtestonthismechain.sh` 吃它）。
 - CI：`initramfs_patch_bootcfg.py` 把它的**副本**后补 `kshell.frontend=3`（直接改副本里的 `/boot.cfg.blob`），只喂 CI 启动脚本。
   即便配错方向也不挂死（guest `debug_cap` 能力门：人类 img→frontend=0 零变化；CI img+stock QEMU→降级）。
 

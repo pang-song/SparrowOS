@@ -71,7 +71,7 @@ add_dependencies(ksymbols symbols_dumper init.elf kernel.elf)
 # =====================================================
 # 遍历 src/，对每个源文件算 hash44(绝对路径)，产出排序的 srcloc.json。
 # 供宿主编译侧 build_utils/src_loc_decode.py 二分还原出错点 path:line。
-# 独立于 kernel_resources/initramfs 依赖链（迭代开发期手动 make srcloc 即可）。
+# 独立于具体打包流程（迭代开发期手动 make srcloc 即可）。
 add_executable(src_loc_dumper
     build_utils/src_loc_dumper.cpp
 )

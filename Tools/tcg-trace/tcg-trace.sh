@@ -103,7 +103,10 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # 供同目录 qmp-*.
 # BASE 只管共享资源。worktree 里跑 tcg-trace 即验证该树的构建，不串 master。
 REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 # 实验用 initramfs 覆盖（boot.cfg 后补 / 不同 mode）；默认仍是本树构建产物。
-INITRAMFS_IMG="${INITRAMFS_IMG:-$REPO_ROOT/initramfs.img}"
+OUT_HUMAN="${OUT_HUMAN:-$REPO_ROOT/out/human}"
+INIT_ELF="${INIT_ELF:-$OUT_HUMAN/init.elf}"
+KERNEL_ELF="${KERNEL_ELF:-$REPO_ROOT/build-gcc/kernel.elf}"
+INITRAMFS_IMG="${INITRAMFS_IMG:-$OUT_HUMAN/initramfs.img}"
 # 设备表：ESP(serial=beefdead) / Linux root(deadbeef) / RavenFS 整盘 NS(cafed00d, 32GiB 4Kn raw)
 #         / blktest GPT 测试盘(0xdead0004, 4GiB, QEMU 默认 512 逻辑块 = 512e 路径)
 #         / kernel 日志卷(0xdead0005, 8GiB RavenFS v2.0 整盘 NS, 4Kn)
@@ -155,7 +158,7 @@ if [ -z "$OUTDIR" ]; then
   else OUTDIR="$VM/traces"; fi
 fi
 mkdir -p "$OUTDIR"
-for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$INITRAMFS_IMG" \
+for f in "$MT/mcopy" "$VM/OVMF.fd" "$INIT_ELF" "$INITRAMFS_IMG" \
          "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS" "$BLKTEST_NS" "$RFS_KERNEL_NS"; do
   [ -e "$f" ] || { echo "缺少: $f" >&2; \
                    [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
@@ -167,7 +170,7 @@ done
 stage_esp() {
   "$MT/mmd"   -i "$ESP@@$OFF" ::/EFI ::/EFI/BOOT 2>/dev/null || true
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$INITRAMFS_IMG" ::/initramfs.img          >/dev/null
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/init.elf"       ::/init.elf               >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$INIT_ELF"       ::/init.elf               >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$BOOTLOADER"                 ::/EFI/BOOT/BOOTX64.efi   >/dev/null
 }
 
@@ -269,7 +272,7 @@ run_one() {
         vmcore="$(du -h "$OUTDIR/$1.vmcore" 2>/dev/null | cut -f1)"
         if [ "$DO_MKCORE" -gt 0 ]; then
           if python3 "$SELF_DIR/vmcore-mkcore.py" "$OUTDIR/$1.vmcore" "$ser" \
-                     --kernel "$REPO_ROOT/kernel.elf" --out "$OUTDIR/$1.core" \
+                     --kernel "$KERNEL_ELF" --out "$OUTDIR/$1.core" \
                      --report "$OUTDIR/$1.map-report.txt" 2>&1 | sed 's/^/  /'; then
             core="$(du -h "$OUTDIR/$1.core" 2>/dev/null | cut -f1)"
           else

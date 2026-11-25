@@ -3,7 +3,7 @@
 # run-ci.sh —— 把 kshell_v2「魔法断点 CI 路径」跑起来（与人类路径完全隔离）
 #
 # 与 VMtest.sh 的区别（为什么另起一个）：
-#   · 人类路径吃 kernel/initramfs.img + VMresources/efi_partion.img（VMtest 原地改它）；
+#   · 人类路径吃 kernel/out/human/initramfs.img + VMresources/efi_partion.img（VMtest 原地改它）；
 #   · CI 路径【全部改副本】：initramfs 副本后补 kshell.frontend=3、ESP 副本塞副本；
 #     人类工件一个字节都不动。
 #   · 起 patched QEMU + gdb 桩（-s -S），串口/日志落 $WORK，交由宿主驱动接管。
@@ -27,6 +27,7 @@ WORK="${KSHELL_CI_WORK:-/tmp/kshell-ci}"
 OVMF_PATH="${VM_RESOURCES}/OVMF.fd"
 ROOT_PARTION="${VM_RESOURCES}/arch-root.qcow2"       # 只读命令测试，直接复用（human）
 HUMAN_ESP="${VM_RESOURCES}/efi_partion.img"          # human ESP：只读它，改副本
+HUMAN_INITRAMFS="${HUMAN_INITRAMFS:-$K/out/human/initramfs.img}"
 RAVENFS_NS="${RAVENFS_NS:-${VM_RESOURCES}/ravenfs-data.img}"  # human 32GiB RavenFS 整盘 NS：只做 overlay 底盘
 BLKTEST_NS="${BLKTEST_NS:-${VM_RESOURCES}/blktest.img}"      # human 4GiB GPT 测试盘：只做 overlay 底盘
 RFS_KERNEL_NS="${RFS_KERNEL_NS:-${VM_RESOURCES}/rfs-kernel.img}"  # human 8GiB RavenFS v2.0 kernel 日志卷：只做 overlay 底盘
@@ -40,7 +41,7 @@ QEMU_IMG="${QEMU_IMG:-qemu-img}"
 MODE="${1:-Debug}"
 [ "$MODE" = "Debug" ] || [ "$MODE" = "Release" ] || { echo "用法: $0 <Debug|Release>" >&2; exit 1; }
 
-for f in "$OVMF_PATH" "$ROOT_PARTION" "$HUMAN_ESP" "$K/initramfs.img"; do
+for f in "$OVMF_PATH" "$ROOT_PARTION" "$HUMAN_ESP" "$HUMAN_INITRAMFS"; do
     [ -f "$f" ] || { echo "缺文件: $f" >&2; exit 1; }
 done
 [ -f "$RAVENFS_NS" ] || { echo "缺文件: $RAVENFS_NS（生成: $BASE_DIR/mk-ravenfs-ns.sh）" >&2; exit 1; }
@@ -55,7 +56,7 @@ mkdir -p "$WORK"
 # ── 1) initramfs 副本 + 后补 /boot.cfg.blob（kshell.frontend=3）──
 echo "[ci] 后补 initramfs 副本 ..."
 python3 "$K/Tools/kshell-ci/initramfs_patch_bootcfg.py" \
-    "$K/initramfs.img" "$WORK/initramfs.ci.img" --set kshell.frontend=3
+    "$HUMAN_INITRAMFS" "$WORK/initramfs.ci.img" --set kshell.frontend=3
 
 # ── 2) ESP 副本 + 塞入补丁副本（human ESP 只读）──
 echo "[ci] 复制 ESP 并塞入补丁 initramfs ..."

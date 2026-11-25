@@ -430,7 +430,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 | 级别 | 要求 | 判据 |
 |------|------|------|
-| **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或源码内 `make kernel_resources` 零错误 |
+| **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或 `scripts/build_image.sh` 零错误 |
 | **目标** | 每一跳能摸到运行时 | `Tools/tcg-trace/tcg-trace.sh` 末行 `RESULT=KSHELL`（**判据锚点 = 串口 `##KSH_READY##`**，不是 `kshell>`） |
 | **推荐** | 跑一轮只读 CI 命令清单 | `Tools/kshell-ci/` 驱动，输出无 PANIC |
 

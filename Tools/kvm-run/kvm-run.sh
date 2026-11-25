@@ -47,7 +47,10 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 同 tcg-trace：kernel 产物固定取脚本所在仓库根，worktree 里跑即验证该树
 REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 # 实验用 initramfs 覆盖（boot.cfg 后补 / 不同 mode）；默认仍是本树构建产物。
-INITRAMFS_IMG="${INITRAMFS_IMG:-$REPO_ROOT/initramfs.img}"
+OUT_HUMAN="${OUT_HUMAN:-$REPO_ROOT/out/human}"
+INIT_ELF="${INIT_ELF:-$OUT_HUMAN/init.elf}"
+KERNEL_ELF="${KERNEL_ELF:-$REPO_ROOT/build-gcc/kernel.elf}"
+INITRAMFS_IMG="${INITRAMFS_IMG:-$OUT_HUMAN/initramfs.img}"
 QEMU_BIN="${QEMU_BIN:-/home/PS/PS_git/qemu/build/qemu-system-x86_64}"
 SMP="${SMP:-6}"
 CPU="${CPU:-host,+invtsc}"
@@ -131,7 +134,7 @@ if [ -z "$OUTDIR" ]; then
   if [ -d "$(dirname "$STORE")" ]; then OUTDIR="$STORE/traces"; else OUTDIR="$VM/traces"; fi
 fi
 mkdir -p "$OUTDIR"
-for f in "$MT/mcopy" "$VM/OVMF.fd" "$REPO_ROOT/init.elf" "$INITRAMFS_IMG" \
+for f in "$MT/mcopy" "$VM/OVMF.fd" "$INIT_ELF" "$INITRAMFS_IMG" \
          "$BOOTLOADER" "$ESP" "$VM/arch-root.qcow2" "$RAVENFS_NS"; do
   [ -e "$f" ] || { echo "缺少: $f" >&2; \
                    [ "$f" = "$RAVENFS_NS" ] && echo "      生成: $BASE/mk-ravenfs-ns.sh" >&2; \
@@ -141,7 +144,7 @@ done
 stage_esp() {
   "$MT/mmd"   -i "$ESP@@$OFF" ::/EFI ::/EFI/BOOT 2>/dev/null || true
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$INITRAMFS_IMG" ::/initramfs.img        >/dev/null
-  "$MT/mcopy" -i "$ESP@@$OFF" -o "$REPO_ROOT/init.elf"       ::/init.elf             >/dev/null
+  "$MT/mcopy" -i "$ESP@@$OFF" -o "$INIT_ELF"       ::/init.elf             >/dev/null
   "$MT/mcopy" -i "$ESP@@$OFF" -o "$BOOTLOADER"                 ::/EFI/BOOT/BOOTX64.efi >/dev/null
 }
 
@@ -205,12 +208,12 @@ run_one() {
       vmcore="$(du -h "$OUTDIR/$1.vmcore" 2>/dev/null | cut -f1)"
       if [ "$DO_MKCORE" -gt 0 ]; then
         if python3 "$TCGDIR/vmcore-mkcore.py" "$OUTDIR/$1.vmcore" "$ser" \
-                   --kernel "$REPO_ROOT/kernel.elf" --out "$OUTDIR/$1.core" \
+                   --kernel "$KERNEL_ELF" --out "$OUTDIR/$1.core" \
                    --report "$OUTDIR/$1.map-report.txt" 2>&1 | sed 's/^/  /'; then
           core="$(du -h "$OUTDIR/$1.core" 2>/dev/null | cut -f1)"
           if [ "$DO_RING" -gt 0 ] && [ -e "$OUTDIR/$1.core" ]; then
             echo "  [ring] --- $RING_SYM ---"
-            python3 "$TCGDIR/ring-dump.py" "$OUTDIR/$1.core" --kernel "$REPO_ROOT/kernel.elf" \
+            python3 "$TCGDIR/ring-dump.py" "$OUTDIR/$1.core" --kernel "$KERNEL_ELF" \
                     --symbol "$RING_SYM" --max-bytes "${RING_MAX_BYTES:-8192}" 2>&1 | sed 's/^/  [ring] /'
           fi
         else
