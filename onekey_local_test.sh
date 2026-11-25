@@ -3,10 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Step 0: build (fixed build-gcc + Ninja; 树锁由脚本内保证)
-"$SCRIPT_DIR/scripts/build_image.sh"
-
-# Step 1: install & test on this machine
+# Step 0: 构建 + 部署（installandtestonthismechain.sh 内部走 PSLaptop 配置，
+#         并以当前用户构建、sudo install 到 /boot/esp）
 "$SCRIPT_DIR/../installandtestonthismechain.sh"
 
 # Step 2: reboot sequence (try multiple commands)
