@@ -51,6 +51,14 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "log.gop",    BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_KERNEL },
     { "ymir.mode",  BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "kshell.frontend", BOOT_CFG_VAL_U64, BOOT_CFG_OWNER_KERNEL },
+    // ── kshell_v2 SCRIPT 前端（initramfs 顺序脚本；见 Docs/kshell_v2/）──
+    // 端口键是显式字符串 token，**单选**（不做位图多路转发）；
+    // 未知 token 保持编译期默认并计 invalid（echo/review→NONE、finish→RESET）。
+    { "kshell.script.path",          BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
+    { "kshell.script.echo",          BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
+    { "kshell.script.review",        BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
+    { "kshell.script.review_wait_ms", BOOT_CFG_VAL_U64, BOOT_CFG_OWNER_KERNEL },
+    { "kshell.script.finish",        BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
     { "require.i8042",   BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_KERNEL },
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "pt.ring_shift",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
@@ -113,11 +121,34 @@ enum class ymir_mode_t : uint8_t {
     TEST_SYNC     = 4,   // 睡眠同步原语合成回归（##SYNC_PASS## / ##SYNC_FAIL##）
 };
 
+// kshell_v2 SCRIPT 前端的可见性端口（kshell.script.echo / review）。
+// 单选，不是位图：设计方拍板"只选一个输出端口，不做多路转发"。
+enum class kshell_script_sink_t : uint8_t {
+    NONE   = 0,   // 不打印（只入内存仓 + 落盘）
+    UART   = 1,   // COM1（polling_puts，与 ##KSH_READY## 同一条路径）
+    SCREEN = 2,   // GOP 主屏（借用 SCREEN 前端的 emit_one_run）
+    DBGCON = 3,   // QEMU isa-debugcon（outb 0xE9）
+};
+
+// kshell.script.finish：log flush 之后的终局行为。
+// `log flush` 本身是两种终局的公共步骤（设计方：最核心的是看到日志）。
+enum class kshell_script_finish_t : uint8_t {
+    RESET = 0,   // flush 之后走全局复位（drain+commit+释放租约+umount+x86 reset）
+    NONE  = 1,   // flush 之后退出 kshell 线程（不释放卷租约；仅 VM/CI）
+};
+
 struct boot_cfg_t {
     bool        log_uart;   // init_printk → UART（基址动态）
     bool        log_gop;    // init_printk → GOP 文本控制台
     ymir_mode_t ymir;       // kthread_ymir 世界选择
     uint8_t     kshell_frontend; // shell 前端：0=none 1=screen 2=spdb_net 3=ci_magicbp
+    // ── kshell_v2 SCRIPT 前端（initramfs 顺序脚本）──
+    // 空路径 = 该前端不可用（选择链会降级）。
+    char        kshell_script_path[BOOT_CFG_PATH_STR_MAX + 1];
+    kshell_script_sink_t   kshell_script_echo;    // 中间可见性端口
+    kshell_script_sink_t   kshell_script_review;  // 收尾审查端口
+    uint32_t    kshell_script_review_wait_ms;     // 审查倒完后的等待（ms）
+    kshell_script_finish_t kshell_script_finish;  // flush 之后的终局
     // ── B 段：硬性启动要求（一个要求一个 bool；不进位图，纯 key-value）──
     // 不满足 → boot fatal（收尸）。默认全 false = 不强制任何要求。
     bool        require_i8042;   // require.i8042：本次启动 i8042 必须初始化成功
@@ -175,6 +206,14 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     // 暂代默认 = ci_magicbp（魔法断点前端；能力不在时前端选择链会退老 kshell）。
     // 待 kshell_v2 屏幕前端落地，再把此默认改为 SCREEN。
     .kshell_frontend = 3,   // = ci_magicbp
+    // SCRIPT 前端：默认全部"不干活" —— 空路径 = 不可用；端口 NONE；finish RESET。
+    // 目标（§8.1）是先把默认前端切到 4，再把 magic-bp 边缘化；路径默认值到时
+    // 由随镜像打包的默认脚本填空，不在这里写死。
+    .kshell_script_path = { 0 },
+    .kshell_script_echo = kshell_script_sink_t::NONE,
+    .kshell_script_review = kshell_script_sink_t::NONE,
+    .kshell_script_review_wait_ms = 10000,
+    .kshell_script_finish = kshell_script_finish_t::RESET,
     .require_i8042 = false,
     .leave_with_log = false,
     .leave_with_log_target_uuid = { 0 },

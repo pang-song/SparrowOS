@@ -30,6 +30,41 @@ void copy_text(char* dst, const text_cfg_entry* e)
     dst[n] = '\0';
 }
 
+// 有界、ASCII 大小写不敏感地比较切片与字面量（token 解析专用）。
+// 字面量必须是大写：比较时把输入字节折叠成大写再比。
+bool token_is(const text_cfg_entry* e, const char* lit)
+{
+    uint16_t i = 0;
+    for (; i < e->val_len; ++i) {
+        char c = lit[i];
+        if (c == '\0') return false;                 // 输入更长
+        char v = e->val[i];
+        if (v >= 'a' && v <= 'z') v = (char)(v - 'a' + 'A');
+        if (v != c) return false;
+    }
+    return lit[i] == '\0';                           // 输入更短也不行
+}
+
+// 路径键的有界拷贝：不套 copy_text() 的 36 字符 UUID 上限。
+bool copy_path(char* dst, const text_cfg_entry* e)
+{
+    if (e->val_len > BOOT_CFG_PATH_STR_MAX) return false;
+    for (uint32_t i = 0; i < e->val_len; ++i) dst[i] = e->val[i];
+    dst[e->val_len] = '\0';
+    return true;
+}
+
+// kshell.script.echo / review 的端口 token → 枚举。
+// 未知 token 返回 false：调用方保持编译期默认（NONE）并计 invalid。
+bool parse_sink(const text_cfg_entry* e, kshell_script_sink_t* out)
+{
+    if (token_is(e, "NONE"))   { *out = kshell_script_sink_t::NONE;   return true; }
+    if (token_is(e, "UART"))   { *out = kshell_script_sink_t::UART;   return true; }
+    if (token_is(e, "SCREEN")) { *out = kshell_script_sink_t::SCREEN; return true; }
+    if (token_is(e, "DBGCON")) { *out = kshell_script_sink_t::DBGCON; return true; }
+    return false;
+}
+
 // 单键落地。返回 true = 已消费且值合法；false = 类型错/越界（调用方计 invalid）。
 // 只有 owner 命中本映像的键会走到这里（调度在 boot_cfg_apply_blob 里）。
 bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
@@ -56,9 +91,34 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
         return true;
     }
     if (text_cfg_key_is(e, "kshell.frontend")) {
-        if (!text_cfg_u64(e, &u) || u > 3) return false;   // 0=none 1=screen 2=spdb_net 3=ci_magicbp
+        if (!text_cfg_u64(e, &u) || u > 4) return false;   // 0=none 1=screen 2=spdb_net 3=ci_magicbp 4=script
         out->kshell_frontend = (uint8_t)u;
         return true;
+    }
+
+    // ── kernel 世界：kshell_v2 SCRIPT 前端 ──
+    // 端口 token = 显式字符串、单选。未知 token 一律返回 false → 保持编译期默认
+    // （echo/review 的默认是 NONE、finish 的默认是 RESET）并计 invalid。
+    // `finish` 落 RESET 是刻意的：只有 reset 会走 fs 卸载，保证日志平稳落地。
+    if (text_cfg_key_is(e, "kshell.script.path")) {
+        return copy_path(out->kshell_script_path, e);
+    }
+    if (text_cfg_key_is(e, "kshell.script.echo")) {
+        return parse_sink(e, &out->kshell_script_echo);
+    }
+    if (text_cfg_key_is(e, "kshell.script.review")) {
+        return parse_sink(e, &out->kshell_script_review);
+    }
+    if (text_cfg_key_is(e, "kshell.script.review_wait_ms")) {
+        // 上限 600000 ms = 10 分钟：审查是"知情"，不是"挂死在这里"。
+        if (!text_cfg_u64(e, &u) || u > 600000) return false;
+        out->kshell_script_review_wait_ms = (uint32_t)u;
+        return true;
+    }
+    if (text_cfg_key_is(e, "kshell.script.finish")) {
+        if (token_is(e, "RESET")) { out->kshell_script_finish = kshell_script_finish_t::RESET; return true; }
+        if (token_is(e, "NONE"))  { out->kshell_script_finish = kshell_script_finish_t::NONE;  return true; }
+        return false;   // 未知 token → 保持默认 RESET，计 invalid
     }
 
     // ── kernel 世界：B 段硬性启动要求 ──
