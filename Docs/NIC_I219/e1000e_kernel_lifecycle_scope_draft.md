@@ -1,0 +1,354 @@
+# kernel 世界 e1000e 驱动：范围约束与剪枝状态机 — draft
+
+> 状态：**draft**。约束由设计方 2026-11-25 拍板；本文是「实现前唯一范围口径」的候选。
+> 前一篇 `e1000e_device_state_machine_draft.md` 保留 Linux 行为研究；
+> **其 §4 的 phase 集合已被本文剪枝替代**，两文冲突时以本文为准。
+> 契约（寄存器/位/描述符）仍只认
+> `src/include/arch/x86_64/core_hardwares/e1000e/`。
+> 旧 e1000e 实现作废，不复用其接口。
+
+---
+
+## 0. 设计方约束（原文）
+
+- 单 `kernel.elf` 路径；e1000e 至少提供 **online / offline 两套**操作。
+- **online（probe）** = 全量初始化到 MAC/PHY 正常工作，**可以收发数据**；
+  是否与链路层接通（link）**不影响 online 的成败**。
+- **offline** = 释放内存资源 + **失效化 TX/RX 的 DMA 引子**；
+  **尽可能少对硬件状态机搞幺蛾子**。
+- 必须允许 **online/offline 循环**。
+- **完全不碰电源管理**，**不碰显式软件复位**。
+- 必须保证**跨二进制残留**（固件残留、`init.elf` 残留）**不能危害驱动**。
+- `panic.elf` 接管世界后，必须能**重新执掌**这颗设备。
+
+> **术语对齐**：设计方口径里的 `probe` 指「全量初始化」；本文为避免与
+> 「只读探测」混淆，把全量初始化记作 **online**，把只读定位记作 **locate**。
+> kshell 命令仍按设计方口径用 `e1000e probe` 表示全量初始化。
+
+---
+
+## 1. 由此推出的硬约束
+
+### 1.1 MUST
+
+1. **online 幂等**：可从 `offline`、固件残留、`init.elf` 残留三种入口启动，
+   不假设「设备刚复位」。
+2. **先静默，再初始化**：任何 online 的第一步都是
+   `IMC=~0` → 读 `ICR` 清 → `TCTL.EN=0` → `RCTL.EN=0` → 零化 TX/RX 环基址，
+   并且**回读确认**。
+3. **依赖的寄存器全部显式写全值**，不做「保留默认/只改几位」的假设；
+   写完回读，不一致按失败处理。
+4. **PHY/NVM 访问有界**：每一次等待/轮询都有上限，超时进 `failed`，不无限重试。
+5. **offline 先停后断再释放**：先 `TCTL.EN=0/RCTL.EN=0`，有界等待，
+   零化环基址并回读，**回读不通过就绝不 free**。
+6. **资源配平**：N 轮 online/offline 之后，DMA 内存计数必须回到 0。
+7. **panic 路径不依赖堆/锁/调度**，只依赖静态存储与有界轮询。
+
+### 1.2 MUST NOT
+
+1. 不写 `CTRL.RST`、`CTRL.PHY_RST`、`CTRL_EXT.EE_RST`、`GCR` 复位位。
+2. 不碰 `PMCSR`/D3、`WUC`/`WUFC`/`MANC`、WoL、suspend/resume、
+   runtime PM、S0ix、ULP、DMoff。
+3. 不把 **link** 当作 online 成败或 TX/RX 使能的前置条件。
+4. offline 不动 PHY 配置、不动 NVM、不动 MAC 过滤表——只做「停 + 断 + 释放」。
+5. 不缓存跨二进制的状态：每次 online 都重新从硬件读身份/MAC/PHY 状态。
+6. 不用「自动复位/自动重试」掩盖失败；失败停在 `failed`，保留现场。
+
+---
+
+## 2. 剪枝后的状态机
+
+### 2.1 phase 枚举
+
+```cpp
+enum class phase : uint8_t {
+    absent,      // 没有选中/匹配设备
+    located,     // BDF、BAR、device_id 确认；设备未被触碰
+    quiesced,    // 中断已关、TX/RX 已停、环基址已零化并回读
+    nvm_ready,   // NVM 门等待完成、校验和通过、MAC 已读出
+    phy_ready,   // PHY 可访问、PDOWN=0、advertise 已确认/写入
+    configured,  // RAR/MTA/流控/环/缓冲全部就绪；TX/RX 仍关闭
+    online,      // RCTL.EN=1、TCTL.EN=1（轮询模式，中断保持关闭）
+    offline,     // DMA 环已释放、环基址已失效化；BAR 映射保留
+    failed,      // 停在可诊断点，不自动重试
+};
+```
+
+**link 不是 phase**，是 `online` 内部的一个只读观测字段：
+
+```cpp
+enum class link_state : uint8_t { unknown, down, up };
+```
+
+### 2.2 迁移图
+
+```
+absent ──► located ──► quiesced ──► nvm_ready ──► phy_ready
+                                                      │
+                                                      ▼
+                                                  configured
+                                                      │
+                                                      ▼
+                                                   online
+                                                      │
+                                                      ▼
+                                                   offline
+                                                      │
+                                                      └──► quiesced（重新静默，再走一遍）
+                       （任何一步失败）──► failed
+```
+
+| 迁移 | 判据 | 失败时 |
+|---|---|---|
+| `absent → located` | vendor/device 命中表；BAR0 是内存 BAR 且长度足够 | 打印 BAR 原值/mask |
+| `located → quiesced` | `IMC` 回读 `~0`；`TCTL.EN=0`；`RCTL.EN=0`；TX/RX 的基址/长度/head/tail 共 10 个寄存器回读全 0 | 指出哪个回读不符 |
+| `quiesced → nvm_ready` | 家族门完成；NVM 累加 == `0xBABA`；MAC 合法单播 | 打印前 8 字/累加值 |
+| `nvm_ready → phy_ready` | PHY ID ∈ 已知表；`BMCR.PDOWN=0`；advertise 与期望一致 | PHY ID/BMCR/ADVERTISE |
+| `phy_ready → configured` | 环基址/长度/head/tail 回读一致；RAR[0].AV=1 | 全部环寄存器 |
+| `configured → online` | `TCTL.EN=1`、`RCTL.EN=1` 回读 | 两寄存器回读 |
+| `online → offline` | 环基址回读全 0（或隔离页兜底成功）；`EN` 均为 0；DMA 计数归零 | **拒绝 free** |
+| `offline → quiesced` | 再次静默/零化回读通过（幂等） | 同上 |
+| 任意 → `failed` | — | 保留寄存器快照 + 失败点 |
+
+### 2.3 剪掉了什么，为什么
+
+| 被剪掉 | 原属 | 理由 |
+|---|---|---|
+| `reset_done` | 复位后状态 | 明确不写软件复位；改为 `quiesced`（停机+失引） |
+| `link_up` | 主 phase | link 与 online 成败无关；降级为只读字段 |
+| `running` | 开中断 | 本阶段轮询模式，中断恒关；`online` 即最终态 |
+| `stopping` / `stopped` | 关机流程 | 合并为单步 `offline`（可重入、幂等） |
+| MSI/MSI-X 状态 | 中断能力 | 剪掉；留 `arm` 作为未来独立一跳 |
+| suspend/resume、ULP、DMoff、WoL | PM | 约束明确不碰 |
+| 多队列/RSS/TSO/VLAN/1588/EEE | 功能 | 与「能收发」无关，全部推迟 |
+
+---
+
+## 3. online 全序列
+
+> 目标：从任意残留状态，**不借助复位**，把设备带到
+> 「MAC/PHY 正常、TX/RX 已使能、可轮询收发」的状态。
+
+### 3.1 接管与静默（跨二进制安全）
+
+这一步是本文的核心，任何残留都必须在这里被中和：
+
+| 残留 | 危害 | 无复位对策 |
+|---|---|---|
+| TX/RX 仍使能 | 继续 DMA 到旧环 | 先写 `TCTL.EN=0`、`RCTL.EN=0`，有界等待 |
+| 环基址指向固件/init 内存 | DMA 写坏已释放内存 | 零化 `TDBAL/H/LEN`、`RDBAL/H/LEN`、head/tail，回读确认 |
+| 中断仍开着 | ISR 进入未初始化代码 | `IMC=~0`、读 `ICR` 清、`EIAC=0`；并**记录 `CTRL_EXT.IAME`**——若它被上游打开，读 `ICR` 会顺带屏蔽全部中断，将来 arm 时必须成对补写 `IMS` |
+| MSI-X 仍 enable | 同上 | 配置空间关 `Enable/FunctionMask`（若已映射 ECAM） |
+| RAR/MTA/VFTA 残留 | 收错包/过滤错 | 重写 RAR[0]；MTA/VFTA 清零 |
+| `RCTL/TCTL` 残留位 | 行为不可预测 | 后续写完整期望值，不 RMW |
+| PHY 掉电/广告不符 | 无 link | 清 `BMCR.PDOWN`；advertise 比对后再写 |
+| PCH PHY 在 SMBus/ULP | PHY 不可访问 | 有界尝试；失败进 `failed`，**不自行复位** |
+| NVM 自动读未完成 | MAC/配置无效 | 等家族门（见 3.2），有界 |
+| ME 改写 TDT/RDT | 环错位 | 写后回读；不一致 → `failed`，不复位 |
+
+纪律：**先停、再断、最后才写我们自己的环**。顺序反了就等于把固件的
+环当成自己的。
+
+### 3.2 NVM
+
+1. 家族门按「观测 + 有界等待」处理，**不触发新的配置周期**：
+   - 82571 系：`EECD.AUTO_RD` 必须为 1；若为 0，有界等待后仍为 0 则
+     `failed`（NVM 读数不可信）。`EEMNGCTL.CFG_DONE_PORT_0` 只观测，
+     不因它未置位就判失败（没有复位就不会有新周期）。
+   - PCH（ich10+）：`STATUS.LAN_INIT_DONE` 若已置位，等到稳定后读一次并
+     清掉；若本来就是 0，视为早已完成，继续。
+2. 读 `NVM_CHECKSUM_REG+1` 个字累加，要求 `0xBABA`。
+3. 读 MAC（`RAL/RAH` 的 NVM 来源或 `e1000_read_mac_addr` 等价路径）。
+4. 校验 MAC：非全 0、非广播、非组播。
+
+失败处理见 §9 问题 4。
+
+### 3.3 PHY
+
+1. 读 PHY ID（经 `MDIC`；PCH 经 `KMRNCTRLSTA`/HV 页）。
+   `0` 或 `0xFFFFFFFF` 视为不可访问。
+2. 读 `BMCR`，**清 `PDOWN`**（只清不置；不碰系统 PM）。
+3. 读 `ADVERTISE`/`CTRL1000`，与期望值（10/100/1000、pause）比对；
+   **只有不一致才写**。
+4. 读 `BMCR`：若 `ANENABLE` 未置，或第 3 步写过 advertise，
+   则写 `BMCR.ANENABLE|ANRESTART`；否则不动，避免无谓断链。
+5. 设置 `CTRL.SLU`（若未置）。
+6. **不等 link**。online 在此之后继续；link 由 `e1000e link` 命令观测。
+
+### 3.4 MAC / 过滤 / 环
+
+1. `RAR[0]` = MAC，`RAH.AV=1`；`MTA` 清零，`VFTA` 清零。
+2. 流控固定值：`FCAL/FCAH/FCT/FCTTV`（不启用 pause 协商也可先写默认）。
+3. TX 环：`TDBAL/H`、`TDLEN`、`TDH=0`、`TDT=0`。
+4. RX 环：`RDBAL/H`、`RDLEN`、`RDH=0`、`RDT` 先 0；
+   填满所有 RX 描述符的 buffer 地址；最后写 `RDT = count-1`。
+5. `RCTL/TCTL` 写完整期望值，但 `EN=0`。
+6. 回读所有环寄存器，进入 `configured`。
+
+### 3.5 开闸
+
+1. `RCTL` 写期望值 + `EN=1`（先开收，保证发送前有回环能力）。
+2. `TCTL` 写期望值 + `EN=1`。
+3. 回读两位为 1 → `online`。
+4. `IMC` 保持 `~0`（轮询模式）；不使能 MSI/MSI-X/legacy。
+
+### 3.6 失败与回滚
+
+- 任何一步失败 → `failed`，**不自动重试**。
+- 若失败发生在环已分配之后：先执行 §4 的「停 + 断」，回读通过才释放。
+- `failed` 保留：phase、失败步骤、`CTRL/STATUS/TCTL/RCTL`、
+  环寄存器、PHY ID/BMCR、NVM 校验和。
+
+---
+
+## 4. offline 全序列
+
+> 目标：让设备**再也碰不到**我们的内存，然后释放内存；
+> 不改变 PHY/NVM/MAC 的配置语义。
+
+1. `IMC=~0`；读 `ICR` 清；`EIAC=0`（若适用）。
+2. `TCTL` 清 `EN`；`RCTL` 清 `EN`。
+3. 有界等待（例如 1–10 ms）让在途 DMA 收尾。
+4. 零化并回读：
+   - `TDBAL/TDBAH/TDLEN/TDH/TDT`
+   - `RDBAL/RDBAH/RDLEN/RDH/RDT`
+5. 回读有任何非 0 → 先尝试**隔离区兜底**：把环基址指向一块驱动永久持有、
+   永不释放的全零区（按最大合法环长预留，覆盖 4096×32 B 的 RX 环），
+   长度写 0（硬件若拒绝 0，就写允许的最小值，且必须 ≤ 隔离区大小），
+   再回读基址 + 长度。基址确认在隔离区内即可释放真正的环。
+6. 隔离区兜底也回读不符 → `failed`，**不释放**（宁可泄漏，不可 UAF）。
+7. 回读/兜底通过 → 释放 RX/TX 缓冲与环 → `offline`。
+8. 保留：BAR 映射、PHY 上电状态、NVM、RAR/MTA/VFTA、
+   `CTRL.SLU`。**不**置 `BMCR.PDOWN`，**不**写任何复位位。
+9. 幂等：已在 `offline` 时直接成功返回，并说明「本来就离线」。
+10. 允许从 `failed` 调用：先尝试停 + 断；回读通过才释放，否则保持
+    `failed` 并保留内存（用于现场取证）。
+
+「失效化 DMA 引子」的判据就是第 4–6 步的回读；**free 之前必须过这一关**。
+
+---
+
+## 5. panic.elf 接管
+
+panic 世界拿到的设备可能处于：TX/RX 正在跑、环指向 kernel 已释放内存、
+中断已 arm、寄存器写到一半。接管流程：
+
+1. **同一个静默序列**（`IMC=~0` → 关 TX/RX → 零环 → 回读），
+   不依赖 kernel 的 `phase` 对象、不依赖堆/锁/调度。
+2. 定位：panic 走自己的路径——从 `bbs->xsdt_pa` 读 MCFG，复用三端共享的
+   PCIe 枚举代码找 device id，再用 panic 自己的 MMU 把 BAR0 映射成 UC。
+   不假设 kernel 的 BAR 虚拟地址在切表后仍然有效。
+3. 有两种出口：
+   - `panic_quiesce`：停在「DMA 已失效化」的安全态，供取证；
+   - `panic_online`：用**静态** TX/RX 环（固定大小、固定缓冲）重新初始化到
+     可发一帧的状态，全部轮询、全部有界。
+4. 若 PHY 不可访问 / NVM 读失败 / 回读不符：**fail closed**，
+   TX/RX 保持关闭，打印原因。
+5. panic 路径永不使能中断，永不写复位位，永不进入 PM。
+
+分层要求（与 r8169 同法）：
+
+```
+e1000e core      寄存器原语 + 静默 + 环编程 + NVM/PHY 读；无堆、无锁、无中断
+kernel 层        kpoolmemmgr 分配、对象、kshell 命令
+panic 层         静态缓冲、静态对象、有界轮询
+```
+
+---
+
+## 6. link 的位置
+
+- link 只是 `online` 的**观测字段**，不是 phase，不是 online 的前置条件。
+- `e1000e link` 命令：读 `ICR`（清 LSC）+ 双读 `BMSR` + `STATUS`，
+  更新 `link`、`speed`、`duplex`、`link_gen`。
+- **TX/RX 不因 link 变化而启停**。后果要写清楚：
+  - link down 时提交的帧，硬件可能不消费（Linux 注释：控制器停止 DMA），
+    `tx_stuck_us` 会增长；这是可观测的，不自动复位。
+  - 「发送成功」的语义 = **描述符被硬件消费并置 DD**，不等于「上了线」。
+- `offline` 不改变 link 字段的含义；再次 online 后重新观测。
+
+---
+
+## 7. 明确的范围外
+
+| 整块 | 状态 |
+|---|---|
+| 电源管理（D0/D3、WoL、suspend/resume、runtime PM、S0ix、ULP、DMoff） | 不做 |
+| 显式软件复位（`CTRL.RST`、`CTRL.PHY_RST`、`EE_RST`、`GCR`） | 不做 |
+| 中断（legacy/MSI/MSI-X） | 不做；`IMC=~0` 恒关，轮询。原因全集与「若将来 arm 各原因对应什么业务」见 `e1000e_device_state_machine_draft.md` §4.9 |
+| 多队列 / RSS / MSI-X 多向量 | 不做 |
+| TSO / 校验和卸载 / VLAN 卸载 / 巨帧 / EEE / 1588 | 不做 |
+| 固件共存（AMT/ME 的 `DRV_LOAD`、ULP 协调） | 暂不做；视为「不能危害驱动」的只读障碍 |
+| link 作为状态机 | 不做；只做观测 |
+
+---
+
+## 8. kshell / CI 接口
+
+| 命令 | 前置 | 副作用 | 关键断言 |
+|---|---|---|---|
+| `e1000e locate <bdf>` | 无 | 只读定位 + 映射 | 命中 device id；BAR 合法 |
+| `e1000e probe` | ≥ located / offline | 全量初始化（本文 online） | `phase=online`、`rctl_en=1`、`tctl_en=1`、`reset_count=0` |
+| `e1000e offline` | ≥ located | 停 + 断 + 释放 | `phase=offline`、10 个环寄存器全 0、`dma_live=0` |
+| `e1000e cycle <n>` | ≥ located | n 轮 probe/offline | 结束后 `dma_live=0`、无 PANIC |
+| `e1000e status` | ≥ located | 只读 | 单行固定字段 |
+| `e1000e link` | ≥ online | 读 PHY，不改配置 | `link=up/down`、`speed`、`link_gen` |
+| `e1000e tx <len> <n>` | ≥ online | 提交 n 帧 | `submitted=n`；`completed` 可滞后 |
+| `e1000e rx <ms>` | ≥ online | 轮询收包 | `frames` 计数 |
+| `e1000e regs` | ≥ located | 只读快照 | 失败现场取证 |
+
+`status` 建议字段：
+
+```
+e1000e status: phase=online link=down speed=- duplex=-
+               dev=.... bar=.... reset_count=0 online_count=..
+               tctl_en=1 rctl_en=1 dma_live=.. tx_stuck_us=..
+```
+
+CI 关键用例：
+
+1. **冷启动 → online → offline**：断言 `reset_count=0`（证明全程无复位）。
+2. **online/offline × N**：每轮后 `dma_live=0`，最后一轮仍能 online。
+3. **无 link 的 online**：断言仍成功；`link=down` 不影响 `phase=online`。
+4. **link down 下 TX**：断言 `submitted` 成功、`tx_stuck_us` 可增长、
+   `offline` 仍能完成且不 free 未失效的内存。
+5. **残留模拟**：先由命令写入一个假环基址/开 TX，再 `online`，
+   断言静默步骤把它清掉（这直接验证跨二进制安全）。
+
+---
+
+## 9. 需要设计方确认的剩余问题
+
+1. **PCH PHY 访问恢复**：若固件把 PHY 留在 SMBus/ULP，允许做
+   `disable_ulp` / `LANPHYPC` 翻转吗？这不算 `CTRL.RST`，但算不算
+   「搞幺蛾子」？若不允许，PCH 上 online 可能只能 fail closed。
+2. **`BMCR.PDOWN`**：按「PHY 工作态前置」处理（只清不置），是否认可？
+3. **`DRV_LOAD`**：要不要在 online 置位/offline 清位？它会给 ME 发信号，
+   属于固件共存；本文默认**不动**。
+4. **NVM 校验失败**：直接 `failed`，还是允许用本地管理地址兜底
+   （仅 CI）？
+5. **中断**：确认本阶段纯轮询、`IMC=~0` 恒关？
+6. **BAR 映射**：`offline` 保留映射（便于快速循环）是否认可？
+7. **硬静默**：panic 是否允许用 `CTRL.GIO_MASTER_DISABLE` 保证在途 DMA
+   彻底停止？默认不做，只做「停 EN + 零环 + 回读」。
+8. **`tx_stuck_us` 的判定口**：只报告不处理，还是超过阈值就进 `failed`？
+   建议只报告，避免把「没插网线」误判成驱动故障。
+
+---
+
+## 10. 与 Linux 的取舍对照
+
+| Linux 动作 | 我们 | 理由 |
+|---|---|---|
+| probe 两次 `reset_hw` | 不做 | 约束禁止显式复位；用「停机+零环+回读」代替 |
+| `e1000e_reset` 重写 PBA/流控/PHY | 部分做 | 只做收发必需项；PBA/EEE/管理特性不做 |
+| open 等 link 才开 `TCTL.EN` | 不等 | online 成功与 link 无关 |
+| watchdog 每 2 s 对账 link | 命令驱动 | 无定时器；link 只观测 |
+| link down 时 `restart_task` 复位 | 不做 | 禁止复位；用 `tx_stuck_us` 暴露 |
+| runtime suspend / WoL | 不做 | 禁止 PM |
+| MSI-X / NAPI | 不做 | 本阶段轮询 |
+| offline 保留环 → free | 先失引再 free | 跨二进制/panic 安全 |
+
+---
+
+*本文是 draft；§9 的答案确定后，状态机与命令面才可升级为 spec。*
