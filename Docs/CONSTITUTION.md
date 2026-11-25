@@ -521,7 +521,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 | 目的 | 入口 | 权威文档 |
 |------|------|----------|
-| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；human 输出 `out/human/{PlayOSLoader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
+| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；human 输出 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
 | TCG 冒烟 / 取证 | `Tools/tcg-trace/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；`--stop-on '##KSH_READY##'`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
 | kshell 无人值守驱动 | `Tools/kshell-ci/run-ci.sh` + `kshell_ci_driver.py`（魔法断点 `outb(0xDB,0x80)` + gdb 桩） | `Docs/CICD/kshell_magic_port.md` |
 | KVM 抓取（含 ring 打捞） | `Tools/kvm-run/kvm-run.sh` | `Tools/kvm-run/README.md` |

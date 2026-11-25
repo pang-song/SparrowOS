@@ -4,7 +4,7 @@
 # 职责：
 #   · 固定 build-gcc/ + Ninja，编译 kernel.elf / init.elf / panic.elf / ksymbols；
 #   · 编译 UEFI loader（../edk2），blob 与 initramfs 打包；
-#   · 把 PlayOSLoader.efi / initramfs.img / init.elf 三大件发布到 --out-dir。
+#   · 把 PlayOSloader.efi / initramfs.img / init.elf 三大件发布到 --out-dir。
 #
 # 纪律：
 #   · 同一棵项目树同一时刻只允许一个构建（<repo>/.build.lock，flock -n，fail-fast）；
@@ -175,13 +175,13 @@ TMP_INIT="$OUT_DIR/.init.elf.$$"
 cp "$BUILD_DIR/init.elf" "$TMP_INIT"
 mv -f "$TMP_INIT" "$OUT_DIR/init.elf"
 
-TMP_LOADER="$OUT_DIR/.PlayOSLoader.efi.$$"
+TMP_LOADER="$OUT_DIR/.PlayOSloader.efi.$$"
 cp "$LOADER_OUT" "$TMP_LOADER"
-mv -f "$TMP_LOADER" "$OUT_DIR/PlayOSLoader.efi"
+mv -f "$TMP_LOADER" "$OUT_DIR/PlayOSloader.efi"
 
 log "done"
 log "  boot.cfg        = $BOOT_CFG"
 log "  initramfs config= $INITRAMFS_CONFIG"
-log "  PlayOSLoader.efi= $OUT_DIR/PlayOSLoader.efi"
+log "  PlayOSloader.efi= $OUT_DIR/PlayOSloader.efi"
 log "  initramfs.img   = $OUT_DIR/initramfs.img"
 log "  init.elf        = $OUT_DIR/init.elf"

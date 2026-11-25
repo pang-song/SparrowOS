@@ -158,7 +158,7 @@ GNU-EFI 库，提供 UEFI 环境下的运行时支持。
 scripts/build_image.sh
 
 # 输出（固定文件名）
-#   out/human/PlayOSLoader.efi
+#   out/human/PlayOSloader.efi
 #   out/human/initramfs.img
 #   out/human/init.elf
 #
