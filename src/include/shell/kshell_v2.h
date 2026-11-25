@@ -111,6 +111,24 @@ struct kshell_v2_frontend
 
     // 前端标识（仅计数/日志用；可置 nullptr）
     const char* name;
+
+    // ════════════════════════════════════════════════════════════
+    // 可选回调（追加在末尾 + 默认 nullptr：现有 CI / SCREEN 的聚合初始化
+    // 零改动，语义不变）。
+    // ════════════════════════════════════════════════════════════
+
+    // 插桩：返回"最近一次 get_line 交付的那一行"的位置文本（形如
+    // "<path>:<line>"），指向前端自持的静态缓冲，核心不外拷。
+    // 核心在每条命令 reset 切片之后、execute() 之前调用一次，并把返回值作为
+    // 一条 INFO 记录写进切片 —— 于是未知命令 / 解析失败也带得上行号。
+    // 首次 get_line 之前 / 收尾阶段返回 nullptr。
+    // ⚠ 核心只在返回值非 nullptr 时记一条；不要求 NUL 之外的任何格式约束。
+    const char* (*position)(void* in_ctx) = nullptr;
+
+    // 会话收尾钩子：主循环的【唯一出口】调用一次（EOF / exit 放行 / 前端请求终止）。
+    // 前端在这里做自己的收尾（脚本前端 = 审查窗口 + log flush + 可选 reset）。
+    // 其他前端保持 nullptr = 行为与之前逐字一致。
+    void (*on_end)(void* in_ctx) = nullptr;
 };
 
 // ════════════════════════════════════════════════════════════════
@@ -199,6 +217,18 @@ public:
     //   危险命令走同一条路径（execute() 的 DANGEROUS 分支），前端无需区分。
     //   返回 true = 已确认；false = 被拒（handler 必须立即返回、不得执行写入）。
     static bool confirm_subcommand(const char* name);
+
+    // ── 对外接口 ⑤：在 kshell 线程内执行一条命令文本 ──
+    //   走完整 parse → execute → commit → emit（与主循环同一套单例 s_line / s_slice）。
+    //   用途：前端在自己的收尾钩子（on_end）里执行框架规定的收尾命令
+    //   （`log flush`，以及 finish==RESET 时的 `reset`）。
+    //
+    //   纪律：
+    //     · 只在 kshell 会话线程内调用；禁止跨线程；
+    //     · 禁止在 handler 内部重入（s_line / s_slice 正被占用）；
+    //     · 不做 exit 特判 —— 收尾序列里不该出现 exit，出现了也按普通命令处理。
+    //   返回：handler 的 KURD_t；空行 / 超长 / 未就绪 → 失败。
+    static KURD_t run_line(const char* text);
 
 private:
     // ── 会话生命周期 ──

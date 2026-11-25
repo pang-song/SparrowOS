@@ -33,6 +33,7 @@ constexpr uint8_t  EVT_EXECUTE     = 0x03;
 constexpr uint8_t  EVT_PARSE       = 0x05;
 constexpr uint8_t  EVT_HELP        = 0x06;
 constexpr uint8_t  EVT_LOOP        = 0x07;
+constexpr uint8_t  EVT_RUN_LINE    = 0x08;
 
 constexpr uint16_t R_NOT_READY     = 0x0001;
 constexpr uint16_t R_INVALID_PARAM = 0x0002;
@@ -195,12 +196,59 @@ void* kshell_v2::main_loop(void* arg)
         // ── ② 执行（handler 往 s_slice 记业务日志）──
         //   每条命令运行前：切片 seq 基准 ← 会话环当前条目计数。
         s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+
+        // ── 插桩：把"程序指针"写进本命令的切片 ──
+        //   放在 execute() 之前而不是 handler 里面，是为了让未知命令 / 解析之后的
+        //   风控拒绝也能带上行号 —— 排障时最需要的正是"死在哪一行"。
+        //   返回 nullptr（收尾阶段 / 尚未取行）时不记，避免收尾命令被打上最后一行标签。
+        if (s_front->position)
+        {
+            const char* pos = s_front->position(s_front->in_ctx);
+            if (pos) s_slice->print(klog::level::INFO, "[script] %s\n", pos);
+        }
+
         execute(&s_line);
 
         // ── ③ 输出：先落持久环，再整片回调前端 ──
         commit_and_emit();
     }
+
+    // ── 唯一出口：会话收尾钩子（脚本前端的审查 + log flush + 可选 reset）──
+    //   所有跳出路径（EOF / exit 放行 / 前端负返回）都经过这里；不设 nullptr 的
+    //   前端（CI / SCREEN）行为与之前逐字一致。
+    if (s_front->on_end) s_front->on_end(s_front->in_ctx);
+
     return nullptr;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 对外接口 ⑤：在 kshell 线程内执行一条命令文本
+// ════════════════════════════════════════════════════════════════
+KURD_t kshell_v2::run_line(const char* text)
+{
+    if (!text) return kurd_fail(R_INVALID_PARAM, EVT_RUN_LINE);
+    if (!s_slice || !s_ring) return kurd_fail(R_NOT_READY, EVT_RUN_LINE);
+
+    // 有界拷贝：超长直接失败，绝不截断后执行（截断的参数比不执行更危险）。
+    size_t n = 0;
+    while (text[n] != '\0')
+    {
+        if (n + 1 >= kshell_v2_cfg::LINE_MAX)
+            return kurd_fail(R_INVALID_PARAM, EVT_RUN_LINE);
+        ++n;
+    }
+    for (size_t i = 0; i < n; ++i) s_line.raw_buffer[i] = text[i];
+    s_line.raw_buffer[n] = '\0';
+
+    KURD_t pr = parse_line(&s_line);
+    if (error_kurd(pr)) return pr;
+    if (s_line.token_count == 0) return kurd_fail(R_INVALID_PARAM, EVT_RUN_LINE);
+
+    // 与主循环同序：先重置切片（seq 基准继承会话环），再执行，最后两段输出。
+    s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+    KURD_t r = execute(&s_line);
+    commit_and_emit();
+    return r;
 }
 
 // ════════════════════════════════════════════════════════════════
