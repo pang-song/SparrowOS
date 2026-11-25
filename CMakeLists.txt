@@ -92,8 +92,8 @@ set(BOOT_CFG_BLOB ${CMAKE_SOURCE_DIR}/var/boot.cfg.blob)
 add_custom_command(
     OUTPUT ${BOOT_CFG_BLOB}
     COMMAND $<TARGET_FILE:boot_cfg_blob_builder>
-            ${CMAKE_SOURCE_DIR}/var/boot.cfg
-            ${BOOT_CFG_BLOB}
+            --in  ${CMAKE_SOURCE_DIR}/var/boot.cfg
+            --out ${BOOT_CFG_BLOB}
     DEPENDS boot_cfg_blob_builder ${CMAKE_SOURCE_DIR}/var/boot.cfg
     COMMENT "Building /boot.cfg blob (boot_cfg_blob v1)"
     VERBATIM
@@ -102,7 +102,10 @@ add_custom_target(boot_cfg_blob DEPENDS ${BOOT_CFG_BLOB})
 add_dependencies(boot_cfg_blob boot_cfg_local)
 
 add_custom_target(initramfs 
-    COMMAND ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder initramfs_config.json
+    COMMAND ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder
+            --config ${CMAKE_SOURCE_DIR}/initramfs_config.json
+            --root   ${CMAKE_SOURCE_DIR}
+            --out    ${CMAKE_SOURCE_DIR}/initramfs.img
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder
     COMMENT "Building initramfs image"

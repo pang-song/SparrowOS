@@ -19,11 +19,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -262,29 +265,71 @@ void verify_blob(const std::vector<uint8_t>& blob)
 static void usage(const char* prog)
 {
     std::fprintf(stderr,
-        "Usage: %s [<input.cfg> [<output.blob>]]\n"
+        "Usage: %s --in <abs input.cfg> --out <abs output.blob>\n"
         "\n"
         "把源形态的 key=value 文本收紧成 abi/boot_cfg_blob.h 定义的 blob。\n"
-        "默认：var/boot.cfg -> var/boot.cfg.blob\n",
+        "两个参数都必填、都必须是绝对路径；没有位置参数、没有缺省值。\n",
         prog);
+}
+
+static std::string require_abs(const std::string& what, const std::string& p)
+{
+    if (p.empty())
+        throw std::runtime_error(what + " is required");
+    if (!fs::path(p).is_absolute())
+        throw std::runtime_error(what + " must be an absolute path, got '" + p + "'");
+    return p;
 }
 
 int main(int argc, char** argv)
 {
-    if (argc >= 2 &&
-        (std::strcmp(argv[1], "-h") == 0 || std::strcmp(argv[1], "--help") == 0)) {
-        usage(argv[0]);
-        return 0;
-    }
-    if (argc > 3) {
-        usage(argv[0]);
-        return 2;
-    }
-
-    const std::string in_path  = argc >= 2 ? argv[1] : "var/boot.cfg";
-    const std::string out_path = argc >= 3 ? argv[2] : "var/boot.cfg.blob";
+    std::string in_path;
+    std::string out_path;
 
     try {
+        auto need_value = [&](int& i, const std::string& opt) -> std::string {
+            if (i + 1 >= argc)
+                throw std::runtime_error(opt + " requires a value");
+            return argv[++i];
+        };
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+
+            std::string name = arg;
+            std::string inline_val;
+            bool has_inline = false;
+            if (arg.rfind("--", 0) == 0) {
+                const auto eq = arg.find('=');
+                if (eq != std::string::npos) {
+                    name       = arg.substr(0, eq);
+                    inline_val = arg.substr(eq + 1);
+                    has_inline = true;
+                }
+            }
+            auto value = [&](const char* opt) -> std::string {
+                std::string v = has_inline ? inline_val : need_value(i, opt);
+                if (v.empty())
+                    throw std::runtime_error(std::string(opt) +
+                                             " requires a non-empty value");
+                return v;
+            };
+
+            if (name == "-h" || name == "--help") {
+                usage(argv[0]);
+                return 0;
+            } else if (name == "--in") {
+                in_path = value("--in");
+            } else if (name == "--out") {
+                out_path = value("--out");
+            } else {
+                throw std::runtime_error("unknown option '" + arg + "'");
+            }
+        }
+
+        require_abs("--in", in_path);
+        require_abs("--out", out_path);
+
         const std::vector<uint8_t> src = read_file(in_path);
         std::vector<uint8_t> blob;
         const uint32_t keys = build_blob(src, blob);
@@ -299,6 +344,7 @@ int main(int argc, char** argv)
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[boot-cfg-blob] error: " << e.what() << std::endl;
+        std::cerr << "（--help 查看用法）" << std::endl;
         return 1;
     }
 }

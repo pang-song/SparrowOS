@@ -1,44 +1,32 @@
 {
-  "variables": {},
   "files": [
     {
       "dest_path": "/kernel.elf",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "kernel.elf"
+      "src": "${PROJECT_ROOT}/kernel.elf"
     },
     {
       "dest_path": "/ksymbols.bin",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "ksymbols.bin"
+      "src": "${PROJECT_ROOT}/ksymbols.bin"
     },
     {
       "dest_path": "/panic.elf",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "panic.elf"
+      "src": "${PROJECT_ROOT}/panic.elf"
     },
     {
       "dest_path": "/raw_hampper_reasearch.cfg",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "src/init/rowhammer/raw_hampper_reasearch.cfg"
+      "src": "${PROJECT_ROOT}/src/init/rowhammer/raw_hampper_reasearch.cfg"
     },
     {
       "dest_path": "/boot.cfg.blob",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "var/boot.cfg.blob"
+      "src": "${PROJECT_ROOT}/var/boot.cfg.blob"
     },
     {
       "dest_path": "/scripts/smoke.txt",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "scripts/kshell/smoke.txt"
+      "src": "${PROJECT_ROOT}/scripts/kshell/smoke.txt"
     },
     {
       "dest_path": "/scripts/boot.txt",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "scripts/kshell/boot.txt"
+      "src": "${PROJECT_ROOT}/scripts/kshell/boot.txt"
     }
-  ],
-  "out_put_path": {
-    "src_base": "${PROJECT_ROOT}",
-    "src_relative_path": "initramfs.img"
-  }
+  ]
 }
