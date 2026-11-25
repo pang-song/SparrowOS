@@ -58,12 +58,11 @@ target_link_libraries(panic.elf PRIVATE
 target_link_options(panic.elf PRIVATE ${PANIC_LINK_OPTS})
 
 # ── 产物落点：回到拆分前的路径 ───────────────────────
-# initramfs_config.json 用 `${PROJECT_ROOT}/panic.elf` 打包，builder 的
-# PROJECT_ROOT = 配置文件所在目录（源码根），不认构建目录。目标搬进子目录后
-# 默认输出会变成 <build>/src/panic/panic.elf，所以统一钉回 CMAKE_BINARY_DIR：
-#   · 源码内构建（`make kernel_resources`）→ 源码根/panic.elf，打包照旧；
-#   · 独立构建目录（build-gcc/ 等）→ build-gcc/panic.elf，与拆分前一致，
-#     也不至于把 clang 构建的产物写进源码根（宪法 §1.2）。
+# initramfs 配置用 `${PROJECT_ROOT}/build-gcc/panic.elf` 打包。
+# 目标搬进子目录后默认输出会变成 <build>/src/panic/panic.elf，
+# 所以统一钉回 CMAKE_BINARY_DIR：
+#   · 固定构建目录 build-gcc/ → build-gcc/panic.elf；
+#   · 不再有源码内构建路径（宪法 §1.2 / §1.6）。
 set_target_properties(panic.elf PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )

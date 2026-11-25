@@ -139,13 +139,10 @@ target_compile_options(init.elf PRIVATE
 
 # ── 产物落点：回到拆分前的路径 ───────────────────────
 # 目标从根 CMakeLists 搬进子目录后，默认输出会变成 <build>/src/init/init.elf。
-# 但两处调用者认的是「构建根」：
-#   · 源码内构建（`make kernel_resources`）：TCG 脚本与 init 布局分析只认
-#     <源码根>/init.elf；
-#   · 独立构建目录（build-gcc/）：宪法 §1.2 约定产物留在 build-gcc/ 下，
-#     拆分前就是 build-gcc/init.elf。
-# 统一钉到 CMAKE_BINARY_DIR —— in-source 时即源码根，out-of-source 时即
-# 构建根，两种情形都回到拆分前的落点。
+# 统一钉到 CMAKE_BINARY_DIR：
+#   · 固定构建目录 build-gcc/ → build-gcc/init.elf；
+#   · TCG/KVM 与 build_image.sh 读 build-gcc/init.elf，
+#     发布时再拷到 out/human/init.elf（宪法 §1.2 / §1.6）。
 set_target_properties(init.elf PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )

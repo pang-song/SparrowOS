@@ -47,13 +47,19 @@
 
 ### 1.2 编译器纪律 — kernel.elf / init.elf 一律用 g++
 
-1. 两个 freestanding 内核镜像**只用 g++（GCC）**。合法构建入口有两个：
-   - 源码内构建：`make kernel_resources`（`/usr/bin/c++` = g++ 16.x，已核实）；**TCG 脚本读的就是根目录这份**
-     `kernel.elf` / `init.elf`；
-   - 独立构建目录 `build-gcc/`（`CMAKE_CXX_COMPILER=/usr/bin/g++`）；产物留在 `build-gcc/` 下，
-     要给 TCG 用必须显式安装到源码根。
+1. 两个 freestanding 内核镜像**只用 g++（GCC）**。唯一合法构建入口是
+   `scripts/build_image.sh`：
+   - 固定构建目录 `build-gcc/`、固定生成器 Ninja；
+   - `CMAKE_CXX_COMPILER=/usr/bin/g++`；
+   - 宿主工具（`symbols_dumper` / `initramfs-builder` /
+     `boot_cfg_blob_builder`）也在同一目录构建。
+   **TCG/KVM 读取的产物位置**：
+   - `build-gcc/kernel.elf`
+   - `out/human/init.elf`
+   - `out/human/initramfs.img`
 2. `build/` 当前是 clang++ 配置：**禁止**用于 TCG/QEMU 启动验证，也禁止把它的
-   `kernel.elf` / `init.elf` 拷到源码根目录当测试输入（根目录产物只认 g++ 构建）。
+   `kernel.elf` / `init.elf` 拷到任何测试路径当输入（测试产物只认
+   `build-gcc/` + `out/human/`）。
 3. 本条只约束这两个镜像；宿主单测（`src/tests/`）用 clang++ 还是 g++ 不受限。
 4. 若将来要恢复 clang++，必须**同时**改两处 + 重跑 TCG（只换编译器 = 禁止）：
    - `kld.ld`：把 `.ltext` / `.lrodata` / `.ldata` 显式收进对应输出段，
@@ -136,6 +142,19 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
 - `-Wl,--build-id=sha1`（内核）
 - `--wrap=__stack_chk_fail`（劫持到 panic）
 - `.ld` 一律放仓库根；模块级自建（如 `pid_module.ld`）属特例
+
+### 1.6 构建入口与并发禁令
+
+1. **唯一入口是 `scripts/build_image.sh`**。裸 `cmake --build` / 裸 `make`
+   属专家模式：能编译，但不保证锁、不保证产物发布位置。
+2. **同一项目目录树同一时刻只允许一个构建**：
+   - 树锁 `<repo>/.build.lock`，`flock -n`，**fail-fast**，不等待、不重试；
+   - loader 共享锁 `<edk2>/.sparrow-loader.lock`；顺序固定为先树锁、后共享锁；
+   - 锁范围覆盖 configure → 编译 → ksymbols → blob → 打包 → 三大件发布。
+3. 构建目录固定 `build-gcc/`，生成器固定 Ninja；输出目录固定
+   `out/human/`（human）或由 `--out-dir` 显式指定（CI / 实机）。
+4. `scripts/build_image.sh` 是唯一允许合成配置/输出绝对路径的层；
+   `initramfs-builder` 与 `boot_cfg_blob_builder` 只接受显式、绝对的输入输出。
 
 ---
 
@@ -502,22 +521,23 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 | 目的 | 入口 | 权威文档 |
 |------|------|----------|
-| 构建内核产物 | 源码内 `make kernel_resources`（`/usr/bin/c++` = g++ 16.x，已核实，产物落源码根、TCG 直接读）；或 `cmake --build build-gcc`（须显式装回源码根） | `CMakeLists.txt` / `cmake/` |
+| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；human 输出 `out/human/{PlayOSLoader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
 | TCG 冒烟 / 取证 | `Tools/tcg-trace/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；`--stop-on '##KSH_READY##'`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
 | kshell 无人值守驱动 | `Tools/kshell-ci/run-ci.sh` + `kshell_ci_driver.py`（魔法断点 `outb(0xDB,0x80)` + gdb 桩） | `Docs/CICD/kshell_magic_port.md` |
 | KVM 抓取（含 ring 打捞） | `Tools/kvm-run/kvm-run.sh` | `Tools/kvm-run/README.md` |
 | 调度器验收（截停后栈检查） | `Tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
-| 符号表（kshell 符号命令） | `make ksymbols` → `ksymbols.bin`；`build_utils/ksymbols_dumper` | `Docs/kshell_kernel_symbol_commands_design.md` |
+| 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksymbols` → `build-gcc/ksymbols.bin`；`build_utils/ksymbols_dumper` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `build_utils/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
 | 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
-| VM 启动（人类路径） | `VMtest.sh` | `Docs/CICD/kshell_magic_port.md` §3 |
+| VM 启动（人类路径） | `VMtest.sh`（读 `kernel/out/human/` + `kernel/build-gcc/kernel.elf`） | `Docs/CICD/kshell_magic_port.md` §3 |
 | 真机安装（LpVice 等） | **必须走机器 profile 管线**：`../real_mechain_test/scripts/build_sparrow_image.sh <machine>` → `scripts/deploy_sparrow_esp.sh <machine> --apply`（机器专属 `/boot.cfg.blob` + `/firmware/rtl8168h-2.fw` 由 `machines/<m>/machine.json` 叠加） | `real_mechain_test/scripts/`、`machines/<m>/machine.json` |
-| 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`、`onekey_local_test.sh`（直接拷 `kernel/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
+| 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`、`onekey_local_test.sh`（拷 `kernel/out/human/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
 
 **CI 隔离三纪律**（否则污染人类路径）：
 
 - CI 只动**副本**：`run-ci.sh` 复制 ESP → `efi_ci.img`、后补 `initramfs.ci.img`；
-  不写 `VMresources/efi_partion.img`、不改 `/boot/esp`、不改 `initramfs_config.json`。
+  不写 `VMresources/efi_partion.img`、不改 `/boot/esp`、不改
+  `configs/initramfs_config.json` / `var/initramfs_config.json`。
 - 前端选择键 `kshell.frontend` 只活在后补的 `boot.cfg` 里，不进源配置。
 - 能力门双向自洽：人类镜像跑 patched QEMU 零变化；CI 镜像跑 stock QEMU 必须降级、绝不挂死。
 

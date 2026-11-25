@@ -1,31 +1,20 @@
 {
-  "variables": {
-    "PROJECT_ROOT": "."
-  },
   "files": [
     {
       "dest_path": "/init.elf",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "init.elf"
+      "src": "${PROJECT_ROOT}/build-gcc/init.elf"
     },
     {
       "dest_path": "/kernel.elf",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "kernel.elf"
+      "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
     },
     {
       "dest_path": "/ksymbols.bin",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "ksymbols.bin"
+      "src": "${PROJECT_ROOT}/build-gcc/ksymbols.bin"
     },
     {
-      "dest_path": "/HZK24",
-      "src_base": "${PROJECT_ROOT}",
-      "src_relative_path": "HZK24"
+      "dest_path": "/panic.elf",
+      "src": "${PROJECT_ROOT}/build-gcc/panic.elf"
     }
-  ],
-  "out_put_path": {
-    "src_base": "${PROJECT_ROOT}",
-    "src_relative_path": "initramfs.img"
-  }
+  ]
 }

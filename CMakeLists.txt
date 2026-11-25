@@ -51,71 +51,20 @@ add_custom_target(playos_loader
     DEPENDS ${PLAYOSLOADER_OUT}
 )
 
-add_custom_target(kernel_resources
-)
-
-add_dependencies(kernel_resources playos_loader)
-
+# ── 内核符号表（ksymbols）─────────────────────────────────────
+# 只负责生成 build-gcc/ksymbols.bin；镜像装配由 scripts/build_image.sh 负责。
+# 根路径由 symbols_dumper 的 PJ_ROOT_PATH = CMAKE_BINARY_DIR 决定。
 add_custom_target(ksymbols
     COMMAND ${CMAKE_BINARY_DIR}/symbols_dumper
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${CMAKE_BINARY_DIR}/symbols_dumper
     COMMENT "Generating kernel symbols table"
 )
-# ── boot.cfg：tracked 默认值 + 本地覆盖 ─────────────────────────
-# 规则：configs/boot.cfg.default 是被追踪的保守默认值；
-#       var/boot.cfg 属于本地/实机数据（.gitignore 的 /var/），实机测试会改它。
-# 构建前只在缺失时补齐，绝不覆盖已经存在的 var/boot.cfg。
-if(NOT EXISTS ${CMAKE_SOURCE_DIR}/var/boot.cfg)
-    file(MAKE_DIRECTORY ${CMAKE_SOURCE_DIR}/var)
-    configure_file(${CMAKE_SOURCE_DIR}/configs/boot.cfg.default
-                   ${CMAKE_SOURCE_DIR}/var/boot.cfg COPYONLY)
-    message(STATUS "boot.cfg: created var/boot.cfg from configs/boot.cfg.default")
-endif()
-add_custom_target(boot_cfg_local
-    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}
-            -P ${CMAKE_SOURCE_DIR}/cmake/ensure_boot_cfg.cmake
-    COMMENT "Ensuring var/boot.cfg exists (never overwrites)"
-)
-
-# ── /boot.cfg 的 blob（新格式；与旧 /boot.cfg 文本文件明确区分）────
-# 时序：
-#   boot_cfg_local（保证源存在）
-#     → boot_cfg_blob_builder（独立构建器，产出 var/boot.cfg.blob）
-#     → initramfs-builder（只负责把 blob 装进镜像）
-#
-# boot_cfg_blob 的 OUTPUT 依赖构建器可执行文件与源文本：
-#   · 构建器源码/链接变化 → 重新生成；
-#   · var/boot.cfg 被改动   → 重新生成。
-# initramfs 是 custom target，每次都会先按依赖链刷新 blob，再打包。
-set(BOOT_CFG_BLOB ${CMAKE_SOURCE_DIR}/var/boot.cfg.blob)
-add_custom_command(
-    OUTPUT ${BOOT_CFG_BLOB}
-    COMMAND $<TARGET_FILE:boot_cfg_blob_builder>
-            --in  ${CMAKE_SOURCE_DIR}/var/boot.cfg
-            --out ${BOOT_CFG_BLOB}
-    DEPENDS boot_cfg_blob_builder ${CMAKE_SOURCE_DIR}/var/boot.cfg
-    COMMENT "Building /boot.cfg blob (boot_cfg_blob v1)"
-    VERBATIM
-)
-add_custom_target(boot_cfg_blob DEPENDS ${BOOT_CFG_BLOB})
-add_dependencies(boot_cfg_blob boot_cfg_local)
-
-add_custom_target(initramfs 
-    COMMAND ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder
-            --config ${CMAKE_SOURCE_DIR}/configs/initramfs_config.json
-            --root   ${CMAKE_SOURCE_DIR}
-            --out    ${CMAKE_SOURCE_DIR}/initramfs.img
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder
-    COMMENT "Building initramfs image"
-)
-add_dependencies(initramfs boot_cfg_local)
-add_dependencies(initramfs boot_cfg_blob)
 add_dependencies(ksymbols symbols_dumper init.elf kernel.elf)
 
-add_dependencies(kernel_resources initramfs) 
-add_dependencies(initramfs ksymbols panic.elf)
+# boot.cfg / initramfs 的装配已全部移出 CMake：
+#   · var/ 物化、blob 生成、镜像打包、三大件发布 → scripts/build_image.sh
+#   · CMake 只保留可执行目标与 ksymbols / playos_loader 两个产物型 target。
 
 # =====================================================
 # src_loc — 源码位置定位码解码表（纯宿主产物，不进映像）

@@ -204,8 +204,8 @@ boot.cfg: applied=10 foreign=2 unknown=0 invalid=0 status=ok
 | `/boot.cfg.blob` 线格式与校验 | `src/include/abi/boot_cfg_blob.h` + `src/utils/boot_blob_praser.cpp` |
 | `/boot.cfg` 的键名 / 类型 / 归属 | `src/include/boot/boot_cfg.h`（`BOOT_CFG_SCHEMA`） |
 | 运行期 blob 来源（三端唯一事实源） | init Phase 2.5 解包区；bbs v10 交 `boot_cfg_pa` + `boot_cfg_size` |
-| 构建期打包（源文本 → blob） | `build_utils/boot_cfg_blob_builder/` |
-| 构建期规范化（旧纯文本模式，仅历史路径） | `build_utils/initramfs_builder/builder.cpp`（`"canonical": "keyvalue"`） |
+| 构建期打包（源文本 → blob） | `build_utils/boot_cfg_blob_builder/`（只做文本 → blob） |
+| 镜像装配 | `build_utils/initramfs_builder/`（不做文本规范化，blob 由前一步生成） |
 | 宿主验收 | `src/tests/text_cfg_test.cpp` |
 | CI 后补（只改副本里的 `/boot.cfg.blob`） | `Tools/kshell-ci/initramfs_patch_bootcfg.py` |
 
@@ -222,5 +222,5 @@ boot.cfg: applied=10 foreign=2 unknown=0 invalid=0 status=ok
 
 `/raw_hampper_reasearch.cfg` 已经用同一套语法（`rh_config.cpp`），
 差别只是它目前**没有走构建期规范化**（打包的是源文件本身，带注释）。
-后续可把它也标成 `"canonical": "keyvalue"`，两边收敛到同一个解析器；
-那属于独立一笔，不在本草案范围内。
+旧的 `"canonical": "keyvalue"` 纯文本构建模式已移除；要做规范化，
+统一先转成 blob（`boot_cfg_blob_builder`），`initramfs_builder` 只装文件。

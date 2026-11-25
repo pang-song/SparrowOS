@@ -154,10 +154,16 @@ GNU-EFI 库，提供 UEFI 环境下的运行时支持。
 ## 构建说明
 
 ```bash
-mkdir build
-cd build
-cmake ..
-make
+# 人类路径：固定 build-gcc/ + Ninja，产物发布到 out/human/
+scripts/build_image.sh
+
+# 输出（固定文件名）
+#   out/human/PlayOSLoader.efi
+#   out/human/initramfs.img
+#   out/human/init.elf
+#
+# 中间产物在 build-gcc/（kernel.elf / init.elf / panic.elf / ksymbols.bin）
 ```
 
-这将生成 `kernel.elf` 内核镜像文件。
+CI / 实机通过 `--boot-cfg` / `--initramfs-config` / `--out-dir` 显式指定输入输出；
+同一棵树同一时刻只允许一个构建（`flock -n`，fail-fast）。
