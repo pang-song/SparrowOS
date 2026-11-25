@@ -19,8 +19,6 @@
 #include "init/init_asset_registry.h"  /* g_asset_registry：kernel 四段 / GS 复合体 */
 #include "abi/asset_names.h"           /* asset_names::kernel_* / gs_complexes */
 #include "init/rowhammer/rowhammer_attack.h"  /* 行锤攻击业务入口（sink 之前） */
-#include "init/core_hardwares/e1000e/e1000e_probe.h"  /* e1000e 契约探针（sink 之前） */
-#include "init/core_hardwares/e1000e/e1000e_tx_hello.h" /* e1000e 第一帧 TX 冒烟 */
 #include "init/core_hardwares/r8169/r8169_probe.h"    /* r8169 契约探针（sink 之前） */
 #include "init/core_hardwares/r8169/r8169_clock_ruler.h" /* r8169 时基尺子实验（W-T1/T4） */
 #include "init/core_hardwares/r8169/r8169_tx_timeline.h" /* r8169 完成语义实验（W-C1/W-W1） */
@@ -45,27 +43,6 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
 {
     if (!g_init_boot_cfg.leave_with_log) {
         return false;
-    }
-
-    /* ── e1000e 硬件契约探针（第一跳）──
-     * 放在 target uuid 检查之前：它不需要 NVMe/落盘，只要 init 的 P1 还活着。
-     * 这样即使目标卷 UUID 没配，也能用 `init.leave_with_log=1` +
-     * `init.leave_with_log.e1000e_probe=1` 单独跑探针（日志留在 ring/UART）。
-     * 探针只读寄存器；不启动 RX/TX，不碰中断/DMA。 */
-    if (g_init_boot_cfg.leave_with_log_e1000e_probe) {
-        (void)e1000e_probe(mmio_partition);
-    } else {
-        init_printk("e1000e: 总闸关闭（init.leave_with_log.e1000e_probe=0），跳过");
-    }
-
-    /* ── e1000e 第一帧 TX 冒烟（控制器原型）──
-     * 独立总闸：会分配 DMA、改 TCTL/TDBAL 并真正发一帧广播 SpDB 帧。
-     * 放在 target uuid/NVMe 之前；无论后面落盘是否成功，这一帧的日志都在 ring 里。 */
-    if (g_init_boot_cfg.leave_with_log_e1000e_tx_hello) {
-        (void)e1000e::e1000e_tx_hello(mmio_partition);
-    } else {
-        init_printk("e1000e: tx_hello 总闸关闭"
-                    "（init.leave_with_log.e1000e_tx_hello=0），跳过");
     }
 
     /* ── r8169 硬件契约探针（第一跳，RTL8168 家族）──

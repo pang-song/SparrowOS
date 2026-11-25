@@ -305,7 +305,7 @@ endif()
 #   · 中立模块先定义（OBJECT 库，按需注入）；
 #   · 再进 init.elf / panic.elf 自己的子档（源文件清单 + 平台钩子）。
 add_subdirectory(src/block)                 # Block_module（kernel.elf 世界的块层：gendisk/bio）
-add_subdirectory(src/init/core_hardwares)   # nvme_boot / block / e1000e / init_gop
+add_subdirectory(src/init/core_hardwares)   # nvme_boot / block / r8169 / init_gop
 add_subdirectory(src/init/ravenfs)          # ravenfs_module（平台中立 FS 核心）
 add_subdirectory(src/init)                  # boot_mm_module + init.elf
 add_subdirectory(src/panic)                 # panic.elf

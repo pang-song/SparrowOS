@@ -10,8 +10,6 @@
  *       init.leave_with_log.target_partition_uuid → 36 字符 RavenFS volume UUID
  *       init.leave_with_log.dump_full_ram    → bool（sink 之后做全量 RAM dump）
  *       init.leave_with_log.row_hammer_attackt_reasearch → bool（行锤实验总闸）
- *       init.leave_with_log.e1000e_probe     → bool（e1000e 硬件契约探针总闸）
- *       init.leave_with_log.e1000e_tx_hello  → bool（e1000e 第一帧 TX 冒烟）
  *       init.leave_with_log.r8169_probe      → bool（r8169 硬件契约探针总闸）
  *       init.leave_with_log.r8169_reset_experiment → bool（r8169 复位判据实体机实验）
  *       init.leave_with_log.r8169_tx_hello   → bool（r8169 首帧 TX 冒烟，3 轮）
@@ -110,7 +108,7 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     init_printk_set_uart(g_init_boot_cfg.init_log_uart);
     init_printk_set_gop(g_init_boot_cfg.init_log_gop);
     init_printk("boot.cfg(init): status=%s applied=%u foreign=%u unknown=%u "
-                "invalid=%u | uart=%u log.gop=%u row_hammer=%u e1000e=%u/%u "
+                "invalid=%u | uart=%u log.gop=%u row_hammer=%u "
                 "r8169=%u/%u/%u/%u/%u/%u rx=%u/%s rxrst=%u jumbo=%u",
                 boot_cfg_status_name(g_cfg_stat.status),
                 (unsigned)g_cfg_stat.applied,
@@ -120,8 +118,6 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                 (unsigned)(g_init_boot_cfg.init_log_uart ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.init_log_gop ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_row_hammer ? 1u : 0u),
-                (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_probe ? 1u : 0u),
-                (unsigned)(g_init_boot_cfg.leave_with_log_e1000e_tx_hello ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_r8169_probe ? 1u : 0u),
                 (unsigned)(g_init_boot_cfg.leave_with_log_r8169_reset_experiment
                                ? 1u

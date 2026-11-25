@@ -55,13 +55,11 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "pt.ring_shift",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
 
-    // ── init 世界：日志落盘 / 行锤总闸 / e1000e+r8169 探针 ──
+    // ── init 世界：日志落盘 / 行锤总闸 / r8169 探针 ──
     { "init.leave_with_log", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.target_partition_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.dump_full_ram",        BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.row_hammer_attackt_reasearch", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.e1000e_probe",    BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.e1000e_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_probe",     BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_reset_experiment", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.r8169_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
@@ -128,8 +126,6 @@ struct boot_cfg_t {
     char        leave_with_log_target_uuid[BOOT_CFG_UUID_STR_MAX + 1]; // RavenFS volume UUID 文本
     bool        leave_with_log_dump_full_ram; // init.leave_with_log.dump_full_ram：0/1
     bool        leave_with_log_row_hammer;    // init.leave_with_log.row_hammer_attackt_reasearch：0/1
-    bool        leave_with_log_e1000e_probe;  // init.leave_with_log.e1000e_probe：0/1
-    bool        leave_with_log_e1000e_tx_hello; // init.leave_with_log.e1000e_tx_hello：0/1
     bool        leave_with_log_r8169_probe;   // init.leave_with_log.r8169_probe：0/1
     // 复位判据的独立实体机实验（会写假环址并真复位芯片，默认关）
     bool        leave_with_log_r8169_reset_experiment;
@@ -184,8 +180,6 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_target_uuid = { 0 },
     .leave_with_log_dump_full_ram = false,
     .leave_with_log_row_hammer = false,
-    .leave_with_log_e1000e_probe = false,
-    .leave_with_log_e1000e_tx_hello = false,
     .leave_with_log_r8169_probe = false,
     .leave_with_log_r8169_reset_experiment = false,
     .leave_with_log_r8169_tx_hello = false,

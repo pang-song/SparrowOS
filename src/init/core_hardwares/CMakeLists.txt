@@ -7,7 +7,6 @@
 #     · block_module      —— GPT 只读解析 + 分区块设备视图
 #
 #   仅 init.elf（UEFI 世界才有这些前置条件）
-#     · e1000e_module     —— e1000e 探针 / PCH bringup / TX 冒烟
 #     · init_gop_module   —— UEFI GOP 帧缓冲
 #
 # 与 kernel.elf 的 NVMe_module（src/arch/x86_64/core_hardwares/NVMe/，
@@ -55,24 +54,6 @@ target_include_directories(block_module PRIVATE
 )
 
 target_link_libraries(block_module PRIVATE freestanding_module_flags)
-
-# ── e1000e（仅 init.elf）──────────────────────────────
-# 依赖 UEFI 世界的 PCIe 定位与 init_platform，panic 侧不上网，故不共享。
-set(e1000e_SOURCE
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_probe.cpp       # 硬件契约探针
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_init_env.cpp    # init 平台 + PCIe 定位
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_controller.cpp  # 单队列 TX/RX
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_pch_bringup.cpp # I219/PCH 生命周期
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_tx_hello.cpp    # 第一帧 TX 冒烟
-)
-
-add_library(e1000e_module OBJECT ${e1000e_SOURCE})
-
-target_include_directories(e1000e_module PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/include
-)
-
-target_link_libraries(e1000e_module PRIVATE freestanding_module_flags)
 
 # ── r8169（init.elf）──────────────────────────────────
 # 共享核心（controller / phy / phy_fw / rmon / rx）的源清单唯一一份：

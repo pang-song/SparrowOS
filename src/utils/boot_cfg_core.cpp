@@ -105,17 +105,7 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
         return true;
     }
 
-    // ── init 世界：e1000e / r8169 实验开关 ──
-    if (text_cfg_key_is(e, "init.leave_with_log.e1000e_probe")) {
-        if (!text_cfg_bool01(e, &b)) return false;
-        out->leave_with_log_e1000e_probe = b;
-        return true;
-    }
-    if (text_cfg_key_is(e, "init.leave_with_log.e1000e_tx_hello")) {
-        if (!text_cfg_bool01(e, &b)) return false;
-        out->leave_with_log_e1000e_tx_hello = b;
-        return true;
-    }
+    // ── init 世界：r8169 实验开关 ──
     if (text_cfg_key_is(e, "init.leave_with_log.r8169_probe")) {
         if (!text_cfg_bool01(e, &b)) return false;
         out->leave_with_log_r8169_probe = b;
