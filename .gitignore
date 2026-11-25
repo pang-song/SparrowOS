@@ -125,5 +125,16 @@ opencode.jsonc
 __pycache__/
 *.pyc
 
+# ── 误落仓库根目录的残渣 / 本地取证材料（2026-11-25）──
+# 设计方确认：这些不是仓库内容，属于“不明不白进了工作树”的东西。
+#   g64 / latest_umount   空的占位残渣（0 字节，来源不明）
+#   hoYoKProtect.ctx      第三方程序吐出的上下文文本，与内核无关
+#   bugs_materials/       本地取证照片（实机故障照片），按宪法 §7.8 属
+#                         “机器事实”，只留在本机 / real_mechain_test 仓
+/g64
+/latest_umount
+/hoYoKProtect.ctx
+/bugs_materials/
+
 # ── 用户态展望文档（个人规划，禁止入 git / GitHub） ──
 Docs/用户态展望*
