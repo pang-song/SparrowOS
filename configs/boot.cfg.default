@@ -18,12 +18,14 @@ log.gop  = 1
 # kthread_ymir 世界：0=normal 1=test_mmu 2=test_wraith 3=test_memdump 4=test_sync
 ymir.mode = 0
 # shell 前端：0=none 1=screen 2=spdb_net 3=ci_magicbp 4=script
-#   CI 路径不靠这里，而是对镜像副本后补 kshell.frontend=3（magic-bp）或 4（脚本）。
-kshell.frontend = 1
+#   默认 4 = SCRIPT；默认脚本 /scripts/boot.txt 是"只有注释的空脚本"，
+#   于是选择链落到 SCREEN。CI 路径不靠这里，而是对镜像副本后补
+#   kshell.frontend=3（magic-bp）或 4 + 真脚本（脚本前端）。
+kshell.frontend = 4
 # ── kshell_v2 SCRIPT 前端（initramfs 顺序脚本；见 Docs/kshell_v2/）──────
-# 需要 kshell.frontend = 4 才生效。端口键是显式字符串 token、**单选**；
+# 只有 kshell.frontend = 4 才生效。端口键是显式字符串 token、**单选**；
 # 未知 token 保持默认（echo/review → NONE，finish → RESET）并在启动横幅计入 invalid。
-#   kshell.script.path          = /scripts/smoke.txt   （空 = 该前端不可用）
+#   kshell.script.path          = /scripts/boot.txt    （空脚本 = 该前端不可用 → SCREEN）
 #   kshell.script.echo          = UART | NONE | SCREEN | DBGCON   （默认 NONE）
 #   kshell.script.review        = UART | NONE | SCREEN | DBGCON   （默认 NONE）
 #   kshell.script.review_wait_ms = 10000                          （上限 600000）

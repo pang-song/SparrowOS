@@ -666,6 +666,25 @@ void script_on_end(void* in_ctx)
         (void)kshell_v2::run_line("reset");     // 永不返回（drain+commit+umount+复位）
 }
 
+// 空脚本判定：文件里是否存在"有效行"（去掉空白后非空、且不以 '#' 开头）。
+// 设计方拍板（§8.1 第二步 B）：空脚本 = 这次启动不跑脚本，不是"跑一个零命令
+// 脚本"。若按后者处理，真机会在 EOF 后 RESET → 重启循环。
+bool script_has_effective_line(const uint8_t* p, const uint8_t* end)
+{
+    while (p < end)
+    {
+        const uint8_t* e = p;
+        while (e < end && *e != '\n') ++e;
+
+        const uint8_t* s = p;
+        while (s < e && (*s == ' ' || *s == '\t' || *s == '\r')) ++s;
+        if (s < e && *s != '#') return true;
+
+        p = (e < end) ? (e + 1) : e;
+    }
+    return false;
+}
+
 // ════════════════════════════════════════════════════════════════
 // §8 工厂
 // ════════════════════════════════════════════════════════════════
@@ -700,6 +719,23 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     uint64_t size = 0;
     const uint64_t va = initramfs_lookup(hdr, path, &size);
     if (va == 0 || size == 0) { state = 2; return nullptr; }
+
+    // ③b 空脚本（只有注释 / 空行）= "本次启动不跑脚本"。工厂判不可用，让选择链
+    //    落到 SCREEN —— 否则真机会跑完零条命令直接 RESET，变成重启循环。
+    const auto* script = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(va));
+    const auto* script_end = script + size;
+    if (!script_has_effective_line(script, script_end))
+    {
+        state = 2;
+        text_buf t{};
+        t.n = 0;
+        tb_puts(t, "[script] empty script ");
+        tb_puts(t, path);
+        tb_puts(t, "; SCRIPT frontend disabled (fallback: screen)");
+        tb_finish(t);
+        sink_puts_nl(kshell_script_sink_t::UART, t.b);
+        return nullptr;
+    }
 
     // ④ 填静态 ctx。BSS 已零初始化；store 是平凡 POD，用 __builtin_memset 归零
     //    （类型在编译器视野里；不是"清零代替构造"——它没有构造函数/vptr）。

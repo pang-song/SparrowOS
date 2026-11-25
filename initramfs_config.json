@@ -35,6 +35,11 @@
       "dest_path": "/scripts/smoke.txt",
       "src_base": "${PROJECT_ROOT}",
       "src_relative_path": "scripts/kshell/smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/boot.txt",
+      "src_base": "${PROJECT_ROOT}",
+      "src_relative_path": "scripts/kshell/boot.txt"
     }
   ],
   "out_put_path": {

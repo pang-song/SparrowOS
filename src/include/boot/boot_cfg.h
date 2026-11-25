@@ -141,9 +141,10 @@ struct boot_cfg_t {
     bool        log_uart;   // init_printk → UART（基址动态）
     bool        log_gop;    // init_printk → GOP 文本控制台
     ymir_mode_t ymir;       // kthread_ymir 世界选择
-    uint8_t     kshell_frontend; // shell 前端：0=none 1=screen 2=spdb_net 3=ci_magicbp
+    uint8_t     kshell_frontend; // shell 前端：0=none 1=screen 2=spdb_net 3=ci_magicbp 4=script
     // ── kshell_v2 SCRIPT 前端（initramfs 顺序脚本）──
-    // 空路径 = 该前端不可用（选择链会降级）。
+    // 默认 /scripts/boot.txt 是只有注释的"空脚本"：工厂据此判该前端不可用，
+    // 选择链落到 SCREEN（不会"跑完零命令 → RESET"造成重启循环）。
     char        kshell_script_path[BOOT_CFG_PATH_STR_MAX + 1];
     kshell_script_sink_t   kshell_script_echo;    // 中间可见性端口
     kshell_script_sink_t   kshell_script_review;  // 收尾审查端口
@@ -204,12 +205,14 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .log_gop  = false,
     .ymir     = ymir_mode_t::NORMAL,
     // 暂代默认 = ci_magicbp（魔法断点前端；能力不在时前端选择链会退老 kshell）。
-    // 待 kshell_v2 屏幕前端落地，再把此默认改为 SCREEN。
-    .kshell_frontend = 3,   // = ci_magicbp
-    // SCRIPT 前端：默认全部"不干活" —— 空路径 = 不可用；端口 NONE；finish RESET。
-    // 目标（§8.1）是先把默认前端切到 4，再把 magic-bp 边缘化；路径默认值到时
-    // 由随镜像打包的默认脚本填空，不在这里写死。
-    .kshell_script_path = { 0 },
+    // 2026-11-25（§8.1 第二步）：默认改为 SCRIPT。默认脚本 /scripts/boot.txt 是
+    // 空脚本（只有注释）→ SCRIPT 工厂判不可用 → 选择链降级 SCREEN。
+    // 这样真实机器不会因为"跑完空脚本 → RESET"变成重启循环。
+    .kshell_frontend = 4,   // = script（空脚本时降级 SCREEN）
+    // SCRIPT 前端：默认路径指向随镜像打包的 /scripts/boot.txt（只有注释 = 空脚本）。
+    // 空脚本 → 工厂判"该前端不可用" → 选择链落到 SCREEN（真机/VM 都能交互）。
+    // 端口默认 NONE；finish 默认 RESET（真机会强制 RESET，NONE 只存在于 VM）。
+    .kshell_script_path = "/scripts/boot.txt",
     .kshell_script_echo = kshell_script_sink_t::NONE,
     .kshell_script_review = kshell_script_sink_t::NONE,
     .kshell_script_review_wait_ms = 10000,

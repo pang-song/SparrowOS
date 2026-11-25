@@ -62,7 +62,7 @@
 | 键 | schema 类型 | 默认 | 含义 |
 |---|---|---|---|
 | `kshell.frontend` | U64 | 3（现状不变） | 值域扩到 **4 = SCRIPT** |
-| `kshell.script.path` | TEXT（≤96） | `""` | initramfs 内路径，如 `"/scripts/smoke.txt"`；空 = 该前端不可用 |
+| `kshell.script.path` | TEXT（≤96） | `/scripts/boot.txt` | initramfs 内路径；**空脚本 = 该前端不可用**（降级 SCREEN），见 §8.1 |
 | `kshell.script.echo` | TEXT（端口名） | `NONE` | 中间可见性：每条命令的 run 实时镜像到**一个**端口 |
 | `kshell.script.review` | TEXT（端口名） | `NONE` | 收尾审查：EOF 后把整仓日志倒到**一个**端口；`NONE` = 不审查 |
 | `kshell.script.review_wait_ms` | U64 | `10000` | 审查倒完之后等待多少毫秒再进入收尾流程 |
@@ -610,6 +610,10 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void);
    - **自拷**描述符（`read` 与 `deal` 之间才有效）；**不 deal**（其他消费方还要读）。
 3. `PHYACC_VA(file.base_ppn << 12)` → `initramfs_header*` → `initramfs_lookup(hdr, path, &size)`。
 4. 查不到 / `size == 0` → 返回 `nullptr`。
+4b. **空脚本判定**：文件里没有"有效行"（去掉空白后非空且不以 `#` 开头）→ 打一行
+   `[script] empty script <path>; SCRIPT frontend disabled (fallback: screen)` 并返回
+   `nullptr`。语义 = "这次启动不跑脚本"，不是"跑一个零命令脚本"（后者在真机会
+   EOF→RESET→重启循环）。
 5. 填静态 ctx（base/end/cur）与仓上限；组装前端返回。
 
 **工厂必须幂等**（对齐 `kshell_v2_screen_frontend()`）：成功一次即缓存指针，
@@ -625,9 +629,10 @@ enum class kshell_v2_frontend_id_t : uint8_t {
 };
 ```
 
-- `kshell.frontend = 4` 且工厂返回 `nullptr`（路径空 / 文件不存在 / 资产缺失）→
-  沿用现有降级链：先退 `CI_MAGICBP`（有魔法断点能力才留），否则 `NONE`。
-  即：**配置错不会挂死，但真机上可能落到"没有 shell"**。boot.cfg 拼错时用串口标记定位。
+- `kshell.frontend = 4` 且工厂返回 `nullptr`（空脚本 / 路径空 / 文件不存在 /
+  资产缺失）→ **先退 `SCREEN`**（可交互 shell），SCREEN 能力不济再按老链路退
+  `CI_MAGICBP`（需补丁 QEMU）→ `NONE`。这样"默认前端 = SCRIPT"在真机上不会
+  落到"没有 shell"。
 - 同一时刻只有一个前端被 spawn；脚本前端与 SCREEN 不共存。需要屏幕可见性时，
   由脚本前端借用 SCREEN 工厂的 `emit_one_run`（§2.1），不 spawn 第二个会话。
 
@@ -637,20 +642,28 @@ enum class kshell_v2_frontend_id_t : uint8_t {
 > magic-bp 边缘化。** magic-bp 不再是"默认路径"，而是"需要宿主逐条注入时才伸手拿的
 > 特殊工具"。
 
-分三步走，**默认值只在第二步改**：
+分三步走：
 
 | 步 | 内容 | 默认值 | 判据 |
 |---|---|---|---|
-| ① 接入 | `SCRIPT` 可选（`kshell.frontend=4`），代码全落地 | 仍 `3` | 编译通过 + KVM/TCG 手工跑通一份脚本 |
-| ② 转正 | 无配置时的默认前端改成 `SCRIPT`；`3` 仍可显式选 | `4` | 默认镜像直接跑脚本不配任何键；冒烟脚本 `status=OK` |
-| ③ 边缘化 | 文档 / CI 入口统一走 SCRIPT；magic-bp 只留在"要看现场"场景 | `4` | `Tools/kshell-ci/` 增加脚本路径；magic-bp 文档标注"特殊用途" |
+| ① 接入 | `SCRIPT` 可选（`kshell.frontend=4`），代码全落地 | 仍 `3` | ✅ 编译通过 + KVM/TCG 手工跑通（`7bb9643` / `b497a9f`） |
+| ② 转正 | 默认前端改成 `SCRIPT` + 打包默认脚本 `/scripts/boot.txt`（**空脚本**）+ 空脚本降级到 SCREEN | `4` | ✅ 默认镜像不配任何键：真机/VM 落到 SCREEN，`Tools/kshell-ci/run-script.sh` 仍判绿 |
+| ③ 边缘化 | 文档 / CI 入口统一走 SCRIPT；magic-bp 只留在"要看现场"场景 | `4` | `Docs/CICD/kshell_magic_port.md`、`MAGIC_BP_FRONTEND.md` 标注"特殊用途" |
+
+**② 的具体形态（设计方拍板 2026-11-25：按 B 办）**：
+
+- `kshell.script.path` 的编译期默认 = `/scripts/boot.txt`（随镜像打包）；
+- 该默认脚本**只有注释、没有任何命令行** → 工厂判"空脚本" → 返回 `nullptr`；
+- 空脚本的降级链：**先 SCREEN**（真机 / VM 都能落到可交互 shell），SCREEN 能力
+  不济再按老链路 `CI_MAGICBP`（需补丁 QEMU）→ `NONE`；
+- 这样"默认前端 = SCRIPT"不会让真机一开机就跑完一空脚本然后 RESET 成重启循环
+  —— 空脚本的语义是"这次启动不跑脚本"，而不是"跑一个零命令脚本"。
 
 转正的前提条件（缺一不转）：
 
 1. ②之前 `SCRIPT` 前端已在 KVM 与 TCG 各跑通一轮，`##SCRIPT_DONE##` 判绿；
 2. 默认路径不能依赖"没有脚本文件"——即镜像内必须有随镜像打包的默认脚本，
-   否则转正后默认镜像会落到"没有 shell"（§8 的降级链）。默认脚本路径与内容
-   在第二步单独 commit；
+   否则转正后默认镜像会落到"没有 shell"（§8 的降级链）；
 3. 转正是**独立 commit**（只改默认值 + 默认脚本 + 文档），不与功能混。
 
 `kshell.frontend` 的编译期默认值在 `src/include/boot/boot_cfg.h`；第二步改它，
@@ -723,7 +736,7 @@ kshell.script.finish=RESET        # 默认值，写出来只是自证
 | 2 | `kshell_v2`: ABI 加 `position` / `on_end` + 插桩点 + 唯一出口 + `run_line` | ✅ `60ee61b` |
 | 3 | `kshell_v2_script`: 游标 + 行读取 + 内存仓 + 单端口镜像 + 选择链接线 | ✅ `7bb9643`（TCG/KVM 各跑通一轮） |
 | 4 | `initramfs_config.json` + `scripts/kshell/smoke.txt` + `Tools/kshell-ci/run-script.sh` | ✅ `b497a9f`（stock QEMU TCG/KVM 皆 OK） |
-| 5 | 默认前端切到 `4` + 随镜像打包默认脚本 + 文档标"边缘化 magic-bp" | ⏳ §8.1 第二步；**独立 commit**，不与功能混 |
+| 5 | 默认前端切到 `4` + 打包空默认脚本 `/scripts/boot.txt` + 空脚本降级 SCREEN | ✅ `HEAD`（§8.1 第二步；独立 commit） |
 | 6 | 文档定稿（本文转 spec）+ CI 入口改走 SCRIPT | ⏳ 编译+测试+冷却后 |
 
 每一跳都必须能过 g++ 编译（§7.4）。第 4 跳的判绿结果见 commit message（两轮都是
@@ -742,8 +755,9 @@ kshell.script.finish=RESET        # 默认值，写出来只是自证
 > 插桩记录 + `##SCRIPT_DONE##` 的计数覆盖，再加一条标记只增加串口噪声）。
 
 1. 是否提供"审查期间按键取消复位"的口子（当前不做）。
-2. §8.1 第二步的具体形态：默认脚本内容是什么（`smoke.txt` 太吵，真机默认脚本
-   应该更安静或直接空脚本？空脚本 = 立刻 flush+reset，是不是更好？）。
+
+> 已拍板（2026-11-25）：§8.1 第二步**按 B 办** —— 默认前端 = SCRIPT，默认脚本
+> `/scripts/boot.txt` 只有注释（空脚本），空脚本 → 工厂不可用 → 降级 **SCREEN**。
 
 ---
 
@@ -771,6 +785,10 @@ kshell.script.finish=RESET        # 默认值，写出来只是自证
   `RESET`（机器会复位——这是为了日志资产的刻意选择）。
   boot.cfg 拼错时用串口上的 `##SCRIPT_BEGIN##` / `##SCRIPT_DONE##` 反查；别指望
   "写个近似值也能按你的意思跑"。
+- **默认前端就是 SCRIPT**，默认脚本 `/scripts/boot.txt` 是**只有注释的空脚本**：
+  → 工厂判不可用 → 选择链落到 SCREEN。要让某次启动真正跑脚本，必须给该文件加
+  命令行或在 boot.cfg 里把 `kshell.script.path` 指到别的文件。
+  **空脚本 ≠ 零命令脚本**：后者会在真机 EOF→RESET→重启循环。
 - **串口标记不受旋钮影响**：`##SCRIPT_BEGIN##` / `##SCRIPT_DONE##` 无条件打，
   否则 CI 又会退化成"靠超时判绿"（宪法 §八）。
 

@@ -23,6 +23,16 @@ kshell_v2_frontend_id_t kshell_v2_frontend_select()
     if (id == kshell_v2_frontend_id_t::CI_MAGICBP && !debug_cap_magicbp_supported())
         id = kshell_v2_frontend_id_t::NONE;
 
+    // ②b SCRIPT 不可用（空脚本 / 路径缺失 / initramfs 里没有）→ 优先落 SCREEN。
+    //    语义：默认脚本是"只有注释"的空文件，用来表达"这次启动不跑脚本"；
+    //    真机与普通 VM 应当回到可交互的 SCREEN，而不是去要 magic-bp
+    //    （那需要补丁 QEMU，实机上根本不可能）。
+    if (id == kshell_v2_frontend_id_t::SCRIPT &&
+        kshell_v2_frontend_for(id) == nullptr) {
+        if (kshell_v2_frontend_for(kshell_v2_frontend_id_t::SCREEN) != nullptr)
+            id = kshell_v2_frontend_id_t::SCREEN;
+    }
+
     // ③ 未落地前端（screen / spdb_net 等）→ 暂降级到 magic_port；
     //    能力也不在时再退 NONE。
     if (id != kshell_v2_frontend_id_t::NONE &&

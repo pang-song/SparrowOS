@@ -1,0 +1,13 @@
+# /scripts/boot.txt —— kshell_v2 SCRIPT 前端的【默认脚本】（随镜像打包）
+#
+# 这个文件刻意保持"空脚本"（只有注释、没有命令行）：
+#   · 默认前端 = SCRIPT（kshell.frontend=4），但空脚本代表"这次启动不跑脚本"；
+#   · 工厂据此判该前端不可用，选择链落到 SCREEN（可交互 shell），
+#     真机不会因为"跑完零条命令 → RESET"变成重启循环。
+#
+# 要让某次启动真正跑脚本：在这里加命令行，或在 boot.cfg 里用
+#   kshell.script.path = /scripts/<你的脚本>.txt
+# 指到别的文件（语法见 Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §4.1）。
+#
+# 语法速查：一行一条命令；# 开头整行注释；空行跳过；
+#           无变量 / 分支 / 循环 / 引号 / 续行 / 行尾注释。
