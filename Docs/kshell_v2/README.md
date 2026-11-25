@@ -3,6 +3,9 @@
 > 状态：2026-09-19 落地（骨架 + 命令适配 + CI 前端 + 选择/降级接线），5 个 commit（`aaa5e61`…`e79c8ca`）。
 > 老 `kshell`（`src/utils/kshell.cpp`）降格为 PoC 原型，逐步被架空。
 
+**前端规格**：`MAGIC_BP_FRONTEND.md`（魔法断点 CI）、`SCREEN_FRONTEND_SPEC.md`（键鼠+屏幕）、
+`SCRIPT_FRONTEND_DRAFT.md`（initramfs 顺序脚本；草案，非契约）。
+
 ## 1. 是什么
 
 内核态交互式 Shell 的重构版：**核心逻辑与「输入/输出手法」彻底解耦**，让同一套核心能被
