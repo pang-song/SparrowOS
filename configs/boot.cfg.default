@@ -58,6 +58,9 @@ init.leave_with_log.target_partition_uuid = 5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd
 init.leave_with_log.dump_full_ram = 0
 # 行锤实验总闸：1 = 跑 R1..R5（80 秒量级）；0 = 整段跳过
 init.leave_with_log.row_hammer_attackt_reasearch = 0
+# e1000e 硬件契约探针 / 第一帧 TX 冒烟：都会改 PCI 配置并真发包，默认关
+init.leave_with_log.e1000e_probe    = 0
+init.leave_with_log.e1000e_tx_hello = 0
 # r8169 硬件契约探针（RTL8168H 起点）：只读寄存器版面探测——
 # 唯一的写是为读 BAR 临时开 PCI Memory Space；无 Realtek 网卡时扫空打一行即退
 init.leave_with_log.r8169_probe = 1
