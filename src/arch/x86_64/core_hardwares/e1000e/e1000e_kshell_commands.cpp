@@ -1,0 +1,451 @@
+/**
+ * e1000e_kshell_commands.cpp — kshell `e1000e` 命令面（第一跳：TX 闭环）
+ *
+ * 本文件只做编排与输出，不含任何寄存器时序（时序归 device_v1.cpp）。
+ * 子命令：
+ *   e1000e online <BDF>   定位 → 静默 → TX 环就绪（对象只构造一次，之后复用）
+ *   e1000e offline        停 TX → 零环回读 → 释放环内存 → quiesced
+ *   e1000e tx <len> <n>   提交一批 n 帧（同一块 DMA 缓冲），tx_wait_on 轮询完成
+ *   e1000e status         phase / 设备 ID / TX 统计 / 关键寄存器
+ *   e1000e regs           寄存器快照（诊断用，不做写操作）
+ *
+ * 第一跳刻意不提供 irq / rx / link / nvm：`IMC=~0` 恒关，纯粹用轮询验证
+ * 「提交 → 硬件写回 DD → 回收 → handle 完成」这条闭环。
+ *
+ * 对象存放：`e1000e_device_v1_t` 内含自指针位图，禁止拷贝/移动，也不能靠
+ * 全局 C++ 构造函数。这里用静态存储 + placement new，且**只在 online 时
+ * 构造一次**：offline/probe 循环复用同一个对象，generation 不被清零。
+ */
+#include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
+
+#include "arch/x86_64/PCIe/pcie_config.h"
+#include "arch/x86_64/core_hardwares/e1000e/csr.hpp"
+#include "log/exec_log_slice.h"
+#include "log/printk.h"
+#include "memory/FreePagesAllocator.h"
+#include "memory/kpoolmemmgr.h"                  // placement new
+#include "memory/main_phyaddr_access_window.h"   // PHYACC_VA
+#include "memory/memory_base.h"
+#include "shell/kshell_commands.h"
+#include "shell/kshell_v2.h"
+#include "abi/os_error_definitions.h"        // set_result_fail_and_error_level
+
+namespace {
+
+namespace regs = e1000e_abi::regs;
+
+/// kshell handler 的失败返回：result 字段非 0，脚本前端据此计入 failed。
+KURD_t fail() { return set_result_fail_and_error_level(KURD_t{}); }
+
+// ── 静态设备实例 ──────────────────────────────────────────────────
+alignas(64) uint8_t g_dev_storage[sizeof(e1000e_device_v1_t)];
+e1000e_device_v1_t* g_dev = nullptr;
+pcie_cfg::bdf_t     g_bdf{};
+
+// ── TX 用例的帧缓冲（一页 DMA，多个描述符共享同一块内容）──────────
+phyaddr_t g_frame_pa = 0;
+uint8_t*  g_frame_va = nullptr;
+uint64_t  g_frame_bytes = 0;
+
+constexpr uint64_t kFrameBufferBytes = 4096;
+constexpr uint16_t kTxCaseMaxFrames = 200;
+
+bool same_bdf(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b)
+{
+    return a.seg == b.seg && a.bus == b.bus && a.dev == b.dev && a.func == b.func;
+}
+
+const char* phase_name(e1000e_device_v1_t::phase_t p)
+{
+    switch (p) {
+    case e1000e_device_v1_t::phase_t::absent:   return "absent";
+    case e1000e_device_v1_t::phase_t::located:  return "located";
+    case e1000e_device_v1_t::phase_t::quiesced: return "quiesced";
+    case e1000e_device_v1_t::phase_t::tx_ready: return "tx_ready";
+    case e1000e_device_v1_t::phase_t::failed:   return "failed";
+    default:                                    return "?";
+    }
+}
+
+bool tok_is(const token_t& t, const char* s)
+{
+    if (t.str == nullptr || s == nullptr)
+        return false;
+    size_t n = 0;
+    while (s[n] != '\0')
+        ++n;
+    if (t.len != n)
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (t.str[i] != s[i])
+            return false;
+    }
+    return true;
+}
+
+bool parse_hex_span(const char* s, size_t n, uint32_t* out)
+{
+    if (s == nullptr || out == nullptr || n == 0 || n > 8)
+        return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = s[i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9')       d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f')  d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')  d = (uint32_t)(c - 'A' + 10);
+        else                            return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+}
+
+bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
+{
+    if (out == nullptr || t.len == 0)
+        return false;
+
+    const char* parts[3] = { nullptr, nullptr, nullptr };
+    size_t lens[3] = { 0, 0, 0 };
+    int np = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < t.len; ++i) {
+        if (t.str[i] != ':')
+            continue;
+        if (np >= 2)
+            return false;
+        parts[np] = t.str + start;
+        lens[np] = i - start;
+        ++np;
+        start = i + 1;
+    }
+    if (np == 0)
+        return false;
+    parts[np] = t.str + start;
+    lens[np] = t.len - start;
+    ++np;
+
+    const char* bus_s = parts[0];
+    size_t bus_n = lens[0];
+    uint16_t seg = 0;
+    if (np == 3) {
+        uint32_t v = 0;
+        if (!parse_hex_span(parts[0], lens[0], &v) || v > 0xFFFFu)
+            return false;
+        seg = (uint16_t)v;
+        bus_s = parts[1];
+        bus_n = lens[1];
+    }
+
+    const char* dev_s = parts[np - 1];
+    size_t dev_n = lens[np - 1];
+    const char* func_s = nullptr;
+    size_t func_n = 0;
+    for (size_t i = 0; i < dev_n; ++i) {
+        if (dev_s[i] == '.') {
+            func_s = dev_s + i + 1;
+            func_n = dev_n - i - 1;
+            dev_n = i;
+            break;
+        }
+    }
+
+    uint32_t bus = 0, dev = 0, func = 0;
+    if (!parse_hex_span(bus_s, bus_n, &bus) || bus > 0xFFu)
+        return false;
+    if (!parse_hex_span(dev_s, dev_n, &dev) || dev > 31u)
+        return false;
+    if (func_s != nullptr &&
+        (!parse_hex_span(func_s, func_n, &func) || func > 7u))
+        return false;
+
+    out->seg = seg;
+    out->bus = (uint8_t)bus;
+    out->dev = (uint8_t)dev;
+    out->func = (uint8_t)func;
+    return true;
+}
+
+/**
+ * 一页 DMA 的测试帧：广播目的 + 固定源 MAC + 0x88B5 实验以太类型。
+ * 内容写进 PHYACC 映射的物理页；本跳是 TCG/QEMU，主机与 guest 同内存，
+ * 不需要 cache flush。真机路径要在门铃前补 cache 维护（另立一跳）。
+ */
+bool ensure_frame_buffer(uint16_t len)
+{
+    if (len > kFrameBufferBytes)
+        return false;
+
+    if (g_frame_pa == 0) {
+        buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+        params.align_log2 = 12;
+        KURD_t kurd{};
+        g_frame_pa = FreePagesAllocator::alloc(
+            kFrameBufferBytes, params, page_state_t::kernel_pinned, kurd);
+        if (g_frame_pa == 0 || g_frame_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+            error_kurd(kurd)) {
+            g_frame_pa = 0;
+            return false;
+        }
+        g_frame_va = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(g_frame_pa)));
+        g_frame_bytes = kFrameBufferBytes;
+        __builtin_memset(g_frame_va, 0, g_frame_bytes);
+    }
+
+    uint8_t* f = g_frame_va;
+    for (uint32_t i = 0; i < 6; ++i)
+        f[i] = 0xFF;                         // dst：广播
+    f[6] = 0x02; f[7] = 0x00; f[8] = 0x5E;
+    f[9] = 0x00; f[10] = 0x53; f[11] = 0x01; // src：本地管理地址
+    f[12] = 0x88; f[13] = 0xB5;              // ethertype：实验用
+    for (uint16_t i = 14; i < len; ++i)
+        f[i] = (uint8_t)(0x40 + (i & 0x3F));
+    return true;
+}
+
+void print_status(exec_log_slice& out, e1000e_device_v1_t& d)
+{
+    const auto& s = d.stats();
+    out.print(klog::level::INFO,
+              "[e1000e] phase=%s dev=%04x:%04x mac=%u bdf=%04x:%02x:%02x.%x\n",
+              phase_name(d.phase()),
+              (unsigned)d.vendor_id(), (unsigned)d.device_id(),
+              (unsigned)d.mac_type(),
+              (unsigned)g_bdf.seg, (unsigned)g_bdf.bus,
+              (unsigned)g_bdf.dev, (unsigned)g_bdf.func);
+    out.print(klog::level::INFO,
+              "[e1000e] tx free_slots=%u batches=%lu/%lu frames=%lu/%lu "
+              "doorbells=%lu reclaimed=%lu\n",
+              (unsigned)d.tx_free_slots(),
+              (unsigned long)s.batches_submitted,
+              (unsigned long)s.batches_completed,
+              (unsigned long)s.frames_submitted,
+              (unsigned long)s.frames_completed,
+              (unsigned long)s.doorbells,
+              (unsigned long)s.reclaimed_slots);
+    out.print(klog::level::INFO,
+              "[e1000e] reject: not_ready=%lu no_room=%lu bad_len=%lu bad_arg=%lu "
+              "bad_status=%lu stuck=%lu last_handle=0x%lx\n",
+              (unsigned long)s.rejected_not_ready,
+              (unsigned long)s.rejected_no_room,
+              (unsigned long)s.rejected_bad_len,
+              (unsigned long)s.rejected_bad_arg,
+              (unsigned long)s.bad_status_slots,
+              (unsigned long)s.tx_stuck_polls,
+              (unsigned long)s.last_completed_handle);
+    out.print(klog::level::INFO,
+              "[e1000e] regs: TCTL=0x%08x TDLEN=0x%08x TDH=%u TDT=%u\n",
+              (unsigned)d.read_reg(regs::TCTL),
+              (unsigned)d.read_reg(regs::TDLEN(0)),
+              (unsigned)d.read_reg(regs::TDH(0)),
+              (unsigned)d.read_reg(regs::TDT(0)));
+}
+
+void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d)
+{
+    out.print(klog::level::INFO,
+              "[e1000e] CTRL=0x%08x STATUS=0x%08x CTRL_EXT=0x%08x\n",
+              (unsigned)d.read_reg(regs::CTRL),
+              (unsigned)d.read_reg(regs::STATUS),
+              (unsigned)d.read_reg(regs::CTRL_EXT));
+    out.print(klog::level::INFO,
+              "[e1000e] TCTL=0x%08x TIPG=0x%08x TIDV=0x%08x TADV=0x%08x "
+              "TXDCTL0=0x%08x\n",
+              (unsigned)d.read_reg(regs::TCTL),
+              (unsigned)d.read_reg(regs::TIPG),
+              (unsigned)d.read_reg(regs::TIDV),
+              (unsigned)d.read_reg(regs::TADV),
+              (unsigned)d.read_reg(regs::TXDCTL(0)));
+    out.print(klog::level::INFO,
+              "[e1000e] TDBAL0=0x%08x TDBAH0=0x%08x TDLEN0=0x%08x TDH0=%u TDT0=%u\n",
+              (unsigned)d.read_reg(regs::TDBAL(0)),
+              (unsigned)d.read_reg(regs::TDBAH(0)),
+              (unsigned)d.read_reg(regs::TDLEN(0)),
+              (unsigned)d.read_reg(regs::TDH(0)),
+              (unsigned)d.read_reg(regs::TDT(0)));
+    out.print(klog::level::INFO,
+              "[e1000e] RCTL=0x%08x RDBAL0=0x%08x RDLEN0=0x%08x IMS=0x%08x IMC=0x%08x\n",
+              (unsigned)d.read_reg(regs::RCTL),
+              (unsigned)d.read_reg(regs::RDBAL(0)),
+              (unsigned)d.read_reg(regs::RDLEN(0)),
+              (unsigned)d.read_reg(regs::IMS),
+              (unsigned)d.read_reg(regs::IMC));
+}
+
+// ── 子命令 ────────────────────────────────────────────────────────
+
+KURD_t do_online(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count < 3) {
+        out.print(klog::level::ERROR, "[e1000e] usage: e1000e online <BDF>\n");
+        return fail();
+    }
+
+    pcie_cfg::bdf_t bdf{};
+    if (!parse_bdf(line->tokens[2], &bdf)) {
+        out.print(klog::level::ERROR, "[e1000e] bad BDF (expect bb:dd.f)\n");
+        return fail();
+    }
+
+    // 同一 BDF 复用对象（generation 不清）；换 BDF 才重建。
+    if (g_dev != nullptr && !same_bdf(g_bdf, bdf)) {
+        (void)g_dev->offline();
+        g_dev->~e1000e_device_v1_t();
+        g_dev = nullptr;
+    }
+    if (g_dev == nullptr) {
+        g_dev = ::new (static_cast<void*>(g_dev_storage)) e1000e_device_v1_t(bdf);
+        g_bdf = bdf;
+    }
+
+    const loc_code_t rc = g_dev->probe();
+    if (rc != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] probe failed: phase=%s dev=%04x:%04x bdf=%02x:%02x.%x\n",
+                  phase_name(g_dev->phase()),
+                  (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
+                  (unsigned)bdf.bus, (unsigned)bdf.dev, (unsigned)bdf.func);
+        return rc == 0 ? KURD_t{} : fail();
+    }
+
+    out.print(klog::level::INFO,
+              "[e1000e] online: phase=%s dev=%04x:%04x tx_ready free_slots=%u\n",
+              phase_name(g_dev->phase()),
+              (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
+              (unsigned)g_dev->tx_free_slots());
+    return KURD_t{};
+}
+
+KURD_t do_offline(exec_log_slice& out)
+{
+    if (g_dev == nullptr) {
+        out.print(klog::level::WARNING, "[e1000e] offline: no device object\n");
+        return KURD_t{};
+    }
+    const loc_code_t rc = g_dev->offline();
+    out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "[e1000e] offline: phase=%s rc=%lu\n",
+              phase_name(g_dev->phase()), (unsigned long)rc);
+    return rc == 0 ? KURD_t{} : fail();
+}
+
+KURD_t do_tx(const line_t* line, exec_log_slice& out)
+{
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR, "[e1000e] tx: online first\n");
+        return fail();
+    }
+
+    uint32_t len = 60;
+    uint32_t n = 1;
+    if (line->token_count >= 3) {
+        if (line->tokens[2].num_value <= 0)
+            return fail();
+        len = (uint32_t)line->tokens[2].num_value;
+    }
+    if (line->token_count >= 4) {
+        if (line->tokens[3].num_value <= 0)
+            return fail();
+        n = (uint32_t)line->tokens[3].num_value;
+    }
+    if (len < 14 || len > 1514 || n == 0 || n > kTxCaseMaxFrames) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] tx: bad args (len 14..1514, n 1..%u)\n",
+                  (unsigned)kTxCaseMaxFrames);
+        return fail();
+    }
+    if (!ensure_frame_buffer((uint16_t)len)) {
+        out.print(klog::level::ERROR, "[e1000e] tx: frame DMA buffer alloc failed\n");
+        return fail();
+    }
+
+    // 一批 n 帧共享同一块内容；这是驱动层「零拷贝」的直接体现：驱动不复制，
+    // 只把物理地址写进描述符。调用方要保证帧在完成前不被复用。
+    // 数组必须真有 n 项：send_frame_async 会逐项读 desc_arr[i]。
+    static mac_frame_descriptors_t frames[kTxCaseMaxFrames];
+    for (uint32_t i = 0; i < n; ++i) {
+        frames[i].frame_base = g_frame_pa;
+        frames[i].len = (uint16_t)len;
+    }
+
+    uint64_t handle = 0;
+    const loc_code_t rc = g_dev->send_frame_async(frames, (uint16_t)n, &handle);
+    if (rc != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] tx: send rejected (phase=%s free=%u)\n",
+                  phase_name(g_dev->phase()), (unsigned)g_dev->tx_free_slots());
+        return rc == 0 ? KURD_t{} : fail();
+    }
+
+    out.print(klog::level::INFO,
+              "[e1000e] tx: submitted n=%u len=%u handle=0x%lx slot=%u gen=%lu\n",
+              (unsigned)n, (unsigned)len, (unsigned long)handle,
+              (unsigned)e1000e_device_v1_t::handle_slot(handle),
+              (unsigned long)e1000e_device_v1_t::handle_gen(handle));
+
+    // 本跳的等待是轮询版；闭环判据就是这里返回 0 且回收计数前进。
+    const loc_code_t wrc = g_dev->tx_wait_on(handle);
+    out.print(wrc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "[e1000e] tx: wait %s handle=0x%lx done=%lu completed=%lu\n",
+              wrc == 0 ? "OK" : "TIMEOUT",
+              (unsigned long)handle,
+              (unsigned long)g_dev->stats().batches_completed,
+              (unsigned long)g_dev->stats().frames_completed);
+    return wrc == 0 ? KURD_t{} : fail();
+}
+
+KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count < 2) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] usage: e1000e online <BDF> | offline | tx <len> <n> "
+                  "| status | regs\n");
+        return fail();
+    }
+
+    if (tok_is(line->tokens[1], "online"))
+        return do_online(line, out);
+    if (tok_is(line->tokens[1], "offline"))
+        return do_offline(out);
+    if (tok_is(line->tokens[1], "tx"))
+        return do_tx(line, out);
+    if (tok_is(line->tokens[1], "status")) {
+        if (g_dev == nullptr) {
+            out.print(klog::level::INFO, "[e1000e] status: no device object\n");
+            return KURD_t{};
+        }
+        print_status(out, *g_dev);
+        return KURD_t{};
+    }
+    if (tok_is(line->tokens[1], "regs")) {
+        if (g_dev == nullptr || g_dev->phase() < e1000e_device_v1_t::phase_t::located) {
+            out.print(klog::level::ERROR, "[e1000e] regs: not located\n");
+            return fail();
+        }
+        do_regs(out, *g_dev);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::ERROR,
+              "[ERROR] e1000e: unknown subcommand "
+              "(online / offline / tx / status / regs)\n");
+    return KURD_t{};
+}
+
+const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
+    {"e1000e",
+     "Intel e1000e (82574 first hop): online <BDF> | offline | tx <len> <n> "
+     "| status | regs",
+     cmd_e1000e, command_risk_level_t::SAFE, false},
+};
+
+}  // namespace
+
+void register_e1000e_kshell_v2_commands()
+{
+    kshell_v2::command_register_table(
+        g_e1000e_v2_command_table,
+        sizeof(g_e1000e_v2_command_table) / sizeof(g_e1000e_v2_command_table[0]));
+}

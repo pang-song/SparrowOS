@@ -203,22 +203,30 @@ public:
     uint16_t tx_reclaim();
 
     /**
-     * 阻塞等待该 handle 对应的批次完成。三种结果必须分清：
+     * 等待该 handle 对应的批次完成。
+     *
+     * **本跳（第一跳）是轮询版**：不挂 `wait_slots[]`、不进 `block` 系列，
+     * 内部循环 `tx_reclaim()` + 50 µs 忙等，总上界 2 s。谓词与将来的阻塞版
+     * 完全一致（`block_tokens[批尾] == 我的 handle`），换成阻塞时只替换循环
+     * 体，不改 handle 语义。三种结果必须分清：
      *
      *   · 返回 0 —— 该批次已完成。**槽已空闲**（谓词不相等，立即返回）与
      *     「等到本批完成」同属成功，调用方不需要区分；
      *   · 返回 0 —— handle 是更早的批次（generation 不同）而槽已复用：
      *     你的批次早就完成了，立即返回（这正是 generation 的好处）；
-     *   · 返回 `SRC_LOC()` —— 槽号越界 / 队列号不属于本对象 / 本对象
-     *     phase < tx_ready。**不要**把它当「未完成」重试。
+     *   · 返回 `SRC_LOC()` —— 参数非法（槽号越界 / 队列号不属于本对象 /
+     *     generation 为 0）或本对象 phase < tx_ready；轮询版还会在 2 s 内
+     *     没等到时返回它。**不要**把它当「未完成」重试。
      *
-     * 纪律：**一批只允许一个等待者**。单槽 futex 的语义是「一槽最多一个人」，
-     * 第二个等待者落进去会在 trap 内 panic（记账错误，不是可恢复错误）。
+     * 纪律（换成阻塞版时必须遵守）：**一批只允许一个等待者**。单槽 futex
+     * 的语义是「一槽最多一个人」，第二个等待者落进去会在 trap 内 panic
+     * （记账错误，不是可恢复错误）。
      *
-     * 谓词与锁：`block_if_equal_slot(&TX_lock, &wait_slots[槽], &block_tokens[槽],
-     * handle, wait_io)`；唤醒侧在 `tx_reclaim()` 里翻谓词，出锁后再 flush。
-     * handle 里带队列号但**不带设备实例号**：v1 单设备没有实际风险，但把它
-     * 传给另一颗设备的同名对象不会被发现——调用方自己保证来源正确。
+     * 谓词与锁（阻塞版形状）：`block_if_equal_slot(&TX_lock, &wait_slots[槽],
+     * &block_tokens[槽], handle, wait_io)`；唤醒侧在 `tx_reclaim()` 里翻谓词，
+     * 出锁后再 flush。handle 里带队列号但**不带设备实例号**：v1 单设备没有
+     * 实际风险，但把它传给另一颗设备的同名对象不会被发现——调用方自己保证
+     * 来源正确。
      */
     loc_code_t tx_wait_on(uint64_t wait_token);
     /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
