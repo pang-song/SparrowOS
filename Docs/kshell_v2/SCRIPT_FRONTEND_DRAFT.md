@@ -2,7 +2,11 @@
 
 > 状态：**草案（draft）**，随时可覆盖。按工作区 `HISTORIAN.md` 的生命周期，
 > 编译 + 测试 + 冷却通过后才改名 `SCRIPT_FRONTEND_SPEC.md`。
-> 2026-11-25 初稿。已拍板的决定标 ✅，实现提议标 ▲，待拍板标 ❓。
+> 2026-11-25 初稿；同日落地第 1–4 跳（KVM/TCG 各跑通一轮，见 §10）。
+> 已拍板的决定标 ✅，实现提议标 ▲，未落地/待拍板标 ❓。
+>
+> 代码：`src/include/shell/kshell_v2_script.h` / `src/utils/kshell_v2_script.cpp`；
+> 跑测入口 `Tools/kshell-ci/run-script.sh`；示例脚本 `scripts/kshell/smoke.txt`。
 >
 > 关联：`MAGIC_BP_FRONTEND.md`（交互式 CI）、`SCREEN_FRONTEND_SPEC.md`（键鼠+屏幕）、
 > `Docs/kshell_v2/README.md`（框架总述）。
@@ -195,7 +199,9 @@ struct kshell_v2_frontend
    这同时修掉一个既有缺口：当前只有 `exit` 命令那条路查日志卷租约，
    前端返回 -1 的路径是裸 `break`。脚本前端用 `on_end` 显式收尾，不走裸 break。
 
-3. **收尾命令执行入口**：给 `kshell_v2` 增一个公开方法（提议）：
+3. **收尾命令执行入口**：`kshell_v2::run_line(const char* text)`（已落地，与 `main_loop`
+   同序：`parse → execute → commit_and_emit`，复用 `s_line` / `s_slice`；超长直接失败，
+   不截断后执行）。禁止跨线程、禁止在 handler 内部重入。
 
    ```cpp
    // 在 kshell 线程内执行一条命令文本，走完整 parse → execute → commit → emit。
@@ -315,15 +321,16 @@ Layer 2  offsets[MAX_RECORDS]  记录定位表（record_seq % MAX_RECORDS → �
 ### 5.4 结构与不变量
 
 ```cpp
-struct run_header {                 // ~40B，定长
+struct run_header {                 // 48B，定长
     uint64_t ts_us;                 // 数据（开始时间），不是键
+    uint64_t arena_pos;             // 本 run 第一条记录的 arena 线性位置（淘汰时用它推进 head）
     uint32_t run_seq;               // 键：会话内单调，slot = run_seq % MAX_RUNS
     uint32_t script_id;             // 工厂分配（同一路径只有一份）
     uint32_t line_no;               // 脚本物理行
     uint32_t rec_first;             // 本 run 第一条记录 seq
     uint32_t rec_count;
     uint32_t rec_dropped;           // 本 run 因单 run 超限被丢的记录数
-    uint8_t  status;                // OK / FAIL / ABORT
+    uint8_t  status;                // OK / FAIL / UNKNOWN
     uint8_t  risk;
     uint16_t flags;                 // bit0 = truncated_tail；其余保留
 };
@@ -338,12 +345,22 @@ struct rec_header {                 // 24B，body 紧随其后
 };
 ```
 
+`arena` 的实测形态（2026-11-25 落地时确定）：**线性位置 + 取模**的字节环。
+`offsets[]` 存的是**线性位置**（`uint64_t`），不是仓内下标：
+
+- 记录绝不跨环尾：放不下就 `arena_next += MAX_BYTES - (arena_next % MAX_BYTES)`，
+  跳到下一圈起点；
+- 任一 ≤ `MAX_BYTES` 的活跃窗口内至多出现一次跳圈 ⇒ 浪费上界 ≈ 一条记录；
+- 淘汰最老 run 时 `arena_head = 下一个 run 的 arena_pos`，跳圈空洞随之回收。
+
 不变量：
 
 - `run_seq` / `record_seq` 单调递增；`slot = key % 容量`。因为活跃条目 ≤ 容量，
   **取模不会碰撞**，所以按 key 查找是 O(1)，不需要树。
 - 一个 run 的记录在 `arena` 里连续（单线程顺序解释器前提，见 §5.3 第 5 条）。
 - `offsets[]` 里被淘汰的槽位允许残留旧值；查表只对 `[oldest_seq, newest_seq]` 有效。
+- **`rec_count` 到 `MAX_RECORDS` 时 `write_record` 直接拒收**：否则 `offsets[]` 会绕圈
+  把旧槽位覆写成指向别人正文。
 - 所有访问只在 kshell 会话线程；无锁（与切片同纪律）。
 
 **"完全渲染的命令行"**是 run 的第 0 条记录（`flags.bit0=1`，level=NOTICE）：
@@ -351,33 +368,28 @@ struct rec_header {                 // 24B，body 紧随其后
 第一条记录，再逐条拷贝切片。这样命令文本随 run 一起被淘汰，不占额外结构；
 将来变量展开后，把这里换成核心给出的展开文本即可（见 §5.7）。
 
-### 5.5 淘汰与接口（保留接口，当前策略固定 OLDEST）
+### 5.5 淘汰与接口（保留淘汰接口，当前策略固定 OLDEST）
+
+**落地形态（2026-11-25）**：仓是 `kshell_v2_script.cpp` 内的实现细节（匿名 namespace），
+不对外暴露类型；对外只有 `kshell_v2_script_frontend()`。这样做的理由：仓的生命周期
+就是会话本身，唯一消费者是同一 TU 里的前端回调，做成公有类只会多一层 ABI 面。
+下面的 `namespace / class` 草图表达的是**能力集合**，不是最终签名。
 
 ```cpp
-namespace kshell_script_log {
-
-enum class evict_policy_t : uint8_t { none = 0, oldest = 1, all = 2 };
-
-struct limits_t {
-    uint32_t max_runs    = 1024;
-    uint32_t max_records = 4096;
-    uint32_t max_bytes   = 256 * 1024;
-    evict_policy_t policy = evict_policy_t::oldest;
-};
-
-struct counters_t {
+// 实际落地的能力（同一 TU 内）
+struct counters_t {             // 字段名即代码里的 log_counters
     uint64_t runs_appended;
     uint64_t records_appended;
     uint64_t runs_evicted;      // 整段淘汰的命令数
     uint64_t records_evicted;
     uint64_t bytes_evicted;
-    uint64_t records_dropped;   // 单 run 超限，尾部被丢的记录
+    uint64_t records_dropped;   // 单 run 超限 / 单条超限
 };
 
 struct run_desc {               // 前端在 emit 时填
     uint32_t script_id;
     uint32_t line_no;
-    const char* cmd;            // 该行原文（initramfs 内只读切片）
+    const char* cmd;            // 该行原文（ctx.line_buf，emit 期有效）
     uint16_t cmd_len;
     // status：不需要改前端 ABI。execute() 在 commit_and_emit() 之前已经累加
     //   stats().commands_failed / unknown_commands，前端在 emit 时与上一次快照
@@ -386,20 +398,17 @@ struct run_desc {               // 前端在 emit 时填
     uint8_t  risk;
 };
 
-class store {
-public:
-    void append_run(const exec_log_slice& run, const run_desc& desc);
-    template <typename Cb> void for_each_record(Cb cb) const;  // 旧→新
-    template <typename Cb> void for_each_run(Cb cb) const;     // 旧→新
-    uint32_t records_of(uint32_t run_seq) const;
-    uint64_t bytes() const;
-    const counters_t& counters() const;
-    void set_limits(const limits_t&);       // 只在工厂设一次
-    void evict(evict_policy_t);             // oldest / all / none
-};
-
-}  // namespace kshell_script_log
+void append_run(store&, const exec_log_slice& run, const run_desc& d);
+void for_each_record(const store&, void (*cb)(const rec_view&, void*), void* ud);
 ```
+
+为什么 `for_each` 用函数指针而不是模板：仓的读侧只有"倒给某个端口"一个消费者，
+函数指针避免把 300 KiB 结构体的遍历实现塞进头文件；同时 `exec_log_slice::for_each`
+本来就是函数指针签名，两边口径一致。
+
+`evict_policy_t`（`none` / `oldest` / `all`）与 `limits_t` 仍是**设计上的保留接口**：
+当前实现固定 `oldest` + 编译期常量上限（§2.4 已拍板不做旋钮）。要放开时在该 TU 内加
+一个 `policy` 字段与 `set_limits()`，不影响前端 ABI。
 
 淘汰规则（按顺序判定）：
 
@@ -483,6 +492,10 @@ static void script_emit(void* out_ctx, const exec_log_slice* run)
 ```
 
 - 审查输出**不重新入仓**、不经过 `echo` 端口（避免二次污染）。
+- 屏幕端口走 `kshell_v2_screen_puts(text, len)`（2026-11-25 新增）：SCREEN 前端的
+  `emit_one_run` 只吃 `exec_log_slice`（会带 seq/ts/level 前缀），而审查要倒的是仓里
+  的平铺记录。该函数只写主游标，不刷新 HUD 计数；屏幕工厂没起来时返回 `false`，
+  脚本前端据此把该端口降级为不打印。
 - 倒完调用 `kthread_sleep(review_wait_ms * 1000)`（单位 µs；kshell 是普通 kthread，
   可以睡眠）。`review_wait_ms` 消费端夹到合理上限（建议 ≤ 600000 = 10 分钟）。
 - **审查不覆盖 flush 结果**（已拍板）：flush 在审查之后执行，flush / umount 的结果
@@ -660,9 +673,12 @@ enum class kshell_v2_frontend_id_t : uint8_t {
 ```
 
 - 脚本是纯测试资产，放 kernel 仓 `scripts/kshell/`（不是机器专属数据，符合 §7.8）。
-- 新增/修改脚本需要重建 `initramfs.img`。当前没有"只改 initramfs 内一个文件"的
-  宿主工具；CI 换脚本先走重建。❓ 是否需要像 `initramfs_patch_bootcfg.py` 那样的
-  通用 repack 工具，待定。
+- 新增/修改脚本**不一定要重建整个 initramfs**：`Tools/kshell-ci/initramfs_patch_bootcfg.py`
+  已经能在 initramfs 副本上改 `/boot.cfg.blob` 的键；换脚本仍需要重新打包
+  （工具只补 boot.cfg，不换文件）。❓ 通用 repack 工具（换任意文件的字节）仍待定。
+- 打包示例：`scripts/kshell/smoke.txt` → `/scripts/smoke.txt`（§9.2 的默认脚本）。
+- 跑测入口：`Tools/kshell-ci/run-script.sh --mode tcg|kvm`（stock QEMU，不需要
+  patched QEMU / gdb；判据 = 串口 `##SCRIPT_DONE##` + 计数全 0，退出码 0/1/2）。
 
 ### 9.2 CI 路径（KVM / TCG 同款）
 
@@ -701,17 +717,18 @@ kshell.script.finish=RESET        # 默认值，写出来只是自证
 
 ## 10. 建议的 commit 切分
 
-| # | 内容 | 说明 |
+| # | 内容 | 状态 |
 |---|---|---|
-| 1 | `boot_cfg`: 新增 5 键 + `kshell.frontend` 值域到 4 | 纯配置层，前端还没接 |
-| 2 | `kshell_v2`: ABI 加 `position` / `on_end` + 插桩点 + 唯一出口 + `run_line` | 纯核心，现有前端零行为变化 |
-| 3 | `kshell_v2_script`: 游标 + 行读取 + 内存仓 + 单端口镜像 | 主体 |
-| 4 | 接线：enum / 工厂 / 选择链；`initramfs_config.json` + 示例脚本 | 可跑通，默认仍 `3` |
-| 5 | 默认前端切到 `4` + 随镜像打包默认脚本 + 文档标"边缘化 magic-bp" | §8.1 第二步；**独立 commit**，不与功能混 |
-| 6 | 文档定稿（本文转 spec）+ CI 入口改走 SCRIPT | 编译+测试+冷却后 |
+| 1 | `boot_cfg`: 新增 5 键 + `kshell.frontend` 值域到 4 | ✅ `13fce24` |
+| 2 | `kshell_v2`: ABI 加 `position` / `on_end` + 插桩点 + 唯一出口 + `run_line` | ✅ `60ee61b` |
+| 3 | `kshell_v2_script`: 游标 + 行读取 + 内存仓 + 单端口镜像 + 选择链接线 | ✅ `7bb9643`（TCG/KVM 各跑通一轮） |
+| 4 | `initramfs_config.json` + `scripts/kshell/smoke.txt` + `Tools/kshell-ci/run-script.sh` | ✅ `b497a9f`（stock QEMU TCG/KVM 皆 OK） |
+| 5 | 默认前端切到 `4` + 随镜像打包默认脚本 + 文档标"边缘化 magic-bp" | ⏳ §8.1 第二步；**独立 commit**，不与功能混 |
+| 6 | 文档定稿（本文转 spec）+ CI 入口改走 SCRIPT | ⏳ 编译+测试+冷却后 |
 
-每一跳都必须能过 g++ 编译（§7.4）。第 1、2 跳未跑 TCG 需要在 message 里写明原因。
-第 4 跳完成后**先跑 KVM 与 TCG 各一轮**，判绿再进第 5 跳（§8.1 转正前提）。
+每一跳都必须能过 g++ 编译（§7.4）。第 4 跳的判绿结果见 commit message（两轮都是
+`status=OK lines=16 cmds=7 failed=0 unknown=0`）。第 5 跳仍需 KVM/TCG 各再跑一轮
+**默认配置**（不后补任何键）后才算转正完成。
 
 ---
 
@@ -720,10 +737,13 @@ kshell.script.finish=RESET        # 默认值，写出来只是自证
 > 已拍板（2026-11-25，移出本节）：`review` **不覆盖** flush 结果；内存仓上限
 > **不做成旋钮**；ABORT **照常 RESET**；真机 **不允许 `NONE`**（强制改判 `RESET`）。
 
+> 已落地（2026-11-25）：回调名定为 `position` / `on_end`；收尾入口定为
+> `kshell_v2::run_line()`；逐条 `##SCRIPT_FAIL` 标记**不做**（失败信息已由
+> 插桩记录 + `##SCRIPT_DONE##` 的计数覆盖，再加一条标记只增加串口噪声）。
+
 1. 是否提供"审查期间按键取消复位"的口子（当前不做）。
-2. `on_end` / `position` 的最终字段名。
-3. 收尾命令的公开入口命名：`run_line` / `execute_line` / `feed_line`。
-4. 是否需要 `##SCRIPT_FAIL:<pos>:<reason>##` 逐条失败标记（当前只汇总进 DONE）。
+2. §8.1 第二步的具体形态：默认脚本内容是什么（`smoke.txt` 太吵，真机默认脚本
+   应该更安静或直接空脚本？空脚本 = 立刻 flush+reset，是不是更好？）。
 
 ---
 
