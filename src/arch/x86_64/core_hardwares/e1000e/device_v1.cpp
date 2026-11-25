@@ -24,8 +24,13 @@
 
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
-#include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // TCTL / RCTL / TIPG 位
+#include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // TCTL / RCTL / TIPG / ICR 位
 #include "arch/x86_64/PCIe/pcie_type0_bars.h"
+#include "arch/x86_64/cpuid_intel.h"                     // fast_get_processor_id / fast_get_x2apic_id
+#include "arch/x86_64/Interrupt_system/Interrupt.h"      // interrupt_token_t / TOKEN_FLAG_MASK_TOKEN_SCHEDULE
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h" // out_interrupt_vec_alloc/free
+#include "Scheduler/bq_system.h"                         // blocked_tasks_clamps_t / bq_flush_pending
+#include "Scheduler/kthread_abi.h"                       // block_if_equal_slot
 #include "ktime.h"                                       // get_microsecond_stamp
 #include "memory/AddresSpace.h"                          // Kspace_pinterval_alloc_and_map / unmap / kernel_va_to_phys_contiguous
 #include "memory/FreePagesAllocator.h"                   // FreePagesAllocator
@@ -55,8 +60,17 @@ constexpr uint64_t kMinBarBytes = 0x4000;
 
 // ── 有界等待（只是上界，不是定时器）──────────────────────────────
 constexpr uint64_t kDrainTimeoutUs = 10'000;    // offline：等在飞 DMA 停
-constexpr uint64_t kWaitPollUs     = 50;        // tx_wait_on 的轮询粒度
-constexpr uint64_t kWaitTimeoutUs  = 2'000'000; // tx_wait_on 的总上界（2 s）
+constexpr uint64_t kIsrDrainTimeoutUs = 5'000;  // offline：等 in-flight ISR 退出
+
+// ── MSI 能力链（PCI 配置空间）────────────────────────────────────
+constexpr uint16_t kOffCapPointer = 0x34;
+constexpr uint8_t  kCapIdMsi   = 0x05;
+constexpr uint8_t  kCapIdMsix  = 0x11;
+constexpr uint32_t kCapWalkMax = 48;             // 防御坏链（规范上限 48 跳）
+constexpr uint16_t kMsiCtrlEnable = 0x0001u;     // Message Control.Enable
+constexpr uint16_t kMsixCtrlEnable = 0x8000u;    // Message Control.Enable
+constexpr uint16_t kMsiCtrl64Bit  = 0x0080u;     // Message Control.64-bit capable
+constexpr uint16_t kMsiCtrlPerVecMask = 0x0100u; // Message Control.per-vector mask
 
 /// 所有「写完立刻回读校验」的路径都过它：读一个与写无关的寄存器（STATUS）。
 inline uint32_t mmio_read32(volatile uint8_t* base, uint32_t off)
@@ -120,7 +134,18 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
       icr_at_probe_(0),
       tctl_at_probe_(0),
       rctl_at_probe_(0),
-      tx_queue_id_(0)
+      tx_queue_id_(0),
+      msi_cap_off_(0),
+      msi_vector_(0xFF),
+      msi_cpu_id_(0),
+      msi_x2apic_id_(0),
+      msi_ctrl_at_probe_(0),
+      msix_ctrl_at_probe_(0),
+      ims_at_probe_(0),
+      ims_armed_(0),
+      msi_enabled_(false),
+      msix_enable_cleared_(false),
+      isr_inflight_(0)
 {
     // `bitmap_base` 没有构造函数：必须显式 enable 才有自指针。
     // TX_complex_t / stats_t 是值初始化（上面的初始化列表只覆盖标量；
@@ -307,6 +332,18 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     if (regs_ == nullptr || phase_ < phase_t::quiesced)
         return SRC_LOC();
 
+    // 上一轮 teardown 若因「ISR 仍在飞」保留了环（teardown_isr_busy），
+    // 这里补收：probe 是单线程路径，进入本函数前 isr_teardown 已经等过
+    // in-flight，若仍不为 0 就不要再分配第二张环（宁可失败，不双开）。
+    if (TX.ring_pa != 0) {
+        if (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0)
+            return SRC_LOC();
+        (void)FreePagesAllocator::free(
+            TX.ring_pa, uint64_t(tx_desc_count) * sizeof(desc::tx));
+        TX.ring_pa = 0;
+        TX.ring = nullptr;
+    }
+
     const uint64_t ring_bytes = uint64_t(tx_desc_count) * sizeof(desc::tx);
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
@@ -426,8 +463,259 @@ loc_code_t e1000e_device_v1_t::probe()
         return SRC_LOC();
     }
 
+    // TX 环已在跑；最后一步才是把中断面接上。失败时 isr_setup 自己回滚
+    // 已申请的向量，这里再把 TX 拆掉——不留「TCTL.EN=1 但中断关着」的
+    // 半上线状态给下一次 probe 猜。
+    //
+    // 先离开 tx_ready 再拆：万一有等待者（probe 失败路径理论上不该有），
+    // 它被 tx_teardown 唤醒后看到的是 failed，会返回 SRC_LOC() 而不是
+    // 把「被放弃」当「已完成」。
+    if (isr_setup() != 0) {
+        phase_ = phase_t::failed;
+        isr_teardown();
+        tx_teardown();
+        return SRC_LOC();
+    }
+
+    phase_ = phase_t::tx_ready;
     return 0;
 }
+
+// ════════════════════════════════════════════════════════════════
+// 中断面（第二跳：MSI 单向量，只放 TXDW）
+// ════════════════════════════════════════════════════════════════
+
+uint8_t e1000e_device_v1_t::find_capability(uint8_t cap_id) const
+{
+    // Status.CapList（bit 4）为 0 时 0x34 不是能力链头；此时直接判「没有」，
+    // 不拿 0x34 里的任意字节当偏移去读（坏链会读到 BAR/命令寄存器）。
+    const uint16_t status = pcie_cfg::read16(bdf_, 0x06);
+    if ((status & 0x0010u) == 0)
+        return 0;
+
+    uint8_t off = (uint8_t)(pcie_cfg::read8(bdf_, kOffCapPointer) & 0xFCu);
+    for (uint32_t hop = 0; hop < kCapWalkMax; ++hop) {
+        if (off < 0x40)
+            return 0;                      // 0 或指向标准头 = 链尾
+        const uint8_t id = pcie_cfg::read8(bdf_, off);
+        if (id == cap_id)
+            return off;
+
+        const uint8_t next = (uint8_t)(pcie_cfg::read8(bdf_, (uint16_t)(off + 1)) & 0xFCu);
+        if (next == 0 || next <= off)
+            return 0;                      // 链尾或环
+        off = next;
+    }
+    return 0;                              // 超长链按「没有」处理
+}
+
+loc_code_t e1000e_device_v1_t::isr_setup()
+{
+    if (regs_ == nullptr)
+        return SRC_LOC();
+
+    msi_cap_off_ = find_capability(kCapIdMsi);
+    if (msi_cap_off_ == 0)
+        return SRC_LOC();                  // 本跳不做 legacy INTx 回退
+
+    const uint8_t msix_off = find_capability(kCapIdMsix);
+    ims_at_probe_ = read_reg(regs::IMS);
+
+    // ── ① MSI-X 防御：Enable=1 时硬件不会走 MSI ─────────────────
+    // 只清 Enable，不动 FunctionMask/表项：我们既不启用也不拆除别人留下的
+    // MSI-X 管线，只把「会吞掉 MSI」的总闸关掉，并把原值记进现场证据。
+    if (msix_off != 0) {
+        const uint16_t mc = pcie_cfg::read16(bdf_, (uint16_t)(msix_off + 2));
+        msix_ctrl_at_probe_ = mc;
+        if ((mc & kMsixCtrlEnable) != 0) {
+            if (!pcie_cfg::write16(bdf_, (uint16_t)(msix_off + 2),
+                                   (uint16_t)(mc & ~kMsixCtrlEnable)))
+                return SRC_LOC();
+            if ((pcie_cfg::read16(bdf_, (uint16_t)(msix_off + 2)) & kMsixCtrlEnable) != 0)
+                return SRC_LOC();
+            msix_enable_cleared_ = true;
+        }
+    }
+
+    // ── ② 关闭投递、取 MSI 控制寄存器、清残留原因 ───────────────
+    write_reg(regs::IMC, 0xFFFFFFFFu);
+    (void)read_reg(regs::ICR);
+
+    const uint16_t ctrl = pcie_cfg::read16(bdf_, (uint16_t)(msi_cap_off_ + 2));
+    msi_ctrl_at_probe_ = ctrl;
+    if ((ctrl & kMsiCtrlEnable) != 0) {
+        // 上游已启用 MSI：先关，再按我们的地址/数据重编程。
+        if (!pcie_cfg::write16(bdf_, (uint16_t)(msi_cap_off_ + 2),
+                               (uint16_t)(ctrl & ~kMsiCtrlEnable)))
+            return SRC_LOC();
+    }
+    const bool addr64 = (ctrl & kMsiCtrl64Bit) != 0;
+
+    // ── ③ 申请向量（当前 CPU；ISR 就在这个 CPU 上跑）────────────
+    msi_cpu_id_    = fast_get_processor_id();
+    msi_x2apic_id_ = fast_get_x2apic_id();
+
+    interrupt_token_t token{};
+    token.token_private = (__uint128_t)(uint64_t)this;
+    token.flags         = 0;
+    token.func          = e1000e_v1_tx_isr;
+
+    KURD_t kurd{};
+    const uint8_t vec = out_interrupt_vec_alloc(&token, msi_cpu_id_, &kurd);
+    if (vec < 32 || error_kurd(kurd))
+        return SRC_LOC();
+    msi_vector_ = vec;
+
+    // ── ④ 编程 Message Address / Data（Enable 仍为 0）───────────
+    const uint32_t addr  = 0xFEE00000u | ((msi_x2apic_id_ & 0xFFu) << 12);
+    const uint32_t upper = msi_x2apic_id_ & ~0xFFu;
+
+    if (!pcie_cfg::write_msi32(bdf_, (uint16_t)(msi_cap_off_ + 4), addr)) {
+        isr_teardown();
+        return SRC_LOC();
+    }
+
+    uint16_t data_off = 0;
+    if (addr64) {
+        if (!pcie_cfg::write_msi32(bdf_, (uint16_t)(msi_cap_off_ + 8), upper)) {
+            isr_teardown();
+            return SRC_LOC();
+        }
+        data_off = (uint16_t)(msi_cap_off_ + 12);
+    } else {
+        // 32 位地址布局承载不了 x2APIC ID > 255；82574 的 MSI 是 64 位能力，
+        // 走到这里说明设备/平台组合超出本跳假设，显式失败而不是写错目标。
+        if (upper != 0) {
+            isr_teardown();
+            return SRC_LOC();
+        }
+        data_off = (uint16_t)(msi_cap_off_ + 8);
+    }
+
+    if (!pcie_cfg::write_msi16(bdf_, data_off, (uint16_t)vec)) {
+        isr_teardown();
+        return SRC_LOC();
+    }
+
+    // per-vector mask 能力存在时，Mask 寄存器必须先清 0，否则消息被吞。
+    if ((ctrl & kMsiCtrlPerVecMask) != 0) {
+        const uint16_t mask_off = addr64 ? (uint16_t)(msi_cap_off_ + 16)
+                                         : (uint16_t)(msi_cap_off_ + 12);
+        if (!pcie_cfg::write_msi32(bdf_, mask_off, 0)) {
+            isr_teardown();
+            return SRC_LOC();
+        }
+    }
+
+    // ── ⑤ 先定原因掩码，最后开总闸 ─────────────────────────────
+    // 顺序不能反：MSI Enable=1 之后、IMS 还没定好之前，任何已置起的 ICR 位
+    // 都可能立刻投递一发「上一任的原因」。
+    ims_armed_ = cbits::icr::TXDW;
+    write_reg(regs::IMS, ims_armed_);
+    if ((read_reg(regs::IMS) & ims_armed_) != ims_armed_) {
+        isr_teardown();
+        return SRC_LOC();
+    }
+
+    const uint16_t new_ctrl = (uint16_t)((ctrl & ~0x0070u) | kMsiCtrlEnable);
+    if (!pcie_cfg::write16(bdf_, (uint16_t)(msi_cap_off_ + 2), new_ctrl)) {
+        isr_teardown();
+        return SRC_LOC();
+    }
+    if ((pcie_cfg::read16(bdf_, (uint16_t)(msi_cap_off_ + 2)) & kMsiCtrlEnable) == 0) {
+        isr_teardown();
+        return SRC_LOC();
+    }
+
+    msi_enabled_ = true;
+    return 0;
+}
+
+void e1000e_device_v1_t::isr_teardown()
+{
+    // ① 先断投递：芯片侧原因掩码全清（IMS 没有赋值语义，必须走 IMC）。
+    if (regs_ != nullptr) {
+        write_reg(regs::IMC, 0xFFFFFFFFu);
+        flush_mmio();
+    }
+
+    // ② 再关配置空间总闸。
+    if (msi_cap_off_ != 0) {
+        const uint16_t ctrl = pcie_cfg::read16(bdf_, (uint16_t)(msi_cap_off_ + 2));
+        if ((ctrl & kMsiCtrlEnable) != 0) {
+            (void)pcie_cfg::write16(bdf_, (uint16_t)(msi_cap_off_ + 2),
+                                    (uint16_t)(ctrl & ~kMsiCtrlEnable));
+        }
+    }
+    msi_enabled_ = false;
+
+    // ③ 等已经进入 ISR 的那一发退出。**不能持 TX_lock 等**：ISR 自己会拿它。
+    const uint64_t deadline = ktime::get_microsecond_stamp() + kIsrDrainTimeoutUs;
+    while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
+           ktime::get_microsecond_stamp() < deadline) {
+        ktime::microsecond_polling(10);
+    }
+
+    // ④ 最后归还向量：此后 demux 不再把任何消息送进本对象。
+    if (msi_vector_ != 0xFF) {
+        (void)out_interrupt_vec_free(msi_vector_, msi_cpu_id_);
+        msi_vector_ = 0xFF;
+    }
+    ims_armed_ = 0;
+}
+
+uint64_t e1000e_device_v1_t::on_interrupt()
+{
+    __atomic_add_fetch(&isr_inflight_, 1u, __ATOMIC_ACQ_REL);
+
+    uint64_t ret = 0;
+    const uint32_t icr = read_reg(regs::ICR);   // 读 = 应答 + 取原因（不可重复）
+    __atomic_add_fetch(&stats_.isr_entries, 1ull, __ATOMIC_RELAXED);
+
+    if (icr == 0) {
+        __atomic_add_fetch(&stats_.isr_spurious, 1ull, __ATOMIC_RELAXED);
+    } else {
+        bool woke = false;
+        if ((icr & cbits::icr::TXDW) != 0) {
+            __atomic_add_fetch(&stats_.tx_irqs, 1ull, __ATOMIC_RELAXED);
+            (void)reclaim_core(&woke);
+        }
+
+        // 本跳只启用 TXDW。别的位若被硬件置起（固件残留 / LSC / 未来业务），
+        // 只计数并从 IMS 永久摘掉，避免「读到了但没人处理」在 MSI 单向量上
+        // 反复投递成风暴。
+        const uint32_t unhandled = icr & ~(cbits::icr::TXDW | cbits::icr::INT_ASSERTED);
+        if (unhandled != 0) {
+            __atomic_add_fetch(&stats_.isr_unhandled, 1ull, __ATOMIC_RELAXED);
+            write_reg(regs::IMC, unhandled);
+        }
+
+        if (woke)
+            ret |= TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
+    }
+
+    // 上游若开着 CTRL_EXT.IAME，读 ICR 会把 IMS 整体掩掉；这里无条件重写
+    // 本对象的 arm 掩码（IMS 只置位，重复写是幂等的）。
+    if (ims_armed_ != 0)
+        write_reg(regs::IMS, ims_armed_);
+
+    __atomic_sub_fetch(&isr_inflight_, 1u, __ATOMIC_ACQ_REL);
+    return ret;
+}
+
+uint64_t e1000e_v1_tx_isr(interrupt_token_t* token)
+{
+    if (token == nullptr)
+        return 0;
+    auto* dev = reinterpret_cast<e1000e_device_v1_t*>((uint64_t)token->token_private);
+    if (dev == nullptr)
+        return 0;
+    return dev->on_interrupt();
+}
+
+// ════════════════════════════════════════════════════════════════
+// offline / tx_teardown
+// ════════════════════════════════════════════════════════════════
 
 void e1000e_device_v1_t::tx_teardown()
 {
@@ -445,37 +733,48 @@ void e1000e_device_v1_t::tx_teardown()
         ktime::microsecond_polling(50);
     }
 
-    // ③ 放弃所有在飞批次：清 handle、++generation、唤醒等待者。
-    //    本跳的等待是轮询（wait_slots 恒空），所以这里只做记账；将来挂
-    //    block_if_equal_slot 时，唤醒指针的收集要照头文件的锁序办。
+    // ③ 放弃所有在飞批次：清 handle、++generation、**取走等待者并唤醒**。
+    //    锁内只搬 task*，出锁后才 bq_flush_pending（锁序 TX_lock > task_lock）。
     {
-        spinlock_interrupt_about_guard g(TX.TX_lock);
-        uint16_t idx = TX.next_to_clean;
-        uint32_t guard = 0;
-        while (idx != TX.next_to_use && guard++ < tx_desc_count) {
-            const uint16_t tail = TX.batch_last_slot[idx];
-            if (tail < tx_desc_count)
-                ++TX.slot_generation[tail];
-            if (tail < tx_desc_count)
-                TX.block_tokens[tail] = token_none;
-
-            // 整批清位图（从 idx 走到 tail）
-            uint16_t cur = idx;
-            for (uint32_t n = 0; n <= tx_desc_count; ++n) {
-                TX.flying_slots[cur] = false;
-                if (cur == tail)
+        blocked_tasks_clamps_t clamp;
+        clamp.batch_count = 0;
+        {
+            spinlock_interrupt_about_guard g(TX.TX_lock);
+            uint16_t idx = TX.next_to_clean;
+            uint32_t walked = 0;
+            while (idx != TX.next_to_use && walked++ < tx_desc_count) {
+                const uint16_t tail = TX.batch_last_slot[idx];
+                if (tail >= tx_desc_count)
                     break;
-                cur = next_index(cur);
+
+                uint16_t cur = idx;
+                for (uint32_t n = 0; n <= tx_desc_count; ++n) {
+                    TX.flying_slots[cur] = false;
+                    if (cur == tail)
+                        break;
+                    cur = next_index(cur);
+                }
+
+                ++TX.slot_generation[tail];
+                task* waiter = TX.wait_slots[tail];
+                TX.wait_slots[tail] = nullptr;
+                TX.block_tokens[tail] = token_none;
+                if (waiter != nullptr && clamp.batch_count <
+                        (uint8_t)(sizeof(clamp.arr) / sizeof(task*))) {
+                    clamp.arr[clamp.batch_count++] = waiter;
+                }
+                idx = next_index(tail);
             }
-            idx = next_index(tail);
+            TX.next_to_use = 0;
+            TX.next_to_clean = 0;
+            TX.free_slots = tx_desc_count - 1;
+            for (uint16_t i = 0; i < tx_desc_count; ++i) {
+                TX.batch_last_slot[i] = 0;
+                TX.block_tokens[i] = token_none;
+            }
         }
-        TX.next_to_use = 0;
-        TX.next_to_clean = 0;
-        TX.free_slots = tx_desc_count - 1;
-        for (uint16_t i = 0; i < tx_desc_count; ++i) {
-            TX.batch_last_slot[i] = 0;
-            TX.block_tokens[i] = token_none;
-        }
+        if (clamp.batch_count != 0)
+            bq_flush_pending(&clamp);
     }
 
     // ④ 零化环寄存器并回读；不通过 → 隔离区兜底后再释放原环。
@@ -508,16 +807,24 @@ void e1000e_device_v1_t::tx_teardown()
         }
     }
 
-    // ⑤ 失引之后才 free。
-    if (TX.ring_pa != 0) {
-        const KURD_t kurd = FreePagesAllocator::free(
-            TX.ring_pa, uint64_t(tx_desc_count) * sizeof(desc::tx));
-        (void)kurd;   // 失败也只是泄漏一页；不在这里 panic
+    // ⑤ 失引之后才 free；但若仍有 ISR 在飞（isr_teardown 的有界等待没等到），
+    //    **不释放**环，宁可泄漏一页也不让 ISR 读已释放内存。
+    const uint32_t inflight = __atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE);
+    if (inflight == 0) {
+        if (TX.ring_pa != 0) {
+            const KURD_t kurd = FreePagesAllocator::free(
+                TX.ring_pa, uint64_t(tx_desc_count) * sizeof(desc::tx));
+            (void)kurd;   // 失败也只是泄漏一页；不在这里 panic
+        }
+        TX.ring_pa = 0;
+        TX.ring = nullptr;
+        TX.free_slots = 0;
+        TX.flying_slots.disable();
+    } else {
+        ++stats_.teardown_isr_busy;
+        // 环指针保留：对象下一次 probe 会先 offline() 再重新分配，届时
+        // isr_inflight 必然已归零；若仍不归零，重复 offline 只会再记一次。
     }
-    TX.ring_pa = 0;
-    TX.ring = nullptr;
-    TX.free_slots = 0;
-    TX.flying_slots.disable();
 }
 
 loc_code_t e1000e_device_v1_t::offline()
@@ -525,12 +832,19 @@ loc_code_t e1000e_device_v1_t::offline()
     if (regs_ == nullptr)
         return 0;                        // 从未 locate：本来就是离线
 
-    if (phase_ == phase_t::tx_ready)
-        tx_teardown();
-    else
-        (void)quiesce();                 // located / failed：同样要做到静默
+    // 先断中断，再拆环：ISR 是唯一会碰环的异步上下文。
+    isr_teardown();
 
-    phase_ = phase_t::quiesced;
+    if (phase_ == phase_t::tx_ready) {
+        // **先离开 tx_ready，再唤醒被放弃的等待者**：tx_teardown 会翻谓词
+        // 并 bq_flush_pending，等待者醒来时必须在锁内看到 quiesced，才能
+        // 把「被 offline 放弃」判成 SRC_LOC() 而不是成功。
+        phase_ = phase_t::quiesced;
+        tx_teardown();
+    } else {
+        (void)quiesce();                 // located / failed：同样要做到静默
+        phase_ = phase_t::quiesced;
+    }
     return 0;
 }
 
@@ -624,59 +938,106 @@ loc_code_t e1000e_device_v1_t::send_frame_async(mac_frame_descriptors_t* desc_ar
     return 0;
 }
 
-uint16_t e1000e_device_v1_t::tx_reclaim()
+uint16_t e1000e_device_v1_t::reclaim_core(bool* woke_out)
 {
-    spinlock_interrupt_about_guard g(TX.TX_lock);
+    if (woke_out != nullptr)
+        *woke_out = false;
 
     if (phase_ < phase_t::tx_ready || TX.ring == nullptr)
         return 0;
 
+    constexpr uint8_t clamp_cap =
+        (uint8_t)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
+    blocked_tasks_clamps_t clamp;
     uint16_t reclaimed = 0;
 
-    while (TX.next_to_clean != TX.next_to_use) {
-        const uint16_t head = TX.next_to_clean;
-        const uint16_t tail = TX.batch_last_slot[head];
-        if (tail >= tx_desc_count)
+    // 一次可能完成很多批；clamp 只有 64 格，装满就先出锁冲刷再回来。
+    // 谓词翻掉之后是重入安全的（等待者槽已被取走），不会重复唤醒。
+    for (;;) {
+        bool clamp_full = false;
+        bool stalled = false;
+
+        {
+            spinlock_interrupt_about_guard g(TX.TX_lock);
+            clamp.batch_count = 0;
+
+            while (TX.next_to_clean != TX.next_to_use) {
+                const uint16_t head = TX.next_to_clean;
+                const uint16_t tail = TX.batch_last_slot[head];
+                if (tail >= tx_desc_count) {
+                    stalled = true;
+                    break;
+                }
+
+                // 中间帧永远没有 DD：只看批尾槽。
+                const uint8_t st = TX.ring[tail].upper.fields.status;
+                if ((st & dbits::txd_stat::DD) == 0) {
+                    ++stats_.tx_stuck_polls;
+                    stalled = true;
+                    break;
+                }
+
+                const uint64_t done_handle = TX.block_tokens[tail];
+                if ((st & (dbits::txd_stat::EC | dbits::txd_stat::LC | dbits::txd_stat::TU)) != 0)
+                    ++stats_.bad_status_slots;
+
+                // 整批释放：位图逐槽清，批尾槽的 handle 清掉并推进 generation。
+                uint16_t cur = head;
+                for (uint32_t n = 0; n <= tx_desc_count; ++n) {
+                    TX.flying_slots[cur] = false;
+                    ++TX.free_slots;
+                    ++reclaimed;
+                    if (cur == tail)
+                        break;
+                    cur = next_index(cur);
+                }
+
+                ++TX.slot_generation[tail];
+                TX.block_tokens[tail] = token_none;
+
+                // 锁内只「取走」等待者，唤醒放到出锁之后。
+                task* waiter = TX.wait_slots[tail];
+                TX.wait_slots[tail] = nullptr;
+                if (waiter != nullptr && clamp.batch_count < clamp_cap)
+                    clamp.arr[clamp.batch_count++] = waiter;
+
+                if (done_handle != token_none) {
+                    stats_.last_completed_handle = done_handle;
+                    ++stats_.batches_completed;
+                    stats_.frames_completed +=
+                        static_cast<uint64_t>((tail + tx_desc_count - head) % tx_desc_count) + 1;
+                }
+                stats_.reclaimed_slots +=
+                    static_cast<uint64_t>((tail + tx_desc_count - head) % tx_desc_count) + 1;
+
+                TX.next_to_clean = next_index(tail);
+
+                if (clamp.batch_count == clamp_cap) {
+                    clamp_full = (TX.next_to_clean != TX.next_to_use);
+                    break;
+                }
+            }
+        }
+
+        if (clamp.batch_count != 0) {
+            bq_flush_pending(&clamp);
+            if (woke_out != nullptr)
+                *woke_out = true;
+        }
+
+        if (stalled || !clamp_full)
             break;
-
-        // 中间帧永远没有 DD：只看批尾槽。
-        const uint8_t st = TX.ring[tail].upper.fields.status;
-        if ((st & dbits::txd_stat::DD) == 0) {
-            ++stats_.tx_stuck_polls;
-            break;
-        }
-
-        const uint64_t done_handle = TX.block_tokens[tail];
-        if ((st & (dbits::txd_stat::EC | dbits::txd_stat::LC | dbits::txd_stat::TU)) != 0)
-            ++stats_.bad_status_slots;
-
-        // 整批释放：位图逐槽清，批尾槽的 handle 清掉并推进 generation。
-        uint16_t cur = head;
-        for (uint32_t n = 0; n <= tx_desc_count; ++n) {
-            TX.flying_slots[cur] = false;
-            ++TX.free_slots;
-            ++reclaimed;
-            if (cur == tail)
-                break;
-            cur = next_index(cur);
-        }
-
-        ++TX.slot_generation[tail];
-        TX.block_tokens[tail] = token_none;
-        if (done_handle != token_none) {
-            stats_.last_completed_handle = done_handle;
-            ++stats_.batches_completed;
-            stats_.frames_completed +=
-                static_cast<uint64_t>((tail + tx_desc_count - head) % tx_desc_count) + 1;
-        }
-        stats_.reclaimed_slots +=
-            static_cast<uint64_t>((tail + tx_desc_count - head) % tx_desc_count) + 1;
-
-        // 批尾槽之后还有一槽留空吗？没有：本轮回收把 [head, tail] 全部还回。
-        TX.next_to_clean = next_index(tail);
     }
 
     return reclaimed;
+}
+
+uint16_t e1000e_device_v1_t::tx_reclaim()
+{
+    bool woke = false;
+    const uint16_t n = reclaim_core(&woke);
+    (void)woke;   // 唤醒已在 reclaim_core 内完成
+    return n;
 }
 
 loc_code_t e1000e_device_v1_t::tx_wait_on(uint64_t wait_token)
@@ -692,32 +1053,48 @@ loc_code_t e1000e_device_v1_t::tx_wait_on(uint64_t wait_token)
     // 参数错误：不要把 SRC_LOC() 当「未完成」去重试。
     if (slot >= tx_desc_count || qid != tx_queue_id_ || gen == 0)
         return SRC_LOC();
-    if (phase_ < phase_t::tx_ready || regs_ == nullptr)
-        return SRC_LOC();
 
-    const uint64_t deadline = ktime::get_microsecond_stamp() + kWaitTimeoutUs;
+    ++stats_.wait_calls;
+    bool first_probe = true;
 
-    // 本跳是**轮询版**等待：不挂 wait_slots、不进 block 系列。谓词与将来
-    // 阻塞版完全一致（block_tokens[批尾] == 我的 handle），换成阻塞时
-    // 只需要把循环体换成一个 block_if_equal_slot，不改 handle 语义。
     for (;;) {
-        bool done = false;
+        // 先锁内判一次谓词：批次可能在 send 之后、wait 之前就完成了。
         {
             spinlock_interrupt_about_guard g(TX.TX_lock);
-            // 槽里已经不是这个 handle = 本批已完成（或更早的批次早已完成）。
-            // generation 让「同槽后来的新批次」必然不等于本 handle。
-            done = (TX.block_tokens[slot] != wait_token);
+            if (phase_ != phase_t::tx_ready)
+                return SRC_LOC();
+            if (TX.block_tokens[slot] != wait_token) {
+                if (first_probe)
+                    ++stats_.wait_races;
+                return 0;
+            }
         }
-        if (done)
-            return 0;
+        first_probe = false;
 
-        (void)tx_reclaim();
+        ++stats_.wait_blocks;
+        // 本原语内部完成「读谓词 → set_blocked → 落槽」，与唤醒侧互斥；
+        // 返回 0 = 谓词已翻没睡，1 = 睡下后被唤醒。两种都要重判谓词。
+        (void)block_if_equal_slot(&TX.TX_lock,
+                                  &TX.wait_slots[slot],
+                                  &TX.block_tokens[slot],
+                                  wait_token,
+                                  task::event_type_t::wait_io);
 
-        if (ktime::get_microsecond_stamp() >= deadline) {
+        {
             spinlock_interrupt_about_guard g(TX.TX_lock);
-            ++stats_.tx_stuck_polls;
-            return SRC_LOC();
+            // offline() 放弃批次时也会翻谓词叫醒我们：先看 phase，避免把
+            // 「被丢弃」当成「已完成」。
+            if (phase_ != phase_t::tx_ready) {
+                ++stats_.wait_aborted;
+                return SRC_LOC();
+            }
+            if (TX.block_tokens[slot] != wait_token) {
+                ++stats_.wait_wakeups;
+                return 0;
+            }
         }
-        ktime::microsecond_polling(kWaitPollUs);
+
+        // 伪唤醒（谓词仍相等）：睡回去。正常路径不会到这里。
+        ++stats_.wait_spurious;
     }
 }

@@ -14,8 +14,23 @@
  *   · 目标：**在 QEMU 的 82574L 上跑通 `send_frame_async`** —— locâte → 静默
  *     → 分配/编程 TX 环 → `TCTL.EN=1` → 提交一批帧 → 看到 DD 回收。
  *   · 到此为止：**不做** NVM 校验、**不做** PHY 初始化、**不读** MAC 地址、
- *     **不建** RX 环、不装中断（`IMC=~0` 恒关，纯轮询）、不碰电源管理、
- *     不写任何复位位。所以本跳结束时的 `tx_ready` **不等于**全量 online。
+ *     **不建** RX 环、不碰电源管理、不写任何复位位。
+ *
+ * 第二跳（2026-11-26 设计方口径）：TX 中断面 + 真阻塞等待
+ * ------------------------------------------------------
+ *   · `probe()` 现在还会建立 **MSI（单向量，非 MSI-X）** 并把 `IMS.TXDW`
+ *     放开；`tx_wait_on()` 不再轮询，而是走 `block_if_equal_slot` 真睡，
+ *     由 ISR 里的 `tx_reclaim()` 翻谓词 + `bq_flush_pending` 唤醒。
+ *   · 本跳只启用 `TXDW` 一个原因。其余位即使被硬件置起也**不投递**；
+ *     ICR 里读到的未启用位只计数，并 `IMC` 摘掉（mask-on-fault），避免
+ *     「读到了但没人处理」变成静默丢事件。
+ *   · **没有超时出口**：`block_if_equal_slot` 只有「被唤醒」一条路。硬件
+ *     不发中断时等待者会一直睡，可观测性交给 ISR 计数与 CI；将来需要时
+ *     另立「硬件专属超时巡逻线程」，不在本跳偷偷加轮询。
+ *   · MSI-X 若被固件/init.elf 残留置了 Enable，本跳**防御性清零并记录**
+ *     （MSI-X Enable=1 时硬件不会走 MSI），否则 MSI 永远等不到消息。
+ *   · 仍然不做 RX / PHY / NVM / MAC；`tx_ready` 只代表「TX 环 + TX 中断」
+ *     可用，不是全量 online。
  *   · 真机 I219（`8086:550b` 等 PCH 家族）**门禁拒绝**：TX-only 半上线会把
  *     设备留在「TCTL 开了、PHY/NVM 没初始化」的状态，宁可显式失败。允许
  *     名单 = 82574 / 82574LA / 82583V（Linux 同一份 `e1000_82574` 代码路径，
@@ -37,8 +52,8 @@
  *   1. 满环时 `TDT == TDH` 与空环不可区分 → **永远留一个空槽**；
  *      可用槽数 = `tx_desc_count - 在飞槽数 - 1`，与 Linux `e1000_desc_unused()`
  *      的 `count + clean - use - 1` 一致。
- *   2. 不置 `IDE`，`TIDV/TADV` 保持 0：DD 在帧发完立刻写回，轮询看到的延迟
- *      只剩 poll 周期。`IDE` 延迟的是**写回本身**，不只是中断。
+ *   2. 不置 `IDE`，`TIDV/TADV` 保持 0：DD 在帧发完立刻写回，中断看到的延迟
+ *      只剩投递本身。`IDE` 延迟的是**写回本身**，不只是中断。
  *
  * 生命周期（本跳只有这四态）
  * -------------------------
@@ -68,6 +83,11 @@
 #include "util/lock.h"                                      // spinlock_cpp_t
 
 class task;   // wait_slots[]：单槽等待者（Scheduler/kthread_abi.h block_if_equal_slot）
+struct interrupt_token_t;
+
+class e1000e_device_v1_t;
+/// ISR 入口：`interrupt_token_t.func` 直接取它的地址；token_private 存 this。
+uint64_t e1000e_v1_tx_isr(interrupt_token_t* token);
 
 /**
  * 一帧的物理视图。**缓冲归调用方**：驱动不复制、不分配、不回收帧内存，
@@ -79,6 +99,8 @@ struct mac_frame_descriptors_t {
     uint16_t  len;          ///< 含 14 B 头、**不含** FCS（FCS 由硬件按 IFCS 追加）
 };
 class e1000e_device_v1_t {
+    friend uint64_t e1000e_v1_tx_isr(interrupt_token_t* token);
+
 public:
     /// 本跳能到达终点的阶段（全量 online 的 9 态在后续跳补齐）。
     enum class phase_t : uint8_t {
@@ -104,6 +126,18 @@ public:
         uint64_t bad_status_slots;  ///< 完成时见到 EC/LC/TU 的槽数（不致命，只记账）
         uint64_t tx_stuck_polls;    ///< 队头批次连续 N 轮未完成的自增计数
         uint64_t last_completed_handle;
+        // ── 第二跳：TX 中断面 / 阻塞等待 ──────────────────────────
+        uint64_t tx_irqs;           ///< ISR 里命中 ICR.TXDW 的次数
+        uint64_t isr_entries;       ///< ISR 进入次数（含空 ICR）
+        uint64_t isr_spurious;      ///< 进入但 ICR==0（假中断/共享向量）
+        uint64_t isr_unhandled;     ///< ICR 里出现未启用原因的次数（已 mask-on-fault）
+        uint64_t wait_calls;        ///< tx_wait_on 调用次数
+        uint64_t wait_blocks;       ///< 真的落槽睡下去的次数
+        uint64_t wait_wakeups;      ///< 由 ISR/offline 唤醒返回的次数
+        uint64_t wait_races;        ///< 进 tx_wait_on 时谓词已翻、直接返回的次数
+        uint64_t wait_spurious;     ///< 醒来但谓词仍相等的次数（正常恒 0）
+        uint64_t wait_aborted;      ///< 醒来发现 phase 已离开 tx_ready（offline 放弃）
+        uint64_t teardown_isr_busy; ///< teardown 时 ISR 仍在飞、跳过环释放的次数
     };
 
     // ── 构造（BDF 由调用方注入；本跳不做内部枚举）────────────────
@@ -124,30 +158,45 @@ public:
 
     // ── 生命周期 ─────────────────────────────────────────────────
     /**
-     * 定位 → 静默 → TX 环就绪。失败返回 `SRC_LOC()`，并把 `phase()` 置
-     * `failed`（已分配的资源在返回前释放，不留给下一次 probe 猜）。
+     * 定位 → 静默 → TX 环就绪 → **建立 MSI 并放开 TXDW**。失败返回
+     * `SRC_LOC()`，并把 `phase()` 置 `failed`（已分配的资源在返回前释放，
+     * 不留给下一次 probe 猜）。
      *
      * 静默序列（跨二进制残留纪律，见 e1000e_kernel_lifecycle_scope_draft §3.1）：
      *   `IMC=~0` → 读 `ICR` 清 → `TCTL.EN=0` / `RCTL.EN=0` → 零化 10 个环
      *   寄存器并回读 → 记录 `CTRL_EXT.IAME`（上游若开了它，读 ICR 会顺带
-     *   屏蔽全部中断，将来 arm 时必须成对补写 IMS）。
+     *   屏蔽全部中断，所以 ISR 每次退出都重写 `IMS`，见 `on_interrupt()`）。
+     *
+     * 中断面（第二跳）：
+     *   1. 能力链找 MSI（0x05）与 MSI-X（0x11）；MSI 必须存在，否则失败；
+     *   2. MSI-X 若 Enable=1 → 防御性清零并记录（否则 MSI 不会投递）；
+     *   3. `out_interrupt_vec_alloc()` 在当前 CPU 申请向量；
+     *   4. 按 x2APIC ID 编程 Message Address/Data，保持 Enable=0；
+     *   5. `IMC=~0` → 读 ICR 清残留 → `IMS = TXDW` → 最后置 MSI Enable；
+     *   6. 回读 Message Control 与 IMS，确认 `ENABLE=1` 且 `TXDW` 已置。
      */
     loc_code_t probe();
 
     /**
-     * 停 TX → 有界等待在飞批次 → 零化环寄存器并回读 → **回读通过后**才释放
-     * 环内存 → phase=quiesced（保留 BAR 映射）。
+     * 停中断 → 停 TX → 有界等待在飞批次 → 零化环寄存器并回读 → **回读通过后**
+     * 才释放环内存 → phase=quiesced（保留 BAR 映射）。
+     *
+     * 中断面的拆除顺序（与建立反序，任何一步失败都不提前 free 环）：
+     *   1. `IMC=~0`（先断投递）；
+     *   2. 配置空间 MSI Enable=0；
+     *   3. 有界等 ISR in-flight 计数归零（防止释放向量/销毁对象时 ISR 还在跑）；
+     *   4. `out_interrupt_vec_free()`；
+     *   5. 放弃在飞批次：清 handle、`++slot_generation[]`、**取走等待者并唤醒**。
      *
      * 回读不通过时**绝不 free**：DMA 仍可能写这块内存。本跳的兜底是
      * 「隔离区」——把环寄存器指到一段永久全零的静态区（按最大合法环长预留），
      * 再释放原环；下一次 probe 会重新分配。
      *
-     * 在飞批次的处置（有界等待仍没完成的）：按「放弃」处理——
-     * 清 handle、`++slot_generation[]`、唤醒该槽等待者。被唤醒的等待者只能
-     * 知道「这批结束了」，**拿不到「发成功了还是被丢弃了」**（v1 没有 per-batch
-     * 状态位）。所以纪律是：**offline 期间不做跨线程等待**，由调用方保证
-     * 没有别人正卡在 `tx_wait_on()` 上（kshell 单线程天然满足）。这一条
-     * 将来要补 per-batch 结果时再改，不要靠猜。
+     * 在飞批次的处置（有界等待仍没完成的）：按「放弃」处理。被唤醒的等待者
+     * 只能知道「这批结束了」，**拿不到「发成功了还是被丢弃了」**（v1 没有
+     * per-batch 状态位）；`tx_wait_on()` 醒来后先看 `phase()`，发现已离开
+     * `tx_ready` 就返回 `SRC_LOC()` 而不是假装成功。纪律仍是：**offline 期间
+     * 不做跨线程等待**（kshell 单线程天然满足）。
      */
     loc_code_t offline();
 
@@ -194,39 +243,49 @@ public:
      *
      * 为什么按批：中间帧的描述符不带 RS，**永远不会有 DD**。按槽判会永久卡住。
      *
-     * 唤醒纪律：`TX_lock` 内只翻谓词（`block_tokens[批尾]` 置 0）与取走
-     * `wait_slots[]`，出锁后才 `bq_flush_pending`（锁序 TX_lock > task_lock）。
-     * 一次回收可能完成多批，唤醒指针先收集到栈上小数组，**全部出锁后**统一
-     * 冲刷；数组满时中途冲刷一次（此时已完成批的谓词都已翻，重入安全）。
-     * 本跳由 kshell/轮询线程调用；将来 arm 中断时由 ISR 调同一个函数。
+     * 调用者：**主路径是 TX ISR**（`ICR.TXDW`）；保留公开入口是给诊断/轮询
+     * 兜底用。两个调用者走同一份 `reclaim_core()`，语义完全一致。
+     *
+     * 唤醒纪律（锁序 `TX_lock > task_lock`）：
+     *   · `TX_lock` 内只做「判 DD → 释放槽 → 翻谓词 → **取走** `wait_slots[批尾]`」，
+     *     把 task* 收进栈上 clamp；
+     *   · **出锁后**才 `bq_flush_pending()`（内部会拿 task_lock → sched_lock）；
+     *   · 一次回收可能完成多批，clamp（64 格）装满时先出锁冲刷、再回来继续。
+     *     已翻的谓词是重入安全的，不存在「冲刷期间新完成的批被漏掉」。
+     *
+     * 注意：`tx_reclaim()` 从 ISR 调用时，`bq_flush_pending()` 会在中断上下文
+     * 里做状态迁移 + 跨核入队；这是 NVMe 完成路径已验证的形状，不是新发明。
      */
     uint16_t tx_reclaim();
 
     /**
-     * 等待该 handle 对应的批次完成。
+     * 等待该 handle 对应的批次完成。**本跳是真阻塞**（调用号 9
+     * `block_if_equal_slot`），不再轮询、**没有超时出口**。
      *
-     * **本跳（第一跳）是轮询版**：不挂 `wait_slots[]`、不进 `block` 系列，
-     * 内部循环 `tx_reclaim()` + 50 µs 忙等，总上界 2 s。谓词与将来的阻塞版
-     * 完全一致（`block_tokens[批尾] == 我的 handle`），换成阻塞时只替换循环
-     * 体，不改 handle 语义。三种结果必须分清：
+     * 三种结果必须分清：
      *
-     *   · 返回 0 —— 该批次已完成。**槽已空闲**（谓词不相等，立即返回）与
-     *     「等到本批完成」同属成功，调用方不需要区分；
-     *   · 返回 0 —— handle 是更早的批次（generation 不同）而槽已复用：
-     *     你的批次早就完成了，立即返回（这正是 generation 的好处）；
+     *   · 返回 0 —— 该批次已完成。进入时谓词已翻（ISR 已经回收过）与
+     *     「睡下后被 ISR 唤醒」同属成功，调用方不需要区分；
      *   · 返回 `SRC_LOC()` —— 参数非法（槽号越界 / 队列号不属于本对象 /
-     *     generation 为 0）或本对象 phase < tx_ready；轮询版还会在 2 s 内
-     *     没等到时返回它。**不要**把它当「未完成」重试。
+     *     generation 为 0），或进入/醒来时 `phase() != tx_ready`。
+     *     **特别地：醒来后发现 phase 已离开 tx_ready，说明是 `offline()`
+     *     放弃批次把你叫醒的**——本批没有完成，不要当成功。
      *
-     * 纪律（换成阻塞版时必须遵守）：**一批只允许一个等待者**。单槽 futex
-     * 的语义是「一槽最多一个人」，第二个等待者落进去会在 trap 内 panic
-     * （记账错误，不是可恢复错误）。
+     * 谓词与锁：`block_if_equal_slot(&TX.TX_lock, &wait_slots[槽],
+     * &block_tokens[槽], handle, wait_io)`。唤醒侧在 `tx_reclaim()` /
+     * `offline()` 里翻谓词 + 取槽，出锁后再 flush。
      *
-     * 谓词与锁（阻塞版形状）：`block_if_equal_slot(&TX_lock, &wait_slots[槽],
-     * &block_tokens[槽], handle, wait_io)`；唤醒侧在 `tx_reclaim()` 里翻谓词，
-     * 出锁后再 flush。handle 里带队列号但**不带设备实例号**：v1 单设备没有
-     * 实际风险，但把它传给另一颗设备的同名对象不会被发现——调用方自己保证
-     * 来源正确。
+     * 纪律：**一批只允许一个等待者**。单槽 futex 的语义是「一槽最多一个人」，
+     * 第二个等待者落进去会在 trap 内 panic（记账错误，不是可恢复错误）。
+     *
+     * 为什么没有超时：本跳的取舍是「先证明中断真的能唤醒」。硬件挂死时
+     * 等待者会永久睡下去，可观测性由 `stats().tx_irqs / wait_blocks /
+     * wait_wakeups` 与 CI 提供；将来若需要超时，另立硬件专属的巡逻唤醒
+     * 线程，**不要**把这个函数改回轮询（否则「中断是否真的工作」又变成
+     * 不可判定的）。
+     *
+     * handle 里带队列号但**不带设备实例号**：v1 单设备没有实际风险，但把它
+     * 传给另一颗设备的同名对象不会被发现——调用方自己保证来源正确。
      */
     loc_code_t tx_wait_on(uint64_t wait_token);
     /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
@@ -254,6 +313,15 @@ public:
     uint16_t vendor_id() const { return vendor_id_; }
     e1000e_abi::device::mac_type mac_type() const { return mac_type_; }
     const stats_t& stats() const { return stats_; }
+
+    /// MSI 面观测（未建立时 vector=0xFF、cap=0、active=false）。
+    bool     msi_active() const { return msi_enabled_; }
+    uint8_t  msi_vector() const { return msi_vector_; }
+    uint8_t  msi_cap_offset() const { return msi_cap_off_; }
+    bool     msix_disabled_at_probe() const { return msix_enable_cleared_; }
+    uint32_t msi_ims_armed() const { return ims_armed_; }
+    uint16_t msix_ctrl_at_probe() const { return msix_ctrl_at_probe_; }
+    uint32_t ims_at_probe() const { return ims_at_probe_; }
 
     /**
      * 寄存器直读/直写（仅诊断与静默/回读使用；数据面走描述符）。
@@ -364,6 +432,38 @@ private:
     loc_code_t tx_setup();
     void       tx_teardown();///< tx_ready → quiesced 的内存侧（环释放、位图失能）
 
+    // ── 中断面（第二跳）──────────────────────────────────────────
+    /**
+     * 建立 MSI（单向量）并放开 `IMS.TXDW`。
+     *
+     * 调用时机：`tx_setup()` 成功之后、`phase_ = tx_ready` 之前。失败时自己
+     * 回滚（已申请的向量释放、MSI Enable 清零），调用方负责再拆 TX。
+     *
+     * 为什么先 `IMS` 后 Enable：`IMS` 只置位、不产生消息；先把「哪些原因
+     * 允许投递」定好，最后才开总闸，避免出现「总闸已开、原因掩码还是上一任
+     * 的」窗口。配置空间写 Address/Data 时 Enable 必须为 0。
+     */
+    loc_code_t isr_setup();
+
+    /**
+     * 拆除中断面（幂等）：`IMC=~0` → 清 MSI Enable → 有界等 ISR in-flight
+     * 归零 → 释放向量。**不碰** TX 环/等待者——那些归 `tx_teardown()`。
+     */
+    void isr_teardown();
+
+    /// ISR 本体（ISR 上下文）。返回 `TOKEN_FLAG_MASK_TOKEN_SCHEDULE` 表示
+    /// 本次唤醒了至少一个等待者，让 demux 做一次调度判定。
+    uint64_t on_interrupt();
+
+    /**
+     * 回收核心：返回本次回收槽数；`woke_out` 报告是否取走了等待者。
+     * 调用者不持 TX_lock（函数内部按 clamp 分段加锁/冲刷）。
+     */
+    uint16_t reclaim_core(bool* woke_out);
+
+    /// 能力链上找第一个指定 ID 的能力；返回 0 = 未找到。
+    uint8_t find_capability(uint8_t cap_id) const;
+
     /// 82574 / 82574LA / 82583V 才放行（第一跳门禁，见文件头）。
     static bool family_allowed(uint16_t device_id);
 
@@ -400,6 +500,22 @@ private:
     uint32_t rctl_at_probe_;      ///< 上游留下的 RCTL
 
     uint8_t      tx_queue_id_;   ///< 本对象使用的 TX 队列（v1 恒 0；82574 有 0/1）
+
+    // ── 中断面现场（第二跳：MSI 单向量）──────────────────────────
+    uint8_t  msi_cap_off_;        ///< MSI 能力偏移；0 = 不存在
+    uint8_t  msi_vector_;         ///< 已申请向量号；0xFF = 未申请
+    uint32_t msi_cpu_id_;         ///< out_interrupt_vec_alloc 的 processor_id
+    uint32_t msi_x2apic_id_;      ///< Message Address 里的目标 x2APIC ID
+    uint16_t msi_ctrl_at_probe_;  ///< 接管时 MSI Message Control 快照
+    uint16_t msix_ctrl_at_probe_; ///< 接管时 MSI-X Message Control（0 = 无能力）
+    uint32_t ims_at_probe_;       ///< 接管时 IMS 快照（上游放开了什么）
+    uint32_t ims_armed_;          ///< 本对象放开的 IMS 位（本跳 = TXDW）
+    bool     msi_enabled_;        ///< 配置空间 MSI Enable 是否由我们置起
+    bool     msix_enable_cleared_;///< 是否防御性清掉了残留的 MSI-X Enable
+    /// ISR 进出计数：offline 释放向量/对象销毁前要等它归零，防止在飞 ISR
+    /// 读已释放的环。ISR 与线程侧都用 __atomic 操作，不做普通读写。
+    volatile uint32_t isr_inflight_;
+
     TX_complex_t TX;
     stats_t      stats_;
 };

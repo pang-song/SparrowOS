@@ -327,7 +327,9 @@ CI 关键用例：
    属于固件共存；本文默认**不动**。
 4. **NVM 校验失败**：直接 `failed`，还是允许用本地管理地址兜底
    （仅 CI）？
-5. **中断**：确认本阶段纯轮询、`IMC=~0` 恒关？
+5. **中断**：~~确认本阶段纯轮询、`IMC=~0` 恒关？~~
+   → 2026-11-26 拍板：第二跳先做 **MSI 单向量 + `TXDW`**，见 §11；
+   RX/链路/其它原因仍关。
 6. **BAR 映射**：`offline` 保留映射（便于快速循环）是否认可？
 7. **硬静默**：panic 是否允许用 `CTRL.GIO_MASTER_DISABLE` 保证在途 DMA
    彻底停止？默认不做，只做「停 EN + 零环 + 回读」。
@@ -352,3 +354,83 @@ CI 关键用例：
 ---
 
 *本文是 draft；§9 的答案确定后，状态机与命令面才可升级为 spec。*
+
+---
+
+## 11. 第二跳（2026-11-26）：TX 中断面（MSI）与阻塞等待
+
+> 本节记录**当前 v1 实现**的真实范围；它与 §2/§3 的最终九态不冲突，
+> 只是把「中断」这一项从「推迟」改成「先做 TX 单原因的最小闭环」。
+> v1 的 phase 仍是四态 + failed，终点是 **`tx_ready`**（TX 环 + TX 中断），
+> 不是 §3.5 的全量 `online`。
+
+### 11.1 设计方拍板（2026-11-26）
+
+1. **只做 MSI（单向量），不做 MSI-X**。82574L 同时暴露两者，QEMU 模型
+   两者都有；本跳只启用 MSI。
+2. 新增 `pcie_cfg::write_msi32/16` 专用写入口：`write32` 仍只给 BAR 探测，
+   `write16` 仍只给 Command / Message Control；MSI 的 Address/Data 不允许
+   借用这两条通道。
+3. `offline` **对称归还**向量：`IMC=~0` → 清 MSI Enable → 有界等 ISR
+   in-flight 归零 → `out_interrupt_vec_free`。
+4. `tx_wait_on` **纯阻塞、无超时**（调用号 9 `block_if_equal_slot`）。
+   硬件不发中断就永久睡；将来需要时另立「硬件专属超时巡逻线程」，
+   不允许把等待改回轮询。
+5. 若固件/init.elf 残留把 MSI-X `Enable` 置了，**防御性清零并记录**
+   （只清 Enable，不拆别人的 MSI-X 表）。
+
+### 11.2 建立顺序（`probe` 的最后一段）
+
+```
+tx_setup() 成功（TCTL.EN=1、环已回读）
+  → 能力链找 MSI(0x05) / MSI-X(0x11)
+  → MSI-X Enable=1 ? 写 Message Control 清掉并记录
+  → IMC=~0；读 ICR 清残留
+  → out_interrupt_vec_alloc(当前 CPU)
+  → 编程 MSI Address（0xFEE00000 | (x2APIC[7:0]<<12)）/ Upper / Data=vector
+       · Enable 保持 0；per-vector-mask 能力时 Mask 清 0
+  → IMS = TXDW（只置位，不产生消息）
+  → 最后置 MSI Enable=1，回读确认
+```
+
+顺序纪律：**先定原因掩码，最后开总闸**。反序会出现「总闸已开、原因掩码
+还是上一任」的窗口。
+
+### 11.3 ISR 纪律
+
+1. `ICR` 读一次 = 应答 + 取原因，**不可重复**；`status/regs` 在 armed 状态下
+   **禁止**读 ICR（否则偷走 TXDW，等待者永远等不到唤醒）。
+2. 只处理 `TXDW` → `reclaim_core()`；其余位只计数并 `IMC` 摘掉
+   （mask-on-fault）。QEMU 的 TX 完成会同时置 `TXQE(0x2)`，属于「未启用位」，
+   因此每批第一次中断会看到 `unhandled=1`，这是预期。
+3. 出口无条件重写 `IMS = TXDW`：上游若开着 `CTRL_EXT.IAME`，读 ICR 会把
+   IMS 全掩掉；重写是幂等的，不依赖 IAME 当前值。
+4. 唤醒两段式：`TX_lock` 内翻谓词 + 取走 `wait_slots[]`，**出锁后**
+   `bq_flush_pending()`；clamp 满 64 先冲刷再回来继续。
+5. ISR 用 `isr_inflight_` 计数；`offline` 等它归零后才允许释放环/向量。
+
+### 11.4 等待与放弃
+
+- `tx_wait_on` 每次都真的调用 `block_if_equal_slot`（谓词已翻时由原语内部
+  返回 0，不再有「先查一次、跳过原语」的快路径）。
+- 唤醒后先看 `phase()`：已离开 `tx_ready` 说明是 `offline()` 放弃批次，
+  返回 `SRC_LOC()`，**不把「被丢弃」当「已完成」**。因此 `offline` 的顺序是
+  **先改 phase，再拆环/唤醒**。
+- 一批一个等待者（单槽 futex），第二个落槽 = 记账错误，trap 内 panic。
+
+### 11.5 验证口径（TCG + stock QEMU 82574L）
+
+- 普通 `e1000e tx` 经常在进 `tx_wait_on` 前就已完成（`races=1`），
+  证明不了唤醒；
+- `e1000e txhold <len> <n>` 是专门的验证路径：先 `IMC=TXDW` 关投递
+  （原因仍锁存在 ICR）→ send → wait 必然睡下 → 辅助线程 100 ms 后
+  `IMS=TXDW` 补发 → ISR 回收并唤醒。
+- 判据：`wait OK ... blocked=1 woke=1 tx_irqs=1`，且 `wait: blocks/wakeups`
+  同步前进；online/offline 循环后 `msi=0 vec=255`，再次 online 重新拿到向量。
+
+### 11.6 本跳明确没做
+
+- RX 环 / `RXT0` / `RXDMT0` / `RXO` / `RXSEQ` / `LSC` / `ECCER` 的业务；
+- MSI-X 表编程、多向量、多队列；
+- 超时巡逻线程、`tx_stuck_us` 的自动判死；
+- PHY / NVM / MAC / 链路。

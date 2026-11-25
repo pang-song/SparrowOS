@@ -19,7 +19,10 @@
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 #include "arch/x86_64/PCIe/pcie_config.h"
+#include "Scheduler/kthread_abi.h"               // creat_kthread / kthread_sleep
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"
+#include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"  // ICR/IMS 位
+#include "arch/x86_64/cpuid_intel.h"             // fast_get_processor_id
 #include "log/exec_log_slice.h"
 #include "log/printk.h"
 #include "memory/FreePagesAllocator.h"
@@ -205,6 +208,110 @@ bool ensure_frame_buffer(uint16_t len)
     return true;
 }
 
+// ── 测试脚手架：延迟放行线程（只为证明「等待者真的被 ISR 唤醒」）────
+//
+// 为什么需要它：TX 完成通常在 send 返回后极短时间内就到达（QEMU 用 0-delay
+// 定时器投递延迟原因），kshell 往往还没来得及进 tx_wait_on 就看到谓词已翻，
+// 于是走「没睡、直接返回」的快路径——那证明不了唤醒。
+//
+// 做法：先 `IMC=TXDW` 把投递关掉（原因仍会锁存在 ICR），再 send + wait，
+// 主线程必然真的睡下去；辅助线程睡 100 ms 后写 `IMS=TXDW`，硬件立刻把已
+// 锁存的 TXDW 补发成一条 MSI，ISR 回收并唤醒。这条路径与生产路径用的是
+// 同一套 ISR / 谓词 / 唤醒代码，只是人为把「中断晚于 wait」放大。
+constexpr uint64_t kHoldReleaseMs   = 100;
+constexpr uint64_t kHoldReleaseUs   = kHoldReleaseMs * 1000;
+uint64_t g_hold_released = 0;
+
+KURD_t hold_release_entry(void*)
+{
+    kthread_sleep(kHoldReleaseUs);
+    if (g_dev != nullptr && g_dev->msi_active()) {
+        // IMS 只置位；ICR 里已锁存的 TXDW 会在这次置位时立刻投递。
+        // 先记账再放行：等待者可能在 write_reg 返回前就被 ISR 唤醒。
+        __atomic_add_fetch(&g_hold_released, 1ull, __ATOMIC_RELAXED);
+        g_dev->write_reg(regs::IMS, e1000e_abi::bits::icr::TXDW);
+    }
+    return KURD_t{};
+}
+
+KURD_t submit_and_wait(exec_log_slice& out, uint32_t len, uint32_t n, bool hold_delivery)
+{
+    if (!ensure_frame_buffer((uint16_t)len)) {
+        out.print(klog::level::ERROR, "[e1000e] tx: frame DMA buffer alloc failed\n");
+        return fail();
+    }
+
+    // 一批 n 帧共享同一块内容；这是驱动层「零拷贝」的直接体现：驱动不复制，
+    // 只把物理地址写进描述符。调用方要保证帧在完成前不被复用。
+    // 数组必须真有 n 项：send_frame_async 会逐项读 desc_arr[i]。
+    static mac_frame_descriptors_t frames[kTxCaseMaxFrames];
+    for (uint32_t i = 0; i < n; ++i) {
+        frames[i].frame_base = g_frame_pa;
+        frames[i].len = (uint16_t)len;
+    }
+
+    if (hold_delivery) {
+        if (!g_dev->msi_active()) {
+            out.print(klog::level::ERROR,
+                      "[e1000e] txhold: MSI 未 armed，无法做唤醒验证\n");
+            return fail();
+        }
+        g_dev->write_reg(regs::IMC, e1000e_abi::bits::icr::TXDW);
+
+        kthread_creating_package pkg{};
+        pkg.func_raw  = (uint64_t)(uintptr_t)&hold_release_entry;
+        pkg.launch_pid = fast_get_processor_id();
+        KURD_t kurd{};
+        const uint64_t tid = creat_kthread(&pkg, &kurd);
+        if (tid == INVALID_TID || error_kurd(kurd)) {
+            g_dev->write_reg(regs::IMS, e1000e_abi::bits::icr::TXDW);
+            out.print(klog::level::ERROR, "[e1000e] txhold: creat_kthread failed\n");
+            return fail();
+        }
+        out.print(klog::level::INFO,
+                  "[e1000e] txhold: TXDW 投递已关，release 线程 tid=%lu 将在 %lu ms 后放行\n",
+                  (unsigned long)tid, (unsigned long)kHoldReleaseMs);
+    }
+
+    uint64_t handle = 0;
+    const loc_code_t rc = g_dev->send_frame_async(frames, (uint16_t)n, &handle);
+    if (rc != 0) {
+        if (hold_delivery)
+            g_dev->write_reg(regs::IMS, e1000e_abi::bits::icr::TXDW);
+        out.print(klog::level::ERROR,
+                  "[e1000e] tx: send rejected (phase=%s free=%u)\n",
+                  phase_name(g_dev->phase()), (unsigned)g_dev->tx_free_slots());
+        return fail();
+    }
+
+    out.print(klog::level::INFO,
+              "[e1000e] tx: submitted n=%u len=%u handle=0x%lx slot=%u gen=%lu\n",
+              (unsigned)n, (unsigned)len, (unsigned long)handle,
+              (unsigned)e1000e_device_v1_t::handle_slot(handle),
+              (unsigned long)e1000e_device_v1_t::handle_gen(handle));
+
+    // 本跳的等待是**真阻塞**：ISR 命中 TXDW → tx_reclaim → 翻谓词 → 唤醒。
+    // 打印前后的 blocks/wakeups/irqs，闭环判据是「wait 返回 0 且 wakeups 前进」。
+    const uint64_t blocks0 = g_dev->stats().wait_blocks;
+    const uint64_t wakes0  = g_dev->stats().wait_wakeups;
+    const uint64_t irqs0   = g_dev->stats().tx_irqs;
+
+    const loc_code_t wrc = g_dev->tx_wait_on(handle);
+
+    out.print(wrc == 0 ? klog::level::INFO : klog::level::ERROR,
+              "[e1000e] tx: wait %s handle=0x%lx done=%lu completed=%lu "
+              "blocked=%lu woke=%lu tx_irqs=%lu hold_released=%lu\n",
+              wrc == 0 ? "OK" : "ABORT/INVALID",
+              (unsigned long)handle,
+              (unsigned long)g_dev->stats().batches_completed,
+              (unsigned long)g_dev->stats().frames_completed,
+              (unsigned long)(g_dev->stats().wait_blocks - blocks0),
+              (unsigned long)(g_dev->stats().wait_wakeups - wakes0),
+              (unsigned long)(g_dev->stats().tx_irqs - irqs0),
+              (unsigned long)__atomic_load_n(&g_hold_released, __ATOMIC_RELAXED));
+    return wrc == 0 ? KURD_t{} : fail();
+}
+
 void print_status(exec_log_slice& out, e1000e_device_v1_t& d)
 {
     const auto& s = d.stats();
@@ -236,11 +343,40 @@ void print_status(exec_log_slice& out, e1000e_device_v1_t& d)
               (unsigned long)s.tx_stuck_polls,
               (unsigned long)s.last_completed_handle);
     out.print(klog::level::INFO,
-              "[e1000e] regs: TCTL=0x%08x TDLEN=0x%08x TDH=%u TDT=%u\n",
+              "[e1000e] irq: msi=%u vec=%u cap=0x%02x ims_armed=0x%08x "
+              "irqs=%lu entries=%lu spurious=%lu unhandled=%lu\n",
+              d.msi_active() ? 1u : 0u, (unsigned)d.msi_vector(),
+              (unsigned)d.msi_cap_offset(), (unsigned)d.msi_ims_armed(),
+              (unsigned long)s.tx_irqs,
+              (unsigned long)s.isr_entries,
+              (unsigned long)s.isr_spurious,
+              (unsigned long)s.isr_unhandled);
+    out.print(klog::level::INFO,
+              "[e1000e] wait: calls=%lu blocks=%lu wakeups=%lu races=%lu "
+              "spurious=%lu aborted=%lu teardown_busy=%lu\n",
+              (unsigned long)s.wait_calls,
+              (unsigned long)s.wait_blocks,
+              (unsigned long)s.wait_wakeups,
+              (unsigned long)s.wait_races,
+              (unsigned long)s.wait_spurious,
+              (unsigned long)s.wait_aborted,
+              (unsigned long)s.teardown_isr_busy);
+    out.print(klog::level::INFO,
+              "[e1000e] regs: TCTL=0x%08x TDLEN=0x%08x TDH=%u TDT=%u "
+              "IMS=0x%08x icr_read=%s\n",
               (unsigned)d.read_reg(regs::TCTL),
               (unsigned)d.read_reg(regs::TDLEN(0)),
               (unsigned)d.read_reg(regs::TDH(0)),
-              (unsigned)d.read_reg(regs::TDT(0)));
+              (unsigned)d.read_reg(regs::TDT(0)),
+              (unsigned)d.read_reg(regs::IMS),
+              d.msi_active() ? "suppressed(armed)" : "below");
+    // ICR 是**读清**且必须单消费者（§4.9.7）：ISR armed 时绝不能在 kshell 里
+    // 顺手读一下，否则会把 TXDW 原因偷走，等待者永远等不到唤醒。
+    if (!d.msi_active()) {
+        out.print(klog::level::INFO,
+                  "[e1000e] icr (disarmed, diagnostic read-clear): 0x%08x\n",
+                  (unsigned)d.read_reg(regs::ICR));
+    }
 }
 
 void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d)
@@ -266,12 +402,39 @@ void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d)
               (unsigned)d.read_reg(regs::TDH(0)),
               (unsigned)d.read_reg(regs::TDT(0)));
     out.print(klog::level::INFO,
-              "[e1000e] RCTL=0x%08x RDBAL0=0x%08x RDLEN0=0x%08x IMS=0x%08x IMC=0x%08x\n",
+              "[e1000e] RCTL=0x%08x RDBAL0=0x%08x RDLEN0=0x%08x "
+              "IMS=0x%08x IAM=0x%08x ITR=0x%08x EITR0=0x%08x\n",
               (unsigned)d.read_reg(regs::RCTL),
               (unsigned)d.read_reg(regs::RDBAL(0)),
               (unsigned)d.read_reg(regs::RDLEN(0)),
               (unsigned)d.read_reg(regs::IMS),
-              (unsigned)d.read_reg(regs::IMC));
+              (unsigned)d.read_reg(regs::IAM),
+              (unsigned)d.read_reg(regs::ITR),
+              (unsigned)d.read_reg(e1000e_abi::regs::e82574::EITR(0)));
+
+    // MSI 能力字段直读（配置空间只读；写路径在 isr_setup 里）。
+    const uint8_t cap = d.msi_cap_offset();
+    if (cap != 0) {
+        const uint16_t ctrl = pcie_cfg::read16(g_bdf, (uint16_t)(cap + 2));
+        const bool is64 = (ctrl & 0x0080u) != 0;
+        out.print(klog::level::INFO,
+                  "[e1000e] msi cap=0x%02x msix_cap_ctrl=0x%04x ctrl=0x%04x "
+                  "addr=0x%08x:%08x data=0x%04x vector=%u\n",
+                  (unsigned)cap, (unsigned)d.msix_ctrl_at_probe(),
+                  (unsigned)ctrl,
+                  (unsigned)pcie_cfg::read32(g_bdf, (uint16_t)(cap + 4)),
+                  (unsigned)(is64 ? pcie_cfg::read32(g_bdf, (uint16_t)(cap + 8)) : 0u),
+                  (unsigned)pcie_cfg::read16(g_bdf, (uint16_t)(cap + (is64 ? 12 : 8))),
+                  (unsigned)d.msi_vector());
+    }
+
+    // ICR 读清且必须单消费者：armed 时不在诊断命令里读，避免偷走 TXDW。
+    if (!d.msi_active()) {
+        out.print(klog::level::INFO,
+                  "[e1000e] ICR=0x%08x IMC_read=0x%08x (disarmed diagnostic)\n",
+                  (unsigned)d.read_reg(regs::ICR),
+                  (unsigned)d.read_reg(regs::IMC));
+    }
 }
 
 // ── 子命令 ────────────────────────────────────────────────────────
@@ -331,7 +494,28 @@ KURD_t do_offline(exec_log_slice& out)
     return rc == 0 ? KURD_t{} : fail();
 }
 
-KURD_t do_tx(const line_t* line, exec_log_slice& out)
+bool parse_len_n(const line_t* line, uint32_t* len_out, uint32_t* n_out)
+{
+    uint32_t len = 60;
+    uint32_t n = 1;
+    if (line->token_count >= 3) {
+        if (line->tokens[2].num_value <= 0)
+            return false;
+        len = (uint32_t)line->tokens[2].num_value;
+    }
+    if (line->token_count >= 4) {
+        if (line->tokens[3].num_value <= 0)
+            return false;
+        n = (uint32_t)line->tokens[3].num_value;
+    }
+    if (len < 14 || len > 1514 || n == 0 || n > kTxCaseMaxFrames)
+        return false;
+    *len_out = len;
+    *n_out = n;
+    return true;
+}
+
+KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery)
 {
     if (g_dev == nullptr) {
         out.print(klog::level::ERROR, "[e1000e] tx: online first\n");
@@ -340,60 +524,13 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out)
 
     uint32_t len = 60;
     uint32_t n = 1;
-    if (line->token_count >= 3) {
-        if (line->tokens[2].num_value <= 0)
-            return fail();
-        len = (uint32_t)line->tokens[2].num_value;
-    }
-    if (line->token_count >= 4) {
-        if (line->tokens[3].num_value <= 0)
-            return fail();
-        n = (uint32_t)line->tokens[3].num_value;
-    }
-    if (len < 14 || len > 1514 || n == 0 || n > kTxCaseMaxFrames) {
+    if (!parse_len_n(line, &len, &n)) {
         out.print(klog::level::ERROR,
                   "[e1000e] tx: bad args (len 14..1514, n 1..%u)\n",
                   (unsigned)kTxCaseMaxFrames);
         return fail();
     }
-    if (!ensure_frame_buffer((uint16_t)len)) {
-        out.print(klog::level::ERROR, "[e1000e] tx: frame DMA buffer alloc failed\n");
-        return fail();
-    }
-
-    // 一批 n 帧共享同一块内容；这是驱动层「零拷贝」的直接体现：驱动不复制，
-    // 只把物理地址写进描述符。调用方要保证帧在完成前不被复用。
-    // 数组必须真有 n 项：send_frame_async 会逐项读 desc_arr[i]。
-    static mac_frame_descriptors_t frames[kTxCaseMaxFrames];
-    for (uint32_t i = 0; i < n; ++i) {
-        frames[i].frame_base = g_frame_pa;
-        frames[i].len = (uint16_t)len;
-    }
-
-    uint64_t handle = 0;
-    const loc_code_t rc = g_dev->send_frame_async(frames, (uint16_t)n, &handle);
-    if (rc != 0) {
-        out.print(klog::level::ERROR,
-                  "[e1000e] tx: send rejected (phase=%s free=%u)\n",
-                  phase_name(g_dev->phase()), (unsigned)g_dev->tx_free_slots());
-        return rc == 0 ? KURD_t{} : fail();
-    }
-
-    out.print(klog::level::INFO,
-              "[e1000e] tx: submitted n=%u len=%u handle=0x%lx slot=%u gen=%lu\n",
-              (unsigned)n, (unsigned)len, (unsigned long)handle,
-              (unsigned)e1000e_device_v1_t::handle_slot(handle),
-              (unsigned long)e1000e_device_v1_t::handle_gen(handle));
-
-    // 本跳的等待是轮询版；闭环判据就是这里返回 0 且回收计数前进。
-    const loc_code_t wrc = g_dev->tx_wait_on(handle);
-    out.print(wrc == 0 ? klog::level::INFO : klog::level::ERROR,
-              "[e1000e] tx: wait %s handle=0x%lx done=%lu completed=%lu\n",
-              wrc == 0 ? "OK" : "TIMEOUT",
-              (unsigned long)handle,
-              (unsigned long)g_dev->stats().batches_completed,
-              (unsigned long)g_dev->stats().frames_completed);
-    return wrc == 0 ? KURD_t{} : fail();
+    return submit_and_wait(out, len, n, hold_delivery);
 }
 
 KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
@@ -410,7 +547,9 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
     if (tok_is(line->tokens[1], "offline"))
         return do_offline(out);
     if (tok_is(line->tokens[1], "tx"))
-        return do_tx(line, out);
+        return do_tx(line, out, false);
+    if (tok_is(line->tokens[1], "txhold"))
+        return do_tx(line, out, true);
     if (tok_is(line->tokens[1], "status")) {
         if (g_dev == nullptr) {
             out.print(klog::level::INFO, "[e1000e] status: no device object\n");
@@ -430,14 +569,14 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
-              "(online / offline / tx / status / regs)\n");
+              "(online / offline / tx / txhold / status / regs)\n");
     return KURD_t{};
 }
 
 const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
-     "Intel e1000e (82574 first hop): online <BDF> | offline | tx <len> <n> "
-     "| status | regs",
+     "Intel e1000e (82574): online <BDF> | offline | tx <len> <n> "
+     "| txhold <len> <n> | status | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 
