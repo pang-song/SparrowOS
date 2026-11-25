@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# build_image.sh —— SparrowOS 唯一构建入口
+#
+# 职责：
+#   · 固定 build-gcc/ + Ninja，编译 kernel.elf / init.elf / panic.elf / ksymbols；
+#   · 编译 UEFI loader（../edk2），blob 与 initramfs 打包；
+#   · 把 PlayOSLoader.efi / initramfs.img / init.elf 三大件发布到 --out-dir。
+#
+# 纪律：
+#   · 同一棵项目树同一时刻只允许一个构建（<repo>/.build.lock，flock -n，fail-fast）；
+#   · loader 来自共享的 ../edk2，额外持 <edk2>/.sparrow-loader.lock；
+#   · 所有路径参数必须绝对；默认值由本脚本合成绝对路径。
+#
+# 用法：
+#   scripts/build_image.sh [--boot-cfg ABS] [--initramfs-config ABS]
+#                          [--out-dir ABS] [--no-build]
+#
+# 默认（human）：
+#   boot.cfg       = var/boot.cfg            （缺失则 configs/boot.cfg.default）
+#   initramfs 配置 = var/initramfs_config.json（缺失则 configs/initramfs_config.json）
+#   out-dir        = out/human
+#
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+BUILD_DIR="$REPO/build-gcc"
+OUT_DEFAULT="$REPO/out/human"
+EDK2_DIR="$(cd "$REPO/../edk2" 2>/dev/null && pwd -P || true)"
+LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
+
+BOOT_CFG=""
+INITRAMFS_CONFIG=""
+OUT_DIR="$OUT_DEFAULT"
+DO_BUILD=1
+
+log()  { echo "[build_image] $*"; }
+warn() { echo "[build_image] warning: $*" >&2; }
+die()  { echo "[build_image] error: $*" >&2; exit 1; }
+
+usage() {
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+need_abs() {
+    local what="$1" path="$2"
+    [ -n "$path" ] || die "$what is required"
+    case "$path" in
+        /*) ;;
+        *) die "$what must be an absolute path, got '$path'" ;;
+    esac
+}
+
+need_file() {
+    [ -f "$1" ] || die "missing file: $1"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --boot-cfg)            BOOT_CFG="${2:?--boot-cfg requires a value}"; shift 2 ;;
+        --boot-cfg=*)          BOOT_CFG="${1#*=}"; shift ;;
+        --initramfs-config)    INITRAMFS_CONFIG="${2:?--initramfs-config requires a value}"; shift 2 ;;
+        --initramfs-config=*)  INITRAMFS_CONFIG="${1#*=}"; shift ;;
+        --out-dir)             OUT_DIR="${2:?--out-dir requires a value}"; shift 2 ;;
+        --out-dir=*)           OUT_DIR="${1#*=}"; shift ;;
+        --no-build)            DO_BUILD=0; shift ;;
+        -h|--help)             usage; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+
+# ── 默认配置：先 var/，再 configs/ ─────────────────────────────
+if [ -z "$BOOT_CFG" ]; then
+    if [ -f "$REPO/var/boot.cfg" ]; then
+        BOOT_CFG="$REPO/var/boot.cfg"
+    else
+        BOOT_CFG="$REPO/configs/boot.cfg.default"
+    fi
+fi
+if [ -z "$INITRAMFS_CONFIG" ]; then
+    if [ -f "$REPO/var/initramfs_config.json" ]; then
+        INITRAMFS_CONFIG="$REPO/var/initramfs_config.json"
+    else
+        INITRAMFS_CONFIG="$REPO/configs/initramfs_config.json"
+    fi
+fi
+
+need_abs --boot-cfg "$BOOT_CFG"
+need_abs --initramfs-config "$INITRAMFS_CONFIG"
+need_abs --out-dir "$OUT_DIR"
+need_file "$BOOT_CFG"
+need_file "$INITRAMFS_CONFIG"
+
+# ── 树锁：fail-fast，不等待 ───────────────────────────────────
+mkdir -p "$REPO"
+exec {LOCK_FD}>"$REPO/.build.lock"
+if ! flock -n "$LOCK_FD"; then
+    die "另一构建正持有 $REPO/.build.lock；本树同一时刻只允许一个构建"
+fi
+trap 'flock -u "$LOCK_FD" 2>/dev/null || true' EXIT
+
+mkdir -p "$REPO/var" "$OUT_DIR"
+
+# ── var/ 物化：只在缺失时从 configs/ 拷，绝不覆盖 ─────────────
+if [ ! -f "$REPO/var/boot.cfg" ]; then
+    cp "$REPO/configs/boot.cfg.default" "$REPO/var/boot.cfg"
+    log "created var/boot.cfg from configs/boot.cfg.default"
+fi
+if [ ! -f "$REPO/var/initramfs_config.json" ]; then
+    cp "$REPO/configs/initramfs_config.json" "$REPO/var/initramfs_config.json"
+    log "created var/initramfs_config.json from configs/initramfs_config.json"
+fi
+
+# 本机覆盖与入库基线不一致时提醒，不阻塞构建
+if [ "$BOOT_CFG" = "$REPO/var/boot.cfg" ] && \
+   ! cmp -s "$REPO/var/boot.cfg" "$REPO/configs/boot.cfg.default"; then
+    warn "var/boot.cfg 与 configs/boot.cfg.default 不一致（本机覆盖，未入库）"
+fi
+if [ "$INITRAMFS_CONFIG" = "$REPO/var/initramfs_config.json" ] && \
+   ! cmp -s "$REPO/var/initramfs_config.json" "$REPO/configs/initramfs_config.json"; then
+    warn "var/initramfs_config.json 与 configs/initramfs_config.json 不一致（本机覆盖，未入库）"
+fi
+
+# ── 编译：固定 build-gcc + Ninja ──────────────────────────────
+if [ "$DO_BUILD" = 1 ]; then
+    command -v ninja >/dev/null 2>&1 || \
+        die "缺少 ninja（Arch: sudo pacman -S ninja）"
+
+    if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
+        log "configure build-gcc (Ninja, /usr/bin/g++)"
+        cmake -G Ninja -S "$REPO" -B "$BUILD_DIR" \
+              -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+              -DCMAKE_BUILD_TYPE=Debug
+    fi
+
+    log "build artifacts (build-gcc)"
+    cmake --build "$BUILD_DIR"
+    cmake --build "$BUILD_DIR" --target ksymbols
+
+    # loader 来自共享 ../edk2：单独共享锁
+    [ -n "$EDK2_DIR" ] || die "找不到 ../edk2（loader 构建需要它）"
+    exec {LOADER_FD}>"$EDK2_DIR/.sparrow-loader.lock"
+    if ! flock -n "$LOADER_FD"; then
+        die "另一棵树正在构建 loader（$EDK2_DIR/.sparrow-loader.lock）"
+    fi
+    trap 'flock -u "$LOADER_FD" 2>/dev/null || true; flock -u "$LOCK_FD" 2>/dev/null || true' EXIT
+    log "build UEFI loader (../edk2)"
+    cmake --build "$BUILD_DIR" --target playos_loader
+    flock -u "$LOADER_FD"
+    exec {LOADER_FD}>&-
+fi
+
+for f in "$BUILD_DIR/kernel.elf" "$BUILD_DIR/init.elf" \
+         "$BUILD_DIR/panic.elf" "$BUILD_DIR/ksymbols.bin"; do
+    need_file "$f"
+done
+[ -n "$EDK2_DIR" ] || die "找不到 ../edk2"
+need_file "$LOADER_OUT"
+
+# ── blob：固定落到 var/boot.cfg.blob，config 必须引用这个路径 ──
+BLOB="$REPO/var/boot.cfg.blob"
+TMP_BLOB="$BLOB.tmp.$$"
+"$BUILD_DIR/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder" \
+    --in "$BOOT_CFG" --out "$TMP_BLOB"
+mv -f "$TMP_BLOB" "$BLOB"
+
+# ── 打包：先写临时名，成功后原子替换 ─────────────────────────
+TMP_IMG="$OUT_DIR/.initramfs.img.$$"
+"$BUILD_DIR/build_utils/initramfs_builder/initramfs-builder" \
+    --config "$INITRAMFS_CONFIG" \
+    --root   "$REPO" \
+    --out    "$TMP_IMG"
+mv -f "$TMP_IMG" "$OUT_DIR/initramfs.img"
+
+TMP_INIT="$OUT_DIR/.init.elf.$$"
+cp "$BUILD_DIR/init.elf" "$TMP_INIT"
+mv -f "$TMP_INIT" "$OUT_DIR/init.elf"
+
+TMP_LOADER="$OUT_DIR/.PlayOSLoader.efi.$$"
+cp "$LOADER_OUT" "$TMP_LOADER"
+mv -f "$TMP_LOADER" "$OUT_DIR/PlayOSLoader.efi"
+
+log "done"
+log "  boot.cfg        = $BOOT_CFG"
+log "  initramfs config= $INITRAMFS_CONFIG"
+log "  PlayOSLoader.efi= $OUT_DIR/PlayOSLoader.efi"
+log "  initramfs.img   = $OUT_DIR/initramfs.img"
+log "  init.elf        = $OUT_DIR/init.elf"

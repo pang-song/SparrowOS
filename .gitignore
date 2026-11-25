@@ -138,3 +138,6 @@ __pycache__/
 
 # ── 用户态展望文档（个人规划，禁止入 git / GitHub） ──
 Docs/用户态展望*
+
+# ── 构建互斥锁（build_image.sh）──────────────────
+/.build.lock

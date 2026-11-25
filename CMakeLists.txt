@@ -33,7 +33,7 @@ ExternalProject_Add(
 # =====================================================
 set(PLAYOSLOADER_DIR    ${CMAKE_SOURCE_DIR}/../edk2/PlayOSLoaderPkg)
 set(PLAYOSLOADER_OUT
-    ${PLAYOSLOADER_DIR}/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg.efi)
+    ${PLAYOSLOADER_DIR}/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi)
 
 # 计算 edk2 根目录相对 cmake 源目录的路径（用于 source edksetup.sh）
 get_filename_component(EDK2_DIR ${CMAKE_SOURCE_DIR}/../edk2 ABSOLUTE)
@@ -103,7 +103,7 @@ add_dependencies(boot_cfg_blob boot_cfg_local)
 
 add_custom_target(initramfs 
     COMMAND ${CMAKE_BINARY_DIR}/build_utils/initramfs_builder/initramfs-builder
-            --config ${CMAKE_SOURCE_DIR}/initramfs_config.json
+            --config ${CMAKE_SOURCE_DIR}/configs/initramfs_config.json
             --root   ${CMAKE_SOURCE_DIR}
             --out    ${CMAKE_SOURCE_DIR}/initramfs.img
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -183,7 +183,7 @@ add_executable(symbols_dumper
 
 # 为 symbols_dumper 设置项目根路径编译宏
 target_compile_definitions(symbols_dumper PRIVATE
-    PJ_ROOT_PATH="${CMAKE_SOURCE_DIR}"
+    PJ_ROOT_PATH="${CMAKE_BINARY_DIR}"
 )
 
 # 内核可执行文件
