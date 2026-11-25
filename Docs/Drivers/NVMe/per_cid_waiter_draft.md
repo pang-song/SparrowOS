@@ -127,3 +127,24 @@ cq_lock > sq_lock > task_lock(出锁后 bq_flush_pending 才拿)
   `RESULT=OTHER REASON=MATCH`，串口含 `##KSH_READY##`（KVM 脚本只在串口出现
   `kshell>` 时判 `KSHELL`，而该提示符只画到 GOP 屏幕，故 `OTHER+MATCH+锚点` 即通过）。
 - 未覆盖：I/O SQ（sqid 1..6）运行期零提交，「精准唤醒」只有结构证据。
+
+### 2026-11-25（深度下调到 SQ=64 / CQ=256）
+
+- 构建：`make kernel_resources` 零错误（g++）；`readelf -SW` 无 `.ltext`。
+- TCG：5 轮 `tcg-trace`，4 轮 `RESULT=KSHELL REASON=MATCH`；1 轮 `RESULT=PANIC`
+  （`depth64`）。该 panic 与本次改动无关：`build_id=3517ee52…` 的同一镜像，
+  panic 现场 `cpu=5`、`cause #GP`、`rip=0xffff80000006ba53` 落在
+  `sched_commit_and_iret`（`[0x6ba24,0x6ba55)`）、`cr2=0` —— 与
+  `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md` 记录的 AP bringup iret 竞态
+  同一族（TCG 默认 trace 档是放大器）。按该文档口径判为已知噪声，不算本改动回归。
+- KVM：`kvm-run --tag depth64kvm --stop-on '##KSH_READY##|PANIC|#WF#'` →
+  `RESULT=OTHER REASON=MATCH`，串口 `##KSH_READY##` 命中 1 次。
+- kshell 脚本前端 CI（stock QEMU，判据 `##SCRIPT_DONE##`）：
+  - `run-script.sh --mode tcg --tag ci_tcg` → `RESULT=OK`，
+    `status=OK lines=16 cmds=7 failed=0 unknown=0 parse_err=0`
+  - `run-script.sh --mode kvm --tag ci_kvm` → `RESULT=OK`，同上计数
+- `sizeof(sq_complex_t)`：0x18C0（6336 B）→ 2176 B（gdb `ptype /o`），
+  每 SQ 等待结构 + 三份定长数组随之缩小。
+- admin 队列深度（64）与新 `DEFAULT_IO_SQ_ENTRY_COUNT`（64）相等，内嵌数组
+  （`block_tokens` / `complete_commands_bank` / `waiters`）不越界；
+  `IO_SQ_ENTRY_COUNT = min(64, MQES)` 与既有协商路径一致。

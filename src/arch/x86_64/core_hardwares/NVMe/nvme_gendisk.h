@@ -16,7 +16,7 @@
  * cid 约定（必须与 NVMe_surface.h 的 cid_invalid 共存）
  * ═════════════════════════════════════════════════════════════════════════
  *   piece::cid = (qid << 16) | slot
- *   qid  < 2^16（sq_count = 核数+1），slot < 256（DEFAULT_IO_SQ_ENTRY_COUNT）
+ *   qid  < 2^16（sq_count = 核数+1），slot < 64（DEFAULT_IO_SQ_ENTRY_COUNT）
  * kblk::CID_INVALID = 0xFFFFFFFF 与本约定不冲突（slot 取不到 0xFFFF）。
  *
  * PRP 生命周期

@@ -19,7 +19,8 @@
  */
 namespace NVMe {
     // 「本次未提交、没有 cid」的统一返回值。
-    // SQ 深度 <= 1024、cid 是 16 位，0xFFFF 取不到，可安全作哨兵。
+    // cid 是 16 位、SQ 深度上限 1024（当前 DEFAULT_IO_SQ_ENTRY_COUNT = 64），
+    // 0xFFFF 取不到，可安全作哨兵。
     inline constexpr uint16_t cid_invalid = 0xFFFFu;
 
     inline command_result_t make_not_success_kurd(KURD_t kurd)
@@ -95,8 +96,14 @@ private:
     NVMe::ctrl_state_t state;
     uint32_t ADmin_queue_belonged_processor;
     uint8_t ADmin_queue_vec;
-    static constexpr uint16_t DEFAULT_IO_SQ_ENTRY_COUNT = 256;
-    static constexpr uint16_t DEFAULT_IO_CQ_ENTRY_COUNT = 1024;
+    // I/O 队列深度上限（控制器 MQES 更小则按 MQES 收缩，见 NVMe_init_and_shutdown）。
+    // 深度每格占 block_tokens(8B) + complete_commands_bank(16B) + waiters(8B)，
+    // 三条定长数组都按 SQ 深度内嵌在 sq_complex_t 里。64 对当前内核（无块设备
+    // 消费者）足够；调大之前先想清楚 sqs[] 的分配页数与 scan 成本。
+    static constexpr uint16_t DEFAULT_IO_SQ_ENTRY_COUNT = 64;
+    // CQ 深度上限：规范要求 CQ 不小于映射到它的最大 SQ（64），256 留 4× 余量；
+    // CQ 环 16 B/项，不参与 sq_complex_t 内嵌。
+    static constexpr uint16_t DEFAULT_IO_CQ_ENTRY_COUNT = 256;
     uint16_t IO_SQ_ENTRY_COUNT;
     uint16_t IO_CQ_ENTRY_COUNT;
     vm_interval bar_intervals[6];
