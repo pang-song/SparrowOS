@@ -1,0 +1,138 @@
+#!/bin/bash
+# ════════════════════════════════════════════════════════════════
+# run-script.sh —— 用 SCRIPT 前端跑一次无人值守回归（stock QEMU，KVM 或 TCG）
+#
+# 与 run-ci.sh 的分工：
+#   · run-ci.sh   = magic-bp 路径（需要 patched QEMU + gdb 桩 + 宿主驱动）；
+#   · 本脚本      = 脚本前端路径（**stock QEMU** 即可，判据是串口上的
+#                   ##SCRIPT_DONE##；见 Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §9.2）。
+#
+# 隔离纪律（与 run-ci.sh 相同）：
+#   · 只动副本：initramfs 副本后补 kshell.frontend=4 + 脚本键；ESP 副本塞入；
+#   · 不写 VMresources/efi_partion.img，不改 initramfs_config.json。
+#
+# 用法:
+#   Tools/kshell-ci/run-script.sh [--mode tcg|kvm] [--script /scripts/smoke.txt]
+#                                 [--echo UART|NONE|DBGCON|SCREEN]
+#                                 [--review UART|NONE|DBGCON|SCREEN]
+#                                 [--wait-ms N] [--finish NONE|RESET]
+#                                 [--timeout SEC] [--work DIR] [--tag NAME]
+#   QEMU_BIN=/path/to/qemu-system-x86_64      # 默认 PATH 里的 stock 构建
+#   INITRAMFS=/path/to/initramfs.img          # 默认本树 initramfs.img
+#
+# 退出码: 0 = ##SCRIPT_DONE## 且 status=OK 且 failed/unknown/parse_err 全 0
+#         1 = 脚本跑完但判红（status=ABORT 或计数非 0）
+#         2 = 环境/参数问题（缺文件、没等到 DONE、PANIC、超时）
+# ════════════════════════════════════════════════════════════════
+set -uo pipefail
+
+BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"
+K="${K:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+VM_RESOURCES="${BASE}/VMresources"
+MT="${BASE}/host_tools/mtools/usr/bin"
+ESP_OFF=$((2048 * 512))
+QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
+INITRAMFS="${INITRAMFS:-${K}/initramfs.img}"
+
+MODE="tcg"; SCRIPT="/scripts/smoke.txt"; ECHO_SINK="UART"; REVIEW_SINK="UART"
+WAIT_MS=1000; FINISH="NONE"; TIMEOUT=180; TAG="script"; WORK="${KSHELL_SCRIPT_WORK:-/tmp/kshell-script}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --mode)      MODE="${2:?}";      shift;;
+        --script)    SCRIPT="${2:?}";    shift;;
+        --echo)      ECHO_SINK="${2:?}"; shift;;
+        --review)    REVIEW_SINK="${2:?}"; shift;;
+        --wait-ms)   WAIT_MS="${2:?}";   shift;;
+        --finish)    FINISH="${2:?}";    shift;;
+        --timeout)   TIMEOUT="${2:?}";   shift;;
+        --work)      WORK="${2:?}";      shift;;
+        --tag)       TAG="${2:?}";       shift;;
+        -h|--help)   awk 'NR==1{next} /^set /{exit} {print}' "$0"; exit 0;;
+        *) echo "未知参数: $1" >&2; exit 2;;
+    esac
+    shift
+done
+
+case "$MODE" in tcg|kvm) :;; *) echo "--mode 只认 tcg / kvm" >&2; exit 2;; esac
+
+for f in "$INITRAMFS" "${VM_RESOURCES}/OVMF.fd" "${VM_RESOURCES}/efi_partion.img" \
+         "$MT/mcopy" "$MT/mmd"; do
+    [ -e "$f" ] || { echo "缺文件: $f" >&2; exit 2; }
+done
+command -v "$QEMU_BIN" >/dev/null 2>&1 || { echo "找不到 QEMU: $QEMU_BIN" >&2; exit 2; }
+
+mkdir -p "$WORK"
+
+# ── 1) initramfs 副本 + 后补 SCRIPT 前端键 ──
+echo "[script] 后补 initramfs 副本: $WORK/initramfs.script.img"
+python3 "${K}/Tools/kshell-ci/initramfs_patch_bootcfg.py" \
+    "$INITRAMFS" "$WORK/initramfs.script.img" \
+    --set kshell.frontend=4 \
+    --set "kshell.script.path=${SCRIPT}" \
+    --set "kshell.script.echo=${ECHO_SINK}" \
+    --set "kshell.script.review=${REVIEW_SINK}" \
+    --set "kshell.script.review_wait_ms=${WAIT_MS}" \
+    --set "kshell.script.finish=${FINISH}" >/dev/null || exit 2
+
+# ── 2) ESP 副本（human 映像只读）──
+cp "${VM_RESOURCES}/efi_partion.img" "$WORK/efi.script.img"
+"$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
+    "$WORK/initramfs.script.img" ::/initramfs.img >/dev/null || exit 2
+"$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
+    "${K}/init.elf" ::/init.elf >/dev/null || exit 2
+
+# ── 3) 起 stock QEMU ──
+SER="$WORK/${TAG}.serial"
+rm -f "$SER"
+ACCEL=(); CPU=(-cpu max)
+if [ "$MODE" = kvm ]; then
+    ACCEL=(-enable-kvm); CPU=(-cpu "host,+invtsc")     # 内核要求 invariant TSC
+fi
+
+echo "[script] 起 QEMU（mode=$MODE, script=${SCRIPT}, tag=${TAG}）"
+"$QEMU_BIN" -no-reboot \
+    -bios "${VM_RESOURCES}/OVMF.fd" -smp 4 \
+    -machine q35,kernel-irqchip=split \
+    -device intel-iommu,intremap=on,caching-mode=on,aw-bits=39,eim=on,device-iotlb=on \
+    -drive file="$WORK/efi.script.img",format=raw,if=none,id=efi_disk \
+    -device nvme,serial=beefdead,drive=efi_disk \
+    -m 4096 "${ACCEL[@]}" "${CPU[@]}" \
+    -serial "file:$SER" -display none -monitor none \
+    >"$WORK/${TAG}.qemu.log" 2>&1 </dev/null &
+pid=$!
+
+# ── 4) 等 ##SCRIPT_DONE## / PANIC / 超时 ──
+start=$SECONDS
+reason=""
+while kill -0 "$pid" 2>/dev/null; do
+    if grep -q '##SCRIPT_DONE##' "$SER" 2>/dev/null; then reason=DONE; break; fi
+    if grep -q 'PANIC' "$SER" 2>/dev/null; then reason=PANIC; break; fi
+    if [ $((SECONDS - start)) -ge "$TIMEOUT" ]; then reason=TIMEOUT; break; fi
+    sleep 0.2
+done
+kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+
+if [ "$reason" != DONE ]; then
+    echo "[script] 没等到 ##SCRIPT_DONE##（REASON=$reason）；串口尾部："
+    tail -n 20 "$SER" 2>/dev/null
+    echo "TAG=${TAG} MODE=${MODE} RESULT=FAIL REASON=${reason} SERIAL=${SER}"
+    exit 2
+fi
+
+# ── 5) 判绿：status=OK 且 failed/unknown/parse_err 全 0 ──
+line="$(grep '##SCRIPT_DONE##' "$SER" | tail -n 1)"
+echo "[script] $line"
+ok=0
+case "$line" in *"status=OK"*) :;; *) ok=1;; esac
+for k in failed unknown parse_err; do
+    v="$(printf '%s\n' "$line" | sed -n "s/.* ${k}=\([0-9]*\).*/\1/p")"
+    [ "${v:-1}" = "0" ] || ok=1
+done
+
+if [ "$ok" = 0 ]; then
+    echo "TAG=${TAG} MODE=${MODE} RESULT=OK SERIAL=${SER}"
+    exit 0
+fi
+echo "TAG=${TAG} MODE=${MODE} RESULT=FAIL REASON=VERDICT SERIAL=${SER}"
+exit 1

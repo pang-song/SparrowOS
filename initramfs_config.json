@@ -30,6 +30,11 @@
       "dest_path": "/boot.cfg.blob",
       "src_base": "${PROJECT_ROOT}",
       "src_relative_path": "var/boot.cfg.blob"
+    },
+    {
+      "dest_path": "/scripts/smoke.txt",
+      "src_base": "${PROJECT_ROOT}",
+      "src_relative_path": "scripts/kshell/smoke.txt"
     }
   ],
   "out_put_path": {

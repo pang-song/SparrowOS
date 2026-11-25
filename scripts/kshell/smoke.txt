@@ -1,0 +1,16 @@
+# kshell_v2 SCRIPT 前端冒烟脚本（构建期打进 initramfs）
+#
+# 语法（见 Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §4.1）：
+#   · 一行一条命令，原样交给 kshell 词法器；
+#   · 空行跳过；行首（可带空白）'#' = 整行注释；
+#   · 不支持变量 / 分支 / 循环 / 引号 / 续行 / 行尾注释。
+#
+# 选命令的原则：只读、短、在任何机器上都存在。写盘 / 改硬件状态的命令
+# 不进冒烟脚本 —— 脚本失败会让 CI 判红，也会把机器留在奇怪状态。
+help
+help help
+cpuinfo
+cpuid 0
+rdtsc
+meminfo
+log status
