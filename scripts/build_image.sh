@@ -90,6 +90,12 @@ need_abs --out-dir "$OUT_DIR"
 need_file "$BOOT_CFG"
 need_file "$INITRAMFS_CONFIG"
 
+# --boot-cfg 生成的 blob 固定落 var/boot.cfg.blob；config 没引用它时提醒，
+# 避免“以为换了 boot.cfg，实际打包的是别的 blob”。
+if ! grep -q 'var/boot\.cfg\.blob' "$INITRAMFS_CONFIG"; then
+    warn "initramfs config 未引用 var/boot.cfg.blob；--boot-cfg 生成的 blob 可能不会被装入"
+fi
+
 # ── 树锁：fail-fast，不等待 ───────────────────────────────────
 mkdir -p "$REPO"
 exec {LOCK_FD}>"$REPO/.build.lock"
