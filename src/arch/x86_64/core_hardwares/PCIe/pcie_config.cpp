@@ -8,8 +8,13 @@
  *          + func * 0x1000
  *
  * 纪律：
- *   · 只读。没有任何写配置空间的路径（BAR 大小探测未来也只允许走 lspci -B
- *     的显式确认分支，不在这里提供写原语）；
+ *   · 读为主；写入口按用途分家，禁止互相借用：
+ *       `write32`     —— 只给 BAR 大小探测（`lspci -B` 显式确认分支）；
+ *       `write16`     —— 只给 Command 与 MSI/MSI-X Message Control 的
+ *                        Enable/FunctionMask 开关；
+ *       `write_msi32/16` —— 只给已解析出的 MSI 能力结构体里的
+ *                        Message Address / Data（及 per-vector Mask），
+ *                        调用前必须已静默投递；
  *   · 32 位 MMIO 唯一原语：read16/read8 也从 read32 提取；
  *   · 不做缓存：MCFG 节点只在启动期构建，运行期只读。
  */
@@ -114,6 +119,42 @@ bool write32(const bdf_t& bdf, uint16_t off, uint32_t value)
 
 bool write16(const bdf_t& bdf, uint16_t off, uint16_t value)
 {
+    if ((off & 0x1u) != 0 || off > 0xFFE)
+        return false;
+
+    vaddr_t va = 0;
+    if (!lookup(bdf, &va))
+        return false;
+
+    const uint16_t aligned = (uint16_t)(off & ~0x3u);
+    volatile uint32_t* p = (volatile uint32_t*)(va + aligned);
+    uint32_t raw = *p;
+    const uint32_t shift = (uint32_t)(off & 0x3u) * 8u;
+    raw &= ~(0xFFFFu << shift);
+    raw |= ((uint32_t)value) << shift;
+    *p = raw;
+    return true;
+}
+
+bool write_msi32(const bdf_t& bdf, uint16_t off, uint32_t value)
+{
+    // 与 write32 同形状，但不共享实现：两处失败都被当成普通 false 返回，
+    // 混用会让「这次写是探测 BAR 还是编程 MSI」在调用点读不出来。
+    if ((off & 0x3u) != 0 || off > 0xFFC)
+        return false;
+
+    vaddr_t va = 0;
+    if (!lookup(bdf, &va))
+        return false;
+
+    *(volatile uint32_t*)(va + off) = value;
+    return true;
+}
+
+bool write_msi16(const bdf_t& bdf, uint16_t off, uint16_t value)
+{
+    // Message Data 在 64 位地址布局里是 +12（4 对齐），32 位布局里是 +8；
+    // 规范只保证 2 对齐，故沿用 write16 的 RMW 形状，不假设 4 对齐。
     if ((off & 0x1u) != 0 || off > 0xFFE)
         return false;
 

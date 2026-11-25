@@ -52,6 +52,29 @@ bool write32(const bdf_t& bdf, uint16_t off, uint32_t value);
 /// Enable 位开关（驱动 bring-up 的一次性静默），调用方负责保存/恢复。
 bool write16(const bdf_t& bdf, uint16_t off, uint16_t value);
 
+/**
+ * MSI 能力专用写入口（2026-11-26 设计方拍板新增）。
+ *
+ * 为什么单列而不是放宽 `write32()`：
+ *   `write32()` 的用途被钉死在 BAR 大小探测（`lspci -B` 的显式确认分支）。
+ *   MSI 的 Message Address / Message Data 也必须是 32 位配置写，但它跟
+ *   BAR 探测是两类完全不同的副作用：前者是「驱动程序接管中断」，后者是
+ *   「把 BAR 写成全 1 再恢复」。把两者混进同一个函数，下一个读代码的人
+ *   无法从调用点判断这次写会不会破坏 BAR。
+ *
+ * 调用前提（全部由调用方保证，本层不做能力链解析）：
+ *   · `off` 必须落在**已解析出的 MSI 能力结构体**内的 32/16 位对齐字段上
+ *     （64 位地址模式的 `Message Address Low/High`、`Message Data`、
+ *     以及 per-vector-mask 能力时的 `Mask` 寄存器）；
+ *   · 写 Address/Data 时设备的中断投递必须处于关闭或已静默状态
+ *     （MSI Enable=0 或 `IMC=~0`），不允许在事件源已 arm 时改投递地址。
+ *
+ * 与 `write16()` 的分工：Message Control（能力 +2）仍是 16 位控制位，
+ * 走 `write16()`；本函数只负责消息字段，不碰控制位。
+ */
+bool write_msi32(const bdf_t& bdf, uint16_t off, uint32_t value);
+bool write_msi16(const bdf_t& bdf, uint16_t off, uint16_t value);
+
 /// 把 [0, len) 配置空间读进快照缓冲。len 必须是 4 对齐且 <= 4096。
 /// 解析派用它：先 32 位读满 256B，再对快照做结构体 cast。
 bool snapshot(const bdf_t& bdf, uint8_t* out, uint32_t len);
