@@ -827,3 +827,18 @@ const kshell_v2_frontend* kshell_v2_screen_frontend(void)
     g_factory_state = 1;
     return &g_frontend;
 }
+
+// ════════════════════════════════════════════════════════════════
+// 原始文本通道：给 SCRIPT 前端的收尾审查用（见头文件）
+//   · 不吃 exec_log_slice，直接按主游标写文本；'\n' 由 ShellScreen 正常处理；
+//   · 未就绪（g_factory_state != 1）→ false，调用方降级为不打印；
+//   · 只碰主游标 body，不刷新 HUD 计数 —— 审查是收尾行为，不是会话输入。
+// ════════════════════════════════════════════════════════════════
+bool kshell_v2_screen_puts(const char* text, uint32_t len)
+{
+    if (g_factory_state != 1 || g_screen == nullptr || text == nullptr) return false;
+    fresh_line(&g_ctx);
+    g_ctx.body = g_screen->print(g_ctx.body, text, (size_t)len,
+                                 screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    return true;
+}

@@ -16,6 +16,7 @@ enum class kshell_v2_frontend_id_t : uint8_t
     SCREEN     = 1,   // 键鼠 + 屏幕（尚未落地）
     SPDB_NET   = 2,   // 以太网 SpDB kshell 流（尚未落地）
     CI_MAGICBP = 3,   // 魔法断点 + gdb（宿主 CI；需补丁 QEMU）
+    SCRIPT     = 4,   // initramfs 顺序脚本（无人值守；KVM/TCG 首选）
 };
 
 // 解析出【生效】前端 id（已在内部套用能力门）。

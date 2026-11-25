@@ -14,3 +14,10 @@
 // 生命周期：静态对象，活得比 kshell 线程久。
 // ════════════════════════════════════════════════════════════════
 const kshell_v2_frontend* kshell_v2_screen_frontend(void);
+
+// ── 脚本前端复用的「原始文本通道」──
+// 屏幕前端的 emit_one_run 只能吃 exec_log_slice（带 seq/ts/level 前缀）；收尾审查
+// （SCRIPT_FRONTEND_DRAFT.md §6.2）要倒的是内存仓里的平铺文本，没有切片。
+// 本函数把一段文本直接写进屏幕前端的主游标（'\n' 正常换行）。
+// 返回 false = 屏幕前端尚未就绪（脚本前端据此把该端口降级为"不打印"）。
+bool kshell_v2_screen_puts(const char* text, uint32_t len);
