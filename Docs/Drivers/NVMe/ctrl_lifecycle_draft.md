@@ -181,7 +181,7 @@ pin 侧： 读 state == READY → fs_pin_count++ → 再读 state == READY？
 释放顺序：
 
 1. `device_inflight == 0` → 可安全 Delete SQ/CQ、释放 ring；
-2. `host_inflight == 0` → 可安全释放 `sqs[] / cqs[] / wait_queue`；
+2. `host_inflight == 0` → 可安全释放 `sqs[] / cqs[]`（含每 cid 等待位 `waiters[]`）；
 3. `bios_inflight == 0` → 可安全 `delete[] gendisks / NSs / prp_table`。
 
 超时后若 `host_inflight` 或 `bios_inflight` 不为 0：

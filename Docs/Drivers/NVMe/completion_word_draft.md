@@ -163,7 +163,8 @@ if (cmd_id >= AER_base_cid) {
 
 - 完成字是**主机侧的 Phase Tag**：若以后要分多次写（先 `cqe_spcify` 再完成字），
   完成字必须最后一次写。这条与 Base 2.2 §4.2 对 CQE 的要求同构。
-- `cq_lock > sq_lock` 的既有嵌套不变；`wait_queue.lock` 仍不与 `sq_lock` 嵌套。
+- `cq_lock > sq_lock` 的既有嵌套不变；等待位（`sq_complex_t::waiters[cid]` 单槽）
+  也在 `sq_lock` 下，不再有独立的 `wait_queue.lock`。
 
 ### 4.4 读侧解码
 
@@ -180,8 +181,9 @@ inline uint16_t status_of(uint64_t w)  { return (uint16_t)(w & 0x7FFF); }
 
 ```cpp
 while (!completed(__atomic_load_n(&sq.completion_word[cid], __ATOMIC_ACQUIRE)))
-    block_if_equal(&sq.wait_queue, &sq.completion_word[cid],
-                   NVMe::entry_block_token, task::event_type_t::wait_io);
+    block_if_equal_slot(&sq.sq_lock, &sq.waiters[cid],
+                        &sq.completion_word[cid],
+                        NVMe::entry_block_token, task::event_type_t::wait_io);
 
 uint64_t w = __atomic_load_n(&sq.completion_word[cid], __ATOMIC_ACQUIRE);
 NVMe::command_result_t r{};
@@ -245,7 +247,7 @@ Create/Delete I/O SQ/CQ、Keep Alive、Get Log Page）一律不需要。
    把"先 cqe_spcify、后完成字"的顺序写进原子语义，不依赖 TSO 的隐式推断。
 3. **`sq_lock` 仍然是提交/发布的一致性锁**：置 `flying_slots`、写 SQE、复位完成字、
    落 `cqe_spcify`、发布完成字，全部在同一临界区内。
-4. **不改锁序**：`cq_lock > sq_lock`、`wait_queue.lock` 与 `sq_lock` 不嵌套，
+4. **不改锁序**：`cq_lock > sq_lock`，等待位在 `sq_lock` 下（无独立队列锁），
    与 `Docs/LockDiscipline.md` 现状一致；本草案不新增锁，故该档案无需同步，
    但**协议本身**要写进 `NVMe_surface.h` 的 `sq_complex_t` 头注。
 
@@ -275,7 +277,8 @@ Create/Delete I/O SQ/CQ、Keep Alive、Get Log Page）一律不需要。
       → 写 SRC = HOST_ABORT_OFFLINE | STATUS=0（release）
      （持锁的理由：与中断 handler 互斥，避免"注入后又被一笔迟到 CQE 覆盖"；
        同时必须在锁内复查 `flying_slots[i]`，等待者可能刚好收尸）
-4. 对本 SQ 的 wait_queue：锁内 bq_pop_all → 出锁 bq_flush_pending（与中断唤醒同型）
+4. 对本 SQ 的等待位表：持 `sq_lock` 摘掉所有非空 `waiters[]` → 出锁 `bq_flush_pending`
+   （与中断段 2 同型：锁内只取槽，唤醒在锁外）
 5. 等待 `flying_slots` 全部清零（即 `ctrl_lifecycle_draft.md` 的 `host_inflight == 0`）
 6. 释放 ring / sqs / cqs / gendisks / NSs / prp_table
 ```

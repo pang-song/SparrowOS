@@ -25,6 +25,9 @@
    代价：丢唤醒 = 任务永久挂起，防线整体移交 CI。
 5. NVMe `block_queue` 从 CQ 下放到每个 SQ（每 SQ 已有自己的 `block_tokens[]`，再补自己的
    等待队列），谓词与守护锁不再跨结构借锁（今天是「SQ 的数据用 CQ 的锁护」）。
+   **后续（2026-11-25）**：NVMe 再下放到「每 cid 一个 `task*` 单槽」，
+   `sq_complex_t::wait_queue` 已不存在，见 `Docs/Drivers/NVMe/per_cid_waiter_draft.md`。
+   本节其余内容仍描述 i8042 / r8169 在用的 `locked_list` 指针版。
 6. 句柄系统整体退役（已完成，2026-11-06 第 4 跳）：`container` / `container_lock` /
    `bq_id_t` / `bq_alloc` / `bq_free` / `next_will_alloc_qid` / `block_queue` 全部删除，
    连 `block_if_equal_byqid`（调用号 6）与 `bq_timeout_sweeper` 一起走。
@@ -222,8 +225,10 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
 - [x] 跳 3 的 NVMe 中断两段式：`cq_wq_lock > sq_lock` 嵌套已拆；`cq_complex` 环状态改用独立
       `cq_lock`；等待队列已下放 per-SQ。（验证见 §六）
 - [ ] **I/O SQ 运行期路径未覆盖**：内核暂无块设备消费者，sqid 1..6 零提交。需要一条
-      内核侧读测试（kshell 命令或正式 IO 路径）来实测「多 SQ 共享 CQ 时只唤醒对应 SQ」。
-- [ ] `NVMe_Controller::offline` 仍未断言各 SQ `wait_queue` 已空就释放 `sqs[]`（旧路径
+      内核侧读测试（kshell 命令或正式 IO 路径）来实测「完成哪条只唤醒等那条的等待者」。
+      （NVMe 已于 2026-11-25 再下放到每 cid 单槽，见
+      `Docs/Drivers/NVMe/per_cid_waiter_draft.md`；本条覆盖缺口不变。）
+- [ ] `NVMe_Controller::offline` 仍未断言各 SQ 等待位已空就释放 `sqs[]`（旧路径
       `bq_free` 同样不唤醒等待者，非本次回归）。真要支持「有关键 IO 时关机」，需要先排空。
 - [ ] 超时退役后「控制器挂死」的可观测性移交 CI —— 建议 CI 清单加一条「无任务滞留
       blocked 超 N 秒」的断言。

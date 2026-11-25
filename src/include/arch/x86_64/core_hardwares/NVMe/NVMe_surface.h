@@ -5,8 +5,7 @@
 #include <arch/x86_64/PCIe/base.h>
 #include <memory/AddresSpace.h>
 #include <Scheduler/per_processor_scheduler.h>
-#include <Scheduler/task.h>          // task*（每 SQ 等待队列的元素）
-#include <util/locked_list.h>        // Ktemplats::locked_list（等待队列本体）
+#include <Scheduler/task.h>          // task*（每 cid 等待位的元素）
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include <arch/x86_64/Interrupt_system/Interrupt.h>
 
@@ -90,7 +89,7 @@ public:
 
 private:
     // 驱动原语实现需要直接摸 sqs[]（prp_of_slot / block_tokens /
-    // complete_commands_bank / wait_queue），故对 gendisk 开放内部视图。
+    // complete_commands_bank / waiters），故对 gendisk 开放内部视图。
     friend class NVMe_gendisk;
 
     NVMe::ctrl_state_t state;
@@ -125,21 +124,23 @@ private:
         alignas(64) uint64_t block_tokens[DEFAULT_IO_SQ_ENTRY_COUNT];
         alignas(64) NVMe::command::complete_command_common complete_commands_bank[DEFAULT_IO_SQ_ENTRY_COUNT];//不复用，为了维护性直接新增内存即可。
         /*
-         * 本 SQ 的等待队列（第 3 跳：阻塞单位从 CQ 下沉到 SQ）。
+         * 每 cid 一个等待位（第 4 跳：阻塞单位从 SQ 下沉到 SQ entry）。
          *
-         * 为什么挂在 SQ 而不是 CQ：等待谓词是 block_tokens[cid]——它本来就是每 SQ
-         * 一份；队列挂在 CQ 时，一个 CQ 被多个 SQ round-robin 共享，任一 SQ 的完成
-         * 都会广播唤醒整条 CQ 的等待者（伪唤醒只能靠调用方重判谓词兜住）。
-         * 下放到 SQ 后，CQ 只负责「发布 CQE + 翻本 SQ 谓词」，唤醒范围收缩到真正
-         * 有完成的那条 SQ。
+         * 语义是 futex 单槽而不是链表：waiters[cid] 非空 ⇔ 有一个任务正阻塞在
+         * 「block_tokens[cid] 仍是哨兵」上。等一槽只有一个人，多出来的等待者
+         * 是记账错误（block_if_equal_slot 会在 trap 内 panic）。
          *
-         * 锁纪律：wait_queue.lock 与上面的 sq_lock **不嵌套**——中断侧先把 CQE
-         * payload 与 block_tokens 在 sq_lock 下落好、出锁，再来这里做
-         * 「锁内 bq_pop_all → 出锁 bq_flush_pending」两段式（见
-         * NVMe_interrupts.cpp 头注）；等待侧则在 wait_queue.lock 内读谓词 + 入队。
-         * 队列与 sq_lock 同属一个 cacheline 组，但生命周期一致（随 sqs[] 数组）。
+         * 为什么从「每 SQ 一条 locked_list」再下放到「每 cid 一个槽」：一条 SQ
+         * 上多笔命令在飞时，任一完成都会把同 SQ 的全部等待者弹醒，再靠
+         * block_tokens 重判把不相干的人送回去睡——唤醒语义是「广播 + 重判」，
+         * 而设备侧本来就是逐 CQE 完成的。改成单槽后，完成哪条就只醒等那条的人，
+         * 伪唤醒归零，等待路径也不再需要链表节点分配。
+         *
+         * 代价与锁：每槽 8 字节（一条 SQ 多 8B × 深度），不新增锁实体——
+         * 等待侧写槽、中断侧取槽都发生在 sq_lock 内（中断翻谓词本来就在
+         * sq_lock 里，见 NVMe_interrupts.cpp 段 1）。唤醒动作仍在出锁后做。
          */
-        alignas(64) Ktemplats::locked_list<task*> wait_queue;
+        alignas(64) task* waiters[DEFAULT_IO_SQ_ENTRY_COUNT];
     };
 
     struct alignas(64) cq_complex {
@@ -154,16 +155,16 @@ private:
         bool is_first_time;
         bool unprocessed_entry_expect;
         /*
-         * 锁纪律：cq_lock > sq_lock > wait_queue.lock（后两者之间无嵌套）
+         * 锁纪律：cq_lock > sq_lock（仅 IRQ 路径嵌套；没有第三把等待队列锁）
          *
          * cq_lock：只保护本结构里的环状态（head_idx / unprocessed_entry_expect /
          *   is_first_time / 两个计数器）与 doorbell 推进。持有者：仅中断路径
          *   （cq_interrupt_handler）。提交/清理路径完全不碰 CQ 状态，只碰 sq_lock。
          *
-         * 与第 3 跳之前的区别：CQ 环状态过去搭 wait_queue.qlock 的车（因为
-         * pop_all 要持同一把锁），于是被迫形成 cq_wq_lock > sq_lock 的嵌套。
-         * 队列下放到 SQ 后，CQ 不再有「自己的等待队列」，就补一把独立的
-         * cq_lock 专管环状态，唤醒段整体挪到出锁之后。
+         * 与第 3 跳（队列在 SQ）的区别：CQ 环状态曾经搭 wait_queue.qlock 的车
+         * （因为 pop_all 要持同一把锁）；队列改成每 cid 单槽后，CQ 从来没有
+         * 「自己的等待队列」，cq_lock 只护环状态。等待位的锁是 sq_lock，
+         * 与 cq_lock 仍只在 IRQ 路径形成 cq_lock > sq_lock 的嵌套。
          *
          * 禁止逆向（先 sq_lock 再 cq_lock）。
          */

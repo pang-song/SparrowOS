@@ -60,7 +60,7 @@ locked_list::lock  >  task_lock  >  sched_lock
       最高                             最低
 
 NVMe（与调度链正交，只在 IRQ/提交路径内部成立）：
-cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之后接 task_lock）
+cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 task_lock）
 ```
 
 - 允许从高层往低层嵌套；**禁止逆向**。
@@ -69,9 +69,10 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 - 句柄系统（`container_lock` / `block_queue::qlock` / `bq_id_t`）已于 2026-11-06 第 4 跳整体
   退役（§七.7），调度链上不再有它们的位置。
 - NVMe 的 `cq_lock` / `sq_lock` 是子系统内部锁，**不进调度链**：`cq_lock` 只护 CQ 环状态
-  （仅 IRQ 路径持有），`sq_lock` 护 SQ 环位图与等待谓词；提交/清理路径只碰 `sq_lock`。
-  每 SQ 的 `wait_queue.lock` 与 `sq_lock` **互不嵌套**（中断先出 `sq_lock` 再唤醒），
-  唤醒段出 `wait_queue.lock` 后才接 `task_lock`。
+  （仅 IRQ 路径持有），`sq_lock` 护 SQ 环位图、完成谓词与每 cid 单槽等待位；
+  提交/清理路径只碰 `sq_lock`。自 2026-11-25 起 **NVMe 不再有等待队列锁**：
+  等待侧写槽、中断侧取槽都在 `sq_lock` 内，唤醒（`bq_flush_pending`）在出锁后做，
+  其内部才接 `task_lock`。
 - 控制器生命周期状态 `NVMe_Controller::state` 是**原子变量**（acquire/release，
   迁移用 CAS），不属于锁登记表。提交闸门在 `sq_lock` 内只读它一次；
   `offline` / `shutdown` 的封口（`seal_submission`）逐个拿 `sqs[qid].sq_lock`，
@@ -83,8 +84,8 @@ cq_lock  >  sq_lock            （wait_queue.lock 与这两把都不嵌套，之
 
 | 子系统 | 锁序 | 权威位置 |
 |--------|------|----------|
-| Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock` | `block_if_equal_pointer_draft.md` §二 |
-| NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；`wait_queue.lock` 与 `sq_lock` 不嵌套 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
+| Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock`；单槽版（调用号 9）为「调用方锁 > task_lock」 | `block_if_equal_pointer_draft.md` §二 / §七.10 |
+| NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；等待位在 `sq_lock` 下，无独立队列锁 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `sink_lock` 独立单锁，临界区内**禁止**再调 printk（同锁自旋死） | `log/printk.h` |
 | r8169 TX | `tx.ring_lock` 独立；与 `tx_entry[].waitq.lock` **不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | `r8169_kernel_tx.cpp` 头注释 |
 | 内存 | **未登记**（见 §八） | — |
@@ -159,13 +160,13 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
-| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + NVMe 每 SQ 一份 `sq.wait_queue` + r8169 `rx_waitq` / `l2.waitq` / `tx_entry[256].waitq`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / NVMe / r8169 | 最高（调度链） | 新增 2026-11-06；r8169 队列补登 2026-11-08；TX entry 队列补登 2026-11-08（M2a） |
+| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + r8169 `rx_waitq` / `l2.waitq` / `tx_entry[256].waitq`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / r8169 | 最高（调度链） | 新增 2026-11-06；r8169 队列补登 2026-11-08；TX entry 队列补登 2026-11-08（M2a）；**NVMe 于 2026-11-25 退出本行**（改单槽等待位） |
 | `kmutex` / `krwlock` / `ksemaphore` 各自的 `locked_list::lock` | spinlock | 原语状态字段 + 等待队列 inner | scheduler（`sleep_sync`） | 睡眠锁自身；不进自旋锁层级 | **新增 2026-11-15**；FIFO 点唤醒，`wait_kind` 标签 |
 | ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
 | ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
-| `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / complete_commands_bank / SQ 计数器 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结 |
+| `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / waiters（每 cid 单槽）/ complete_commands_bank / SQ 计数器；等待侧「判谓词 → 落槽」与中断侧「翻谓词 → 取槽」同锁 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结；2026-11-25 保护对象增 `waiters[]`（等待队列锁随之消失） |
 | `cq_complex::cq_lock` | spinlock | CQ 环状态：head_idx / phase / is_first_time / 计数器 / doorbell 推进；仅 IRQ 路径持有 | NVMe | NVMe 外层（> `sq_lock`） | 新增 2026-11-06（替代搭车的 `wait_queue.qlock`） |
 | r8169 `board.log_lock` | spinlock | 画板日志环（多写者；锁内只 memcpy，不格式化） | r8169 | 最低；不得在其它 r8169 锁内获取 | 新增 2026-11-08 |
 | r8169 `tx.ring_lock` | spinlock | TX 描述符环写入 + `cur/dirty` + `tx_entry.block_token/owner` | r8169 | r8169 内层；**与 `tx_entry[].waitq.lock` 不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | 新增 2026-11-08（M2a） |
@@ -246,7 +247,8 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 9. **睡眠锁只做 FIFO 点唤醒，不广播**（2026-11-15）
    `kmutex` 用 `bq_pop_head` 严格交接；`ksemaphore` 每个 permit 交给队首；
    `krwlock` 用 `task::wait_kind` 标签，一次只醒队首连续的读者或一个写者。
-   `bq_pop_all` 继续留给 i8042/NVMe/r8169 的广播语义，两者不混。
+   `bq_pop_all` 继续留给 i8042/r8169 的广播语义，两者不混。
+   （NVMe 已于 2026-11-25 改为每 cid 单槽等待位，不再用 `bq_pop_all`。）
    调用号 8 `block_if_equal_tagged` 在 trap 内、`task_lock` 下写标签，与入队同一临界区。
 10. **单槽等待位（调用号 9）把「队列锁」换成「调用方锁」**（2026-11-25）
    `block_if_equal_slot(lk, slot, checker, token, wait_type)` 不建链表、不分配节点：
@@ -263,11 +265,12 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 - 内存子系统整体缺锁序表：`FPA_modify` / `BCB::lock` / `AddresSpace` 三把 /
   `kspace_pagetable_modify_lock` 之间的层级未记录，跨模块加锁路径无法校验。
   （`hcb_lock` 已于 2026-11-17 补上 IRQ 语义，见登记表；它与上述几把的层级仍未成文。）
-- **中断内不碰堆**（结构性未做，2026-11-17 记录）：NVMe CQ ISR 在
-  `wait_queue.lock` 内 `bq_pop_all` → `operator delete` → `kfree`，于是一旦
-  堆锁不是 irq-save，就构成 `wait_queue.lock → hcb_lock` 的中断内锁链。
+- **中断内不碰堆**（结构性未做，2026-11-17 记录）：`locked_list` 版 ISR 在
+  `locked_list::lock` 内 `bq_pop_all` → `operator delete` → `kfree`，于是一旦
+  堆锁不是 irq-save，就构成 `locked_list::lock → hcb_lock` 的中断内锁链。
   当前靠 `hcb_lock` 自身 irq-save 止血；根治方向是 ISR 里不释放节点
   （延迟归还 / 节点池化），以及 `sched()` 不要在 `sched_lock` 里 free ready 队列节点。
+  （NVMe 已于 2026-11-25 退出该链条：单槽等待位无节点可释放。）
 - `block_queue_spec.md` 已随句柄系统冻结（文件顶部有退役横幅），其中 §3/§4 关于
   `qlock → task_lock` 嵌套的字面张力不再维护——现行路径以 `locked_list::lock` 为准。
 - `spintrylock` 使用点的失败语义（重试间隔/放弃后的返回值）未统一，需一轮审计。

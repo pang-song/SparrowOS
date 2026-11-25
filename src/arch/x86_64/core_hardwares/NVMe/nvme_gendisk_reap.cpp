@@ -13,12 +13,13 @@
  *     「从未投出」与「已投出且已结案」）；
  *   · PRP 的销毁是本函数的责任：结案后设备不会再读 PRP List。
  *
- * 伪唤醒是常态：wait_one 醒来只代表「这条 SQ 上至少有一片结案」，
- * 调用方（gendisk::pump）必须全量 try_reap 后重判。
+ * 伪唤醒（第 4 跳前）：旧实现一条 SQ 一个等待队列，醒来只代表「这条 SQ 上
+ * 至少有一片结案」。现在等待位是每 cid 单槽，完成哪条只醒等那条的人；
+ * 重判循环仍保留为防御，调用方（gendisk::pump）照旧全量 try_reap 后重判。
  */
 #include "nvme_gendisk.h"
 #include <util/OS_utils.h>            // memmove
-#include <Scheduler/kthread_abi.h>    // block_if_equal
+#include <Scheduler/kthread_abi.h>    // block_if_equal_slot
 #include <Scheduler/task.h>           // task::event_type_t
 
 namespace {
@@ -92,10 +93,11 @@ void NVMe_gendisk::wait_one(kblk::bio& b, uint32_t cid)
     NVMe_Controller::sq_complex_t& sq = ctrl_->sqs[qid];
     if (slot >= sq.num_of_entries) return;
 
-    // 谓词重判循环：per-SQ ≠ per-cid，同一 SQ 多笔在飞时仍有伪唤醒。
-    // 无超时（与 cmd_submit_and_process 一致：控制器挂死交由 CI 观测）。
+    // 谓词重判循环：等待位是每 cid 单槽，醒来通常就是本槽完成；仍以谓词为
+    // 唯一判据（与 cmd_submit_and_process 同一条纪律）。
+    // 无超时（控制器挂死交由 CI 观测）。
     while (sq.block_tokens[slot] == NVMe::entry_block_token) {
-        block_if_equal(&sq.wait_queue, &sq.block_tokens[slot],
-                       NVMe::entry_block_token, task::event_type_t::wait_io);
+        block_if_equal_slot(&sq.sq_lock, &sq.waiters[slot], &sq.block_tokens[slot],
+                            NVMe::entry_block_token, task::event_type_t::wait_io);
     }
 }

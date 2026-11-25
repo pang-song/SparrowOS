@@ -66,8 +66,8 @@ NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsiz
     }
 
     // ---- 5. 成功：记录 ring 信息（仅物理基址，经主窗口访问）----
-    // 等待队列不在这里分配：它随 sqs[] 数组内嵌在每条 SQ 上（第 3 跳），
-    // CQ 只保留环状态与自己的 cq_lock。
+    // 等待位不在这里分配：每 cid 一个 task* 单槽，随 sqs[] 数组内嵌
+    // （第 4 跳），CQ 只保留环状态与自己的 cq_lock。
     cqs[qid].cq_ring = cq_ring_pa;
 
     return NVMe::command_result_t{};
@@ -191,7 +191,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
     // ---- 3. 释放 MSI-X 向量 ----
     msix_vec_free(qid);
 
-    // ---- 4. 清空 CQ 状态（等待队列不在这里：每 SQ 一份，随 sqs[] 生命周期）----
+    // ---- 4. 清空 CQ 状态（等待位不在这里：每 cid 单槽，随 sqs[] 生命周期）----
     cqs[qid] = cq_complex{};  // zero
 
     return r;

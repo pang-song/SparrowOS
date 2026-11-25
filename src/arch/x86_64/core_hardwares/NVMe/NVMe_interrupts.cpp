@@ -1,7 +1,7 @@
 /* ═══════════════════════════════════════════════════════════════════════
- * NVMe 中断与提交路径 — 锁纪律（第 3 跳：阻塞单位从 CQ 下沉到 SQ）
+ * NVMe 中断与提交路径 — 锁纪律（第 4 跳：阻塞单位从 SQ 下沉到 cid 单槽）
  *
- * 两把互不嵌套的锁 + 一条单向层级：
+ * 两把锁 + 一条单向层级（不再有独立的等待队列锁）：
  *
  *    cq_lock  (cq_complex::cq_lock)
  *         │
@@ -12,30 +12,27 @@
  *         ▼ 可在临界区内嵌套拿 sq_lock
  *
  *    sq_lock  (sq_complex_t::sq_lock)
- *         │
- *         ├ 保护：flying_slots、tail_idx、block_tokens[]（等待谓词）、
- *         │        complete_commands_bank[]、两个 accumulated 计数器
- *         ├ 提交路径(asynchronized_cmd_submit)持有
+ *         ├ 保护：flying_slots、tail_idx、block_tokens[]（完成谓词）、
+ *         │        waiters[]（每 cid 单槽等待位）、complete_commands_bank[]、
+ *         │        两个 accumulated 计数器
+ *         ├ 提交路径(try_cmd_submit)持有
  *         ├ 清理路径(release_cmd)持有
- *         └ 中断路径在 cq_lock 内嵌套持有（只落 CQE + 翻谓词，不碰等待队列）
- *
- *    wait_queue.lock  (Ktemplats::locked_list<task*>::lock，每 SQ 一份)
- *         ├ 保护等待队列链表本身；与 sq_lock **绝不嵌套**
- *         └ 等待侧：锁内「读 block_tokens[cid] → set_blocked → 入队」（block_if_equal）
+ *         ├ 等待侧：锁内「读谓词 → set_blocked → 落槽」(block_if_equal_slot)
+ *         └ 中断路径在 cq_lock 内嵌套持有（只落 CQE + 翻谓词 + 取走槽）
  *
  * 路径拆解：
  *
- *   [提交] asynchronized_cmd_submit
+ *   [提交] try_cmd_submit
  *     sq_lock → flying_slots.set + sq_ring[cid] + block_tokens[cid] = entry_block_token
  *             → submit_count++ → sq_lock.unlock()
  *     sq_dorbell_write(qid, sq.tail_idx)
  *     返回 cid
  *
  *   [等待/释放] cmd_submit_and_process
- *     block_if_equal(&sq.wait_queue, &block_tokens[cid], entry_block_token, wait_io)
- *       → 谓词已翻则直接返回 0；否则入队阻塞，由中断唤醒返回 1
- *     谓词重判循环：per-SQ ≠ per-cid，同一 SQ 多笔在飞时仍有伪唤醒，
- *     醒来必须重判 block_tokens[cid]，不许「醒来直接当成功」。
+ *     block_if_equal_slot(&sq.sq_lock, &sq.waiters[cid], &sq.block_tokens[cid],
+ *                         entry_block_token, wait_io)
+ *       → 谓词已翻则直接返回 0；否则落槽阻塞，由中断精准唤醒返回 1
+ *     谓词重判循环保留（防御性：醒来只代表本 cid 谓词已翻，仍以谓词为唯一判据）
  *     release_cmd(qid,cid) → sq_lock → 清 flying_slots + 边界检查
  *     返回 command_result_t
  *
@@ -44,15 +41,16 @@
  *       对每完成：持 sq_id 的 sq_lock 写 complete_commands_bank[] + block_tokens[]=0
  *                + processed_count++
  *       扫完推进 head_idx / phase / doorbell
- *     段 1 出锁（此时 CQE 与谓词全部可见；等待者要么已看到谓词翻而不入队，
- *       要么已入队 → 段 2 必然能 pop 到它，故两段之间无丢唤醒窗口）
+ *     段 1 出锁（此时 CQE 与谓词全部可见；等待者要么已看到谓词翻而不落槽，
+ *       要么已落槽 → 段 2 必然取到它，故两段之间无丢唤醒窗口）
  *     段 2（不持 cq_lock）：对本 CQ 隶属的每条 SQ
- *       锁内 bq_pop_all(sq.wait_queue) → 出锁 bq_flush_pending
+ *       持 sq_lock 收集「槽非空」的等待者（不变式：槽非空 ⇒ 谓词已翻）
+ *       → 出锁 bq_flush_pending
  *
- *   第 3 跳之前是「整条 CQ 一个 wait_queue，中断在 cq_wq_lock 里 pop」，
- *   于是形成 cq_wq_lock > sq_lock 的嵌套，且多 SQ 共享 CQ 时一次完成广播唤醒
- *   全部等待者。现在 CQ 只发布、SQ 各自唤醒，两条路径都干净。
- *   锁序总表见 Docs/LockDiscipline.md §三。
+ *   第 3 跳是「整条 SQ 一个 wait_queue」：一条 SQ 上多笔在飞时，任一完成会
+ *   弹醒同 SQ 的全部等待者，再由 block_tokens 重判送回去睡。第 4 跳把等待位
+ *   改成每 cid 一个 task* 单槽：完成哪条只醒等那条的人，伪唤醒归零，也不再
+ *   有链表节点分配。锁序总表见 Docs/LockDiscipline.md §三。
  * ═══════════════════════════════════════════════════════════════════════ */
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
@@ -93,18 +91,19 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
         return NVMe::make_not_success_kurd(kurd);
     }
 
-    // [FIX-NVMe-SW] 谓词重判循环（对齐 i8042 publish_seq 的用法）。
-    // 第 3 跳后等待队列下放到 SQ，广播范围已收缩到「同一 SQ」，但 per-SQ ≠ per-cid：
-    // 同一 SQ 多笔在飞（尤其 admin qid=0 全局共享）时，一笔完成仍会伪唤醒同 SQ 的
-    // 其余等待者。退出条件只有一个：本 cid 的谓词真的翻了。
+    // 谓词重判循环（对齐 i8042 publish_seq 的用法）。
+    // 第 4 跳后等待位是每 cid 单槽：中断完成哪条只醒等那条的人，正常路径不会
+    // 有伪唤醒。循环仍保留——醒来只代表「本 cid 谓词已翻」，判定权威永远是
+    // 谓词本身，不许出现「醒来直接当成功」的第二条路径。
     //
-    // 无超时：指针版 block_if_equal 的返回值只有 0（谓词已翻、没等）/ 1（阻塞后被
-    // 唤醒），第 3 跳起这里不再有 `res&2` 超时分支——控制器挂死的可观测性移交 CI。
+    // 无超时：block_if_equal_slot 的返回值只有 0（谓词已翻、没等）/ 1（阻塞后被
+    // 唤醒），控制器挂死的可观测性移交 CI。
     while (sq.block_tokens[cid] == NVMe::entry_block_token) {
-        block_if_equal(&sq.wait_queue,
-                       &sq.block_tokens[cid],
-                       NVMe::entry_block_token,
-                       task::event_type_t::wait_io);
+        block_if_equal_slot(&sq.sq_lock,
+                            &sq.waiters[cid],
+                            &sq.block_tokens[cid],
+                            NVMe::entry_block_token,
+                            task::event_type_t::wait_io);
     }
 
     NVMe::command_result_t r;
@@ -197,15 +196,15 @@ uint64_t NVMe_Controller::interrupt_handle(interrupt_token_t *token)
 //
 // 段 1（持 cq_lock）：把 CQ ring 里已完成的条目落进各 SQ 的
 //   complete_commands_bank[] / block_tokens[]（per-entry 持对应 sq_lock），
-//   并推进 CQ 环状态与 doorbell。段 1 只发布，不碰任何等待队列。
-// 段 2（不持 cq_lock）：对本 CQ 隶属的每条 SQ 做
-//   「wait_queue.lock 内 bq_pop_all → 出锁 bq_flush_pending」。
+//   并推进 CQ 环状态与 doorbell。段 1 只发布，不碰任何等待位。
+// 段 2（不持 cq_lock）：对本 CQ 隶属的每条 SQ，持 sq_lock 收集「槽非空」的
+//   等待者 → 出锁 bq_flush_pending。
 //
-// 两段之间为什么不会丢唤醒：等待侧的「读谓词 + 入队」在同一把
-// wait_queue.lock 内完成（见 util/locked_list.h 头注）。段 1 已把谓词翻掉，
-// 因此等待者只可能处于两种状态——已入队（段 2 必然 pop 到）或尚未入队但
-// 一读谓词就发现已翻、直接不阻塞返回。本原语无超时兜底，这条推理是唯一的
-// 正确性依据，不许把段 1 挪到唤醒之后、也不许把入队拆出临界区。
+// 两段之间为什么不会丢唤醒：等待侧的「读谓词 → 落槽」在同一把 sq_lock 内
+// 完成（block_if_equal_slot）。段 1 已把谓词翻掉，因此等待者只可能处于两种
+// 状态——已落槽（段 2 必然取到）或尚未落槽但一读谓词就发现已翻、直接不阻塞
+// 返回。本原语无超时兜底，这条推理是唯一的正确性依据，不许把段 1 挪到唤醒
+// 之后、也不许把落槽拆出 sq_lock 临界区。
 // ============================================================
 void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
 {
@@ -267,18 +266,39 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
 
     if (processed == 0) return;
 
-    // ── 段 2：只唤醒本 CQ 隶属的 SQ，且逐 SQ 两段式（锁内 pop、出锁 flush）──
+    // ── 段 2：只唤醒本 CQ 隶属的 SQ；逐 SQ「持 sq_lock 摘槽 → 出锁 flush」──
+    //
+    // 不变式（由 block_if_equal_slot 与段 1 共同保证）：
+    //   waiters[cid] 非空 ⇒ block_tokens[cid] 已翻（等待侧先判谓词后落槽，
+    //   翻谓词与落槽共用 sq_lock）。所以这里不需要再比谓词：槽里有人就是要醒；
+    //   即便有人误留，醒来重判谓词也只会让他继续睡，不会假成功。
     for (uint16_t s = 0; s < sq_count; ++s) {
-        if (sqs[s].belonged_cqid != qid) continue;
+        sq_complex_t& sq = sqs[s];
+        if (sq.belonged_cqid != qid) continue;
+
+        // 一条 SQ 至多 num_of_entries 个等待位；clamp 一次装 64 个，装满就
+        // 先出锁 flush，再从断点继续扫（已处理过的 cid 不重扫）。
+        constexpr uint16_t clamp_cap =
+            (uint16_t)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
+        uint16_t cid = 0;
         blocked_tasks_clamps_t clamp;
-        while (true) {
+        while (cid < sq.num_of_entries) {
+            bool more;
             {
-                spinlock_interrupt_about_guard g(sqs[s].wait_queue.lock);
-                bq_pop_all(&sqs[s].wait_queue, &clamp);
+                spinlock_interrupt_about_guard g(sq.sq_lock);
+                clamp.batch_count = 0;
+                while (cid < sq.num_of_entries && clamp.batch_count < clamp_cap) {
+                    task* t = sq.waiters[cid];
+                    if (t != nullptr) {
+                        sq.waiters[cid] = nullptr;
+                        clamp.arr[clamp.batch_count++] = t;
+                    }
+                    cid++;
+                }
+                more = (cid < sq.num_of_entries);
             }
-            if (clamp.batch_count == 0) break;
             bq_flush_pending(&clamp);
-            if (clamp.is_queue_empty) break;   // 已弹空且本批已 flush
+            if (!more) break;
         }
     }
 }

@@ -530,11 +530,11 @@ KURD_t NVMe_Controller::pre_init()
         ksetmem_8(va, 0, bytes);
         this->sqs = static_cast<sq_complex_t*>(va);
         /* FPA 原始页只保证「内容为 0」，**不跑构造**。sq_complex_t 内嵌
-         * Ktemplats::locked_list<task*>（wait_queue），而 locked_list 自
-         * f3885a9 起是多态类型：vptr 只在构造函数里写。若把 ksetmem 当构造，
-         * 第一个在这个 SQ 上阻塞的线程就会经 vptr=0 跳飞（#PF cr2=0）。
-         * 逐个 placement new：数值清零 + 成员构造，与上面的 ksetmem 等价，
-         * 但把 vptr 正确落下。数量必须与上面的分配长度同式。 */
+         * spinlock_cpp_t（sq_lock），它带用户提供的构造函数；C++ 对象必须
+         * 真构造，不能把 ksetmem 当构造用。
+         * 逐个 placement new：值初始化（整结构清零，含 waiters[]）+
+         * 成员构造（锁状态），与上面的 ksetmem 等价但语义正确。
+         * 数量必须与上面的分配长度同式。 */
         for (uint32_t i = 0; i < (uint32_t)(logical_processor_count + 1); ++i)
             new (&this->sqs[i]) sq_complex_t();
     }
