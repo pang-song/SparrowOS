@@ -1,7 +1,11 @@
 # 魔法断点前端（kshell_v2_ci）
 
 > guest 侧 `src/include/util/kshell_v2_ci.h` / `src/utils/kshell_v2_ci.cpp`；宿主侧 `Tools/kshell-ci/`。
-> 定位：**AI / CI 最友好的 kshell 前端**——无需屏幕键盘，由宿主脚本全程驱动。
+> 定位：**特殊用途前端** —— 需要宿主逐条注入命令、中途看现场时才用它。
+>
+> 2026-11-25 起：**日常回归不再走这里**。默认前端已改为 `SCRIPT`（initramfs 顺序脚本，
+> 见 `SCRIPT_FRONTEND_DRAFT.md`），它用 stock QEMU 就能跑，不需要 patched QEMU / gdb 桩。
+> 本文保留 magic-bp 的完整机制说明，供"要看现场 / 要逐步注入"的场景使用。
 
 ## 1. 原理
 

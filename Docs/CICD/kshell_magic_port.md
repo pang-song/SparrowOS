@@ -3,6 +3,11 @@
 > 目标：把 kshell_v2 的「魔法断点前端」接进 CI/CD——让**脚本 / 子 agent** 能无人值守地注入命令、
 > 收结构化输出、判定结果。**与人类启动路径物理隔离。**
 
+> ⚠ **2026-11-25 起默认 CI 路径不是这条**：默认前端已转正为 `SCRIPT`
+> （initramfs 顺序脚本，见 `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md` §9.2），
+> 跑测入口是 `Tools/kshell-ci/run-script.sh`，**stock QEMU 即可，不需要 patched
+> QEMU / gdb 桩**。本文的 magic-bp 链路降为"要逐条注入、要看现场"的特殊工具。
+
 ## 1. 工具清单（都在 `kernel/Tools/kshell-ci/`）
 
 | 工具 | 作用 |
