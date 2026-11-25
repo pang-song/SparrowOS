@@ -248,6 +248,13 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
    `krwlock` 用 `task::wait_kind` 标签，一次只醒队首连续的读者或一个写者。
    `bq_pop_all` 继续留给 i8042/NVMe/r8169 的广播语义，两者不混。
    调用号 8 `block_if_equal_tagged` 在 trap 内、`task_lock` 下写标签，与入队同一临界区。
+10. **单槽等待位（调用号 9）把「队列锁」换成「调用方锁」**（2026-11-25）
+   `block_if_equal_slot(lk, slot, checker, token, wait_type)` 不建链表、不分配节点：
+   等待者落进调用方给的 `task*` 单槽，`lk` 由调用方提供，且必须就是唤醒侧
+   「翻谓词 + 取槽」持有的那把锁（两侧不同锁 = 丢唤醒，本原语无超时兜底）。
+   锁序与 7 号同构：`lk > task_lock`；唤醒侧锁内只取槽，`bq_flush_pending` 留在锁外。
+   槽位非空时再落第二个等待者属调用方记账错误（槽位复用），trap 内直接 panic，
+   不允许静默覆盖成永久挂起。首个使用者：NVMe `sq_complex_t::waiters[cid]`。
 
 ---
 

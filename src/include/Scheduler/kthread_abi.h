@@ -3,6 +3,7 @@
 #include "Scheduler/scheduler_types.h"
 #include "Scheduler/task.h"                  // task::event_type_t（指针版第 4 参）
 #include "util/locked_list.h"                // Ktemplats::locked_list（指针版 arg0）
+#include "util/lock.h"                       // spinlock_cpp_t（单槽版 arg0）
 #include "arch/x86_64/abi/pt_regs.h"
 struct kthread_creating_package;
 class task;
@@ -36,6 +37,14 @@ extern "C" {
     uint64_t block_if_equal_tagged(Ktemplats::locked_list<task*>* q, uint64_t* checker,
                                    uint64_t block_token, task::event_type_t wait_type,
                                    uint64_t wait_kind);
+    // 单槽版（调用号 9）：等待者落进「每 (对象, 槽号) 一格」的 task* 单槽，
+    // 「判谓词 + 落槽」由调用方提供的锁保护，不分配节点、不建链表、不引入队列锁。
+    //   · 锁序：lk > task_lock；唤醒侧必须在**同一把 lk** 下取槽，出锁后再
+    //     bq_flush_pending（两段式，与 locked_list 版同纪律）
+    //   · 槽位非空时再落第二个等待者 = 调用方记账错误，trap 内 panic
+    //   返回值：0 = 谓词已翻、没等；1 = 阻塞后被唤醒
+    uint64_t block_if_equal_slot(spinlock_cpp_t* lk, task** slot, uint64_t* checker,
+                                 uint64_t block_token, task::event_type_t wait_type);
     uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result);
     ckurd release_kthread(uint64_t tid);
     // bq_pop_all / bq_flush_pending 见 Scheduler/bq_system.h（C++ 链接，非 syscall 入口）

@@ -130,6 +130,11 @@ namespace kthread_call_num {
     // 带等待标签版：参数同 7，另加第 5 参 r8 = sync_wait_kind_t。
     // 睡眠锁（kmutex/krwlock/ksemaphore）用它入队；7 号继续服务既有驱动。
     constexpr uint64_t block_if_equal_tagged = 8;
+    // 单槽版（futex 风格）：等待者落进调用方给的 task* 单槽，而不是链表。
+    //   rdi = 保护「谓词 + 等待槽」的锁（调用方提供）
+    //   rsi = task** 单槽    rdx = 谓词地址    rcx = 哨兵    r8 = wait_type
+    // 无节点分配、无队列锁：唤醒侧在同一把锁下取走槽指针，出锁后 flush。
+    constexpr uint64_t block_if_equal_slot = 9;
 };
 
 constexpr uint8_t DEFAULT_PRIVSTACK_PGS_COUNT = 4;

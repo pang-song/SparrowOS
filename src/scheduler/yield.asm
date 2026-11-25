@@ -12,6 +12,8 @@ bits 64
 %define KTHREAD_CALL_BLOCK_IF_EQUAL  7
 ; 8 号：带等待标签（第 5 参 r8）的阻塞入口；7 号保留给既有驱动。
 %define KTHREAD_CALL_BLOCK_IF_EQUAL_TAGGED  8
+; 9 号：单槽版（futex 风格）。rdi=锁, rsi=task** 槽, rdx=谓词, rcx=哨兵, r8=wait_type。
+%define KTHREAD_CALL_BLOCK_IF_EQUAL_SLOT    9
 idt_style_load:
     ;这里还要根据特权级是不是ring 3进行swapgs
     mov rsp, rdi
@@ -132,6 +134,12 @@ KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL
 global block_if_equal_tagged
 block_if_equal_tagged:
 KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL_TAGGED
+
+; 单槽版（futex 风格）：rdi = 锁, rsi = task** 单槽, rdx = 谓词, rcx = 哨兵,
+; r8 = wait_type。模板同样只置 rax 后 int 226，参数寄存器原样进帧。
+global block_if_equal_slot
+block_if_equal_slot:
+KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL_SLOT
 
 global gs_offsetptr_dumper
 gs_offsetptr_dumper:

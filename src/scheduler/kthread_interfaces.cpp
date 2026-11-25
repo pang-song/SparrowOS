@@ -479,6 +479,69 @@ void block_if_equal_tagged_cppenter(x64_standard_context_v2 *context)
                           (uint8_t)kind);
 }
 
+// ── 单槽版 block_if_equal（调用号 9）────────────────────────────────────
+// 与 7 号只差「等待者放在哪里」：7 号挂进 locked_list（链表 + 队列自带锁），
+// 9 号交给调用方「每 (对象, 槽号) 一格」的 task* 单槽，并用调用方提供的锁
+// 让「判谓词 + 落槽」与唤醒侧互斥。不分配节点、不建表、不新增第二把锁。
+//
+// 契约（其余逐条与 7 号相同）：
+//   1. lk 必须就是唤醒侧翻谓词、取槽时持有的那把锁——两侧不同锁即丢唤醒。
+//   2. 落槽前槽位非空 = 同一槽出现第二个等待者（槽位复用 / 记账错误）：
+//      后到者会被覆盖成永久挂起（本原语无超时兜底），故就地炸。
+//   3. 返回值只有 0（谓词已翻、没等）/ 1（阻塞后被唤醒），与 7 号同义。
+static void block_if_equal_slot_commit(x64_standard_context_v2 *context,
+                                       spinlock_cpp_t* lk,
+                                       task** slot,
+                                       uint64_t* check_address,
+                                       uint64_t block_token,
+                                       task::event_type_t wait_type)
+{
+    per_processor_scheduler* scheduler = get_self_scheduler();
+    task* blocked_task = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+
+    if (lk == nullptr || slot == nullptr || check_address == nullptr)
+        panic_v2(context, "block_if_equal_slot: null lock/slot/predicate");
+
+    bool should_block = false;
+    {
+        // 「读谓词 → set_blocked → 落槽」同一临界区（与 7 号同一纪律）：
+        // 唤醒侧「锁内取槽 → 出锁 bq_flush_pending」与之互斥，
+        // 因此不存在「读到旧哨兵且没被唤醒者看见」的丢唤醒窗口。
+        spinlock_interrupt_about_guard g(*lk);
+        if (*check_address == block_token) {
+            if (*slot != nullptr)
+                panic_v2(context, "block_if_equal_slot: waiter slot already occupied");
+            context->rax = 1;   // 返回值：醒来时由唤醒者覆写为 1
+            {
+                spinlock_interrupt_about_guard h(blocked_task->task_lock);
+                kthread_common_save(context, true, blocked_task);
+                if (!blocked_task->set_blocked())
+                    panic_with_kurd(context, make_kthreads_set_state_fatal());
+                blocked_task->task_event_shift(wait_type);
+                blocked_task->on_blockers_queue_bit = true;
+                blocked_task->wait_kind = (uint8_t)sync_wait_kind_t::wait_generic;
+            }
+            *slot = blocked_task;
+            should_block = true;
+        } else {
+            context->rax = 0;   // 谓词已翻：整字清零返回（同 7 号，不做位掩码）
+        }
+    }
+    if (should_block) {
+        scheduler->next_task_with_routine();
+    }
+}
+
+void block_if_equal_slot_cppenter(x64_standard_context_v2 *context)
+{
+    block_if_equal_slot_commit(context,
+                               (spinlock_cpp_t*)context->rdi,
+                               (task**)context->rsi,
+                               (uint64_t*)context->rdx,
+                               context->rcx,
+                               (task::event_type_t)context->r8);
+}
+
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
 {
     switch(frame->rax){
@@ -510,6 +573,11 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
         case kthread_call_num::block_if_equal_tagged:
         {
             block_if_equal_tagged_cppenter(frame);
+            break;
+        }
+        case kthread_call_num::block_if_equal_slot:
+        {
+            block_if_equal_slot_cppenter(frame);
             break;
         }
         default:
