@@ -8,8 +8,8 @@
 //   mmu_partition 的台账节点（RBTree）走全局 operator new，所以重建之前
 //   必须已经有堆；而堆自身只要页框，不需要页表。
 //
-// 数据面：16 MiB 连续页（panic_pmem，mark = panic_property）+ 紧跟其后的
-//   256 KiB 位图（init_heap 约定 1 bit = 8 字节 ⇒ 数据面/64）。
+// 数据面：128 MiB 连续页（panic_pmem，mark = panic_property）+ 紧跟其后的
+//   2 MiB 位图（init_heap 约定 1 bit = 8 字节 ⇒ 数据面/64）。
 //   两者都在 init 交接的物理访问窗里（[0, dram_top) 已整段映射），
 //   地址一律 `vbase + PA` —— **不为堆另建任何 MMU 映射**。
 //
@@ -27,7 +27,7 @@
 bool panic_heap_init(uint64_t vbase, uint64_t pa_limit);
 
 bool     panic_heap_ready();
-uint64_t panic_heap_capacity();    ///< 数据面字节数（16 MiB）
+uint64_t panic_heap_capacity();    ///< 数据面字节数（128 MiB）
 uint64_t panic_heap_free_bytes();  ///< 剩余可分配字节（按 8B 粒度折算）
 uint64_t panic_heap_used_bytes();  ///< 当前存活分配的 payload 累计
 

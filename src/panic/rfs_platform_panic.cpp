@@ -34,7 +34,7 @@
 /* ── 环境装配（rfs_env_t）：与上面四个自由函数并存的第二形态 ──
  * 四张表照搬自由函数的实现口径（页框 = panic_pmem、窗 = g_pa_window_vbase、
  * 日志 = panic_log、墙钟 = panic_time_now）；heap 表走
- * panic_heap_try_alloc/panic_heap_free（panic_heap.cpp 的 16 MiB 堆，**可失败**：
+ * panic_heap_try_alloc/panic_heap_free（panic_heap.cpp 的 128 MiB 堆，**可失败**：
  * 失败返回 nullptr，不停机——ravenfs 分配器的失败原子依赖这一点）。 */
 #include "abi/env_page_space.h"        /* page_space_4k：字节/ppn 对齐换算 */
 #include "init/ravenfs/rfs_env.h"      /* rfs_env_t / rfs_env_complete */

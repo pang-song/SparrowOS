@@ -17,7 +17,7 @@ add_executable(panic.elf
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_printk.cpp
 
     # 资源：堆 / 物理窗 / 页表 / 栈 / 时间
-    ${CMAKE_CURRENT_SOURCE_DIR}/panic_heap.cpp    # 16MiB 堆 + panic 侧 operator new/delete
+    ${CMAKE_CURRENT_SOURCE_DIR}/panic_heap.cpp    # 128MiB 堆 + panic 侧 operator new/delete
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_pmem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_mmu.cpp     # panic 平台：panic_pmem + bbs 物理窗
     ${CMAKE_CURRENT_SOURCE_DIR}/panic_stack.cpp   # 两段栈：起始小栈 + 大业务栈

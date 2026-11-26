@@ -27,7 +27,7 @@ PANIC_IMAGE_MAX = 16M;
 /* 起始小栈 = 16 KiB（设计方 2026-10-31 定的两段栈架构）。
  *
  * 这一段只承载 stage1 的环境准备（IDT/GDT、bbs 自指引导、串口、页框账本、
- * 16 MiB 堆、MMU 重建），量过：实测高水位见串口 `panic_stack: boot stack
+ * 128 MiB 堆、MMU 重建），量过：实测高水位见串口 `panic_stack: boot stack
  * peak=...`。**业务阶段不在这一段上**：MM/MMU 就绪后由 panic_stack.cpp 向
  * panic_pmem 要 512 KiB（阶梯回退 256/128/64K）、经运行期分区映射成 WB 内存、
  * 上下各留一个 4 KiB not-present 洞，再由 entry.asm 在汇编里切过去。

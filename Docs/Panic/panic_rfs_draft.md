@@ -96,7 +96,7 @@ inode 数据面 / root inode 都得靠 mount 逐项验；能挂上才说明后�
 
 ## 5. 内存与栈
 
-- 卷对象 + RBTree 节点：panic 堆（16 MiB）。
+- 卷对象 + RBTree 节点：panic 堆（128 MiB）。
 - SB / GPT 共用探测缓冲：64 KiB（SB 只需 4 KiB；GPT 项数组按块流式读），
   一次分配扫完所有 NS；命中/不命中都只**拿指针读头部字段**，不把 4 KiB 的
   `RavenSuperblock` 拷到栈上。分区视图 16 个走 BSS + placement new，
@@ -135,7 +135,7 @@ QEMU 日志与反汇编对出来的账目：
 
 ```
 [起始小栈 16 KiB]
-  pmem 账本 → 16 MiB 堆 → MMU 重建 → 申请/映射大栈
+  pmem 账本 → 128 MiB 堆 → MMU 重建 → 申请/映射大栈
 [entry.asm 切栈]
 [大业务栈 512 KiB]
   时间源 → NVMe（全部控制器/裸 NS）→ RavenFS（按 UUID 找卷 + 挂载）

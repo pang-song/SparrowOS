@@ -18,7 +18,7 @@
 // ════════════════════════════════════════════════════════════════════
 #include "panic/panic_nvme.h"
 
-#include "panic/panic_heap.h"       // 16MiB 堆（controller 对象 + 台账节点）
+#include "panic/panic_heap.h"       // 128MiB 堆（controller 对象 + 台账节点）
 #include "panic/panic_mmu.h"        // 运行期 UC 映射（BAR / ECAM / DMAR）
 #include "panic/panic_pmem.h"       // DMA 页框（页框账本唯一出口）
 #include "panic/panic_printk.h"     // 日志（vprintkv2）

@@ -172,11 +172,11 @@ CR3 切回 gKernelSpace（用户进程的低半没有蹦床映射）
 只做"没有它就没法分配/没法打印"的事，顺序固定：
 
 ```
-IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 16 MiB 堆 → MMU 重建 → 申请大栈
+IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 128 MiB 堆 → MMU 重建 → 申请大栈
 ```
 
 - 页框账本：在 init 交接的 `pages_arr` 上重建（`panic_pmem`），并做一次探针分配自证；
-- 堆：16 MiB 数据面 + 位图，**必须早于 MMU**（`mmu_partition` 的 RBTree 走全局 `new`）；
+- 堆：128 MiB 数据面 + 位图，**必须早于 MMU**（`mmu_partition` 的 RBTree 走全局 `new`）；
 - MMU：`adopt 根 → mark_foreign → claim 同名槽 → 逐条 adopt 台账 → set_arena → seal`，
   重建后重算 FNV-1a 与 bbs 指纹比对；
 - 大栈：512 KiB 目标 / 64 KiB 下限，两端 guard 页；**切栈由 `entry.asm` 做**，语言层不碰 RSP。

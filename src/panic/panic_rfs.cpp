@@ -23,7 +23,7 @@
  *   · 也就是说：panic 不再是"挂上到 halt 为止、一个字节都不写"的旧模型——只有
  *     dump 通道本身仍是"能写就写、失败只降级"，卸载手续不改变故障现场的其他内存。
  *
- * 内存：卷对象与 RBTree 节点走 panic 堆（16 MiB）；SB 探测缓冲与 FS 的 DMA
+ * 内存：卷对象与 RBTree 节点走 panic 堆（128 MiB）；SB 探测缓冲与 FS 的 DMA
  * scratch 走 panic_pmem（物理连续页，mark = panic_property），用完即还。
  *
  * 失败一律降级：没配置 / 没盘 / 没有卷命中 / 挂载失败 —— 打日志返回 false，

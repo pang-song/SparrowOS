@@ -140,7 +140,7 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
     const uint32_t rows = scr.verticalResolution / UNIFONT_CELL_H;
     if (cols == 0 || rows == 0) return false;
 
-    // cell_matrix 从 panic 世界的全局堆出（panic_heap，16 MiB 数据面）。
+    // cell_matrix 从 panic 世界的全局堆出（panic_heap，128 MiB 数据面）。
     // 大小完全由 GOP 分辨率推出：cols × rows × 每格预留字节。
     // 先做预算闸门：装不下就整屏放弃（串口继续）——不在崩溃现场二次规划，
     // 也绝不让 new 走到 OOM halt。余量覆盖 init_heap 单次分配的

@@ -1,6 +1,6 @@
 #include "abi/panic_v2.h"
 #include "panic/panic_backends.h"                     // 内置后端（串口）
-#include "panic/panic_heap.h"                          // 16MiB 堆（复用 init_heap 算法）
+#include "panic/panic_heap.h"                          // 128MiB 堆（复用 init_heap 算法）
 #include "panic/panic_pmem.h"                          // 页框级 MM（账本 + 分配）
 #include "panic/panic_mmu.h"                           // 重建 init 的 P4（复用 kernel_mmu）
 #include "panic/panic_time.h"                          // 只读时间源（RTC / TSC / HPET）
@@ -246,7 +246,7 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
                           (unsigned long)bbs->segs_descriptor_off);
     }
 
-    // ── 堆：页框级 MM 就绪后**第一时间**建（16 MiB 数据面 + 256 KiB 位图）──
+    // ── 堆：页框级 MM 就绪后**第一时间**建（128 MiB 数据面 + 2 MiB 位图）──
     //   时机不能晚：mmu_partition 的台账节点（RBTree）走全局 operator new，
     //   MMU 重建之前就必须有堆；而堆自身只要页框，不需要页表。
     //   数据面/位图都经物理访问窗（vbase + PA），不为堆另建 MMU 映射。

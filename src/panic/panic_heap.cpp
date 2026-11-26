@@ -6,7 +6,7 @@
 #include <stddef.h>                  // size_t（operator new 签名）
 
 // ════════════════════════════════════════════════════════════════
-// panic_heap.cpp — panic 世界的 16 MiB 堆 + 全局 operator new/delete 接线
+// panic_heap.cpp — panic 世界的 128 MiB 堆 + 全局 operator new/delete 接线
 //
 // 与 init.elf 的关系：
 //   · 算法：`init_heap` 类（src/init/init_heap_v3.cpp）原样编进 panic.elf，
@@ -16,14 +16,14 @@
 //     src/init/init_heap_new.cpp，不随算法一起链接进来。
 //
 // 内存从哪来：
-//   · 数据面 16 MiB + 位图 256 KiB 一次向 panic_pmem 要连续页
+//   · 数据面 128 MiB + 位图 2 MiB 一次向 panic_pmem 要连续页
 //     （mark = panic_property，后续分配绝不会回抢）；
 //   · 访问不经页表：init 已把 [0, dram_top) 整段铺进 panic_table，
 //     panic 世界一律 `vbase + PA`。堆不新增任何映射（这是本模块存在的
 //     前提：MMU 重建之前就要能 new）。
 //
 // 失败处理：
-//   · init 失败（没有 16 MiB 连续页）= 没有堆 → 调用方整块降级；
+//   · init 失败（没有 128 MiB 连续页）= 没有堆 → 调用方整块降级；
 //   · 运行期 OOM = 设计错误（屏幕矩阵有预算闸门）→ 打日志停住，
 //     不返回 nullptr。
 // ════════════════════════════════════════════════════════════════
@@ -33,9 +33,10 @@ extern vaddr_t g_pa_window_vbase;
 
 namespace {
 
-constexpr uint32_t kDataBytes   = 16u * 1024u * 1024u;   // 16 MiB
+constexpr uint32_t kDataMiB     = 128u;                   // RavenFS 大卷位图预算
+constexpr uint32_t kDataBytes   = kDataMiB * 1024u * 1024u; // 128 MiB
 // init_heap 的 bitmap 粒度为 1 bit = 8 字节 ⇒ 位图字节 = 数据面 / 64。
-constexpr uint32_t kBitmapBytes = kDataBytes / 64;       // 256 KiB
+constexpr uint32_t kBitmapBytes = kDataBytes / 64;       // 2 MiB
 constexpr uint64_t kPageBytes   = 0x1000;
 constexpr uint8_t  kDataAlignLog2 = 12;                  // 4K 对齐：不额外抬高碎片门槛
 
@@ -75,8 +76,9 @@ bool panic_heap_init(uint64_t vbase, uint64_t pa_limit)
                                             page_state_t::panic_property);
     if (pa == 0) {
         panic_log::printk("panic_heap: FAIL no %lu contiguous pages "
-                          "(want 16MiB data + %luKiB bitmap)\n",
+                          "(want %luMiB data + %luKiB bitmap)\n",
                           (unsigned long)npg,
+                          (unsigned long)kDataMiB,
                           (unsigned long)(kBitmapBytes / 1024));
         return false;
     }
@@ -97,8 +99,9 @@ bool panic_heap_init(uint64_t vbase, uint64_t pa_limit)
                                (vaddr_t)(g_data_va + kDataBytes));
 
     g_ready = true;
-    panic_log::printk("panic_heap: ready data=16MiB bitmap=%luKiB "
+    panic_log::printk("panic_heap: ready data=%luMiB bitmap=%luKiB "
                       "pa=0x%lx va=0x%lx pages=%lu\n",
+                      (unsigned long)kDataMiB,
                       (unsigned long)(kBitmapBytes / 1024),
                       (unsigned long)g_data_pa,
                       (unsigned long)g_data_va,
