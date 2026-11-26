@@ -21,9 +21,10 @@
  * 唯一提交点，所以 flush 会更换句柄号；卷租约与文件名不变。关机的收尾顺序
  * 见 §7.3：drain → commit（不 reopen）→ 释放句柄钉 → 释放卷租约 → umount。
  *
- * kglog（§4.2）是独立落点：全局内核环（`kernel_ring()`）按
- * `[88B leave_with_log_header][环有效前缀]` 瞬时写盘，不取租约、不钉句柄、
- * 不参与 P/C；`close()` 即提交点。
+ * kglog（§4.2）是独立落点：全局内核环（`kernel_ring()`）经 `snapshot_valid()`
+ * 在环锁内拷贝快照，再按 `[88B leave_with_log_header][环有效前缀]` 瞬时写盘，
+ * 不取租约、不钉句柄、不参与 P/C；`close()` 即提交点。快照与活环解耦，
+ * 写者继续写不会让本次转储撕裂。
  */
 #include "rfs_log_backend.h"
 
@@ -92,6 +93,14 @@ char     g_text[kTextChunk];
 
 /// `default_kglog_path` 的静态落点（§4.2：指向静态缓冲，禁全局构造函数）。
 char g_kglog_default[96] = {};
+
+/// kglog 快照暂存（锁外渲染/落盘的工作副本）。
+/// 尺寸对齐 init.ld / init_v4.ld 的 INIT_RING_SIZE（2 MiB）；环若变大，
+/// snapshot_valid() 返回 false → 命令报 `reason=snapshot`，绝不截断输出。
+/// 为什么常驻 BSS：kglog 是低频取证命令，2 MiB 换来「快照与活环彻底解耦」，
+/// 比在命令路径上向 kpoolmemmgr 要一块大页更可控（宪法 §3.4：不做隐式分配）。
+constexpr uint64_t kKglogStageBytes = 2ull << 20;
+uint8_t g_kglog_stage[kKglogStageBytes];
 
 void copy_str(char* dst, uint32_t cap, const char* src)
 {
@@ -699,6 +708,12 @@ bool commit_file(bool reopen)
 }
 
 /// 把全局内核环按 `[88B header][有效前缀]` 写进一个文件（kglog 的唯一落盘实现）。
+///
+/// 一致性（设计方 2026-11-26 拍板 A）：**锁内拷贝快照，锁外渲染/落盘**。
+/// 以前直接从活环 pwrite，写者（klog::printk / IRQ）会把正在读的字节改掉，
+/// 头里的 mileage/record_count 与正文也可能跨时刻。现在 snapshot_valid()
+/// 在 `kernel_ring()->lock` 内一次取出「几何 + 有效前缀线性化拷贝」，之后的
+/// 头组装和 pwrite 全部基于这份拷贝，活环怎么绕都不影响本次输出。
 bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
 {
     DmesgRingBuffer_v2* ring = kernel_ring();
@@ -707,20 +722,15 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
         copy_str(out.detail, sizeof(out.detail), "kernel_ring");
         return false;
     }
-    const DmesgRingBuffer_soul* soul = ring->get_soul();
-    if (soul == nullptr || soul->buff == nullptr || soul->buffSize == 0) {
-        copy_str(out.reason, sizeof(out.reason), "no_ring");
-        copy_str(out.detail, sizeof(out.detail), "ring_unbound");
+
+    DmesgRing_snapshot snap{};
+    if (!ring->snapshot_valid(g_kglog_stage, sizeof(g_kglog_stage), &snap)) {
+        copy_str(out.reason, sizeof(out.reason), "snapshot");
+        copy_str(out.detail, sizeof(out.detail), "ring_unbound_or_too_large");
         return false;
     }
 
-    const uint64_t size    = soul->buffSize;
-    const uint64_t mileage = soul->accumulate_mileage;
-    const uint64_t valid   = (mileage < size) ? mileage : size;
-    const uint64_t start_mileage = mileage - valid;
-    const uint64_t start   = start_mileage % size;
-    const uint64_t first   = (size - start < valid) ? (size - start) : valid;
-    const uint64_t second  = valid - first;
+    const uint64_t valid = snap.valid;
 
     leave_with_log_header hdr = {};
     hdr.magic         = LEAVE_WITH_LOG_MAGIC;
@@ -728,9 +738,9 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
     hdr.header_bytes  = sizeof(leave_with_log_header);
     hdr.payload_bytes = valid;
     hdr.total_bytes   = sizeof(leave_with_log_header) + valid;
-    hdr.record_count  = soul->accumulate_record_count;
-    hdr.mileage       = mileage;
-    hdr.buff_size     = size;
+    hdr.record_count  = snap.records;
+    hdr.mileage       = snap.mileage;
+    hdr.buff_size     = snap.buff_size;
     copy_str(hdr.target_uuid, sizeof(hdr.target_uuid), vs->uuid);
 
     living_file_t f = vs->fs->open(path);
@@ -749,14 +759,13 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
         return false;
     }
 
-    const uint8_t* base = static_cast<const uint8_t*>(soul->buff);
+    // 头 + 快照正文（两段 pwrite；正文 <= 快照的有效前缀）。
     uint64_t off = 0;
-    const struct { const uint8_t* p; uint64_t n; } segs[3] = {
+    const struct { const uint8_t* p; uint64_t n; } segs[2] = {
         { reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr) },
-        { base + start, first },
-        { base, second },
+        { g_kglog_stage, valid },
     };
-    for (uint32_t i = 0; i < 3; ++i) {
+    for (uint32_t i = 0; i < 2; ++i) {
         if (segs[i].n == 0) continue;
         const int64_t w = vs->fs->pwrite(f, segs[i].p, segs[i].n, off);
         if (w < 0 || (uint64_t)w != segs[i].n) {
@@ -777,7 +786,7 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
     }
 
     out.bytes   = off;
-    out.records = hdr.record_count;
+    out.records = snap.records;
     return true;
 }
 

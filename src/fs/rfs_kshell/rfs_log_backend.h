@@ -183,6 +183,8 @@ shutdown_result shutdown_finalize();
 /**
  * `kglog [<X:><abs>]`（KR-11 / §4.2）：把全局内核环（`kernel_ring()`）按
  * `[88B header][环有效前缀]` 瞬时写入目标文件。
+ *   · 一致性：`snapshot_valid()` 在 `kernel_ring()->lock` 内拷贝，锁外落盘；
+ *     写者继续写环不会撕裂本次输出（设计方 2026-11-26）。
  *   · spec 为空 = 用 `default_kglog_path`（未就绪时该指针为空 → 报错）；
  *   · 命令自己 `open → truncate(0) → pwrite → close`，不取租约、不钉句柄、
  *     不参与 P/C；`close()` 即 inode 提交点。
