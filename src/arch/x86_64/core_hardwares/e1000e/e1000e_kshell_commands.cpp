@@ -15,6 +15,8 @@
  *                         H1：经 family profile 写一条 PHY 寄存器（DANGEROUS），
  *                         写完回读校验；没有 profile（I219）时明确报错
  *   e1000e tx <len> <n>   提交一批 n 帧（同一块 DMA 缓冲），tx_wait_on 轮询完成
+ *   e1000e hello [cycles] H3：发 cycles 轮 25 B hello 帧（0x88b5 / "Hello,World"），
+ *                         每轮等 DD 并打一条 `tx_hello` 契约行（默认 3，上限 8）
  *   e1000e status         phase / 设备 ID / link 观测 / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
  *
@@ -95,7 +97,7 @@ pcie_cfg::bdf_t     g_bdf{};
 // 环是单写（作业线程）单读（shell 线程），一把 spinlock 保护；**锁内只 memcpy**，
 // 格式化与 printk 都在锁外（环锁是叶锁，见 Docs/LockDiscipline.md §四.2）。
 // ════════════════════════════════════════════════════════════════════
-enum class job_kind_t : uint8_t { none = 0, online, tx, txhold };
+enum class job_kind_t : uint8_t { none = 0, online, tx, txhold, hello };
 enum class job_state_t : uint8_t { idle = 0, pending, done, failed };
 
 const char* job_kind_name(job_kind_t k)
@@ -105,6 +107,7 @@ const char* job_kind_name(job_kind_t k)
     case job_kind_t::online: return "online";
     case job_kind_t::tx:     return "tx";
     case job_kind_t::txhold: return "txhold";
+    case job_kind_t::hello:  return "hello";
     default:                 return "none";
     }
 }
@@ -389,6 +392,9 @@ uint64_t  g_frame_bytes = 0;
 
 constexpr uint64_t kFrameBufferBytes = 4096;
 constexpr uint16_t kTxCaseMaxFrames = 200;
+/// H3 `e1000e hello [cycles]`：默认 3 轮（计划 D6），上限 8（命令参数错误而非截断）。
+constexpr uint32_t kHelloDefaultCycles = 3;
+constexpr uint32_t kHelloMaxCycles     = 8;
 
 bool same_bdf(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b)
 {
@@ -561,8 +567,13 @@ void auto_locate_cb(const pcie_cfg::bdf_t& bdf, void* ud)
 
 /**
  * 一页 DMA 的测试帧：广播目的 + 固定源 MAC + 0x88B5 实验以太类型。
- * 内容写进 PHYACC 映射的物理页；本跳是 TCG/QEMU，主机与 guest 同内存，
- * 不需要 cache flush。真机路径要在门铃前补 cache 维护（另立一跳）。
+ * 内容写进 PHYACC 映射的物理页。
+ *
+ * cache 纪律（计划 §3 H3.4，x86 事实）：x86-64 上 PCIe DMA 对 WB 内存是
+ * cache-coherent（设备读会 snoop CPU cache），所以默认**不需要** clflush、
+ * 也不需要 invalidate；只有页面属性为 WC/UC 时才需要 sfence。真机若出现
+ * 「描述符/帧内容不是我们写的那份」，先查页属性，不要先加无条件 clflush
+ * （那会掩盖真正的问题）。
  */
 bool ensure_frame_buffer(uint16_t len)
 {
@@ -594,6 +605,45 @@ bool ensure_frame_buffer(uint16_t len)
     f[12] = 0x88; f[13] = 0xB5;              // ethertype：实验用
     for (uint16_t i = 14; i < len; ++i)
         f[i] = (uint8_t)(0x40 + (i & 0x3F));
+    return true;
+}
+
+// ── H3：hello 帧（25 B 逻辑帧，不含 FCS）────────────────────────────
+//
+// 契约（计划 §3.3 / §3.5；对端 LpVice `spdb-hello-recv` 逐字符对账）：
+//   0..5   ff:ff:ff:ff:ff:ff
+//   6..11  RAR0 MAC
+//   12..13 0x88 0xB5（大端：先 88 后 B5）
+//   14..24 "Hello,World"（11 B，无 NUL）
+// `TCTL.PSP` 已置位 → 硬件补到 60 B；描述符 `IFCS` → 硬件加 FCS。
+// 缓冲区**复用** `ensure_frame_buffer()` 那一块（g_frame_pa），不另开缓存。
+constexpr uint16_t kHelloFrameBytes   = 25;
+constexpr uint32_t kHelloPayloadBytes = 11;
+/// 11 B 正文 + NUL：帧里只拷前 11 字节（契约要求无 NUL），日志用 `%s`。
+constexpr char kHelloPayloadText[] = "Hello,World";
+static_assert(sizeof(kHelloPayloadText) - 1 == kHelloPayloadBytes,
+              "hello payload must be exactly \"Hello,World\" (11 B)");
+static_assert(14 + kHelloPayloadBytes == kHelloFrameBytes,
+              "hello frame = 14 B header + payload (no FCS)");
+
+bool build_hello_frame(const uint8_t mac[6], uint16_t* len_out)
+{
+    if (mac == nullptr || len_out == nullptr)
+        return false;
+    if (!ensure_frame_buffer(kHelloFrameBytes) || g_frame_va == nullptr)
+        return false;
+
+    uint8_t* f = g_frame_va;
+    for (uint32_t i = 0; i < 6; ++i)
+        f[i] = 0xFF;                          // dst：广播
+    for (uint32_t i = 0; i < 6; ++i)
+        f[6 + i] = mac[i];                    // src：RAR0
+    f[12] = 0x88;                             // ethertype 高字节先写
+    f[13] = 0xB5;
+    for (uint32_t i = 0; i < kHelloPayloadBytes; ++i)
+        f[14 + i] = static_cast<uint8_t>(kHelloPayloadText[i]);
+
+    *len_out = kHelloFrameBytes;
     return true;
 }
 
@@ -1085,11 +1135,10 @@ KURD_t do_phywr(const line_t* line, exec_log_slice& out)
 // 原来那个把正文塞进 `exec_log_slice` 的 sink 已随本跳删除 —— 现在没有任何
 // 命令在自己的切片里等作业（那正是 H1.5 要消灭的形态）。
 
-KURD_t online_body(void*)
+/// online / hello 共用的 probe 入口：正文与 H1 一致，只换落点（作业 sink）。
+/// 返回值就是 `probe()` 的 loc_code；失败时 phase 已由 probe 置 failed。
+loc_code_t probe_in_job()
 {
-    const job_snapshot_t snap = job_snapshot();
-
-    job_note(klog::level::INFO, "[e1000e] online_body: enter\n");
     g_dev->set_log_sink(g_job_log_sink);
     job_note(klog::level::INFO, "[e1000e] probe: begin\n");
     const loc_code_t rc = g_dev->probe();
@@ -1097,6 +1146,15 @@ KURD_t online_body(void*)
              "[e1000e] probe: rc=%lu phase=%s\n",
              (unsigned long)rc, phase_name(g_dev->phase()));
     g_dev->set_log_sink(e1000e_log_sink{nullptr, nullptr});
+    return rc;
+}
+
+KURD_t online_body(void*)
+{
+    const job_snapshot_t snap = job_snapshot();
+
+    job_note(klog::level::INFO, "[e1000e] online_body: enter\n");
+    const loc_code_t rc = probe_in_job();
 
     if (rc != 0) {
         job_note(klog::level::ERROR,
@@ -1123,6 +1181,123 @@ KURD_t tx_body(void*)
     const loc_code_t rc = submit_and_wait(g_job_log_sink, snap.len, snap.n,
                                           snap.kind == job_kind_t::txhold);
     job_finish(snap.kind, snap.id, rc == 0 ? 0 : (uint64_t)rc);
+    return KURD_t{};
+}
+
+/**
+ * H3：`e1000e hello` 的作业体（计划 §3.3 / §3.5）。
+ *
+ * 每轮 = 组 25 B 帧 → `send_frame_async`（1 个描述符）→ `tx_wait_on`（等 DD）
+ * → 一条 `tx_hello` 契约行。任一环失败即 failed 收尾：**不重试、不无界等待**
+ * （tx_wait_on 本身无超时，重试只会把失败拖得更长）。
+ *
+ * 日志契约（对端 LpVice `spdb-hello-recv` RE_SENT/RE_READY/RE_CYCLE 逐字符
+ * 对账）：字段顺序与拼写不能改；`len` 必须是 25（= 14 + payload），
+ * `frames_sent` 每轮恒 1。
+ */
+KURD_t hello_body(void*)
+{
+    const job_snapshot_t snap = job_snapshot();
+    const uint32_t cycles = snap.n;
+
+    job_note(klog::level::INFO, "[e1000e] hello_body: enter cycles=%u\n",
+             (unsigned)cycles);
+
+    // ① 还没 online 就先走同一条 probe 路径（不另开一套初始化）。
+    if (g_dev->phase() != e1000e_device_v1_t::phase_t::tx_ready) {
+        const loc_code_t prc = probe_in_job();
+        if (prc != 0) {
+            job_note(klog::level::ERROR,
+                     "[e1000e] hello: probe failed phase=%s dev=%04x:%04x\n",
+                     phase_name(g_dev->phase()),
+                     (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id());
+            job_finish(job_kind_t::hello, snap.id, (uint64_t)prc);
+            return KURD_t{};
+        }
+    }
+
+    // ② src MAC：tx_setup 成功时缓存的 RAR0（与 `e1000e phy` 同一解包口径）。
+    uint8_t mac[6];
+    if (!g_dev->station_mac(mac)) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] hello: station MAC unavailable (RAR0 not cached, "
+                 "phase=%s)\n", phase_name(g_dev->phase()));
+        job_finish(job_kind_t::hello, snap.id, (uint64_t)SRC_LOC());
+        return KURD_t{};
+    }
+    job_note(klog::level::INFO,
+             "[e1000e] controller ready, src MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+             (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
+             (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5]);
+    // link 只写进日志，**不是** hello 的成败条件（计划 §3.3：没插线不该被
+    // 当成驱动 bug；DD 成功而帧不上线由对端抓包判）。
+    if (g_dev->link_speed() == 0) {
+        job_note(klog::level::INFO,
+                 "[e1000e] hello: link state=%s speed=unknown fd=%u\n",
+                 link_name(g_dev->link_state()),
+                 g_dev->link_full_duplex() ? 1u : 0u);
+    } else {
+        job_note(klog::level::INFO,
+                 "[e1000e] hello: link state=%s speed=%u fd=%u\n",
+                 link_name(g_dev->link_state()),
+                 (unsigned)g_dev->link_speed(),
+                 g_dev->link_full_duplex() ? 1u : 0u);
+    }
+
+    // ③ cycles 轮：每轮一帧、一条 sent 行。
+    for (uint32_t c = 1; c <= cycles; ++c) {
+        uint16_t len = 0;
+        if (!build_hello_frame(mac, &len)) {
+            job_note(klog::level::ERROR,
+                     "[e1000e] hello: frame DMA buffer unavailable (cycle %u/%u)\n",
+                     (unsigned)c, (unsigned)cycles);
+            job_finish(job_kind_t::hello, snap.id, (uint64_t)SRC_LOC());
+            return KURD_t{};
+        }
+
+        mac_frame_descriptors_t desc{};
+        desc.frame_base = g_frame_pa;
+        desc.len        = len;
+
+        uint64_t handle = 0;
+        const loc_code_t src = g_dev->send_frame_async(&desc, 1, &handle);
+        if (src != 0) {
+            job_note(klog::level::ERROR,
+                     "[e1000e] hello: send rejected cycle %u/%u "
+                     "(phase=%s free=%u)\n",
+                     (unsigned)c, (unsigned)cycles,
+                     phase_name(g_dev->phase()),
+                     (unsigned)g_dev->tx_free_slots());
+            job_finish(job_kind_t::hello, snap.id, (uint64_t)src);
+            return KURD_t{};
+        }
+
+        const loc_code_t wrc = g_dev->tx_wait_on(handle);
+        if (wrc != 0) {
+            job_note(klog::level::ERROR,
+                     "[e1000e] hello: wait failed cycle %u/%u handle=0x%lx "
+                     "phase=%s\n",
+                     (unsigned)c, (unsigned)cycles, (unsigned long)handle,
+                     phase_name(g_dev->phase()));
+            job_finish(job_kind_t::hello, snap.id, (uint64_t)wrc);
+            return KURD_t{};
+        }
+
+        // 契约行：`wait` 返回 0 = 批尾槽 DD 已写回（tx_wait_on 的成功语义）。
+        job_note(klog::level::INFO,
+                 "[e1000e] tx_hello: sent %uB "
+                 "dst=%02x:%02x:%02x:%02x:%02x:%02x "
+                 "src=%02x:%02x:%02x:%02x:%02x:%02x ethertype=0x%04x "
+                 "payload=\"%s\" (DD observed, frames_sent=1, cycle %u/%u)\n",
+                 (unsigned)len,
+                 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+                 (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
+                 (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5],
+                 0x88B5u, kHelloPayloadText,
+                 (unsigned)c, (unsigned)cycles);
+    }
+
+    job_finish(job_kind_t::hello, snap.id, 0);
     return KURD_t{};
 }
 
@@ -1256,6 +1431,38 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery)
     return KURD_t{};
 }
 
+/// `e1000e hello [cycles]` —— H3 作业启动器（默认 3，上限 8；超出是参数错误）。
+/// 25 B 帧的组帧与发送全部在 worker 里（`hello_body`），命令立即返回。
+KURD_t do_hello(const line_t* line, exec_log_slice& out)
+{
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR, "[e1000e] hello: online first\n");
+        return fail();
+    }
+
+    uint32_t cycles = kHelloDefaultCycles;
+    if (line->token_count >= 3) {
+        if (!token_u32(line->tokens[2], kHelloMaxCycles, &cycles) || cycles == 0) {
+            out.print(klog::level::ERROR,
+                      "[e1000e] hello: bad cycles (1..%u)\n",
+                      (unsigned)kHelloMaxCycles);
+            return fail();
+        }
+    }
+
+    if (refuse_if_job_busy(out, "hello"))
+        return fail();
+
+    uint32_t id = 0;
+    if (!job_launch(job_kind_t::hello, hello_body, 0, cycles, &id, out))
+        return fail();
+
+    out.print(klog::level::INFO,
+              "[e1000e] job: start id=%u kind=hello cycles=%u\n",
+              (unsigned)id, (unsigned)cycles);
+    return KURD_t{};
+}
+
 /// 收割作业日志：库存在静态环里的「未读」行，逐行倒进本命令切片。
 /// 每行先拷到 ≤160 B 栈缓冲，**锁外**打印（环锁只在 pop 期间持有）。
 void drain_job_log(exec_log_slice& out)
@@ -1316,7 +1523,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
                   "phyrd <page> <reg> | phywr <page> <reg> <value> | "
-                  "tx <len> <n> | txhold <len> <n> | status | jobs | regs\n");
+                  "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
+                  "status | jobs | regs\n");
         return fail();
     }
 
@@ -1334,6 +1542,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_tx(line, out, false);
     if (tok_is(line->tokens[1], "txhold"))
         return do_tx(line, out, true);
+    if (tok_is(line->tokens[1], "hello"))
+        return do_hello(line, out);
     if (tok_is(line->tokens[1], "status"))
         return do_status(out);
     if (tok_is(line->tokens[1], "jobs"))
@@ -1349,7 +1559,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
-              "(online / offline / phy / phyrd / phywr / tx / txhold / "
+              "(online / offline / phy / phyrd / phywr / tx / txhold / hello / "
               "status / jobs / regs)\n");
     return KURD_t{};
 }
@@ -1358,7 +1568,8 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
      "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
-     "tx <len> <n> | txhold <len> <n> | status | jobs | regs",
+     "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
+     "status | jobs | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 

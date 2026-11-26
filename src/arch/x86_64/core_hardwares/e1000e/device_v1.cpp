@@ -234,6 +234,8 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
       link_state_(link_state_t::unknown),
       link_speed_(0),
       link_fd_(false),
+      mac_{0, 0, 0, 0, 0, 0},
+      mac_valid_(false),
       bar_pa_(0),
       bar_bytes_(0),
       regs_(nullptr),
@@ -1201,7 +1203,29 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     }
 
     phase_ = phase_t::tx_ready;
+
+    // H3：缓存站地址（RAR0）。hello 每轮组帧都要 src，没必要逐轮走 MMIO；
+    // RAL0 是 MAC[0..3]（小端），RAH0 低 16 位是 MAC[4..5]，与
+    // read_phy_report 同一解包口径。环已建立，RAR0 不会再被本驱动改。
+    const uint32_t ral = read_reg(regs::RAL(0));
+    const uint32_t rah = read_reg(regs::RAH(0));
+    mac_[0] = static_cast<uint8_t>(ral);
+    mac_[1] = static_cast<uint8_t>(ral >> 8);
+    mac_[2] = static_cast<uint8_t>(ral >> 16);
+    mac_[3] = static_cast<uint8_t>(ral >> 24);
+    mac_[4] = static_cast<uint8_t>(rah);
+    mac_[5] = static_cast<uint8_t>(rah >> 8);
+    mac_valid_ = true;
     return 0;
+}
+
+bool e1000e_device_v1_t::station_mac(uint8_t out[6]) const
+{
+    if (out == nullptr || !mac_valid_)
+        return false;
+    for (uint32_t i = 0; i < 6; ++i)
+        out[i] = mac_[i];
+    return true;
 }
 
 // ════════════════════════════════════════════════════════════════

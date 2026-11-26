@@ -330,9 +330,13 @@ public:
      *   1. phase == tx_ready；
      *   2. `desc_arr != nullptr` 且 `out_wait_token != nullptr`（**不接受空**：
      *      提交就必须拿 handle；不想等的人拿到后不去 `tx_wait_on` 即可）；
-     *   3. `1 <= descs_count <= tx_desc_count - 1`；
+     *   3. `descs_count != 0` 且 `descs_count <= tx_desc_count - 1`；
      *   4. 每帧 `14 <= len <= 1514`（v1 不接 MTU 配置、不做 jumbo）；
-     *   5. 可用槽数（已扣掉留空的那一个）≥ descs_count。
+     *   5. 可用槽数（`TX.free_slots`，已扣掉留空的那一个）≥ descs_count
+     *      —— 这一条是真正的准入判据；第 3 条的上界只是同一个恒等式的
+     *      显式写法（`free_slots` 上限就是 `tx_desc_count - 1`），保留它是
+     *      为了让 `descs_count == 0` 有一个明确的分类（否则 0 会通过
+     *      「free_slots >= 0」而进入描述符循环，写一个空批的 handle）。
      * 任一不满足 → 返回 `SRC_LOC()`，环与位图保持不变、`*out_wait_token`
      * 不被写（调用方应先当它无效）。
      *
@@ -425,6 +429,13 @@ public:
     uint32_t     link_speed() const { return link_speed_; }  ///< Mbit/s；0 = 未知
     bool         link_full_duplex() const { return link_fd_; }
     uint32_t     phy_id() const { return phy_id_; }
+    /**
+     * H3：站 MAC（RAR0）缓存。`tx_setup()` 成功后读 RAL0/RAH0 一次并缓存，
+     * hello 每轮组帧直接取，不再逐轮 MMIO。
+     * 返回 false = 缓存尚无效（还没成功 probe/tx_setup）。
+     * `out` 必须是 6 字节；失败时不写。
+     */
+    bool station_mac(uint8_t out[6]) const;
 
     /// MSI 面观测（未建立时 vector=0xFF、cap=0、active=false）。
     bool     msi_active() const { return msi_enabled_; }
@@ -669,6 +680,8 @@ private:
     link_state_t link_state_;
     uint32_t     link_speed_;   ///< STATUS.SPEED 解码后的 Mbit/s；0 = 未知
     bool         link_fd_;      ///< STATUS.FD
+    uint8_t      mac_[6];       ///< H3：RAR0 缓存（tx_setup 成功后填充）
+    bool         mac_valid_;    ///< mac_ 是否有效
 
     // BAR0（本跳只认第一个内存 BAR；e1000e 的寄存器窗口就是它）
     uint64_t           bar_pa_;

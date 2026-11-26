@@ -40,6 +40,14 @@ e1000e status
 kglog
 log flush
 
+# H3：25B hello 帧（0x88b5 / "Hello,World"），3 轮
+# 契约行：`tx_hello: sent 25B ... frames_sent=1, cycle N/3`，对端 LpVice
+# `spdb-hello-recv` 按 RE_SENT/RE_READY/RE_CYCLE 逐字符对账。
+e1000e hello 3
+e1000e status
+kglog
+log flush
+
 e1000e offline
 e1000e status
 kglog
