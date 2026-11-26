@@ -17,7 +17,8 @@
 | H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | ✅ 功能 PASS（link 10M 抖动） | **完成（含 H2c 遗留）** | `4f0650c` + `ab91e15` |
 | H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `d2c8e32` |
 | H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | ⚠ 仍 10M | **完成（未达 1000M）** | `6d9f5a5` |
-| H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | **待上机** | **代码完成，等实机** | `4995bc1` |
+| H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | ⚠ 仍 10M（stat1000=0 误判） | **完成（未达 1000M）** | `4995bc1` |
+| H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | 进行中 | — | 待复测 | **执行中** | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -240,3 +241,16 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
   - `pch:` 行仍只在 `kglog.bin`（文本日志被 kglog 抢游标），需要时读 kglog。
 - **PM 决定**：这次若仍拿不到稳定 1G，就按 10M 进 H3（hello 验收不依赖 1G），
   1G 作为独立性能项另开。
+
+---
+
+## 14. H2d 实机结论（2026-11-26 20:33）
+
+- `partner 1000=none (stat1000=0x0000)` → 走 3 样本分支，1.9 s 退出；
+  对端 r8169 在 20:33:12/33 等窗口出现 1G，我们已提前退出。
+- 本次 7 帧仍在 10M 窗口（20:33:22）。
+- 根因：10M 时 `MII_STAT1000` 的 LPA 位尚未生效，读到 0 不能判“不支持 1000”；
+  且 `LPA_1000FULL=0x0800`（0x0400 是 half）。
+- H2d.1：0/读失败视为未知，等满 20 s；1000 位用 `0x0800|0x0400`。
+- 若 H2d.1 仍拿不到稳定 1G，按 PM 决定转 H3（10M 足够 hello），1G 另开。
+- 报告：`real_mechain_test/logs/20261126-2033_pslaptop_h2d.md`。
