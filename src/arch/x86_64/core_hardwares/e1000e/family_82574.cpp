@@ -16,13 +16,20 @@
  * ---------------
  *   Linux 7.3.5 `drivers/net/ethernet/intel/e1000e/`：
  *     phy.c / 82571.c（`e82_phy_ops_bm`）/ phy.h / defines.h。
+ *
+ * 执行上下文（H2b 实机“无响应”修复，2026-11-26）
+ * ----------------------------------------------
+ *   `probe()` / PHY 访问现在要求**线程上下文且允许睡眠**（H1.5 的 job worker）：
+ *   10 ms 的 cfg_done 用 `kthread_sleep`，只有 100/300 us 的复位时序忙等。
+ *   **panic 路径以后必须走单独入口，不能直接复用本函数**（panic 里不能睡眠）。
  */
 #include "arch/x86_64/core_hardwares/e1000e/phy_access.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"        // CTRL / STATUS
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // bits::ctrl
 #include "arch/x86_64/core_hardwares/e1000e/phy.hpp"        // phy::addr / phy::adv / phy::id
-#include "ktime.h"                                          // 复位延时
+#include "Scheduler/kthread_abi.h"                          // kthread_sleep（10 ms 不忙等）
+#include "ktime.h"                                          // 复位延时（100/300 us）
 
 namespace e1000e_phy {
 
@@ -140,7 +147,7 @@ loc_code_t bm_reset(phy_ctx& ctx)
     (void)mmio_read32(ctx.regs, regs::STATUS);
 
     ktime::microsecond_polling(kResetSettleUs);
-    ktime::microsecond_polling(kCfgDoneDelayUs);
+    kthread_sleep(kCfgDoneDelayUs);          // 10 ms：睡眠，不忙等
 
     // 复位后 PHY 页选择回到硬件缺省；缓存必须作废，下一次访问重写页选择。
     ctx.page = page_unknown;

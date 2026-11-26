@@ -1089,8 +1089,13 @@ KURD_t online_body(void*)
 {
     const job_snapshot_t snap = job_snapshot();
 
+    job_note(klog::level::INFO, "[e1000e] online_body: enter\n");
     g_dev->set_log_sink(g_job_log_sink);
+    job_note(klog::level::INFO, "[e1000e] probe: begin\n");
     const loc_code_t rc = g_dev->probe();
+    job_note(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+             "[e1000e] probe: rc=%lu phase=%s\n",
+             (unsigned long)rc, phase_name(g_dev->phase()));
     g_dev->set_log_sink(e1000e_log_sink{nullptr, nullptr});
 
     if (rc != 0) {

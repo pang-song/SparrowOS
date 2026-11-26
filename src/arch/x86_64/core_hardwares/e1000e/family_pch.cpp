@@ -46,13 +46,22 @@
  *   禁止任何「acquire 里再 acquire」。
  *
  * 本文件不认设备 ID；`family_pch_lookup` 是唯一入口。
+ *
+ * 执行上下文（H2b 实机“无响应”修复，2026-11-26）
+ * ----------------------------------------------
+ *   `probe()` / PHY 访问现在要求**线程上下文且允许睡眠**（H1.5 的 job worker）：
+ *   ≥ 1 ms 的硬件等待一律 `kthread_sleep(us)`，只有 100/300 us、MDIC 50 us
+ *   这类短等待才忙等。原因：PCH 的 ULP/reset/LANPHYPC/LAN_INIT 累计可达
+ *   数百 ms，忙等会饿死同 CPU 的 shell / i8042 LED worker。
+ *   **panic 路径以后必须走单独入口，不能直接复用本函数**（panic 里不能睡眠）。
  */
 #include "arch/x86_64/core_hardwares/e1000e/phy_access.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"        // CTRL / STATUS / EXTCNF_CTRL
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // bits::ctrl / extcnf_ctrl / fwsm
 #include "arch/x86_64/core_hardwares/e1000e/phy.hpp"        // hv / igp / smb / ulp / mii
-#include "ktime.h"                                          // microsecond_polling
+#include "Scheduler/kthread_abi.h"                           // kthread_sleep（≥1 ms 不忙等）
+#include "ktime.h"                                          // microsecond_polling（短延时）
 #include "log/printk.h"                                     // klog::printk
 
 namespace e1000e_phy {
@@ -73,7 +82,7 @@ namespace mii   = e1000e_abi::phy::mii;
 // ── 等待参数（驱动策略，不是硅片 ABI；出处逐条标注）────────────────
 constexpr uint32_t kSwflagReleaseTimeoutMs = 100;  // PHY_CFG_TIMEOUT（defines.h:513）
 constexpr uint32_t kSwflagAcquireTimeoutMs = 1000; // SW_FLAG_TIMEOUT（ich8lan.h:226）
-constexpr uint64_t kSwflagPollIntervalUs   = 1'000; // Linux mdelay(1)
+constexpr uint64_t kSwflagPollIntervalUs   = 1'000; // Linux mdelay(1) → 睡眠 1 ms
 
 constexpr uint32_t kSmbusRetryMs        = 50;   // disable_ulp / accessible: msleep(50)（ich8lan.c:1406 / 398）
 constexpr uint64_t kLanphypcSettleUs    = 20;   // usleep_range(10, 20)（ich8lan.c:271）
@@ -85,9 +94,10 @@ constexpr uint32_t kResetBlockRetry     = 30;   // i++ < 30（ich8lan.c:2189）
 constexpr uint32_t kResetBlockPollMs    = 10;   // usleep_range(10000, 11000)（ich8lan.c:2190）
 constexpr uint64_t kResetDelayUs        = 100;  // phy->reset_delay_us（ich8lan.c:516）
 constexpr uint64_t kResetSettleUs       = 300;  // usleep_range(150, 300)（phy.c:2157）
-constexpr uint64_t kCfgDoneDelayUs      = 10'000; // e1000e_get_cfg_done_generic: mdelay(10)（phy.c:2169）
-constexpr uint32_t kLanInitTimeout      = 1500; // E1000_ICH8_LAN_INIT_TIMEOUT（ich8lan.h:66）
-constexpr uint64_t kLanInitPollUs       = 200;  // usleep_range(100, 200)（ich8lan.c:5870）
+constexpr uint32_t kCfgDoneDelayMs      = 10;   // e1000e_get_cfg_done_generic: mdelay(10)（phy.c:2169）
+constexpr uint32_t kLanInitTimeout      = 300;  // E1000_ICH8_LAN_INIT_TIMEOUT = 1500 × 200 us
+                                                // → 等总量不变，改成 300 × 1 ms 的睡眠
+constexpr uint64_t kLanInitPollUs       = 1'000; // 1 ms（原 usleep_range(100, 200)，见上）
 
 constexpr uint64_t kK1SettleUs          = 1'100; // usleep_range(1000, 1100)（ich8lan.c:325）
 constexpr uint16_t kK1ExitTimeout       = 0xF00; // 写进 I217_PHY_TIMEOUTS.K1_EXIT_TO（ich8lan.c:338）
@@ -120,16 +130,17 @@ inline void mmio_write32(volatile uint8_t* base, uint32_t off, uint32_t value)
     *reinterpret_cast<volatile uint32_t*>(base + off) = value;
 }
 
-/// 有界忙等（内核侧没有 msleep；调用点都在 worker 线程，不在 ISR/panic）。
+/// 短延时忙等：只给 100/300 us 这类 ≤ 1 ms 的硬件时序（调用点都在 worker 线程）。
 inline void wait_us(uint64_t us)
 {
     ktime::microsecond_polling(us);
 }
 
+/// ≥ 1 ms 的等待一律睡眠，把 CPU 让给 shell / 其它 worker（H2b 实机修复）。
 inline void wait_ms(uint32_t ms)
 {
-    while (ms-- > 0)
-        ktime::microsecond_polling(1'000);
+    if (ms != 0)
+        kthread_sleep(static_cast<miusecond_time_stamp_t>(ms) * 1'000u);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -158,7 +169,7 @@ loc_code_t pch_swflag_acquire(phy_ctx& ctx)
                          (unsigned)extcnf_ctrl);
             return SRC_LOC();
         }
-        ktime::microsecond_polling(kSwflagPollIntervalUs);
+        kthread_sleep(kSwflagPollIntervalUs);
         extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
         --timeout;
     }
@@ -173,7 +184,7 @@ loc_code_t pch_swflag_acquire(phy_ctx& ctx)
             return 0;
         if (timeout == 0)
             break;
-        ktime::microsecond_polling(kSwflagPollIntervalUs);
+        kthread_sleep(kSwflagPollIntervalUs);
         --timeout;
     }
 
@@ -409,8 +420,8 @@ loc_code_t pch_reconfigure_k1_locked(phy_ctx& ctx)
     fextnvm12 |= cbits::fextnvm12::PHYPD_CTRL_P1;
     mmio_write32(ctx.regs, regs::FEXTNVM12, fextnvm12);
 
-    // Wait for the interface to settle
-    wait_us(kK1SettleUs);
+    // Wait for the interface to settle（1.1 ms：走睡眠，不忙等）
+    kthread_sleep(kK1SettleUs);
 
     uint16_t phy_timeout = 0;
     if (pch_read_locked(ctx, kPageI217Timeouts, kRegI217Timeouts,
@@ -636,6 +647,7 @@ loc_code_t pch_prepare(phy_ctx& ctx)
         return SRC_LOC();
 
     // ① Gate automatic PHY configuration by hardware
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter gate\n");
     if (pch_gate_hw_phy_config(ctx) != 0) {
         klog::printk(klog::level::ERROR,
                      "[e1000e] pch: gate failed EXTCNF_CTRL=0x%08x\n",
@@ -645,6 +657,7 @@ loc_code_t pch_prepare(phy_ctx& ctx)
     klog::printk(klog::level::INFO, "[e1000e] pch: gate ok\n");
 
     // ② Forcibly disable ULP（非致命：Linux 同样只 e_warn 后继续）
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter ulp\n");
     const loc_code_t ulp_rc = pch_disable_ulp(ctx);
     if (ulp_rc == 0)
         klog::printk(klog::level::INFO, "[e1000e] pch: ulp ok\n");
@@ -652,18 +665,21 @@ loc_code_t pch_prepare(phy_ctx& ctx)
         klog::printk(klog::level::WARNING, "[e1000e] pch: ulp warn\n");
 
     // ③ 从这里开始持 SWFLAG，内部一律走 *_locked
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter swflag\n");
     if (pch_swflag_acquire(ctx) != 0) {
         klog::printk(klog::level::ERROR, "[e1000e] pch: swflag failed\n");
         return SRC_LOC();
     }
 
     // ④ MTP：reconfigure K1（非致命，Linux 只 e_dbg）
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter k1\n");
     if (pch_reconfigure_k1_locked(ctx) == 0)
         klog::printk(klog::level::INFO, "[e1000e] pch: k1 ok\n");
     else
         klog::printk(klog::level::WARNING, "[e1000e] pch: k1 warn\n");
 
     // ⑤ PHY 可达性（SMBus 解绑 / 必要时 toggle LANPHYPC）
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter accessible\n");
     const accessible_route route = pch_phy_is_accessible_locked(ctx);
     if (route == accessible_route::fail) {
         pch_swflag_release(ctx);
@@ -717,6 +733,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
         return SRC_LOC();
 
     // ① Reset blocked by ME?
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter reset-block\n");
     if (pch_check_reset_block(ctx)) {
         klog::printk(klog::level::ERROR,
                      "[e1000e] pch: reset blocked by ME FWSM=0x%08x\n",
@@ -725,6 +742,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
     }
 
     // ② PHY reset pulse（Linux generic 在 acquire 内写 CTRL）
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter phy-reset\n");
     if (pch_swflag_acquire(ctx) != 0)
         return SRC_LOC();
 
@@ -739,7 +757,8 @@ loc_code_t pch_reset(phy_ctx& ctx)
     wait_us(kResetSettleUs);
 
     // ③ get_cfg_done：generic mdelay(10) + 有界等 LAN_INIT_DONE
-    wait_us(kCfgDoneDelayUs);
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter cfg-done\n");
+    wait_ms(kCfgDoneDelayMs);
 
     bool lan_init_done = false;
     uint32_t status = 0;
@@ -749,7 +768,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
             lan_init_done = true;
             break;
         }
-        wait_us(kLanInitPollUs);
+        kthread_sleep(kLanInitPollUs);
     }
 
     // Linux `e1000_lan_init_done_ich8lan` 是 void：等不到只 e_dbg，不阻断。
@@ -769,6 +788,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
                      status & ~cbits::status::PHYRA);
 
     // ④ ME blocked access after reset?
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter post-k1\n");
     if (pch_check_reset_block(ctx)) {
         klog::printk(klog::level::ERROR,
                      "[e1000e] pch: reset blocked by ME after reset "
@@ -813,6 +833,8 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
 {
     if (ctx.regs == nullptr)
         return SRC_LOC();
+
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter copper\n");
 
     // ── MAC 侧：Slave/Master 用自动，清强制速率/双工 ─────────────
     uint32_t ctrl = mmio_read32(ctx.regs, regs::CTRL);

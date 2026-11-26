@@ -36,6 +36,14 @@
  * `family_ops` 里；本文件不出现任何设备 ID 判断。PHY 段日志走
  * `log_sink_`（kshell 命令输出）或 `klog::printk`（持久环），逐行可 grep。
  * link 状态**只观测**，不是 online 的成败条件。
+ *
+ * 执行上下文（H2b 实机“无响应”修复，2026-11-26）
+ * ----------------------------------------------
+ *   `probe()` / PHY 段（含 `observe_link` 的 50 ms 轮询）现在要求**线程上下文
+ *   且允许睡眠**（H1.5 的 job worker）：≥ 1 ms 的等待一律 `kthread_sleep`，
+ *   忙等只保留 < 1 ms 的短时序。实机上 3 s 的 link 忙等会饿死同 CPU 的 shell /
+ *   i8042 LED worker，看起来像死锁。
+ *   **panic 路径以后必须走单独入口，不能直接复用本函数**（panic 里不能睡眠）。
  */
 
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
@@ -660,6 +668,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
     ctx.page = phyacc::page_unknown;   // 不继承固件留下的页号
 
     // ① 家族准备（82574：空。PCH 在 H2 放 gate/ULP/SMBus/LANPHYPC/K1）
+    log_line(klog::level::INFO, "[e1000e] phy: prepare begin\n");
     if (ops.prepare(ctx) != 0) {
         log_line(klog::level::ERROR, "[e1000e] phy: prepare failed\n");
         return SRC_LOC();
@@ -667,6 +676,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
     log_line(klog::level::INFO, "[e1000e] phy: prepare ok\n");
 
     // ② PHY 复位（82574：CTRL.PHY_RST 脉冲 + reset_delay_us）
+    log_line(klog::level::INFO, "[e1000e] phy: reset begin\n");
     if (ops.reset(ctx) != 0) {
         log_line(klog::level::ERROR, "[e1000e] phy: reset failed\n");
         return SRC_LOC();
@@ -674,6 +684,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
     log_line(klog::level::INFO, "[e1000e] phy: reset ok\n");
 
     // ③ PHY ID 必须命中 profile 的型号表：读不到/型号不符都不继续。
+    log_line(klog::level::INFO, "[e1000e] phy: id begin\n");
     uint32_t id = 0;
     if (phyacc::phy_read_id(ctx, ops, &id) != 0) {
         log_line(klog::level::ERROR, "[e1000e] phy: id read failed\n");
@@ -688,6 +699,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
         return SRC_LOC();
 
     // ④ 上电：只清 BMCR.PDOWN（计划 D3），回读确认。
+    log_line(klog::level::INFO, "[e1000e] phy: power-up begin\n");
     if (phyacc::phy_power_up(ctx, ops) != 0) {
         log_line(klog::level::ERROR, "[e1000e] phy: power-up failed\n");
         return SRC_LOC();
@@ -698,6 +710,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
              (unsigned)bmcr);
 
     // ⑤ 铜缆物理层 + 自协商（advertise 的寄存器组合归家族实现）。
+    log_line(klog::level::INFO, "[e1000e] phy: copper begin\n");
     if (ops.copper_setup(ctx) != 0) {
         log_line(klog::level::ERROR, "[e1000e] phy: copper_setup failed\n");
         return SRC_LOC();
@@ -737,6 +750,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
     // 即提前结束。超时只记 down，**不是失败**（计划 §0.3）。
     //
     // 页缓存复用 copper_setup() 落下的 page 0：不在这里反复重选页（同 ctx）。
+    log_line(klog::level::INFO, "[e1000e] phy: link poll begin\n");
     const uint64_t start_us = ktime::get_microsecond_stamp();
     uint64_t waited_us = 0;
     uint16_t bmsr = 0;
@@ -765,7 +779,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         if (up || waited_us >= kLinkPollTimeoutUs)
             break;
 
-        ktime::microsecond_polling(kLinkPollIntervalUs);
+        kthread_sleep(kLinkPollIntervalUs);   // 50 ms：睡眠，不忙等（H2b 实机修复）
     }
 
     link_state_ = up ? link_state_t::up : link_state_t::down;
@@ -808,6 +822,8 @@ loc_code_t e1000e_device_v1_t::quiesce()
     if (regs_ == nullptr)
         return SRC_LOC();
 
+    log_line(klog::level::INFO, "[e1000e] quiesce: begin\n");
+
     // 现场证据：这几项只在 probe 里采样一次，供 status/regs 说明「上游留了
     // 什么」；不要在循环里覆盖，否则看不出来接管前的状态。
     ctrl_ext_at_probe_ = read_reg(regs::CTRL_EXT);
@@ -841,6 +857,7 @@ loc_code_t e1000e_device_v1_t::quiesce()
     }
 
     phase_ = phase_t::quiesced;
+    log_line(klog::level::INFO, "[e1000e] quiesce: ok\n");
     return 0;
 }
 
