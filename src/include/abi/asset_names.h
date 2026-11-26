@@ -29,6 +29,11 @@ namespace asset_names {
     //   kernel_file_property，panic 侧的页框回收名单里有它。
     //   ⚠ 名字里写死的 0x70 必须与 kernel_identity.h 的 static_assert 一致。
     inline constexpr const char* kernel_build_id_struct = "kernel_build_id_struct blob 0x70";
+    // boot_salt（blob）：这次启动的冻结盐（Crockford Base32 × 20）。
+    //   生产者 = init Phase 1a（boot_salt_publish）；消费者 = kernel 日志后端
+    //   （kshell_log/kglog 文件名）与 panic_bbs（panic 转储名）。
+    //   布局见 abi/boot_salt.h。⚠ 名字里的 0x30 必须等于 sizeof(boot_salt_t)。
+    inline constexpr const char* boot_salt = "boot_salt blob 0x30";
 
     // ── phase_3b：十资产 ──
     inline constexpr const char* fpa_bitmaps     = "fpa_bitmaps movable";
@@ -100,6 +105,7 @@ namespace asset_names {
     inline constexpr const char* all[] = {
         kernel_code, kernel_data, kernel_rodata, kernel_bss, kimg,
         kernel_build_id_struct,
+        boot_salt,
         fpa_bitmaps, pages_arr, ring_log, ksymbols, initramfs,
         gop_framebuffer, hpet_mmio, gs_complexes, hdstacks, phyaddr_window,
         gop_info,

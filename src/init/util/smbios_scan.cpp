@@ -32,6 +32,7 @@
 #include "init/init_asset_registry.h"
 #include "init/kernel_mmu.h"       // PHYACC_VA
 #include "init/phase_3.h"          // asset_reg_add
+#include "init/util/boot_salt.h"   // boot_salt_publish
 #include "init/util/printk.h"
 
 #include <efi.h>                   // EFI_SYSTEM_TABLE / EFI_CONFIGURATION_TABLE / 两个 GUID
@@ -387,6 +388,11 @@ bool smbios_facts_publish(const BootInfoHeader_v2* header)
 
     // 无论成败都登记：空内容 + flags 才能区分"没有"和"没读到"
     register_facts();
+
+    // 启动盐：SMBIOS 事实刚冻结，就地生成并登记（Phase 4 随包交接给 kernel，
+    // 同时写进 panic_bbs；三端共用同一串文本）。放在这里而不是 init_init.cpp，
+    // 是因为种子（uuid/serial/model）就在本文件手上，无需二次取资产。
+    boot_salt_publish(&s_facts);
 
     init_printk("smbios: ver=%u.%u.%u flags=0x%x table=%p len=%lu modules=%u",
                 (unsigned)major, (unsigned)minor, (unsigned)docrev,

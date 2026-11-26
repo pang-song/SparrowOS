@@ -18,6 +18,10 @@ namespace {
 
 platform_facts_cache_t g_cache;
 
+// boot 盐与平台事实同一批认领：资产表 boot 后即拆，必须在 .bss 留一份。
+boot_salt_t g_boot_salt;
+bool        g_boot_salt_ok = false;
+
 // ── 认领一条 blob：尺寸不符则放弃（保持零值），无论成败都 deal ──
 void take_blob(const char* name, void* dst, uint32_t bytes)
 {
@@ -72,6 +76,9 @@ void take_all()
         if ((f->dram_module[i].flags & DRAM_MODULE_FLAG_PRESENT) != 0)
             f->dram_module_count = (uint8_t)(i + 1);
     }
+
+    take_blob(asset_names::boot_salt, &g_boot_salt, (uint32_t)sizeof(boot_salt_t));
+    g_boot_salt_ok = boot_salt_is_usable(&g_boot_salt);
 }
 
 void print_all()
@@ -136,6 +143,11 @@ void print_all()
 const platform_facts_cache_t* platform_facts()
 {
     return &g_cache;
+}
+
+const boot_salt_t* boot_salt_kernel()
+{
+    return g_boot_salt_ok ? &g_boot_salt : nullptr;
 }
 
 void platform_facts_report()

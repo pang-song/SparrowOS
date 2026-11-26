@@ -62,6 +62,7 @@ add_executable(init.elf
     ${CMAKE_CURRENT_SOURCE_DIR}/util/init_time.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/util/hpet_early.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/util/smbios_scan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/util/boot_salt.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/util/stack_trace.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/initramfs_lookup.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/init_fatal.cpp

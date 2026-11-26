@@ -1,5 +1,6 @@
 #pragma once
 #include "abi/platform_facts.h"
+#include "abi/boot_salt.h"
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * platform_facts — kernel.elf 侧的固件平台事实缓存（boot 期认领一次）
@@ -37,3 +38,12 @@ void platform_facts_report();
 
 /** 缓存只读视图；未 report 过时全零（ready = 0）。 */
 const platform_facts_cache_t* platform_facts();
+
+/**
+ * 本次启动的冻结盐（init 生成，随同一批资产在 boot 期认领进 kernel .bss）。
+ * 未认领 / 结构不可用 → nullptr（调用方自行退回旧的时间盐）。
+ *
+ * 为什么挂在 platform_facts 的认领批次里：资产表是 consume-and-dispose，
+ * kshell 起来时它早就拆了；所有 boot 期资产必须在这里一次性拷进 .bss。
+ */
+const boot_salt_t* boot_salt_kernel();
