@@ -18,6 +18,19 @@
  *   e1000e status         phase / 设备 ID / link 观测 / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
  *
+ * H1.5（2026-11-26）：**命令不再阻塞**。
+ * ------------------------------------
+ * 计划 §3 H1.5 的规则：命令处理函数里不允许任何无界等待。于是 `online` /
+ * `tx` / `txhold` 改成**作业启动器**：命令只做参数校验 + 起一个 per-job
+ * kthread 就返回（打印 `job: start id=<n> kind=<x>`），执行体在 kthread 里跑
+ * （`probe()` / `tx_wait_on()` 都是可能永久阻塞的）。`status` 收割作业日志并
+ * 打印作业状态，`offline` / `phy*` 在作业 pending 时直接 BUSY。
+ * 单设备单作业：不做队列、不做 join —— 这正是「shell 始终可用」的代价与前提。
+ *
+ * 作业日志为什么另起一个静态环：作业体不能持有命令的 `exec_log_slice`
+ * （命令返回即失效）。作业体写两份 —— `klog::printk`（真机 log flush 落盘）
+ * 与 8 KiB 静态文本环（shell 线程的 `status` 逐行收割到命令切片）。
+ *
  * 第一跳刻意不提供 irq / rx / nvm：`IMC=~0` 恒关，纯粹用轮询验证
  * 「提交 → 硬件写回 DD → 回收 → handle 完成」这条闭环。
  * H1 起 `status` 会打印 link 观测（BMSR + STATUS），但 link **不参与**
@@ -42,6 +55,7 @@
 #include "memory/memory_base.h"
 #include "shell/kshell_commands.h"
 #include "shell/kshell_v2.h"
+#include "util/lock.h"                       // spinlock_cpp_t / spinlock_interrupt_about_guard
 #include "abi/os_error_definitions.h"        // set_result_fail_and_error_level
 
 namespace {
@@ -61,6 +75,312 @@ KURD_t fail() { return set_result_fail_and_error_level(KURD_t{}); }
 alignas(64) uint8_t g_dev_storage[sizeof(e1000e_device_v1_t)];
 e1000e_device_v1_t* g_dev = nullptr;
 pcie_cfg::bdf_t     g_bdf{};
+
+// ════════════════════════════════════════════════════════════════════
+// H1.5 作业模型：单设备单作业 + 静态文本环
+//
+// 为什么：计划 §3 H1.5 定死「kshell 命令处理函数里不允许任何无界等待」。
+// `tx_wait_on()` 是**无超时阻塞**、PHY 段（H2）是秒级等待；一旦丢中断/丢唤醒，
+// 跑在 shell 线程上就意味着 shell 再也发不出 `kglog` / `log flush`，外部拿不到
+// 任何证据。所以阻塞体一律进独立 kthread，命令只启动/查询/放弃。
+//
+// 形态（设计方口径）：单设备单作业，idle/pending/done/failed 四态，同时只允许
+// 一个；新命令遇 pending 直接 BUSY（**不排队、不等待**）。执行体 = per-job
+// `creat_kthread`（沿用 txhold 的既有模式）：本跳只有一个生产者，常驻 worker
+// 要额外引入作业队列与退出竞态，不划算。
+//
+// 日志：作业体不能持有命令的 exec_log_slice（命令返回即失效）。
+//   · 写：`klog::printk` 一份（真机 log flush 落盘）+ 追加进 8 KiB 静态环；
+//   · 读：`e1000e status` 把「未读」行逐行倒进命令切片（串口可见）。
+// 环是单写（作业线程）单读（shell 线程），一把 spinlock 保护；**锁内只 memcpy**，
+// 格式化与 printk 都在锁外（环锁是叶锁，见 Docs/LockDiscipline.md §四.2）。
+// ════════════════════════════════════════════════════════════════════
+enum class job_kind_t : uint8_t { none = 0, online, tx, txhold };
+enum class job_state_t : uint8_t { idle = 0, pending, done, failed };
+
+const char* job_kind_name(job_kind_t k)
+{
+    switch (k)
+    {
+    case job_kind_t::online: return "online";
+    case job_kind_t::tx:     return "tx";
+    case job_kind_t::txhold: return "txhold";
+    default:                 return "none";
+    }
+}
+
+const char* job_state_name(job_state_t s)
+{
+    switch (s)
+    {
+    case job_state_t::pending: return "pending";
+    case job_state_t::done:    return "done";
+    case job_state_t::failed:  return "failed";
+    default:                   return "idle";
+    }
+}
+
+constexpr uint32_t kJobLogBytes = 8192;      // 静态文本环容量（整行入、整行出）
+const char* const  kJobFrontendName = "e1000e";  // 前端作业表里的名字
+
+/// 静态文本环：单写单读，字节环 + 整行语义。
+struct job_log_t
+{
+    spinlock_cpp_t lock;
+    uint32_t       rd   = 0;   // 最老未读字节的环内下标
+    uint32_t       wr   = 0;   // 下一个写入位置（环内下标）
+    uint32_t       used = 0;   // 未读字节数
+    char           buf[kJobLogBytes];
+};
+
+job_log_t g_job_log;        // 成员都有初值 → 常量初始化，无 .init_array
+uint32_t  g_job_next_id = 0;
+
+/// 单设备单作业的状态槽（写者 = shell 线程与作业线程，读者也包括 status）。
+struct job_slot_t
+{
+    job_state_t state = job_state_t::idle;
+    job_kind_t  kind  = job_kind_t::none;
+    uint32_t    id    = 0;
+    uint64_t    rc    = 0;     // 0 = 成功；非 0 = 失败（loc_code_t）
+    uint32_t    len   = 0;     // tx / txhold 的参数
+    uint32_t    n     = 0;
+};
+
+spinlock_cpp_t g_job_lock;
+job_slot_t     g_job;
+
+// ── 文本环：写侧整行入、读侧整行出 ──────────────────────────────────
+
+/// 追加一整行（含 '\n'）。满时**整行**丢最老的（半行丢弃会让读侧看到半截正文）。
+void job_log_append(const char* body, uint32_t len)
+{
+    if (body == nullptr || len == 0)
+        return;
+    if (len > kJobLogBytes)
+        len = kJobLogBytes;                 // 单条比整个环还大：截断（不该发生）
+
+    spinlock_interrupt_about_guard g(g_job_log.lock);
+
+    while (g_job_log.used + len > kJobLogBytes && g_job_log.used > 0)
+    {
+        uint32_t skip = 0;
+        while (skip < g_job_log.used &&
+               g_job_log.buf[(g_job_log.rd + skip) % kJobLogBytes] != '\n')
+            ++skip;
+        if (skip < g_job_log.used) ++skip;  // 连换行一起丢
+        else skip = g_job_log.used;         // 没有换行（不该发生）：全丢
+        g_job_log.rd = (g_job_log.rd + skip) % kJobLogBytes;
+        g_job_log.used -= skip;
+    }
+
+    uint32_t pos = g_job_log.wr;
+    uint32_t src = 0;
+    uint32_t left = len;
+    while (left > 0)
+    {
+        const uint32_t chunk = (kJobLogBytes - pos < left) ? (kJobLogBytes - pos) : left;
+        for (uint32_t i = 0; i < chunk; ++i)
+            g_job_log.buf[pos + i] = body[src + i];
+        pos = (pos + chunk) % kJobLogBytes;
+        src  += chunk;
+        left -= chunk;
+    }
+    g_job_log.wr   = pos;
+    g_job_log.used += len;
+}
+
+/// 取一行（整行消费，含 '\n'）。返回拷贝到 dst 的字节数；0 = 环空。
+/// 行比 cap 长时截断，但仍然消费整行，并保证最后一个是 '\n'（不粘行）。
+uint32_t job_log_pop_line(char* dst, uint32_t cap)
+{
+    if (dst == nullptr || cap < 2)
+        return 0;
+
+    spinlock_interrupt_about_guard g(g_job_log.lock);
+    if (g_job_log.used == 0)
+        return 0;
+
+    uint32_t span = 0;
+    while (span < g_job_log.used &&
+           g_job_log.buf[(g_job_log.rd + span) % kJobLogBytes] != '\n')
+        ++span;
+    const uint32_t take = (span < g_job_log.used) ? span + 1u : span;   // 含 '\n'
+
+    uint32_t n = (take < cap - 1u) ? take : cap - 1u;
+    for (uint32_t i = 0; i < n; ++i)
+        dst[i] = g_job_log.buf[(g_job_log.rd + i) % kJobLogBytes];
+    if (n > 0 && dst[n - 1] != '\n')
+        dst[n - 1] = '\n';                  // 截断时补换行：一行一条记录，不粘行
+    dst[n] = '\0';
+
+    g_job_log.rd = (g_job_log.rd + take) % kJobLogBytes;
+    g_job_log.used -= take;
+    return n;
+}
+
+// ── 作业日志出口：持久环一份 + 静态环一份 ────────────────────────────
+void job_emit(uint8_t level, const char* fmt, va_list ap)
+{
+    if (fmt == nullptr)
+        return;
+
+    char body[klog::LOG_LINE_MAX];
+    const uint64_t packed = klog::vprintkv2(fmt, ap, body, (uint32_t)sizeof(body));
+    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+    if (n >= static_cast<uint32_t>(sizeof(body)))
+        n = static_cast<uint32_t>(sizeof(body)) - 1u;
+    body[n] = '\0';
+
+    // 顺序：先持久环（真机只认落盘日志），再静态环（shell 线程收割上串口）。
+    klog::printk(static_cast<klog::level_t>(level), "%s", body);
+    job_log_append(body, n);
+}
+
+/// 作业体自己的行（与设备日志同一个出口，正文格式与命令路径一致）。
+void job_note(uint8_t level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void job_note(uint8_t level, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    job_emit(level, fmt, ap);
+    va_end(ap);
+}
+
+/// device 侧 `e1000e_log_sink` 的作业实现（PHY 段等逐行日志）。
+void job_log_sink_print(void* ud, uint8_t level, const char* fmt, ...)
+{
+    (void)ud;
+    va_list ap;
+    va_start(ap, fmt);
+    job_emit(level, fmt, ap);
+    va_end(ap);
+}
+
+const e1000e_log_sink g_job_log_sink{ job_log_sink_print, nullptr };
+
+// ── 作业状态：启动 / 完成 / 查询 ────────────────────────────────────
+
+struct job_snapshot_t
+{
+    job_state_t state;
+    job_kind_t  kind;
+    uint32_t    id;
+    uint64_t    rc;
+    uint32_t    len;
+    uint32_t    n;
+};
+
+job_snapshot_t job_snapshot()
+{
+    spinlock_interrupt_about_guard g(g_job_lock);
+    return job_snapshot_t{ g_job.state, g_job.kind, g_job.id, g_job.rc,
+                           g_job.len, g_job.n };
+}
+
+bool job_is_pending()
+{
+    spinlock_interrupt_about_guard g(g_job_lock);
+    return g_job.state == job_state_t::pending;
+}
+
+/// 占坑（pending）+ 记参数，返回本次作业 id。调用方必须先确认空闲。
+///
+/// 环内容**不擦**（保留旧行，只由 `status` 按读游标消费）：新作业沿用同一个环
+/// 与同一个 `rd`，于是「上一次没来得及收割的日志」不会丢，也不会盖掉新的。
+uint32_t job_start(job_kind_t kind, uint32_t len, uint32_t n)
+{
+    spinlock_interrupt_about_guard g(g_job_lock);
+    ++g_job_next_id;
+    g_job.state = job_state_t::pending;
+    g_job.kind  = kind;
+    g_job.id    = g_job_next_id;
+    g_job.rc    = 0;
+    g_job.len   = len;
+    g_job.n     = n;
+    return g_job.id;
+}
+
+/// creat_kthread 失败：把坑退回 idle（不能留一个永远 pending 的假作业）。
+void job_rollback_start()
+{
+    spinlock_interrupt_about_guard g(g_job_lock);
+    g_job.state = job_state_t::idle;
+    g_job.kind  = job_kind_t::none;
+    g_job.rc    = 0;
+}
+
+/// 作业体收尾：先写日志（含 id/kind/rc），再翻状态 —— 于是「state 已翻」时
+/// 那一行一定已经在环里，`status` 不会先看到 done 再补日志。
+void job_finish(job_kind_t kind, uint32_t id, uint64_t rc)
+{
+    job_note(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+             "[e1000e] job: %s id=%u kind=%s rc=%lu\n",
+             rc == 0 ? "done" : "failed",
+             (unsigned)id, job_kind_name(kind), (unsigned long)rc);
+
+    spinlock_interrupt_about_guard g(g_job_lock);
+    g_job.state = (rc == 0) ? job_state_t::done : job_state_t::failed;
+    g_job.rc    = rc;
+}
+
+// ── 前端注册用的两个回调（非阻塞，会话线程上下文）────────────────────
+bool job_frontend_pending(void* ud)
+{
+    (void)ud;
+    return job_is_pending();
+}
+
+int job_frontend_result(void* ud)
+{
+    (void)ud;
+    spinlock_interrupt_about_guard g(g_job_lock);
+    if (g_job.state == job_state_t::pending) return 0;   // 还没有结论
+    return (g_job.state == job_state_t::failed) ? -1 : 0;
+}
+
+typedef KURD_t (*job_body_fn)(void*);
+
+/// 起一个 per-job kthread。成功返回 true 并写 out_id；失败回滚为 idle。
+bool job_launch(job_kind_t kind, job_body_fn body, uint32_t len, uint32_t n,
+                uint32_t* out_id, exec_log_slice& out)
+{
+    const uint32_t id = job_start(kind, len, n);
+
+    kthread_creating_package pkg{};
+    pkg.func_raw   = (uint64_t)(uintptr_t)body;
+    pkg.launch_pid = fast_get_processor_id();
+
+    KURD_t kurd{};
+    const uint64_t tid = creat_kthread(&pkg, &kurd);
+    if (tid == INVALID_TID || error_kurd(kurd))
+    {
+        job_rollback_start();
+        out.print(klog::level::ERROR,
+                  "[e1000e] job: creat_kthread failed kind=%s\n", job_kind_name(kind));
+        return false;
+    }
+
+    // 上一轮可能等超时过（前端本轮不再等它）；这是新作业，清掉标记，
+    // 于是下一行命令前前端会重新做一次有界等待。
+    (void)kshell_v2_job_reset_wait(kJobFrontendName);
+
+    if (out_id != nullptr) *out_id = id;
+    return true;
+}
+
+/// 作业 pending 时，会并行写硬件的命令一律 BUSY（不排队、不等待）。
+bool refuse_if_job_busy(exec_log_slice& out, const char* what)
+{
+    const job_snapshot_t job = job_snapshot();
+    if (job.state != job_state_t::pending)
+        return false;
+    out.print(klog::level::WARNING,
+              "[e1000e] %s: BUSY — job id=%u kind=%s still pending "
+              "(single device, single job; no queue, no wait)\n",
+              what, (unsigned)job.id, job_kind_name(job.kind));
+    return true;
+}
 
 // ── TX 用例的帧缓冲（一页 DMA，多个描述符共享同一块内容）──────────
 phyaddr_t g_frame_pa = 0;
@@ -303,11 +623,22 @@ KURD_t hold_release_entry(void*)
     return KURD_t{};
 }
 
-KURD_t submit_and_wait(exec_log_slice& out, uint32_t len, uint32_t n, bool hold_delivery)
+/// 提交 → 等 DD → 打证据。
+///
+/// H1.5：日志出口从「命令切片」换成 `e1000e_log_sink`。作业体不能持有命令的
+/// `exec_log_slice`（命令启动作业后立即返回，切片随即失效），所以正文一律走
+/// sink：作业路径是 `g_job_log_sink`（持久环 + 静态环），与设备 PHY 段日志
+/// 同一个出口。**格式串与 H1 逐字一致** —— 只是落点变了，正文不变。
+///
+/// 返回值从 `KURD_t` 收窄成 `loc_code_t`：作业槽里记的就是这个 rc，
+/// 命令面的失败语义由 `e1000e status` 传播（见 do_status）。
+loc_code_t submit_and_wait(const e1000e_log_sink& sink, uint32_t len, uint32_t n,
+                           bool hold_delivery)
 {
     if (!ensure_frame_buffer((uint16_t)len)) {
-        out.print(klog::level::ERROR, "[e1000e] tx: frame DMA buffer alloc failed\n");
-        return fail();
+        sink.print(sink.ud, klog::level::ERROR,
+                   "[e1000e] tx: frame DMA buffer alloc failed\n");
+        return SRC_LOC();
     }
 
     // 一批 n 帧共享同一块内容；这是驱动层「零拷贝」的直接体现：驱动不复制，
@@ -321,9 +652,9 @@ KURD_t submit_and_wait(exec_log_slice& out, uint32_t len, uint32_t n, bool hold_
 
     if (hold_delivery) {
         if (!g_dev->msi_active()) {
-            out.print(klog::level::ERROR,
-                      "[e1000e] txhold: MSI 未 armed，无法做唤醒验证\n");
-            return fail();
+            sink.print(sink.ud, klog::level::ERROR,
+                       "[e1000e] txhold: MSI 未 armed，无法做唤醒验证\n");
+            return SRC_LOC();
         }
         g_dev->write_reg(regs::IMC, e1000e_abi::bits::icr::TXDW);
 
@@ -334,12 +665,13 @@ KURD_t submit_and_wait(exec_log_slice& out, uint32_t len, uint32_t n, bool hold_
         const uint64_t tid = creat_kthread(&pkg, &kurd);
         if (tid == INVALID_TID || error_kurd(kurd)) {
             g_dev->write_reg(regs::IMS, e1000e_abi::bits::icr::TXDW);
-            out.print(klog::level::ERROR, "[e1000e] txhold: creat_kthread failed\n");
-            return fail();
+            sink.print(sink.ud, klog::level::ERROR,
+                       "[e1000e] txhold: creat_kthread failed\n");
+            return SRC_LOC();
         }
-        out.print(klog::level::INFO,
-                  "[e1000e] txhold: TXDW 投递已关，release 线程 tid=%lu 将在 %lu ms 后放行\n",
-                  (unsigned long)tid, (unsigned long)kHoldReleaseMs);
+        sink.print(sink.ud, klog::level::INFO,
+                   "[e1000e] txhold: TXDW 投递已关，release 线程 tid=%lu 将在 %lu ms 后放行\n",
+                   (unsigned long)tid, (unsigned long)kHoldReleaseMs);
     }
 
     uint64_t handle = 0;
@@ -347,17 +679,17 @@ KURD_t submit_and_wait(exec_log_slice& out, uint32_t len, uint32_t n, bool hold_
     if (rc != 0) {
         if (hold_delivery)
             g_dev->write_reg(regs::IMS, e1000e_abi::bits::icr::TXDW);
-        out.print(klog::level::ERROR,
-                  "[e1000e] tx: send rejected (phase=%s free=%u)\n",
-                  phase_name(g_dev->phase()), (unsigned)g_dev->tx_free_slots());
-        return fail();
+        sink.print(sink.ud, klog::level::ERROR,
+                   "[e1000e] tx: send rejected (phase=%s free=%u)\n",
+                   phase_name(g_dev->phase()), (unsigned)g_dev->tx_free_slots());
+        return SRC_LOC();
     }
 
-    out.print(klog::level::INFO,
-              "[e1000e] tx: submitted n=%u len=%u handle=0x%lx slot=%u gen=%lu\n",
-              (unsigned)n, (unsigned)len, (unsigned long)handle,
-              (unsigned)e1000e_device_v1_t::handle_slot(handle),
-              (unsigned long)e1000e_device_v1_t::handle_gen(handle));
+    sink.print(sink.ud, klog::level::INFO,
+               "[e1000e] tx: submitted n=%u len=%u handle=0x%lx slot=%u gen=%lu\n",
+               (unsigned)n, (unsigned)len, (unsigned long)handle,
+               (unsigned)e1000e_device_v1_t::handle_slot(handle),
+               (unsigned long)e1000e_device_v1_t::handle_gen(handle));
 
     // 本跳的等待是**真阻塞**：ISR 命中 TXDW → tx_reclaim → 翻谓词 → 唤醒。
     // 打印前后的 blocks/wakeups/irqs，闭环判据是「wait 返回 0 且 wakeups 前进」。
@@ -367,21 +699,23 @@ KURD_t submit_and_wait(exec_log_slice& out, uint32_t len, uint32_t n, bool hold_
 
     const loc_code_t wrc = g_dev->tx_wait_on(handle);
 
-    out.print(wrc == 0 ? klog::level::INFO : klog::level::ERROR,
-              "[e1000e] tx: wait %s handle=0x%lx done=%lu completed=%lu "
-              "blocked=%lu woke=%lu tx_irqs=%lu hold_released=%lu\n",
-              wrc == 0 ? "OK" : "ABORT/INVALID",
-              (unsigned long)handle,
-              (unsigned long)g_dev->stats().batches_completed,
-              (unsigned long)g_dev->stats().frames_completed,
-              (unsigned long)(g_dev->stats().wait_blocks - blocks0),
-              (unsigned long)(g_dev->stats().wait_wakeups - wakes0),
-              (unsigned long)(g_dev->stats().tx_irqs - irqs0),
-              (unsigned long)__atomic_load_n(&g_hold_released, __ATOMIC_RELAXED));
-    return wrc == 0 ? KURD_t{} : fail();
+    sink.print(sink.ud, wrc == 0 ? klog::level::INFO : klog::level::ERROR,
+               "[e1000e] tx: wait %s handle=0x%lx done=%lu completed=%lu "
+               "blocked=%lu woke=%lu tx_irqs=%lu hold_released=%lu\n",
+               wrc == 0 ? "OK" : "ABORT/INVALID",
+               (unsigned long)handle,
+               (unsigned long)g_dev->stats().batches_completed,
+               (unsigned long)g_dev->stats().frames_completed,
+               (unsigned long)(g_dev->stats().wait_blocks - blocks0),
+               (unsigned long)(g_dev->stats().wait_wakeups - wakes0),
+               (unsigned long)(g_dev->stats().tx_irqs - irqs0),
+               (unsigned long)__atomic_load_n(&g_hold_released, __ATOMIC_RELAXED));
+    return wrc == 0 ? 0 : SRC_LOC();
 }
 
-void print_status(exec_log_slice& out, e1000e_device_v1_t& d)
+/// 状态快照。`job_pending` = 有作业在跑时**不读 ICR**（读清是单消费者语义，
+/// 会偷走 ISR 的 TXDW 原因，让等待者永远等不到唤醒）。
+void print_status(exec_log_slice& out, e1000e_device_v1_t& d, bool job_pending)
 {
     const auto& s = d.stats();
     out.print(klog::level::INFO,
@@ -451,17 +785,20 @@ void print_status(exec_log_slice& out, e1000e_device_v1_t& d)
               (unsigned)d.read_reg(regs::TDH(0)),
               (unsigned)d.read_reg(regs::TDT(0)),
               (unsigned)d.read_reg(regs::IMS),
-              d.msi_active() ? "suppressed(armed)" : "below");
+              d.msi_active() ? "suppressed(armed)"
+                             : (job_pending ? "suppressed(job pending)" : "below"));
     // ICR 是**读清**且必须单消费者（§4.9.7）：ISR armed 时绝不能在 kshell 里
     // 顺手读一下，否则会把 TXDW 原因偷走，等待者永远等不到唤醒。
-    if (!d.msi_active()) {
+    // H1.5：作业 pending 时同理（作业体可能正要被这条原因唤醒）。
+    if (!d.msi_active() && !job_pending) {
         out.print(klog::level::INFO,
                   "[e1000e] icr (disarmed, diagnostic read-clear): 0x%08x\n",
                   (unsigned)d.read_reg(regs::ICR));
     }
 }
 
-void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d)
+/// 寄存器快照（`e1000e regs`）。`job_pending` 与 print_status 同义：不读 ICR。
+void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d, bool job_pending)
 {
     out.print(klog::level::INFO,
               "[e1000e] CTRL=0x%08x STATUS=0x%08x CTRL_EXT=0x%08x\n",
@@ -511,7 +848,7 @@ void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d)
     }
 
     // ICR 读清且必须单消费者：armed 时不在诊断命令里读，避免偷走 TXDW。
-    if (!d.msi_active()) {
+    if (!d.msi_active() && !job_pending) {
         out.print(klog::level::INFO,
                   "[e1000e] ICR=0x%08x IMC_read=0x%08x (disarmed diagnostic)\n",
                   (unsigned)d.read_reg(regs::ICR),
@@ -621,6 +958,10 @@ void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_
 
 KURD_t do_phy(const line_t* line, exec_log_slice& out)
 {
+    // 作业 pending 时 phy 会与作业并行写硬件 → BUSY（只读诊断走 `status`）。
+    if (refuse_if_job_busy(out, "phy"))
+        return fail();
+
     pcie_cfg::bdf_t bdf{};
     if (line->token_count < 3) {
         if (!auto_locate_one(out, &bdf))
@@ -652,6 +993,9 @@ KURD_t do_phy(const line_t* line, exec_log_slice& out)
 /// `read_phy_report` 相同的临时只读挂载（只碰 Command.MEM 并还原）。
 KURD_t do_phyrd(const line_t* line, exec_log_slice& out)
 {
+    if (refuse_if_job_busy(out, "phyrd"))
+        return fail();
+
     uint32_t page = 0;
     uint32_t reg = 0;
     if (line->token_count < 4 ||
@@ -688,6 +1032,9 @@ KURD_t do_phyrd(const line_t* line, exec_log_slice& out)
 /// H1：单条 PHY 分页写（DANGEROUS，仅排障）。写完回读校验。
 KURD_t do_phywr(const line_t* line, exec_log_slice& out)
 {
+    if (refuse_if_job_busy(out, "phywr"))
+        return fail();
+
     uint32_t page = 0;
     uint32_t reg = 0;
     uint32_t value = 0;
@@ -726,32 +1073,61 @@ KURD_t do_phywr(const line_t* line, exec_log_slice& out)
     return back == (uint16_t)value ? KURD_t{} : fail();
 }
 
-/// H1：把 device 的 PHY 段日志接进本命令的输出切片（逐行上串口）。
-/// device 侧只给「变参打印」一个函数指针（`e1000e_log_sink`），这里用
-/// `vprintkv2` 先把正文格式化成一行，再交给 `exec_log_slice::print`——
-/// 两条 sink 的正文与格式串完全一致。
-void slice_log_print(void* ud, uint8_t level, const char* fmt, ...)
+// ── 作业体 ──────────────────────────────────────────────────────────
+//
+// 作业体只碰 g_dev 与硬件，**不碰任何命令的 exec_log_slice**（命令启动作业后
+// 立即返回，切片随之失效）。日志统一走 g_job_log_sink：klog 持久环一份 +
+// 8 KiB 静态环一份，由 `e1000e status` 收割上串口。
+//
+// 与 H1 同步路径的正文一致性：作业体用的**还是 H1 那些格式串**（probe 的 PHY 段
+// 日志、submit_and_wait 的 tx 行），一行都没改写；变的只是出口。
+// 原来那个把正文塞进 `exec_log_slice` 的 sink 已随本跳删除 —— 现在没有任何
+// 命令在自己的切片里等作业（那正是 H1.5 要消灭的形态）。
+
+KURD_t online_body(void*)
 {
-    auto* out = static_cast<exec_log_slice*>(ud);
-    if (out == nullptr || fmt == nullptr)
-        return;
+    const job_snapshot_t snap = job_snapshot();
 
-    char body[klog::LOG_LINE_MAX];
-    va_list ap;
-    va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, body, (uint32_t)sizeof(body));
-    va_end(ap);
+    g_dev->set_log_sink(g_job_log_sink);
+    const loc_code_t rc = g_dev->probe();
+    g_dev->set_log_sink(e1000e_log_sink{nullptr, nullptr});
 
-    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
-    if (n >= static_cast<uint32_t>(sizeof(body)))
-        n = static_cast<uint32_t>(sizeof(body)) - 1u;
-    body[n] = '\0';
+    if (rc != 0) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] probe failed: phase=%s dev=%04x:%04x bdf=%02x:%02x.%x\n",
+                 phase_name(g_dev->phase()),
+                 (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
+                 (unsigned)g_bdf.bus, (unsigned)g_bdf.dev, (unsigned)g_bdf.func);
+        job_finish(job_kind_t::online, snap.id, rc);
+        return KURD_t{};
+    }
 
-    out->print(level, "%s", body);
+    job_note(klog::level::INFO,
+             "[e1000e] online: phase=%s dev=%04x:%04x tx_ready free_slots=%u\n",
+             phase_name(g_dev->phase()),
+             (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
+             (unsigned)g_dev->tx_free_slots());
+    job_finish(job_kind_t::online, snap.id, 0);
+    return KURD_t{};
 }
 
+KURD_t tx_body(void*)
+{
+    const job_snapshot_t snap = job_snapshot();
+    const loc_code_t rc = submit_and_wait(g_job_log_sink, snap.len, snap.n,
+                                          snap.kind == job_kind_t::txhold);
+    job_finish(snap.kind, snap.id, rc == 0 ? 0 : (uint64_t)rc);
+    return KURD_t{};
+}
+
+/// `e1000e online` —— 作业启动器：参数校验 / 自动定位 + 起 kthread，立即返回。
+/// 对象生命周期留在 shell 线程（`status` / `regs` 在 pending 时可以只读地看它）；
+/// 作业体只调 `probe()`，不新建、不销毁对象 —— 否则 status 会踩到已析构的对象。
 KURD_t do_online(const line_t* line, exec_log_slice& out)
 {
+    if (refuse_if_job_busy(out, "online"))
+        return fail();
+
     pcie_cfg::bdf_t bdf{};
     if (line->token_count < 3) {
         // 省略 BDF = 自动定位（CI 82574L / 实体机 I219 共用脚本）。
@@ -789,29 +1165,27 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
         g_bdf = bdf;
     }
 
-    // PHY 段日志进本命令的输出切片（没有日志卷时串口才看得到证据）。
-    g_dev->set_log_sink(e1000e_log_sink{slice_log_print, &out});
-    const loc_code_t rc = g_dev->probe();
-    g_dev->set_log_sink(e1000e_log_sink{nullptr, nullptr});
-    if (rc != 0) {
-        out.print(klog::level::ERROR,
-                  "[e1000e] probe failed: phase=%s dev=%04x:%04x bdf=%02x:%02x.%x\n",
-                  phase_name(g_dev->phase()),
-                  (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
-                  (unsigned)bdf.bus, (unsigned)bdf.dev, (unsigned)bdf.func);
-        return rc == 0 ? KURD_t{} : fail();
-    }
+    uint32_t id = 0;
+    if (!job_launch(job_kind_t::online, online_body, 0, 0, &id, out))
+        return fail();
 
     out.print(klog::level::INFO,
-              "[e1000e] online: phase=%s dev=%04x:%04x tx_ready free_slots=%u\n",
-              phase_name(g_dev->phase()),
-              (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
-              (unsigned)g_dev->tx_free_slots());
+              "[e1000e] job: start id=%u kind=online bdf=%04x:%02x:%02x.%x\n",
+              (unsigned)id, (unsigned)bdf.seg, (unsigned)bdf.bus,
+              (unsigned)bdf.dev, (unsigned)bdf.func);
+    out.print(klog::level::INFO,
+              "[e1000e] online: started (probe runs in the job thread; "
+              "`e1000e status` collects its log)\n");
     return KURD_t{};
 }
 
 KURD_t do_offline(exec_log_slice& out)
 {
+    // offline 保持**同步**：它只含 ≤20 ms 的有界等待（offline 内部的 drain），
+    // 而且它是恢复路径 —— 作业 pending 时不能抢硬件，只能 BUSY。
+    if (refuse_if_job_busy(out, "offline"))
+        return fail();
+
     if (g_dev == nullptr) {
         out.print(klog::level::WARNING, "[e1000e] offline: no device object\n");
         return KURD_t{};
@@ -844,6 +1218,8 @@ bool parse_len_n(const line_t* line, uint32_t* len_out, uint32_t* n_out)
     return true;
 }
 
+/// `e1000e tx / txhold` —— 作业启动器。真正的 `tx_wait_on` 在作业线程里跑，
+/// 于是即使唤醒永久丢失，shell 照样能 `status` / `kglog` / `log flush`。
 KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery)
 {
     if (g_dev == nullptr) {
@@ -859,7 +1235,73 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery)
                   (unsigned)kTxCaseMaxFrames);
         return fail();
     }
-    return submit_and_wait(out, len, n, hold_delivery);
+
+    const job_kind_t kind = hold_delivery ? job_kind_t::txhold : job_kind_t::tx;
+    if (refuse_if_job_busy(out, job_kind_name(kind)))
+        return fail();
+
+    uint32_t id = 0;
+    if (!job_launch(kind, tx_body, len, n, &id, out))
+        return fail();
+
+    out.print(klog::level::INFO,
+              "[e1000e] job: start id=%u kind=%s len=%u n=%u\n",
+              (unsigned)id, job_kind_name(kind), (unsigned)len, (unsigned)n);
+    return KURD_t{};
+}
+
+/// 收割作业日志：库存在静态环里的「未读」行，逐行倒进本命令切片。
+/// 每行先拷到 ≤160 B 栈缓冲，**锁外**打印（环锁只在 pop 期间持有）。
+void drain_job_log(exec_log_slice& out)
+{
+    char line[160];
+    while (job_log_pop_line(line, (uint32_t)sizeof(line)) > 0)
+        out.print(klog::level::INFO, "%s", line);
+}
+
+/// `e1000e status` —— 只读、绝不 join。
+/// 返回值语义：pending 或最近一次作业 failed → 本条命令失败，
+/// 于是脚本的 `status` 行把作业失败传播成 `##SCRIPT_DONE## status=FAIL`。
+KURD_t do_status(exec_log_slice& out)
+{
+    const job_snapshot_t job = job_snapshot();
+
+    // ① 作业日志（作业体不持有命令切片，日志只能落在这里）
+    drain_job_log(out);
+
+    // ② 设备状态（pending 时不读 ICR：读清是单消费者，会偷走 TXDW）
+    if (g_dev == nullptr) {
+        out.print(klog::level::INFO, "[e1000e] status: no device object\n");
+    } else {
+        print_status(out, *g_dev, job.state == job_state_t::pending);
+    }
+
+    // ③ 作业状态行（脚本判据）
+    out.print(klog::level::INFO,
+              "[e1000e] job: state=%s id=%u kind=%s rc=%lu\n",
+              job_state_name(job.state), (unsigned)job.id,
+              job_kind_name(job.kind), (unsigned long)job.rc);
+
+    if (job.state == job_state_t::pending) {
+        out.print(klog::level::WARNING,
+                  "[e1000e] status: job still pending (not joined) -> FAIL\n");
+        return fail();
+    }
+    if (job.state == job_state_t::failed)
+        return fail();
+    return KURD_t{};
+}
+
+/// `e1000e jobs` —— 只读快照（排障用；判据仍在 `status` 上）。
+KURD_t do_jobs(exec_log_slice& out)
+{
+    const job_snapshot_t job = job_snapshot();
+    out.print(klog::level::INFO,
+              "[e1000e] job: state=%s id=%u kind=%s rc=%lu len=%u n=%u\n",
+              job_state_name(job.state), (unsigned)job.id,
+              job_kind_name(job.kind), (unsigned long)job.rc,
+              (unsigned)job.len, (unsigned)job.n);
+    return KURD_t{};
 }
 
 KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
@@ -868,7 +1310,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
                   "phyrd <page> <reg> | phywr <page> <reg> <value> | "
-                  "tx <len> <n> | status | regs\n");
+                  "tx <len> <n> | txhold <len> <n> | status | jobs | regs\n");
         return fail();
     }
 
@@ -886,26 +1328,23 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_tx(line, out, false);
     if (tok_is(line->tokens[1], "txhold"))
         return do_tx(line, out, true);
-    if (tok_is(line->tokens[1], "status")) {
-        if (g_dev == nullptr) {
-            out.print(klog::level::INFO, "[e1000e] status: no device object\n");
-            return KURD_t{};
-        }
-        print_status(out, *g_dev);
-        return KURD_t{};
-    }
+    if (tok_is(line->tokens[1], "status"))
+        return do_status(out);
+    if (tok_is(line->tokens[1], "jobs"))
+        return do_jobs(out);
     if (tok_is(line->tokens[1], "regs")) {
         if (g_dev == nullptr || g_dev->phase() < e1000e_device_v1_t::phase_t::located) {
             out.print(klog::level::ERROR, "[e1000e] regs: not located\n");
             return fail();
         }
-        do_regs(out, *g_dev);
+        do_regs(out, *g_dev, job_is_pending());
         return KURD_t{};
     }
 
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
-              "(online / offline / phy / phyrd / phywr / tx / txhold / status / regs)\n");
+              "(online / offline / phy / phyrd / phywr / tx / txhold / "
+              "status / jobs / regs)\n");
     return KURD_t{};
 }
 
@@ -913,7 +1352,7 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
      "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
-     "tx <len> <n> | txhold <len> <n> | status | regs",
+     "tx <len> <n> | txhold <len> <n> | status | jobs | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 
@@ -924,4 +1363,11 @@ void register_e1000e_kshell_v2_commands()
     kshell_v2::command_register_table(
         g_e1000e_v2_command_table,
         sizeof(g_e1000e_v2_command_table) / sizeof(g_e1000e_v2_command_table[0]));
+
+    // H1.5：把「还有作业在跑吗」登记到脚本前端（模块无关接口）。
+    // 于是每行命令前前端会做一次有界等待，等待前先 `log flush`：即使作业被
+    // 永久挂住，shell 也能继续执行、日志也已经在盘上。
+    const kshell_v2_job_ops job_ops{
+        kJobFrontendName, job_frontend_pending, job_frontend_result, nullptr };
+    (void)kshell_v2_job_register(job_ops);
 }

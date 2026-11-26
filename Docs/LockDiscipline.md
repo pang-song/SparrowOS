@@ -88,6 +88,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 | NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；等待位在 `sq_lock` 下，无独立队列锁 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock`）为**唯一写者锁 + 快照读锁**；叶锁，临界区内禁止 I/O / printk / 解析 / 分配。panic 旁路豁免（见 §四.5） | `kcirclebufflogMgr.h` |
 | r8169 TX | `tx.ring_lock` 独立；与 `tx_entry[].waitq.lock` **不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | `r8169_kernel_tx.cpp` 头注释 |
+| e1000e 作业面（H1.5） | `g_job_log.lock` 与 `g_job_lock` **互不嵌套**，也不与 device 的 `TX_lock` 嵌套（作业体先出环锁/状态锁，再调设备 API；反之亦然） | `e1000e_kshell_commands.cpp` 头注释 |
 | 内存 | **未登记**（见 §八） | — |
 
 > `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
@@ -173,6 +174,8 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `cq_complex::cq_lock` | spinlock | CQ 环状态：head_idx / phase / is_first_time / 计数器 / doorbell 推进；仅 IRQ 路径持有 | NVMe | NVMe 外层（> `sq_lock`） | 新增 2026-11-06（替代搭车的 `wait_queue.qlock`） |
 | r8169 `board.log_lock` | spinlock | 画板日志环（多写者；锁内只 memcpy，不格式化） | r8169 | 最低；不得在其它 r8169 锁内获取 | 新增 2026-11-08 |
 | r8169 `tx.ring_lock` | spinlock | TX 描述符环写入 + `cur/dirty` + `tx_entry.block_token/owner` | r8169 | r8169 内层；**与 `tx_entry[].waitq.lock` 不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | 新增 2026-11-08（M2a） |
+| e1000e `g_job_log.lock` | spinlock | 8 KiB 静态作业文本环（单写 = 作业 kthread，单读 = shell 线程的 `e1000e status`）；锁内只 memcpy，格式化 / `klog::printk` 全在锁外 | e1000e 命令面 | **叶锁**；不与 `g_job_lock` / device `TX_lock` 嵌套 | 新增 2026-11-26（H1.5） |
+| e1000e `g_job_lock` | spinlock | 单设备单作业槽（`state / kind / id / rc / len / n`）；「判 pending → 占坑」与「写 rc → 翻状态」都在锁内 | e1000e 命令面 | 独立；不与 device `TX_lock` 嵌套（作业体先出锁再进设备 API） | 新增 2026-11-26（H1.5） |
 | `printk` `sink_lock`（`log/printk.h` 的 sink 抽象） | spinlock | 日志环写入（irq-save） | log | 独立 | **已并入 `DmesgRingBuffer_v2::lock`**（2026-11-26）：kernel 侧 `klog::printk` 不再持有私锁；该抽象当前只在 init.elf 单线程面层保留形式 |
 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock` / init `ring_log.lock`） | spinlock | 全局内核环的 `working_soul` + 环形缓冲写点；`write_record()` 的「头 + body」原子性；`snapshot_valid()` 的锁内拷贝 | log | **叶锁**（不嵌套任何锁；临界区内禁止 I/O / printk / 解析 / 分配） | **2026-11-26 定为唯一写者锁 + 快照读锁**；写者：`klog::printk` / `init_printk` / init.elf `printk`；读者：`kglog`；panic 旁路豁免。常量初始化（`spinlock_cpp_t` ctor `constexpr`），不依赖 `.init_array` |
 | `debug_tmp_ring_buff::lock` | spinlock | 调试暂存环（调用方自取） | debug | 待补 | 待登记 |
