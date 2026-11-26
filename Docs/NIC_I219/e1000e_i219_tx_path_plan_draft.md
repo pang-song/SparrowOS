@@ -56,7 +56,7 @@
 | 帧数 | 3 帧（3 轮 online→hello→offline，每轮 1 帧） |
 | 线上长度 | 60 B（25 B 逻辑帧 + 35 B `TCTL.PSP` 补齐；FCS 由接收网卡剥掉） |
 | dst | `ff:ff:ff:ff:ff:ff` |
-| src | `40:c2:ba:4c:cb:64`（PSLaptop I219 的 RAR0，运行期读出） |
+| src | 运行期从 RAR0 读出的本机 MAC（具体值见 `real_mechain_test`） |
 | EtherType | `0x88B5` |
 | payload 前缀 | `"Hello,World"`（11 B） |
 | 对账 | `--log <kshell_log>` 后 `src/payload/长度/ethertype` 四项全 PASS |
@@ -71,7 +71,7 @@
 （`RE_SENT` + `RE_CYCLE`，见 §3.5）：
 
 ```
-e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=40:c2:ba:4c:cb:64 \
+e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=<RAR0 MAC> \
 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle 1/3)
 ```
 
@@ -282,11 +282,11 @@ e1000e phy            # 一次性打印下面这张表
 
 ```
 e1000e: phy id=0x015400a0 rev=0x0 (expect 0x015400a0) mdic ready=1 err=0 echo=ok
-e1000e: phy FWSM=0x60000040 FW_VALID=0 RSPCIPHY=1 ULP_CFG_DONE=0
+e1000e: phy FWSM=0x........ FW_VALID=0 RSPCIPHY=1 ULP_CFG_DONE=0
 e1000e: phy EXTCNF_CTRL=0x... SWFLAG=0 GATE_PHY_CFG=0
 e1000e: phy CV_SMB_CTRL(769.23)=0x... FORCE_SMBUS(phy)=0 CTRL_EXT=0x... FORCE_SMBUS(mac)=0
 e1000e: phy BMCR=0x... PDOWN=0 BMSR=0x... LSTATUS=1 STATUS=0x... LU=0 speed=-- fd=--
-e1000e: phy KMRNCTRLSTA=0x... RAR0=40:c2:ba:4c:cb:64 PBA=0x0006001a
+e1000e: phy KMRNCTRLSTA=0x... RAR0=<MAC> PBA=0x........
 ```
 
 **判据**
@@ -294,8 +294,8 @@ e1000e: phy KMRNCTRLSTA=0x... RAR0=40:c2:ba:4c:cb:64 PBA=0x0006001a
 - TCG（82574L）：`phy id=0x01410cb1`，`ready=1 err=0`，`echo=ok`；
   证明 MDIC 原语的握手/回读判据正确。QEMU 的 `STATUS.LU=1` 属预期差异。
 - 真机：`phy id` 非 0 非 `0xFFFFFFFF` 且高 24 位 = `0x015400`；
-  `FWSM` 与 2026-11-02 基线（`0x60000040`）一致 → 证明我们没动过它；
-  `RAR0` == `40:c2:ba:4c:cb:64`。
+  `FWSM` 与历史基线一致（具体值见 `real_mechain_test`）→ 证明我们没动过它；
+  `RAR0` 是合法单播且与 Linux 侧 `ip link` 一致。
 - 失败：`mdic err=1` 或 `id=0/0xffff`。H0 **保持只读**，不在这里做补救；
   补救（SMBus 解绑 / LANPHYPC / ULP）是 H2 的职责，按 §3.2 的策略执行。
   把现场写清楚，H2 才知道从哪一步开始。
@@ -494,7 +494,7 @@ e1000e: pch step=phy-id ok id=0x015400a0
 e1000e: pch step=power-up ok bmcr=0x1140
 e1000e: pch step=autoneg started (advertise=0x01e1 ctrl1000=0x0300)
 e1000e: pch step=link state=up speed=1000 fd=1 (bmcr=0x1140 bmsr=0x796d status=0x...)
-e1000e: pch step=mac ok rar0=40:c2:ba:4c:cb:64
+e1000e: pch step=mac ok rar0=<MAC>
 ```
 
 **判据**
@@ -616,13 +616,13 @@ RE_CYCLE = cycle\s+(\d+)\s*/\s*(\d+)
 驱动侧必须打出（每轮一条，`frames_sent` 固定 1）：
 
 ```
-e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=40:c2:ba:4c:cb:64 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle 1/3)
+e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=<RAR0 MAC> ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle 1/3)
 ```
 
 online 成功后再补一条（工具会收集，暂不作硬判据）：
 
 ```
-e1000e: controller ready, src MAC 40:c2:ba:4c:cb:64
+e1000e: controller ready, src MAC <RAR0 MAC>
 ```
 
 **纪律**：格式属于跨仓契约，改动必须同步 LpVice 侧工具与
@@ -736,7 +736,7 @@ log flush
 ```
 [ ] TCG 回归：run-script.sh --nic e1000e 仍 ##SCRIPT_DONE## status=OK
 [ ] TCG：e1000e phy 报 id=0x01410cb1 ready=1 err=0
-[ ] 真机：e1000e phy 报 id=0x015400a0、FWSM=0x60000040、RAR0=40:c2:ba:4c:cb:64
+[ ] 真机：e1000e phy 报 PHY ID=0x015400aX、FWSM 与基线一致、RAR0 为合法单播
 [ ] 真机：pch step 全 ok（ULP/SMBus/LANPHYPC 处置结果可见）
 [ ] 真机：link state=up speed=1000 fd=1
 [ ] 真机：3 条 tx_hello 行，cycle 1/3..3/3，frames_sent=1

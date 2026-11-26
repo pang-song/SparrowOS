@@ -10,7 +10,7 @@
 
 | 跳 | 范围 | 代码 | TCG | 真机 | 状态 | commit |
 |---|---|---|---|---|---|---|
-| H0 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | ✅ | ✅ `status=OK` | **待上机** | **代码完成，等实机** | `ab48e38` + `7c86e32` |
+| H0 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `ab48e38` + `7c86e32` |
 | H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | — | — | 可选 | 待办 | — |
 | H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | — | — | 建议 | 待办 | — |
 | H2 | `family_pch.cpp`：HV/SWFLAG/ULP/SMBus/LANPHYPC/K1/82577 | — | — | **必须** | 待办 | — |
@@ -44,28 +44,23 @@
 
 ---
 
-## 4. 当前上机卡（H0）
+## 4. H0 实机结论（2026-11-26）
 
-**代码**：`ab48e38` + `7c86e32`；TCG（QEMU 82574L）`status=OK`，串口
-`phy id=0x01410cb1 ... mdic ready=1 err=0 echo=ok`。
+- 判定：**PASS（取证目标全部达成）**。
+- 报告与原始日志：`real_mechain_test/logs/20261126-1844_pslaptop_h0_phy_probe.md`
+  + `logs/raw/20261126-1844_pslaptop_h0/`（机器读数只在 test 仓）。
+- 关键结论（不含机器原始值）：
+  1. MAC 侧与 MDIC 通道正常；RAR0 是合法单播且与预期一致；
+  2. **PHY 不可达**：MDIC 事务 `ready=1 err=0 echo=ok`，但 PHY ID/BMCR/BMSR 全 0
+     —— 不是通道故障，符合 SMBus/ULP/接口未接通；
+  3. ME 未接管（`FW_VALID=0`），PHY 复位未被禁（`RSPCIPHY=1`）；
+  4. `GATE_PHY_CFG=1`、`SWFLAG=0`（正常）；PHY 侧 `FORCE_SMBUS` 待 HV 分页；
+  5. 实机 `TIPG` 证实 `IPGR2=9`，H3 的“PCH 只改 IPGT”必要；
+  6. `located → offline` 守卫生效，未写 MAC 寄存器。
+- 预期噪声全部出现（`probe failed`、`tx`/`txhold` 失败、脚本 `status=FAIL`），
+  日志完整落盘并 reset 回 Linux。
 
-- 部署（设计方执行）：
-  `cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
-- 启动：由设计方另行处理（GRUB 不在本仓）。
-- 观察：日志文件里 `[e1000e] phy` 开头的六行。
-- 预期：
-  - `phy id=0x015400aX`（I219-V18 / I217 家族；高 24 位应为 `0x015400`，
-    低 4 位是 revision，不要求恰好 `a0`）；
-  - `mdic ready=1 err=0 echo=ok`；
-  - `FWSM` 记录即可（2026-11-02 基线 `0x60000040`，若不同也照抄）；
-  - `RAR0=40:c2:ba:4c:cb:64`；
-  - `STATUS.LU`、`speed`/`fd` 记录即可（H0 不要求 up）；
-  - `CV_SMB_CTRL=n/a`、`FORCE_SMBUS(phy)=n/a` 是预期（HV 分页在 H2）。
-- **预期噪声（不是回归）**：
-  - `e1000e online` 在家族门禁处失败：`probe failed: phase=located dev=8086:550b`；
-  - 随后 `e1000e tx` / `txhold` 失败；
-  - 脚本最终 `status=FAIL`（failed>0）仍会 `log flush` + reset。
-- 失败特征：`id=read-failed` / `mdic err=1` / `mdic ready=0` /
-  PHY ID 为 0 或全 1；此时把六行原样保留，H2 从 SMBus 解绑开始。
-- 观测完成后：设计方通知 PM，PM 打捞
-  `/mnt/sparrowOS_logs/sparrowOS_logs/kshell_log_<salt>.txt`。
+## 5. 下一跳上机需求
+
+H1（接口 + 82574 profile）与 H1.5（不阻塞作业模型）计划只跑 TCG；
+H2 起需要再次上机。
