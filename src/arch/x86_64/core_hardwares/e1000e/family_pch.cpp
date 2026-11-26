@@ -76,6 +76,7 @@ namespace igp   = e1000e_abi::phy::igp;
 namespace smb   = e1000e_abi::phy::smb;
 namespace ulp   = e1000e_abi::phy::ulp;
 namespace i217  = e1000e_abi::phy::i217;
+namespace emi   = e1000e_abi::phy::emi;
 namespace i82577 = e1000e_abi::phy::i82577;
 namespace mii   = e1000e_abi::phy::mii;
 
@@ -112,10 +113,30 @@ constexpr uint32_t kPageI217Timeouts    = 770;  // phy.hpp i217::PHY_TIMEOUTS_RE
 constexpr uint32_t kRegI217Timeouts     = 21;   // I217_PHY_TIMEOUTS_REG
 constexpr uint32_t kPageI218UlpConfig1  = 779;  // phy.hpp ulp::I218_CONFIG1 = phy_reg(779, 16)
 constexpr uint32_t kRegI218UlpConfig1   = 16;   // I218_ULP_CONFIG1
+constexpr uint32_t kPagePtrGap          = 776;  // PHY_REG(776, 20)：SPT+ 的 K1/PTR 间隔
+constexpr uint32_t kRegPtrGap           = 20;   // PHY_REG(776, 20)
+constexpr uint32_t kPagePllClockGate    = 772;  // phy.hpp i217::PLL_CLOCK_GATE_REG
+constexpr uint32_t kRegPllClockGate     = 28;   // I217_PLL_CLOCK_GATE_REG
 constexpr uint32_t kRegI82577Cfg        = 22;   // phy.hpp hv::CFG_REG_I82577
 constexpr uint32_t kRegI82577PhyCtrl2   = 18;   // phy.hpp i82577::PHY_CTRL_2
 constexpr uint32_t kRegMiiPhysId1       = 2;    // MII_PHYSID1
 constexpr uint32_t kRegMiiPhysId2       = 3;    // MII_PHYSID2
+
+// ── H2c post-link workaround 取值（ich8lan.c:1521 起 pch2lan+ 段落）──
+constexpr uint32_t kTipgIpgt10Half      = 0xFF;   // 10M half：IPGT=0xFF
+constexpr uint32_t kTipgIpgtSptFdNonGig = 0x0C;   // pch_spt+ full 且非 1000
+constexpr uint32_t kTipgIpgtDefault     = 0x08;   // 其它：回默认
+constexpr uint16_t kPllGate100Or10      = 0x3E8;  // speed 100/10
+constexpr uint16_t kPllGate1000Mtp      = 0x1D5;  // 1000M 且 MTP/PTP
+constexpr uint16_t kPllGateDefault      = 0xFA;   // 其它
+constexpr uint16_t kPtrGapMin           = 0x18;    // (data >> 2) & 0x3FF 下限
+constexpr uint16_t kPtrGapNonGig        = 0xC023;  // 非 1000M 直接写回的值
+
+/// 本 profile 只服务 I219 MTP；Linux 的 `hw->mac.type` 分支按此常量折叠。
+constexpr e1000e_abi::device::mac_type kMacType =
+    e1000e_abi::device::mac_type::pch_mtp;
+static_assert(kMacType >= e1000e_abi::device::mac_type::pch_spt,
+              "pch_link_up 的 SPT+ 分支依赖 pch_mtp >= pch_spt 的枚举顺序");
 
 // ── 82577 copper：I82577_CFG_ENABLE_DOWNSHIFT 的实际值是 enable ────
 constexpr uint16_t kI82577DownshiftEnable = 3u << 10; // I82577_CFG_ENABLE_DOWNSHIFT（phy.h:112）
@@ -902,6 +923,118 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
     return 0;
 }
 
+/**
+ * H2c：link up 之后的 PCH post-link workaround。
+ *
+ * 逐条对拍 Linux `e1000_check_for_copper_link_ich8lan`（ich8lan.c:1521）
+ * 的 `(hw->mac.type >= e1000_pch2lan) && link` 段落：
+ *   ① TIPG.IPGT                （:1547-1565，保留 IPGR1/IPGR2）
+ *   ② EMI `I217_RX_CONFIG`     （:1571-1578，经 0x10/0x11）
+ *   ③ `I217_PLL_CLOCK_GATE`    （:1580-1591）
+ *   ④ `HV_PM_CTRL.K1_CLK_REQ`  （:1593-1599，仅 1000M）
+ *   ⑤ `PHY_REG(776,20)` 间隔   （:1603-1642，pch_spt+）
+ *   ⑥ `FEXTNVM4` beacon 8 usec （:1655-1667，MAC 侧，无条件）
+ *
+ * ①②③④⑤ 在**同一次** SWFLAG acquire 内完成（对齐 Linux 的
+ * `phy.ops.acquire` → 一段 locked 访问 → `release`），不逐项 acquire。
+ * 返回值只在调用方记 WARNING 用：link 已经起来了，workaround 失败不阻断。
+ */
+loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
+{
+    if (ctx.regs == nullptr)
+        return SRC_LOC();
+
+    // ① TIPG：只改 IPGT，保留 IPGR1/IPGR2 的上游值。
+    uint32_t tipg = mmio_read32(ctx.regs, regs::TIPG);
+    tipg &= ~cbits::tipg::IPGT_MASK;
+    if (!full_duplex && speed_mbps == 10) {
+        // 10M half：拉长 IPG，降低冲突，同时把 PHY Rx latency 调低（②）
+        tipg |= kTipgIpgt10Half;
+    } else if (full_duplex && speed_mbps != 1000) {
+        // pch_spt+ 的 100/10 full 专用值
+        tipg |= kTipgIpgtSptFdNonGig;
+    } else {
+        // 其它（含 1000M）回默认
+        tipg |= kTipgIpgtDefault;
+    }
+    mmio_write32(ctx.regs, regs::TIPG, tipg);
+
+    loc_code_t rc = 0;
+    if (pch_swflag_acquire(ctx) == 0) {
+        // ② EMI I217_RX_CONFIG：10M half → 0，其余 → 1
+        const uint16_t emi_val =
+            (!full_duplex && speed_mbps == 10) ? 0u : 1u;
+        if (rc == 0)
+            rc = pch_write_locked(ctx, kPage0, emi::ADDR, i217::RX_CONFIG);
+        if (rc == 0)
+            rc = pch_write_locked(ctx, kPage0, emi::DATA, emi_val);
+
+        // ③ I217_PLL_CLOCK_GATE：清 11 位字段后按速率重填
+        uint16_t pll = 0;
+        if (rc == 0)
+            rc = pch_read_locked(ctx, kPagePllClockGate, kRegPllClockGate, &pll);
+        if (rc == 0) {
+            pll &= ~i217::PLL_CLOCK_GATE_MASK;
+            if (speed_mbps == 100 || speed_mbps == 10) {
+                pll |= kPllGate100Or10;
+            } else if (kMacType == e1000e_abi::device::mac_type::pch_mtp ||
+                       kMacType == e1000e_abi::device::mac_type::pch_ptp) {
+                pll |= kPllGate1000Mtp;
+            } else {
+                pll |= kPllGateDefault;
+            }
+            rc = pch_write_locked(ctx, kPagePllClockGate, kRegPllClockGate, pll);
+        }
+
+        // ④ 1000M：置 K1_CLK_REQ。K1 时钟请求不站住，1G 链路会掉回 10M。
+        if (rc == 0 && speed_mbps == 1000) {
+            uint16_t pm_ctrl = 0;
+            rc = pch_read_locked(ctx, kPageHvPmCtrl, kRegHvPmCtrl, &pm_ctrl);
+            if (rc == 0) {
+                pm_ctrl |= hv::PM_CTRL_K1_CLK_REQ;
+                rc = pch_write_locked(ctx, kPageHvPmCtrl, kRegHvPmCtrl,
+                                      pm_ctrl);
+            }
+        }
+
+        // ⑤ pch_spt+：1000M 时保证 PTR 间隔 >= 0x18；非 1000M 写 0xC023。
+        if (rc == 0) {
+            if (speed_mbps == 1000) {
+                uint16_t data = 0;
+                rc = pch_read_locked(ctx, kPagePtrGap, kRegPtrGap, &data);
+                if (rc == 0) {
+                    const uint16_t ptr_gap =
+                        static_cast<uint16_t>((data >> 2) & 0x3FFu);
+                    if (ptr_gap < kPtrGapMin) {
+                        data &= static_cast<uint16_t>(~(0x3FFu << 2));
+                        data |= static_cast<uint16_t>(kPtrGapMin << 2);
+                        rc = pch_write_locked(ctx, kPagePtrGap, kRegPtrGap,
+                                              data);
+                    }
+                }
+            } else {
+                rc = pch_write_locked(ctx, kPagePtrGap, kRegPtrGap,
+                                      kPtrGapNonGig);
+            }
+        }
+
+        pch_swflag_release(ctx);
+    } else {
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: link-up workaround: swflag acquire failed\n");
+        rc = SRC_LOC();
+    }
+
+    // ⑥ FEXTNVM4 beacon 8 usec（MAC 寄存器，与 SWFLAG 无关；Linux 在 PHY
+    //    段落之后无条件执行）。
+    uint32_t fextnvm4 = mmio_read32(ctx.regs, regs::FEXTNVM4);
+    fextnvm4 &= ~cbits::fextnvm4::BEACON_DURATION_MASK;
+    fextnvm4 |= cbits::fextnvm4::BEACON_DURATION_8USEC;
+    mmio_write32(ctx.regs, regs::FEXTNVM4, fextnvm4);
+
+    return rc;
+}
+
 // ════════════════════════════════════════════════════════════════
 // profile（设备 ID / mac_type / PHY ID 表）
 // ════════════════════════════════════════════════════════════════
@@ -912,6 +1045,7 @@ constexpr family_ops kOpsPch = {
     pch_prepare,
     pch_reset,
     pch_copper_setup,
+    pch_link_up,
 };
 
 /// I219 MTP（PSLaptop 目标硅片）：Linux `e1000_pch_mtp_info`（ich8lan.c）

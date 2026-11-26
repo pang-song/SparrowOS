@@ -213,6 +213,7 @@ constexpr family_ops kOpsBm = {
     bm_prepare,
     bm_reset,
     m88_copper_setup,
+    nullptr,   // link_up：82574 / 82583V 没有 PCH post-link workaround
 };
 
 /// 82574 / 82574LA：Linux `e1000_82574_info`（82571.c）→ mac=i82574、phy_ops=bm。

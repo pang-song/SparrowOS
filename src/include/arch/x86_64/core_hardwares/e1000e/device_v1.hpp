@@ -608,8 +608,10 @@ private:
      */
     loc_code_t phy_bringup();
 
-    /// 链路观测：有界轮询（50 ms 间隔 / 3 s 上限）BMSR 连读两次取 LSTATUS，
-    /// 并读 STATUS 的 LU/SPEED/FD；`LU || LSTATUS` 提前结束，超时只记 down。
+    /// 链路观测：有界稳定等待（100 ms 间隔 / 8 s 上限）BMSR 连读两次取
+    /// LSTATUS，并读 STATUS 的 LU/SPEED/FD；每次 up 且 (speed,fd) 变化时调
+    /// `ops->link_up`，同一 (speed,fd) 连续 3 次视为 stable。超时只记
+    /// down/unstable，不作为 online 的成败条件。
     void observe_link(e1000e_phy::phy_ctx& ctx);
 
     /// PHY 段日志（`[e1000e] ` 前缀在调用点写死，便于 grep）：有 sink 走 sink

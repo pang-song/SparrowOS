@@ -11,8 +11,8 @@
  *
  * 为什么需要这一层（计划 §2.1）
  * ---------------------------
- *   82574 与 I219（PCH）的 `online()` 骨架相同，差异集中在 5 个 PHY 动作：
- *   分页读写 / prepare / reset / copper_setup。把差异收进 `family_ops`
+ *   82574 与 I219（PCH）的 `online()` 骨架相同，差异集中在 6 个 PHY 动作：
+ *   分页读写 / prepare / reset / copper_setup / link_up。把差异收进 `family_ops`
  *   之后，`device_v1.cpp` 的骨架里**不出现任何 `if (pch)` / 设备 ID 判断**；
  *   家族判断只在 `e1000e_device_v1_t::profile_for()` 一处。
  *
@@ -57,7 +57,7 @@ struct phy_ctx {
 };
 
 /**
- * 一个家族要提供的 5 个动作。函数指针而非虚函数：本层要能在 kernel 的
+ * 一个家族要提供的 6 个动作。函数指针而非虚函数：本层要能在 kernel 的
  * freestanding 构建里零开销使用，也不需要构造/析构。
  */
 struct family_ops {
@@ -71,6 +71,10 @@ struct family_ops {
     loc_code_t (*reset)(phy_ctx& ctx);
     /// 铜缆物理层 + 自协商：advertise 的**具体寄存器组合**属于家族（M88 / 82577）。
     loc_code_t (*copper_setup)(phy_ctx& ctx);
+    /// link up 之后的家族 workaround（H2c：PCH post-link）。
+    /// 82574 填 `nullptr`（Linux `check_for_copper_link` 的 82574 路径没有这一段）。
+    /// 传入的是 MAC `STATUS` 解出的当前速率/双工；失败只告警，不阻断。
+    loc_code_t (*link_up)(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex);
 };
 
 /**

@@ -87,10 +87,12 @@ constexpr uint64_t kMinBarBytes = 0x4000;
 // ── 有界等待（只是上界，不是定时器）──────────────────────────────
 constexpr uint64_t kDrainTimeoutUs = 10'000;    // offline：等在飞 DMA 停
 constexpr uint64_t kIsrDrainTimeoutUs = 5'000;  // offline：等 in-flight ISR 退出
-// H1：link 观测的有界轮询（真机 autoneg 是秒级，不能只看一次就下结论）。
-// 50 ms 间隔 × 3000 ms 上限；超时只记 down，不是失败（计划 §0.3）。
-constexpr uint64_t kLinkPollIntervalUs = 50'000;
-constexpr uint64_t kLinkPollTimeoutUs  = 3'000'000;
+// H1/H2c：link 观测的有界轮询（真机 autoneg 是秒级，且可能先 10M 再回 1G）。
+// 100 ms 间隔 × 8000 ms 上限；同一 (speed,fd) 连续 3 次即视为稳定。
+// 超时只记 down/unstable，不是失败（计划 §0.3）。
+constexpr uint64_t kLinkPollIntervalUs = 100'000;
+constexpr uint64_t kLinkStableTimeoutUs = 8'000'000;
+constexpr uint32_t kLinkStableSamples   = 3;
 
 // ── MSI 能力链（PCI 配置空间）────────────────────────────────────
 constexpr uint16_t kOffCapPointer = 0x34;
@@ -744,57 +746,114 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         profile_->ops->read_reg == nullptr)
         return;
 
-    // 真机 autoneg 是秒级：copper_setup() 刚写完 ANRESTART 就只看一次，
-    // 必然把「还没谈完」误记成 down，H2 的 link 验收就失去意义。这里做一次
-    // **有界轮询**：50 ms 间隔、3000 ms 上限；`STATUS.LU || BMSR.LSTATUS`
-    // 即提前结束。超时只记 down，**不是失败**（计划 §0.3）。
-    //
-    // 页缓存复用 copper_setup() 落下的 page 0：不在这里反复重选页（同 ctx）。
+    // H2c：真机 autoneg 可能先落 10M，几秒后再回 1G（对端 r8169 日志可见
+    // 10M/1G 反复 Down/Up）。只看第一次 up 会把 10M 当成最终结果，并且漏掉
+    // PCH 的 post-link workaround。这里改成「有界稳定等待」：
+    //   · 每 100 ms 采样 BMSR（连读两次）+ STATUS(LU/SPEED/FD)；
+    //   · 上界 8 s，跨过 10M→1G 重新协商窗口；
+    //   · 每次 up 且 (speed,fd) 与上次应用不同，就调 ops->link_up；
+    //   · 同一 (speed,fd) 连续 3 次（300 ms）→ stable，提前结束；
+    //   · 中途 down 继续等，不算失败。link 仍不是 online 的成败条件。
     log_line(klog::level::INFO, "[e1000e] phy: link poll begin\n");
+    const phyacc::family_ops& ops = *profile_->ops;
     const uint64_t start_us = ktime::get_microsecond_stamp();
     uint64_t waited_us = 0;
+
     uint16_t bmsr = 0;
     uint32_t status = 0;
     bool up = false;
+    bool stable = false;
+    uint32_t samples = 0;
+    uint32_t observed_speed = 0;
+    bool observed_fd = false;
+
+    // 上一次成功「应用 workaround」的 (speed,fd)。down 后清掉，重新 up 时
+    // 重新应用（掉链期间硬件可能改过 K1/PLL 相关状态）。
+    bool have_applied = false;
+    uint32_t applied_speed = 0;
+    bool applied_fd = false;
+    uint32_t stable_run = 0;
 
     for (;;) {
         // BMSR.LSTATUS 是「link 掉过就锁低」的位：连读两次取第二次
         // （Linux 的 read-once-then-check 同形）。读不到就记 unknown，不猜。
         uint16_t bmsr_first = 0;
         uint16_t bmsr_now = 0;
-        if (profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr_first) != 0 ||
-            profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr_now) != 0) {
+        if (ops.read_reg(ctx, 0, kMiiBmsr, &bmsr_first) != 0 ||
+            ops.read_reg(ctx, 0, kMiiBmsr, &bmsr_now) != 0) {
             log_line(klog::level::WARNING,
                      "[e1000e] phy: link state=unknown (bmsr read failed)\n");
             return;
         }
         bmsr = bmsr_now;
         status = read_reg(regs::STATUS);
+        ++samples;
 
         const bool lu = (status & cbits::status::LU) != 0;
         const bool lstatus = (bmsr & kBmsrLstatus) != 0;
         up = lu || lstatus;
 
+        uint32_t speed = 0;
+        bool fd = false;
+        if (lu) {
+            switch (status & cbits::status::SPEED_MASK) {
+            case cbits::status::SPEED_1000: speed = 1000; break;
+            case cbits::status::SPEED_100:  speed = 100;  break;
+            case cbits::status::SPEED_10:   speed = 10;   break;
+            default:                        speed = 0;    break;
+            }
+            fd = (status & cbits::status::FD) != 0;
+        }
+
+        if (!up) {
+            // 中途 down：继续等；下次 up 重新应用 workaround。
+            stable_run = 0;
+            have_applied = false;
+        } else if (lu) {
+            if (!have_applied || speed != applied_speed || fd != applied_fd) {
+                if (ops.link_up != nullptr) {
+                    const loc_code_t rc = ops.link_up(ctx, speed, fd);
+                    if (rc != 0)
+                        log_line(klog::level::WARNING,
+                                 "[e1000e] phy: link-up workaround warn "
+                                 "speed=%u fd=%u\n",
+                                 (unsigned)speed, fd ? 1u : 0u);
+                    else
+                        log_line(klog::level::INFO,
+                                 "[e1000e] phy: link-up workaround applied "
+                                 "speed=%u fd=%u\n",
+                                 (unsigned)speed, fd ? 1u : 0u);
+                }
+                applied_speed = speed;
+                applied_fd = fd;
+                have_applied = true;
+                stable_run = 1;
+            } else {
+                ++stable_run;
+            }
+        } else {
+            // BMSR 报 up 但 MAC 还没给 LU：速度不可信，不计入稳定样本，
+            // 也不调 link_up（LU=0 时 speed 只是解码 0）。
+            stable_run = 0;
+        }
+
+        observed_speed = speed;
+        observed_fd = fd;
+
         waited_us = ktime::get_microsecond_stamp() - start_us;
-        if (up || waited_us >= kLinkPollTimeoutUs)
+        if (up && lu && stable_run >= kLinkStableSamples) {
+            stable = true;
+            break;
+        }
+        if (waited_us >= kLinkStableTimeoutUs)
             break;
 
-        kthread_sleep(kLinkPollIntervalUs);   // 50 ms：睡眠，不忙等（H2b 实机修复）
+        kthread_sleep(kLinkPollIntervalUs);   // 100 ms：睡眠，不忙等
     }
 
     link_state_ = up ? link_state_t::up : link_state_t::down;
-
-    // STATUS.SPEED 只在 LU=1 时有意义；LU=0（可能 autoneg 未完成）时保持
-    // 0 = 未知，不拿编码 0 冒充 10M，与 `e1000e phy` 的打印口径一致。
-    if ((status & cbits::status::LU) != 0) {
-        switch (status & cbits::status::SPEED_MASK) {
-        case cbits::status::SPEED_1000: link_speed_ = 1000; break;
-        case cbits::status::SPEED_100:  link_speed_ = 100;  break;
-        case cbits::status::SPEED_10:   link_speed_ = 10;   break;
-        default:                        link_speed_ = 0;    break;
-        }
-        link_fd_ = (status & cbits::status::FD) != 0;
-    }
+    link_speed_ = observed_speed;
+    link_fd_    = observed_fd;
 
     const unsigned long waited_ms = (unsigned long)(waited_us / 1000u);
     if (link_speed_ == 0) {
@@ -811,6 +870,9 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
                  (unsigned)link_speed_, link_fd_ ? 1u : 0u, waited_ms,
                  (unsigned)bmsr, (unsigned)status);
     }
+    log_line(klog::level::INFO,
+             "[e1000e] link: stable=%s samples=%u waited_ms=%lu\n",
+             stable ? "yes" : "no", (unsigned)samples, waited_ms);
 }
 
 // ════════════════════════════════════════════════════════════════
