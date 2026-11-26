@@ -18,7 +18,7 @@
 | H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `d2c8e32` |
 | H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | ⚠ 仍 10M | **完成（未达 1000M）** | `6d9f5a5` |
 | H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | ⚠ 仍 10M（stat1000=0 误判） | **完成（未达 1000M）** | `4995bc1` |
-| H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | 进行中 | — | 待复测 | **执行中** | — |
+| H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | **待上机** | **代码完成，等实机** | `5433f76` |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -254,3 +254,22 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
 - H2d.1：0/读失败视为未知，等满 20 s；1000 位用 `0x0800|0x0400`。
 - 若 H2d.1 仍拿不到稳定 1G，按 PM 决定转 H3（10M 足够 hello），1G 另开。
 - 报告：`real_mechain_test/logs/20261126-2033_pslaptop_h2d.md`。
+
+---
+
+## 15. H2d.1 上机卡（最后一次 1G 尝试）
+
+**代码**：`5433f76`（含 H2d/H2c/H2b.1）。TCG：`partner 1000=full`、
+`speed=1000`、`stable=yes 1422ms`。
+
+- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 启动后看（顺序可能变）：
+  - `phy: partner 1000=unknown (stat1000=0x0000 rc=0)` —— 10M 时正常；
+  - 1G 窗口出现时应变成 `partner 1000=full`；
+  - `phy: link-up workaround applied speed=1000 fd=1`；
+  - `link: stable=yes`（1G 连续 1 s）或 `stable=no`（20 s 内没站住）。
+- 对端 r8169：`Link is Up - 1Gbps/Full` 是否能保持 >1 s。
+- 帧：harvest `--ethertype 0x88b5`，7 帧；看 summary 的时间戳是否落在 1G 窗口。
+- **兜底（PM 已定）**：若 `stable=no`，不再调 link，直接进 H3（10M 足够
+  hello），1G 另开性能项。
+- 复测纪律：20 s 等待 + 30 s 前端窗口，**至少等 35 s** 再断电。
