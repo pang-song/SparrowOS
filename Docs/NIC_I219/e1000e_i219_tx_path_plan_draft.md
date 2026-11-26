@@ -29,6 +29,10 @@
 >    不追求“保持上游状态不动”——为了 TX-ready，该绕就绕、该复位就复位。
 > 3. 由此，`e1000e_kernel_lifecycle_scope_draft.md` §1.2 第 1/2 条按本条
 >    重新解释（文档已同步补注），两处冲突时以本条为准。
+> 4. **kshell 命令不阻塞**：命令处理函数里不允许任何无界等待。会阻塞的操作
+>    （PHY 秒级等待、TX 的 `tx_wait_on`）一律放到**独立 kthread**；命令只
+>    启动/查询/放弃。原因：TX 丢中断丢唤醒时，shell 必须还能 `kglog` /
+>    `log flush`，否则外部拿不到证据。详见 §3 的 H1.5。
 
 ---
 
@@ -140,6 +144,7 @@ TCG 只负责“别把已经能跑的东西改坏”。
 |---|---|---|---|
 | **H0** | 只读看清这颗 I219 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | TCG（82574L 走同一函数）+ 真机 |
 | **H1** | 复用过桥：`family_ops` 接口 + 共用 MDIC + **82574 profile** | `phy_mdic.cpp`、`family_82574.cpp`、`e1000e phyrd/phywr` | TCG（行为与现状一致）+ 真机只读 |
+| **H1.5** | kshell 不阻塞：作业模型 + 前台有界等待 | 作业表、命令改“启动即返回”、脚本前端有界等待 | TCG（人为丢唤醒仍能落盘）+ 真机 |
 | **H2** | PCH profile 与生命周期 | `family_pch.cpp`：HV 分页 / SWFLAG / ULP / SMBus / LANPHYPC / K1 / PHY reset / 82577 copper | 真机为主 |
 | **H3** | TX 集成与日志契约 | hello 帧、`tx_hello` 日志、脚本段、实机闭环 | TCG 回归 + 真机验收 |
 
@@ -212,6 +217,9 @@ identify() → quiesce() → p = profile_for(device_id)
   → tipg_configure()        // 共用：只改 IPGT 字段
   → tx_setup() → isr_setup()
 ```
+
+> 这段骨架整体在 worker 线程里执行（H1.5）；命令只负责启动与查询，
+> 不在 shell 线程上等它。
 
 **纪律**：
 
@@ -330,6 +338,7 @@ e1000e: phy KMRNCTRLSTA=0x... RAR0=40:c2:ba:4c:cb:64 PBA=0x0006001a
 4. **`online()` 接线**：`probe()` 改成“identify → quiesce → profile →
    prepare → reset → power_up → phy_id → copper_setup → link 观测 →
    RAR0 → tipg → tx_setup → isr_setup”，82574 走通即证明骨架正确。
+   H1 先同步调用；H1.5 把这个函数原样搬进 worker（只改调用点，不改逻辑）。
 
 5. **命令**：`e1000e phyrd <page> <reg>`（SAFE）与
    `e1000e phywr <page> <reg> <value>`（DANGEROUS），都走 profile 的
@@ -354,6 +363,67 @@ e1000e: phy KMRNCTRLSTA=0x... RAR0=40:c2:ba:4c:cb:64 PBA=0x0006001a
 **改动文件**：新增 `phy_access.hpp`（接口 + `phy_ctx`）、`phy_mdic.cpp`、
 `family_82574.cpp`；`device_v1.cpp`（骨架接线）、
 `e1000e_kshell_commands.cpp`（两条命令）。
+
+---
+
+### H1.5 — kshell 不阻塞：作业模型与前台有界等待
+
+**规则（设计方 2026-11-26）**：kshell 命令处理函数里**不允许任何无界等待**。
+会阻塞的操作——PCH bring-up 的秒级等待、TX 的 `tx_wait_on` 无超时阻塞——
+一律在**独立 kthread** 里执行。命令只负责启动 / 查询 / 放弃。
+
+**为什么必须这样**：TX 一旦丢中断、丢唤醒，`tx_wait_on` 会永久睡。如果它跑在
+shell 线程上，shell 就再也发不出 `kglog` / `log flush`，外部什么证据都拿不到。
+把阻塞放进 worker，shell 始终可用，日志始终能落盘。
+
+**现状违规点（本跳要修）**：
+
+- `e1000e tx` / `e1000e txhold` 在命令处理函数里调 `submit_and_wait` →
+  `tx_wait_on`（纯阻塞、无超时，scope §11.2 拍板保留）；
+- 将来的 `e1000e online`（PCH）会做 1 s SWFLAG、2.5 s ULP 等等待。
+
+**实现**
+
+1. **作业表**（e1000e 模块内静态）：`id / kind(online|hello|tx|txhold) /
+   state(pending|done|failed|abandoned) / started_ms / rc`。单设备单作业，
+   同时只允许一个；新命令遇到 pending 直接返回 **BUSY**（不排队、不等待）。
+   执行体优先用**一个常驻 worker 线程 + 作业槽**（避免反复建线程与退出
+   竞态）；若常驻线程与现有调度原语不合，退回 `txhold` 的 per-job
+   `creat_kthread` 模式。
+2. **命令全部“启动即返回”**：
+   - `e1000e online` → `job_start(online_body)`
+   - `e1000e tx / txhold / hello` → `job_start(tx_body)`
+   - `e1000e status` → 打印作业状态，**绝不 join**
+   - `e1000e jobs` → 只读快照（可选，用于脚本/排障）
+3. **作业体内**允许 `tx_wait_on`（无超时）和 PHY 睡眠；只写日志与作业状态，
+   不调用任何 shell 前端 API。
+4. **前台等待放在脚本前端，不放命令里**：前端增加一个模块无关的
+   “pending 计数”注册接口；`kshell_v2_script` 在**每行执行前**若发现
+   pending > 0，做一次**有界等待**（默认 30 s，键
+   `kshell.script.job_wait_ms` 可覆盖）。等待用 `kthread_sleep(10 ms)`
+   轮询 pending 实现，不依赖“带超时的条件变量”。等待前先 `log flush`；
+   超时后记录 `job=timeout` 并继续执行（不是死等）。**同一作业只等一次**，
+   超时后本轮不再等它，避免后续每行再各等 30 s。这样即使唤醒永久丢失，
+   **等待前日志已经在盘上**，机器照常 reset。
+5. `e1000e offline` 也走作业；与 pending 作业冲突时先 `abandon`
+   （改 phase 让 `tx_wait_on` 返回 `SRC_LOC()`，是现有语义）。
+
+**判据**
+
+- TCG：`txhold` 仍能证明唤醒（worker 里 `blocked=1 woke=1`）。
+- **故障注入**：临时让 `IMS=TXDW` 不再补发（debug 开关或 gdb 改寄存器），
+  `e1000e tx` 立即返回；随后 `e1000e status` / `kglog` / `log flush`
+  全部成功；脚本 `job=timeout` 后仍落盘并 reset。
+- 真机：PCH bring-up 期间 shell 可响应，日志里能看到作业 `start/done`
+  与 `pending` 状态行。
+
+**改动文件**：`e1000e_kshell_commands.cpp`（作业表、命令改造）、
+`src/utils/kshell_v2_script.cpp`（前台有界等待）、
+`src/include/boot/boot_cfg.h`（新键 `kshell.script.job_wait_ms`）、
+`device_v1.cpp`（`online_body` / `tx_body` 拆分，不改变逻辑）。
+
+> 这是 kernel 级改动（脚本前端），单独一个 commit；CI 输出判据
+> （`##SCRIPT_DONE##` / `status=OK`）不变。
 
 ---
 
@@ -514,8 +584,12 @@ e1000e hello [cycles]     # 默认 3，上限 8
 | 14..24 | `"Hello,World"`（11 B，无 NUL） |
 
 `TCTL.PSP` 已置位 → 硬件补到 60 B；描述符 `IFCS` → 硬件加 FCS。
-命令必须在发送前确认 `phase == tx_ready` 且 `link_state` 已记录（不要求 up，
+作业体内发送前确认 `phase == tx_ready` 且 `link_state` 已记录（不要求 up，
 但要写进日志，免得“没插线”被当成驱动 bug）。
+
+**执行模型**：`e1000e hello` 是**作业启动器**（H1.5），命令立即返回；
+3 轮在 worker 里跑，每轮结束写一条 `tx_hello` 行。脚本前端在下一行前
+有界等待作业完成，等待前已 `log flush`，所以中途卡住也不丢证据。
 
 #### 3.4 帧缓冲与 cache（x86 事实，别再抄错）
 
@@ -583,19 +657,21 @@ log flush
 
 ## 4. 代码落点与新增契约
 
-| 文件 | H0 | H1 | H2 | H3 |
-|---|---|---|---|---|
-| `device_v1.hpp` | 拆接口、`attach_readonly`、phy 快照结构 | 持有 `profile*` | — | `hello`/link 字段 |
-| `device_v1.cpp` | `identify()`/`locate()` 拆分、只读报告 | `online()` 骨架接线 | **不改** | 门禁、TIPG、hello |
-| 新增 `phy_access.hpp` | — | ✅ 接口 + `phy_ctx` | — | — |
-| 新增 `phy_mdic.cpp` | — | ✅ 共用 MDIC | — | — |
-| 新增 `family_82574.cpp` | — | ✅ profile + 4 ops | — | — |
-| 新增 `family_pch.cpp` | — | — | ✅ profile + 5 ops | — |
-| `phy.hpp` | 不动（纯常量） | 不动 | 复用 | 复用 |
-| `csr_bits.hpp` | 可能要补 ULP/K1/FEXTNVM 位常量 | — | 同左 | 同左 |
-| `e1000e_kshell_commands.cpp` | `phy` | `phyrd/phywr` | `status` 字段 | `hello`，日志契约 |
-| `scripts/kshell/e1000e.txt` | — | — | — | ✅ |
-| `Docs/LockDiscipline.md` | — | — | ✅ SWFLAG | — |
+| 文件 | H0 | H1 | H1.5 | H2 | H3 |
+|---|---|---|---|---|---|
+| `device_v1.hpp` | 拆接口、`attach_readonly`、phy 快照结构 | 持有 `profile*` | — | — | `hello`/link 字段 |
+| `device_v1.cpp` | `identify()`/`locate()` 拆分、只读报告 | `online()` 骨架接线 | `online_body`/`tx_body` 拆分 | **不改** | 门禁、TIPG、hello |
+| 新增 `phy_access.hpp` | — | ✅ 接口 + `phy_ctx` | — | — | — |
+| 新增 `phy_mdic.cpp` | — | ✅ 共用 MDIC | — | — | — |
+| 新增 `family_82574.cpp` | — | ✅ profile + 4 ops | — | — | — |
+| 新增 `family_pch.cpp` | — | — | — | ✅ profile + 5 ops | — |
+| `phy.hpp` | 不动（纯常量） | 不动 | — | 复用 | 复用 |
+| `csr_bits.hpp` | 可能要补 ULP/K1/FEXTNVM 位常量 | — | — | 同左 | 同左 |
+| `e1000e_kshell_commands.cpp` | `phy` | `phyrd/phywr` | 作业表 + 命令改启动 | `status` 字段 | `hello`，日志契约 |
+| `src/utils/kshell_v2_script.cpp` | — | — | ✅ 前台有界等待 | — | — |
+| `src/include/boot/boot_cfg.h` | — | — | ✅ `kshell.script.job_wait_ms` | — | — |
+| `scripts/kshell/e1000e.txt` | — | — | — | — | ✅ |
+| `Docs/LockDiscipline.md` | — | — | — | ✅ SWFLAG | — |
 
 新增常量一律按 Linux 原名注释出处（`ich8lan.c:xxxx` / `defines.h:xxx`），
 不造名字、不猜位。
@@ -622,7 +698,7 @@ log flush
 
 ## 6. 拍板状态
 
-> 2026-11-26 设计方二次澄清后，D1/D2/D3/D8 已定；剩下 D4/D5 不阻塞动工，
+> 2026-11-26 设计方澄清后，D1/D2/D3/D8/D9/D10 已定；剩下 D4/D5 不阻塞动工，
 > 默认按推荐执行，设计方否决再改。
 
 | # | 状态 | 结论 |
@@ -636,6 +712,7 @@ log flush
 | D7 | 🟡 默认保留 | `phywr` 保留但标 DANGEROUS，只用于真机排障。 |
 | D8 | ✅ 已定 | offline 不回滚 PHY（`PDOWN` 保持 0、advertise 不变），否则第二轮幂等判据无法成立。 |
 | D9 | ✅ **已定（设计要求）** | **最大复用**：对外只有一个 `online`，内部是“共用骨架 + `family_ops` profile（82574 / PCH 各一份）”；家族判断只允许出现在 `profile_for(device_id)` 一处，共用层不出现 `if (pch)`。详见 §2.1。 |
+| D10 | ✅ **已定（设计要求）** | **kshell 命令不阻塞**：命令处理函数不做无界等待，阻塞操作进独立 kthread；前台只在脚本层做有界等待，且等待前先落盘。详见 H1.5。 |
 
 ---
 
@@ -646,6 +723,8 @@ log flush
 - 不做 EEE / DMoff / WoL / S0ix / runtime PM（初始化里绕 ULP 不在此列）。
 - 不做 NVM 读写与校验和（MAC 走 RAR0）。
 - **不向上暴露 reset 命令**（kshell / API 无 `e1000e reset`）；初始化内部复位不受限。
+- **不在 kshell 命令处理函数里做任何无界等待**：阻塞一律进 worker，
+  前台只在脚本层做有界等待（H1.5）。
 - 不做 SpDB 帧格式（本阶段只发 hello 常量帧）。
 - 不写 GRUB / BootNext（设计方另 session）。
 - 不在 kernel 仓写机器事实（MAC/日志路径/原始采样 → `real_mechain_test`）。
@@ -663,6 +742,8 @@ log flush
 [ ] 真机：3 条 tx_hello 行，cycle 1/3..3/3，frames_sent=1
 [ ] 真机：3 轮后 PHY ID/RAR0 仍与首轮一致，TX 仍能发（幂等）
 [ ] 真机：3 轮后 DMA 计数归零，batches_completed == submitted
+[ ] 故障注入：IMS 不补发时 `e1000e tx` 立即返回，status/kglog/log flush 仍成功
+[ ] 脚本：`job=timeout` 时等待前日志已落盘，机器仍 reset
 [ ] 真机：`log flush` 后 reset 回 Linux，kshell_log 完整
 [ ] LpVice：收到 3 帧，wire=60B，25B 前缀逐字节 == 契约
 [ ] LpVice：--log 对账 src/payload/长度/ethertype 全 PASS

@@ -388,6 +388,8 @@ CI 关键用例：
 4. `tx_wait_on` **纯阻塞、无超时**（调用号 9 `block_if_equal_slot`）。
    硬件不发中断就永久睡；将来需要时另立「硬件专属超时巡逻线程」，
    不允许把等待改回轮询。
+   → **2026-11-26 补充**：它只能跑在 worker 线程里，kshell 命令处理函数
+   不阻塞（见 `e1000e_i219_tx_path_plan_draft.md` H1.5）。
 5. 若固件/init.elf 残留把 MSI-X `Enable` 置了，**防御性清零并记录**
    （只清 Enable，不拆别人的 MSI-X 表）。
 
