@@ -18,7 +18,7 @@
 | H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `d2c8e32` |
 | H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | ⚠ 仍 10M | **完成（未达 1000M）** | `6d9f5a5` |
 | H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | ⚠ 仍 10M（stat1000=0 误判） | **完成（未达 1000M）** | `4995bc1` |
-| H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | **待上机** | **代码完成，等实机** | `5433f76` |
+| H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | ⚠ 20s 仍 10M（1G 我方未见） | **完成（未达 1000M，1G 另开）** | `5433f76` |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -273,3 +273,25 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
 - **兜底（PM 已定）**：若 `stable=no`，不再调 link，直接进 H3（10M 足够
   hello），1G 另开性能项。
 - 复测纪律：20 s 等待 + 30 s 前端窗口，**至少等 35 s** 再断电。
+---
+
+## 16. H2d.1 实机结论（2026-11-26 21:01）：10M 定格，按 10M 进 H3
+
+- **link**：`up / 10M / full`、`waited_ms=20079`、`samples=201`、
+  `partner1000=unknown`（`stat1000=0x0000` rc=0 全程不变）、`stable=no`。
+  201 次采样里 `(speed,fd)` 一次未变 → 我方 20 s 内**从未**看到 1000。
+- **对端矛盾**：LpVice r8169 在 21:01:05 报过 5 s 的 `1Gbps/Full`，而我方
+  `STATUS` 恒为 `0x40080203`（10M）。1000BASE-T 的 master/slave 解析没有
+  同步完成：对端短暂进 1G 又掉，我方 PHY 没进 1000。
+- **帧**：tx 3 + txhold 4，`frames=7/7`、`irqs=2`、`reclaimed=7`；
+  LpVice 收到 7 帧 60B `0x88b5`（21:01:30，10M 窗口）。
+- **panic**：20:38 的 `#GP` **未复现**。两次 kernel.elf（`5433f76`）与脚本
+  完全相同，唯一差异是 panic.elf 堆扩容 → 判定为布局/时序敏感的间歇故障，
+  **未修复、只是被掩盖**。`panic_dump=1` 但目标卷 `5c9c74b8-…` 没挂上
+  （kshell 用的是 `5572e3f9-…`），所以没有 RIP/vmcore。下次复现必须抓屏
+  （`log.uart=1`）或让 panic 转储落到存在的卷。
+- **PM 决定落地**：不再调 link，**以 10M 进 H3**（hello 验收不依赖 1G）。
+- **1G 独立项**（不阻塞 H3）：查本侧 PHY 在 1000 窗口的 HV/1000 状态、
+  `MII_STAT1000` 为何恒 0、是否 downshift、master/slave 配置。
+- 报告：`real_mechain_test/logs/20261126-2101_pslaptop_h2d1.md`、
+  `real_mechain_test/logs/20261126-2038_pslaptop_h2d1_panic.md`。
