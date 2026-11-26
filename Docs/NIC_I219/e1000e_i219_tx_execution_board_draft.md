@@ -51,8 +51,10 @@
   + `logs/raw/20261126-1844_pslaptop_h0/`（机器读数只在 test 仓）。
 - 关键结论（不含机器原始值）：
   1. MAC 侧与 MDIC 通道正常；RAR0 是合法单播且与预期一致；
-  2. **PHY 不可达**：MDIC 事务 `ready=1 err=0 echo=ok`，但 PHY ID/BMCR/BMSR 全 0
-     —— 不是通道故障，符合 SMBus/ULP/接口未接通；
+  2. **PHY 在 addr 1 上不可见**：MDIC 事务 `ready=1 err=0 echo=ok`，但
+     PHY ID/BMCR/BMSR 全 0。**注意**：H0 用 addr 1；Linux PCH 的 page 0
+     （IEEE 0..15）在 **addr 2**。全 0 不等于 PHY 停摆，H2 必须按 addr 2
+     复核（详见 briefing §1.1 与 test 仓 H0 报告 §3.1）；
   3. ME 未接管（`FW_VALID=0`），PHY 复位未被禁（`RSPCIPHY=1`）；
   4. `GATE_PHY_CFG=1`、`SWFLAG=0`（正常）；PHY 侧 `FORCE_SMBUS` 待 HV 分页；
   5. 实机 `TIPG` 证实 `IPGR2=9`，H3 的“PCH 只改 IPGT”必要；

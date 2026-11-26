@@ -39,7 +39,7 @@ Linux 7.3.5 `hw.h:109-110`：
 
 | 通道 | 入口 | 用途 | 关键约束 |
 |---|---|---|---|
-| MII / MDIC | `MDIC` | 标准寄存器 0..31（BMCR/BMSR/PHYSID/ADVERTISE/…） | PHY addr = 1；轮询 `READY`；查 `ERROR`；回读 reg 字段必须等于请求值 |
+| MII / MDIC | `MDIC` | 标准寄存器 0..31（BMCR/BMSR/PHYSID/ADVERTISE/…） | **addr 随 page**：page 0（IEEE 0..15）= addr 2；page≥768 = addr 1（见下）；轮询 `READY`；查 `ERROR`；回读 reg 字段必须等于请求值 |
 | HV 分页 | `PHY_REG(page, reg)` 编码 | PCH PHY 的高页寄存器（769/770/776/779…） | phy addr = 2（page < 768）或 1（page ≥ 768）；page ≥ 768 时低 5 位是寄存器号 |
 | KMRN | `KMRNCTRLSTA` | Kumeran 链路参数（不是 PHY 寄存器） | 与 PHY 分页是两套东西，别混 |
 
@@ -51,6 +51,12 @@ Linux 7.3.5 `hw.h:109-110`：
   不是普通分页；本驱动目前明确不实现（生命周期 draft §4 已书面留白）。
 - page 1..767 是 vendor debug 寄存器，走 addr/data 端口
   （`e1000_access_phy_debug_regs_hv`，`phy.c:3044`），I82577 用 reg 16/17。
+- **地址规则的权威实现**（`__e1000_read_phy_reg_hv` / `__e1000_write_phy_reg_hv`）：
+  `phy_addr = (page >= 768) ? 1 : 2`；page≥768 时先写 reg 31
+  （`IGP01E1000_PHY_PAGE_SELECT`）= `page << 5`。因此 **page 0 的 BMCR/BMSR/
+  PHYID 在 addr 2，不在 addr 1**。I219 数据手册 §9.3 的“general registers 在
+  PHY address 01”与 Linux 这版实现的命名相反；以 Linux 驱动为准。
+  2026-11-26 H0 的只读探针用 addr 1 读到全 0，不能据此判 PHY 不可达。
 
 ### 1.2 MDIC 事务的完整判据
 
@@ -247,7 +253,8 @@ reset → init_hw → setup_link (ich8lan.c:5283)
 建议按“先证 PHY 可达，再谈链路，最后才动复位/ULP”推进：
 
 1. **读身份**（只读，不写）
-   - `MDIC` 读 PHYSID1(2) / PHYSID2(3)，PHY addr=1；
+   - `MDIC` 读 PHYSID1(2) / PHYSID2(3)；PCH 的 page 0 用 **addr 2**
+     （82574 用 addr 1；以 profile 的 HV 规则为准）；
    - 期望 `0x015400A0`，低 4 位是 revision；
    - 同时记录 `FWSM`、`EXTCNF_CTRL`、`STATUS`、`CTRL_EXT`、`CTRL`。
 2. **判 SMBus 状态**（仍只读）
