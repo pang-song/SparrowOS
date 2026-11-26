@@ -46,6 +46,10 @@ e1000e phyrd 0 26              # I82577_PHY_STATUS_2（PHY 自认速率）
 e1000e phyrd 0 22              # I82577_CFG（自动降速 bits11:10）
 e1000e phyrd 768 25            # HV_OEM_BITS（GBE_DIS bit6 / LPLU bit2）
 e1000e phyrd 769 17            # BM_PORT_GEN_CFG（host wakeup bit4）
+# H4 复查：jumbo workaround 是否真的写进去了（只读）。
+e1000e phyrd 776 20            # Tx FIFO gap：bits11:2 期望 0x1f
+e1000e phyrd 769 16            # KMRN mode：bit13 期望 0
+e1000e phyrd 770 17            # HV_PM_CTRL：bit10 期望 1
 kglog
 log flush
 
@@ -63,6 +67,16 @@ log flush
 # 契约行：`tx_hello: sent 25B ... frames_sent=1, cycle N/3`，对端 LpVice
 # `spdb-hello-recv` 按 RE_SENT/RE_READY/RE_CYCLE 逐字符对账。
 e1000e hello 3
+e1000e status
+kglog
+log flush
+
+# H4：9K 巨帧（MTU 9000 → 线上 L2 9014 B，不含 FCS）。
+# 前置（人在对端做）：`sudo ip link set <iface> mtu 9000`；对端 r8169 用
+# `spdb_burst_check.py --len 9014` 核对 seq。n 取 200（< 对端 256 描述符），
+# 避免 1G 突发把 r8169 RX 环打满后误判成我方丢帧。
+# 放在 64B/1500B 之前：先让巨帧拿到一个干净的 RX 环，少一个归因变量。
+e1000e burst 9014 200
 e1000e status
 kglog
 log flush

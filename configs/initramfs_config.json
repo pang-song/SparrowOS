@@ -31,6 +31,10 @@
     {
       "dest_path": "/scripts/e1000e.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_stress_9k.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_stress_9k.txt"
     }
   ]
 }

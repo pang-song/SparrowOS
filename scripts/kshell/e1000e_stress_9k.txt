@@ -1,0 +1,127 @@
+# /scripts/e1000e_stress_9k.txt —— H4 9K 巨帧「10 秒超级压测」
+#
+# 定位：**临时压测脚本**，不是回归脚本。`e1000e.txt` 保持原样，
+#       本文件只在需要长时间持续打流时用 `kshell.script.path` 临时指过来。
+#
+# ── 本次要压什么 ────────────────────────────────────────────────
+# 前面 H4 的 `burst 9014 200` 只证明「巨帧能发、对端能收」；200 帧 ≈ 14 ms，
+# 压不到 TX 环回收的持续状态，也压不到对端 r8169 的 RX 环/NAPI 长时间吞吐。
+# 这里把发送窗口拉到约 10 s、总量约 1.2 GB，观察：
+#   · 本侧：批批 4096/4096、bad_status/stuck 是否冒头、TDH/TDT 是否长期追上；
+#   · 对端：rx_packets 增量是否对得上、丢帧是否只落在 rx_missed_errors。
+#
+# ── 账（固定参数，改 n 就等比改总量）────────────────────────────
+#   · 每批 4096 帧 × 9014 B = 36,921,344 B ≈ 36.92 MB
+#   · 33 批 = 135,168 帧 = 1,218,404,352 B
+#         ≈ 1.218 GB（十进制）/ 1.135 GiB
+#   · 另加 1 批 200 帧热身（1,802,800 B），**不计入**上面 33 批
+#   · 合计 135,368 帧 ≈ 1.220 GB（L2，不含 FCS）
+#   · 线上时间：实测 9014 B ≈ 12,835 fps（≈ 120 MB/s 应用侧），
+#     135,168 帧 ≈ 10.5 s；1 Gbps 线速下限约 9.8 s
+#
+# ── 为什么是 33 行而不是循环 ───────────────────────────────────
+# kshell 脚本前端没有变量/分支/循环，一行一条命令。`burst` 的 n 上限
+# 就是 4096（kBurstMaxN），所以只能靠多行拼总量。每两行之间前端会先
+# 等上一批作业完成并 `log flush`（`kshell_v2_script.cpp` §H1.5），实测
+# 空档 ~1–5 ms，33 次合计 < 0.2 s，可接受。
+#
+# ── 判读 ──────────────────────────────────────────────────────
+# 本侧（本次日志）：
+#   · 每批 `burst: done ... n=4096 blocks=16 frames=4096/4096`；
+#   · 收尾 `status`：bad_status=0 / stuck=0 / not_ready=0 / no_room=0；
+#   · `TDLEN=0x1000`（256 描述符）、`TDH/TDT` 在 0..255 间回绕。
+# 对端（LpVice，人工执行）：
+#   · 压测前后各读一次
+#     /sys/class/net/<iface>/statistics/{rx_packets,rx_errors,rx_missed_errors,
+#                                         rx_crc_errors,rx_length_errors,
+#                                         rx_over_errors,rx_fifo_errors}
+#   · 期望 rx_packets 增量 ≈ 135,368（别的广播流量会多一点）；
+#   · 允许的丢帧只应来自 `rx_missed_errors`（r8169 RX FIFO 溢出），
+#     `rx_errors` / `rx_crc_errors` / `rx_length_errors` 不该涨。
+#
+# ── 抓包注意 ──────────────────────────────────────────────────
+# 9014 B × 13.5 万帧 ≈ 1.2 GB，10 s 内写盘对 pcap 服务压力很大，
+# 抓包丢失会和网卡丢帧混在一起。要抓就只留头：
+#     tcpdump -i <iface> -s 64 -w <file> 'ether proto 0x88b5'
+# （seq 在以太偏移 14..17，64 B snaplen 足够）。
+# 纯吞吐测试建议先停 `spdb-rx.service`，以 rx_* 计数为准。
+#
+# 跨批核对 seq 时必须按批切时间窗（`spdb_burst_check.py --since/--until`）；
+# `burst` 的 seq 每批从 1 重新开始（1..4096），整段一起看会全是「重复/乱序」。
+
+log status
+log flush
+kglog
+
+# ── 前置：上线 + jumbo workaround 回读（顺序同 e1000e.txt：先写入再看）──
+e1000e phy
+e1000e online
+e1000e status
+e1000e phyrd 776 20
+e1000e phyrd 769 16
+e1000e phyrd 770 17
+e1000e phy
+kglog
+log flush
+
+# ── 热身：200 帧，吸收对端 RX 冷启动（历史上前十几帧丢在这里）────────
+e1000e burst 9014 200
+e1000e status
+
+# ══════════════════════════════════════════════════════════════
+# 33 × 4096 帧 = 135,168 帧 ≈ 1.218 GB（约 10 s 线上时间）
+# ══════════════════════════════════════════════════════════════
+# 第 1–8 批
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+
+# 第 9–16 批
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+
+# 中点快照：不发送，只给中途的累计计数与环位置（挂死时也能定位到批号）
+e1000e status
+
+# 第 17–24 批
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+
+# 第 25–33 批
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+e1000e burst 9014 4096
+
+# ── 收尾：最终统计 + 寄存器快照，然后落盘再下线 ─────────────────────
+e1000e status
+e1000e regs
+kglog
+log flush
+
+e1000e offline
+e1000e status
+kglog
+log flush
