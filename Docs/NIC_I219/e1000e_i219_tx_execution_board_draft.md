@@ -17,7 +17,7 @@
 | H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | ✅ 功能 PASS（link 10M 抖动） | **完成（含 H2c 遗留）** | `4f0650c` + `ab91e15` |
 | H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `d2c8e32` |
 | H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | ⚠ 仍 10M | **完成（未达 1000M）** | `6d9f5a5` |
-| H2d | link 等待优先 1000M（20s，读对端 STAT1000） | 进行中 | — | 待复测 | **执行中** | — |
+| H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | **待上机** | **代码完成，等实机** | `4995bc1` |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -213,3 +213,30 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
 - 下一步 H2d：优先 1000M、最长 20 s、读 `MII_STAT1000` 判断对端能力；
   1G 出现后应用 K1_CLK_REQ/PLL 并观察是否站住。
 - 报告：`real_mechain_test/logs/20261126-2027_pslaptop_h2c.md`。
+
+---
+
+## 13. H2d 上机卡（最后一次 link 调优；不成也进 H3）
+
+**代码**：`4995bc1`（含 H2b.1/H2c）。TCG 1000 分支：
+`partner 1000=full`、`speed=1000`、`stable=yes samples=15 waited_ms=1415`。
+
+- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 启动后看：
+  - `phy: partner 1000=full (stat1000=0x....)`；
+  - `phy: link-up workaround applied speed=1000 fd=1`；
+  - `phy: link state=up speed=1000 fd=1 waited_ms=... (11000~15000 都可能)`；
+  - `link: stable=yes samples=... waited_ms=...`。
+- 对端：`sudo journalctl -k --since ... | grep r8169` 应在运行窗口保持
+  `1Gbps/Full`，不再 10M/1G 反复。
+- 帧：`install_spdb_rx.sh harvest --since '30 minutes ago' --ethertype 0x88b5`
+  应收 7 帧 60B（这次在 1G 下）。
+- 20 s 等待的代价：若对端始终 10M，online job 会跑满 20 s；前端等待 30 s，
+  仍在窗口内。**若看起来“没动静”，等满 35 s 再断电**。
+- 失败判读：
+  - `partner1000=full` + `stable=no` + 反复 10M/1G → 1G 本身不稳，
+    下一步查 downshift/PHY 发射参数；**不再阻塞 H3**；
+  - `stat1000` 不含 0x0400 → 对端没通告 1000，回到 10M，属链路/对端问题；
+  - `pch:` 行仍只在 `kglog.bin`（文本日志被 kglog 抢游标），需要时读 kglog。
+- **PM 决定**：这次若仍拿不到稳定 1G，就按 10M 进 H3（hello 验收不依赖 1G），
+  1G 作为独立性能项另开。
