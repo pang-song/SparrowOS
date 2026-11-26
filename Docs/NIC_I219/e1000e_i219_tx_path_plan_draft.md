@@ -471,8 +471,9 @@ PCH bring-up（仅 pch_mtp：0x550A/0x550B）
  ├─ ⑫ BMCR.PDOWN=0（power up）                  电源管理坑，策略性绕过
  ├─ ⑬ setup_link
  │     ├─ CTRL.SLU=1；清 FRCSPD/FRCDPX
- │     ├─ copper_link_setup_82577（ASSERT_CRS_ON_TX|DOWNSHIFT、MDIX auto）
- │     ├─ KMRNCTRLSTA.TIMEOUTS=0xFFFF、INBAND_PARAM |= 0x3F
+ │     ├─ copper_link_setup_82577（ASSERT_CRS_ON_TX|ENABLE_DOWNSHIFT、MDIX auto）
+ │     ├─ KMRNCTRLSTA 不写：MTP 的 setup_copper_link_pch_lpt 不走
+ │     │   setup_physical_interface（那是更老 ich8lan 路径），2026-11-26 复核删除
  │     ├─ advertise(MII_ADVERTISE / MII_CTRL1000) + BMCR ANENABLE|ANRESTART
  │     └─ 有界轮询 BMSR（>10 轮即“link 未起”，不是失败）
  └─ ⑭ 读 RAR0 → MAC 合法性校验（单播、非全 0/全 F）
