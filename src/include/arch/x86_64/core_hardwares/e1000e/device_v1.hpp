@@ -31,10 +31,15 @@
  *     （MSI-X Enable=1 时硬件不会走 MSI），否则 MSI 永远等不到消息。
  *   · 仍然不做 RX / PHY / NVM / MAC；`tx_ready` 只代表「TX 环 + TX 中断」
  *     可用，不是全量 online。
- *   · 真机 I219（`8086:550b` 等 PCH 家族）**门禁拒绝**：TX-only 半上线会把
+ *   · 真机 I219（`8086:550b` 等 PCH 家族）**写段门禁拒绝**：TX-only 半上线会把
  *     设备留在「TCTL 开了、PHY/NVM 没初始化」的状态，宁可显式失败。允许
  *     名单 = 82574 / 82574LA / 82583V（Linux 同一份 `e1000_82574` 代码路径，
  *     QEMU 模型就是 82574L）。
+ *   · 第三跳（H0 只读取证，2026-11-26）：门禁从 `locate()` 后移到 `probe()`
+ *     的写段入口 —— I219 可以 `locate()` 拿到 BAR 映射并只读诊断（`e1000e
+ *     phy` / `e1000e regs`），但 `probe()` 在 `quiesce()` 写硬件之前拒绝它。
+ *     只读挂载（`attach_readonly` / `detach_readonly`）保存 Command 原值、
+ *     只置 MEM、读完卸载并恢复；PHY 访问只有 MDIC 读（addr=1）。
  *
  * 批次语义（为什么「一批一个 RS」）
  * --------------------------------
@@ -75,6 +80,7 @@
 
 #include "abi/src_loc.h"                                   // loc_code_t / SRC_LOC()
 #include "arch/x86_64/PCIe/pcie_config.h"                  // pcie_cfg::bdf_t
+#include "arch/x86_64/PCIe/pcie_type0_bars.h"              // pcie_type0::result（identify 输出）
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"        // 寄存器偏移
 #include "arch/x86_64/core_hardwares/e1000e/desc.hpp"       // desc::tx / txd_cmd / txd_stat
 #include "arch/x86_64/core_hardwares/e1000e/device.hpp"     // device::id / mac_type
@@ -140,6 +146,35 @@ public:
         uint64_t teardown_isr_busy; ///< teardown 时 ISR 仍在飞、跳过环释放的次数
     };
 
+    /**
+     * `e1000e phy` 的只读取证快照（H0：只读诊断，不改变设备持久状态）。
+     *
+     * 分两段来源，**PHY 读失败也要保留 MAC 侧**（H2 才知道从哪一步开始）：
+     *   · MAC 侧（BAR0 直读）：FWSM / EXTCNF_CTRL / CTRL / CTRL_EXT / STATUS /
+     *     KMRNCTRLSTA / RAR0 / PBA；
+     *   · PHY 侧（MDIC addr=1）：PHY ID（PHYSID1/2）、BMCR、BMSR。
+     *
+     * `id_ok` 是 MDIC 传输判据（READY=1 && ERROR=0 && 回读 reg 字段 == 请求）
+     * 在两次 ID 读上的合取；`mdic_*` 三项是该合取的分解，供日志逐项打印。
+     */
+    struct phy_report_t {
+        bool     id_ok;           ///< PHY ID 读成功（两半都满足 READY/ERROR/echo）
+        uint32_t phy_id;          ///< PHYSID1 << 16 | PHYSID2（失败时可能是垃圾）
+        bool     mdic_ready;
+        bool     mdic_error;
+        bool     mdic_echo_ok;
+        uint16_t bmcr;
+        uint16_t bmsr;
+        uint32_t ctrl;
+        uint32_t ctrl_ext;
+        uint32_t status;
+        uint32_t fwsm;
+        uint32_t extcnf_ctrl;
+        uint32_t kmrnctrlsta;
+        uint32_t pba;
+        uint8_t  rar[6];          ///< RAR0（RAL0/RAH0），线上 src 的权威来源
+    };
+
     // ── 构造（BDF 由调用方注入；本跳不做内部枚举）────────────────
     /**
      * 构造函数只做「零状态 + 绑定 bdf + `flying_slots.enable(raw_map, 256)`」。
@@ -199,6 +234,23 @@ public:
      * 不做跨线程等待**（kshell 单线程天然满足）。
      */
     loc_code_t offline();
+
+    /**
+     * 只读取证（H0）：把 PHY ID / FWSM / EXTCNF_CTRL / CTRL / CTRL_EXT /
+     * STATUS / KMRNCTRLSTA / RAR0 / PBA 一次性读进 `*out`。
+     *
+     * 映射来源二选一：
+     *   · `regs_ != nullptr`（对象已 locate）：直接用既有 UC 窗口，**不动**
+     *     Command；
+     *   · `regs_ == nullptr`：走 `attach_readonly()` 临时挂载 —— 保存 Command
+     *     原值 → 只置 MEM（不置 BusMaster）→ BAR 探测/映射 → 读 → 卸映射 →
+     *     恢复 Command。任何失败路径都会恢复（`detach_readonly()`）。
+     *
+     * 只写 MDIC 命令寄存器（读 PHY 事务的组成部分），不改 PHY、不碰
+     * TCTL/RCTL/环寄存器。返回 0 仅当 PHY ID 读通过；MAC 侧读数在失败时
+     * 仍然有效。
+     */
+    loc_code_t read_phy_report(phy_report_t* out);
 
     // ── 数据面（本跳唯一目标）─────────────────────────────────────
     /**
@@ -413,6 +465,18 @@ private:
     };
 
     // ── 阶段实现（本跳只需这三段）────────────────────────────────
+    /**
+     * identify() — 只读身份与 BAR 版面：vendor/device/revision、ECAM 页、
+     * `pcie_type0::probe` 的 BAR 表。**不判家族、不动 Command、不映射**。
+     * `probe()` 内部会临时关 IO/MEM/BusMaster 再恢复原值（探测契约）。
+     */
+    loc_code_t identify(pcie_type0::result* bars);
+
+    /**
+     * absent → located：identify + 家族分类（仅写 `mac_type_`）+ Command
+     * `MEM|BM` + 第一个内存 BAR 的 UC 映射。**不再在这里拒绝 I219**：
+     * 门禁已后移到 `probe()` 的写段入口（H0 D1），否则连只读都做不了。
+     */
     loc_code_t locate();    ///< absent → located：身份校验 + BAR0 UC 映射
     loc_code_t quiesce();   ///< → quiesced：停 TX/RX、清 ICR、零化环寄存器并回读
     /**
@@ -464,8 +528,29 @@ private:
     /// 能力链上找第一个指定 ID 的能力；返回 0 = 未找到。
     uint8_t find_capability(uint8_t cap_id) const;
 
-    /// 82574 / 82574LA / 82583V 才放行（第一跳门禁，见文件头）。
+    /// 82574 / 82574LA / 82583V 才放行（写段门禁，见 probe()）。
     static bool family_allowed(uint16_t device_id);
+
+    /// device id → mac_type；不认识返回 false（门禁会拒绝，不用于硬件路径）。
+    static bool mac_type_for(uint16_t device_id, e1000e_abi::device::mac_type* out);
+
+    /**
+     * 把 `bars.first_mem` 那个内存 BAR 映射成 UC 窗口（vpn 由分配器选）。
+     * 成功时更新 `bar_pa_` / `bar_bytes_`，并把**已解析**的 vm_interval
+     * （vpn = vbase >> 12）交给调用方，供 unmap 使用。
+     */
+    loc_code_t map_first_mem_bar(const pcie_type0::result& bars,
+                                 vm_interval* mapped_out,
+                                 volatile uint8_t** regs_out);
+
+    /**
+     * 只读临时挂载：保存 Command → 只置 MEM（不置 BM）→ identify（BAR 探测）
+     * → UC 映射。失败时调用方仍必须 `detach_readonly()`（恢复 Command）。
+     */
+    loc_code_t attach_readonly();
+
+    /// 卸只读映射并恢复 Command 原值；幂等，失败路径也必须调用。
+    void detach_readonly();
 
     /// 环内下标前进一格（256 是 2 的幂，但仍然写成通用式，方便改深度）。
     static uint16_t next_index(uint16_t idx)
@@ -492,6 +577,14 @@ private:
     uint64_t           bar_pa_;
     uint64_t           bar_bytes_;
     volatile uint8_t*  regs_;
+
+    // ── 只读临时挂载现场（H0：attach_readonly / detach_readonly）──────
+    bool     ro_attached_;   ///< 当前 regs_ 是 attach_readonly 的临时映射
+    bool     ro_cmd_valid_;  ///< ro_cmd_saved_ 有效（detach 必须恢复 Command）
+    uint16_t ro_cmd_saved_;  ///< 挂载前的 Command 原值
+    vaddr_t  ro_vbase_;      ///< 临时映射的 VA 基址（unmap 用）
+    uint64_t ro_ppn_;        ///< 临时映射的物理页号
+    uint64_t ro_npages_;     ///< 临时映射的页数
 
     // 接管时的现场证据（静默序列要能自证「我关掉了什么」）
     uint32_t ctrl_ext_at_probe_;  ///< 含 IAME/EIAME：上游是否开了自动屏蔽

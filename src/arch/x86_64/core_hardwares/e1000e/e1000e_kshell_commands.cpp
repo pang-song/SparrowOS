@@ -6,8 +6,10 @@
  *   e1000e online [BDF]   定位 → 静默 → TX 环就绪（对象只构造一次，之后复用）
  *                         省略 BDF 时按 class 02/00 + vendor Intel 自动定位，
  *                         让 CI（QEMU 82574L）与实体机（I219）共用同一份脚本；
- *                         自动定位只负责找 BDF，家族门禁仍由 locate() 判定。
+ *                         自动定位只负责找 BDF，家族门禁由 probe() 的写段入口判定。
  *   e1000e offline        停 TX → 零环回读 → 释放环内存 → quiesced
+ *   e1000e phy [BDF]      只读取证（H0）：PHY ID + FWSM/EXTCNF/CTRL/STATUS/
+ *                         RAR0/PBA；没有已映射对象时用只读临时挂载
  *   e1000e tx <len> <n>   提交一批 n 帧（同一块 DMA 缓冲），tx_wait_on 轮询完成
  *   e1000e status         phase / 设备 ID / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
@@ -39,6 +41,12 @@
 namespace {
 
 namespace regs = e1000e_abi::regs;
+namespace cbits = e1000e_abi::bits;
+
+// IEEE 802.3 clause 22 位（Linux e1000e phy.h：BMCR_PDOWN / BMSR_LSTATUS）。
+// 只用于 `e1000e phy` 的行内解码；寄存器访问在 device_v1.cpp。
+constexpr uint16_t kBmcrPdown   = 0x0800;
+constexpr uint16_t kBmsrLstatus = 0x0004;
 
 /// kshell handler 的失败返回：result 字段非 0，脚本前端据此计入 failed。
 KURD_t fail() { return set_result_fail_and_error_level(KURD_t{}); }
@@ -469,6 +477,125 @@ void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d)
 
 // ── 子命令 ────────────────────────────────────────────────────────
 
+/// 省略 BDF 时的自动定位（class 02/00 + vendor Intel，唯一命中）。
+/// 与 do_online 内联的那段同义；do_phy 先单独抽出，online 暂不挪动。
+bool auto_locate_one(exec_log_slice& out, pcie_cfg::bdf_t* out_bdf)
+{
+    auto_locate_ctx ctx{};
+    pcie_cfg::enumerate(auto_locate_cb, &ctx);
+    if (ctx.count == 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] auto-locate: no Intel Ethernet controller (class 02/00)\n");
+        return false;
+    }
+    if (ctx.count > 1) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] auto-locate: %u Intel Ethernet controllers; "
+                  "pass BDF explicitly\n", (unsigned)ctx.count);
+        return false;
+    }
+    *out_bdf = ctx.first;
+    out.print(klog::level::INFO,
+              "[e1000e] auto-locate: bdf=%04x:%02x:%02x.%x\n",
+              (unsigned)out_bdf->seg, (unsigned)out_bdf->bus,
+              (unsigned)out_bdf->dev, (unsigned)out_bdf->func);
+    return true;
+}
+
+/// H0 只读取证输出。格式是计划文档 §3 H0 的行序；CV_SMB_CTRL 因 HV 分页
+/// 在 H2 才实现，这里降级为 n/a（不猜 addr/reg 编码）。
+void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_t& r)
+{
+    if (r.id_ok) {
+        out.print(klog::level::INFO,
+                  "[e1000e] phy id=0x%08x rev=0x%x (expect 0x015400a0) "
+                  "mdic ready=%u err=%u echo=%s\n",
+                  (unsigned)r.phy_id, (unsigned)(r.phy_id & 0xFu),
+                  r.mdic_ready ? 1u : 0u, r.mdic_error ? 1u : 0u,
+                  r.mdic_echo_ok ? "ok" : "bad");
+    } else {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phy id=read-failed mdic ready=%u err=%u echo=%s\n",
+                  r.mdic_ready ? 1u : 0u, r.mdic_error ? 1u : 0u,
+                  r.mdic_echo_ok ? "ok" : "bad");
+    }
+
+    out.print(klog::level::INFO,
+              "[e1000e] phy FWSM=0x%08x FW_VALID=%u RSPCIPHY=%u ULP_CFG_DONE=%u\n",
+              (unsigned)r.fwsm,
+              (unsigned)((r.fwsm & cbits::fwsm::FW_VALID) != 0),
+              (unsigned)((r.fwsm & cbits::fwsm::RSPCIPHY) != 0),
+              (unsigned)((r.fwsm & cbits::fwsm::ULP_CFG_DONE) != 0));
+
+    out.print(klog::level::INFO,
+              "[e1000e] phy EXTCNF_CTRL=0x%08x SWFLAG=%u GATE_PHY_CFG=%u\n",
+              (unsigned)r.extcnf_ctrl,
+              (unsigned)((r.extcnf_ctrl & cbits::extcnf_ctrl::SWFLAG) != 0),
+              (unsigned)((r.extcnf_ctrl & cbits::extcnf_ctrl::GATE_PHY_CFG) != 0));
+
+    out.print(klog::level::INFO,
+              "[e1000e] phy CV_SMB_CTRL(769.23)=n/a FORCE_SMBUS(phy)=n/a "
+              "CTRL_EXT=0x%08x FORCE_SMBUS(mac)=%u\n",
+              (unsigned)r.ctrl_ext,
+              (unsigned)((r.ctrl_ext & cbits::ctrl_ext::FORCE_SMBUS) != 0));
+
+    const uint32_t speed_code = r.status & cbits::status::SPEED_MASK;
+    uint32_t speed = 10;
+    if (speed_code == cbits::status::SPEED_1000)
+        speed = 1000;
+    else if (speed_code == cbits::status::SPEED_100)
+        speed = 100;
+
+    out.print(klog::level::INFO,
+              "[e1000e] phy BMCR=0x%04x PDOWN=%u BMSR=0x%04x LSTATUS=%u "
+              "STATUS=0x%08x LU=%u speed=%u fd=%u\n",
+              (unsigned)r.bmcr,
+              (unsigned)((r.bmcr & kBmcrPdown) != 0),
+              (unsigned)r.bmsr,
+              (unsigned)((r.bmsr & kBmsrLstatus) != 0),
+              (unsigned)r.status,
+              (unsigned)((r.status & cbits::status::LU) != 0),
+              (unsigned)speed,
+              (unsigned)((r.status & cbits::status::FD) != 0));
+
+    out.print(klog::level::INFO,
+              "[e1000e] phy KMRNCTRLSTA=0x%08x RAR0=%02x:%02x:%02x:%02x:%02x:%02x "
+              "PBA=0x%08x\n",
+              (unsigned)r.kmrnctrlsta,
+              (unsigned)r.rar[0], (unsigned)r.rar[1], (unsigned)r.rar[2],
+              (unsigned)r.rar[3], (unsigned)r.rar[4], (unsigned)r.rar[5],
+              (unsigned)r.pba);
+}
+
+KURD_t do_phy(const line_t* line, exec_log_slice& out)
+{
+    pcie_cfg::bdf_t bdf{};
+    if (line->token_count < 3) {
+        if (!auto_locate_one(out, &bdf))
+            return fail();
+    } else if (!parse_bdf(line->tokens[2], &bdf)) {
+        out.print(klog::level::ERROR, "[e1000e] bad BDF (expect bb:dd.f)\n");
+        return fail();
+    }
+
+    // 与 online 相同的对象复用规则：换 BDF 才重建，同 BDF 保留既有映射
+    // （有映射时 read_phy_report 直接读，不再改 Command）。
+    if (g_dev != nullptr && !same_bdf(g_bdf, bdf)) {
+        (void)g_dev->offline();
+        g_dev->~e1000e_device_v1_t();
+        g_dev = nullptr;
+    }
+    if (g_dev == nullptr) {
+        g_dev = ::new (static_cast<void*>(g_dev_storage)) e1000e_device_v1_t(bdf);
+        g_bdf = bdf;
+    }
+
+    e1000e_device_v1_t::phy_report_t report{};
+    const loc_code_t rc = g_dev->read_phy_report(&report);
+    print_phy_report(out, report);
+    return rc == 0 ? KURD_t{} : fail();
+}
+
 KURD_t do_online(const line_t* line, exec_log_slice& out)
 {
     pcie_cfg::bdf_t bdf{};
@@ -582,8 +709,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
-                  "[e1000e] usage: e1000e online [BDF] | offline | tx <len> <n> "
-                  "| status | regs\n");
+                  "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
+                  "tx <len> <n> | status | regs\n");
         return fail();
     }
 
@@ -591,6 +718,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_online(line, out);
     if (tok_is(line->tokens[1], "offline"))
         return do_offline(out);
+    if (tok_is(line->tokens[1], "phy"))
+        return do_phy(line, out);
     if (tok_is(line->tokens[1], "tx"))
         return do_tx(line, out, false);
     if (tok_is(line->tokens[1], "txhold"))
@@ -614,13 +743,13 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
-              "(online / offline / tx / txhold / status / regs)\n");
+              "(online / offline / phy / tx / txhold / status / regs)\n");
     return KURD_t{};
 }
 
 const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
-     "Intel e1000e (82574): online [BDF] | offline | tx <len> <n> "
+     "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | tx <len> <n> "
      "| txhold <len> <n> | status | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };

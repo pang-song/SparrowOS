@@ -18,8 +18,16 @@
  *
  * 不在这里做的事（第一跳的边界，别顺手扩）
  * ----------------------------------------
- *   不读 NVM / 不初始化 PHY / 不读 MAC / 不建 RX 环 / 不装中断 /
+ *   不读 NVM / 不初始化 PHY / 不建 RX 环 / 不装中断的额外原因 /
  *   不碰电源管理 / 不写任何复位位 / 不碰 TXDCTL / TARC。
+ *
+ * H0 只读取证（2026-11-26）在边界上加了两条**只读**通道，其余不变：
+ *   · `identify()` 把身份 + BAR 版面从 `locate()` 里拆出来，家族门禁后移到
+ *     `probe()` 的写段入口；
+ *   · `read_phy_report()` 读 MDIC（addr=1 的 PHY ID/BMCR/BMSR）与 MAC 侧
+ *     快照（FWSM/EXTCNF_CTRL/CTRL/CTRL_EXT/STATUS/KMRNCTRLSTA/RAR0/PBA），
+ *     没有已映射对象时用「只置 MEM、读完恢复 Command」的临时挂载。
+ *   PHY 仍然**不初始化**（不写 PHY 寄存器、不复位、不碰 SMBus/ULP）。
  */
 
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
@@ -90,6 +98,65 @@ inline void tx_store_fence()
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
+// ── MDIC 读原语（H0 最小 helper；H1 搬到 phy_mdic.cpp，只搬家不改逻辑）──
+//
+// IEEE 802.3 clause 22 寄存器号（Linux e1000e phy.h：MII_BMCR / MII_BMSR /
+// MII_PHYSID1 / MII_PHYSID2）。82574L 与 I219 的 MDIO 地址都是 1。
+// 位语义在 csr_bits.hpp 的 bits::mdic（来源：Linux defines.h）。
+constexpr uint32_t kPhyMdioAddr   = 1;
+constexpr uint32_t kMiiBmcr       = 0x00;
+constexpr uint32_t kMiiBmsr       = 0x01;
+constexpr uint32_t kMiiPhysId1    = 0x02;
+constexpr uint32_t kMiiPhysId2    = 0x03;
+// Linux phy.h：BMCR_PDOWN / BMSR_LSTATUS。
+constexpr uint16_t kBmcrPdown     = 0x0800;
+constexpr uint16_t kBmsrLstatus   = 0x0004;
+
+/// MDIC 有界轮询上界。Linux `e1000e_read_phy_reg_mdic` 是 640 × 50 us；
+/// PCH 的 slow mode 在 H1/H2 展开（`set_mdio_slow_mode_hv` 会乘 3）。
+/// H0 只取一个不阻塞的上界：100 ms。
+constexpr uint64_t kMdicReadTimeoutUs = 100'000;
+
+/// 一次 MDIC 读的完整结果。三项判据缺一不可：
+/// READY=1 && ERROR=0 && 回读的 reg 字段 == 请求 reg。
+struct mdic_read_result {
+    bool     ready;
+    bool     error;
+    bool     echo_ok;
+    uint16_t data;
+};
+
+mdic_read_result mdic_read(volatile uint8_t* base, uint32_t phy_addr, uint32_t reg)
+{
+    mdic_read_result r{false, false, false, 0};
+    if (base == nullptr)
+        return r;
+
+    const uint32_t cmd = (((reg & 0x1Fu) << cbits::mdic::REG_SHIFT) |
+                          ((phy_addr & 0x1Fu) << cbits::mdic::PHY_SHIFT) |
+                          cbits::mdic::OP_READ);
+    mmio_write32(base, regs::MDIC, cmd);
+    (void)mmio_read32(base, regs::STATUS);   // 把写压到设备再开始轮询
+
+    const uint64_t deadline = ktime::get_microsecond_stamp() + kMdicReadTimeoutUs;
+    uint32_t mdic = 0;
+    for (;;) {
+        mdic = mmio_read32(base, regs::MDIC);
+        if ((mdic & cbits::mdic::READY) != 0)
+            break;
+        if (ktime::get_microsecond_stamp() >= deadline)
+            return r;                        // 超时：ready 保持 false
+        ktime::microsecond_polling(50);
+    }
+
+    r.ready   = true;
+    r.error   = (mdic & cbits::mdic::ERROR) != 0;
+    r.echo_ok = ((mdic & cbits::mdic::REG_MASK) ==
+                 ((reg << cbits::mdic::REG_SHIFT) & cbits::mdic::REG_MASK));
+    r.data    = static_cast<uint16_t>(mdic & 0xFFFFu);
+    return r;
+}
+
 /**
  * 隔离区：offline 的环寄存器回读不通过时，把 DMA 引子指到这里再释放原环。
  * 它**必须**一直有效（静态存储），且全零（描述符环里没有可执行项）。
@@ -130,6 +197,12 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
       bar_pa_(0),
       bar_bytes_(0),
       regs_(nullptr),
+      ro_attached_(false),
+      ro_cmd_valid_(false),
+      ro_cmd_saved_(0),
+      ro_vbase_(0),
+      ro_ppn_(0),
+      ro_npages_(0),
       ctrl_ext_at_probe_(0),
       icr_at_probe_(0),
       tctl_at_probe_(0),
@@ -189,7 +262,7 @@ void e1000e_device_v1_t::flush_mmio() const
 }
 
 // ════════════════════════════════════════════════════════════════
-// locate — absent → located：身份 + 门禁 + Command + BAR 窗口
+// identify / locate — 身份与 BAR 窗口（H0：门禁后移）
 // ════════════════════════════════════════════════════════════════
 
 bool e1000e_device_v1_t::family_allowed(uint16_t device_id)
@@ -198,8 +271,36 @@ bool e1000e_device_v1_t::family_allowed(uint16_t device_id)
     return device_id == E82574L || device_id == E82574LA || device_id == E82583V;
 }
 
-loc_code_t e1000e_device_v1_t::locate()
+bool e1000e_device_v1_t::mac_type_for(uint16_t device_id,
+                                      e1000e_abi::device::mac_type* out)
 {
+    using namespace e1000e_abi::device;
+    if (out == nullptr)
+        return false;
+    switch (device_id) {
+    case id::E82574L:
+    case id::E82574LA:
+        *out = mac_type::i82574;
+        return true;
+    case id::E82583V:
+        *out = mac_type::i82583;
+        return true;
+    // I219 MTP（PSLaptop 目标硅片）。H0 不启用它的写路径，只为了让
+    // `status` 不把 PCH 设备显示成 82574；家族门禁仍会拒绝 probe。
+    case id::PCH_MTP_I219_LM18:
+    case id::PCH_MTP_I219_V18:
+        *out = mac_type::pch_mtp;
+        return true;
+    default:
+        return false;
+    }
+}
+
+loc_code_t e1000e_device_v1_t::identify(pcie_type0::result* bars)
+{
+    if (bars == nullptr)
+        return SRC_LOC();
+
     vendor_id_ = pcie_cfg::read16(bdf_, kOffVendor);
     if (vendor_id_ == 0xFFFFu)
         return SRC_LOC();
@@ -207,43 +308,23 @@ loc_code_t e1000e_device_v1_t::locate()
     device_id_ = pcie_cfg::read16(bdf_, kOffDevice);
     revision_  = pcie_cfg::read8(bdf_, kOffRevision);
 
-    // 第一跳门禁：只放 82574 家族。I219 等 PCH 设备进 TX-only 半上线会
-    // 留下「TCTL 开了、PHY/NVM 没初始化」的状态 —— 宁可显式失败。
-    if (vendor_id_ != 0x8086u || !family_allowed(device_id_))
-        return SRC_LOC();
-
-    switch (device_id_) {
-    case e1000e_abi::device::id::E82574L:
-    case e1000e_abi::device::id::E82574LA:
-        mac_type_ = e1000e_abi::device::mac_type::i82574;
-        break;
-    case e1000e_abi::device::id::E82583V:
-        mac_type_ = e1000e_abi::device::mac_type::i82583;
-        break;
-    default:
-        return SRC_LOC();
-    }
-
-    // ECAM 页（global_container 必须已就绪）
+    // ECAM 页（global_container 必须已就绪）。只在本函数里当临时句柄用：
+    // ECAM 指针不是设备身份，长期缓存一个可能失效的地址没有意义。
     uint64_t cfg_va = 0;
-    if (!pcie_cfg::lookup(bdf_, &cfg_va))
+    if (!pcie_cfg::lookup(bdf_, &cfg_va) || cfg_va == 0)
         return SRC_LOC();
+
     auto* cfg = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(cfg_va));
+    if (pcie_type0::probe(cfg, bars) != 0)
+        return SRC_LOC();   // probe 内部已恢复 Command
+    return 0;
+}
 
-    // Memory 解码与 BusMaster：TX 要 DMA，两者都必须开。固件/PXE 可能
-    // 把 BusMaster 留着关（r8169 真机见过 cmd=0x0000），这里不做假设。
-    const uint16_t cmd = pcie_cfg::read16(bdf_, kOffCommand);
-    const uint16_t want = static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster);
-    if (want != cmd) {
-        if (!pcie_cfg::write16(bdf_, kOffCommand, want))
-            return SRC_LOC();
-        if ((pcie_cfg::read16(bdf_, kOffCommand) & want) != want)
-            return SRC_LOC();
-    }
-
-    // BAR 版面（probe 内部会临时关 IO/MEM/BME，返回前恢复）
-    pcie_type0::result bars{};
-    if (pcie_type0::probe(cfg, &bars) != 0)
+loc_code_t e1000e_device_v1_t::map_first_mem_bar(const pcie_type0::result& bars,
+                                                 vm_interval* mapped_out,
+                                                 volatile uint8_t** regs_out)
+{
+    if (mapped_out == nullptr || regs_out == nullptr)
         return SRC_LOC();
 
     const int idx = static_cast<int>(bars.first_mem);
@@ -271,11 +352,184 @@ loc_code_t e1000e_device_v1_t::locate()
 
     bar_pa_    = b.base;
     bar_bytes_ = b.size;
-    regs_      = reinterpret_cast<volatile uint8_t*>(
+    *regs_out  = reinterpret_cast<volatile uint8_t*>(
                      static_cast<uintptr_t>(vbase + delta));
+
+    // 交给调用方的是**已解析**的区间（vpn 由分配器选定），unmap 必须用它。
+    vm_interval mapped = {};
+    mapped.vpn    = static_cast<uint64_t>(vbase) >> 12;
+    mapped.ppn    = pa_lo >> 12;
+    mapped.npages = npages;
+    mapped.access = KSPACE_RW_UC_ACCESS;
+    *mapped_out = mapped;
+    return 0;
+}
+
+loc_code_t e1000e_device_v1_t::locate()
+{
+    pcie_type0::result bars{};
+    if (identify(&bars) != 0)
+        return SRC_LOC();
+
+    // 家族分类只写 mac_type_（显示/后续 profile 用），**不拒绝**设备：
+    // 门禁后移到 probe() 的写段入口（H0 D1），这样 I219 也能拿到映射做只读诊断。
+    e1000e_abi::device::mac_type mt{};
+    if (mac_type_for(device_id_, &mt))
+        mac_type_ = mt;
+
+    // Memory 解码与 BusMaster：TX 要 DMA，两者都必须开。固件/PXE 可能
+    // 把 BusMaster 留着关（r8169 真机见过 cmd=0x0000），这里不做假设。
+    const uint16_t cmd = pcie_cfg::read16(bdf_, kOffCommand);
+    const uint16_t want = static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster);
+    if (want != cmd) {
+        if (!pcie_cfg::write16(bdf_, kOffCommand, want))
+            return SRC_LOC();
+        if ((pcie_cfg::read16(bdf_, kOffCommand) & want) != want)
+            return SRC_LOC();
+    }
+
+    vm_interval mapped{};
+    volatile uint8_t* regs = nullptr;
+    if (map_first_mem_bar(bars, &mapped, &regs) != 0)
+        return SRC_LOC();
+    regs_ = regs;
 
     phase_ = phase_t::located;
     return 0;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 只读临时挂载（H0：`e1000e phy` 在没有已映射对象时用）
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t e1000e_device_v1_t::attach_readonly()
+{
+    if (regs_ != nullptr)
+        return SRC_LOC();          // 已有映射：调用方应直接读，不该临时挂载
+
+    // ① 先记账 Command 原值。即便下面任何一步失败，detach_readonly() 也会恢复。
+    if (!ro_cmd_valid_) {
+        ro_cmd_saved_ = pcie_cfg::read16(bdf_, kOffCommand);
+        ro_cmd_valid_ = true;
+    }
+
+    // ② 只置 MEM，不置 BusMaster：只读窗口不发起 DMA，也不该让设备能 DMA。
+    const uint16_t want = static_cast<uint16_t>(ro_cmd_saved_ | kCmdMemory);
+    if (want != ro_cmd_saved_) {
+        if (!pcie_cfg::write16(bdf_, kOffCommand, want))
+            return SRC_LOC();
+        if ((pcie_cfg::read16(bdf_, kOffCommand) & want) != want)
+            return SRC_LOC();
+    }
+
+    // ③ BAR 版面（identify 内 probe 会临时关解码，返回时恢复到 MEM）。
+    pcie_type0::result bars{};
+    if (identify(&bars) != 0)
+        return SRC_LOC();
+
+    // ④ UC 映射窗口。
+    vm_interval mapped{};
+    volatile uint8_t* regs = nullptr;
+    if (map_first_mem_bar(bars, &mapped, &regs) != 0)
+        return SRC_LOC();
+
+    regs_       = regs;
+    ro_vbase_   = mapped.vbase();
+    ro_ppn_     = mapped.ppn;
+    ro_npages_  = mapped.npages;
+    ro_attached_ = true;
+    return 0;
+}
+
+void e1000e_device_v1_t::detach_readonly()
+{
+    if (ro_attached_) {
+        vm_interval iv = {};
+        iv.vpn    = static_cast<uint64_t>(ro_vbase_) >> 12;
+        iv.ppn    = ro_ppn_;
+        iv.npages = ro_npages_;
+        iv.access = KSPACE_RW_UC_ACCESS;
+        // 卸载失败只泄漏一段内核 VA 窗口（不影响设备）；不在这里放大成 panic。
+        (void)Kspace_phyaddr_direct_unmap(iv);
+
+        ro_attached_ = false;
+        ro_vbase_    = 0;
+        ro_ppn_      = 0;
+        ro_npages_   = 0;
+        regs_        = nullptr;
+        bar_pa_      = 0;
+        bar_bytes_   = 0;
+    }
+
+    // 恢复 Command 原值。即使映射/读失败，这一步也必须发生（H0 只读承诺）。
+    if (ro_cmd_valid_) {
+        (void)pcie_cfg::write16(bdf_, kOffCommand, ro_cmd_saved_);
+        ro_cmd_valid_ = false;
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
+// 只读取证（H0：`e1000e phy` 的数据来源）
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
+{
+    if (out == nullptr)
+        return SRC_LOC();
+    __builtin_memset(out, 0, sizeof *out);
+
+    // 已有映射（online 走到的 located 及以上）就直接读：那次映射的 Command
+    // 是 MEM|BM，属于对象自己的持久状态，不归本次只读流程改。
+    const bool temporary = (regs_ == nullptr);
+    if (temporary) {
+        if (attach_readonly() != 0) {
+            detach_readonly();               // 失败也恢复 Command
+            return SRC_LOC();
+        }
+    }
+
+    // ── MAC 侧：BAR0 直读，不依赖 PHY 是否可达 ──────────────────
+    out->fwsm        = read_reg(regs::FWSM);
+    out->extcnf_ctrl = read_reg(regs::EXTCNF_CTRL);
+    out->ctrl        = read_reg(regs::CTRL);
+    out->ctrl_ext    = read_reg(regs::CTRL_EXT);
+    out->status      = read_reg(regs::STATUS);
+    out->kmrnctrlsta = read_reg(regs::KMRNCTRLSTA);
+    out->pba         = read_reg(regs::PBA);
+
+    // RAR0：RAL0 是 MAC[0..3]（小端），RAH0 低 16 位是 MAC[4..5]。
+    // 真机 I219 的硬件预载值就是线上 src 的权威来源（H3 直接用它）。
+    const uint32_t ral = read_reg(regs::RAL(0));
+    const uint32_t rah = read_reg(regs::RAH(0));
+    out->rar[0] = static_cast<uint8_t>(ral);
+    out->rar[1] = static_cast<uint8_t>(ral >> 8);
+    out->rar[2] = static_cast<uint8_t>(ral >> 16);
+    out->rar[3] = static_cast<uint8_t>(ral >> 24);
+    out->rar[4] = static_cast<uint8_t>(rah);
+    out->rar[5] = static_cast<uint8_t>(rah >> 8);
+
+    // ── PHY 侧：MDIC addr=1。先读 ID（H0 的核心判据）────────────
+    const mdic_read_result id1 = mdic_read(regs_, kPhyMdioAddr, kMiiPhysId1);
+    const mdic_read_result id2 = mdic_read(regs_, kPhyMdioAddr, kMiiPhysId2);
+    out->mdic_ready   = id1.ready && id2.ready;
+    out->mdic_error   = id1.error || id2.error;
+    out->mdic_echo_ok = id1.echo_ok && id2.echo_ok;
+    // Linux e1000e_get_phy_id：PHY_ID1（reg 2）是高 16 位，PHY_ID2（reg 3）
+    // 是低 16 位（低 4 位是 revision，id 里保留原样，和 Linux 打印口径一致）。
+    out->phy_id       = (static_cast<uint32_t>(id1.data) << 16) | id2.data;
+    out->id_ok        = out->mdic_ready && !out->mdic_error && out->mdic_echo_ok;
+
+    // ID 失败也继续读 BMCR/BMSR：读不到就是 0，报告里能看出「PHY 不可达」
+    // 而 MAC 侧快照仍然完整（H2 从这里判断是 SMBus/ULP 还是别的）。
+    const mdic_read_result bmcr = mdic_read(regs_, kPhyMdioAddr, kMiiBmcr);
+    const mdic_read_result bmsr = mdic_read(regs_, kPhyMdioAddr, kMiiBmsr);
+    out->bmcr = bmcr.data;
+    out->bmsr = bmsr.data;
+
+    if (temporary)
+        detach_readonly();
+
+    return out->id_ok ? 0 : SRC_LOC();
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -451,6 +705,15 @@ loc_code_t e1000e_device_v1_t::probe()
             phase_ = phase_t::failed;
             return SRC_LOC();
         }
+    }
+
+    // 写段门禁（H0 D1）：定位已完成、映射已建立，但**在 quiesce() 写任何
+    // 硬件之前**必须确认家族。I219 等 PCH 设备停在 located：`e1000e phy` /
+    // `e1000e regs` 能读（只读诊断），但不会进入 quiesce()（那会写
+    // TCTL/RCTL/环寄存器）。不认识的 ID 同样在这里拒绝。
+    if (vendor_id_ != 0x8086u || !family_allowed(device_id_)) {
+        phase_ = phase_t::located;
+        return SRC_LOC();
     }
 
     if (quiesce() != 0) {

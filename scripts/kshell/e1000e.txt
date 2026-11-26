@@ -18,6 +18,9 @@ log status
 log flush
 kglog
 
+# H0 只读取证：不改设备持久状态（临时挂载时只碰 Command.MEM 并还原）。
+# 放在 online 之前，确保读到的是「接管前」的现场。
+e1000e phy
 e1000e online
 e1000e status
 e1000e regs
