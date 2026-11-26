@@ -291,6 +291,11 @@ inline constexpr uint16_t WUC_ME_WU_BIT     = (1 << 5); // BM_WUC_ME_WU_BIT
 namespace hv {
 inline constexpr uint8_t ADDR_REG_I82578 = 29; // I82578_ADDR_REG
 inline constexpr uint8_t ADDR_REG_I82577 = 16; // I82577_ADDR_REG
+// HV 页对应的 MDIO 地址（Linux phy.c:3020 `e1000_get_phy_addr_for_hv_page`）：
+//   page 0 / IEEE 寄存器（含 BMCR/BMSR/PHYID）→ 2；
+//   page >= HV_INTC_FC_PAGE_START(768) → 1。
+inline constexpr uint16_t MDIO_ADDR_PAGE0 = 2;
+inline constexpr uint16_t MDIO_ADDR_HV    = 1;
 inline constexpr uint8_t CFG_REG_I82577  = 22; // I82577_CFG_REG
 inline constexpr uint16_t CFG_ASSERT_CRS_ON_TX_I82577 = (1 << 15); // I82577_CFG_ASSERT_CRS_ON_TX
 inline constexpr uint16_t CFG_ENABLE_DOWNSHIFT_I82577 = (3u << 10); // I82577_CFG_ENABLE_DOWNSHIFT

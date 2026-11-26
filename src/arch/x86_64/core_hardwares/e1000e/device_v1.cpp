@@ -115,8 +115,8 @@ inline void tx_store_fence()
 // ── PHY 访问常量（MDIC 传输本身在 phy_mdic.cpp）────────────────────
 //
 // IEEE 802.3 clause 22 寄存器号（Linux e1000e phy.h：MII_BMCR / MII_BMSR /
-// MII_PHYSID1 / MII_PHYSID2）。82574L 与 I219 的 MDIO 地址都是 1。
-// 位语义在 csr_bits.hpp 的 bits::mdic（来源：Linux defines.h）。
+// MII_PHYSID1 / MII_PHYSID2）。page 0 的 MDIO 地址按家族取：82574 = 1，
+// I219（PCH HV）= 2（family_profile::page0_addr）；这里是未知家族的缺省值。
 constexpr uint16_t kPhyMdioAddr    = 1;
 constexpr uint32_t kMiiBmcr        = 0x00;
 constexpr uint32_t kMiiBmsr        = 0x01;
@@ -242,9 +242,13 @@ void e1000e_device_v1_t::flush_mmio() const
 
 const e1000e_phy::family_profile* e1000e_device_v1_t::profile_for(uint16_t device_id)
 {
-    // H1：只有 82574 / 82574LA / 82583V。I219（PCH）在 H2 增加
-    // `family_pch_lookup()` 后自然通过——门禁语义是「查得到 profile」。
-    return e1000e_phy::family_82574_lookup(device_id);
+    // H1：82574 / 82574LA / 82583V。H2a：追加 I219 MTP（PCH HV 只读）。
+    // 门禁语义仍是「查得到 profile」；这里没有 `if (pch)`。
+    const e1000e_phy::family_profile* p =
+        e1000e_phy::family_82574_lookup(device_id);
+    if (p != nullptr)
+        return p;
+    return e1000e_phy::family_pch_lookup(device_id);
 }
 
 bool e1000e_device_v1_t::mac_type_for(uint16_t device_id,
@@ -495,13 +499,22 @@ loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
     out->rar[4] = static_cast<uint8_t>(rah);
     out->rar[5] = static_cast<uint8_t>(rah >> 8);
 
-    // ── PHY 侧：MDIC addr=1。先读 ID（H0 的核心判据）────────────
-    // H1：走 phy_mdic.cpp 的共用传输（只置 MDIC 命令寄存器，不选页，行为与
-    // H0 一致——page 字段传 page_unknown 也不影响，因为这里直接调 mdic_read）。
+    // ── PHY 侧：page 0 的 MDIO 地址来自家族 profile（H2a）────────
+    // 82574 是 addr 1；I219（PCH HV）是 addr 2（Linux
+    // `e1000_get_phy_addr_for_hv_page`）。这里仍然直接调 `mdic_read`，
+    // 保留 ready/error/echo 的逐项诊断（不经 ops.read_reg，避免把
+    // 家族错误折叠成一个布尔）。
+    // H1：走 phy_mdic.cpp 的共用传输（只置 MDIC 命令寄存器，不选页，
+    // page 字段传 page_unknown 也不影响，因为这里直接调 mdic_read）。
     e1000e_phy::phy_ctx mdic_ctx{};
     mdic_ctx.regs = regs_;
-    mdic_ctx.addr = kPhyMdioAddr;
+    mdic_ctx.addr = (profile_ != nullptr) ? profile_->page0_addr : kPhyMdioAddr;
     mdic_ctx.page = e1000e_phy::page_unknown;
+
+    // `e1000e phy` 的 expect 文案跟家族表走；未知家族保留 H0 的默认值。
+    out->expect_id = (profile_ != nullptr && profile_->phy_ids[0] != 0)
+                         ? profile_->phy_ids[0]
+                         : 0x015400A0u;
 
     e1000e_phy::mdic_detail d1{};
     e1000e_phy::mdic_detail d2{};

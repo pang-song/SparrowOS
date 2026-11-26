@@ -214,6 +214,7 @@ constexpr family_profile kProfile82574 = {
     { e1000e_abi::device::id::E82574L, e1000e_abi::device::id::E82574LA, 0, 0 },
     e1000e_abi::device::mac_type::i82574,
     { e1000e_abi::phy::id::BME1000_E_R2, e1000e_abi::phy::id::BME1000_E, 0 },
+    1,   // page0_addr：82574 的 IEEE 寄存器在 MDIO addr 1
     &kOpsBm,
 };
 
@@ -222,6 +223,7 @@ constexpr family_profile kProfile82583 = {
     { e1000e_abi::device::id::E82583V, 0, 0, 0 },
     e1000e_abi::device::mac_type::i82583,
     { e1000e_abi::phy::id::BME1000_E_R2, e1000e_abi::phy::id::BME1000_E, 0 },
+    1,   // page0_addr：同上（82583V 复用 BM PHY 路径）
     &kOpsBm,
 };
 

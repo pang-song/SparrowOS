@@ -41,7 +41,8 @@ namespace e1000e_phy {
 
 /**
  * PHY 访问句柄。`regs` 是 BAR0 的 UC 窗口（MDIC / CTRL 所在），`addr` 是
- * MDIO 地址（82574 与 I219 都是 1），`page` 是**页缓存**。
+ * MDIO 地址（82574 的 page 0 是 1；PCH 的 page 0 是 2，见
+ * `family_profile::page0_addr`），`page` 是**页缓存**。
  *
  * `page` 的语义：调用方在第一次访问前置 `page_unknown`，表示「PHY 硬件里
  * 当前是哪一页未知」——第一次访问会先写页选择寄存器，避免继承固件留下的
@@ -82,6 +83,10 @@ struct family_profile {
     uint16_t                     device_ids[4];
     e1000e_abi::device::mac_type mac;
     uint32_t                     phy_ids[3];
+    /// page 0 / IEEE 寄存器（BMCR/BMSR/PHYID…）的 MDIO 地址。
+    /// 82574 是 1；I219（PCH HV）是 2（Linux `e1000_get_phy_addr_for_hv_page`）。
+    /// 共用层（`read_phy_report`）直接取这个字段，不写 `if (pch)`。
+    uint16_t                     page0_addr;
     const family_ops*            ops;
 };
 
@@ -126,5 +131,8 @@ bool phy_id_matches(const family_profile& profile, uint32_t id);
 
 /// 82574 / 82574LA / 82583V 家族（`family_82574.cpp`）。命中返回 profile，否则 nullptr。
 const family_profile* family_82574_lookup(uint16_t device_id);
+
+/// I219（PCH MTP，`family_pch.cpp`）家族。命中返回 profile，否则 nullptr。
+const family_profile* family_pch_lookup(uint16_t device_id);
 
 } // namespace e1000e_phy

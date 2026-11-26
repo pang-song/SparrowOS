@@ -190,6 +190,7 @@ public:
     struct phy_report_t {
         bool     id_ok;           ///< PHY ID 读成功（两半都满足 READY/ERROR/echo）
         uint32_t phy_id;          ///< PHYSID1 << 16 | PHYSID2（失败时可能是垃圾）
+        uint32_t expect_id;       ///< 家族 profile 的期望 PHY ID（0x015400A0 表尾缺省）
         bool     mdic_ready;
         bool     mdic_error;
         bool     mdic_echo_ok;

@@ -35,6 +35,7 @@ set(e1000e_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/device_v1.cpp              # 设备对象：locate/quiesce/PHY 段/tx_setup/TX 数据面
     ${CMAKE_CURRENT_SOURCE_DIR}/phy_mdic.cpp               # H1：共用 MDIC 传输 + BMCR 上电 + PHY ID
     ${CMAKE_CURRENT_SOURCE_DIR}/family_82574.cpp           # H1：82574/82583 profile + 4 个 ops
+    ${CMAKE_CURRENT_SOURCE_DIR}/family_pch.cpp             # H2a：I219 PCH profile（HV 只读地址规则）
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_commands.cpp # kshell `e1000e`
 )
 

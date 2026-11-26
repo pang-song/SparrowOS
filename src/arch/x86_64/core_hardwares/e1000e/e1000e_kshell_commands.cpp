@@ -889,9 +889,10 @@ void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_
 {
     if (r.id_ok) {
         out.print(klog::level::INFO,
-                  "[e1000e] phy id=0x%08x rev=0x%x (expect 0x015400a0) "
+                  "[e1000e] phy id=0x%08x rev=0x%x (expect 0x%08x) "
                   "mdic ready=%u err=%u echo=%s\n",
                   (unsigned)r.phy_id, (unsigned)(r.phy_id & 0xFu),
+                  (unsigned)r.expect_id,
                   r.mdic_ready ? 1u : 0u, r.mdic_error ? 1u : 0u,
                   r.mdic_echo_ok ? "ok" : "bad");
     } else {

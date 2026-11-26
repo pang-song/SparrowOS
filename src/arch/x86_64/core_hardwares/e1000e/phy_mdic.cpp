@@ -163,10 +163,14 @@ loc_code_t phy_read_id(phy_ctx& ctx, const family_ops& ops, uint32_t* out_id)
 
 bool phy_id_matches(const family_profile& profile, uint32_t id)
 {
+    // Linux `e1000e_get_phy_id` 的比较口径：低 4 位是 revision，型号判定
+    // 忽略它（`PHY_REVISION_MASK = 0xFFFFFFF0`）。82574 表里同时保留了
+    // 0xCB0/0xCB1，掩码后都能命中。
+    const uint32_t model = id & e1000e_abi::phy::addr::REVISION_MASK;
     for (uint32_t i = 0; i < 3; ++i) {
         if (profile.phy_ids[i] == 0)
             break;
-        if (profile.phy_ids[i] == id)
+        if ((profile.phy_ids[i] & e1000e_abi::phy::addr::REVISION_MASK) == model)
             return true;
     }
     return false;
