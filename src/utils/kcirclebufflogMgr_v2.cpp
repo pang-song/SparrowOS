@@ -3,7 +3,10 @@
 //
 // 与 v1（kcirclebufflogMgr.cpp，静态成员、kernel-only）并存；本 TU 只实现 v2。
 // 零「侧向」依赖：只用 stdint + 头里的类；唯一外部符号是 now_ts_us()（谁接入谁提供）。
-// 锁【不属于本类】：调用方自持锁调用（init 单线程不加锁；kernel 走 irq-save）。
+// 锁【归属于环】：lock 成员是本环唯一的写者锁 / 快照读锁。共享环只允许经
+//   write_record()（原子写）与 snapshot_valid()（锁内拷贝）触碰；
+//   record_add()/putsk() 是给「已持锁的原子写实现」和「panic 旁路」用的原语。
+//   单写者窗口（init.elf 在 handoff 前、IF=0）可例外，见 Docs/LockDiscipline.md §五。
 //
 // 环模型：
 //   · 底层是一段线性字节缓冲（buff，容量 buffSize），单里程计 accumulate_mileage
@@ -113,4 +116,62 @@ void DmesgRingBuffer_v2::putsk(char* str, uint16_t len_in_bytes)
         ring_copy((uint8_t*)working_soul.buff, str + remaining, n - remaining);
     }
     working_soul.accumulate_mileage += n;
+}
+
+// ——— 原子写：record_add + putsk 同一临界区（共享环唯一写入口）———
+// 为什么不把锁塞进 record_add/putsk：panic 旁路必须能在崩溃现场绕过锁；
+// 而普通写者（包括 sti 之后的 init_printk）如果只包一半，头和 body 会被
+// 另一个写者插进来 —— 环结构当场坏账。所有普通写者走这里，锁范围正好覆盖
+// 「头 + body」，不包含任何 I/O / 格式化。
+log_record_head_compressed DmesgRingBuffer_v2::write_record(
+    const char* body, uint16_t len, uint8_t level)
+{
+    // 头与 body 必须同生同灭：body 为空时宁可不写头，避免留下 len>0 的
+    // 半条记录（读侧会把它当成完整记录去解析，等于制造垃圾）。
+    if (body == nullptr || len == 0) return log_record_head_compressed{0, 0};
+
+    spinlock_interrupt_about_guard g(lock);
+    log_record_head_compressed h = record_add(len, level);
+    putsk(const_cast<char*>(body), len);   // putsk 只读输入
+    return h;
+}
+
+// ——— 锁内快照：把有效前缀按时间顺序线性化拷出 ———
+// 返回的拷贝是「从最老有效字节到 mileage 写点」的连续流，等价于把环
+// 逆着回绕点剪开铺平。buff_size / mileage / records 与拷贝出自同一临界区，
+// 后续渲染（文本或二进制头）全部以这份快照为准，不再回头看活环。
+bool DmesgRingBuffer_v2::snapshot_valid(void* dst, uint64_t cap,
+                                        DmesgRing_snapshot* out)
+{
+    if (dst == nullptr || out == nullptr) return false;
+
+    spinlock_interrupt_about_guard g(lock);
+
+    const uint64_t size = working_soul.buffSize;
+    if (working_soul.buff == nullptr || size == 0) return false;
+
+    const uint64_t mileage = working_soul.accumulate_mileage;
+    const uint64_t valid   = (mileage < size) ? mileage : size;
+    if (valid > cap) return false;            // 调用方缓冲不够：宁可报错，不截断
+
+    const uint8_t* base  = static_cast<const uint8_t*>(working_soul.buff);
+    const uint64_t start = mileage - valid;
+    const uint64_t spos  = start % size;
+    const uint64_t first = (size - spos < valid) ? (size - spos) : valid;
+
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    if (first != 0)
+    {
+        ring_copy(d, base + spos, first);
+    }
+    if (valid > first)
+    {
+        ring_copy(d + first, base, valid - first);
+    }
+
+    out->buff_size = size;
+    out->mileage   = mileage;
+    out->records   = working_soul.accumulate_record_count;
+    out->valid     = valid;
+    return true;
 }

@@ -32,7 +32,12 @@ bool local_irq_enabled();
 class spinlock_cpp_t {
     uint8_t status;  
 public:
-    spinlock_cpp_t() : status(UNLOCKED){}
+    // constexpr 的意义（2026-11-26，环锁承重后补）：
+    //   全局/静态锁（如日志环对象里的 lock 成员）由【常量初始化】直接落成
+    //   UNLOCKED，不产生 .init_array 动态构造 —— 遵守宪法 §3.4「禁止全局 C++
+    //   构造函数」。此前它靠用户提供的非 constexpr ctor，BSS 清零只是碰巧等价。
+    //   语义不变：0 == UNLOCKED。
+    constexpr spinlock_cpp_t() : status(UNLOCKED){}
     
     void lock();
     bool is_locked();

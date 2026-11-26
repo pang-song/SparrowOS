@@ -66,6 +66,10 @@ add_executable(init.elf
     ${CMAKE_CURRENT_SOURCE_DIR}/initramfs_lookup.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/init_fatal.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/util.cpp
+    # 环锁原语：kcirclebufflogMgr_v2.cpp 的 write_record/snapshot_valid 需要
+    # spinlock_cpp_t + spinlock_interrupt_about_guard（lock.cpp）。init.elf 此前
+    # 不用任何自旋锁，故本 TU 是新增依赖；与 kernel.elf 共用同一份实现。
+    ${CMAKE_SOURCE_DIR}/src/utils/lock.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/kcirclebufflogMgr_v2.cpp
 
     # rowhammer 验收

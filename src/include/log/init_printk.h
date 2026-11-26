@@ -7,7 +7,9 @@
  *   · 无 "[INIT] " 前缀（这是 kernel 世界，不是 init 阶段）；
  *   · 环（转生自 init 的 ring_log）恒落；文本后端 UART / GOP 由启动期 boot_cfg
  *     的 g_boot_cfg.log_uart / .log_gop 独立放行；
- *   · level 固定 INFO、无锁 —— 调用窗口限定在 create_first_kthread 之前（单 BSP）。
+ *   · level 固定 INFO；写环走 DmesgRingBuffer_v2::write_record（环自身 lock，
+ *     irq-save）。**不**假设单 BSP —— kernel_start 在 create_first_kthread 之前
+ *     就已经 `sti`，此后 IRQ 里的 klog::printk 与本面层共享同一条环。
  *
  * 环（关键）：kernel 不新造环，而是认领 init.elf 转生的 ring_log blob
  *   （abi/kring_soul.h DmesgRing_handoff）：经主窗口把物理凭证重链成内核可访问

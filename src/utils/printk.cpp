@@ -5,8 +5,9 @@
 // 同一条继承环（kernel_ring() → g_ring）。差别只在：
 //   · level 作为 arg0 显式传入（写进环记录头的 level 字段）；
 //   · 后端【只向 g_ring 落账】——无 UART / GOP 广播（那是 boot 面层 init_printk 的事）；
-//   · runtime 有并发：写环临界区必须 irq-save —— 先 interrupt_guard 关中断，
-//     再 spinlock guard 上锁（NVMe AER 等 IRQ 上下文也会调 printk）。
+//   · runtime 有并发：写环统一走 DmesgRingBuffer_v2::write_record()，由环自身的
+//     lock 做 irq-save 串行化（kernel_ring()->lock 是唯一写者锁，见 LockDiscipline §五）。
+//     NVMe AER 等 IRQ 上下文也会调 printk —— 禁止在调用点另包一把私锁。
 // 单行上限 = klog::LOG_LINE_MAX（随 util/vprintkv2.h 双向共用）。
 //
 // 另含 kout 下线后的两个替代原语：
@@ -23,10 +24,6 @@ namespace klog
 
 namespace
 {
-// 串行化对继承环的写入。刻意【独立于环句柄】：环未 bringup（kernel_ring()==null）
-// 时仍要能安全出入临界区，故不能拿环自身的 lock（那时无环可锁）。
-spinlock_cpp_t g_printk_lock;
-
 // ── KURD_t 字段名表（等价旧 kout 的 __print_* / defalut_KURD_module_interpator）──
 const char* level_name(uint8_t v)
 {
@@ -133,7 +130,10 @@ void panic_printk(const char* fmt, ...)
     uint32_t n = (uint32_t)(res & 0xFFFFFFFFu);
     if (n == 0) return;
 
-    // panic：其他核已冻结，单写者，【刻意不取锁】（持锁即死）。
+    // panic 旁路的锁豁免（Docs/LockDiscipline.md §四.5 / §五）：
+    //   崩溃现场可能正有某个核停在 ring->lock 的临界区里，取锁必死；
+    //   panic 门闩（IPI_HALT + NMI）已经停掉其他核，此处是事实上的单写者。
+    //   代价：被停在半写处的记录可能不自洽（转储是 best-effort），不在此修复。
     DmesgRingBuffer_v2* ring = kernel_ring();
     if (ring) {
         ring->record_add((uint16_t)n, (uint8_t)level_code::FATAL);
@@ -165,22 +165,13 @@ void printk(level_t level, const char* fmt, ...)
     uint32_t n = (uint32_t)(res & 0xFFFFFFFFu);   // body 字节数（不含结尾 NUL）
     if (n == 0) return;
 
+    // 2) 落地：环自身负责 irq-save 串行化（写者锁 = kernel_ring()->lock）。
+    //    write_record 内部「先关中断再上锁」，同核 IRQ 重入不会自旋死；
+    //    异核写者也走同一把锁。环未 bringup 时 write_record 空转。
     DmesgRingBuffer_v2* ring = kernel_ring();
-
-    // 2) 落地临界区（irq-save + 并发安全）：先关中断，再上锁。
-    //    这样同核不会「线程持锁 → IRQ 里 printk → 同核自旋死」，异核也不会并发写环。
+    if (ring)
     {
-        interrupt_guard                g;
-        spinlock_interrupt_about_guard l(g_printk_lock);
-
-        if (ring)
-        {
-            log_record_head_compressed h =
-                ring->record_add((uint16_t)n, (uint8_t)level);
-            ring->putsk(buf, (uint16_t)n);
-            // ring-only：ts/seq 由 record_add 写进记录头，runtime 无文本广播消费它们。
-            (void)h;
-        }
+        ring->write_record(buf, (uint16_t)n, (uint8_t)level);
     }
 }
 

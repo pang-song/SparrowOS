@@ -86,7 +86,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 |--------|------|----------|
 | Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock`；单槽版（调用号 9）为「调用方锁 > task_lock」 | `block_if_equal_pointer_draft.md` §二 / §七.10 |
 | NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；等待位在 `sq_lock` 下，无独立队列锁 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
-| 日志 | `sink_lock` 独立单锁，临界区内**禁止**再调 printk（同锁自旋死） | `log/printk.h` |
+| 日志 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock`）为**唯一写者锁 + 快照读锁**；叶锁，临界区内禁止 I/O / printk / 解析 / 分配。panic 旁路豁免（见 §四.5） | `kcirclebufflogMgr.h` |
 | r8169 TX | `tx.ring_lock` 独立；与 `tx_entry[].waitq.lock` **不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | `r8169_kernel_tx.cpp` 头注释 |
 | 内存 | **未登记**（见 §八） | — |
 
@@ -102,6 +102,8 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 ❌ task_lock        → locked_list::lock  // 必须先拿 locked_list::lock
 ❌ sq_lock          → cq_lock            // NVMe：必须先拿 cq_lock
 ❌ 两个不同 task_lock 无固定顺序         // ABBA
+❌ 调用点自持私锁写 kernel_ring           // 旧 g_printk_lock：同一资源两把锁，裸写者绕过
+❌ 在 ring->lock 临界区内做 I/O / printk  // 环锁是叶锁，重活出锁做
 ```
 
 ### 3.4 出锁后重活
@@ -146,7 +148,8 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 2. **只用 RAII guard**，不手写 `lock()` / `unlock()`；`unlock` 漏一次就是永久死锁。
 3. IF=0 临界区内：不睡眠、不阻塞等待、不 `enable_interrupt_guard`、不调用可能长期阻塞的路径。
 4. 锁序违反比性能更重要：**能删一层嵌套就删**；拆不开就写进 §三。
-5. panic 路径不取 `sink_lock`（崩溃现场可能正持有它）→ 走 dumper 旁路。
+5. panic 路径不取日志环锁（崩溃现场可能正持有它，取锁即死）→ 走 dumper 旁路；
+   panic 门闩（IPI_HALT + NMI）保证事实单写者，代价是环可能被停在半写处（best-effort）。
 6. 免锁字段必须在定义处写「单写者 / 只读」注释，否则视为漏锁。
 
 ---
@@ -170,8 +173,8 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `cq_complex::cq_lock` | spinlock | CQ 环状态：head_idx / phase / is_first_time / 计数器 / doorbell 推进；仅 IRQ 路径持有 | NVMe | NVMe 外层（> `sq_lock`） | 新增 2026-11-06（替代搭车的 `wait_queue.qlock`） |
 | r8169 `board.log_lock` | spinlock | 画板日志环（多写者；锁内只 memcpy，不格式化） | r8169 | 最低；不得在其它 r8169 锁内获取 | 新增 2026-11-08 |
 | r8169 `tx.ring_lock` | spinlock | TX 描述符环写入 + `cur/dirty` + `tx_entry.block_token/owner` | r8169 | r8169 内层；**与 `tx_entry[].waitq.lock` 不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | 新增 2026-11-08（M2a） |
-| `printk` `sink_lock` | spinlock | 日志环写入（irq-save） | log | 独立 | 已冻结 |
-| `kcirclebufflogMgr::lock` | spinlock | 环缓冲管理 | log | 待补 | 待登记 |
+| `printk` `sink_lock`（`log/printk.h` 的 sink 抽象） | spinlock | 日志环写入（irq-save） | log | 独立 | **已并入 `DmesgRingBuffer_v2::lock`**（2026-11-26）：kernel 侧 `klog::printk` 不再持有私锁；该抽象当前只在 init.elf 单线程面层保留形式 |
+| `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock` / init `ring_log.lock`） | spinlock | 全局内核环的 `working_soul` + 环形缓冲写点；`write_record()` 的「头 + body」原子性；`snapshot_valid()` 的锁内拷贝 | log | **叶锁**（不嵌套任何锁；临界区内禁止 I/O / printk / 解析 / 分配） | **2026-11-26 定为唯一写者锁 + 快照读锁**；写者：`klog::printk` / `init_printk` / init.elf `printk`；读者：`kglog`；panic 旁路豁免。常量初始化（`spinlock_cpp_t` ctor `constexpr`），不依赖 `.init_array` |
 | `debug_tmp_ring_buff::lock` | spinlock | 调试暂存环（调用方自取） | debug | 待补 | 待登记 |
 | `task_pool::lock` | rwlock | 任务池 RBTree | scheduler | 待补 | 待登记 |
 | `GS_complex::tokens_lock` | spinlock | `tokens[]` | arch | 待补 | 待登记 |
@@ -257,6 +260,17 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
    锁序与 7 号同构：`lk > task_lock`；唤醒侧锁内只取槽，`bq_flush_pending` 留在锁外。
    槽位非空时再落第二个等待者属调用方记账错误（槽位复用），trap 内直接 panic，
    不允许静默覆盖成永久挂起。首个使用者：NVMe `sq_complex_t::waiters[cid]`。
+11. **内核环球：锁归环，写走 `write_record`，读走 `snapshot_valid`**（2026-11-26）
+   审计发现 `DmesgRingBuffer_v2` 的 `lock` 成员**从未被任何调用点使用**：runtime
+   `klog::printk` 用私有 `g_printk_lock`、`init_printk` 完全裸写、`kglog` 裸读活环。
+   更糟的是 `kernel_start` 在 `create_first_kthread()` 之前就 `sti`，`init_printk`
+   的「单 BSP 无抢占」前提早已不成立（IRQ 里的 `klog::printk` 与它并发）。
+   修正方向（设计方拍板 A）：`kernel_ring()->lock` 成为**唯一**写者锁与快照读锁；
+   `record_add + putsk` 合并为 `write_record()`（一次 irq-save 临界区，禁止调用点
+   自己包一半锁）；`kglog` 从活环直接 `pwrite` 改为 `snapshot_valid()` 锁内拷贝后
+   再渲染/落盘。panic 旁路保留无锁，但写成显式豁免（§四.5）。
+   代价：快照临界区是一次 ≤2 MiB memcpy（拷贝有效前缀，通常远小于 2 MiB），
+   IF=0 窗口随环大小线性增长；这是「不撕裂」的硬成本，登记在案。
 
 ---
 

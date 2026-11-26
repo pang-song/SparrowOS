@@ -11,7 +11,9 @@
 // 时基：now_ts_us() 接 ktime（TCG→HPET / KVM·BARE→TSC）。未就绪（MM 前 / KVM tsc 未校）
 //   返回 0 → 记录头 ts=0、文本前缀省略时间戳段（与 init 早期同构）。
 //
-// 并发：调用窗口 = create_first_kthread 之前（单 BSP，无抢占），故不取锁。
+// 并发：调用窗口 = 入口 → create_first_kthread（kernel 侧），但**不能**假设单 BSP —
+//   kernel_start 在本面层仍活跃时就已 sti；写环统一走 DmesgRingBuffer_v2::write_record，
+//   由环自身的 lock 做 irq-save 串行化（Docs/LockDiscipline.md §五）。
 // ════════════════════════════════════════════════════════════════
 #include "log/init_printk.h"
 #include "kcirclebufflogMgr.h"           // DmesgRingBuffer_v2 / log_record_head_compressed
@@ -93,13 +95,15 @@ void init_printk(const char* fmt, ...)
     uint32_t n = (uint32_t)(res & 0xFFFFFFFFu);
     if (n == 0) return;
 
-    // 前缀复用环回传的同一 ts / seq（与记录头一致）
+    // 3) 落环：统一走 write_record（环自身的 lock 做 irq-save 原子写）。
+    //    ⚠ 不能假设「单 BSP」：kernel_start 在 create_first_kthread 之前就 `sti`
+    //    （kinit.cpp），此后本函数与 IRQ 里的 klog::printk 共享同一条环。
+    //    写者锁 = kernel_ring()->lock（Docs/LockDiscipline.md §五）。
     uint64_t ts  = 0;
     uint64_t seq = 0;
     if (g_ring) {
         log_record_head_compressed h =
-            g_ring->record_add((uint16_t)n, (uint8_t)level_code::INFO);
-        g_ring->putsk(buf, (uint16_t)n);
+            g_ring->write_record(buf, (uint16_t)n, (uint8_t)level_code::INFO);
         ts  = h.ts_us;
         seq = h.record_seq;
     }

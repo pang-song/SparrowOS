@@ -88,9 +88,11 @@ void init_printk(const char* fmt, ...)
     uint16_t n     = (uint16_t)(res & 0xFFFFFFFFu);   // 实际写入字节数
     uint16_t total = (uint16_t)(p + n);               // [INIT] 前缀计入记录长度
 
-    // 3) 落环：record_add 插头回传本记录 {ts_us, seq}，随后 putsk 落 body（环未绑则空转）
-    log_record_head_compressed hdr = ring_log.record_add(total, (uint8_t)level_code::INFO);
-    ring_log.putsk(buf, total);
+    // 3) 落环：统一走 write_record（环自身 lock，irq-save 原子写）。
+    //    init.elf 在 handoff 前是事实上的单写者（IF=0、单 BSP），走同一入口是为了
+    //    「一条纪律一套代码」：共享环的写路径只有 write_record 一个。
+    log_record_head_compressed hdr =
+        ring_log.write_record(buf, total, (uint8_t)level_code::INFO);
 
     // 4) 文本后端：前缀复用环回传的同一 ts/seq，body 为 buf（含 [INIT]）
     char     pfx[64];
