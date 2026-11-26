@@ -13,7 +13,7 @@
 | H0 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `ab48e38` + `7c86e32` |
 | H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | ✅ | ✅ `status=OK` | 可选 | **完成** | `ea9785c` + `aad3824` |
 | H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | ✅ | ✅ `RESULT=OK` | 建议 | **完成** | `9aabd3f` + `bddf49a` |
-| H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | **待上机** | **代码完成，等实机** | `02be8f1` + `a9d64f2` |
+| H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `02be8f1` + `a9d64f2` |
 | H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | — | — | **必须** | 待办 | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
@@ -98,3 +98,16 @@
 - LpVice 常驻捕获这轮**不应看到帧**（没有 TX）。
 - 测完通知 PM，PM 打捞 `/mnt/sparrowOS_logs/sparrowOS_logs/` 最新
   `kshell_log_<salt>.txt`，并可选 `install_spdb_rx.sh harvest` 确认 0 帧。
+
+---
+
+## 7. H2a 实机结论（2026-11-26）
+
+- 判定：**PASS**。H0 的“PHY 不可达”确认是 addr 1 读错地址；
+  **PHY 在 addr 2 可达**，ID 属 I217 家族（具体值见 test 仓报告）。
+- 现场：无 ME 接管、SWFLAG 空闲、MAC 未强制 SMBus、PHY 未掉电（PDOWN=0）。
+- 唯一遗留：**link 未起**（`BMSR.LSTATUS=0` / `STATUS.LU=0`），H2b 的
+  `copper_setup` 负责。
+- 报告与原始日志：`real_mechain_test/logs/20261126-1957_pslaptop_h2a_phy_addr2.md`。
+- H2b 实机验收在“online 成功”之外增加：`link state=up speed=1000 fd=1`，
+  且脚本 `e1000e tx` 的三帧应被 LpVice 常驻捕获归类为 `txlab`。
