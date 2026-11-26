@@ -10,12 +10,18 @@
  *   e1000e offline        停 TX → 零环回读 → 释放环内存 → quiesced
  *   e1000e phy [BDF]      只读取证（H0）：PHY ID + FWSM/EXTCNF/CTRL/STATUS/
  *                         RAR0/PBA；没有已映射对象时用只读临时挂载
+ *   e1000e phyrd <page> <reg>   H1：经 family profile 读一条 PHY 寄存器
+ *   e1000e phywr <page> <reg> <value>
+ *                         H1：经 family profile 写一条 PHY 寄存器（DANGEROUS），
+ *                         写完回读校验；没有 profile（I219）时明确报错
  *   e1000e tx <len> <n>   提交一批 n 帧（同一块 DMA 缓冲），tx_wait_on 轮询完成
- *   e1000e status         phase / 设备 ID / TX 统计 / 关键寄存器
+ *   e1000e status         phase / 设备 ID / link 观测 / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
  *
- * 第一跳刻意不提供 irq / rx / link / nvm：`IMC=~0` 恒关，纯粹用轮询验证
+ * 第一跳刻意不提供 irq / rx / nvm：`IMC=~0` 恒关，纯粹用轮询验证
  * 「提交 → 硬件写回 DD → 回收 → handle 完成」这条闭环。
+ * H1 起 `status` 会打印 link 观测（BMSR + STATUS），但 link **不参与**
+ * online 的成败判断。
  *
  * 对象存放：`e1000e_device_v1_t` 内含自指针位图，禁止拷贝/移动，也不能靠
  * 全局 C++ 构造函数。这里用静态存储 + placement new，且**只在 online 时
@@ -72,12 +78,23 @@ bool same_bdf(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b)
 const char* phase_name(e1000e_device_v1_t::phase_t p)
 {
     switch (p) {
-    case e1000e_device_v1_t::phase_t::absent:   return "absent";
-    case e1000e_device_v1_t::phase_t::located:  return "located";
-    case e1000e_device_v1_t::phase_t::quiesced: return "quiesced";
-    case e1000e_device_v1_t::phase_t::tx_ready: return "tx_ready";
-    case e1000e_device_v1_t::phase_t::failed:   return "failed";
-    default:                                    return "?";
+    case e1000e_device_v1_t::phase_t::absent:    return "absent";
+    case e1000e_device_v1_t::phase_t::located:   return "located";
+    case e1000e_device_v1_t::phase_t::quiesced:  return "quiesced";
+    case e1000e_device_v1_t::phase_t::phy_ready: return "phy_ready";
+    case e1000e_device_v1_t::phase_t::tx_ready:  return "tx_ready";
+    case e1000e_device_v1_t::phase_t::failed:    return "failed";
+    default:                                     return "?";
+    }
+}
+
+const char* link_name(e1000e_device_v1_t::link_state_t s)
+{
+    switch (s) {
+    case e1000e_device_v1_t::link_state_t::unknown: return "unknown";
+    case e1000e_device_v1_t::link_state_t::down:    return "down";
+    case e1000e_device_v1_t::link_state_t::up:      return "up";
+    default:                                        return "?";
     }
 }
 
@@ -112,6 +129,20 @@ bool parse_hex_span(const char* s, size_t n, uint32_t* out)
         v = (v << 4) | d;
     }
     *out = v;
+    return true;
+}
+
+/// 取一个非负整数 token（十进制 / 0x 十六进制 / 0b 二进制都接受；上限由调用方给）。
+bool token_u32(const token_t& t, uint32_t limit, uint32_t* out)
+{
+    if (out == nullptr)
+        return false;
+    if (t.type != TOKEN_TYPE_NUM_DEC && t.type != TOKEN_TYPE_NUM_HEX &&
+        t.type != TOKEN_TYPE_NUM_BIN)
+        return false;
+    if (t.num_value < 0 || t.num_value > static_cast<int64_t>(limit))
+        return false;
+    *out = static_cast<uint32_t>(t.num_value);
     return true;
 }
 
@@ -360,6 +391,19 @@ void print_status(exec_log_slice& out, e1000e_device_v1_t& d)
               (unsigned)d.mac_type(),
               (unsigned)g_bdf.seg, (unsigned)g_bdf.bus,
               (unsigned)g_bdf.dev, (unsigned)g_bdf.func);
+    // H1：PHY / 链路只观测（不是 online 的成败条件）。speed=0 打印 unknown，
+    // 不拿编码 0 冒充 10M。
+    if (d.link_speed() == 0) {
+        out.print(klog::level::INFO,
+                  "[e1000e] link: state=%s speed=unknown fd=%u phy_id=0x%08x\n",
+                  link_name(d.link_state()), d.link_full_duplex() ? 1u : 0u,
+                  (unsigned)d.phy_id());
+    } else {
+        out.print(klog::level::INFO,
+                  "[e1000e] link: state=%s speed=%u fd=%u phy_id=0x%08x\n",
+                  link_name(d.link_state()), (unsigned)d.link_speed(),
+                  d.link_full_duplex() ? 1u : 0u, (unsigned)d.phy_id());
+    }
     out.print(klog::level::INFO,
               "[e1000e] tx free_slots=%u batches=%lu/%lu frames=%lu/%lu "
               "doorbells=%lu reclaimed=%lu\n",
@@ -604,6 +648,108 @@ KURD_t do_phy(const line_t* line, exec_log_slice& out)
     return rc == 0 ? KURD_t{} : fail();
 }
 
+/// H1：单条 PHY 分页读。对象没有已映射窗口时，`phy_read` 内部走与
+/// `read_phy_report` 相同的临时只读挂载（只碰 Command.MEM 并还原）。
+KURD_t do_phyrd(const line_t* line, exec_log_slice& out)
+{
+    uint32_t page = 0;
+    uint32_t reg = 0;
+    if (line->token_count < 4 ||
+        !token_u32(line->tokens[2], 0xFFFFu, &page) ||
+        !token_u32(line->tokens[3], 0x1Fu, &reg)) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phyrd: usage: e1000e phyrd <page 0..0xffff> <reg 0..31>\n");
+        return fail();
+    }
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phyrd: no device object (run `e1000e phy` first)\n");
+        return fail();
+    }
+    if (!g_dev->has_family_profile()) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phyrd: no family profile (PCH lands in H2)\n");
+        return fail();
+    }
+
+    uint16_t value = 0;
+    const loc_code_t rc = g_dev->phy_read(page, reg, &value);
+    if (rc != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phyrd: page=%u reg=%u read failed phase=%s\n",
+                  (unsigned)page, (unsigned)reg, phase_name(g_dev->phase()));
+        return fail();
+    }
+    out.print(klog::level::INFO, "[e1000e] phyrd: page=%u reg=%u => 0x%04x\n",
+              (unsigned)page, (unsigned)reg, (unsigned)value);
+    return KURD_t{};
+}
+
+/// H1：单条 PHY 分页写（DANGEROUS，仅排障）。写完回读校验。
+KURD_t do_phywr(const line_t* line, exec_log_slice& out)
+{
+    uint32_t page = 0;
+    uint32_t reg = 0;
+    uint32_t value = 0;
+    if (line->token_count < 5 ||
+        !token_u32(line->tokens[2], 0xFFFFu, &page) ||
+        !token_u32(line->tokens[3], 0x1Fu, &reg) ||
+        !token_u32(line->tokens[4], 0xFFFFu, &value)) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phywr: usage: e1000e phywr <page> <reg 0..31> <value 0..0xffff>\n");
+        return fail();
+    }
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phywr: no device object (run `e1000e phy` first)\n");
+        return fail();
+    }
+    if (!g_dev->has_family_profile()) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phywr: no family profile (PCH lands in H2)\n");
+        return fail();
+    }
+
+    const loc_code_t wrc = g_dev->phy_write(page, reg, (uint16_t)value);
+    uint16_t back = 0;
+    const loc_code_t rrc = (wrc == 0) ? g_dev->phy_read(page, reg, &back) : SRC_LOC();
+    if (wrc != 0 || rrc != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phywr: page=%u reg=%u write/readback failed phase=%s\n",
+                  (unsigned)page, (unsigned)reg, phase_name(g_dev->phase()));
+        return fail();
+    }
+    out.print(back == (uint16_t)value ? klog::level::INFO : klog::level::ERROR,
+              "[e1000e] phywr: page=%u reg=%u write=0x%04x readback=0x%04x %s\n",
+              (unsigned)page, (unsigned)reg, (unsigned)value, (unsigned)back,
+              back == (uint16_t)value ? "ok" : "MISMATCH");
+    return back == (uint16_t)value ? KURD_t{} : fail();
+}
+
+/// H1：把 device 的 PHY 段日志接进本命令的输出切片（逐行上串口）。
+/// device 侧只给「变参打印」一个函数指针（`e1000e_log_sink`），这里用
+/// `vprintkv2` 先把正文格式化成一行，再交给 `exec_log_slice::print`——
+/// 两条 sink 的正文与格式串完全一致。
+void slice_log_print(void* ud, uint8_t level, const char* fmt, ...)
+{
+    auto* out = static_cast<exec_log_slice*>(ud);
+    if (out == nullptr || fmt == nullptr)
+        return;
+
+    char body[klog::LOG_LINE_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    const uint64_t packed = klog::vprintkv2(fmt, ap, body, (uint32_t)sizeof(body));
+    va_end(ap);
+
+    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+    if (n >= static_cast<uint32_t>(sizeof(body)))
+        n = static_cast<uint32_t>(sizeof(body)) - 1u;
+    body[n] = '\0';
+
+    out->print(level, "%s", body);
+}
+
 KURD_t do_online(const line_t* line, exec_log_slice& out)
 {
     pcie_cfg::bdf_t bdf{};
@@ -643,7 +789,10 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
         g_bdf = bdf;
     }
 
+    // PHY 段日志进本命令的输出切片（没有日志卷时串口才看得到证据）。
+    g_dev->set_log_sink(e1000e_log_sink{slice_log_print, &out});
     const loc_code_t rc = g_dev->probe();
+    g_dev->set_log_sink(e1000e_log_sink{nullptr, nullptr});
     if (rc != 0) {
         out.print(klog::level::ERROR,
                   "[e1000e] probe failed: phase=%s dev=%04x:%04x bdf=%02x:%02x.%x\n",
@@ -718,6 +867,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
                   "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
+                  "phyrd <page> <reg> | phywr <page> <reg> <value> | "
                   "tx <len> <n> | status | regs\n");
         return fail();
     }
@@ -728,6 +878,10 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_offline(out);
     if (tok_is(line->tokens[1], "phy"))
         return do_phy(line, out);
+    if (tok_is(line->tokens[1], "phyrd"))
+        return do_phyrd(line, out);
+    if (tok_is(line->tokens[1], "phywr"))
+        return do_phywr(line, out);
     if (tok_is(line->tokens[1], "tx"))
         return do_tx(line, out, false);
     if (tok_is(line->tokens[1], "txhold"))
@@ -751,14 +905,15 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
-              "(online / offline / phy / tx / txhold / status / regs)\n");
+              "(online / offline / phy / phyrd / phywr / tx / txhold / status / regs)\n");
     return KURD_t{};
 }
 
 const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
-     "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | tx <len> <n> "
-     "| txhold <len> <n> | status | regs",
+     "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
+     "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
+     "tx <len> <n> | txhold <len> <n> | status | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 

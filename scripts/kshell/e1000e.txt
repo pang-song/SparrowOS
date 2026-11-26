@@ -21,6 +21,9 @@ kglog
 # H0 只读取证：不改设备持久状态（临时挂载时只碰 Command.MEM 并还原）。
 # 放在 online 之前，确保读到的是「接管前」的现场。
 e1000e phy
+# H1：走 family profile 的 PHY 分页读（82574 addr=1/page 0 → 0x0141）。
+# I219 在 H1 还没有 profile，行会明确报 `no family profile`；H2 起自然可用。
+e1000e phyrd 0 2
 e1000e online
 e1000e status
 e1000e regs

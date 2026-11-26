@@ -18,8 +18,9 @@
  *
  * 不在这里做的事（第一跳的边界，别顺手扩）
  * ----------------------------------------
- *   不读 NVM / 不初始化 PHY / 不建 RX 环 / 不装中断的额外原因 /
- *   不碰电源管理 / 不写任何复位位 / 不碰 TXDCTL / TARC。
+ *   不读 NVM / 不建 RX 环 / 不碰电源管理 / 不碰 TXDCTL / TARC。
+ *   复位位在 H1 的 PHY 段里只用于 `CTRL.PHY_RST`（计划 D1：内部复位不受限，
+ *   但**不向上暴露 reset 命令**）。
  *
  * H0 只读取证（2026-11-26）在边界上加了两条**只读**通道，其余不变：
  *   · `identify()` 把身份 + BAR 版面从 `locate()` 里拆出来，家族门禁后移到
@@ -27,7 +28,14 @@
  *   · `read_phy_report()` 读 MDIC（addr=1 的 PHY ID/BMCR/BMSR）与 MAC 侧
  *     快照（FWSM/EXTCNF_CTRL/CTRL/CTRL_EXT/STATUS/KMRNCTRLSTA/RAR0/PBA），
  *     没有已映射对象时用「只置 MEM、读完恢复 Command」的临时挂载。
- *   PHY 仍然**不初始化**（不写 PHY 寄存器、不复位、不碰 SMBus/ULP）。
+ *
+ * H1 复用过桥（2026-11-26）：PHY 不再是「完全不碰」，而是**由家族 profile
+ * 驱动的一段固定骨架**（`phy_bringup()`）：
+ *   prepare → reset → PHY ID 比对 → power-up → copper_setup → link 观测
+ * 家族差异（分页 / 复位时序 / advertise 组合）在 `family_*.cpp` 的
+ * `family_ops` 里；本文件不出现任何设备 ID 判断。PHY 段日志走
+ * `log_sink_`（kshell 命令输出）或 `klog::printk`（持久环），逐行可 grep。
+ * link 状态**只观测**，不是 online 的成败条件。
  */
 
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
@@ -45,6 +53,7 @@
 #include "memory/main_phyaddr_access_window.h"           // PHYACC_VA
 #include "memory/memory_base.h"                          // page_state_t / KSPACE_RW_UC_ACCESS / BUDDY_ALLOC_DEFAULT_FLAG
 #include "util/lock.h"                                   // spinlock_interrupt_about_guard
+#include "log/printk.h"                                  // log_line 格式化（vprintkv2）+ 持久环兜底
 
 namespace {
 
@@ -52,6 +61,7 @@ namespace regs = e1000e_abi::regs;
 namespace cbits = e1000e_abi::bits;
 namespace dbits = e1000e_abi::desc::bits;
 namespace desc = e1000e_abi::desc;
+namespace phyacc = e1000e_phy;                          // family_ops / phy_ctx / mdic_*
 
 // ── PCI 配置空间偏移（只用于身份与 Command.MEM/BME）──────────────
 constexpr uint16_t kOffVendor    = 0x00;
@@ -98,61 +108,19 @@ inline void tx_store_fence()
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
-// ── MDIC 读原语（H0 最小 helper；H1 搬到 phy_mdic.cpp，只搬家不改逻辑）──
+// ── PHY 访问常量（MDIC 传输本身在 phy_mdic.cpp）────────────────────
 //
 // IEEE 802.3 clause 22 寄存器号（Linux e1000e phy.h：MII_BMCR / MII_BMSR /
 // MII_PHYSID1 / MII_PHYSID2）。82574L 与 I219 的 MDIO 地址都是 1。
 // 位语义在 csr_bits.hpp 的 bits::mdic（来源：Linux defines.h）。
-constexpr uint32_t kPhyMdioAddr   = 1;
-constexpr uint32_t kMiiBmcr       = 0x00;
-constexpr uint32_t kMiiBmsr       = 0x01;
-constexpr uint32_t kMiiPhysId1    = 0x02;
-constexpr uint32_t kMiiPhysId2    = 0x03;
-
-/// MDIC 有界轮询上界。Linux `e1000e_read_phy_reg_mdic` 是 640 × 50 us；
-/// PCH 的 slow mode 在 H1/H2 展开（`set_mdio_slow_mode_hv` 会乘 3）。
-/// H0 只取一个不阻塞的上界：100 ms。
-constexpr uint64_t kMdicReadTimeoutUs = 100'000;
-
-/// 一次 MDIC 读的完整结果。三项判据缺一不可：
-/// READY=1 && ERROR=0 && 回读的 reg 字段 == 请求 reg。
-struct mdic_read_result {
-    bool     ready;
-    bool     error;
-    bool     echo_ok;
-    uint16_t data;
-};
-
-mdic_read_result mdic_read(volatile uint8_t* base, uint32_t phy_addr, uint32_t reg)
-{
-    mdic_read_result r{false, false, false, 0};
-    if (base == nullptr)
-        return r;
-
-    const uint32_t cmd = (((reg & 0x1Fu) << cbits::mdic::REG_SHIFT) |
-                          ((phy_addr & 0x1Fu) << cbits::mdic::PHY_SHIFT) |
-                          cbits::mdic::OP_READ);
-    mmio_write32(base, regs::MDIC, cmd);
-    (void)mmio_read32(base, regs::STATUS);   // 把写压到设备再开始轮询
-
-    const uint64_t deadline = ktime::get_microsecond_stamp() + kMdicReadTimeoutUs;
-    uint32_t mdic = 0;
-    for (;;) {
-        mdic = mmio_read32(base, regs::MDIC);
-        if ((mdic & cbits::mdic::READY) != 0)
-            break;
-        if (ktime::get_microsecond_stamp() >= deadline)
-            return r;                        // 超时：ready 保持 false
-        ktime::microsecond_polling(50);
-    }
-
-    r.ready   = true;
-    r.error   = (mdic & cbits::mdic::ERROR) != 0;
-    r.echo_ok = ((mdic & cbits::mdic::REG_MASK) ==
-                 ((reg << cbits::mdic::REG_SHIFT) & cbits::mdic::REG_MASK));
-    r.data    = static_cast<uint16_t>(mdic & 0xFFFFu);
-    return r;
-}
+constexpr uint16_t kPhyMdioAddr    = 1;
+constexpr uint32_t kMiiBmcr        = 0x00;
+constexpr uint32_t kMiiBmsr        = 0x01;
+constexpr uint32_t kMiiPhysId1     = 0x02;
+constexpr uint32_t kMiiPhysId2     = 0x03;
+constexpr uint32_t kMiiAdvertise   = 0x04;     // MII_ADVERTISE（只用于回读日志）
+constexpr uint32_t kMiiCtrl1000    = 0x09;     // MII_CTRL1000（只用于回读日志）
+constexpr uint16_t kBmsrLstatus    = 0x0004;   // BMSR_LSTATUS（Linux mii.h）
 
 /**
  * 隔离区：offline 的环寄存器回读不通过时，把 DMA 引子指到这里再释放原环。
@@ -191,6 +159,12 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
       device_id_(0),
       revision_(0),
       mac_type_(e1000e_abi::device::mac_type::i82574),
+      profile_(nullptr),
+      log_sink_{nullptr, nullptr},
+      phy_id_(0),
+      link_state_(link_state_t::unknown),
+      link_speed_(0),
+      link_fd_(false),
       bar_pa_(0),
       bar_bytes_(0),
       regs_(nullptr),
@@ -262,10 +236,11 @@ void e1000e_device_v1_t::flush_mmio() const
 // identify / locate — 身份与 BAR 窗口（H0：门禁后移）
 // ════════════════════════════════════════════════════════════════
 
-bool e1000e_device_v1_t::family_allowed(uint16_t device_id)
+const e1000e_phy::family_profile* e1000e_device_v1_t::profile_for(uint16_t device_id)
 {
-    using namespace e1000e_abi::device::id;
-    return device_id == E82574L || device_id == E82574LA || device_id == E82583V;
+    // H1：只有 82574 / 82574LA / 82583V。I219（PCH）在 H2 增加
+    // `family_pch_lookup()` 后自然通过——门禁语义是「查得到 profile」。
+    return e1000e_phy::family_82574_lookup(device_id);
 }
 
 bool e1000e_device_v1_t::mac_type_for(uint16_t device_id,
@@ -304,6 +279,10 @@ loc_code_t e1000e_device_v1_t::identify(pcie_type0::result* bars)
 
     device_id_ = pcie_cfg::read16(bdf_, kOffDevice);
     revision_  = pcie_cfg::read8(bdf_, kOffRevision);
+
+    // H1：家族判断的唯一落点。identify() 在 `e1000e phy` 的只读挂载里也会
+    // 走到，所以 `phyrd/phywr` 不必先跑 probe 就能拿到 profile。
+    profile_ = profile_for(device_id_);
 
     // ECAM 页（global_container 必须已就绪）。只在本函数里当临时句柄用：
     // ECAM 指针不是设备身份，长期缓存一个可能失效的地址没有意义。
@@ -370,9 +349,15 @@ loc_code_t e1000e_device_v1_t::locate()
 
     // 家族分类只写 mac_type_（显示/后续 profile 用），**不拒绝**设备：
     // 门禁后移到 probe() 的写段入口（H0 D1），这样 I219 也能拿到映射做只读诊断。
-    e1000e_abi::device::mac_type mt{};
-    if (mac_type_for(device_id_, &mt))
-        mac_type_ = mt;
+    // H1：能查到 profile 就以 profile 的 mac 为准（唯一权威）；查不到才退回
+    // `mac_type_for()` 的显示分类（I219 = pch_mtp，不进写路径）。
+    if (profile_ != nullptr) {
+        mac_type_ = profile_->mac;
+    } else {
+        e1000e_abi::device::mac_type mt{};
+        if (mac_type_for(device_id_, &mt))
+            mac_type_ = mt;
+    }
 
     // Memory 解码：`Kspace_pinterval_alloc_and_map` 之后要读 BAR0，映射本身
     // 只需要 MEM。**BusMaster 不在这里开** —— 它要等家族门禁通过后由 probe()
@@ -507,27 +492,269 @@ loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
     out->rar[5] = static_cast<uint8_t>(rah >> 8);
 
     // ── PHY 侧：MDIC addr=1。先读 ID（H0 的核心判据）────────────
-    const mdic_read_result id1 = mdic_read(regs_, kPhyMdioAddr, kMiiPhysId1);
-    const mdic_read_result id2 = mdic_read(regs_, kPhyMdioAddr, kMiiPhysId2);
-    out->mdic_ready   = id1.ready && id2.ready;
-    out->mdic_error   = id1.error || id2.error;
-    out->mdic_echo_ok = id1.echo_ok && id2.echo_ok;
+    // H1：走 phy_mdic.cpp 的共用传输（只置 MDIC 命令寄存器，不选页，行为与
+    // H0 一致——page 字段传 page_unknown 也不影响，因为这里直接调 mdic_read）。
+    e1000e_phy::phy_ctx mdic_ctx{};
+    mdic_ctx.regs = regs_;
+    mdic_ctx.addr = kPhyMdioAddr;
+    mdic_ctx.page = e1000e_phy::page_unknown;
+
+    e1000e_phy::mdic_detail d1{};
+    e1000e_phy::mdic_detail d2{};
+    uint16_t id1 = 0;
+    uint16_t id2 = 0;
+    (void)e1000e_phy::mdic_read(mdic_ctx, kMiiPhysId1, &id1, &d1);
+    (void)e1000e_phy::mdic_read(mdic_ctx, kMiiPhysId2, &id2, &d2);
+
+    out->mdic_ready   = d1.ready && d2.ready;
+    out->mdic_error   = d1.error || d2.error;
+    out->mdic_echo_ok = d1.echo_ok && d2.echo_ok;
     // Linux e1000e_get_phy_id：PHY_ID1（reg 2）是高 16 位，PHY_ID2（reg 3）
     // 是低 16 位（低 4 位是 revision，id 里保留原样，和 Linux 打印口径一致）。
-    out->phy_id       = (static_cast<uint32_t>(id1.data) << 16) | id2.data;
+    out->phy_id       = (static_cast<uint32_t>(id1) << 16) | id2;
     out->id_ok        = out->mdic_ready && !out->mdic_error && out->mdic_echo_ok;
 
     // ID 失败也继续读 BMCR/BMSR：读不到就是 0，报告里能看出「PHY 不可达」
     // 而 MAC 侧快照仍然完整（H2 从这里判断是 SMBus/ULP 还是别的）。
-    const mdic_read_result bmcr = mdic_read(regs_, kPhyMdioAddr, kMiiBmcr);
-    const mdic_read_result bmsr = mdic_read(regs_, kPhyMdioAddr, kMiiBmsr);
-    out->bmcr = bmcr.data;
-    out->bmsr = bmsr.data;
+    uint16_t bmcr = 0;
+    uint16_t bmsr = 0;
+    (void)e1000e_phy::mdic_read(mdic_ctx, kMiiBmcr, &bmcr, nullptr);
+    (void)e1000e_phy::mdic_read(mdic_ctx, kMiiBmsr, &bmsr, nullptr);
+    out->bmcr = bmcr;
+    out->bmsr = bmsr;
 
     if (temporary)
         detach_readonly();
 
     return out->id_ok ? 0 : SRC_LOC();
+}
+
+// ════════════════════════════════════════════════════════════════
+// PHY 分页读 / 写（H1：`e1000e phyrd` / `e1000e phywr` 的底座）
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t e1000e_device_v1_t::phy_read(uint32_t page, uint32_t reg, uint16_t* out)
+{
+    if (out == nullptr || profile_ == nullptr || profile_->ops == nullptr ||
+        profile_->ops->read_reg == nullptr)
+        return SRC_LOC();
+
+    // 与 read_phy_report 同一条临时挂载规则：没有窗口时只置 Command.MEM，
+    // 访问完恢复原值（H1 不上真机，但这条承诺从 H0 延续下来）。
+    const bool temporary = (regs_ == nullptr);
+    if (temporary) {
+        if (attach_readonly() != 0) {
+            detach_readonly();
+            return SRC_LOC();
+        }
+    }
+
+    phyacc::phy_ctx ctx{};
+    ctx.regs = regs_;
+    ctx.addr = kPhyMdioAddr;
+    ctx.page = phyacc::page_unknown;   // 页未知 → 第一次访问先写页选择
+
+    const loc_code_t rc = profile_->ops->read_reg(ctx, page, reg, out);
+
+    if (temporary)
+        detach_readonly();
+    return rc;
+}
+
+loc_code_t e1000e_device_v1_t::phy_write(uint32_t page, uint32_t reg, uint16_t value)
+{
+    if (profile_ == nullptr || profile_->ops == nullptr ||
+        profile_->ops->write_reg == nullptr)
+        return SRC_LOC();
+
+    const bool temporary = (regs_ == nullptr);
+    if (temporary) {
+        if (attach_readonly() != 0) {
+            detach_readonly();
+            return SRC_LOC();
+        }
+    }
+
+    phyacc::phy_ctx ctx{};
+    ctx.regs = regs_;
+    ctx.addr = kPhyMdioAddr;
+    ctx.page = phyacc::page_unknown;
+
+    const loc_code_t rc = profile_->ops->write_reg(ctx, page, reg, value);
+
+    if (temporary)
+        detach_readonly();
+    return rc;
+}
+
+// ════════════════════════════════════════════════════════════════
+// PHY 段（H1：quiesced → phy_ready）
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * PHY 段日志。格式串只在这里过一次 `vprintkv2`，然后：
+ *   · 有 sink（kshell）→ `sink.print(ud, level, "%s", body)`：进命令输出切片，
+ *     逐行上串口 —— TCG 没有日志卷也能看到证据；
+ *   · 没有 sink → `klog::printk(level, "%s", body)`：落持久环（实机 log flush 用）。
+ * 两条路径的正文完全一致，前缀 `[e1000e] ` 由调用点的格式串提供。
+ */
+void e1000e_device_v1_t::log_line(uint8_t level, const char* fmt, ...)
+{
+    if (fmt == nullptr)
+        return;
+
+    char body[klog::LOG_LINE_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    const uint64_t packed = klog::vprintkv2(fmt, ap, body, (uint32_t)sizeof(body));
+    va_end(ap);
+
+    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+    if (n >= static_cast<uint32_t>(sizeof(body)))
+        n = static_cast<uint32_t>(sizeof(body)) - 1u;
+    body[n] = '\0';
+
+    if (log_sink_.print != nullptr)
+        log_sink_.print(log_sink_.ud, level, "%s", body);
+    else
+        klog::printk(static_cast<klog::level_t>(level), "%s", body);
+}
+
+/**
+ * 顺序照计划 §3 H1：
+ *   prepare → reset → PHY ID 比对 → power-up → copper_setup → link 观测
+ * 家族差异全部在 `profile_->ops`；这里没有任何设备 ID 判断。
+ * 失败即返回，由 probe() 统一置 `failed`；日志按步一行，能定位到具体步骤。
+ */
+loc_code_t e1000e_device_v1_t::phy_bringup()
+{
+    if (regs_ == nullptr || profile_ == nullptr || profile_->ops == nullptr)
+        return SRC_LOC();
+
+    const phyacc::family_ops& ops = *profile_->ops;
+    if (ops.read_reg == nullptr || ops.write_reg == nullptr ||
+        ops.prepare == nullptr || ops.reset == nullptr ||
+        ops.copper_setup == nullptr)
+        return SRC_LOC();
+
+    phyacc::phy_ctx ctx{};
+    ctx.regs = regs_;
+    ctx.addr = kPhyMdioAddr;
+    ctx.page = phyacc::page_unknown;   // 不继承固件留下的页号
+
+    // ① 家族准备（82574：空。PCH 在 H2 放 gate/ULP/SMBus/LANPHYPC/K1）
+    if (ops.prepare(ctx) != 0) {
+        log_line(klog::level::ERROR, "[e1000e] phy: prepare failed\n");
+        return SRC_LOC();
+    }
+    log_line(klog::level::INFO, "[e1000e] phy: prepare ok\n");
+
+    // ② PHY 复位（82574：CTRL.PHY_RST 脉冲 + reset_delay_us）
+    if (ops.reset(ctx) != 0) {
+        log_line(klog::level::ERROR, "[e1000e] phy: reset failed\n");
+        return SRC_LOC();
+    }
+    log_line(klog::level::INFO, "[e1000e] phy: reset ok\n");
+
+    // ③ PHY ID 必须命中 profile 的型号表：读不到/型号不符都不继续。
+    uint32_t id = 0;
+    if (phyacc::phy_read_id(ctx, ops, &id) != 0) {
+        log_line(klog::level::ERROR, "[e1000e] phy: id read failed\n");
+        return SRC_LOC();
+    }
+    phy_id_ = id;
+    const bool id_ok = phyacc::phy_id_matches(*profile_, id);
+    log_line(id_ok ? klog::level::INFO : klog::level::ERROR,
+             "[e1000e] phy: id=0x%08x rev=0x%x (expect %s)\n",
+             (unsigned)id, (unsigned)(id & 0xFu), id_ok ? "ok" : "mismatch");
+    if (!id_ok)
+        return SRC_LOC();
+
+    // ④ 上电：只清 BMCR.PDOWN（计划 D3），回读确认。
+    if (phyacc::phy_power_up(ctx, ops) != 0) {
+        log_line(klog::level::ERROR, "[e1000e] phy: power-up failed\n");
+        return SRC_LOC();
+    }
+    uint16_t bmcr = 0;
+    (void)ops.read_reg(ctx, 0, kMiiBmcr, &bmcr);
+    log_line(klog::level::INFO, "[e1000e] phy: power-up ok bmcr=0x%04x\n",
+             (unsigned)bmcr);
+
+    // ⑤ 铜缆物理层 + 自协商（advertise 的寄存器组合归家族实现）。
+    if (ops.copper_setup(ctx) != 0) {
+        log_line(klog::level::ERROR, "[e1000e] phy: copper_setup failed\n");
+        return SRC_LOC();
+    }
+    uint16_t adv = 0;
+    uint16_t ctrl1000 = 0;
+    if (ops.read_reg(ctx, 0, kMiiAdvertise, &adv) == 0 &&
+        ops.read_reg(ctx, 0, kMiiCtrl1000, &ctrl1000) == 0) {
+        log_line(klog::level::INFO,
+                 "[e1000e] phy: autoneg started advertise=0x%04x ctrl1000=0x%04x\n",
+                 (unsigned)adv, (unsigned)ctrl1000);
+    } else {
+        log_line(klog::level::INFO, "[e1000e] phy: autoneg started\n");
+    }
+
+    // ⑥ 链路只观测，**不作为成败**（计划 §0.3）。
+    observe_link(ctx);
+
+    phase_ = phase_t::phy_ready;
+    return 0;
+}
+
+void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
+{
+    link_state_ = link_state_t::unknown;
+    link_speed_ = 0;
+    link_fd_    = false;
+
+    if (profile_ == nullptr || profile_->ops == nullptr ||
+        profile_->ops->read_reg == nullptr)
+        return;
+
+    // BMSR.LSTATUS 是「link 掉过就锁低」的位：读一次可能看到旧值，Linux 也是
+    // 连读两次取第二次。读不到就记 unknown，不猜。
+    uint16_t bmsr_first = 0;
+    uint16_t bmsr = 0;
+    if (profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr_first) != 0 ||
+        profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr) != 0) {
+        log_line(klog::level::WARNING,
+                 "[e1000e] phy: link state=unknown (bmsr read failed)\n");
+        return;
+    }
+
+    const uint32_t status = read_reg(regs::STATUS);
+    const bool lu = (status & cbits::status::LU) != 0;
+    const bool lstatus = (bmsr & kBmsrLstatus) != 0;
+    link_state_ = (lu || lstatus) ? link_state_t::up : link_state_t::down;
+
+    // STATUS.SPEED 只在 LU=1 时有意义；LU=0 时保持 0 = 未知（不拿编码 0
+    // 冒充 10M，与 `e1000e phy` 的打印口径一致）。
+    if (lu) {
+        switch (status & cbits::status::SPEED_MASK) {
+        case cbits::status::SPEED_1000: link_speed_ = 1000; break;
+        case cbits::status::SPEED_100:  link_speed_ = 100;  break;
+        case cbits::status::SPEED_10:   link_speed_ = 10;   break;
+        default:                        link_speed_ = 0;    break;
+        }
+        link_fd_ = (status & cbits::status::FD) != 0;
+    }
+
+    if (link_speed_ == 0) {
+        log_line(klog::level::INFO,
+                 "[e1000e] phy: link state=%s speed=unknown fd=%u "
+                 "(bmsr=0x%04x status=0x%08x)\n",
+                 link_state_ == link_state_t::up ? "up" : "down",
+                 link_fd_ ? 1u : 0u, (unsigned)bmsr, (unsigned)status);
+    } else {
+        log_line(klog::level::INFO,
+                 "[e1000e] phy: link state=%s speed=%u fd=%u "
+                 "(bmsr=0x%04x status=0x%08x)\n",
+                 link_state_ == link_state_t::up ? "up" : "down",
+                 (unsigned)link_speed_, link_fd_ ? 1u : 0u,
+                 (unsigned)bmsr, (unsigned)status);
+    }
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -705,11 +932,12 @@ loc_code_t e1000e_device_v1_t::probe()
         }
     }
 
-    // 写段门禁（H0 D1）：定位已完成、映射已建立，但**在 quiesce() 写任何
-    // 硬件之前**必须确认家族。I219 等 PCH 设备停在 located：`e1000e phy` /
+    // 写段门禁（H0 D1 / H1）：定位已完成、映射已建立，但**在 quiesce() 写任何
+    // 硬件之前**必须确认家族。判断只有一处：`profile_`（identify() 里由
+    // `profile_for()` 解析）。I219 等 PCH 设备停在 located：`e1000e phy` /
     // `e1000e regs` 能读（只读诊断），但不会进入 quiesce()（那会写
     // TCTL/RCTL/环寄存器）。不认识的 ID 同样在这里拒绝。
-    if (vendor_id_ != 0x8086u || !family_allowed(device_id_)) {
+    if (vendor_id_ != 0x8086u || profile_ == nullptr) {
         phase_ = phase_t::located;
         return SRC_LOC();
     }
@@ -733,6 +961,14 @@ loc_code_t e1000e_device_v1_t::probe()
     }
 
     if (quiesce() != 0) {
+        phase_ = phase_t::failed;
+        return SRC_LOC();
+    }
+
+    // H1 PHY 段：prepare → reset → ID → power-up → copper_setup → link 观测。
+    // 任一步失败都在这里停住（phase=failed），**不会**继续开 TCTL.EN：
+    // 「PHY 没就绪却 TCTL 开着」正是门禁要防的半上线状态（计划 §3.1）。
+    if (phy_bringup() != 0) {
         phase_ = phase_t::failed;
         return SRC_LOC();
     }

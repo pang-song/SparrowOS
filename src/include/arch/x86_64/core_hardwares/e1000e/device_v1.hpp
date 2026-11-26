@@ -40,6 +40,12 @@
  *     phy` / `e1000e regs`），但 `probe()` 在 `quiesce()` 写硬件之前拒绝它。
  *     只读挂载（`attach_readonly` / `detach_readonly`）保存 Command 原值、
  *     只置 MEM、读完卸载并恢复；PHY 访问只有 MDIC 读（addr=1）。
+ *   · 第四跳（H1 复用过桥，2026-11-26）：PHY 拆成 `e1000e_phy::family_ops`
+ *     profile（见 `phy_access.hpp`），`probe()` 在 quiesce 与 tx_setup 之间
+ *     插入 PHY 段（prepare/reset/ID/power-up/copper_setup/link 观测），
+ *     成功后阶段是 `phy_ready`。家族判断只在 `profile_for()` 一处；
+ *     共用层（本文件）不出现 `if (pch)`。82574 profile 先落地，H2 只加
+ *     PCH profile。link 状态**只观测**，不是 online 的成败条件。
  *
  * 批次语义（为什么「一批一个 RS」）
  * --------------------------------
@@ -84,6 +90,7 @@
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"        // 寄存器偏移
 #include "arch/x86_64/core_hardwares/e1000e/desc.hpp"       // desc::tx / txd_cmd / txd_stat
 #include "arch/x86_64/core_hardwares/e1000e/device.hpp"     // device::id / mac_type
+#include "arch/x86_64/core_hardwares/e1000e/phy_access.hpp" // family_profile / phy_ctx
 #include "lib/bitmap.h"                                     // bitmap_base
 #include "memory/memory_base.h"                             // phyaddr_t
 #include "util/lock.h"                                      // spinlock_cpp_t
@@ -104,6 +111,21 @@ struct mac_frame_descriptors_t {
     phyaddr_t frame_base;   ///< 从 14 B 以太头开始的**物理**地址
     uint16_t  len;          ///< 含 14 B 头、**不含** FCS（FCS 由硬件按 IFCS 追加）
 };
+
+/**
+ * PHY 段日志落点（H1）。为什么需要它：
+ *   · 运行时 `klog::printk` 只落**持久环**，不直接上串口——TCG 没有日志卷时
+ *     串口看不到；而 online 的 PHY 步骤恰恰是 CI 要检查的证据；
+ *   · kshell 命令有 `exec_log_slice`（命令输出切片，逐行上串口），但它属于
+ *     上层，device 对象不该反向依赖它。
+ * 于是这里只放一个「变参打印」的函数指针：kshell 传切片后端，其它调用方
+ * 不设（= 落 `klog::printk` 持久环）。格式串在 device 侧统一补 `[e1000e] `。
+ */
+struct e1000e_log_sink {
+    void (*print)(void* ud, uint8_t level, const char* fmt, ...);
+    void* ud;
+};
+
 class e1000e_device_v1_t {
     friend uint64_t e1000e_v1_tx_isr(interrupt_token_t* token);
 
@@ -113,8 +135,16 @@ public:
         absent = 0,   ///< 未定位；只有构造后的初值
         located,      ///< 配置空间身份 + BAR0 已映射，尚未碰设备状态机
         quiesced,     ///< IMC=~0、TCTL/RCTL.EN=0、环寄存器已零化并回读
+        phy_ready,    ///< H1：PHY 已 prepare/reset/上电/自协商（link 只观测）
         tx_ready,     ///< TX 环已编程、TCTL.EN=1：`send_frame_async` 可用
         failed,       ///< 任意一步失败；offline() 可回到 quiesced
+    };
+
+    /// 链路观测结果（H1 只记录，**不是** online 的成败条件）。
+    enum class link_state_t : uint8_t {
+        unknown = 0,
+        down,
+        up,
     };
 
     /// 计数与证据。`stats()` 只读快照，kshell 打印用；所有写者都在 TX_lock 内。
@@ -256,6 +286,25 @@ public:
      */
     loc_code_t read_phy_report(phy_report_t* out);
 
+    /**
+     * H1：单条 PHY 分页读 / 写（`e1000e phyrd/phywr` 的底座）。
+     *
+     * 走本对象的 family profile（`profile_->ops->read_reg/write_reg`），
+     * **不**另开直通后门：页选择 / 等待 / 超时都由家族实现负责。
+     * 没有 profile（I219，H2 才有）或没有已映射窗口时：
+     *   · profile 为空 → `SRC_LOC()`（调用方打印「no family profile」）；
+     *   · `regs_ == nullptr` → 与 `read_phy_report` 相同的临时只读挂载
+     *     （只置 Command.MEM，访问完恢复原值）。
+     */
+    loc_code_t phy_read(uint32_t page, uint32_t reg, uint16_t* out);
+    loc_code_t phy_write(uint32_t page, uint32_t reg, uint16_t value);
+
+    /// 是否有家族 profile（= 是否被家族门禁放行）。I219 在 H1 为 false。
+    bool has_family_profile() const { return profile_ != nullptr; }
+
+    /// PHY 段日志落点（H1）：nullptr = 落 klog 持久环；kshell 传命令输出切片。
+    void set_log_sink(const e1000e_log_sink& sink) { log_sink_ = sink; }
+
     // ── 数据面（本跳唯一目标）─────────────────────────────────────
     /**
      * 按 `desc_arr[0..descs_count-1]` 的顺序把 N 帧从前到后倾倒到 TX 环，
@@ -369,6 +418,12 @@ public:
     uint16_t vendor_id() const { return vendor_id_; }
     e1000e_abi::device::mac_type mac_type() const { return mac_type_; }
     const stats_t& stats() const { return stats_; }
+
+    // ── H1：PHY / 链路观测 ───────────────────────────────────────
+    link_state_t link_state() const { return link_state_; }
+    uint32_t     link_speed() const { return link_speed_; }  ///< Mbit/s；0 = 未知
+    bool         link_full_duplex() const { return link_fd_; }
+    uint32_t     phy_id() const { return phy_id_; }
 
     /// MSI 面观测（未建立时 vector=0xFF、cap=0、active=false）。
     bool     msi_active() const { return msi_enabled_; }
@@ -535,10 +590,30 @@ private:
     uint8_t find_capability(uint8_t cap_id) const;
 
     /// 82574 / 82574LA / 82583V 才放行（写段门禁，见 probe()）。
-    static bool family_allowed(uint16_t device_id);
+    /// **H1：唯一家族判断点**。家族 profile 表在 `family_*.cpp`，
+    /// 这里只负责依次询问（H2 增加 `family_pch_lookup`，共用层不动）。
+    /// 返回 nullptr = 不认识的家族（probe 停在 located，不写硬件）。
+    static const e1000e_phy::family_profile* profile_for(uint16_t device_id);
 
-    /// device id → mac_type；不认识返回 false（门禁会拒绝，不用于硬件路径）。
+    /// device id → mac_type；不认识返回 false。
+    /// **只用于 `status` 显示**（I219 在 H1 不进写路径），不参与门禁。
     static bool mac_type_for(uint16_t device_id, e1000e_abi::device::mac_type* out);
+
+    /**
+     * H1 PHY 段（quiesced → phy_ready）：prepare → reset → PHY ID 比对 →
+     * power-up → copper_setup → link 观测。每一步失败立即返回 `SRC_LOC()`
+     * （由 probe 置 `failed`），并在返回前打一行 `[e1000e] phy: ...`。
+     * link 只记录，不作为成败。
+     */
+    loc_code_t phy_bringup();
+
+    /// 链路观测：BMSR 连读两次取 LSTATUS，再读 STATUS 的 LU/SPEED/FD。
+    void observe_link(e1000e_phy::phy_ctx& ctx);
+
+    /// PHY 段日志（`[e1000e] ` 前缀在调用点写死，便于 grep）：有 sink 走 sink
+    /// （kshell 命令输出 = 串口），否则落 `klog::printk` 持久环。
+    void log_line(uint8_t level, const char* fmt, ...)
+        __attribute__((format(printf, 3, 4)));
 
     /**
      * 把 `bars.first_mem` 那个内存 BAR 映射成 UC 窗口（vpn 由分配器选）。
@@ -578,6 +653,16 @@ private:
     uint16_t         device_id_;
     uint8_t          revision_;
     e1000e_abi::device::mac_type mac_type_;
+    /// H1：家族 profile（nullptr = I219 / 未知 ID；probe 门禁看它）。
+    const e1000e_phy::family_profile* profile_;
+    /// H1：PHY 段日志落点（nullptr 的 print = 落 klog 持久环）。
+    e1000e_log_sink log_sink_;
+
+    // ── H1：PHY / 链路观测（只记录，不影响 online 成败）──────────
+    uint32_t     phy_id_;       ///< 最近一次读到的 PHY ID（0 = 未读/失败）
+    link_state_t link_state_;
+    uint32_t     link_speed_;   ///< STATUS.SPEED 解码后的 Mbit/s；0 = 未知
+    bool         link_fd_;      ///< STATUS.FD
 
     // BAR0（本跳只认第一个内存 BAR；e1000e 的寄存器窗口就是它）
     uint64_t           bar_pa_;
