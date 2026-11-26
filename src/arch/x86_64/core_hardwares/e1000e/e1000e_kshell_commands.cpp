@@ -1043,6 +1043,23 @@ void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_
               (unsigned)((r.extcnf_ctrl & cbits::extcnf_ctrl::SWFLAG) != 0),
               (unsigned)((r.extcnf_ctrl & cbits::extcnf_ctrl::GATE_PHY_CFG) != 0));
 
+    // H2e：link 速率的 MAC 侧判据。三条一起看：
+    //   · FEXTNVM.SW_CONFIG_ICH8M=1 → LCD/OEM 必须由软件补（sw_lcd/oem_bits 非空操作）；
+    //   · EXTCNF_SIZE 的 ext-length=0 → NVM 里没有扩展配置区，sw_lcd 即使跑也无内容；
+    //   · PHY_CTRL 的 GBE_DISABLE/LPLU 决定 oem_bits_config 写进 PHY 的两位。
+    const uint32_t ext_len =
+        (r.extcnf_size & cbits::extcnf_size::EXT_PCIE_LENGTH_MASK) >>
+        cbits::extcnf_size::EXT_PCIE_LENGTH_SHIFT;
+    out.print(klog::level::INFO,
+              "[e1000e] phy FEXTNVM=0x%08x SW_CONFIG=0x%08x EXTCNF_SIZE=0x%08x "
+              "ext_len=%u PHY_CTRL=0x%08x GBE_DIS=%u LPLU(D0a)=%u\n",
+              (unsigned)r.fextnvm,
+              (unsigned)(r.fextnvm & cbits::fextnvm::SW_CONFIG_ICH8M),
+              (unsigned)r.extcnf_size, (unsigned)ext_len,
+              (unsigned)r.phy_ctrl,
+              (unsigned)((r.phy_ctrl & cbits::phy_ctrl::GBE_DISABLE) != 0),
+              (unsigned)((r.phy_ctrl & cbits::phy_ctrl::D0A_LPLU) != 0));
+
     out.print(klog::level::INFO,
               "[e1000e] phy CV_SMB_CTRL(769.23)=n/a FORCE_SMBUS(phy)=n/a "
               "CTRL_EXT=0x%08x FORCE_SMBUS(mac)=%u\n",

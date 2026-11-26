@@ -24,9 +24,28 @@ e1000e phy
 # H1：走 family profile 的 PHY 分页读（82574 addr=1/page 0 → 0x0141）。
 # I219 在 H1 还没有 profile，行会明确报 `no family profile`；H2 起自然可用。
 e1000e phyrd 0 2
+# H2e 基线：固件留下的现场。若开机时对端是 1G，这里应能看到 1000 位；
+# 与 online 之后的读数对照，就能判断「是不是我方 PHY 复位把它弄丢了」。
+# 只读 reg<=15（不触发页选择写），符合 H0 的只读取证约束。
+e1000e phyrd 0 5               # MII_LPA（对端 base page）
+e1000e phyrd 0 10              # MII_STAT1000（对端 1000BASE-T 能力）
 e1000e online
 e1000e status
 e1000e regs
+
+# H2e：链路速率归因（只读）。判读口径见
+# Docs/NIC_I219/e1000e_i219_full_speed_research_draft.md §3。
+# 目的：一次抓齐「LCD/OEM 是否需要 SW 补 + PHY 自己认定的速率 + 对端 LPA」。
+# 注意：`e1000e phy` 不能再跟行尾注释——第二个 token 会被当成 BDF。
+e1000e phy
+e1000e phyrd 0 4               # MII_ADVERTISE
+e1000e phyrd 0 5               # MII_LPA（0 = 没收到对端 base page）
+e1000e phyrd 0 9               # MII_CTRL1000
+e1000e phyrd 0 10              # MII_STAT1000
+e1000e phyrd 0 26              # I82577_PHY_STATUS_2（PHY 自认速率）
+e1000e phyrd 0 22              # I82577_CFG（自动降速 bits11:10）
+e1000e phyrd 768 25            # HV_OEM_BITS（GBE_DIS bit6 / LPLU bit2）
+e1000e phyrd 769 17            # BM_PORT_GEN_CFG（host wakeup bit4）
 kglog
 log flush
 

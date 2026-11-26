@@ -549,6 +549,12 @@ loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
     // ── MAC 侧：BAR0 直读，不依赖 PHY 是否可达 ──────────────────
     out->fwsm        = read_reg(regs::FWSM);
     out->extcnf_ctrl = read_reg(regs::EXTCNF_CTRL);
+    // H2e：PHY 速率的三个 MAC 侧判据（只读）。FEXTNVM.SW_CONFIG_ICH8M
+    // 决定 sw_lcd/oem_bits 是不是空操作；EXTCNF_SIZE 决定 NVM 扩展配置区
+    // 有没有内容；PHY_CTRL 是 oem_bits_config 的输入（GBE_DISABLE/LPLU）。
+    out->extcnf_size = read_reg(regs::EXTCNF_SIZE);
+    out->fextnvm     = read_reg(regs::FEXTNVM);
+    out->phy_ctrl    = read_reg(regs::PHY_CTRL);
     out->ctrl        = read_reg(regs::CTRL);
     out->ctrl_ext    = read_reg(regs::CTRL_EXT);
     out->status      = read_reg(regs::STATUS);

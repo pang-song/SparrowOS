@@ -201,6 +201,9 @@ public:
         uint32_t status;
         uint32_t fwsm;
         uint32_t extcnf_ctrl;
+        uint32_t extcnf_size;     ///< H2e：扩展配置区长度（决定 sw_lcd 是否有活）
+        uint32_t fextnvm;         ///< H2e：bit27 = SW_CONFIG_ICH8M（LCD/OEM 是否需 SW 补）
+        uint32_t phy_ctrl;        ///< H2e：GBE_DISABLE / D0A_LPLU（oem_bits 的输入）
         uint32_t kmrnctrlsta;
         uint32_t pba;
         uint8_t  rar[6];          ///< RAR0（RAL0/RAH0），线上 src 的权威来源
