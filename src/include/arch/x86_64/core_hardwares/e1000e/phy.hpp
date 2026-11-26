@@ -127,6 +127,32 @@ inline constexpr uint16_t AUTONEG_ADVERTISE_SPEED_DEFAULT = ALL_SPEED_DUPLEX; //
 } // namespace adv
 
 // ════════════════════════════════════════════════════════════════
+// clause 22 MII 寄存器号与寄存器位（Linux mii.h）
+// ════════════════════════════════════════════════════════════════
+// 与上面的 `adv::` 区分：`adv::` 是 e1000e `defines.h` 的**能力掩码**位，
+// 写进 `autoneg_advertised` 变量；下面 `mii::ADVERTISE_*` 才是真正写进
+// `MII_ADVERTISE` 寄存器的位。PCH 82577 copper 路径用这一组。
+namespace mii {
+inline constexpr uint32_t BMCR       = 0x00; // MII_BMCR
+inline constexpr uint32_t BMSR       = 0x01; // MII_BMSR
+inline constexpr uint32_t ADVERTISE  = 0x04; // MII_ADVERTISE
+inline constexpr uint32_t CTRL1000   = 0x09; // MII_CTRL1000
+// MII_BMCR
+inline constexpr uint16_t BMCR_ANENABLE  = 0x1000; // BMCR_ANENABLE
+inline constexpr uint16_t BMCR_ANRESTART = 0x0200; // BMCR_ANRESTART
+// MII_ADVERTISE（寄存器口径）
+inline constexpr uint16_t ADVERTISE_10HALF    = 0x0020; // ADVERTISE_10HALF
+inline constexpr uint16_t ADVERTISE_10FULL    = 0x0040; // ADVERTISE_10FULL
+inline constexpr uint16_t ADVERTISE_100HALF   = 0x0080; // ADVERTISE_100HALF
+inline constexpr uint16_t ADVERTISE_100FULL   = 0x0100; // ADVERTISE_100FULL
+inline constexpr uint16_t ADVERTISE_PAUSE_CAP = 0x0400; // ADVERTISE_PAUSE_CAP
+inline constexpr uint16_t ADVERTISE_PAUSE_ASYM = 0x0800; // ADVERTISE_PAUSE_ASYM
+// MII_CTRL1000
+inline constexpr uint16_t ADVERTISE_1000HALF = 0x0100; // ADVERTISE_1000HALF
+inline constexpr uint16_t ADVERTISE_1000FULL = 0x0200; // ADVERTISE_1000FULL
+} // namespace mii
+
+// ════════════════════════════════════════════════════════════════
 // M88E1000 家族（defines.h）
 // ════════════════════════════════════════════════════════════════
 namespace m88 {
