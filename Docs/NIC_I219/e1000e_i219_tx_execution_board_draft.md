@@ -11,8 +11,8 @@
 | 跳 | 范围 | 代码 | TCG | 真机 | 状态 | commit |
 |---|---|---|---|---|---|---|
 | H0 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `ab48e38` + `7c86e32` |
-| H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | — | — | 可选 | 待办 | — |
-| H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | — | — | 建议 | 待办 | — |
+| H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | ✅ | ✅ `status=OK` | 可选 | **完成** | `ea9785c` + `aad3824` |
+| H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | 进行中 | — | 建议 | **执行中** | — |
 | H2 | `family_pch.cpp`：HV/SWFLAG/ULP/SMBus/LANPHYPC/K1/82577 | — | — | **必须** | 待办 | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
@@ -60,7 +60,10 @@
 - 预期噪声全部出现（`probe failed`、`tx`/`txhold` 失败、脚本 `status=FAIL`），
   日志完整落盘并 reset 回 Linux。
 
-## 5. 下一跳上机需求
+## 5. H1 结论与下一跳
 
-H1（接口 + 82574 profile）与 H1.5（不阻塞作业模型）计划只跑 TCG；
-H2 起需要再次上机。
+- H1 完成（`ea9785c` + `aad3824`）：TCG 上 `phyrd 0 2=0x0141`、
+  `online=tx_ready`、`tx/txhold` 全过；link 有界轮询 500 ms 落定
+  `state=up speed=1000`。
+- H1.5（不阻塞作业模型）只跑 TCG；H2 起需要再次上机。
+- H2 上机卡将在 H1.5 出关后给出。
