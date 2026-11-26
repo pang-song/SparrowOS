@@ -14,7 +14,8 @@
 | H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | ✅ | ✅ `status=OK` | 可选 | **完成** | `ea9785c` + `aad3824` |
 | H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | ✅ | ✅ `RESULT=OK` | 建议 | **完成** | `9aabd3f` + `bddf49a` |
 | H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `02be8f1` + `a9d64f2` |
-| H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | **待上机** | **代码完成，等实机** | `4f0650c` + `ab91e15` |
+| H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | ❌ 无响应 | **实机故障，修复中** | `4f0650c` + `ab91e15` |
+| H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | 进行中 | — | 待复测 | **执行中** | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -145,3 +146,16 @@
   - `link state=down`（3 s 超时）→ 先看 LpVice 侧 carrier/ethtool；
     TX 的 DD 可能仍成功但帧不上线，所以以 `txlab` 是否收到为准；
   - `copper_setup failed` → 停在该步，记录 page/reg。
+
+---
+
+## 9. H2b 实机故障（2026-11-26 20:07）
+
+- 现象：`job: start online` 后无任何 `pch:` 行；>5 s 未复位；caps lock LED
+  不动；无 panic；LpVice 0 帧。
+- 判断：**优先怀疑 worker 忙等饿死 BSP**（link 轮询 3 s + LAN_INIT 0.3 s +
+  ULP/LANPHYPC 等），不是死锁；日志停在 job start 不代表卡在开头——worker
+  的 pch 日志要等 30 s 超时后的 `status` 才会 drain 落盘。
+- 处置：H2b.1 把 ≥1 ms 等待改为 `kthread_sleep`，加步骤 enter 日志；
+  复测至少等 35 s 再断电。
+- 报告：`real_mechain_test/logs/20261126-2007_pslaptop_h2b_hang.md`。
