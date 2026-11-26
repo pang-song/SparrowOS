@@ -138,6 +138,19 @@ public:
     int mkdir(const char* path);
 
     /**
+     * 崩溃恢复（脏卷）：上次会话缺干净卸载收据时，按 dentry 可达集重建
+     * inode 空闲集并落盘；干净卷上直接返回 0（不做 DFS / 不写盘）。
+     *
+     * 为什么必须显式调用：只有「卷可丢弃 / 可承受恢复成本」的使用者才该做
+     * 这件事。当前调用点 = kernel 日志卷（rfs_trimmed 挂载后）；init.elf 与
+     * panic.elf 不调用（panic 现场不做全树遍历）。
+     *
+     * @return 0 = 无需恢复或恢复成功；负数 = -RC_ERR_*（调用方应放弃挂载，
+     *         不要继续在未修复的 fr 上创建文件）
+     */
+    int recover_dirty_inode_free_set();
+
+    /**
      * 关闭：把句柄里的 inode（size / data_root / inline_data …）写回盘，
      * 再从“已打开文件表”摘除该 d_ino。这是正常路径下文件 inode 的提交点。
      * 数据块与 extent 树节点在 write/pwrite/truncate/punch_hole 内部已经落盘；

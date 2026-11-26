@@ -411,6 +411,14 @@ int ravenfs_entity_t::mkdir(const char* path)
     return (rc == RC_OK) ? 0 : -rc;
 }
 
+int ravenfs_entity_t::recover_dirty_inode_free_set()
+{
+    if (mnt_ == nullptr) return -RC_ERR_STATE;
+    if (!mnt_->unclean_previous_session()) return 0;
+    const int rc = mnt_->reconcile_inode_free_set();
+    return (rc == RC_OK) ? 0 : -rc;
+}
+
 int ravenfs_entity_t::sync()
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;

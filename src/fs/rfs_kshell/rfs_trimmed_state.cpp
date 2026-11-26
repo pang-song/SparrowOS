@@ -807,6 +807,20 @@ mount_result mount_volume(const char* spec, char want_letter)
         return r;
     }
 
+    /* ── 12b) 脏卷恢复：按 dentry 可达集重建 inode 空闲集 ───────────────
+     * 触发条件 = SB 生命周期判定上次会话非正常结束（entity 内部判）。inode
+     * 写穿、fr 只在 meta_sync 落盘，掉电后直接挂载会把活 inode 再发一次
+     * （实测会覆盖 sparrowOS_logs/ 目录本身）。恢复失败 = 拒绝挂载，绝不在
+     * 未修复的 fr 上继续 create/mkdir。 */
+    {
+        const int rec = slot->fs->recover_dirty_inode_free_set();
+        if (rec < 0) {
+            const char* name = rc_name(-rec);
+            rollback_after_pin(slot, loc.ctrl);
+            return fail_detail("dirty_recover", "rc=%s", name);
+        }
+    }
+
     // ── 13) 提交槽 ──────────────────────────────────────────────────────
     slot->win = win;
     slot->ctrl = loc.ctrl;
