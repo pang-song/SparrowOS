@@ -93,10 +93,14 @@ constexpr uint64_t kIsrDrainTimeoutUs = 5'000;  // offline：等 in-flight ISR �
 // 在 1G 出现之前就退出了，PCH 的 post-link workaround（K1_CLK_REQ 等）
 // 从未在 1G 上被应用。20 s 覆盖这段窗口，前端等待是 30 s，够用。
 //
-// 稳定判据分两种（对端是否支持 1000BASE-T full 由 page 0 reg 10 决定）：
-//   · 对端支持 1000：只有 (speed==1000 && fd) 连续 10 次（1 s）才算 stable；
-//     10/100 即使稳定也继续等，每次变速仍重新应用 link_up；
-//   · 对端不支持 1000：同一 (speed,fd) 连续 3 次（300 ms）即 stable。
+// 稳定判据分两种（对端是否支持 1000BASE-T 由 page 0 reg 10 决定）：
+//   · 对端支持 1000：只有 speed==1000（full 时还要求 fd）连续 10 次（1 s）
+//     才算 stable；10/100 即使稳定也继续等，每次变速仍重新应用 link_up；
+//   · 对端确实不支持 1000（读到非 0 且不含 1000 位）：同一 (speed,fd) 连续
+//     3 次（300 ms）即 stable；
+//   · stat1000 读到 0 或读失败 = **未知**（H2d.1 实机证据 2026-11-26 20:33：
+//     10M 时 LPA 位尚未生效，读到 0x0000），继续等、每次 LU=1 重读，
+//     期间不判 stable，直到 20 s 上界兜底。
 // 超时只记 down/unstable，不是失败（计划 §0.3）。
 constexpr uint64_t kLinkPollIntervalUs = 100'000;
 constexpr uint64_t kLinkStableTimeoutUs = 20'000'000;
@@ -104,6 +108,44 @@ constexpr uint32_t kLinkStableSamples   = 3;
 constexpr uint32_t kLinkStable1000Samples = 10;
 // link_up 失败后（同一 (speed,fd)）每 1 s 重试一次；随 20 s 上界自然收敛。
 constexpr uint64_t kLinkUpRetryUs = 1'000'000;
+
+// MII_STAT1000（reg 10）的 LPA 位（Linux mii.h）：
+//   LPA_1000FULL = 0x0800，LPA_1000HALF = 0x0400（0x0400 **不是** full），
+//   0x8000 = LPA_1000MSFAIL，0x4000 = LPA_1000MSRES（协商结果，不是能力）。
+// 「对端是否支持 1000」= (LPA_1000FULL | LPA_1000HALF) 任一置位。
+constexpr uint16_t kStat1000LpaFull = 0x0800;
+constexpr uint16_t kStat1000LpaHalf = 0x0400;
+
+/**
+ * 对端 1000BASE-T 能力四态。
+ *
+ * `unknown` 不是「不支持」：MII_STAT1000 的 LPA 位在自协商完成后才有效，
+ * 10M 阶段读到 0（实机 2026-11-26 20:33：stat1000=0x0000，而对端 r8169
+ * 随后协商到 1G）或读失败都不能据此判定对端没有 1000 能力。未知时继续等，
+ * 每次 LU=1 重读，直到看到明确的 1000 位或回退到「读到非 0 且无 1000 位」。
+ */
+enum class partner_1000_t : uint8_t { unknown, none, half, full };
+
+inline const char* partner_1000_name(partner_1000_t p)
+{
+    switch (p) {
+    case partner_1000_t::full: return "full";
+    case partner_1000_t::half: return "half";
+    case partner_1000_t::none: return "none";
+    default:                   return "unknown";
+    }
+}
+
+inline partner_1000_t classify_partner_1000(loc_code_t rc, uint16_t stat1000)
+{
+    if (rc != 0 || stat1000 == 0)
+        return partner_1000_t::unknown;
+    if ((stat1000 & kStat1000LpaFull) != 0)
+        return partner_1000_t::full;
+    if ((stat1000 & kStat1000LpaHalf) != 0)
+        return partner_1000_t::half;
+    return partner_1000_t::none;
+}
 
 // ── MSI 能力链（PCI 配置空间）────────────────────────────────────
 constexpr uint16_t kOffCapPointer = 0x34;
@@ -146,9 +188,8 @@ constexpr uint32_t kMiiPhysId2     = 0x03;
 constexpr uint32_t kMiiAdvertise   = 0x04;     // MII_ADVERTISE（只用于回读日志）
 constexpr uint32_t kMiiCtrl1000    = 0x09;     // MII_CTRL1000（只用于回读日志）
 constexpr uint32_t kMiiStat1000    = 0x0A;     // MII_STAT1000（对端 1000BASE-T 能力）
-// MII_STAT1000.LPA（bit 10）：对端自协商时通告了 1000BASE-T full。
-constexpr uint16_t kStat1000LpaFull = 0x0400;
 constexpr uint16_t kBmsrLstatus    = 0x0004;   // BMSR_LSTATUS（Linux mii.h）
+// MII_STAT1000 的 LPA 位定义见文件顶部常量区（kStat1000LpaFull/Half/Mask）。
 
 /**
  * 隔离区：offline 的环寄存器回读不通过时，把 DMA 引子指到这里再释放原环。
@@ -767,8 +808,9 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
     //   · 每 100 ms 采样 BMSR（连读两次）+ STATUS(LU/SPEED/FD)；
     //   · 上界 20 s，跨过 10M→1G 重新协商窗口；
     //   · 每次 up 且 (speed,fd) 与上次应用不同，就调 ops->link_up；
-    //   · 对端支持 1000 full 时，只有 1000+fd 连续 10 次才算 stable；
-    //     否则同一 (speed,fd) 连续 3 次即 stable；
+    //   · 对端支持 1000 时，只有 1000（full 还要求 fd）连续 10 次才算
+    //     stable；对端确实不支持 1000 时同一 (speed,fd) 连续 3 次即 stable；
+    //     对端能力未知（stat1000=0 / 读失败）则一直等；
     //   · 中途 down 继续等，不算失败。link 仍不是 online 的成败条件。
     log_line(klog::level::INFO, "[e1000e] phy: link poll begin\n");
     const phyacc::family_ops& ops = *profile_->ops;
@@ -776,17 +818,22 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
     uint64_t waited_us = 0;
 
     // 对端 1000BASE-T 能力：page 0 reg 10 的 LPA 位是**对端通告**的镜像
-    // （本侧 advertise 在 copper_setup 里已写）。读不到/为 0 一律按
-    // 「对端不支持 1000」处理，走 3 样本判据，不因此失败。
-    // 注意：LPA 位在自协商完成后才有意义，所以这里只是「开场快照」，
-    // 每次 LU=1 的采样都会刷新（见循环内）。
+    // （本侧 advertise 在 copper_setup 里已写）。LPA 在自协商完成后才有效，
+    // 所以这里只是「开场快照」，每次 LU=1 的采样都会刷新（见循环内）：
+    // 读到 0 / 读失败 = unknown（继续等），出现 1000 位 = full/half，
+    // 只有读到**非 0 且无 1000 位**才判定对端确实不支持 1000。
     uint16_t stat1000 = 0;
-    const bool stat1000_ok = (ops.read_reg(ctx, 0, kMiiStat1000, &stat1000) == 0);
-    bool partner_1000_full = stat1000_ok && ((stat1000 & kStat1000LpaFull) != 0);
+    loc_code_t last_stat1000_rc = ops.read_reg(ctx, 0, kMiiStat1000, &stat1000);
+    partner_1000_t partner = classify_partner_1000(last_stat1000_rc, stat1000);
+    if (last_stat1000_rc != 0)
+        log_line(klog::level::WARNING,
+                 "[e1000e] phy: partner 1000 read failed rc=%d "
+                 "(stat1000=0x%04x) -> unknown\n",
+                 (int)last_stat1000_rc, (unsigned)stat1000);
     log_line(klog::level::INFO,
-             "[e1000e] phy: partner 1000=%s (stat1000=0x%04x%s)\n",
-             partner_1000_full ? "full" : "none",
-             (unsigned)stat1000, stat1000_ok ? "" : " read-failed");
+             "[e1000e] phy: partner 1000=%s (stat1000=0x%04x rc=%d)\n",
+             partner_1000_name(partner), (unsigned)stat1000,
+             (int)last_stat1000_rc);
 
     uint16_t bmsr = 0;
     uint32_t status = 0;
@@ -836,19 +883,52 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
             fd = (status & cbits::status::FD) != 0;
 
             // LPA 只在自协商完成后有效：每次 LU=1 都刷新对端 1000 能力。
-            // 读失败保留上一次结论（不把一次 MDIC 抖动当成「对端降级」）。
+            // 读失败按 unknown 处理（打一行 WARNING，不静默当 0），但不把
+            // 已经确认过的 full/half 降级——一次 MDIC 抖动不算「对端降级」。
             uint16_t stat1000_now = 0;
-            if (ops.read_reg(ctx, 0, kMiiStat1000, &stat1000_now) == 0) {
-                stat1000 = stat1000_now;
-                const bool now_full = (stat1000 & kStat1000LpaFull) != 0;
-                if (now_full != partner_1000_full) {
-                    partner_1000_full = now_full;
+            const loc_code_t rc_now =
+                ops.read_reg(ctx, 0, kMiiStat1000, &stat1000_now);
+            const partner_1000_t now_state =
+                classify_partner_1000(rc_now, stat1000_now);
+            const bool confirmed_1000 =
+                (partner == partner_1000_t::full || partner == partner_1000_t::half);
+            if (rc_now != 0) {
+                if (rc_now != last_stat1000_rc)
+                    log_line(klog::level::WARNING,
+                             "[e1000e] phy: partner 1000 read failed rc=%d "
+                             "(stat1000=0x%04x) -> unknown\n",
+                             (int)rc_now, (unsigned)stat1000_now);
+                if (!confirmed_1000)
+                    partner = partner_1000_t::unknown;
+            } else if (now_state == partner_1000_t::full ||
+                       now_state == partner_1000_t::half) {
+                if (now_state != partner) {
+                    partner = now_state;
                     log_line(klog::level::INFO,
-                             "[e1000e] phy: partner 1000=%s (stat1000=0x%04x)\n",
-                             partner_1000_full ? "full" : "none",
-                             (unsigned)stat1000);
+                             "[e1000e] phy: partner 1000=%s (stat1000=0x%04x rc=0)\n",
+                             partner_1000_name(partner), (unsigned)stat1000_now);
+                }
+            } else if (now_state == partner_1000_t::none) {
+                // 明确读到「非 0 且无 1000 位」才算不支持；已确认过的
+                // full/half 不因后来的 0 或异常值被降级。
+                if (!confirmed_1000) {
+                    if (partner != partner_1000_t::none) {
+                        partner = partner_1000_t::none;
+                        log_line(klog::level::INFO,
+                                 "[e1000e] phy: partner 1000=none (stat1000=0x%04x rc=0)\n",
+                                 (unsigned)stat1000_now);
+                    }
+                }
+            } else {
+                // stat1000 == 0：LPA 尚未生效，保持/回落到 unknown（继续等）。
+                if (!confirmed_1000 && partner != partner_1000_t::unknown) {
+                    partner = partner_1000_t::unknown;
+                    log_line(klog::level::INFO,
+                             "[e1000e] phy: partner 1000=unknown (stat1000=0x0000 rc=0)\n");
                 }
             }
+            stat1000 = stat1000_now;
+            last_stat1000_rc = rc_now;
         }
 
         if (!up) {
@@ -903,16 +983,31 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         observed_fd = fd;
 
         waited_us = ktime::get_microsecond_stamp() - start_us;
+        const bool prefer_1000 =
+            (partner == partner_1000_t::full || partner == partner_1000_t::half);
         const uint32_t need_samples =
-            partner_1000_full ? kLinkStable1000Samples : kLinkStableSamples;
+            (partner == partner_1000_t::none) ? kLinkStableSamples
+                                              : kLinkStable1000Samples;
         if (up && lu && stable_run >= need_samples) {
-            if (partner_1000_full && (speed != 1000 || !fd)) {
+            if (prefer_1000) {
+                // full 要求 fd；只看到 half 的对端不可能与我们协商 full，
+                // 这时接受「speed==1000」（本侧只 advertise 1000 full）。
+                const bool got_1000 =
+                    (speed == 1000) && (fd || partner == partner_1000_t::half);
+                if (got_1000) {
+                    stable = true;
+                    break;
+                }
                 // 对端支持 1000 而我们还在 10/100：即使同速已经稳定也继续
                 // 等（对端可能几秒后才回 1G）。清零样本，1G 出现后重新数。
                 stable_run = 0;
-            } else {
+            } else if (partner == partner_1000_t::none) {
                 stable = true;
                 break;
+            } else {
+                // unknown：LPA 还没生效（或读失败），不判 stable，继续等，
+                // 由 20 s 上界兜底。
+                stable_run = 0;
             }
         }
         if (waited_us >= kLinkStableTimeoutUs)
@@ -926,7 +1021,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
     link_fd_    = observed_fd;
 
     const unsigned long waited_ms = (unsigned long)(waited_us / 1000u);
-    const char* const partner_tag = partner_1000_full ? "full" : "none";
+    const char* const partner_tag = partner_1000_name(partner);
     if (link_speed_ == 0) {
         log_line(klog::level::INFO,
                  "[e1000e] phy: link state=%s speed=unknown fd=%u waited_ms=%lu "
