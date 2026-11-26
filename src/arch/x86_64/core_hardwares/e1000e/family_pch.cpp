@@ -79,6 +79,7 @@ namespace i217  = e1000e_abi::phy::i217;
 namespace emi   = e1000e_abi::phy::emi;
 namespace i82577 = e1000e_abi::phy::i82577;
 namespace mii   = e1000e_abi::phy::mii;
+namespace bm_wuc = e1000e_abi::phy::bm_wuc;
 
 // ── 等待参数（驱动策略，不是硅片 ABI；出处逐条标注）────────────────
 constexpr uint32_t kSwflagReleaseTimeoutMs = 100;  // PHY_CFG_TIMEOUT（defines.h:513）
@@ -121,6 +122,11 @@ constexpr uint32_t kRegI82577Cfg        = 22;   // phy.hpp hv::CFG_REG_I82577
 constexpr uint32_t kRegI82577PhyCtrl2   = 18;   // phy.hpp i82577::PHY_CTRL_2
 constexpr uint32_t kRegMiiPhysId1       = 2;    // MII_PHYSID1
 constexpr uint32_t kRegMiiPhysId2       = 3;    // MII_PHYSID2
+// H2e：post-PHY-reset 的两个 HV 寄存器（ich8lan.c:3038 / phy.c:2497）
+constexpr uint32_t kPageBmPortGenCfg    = 769;  // BM_PORT_CTRL_PAGE（phy_reg(769,17)）
+constexpr uint32_t kRegBmPortGenCfg     = 17;   // BM_PORT_GEN_CFG
+constexpr uint32_t kPageHvOemBits       = 768;  // phy_reg(768,25)
+constexpr uint32_t kRegHvOemBits        = 25;   // HV_OEM_BITS
 
 // ── H2c post-link workaround 取值（ich8lan.c:1521 起 pch2lan+ 段落）──
 constexpr uint32_t kTipgIpgt10Half      = 0xFF;   // 10M half：IPGT=0xFF
@@ -734,6 +740,137 @@ loc_code_t pch_prepare(phy_ctx& ctx)
 }
 
 // ════════════════════════════════════════════════════════════════
+// 生命周期：post-PHY-reset（H2e）
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * `e1000_oem_bits_config_ich8lan(hw, d0_state=true)`（ich8lan.c:2497）：
+ * 用 MAC `PHY_CTRL` 重写 PHY 的 `HV_OEM_BITS`（768.25）：
+ *   清 `GBE_DIS | LPLU` → 按 PHY_CTRL 的 `GBE_DISABLE` / `D0A_LPLU` 重填
+ *   → 未复位被禁时置 `RESTART_AN` 提交。
+ *
+ * 为什么 H2e 必须补：I219 datasheet §9.5.8.2 写明 `a1000_dis`（bit6）
+ * 复位后默认为 1（1000 Mb/s 禁用），而 `rev_aneg`（bit2）= 1 会让自协商
+ * 走「最低速优先」。实测 PHY 复位后 `HV_OEM_BITS` 同时带这两位时，
+ * 对端 base page 只出现 10/100、`MII_STAT1000=0`，链路钉在 10M。
+ * Linux 每次 PHY 复位后都会按 PHY_CTRL 覆盖这两位，所以 Linux 是 1G。
+ *
+ * `FEXTNVM.SW_CONFIG_ICH8M=0` 时硬件自己配置 OEM 位，本函数返回 0。
+ * 全部在**一次** SWFLAG acquire 内完成（对齐 Linux 的 acquire→locked→release）。
+ */
+loc_code_t pch_oem_bits_config(phy_ctx& ctx, bool d0_state)
+{
+    if (ctx.regs == nullptr)
+        return SRC_LOC();
+
+    // Linux `hw->mac.type < e1000_pchlan` 才早退；本 profile 是 pch_mtp。
+    // 但 pchlan 的 `EXTCNF_CTRL.OEM_WRITE_ENABLE` 分支不适用于 MTP，省掉。
+    if ((mmio_read32(ctx.regs, regs::FEXTNVM) &
+         cbits::fextnvm::SW_CONFIG_ICH8M) == 0)
+        return 0;
+
+    if (pch_swflag_acquire(ctx) != 0)
+        return SRC_LOC();
+
+    const uint32_t mac_phy_ctrl = mmio_read32(ctx.regs, regs::PHY_CTRL);
+
+    uint16_t oem = 0;
+    loc_code_t rc = pch_read_locked(ctx, kPageHvOemBits, kRegHvOemBits, &oem);
+    if (rc == 0) {
+        oem &= static_cast<uint16_t>(~(hv::OEM_BITS_GBE_DIS |
+                                       hv::OEM_BITS_LPLU));
+        if (d0_state) {
+            if ((mac_phy_ctrl & cbits::phy_ctrl::GBE_DISABLE) != 0)
+                oem |= hv::OEM_BITS_GBE_DIS;
+            if ((mac_phy_ctrl & cbits::phy_ctrl::D0A_LPLU) != 0)
+                oem |= hv::OEM_BITS_LPLU;
+        } else {
+            if ((mac_phy_ctrl & (cbits::phy_ctrl::GBE_DISABLE |
+                                 cbits::phy_ctrl::NOND0A_GBE_DISABLE)) != 0)
+                oem |= hv::OEM_BITS_GBE_DIS;
+            if ((mac_phy_ctrl & (cbits::phy_ctrl::D0A_LPLU |
+                                 cbits::phy_ctrl::NOND0A_LPLU)) != 0)
+                oem |= hv::OEM_BITS_LPLU;
+        }
+
+        // d0_state 或 MTP（!= pchlan）且复位未被 ME 禁 → 重启自协商提交。
+        // check_reset_block 只轮询 FWSM，不会碰 PHY 页，可在持锁时调用
+        // （Linux 同样是在 acquire 内调它）。
+        if ((d0_state || kMacType != e1000e_abi::device::mac_type::pchlan) &&
+            !pch_check_reset_block(ctx))
+            oem |= hv::OEM_BITS_RESTART_AN;
+
+        rc = pch_write_locked(ctx, kPageHvOemBits, kRegHvOemBits, oem);
+    }
+
+    pch_swflag_release(ctx);
+    return rc;
+}
+
+/**
+ * `e1000_post_phy_reset_ich8lan`（ich8lan.c:3007）里对 pch_mtp 生效的部分：
+ *   ① 复位未被 ME 禁时，等 10 ms 让硬件静下来；
+ *   ② 清 `BM_PORT_GEN_CFG.BM_WUC_HOST_WU_BIT`（812/82577 的 Rx buffer 隐患，
+ *      Linux 对所有 >= pchlan 的 MAC 都做）；
+ *   ③ `oem_bits_config(d0=true)`；
+ *   ④ `sw_lcd_config`：本跳**未实现**（需要 NVM flash 读）。实机
+ *      `FEXTNVM.SW_CONFIG=1`、`ext_len!=0`，所以这里明确打一行 WARNING，
+ *      不假装做过——LCD 缺失是下一步（H2e-2）的独立变量。
+ *
+ * 返回值：①② 失败只告警不阻断（与 Linux 的 void 语义一致）；
+ * ③ 的失败上抛，让调用方日志能定位到 oem-bits 这一步。
+ */
+loc_code_t pch_post_reset(phy_ctx& ctx)
+{
+    if (ctx.regs == nullptr)
+        return SRC_LOC();
+
+    // Linux：复位被禁则 post 流程整体跳过（返回 0，不是失败）。
+    if (pch_check_reset_block(ctx)) {
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: post-reset skipped (reset blocked by ME)\n");
+        return 0;
+    }
+
+    wait_ms(kCfgDoneDelayMs);   // usleep_range(10000, 11000)
+
+    // ② host wakeup 位：读失败不阻断后续 oem_bits。
+    uint16_t gen = 0;
+    if (pch_read_reg(ctx, kPageBmPortGenCfg, kRegBmPortGenCfg, &gen) == 0) {
+        gen &= static_cast<uint16_t>(~bm_wuc::WUC_HOST_WU_BIT);
+        (void)pch_write_reg(ctx, kPageBmPortGenCfg, kRegBmPortGenCfg, gen);
+    } else {
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: BM_PORT_GEN_CFG read failed\n");
+    }
+
+    // ③ OEM bits：这一步直接决定 1000 是否被 a1000_dis 禁掉。
+    const loc_code_t oem_rc = pch_oem_bits_config(ctx, true);
+    if (oem_rc == 0) {
+        klog::printk(klog::level::INFO,
+                     "[e1000e] pch: oem-bits ok (GBE_DIS/LPLU per PHY_CTRL)\n");
+    } else {
+        klog::printk(klog::level::WARNING, "[e1000e] pch: oem-bits warn\n");
+    }
+
+    // ④ sw_lcd_config：SW_CONFIG=1 时 Linux 会从 NVM 扩展配置区（本例
+    //    ext_len!=0）写 PHY。未实现前先把事实打出来，避免误以为已对齐。
+    if ((mmio_read32(ctx.regs, regs::FEXTNVM) &
+         cbits::fextnvm::SW_CONFIG_ICH8M) != 0) {
+        const uint32_t size = mmio_read32(ctx.regs, regs::EXTCNF_SIZE);
+        const uint32_t ext_len =
+            (size & cbits::extcnf_size::EXT_PCIE_LENGTH_MASK) >>
+            cbits::extcnf_size::EXT_PCIE_LENGTH_SHIFT;
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: sw_lcd_config not implemented "
+                     "(ext_len=%u) — H2e-2\n",
+                     (unsigned)ext_len);
+    }
+
+    return oem_rc;
+}
+
+// ════════════════════════════════════════════════════════════════
 // 生命周期：reset（workarounds 后半 + phy_hw_reset_ich8lan）
 // ════════════════════════════════════════════════════════════════
 
@@ -827,8 +964,26 @@ loc_code_t pch_reset(phy_ctx& ctx)
         klog::printk(klog::level::WARNING,
                      "[e1000e] pch: k1 after reset warn\n");
 
-    // ⑥ 复位后页缓存失效
+    // ⑥ 清 LAN_INIT_DONE（Linux `e1000_lan_init_done_ich8lan` 末尾会清；
+    //    我们此前只清 PHYRA，会把上一次 init 的完成位留到下一次）。
+    status = mmio_read32(ctx.regs, regs::STATUS);
+    if ((status & cbits::status::LAN_INIT_DONE) != 0)
+        mmio_write32(ctx.regs, regs::STATUS,
+                     status & ~cbits::status::LAN_INIT_DONE);
+
+    // ⑦ 复位后页缓存失效
     ctx.page = page_unknown;
+
+    // ⑧ H2e：Linux `e1000_phy_hw_reset_ich8lan` 在 generic 复位之后一定会
+    //    跑 `e1000_post_phy_reset_ich8lan`。我们此前漏了这一段，导致 PHY
+    //    带着复位默认的 `a1000_dis=1`（1000 禁用）去自协商，落到 10M。
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter post-reset\n");
+    const loc_code_t post_rc = pch_post_reset(ctx);
+    if (post_rc == 0)
+        klog::printk(klog::level::INFO, "[e1000e] pch: post-reset ok\n");
+    else
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: post-reset warn\n");
     return 0;
 }
 
