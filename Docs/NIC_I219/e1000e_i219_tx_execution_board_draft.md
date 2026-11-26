@@ -12,8 +12,9 @@
 |---|---|---|---|---|---|---|
 | H0 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `ab48e38` + `7c86e32` |
 | H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | ✅ | ✅ `status=OK` | 可选 | **完成** | `ea9785c` + `aad3824` |
-| H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | 进行中 | — | 建议 | **执行中** | — |
-| H2 | `family_pch.cpp`：HV/SWFLAG/ULP/SMBus/LANPHYPC/K1/82577 | — | — | **必须** | 待办 | — |
+| H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | ✅ | ✅ `RESULT=OK` | 建议 | **完成** | `9aabd3f` + `bddf49a` |
+| H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | 进行中 | — | **必须（只读）** | **执行中** | — |
+| H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | — | — | **必须** | 待办 | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -62,7 +63,13 @@
 - 预期噪声全部出现（`probe failed`、`tx`/`txhold` 失败、脚本 `status=FAIL`），
   日志完整落盘并 reset 回 Linux。
 
-## 5. H1 结论与下一跳
+## 5. H1/H1.5 结论与下一跳
+
+- H1.5 完成（`9aabd3f` + `bddf49a`）：命令启动即返回、前端有界等待、
+  作业日志经 `status` 收割；故障注入下 shell 仍可 `status/kglog/log flush`。
+- **H2 拆成 H2a/H2b**：H2a 只做 PCH 的 HV 只读地址规则（page 0 → addr 2），
+  先上机复核 PHY 是否其实可达；H2b 才写 ULP/SMBus/LANPHYPC/K1。
+
 
 - H1 完成（`ea9785c` + `aad3824`）：TCG 上 `phyrd 0 2=0x0141`、
   `online=tx_ready`、`tx/txhold` 全过；link 有界轮询 500 ms 落定
