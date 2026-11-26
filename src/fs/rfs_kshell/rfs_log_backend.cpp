@@ -39,6 +39,7 @@
 #include "kcirclebufflogMgr.h"                  // DmesgRingBuffer_v2 / log_record_head_t
 #include "log/init_printk.h"                    // kernel_ring()（kglog 的全局环）
 #include "log/printk.h"                         // klog::printk
+#include "boot/platform_facts.h"                // boot_salt_kernel（init 冻结的启动盐）
 #include "log/vprintkv2.h"                      // klog::vprintkv2
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
 #include "rfs_trimmed_handles.h"                // 1024 槽句柄表（KR-21 句柄钉）
@@ -60,7 +61,6 @@ constexpr uint32_t kRecHeadBytes = 17;      ///< log_record_head_t（packed）
 constexpr uint8_t  kRecMagic1    = LOG_REC_MAGIC1;
 constexpr uint8_t  kRecMagic2    = LOG_REC_MAGIC2;
 constexpr uint32_t kTextChunk    = 512;     ///< drain 的流式输出块（NR-06）
-constexpr uint32_t kSaltMaxTries = 8;
 
 constexpr const char* kLevelNames[6] = {
     "INVALID", "INFO", "NOTICE", "WARNING", "ERROR", "FATAL"
@@ -257,12 +257,19 @@ void format_salt()
     copy_str(g_salt_text, sizeof(g_salt_text), t);
 }
 
-/// salt = 本次 boot 的墙钟（微秒），转 hex。无 RTC（posix_s == 0）从 0 起，
-/// 撞名再 +1（D12）。只算一次：同一 boot 内挂载重试必须续写同名文件。
+/// salt = init 冻结的启动盐（boot_salt 资产），三端共用同一串文本。
+/// 只认一次：同一 boot 内挂载重挂必须续写同名文件。
+/// 资产缺失（老 init / 认领失败）才退回墙钟微秒 hex —— 迁移期兜底。
 void ensure_salt()
 {
     if (g_salt_ready) return;
     g_salt_ready = true;
+
+    const boot_salt_t* bs = boot_salt_kernel();
+    if (boot_salt_is_usable(bs)) {
+        copy_str(g_salt_text, sizeof(g_salt_text), bs->text);
+        return;
+    }
 
     wall_clock_point_t wc{};
     rfs::platform_time_now(&wc);
@@ -521,101 +528,103 @@ void set_default_kglog_path(char letter)
 
 /// 打开 / 创建本 boot 的日志文件，并把句柄纳入 1024 槽表后钉住。
 /// 任何失败自行回滚已取得的句柄；调用方负责回滚卷租约。
+///
+/// 撞名策略（设计方 2026-11-26 拍板）：kernel 日志可以多次写入，**放弃撞名
+/// 探测**——salt 与上次 boot 相同（罕见）时直接 truncate 覆盖旧文件，而不是
+/// 换 salt 重试。这比加一套 +1 逻辑划算。同 boot 内重挂（g_file_established）
+/// 仍续写，不截断。
 bool open_log_file(volume_slot* vs)
 {
     ensure_salt();
     ravenfs_entity_t* fs = vs->fs;
     if (fs == nullptr) return fail_io("volume_gone", "open");
 
-    for (uint32_t attempt = 0; attempt < kSaltMaxTries; ++attempt) {
-        format_salt();
-        if (!build_file_path(g_status.dir, sizeof(g_file_path))) {
-            return fail_io("path_too_long", "file_name");
-        }
-
-        living_file_t f = fs->open(g_file_path);
-        if (f.err < 0) {
-            return fail_io("file_open", rc_name(-f.err));
-        }
-
-        int64_t size = -1;
-        if (!file_size(fs, f, &size)) {
-            fs->close(f);
-            return fail_io("file_size", "lseek");
-        }
-
-        // 只有本次 boot 的第一次打开才做撞名检查：同 boot 重挂必须续写。
-        // 撞名 = 上一次 boot 留下的非空文件（salt 相同）；关掉换下一个 salt。
-        if (!g_file_established && size > 0) {
-            fs->close(f);
-            ++g_salt_value;
-            continue;
-        }
-
-        uint32_t slot_index = 0;
-        if (!handle_find_free_slot(&slot_index)) {
-            fs->close(f);
-            return fail_io("handle_table_full", "open");
-        }
-
-        uint64_t h = 0;
-        if (handle_alloc(slot_index, (uint32_t)(vs->letter - 'A'), f,
-                         g_file_path, &h) != handle_state::ok) {
-            fs->close(f);
-            return fail_io("handle_table_full", "open");
-        }
-        ++vs->open_handles;
-
-        if (handle_hold(h, hold_owner::kshell_log) != handle_state::ok) {
-            handle_free(h);
-            if (vs->open_handles > 0) --vs->open_handles;
-            fs->close(f);
-            return fail_io("handle_hold", "open");
-        }
-
-        g_handle    = h;
-        g_vol_index = (uint32_t)(vs->letter - 'A');
-        g_file_open = true;
-        g_file_off  = (size > 0) ? (uint64_t)size : 0;
-
-        // 落盘起点行直接写文件（不是环记录，不占 P/C）：它是本 boot 的分界，
-        // 同时把 salt / 卷 / 目录固定成可回读的元数据。
-        char line[kTextChunk];
-        set_text(line, sizeof(line),
-                 "# kshell_log start salt=%s vol=%s dir=%s ts=%llu\n",
-                 g_salt_text, vs->uuid, g_status.dir,
-                 (unsigned long long)now_ts_us());
-        const int64_t n = fs->pwrite(f, line, (uint64_t)strlen_in_kernel(line),
-                                     g_file_off);
-        if (n < 0) {
-            handle_release(h, hold_owner::kshell_log);
-            handle_free(h);
-            if (vs->open_handles > 0) --vs->open_handles;
-            fs->close(f);
-            g_file_open = false;
-            g_handle = 0;
-            return fail_io("file_write", rc_name(-(int)n));
-        }
-        g_file_off += (uint64_t)n;
-
-        // C = P：只记录就绪之后的原始记录（§7.1 第 4 条）。
-        if (g_ring != nullptr) {
-            g_c_mileage = g_ring->get_soul()->accumulate_mileage;
-        } else {
-            g_c_mileage = 0;
-        }
-
-        g_file_established = true;
-        g_status.file_open = true;
-        g_status.file_size = g_file_off;
-        g_status.handle    = g_handle;
-        copy_str(g_status.salt, sizeof(g_status.salt), g_salt_text);
-        copy_str(g_status.file_path, sizeof(g_status.file_path), g_file_path);
-        set_default_kglog_path(vs->letter);
-        return true;
+    if (!build_file_path(g_status.dir, sizeof(g_file_path))) {
+        return fail_io("path_too_long", "file_name");
     }
 
-    return fail_io("salt_collision", "open");
+    living_file_t f = fs->open(g_file_path);
+    if (f.err < 0) {
+        return fail_io("file_open", rc_name(-f.err));
+    }
+
+    int64_t size = -1;
+    if (!file_size(fs, f, &size)) {
+        fs->close(f);
+        return fail_io("file_size", "lseek");
+    }
+
+    // 本次 boot 首次打开且目标已有内容：撞名 → 覆盖（不换 salt）。
+    if (!g_file_established && size != 0) {
+        const int trc = fs->truncate(f, 0);
+        if (trc < 0) {
+            fs->close(f);
+            return fail_io("truncate", rc_name(trc));
+        }
+        size = 0;
+    }
+
+    uint32_t slot_index = 0;
+    if (!handle_find_free_slot(&slot_index)) {
+        fs->close(f);
+        return fail_io("handle_table_full", "open");
+    }
+
+    uint64_t h = 0;
+    if (handle_alloc(slot_index, (uint32_t)(vs->letter - 'A'), f,
+                     g_file_path, &h) != handle_state::ok) {
+        fs->close(f);
+        return fail_io("handle_table_full", "open");
+    }
+    ++vs->open_handles;
+
+    if (handle_hold(h, hold_owner::kshell_log) != handle_state::ok) {
+        handle_free(h);
+        if (vs->open_handles > 0) --vs->open_handles;
+        fs->close(f);
+        return fail_io("handle_hold", "open");
+    }
+
+    g_handle    = h;
+    g_vol_index = (uint32_t)(vs->letter - 'A');
+    g_file_open = true;
+    g_file_off  = (size > 0) ? (uint64_t)size : 0;
+
+    // 落盘起点行直接写文件（不是环记录，不占 P/C）：它是本 boot 的分界，
+    // 同时把 salt / 卷 / 目录固定成可回读的元数据。
+    char line[kTextChunk];
+    set_text(line, sizeof(line),
+             "# kshell_log start salt=%s vol=%s dir=%s ts=%llu\n",
+             g_salt_text, vs->uuid, g_status.dir,
+             (unsigned long long)now_ts_us());
+    const int64_t n = fs->pwrite(f, line, (uint64_t)strlen_in_kernel(line),
+                                 g_file_off);
+    if (n < 0) {
+        handle_release(h, hold_owner::kshell_log);
+        handle_free(h);
+        if (vs->open_handles > 0) --vs->open_handles;
+        fs->close(f);
+        g_file_open = false;
+        g_handle = 0;
+        return fail_io("file_write", rc_name(-(int)n));
+    }
+    g_file_off += (uint64_t)n;
+
+    // C = P：只记录就绪之后的原始记录（§7.1 第 4 条）。
+    if (g_ring != nullptr) {
+        g_c_mileage = g_ring->get_soul()->accumulate_mileage;
+    } else {
+        g_c_mileage = 0;
+    }
+
+    g_file_established = true;
+    g_status.file_open = true;
+    g_status.file_size = g_file_off;
+    g_status.handle    = g_handle;
+    copy_str(g_status.salt, sizeof(g_status.salt), g_salt_text);
+    copy_str(g_status.file_path, sizeof(g_status.file_path), g_file_path);
+    set_default_kglog_path(vs->letter);
+    return true;
 }
 
 // ════════════════════════════════════════════════════════════════════
