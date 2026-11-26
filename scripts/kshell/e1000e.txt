@@ -48,6 +48,17 @@ e1000e status
 kglog
 log flush
 
+# H3.1：64B 小帧 / 1500B 中帧，各 1000 发
+e1000e burst 64 1000
+e1000e status
+kglog
+log flush
+
+e1000e burst 1500 1000
+e1000e status
+kglog
+log flush
+
 e1000e offline
 e1000e status
 kglog

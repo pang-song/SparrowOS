@@ -17,6 +17,8 @@
  *   e1000e tx <len> <n>   提交一批 n 帧（同一块 DMA 缓冲），tx_wait_on 轮询完成
  *   e1000e hello [cycles] H3：发 cycles 轮 25 B hello 帧（0x88b5 / "Hello,World"），
  *                         每轮等 DD 并打一条 `tx_hello` 契约行（默认 3，上限 8）
+ *   e1000e burst <len> <n>  H3.1：TX 压测（默认 64B / 1000 帧，n 上限 4096），
+ *                         块大小由现场 `tx_free_slots()` 决定，逐块等 DD
  *   e1000e status         phase / 设备 ID / link 观测 / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
  *
@@ -51,6 +53,7 @@
 #include "arch/x86_64/cpuid_intel.h"             // fast_get_processor_id
 #include "log/exec_log_slice.h"
 #include "log/printk.h"
+#include "ktime.h"                               // get_microsecond_stamp（burst 计时）
 #include "memory/FreePagesAllocator.h"
 #include "memory/kpoolmemmgr.h"                  // placement new
 #include "memory/main_phyaddr_access_window.h"   // PHYACC_VA
@@ -97,7 +100,7 @@ pcie_cfg::bdf_t     g_bdf{};
 // 环是单写（作业线程）单读（shell 线程），一把 spinlock 保护；**锁内只 memcpy**，
 // 格式化与 printk 都在锁外（环锁是叶锁，见 Docs/LockDiscipline.md §四.2）。
 // ════════════════════════════════════════════════════════════════════
-enum class job_kind_t : uint8_t { none = 0, online, tx, txhold, hello };
+enum class job_kind_t : uint8_t { none = 0, online, tx, txhold, hello, burst };
 enum class job_state_t : uint8_t { idle = 0, pending, done, failed };
 
 const char* job_kind_name(job_kind_t k)
@@ -108,6 +111,7 @@ const char* job_kind_name(job_kind_t k)
     case job_kind_t::tx:     return "tx";
     case job_kind_t::txhold: return "txhold";
     case job_kind_t::hello:  return "hello";
+    case job_kind_t::burst:  return "burst";
     default:                 return "none";
     }
 }
@@ -395,6 +399,18 @@ constexpr uint16_t kTxCaseMaxFrames = 200;
 /// H3 `e1000e hello [cycles]`：默认 3 轮（计划 D6），上限 8（命令参数错误而非截断）。
 constexpr uint32_t kHelloDefaultCycles = 3;
 constexpr uint32_t kHelloMaxCycles     = 8;
+
+// ── H3.1 压测参数（计划 §3 H3.1 §4.2）──────────────────────────────
+// 这些是**命令参数边界与日志节流**，不是硬件契约：
+//   · 硬件契约（`tx_free_slots >= descs_count`）由 device_v1.cpp 执行；
+//   · 块大小一律现场由 `tx_free_slots()` 决定，**不在这里写死**。
+constexpr uint32_t kBurstDefaultLen     = 64;
+constexpr uint32_t kBurstDefaultN       = 1000;
+constexpr uint32_t kBurstMaxN           = 4096;
+constexpr uint32_t kBurstProgressStride = 256;   // 每累计这么多帧打一条进度
+/// 单块的描述符数组容量。正常 take <= tx_desc_count-1（255，free_slots 上界）；
+/// 取 256 = tx_desc_count 只是数组兜底，`take` 仍会被 clamp（不改变提交语义）。
+constexpr uint32_t kBurstMaxBlock = 256;
 
 bool same_bdf(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b)
 {
@@ -1301,6 +1317,160 @@ KURD_t hello_body(void*)
     return KURD_t{};
 }
 
+/**
+ * H3.1：TX 压测作业体（计划 §3 H3.1 §4.1/§4.2）。
+ *
+ * 压的是**环回收**而不是 PHY：槽位泄漏、handle generation 的 ABA、批尾 DD
+ * 在高批量下是否漏唤醒。
+ *
+ * 分块契约（设计方口径，与 device_v1.cpp 的准入判据同口径）：
+ * ```
+ * 剩余 = n
+ * while 剩余 > 0:
+ *     cap  = tx_free_slots()          # 现场值，已扣掉留空槽，不再减 1
+ *     if cap == 0: 失败收尾（打印已发数），不忙等、不重试
+ *     take = min(剩余, cap)
+ *     填 take 个描述符（同一 g_frame_pa）→ send_frame_async → tx_wait_on(块尾)
+ *     剩余 -= take
+ * ```
+ * **块大小不写死**：写成常量就等于把 `tx_desc_count` 的推论当契约用。
+ * 一次 `send_frame_async` 最多 `tx_desc_count - 1` 是 free_slots 的上界推论，
+ * 由驱动检查；这里只按现场可用槽数切块，于是 1000 帧 = 255+255+255+235
+ * 四块（256 环）。
+ *
+ * 帧内容：复用 `ensure_frame_buffer()` 的 TX 测试帧（与 `e1000e tx` 同一份
+ * 内容与同一块 DMA 页）。所有描述符指向同一个 `g_frame_pa` —— 这是驱动层
+ * 零拷贝的直接体现；整轮内容不变，发送期间也无人改写它。
+ *
+ * 日志有界（8 KiB 静态环）：每 256 帧一行进度，收尾一行汇总（CI grep 用），
+ * 失败一行带 free/剩余；绝不逐帧打印。计时用现成的 ktime 微秒时钟，
+ * 不新造全局时间服务。
+ */
+KURD_t burst_body(void*)
+{
+    const job_snapshot_t snap = job_snapshot();
+    const uint32_t len = snap.len;
+    const uint32_t n   = snap.n;
+
+    job_note(klog::level::INFO, "[e1000e] burst_body: enter len=%u n=%u\n",
+             (unsigned)len, (unsigned)n);
+
+    // 与 `e1000e tx` 一致：**不**自己 probe，phase 不对就显式失败收尾。
+    if (g_dev->phase() != e1000e_device_v1_t::phase_t::tx_ready) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] burst: not ready phase=%s dev=%04x:%04x "
+                 "(run `e1000e online` first)\n",
+                 phase_name(g_dev->phase()),
+                 (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id());
+        job_finish(job_kind_t::burst, snap.id, (uint64_t)SRC_LOC());
+        return KURD_t{};
+    }
+
+    if (!ensure_frame_buffer((uint16_t)len)) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] burst: frame DMA buffer alloc failed len=%u\n",
+                 (unsigned)len);
+        job_finish(job_kind_t::burst, snap.id, (uint64_t)SRC_LOC());
+        return KURD_t{};
+    }
+
+    // 一次填满整个数组：每块都是「同一物理页 + 同一长度」的前 take 项。
+    static mac_frame_descriptors_t frames[kBurstMaxBlock];
+    for (uint32_t i = 0; i < kBurstMaxBlock; ++i) {
+        frames[i].frame_base = g_frame_pa;
+        frames[i].len        = (uint16_t)len;
+    }
+
+    const uint64_t frames0  = g_dev->stats().frames_completed;
+    const uint64_t batches0 = g_dev->stats().batches_completed;
+    const uint64_t irqs0    = g_dev->stats().tx_irqs;
+
+    const uint64_t t0_us = ktime::get_microsecond_stamp();
+    uint32_t remaining = n;
+    uint32_t done      = 0;
+    uint32_t blocks    = 0;
+    uint32_t next_progress = kBurstProgressStride;
+
+    while (remaining > 0) {
+        const uint32_t cap = g_dev->tx_free_slots();   // 已扣留空槽
+        if (cap == 0) {
+            job_note(klog::level::ERROR,
+                     "[e1000e] burst: free_slots=0 (stuck) len=%u done=%u/%u "
+                     "blocks=%u phase=%s\n",
+                     (unsigned)len, (unsigned)done, (unsigned)n,
+                     (unsigned)blocks, phase_name(g_dev->phase()));
+            job_finish(job_kind_t::burst, snap.id, (uint64_t)SRC_LOC());
+            return KURD_t{};
+        }
+
+        uint32_t take = (remaining < cap) ? remaining : cap;
+        if (take > kBurstMaxBlock)                     // 数组兜底；正常不会触发
+            take = kBurstMaxBlock;
+
+        uint64_t handle = 0;
+        const loc_code_t src = g_dev->send_frame_async(frames, (uint16_t)take, &handle);
+        if (src != 0) {
+            job_note(klog::level::ERROR,
+                     "[e1000e] burst: send rejected block=%u take=%u phase=%s "
+                     "free=%u remaining=%u done=%u/%u\n",
+                     (unsigned)(blocks + 1), (unsigned)take,
+                     phase_name(g_dev->phase()),
+                     (unsigned)g_dev->tx_free_slots(),
+                     (unsigned)remaining, (unsigned)done, (unsigned)n);
+            job_finish(job_kind_t::burst, snap.id, (uint64_t)src);
+            return KURD_t{};
+        }
+
+        const loc_code_t wrc = g_dev->tx_wait_on(handle);
+        if (wrc != 0) {
+            job_note(klog::level::ERROR,
+                     "[e1000e] burst: wait failed handle=0x%lx block=%u take=%u "
+                     "done=%u/%u phase=%s\n",
+                     (unsigned long)handle, (unsigned)(blocks + 1),
+                     (unsigned)take, (unsigned)done, (unsigned)n,
+                     phase_name(g_dev->phase()));
+            job_finish(job_kind_t::burst, snap.id, (uint64_t)wrc);
+            return KURD_t{};
+        }
+
+        done      += take;
+        remaining -= take;
+        ++blocks;
+
+        // 有界进度：跨过分段点才打一条（0/<n> 时不打，收尾行会覆盖）。
+        while (done >= next_progress && next_progress < n) {
+            job_note(klog::level::INFO,
+                     "[e1000e] burst: progress n=%u/%u blocks=%u\n",
+                     (unsigned)done, (unsigned)n, (unsigned)blocks);
+            next_progress += kBurstProgressStride;
+        }
+    }
+
+    const uint64_t dt_us = ktime::get_microsecond_stamp() - t0_us;
+    const uint64_t frames_done   = g_dev->stats().frames_completed - frames0;
+    const uint64_t batches_done  = g_dev->stats().batches_completed - batches0;
+    const uint64_t irqs         = g_dev->stats().tx_irqs - irqs0;
+    const uint64_t elapsed_ms   = dt_us / 1000ull;
+    const uint64_t fps = (dt_us != 0) ? (frames_done * 1000000ull / dt_us) : 0ull;
+
+    // CI 契约行：字段顺序/拼写固定，`batches` 用来对账 blocks（应相等）。
+    job_note(klog::level::INFO,
+             "[e1000e] burst: done len=%u n=%u blocks=%u frames=%lu/%lu "
+             "irqs=%lu elapsed_ms=%lu fps=%lu\n",
+             (unsigned)len, (unsigned)n, (unsigned)blocks,
+             (unsigned long)frames_done, (unsigned long)n,
+             (unsigned long)irqs, (unsigned long)elapsed_ms,
+             (unsigned long)fps);
+    job_note(klog::level::INFO,
+             "[e1000e] burst: batches=%lu/%lu reclaimed=%lu free_slots=%u\n",
+             (unsigned long)batches_done, (unsigned long)blocks,
+             (unsigned long)g_dev->stats().reclaimed_slots,
+             (unsigned)g_dev->tx_free_slots());
+
+    job_finish(job_kind_t::burst, snap.id, 0);
+    return KURD_t{};
+}
+
 /// `e1000e online` —— 作业启动器：参数校验 / 自动定位 + 起 kthread，立即返回。
 /// 对象生命周期留在 shell 线程（`status` / `regs` 在 pending 时可以只读地看它）；
 /// 作业体只调 `probe()`，不新建、不销毁对象 —— 否则 status 会踩到已析构的对象。
@@ -1463,6 +1633,46 @@ KURD_t do_hello(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+/// `e1000e burst <len> <n>` —— H3.1 压测作业启动器。
+/// 默认 len=64 / n=1000；len 14..1514，n 1..4096（kTxCaseMaxFrames 只给 tx/txhold，
+/// 压测有独立上限）。命令只校验参数并起 worker，立即返回。
+KURD_t do_burst(const line_t* line, exec_log_slice& out)
+{
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR, "[e1000e] burst: online first\n");
+        return fail();
+    }
+
+    uint32_t len = kBurstDefaultLen;
+    uint32_t n   = kBurstDefaultN;
+    if (line->token_count >= 3 &&
+        (!token_u32(line->tokens[2], 1514, &len) || len < 14)) {
+        len = 0;
+    }
+    if (line->token_count >= 4 &&
+        (!token_u32(line->tokens[3], kBurstMaxN, &n) || n == 0)) {
+        n = 0;
+    }
+    if (len < 14 || len > 1514 || n == 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] burst: bad args (len 14..1514, n 1..%u)\n",
+                  (unsigned)kBurstMaxN);
+        return fail();
+    }
+
+    if (refuse_if_job_busy(out, "burst"))
+        return fail();
+
+    uint32_t id = 0;
+    if (!job_launch(job_kind_t::burst, burst_body, len, n, &id, out))
+        return fail();
+
+    out.print(klog::level::INFO,
+              "[e1000e] job: start id=%u kind=burst len=%u n=%u\n",
+              (unsigned)id, (unsigned)len, (unsigned)n);
+    return KURD_t{};
+}
+
 /// 收割作业日志：库存在静态环里的「未读」行，逐行倒进本命令切片。
 /// 每行先拷到 ≤160 B 栈缓冲，**锁外**打印（环锁只在 pop 期间持有）。
 void drain_job_log(exec_log_slice& out)
@@ -1524,7 +1734,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
                   "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
                   "phyrd <page> <reg> | phywr <page> <reg> <value> | "
                   "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-                  "status | jobs | regs\n");
+                  "burst <len> <n> | status | jobs | regs\n");
         return fail();
     }
 
@@ -1544,6 +1754,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_tx(line, out, true);
     if (tok_is(line->tokens[1], "hello"))
         return do_hello(line, out);
+    if (tok_is(line->tokens[1], "burst"))
+        return do_burst(line, out);
     if (tok_is(line->tokens[1], "status"))
         return do_status(out);
     if (tok_is(line->tokens[1], "jobs"))
@@ -1560,7 +1772,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
               "(online / offline / phy / phyrd / phywr / tx / txhold / hello / "
-              "status / jobs / regs)\n");
+              "burst / status / jobs / regs)\n");
     return KURD_t{};
 }
 
@@ -1569,7 +1781,7 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
      "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
      "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-     "status | jobs | regs",
+     "burst <len> <n> | status | jobs | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 
