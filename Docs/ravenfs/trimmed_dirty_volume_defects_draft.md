@@ -16,6 +16,7 @@
 | **D2** | `ravenfs` god / `rfs_admin` | 删除后 dentry B+tree **不收缩**（子目录尤甚）：根内部节点只剩 1 孩子 | audit 直接 `btree_bad=1`，基线不干净 |
 | **D3** | `rfs_trimmed` | inode 数据面映射树硬限 4096 条 extent | 真实脏卷（4,949 条）**挂载失败 `RC_ERR_STATE`** |
 | **D4** | `rfs_trimmed` | `data_start_` 把可分配区钉在物理尾部（fr 区尾 + inode 平面物理上界） | 卷上 9.4 GiB 空闲，驱动只认 **16.2 MiB** |
+| **D5** | `rfs_trimmed` | inode 写穿 + fr/块位图只在 `meta_sync` 落盘 → 掉电后盘上仍把活 inode/块标空闲 | 下次挂载再分配会覆盖活 inode（实测踩坏 `sparrowOS_logs/`） |
 
 D1/D2 属于 **rfs_admin / god**；D3/D4 属于 **trimmed 驱动**。四者都必须在
 “脏卷压测”继续之前修掉，否则测试跑的不是数据面，而是挂载闸门。
@@ -355,6 +356,78 @@ if (ds < m->g.root_dentry_blk + 2) ds = m->g.root_dentry_blk + 2;
   extent 数应为千级；写入后 `audit` 无新增 bad；
 - 回归：W2/W5/W6/W7.5 宿主套件、64 MiB 单窗卷、`m1/m2` 黑盒全 PASS；
 - 失败路径：卷真满时仍返回 `RC_ERR_NO_BLOCK`，且不越界写位图区/结构区。
+
+---
+
+## 5A. D5 —— 掉电后 fr / 块位图落后 → 二次分配覆盖活元数据（2026-11-26 修复）
+
+### 5A.1 现象
+
+kernel 日志卷（`rfs_trimmed`）在第二次启动时自动挂载失败：
+
+```
+log status: state=IO_ERROR reason=file_open detail=STATE
+```
+
+用 audit 看同一份卷：
+
+```
+[AUDIT][UNPROT_INO] inode 1 可达但位图未亮
+[AUDIT][UNPROT_INO] inode 2 可达但位图未亮
+[AUDIT][UNPROT_BLK] 块区间 [68, +2) 没有被保护
+```
+
+`fr` 快照仍是 `base=1 len=1023`（inode 1..1023 全空闲），但
+`/sparrowOS_logs`（ino 1，DIR）与其中的日志文件（ino 2）都还在。
+
+### 5A.2 根因
+
+- inode 写入（`inode_write` → `write_piece_dma`）是**即时写穿**；
+- inode 空闲集（fr）与块位图只在 `meta_sync()`（`log flush` / `reset` /
+  umount）落盘；
+- 掉电/强杀 → 盘面 fr 仍把本会话分配的 inode 标空闲。下一次挂载的
+  `dentry_create` 走 `alloc_inode` 拿到 **ino 1（目录本身）**，把目录 inode
+  覆盖成 REGULAR（目录的 size++ 也写进这个错 inode，于是 size=1）；
+  `open_log_file` 看到 size=1 触发换 salt 重试，第二次 `resolve_dir` 发现
+  ino 1 已不是目录 → `RC_ERR_STATE`。
+- 同一根因也适用于**块位图**：崩溃会话分配的 dentry 节点块（上例块 68）
+  在盘面仍标空闲，恢复后新建文件的数据块分配会把它踩掉。
+
+复现要点：任一次 `--log-dev` 跑完直接 kill QEMU（没有 `reset`），把这次
+overlay 转成 raw 再挂载一次即可稳定复现。
+
+### 5A.3 修复（设计方 2026-11-26 拍板：挂载时按可达集重建 fr）
+
+- `mount::write_lifecycle(true)` 在墙钟判断之前记录
+  `unclean_prev_ = max(latest_mount, latest_syn) > latest_umount`；
+- kernel 日志卷挂载后调 `ravenfs_entity_t::recover_dirty_inode_free_set()`：
+  - `dentry_for_each_entry()` DFS 全部目录树（不解析名字，长名目录也能走），
+    同时用 `mount::blk_mark_used()` 把每个 dentry 节点块重新钉成 used；
+  - `fr_allocator::rebuild_from_used()` 以可达 inode 位图重建空闲区间；
+  - `fr_allocator::sync()` **原地**重写快照 + 位图 + SB。
+- **不分配任何新块**：空闲区间装不进旧快照区（需要换区）→
+  `RC_ERR_NOT_SUPPORTED`，拒绝挂载，交宿主重建；绝不在掉电后的旧位图上换区。
+- init / panic 不调用：panic 现场不做全树遍历（R6 语义不变）。
+
+### 5A.4 边界与残留风险
+
+- 恢复只保证**命名空间结构**（目录树、inode）不被覆盖；旧日志文件的**数据块**
+  仍可能被新分配复用（设计已接受"崩溃后数据可能被覆盖"）。结构面
+  `btree_bad/inode_bad` 在恢复后保持 0。
+- 每次非正常结束后的**下一跳**都会再做一次恢复；被 kill 的那次会话最后创建的
+  文件 inode 仍会短暂出现在"可达 ∧ fr 空闲"集合里（下次挂载修复）。
+- 超大卷（> 8M inode）、目录树 > 20000 节点、目录嵌套 > 64 层：拒绝恢复
+  （`RC_ERR_NOT_SUPPORTED`），由宿主 fsck / 重建处理。
+- 块位图仍需在下次 `meta_sync` 时落盘；恢复过程本身已把 dentry 节点块写进
+  常驻位图并随 `sync()` 落盘。
+
+### 5A.5 验收
+
+- 第一跳（干净卷）：挂载 READY，日志文件正常；
+- 第二跳（上一跳被 kill，unclean）：`state=READY`，目录树 `btree_bad=0`，
+  历史日志文件仍在；
+- 连续多次 kill → 重启：每跳 READY，目录树结构不退化（inode 号单调增长）；
+- 宿主回归：`ravenfs_trimmed_selftest <fresh64MiB.img> w75` PASS。
 
 ---
 

@@ -1,4 +1,4 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.9：commit / 复位 / kglog / 环锁整改）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.10：commit / 复位 / kglog / 环锁整改 / 脏卷恢复）
 
 > 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘；
 > v7.2 按设计方 2026-11-07 六条拍板收口：单键启用 / 一 boot 一文件 / 只 reset 卸载 /
@@ -11,7 +11,9 @@
 > v7.8 按设计方 2026-11-26 拍板新增 `kglog -t` 文本快照：-t 语法 / 硬编码落点 /
 > 不写 .bin / 锁内拷贝瞬时快照 / 复用 ringtext 走链并放宽同步窗口。
 > salt 由 init 生成并冻结的管线**本节不定义**，单独拍板；
-> v7.9 记录同一日锁纪律整改落地：环锁归环、write_record 原子写、kglog 锁内快照）
+> v7.9 记录同一日锁纪律整改落地：环锁归环、write_record 原子写、kglog 锁内快照；
+> v7.10 记录 2026-11-26 脏卷恢复落地：kernel 日志卷上次会话非正常结束时，挂载后
+> 按 dentry 可达集重建 inode 空闲集并重钉目录树节点块；恢复失败拒绝挂载）
 > 定位：**直接移植 `src/init/ravenfs` 裁剪核心**，kshell 线程单线程独占 FS。
 > 双卷隔离：kernel 日志卷与 init/panic 卷物理分离；kernel 永不写 panic 卷。
 > **无卷可退**：日志卷缺失 / 设备不在 / 挂载失败都是**正常降级状态**，不是错误假设。
@@ -617,6 +619,16 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 
 - kshell_log 文件可能停在"旧 inode + 已写但未认领的块"；只影响 kernel 日志卷。
 - panic.elf 不碰这块卷；strict mount 自己的 init/panic 卷，做全量内存转储。
+- **下次挂载自动恢复（v7.10）**：`mount::write_lifecycle(true)` 判定上次会话
+  缺干净收据（`max(latest_mount, latest_syn) > latest_umount`）时，kernel 日志卷
+  在 mount 后调 `recover_dirty_inode_free_set()`：
+  - DFS dentry 可达集（不解析名字）→ 重建 inode 空闲集 fr；
+  - 同时把遍历到的 dentry 节点块重新钉成 used（块位图同样会落后）；
+  - 原地重写 fr 快照 + 位图 + SB，**不分配新块**；装不下就拒绝挂载。
+  - 目的：避免下一次 `alloc_inode` 把 `sparrowOS_logs/` 目录 inode 再发一次
+    （实测会覆盖成 REGULAR，随后 `file_open` 报 `RC_ERR_STATE`）。
+- 恢复只保结构：旧日志文件的**数据块**仍可能被新分配复用（崩溃后数据可丢，
+  结构不坏）；init / panic 不做这次 DFS。
 - 宿主取回 kernel 日志卷：只读读已提交部分；必要时重建。
 - 未落盘的 kshell 记录仍在内存里，随 panic 全量内存转储一起保存。
 
@@ -698,7 +710,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | R3 | 单条记录超过环容量 | 生产端拆分；或拒绝并报错（P3） |
 | R4 | drain 失败后环满 | 停止新记录并报错；不覆盖未落盘数据 |
 | R5 | 运行期 extent 树 / 位图窗口写入 | 只影响 kernel 日志卷；必要时限制 direct-only |
-| R6 | kernel 日志卷崩溃变脏 | 不影响 panic；宿主只读或重建 |
+| R6 | kernel 日志卷崩溃变脏 | 不影响 panic；挂载时按可达集重建 fr + 重钉目录树节点块（§7.4，v7.10）；恢复不了才拒绝挂载 + 宿主重建 |
 | R7 | 配置误指 init / panic 卷 | KR-03 硬拒绝（`REFUSED_SHARED_VOLUME`），配置层先判 + SB 复查双闸；§2.7 |
 | R8 | kglog 快照尾部 / 撕裂 | 已消除（2026-11-26）：`.bin` 与 `-t` 都走 `snapshot_valid()` 锁内拷贝，锁外渲染/落盘；代价是一次 ≤2 MiB memcpy 的 IF=0 窗口 + 2 MiB 暂存 BSS |
 | R9 | 关机路径分散 | 统一收尾钩子 / 关机命令内显式调用 |
