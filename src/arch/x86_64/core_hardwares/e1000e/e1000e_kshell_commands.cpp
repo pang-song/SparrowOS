@@ -411,6 +411,68 @@ constexpr uint32_t kBurstProgressStride = 256;   // 每累计这么多帧打一�
 /// 单块的描述符数组容量。正常 take <= tx_desc_count-1（255，free_slots 上界）；
 /// 取 256 = tx_desc_count 只是数组兜底，`take` 仍会被 clamp（不改变提交语义）。
 constexpr uint32_t kBurstMaxBlock = 256;
+/// 单帧最大长度（不含 FCS），与 `e1000e burst` 的命令参数上界一致。
+constexpr uint32_t kBurstMaxLen   = 1514;
+/// burst 专用 DMA 区：每帧独立地址，stride = len，总字节 = 256 × 1514 ≈ 379 KiB。
+constexpr uint64_t kBurstBufferBytes =
+    (uint64_t)kBurstMaxBlock * (uint64_t)kBurstMaxLen;
+
+// ── H3.1.1 burst 专用帧缓冲（每帧独立物理地址）────────────────────────
+//
+// 为什么不再复用 `g_frame_pa`：H3.1 实机里一批 255 个描述符全指向同一块缓冲，
+// 批内帧逐字节相同，对端 pcap 少 1 帧时无法归因到具体帧（报告
+// `../real_mechain_test/logs/20261126-2128_pslaptop_h31_burst.md` §3）。
+// 这里按 `burst_pa + i * len` 给每帧独立地址，并在 payload 前 4 B 写大端 seq。
+// tx / hello 的 `g_frame_pa` 不动，两套缓冲互不影响。
+phyaddr_t g_burst_pa = 0;
+uint8_t*  g_burst_va = nullptr;
+uint64_t  g_burst_bytes = 0;
+
+bool ensure_burst_buffer()
+{
+    if (g_burst_pa != 0)
+        return true;
+
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+    params.align_log2 = 12;
+    KURD_t kurd{};
+    g_burst_pa = FreePagesAllocator::alloc(
+        kBurstBufferBytes, params, page_state_t::kernel_pinned, kurd);
+    if (g_burst_pa == 0 || g_burst_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd)) {
+        g_burst_pa = 0;
+        return false;
+    }
+    g_burst_va = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(g_burst_pa)));
+    g_burst_bytes = kBurstBufferBytes;
+    __builtin_memset(g_burst_va, 0, g_burst_bytes);
+    return true;
+}
+
+/// 写第 `slot` 帧的固定部分：14 B 头 + 偏移 18..len-1 的图案。
+/// seq 由调用方按块覆盖（`write_burst_seq`），这样每块只改 4 B。
+void init_burst_frame(uint32_t slot, uint32_t len)
+{
+    uint8_t* f = g_burst_va + (uint64_t)slot * (uint64_t)len;
+    for (uint32_t i = 0; i < 6; ++i)
+        f[i] = 0xFF;                         // dst：广播
+    f[6] = 0x02; f[7] = 0x00; f[8] = 0x5E;
+    f[9] = 0x00; f[10] = 0x53; f[11] = 0x01; // src：本地管理地址
+    f[12] = 0x88; f[13] = 0xB5;              // ethertype：与 tx 测试帧一致
+    for (uint32_t i = 14; i < len; ++i)
+        f[i] = (uint8_t)(0x40 + (i & 0x3F));
+}
+
+/// 偏移 14..17 = 大端 32 位 seq（需 len >= 18）。
+void write_burst_seq(uint32_t slot, uint32_t len, uint32_t seq)
+{
+    uint8_t* f = g_burst_va + (uint64_t)slot * (uint64_t)len;
+    f[14] = (uint8_t)(seq >> 24);
+    f[15] = (uint8_t)(seq >> 16);
+    f[16] = (uint8_t)(seq >> 8);
+    f[17] = (uint8_t)seq;
+}
 
 bool same_bdf(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b)
 {
@@ -1330,7 +1392,7 @@ KURD_t hello_body(void*)
  *     cap  = tx_free_slots()          # 现场值，已扣掉留空槽，不再减 1
  *     if cap == 0: 失败收尾（打印已发数），不忙等、不重试
  *     take = min(剩余, cap)
- *     填 take 个描述符（同一 g_frame_pa）→ send_frame_async → tx_wait_on(块尾)
+ *     填 take 个描述符（burst_pa + i*len，每帧独立）→ send_frame_async → tx_wait_on(块尾)
  *     剩余 -= take
  * ```
  * **块大小不写死**：写成常量就等于把 `tx_desc_count` 的推论当契约用。
@@ -1338,9 +1400,13 @@ KURD_t hello_body(void*)
  * 由驱动检查；这里只按现场可用槽数切块，于是 1000 帧 = 255+255+255+235
  * 四块（256 环）。
  *
- * 帧内容：复用 `ensure_frame_buffer()` 的 TX 测试帧（与 `e1000e tx` 同一份
- * 内容与同一块 DMA 页）。所有描述符指向同一个 `g_frame_pa` —— 这是驱动层
- * 零拷贝的直接体现；整轮内容不变，发送期间也无人改写它。
+ * 帧内容（H3.1.1）：14 B 头与 `e1000e tx` 一致；偏移 14..17 = 大端 32 位 seq，
+ * 每轮从 1 开始（块内接续全局帧号）；偏移 18..len-1 保持 `0x40 + (i & 0x3F)`
+ * 图案。len < 18 时 seq 放不下，该组降级为不带 seq（日志 `seq=off`）。
+ * 每帧物理地址 = `burst_pa + i * len`，**不再让一批描述符指向同一地址**，
+ * 便于对端 pcap 逐帧归因（H3.1 实机 1500B 组丢 1 帧无法定位）。
+ * 缓冲一次性分配 `kBurstMaxBlock × kBurstMaxLen`（≈379 KiB），与 tx / hello
+ * 的 `g_frame_pa` 互不影响。
  *
  * 日志有界（8 KiB 静态环）：每 256 帧一行进度，收尾一行汇总（CI grep 用），
  * 失败一行带 free/剩余；绝不逐帧打印。计时用现成的 ktime 微秒时钟，
@@ -1351,9 +1417,11 @@ KURD_t burst_body(void*)
     const job_snapshot_t snap = job_snapshot();
     const uint32_t len = snap.len;
     const uint32_t n   = snap.n;
+    // seq 放在 payload 前 4 B（偏移 14..17），len < 18 放不下 → 该组不带 seq。
+    const bool seq_on  = (len >= 18);
 
-    job_note(klog::level::INFO, "[e1000e] burst_body: enter len=%u n=%u\n",
-             (unsigned)len, (unsigned)n);
+    job_note(klog::level::INFO, "[e1000e] burst_body: enter len=%u n=%u seq=%s\n",
+             (unsigned)len, (unsigned)n, seq_on ? "on" : "off");
 
     // 与 `e1000e tx` 一致：**不**自己 probe，phase 不对就显式失败收尾。
     if (g_dev->phase() != e1000e_device_v1_t::phase_t::tx_ready) {
@@ -1366,20 +1434,17 @@ KURD_t burst_body(void*)
         return KURD_t{};
     }
 
-    if (!ensure_frame_buffer((uint16_t)len)) {
+    if (!ensure_burst_buffer()) {
         job_note(klog::level::ERROR,
                  "[e1000e] burst: frame DMA buffer alloc failed len=%u\n",
                  (unsigned)len);
         job_finish(job_kind_t::burst, snap.id, (uint64_t)SRC_LOC());
         return KURD_t{};
     }
+    for (uint32_t i = 0; i < kBurstMaxBlock; ++i)
+        init_burst_frame(i, len);
 
-    // 一次填满整个数组：每块都是「同一物理页 + 同一长度」的前 take 项。
     static mac_frame_descriptors_t frames[kBurstMaxBlock];
-    for (uint32_t i = 0; i < kBurstMaxBlock; ++i) {
-        frames[i].frame_base = g_frame_pa;
-        frames[i].len        = (uint16_t)len;
-    }
 
     const uint64_t frames0  = g_dev->stats().frames_completed;
     const uint64_t batches0 = g_dev->stats().batches_completed;
@@ -1406,6 +1471,14 @@ KURD_t burst_body(void*)
         uint32_t take = (remaining < cap) ? remaining : cap;
         if (take > kBurstMaxBlock)                     // 数组兜底；正常不会触发
             take = kBurstMaxBlock;
+
+        // 每帧独立物理地址（burst_pa + i*len）；块内 seq 接续全局计数。
+        for (uint32_t i = 0; i < take; ++i) {
+            frames[i].frame_base = g_burst_pa + (phyaddr_t)((uint64_t)i * (uint64_t)len);
+            frames[i].len        = (uint16_t)len;
+            if (seq_on)
+                write_burst_seq(i, len, done + i + 1);
+        }
 
         uint64_t handle = 0;
         const loc_code_t src = g_dev->send_frame_async(frames, (uint16_t)take, &handle);
@@ -1466,6 +1539,14 @@ KURD_t burst_body(void*)
              (unsigned long)batches_done, (unsigned long)blocks,
              (unsigned long)g_dev->stats().reclaimed_slots,
              (unsigned)g_dev->tx_free_slots());
+    if (seq_on)
+        job_note(klog::level::INFO,
+                 "[e1000e] burst: seq=1..%u stride=%u\n",
+                 (unsigned)n, (unsigned)len);
+    else
+        job_note(klog::level::INFO,
+                 "[e1000e] burst: seq=off stride=%u\n",
+                 (unsigned)len);
 
     job_finish(job_kind_t::burst, snap.id, 0);
     return KURD_t{};
