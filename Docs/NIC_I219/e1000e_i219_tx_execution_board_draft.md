@@ -19,7 +19,7 @@
 | H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | ⚠ 仍 10M | **完成（未达 1000M）** | `6d9f5a5` |
 | H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | ⚠ 仍 10M（stat1000=0 误判） | **完成（未达 1000M）** | `4995bc1` |
 | H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | ⚠ 20s 仍 10M（1G 我方未见） | **完成（未达 1000M，1G 另开）** | `5433f76` |
-| H3 | hello 帧（25B/0x88B5）+ 日志契约 + 脚本 + 实机闭环 | 进行中 | — | **必须** | **执行中** | — |
+| H3 | hello 帧（25B/0x88B5）+ 日志契约 + 脚本 + 实机闭环 | ✅ | ✅ 3 条 sent / 正则全匹配 | **待上机** | **代码完成，等实机** | `b5e154d` + `61769f5` |
 | H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | 待办 | — | 待定 | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -306,3 +306,31 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
   MAC STATUS）+ EMI `I82577_MSE_THRESHOLD(0x0887)` + `I82577_CFG(22)`。
 - 报告：`real_mechain_test/logs/20261126-2101_pslaptop_h2d1.md`、
   `real_mechain_test/logs/20261126-2038_pslaptop_h2d1_panic.md`。
+---
+
+## 17. H3 代码完成与上机卡（hello 25B / 0x88B5）
+
+**代码**：`b5e154d`（TIPG 按家族分流）+ `61769f5`（hello）。
+TCG：`status=OK`，`controller ready, src MAC 52:54:00:12:34:56`，
+3 条 `tx_hello: sent 25B ... payload="Hello,World" ... frames_sent=1, cycle 1/3..3/3`，
+`batches 5/5`、`frames 10/10`、`reclaimed=10`、`free_slots` 回收回 255。
+LpVice 侧三条正则（`RE_SENT`/`RE_READY`/`RE_CYCLE`）当场验证全匹配，
+`len == 14 + len("Hello,World") == 25`。
+
+- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- **先武装接收端**（先武装、后冷启动）：LpVice 上
+  `spdb-hello-arm`（3 帧 / 900 s）或常驻 `install_spdb_rx.sh`。
+- 启动后看：
+  - `controller ready, src MAC <RAR0>`；
+  - `hello: link state=up speed=10 fd=1`（10M 不影响 hello 验收）；
+  - 3 条 `tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=<RAR0> ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle N/3)`；
+  - `job: done id=4 kind=hello rc=0`。
+- 对账：`spdb-hello-recv --replay <pcap> --log <kshell_log>` 期望
+  src/payload/长度/ethertype 四项全 PASS；线上帧 60B（PSP 补齐），
+  25B 前缀逐字节为契约。
+- 观测项（不阻塞）：TCG 的 `irq:` 行出现 `unhandled=5`（每次 TX 完成
+  带一个非 TXDW 的 ICR 位，被 `IMC` 摘掉）。实机要盯这一项是否为 0；
+  若实机也出现，说明有 LSC/其它原因被永久 mask，需在 ISR 日志里补
+  `unhandled_mask=0x%08x` 再定性（另立小跳，不塞进 H3）。
+- `TIPG` 现在 PCH 不再整写：实机应保持 `IPGR2=9`（`e1000e regs` 可验），
+  82574 仍是 `0x00602008`。
