@@ -290,6 +290,48 @@ uint64_t fr_allocator::snapshot_blocks(uint64_t count)
     return blocks;
 }
 
+int fr_allocator::rebuild_from_used(const uint8_t* used, uint64_t total)
+{
+    if (m_ == nullptr || !loaded_ || used == nullptr) return RC_ERR_STATE;
+    if (total == 0 || total > m_->inode_count()) return RC_ERR_STATE;
+
+    /* 失败出口：把半成品清干净，且 dirty_ 保持 false —— mount::shutdown 的
+     * fr 兜底 sync 就不会把这份残缺账写回盘面（宁可挂载失败，也不写坏 fr）。 */
+    auto abort_clean = [this]() {
+        size_.clear();
+        pos_.clear();
+        entry_count_ = 0;
+        fr_free_     = 0;
+        dirty_       = false;
+    };
+
+    size_.clear();
+    pos_.clear();
+    entry_count_ = 0;
+    fr_free_     = 0;
+
+    uint64_t i = 1;                       /* root(0) 永不出现在空闲集 */
+    while (i < total) {
+        if (used[i >> 3] & (uint8_t)(1u << (i & 7))) { ++i; continue; }
+        const uint64_t start = i;
+        while (i < total && (used[i >> 3] & (uint8_t)(1u << (i & 7))) == 0) ++i;
+        if (!insert_both(start, i - start)) { abort_clean(); return RC_ERR_STATE; }
+        fr_free_ += (i - start);
+    }
+
+    /* 就地重写的前提：新条目数装得进当前快照区。装不下就必须换区，而此刻
+     * 块位图仍是掉电前的旧账 —— 换区可能踩到已分配块。拒绝（交给宿主重建）。 */
+    if (snapshot_blocks(entry_count_) > region_blocks_) {
+        abort_clean();
+        return RC_ERR_NOT_SUPPORTED;
+    }
+
+    /* sync() 的换区判据是 (count != capacity_)：令二者相等 → 原地重写。 */
+    capacity_ = entry_count_;
+    dirty_    = true;
+    return RC_OK;
+}
+
 int fr_allocator::write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint64_t count)
 {
     if (base == 0 || blocks == 0) return RC_ERR_STATE;

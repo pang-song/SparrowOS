@@ -165,6 +165,25 @@ public:
     /// 释放单个 inode 槽：幂等、邻接不合并、idx0 与越界忽略（god free_inode 语义）。
     int free_inode(uint64_t inum);
 
+    /**
+     * 崩溃恢复：用「已用 inode 位图」重建内存态空闲集。
+     *
+     * 背景（2026-11-26）：inode 写入是即时写穿，而 fr 快照只在 meta_sync 落盘；
+     * 掉电后盘上 fr 会把已分配的 inode 仍当空闲 —— 下次挂载再分配就会覆盖
+     * 活 inode（实测把 `sparrowOS_logs/` 目录本身覆盖成普通文件）。本函数按
+     * 调用方算出的可达集（bit=1 = used，覆盖 [0, total)）重建空闲区间。
+     *
+     * 只在**已经确认上次会话非正常结束**时由 mount::reconcile_inode_free_set
+     * 调用；重建后在原快照区就地重写（容量不足 → RC_ERR_NOT_SUPPORTED，
+     * 绝不从脏位图分配新块），再交由调用方 sync()。
+     *
+     * @param used   已用位图（小端位序：used[i>>3] & (1<<(i&7))）
+     * @param total  inode 总数（含 root 0）
+     * @return RC_OK / RC_ERR_STATE（参数/未装载/OOM，失败后 dirty_ 保持 false）/
+     *         RC_ERR_NOT_SUPPORTED（空闲区间数超出当前快照区容量）
+     */
+    int rebuild_from_used(const uint8_t* used, uint64_t total);
+
     /// 该 inode 当前是否空闲（god fr_contains：upper_bound 的前驱覆盖判定）。
     bool contains(uint64_t inum) const;
 

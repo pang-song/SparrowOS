@@ -21,6 +21,7 @@
  * 参考实现只读参考（ravenfs/juvenile_god），本文件不复用其类与容器。
  */
 #include "init/ravenfs/rfs_internal.h"
+#include "init/ravenfs/rfs_dentry.h"   /* reconcile_inode_free_set 的全树枚举 */
 
 namespace rfs {
 
@@ -80,6 +81,20 @@ bool mount::write_lifecycle(bool is_mount)
     wall_clock_point_t now{};
     rfs_time_now(env, &now);
     const uint64_t t = now.posix_s;
+
+    /* 上次会话是否缺收据：max(latest_mount, latest_syn) > latest_umount。
+     * latest_mount 也参与判据，覆盖"挂载后、首次落盘前就掉电"的会话
+     * （此时 latest_syn 还停在上一次干净值）。
+     * **与墙钟无关**：即使本次没有墙钟、收据写不了，调用方仍需要知道盘上的
+     * fr 是否可能落后于 inode 写入（见 mount::reconcile_inode_free_set）。 */
+    if (is_mount) {
+        const uint64_t prev_mount = disk->latest_mount_time;
+        const uint64_t prev_syn   = disk->latest_syn_time;
+        const uint64_t prev_umount = disk->latest_umount_time;
+        unclean_prev_ = (prev_mount != 0) &&
+                        ((prev_mount > prev_umount) || (prev_syn > prev_umount));
+    }
+
     if (t == 0) {
         rfs_log(env, LOG_LEVEL_WARNING,
                 "ravenfs: lifecycle %s skipped (no wall clock)",
@@ -88,16 +103,7 @@ bool mount::write_lifecycle(bool is_mount)
     }
 
     if (is_mount) {
-        /* 上次会话是否缺收据：max(latest_mount, latest_syn) > latest_umount。
-         * latest_mount 也参与判据，覆盖"挂载后、首次落盘前就掉电"的会话
-         * （此时 latest_syn 还停在上一次干净值）。 */
-        const uint64_t prev_mount = disk->latest_mount_time;
-        const uint64_t prev_syn   = disk->latest_syn_time;
-        const uint64_t prev_umount = disk->latest_umount_time;
-        if (prev_mount != 0 &&
-            ((prev_mount > prev_umount) || (prev_syn > prev_umount))) {
-            ++disk->abnormal_shutdown_counts;
-        }
+        if (unclean_prev_) ++disk->abnormal_shutdown_counts;
         disk->latest_mount_time = t;
         ++disk->system_mount_counter;
         mount_start_s = t;
@@ -292,6 +298,34 @@ bool mount::blk_test(uint64_t blk) const
     return blocks_.test_block(blk);
 }
 
+int mount::blk_mark_used(uint64_t base, uint64_t count)
+{
+    if (count == 0) return RC_ERR_STATE;
+    if (base > data_end_ || count > data_end_ - base) return RC_ERR_STATE;
+
+    /* [0, meta_floor_) = 不可搬迁结构区（块 0 的 SB 区；mkfs 的根 dentry 叶
+     * 就可能落在块 0）。这一段本来就不由数据区分配器发放，无需也不允许在此
+     * 重钉；整段落在里面 = 已经受保护，直接成功。 */
+    if (base < meta_floor_) {
+        const uint64_t skip = meta_floor_ - base;
+        if (skip >= count) return RC_OK;
+        base += skip;
+        count -= skip;
+    }
+
+    /* 逐块占：已 used 的块 occupy_soft 返回 NO_BLOCK（幂等跳过），free 的块
+     * 就地占住（它会同时维护块树与片内位图）。恢复路径低频、块数量级小，
+     * 不做区间批量化。 */
+    for (uint64_t i = 0; i < count; ++i) {
+        if (blocks_.test_block(base + i)) continue;
+        uint64_t rest = 0;
+        const int rc = blocks_.occupy_soft(base + i, 1, &rest);
+        if (rc != RC_OK || rest != 0) return RC_ERR_STATE;
+    }
+    bitmap_set(bitmap_, base, count, true);
+    return RC_OK;
+}
+
 int mount::blk_bitmap_flush()
 {
     if (bitmap_ == nullptr || g.bitmap_blocks == 0) return RC_ERR_STATE;
@@ -344,6 +378,7 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
     shutdown();
 
     env = env_in;
+    unclean_prev_ = false;          /* 每次 boot 重新判定，不复用上一轮结论 */
     pending_.set_heap(heap());
 
     /* 统一失败出口：先回滚（释放 scratch / 分配器），再落错误码 */
@@ -702,6 +737,121 @@ int mount::alloc_inode(uint64_t* ino)
     if (rc != RC_OK) return rc;
 
     return fr_alloc_.alloc(1, ino);
+}
+
+/* ════════════════════════════════════════════════════════════════
+ * 崩溃恢复：按可达集重建 inode 空闲集（fr）
+ *
+ * 为什么要它：inode_write 是即时写穿，fr 快照只在 meta_sync 落盘。掉电后
+ * 盘上 fr 仍把本会话分配过的 inode 标成空闲 —— 下次挂载的 dentry_create /
+ * dentry_mkdir 会把它们再发一次。实测后果：`sparrowOS_logs/` 目录（ino 1）
+ * 被覆盖成 REGULAR，随后的 open 在 resolve_dir 里报 RC_ERR_STATE。
+ *
+ * 做法：DFS 全部目录树（dentry_for_each_entry，只读、不解析名字）得到可达
+ * inode 位图，交给 fr_allocator::rebuild_from_used 重建空闲区间，再 sync()
+ * 就地重写快照 / 位图 / SB。**不分配任何新块**（见 rebuild_from_used）。
+ *
+ * 边界：超大卷（> 8M inode）、树超过 20000 节点、目录嵌套过深、空闲区间装
+ * 不进旧快照区 —— 一律 RC_ERR_NOT_SUPPORTED，交由宿主 fsck / 重建处理，
+ * 绝不在脏位图上猜。
+ * ════════════════════════════════════════════════════════════════ */
+namespace {
+
+constexpr uint32_t kRecoverMaxDirDepth = 64;   ///< 目录嵌套上限（防御环/恶意深树）
+
+struct reach_ctx {
+    mount*   m;
+    uint8_t* used;      ///< 位图：bit=1 = 可达（已用）
+    uint32_t depth;     ///< 已下钻的目录层数
+};
+
+int expand_dir(reach_ctx& c, uint64_t dir_ino);
+
+/// 目录树节点 = 2 个 FS_block（与 rfs_dentry.cpp 的 dentry_node_blocks 同口径）
+constexpr uint64_t kRecoverDentryNodeBlocks = 2;
+
+/// 遍历中读到的每个 dentry 节点块 → 重新钉成 used（块位图在掉电后可能漏标，
+/// 不钉住就会被本次会话的新分配踩掉；实测症状 = 目录树根块魔数被覆盖）。
+int reach_mark_node(void* p, uint64_t blk)
+{
+    auto* c = static_cast<reach_ctx*>(p);
+    return c->m->blk_mark_used(blk, kRecoverDentryNodeBlocks);
+}
+
+int reach_visit(void* p, uint64_t ino)
+{
+    auto* c = static_cast<reach_ctx*>(p);
+    uint8_t& slot = c->used[ino >> 3];
+    const uint8_t mask = (uint8_t)(1u << (ino & 7));
+    const bool first = (slot & mask) == 0;
+    slot |= mask;
+    if (!first) return RC_OK;      /* 已访问：不重复下钻（防环 / 多父） */
+
+    raven_Inode_t in{};
+    if (!inode_read(*c->m, ino, &in)) return RC_ERR_IO;
+    if (RFS_INO1_GET_TYPE(in.word1) != INODE_TYPE_DIR) return RC_OK;
+
+    if (c->depth + 1 > kRecoverMaxDirDepth) return RC_ERR_NOT_SUPPORTED;
+    reach_ctx sub{c->m, c->used, c->depth + 1};
+    return expand_dir(sub, ino);
+}
+
+int expand_dir(reach_ctx& c, uint64_t dir_ino)
+{
+    raven_Inode_t in{};
+    if (!inode_read(*c.m, dir_ino, &in)) return RC_ERR_IO;
+    if (RFS_INO1_GET_TYPE(in.word1) != INODE_TYPE_DIR) return RC_ERR_STATE;
+    if (in.data_root == PTR_INVALID) return RC_ERR_STATE;
+    return dentry_for_each_entry(*c.m, in.data_root, reach_visit,
+                                 reach_mark_node, &c);
+}
+
+} // namespace
+
+int mount::reconcile_inode_free_set()
+{
+    if (!mounted) return RC_ERR_STATE;
+
+    const uint64_t total = inode_count();
+    if (total == 0) return RC_ERR_STATE;
+    const uint64_t bytes = (total + 7) / 8;
+    /* 恢复用位图上限 1 MiB（= 8M inode）。恢复是崩溃后的低频路径，但不是
+     * 无界分配：超大卷留给宿主工具，内核不在这里摊一张巨型位图。 */
+    if (bytes == 0 || bytes > (1ull << 20)) return RC_ERR_NOT_SUPPORTED;
+
+    const heap_env_t* h = heap();
+    uint8_t* used = static_cast<uint8_t*>(rfs_heap_alloc(h, bytes));
+    if (used == nullptr) return RC_ERR_STATE;
+    __builtin_memset(used, 0, bytes);
+
+    used[0] |= 1u;                     /* root 恒为已用 */
+
+    reach_ctx c{this, used, 0};
+    int rc = expand_dir(c, RFS_ROOT_INODE_IDX);
+    if (rc == RC_OK) rc = fr_alloc_.rebuild_from_used(used, total);
+    rfs_heap_free(h, used);
+
+    if (rc != RC_OK) {
+        rfs_log(env, LOG_LEVEL_ERROR,
+                "ravenfs: inode fr reconcile failed rc=%d (volume stays dirty)",
+                rc);
+        return rc;
+    }
+
+    /* 原地写快照 + 位图（未变）+ SB；不换区、不分配。 */
+    rc = fr_alloc_.sync();
+    if (rc != RC_OK) {
+        rfs_log(env, LOG_LEVEL_ERROR,
+                "ravenfs: inode fr reconcile sync failed rc=%d", rc);
+        return rc;
+    }
+
+    unclean_prev_ = false;             /* 已按可达集修复并落盘 */
+    rfs_log(env, LOG_LEVEL_WARNING,
+            "ravenfs: inode fr reconciled from dentry reachability "
+            "(free=%lu/%lu)",
+            (unsigned long)fr_alloc_.free_inodes(), (unsigned long)total);
+    return RC_OK;
 }
 
 } // namespace rfs

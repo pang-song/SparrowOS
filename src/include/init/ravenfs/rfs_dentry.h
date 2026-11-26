@@ -95,6 +95,27 @@ uint64_t xxh64_digest(const xxh64_state* st);
 uint64_t dentry_name_hash(const char* name);
 
 /**
+ * 遍历一棵 dentry B+tree 的全部条目（崩溃恢复专用：只看 inode，不解析名字）。
+ *
+ * 只做「魔数 / 角色 / 计数 / 子指针 / inode 越界」这一层校验：叶链与
+ * hash_max 路由一致性是**活卷强不变量**，崩溃后的中间态可能刚好破坏其一，
+ * 但不影响安全遍历，故不在这里赌。不读名字数据面 —— 长名目录也能枚举。
+ * 树深 ≤ 8、节点数 ≤ 20000（防成环/深树）。
+ *
+ * @param m          已挂载卷（须 mounted）
+ * @param tree_root  目录树的根节点块号（目录 inode 的 data_root）
+ * @param visit      对每个条目的 inode 索引回调；返回非 RC_OK 立即中止
+ * @param visit_node 对每个读到的树节点块号回调（可为空）。崩溃恢复用它把
+ *                   盘面漏标的 dentry 节点重新钉成 used，避免新分配踩踏。
+ * @param ctx        透传
+ * @return RC_OK / RC_ERR_*（树结构异常 / inode 越界）/ 回调返回值
+ */
+int dentry_for_each_entry(mount& m, uint64_t tree_root,
+                          int (*visit)(void* ctx, uint64_t ino),
+                          int (*visit_node)(void* ctx, uint64_t blk),
+                          void* ctx);
+
+/**
  * 目录查找（根目录，或根下**一级**子目录）。
  *
  * @param m        已挂载卷

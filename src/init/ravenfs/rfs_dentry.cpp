@@ -1624,4 +1624,75 @@ int dentry_tree_stats(mount& m, dentry_stats* out)
     return RC_OK;
 }
 
+namespace {
+
+/**
+ * 恢复用的轻量全树枚举：只做「magic / 角色 / 计数 / 子指针 / inode 越界」校验。
+ *
+ * 为什么不用 stats_node：它还为 `dentry_tree_stats` 校验叶链与 hash_max 路由
+ * 一致性 —— 这些是**活卷自检**的强不变量，恢复不该因为它们之一不满足就
+ * 全盘放弃（崩溃后的中间态可能刚好破坏其中一条，但节点本身仍可安全遍历）。
+ * 这里保留的校验足以防止走进垃圾块 / 成环（层数 8、访问 20000 上限）。
+ */
+int enum_node(mount& m, uint64_t blk, uint32_t level, uint32_t* visited,
+              int (*visit)(void*, uint64_t), int (*visit_node)(void*, uint64_t),
+              void* ctx, uint8_t* buf)
+{
+    if (level >= dentry_max_levels) return RC_ERR_STATE;
+    if (++(*visited) > 20000) return RC_ERR_STATE;
+
+    bool is_leaf = false;
+    const int rc = read_node(m, blk, buf, &is_leaf);
+    if (rc != RC_OK) return rc;
+
+    /* 先钉块再枚举：即使后面某条目异常，已读到的结构块也不会被新分配踩掉。 */
+    if (visit_node != nullptr) {
+        const int nrc = visit_node(ctx, blk);
+        if (nrc != RC_OK) return nrc;
+    }
+
+    const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(buf);
+    const uint16_t cnt = node_count(*meta);
+    if (cnt > dentry_leaf_entries_max) return RC_ERR_STATE;
+
+    if (is_leaf) {
+        const auto* leaf = reinterpret_cast<const Bptree_ddentry_leaf_node_t*>(buf);
+        for (uint16_t i = 0; i < cnt; ++i) {
+            const uint64_t ino = RFS_PTR_ADDR(leaf->entries[i].inode_ptr);
+            if (is_invalid52(ino) || ino >= m.inode_count()) return RC_ERR_STATE;
+            if (visit != nullptr) {
+                const int vrc = visit(ctx, ino);
+                if (vrc != RC_OK) return vrc;
+            }
+        }
+        return RC_OK;
+    }
+
+    const auto* inner = reinterpret_cast<const Bptree_ddentry_inner_node_t*>(buf);
+    if (cnt == 0) return RC_ERR_STATE;
+    for (uint16_t i = 0; i < cnt; ++i) {
+        const uint64_t child = RFS_PTR_ADDR(inner->hints[i].sub_ptr);
+        if (is_invalid52(child) || (child & 1ULL) != 0) return RC_ERR_STATE;
+        const int crc = enum_node(m, child, level + 1, visited, visit, visit_node,
+                                  ctx, buf);
+        if (crc != RC_OK) return crc;
+    }
+    return RC_OK;
+}
+
+} // namespace
+
+int dentry_for_each_entry(mount& m, uint64_t tree_root,
+                          int (*visit)(void* ctx, uint64_t ino),
+                          int (*visit_node)(void* ctx, uint64_t blk),
+                          void* ctx)
+{
+    if (visit == nullptr || !m.mounted) return RC_ERR_STATE;
+    node_slot nb(m.heap());
+    uint8_t* buf = nb.get();
+    if (buf == nullptr) return RC_ERR_STATE;
+    uint32_t visited = 0;
+    return enum_node(m, tree_root, 0, &visited, visit, visit_node, ctx, buf);
+}
+
 } // namespace rfs

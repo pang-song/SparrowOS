@@ -394,6 +394,7 @@ struct mount {
     name_plane    name_plane_;   ///< W7.6：root 目录名字数据面映射（只读，长名尾部）
     pending_frees pending_;      ///< W6：inode 提交后再释放的物理区间
     bool     mounted = false;
+    bool     unclean_prev_ = false;  ///< 上次会话没有干净卸载收据（write_lifecycle(true) 判定）
     uint64_t mount_start_s = 0;  ///< 本次挂载的墙钟秒（system_mount_time_accumulate 用）
 
     /* ── 块操作的全部入口（调用点只允许走这里，不直接碰 blocks_）──
@@ -424,6 +425,15 @@ struct mount {
 
     /// 某块是否已占用（越界 false）。
     bool blk_test(uint64_t blk) const;
+
+    /**
+     * 把一段已归属但盘面位图漏标的块重新钉成 used（崩溃恢复专用）。
+     * 逐块走 occupy_soft：已 used 的块幂等跳过，free 的块即时占住；
+     * 最后把整段同步进常驻位图。落在 [0, meta_floor_) 的块本来就不由数据区
+     * 发放（mkfs 的根 dentry 叶可能在块 0），视为已受保护；越出数据区 /
+     * 占块失败 → RC_ERR_STATE。只供 reconcile_inode_free_set 用，热路径不用。
+     */
+    int blk_mark_used(uint64_t base, uint64_t count);
 
     /// 常驻位图整幅写回盘面（无 dirty 概念）。@return RC_OK / RC_ERR_IO
     int blk_bitmap_flush();
@@ -490,6 +500,29 @@ struct mount {
      *         RC_ERR_STATE / RC_ERR_IO
      */
     int alloc_inode(uint64_t* ino);
+
+    /// 上次会话是否缺干净卸载收据（由 write_lifecycle(true) 在 boot 末尾判定）。
+    /// 只表达「盘上 fr 可能落后于 inode 写入」这一事实，不代表本次挂载已修复。
+    bool unclean_previous_session() const { return unclean_prev_; }
+
+    /**
+     * 崩溃恢复：按 dentry 可达集重建 inode 空闲集（fr），并原地落盘。
+     *
+     * 前提：inode 写入是即时写穿、fr 快照只在 meta_sync 落盘 —— 掉电后盘上
+     * fr 会把已分配 inode 仍当空闲，下次挂载再分配就会覆盖活 inode（实测把
+     * `sparrowOS_logs/` 目录本身覆盖成 REGULAR，随后 open 报 RC_ERR_STATE）。
+     *
+     * 流程：DFS 全部目录树（只读、不解析名字）→ 可达 inode 位图 → fr 重建 →
+     * 原地重写快照 + 位图 + SB。**不分配任何新块**：空闲区间装不进旧快照区
+     * 时返回 RC_ERR_NOT_SUPPORTED，绝不从掉电后的旧块位图里换区。
+     *
+     * 只应由「确实是脏卷、且可接受恢复成本」的调用方（当前 = kernel 日志卷）
+     * 在 unclean_previous_session() 为真时调用；init / panic 不调用。
+     *
+     * @return RC_OK / RC_ERR_NOT_SUPPORTED（树过深/过大/快照区装不下）/
+     *         RC_ERR_STATE / RC_ERR_IO
+     */
+    int reconcile_inode_free_set();
 };
 
 /**
