@@ -14,7 +14,7 @@
 | H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | ✅ | ✅ `status=OK` | 可选 | **完成** | `ea9785c` + `aad3824` |
 | H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | ✅ | ✅ `RESULT=OK` | 建议 | **完成** | `9aabd3f` + `bddf49a` |
 | H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `02be8f1` + `a9d64f2` |
-| H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | — | — | **必须** | 待办 | — |
+| H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | **待上机** | **代码完成，等实机** | `4f0650c` + `ab91e15` |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -111,3 +111,37 @@
 - 报告与原始日志：`real_mechain_test/logs/20261126-1957_pslaptop_h2a_phy_addr2.md`。
 - H2b 实机验收在“online 成功”之外增加：`link state=up speed=1000 fd=1`，
   且脚本 `e1000e tx` 的三帧应被 LpVice 常驻捕获归类为 `txlab`。
+
+---
+
+## 8. H2b 上机卡（PCH 写路径 + link）
+
+**代码**：`4f0650c` + `ab91e15`；TCG（82574）`status=OK`。
+
+- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 启动：按既有流程（GRUB 另开 session）。
+- **预期 `[e1000e] pch:` 行**（新）：
+  - `gate ok`
+  - `ulp ok`（若 `ulp warn`：CV_SMB_CTRL 读失败，不致命，继续看后续）
+  - `k1 ok|warn`
+  - `accessible ok`（若 `forced-smbus` / `lanphypc` 也正常；`accessible failed`
+    才是真问题，会带 FWSM/CTRL_EXT）
+  - `reset ok`；`LAN_INIT_DONE timeout (continuing)` 只算 WARNING
+- **PHY 段**：`phy: id=0x015400aX`、`power-up ok`、`autoneg started`、
+  `link state=up speed=1000 fd=1 waited_ms=...`。
+- **作业**：`job: start id=1 kind=online` → `job: done`；随后 `tx`/`txhold`
+  各一轮，`tx: wait OK`、`txhold ... blocked=1 woke=1`。
+- 脚本最终应 `status=OK`（所有作业成功、`status` 传播 0）。
+- **LpVice 侧验收**（比内核日志更硬）：
+  ```sh
+  cd real_mechain_test
+  scripts/install_spdb_rx.sh harvest --since '30 minutes ago' --ethertype 0x88b5
+  ```
+  预期 `txlab` 3 帧：60B、EtherType `0x88b5`、src 是测试帧的
+  `02:00:5e:00:53:01`（H3 才换成 RAR0/hello）。
+  `summary.txt` 应显示 3 帧、长度 60B、ethertype 0x88b5。
+- 失败特征：
+  - `accessible failed` → 记录 FWSM/CTRL_EXT，H2b 之后单独排；
+  - `link state=down`（3 s 超时）→ 先看 LpVice 侧 carrier/ethtool；
+    TX 的 DD 可能仍成功但帧不上线，所以以 `txlab` 是否收到为准；
+  - `copper_setup failed` → 停在该步，记录 page/reg。
