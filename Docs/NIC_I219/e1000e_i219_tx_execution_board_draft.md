@@ -21,7 +21,7 @@
 | H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | ⚠ 20s 仍 10M（1G 我方未见） | **完成（未达 1000M，1G 另开）** | `5433f76` |
 | H3 | hello 帧（25B/0x88B5）+ 日志契约 + 脚本 + 实机闭环 | ✅ | ✅ 3 条 sent / 正则全匹配 | ✅ **PASS**（3/3 帧，13 项对账全过） | **完成** | `b5e154d` + `61769f5` |
 | H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | ✅ | ✅ 两组 1000/1000、blocks=4 | ✅ PASS（对端 999/1000，见 §20） | **完成（丢帧归因待 H3.1.1）** | `dc7c5e4` |
-| H3.1.1 | burst 每帧独立缓冲 + 32bit seq，丢帧可归因 | 待办 | — | 待定 | 待办（下一跳） | — |
+| H3.1.1 | burst 每帧独立缓冲 + 32bit seq，丢帧可归因 | ✅ | ✅ `seq=1..1000 stride=64/1500` | **待上机** | **代码完成，等实机** | `51d6bfe` |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
 
@@ -410,3 +410,31 @@ reject: not_ready=0 no_room=0 bad_len=0 bad_arg=0 bad_status=0 stuck=0
   真实发送）+ payload 前 4B 大端 `seq`，收尾行报 `seq=first..last`；
   接收侧小分析器按 seq 报缺失/重复。
 - 报告：`real_mechain_test/logs/20261126-2128_pslaptop_h31_burst.md`。
+---
+
+## 21. H3.1.1 代码完成与上机卡（丢帧归因）
+
+**代码**：`51d6bfe`。burst 改为**每帧独立缓冲**（描述符指向 `burst_pa + i*len`，
+379 KiB 专用 DMA 区，与 tx/hello 的 `g_frame_pa` 互不影响），payload 偏移
+14..17 写**大端 32 位 seq**（每轮从 1 起），收尾补
+`burst: seq=1..1000 stride=<len>`；`done` 行一字节未改。
+`len < 18` 降级 `seq=off`，不拒绝小帧。
+
+TCG：两组仍 `frames=1000/1000 blocks=4`、`free_slots=255`、`reject` 全 0，
+`burst: seq=1..1000 stride=64` 与 `stride=1500` 均出现。
+
+**接收侧工具**（`real_mechain_test` 仓 `96a8f2d`）：
+`tools/spdb_burst_check.py` —— 按 `frame.len` 分组核对 seq，报缺失区间/
+重复/乱序/fps/线速，缺帧时退出码 1。
+
+**上机卡**：
+
+1. 部署 `51d6bfe` 后跑同一脚本（burst 段未改）；
+2. harvest：`install_spdb_rx.sh harvest --since '<启动时刻>' --out /tmp/h311_rx`；
+3. `tools/spdb_burst_check.py /tmp/h311_rx/*.pcap --len 64 --len 1500`；
+4. 判读：
+   - `缺 0 重 0` → 上一轮 1500B 的 999 是对端 capture 一次性丢包；
+   - **固定缺同一个号** → 先查我们侧（描述符/门铃边界）；
+   - 缺随机号 → 更像对端 RX/capture；
+   - 缺整段 → 环/回收问题（先看驱动 `bad_status`/`stuck`）。
+5. 复测纪律：整套约 15 s 传输 + flush，**至少等 60 s 再断电**。
