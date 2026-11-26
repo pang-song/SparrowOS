@@ -1,4 +1,4 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.10：commit / 复位 / kglog / 环锁整改 / 脏卷恢复）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.11：commit / 复位 / kglog / 环锁整改 / 脏卷恢复 / 启动盐）
 
 > 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘；
 > v7.2 按设计方 2026-11-07 六条拍板收口：单键启用 / 一 boot 一文件 / 只 reset 卸载 /
@@ -13,7 +13,10 @@
 > salt 由 init 生成并冻结的管线**本节不定义**，单独拍板；
 > v7.9 记录同一日锁纪律整改落地：环锁归环、write_record 原子写、kglog 锁内快照；
 > v7.10 记录 2026-11-26 脏卷恢复落地：kernel 日志卷上次会话非正常结束时，挂载后
-> 按 dentry 可达集重建 inode 空闲集并重钉目录树节点块；恢复失败拒绝挂载）
+> 按 dentry 可达集重建 inode 空闲集并重钉目录树节点块；恢复失败拒绝挂载；
+> v7.11 记录 2026-11-26 启动盐管线落地（设计方四条拍板）：init 生成并冻结、
+> Crockford Base32 × 20、掺 SMBIOS、纯 hash 不透明；kernel 日志放弃撞名探测，
+> 仅 init 日志 / panic 转储撞名 +1；见 §4.4）
 > 定位：**直接移植 `src/init/ravenfs` 裁剪核心**，kshell 线程单线程独占 FS。
 > 双卷隔离：kernel 日志卷与 init/panic 卷物理分离；kernel 永不写 panic 卷。
 > **无卷可退**：日志卷缺失 / 设备不在 / 挂载失败都是**正常降级状态**，不是错误假设。
@@ -38,7 +41,7 @@
 | **D9** | **先脚手架后固化**：fs 驱动在 `fs` 命令面上用 kshell CI 测绿并冷却，再收口为日志后端；日志层不得成为 fs 的第一个测试用例。 |
 | **D10** | **启动自动探测一次 + 允许重试**（P7 已定）：kshell 启动按配置自动走一次 §2 探测，失败不阻塞；此后只靠显式 `log mount` 重试。 |
 | **D11** | **`kshell_log.target_uuid` 是单键**：键存在且值非空 = 启用；缺省 / 空串 = 不启用（`DISABLED`）。不另设开关键（设计方 2026-11-07）。 |
-| **D12** | **一个 boot 一个常驻日志文件** `kshell_log_<salt>.txt`；`<salt>` 必须保证**每次 boot 不同**；同一 boot 内挂载重试**续写同一文件**，不换名。 |
+| **D12** | **一个 boot 一个常驻日志文件** `kshell_log_<salt>.txt`；`<salt>` 是 init 冻结的启动盐（Crockford Base32 × 20，§4.4），**每次 boot 不同**；同一 boot 内挂载重试**续写同一文件**，不换名。kernel 侧撞名**不探测、直接覆盖**（设计方 2026-11-26 拍板）。 |
 | **D13** | **只有 `reset` 卸载日志卷**：删除 `log umount`。持有日志卷租约时，`exit` 拒绝并提示改用 `reset`（设计方 2026-11-07 定规则、2026-11-10 定名）。 |
 | **D14** | **`kglog [<X:><abs path>]`**：无参覆写到全局 `default_kglog_path`；有参覆写到指定路径。默认路径借用 kshell_log 卷（`<log-letter>:/sparrowOS_logs/kglog.bin`）；暂不提供修改默认路径的命令。 |
 | **D15** | **机制 / 策略分离**：日志层与 `rfs_trimmed` 命令面**共用** `state`（盘符）/ `handles`（句柄）这套会话级数据结构，但"何时挂载、取租约、drain、关机收尾"属 **kshell 日志策略**；`rfs_trimmed` 只提供机制与只读诊断，不替日志层做决定。 |
@@ -297,10 +300,12 @@ S1 阶段出现"接口不够用"时，改 `porting_decisions.md` 的待定项，
 - **落盘形态**：**全部可读文本**，逐条
   `[<ts_us>] [<seq>] [<LEVEL  >] <body>\n`。
 - **文件名**：`<日志目录>/kshell_log_<salt>.txt`（D12）；一个 boot 一个文件。
-- **`<salt>` 语义**（D12）：代表"这一次 boot"，**不是**每次挂载尝试。
-  - 来源：kshell 启动时采一次的墙钟（RTC 秒 + 亚秒），转 hex；
-  - 无 RTC（`posix_s == 0`）或重名时：**后缀 +1 直到不撞车**；
-  - 不用裸 rdtsc 当身份（TSC 每次上电归零，跨 boot 不唯一）。
+- **`<salt>` 语义**（D12 / §4.4）：代表"这一次 boot"，**不是**每次挂载尝试。
+  - 来源：init Phase 1a 冻结的启动盐（RTC 秒 + 秒内纳秒 + TSC + HPET + SMBIOS
+    身份 → xxh64×2 → Crockford Base32 × 20 字符 = 100 bit）；
+  - kernel 侧**不探测撞名**：首开时若目标已存在（同一盐的上一次 boot 残留），
+    `truncate(0)` 覆盖；同 boot 内重挂 `lseek(end)` 续写；
+  - 撞名 `+1` 只用于 init 日志沉淀与 panic 转储（§4.4）。
 - **常驻与续写**：boot 内的日志文件一旦打开，语义上就"常驻"；挂载重试打开同一文件、
   `lseek(end)` 续写。**注意实体约束**：`ravenfs_entity_t` 的唯一 inode 提交点是
   `close()`（`sync()` 不遍历句柄），所以每次 `commit()` 会 close + reopen——
@@ -388,6 +393,74 @@ S1 阶段出现"接口不够用"时，改 `porting_decisions.md` 的待定项，
 - **不写 `.bin`**（设计方 2026-11-26）：`-t` 只产文本；需要原始二进制再跑一次无参 `kglog`。
 - **成本**：快照 ≤ 2 MiB；文本 ≤ 约 2.8×（≈5.7 MiB）；流式 2 KiB 分块 pwrite；
   另占一份 ≤ 环大小的暂存。
+
+---
+
+### 4.4 启动盐管线（v7.11）
+
+> 设计方 2026-11-26 四条拍板：①字母表 Crockford Base32；②必须掺 SMBIOS；
+> ③纯 hash 不透明（不做可排序/可解码的时间前缀）；④唯一性兜底只在真实写入时
+> 探测 —— kernel 日志放弃探测直接覆盖，仅 init 日志 / panic 转储撞名 +1。
+
+#### 4.4.1 格式与长度
+
+- 字母表：Crockford Base32（`0-9 A-Z`，剔除 `I/L/O/U`，大小写不敏感），
+  **固定 20 字符 = 100 bit**。
+- 长度由「名字给盐让路」倒推；rfs_trimmed 只支持 ≤40B 内联名：
+
+| 消费者 | 名字 | 长度 |
+|---|---|---|
+| kernel kshell_log | `kshell_log_<salt>.txt` | 11+20+4 = **35** |
+| kernel kglog | `kglog_<salt>.txt` | 6+20+4 = **30** |
+| init 日志沉淀 | `init_log_<salt>.txt` | 9+20+4 = **33** |
+| panic 转储 | `Panic_<salt>.vmcore` | 5+1+20+7 = **33** |
+
+- panic 转储名从 `sparrowOS_full_mem_<hex>.vmcore` 改为 `Panic_<salt>.vmcore`
+  —— 既给盐腾出长度，也一眼区别于 Linux 的 vmcore。
+
+#### 4.4.2 种子与 hash
+
+- 采样点：init Phase 1a，`smbios_facts_publish()` 末尾（RTC/HPET 已可用、
+  SMBIOS 事实刚冻结）。**只采样一次**，写入 `boot_salt.cpp` 的静态。
+- 种子字段：`posix_s`（RTC 秒，主熵）+ `nanoseconds`（秒内，TSC/HPET 外推）
+  + `tsc`（原始）+ `hpet_us` + `machine_uuid` + `machine_serial`
+  + `machine_model` + `board_model`。
+- hash：`xxh64_seed0(seed)` 与 `流式 xxh64(seed + 域分隔串)` 拼成 16B digest，
+  编码只取前 100 bit。**不用 SHA-256**：盐公开、无对抗，只需雪崩与定长。
+- SMBIOS 掺入是**隐私要求**：把 uuid/serial/型号洗成不可逆字节，既跨机区分又
+  不把机器原始数据泄进文件名（宪法 §7.8）。SMBIOS 缺失时全零参与、不 fail。
+
+#### 4.4.3 交接与冻结
+
+- 权威值是 `boot_salt_t::text`（20 字符）。**只在 init 编码一次**，三端零重编码，
+  避免版本漂移导致文件名对不上。
+- 结构 `boot_salt_t`（`abi/boot_salt.h`，48B）：
+  `{struct_bytes, layout_version, text[24], digest[16]}`，
+  `static_assert(sizeof == 0x30)`。
+- 两支交接：
+  - 资产 `boot_salt blob 0x30`：init 登记，kernel 在 `platform_facts_report()`
+    的同一批认领里拷进 `.bss`（资产表 boot 后即拆），日志后端经
+    `boot_salt_kernel()` 读；
+  - `panic_bbs_t::boot_salt`（bbs 版本 v11 → **v12**）：init Phase 4 填，
+    panic 读。
+
+#### 4.4.4 撞名策略（设计方拍板）
+
+- **kernel 日志（kshell_log / kglog）**：不探测、不 +1。首开时若目标非空
+  （同盐上一次 boot 残留），`truncate(0)` 覆盖；同 boot 重挂续写。
+  理由：这些日志可多次写入，故意覆盖数据比加一套探测逻辑划算。
+- **init 日志沉淀 / panic 转储**：真实写入时探测，撞名 `boot_salt_b32_plus(salt, attempt)`
+  （Base32 大端 +1），最多 8 次；绝不覆盖已有转储/日志。
+- 理论上「同一秒重启 + 确定性启动路径」可撞盐；TSC/HPET/SMBIOS 降低概率，
+  写时探测兜底，无需持久 boot 计数器（init 生成时看不到盘）。
+
+#### 4.4.5 验收（已过）
+
+- `scripts/build_image.sh` 通过；
+- 脚本前端 CI（stock QEMU）：init `boot_salt: <20 b32>` 与 kernel
+  `log status: file=/sparrowOS_logs/kshell_log_<same>.txt` **同串**，`state=READY`；
+- 连续 kill→重启两跳：每跳 READY、盐每跳不同、旧日志文件保留、
+  `btree_bad=0`（与 §7.4 脏卷恢复叠加）。
 
 ---
 
@@ -838,5 +911,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | 2026-11-07 | **v7.4 M2 落地**：`rfs_log_backend` 收口 —— blob 三 UUID 守卫（配置层 + SB 复查双闸）、`mount_volume_by_uuid` 挂载、`/sparrowOS_logs/` 目录退卷根、`volume_hold(kshell_log)`；命令面 `log status` / `log mount`，`log umount` 不存在。补齐 §6.1 输出契约；机制侧新增 `mount_result.candidates` 供 `NO_DEVICE` 状态显示候选数。本阶段不开文件、不接环（M3）。 |
 | 2026-11-07 | **v7.6 M4 落地**：①`log flush` 按 §5.3 顺序 `sync → close(提交 inode) → sync → reopen`，句柄号迁移、卷租约与文件名不变；②`shutdown` = drain → commit（不 reopen）→ 释放句柄钉 → 释放卷租约 → umount → 状态归 `DISABLED`；`IO_ERROR` 下也释放租约（否则 `exit` 守卫永久锁死）；③`exit` 守卫：租约仍被持有 → 打印 `refused: kshell_log holds <X:>; use shutdown` 并留在命令循环；④`kglog [<X:><abs>]`：全局 `kernel_ring()` 按 `[88B leave_with_log_header][环有效前缀]` 瞬时 `open → truncate(0) → pwrite → close`，`default_kglog_path` 指向静态缓冲；⑤关机终点按设计方拍板：硬编码 GOP 左上角横幅 + 串口留痕，随后 `0xCF9 → i8042 0xFE → 三重故障` 复位，**绝不返回 kshell**。新增 `Tools/kshell-ci/cases/log_m4.cmds`（9 例）。 |
 | 2026-11-10 | **v7.7 命令改名 `shutdown` → `reset`**（设计方实机反馈）：本机与 LpVice 实测都证明收尾动作只是 x86 复位（`0xCF9 → i8042 0xFE → 三重故障`），不会断电；旧名与事实不符，且与 `nvme shutdown`（控制器生命周期）在命令面上撞词。改名范围：命令表条目、handler（`cmd_shutdown` → `cmd_reset`）、横幅首行、`log` 帮助、`exit` 守卫提示（`use reset`）、CI 用例 `LOG-M4-9` 期望串、本文档 D13/KR-09/KR-20/KR-22/P6/§5.4/§7.3/§7.6。收尾序列（drain → commit → 释放句柄钉/租约 → umount → 抢屏 → 复位）与 `shutdown_finalize()` 内部 API 名不变。 |
-| 2026-11-26 | **v7.8 设计方拍板 `kglog -t`（文本快照）**：①命令用 `-t`（否决 `--text`）；②落点硬编码 `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`，不给外部路径；③`-t` 只写 txt、不同时写 `.bin`；④一致性改为**写者锁内拷贝瞬时快照**，临界区压到一次 memcpy（并记录落地前提：`DmesgRingBuffer_v2::lock` 目前不是运行期写者锁，`klog::g_printk_lock` 未导出，必须先统一写者锁）；⑤复用 `ringtext` 走链并放宽同步窗口到有效窗口全长；⑥新增 D17 / §4.3 / KR-24–27 / §6.3 输出契约 / A5 扩展 / R8 改写 / P13、P14。salt 由 init.elf 生成并冻结、经资产交 kernel、经 `panic_bbs` 交 panic 的管线**本版不定义**，待单独拍板。 |
+| 2026-11-26 | **v7.8 设计方拍板 `kglog -t`（文本快照）**：①命令用 `-t`（否决 `--text`）；②落点硬编码 `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`，不给外部路径；③`-t` 只写 txt、不同时写 `.bin`；④一致性改为**写者锁内拷贝瞬时快照**，临界区压到一次 memcpy（并记录落地前提：`DmesgRingBuffer_v2::lock` 目前不是运行期写者锁，`klog::g_printk_lock` 未导出，必须先统一写者锁）；⑤复用 `ringtext` 走链并放宽同步窗口到有效窗口全长；⑥新增 D17 / §4.3 / KR-24–27 / §6.3 输出契约 / A5 扩展 / R8 改写 / P13、P14。salt 由 init.elf 生成并冻结、经资产交 kernel、经 `panic_bbs` 交 panic 的管线见 **§4.4（v7.11 落地）**。 |
 | 2026-11-26 | **v7.9 锁纪律整改落地（设计方拍板 A）**：审计发现全局内核环的三条写路径里，`klog::printk` 用私有 `g_printk_lock`、`init_printk` 完全裸写（且 `kernel_start` 在 `create_first_kthread` 前就 `sti`，"单 BSP"前提已失效）、`kglog` 裸读活环。整改：`DmesgRingBuffer_v2::lock` 升为唯一写者锁 + 快照读锁；`record_add + putsk` 合并为 `write_record()`（一次 irq-save 临界区）；`kglog` 改 `snapshot_valid()` 锁内拷贝后落盘；`panic_printk` 无锁写成显式豁免；`spinlock_cpp_t` ctor 改 `constexpr`、`working_soul{}` 值初始化 → 环对象常量初始化，不再产生 `_GLOBAL__sub_I_ring_log`。`Docs/LockDiscipline.md` §三/§四/§五/§七 同 commit 更新。 |
+| 2026-11-26 | **v7.10 脏卷恢复落地（设计方拍板 A）**：inode 写穿 + fr/块位图只 `meta_sync` 落盘 → 掉电后二次分配覆盖活 inode（实测踩坏 `sparrowOS_logs/`）。挂载后按 dentry 可达集重建 fr + 重钉目录树节点块，不分配新块，失败拒绝挂载。详见 `trimmed_dirty_volume_defects_draft.md` D5 与本文 §7.4 / R6。 |
+| 2026-11-26 | **v7.11 启动盐管线落地（设计方四条拍板）**：①Crockford Base32 × 20（100 bit）；②掺 SMBIOS 身份；③纯 hash 不透明；④kernel 日志放弃撞名探测（首开 truncate 覆盖），仅 init 日志 / panic 转储撞名 +1。init Phase 1a 生成冻结 → 资产 `boot_salt blob 0x30` 交 kernel + `panic_bbs_t::boot_salt`（bbs v11→v12）交 panic；panic 转储改名 `Panic_<salt>.vmcore`。新增 §4.4、D12 改写、§4.1 `<salt>` 语义改写。 |
