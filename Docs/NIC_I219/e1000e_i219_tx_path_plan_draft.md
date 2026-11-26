@@ -429,6 +429,12 @@ shell 线程上，shell 就再也发不出 `kglog` / `log flush`，外部什么�
 
 ### H2 — PCH profile 与生命周期（写路径，真机为主）
 
+> **2026-11-26 拆分**：H2a（只读）= PCH 的 HV 地址规则 + `e1000e phy` 走
+> profile，先用 **addr 2** 复核 PHY 是否可达（H0 用 addr 1 读到全 0，不能
+> 据此判定不可达）；H2b（写路径）= prepare / reset / 82577 copper。
+> 地址规则以 Linux `__e1000_read_phy_reg_hv` 为准：page 0（IEEE 0..15）
+> 用 addr 2；page≥768 用 addr 1，且只有 reg>15 才写 reg 31 = page<<5。
+
 **目的**：把 PHY 从“固件/ME 留下的任意状态”带到“能自协商、能通链路”，
 并读出 MAC。顺序照 `init_phy_workarounds_pchlan`（`ich8lan.c:341`），
 但**每一步都要有可读判据**，失败停在具名步骤。
