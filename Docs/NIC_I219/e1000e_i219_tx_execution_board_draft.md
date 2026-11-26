@@ -20,7 +20,7 @@
 | H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | ⚠ 仍 10M（stat1000=0 误判） | **完成（未达 1000M）** | `4995bc1` |
 | H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | ⚠ 20s 仍 10M（1G 我方未见） | **完成（未达 1000M，1G 另开）** | `5433f76` |
 | H3 | hello 帧（25B/0x88B5）+ 日志契约 + 脚本 + 实机闭环 | ✅ | ✅ 3 条 sent / 正则全匹配 | ✅ **PASS**（3/3 帧，13 项对账全过） | **完成** | `b5e154d` + `61769f5` |
-| H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | 待办 | — | 待定 | 待办（下一跳） | — |
+| H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | ✅ | ✅ 两组 1000/1000、blocks=4 | **待上机** | **代码完成，等实机** | `dc7c5e4` |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
 
@@ -351,3 +351,42 @@ LpVice 侧三条正则（`RE_SENT`/`RE_READY`/`RE_CYCLE`）当场验证全匹配
   与 §16 的修正结论一致。
 - 报告：`real_mechain_test/logs/20261126-2120_pslaptop_h3_hello.md`。
 - 下一跳：**H3.1 压测**（64B×1000 / 1500B×1000，分块按 `free_slots`）。
+---
+
+## 19. H3.1 代码完成与上机卡（66B/1500B × 1000 压测）
+
+**代码**：`dc7c5e4` —— `e1000e burst <len> <n>`（默认 64/1000，n 上限 4096）。
+分块**只用现场 `tx_free_slots()`**（已扣留空槽），1000 帧在 256 环上自然切成
+`255+255+255+235` 四块；数组容量 256 只做兜底 clamp，不参与准入。
+每累计 256 帧一条 progress，收尾一条固定格式 `burst: done ...`。
+
+TCG（`--tag h31`）：
+
+```
+burst: done len=64   n=1000 blocks=4 frames=1000/1000 irqs=4 elapsed_ms=0
+burst: batches=4/4  reclaimed=1010 free_slots=255
+burst: done len=1500 n=1000 blocks=4 frames=1000/1000 irqs=4 elapsed_ms=0
+burst: batches=4/4  reclaimed=2010 free_slots=255
+status: tx free_slots=255 batches=13/13 frames=2010/2010 reclaimed=2010
+reject: not_ready=0 no_room=0 bad_len=0 bad_arg=0 bad_status=0 stuck=0
+```
+
+> TCG 的 `elapsed_ms=0` 是虚拟时钟只走了几百 µs，`fps` 由微秒外推、**不代表吞吐**；
+> 实机才有效。
+
+- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 脚本已自动包含（hello 之后、offline 之前）：
+  `e1000e burst 64 1000` → `status` → `kglog` → `log flush`，然后
+  `e1000e burst 1500 1000` → 同样收尾。一次启动跑完全套。
+- 实机预期：
+  - 10M 下 `64×1000` ≈ 0.5–1 s；`1500×1000` ≈ **12–13 s**；
+  - 两组都应是 `frames=1000/1000 blocks=4`，`reclaimed` 累计 +1000；
+  - 每组后的 `status` 应显示 `free_slots=255`、`reject ... 全 0`。
+- **等待上限**：脚本前端默认 `kshell.script.job_wait_ms=30000`。若 1500B 组
+  因 10M + 链路抖动超过 30 s，`status` 会看到 `pending` 并判 FAIL —— 那是
+  前端有界等待生效，**不是驱动 bug**；届时显式调大该键，不要改驱动。
+- LpVice 侧：`spdb_pcap_analyze.py` 看两组窗口的帧数/长度；burst 帧沿用的是
+  tx 测试帧内容（src `02:00:5e:…`、payload `NOPQRSTUVWXYZ[]`），与 hello 帧
+  （src=RAR0、payload `Hello,World`）在分类工具里分属 `txlab` / `hello` 两类。
+- 若 `burst: free_slots=0 (stuck)`：说明回收没跟上（DD 未回），看 `tx_stuck_polls`
+  与 `bad_status`，按硬件挂死处理，不要改成忙等重试。
