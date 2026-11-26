@@ -660,6 +660,65 @@ log flush
    `spdb-hello-recv --replay <pcap> --log <kshell_log>` 或直接看 arm 的结论。
 6. 把结果写进 `real_mechain_test/logs/`（机器事实与原始日志只进那个仓）。
 
+### H3.1 — TX 压测：64B × 1000 / 1500B × 1000
+
+**目的**：把「能发 1 帧」扩到「能连发 1000 帧」，压的是**环回收**而不是 PHY：
+槽位有无泄漏、handle 的 generation 是否防住 ABA、批尾 DD 判据在高批量下是否漏唤醒。
+
+#### 4.1 准入判据（先写死，代码与文档同口径）
+
+```
+send_frame_async 接受条件：
+  TX.free_slots >= descs_count
+其中 TX.free_slots = tx_desc_count - 1 - 在飞槽数
+     （环长减 1 的「留空槽」已经扣掉，不在调用方再减一次）
+```
+
+- **不存在第二条**基于 `tx_desc_count` 的判据；`descs_count > tx_desc_count - 1`
+  只是这条判据的推论（`free_slots` 上界），实现里要么删掉、要么写成注释/断言。
+- 一次调用最多 `tx_desc_count - 1`（256 环 → 255）个描述符；**压测必须分块**：
+  每块 `min(剩余, 当前 free_slots)` → 提交 → `tx_wait_on(块尾 handle)` → 下一块。
+- 分块大小由 `tx_free_slots()` 现场决定，**不写死 200**；`kTxCaseMaxFrames`
+  只当命令参数上限用（H3.1 提到 ≥ 1000，建议 4096）。
+
+#### 4.2 命令
+
+```
+e1000e burst <len> <n>      # 默认 len=64 n=1000；len 14..1514，n 1..4096
+```
+
+- 与 tx/txhold 一样是**作业启动器**（H1.5），正文在 worker 里；命令立即返回。
+- 帧缓冲复用现有 `ensure_frame_buffer()` 那块 DMA 页：所有描述符指向**同一物理
+  地址**（零拷贝演示；内容一次写好，整轮不变）。
+- 打印策略（有界日志，8 KiB 静态环不能刷爆）：每 256 帧一行进度，结束时一行汇总：
+  ```
+  [e1000e] burst: done len=64 n=1000 blocks=4 frames=1000/1000 irqs=... elapsed_ms=... fps=...
+  ```
+- 失败语义：`send_frame_async` 拒绝（含 `rejected_no_room`）或 `tx_wait_on` 失败
+  → 立刻失败收尾并打印已完成的帧数，**不忙等重试**；单批等待仍靠 ISR（无超时，
+  与现有 tx 一致），脚本前端只做有界等待。
+
+#### 4.3 判据
+
+| 项 | 期望 |
+|---|---|
+| `frames_completed` | == n |
+| `batches_completed` | == `batches_submitted` |
+| `reclaimed_slots` | == n |
+| `tx_free_slots()` 收尾 | 回到 `tx_desc_count - 1`（255） |
+| `bad_status_slots` | 0 |
+| `rejected_no_room` | 0（分块正确时不该出现） |
+| 帧长 | 64B 帧线上 64B；1500B 帧线上 1500B（PSP 只补 <60B） |
+
+#### 4.4 LpVice 侧
+
+- 64B × 1000：`spdb_pcap_analyze.py` 的 window 统计应是 1000 帧、长度全 64B、
+  src 一致；`over-threshold` 允许出现（10M 线速下发送窗口短，间隔阈值仍按 50 ms）。
+- 1500B × 1000：线上 1500B；10M 链路上约 **12–13 s**（含 IFG），要确认脚本前端
+  `kshell.script.job_wait_ms`（默认 30000）够用，不够就显式调大而不是改驱动。
+- 丢帧要区分「驱动没提交」与「线上丢了」：前者看 `frames_completed`，
+  后者看 pcap 计数差。
+
 ---
 
 ## 4. 代码落点与新增契约
