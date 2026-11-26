@@ -76,6 +76,12 @@ struct fullmemdump_info_t {
      * 只影响自动名；调用方给了 name 就完全不动它。runtime_dump 用 ".core"。
      */
     const char*       name_suffix;
+    /**
+     * 非空 = 用这个字符串当盐（启动盐），自动名 = `<prefix>_<salt><suffix>`；
+     * 撞名时对盐做 Base32 +1（boot_salt_b32_plus）。null/空 → 旧行为（内部
+     * xxh64 hex 盐）。panic 转储用它落 `Panic_<salt>.vmcore`。
+     */
+    const char*       salt_text;
     vaddr_t           phyaddr_access_window_base; ///< PA→VA 基址（三世界各自的主窗口）
     ravenfs_entity_t* fs;           ///< 已挂载卷（借入；函数不析构）
     const void*       notes;        ///< 可选：已拼好的 ELF note 字节流

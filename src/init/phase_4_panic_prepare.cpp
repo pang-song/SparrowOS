@@ -12,6 +12,7 @@
 #include "init/util/hpet_early.h"             // g_init_hpet_pa（Phase 1 已解析）
 #include "init/init_xsdt.h"                   // g_init_xsdt_pbase（Phase 1a 定格）
 #include "init/util/init_boot_cfg.h"          // g_init_boot_cfg_pa/size（解包区交接）
+#include "init/util/boot_salt.h"              // boot_salt_current（v12 交接给 panic）
 #include "unifont_embed.h"                    // UNIFONT_* 布局契约（与 panic.elf 同一份常量）
 #include "util/OS_utils.h"
 #include "init/util/printk.h"
@@ -1089,6 +1090,8 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     panic_bbs_t* bbs = reinterpret_cast<panic_bbs_t*>(PHYACC_VA(bbs_pa));
     bbs->magic                     = PANIC_BBS_MAGIC;
     bbs->version                   = PANIC_BBS_VERSION;
+    // v12：启动盐（Phase 1a 已冻结）。bbs 页已整页清零，取不到就保持全零。
+    if (const boot_salt_t* bs = boot_salt_current()) bbs->boot_salt = *bs;
     bbs->logical_processor_count   = header->logical_processor_count;
     bbs->whistle_blowser_x2apic_id = 0;    // kernel 发动 panic 时写
     bbs->pages_arr_segs_count      = 0;    // fill_mem_view_handoff 填

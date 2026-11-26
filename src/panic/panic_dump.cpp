@@ -24,6 +24,7 @@
 #include "panic/panic_dump.h"
 
 #include "util/fullmemdump.h"              // 执行体（init/panic 共用）
+#include "abi/boot_salt.h"                 // boot_salt_is_usable（v12 启动盐）
 #include "init/ravenfs/rfs_platform.h"     // rfs::platform_time_now（墙钟）
 #include "panic/panic_boot_cfg.h"          // 目标卷 UUID（从 /boot.cfg 文本解析）
 #include "panic/panic_printk.h"
@@ -151,8 +152,10 @@ bool run(panic_bbs_t* bbs)
     pkt.pure_view   = const_cast<phymem_segment*>(pure_view_of(bbs));
     pkt.segs_count  = bbs->phymem_segments_count;
     pkt.dir_path    = "/";                       // trimmed 只有根目录
-    pkt.name        = nullptr;                   // 自动名：前缀 + 盐 + .vmcore
-    pkt.name_prefix = "sparrowOS_full_mem";      // 18 + 1 + 14 + 7 = 40B
+    pkt.name        = nullptr;                   // 自动名：Panic_<salt>.vmcore
+    pkt.name_prefix = "Panic";                   // 5 + 1 + 20 + 7 = 33B（≤40）
+    pkt.salt_text   = boot_salt_is_usable(&bbs->boot_salt) ? bbs->boot_salt.text
+                                                           : nullptr;
     pkt.phyaddr_access_window_base = g_pa_window_vbase;
     pkt.fs          = fs;
     pkt.notes       = nullptr;                   // panic 没有 CPU 寄存器快照

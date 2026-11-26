@@ -90,6 +90,7 @@
 #include "init/trimmed_ravenfs_driver.hpp"
 #include "init/ravenfs/rfs_dentry.h"
 #include "init/ravenfs/rfs_platform.h"
+#include "init/util/boot_salt.h"        // 启动盐（init 冻结，撞名 +1）
 
 #include <ravenfs/rc.hpp>
 
@@ -107,8 +108,9 @@ constexpr uint64_t sink_header_bytes = 88;
 constexpr uint64_t verify_chunk_bytes = 64 * 1024;
 uint8_t g_verify_buf[verify_chunk_bytes];
 
-/// 名字上限："init_log_" + 16 hex + ".txt" = 29B（+1 结尾）；≤ 40B 内联名上限
-constexpr uint32_t log_name_chars  = 29;
+/// 名字上限："init_log_" + 20 Base32 + ".txt" = 33B（+1 结尾）；
+/// ≤ 40B 内联名上限。撞名重试时盐只 +1，长度不变。
+constexpr uint32_t log_name_chars  = 33;
 constexpr uint32_t log_name_max    = log_name_chars + 1;
 constexpr uint32_t log_name_attempts = 8;   ///< 冲突重试上限（见文件头）
 
@@ -135,29 +137,27 @@ void u64_hex16(uint64_t v, char out[16])
     for (uint32_t i = 0; i < 16; ++i) out[15 - i] = digits[(v >> (i * 4)) & 0xF];
 }
 
-/// 日志名 = init_log_<16 hex><ext>（9 + 16 + 4 = 29B，NUL 结尾占 30B）
-/// ext 恒 4 字符（".txt" / ".log" / ".bin"）—— 名字总长度固定在 29B，
-/// 落在 ≤40B 内联名上限内，不触发名字数据面。
-void make_log_name(uint64_t salt, const char ext[5], char out[log_name_max])
+/// 日志名 = init_log_<salt><ext>；salt 是 20 字符 Base32（启动盐 + attempt）。
+/// ext 恒 4 字符（".txt" / ".log" / ".bin"）—— 名字总长 ≤ 33B，落在
+/// ≤40B 内联名上限内，不触发名字数据面。
+void make_log_name(const char* salt_text, const char ext[5], char out[log_name_max])
 {
     static const char prefix[] = "init_log_";
     uint32_t n = 0;
     while (prefix[n] != '\0') { out[n] = prefix[n]; ++n; }
-    char hex[16];
-    u64_hex16(salt, hex);
-    for (uint32_t i = 0; i < 16; ++i) out[n + i] = hex[i];
-    n += 16;
-    for (uint32_t i = 0; i < 4; ++i) out[n + i] = ext[i];
-    n += 4;
+    for (uint32_t i = 0; salt_text[i] != '\0' && n + 1 < log_name_max; ++i)
+        out[n++] = salt_text[i];
+    for (uint32_t i = 0; i < 4 && n + 1 < log_name_max; ++i)
+        out[n++] = ext[i];
     out[n] = '\0';
 }
 
-/// 完整路径 = <dir> + "/" + init_log_<16 hex><ext>；dir 为空串 = 卷根
-void make_log_path(const char* dir, uint64_t salt, const char ext[5],
+/// 完整路径 = <dir> + "/" + init_log_<salt><ext>；dir 为空串 = 卷根
+void make_log_path(const char* dir, const char* salt_text, const char ext[5],
                    char out[log_path_max])
 {
     char name[log_name_max];
-    make_log_name(salt, ext, name);
+    make_log_name(salt_text, ext, name);
 
     uint32_t n = 0;
     if (dir != nullptr) {
@@ -427,9 +427,18 @@ int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
                 char path[log_path_max], living_file_t& out)
 {
     bool adopted = false;
+    const boot_salt_t* bs = boot_salt_current();
+    const bool have_boot_salt = boot_salt_is_usable(bs);
     for (uint32_t attempt = 0; attempt < log_name_attempts; ++attempt) {
-        const uint64_t salt = sink_salt(hdr, payload_bytes, attempt);
-        make_log_path(dir, salt, ext, path);
+        char salt_text[BOOT_SALT_TEXT_CAP];
+        if (have_boot_salt) {
+            boot_salt_b32_plus(bs->text, attempt, salt_text);   /* 撞名 +1 */
+        } else {
+            /* 兜底（未 publish / 老 init）：旧 xxh64 over ring 统计，转 hex */
+            u64_hex16(sink_salt(hdr, payload_bytes, attempt), salt_text);
+            salt_text[16] = '\0';
+        }
+        make_log_path(dir, salt_text, ext, path);
 
         out = fs.open(path);
         if (!out.valid()) {

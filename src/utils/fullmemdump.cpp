@@ -21,6 +21,7 @@
 #include "util/fullmemdump.h"
 
 #include "memory/memory_base.h"                  // phymem_segment / mem_type_is_dumpable_ram
+#include "abi/boot_salt.h"                       // 启动盐文本名（Panic_<salt>.vmcore）
 #include "init/ravenfs/rfs_dentry.h"             // DENTRY_INLINE_NAME_MAX / xxh64_seed0
 #include "init/ravenfs/rfs_platform.h"           // rfs::platform_log
 #include "init/trimmed_ravenfs_driver.hpp"       // ravenfs_entity_t（借入）
@@ -358,6 +359,29 @@ void fmd_make_name(uint64_t salt, const char* prefix, uint32_t hex_digits,
     out[n] = '\0';
 }
 
+/**
+ * 文本盐版自动名：`<prefix>_<salt><suffix>`（salt 为启动盐，20 字符 Base32）。
+ * 总长超 40B → 返回 0（调用方报 RC_ERR_NAME_LEN）。
+ * 与 fmd_make_name 的区别：盐由调用方给定（boot_salt_t::text），不内部算 hash、
+ * 不定宽 hex；撞名的 +1 由调用方在传入前用 boot_salt_b32_plus 做过。
+ */
+uint32_t fmd_make_name_text(const char* prefix, const char* salt,
+                            const char* suffix, char out[fmd_name_cap + 1])
+{
+    const uint32_t plen = fmd_strlen(prefix);
+    const uint32_t slen = fmd_strlen(salt);
+    const uint32_t xlen = fmd_strlen(suffix);
+    if (plen + 1 + slen + xlen > fmd_name_cap) return 0;
+
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < plen; ++i) out[n++] = prefix[i];
+    out[n++] = '_';
+    for (uint32_t i = 0; i < slen; ++i) out[n++] = salt[i];
+    for (uint32_t i = 0; i < xlen; ++i) out[n++] = suffix[i];
+    out[n] = '\0';
+    return n;
+}
+
 bool fmd_pwrite(ravenfs_entity_t* fs, living_file_t f,
                 const void* buf, uint64_t len, uint64_t off)
 {
@@ -465,7 +489,9 @@ int fullmemdump(fullmemdump_info_t* pkt)
     const char* suffix = (pkt->name_suffix != nullptr && pkt->name_suffix[0] != '\0')
                              ? pkt->name_suffix : ".vmcore";
     uint32_t name_hex = 0;
-    if (!caller_named) {
+    const bool use_text_salt = (!caller_named &&
+                                pkt->salt_text != nullptr && pkt->salt_text[0] != '\0');
+    if (!caller_named && !use_text_salt) {
         name_hex = fmd_name_hex_digits(prefix, suffix);
         if (name_hex == 0) {
             fmd_log(pkt, "fullmemdump: 名字前缀+后缀太长 prefix=%s suffix=%s",
@@ -491,9 +517,21 @@ int fullmemdump(fullmemdump_info_t* pkt)
     bool adopted = false;
     const uint32_t attempts = caller_named ? 1u : fmd_name_attempts;
     for (uint32_t attempt = 0; attempt < attempts; ++attempt) {
-        if (!caller_named)
-            fmd_make_name(fmd_salt(nsegs, data_bytes, top, attempt),
-                          prefix, name_hex, suffix, g_fmd_name);
+        if (!caller_named) {
+            if (use_text_salt) {
+                /* 启动盐：Panic_<salt+attempt>.vmcore —— 撞名只动盐，长度不变。 */
+                char salted[BOOT_SALT_TEXT_CAP];
+                boot_salt_b32_plus(pkt->salt_text, attempt, salted);
+                if (fmd_make_name_text(prefix, salted, suffix, g_fmd_name) == 0) {
+                    fmd_log(pkt, "fullmemdump: 名字过长 prefix=%s salt=%s suffix=%s",
+                            prefix, salted, suffix);
+                    return -RC_ERR_NAME_LEN;
+                }
+            } else {
+                fmd_make_name(fmd_salt(nsegs, data_bytes, top, attempt),
+                              prefix, name_hex, suffix, g_fmd_name);
+            }
+        }
 
         f = pkt->fs->open(name);
         if (!f.valid()) {

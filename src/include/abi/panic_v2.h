@@ -1,6 +1,7 @@
 #pragma once
 #include "memory/memory_base.h"
 #include "abi/kernel_identity.h"   // kernel_identity_t（v11：转储 note 的镜像身份）
+#include "abi/boot_salt.h"         // boot_salt_t（v12：启动盐，panic 转储名）
 #include "bl_to_init_abi.h" 
 
 // panic BBS（big blackboard / 黑板）—— init.elf 预建、kernel 填遗言、panic.elf 消费。
@@ -42,7 +43,7 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 //      原样搬进来；panic / kernel 转储时再原样搬进 SPARROW note 的
 //      `kernel_id` 字段。谁都不许自己"重新算一次"：这三处一旦分叉，事后就
 //      没法判断是哪一环在说谎。
-constexpr uint32_t PANIC_BBS_VERSION = 11;
+constexpr uint32_t PANIC_BBS_VERSION = 12;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -158,4 +159,8 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // 落点：panic / kernel 的 fullmemdump 原样搬进 note.kernel_id，离线工具
     // 用它校验候选 kernel.elf（见 Docs/Postmortem/postmortem_automation_draft.md §4）。
     kernel_identity_t kernel_id;
+    // ── v12：本次启动的冻结盐（init Phase 1a 生成）──
+    // panic 转储用它命名：`Panic_<salt>.vmcore`，与 Linux vmcore 一眼区分；
+    // 撞名时对盐做 Base32 +1（boot_salt_b32_plus）。全零 = 未提供（退回旧命名）。
+    boot_salt_t boot_salt;
 };
