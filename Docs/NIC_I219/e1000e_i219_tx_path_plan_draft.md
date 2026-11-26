@@ -139,12 +139,97 @@ TCG 只负责“别把已经能跑的东西改坏”。
 | 跳 | 一句话 | 主要产物 | 验证位置 |
 |---|---|---|---|
 | **H0** | 只读看清这颗 I219 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | TCG（82574L 走同一函数）+ 真机 |
-| **H1** | PHY 访问原语与所有权 | MDIC read/write、HV 分页、SWFLAG guard、`e1000e phyrd/phywr` | TCG + 真机 |
-| **H2** | PCH 生命周期 | SMBus 解绑 / ULP / LANPHYPC / K1 / PHY reset / 自协商 / RAR0 | 真机为主 |
+| **H1** | 复用过桥：`family_ops` 接口 + 共用 MDIC + **82574 profile** | `phy_mdic.cpp`、`family_82574.cpp`、`e1000e phyrd/phywr` | TCG（行为与现状一致）+ 真机只读 |
+| **H2** | PCH profile 与生命周期 | `family_pch.cpp`：HV 分页 / SWFLAG / ULP / SMBus / LANPHYPC / K1 / PHY reset / 82577 copper | 真机为主 |
 | **H3** | TX 集成与日志契约 | hello 帧、`tx_hello` 日志、脚本段、实机闭环 | TCG 回归 + 真机验收 |
 
 后续（本文不做，只留接口位置）：RX 环、MSI-X、EEE/post-link workarounds、
 SpDB 四流。
+
+### 2.1 复用架构：一个 `online`，两份 profile
+
+**结论**：PHY 初始化确实是主要差异点（家族代码的约 3/4），但不是唯一。
+另外三处差异（设备表、TIPG、MAC 来源）里有两处可以直接**统一掉**；
+最后真正“必须两套”的只有 PHY 的 4 项：**分页读写、prepare、copper_setup**
+——复位则是共用流程 + 一个 `cfg_done` 钩子。
+
+**可复用的底子已经很大**：v1 除 `locate()` 的 ID 表外没有任何家族分支——
+TX 环 105 行、ISR 121 行、reclaim 93 行、wait 58 行、quiesce 40 行全部与
+硅片无关。所以这不是“写两套驱动”，而是“把 PHY 抽成 profile”。
+
+**差异清单**（A=完全共用，B=共用流程+参数/小钩子，C=家族独立函数，
+D=主动统一、消除差异）：
+
+| 差异点 | 82574 | I219（pch_mtp） | 处理 |
+|---|---|---|---|
+| 设备 ID / mac_type | `10D3/10F6/150C` | `550A/550B` | **B**：constexpr 表 |
+| PHY 传输（MDIC 握手） | 同一段 | 同一段 | **A** |
+| PHY 分页 | reg 22 选页 + addr 1 | HV 规则（addr 1/2，page≥768 用 reg 号） | **C**：两个函数 |
+| PHY 所有权 / PM 绕过 | 无 | SWFLAG + ULP + SMBus + LANPHYPC + K1 | **C**：PCH 独有，82574 空实现 |
+| PHY 复位 | `CTRL.PHY_RST` + 延时 | 同上 + `get_cfg_done(LAN_INIT_DONE)` | **B**：同一流程 + `cfg_done` 钩子 |
+| PHY 上电 | 清 `BMCR.PDOWN` | 同 | **A** |
+| 铜缆物理层 | M88 `copper_link_setup` | 82577 + MDIX + `ASSERT_CRS_ON_TX` | **C**：两个函数 |
+| 自协商 | advertise + `ANRESTART` | 同 | **A** |
+| MAC 地址来源 | Linux 读 NVM | Linux 读 NVM | **D**：都读 RAR0（硬件已预载） |
+| TIPG | Linux 不写（用 NVM 默认） | 只改 IPGT | **D**：都只改 IPGT 字段，不碰 IPGR1/2 |
+| PBA / 流控 / MTA | 不用 | 不用 | **D**：都不写 |
+| TX 环 / MSI / DD / offline | — | — | **A** |
+
+**最小家族面（接口）**：
+
+```cpp
+struct phy_ctx;                      // mdic 句柄 + page 缓存 + phy_addr + SWFLAG 状态
+
+struct family_ops {
+    // 分页读/写：PCH 的实现内部持 SWFLAG，82574 直接 MDIC
+    loc_code_t (*read_reg)(phy_ctx&, uint32_t page, uint32_t reg, uint16_t*);
+    loc_code_t (*write_reg)(phy_ctx&, uint32_t page, uint32_t reg, uint16_t);
+    // 生命周期
+    loc_code_t (*prepare)(phy_ctx&);        // PCH: gate/ULP/SMBus/LANPHYPC/K1；82574: 空
+    loc_code_t (*reset)(phy_ctx&);          // pulse + cfg_done；82574 只需延时
+    loc_code_t (*copper_setup)(phy_ctx&);   // M88 或 82577
+};
+
+struct family_profile {
+    uint16_t              device_ids[4];
+    device::mac_type      mac;
+    uint32_t              phy_ids[3];   // 82574: 0x01410CB1；PCH: 0x015400A0
+    const family_ops*     ops;
+};
+```
+
+**共用 `online()` 骨架**（对外只有一个 `online`，内部没有 `if (pch)`）：
+
+```
+identify() → quiesce() → p = profile_for(device_id)
+  → p.ops->prepare()        // 82574: 空；PCH: 策略性绕过 PM 坑
+  → p.ops->reset()
+  → power_up()              // 共用：清 BMCR.PDOWN（经 p.ops->write_reg）
+  → id = identify_phy(); 与 p.phy_ids 比对
+  → p.ops->copper_setup()
+  → observe_link()          // 共用：BMSR + STATUS，只观测
+  → mac = read_rar0()       // 共用
+  → tipg_configure()        // 共用：只改 IPGT 字段
+  → tx_setup() → isr_setup()
+```
+
+**纪律**：
+
+1. `online()` 里**不允许出现 `if (pch)` / `switch (device_id)`**；
+   家族判断只出现在 `profile_for(device_id)` 一处。
+2. 每个 ops 自己管等待/超时/SWFLAG；共用层只看返回码。
+3. 任何一步失败统一转 `phase=failed`，失败点由 family 函数写日志。
+4. **82574 profile 先落地**，TCG 立刻证明“抽接口没改坏行为”；
+   PCH profile 后加，共用层不动。
+
+**代码布局**：
+
+```
+device_v1.cpp      online 骨架 + 环/MSI/offline（新增约 60 行接线）
+phy_mdic.cpp       MDIC 传输，共用（约 80 行）
+family_82574.cpp   profile + 4 个 ops（约 180 行）
+family_pch.cpp     profile + prepare/read/write/reset/copper（约 450 行）
+```
 
 ---
 
@@ -211,81 +296,87 @@ e1000e: phy KMRNCTRLSTA=0x... RAR0=40:c2:ba:4c:cb:64 PBA=0x0006001a
 `device_v1.hpp`（新私有方法 + `phydump` 结果结构）、`csr.hpp` 无需改、
 `e1000e_kshell_commands.cpp`（`phy` 子命令）。
 
+> H0 的 MDIC 读先写成最小 helper；H1 抽到 `phy_mdic.cpp` 时**只搬家不改
+> 逻辑**（拆改分离，宪法 §7.2），H0/H1 的 commit 各自独立。
+
 ---
 
-### H1 — PHY 访问原语与所有权
+### H1 — 复用过桥：接口 + 共用 MDIC + 82574 profile
 
-**目的**：把“能读一个寄存器”升级为“能安全地读写任意 PHY 页”，
-并把所有权（SWFLAG）语义固定下来。
+**目的**：先把 `online()` 与 PHY 解耦，**用 82574 把骨架和接口在 TCG 上
+压稳**，再让 H2 只加一份 PCH profile。这一跳结束时，82574 路径的行为必须
+与现在完全一致。
 
-**要实现的四件东西**
+**本跳交付**
 
-1. **`mdic_read/mdic_write`**（`phy.c:129/208` 的行为）
+1. **接口定义**（§2.1）：`family_ops` / `family_profile` / `phy_ctx`。
+   `online()` 骨架只依赖接口，不认设备 ID。
+
+2. **`phy_mdic.cpp`：共用 MDIC 传输**（`phy.c:129/208`）
    ```
    MDIC = data | reg<<16 | phy_addr<<21 | OP
    有界轮询 READY（上限 ≈ 640×3 × 50us）
    成功 = READY=1 && ERROR=0 && 回读 reg 字段 == 请求 reg
    ```
-   三条同时判，缺一条都按失败（只看 READY 会把“读到了别的寄存器”当成功）。
-   超时/错误返回 `loc_code_t`，由调用方决定是否进 `failed`。
+   三条同时判，缺一条都按失败。**这段代码两个家族一字不差**，
+   页面策略在调用者（profile）里。
 
-2. **`phy_read_hv / phy_write_hv`**（`phy.c:2796/2904`）
-   ```
-   page = offset >> 5
-   phy_addr = (page >= 768) ? 1 : 2        // e1000_get_phy_addr_for_hv_page
-   page >= 768 → 低 5 位是寄存器号；page < 768 → 走 16/17 地址-数据端口
-   ```
-   `phy.hpp` 的 `addr::phy_reg()` 已经给出编码，这里只补“谁用 addr 1 / 谁用 addr 2”。
+3. **`family_82574.cpp`：profile + 4 个 ops**
+   - `read_reg/write_reg`：`BM_PHY_PAGE_SELECT(22)` 选页 + addr 1；
+   - `reset`：`CTRL.PHY_RST` 脉冲 + `reset_delay_us`；
+   - `copper_setup`：M88 路径（advertise 由共用层写）；
+   - `prepare`：空实现。
 
-3. **`swflag_guard`**（RAII，`ich8lan.c:1883`）
-   ```
-   构造：等 SWFLAG=0（100×1ms）→ 置 1 → 等它站住（1000×1ms）
-   析构：清 0；若已被别人清掉，记 debug，不假装成功
-   纪律：持锁在外，逐个寄存器访问在内；不允许每个寄存器各抢一次
-   ```
-   这是本项目第一次在 e1000e 里引入锁语义，**必须在同一 commit 更新
-   `Docs/LockDiscipline.md`**（宪法 §3.3）。
+4. **`online()` 接线**：`probe()` 改成“identify → quiesce → profile →
+   prepare → reset → power_up → phy_id → copper_setup → link 观测 →
+   RAR0 → tipg → tx_setup → isr_setup”，82574 走通即证明骨架正确。
 
-4. **`check_reset_block()`**（`ich8lan.c:2182`，只判定不绕过）
-   ```
-   轮询 FWSM.RSPCIPHY 最多 30×10ms；超时即“PHY 复位被阻断”
-   ```
-   H1 只做成只读判定，供 H2 在 PHY reset 前调用。
+5. **命令**：`e1000e phyrd <page> <reg>`（SAFE）与
+   `e1000e phywr <page> <reg> <value>`（DANGEROUS），都走 profile 的
+   read/write，不另开直通后门。
 
-**命令**（H1 引入写通道，风险分级要显式）
+**判据**
 
-```
-e1000e phyrd <page> <reg>          # SAFE，读
-e1000e phywr <page> <reg> <value>  # DANGEROUS（与 reset 同级要确认）
-```
+- TCG 回归：82574 的 `online` / `tx` / `txhold` / `offline` 行为与改动前
+  一致，日志只允许**新增** PHY 行；
+- TCG：`phyrd 0 2` / `phyrd 0 3` 得到 `0x0141` / `0x0CB1`；
+- 真机：H0 的只读报告仍然成立（同一套 read 路径）。
 
-`phywr` 只做“按请求写 + 回读校验”，不附带任何流程；流程一律在 H2 的
-带名字的函数里，不允许从 kshell 手工拼 bring-up 序列。
+**H2 才做**：HV 分页、SWFLAG、`check_reset_block`、`prepare`
+（gate/ULP/SMBus/LANPHYPC/K1）、82577 `copper_setup`——全部落在
+`family_pch.cpp`，**不改共用层**。
 
-**上下文纪律（必须先确认）**：PHY 等待跨度到秒级（SWFLAG 1 s、ULP 2.5 s），
+**上下文纪律（H1 就要定）**：PHY 等待跨度到秒级（SWFLAG 1 s、ULP 2.5 s），
 不能忙等。若 kshell 命令路径的线程允许 `kthread_sleep`，就地等待；
 否则整个 PHY 流程放进一个 kthread（同 `txhold` 的 `creat_kthread` 模式）。
 **不允许在 ISR / panic 路径里调 PHY 访问。**
 
-**判据**
-
-- TCG：读 `PHYID1/2`（addr 1）、读 page 0 的 BMCR/BMSR；
-  写 BMCR 再读回（注意 QEMU 会自清 RESET/ANRESTART 位，属预期）；
-  SWFLAG acquire/release 在 QEMU 上应恒为“可获取”。
-- 真机：`phyrd 769 23`（CV_SMB_CTRL）、`phyrd 0 0`（BMCR）能稳定重复 10 次
-  不出 ERROR；SWFLAG 在无 ME 时应能拿到并在退出时归还。
-
-**改动文件**：新增 `src/include/.../phy_access.hpp` 或直接扩展 `phy.hpp`
-（按设计方偏好，倾向新文件，`phy.hpp` 保持“纯常量”）、`device_v1.cpp`
-（实现）、`e1000e_kshell_commands.cpp`（两条命令）、`Docs/LockDiscipline.md`。
+**改动文件**：新增 `phy_access.hpp`（接口 + `phy_ctx`）、`phy_mdic.cpp`、
+`family_82574.cpp`；`device_v1.cpp`（骨架接线）、
+`e1000e_kshell_commands.cpp`（两条命令）。
 
 ---
 
-### H2 — PCH 生命周期（写路径，真机为主）
+### H2 — PCH profile 与生命周期（写路径，真机为主）
 
 **目的**：把 PHY 从“固件/ME 留下的任意状态”带到“能自协商、能通链路”，
 并读出 MAC。顺序照 `init_phy_workarounds_pchlan`（`ich8lan.c:341`），
 但**每一步都要有可读判据**，失败停在具名步骤。
+
+**范围纪律**：这一跳**只新增 `family_pch.cpp`**，共用层与 `online()` 骨架
+不动。PCH profile 实现的就是 §2.1 那 5 个 ops：
+
+| op | 要点 |
+|---|---|
+| `read_reg/write_reg` | HV 分页：`page = off>>5`；`page>=768` → addr 1、低 5 位是寄存器号；`page<768` → addr 2、走 16/17 地址-数据端口。内部持 SWFLAG |
+| `prepare` | gate → ULP → SWFLAG → K1 → SMBus/LANPHYPC（下表） |
+| `reset` | `check_reset_block` → `CTRL.PHY_RST` 脉冲 → `get_cfg_done(LAN_INIT_DONE)` + 清 `PHYRA` |
+| `copper_setup` | 82577：`ASSERT_CRS_ON_TX`/DOWNSHIFT、MDIX auto、KMRN 参数；advertise 由共用层写 |
+
+SWFLAG 纪律（`ich8lan.c:1883`）：构造等 0（100×1 ms）→ 置 1 → 等站住
+（1000×1 ms）；析构清 0，若已被别人清掉只记 debug、不假装成功。
+**这是本项目第一次在 e1000e 里引入锁语义，必须在同一 commit 更新
+`Docs/LockDiscipline.md`**（宪法 §3.3）。
 
 ```
 PCH bring-up（仅 pch_mtp：0x550A/0x550B）
@@ -379,16 +470,21 @@ e1000e: pch step=mac ok rar0=40:c2:ba:4c:cb:64
 
 #### 3.1 家族门正式放开
 
-`family_allowed()` 接受 `0x550A/0x550B`，`mac_type = pch_mtp`。
-但**不是为了放而放**：`probe()` 里 PCH 分支必须走完 H2 才允许进 `tx_setup()`。
-反例（必须避免）：门放开了、H2 失败、代码继续开 `TCTL.EN` —— 那正是
-当初加门禁要防的“TCTL 开着、PHY 没初始化”半状态。做法：
+门禁不再是 `family_allowed()` 的硬编码列表，而是 `profile_for(device_id)`
+是否返回非空：82574 profile 与 PCH profile 都注册后，`0x550A/0x550B`
+自然通过。但**不是为了放而放**：`online()` 的骨架顺序保证
+“PHY 没就绪就不会进 `tx_setup()`”。反例（必须避免）：门放开了、
+PHY 步骤失败、代码继续开 `TCTL.EN` —— 那正是当初加门禁要防的
+“TCTL 开着、PHY 没初始化”半状态。做法：
 
 ```
-probe():
-  quiesce → （PCH：pch_bringup 成功才继续）→ tx_setup
-  任一步失败 → phase=failed，绝不进 tx_setup
+online():
+  identify → quiesce → profile
+  → PHY 段（任一步失败 → phase=failed，直接返回）
+  → tx_setup → isr_setup
 ```
+
+#### 3.2 修正 TIPG 写法（真机差异）
 
 #### 3.2 修正 TIPG 写法（真机差异）
 
@@ -489,14 +585,17 @@ log flush
 
 | 文件 | H0 | H1 | H2 | H3 |
 |---|---|---|---|---|
-| `device_v1.hpp` | 拆接口、`attach_readonly`、phy 快照结构 | mdic/hv/swflag 声明 | PCH 段声明 | `hello`/link 字段 |
-| `device_v1.cpp` | `identify()`/`locate()` 拆分、只读报告 | 原语实现 | `probe()` 接 PCH | 门禁、TIPG、hello |
-| 新增 `pch_bringup.cpp` | — | — | ✅ 全部流程 | 调用点 |
-| `phy.hpp` | 不动（纯常量） | 可能新增 `phy_access.hpp` | 复用 | 复用 |
-| `csr_bits.hpp` | 可能要补 ULP/K1/FEXTNVM 位常量 | 同左 | 同左 | 同左 |
+| `device_v1.hpp` | 拆接口、`attach_readonly`、phy 快照结构 | 持有 `profile*` | — | `hello`/link 字段 |
+| `device_v1.cpp` | `identify()`/`locate()` 拆分、只读报告 | `online()` 骨架接线 | **不改** | 门禁、TIPG、hello |
+| 新增 `phy_access.hpp` | — | ✅ 接口 + `phy_ctx` | — | — |
+| 新增 `phy_mdic.cpp` | — | ✅ 共用 MDIC | — | — |
+| 新增 `family_82574.cpp` | — | ✅ profile + 4 ops | — | — |
+| 新增 `family_pch.cpp` | — | — | ✅ profile + 5 ops | — |
+| `phy.hpp` | 不动（纯常量） | 不动 | 复用 | 复用 |
+| `csr_bits.hpp` | 可能要补 ULP/K1/FEXTNVM 位常量 | — | 同左 | 同左 |
 | `e1000e_kshell_commands.cpp` | `phy` | `phyrd/phywr` | `status` 字段 | `hello`，日志契约 |
 | `scripts/kshell/e1000e.txt` | — | — | — | ✅ |
-| `Docs/LockDiscipline.md` | — | ✅ SWFLAG | — | — |
+| `Docs/LockDiscipline.md` | — | — | ✅ SWFLAG | — |
 
 新增常量一律按 Linux 原名注释出处（`ich8lan.c:xxxx` / `defines.h:xxx`），
 不造名字、不猜位。
@@ -536,6 +635,7 @@ log flush
 | D6 | 🟡 默认 3 轮 | 3 轮 cycle 顺带验证 online/offline 幂等；对端工具原生支持。 |
 | D7 | 🟡 默认保留 | `phywr` 保留但标 DANGEROUS，只用于真机排障。 |
 | D8 | ✅ 已定 | offline 不回滚 PHY（`PDOWN` 保持 0、advertise 不变），否则第二轮幂等判据无法成立。 |
+| D9 | ✅ **已定（设计要求）** | **最大复用**：对外只有一个 `online`，内部是“共用骨架 + `family_ops` profile（82574 / PCH 各一份）”；家族判断只允许出现在 `profile_for(device_id)` 一处，共用层不出现 `if (pch)`。详见 §2.1。 |
 
 ---
 
