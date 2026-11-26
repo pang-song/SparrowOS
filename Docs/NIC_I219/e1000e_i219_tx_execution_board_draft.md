@@ -281,9 +281,13 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
 - **link**：`up / 10M / full`、`waited_ms=20079`、`samples=201`、
   `partner1000=unknown`（`stat1000=0x0000` rc=0 全程不变）、`stable=no`。
   201 次采样里 `(speed,fd)` 一次未变 → 我方 20 s 内**从未**看到 1000。
-- **对端矛盾**：LpVice r8169 在 21:01:05 报过 5 s 的 `1Gbps/Full`，而我方
-  `STATUS` 恒为 `0x40080203`（10M）。1000BASE-T 的 master/slave 解析没有
-  同步完成：对端短暂进 1G 又掉，我方 PHY 没进 1000。
+- **时间线重算（2026-11-26 晚修正）**：`kshell_log` 里作业环行的 `[ms]` 是
+  **drain 时间**，不是产生时间。用 pcap 帧时间 + 脚本周实时行重算
+  （boot ≈ 21:00:54）：online 21:01:09.8 → 等待窗口 21:01:09.8–21:01:30.2；
+  对端 1G 出现在 **21:01:05（online 之前，开机残留）** 与 **21:01:41
+  （offline/重启之后，Linux 接管）**，窗口内对端**全程 10M**。
+  ⇒ 此前「两边矛盾、master/slave 未同步」的判读**作废**。真正结论：
+  **我方从未协商到 1G**，且 1G 在「我方不驱动 PHY」时一直存在。
 - **帧**：tx 3 + txhold 4，`frames=7/7`、`irqs=2`、`reclaimed=7`；
   LpVice 收到 7 帧 60B `0x88b5`（21:01:30，10M 窗口）。
 - **panic**：20:38 的 `#GP` **未复现**。两次 kernel.elf（`5433f76`）与脚本
@@ -292,7 +296,13 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
   （kshell 用的是 `5572e3f9-…`），所以没有 RIP/vmcore。下次复现必须抓屏
   （`log.uart=1`）或让 panic 转储落到存在的卷。
 - **PM 决定落地**：不再调 link，**以 10M 进 H3**（hello 验收不依赖 1G）。
-- **1G 独立项**（不阻塞 H3）：查本侧 PHY 在 1000 窗口的 HV/1000 状态、
-  `MII_STAT1000` 为何恒 0、是否 downshift、master/slave 配置。
+- **1G 独立项**（不阻塞 H3）：候选根因按优先级为
+  ① 漏了 `post_phy_reset`/`hv_phy_workarounds` 的收尾（`I82577_MSE_THRESHOLD=0x0034`、
+  `k1_gig_workaround_hv(link=true)`、`BM_PORT_GEN_CFG`、NVM 的 `sw_lcd_config`/
+  `oem_bits_config`——本阶段完全没读 NVM），叠加我们显式开的 downshift 与
+  无 LSC 复核；② `advertise`/`CTRL1000` 是否真的落到铜口。
+  一次只读取证（H2e）即可分开：`MII_ADVERTISE(4)`/`MII_LPA(5)`/`MII_CTRL1000(9)`/
+  `MII_STAT1000(10)` + `I82577_PHY_STATUS_2(26)`（`0x0200`=1000Mbps，独立于
+  MAC STATUS）+ EMI `I82577_MSE_THRESHOLD(0x0887)` + `I82577_CFG(22)`。
 - 报告：`real_mechain_test/logs/20261126-2101_pslaptop_h2d1.md`、
   `real_mechain_test/logs/20261126-2038_pslaptop_h2d1_panic.md`。
