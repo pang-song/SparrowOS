@@ -156,26 +156,26 @@ common_idle:
     jmp .loop_idle
 
 ; ─────────────────────────────────────────────────────────────────────────────
-; [FIX-H1] sched_commit_and_iret —— 在静态提交栈上完成发布，再从静态帧 iretq
+; [FIX-H1] sched_commit_and_iret —— 在每核提交栈上完成发布，再从提交帧 iretq
 ;
 ; C 侧约定（详见 Docs/Debug/sched_handoff_commit_fix_draft.md）：
 ;   rdi = &sched_commit_area（frame 是首字段 ⇒ &area 即帧指针）
-;   rsi = 静态提交栈顶（16 字节对齐）
+;   rsi = 每核提交栈顶（16 字节对齐）
 ;   调用前已 cli；本函数不返回。
 ;
 ; 为什么必须这样：旧实现发布之后仍会 call atomic_load_from —— call 压返回地址、
 ; 被调用者把入参溢出到 -0x8(%rbp)，全都写在 prev 的栈上；样本 fx004/005/007/008
 ; 的 atomic_load_from 正是把这些槽重载成 0/野值（CR2=0xf0/0x5d2b361/0x1d71）。
-; 本 stub 用 mov rsp 一次切断旧栈，之后旧栈只剩读语义（frame 在静态区）。
+; 本 stub 用 mov rsp 一次切断旧栈，之后旧栈只剩读语义（frame 在提交区）。
 ; ─────────────────────────────────────────────────────────────────────────────
 global sched_commit_and_iret
 sched_commit_and_iret:
     mov r12, rdi            ; r12 = area（= &frame）；callee-saved，跨 call 保留
-    mov rsp, rsi            ; ① 切到静态提交栈：此后旧栈不再被任何指令触碰
+    mov rsp, rsi            ; ① 切到每核提交栈：此后旧栈不再被任何指令触碰
     xor rbp, rbp            ; 切断旧栈帧链（避免误从旧栈回溯/取局部）
     mov rdi, r12
-    call sched_commit_publish   ; ② 在静态栈上发布（登记换人/补投/清 leaving+门）
-    mov rsp, r12            ; ③ rsp = &area->frame（静态区）
+    call sched_commit_publish   ; ② 在提交栈上发布（登记换人/补投/清 leaving+门）
+    mov rsp, r12            ; ③ rsp = &area->frame（提交区）
     pop rax
     pop rbx
     pop rcx

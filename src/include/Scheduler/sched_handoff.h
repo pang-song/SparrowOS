@@ -12,7 +12,7 @@
  *   · g_cpu_running[cpu]  —— [FIX-F4 / MS-1/2/4/5] 「某核当前占用哪片任务栈」的登记。
  *        sched() 完成交接时写入；只要一个 task 仍在任一核的该登记里，就视为「还在跑」。
  *   · g_cpu_leaving[cpu]  —— [FIX-H1] 「某核正在离开哪片栈」：sched() 决定换栈之后、
- *        真正在静态提交栈上完成发布之前，prev 仍占着本核旧栈（iret 帧与 sched 局部都在上面）。
+ *        真正在每核提交栈上完成发布之前，prev 仍占着本核旧栈（iret 帧与 sched 局部都在上面）。
  *        判定「task 是否仍占某片栈」必须同时看 running 与 leaving。
  *   · g_cpu_in_sched[cpu] —— [FIX-F3 / MS-2/14] 每核「正在调度」门，使 resched 不可重入。
  *   · g_sched_ncpu        —— 核数快照（= logical_processor_count），避免扫描越界。
@@ -33,9 +33,13 @@ class task;
 // 0/null = 本核尚无登记（启动早期）。
 extern task* volatile g_cpu_running[MAX_PROCESSORS_COUNT];
 
-// [FIX-H1] 每核「正在离开的任务栈」：sched() 已决定切走，但本核还没切到静态提交栈、
+// [FIX-H1] 每核「正在离开的任务栈」：sched() 已决定切走，但本核还没切到每核提交栈、
 //          也还没发布。此期间 prev 的栈【仍被本核使用】（iret 帧 + sched 局部变量）。
-//          只有 sched_commit_publish() 在静态栈上跑完才会清空。
+//          只有 sched_commit_publish() 在提交栈上跑完才会清空。
+//          [方案 C] 发布点是 stack_alloc() 给的每核 4 KiB 提交栈（栈底带未映射
+//          guard page）：`sched_commit_publish()` 内**禁止任何堆分配**；
+//          ready_queue 节点由 sched() 在 cli 之前、用 prev 的内核栈预先分配
+//          （sched_commit_area::ready_spare），publish 只做链接。
 extern task* volatile g_cpu_leaving[MAX_PROCESSORS_COUNT];
 
 // [FIX-F3] 每核「正在调度」门：next_task_with_routine()/resched() 入口置位，

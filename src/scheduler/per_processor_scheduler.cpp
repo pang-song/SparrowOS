@@ -10,6 +10,8 @@
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：自证指纹 / 面包屑 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
 #include "arch/x86_64/mem_init.h"     // logical_processor_count
+#include "init/init_fatal.h"          // sched_handoff_init 分配失败：boot 收尸
+#include "memory/all_pages_arr.h"     // __wrapped_pgs_valloc / stack_alloc
 
 extern "C" void secure_hlt();
 static void* secure_hlt_wrapper(void* unused) {
@@ -80,6 +82,15 @@ static inline KURD_t make_sched_set_state_fatal()
     k.event_code = Scheduler::SCHEDULER_EVENTS::EVENT_CODE_SET_STATE;
     k.reason = Scheduler::SCHEDULER_EVENTS::COMMON_FATAL_REASONS::STATE_TRANSITION_FAIL;
     return set_fatal_result_level(k);
+}
+
+// [方案 C] 预分配 ready_queue 节点失败：与 insert_ready_task 的入队失败同一 KURD 形状。
+static inline KURD_t make_insert_ready_fail_kurd()
+{
+    KURD_t k = scheduler_default_kurd();
+    k.event_code = Scheduler::SCHEDULER_EVENTS::EVENT_CODE_INSERT_READY_TASK;
+    k.reason = Scheduler::SCHEDULER_EVENTS::COMMON_FAIL_REASONS::INSERT_FAIL;
+    return set_result_fail_and_error_level(k);
 }
 
 static inline void panic_with_kurd(x64_standard_context_v2 *frame, KURD_t kurd)
@@ -218,26 +229,49 @@ uint32_t g_sched_ncpu = 0;
 //                      在发布之后从旧栈重载，已被新属主覆盖成 0 / 0x5d2b271 / 0x1c81
 //   → 只把 snap 搬出旧栈不够：发布之后 sched() 仍在【读】自己的旧栈帧、call 仍在【写】它。
 //
-// 本结构每核一份：帧放静态区，发布函数在静态栈上跑，最后从静态帧 iretq。
+// 本结构每核一份：帧放提交区，发布函数在独立提交栈上跑，最后从 frame iretq。
 // 发布之后本核对旧栈零读写 ⇒ 新属主再怎么踩旧栈都踩不到交接数据。
+// 提交区本体（含每核 stack_alloc 出来的 4 KiB 栈）在首次调度前按真实核数分配，
+// BSS 只留 g_sched_commit 指针。
 // ═══════════════════════════════════════════════════════════════════════════
 struct sched_commit_area {
     x64_standard_context_v2 frame;              // 必须是首字段：asm 直接用 &area 当帧指针
-    uint8_t  stack[2048] __attribute__((aligned(16)));  // 发布函数专用栈（16 对齐）
+    // 发布专用栈：由 stack_alloc() 单独分配 1 个 4 KiB 可用页；[stack_base-4K,
+    // stack_base) 是未映射的 guard page，栈向低处长、踩穿即 #PF（not-present），
+    // 不会再静默改写 frame。stack_top 是 asm 的 rsi（初始 rsp）。
+    vaddr_t  stack_base;
+    vaddr_t  stack_top;
     per_processor_scheduler* sched;             // 本核调度器（补投 prev 要拿 sched_lock）
     task*    prev;
     task*    to_run;
     uint32_t cpu;
     uint32_t need_publish;                      // prev && prev != to_run
+    // [方案 C] 预先分配好的 ready_queue 节点：由 sched() 在 prev 的内核栈上、
+    // 任何自旋锁之外、cli 之前准备好；publish 在 4 KiB 提交栈上只做链接，不再分配。
+    // 未用掉时留作本核下一次的备用节点（提交栈上不 free：释放路径同样可能变深）。
+    // 只由本核 sched()/publish 触碰。
+    Ktemplats::list_doubly<task*>::node_handle* ready_spare;
 };
-static sched_commit_area g_sched_commit[MAX_PROCESSORS_COUNT];
 
-// asm（src/scheduler/yield.asm）：rsp 切到静态提交栈 → call sched_commit_publish →
+// BSS 里只留数组指针：提交区按 logical_processor_count 在首次调度前堆分配
+// （见 sched_handoff_init）。这样 .bss 不再为 MAX_PROCESSORS_COUNT 预留一份
+// sched_commit_area 大数组。
+static sched_commit_area* g_sched_commit = nullptr;
+
+// 每核提交栈的可用页数（不含 stack_alloc 自带的 guard page）。
+constexpr uint64_t k_commit_stack_pages = 1;
+
+// asm（src/scheduler/yield.asm）：rsp 切到每核提交栈 → call sched_commit_publish →
 // 从 &area->frame 恢复 GPR 并 iretq。不返回。
 extern "C" [[noreturn]] void sched_commit_and_iret(sched_commit_area* a, uint8_t* stack_top);
 
-// 在【静态提交栈】上执行发布：此时本核已不在 prev 的栈上。
+// 在【每核 4 KiB 提交栈】上执行发布：此时本核已不在 prev 的栈上。
 // 语义与旧交接点一致（task_lock 内换登记 + wake_pending 补投），只是发生时机后移。
+//
+// [方案 C] 本函数运行在 stack_alloc() 给的 4 KiB 页上（栈底是不可访问的 guard
+// page，踩穿即 #PF，不会静默改写 frame）：**禁止任何堆分配**（new / kalloc /
+// FreePagesAllocator / list_doubly::allocate_node）。ready_queue 节点由 sched()
+// 在切栈之前预先分配好（a->ready_spare），这里只做链接。
 extern "C" void sched_commit_publish(sched_commit_area* a)
 {
     const uint32_t cpu = a->cpu;
@@ -260,13 +294,19 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
             }
         }
         if (enqueue) {
-            spinlock_interrupt_about_guard gs2(a->sched->sched_lock);
-            KURD_t k = a->sched->insert_ready_task(prev, false);
-            if (error_kurd(k)) panic_with_kurd(k);
+            // 与 insert_ready_task 的语义对齐：idle 不入 ready_queue（try_take 直接兜底）。
+            // 其余前置条件已由上面 set_ready() 保证（非空、state==ready）。
+            if (!a->sched->is_the_idle_task(prev)) {
+                spinlock_interrupt_about_guard gs2(a->sched->sched_lock);
+                if (!a->sched->ready_queue.link_prepared_back(a->ready_spare))
+                    panic_with_kurd(make_insert_ready_fail_kurd());   // 节点缺失=编排违约
+                a->ready_spare = nullptr;   // 句柄已归链表
+            }
         }
+        // 未入队（无 wake / 非 blocked / idle）时 ready_spare 原样留给下一次。
     }
     if (cpu < MAX_PROCESSORS_COUNT) {
-        // 到这里本核已在静态栈上、且（need_publish 时）登记/队列都已稳妥：
+        // 到这里本核已在提交栈上、且（need_publish 时）登记/队列都已稳妥：
         // 现在才允许别的核把 prev 认领走、或让回收者释放 prev 的栈。
         g_cpu_leaving[cpu] = nullptr;
         g_cpu_in_sched[cpu] = 0;
@@ -278,12 +318,38 @@ void sched_handoff_init()
     uint32_t n = logical_processor_count;
     if (n == 0 || n > MAX_PROCESSORS_COUNT) n = MAX_PROCESSORS_COUNT;
     g_sched_ncpu = n;
+
+    // ── 提交区：BSS 只留指针，本体按真实核数堆分配（首次调度前，只做一次）──
+    if (g_sched_commit != nullptr)
+        return;
+
+    const uint64_t bytes = (uint64_t)n * sizeof(sched_commit_area);
+    const uint64_t pages = (bytes + 0xFFFull) >> 12;
+    KURD_t kurd{};
+    void* raw = __wrapped_pgs_valloc(&kurd, pages,
+                                     page_state_t::kernel_pinned, 12);
+    if (raw == nullptr || error_kurd(kurd))
+        init_fatal::halt(SRC_LOC());
+    g_sched_commit = static_cast<sched_commit_area*>(raw);
+    __builtin_memset(g_sched_commit, 0, pages << 12);
+
     for (uint32_t i = 0; i < MAX_PROCESSORS_COUNT; ++i) {
         g_cpu_running[i] = nullptr;
         g_cpu_leaving[i] = nullptr;
         g_cpu_in_sched[i] = 0;
-        g_sched_commit[i].cpu = i;
-        g_sched_commit[i].need_publish = 0;
+    }
+
+    for (uint32_t i = 0; i < n; ++i) {
+        sched_commit_area* const a = &g_sched_commit[i];
+        KURD_t sk{};
+        const vaddr_t base = stack_alloc(&sk, k_commit_stack_pages);
+        if (base == 0 || error_kurd(sk))
+            init_fatal::halt(SRC_LOC());
+        a->stack_base   = base;
+        a->stack_top    = base + (k_commit_stack_pages << 12);
+        a->cpu          = i;
+        a->need_publish = 0;
+        a->ready_spare  = nullptr;
     }
 }
 
@@ -366,9 +432,9 @@ void per_processor_scheduler::sched()
             (unsigned long long)wraith::rsp_now());
         panic_with_kurd(default_fatal());
     }
-    // [FIX-F2 / MS-6 / FIX-H1] 在 to_run->task_lock 内把上下文写进【每核静态帧】
+    // [FIX-F2 / MS-6 / FIX-H1] 在 to_run->task_lock 内把上下文写进【每核提交帧】
     // （不再是本函数栈上的 snap：那份帧在发布之后会被 prev 栈的新属主覆盖）。
-    const uint32_t cidx = self_cpu < MAX_PROCESSORS_COUNT ? self_cpu : 0;
+    const uint32_t cidx = self_cpu < g_sched_ncpu ? self_cpu : 0;
     sched_commit_area* const area = &g_sched_commit[cidx];
     area->cpu = self_cpu;
     area->prev = prev;
@@ -407,29 +473,46 @@ void per_processor_scheduler::sched()
     // 后续 call 的返回地址全在 prev 的栈上 → 新属主一开跑就踩（样本 fx003..fx008）。
     //
     // 新顺序：
+    //   ⓪ 在 prev 的 32 KB 内核栈上、所有自旋锁之外、cli 之前，把 ready_queue 节点
+    //      预分配好（方案 C）；publish 在 4 KiB 提交栈上只链接，绝不分配；
     //   ① 声明 g_cpu_leaving[cpu]=prev（try_take / release_kthread 都会因此延后）；
     //   ② cli（保持到 iretq；帧里的 RFLAGS 再恢复 IF）；
-    //   ③ 切到每核静态提交栈（asm 里 mov rsp）；
-    //   ④ 在静态栈上发布（登记换人 / 补投 / 清门）；
-    //   ⑤ 从静态帧 iretq —— 旧栈从此零访问。
+    //   ③ 切到每核提交栈（asm 里 mov rsp）
+    //   ④ 在提交栈上发布（登记换人 / 链接补投 / 清门）；
+    //   ⑤ 从 frame iretq —— 旧栈从此零访问。
     //
     // prev==to_run / prev==nullptr 时没有“换栈”语义，仍走原来的就地落地路径：
     // 此时本核仍独占这片栈，没有任何别的核能认领它，旧栈无并发写者。
+    //
+    // [方案 C 根因] 旧提交栈只有 2 KB 且紧贴 frame。旧 publish 在栈上就地 new
+    //   节点，会走 operator new → kalloc → alloc_heap → FreePagesAllocator::alloc
+    //   → BCB DFS，这条深度随堆碎片增长的链（实测 ≥2112 B），最先踩到紧随栈底的
+    //   iret 帧，表现为 iretq #GP(cs=1)（rip=sched_commit_and_iret）。
+    //   现在：① 分配提到 ⓪；② 提交栈改为 stack_alloc() 的 4 KiB 独立页，栈底自带
+    //   未映射 guard page —— 将来再踩穿是 #PF，而不是静默改写 frame。
     // ═══════════════════════════════════════════════════════════════════════
     if (area->need_publish) {
+        if (!area->ready_spare) {
+            area->ready_spare = ready_queue.prepare_node(prev);
+            if (!area->ready_spare) panic_with_kurd(make_insert_ready_fail_kurd());
+        } else {
+            // 备用节点来自上一次调度，其 value 可能是别的 task；链接前重设。
+            ready_queue.prepared_set_value(area->ready_spare, prev);
+        }
         g_cpu_leaving[self_cpu] = prev;    // ①
         asm volatile("cli" ::: "memory");  // ②
-        sched_commit_and_iret(area, area->stack + sizeof(area->stack));  // ③④⑤（不返回）
+        sched_commit_and_iret(
+            area, reinterpret_cast<uint8_t*>(area->stack_top));  // ③④⑤（不返回）
     }
     if (self_cpu < MAX_PROCESSORS_COUNT) {
         if ((const task*)g_cpu_running[self_cpu] != to_run)
             g_cpu_running[self_cpu] = to_run;
     }
     // [FIX-F3 / MS-2/14] 提交切换：清本核“正在调度”门（此后本核不再回到本栈）。
-    // （need_publish 路径的这道门在 sched_commit_publish() 里、静态栈上清；
+    // （need_publish 路径的这道门在 sched_commit_publish() 里、提交栈上清；
     //   这里只覆盖 prev==to_run / prev==nullptr 的就地落地路径。）
     if (self_cpu < MAX_PROCESSORS_COUNT) g_cpu_in_sched[self_cpu] = 0;
-    to_run->atomic_load_from(&area->frame);   // [FIX-F2/H1] 静态帧落地
+    to_run->atomic_load_from(&area->frame);   // [FIX-F2/H1] 提交帧落地
 }
 KURD_t per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
 {

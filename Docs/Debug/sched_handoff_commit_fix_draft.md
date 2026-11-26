@@ -171,3 +171,39 @@ NMI/#MC 走 IST（当前 ist=3/2），不写旧栈；但它们若在窗口内触
 4. **leaving 让 `try_take` 多一次延后**：相当于把 prev 的「可偷时刻」推迟了几十纳秒；
    对 bringup 窗口是可接受的代价，但需要观察有没有新的“空转”或饥饿现象（100 轮未出现）。
 5. 本修复只处理交接；DFS 递归上界（审查报告 §3.7）是独立问题，未动。
+
+---
+
+## 8. [方案 C] 把 ready_queue 节点分配移出静态提交栈（2026-11-26）
+
+**现场（32 GB vmcore + Intel PT 实证）**：`iretq` @ `sched_commit_and_iret` 触发
+`#GP(cs=1)`，panic 槽 `will=kernel_context cause #GP`，`rsp=area+0x80`。
+PT 环：`sched_commit_and_iret` → `sched_commit_publish` → `insert_ready_task` →
+`push_back` → `allocate_node` → `operator new` → `kalloc` → `alloc_heap` →
+`FreePagesAllocator::alloc` → `BCB_fnd_DeepFirst::dfs_find_free`，帧里残留
+`BCB_fnd_DeepFirst::default_success` 地址 → FUP 回到 `iretq`。该链在 2 KiB 提交栈上
+实测 ≥ 2112 B，最先踩的就是紧随栈底的 iret 帧（`frame+0x80`）。只有「堆里没有现成
+块、必须走 FPA + DFS」时才超，故间歇。
+
+**修法**：`sched()` 在 **prev 的 32 KiB 内核栈上、所有自旋锁之外、`cli` 之前**用
+`list_doubly::prepare_node()` 预分配节点；`sched_commit_publish()` 在提交栈上只调用
+`link_prepared_back()` 链接（零分配）。`need_publish` 时无条件准备（`wake_pending`
+只能在 `prev->task_lock` 内判定），publish 没用到就把节点留作本核下一次的
+`ready_spare`（提交栈上不 free，释放路径同样可能变深）。
+
+**提交区/栈的存放（设计方口径）**：BSS 只保留 `static sched_commit_area* g_sched_commit`
+指针；本体在首次调度前（`sched_handoff_init`）按 `logical_processor_count` 用
+`__wrapped_pgs_valloc` 堆分配。每核的提交栈不再内联在结构里，而是
+`stack_alloc(&kurd, 1)` 单独给 1 个 4 KiB 可用页——`stack_alloc` 在可用页低端
+自带一个未映射 guard page，`stack_top = base + 4 KiB`，栈向下踩穿即 `#PF
+(not-present)`，不会再静默改写 `frame`。
+
+**新增 API（`Ktemplats::list_doubly`）**：`node_handle`（= `node` 的公开别名）、
+`prepare_node(val)`、`prepared_set_value(n,val)`、`link_prepared_back(n)`、
+`discard_prepared(n)`；既有 `push_*` / `pop_*` / `clear` 语义不变。
+`frame` 仍为偏移 0，asm 的 `rdi=&area` / `rsi=stack_top` 约定不变。
+
+**未做**：只砍了这一条最深分配链；`set_ready`/`g_cpu_running`/门闩逻辑与锁序未变。
+**残余**：每核最多一个 spare 节点在 `ready_spare` 中跨调度存续（有界，随 scheduler
+对象常驻，不随 ready_queue 析构释放）；跨核 `insert_ready_task` 仍走原分配路径。
+
