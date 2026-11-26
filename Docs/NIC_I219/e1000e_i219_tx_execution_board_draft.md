@@ -15,8 +15,9 @@
 | H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | ✅ | ✅ `RESULT=OK` | 建议 | **完成** | `9aabd3f` + `bddf49a` |
 | H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `02be8f1` + `a9d64f2` |
 | H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | ✅ 功能 PASS（link 10M 抖动） | **完成（含 H2c 遗留）** | `4f0650c` + `ab91e15` |
-| H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | 待复测（H2c 一并验证） | **代码完成** | `d2c8e32` |
-| H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | **待上机** | **代码完成，等实机** | `6d9f5a5` |
+| H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `d2c8e32` |
+| H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | ⚠ 仍 10M | **完成（未达 1000M）** | `6d9f5a5` |
+| H2d | link 等待优先 1000M（20s，读对端 STAT1000） | 进行中 | — | 待复测 | **执行中** | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -197,3 +198,18 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
   （Linux `e1000_set_eee_pchlan`）与 downshift。
 - 复测要求：即使无响应，至少等 **35 s** 再断电（30 s 前端等待 + status drain
   会把最后一条 `enter` 行落盘）。
+
+---
+
+## 12. H2c 实机结论（2026-11-26 20:27）
+
+- **H2b.1 PASS**：begin 行齐全；作业完成、无冻结、正常复位。长等待改
+  `kthread_sleep` 的方向正确。
+- **H2c 步骤全过**：kglog 里 gate/ULP/swflag/k1/accessible/reset/cfg/
+  post-k1/copper 全 ok；文本日志缺 pch 行是 kglog 抢 drain 游标，不是丢日志。
+- **link 仍 10M**：本侧 autoneg 落 10M、stable=yes 1.9 s；对端 r8169 在
+  **11 s 后**才出现 1G。8 s 等待早已结束，1000M 的 workaround 没机会应用。
+- 帧：本次 7 帧 60B/0x88b5（10M 窗口）。
+- 下一步 H2d：优先 1000M、最长 20 s、读 `MII_STAT1000` 判断对端能力；
+  1G 出现后应用 K1_CLK_REQ/PLL 并观察是否站住。
+- 报告：`real_mechain_test/logs/20261126-2027_pslaptop_h2c.md`。
