@@ -434,3 +434,21 @@ tx_setup() 成功（TCTL.EN=1、环已回读）
 - MSI-X 表编程、多向量、多队列；
 - 超时巡逻线程、`tx_stuck_us` 的自动判死；
 - PHY / NVM / MAC / 链路。
+
+### 11.7 CI 与实体机共用脚本（2026-11-26）
+
+目的：一次回归脚本同时跑 stock QEMU 82574L 与 PSLaptop I219，不在两份
+脚本里维护两套 BDF。
+
+- `e1000e online` 的 BDF 可省略。省略时按 **PCI class base 02（Ethernet）
+  + vendor 0x8086** 枚举；唯一命中才落 `bdf`，0 个 / 多个都显式失败。
+  自动定位只选 BDF，**不放宽 `family_allowed()` 门禁**——I219 仍会被
+  `locate()` 拒绝并在日志里留下 vendor/device id。
+- 共用脚本：`scripts/kshell/e1000e.txt`，随 initramfs 打包。
+  实体机由 `/boot.cfg` 的 `kshell.script.path` 指向它；CI 用
+  `Tools/kshell-ci/run-script.sh --nic e1000e --script /scripts/e1000e.txt`。
+- 日志优先：脚本在每段危险操作前先 `kglog` + `log flush`，把原始全局环
+  与文本环落盘；脚本前端收尾仍无条件再 `log flush`。`log` / `kglog`
+  失败只打印、不计入 `failed`，因此 CI 没有日志卷时也不会判红。
+- 已知边界：本跳实体机只会得到 `auto-locate` 命中 + `probe refused`
+  的取证日志；I219 的 PHY/NVM 生命周期仍未接（另立设计）。

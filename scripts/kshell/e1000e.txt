@@ -1,0 +1,40 @@
+# /scripts/e1000e.txt —— e1000e 回归脚本（CI / 实体机共用）
+#
+# 为什么能共用：
+#   · `e1000e online` 省略 BDF 时按 class 02/00 + vendor Intel 自动定位；
+#     QEMU 82574L 与 PSLaptop I219 不必各写一份 BDF；
+#   · 家族门禁仍在驱动里（当前只放 82574L/82574LA/82583V）。实机 I219
+#     会记录 auto-locate 命中 + probe refused，但不会破坏后续命令执行；
+#   · 所有 log / kglog 命令的失败只打印、不增加 failed 计数，所以 CI
+#     没有日志卷时脚本仍能跑到 ##SCRIPT_DONE##。
+#
+# 脚本前端没有变量/分支/循环，一行一条命令；# 开头整行注释。
+#
+# 日志策略（设计方口径：不看屏幕，重启后只读最后日志）：
+#   · 每段危险操作前先 `kglog` + `log flush`，把原始全局环与文本环踹下去；
+#   · 万一 TX 的阻塞等待把内核挂住，重启后仍能拿到最后一次成功落盘的快照。
+
+log status
+log flush
+kglog
+
+e1000e online
+e1000e status
+e1000e regs
+kglog
+log flush
+
+e1000e tx 60 3
+e1000e status
+kglog
+log flush
+
+e1000e txhold 60 4
+e1000e status
+kglog
+log flush
+
+e1000e offline
+e1000e status
+kglog
+log flush

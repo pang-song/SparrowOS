@@ -16,6 +16,7 @@
 #                                 [--echo UART|NONE|DBGCON|SCREEN]
 #                                 [--review UART|NONE|DBGCON|SCREEN]
 #                                 [--wait-ms N] [--finish NONE|RESET]
+#                                 [--nic none|e1000e]
 #                                 [--timeout SEC] [--work DIR] [--tag NAME]
 #   QEMU_BIN=/path/to/qemu-system-x86_64      # 默认 PATH 里的 stock 构建
 #   INITRAMFS=/path/to/initramfs.img          # 默认本树 out/human/initramfs.img
@@ -37,6 +38,7 @@ INIT_ELF="${INIT_ELF:-${K}/out/human/init.elf}"
 
 MODE="tcg"; SCRIPT="/scripts/smoke.txt"; ECHO_SINK="UART"; REVIEW_SINK="UART"
 WAIT_MS=1000; FINISH="NONE"; TIMEOUT=180; TAG="script"; WORK="${KSHELL_SCRIPT_WORK:-/tmp/kshell-script}"
+NIC="none"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -49,6 +51,7 @@ while [ $# -gt 0 ]; do
         --timeout)   TIMEOUT="${2:?}";   shift;;
         --work)      WORK="${2:?}";      shift;;
         --tag)       TAG="${2:?}";       shift;;
+        --nic)       NIC="${2:?}";       shift;;
         -h|--help)   awk 'NR==1{next} /^set /{exit} {print}' "$0"; exit 0;;
         *) echo "未知参数: $1" >&2; exit 2;;
     esac
@@ -92,10 +95,17 @@ if [ "$MODE" = kvm ]; then
 fi
 
 echo "[script] 起 QEMU（mode=$MODE, script=${SCRIPT}, tag=${TAG}）"
+NIC_ARGS=()
+case "$NIC" in
+    none) ;;
+    e1000e) NIC_ARGS=(-netdev user,id=net0 -device e1000e,bus=pcie.0,netdev=net0) ;;
+    *) echo "--nic 只认 none / e1000e" >&2; exit 2;;
+esac
 "$QEMU_BIN" -no-reboot \
     -bios "${VM_RESOURCES}/OVMF.fd" -smp 4 \
     -machine q35,kernel-irqchip=split \
     -device intel-iommu,intremap=on,caching-mode=on,aw-bits=39,eim=on,device-iotlb=on \
+    "${NIC_ARGS[@]}" \
     -drive file="$WORK/efi.script.img",format=raw,if=none,id=efi_disk \
     -device nvme,serial=beefdead,drive=efi_disk \
     -m 4096 "${ACCEL[@]}" "${CPU[@]}" \

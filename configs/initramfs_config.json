@@ -27,6 +27,10 @@
     {
       "dest_path": "/scripts/boot.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/boot.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e.txt"
     }
   ]
 }

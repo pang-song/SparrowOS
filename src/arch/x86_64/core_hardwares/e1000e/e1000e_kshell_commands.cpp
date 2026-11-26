@@ -3,7 +3,10 @@
  *
  * 本文件只做编排与输出，不含任何寄存器时序（时序归 device_v1.cpp）。
  * 子命令：
- *   e1000e online <BDF>   定位 → 静默 → TX 环就绪（对象只构造一次，之后复用）
+ *   e1000e online [BDF]   定位 → 静默 → TX 环就绪（对象只构造一次，之后复用）
+ *                         省略 BDF 时按 class 02/00 + vendor Intel 自动定位，
+ *                         让 CI（QEMU 82574L）与实体机（I219）共用同一份脚本；
+ *                         自动定位只负责找 BDF，家族门禁仍由 locate() 判定。
  *   e1000e offline        停 TX → 零环回读 → 释放环内存 → quiesced
  *   e1000e tx <len> <n>   提交一批 n 帧（同一块 DMA 缓冲），tx_wait_on 轮询完成
  *   e1000e status         phase / 设备 ID / TX 统计 / 关键寄存器
@@ -168,6 +171,33 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
     out->dev = (uint8_t)dev;
     out->func = (uint8_t)func;
     return true;
+}
+
+// ── 无 BDF 自动定位（CI / 实体机共用脚本）────────────────────────
+//
+// 脚本前端不支持变量/分支，所以 BDF 不能写死在脚本里：QEMU 的 82574L
+// 与 PSLaptop 的 I219 不在同一个位置。这里只按「Intel 以太网控制器」
+// （vendor 0x8086 + PCI class base 0x02）找唯一个功能；找到后仍交给
+// e1000e_device_v1_t::locate() 做家族门禁，**不放宽设备白名单**。
+// 真机上若未来出现多颗 Intel 以太网，明确报多目标而不是猜一颗。
+struct auto_locate_ctx
+{
+    pcie_cfg::bdf_t first{};
+    uint32_t        count = 0;
+};
+
+void auto_locate_cb(const pcie_cfg::bdf_t& bdf, void* ud)
+{
+    auto* c = static_cast<auto_locate_ctx*>(ud);
+    if (pcie_cfg::read16(bdf, 0x00) != 0x8086u)   // Vendor ID
+        return;
+    if (pcie_cfg::read8(bdf, 0x0B) != 0x02u)      // Class code（base class = network）
+        return;
+    if (pcie_cfg::read8(bdf, 0x0A) != 0x00u)      // Subclass 00 = Ethernet（排除 0280 Wi-Fi）
+        return;
+    ++c->count;
+    if (c->count == 1)
+        c->first = bdf;
 }
 
 /**
@@ -441,13 +471,28 @@ void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d)
 
 KURD_t do_online(const line_t* line, exec_log_slice& out)
 {
-    if (line->token_count < 3) {
-        out.print(klog::level::ERROR, "[e1000e] usage: e1000e online <BDF>\n");
-        return fail();
-    }
-
     pcie_cfg::bdf_t bdf{};
-    if (!parse_bdf(line->tokens[2], &bdf)) {
+    if (line->token_count < 3) {
+        // 省略 BDF = 自动定位（CI 82574L / 实体机 I219 共用脚本）。
+        auto_locate_ctx ctx{};
+        pcie_cfg::enumerate(auto_locate_cb, &ctx);
+        if (ctx.count == 0) {
+            out.print(klog::level::ERROR,
+                      "[e1000e] auto-locate: no Intel Ethernet controller (class 02/00)\n");
+            return fail();
+        }
+        if (ctx.count > 1) {
+            out.print(klog::level::ERROR,
+                      "[e1000e] auto-locate: %u Intel Ethernet controllers; "
+                      "pass BDF explicitly\n", (unsigned)ctx.count);
+            return fail();
+        }
+        bdf = ctx.first;
+        out.print(klog::level::INFO,
+                  "[e1000e] auto-locate: bdf=%04x:%02x:%02x.%x\n",
+                  (unsigned)bdf.seg, (unsigned)bdf.bus,
+                  (unsigned)bdf.dev, (unsigned)bdf.func);
+    } else if (!parse_bdf(line->tokens[2], &bdf)) {
         out.print(klog::level::ERROR, "[e1000e] bad BDF (expect bb:dd.f)\n");
         return fail();
     }
@@ -537,7 +582,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
-                  "[e1000e] usage: e1000e online <BDF> | offline | tx <len> <n> "
+                  "[e1000e] usage: e1000e online [BDF] | offline | tx <len> <n> "
                   "| status | regs\n");
         return fail();
     }
@@ -575,7 +620,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 
 const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
-     "Intel e1000e (82574): online <BDF> | offline | tx <len> <n> "
+     "Intel e1000e (82574): online [BDF] | offline | tx <len> <n> "
      "| txhold <len> <n> | status | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
