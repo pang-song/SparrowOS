@@ -46,9 +46,18 @@
 
 ### 1.2 MUST NOT
 
-1. 不写 `CTRL.RST`、`CTRL.PHY_RST`、`CTRL_EXT.EE_RST`、`GCR` 复位位。
-2. 不碰 `PMCSR`/D3、`WUC`/`WUFC`/`MANC`、WoL、suspend/resume、
-   runtime PM、S0ix、ULP、DMoff。
+1. ~~不写 `CTRL.RST`、`CTRL.PHY_RST`、`CTRL_EXT.EE_RST`、`GCR` 复位位。~~
+   **2026-11-26 设计方修正**：这条约束的口径是「**不向上暴露软件逻辑上的
+   复位接口**」——kshell / 对外 API 不提供「复位设备」这种动作。
+   **硬件内部初始化需要怎么复位都行**（`CTRL.PHY_RST` 随便用，必要时
+   `CTRL.RST` 也可），判据只有「能否初始化到可发 TX 的状态」。
+2. ~~不碰 `PMCSR`/D3、`WUC`/`WUFC`/`MANC`、WoL、suspend/resume、
+   runtime PM、S0ix、ULP、DMoff。~~
+   **2026-11-26 设计方修正**：业务性电源管理（WoL / suspend/resume /
+   runtime PM / S0ix / DMoff）仍然不做；但**为达到 TX-ready，已知电源管理
+   坑允许策略性绕过**（ULP / SMBus `FORCE_SMBUS` / LANPHYPC / `BMCR.PDOWN` /
+   K1 / `SMB_PERST`）。绕过动作按 `e1000e_i219_tx_path_plan_draft.md` §3.2
+   的具名 step 执行，有界、可记录。
 3. 不把 **link** 当作 online 成败或 TX/RX 使能的前置条件。
 4. offline 不动 PHY 配置、不动 NVM、不动 MAC 过滤表——只做「停 + 断 + 释放」。
 5. 不缓存跨二进制的状态：每次 online 都重新从硬件读身份/MAC/PHY 状态。
@@ -322,9 +331,12 @@ CI 关键用例：
 1. **PCH PHY 访问恢复**：若固件把 PHY 留在 SMBus/ULP，允许做
    `disable_ulp` / `LANPHYPC` 翻转吗？这不算 `CTRL.RST`，但算不算
    「搞幺蛾子」？若不允许，PCH 上 online 可能只能 fail closed。
+   → **2026-11-26 拍板：允许，按路径规划 §3.2 的策略性绕过执行。**
 2. **`BMCR.PDOWN`**：按「PHY 工作态前置」处理（只清不置），是否认可？
+   → **2026-11-26 拍板：认可。**
 3. **`DRV_LOAD`**：要不要在 online 置位/offline 清位？它会给 ME 发信号，
    属于固件共存；本文默认**不动**。
+   → 仍然默认不动。
 4. **NVM 校验失败**：直接 `failed`，还是允许用本地管理地址兜底
    （仅 CI）？
 5. **中断**：~~确认本阶段纯轮询、`IMC=~0` 恒关？~~
@@ -342,7 +354,7 @@ CI 关键用例：
 
 | Linux 动作 | 我们 | 理由 |
 |---|---|---|
-| probe 两次 `reset_hw` | 不做 | 约束禁止显式复位；用「停机+零环+回读」代替 |
+| probe 两次 `reset_hw` | PCH 路径按需做 | 2026-11-26 修正：内部复位不受限；PCH bring-up 的 PHY reset 照做，82574 路径仍用「停机+零环+回读」 |
 | `e1000e_reset` 重写 PBA/流控/PHY | 部分做 | 只做收发必需项；PBA/EEE/管理特性不做 |
 | open 等 link 才开 `TCTL.EN` | 不等 | online 成功与 link 无关 |
 | watchdog 每 2 s 对账 link | 命令驱动 | 无定时器；link 只观测 |

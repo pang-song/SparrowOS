@@ -14,9 +14,34 @@
 > **不在本文范围**：GRUB / BootNext 启动项（设计方另开 session 处理）、
 > RX、SpDB 帧协议、memdump、EEE/PM。
 
+> **设计方 2026-11-26 二次澄清（优先于约束文档里“禁止复位/不碰 ULP”的旧措辞）**：
+>
+> 1. 早先说的“禁止软件复位”，指的是**不向上暴露“复位”这种软件逻辑接口**
+>    （kshell / API 里不提供 `reset` 命令）；**硬件内部初始化要复位多少次、
+>    复位哪个块，都随便**，包括 `CTRL.PHY_RST`，必要时 `CTRL.RST` 也可以。
+>    唯一的判据是：**能不能初始化到可以发 TX 的状态**。
+> 2. 本规划的验收关注点只有三件事：
+>    - **最终软件状态能发 TX，并被外部观测到**（LpVice 收到帧）；
+>    - **online / offline 循环幂等**；
+>    - **对已知电源管理坑做策略性绕过**（ULP / SMBus / LANPHYPC / PDOWN /
+>      K1 / SMB_PERST）。
+>
+>    不追求“保持上游状态不动”——为了 TX-ready，该绕就绕、该复位就复位。
+> 3. 由此，`e1000e_kernel_lifecycle_scope_draft.md` §1.2 第 1/2 条按本条
+>    重新解释（文档已同步补注），两处冲突时以本条为准。
+
 ---
 
 ## 0. 终态：什么叫做“成了”
+
+判据按优先级排，**上位判据不过，下面判据全都不算数**：
+
+| 序 | 判据 | 证明方式 |
+|---|---|---|
+| 1 | 最终软件状态**能发 TX** | 命令返回完成，且对端收到（不能只靠 `DD=1`） |
+| 2 | **外部验收**通过 | LpVice `spdb-hello-recv` 收到 3 帧且逐字节吻合 |
+| 3 | **online/offline 循环幂等** | N 轮后 PHY ID/MAC/link 不变，TX 仍能发，DMA 计数归零 |
+| 4 | 已知电源管理坑**被策略性绕过** | 日志里能看到 ULP/SMBus/LANPHYPC/PDOWN 的处置结果 |
 
 一次冷启动，同时在两侧拿到下列事实，缺一条都不算成功。
 
@@ -39,7 +64,7 @@
 ### 0.2 PSLaptop 侧（kernel 日志）
 
 三条 `tx_hello` 行（每轮一条），格式**逐字符**对齐工具的正则
-（`RE_SENT` + `RE_CYCLE`，见 §5）：
+（`RE_SENT` + `RE_CYCLE`，见 §3.5）：
 
 ```
 e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=40:c2:ba:4c:cb:64 \
@@ -54,6 +79,8 @@ ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle 1/3)
   帧可能死在 PHY。最终判据只有**对端收到**。
 - link up 不是 `online` 的成败条件（scope §1.2 第 3 条），但**是本次验收的前提**
   —— 没有 link，帧不可能出现在对端。二者要在日志里分开记录。
+- **初始化内部复位了几次、复位了哪个块**不是判据；只要不留可见的 reset 命令，
+  也不把“复位成功”当成 TX 成功。
 
 ---
 
@@ -176,8 +203,9 @@ e1000e: phy KMRNCTRLSTA=0x... RAR0=40:c2:ba:4c:cb:64 PBA=0x0006001a
 - 真机：`phy id` 非 0 非 `0xFFFFFFFF` 且高 24 位 = `0x015400`；
   `FWSM` 与 2026-11-02 基线（`0x60000040`）一致 → 证明我们没动过它；
   `RAR0` == `40:c2:ba:4c:cb:64`。
-- 失败：`mdic err=1` 或 `id=0/0xffff`。**不自动做 SMBus/LANPHYPC 补救**，
-  把现场写清楚，进 H1/H2 时由 D2 的决定处理。
+- 失败：`mdic err=1` 或 `id=0/0xffff`。H0 **保持只读**，不在这里做补救；
+  补救（SMBus 解绑 / LANPHYPC / ULP）是 H2 的职责，按 §3.2 的策略执行。
+  把现场写清楚，H2 才知道从哪一步开始。
 
 **改动文件**：`device_v1.cpp`（拆 `locate`、加 `attach_readonly`）、
 `device_v1.hpp`（新私有方法 + `phydump` 结果结构）、`csr.hpp` 无需改、
@@ -262,18 +290,18 @@ e1000e phywr <page> <reg> <value>  # DANGEROUS（与 reset 同级要确认）
 ```
 PCH bring-up（仅 pch_mtp：0x550A/0x550B）
  ├─ ① gate_hw_phy_config(1)                    EXTCNF_CTRL.GATE_PHY_CFG=1
- ├─ ② disable_ulp(force)                       D2 —— 会内部调 PHY reset
+ ├─ ② disable_ulp(force)                       电源管理坑，策略性绕过
  ├─ ③ swflag_guard 取得所有权
  ├─ ④ reconfigure_k1（MTP）                    FEXTNVM12.PHYPD_CTRL + 770.21.K1_EXIT_TO
  ├─ ⑤ phy_is_accessible                        SMBus 解绑 / 必要时 toggle LANPHYPC
  ├─ ⑥ 归还 SWFLAG
- ├─ ⑦ check_reset_block                        只判定
- ├─ ⑧ phy_hw_reset                             D1 —— CTRL.PHY_RST 脉冲
+ ├─ ⑦ check_reset_block                        只判定（被 ME 禁则记失败）
+ ├─ ⑧ phy_hw_reset                             CTRL.PHY_RST 脉冲（内部复位，允许）
  │     └─ get_cfg_done: LAN_INIT_DONE，清 PHYRA
  ├─ ⑨ 再 check_reset_block
  ├─ ⑩ 再 acquire → reconfigure_k1 → release
  ├─ ⑪ get_phy_id → phy_type=i217                期望 0x015400A0
- ├─ ⑫ BMCR.PDOWN=0（power up）                  D3
+ ├─ ⑫ BMCR.PDOWN=0（power up）                  电源管理坑，策略性绕过
  ├─ ⑬ setup_link
  │     ├─ CTRL.SLU=1；清 FRCSPD/FRCDPX
  │     ├─ copper_link_setup_82577（ASSERT_CRS_ON_TX|DOWNSHIFT、MDIX auto）
@@ -282,6 +310,11 @@ PCH bring-up（仅 pch_mtp：0x550A/0x550B）
  │     └─ 有界轮询 BMSR（>10 轮即“link 未起”，不是失败）
  └─ ⑭ 读 RAR0 → MAC 合法性校验（单播、非全 0/全 F）
 ```
+
+**复位纪律（D1 已由设计方澄清）**：上面 ⑧（以及 ② 内部隐含的 PHY reset）
+可以自由执行，必要时连 `CTRL.RST` 全复位也在授权范围内。唯一的“禁止”是
+**不向上暴露 reset 命令**——kshell 与对外 API 里没有 `e1000e reset` 这种东西，
+初始化内部的复位属于实现细节，不进调用面。
 
 **为什么是这个顺序**：ULP 关闭（②）和 PHY reset（⑧）都会让 PHY 短暂不可访问，
 所以“可达性判定”（⑤）夹在中间；K1 要在可达性判定前后各刷一次，因为
@@ -310,7 +343,28 @@ e1000e: pch step=mac ok rar0=40:c2:ba:4c:cb:64
 - `link state=down` **不算 H2 失败**（可能没插线、对端没起来），
   但 H3 的验收必须等 link up。
 - 失败处置：停在具名 step，`phase=failed`，保留寄存器快照；
-  **不自动重试、不自动翻 LANPHYPC 第二轮**（scope §1.2 第 6 条）。
+  **不无限重试**；LANPHYPC/SMBus 只按上表的有界流程执行一次，仍失败就停。
+
+**已知电源管理坑与绕过策略**（设计方口径：策略性绕过，不追求“保持上游状态”）：
+
+| 坑 | 硬件现象 | 绕过动作 | 判据 |
+|---|---|---|---|
+| **ULP**（I218 超低功耗） | PHY 时钟/供电被关，MDIC 不通 | `disable_ulp(force)`：LANPHYPC → 解 `FORCE_SMBUS` → `HV_PM_CTRL.K1_ENABLE=1` → 清 `I218_ULP_CONFIG1` 有效位再置 `START` → 清 `FEXTNVM7.DISABLE_SMB_PERST` → PHY reset | `ULP_CFG_DONE=1`，随后 PHY ID 可读 |
+| **SMBus 占用** | MDIC ERROR / 超时 | 清 `CV_SMB_CTRL.FORCE_SMBUS` + `CTRL_EXT.FORCE_SMBUS`；读失败时置 MAC 侧 50 ms 重试再清 | PHY ID 可读，两侧 `FORCE_SMBUS=0` |
+| **LANPHYPC / PERST 滞留** | PHY 接口没接到 MAC | toggle LANPHYPC：`FEXTNVM3.PHY_CFG_COUNTER=50ms` → `LANPHYPC_OVERRIDE` → 拉低 → 释放 → 等 `LPCD` | 切换窗口外 MDIC 稳定，不把窗口内的 MDI error 当结论 |
+| **PHY PDOWN** | `BMCR.PDOWN=1`，不发链路 | 清 `PDOWN`（只清不置） | 回读 0 |
+| **K1 退出参数** | 链路唤醒慢、丢包 | `reconfigure_k1`（MTP）：`FEXTNVM12.PHYPD_CTRL=P1` + `770.21.K1_EXIT_TO=0xF00` | 写完回读一致 |
+| **SMB_PERST** | PERST 后 PHY 又掉回 SMBus | 清 `FEXTNVM7.DISABLE_SMB_PERST` | 回读 0 |
+| **PCIe ASPM L1** | 空闲进低功耗，首帧唤醒慢 | 本阶段不改 ASPM，只记录 `LNKCTL`；真出现首帧丢再单独立项 | 日志有 `LNKCTL` 快照 |
+
+**online/offline 循环幂等判据**（设计方三个验收点之一）：
+
+| 时点 | 必须成立 |
+|---|---|
+| 每轮 `online` 后 | PHY ID == 首轮；RAR0 == 首轮；link 状态不劣于首轮；能发 TX |
+| 每轮 `offline` 后 | `TCTL.EN=0`、`RCTL.EN=0`、环 5 组寄存器回读全 0；DMA 计数归零；**PHY 不回滚**（`PDOWN` 仍 0、advertise 不变） |
+| 3 轮之后 | `status` 的 `free_slots` 复原；`batches_completed == batches_submitted`；`failed` 不增长 |
+| 反例处理 | 第二轮 PHY ID 读不到 → 说明 offline 期间有东西（ME/固件/PM）把 PHY 送回 SMBus/ULP：先记录 `FWSM/EXTCNF_CTRL/CTRL_EXT` 快照，再决定 online 是否要重跑 ②⑤ |
 
 **改动文件**：新增 `device_v1_pch.cpp`（或 `pch_bringup.cpp`）+ 头文件声明；
 `device_v1.cpp` 的 `probe()` 在 `nvm_ready` 位置调用；
@@ -453,9 +507,9 @@ log flush
 
 | # | 风险 | 现象 | 缓解 |
 |---|---|---|---|
-| R1 | PHY 停在 SMBus（ME/ULP/PERST 留下） | MDIC 全 ERROR/超时，PHY ID=0 | H0 只读先判定；H2 ⑤ 按 `ich8lan` 解绑；需 D2 授权 |
+| R1 | PHY 停在 SMBus（ME/ULP/PERST 留下） | MDIC 全 ERROR/超时，PHY ID=0 | H0 只读先判定；H2 ⑤ 按 §3.2 表解绑（已获授权） |
 | R2 | ME 接管（`FWSM.FW_VALID=1`） | 我们写的 PHY 配置被 ME 覆盖 | 本机基线 0；每次 online 重读 FWSM，=1 直接 fail closed + 日志 |
-| R3 | `RSPCIPHY=0`（复位被禁） | `check_reset_block` 超时 | 不绕过；记 step 失败，交设计方决定是否允许 `DRV_LOAD`（scope §9.3） |
+| R3 | `RSPCIPHY=0`（复位被 ME 禁） | `check_reset_block` 超时 | 有界判定后记 step 失败；默认不动 `DRV_LOAD`（scope §9.3），并把 `FWSM` 一起落日志 |
 | R4 | PHY ID 读到 0 或全 1 | 无法确认型号 | 先试 `set_mdio_slow_mode_hv` 再读；仍失败即 fail，不猜 |
 | R5 | **无 link** | `BMSR.LSTATUS=0`，帧死在 PHY | 区分“online 成功”与“验收失败”；日志分开打；先查线/对端 ethtool |
 | R6 | 对端 r8169 速率抖动（LPVICE.md 记过 10M/1G 抖动） | 偶发收不到或半双工 | 真机记录两侧 `ethtool`；必要时 advertise 只留 1000 全双工 |
@@ -467,23 +521,21 @@ log flush
 
 ---
 
-## 6. 需要设计方拍板（H0 动工前）
+## 6. 拍板状态
 
-按 scope §9 与本规划的冲突点整理，每条给推荐项。
+> 2026-11-26 设计方二次澄清后，D1/D2/D3/D8 已定；剩下 D4/D5 不阻塞动工，
+> 默认按推荐执行，设计方否决再改。
 
-| # | 问题 | 推荐 | 影响 |
-|---|---|---|---|
-| D1 | **允许写 `CTRL.PHY_RST` 吗？** scope §1.2 禁止“显式软件复位”，但 `ich8lan` 的 ULP 与 bring-up 都内含 PHY reset | 允许**只 PHY 复位**（脉冲 `CTRL.PHY_RST`），仍禁 `CTRL.RST`；日志单独记 step | 不允许则 PHY 状态不可控，验收大概率失败 |
-| D2 | **允许 `disable_ulp` / `LANPHYPC` 翻转 / 写 `FORCE_SMBUS` 吗？** | 允许，但只在 H2 的具名 step 里、有界、可记录 | 不允许则 SMBus 卡住时只能 fail closed |
-| D3 | `BMCR.PDOWN=0`（只清不置） | 认可（scope §9.2 原建议） | 不改 PDOWN 则 PHY 可能仍掉电 |
-| D4 | **家族门后移到写段**（H0 只读需要） | 认可；`identify()` 不判家族，`probe()` 写硬件前判 | 不同意则 H0 只能做 PCI 配置层，读不到 PHY |
-| D5 | MAC 从 **RAR0** 读，是否可替代 NVM 读 MAC（scope §9.4） | 可以；本次 TX 不需要 NVM 校验和 | 不做 NVM 则 `nvm_ready` phase 语义要调整 |
-| D6 | 3 轮 cycle 还是 1 帧 | 3 轮（对端工具原生支持，且顺带验证 online/offline 幂等） | 1 帧则 `RE_CYCLE` 为空，工具仍 PASS 但证明力弱 |
-| D7 | 是否保留 `phywr` 原始写命令 | 保留但标 DANGEROUS，且只用于调试 | 去掉则真机排障只能改代码重烧 |
-| D8 | offline 是否回滚 PHY（PDOWN=1 / 恢复原 advertise） | 不回滚（scope §1.2 第 4 条：offline 不动 PHY） | 回滚会引入额外状态机与风险 |
-
-> 以上未拍板前，H0 的只读部分可以按 D4 的推荐先写（不改设备持久状态）；
-> H2 的写路径必须等 D1/D2 明确。
+| # | 状态 | 结论 |
+|---|---|---|
+| D1 | ✅ **已拍板** | **内部复位不受限**：`CTRL.PHY_RST` 随便用，必要时 `CTRL.RST` 也行。唯一约束是**不向上暴露 reset 接口**（没有 `e1000e reset` 这种命令/API）。判据只有“能否初始化到可发 TX”。 |
+| D2 | ✅ **已拍板** | `disable_ulp` / LANPHYPC / `FORCE_SMBUS` 属于**策略性绕过电源管理坑**，允许；按 §3.2 表有界执行、每步留日志。 |
+| D3 | ✅ **已拍板**（并入 D2） | `BMCR.PDOWN` 只清不置。 |
+| D4 | 🟡 默认执行 | 家族门后移到写段：`identify()` 不判家族，`probe()` 写硬件前判。否则 H0 连 PHY 都读不到。 |
+| D5 | 🟡 默认执行 | MAC 从 RAR0 读；本次 TX 不需要 NVM 校验和，`nvm_ready` 语义相应放宽为“身份已确认”。 |
+| D6 | 🟡 默认 3 轮 | 3 轮 cycle 顺带验证 online/offline 幂等；对端工具原生支持。 |
+| D7 | 🟡 默认保留 | `phywr` 保留但标 DANGEROUS，只用于真机排障。 |
+| D8 | ✅ 已定 | offline 不回滚 PHY（`PDOWN` 保持 0、advertise 不变），否则第二轮幂等判据无法成立。 |
 
 ---
 
@@ -491,9 +543,9 @@ log flush
 
 - 不做 RX 环、不做 `RCTL.EN`（本阶段 RCTL 保持 0）。
 - 不做 MSI-X、不做多队列、不做 NAPI。
-- 不做 EEE / DMoff / WoL / S0ix / runtime PM。
+- 不做 EEE / DMoff / WoL / S0ix / runtime PM（初始化里绕 ULP 不在此列）。
 - 不做 NVM 读写与校验和（MAC 走 RAR0）。
-- 不做 `CTRL.RST`、不做 `GCR` 复位、不做 `EE_RST`。
+- **不向上暴露 reset 命令**（kshell / API 无 `e1000e reset`）；初始化内部复位不受限。
 - 不做 SpDB 帧格式（本阶段只发 hello 常量帧）。
 - 不写 GRUB / BootNext（设计方另 session）。
 - 不在 kernel 仓写机器事实（MAC/日志路径/原始采样 → `real_mechain_test`）。
@@ -506,12 +558,14 @@ log flush
 [ ] TCG 回归：run-script.sh --nic e1000e 仍 ##SCRIPT_DONE## status=OK
 [ ] TCG：e1000e phy 报 id=0x01410cb1 ready=1 err=0
 [ ] 真机：e1000e phy 报 id=0x015400a0、FWSM=0x60000040、RAR0=40:c2:ba:4c:cb:64
-[ ] 真机：pch step 全 ok，link state=up speed=1000 fd=1
+[ ] 真机：pch step 全 ok（ULP/SMBus/LANPHYPC 处置结果可见）
+[ ] 真机：link state=up speed=1000 fd=1
 [ ] 真机：3 条 tx_hello 行，cycle 1/3..3/3，frames_sent=1
+[ ] 真机：3 轮后 PHY ID/RAR0 仍与首轮一致，TX 仍能发（幂等）
+[ ] 真机：3 轮后 DMA 计数归零，batches_completed == submitted
 [ ] 真机：`log flush` 后 reset 回 Linux，kshell_log 完整
 [ ] LpVice：收到 3 帧，wire=60B，25B 前缀逐字节 == 契约
 [ ] LpVice：--log 对账 src/payload/长度/ethertype 全 PASS
-[ ] 资源：3 轮 online/offline 后 DMA 计数归零（status 可读）
 ```
 
 ---
