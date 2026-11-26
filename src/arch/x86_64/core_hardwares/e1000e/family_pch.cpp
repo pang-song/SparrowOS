@@ -127,25 +127,26 @@ loc_code_t pch_swflag_acquire(phy_ctx& ctx)
 }
 
 /**
- * 释放 SWFLAG。若它已被 fw/hw 清掉，Linux 只记 debug；这里记一次
- * WARNING 并返回失败，让调用方知道共享资源状态已经不受我们控制。
+ * 释放 SWFLAG（Linux `e1000_release_swflag_ich8lan`，ich8lan.c:1946，返回 void）。
+ * 若标志已被 fw/hw 清掉，Linux 只打 `e_dbg("Semaphore unexpectedly
+ * released by sw/fw/hw")`：**不影响本次访问结果**。这里对应打一行 WARNING
+ * （保留现场值），但不把已经成功的 PHY 读翻成失败。
  */
-loc_code_t pch_swflag_release(phy_ctx& ctx)
+void pch_swflag_release(phy_ctx& ctx)
 {
     if (ctx.regs == nullptr)
-        return SRC_LOC();
+        return;
 
     uint32_t extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
     if ((extcnf_ctrl & cbits::extcnf_ctrl::SWFLAG) == 0) {
         klog::printk(klog::level::WARNING,
                      "[e1000e] pch: swflag release: not owned EXTCNF_CTRL=0x%08x\n",
                      (unsigned)extcnf_ctrl);
-        return SRC_LOC();
+        return;
     }
 
     extcnf_ctrl &= ~cbits::extcnf_ctrl::SWFLAG;
     mmio_write32(ctx.regs, regs::EXTCNF_CTRL, extcnf_ctrl);
-    return 0;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -217,9 +218,8 @@ loc_code_t pch_access(phy_ctx& ctx, uint32_t page, uint32_t reg,
                    : mdic_read(ctx, reg_num, out);
     }
 
-    const loc_code_t rel = pch_swflag_release(ctx);
-    if (rel != 0)
-        return SRC_LOC();
+    // Linux 的 release 是 void：标志已不在只记日志，不改变本次访问的成败。
+    pch_swflag_release(ctx);
     return rc;
 }
 
