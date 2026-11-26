@@ -66,6 +66,7 @@
 | `kshell.script.echo` | TEXT（端口名） | `NONE` | 中间可见性：每条命令的 run 实时镜像到**一个**端口 |
 | `kshell.script.review` | TEXT（端口名） | `NONE` | 收尾审查：EOF 后把整仓日志倒到**一个**端口；`NONE` = 不审查 |
 | `kshell.script.review_wait_ms` | U64 | `10000` | 审查倒完之后等待多少毫秒再进入收尾流程 |
+| `kshell.script.job_wait_ms` | U64 | `30000` | 每行命令前等待后台作业的上限；超时继续执行，不死等（§2.5） |
 | `kshell.script.finish` | TEXT（终局 token） | `RESET` | 终局行为：`NONE`（flush 后退出线程）/ `RESET`（flush 后全局复位，默认） |
 
 ⚠ 实现注意：`boot_cfg_core.cpp` 里的 `copy_text()` 会把文本**硬夹到 36 字符**
@@ -130,6 +131,28 @@ kshell_script_log_cfg::MAX_RECORDS = 4096      // 全仓日志记录条数上限
 kshell_script_log_cfg::MAX_BYTES   = 256 * 1024 // 全仓正文字节上限
 默认淘汰策略 = OLDEST（按 run 为单位整段淘汰）
 ```
+
+### 2.5 `job_wait_ms`：后台作业的有界等待（H1.5）
+
+命令处理函数**不允许任何无界等待**（`Docs/NIC_I219/e1000e_i219_tx_path_plan_draft.md`
+§3 H1.5）：会阻塞的事（PHY 秒级等待、`tx_wait_on` 无超时阻塞）放进模块自己的
+kthread，命令只「启动 / 查询 / 放弃」。
+
+- 模块通过 `kshell_v2_job_register({name, pending, result, ud})` 登记一个非阻塞的
+  `pending()` 询问函数（上限 4 项、静态数组、重名覆盖）；这是**模块无关**的接口，
+  前端不认任何具体设备。
+- `script_get_line()` 在**读下一行之前**（含宣告 EOF 前那一次）调用
+  `kshell_v2_jobs_wait(job_wait_ms, ...)`：
+  1. 没有 pending 作业 → 开销为 0；
+  2. 有 pending → 先 `run_line("log flush")`（**唤醒永久丢失时证据也已在盘上**），
+     再以 `kthread_sleep(10 ms)` 轮询到完成或超时；
+  3. 超时 → 串口 + 持久环各打一行
+     `[script] job wait: name=<x> timeout <ms>ms (continue)`，然后继续执行。
+     该作业**本轮会话只等一次**（模块启动新作业时用 `kshell_v2_job_reset_wait()`
+     清标记，下一行会重新等）。
+- 超时**不**改 `commands_failed`：作业的失败由后续只读命令（如 `e1000e status`）
+  传播成那条命令的失败，从而落到 `##SCRIPT_DONE## status=FAIL`。
+- 等待里的 `log flush` 自己也是一条 run；它入仓时命令原文为空（不冒领上一行）。
 
 ---
 

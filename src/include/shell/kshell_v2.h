@@ -132,6 +132,51 @@ struct kshell_v2_frontend
 };
 
 // ════════════════════════════════════════════════════════════════
+// 模块无关的「后台作业」注册面（H1.5）
+//
+// 为什么在 shell 核心而不是某个驱动里：命令处理函数不允许做无界等待
+// （Docs/NIC_I219/e1000e_i219_tx_path_plan_draft.md §3 H1.5）。会阻塞的
+// 工作放进模块自己的 kthread，模块只把「还在跑吗 / 结果如何」两个问题
+// 交给这里；前端在**每行命令之前**做一次有界等待，等待前先 `log flush`。
+//
+// 纪律：
+//   · 注册只在模块初始化期（kshell 会话起来之前）做，注册表本身不加锁；
+//   · 名字唯一，重复注册 = **覆盖**（模块重新初始化时不至于无槽可用）；
+//   · 上限 4 个（静态数组，不动态分配），满了返回 false；
+//   · `pending()` / `result()` 由模块实现，必须是**非阻塞**的，且可在
+//     会话线程上下文调用；`result()` 仅在 `pending()==false` 时有意义
+//     （0 = 成功，非 0 = 失败）。前端不消费 `result()`：失败由后续
+//     `status` 之类的只读命令传播给脚本判据。
+// ════════════════════════════════════════════════════════════════
+constexpr uint32_t KSHELL_V2_JOB_MAX = 4;
+
+struct kshell_v2_job_ops
+{
+    const char* name;            // 唯一名（≤31 字符），用于日志与 reset_wait
+    bool (*pending)(void* ud);   // 非阻塞询问「还有作业在跑吗」
+    int  (*result)(void* ud);    // 0 = 成功；非 0 = 失败（pending=false 时有效）
+    void* ud;
+};
+
+// 注册 / 覆盖同名项并清掉它的「本轮已等过」标记。成功返回 true。
+bool kshell_v2_job_register(const kshell_v2_job_ops& ops);
+
+// 清掉某个作业的「本轮会话已等过一次、超时了」标记。模块在**启动新作业**时
+// 调用，于是下一行命令前前端会重新等它（否则超时一次就再也不等，直到重启）。
+// 名字不存在返回 false。
+bool kshell_v2_job_reset_wait(const char* name);
+
+// 每行命令前调用一次（只在 kshell 会话线程内，来自前端 get_line）。
+// 对每个「已注册 + pending + 本轮还没超时过」的作业：
+//   ① 先 `kshell_v2::run_line("log flush")` —— 唤醒永久丢失时证据也已在盘上；
+//   ② 以 10 ms 步长轮询 pending()，直到完成或 timeout_ms 用尽；
+//   ③ 超时只记一次（该作业本轮不再等），并写 out_name / out_timed_out。
+// 返回：本次是否真的等过（没有 pending 作业 = false，开销为 0）。
+// 每个作业各自一份 timeout_ms 预算（上限 KSHELL_V2_JOB_MAX 份）。
+bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
+                         bool* out_timed_out);
+
+// ════════════════════════════════════════════════════════════════
 // 对外计数器（只读快照）
 // ════════════════════════════════════════════════════════════════
 struct kshell_v2_stats

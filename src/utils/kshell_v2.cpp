@@ -15,6 +15,7 @@
 #include "shell/kshell_v2_help.h"       // 中文帮助文本表（usage/detail 回填）
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"
+#include "Scheduler/kthread_abi.h" // kthread_sleep（作业有界等待的 10 ms 步长）
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
 
 #ifdef KERNEL_MODE
@@ -614,4 +615,138 @@ KURD_t kshell_v2::cmd_help(const line_t* line, exec_log_slice& out)
 kshell_v2_stats kshell_v2::stats()
 {
     return s_stats;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 模块无关的后台作业注册表（H1.5）
+//
+// 存储 = 4 格静态数组 + 定长名字，**不动态分配**；注册表只在模块初始化期
+// 与 kshell 会话线程里被访问，不加锁（与命令树同一前提：注册早于会话）。
+//
+// 名字由本表**自持**（拷进 slot）：模块可以把 ops.name 指向临时/栈上文本，
+// 注册后不再依赖它。重名 = 覆盖（幂等重注册不会耗尽槽位），并清掉旧的
+// 「本轮已等过」标记 —— 那就是一次新的注册。
+// ════════════════════════════════════════════════════════════════
+namespace
+{
+constexpr uint32_t kJobNameMax    = 32;   // 含结尾 NUL
+constexpr uint32_t kJobPollStepMs = 10;   // 轮询步长（kthread_sleep 的惯用粒度）
+
+struct job_slot
+{
+    bool     used;
+    bool     timed_out;                 // 本轮会话里已经等超时过一次
+    char     name[kJobNameMax];
+    bool   (*pending)(void* ud);
+    int    (*result)(void* ud);
+    void*    ud;
+};
+
+job_slot s_jobs[KSHELL_V2_JOB_MAX];     // BSS 零初始化：used == false 即空闲
+
+job_slot* job_find(const char* name)
+{
+    if (name == nullptr) return nullptr;
+    for (uint32_t i = 0; i < KSHELL_V2_JOB_MAX; ++i)
+    {
+        if (!s_jobs[i].used) continue;
+        if (strcmp_in_kernel(s_jobs[i].name, name) == 0) return &s_jobs[i];
+    }
+    return nullptr;
+}
+
+/// 名字有界拷贝；超长返回 false（不截断 —— 截断会让两个长名字撞车）。
+bool job_name_copy(char* dst, const char* src)
+{
+    if (src == nullptr) return false;
+    uint32_t n = 0;
+    while (src[n] != '\0')
+    {
+        if (n + 1 >= kJobNameMax) return false;
+        ++n;
+    }
+    for (uint32_t i = 0; i <= n; ++i) dst[i] = src[i];
+    return true;
+}
+}  // namespace
+
+bool kshell_v2_job_register(const kshell_v2_job_ops& ops)
+{
+    if (ops.name == nullptr || ops.pending == nullptr) return false;
+
+    job_slot* slot = job_find(ops.name);
+    if (slot == nullptr)
+    {
+        for (uint32_t i = 0; i < KSHELL_V2_JOB_MAX; ++i)
+        {
+            if (!s_jobs[i].used) { slot = &s_jobs[i]; break; }
+        }
+    }
+    if (slot == nullptr) return false;          // 4 格全满
+    if (!job_name_copy(slot->name, ops.name)) return false;
+
+    slot->used      = true;
+    slot->timed_out = false;
+    slot->pending   = ops.pending;
+    slot->result    = ops.result;
+    slot->ud        = ops.ud;
+    return true;
+}
+
+bool kshell_v2_job_reset_wait(const char* name)
+{
+    job_slot* slot = job_find(name);
+    if (slot == nullptr) return false;
+    slot->timed_out = false;
+    return true;
+}
+
+bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
+                         bool* out_timed_out)
+{
+    if (out_name != nullptr)      *out_name      = nullptr;
+    if (out_timed_out != nullptr) *out_timed_out = false;
+
+    bool waited     = false;
+    bool any_timeout = false;
+    const char* first_timeout = nullptr;
+
+    for (uint32_t i = 0; i < KSHELL_V2_JOB_MAX; ++i)
+    {
+        job_slot& j = s_jobs[i];
+        if (!j.used || j.pending == nullptr) continue;
+        if (j.timed_out) continue;              // 本轮已等过且超时：不再陪它等
+        if (!j.pending(j.ud)) continue;         // 空闲：零开销
+
+        waited = true;
+
+        // ① 等待前先落盘：即使唤醒永久丢失，最后一份证据已经在盘上。
+        //    `log flush` 走与 §7 收尾同一个入口（run_line）；它自己的失败
+        //    不改变本次等待的结论 —— 等待与 flush 是两件事，别互相放大。
+        //    这里在 get_line 内、任何 handler 之外，满足 run_line 的重入纪律。
+        (void)kshell_v2::run_line("log flush");
+
+        // ② 有界轮询（步长固定，不依赖带超时的条件变量）。
+        bool done = false;
+        uint32_t waited_ms = 0;
+        for (;;)
+        {
+            if (!j.pending(j.ud)) { done = true; break; }
+            if (waited_ms >= timeout_ms) break;
+            kthread_sleep((miusecond_time_stamp_t)kJobPollStepMs * 1000);
+            waited_ms += kJobPollStepMs;
+        }
+
+        // ③ 超时：本作业本轮只等这一次，记下来交给调用方打印。
+        if (!done)
+        {
+            j.timed_out = true;
+            any_timeout = true;
+            if (first_timeout == nullptr) first_timeout = j.name;
+        }
+    }
+
+    if (out_name != nullptr)      *out_name      = first_timeout;
+    if (out_timed_out != nullptr) *out_timed_out = any_timeout;
+    return waited;
 }

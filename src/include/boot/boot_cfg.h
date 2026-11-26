@@ -58,6 +58,9 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "kshell.script.echo",          BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
     { "kshell.script.review",        BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
     { "kshell.script.review_wait_ms", BOOT_CFG_VAL_U64, BOOT_CFG_OWNER_KERNEL },
+    // H1.5：每行命令前等待后台作业的上限（ms）。超时继续执行，不死等；
+    // 0 = 不等待（只在取行时看一眼 pending，立刻走）。见 kshell.script.job_wait_ms。
+    { "kshell.script.job_wait_ms",   BOOT_CFG_VAL_U64, BOOT_CFG_OWNER_KERNEL },
     { "kshell.script.finish",        BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
     { "require.i8042",   BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_KERNEL },
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
@@ -149,6 +152,9 @@ struct boot_cfg_t {
     kshell_script_sink_t   kshell_script_echo;    // 中间可见性端口
     kshell_script_sink_t   kshell_script_review;  // 收尾审查端口
     uint32_t    kshell_script_review_wait_ms;     // 审查倒完后的等待（ms）
+    // H1.5：每行命令前等待后台作业的上限（ms）。超时后该作业本轮不再等，
+    // 继续执行下一行（日志已先 flush，证据不丢）。0 = 不等待。
+    uint32_t    kshell_script_job_wait_ms;
     kshell_script_finish_t kshell_script_finish;  // flush 之后的终局
     // ── B 段：硬性启动要求（一个要求一个 bool；不进位图，纯 key-value）──
     // 不满足 → boot fatal（收尸）。默认全 false = 不强制任何要求。
@@ -216,6 +222,9 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .kshell_script_echo = kshell_script_sink_t::NONE,
     .kshell_script_review = kshell_script_sink_t::NONE,
     .kshell_script_review_wait_ms = 10000,
+    // H1.5：30 s —— 足够覆盖一次 PHY bring-up（SWFLAG 1 s + ULP 2.5 s 量级），
+    // 又不会在丢唤醒时把 shell 永久挂住（超时后照常继续，日志先落盘）。
+    .kshell_script_job_wait_ms = 30000,
     .kshell_script_finish = kshell_script_finish_t::RESET,
     .require_i8042 = false,
     .leave_with_log = false,

@@ -462,6 +462,39 @@ int script_get_line(void* in_ctx, char* buf, size_t cap)
 {
     (void)in_ctx;
     if (g_ctx.fatal) return -1;
+
+    // ── H1.5：每行命令前的后台作业有界等待 ──
+    //   · 没有注册作业 / 没有 pending → 开销为 0（只读几个 bool）；
+    //   · 有 pending → 先 `log flush`，再以 10 ms 步长轮询到完成或超时；
+    //   · 超时只记一次（状态在 kshell_v2 的作业表里），打一行后继续执行。
+    //   放在取行之前（含 EOF 前那一次）：脚本最后一条命令起的作业也能在宣告
+    //   EOF 前被等到；等不到也不卡收尾（timed_out 只记一次，不会每行再等）。
+    {
+        // 等待里的 `log flush` 会自己 emit 一条 run；把上一行的命令原文清掉，
+        // 免得那条 run 冒领上一行（下一段解析会重新填 line_buf）。
+        g_ctx.line_len    = 0;
+        g_ctx.line_buf[0] = '\0';
+
+        const char* job_name    = nullptr;
+        bool        job_timeout = false;
+        (void)kshell_v2_jobs_wait(g_boot_cfg.kshell_script_job_wait_ms,
+                                 &job_name, &job_timeout);
+        if (job_timeout)
+        {
+            text_buf t{};
+            t.n = 0;
+            tb_puts(t, "[script] job wait: name=");
+            tb_puts(t, job_name != nullptr ? job_name : "?");
+            tb_puts(t, " timeout ");
+            tb_dec(t, g_boot_cfg.kshell_script_job_wait_ms);
+            tb_puts(t, "ms (continue)");
+            tb_finish(t);
+            sink_puts_nl(kshell_script_sink_t::UART, t.b);
+            // 持久环一份：真机只认 `log flush` 后的日志卷，串口未必有人看。
+            klog::printk(klog::level::WARNING, "%s\n", t.b);
+        }
+    }
+
     if (g_ctx.cur == nullptr || g_ctx.cur >= g_ctx.end)
     {
         g_ctx.eof = true;

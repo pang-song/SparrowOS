@@ -115,6 +115,12 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
         out->kshell_script_review_wait_ms = (uint32_t)u;
         return true;
     }
+    if (text_cfg_key_is(e, "kshell.script.job_wait_ms")) {
+        // 上限 600000 ms 与 review_wait_ms 同口径：这是"有界等待"，不是"允许挂死"。
+        if (!text_cfg_u64(e, &u) || u > 600000) return false;
+        out->kshell_script_job_wait_ms = (uint32_t)u;
+        return true;
+    }
     if (text_cfg_key_is(e, "kshell.script.finish")) {
         if (token_is(e, "RESET")) { out->kshell_script_finish = kshell_script_finish_t::RESET; return true; }
         if (token_is(e, "NONE"))  { out->kshell_script_finish = kshell_script_finish_t::NONE;  return true; }
