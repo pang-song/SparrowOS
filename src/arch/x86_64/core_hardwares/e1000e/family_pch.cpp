@@ -33,8 +33,9 @@
  *   PCH 的每次 HV 访问在 Linux 里都先 `hw->phy.ops.acquire`（=
  *   `e1000_acquire_swflag_ich8lan`，ich8lan.c:1883）再 `release`
  *   （ich8lan.c:1946）：先等 `EXTCNF_CTRL.SWFLAG` 为 0（100 × 1 ms），
- *   置 1 后等站住（1000 × 1 ms）。KMRN 读写在 Linux 里也走同一把
- *   semaphore（`e1000e_read/write_kmrn_reg` 内部 acquire）。
+ *   置 1 后等站住（1000 × 1 ms）。（KMRN 读写在 Linux 里也走同一把
+ *   semaphore，但 MTP 的 `setup_copper_link_pch_lpt` 不写 KMRN，本文件
+ *   不再实现该路径。）
  *
  *   本跳引入 `_locked` 拆分（对齐 Linux 的 `*_locked` 变体）：
  *     · `pch_access_locked` 只做「选页 + MDIC」，**不 acquire**；
@@ -65,7 +66,6 @@ namespace hv    = e1000e_abi::phy::hv;
 namespace igp   = e1000e_abi::phy::igp;
 namespace smb   = e1000e_abi::phy::smb;
 namespace ulp   = e1000e_abi::phy::ulp;
-namespace kmrn  = e1000e_abi::phy::kmrn;
 namespace i217  = e1000e_abi::phy::i217;
 namespace i82577 = e1000e_abi::phy::i82577;
 namespace mii   = e1000e_abi::phy::mii;
@@ -91,7 +91,6 @@ constexpr uint64_t kLanInitPollUs       = 200;  // usleep_range(100, 200)（ich8
 
 constexpr uint64_t kK1SettleUs          = 1'100; // usleep_range(1000, 1100)（ich8lan.c:325）
 constexpr uint16_t kK1ExitTimeout       = 0xF00; // 写进 I217_PHY_TIMEOUTS.K1_EXIT_TO（ich8lan.c:338）
-constexpr uint64_t kKmrnSettleUs        = 2;    // udelay(2)（phy.c:__e1000_*_kmrn_reg）
 
 // ── PCH PHY 页 / 寄存器号（Linux 原名；编码常量见 phy.hpp）──────────
 constexpr uint32_t kPage0               = 0;    // IEEE 0..15（MII_BMCR/MII_ADVERTISE…）
@@ -110,7 +109,6 @@ constexpr uint32_t kRegMiiPhysId2       = 3;    // MII_PHYSID2
 
 // ── 82577 copper：I82577_CFG_ENABLE_DOWNSHIFT 的实际值是 enable ────
 constexpr uint16_t kI82577DownshiftEnable = 3u << 10; // I82577_CFG_ENABLE_DOWNSHIFT（phy.h:112）
-constexpr uint16_t kKmrnInbandParamOr    = 0x3F;      // e1000_setup_copper_link_ich8lan（ich8lan.c:5214）
 
 inline uint32_t mmio_read32(volatile uint8_t* base, uint32_t off)
 {
@@ -313,50 +311,6 @@ loc_code_t pch_read_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t* out
 loc_code_t pch_write_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t value)
 {
     return pch_access(ctx, page, reg, true, nullptr, value);
-}
-
-// ════════════════════════════════════════════════════════════════
-// KMRN（MAC-PHY 内部链路；Linux e1000e_read/write_kmrn_reg）
-// ════════════════════════════════════════════════════════════════
-
-/**
- * KMRN 读（phy.c 的 `__e1000_read_kmrn_reg(locked=false)`）：
- * `KMRNCTRLSTA = OFFSET(offset) | REN`；flush；udelay(2)；回读低 16 位。
- * Linux 这条路径也走 PHY acquire（PCH = SWFLAG），所以这里同样 acquire。
- */
-loc_code_t pch_kmrn_read(phy_ctx& ctx, uint32_t offset, uint16_t* out)
-{
-    if (ctx.regs == nullptr || out == nullptr)
-        return SRC_LOC();
-    if (pch_swflag_acquire(ctx) != 0)
-        return SRC_LOC();
-
-    const uint32_t cmd =
-        ((offset & 0x1Fu) << kmrn::OFFSET_SHIFT) | kmrn::REN;
-    mmio_write32(ctx.regs, regs::KMRNCTRLSTA, cmd);
-    (void)mmio_read32(ctx.regs, regs::STATUS);   // e1e_flush
-    wait_us(kKmrnSettleUs);
-    *out = static_cast<uint16_t>(mmio_read32(ctx.regs, regs::KMRNCTRLSTA));
-
-    pch_swflag_release(ctx);
-    return 0;
-}
-
-loc_code_t pch_kmrn_write(phy_ctx& ctx, uint32_t offset, uint16_t value)
-{
-    if (ctx.regs == nullptr)
-        return SRC_LOC();
-    if (pch_swflag_acquire(ctx) != 0)
-        return SRC_LOC();
-
-    const uint32_t cmd =
-        ((offset & 0x1Fu) << kmrn::OFFSET_SHIFT) | value;
-    mmio_write32(ctx.regs, regs::KMRNCTRLSTA, cmd);
-    (void)mmio_read32(ctx.regs, regs::STATUS);   // e1e_flush
-    wait_us(kKmrnSettleUs);
-
-    pch_swflag_release(ctx);
-    return 0;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -751,7 +705,8 @@ loc_code_t pch_prepare(phy_ctx& ctx)
  * + `e1000_get_cfg_done_ich8lan`：
  *   ① check_reset_block（30 × 10 ms，被 ME 禁则失败）
  *   ② CTRL.PHY_RST 脉冲（SWFLAG 包住，100 us）→ settle 300 us
- *   ③ get_cfg_done：mdelay(10) → 等 LAN_INIT_DONE（有界）→ 清 PHYRA
+ *   ③ get_cfg_done：mdelay(10) → 等 LAN_INIT_DONE（有界，超时告警继续）
+ *      → 清 PHYRA
  *   ④ 再 check_reset_block（ME 复位后又锁就停）
  *   ⑤ MTP：acquire → reconfigure_k1 → release
  *   ⑥ 页缓存失效（复位后 PHY 页选择回到缺省）
@@ -783,7 +738,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
     pch_swflag_release(ctx);
     wait_us(kResetSettleUs);
 
-    // ③ get_cfg_done：generic mdelay(10) + LAN_INIT_DONE + 清 PHYRA
+    // ③ get_cfg_done：generic mdelay(10) + 有界等 LAN_INIT_DONE
     wait_us(kCfgDoneDelayUs);
 
     bool lan_init_done = false;
@@ -797,20 +752,17 @@ loc_code_t pch_reset(phy_ctx& ctx)
         wait_us(kLanInitPollUs);
     }
 
-    // Clear the Init Done bit for the next init event
-    status = mmio_read32(ctx.regs, regs::STATUS);
-    if ((status & cbits::status::LAN_INIT_DONE) != 0)
-        mmio_write32(ctx.regs, regs::STATUS,
-                     status & ~cbits::status::LAN_INIT_DONE);
-
-    if (!lan_init_done) {
-        klog::printk(klog::level::ERROR,
-                     "[e1000e] pch: LAN_INIT_DONE timeout STATUS=0x%08x\n",
+    // Linux `e1000_lan_init_done_ich8lan` 是 void：等不到只 e_dbg，不阻断。
+    // 这里升为 WARNING 但继续往下走——后面还有 reset-block 检查、PHY ID
+    // 读取、copper_setup，真有问题会在那些具名步骤暴露，而不是在这里
+    // 把一次可能仍可用的 PHY 直接判死。
+    if (!lan_init_done)
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: LAN_INIT_DONE timeout (continuing) "
+                     "STATUS=0x%08x\n",
                      (unsigned)status);
-        return SRC_LOC();
-    }
 
-    // Clear PHY Reset Asserted bit
+    // Clear PHY Reset Asserted bit（只清 PHYRA）
     status = mmio_read32(ctx.regs, regs::STATUS);
     if ((status & cbits::status::PHYRA) != 0)
         mmio_write32(ctx.regs, regs::STATUS,
@@ -850,9 +802,12 @@ loc_code_t pch_reset(phy_ctx& ctx)
  *   CTRL.SLU=1、清 FRCSPD/FRCDPX
  *   → I82577_CFG |= ASSERT_CRS_ON_TX | ENABLE_DOWNSHIFT
  *   → I82577_PHY_CTRL_2 MDIX = auto
- *   → KMRN TIMEOUTS=0xFFFF、INBAND_PARAM |= 0x3F
  *   → advertise(MII_ADVERTISE / MII_CTRL1000) + BMCR ANENABLE|ANRESTART
- * 全部经公开 `pch_read_reg/write_reg`（各自 acquire），不在持锁时调。
+ *
+ * **不写 KMRNCTRLSTA**：MTP 的 `setup_copper_link_pch_lpt` 只做上面的
+ * 82577 CRS/MDIX；KMRN 的 `TIMEOUTS/INBAND_PARAM` 是更老的
+ * `e1000_setup_physical_interface_ich8lan`（ich8lan.c:5214）才写，按 Linux
+ * 删除。全部经公开 `pch_read_reg/write_reg`（各自 acquire），不在持锁时调。
  */
 loc_code_t pch_copper_setup(phy_ctx& ctx)
 {
@@ -880,20 +835,6 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
     ctrl2 &= ~i82577::CTRL2_MDIX_CFG_MASK;
     ctrl2 |= i82577::CTRL2_AUTO_MDI_MDIX;
     if (pch_write_reg(ctx, kPage0, kRegI82577PhyCtrl2, ctrl2) != 0)
-        return SRC_LOC();
-
-    // ── KMRN：拉长轮询超时 + in-band 参数 ───────────────────────
-    // 计划 §3 H2 明确要求；注意 Linux pch_lpt+ 的
-    // `e1000_setup_copper_link_pch_lpt` 并不写 KMRN（只有更老的
-    // `e1000_setup_copper_link_ich8lan` 才写），本驱动按计划保留，
-    // 作为对 10 Mbps 下 PHY 轮询超时的加固。
-    if (pch_kmrn_write(ctx, kmrn::TIMEOUTS, 0xFFFFu) != 0)
-        return SRC_LOC();
-    uint16_t inband = 0;
-    if (pch_kmrn_read(ctx, kmrn::INBAND_PARAM, &inband) != 0)
-        return SRC_LOC();
-    inband |= kKmrnInbandParamOr;
-    if (pch_kmrn_write(ctx, kmrn::INBAND_PARAM, inband) != 0)
         return SRC_LOC();
 
     // ── advertise 10/100 全半双工 + PAUSE（保留其它位）──────────
