@@ -539,24 +539,32 @@ void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_
               (unsigned)r.ctrl_ext,
               (unsigned)((r.ctrl_ext & cbits::ctrl_ext::FORCE_SMBUS) != 0));
 
+    // STATUS.SPEED 只在 LU=1 时有意义；LU=0 时按计划示例打 `--`，
+    // 不要用编码 0（=10M）冒充一个假速率。
+    const bool lu = (r.status & cbits::status::LU) != 0;
     const uint32_t speed_code = r.status & cbits::status::SPEED_MASK;
-    uint32_t speed = 10;
-    if (speed_code == cbits::status::SPEED_1000)
-        speed = 1000;
-    else if (speed_code == cbits::status::SPEED_100)
-        speed = 100;
+    const char* speed = "--";
+    if (lu) {
+        switch (speed_code) {
+        case cbits::status::SPEED_1000: speed = "1000"; break;
+        case cbits::status::SPEED_100:  speed = "100";  break;
+        case cbits::status::SPEED_10:   speed = "10";   break;
+        default:                        speed = "?";    break;  // 保留编码
+        }
+    }
+    const char* fd = lu ? (((r.status & cbits::status::FD) != 0) ? "1" : "0") : "--";
 
     out.print(klog::level::INFO,
               "[e1000e] phy BMCR=0x%04x PDOWN=%u BMSR=0x%04x LSTATUS=%u "
-              "STATUS=0x%08x LU=%u speed=%u fd=%u\n",
+              "STATUS=0x%08x LU=%u speed=%s fd=%s\n",
               (unsigned)r.bmcr,
               (unsigned)((r.bmcr & kBmcrPdown) != 0),
               (unsigned)r.bmsr,
               (unsigned)((r.bmsr & kBmsrLstatus) != 0),
               (unsigned)r.status,
-              (unsigned)((r.status & cbits::status::LU) != 0),
-              (unsigned)speed,
-              (unsigned)((r.status & cbits::status::FD) != 0));
+              (unsigned)(lu ? 1u : 0u),
+              speed,
+              fd);
 
     out.print(klog::level::INFO,
               "[e1000e] phy KMRNCTRLSTA=0x%08x RAR0=%02x:%02x:%02x:%02x:%02x:%02x "

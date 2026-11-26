@@ -232,6 +232,10 @@ public:
      * per-batch 状态位）；`tx_wait_on()` 醒来后先看 `phase()`，发现已离开
      * `tx_ready` 就返回 `SRC_LOC()` 而不是假装成功。纪律仍是：**offline 期间
      * 不做跨线程等待**（kshell 单线程天然满足）。
+     *
+     * `phase == located` 的对象从未被接管（典型：I219 在 probe 门禁处被拒，
+     * 或只跑过 `e1000e phy` 的只读挂载）→ 直接返回 0，**不写任何 MAC 寄存器**，
+     * 保留 BAR 映射。
      */
     loc_code_t offline();
 
@@ -474,8 +478,10 @@ private:
 
     /**
      * absent → located：identify + 家族分类（仅写 `mac_type_`）+ Command
-     * `MEM|BM` + 第一个内存 BAR 的 UC 映射。**不再在这里拒绝 I219**：
+     * `MEM` + 第一个内存 BAR 的 UC 映射。**不再在这里拒绝 I219**：
      * 门禁已后移到 `probe()` 的写段入口（H0 D1），否则连只读都做不了。
+     * BusMaster 也不在这里开：只有 `probe()` 门禁通过后才置 `MEM|BM`，
+     * 被拒的 I219 不会留下 DMA 使能。
      */
     loc_code_t locate();    ///< absent → located：身份校验 + BAR0 UC 映射
     loc_code_t quiesce();   ///< → quiesced：停 TX/RX、清 ICR、零化环寄存器并回读

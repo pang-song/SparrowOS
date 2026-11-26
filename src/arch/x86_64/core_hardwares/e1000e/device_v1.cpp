@@ -108,9 +108,6 @@ constexpr uint32_t kMiiBmcr       = 0x00;
 constexpr uint32_t kMiiBmsr       = 0x01;
 constexpr uint32_t kMiiPhysId1    = 0x02;
 constexpr uint32_t kMiiPhysId2    = 0x03;
-// Linux phy.h：BMCR_PDOWN / BMSR_LSTATUS。
-constexpr uint16_t kBmcrPdown     = 0x0800;
-constexpr uint16_t kBmsrLstatus   = 0x0004;
 
 /// MDIC 有界轮询上界。Linux `e1000e_read_phy_reg_mdic` 是 640 × 50 us；
 /// PCH 的 slow mode 在 H1/H2 展开（`set_mdio_slow_mode_hv` 会乘 3）。
@@ -377,10 +374,11 @@ loc_code_t e1000e_device_v1_t::locate()
     if (mac_type_for(device_id_, &mt))
         mac_type_ = mt;
 
-    // Memory 解码与 BusMaster：TX 要 DMA，两者都必须开。固件/PXE 可能
-    // 把 BusMaster 留着关（r8169 真机见过 cmd=0x0000），这里不做假设。
+    // Memory 解码：`Kspace_pinterval_alloc_and_map` 之后要读 BAR0，映射本身
+    // 只需要 MEM。**BusMaster 不在这里开** —— 它要等家族门禁通过后由 probe()
+    // 置起，否则 I219 被拒时会留下开着的 DMA 使能（破坏 H0 只读承诺）。
     const uint16_t cmd = pcie_cfg::read16(bdf_, kOffCommand);
-    const uint16_t want = static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster);
+    const uint16_t want = static_cast<uint16_t>(cmd | kCmdMemory);
     if (want != cmd) {
         if (!pcie_cfg::write16(bdf_, kOffCommand, want))
             return SRC_LOC();
@@ -714,6 +712,24 @@ loc_code_t e1000e_device_v1_t::probe()
     if (vendor_id_ != 0x8086u || !family_allowed(device_id_)) {
         phase_ = phase_t::located;
         return SRC_LOC();
+    }
+
+    // 门禁通过后才允许 DMA：置 Memory|BusMaster（RMW，不覆盖其它位）。
+    // 这一段**每次 probe 都执行**——对象可能是先跑过 `e1000e phy` 的
+    // located 实例，那时 locate() 只置了 MEM。
+    // 顺序注意：pcie_type0::probe() 内部会临时清掉 MEM/BM 再恢复，所以
+    // 本段必须放在 identify()/locate() 之后，避免刚置的 BM 被探测覆盖掉。
+    const uint16_t cmd = pcie_cfg::read16(bdf_, kOffCommand);
+    const uint16_t want = static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster);
+    if (want != cmd) {
+        if (!pcie_cfg::write16(bdf_, kOffCommand, want)) {
+            phase_ = phase_t::failed;
+            return SRC_LOC();
+        }
+        if ((pcie_cfg::read16(bdf_, kOffCommand) & want) != want) {
+            phase_ = phase_t::failed;
+            return SRC_LOC();
+        }
     }
 
     if (quiesce() != 0) {
@@ -1094,6 +1110,13 @@ loc_code_t e1000e_device_v1_t::offline()
 {
     if (regs_ == nullptr)
         return 0;                        // 从未 locate：本来就是离线
+
+    // located = 只读定位过，从未被本对象接管（典型：I219 在 probe 门禁处
+    // 被拒、`e1000e phy` 只读挂载已卸载）。这里**不做任何 MAC 写**：quiesce()
+    // 会写 IMC/TCTL/RCTL/环寄存器，那属于「接管」语义，H0 不碰。
+    // 保留 BAR 映射，phase 仍是 located，后续 regs/phy 继续可用。
+    if (phase_ == phase_t::located)
+        return 0;
 
     // 先断中断，再拆环：ISR 是唯一会碰环的异步上下文。
     isr_teardown();
