@@ -13,7 +13,7 @@
 | H0 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `ab48e38` + `7c86e32` |
 | H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | ✅ | ✅ `status=OK` | 可选 | **完成** | `ea9785c` + `aad3824` |
 | H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | ✅ | ✅ `RESULT=OK` | 建议 | **完成** | `9aabd3f` + `bddf49a` |
-| H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | 进行中 | — | **必须（只读）** | **执行中** | — |
+| H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | **待上机** | **代码完成，等实机** | `02be8f1` + `a9d64f2` |
 | H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | — | — | **必须** | 待办 | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
@@ -76,3 +76,25 @@
   `state=up speed=1000`。
 - H1.5（不阻塞作业模型）只跑 TCG；H2 起需要再次上机。
 - H2 上机卡将在 H1.5 出关后给出。
+
+---
+
+## 6. H2a 上机卡（只读复核 PHY 地址）
+
+**代码**：`02be8f1` + `a9d64f2`；TCG（82574）`status=OK`。
+
+- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 启动：按既有流程（GRUB 另开 session）。
+- **看 `[e1000e] phy` 行**（现在 page 0 走 **addr 2**）：
+  - 若 `id=0x015400aX`（高 24 位 `0x015400`）→ **PHY 一直可达**，
+    H2b 只需按 Linux 顺序补 gate/ULP/SWFLAG/K1；
+  - 若仍 `id=0x00000000` → 才走 SMBus 解绑 / LANPHYPC。
+- 同时看：
+  - `phyrd: page=0 reg=2 => 0x0154`（可达时）；
+  - `pch: swflag acquire failed ...` 是否出现（出现 = 固件/ME 占着 SWFLAG，
+    这是 H2b 的重要输入）；
+  - `pch: prepare not implemented (H2a read-only)` —— **预期**，H2a 不写 PHY；
+  - `online` 会先 quiesce 再在 prepare 停下，脚本最终 `status=FAIL` 是预期。
+- LpVice 常驻捕获这轮**不应看到帧**（没有 TX）。
+- 测完通知 PM，PM 打捞 `/mnt/sparrowOS_logs/sparrowOS_logs/` 最新
+  `kshell_log_<salt>.txt`，并可选 `install_spdb_rx.sh harvest` 确认 0 帧。
