@@ -204,6 +204,25 @@ loc_code_t m88_copper_setup(phy_ctx& ctx)
 }
 
 // ════════════════════════════════════════════════════════════════
+// TX 环建立时的 TIPG 缺省（H3）
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * 82574 / 82583V：没有「按链路速率维护 IPGT」的路径，整写 82543 copper
+ * 缺省（IPGT=8 / IPGR1=8 / IPGR2=6）与 Linux 82574 初始化后的基线一致。
+ * PCH 家族填 `nullptr`，理由见 `family_ops::tx_tipg_init` 的注释。
+ */
+void bm_tx_tipg_init(volatile uint8_t* regs)
+{
+    if (regs == nullptr)
+        return;
+    mmio_write32(regs, regs::TIPG,
+                 cbits::tipg::IPGT_COPPER_82543_DEFAULT |
+                 (cbits::tipg::IPGR1_82543_DEFAULT << cbits::tipg::IPGR1_SHIFT) |
+                 (cbits::tipg::IPGR2_82543_DEFAULT << cbits::tipg::IPGR2_SHIFT));
+}
+
+// ════════════════════════════════════════════════════════════════
 // profile（设备 ID / mac_type / PHY ID 表）
 // ════════════════════════════════════════════════════════════════
 
@@ -214,6 +233,7 @@ constexpr family_ops kOpsBm = {
     bm_reset,
     m88_copper_setup,
     nullptr,   // link_up：82574 / 82583V 没有 PCH post-link workaround
+    bm_tx_tipg_init,  // TIPG：82574 整写 82543 缺省
 };
 
 /// 82574 / 82574LA：Linux `e1000_82574_info`（82571.c）→ mac=i82574、phy_ops=bm。

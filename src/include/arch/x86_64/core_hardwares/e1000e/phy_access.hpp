@@ -57,8 +57,10 @@ struct phy_ctx {
 };
 
 /**
- * 一个家族要提供的 6 个动作。函数指针而非虚函数：本层要能在 kernel 的
+ * 一个家族要提供的动作。函数指针而非虚函数：本层要能在 kernel 的
  * freestanding 构建里零开销使用，也不需要构造/析构。
+ *
+ * 前 6 项是 PHY 生命周期动作；`tx_tipg_init` 是 MAC 侧 TIPG 初始化（H3）。
  */
 struct family_ops {
     /// 分页读：`0 <= page <= 0xFFFF`，`reg` 是 PHY 寄存器号（实现取低 5 位）。
@@ -75,6 +77,22 @@ struct family_ops {
     /// 82574 填 `nullptr`（Linux `check_for_copper_link` 的 82574 路径没有这一段）。
     /// 传入的是 MAC `STATUS` 解出的当前速率/双工；失败只告警，不阻断。
     loc_code_t (*link_up)(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex);
+    /**
+     * TX 环建立时的 `TIPG` 初始化（H3）。
+     *
+     * 存在的理由：`TIPG` 的三个字段中，`IPGT` 是「随链路速率变的运行期参数」，
+     * 而 `IPGR1/IPGR2` 是「NVM/上游固件给的本家族缺省值」。82574 没有链路
+     * 速率维护者，整写 82543 缺省是安全的；PCH（I219）的 `IPGT` 只由
+     * `link_up` 按速率读-改-写（Linux `e1000_check_for_copper_link_ich8lan`，
+     * ich8lan.c:1560，掩 `E1000_TIPG_IPGT_MASK`），且实机 NVM 的 `IPGR2=9`
+     * 与 82543 的 6 不同——整写会破坏厂商缺省。
+     *
+     * 所以：
+     *   · 82574 填「写 82543 缺省」的实现（保持既有行为）；
+     *   · PCH 填 `nullptr`（让 link-up 路径独占 `IPGT`，`IPGR2` 保持原值）。
+     * `regs` 是 BAR0 的 UC 窗口；实现内部走 MMIO 写，不在这里返回错误。
+     */
+    void (*tx_tipg_init)(volatile uint8_t* regs);
 };
 
 /**

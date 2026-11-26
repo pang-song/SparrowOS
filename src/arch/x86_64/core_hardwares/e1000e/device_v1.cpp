@@ -1158,11 +1158,15 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     write_reg(regs::TIDV, 0);
     write_reg(regs::TADV, 0);
 
-    // ③ 82574 的默认 IPG（Linux 的 82543 copper 缺省值）。
-    write_reg(regs::TIPG,
-              cbits::tipg::IPGT_COPPER_82543_DEFAULT |
-              (cbits::tipg::IPGR1_82543_DEFAULT << cbits::tipg::IPGR1_SHIFT) |
-              (cbits::tipg::IPGR2_82543_DEFAULT << cbits::tipg::IPGR2_SHIFT));
+    // ③ TIPG 初始化归家族（H3）：`IPGT` 是运行期参数、`IPGR1/IPGR2` 是厂商
+    //    缺省值，两件事不能混在一个整写里。
+    //    · 82574：这份代码路径没有链接速率维护者，写 82543 缺省（行为不变）；
+    //    · PCH（I219）：`IPGT` 只由 `link_up` 按速率读-改-写
+    //      （Linux `e1000_configure_tx` 根本不写 TIPG；`ich8lan.c:1560` 掩
+    //      `E1000_TIPG_IPGT_MASK`），整写会把实机 NVM 的 `IPGR2=9` 改成 6。
+    //    共用层不出现 `if (pch)`：差异压进 profile 的这个可选 op。
+    if (profile_->ops->tx_tipg_init != nullptr)
+        profile_->ops->tx_tipg_init(regs_);
 
     // ④ TCTL：照 Linux e1000_configure_tx 的读-改-写节奏，先落配置再单独置 EN。
     uint32_t tctl = read_reg(regs::TCTL);

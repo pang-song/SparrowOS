@@ -546,7 +546,9 @@ private:
      *   · 环基址 16 B 对齐（本跳按页对齐分配，天然满足）；
      *   · `TDLEN = 256 × 16 = 4096`，必须是 128 的倍数；
      *   · 先写 TDBAL/TDBAH/TDLEN，再写 TDH=0/TDT=0，最后开 `TCTL.EN`；
-     *   · `TIPG` 用 82574 的默认 (IPGT=8, IPGR1=8, IPGR2=6)；
+     *   · `TIPG` 由家族 `ops->tx_tipg_init` 决定（H3）：82574 写 82543 缺省
+     *     (IPGT=8, IPGR1=8, IPGR2=6)；PCH 为 `nullptr`，`IPGT` 交给 link-up
+     *     路径按速率读-改-写，`IPGR1/IPGR2` 保留 NVM 缺省；
      *   · `TCTL` 走 Linux `e1000_configure_tx` 的原样节奏（**读-改-写，不覆盖**）：
      *       tctl = read;  tctl &= ~CT;
      *       tctl |= PSP | RTLC | (COLLISION_THRESHOLD << CT_SHIFT);

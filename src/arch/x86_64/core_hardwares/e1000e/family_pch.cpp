@@ -1046,6 +1046,8 @@ constexpr family_ops kOpsPch = {
     pch_reset,
     pch_copper_setup,
     pch_link_up,
+    nullptr,   // tx_tipg_init：TIPG 只由 pch_link_up 按速率改 IPGT，
+               // IPGR1/IPGR2 保留 NVM 缺省（实机 IPGR2=9，H3 实机证据）
 };
 
 /// I219 MTP（PSLaptop 目标硅片）：Linux `e1000_pch_mtp_info`（ich8lan.c）
