@@ -19,8 +19,8 @@
 | H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | ⚠ 仍 10M | **完成（未达 1000M）** | `6d9f5a5` |
 | H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | ⚠ 仍 10M（stat1000=0 误判） | **完成（未达 1000M）** | `4995bc1` |
 | H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | ⚠ 20s 仍 10M（1G 我方未见） | **完成（未达 1000M，1G 另开）** | `5433f76` |
-| H3 | hello 帧（25B/0x88B5）+ 日志契约 + 脚本 + 实机闭环 | ✅ | ✅ 3 条 sent / 正则全匹配 | **待上机** | **代码完成，等实机** | `b5e154d` + `61769f5` |
-| H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | 待办 | — | 待定 | 待办 | — |
+| H3 | hello 帧（25B/0x88B5）+ 日志契约 + 脚本 + 实机闭环 | ✅ | ✅ 3 条 sent / 正则全匹配 | ✅ **PASS**（3/3 帧，13 项对账全过） | **完成** | `b5e154d` + `61769f5` |
+| H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | 待办 | — | 待定 | 待办（下一跳） | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
 
@@ -334,3 +334,20 @@ LpVice 侧三条正则（`RE_SENT`/`RE_READY`/`RE_CYCLE`）当场验证全匹配
   `unhandled_mask=0x%08x` 再定性（另立小跳，不塞进 H3）。
 - `TIPG` 现在 PCH 不再整写：实机应保持 `IPGR2=9`（`e1000e regs` 可验），
   82574 仍是 `0x00602008`。
+---
+
+## 18. H3 实机结论（2026-11-26 21:20）：PASS
+
+- **3 轮 hello 全部到达**：LpVice 在 `21:20:38.96` 收到 3 帧 60B
+  （PSP 补齐 35B，逻辑 25B），载荷前缀 `Hello,World`，
+  `src` = RAR0，`ethertype=0x88b5`；两侧对账 **13 pass / 0 fail**。
+- 驱动侧：`controller ready, src MAC ...`、3 条 `tx_hello: sent 25B ... cycle N/3`、
+  `job done rc=0`。
+- **`unhandled=0`**（实机）→ TCG 里那个「每次 TX 完成多一个 ICR 位」确认是
+  QEMU 模型行为，观测项关闭。
+- 中断/环：5 批 5 次唤醒（`blocks=5 wakeups=5 races=0`）、`frames=10/10`、
+  `reclaimed=10`、`bad_status=0`、`rejected_no_room=0`。
+- link 仍在 10M 窗口内（对端 21:20:20 10M → 21:20:39 Down → 21:20:50 1G），
+  与 §16 的修正结论一致。
+- 报告：`real_mechain_test/logs/20261126-2120_pslaptop_h3_hello.md`。
+- 下一跳：**H3.1 压测**（64B×1000 / 1500B×1000，分块按 `free_slots`）。
