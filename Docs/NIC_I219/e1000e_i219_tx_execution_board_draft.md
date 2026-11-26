@@ -20,7 +20,8 @@
 | H2d | link 等待优先 1000M（20s，读对端 STAT1000） | ✅ | ✅ `partner 1000=full` / `stable=yes` | ⚠ 仍 10M（stat1000=0 误判） | **完成（未达 1000M）** | `4995bc1` |
 | H2d.1 | stat1000=0 视为未知 + LPA_1000FULL=0x0800 | ✅ | ✅ `partner 1000=full` | ⚠ 20s 仍 10M（1G 我方未见） | **完成（未达 1000M，1G 另开）** | `5433f76` |
 | H3 | hello 帧（25B/0x88B5）+ 日志契约 + 脚本 + 实机闭环 | ✅ | ✅ 3 条 sent / 正则全匹配 | ✅ **PASS**（3/3 帧，13 项对账全过） | **完成** | `b5e154d` + `61769f5` |
-| H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | ✅ | ✅ 两组 1000/1000、blocks=4 | **待上机** | **代码完成，等实机** | `dc7c5e4` |
+| H3.1 | TX 压测：64B×1000 / 1500B×1000（分块按 free_slots） | ✅ | ✅ 两组 1000/1000、blocks=4 | ✅ PASS（对端 999/1000，见 §20） | **完成（丢帧归因待 H3.1.1）** | `dc7c5e4` |
+| H3.1.1 | burst 每帧独立缓冲 + 32bit seq，丢帧可归因 | 待办 | — | 待定 | 待办（下一跳） | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
 
@@ -390,3 +391,22 @@ reject: not_ready=0 no_room=0 bad_len=0 bad_arg=0 bad_status=0 stuck=0
   （src=RAR0、payload `Hello,World`）在分类工具里分属 `txlab` / `hello` 两类。
 - 若 `burst: free_slots=0 (stuck)`：说明回收没跟上（DD 未回），看 `tx_stuck_polls`
   与 `bad_status`，按硬件挂死处理，不要改成忙等重试。
+---
+
+## 20. H3.1 实机结论（2026-11-26 21:29）：线速达标，1 帧差异待归因
+
+- 驱动：`64×1000` → `blocks=4 frames=1000/1000 elapsed_ms=57 fps=17328`；
+  `1500×1000` → `blocks=4 frames=1000/1000 elapsed_ms=1219 fps=820`；
+  `batches 13/13`、`reclaimed=2010`、`free_slots` 回 255、`reject` 全 0、
+  `bad_status=0`、`irqs=13 entries=13`、`unhandled=0`。
+- 分块实测 `255+255+255+235`——**准入判据（free_slots 已扣留空槽）成立**，
+  没有一次 `rejected_no_room`。
+- 对端线速：64B 组 1000/1000（13.7k fps、约 9.6 Mbit/s）；
+  1500B 组 **999/1000**（817 fps、9.97 Mbit/s ≈ 10M 上限）。
+- **1 帧差异**：驱动侧 DD 全到，对端 pcap 少一帧 1500B；帧内容无序号且
+  一批共享同一 DMA 缓冲，无法区分「MAC→线缆丢」与「对端 RX/capture 丢」。
+  对端 `rx_missed/errors` 是累计值无基线，不能归因。
+- 下跳 **H3.1.1**：burst 改**每帧独立缓冲**（描述符指向不同物理地址，更接近
+  真实发送）+ payload 前 4B 大端 `seq`，收尾行报 `seq=first..last`；
+  接收侧小分析器按 seq 报缺失/重复。
+- 报告：`real_mechain_test/logs/20261126-2128_pslaptop_h31_burst.md`。
