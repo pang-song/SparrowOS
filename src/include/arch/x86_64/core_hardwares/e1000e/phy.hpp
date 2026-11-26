@@ -367,6 +367,36 @@ inline constexpr uint16_t PM_CTRL_K1_CLK_REQ = 0x0200; // HV_PM_CTRL_K1_CLK_REQ
 inline constexpr uint16_t PM_CTRL_K1_ENABLE  = 0x4000; // HV_PM_CTRL_K1_ENABLE
 } // namespace hv
 
+// ════════════════════════════════════════════════════════════════
+// 巨帧 workaround（H4；Linux `e1000_lv_jumbo_workaround_ich8lan`,
+// ich8lan.c:2705，只取对 TX 生效的部分）
+// ════════════════════════════════════════════════════════════════
+// 这些寄存器没有公开的 datasheet 名字，Linux 也是直接写 PHY_REG(page, reg)。
+// 这里按用途命名，值原样照抄 Linux（enable=true 分支）。
+// 参考提交：493004d "e1000e: Fix CRC errors with jumbo traffic"
+// （0x1A → 0x1F：加大 Tx FIFO 读写指针间隙）。
+namespace jumbo {
+/// 临时关闭 PHY Rx 路径，避免 workaround 写入过程中 Rx 侧读到半更新状态。
+inline constexpr uint32_t RX_PATH_CTRL    = addr::phy_reg(769, 20);
+inline constexpr uint16_t RX_PATH_DISABLE = 0x4000; // BIT(14)
+/// CV_SMB_CTRL（769.23）：jumbo workaround 里 bits 11:5 = 0x37
+/// （Linux 没给字段名，注释只说明出处）。
+inline constexpr uint32_t CV_SMB_CFG       = addr::phy_reg(769, 23);
+inline constexpr uint16_t CV_SMB_CFG_MASK  = 0x0FE0; // 0x7F << 5
+inline constexpr uint16_t CV_SMB_CFG_VALUE = 0x06E0; // 0x37 << 5
+/// KMRN 模式（769.16，hv::KMRN_MODE_CTRL）：清 BIT(13)。
+inline constexpr uint16_t KMRN_MODE_BIT13 = 0x2000;
+/// Tx FIFO 读写指针间隙（776.20）：bits 11:2 = 0x1F。
+inline constexpr uint32_t TX_FIFO_PTR_GAP    = addr::phy_reg(776, 20);
+inline constexpr uint16_t TX_PTR_GAP_MASK    = 0x0FFC; // 0x3FF << 2
+inline constexpr uint16_t TX_PTR_GAP_VALUE   = 0x007C; // 0x1F << 2
+/// PHY 侧巨帧配置（776.23）固定值 0xF100。
+inline constexpr uint32_t TX_CFG          = addr::phy_reg(776, 23);
+inline constexpr uint16_t TX_CFG_VALUE    = 0xF100;
+/// HV_PM_CTRL（770.17）置 BIT(10)。
+inline constexpr uint16_t PM_CTRL_BIT10    = 0x0400;
+} // namespace jumbo
+
 // I82577 专用寄存器（phy.h）
 namespace i82577 {
 inline constexpr uint8_t PHY_CTRL_2     = 18; // I82577_PHY_CTRL_2

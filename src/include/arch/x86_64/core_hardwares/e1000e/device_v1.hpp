@@ -157,7 +157,7 @@ public:
         uint64_t reclaimed_slots;   ///< 回收的槽数累计
         uint64_t rejected_not_ready;///< phase != tx_ready 的提交
         uint64_t rejected_no_room;  ///< 留一空槽后仍放不下
-        uint64_t rejected_bad_len;  ///< len < 14 或 > 1514
+        uint64_t rejected_bad_len;  ///< len < 14 或 > max_frame_bytes（默认 9014）
         uint64_t rejected_bad_arg;  ///< desc_arr / out_wait_token 为空
         uint64_t bad_status_slots;  ///< 完成时见到 EC/LC/TU 的槽数（不致命，只记账）
         uint64_t tx_stuck_polls;    ///< 队头批次连续 N 轮未完成的自增计数
@@ -334,7 +334,7 @@ public:
      *   2. `desc_arr != nullptr` 且 `out_wait_token != nullptr`（**不接受空**：
      *      提交就必须拿 handle；不想等的人拿到后不去 `tx_wait_on` 即可）；
      *   3. `descs_count != 0` 且 `descs_count <= tx_desc_count - 1`；
-     *   4. 每帧 `14 <= len <= 1514`（v1 不接 MTU 配置、不做 jumbo）；
+     *   4. 每帧 `14 <= len <= max_frame_bytes`（H4 起默认 MTU 9000 → 9014）；
      *   5. 可用槽数（`TX.free_slots`，已扣掉留空的那一个）≥ descs_count
      *      —— 这一条是真正的准入判据；第 3 条的上界只是同一个恒等式的
      *      显式写法（`free_slots` 上限就是 `tx_desc_count - 1`），保留它是
@@ -464,14 +464,27 @@ public:
      */
     void flush_mmio() const;
 
+    /// H4：默认 MTU / 单帧最大 L2 长度（含 14 B 头、不含 FCS）。
+    ///
+    /// 放在 public，是因为 `e1000e tx/txhold/burst` 的命令参数上界必须与
+    /// 驱动准入判据一致；两处各写一份数字迟早漂移。依据是 Linux
+    /// `e1000_pch_mtp_info.max_hw_frame_size = 9022`
+    /// （MTU 9000 + VLAN_ETH_HLEN 18 + FCS 4），所以 9014 是硬上界。
+    static constexpr uint16_t default_mtu_bytes       = 9000;
+    static constexpr uint16_t default_max_frame_bytes = default_mtu_bytes + 14;
+
 private:
     // ── 环与槽位 ─────────────────────────────────────────────────
     static constexpr uint16_t tx_desc_count = 256;
 
-    /// 一帧的合法长度（含 14 B 头，不含 FCS）。v1 不读 MTU，固定 1500。
-    static constexpr uint16_t mtu_bytes       = 1500;
+    /// 一帧的合法长度（含 14 B 头，不含 FCS）。
+    /// H4：默认 MTU = 9000（9K 巨帧），值来自 public 的
+    /// `default_mtu_bytes` / `default_max_frame_bytes`。驱动是 TX-only：
+    /// 这里只放开发送长度上界，RX 侧 LPE/缓冲尺寸不涉及。巨帧在 PCH 上
+    /// 还需要 PHY 的 Tx FIFO 指针间隙 workaround，见 `family_ops::jumbo`。
+    static constexpr uint16_t mtu_bytes       = default_mtu_bytes;
     static constexpr uint16_t min_frame_bytes = 14;
-    static constexpr uint16_t max_frame_bytes = mtu_bytes + 14;
+    static constexpr uint16_t max_frame_bytes = default_max_frame_bytes;
 
     /// 环深必须是硬件要求的 8 的倍数；bitmap 容量必须刚好覆盖 256 位。
     static_assert(tx_desc_count % e1000e_abi::desc::REQ_TX_DESCRIPTOR_MULTIPLE == 0,

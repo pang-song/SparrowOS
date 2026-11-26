@@ -78,6 +78,21 @@ struct family_ops {
     /// 传入的是 MAC `STATUS` 解出的当前速率/双工；失败只告警，不阻断。
     loc_code_t (*link_up)(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex);
     /**
+     * 巨帧（MTU > 1500）的家族 workaround（H4）。
+     *
+     * 82574 填 `nullptr`（82571.c 的 82574 PHY 路径没有巨帧 workaround）。
+     * PCH（pch2lan 及更新）必须做 Linux
+     * `e1000_lv_jumbo_workaround_ich8lan(hw, true)`（ich8lan.c:2705）里对
+     * **发送**生效的部分：KMRN 模式 + PHY 的 Tx FIFO 读写指针间隙
+     * （`E1000_TX_PTR_GAP`，Linux commit 493004d 把 0x1A 提到 0x1F，修的是
+     * 巨帧 CRC 错误）。不做 RX 侧动作（RAR→PHY / FFLT_DBG / RCTL.SECRC）：
+     * 本驱动没有 RX 环。
+     *
+     * 失败只告警，不阻断 online（与 Linux `e_dbg` 的 non-fatal 语义一致）；
+     * 但巨帧发不出去时要先看这一步的日志。
+     */
+    loc_code_t (*jumbo)(phy_ctx& ctx);
+    /**
      * TX 环建立时的 `TIPG` 初始化（H3）。
      *
      * 存在的理由：`TIPG` 的三个字段中，`IPGT` 是「随链路速率变的运行期参数」，

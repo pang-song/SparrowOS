@@ -389,12 +389,18 @@ bool refuse_if_job_busy(exec_log_slice& out, const char* what)
     return true;
 }
 
-// ── TX 用例的帧缓冲（一页 DMA，多个描述符共享同一块内容）──────────
+// ── TX 用例的帧缓冲（DMA，多个描述符共享同一块内容）────────────────
 phyaddr_t g_frame_pa = 0;
 uint8_t*  g_frame_va = nullptr;
 uint64_t  g_frame_bytes = 0;
 
-constexpr uint64_t kFrameBufferBytes = 4096;
+/// H4：单帧最大 L2 长度（含 14 B 头、不含 FCS）。
+/// 直接取驱动 public 常量，命令面与准入判据不会漂移。
+constexpr uint32_t kMaxFrameLen =
+    e1000e_device_v1_t::default_max_frame_bytes;   // 9014
+
+/// 单帧缓冲：16 KiB（4 页）覆盖 9014 B 巨帧，还剩头部/对齐余量。
+constexpr uint64_t kFrameBufferBytes = 16384;
 constexpr uint16_t kTxCaseMaxFrames = 200;
 /// H3 `e1000e hello [cycles]`：默认 3 轮（计划 D6），上限 8（命令参数错误而非截断）。
 constexpr uint32_t kHelloDefaultCycles = 3;
@@ -412,8 +418,11 @@ constexpr uint32_t kBurstProgressStride = 256;   // 每累计这么多帧打一�
 /// 取 256 = tx_desc_count 只是数组兜底，`take` 仍会被 clamp（不改变提交语义）。
 constexpr uint32_t kBurstMaxBlock = 256;
 /// 单帧最大长度（不含 FCS），与 `e1000e burst` 的命令参数上界一致。
-constexpr uint32_t kBurstMaxLen   = 1514;
-/// burst 专用 DMA 区：每帧独立地址，stride = len，总字节 = 256 × 1514 ≈ 379 KiB。
+/// H4 起跟随默认 MTU 9000 → 9014（原来 1514）。
+constexpr uint32_t kBurstMaxLen   = kMaxFrameLen;
+static_assert(kFrameBufferBytes >= kMaxFrameLen,
+              "单帧 DMA 缓冲必须装得下最大帧");
+/// burst 专用 DMA 区：每帧独立地址，stride = len，总字节 = 256 × 9014 ≈ 2.2 MiB。
 constexpr uint64_t kBurstBufferBytes =
     (uint64_t)kBurstMaxBlock * (uint64_t)kBurstMaxLen;
 
@@ -693,6 +702,7 @@ bool ensure_frame_buffer(uint16_t len)
 //   6..11  RAR0 MAC
 //   12..13 0x88 0xB5（大端：先 88 后 B5）
 //   14..24 "Hello,World"（11 B，无 NUL）
+// H4 不影响 hello：帧长仍固定 25 B，只是共享缓冲从 4 KiB 抬到 16 KiB。
 // `TCTL.PSP` 已置位 → 硬件补到 60 B；描述符 `IFCS` → 硬件加 FCS。
 // 缓冲区**复用** `ensure_frame_buffer()` 那一块（g_frame_pa），不另开缓存。
 constexpr uint16_t kHelloFrameBytes   = 25;
@@ -1422,8 +1432,8 @@ KURD_t hello_body(void*)
  * 图案。len < 18 时 seq 放不下，该组降级为不带 seq（日志 `seq=off`）。
  * 每帧物理地址 = `burst_pa + i * len`，**不再让一批描述符指向同一地址**，
  * 便于对端 pcap 逐帧归因（H3.1 实机 1500B 组丢 1 帧无法定位）。
- * 缓冲一次性分配 `kBurstMaxBlock × kBurstMaxLen`（≈379 KiB），与 tx / hello
- * 的 `g_frame_pa` 互不影响。
+ * 缓冲一次性分配 `kBurstMaxBlock × kBurstMaxLen`（H4 起 ≈2.2 MiB，覆盖 9K
+ * 巨帧），与 tx / hello 的 `g_frame_pa` 互不影响。
  *
  * 日志有界（8 KiB 静态环）：每 256 帧一行进度，收尾一行汇总（CI grep 用），
  * 失败一行带 free/剩余；绝不逐帧打印。计时用现成的 ktime 微秒时钟，
@@ -1660,7 +1670,7 @@ bool parse_len_n(const line_t* line, uint32_t* len_out, uint32_t* n_out)
             return false;
         n = (uint32_t)line->tokens[3].num_value;
     }
-    if (len < 14 || len > 1514 || n == 0 || n > kTxCaseMaxFrames)
+    if (len < 14 || len > kMaxFrameLen || n == 0 || n > kTxCaseMaxFrames)
         return false;
     *len_out = len;
     *n_out = n;
@@ -1680,8 +1690,8 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery)
     uint32_t n = 1;
     if (!parse_len_n(line, &len, &n)) {
         out.print(klog::level::ERROR,
-                  "[e1000e] tx: bad args (len 14..1514, n 1..%u)\n",
-                  (unsigned)kTxCaseMaxFrames);
+                  "[e1000e] tx: bad args (len 14..%u, n 1..%u)\n",
+                  (unsigned)kMaxFrameLen, (unsigned)kTxCaseMaxFrames);
         return fail();
     }
 
@@ -1732,8 +1742,9 @@ KURD_t do_hello(const line_t* line, exec_log_slice& out)
 }
 
 /// `e1000e burst <len> <n>` —— H3.1 压测作业启动器。
-/// 默认 len=64 / n=1000；len 14..1514，n 1..4096（kTxCaseMaxFrames 只给 tx/txhold，
-/// 压测有独立上限）。命令只校验参数并起 worker，立即返回。
+/// 默认 len=64 / n=1000；len 14..9014（H4 巨帧），n 1..4096
+/// （kTxCaseMaxFrames 只给 tx/txhold，压测有独立上限）。
+/// 命令只校验参数并起 worker，立即返回。
 KURD_t do_burst(const line_t* line, exec_log_slice& out)
 {
     if (g_dev == nullptr) {
@@ -1744,17 +1755,17 @@ KURD_t do_burst(const line_t* line, exec_log_slice& out)
     uint32_t len = kBurstDefaultLen;
     uint32_t n   = kBurstDefaultN;
     if (line->token_count >= 3 &&
-        (!token_u32(line->tokens[2], 1514, &len) || len < 14)) {
+        (!token_u32(line->tokens[2], kMaxFrameLen, &len) || len < 14)) {
         len = 0;
     }
     if (line->token_count >= 4 &&
         (!token_u32(line->tokens[3], kBurstMaxN, &n) || n == 0)) {
         n = 0;
     }
-    if (len < 14 || len > 1514 || n == 0) {
+    if (len < 14 || len > kMaxFrameLen || n == 0) {
         out.print(klog::level::ERROR,
-                  "[e1000e] burst: bad args (len 14..1514, n 1..%u)\n",
-                  (unsigned)kBurstMaxN);
+                  "[e1000e] burst: bad args (len 14..%u, n 1..%u)\n",
+                  (unsigned)kMaxFrameLen, (unsigned)kBurstMaxN);
         return fail();
     }
 

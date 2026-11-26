@@ -80,6 +80,8 @@ namespace emi   = e1000e_abi::phy::emi;
 namespace i82577 = e1000e_abi::phy::i82577;
 namespace mii   = e1000e_abi::phy::mii;
 namespace bm_wuc = e1000e_abi::phy::bm_wuc;
+namespace kmrn  = e1000e_abi::phy::kmrn;
+namespace jumbo = e1000e_abi::phy::jumbo;
 
 // ── 等待参数（驱动策略，不是硅片 ABI；出处逐条标注）────────────────
 constexpr uint32_t kSwflagReleaseTimeoutMs = 100;  // PHY_CFG_TIMEOUT（defines.h:513）
@@ -349,6 +351,42 @@ loc_code_t pch_read_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t* out
 loc_code_t pch_write_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t value)
 {
     return pch_access(ctx, page, reg, true, nullptr, value);
+}
+
+// ── KMRN 间接访问（phy.c:491 `__e1000_read_kmrn_reg` / phy.c:545 写）──
+//
+// KMRNCTRLSTA(0x34) 是一个「命令+数据」共用的寄存器：
+//   写 = (offset << 16) | data        （不置 REN）
+//   读 = (offset << 16) | REN，再回读低 16 位 data
+// Linux 每次访问前 acquire SWFLAG；下面两个 `_locked` 版本与 PHY 的
+// `pch_read_locked/write_locked` 同层，供调用方在一次 acquire 内连续使用。
+constexpr uint64_t kKmrnSettleUs = 2;   // udelay(2)（phy.c:511 / 566）
+
+loc_code_t pch_kmrn_read_locked(phy_ctx& ctx, uint32_t offset, uint16_t* out)
+{
+    if (ctx.regs == nullptr || out == nullptr)
+        return SRC_LOC();
+
+    const uint32_t cmd =
+        ((offset & 0x1Fu) << kmrn::OFFSET_SHIFT) | kmrn::REN;
+    mmio_write32(ctx.regs, regs::KMRNCTRLSTA, cmd);
+    (void)mmio_read32(ctx.regs, regs::STATUS);   // e1e_flush
+    wait_us(kKmrnSettleUs);
+    *out = static_cast<uint16_t>(mmio_read32(ctx.regs, regs::KMRNCTRLSTA));
+    return 0;
+}
+
+loc_code_t pch_kmrn_write_locked(phy_ctx& ctx, uint32_t offset, uint16_t value)
+{
+    if (ctx.regs == nullptr)
+        return SRC_LOC();
+
+    const uint32_t cmd =
+        ((offset & 0x1Fu) << kmrn::OFFSET_SHIFT) | value;
+    mmio_write32(ctx.regs, regs::KMRNCTRLSTA, cmd);
+    (void)mmio_read32(ctx.regs, regs::STATUS);   // e1e_flush
+    wait_us(kKmrnSettleUs);
+    return 0;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -1191,6 +1229,154 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
 }
 
 // ════════════════════════════════════════════════════════════════
+// H4：巨帧（MTU > 1500）的 TX workaround
+// ════════════════════════════════════════════════════════════════
+
+constexpr uint32_t phy_page(uint32_t offset)
+{
+    return offset >> paddr::PAGE_SHIFT;
+}
+
+constexpr uint32_t phy_num(uint32_t offset)
+{
+    return offset & paddr::MAX_REG_ADDRESS;
+}
+
+/**
+ * Linux `e1000_lv_jumbo_workaround_ich8lan(hw, true)`（ich8lan.c:2705）
+ * 里对 **TX** 生效的部分。
+ *
+ * 为什么必须有：PCH 的 PHY 在巨帧下要加大 Tx FIFO 的读写指针间隙，否则
+ * 发出去的 9K 帧会带 CRC 错（Linux commit 493004d 把 776.20 的 gap 从
+ * 0x1A 提到 0x1F 就是这个原因）。`pch_link_up` 为 1000M 只保证 gap >= 0x18，
+ * 不够巨帧用，所以这里在 link 稳定后覆盖成 0x1F。
+ *
+ * 不做 Linux 的 RX 侧动作（RAR→PHY、FFLT_DBG、RCTL.SECRC、769.20 之外的
+ * Rx 过滤）：本驱动没有 RX 环，那些只影响收包。
+ *
+ * 整段持 SWFLAG（与 Linux 在各 e1e_rphy 内各自 acquire 等价，且更原子）；
+ * `Rx path disable` 只是为了写入期间隔离，最后无条件恢复。
+ *
+ * 失败只告警不阻断 online：Linux 这里也是 `e_dbg` 级别。巨帧发不出去时
+ * 先看这条日志里的步骤号。
+ */
+loc_code_t pch_jumbo_tx_config(phy_ctx& ctx)
+{
+    if (ctx.regs == nullptr)
+        return SRC_LOC();
+
+    if (pch_swflag_acquire(ctx) != 0) {
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: jumbo-tx: swflag acquire failed\n");
+        return SRC_LOC();
+    }
+
+    loc_code_t rc = 0;
+    uint32_t step = 0;
+    uint16_t saved_rx_path = 0;
+    bool rx_path_saved = false;
+
+    // ① 关 PHY Rx 路径（BIT(14)）
+    step = 1;
+    if (rc == 0) {
+        rc = pch_read_locked(ctx, phy_page(jumbo::RX_PATH_CTRL),
+                             phy_num(jumbo::RX_PATH_CTRL), &saved_rx_path);
+        if (rc == 0) {
+            rx_path_saved = true;
+            rc = pch_write_locked(ctx, phy_page(jumbo::RX_PATH_CTRL),
+                                  phy_num(jumbo::RX_PATH_CTRL),
+                                  static_cast<uint16_t>(saved_rx_path |
+                                                        jumbo::RX_PATH_DISABLE));
+        }
+    }
+
+    // ② KMRN CTRL：置 BIT(0)
+    uint16_t data = 0;
+    step = 2;
+    if (rc == 0) rc = pch_kmrn_read_locked(ctx, kmrn::CTRL_OFFSET, &data);
+    if (rc == 0)
+        rc = pch_kmrn_write_locked(ctx, kmrn::CTRL_OFFSET,
+                                   static_cast<uint16_t>(data | 0x0001u));
+
+    // ③ KMRN HD_CTRL：bits 11:8 = 0xB
+    step = 3;
+    if (rc == 0) rc = pch_kmrn_read_locked(ctx, kmrn::HD_CTRL, &data);
+    if (rc == 0)
+        rc = pch_kmrn_write_locked(ctx, kmrn::HD_CTRL,
+                                   static_cast<uint16_t>((data & ~0x0F00u) |
+                                                         0x0B00u));
+
+    // ④ PHY 769.23（CV_SMB_CTRL）：bits 11:5 = 0x37
+    step = 4;
+    if (rc == 0)
+        rc = pch_read_locked(ctx, phy_page(jumbo::CV_SMB_CFG),
+                             phy_num(jumbo::CV_SMB_CFG), &data);
+    if (rc == 0)
+        rc = pch_write_locked(ctx, phy_page(jumbo::CV_SMB_CFG),
+                              phy_num(jumbo::CV_SMB_CFG),
+                              static_cast<uint16_t>((data & ~jumbo::CV_SMB_CFG_MASK) |
+                                                    jumbo::CV_SMB_CFG_VALUE));
+
+    // ⑤ PHY 769.16（KMRN_MODE_CTRL）：清 BIT(13)
+    step = 5;
+    if (rc == 0)
+        rc = pch_read_locked(ctx, phy_page(hv::KMRN_MODE_CTRL),
+                             phy_num(hv::KMRN_MODE_CTRL), &data);
+    if (rc == 0)
+        rc = pch_write_locked(ctx, phy_page(hv::KMRN_MODE_CTRL),
+                              phy_num(hv::KMRN_MODE_CTRL),
+                              static_cast<uint16_t>(data &
+                                                    ~jumbo::KMRN_MODE_BIT13));
+
+    // ⑥ PHY 776.20：Tx FIFO 读写指针间隙 = 0x1F
+    step = 6;
+    if (rc == 0)
+        rc = pch_read_locked(ctx, phy_page(jumbo::TX_FIFO_PTR_GAP),
+                             phy_num(jumbo::TX_FIFO_PTR_GAP), &data);
+    if (rc == 0)
+        rc = pch_write_locked(ctx, phy_page(jumbo::TX_FIFO_PTR_GAP),
+                              phy_num(jumbo::TX_FIFO_PTR_GAP),
+                              static_cast<uint16_t>((data &
+                                                     ~jumbo::TX_PTR_GAP_MASK) |
+                                                    jumbo::TX_PTR_GAP_VALUE));
+
+    // ⑦ PHY 776.23：固定值 0xF100
+    step = 7;
+    if (rc == 0)
+        rc = pch_write_locked(ctx, phy_page(jumbo::TX_CFG),
+                              phy_num(jumbo::TX_CFG), jumbo::TX_CFG_VALUE);
+
+    // ⑧ HV_PM_CTRL：置 BIT(10)
+    step = 8;
+    if (rc == 0)
+        rc = pch_read_locked(ctx, phy_page(hv::PM_CTRL),
+                             phy_num(hv::PM_CTRL), &data);
+    if (rc == 0)
+        rc = pch_write_locked(ctx, phy_page(hv::PM_CTRL),
+                              phy_num(hv::PM_CTRL),
+                              static_cast<uint16_t>(data | jumbo::PM_CTRL_BIT10));
+
+    // ⑨ 恢复 Rx 路径（无论前面成败）
+    if (rx_path_saved)
+        (void)pch_write_locked(ctx, phy_page(jumbo::RX_PATH_CTRL),
+                               phy_num(jumbo::RX_PATH_CTRL),
+                               static_cast<uint16_t>(saved_rx_path &
+                                                     ~jumbo::RX_PATH_DISABLE));
+
+    pch_swflag_release(ctx);
+
+    if (rc == 0)
+        klog::printk(klog::level::INFO,
+                     "[e1000e] pch: jumbo-tx ok (tx_ptr_gap=0x%02x)\n",
+                     (unsigned)(jumbo::TX_PTR_GAP_VALUE >> 2));
+    else
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: jumbo-tx failed at step %u\n",
+                     (unsigned)step);
+    return rc;
+}
+
+// ════════════════════════════════════════════════════════════════
 // profile（设备 ID / mac_type / PHY ID 表）
 // ════════════════════════════════════════════════════════════════
 
@@ -1201,6 +1387,7 @@ constexpr family_ops kOpsPch = {
     pch_reset,
     pch_copper_setup,
     pch_link_up,
+    pch_jumbo_tx_config,   // H4：巨帧 Tx FIFO 指针间隙 + KMRN 模式
     nullptr,   // tx_tipg_init：TIPG 只由 pch_link_up 按速率改 IPGT，
                // IPGR1/IPGR2 保留 NVM 缺省（实机 IPGR2=9，H3 实机证据）
 };
