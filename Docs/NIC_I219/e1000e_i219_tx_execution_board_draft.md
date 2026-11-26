@@ -14,8 +14,9 @@
 | H1 | `family_ops` 接口 + 共用 MDIC + 82574 profile | ✅ | ✅ `status=OK` | 可选 | **完成** | `ea9785c` + `aad3824` |
 | H1.5 | kshell 不阻塞：作业表 + 命令启动即返回 + 前端有界等待 | ✅ | ✅ `RESULT=OK` | 建议 | **完成** | `9aabd3f` + `bddf49a` |
 | H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `02be8f1` + `a9d64f2` |
-| H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | ❌ 无响应 | **实机故障，修复中** | `4f0650c` + `ab91e15` |
-| H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | 进行中 | — | 待复测 | **执行中** | — |
+| H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | ✅ 功能 PASS（link 10M 抖动） | **完成（含 H2c 遗留）** | `4f0650c` + `ab91e15` |
+| H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | 待复测（H2c 一并验证） | **代码完成** | `d2c8e32` |
+| H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | 进行中 | — | 待复测 | **执行中** | — |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -159,3 +160,17 @@
 - 处置：H2b.1 把 ≥1 ms 等待改为 `kthread_sleep`，加步骤 enter 日志；
   复测至少等 35 s 再断电。
 - 报告：`real_mechain_test/logs/20261126-2007_pslaptop_h2b_hang.md`。
+
+---
+
+## 10. H2b 实机结论（2026-11-26 20:16）
+
+- **功能 PASS**：online 成功，tx 3 帧 + txhold 4 帧，MSI 唤醒正常；
+  LpVice 收到 **7 帧 60B / 0x88b5**（src 为测试帧的 02:00:5e:...）。
+  这是首次在实体机确认 e1000e TX 帧到达对端。
+- **遗留**：本侧 speed=10；LpVice r8169 日志显示 10M/1G 反复抖动。
+  判断缺 PCH post-link workaround（K1_CLK_REQ / PLL clock gate 等）。
+- 20:07 的“无响应”同代码本次跑完 → 更像忙等饿死调度 + 提前断电，
+  不是永久死锁；H2b.1 的 sleep 改动保留。
+- 报告：`real_mechain_test/logs/20261126-2016_pslaptop_h2b_tx_ok.md`。
+- 下一步 H2c：稳态 1000M，再进 H3 hello。
