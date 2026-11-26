@@ -607,7 +607,8 @@ private:
      */
     loc_code_t phy_bringup();
 
-    /// 链路观测：BMSR 连读两次取 LSTATUS，再读 STATUS 的 LU/SPEED/FD。
+    /// 链路观测：有界轮询（50 ms 间隔 / 3 s 上限）BMSR 连读两次取 LSTATUS，
+    /// 并读 STATUS 的 LU/SPEED/FD；`LU || LSTATUS` 提前结束，超时只记 down。
     void observe_link(e1000e_phy::phy_ctx& ctx);
 
     /// PHY 段日志（`[e1000e] ` 前缀在调用点写死，便于 grep）：有 sink 走 sink

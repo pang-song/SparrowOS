@@ -79,6 +79,10 @@ constexpr uint64_t kMinBarBytes = 0x4000;
 // ── 有界等待（只是上界，不是定时器）──────────────────────────────
 constexpr uint64_t kDrainTimeoutUs = 10'000;    // offline：等在飞 DMA 停
 constexpr uint64_t kIsrDrainTimeoutUs = 5'000;  // offline：等 in-flight ISR 退出
+// H1：link 观测的有界轮询（真机 autoneg 是秒级，不能只看一次就下结论）。
+// 50 ms 间隔 × 3000 ms 上限；超时只记 down，不是失败（计划 §0.3）。
+constexpr uint64_t kLinkPollIntervalUs = 50'000;
+constexpr uint64_t kLinkPollTimeoutUs  = 3'000'000;
 
 // ── MSI 能力链（PCI 配置空间）────────────────────────────────────
 constexpr uint16_t kOffCapPointer = 0x34;
@@ -696,7 +700,8 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
         log_line(klog::level::INFO, "[e1000e] phy: autoneg started\n");
     }
 
-    // ⑥ 链路只观测，**不作为成败**（计划 §0.3）。
+    // ⑥ 链路只观测，**不作为成败**（计划 §0.3）：observe_link 内部做
+    // 50 ms × 3 s 的有界轮询，等 autoneg 落定（或超时记 down）。
     observe_link(ctx);
 
     phase_ = phase_t::phy_ready;
@@ -713,25 +718,48 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         profile_->ops->read_reg == nullptr)
         return;
 
-    // BMSR.LSTATUS 是「link 掉过就锁低」的位：读一次可能看到旧值，Linux 也是
-    // 连读两次取第二次。读不到就记 unknown，不猜。
-    uint16_t bmsr_first = 0;
+    // 真机 autoneg 是秒级：copper_setup() 刚写完 ANRESTART 就只看一次，
+    // 必然把「还没谈完」误记成 down，H2 的 link 验收就失去意义。这里做一次
+    // **有界轮询**：50 ms 间隔、3000 ms 上限；`STATUS.LU || BMSR.LSTATUS`
+    // 即提前结束。超时只记 down，**不是失败**（计划 §0.3）。
+    //
+    // 页缓存复用 copper_setup() 落下的 page 0：不在这里反复重选页（同 ctx）。
+    const uint64_t start_us = ktime::get_microsecond_stamp();
+    uint64_t waited_us = 0;
     uint16_t bmsr = 0;
-    if (profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr_first) != 0 ||
-        profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr) != 0) {
-        log_line(klog::level::WARNING,
-                 "[e1000e] phy: link state=unknown (bmsr read failed)\n");
-        return;
+    uint32_t status = 0;
+    bool up = false;
+
+    for (;;) {
+        // BMSR.LSTATUS 是「link 掉过就锁低」的位：连读两次取第二次
+        // （Linux 的 read-once-then-check 同形）。读不到就记 unknown，不猜。
+        uint16_t bmsr_first = 0;
+        uint16_t bmsr_now = 0;
+        if (profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr_first) != 0 ||
+            profile_->ops->read_reg(ctx, 0, kMiiBmsr, &bmsr_now) != 0) {
+            log_line(klog::level::WARNING,
+                     "[e1000e] phy: link state=unknown (bmsr read failed)\n");
+            return;
+        }
+        bmsr = bmsr_now;
+        status = read_reg(regs::STATUS);
+
+        const bool lu = (status & cbits::status::LU) != 0;
+        const bool lstatus = (bmsr & kBmsrLstatus) != 0;
+        up = lu || lstatus;
+
+        waited_us = ktime::get_microsecond_stamp() - start_us;
+        if (up || waited_us >= kLinkPollTimeoutUs)
+            break;
+
+        ktime::microsecond_polling(kLinkPollIntervalUs);
     }
 
-    const uint32_t status = read_reg(regs::STATUS);
-    const bool lu = (status & cbits::status::LU) != 0;
-    const bool lstatus = (bmsr & kBmsrLstatus) != 0;
-    link_state_ = (lu || lstatus) ? link_state_t::up : link_state_t::down;
+    link_state_ = up ? link_state_t::up : link_state_t::down;
 
-    // STATUS.SPEED 只在 LU=1 时有意义；LU=0 时保持 0 = 未知（不拿编码 0
-    // 冒充 10M，与 `e1000e phy` 的打印口径一致）。
-    if (lu) {
+    // STATUS.SPEED 只在 LU=1 时有意义；LU=0（可能 autoneg 未完成）时保持
+    // 0 = 未知，不拿编码 0 冒充 10M，与 `e1000e phy` 的打印口径一致。
+    if ((status & cbits::status::LU) != 0) {
         switch (status & cbits::status::SPEED_MASK) {
         case cbits::status::SPEED_1000: link_speed_ = 1000; break;
         case cbits::status::SPEED_100:  link_speed_ = 100;  break;
@@ -741,18 +769,19 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         link_fd_ = (status & cbits::status::FD) != 0;
     }
 
+    const unsigned long waited_ms = (unsigned long)(waited_us / 1000u);
     if (link_speed_ == 0) {
         log_line(klog::level::INFO,
-                 "[e1000e] phy: link state=%s speed=unknown fd=%u "
+                 "[e1000e] phy: link state=%s speed=unknown fd=%u waited_ms=%lu "
                  "(bmsr=0x%04x status=0x%08x)\n",
-                 link_state_ == link_state_t::up ? "up" : "down",
-                 link_fd_ ? 1u : 0u, (unsigned)bmsr, (unsigned)status);
+                 up ? "up" : "down",
+                 link_fd_ ? 1u : 0u, waited_ms, (unsigned)bmsr, (unsigned)status);
     } else {
         log_line(klog::level::INFO,
-                 "[e1000e] phy: link state=%s speed=%u fd=%u "
+                 "[e1000e] phy: link state=%s speed=%u fd=%u waited_ms=%lu "
                  "(bmsr=0x%04x status=0x%08x)\n",
-                 link_state_ == link_state_t::up ? "up" : "down",
-                 (unsigned)link_speed_, link_fd_ ? 1u : 0u,
+                 up ? "up" : "down",
+                 (unsigned)link_speed_, link_fd_ ? 1u : 0u, waited_ms,
                  (unsigned)bmsr, (unsigned)status);
     }
 }
