@@ -39,6 +39,10 @@ INIT_ELF="${INIT_ELF:-${K}/out/human/init.elf}"
 MODE="tcg"; SCRIPT="/scripts/smoke.txt"; ECHO_SINK="UART"; REVIEW_SINK="UART"
 WAIT_MS=1000; FINISH="NONE"; TIMEOUT=180; TAG="script"; WORK="${KSHELL_SCRIPT_WORK:-/tmp/kshell-script}"
 NIC="none"
+# 可选：挂一块 kernel 日志卷（RavenFS v2.0，4Kn），用于 log 命令面回归。
+# 空 = 不挂（默认，保持冒烟脚本的「任何机器都跑得起来」）。挂载走 qcow2 overlay，
+# raw 模板不被 guest 直写（与 run-ci.sh 同一隔离纪律）。
+LOG_DEV="${RFS_KERNEL_NS:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -52,6 +56,7 @@ while [ $# -gt 0 ]; do
         --work)      WORK="${2:?}";      shift;;
         --tag)       TAG="${2:?}";       shift;;
         --nic)       NIC="${2:?}";       shift;;
+        --log-dev)   LOG_DEV="${2:?}";   shift;;
         -h|--help)   awk 'NR==1{next} /^set /{exit} {print}' "$0"; exit 0;;
         *) echo "未知参数: $1" >&2; exit 2;;
     esac
@@ -65,6 +70,9 @@ for f in "$INITRAMFS" "${VM_RESOURCES}/OVMF.fd" "${VM_RESOURCES}/efi_partion.img
     [ -e "$f" ] || { echo "缺文件: $f" >&2; exit 2; }
 done
 command -v "$QEMU_BIN" >/dev/null 2>&1 || { echo "找不到 QEMU: $QEMU_BIN" >&2; exit 2; }
+if [ -n "$LOG_DEV" ] && [ ! -f "$LOG_DEV" ]; then
+    echo "缺日志卷：$LOG_DEV（生成: $BASE/mk-rfs-kernel-ns.sh）" >&2; exit 2
+fi
 
 mkdir -p "$WORK"
 
@@ -85,6 +93,16 @@ cp "${VM_RESOURCES}/efi_partion.img" "$WORK/efi.script.img"
     "$WORK/initramfs.script.img" ::/initramfs.img >/dev/null || exit 2
 "$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
     "$INIT_ELF" ::/init.elf >/dev/null || exit 2
+
+# ── 2b) 可选：日志卷 qcow2 overlay（raw 模板只读）──
+LOG_ARGS=()
+if [ -n "$LOG_DEV" ]; then
+    command -v qemu-img >/dev/null 2>&1 || { echo "找不到 qemu-img" >&2; exit 2; }
+    rm -f "$WORK/rfs-kernel.script.qcow2"
+    qemu-img create -f qcow2 -b "$LOG_DEV" -F raw "$WORK/rfs-kernel.script.qcow2" >/dev/null || exit 2
+    LOG_ARGS=(-drive file="$WORK/rfs-kernel.script.qcow2",format=qcow2,if=none,id=rfs_kernel_disk
+              -device nvme,serial=0xdead0005,drive=rfs_kernel_disk,logical_block_size=4096,physical_block_size=4096)
+fi
 
 # ── 3) 起 stock QEMU ──
 SER="$WORK/${TAG}.serial"
@@ -108,6 +126,7 @@ esac
     "${NIC_ARGS[@]}" \
     -drive file="$WORK/efi.script.img",format=raw,if=none,id=efi_disk \
     -device nvme,serial=beefdead,drive=efi_disk \
+    "${LOG_ARGS[@]}" \
     -m 4096 "${ACCEL[@]}" "${CPU[@]}" \
     -serial "file:$SER" -display none -monitor none \
     >"$WORK/${TAG}.qemu.log" 2>&1 </dev/null &
