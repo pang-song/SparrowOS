@@ -16,7 +16,7 @@
 | H2a | PCH profile 只读：HV 地址规则 + `e1000e phy` 走 profile（addr 2 复核） | ✅ | ✅ `status=OK` | ✅ PASS | **完成** | `02be8f1` + `a9d64f2` |
 | H2b | PCH 写路径：prepare（gate/ULP/SWFLAG/K1/SMBus/LANPHYPC）+ reset + 82577 | ✅ | ✅ `status=OK` | ✅ 功能 PASS（link 10M 抖动） | **完成（含 H2c 遗留）** | `4f0650c` + `ab91e15` |
 | H2b.1 | 长等待改 `kthread_sleep` + 步骤 enter 日志 | ✅ | ✅ `status=OK` | 待复测（H2c 一并验证） | **代码完成** | `d2c8e32` |
-| H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | 进行中 | — | 待复测 | **执行中** | — |
+| H2c | PCH post-link workaround + link 稳定等待（目标 1000M） | ✅ | ✅ `stable=yes` | **待上机** | **代码完成，等实机** | `6d9f5a5` |
 | H3 | hello 帧 + 日志契约 + 脚本 + 实机闭环 | — | — | **必须** | 待办 | — |
 
 图例：TCG = stock QEMU 82574L 回归；真机 = PSLaptop I219（设计方执行）。
@@ -174,3 +174,26 @@
   不是永久死锁；H2b.1 的 sleep 改动保留。
 - 报告：`real_mechain_test/logs/20261126-2016_pslaptop_h2b_tx_ok.md`。
 - 下一步 H2c：稳态 1000M，再进 H3 hello。
+
+---
+
+## 11. H2c 上机卡（稳态 1000M + H2b.1 可响应性）
+
+**代码**：`d2c8e32`（H2b.1 sleep/enter 日志）+ `6d9f5a5`（H2c）。
+TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
+
+- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 启动：按既有流程。
+- **先验证 H2b.1**：日志里应出现 `online_body: enter` / `phy: prepare begin` /
+  `pch: enter gate` 等 begin 行；作业期间 caps lock 应能切换（或至少系统
+  不冻结）。
+- **再验证 H2c**：
+  - `phy: link-up workaround applied speed=1000 fd=1`；
+  - `phy: link state=up speed=1000 fd=1 waited_ms=...`；
+  - `link: stable=yes samples=... waited_ms=...`（<8 s）。
+- LpVice 侧：`sudo journalctl -k --since ... | grep r8169` 应看到
+  `Link is Up - 1Gbps/Full` 并保持；harvest 应收 7 帧 60B/0x88b5。
+- 若仍抖动：看 `stable=no` 与最后的 speed；下一步查 EEE/LPI
+  （Linux `e1000_set_eee_pchlan`）与 downshift。
+- 复测要求：即使无响应，至少等 **35 s** 再断电（30 s 前端等待 + status drain
+  会把最后一条 `enter` 行落盘）。
