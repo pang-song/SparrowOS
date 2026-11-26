@@ -1,4 +1,4 @@
-# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.7：commit / 复位 / kglog）
+# kernel.elf 的 RavenFS 日志落盘 — 需求模型（草案 v7.9：commit / 复位 / kglog / 环锁整改）
 
 > 状态：**draft**（2026-11-07 立；v7 按设计方两条反馈重写，v7.1 落定 P7/P8 + 环境盘；
 > v7.2 按设计方 2026-11-07 六条拍板收口：单键启用 / 一 boot 一文件 / 只 reset 卸载 /
@@ -7,7 +7,11 @@
 > v7.6 记录 M4 落地事实：flush 的 close/reopen、shutdown 收尾顺序、kglog 88B 头、
 > 关机后的抢屏 + x86 复位兜底；
 > v7.7 按设计方 2026-11-10 实机反馈改名：命令面 `shutdown` → `reset`
-> （它的终点只是 x86 复位，不断电；本机与 LpVice 实测一致））
+> （它的终点只是 x86 复位，不断电；本机与 LpVice 实测一致）；
+> v7.8 按设计方 2026-11-26 拍板新增 `kglog -t` 文本快照：-t 语法 / 硬编码落点 /
+> 不写 .bin / 锁内拷贝瞬时快照 / 复用 ringtext 走链并放宽同步窗口。
+> salt 由 init 生成并冻结的管线**本节不定义**，单独拍板；
+> v7.9 记录同一日锁纪律整改落地：环锁归环、write_record 原子写、kglog 锁内快照）
 > 定位：**直接移植 `src/init/ravenfs` 裁剪核心**，kshell 线程单线程独占 FS。
 > 双卷隔离：kernel 日志卷与 init/panic 卷物理分离；kernel 永不写 panic 卷。
 > **无卷可退**：日志卷缺失 / 设备不在 / 挂载失败都是**正常降级状态**，不是错误假设。
@@ -37,6 +41,7 @@
 | **D14** | **`kglog [<X:><abs path>]`**：无参覆写到全局 `default_kglog_path`；有参覆写到指定路径。默认路径借用 kshell_log 卷（`<log-letter>:/sparrowOS_logs/kglog.bin`）；暂不提供修改默认路径的命令。 |
 | **D15** | **机制 / 策略分离**：日志层与 `rfs_trimmed` 命令面**共用** `state`（盘符）/ `handles`（句柄）这套会话级数据结构，但"何时挂载、取租约、drain、关机收尾"属 **kshell 日志策略**；`rfs_trimmed` 只提供机制与只读诊断，不替日志层做决定。 |
 | **D16** | **新配置键不再登记 `BOOT_CFG_SCHEMA`**（设计方 2026-11-07）：`boot.cfg.blob` 时代新键一律"现场 `find_by_key` 取值 + 自行校验"；schema 是原语不完善时期的过渡层，**旧键保留、不拆、不扩**。 |
+| **D17** | **`kglog -t`（文本快照）**（设计方 2026-11-26）：对全局内核环做一次瞬时快照，渲染成纯文本，落点**硬编码** `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`（与 `kshell_log_<salt>.txt` 同目录、同 salt）；**不接受外部路径参数、不同时写 `.bin`**。快照在写者锁内拷贝，渲染/落盘在锁外（§4.3）。 |
 
 ---
 
@@ -323,8 +328,64 @@ S1 阶段出现"接口不够用"时，改 `porting_decisions.md` 的待定项，
   `open → truncate(0) → pwrite(整段 88B 头 + 原始环) → close`，**不留常驻句柄、
   不取卷租约、不参与 P/C**。`close()` 正好是 entity 的 inode 提交点，所以这一条命令
   返回时文件已经持久化；不需要后续 flush。
-- **与 kshell_log 无关**：kglog 不是文本、不参与 `P`/`C`，是独立落点；它失败不改日志
-  状态机（§2.5 已有同款口径）。
+- **快照一致性**（设计方 2026-11-26，锁纪律整改）：不再直接从活环 `pwrite`。
+  `DmesgRingBuffer_v2::snapshot_valid()` 在 `kernel_ring()->lock` 内一次取出
+  「`buff_size / mileage / records` + 有效前缀线性化拷贝」，锁外组装 88B 头并落盘。
+  写者（`klog::printk` / IRQ / `init_printk`）继续写环不会撕裂本次输出；
+  头里的数字与正文出自同一临界区。暂存缓冲 2 MiB BSS；环更大时报
+  `reason=snapshot`，不截断。
+- **与 kshell_log 无关**：无参 / 带路径的 `kglog` 不是文本、不参与 `P`/`C`，是独立落点；它失败不改日志
+  状态机（§2.5 已有同款口径）。文本形态是另一条命令 `kglog -t`，见 §4.3。
+
+### 4.3 kglog -t（文本快照）
+
+> 设计方 2026-11-26 拍板：`-t` 语法（不用 `--text`）、硬编码落点、不写 `.bin`、
+> 锁内拷贝瞬时快照。本节只定义 kernel 侧行为；salt 生成/冻结管线另立条目。
+
+- **命令面**：只认 `kglog -t`（恰好两个 token）。**不接受路径参数**；多一个 token →
+  `kglog: usage: kglog -t`。`kglog -t` 与无参 `kglog` 是两条独立命令、两个独立落点，
+  不合并执行。
+- **载体**：与 §4.2 相同的全局内核环 `kernel_ring()`。
+- **落点（硬编码）**：`<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`。
+  - `<salt>` 必须与 `kshell_log_<salt>.txt` 用**同一 boot 的同一串文本**，不各自格式化。
+  - 路径不对外开放，不存在 `default_kglog_path` 之外的落点选择。
+- **前置**：日志卷必须 `READY`（否则 `reason=not_ready` / `volume_not_mounted`），与无参
+  `kglog` 同；不做"未就绪时猜落点"。
+- **瞬时快照（设计方 2026-11-26）**：**锁内拷贝**——在写者临界区内把环有效窗口
+  （`valid = min(mileage, buffSize)` 字节）memcpy 到暂存，**放锁后**再渲染 / pwrite。
+  临界区内只做 memcpy：不 I/O、不 printk、不解析、不分配。
+  - **落地前提（2026-11-26 已按设计方拍板 A 落地）**：`DmesgRingBuffer_v2::lock`
+    已从「无人使用的成员」升为**唯一写者锁 + 快照读锁**；`klog::printk` /
+    `init_printk` / init.elf `printk` 全部改走 `write_record()`，私有
+    `g_printk_lock` 已删除。`-t` 只需复用 `snapshot_valid()`，不再新增锁。
+    详见 `Docs/LockDiscipline.md` §五「`DmesgRingBuffer_v2::lock`」行。
+  - 暂存缓冲大小 ≤ `buffSize`（2 MiB）；来源（BSS / `kpoolmemmgr`）实现时择一，本文不冻结。
+- **解析（尽可能多，设计方原始要求）**：沿用 `logtext.py` / `ringtext` 的走链规则——
+  8B 步进同步找 magic、body 允许跨环尾、`next = mile + 17 + len`、`seq` 必须严格递增
+  （回退即停，防上一圈残留）。
+  - 与现有 `ringtext` 的差异：同步窗口从 `256 × 8B` 放宽到**有效窗口全长**，
+    兑现"尽可能解析最多"；找不到任何完整记录头 → `reason=sync_failed`，
+    **不静默产出空文件**。
+  - 边界（写进契约，不当 bug 修）：起点那条被回绕啃掉半截的记录必然丢；文本只输出
+    "一条连续单调链"，不是"环里所有像记录的东西"。
+- **渲染器归属**：`src/init/util/ring_log_text.cpp` 提升为共享 OBJECT 库，
+  init.elf / kernel.elf 都链；**不新增第三份走链实现**。头块里"由 init.elf 渲染"
+  的来源标签改由调用方传入。
+- **文本形态**：与 `kshell_log_<salt>.txt` 同构——`#` 信息块 + 每行
+  `[<ts_us>] [<seq>] [<LEVEL  >] <body>`；body 内 CR 丢弃、NUL 写 `\0`、
+  末尾无换行才补 `\n`（body 自带换行时一条记录占多行）。
+  - `seq` 在记录头里是 **u32**（`accumulate_record_count` 是 u64），长跑会回绕；
+    文本按 u32 原值输出，是否需要 `(wrap=N)` 由 §13 待拍板决定。
+- **统计以快照为准**：`#` 块里的 `records / mileage / decoded / seq 区间 /
+  sync_skipped / truncated / broken` 全部来自**拷贝出的快照**，不是落盘时的活环。
+- **覆写语义**：每次 `kglog -t` 都 `open → truncate(0) → pwrite → close`，同名覆盖；
+  同 boot 重复调用只保留最后一次快照（设计方 2026-11-26）。
+- **生命周期**：不取卷租约、不钉句柄、不参与 `P`/`C`、不改 `default_kglog_path`、
+  失败不改日志状态机（同 §4.2）。
+- **与 dump 的关系**：`refuse_if_dump_active` 同样拒绝；转储期间日志卷零写。
+- **不写 `.bin`**（设计方 2026-11-26）：`-t` 只产文本；需要原始二进制再跑一次无参 `kglog`。
+- **成本**：快照 ≤ 2 MiB；文本 ≤ 约 2.8×（≈5.7 MiB）；流式 2 KiB 分块 pwrite；
+  另占一份 ≤ 环大小的暂存。
 
 ---
 
@@ -410,6 +471,7 @@ commit():
 | `log mount` | 按配置（或在 `READY`/`IO_ERROR` 前允许一次显式重试）走 §2.2 探测 | 允许，失败就更新状态 |
 | `log flush` | drain + commit（close/reopen，可继续记录） | 只报错，不改变状态 |
 | `kglog [<X:><abs path>]` | 原始环 → 指定路径；无参 → `default_kglog_path`；截断覆写 | 只报错 |
+| `kglog -t` | 内核环球 → 文本快照 → 硬编码 `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`；同名覆盖 | 只报错（`not_ready`） |
 
 - **删除 `log umount`**（D13）：卸载只发生在 `reset` 收尾（§7.3）；命令面不再提供。
 - `log status` 在 `DISABLED` 时也要说明**为什么**没开（键缺失 / 空值 / config_invalid）。
@@ -482,6 +544,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 [INFO]  log flush: ok state=READY handle=%llu size=%llu
 [ERROR] log flush: state=%s reason=%s detail=%s
 [INFO]  kglog: ok path=%s bytes=%llu records=%llu
+[INFO]  kglog: ok mode=text path=%s decoded=%llu first_seq=%llu last_seq=%llu sync_skipped=%llu truncated=%llu broken=%u
 [ERROR] kglog: reason=%s detail=%s
 [WARNING] refused: kshell_log holds %c:; use reset
 ```
@@ -491,6 +554,11 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
   卷租约与文件名不变）。
 - `kglog` 的 `path` 原样回显 `<X:><abs>`（无参时回显 `default_kglog_path`）；
   `bytes` = 88B 头 + 环有效前缀，`records` = 落盘时的 `accumulate_record_count`。
+- `kglog -t`（§4.3）：`path` 恒为 `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`；
+  `decoded` 是实际渲染条数（可以为 0，但仅在同步成功、确实没有完整记录时）；
+  `broken=1` 表示中途断链（断点里程写在文件 `#` 块的 `broken_at=`）。
+  `reason` 新增 `snapshot`（快照拷贝失败）/ `sync_failed`（找不到完整记录头）/
+  `render`（emit 中止）/ `file_open` / `truncate` / `pwrite` / `close`。
 - `exit` 守卫在租约仍被 `kshell_log` 持有时打印拒绝行并**留在命令循环**；
   无租约 / 已 reset 时行为不变。
 - `reset` 本身不产生切片输出（它不返回）：日志收尾结果通过串口与
@@ -596,6 +664,10 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | **KR-21** | 日志文件句柄必须**钉住**：`rfs_trimmed close` 对钉住句柄报 `handle_held`；`handles --force` 类路径不得关闭它。 |
 | **KR-22** | 有租约时 `exit` 拒绝并提示 `reset`；不得让线程先死、卷和 pin 永久挂着。 |
 | **KR-23** | 按 UUID 找卷只允许一份实现（`mount_volume_by_uuid`）；日志层不复制设备/GPT/SB 枚举。 |
+| **KR-24** | `kglog -t`：只接受该形式；落点硬编码 `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`；不接受路径参数、不写 `.bin`、不取租约、不钉句柄、不参与 P/C、失败不改状态机。 |
+| **KR-25** | `kglog -t` 的文本必须来自**锁内拷贝的瞬时快照**；临界区只 memcpy（无 I/O / 无 printk / 无解析 / 无分配），渲染与 pwrite 一律在锁外。写者锁必须先统一（见 §4.3 落地前提）。 |
+| **KR-26** | `kglog -t` 的走链规则与 `logtext.py` / `ringtext` 一致；同步窗口覆盖有效窗口全长；找不到任何完整记录头报 `sync_failed`，不静默产出空文件。 |
+| **KR-27** | `kglog_<salt>.txt` 与 `kshell_log_<salt>.txt` 使用同一 boot 的同一 salt 文本；同 boot 重复 `kglog -t` 同名覆盖，只保留最后一次快照。 |
 
 ---
 
@@ -628,7 +700,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | R5 | 运行期 extent 树 / 位图窗口写入 | 只影响 kernel 日志卷；必要时限制 direct-only |
 | R6 | kernel 日志卷崩溃变脏 | 不影响 panic；宿主只读或重建 |
 | R7 | 配置误指 init / panic 卷 | KR-03 硬拒绝（`REFUSED_SHARED_VOLUME`），配置层先判 + SB 复查双闸；§2.7 |
-| R8 | kglog 快照尾部不一致 | 接受；kglog 不要求完整性 |
+| R8 | kglog 快照尾部 / 撕裂 | 已消除（2026-11-26）：`.bin` 与 `-t` 都走 `snapshot_valid()` 锁内拷贝，锁外渲染/落盘；代价是一次 ≤2 MiB memcpy 的 IF=0 窗口 + 2 MiB 暂存 BSS |
 | R9 | 关机路径分散 | 统一收尾钩子 / 关机命令内显式调用 |
 | R10 | 无串口 | `log status` 走屏幕；关机打确认行 |
 | **R11** | **在 fs 未测稳前就接日志层 → 故障归因混乱** | **§3 S1 闸门：CI 全绿 + 冷却才进 S2** |
@@ -646,7 +718,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | A2 | kshell 文本完整 | 盘上文本与前端输出逐条一致；无截断、无乱序 |
 | A3 | 无疏漏 | 构造超过环容量的输出：生产追尾自动 drain；最终文本完整 |
 | A4 | 手动 flush | flush 后宿主能读到当前进度；继续记录不重复 |
-| A5 | kglog | 命令生成原始转储（无参 → 默认路径；带参 → 指定路径）；宿主工具可解析；命令返回后已持久化 |
+| A5 | kglog | 命令生成转储（无参 → `default_kglog_path` 二进制；`-t` → 硬编码 `kglog_<salt>.txt` 文本）；宿主可解析；命令返回后已持久化；`-t` 快照与活环互不污染 |
 | A6 | 卷隔离 | kernel 运行前后 panic 卷哈希不变 |
 | A7 | 配置守卫 | 日志 UUID 分别等于 init / panic / 两者 → 均 `REFUSED_SHARED_VOLUME`，`conflict=` 正确，且对两个卷零写入、零枚举 |
 | A8 | 负例·无设备 | 开关开但无目标 UUID / 控制器 offline → kshell 正常，`log status=NO_DEVICE` |
@@ -692,6 +764,8 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | **P10** | 日志卷占 1 盘符 + 1 卷位 + 1 句柄，CI 矩阵（干净启动空表 / 字母 A / 4 卷上限 / pin 计数）怎么处理？ | **CI fixture 不写 `kshell_log.target_uuid`**（等价默认关），M1/M2 矩阵不动；专测日志的用例单独一轮开机并显式建状态 |
 | **P11** | `reset`（原 `shutdown`）收尾后做什么？只 `EFI_RT_SVS::rt_shutdown()`，还是同时先 `nvme shutdown`？ | 先只做 UEFI reset（日志已 flush/unmount）；NVMe SHN 由既有 `nvme shutdown` 命令单独覆盖，避免一条命令混两个不可逆动作 |
 | **P12** | 卷租约是否需要多个持有者（现在设计为单 owner）？ | 单 owner（`kshell_log`）；将来多消费者再升级为 refcount，不预留复杂度 |
+| **P13** | `kglog -t` 的盘符按日志卷实际挂载盘符（正常为 `A:`）还是字面常量 `A:`？ | 按实际盘符；字面 `A:` 在日志卷不是第一个挂载时会写错盘 |
+| **P14** | `kglog -t` 文本里的 `seq` 是否表现 32 位回绕（`seq=12 (wrap=3)`）？ | 先按 u32 原值输出；真出现回绕再补 wrap 字段，不动现有行格式 |
 
 ---
 
@@ -752,3 +826,5 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | 2026-11-07 | **v7.4 M2 落地**：`rfs_log_backend` 收口 —— blob 三 UUID 守卫（配置层 + SB 复查双闸）、`mount_volume_by_uuid` 挂载、`/sparrowOS_logs/` 目录退卷根、`volume_hold(kshell_log)`；命令面 `log status` / `log mount`，`log umount` 不存在。补齐 §6.1 输出契约；机制侧新增 `mount_result.candidates` 供 `NO_DEVICE` 状态显示候选数。本阶段不开文件、不接环（M3）。 |
 | 2026-11-07 | **v7.6 M4 落地**：①`log flush` 按 §5.3 顺序 `sync → close(提交 inode) → sync → reopen`，句柄号迁移、卷租约与文件名不变；②`shutdown` = drain → commit（不 reopen）→ 释放句柄钉 → 释放卷租约 → umount → 状态归 `DISABLED`；`IO_ERROR` 下也释放租约（否则 `exit` 守卫永久锁死）；③`exit` 守卫：租约仍被持有 → 打印 `refused: kshell_log holds <X:>; use shutdown` 并留在命令循环；④`kglog [<X:><abs>]`：全局 `kernel_ring()` 按 `[88B leave_with_log_header][环有效前缀]` 瞬时 `open → truncate(0) → pwrite → close`，`default_kglog_path` 指向静态缓冲；⑤关机终点按设计方拍板：硬编码 GOP 左上角横幅 + 串口留痕，随后 `0xCF9 → i8042 0xFE → 三重故障` 复位，**绝不返回 kshell**。新增 `Tools/kshell-ci/cases/log_m4.cmds`（9 例）。 |
 | 2026-11-10 | **v7.7 命令改名 `shutdown` → `reset`**（设计方实机反馈）：本机与 LpVice 实测都证明收尾动作只是 x86 复位（`0xCF9 → i8042 0xFE → 三重故障`），不会断电；旧名与事实不符，且与 `nvme shutdown`（控制器生命周期）在命令面上撞词。改名范围：命令表条目、handler（`cmd_shutdown` → `cmd_reset`）、横幅首行、`log` 帮助、`exit` 守卫提示（`use reset`）、CI 用例 `LOG-M4-9` 期望串、本文档 D13/KR-09/KR-20/KR-22/P6/§5.4/§7.3/§7.6。收尾序列（drain → commit → 释放句柄钉/租约 → umount → 抢屏 → 复位）与 `shutdown_finalize()` 内部 API 名不变。 |
+| 2026-11-26 | **v7.8 设计方拍板 `kglog -t`（文本快照）**：①命令用 `-t`（否决 `--text`）；②落点硬编码 `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`，不给外部路径；③`-t` 只写 txt、不同时写 `.bin`；④一致性改为**写者锁内拷贝瞬时快照**，临界区压到一次 memcpy（并记录落地前提：`DmesgRingBuffer_v2::lock` 目前不是运行期写者锁，`klog::g_printk_lock` 未导出，必须先统一写者锁）；⑤复用 `ringtext` 走链并放宽同步窗口到有效窗口全长；⑥新增 D17 / §4.3 / KR-24–27 / §6.3 输出契约 / A5 扩展 / R8 改写 / P13、P14。salt 由 init.elf 生成并冻结、经资产交 kernel、经 `panic_bbs` 交 panic 的管线**本版不定义**，待单独拍板。 |
+| 2026-11-26 | **v7.9 锁纪律整改落地（设计方拍板 A）**：审计发现全局内核环的三条写路径里，`klog::printk` 用私有 `g_printk_lock`、`init_printk` 完全裸写（且 `kernel_start` 在 `create_first_kthread` 前就 `sti`，"单 BSP"前提已失效）、`kglog` 裸读活环。整改：`DmesgRingBuffer_v2::lock` 升为唯一写者锁 + 快照读锁；`record_add + putsk` 合并为 `write_record()`（一次 irq-save 临界区）；`kglog` 改 `snapshot_valid()` 锁内拷贝后落盘；`panic_printk` 无锁写成显式豁免；`spinlock_cpp_t` ctor 改 `constexpr`、`working_soul{}` 值初始化 → 环对象常量初始化，不再产生 `_GLOBAL__sub_I_ring_log`。`Docs/LockDiscipline.md` §三/§四/§五/§七 同 commit 更新。 |
