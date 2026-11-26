@@ -1,0 +1,534 @@
+# e1000e I219 TX-only 实机路径规划 — draft
+
+> 状态：**draft（规划，不是契约，也不是已落地）**。建立 2026-11-26。
+> 目标由设计方拍板：**路径 B（按 `ich8lan.c` 做完整 PCH bring-up）**，
+> 终点是 **e1000e TX-only 发帧，LpVice 观测侧能收到**。
+> 上位约束：`e1000e_kernel_lifecycle_scope_draft.md`（范围/剪枝状态机）、
+> `CONSTITUTION.md`（构建与提交纪律）。
+> 知识底稿：`e1000e_phy_bringup_briefing_draft.md`（PHY 访问路径与 Linux 行号）、
+> `e1000e_device_state_machine_draft.md`（Linux 行为研究）。
+> 契约代码：`src/include/arch/x86_64/core_hardwares/e1000e/`。
+> 实机/对端手册：`real_mechain_test/docs/LPVICE.md`、
+> LpVice 上 `/opt/sparrowos/docs/hello-rx.md`（快照）。
+>
+> **不在本文范围**：GRUB / BootNext 启动项（设计方另开 session 处理）、
+> RX、SpDB 帧协议、memdump、EEE/PM。
+
+---
+
+## 0. 终态：什么叫做“成了”
+
+一次冷启动，同时在两侧拿到下列事实，缺一条都不算成功。
+
+### 0.1 线上（LpVice，`spdb-hello-recv`）
+
+| 项 | 期望 |
+|---|---|
+| 帧数 | 3 帧（3 轮 online→hello→offline，每轮 1 帧） |
+| 线上长度 | 60 B（25 B 逻辑帧 + 35 B `TCTL.PSP` 补齐；FCS 由接收网卡剥掉） |
+| dst | `ff:ff:ff:ff:ff:ff` |
+| src | `40:c2:ba:4c:cb:64`（PSLaptop I219 的 RAR0，运行期读出） |
+| EtherType | `0x88B5` |
+| payload 前缀 | `"Hello,World"`（11 B） |
+| 对账 | `--log <kshell_log>` 后 `src/payload/长度/ethertype` 四项全 PASS |
+
+注意 `spdb-hello-recv` 的默认期望就是这套值（`DEFAULT_EXPECT_SRC`、
+`DEFAULT_PAYLOAD`、`DEFAULT_WIRE_LEN=60`），所以**不要改工具去迁就驱动**；
+驱动要么符合，要么把不符写进设计讨论。
+
+### 0.2 PSLaptop 侧（kernel 日志）
+
+三条 `tx_hello` 行（每轮一条），格式**逐字符**对齐工具的正则
+（`RE_SENT` + `RE_CYCLE`，见 §5）：
+
+```
+e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=40:c2:ba:4c:cb:64 \
+ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle 1/3)
+```
+
+外加上线前后的取证行：PHY ID/FWSM/SMBus/BMCR/BMSR/STATUS/RAR0。
+
+### 0.3 明确不当作成功判据
+
+- `TCTL.EN=1`、描述符 `DD=1`、`TDT` 前进 —— 这些只是“帧交给了 MAC”，
+  帧可能死在 PHY。最终判据只有**对端收到**。
+- link up 不是 `online` 的成败条件（scope §1.2 第 3 条），但**是本次验收的前提**
+  —— 没有 link，帧不可能出现在对端。二者要在日志里分开记录。
+
+---
+
+## 1. 起点：现在的代码差在哪
+
+### 1.1 现有实现（kernel 世界，v1）
+
+`src/arch/x86_64/core_hardwares/e1000e/device_v1.cpp`（1100 行）已经是一个
+**能跑通 TX 闭环**的 82574L 驱动：定位 / 静默 / TX 环 / MSI 单向量 / 阻塞等待 /
+offline 回收，TCG 上 `e1000e tx` 与 `e1000e txhold` 都过。
+
+但它是**故意只服务 82574 家族**的：
+
+| 位置 | 现状 | I219 需要 |
+|---|---|---|
+| `family_allowed()`（`device_v1.cpp:195`） | 只放 `10D3/10F6/150C` | 放 `550A/550B`，且走 PCH 分支 |
+| `locate()`（`:201`） | 门禁在**映射之前**，I219 连 BAR 都拿不到 | 门禁必须后移（见 §7 D1） |
+| PHY | **完全没碰** | MDIC + HV 分页 + SWFLAG/SMBus/ULP/K1/复位/自协商 |
+| MAC 读取 | 不读，测试帧写死 `02:00:5e:00:53:01` | 必须读 RAR0（日志与线上 src 要一致） |
+| TIPG | 整写 82543 铜缆默认（`IPGR2=6`） | 实机 RAR0 基线 `IPGR2=9`；PCH 应只改 IPGT 字段 |
+| 帧内容 | `0x40+i` 循环填充 | 需要 25 B 的 hello 帧 |
+| 帧缓冲 cache | 注释写“真机要补 cache 维护” | x86 DMA 一致性（见 §3.4） |
+
+### 1.2 旧 init.elf 实现不能搬
+
+`src/init/core_hardwares/e1000e_pch_bringup.cpp` 已在 `e806630` 删除；
+`Docs/NIC_I219/e1000e_pch_lifecycle_draft.md`、`e1000e_controller_draft.md`
+里对它的引用是**历史记录**。不复活它的原因：
+
+- 世界不同：init 世界无调度/无锁/无中断，kernel 世界有 kthread、RAII 锁、
+  中断向量、buddy 分配器；接口与生命周期模型对不上。
+- scope 明确“旧实现作废，不复用其接口”。
+
+可以复用的只有**结论**（寄存器顺序、判据、日志口径），代码重写。
+
+### 1.3 TCG 能证明什么、不能证明什么
+
+| 项 | stock QEMU 82574L（`run-script.sh --nic e1000e`） | PSLaptop I219 |
+|---|---|---|
+| MDIC 读 PHY ID | ✅ 可证原语（PHY addr 1，`PHYID=0x01410CB1`） | ✅ 真值 `0x015400A0` |
+| HV 分页 | ⚠ 部分（QEMU 只实现 addr 1 的若干页） | ✅ |
+| SMBus / ULP / LANPHYPC / K1 | ❌ 模型里没有 | ✅ |
+| PHY reset / autoneg / link | ❌ 模型 `STATUS.LU` 恒 1 | ✅ |
+| TX 环 / MSI / DD | ✅ | ✅ |
+| **对端收帧** | ❌ 只有 user-mode netdev 后端 | ✅（唯一最终判据） |
+
+所以：H0/H1 可以在 TCG 上把原语和门禁调对；H2 之后**必须上真机**，
+TCG 只负责“别把已经能跑的东西改坏”。
+
+---
+
+## 2. 路线总览
+
+四个跳，每跳一个逻辑变更、一个 commit、都能编译。
+
+| 跳 | 一句话 | 主要产物 | 验证位置 |
+|---|---|---|---|
+| **H0** | 只读看清这颗 I219 | 门禁后移 + `attach_readonly` + `e1000e phy` 只读报告 | TCG（82574L 走同一函数）+ 真机 |
+| **H1** | PHY 访问原语与所有权 | MDIC read/write、HV 分页、SWFLAG guard、`e1000e phyrd/phywr` | TCG + 真机 |
+| **H2** | PCH 生命周期 | SMBus 解绑 / ULP / LANPHYPC / K1 / PHY reset / 自协商 / RAR0 | 真机为主 |
+| **H3** | TX 集成与日志契约 | hello 帧、`tx_hello` 日志、脚本段、实机闭环 | TCG 回归 + 真机验收 |
+
+后续（本文不做，只留接口位置）：RX 环、MSI-X、EEE/post-link workarounds、
+SpDB 四流。
+
+---
+
+## 3. 逐跳详案
+
+### H0 — 只读取证：先证明“能看见”，再谈“能改”
+
+**目的**：在**不改变设备状态**的前提下，拿到 I219 的第一手证据。
+这一跳的价值不是功能，而是把后面所有失败的前提排除掉（PHY 在不在 SMBus、
+ME 有没有接管、RAR0 是不是那个 MAC）。
+
+**关键设计：门禁后移（D1）**
+
+现状 `locate()` 在映射 BAR 之前就拒绝 I219，导致连只读都做不了。拆成两段：
+
+```
+identify()          只做：vendor/device/revision、BAR 版面、Command.MEM、映射
+                    不做家族判断 → 任何 Intel 以太网都能到这里
+probe() 的写段入口   family_allowed() 在这里才判
+                    I219 进入 PCH 分支；不认识的 ID 仍在写硬件前失败
+```
+
+`identify()` 之外再加一个**只读挂载**：
+
+```
+attach_readonly():
+    保存 Command 原值
+    置 MEM（不动 BM）
+    探测 BAR → 映射 UC 窗口
+    …读…
+    卸映射 → 恢复 Command 原值
+```
+
+这样 H0 结束时设备的持久状态与进来前一致（只碰了 Command 的 MEM 位并还原）。
+MDIC 读事务本身会写 `MDIC` 命令寄存器，这是读操作的组成部分，不改变 PHY。
+
+**新增命令**（只读，risk = SAFE）：
+
+```
+e1000e phy            # 一次性打印下面这张表
+```
+
+```
+e1000e: phy id=0x015400a0 rev=0x0 (expect 0x015400a0) mdic ready=1 err=0 echo=ok
+e1000e: phy FWSM=0x60000040 FW_VALID=0 RSPCIPHY=1 ULP_CFG_DONE=0
+e1000e: phy EXTCNF_CTRL=0x... SWFLAG=0 GATE_PHY_CFG=0
+e1000e: phy CV_SMB_CTRL(769.23)=0x... FORCE_SMBUS(phy)=0 CTRL_EXT=0x... FORCE_SMBUS(mac)=0
+e1000e: phy BMCR=0x... PDOWN=0 BMSR=0x... LSTATUS=1 STATUS=0x... LU=0 speed=-- fd=--
+e1000e: phy KMRNCTRLSTA=0x... RAR0=40:c2:ba:4c:cb:64 PBA=0x0006001a
+```
+
+**判据**
+
+- TCG（82574L）：`phy id=0x01410cb1`，`ready=1 err=0`，`echo=ok`；
+  证明 MDIC 原语的握手/回读判据正确。QEMU 的 `STATUS.LU=1` 属预期差异。
+- 真机：`phy id` 非 0 非 `0xFFFFFFFF` 且高 24 位 = `0x015400`；
+  `FWSM` 与 2026-11-02 基线（`0x60000040`）一致 → 证明我们没动过它；
+  `RAR0` == `40:c2:ba:4c:cb:64`。
+- 失败：`mdic err=1` 或 `id=0/0xffff`。**不自动做 SMBus/LANPHYPC 补救**，
+  把现场写清楚，进 H1/H2 时由 D2 的决定处理。
+
+**改动文件**：`device_v1.cpp`（拆 `locate`、加 `attach_readonly`）、
+`device_v1.hpp`（新私有方法 + `phydump` 结果结构）、`csr.hpp` 无需改、
+`e1000e_kshell_commands.cpp`（`phy` 子命令）。
+
+---
+
+### H1 — PHY 访问原语与所有权
+
+**目的**：把“能读一个寄存器”升级为“能安全地读写任意 PHY 页”，
+并把所有权（SWFLAG）语义固定下来。
+
+**要实现的四件东西**
+
+1. **`mdic_read/mdic_write`**（`phy.c:129/208` 的行为）
+   ```
+   MDIC = data | reg<<16 | phy_addr<<21 | OP
+   有界轮询 READY（上限 ≈ 640×3 × 50us）
+   成功 = READY=1 && ERROR=0 && 回读 reg 字段 == 请求 reg
+   ```
+   三条同时判，缺一条都按失败（只看 READY 会把“读到了别的寄存器”当成功）。
+   超时/错误返回 `loc_code_t`，由调用方决定是否进 `failed`。
+
+2. **`phy_read_hv / phy_write_hv`**（`phy.c:2796/2904`）
+   ```
+   page = offset >> 5
+   phy_addr = (page >= 768) ? 1 : 2        // e1000_get_phy_addr_for_hv_page
+   page >= 768 → 低 5 位是寄存器号；page < 768 → 走 16/17 地址-数据端口
+   ```
+   `phy.hpp` 的 `addr::phy_reg()` 已经给出编码，这里只补“谁用 addr 1 / 谁用 addr 2”。
+
+3. **`swflag_guard`**（RAII，`ich8lan.c:1883`）
+   ```
+   构造：等 SWFLAG=0（100×1ms）→ 置 1 → 等它站住（1000×1ms）
+   析构：清 0；若已被别人清掉，记 debug，不假装成功
+   纪律：持锁在外，逐个寄存器访问在内；不允许每个寄存器各抢一次
+   ```
+   这是本项目第一次在 e1000e 里引入锁语义，**必须在同一 commit 更新
+   `Docs/LockDiscipline.md`**（宪法 §3.3）。
+
+4. **`check_reset_block()`**（`ich8lan.c:2182`，只判定不绕过）
+   ```
+   轮询 FWSM.RSPCIPHY 最多 30×10ms；超时即“PHY 复位被阻断”
+   ```
+   H1 只做成只读判定，供 H2 在 PHY reset 前调用。
+
+**命令**（H1 引入写通道，风险分级要显式）
+
+```
+e1000e phyrd <page> <reg>          # SAFE，读
+e1000e phywr <page> <reg> <value>  # DANGEROUS（与 reset 同级要确认）
+```
+
+`phywr` 只做“按请求写 + 回读校验”，不附带任何流程；流程一律在 H2 的
+带名字的函数里，不允许从 kshell 手工拼 bring-up 序列。
+
+**上下文纪律（必须先确认）**：PHY 等待跨度到秒级（SWFLAG 1 s、ULP 2.5 s），
+不能忙等。若 kshell 命令路径的线程允许 `kthread_sleep`，就地等待；
+否则整个 PHY 流程放进一个 kthread（同 `txhold` 的 `creat_kthread` 模式）。
+**不允许在 ISR / panic 路径里调 PHY 访问。**
+
+**判据**
+
+- TCG：读 `PHYID1/2`（addr 1）、读 page 0 的 BMCR/BMSR；
+  写 BMCR 再读回（注意 QEMU 会自清 RESET/ANRESTART 位，属预期）；
+  SWFLAG acquire/release 在 QEMU 上应恒为“可获取”。
+- 真机：`phyrd 769 23`（CV_SMB_CTRL）、`phyrd 0 0`（BMCR）能稳定重复 10 次
+  不出 ERROR；SWFLAG 在无 ME 时应能拿到并在退出时归还。
+
+**改动文件**：新增 `src/include/.../phy_access.hpp` 或直接扩展 `phy.hpp`
+（按设计方偏好，倾向新文件，`phy.hpp` 保持“纯常量”）、`device_v1.cpp`
+（实现）、`e1000e_kshell_commands.cpp`（两条命令）、`Docs/LockDiscipline.md`。
+
+---
+
+### H2 — PCH 生命周期（写路径，真机为主）
+
+**目的**：把 PHY 从“固件/ME 留下的任意状态”带到“能自协商、能通链路”，
+并读出 MAC。顺序照 `init_phy_workarounds_pchlan`（`ich8lan.c:341`），
+但**每一步都要有可读判据**，失败停在具名步骤。
+
+```
+PCH bring-up（仅 pch_mtp：0x550A/0x550B）
+ ├─ ① gate_hw_phy_config(1)                    EXTCNF_CTRL.GATE_PHY_CFG=1
+ ├─ ② disable_ulp(force)                       D2 —— 会内部调 PHY reset
+ ├─ ③ swflag_guard 取得所有权
+ ├─ ④ reconfigure_k1（MTP）                    FEXTNVM12.PHYPD_CTRL + 770.21.K1_EXIT_TO
+ ├─ ⑤ phy_is_accessible                        SMBus 解绑 / 必要时 toggle LANPHYPC
+ ├─ ⑥ 归还 SWFLAG
+ ├─ ⑦ check_reset_block                        只判定
+ ├─ ⑧ phy_hw_reset                             D1 —— CTRL.PHY_RST 脉冲
+ │     └─ get_cfg_done: LAN_INIT_DONE，清 PHYRA
+ ├─ ⑨ 再 check_reset_block
+ ├─ ⑩ 再 acquire → reconfigure_k1 → release
+ ├─ ⑪ get_phy_id → phy_type=i217                期望 0x015400A0
+ ├─ ⑫ BMCR.PDOWN=0（power up）                  D3
+ ├─ ⑬ setup_link
+ │     ├─ CTRL.SLU=1；清 FRCSPD/FRCDPX
+ │     ├─ copper_link_setup_82577（ASSERT_CRS_ON_TX|DOWNSHIFT、MDIX auto）
+ │     ├─ KMRNCTRLSTA.TIMEOUTS=0xFFFF、INBAND_PARAM |= 0x3F
+ │     ├─ advertise(MII_ADVERTISE / MII_CTRL1000) + BMCR ANENABLE|ANRESTART
+ │     └─ 有界轮询 BMSR（>10 轮即“link 未起”，不是失败）
+ └─ ⑭ 读 RAR0 → MAC 合法性校验（单播、非全 0/全 F）
+```
+
+**为什么是这个顺序**：ULP 关闭（②）和 PHY reset（⑧）都会让 PHY 短暂不可访问，
+所以“可达性判定”（⑤）夹在中间；K1 要在可达性判定前后各刷一次，因为
+ULP/reset 会改 PHY 的超时参数。这个顺序不是我们发明的，是 `ich8lan.c` 的顺序。
+
+**每一步的日志**（失败时能定位到具体步骤，scope §1.2 第 6 条）：
+
+```
+e1000e: pch step=gate-phy-cfg ok
+e1000e: pch step=disable-ulp ok (ulp_cfg_done=1)
+e1000e: pch step=swflag ok
+e1000e: pch step=k1 ok
+e1000e: pch step=smbus ok (forced=0)
+e1000e: pch step=phy-reset ok (cfg_done=1)
+e1000e: pch step=phy-id ok id=0x015400a0
+e1000e: pch step=power-up ok bmcr=0x1140
+e1000e: pch step=autoneg started (advertise=0x01e1 ctrl1000=0x0300)
+e1000e: pch step=link state=up speed=1000 fd=1 (bmcr=0x1140 bmsr=0x796d status=0x...)
+e1000e: pch step=mac ok rar0=40:c2:ba:4c:cb:64
+```
+
+**判据**
+
+- 真机：每一步 `ok`；`phy-id` 命中 `0x015400A0`；`link state=up speed=1000`
+  （对端 r8169 也应是 1000/全双工）；`rar0` 是合法单播。
+- `link state=down` **不算 H2 失败**（可能没插线、对端没起来），
+  但 H3 的验收必须等 link up。
+- 失败处置：停在具名 step，`phase=failed`，保留寄存器快照；
+  **不自动重试、不自动翻 LANPHYPC 第二轮**（scope §1.2 第 6 条）。
+
+**改动文件**：新增 `device_v1_pch.cpp`（或 `pch_bringup.cpp`）+ 头文件声明；
+`device_v1.cpp` 的 `probe()` 在 `nvm_ready` 位置调用；
+`e1000e_kshell_commands.cpp` 的 `status` 增加 PCH 字段。
+
+---
+
+### H3 — TX 集成、日志契约、实机闭环
+
+**目的**：把 H2 的 PHY 状态接到已有的 TX 环上，发出那 25 B，
+并让两侧日志能自动对账。
+
+#### 3.1 家族门正式放开
+
+`family_allowed()` 接受 `0x550A/0x550B`，`mac_type = pch_mtp`。
+但**不是为了放而放**：`probe()` 里 PCH 分支必须走完 H2 才允许进 `tx_setup()`。
+反例（必须避免）：门放开了、H2 失败、代码继续开 `TCTL.EN` —— 那正是
+当初加门禁要防的“TCTL 开着、PHY 没初始化”半状态。做法：
+
+```
+probe():
+  quiesce → （PCH：pch_bringup 成功才继续）→ tx_setup
+  任一步失败 → phase=failed，绝不进 tx_setup
+```
+
+#### 3.2 修正 TIPG 写法（真机差异）
+
+现状整写 `TIPG = IPGT(8) | IPGR1(8)<<10 | IPGR2(6)<<20`。
+实机基线 `IPGR2=9`，Linux 在 PCH 路径上**只改 IPGT 字段**（`ich8lan.c:1560`，
+读-改-写掩 `E1000_TIPG_IPGT_MASK`）。改为：
+
+```
+只有 82574 家族整写 82543 默认
+PCH 家族：读 TIPG，只改 IPGT（1000M 用 8），保留 IPGR1/IPGR2
+```
+
+#### 3.3 hello 命令
+
+```
+e1000e hello [cycles]     # 默认 3，上限 8
+```
+
+每次调用 = `cycles` 轮「online（或复用已 online）→ 发 1 帧 → 等 DD」。
+组帧（25 B 逻辑帧，不含 FCS）：
+
+| 偏移 | 内容 |
+|---|---|
+| 0..5 | `ff:ff:ff:ff:ff:ff` |
+| 6..11 | RAR0 读出的 MAC |
+| 12..13 | `0x88 B5` |
+| 14..24 | `"Hello,World"`（11 B，无 NUL） |
+
+`TCTL.PSP` 已置位 → 硬件补到 60 B；描述符 `IFCS` → 硬件加 FCS。
+命令必须在发送前确认 `phase == tx_ready` 且 `link_state` 已记录（不要求 up，
+但要写进日志，免得“没插线”被当成驱动 bug）。
+
+#### 3.4 帧缓冲与 cache（x86 事实，别再抄错）
+
+x86-64 上 PCIe DMA 对 WB 内存是**cache-coherent**（设备读会 snoop CPU cache）。
+`r8169_controller.cpp:38` 已经这么写。所以：
+
+- 默认**不**需要 `clflush`，也**不**需要 `invalidate`；
+- `e1000e_kshell_commands.cpp:190` 那句“真机路径要补 cache 维护”是 TCG 时期的
+  保守注记，H3 时改成“x86 DMA 一致，无需 flush；若页面属性为 WC/UC 才需
+  `sfence`”；
+- 如果真机出现“描述符/帧内容不是我们写的那份”，先查页属性，再考虑 flush，
+  **不要先加一条无条件 clflush**（那会掩盖真正的问题）。
+
+#### 3.5 日志契约（逐字符）
+
+LpVice 工具的正则（`spdb-hello-recv:210-215`）：
+
+```
+RE_SENT  = tx_hello:\s+sent\s+(\d+)B\s+dst=(..)\s+src=(..)\s+ethertype=0x(....)\s+payload="(.*?)".*?frames_sent=(\d+)
+RE_READY = controller ready,\s+src MAC\s+(..)
+RE_CYCLE = cycle\s+(\d+)\s*/\s*(\d+)
+```
+
+驱动侧必须打出（每轮一条，`frames_sent` 固定 1）：
+
+```
+e1000e: tx_hello: sent 25B dst=ff:ff:ff:ff:ff:ff src=40:c2:ba:4c:cb:64 ethertype=0x88b5 payload="Hello,World" (DD observed, frames_sent=1, cycle 1/3)
+```
+
+online 成功后再补一条（工具会收集，暂不作硬判据）：
+
+```
+e1000e: controller ready, src MAC 40:c2:ba:4c:cb:64
+```
+
+**纪律**：格式属于跨仓契约，改动必须同步 LpVice 侧工具与
+`/opt/sparrowos/docs/hello-rx.md`；不允许单边改。
+
+#### 3.6 脚本与 CI
+
+`scripts/kshell/e1000e.txt`（CI 与实机共用）在现有段后追加：
+
+```
+e1000e hello 3
+e1000e status
+kglog
+log flush
+```
+
+- QEMU 82574L：走 82574 分支，`hello` 只是 25 B 测试帧，用来回归“新命令没
+  破坏环”；`link`/PHY 字段在 QEMU 里是假的，脚本不据此判红。
+- 真机 I219：走 PCH 分支，这条命令就是验收动作。
+
+#### 3.7 实机闭环（执行顺序）
+
+1. LpVice 侧先武装：`spdb-hello-arm`（3 帧 / 900 s，先武装后冷启动）。
+2. PSLaptop 构建 + 部署三大件（`installandtestonthismechain.sh`）。
+3. 启动进 SparrowOS —— **由设计方另开 session 处理**（本文不写 GRUB 步骤）。
+4. 机器跑完脚本自动 `log flush` + reset 回 Linux。
+5. 取回 `kshell_log_<salt>.txt`，在 LpVice 上：
+   `spdb-hello-recv --replay <pcap> --log <kshell_log>` 或直接看 arm 的结论。
+6. 把结果写进 `real_mechain_test/logs/`（机器事实与原始日志只进那个仓）。
+
+---
+
+## 4. 代码落点与新增契约
+
+| 文件 | H0 | H1 | H2 | H3 |
+|---|---|---|---|---|
+| `device_v1.hpp` | 拆接口、`attach_readonly`、phy 快照结构 | mdic/hv/swflag 声明 | PCH 段声明 | `hello`/link 字段 |
+| `device_v1.cpp` | `identify()`/`locate()` 拆分、只读报告 | 原语实现 | `probe()` 接 PCH | 门禁、TIPG、hello |
+| 新增 `pch_bringup.cpp` | — | — | ✅ 全部流程 | 调用点 |
+| `phy.hpp` | 不动（纯常量） | 可能新增 `phy_access.hpp` | 复用 | 复用 |
+| `csr_bits.hpp` | 可能要补 ULP/K1/FEXTNVM 位常量 | 同左 | 同左 | 同左 |
+| `e1000e_kshell_commands.cpp` | `phy` | `phyrd/phywr` | `status` 字段 | `hello`，日志契约 |
+| `scripts/kshell/e1000e.txt` | — | — | — | ✅ |
+| `Docs/LockDiscipline.md` | — | ✅ SWFLAG | — | — |
+
+新增常量一律按 Linux 原名注释出处（`ich8lan.c:xxxx` / `defines.h:xxx`），
+不造名字、不猜位。
+
+---
+
+## 5. 风险登记
+
+| # | 风险 | 现象 | 缓解 |
+|---|---|---|---|
+| R1 | PHY 停在 SMBus（ME/ULP/PERST 留下） | MDIC 全 ERROR/超时，PHY ID=0 | H0 只读先判定；H2 ⑤ 按 `ich8lan` 解绑；需 D2 授权 |
+| R2 | ME 接管（`FWSM.FW_VALID=1`） | 我们写的 PHY 配置被 ME 覆盖 | 本机基线 0；每次 online 重读 FWSM，=1 直接 fail closed + 日志 |
+| R3 | `RSPCIPHY=0`（复位被禁） | `check_reset_block` 超时 | 不绕过；记 step 失败，交设计方决定是否允许 `DRV_LOAD`（scope §9.3） |
+| R4 | PHY ID 读到 0 或全 1 | 无法确认型号 | 先试 `set_mdio_slow_mode_hv` 再读；仍失败即 fail，不猜 |
+| R5 | **无 link** | `BMSR.LSTATUS=0`，帧死在 PHY | 区分“online 成功”与“验收失败”；日志分开打；先查线/对端 ethtool |
+| R6 | 对端 r8169 速率抖动（LPVICE.md 记过 10M/1G 抖动） | 偶发收不到或半双工 | 真机记录两侧 `ethtool`；必要时 advertise 只留 1000 全双工 |
+| R7 | TIPG 整写改了 `IPGR2` | 与厂商 NVM 默认（9）不一致，互操作异常 | H3 改成 PCH 只改 IPGT 字段 |
+| R8 | PBA/流控未按 I219 写 | 高负载丢包（本次 3 帧不受影响） | 本次不追；记入后续项 |
+| R9 | MSI 在 I219 上行为 | 中断不来 / 向量错 | v1 已有 MSI 单向量；真机以 `tx_irqs` 计数判定；失败退回纯轮询（另立跳） |
+| R10 | 无 RTC/时间基准 | 日志 salt 与时间 | 与本次无关；沿用 boot_salt |
+| R11 | 脚本前端不认失败 | PCH 失败后继续 `tx` | 脚本无分支；靠 `probe()` 的 `phase=failed` 让后续 tx 显式失败 |
+
+---
+
+## 6. 需要设计方拍板（H0 动工前）
+
+按 scope §9 与本规划的冲突点整理，每条给推荐项。
+
+| # | 问题 | 推荐 | 影响 |
+|---|---|---|---|
+| D1 | **允许写 `CTRL.PHY_RST` 吗？** scope §1.2 禁止“显式软件复位”，但 `ich8lan` 的 ULP 与 bring-up 都内含 PHY reset | 允许**只 PHY 复位**（脉冲 `CTRL.PHY_RST`），仍禁 `CTRL.RST`；日志单独记 step | 不允许则 PHY 状态不可控，验收大概率失败 |
+| D2 | **允许 `disable_ulp` / `LANPHYPC` 翻转 / 写 `FORCE_SMBUS` 吗？** | 允许，但只在 H2 的具名 step 里、有界、可记录 | 不允许则 SMBus 卡住时只能 fail closed |
+| D3 | `BMCR.PDOWN=0`（只清不置） | 认可（scope §9.2 原建议） | 不改 PDOWN 则 PHY 可能仍掉电 |
+| D4 | **家族门后移到写段**（H0 只读需要） | 认可；`identify()` 不判家族，`probe()` 写硬件前判 | 不同意则 H0 只能做 PCI 配置层，读不到 PHY |
+| D5 | MAC 从 **RAR0** 读，是否可替代 NVM 读 MAC（scope §9.4） | 可以；本次 TX 不需要 NVM 校验和 | 不做 NVM 则 `nvm_ready` phase 语义要调整 |
+| D6 | 3 轮 cycle 还是 1 帧 | 3 轮（对端工具原生支持，且顺带验证 online/offline 幂等） | 1 帧则 `RE_CYCLE` 为空，工具仍 PASS 但证明力弱 |
+| D7 | 是否保留 `phywr` 原始写命令 | 保留但标 DANGEROUS，且只用于调试 | 去掉则真机排障只能改代码重烧 |
+| D8 | offline 是否回滚 PHY（PDOWN=1 / 恢复原 advertise） | 不回滚（scope §1.2 第 4 条：offline 不动 PHY） | 回滚会引入额外状态机与风险 |
+
+> 以上未拍板前，H0 的只读部分可以按 D4 的推荐先写（不改设备持久状态）；
+> H2 的写路径必须等 D1/D2 明确。
+
+---
+
+## 7. 不做什么（防止范围膨胀）
+
+- 不做 RX 环、不做 `RCTL.EN`（本阶段 RCTL 保持 0）。
+- 不做 MSI-X、不做多队列、不做 NAPI。
+- 不做 EEE / DMoff / WoL / S0ix / runtime PM。
+- 不做 NVM 读写与校验和（MAC 走 RAR0）。
+- 不做 `CTRL.RST`、不做 `GCR` 复位、不做 `EE_RST`。
+- 不做 SpDB 帧格式（本阶段只发 hello 常量帧）。
+- 不写 GRUB / BootNext（设计方另 session）。
+- 不在 kernel 仓写机器事实（MAC/日志路径/原始采样 → `real_mechain_test`）。
+
+---
+
+## 8. 验收清单（一次性打勾）
+
+```
+[ ] TCG 回归：run-script.sh --nic e1000e 仍 ##SCRIPT_DONE## status=OK
+[ ] TCG：e1000e phy 报 id=0x01410cb1 ready=1 err=0
+[ ] 真机：e1000e phy 报 id=0x015400a0、FWSM=0x60000040、RAR0=40:c2:ba:4c:cb:64
+[ ] 真机：pch step 全 ok，link state=up speed=1000 fd=1
+[ ] 真机：3 条 tx_hello 行，cycle 1/3..3/3，frames_sent=1
+[ ] 真机：`log flush` 后 reset 回 Linux，kshell_log 完整
+[ ] LpVice：收到 3 帧，wire=60B，25B 前缀逐字节 == 契约
+[ ] LpVice：--log 对账 src/payload/长度/ethertype 全 PASS
+[ ] 资源：3 轮 online/offline 后 DMA 计数归零（status 可读）
+```
+
+---
+
+## 9. 参考
+
+| 主题 | 位置 |
+|---|---|
+| PHY 访问路径/门 | `e1000e_phy_bringup_briefing_draft.md` §1–§3 |
+| Linux 行为研究 | `e1000e_device_state_machine_draft.md` §1–§3 |
+| 范围/剪枝状态机 | `e1000e_kernel_lifecycle_scope_draft.md` §1、§9、§11 |
+| 现有 TX 实现 | `src/arch/x86_64/core_hardwares/e1000e/device_v1.cpp` |
+| 命令面 | `src/arch/x86_64/core_hardwares/e1000e/e1000e_kshell_commands.cpp` |
+| 共享脚本 | `scripts/kshell/e1000e.txt` / `var/PSLaptop_boot.cfg` |
+| 对端工具 | LpVice `/opt/sparrowos/bin/spdb-hello-recv` `:210-215` |
+| Linux 源 | `/mnt/huge_data/custom-kernel/linux-vfio/src/linux-7.3.5/drivers/net/ethernet/intel/e1000e/` |
+
+---
+
+*本文件是 draft：每跳落地后回来改“现状”，不保留历史版本（历史在 git log）。*
