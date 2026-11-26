@@ -88,11 +88,22 @@ constexpr uint64_t kMinBarBytes = 0x4000;
 constexpr uint64_t kDrainTimeoutUs = 10'000;    // offline：等在飞 DMA 停
 constexpr uint64_t kIsrDrainTimeoutUs = 5'000;  // offline：等 in-flight ISR 退出
 // H1/H2c：link 观测的有界轮询（真机 autoneg 是秒级，且可能先 10M 再回 1G）。
-// 100 ms 间隔 × 8000 ms 上限；同一 (speed,fd) 连续 3 次即视为稳定。
+// H2d：上界 8 s → 20 s。实机证据（2026-11-26 20:27，H2c 镜像）：我们这侧
+// 在 ~1.9 s 落 10M，对端 r8169 直到 11 s 后才重新协商到 1G —— 8 s 的等待
+// 在 1G 出现之前就退出了，PCH 的 post-link workaround（K1_CLK_REQ 等）
+// 从未在 1G 上被应用。20 s 覆盖这段窗口，前端等待是 30 s，够用。
+//
+// 稳定判据分两种（对端是否支持 1000BASE-T full 由 page 0 reg 10 决定）：
+//   · 对端支持 1000：只有 (speed==1000 && fd) 连续 10 次（1 s）才算 stable；
+//     10/100 即使稳定也继续等，每次变速仍重新应用 link_up；
+//   · 对端不支持 1000：同一 (speed,fd) 连续 3 次（300 ms）即 stable。
 // 超时只记 down/unstable，不是失败（计划 §0.3）。
 constexpr uint64_t kLinkPollIntervalUs = 100'000;
-constexpr uint64_t kLinkStableTimeoutUs = 8'000'000;
+constexpr uint64_t kLinkStableTimeoutUs = 20'000'000;
 constexpr uint32_t kLinkStableSamples   = 3;
+constexpr uint32_t kLinkStable1000Samples = 10;
+// link_up 失败后（同一 (speed,fd)）每 1 s 重试一次；随 20 s 上界自然收敛。
+constexpr uint64_t kLinkUpRetryUs = 1'000'000;
 
 // ── MSI 能力链（PCI 配置空间）────────────────────────────────────
 constexpr uint16_t kOffCapPointer = 0x34;
@@ -134,6 +145,9 @@ constexpr uint32_t kMiiPhysId1     = 0x02;
 constexpr uint32_t kMiiPhysId2     = 0x03;
 constexpr uint32_t kMiiAdvertise   = 0x04;     // MII_ADVERTISE（只用于回读日志）
 constexpr uint32_t kMiiCtrl1000    = 0x09;     // MII_CTRL1000（只用于回读日志）
+constexpr uint32_t kMiiStat1000    = 0x0A;     // MII_STAT1000（对端 1000BASE-T 能力）
+// MII_STAT1000.LPA（bit 10）：对端自协商时通告了 1000BASE-T full。
+constexpr uint16_t kStat1000LpaFull = 0x0400;
 constexpr uint16_t kBmsrLstatus    = 0x0004;   // BMSR_LSTATUS（Linux mii.h）
 
 /**
@@ -729,7 +743,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
     }
 
     // ⑥ 链路只观测，**不作为成败**（计划 §0.3）：observe_link 内部做
-    // 50 ms × 3 s 的有界轮询，等 autoneg 落定（或超时记 down）。
+    // 100 ms × 20 s 的有界轮询，等 autoneg 落定（或超时记 down）。
     observe_link(ctx);
 
     phase_ = phase_t::phy_ready;
@@ -748,16 +762,31 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
 
     // H2c：真机 autoneg 可能先落 10M，几秒后再回 1G（对端 r8169 日志可见
     // 10M/1G 反复 Down/Up）。只看第一次 up 会把 10M 当成最终结果，并且漏掉
-    // PCH 的 post-link workaround。这里改成「有界稳定等待」：
+    // PCH 的 post-link workaround。H2d 进一步确认：对端重新协商到 1G 可以
+    // 晚到 11 s。这里改成「有界稳定等待」：
     //   · 每 100 ms 采样 BMSR（连读两次）+ STATUS(LU/SPEED/FD)；
-    //   · 上界 8 s，跨过 10M→1G 重新协商窗口；
+    //   · 上界 20 s，跨过 10M→1G 重新协商窗口；
     //   · 每次 up 且 (speed,fd) 与上次应用不同，就调 ops->link_up；
-    //   · 同一 (speed,fd) 连续 3 次（300 ms）→ stable，提前结束；
+    //   · 对端支持 1000 full 时，只有 1000+fd 连续 10 次才算 stable；
+    //     否则同一 (speed,fd) 连续 3 次即 stable；
     //   · 中途 down 继续等，不算失败。link 仍不是 online 的成败条件。
     log_line(klog::level::INFO, "[e1000e] phy: link poll begin\n");
     const phyacc::family_ops& ops = *profile_->ops;
     const uint64_t start_us = ktime::get_microsecond_stamp();
     uint64_t waited_us = 0;
+
+    // 对端 1000BASE-T 能力：page 0 reg 10 的 LPA 位是**对端通告**的镜像
+    // （本侧 advertise 在 copper_setup 里已写）。读不到/为 0 一律按
+    // 「对端不支持 1000」处理，走 3 样本判据，不因此失败。
+    // 注意：LPA 位在自协商完成后才有意义，所以这里只是「开场快照」，
+    // 每次 LU=1 的采样都会刷新（见循环内）。
+    uint16_t stat1000 = 0;
+    const bool stat1000_ok = (ops.read_reg(ctx, 0, kMiiStat1000, &stat1000) == 0);
+    bool partner_1000_full = stat1000_ok && ((stat1000 & kStat1000LpaFull) != 0);
+    log_line(klog::level::INFO,
+             "[e1000e] phy: partner 1000=%s (stat1000=0x%04x%s)\n",
+             partner_1000_full ? "full" : "none",
+             (unsigned)stat1000, stat1000_ok ? "" : " read-failed");
 
     uint16_t bmsr = 0;
     uint32_t status = 0;
@@ -772,6 +801,8 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
     bool have_applied = false;
     uint32_t applied_speed = 0;
     bool applied_fd = false;
+    bool applied_ok = false;        // 该 (speed,fd) 上的 link_up 是否成功
+    uint64_t last_link_up_us = 0;   // 上一次调用 link_up 的时刻（重试用）
     uint32_t stable_run = 0;
 
     for (;;) {
@@ -803,16 +834,40 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
             default:                        speed = 0;    break;
             }
             fd = (status & cbits::status::FD) != 0;
+
+            // LPA 只在自协商完成后有效：每次 LU=1 都刷新对端 1000 能力。
+            // 读失败保留上一次结论（不把一次 MDIC 抖动当成「对端降级」）。
+            uint16_t stat1000_now = 0;
+            if (ops.read_reg(ctx, 0, kMiiStat1000, &stat1000_now) == 0) {
+                stat1000 = stat1000_now;
+                const bool now_full = (stat1000 & kStat1000LpaFull) != 0;
+                if (now_full != partner_1000_full) {
+                    partner_1000_full = now_full;
+                    log_line(klog::level::INFO,
+                             "[e1000e] phy: partner 1000=%s (stat1000=0x%04x)\n",
+                             partner_1000_full ? "full" : "none",
+                             (unsigned)stat1000);
+                }
+            }
         }
 
         if (!up) {
             // 中途 down：继续等；下次 up 重新应用 workaround。
             stable_run = 0;
             have_applied = false;
+            applied_ok = false;
         } else if (lu) {
-            if (!have_applied || speed != applied_speed || fd != applied_fd) {
+            const uint64_t now_us = ktime::get_microsecond_stamp();
+            const bool pair_changed =
+                !have_applied || speed != applied_speed || fd != applied_fd;
+            // 同一 (speed,fd) 上 link_up 失败过 → 每 1 s 再试一次；上界
+            // 20 s 自然收敛，不会无限重试。
+            const bool retry_due = !pair_changed && !applied_ok &&
+                                   (now_us - last_link_up_us) >= kLinkUpRetryUs;
+            if (pair_changed || retry_due) {
                 if (ops.link_up != nullptr) {
                     const loc_code_t rc = ops.link_up(ctx, speed, fd);
+                    applied_ok = (rc == 0);
                     if (rc != 0)
                         log_line(klog::level::WARNING,
                                  "[e1000e] phy: link-up workaround warn "
@@ -823,11 +878,18 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
                                  "[e1000e] phy: link-up workaround applied "
                                  "speed=%u fd=%u\n",
                                  (unsigned)speed, fd ? 1u : 0u);
+                } else {
+                    applied_ok = true;   // 家族没有 post-link workaround
                 }
-                applied_speed = speed;
-                applied_fd = fd;
-                have_applied = true;
-                stable_run = 1;
+                last_link_up_us = now_us;
+                if (pair_changed) {
+                    applied_speed = speed;
+                    applied_fd = fd;
+                    have_applied = true;
+                    stable_run = 1;
+                } else {
+                    ++stable_run;
+                }
             } else {
                 ++stable_run;
             }
@@ -841,9 +903,17 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         observed_fd = fd;
 
         waited_us = ktime::get_microsecond_stamp() - start_us;
-        if (up && lu && stable_run >= kLinkStableSamples) {
-            stable = true;
-            break;
+        const uint32_t need_samples =
+            partner_1000_full ? kLinkStable1000Samples : kLinkStableSamples;
+        if (up && lu && stable_run >= need_samples) {
+            if (partner_1000_full && (speed != 1000 || !fd)) {
+                // 对端支持 1000 而我们还在 10/100：即使同速已经稳定也继续
+                // 等（对端可能几秒后才回 1G）。清零样本，1G 出现后重新数。
+                stable_run = 0;
+            } else {
+                stable = true;
+                break;
+            }
         }
         if (waited_us >= kLinkStableTimeoutUs)
             break;
@@ -856,23 +926,25 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
     link_fd_    = observed_fd;
 
     const unsigned long waited_ms = (unsigned long)(waited_us / 1000u);
+    const char* const partner_tag = partner_1000_full ? "full" : "none";
     if (link_speed_ == 0) {
         log_line(klog::level::INFO,
                  "[e1000e] phy: link state=%s speed=unknown fd=%u waited_ms=%lu "
-                 "(bmsr=0x%04x status=0x%08x)\n",
+                 "partner1000=%s (bmsr=0x%04x status=0x%08x)\n",
                  up ? "up" : "down",
-                 link_fd_ ? 1u : 0u, waited_ms, (unsigned)bmsr, (unsigned)status);
+                 link_fd_ ? 1u : 0u, waited_ms, partner_tag,
+                 (unsigned)bmsr, (unsigned)status);
     } else {
         log_line(klog::level::INFO,
                  "[e1000e] phy: link state=%s speed=%u fd=%u waited_ms=%lu "
-                 "(bmsr=0x%04x status=0x%08x)\n",
+                 "partner1000=%s (bmsr=0x%04x status=0x%08x)\n",
                  up ? "up" : "down",
                  (unsigned)link_speed_, link_fd_ ? 1u : 0u, waited_ms,
-                 (unsigned)bmsr, (unsigned)status);
+                 partner_tag, (unsigned)bmsr, (unsigned)status);
     }
     log_line(klog::level::INFO,
-             "[e1000e] link: stable=%s samples=%u waited_ms=%lu\n",
-             stable ? "yes" : "no", (unsigned)samples, waited_ms);
+             "[e1000e] link: stable=%s samples=%u waited_ms=%lu partner1000=%s\n",
+             stable ? "yes" : "no", (unsigned)samples, waited_ms, partner_tag);
 }
 
 // ════════════════════════════════════════════════════════════════
