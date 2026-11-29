@@ -1531,6 +1531,12 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
     //    PHY→MAC（连坏帧都收不到，见 2026-11-29 第八轮 bisect），所以
     //    `online jumbo` 默认只开这 MAC 侧一组。
     if ((mask & kJumboGrpMacFflt) != 0) {
+        // 2026-11-29 第九轮实测：这一组会让**每一帧**都被 MAC 判成 CRC 错
+        // （数据与长度都对、FCS 也在缓冲里，但 `status` 的 CE 位置起）。
+        // 也就是说 FFLT_DBG bits17:15 改变了 MAC 计算/比对 FCS 的口径。
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: jumbo-mac: 已被证实有害（全帧 CE），"
+                     "仅供取证，不要当产品路径\n");
         const uint32_t fflt = mmio_read32(ctx.regs, regs::FFLT_DBG);
         mmio_write32(ctx.regs, regs::FFLT_DBG,
                      (fflt & ~0x00004000u) | 0x00038000u);
