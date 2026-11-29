@@ -176,6 +176,13 @@ KURD_t rx_body(void*)
     for (uint32_t i = 0; i < nsamp; ++i)
         samples[i] = g_dev->rx_samples()[i];
 
+    // 环指针必须在 **teardown 之前**采样：`rx_teardown()` 会把 RDLEN/RDH/RDT
+    // 零化，之后再读只会看到 0 —— 上一版就是在这里读的，`rdlen=0` 那条证据
+    // 因此是废的（看着像「DMA 没动」，其实只是环已经拆了）。
+    const uint32_t rdh_end   = g_dev->read_reg(e1000e_abi::regs::RDH(0));
+    const uint32_t rdt_end   = g_dev->read_reg(e1000e_abi::regs::RDT(0));
+    const uint32_t rdlen_end = g_dev->read_reg(e1000e_abi::regs::RDLEN(0));
+
     const loc_code_t trc = g_dev->rx_teardown();
     const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
 
@@ -225,11 +232,13 @@ KURD_t rx_body(void*)
              dalgn, drlec, drxerr, dcext, druc, droc, dfcruc);
     // 窗口末的环指针：区分「MAC 交给 DMA 了但描述符没 DD」与「MAC 压根没交」。
     // setup 时是 rdh=0/rdt=depth-1；窗口内只要前进过就说明 DMA 真的动过。
+    // 采样点在 teardown 之前（见上），所以这里的 rdh/rdt/rdlen 是窗口末的
+    // 真实值：rdh 前进过 = DMA 确实动过；rdh 仍在 0 而 crcerrs 在涨 =
+    // 帧在 MAC 里就被丢了，跟描述符环无关。
     job_note(klog::level::INFO,
-             "[e1000e] rx: ring_at_end rdh=%u rdt=%u rdlen=0x%08x\n",
-             (unsigned)g_dev->read_reg(e1000e_abi::regs::RDH(0)),
-             (unsigned)g_dev->read_reg(e1000e_abi::regs::RDT(0)),
-             (unsigned)g_dev->read_reg(e1000e_abi::regs::RDLEN(0)));
+             "[e1000e] rx: ring_at_end rdh=%u rdt=%u rdlen=0x%08x "
+             "(teardown 前采样)\n",
+             (unsigned)rdh_end, (unsigned)rdt_end, (unsigned)rdlen_end);
 
     for (uint32_t i = 0; i < nsamp; ++i) {
         const e1000e_device_v1_t::rx_sample_t& s = samples[i];
