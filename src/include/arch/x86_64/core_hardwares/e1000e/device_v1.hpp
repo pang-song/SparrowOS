@@ -616,8 +616,19 @@ public:
      * 任一步失败：停 EN、零化环寄存器、释放两块内存、`rx_state_t::off`，
      * 返回 `SRC_LOC()`；**不允许**留下「半边建立」的环给下一次猜。
      */
-    loc_code_t rx_setup(uint32_t buf_bytes = rx_default_buffer_bytes);
+    loc_code_t rx_setup(uint32_t buf_bytes = rx_default_buffer_bytes,
+                        bool capture_bad_packets = false);
 
+    /**
+     * `rx_setup(..., capture_bad_packets=true)` —— **D0b1 取证专用**。
+     *
+     * 语义：清 `RCTL.SECRC`、置 `RCTL.SBP`，让 CRC 坏 / 长度坏 / runt 的帧
+     * 照样进描述符环。这样 `rx_sample[]`（length + status + 前 16 B）才能
+     * 把「坏在哪」变成可读的字节，而不是只有一个 `crcerrs` 计数。
+     *
+     * 它不是产品路径：正常收包必须 SECRC=1（坏帧不许进协议栈）。所以这里
+     * 是显式参数而不是隐藏开关，调用点（`e1000e rxbad`）也写明用途。
+     */
     /// 拆 RX 环（幂等）：停 EN → 等 10 ms（在飞 DMA 落地）→ 零化环寄存器并
     /// 回读 → 失引后释放缓冲/环 → `off`。`offline()` 会调用。
     loc_code_t rx_teardown();

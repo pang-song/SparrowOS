@@ -60,6 +60,11 @@ const char* rctl_bsize_name(uint32_t rctl)
 constexpr uint32_t kRxDefaultMs = 3000;
 constexpr uint32_t kRxMaxMs     = 60000;
 
+/// D0b1 取证：`e1000e rxbad` 把一个窗口的 RCTL 放宽（清 SECRC、置 SBP），
+/// 让坏 FCS / 长度坏的帧照样进描述符环，从而能看到**帧本身**（长度 + 前
+/// 16 B）。单实例、单作业，静态位足够；`e1000e rx` 会把它复位成 false。
+bool g_rx_capture_bad = false;
+
 }  // namespace
 
 
@@ -91,8 +96,9 @@ KURD_t rx_body(void*)
     const uint32_t buf = snap.len ? snap.len
                                   : e1000e_device_v1_t::rx_default_buffer_bytes;
 
-    job_note(klog::level::INFO, "[e1000e] rx_body: enter ms=%u buf=%u\n",
-             (unsigned)ms, (unsigned)buf);
+    job_note(klog::level::INFO,
+             "[e1000e] rx_body: enter ms=%u buf=%u capture_bad=%u\n",
+             (unsigned)ms, (unsigned)buf, g_rx_capture_bad ? 1u : 0u);
 
     if (g_dev->phase() != e1000e_device_v1_t::phase_t::tx_ready) {
         job_note(klog::level::ERROR,
@@ -104,7 +110,7 @@ KURD_t rx_body(void*)
         return KURD_t{};
     }
 
-    const loc_code_t src = g_dev->rx_setup(buf);
+    const loc_code_t src = g_dev->rx_setup(buf, g_rx_capture_bad);
     if (src != 0) {
         const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
         job_note(klog::level::ERROR,
@@ -278,10 +284,13 @@ KURD_t rx_body(void*)
 
 /// `e1000e rx <ms>` —— R0 / D0 的裸 RX 验证启动器。
 /// 命令只校验参数并起 worker，立即返回；观测窗口在 worker 里跑。
-KURD_t do_rx(const line_t* line, exec_log_slice& out)
+/// `rx` / `rxbad` 的共同前半段：解析 + 启动作业。`capture_bad` 只改 RCTL 的
+/// 取证口径（见 device_v1.hpp 的 rx_setup 注释），不影响判据结构。
+static KURD_t rx_start(const line_t* line, exec_log_slice& out, bool capture_bad,
+                       const char* name)
 {
     if (g_dev == nullptr) {
-        out.print(klog::level::ERROR, "[e1000e] rx: online first\n");
+        out.print(klog::level::ERROR, "[e1000e] %s: online first\n", name);
         return fail();
     }
 
@@ -289,7 +298,7 @@ KURD_t do_rx(const line_t* line, exec_log_slice& out)
     if (line->token_count >= 3 &&
         (!token_u32(line->tokens[2], kRxMaxMs, &ms) || ms == 0)) {
         out.print(klog::level::ERROR,
-                  "[e1000e] rx: bad ms (1..%u)\n", (unsigned)kRxMaxMs);
+                  "[e1000e] %s: bad ms (1..%u)\n", name, (unsigned)kRxMaxMs);
         return fail();
     }
 
@@ -297,27 +306,41 @@ KURD_t do_rx(const line_t* line, exec_log_slice& out)
     // 只做「一眼能看出拼错」的拒绝，避免把非法尺寸带进作业线程）。
     uint32_t buf = e1000e_device_v1_t::rx_default_buffer_bytes;
     if (line->token_count >= 4 && !token_u32(line->tokens[3], 65536, &buf)) {
-        out.print(klog::level::ERROR, "[e1000e] rx: bad buf\n");
+        out.print(klog::level::ERROR, "[e1000e] %s: bad buf\n", name);
         return fail();
     }
     if (buf != 1024 && buf != 2048 && buf != 4096 && buf != 8192 &&
         buf != 16384) {
         out.print(klog::level::ERROR,
-                  "[e1000e] rx: buf must be 1024/2048/4096/8192/16384\n");
+                  "[e1000e] %s: buf must be 1024/2048/4096/8192/16384\n", name);
         return fail();
     }
 
-    if (refuse_if_job_busy(out, "rx"))
+    if (refuse_if_job_busy(out, name))
         return fail();
+
+    g_rx_capture_bad = capture_bad;
 
     uint32_t id = 0;
     if (!job_launch(job_kind_t::rx, rx_body, buf, ms, &id, out))
         return fail();
 
     out.print(klog::level::INFO,
-              "[e1000e] job: start id=%u kind=rx ms=%u buf=%u\n",
-              (unsigned)id, (unsigned)ms, (unsigned)buf);
+              "[e1000e] job: start id=%u kind=rx ms=%u buf=%u capture_bad=%u\n",
+              (unsigned)id, (unsigned)ms, (unsigned)buf,
+              capture_bad ? 1u : 0u);
     return KURD_t{};
+}
+
+KURD_t do_rx(const line_t* line, exec_log_slice& out)
+{
+    return rx_start(line, out, false, "rx");
+}
+
+/// D0b1 取证：同 `rx`，但清 `RCTL.SECRC` / 置 `RCTL.SBP`，让坏帧也进环。
+KURD_t do_rxbad(const line_t* line, exec_log_slice& out)
+{
+    return rx_start(line, out, true, "rxbad");
 }
 
 

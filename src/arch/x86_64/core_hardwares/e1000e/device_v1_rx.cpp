@@ -180,7 +180,9 @@ loc_code_t e1000e_device_v1_t::rx_addrs_setup()
     return 0;
 }
 
-loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes){
+loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes,
+                                         bool capture_bad_packets)
+{
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
         return SRC_LOC();
     if (rx_.state == rx_state_t::ready)
@@ -260,7 +262,14 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes){
               cbits::rctl::BSEX | kRctlSizeMask |
               cbits::rctl::SECRC | cbits::rctl::MO_3);
     rctl |= cbits::rctl::LPE | cbits::rctl::BAM |
-            cbits::rctl::SECRC | cbits::rctl::RDMTS_HALF | size_bits;
+            cbits::rctl::RDMTS_HALF | size_bits;
+    // D0b1 取证：`capture_bad_packets` 时不置 SECRC（坏 FCS 的帧照样进环），
+    // 并置 SBP 把 runt / 长度坏的帧也存下来。产品路径恒为 SECRC=1 + SBP=0
+    // （上面那次清位已经把 SBP 清掉）。
+    if (capture_bad_packets)
+        rctl |= cbits::rctl::SBP;
+    else
+        rctl |= cbits::rctl::SECRC;
     if (rctl_size_needs_bsex(buf_bytes))
         rctl |= cbits::rctl::BSEX;
 
@@ -300,9 +309,14 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes){
     const bool bsex_ok =
         ((rx_report_.rctl_after & cbits::rctl::BSEX) != 0) ==
         rctl_size_needs_bsex(buf_bytes);
+    const bool secrc_ok =
+        ((rx_report_.rctl_after & cbits::rctl::SECRC) != 0) ==
+        !capture_bad_packets;
+    const bool sbp_ok =
+        ((rx_report_.rctl_after & cbits::rctl::SBP) != 0) == capture_bad_packets;
     const bool ok =
-        (rx_report_.rctl_after & cbits::rctl::EN)    != 0 &&
-        (rx_report_.rctl_after & cbits::rctl::SECRC) != 0 &&
+        (rx_report_.rctl_after & cbits::rctl::EN) != 0 &&
+        secrc_ok && sbp_ok &&
         bsex_ok &&
         (rx_report_.rctl_after & kRctlSizeMask) == size_bits &&
         rx_report_.rdlen_readback == static_cast<uint32_t>(ring_bytes);

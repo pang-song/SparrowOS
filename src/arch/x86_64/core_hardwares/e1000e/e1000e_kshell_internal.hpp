@@ -146,6 +146,7 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery);
 KURD_t do_hello(const line_t* line, exec_log_slice& out);
 KURD_t do_burst(const line_t* line, exec_log_slice& out);
 KURD_t do_rx(const line_t* line, exec_log_slice& out);
+KURD_t do_rxbad(const line_t* line, exec_log_slice& out);
 KURD_t do_status(exec_log_slice& out);
 KURD_t do_jobs(exec_log_slice& out);
 KURD_t do_nvm(const line_t* line, exec_log_slice& out);

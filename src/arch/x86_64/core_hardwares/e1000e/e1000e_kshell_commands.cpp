@@ -103,6 +103,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_burst(line, out);
     if (tok_is(line->tokens[1], "rx"))
         return do_rx(line, out);
+    if (tok_is(line->tokens[1], "rxbad"))
+        return do_rxbad(line, out);
     if (tok_is(line->tokens[1], "status"))
         return do_status(out);
     if (tok_is(line->tokens[1], "jobs"))
@@ -123,7 +125,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
               "(online / offline / phy / phyrd / phywr / tx / txhold / hello / "
-              "burst / rx / status / jobs / regs / nvm / emird)\n");
+              "burst / rx / rxbad / status / jobs / regs / nvm / emird)\n");
     return KURD_t{};
 }
 
@@ -132,7 +134,7 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
      "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
      "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-     "burst <len> <n> | rx [ms] [buf] | status | jobs | regs | "
+     "burst <len> <n> | rx [ms] [buf] | rxbad [ms] [buf] | status | jobs | regs | "
      "nvm <word> [count] | emird <emi_addr>",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
