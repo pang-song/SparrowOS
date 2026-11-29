@@ -55,6 +55,10 @@
     {
       "dest_path": "/scripts/e1000e_rxorder.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rxorder.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rxconfirm.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rxconfirm.txt"
     }
   ]
 }
