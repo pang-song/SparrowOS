@@ -91,7 +91,20 @@ struct family_ops {
      * 失败只告警，不阻断 online（与 Linux `e_dbg` 的 non-fatal 语义一致）；
      * 但巨帧发不出去时要先看这一步的日志。
      */
-    loc_code_t (*jumbo)(phy_ctx& ctx);
+    /**
+     * H4 巨帧 PHY workaround（`e1000_lv_jumbo_workaround_ich8lan(enable)`）。
+     *
+     * `mask` 逐位选择要执行哪几组写 —— D0b1 的实机证据表明这一整块会把
+     * PHY→MAC 的交付口径带偏（每帧短 2 字节、CRC 全错），所以要能**逐组
+     * 开关**做一次启动内的 bisect，而不是每次重烧镜像：
+     *   bit0 = KMRN `CTRL` bit0
+     *   bit1 = `769.23`（CV_SMB）bits11:5 = 0x37
+     *   bit2 = `769.16`（KMRN mode）清 bit13
+     *   bit3 = `776.20` tx_ptr_gap + `776.23`=0xF100
+     * `mask == 0` 表示整块不跑（默认）。KMRN `HD_CTRL` bits11:8=0xB 与
+     * `HV_PM_CTRL` bit10 在 enable/disable 两个分支里取值相同，不作为变量。
+     */
+    loc_code_t (*jumbo)(phy_ctx& ctx, uint32_t mask);
     /**
      * TX 环建立时的 `TIPG` 初始化（H3）。
      *

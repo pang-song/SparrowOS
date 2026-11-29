@@ -1510,8 +1510,17 @@ constexpr uint32_t phy_num(uint32_t offset)
  * 失败只告警不阻断 online：Linux 这里也是 `e_dbg` 级别。巨帧发不出去时
  * 先看这条日志里的步骤号。
  */
-loc_code_t pch_jumbo_tx_config(phy_ctx& ctx)
+/// 巨帧 workaround 的分组位（见 `family_ops::jumbo` 注释）。
+constexpr uint32_t kJumboGrpKmrnCtrl = 1u << 0;
+constexpr uint32_t kJumboGrpCvSmb    = 1u << 1;
+constexpr uint32_t kJumboGrpKmrnMode = 1u << 2;
+constexpr uint32_t kJumboGrpTxFifo   = 1u << 3;
+
+loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
 {
+    if (mask == 0)
+        return 0;                       // 整块不跑（默认口径）
+
     if (ctx.regs == nullptr)
         return SRC_LOC();
 
@@ -1540,13 +1549,15 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx)
         }
     }
 
-    // ② KMRN CTRL：置 BIT(0)
+    // ② KMRN CTRL：置 BIT(0)                    [bit0 组]
     uint16_t data = 0;
     step = 2;
-    if (rc == 0) rc = pch_kmrn_read_locked(ctx, kmrn::CTRL_OFFSET, &data);
-    if (rc == 0)
-        rc = pch_kmrn_write_locked(ctx, kmrn::CTRL_OFFSET,
-                                   static_cast<uint16_t>(data | 0x0001u));
+    if (rc == 0 && (mask & kJumboGrpKmrnCtrl) != 0) {
+        rc = pch_kmrn_read_locked(ctx, kmrn::CTRL_OFFSET, &data);
+        if (rc == 0)
+            rc = pch_kmrn_write_locked(ctx, kmrn::CTRL_OFFSET,
+                                       static_cast<uint16_t>(data | 0x0001u));
+    }
 
     // ③ KMRN HD_CTRL：bits 11:8 = 0xB
     step = 3;
@@ -1556,43 +1567,47 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx)
                                    static_cast<uint16_t>((data & ~0x0F00u) |
                                                          0x0B00u));
 
-    // ④ PHY 769.23（CV_SMB_CTRL）：bits 11:5 = 0x37
+    // ④ PHY 769.23（CV_SMB_CTRL）：bits 11:5 = 0x37        [bit1 组]
     step = 4;
-    if (rc == 0)
+    if (rc == 0 && (mask & kJumboGrpCvSmb) != 0) {
         rc = pch_read_locked(ctx, phy_page(jumbo::CV_SMB_CFG),
                              phy_num(jumbo::CV_SMB_CFG), &data);
-    if (rc == 0)
-        rc = pch_write_locked(ctx, phy_page(jumbo::CV_SMB_CFG),
-                              phy_num(jumbo::CV_SMB_CFG),
-                              static_cast<uint16_t>((data & ~jumbo::CV_SMB_CFG_MASK) |
-                                                    jumbo::CV_SMB_CFG_VALUE));
+        if (rc == 0)
+            rc = pch_write_locked(ctx, phy_page(jumbo::CV_SMB_CFG),
+                                  phy_num(jumbo::CV_SMB_CFG),
+                                  static_cast<uint16_t>(
+                                      (data & ~jumbo::CV_SMB_CFG_MASK) |
+                                      jumbo::CV_SMB_CFG_VALUE));
+    }
 
-    // ⑤ PHY 769.16（KMRN_MODE_CTRL）：清 BIT(13)
+    // ⑤ PHY 769.16（KMRN_MODE_CTRL）：清 BIT(13)           [bit2 组]
     step = 5;
-    if (rc == 0)
+    if (rc == 0 && (mask & kJumboGrpKmrnMode) != 0) {
         rc = pch_read_locked(ctx, phy_page(hv::KMRN_MODE_CTRL),
                              phy_num(hv::KMRN_MODE_CTRL), &data);
-    if (rc == 0)
-        rc = pch_write_locked(ctx, phy_page(hv::KMRN_MODE_CTRL),
-                              phy_num(hv::KMRN_MODE_CTRL),
-                              static_cast<uint16_t>(data &
-                                                    ~jumbo::KMRN_MODE_BIT13));
+        if (rc == 0)
+            rc = pch_write_locked(ctx, phy_page(hv::KMRN_MODE_CTRL),
+                                  phy_num(hv::KMRN_MODE_CTRL),
+                                  static_cast<uint16_t>(data &
+                                                        ~jumbo::KMRN_MODE_BIT13));
+    }
 
-    // ⑥ PHY 776.20：Tx FIFO 读写指针间隙 = 0x1F
+    // ⑥ PHY 776.20：Tx FIFO 读写指针间隙 = 0x1F           [bit3 组]
     step = 6;
-    if (rc == 0)
+    if (rc == 0 && (mask & kJumboGrpTxFifo) != 0) {
         rc = pch_read_locked(ctx, phy_page(jumbo::TX_FIFO_PTR_GAP),
                              phy_num(jumbo::TX_FIFO_PTR_GAP), &data);
-    if (rc == 0)
-        rc = pch_write_locked(ctx, phy_page(jumbo::TX_FIFO_PTR_GAP),
-                              phy_num(jumbo::TX_FIFO_PTR_GAP),
-                              static_cast<uint16_t>((data &
-                                                     ~jumbo::TX_PTR_GAP_MASK) |
-                                                    jumbo::TX_PTR_GAP_VALUE));
+        if (rc == 0)
+            rc = pch_write_locked(ctx, phy_page(jumbo::TX_FIFO_PTR_GAP),
+                                  phy_num(jumbo::TX_FIFO_PTR_GAP),
+                                  static_cast<uint16_t>(
+                                      (data & ~jumbo::TX_PTR_GAP_MASK) |
+                                      jumbo::TX_PTR_GAP_VALUE));
+    }
 
-    // ⑦ PHY 776.23：固定值 0xF100
+    // ⑦ PHY 776.23：固定值 0xF100                        [bit3 组]
     step = 7;
-    if (rc == 0)
+    if (rc == 0 && (mask & kJumboGrpTxFifo) != 0)
         rc = pch_write_locked(ctx, phy_page(jumbo::TX_CFG),
                               phy_num(jumbo::TX_CFG), jumbo::TX_CFG_VALUE);
 
@@ -1617,7 +1632,8 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx)
 
     if (rc == 0)
         klog::printk(klog::level::INFO,
-                     "[e1000e] pch: jumbo-tx ok (tx_ptr_gap=0x%02x)\n",
+                     "[e1000e] pch: jumbo-tx ok (mask=0x%x tx_ptr_gap=0x%02x)\n",
+                     (unsigned)mask,
                      (unsigned)(jumbo::TX_PTR_GAP_VALUE >> 2));
     else
         klog::printk(klog::level::WARNING,

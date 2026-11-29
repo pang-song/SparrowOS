@@ -146,6 +146,11 @@ KURD_t rx_body(void*)
                  (unsigned)e1000e_device_v1_t::rx_desc_count,
                  (unsigned)r.buffer_bytes);
         job_note(klog::level::INFO,
+                 "[e1000e] rx_d0: buf_pa=0x%llx ring0.buffer_addr=0x%llx %s\n",
+                 (unsigned long long)r.buf_pa_at_setup,
+                 (unsigned long long)r.ring0_buf_addr,
+                 (r.buf_pa_at_setup == r.ring0_buf_addr) ? "match" : "MISMATCH");
+        job_note(klog::level::INFO,
                  "[e1000e] rx_d0: hw_at_setup gprc=%u mpc=%u rnbc=%u "
                  "crcerrs=%u ruc=%u roc=%u\n",
                  (unsigned)r.at_setup.gprc, (unsigned)r.at_setup.mpc,

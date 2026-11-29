@@ -352,8 +352,17 @@ public:
      *
      * `e1000e online jumbo` 可显式打开，留给后续逐条 bisect。
      */
-    void set_jumbo_phy(bool enable) { jumbo_phy_enable_ = enable; }
-    bool jumbo_phy_enabled() const { return jumbo_phy_enable_; }
+    void set_jumbo_phy(bool enable)
+    {
+        jumbo_phy_mask_ = enable ? kJumboMaskAll : 0u;
+    }
+    bool jumbo_phy_enabled() const { return jumbo_phy_mask_ != 0; }
+
+    /// 逐组开关（D0b1 bisect）：bit0 KMRN CTRL / bit1 769.23 /
+    /// bit2 769.16 / bit3 776.20+776.23。0 = 整块不跑（默认）。
+    void set_jumbo_phy_mask(uint32_t mask) { jumbo_phy_mask_ = mask; }
+    uint32_t jumbo_phy_mask() const { return jumbo_phy_mask_; }
+    static constexpr uint32_t kJumboMaskAll = 0xFu;
 
 
     // ── 数据面（本跳唯一目标）─────────────────────────────────────
@@ -616,6 +625,11 @@ public:
         uint32_t rdt_at_setup;
         uint32_t rfctl_after;      ///< EXTEN 是否站住
         uint32_t pba;              ///< RX FIFO 分配（巨帧判读用）
+        /// D0b1 自证：描述符里写的第一个 buffer 地址 vs 我们实际分配的 buf_pa。
+        /// 两者必须相等；不等就说明「硬件把帧写进了别的地方」
+        /// （实机第二窗口读到金丝雀 0xA5 时靠这两格定位）。
+        uint64_t buf_pa_at_setup;
+        uint64_t ring0_buf_addr;
         rx_hw_stats_t at_setup;    ///< 建环时的硬件计数快照
         rx_hw_stats_t at_teardown; ///< 拆环时的快照（delta 由 kshell 算）
     };
@@ -990,8 +1004,9 @@ private:
     rx_stats_t     rx_stats_;
     rx_report_t    rx_report_;
     rx_sample_t    rx_samples_[rx_sample_capacity];
-    /// 见 `set_jumbo_phy()`：只在本次 online 的 `phy_bringup()` 里生效。
-    /// 默认 false —— H4 enable 分支在本机硅片上会把 RX 弄坏（实机 A/B 证据）。
-    bool           jumbo_phy_enable_ = false;
+    /// 见 `set_jumbo_phy()` / `set_jumbo_phy_mask()`：只在本次 online 的
+    /// `phy_bringup()` 里生效。默认 0 = 整块不跑 —— H4 enable 分支在本机
+    /// 硅片上会把 RX 弄坏（实机 A/B 证据）。
+    uint32_t       jumbo_phy_mask_ = 0;
     uint32_t       rx_sample_count_;   ///< 已填的取样条数（≤ 容量）
 };

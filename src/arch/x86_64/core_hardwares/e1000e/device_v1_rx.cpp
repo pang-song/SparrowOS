@@ -243,6 +243,9 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes,
         ring[i].read.reserved = 0;
     }
 
+    rx_report_.buf_pa_at_setup = buf_pa;
+    rx_report_.ring0_buf_addr  = ring[0].read.buffer_addr;
+
     // 计数/取样按「本次 arm→disarm 一个周期」重置（草案 §5.3）。
     __builtin_memset(&rx_stats_, 0, sizeof rx_stats_);
     rx_stats_.min_len = ~0u;

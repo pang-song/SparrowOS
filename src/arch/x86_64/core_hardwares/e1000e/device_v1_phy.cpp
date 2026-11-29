@@ -391,16 +391,18 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
     //
     // 失败只告警（Linux 同）。`set_jumbo_phy(false)`（= `online nojumbo`）
     // 可以整块跳过，用来 A/B 它到底有没有副作用。
-    if (jumbo_phy_enable_ && mtu_bytes > 1500 && ops.jumbo != nullptr) {
+    if (jumbo_phy_mask_ != 0 && mtu_bytes > 1500 && ops.jumbo != nullptr) {
         log_line(klog::level::INFO,
-                 "[e1000e] phy: jumbo begin (mtu=%u max_frame=%u, after link)\n",
-                 (unsigned)mtu_bytes, (unsigned)max_frame_bytes);
-        if (ops.jumbo(ctx) != 0)
+                 "[e1000e] phy: jumbo begin (mtu=%u max_frame=%u, after link, "
+                 "mask=0x%x)\n",
+                 (unsigned)mtu_bytes, (unsigned)max_frame_bytes,
+                 (unsigned)jumbo_phy_mask_);
+        if (ops.jumbo(ctx, jumbo_phy_mask_) != 0)
             log_line(klog::level::WARNING,
                      "[e1000e] phy: jumbo workaround warn\n");
         else
             log_line(klog::level::INFO, "[e1000e] phy: jumbo ok\n");
-    } else if (!jumbo_phy_enable_) {
+    } else if (jumbo_phy_mask_ == 0) {
         log_line(klog::level::INFO,
                  "[e1000e] phy: jumbo SKIPPED (默认关；enable 分支在本机硅片上"
                  "会把 RX 弄坏，mtu=%u；需要时用 `e1000e online jumbo`)\n",
