@@ -13,7 +13,7 @@
  * ---------------------------
  *   82574 与 I219（PCH）的 `online()` 骨架相同，差异集中在 6 个 PHY 动作：
  *   分页读写 / prepare / reset / copper_setup / link_up。把差异收进 `family_ops`
- *   之后，`device_v1.cpp` 的骨架里**不出现任何 `if (pch)` / 设备 ID 判断**；
+ *   之后，`device_v1_*.cpp` 的骨架里**不出现任何 `if (pch)` / 设备 ID 判断**；
  *   家族判断只在 `e1000e_device_v1_t::profile_for()` 一处。
  *
  * 纪律
@@ -29,7 +29,7 @@
  * 家族注册
  * --------
  *   每个 `family_*.cpp` 暴露一个 `family_xxx_lookup(device_id)`；
- *   `device_v1.cpp::profile_for()` 依次询问。H1 只有 82574 一份，
+ *   `device_v1_lifecycle.cpp::profile_for()` 依次询问。H1 只有 82574 一份，
  *   H2 增加 `family_pch_lookup()`，共用层不动。
  */
 #include <stdint.h>

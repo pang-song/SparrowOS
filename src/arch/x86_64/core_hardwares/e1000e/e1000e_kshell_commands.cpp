@@ -1,7 +1,7 @@
 /**
  * e1000e_kshell_commands.cpp — kshell `e1000e` 命令面（第一跳：TX 闭环）
  *
- * 本文件只做编排与输出，不含任何寄存器时序（时序归 device_v1.cpp）。
+ * 本文件只做编排与输出，不含任何寄存器时序（时序归 device_v1_*.cpp）。
  * 子命令：
  *   e1000e online [BDF]   定位 → 静默 → TX 环就绪（对象只构造一次，之后复用）
  *                         省略 BDF 时按 class 02/00 + vendor Intel 自动定位，
@@ -77,7 +77,7 @@ namespace regs = e1000e_abi::regs;
 namespace cbits = e1000e_abi::bits;
 
 // IEEE 802.3 clause 22 位（Linux e1000e phy.h：BMCR_PDOWN / BMSR_LSTATUS）。
-// 只用于 `e1000e phy` 的行内解码；寄存器访问在 device_v1.cpp。
+// 只用于 `e1000e phy` 的行内解码；寄存器访问在 device_v1_mmio.cpp / device_v1_phy.cpp。
 constexpr uint16_t kBmcrPdown   = 0x0800;
 constexpr uint16_t kBmsrLstatus = 0x0004;
 
@@ -417,7 +417,7 @@ constexpr uint32_t kHelloMaxCycles     = 8;
 
 // ── H3.1 压测参数（计划 §3 H3.1 §4.2）──────────────────────────────
 // 这些是**命令参数边界与日志节流**，不是硬件契约：
-//   · 硬件契约（`tx_free_slots >= descs_count`）由 device_v1.cpp 执行；
+//   · 硬件契约（`tx_free_slots >= descs_count`）由 device_v1_tx.cpp 执行；
 //   · 块大小一律现场由 `tx_free_slots()` 决定，**不在这里写死**。
 constexpr uint32_t kBurstDefaultLen     = 64;
 constexpr uint32_t kBurstDefaultN       = 1000;
@@ -1421,7 +1421,7 @@ KURD_t hello_body(void*)
  * 压的是**环回收**而不是 PHY：槽位泄漏、handle generation 的 ABA、批尾 DD
  * 在高批量下是否漏唤醒。
  *
- * 分块契约（设计方口径，与 device_v1.cpp 的准入判据同口径）：
+ * 分块契约（设计方口径，与 device_v1_tx.cpp 的准入判据同口径）：
  * ```
  * 剩余 = n
  * while 剩余 > 0:

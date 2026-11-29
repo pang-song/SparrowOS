@@ -5,7 +5,7 @@
  * ----
  *   · 这里只有「两个家族一字不差」的那部分：MDIC 握手、BMCR 上电、PHY ID；
  *   · 分页 / 复位 / 自协商属于家族（`family_*.cpp`），本文件不认设备 ID；
- *   · 本文件不写日志——失败点由调用方（`device_v1.cpp::phy_bringup`）记录，
+ *   · 本文件不写日志——失败点由调用方（`device_v1_phy.cpp::phy_bringup`）记录，
  *     这样日志顺序与「哪一步失败」严格对应。
  *
  * MDIC 判据（Linux `phy.c:129` `e1000e_read_phy_reg_mdic`）
