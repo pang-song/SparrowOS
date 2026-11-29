@@ -405,7 +405,17 @@ KURD_t do_phywr(const line_t* line, exec_log_slice& out)
  * 复位**，其余位必须原样保留。用 `phywr` 得先 `phyrd` 一次再人工拼值，
  * 脚本化会变成「读一次、写一次」两次命令，中间还可能被 `online` 打断。
  *
- * 语义：new = (old | or_mask) & and_mask。
+ * 语义：**new = (old | or_mask) & and_mask**（先 or 再 and）。
+ *
+ * ⚠ 这个次序意味着「把某字段强制设成 X」做不到：`and_mask` 会在 or 之后
+ * 把那些位再清掉。2026-11-29 的实测就栽在这里 —— `phymod 770 21 0x0a00
+ * 0xf03f` 本意是把 K1 exit timeout 设回 0x28，实际写成了 0（bits 11:6 全清），
+ * 结果 RX 直接全死（frames=0、gprc=0）。要强制字段值请分两步，或改成
+ * `(old & and_mask) | (or_mask & ~and_mask)` 语义的新命令。
+ *
+ * 顺带记下那次实测的结论：`770.21` bits11:6（K1 exit timeout）= 0 会让
+ * I219 的 in-band 通路完全不工作 —— 该字段是 RX 存活的硬依赖，
+ * 不是「越小越快」。
  * 用途仅限取证/实验（与 `phywr` 同级风险，命令表标 DANGEROUS）。
  */
 KURD_t do_phymod(const line_t* line, exec_log_slice& out)
