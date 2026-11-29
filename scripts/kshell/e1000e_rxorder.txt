@@ -1,0 +1,67 @@
+# /scripts/e1000e_rxorder.txt —— D0b1 取证：巨帧 PHY workaround 的位置 / 有无
+#
+# 定位：一次性取证脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── 上一轮拿到了什么（kshell_log_SVADVJQSGN6MRYHS0HDY）────────────
+# 第一次看到帧，而且形状非常干净：
+#   hdr = ff ff ff ff ff ff | 30 d0 42 34 de a5 | 88 b5 | 52 58   ← 内容完好
+#   len = 62 / 1516 / 3090                                        ← 每帧短 2 B
+#   status = 0x01000003（CE=CRC 错，全部帧）/ 0x81000003（+RXE）
+#   SECRC=0 时长度应含 FCS（B=60→64，L=1514→1518），实得 62 / 1516。
+#
+# 结论：帧到了，字节没错位，但**每帧比线上短 2 字节** ⇒ CRC 必然全错
+# ⇒ `gprc=0`。这是 PHY→MAC 的交付口径问题。我们自己动过、且属于这一层的
+# 只有 H4 巨帧 workaround（769.16 / 769.23 / 776.20 / 776.23 / KMRN）。
+# 而 Linux 在同机上是 MTU 1500（走 disable 分支）且收包干净 —— 这就是 A/B 的理由。
+#
+# ── 本脚本三段（一次启动跑完，三段互相独立）────────────────────────
+#   A. `online`（默认，巨帧块已挪到 link up 之后）+ `rx` 产品口径
+#      → 判：frames>0 且 crcerrs 明显下降 = 位置是根因；
+#   B. `offline` + `online nojumbo`（整块跳过）+ `rx` 产品口径
+#      → 判：frames>0 = 这块 workaround 本身有害（不管顺序）；
+#         A、B 都 0 帧 = 两件事都不是，回到字节层面看 C。
+#   C. `rxbad 3000`（SECRC=0 + SBP=1，坏帧也进环）+ 前/后字节
+#      → 看 64 B 头部与 16 B 尾部，回答「少的 2 字节在头还是在尾」。
+#
+# 判读锚点（每一段都看这一行）：
+#   rx: done buf=16384 frames=N bytes=M min=.. max=..
+#   产品口径（SECRC=1）下 CRC 坏的帧会被丢，所以 frames 就是「干净帧」数。
+#   只要有一段 frames>0，「每帧短 2 B」的病因就锁定了。
+
+log status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# A. 默认 online（jumbo 块在 link up 之后）+ 产品口径 RX
+#    该看：`phy: jumbo begin (... after link)` / `jumbo ok`
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e online
+e1000e status
+e1000e rx 2500
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# B. 跳过巨帧 PHY workaround（= Linux 在 MTU 1500 下的行为）
+#    该看：`online_body: enter jumbo_phy=0` / `phy: jumbo SKIPPED`
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online nojumbo
+e1000e status
+e1000e rx 2500
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# C. 字节层：坏帧也进环（沿用 B 段的 nojumbo 状态）
+#    看 rx_sample 的 len / hdr[00..63] / tail[]。
+# ════════════════════════════════════════════════════════════════
+e1000e rxbad 3000
+e1000e status
+
+kglog
+log flush
