@@ -616,6 +616,24 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 >   我们此前只定义常量、一次没写）。这两条是**唯一剩下的结构性差异**，
 >   见 c2ce23b（并前置 d987a1f：全芯片复位会清掉 RAR0，所以先补
 >   NVM→RAR0 的编程）。
+>
+>   **⚠ 全芯片复位的第一版把整机写死了（2026-11-29，三份日志
+>   `KSEVATJ…` / `Z43VT1…` / `H8CC4T…`，100% 复现）**：`online: started`
+>   之后一行日志都没有，整机不再调度（i8042 的 LED worker 停摆，大写锁定灯
+>   不再响应）。根因两处叠加，都在 Linux 的同一段代码上：
+>   ① 复位写 `CTRL = ctrl | PHY_RST | RST` 之后紧接着 `e1e_flush`（读 STATUS）
+>      —— Linux 在这一行的注释是 `/* cannot issue a flush here because it
+>      hangs the hardware */`，复位期间发起的 MMIO 读等不到 PCIe completion；
+>   ② 同一段的等待误用 `kthread_sleep(20)`，而它吃**微秒** —— 20 µs 而不是
+>      Linux 的 `msleep(20)`，于是 ① 的读正好落在复位刚写下的瞬间。
+>   修法（0d8c4a6）：复位写之后只 `wait_ms(20)`、期间一次寄存器都不碰；
+>   不回读 CTRL、不调 `pch_swflag_release()`（它要读 EXTCNF_CTRL）、不做
+>   300 µs settle 忙等 —— 让第一次读数落在 ≈30 ms（get_cfg_done 的 mdelay(10)
+>   之后），与 Linux 一致。
+>
+>   **教训（写进判据）**：凡是「写一个会触发硬件复位/重配置的寄存器」，其后的
+>   第一次 MMIO 读必须按 Linux 的 flush 注释单独审一遍；`kthread_sleep` 的单位
+>   是微秒，毫秒常量必须过 `wait_ms()`。
 
 判据（D0b1 通过 = 三项全过）：
 
