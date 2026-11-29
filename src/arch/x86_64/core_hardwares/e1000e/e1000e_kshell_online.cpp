@@ -36,11 +36,17 @@ loc_code_t probe_in_job()
     return rc;
 }
 
+/// `e1000e online nojumbo` 的开关（单实例、单作业，静态位足够）。
+/// 由 `do_online` 在启动作业前置位，`online_body` 在作业线程里应用到设备对象。
+static bool g_jumbo_phy_enable = true;
+
 KURD_t online_body(void*)
 {
     const job_snapshot_t snap = job_snapshot();
 
-    job_note(klog::level::INFO, "[e1000e] online_body: enter\n");
+    g_dev->set_jumbo_phy(g_jumbo_phy_enable);
+    job_note(klog::level::INFO, "[e1000e] online_body: enter jumbo_phy=%u\n",
+             g_jumbo_phy_enable ? 1u : 0u);
     const loc_code_t rc = probe_in_job();
 
     if (rc != 0) {
@@ -70,8 +76,22 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "online"))
         return fail();
 
+    // 可选 `nojumbo`：跳过 H4 巨帧 PHY workaround（D0b1 的 A/B 开关）。
+    // 位置任意：先扫一遍余下 token，命中就从解析里摘掉。
+    bool nojumbo = false;
+    const token_t* argv[8] = {};
+    uint32_t argc = 0;
+    for (uint32_t i = 0; i < line->token_count && argc < 8; ++i) {
+        if (i == 2 && tok_is(line->tokens[i], "nojumbo")) {
+            nojumbo = true;
+            continue;
+        }
+        argv[argc++] = &line->tokens[i];
+    }
+    const uint32_t eff_count = argc;
+
     pcie_cfg::bdf_t bdf{};
-    if (line->token_count < 3) {
+    if (eff_count < 3) {
         // 省略 BDF = 自动定位（CI 82574L / 实体机 I219 共用脚本）。
         auto_locate_ctx ctx{};
         pcie_cfg::enumerate(auto_locate_cb, &ctx);
@@ -91,7 +111,7 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
                   "[e1000e] auto-locate: bdf=%04x:%02x:%02x.%x\n",
                   (unsigned)bdf.seg, (unsigned)bdf.bus,
                   (unsigned)bdf.dev, (unsigned)bdf.func);
-    } else if (!parse_bdf(line->tokens[2], &bdf)) {
+    } else if (!parse_bdf(*argv[2], &bdf)) {
         out.print(klog::level::ERROR, "[e1000e] bad BDF (expect bb:dd.f)\n");
         return fail();
     }
@@ -107,14 +127,17 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
         g_bdf = bdf;
     }
 
+    g_jumbo_phy_enable = !nojumbo;
+
     uint32_t id = 0;
     if (!job_launch(job_kind_t::online, online_body, 0, 0, &id, out))
         return fail();
 
     out.print(klog::level::INFO,
-              "[e1000e] job: start id=%u kind=online bdf=%04x:%02x:%02x.%x\n",
+              "[e1000e] job: start id=%u kind=online bdf=%04x:%02x:%02x.%x "
+              "jumbo_phy=%u\n",
               (unsigned)id, (unsigned)bdf.seg, (unsigned)bdf.bus,
-              (unsigned)bdf.dev, (unsigned)bdf.func);
+              (unsigned)bdf.dev, (unsigned)bdf.func, nojumbo ? 0u : 1u);
     out.print(klog::level::INFO,
               "[e1000e] online: started (probe runs in the job thread; "
               "`e1000e status` collects its log)\n");

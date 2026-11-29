@@ -387,6 +387,16 @@ uint32_t e1000e_device_v1_t::rx_service(uint32_t max_frames)
                                 ? uint32_t(len) : uint32_t(sizeof(s.hdr));
             for (uint32_t i = 0; i < copy; ++i)
                 s.hdr[i] = frame[i];
+            // 尾 16 B：短帧（<= 64）直接从头拷，长帧取尾部 —— 判「少的字节
+            // 在头还是在尾」只能靠它。
+            for (uint32_t i = 0; i < sizeof(s.tail); ++i) {
+                s.tail[i] = 0;
+                if (len <= sizeof(s.hdr)) {
+                    s.tail[i] = s.hdr[i];
+                } else if (i < len) {
+                    s.tail[i] = frame[len - sizeof(s.tail) + i];
+                }
+            }
         }
 
         // 交还顺序不能反：**先清 DD**，再把 RDT 推过这一格。否则硬件会认为

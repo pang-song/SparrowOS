@@ -331,6 +331,20 @@ public:
     /// PHY 段日志落点（H1）：nullptr = 落 klog 持久环；kshell 传命令输出切片。
     void set_log_sink(const e1000e_log_sink& sink) { log_sink_ = sink; }
 
+    /**
+     * H4 巨帧 PHY workaround 的开关（默认开）。
+     *
+     * 为什么要有：Linux 的 `e1000_lv_jumbo_workaround_ich8lan()` 只在
+     * `mtu > 1500` 时走 enable 分支，而 enable 分支会改 Kumeran 侧的
+     * `769.16` / `769.23` / `776.20` / `776.23`。同一台机器上 Linux 侧
+     * 是以 MTU 1500 跑的（走 **disable** 分支）且收包干净 —— 所以「这块
+     * workaround 到底有没有把 RX 弄坏」必须能用一条命令 A/B 掉，而不是靠
+     * 读代码猜。`e1000e online nojumbo` 就是那条命令（一次 online 内有效）。
+     */
+    void set_jumbo_phy(bool enable) { jumbo_phy_enable_ = enable; }
+    bool jumbo_phy_enabled() const { return jumbo_phy_enable_; }
+
+
     // ── 数据面（本跳唯一目标）─────────────────────────────────────
     /**
      * 按 `desc_arr[0..descs_count-1]` 的顺序把 N 帧从前到后倾倒到 TX 环，
@@ -546,7 +560,17 @@ public:
         uint16_t desc_idx;
         uint16_t length;
         uint32_t status_error;
-        uint8_t  hdr[16];        ///< 帧前 16 B（长度不足 16 时余下为 0）
+        /// 帧前 64 B（长度不足 64 时余下为 0）。
+        ///
+        /// 16 B 只能在 D0 早期判「有没有帧」；D0b1 要判的是**字节对不对**，
+        /// 16 B 刚好只到 EtherType，看不到 payload 里的 `payload_len` / `seq`
+        /// 这些能自证的字段。62 B 的广播帧整帧都能装进 64 B。
+        uint8_t  hdr[64];
+        /// 帧尾 16 B（`length <= 64` 时与 hdr 重叠，打印时标出来）。
+        ///
+        /// 用来回答「少的字节在头还是在尾」：D0b1 实机发现每帧比线上短 2 B，
+        /// 只看头部无法判断是尾部被截还是中间被插入/吞掉。
+        uint8_t  tail[16];
     };
 
     /// 硬件统计快照（`R/clr` 寄存器只能靠前后两读做差，不能写清）。
@@ -951,5 +975,7 @@ private:
     rx_stats_t     rx_stats_;
     rx_report_t    rx_report_;
     rx_sample_t    rx_samples_[rx_sample_capacity];
+    /// 见 `set_jumbo_phy()`：只在本次 online 的 `phy_bringup()` 里生效。
+    bool           jumbo_phy_enable_ = true;
     uint32_t       rx_sample_count_;   ///< 已填的取样条数（≤ 容量）
 };

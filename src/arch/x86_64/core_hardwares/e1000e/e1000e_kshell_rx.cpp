@@ -246,17 +246,34 @@ KURD_t rx_body(void*)
              "(teardown 前采样)\n",
              (unsigned)rdh_end, (unsigned)rdt_end, (unsigned)rdlen_end);
 
+    // D0b1：每个样本打印**前 64 B**（4 行）+ **尾 16 B**（1 行）。
+    // 16 B 只够看到 EtherType；要判「字节对不对」必须看到 payload 里的
+    // 自证字段（payload_len / seq），要判「少的字节在头还是在尾」必须看尾。
     for (uint32_t i = 0; i < nsamp; ++i) {
         const e1000e_device_v1_t::rx_sample_t& s = samples[i];
         job_note(klog::level::INFO,
                  "[e1000e] rx_sample[%u]: idx=%u len=%u status=0x%08x "
-                 "hdr=%02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x "
-                 "%02x %02x %02x %02x %02x %02x\n",
+                 "(hdr=前 64 B，tail=后 16 B)\n",
                  (unsigned)i, (unsigned)s.desc_idx, (unsigned)s.length,
-                 (unsigned)s.status_error,
-                 s.hdr[0], s.hdr[1], s.hdr[2], s.hdr[3], s.hdr[4], s.hdr[5],
-                 s.hdr[6], s.hdr[7], s.hdr[8], s.hdr[9], s.hdr[10], s.hdr[11],
-                 s.hdr[12], s.hdr[13], s.hdr[14], s.hdr[15]);
+                 (unsigned)s.status_error);
+        for (uint32_t row = 0; row < 4; ++row) {
+            const uint32_t b = row * 16;
+            job_note(klog::level::INFO,
+                     "[e1000e]   hdr[%02u] %02x %02x %02x %02x %02x %02x "
+                     "%02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                     (unsigned)b,
+                     s.hdr[b + 0], s.hdr[b + 1], s.hdr[b + 2], s.hdr[b + 3],
+                     s.hdr[b + 4], s.hdr[b + 5], s.hdr[b + 6], s.hdr[b + 7],
+                     s.hdr[b + 8], s.hdr[b + 9], s.hdr[b + 10], s.hdr[b + 11],
+                     s.hdr[b + 12], s.hdr[b + 13], s.hdr[b + 14], s.hdr[b + 15]);
+        }
+        job_note(klog::level::INFO,
+                 "[e1000e]   tail    %02x %02x %02x %02x %02x %02x %02x %02x"
+                 " | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                 s.tail[0], s.tail[1], s.tail[2], s.tail[3],
+                 s.tail[4], s.tail[5], s.tail[6], s.tail[7],
+                 s.tail[8], s.tail[9], s.tail[10], s.tail[11],
+                 s.tail[12], s.tail[13], s.tail[14], s.tail[15]);
     }
 
     if (trc != 0) {

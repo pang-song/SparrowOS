@@ -371,27 +371,40 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
         log_line(klog::level::INFO, "[e1000e] phy: autoneg started\n");
     }
 
-    // ⑥ H4：巨帧家族 workaround（PCH 必做；82574 的 jumbo 是 nullptr）。
-    // Linux 在 `e1000e_reset` 的 `e1000_setup_rctl` 里调用
-    // `e1000_lv_jumbo_workaround_ich8lan(hw, mtu > 1500)`，位置在
-    // `setup_link` 之后、链路检查之前。这里同样放在 observe_link 之前：
-    // 该 workaround 会短暂关/开 PHY Rx 路径，若放到链路稳定之后，任何
-    // 由此引起的掉链都不会再被 link_up 重新应用。我们的 MTU 是编译期
-    // 默认 9000，所以恒走 enable 分支；失败只告警（Linux 同）。
-    if (mtu_bytes > 1500 && ops.jumbo != nullptr) {
+    // ⑥ 链路只观测，**不作为成败**（计划 §0.3）：observe_link 内部做
+    // 100 ms × 20 s 的有界轮询，等 autoneg 落定（或超时记 down）。
+    observe_link(ctx);
+
+    // ⑦ H4：巨帧家族 workaround（PCH 必做；82574 的 jumbo 是 nullptr）。
+    //
+    // **位置改了（D0b1 第五轮，2026-11-29）**：原来放在 ⑥ 自协商之前，
+    // 理由是「它会短暂关/开 PHY Rx 路径」。对拍 Linux 才发现顺序是反的 ——
+    // Linux 在 `e1000_configure()`（`e1000_setup_rctl` 里）调用
+    // `e1000_lv_jumbo_workaround_ich8lan(hw, mtu > 1500)`，而
+    // `e1000_configure()` 发生在 `e1000e_reset()` 的 `setup_link`（链路已 up）
+    // **之后**。它改的是 Kumeran 侧的 `769.16` / `769.23` / `776.20` / `776.23`，
+    // 在链路训练之前写这些，可能把 PHY→MAC 这一侧留在训练不完整的状态。
+    //
+    // 实机证据指向这里：每帧内容完好（dst/src/EtherType 全对）却**比线上
+    // 短 2 B**、CRC 全错、巨帧被截到 ~3 KB。这与「PHY→MAC 交付口径差 2 字节」
+    // 完全一致，而这四个寄存器正是决定该口径的一组。
+    //
+    // 失败只告警（Linux 同）。`set_jumbo_phy(false)`（= `online nojumbo`）
+    // 可以整块跳过，用来 A/B 它到底有没有副作用。
+    if (jumbo_phy_enable_ && mtu_bytes > 1500 && ops.jumbo != nullptr) {
         log_line(klog::level::INFO,
-                 "[e1000e] phy: jumbo begin (mtu=%u max_frame=%u)\n",
+                 "[e1000e] phy: jumbo begin (mtu=%u max_frame=%u, after link)\n",
                  (unsigned)mtu_bytes, (unsigned)max_frame_bytes);
         if (ops.jumbo(ctx) != 0)
             log_line(klog::level::WARNING,
                      "[e1000e] phy: jumbo workaround warn\n");
         else
             log_line(klog::level::INFO, "[e1000e] phy: jumbo ok\n");
+    } else if (!jumbo_phy_enable_) {
+        log_line(klog::level::INFO,
+                 "[e1000e] phy: jumbo SKIPPED (nojumbo; mtu=%u)\n",
+                 (unsigned)mtu_bytes);
     }
-
-    // ⑦ 链路只观测，**不作为成败**（计划 §0.3）：observe_link 内部做
-    // 100 ms × 20 s 的有界轮询，等 autoneg 落定（或超时记 down）。
-    observe_link(ctx);
 
     phase_ = phase_t::phy_ready;
     return 0;
