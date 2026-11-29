@@ -748,6 +748,34 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 >   `776.23`），`e1000e online jumbo=<mask>` 逐组打开，一次启动跑完
 >   1/2/4/8 四个窗口即可定位元凶
 >   （`scripts/kshell/e1000e_jumbo_bisect.txt`）。
+>
+>   **bisect 结果（2026-11-29 第八轮，日志 `kshell_log_ATB957BEBS3WDXEMXDSZ`）**：
+>
+>   | mask | 组 | `frames` | `gprc` | `crcerrs` | `rdh` | 判 |
+>   |---|---|---|---|---|---|---|
+>   | 0 | 基线 | 51 | 52 | 5 | 51 | ✅ |
+>   | 1 | KMRN `CTRL` bit0 | **0** | **0** | **0** | 0 | ❌ 内部通路全断 |
+>   | 2 | `769.23` bits11:5=0x37 | **0** | **0** | **0** | 0 | ❌ 同上 |
+>   | 4 | `769.16` 清 bit13 | 52 | 52 | 3 | 52 | ✅ |
+>   | 8 | `776.20`+`776.23` | 52 | 52 | 2 | 52 | ✅ |
+>
+>   五次 bringup 的**线上** link 都是 1000/full（`phy: link state=up`），
+>   所以 mask=1/2 不是掉链，而是**内部 PHY→MAC 通路被切断** —— 连坏帧都
+>   进不来（`crcerrs=0`，对比全开时 `crcerrs=62~66`）。`769.23` 是 CV_SMB
+>   控制寄存器，写 bits11:5 很可能把 PHY 切进 SMBus 模式。
+>   **结论：`e1000_lv_jumbo_workaround_ich8lan()` 的 PHY 部分是为 82579 写的，
+>   在 I219 上不成立**（Linux 在同一台机器上从来没跑过它，因为 MTU 是 1500）。
+>
+>   仍然没人试过的是 **MAC 侧**那一半：Linux enable 分支里的
+>   `FFLT_DBG &= ~BIT(14); FFLT_DBG |= (7<<15)`（外加 `PCH_RAICC` 与
+>   `copy_rx_addrs_to_phy`）。前两条已实现为 mask=0x10，`e1000e online jumbo`
+>   现在的语义就是**只开 MAC 侧**（PHY 侧那 4 组留作取证，不再默认）。
+>
+>   **脚本纪律（第八轮学到）**：每个 rx 窗口前面必须 `offline` + `online`。
+>   同一 online 内连续两个 rx 窗口时，第二个窗口的样本会读到缓冲金丝雀
+>   `0xA5`（硬件报了 `DD`/长度、`MAC` 也计数，但数据没落进我们读的页）；
+>   隔一次 online 就正常 —— 第八轮 5 个窗口全部真实数据、`buf_pa` 与
+>   `ring0.buffer_addr` 全部 `match`。该现象仍未定位到根因，但已有可靠绕法。
 
 判据（D0b1 通过 = 三项全过）：
 
