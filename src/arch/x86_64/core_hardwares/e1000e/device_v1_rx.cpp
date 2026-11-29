@@ -42,6 +42,38 @@ inline void dma_rmb()
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
 
+/// RCTL 里「缓冲尺寸」那两个位（bits 16..17）。BSEX 决定它们的含义。
+/// 读写都必须按整个掩码处理：`SZ_1024` 与 `SZ_16384` 共用 `0x00010000`，
+/// 只清其中一个会留下另一半（实机 smoke 就是这么把 4096 变成 256 的）。
+constexpr uint32_t kRctlSizeMask = 0x00030000u;
+
+/// RCTL 的缓冲尺寸编码（`csr_bits.hpp:141-149` 的全部合法取值）。
+///
+/// 注意 `SZ_1024` 与 `SZ_16384` **共用** bits 16..17 的 `0x00010000`：
+/// 两者的区分只有 `BSEX`。所以「回读 RCTL 看到 0x10000」本身不证明是
+/// 16 K —— D0 判据必须同时看 `BSEX` 与实际收到的描述符长度。
+///
+/// 不在表里的尺寸直接拒绝：尺寸是 D0 的自变量，不就近取整。
+inline bool rctl_size_bits(uint32_t bytes, uint32_t* out_bits)
+{
+    if (out_bits == nullptr)
+        return false;
+    switch (bytes) {
+    case 2048:  *out_bits = cbits::rctl::SZ_2048;  return true;  // BSEX=0
+    case 1024:  *out_bits = cbits::rctl::SZ_1024;  return true;  // BSEX=0
+    case 4096:  *out_bits = cbits::rctl::SZ_4096;  return true;  // BSEX=1
+    case 8192:  *out_bits = cbits::rctl::SZ_8192;  return true;  // BSEX=1
+    case 16384: *out_bits = cbits::rctl::SZ_16384; return true;  // BSEX=1
+    default:    return false;
+    }
+}
+
+/// 尺寸编码是否需要 `BSEX=1`（= 4 K 以上的三档）。
+inline bool rctl_size_needs_bsex(uint32_t bytes)
+{
+    return bytes > 2048u;
+}
+
 }  // namespace
 
 // ════════════════════════════════════════════════════════════════
@@ -67,18 +99,22 @@ e1000e_device_v1_t::rx_hw_stats_t e1000e_device_v1_t::read_rx_hw_stats() const
     return s;
 }
 
-loc_code_t e1000e_device_v1_t::rx_setup()
+loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
 {
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
         return SRC_LOC();
     if (rx_.state == rx_state_t::ready)
         return 0;                       // 幂等：同一轮重复 arm 不算失败
 
-    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(desc::rx_extended);
-    const uint64_t buf_bytes  = uint64_t(rx_desc_count) * uint64_t(rx_buffer_bytes);
+    uint32_t size_bits = 0;
+    if (!rctl_size_bits(buf_bytes, &size_bits))
+        return SRC_LOC();               // 非法尺寸：直接失败，不就近取整
 
-    // 4 MiB 一次拿（order 11）。实机内存富裕（H4 的 2.2 MiB burst 块已证），
-    // 分配失败按**测试失败**上报，不允许悄悄换成小环（草案 §2.2）。
+    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(desc::rx_extended);
+    const uint64_t buf_total  = uint64_t(rx_desc_count) * uint64_t(buf_bytes);
+
+    // 16 K × 256 = 4 MiB 一次拿（order 11）。实机内存富裕（H4 的 2.2 MiB
+    // burst 块已证），分配失败按**测试失败**上报，不允许悄悄换成小环（草案 §2.2）。
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;             // RDBAL 要求 16 B 对齐，页对齐是充分条件
 
@@ -91,7 +127,7 @@ loc_code_t e1000e_device_v1_t::rx_setup()
 
     kurd = KURD_t{};
     const phyaddr_t buf_pa = FreePagesAllocator::alloc(
-        buf_bytes, params, page_state_t::kernel_pinned, kurd);
+        buf_total, params, page_state_t::kernel_pinned, kurd);
     if (buf_pa == 0 || buf_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
         error_kurd(kurd)) {
         (void)FreePagesAllocator::free(ring_pa, ring_bytes);
@@ -105,19 +141,20 @@ loc_code_t e1000e_device_v1_t::rx_setup()
 
     // 两块都是**字节区**（DMA 描述符环 / DMA 缓冲），不是对象：允许整片清零。
     __builtin_memset(static_cast<void*>(ring), 0, ring_bytes);
-    __builtin_memset(static_cast<void*>(buf_va), 0, buf_bytes);
+    __builtin_memset(static_cast<void*>(buf_va), 0, buf_total);
 
     rx_.ring_pa       = ring_pa;
     rx_.ring          = ring;
     rx_.buf_pa        = buf_pa;
     rx_.buf_va        = buf_va;
+    rx_.buf_bytes     = buf_bytes;
     rx_.next_to_clean = 0;
 
     // 描述符只写读方向字段。`buffer_addr` 在测试期内恒定：拷贝模型里
     // 收包方把帧拷出去后立刻交还描述符，地址永远不需要重填（草案 §2.1）。
     for (uint16_t i = 0; i < rx_desc_count; ++i) {
         ring[i].read.buffer_addr =
-            buf_pa + uint64_t(i) * uint64_t(rx_buffer_bytes);
+            buf_pa + uint64_t(i) * uint64_t(buf_bytes);
         ring[i].read.reserved = 0;
     }
 
@@ -129,9 +166,10 @@ loc_code_t e1000e_device_v1_t::rx_setup()
 
     // ── RCTL：读-改-写，只覆盖本功能负责的位 ─────────────────────
     //
-    // 目标值（草案 §1.1）：EN / LPE / BSEX+SZ_16384 / BAM / SECRC / RDMTS_HALF；
+    // 目标值（草案 §1.1）：EN / LPE / BSEX+SZ_<buf> / BAM / SECRC / RDMTS_HALF；
     // UPE/MPE/SBP/DPF/PMCF/VFE/CFIEN/DTYP_PS 一律 0。
     // `VFE=0` 意味着 VLAN tag 留在帧内，分类器自己做偏移（§5.2）。
+    rx_report_.buffer_bytes = buf_bytes;
     rx_report_.rctl_before = read_reg(regs::RCTL);
 
     uint32_t rctl = rx_report_.rctl_before;
@@ -139,11 +177,12 @@ loc_code_t e1000e_device_v1_t::rx_setup()
               cbits::rctl::SBP | cbits::rctl::LBM_TCVR |
               cbits::rctl::DTYP_PS | cbits::rctl::DPF | cbits::rctl::PMCF |
               cbits::rctl::VFE | cbits::rctl::CFIEN |
-              cbits::rctl::BSEX | cbits::rctl::SZ_16384 |
+              cbits::rctl::BSEX | kRctlSizeMask |
               cbits::rctl::SECRC | cbits::rctl::MO_3);
     rctl |= cbits::rctl::LPE | cbits::rctl::BAM |
-            cbits::rctl::BSEX | cbits::rctl::SZ_16384 |
-            cbits::rctl::SECRC | cbits::rctl::RDMTS_HALF;
+            cbits::rctl::SECRC | cbits::rctl::RDMTS_HALF | size_bits;
+    if (rctl_size_needs_bsex(buf_bytes))
+        rctl |= cbits::rctl::BSEX;
 
     write_reg(regs::RCTL, rctl);        // 先落配置，EN 单独置（同 tx_setup 节奏）
     flush_mmio();
@@ -177,13 +216,15 @@ loc_code_t e1000e_device_v1_t::rx_setup()
     rx_report_.pba             = read_reg(regs::PBA);
     rx_report_.at_setup        = read_rx_hw_stats();
 
-    // RCTL 的尺寸编码占 bits 16..17（BSEX=1 时：16384/8192/4096）。
-    constexpr uint32_t kRctlSizeMask = 0x00030000u;
+    // RCTL 的尺寸编码占 bits 16..17；`BSEX` 决定这两位的含义。
+    const bool bsex_ok =
+        ((rx_report_.rctl_after & cbits::rctl::BSEX) != 0) ==
+        rctl_size_needs_bsex(buf_bytes);
     const bool ok =
         (rx_report_.rctl_after & cbits::rctl::EN)    != 0 &&
-        (rx_report_.rctl_after & cbits::rctl::BSEX)  != 0 &&
         (rx_report_.rctl_after & cbits::rctl::SECRC) != 0 &&
-        (rx_report_.rctl_after & kRctlSizeMask) == cbits::rctl::SZ_16384 &&
+        bsex_ok &&
+        (rx_report_.rctl_after & kRctlSizeMask) == size_bits &&
         rx_report_.rdlen_readback == static_cast<uint32_t>(ring_bytes);
 
     if (!ok) {
@@ -225,20 +266,23 @@ uint32_t e1000e_device_v1_t::rx_service(uint32_t max_frames)
 
         const uint16_t len = d->wb.upper.length;
         const uint8_t* frame =
-            rx_.buf_va + uint64_t(idx) * uint64_t(rx_buffer_bytes);
+            rx_.buf_va + uint64_t(idx) * uint64_t(rx_.buf_bytes);
 
         ++rx_stats_.frames;
         rx_stats_.bytes += len;
         if (len < rx_stats_.min_len) rx_stats_.min_len = len;
         if (len > rx_stats_.max_len) rx_stats_.max_len = len;
         if ((status_error & dbits::rxd_stat::EOP) == 0)
-            ++rx_stats_.non_eop;        // 16 K 单描述符下只可能是配置错
+            ++rx_stats_.non_eop;        // 帧跨描述符（A/B 对照的预期现象之一）
         else if ((status_error & dbits::RXDEXT_ERR_FRAME_ERR_MASK) != 0)
             ++rx_stats_.bad_frame;      // 坏帧照常交还，只记账（不进槽环）
         else if (len < 60)
             ++rx_stats_.runt;
-        if (len >= rx_buffer_bytes)
-            ++rx_stats_.len_saturated;  // 可能被截断：D0 要把它当失败看
+        if (len >= rx_.buf_bytes) {
+            // 满格：要么是被缓冲截断（16 K 档下的异常），要么是本轮缓冲
+            // 本来就小于帧长（A/B 对照里 1024/4096 档的**预期**现象）。
+            ++rx_stats_.len_saturated;
+        }
 
         if (rx_sample_count_ < rx_sample_capacity) {
             rx_sample_t& s = rx_samples_[rx_sample_count_++];
@@ -303,7 +347,7 @@ loc_code_t e1000e_device_v1_t::rx_teardown()
 
     // ⑤ 先失引，再释放（顺序不能反：描述符里还存着 buffer_addr）。
     const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(desc::rx_extended);
-    const uint64_t buf_bytes  = uint64_t(rx_desc_count) * uint64_t(rx_buffer_bytes);
+    const uint64_t buf_total  = uint64_t(rx_desc_count) * uint64_t(rx_.buf_bytes);
     const phyaddr_t ring_pa = rx_.ring_pa;
     const phyaddr_t buf_pa  = rx_.buf_pa;
 
@@ -311,11 +355,12 @@ loc_code_t e1000e_device_v1_t::rx_teardown()
     rx_.ring_pa       = 0;
     rx_.buf_pa        = 0;
     rx_.buf_va        = nullptr;
+    rx_.buf_bytes     = 0;
     rx_.next_to_clean = 0;
     rx_.state         = rx_state_t::off;
 
     if (buf_pa != 0)
-        (void)FreePagesAllocator::free(buf_pa, buf_bytes);
+        (void)FreePagesAllocator::free(buf_pa, buf_total);
     if (ring_pa != 0)
         (void)FreePagesAllocator::free(ring_pa, ring_bytes);
 

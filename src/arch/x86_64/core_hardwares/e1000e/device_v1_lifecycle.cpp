@@ -142,6 +142,7 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
     rx_.ring = nullptr;
     rx_.buf_pa = 0;
     rx_.buf_va = nullptr;
+    rx_.buf_bytes = 0;
     rx_.next_to_clean = 0;
     rx_.state = rx_state_t::off;
     __builtin_memset(&rx_stats_, 0, sizeof rx_stats_);

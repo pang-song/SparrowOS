@@ -482,9 +482,20 @@ public:
     // 因此 R0 **刻意最裸**：不开中断、不建槽环、不解析 EtherType，
     // 只把描述符的 length/status/前 16 B 交出去给 kshell 打印。
     // 中断面与槽环从 R2 起接入，届时 `rx_service()` 被 ISR 调用。
-    static constexpr uint16_t rx_desc_count   = 256;
-    /// 单描述符缓冲大小 = `RCTL.SZ_16384`。一帧一描述符（不做 EOP 链）。
-    static constexpr uint32_t rx_buffer_bytes = 16384;
+    static constexpr uint16_t rx_desc_count = 256;
+
+    /// 默认单描述符缓冲大小 = `RCTL.BSEX=1 + SZ_16384`。一帧一描述符。
+    static constexpr uint32_t rx_default_buffer_bytes = 16384;
+
+    /// D0 允许的缓冲尺寸（= RCTL 的合法编码集合，`csr_bits.hpp:141-149`）。
+    ///
+    /// 为什么要这个旋钮：单看「9K 帧没收到」分不清是 `BSIZE` 没生效、
+    /// 还是 PCH 巨帧 workaround 没做。同一条 9014 B 流上对比
+    /// 16384 vs 4096 就能判定 —— 16384 出 1 条 `length=9014, EOP=1`，
+    /// 4096 出 3 条 `4096/4096/822`（前两条 `EOP=0`）。**尺寸编码被硬件
+    /// 认下**这件事，只能靠这个 A/B 证，不能靠回读 RCTL 的位。
+    static constexpr uint32_t rx_buffer_bytes_min = 1024;
+    static constexpr uint32_t rx_buffer_bytes_max = 16384;
 
     /// R0 的取样容量：只留前 N 条完成的描述符给 kshell 逐条打印（有界输出）。
     static constexpr uint32_t rx_sample_capacity = 8;
@@ -503,7 +514,7 @@ public:
         uint64_t non_eop;        ///< `EOP=0`：只可能是配置错或帧 > 16 K
         uint64_t bad_frame;      ///< `CE/SE/SEQ/CXE/RXE`（坏帧照常交还）
         uint64_t runt;           ///< `length < 60`
-        uint64_t len_saturated;  ///< `length == rx_buffer_bytes`：可能被截断
+        uint64_t len_saturated;  ///< `length == 本环缓冲尺寸`：满格/被截断
         uint32_t min_len;        ///< 见过的最小 length（`frames==0` 时无意义）
         uint32_t max_len;        ///< 见过的最大 length
     };
@@ -529,6 +540,7 @@ public:
 
     /// `rx_setup()` 的回读证据 —— D0 的判据全在这里，不靠「应该生效了」。
     struct rx_report_t {
+        uint32_t buffer_bytes;     ///< 本次环的单描述符缓冲大小
         uint32_t rctl_before;      ///< 编程前（上游残留值）
         uint32_t rctl_configured;  ///< 本驱动写入的配置（未含 EN）
         uint32_t rctl_after;       ///< 置 EN 后的回读
@@ -544,18 +556,22 @@ public:
     /**
      * 建 RX 环（`phase_` 必须是 `tx_ready`）。
      *
+     * `buf_bytes` 必须是 `rx_buffer_bytes_min..max` 里的合法编码
+     * （1024 / 2048 / 4096 / 8192 / 16384），否则直接失败：尺寸是 D0 的
+     * 自变量，不允许「就近取整」。
+     *
      * 顺序（与 `tx_setup()` 同构，缺一不可）：
-     *   1. 分配描述符环（256 × 16 = 4 KiB）与缓冲（256 × 16 K = 4 MiB）；
+     *   1. 分配描述符环（256 × 16 = 4 KiB）与缓冲（256 × buf_bytes）；
      *   2. 填每条描述符的 `buffer_addr`（测试期内恒定，之后只动 RDT）；
      *   3. `RCTL` 读-改-写落配置（**不含 EN**）→ `RFCTL.EXTEN` →
      *      `RDTR/RADV = 0`、`RXCSUM = 0`；
      *   4. `RDBAL/RDBAH/RDLEN/RDH=0/RDT=255`；
-     *   5. 单独置 `RCTL.EN`，回读校验 `EN / BSEX / BSIZE / RDLEN`。
+     *   5. 单独置 `RCTL.EN`，回读校验 `EN / BSEX / BSIZE / SECRC / RDLEN`。
      *
      * 任一步失败：停 EN、零化环寄存器、释放两块内存、`rx_state_t::off`，
      * 返回 `SRC_LOC()`；**不允许**留下「半边建立」的环给下一次猜。
      */
-    loc_code_t rx_setup();
+    loc_code_t rx_setup(uint32_t buf_bytes = rx_default_buffer_bytes);
 
     /// 拆 RX 环（幂等）：停 EN → 等 10 ms（在飞 DMA 落地）→ 零化环寄存器并
     /// 回读 → 失引后释放缓冲/环 → `off`。`offline()` 会调用。
@@ -670,6 +686,8 @@ private:
 
         phyaddr_t buf_pa;   ///< 缓冲区物理基址（描述符 buffer_addr 的基）
         uint8_t*  buf_va;   ///< 缓冲区视图
+
+        uint32_t buf_bytes;      ///< 本环每条描述符的缓冲大小（stride）
 
         uint16_t next_to_clean;  ///< 下一条待查看的描述符
         rx_state_t state;

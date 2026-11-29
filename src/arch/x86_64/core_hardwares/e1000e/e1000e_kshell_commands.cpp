@@ -23,9 +23,12 @@
  *                         每轮等 DD 并打一条 `tx_hello` 契约行（默认 3，上限 8）
  *   e1000e burst <len> <n>  H3.1：TX 压测（默认 64B / 1000 帧，n 上限 4096），
  *                         块大小由现场 `tx_free_slots()` 决定，逐块等 DD
- *   e1000e rx [ms]        R0 / D0：建 16 K 单描述符 RX 环并轮询 ms 毫秒，
+ *   e1000e rx [ms] [buf]  R0 / D0：建单描述符 RX 环并轮询 ms 毫秒，
  *                         打印 RCTL 回读、每帧 length/status、前 16 B 取样
- *                         （默认 3000 ms，上限 60000；不开中断、不建槽环）
+ *                         （ms 默认 3000、上限 60000；buf 默认 16384，
+ *                         可选 1024/2048/4096/8192/16384 —— buf 是 D0 的
+ *                         自变量，用来把「尺寸编码没生效」与「巨帧 workaround
+ *                         没做」分开；不开中断、不建槽环）
  *   e1000e status         phase / 设备 ID / link 观测 / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
  *
@@ -74,7 +77,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
                   "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
                   "phyrd <page> <reg> | phywr <page> <reg> <value> | "
                   "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-                  "burst <len> <n> | rx [ms] | status | jobs | regs\n");
+                  "burst <len> <n> | rx [ms] [buf] | status | jobs | regs\n");
         return fail();
     }
 
@@ -123,7 +126,7 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
      "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
      "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-     "burst <len> <n> | rx [ms] | status | jobs | regs",
+     "burst <len> <n> | rx [ms] [buf] | status | jobs | regs",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 

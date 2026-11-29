@@ -7,6 +7,10 @@
  * 描述符**。所以不建槽环、不解析 EtherType、不开中断：`rx_setup` → 窗口内
  * 紧轮询 `rx_service()` → 打印计数与前 8 条取样 → `rx_teardown`。
  *
+ * `buf` 参数（1024 / 2048 / 4096 / 8192 / 16384）是 D0 的**自变量**：
+ * 「9 K 帧没收到」既可能是尺寸编码没生效，也可能是 PCH 巨帧 workaround
+ * 没做；只有同一条流上对比两档缓冲（16384 vs 4096）才能把两者分开。
+ *
  * 判据（作业成败）：setup/teardown 失败 → failed；窗口内 `frames == 0` →
  * failed；`non_eop / bad_frame / len_saturated` 只告警，要与对端 pcap 一起判读。
  *
@@ -29,11 +33,22 @@ namespace cbits = e1000e_abi::bits;
 
 
 /// `RCTL` 尺寸编码的人读形式（只用于 R0 的 D0 判读行，不参与任何判定逻辑）。
+///
+/// `SZ_1024` 与 `SZ_16384` 共用 bits 16..17，唯一区别是 `BSEX`，所以解码
+/// 必须先看 `BSEX` —— 这正是 D0 要盯的坑（回读「看到 0x10000」不等于 16 K）。
 const char* rctl_bsize_name(uint32_t rctl)
 {
-    if ((rctl & cbits::rctl::BSEX) == 0)
-        return "<=2048(BSEX=0)";
-    switch (rctl & 0x00030000u) {
+    const uint32_t size = rctl & 0x00030000u;
+    if ((rctl & cbits::rctl::BSEX) == 0) {
+        switch (size) {
+        case cbits::rctl::SZ_2048: return "2048";
+        case cbits::rctl::SZ_1024: return "1024";
+        case cbits::rctl::SZ_512:  return "512";
+        case cbits::rctl::SZ_256:  return "256";
+        default:                   return "reserved";
+        }
+    }
+    switch (size) {
     case cbits::rctl::SZ_16384: return "16384";
     case cbits::rctl::SZ_8192:  return "8192";
     case cbits::rctl::SZ_4096:  return "4096";
@@ -72,9 +87,12 @@ constexpr uint32_t kRxMaxMs     = 60000;
 KURD_t rx_body(void*)
 {
     const job_snapshot_t snap = job_snapshot();
-    const uint32_t ms = snap.n;
+    const uint32_t ms  = snap.n;
+    const uint32_t buf = snap.len ? snap.len
+                                  : e1000e_device_v1_t::rx_default_buffer_bytes;
 
-    job_note(klog::level::INFO, "[e1000e] rx_body: enter ms=%u\n", (unsigned)ms);
+    job_note(klog::level::INFO, "[e1000e] rx_body: enter ms=%u buf=%u\n",
+             (unsigned)ms, (unsigned)buf);
 
     if (g_dev->phase() != e1000e_device_v1_t::phase_t::tx_ready) {
         job_note(klog::level::ERROR,
@@ -86,7 +104,7 @@ KURD_t rx_body(void*)
         return KURD_t{};
     }
 
-    const loc_code_t src = g_dev->rx_setup();
+    const loc_code_t src = g_dev->rx_setup(buf);
     if (src != 0) {
         const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
         job_note(klog::level::ERROR,
@@ -120,7 +138,7 @@ KURD_t rx_body(void*)
                  (r.rfctl_after & cbits::rfctl::EXTEN) ? 1u : 0u,
                  (unsigned)r.pba,
                  (unsigned)e1000e_device_v1_t::rx_desc_count,
-                 (unsigned)e1000e_device_v1_t::rx_buffer_bytes);
+                 (unsigned)r.buffer_bytes);
         job_note(klog::level::INFO,
                  "[e1000e] rx_d0: hw_at_setup gprc=%u mpc=%u rnbc=%u "
                  "crcerrs=%u ruc=%u roc=%u\n",
@@ -162,18 +180,20 @@ KURD_t rx_body(void*)
     const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
 
     job_note(klog::level::INFO,
-             "[e1000e] rx: done frames=%lu bytes=%lu min=%u max=%u "
+             "[e1000e] rx: done buf=%u frames=%lu bytes=%lu min=%u max=%u "
              "polls=%lu drained=%lu empty_rounds=%u elapsed_ms=%lu\n",
+             (unsigned)r.buffer_bytes,
              (unsigned long)st.frames, (unsigned long)st.bytes,
              st.frames ? (unsigned)st.min_len : 0u, (unsigned)st.max_len,
              (unsigned long)st.polls, (unsigned long)drained_total,
              (unsigned)empty_rounds, (unsigned long)(dt_us / 1000ull));
     job_note(klog::level::INFO,
              "[e1000e] rx: drop non_eop=%lu bad_frame=%lu runt=%lu "
-             "len_saturated=%lu (saturated => length hit %u, 可能被截断)\n",
+             "len_saturated=%lu (non_eop>0 = 帧跨描述符；saturated = "
+             "length 撞到本环缓冲 %u)\n",
              (unsigned long)st.non_eop, (unsigned long)st.bad_frame,
              (unsigned long)st.runt, (unsigned long)st.len_saturated,
-             (unsigned)e1000e_device_v1_t::rx_buffer_bytes);
+             (unsigned)r.buffer_bytes);
 
     // 硬件 delta：`R/clr` 只能做差。判读规则见草案 §5.4。
     const long dgprc = (long)r.at_teardown.gprc - (long)r.at_setup.gprc;
@@ -238,16 +258,30 @@ KURD_t do_rx(const line_t* line, exec_log_slice& out)
         return fail();
     }
 
+    // 可选 buf：合法值只有 RCTL 能编码的那几档（设备侧再校验一次，命令侧
+    // 只做「一眼能看出拼错」的拒绝，避免把非法尺寸带进作业线程）。
+    uint32_t buf = e1000e_device_v1_t::rx_default_buffer_bytes;
+    if (line->token_count >= 4 && !token_u32(line->tokens[3], 65536, &buf)) {
+        out.print(klog::level::ERROR, "[e1000e] rx: bad buf\n");
+        return fail();
+    }
+    if (buf != 1024 && buf != 2048 && buf != 4096 && buf != 8192 &&
+        buf != 16384) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] rx: buf must be 1024/2048/4096/8192/16384\n");
+        return fail();
+    }
+
     if (refuse_if_job_busy(out, "rx"))
         return fail();
 
     uint32_t id = 0;
-    if (!job_launch(job_kind_t::rx, rx_body, 0, ms, &id, out))
+    if (!job_launch(job_kind_t::rx, rx_body, buf, ms, &id, out))
         return fail();
 
     out.print(klog::level::INFO,
-              "[e1000e] job: start id=%u kind=rx ms=%u\n",
-              (unsigned)id, (unsigned)ms);
+              "[e1000e] job: start id=%u kind=rx ms=%u buf=%u\n",
+              (unsigned)id, (unsigned)ms, (unsigned)buf);
     return KURD_t{};
 }
 
