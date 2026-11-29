@@ -1,0 +1,550 @@
+# e1000e RX 接收环 / SpDB 槽环 / 协商式 RX 压测 — draft
+
+> 状态：**草案（draft）**。设计方 2026-11-29 拍板的方向；未过编译、未上机，随时可改。
+> 契约来源（寄存器/位/描述符）：Linux `e1000e` 7.3.5
+> （`/mnt/huge_data/custom-kernel/linux-vfio/src/linux-7.3.5/drivers/net/ethernet/intel/e1000e/`）
+> 与仓内 `src/include/arch/x86_64/core_hardwares/e1000e/{csr_bits,desc,csr}.hpp`。
+> 机器事实、寄存器原始采样、抓包与日志路径只落 `real_mechain_test` 仓。
+> 关联：`e1000e_kernel_lifecycle_scope_draft.md`（phase/ISR inflight）、
+> `e1000e_i219_jumbo_draft.md`（PCH 巨帧 workaround）、
+> `Docs/r8169/rx_delivery_draft.md`（RX 公开/订阅处分，本文在其上落地）、
+> `Docs/ravenfs/spdb_memdump_draft.md`（SpDB 12 B 头形状）。
+
+---
+
+## 0. 设计方裁定（2026-11-29）
+
+1. **16K 单描述符**：`RCTL.BSEX=1, BSIZE=SZ_16384`，一帧一描述符，不做 EOP 多描述符拼装。
+2. **RX ISR**：硬件搬来什么就以 MAC 帧为准；按 EtherType 计数
+   （ARP / IPv4 / IPv6 / SpDB / 其它）。ARP、IPv4、IPv6 **没有消费者，直接丢**；
+   SpDB 帧转进专用槽环。
+3. **槽环**：自旋锁保护、单生产者（ISR）/ 单消费者（外部线程）SPSC；
+   两个游标都是 u64；只带一个 `task*` 表示单消费者；ISR 有唤醒该消费者的职责。
+   消费不及时丢包必须计数。
+4. **不给 kshell 加 arm 命令**：测试线程自己 `arm rx → TX send → rx observe → disarm rx`。
+5. **时间戳先不打**；先做位图。
+6. **RX 描述符环 256**；**SpDB 槽环测试期 1024 槽**（后期按实测收缩）。
+7. **帧 id 从 0 到 `id_limit-1`，期望数 = `id_limit`，位图按 `id_limit` 定尺寸**。
+   压测可能十万帧以上，位图必须**动态申请/归还**。
+8. **RX 只在测试窗口内 arm**：ARP/IPv4/IPv6 计数是**本次测试周期**的增量，
+   不是生命周期计数。RX 稳定性/可靠性测过之后才谈常开。
+9. **`rxtest start` 显式给对端 MAC**（不做 ARM 握手）。
+10. **`stream = 5` 只是 test-local**：不占正式流号，不进 `spdb_roadmap`。
+    理由：过早设计——压测协议还没被实验证实稳定，先不冻结线上格式。
+11. **`rx_end` 必发**。理由：SUT 无法区分「最后一帧丢了」与「tester 还没发完」；
+    没有 `rx_end` 就只能等满 deadline，而且拿不到 tester 自报的 `sent`。
+    本轮**假设 `rx_end` 自身不会丢**（它丢了 → 退化成超时判据，报告里标 `end_missing`）。
+12. **先 D0 再 D1**：在写阻塞/非阻塞的 tester 线程之前，先用最裸的路径确认
+    `SZ_16384` 在 I219 上真能工作（见 §9）。这是纸面能力，不能用后面的
+    槽环/位图/命令面掩盖它。
+13. **调度器「每任务时间片」暂不做**：除非实验矩阵暴露出「20 ms 唤醒粒度」
+    真的污染了判据，否则不为 RX 改调度器。D1 按紧轮询落地（§7.1）。
+
+---
+
+## 1. 硬件口径
+
+### 1.1 `RCTL` 目标值
+
+| 位 | 值 | 理由 |
+|---|---|---|
+| `EN` | 测试窗口内 1，其余 0 | 裁定 8 |
+| `LPE` | 1 | 允许 > 1518 B |
+| `BSEX` + `BSIZE` | 1 + `SZ_16384` | 16K 单描述符；没有 9K 档（见 §1.2） |
+| `BAM` | 1 | 广播兜底 |
+| `UPE/MPE` | 0 | 不做混杂 |
+| `SBP` | 0 | 坏帧不要（错误由描述符位兜底） |
+| `DPF/PMCF` | 0 | — |
+| `VFE/CFIEN` | 0 | **VLAN tag 保留在帧内**，分类器自己做偏移（§5.2） |
+| `SECRC` | **1** | PCH 巨帧硬要求；见 §1.3 |
+| `DTYP_PS` | 0 | 扩展描述符，不做 packet split |
+| `RDMTS` | `RDMTS_HALF` | 与 `RXDMT0` 配套 |
+
+另：`RFCTL.EXTEN=1`（扩展状态位）；`RXCSUM=0`（不解析 IP，不要校验和卸载）；
+`RDTR=0`、`RADV=0`（Linux 注释：`RDTR` 非 0 有挂死风险）。
+
+### 1.2 为什么是 16K 而不是 9K
+
+`csr_bits.hpp:141-149` 的全部编码：
+
+| BSEX | 可选尺寸 |
+|---|---|
+| 0 | 2K / 1K / 512 / 256 |
+| 1 | 16K / 8K / 4K |
+
+**没有 9216。** Linux 巨帧走的是 `4096 + EOP 链`（`netdev.c:3105-3121`、
+`e1000_clean_jumbo_rx_irq` `netdev.c:1526`），一帧跨 3 个描述符。
+本驱动选 16K 单描述符，代价是每帧浪费约 7 KB、整环 4 MiB；
+收益是 ISR 里不用追链，一帧一描述符一槽。
+
+> 已知风险：`SZ_16384` 在 I219 上是 Linux **从不实际走到**的编码
+> （`rx_buffer_len` 只到 4096）。这是纸面能力，第一刀必须实测；
+> 若不工作，回退 `4K + EOP 链`（届时 ISR 过滤/拷贝要重新评估，§3）。
+
+### 1.3 PCH 巨帧的 RX 三笔（当前 TX-only 没做）
+
+`e1000e_lv_jumbo_workaround_ich8lan` 的 enable 分支（`ich8lan.c:2705`）里，
+除 TX 的 KMRN/PHY 那几笔外，还有三笔只影响收包，**必须和开 RX 同一 commit 落**：
+
+1. `RCTL.SECRC=1`（`ich8lan.c:2752-2754`）。Linux `e1000_change_mtu` 明确：
+   pch2lan 及以上、MTU>1500 且没开 CRC stripping → 直接 `-EINVAL`（`netdev.c:6067`）。
+2. `FFLT_DBG` 巨帧位：`&= ~BIT(14); |= (7 << 15)`（`ich8lan.c:2747-2750`）。
+3. **RAR/RAICC → PHY**：逐条 RAR 写 `PCH_RAICC(i)`，再
+   `e1000_copy_rx_addrs_to_phy_ich8lan()`（`ich8lan.c:2725-2744`）。
+   PHY 侧有独立的地址过滤，不灌进去可能出现「小帧能收、9K 单播收不到」。
+
+### 1.4 PBA
+
+巨帧 RX 的下限（Linux `e1000e_reset`，`netdev.c:4022-4024`）：
+`min_rx_space = ALIGN(max_frame_size, 1024) >> 10 = 9 KB`。
+实机 14 KB、QEMU 26 KB 都满足，**不需要改 PBA**。
+
+注意总量：I219 的 32 KB 里 TX 巨帧要 18 KB、RX 要 9 KB = 27 KB，
+两边同时打满时余量很小。压测必须读 `MPC` / `RNBC`（§5.4），
+否则 FIFO 溢出会被误判成驱动丢帧。
+
+### 1.5 描述符与长度口径
+
+- `union rx_extended`（16 B）：`wb.upper.status_error` / `wb.upper.length` / `wb.upper.vlan`。
+- 状态位在 `status_error` 低 8 位（`rxd_stat::DD/EOP/...`），
+  扩展错误位在 dword 高位（`bits::rx_ext_staterr::*`，
+  掩码 `RXDEXT_ERR_FRAME_ERR_MASK`）。
+- **开 SECRC 后 `length` 不含 FCS**。全仓统一口径：
+  `len` = L2 长度（不含 FCS），与 TX 侧 `kBurstMaxLen = 9014` 一致。
+
+---
+
+## 2. 两个环
+
+### 2.1 RX 描述符环（DMA，256 × 16K）
+
+- 描述符 256 × 16 B = 4 KiB，128 B 对齐；缓冲 256 × 16K = 4 MiB。
+- **生命周期**：`online` 时一次分配，整段持有；**不随单次测试分配/释放**。
+- **拷贝模型**：ISR 把帧拷进槽环，描述符立刻交还；因此
+  **`buffer_addr` 在测试期内恒定**——arm 时写一次，之后只动 `RDT`。
+- `RDT` 口径：`RDT = 最后交还的描述符下标`（Linux 同口径，环里恒留 1 个不改动槽）。
+  初次填满 0..255 后 `RDT = 255`。
+- 缓冲地址**不要求**跨描述符物理连续，只要求每个 16K 块自身连续。
+- 4 MiB 一次性分配按 `FreePagesAllocator` 走（H4 已证 2.2 MiB burst 块可拿；
+  视碎片情况可能吃 order 11/12）。
+
+### 2.2 SpDB 槽环（CPU 内存，1024 槽）
+
+```cpp
+struct spdb_slot_ring {
+    uint8_t*  base;          // FPA 物理页 → PHYACC_VA
+    uint32_t  stride;        // 本测试的槽步长 = 协商 len（§6）
+    uint32_t  depth;         // 1024
+    uint64_t  head;          // 生产者（ISR）游标
+    uint64_t  tail;          // 消费者游标
+    task*     consumer;      // 单消费者；null = 无人消费（D1 恒 null）
+    uint64_t  dropped;       // 环满丢帧计数
+    uint64_t  oversize;      // 帧长 > stride
+    spinlock_cpp_t lock;
+};
+```
+
+- **stride 跟随协商的 `len`**，不固定 9014：
+  `len=64 → 64 KiB`、`len=1514 → 1.5 MiB`、`len=9014 → 8.8 MiB`。
+  理由不是省内存，而是让 16 MiB 级连续块只出现在 9K 用例里。
+  分配失败**当测试失败上报**，不允许退化成小环。
+- 每槽 `u16 len + 数据`（len 单独存，拷贝只拷 `len` 字节）。
+- 生产者（ISR）：槽满 → 丢**最新** + `dropped++`；**但描述符照常交还**。
+- 消费者：`tail != head` 即有待收；按槽顺序消费。
+- 消费者注册/注销在锁内做；注销时清 `consumer` 并 bump 一次发布游标，
+  防止 ISR 唤醒已退出的任务。
+- 该环是 CPU 内存，不需要物理连续以外的任何特性；也不被 DMA 触碰。
+
+### 2.3 锁纪律（先写在这里，落地同步 `Docs/LockDiscipline.md`）
+
+- **ISR 与消费者共同使用 `spdb_slot_ring::lock`**；
+  消费者线程必须用**关中断版** guard（宪法 §3.3：先关中断再上锁）。
+- 锁内只搬：写槽、游标、计数、取走 `task*`；
+  **`bq_flush_pending()` 必须出锁后调**（`bq_system.h` 头注）。
+- 该锁与 `TX_lock` 不嵌套；`RCTL`/`IMS` 的读改写不在这把锁里做（见 §4）。
+
+---
+
+## 3. ISR 顺序
+
+单 MSI 向量、`ICR` 一次读即应答，所以 **ICR 只读一次**，所有原因在这一轮处理完。
+
+```
+ISR:
+  irq_inflight++                              // 现有 isr_inflight_
+  icr = read(ICR)                             // 一次读 = 应答 + 取原因
+  if (icr & TXDW)  → 现有 TX 回收路径
+  if (icr & (RXT0|RXDMT0)) → rx_drain()
+  // 其它位：只计数并 IMC 摘除；但 RX 位不得进「永久摘除」集合（§4.2）
+  出口：IMS = 当前 mask（不是常量）
+  irq_inflight--
+```
+
+### 3.1 `rx_drain()`
+
+```
+for (i = next_to_clean; ; i = next(i)) {
+    d = &ring[i];
+    if (!(d.wb.upper.status_error & DD)) break;
+    dma_rmb();                                // 先屏障，再读 status/length/数据
+    len = d.wb.upper.length;
+    st  = d.wb.upper.status_error;
+
+    if (!(st & EOP))            { non_eop++; discarding=true; continue; }
+    if (st & FRAME_ERR_MASK)    { bad_frame++; continue; }
+    if (len < 60)               { runt++;    continue; }
+    if (len > kMaxL2)           { oversize++; continue; }
+
+    classify(frame)             // §5：ARP/IPv4/IPv6/SpDB/other/vlan
+    // SpDB 且 len <= stride：lock → 写槽 → head++ → 取走 consumer → unlock
+    //                     → bq_flush_pending
+    // 否则：分类计数 + dropped/oversize，不进槽环
+}
+next_to_clean = i;
+write(RDT, last_freed_index(i));              // 只动尾指针，地址不变
+```
+
+硬规矩：
+
+1. `dma_rmb()` 之后再读 `length` / `status_error` / 数据。
+2. **坏帧绝不进槽环**：SpDB 头可能完好、载荷已坏，转发出去就是静默数据损坏。
+3. `!EOP` 只可能是配置错或帧 > 16K；进 `discarding` 态并计数，
+   直到下一条 `EOP` 才恢复（Linux `FLAG2_IS_DISCARDING` 同构）。
+4. **交还和丢弃解耦**：槽环满只跳过拷贝，`RDT` 照常前进；
+   否则硬件耗尽描述符后整条 RX 停摆（现象是全丢，不是丢几帧）。
+5. 一次中断可能完成多帧；循环扫到 `DD` 清为止，不假设一中断一帧。
+
+### 3.2 唤醒（D1 / D2 分界）
+
+- **D1（先做）**：ISR 只入环计数，不唤醒。`consumer` 恒 null。
+  测试线程在观测窗口内**紧轮询**槽环（理由见 §7.1）。
+- **D2（后做）**：`consumer` 非空时，锁内取走 `task*`、出锁
+  `bq_flush_pending()`；消费者用 `block_if_equal_slot(&lock, &consumer,
+  &head, tail, wait_other)`。
+- 两种模型下槽环的写路径完全一致，D2 只是多一次唤醒。
+
+---
+
+## 4. arm / disarm 时序
+
+由测试线程独占执行；kshell 命令层不暴露 arm。
+
+### 4.1 arm
+
+```
+1. 分配槽环 + 位图（失败 → 测试失败）
+2. lock: ring->stride/depth/head=tail=0/dropped=0；发布 ring 指针
+3. 快照 e1000e 统计（GPRC/MPC/CRCERRS/RUC/ROC/RNBC）
+4. RCTL &= ~EN
+5. RDBAL/RDBAH/RDLEN；RDH=0
+6. 填 256 个 buffer_addr（恒定，之后不再改）
+7. RDT = 255
+8. RCTL |= EN（接 §1.1 的位）
+9. lock: mask |= (RXT0|RXDMT0)；write(IMS, mask)
+```
+
+### 4.2 `IMS` 是单写者，这一点必须先改
+
+现状：ISR 出口**无条件** `write(IMS, ims_armed_)`（`device_v1.cpp:1552-1555`），
+而 `ims_armed_` 是常量 `TXDW`（:1468）。若测试线程用 `IMC=RXT0` 去 disarm、
+而此刻 ISR 正在飞行，ISR 出口会把 `RXT0` 写回去 → **ring 已释放后 RX 中断重新打开**
+→ 下一帧 UAF。
+
+修法：
+
+- `ims_armed_` 变成**唯一真值源**，arm/disarm 在锁内改它；
+- ISR 出口只写当前值；
+- 现有「未处理位永久 `IMC` 摘除」（`device_v1.cpp:1540-1545`）的
+  可摘集合必须排除 RX 位：`handled = TXDW | (armed ? RXT0|RXDMT0 : 0)`，
+  只有 `icr & ~handled` 才摘。QEMU 的 `TXQE(0x2)` 仍按预期摘。
+
+### 4.3 disarm
+
+```
+1. RCTL &= ~EN                            // 先停新 DMA
+2. lock: mask &= ~(RXT0|RXDMT0)；写回
+3. write(IMC, RXT0|RXDMT0)                // 按位清，不动 TXDW
+4. 等 isr_inflight_ == 0（有界）           // device_v1.cpp:1509 现成
+5. 等 10 ms（Linux e1000e_down 口径，给在飞 DMA 落地）
+6. lock: 清 ring 指针与 consumer；bump 发布游标
+7. 快照统计，算 delta → 写报告
+8. free 槽环 + 位图
+```
+
+---
+
+## 5. 分类与计数
+
+### 5.1 只读 L2 头
+
+分类是**纯 14 B 头函数**：不解析 payload、不做 ARP 应答、不看 IP 头。
+未知 EtherType 一律进 `other`。这条边界守住，驱动才不会长成协议栈。
+
+### 5.2 VLAN
+
+`RCTL.VFE=0` ⇒ tag 留在帧内：offset 12 是 `0x8100`，真实 EtherType 在 offset 16。
+分类器显式处理，否则带 tag 的 SpDB 会被算成 `other`。
+v0 约定 tester 不打 tag，但 `vlan_seen` 计数器必须有。
+
+### 5.3 计数桶
+
+| 桶 | 位置 | 说明 |
+|---|---|---|
+| `arp / ipv4 / ipv6 / other / vlan_seen` | ISR 全局计数 | 每次 arm→disarm 一个周期 |
+| `bad_frame / runt / oversize / non_eop` | ISR 全局计数 | 帧级丢弃原因 |
+| `ring_dropped` | 槽环 | 消费者不及时 |
+| `oversize_for_slot` | 槽环 | 帧长 > stride |
+| `spdb_other_op` | 消费者 | 非本次测试的 op/stream |
+
+全局计数单写者（ISR），消费者用 `__atomic_load_n(relaxed)` 取快照。
+
+### 5.4 硬件统计 delta（压测必须取）
+
+| 寄存器 | 含义 | 用途 |
+|---|---|---|
+| `GPRC` | 好帧接收计数 | MAC 到底收了多少 |
+| `MPC` | missed packets | RX FIFO 溢出 |
+| `RNBC` | rx no buffers | 描述符环耗尽 |
+| `CRCERRS` / `RUC` / `ROC` | CRC / undersize / oversize | 线上坏帧 |
+
+判读规则（H3.1 踩过的归因坑）：
+
+- `missing > 0` 且所有软/硬桶 delta 全 0 → **才**指向驱动；
+- `MPC > 0` → FIFO 溢出，调 PBA 或降速；
+- `GPRC < tester_sent` → 线上或对端发送侧问题。
+
+---
+
+## 6. 协商协议（test-local）
+
+复用 SpDB 的 12 B 头形状（`spdb_memdump_draft.md` §2），
+`stream = 5`，**仅为 test-local 占用**（裁定 10）：不进正式流号表、不改
+`spdb_roadmap`；将来若要转正，另开一版协商。
+全部字段小端。
+
+```
+hdr: magic('S') version stream(=5) op flags hdr_bytes session   // 12 B
+```
+
+| op | 方向 | 载荷 | 说明 |
+|---|---|---|---|
+| `rx_req = 1` | SUT → tester | `len:u16, id_limit:u32, session:u32` | 宣告参数 |
+| `rx_data = 2` | tester → SUT | `seq:u32` + padding | 每条都补齐到 `len` |
+| `rx_end = 3` | tester → SUT | `sent:u32, last_seq:u32` | **必发**，收尾对账 |
+
+线序（SUT 必须先 arm 再发 REQ，否则 tester 收到 REQ 立刻开炮，
+前几帧落在 `EN=0` 窗口里）：
+
+```
+SUT: arm rx（§4.1）
+SUT: 发 rx_req{len, id_limit}
+tester: 按 id = 0..id_limit-1 连发 rx_data
+tester: 发 rx_end{sent, last_seq}
+SUT: 收满 / 收到 rx_end / 超时 → disarm
+```
+
+`len` 取值范围 `[60, 9014]`（含 14 B 以太头，不含 FCS）。
+`rx_data` 的 seq 就是 id；`id >= id_limit` 记 `out_of_range`，不索引位图。
+
+### 6.1 `rx_end` 为什么不能省（裁定 11）
+
+缺号归因的两种解释在 SUT 侧**不可区分**：
+
+| 现象 | 含义 A | 含义 B |
+|---|---|---|
+| 位图缺 3 个 id，之后再无帧 | tester 发的这 3 帧在线上/驱动里丢了 | tester 卡住了，根本没发完 |
+
+没有 `rx_end`，只能等 deadline；deadline 一到还是要判「缺号」，但**缺号数的分母
+（tester 到底发了多少）未知**，压测结果就只能写「SUT 少收了 N 帧」，
+无法断言 `GPRC`/`sent` 的差口在哪一段。
+
+有了 `rx_end{sent, last_seq}`：
+
+- 收到 `rx_end` → 立刻 disarm，不必等满 deadline（压测时长从分钟级降到秒级）；
+- `sent` = tester 自报发出数；`last_seq` = 它发到的最后一个 id；
+- 三方对账：`sent` vs `GPRC delta` vs `popcount(bitmap)`。
+  - `sent < GPRC` → tester 少发或 SUT 收到重复/越界；
+  - `sent > GPRC` → 线上丢了（MAC 之前），或对端发送队列丢；
+  - `GPRC > received` → 驱动/槽环丢（再拆 `MPC/RNBC/ring_dropped`）。
+
+**本轮假设 `rx_end` 不会丢**（与数据帧不同，它只有一条，且发在数据流之后）。
+若 `rx_end` 也丢：连接超时路径，报告 `end_missing = 1`，`tester_sent` 记为未知，
+完成判定回退到 `received == id_limit || deadline`。
+
+---
+
+## 7. 测试线程与命令面
+
+### 7.1 观测窗口必须紧轮询
+
+`sched()` 每次切换重挂心跳闹钟 **20 ms**（`per_processor_scheduler.cpp:468`），
+且闹钟处理体是空桩（`lapic.cpp:75-78`）；`kthread_sleep` 的唤醒来自
+`next_task_with_routine()` 里的 `sleep_tasks_wake()`，空闲路径是
+`common_idle: sti; hlt; yield`（`yield.asm:149-155`）。即
+**`kthread_sleep(500)` 实际是「下一次调度事件，最坏 20 ms」**。
+
+20 ms 在 1 Gbps 下能积压：9K ≈ 278 帧（1024 槽够）、1514 ≈ 1653 帧（不够）、
+64 B ≈ 3 万帧（远远不够）。所以：
+
+- **观测窗口内测试线程紧轮询**：drain → 每 4096 次查 deadline →
+  每 8192 帧 `kthread_yield()`；空转用 `pause`。1024 槽这时才只是缓冲。
+- kshell 的 `rxtest status` 仍可用 sleep 轮询（20 ms 粒度对交互无影响）。
+
+### 7.2 生命周期
+
+照 `rfs_kshell/rfs_trimmed_dump.cpp` 的 `dump_start / dump_reap_if_finished /
+dump_stop` 模板（`zombie_observe` → `release_kthread`）：
+
+```
+rxtest start <len> <id_limit> <tester_mac>
+  kshell: 先 reap 上一轮 → 起测试线程 → 立即返回 tid
+  thread: arm → 发 rx_req → 紧轮询观测 → 收满/超时/rx_end → disarm
+          → 算报告 → free → kthread_exit(zombie)
+rxtest status   读 report（线程死后仍可读）
+rxtest stop     置 abort 旗标 → 有界等 zombie → release_kthread
+```
+
+判据/超时：
+
+- 完成条件优先级：**收到 `rx_end`** > `received == id_limit` > deadline；
+  收到 `rx_end` 立即 disarm（不必等满 deadline，§6.1）；
+- **deadline 必须由测试线程自己持有**：丢一帧就永远等不到 `id_limit`，
+  不能只靠 kshell 轮询；
+- `abort` 旗标每轮 drain 检查一次。
+
+### 7.3 报告必须比位图活得久
+
+线程结束会 free 槽环和位图，而 `rxtest status` 可能在那之后才敲。
+所以 free 之前把摘要拷进**静态 `rxtest_report_t`**：
+
+```cpp
+struct rxtest_report {
+    uint32_t state;            // running / done / aborted / failed
+    uint32_t len, id_limit;
+    uint64_t expected, received, missing, duplicate, out_of_range;
+    uint64_t bad_len;          // 帧长 != 协商 len
+    uint64_t ring_dropped, oversize_for_slot, spdb_other_op;
+    uint64_t arp, ipv4, ipv6, other, vlan_seen;
+    uint64_t bad_frame, runt, oversize, non_eop;
+    uint64_t tester_sent, tester_last_seq;
+    uint32_t end_received;     // 1 = 收到 rx_end；0 = 只能靠 received/deadline 判完
+    uint32_t end_missing;      // 1 = 判据走的是超时路径（rx_end 没来）
+    uint32_t missing_ranges;   // 首 16 段，其余只给计数
+    struct { uint32_t first, count; } range[16];
+    struct { uint64_t gprc, mpc, rnbc, crcerrs, ruc, roc; } hw_delta;
+    uint8_t  mac[6], tester_mac[6];
+};
+```
+
+位图：`bytes = (id_limit + 7) / 8`，bit i 对应 id i（`0..id_limit-1`）。
+`received = popcount`；`missing = id_limit - received`；
+缺号段由位图扫零位得到（10 万级 id 扫描是毫秒量级）。
+位图与槽环都用 FPA 申请，`__builtin_memset` 清字节区（§3.4.1 允许字节区）。
+
+---
+
+## 8. `id_limit` 与位图边界
+
+- 帧 id `0 .. id_limit-1`，期望数 `id_limit`，位图 `ceil(id_limit/8)` 字节；
+- `id_limit` 加硬上限（建议 64M = 8 MiB 位图），防一条命令申请几百 MB；
+- 重复 id：bit 已置 → `duplicate++`，不改计数；
+- `id >= id_limit`：`out_of_range++`，不索引；
+- 帧长 `!= len`：`bad_len++`，仍按 id 记位（可选，默认记位并计 bad_len）。
+
+---
+
+## 9. D0 / D1 / D2 分界
+
+三级递进，**每一级只引入一个变量**；下一级失败时能回指上一级已证的部分。
+
+### 9.1 D0 — `SZ_16384` 裸验证（先做）
+
+目的只有一个：**证明 16 K 单描述符在这块 I219 上真的能收整帧**。
+`SZ_16384` 是 Linux 从不走的编码（`rx_buffer_len` 只到 4096），属纸面能力。
+
+形态（刻意最裸）：
+
+- RCTL 按 §1.1 配好，环 256 × 16K，**不开中断**、不建槽环、不解析 EtherType；
+- kshell `e1000e rx <ms>`：轮询 `RDT` 前移，把每条完成的描述符的
+  `length / status_error / 前 16 B` 打出来（限前 8 条 + 汇总计数）；
+- 不设位图、不发 `rx_req` —— 对端用现成工具（Linux 侧 `pktgen` / 自写脚本）手动发。
+
+判据（全过才算 D0 通过）：
+
+| 检查 | 期望 |
+|---|---|
+| `RCTL` 回读 | `BSEX=1`，`BSIZE=SZ_16384` 没被硬件夹回其它值 |
+| 64 B 帧 | 描述符 `length == 60`（SECRC 已扣 FCS） |
+| 1514 B 帧 | `length == 1514` |
+| 9014 B 帧 | `length == 9014`，**单描述符、`EOP=1`** |
+| 9014 B 帧数据 | 前 16 B 与对端发送内容逐字节一致（不是只信 length） |
+| 环 256 个跑过一圈 | 无 `non_eop`、无停摆（`RDT` 持续前进） |
+
+三项关键判读：
+
+1. **`length` 被夹到 2048/4096** → `BSIZE` 编码没生效，16 K 路线作废；
+2. **9014 B 帧出 `EOP=0` 或跨多描述符** → 该尺寸就是 4 K 档，16 K 不成立；
+3. **小帧全过、9 K 全丢** → 不是 `BSIZE` 问题，是 §1.3 的 PCH RX 三笔没做
+   （D0b 依赖 R1；QEMU 上不会暴露这一条）。
+
+失败处置：退回 `4K + EOP 链`（Linux 同构），届时 §3 的 ISR 必须处理
+`!EOP` 重组或整帧丢弃，槽环 stride 与位图逻辑不变。**这是路线变更，
+必须停下来让设计方拍板，不自行降级。**
+
+> D0 在 QEMU 与实机各跑一遍：QEMU 验「编码 + 描述符语义」，
+> 实机验「PCH 巨帧三笔 + 9K 真收」。两者判据不同，别混。
+
+### 9.2 D1 — 中断 + 槽环 + 紧轮询消费者
+
+| | D1（本轮） | D2（下轮） |
+|---|---|---|
+| 消费者等待 | 紧轮询（§7.1） | `block_if_equal_slot` |
+| `consumer` 字段 | 恒 null | 注册/注销 |
+| ISR 唤醒 | 不唤醒 | 锁内取槽 + 出锁 flush |
+| deadline | 轮询里查 | 心跳线程 bump 发布游标 |
+
+D2 的心跳线程：每 N ms 拿同一把锁 → bump `head` → 取走 `task*` →
+出锁 flush。用途只有一个：`block_if_equal_slot` **没有超时出口**
+（`kthread_abi.h:44`、`bq_system.h` 头注），deadline 必须由第二个唤醒者提供。
+
+> 原「每任务时间片」提案（把硬编码 20 ms 改成 `task::slice_us`、测试线程自设 1 ms）
+> **本轮不做**（裁定 13）。它要改 `resched` 那条 FIX-F3/F4/F5 交接修复路径，
+> 风险与本实验无关。只有当实验矩阵真的出现「1 ms 内积压溢出 1024 槽」的证据，
+> 再单独立调度器草案；D1 的紧轮询不依赖它。
+
+---
+
+## 10. 落地顺序（每跳可编译，目标过 TCG 摸到运行时）
+
+| 跳 | 阶段 | 内容 | 判据 |
+|---|---|---|---|
+| R0 | D0a | RCTL/16K 环/256 缓冲 + 轮询 `e1000e rx <ms>` 原始转储（不开中断） | QEMU：64/1514 B 的 `length` 逐项正确、`EOP=1`、环转一圈不停摆 |
+| R1 | D0b | PCH RX 巨帧三笔（SECRC/FFLT_DBG/RAR→PHY） | 实机 9014 B 单帧进单描述符、`length == 9014`、数据逐字节对 |
+| R2 | D1 | MSI RX 原因 + ISR + 槽环 + 分类计数，消费者紧轮询（不唤醒） | 中断计数与收包计数自洽；槽环 `dropped` 与 `RDT` 前进不互锁 |
+| R3 | D1 | 协商协议 + 测试线程 + 位图/报告 + `rxtest start/status/stop` | 端到端压测出报告，`sent/GPRC/received` 三方对账 |
+| R4 | D2 | `block_if_equal_slot` + 心跳 deadline | 小帧线速不靠紧轮询 |
+
+R0 先轮询是照 `lifecycle_scope_draft.md:306` 已规划的 `e1000e rx <ms>`；
+中断出问题时，至少“环/严格化/补货”那一半是已证的。
+
+R0 与 R1 的先后不可交换：`SECRC` / RAR→PHY 只在巨帧路径上被检验，
+如果先加它们，`SZ_16384` 本身不工作时就分不清「编码不支持」还是「workaround 写错」。
+D0a 用 64/1514 B 就能判 `BSIZE` 是否生效，不需要巨帧 workaround。
+
+---
+
+## 11. 未决
+
+1. **`SZ_16384` 在 I219 上是否真工作**（D0 的全部目的，§9.1）。
+   QEMU 与实机要分别过；失败即路线变更（退 4K + EOP 链），需设计方拍板。
+2. **槽环 depth**：1024 是测试期慷慨值；D2 落地后按实测收缩
+   （小帧线速紧轮询下 256 已够）。收缩前先看 R2/R3 的 `ring_dropped` 实测值。
+3. 中断合并（`ITR`）是否需要在 RX 压测时关闭——当前 `ITR` 只服务 TX，
+   RX 走“关源→扫空→开回”的天然合并，暂不动。
+
+已关闭（2026-11-29 设计方拍板）：
+
+- ~~`stream = 5` 正式占号 vs test-local~~ → **test-local**，不过早设计（裁定 10）；
+- ~~`rx_end` 是否必发~~ → **必发**，本轮假设它自身不丢（裁定 11，§6.1）；
+- ~~调度器「每任务时间片」~~ → **暂不做**，除非实验矩阵暴露 20 ms 粒度污染判据
+  （裁定 13，§9.2）。
