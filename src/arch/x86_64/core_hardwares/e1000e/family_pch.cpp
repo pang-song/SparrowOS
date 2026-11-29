@@ -99,6 +99,15 @@ constexpr uint32_t kResetBlockRetry     = 30;   // i++ < 30（ich8lan.c:2189）
 constexpr uint32_t kResetBlockPollMs    = 10;   // usleep_range(10000, 11000)（ich8lan.c:2190）
 constexpr uint64_t kResetDelayUs        = 100;  // phy->reset_delay_us（ich8lan.c:516）
 constexpr uint64_t kResetSettleUs       = 300;  // usleep_range(150, 300)（phy.c:2157）
+// 全芯片复位（`e1000_reset_hw_ich8lan`，ich8lan.c:4834）：
+//   · 关 PCIe master 后等它在 STATUS 里消失（Linux MASTER_DISABLE_TIMEOUT=800
+//     次 × 100~200 us；这里给 200 次 × 100 us = 20 ms，硬件正常在微秒级完成）；
+//   · RCTL=0 / TCTL=PSP 之后 usleep_range(10000,11000)；
+//   · CTRL = PHY_RST|RST 之后 msleep(20)。
+constexpr uint32_t kMasterDisablePoll    = 200;
+constexpr uint64_t kMasterDisablePollUs  = 100;
+constexpr uint32_t kChipResetSettleMs    = 10;
+constexpr uint32_t kChipResetDelayMs     = 20;
 constexpr uint32_t kCfgDoneDelayMs      = 10;   // e1000e_get_cfg_done_generic: mdelay(10)（phy.c:2169）
 constexpr uint32_t kLanInitTimeout      = 300;  // E1000_ICH8_LAN_INIT_TIMEOUT = 1500 × 200 us
                                                 // → 等总量不变，改成 300 × 1 ms 的睡眠
@@ -1095,16 +1104,63 @@ loc_code_t pch_reset(phy_ctx& ctx)
         return SRC_LOC();
     }
 
-    // ② PHY reset pulse（Linux generic 在 acquire 内写 CTRL）
-    klog::printk(klog::level::INFO, "[e1000e] pch: enter phy-reset\n");
+    // ② 全芯片复位（Linux `e1000_reset_hw_ich8lan()`，ich8lan.c:4834）
+    //
+    // 为什么必须是**全芯片**而不是只脉冲 PHY_RST：Linux 那段注释写得很直白
+    // ——「Full-chip reset requires MAC and PHY reset at the same time to make
+    // sure the interface between MAC and the external PHY is reset.」
+    // 我们此前只写 `CTRL.PHY_RST`，MAC 侧（含 Kumeran 接口、地址过滤表、
+    // TCTL/RCTL）一直是固件留下的现场。实机现象正好落在「MAC↔PHY 这一段」：
+    // link 1000/full、TX 正常，RX 每帧 FCS 坏（D0b 四窗 `frames=0`）。
+    //
+    // 顺序逐条照 Linux：关 PCIe master → 关中断 → 停 TX/RX → 10 ms →
+    // `CTRL = ctrl | PHY_RST | RST` → 20 ms。RST 由硬件自清，不再回写。
+    klog::printk(klog::level::INFO, "[e1000e] pch: enter chip-reset\n");
+
+    // (a) 关 PCIe master：复位期间挂在总线上的请求会让复位不干净。
+    //     超时只告警（Linux 同样只 e_dbg 后继续）。
+    uint32_t ctrl_m = mmio_read32(ctx.regs, regs::CTRL);
+    mmio_write32(ctx.regs, regs::CTRL,
+                 ctrl_m | cbits::ctrl::GIO_MASTER_DISABLE);
+    (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
+    bool master_off = false;
+    for (uint32_t i = 0; i < kMasterDisablePoll; ++i) {
+        if ((mmio_read32(ctx.regs, regs::STATUS) &
+             cbits::status::GIO_MASTER_ENABLE) == 0) {
+            master_off = true;
+            break;
+        }
+        wait_us(kMasterDisablePollUs);
+    }
+    if (!master_off)
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: chip-reset: GIO master still enabled\n");
+
+    // (b) 关中断 + 停 TX/RX，再等 10 ms 让在飞事务落地。
+    mmio_write32(ctx.regs, regs::IMC, 0xFFFFFFFFu);
+    mmio_write32(ctx.regs, regs::RCTL, 0);
+    mmio_write32(ctx.regs, regs::TCTL, cbits::tctl::PSP);
+    (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
+    wait_ms(kChipResetSettleMs);
+
+    // (c) 同一拍置 PHY_RST 与 RST（这是与「只脉冲 PHY_RST」的唯一区别）。
+    klog::printk(klog::level::INFO,
+                 "[e1000e] pch: enter phy-reset (chip reset, MAC+PHY)\n");
     if (pch_swflag_acquire(ctx) != 0)
         return SRC_LOC();
 
     const uint32_t ctrl = mmio_read32(ctx.regs, regs::CTRL);
-    mmio_write32(ctx.regs, regs::CTRL, ctrl | cbits::ctrl::PHY_RST);
+    mmio_write32(ctx.regs, regs::CTRL,
+                 ctrl | cbits::ctrl::PHY_RST | cbits::ctrl::RST);
     (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
-    wait_us(kResetDelayUs);
-    mmio_write32(ctx.regs, regs::CTRL, ctrl);
+    kthread_sleep(kChipResetDelayMs);                    // Linux msleep(20)
+
+    // RST 自清；PHY_RST 若仍置位则显式清掉（generic 的 PHY 复位亦如此），
+    // 清完回读 CTRL 确保没有把复位位留在寄存器里。
+    const uint32_t after = mmio_read32(ctx.regs, regs::CTRL);
+    if ((after & (cbits::ctrl::PHY_RST | cbits::ctrl::RST)) != 0)
+        mmio_write32(ctx.regs, regs::CTRL,
+                     after & ~(cbits::ctrl::PHY_RST | cbits::ctrl::RST));
     (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
 
     pch_swflag_release(ctx);
@@ -1180,6 +1236,29 @@ loc_code_t pch_reset(phy_ctx& ctx)
     else
         klog::printk(klog::level::WARNING,
                      "[e1000e] pch: post-reset warn\n");
+
+    // ⑨ 复位收尾（`e1000_reset_hw_ich8lan` 尾部，ich8lan.c:4926 起）：
+    //    · 再关一次中断并读 ICR 清 residue（复位期间可能积了事件）；
+    //    · `KABGTXD |= BGSQLBIAS` —— AFE 的 band-gap/squelch 偏置。Linux 对
+    //      所有 PCH 无条件写这一位，我们此前只定义了常量、一次没写过。
+    //      它是模拟前端的基准偏置，漏掉的后果就是「能起 link、能发、收不好」。
+    mmio_write32(ctx.regs, regs::IMC, 0xFFFFFFFFu);
+    (void)mmio_read32(ctx.regs, regs::ICR);
+
+    uint32_t kabgtxd = mmio_read32(ctx.regs, regs::KABGTXD);
+    if ((kabgtxd & cbits::kabgtxd::BGSQLBIAS) == 0) {
+        mmio_write32(ctx.regs, regs::KABGTXD,
+                     kabgtxd | cbits::kabgtxd::BGSQLBIAS);
+        (void)mmio_read32(ctx.regs, regs::STATUS);      // e1e_flush
+    }
+    const uint32_t kabgtxd_after = mmio_read32(ctx.regs, regs::KABGTXD);
+    klog::printk(klog::level::INFO,
+                 "[e1000e] pch: KABGTXD=0x%08x (BGSQLBIAS=%u)\n",
+                 (unsigned)kabgtxd_after,
+                 (unsigned)((kabgtxd_after & cbits::kabgtxd::BGSQLBIAS) != 0));
+
+    // `CTRL_EXT.DPG_EN` 的清除只对 `>= pch_ptp` 生效（Linux 的枚举序里
+    // pch_mtp 在 pch_ptp **之前**），本 profile（mtp）不碰。
     return 0;
 }
 
