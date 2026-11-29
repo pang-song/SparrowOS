@@ -581,6 +581,41 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 >   `e1000e phyrd` / `e1000e emird` 对同一组 PHY 寄存器做 **`online` 前后
 >   差分**，找出「PHY 硬复位抹掉、而 NVM 扩展配置区没写回」的那部分。
 >   脚本：`scripts/kshell/e1000e_phy_afex.txt`。
+>
+>   **分层取证结果（2026-11-29 第三轮，日志 `kshell_log_1YF1GK6Z1A2CJKSYDE77`）**：
+>
+>   | 项 | 值 | 读法 |
+>   |---|---|---|
+>   | `algnerrc` | **0** | 不是符号/对齐错 → 不是 PHY 模拟指标（PLL/均衡）的锅 |
+>   | `rlec` | **69** | 长度类错为主 → PHY→MAC 的**帧交付/字节口径** |
+>   | `rxerrc` | 25 | 总口径的一个子集 |
+>   | `cexterr` | 0 | 排除半双工/速率不匹配 |
+>   | `ruc` / `roc` | 0 / 0 | 排除 runt 与 oversize（`roc=0` 说明 16 K 口径在硬件眼里**不是** oversize） |
+>   | `crcerrs` | 92 | 4 s 窗内对端发了约 600 帧（B/L/J 各 ~200），**只有 15% 在 MAC 上留痕** |
+>   | `ring_at_end` | 旧读数 `rdlen=0` 无效 | 采样点在 teardown 之后（9374fbb 已修） |
+>
+>   前/后差分（`e1000e phyrd`，同一组 10 个寄存器）：
+>
+>   | 寄存器 | `online` 前 | `online` 后 | 判读 |
+>   |---|---|---|---|
+>   | 772.16 / 770.17 / 770.18 | 0x4800 / 0xD304 / 0x0A03 | 0x4800 / 0xD704 / 0x0A03 | sw_lcd 写的值**复位前就已经在**（固件/ME 早写好了）→ 回灌是「保真复现」，不是新增 |
+>   | 8 条 EMI（0xB404…0xB64C） | 001C/0009/0010/0018/0018/0018/9C2C/0005 | 完全一致 | 同上，EMI 写入站住了 |
+>   | 769.16 `KMRN_MODE_CTRL` | 0x2180 | 0x0180 | BIT(13) 是巨帧块有意清掉的（Linux 同） |
+>   | 769.23 / 776.20 / 776.23 | 0x8000 / 0xC021 / 0x7E00 | 0x86E0 / 0xC07D / 0xF100 | 巨帧块的写，符合 Linux `e1000_lv_jumbo_workaround_ich8lan(enable=true)` |
+>   | 770.16 `KMRN_FIFO_CTRLSTA` | 0x0204 | **0x0384** | 无人显式写过 → 复位后的硬件默认叠加 link-up 状态位；preamble 字段（14:12）两次都是 0，不是「剥错 preamble」 |
+>
+>   结论 1（诊断）：**rlec 主导 + algnerrc=0 + roc=0**，说明问题不在模拟指标、
+>   也不在 16 K 尺寸，而在「帧被 PHY 交给 MAC 时已经有问题 / 大量帧根本没交」。
+>   结论 2（对拍）：sw_lcd 那一段我们**只是把固件已经写好的值又写了一遍**，
+>   所以 `crcerrs 133→92` 的变化来自复位本身，而不是 R0.6 的新写入。
+>   结论 3（结构性差异）：对拍 `e1000_reset_hw_ich8lan()` 发现我们只脉冲
+>   `CTRL.PHY_RST`，而 Linux 是 `CTRL = ctrl | PHY_RST | RST`（**全芯片复位**，
+>   注释原文：「Full-chip reset requires MAC and PHY reset at the same time to
+>   make sure the interface between MAC and the external PHY is reset.」），
+>   且复位收尾必写 `KABGTXD |= BGSQLBIAS`（AFE 的 band-gap/squelch 基准偏置；
+>   我们此前只定义常量、一次没写）。这两条是**唯一剩下的结构性差异**，
+>   见 c2ce23b（并前置 d987a1f：全芯片复位会清掉 RAR0，所以先补
+>   NVM→RAR0 的编程）。
 
 判据（D0b1 通过 = 三项全过）：
 
