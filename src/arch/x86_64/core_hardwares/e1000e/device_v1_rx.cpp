@@ -223,7 +223,10 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes,
 
     // 两块都是**字节区**（DMA 描述符环 / DMA 缓冲），不是对象：允许整片清零。
     __builtin_memset(static_cast<void*>(ring), 0, ring_bytes);
-    __builtin_memset(static_cast<void*>(buf_va), 0, buf_total);
+    // 缓冲填金丝雀而不是 0：`length != 0 + DD=1` 但内容仍是金丝雀，就说明
+    // **硬件置了完成位却没写数据**（或者是读到了没被写过的缓冲）；填 0 则
+    // 两种可能分不开。金丝雀值 0xA5 不会与任何帧头混淆。
+    __builtin_memset(static_cast<void*>(buf_va), 0xA5, buf_total);
 
     rx_.ring_pa       = ring_pa;
     rx_.ring          = ring;

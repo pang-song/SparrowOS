@@ -402,7 +402,8 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
             log_line(klog::level::INFO, "[e1000e] phy: jumbo ok\n");
     } else if (!jumbo_phy_enable_) {
         log_line(klog::level::INFO,
-                 "[e1000e] phy: jumbo SKIPPED (nojumbo; mtu=%u)\n",
+                 "[e1000e] phy: jumbo SKIPPED (默认关；enable 分支在本机硅片上"
+                 "会把 RX 弄坏，mtu=%u；需要时用 `e1000e online jumbo`)\n",
                  (unsigned)mtu_bytes);
     }
 

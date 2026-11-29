@@ -332,14 +332,25 @@ public:
     void set_log_sink(const e1000e_log_sink& sink) { log_sink_ = sink; }
 
     /**
-     * H4 巨帧 PHY workaround 的开关（默认开）。
+     * H4 巨帧 PHY workaround 的开关，**默认关**（2026-11-29 实机定案）。
      *
-     * 为什么要有：Linux 的 `e1000_lv_jumbo_workaround_ich8lan()` 只在
-     * `mtu > 1500` 时走 enable 分支，而 enable 分支会改 Kumeran 侧的
-     * `769.16` / `769.23` / `776.20` / `776.23`。同一台机器上 Linux 侧
-     * 是以 MTU 1500 跑的（走 **disable** 分支）且收包干净 —— 所以「这块
-     * workaround 到底有没有把 RX 弄坏」必须能用一条命令 A/B 掉，而不是靠
-     * 读代码猜。`e1000e online nojumbo` 就是那条命令（一次 online 内有效）。
+     * 实机 A/B（`kshell_log_99WMX97NEJR7HQS5D93R`，同一次启动内两窗）：
+     *   · 开（`769.16` bit13 清 / `769.23` bits11:5=0x37 / `776.20` /
+     *     `776.23` / KMRN `CTRL`+`HD_CTRL`）→ `frames=0`、`gprc=0`、
+     *     `crcerrs=62`、`rlec=41`，且**每帧比线上短 2 字节**、CRC 全错；
+     *   · 关 → `frames>0`，样本 `len=60/1514`、`status=0x00000003`
+     *     （无 CE）、内容逐字节正确。
+     * 把这一块从 autoneg 之前挪到 link up 之后（A 段）**不改变**上述结果，
+     * 所以是这一组写本身有害，不是时机。
+     *
+     * 语义上这也与 Linux 的默认一致：`e1000_lv_jumbo_workaround_ich8lan()`
+     * 只在 `mtu > 1500` 时走 enable 分支；同一台机器上 Linux 是 MTU 1500
+     * （走 disable 分支，等价于「不动这些寄存器」）且收包干净。本驱动的
+     * MTU 默认 9000 是策略，不该因此把 RX 弄坏 —— 在找出 enable 分支里到底
+     * 哪一条写有害之前，先保持与固件复位默认值一致（实测它们就等于
+     * disable 分支的结果：769.23=0x8000、769.16 bit13=1、776.20=0xC021）。
+     *
+     * `e1000e online jumbo` 可显式打开，留给后续逐条 bisect。
      */
     void set_jumbo_phy(bool enable) { jumbo_phy_enable_ = enable; }
     bool jumbo_phy_enabled() const { return jumbo_phy_enable_; }
@@ -534,7 +545,11 @@ public:
     static constexpr uint32_t rx_buffer_bytes_max = 16384;
 
     /// R0 的取样容量：只留前 N 条完成的描述符给 kshell 逐条打印（有界输出）。
-    static constexpr uint32_t rx_sample_capacity = 8;
+    ///
+    /// 8 → 4（D0b1）：每样本现在打 6 行（1 头 + 4 行 hdr + 1 行 tail），
+    /// 8 个样本就把作业日志的静态环挤爆了 —— 实机上 `rx: done ... frames=`
+    /// 那一行被挤掉，判据反而丢了。4 个样本足够。
+    static constexpr uint32_t rx_sample_capacity = 4;
 
     enum class rx_state_t : uint8_t {
         off = 0,   ///< 环未建立（或已拆除）：RCTL.EN=0
@@ -976,6 +991,7 @@ private:
     rx_report_t    rx_report_;
     rx_sample_t    rx_samples_[rx_sample_capacity];
     /// 见 `set_jumbo_phy()`：只在本次 online 的 `phy_bringup()` 里生效。
-    bool           jumbo_phy_enable_ = true;
+    /// 默认 false —— H4 enable 分支在本机硅片上会把 RX 弄坏（实机 A/B 证据）。
+    bool           jumbo_phy_enable_ = false;
     uint32_t       rx_sample_count_;   ///< 已填的取样条数（≤ 容量）
 };

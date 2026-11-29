@@ -36,9 +36,11 @@ loc_code_t probe_in_job()
     return rc;
 }
 
-/// `e1000e online nojumbo` 的开关（单实例、单作业，静态位足够）。
+/// `e1000e online jumbo` 的开关（单实例、单作业，静态位足够）。
+/// 默认 false：H4 巨帧 PHY workaround 的 enable 分支在本机硅片上会把 RX 弄坏
+/// （实机 A/B 见 device_v1.hpp 的 `set_jumbo_phy()` 注释）。
 /// 由 `do_online` 在启动作业前置位，`online_body` 在作业线程里应用到设备对象。
-static bool g_jumbo_phy_enable = true;
+static bool g_jumbo_phy_enable = false;
 
 KURD_t online_body(void*)
 {
@@ -76,14 +78,15 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "online"))
         return fail();
 
-    // 可选 `nojumbo`：跳过 H4 巨帧 PHY workaround（D0b1 的 A/B 开关）。
-    // 位置任意：先扫一遍余下 token，命中就从解析里摘掉。
-    bool nojumbo = false;
+    // 可选 `jumbo` / `nojumbo`（D0b1 的 A/B 开关）。默认**不跑** H4 巨帧
+    // PHY workaround；`jumbo` 显式打开，`nojumbo` 只是历史脚本的别名。
+    bool jumbo = false;
     const token_t* argv[8] = {};
     uint32_t argc = 0;
     for (uint32_t i = 0; i < line->token_count && argc < 8; ++i) {
-        if (i == 2 && tok_is(line->tokens[i], "nojumbo")) {
-            nojumbo = true;
+        if (i == 2 && (tok_is(line->tokens[i], "jumbo") ||
+                       tok_is(line->tokens[i], "nojumbo"))) {
+            jumbo = tok_is(line->tokens[i], "jumbo");
             continue;
         }
         argv[argc++] = &line->tokens[i];
@@ -127,7 +130,7 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
         g_bdf = bdf;
     }
 
-    g_jumbo_phy_enable = !nojumbo;
+    g_jumbo_phy_enable = jumbo;
 
     uint32_t id = 0;
     if (!job_launch(job_kind_t::online, online_body, 0, 0, &id, out))
@@ -137,7 +140,7 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
               "[e1000e] job: start id=%u kind=online bdf=%04x:%02x:%02x.%x "
               "jumbo_phy=%u\n",
               (unsigned)id, (unsigned)bdf.seg, (unsigned)bdf.bus,
-              (unsigned)bdf.dev, (unsigned)bdf.func, nojumbo ? 0u : 1u);
+              (unsigned)bdf.dev, (unsigned)bdf.func, jumbo ? 1u : 0u);
     out.print(klog::level::INFO,
               "[e1000e] online: started (probe runs in the job thread; "
               "`e1000e status` collects its log)\n");
