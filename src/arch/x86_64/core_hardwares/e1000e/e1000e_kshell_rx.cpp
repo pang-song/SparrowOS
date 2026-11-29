@@ -1,0 +1,255 @@
+/**
+ * e1000e_kshell_rx.cpp — `e1000e rx [ms]`（R0 / D0 裸轮询验证）
+ *
+ * 从 `e1000e_kshell_commands.cpp` 拆出（纯移动，无逻辑变化）。
+ *
+ * 只回答一个问题：**`BSEX=1 + SZ_16384` 在这块硬件上能不能把整帧收进单个
+ * 描述符**。所以不建槽环、不解析 EtherType、不开中断：`rx_setup` → 窗口内
+ * 紧轮询 `rx_service()` → 打印计数与前 8 条取样 → `rx_teardown`。
+ *
+ * 判据（作业成败）：setup/teardown 失败 → failed；窗口内 `frames == 0` →
+ * failed；`non_eop / bad_frame / len_saturated` 只告警，要与对端 pcap 一起判读。
+ *
+ * 模块总览与拆分地图见 `e1000e_kshell_internal.hpp`。
+ */
+
+#include "e1000e_kshell_internal.hpp"
+
+#include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"  // RCTL / RFCTL 位
+#include "Scheduler/kthread_abi.h"               // kthread_yield
+#include "ktime.h"                               // get_microsecond_stamp
+#include "log/printk.h"
+
+namespace e1000e_shell {
+
+namespace {
+
+namespace regs  = e1000e_abi::regs;
+namespace cbits = e1000e_abi::bits;
+
+
+/// `RCTL` 尺寸编码的人读形式（只用于 R0 的 D0 判读行，不参与任何判定逻辑）。
+const char* rctl_bsize_name(uint32_t rctl)
+{
+    if ((rctl & cbits::rctl::BSEX) == 0)
+        return "<=2048(BSEX=0)";
+    switch (rctl & 0x00030000u) {
+    case cbits::rctl::SZ_16384: return "16384";
+    case cbits::rctl::SZ_8192:  return "8192";
+    case cbits::rctl::SZ_4096:  return "4096";
+    default:                    return "reserved";
+    }
+}
+
+/// R0 观测窗口的默认/上限（毫秒）。上限只防误输入，不是硬件约束。
+constexpr uint32_t kRxDefaultMs = 3000;
+constexpr uint32_t kRxMaxMs     = 60000;
+
+}  // namespace
+
+
+/**
+ * R0 / D0：裸 RX 验证作业体（草案 §9.1）。
+ *
+ * 只回答一个问题：**`BSEX=1 + SZ_16384` 在这块硬件上能不能把整帧收进
+ * 单个描述符**。所以这里不建槽环、不解析 EtherType、不开中断：
+ *
+ *   建环（`rx_setup`，含 RCTL/RDLEN 回读自证）
+ *   → 打印 D0 判读行（rctl / rdlen / rdh / rdt / pba）
+ *   → 窗口内紧轮询 `rx_service()`（`ms` 由命令参数给；空转用 `pause`，
+ *     每 4096 次空轮让一次 CPU —— R0 是取证，不是线速压测）
+ *   → 打印计数 + 前 8 条取样（length/status/前 16 B）
+ *   → 拆环（`rx_teardown`，停 EN → 10 ms → 零环回读 → 释放）
+ *
+ * 判据（作业成败）：
+ *   · setup / teardown 失败 → failed（带 phase 与回读值）；
+ *   · `frames == 0` → failed：窗口内一帧没收到，说明对端没发或 RX 不通，
+ *     两种情况都必须先解决才能谈 D0 通过；
+ *   · `non_eop / bad_frame / len_saturated` 非 0 → 只在日志里告警，**不**
+ *     自动判失败：它们是「16 K 编码没生效」或「线上坏帧」的证据，
+ *     要与对端 pcap 一起判读（草案 §9.1 的三项关键判读）。
+ */
+KURD_t rx_body(void*)
+{
+    const job_snapshot_t snap = job_snapshot();
+    const uint32_t ms = snap.n;
+
+    job_note(klog::level::INFO, "[e1000e] rx_body: enter ms=%u\n", (unsigned)ms);
+
+    if (g_dev->phase() != e1000e_device_v1_t::phase_t::tx_ready) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] rx: not ready phase=%s dev=%04x:%04x "
+                 "(run `e1000e online` first)\n",
+                 phase_name(g_dev->phase()),
+                 (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id());
+        job_finish(job_kind_t::rx, snap.id, (uint64_t)SRC_LOC());
+        return KURD_t{};
+    }
+
+    const loc_code_t src = g_dev->rx_setup();
+    if (src != 0) {
+        const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
+        job_note(klog::level::ERROR,
+                 "[e1000e] rx: setup failed rctl_before=0x%08x cfg=0x%08x "
+                 "after=0x%08x rdlen=0x%08x phase=%s\n",
+                 (unsigned)r.rctl_before, (unsigned)r.rctl_configured,
+                 (unsigned)r.rctl_after, (unsigned)r.rdlen_readback,
+                 phase_name(g_dev->phase()));
+        job_finish(job_kind_t::rx, snap.id, (uint64_t)src);
+        return KURD_t{};
+    }
+
+    {
+        const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
+        // D0 判读行：字段固定，脚本/人工都能一眼对上。
+        job_note(klog::level::INFO,
+                 "[e1000e] rx_d0: rctl_before=0x%08x rctl=0x%08x "
+                 "bsex=%u bsize=%s secrc=%u en=%u lpe=%u bam=%u\n",
+                 (unsigned)r.rctl_before, (unsigned)r.rctl_after,
+                 (r.rctl_after & cbits::rctl::BSEX) ? 1u : 0u,
+                 rctl_bsize_name(r.rctl_after),
+                 (r.rctl_after & cbits::rctl::SECRC) ? 1u : 0u,
+                 (r.rctl_after & cbits::rctl::EN) ? 1u : 0u,
+                 (r.rctl_after & cbits::rctl::LPE) ? 1u : 0u,
+                 (r.rctl_after & cbits::rctl::BAM) ? 1u : 0u);
+        job_note(klog::level::INFO,
+                 "[e1000e] rx_d0: rdlen=0x%08x rdh=%u rdt=%u "
+                 "rfctl=0x%08x exten=%u pba=0x%06x depth=%u buf=%u\n",
+                 (unsigned)r.rdlen_readback, (unsigned)r.rdh_at_setup,
+                 (unsigned)r.rdt_at_setup, (unsigned)r.rfctl_after,
+                 (r.rfctl_after & cbits::rfctl::EXTEN) ? 1u : 0u,
+                 (unsigned)r.pba,
+                 (unsigned)e1000e_device_v1_t::rx_desc_count,
+                 (unsigned)e1000e_device_v1_t::rx_buffer_bytes);
+        job_note(klog::level::INFO,
+                 "[e1000e] rx_d0: hw_at_setup gprc=%u mpc=%u rnbc=%u "
+                 "crcerrs=%u ruc=%u roc=%u\n",
+                 (unsigned)r.at_setup.gprc, (unsigned)r.at_setup.mpc,
+                 (unsigned)r.at_setup.rnbc, (unsigned)r.at_setup.crcerrs,
+                 (unsigned)r.at_setup.ruc, (unsigned)r.at_setup.roc);
+    }
+
+    // ── 观测窗口：紧轮询（R0 不去睡：20 ms 的唤醒粒度会漏掉整段证据）──
+    const uint64_t t0_us  = ktime::get_microsecond_stamp();
+    const uint64_t until  = t0_us + uint64_t(ms) * 1000ull;
+    uint64_t drained_total = 0;
+    uint32_t rounds = 0;
+    uint32_t empty_rounds = 0;
+
+    while (ktime::get_microsecond_stamp() < until) {
+        const uint32_t got = g_dev->rx_service(0);
+        ++rounds;
+        drained_total += got;
+        if (got == 0) {
+            ++empty_rounds;
+            asm volatile("pause" ::: "memory");
+            // 每 4096 次空轮让一次 CPU：R0 是取证窗口，不能让同核的 shell
+            // 线程完全饿死（H2b 实机教训）。这**不是**丢帧风险来源：
+            // 环里 256 个槽兜着，且 kthread_yield 只是一次调度点。
+            if ((empty_rounds & 0xFFFu) == 0)
+                kthread_yield();
+        }
+    }
+
+    const uint64_t dt_us = ktime::get_microsecond_stamp() - t0_us;
+    const e1000e_device_v1_t::rx_stats_t st = g_dev->rx_stats();
+    const uint32_t nsamp = g_dev->rx_sample_count();
+    e1000e_device_v1_t::rx_sample_t samples[e1000e_device_v1_t::rx_sample_capacity];
+    for (uint32_t i = 0; i < nsamp; ++i)
+        samples[i] = g_dev->rx_samples()[i];
+
+    const loc_code_t trc = g_dev->rx_teardown();
+    const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
+
+    job_note(klog::level::INFO,
+             "[e1000e] rx: done frames=%lu bytes=%lu min=%u max=%u "
+             "polls=%lu drained=%lu empty_rounds=%u elapsed_ms=%lu\n",
+             (unsigned long)st.frames, (unsigned long)st.bytes,
+             st.frames ? (unsigned)st.min_len : 0u, (unsigned)st.max_len,
+             (unsigned long)st.polls, (unsigned long)drained_total,
+             (unsigned)empty_rounds, (unsigned long)(dt_us / 1000ull));
+    job_note(klog::level::INFO,
+             "[e1000e] rx: drop non_eop=%lu bad_frame=%lu runt=%lu "
+             "len_saturated=%lu (saturated => length hit %u, 可能被截断)\n",
+             (unsigned long)st.non_eop, (unsigned long)st.bad_frame,
+             (unsigned long)st.runt, (unsigned long)st.len_saturated,
+             (unsigned)e1000e_device_v1_t::rx_buffer_bytes);
+
+    // 硬件 delta：`R/clr` 只能做差。判读规则见草案 §5.4。
+    const long dgprc = (long)r.at_teardown.gprc - (long)r.at_setup.gprc;
+    const long dmpc  = (long)r.at_teardown.mpc  - (long)r.at_setup.mpc;
+    const long drnbc = (long)r.at_teardown.rnbc - (long)r.at_setup.rnbc;
+    const long dcrc  = (long)r.at_teardown.crcerrs - (long)r.at_setup.crcerrs;
+    job_note(klog::level::INFO,
+             "[e1000e] rx: hw_delta gprc=%ld mpc=%ld rnbc=%ld crcerrs=%ld "
+             "(gprc 是 MAC 到底收了多少；mpc/rnbc > 0 表示 FIFO/环耗尽)\n",
+             dgprc, dmpc, drnbc, dcrc);
+
+    for (uint32_t i = 0; i < nsamp; ++i) {
+        const e1000e_device_v1_t::rx_sample_t& s = samples[i];
+        job_note(klog::level::INFO,
+                 "[e1000e] rx_sample[%u]: idx=%u len=%u status=0x%08x "
+                 "hdr=%02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x "
+                 "%02x %02x %02x %02x %02x %02x\n",
+                 (unsigned)i, (unsigned)s.desc_idx, (unsigned)s.length,
+                 (unsigned)s.status_error,
+                 s.hdr[0], s.hdr[1], s.hdr[2], s.hdr[3], s.hdr[4], s.hdr[5],
+                 s.hdr[6], s.hdr[7], s.hdr[8], s.hdr[9], s.hdr[10], s.hdr[11],
+                 s.hdr[12], s.hdr[13], s.hdr[14], s.hdr[15]);
+    }
+
+    if (trc != 0) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] rx: teardown failed (ring regs not clearable) "
+                 "rdlen=0x%08x rdh=%u rdt=%u\n",
+                 (unsigned)g_dev->read_reg(regs::RDLEN(0)),
+                 (unsigned)g_dev->read_reg(regs::RDH(0)),
+                 (unsigned)g_dev->read_reg(regs::RDT(0)));
+        job_finish(job_kind_t::rx, snap.id, (uint64_t)trc);
+        return KURD_t{};
+    }
+
+    if (st.frames == 0) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] rx: no frames in %u ms window "
+                 "(tester silent, or RX path broken)\n", (unsigned)ms);
+        job_finish(job_kind_t::rx, snap.id, (uint64_t)SRC_LOC());
+        return KURD_t{};
+    }
+
+    job_finish(job_kind_t::rx, snap.id, 0);
+    return KURD_t{};
+}
+
+/// `e1000e rx <ms>` —— R0 / D0 的裸 RX 验证启动器。
+/// 命令只校验参数并起 worker，立即返回；观测窗口在 worker 里跑。
+KURD_t do_rx(const line_t* line, exec_log_slice& out)
+{
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR, "[e1000e] rx: online first\n");
+        return fail();
+    }
+
+    uint32_t ms = kRxDefaultMs;
+    if (line->token_count >= 3 &&
+        (!token_u32(line->tokens[2], kRxMaxMs, &ms) || ms == 0)) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] rx: bad ms (1..%u)\n", (unsigned)kRxMaxMs);
+        return fail();
+    }
+
+    if (refuse_if_job_busy(out, "rx"))
+        return fail();
+
+    uint32_t id = 0;
+    if (!job_launch(job_kind_t::rx, rx_body, 0, ms, &id, out))
+        return fail();
+
+    out.print(klog::level::INFO,
+              "[e1000e] job: start id=%u kind=rx ms=%u\n",
+              (unsigned)id, (unsigned)ms);
+    return KURD_t{};
+}
+
+
+}  // namespace e1000e_shell

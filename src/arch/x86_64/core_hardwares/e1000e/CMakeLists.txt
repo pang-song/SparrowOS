@@ -49,7 +49,17 @@ set(e1000e_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/phy_mdic.cpp               # H1：共用 MDIC 传输 + BMCR 上电 + PHY ID
     ${CMAKE_CURRENT_SOURCE_DIR}/family_82574.cpp           # H1：82574/82583 profile + 4 个 ops
     ${CMAKE_CURRENT_SOURCE_DIR}/family_pch.cpp             # H2a：I219 PCH profile（HV 只读地址规则）
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_commands.cpp # kshell `e1000e`
+    # kshell `e1000e` 命令面：一条重命令一个文件，共享声明在
+    # e1000e_kshell_internal.hpp（本目录私有）；commands.cpp 只留分发与注册。
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_commands.cpp # 总述 + 顶层分发 + 命令表
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_job.cpp      # 单设备单作业状态机 + 静态文本环
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_support.cpp  # 设备句柄 / 解析 / 自动定位 / 帧缓冲
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_online.cpp   # online / offline
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_tx.cpp       # tx / txhold
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_hello.cpp    # hello（25 B 契约帧）
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_burst.cpp    # burst（环回收压测）
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_rx.cpp       # rx（R0 / D0 裸轮询）
+    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_diag.cpp     # status / jobs / regs / phy*
 )
 
 add_library(e1000e_kernel_module OBJECT ${e1000e_kernel_layer_SOURCE})
