@@ -558,10 +558,18 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 失败策略：校验和不过 / `addr|page` 超出 `0x1FFF` / 任一写失败 →
 **整段跳过 + `ERROR` 日志**，绝不拿脏数据写 PHY。
 
-> 状态（2026-11-29）：**R0.5 已落地** —— `family_pch_nvm.cpp`（flash 窗口 /
-> bank 检测 / SPT+ 的 32 位访问）+ 只读命令面 `e1000e nvm <word> [count]`，
-> 82574 家族填 `nullptr` 并给出准确报错（「这条路没有」，不是「读失败」）。
-> **尚未上实机**：与 `ethtool -e` 的逐字节对账没做，R0.6 不动。
+> 状态（2026-11-29）：
+>
+> - **R0.5 已过实机对账** —— `family_pch_nvm.cpp`（flash 窗口 / bank 检测 /
+>   SPT+ 的 32 位访问）+ 只读命令面 `e1000e nvm <word> [count]`。判据 1 全过：
+>   字 96..139 与 Linux `ethtool -e` **逐字节一致**、字 0..0x3F 之和
+>   = `0xBABA`、NVM MAC 字 = `RAR0`、签名字 0x13 判定 bank 0 有效。
+> - **R0.6 已落地**（`pch_sw_lcd_config()`，挂在 `pch_reset()` 的 post-reset
+>   段，Linux 顺序：清 host-wakeup → LCD → OEM bits）。与 Linux 的三处故意
+>   差异：① 写 PHY 前先验 NVM 校验和 `0xBABA`；② 任何失败**整段跳过 +
+>   ERROR**、不阻断 online（Linux 是 return，会让 bring-up 直接失败）；
+>   ③ 不做同段的 SMBus 地址 / `HV_LED_CONFIG`（BMC 与 LED，不碰数据面）。
+>   实机判据 2/3（11 条写落地 + B/L 流收包）待跑。
 
 判据（D0b1 通过 = 三项全过）：
 

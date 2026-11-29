@@ -59,6 +59,7 @@
 
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"        // CTRL / STATUS / EXTCNF_CTRL
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // bits::ctrl / extcnf_ctrl / fwsm
+#include "arch/x86_64/core_hardwares/e1000e/nvm.hpp"        // nvm::eeprom::SUM（校验和自证）
 #include "arch/x86_64/core_hardwares/e1000e/phy.hpp"        // hv / igp / smb / ulp / mii
 #include "Scheduler/kthread_abi.h"                           // kthread_sleep（≥1 ms 不忙等）
 #include "ktime.h"                                          // microsecond_polling（短延时）
@@ -845,18 +846,180 @@ loc_code_t pch_oem_bits_config(phy_ctx& ctx, bool d0_state)
     return rc;
 }
 
+// ════════════════════════════════════════════════════════════════
+// sw_lcd_config（D0b1 / R0.6）：NVM 扩展配置区 → PHY
+// ════════════════════════════════════════════════════════════════
+
+/// 扩展配置区里「页选择」用的寄存器号（Linux `IGP01E1000_PHY_PAGE_SELECT`）。
+constexpr uint16_t kLcdPageSelect = 0x1F;
+
+/**
+ * `e1000_sw_lcd_config_ich8lan()`（ich8lan.c:2240）里对**数据面**有效的部分。
+ *
+ * 为什么必须有：PCH 的 PHY 平台调校（AFE / Kumeran / in-band / PM_CTRL 那一组）
+ * 不在 PHY 的 ROM 里，而在 NVM 的「扩展配置区」；该区在掉电/复位后**不会**
+ * 自动重载（Linux 函数头注原话），所以每次 PHY 复位后由 SW 读出来写回。
+ * 我们以前一条都没写 —— 实机表现为 RX 逐帧 FCS 坏（D0b 四窗 `frames=0`、
+ * `crcerrs` ≈ 每窗 B+L 帧数），而 TX 正常。
+ *
+ * 读法（形状现场算，不写死任何值）：
+ *   word_addr = ((EXTCNF_CTRL & 0x0FFF0000) >> 16) << 1    // DWORD → 字
+ *   项数      =  (EXTCNF_SIZE & 0x00FF0000) >> 16
+ *   每项两字：**先值、后地址**；地址 == 0x1F 是页选择（`addr |= page` 后继续），
+ *   其余用 `addr |= 当前页` 写一条 PHY 寄存器。
+ *
+ * 与 Linux 的**故意差异**（都落日志，不静默）：
+ *   ① 先把 NVM 字 0..0x3F 求和，必须等于 `NVM_SUM`(0xBABA) 才敢写 PHY。
+ *      Linux 不校验；但 flash 协议读错时值常常「看着合理」，脏值写进 PHY
+ *      比不写危险得多（D0b1 §9.2 的失败策略）。
+ *   ② 校验和不过 / 读失败 / 任一条写失败 → **整段跳过 + ERROR**，不阻断
+ *      online（Linux 是 return ret_val，会让整条 bring-up 失败）。
+ *   ③ 不做同段的 `e1000_write_smbus_addr()` + `HV_LED_CONFIG`：那是 BMC
+ *      SMBus 地址与 LED 极性，不碰数据面；需要 NVM 的 SMBus 字，属另一块。
+ *
+ * 整段持 SWFLAG（与 Linux 的 `phy.ops.acquire` 等价），内部一律走
+ * `pch_write_locked`，不嵌套 acquire。
+ */
+loc_code_t pch_sw_lcd_config(phy_ctx& ctx)
+{
+    if (ctx.regs == nullptr)
+        return SRC_LOC();
+
+    // ① SW_CONFIG=0 → 硬件自己配置 PHY，SW 不插手（Linux 同样直接返回 0）。
+    if ((mmio_read32(ctx.regs, regs::FEXTNVM) &
+         cbits::fextnvm::SW_CONFIG_ICH8M) == 0) {
+        klog::printk(klog::level::INFO,
+                     "[e1000e] pch: sw_lcd: hardware configures PHY "
+                     "(FEXTNVM.SW_CONFIG=0), skip\n");
+        return 0;
+    }
+
+    const uint32_t ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
+    const uint32_t size = mmio_read32(ctx.regs, regs::EXTCNF_SIZE);
+    const uint32_t count =
+        (size & cbits::extcnf_size::EXT_PCIE_LENGTH_MASK) >>
+        cbits::extcnf_size::EXT_PCIE_LENGTH_SHIFT;
+    const uint32_t base_dword =
+        (ctrl & cbits::extcnf_ctrl::EXT_CNF_POINTER_MASK) >>
+        cbits::extcnf_ctrl::EXT_CNF_POINTER_SHIFT;
+
+    if (count == 0) {
+        klog::printk(klog::level::INFO,
+                     "[e1000e] pch: sw_lcd: ext region empty "
+                     "(EXTCNF_SIZE=0x%08x), skip\n", (unsigned)size);
+        return 0;
+    }
+
+    const uint32_t word_addr = base_dword << 1;
+
+    // ② 校验和自证（我们的策略，不是 Linux 的）
+    uint32_t sum = 0;
+    {
+        uint16_t head[64];
+        if (pch_nvm_read_words(ctx.regs, 0, 64, head) != 0) {
+            klog::printk(klog::level::ERROR,
+                         "[e1000e] pch: sw_lcd: NVM head read failed, skip\n");
+            return SRC_LOC();
+        }
+        for (uint32_t i = 0; i < 64; ++i)
+            sum += head[i];
+        sum &= 0xFFFFu;
+        if (sum != e1000e_abi::nvm::eeprom::SUM) {
+            klog::printk(klog::level::ERROR,
+                         "[e1000e] pch: sw_lcd: NVM checksum 0x%04x != "
+                         "0x%04x, skip (不拿脏值写 PHY)\n",
+                         (unsigned)sum,
+                         (unsigned)e1000e_abi::nvm::eeprom::SUM);
+            return SRC_LOC();
+        }
+    }
+
+    // ③ 整段持 SWFLAG
+    if (pch_swflag_acquire(ctx) != 0) {
+        klog::printk(klog::level::ERROR,
+                     "[e1000e] pch: sw_lcd: swflag acquire failed, skip\n");
+        return SRC_LOC();
+    }
+
+    klog::printk(klog::level::INFO,
+                 "[e1000e] pch: sw_lcd begin base_word=0x%04x count=%u "
+                 "checksum=0x%04x\n",
+                 (unsigned)word_addr, (unsigned)count, (unsigned)sum);
+
+    // 分批读：一次 16 项 = 32 字。栈上不放大缓冲，flash 往返也不至于太碎。
+    constexpr uint32_t kPairsPerBatch = 16;
+    uint16_t page = 0;
+    uint32_t written = 0;
+    loc_code_t rc = 0;
+
+    for (uint32_t i = 0; i < count;) {
+        const uint32_t batch =
+            (count - i > kPairsPerBatch) ? kPairsPerBatch : (count - i);
+        const uint32_t at = word_addr + i * 2;
+        uint16_t buf[kPairsPerBatch * 2];
+
+        if (at > 0xFFFFu ||
+            pch_nvm_read_words(ctx.regs, static_cast<uint16_t>(at),
+                               static_cast<uint16_t>(batch * 2), buf) != 0) {
+            klog::printk(klog::level::ERROR,
+                         "[e1000e] pch: sw_lcd: NVM read failed at word "
+                         "0x%04x (item %u), abort\n",
+                         (unsigned)at, (unsigned)i);
+            rc = SRC_LOC();
+            break;
+        }
+
+        for (uint32_t k = 0; k < batch; ++k) {
+            const uint16_t value = buf[k * 2];
+            uint16_t addr = buf[k * 2 + 1];
+
+            if (addr == kLcdPageSelect) {
+                page = value;              // 页选择项本身不是写
+                continue;
+            }
+            addr = static_cast<uint16_t>((addr & 0x1Fu) | page);
+
+            const uint32_t pg = addr >> paddr::PAGE_SHIFT;
+            const uint32_t rg = addr & paddr::MAX_REG_ADDRESS;
+            const loc_code_t wrc = pch_write_locked(ctx, pg, rg, value);
+            if (wrc != 0) {
+                klog::printk(klog::level::ERROR,
+                             "[e1000e] pch: sw_lcd: write failed item=%u "
+                             "page=%u reg=%u value=0x%04x, abort\n",
+                             (unsigned)(i + k), (unsigned)pg, (unsigned)rg,
+                             (unsigned)value);
+                rc = wrc;
+                break;
+            }
+            ++written;
+            klog::printk(klog::level::INFO,
+                         "[e1000e] pch: sw_lcd: page=%u reg=%u value=0x%04x\n",
+                         (unsigned)pg, (unsigned)rg, (unsigned)value);
+        }
+        if (rc != 0)
+            break;
+        i += batch;
+    }
+
+    pch_swflag_release(ctx);
+
+    if (rc == 0)
+        klog::printk(klog::level::INFO,
+                     "[e1000e] pch: sw_lcd ok (writes=%u)\n",
+                     (unsigned)written);
+    return rc;
+}
+
 /**
  * `e1000_post_phy_reset_ich8lan`（ich8lan.c:3007）里对 pch_mtp 生效的部分：
  *   ① 复位未被 ME 禁时，等 10 ms 让硬件静下来；
  *   ② 清 `BM_PORT_GEN_CFG.BM_WUC_HOST_WU_BIT`（812/82577 的 Rx buffer 隐患，
  *      Linux 对所有 >= pchlan 的 MAC 都做）；
- *   ③ `oem_bits_config(d0=true)`；
- *   ④ `sw_lcd_config`：本跳**未实现**（需要 NVM flash 读）。实机
- *      `FEXTNVM.SW_CONFIG=1`、`ext_len!=0`，所以这里明确打一行 WARNING，
- *      不假装做过——LCD 缺失是下一步（H2e-2）的独立变量。
+ *   ③ `sw_lcd_config`：NVM 扩展配置区 → PHY（D0b1 / R0.6，见下）；
+ *   ④ `oem_bits_config(d0=true)`。
  *
- * 返回值：①② 失败只告警不阻断（与 Linux 的 void 语义一致）；
- * ③ 的失败上抛，让调用方日志能定位到 oem-bits 这一步。
+ * 返回值：①②③ 失败只告警不阻断（③ 见函数头注的「故意差异 ②」）；
+ * ④ 的失败上抛，让调用方日志能定位到 oem-bits 这一步。
  */
 loc_code_t pch_post_reset(phy_ctx& ctx)
 {
@@ -882,27 +1045,22 @@ loc_code_t pch_post_reset(phy_ctx& ctx)
                      "[e1000e] pch: BM_PORT_GEN_CFG read failed\n");
     }
 
-    // ③ OEM bits：这一步直接决定 1000 是否被 a1000_dis 禁掉。
+    // ③ sw_lcd_config：NVM 扩展配置区 → PHY（D0b1 / R0.6）
+    //
+    // 失败只告警不阻断：整段跳过时 PHY 回到「只有 ROM 默认值」的状态，
+    // online 仍然能起 link（TX 可用），RX 则会以「每一帧 FCS 坏」的形式
+    // 暴露——比让整条 bring-up 在 reset 阶段就断掉更容易判读。
+    if (pch_sw_lcd_config(ctx) != 0)
+        klog::printk(klog::level::WARNING,
+                     "[e1000e] pch: sw_lcd warn (整段跳过，PHY 只有 ROM 默认值)\n");
+
+    // ④ OEM bits：这一步直接决定 1000 是否被 a1000_dis 禁掉。
     const loc_code_t oem_rc = pch_oem_bits_config(ctx, true);
     if (oem_rc == 0) {
         klog::printk(klog::level::INFO,
                      "[e1000e] pch: oem-bits ok (GBE_DIS/LPLU per PHY_CTRL)\n");
     } else {
         klog::printk(klog::level::WARNING, "[e1000e] pch: oem-bits warn\n");
-    }
-
-    // ④ sw_lcd_config：SW_CONFIG=1 时 Linux 会从 NVM 扩展配置区（本例
-    //    ext_len!=0）写 PHY。未实现前先把事实打出来，避免误以为已对齐。
-    if ((mmio_read32(ctx.regs, regs::FEXTNVM) &
-         cbits::fextnvm::SW_CONFIG_ICH8M) != 0) {
-        const uint32_t size = mmio_read32(ctx.regs, regs::EXTCNF_SIZE);
-        const uint32_t ext_len =
-            (size & cbits::extcnf_size::EXT_PCIE_LENGTH_MASK) >>
-            cbits::extcnf_size::EXT_PCIE_LENGTH_SHIFT;
-        klog::printk(klog::level::WARNING,
-                     "[e1000e] pch: sw_lcd_config not implemented "
-                     "(ext_len=%u) — H2e-2\n",
-                     (unsigned)ext_len);
     }
 
     return oem_rc;
