@@ -1,0 +1,67 @@
+# /scripts/e1000e_jumbo_mac.txt —— D0b 巨帧：只开 MAC 侧 workaround 能不能收 9014 B
+#
+# 定位：一次性取证脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── 已有结论 ────────────────────────────────────────────────
+# 第八轮 bisect（kshell_log_ATB957BEBS3WDXEMXDSZ）逐组结果：
+#   mask=1（KMRN CTRL bit0）    → frames=0 gprc=0 crcerrs=0  ❌ 内部通路全断
+#   mask=2（769.23 bits11:5）   → frames=0 gprc=0 crcerrs=0  ❌ 同上
+#   mask=4（769.16 清 bit13）   → frames=52 gprc=52          ✅
+#   mask=8（776.20+776.23）     → frames=52 gprc=52          ✅
+# 五次 bringup 线上 link 都是 1000/full ⇒ mask=1/2 是**内部** PHY→MAC 被切断，
+# 不是掉链。`e1000_lv_jumbo_workaround_ich8lan` 的 PHY 部分是给 82579 写的。
+#
+# 于是本机只剩一条没被证否的：**MAC 侧** `FFLT_DBG`（清 bit14、置 bits17:15=7）。
+# 这一轮就是试它。
+#
+# ── 顺带一个脚本纪律（上一轮学到的）────────────────────────────
+# **每个 rx 窗口前面必须 offline + online**：同一 online 内连续两个 rx 窗口时，
+# 第二个窗口的样本会读到缓冲金丝雀（0xA5）—— 硬件报了 DD/长度，但数据没落进
+# 我们读的页。隔一次 online 就正常（上一轮 5 个窗口全是真实数据）。
+#
+# ── 判读 ───────────────────────────────────────────────────
+# 看 `rx: done ... min=/max=`：
+#   max ≈ 9014（或 9018，取决于 SECRC）→ 巨帧整帧入环，D0b 的 SZ_16384 可裁；
+#   max ≈ 3xxx（当前 3078）           → 仍然被截，MAC 侧不是答案。
+
+log status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# A. 基线（jumbo mask=0）：确认 B/L 干净、J 被截（max≈3 KB）
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e online
+e1000e status
+e1000e rx 1500
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# B. `jumbo`（= MAC 侧 0x10）：产品口径
+#    该看：`jumbo-mac: FFLT_DBG 0x........ -> 0x........`
+#          `rx: done ... max=` 是否变成 9014
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online jumbo
+e1000e status
+e1000e rx 2000
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# C. 同配置 rxbad（隔一次 online，取样可信）：看 J 的实际长度分布与尾部
+#    len 分布里如果出现 ~9018 的条目 → 巨帧整帧到了；
+#    仍然是 3xxx + status 带 RXE → 截断另有原因（下一步查 RX FIFO / PBA）。
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online jumbo
+e1000e status
+e1000e rxbad 2500
+e1000e status
+
+kglog
+log flush
