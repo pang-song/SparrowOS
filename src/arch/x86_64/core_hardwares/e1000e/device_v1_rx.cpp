@@ -19,6 +19,7 @@
 #include "memory/FreePagesAllocator.h"                   // FreePagesAllocator
 #include "memory/main_phyaddr_access_window.h"           // PHYACC_VA
 #include "memory/memory_base.h"                          // page_state_t / BUDDY_ALLOC_DEFAULT_FLAG
+#include "log/printk.h"                                  // klog::level（log_line 的级别）
 
 #include "device_v1_internal.hpp"                        // kDrainTimeoutUs
 
@@ -103,8 +104,83 @@ e1000e_device_v1_t::rx_hw_stats_t e1000e_device_v1_t::read_rx_hw_stats() const
     return s;
 }
 
-loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
+// ════════════════════════════════════════════════════════════════
+// 接收地址（RAR0）：NVM → MAC
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t e1000e_device_v1_t::rx_addrs_setup()
 {
+    if (regs_ == nullptr)
+        return SRC_LOC();
+
+    uint8_t mac[6] = {0, 0, 0, 0, 0, 0};
+
+    if (!has_nvm_reader()) {
+        // 82574 这一代走 EERD，本轮没有实现「读 NVM」。此时 MAC 侧还没有
+        // 全芯片复位，RAR0 仍是固件/上游留下的有效地址 —— 不动它。
+        const uint32_t ral = read_reg(regs::RAL(0));
+        const uint32_t rah = read_reg(regs::RAH(0));
+        log_line(klog::level::INFO,
+                 "[e1000e] mac: no NVM reader, keep RAR0=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                 (unsigned)(ral & 0xFFu), (unsigned)((ral >> 8) & 0xFFu),
+                 (unsigned)((ral >> 16) & 0xFFu), (unsigned)((ral >> 24) & 0xFFu),
+                 (unsigned)(rah & 0xFFu), (unsigned)((rah >> 8) & 0xFFu));
+        return 0;
+    }
+
+    uint16_t w[3] = {0, 0, 0};
+    if (nvm_read(0, 3, w) != 0) {
+        log_line(klog::level::WARNING,
+                 "[e1000e] mac: NVM word 0..2 read failed, keep RAR0\n");
+        return 0;
+    }
+    mac[0] = static_cast<uint8_t>(w[0]);
+    mac[1] = static_cast<uint8_t>(w[0] >> 8);
+    mac[2] = static_cast<uint8_t>(w[1]);
+    mac[3] = static_cast<uint8_t>(w[1] >> 8);
+    mac[4] = static_cast<uint8_t>(w[2]);
+    mac[5] = static_cast<uint8_t>(w[2] >> 8);
+
+    uint8_t or_all = 0;
+    uint8_t and_all = 0xFF;
+    for (uint32_t i = 0; i < 6; ++i) {
+        or_all |= mac[i];
+        and_all &= mac[i];
+    }
+    if (or_all == 0 || and_all == 0xFF || (mac[0] & 0x01u) != 0) {
+        log_line(klog::level::WARNING,
+                 "[e1000e] mac: NVM MAC invalid (%02x:%02x:%02x:%02x:%02x:%02x), "
+                 "keep RAR0\n",
+                 (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
+                 (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5]);
+        return 0;
+    }
+
+    // RAL0 低 32 位 = MAC[0..3]（小端），RAH0 低 16 位 = MAC[4..5]，AV 置位
+    // 才算「这一条地址有效」（Linux `e1000e_rar_set_generic` 同序）。
+    const uint32_t ral = static_cast<uint32_t>(mac[0]) |
+                         (static_cast<uint32_t>(mac[1]) << 8) |
+                         (static_cast<uint32_t>(mac[2]) << 16) |
+                         (static_cast<uint32_t>(mac[3]) << 24);
+    const uint32_t rah = static_cast<uint32_t>(mac[4]) |
+                         (static_cast<uint32_t>(mac[5]) << 8) | cbits::ra::RAH_AV;
+
+    write_reg(regs::RAL(0), ral);
+    write_reg(regs::RAH(0), rah);
+    flush_mmio();
+
+    if (read_reg(regs::RAL(0)) != ral ||
+        (read_reg(regs::RAH(0)) & 0xFFFFu) != (rah & 0xFFFFu))
+        return SRC_LOC();
+
+    log_line(klog::level::INFO,
+             "[e1000e] mac: RAR0=%02x:%02x:%02x:%02x:%02x:%02x AV=1 (NVM word 0..2)\n",
+             (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
+             (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5]);
+    return 0;
+}
+
+loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes){
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
         return SRC_LOC();
     if (rx_.state == rx_state_t::ready)

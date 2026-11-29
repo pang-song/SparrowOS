@@ -582,6 +582,23 @@ public:
     };
 
     /**
+     * 把 MAC 地址写进 RAR0（`e1000e_init_rx_addrs()` 的 RAR[0] 那一格）。
+     *
+     * 存在的理由只有一个：**MAC 侧复位会清掉地址过滤表**。我们在此前不复位
+     * MAC，RAR0 一直是固件留下的值；一旦 `pch_reset()` 改成与 Linux 相同的
+     * 全芯片复位（`CTRL.RST | CTRL.PHY_RST`，MAC 与 PHY 同一拍），RAR0 就
+     * 会被清零 —— 那时单播全丢（广播靠 `RCTL.BAM` 还能收）。
+     *
+     * 来源：有 NVM 读（PCH / SPT+）就从 NVM 字 0..2 取，校验合法才写；
+     * 没有 NVM 读（82574 本轮未实现 EERD）就保留 MAC 里现有的 RAR0 不动。
+     * 校验不通过（全 0 / 全 FF / 组播位）**不写**，只告警：把非法地址写进
+     * 过滤表等于主动关掉单播，比保留固件值更糟。
+     *
+     * 非致命：失败只返 SRC_LOC() 给调用方记 WARNING，不阻断 online。
+     */
+    loc_code_t rx_addrs_setup();
+
+    /**
      * 建 RX 环（`phase_` 必须是 `tx_ready`）。
      *
      * `buf_bytes` 必须是 `rx_buffer_bytes_min..max` 里的合法编码

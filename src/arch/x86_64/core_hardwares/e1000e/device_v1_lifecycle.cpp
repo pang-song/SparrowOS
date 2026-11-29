@@ -480,6 +480,12 @@ loc_code_t e1000e_device_v1_t::probe()
         return SRC_LOC();
     }
 
+    // MAC 地址：全芯片复位会把 RAR0 清零，所以复位之后必须自己把地址写回来。
+    // 非致命（保留固件值也是可用状态），失败只记 WARNING。
+    if (rx_addrs_setup() != 0)
+        log_line(klog::level::WARNING,
+                 "[e1000e] mac: RAR0 write/verify failed (keep firmware value)\n");
+
     if (tx_setup() != 0) {
         phase_ = phase_t::failed;
         return SRC_LOC();
