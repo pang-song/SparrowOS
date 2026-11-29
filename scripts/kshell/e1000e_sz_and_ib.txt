@@ -1,0 +1,89 @@
+# /scripts/e1000e_sz_and_ib.txt —— 两件事一起收：SZ 裁决 + in-band 参数
+#
+# 定位：一次性取证脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── A 部分（W1..W3）：D0 的 SZ 裁决（1514 B 帧，三档缓冲）────────
+#   buf=16384 / 4096 → 一帧一描述符，non_eop=0
+#   buf=1024         → 1514 必须切成 1024 + 490，**non_eop>0**
+#   W3 出现 non_eop>0 ⇒ BSIZE/BSEX 编码被硬件认下，SZ_16384 语义成立。
+#
+# ── B 部分（W4..W5）：巨帧最后一试（in-band 参数）─────────────
+# 上一轮已证：
+#   · `772.25` 的 jumbo fix 三位本来就是 0（没人开过），开了 bit9 / 9|10|11
+#     **都没有**让 `770.16` bit8（Rx FIFO Overflow）停止置位；
+#   · 清 `770.17` bit8（PLL stop in K1 giga）也没用；
+#   · 而 `online` 一结束、任何 rx 窗口之前 `770.16` 就已经是 0x0384
+#     ⇒ 只要有 >3 KB 的帧在流，3 KB FIFO 就溢出；
+#   · MAC 侧 `mpc/rnbc` 始终 0 ⇒ 溢出发生在 I219 → LAN controller 的
+#     in-band 段，不是我们的描述符环。
+#
+# 数据手册 §9.5.5 里唯一还没动过的是 **in-band 时序参数**：
+#   770.18 In-Band Control：bit6:0 Max retries（默认 7，本机 3）
+#                           bit13:8 Link status tx timeout（默认 5，本机 0x0A）
+#   770.20 PCIe Diagnostic：ack 超时（本机在默认值）
+#   770.21 Timeouts：bit11:6 **K1 exit timeout**（默认 0x28=3.2 us；
+#                    本机被驱动写成 0xF00→bits=0x3C=4.8 us）
+#   770.23：EI min duration（本机在默认值）
+#
+# W4：把 Max retries 抬回默认 7。
+# W5：把 K1 exit timeout 抬回默认 0x28（即 3.2 us，比现在还短）。
+# 两段都只改一个量，各自 `phyrd 770 16` 前后各一次量溢出。
+
+log status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# W1/W2/W3：SZ A/B（1514 B 帧）
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e online
+e1000e status
+e1000e rx 1500 16384
+e1000e status
+
+e1000e offline
+e1000e online
+e1000e status
+e1000e rx 1500 4096
+e1000e status
+
+e1000e offline
+e1000e online
+e1000e status
+e1000e rx 1500 1024
+e1000e status
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# W4：Max retries 抬回默认 7（本机 3）
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online
+e1000e phymod 770 18 0x0007 0xFFFF
+e1000e phyrd 770 18
+e1000e phyrd 770 16
+e1000e rx 2000 16384
+e1000e status
+e1000e phyrd 770 16
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# W5：K1 exit timeout 回默认 0x28（3.2 us）
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online
+e1000e phymod 770 21 0x0a00 0xf03f
+e1000e phyrd 770 21
+e1000e phyrd 770 16
+e1000e rx 2000 16384
+e1000e status
+e1000e phyrd 770 16
+e1000e status
+
+kglog
+log flush
