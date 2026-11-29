@@ -569,7 +569,18 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 >   差异：① 写 PHY 前先验 NVM 校验和 `0xBABA`；② 任何失败**整段跳过 +
 >   ERROR**、不阻断 online（Linux 是 return，会让 bring-up 直接失败）；
 >   ③ 不做同段的 SMBus 地址 / `HV_LED_CONFIG`（BMC 与 LED，不碰数据面）。
->   实机判据 2/3（11 条写落地 + B/L 流收包）待跑。
+>   **实机判据 2 通过、判据 3 未过**（2026-11-29 第二轮）：`sw_lcd ok
+>   (writes=19)`，11 条配置（3 条页内直写 + 8 条 EMI 各 2 次写）全部落地，
+>   `770.17` 回读 0xD704（平台值 + link-up 位）。但 RX 仍 `frames=0`、
+>   `gprc=0`，**`crcerrs` 从 ≈133/4 s 降到 ≈92/4 s** —— PHY 配置确实影响
+>   收包（错帧少了三成），只是还没补齐。
+>
+>   下一步按「分层取证」走：`hw_delta2`（`algnerrc` / `rlec` / `rxerrc` /
+>   `cexterr` / `ruc` / `roc` / `fcruc` 的 delta）+ `ring_at_end`
+>   （`rdh`/`rdt`）分开判「符号/对齐错」与「长度错」；同时用
+>   `e1000e phyrd` / `e1000e emird` 对同一组 PHY 寄存器做 **`online` 前后
+>   差分**，找出「PHY 硬复位抹掉、而 NVM 扩展配置区没写回」的那部分。
+>   脚本：`scripts/kshell/e1000e_phy_afex.txt`。
 
 判据（D0b1 通过 = 三项全过）：
 

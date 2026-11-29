@@ -558,6 +558,12 @@ public:
         uint32_t ruc;       ///< undersize
         uint32_t roc;       ///< oversize
         uint32_t fcruc;     ///< 不支持的流控帧
+        // D0b1 补齐（2026-11-29）：RX 全坏时，只看 crcerrs 分不清「符号错」
+        // 与「长度错」，这两类分别指向 PHY 模拟通路与 PHY→MAC 字节对齐。
+        uint32_t algnerrc;  ///< alignment error（符号/对齐错，PHY 侧）
+        uint32_t rlec;      ///< receive length error（长度错，含 preamble 少剥/多剥）
+        uint32_t rxerrc;    ///< 接收错误总数（含上面几项的总口径）
+        uint32_t cexterr;   ///< carrier extension error（半双工/速率不匹配的旁证）
     };
 
     /// `rx_setup()` 的回读证据 —— D0 的判据全在这里，不靠「应该生效了」。

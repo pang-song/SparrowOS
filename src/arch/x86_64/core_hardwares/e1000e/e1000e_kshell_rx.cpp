@@ -205,6 +205,32 @@ KURD_t rx_body(void*)
              "(gprc 是 MAC 到底收了多少；mpc/rnbc > 0 表示 FIFO/环耗尽)\n",
              dgprc, dmpc, drnbc, dcrc);
 
+    // D0b1：RX 全坏时 crcerrs 一个数不够。按**层**分开看：
+    //   algnerrc > 0 → 符号/对齐错，PHY 模拟通路（PLL/均衡/回声抵消）；
+    //   rlec     > 0 → 长度错，PHY→MAC 的字节对齐（preamble 剥层数）；
+    //   cexterr  > 0 → 半双工/速率不匹配的旁证；
+    //   ruc/roc  > 0 → 尺寸口径不对（undersize/oversize），与 §9.1 的判据直接相关；
+    //   rxerrc 是总口径，用来交叉验证上面几项之和。
+    const long dalgn = (long)r.at_teardown.algnerrc - (long)r.at_setup.algnerrc;
+    const long drlec = (long)r.at_teardown.rlec     - (long)r.at_setup.rlec;
+    const long drxerr= (long)r.at_teardown.rxerrc   - (long)r.at_setup.rxerrc;
+    const long dcext = (long)r.at_teardown.cexterr  - (long)r.at_setup.cexterr;
+    const long druc  = (long)r.at_teardown.ruc      - (long)r.at_setup.ruc;
+    const long droc  = (long)r.at_teardown.roc      - (long)r.at_setup.roc;
+    const long dfcruc= (long)r.at_teardown.fcruc    - (long)r.at_setup.fcruc;
+    job_note(klog::level::INFO,
+             "[e1000e] rx: hw_delta2 algnerrc=%ld rlec=%ld rxerrc=%ld "
+             "cexterr=%ld ruc=%ld roc=%ld fcruc=%ld "
+             "(algnerrc>0 = 符号/对齐错；rlec>0 = 长度错)\n",
+             dalgn, drlec, drxerr, dcext, druc, droc, dfcruc);
+    // 窗口末的环指针：区分「MAC 交给 DMA 了但描述符没 DD」与「MAC 压根没交」。
+    // setup 时是 rdh=0/rdt=depth-1；窗口内只要前进过就说明 DMA 真的动过。
+    job_note(klog::level::INFO,
+             "[e1000e] rx: ring_at_end rdh=%u rdt=%u rdlen=0x%08x\n",
+             (unsigned)g_dev->read_reg(e1000e_abi::regs::RDH(0)),
+             (unsigned)g_dev->read_reg(e1000e_abi::regs::RDT(0)),
+             (unsigned)g_dev->read_reg(e1000e_abi::regs::RDLEN(0)));
+
     for (uint32_t i = 0; i < nsamp; ++i) {
         const e1000e_device_v1_t::rx_sample_t& s = samples[i];
         job_note(klog::level::INFO,

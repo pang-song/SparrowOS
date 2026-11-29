@@ -109,6 +109,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_jobs(out);
     if (tok_is(line->tokens[1], "nvm"))
         return do_nvm(line, out);
+    if (tok_is(line->tokens[1], "emird"))
+        return do_emird(line, out);
     if (tok_is(line->tokens[1], "regs")) {
         if (g_dev == nullptr || g_dev->phase() < e1000e_device_v1_t::phase_t::located) {
             out.print(klog::level::ERROR, "[e1000e] regs: not located\n");
@@ -121,7 +123,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
               "(online / offline / phy / phyrd / phywr / tx / txhold / hello / "
-              "burst / rx / status / jobs / regs / nvm)\n");
+              "burst / rx / status / jobs / regs / nvm / emird)\n");
     return KURD_t{};
 }
 
@@ -131,7 +133,7 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
      "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
      "burst <len> <n> | rx [ms] [buf] | status | jobs | regs | "
-     "nvm <word> [count]",
+     "nvm <word> [count] | emird <emi_addr>",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 

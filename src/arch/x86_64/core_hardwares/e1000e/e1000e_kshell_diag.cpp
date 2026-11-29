@@ -37,6 +37,10 @@ constexpr uint16_t kBmsrLstatus = 0x0004;
 /// —— 缓冲在 kshell 线程栈上，不给它机会堆出大对象。
 constexpr uint32_t kMaxNvmDumpWords = 128;
 
+/// EMI 间接访问的两个寄存器（Linux `I82579_EMI_ADDR` / `I82579_EMI_DATA`）。
+constexpr uint32_t kEmiAddrReg = 0x10;
+constexpr uint32_t kEmiDataReg = 0x11;
+
 
 /// 状态快照。`job_pending` = 有作业在跑时**不读 ICR**（读清是单消费者语义，
 /// 会偷走 ISR 的 TXDW 原因，让等待者永远等不到唤醒）。
@@ -443,6 +447,51 @@ KURD_t do_jobs(exec_log_slice& out)
               job_state_name(job.state), (unsigned)job.id,
               job_kind_name(job.kind), (unsigned long)job.rc,
               (unsigned)job.len, (unsigned)job.n);
+    return KURD_t{};
+}
+
+/// D0b1：读一个 EMI 寄存器（`0x10` = 地址锁存、`0x11` = 数据，都在 page 0）。
+///
+/// 用途只有一个：**验证 `sw_lcd` 写进去的 AFE 调校是否真的站住**。
+/// 扩展配置区里有 8 条是「先把 16 位地址写 0x10、再把值写 0x11」的 EMI 写，
+/// 它们不能像普通 PHY 寄存器那样回读；要读回来就必须重放一次地址锁存。
+/// 只写地址锁存，不写任何配置值 → 与 `phyrd` 同级，SAFE。
+KURD_t do_emird(const line_t* line, exec_log_slice& out)
+{
+    if (refuse_if_job_busy(out, "emird"))
+        return fail();
+
+    uint32_t addr = 0;
+    if (line->token_count < 3 || !token_u32(line->tokens[2], 0xFFFFu, &addr)) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] emird: usage: e1000e emird <emi_addr 0..0xffff>\n");
+        return fail();
+    }
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] emird: no device object (run `e1000e phy` first)\n");
+        return fail();
+    }
+    if (!g_dev->has_family_profile()) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] emird: no family profile\n");
+        return fail();
+    }
+
+    // 锁存地址（Linux `e1000_write_emi_reg_locked` 的第一步就是这一句）
+    if (g_dev->phy_write(0, kEmiAddrReg, static_cast<uint16_t>(addr)) != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] emird: latch failed addr=0x%04x\n", (unsigned)addr);
+        return fail();
+    }
+    uint16_t value = 0;
+    if (g_dev->phy_read(0, kEmiDataReg, &value) != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] emird: read failed addr=0x%04x\n", (unsigned)addr);
+        return fail();
+    }
+    out.print(klog::level::INFO, "[e1000e] emird: 0x%04x => 0x%04x\n",
+              (unsigned)addr, (unsigned)value);
     return KURD_t{};
 }
 

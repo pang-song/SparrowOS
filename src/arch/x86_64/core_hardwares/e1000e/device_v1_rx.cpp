@@ -96,6 +96,10 @@ e1000e_device_v1_t::rx_hw_stats_t e1000e_device_v1_t::read_rx_hw_stats() const
     s.ruc     = read_reg(regs::RUC);
     s.roc     = read_reg(regs::ROC);
     s.fcruc   = read_reg(regs::FCRUC);
+    s.algnerrc = read_reg(regs::ALGNERRC);
+    s.rlec     = read_reg(regs::RLEC);
+    s.rxerrc   = read_reg(regs::RXERRC);
+    s.cexterr  = read_reg(regs::CEXTERR);
     return s;
 }
 
