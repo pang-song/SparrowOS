@@ -67,6 +67,10 @@
     {
       "dest_path": "/scripts/e1000e_jumbo_mac.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_jumbo_mac.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_sz_ab.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_sz_ab.txt"
     }
   ]
 }
