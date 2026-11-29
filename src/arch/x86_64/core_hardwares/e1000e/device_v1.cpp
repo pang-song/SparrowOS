@@ -175,6 +175,17 @@ inline void tx_store_fence()
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
+/// RX 侧的读屏障（对应 Linux `dma_rmb()`）。
+///
+/// x86-64 是 load-load 强序（TSO）：设备用 DMA 写回的 `DD → length → 帧数据`
+/// 在硬件层面已经有序，不需要 `lfence`。这里只需要挡住**编译器**把
+/// `length` / 数据拷贝提到 `DD` 判定之前（否则会读到上一轮的旧长度）。
+/// Linux x86 的 `dma_rmb()` 同样只是一个 `barrier()`。
+inline void dma_rmb()
+{
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
 // ── PHY 访问常量（MDIC 传输本身在 phy_mdic.cpp）────────────────────
 //
 // IEEE 802.3 clause 22 寄存器号（Linux e1000e phy.h：MII_BMCR / MII_BMSR /
@@ -280,6 +291,19 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
         TX.wait_slots[i] = nullptr;
     }
     __builtin_memset(&stats_, 0, sizeof stats_);
+
+    // RX（R0）：环未建立。字段逐个置值，不 memset 结构体本身（含指针语义）。
+    rx_.ring_pa = 0;
+    rx_.ring = nullptr;
+    rx_.buf_pa = 0;
+    rx_.buf_va = nullptr;
+    rx_.next_to_clean = 0;
+    rx_.state = rx_state_t::off;
+    __builtin_memset(&rx_stats_, 0, sizeof rx_stats_);
+    rx_stats_.min_len = ~0u;          // 「还没见过帧」的哨兵
+    __builtin_memset(&rx_report_, 0, sizeof rx_report_);
+    __builtin_memset(rx_samples_, 0, sizeof rx_samples_);
+    rx_sample_count_ = 0;
 }
 
 uint32_t e1000e_device_v1_t::read_reg(uint32_t off) const
@@ -1253,8 +1277,282 @@ bool e1000e_device_v1_t::station_mac(uint8_t out[6]) const
 }
 
 // ════════════════════════════════════════════════════════════════
-// offline / tx_teardown
+// RX（R0：纯轮询取证）— 建环 / 排空 / 拆环
+//
+// 这一段的**唯一目标**是回答一个问题：`RCTL.BSEX=1 + SZ_16384` 在这块
+// 硬件上是否真能把 9014 B 的整帧收进单个描述符（草案 §9.1 的 D0）。
+// 因此刻意不接中断、不建槽环、不解析 EtherType；判据全部落在
+// `rx_report_t` 的回读值上，而不是「配了就应该生效」。
 // ════════════════════════════════════════════════════════════════
+
+e1000e_device_v1_t::rx_hw_stats_t e1000e_device_v1_t::read_rx_hw_stats() const
+{
+    // 全是 `R/clr` 寄存器：读不清零，只能靠前后两读做差（草案 §5.4）。
+    rx_hw_stats_t s{};
+    s.gprc    = read_reg(regs::GPRC);
+    s.mpc     = read_reg(regs::MPC);
+    s.rnbc    = read_reg(regs::RNBC);
+    s.crcerrs = read_reg(regs::CRCERRS);
+    s.ruc     = read_reg(regs::RUC);
+    s.roc     = read_reg(regs::ROC);
+    s.fcruc   = read_reg(regs::FCRUC);
+    return s;
+}
+
+loc_code_t e1000e_device_v1_t::rx_setup()
+{
+    if (regs_ == nullptr || phase_ != phase_t::tx_ready)
+        return SRC_LOC();
+    if (rx_.state == rx_state_t::ready)
+        return 0;                       // 幂等：同一轮重复 arm 不算失败
+
+    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(desc::rx_extended);
+    const uint64_t buf_bytes  = uint64_t(rx_desc_count) * uint64_t(rx_buffer_bytes);
+
+    // 4 MiB 一次拿（order 11）。实机内存富裕（H4 的 2.2 MiB burst 块已证），
+    // 分配失败按**测试失败**上报，不允许悄悄换成小环（草案 §2.2）。
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+    params.align_log2 = 12;             // RDBAL 要求 16 B 对齐，页对齐是充分条件
+
+    KURD_t kurd{};
+    const phyaddr_t ring_pa = FreePagesAllocator::alloc(
+        ring_bytes, params, page_state_t::kernel_pinned, kurd);
+    if (ring_pa == 0 || ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd))
+        return SRC_LOC();
+
+    kurd = KURD_t{};
+    const phyaddr_t buf_pa = FreePagesAllocator::alloc(
+        buf_bytes, params, page_state_t::kernel_pinned, kurd);
+    if (buf_pa == 0 || buf_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd)) {
+        (void)FreePagesAllocator::free(ring_pa, ring_bytes);
+        return SRC_LOC();
+    }
+
+    auto* ring = reinterpret_cast<desc::rx_extended*>(
+        static_cast<uintptr_t>(PHYACC_VA(ring_pa)));
+    uint8_t* buf_va = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(buf_pa)));
+
+    // 两块都是**字节区**（DMA 描述符环 / DMA 缓冲），不是对象：允许整片清零。
+    __builtin_memset(static_cast<void*>(ring), 0, ring_bytes);
+    __builtin_memset(static_cast<void*>(buf_va), 0, buf_bytes);
+
+    rx_.ring_pa       = ring_pa;
+    rx_.ring          = ring;
+    rx_.buf_pa        = buf_pa;
+    rx_.buf_va        = buf_va;
+    rx_.next_to_clean = 0;
+
+    // 描述符只写读方向字段。`buffer_addr` 在测试期内恒定：拷贝模型里
+    // 收包方把帧拷出去后立刻交还描述符，地址永远不需要重填（草案 §2.1）。
+    for (uint16_t i = 0; i < rx_desc_count; ++i) {
+        ring[i].read.buffer_addr =
+            buf_pa + uint64_t(i) * uint64_t(rx_buffer_bytes);
+        ring[i].read.reserved = 0;
+    }
+
+    // 计数/取样按「本次 arm→disarm 一个周期」重置（草案 §5.3）。
+    __builtin_memset(&rx_stats_, 0, sizeof rx_stats_);
+    rx_stats_.min_len = ~0u;
+    __builtin_memset(rx_samples_, 0, sizeof rx_samples_);
+    rx_sample_count_ = 0;
+
+    // ── RCTL：读-改-写，只覆盖本功能负责的位 ─────────────────────
+    //
+    // 目标值（草案 §1.1）：EN / LPE / BSEX+SZ_16384 / BAM / SECRC / RDMTS_HALF；
+    // UPE/MPE/SBP/DPF/PMCF/VFE/CFIEN/DTYP_PS 一律 0。
+    // `VFE=0` 意味着 VLAN tag 留在帧内，分类器自己做偏移（§5.2）。
+    rx_report_.rctl_before = read_reg(regs::RCTL);
+
+    uint32_t rctl = rx_report_.rctl_before;
+    rctl &= ~(cbits::rctl::EN | cbits::rctl::UPE | cbits::rctl::MPE |
+              cbits::rctl::SBP | cbits::rctl::LBM_TCVR |
+              cbits::rctl::DTYP_PS | cbits::rctl::DPF | cbits::rctl::PMCF |
+              cbits::rctl::VFE | cbits::rctl::CFIEN |
+              cbits::rctl::BSEX | cbits::rctl::SZ_16384 |
+              cbits::rctl::SECRC | cbits::rctl::MO_3);
+    rctl |= cbits::rctl::LPE | cbits::rctl::BAM |
+            cbits::rctl::BSEX | cbits::rctl::SZ_16384 |
+            cbits::rctl::SECRC | cbits::rctl::RDMTS_HALF;
+
+    write_reg(regs::RCTL, rctl);        // 先落配置，EN 单独置（同 tx_setup 节奏）
+    flush_mmio();
+    rx_report_.rctl_configured = read_reg(regs::RCTL);
+
+    // 扩展状态位：`rx_ext_staterr::*` 与 32 位 status_error 都依赖它。
+    write_reg(regs::RFCTL, read_reg(regs::RFCTL) | cbits::rfctl::EXTEN);
+
+    // 不做中断合并（R0 无中断）、不做 IP 校验和卸载（分类器只读 14 B 头）。
+    write_reg(regs::RDTR, 0);
+    write_reg(regs::RADV, 0);
+    write_reg(regs::RXCSUM, 0);
+
+    // ── 环寄存器 ─────────────────────────────────────────────────
+    write_reg(regs::RDBAL(0), static_cast<uint32_t>(ring_pa & 0xFFFFFFFFu));
+    write_reg(regs::RDBAH(0), static_cast<uint32_t>(ring_pa >> 32));
+    write_reg(regs::RDLEN(0), static_cast<uint32_t>(ring_bytes));
+    write_reg(regs::RDH(0), 0);
+    write_reg(regs::RDT(0), rx_desc_count - 1);   // 全部 256 槽先交给硬件
+    flush_mmio();
+
+    // ── 最后开总闸，并回读自证 ───────────────────────────────────
+    write_reg(regs::RCTL, rctl | cbits::rctl::EN);
+    flush_mmio();
+
+    rx_report_.rctl_after      = read_reg(regs::RCTL);
+    rx_report_.rdlen_readback  = read_reg(regs::RDLEN(0));
+    rx_report_.rdh_at_setup    = read_reg(regs::RDH(0));
+    rx_report_.rdt_at_setup    = read_reg(regs::RDT(0));
+    rx_report_.rfctl_after     = read_reg(regs::RFCTL);
+    rx_report_.pba             = read_reg(regs::PBA);
+    rx_report_.at_setup        = read_rx_hw_stats();
+
+    // RCTL 的尺寸编码占 bits 16..17（BSEX=1 时：16384/8192/4096）。
+    constexpr uint32_t kRctlSizeMask = 0x00030000u;
+    const bool ok =
+        (rx_report_.rctl_after & cbits::rctl::EN)    != 0 &&
+        (rx_report_.rctl_after & cbits::rctl::BSEX)  != 0 &&
+        (rx_report_.rctl_after & cbits::rctl::SECRC) != 0 &&
+        (rx_report_.rctl_after & kRctlSizeMask) == cbits::rctl::SZ_16384 &&
+        rx_report_.rdlen_readback == static_cast<uint32_t>(ring_bytes);
+
+    if (!ok) {
+        // 硬件被本函数改过（EN 可能已开）：先置 ready 再走标准拆除路径，
+        // 保证「停 EN → 零环 → 失引 → 释放」一步不省。
+        rx_.state = rx_state_t::ready;
+        (void)rx_teardown();
+        return SRC_LOC();
+    }
+
+    rx_.state = rx_state_t::ready;
+    return 0;
+}
+
+uint32_t e1000e_device_v1_t::rx_service(uint32_t max_frames)
+{
+    if (rx_.state != rx_state_t::ready || rx_.ring == nullptr)
+        return 0;
+
+    // 一次最多扫完整个环：再多的 budget 也没有意义（环里就这么多槽）。
+    const uint32_t budget =
+        (max_frames == 0 || max_frames > rx_desc_count) ? rx_desc_count
+                                                       : max_frames;
+
+    ++rx_stats_.polls;
+
+    uint32_t drained = 0;
+    uint16_t last_cleaned = rx_.next_to_clean;
+
+    while (drained < budget) {
+        const uint16_t idx = rx_.next_to_clean;
+        volatile desc::rx_extended* d = rx_.ring + idx;
+
+        const uint32_t status_error = d->wb.upper.status_error;
+        if ((status_error & dbits::rxd_stat::DD) == 0)
+            break;                      // 环按序完成：队首没 DD，后面更没有
+
+        dma_rmb();                      // DD 之后才允许读 length / 帧数据
+
+        const uint16_t len = d->wb.upper.length;
+        const uint8_t* frame =
+            rx_.buf_va + uint64_t(idx) * uint64_t(rx_buffer_bytes);
+
+        ++rx_stats_.frames;
+        rx_stats_.bytes += len;
+        if (len < rx_stats_.min_len) rx_stats_.min_len = len;
+        if (len > rx_stats_.max_len) rx_stats_.max_len = len;
+        if ((status_error & dbits::rxd_stat::EOP) == 0)
+            ++rx_stats_.non_eop;        // 16 K 单描述符下只可能是配置错
+        else if ((status_error & dbits::RXDEXT_ERR_FRAME_ERR_MASK) != 0)
+            ++rx_stats_.bad_frame;      // 坏帧照常交还，只记账（不进槽环）
+        else if (len < 60)
+            ++rx_stats_.runt;
+        if (len >= rx_buffer_bytes)
+            ++rx_stats_.len_saturated;  // 可能被截断：D0 要把它当失败看
+
+        if (rx_sample_count_ < rx_sample_capacity) {
+            rx_sample_t& s = rx_samples_[rx_sample_count_++];
+            s.desc_idx = idx;
+            s.length = len;
+            s.status_error = status_error;
+            const uint32_t copy = (len < sizeof(s.hdr))
+                                ? uint32_t(len) : uint32_t(sizeof(s.hdr));
+            for (uint32_t i = 0; i < copy; ++i)
+                s.hdr[i] = frame[i];
+        }
+
+        // 交还顺序不能反：**先清 DD**，再把 RDT 推过这一格。否则硬件会认为
+        // 这个槽还带着完成事件，同一帧会被反复喂进来。
+        d->wb.upper.status_error = 0;
+        rx_.next_to_clean = next_rx_index(idx);
+        last_cleaned = idx;
+        ++drained;
+    }
+
+    // RDT 每轮写一次而不是每帧一次：全速小帧下 MMIO 写是主要开销，
+    // 而环里还有 255 个槽兜着，晚几条不会掉包。
+    if (drained != 0) {
+        write_reg(regs::RDT(0), static_cast<uint32_t>(last_cleaned));
+        flush_mmio();
+    }
+    return drained;
+}
+
+loc_code_t e1000e_device_v1_t::rx_teardown()
+{
+    if (rx_.state != rx_state_t::ready)
+        return 0;
+    if (regs_ == nullptr)
+        return SRC_LOC();
+
+    // ① 先停新 DMA。
+    write_reg(regs::RCTL, read_reg(regs::RCTL) & ~cbits::rctl::EN);
+    flush_mmio();
+
+    // ② 给已经启动、还没落地的写回留时间（Linux `e1000e_down` 的 10 ms 口径）。
+    //    此刻没有任何事件可等：这里等的是总线上的传输，不是中断/唤醒。
+    ktime::microsecond_polling(kDrainTimeoutUs);
+
+    // ③ 快照硬件计数：EN 关后是确定值，压测的 delta 判据靠它（草案 §5.4）。
+    rx_report_.at_teardown = read_rx_hw_stats();
+
+    // ④ 零化环寄存器并回读，不接受「清不掉的设备」。
+    const uint32_t ring_regs[5] = {
+        regs::RDBAL(0), regs::RDBAH(0), regs::RDLEN(0),
+        regs::RDH(0),   regs::RDT(0),
+    };
+    for (uint32_t off : ring_regs)
+        write_reg(off, 0);
+    flush_mmio();
+
+    bool zeroed = true;
+    for (uint32_t off : ring_regs) {
+        if (read_reg(off) != 0)
+            zeroed = false;
+    }
+
+    // ⑤ 先失引，再释放（顺序不能反：描述符里还存着 buffer_addr）。
+    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(desc::rx_extended);
+    const uint64_t buf_bytes  = uint64_t(rx_desc_count) * uint64_t(rx_buffer_bytes);
+    const phyaddr_t ring_pa = rx_.ring_pa;
+    const phyaddr_t buf_pa  = rx_.buf_pa;
+
+    rx_.ring          = nullptr;
+    rx_.ring_pa       = 0;
+    rx_.buf_pa        = 0;
+    rx_.buf_va        = nullptr;
+    rx_.next_to_clean = 0;
+    rx_.state         = rx_state_t::off;
+
+    if (buf_pa != 0)
+        (void)FreePagesAllocator::free(buf_pa, buf_bytes);
+    if (ring_pa != 0)
+        (void)FreePagesAllocator::free(ring_pa, ring_bytes);
+
+    return zeroed ? 0 : SRC_LOC();
+}
 
 loc_code_t e1000e_device_v1_t::probe()
 {
@@ -1693,6 +1991,11 @@ loc_code_t e1000e_device_v1_t::offline()
     // 保留 BAR 映射，phase 仍是 located，后续 regs/phy 继续可用。
     if (phase_ == phase_t::located)
         return 0;
+
+    // RX 环先拆：它依赖 tx_ready 与 BAR 映射。R0 阶段没有中断要等，
+    // R2 接入中断后这里要先摘 RX 的 IMS 位再等 in-flight（草案 §4.3）。
+    if (rx_.state == rx_state_t::ready)
+        (void)rx_teardown();
 
     // 先断中断，再拆环：ISR 是唯一会碰环的异步上下文。
     isr_teardown();

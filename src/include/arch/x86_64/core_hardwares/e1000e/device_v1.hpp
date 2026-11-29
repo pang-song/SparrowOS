@@ -473,6 +473,112 @@ public:
     static constexpr uint16_t default_mtu_bytes       = 9000;
     static constexpr uint16_t default_max_frame_bytes = default_mtu_bytes + 14;
 
+    // ── RX（R0：纯轮询取证）────────────────────────────────────────
+    //
+    // R0 的目的只有一个：**证明 `RCTL.BSEX=1 + SZ_16384` 在这块 I219 上真能
+    // 把整帧收进单个描述符**。`SZ_16384` 是 Linux 从不实际走到的编码
+    // （`rx_buffer_len` 只到 4096），属纸面能力（草案 §9.1）。
+    //
+    // 因此 R0 **刻意最裸**：不开中断、不建槽环、不解析 EtherType，
+    // 只把描述符的 length/status/前 16 B 交出去给 kshell 打印。
+    // 中断面与槽环从 R2 起接入，届时 `rx_service()` 被 ISR 调用。
+    static constexpr uint16_t rx_desc_count   = 256;
+    /// 单描述符缓冲大小 = `RCTL.SZ_16384`。一帧一描述符（不做 EOP 链）。
+    static constexpr uint32_t rx_buffer_bytes = 16384;
+
+    /// R0 的取样容量：只留前 N 条完成的描述符给 kshell 逐条打印（有界输出）。
+    static constexpr uint32_t rx_sample_capacity = 8;
+
+    enum class rx_state_t : uint8_t {
+        off = 0,   ///< 环未建立（或已拆除）：RCTL.EN=0
+        ready,     ///< 环已建立、RCTL.EN=1，可由 `rx_service()` 排空
+    };
+
+    /// RX 侧计数。与 `stats_t`（TX）分开：两者的写者/生命周期不同，
+    /// 混在一张表里会让 `status` 的字段顺序随功能漂移。
+    struct rx_stats_t {
+        uint64_t polls;          ///< `rx_service()` 调用次数（含空轮）
+        uint64_t frames;         ///< 完成并被交还的描述符数
+        uint64_t bytes;          ///< 累计 L2 长度（不含 FCS）
+        uint64_t non_eop;        ///< `EOP=0`：只可能是配置错或帧 > 16 K
+        uint64_t bad_frame;      ///< `CE/SE/SEQ/CXE/RXE`（坏帧照常交还）
+        uint64_t runt;           ///< `length < 60`
+        uint64_t len_saturated;  ///< `length == rx_buffer_bytes`：可能被截断
+        uint32_t min_len;        ///< 见过的最小 length（`frames==0` 时无意义）
+        uint32_t max_len;        ///< 见过的最大 length
+    };
+
+    /// R0 的单帧取样（只拷头 16 B：判「数据是不是这一帧」够用）。
+    struct rx_sample_t {
+        uint16_t desc_idx;
+        uint16_t length;
+        uint32_t status_error;
+        uint8_t  hdr[16];        ///< 帧前 16 B（长度不足 16 时余下为 0）
+    };
+
+    /// 硬件统计快照（`R/clr` 寄存器只能靠前后两读做差，不能写清）。
+    struct rx_hw_stats_t {
+        uint32_t gprc;      ///< 好帧接收计数（MAC 侧到底收了多少）
+        uint32_t mpc;       ///< missed packets（RX FIFO 溢出）
+        uint32_t rnbc;      ///< rx no buffers（描述符环耗尽）
+        uint32_t crcerrs;   ///< CRC 错误
+        uint32_t ruc;       ///< undersize
+        uint32_t roc;       ///< oversize
+        uint32_t fcruc;     ///< 不支持的流控帧
+    };
+
+    /// `rx_setup()` 的回读证据 —— D0 的判据全在这里，不靠「应该生效了」。
+    struct rx_report_t {
+        uint32_t rctl_before;      ///< 编程前（上游残留值）
+        uint32_t rctl_configured;  ///< 本驱动写入的配置（未含 EN）
+        uint32_t rctl_after;       ///< 置 EN 后的回读
+        uint32_t rdlen_readback;   ///< 必须等于 ring_bytes
+        uint32_t rdh_at_setup;
+        uint32_t rdt_at_setup;
+        uint32_t rfctl_after;      ///< EXTEN 是否站住
+        uint32_t pba;              ///< RX FIFO 分配（巨帧判读用）
+        rx_hw_stats_t at_setup;    ///< 建环时的硬件计数快照
+        rx_hw_stats_t at_teardown; ///< 拆环时的快照（delta 由 kshell 算）
+    };
+
+    /**
+     * 建 RX 环（`phase_` 必须是 `tx_ready`）。
+     *
+     * 顺序（与 `tx_setup()` 同构，缺一不可）：
+     *   1. 分配描述符环（256 × 16 = 4 KiB）与缓冲（256 × 16 K = 4 MiB）；
+     *   2. 填每条描述符的 `buffer_addr`（测试期内恒定，之后只动 RDT）；
+     *   3. `RCTL` 读-改-写落配置（**不含 EN**）→ `RFCTL.EXTEN` →
+     *      `RDTR/RADV = 0`、`RXCSUM = 0`；
+     *   4. `RDBAL/RDBAH/RDLEN/RDH=0/RDT=255`；
+     *   5. 单独置 `RCTL.EN`，回读校验 `EN / BSEX / BSIZE / RDLEN`。
+     *
+     * 任一步失败：停 EN、零化环寄存器、释放两块内存、`rx_state_t::off`，
+     * 返回 `SRC_LOC()`；**不允许**留下「半边建立」的环给下一次猜。
+     */
+    loc_code_t rx_setup();
+
+    /// 拆 RX 环（幂等）：停 EN → 等 10 ms（在飞 DMA 落地）→ 零化环寄存器并
+    /// 回读 → 失引后释放缓冲/环 → `off`。`offline()` 会调用。
+    loc_code_t rx_teardown();
+
+    /**
+     * 排空 RX 环，最多 `max_frames` 条（0 表示按环深为上限）。
+     *
+     * 每条：`DD` 就绪 → 编译器屏障 → 读 `length/status_error` → 记账/取样 →
+     * 清 `DD` → 游标前进。`RDT` **每轮写一次**（不是每帧一次）：MMIO 写在全速
+     * 小帧下是主要开销，而环里还有 255 个空位兜着。
+     *
+     * 返回本次交还的描述符数。非 ISR 上下文（R0 是测试线程轮询）。
+     */
+    uint32_t rx_service(uint32_t max_frames);
+
+    bool rx_ready() const { return rx_.state == rx_state_t::ready; }
+    rx_state_t rx_state() const { return rx_.state; }
+    const rx_stats_t& rx_stats() const { return rx_stats_; }
+    const rx_report_t& rx_report() const { return rx_report_; }
+    const rx_sample_t* rx_samples() const { return rx_samples_; }
+    uint32_t rx_sample_count() const { return rx_sample_count_; }
+
 private:
     // ── 环与槽位 ─────────────────────────────────────────────────
     static constexpr uint16_t tx_desc_count = 256;
@@ -549,6 +655,24 @@ private:
         /// 每槽一个单槽等待者（futex 语义：一槽最多一个人，多出来的
         /// 等待者是记账错误，`block_if_equal_slot` 会在 trap 内 panic）。
         alignas(64) task* wait_slots[tx_desc_count];
+    };
+
+    /**
+     * RX 环（R0：单生产/单消费都不存在——只有测试线程自己轮询）。
+     *
+     * 与 TX 的关键差别：**没有 handle / 没有等待者 / 没有位图**。
+     * 描述符按顺序完成、按顺序交还，`next_to_clean` 就是唯一的游标；
+     * `buffer_addr` 在测试期内恒定（ISR 拷贝模型的直接推论，草案 §2.1）。
+     */
+    struct alignas(64) RX_complex_t {
+        phyaddr_t                  ring_pa;  ///< 描述符环物理基址（RDBAL/RDBAH）
+        e1000e_abi::desc::rx_extended* ring; ///< 环视图（PHYACC_VA(ring_pa)）
+
+        phyaddr_t buf_pa;   ///< 缓冲区物理基址（描述符 buffer_addr 的基）
+        uint8_t*  buf_va;   ///< 缓冲区视图
+
+        uint16_t next_to_clean;  ///< 下一条待查看的描述符
+        rx_state_t state;
     };
 
     // ── 阶段实现（本跳只需这三段）────────────────────────────────
@@ -673,6 +797,16 @@ private:
         return idx == tx_desc_count ? 0 : idx;
     }
 
+    /// RX 环的下标前进（深度与 TX 独立，不要复用 `next_index`）。
+    static uint16_t next_rx_index(uint16_t idx)
+    {
+        ++idx;
+        return idx == rx_desc_count ? 0 : idx;
+    }
+
+    /// 读一组 `R/clr` 硬件计数（只读快照，不做清零）。
+    rx_hw_stats_t read_rx_hw_stats() const;
+
     /// 可用槽数（含留空规则）：调用方必须已在 TX_lock 内。
     uint16_t free_slots_locked() const;
 
@@ -737,4 +871,11 @@ private:
 
     TX_complex_t TX;
     stats_t      stats_;
+
+    // ── RX（R0：纯轮询取证）────────────────────────────────────────
+    RX_complex_t   rx_;
+    rx_stats_t     rx_stats_;
+    rx_report_t    rx_report_;
+    rx_sample_t    rx_samples_[rx_sample_capacity];
+    uint32_t       rx_sample_count_;   ///< 已填的取样条数（≤ 容量）
 };
