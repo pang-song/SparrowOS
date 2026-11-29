@@ -1,0 +1,39 @@
+# /scripts/e1000e_nvm_extcnf.txt —— D0b1 取证：NVM 低区（只读，R0.5 对账）
+#
+# 定位：**一次性取证脚本**，不是回归脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── 这一轮要回答什么 ────────────────────────────────────────────
+# R0.5 的 flash 读协议是否抄对了。判据是**逐字节对账**，不是「读出来看着像」：
+#
+#   ① NVM 低区（本脚本 dump 的 0..255 字）必须与 Linux 侧完全一致：
+#        sudo ethtool -e <iface> offset 0 length 512
+#      本脚本每行 8 个字、按 NVM 字地址对齐，逐字比对即可。
+#   ② 整段字和应为 0xBABA（NVM_SUM，见 src/include/.../nvm.hpp）。
+#   ③ NVM 里的 MAC 字应与 RAR0 一致（`e1000e phy` 那行会打 RAR0）。
+#
+# ②③ 不需要外部数据，自己就能自证；① 是防「协议抄错但值看着合理」。
+#
+# ── 为什么 dump 0..255 而不是精确区间 ────────────────────────────
+# 扩展配置区的位置与长度是**这台机器 NVM 里的内容**：
+#   word_addr = ((EXTCNF_CTRL & 0x0FFF0000) >> 16) << 1     （DWORD → 字）
+#   count     =  (EXTCNF_SIZE & 0x00FF0000) >> 16       项（每项 2 字）
+# 脚本不内嵌任何机器的数值——先看 `e1000e phy` 打出的 EXTCNF_CTRL /
+# EXTCNF_SIZE，自己按上式算。指针落在 0..255 之外的机器，补一条
+#   e1000e nvm <word_addr> <count*2>
+# 再 dump 一次即可。
+#
+# 全程只读：不建环、不写 PHY、不改任何持久状态。失败也不会破坏设备状态。
+
+log status
+log flush
+kglog
+
+# H0 只读取证（含 EXTCNF_CTRL / EXTCNF_SIZE / FWSM / PBA / RAR0）
+e1000e phy
+
+# NVM 低区 0..255 字：覆盖扩展配置区指针区、MAC 区、校验和字（0x3F）
+e1000e nvm 0 128
+e1000e nvm 128 128
+
+kglog
+log flush
