@@ -1,0 +1,117 @@
+# /scripts/e1000e_fifo_probe.txt —— 3 KB PCIe FIFO 溢出 + I219 的 "jumbo fix" 位
+#
+# 定位：一次性取证脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── 数据手册给的架构（Docs/NIC_I219/Intel-Ethernet-Connection-I219_Datasheet_2015.pdf）
+#
+#   §7.1 / §7.2：
+#     「The I219 maintains a 3 KB FIFO on the receive side in order not to lose
+#       packets when PCIe is active but at K1 power save mode. In this case, the
+#       I219 initiates recovery of the PCIe when a reception has started. If the
+#       link is at 1 Gb/s, the transmission of the packet over the PCIe bus
+#       starts immediately after recovery. ... The I219 assumes maximum recovery
+#       time (from the K1 state) of 10 us on both sides of the PCIe side.
+#       Higher recovery time causes a packet drop on the receive side.」
+#     → **3 KB FIFO 确有其事，而且在接收路径中间**：wire → PHY → 3 KB FIFO →
+#       (Kumeran/in-band) → LAN controller（32 KB packet buffer，PBA 分配）→ PCIe → host
+#
+#   §9.5.5.1 `770.16 PCIe FIFOs Control/Status`：
+#       bit6  Tx FIFO Overflow   RO/SC（读即清）
+#       bit8  Rx FIFO Overflow   RO/SC  ← **直接观测点**
+#     我们此前一直把它当「KMRN FIFO」读，其实它是 **PCIe FIFO 溢出状态**：
+#     复位后 0x0204（bit8=0，干净），`online` + 收包后 0x0384（**bit8=1，溢出**）。
+#     ⇒ 3 KB Rx FIFO 确实在溢出，这正好解释「>3072 B 的帧被截断 + RXE」。
+#
+#   §9.5.6.5 `772.25 LANWAKE# Control` 里藏着 **jumbo fix** 三位（默认全 0）：
+#       bit9  Filter on 1Gbps          「Filter packets in 1G for jumbo fix」
+#       bit10 Crop ANM DA Jumbo        「Crop ANM DA in Jumbo fix」
+#       bit11 Crop BCST DA in Jumbo    「Crop BCST DA in Jumbo fix」
+#     **注意：这个寄存器只对 Power Good 复位**（不是 PHY 复位）——所以
+#     firmware 设过的值会跨 warm reset 保留，而一次真正的断电会把它打回默认。
+#
+# ── 本轮要验的假设 ────────────────────────────────────────
+#   H1：3 KB Rx FIFO 溢出是长帧被截的直接原因（用 770.16 bit8 验证）；
+#   H2：`772.25` 的 jumbo fix 位没开，是「9 KB 收不下」的配置缺失；
+#   H3（备选）：`770.17` bit8「PLL stop in K1 giga」被置 1（默认 0=Disable），
+#       唤醒延迟把 FIFO 拖爆。
+#
+# ── 判读 ─────────────────────────────────────────────────
+#   每段 RX 窗口看两行：
+#     `rx: done ... min=/max=`          ← max 是否出现 9014
+#     `phyrd: page=770 reg=16 => 0x....` ← bit8(0x0100) 是否为 0（溢出消失）
+#
+# 每个 rx 窗口前都隔一次 offline+online（第八轮定下的脚本纪律）。
+
+log status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 0. 现场：把「疑似与 FIFO / jumbo fix / K1 省电」有关的寄存器全读一遍
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e phyrd 770 16
+e1000e phyrd 770 17
+e1000e phyrd 772 24
+e1000e phyrd 772 25
+e1000e phyrd 772 28
+e1000e phyrd 776 20
+e1000e phyrd 776 23
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 1. 基线：不收任何 write，只证明「长帧被截」时 770.16 bit8 会置起来
+#    `phyrd 770 16` 读即清，所以「先读一次清零 → 收 1.5 s → 再读」就是一次
+#    干净的「本窗口内是否发生溢出」测量。
+# ════════════════════════════════════════════════════════════════
+e1000e online
+e1000e phyrd 770 16
+e1000e rx 1500 16384
+e1000e phyrd 770 16
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 2. 只开 bit9（Filter on 1Gbps）
+# ════════════════════════════════════════════════════════════════
+e1000e phymod 772 25 0x0200 0xFFFF
+e1000e phyrd 772 25
+e1000e offline
+e1000e online
+e1000e phyrd 770 16
+e1000e rx 1500 16384
+e1000e phyrd 770 16
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 3. 三位全开（0x0E00）
+# ════════════════════════════════════════════════════════════════
+e1000e phymod 772 25 0x0E00 0xFFFF
+e1000e phyrd 772 25
+e1000e offline
+e1000e online
+e1000e phyrd 770 16
+e1000e rx 1500 16384
+e1000e phyrd 770 16
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 4. 备选：清 770.17 bit8（PLL stop in K1 giga → Disable），jumbo fix 保持
+# ════════════════════════════════════════════════════════════════
+e1000e phymod 770 17 0x0000 0xFEFF
+e1000e phyrd 770 17
+e1000e offline
+e1000e online
+e1000e phyrd 770 16
+e1000e rx 1500 16384
+e1000e phyrd 770 16
+
+kglog
+log flush

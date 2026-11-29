@@ -71,6 +71,10 @@
     {
       "dest_path": "/scripts/e1000e_sz_ab.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_sz_ab.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_fifo_probe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_fifo_probe.txt"
     }
   ]
 }

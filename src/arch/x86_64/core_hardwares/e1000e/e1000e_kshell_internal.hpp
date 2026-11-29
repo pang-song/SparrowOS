@@ -142,6 +142,7 @@ KURD_t do_offline(exec_log_slice& out);
 KURD_t do_phy(const line_t* line, exec_log_slice& out);
 KURD_t do_phyrd(const line_t* line, exec_log_slice& out);
 KURD_t do_phywr(const line_t* line, exec_log_slice& out);
+KURD_t do_phymod(const line_t* line, exec_log_slice& out);
 KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery);
 KURD_t do_hello(const line_t* line, exec_log_slice& out);
 KURD_t do_burst(const line_t* line, exec_log_slice& out);

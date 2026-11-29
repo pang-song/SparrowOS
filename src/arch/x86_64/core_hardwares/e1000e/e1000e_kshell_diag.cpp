@@ -396,6 +396,73 @@ KURD_t do_phywr(const line_t* line, exec_log_slice& out)
     return back == (uint16_t)value ? KURD_t{} : fail();
 }
 
+/**
+ * `e1000e phymod <page> <reg> <or_mask> <and_mask>` —— 对 PHY 寄存器做一次
+ * **读-改-写**，并打印 before / after。
+ *
+ * 为什么需要它：`phywr` 只能写整值，而 PHY 的大多数寄存器（尤其
+ * `772.25` = LANWAKE# Control，里面藏着 "jumbo fix" 三位）**只对 power-good
+ * 复位**，其余位必须原样保留。用 `phywr` 得先 `phyrd` 一次再人工拼值，
+ * 脚本化会变成「读一次、写一次」两次命令，中间还可能被 `online` 打断。
+ *
+ * 语义：new = (old | or_mask) & and_mask。
+ * 用途仅限取证/实验（与 `phywr` 同级风险，命令表标 DANGEROUS）。
+ */
+KURD_t do_phymod(const line_t* line, exec_log_slice& out)
+{
+    if (refuse_if_job_busy(out, "phymod"))
+        return fail();
+
+    uint32_t page = 0;
+    uint32_t reg = 0;
+    uint32_t or_mask = 0;
+    uint32_t and_mask = 0;
+    if (line->token_count < 6 ||
+        !token_u32(line->tokens[2], 0xFFFFu, &page) ||
+        !token_u32(line->tokens[3], 0x1Fu, &reg) ||
+        !token_u32(line->tokens[4], 0xFFFFu, &or_mask) ||
+        !token_u32(line->tokens[5], 0xFFFFu, &and_mask)) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phymod: usage: e1000e phymod <page> <reg 0..31> "
+                  "<or_mask> <and_mask>\n");
+        return fail();
+    }
+    if (g_dev == nullptr || !g_dev->has_family_profile()) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phymod: need `e1000e phy` (family profile) first\n");
+        return fail();
+    }
+
+    uint16_t old_v = 0;
+    if (g_dev->phy_read(page, reg, &old_v) != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phymod: page=%u reg=%u read failed\n",
+                  (unsigned)page, (unsigned)reg);
+        return fail();
+    }
+    const uint16_t new_v = static_cast<uint16_t>(
+        (static_cast<uint32_t>(old_v) | or_mask) & and_mask);
+
+    const loc_code_t wrc = g_dev->phy_write(page, reg, new_v);
+    uint16_t back = 0;
+    const loc_code_t rrc = (wrc == 0) ? g_dev->phy_read(page, reg, &back)
+                                      : SRC_LOC();
+    if (wrc != 0 || rrc != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] phymod: page=%u reg=%u write/readback failed "
+                  "phase=%s\n",
+                  (unsigned)page, (unsigned)reg, phase_name(g_dev->phase()));
+        return fail();
+    }
+    out.print(back == new_v ? klog::level::INFO : klog::level::ERROR,
+              "[e1000e] phymod: page=%u reg=%u 0x%04x -> 0x%04x "
+              "(or=0x%04x and=0x%04x) readback=0x%04x %s\n",
+              (unsigned)page, (unsigned)reg, (unsigned)old_v, (unsigned)new_v,
+              (unsigned)or_mask, (unsigned)and_mask, (unsigned)back,
+              back == new_v ? "ok" : "MISMATCH");
+    return back == new_v ? KURD_t{} : fail();
+}
+
 /// 收割作业日志：库存在静态环里的「未读」行，逐行倒进本命令切片。
 /// 每行先拷到 ≤160 B 栈缓冲，**锁外**打印（环锁只在 pop 期间持有）。
 void drain_job_log(exec_log_slice& out)
