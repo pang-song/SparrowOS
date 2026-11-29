@@ -1429,14 +1429,31 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
             rc = pch_write_locked(ctx, kPagePllClockGate, kRegPllClockGate, pll);
         }
 
-        // ④ 1000M：置 K1_CLK_REQ。K1 时钟请求不站住，1G 链路会掉回 10M。
+        // ④ 1000M：置 K1_CLK_REQ，并关闭 K1。
+        //
+        // K1_CLK_REQ 不站住，1G 链路会掉回 10M；但 **K1_ENABLE 必须同时关掉**：
+        // 2026-11-29 的 A/B（kshell_log_GG30KFP0QMCEY8FBPNR7）在同一台
+        // I219-LM 上给出：
+        //   770.17=0xD304（K1 on） → rx 85 帧 / max 1514 / crcerrs 17
+        //                            / 770.16 bit8=1（3 KB FIFO 溢出）
+        //   770.17=0xB304（K1 off）→ rx 378 帧 / max 9014 / crcerrs 0
+        //                            / 770.16 bit8=0
+        // 平台 K1 退出延迟超过数据手册 §7.2 的 10 us 预算；>3 KB 的帧在
+        // 唤醒窗口里把 3 KB FIFO 撑爆。1G 下禁用 K1 是 9K RX 的必要条件。
         if (rc == 0 && speed_mbps == 1000) {
             uint16_t pm_ctrl = 0;
             rc = pch_read_locked(ctx, kPageHvPmCtrl, kRegHvPmCtrl, &pm_ctrl);
             if (rc == 0) {
                 pm_ctrl |= hv::PM_CTRL_K1_CLK_REQ;
+                pm_ctrl &= static_cast<uint16_t>(~hv::PM_CTRL_K1_ENABLE);
+                pm_ctrl |= hv::PM_CTRL_GIGA_K1_DISABLE;
                 rc = pch_write_locked(ctx, kPageHvPmCtrl, kRegHvPmCtrl,
                                       pm_ctrl);
+                if (rc == 0) {
+                    klog::printk(klog::level::INFO,
+                                 "[e1000e] pch: k1 off at 1g (770.17=0x%04x)\n",
+                                 (unsigned)pm_ctrl);
+                }
             }
         }
 

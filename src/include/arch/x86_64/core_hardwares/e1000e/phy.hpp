@@ -365,6 +365,7 @@ inline constexpr uint8_t  KMRN_FIFO_CTRLSTA_PREAMBLE_SHIFT = 12;     // HV_KMRN_
 inline constexpr uint32_t PM_CTRL      = addr::phy_reg(770, 17); // HV_PM_CTRL
 inline constexpr uint16_t PM_CTRL_K1_CLK_REQ = 0x0200; // HV_PM_CTRL_K1_CLK_REQ
 inline constexpr uint16_t PM_CTRL_K1_ENABLE  = 0x4000; // HV_PM_CTRL_K1_ENABLE
+inline constexpr uint16_t PM_CTRL_GIGA_K1_DISABLE = 0x2000; // bit13: 1G 不进 K1
 } // namespace hv
 
 // ════════════════════════════════════════════════════════════════

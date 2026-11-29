@@ -1,0 +1,94 @@
+# /scripts/e1000e_k1_ab.txt —— K1_ENABLE 的 A/B：K1 off vs K1 on
+#
+# 定位：一次性取证脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── 这一轮要回答什么 ────────────────────────────────────────────
+# 数据手册 §7.2：I219 接收侧有 **3 KB FIFO**，只在 PCIe 处于 K1 省电时
+# 用来顶住唤醒；K1 恢复预算 10 us，超过就丢包。实测切点 3072 B 与它逐字节
+# 对应。当前已知：
+#   · 772.25 的 jumbo fix 三位本来就是 0，开了无效；
+#   · 清 770.17 bit8（PLL stop in K1 giga）无效；
+#   · 770.21 K1 exit timeout 不能归零（会让 RX 全死）；
+#   · 还没有做过 **K1_ENABLE 本身** 的 A/B。
+#
+# 770.17（HV_PM_CTRL）相关位：
+#   bit14 K1_ENABLE          0x4000   1=允许 K1
+#   bit13 Giga_K1_disable    0x2000   1=1G 不进 K1
+#   bit9  K1_CLK_REQ         0x0200   保持 1（掉这个 1G 会掉 10M）
+#   bit8  PLL stop in K1 giga 0x0100  本机为 1；这一轮不动它
+#
+# phymod 语义是 new = (old | or_mask) & and_mask：
+#   K1 OFF: or=0x2000 and=0xBFFF   → 置 bit13、清 bit14，其它位保留
+#   K1 ON : or=0x4000 and=0xDFFF   → 置 bit14、清 bit13，其它位保留
+#   ⚠ 不要用 phymod 去改 770.21；上一次把 mask 拼错写成了 0，RX 全死。
+#
+# ── 判读 ───────────────────────────────────────────────────────
+# 每个 rx 窗口前后各一次 `phyrd 770 16`：
+#   770.16 bit8 = Rx FIFO Overflow，RO/SC（读即清）。
+#   先读一次清零 → 收 2.5 s 9K → 再读：bit8=1 ⇒ 这个窗口 3 KB FIFO 溢出。
+# 同时看 `rx: done ... frames=/max=` 与 `status` 的 crcerrs。
+#
+# 预期（如果 K1 假说成立）：
+#   baseline/K1 ON：770.16 bit8=1，9K 帧 frames=0（或只到 3 KB）
+#   K1 OFF        ：770.16 bit8=0，9K 帧开始进环
+#
+# ── 对端配合（关键）───────────────────────────────────────────
+# 脚本自己不会发 9K；需要在 LpVice 上同时打 9K 原始 L2 帧，覆盖三个窗口：
+#   scp real_mechain_test/scripts/raw_frame_tx.py LpViceAgent:/tmp/
+#   ssh LpViceAgent 'sudo -n python3 /tmp/raw_frame_tx.py \
+#       --iface enp3s0 --dst 40:c2:ba:4c:cb:64 \
+#       --len 9000 --count 150000 --interval-ms 0.2'
+# 约 30 s、5k pps；在脚本启动后立刻开始即可（前几秒的 online 丢帧无所谓）。
+
+log status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 0. 基线：不改 770.17，只看当前驱动留下的 K1 状态
+#    （最近日志里既有 0xD704=K1 on，也有 0x9684=K1 off，必须先记录）
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e online
+e1000e status
+e1000e phyrd 770 17
+e1000e phyrd 770 16
+e1000e rx 2500 16384
+e1000e phyrd 770 16
+e1000e status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# A. K1 OFF：清 bit14、置 bit13（1G 不进 K1）
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online
+e1000e phymod 770 17 0x2000 0xBFFF
+e1000e phyrd 770 17
+e1000e phyrd 770 16
+e1000e rx 2500 16384
+e1000e phyrd 770 16
+e1000e status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# B. K1 ON：置 bit14、清 bit13（对照；其它位保留）
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online
+e1000e phymod 770 17 0x4000 0xDFFF
+e1000e phyrd 770 17
+e1000e phyrd 770 16
+e1000e rx 2500 16384
+e1000e phyrd 770 16
+e1000e status
+log flush
+kglog
+
+# ── 收尾 ──────────────────────────────────────────────────────
+e1000e offline
+e1000e status
+kglog
+log flush
