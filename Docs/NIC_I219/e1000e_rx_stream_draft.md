@@ -821,6 +821,37 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 >      若之后整机断电冷启动能恢复 3 KB 以上的接收，再回到这一支；
 >   2. `SZ_16384` 的裁决按上面 1514 B 的 A/B 出 —— 尺寸语义与 9 KB 是否可达
 >      是**两个独立问题**，此前把它们绑在一起是错的。
+>
+>   **数据手册给出的架构与两个关键寄存器
+>   （`Intel-Ethernet-Connection-I219_Datasheet_2015.pdf`）**
+>
+>   接收路径是**两级 FIFO**（这与「>3 KB 的帧被截」直接对应）：
+>
+>   ```
+>   wire → PHY → 【3 KB FIFO（I219 侧）】→ in-band(PCIe/Kumeran)
+>        → LAN controller【32 KB packet buffer，按 PBA 在 TX/RX 间分配】
+>        → PCIe DMA → host
+>   ```
+>
+>   - §7.1/§7.2 原文：「The I219 maintains a 3 KB FIFO on the receive side …」
+>     并注明 K1 恢复须在 ~10 us 内，否则丢包。**3 KB 就是观测到的切点**。
+>   - §9.5.5.1 `770.16` 的真名是 **PCIe FIFOs Control/Status**：
+>     bit6 = Tx FIFO Overflow、**bit8 = Rx FIFO Overflow**，两者都是
+>     `RO/SC`（读即清）。我们此前把它当「KMRN FIFO」读，读到的
+>     `0x0204`（复位后，bit8=0）/ `0x0384`（收包后，**bit8=1**）其实是
+>     **溢出标志** —— 也就是说「长帧被截 + RXE」现在有了寄存器级直证。
+>   - §9.5.6.5 `772.25 LANWAKE# Control` 里藏着 **jumbo fix** 三位（默认全 0）：
+>     bit9 `Filter on 1Gbps`、bit10 `Crop ANM DA Jumbo`、
+>     bit11 `Crop BCST DA in Jumbo`。**该寄存器只对 Power Good 复位**，
+>     PHY 复位/全芯片复位都不会把它打回默认 —— 这解释了为什么
+>     「11-26 压测后出现、复位对端一度恢复、之后两端重启都不恢复」：
+>     它是被一次真正的电源事件清掉的，而不是被我们的复位清掉的。
+>
+>   据此判据改为：**用 `770.16` bit8 直接量溢出**，再逐条试
+>   `772.25` 的 jumbo fix 位与 `770.17` bit8（PLL stop in K1 giga，本机为 1，
+>   而默认是 0=Disable）。脚本 `scripts/kshell/e1000e_fifo_probe.txt`，
+>   工具是新增的 `e1000e phymod <page> <reg> <or> <and>`（原子读-改-写，
+>   因为 772.25 必须保留其它位）。
 
 判据（D0b1 通过 = 三项全过）：
 
