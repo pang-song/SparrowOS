@@ -1,6 +1,7 @@
 # e1000e RX 接收环 / SpDB 槽环 / 协商式 RX 压测 — draft
 
 > 状态：**草案（draft）**。设计方 2026-11-29 拍板的方向；未过编译、未上机，随时可改。
+> 2026-11-29 实机 D0b 暴露 §9.2（D0b1：PHY 平台配置），优先级临插在 R1 之前。
 > 契约来源（寄存器/位/描述符）：Linux `e1000e` 7.3.5
 > （`/mnt/huge_data/custom-kernel/linux-vfio/src/linux-7.3.5/drivers/net/ethernet/intel/e1000e/`）
 > 与仓内 `src/include/arch/x86_64/core_hardwares/e1000e/{csr_bits,desc,csr}.hpp`。
@@ -504,7 +505,81 @@ SUT 脚本 `scripts/kshell/e1000e_rx_d0.txt`。
 > D0 在 QEMU 与实机各跑一遍：QEMU 验「编码 + 描述符语义」，
 > 实机验「PCH 巨帧三笔 + 9K 真收」。两者判据不同，别混。
 
-### 9.2 D1 — 中断 + 槽环 + 紧轮询消费者
+### 9.2 D0b1 — PHY 平台配置（NVM 扩展配置）在复位后回灌
+
+> **节外生枝**：这一跳不在原计划里。D0b 第一次上实机时，四窗全部
+> `frames=0` / `gprc=0` / `crcerrs` 稳定 ≈133/4 s，按
+> `e1000e_rx_d0_draft.md` 的归因树落在 **F3（帧没进 MAC）**——
+> 连 `SZ_16384` 的边都没碰到，D0b 的一切判据无从谈起。
+
+现象（判据用的硬事实）：
+
+- `crcerrs` 每窗 ≈133，恰好等于该窗口内 60 B + 1514 B 的帧数（各 66.7 帧）：
+  **每一个小帧都 FCS 坏**；9 K 帧根本没进 CRC 统计（要看 `RLEC/ROC` 才知去哪）；
+- 同一条线、同一块 I219、同一份激励：Linux 侧 `--classes B` 与 `--classes L`
+  各 500 帧、`rx_crc_errors` 增量 **0** → 激励/链路/对端全部排除；
+- `mpc/rnbc = 0`（不是 FIFO 饿死）、`RCTL/RFCTL/RDLEN` 回读全部站住
+  （不是环配置）、`polls == empty_rounds`（不是 DMA 停摆）。
+
+结论：**TX 通、RX 逐帧确定性 FCS 坏** → 问题在 PHY→MAC（Kumeran）方向，
+既不是 `SZ_16384`，也不是 §1.3 的三笔 MAC 侧动作。定位到一处硬缺口：
+
+> PCH 的 PHY **平台配置存放在 NVM 的扩展配置区**，
+> `e1000_sw_lcd_config_ich8lan()`（`ich8lan.c:2240`）在**每次 PHY 复位后**
+> 手工回灌。该函数头注写死了原因：*NVM 配置在掉电/复位后不会自动重载，
+> 所以每次 PHY 复位后由 SW 手工从 NVM 读出来重新写回*。
+
+我们的 `pch_prepare()` 只做了这个函数的**前半段**（gate / ULP / K1 /
+PHY 可达性），后半段「读 NVM → 写 PHY」**一条也没做**，全仓也没有任何
+NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 probe 都真的
+写 `CTRL.PHY_RST` —— 于是复位把 PHY 打回 ROM 默认，平台调校无人补。
+
+形状（现场由 `EXTCNF_CTRL` / `EXTCNF_SIZE` 算出，不写死任何值）：
+
+- `cnf_base_addr = (EXTCNF_CTRL & 0x0FFF0000) >> 16`，`word_addr = cnf_base_addr << 1`；
+- `cnf_size = (EXTCNF_SIZE & 0x00FF0000) >> 16` → 本机 22 个字对；
+- 每对是 `(value, addr)`：`addr == 0x1F` 是页选择（`addr |= page` 后继续），
+  否则 `addr |= 当前页` 写一条 PHY 寄存器；
+- 本机解出 **11 条写**：3 条页内直写（含 `HV_PM_CTRL` 的完整平台值——
+  我们只在 link up 时 `|= K1_CLK_REQ`，`K1_ENABLE` 等位全丢；
+  `I217_INBAND_CTRL` 与 `772.16` 则从不写）+ 8 条 EMI `0x10/0x11` 间接写。
+
+> 具体寄存器与取值属**机器事实** → 落 `real_mechain_test` 仓；本节只留机制。
+> 顺带排除过：本机 PHY 是 I217（`0x015400a6`），82577 的巨帧 IPG errata 不适用；
+> `RFCTL.EXTEN=1` 与 Linux `netdev.c:3125` 一致。
+
+落地（两跳，各自独立可编译）：
+
+| 跳 | 内容 | 自证手段 |
+|---|---|---|
+| R0.5 | `nvm` 层：PCH（`pch_spt` 及以后）**flash 读**（`e1000_read_flash_dword_ich8lan` + bank detect，不是 `EERD`） | 读出的整段必须与 Linux `ethtool -e` **逐字节一致**；整段字和 == `0xBABA`；NVM 里的 MAC 字与 `RAR0` 一致 |
+| R0.6 | `pch_sw_lcd_config()`：按上面的循环回灌，挂 `pch_reset()` 收尾；同段补 `BM_PORT_GEN_CFG.BM_WUC_HOST_WU_BIT` 清零 | 日志逐条 `page/reg/value`，可与 R0.5 的读值逐项对账 |
+
+失败策略：校验和不过 / `addr|page` 超出 `0x1FFF` / 任一写失败 →
+**整段跳过 + `ERROR` 日志**，绝不拿脏数据写 PHY。
+
+判据（D0b1 通过 = 三项全过）：
+
+1. R0.5 的 NVM 读与 Linux `ethtool -e` 逐字节一致（flash 协议自证）；
+2. R0.6 的 11 条写全部 `ok`，且 `HV_PM_CTRL / I217_INBAND_CTRL / 772.16`
+   回读到平台值；
+3. `e1000e rx 4000` 在 B/L 流上 `frames > 0`、`non_eop = 0`、`bad_frame = 0`。
+
+三项过了才回到 §9.1 的 `SZ_16384` 判据；否则 D0b 的结论只能写「未达成」。
+
+失败处置（补完仍全坏，按代价从小到大）：
+
+1. `RXDCTL` 水位从没配过（Linux 在 ICH/PCH + jumbo 时 `|= 0x3|BIT(8)`，
+   `netdev.c:3290`）；
+2. §1.3 的三笔 MAC 侧动作（`FFLT_DBG` / RAR→PHY / `RCTL.SECRC`）；
+3. `e1000_set_eee_pchlan`（对端不广告 EEE，属低危但应补）；
+4. jumbo PHY 块当前写在 **AN 之前**，Linux 写在 **link up 之后**，时序差单独评估。
+
+一条口径修正：`device_v1_phy.cpp` 头注「PHY 段只观测、link 不是 online 的
+成败条件」在 PCH 上**不成立为「可以只做最小骨架」**——PHY 平台配置缺一段，
+RX 就整段不通。link 仍然不是成败条件，但「骨架完整性」是。
+
+### 9.3 D1 — 中断 + 槽环 + 紧轮询消费者
 
 | | D1（本轮） | D2（下轮） |
 |---|---|---|
@@ -529,6 +604,8 @@ D2 的心跳线程：每 N ms 拿同一把锁 → bump `head` → 取走 `task*`
 | 跳 | 阶段 | 内容 | 判据 |
 |---|---|---|---|
 | R0 | D0a | RCTL/环/256 缓冲 + 轮询 `e1000e rx <ms> [buf]` 原始转储（不开中断） | QEMU：三种 `buf` 编码回读站住；实机：64/1514 B 的 `length` 逐项正确、`EOP=1` |
+| R0.5 | D0b1 | `nvm` 层：PCH flash 读（SPT+，非 `EERD`）+ 校验和 / MAC 字自证 | NVM 读值与 Linux `ethtool -e` 逐字节一致；字和 `0xBABA` |
+| R0.6 | D0b1 | `pch_sw_lcd_config()` 在 PHY 复位后回灌 + `BM_WUC_HOST_WU_BIT` 清零 | 11 条写全部 `ok`；`e1000e rx` 在 B/L 流上出帧且 `non_eop=0` |
 | R1 | D0b | PCH RX 巨帧三笔（SECRC 已在 `rx_setup`；补 FFLT_DBG / RAR→PHY） | 实机四窗对照：16384 窗 9014 帧单描述符、`non_eop=0`，4096 窗分裂（`e1000e_rx_d0_draft.md`） |
 | R2 | D1 | MSI RX 原因 + ISR + 槽环 + 分类计数，消费者紧轮询（不唤醒） | 中断计数与收包计数自洽；槽环 `dropped` 与 `RDT` 前进不互锁 |
 | R3 | D1 | 协商协议 + 测试线程 + 位图/报告 + `rxtest start/status/stop` | 端到端压测出报告，`sent/GPRC/received` 三方对账 |
@@ -541,6 +618,9 @@ R0 与 R1 的先后不可交换：`SECRC` / RAR→PHY 只在巨帧路径上被�
 如果先加它们，`SZ_16384` 本身不工作时就分不清「编码不支持」还是「workaround 写错」。
 D0a 用 64/1514 B 就能判 `BSIZE` 是否生效，不需要巨帧 workaround。
 
+R0.5 / R0.6 必须排在 R1 之前：实机 D0b 证明了 PHY 平台配置缺一段时**一帧都收不到**
+（`crcerrs` 涨、`gprc` 恒 0），此时 R1 的三笔无法被检验。
+
 ---
 
 ## 11. 未决
@@ -551,10 +631,14 @@ D0a 用 64/1514 B 就能判 `BSIZE` 是否生效，不需要巨帧 workaround。
    （小帧线速紧轮询下 256 已够）。收缩前先看 R2/R3 的 `ring_dropped` 实测值。
 3. 中断合并（`ITR`）是否需要在 RX 压测时关闭——当前 `ITR` 只服务 TX，
    RX 走“关源→扫空→开回”的天然合并，暂不动。
+4. **D0b1 的归因是否充分**（§9.2，2026-11-29 实机暴露）：补完 11 条
+   NVM 扩展配置写之后 RX 是否立刻恢复。若仍全坏，按 §9.2 的失败处置
+   逐条排查，**不要**回头怀疑 `SZ_16384`——那一条到现在还没被检验过。
 
 已关闭（2026-11-29 设计方拍板）：
 
 - ~~`stream = 5` 正式占号 vs test-local~~ → **test-local**，不过早设计（裁定 10）；
 - ~~`rx_end` 是否必发~~ → **必发**，本轮假设它自身不丢（裁定 11，§6.1）；
 - ~~调度器「每任务时间片」~~ → **暂不做**，除非实验矩阵暴露 20 ms 粒度污染判据
-  （裁定 13，§9.2）。
+  （裁定 13，§9.3）。
+
