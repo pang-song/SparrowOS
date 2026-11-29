@@ -657,6 +657,39 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 >   `RCTL.SBP`）让坏帧进环，用已有的 `rx_sample[]`（len + status + 前 16 B）
 >   一次回答三件事：哪一类帧进得来（60 / 1514 / 9014）、内容有没有移位
 >   （dst 与 `0x88b5` 是否在原位）、长度差几个字节。
+>
+>   **`rxbad` 的第一手结果（2026-11-29 第五轮，日志
+>   `kshell_log_SVADVJQSGN6MRYHS0HDY`）——D0b1 的定性结论**：
+>
+>   ```
+>   rx: done buf=16384 frames=164 bytes=187907 min=62 max=3249
+>   drop non_eop=0 bad_frame=164 runt=0 len_saturated=0
+>   ring_at_end rdh=164 rdt=163 rdlen=0x00001000   ← 环真的动了
+>   rx_sample[0] len=62   status=0x01000003 hdr=ff ff ff ff ff ff | 30 d0 42 34 de a5 88 b5 52 58
+>   rx_sample[1] len=1516 status=0x01000003 （同上）
+>   rx_sample[2] len=3090 status=0x81000003 （同上）
+>   ```
+>
+>   1. **帧到了，而且内容完全正确**：dst = 广播、src = 激励机、EtherType =
+>      `0x88B5`、payload 以 `52 58`（"RX"）开头 —— 一个字节都没移位。此前
+>      「PHY 收不好 / 模拟通路坏」整条线可以划掉。
+>   2. **每帧比线上短 2 字节**：激励侧口径是「L2 长度、不含 FCS」
+>      （`spdb_tx.py` 头注），B=60 / L=1514；`SECRC=0` 时描述符长度应含 FCS
+>      （64 / 1518），实得 **62 / 1516**。
+>   3. **`status` 的 `CE`（0x01000000，CRC 错）出现在全部 164 帧上** —— 这
+>      直接解释 `gprc=0`：每一帧 CRC 都对不上，所以没有「好帧」。
+>   4. 巨帧（9018）被截到 ~3090 且多带一个 `RXE`（0x80000000）→ 另一层是
+>      FIFO/交付错，属于同一族问题的长帧版本。
+>
+>   机制判读：「内容对、长度差 2、CRC 全错」= **PHY→MAC 交付口径**问题。
+>   这条链上本驱动动过、且正好决定该口径的，只有 H4 巨帧 workaround 那一组写
+>   （`769.16` bit13 / `769.23` bits11:5=0x37 / `776.20` / `776.23` /
+>   KMRN `CTRL`+`HD_CTRL`）。两个可疑点同时存在：
+>   **① 位置** —— 我们在 autoneg 之前写，Linux 在 `setup_link` 之后
+>   （`e1000_configure`）写；**② 有无** —— 同机 Linux 是 MTU 1500（走
+>   `enable=false` 分支）且收包干净，我们是 MTU 9000（`enable=true`）。
+>   两者都在 41f89ab 里做成了可 A/B 的形态（位置修正 +
+>   `e1000e online nojumbo`）。
 
 判据（D0b1 通过 = 三项全过）：
 
