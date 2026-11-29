@@ -43,6 +43,10 @@
     {
       "dest_path": "/scripts/e1000e_nvm_extcnf.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_nvm_extcnf.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_phy_afex.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_phy_afex.txt"
     }
   ]
 }

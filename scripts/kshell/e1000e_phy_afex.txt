@@ -1,0 +1,103 @@
+# /scripts/e1000e_phy_afex.txt —— D0b1 取证：PHY 平台配置「复位前 vs 复位后」差分
+#
+# 定位：**一次性取证脚本**，不是回归脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── 这一轮要回答什么 ────────────────────────────────────────────
+# R0.6 之后 RX 仍然 0 帧，但 `crcerrs` 从 ≈133/4 s 降到 ≈92/4 s ——
+# 说明 PHY 平台配置确实影响收包，只是还没补齐。现在要分清两件事：
+#
+#   (a) 我们的 PHY **硬复位** 到底抹掉了什么？
+#       → 同一组寄存器在 `online` 前后各读一遍，看哪些被复位改了、却没被
+#         NVM 扩展配置区写回来。
+#   (b) 剩下的 FCS 失败是「符号/对齐错」还是「长度错」？
+#       → `e1000e rx` 现在打 hw_delta2（algnerrc/rlec/rxerrc/cexterr/
+#         ruc/roc/fcruc）与 ring_at_end（rdh/rdt）。
+#
+# 寄存器选取（每个都对应 D0b1 §9.2 的失败处置清单）：
+#   770.16  HV_KMRN_FIFO_CTRLSTA   PHY→MAC 剥 preamble 的层数：字节对齐的嫌疑犯
+#   772.20  I82579_LPI_CTRL        EEE / LPI：PLL 关断会连带毁掉接收
+#   772.16  扩展配置区写过的那一格（0x4800）
+#   770.17  HV_PM_CTRL             扩展配置区写过（含 K1_ENABLE）
+#   770.18  I217_INBAND_CTRL       扩展配置区写过
+#   769.16  KMRN mode
+#   769.20  PHY Rx 路径（扩展配置区里先置位、写完恢复的那一格）
+#   769.23  KMRN/CV_SMB 侧（巨帧块会改）
+#   776.20 / 776.23  Tx FIFO 指针间隙（巨帧块会改）
+#   EMI 0xB404/0xB406/0xB407/0xB40A/0xB40C/0xB40D/0xFD01/0xB64C
+#          扩展配置区里那 8 条 EMI 写，用 `emird` 读回验证是否站住
+#
+# 全程只读（`emird` 只写 0x10 的地址锁存，不写任何配置值）。
+
+log status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# A. 复位之前（此时 PHY 是固件留下的状态，不是我们配置的）
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e phyrd 770 16
+e1000e phyrd 770 17
+e1000e phyrd 770 18
+e1000e phyrd 772 16
+e1000e phyrd 772 20
+e1000e phyrd 769 16
+e1000e phyrd 769 20
+e1000e phyrd 769 23
+e1000e phyrd 776 20
+e1000e phyrd 776 23
+e1000e emird 0xb404
+e1000e emird 0xb406
+e1000e emird 0xb407
+e1000e emird 0xb40a
+e1000e emird 0xb40c
+e1000e emird 0xb40d
+e1000e emird 0xfd01
+e1000e emird 0xb64c
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# B. online（PHY 硬复位 + sw_lcd 回灌 + link）
+# ════════════════════════════════════════════════════════════════
+e1000e online
+e1000e status
+
+# ════════════════════════════════════════════════════════════════
+# C. 复位之后：同一组寄存器
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e phyrd 770 16
+e1000e phyrd 770 17
+e1000e phyrd 770 18
+e1000e phyrd 772 16
+e1000e phyrd 772 20
+e1000e phyrd 769 16
+e1000e phyrd 769 20
+e1000e phyrd 769 23
+e1000e phyrd 776 20
+e1000e phyrd 776 23
+e1000e emird 0xb404
+e1000e emird 0xb406
+e1000e emird 0xb407
+e1000e emird 0xb40a
+e1000e emird 0xb40c
+e1000e emird 0xb40d
+e1000e emird 0xfd01
+e1000e emird 0xb64c
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# D. RX 一窗（激励：对端 BLJ / 20 ms）。看 hw_delta2 的**形状**：
+#    algnerrc>0 → 符号/对齐错（PHY 模拟通路）
+#    rlec>0     → 长度错（PHY→MAC 字节对齐 / preamble 层数）
+#    roc>0      → 我们的 16K 口径在硬件眼里是 oversize
+# ════════════════════════════════════════════════════════════════
+e1000e rx 4000
+e1000e status
+
+kglog
+log flush
