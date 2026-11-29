@@ -89,7 +89,7 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
         if (i == 2 && tok_is(line->tokens[i], "nojumbo"))
             continue;
         if (i == 2 && tok_is(line->tokens[i], "jumbo")) {
-            jumbo_mask = e1000e_device_v1_t::kJumboMaskAll;
+            jumbo_mask = e1000e_device_v1_t::kJumboMaskMacOnly;
             continue;
         }
         bool is_jumbo_eq = false;
@@ -115,7 +115,7 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
             }
             if (jumbo_mask > e1000e_device_v1_t::kJumboMaskAll) {
                 out.print(klog::level::ERROR,
-                          "[e1000e] online: jumbo mask must be 0..15\n");
+                          "[e1000e] online: jumbo mask must be 0..31\n");
                 return fail();
             }
             continue;

@@ -1515,6 +1515,7 @@ constexpr uint32_t kJumboGrpKmrnCtrl = 1u << 0;
 constexpr uint32_t kJumboGrpCvSmb    = 1u << 1;
 constexpr uint32_t kJumboGrpKmrnMode = 1u << 2;
 constexpr uint32_t kJumboGrpTxFifo   = 1u << 3;
+constexpr uint32_t kJumboGrpMacFflt  = 1u << 4;
 
 loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
 {
@@ -1523,6 +1524,21 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
 
     if (ctx.regs == nullptr)
         return SRC_LOC();
+
+    // ⓪ MAC 侧：`FFLT_DBG`（Linux `e1000_lv_jumbo_workaround_ich8lan` 里
+    //    `mac_reg &= ~BIT(14); mac_reg |= (7 << 15);`）。与 PHY 访问无关，
+    //    不需要 SWFLAG。本机实测 bit0/bit1 那两组 PHY 写会**直接切断**
+    //    PHY→MAC（连坏帧都收不到，见 2026-11-29 第八轮 bisect），所以
+    //    `online jumbo` 默认只开这 MAC 侧一组。
+    if ((mask & kJumboGrpMacFflt) != 0) {
+        const uint32_t fflt = mmio_read32(ctx.regs, regs::FFLT_DBG);
+        mmio_write32(ctx.regs, regs::FFLT_DBG,
+                     (fflt & ~0x00004000u) | 0x00038000u);
+        klog::printk(klog::level::INFO,
+                     "[e1000e] pch: jumbo-mac: FFLT_DBG 0x%08x -> 0x%08x\n",
+                     (unsigned)fflt,
+                     (unsigned)mmio_read32(ctx.regs, regs::FFLT_DBG));
+    }
 
     if (pch_swflag_acquire(ctx) != 0) {
         klog::printk(klog::level::WARNING,

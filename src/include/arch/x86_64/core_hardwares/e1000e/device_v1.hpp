@@ -354,7 +354,7 @@ public:
      */
     void set_jumbo_phy(bool enable)
     {
-        jumbo_phy_mask_ = enable ? kJumboMaskAll : 0u;
+        jumbo_phy_mask_ = enable ? kJumboMaskMacOnly : 0u;
     }
     bool jumbo_phy_enabled() const { return jumbo_phy_mask_ != 0; }
 
@@ -362,7 +362,10 @@ public:
     /// bit2 769.16 / bit3 776.20+776.23。0 = 整块不跑（默认）。
     void set_jumbo_phy_mask(uint32_t mask) { jumbo_phy_mask_ = mask; }
     uint32_t jumbo_phy_mask() const { return jumbo_phy_mask_; }
-    static constexpr uint32_t kJumboMaskAll = 0xFu;
+    /// MAC 侧那一条（`FFLT_DBG`）—— 本机唯一还没被证否的部分，也是
+    /// `e1000e online jumbo` 默认打开的集合。
+    static constexpr uint32_t kJumboMaskMacOnly = 1u << 4;
+    static constexpr uint32_t kJumboMaskAll     = 0x1Fu;
 
 
     // ── 数据面（本跳唯一目标）─────────────────────────────────────
