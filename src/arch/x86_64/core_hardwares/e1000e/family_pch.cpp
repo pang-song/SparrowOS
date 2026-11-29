@@ -97,8 +97,6 @@ constexpr uint32_t kLanphypcSettleMs    = 30;   // msleep(30)（ich8lan.c:281）
 
 constexpr uint32_t kResetBlockRetry     = 30;   // i++ < 30（ich8lan.c:2189）
 constexpr uint32_t kResetBlockPollMs    = 10;   // usleep_range(10000, 11000)（ich8lan.c:2190）
-constexpr uint64_t kResetDelayUs        = 100;  // phy->reset_delay_us（ich8lan.c:516）
-constexpr uint64_t kResetSettleUs       = 300;  // usleep_range(150, 300)（phy.c:2157）
 // 全芯片复位（`e1000_reset_hw_ich8lan`，ich8lan.c:4834）：
 //   · 关 PCIe master 后等它在 STATUS 里消失（Linux MASTER_DISABLE_TIMEOUT=800
 //     次 × 100~200 us；这里给 200 次 × 100 us = 20 ms，硬件正常在微秒级完成）；
@@ -107,6 +105,8 @@ constexpr uint64_t kResetSettleUs       = 300;  // usleep_range(150, 300)（phy.
 constexpr uint32_t kMasterDisablePoll    = 200;
 constexpr uint64_t kMasterDisablePollUs  = 100;
 constexpr uint32_t kChipResetSettleMs    = 10;
+// ⚠ 单位是**毫秒**，必须经 `wait_ms()` 喂给 `kthread_sleep`（后者吃微秒）。
+// 2026-11-29 的实机死锁就是这里把 20 直接传给了 `kthread_sleep`（= 20 µs）。
 constexpr uint32_t kChipResetDelayMs     = 20;
 constexpr uint32_t kCfgDoneDelayMs      = 10;   // e1000e_get_cfg_done_generic: mdelay(10)（phy.c:2169）
 constexpr uint32_t kLanInitTimeout      = 300;  // E1000_ICH8_LAN_INIT_TIMEOUT = 1500 × 200 us
@@ -1152,19 +1152,32 @@ loc_code_t pch_reset(phy_ctx& ctx)
     const uint32_t ctrl = mmio_read32(ctx.regs, regs::CTRL);
     mmio_write32(ctx.regs, regs::CTRL,
                  ctrl | cbits::ctrl::PHY_RST | cbits::ctrl::RST);
-    (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
-    kthread_sleep(kChipResetDelayMs);                    // Linux msleep(20)
 
-    // RST 自清；PHY_RST 若仍置位则显式清掉（generic 的 PHY 复位亦如此），
-    // 清完回读 CTRL 确保没有把复位位留在寄存器里。
-    const uint32_t after = mmio_read32(ctx.regs, regs::CTRL);
-    if ((after & (cbits::ctrl::PHY_RST | cbits::ctrl::RST)) != 0)
-        mmio_write32(ctx.regs, regs::CTRL,
-                     after & ~(cbits::ctrl::PHY_RST | cbits::ctrl::RST));
-    (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
+    // ⚠ 这里**绝对不能读任何寄存器**。Linux 在完全同一行上的注释是
+    //   ew32(CTRL, (ctrl | E1000_CTRL_RST));
+    //   /* cannot issue a flush here because it hangs the hardware */
+    //   msleep(20);
+    // 我们的 `e1e_flush` 就是「读一次 STATUS」。复位一旦写入，在硬件完成
+    // 之前发起的 MMIO 读等不到 PCIe completion —— 实机表现是整机停住
+    // （shell 不再出下一行、i8042 的 LED worker 也不跑，大写锁定灯不变）。
+    // 2026-11-29 实机三份日志（KSEVATJ…/Z43VT1…/H8CC4T…）就是在
+    // `online: started` 之后一行都没有：那一版这里写了 flush，且把
+    // `kChipResetDelayMs` 直接当微秒喂给了 `kthread_sleep`（20 µs）。
+    wait_ms(kChipResetDelayMs);                          // Linux msleep(20)
 
-    pch_swflag_release(ctx);
-    wait_us(kResetSettleUs);
+    // 复位之后**这 20 ms 之内一次寄存器都不碰**，这是 Linux 的隐式契约：
+    // 它的下一次读发生在 `e1000_get_cfg_done_generic()` 的 mdelay(10) 之后
+    // （≈30 ms）。所以这里刻意不做三件事：
+    //   · 不回读/清 CTRL：RST 由硬件自清，Linux 也不回读；
+    //   · 不调用 `pch_swflag_release()`：它第一步就要读 EXTCNF_CTRL，而复位
+    //     已经把 SWFLAG 清掉了（Linux 在这条路径上也只是 clear_bit 软件标记，
+    //     不碰硬件位）。真若复位没发生、SWFLAG 还占着，后面的
+    //     `pch_swflag_acquire()` 会有界超时并打 WARNING，是「可判读的失败」，
+    //     不是挂死；
+    //   · 不做 300 us 的 settle 忙等：下面 get_cfg_done 的 10 ms 已经覆盖。
+    //
+    // 然后才是 ③ get_cfg_done（mdelay(10) + 有界等 LAN_INIT_DONE），
+    // 与 Linux 的读数时机一致。
 
     // ③ get_cfg_done：generic mdelay(10) + 有界等 LAN_INIT_DONE
     klog::printk(klog::level::INFO, "[e1000e] pch: enter cfg-done\n");
