@@ -45,8 +45,10 @@
  * （命令返回即失效）。作业体写两份 —— `klog::printk`（真机 log flush 落盘）
  * 与 8 KiB 静态文本环（shell 线程的 `status` 逐行收割到命令切片）。
  *
- * 第一跳刻意不提供 irq / nvm：`IMC=~0` 恒关，纯粹用轮询验证
+ * 第一跳刻意不提供 irq：`IMC=~0` 恒关，纯粹用轮询验证
  * 「提交 → 硬件写回 DD → 回收 → handle 完成」这条闭环。
+ * （R0.5 补了只读的 `e1000e nvm <word> [count]`：PHY 平台配置的取证需要
+ *  逐字节对账 NVM，它不写任何持久状态，风险与 `phyrd` 同级。）
  *
  * R0（2026-11-29）起补上**轮询式** RX：`e1000e rx <ms>` 只建环、排空、
  * 拆环，不接中断、不建 SpDB 槽环。它的唯一目的是 D0 —— 证明
@@ -105,6 +107,8 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_status(out);
     if (tok_is(line->tokens[1], "jobs"))
         return do_jobs(out);
+    if (tok_is(line->tokens[1], "nvm"))
+        return do_nvm(line, out);
     if (tok_is(line->tokens[1], "regs")) {
         if (g_dev == nullptr || g_dev->phase() < e1000e_device_v1_t::phase_t::located) {
             out.print(klog::level::ERROR, "[e1000e] regs: not located\n");
@@ -117,7 +121,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
               "(online / offline / phy / phyrd / phywr / tx / txhold / hello / "
-              "burst / rx / status / jobs / regs)\n");
+              "burst / rx / status / jobs / regs / nvm)\n");
     return KURD_t{};
 }
 
@@ -126,7 +130,8 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
      "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
      "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-     "burst <len> <n> | rx [ms] [buf] | status | jobs | regs",
+     "burst <len> <n> | rx [ms] [buf] | status | jobs | regs | "
+     "nvm <word> [count]",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 

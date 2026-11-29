@@ -32,6 +32,11 @@ namespace cbits = e1000e_abi::bits;
 constexpr uint16_t kBmcrPdown   = 0x0800;
 constexpr uint16_t kBmsrLstatus = 0x0004;
 
+/// R0.5：`e1000e nvm <word> [count]` 单次最多导出的 NVM 字数。
+/// 128 字 = 256 B，够覆盖扩展配置区（本机 22 项）与 MAC/校验和区，再大就分次读
+/// —— 缓冲在 kshell 线程栈上，不给它机会堆出大对象。
+constexpr uint32_t kMaxNvmDumpWords = 128;
+
 
 /// 状态快照。`job_pending` = 有作业在跑时**不读 ICR**（读清是单消费者语义，
 /// 会偷走 ISR 的 TXDW 原因，让等待者永远等不到唤醒）。
@@ -438,6 +443,100 @@ KURD_t do_jobs(exec_log_slice& out)
               job_state_name(job.state), (unsigned)job.id,
               job_kind_name(job.kind), (unsigned long)job.rc,
               (unsigned)job.len, (unsigned)job.n);
+    return KURD_t{};
+}
+
+/// R0.5：NVM 字读（只读诊断，与 `phyrd` 同级）。
+///
+/// 用法：`e1000e nvm <word> [count]`；`word` / `count` 都是 NVM **字**，
+/// count 默认 16、上限 128。输出按 NVM 字地址对齐、每行 8 字，可以直接和
+/// Linux `ethtool -e <dev> offset <word*2> length <count*2>` 的 dump 对账。
+///
+/// 为什么先给命令而不直接接回灌：flash 协议抄错时最容易「读到看似合理的
+/// 垃圾」，所以第一步必须能在实机上逐字节对账（D0b1 判据 1）；对上了再谈写 PHY。
+KURD_t do_nvm(const line_t* line, exec_log_slice& out)
+{
+    if (refuse_if_job_busy(out, "nvm"))
+        return fail();
+
+    uint32_t word = 0;
+    uint32_t count = 16;
+    if (line->token_count < 3 || !token_u32(line->tokens[2], 0xFFFFu, &word) ||
+        (line->token_count >= 4 &&
+         (!token_u32(line->tokens[3], kMaxNvmDumpWords, &count) || count == 0))) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] nvm: usage: e1000e nvm <word 0..0xffff> "
+                  "[count 1..%u]  (NVM 字，不是字节)\n",
+                  (unsigned)kMaxNvmDumpWords);
+        return fail();
+    }
+    if (word + count > 0xFFFFu) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] nvm: range overflow word=0x%04x count=%u\n",
+                  (unsigned)word, (unsigned)count);
+        return fail();
+    }
+    if (g_dev == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] nvm: no device object (run `e1000e phy` first)\n");
+        return fail();
+    }
+    if (!g_dev->has_nvm_reader()) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] nvm: no NVM reader for this family "
+                  "(82574 家族的 NVM 走 EERD，本轮只实现 PCH flash)\n");
+        return fail();
+    }
+
+    uint16_t words[kMaxNvmDumpWords];
+    const loc_code_t rc =
+        g_dev->nvm_read((uint16_t)word, (uint16_t)count, words);
+    if (rc != 0) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] nvm: read failed word=0x%04x count=%u phase=%s "
+                  "(flash cycle 未完成或 NVM bank 无效)\n",
+                  (unsigned)word, (unsigned)count, phase_name(g_dev->phase()));
+        return fail();
+    }
+
+    out.print(klog::level::INFO,
+              "[e1000e] nvm: word=0x%04x count=%u (每行 8 字)\n",
+              (unsigned)word, (unsigned)count);
+    for (uint32_t i = 0; i < count; i += 8) {
+        const uint16_t* w = &words[i];
+        const uint32_t left = count - i;
+        const uint32_t at = word + i;
+        if (left >= 8) {
+            out.print(klog::level::INFO,
+                      "[e1000e] nvm: %04x: %04x %04x %04x %04x %04x %04x %04x %04x\n",
+                      (unsigned)at, (unsigned)w[0], (unsigned)w[1],
+                      (unsigned)w[2], (unsigned)w[3], (unsigned)w[4],
+                      (unsigned)w[5], (unsigned)w[6], (unsigned)w[7]);
+            continue;
+        }
+        // 尾行：按剩余个数逐档收窄，避免打印未初始化项。
+        switch (left) {
+        case 1:
+            out.print(klog::level::INFO, "[e1000e] nvm: %04x: %04x\n",
+                      (unsigned)at, (unsigned)w[0]);
+            break;
+        case 2:
+            out.print(klog::level::INFO, "[e1000e] nvm: %04x: %04x %04x\n",
+                      (unsigned)at, (unsigned)w[0], (unsigned)w[1]);
+            break;
+        case 3:
+            out.print(klog::level::INFO, "[e1000e] nvm: %04x: %04x %04x %04x\n",
+                      (unsigned)at, (unsigned)w[0], (unsigned)w[1],
+                      (unsigned)w[2]);
+            break;
+        default:
+            out.print(klog::level::INFO,
+                      "[e1000e] nvm: %04x: %04x %04x %04x %04x\n",
+                      (unsigned)at, (unsigned)w[0], (unsigned)w[1],
+                      (unsigned)w[2], (unsigned)w[3]);
+            break;
+        }
+    }
     return KURD_t{};
 }
 

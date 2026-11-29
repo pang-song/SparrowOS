@@ -558,6 +558,11 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 失败策略：校验和不过 / `addr|page` 超出 `0x1FFF` / 任一写失败 →
 **整段跳过 + `ERROR` 日志**，绝不拿脏数据写 PHY。
 
+> 状态（2026-11-29）：**R0.5 已落地** —— `family_pch_nvm.cpp`（flash 窗口 /
+> bank 检测 / SPT+ 的 32 位访问）+ 只读命令面 `e1000e nvm <word> [count]`，
+> 82574 家族填 `nullptr` 并给出准确报错（「这条路没有」，不是「读失败」）。
+> **尚未上实机**：与 `ethtool -e` 的逐字节对账没做，R0.6 不动。
+
 判据（D0b1 通过 = 三项全过）：
 
 1. R0.5 的 NVM 读与 Linux `ethtool -e` 逐字节一致（flash 协议自证）；

@@ -49,3 +49,30 @@ void e1000e_device_v1_t::flush_mmio() const
         return;
     (void)mmio_read32(regs_, regs::STATUS);
 }
+
+/**
+ * NVM 字读（R0.5）。实现全在家族 profile 的 `nvm_read` 里
+ * （`family_pch_nvm.cpp`）：flash 窗口、bank 检测、32 位访问都是 PCH 的事，
+ * 这里只做「临时挂载 + 分派」，与 `phy_read()` 同一套骨架。
+ */
+loc_code_t e1000e_device_v1_t::nvm_read(uint16_t word_off, uint16_t count,
+                                        uint16_t* out)
+{
+    if (out == nullptr || count == 0 || profile_ == nullptr ||
+        profile_->ops == nullptr || profile_->ops->nvm_read == nullptr)
+        return SRC_LOC();
+
+    const bool temporary = (regs_ == nullptr);
+    if (temporary) {
+        if (attach_readonly() != 0) {
+            detach_readonly();
+            return SRC_LOC();
+        }
+    }
+
+    const loc_code_t rc = profile_->ops->nvm_read(regs_, word_off, count, out);
+
+    if (temporary)
+        detach_readonly();
+    return rc;
+}

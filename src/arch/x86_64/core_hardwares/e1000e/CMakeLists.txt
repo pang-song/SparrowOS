@@ -49,6 +49,7 @@ set(e1000e_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/phy_mdic.cpp               # H1：共用 MDIC 传输 + BMCR 上电 + PHY ID
     ${CMAKE_CURRENT_SOURCE_DIR}/family_82574.cpp           # H1：82574/82583 profile + 4 个 ops
     ${CMAKE_CURRENT_SOURCE_DIR}/family_pch.cpp             # H2a：I219 PCH profile（HV 只读地址规则）
+    ${CMAKE_CURRENT_SOURCE_DIR}/family_pch_nvm.cpp         # R0.5：I219 NVM 字读（flash 窗口，SPT+）
     # kshell `e1000e` 命令面：一条重命令一个文件，共享声明在
     # e1000e_kshell_internal.hpp（本目录私有）；commands.cpp 只留分发与注册。
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_commands.cpp # 总述 + 顶层分发 + 命令表

@@ -303,8 +303,30 @@ public:
     loc_code_t phy_read(uint32_t page, uint32_t reg, uint16_t* out);
     loc_code_t phy_write(uint32_t page, uint32_t reg, uint16_t value);
 
+    /**
+     * NVM 字读（R0.5，只读）。`word_off` / `count` 是 NVM **字**。
+     *
+     * 落点理由：PCH 的 PHY 平台配置在 NVM 扩展配置区，每次 PHY 复位后必须由
+     * SW 读出来重新写回（`e1000_sw_lcd_config_ich8lan()`）。这里只提供
+     * 「读得对」的最小能力，回灌在 R0.6。
+     *
+     * 走本对象的 family profile（`profile_->ops->nvm_read`）。没有 profile
+     * （82574，本轮未实现 EERD 路径）→ `SRC_LOC()`；`regs_ == nullptr` →
+     * 与 `phy_read` 相同的临时只读挂载（只置 Command.MEM，读完恢复）。
+     */
+    loc_code_t nvm_read(uint16_t word_off, uint16_t count, uint16_t* out);
+
     /// 是否有家族 profile（= 是否被家族门禁放行）。I219 在 H1 为 false。
     bool has_family_profile() const { return profile_ != nullptr; }
+
+    /// 家族是否提供 NVM 读（R0.5）。82574 家族的 `nvm_read` 是 `nullptr`
+    /// （那一代走 EERD，本轮不实现），命令面据此给出准确报错而不是
+    /// 「读失败」——两者含义不同：前者是「没有这条路」，后者是「硬件没应答」。
+    bool has_nvm_reader() const
+    {
+        return profile_ != nullptr && profile_->ops != nullptr &&
+               profile_->ops->nvm_read != nullptr;
+    }
 
     /// PHY 段日志落点（H1）：nullptr = 落 klog 持久环；kshell 传命令输出切片。
     void set_log_sink(const e1000e_log_sink& sink) { log_sink_ = sink; }

@@ -1390,6 +1390,7 @@ constexpr family_ops kOpsPch = {
     pch_jumbo_tx_config,   // H4：巨帧 Tx FIFO 指针间隙 + KMRN 模式
     nullptr,   // tx_tipg_init：TIPG 只由 pch_link_up 按速率改 IPGT，
                // IPGR1/IPGR2 保留 NVM 缺省（实机 IPGR2=9，H3 实机证据）
+    pch_nvm_read_words,   // R0.5：NVM 字读（flash 窗口，SPT+ 只有 32 位访问）
 };
 
 /// I219 MTP（PSLaptop 目标硅片）：Linux `e1000_pch_mtp_info`（ich8lan.c）

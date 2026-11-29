@@ -235,6 +235,7 @@ constexpr family_ops kOpsBm = {
     nullptr,   // link_up：82574 / 82583V 没有 PCH post-link workaround
     nullptr,   // jumbo：82574 的 PHY 路径没有 PCH 那套巨帧 workaround
     bm_tx_tipg_init,  // TIPG：82574 整写 82543 缺省
+    nullptr,          // nvm_read：82574 家族的 NVM 走 EERD，本轮不实现
 };
 
 /// 82574 / 82574LA：Linux `e1000_82574_info`（82571.c）→ mac=i82574、phy_ops=bm。

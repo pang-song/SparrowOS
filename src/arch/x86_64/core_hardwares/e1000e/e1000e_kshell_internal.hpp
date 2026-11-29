@@ -148,6 +148,7 @@ KURD_t do_burst(const line_t* line, exec_log_slice& out);
 KURD_t do_rx(const line_t* line, exec_log_slice& out);
 KURD_t do_status(exec_log_slice& out);
 KURD_t do_jobs(exec_log_slice& out);
+KURD_t do_nvm(const line_t* line, exec_log_slice& out);
 void   do_regs(exec_log_slice& out, const e1000e_device_v1_t& d, bool job_pending);
 
 }  // namespace e1000e_shell

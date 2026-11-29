@@ -108,6 +108,20 @@ struct family_ops {
      * `regs` 是 BAR0 的 UC 窗口；实现内部走 MMIO 写，不在这里返回错误。
      */
     void (*tx_tipg_init)(volatile uint8_t* regs);
+    /**
+     * NVM 字读（R0.5）。`word_off` / `count` 都是 NVM **字**（不是字节），
+     * `out` 由调用方提供，长度至少 `count`。
+     *
+     * 为什么要它：PCH 的 PHY 平台配置存放在 NVM 扩展配置区，
+     * `e1000_sw_lcd_config_ich8lan()`（ich8lan.c:2240）在**每次 PHY 复位后**
+     * 都要把它读出来重新写回 PHY（NVM 配置在掉电/复位后不会自动重载）。
+     * 没有这一层，D0b1 的回灌无从落地。
+     *
+     * 82574 填 `nullptr`：那一代走 `EERD`，本轮不实现（也没有调用方）。
+     * 本 op **只读**，不改任何持久状态；失败返回非 0，调用方决定是否降级。
+     */
+    loc_code_t (*nvm_read)(volatile uint8_t* regs, uint16_t word_off,
+                           uint16_t count, uint16_t* out);
 };
 
 /**
@@ -171,5 +185,10 @@ const family_profile* family_82574_lookup(uint16_t device_id);
 
 /// I219（PCH MTP，`family_pch.cpp`）家族。命中返回 profile，否则 nullptr。
 const family_profile* family_pch_lookup(uint16_t device_id);
+
+/// I219（`pch_spt` 及以后）的 NVM 字读（`family_pch_nvm.cpp`，R0.5）。
+/// 只读；入参是 NVM 字偏移与字数。SPT+ 走 flash 窗口的 32 位访问。
+loc_code_t pch_nvm_read_words(volatile uint8_t* regs, uint16_t word_off,
+                              uint16_t count, uint16_t* out);
 
 } // namespace e1000e_phy
