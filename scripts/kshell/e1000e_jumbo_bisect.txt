@@ -1,0 +1,94 @@
+# /scripts/e1000e_jumbo_bisect.txt —— 巨帧 workaround 逐组 bisect（一次启动跑完）
+#
+# 定位：一次性取证脚本。回归仍用 /scripts/e1000e.txt。
+#
+# ── 上一轮定案（kshell_log_997DG2D04ZXAZ2BC0GJB）───────────────
+#   A 默认（巨帧块关）产品口径：frames=103  gprc=103  crcerrs=3  rlec=0
+#                                bad_frame=0  rdh=103，样本全部无 CE、内容正确
+#   B 同配置 rxbad：            frames=74   gprc=70   crcerrs=5，len=64/1518（含 FCS）
+#                               但样本全是金丝雀 0xA5 —— 见下方「自证」
+#   C `online jumbo`（全开）：   frames=0    gprc=0    crcerrs=66  rlec=53  rdh=0
+#
+# 结论：巨帧块整块有害；位置无关；小帧/长帧收包本身没问题。
+# 现在要回答的是**哪一条写**把它弄坏的 —— 一次启动内把 4 组分别开一遍。
+#
+# ── mask 分组（family_ops::jumbo）───────────────────────────
+#   bit0 = KMRN `CTRL` bit0
+#   bit1 = `769.23`（CV_SMB）bits11:5 = 0x37
+#   bit2 = `769.16`（KMRN mode）清 bit13
+#   bit3 = `776.20` tx_ptr_gap + `776.23` = 0xF100
+# （KMRN `HD_CTRL` 0xB 与 `HV_PM_CTRL` bit10 在 enable/disable 两个分支里
+#   取值相同，不是变量，所以不在 mask 里。）
+#
+# ── 判读 ───────────────────────────────────────────────────
+# 每一窗口看两行：
+#   `rx: done ... frames=N`
+#   `hw_delta gprc=G crcerrs=C`
+#   · frames>0 / gprc>0 且 crcerrs 小  → 这一组**无害**；
+#   · frames=0 / gprc=0  且 crcerrs 大 → 这一组**就是元凶**。
+# 判据是硬件计数，不受 B 段那种「取样读不到缓冲」的影响。
+#
+# ── 附带的自证（每窗口 rx_d0 第一行）──────────────────────────
+#   `buf_pa=0x... ring0.buffer_addr=0x... match|MISMATCH`
+#   MISMATCH ⇒ 描述符指向的缓冲不是我们分配/读的那块，B 段金丝雀有了解释；
+#   match    ⇒ 地址没错，那就是「硬件报完成但没写数据」，另一条线。
+
+log status
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 0. 基线：默认（mask=0，整块不跑）—— 应 frames>0
+# ════════════════════════════════════════════════════════════════
+e1000e phy
+e1000e online
+e1000e status
+e1000e rx 1500
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 1. bit0 = KMRN CTRL bit0
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online jumbo=1
+e1000e status
+e1000e rx 1500
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 2. bit1 = 769.23（CV_SMB）bits11:5 = 0x37
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online jumbo=2
+e1000e status
+e1000e rx 1500
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 3. bit2 = 769.16（KMRN mode）清 bit13
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online jumbo=4
+e1000e status
+e1000e rx 1500
+
+log flush
+kglog
+
+# ════════════════════════════════════════════════════════════════
+# 4. bit3 = 776.20 tx_ptr_gap + 776.23 = 0xF100
+# ════════════════════════════════════════════════════════════════
+e1000e offline
+e1000e online jumbo=8
+e1000e status
+e1000e rx 1500
+e1000e status
+
+kglog
+log flush

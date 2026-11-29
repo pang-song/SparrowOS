@@ -59,6 +59,10 @@
     {
       "dest_path": "/scripts/e1000e_rxconfirm.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rxconfirm.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_jumbo_bisect.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_jumbo_bisect.txt"
     }
   ]
 }
