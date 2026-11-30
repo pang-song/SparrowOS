@@ -238,3 +238,43 @@ tester 复用 `real_mechain_test` 的 D1 tester（`rx_req` → 背靠背发 `seq
 > 与 D1 的判据差异：D1 判「ISR 能起来、槽满与 RDT 解耦」；D2 判
 > **「消费者真的睡下去、由 ISR 叫醒，且没有丢唤醒」**——
 > 证据是 `wait_blocks == wait_wakes > 0`，加上 `received == limit`。
+
+---
+
+## 9. 实机基础验证与压测脚本（2026-11-30）
+
+### 9.1 实机 E1（`e1000e_rx_d2.txt`）
+
+两窗（1514×1000、9014×1000）在 PSLaptop 上通过：
+
+| 窗口 | received | missing | duplicate | drained | irqs | wait_blocks | wait_wakes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1514 B | 1000 | 0 | 0 | 1001 | 981 | 476 | 476 |
+| 9014 B | 1000 | 0 | 0 | 1004 | 1003 | 1002 | 1002 |
+
+`dropped=0 / non_eop=0 / bad_frame=0 / mpc=rnbc=0`，`hdr_mismatch=1/4`
+（非本次数据帧的 0x88B5 杂帧，量级与 D1 一致）。
+`wait_blocks == wait_wakes` 说明消费者真的睡下去、且每次都被 ISR 叫醒。
+
+### 9.2 压测脚本 `e1000e_rx_d2_stress.txt`
+
+照 D1 压测的帧数与 15 s 窗口（9K 165965、1.5K 975292、64B 17045454）。
+
+**关键前提：tester 必须 linger。** D2 没有超时出口；tester 按 count 停手后，
+只要少收几帧，消费者就永远不会再被唤醒。压测侧用：
+
+```sh
+cd ../real_mechain_test
+D1_LINGER=1 scripts/d1_lpvice_stress.sh start
+```
+
+发送器在发满 `limit` 后继续发重复 `seq` 直到窗口末（`STOP=linger-timeout`）。
+重复 seq 只计 `duplicate`，不污染位图；ISR 持续唤醒消费者，软 deadline
+（`window_ms=15 s`）到点后消费者退出，脚本不会卡死。
+
+判读：
+
+- `received == limit && dropped == 0`：D2 完整闭环（`wait_blocks == wait_wakes`）；
+- `received < limit`：deadline 生效，属于缺帧观测；`status` 判 FAIL 但不阻塞下一组；
+- 64 B 组预期 `dropped` 很大（D1 实测 93.6%），重点看 `consumed` 持续增长；
+- 任何窗口 `wait_blocks != wait_wakes` 都说明丢唤醒，按 §3.2 排查。
