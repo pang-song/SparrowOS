@@ -41,6 +41,10 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d1.txt"
     },
     {
+      "dest_path": "/scripts/e1000e_rx_d1_stress.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d1_stress.txt"
+    },
+    {
       "dest_path": "/scripts/e1000e_rx_d0.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d0.txt"
     },

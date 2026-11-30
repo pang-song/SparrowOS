@@ -1,0 +1,53 @@
+# /scripts/e1000e_rx_d1_stress.txt —— D1 三组线速压测（R1 压测）
+#
+# 前提：tester 在 1 Gbps 全双工链路的另一端，收到 rx_req 后用 C sendmmsg
+# 发送器回灌（real_mechain_test/tools/d1_stress.py + d1_stress_tx）。
+#
+# 帧数口径（1 Gbps，15 s 扣 20% 余量 = 12 s；每帧线路字节 = L2 + 24：
+#   FCS 4 + 前导/SFD 8 + IFG 12）：
+#     9014 B：9038 B/帧 → 72.304 µs → 12 s = 165965 帧
+#     1514 B：1538 B/帧 → 12.304 µs → 12 s = 975292 帧
+#     64 B  ：  88 B/帧 →  0.704 µs → 12 s = 17045454 帧
+#
+# 注意：64 B 是 1.42 Mpps 线速，Python 的 send() 打不到；必须用
+# d1_stress_tx（C + sendmmsg）。本机 LpVice→PSLaptop 实测：
+#   64 B  ≈ 455 kpps（约 320 Mbps，sendmmsg 路径上限）
+#   1514 B ≈ 82 kpps（≈ 线速 81.3 kpps）
+#   9014 B ≈ 13.5 kpps（≈ 线速 13.8 kpps）
+# 所以 64 B 的 17045454 是**理论线速目标**：发送器会在 15 s 窗口末停，
+# 实际发出约 680 万帧，SUT 侧表现为 `received < expected` / `missing>0`，
+# 这是压测观测，不是脚本失败。9K/1.5K 组可在线速下跑完 12 s 预算。
+#
+# 判读：每窗看 rx_d1: done / stats / rx_hw / rx_ring。
+#   · 9K / 1.5K 线速若能跟住：dropped≈0，gprc≈expected；
+#   · 64 B 预期 dropped>0、missing 大量，重点看 rdh 是否持续前进、
+#     consumed 是否增长（判据 2：交还与丢弃解耦）。
+
+log status
+log flush
+kglog
+
+e1000e online
+e1000e status
+
+# ── 组 1：9K 巨帧（165965 帧 / 15 s 窗口，目标 12 s 线速）────────────
+e1000e rx_d1 165965 9014 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog
+
+# ── 组 2：1514 B（975292 帧 / 15 s 窗口，目标 12 s 线速）──────────────
+e1000e offline
+e1000e online
+e1000e rx_d1 975292 1514 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog
+
+# ── 组 3：64 B（17045454 帧 / 15 s 窗口，1.42 Mpps 线速）──────────────
+e1000e offline
+e1000e online
+e1000e rx_d1 17045454 64 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog
