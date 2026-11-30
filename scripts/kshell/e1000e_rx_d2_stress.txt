@@ -1,0 +1,53 @@
+# /scripts/e1000e_rx_d2_stress.txt —— D2 三组线速压测（照 D1 压测的帧数）
+#
+# 与 e1000e_rx_d1_stress.txt 的唯一差别：消费者是 rx_d2（阻塞在槽环、
+# 由 ISR 唤醒），不是睡眠轮询。帧数口径完全相同（1 Gbps，15 s 扣 20% 余量
+# = 12 s；每帧线路字节 = L2 + 24：FCS 4 + 前导/SFD 8 + IFG 12）：
+#     9014 B：9038 B/帧 → 72.304 µs → 12 s = 165965 帧
+#     1514 B：1538 B/帧 → 12.304 µs → 12 s = 975292 帧
+#     64 B  ：  88 B/帧 →  0.704 µs → 12 s = 17045454 帧
+#
+# ⚠ D2 没有超时出口，压测的 tester 必须用「linger」模式：
+#   `D1_LINGER=1 scripts/d1_lpvice_stress.sh start`
+#  即发满 limit 后继续发**重复 seq**直到窗口末，让阻塞消费者在软 deadline
+#  （window_ms=15 s）到点时仍能被 ISR 唤醒并退出。没有 linger 时，只要
+#  少收几帧（9K/1.5K 的常见现象），tester 停手后消费者就永远睡着，
+#  作业保持 pending，脚本会卡在 `status`。
+#
+# 判读：
+#   · received == limit 且 dropped == 0 → D2 完整闭环；看 wait_blocks == wait_wakes；
+#   · received < limit（linger 让 deadline 生效）→ 槽环/链路有缺帧；
+#     属于实验观测，`status` 会判 FAIL，但不影响脚本继续下一组；
+#   · 64 B 组预期 dropped 很大（D1 实测 93.6%），D2 的 `consumed` 仍应持续增长；
+#   · 每窗结束行 `wait_blocks / wait_wakes` 必须相等（没有丢唤醒）。
+#
+# 每窗前 offline/online：沿用 D1 的金丝雀绕法（D1 draft §10）。
+
+log status
+log flush
+kglog
+
+e1000e online
+e1000e status
+
+# ── 组 1：9K 巨帧（165965 帧 / 15 s 窗口，目标 12 s 线速）────────────
+e1000e rx_d2 165965 9014 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog
+
+# ── 组 2：1514 B（975292 帧 / 15 s 窗口，目标 12 s 线速）──────────────
+e1000e offline
+e1000e online
+e1000e rx_d2 975292 1514 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog
+
+# ── 组 3：64 B（17045454 帧 / 15 s 窗口，1.42 Mpps 理论线速）──────────
+e1000e offline
+e1000e online
+e1000e rx_d2 17045454 64 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog

@@ -95,6 +95,10 @@
     {
       "dest_path": "/scripts/e1000e_k1_ab.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_k1_ab.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rx_d2_stress.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d2_stress.txt"
     }
   ]
 }
