@@ -185,9 +185,12 @@ loc_code_t spdb_rx_stop()
     if (!g_ready)
         return 0;
 
-    // 驱动 RX 已停后才能注销；调用方顺序：rx_disarm() → spdb_rx_stop()。
+    // 驱动 RX 已停后才能注销；调用方顺序：rx_stop() → spdb_rx_stop()。
+    // 若 RX 仍在跑，拒绝释放槽环——否则 ISR 可能拿着已释放的 ctx 投递。
     const loc_code_t rc = e1000e_rx_sink_unregister(
         e1000e_device_v1_t::rx_class_t::spdb);
+    if (rc != 0)
+        return rc;
 
     const uint64_t len_bytes = uint64_t(g_ring.depth) * sizeof(uint16_t);
     const uint64_t buf_bytes = uint64_t(g_ring.depth) * uint64_t(g_ring.stride);
