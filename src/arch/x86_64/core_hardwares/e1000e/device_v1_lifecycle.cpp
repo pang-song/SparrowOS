@@ -173,6 +173,12 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
     rx_limit_ = 0;
     rx_received_ = 0;
     rx_duplicate_ = 0;
+
+    // 正式 RX：sink 表初始为空；锁由 spinlock_cpp_t 的构造负责。
+    for (uint32_t i = 0; i < static_cast<uint32_t>(rx_class_t::count); ++i) {
+        rx_sinks_[i].ops = nullptr;
+        rx_sinks_[i].ctx = nullptr;
+    }
 }
 
 // ════════════════════════════════════════════════════════════════

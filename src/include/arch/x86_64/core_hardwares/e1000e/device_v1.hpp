@@ -591,6 +591,10 @@ public:
         uint64_t cls_spdb;
         uint64_t cls_other;
         uint64_t cls_vlan_seen;
+        // ── 正式 RX：sink 分发计数 ───────────────────────────────
+        uint64_t sink_delivered;        ///< 成功交给某 sink 的帧数
+        uint64_t sink_woke;             ///< sink 报告唤醒了消费者的次数
+        uint64_t unhandled[5];          ///< 无 sink 的类别计数（other 也在内）
     };
 
     /// R0 的单帧取样（只拷头 16 B：判「数据是不是这一帧」够用）。
@@ -647,6 +651,48 @@ public:
         rx_hw_stats_t at_setup;    ///< 建环时的硬件计数快照
         rx_hw_stats_t at_teardown; ///< 拆环时的快照（delta 由 kshell 算）
     };
+
+    // ── 正式 RX：EtherType 分类 → 外部 sink 回调 ───────────────────
+    //
+    // 驱动只做「帧级校验 + 14 B 头分类 + 投递」，不认识任何协议载荷。
+    // 协议缓冲（如 SpDB 槽环）、seq 对账、消费者等待都属于 sink 自己。
+    //
+    // 回调上下文：**ISR（IF=0）**。禁止分配 / 阻塞 / 打印 / 睡眠；
+    // `f->data` 只在回调期间有效，要留存必须自己拷。
+    enum class rx_class_t : uint8_t {
+        arp = 0,
+        ipv4,
+        ipv6,
+        spdb,
+        other,
+        count,      ///< = other + 1，仅用于数组尺寸
+    };
+
+    struct rx_frame_view_t {
+        const uint8_t* data;      ///< 14 B 以太头起；回调返回后失效
+        uint16_t len;             ///< 不含 FCS
+        uint16_t ethertype;       ///< VLAN 已剥到内层
+        uint16_t vlan_tci;        ///< 有标签时有效
+        uint8_t  flags;           ///< bit0 = 有 VLAN
+    };
+
+    /// `deliver` 返回值：本次投递真的取走并唤醒了前端等待者。
+    static constexpr uint32_t kRxSinkWoke = 1u << 0;
+
+    struct rx_sink_ops {
+        /// 投递一帧（ISR 上下文）。返回 `kRxSinkWoke` 表示唤醒了消费者。
+        uint32_t (*deliver)(void* ctx, const rx_frame_view_t* f);
+        /// `rx_stop()` 时调用：叫醒本前端所有等待者（可为 nullptr）。
+        void (*quiesce)(void* ctx);
+    };
+
+    /**
+     * 注册某类 EtherType 的 sink。**只允许在 RX 停止时调用**。
+     * 同一类别重复注册相同 (ops, ctx) 幂等成功；不同则失败。
+     * 未注册的类别只计 `unhandled[]`，帧照常交还。
+     */
+    loc_code_t rx_sink_register(rx_class_t cls, const rx_sink_ops* ops, void* ctx);
+    loc_code_t rx_sink_unregister(rx_class_t cls);
 
     // ── D1：SpDB 槽环（CPU 内存，非 DMA）────────────────────────────
     //
@@ -1130,6 +1176,15 @@ private:
     RX_complex_t   rx_;
     rx_stats_t     rx_stats_;
     rx_report_t    rx_report_;
+
+    // ── 正式 RX：四类 sink（ISR 只读快照，锁内只做指针交换）──────────
+    struct rx_sink_entry_t {
+        const rx_sink_ops* ops;
+        void*              ctx;
+    };
+    rx_sink_entry_t rx_sinks_[5];
+    /// 保护 sink 表；注册/注销只在 RX 停止时发生，ISR 侧锁内只拷指针。
+    spinlock_cpp_t  rx_sink_lock_;
 
     // ── D1 槽环 / 位图 / 掩码锁（临时归属，见 public 注释）──────────
     rx_slot_ring_t rx_slots_;

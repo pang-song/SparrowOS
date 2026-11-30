@@ -87,6 +87,24 @@ void print_status(exec_log_slice& out, e1000e_device_v1_t& d, bool job_pending)
               (unsigned long)s.bad_status_slots,
               (unsigned long)s.tx_stuck_polls,
               (unsigned long)s.last_completed_handle);
+    {
+        const auto& r = d.rx_stats();
+        out.print(klog::level::INFO,
+                  "[e1000e] rx: state=%s frames=%lu bytes=%lu arp=%lu ipv4=%lu "
+                  "ipv6=%lu spdb=%lu other=%lu vlan=%lu bad=%lu runt=%lu "
+                  "oversize=%lu unhandled=%lu/%lu/%lu/%lu/%lu sink=%lu woke=%lu\n",
+                  d.rx_ready() ? "ready" : "off",
+                  (unsigned long)r.frames, (unsigned long)r.bytes,
+                  (unsigned long)r.cls_arp, (unsigned long)r.cls_ipv4,
+                  (unsigned long)r.cls_ipv6, (unsigned long)r.cls_spdb,
+                  (unsigned long)r.cls_other, (unsigned long)r.cls_vlan_seen,
+                  (unsigned long)r.bad_frame, (unsigned long)r.runt,
+                  (unsigned long)r.oversize,
+                  (unsigned long)r.unhandled[0], (unsigned long)r.unhandled[1],
+                  (unsigned long)r.unhandled[2], (unsigned long)r.unhandled[3],
+                  (unsigned long)r.unhandled[4],
+                  (unsigned long)r.sink_delivered, (unsigned long)r.sink_woke);
+    }
     out.print(klog::level::INFO,
               "[e1000e] irq: msi=%u vec=%u cap=0x%02x ims_armed=0x%08x "
               "irqs=%lu entries=%lu spurious=%lu unhandled=%lu\n",

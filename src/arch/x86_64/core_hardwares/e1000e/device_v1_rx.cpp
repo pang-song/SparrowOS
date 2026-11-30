@@ -126,33 +126,44 @@ inline uint16_t ether_type_at(const uint8_t* frame, uint32_t off)
 /// `cls_vlan_seen`，再按偏移 16 的内层 EtherType 归类；内层不可读则记 other。
 /// 这里**不解析** SpDB 头，只按 EtherType 进桶；12 B 头与 seq 的语义在
 /// 消费者（rx_d1 作业）里做。
-enum class rx_class_t : uint8_t { other = 0, arp, ipv4, ipv6, spdb };
+using rx_class_t = e1000e_device_v1_t::rx_class_t;
 
-rx_class_t classify_frame(const uint8_t* frame, uint16_t len,
-                          e1000e_device_v1_t::rx_stats_t& s)
+struct rx_class_result_t {
+    rx_class_t cls;
+    uint16_t   ethertype;
+    uint16_t   vlan_tci;
+    uint8_t    flags;
+};
+
+rx_class_result_t classify_frame(const uint8_t* frame, uint16_t len,
+                                 e1000e_device_v1_t::rx_stats_t& s)
 {
+    rx_class_result_t r{rx_class_t::other, 0, 0, 0};
     if (frame == nullptr || len < 14) {
         ++s.cls_other;
-        return rx_class_t::other;
+        return r;
     }
 
     uint32_t off = 12;
     const uint16_t outer = ether_type_at(frame, off);
     if (outer == 0x8100u || outer == 0x88A8u) {
         ++s.cls_vlan_seen;
+        r.flags |= 1u;                       // 有 VLAN
+        r.vlan_tci = ether_type_at(frame, 14);
         off += 4;
         if (len < off + 2) {
             ++s.cls_other;
-            return rx_class_t::other;
+            return r;
         }
     }
 
-    switch (ether_type_at(frame, off)) {
-    case 0x0806u: ++s.cls_arp;  return rx_class_t::arp;
-    case 0x0800u: ++s.cls_ipv4; return rx_class_t::ipv4;
-    case 0x86DDu: ++s.cls_ipv6; return rx_class_t::ipv6;
-    case 0x88B5u: ++s.cls_spdb; return rx_class_t::spdb;
-    default:      ++s.cls_other; return rx_class_t::other;
+    r.ethertype = ether_type_at(frame, off);
+    switch (r.ethertype) {
+    case 0x0806u: ++s.cls_arp;  r.cls = rx_class_t::arp;  return r;
+    case 0x0800u: ++s.cls_ipv4; r.cls = rx_class_t::ipv4; return r;
+    case 0x86DDu: ++s.cls_ipv6; r.cls = rx_class_t::ipv6; return r;
+    case 0x88B5u: ++s.cls_spdb; r.cls = rx_class_t::spdb; return r;
+    default:      ++s.cls_other; r.cls = rx_class_t::other; return r;
     }
 }
 
@@ -258,6 +269,43 @@ loc_code_t e1000e_device_v1_t::rx_addrs_setup()
              "[e1000e] mac: RAR0=%02x:%02x:%02x:%02x:%02x:%02x AV=1 (NVM word 0..2)\n",
              (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
              (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5]);
+    return 0;
+}
+
+loc_code_t e1000e_device_v1_t::rx_sink_register(rx_class_t cls,
+                                                const rx_sink_ops* ops,
+                                                void* ctx)
+{
+    if (ops == nullptr || ops->deliver == nullptr)
+        return SRC_LOC();
+    if (cls >= rx_class_t::count)
+        return SRC_LOC();
+    if (rx_.state == rx_state_t::ready)
+        return SRC_LOC();               // RX 已开：拒绝运行期热插拔
+
+    const uint32_t idx = static_cast<uint32_t>(cls);
+    spinlock_interrupt_about_guard g(rx_sink_lock_);
+    if (rx_sinks_[idx].ops != nullptr) {
+        if (rx_sinks_[idx].ops == ops && rx_sinks_[idx].ctx == ctx)
+            return 0;                   // 幂等
+        return SRC_LOC();
+    }
+    rx_sinks_[idx].ops = ops;
+    rx_sinks_[idx].ctx = ctx;
+    return 0;
+}
+
+loc_code_t e1000e_device_v1_t::rx_sink_unregister(rx_class_t cls)
+{
+    if (cls >= rx_class_t::count)
+        return SRC_LOC();
+    if (rx_.state == rx_state_t::ready)
+        return SRC_LOC();
+
+    const uint32_t idx = static_cast<uint32_t>(cls);
+    spinlock_interrupt_about_guard g(rx_sink_lock_);
+    rx_sinks_[idx].ops = nullptr;
+    rx_sinks_[idx].ctx = nullptr;
     return 0;
 }
 
@@ -449,6 +497,7 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
     uint16_t last_cleaned = rx_.next_to_clean;
     // D2：ISR 每次 drain 最多取走一个等待者（单消费者），出锁后再唤醒。
     task* wake_consumer = nullptr;
+    bool  sink_woke = false;
 
     while (drained < budget) {
         const uint16_t idx = rx_.next_to_clean;
@@ -481,14 +530,43 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
         else
             good = true;
 
-        rx_class_t cls = rx_class_t::other;
+        rx_class_result_t cls{};
         if (good)
             cls = classify_frame(frame, len, rx_stats_);
 
-        // D1：只有 SpDB 帧进槽环；其它分类只计数（D1 没有别的消费者）。
-        // `buf == nullptr` = 还没 arm（R2b 的 `e1000e rx` 轮询路径），
-        // 此时只分类，不发布。
-        if (good && cls == rx_class_t::spdb && rx_slots_.buf != nullptr) {
+        // 正式 RX：分类后交给已注册的 sink（ISR 上下文）。
+        // 未注册的类别只计 unhandled，不丢帧语义（描述符照常交还）。
+        bool dispatched = false;
+        if (good) {
+            const uint32_t ci = static_cast<uint32_t>(cls.cls);
+            rx_sink_entry_t sink{};
+            {
+                spinlock_interrupt_about_guard g(rx_sink_lock_);
+                sink = rx_sinks_[ci];
+            }
+            if (sink.ops != nullptr && sink.ops->deliver != nullptr) {
+                rx_frame_view_t view{};
+                view.data      = frame;
+                view.len       = len;
+                view.ethertype = cls.ethertype;
+                view.vlan_tci  = cls.vlan_tci;
+                view.flags     = cls.flags;
+                const uint32_t r = sink.ops->deliver(sink.ctx, &view);
+                ++rx_stats_.sink_delivered;
+                if ((r & kRxSinkWoke) != 0) {
+                    ++rx_stats_.sink_woke;
+                    sink_woke = true;
+                }
+                dispatched = true;
+            } else {
+                ++rx_stats_.unhandled[ci];
+            }
+        }
+
+        // D1 兼容路径：SpDB 帧进驱动槽环；一旦外部 SpDB sink 注册，
+        // 这里自动让位（dispatched=true），不再重复拷贝。
+        if (good && !dispatched && cls.cls == rx_class_t::spdb &&
+            rx_slots_.buf != nullptr) {
             if (len > rx_slots_.stride) {
                 // 16 KiB 槽装不下（目前 kMaxL2=9014，正常不会发生）；
                 // 只记账，描述符照常交还。
@@ -607,6 +685,8 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
         if (woke_out != nullptr)
             *woke_out = true;
     }
+    if (sink_woke && woke_out != nullptr)
+        *woke_out = true;
     return drained;
 }
 
@@ -802,6 +882,26 @@ loc_code_t e1000e_device_v1_t::rx_disarm()
 
     // ④ 给在飞 DMA 落地（Linux e1000e_down 的 10 ms 口径）。
     ktime::microsecond_polling(kDrainTimeoutUs);
+
+    // ④b 通知各协议前端：RX 要停了，叫醒它们自己的等待者。
+    //     必须在 ISR 已停、环指针摘除之前做；回调只碰前端对象，不碰驱动环。
+    {
+        rx_sink_ops quiesce_ops[5] = {};
+        void*       quiesce_ctx[5] = {};
+        uint32_t    n = 0;
+        {
+            spinlock_interrupt_about_guard g(rx_sink_lock_);
+            for (uint32_t i = 0; i < static_cast<uint32_t>(rx_class_t::count); ++i) {
+                if (rx_sinks_[i].ops != nullptr && rx_sinks_[i].ops->quiesce != nullptr) {
+                    quiesce_ops[n] = *rx_sinks_[i].ops;
+                    quiesce_ctx[n] = rx_sinks_[i].ctx;
+                    ++n;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            quiesce_ops[i].quiesce(quiesce_ctx[i]);
+    }
 
     // ⑤ ISR 已停，摘槽环指针（消费者是本线程，此刻没有并发取槽）。
     //    物理地址/大小来自 arm 时的记录，不从 VA 反推。
