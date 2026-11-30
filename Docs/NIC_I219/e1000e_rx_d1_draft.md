@@ -711,3 +711,12 @@ rx_hw gprc_delta=1000 mpc_delta=0 rnbc_delta=0
 
 修复前同一路径会卡在 255 个唯一 seq。**实机三组压测需要在修复后重跑**，
 不能用上面那张表下最终结论。
+
+---
+
+## 15. D2 已另开文档
+
+D2（消费者阻塞在槽环、由 ISR 唤醒）的实现与 QEMU 结果见
+`Docs/NIC_I219/e1000e_rx_d2_draft.md`。本文的 arm/disarm、槽环、位图与
+计数口径**原样复用**；D2 只替换消费者的等待方式（`block_if_equal_slot`，
+单 `task*` 槽），并新增 `e1000e rx_d2` 命令。D1 的 `rx_d1` 路径不变。

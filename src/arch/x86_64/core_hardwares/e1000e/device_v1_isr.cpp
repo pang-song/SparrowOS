@@ -269,7 +269,12 @@ uint64_t e1000e_device_v1_t::on_interrupt()
             __atomic_add_fetch(&stats_.rx_irqs, 1ull, __ATOMIC_RELAXED);
             // D1：扫环 → 分类 → 拷槽 → 推 RDT。槽环锁在 drain 内单独取，
             // 出锁后才回到这里取掩码锁（两者不嵌套）。
-            (void)rx_drain(0);
+            // D2：drain 若取走了阻塞的槽环消费者并唤醒，用 woke 让本 ISR
+            // 返回调度 token（与 TXDW 回收同一条路径）。
+            bool rx_woke = false;
+            (void)rx_drain(0, &rx_woke);
+            if (rx_woke)
+                woke = true;
         }
 
         const uint32_t unhandled = icr & ~(handled | cbits::icr::INT_ASSERTED);

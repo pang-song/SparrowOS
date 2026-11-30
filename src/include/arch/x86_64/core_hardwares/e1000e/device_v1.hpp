@@ -671,13 +671,23 @@ public:
         phyaddr_t       buf_pa;     ///< 只为自证/日志，不用于 DMA
         uint32_t        depth;
         uint32_t        stride;
-        uint32_t        head;       ///< 生产者（ISR）写；消费者只读
-        uint32_t        tail;       ///< 消费者写；生产者只读
+        uint64_t        head;       ///< 生产者（ISR）写；消费者只读
+        uint64_t        tail;       ///< 消费者写；生产者只读
         uint64_t        enqueued;   ///< 成功进槽的帧数
         uint64_t        consumed;   ///< 消费者取走的槽数
         uint64_t        dropped;    ///< 槽满：丢最新
         uint64_t        oversize_for_slot; ///< len > stride，放不进槽
-        spinlock_cpp_t  lock;       ///< 叶锁：槽内容 + head/tail + 计数
+        uint64_t        wait_calls; ///< D2：rx_slot_wait 真正落槽的次数
+        uint64_t        wait_wakes; ///< D2：从 block 返回的次数
+        uint64_t        wake_calls; ///< D2：ISR 取走等待者的次数
+        /**
+         * D2 单消费者等待槽（`block_if_equal_slot` 的 task**）。
+         * D1 恒 nullptr（睡眠轮询，不注册）；D2 由 `rx_slot_wait()` 落槽，
+         * ISR 在 **同一把 `lock`** 下取走并置空，出锁后 `bq_flush_pending`。
+         * 单消费者 = 只有一个 task* 槽；第二个等待者落进来会触发 trap 内 panic。
+         */
+        task*           consumer;
+        spinlock_cpp_t  lock;       ///< 叶锁：槽内容 + head/tail + 计数 + consumer
     };
 
     /// 消费者单次取槽的视图：只拷最少需要的头部字节（D1 只判 SpDB 头 + seq）。
@@ -711,6 +721,19 @@ public:
 
     /// 消费者取下一槽；false = 空。锁内只拷 ≤32 B，不拷整帧。
     bool rx_slot_take(rx_slot_view_t* out);
+
+    /**
+     * D2：消费者在槽环上阻塞，直到 `head != tail` 或被 ISR 唤醒。
+     *
+     * 单消费者契约：本对象只有一个 `consumer` 槽；只有同一个作业线程允许
+     * 调用本函数。谓词是 `head == tail`（空环），由 `rx_slots_.lock` 保护，
+     * `block_if_equal_slot` 在锁内完成「判谓词 → 落槽」。
+     *
+     * **没有超时出口**（设计方 2026-11-30 拍板：D2 只靠 ISR 唤醒）。
+     * 对端少发 / 停发时本函数会永久阻塞，作业保持 pending，只能靠外部
+     * 复位收场；`window_ms` 只在每次被唤醒后检查一次（软 deadline）。
+     */
+    void rx_slot_wait();
 
     /// 位图置位：0 = 新到达，1 = 重复，-1 = seq 越界（不索引位图）。
     int rx_bitmap_mark(uint32_t seq);
@@ -793,8 +816,11 @@ public:
      *
      * 调用上下文由调用方保证：D0 是作业线程；R2c 起是 ISR（IF=0）。
      * 槽环发布（拷贝）也在 R2c 接进本函数，两跳之间它只做计数。
+     *
+     * `woke_out`（D2）：若本次 drain 从槽环取走了一个阻塞的消费者并成功
+     * `bq_flush_pending`，置 true；ISR 据此返回调度 token。
      */
-    uint32_t rx_drain(uint32_t max_frames);
+    uint32_t rx_drain(uint32_t max_frames, bool* woke_out = nullptr);
 
     bool rx_ready() const { return rx_.state == rx_state_t::ready; }
     rx_state_t rx_state() const { return rx_.state; }

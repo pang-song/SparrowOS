@@ -49,7 +49,7 @@ extern e1000e_device_v1_t* g_dev;
 extern pcie_cfg::bdf_t     g_bdf;
 
 // ── 作业模型（定义在 job.cpp；状态机是单例，不许按命令拆）──────────
-enum class job_kind_t : uint8_t { none = 0, online, tx, txhold, hello, burst, rx, rx_d1 };
+enum class job_kind_t : uint8_t { none = 0, online, tx, txhold, hello, burst, rx, rx_d1, rx_d2 };
 enum class job_state_t : uint8_t { idle = 0, pending, done, failed };
 
 struct job_snapshot_t
@@ -136,6 +136,7 @@ KURD_t hello_body(void*);
 KURD_t burst_body(void*);
 KURD_t rx_body(void*);
 KURD_t rx_d1_body(void*);
+KURD_t rx_d2_body(void*);
 
 // ── 子命令处理器（顶层分发表在 commands.cpp）───────────────────────
 KURD_t do_online(const line_t* line, exec_log_slice& out);
@@ -150,6 +151,7 @@ KURD_t do_burst(const line_t* line, exec_log_slice& out);
 KURD_t do_rx(const line_t* line, exec_log_slice& out);
 KURD_t do_rxbad(const line_t* line, exec_log_slice& out);
 KURD_t do_rx_d1(const line_t* line, exec_log_slice& out);
+KURD_t do_rx_d2(const line_t* line, exec_log_slice& out);
 KURD_t do_status(exec_log_slice& out);
 KURD_t do_jobs(exec_log_slice& out);
 KURD_t do_nvm(const line_t* line, exec_log_slice& out);

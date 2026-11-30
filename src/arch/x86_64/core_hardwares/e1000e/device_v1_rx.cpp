@@ -15,6 +15,8 @@
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // RCTL / RFCTL 位
+#include "Scheduler/bq_system.h"                         // blocked_tasks_clamps_t / bq_flush_pending
+#include "Scheduler/kthread_abi.h"                       // block_if_equal_slot / task::event_type_t
 #include "ktime.h"                                       // microsecond_polling
 #include "memory/FreePagesAllocator.h"                   // FreePagesAllocator
 #include "memory/main_phyaddr_access_window.h"           // PHYACC_VA
@@ -433,7 +435,7 @@ uint32_t e1000e_device_v1_t::rx_service(uint32_t max_frames)
     return rx_drain(max_frames);
 }
 
-uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
+uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
 {
     if (rx_.state != rx_state_t::ready || rx_.ring == nullptr)
         return 0;
@@ -445,6 +447,8 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
 
     uint32_t drained = 0;
     uint16_t last_cleaned = rx_.next_to_clean;
+    // D2：ISR 每次 drain 最多取走一个等待者（单消费者），出锁后再唤醒。
+    task* wake_consumer = nullptr;
 
     while (drained < budget) {
         const uint16_t idx = rx_.next_to_clean;
@@ -497,7 +501,7 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
                     // 具体缺号由消费者的位图给出。
                     ++rx_slots_.dropped;
                 } else {
-                    const uint32_t slot = rx_slots_.head % rx_slots_.depth;
+                    const uint32_t slot = (uint32_t)(rx_slots_.head % rx_slots_.depth);
                     rx_slots_.meta[slot].len = len;
                     // 两类数组之间不是连续内存，必须按 stride 定位槽缓冲。
                     __builtin_memcpy(rx_slots_.buf +
@@ -505,6 +509,16 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
                                      frame, len);
                     ++rx_slots_.head;
                     ++rx_slots_.enqueued;
+                    // D2：锁内只「取走」等待者，出锁后才 bq_flush_pending
+                    // （锁序 slot_ring::lock > task_lock；两段式与 TX 回收同纪律）。
+                    //
+                    // 只在**本次 drain 还没取到等待者**时取：一次 drain 可能
+                    // 连发多帧，第二次 enqueue 时 consumer 已是 nullptr，
+                    // 若直接赋值会把刚取到的 task* 覆盖掉 → 丢唤醒。
+                    if (wake_consumer == nullptr) {
+                        wake_consumer = rx_slots_.consumer;
+                        rx_slots_.consumer = nullptr;
+                    }
                 }
             }
         }
@@ -567,6 +581,18 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
         __atomic_thread_fence(__ATOMIC_RELEASE);
         write_reg(regs::RDT(0), static_cast<uint32_t>(last_cleaned));
         flush_mmio();
+    }
+
+    // D2：槽环锁已释放，才做唤醒（bq_flush_pending 内部取 task_lock →
+    // sched_lock；与 TX 回收的两段式相同）。ISR 出口据 woke_out 返回调度 token。
+    if (wake_consumer != nullptr) {
+        ++rx_slots_.wake_calls;
+        blocked_tasks_clamps_t clamp;
+        clamp.arr[0] = wake_consumer;
+        clamp.batch_count = 1;
+        bq_flush_pending(&clamp);
+        if (woke_out != nullptr)
+            *woke_out = true;
     }
     return drained;
 }
@@ -683,6 +709,10 @@ loc_code_t e1000e_device_v1_t::rx_arm(const rx_arm_params_t& p)
     rx_slots_.consumed = 0;
     rx_slots_.dropped = 0;
     rx_slots_.oversize_for_slot = 0;
+    rx_slots_.wait_calls = 0;
+    rx_slots_.wait_wakes = 0;
+    rx_slots_.wake_calls = 0;
+    rx_slots_.consumer = nullptr;       // D2 单消费者等待槽；arm 前必须为空
 
     rx_slots_meta_pa_ = meta_pa;
     rx_slots_meta_bytes_ = meta_bytes;
@@ -768,10 +798,21 @@ loc_code_t e1000e_device_v1_t::rx_disarm()
     const phyaddr_t bitmap_pa = rx_bitmap_pa_;
     const uint32_t  bitmap_bytes = rx_bitmap_bytes_;
 
+    task* wake_consumer = nullptr;
     {
         spinlock_interrupt_about_guard g(rx_slots_.lock);
         rx_slots_.buf = nullptr;
         rx_slots_.meta = nullptr;
+        // D2：若还有消费者睡着（正常路径不会——disarm 由消费者线程自己调），
+        // 一并叫醒，避免它永远等一个已经摘掉的环。
+        wake_consumer = rx_slots_.consumer;
+        rx_slots_.consumer = nullptr;
+    }
+    if (wake_consumer != nullptr) {
+        blocked_tasks_clamps_t clamp;
+        clamp.arr[0] = wake_consumer;
+        clamp.batch_count = 1;
+        bq_flush_pending(&clamp);
     }
 
     const loc_code_t trc = was_ready ? rx_teardown() : loc_code_t{};
@@ -820,6 +861,31 @@ bool e1000e_device_v1_t::rx_slot_take(rx_slot_view_t* out)
     ++rx_slots_.tail;
     ++rx_slots_.consumed;
     return true;
+}
+
+void e1000e_device_v1_t::rx_slot_wait()
+{
+    if (rx_slots_.buf == nullptr)
+        return;                         // 未 arm / 已 disarm：没有可等的环
+
+    // 先锁内快判一次：帧可能在 take 之后、wait 之前到达。若环非空直接返回，
+    // 让调用方回到 take 循环（谓词重判，别把「醒来」当「有帧」）。
+    uint64_t empty_token = 0;
+    {
+        spinlock_interrupt_about_guard g(rx_slots_.lock);
+        if (rx_slots_.head != rx_slots_.tail)
+            return;
+        empty_token = rx_slots_.tail;
+    }
+
+    // 「判谓词（head == empty_token）→ 落槽」由 block_if_equal_slot 在同一把
+    // lock 内完成；ISR 入槽时 head++ 且在同锁内取走 consumer，出锁后 flush。
+    // 本原语没有超时出口：D2 的唤醒者只有 ISR（设计方 2026-11-30 拍板）。
+    ++rx_slots_.wait_calls;
+    (void)block_if_equal_slot(&rx_slots_.lock, &rx_slots_.consumer,
+                              &rx_slots_.head, empty_token,
+                              task::event_type_t::wait_other);
+    ++rx_slots_.wait_wakes;
 }
 
 int e1000e_device_v1_t::rx_bitmap_mark(uint32_t seq)

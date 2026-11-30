@@ -397,8 +397,9 @@ constexpr uint32_t kSpdbHdrBytesReq  = 24;  // 12 B 头 + len/pad/id_limit/sessi
 constexpr uint32_t kSpdbHdrBytesData = 16;  // 12 B 头 + seq
 
 // 单设备单作业：命令层写、作业体读，作业启动前已通过 BUSY 检查。
-uint8_t  g_rx_d1_tester_mac[6] = {0, 0, 0, 0, 0, 0};
-uint32_t g_rx_d1_window_ms = kRxD1WindowDef;
+// D1/D2 共用同一组参数槽（单作业，两个命令不会并发）。
+uint8_t  g_rx_test_tester_mac[6] = {0, 0, 0, 0, 0, 0};
+uint32_t g_rx_test_window_ms = kRxD1WindowDef;
 
 bool parse_mac_token(const token_t& t, uint8_t out[6])
 {
@@ -486,7 +487,7 @@ bool build_rx_req(uint32_t limit, uint16_t len, const uint8_t dst[6],
 /// 扫描位图，打印缺号段（首 16 段，其余只给总数）。received==limit 时直接跳过。
 ///
 /// 内核没有 libc `snprintf`，所以每段单独一行输出，不拼大字符串。
-void report_missing_ranges(const e1000e_device_v1_t* dev)
+void report_missing_ranges(const e1000e_device_v1_t* dev, const char* tag)
 {
     const uint32_t limit = dev->rx_limit();
     const uint8_t* bm = dev->rx_bitmap();
@@ -502,8 +503,8 @@ void report_missing_ranges(const e1000e_device_v1_t* dev)
         ++ranges;
         if (printed < 16) {
             job_note(klog::level::INFO,
-                     "[e1000e] rx_d1: bitmap range[%u]=%u+%u\n",
-                     (unsigned)printed, (unsigned)start, (unsigned)count);
+                     "[e1000e] %s: bitmap range[%u]=%u+%u\n",
+                     tag, (unsigned)printed, (unsigned)start, (unsigned)count);
             ++printed;
         }
     };
@@ -523,38 +524,53 @@ void report_missing_ranges(const e1000e_device_v1_t* dev)
 
     if (ranges != 0)
         job_note(klog::level::INFO,
-                 "[e1000e] rx_d1: bitmap total_ranges=%u printed=%u%s\n",
-                 (unsigned)ranges, (unsigned)printed,
+                 "[e1000e] %s: bitmap total_ranges=%u printed=%u%s\n",
+                 tag, (unsigned)ranges, (unsigned)printed,
                  ranges > printed ? " (truncated)" : "");
 }
 
+/// 消费者等待模型（D1 / D2 的唯一行为差异）。
+///   · sleep_poll：每轮 `kthread_sleep(500)` + 两次空收割断联（D1）；
+///   · block_slot：`block_if_equal_slot` 睡在槽环上，只由 ISR 唤醒（D2）。
+enum class rx_wait_mode_t : uint8_t { sleep_poll, block_slot };
+
+/// 一次 rx_d1 / rx_d2 窗口的全部输入。命令层只做范围校验，语义在这里。
+struct rx_window_t
+{
+    const char*     tag;        ///< 日志前缀（"rx_d1" / "rx_d2"）
+    job_kind_t      kind;       ///< 作业 kind（报告/状态机）
+    uint32_t        id;         ///< 作业 id（job_finish 用）
+    uint32_t        limit;      ///< 期望帧数
+    uint32_t        len;        ///< 期望 L2 长度
+    uint32_t        window_ms;  ///< 观测窗
+    uint8_t         tester_mac[6];
+    rx_wait_mode_t  wait;
+};
+
 }  // namespace
 
-KURD_t rx_d1_body(void*)
+loc_code_t run_rx_window(const rx_window_t& c)
 {
-    const job_snapshot_t snap = job_snapshot();
-    const uint32_t limit = snap.n;
-    const uint32_t len = snap.len;
-    const uint32_t window_ms = g_rx_d1_window_ms;
-
-    uint8_t tester_mac[6];
-    for (uint32_t i = 0; i < 6; ++i)
-        tester_mac[i] = g_rx_d1_tester_mac[i];
+    const uint32_t limit = c.limit;
+    const uint32_t len = c.len;
+    const uint32_t window_ms = c.window_ms;
+    const char* tag = c.tag;
+    const uint8_t* tester_mac = c.tester_mac;
 
     job_note(klog::level::INFO,
-             "[e1000e] rx_d1_body: enter limit=%u len=%u window_ms=%u "
-             "dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
-             (unsigned)limit, (unsigned)len, (unsigned)window_ms,
+             "[e1000e] %s_body: enter limit=%u len=%u window_ms=%u "
+             "dst=%02x:%02x:%02x:%02x:%02x:%02x wait=%s\n",
+             tag, (unsigned)limit, (unsigned)len, (unsigned)window_ms,
              (unsigned)tester_mac[0], (unsigned)tester_mac[1],
              (unsigned)tester_mac[2], (unsigned)tester_mac[3],
-             (unsigned)tester_mac[4], (unsigned)tester_mac[5]);
+             (unsigned)tester_mac[4], (unsigned)tester_mac[5],
+             c.wait == rx_wait_mode_t::block_slot ? "block" : "poll");
 
     if (g_dev->phase() != e1000e_device_v1_t::phase_t::tx_ready) {
         job_note(klog::level::ERROR,
-                 "[e1000e] rx_d1: not ready phase=%s (run `e1000e online` first)\n",
-                 phase_name(g_dev->phase()));
-        job_finish(job_kind_t::rx_d1, snap.id, (uint64_t)SRC_LOC());
-        return KURD_t{};
+                 "[e1000e] %s: not ready phase=%s (run `e1000e online` first)\n",
+                 tag, phase_name(g_dev->phase()));
+        return SRC_LOC();
     }
 
     const uint64_t irqs0 = g_dev->stats().rx_irqs;
@@ -567,24 +583,24 @@ KURD_t rx_d1_body(void*)
     const loc_code_t arc = g_dev->rx_arm(ap);
     if (arc != 0) {
         job_note(klog::level::ERROR,
-                 "[e1000e] rx_d1: arm failed rc=%lu (slot alloc 16MiB or rx_setup)\n",
-                 (unsigned long)arc);
-        job_finish(job_kind_t::rx_d1, snap.id, (uint64_t)arc);
-        return KURD_t{};
+                 "[e1000e] %s: arm failed rc=%lu (slot alloc 16MiB or rx_setup)\n",
+                 tag, (unsigned long)arc);
+        return arc;
     }
 
     {
         const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
         job_note(klog::level::INFO,
-                 "[e1000e] rx_d1: arm len=%u limit=%u stride=%u depth=%u "
+                 "[e1000e] %s: arm len=%u limit=%u stride=%u depth=%u "
                  "ims=0x%08x en=%u\n",
-                 (unsigned)len, (unsigned)limit,
+                 tag, (unsigned)len, (unsigned)limit,
                  (unsigned)e1000e_device_v1_t::rx_slot_stride,
                  (unsigned)e1000e_device_v1_t::rx_slot_depth,
                  (unsigned)g_dev->msi_ims_armed(),
                  (r.rctl_after & cbits::rctl::EN) ? 1u : 0u);
         job_note(klog::level::INFO,
-                 "[e1000e] rx_d1: arm buf_pa=0x%llx ring0.buffer_addr=0x%llx %s\n",
+                 "[e1000e] %s: arm buf_pa=0x%llx ring0.buffer_addr=0x%llx %s\n",
+                 tag,
                  (unsigned long long)r.buf_pa_at_setup,
                  (unsigned long long)r.ring0_buf_addr,
                  (r.buf_pa_at_setup == r.ring0_buf_addr) ? "match" : "MISMATCH");
@@ -607,18 +623,19 @@ KURD_t rx_d1_body(void*)
         if (src == 0)
             wrc = g_dev->tx_wait_on(handle);
         job_note(klog::level::INFO,
-                 "[e1000e] rx_d1: req sent dst=%02x:%02x:%02x:%02x:%02x:%02x "
+                 "[e1000e] %s: req sent dst=%02x:%02x:%02x:%02x:%02x:%02x "
                  "session=%u rc=%lu\n",
+                 tag,
                  (unsigned)tester_mac[0], (unsigned)tester_mac[1],
                  (unsigned)tester_mac[2], (unsigned)tester_mac[3],
                  (unsigned)tester_mac[4], (unsigned)tester_mac[5],
                  (unsigned)session, (unsigned long)wrc);
     } else {
         job_note(klog::level::WARNING,
-                 "[e1000e] rx_d1: req build failed (station MAC / DMA buffer)\n");
+                 "[e1000e] %s: req build failed (station MAC / DMA buffer)\n",
+                 tag);
     }
 
-    // 消费者：睡眠轮询。两次空收割 = 断联（首帧后才启用）。
     const uint64_t t0_us = ktime::get_microsecond_stamp();
     const uint64_t deadline = t0_us + uint64_t(window_ms) * 1000ull;
     uint32_t empty = 0;
@@ -628,7 +645,7 @@ KURD_t rx_d1_body(void*)
     uint32_t bad_len = 0;
     uint32_t hdr_mismatch = 0;
 
-    while (ktime::get_microsecond_stamp() < deadline) {
+    for (;;) {
         uint32_t got = 0;
         e1000e_device_v1_t::rx_slot_view_t v{};
         while (g_dev->rx_slot_take(&v)) {
@@ -653,8 +670,23 @@ KURD_t rx_d1_body(void*)
 
         const uint32_t received = g_dev->rx_received();
         if (received >= limit)
-            break;                      // 完成判定优先于断联判定
+            break;                      // 完成判定优先于断联/超时判定
 
+        const bool expired = ktime::get_microsecond_stamp() >= deadline;
+
+        if (c.wait == rx_wait_mode_t::block_slot) {
+            // D2：睡在槽环上，唯一唤醒者是 ISR（设计方 2026-11-30 拍板）。
+            // `window_ms` 是软 deadline：只在「被 ISR 唤醒后」检查一次，
+            // 对端停发时不会自己醒来（已知限制，见 D2 draft §5）。
+            if (expired)
+                break;
+            g_dev->rx_slot_wait();
+            continue;
+        }
+
+        // D1：睡眠轮询。两次空收割 = 断联（首帧后才启用）。
+        if (expired)
+            break;
         if (got > 0) {
             empty = 0;
             armed_for_disconnect = true;
@@ -698,18 +730,18 @@ KURD_t rx_d1_body(void*)
     // （QEMU 首跑实测：`... enqueued=64 dro`）。第一行只放退出/位图判据，
     // 第二行放槽环/错误/中断计数。
     job_note(klog::level::INFO,
-             "[e1000e] rx_d1: done expected=%u received=%u missing=%u "
+             "[e1000e] %s: done expected=%u received=%u missing=%u "
              "duplicate=%u out_of_range=%u bad_len=%u hdr_mismatch=%u "
              "disconnect=%u\n",
-             (unsigned)limit, (unsigned)received,
+             tag, (unsigned)limit, (unsigned)received,
              (unsigned)(limit > received ? limit - received : 0u),
              (unsigned)dup, (unsigned)out_of_range, (unsigned)bad_len,
              (unsigned)hdr_mismatch, disconnect ? 1u : 0u);
     job_note(klog::level::INFO,
-             "[e1000e] rx_d1: stats drained=%lu consumed=%lu enqueued=%lu "
+             "[e1000e] %s: stats drained=%lu consumed=%lu enqueued=%lu "
              "dropped=%lu oversize_for_slot=%lu non_eop=%lu bad_frame=%lu "
              "runt=%lu irqs=%lu elapsed_ms=%lu\n",
-             (unsigned long)st.frames, (unsigned long)consumed,
+             tag, (unsigned long)st.frames, (unsigned long)consumed,
              (unsigned long)enqueued, (unsigned long)dropped,
              (unsigned long)oversize_slot, (unsigned long)st.non_eop,
              (unsigned long)st.bad_frame, (unsigned long)st.runt,
@@ -728,87 +760,144 @@ KURD_t rx_d1_body(void*)
     job_note(klog::level::INFO,
              "[e1000e] rx_ring: rdh=%u rdt=%u rdlen=0x%08x (teardown 前采样)\n",
              (unsigned)rdh_end, (unsigned)rdt_end, (unsigned)rdlen_end);
-    report_missing_ranges(g_dev);
+    report_missing_ranges(g_dev, tag);
     job_note(klog::level::INFO,
-             "[e1000e] rx_d1: disarm rc=%lu rctl_en=%u ims=0x%08x\n",
-             (unsigned long)drc,
+             "[e1000e] %s: disarm rc=%lu rctl_en=%u ims=0x%08x "
+             "wait_blocks=%llu wait_wakes=%llu\n",
+             tag, (unsigned long)drc,
              (g_dev->read_reg(regs::RCTL) & cbits::rctl::EN) ? 1u : 0u,
-             (unsigned)g_dev->msi_ims_armed());
+             (unsigned)g_dev->msi_ims_armed(),
+             (unsigned long long)ring.wait_calls,
+             (unsigned long long)ring.wait_wakes);
 
     // 退出语义：完成 / 断联 / 超时 / 环失败，分开记。
-    uint64_t rc = 0;
     if (drc != 0)
-        rc = (uint64_t)drc;
-    else if (disconnect)
-        rc = (uint64_t)SRC_LOC();
-    else if (received < limit)
-        rc = (uint64_t)SRC_LOC();       // 窗口走满未完成 = 超时
+        return drc;
+    if (disconnect)
+        return SRC_LOC();
+    if (received < limit)
+        return SRC_LOC();               // 窗口走满未完成 = 超时
+    return 0;
+}
 
-    // 退出语义按 D1 draft §9：只有 完成 / 断联 / 超时 / arm·disarm 失败。
-    // `dropped / out_of_range / bad_len` 是**实验观测**（E3 故意压出 dropped），
-    // 不在这里判死；报告行必须能让脚本区分它们。
-    job_finish(job_kind_t::rx_d1, snap.id, rc);
+KURD_t rx_d1_body(void*)
+{
+    const job_snapshot_t snap = job_snapshot();
+    rx_window_t c{};
+    c.tag = "rx_d1";
+    c.kind = job_kind_t::rx_d1;
+    c.id = snap.id;
+    c.limit = snap.n;
+    c.len = snap.len;
+    c.window_ms = g_rx_test_window_ms;
+    for (uint32_t i = 0; i < 6; ++i)
+        c.tester_mac[i] = g_rx_test_tester_mac[i];
+    c.wait = rx_wait_mode_t::sleep_poll;
+
+    const loc_code_t rc = run_rx_window(c);
+    job_finish(c.kind, c.id, (uint64_t)rc);
     return KURD_t{};
 }
 
-KURD_t do_rx_d1(const line_t* line, exec_log_slice& out)
+KURD_t rx_d2_body(void*)
 {
+    const job_snapshot_t snap = job_snapshot();
+    rx_window_t c{};
+    c.tag = "rx_d2";
+    c.kind = job_kind_t::rx_d2;
+    c.id = snap.id;
+    c.limit = snap.n;
+    c.len = snap.len;
+    c.window_ms = g_rx_test_window_ms;
+    for (uint32_t i = 0; i < 6; ++i)
+        c.tester_mac[i] = g_rx_test_tester_mac[i];
+    c.wait = rx_wait_mode_t::block_slot;
+
+    const loc_code_t rc = run_rx_window(c);
+    job_finish(c.kind, c.id, (uint64_t)rc);
+    return KURD_t{};
+}
+
+
+namespace {
+
+KURD_t do_rx_window_common(const line_t* line, exec_log_slice& out, bool d2)
+{
+    const char* tag = d2 ? "rx_d2" : "rx_d1";
+    const job_kind_t kind = d2 ? job_kind_t::rx_d2 : job_kind_t::rx_d1;
+    const job_body_fn body = d2 ? rx_d2_body : rx_d1_body;
+
     if (g_dev == nullptr) {
-        out.print(klog::level::ERROR, "[e1000e] rx_d1: online first\n");
+        out.print(klog::level::ERROR, "[e1000e] %s: online first\n", tag);
         return fail();
     }
     if (line->token_count < 5) {
         out.print(klog::level::ERROR,
-                  "[e1000e] usage: e1000e rx_d1 <limit> <len> <tester_mac> "
-                  "[window_ms]\n");
+                  "[e1000e] usage: e1000e %s <limit> <len> <tester_mac> "
+                  "[window_ms]\n",
+                  tag);
         return fail();
     }
 
     uint32_t limit = 0, len = 0, window = kRxD1WindowDef;
     if (!token_u32(line->tokens[2], kRxD1LimitMax, &limit) || limit == 0) {
         out.print(klog::level::ERROR,
-                  "[e1000e] rx_d1: limit must be 1..%u\n",
-                  (unsigned)kRxD1LimitMax);
+                  "[e1000e] %s: limit must be 1..%u\n",
+                  tag, (unsigned)kRxD1LimitMax);
         return fail();
     }
     if (!token_u32(line->tokens[3], kMaxFrameLen, &len) ||
         len < 60 || len > kMaxFrameLen) {
         out.print(klog::level::ERROR,
-                  "[e1000e] rx_d1: len must be 60..%u\n",
-                  (unsigned)kMaxFrameLen);
+                  "[e1000e] %s: len must be 60..%u\n",
+                  tag, (unsigned)kMaxFrameLen);
         return fail();
     }
     uint8_t mac[6];
     if (!parse_mac_token(line->tokens[4], mac)) {
         out.print(klog::level::ERROR,
-                  "[e1000e] rx_d1: bad tester_mac (expect xx:xx:xx:xx:xx:xx)\n");
+                  "[e1000e] %s: bad tester_mac (expect xx:xx:xx:xx:xx:xx)\n",
+                  tag);
         return fail();
     }
     if (line->token_count >= 6 &&
         (!token_u32(line->tokens[5], kRxD1WindowMax, &window) ||
          window < kRxD1WindowMin)) {
         out.print(klog::level::ERROR,
-                  "[e1000e] rx_d1: window_ms must be %u..%u\n",
-                  (unsigned)kRxD1WindowMin, (unsigned)kRxD1WindowMax);
+                  "[e1000e] %s: window_ms must be %u..%u\n",
+                  tag, (unsigned)kRxD1WindowMin, (unsigned)kRxD1WindowMax);
         return fail();
     }
 
-    if (refuse_if_job_busy(out, "rx_d1"))
+    if (refuse_if_job_busy(out, tag))
         return fail();
 
     for (uint32_t i = 0; i < 6; ++i)
-        g_rx_d1_tester_mac[i] = mac[i];
-    g_rx_d1_window_ms = window;
+        g_rx_test_tester_mac[i] = mac[i];
+    g_rx_test_window_ms = window;
 
     uint32_t id = 0;
-    if (!job_launch(job_kind_t::rx_d1, rx_d1_body, len, limit, &id, out))
+    if (!job_launch(kind, body, len, limit, &id, out))
         return fail();
 
     out.print(klog::level::INFO,
-              "[e1000e] job: start id=%u kind=rx_d1 limit=%u len=%u "
+              "[e1000e] job: start id=%u kind=%s limit=%u len=%u "
               "window_ms=%u\n",
-              (unsigned)id, (unsigned)limit, (unsigned)len, (unsigned)window);
+              (unsigned)id, tag, (unsigned)limit, (unsigned)len,
+              (unsigned)window);
     return KURD_t{};
+}
+
+}  // namespace
+
+KURD_t do_rx_d1(const line_t* line, exec_log_slice& out)
+{
+    return do_rx_window_common(line, out, false);
+}
+
+KURD_t do_rx_d2(const line_t* line, exec_log_slice& out)
+{
+    return do_rx_window_common(line, out, true);
 }
 
 }  // namespace e1000e_shell

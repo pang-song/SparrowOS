@@ -1,0 +1,36 @@
+# /scripts/e1000e_rx_d2.txt —— D2：消费者阻塞在槽环、由 ISR 唤醒
+#
+# 与 e1000e_rx_d1.txt 的唯一差别：消费者用 block_if_equal_slot 真睡，
+# 只在 ISR 入槽时被唤醒（命令 e1000e rx_d2）。槽环/位图/控制帧不变。
+#
+# 前提（设计方 2026-11-30 口径）：D2 没有超时出口。
+#   · tester 必须发满 limit；
+#   · limit 必须小于「消费者跟得住的量级」，本脚本取 1000 帧；
+#   · 一旦 dropped>0，缺掉的 seq 不会重发，作业会一直 pending。
+#   高包速/溢出实验仍走 D1 的压测脚本，不要在 D2 上跑 64B 线速。
+#
+# 判据：每窗 received==expected，且 disarm 行 wait_blocks == wait_wakes > 0
+#       （真睡过、由 ISR 叫醒，且没有丢唤醒）。
+#
+# 每窗前 offline/online：沿用 D1 的金丝雀绕法（D1 draft §10）。
+
+log status
+log flush
+kglog
+
+e1000e online
+e1000e status
+
+# ── 窗 1：1514 B × 1000 ────────────────────────────────────────────
+e1000e rx_d2 1000 1514 02:00:00:00:00:01 30000
+e1000e status
+log flush
+kglog
+
+# ── 窗 2：9014 B（9K 巨帧）× 1000 ─────────────────────────────────
+e1000e offline
+e1000e online
+e1000e rx_d2 1000 9014 02:00:00:00:00:01 30000
+e1000e status
+log flush
+kglog

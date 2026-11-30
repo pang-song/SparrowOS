@@ -1,0 +1,240 @@
+# e1000e RX D2 — 单消费者阻塞唤醒 draft
+
+> 状态：**草案（draft）**。2026-11-30 建立；QEMU（TCG + e1000e 82574L）已过，
+> 实机未跑。随时可改。
+>
+> 输入：
+> - `e1000e_rx_d1_draft.md`（D1：ISR → 槽环 → 睡眠轮询消费者）；
+> - `e1000e_rx_stream_draft.md` §3.2 / §9.3（D1/D2 分界）；
+> - `var/e1000e_rx_d1_and_d2_fake_code.txt`（设计方伪代码：D1/D2 只差
+>   `receive_frames` 的等待方式）。
+>
+> 设计方口径（2026-11-30）：
+> 1. D2 的 `SUT_thread` **阻塞在 `spdb_buff` 的单消费者环上，被 ISR 唤醒**；
+> 2. 单消费者，所以等待位用 **`task*` 单槽 + `block_if_equal_slot`（调用号 9）**，
+>    不建等待队列、不用链表；
+> 3. **只靠 ISR 唤醒**——本轮不加心跳线程、不做轮询兜底（见 §5 的代价）；
+> 4. 命令面新增 `e1000e rx_d2`，与 `rx_d1` 并列（A/B 对照、可回退）。
+
+---
+
+## 0. 一句话
+
+**D2 = D1 的同一套 arm / ISR / 槽环 / 位图，只把消费者的「睡眠轮询」换成
+「在槽环上真阻塞，ISR 入槽时唤醒」。** 槽环的写路径一行不变，D2 多的是
+一个 `task*` 等待槽和一次 `bq_flush_pending`。
+
+对应 `e1000e_rx_stream_draft.md` §9.3 的 R4，但**心跳 deadline 不在本轮**：
+设计方选择只在 ISR 唤醒，`window_ms` 退化成软 deadline（§5）。
+
+---
+
+## 1. 范围
+
+### 1.1 做
+
+| # | 内容 |
+|---|---|
+| 1 | `rx_slot_ring_t` 增加 `task* consumer`（单消费者等待槽） |
+| 2 | `head/tail` 从 `uint32_t` 升为 `uint64_t`（`block_if_equal_slot` 的谓词是 `uint64_t*`，且单调游标不担心回绕） |
+| 3 | `rx_slot_wait()`：锁内判空 → `block_if_equal_slot(&lock, &consumer, &head, tail, wait_other)` |
+| 4 | `rx_drain()`：入槽成功时在**同一把锁**内取走 `consumer`，出锁后 `bq_flush_pending` |
+| 5 | ISR：`rx_drain` 报告「唤醒了消费者」→ 返回调度 token（与 TXDW 回收同路径） |
+| 6 | `rx_disarm()`：摘环时若还有等待者，取走并唤醒（防御性，正常路径无） |
+| 7 | 新命令 `e1000e rx_d2` + 作业 kind `rx_d2`；报告行与 D1 同构 |
+| 8 | `e1000e status` 增加 `rx_slot:` 实时快照（pending 时也能看卡在 block 还是 ISR） |
+
+### 1.2 不做
+
+- ❌ 心跳线程 / 周期性唤醒（设计方 2026-11-30 拍板：只靠 ISR）；
+- ❌ `deadline` 的强制出口：`window_ms` 只在「已经被唤醒」之后检查一次；
+- ❌ 多消费者、每槽一个等待者、等待队列（SPSC 不变）；
+- ❌ 字节级全帧比对（仍只判 12 B 头 + seq 位图）。
+
+---
+
+## 2. 数据模型
+
+```cpp
+struct rx_slot_ring_t {
+    // … D1 的 meta[] / buf[] / depth / stride / 计数 …
+    uint64_t head;        // 生产者（ISR）单调游标
+    uint64_t tail;        // 消费者（作业线程）单调游标
+    task*    consumer;    // D2：唯一等待者；D1 恒 nullptr
+    spinlock_cpp_t lock;  // 保护槽内容 + head/tail + 计数 + consumer
+};
+```
+
+- `head - tail >= depth` 仍是「满」判据；`slot = head % depth`。
+- 单消费者 = 只有一个 `task*` 槽。第二个等待者落进同一个槽会在
+  `block_if_equal_slot` 的 trap 内 panic（记账错误，不是可恢复错误）。
+- `consumer`、`wait_calls/wait_wakes/wake_calls` 在 `rx_arm()` 里清零；
+  disarm 不负责清计数（报告在 disarm 前采样）。
+
+---
+
+## 3. 时序
+
+### 3.1 消费者
+
+```cpp
+for (;;) {
+    拷空槽环（rx_slot_take）+ 位图置位;
+    if (received >= limit) break;          // 完成判定
+    if (now >= deadline) break;            // 软 deadline（只在被唤醒后检查）
+    g_dev->rx_slot_wait();                 // 睡在槽环上
+}
+```
+
+`rx_slot_wait()`：
+
+```
+锁内：if (head != tail) return;            // 帧在 take 与 wait 之间到达
+      token = tail;
+解锁;
+block_if_equal_slot(&lock, &consumer, &head, token, wait_other);
+// 谓词 = head == token（空环）；落槽与判谓词在同一临界区
+```
+
+醒来只代表「谓词可能翻了 / 被叫醒」；**判定权威永远是 head/tail 本身**，
+所以外层循环回到 `rx_slot_take` 重判，不把「醒来」当「收到一帧」。
+
+### 3.2 ISR（`rx_drain`）
+
+```
+扫 DD → 校验/分类 → 锁内:
+    if (满) dropped++
+    else {
+        写槽; ++head; ++enqueued;
+        if (本次 drain 还没取到等待者) {
+            wake_consumer = consumer; consumer = nullptr;
+        }
+    }
+解锁
+… 清 DD / 推 RDT …
+if (wake_consumer) { clamp = {wake_consumer}; bq_flush_pending(&clamp); }
+```
+
+两条硬约束：
+
+1. **锁内只取槽，出锁才 `bq_flush_pending`**（内部要取 `task_lock → sched_lock`），
+   与 TX `reclaim_core` / NVMe 完成路径同一套两段式；
+2. **一次 drain 只能取一次等待者**：`wake_consumer` 若被第二次入槽覆盖成
+   `nullptr`，任务就永远睡着。2026-11-30 QEMU 首跑就是这个 bug：
+   `head` 已经推到 1000、消费者停在 tail=279、`wake_calls=0`。
+   修法：只在 `wake_consumer == nullptr` 时取槽。
+
+ISR 出口：`rx_drain(0, &rx_woke)`；`rx_woke == true` 时把
+`TOKEN_FLAG_MASK_TOKEN_SCHEDULE` 并进返回值，让 EOI 后立刻调度被唤醒者
+（与 TXDW 回收的 `woke` 合并）。
+
+### 3.3 disarm
+
+`rx_disarm()` 摘 `buf/meta` 时顺带取走 `consumer` 并 `bq_flush_pending`。
+正常路径不会命中（disarm 由消费者线程自己在循环结束后调用）；这是防
+「另一路径提前 disarm」的兜底。
+
+---
+
+## 4. 为什么不会丢唤醒
+
+- 等待侧：`rx_slot_wait` 先锁内判一次空；真正的「判谓词 → set_blocked →
+  落槽」由 `block_if_equal_slot` 在**同一把 `rx_slots_.lock`** 内完成；
+- 唤醒侧：ISR 入槽（`head++`）与取 `consumer` 在**同一把锁**内；
+- 因此不存在「消费者读到空、ISR 却看不到等待者」的窗口：
+  - ISR 先入槽 → 消费者再判谓词，看到 `head != token`，直接返回不睡；
+  - 消费者先落槽 → ISR 入槽必然取到它，出锁 flush；
+  - ISR 正好在消费者「放锁后、再取锁前」入槽 → 谓词已翻，消费者不睡。
+- ISR 在 `consumer` 槽里拿到 `task*` 后立即置空；消费者被唤醒后可以立刻
+  重新落槽，不会触发「槽已占用」panic。
+
+---
+
+## 5. 已知代价：没有超时出口
+
+`block_if_equal_slot` **只有「被唤醒」一条路**（`Scheduler/kthread_abi.h`）。
+D2 按设计方口径只让 ISR 唤醒，所以：
+
+1. **对端停发时消费者永久阻塞**，`rx_d2` 作业保持 `pending`，`e1000e status`
+   会报 `job still pending`；恢复只能复位。
+2. `window_ms` 是**软 deadline**：只有在收到帧、被 ISR 唤醒后才检查一次。
+   持续有帧时它仍然有效；完全没有帧时它不会触发。
+3. 因此 D2 的实验前提是：**tester 必须发满 `limit` 且槽环不能丢帧**。
+   一旦 `dropped > 0`，缺掉的 seq 不会重发，消费者等不到 `received == limit`
+   就会一直睡下去。D2 的首轮脚本把 `limit` 控制在消费者跟得住的量级
+   （1000 帧），高包速/溢出实验仍归 D1 的 E3。
+4. 若将来要给 D2 加 deadline，按 stream draft §9.3 的「心跳线程」另立一笔：
+   每 N ms 拿同一把锁、取走 `consumer`、出锁 flush；**不要**把
+   `block_if_equal_slot` 改回轮询。
+
+---
+
+## 6. 命令面与报告
+
+```
+e1000e rx_d2 <limit> <len> <tester_mac> [window_ms]
+```
+
+参数与 `rx_d1` 完全一致（§6.1 of D1 draft）；`kSpdb*` 控制帧、位图、
+槽环规格都不变。
+
+报告行与 D1 同构，前缀换成 `rx_d2`；`disarm` 行多两个字段：
+
+```
+[e1000e] rx_d2: disarm rc=... rctl_en=... ims=0x... wait_blocks=N wait_wakes=M
+```
+
+`wait_blocks` = 真正睡下去的等待次数；`wait_wakes` = 从 block 返回次数。
+正常闭环要求 `wait_blocks == wait_wakes` 且二者 > 0（至少睡过、被叫醒过）。
+D1 恒为 0/0。
+
+`e1000e status` 新增实时快照（pending 时也能读）：
+
+```
+[e1000e] rx_slot: irqs=... head=... tail=... enq=... cons=... drop=...
+                  waits=... wakes=... wake_calls=... armed=0|1
+```
+
+- `head > tail` 且 `waits == wakes`：消费者在跑，只是还没追平；
+- `waits > wakes` 且 `irqs` 不再增长：卡在 block 且没有新中断；
+- `wake_calls == 0` 而 `head > tail`：ISR 没取到等待者（§3.2 第 2 条那类 bug）。
+
+---
+
+## 7. QEMU 验证（2026-11-30，TCG + e1000e 82574L）
+
+脚本：`/tmp` 临时脚本（`online` → `rx_d2 1000 1514 …` → `status`）。
+tester：`Tools/e1000e-d1/qemu_tester.py`（同一份，收 `rx_req` 后发 1000 帧）。
+
+```
+rx_d2: done expected=1000 received=1000 missing=0 duplicate=0
+       out_of_range=0 bad_len=0 hdr_mismatch=0 disconnect=0
+rx_d2: stats drained=1000 consumed=1000 enqueued=1000 dropped=0
+       non_eop=0 bad_frame=0 runt=0 irqs=7 elapsed_ms=83
+rx_d2: disarm rc=0 rctl_en=0 ims=0x1 wait_blocks=3 wait_wakes=3
+```
+
+连跑三次全部 `received=1000`、`wait_blocks == wait_wakes`（3~131 次不等，
+取决于 ISR 与消费者谁先跑）。D1 同路径回归仍为 `received=1000`。
+
+首跑曾出现「head 推到 1000、tail 停在 279、wake_calls=0」——根因是
+`wake_consumer` 被同一次 drain 的后续入槽覆盖成空指针，已在 §3.2 修正。
+
+---
+
+## 8. 落地 / 后续
+
+| 跳 | 内容 | 状态 |
+|---|---|---|
+| R4a | 槽环 `uint64 head/tail` + `consumer` + `rx_slot_wait` | ✅ 本次 |
+| R4b | ISR 唤醒 + `woke` 调度 token + disarm 兜底唤醒 | ✅ 本次 |
+| R4c | `e1000e rx_d2` + 报告 + `rx_slot:` 快照 | ✅ 本次 |
+| R4d | 实机 E1（1514×1000、9014×1000） | ⬜ 未跑 |
+| R4e | 心跳 deadline（若设计方要） | ⬜ 未立项 |
+
+实机脚本：`scripts/kshell/e1000e_rx_d2.txt`（两窗，1514 与 9014 各 1000 帧）。
+tester 复用 `real_mechain_test` 的 D1 tester（`rx_req` → 背靠背发 `seq`）。
+
+> 与 D1 的判据差异：D1 判「ISR 能起来、槽满与 RDT 解耦」；D2 判
+> **「消费者真的睡下去、由 ISR 叫醒，且没有丢唤醒」**——
+> 证据是 `wait_blocks == wait_wakes > 0`，加上 `received == limit`。

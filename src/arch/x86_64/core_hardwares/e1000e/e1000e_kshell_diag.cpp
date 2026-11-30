@@ -497,6 +497,18 @@ KURD_t do_status(exec_log_slice& out)
         out.print(klog::level::INFO, "[e1000e] status: no device object\n");
     } else {
         print_status(out, *g_dev, job.state == job_state_t::pending);
+        // D2 单消费者槽环的实时快照：作业 pending 时也读，
+        // 用来判断「卡在 block 还是卡在 ISR」。D1 下 waits/wakes 恒 0。
+        const e1000e_device_v1_t::rx_slot_ring_t& rr = g_dev->rx_slots();
+        out.print(klog::level::INFO,
+                  "[e1000e] rx_slot: irqs=%lu head=%llu tail=%llu enq=%llu cons=%llu "
+                  "drop=%llu waits=%llu wakes=%llu wake_calls=%llu armed=%u\n",
+                  (unsigned long)g_dev->stats().rx_irqs,
+                  (unsigned long long)rr.head, (unsigned long long)rr.tail,
+                  (unsigned long long)rr.enqueued, (unsigned long long)rr.consumed,
+                  (unsigned long long)rr.dropped, (unsigned long long)rr.wait_calls,
+                  (unsigned long long)rr.wait_wakes, (unsigned long long)rr.wake_calls,
+                  rr.buf == nullptr ? 0u : 1u);
     }
 
     // ③ 作业状态行（脚本判据）
