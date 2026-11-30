@@ -28,6 +28,14 @@ namespace cbits = e1000e_abi::bits;
 // ── 有界等待（只是上界，不是定时器）──────────────────────────────
 constexpr uint64_t kIsrDrainTimeoutUs = 5'000;  // offline：等 in-flight ISR 退出
 
+// ── RX 原因集合（R2a）────────────────────────────────────────────
+//
+// 这两个位属于「按 arm 状态动态启用」的一族，**不能**进 mask-on-fault 的
+// 永久摘除集合：D1 的 rx_arm() 会在运行期把它们 OR 进 `ims_armed_`。
+// 未 arm 时它们仍按「未启用原因」记账并摘掉（行为与旧 TXDW-only 一致），
+// 是否允许处理只看 `ims_armed_` 的当前值。
+constexpr uint32_t kRxCauseMask = cbits::icr::RXT0 | cbits::icr::RXDMT0;
+
 // ── MSI 能力链（PCI 配置空间）────────────────────────────────────
 constexpr uint16_t kOffCapPointer = 0x34;
 constexpr uint8_t  kCapIdMsi   = 0x05;
@@ -240,10 +248,26 @@ uint64_t e1000e_device_v1_t::on_interrupt()
             (void)reclaim_core(&woke);
         }
 
-        // 本跳只启用 TXDW。别的位若被硬件置起（固件残留 / LSC / 未来业务），
-        // 只计数并从 IMS 永久摘掉，避免「读到了但没人处理」在 MSI 单向量上
-        // 反复投递成风暴。
-        const uint32_t unhandled = icr & ~(cbits::icr::TXDW | cbits::icr::INT_ASSERTED);
+        // R2a：`ims_armed_` 是唯一真值源。RX 位只有在**当前已 arm** 时才算
+        // 「本 ISR 处理得了」；未 arm 的 RX 位与其它未启用原因一样，只计数
+        // 并 mask-on-fault，避免「读到了但没人处理」反复投递成风暴。
+        //
+        // 关键：已 arm 的 RX 位绝不能进 unhandled。旧实现按 `TXDW` 常量算
+        // handled，RX 位一旦进 IMS 就会被当作未处理而永久 IMC —— 第一次
+        // RXDMT0 之后 RX 中断静默死亡（stream draft §4.2）。
+        //
+        // `ims_armed_` 在 R2a 仍只由 isr_setup 写成 TXDW；RX 位的 OR 发生在
+        // R2c 的 rx_arm()/rx_disarm()，两处都在同一把 rx_mask_lock 下改。
+        const uint32_t rx_armed = __atomic_load_n(&ims_armed_, __ATOMIC_RELAXED)
+                                  & kRxCauseMask;
+        const uint32_t handled  = cbits::icr::TXDW | rx_armed;
+
+        if ((icr & rx_armed) != 0) {
+            // R2b/R2c 会在这里接 rx_drain()。
+            __atomic_add_fetch(&stats_.rx_irqs, 1ull, __ATOMIC_RELAXED);
+        }
+
+        const uint32_t unhandled = icr & ~(handled | cbits::icr::INT_ASSERTED);
         if (unhandled != 0) {
             __atomic_add_fetch(&stats_.isr_unhandled, 1ull, __ATOMIC_RELAXED);
             write_reg(regs::IMC, unhandled);

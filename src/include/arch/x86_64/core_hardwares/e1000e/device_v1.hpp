@@ -164,6 +164,7 @@ public:
         uint64_t last_completed_handle;
         // ── 第二跳：TX 中断面 / 阻塞等待 ──────────────────────────
         uint64_t tx_irqs;           ///< ISR 里命中 ICR.TXDW 的次数
+        uint64_t rx_irqs;           ///< ISR 里命中已 arm 的 RXT0/RXDMT0 的次数（D1）
         uint64_t isr_entries;       ///< ISR 进入次数（含空 ICR）
         uint64_t isr_spurious;      ///< 进入但 ICR==0（假中断/共享向量）
         uint64_t isr_unhandled;     ///< ICR 里出现未启用原因的次数（已 mask-on-fault）
