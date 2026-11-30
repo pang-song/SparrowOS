@@ -767,8 +767,10 @@ public:
      * 照样进描述符环。这样 `rx_sample[]`（length + status + 前 16 B）才能
      * 把「坏在哪」变成可读的字节，而不是只有一个 `crcerrs` 计数。
      *
-     * 它不是产品路径：正常收包必须 SECRC=1（坏帧不许进协议栈）。所以这里
-     * 是显式参数而不是隐藏开关，调用点（`e1000e rxbad`）也写明用途。
+     * 它不是产品路径：产品路径 SECRC=1 + SBP=0，且**不依赖硬件丢坏帧**。
+     * `SECRC` 只剥 FCS；坏帧（CE/SE/SEQ/CXE/RXE）由 `rx_drain` 的
+     * `kRxFrameErrMask` 检查在入槽前丢弃，只记 `bad_frame`。所以这里是
+     * 显式参数而不是隐藏开关，调用点（`e1000e rxbad`）也写明用途。
      */
     /// 拆 RX 环（幂等）：停 EN → 等 10 ms（在飞 DMA 落地）→ 零化环寄存器并
     /// 回读 → 失引后释放缓冲/环 → `off`。`offline()` 会调用。

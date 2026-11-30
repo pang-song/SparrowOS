@@ -38,6 +38,15 @@ constexpr uint32_t kRxCauseMask = cbits::icr::RXT0 | cbits::icr::RXDMT0;
 /// D1 位图预算上限：64 Mi 位 = 8 MiB 位图（D1 draft §0.1 第 5 条）。
 constexpr uint32_t kRxLimitMax = 64u * 1024u * 1024u;
 
+/// 帧级错误掩码：extended 高位 + legacy 错误字节（status_error bits 8..15）。
+///
+/// `RCTL.SECRC=1` 只表示“剥掉 FCS”，**不表示硬件会丢 CRC 坏帧**；
+/// 当前机器实测坏帧仍可能进环。所以软件必须在入槽前同时查两套错误位，
+/// 不能只依赖 `RFCTL.EXTEN` 的 extended 位。
+constexpr uint32_t kRxFrameErrMask =
+    dbits::RXDEXT_ERR_FRAME_ERR_MASK |
+    (static_cast<uint32_t>(dbits::RXD_ERR_FRAME_ERR_MASK) << 8);
+
 /// 一次分配一块页对齐内存；失败不留下半截指针。
 bool alloc_dma_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
 {
@@ -341,9 +350,12 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes,
               cbits::rctl::SECRC | cbits::rctl::MO_3);
     rctl |= cbits::rctl::LPE | cbits::rctl::BAM |
             cbits::rctl::RDMTS_HALF | size_bits;
-    // D0b1 取证：`capture_bad_packets` 时不置 SECRC（坏 FCS 的帧照样进环），
-    // 并置 SBP 把 runt / 长度坏的帧也存下来。产品路径恒为 SECRC=1 + SBP=0
-    // （上面那次清位已经把 SBP 清掉）。
+    // D0b1 取证：`capture_bad_packets` 时不置 SECRC（FCS 留在缓冲里），
+    // 并置 SBP 把 runt / 长度坏的帧也存下来。产品路径是 SECRC=1 + SBP=0。
+    //
+    // ⚠ SECRC 只表示“剥 FCS”，**不保证硬件丢弃 CRC 坏帧**；本机实测
+    // SBP=0 时坏帧仍可能进环。真正的兜底是 `rx_drain` 的
+    // `kRxFrameErrMask` 检查：坏帧只记 `bad_frame`，绝不进槽环。
     if (capture_bad_packets)
         rctl |= cbits::rctl::SBP;
     else
@@ -456,8 +468,8 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
         bool good = false;              // 通过帧级校验，可以进分类/槽环
         if ((status_error & dbits::rxd_stat::EOP) == 0)
             ++rx_stats_.non_eop;        // 帧跨描述符（A/B 对照的预期现象之一）
-        else if ((status_error & dbits::RXDEXT_ERR_FRAME_ERR_MASK) != 0)
-            ++rx_stats_.bad_frame;      // 坏帧照常交还，只记账（不进槽环）
+        else if ((status_error & kRxFrameErrMask) != 0)
+            ++rx_stats_.bad_frame;      // 坏帧在这里被软件丢弃（不进槽环）
         else if (len < 60)
             ++rx_stats_.runt;
         else if (len > default_max_frame_bytes)

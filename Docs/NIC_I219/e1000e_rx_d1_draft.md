@@ -88,7 +88,7 @@ D1 只回答三个问题（对应 stream draft §10 的 R2 判据）：
 | 文件 | 现状 | D1 要变成 |
 |---|---|---|
 | `device_v1_rx.cpp::rx_service()` | 在**调用线程**里扫环：计数/取样 → 清 DD → 推 `RDT`；不分类、不拷贝 | 拆出 `rx_drain()`（可在 ISR 调）：分类 + 槽环发布；取样逻辑保留（D0 取证/回归仍要） |
-| `device_v1_rx.cpp::rx_setup/teardown` | 建/拆 256 × buf 环；`SECRC=1`；`RDTR/RADV=0`；`RXCSUM=0` | 增加「中断 arm/disarm 段」与槽环指针的发布/摘除；环本体不变 |
+| `device_v1_rx.cpp::rx_setup/teardown` | 建/拆 256 × buf 环；`SECRC=1`（只剥 FCS，不保证丢坏帧）；`RDTR/RADV=0`；`RXCSUM=0` | 增加「中断 arm/disarm 段」与槽环指针的发布/摘除；环本体不变 |
 | `device_v1_isr.cpp::on_interrupt()` | `ICR` 读一次；只认 `TXDW`；出口**无条件** `write(IMS, ims_armed_)`；未处理位**永久** `IMC` | `handled = TXDW | (armed ? RXT0\|RXDMT0 : 0)`；RX 位不进「永久摘除」集合；`ims_armed_` 由 arm/disarm 在锁内改，ISR 只写当前值 |
 | `device_v1_isr.cpp::isr_setup()` | `ims_armed_ = TXDW` 常量 | 初值仍是 `TXDW`；RX 位在 `rx_arm()` 时 OR 进去 |
 | `e1000e_kshell_rx.cpp` | `e1000e rx [ms] [buf]` 作业体里紧轮询 `rx_service()` | 保留不动（D0 回归工具）；新增 D1 作业体与命令 |
@@ -462,16 +462,22 @@ oversize_for_slot  = len > stride
 cls_dropped        = 非 SpDB 分类（arp/ipv4/ipv6/other/vlan 未命中 spdb）
 
 恒等式（D1 判据 1）：
-  slot_enqueued = consumed + ring_dropped + oversize_for_slot + (在环中未消费)
-  drained       = slot_enqueued + cls_dropped + bad_frame + runt + non_eop + oversize
+  good_frames   = slot_enqueued + ring_dropped + cls_dropped
+  slot_enqueued = consumed + (在环中未消费)
+  drained       = good_frames + bad_frame + runt + non_eop + oversize
 
 与硬件（D1 判据 1 的外部锚）：
-  gprc_delta ≈ drained + non_eop 的长帧合并影响
+  gprc_delta ≈ good_frames
   mpc == 0 且 rnbc == 0  → 差口不在 FIFO/环耗
 ```
 
-> 注意 `gprc` 只数「好帧」，`rxbad`/坏帧不计；D1 生产路径 `SECRC=1`，所以坏帧本来就
-> 进不了环，`bad_frame` 正常应为 0，非 0 就说明 SECRC 口径变了。
+> **`SECRC` 只剥 FCS，不负责丢 CRC 坏帧。**
+> 当前机器实测：`SBP=0` 时硬件仍可能把 CRC/帧错误帧交给描述符环。
+> 因此 D1 的兜底是**软件**：`rx_drain` 用 `kRxFrameErrMask`
+> （extended 高位 + legacy 错误字节）判坏帧，只记 `bad_frame`，绝不入槽。
+>
+> `bad_frame > 0` 是正常观测，不是“SECRC 口径变了”；`gprc` 只数好帧，
+> 所以 `gprc_delta` 会相应低于 `drained`。
 
 ### 8.1 位图（D1 就做）
 

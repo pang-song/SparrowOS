@@ -61,8 +61,10 @@ constexpr uint32_t kRxDefaultMs = 3000;
 constexpr uint32_t kRxMaxMs     = 60000;
 
 /// D0b1 取证：`e1000e rxbad` 把一个窗口的 RCTL 放宽（清 SECRC、置 SBP），
-/// 让坏 FCS / 长度坏的帧照样进描述符环，从而能看到**帧本身**（长度 + 前
-/// 16 B）。单实例、单作业，静态位足够；`e1000e rx` 会把它复位成 false。
+/// 让 FCS 留在缓冲里 / 长度坏的帧照样进描述符环，从而能看到**帧本身**
+/// （长度 + 前 16 B）。注意 SECRC 只剥 FCS，不负责丢 CRC 坏帧；产品路径
+/// 由 rx_drain 的软件错误位检查兜底。单实例、单作业，静态位足够；
+/// `e1000e rx` 会把它复位成 false。
 bool g_rx_capture_bad = false;
 
 }  // namespace
@@ -365,7 +367,8 @@ KURD_t do_rx(const line_t* line, exec_log_slice& out)
     return rx_start(line, out, false, "rx");
 }
 
-/// D0b1 取证：同 `rx`，但清 `RCTL.SECRC` / 置 `RCTL.SBP`，让坏帧也进环。
+/// D0b1 取证：同 `rx`，但清 `RCTL.SECRC` / 置 `RCTL.SBP`，让 FCS/长度坏的帧
+/// 也进环（CRC 坏帧在当前配置下本来也可能进环，软件再用错误位丢弃）。
 KURD_t do_rxbad(const line_t* line, exec_log_slice& out)
 {
     return rx_start(line, out, true, "rxbad");
