@@ -578,9 +578,19 @@ public:
         uint64_t non_eop;        ///< `EOP=0`：只可能是配置错或帧 > 16 K
         uint64_t bad_frame;      ///< `CE/SE/SEQ/CXE/RXE`（坏帧照常交还）
         uint64_t runt;           ///< `length < 60`
+        uint64_t oversize;       ///< `length > default_max_frame_bytes`（D1 帧级丢弃）
         uint64_t len_saturated;  ///< `length == 本环缓冲尺寸`：满格/被截断
         uint32_t min_len;        ///< 见过的最小 length（`frames==0` 时无意义）
         uint32_t max_len;        ///< 见过的最大 length
+        // ── D1 分类计数（R2b）────────────────────────────────────
+        // 只数「通过帧级校验」的帧（EOP、无 frame error、60..kMaxL2）。
+        // VLAN 帧计入 vlan_seen **并且**按内层 EtherType 再进一个桶。
+        uint64_t cls_arp;
+        uint64_t cls_ipv4;
+        uint64_t cls_ipv6;
+        uint64_t cls_spdb;
+        uint64_t cls_other;
+        uint64_t cls_vlan_seen;
     };
 
     /// R0 的单帧取样（只拷头 16 B：判「数据是不是这一帧」够用）。
@@ -700,6 +710,15 @@ public:
      * 返回本次交还的描述符数。非 ISR 上下文（R0 是测试线程轮询）。
      */
     uint32_t rx_service(uint32_t max_frames);
+
+    /**
+     * 扫环主体（R2b 从 `rx_service()` 拆出）。ISR 与轮询入口共用同一份：
+     * 扫 DD → 帧级校验 → 14 B 分类计数 → 清 DD → 推 `RDT`。
+     *
+     * 调用上下文由调用方保证：D0 是作业线程；R2c 起是 ISR（IF=0）。
+     * 槽环发布（拷贝）也在 R2c 接进本函数，两跳之间它只做计数。
+     */
+    uint32_t rx_drain(uint32_t max_frames);
 
     bool rx_ready() const { return rx_.state == rx_state_t::ready; }
     rx_state_t rx_state() const { return rx_.state; }

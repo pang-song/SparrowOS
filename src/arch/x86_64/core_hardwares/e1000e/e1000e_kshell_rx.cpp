@@ -206,12 +206,18 @@ KURD_t rx_body(void*)
              (unsigned long)st.polls, (unsigned long)drained_total,
              (unsigned)empty_rounds, (unsigned long)(dt_us / 1000ull));
     job_note(klog::level::INFO,
+             "[e1000e] rx_cls: arp=%lu ipv4=%lu ipv6=%lu spdb=%lu other=%lu "
+             "vlan_seen=%lu (R2b：只数通过帧级校验的帧；VLAN 同时按内层归类)\n",
+             (unsigned long)st.cls_arp, (unsigned long)st.cls_ipv4,
+             (unsigned long)st.cls_ipv6, (unsigned long)st.cls_spdb,
+             (unsigned long)st.cls_other, (unsigned long)st.cls_vlan_seen);
+    job_note(klog::level::INFO,
              "[e1000e] rx: drop non_eop=%lu bad_frame=%lu runt=%lu "
-             "len_saturated=%lu (non_eop>0 = 帧跨描述符；saturated = "
-             "length 撞到本环缓冲 %u)\n",
+             "oversize=%lu len_saturated=%lu (non_eop>0 = 帧跨描述符；"
+             "saturated = length 撞到本环缓冲 %u)\n",
              (unsigned long)st.non_eop, (unsigned long)st.bad_frame,
-             (unsigned long)st.runt, (unsigned long)st.len_saturated,
-             (unsigned)r.buffer_bytes);
+             (unsigned long)st.runt, (unsigned long)st.oversize,
+             (unsigned long)st.len_saturated, (unsigned)r.buffer_bytes);
 
     // 硬件 delta：`R/clr` 只能做差。判读规则见草案 §5.4。
     const long dgprc = (long)r.at_teardown.gprc - (long)r.at_setup.gprc;

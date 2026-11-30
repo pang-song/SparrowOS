@@ -75,6 +75,46 @@ inline bool rctl_size_needs_bsex(uint32_t bytes)
     return bytes > 2048u;
 }
 
+/// 以太类型（网络序 2 B → 主机序）。
+inline uint16_t ether_type_at(const uint8_t* frame, uint32_t off)
+{
+    return static_cast<uint16_t>((static_cast<uint16_t>(frame[off]) << 8) |
+                                 static_cast<uint16_t>(frame[off + 1]));
+}
+
+/// D1 的纯 14 B 分类器（R2b）。只数**已通过帧级校验**的帧：
+/// 调用点在 EOP / frame-error / 长度检查之后，所以这里不再重复判错。
+///
+/// VLAN：`RCTL.VFE=0`，tag 留在帧内。看到 0x8100/0x88A8 时先记
+/// `cls_vlan_seen`，再按偏移 16 的内层 EtherType 归类；内层不可读则记 other。
+/// 这里**不解析** SpDB 头，只按 EtherType 进桶；12 B 头与 seq 的语义在
+/// 消费者（rx_d1 作业）里做。
+void classify_frame(const uint8_t* frame, uint16_t len,
+                    e1000e_device_v1_t::rx_stats_t& s)
+{
+    if (frame == nullptr || len < 14)
+        return;
+
+    uint32_t off = 12;
+    const uint16_t outer = ether_type_at(frame, off);
+    if (outer == 0x8100u || outer == 0x88A8u) {
+        ++s.cls_vlan_seen;
+        off += 4;
+        if (len < off + 2) {
+            ++s.cls_other;
+            return;
+        }
+    }
+
+    switch (ether_type_at(frame, off)) {
+    case 0x0806u: ++s.cls_arp;   return;
+    case 0x0800u: ++s.cls_ipv4;  return;
+    case 0x86DDu: ++s.cls_ipv6;  return;
+    case 0x88B5u: ++s.cls_spdb;  return;
+    default:      ++s.cls_other; return;
+    }
+}
+
 }  // namespace
 
 // ════════════════════════════════════════════════════════════════
@@ -344,12 +384,20 @@ uint32_t e1000e_device_v1_t::rx_service(uint32_t max_frames)
     if (rx_.state != rx_state_t::ready || rx_.ring == nullptr)
         return 0;
 
+    // `polls` 只属于轮询路径；ISR 直接进 `rx_drain()`，不增加这个计数。
+    ++rx_stats_.polls;
+    return rx_drain(max_frames);
+}
+
+uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
+{
+    if (rx_.state != rx_state_t::ready || rx_.ring == nullptr)
+        return 0;
+
     // 一次最多扫完整个环：再多的 budget 也没有意义（环里就这么多槽）。
     const uint32_t budget =
         (max_frames == 0 || max_frames > rx_desc_count) ? rx_desc_count
                                                        : max_frames;
-
-    ++rx_stats_.polls;
 
     uint32_t drained = 0;
     uint16_t last_cleaned = rx_.next_to_clean;
@@ -372,12 +420,22 @@ uint32_t e1000e_device_v1_t::rx_service(uint32_t max_frames)
         rx_stats_.bytes += len;
         if (len < rx_stats_.min_len) rx_stats_.min_len = len;
         if (len > rx_stats_.max_len) rx_stats_.max_len = len;
+
+        bool good = false;              // 通过帧级校验，可以进分类/槽环
         if ((status_error & dbits::rxd_stat::EOP) == 0)
             ++rx_stats_.non_eop;        // 帧跨描述符（A/B 对照的预期现象之一）
         else if ((status_error & dbits::RXDEXT_ERR_FRAME_ERR_MASK) != 0)
             ++rx_stats_.bad_frame;      // 坏帧照常交还，只记账（不进槽环）
         else if (len < 60)
             ++rx_stats_.runt;
+        else if (len > default_max_frame_bytes)
+            ++rx_stats_.oversize;       // D1 帧级上界（stride 之前的第一道）
+        else
+            good = true;
+
+        if (good)
+            classify_frame(frame, len, rx_stats_);
+
         if (len >= rx_.buf_bytes) {
             // 满格：要么是被缓冲截断（16 K 档下的异常），要么是本轮缓冲
             // 本来就小于帧长（A/B 对照里 1024/4096 档的**预期**现象）。
