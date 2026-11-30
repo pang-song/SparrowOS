@@ -526,8 +526,8 @@ public:
 
     /// H4：默认 MTU / 单帧最大 L2 长度（含 14 B 头、不含 FCS）。
     ///
-    /// 放在 public，是因为 `e1000e tx/txhold/burst` 的命令参数上界必须与
-    /// 驱动准入判据一致；两处各写一份数字迟早漂移。依据是 Linux
+    /// 放在 public，是因为命令面/协议前端的参数上界必须与驱动准入判据
+    /// 一致；两处各写一份数字迟早漂移。依据是 Linux
     /// `e1000_pch_mtp_info.max_hw_frame_size = 9022`
     /// （MTU 9000 + VLAN_ETH_HLEN 18 + FCS 4），所以 9014 是硬上界。
     static constexpr uint16_t default_mtu_bytes       = 9000;
@@ -539,9 +539,9 @@ public:
     // 把整帧收进单个描述符**。`SZ_16384` 是 Linux 从不实际走到的编码
     // （`rx_buffer_len` 只到 4096），属纸面能力（草案 §9.1）。
     //
-    // 因此 R0 **刻意最裸**：不开中断、不建槽环、不解析 EtherType，
-    // 只把描述符的 length/status/前 16 B 交出去给 kshell 打印。
-    // 中断面与槽环从 R2 起接入，届时 `rx_service()` 被 ISR 调用。
+    // 正式版：`online` 建环并常开；ISR 做帧级校验 + 14 B 分类，然后把
+    // 帧视图交给协议前端注册的 sink（`src/net/spdb/` 等）。驱动不认识
+    // 协议载荷，也不持有协议缓冲。
     static constexpr uint16_t rx_desc_count = 256;
 
     /// 默认单描述符缓冲大小 = `RCTL.BSEX=1 + SZ_16384`。一帧一描述符。

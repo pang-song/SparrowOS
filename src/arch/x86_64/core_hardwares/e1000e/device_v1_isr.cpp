@@ -30,10 +30,10 @@ constexpr uint64_t kIsrDrainTimeoutUs = 5'000;  // offline：等 in-flight ISR �
 
 // ── RX 原因集合（R2a）────────────────────────────────────────────
 //
-// 这两个位属于「按 arm 状态动态启用」的一族，**不能**进 mask-on-fault 的
-// 永久摘除集合：D1 的 rx_arm() 会在运行期把它们 OR 进 `ims_armed_`。
-// 未 arm 时它们仍按「未启用原因」记账并摘掉（行为与旧 TXDW-only 一致），
-// 是否允许处理只看 `ims_armed_` 的当前值。
+// 这两个位属于「按 RX 状态动态启用」的一族，**不能**进 mask-on-fault 的
+// 永久摘除集合：rx_start() 会把它们 OR 进 `ims_armed_`，rx_stop() 摘掉。
+// 未开启时它们仍按「未启用原因」记账并摘掉，是否允许处理只看
+// `ims_armed_` 的当前值。
 constexpr uint32_t kRxCauseMask = cbits::icr::RXT0 | cbits::icr::RXDMT0;
 
 // ── MSI 能力链（PCI 配置空间）────────────────────────────────────
@@ -256,8 +256,8 @@ uint64_t e1000e_device_v1_t::on_interrupt()
         // handled，RX 位一旦进 IMS 就会被当作未处理而永久 IMC —— 第一次
         // RXDMT0 之后 RX 中断静默死亡（stream draft §4.2）。
         //
-        // `ims_armed_` 在 R2a 仍只由 isr_setup 写成 TXDW；RX 位的 OR 发生在
-        // R2c 的 rx_arm()/rx_disarm()，两处都在同一把 rx_mask_lock 下改。
+        // `ims_armed_` 由 isr_setup 写成 TXDW；RX 位的 OR/清发生在
+        // rx_start()/rx_stop()，两处都在同一把 rx_mask_lock 下改。
         uint32_t rx_armed = 0;
         {
             spinlock_interrupt_about_guard g(rx_mask_lock_);
