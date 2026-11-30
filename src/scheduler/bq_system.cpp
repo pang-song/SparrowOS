@@ -19,6 +19,8 @@
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/bq_system.h"
 #include "Scheduler/sched_handoff.h"   // [FIX-F4] 跨核 handoff 登记（唤醒前查「是否仍在跑」）
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h" // send_resched_ipi
+#include "arch/x86_64/cpuid_intel.h"   // fast_get_processor_id
 #include "panic.h"
 #include "boot/panic_v2.h"
 
@@ -100,13 +102,21 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
         task* t = clamp->arr[i];
         if (!t) continue;
         per_processor_scheduler* target = get_other_scheduler(t->belonged_processor_id);
-        spinlock_interrupt_about_guard gs(target->sched_lock);
-        KURD_t kurd = target->insert_ready_task(t, false);
-        if (error_kurd(kurd)) {
-            panic_v2(nullptr,
-                "bq_system: insert_ready_task failed on target cpu kurd=0x%llx",
-                (unsigned long long)kurd_get_raw(kurd));
+        {
+            spinlock_interrupt_about_guard gs(target->sched_lock);
+            KURD_t kurd = target->insert_ready_task(t, false);
+            if (error_kurd(kurd)) {
+                panic_v2(nullptr,
+                    "bq_system: insert_ready_task failed on target cpu kurd=0x%llx",
+                    (unsigned long long)kurd_get_raw(kurd));
+            }
         }
+        // 跨核唤醒：目标核可能在 common_idle 的 hlt 里，或正跑别的长任务。
+        // ready 队列入队本身不会踢它；补一发定向 resched IPI，把唤醒延迟
+        // 从「下一个定时器心跳」压到微秒级。同核唤醒不投（中断返回路径的
+        // TOKEN_FLAG 已负责调度）。
+        if (t->belonged_processor_id != fast_get_processor_id())
+            send_resched_ipi(t->belonged_processor_id);
     }
 }
 

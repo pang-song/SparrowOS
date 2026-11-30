@@ -364,3 +364,39 @@ sched_lock）；`sched_commit_publish` 已在每核提交栈上运行，清 `g_c
 调度器修复后需重跑 `e1000e_rx_d2_stress.txt`（tester 仍带 linger）。
 判据新增：整轮结束 `wake_safety` 应为 0（或极少），且三个窗口都能收口
 （`received==limit` 或软 deadline 退出），不再出现 `job still pending`。
+
+---
+
+## 11. 跨核唤醒补 `IPI_RESCHED`（2026-11-30）
+
+`bq_flush_pending` 只把任务 `set_ready + insert_ready_task` 到目标核的
+ready 队列，**不会主动踢目标核**。目标核如果在 `common_idle` 的
+`sti; hlt` 里，或正在跑别的长任务，要等下一个定时器心跳（~20 ms）或
+别的中断才会重排。对 D2 这种「ISR 唤醒消费者、消费者负责把槽腾空」的
+链路，20 ms 足以让 1024 槽在高速率下溢出。
+
+修复放在**公共唤醒原语**里（不是只改 e1000e）：`bq_flush_pending` 在
+`insert_ready_task` 之后，若任务的 `belonged_processor_id` 不是当前核，
+调用 `send_resched_ipi()`（`x86_vecs_deliver_mgr.cpp`，向量 251
+`IPI_RESCHED`）：
+
+```
+insert_ready_task(t)      // 目标核 ready 队列
+出 sched_lock
+if (t->belonged_processor_id != self)
+    send_resched_ipi(t->belonged_processor_id)
+```
+
+边界：
+
+- 同核唤醒不发 IPI——中断返回路径的 `TOKEN_FLAG_MASK_TOKEN_SCHEDULE`
+  已经负责调度；线程上下文的同核唤醒沿用原语义。
+- `IPI_RESCHED` 的处理体就是 `resched()`，自带「正在调度」门，
+  重复投递幂等；目标核已醒/已调度也不出错。
+- 只写 x2APIC ICR，不等待结果，可在中断上下文（IF=0）调用。
+- 收益是通用的：RX / TX / NVMe / 未来以太网前端的跨核唤醒都走这一条，
+  不会每个驱动各写一份。
+
+QEMU（`-smp 4`）D1/D2 1000 帧回归通过，无 `no handler for vec 251`、
+无 panic。跨核延迟的实测收益需要实机多核压测（同一份 D2 压测脚本）
+再对比 64B 的 `dropped` 与 `consumed`。

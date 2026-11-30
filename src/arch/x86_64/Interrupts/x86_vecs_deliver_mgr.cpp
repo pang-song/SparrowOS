@@ -685,6 +685,22 @@ static x2apic::x2apic_icr_t make_ipi_icr(uint8_t vec, uint32_t dest_apicid)
     icr.param.destination.id       = dest_apicid;
     return icr;
 }
+// ── 定向 resched IPI ──────────────────────────────────────────────
+// 用途：跨核唤醒后把目标核从 idle/hlt 或长任务里踢进调度器。
+// 只写 ICR，不等待结果，因此可在中断上下文调用（RX/TX 完成路径）。
+// 目标核的 IPI_RESCHED 处理体是 resched()，它自带「正在调度」门，
+// 重复投递是幂等的。
+extern "C" void send_resched_ipi(uint32_t processor_id)
+{
+    if (processor_id >= logical_processor_count)
+        return;
+    const uint32_t apicid = tran_get_x2apic_id(processor_id);
+    if (apicid == 0xFFFFFFFFu)
+        return;
+    x2apic::x2apic_driver::raw_send_ipi(
+        make_ipi_icr(ipi_vecs::IPI_RESCHED, apicid));
+}
+
 extern "C" bool cacheline_wait(void* addr);// false=store 唤醒, true=超时/其他
 // ── 轮询辅助：等待 slot.lo64 变为 1 ────────────────────────────
 // KVM/BARE_METAL + WAITPKG → UMONITOR + cacheline_wait
