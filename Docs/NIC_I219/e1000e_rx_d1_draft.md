@@ -29,7 +29,9 @@ D1 只回答三个问题（对应 stream draft §10 的 R2 判据）：
 设计方对 `var/e1000e_rx_d1_and_d2_fake_code.txt` 的口径，先锁这三条：
 
 1. **拷贝模型（拍板）**：RX ISR 做的是 **RX ring → spdb_buff 的拷贝**。
-   - 硬件 RX 描述符环保持 256 槽、`buffer_addr` 恒定，由 ISR 推 `RDT`；
+   - 硬件 RX 描述符环保持 256 槽、缓冲地址**值**恒定，由 ISR 推 `RDT`；
+     注意：描述符里的 `buffer_addr` 字段会被硬件写回覆盖，ISR 交还前
+     必须重填（2026-11-30 压测定位，见 §14）；
    - `spdb_buff` 是**独立的** CPU 内存槽环：`slot_meta[]`（长度等）+ `slot_buf[]`（16 KiB/槽）两套数组，**不是**硬件 RX 描述符数组；
    - 因此"槽满丢帧"只丢 spdb 槽，不消耗硬件描述符——交还与丢弃解耦成立。
 2. **控制帧（暂定格式）**：SUT `arm` 完成后**发一条 SpDB 帧**通知 tester 开始；格式见 §6.3。
@@ -168,7 +170,8 @@ kshell 线程                作业 kthread (E6/E5)               ISR (E2/E3)   
 3. 锁: ring->stride/depth/head=tail=0/dropped=oversize=0；发布 ring 指针
 4. 快照硬件计数（GPRC/MPC/RNBC/CRCERRS/RUC/ROC/ALGNERRC/RLEC/RXERRC/CEXTERR/FCRUC）
 5. RCTL &= ~EN
-6. RDBAL/RDBAH/RDLEN；RDH=0；填 256 个 buffer_addr（恒定，之后不再改）
+6. RDBAL/RDBAH/RDLEN；RDH=0；首轮填 256 个 buffer_addr；之后每次
+   `rx_drain` 处理完一个描述符都要重填该描述符的 `buffer_addr`
 7. RDT = 255
 8. RCTL |= EN（完整位见 stream draft §1.1）
 9. 锁: ims_armed_ |= (RXT0|RXDMT0)；write(IMS, ims_armed_)
@@ -436,7 +439,8 @@ SUT 消费者按 `magic/version/stream/op` 过滤后再用 `seq` 索引位图。
 | `consumer` | D1 恒 `nullptr` | §3.2 D1 |
 
 > **与 RX 环的关系（拷贝模型，已拍板）**：硬件 RX 环仍是 256 × buf（默认 16384），
-> `buffer_addr` 恒定；`spdb_buff` 是**第二套**数组（1024 × 16 KiB + 1024 × len 元数据），
+> `buffer_addr` 的值恒定，但字段每次写回后由 ISR 重填；`spdb_buff` 是
+> **第二套**数组（1024 × 16 KiB + 1024 × len 元数据），
 > ISR 把帧从 RX 缓冲拷进 spbd 槽。两者不是同一组描述符。
 >
 > **分配风险（P0）**：16 MiB 连续块在本机还没证过（H4 只证过 2.2 MiB burst）。
@@ -659,3 +663,45 @@ R2d 的 QEMU（TCG + e1000e 82574L 模型）已跑通同一份
    真正的补货节奏由每轮 drain 的 `RDT` 推进入证）；
 4. 金丝雀 `0xA5` 现象的根因（§2 末）——D1 带 `buf_pa match` 自证行，但不承诺定位；
 5. 中断在高包速下的合并/丢失（`ITR` 未动，Q7）。
+
+---
+
+## 14. 2026-11-30 实机三组压测：buffer_addr 重填缺陷
+
+三组压测（15 s 窗口，扣 20% 余量，tester 在 LpVice）：
+
+| 组 | tester 发出 | `gprc_delta` | MAC 收包率 | 位图唯一 seq | `non_eop` |
+|---|---:|---:|---:|---:|---:|
+| 9014 B | 165,965 | 162,880 | 98.1% | **255** | 900 |
+| 1514 B | 975,292 | 972,434 | 99.7% | **254** | 28,235 |
+| 64 B | 6,712,320（15 s 上限） | 6,707,499 | 99.9% | **256** | 1,867,130 |
+
+`mpc=rnbc=0`，MAC 侧并没有“接包率逐步下降”；真正异常的是
+**位图唯一 seq 恰好卡在 RX ring 深度 256**，其余全部 `duplicate`。
+
+根因：e1000e `rx_extended` 是 read/wb 共用 16 B：
+
+```
+read: buffer_addr(0..7) | reserved(8..15)
+wb  : mrq/rss(0..7)     | status/error(8..15)
+```
+
+硬件写回把 offset 0..7 覆盖成 mrq/rss。`rx_drain` 只清 DD、没重填
+`buffer_addr`，所以第二圈起硬件把写回字段当地址用，帧落到错误位置/旧
+缓冲；软件读到的多是第一圈 256 个旧帧，于是 seq 重复、`non_eop`/`bad_len`
+随包速上升。
+
+修复（R2c 补丁）：`rx_drain` 处理完一个描述符后、清 DD 之前，
+`d->read.buffer_addr = buf_pa + idx * buf_bytes`；只写 offset 0..7，
+不碰与 `wb.status_error` 重叠的 `reserved`；RDT 门铃前加 release fence。
+
+QEMU e1000e 验证（1514 B × 1000，刻意绕环 >4 圈）：
+
+```
+done expected=1000 received=1000 missing=0 duplicate=0 bad_len=0 hdr_mismatch=0
+stats drained=1000 consumed=1000 enqueued=1000 dropped=0 non_eop=0 irqs=294
+rx_hw gprc_delta=1000 mpc_delta=0 rnbc_delta=0
+```
+
+修复前同一路径会卡在 255 个唯一 seq。**实机三组压测需要在修复后重跑**，
+不能用上面那张表下最终结论。

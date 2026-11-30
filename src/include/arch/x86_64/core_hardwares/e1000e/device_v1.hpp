@@ -650,9 +650,10 @@ public:
 
     // ── D1：SpDB 槽环（CPU 内存，非 DMA）────────────────────────────
     //
-    // 拷贝模型（D1 draft §0.1）：RX ring 的 `buffer_addr` 恒定，ISR 把
-    // SpDB 帧从 RX 缓冲**拷进**这里，然后立刻交还描述符。因此槽满只丢
-    // SpDB 槽，不影响 RDT 前进（交还与丢弃解耦）。
+    // 拷贝模型（D1 draft §0.1）：每个 RX 描述符的缓冲地址**值**恒定，但
+    // 描述符里的 `buffer_addr` 字段会被硬件写回覆盖，`rx_drain` 交还前
+    // 必须重填。ISR 把 SpDB 帧从 RX 缓冲**拷进**这里，然后立刻交还描述符。
+    // 因此槽满只丢 SpDB 槽，不影响 RDT 前进（交还与丢弃解耦）。
     //
     // 生产者 = ISR（`rx_drain`），消费者 = rx_d1 作业线程；SPSC。
     // 两套数组分开：`meta[]`（长度）+ `buf[]`（depth × stride）。
@@ -746,7 +747,8 @@ public:
      *
      * 顺序（与 `tx_setup()` 同构，缺一不可）：
      *   1. 分配描述符环（256 × 16 = 4 KiB）与缓冲（256 × buf_bytes）；
-     *   2. 填每条描述符的 `buffer_addr`（测试期内恒定，之后只动 RDT）；
+     *   2. 填每条描述符的 `buffer_addr`（地址值恒定；每次硬件写回后由
+     *      `rx_drain` 重填，否则硬件会拿 wb 字段当地址）；
      *   3. `RCTL` 读-改-写落配置（**不含 EN**）→ `RFCTL.EXTEN` →
      *      `RDTR/RADV = 0`、`RXCSUM = 0`；
      *   4. `RDBAL/RDBAH/RDLEN/RDH=0/RDT=255`；
@@ -882,7 +884,8 @@ private:
      *
      * 与 TX 的关键差别：**没有 handle / 没有等待者 / 没有位图**。
      * 描述符按顺序完成、按顺序交还，`next_to_clean` 就是唯一的游标；
-     * `buffer_addr` 在测试期内恒定（ISR 拷贝模型的直接推论，草案 §2.1）。
+     * `buffer_addr` 的**值**恒定，但描述符字段每次硬件写回后都要重填
+     * （ISR 拷贝模型不改变这一点；草案 §2.1 已修正）。
      */
     struct alignas(64) RX_complex_t {
         phyaddr_t                  ring_pa;  ///< 描述符环物理基址（RDBAL/RDBAH）

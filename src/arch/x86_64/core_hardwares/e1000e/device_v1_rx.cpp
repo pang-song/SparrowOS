@@ -305,8 +305,10 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes,
     rx_.buf_bytes     = buf_bytes;
     rx_.next_to_clean = 0;
 
-    // 描述符只写读方向字段。`buffer_addr` 在测试期内恒定：拷贝模型里
-    // 收包方把帧拷出去后立刻交还描述符，地址永远不需要重填（草案 §2.1）。
+    // 描述符只写读方向字段。**地址值**恒定（每个描述符永远指向自己那块
+    // 缓冲），但 `buffer_addr` 字段本身每次硬件写回后都会被 wb.mrq/rss
+    // 覆盖，`rx_drain` 交还前必须重填；否则第二圈起硬件会用写回字段当
+    // 地址（压测里表现为唯一 seq 卡在 ring 深度）。
     for (uint16_t i = 0; i < rx_desc_count; ++i) {
         ring[i].read.buffer_addr =
             buf_pa + uint64_t(i) * uint64_t(buf_bytes);
@@ -495,6 +497,21 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
             }
         }
 
+        // 交还前必须把 `buffer_addr` 重新填回描述符。
+        //
+        // e1000e 的 rx_extended 描述符是 read/wb 共用 16 B：
+        //   read: buffer_addr(0..7) | reserved(8..15)
+        //   wb  : mrq/rss(0..7)    | status/error(8..15)
+        // 硬件写回会把 offset 0..7 覆盖成 mrq/rss；如果不再填回地址，
+        // 下一圈描述符被复用时硬件就从写回字段里取“地址”，帧会写进
+        // 错误位置/旧缓冲。表现正是压测里唯一 seq 卡在 RX ring 深度
+        // （255/254/256），而 gprc 仍然接近线速。
+        //
+        // 只写 buffer_addr，不碰 reserved：reserved 与 wb.status_error
+        // 重叠，清 reserved 会把刚读到的 status/length 一起擦掉。
+        d->read.buffer_addr =
+            rx_.buf_pa + uint64_t(idx) * uint64_t(rx_.buf_bytes);
+
         if (len >= rx_.buf_bytes) {
             // 满格：要么是被缓冲截断（16 K 档下的异常），要么是本轮缓冲
             // 本来就小于帧长（A/B 对照里 1024/4096 档的**预期**现象）。
@@ -533,6 +550,9 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
     // RDT 每轮写一次而不是每帧一次：全速小帧下 MMIO 写是主要开销，
     // 而环里还有 255 个槽兜着，晚几条不会掉包。
     if (drained != 0) {
+        // buffer_addr / status 的普通内存写必须先于 RDT 门铃可见；x86 存储
+        // 保序，但编译屏障保证编译器不把描述符写拖到 MMIO 之后。
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         write_reg(regs::RDT(0), static_cast<uint32_t>(last_cleaned));
         flush_mmio();
     }
