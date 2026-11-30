@@ -690,6 +690,9 @@ KURD_t rx_d1_body(void*)
     const long dgprc = (long)r.at_teardown.gprc - (long)r.at_setup.gprc;
     const long dmpc  = (long)r.at_teardown.mpc  - (long)r.at_setup.mpc;
     const long drnbc = (long)r.at_teardown.rnbc - (long)r.at_setup.rnbc;
+    const long dcrc  = (long)r.at_teardown.crcerrs - (long)r.at_setup.crcerrs;
+    const long drlec = (long)r.at_teardown.rlec    - (long)r.at_setup.rlec;
+    const long dalgn = (long)r.at_teardown.algnerrc - (long)r.at_setup.algnerrc;
 
     // 分两行：klog 有单行上限，合成一行会把 `dropped` 及之后的判据字段截掉
     // （QEMU 首跑实测：`... enqueued=64 dro`）。第一行只放退出/位图判据，
@@ -718,8 +721,9 @@ KURD_t rx_d1_body(void*)
              (unsigned long)st.cls_ipv6, (unsigned long)st.cls_spdb,
              (unsigned long)st.cls_other, (unsigned long)st.cls_vlan_seen);
     job_note(klog::level::INFO,
-             "[e1000e] rx_hw: gprc_delta=%ld mpc_delta=%ld rnbc_delta=%ld%s\n",
-             dgprc, dmpc, drnbc,
+             "[e1000e] rx_hw: gprc_delta=%ld mpc_delta=%ld rnbc_delta=%ld "
+             "crcerrs_delta=%ld rlec_delta=%ld algnerrc_delta=%ld%s\n",
+             dgprc, dmpc, drnbc, dcrc, drlec, dalgn,
              (dmpc == 0 && drnbc == 0) ? "" : " (FIFO/ring exhausted)");
     job_note(klog::level::INFO,
              "[e1000e] rx_ring: rdh=%u rdt=%u rdlen=0x%08x (teardown 前采样)\n",
