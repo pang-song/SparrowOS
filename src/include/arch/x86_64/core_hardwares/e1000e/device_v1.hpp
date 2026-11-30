@@ -557,22 +557,14 @@ public:
     static constexpr uint32_t rx_buffer_bytes_min = 1024;
     static constexpr uint32_t rx_buffer_bytes_max = 16384;
 
-    /// R0 的取样容量：只留前 N 条完成的描述符给 kshell 逐条打印（有界输出）。
-    ///
-    /// 8 → 4（D0b1）：每样本现在打 6 行（1 头 + 4 行 hdr + 1 行 tail），
-    /// 8 个样本就把作业日志的静态环挤爆了 —— 实机上 `rx: done ... frames=`
-    /// 那一行被挤掉，判据反而丢了。4 个样本足够。
-    static constexpr uint32_t rx_sample_capacity = 4;
-
     enum class rx_state_t : uint8_t {
         off = 0,   ///< 环未建立（或已拆除）：RCTL.EN=0
-        ready,     ///< 环已建立、RCTL.EN=1，可由 `rx_service()` 排空
+        ready,     ///< 环已建立、RCTL.EN=1，由 ISR 排空
     };
 
     /// RX 侧计数。与 `stats_t`（TX）分开：两者的写者/生命周期不同，
     /// 混在一张表里会让 `status` 的字段顺序随功能漂移。
     struct rx_stats_t {
-        uint64_t polls;          ///< `rx_service()` 调用次数（含空轮）
         uint64_t frames;         ///< 完成并被交还的描述符数
         uint64_t bytes;          ///< 累计 L2 长度（不含 FCS）
         uint64_t non_eop;        ///< `EOP=0`：只可能是配置错或帧 > 16 K
@@ -595,24 +587,6 @@ public:
         uint64_t sink_delivered;        ///< 成功交给某 sink 的帧数
         uint64_t sink_woke;             ///< sink 报告唤醒了消费者的次数
         uint64_t unhandled[5];          ///< 无 sink 的类别计数（other 也在内）
-    };
-
-    /// R0 的单帧取样（只拷头 16 B：判「数据是不是这一帧」够用）。
-    struct rx_sample_t {
-        uint16_t desc_idx;
-        uint16_t length;
-        uint32_t status_error;
-        /// 帧前 64 B（长度不足 64 时余下为 0）。
-        ///
-        /// 16 B 只能在 D0 早期判「有没有帧」；D0b1 要判的是**字节对不对**，
-        /// 16 B 刚好只到 EtherType，看不到 payload 里的 `payload_len` / `seq`
-        /// 这些能自证的字段。62 B 的广播帧整帧都能装进 64 B。
-        uint8_t  hdr[64];
-        /// 帧尾 16 B（`length <= 64` 时与 hdr 重叠，打印时标出来）。
-        ///
-        /// 用来回答「少的字节在头还是在尾」：D0b1 实机发现每帧比线上短 2 B，
-        /// 只看头部无法判断是尾部被截还是中间被插入/吞掉。
-        uint8_t  tail[16];
     };
 
     /// 硬件统计快照（`R/clr` 寄存器只能靠前后两读做差，不能写清）。
@@ -697,102 +671,19 @@ public:
     // 注册/注销是 v1 单设备的自由函数，见文件末尾。
 
 
-    // ── D1：SpDB 槽环（CPU 内存，非 DMA）────────────────────────────
-    //
-    // 拷贝模型（D1 draft §0.1）：每个 RX 描述符的缓冲地址**值**恒定，但
-    // 描述符里的 `buffer_addr` 字段会被硬件写回覆盖，`rx_drain` 交还前
-    // 必须重填。ISR 把 SpDB 帧从 RX 缓冲**拷进**这里，然后立刻交还描述符。
-    // 因此槽满只丢 SpDB 槽，不影响 RDT 前进（交还与丢弃解耦）。
-    //
-    // 生产者 = ISR（`rx_drain`），消费者 = rx_d1 作业线程；SPSC。
-    // 两套数组分开：`meta[]`（长度）+ `buf[]`（depth × stride）。
-    static constexpr uint32_t rx_slot_depth  = 1024;
-    static constexpr uint32_t rx_slot_stride = 16384;   // 每槽 16 KiB
-
-    struct rx_slot_meta_t {
-        uint16_t len;
-        uint16_t pad;
-    };
-
-    struct rx_slot_ring_t {
-        rx_slot_meta_t* meta;
-        uint8_t*        buf;
-        phyaddr_t       buf_pa;     ///< 只为自证/日志，不用于 DMA
-        uint32_t        depth;
-        uint32_t        stride;
-        uint64_t        head;       ///< 生产者（ISR）写；消费者只读
-        uint64_t        tail;       ///< 消费者写；生产者只读
-        uint64_t        enqueued;   ///< 成功进槽的帧数
-        uint64_t        consumed;   ///< 消费者取走的槽数
-        uint64_t        dropped;    ///< 槽满：丢最新
-        uint64_t        oversize_for_slot; ///< len > stride，放不进槽
-        uint64_t        wait_calls; ///< D2：rx_slot_wait 真正落槽的次数
-        uint64_t        wait_wakes; ///< D2：从 block 返回的次数
-        uint64_t        wake_calls; ///< D2：ISR 取走等待者的次数
-        uint64_t        wake_safety;///< D2：安全网补唤醒的次数（应为 0 或极少）
-        /**
-         * D2 单消费者等待槽（`block_if_equal_slot` 的 task**）。
-         * D1 恒 nullptr（睡眠轮询，不注册）；D2 由 `rx_slot_wait()` 落槽，
-         * ISR 在 **同一把 `lock`** 下取走并置空，出锁后 `bq_flush_pending`。
-         * 单消费者 = 只有一个 task* 槽；第二个等待者落进来会触发 trap 内 panic。
-         */
-        task*           consumer;
-        spinlock_cpp_t  lock;       ///< 叶锁：槽内容 + head/tail + 计数 + consumer
-    };
-
-    /// 消费者单次取槽的视图：只拷最少需要的头部字节（D1 只判 SpDB 头 + seq）。
-    struct rx_slot_view_t {
-        uint16_t len;
-        uint8_t  hdr[32];           ///< 帧前 32 B（足够覆盖 14 + 12 + 4）
-    };
-
-    /// 一趟 arm 的输入（命令层只做范围校验，硬件/内存检查在这里）。
-    struct rx_arm_params_t {
-        uint32_t buf_bytes;         ///< RX 描述符缓冲（1024..16384）
-        uint32_t limit;             ///< 期望帧数 1..64M
-        uint16_t expected_len;      ///< 期望 L2 长度 60..9014
-    };
-
     /**
-     * D1 arm：建 RX 环（`rx_setup`）→ 分配槽环/位图 → 最后把 RX 原因位 OR
-     * 进 `ims_armed_` 并写 IMS。任一步失败都按测试失败上报，不退化成小环。
+     * 正式 RX：`online` 内建环并常开，`offline` 内停环。
      *
-     * 归属：**D1/D2 实验期临时逻辑**，`online` 不调用；收编后再转正。
-     * 调用方必须是作业线程（允许分配内存与睡眠）。
-     */
-    loc_code_t rx_arm(const rx_arm_params_t& p);
-
-    /**
-     * D1 disarm：停 RCTL.EN → 锁内清 RX 掩码并 IMC → 有界等 in-flight ISR
-     * → 10 ms 等在飞 DMA → 摘槽环指针 → `rx_teardown()` → 释放槽环/位图。
-     * 幂等；未 arm 时返回 0。
-     */
-    loc_code_t rx_disarm();
-
-    /// 消费者取下一槽；false = 空。锁内只拷 ≤32 B，不拷整帧。
-    bool rx_slot_take(rx_slot_view_t* out);
-
-    /**
-     * D2：消费者在槽环上阻塞，直到 `head != tail` 或被 ISR 唤醒。
+     * `rx_start`：建 RX 环（`rx_setup`）→ 最后把 RX 原因位 OR 进
+     * `ims_armed_` 并写 IMS。调用方必须是允许分配内存与睡眠的上下文
+     * （probe 作业线程）。已 ready 时幂等返回 0。
      *
-     * 单消费者契约：本对象只有一个 `consumer` 槽；只有同一个作业线程允许
-     * 调用本函数。谓词是 `head == tail`（空环），由 `rx_slots_.lock` 保护，
-     * `block_if_equal_slot` 在锁内完成「判谓词 → 落槽」。
-     *
-     * **没有超时出口**（设计方 2026-11-30 拍板：D2 只靠 ISR 唤醒）。
-     * 对端少发 / 停发时本函数会永久阻塞，作业保持 pending，只能靠外部
-     * 复位收场；`window_ms` 只在每次被唤醒后检查一次（软 deadline）。
+     * `rx_stop`：停 `RCTL.EN` → 锁内清 RX 掩码并 IMC → 有界等 in-flight
+     * ISR → 10 ms 等在飞 DMA → 调用各 sink 的 `quiesce` → `rx_teardown`。
+     * 幂等；未 ready 时返回 0。
      */
-    void rx_slot_wait();
-
-    /// 位图置位：0 = 新到达，1 = 重复，-1 = seq 越界（不索引位图）。
-    int rx_bitmap_mark(uint32_t seq);
-    uint32_t rx_received() const { return rx_received_; }
-    uint32_t rx_duplicate() const { return rx_duplicate_; }
-    uint32_t rx_limit() const { return rx_limit_; }
-    uint32_t rx_bitmap_bytes() const { return rx_bitmap_bytes_; }
-    const uint8_t* rx_bitmap() const { return rx_bitmap_; }
-    const rx_slot_ring_t& rx_slots() const { return rx_slots_; }
+    loc_code_t rx_start(uint32_t buf_bytes = rx_default_buffer_bytes);
+    loc_code_t rx_stop();
 
     /**
      * 把 MAC 地址写进 RAR0（`e1000e_init_rx_addrs()` 的 RAR[0] 那一格）。
@@ -830,45 +721,18 @@ public:
      * 任一步失败：停 EN、零化环寄存器、释放两块内存、`rx_state_t::off`，
      * 返回 `SRC_LOC()`；**不允许**留下「半边建立」的环给下一次猜。
      */
-    loc_code_t rx_setup(uint32_t buf_bytes = rx_default_buffer_bytes,
-                        bool capture_bad_packets = false);
+    loc_code_t rx_setup(uint32_t buf_bytes = rx_default_buffer_bytes);
 
-    /**
-     * `rx_setup(..., capture_bad_packets=true)` —— **D0b1 取证专用**。
-     *
-     * 语义：清 `RCTL.SECRC`、置 `RCTL.SBP`，让 CRC 坏 / 长度坏 / runt 的帧
-     * 照样进描述符环。这样 `rx_sample[]`（length + status + 前 16 B）才能
-     * 把「坏在哪」变成可读的字节，而不是只有一个 `crcerrs` 计数。
-     *
-     * 它不是产品路径：产品路径 SECRC=1 + SBP=0，且**不依赖硬件丢坏帧**。
-     * `SECRC` 只剥 FCS；坏帧（CE/SE/SEQ/CXE/RXE）由 `rx_drain` 的
-     * `kRxFrameErrMask` 检查在入槽前丢弃，只记 `bad_frame`。所以这里是
-     * 显式参数而不是隐藏开关，调用点（`e1000e rxbad`）也写明用途。
-     */
     /// 拆 RX 环（幂等）：停 EN → 等 10 ms（在飞 DMA 落地）→ 零化环寄存器并
-    /// 回读 → 失引后释放缓冲/环 → `off`。`offline()` 会调用。
+    /// 回读 → 失引后释放缓冲/环 → `off`。`rx_stop()` / `offline()` 会调用。
     loc_code_t rx_teardown();
 
     /**
-     * 排空 RX 环，最多 `max_frames` 条（0 表示按环深为上限）。
+     * 扫环主体（ISR 专用）：扫 DD → 帧级校验 → 14 B 分类 → sink 投递
+     * → 清 DD → 推 `RDT`。
      *
-     * 每条：`DD` 就绪 → 编译器屏障 → 读 `length/status_error` → 记账/取样 →
-     * 清 `DD` → 游标前进。`RDT` **每轮写一次**（不是每帧一次）：MMIO 写在全速
-     * 小帧下是主要开销，而环里还有 255 个空位兜着。
-     *
-     * 返回本次交还的描述符数。非 ISR 上下文（R0 是测试线程轮询）。
-     */
-    uint32_t rx_service(uint32_t max_frames);
-
-    /**
-     * 扫环主体（R2b 从 `rx_service()` 拆出）。ISR 与轮询入口共用同一份：
-     * 扫 DD → 帧级校验 → 14 B 分类计数 → 清 DD → 推 `RDT`。
-     *
-     * 调用上下文由调用方保证：D0 是作业线程；R2c 起是 ISR（IF=0）。
-     * 槽环发布（拷贝）也在 R2c 接进本函数，两跳之间它只做计数。
-     *
-     * `woke_out`（D2）：若本次 drain 从槽环取走了一个阻塞的消费者并成功
-     * `bq_flush_pending`，置 true；ISR 据此返回调度 token。
+     * `woke_out`：若任一 sink 报告唤醒了消费者，置 true；ISR 据此返回
+     * 调度 token。
      */
     uint32_t rx_drain(uint32_t max_frames, bool* woke_out = nullptr);
 
@@ -876,8 +740,6 @@ public:
     rx_state_t rx_state() const { return rx_.state; }
     const rx_stats_t& rx_stats() const { return rx_stats_; }
     const rx_report_t& rx_report() const { return rx_report_; }
-    const rx_sample_t* rx_samples() const { return rx_samples_; }
-    uint32_t rx_sample_count() const { return rx_sample_count_; }
 
 private:
     // ── 环与槽位 ─────────────────────────────────────────────────
@@ -1175,31 +1037,18 @@ private:
     TX_complex_t TX;
     stats_t      stats_;
 
-    // ── RX（R0：纯轮询取证 / D1：ISR + 槽环）────────────────────────
+    // ── RX（正式：ISR + sink 分发）────────────────────────────────
     RX_complex_t   rx_;
     rx_stats_t     rx_stats_;
     rx_report_t    rx_report_;
 
-    // ── D1 槽环 / 位图 / 掩码锁（临时归属，见 public 注释）──────────
-    rx_slot_ring_t rx_slots_;
-    phyaddr_t      rx_slots_meta_pa_;    ///< meta 数组物理基址（释放用）
-    uint64_t       rx_slots_meta_bytes_;
-    uint64_t       rx_slots_buf_bytes_;
-    phyaddr_t      rx_bitmap_pa_;
-    uint8_t*       rx_bitmap_;        ///< ceil(limit/8)，arm 时分配、disarm 释放
-    uint32_t       rx_bitmap_bytes_;
-    uint32_t       rx_limit_;         ///< 本轮期望帧数（0 = 未 arm）
-    uint32_t       rx_received_;      ///< popcount 的增量维护（消费者单写者）
-    uint32_t       rx_duplicate_;     ///< 重复 seq 计数
-    /// 保护 `ims_armed_` 与 IMS 写：ISR 出口 / arm / disarm 共用。
-    /// **D1/D2 临时**；收编 online 后转正。叶锁，不与 TX_lock / 槽环锁嵌套。
+    /// 保护 `ims_armed_` 与 IMS 写：ISR 出口 / rx_start / rx_stop 共用。
+    /// 叶锁，不与 TX_lock / sink 内部锁嵌套。
     spinlock_cpp_t rx_mask_lock_;
-    rx_sample_t    rx_samples_[rx_sample_capacity];
     /// 见 `set_jumbo_phy()` / `set_jumbo_phy_mask()`：只在本次 online 的
     /// `phy_bringup()` 里生效。默认 0 = 整块不跑 —— H4 enable 分支在本机
     /// 硅片上会把 RX 弄坏（实机 A/B 证据）。
     uint32_t       jumbo_phy_mask_ = 0;
-    uint32_t       rx_sample_count_;   ///< 已填的取样条数（≤ 容量）
 };
 
 /**

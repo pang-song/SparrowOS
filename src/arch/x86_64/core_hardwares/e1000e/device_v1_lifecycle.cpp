@@ -137,7 +137,7 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
     }
     __builtin_memset(&stats_, 0, sizeof stats_);
 
-    // RX（R0）：环未建立。字段逐个置值，不 memset 结构体本身（含指针语义）。
+    // RX：环未建立。字段逐个置值，不 memset 结构体本身（含指针语义）。
     rx_.ring_pa = 0;
     rx_.ring = nullptr;
     rx_.buf_pa = 0;
@@ -148,31 +148,6 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
     __builtin_memset(&rx_stats_, 0, sizeof rx_stats_);
     rx_stats_.min_len = ~0u;          // 「还没见过帧」的哨兵
     __builtin_memset(&rx_report_, 0, sizeof rx_report_);
-    __builtin_memset(rx_samples_, 0, sizeof rx_samples_);
-    rx_sample_count_ = 0;
-
-    // D1 槽环：只置指针/游标/计数，锁由 spinlock_cpp_t 的 constexpr 构造负责。
-    // 真正内存由 rx_arm() 分配；这里保持「未发布」状态。
-    rx_slots_.meta = nullptr;
-    rx_slots_.buf = nullptr;
-    rx_slots_.buf_pa = 0;
-    rx_slots_.depth = rx_slot_depth;
-    rx_slots_.stride = rx_slot_stride;
-    rx_slots_.head = 0;
-    rx_slots_.tail = 0;
-    rx_slots_.enqueued = 0;
-    rx_slots_.consumed = 0;
-    rx_slots_.dropped = 0;
-    rx_slots_.oversize_for_slot = 0;
-    rx_slots_meta_pa_ = 0;
-    rx_slots_meta_bytes_ = 0;
-    rx_slots_buf_bytes_ = 0;
-    rx_bitmap_pa_ = 0;
-    rx_bitmap_ = nullptr;
-    rx_bitmap_bytes_ = 0;
-    rx_limit_ = 0;
-    rx_received_ = 0;
-    rx_duplicate_ = 0;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -528,7 +503,15 @@ loc_code_t e1000e_device_v1_t::probe()
         return SRC_LOC();
     }
 
+    // 正式 RX：online 内建环并常开。失败时把 TX/中断一起拆掉，
+    // 不留「TCTL.EN=1、RCTL.EN=0」的半上线状态。
     phase_ = phase_t::tx_ready;
+    if (rx_start() != 0) {
+        phase_ = phase_t::failed;
+        isr_teardown();
+        tx_teardown();
+        return SRC_LOC();
+    }
     return 0;
 }
 
@@ -549,10 +532,8 @@ loc_code_t e1000e_device_v1_t::offline()
     if (phase_ == phase_t::located)
         return 0;
 
-    // RX 环先拆：它依赖 tx_ready 与 BAR 映射。R0 阶段没有中断要等，
-    // R2 接入中断后这里要先摘 RX 的 IMS 位再等 in-flight（草案 §4.3）。
-    if (rx_.state == rx_state_t::ready)
-        (void)rx_teardown();
+    // RX 先拆：停 DMA → 摘 RX IMS 位 → 等 in-flight → sink quiesce → 拆环。
+    (void)rx_stop();
 
     // 先断中断，再拆环：ISR 是唯一会碰环的异步上下文。
     isr_teardown();

@@ -2,7 +2,7 @@
  * e1000e_kshell_commands.cpp — kshell `e1000e` 命令面：模块总述 + 顶层分发
  *
  * 本文件只留「总述 + 分发 + 命令表 + 注册」。子命令实现按职责拆到同目录的
- * e1000e_kshell_{job,support,online,tx,hello,burst,rx,diag}.cpp，共享声明在
+ * e1000e_kshell_{job,support,online,tx,hello,burst,diag}.cpp，共享声明在
  * e1000e_kshell_internal.hpp（拆分是纯移动，正文与格式串逐字未改）。
  *
  * 本文件只做编排与输出，不含任何寄存器时序（时序归 device_v1_*.cpp）。
@@ -23,12 +23,6 @@
  *                         每轮等 DD 并打一条 `tx_hello` 契约行（默认 3，上限 8）
  *   e1000e burst <len> <n>  H3.1：TX 压测（默认 64B / 1000 帧，n 上限 4096），
  *                         块大小由现场 `tx_free_slots()` 决定，逐块等 DD
- *   e1000e rx [ms] [buf]  R0 / D0：建单描述符 RX 环并轮询 ms 毫秒，
- *                         打印 RCTL 回读、每帧 length/status、前 16 B 取样
- *                         （ms 默认 3000、上限 60000；buf 默认 16384，
- *                         可选 1024/2048/4096/8192/16384 —— buf 是 D0 的
- *                         自变量，用来把「尺寸编码没生效」与「巨帧 workaround
- *                         没做」分开；不开中断、不建槽环）
  *   e1000e status         phase / 设备 ID / link 观测 / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
  *
@@ -50,10 +44,9 @@
  * （R0.5 补了只读的 `e1000e nvm <word> [count]`：PHY 平台配置的取证需要
  *  逐字节对账 NVM，它不写任何持久状态，风险与 `phyrd` 同级。）
  *
- * R0（2026-11-29）起补上**轮询式** RX：`e1000e rx <ms>` 只建环、排空、
- * 拆环，不接中断、不建 SpDB 槽环。它的唯一目的是 D0 —— 证明
- * `RCTL.BSEX=1 + SZ_16384` 在目标硬件上真能收整帧（草案 §9.1）。
- * 中断面与槽环从 R2 起接入，届时 `rx_service()` 改由 ISR 调用。
+ * 正式 RX（2026-12-01）：`online` 内建环并常开，ISR 分类后交给
+ * `src/net/spdb/` 等协议前端注册的 sink；kshell 的 rx/rx_d1/rx_d2/rxbad
+ * 脚手架已删除。
  * H1 起 `status` 会打印 link 观测（BMSR + STATUS），但 link **不参与**
  * online 的成败判断。
  *
@@ -79,9 +72,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
                   "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
                   "phyrd <page> <reg> | phywr <page> <reg> <value> | "
                   "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-                  "burst <len> <n> | rx [ms] [buf] | "
-                  "rx_d1|rx_d2 <limit> <len> <tester_mac> [window_ms] | "
-                  "status | jobs | regs\n");
+                  "burst <len> <n> | status | jobs | regs\n");
         return fail();
     }
 
@@ -105,14 +96,6 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_hello(line, out);
     if (tok_is(line->tokens[1], "burst"))
         return do_burst(line, out);
-    if (tok_is(line->tokens[1], "rx"))
-        return do_rx(line, out);
-    if (tok_is(line->tokens[1], "rx_d1"))
-        return do_rx_d1(line, out);
-    if (tok_is(line->tokens[1], "rx_d2"))
-        return do_rx_d2(line, out);
-    if (tok_is(line->tokens[1], "rxbad"))
-        return do_rxbad(line, out);
     if (tok_is(line->tokens[1], "status"))
         return do_status(out);
     if (tok_is(line->tokens[1], "jobs"))
@@ -133,8 +116,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
               "(online / offline / phy / phyrd / phywr / phymod / tx / txhold / hello / "
-              "burst / rx / rx_d1 / rx_d2 / rxbad / status / jobs / regs / "
-              "nvm / emird)\n");
+              "burst / status / jobs / regs / nvm / emird)\n");
     return KURD_t{};
 }
 
@@ -144,9 +126,7 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
      "phymod <page> <reg> <or> <and> (DANGEROUS) | "
      "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-     "burst <len> <n> | rx [ms] [buf] | "
-     "rx_d1|rx_d2 <limit> <len> <tester_mac> [window_ms] | "
-     "rxbad [ms] [buf] | status | jobs | regs | "
+     "burst <len> <n> | status | jobs | regs | "
      "nvm <word> [count] | emird <emi_addr>",
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };

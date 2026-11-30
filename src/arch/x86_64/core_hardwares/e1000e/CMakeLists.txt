@@ -59,7 +59,6 @@ set(e1000e_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_tx.cpp       # tx / txhold
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_hello.cpp    # hello（25 B 契约帧）
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_burst.cpp    # burst（环回收压测）
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_rx.cpp       # rx（R0 / D0 裸轮询）
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_diag.cpp     # status / jobs / regs / phy*
 )
 

@@ -20,7 +20,6 @@
  *   e1000e_kshell_tx.cpp        tx / txhold（提交 → 等 DD，含 txhold 放行脚手架）
  *   e1000e_kshell_hello.cpp     hello（25 B 契约帧）
  *   e1000e_kshell_burst.cpp     burst（环回收压测，独立 DMA 区）
- *   e1000e_kshell_rx.cpp        rx（R0 / D0 裸轮询验证）
  *   e1000e_kshell_diag.cpp      status / jobs / regs / phy / phyrd / phywr
  *
  * 命名空间：所有定义都在 `e1000e_shell` 里（原来是匿名命名空间）。文件私有
@@ -49,7 +48,7 @@ extern e1000e_device_v1_t* g_dev;
 extern pcie_cfg::bdf_t     g_bdf;
 
 // ── 作业模型（定义在 job.cpp；状态机是单例，不许按命令拆）──────────
-enum class job_kind_t : uint8_t { none = 0, online, tx, txhold, hello, burst, rx, rx_d1, rx_d2 };
+enum class job_kind_t : uint8_t { none = 0, online, tx, txhold, hello, burst };
 enum class job_state_t : uint8_t { idle = 0, pending, done, failed };
 
 struct job_snapshot_t
@@ -134,9 +133,6 @@ KURD_t online_body(void*);
 KURD_t tx_body(void*);
 KURD_t hello_body(void*);
 KURD_t burst_body(void*);
-KURD_t rx_body(void*);
-KURD_t rx_d1_body(void*);
-KURD_t rx_d2_body(void*);
 
 // ── 子命令处理器（顶层分发表在 commands.cpp）───────────────────────
 KURD_t do_online(const line_t* line, exec_log_slice& out);
@@ -148,10 +144,6 @@ KURD_t do_phymod(const line_t* line, exec_log_slice& out);
 KURD_t do_tx(const line_t* line, exec_log_slice& out, bool hold_delivery);
 KURD_t do_hello(const line_t* line, exec_log_slice& out);
 KURD_t do_burst(const line_t* line, exec_log_slice& out);
-KURD_t do_rx(const line_t* line, exec_log_slice& out);
-KURD_t do_rxbad(const line_t* line, exec_log_slice& out);
-KURD_t do_rx_d1(const line_t* line, exec_log_slice& out);
-KURD_t do_rx_d2(const line_t* line, exec_log_slice& out);
 KURD_t do_status(exec_log_slice& out);
 KURD_t do_jobs(exec_log_slice& out);
 KURD_t do_nvm(const line_t* line, exec_log_slice& out);
