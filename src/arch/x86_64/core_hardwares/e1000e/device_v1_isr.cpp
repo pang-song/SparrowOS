@@ -258,13 +258,18 @@ uint64_t e1000e_device_v1_t::on_interrupt()
         //
         // `ims_armed_` 在 R2a 仍只由 isr_setup 写成 TXDW；RX 位的 OR 发生在
         // R2c 的 rx_arm()/rx_disarm()，两处都在同一把 rx_mask_lock 下改。
-        const uint32_t rx_armed = __atomic_load_n(&ims_armed_, __ATOMIC_RELAXED)
-                                  & kRxCauseMask;
+        uint32_t rx_armed = 0;
+        {
+            spinlock_interrupt_about_guard g(rx_mask_lock_);
+            rx_armed = ims_armed_ & kRxCauseMask;
+        }
         const uint32_t handled  = cbits::icr::TXDW | rx_armed;
 
         if ((icr & rx_armed) != 0) {
-            // R2b/R2c 会在这里接 rx_drain()。
             __atomic_add_fetch(&stats_.rx_irqs, 1ull, __ATOMIC_RELAXED);
+            // D1：扫环 → 分类 → 拷槽 → 推 RDT。槽环锁在 drain 内单独取，
+            // 出锁后才回到这里取掩码锁（两者不嵌套）。
+            (void)rx_drain(0);
         }
 
         const uint32_t unhandled = icr & ~(handled | cbits::icr::INT_ASSERTED);
@@ -277,10 +282,16 @@ uint64_t e1000e_device_v1_t::on_interrupt()
             ret |= TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
     }
 
-    // 上游若开着 CTRL_EXT.IAME，读 ICR 会把 IMS 整体掩掉；这里无条件重写
-    // 本对象的 arm 掩码（IMS 只置位，重复写是幂等的）。
-    if (ims_armed_ != 0)
-        write_reg(regs::IMS, ims_armed_);
+    // 上游若开着 CTRL_EXT.IAME，读 ICR 会把 IMS 整体掩掉；这里重写本对象的
+    // arm 掩码（IMS 只置位，重复写是幂等的）。
+    //
+    // 必须与 arm/disarm 的掩码修改同锁：否则 disarm 先 IMC、本出口后写回
+    // 旧掩码 → 环已释放在飞 → UAF（D1 draft §4.3 第 2 条）。
+    {
+        spinlock_interrupt_about_guard g(rx_mask_lock_);
+        if (ims_armed_ != 0)
+            write_reg(regs::IMS, ims_armed_);
+    }
 
     __atomic_sub_fetch(&isr_inflight_, 1u, __ATOMIC_ACQ_REL);
     return ret;

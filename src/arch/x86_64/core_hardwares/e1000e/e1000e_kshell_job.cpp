@@ -172,6 +172,7 @@ const char* job_kind_name(job_kind_t k)
     case job_kind_t::hello:  return "hello";
     case job_kind_t::burst:  return "burst";
     case job_kind_t::rx:     return "rx";
+    case job_kind_t::rx_d1:  return "rx_d1";
     default:                 return "none";
     }
 }

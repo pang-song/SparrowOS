@@ -32,6 +32,32 @@ namespace desc = e1000e_abi::desc;
 
 using e1000e_v1_detail::kDrainTimeoutUs;
 
+/// D1：按 arm 状态动态启用的 RX 原因位（与 device_v1_isr.cpp 同源同值）。
+constexpr uint32_t kRxCauseMask = cbits::icr::RXT0 | cbits::icr::RXDMT0;
+
+/// D1 位图预算上限：64 Mi 位 = 8 MiB 位图（D1 draft §0.1 第 5 条）。
+constexpr uint32_t kRxLimitMax = 64u * 1024u * 1024u;
+
+/// 一次分配一块页对齐内存；失败不留下半截指针。
+bool alloc_dma_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
+{
+    if (pa_out == nullptr || va_out == nullptr || bytes == 0)
+        return false;
+
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+    params.align_log2 = 12;
+    KURD_t kurd{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        bytes, params, page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd))
+        return false;
+
+    *pa_out = pa;
+    *va_out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    return true;
+}
+
 /// RX 侧的读屏障（对应 Linux `dma_rmb()`）。
 ///
 /// x86-64 是 load-load 强序（TSO）：设备用 DMA 写回的 `DD → length → 帧数据`
@@ -89,11 +115,15 @@ inline uint16_t ether_type_at(const uint8_t* frame, uint32_t off)
 /// `cls_vlan_seen`，再按偏移 16 的内层 EtherType 归类；内层不可读则记 other。
 /// 这里**不解析** SpDB 头，只按 EtherType 进桶；12 B 头与 seq 的语义在
 /// 消费者（rx_d1 作业）里做。
-void classify_frame(const uint8_t* frame, uint16_t len,
-                    e1000e_device_v1_t::rx_stats_t& s)
+enum class rx_class_t : uint8_t { other = 0, arp, ipv4, ipv6, spdb };
+
+rx_class_t classify_frame(const uint8_t* frame, uint16_t len,
+                          e1000e_device_v1_t::rx_stats_t& s)
 {
-    if (frame == nullptr || len < 14)
-        return;
+    if (frame == nullptr || len < 14) {
+        ++s.cls_other;
+        return rx_class_t::other;
+    }
 
     uint32_t off = 12;
     const uint16_t outer = ether_type_at(frame, off);
@@ -102,16 +132,16 @@ void classify_frame(const uint8_t* frame, uint16_t len,
         off += 4;
         if (len < off + 2) {
             ++s.cls_other;
-            return;
+            return rx_class_t::other;
         }
     }
 
     switch (ether_type_at(frame, off)) {
-    case 0x0806u: ++s.cls_arp;   return;
-    case 0x0800u: ++s.cls_ipv4;  return;
-    case 0x86DDu: ++s.cls_ipv6;  return;
-    case 0x88B5u: ++s.cls_spdb;  return;
-    default:      ++s.cls_other; return;
+    case 0x0806u: ++s.cls_arp;  return rx_class_t::arp;
+    case 0x0800u: ++s.cls_ipv4; return rx_class_t::ipv4;
+    case 0x86DDu: ++s.cls_ipv6; return rx_class_t::ipv6;
+    case 0x88B5u: ++s.cls_spdb; return rx_class_t::spdb;
+    default:      ++s.cls_other; return rx_class_t::other;
     }
 }
 
@@ -433,8 +463,37 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames)
         else
             good = true;
 
+        rx_class_t cls = rx_class_t::other;
         if (good)
-            classify_frame(frame, len, rx_stats_);
+            cls = classify_frame(frame, len, rx_stats_);
+
+        // D1：只有 SpDB 帧进槽环；其它分类只计数（D1 没有别的消费者）。
+        // `buf == nullptr` = 还没 arm（R2b 的 `e1000e rx` 轮询路径），
+        // 此时只分类，不发布。
+        if (good && cls == rx_class_t::spdb && rx_slots_.buf != nullptr) {
+            if (len > rx_slots_.stride) {
+                // 16 KiB 槽装不下（目前 kMaxL2=9014，正常不会发生）；
+                // 只记账，描述符照常交还。
+                spinlock_interrupt_about_guard g(rx_slots_.lock);
+                ++rx_slots_.oversize_for_slot;
+            } else {
+                spinlock_interrupt_about_guard g(rx_slots_.lock);
+                if (rx_slots_.head - rx_slots_.tail >= rx_slots_.depth) {
+                    // 槽满：丢**最新**，不影响 RDT。丢的是哪几个 seq 不可知，
+                    // 具体缺号由消费者的位图给出。
+                    ++rx_slots_.dropped;
+                } else {
+                    const uint32_t slot = rx_slots_.head % rx_slots_.depth;
+                    rx_slots_.meta[slot].len = len;
+                    // 两类数组之间不是连续内存，必须按 stride 定位槽缓冲。
+                    __builtin_memcpy(rx_slots_.buf +
+                                         static_cast<uint64_t>(slot) * rx_slots_.stride,
+                                     frame, len);
+                    ++rx_slots_.head;
+                    ++rx_slots_.enqueued;
+                }
+            }
+        }
 
         if (len >= rx_.buf_bytes) {
             // 满格：要么是被缓冲截断（16 K 档下的异常），要么是本轮缓冲
@@ -533,4 +592,216 @@ loc_code_t e1000e_device_v1_t::rx_teardown()
         (void)FreePagesAllocator::free(ring_pa, ring_bytes);
 
     return zeroed ? 0 : SRC_LOC();
+}
+
+// ════════════════════════════════════════════════════════════════
+// D1：arm / disarm / 槽环消费者 / 位图
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t e1000e_device_v1_t::rx_arm(const rx_arm_params_t& p)
+{
+    if (regs_ == nullptr || phase_ != phase_t::tx_ready)
+        return SRC_LOC();
+    if (rx_.state == rx_state_t::ready || rx_slots_.buf != nullptr)
+        return SRC_LOC();               // 已经 arm：不隐式重入
+    if (p.limit == 0 || p.limit > kRxLimitMax)
+        return SRC_LOC();
+    if (p.expected_len < 60 || p.expected_len > default_max_frame_bytes)
+        return SRC_LOC();
+    uint32_t size_bits = 0;
+    if (!rctl_size_bits(p.buf_bytes, &size_bits))
+        return SRC_LOC();
+    (void)size_bits;                    // 实际编码由 rx_setup 再算一次
+
+    const uint64_t meta_bytes =
+        uint64_t(rx_slot_depth) * sizeof(rx_slot_meta_t);
+    const uint64_t slot_bytes =
+        uint64_t(rx_slot_depth) * uint64_t(rx_slot_stride);
+    const uint32_t bitmap_bytes = (p.limit + 7u) / 8u;
+
+    phyaddr_t meta_pa = 0, slot_pa = 0, bitmap_pa = 0;
+    uint8_t* meta_va = nullptr;
+    uint8_t* slot_va = nullptr;
+    uint8_t* bitmap_va = nullptr;
+
+    // 16 MiB 连续块在目标机上还没证过（H4 只证过 2.2 MiB）。按 draft §7：
+    // 拿不到就按测试失败上报，**不**退化成小环。
+    if (!alloc_dma_region(meta_bytes, &meta_pa, &meta_va) ||
+        !alloc_dma_region(slot_bytes, &slot_pa, &slot_va) ||
+        !alloc_dma_region(bitmap_bytes, &bitmap_pa, &bitmap_va)) {
+        if (bitmap_pa != 0) (void)FreePagesAllocator::free(bitmap_pa, bitmap_bytes);
+        if (slot_pa != 0)   (void)FreePagesAllocator::free(slot_pa, slot_bytes);
+        if (meta_pa != 0)   (void)FreePagesAllocator::free(meta_pa, meta_bytes);
+        return SRC_LOC();
+    }
+
+    // 三块都是字节区：meta 是裸数组、slot 是 DMA 源拷贝、bitmap 是裸位图。
+    __builtin_memset(static_cast<void*>(meta_va), 0, meta_bytes);
+    __builtin_memset(static_cast<void*>(slot_va), 0, slot_bytes);
+    __builtin_memset(static_cast<void*>(bitmap_va), 0, bitmap_bytes);
+
+    rx_slots_.meta = reinterpret_cast<rx_slot_meta_t*>(meta_va);
+    rx_slots_.buf = slot_va;
+    rx_slots_.buf_pa = slot_pa;
+    rx_slots_.depth = rx_slot_depth;
+    rx_slots_.stride = rx_slot_stride;
+    rx_slots_.head = 0;
+    rx_slots_.tail = 0;
+    rx_slots_.enqueued = 0;
+    rx_slots_.consumed = 0;
+    rx_slots_.dropped = 0;
+    rx_slots_.oversize_for_slot = 0;
+
+    rx_slots_meta_pa_ = meta_pa;
+    rx_slots_meta_bytes_ = meta_bytes;
+    rx_slots_buf_bytes_ = slot_bytes;
+    rx_bitmap_pa_ = bitmap_pa;
+    rx_bitmap_ = bitmap_va;
+    rx_bitmap_bytes_ = bitmap_bytes;
+    rx_limit_ = p.limit;
+    rx_received_ = 0;
+    rx_duplicate_ = 0;
+
+    // 槽环与位图先发布，再开 RX：ISR 一旦起来就会往这里写。
+    const loc_code_t src = rx_setup(p.buf_bytes, false);
+    if (src != 0) {
+        rx_slots_.meta = nullptr;
+        rx_slots_.buf = nullptr;
+        rx_slots_.buf_pa = 0;
+        rx_slots_meta_pa_ = 0;
+        rx_slots_meta_bytes_ = 0;
+        rx_slots_buf_bytes_ = 0;
+        rx_bitmap_pa_ = 0;
+        rx_bitmap_ = nullptr;
+        rx_bitmap_bytes_ = 0;
+        rx_limit_ = 0;
+        (void)FreePagesAllocator::free(bitmap_pa, bitmap_bytes);
+        (void)FreePagesAllocator::free(slot_pa, slot_bytes);
+        (void)FreePagesAllocator::free(meta_pa, meta_bytes);
+        return src;
+    }
+
+    // 最后一步才把 RX 原因位 OR 进唯一真值源，并写 IMS。与 ISR 出口同锁。
+    {
+        spinlock_interrupt_about_guard g(rx_mask_lock_);
+        ims_armed_ |= kRxCauseMask;
+        write_reg(regs::IMS, ims_armed_);
+    }
+    flush_mmio();
+    return 0;
+}
+
+loc_code_t e1000e_device_v1_t::rx_disarm()
+{
+    if (regs_ == nullptr)
+        return 0;
+
+    const bool was_ready = rx_.state == rx_state_t::ready;
+    if (!was_ready && rx_slots_.buf == nullptr &&
+        (ims_armed_ & kRxCauseMask) == 0)
+        return 0;                       // 从未 arm：幂等成功
+
+    // ① 先停新 DMA；后续 ISR 只会处理已经完成的描述符。
+    write_reg(regs::RCTL, read_reg(regs::RCTL) & ~cbits::rctl::EN);
+    flush_mmio();
+
+    // ② 锁内清 RX 掩码并 IMC（按位清，不动 TXDW）。ISR 出口用同一把锁，
+    //    所以它不可能在本函数之后把旧掩码写回去。
+    {
+        spinlock_interrupt_about_guard g(rx_mask_lock_);
+        ims_armed_ &= ~kRxCauseMask;
+        if (ims_armed_ != 0)
+            write_reg(regs::IMS, ims_armed_);
+        write_reg(regs::IMC, kRxCauseMask);
+    }
+    flush_mmio();
+
+    // ③ 等已经进入 ISR 的那一发退出：它会读槽环指针。
+    constexpr uint64_t kInflightTimeoutUs = 5'000;
+    const uint64_t deadline = ktime::get_microsecond_stamp() + kInflightTimeoutUs;
+    while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
+           ktime::get_microsecond_stamp() < deadline) {
+        ktime::microsecond_polling(10);
+    }
+
+    // ④ 给在飞 DMA 落地（Linux e1000e_down 的 10 ms 口径）。
+    ktime::microsecond_polling(kDrainTimeoutUs);
+
+    // ⑤ ISR 已停，摘槽环指针（消费者是本线程，此刻没有并发取槽）。
+    //    物理地址/大小来自 arm 时的记录，不从 VA 反推。
+    const phyaddr_t meta_pa = rx_slots_meta_pa_;
+    const uint64_t  meta_bytes = rx_slots_meta_bytes_;
+    const phyaddr_t slot_pa = rx_slots_.buf_pa;
+    const uint64_t  slot_bytes = rx_slots_buf_bytes_;
+    const phyaddr_t bitmap_pa = rx_bitmap_pa_;
+    const uint32_t  bitmap_bytes = rx_bitmap_bytes_;
+
+    {
+        spinlock_interrupt_about_guard g(rx_slots_.lock);
+        rx_slots_.buf = nullptr;
+        rx_slots_.meta = nullptr;
+    }
+
+    const loc_code_t trc = was_ready ? rx_teardown() : loc_code_t{};
+
+    // ⑥ 释放槽环与位图。size 必须与 alloc 时一致。
+    rx_slots_.buf_pa = 0;
+    rx_slots_meta_pa_ = 0;
+    rx_slots_meta_bytes_ = 0;
+    rx_slots_buf_bytes_ = 0;
+    rx_bitmap_pa_ = 0;
+    rx_bitmap_ = nullptr;
+    rx_bitmap_bytes_ = 0;
+    rx_limit_ = 0;
+
+    if (bitmap_pa != 0 && bitmap_bytes != 0)
+        (void)FreePagesAllocator::free(bitmap_pa, bitmap_bytes);
+    if (slot_pa != 0 && slot_bytes != 0)
+        (void)FreePagesAllocator::free(slot_pa, slot_bytes);
+    if (meta_pa != 0 && meta_bytes != 0)
+        (void)FreePagesAllocator::free(meta_pa, meta_bytes);
+
+    return trc;
+}
+
+bool e1000e_device_v1_t::rx_slot_take(rx_slot_view_t* out)
+{
+    if (out == nullptr || rx_slots_.buf == nullptr)
+        return false;
+
+    spinlock_interrupt_about_guard g(rx_slots_.lock);
+    if (rx_slots_.tail == rx_slots_.head)
+        return false;
+
+    const uint32_t slot = rx_slots_.tail % rx_slots_.depth;
+    const uint16_t len = rx_slots_.meta[slot].len;
+    out->len = len;
+
+    uint32_t copy = len;
+    if (copy > sizeof(out->hdr))
+        copy = sizeof(out->hdr);
+    const uint8_t* src = rx_slots_.buf +
+                         static_cast<uint64_t>(slot) * rx_slots_.stride;
+    for (uint32_t i = 0; i < copy; ++i)
+        out->hdr[i] = src[i];
+
+    ++rx_slots_.tail;
+    ++rx_slots_.consumed;
+    return true;
+}
+
+int e1000e_device_v1_t::rx_bitmap_mark(uint32_t seq)
+{
+    if (rx_bitmap_ == nullptr || seq >= rx_limit_)
+        return -1;
+
+    const uint32_t byte = seq >> 3;
+    const uint8_t mask = static_cast<uint8_t>(1u << (seq & 7u));
+    if ((rx_bitmap_[byte] & mask) != 0) {
+        ++rx_duplicate_;
+        return 1;
+    }
+    rx_bitmap_[byte] |= mask;
+    ++rx_received_;
+    return 0;
 }

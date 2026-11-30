@@ -648,6 +648,78 @@ public:
         rx_hw_stats_t at_teardown; ///< 拆环时的快照（delta 由 kshell 算）
     };
 
+    // ── D1：SpDB 槽环（CPU 内存，非 DMA）────────────────────────────
+    //
+    // 拷贝模型（D1 draft §0.1）：RX ring 的 `buffer_addr` 恒定，ISR 把
+    // SpDB 帧从 RX 缓冲**拷进**这里，然后立刻交还描述符。因此槽满只丢
+    // SpDB 槽，不影响 RDT 前进（交还与丢弃解耦）。
+    //
+    // 生产者 = ISR（`rx_drain`），消费者 = rx_d1 作业线程；SPSC。
+    // 两套数组分开：`meta[]`（长度）+ `buf[]`（depth × stride）。
+    static constexpr uint32_t rx_slot_depth  = 1024;
+    static constexpr uint32_t rx_slot_stride = 16384;   // 每槽 16 KiB
+
+    struct rx_slot_meta_t {
+        uint16_t len;
+        uint16_t pad;
+    };
+
+    struct rx_slot_ring_t {
+        rx_slot_meta_t* meta;
+        uint8_t*        buf;
+        phyaddr_t       buf_pa;     ///< 只为自证/日志，不用于 DMA
+        uint32_t        depth;
+        uint32_t        stride;
+        uint32_t        head;       ///< 生产者（ISR）写；消费者只读
+        uint32_t        tail;       ///< 消费者写；生产者只读
+        uint64_t        enqueued;   ///< 成功进槽的帧数
+        uint64_t        consumed;   ///< 消费者取走的槽数
+        uint64_t        dropped;    ///< 槽满：丢最新
+        uint64_t        oversize_for_slot; ///< len > stride，放不进槽
+        spinlock_cpp_t  lock;       ///< 叶锁：槽内容 + head/tail + 计数
+    };
+
+    /// 消费者单次取槽的视图：只拷最少需要的头部字节（D1 只判 SpDB 头 + seq）。
+    struct rx_slot_view_t {
+        uint16_t len;
+        uint8_t  hdr[32];           ///< 帧前 32 B（足够覆盖 14 + 12 + 4）
+    };
+
+    /// 一趟 arm 的输入（命令层只做范围校验，硬件/内存检查在这里）。
+    struct rx_arm_params_t {
+        uint32_t buf_bytes;         ///< RX 描述符缓冲（1024..16384）
+        uint32_t limit;             ///< 期望帧数 1..64M
+        uint16_t expected_len;      ///< 期望 L2 长度 60..9014
+    };
+
+    /**
+     * D1 arm：建 RX 环（`rx_setup`）→ 分配槽环/位图 → 最后把 RX 原因位 OR
+     * 进 `ims_armed_` 并写 IMS。任一步失败都按测试失败上报，不退化成小环。
+     *
+     * 归属：**D1/D2 实验期临时逻辑**，`online` 不调用；收编后再转正。
+     * 调用方必须是作业线程（允许分配内存与睡眠）。
+     */
+    loc_code_t rx_arm(const rx_arm_params_t& p);
+
+    /**
+     * D1 disarm：停 RCTL.EN → 锁内清 RX 掩码并 IMC → 有界等 in-flight ISR
+     * → 10 ms 等在飞 DMA → 摘槽环指针 → `rx_teardown()` → 释放槽环/位图。
+     * 幂等；未 arm 时返回 0。
+     */
+    loc_code_t rx_disarm();
+
+    /// 消费者取下一槽；false = 空。锁内只拷 ≤32 B，不拷整帧。
+    bool rx_slot_take(rx_slot_view_t* out);
+
+    /// 位图置位：0 = 新到达，1 = 重复，-1 = seq 越界（不索引位图）。
+    int rx_bitmap_mark(uint32_t seq);
+    uint32_t rx_received() const { return rx_received_; }
+    uint32_t rx_duplicate() const { return rx_duplicate_; }
+    uint32_t rx_limit() const { return rx_limit_; }
+    uint32_t rx_bitmap_bytes() const { return rx_bitmap_bytes_; }
+    const uint8_t* rx_bitmap() const { return rx_bitmap_; }
+    const rx_slot_ring_t& rx_slots() const { return rx_slots_; }
+
     /**
      * 把 MAC 地址写进 RAR0（`e1000e_init_rx_addrs()` 的 RAR[0] 那一格）。
      *
@@ -1022,10 +1094,25 @@ private:
     TX_complex_t TX;
     stats_t      stats_;
 
-    // ── RX（R0：纯轮询取证）────────────────────────────────────────
+    // ── RX（R0：纯轮询取证 / D1：ISR + 槽环）────────────────────────
     RX_complex_t   rx_;
     rx_stats_t     rx_stats_;
     rx_report_t    rx_report_;
+
+    // ── D1 槽环 / 位图 / 掩码锁（临时归属，见 public 注释）──────────
+    rx_slot_ring_t rx_slots_;
+    phyaddr_t      rx_slots_meta_pa_;    ///< meta 数组物理基址（释放用）
+    uint64_t       rx_slots_meta_bytes_;
+    uint64_t       rx_slots_buf_bytes_;
+    phyaddr_t      rx_bitmap_pa_;
+    uint8_t*       rx_bitmap_;        ///< ceil(limit/8)，arm 时分配、disarm 释放
+    uint32_t       rx_bitmap_bytes_;
+    uint32_t       rx_limit_;         ///< 本轮期望帧数（0 = 未 arm）
+    uint32_t       rx_received_;      ///< popcount 的增量维护（消费者单写者）
+    uint32_t       rx_duplicate_;     ///< 重复 seq 计数
+    /// 保护 `ims_armed_` 与 IMS 写：ISR 出口 / arm / disarm 共用。
+    /// **D1/D2 临时**；收编 online 后转正。叶锁，不与 TX_lock / 槽环锁嵌套。
+    spinlock_cpp_t rx_mask_lock_;
     rx_sample_t    rx_samples_[rx_sample_capacity];
     /// 见 `set_jumbo_phy()` / `set_jumbo_phy_mask()`：只在本次 online 的
     /// `phy_bringup()` 里生效。默认 0 = 整块不跑 —— H4 enable 分支在本机

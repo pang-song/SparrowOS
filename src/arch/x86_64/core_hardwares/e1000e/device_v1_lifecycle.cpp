@@ -150,6 +150,29 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
     __builtin_memset(&rx_report_, 0, sizeof rx_report_);
     __builtin_memset(rx_samples_, 0, sizeof rx_samples_);
     rx_sample_count_ = 0;
+
+    // D1 槽环：只置指针/游标/计数，锁由 spinlock_cpp_t 的 constexpr 构造负责。
+    // 真正内存由 rx_arm() 分配；这里保持「未发布」状态。
+    rx_slots_.meta = nullptr;
+    rx_slots_.buf = nullptr;
+    rx_slots_.buf_pa = 0;
+    rx_slots_.depth = rx_slot_depth;
+    rx_slots_.stride = rx_slot_stride;
+    rx_slots_.head = 0;
+    rx_slots_.tail = 0;
+    rx_slots_.enqueued = 0;
+    rx_slots_.consumed = 0;
+    rx_slots_.dropped = 0;
+    rx_slots_.oversize_for_slot = 0;
+    rx_slots_meta_pa_ = 0;
+    rx_slots_meta_bytes_ = 0;
+    rx_slots_buf_bytes_ = 0;
+    rx_bitmap_pa_ = 0;
+    rx_bitmap_ = nullptr;
+    rx_bitmap_bytes_ = 0;
+    rx_limit_ = 0;
+    rx_received_ = 0;
+    rx_duplicate_ = 0;
 }
 
 // ════════════════════════════════════════════════════════════════
