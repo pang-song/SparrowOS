@@ -7,7 +7,7 @@
  *   · 静态设备对象（placement new 的唯一落点）；
  *   · token / BDF 解析与 phase/link 名字（日志与参数校验共用）；
  *   · 无 BDF 自动定位（CI 82574L / 实体机 I219 共用一份脚本）；
- *   · tx / hello 共用的那块 DMA 帧缓冲（burst 有自己的一块，见 burst.cpp）。
+ *   · hello 使用的 DMA 帧缓冲。
  *
  * 模块总览与拆分地图见 `e1000e_kshell_internal.hpp`。
  */

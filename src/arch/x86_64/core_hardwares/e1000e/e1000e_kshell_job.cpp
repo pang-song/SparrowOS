@@ -50,7 +50,7 @@ struct job_slot_t
     job_kind_t  kind  = job_kind_t::none;
     uint32_t    id    = 0;
     uint64_t    rc    = 0;     // 0 = 成功；非 0 = 失败（loc_code_t）
-    uint32_t    len   = 0;     // tx / txhold 的参数
+    uint32_t    len   = 0;     // 作业参数（hello 等）
     uint32_t    n     = 0;
 };
 
@@ -167,10 +167,7 @@ const char* job_kind_name(job_kind_t k)
     switch (k)
     {
     case job_kind_t::online: return "online";
-    case job_kind_t::tx:     return "tx";
-    case job_kind_t::txhold: return "txhold";
     case job_kind_t::hello:  return "hello";
-    case job_kind_t::burst:  return "burst";
     default:                 return "none";
     }
 }

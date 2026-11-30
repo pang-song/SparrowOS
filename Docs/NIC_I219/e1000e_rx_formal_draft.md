@@ -184,3 +184,27 @@ void spdb_rx_wait();
 2. SpDB：槽环/等待者迁到 `src/net/spdb/`，注册 sink；D1/D2 命令改用它。
 3. online：`rx_start/rx_stop` 常开；删位图 / `limit` / `expected_len`。
 4. kshell：删测试命令、job kind、源文件；`phywr/phymod` 加宏门。
+
+---
+
+## 9. 落地记录（2026-12-01）
+
+| commit | 内容 |
+|---|---|
+| `400a9e7` | sink 注册表 + ISR 分发；`rx_disarm` 调 sink `quiesce`；status 增 rx 摘要 |
+| `fca4042` | `src/net/spdb/` 落地；D1/D2 命令改用 SpDB 槽环；seq 位图移到命令层 |
+| `57b7107` | `online` 内 `rx_start` 常开；删位图/limit/取样/`rx/rx_d1/rx_d2/rxbad` |
+| 本 commit | 删 `tx/txhold/burst`；`phywr/phymod` 宏门（默认关） |
+
+KVM（`-smp 4`）自证：
+
+- `rx_d2` 1000×1514：`received=1000`、`wait_blocks==wait_wakes=477`、
+  驱动 `sink=1000 woke=477`，旧 `rx_slot` 全 0；无 panic。
+- 正式版 `online` 后 `status` 显示 `rx: state=ready`；
+  `online→offline→online` 三次均 `rc=0`；`hello` DD 成功。
+- 默认命令表已无 `tx/txhold/burst/phywr/phymod`；
+  宏打开时构建通过，命令表恢复 `phywr/phymod`。
+
+SpDB 前端当前是「已编译、可 attach」的库：未来 `kshell_v2` 的
+`SPDB_NET` 前端或协议栈调用 `spdb_rx_start()` 后才注册 sink；未 attach
+时驱动把 0x88B5 计进 `unhandled[spdb]`，不崩、不误投。

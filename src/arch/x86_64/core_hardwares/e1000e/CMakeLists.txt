@@ -56,9 +56,7 @@ set(e1000e_kernel_layer_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_job.cpp      # 单设备单作业状态机 + 静态文本环
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_support.cpp  # 设备句柄 / 解析 / 自动定位 / 帧缓冲
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_online.cpp   # online / offline
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_tx.cpp       # tx / txhold
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_hello.cpp    # hello（25 B 契约帧）
-    ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_burst.cpp    # burst（环回收压测）
     ${CMAKE_CURRENT_SOURCE_DIR}/e1000e_kshell_diag.cpp     # status / jobs / regs / phy*
 )
 

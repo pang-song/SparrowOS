@@ -2,7 +2,7 @@
  * e1000e_kshell_commands.cpp — kshell `e1000e` 命令面：模块总述 + 顶层分发
  *
  * 本文件只留「总述 + 分发 + 命令表 + 注册」。子命令实现按职责拆到同目录的
- * e1000e_kshell_{job,support,online,tx,hello,burst,diag}.cpp，共享声明在
+ * e1000e_kshell_{job,support,online,hello,diag}.cpp，共享声明在
  * e1000e_kshell_internal.hpp（拆分是纯移动，正文与格式串逐字未改）。
  *
  * 本文件只做编排与输出，不含任何寄存器时序（时序归 device_v1_*.cpp）。
@@ -18,18 +18,15 @@
  *   e1000e phywr <page> <reg> <value>
  *                         H1：经 family profile 写一条 PHY 寄存器（DANGEROUS），
  *                         写完回读校验；没有 profile（I219）时明确报错
- *   e1000e tx <len> <n>   提交一批 n 帧（同一块 DMA 缓冲），tx_wait_on 轮询完成
  *   e1000e hello [cycles] H3：发 cycles 轮 25 B hello 帧（0x88b5 / "Hello,World"），
  *                         每轮等 DD 并打一条 `tx_hello` 契约行（默认 3，上限 8）
- *   e1000e burst <len> <n>  H3.1：TX 压测（默认 64B / 1000 帧，n 上限 4096），
- *                         块大小由现场 `tx_free_slots()` 决定，逐块等 DD
  *   e1000e status         phase / 设备 ID / link 观测 / TX 统计 / 关键寄存器
  *   e1000e regs           寄存器快照（诊断用，不做写操作）
  *
  * H1.5（2026-11-26）：**命令不再阻塞**。
  * ------------------------------------
- * 计划 §3 H1.5 的规则：命令处理函数里不允许任何无界等待。于是 `online` /
- * `tx` / `txhold` 改成**作业启动器**：命令只做参数校验 + 起一个 per-job
+ * 计划 §3 H1.5 的规则：命令处理函数里不允许任何无界等待。`online` 是作业
+ * 启动器：命令只做参数校验 + 起一个 per-job
  * kthread 就返回（打印 `job: start id=<n> kind=<x>`），执行体在 kthread 里跑
  * （`probe()` / `tx_wait_on()` 都是可能永久阻塞的）。`status` 收割作业日志并
  * 打印作业状态，`offline` / `phy*` 在作业 pending 时直接 BUSY。
@@ -60,6 +57,10 @@
 #include "log/printk.h"
 #include "shell/kshell_v2.h"
 
+// 写 PHY 的调试命令（phywr / phymod）默认**不进命令表**。
+// 需要时取消下一行注释、重新构建；只在这一个文件里开关。
+// #define E1000E_ENABLE_PHY_WRITE_CMDS
+
 namespace e1000e_shell {
 
 namespace {
@@ -69,10 +70,16 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
+#if defined(E1000E_ENABLE_PHY_WRITE_CMDS)
                   "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
                   "phyrd <page> <reg> | phywr <page> <reg> <value> | "
-                  "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-                  "burst <len> <n> | status | jobs | regs\n");
+                  "phymod <page> <reg> <or> <and> | hello [cycles] | "
+                  "status | jobs | regs\n");
+#else
+                  "[e1000e] usage: e1000e online [BDF] | offline | phy [BDF] | "
+                  "phyrd <page> <reg> | hello [cycles] | "
+                  "status | jobs | regs\n");
+#endif
         return fail();
     }
 
@@ -84,18 +91,14 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
         return do_phy(line, out);
     if (tok_is(line->tokens[1], "phyrd"))
         return do_phyrd(line, out);
+#if defined(E1000E_ENABLE_PHY_WRITE_CMDS)
     if (tok_is(line->tokens[1], "phywr"))
         return do_phywr(line, out);
     if (tok_is(line->tokens[1], "phymod"))
         return do_phymod(line, out);
-    if (tok_is(line->tokens[1], "tx"))
-        return do_tx(line, out, false);
-    if (tok_is(line->tokens[1], "txhold"))
-        return do_tx(line, out, true);
+#endif
     if (tok_is(line->tokens[1], "hello"))
         return do_hello(line, out);
-    if (tok_is(line->tokens[1], "burst"))
-        return do_burst(line, out);
     if (tok_is(line->tokens[1], "status"))
         return do_status(out);
     if (tok_is(line->tokens[1], "jobs"))
@@ -115,19 +118,29 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::ERROR,
               "[ERROR] e1000e: unknown subcommand "
-              "(online / offline / phy / phyrd / phywr / phymod / tx / txhold / hello / "
-              "burst / status / jobs / regs / nvm / emird)\n");
+#if defined(E1000E_ENABLE_PHY_WRITE_CMDS)
+              "(online / offline / phy / phyrd / phywr / phymod / hello / "
+              "status / jobs / regs / nvm / emird)\n");
+#else
+              "(online / offline / phy / phyrd / hello / "
+              "status / jobs / regs / nvm / emird)\n");
+#endif
     return KURD_t{};
 }
 
 const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
+#if defined(E1000E_ENABLE_PHY_WRITE_CMDS)
      "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
      "phyrd <page> <reg> | phywr <page> <reg> <value> (DANGEROUS) | "
      "phymod <page> <reg> <or> <and> (DANGEROUS) | "
-     "tx <len> <n> | txhold <len> <n> | hello [cycles] | "
-     "burst <len> <n> | status | jobs | regs | "
+     "hello [cycles] | status | jobs | regs | "
      "nvm <word> [count] | emird <emi_addr>",
+#else
+     "Intel e1000e (82574): online [BDF] | offline | phy [BDF] | "
+     "phyrd <page> <reg> | hello [cycles] | status | jobs | regs | "
+     "nvm <word> [count] | emird <emi_addr>",
+#endif
      cmd_e1000e, command_risk_level_t::SAFE, false},
 };
 
