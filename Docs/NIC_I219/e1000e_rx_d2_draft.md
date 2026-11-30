@@ -400,3 +400,31 @@ if (t->belonged_processor_id != self)
 QEMU（`-smp 4`）D1/D2 1000 帧回归通过，无 `no handler for vec 251`、
 无 panic。跨核延迟的实测收益需要实机多核压测（同一份 D2 压测脚本）
 再对比 64B 的 `dropped` 与 `consumed`。
+
+---
+
+## 12. KVM 先行验证（2026-11-30）
+
+按「先 KVM、再实机」的顺序，KVM 入口固定在
+`Tools/e1000e-d1/run-d1-qemu.sh --accel kvm`（`-smp 4`）。
+
+**KVM 启动前提**：QEMU 11 的 `-cpu host` 默认把
+`CPUID.80000007H:EDX[8]`（invariant TSC）掩成 0，内核 `tsc_regist()`
+会直接 `[PANIC] TSC registration failed`。这是 QEMU 模型默认值，不是
+内核问题；harness 已改为 `-cpu host,+x2apic,+invtsc`。（显式 `+invtsc`
+可用 `query-cpu-model-expansion` 验证：默认 False，加 `+invtsc` 后 True。）
+
+KVM 结果（同一份 `rx_d1` / `rx_d2` 脚本，1000 帧 × 1514）：
+
+| 路径 | received | dropped | wait_blocks / wakes | safety / consumer |
+|---|---:|---:|---:|---:|
+| D2 (`rx_d2`) | 1000 | 0 | 484 / 484 | 0 / 0 |
+| D1 (`rx_d1`) | 1000 | 0 | —（轮询） | — |
+
+D2 在 KVM 上真实阻塞 484 次（TCG 只有 3 次，时序差异），
+`wait_blocks == wait_wakes`、`safety=0`、`consumer=0`，
+说明「跨核唤醒 + resched IPI」和调度器交接修复都在真实调度下走通了。
+无 `vec 251` 未处理、无 panic。
+
+实机仍需按同一份 `e1000e_rx_d2_stress.txt` 重跑后，才能把
+`dropped / consumed` 的收益写成结论。

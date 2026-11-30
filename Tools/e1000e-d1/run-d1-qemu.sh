@@ -134,7 +134,10 @@ fi
 SER="$OUTDIR/serial.log"
 : > "$SER"
 # KVM 下用 -cpu host 才有可用的 TSC 频率；TCG 用 max。
-if [ "$ACCEL" = kvm ]; then CPU_MODEL="host,+x2apic"; else CPU_MODEL="max,+x2apic"; fi
+# KVM 必须显式 +invtsc：QEMU 11 的 host 模型默认把 CPUID.80000007H:EDX[8]
+# 掩成 0，内核 tsc_regist() 会按「TSC 不可靠」直接 panic
+# （`[PANIC] TSC registration failed`）。这是 QEMU 模型默认值，不是内核问题。
+if [ "$ACCEL" = kvm ]; then CPU_MODEL="host,+x2apic,+invtsc"; else CPU_MODEL="max,+x2apic"; fi
 QEMU_ARGS=(
   -no-reboot -bios "$OVMF" -smp 4 -m 8192
   -drive "file=$OUTDIR/esp.img,format=raw,if=none,id=efi_disk"
