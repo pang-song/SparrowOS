@@ -292,6 +292,14 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
                     enqueue = true;
                 }
             }
+            // 【丢唤醒修复 2026-11-30】清 leaving 必须也在这把 task_lock 内：
+            // 唤醒侧（bq_flush_pending）在同一把锁内用 sched_owner_cpu() 判
+            // 「是否还在本核栈上」。若 check wake_pending 之后、清 leaving 之前
+            // 留窗口，唤醒侧会看到 g_cpu_leaving==prev，把 wake_pending 置位，
+            // 而本次交接已经检查过它 → 永远没人补投，任务永久 blocked。
+            // 实测形态：D2 消费者 waits-wakes==1、head-tail==1024、consumer 已空。
+            g_cpu_leaving[cpu] = nullptr;
+            g_cpu_in_sched[cpu] = 0;
         }
         if (enqueue) {
             // 与 insert_ready_task 的语义对齐：idle 不入 ready_queue（try_take 直接兜底）。
@@ -304,8 +312,7 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
             }
         }
         // 未入队（无 wake / 非 blocked / idle）时 ready_spare 原样留给下一次。
-    }
-    if (cpu < MAX_PROCESSORS_COUNT) {
+    } else if (cpu < MAX_PROCESSORS_COUNT) {
         // 到这里本核已在提交栈上、且（need_publish 时）登记/队列都已稳妥：
         // 现在才允许别的核把 prev 认领走、或让回收者释放 prev 的栈。
         g_cpu_leaving[cpu] = nullptr;
