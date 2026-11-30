@@ -117,6 +117,7 @@ target_link_libraries(gnu_efi_iface INTERFACE
 
 add_subdirectory(src/memory)
 add_subdirectory(src/arch/x86_64/core_hardwares)
+add_subdirectory(src/net)
 add_subdirectory(src/arch/x86_64/Processor)
 add_subdirectory(src/arch/x86_64/Interrupts)
 add_subdirectory(src/firmware)
@@ -216,6 +217,7 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:r8169_core_kernel>
     $<TARGET_OBJECTS:r8169_kernel_module>
     $<TARGET_OBJECTS:e1000e_kernel_module>
+    $<TARGET_OBJECTS:spdb_net_module>
     $<TARGET_OBJECTS:Block_module>
     # RavenFS 裁剪版核心（平台中立）。平台四钩子由 rfs_kshell_module 提供。
     # 只注入核心：rfs_volume.cpp（裸设备扫卷 + init 方言 GPT/分区视图）拆到

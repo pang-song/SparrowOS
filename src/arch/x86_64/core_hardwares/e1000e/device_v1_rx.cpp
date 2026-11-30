@@ -128,6 +128,19 @@ inline uint16_t ether_type_at(const uint8_t* frame, uint32_t off)
 /// 消费者（rx_d1 作业）里做。
 using rx_class_t = e1000e_device_v1_t::rx_class_t;
 
+/// v1 单设备的 sink 表（自由函数注册；ISR 锁内只拷指针）。
+struct rx_sink_entry_t {
+    const e1000e_device_v1_t::rx_sink_ops* ops;
+    void*                                  ctx;
+};
+constexpr uint32_t kRxSinkCount =
+    static_cast<uint32_t>(rx_class_t::count);
+rx_sink_entry_t g_rx_sinks[kRxSinkCount];
+spinlock_cpp_t  g_rx_sink_lock;
+/// RX 是否已开（rx_arm 成功后置 true，rx_disarm 进入时置 false）。
+/// 注册/注销只允许在 false 窗口内进行。
+bool            g_rx_active = false;
+
 struct rx_class_result_t {
     rx_class_t cls;
     uint16_t   ethertype;
@@ -272,40 +285,40 @@ loc_code_t e1000e_device_v1_t::rx_addrs_setup()
     return 0;
 }
 
-loc_code_t e1000e_device_v1_t::rx_sink_register(rx_class_t cls,
-                                                const rx_sink_ops* ops,
-                                                void* ctx)
+loc_code_t e1000e_rx_sink_register(e1000e_device_v1_t::rx_class_t cls,
+                                   const e1000e_device_v1_t::rx_sink_ops* ops,
+                                   void* ctx)
 {
     if (ops == nullptr || ops->deliver == nullptr)
         return SRC_LOC();
-    if (cls >= rx_class_t::count)
+    if (cls >= e1000e_device_v1_t::rx_class_t::count)
         return SRC_LOC();
-    if (rx_.state == rx_state_t::ready)
+    if (g_rx_active)
         return SRC_LOC();               // RX 已开：拒绝运行期热插拔
 
     const uint32_t idx = static_cast<uint32_t>(cls);
-    spinlock_interrupt_about_guard g(rx_sink_lock_);
-    if (rx_sinks_[idx].ops != nullptr) {
-        if (rx_sinks_[idx].ops == ops && rx_sinks_[idx].ctx == ctx)
+    spinlock_interrupt_about_guard g(g_rx_sink_lock);
+    if (g_rx_sinks[idx].ops != nullptr) {
+        if (g_rx_sinks[idx].ops == ops && g_rx_sinks[idx].ctx == ctx)
             return 0;                   // 幂等
         return SRC_LOC();
     }
-    rx_sinks_[idx].ops = ops;
-    rx_sinks_[idx].ctx = ctx;
+    g_rx_sinks[idx].ops = ops;
+    g_rx_sinks[idx].ctx = ctx;
     return 0;
 }
 
-loc_code_t e1000e_device_v1_t::rx_sink_unregister(rx_class_t cls)
+loc_code_t e1000e_rx_sink_unregister(e1000e_device_v1_t::rx_class_t cls)
 {
-    if (cls >= rx_class_t::count)
+    if (cls >= e1000e_device_v1_t::rx_class_t::count)
         return SRC_LOC();
-    if (rx_.state == rx_state_t::ready)
+    if (g_rx_active)
         return SRC_LOC();
 
     const uint32_t idx = static_cast<uint32_t>(cls);
-    spinlock_interrupt_about_guard g(rx_sink_lock_);
-    rx_sinks_[idx].ops = nullptr;
-    rx_sinks_[idx].ctx = nullptr;
+    spinlock_interrupt_about_guard g(g_rx_sink_lock);
+    g_rx_sinks[idx].ops = nullptr;
+    g_rx_sinks[idx].ctx = nullptr;
     return 0;
 }
 
@@ -541,8 +554,8 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
             const uint32_t ci = static_cast<uint32_t>(cls.cls);
             rx_sink_entry_t sink{};
             {
-                spinlock_interrupt_about_guard g(rx_sink_lock_);
-                sink = rx_sinks_[ci];
+                spinlock_interrupt_about_guard g(g_rx_sink_lock);
+                sink = g_rx_sinks[ci];
             }
             if (sink.ops != nullptr && sink.ops->deliver != nullptr) {
                 rx_frame_view_t view{};
@@ -844,6 +857,7 @@ loc_code_t e1000e_device_v1_t::rx_arm(const rx_arm_params_t& p)
         write_reg(regs::IMS, ims_armed_);
     }
     flush_mmio();
+    g_rx_active = true;
     return 0;
 }
 
@@ -852,6 +866,7 @@ loc_code_t e1000e_device_v1_t::rx_disarm()
     if (regs_ == nullptr)
         return 0;
 
+    g_rx_active = false;
     const bool was_ready = rx_.state == rx_state_t::ready;
     if (!was_ready && rx_slots_.buf == nullptr &&
         (ims_armed_ & kRxCauseMask) == 0)
@@ -890,11 +905,11 @@ loc_code_t e1000e_device_v1_t::rx_disarm()
         void*       quiesce_ctx[5] = {};
         uint32_t    n = 0;
         {
-            spinlock_interrupt_about_guard g(rx_sink_lock_);
-            for (uint32_t i = 0; i < static_cast<uint32_t>(rx_class_t::count); ++i) {
-                if (rx_sinks_[i].ops != nullptr && rx_sinks_[i].ops->quiesce != nullptr) {
-                    quiesce_ops[n] = *rx_sinks_[i].ops;
-                    quiesce_ctx[n] = rx_sinks_[i].ctx;
+            spinlock_interrupt_about_guard g(g_rx_sink_lock);
+            for (uint32_t i = 0; i < kRxSinkCount; ++i) {
+                if (g_rx_sinks[i].ops != nullptr && g_rx_sinks[i].ops->quiesce != nullptr) {
+                    quiesce_ops[n] = *g_rx_sinks[i].ops;
+                    quiesce_ctx[n] = g_rx_sinks[i].ctx;
                     ++n;
                 }
             }

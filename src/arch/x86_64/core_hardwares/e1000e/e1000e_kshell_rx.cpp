@@ -20,9 +20,13 @@
 #include "e1000e_kshell_internal.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"  // RCTL / RFCTL 位
+#include "net/spdb/spdb_rx.h"                    // SpDB 槽环（正式归属地）
 #include "Scheduler/kthread_abi.h"               // kthread_yield
 #include "ktime.h"                               // get_microsecond_stamp
 #include "log/printk.h"
+#include "memory/FreePagesAllocator.h"           // D1 位图（测试消费者私有）
+#include "memory/main_phyaddr_access_window.h"   // PHYACC_VA
+#include "memory/memory_base.h"                  // page_state_t
 
 namespace e1000e_shell {
 
@@ -401,6 +405,67 @@ constexpr uint32_t kSpdbHdrBytesData = 16;  // 12 B 头 + seq
 uint8_t  g_rx_test_tester_mac[6] = {0, 0, 0, 0, 0, 0};
 uint32_t g_rx_test_window_ms = kRxD1WindowDef;
 
+// D1/D2 的 seq 对账位图属于**测试消费者**，不再挂在设备对象上。
+uint8_t* g_rx_bm = nullptr;
+phyaddr_t g_rx_bm_pa = 0;
+uint32_t g_rx_bm_bytes = 0;
+uint32_t g_rx_limit = 0;
+uint32_t g_rx_received = 0;
+uint32_t g_rx_duplicate = 0;
+
+bool rx_bm_alloc(uint32_t limit)
+{
+    if (g_rx_bm != nullptr || limit == 0)
+        return false;
+    const uint32_t bytes = (limit + 7u) / 8u;
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+    params.align_log2 = 12;
+    KURD_t kurd{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        bytes, params, page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd))
+        return false;
+    g_rx_bm = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(pa)));
+    g_rx_bm_pa = pa;
+    __builtin_memset(static_cast<void*>(g_rx_bm), 0, bytes);
+    g_rx_bm_bytes = bytes;
+    g_rx_limit = limit;
+    g_rx_received = 0;
+    g_rx_duplicate = 0;
+    return true;
+}
+
+void rx_bm_free()
+{
+    if (g_rx_bm == nullptr)
+        return;
+    (void)FreePagesAllocator::free(g_rx_bm_pa, g_rx_bm_bytes);
+    g_rx_bm = nullptr;
+    g_rx_bm_pa = 0;
+    g_rx_bm_bytes = 0;
+    g_rx_limit = 0;
+    g_rx_received = 0;
+    g_rx_duplicate = 0;
+}
+
+/// 0 = 新到达，1 = 重复，-1 = seq 越界。
+int rx_bm_mark(uint32_t seq)
+{
+    if (g_rx_bm == nullptr || seq >= g_rx_limit)
+        return -1;
+    const uint32_t byte = seq >> 3;
+    const uint8_t mask = static_cast<uint8_t>(1u << (seq & 7u));
+    if ((g_rx_bm[byte] & mask) != 0) {
+        ++g_rx_duplicate;
+        return 1;
+    }
+    g_rx_bm[byte] |= mask;
+    ++g_rx_received;
+    return 0;
+}
+
 bool parse_mac_token(const token_t& t, uint8_t out[6])
 {
     if (out == nullptr || t.str == nullptr || t.len < 12)
@@ -487,11 +552,11 @@ bool build_rx_req(uint32_t limit, uint16_t len, const uint8_t dst[6],
 /// 扫描位图，打印缺号段（首 16 段，其余只给总数）。received==limit 时直接跳过。
 ///
 /// 内核没有 libc `snprintf`，所以每段单独一行输出，不拼大字符串。
-void report_missing_ranges(const e1000e_device_v1_t* dev, const char* tag)
+void report_missing_ranges(const char* tag)
 {
-    const uint32_t limit = dev->rx_limit();
-    const uint8_t* bm = dev->rx_bitmap();
-    if (bm == nullptr || limit == 0 || dev->rx_received() >= limit)
+    const uint32_t limit = g_rx_limit;
+    const uint8_t* bm = g_rx_bm;
+    if (bm == nullptr || limit == 0 || g_rx_received >= limit)
         return;
 
     uint32_t ranges = 0;
@@ -575,6 +640,23 @@ loc_code_t run_rx_window(const rx_window_t& c)
 
     const uint64_t irqs0 = g_dev->stats().rx_irqs;
 
+    // 测试消费者的 seq 位图与 SpDB 槽环都归本窗口自己：
+    // 驱动只认 sink；槽环由 src/net/spdb 分配，位图只用于本轮对账。
+    if (!rx_bm_alloc(limit)) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] %s: bitmap alloc failed limit=%u\n",
+                 tag, (unsigned)limit);
+        return SRC_LOC();
+    }
+    const loc_code_t src_start = spdb_rx_start(1024, 16384);
+    if (src_start != 0) {
+        job_note(klog::level::ERROR,
+                 "[e1000e] %s: spdb_rx_start failed rc=%lu\n",
+                 tag, (unsigned long)src_start);
+        rx_bm_free();
+        return src_start;
+    }
+
     e1000e_device_v1_t::rx_arm_params_t ap{};
     ap.buf_bytes = kRxD1BufBytes;
     ap.limit = limit;
@@ -583,19 +665,22 @@ loc_code_t run_rx_window(const rx_window_t& c)
     const loc_code_t arc = g_dev->rx_arm(ap);
     if (arc != 0) {
         job_note(klog::level::ERROR,
-                 "[e1000e] %s: arm failed rc=%lu (slot alloc 16MiB or rx_setup)\n",
+                 "[e1000e] %s: arm failed rc=%lu (rx_setup)\n",
                  tag, (unsigned long)arc);
+        (void)spdb_rx_stop();
+        rx_bm_free();
         return arc;
     }
 
     {
         const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
+        const spdb_rx_stats_t rs = spdb_rx_stats();
         job_note(klog::level::INFO,
-                 "[e1000e] %s: arm len=%u limit=%u stride=%u depth=%u "
+                 "[e1000e] %s: arm len=%u limit=%u stride=%llu depth=%llu "
                  "ims=0x%08x en=%u\n",
                  tag, (unsigned)len, (unsigned)limit,
-                 (unsigned)e1000e_device_v1_t::rx_slot_stride,
-                 (unsigned)e1000e_device_v1_t::rx_slot_depth,
+                 (unsigned long long)rs.stride,
+                 (unsigned long long)rs.depth,
                  (unsigned)g_dev->msi_ims_armed(),
                  (r.rctl_after & cbits::rctl::EN) ? 1u : 0u);
         job_note(klog::level::INFO,
@@ -647,28 +732,29 @@ loc_code_t run_rx_window(const rx_window_t& c)
 
     for (;;) {
         uint32_t got = 0;
-        e1000e_device_v1_t::rx_slot_view_t v{};
-        while (g_dev->rx_slot_take(&v)) {
+        uint8_t hdr[32];
+        uint16_t hlen = 0;
+        while (spdb_rx_take(hdr, sizeof(hdr), &hlen)) {
             ++got;
 
             // 过滤到本次测试的 SpDB 数据帧，避免别的 0x88B5 流量污染位图。
-            if (v.len < 14 + kSpdbHdrBytesData ||
-                v.hdr[14] != kSpdbMagic || v.hdr[15] != kSpdbVersion ||
-                v.hdr[16] != kSpdbStream || v.hdr[17] != kSpdbOpData) {
+            if (hlen < 14 + kSpdbHdrBytesData ||
+                hdr[14] != kSpdbMagic || hdr[15] != kSpdbVersion ||
+                hdr[16] != kSpdbStream || hdr[17] != kSpdbOpData) {
                 ++hdr_mismatch;
                 continue;
             }
-            if (v.len != len) {
+            if (hlen != len) {
                 ++bad_len;
                 continue;
             }
 
-            const uint32_t seq = get_le32(v.hdr + 26);
-            if (g_dev->rx_bitmap_mark(seq) < 0)
+            const uint32_t seq = get_le32(hdr + 26);
+            if (rx_bm_mark(seq) < 0)
                 ++out_of_range;
         }
 
-        const uint32_t received = g_dev->rx_received();
+        const uint32_t received = g_rx_received;
         if (received >= limit)
             break;                      // 完成判定优先于断联/超时判定
 
@@ -680,7 +766,7 @@ loc_code_t run_rx_window(const rx_window_t& c)
             // 对端停发时不会自己醒来（已知限制，见 D2 draft §5）。
             if (expired)
                 break;
-            g_dev->rx_slot_wait();
+            spdb_rx_wait();
             continue;
         }
 
@@ -701,14 +787,9 @@ loc_code_t run_rx_window(const rx_window_t& c)
     }
 
     const uint64_t elapsed_us = ktime::get_microsecond_stamp() - t0_us;
-    const uint32_t received = g_dev->rx_received();
-    const uint32_t dup = g_dev->rx_duplicate();
+    const uint32_t received = g_rx_received;
+    const uint32_t dup = g_rx_duplicate;
     const e1000e_device_v1_t::rx_stats_t st = g_dev->rx_stats();
-    const e1000e_device_v1_t::rx_slot_ring_t& ring = g_dev->rx_slots();
-    const uint64_t enqueued = ring.enqueued;
-    const uint64_t consumed = ring.consumed;
-    const uint64_t dropped = ring.dropped;
-    const uint64_t oversize_slot = ring.oversize_for_slot;
     const uint64_t irqs = g_dev->stats().rx_irqs - irqs0;
 
     // 环指针必须在 teardown 之前采样（teardown 会零化它们）。
@@ -717,7 +798,13 @@ loc_code_t run_rx_window(const rx_window_t& c)
     const uint32_t rdlen_end = g_dev->read_reg(regs::RDLEN(0));
 
     const loc_code_t drc = g_dev->rx_disarm();
+    const spdb_rx_stats_t rs = spdb_rx_stats();
     const e1000e_device_v1_t::rx_report_t& r = g_dev->rx_report();
+    const uint64_t enqueued = rs.enqueued;
+    const uint64_t consumed = rs.consumed;
+    const uint64_t dropped = rs.dropped;
+    const uint64_t oversize_slot = rs.oversize;
+    (void)spdb_rx_stop();
 
     const long dgprc = (long)r.at_teardown.gprc - (long)r.at_setup.gprc;
     const long dmpc  = (long)r.at_teardown.mpc  - (long)r.at_setup.mpc;
@@ -760,15 +847,17 @@ loc_code_t run_rx_window(const rx_window_t& c)
     job_note(klog::level::INFO,
              "[e1000e] rx_ring: rdh=%u rdt=%u rdlen=0x%08x (teardown 前采样)\n",
              (unsigned)rdh_end, (unsigned)rdt_end, (unsigned)rdlen_end);
-    report_missing_ranges(g_dev, tag);
+    report_missing_ranges(tag);
     job_note(klog::level::INFO,
              "[e1000e] %s: disarm rc=%lu rctl_en=%u ims=0x%08x "
              "wait_blocks=%llu wait_wakes=%llu\n",
              tag, (unsigned long)drc,
              (g_dev->read_reg(regs::RCTL) & cbits::rctl::EN) ? 1u : 0u,
              (unsigned)g_dev->msi_ims_armed(),
-             (unsigned long long)ring.wait_calls,
-             (unsigned long long)ring.wait_wakes);
+             (unsigned long long)rs.wait_calls,
+             (unsigned long long)rs.wait_wakes);
+
+    rx_bm_free();
 
     // 退出语义：完成 / 断联 / 超时 / 环失败，分开记。
     if (drc != 0)

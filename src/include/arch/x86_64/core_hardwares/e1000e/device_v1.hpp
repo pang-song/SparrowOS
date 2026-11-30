@@ -690,9 +690,12 @@ public:
      * 注册某类 EtherType 的 sink。**只允许在 RX 停止时调用**。
      * 同一类别重复注册相同 (ops, ctx) 幂等成功；不同则失败。
      * 未注册的类别只计 `unhandled[]`，帧照常交还。
+     *
+     * 注册表是 v1 单设备的全局表（驱动只有一个 e1000e 实例）；
+     * 放在自由函数里，避免协议前端反向依赖设备对象实例。
      */
-    loc_code_t rx_sink_register(rx_class_t cls, const rx_sink_ops* ops, void* ctx);
-    loc_code_t rx_sink_unregister(rx_class_t cls);
+    // 注册/注销是 v1 单设备的自由函数，见文件末尾。
+
 
     // ── D1：SpDB 槽环（CPU 内存，非 DMA）────────────────────────────
     //
@@ -1177,15 +1180,6 @@ private:
     rx_stats_t     rx_stats_;
     rx_report_t    rx_report_;
 
-    // ── 正式 RX：四类 sink（ISR 只读快照，锁内只做指针交换）──────────
-    struct rx_sink_entry_t {
-        const rx_sink_ops* ops;
-        void*              ctx;
-    };
-    rx_sink_entry_t rx_sinks_[5];
-    /// 保护 sink 表；注册/注销只在 RX 停止时发生，ISR 侧锁内只拷指针。
-    spinlock_cpp_t  rx_sink_lock_;
-
     // ── D1 槽环 / 位图 / 掩码锁（临时归属，见 public 注释）──────────
     rx_slot_ring_t rx_slots_;
     phyaddr_t      rx_slots_meta_pa_;    ///< meta 数组物理基址（释放用）
@@ -1207,3 +1201,12 @@ private:
     uint32_t       jumbo_phy_mask_ = 0;
     uint32_t       rx_sample_count_;   ///< 已填的取样条数（≤ 容量）
 };
+
+/**
+ * v1 单设备的 RX sink 注册表（自由函数，见 rx_sink_register 的注释）。
+ * 注册/注销只允许在 RX 停止时调用；未注册类别只计 unhandled。
+ */
+loc_code_t e1000e_rx_sink_register(e1000e_device_v1_t::rx_class_t cls,
+                                   const e1000e_device_v1_t::rx_sink_ops* ops,
+                                   void* ctx);
+loc_code_t e1000e_rx_sink_unregister(e1000e_device_v1_t::rx_class_t cls);
