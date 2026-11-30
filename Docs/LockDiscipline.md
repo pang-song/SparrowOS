@@ -89,7 +89,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 | 日志 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock`）为**唯一写者锁 + 快照读锁**；叶锁，临界区内禁止 I/O / printk / 解析 / 分配。panic 旁路豁免（见 §四.5） | `kcirclebufflogMgr.h` |
 | r8169 TX | `tx.ring_lock` 独立；与 `tx_entry[].waitq.lock` **不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | `r8169_kernel_tx.cpp` 头注释 |
 | e1000e 作业面（H1.5） | `g_job_log.lock` 与 `g_job_lock` **互不嵌套**，也不与 device 的 `TX_lock` 嵌套（作业体先出环锁/状态锁，再调设备 API；反之亦然） | `e1000e_kshell_commands.cpp` 头注释 |
-| e1000e RX（D1/D2） | `rx_slot_ring_t::lock` 与 `rx_mask_lock` **互不嵌套**；ISR 先 `rx_drain`（取槽环锁，出锁后才 `bq_flush_pending` 唤醒 D2 消费者）再出口取掩码锁；arm/disarm 按「掩码段 → 有界等待 → 10 ms → 槽环段」顺序，不重叠 | `Docs/NIC_I219/e1000e_rx_d1_draft.md` §5.1 / `e1000e_rx_d2_draft.md` §3.2 |
+| e1000e RX（正式） | `rx_sink_lock`、`spdb_rx_ring_t::lock`、`rx_mask_lock` **三者互不嵌套**：ISR 先取 sink 表锁拷指针（立即释放）→ 调 sink（sink 自己取槽环锁，出锁后才 `bq_flush_pending`）→ ISR 出口再取 `rx_mask_lock`；`rx_stop` 按「掩码段 → 有界等待 → 10 ms → quiesce（sink 锁，出锁才 flush）→ 拆环」顺序，不重叠 | `Docs/NIC_I219/e1000e_rx_formal_draft.md` §2/§3；`spdb_rx.cpp` 头注释 |
 | 内存 | **未登记**（见 §八） | — |
 
 > `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
@@ -177,8 +177,9 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | r8169 `tx.ring_lock` | spinlock | TX 描述符环写入 + `cur/dirty` + `tx_entry.block_token/owner` | r8169 | r8169 内层；**与 `tx_entry[].waitq.lock` 不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | 新增 2026-11-08（M2a） |
 | e1000e `g_job_log.lock` | spinlock | 8 KiB 静态作业文本环（单写 = 作业 kthread，单读 = shell 线程的 `e1000e status`）；锁内只 memcpy，格式化 / `klog::printk` 全在锁外 | e1000e 命令面 | **叶锁**；不与 `g_job_lock` / device `TX_lock` 嵌套 | 新增 2026-11-26（H1.5） |
 | e1000e `g_job_lock` | spinlock | 单设备单作业槽（`state / kind / id / rc / len / n`）；「判 pending → 占坑」与「写 rc → 翻状态」都在锁内 | e1000e 命令面 | 独立；不与 device `TX_lock` 嵌套（作业体先出锁再进设备 API） | 新增 2026-11-26（H1.5） |
-| e1000e `rx_slot_ring_t::lock` | spinlock | D1/D2 SpDB 槽环：`meta[]/buf[]`、`head/tail`、`enqueued/consumed/dropped/oversize_for_slot`、D2 的 `consumer`（单 `task*` 等待槽）；ISR 单生产者 / 作业线程单消费者；锁内只拷 ≤32 B（消费者）或整帧（ISR）；D2 唤醒在**出锁后**才 `bq_flush_pending`（锁内只取走 `task*`） | e1000e device | **叶锁**；不与 `TX_lock` / `rx_mask_lock` 嵌套 | **新增 2026-11-30（D1 R2c）**；D2（2026-11-30）扩到 `consumer` 单槽，仍为测试脚手架生命周期（arm 分配 / disarm 释放） |
-| e1000e `rx_mask_lock` | spinlock | `ims_armed_` + IMS 写：ISR 出口重写与 arm/disarm 改掩码必须同锁，防止 disarm 后出口把旧掩码写回（UAF） | e1000e device | **叶锁**；不与 `TX_lock` / 槽环锁嵌套 | **新增 2026-11-30（D1 R2c）**；**D1/D2 临时归属，收编 online 后转正** |
+| e1000e `rx_sink_lock` | spinlock | 5 格 `rx_sinks[]`（arp/ipv4/ipv6/spdb/other 的 `ops + ctx`）；注册/注销只在 RX 停止（`g_rx_active=false`）时进行；ISR 锁内只拷一份指针，**出锁后才 deliver** | e1000e device | **叶锁**；不与 `TX_lock` / `rx_mask_lock` / sink 内部锁嵌套 | **新增 2026-12-01（RX 正式化）** |
+| e1000e `rx_mask_lock` | spinlock | `ims_armed_` + IMS 写：ISR 出口重写与 `rx_start/rx_stop` 改掩码必须同锁，防止 stop 后出口把旧掩码写回（UAF） | e1000e device | **叶锁**；不与 `TX_lock` / `rx_sink_lock` / sink 内部锁嵌套 | 2026-11-30 新增（D1 R2c）；2026-12-01 随 online 常开转正 |
+| spdb `spdb_rx_ring_t::lock` | spinlock | SpDB 槽环：`len[]/buf[]`、`head/tail`、计数、单 `task* consumer`；ISR 单生产者 / 前端单消费者；deliver 锁内拷整帧 + 取走 consumer，**出锁后** `bq_flush_pending`；`spdb_rx_wait` 用 `block_if_equal_slot` | src/net/spdb | **叶锁**；不与 `TX_lock` / `rx_mask_lock` / `rx_sink_lock` 嵌套 | 2026-11-30 原属 e1000e D1/D2；2026-12-01 迁到 src/net/spdb |
 | `printk` `sink_lock`（`log/printk.h` 的 sink 抽象） | spinlock | 日志环写入（irq-save） | log | 独立 | **已并入 `DmesgRingBuffer_v2::lock`**（2026-11-26）：kernel 侧 `klog::printk` 不再持有私锁；该抽象当前只在 init.elf 单线程面层保留形式 |
 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock` / init `ring_log.lock`） | spinlock | 全局内核环的 `working_soul` + 环形缓冲写点；`write_record()` 的「头 + body」原子性；`snapshot_valid()` 的锁内拷贝 | log | **叶锁**（不嵌套任何锁；临界区内禁止 I/O / printk / 解析 / 分配） | **2026-11-26 定为唯一写者锁 + 快照读锁**；写者：`klog::printk` / `init_printk` / init.elf `printk`；读者：`kglog`；panic 旁路豁免。常量初始化（`spinlock_cpp_t` ctor `constexpr`），不依赖 `.init_array` |
 | `debug_tmp_ring_buff::lock` | spinlock | 调试暂存环（调用方自取） | debug | 待补 | 待登记 |
