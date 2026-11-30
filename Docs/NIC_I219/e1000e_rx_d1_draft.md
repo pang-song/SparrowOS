@@ -569,10 +569,26 @@ cls_dropped        = 非 SpDB 分类（arp/ipv4/ipv6/other/vlan 未命中 spdb�
 
 ### 脚本
 
-- 实机：`scripts/kshell/e1000e_rx_d1.txt`（E1/E2/E5 可放同一份，段间 `log flush`）；
-- 溢出：`scripts/kshell/e1000e_rx_d1_drop.txt`（E3，配合高包速激励）；
-- 分类：`scripts/kshell/e1000e_rx_d1_cls.txt`（E4）；
-- QEMU：沿用 `smoke.txt` + 一行 `rx_d1`（E0）。
+- 实机 / QEMU **共用**：`scripts/kshell/e1000e_rx_d1.txt`
+  （E1 两窗：1514 B ×64、9014 B ×32；段间 `log flush`/`kglog`）；
+- 溢出：`scripts/kshell/e1000e_rx_d1_drop.txt`（E3，配合高包速激励，待建）；
+- 分类：`scripts/kshell/e1000e_rx_d1_cls.txt`（E4，待建）；
+- QEMU harness：`Tools/e1000e-d1/run-d1-qemu.sh` +
+  `Tools/e1000e-d1/qemu_tester.py`（QEMU e1000e 模型 + socket netdev）。
+  脚本本体不变；tester 只负责「收 `rx_req` → 背靠背发 `seq`」。
+
+**QEMU e1000e 验收结果（2026-11-30，TCG）**
+
+| 窗口 | expected | received | gprc_delta | rdh | irqs | 结果 |
+|---|---|---|---|---|---|---|
+| 1514 B | 64 | 64 | 64 | 64 | 2 | PASS |
+| 9014 B | 32 | 32 | 32 | 32 | 30 | PASS |
+
+`dropped=0 / non_eop=0 / bad_frame=0`，脚本
+`##SCRIPT_DONE## ... status=OK ... failed=0`。这证明：
+RX 中断真的在走、ISR→槽环→消费者闭环、9K 单描述符在 QEMU 82574L
+模型上也成立。KVM 本机受既有 `TSC registration failed` 启动 panic 阻塞，
+与 D1 无关，D1 的 QEMU 验证以 TCG 为准。
 
 ---
 
@@ -595,10 +611,12 @@ cls_dropped        = 非 SpDB 分类（arp/ipv4/ipv6/other/vlan 未命中 spdb�
 | R2a | ✅ 已落地 | `94cdd27` | `scripts/build_image.sh` 通过 |
 | R2b | ✅ 已落地 | `879bd39` | 编译通过；D0 轮询路径未改触发方式 |
 | R2c | ✅ 已落地 | `35397de` | 编译通过；TCG `RESULT=KSHELL REASON=MATCH`（6 s） |
-| R2d | ⏳ 待做 | — | E1–E5 实机实验尚未执行 |
+| R2d | 🟡 QEMU E1 已过 | `scripts/kshell/e1000e_rx_d1.txt` + `Tools/e1000e-d1/` | TCG e1000e：1514 B×64、9014 B×32 两窗全收满 |
 
-R2c 的实机命令级验证（`rx_d1` 真收帧、E2 arm/disarm 竞态、E3 槽满）**尚未跑**；
-目前只证到「镜像能启动到 kshell」。这一步的失败归因按 §9/§10 的表执行。
+R2d 的 QEMU（TCG + e1000e 82574L 模型）已跑通同一份
+`e1000e_rx_d1.txt`：两窗 `received == expected`、`gprc_delta` 对齐、
+`dropped=0`、RX `irqs > 0`。**实机 E1–E5 仍未执行**，本表不把 QEMU
+结果外推成实机结论；实机严格复用该脚本，只换 tester 的物理网口。
 
 ---
 

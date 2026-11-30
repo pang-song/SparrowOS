@@ -1,0 +1,34 @@
+# /scripts/e1000e_rx_d1.txt —— D1（R2）验收脚本（QEMU e1000e / 实机共用）
+#
+# 设计方口径（2026-11-30）：这份脚本是**待测脚本本体**。实机严格复用同一份，
+# 只把 tester 一侧从 QEMU socket 换成物理网口；脚本里不出现任何 QEMU 专属命令。
+#
+# 前提（tester 侧契约，见 Docs/NIC_I219/e1000e_rx_d1_draft.md §6.3）：
+#   · tester MAC = 02:00:00:00:00:01；
+#   · tester 收到 guest 的 SpDB rx_req 后**背靠背**发 seq = 0..limit-1；
+#   · 不 pacing（<40 ms 空窗会被 D1 判断联）。
+#
+# 判读：`rx_d1: done` 行必须 received=limit、missing=0、disconnect=0；
+#       随后 `rx_cls spdb` 与 `rx_hw gprc_delta` 应能闭合。
+
+log status
+log flush
+kglog
+
+e1000e online
+e1000e status
+
+# 窗口 1：标准 1514 B —— D1 主判据。
+e1000e rx_d1 64 1514 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog
+
+# 窗口 2：9K 巨帧 —— 只在 tester 能发 9014 B 时有效；QEMU e1000e 若不支持
+# 巨帧，这一窗会 disconnected，正好用来区分「模型限制」与「驱动问题」。
+e1000e offline
+e1000e online
+e1000e rx_d1 32 9014 02:00:00:00:00:01 15000
+e1000e status
+log flush
+kglog
