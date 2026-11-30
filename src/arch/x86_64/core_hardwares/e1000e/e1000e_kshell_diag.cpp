@@ -502,12 +502,15 @@ KURD_t do_status(exec_log_slice& out)
         const e1000e_device_v1_t::rx_slot_ring_t& rr = g_dev->rx_slots();
         out.print(klog::level::INFO,
                   "[e1000e] rx_slot: irqs=%lu head=%llu tail=%llu enq=%llu cons=%llu "
-                  "drop=%llu waits=%llu wakes=%llu wake_calls=%llu armed=%u\n",
+                  "drop=%llu waits=%llu wakes=%llu wake_calls=%llu safety=%llu "
+                  "consumer=%u armed=%u\n",
                   (unsigned long)g_dev->stats().rx_irqs,
                   (unsigned long long)rr.head, (unsigned long long)rr.tail,
                   (unsigned long long)rr.enqueued, (unsigned long long)rr.consumed,
                   (unsigned long long)rr.dropped, (unsigned long long)rr.wait_calls,
                   (unsigned long long)rr.wait_wakes, (unsigned long long)rr.wake_calls,
+                  (unsigned long long)rr.wake_safety,
+                  rr.consumer == nullptr ? 0u : 1u,
                   rr.buf == nullptr ? 0u : 1u);
     }
 

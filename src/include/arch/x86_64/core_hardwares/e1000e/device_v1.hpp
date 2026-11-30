@@ -680,6 +680,7 @@ public:
         uint64_t        wait_calls; ///< D2：rx_slot_wait 真正落槽的次数
         uint64_t        wait_wakes; ///< D2：从 block 返回的次数
         uint64_t        wake_calls; ///< D2：ISR 取走等待者的次数
+        uint64_t        wake_safety;///< D2：安全网补唤醒的次数（应为 0 或极少）
         /**
          * D2 单消费者等待槽（`block_if_equal_slot` 的 task**）。
          * D1 恒 nullptr（睡眠轮询，不注册）；D2 由 `rx_slot_wait()` 落槽，

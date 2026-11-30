@@ -278,3 +278,89 @@ D1_LINGER=1 scripts/d1_lpvice_stress.sh start
 - `received < limit`：deadline 生效，属于缺帧观测；`status` 判 FAIL 但不阻塞下一组；
 - 64 B 组预期 `dropped` 很大（D1 实测 93.6%），重点看 `consumed` 持续增长；
 - 任何窗口 `wait_blocks != wait_wakes` 都说明丢唤醒，按 §3.2 排查。
+
+---
+
+## 10. 2026-11-30 压测事故：`wake_pending` 丢唤醒（已修）
+
+三组 D2 压测（tester 带 linger）第一组 9K 正常收口，第二组 1.5K 在
+`e1000e status` 处卡死：
+
+```
+rx_slot: irqs=1413732 head=668496 tail=667472 enq=668496 cons=667472
+         drop=553374 waits=645445 wakes=645444 wake_calls=643126 armed=1
+job: state=pending id=4 kind=rx_d2
+```
+
+`waits - wakes == 1`、`head - tail == 1024`（槽环满）、`consumer` 已不在
+等待槽里（ISR 取走过），但消费者没有被调度回来。之后的入槽全部因为
+槽环满而只记 `dropped`，而“槽满”路径不唤醒 → 永久停摆。
+
+### 10.1 根因：交接窗口里的 `wake_pending`
+
+`bq_flush_pending` 在 `task_lock` 内判断“任务是否还在某个核上”
+（`sched_owner_cpu`，同时看 `g_cpu_running[]` 与 `g_cpu_leaving[]`）：
+
+- 还在核上 → 只置 `wake_pending`，由该核的 `sched()` 交接点补投；
+- 已离开 → 直接 `set_ready` + 入 ready 队列。
+
+`per_processor_scheduler.cpp::sched_commit_publish` 原来的顺序是：
+
+```
+锁 prev->task_lock:
+    g_cpu_running[cpu] = to_run
+    if (prev->wake_pending) { … 补投 … }
+解锁
+…
+g_cpu_leaving[cpu] = nullptr      // ← 在锁外
+g_cpu_in_sched[cpu] = 0
+```
+
+唤醒若落在“check `wake_pending` 之后、清 `g_cpu_leaving` 之前”：
+
+1. `g_cpu_running` 已换人，但 `g_cpu_leaving[cpu]` 仍是 prev；
+2. `bq_flush_pending` 看到 `sched_owner_cpu(prev) >= 0` → 置 `wake_pending`；
+3. 本次交接的检查**已经做过**，之后再没人看 `wake_pending`；
+4. prev 永久 `blocked`，且不在任何 ready 队列里。
+
+D2 消费者每秒 block/wake 数万次（1.5K 组 645k 次），撞上这个窗口的概率
+足够高。9K 组 block 次数少（~197k）没撞上。
+
+### 10.2 修复
+
+`g_cpu_leaving/g_cpu_in_sched` 的清零移进 **同一把 `prev->task_lock`**：
+
+```
+锁 prev->task_lock:
+    g_cpu_running[cpu] = to_run
+    if (prev->wake_pending) { … 补投 … }
+    g_cpu_leaving[cpu] = nullptr
+    g_cpu_in_sched[cpu] = 0
+解锁
+```
+
+这样 `bq_flush_pending` 与交接点的判断被同一把锁串行化：
+
+- 抢在交接前 → 看到 `g_cpu_running/leaving`，置 `wake_pending`，交接必然补投；
+- 抢在交接后 → 两者都已清，走 `set_ready + insert_ready_task`。
+
+`task_lock` 的锁序不变（仍是 `task_lock > sched_lock`，且清 leaving 不接触
+sched_lock）；`sched_commit_publish` 已在每核提交栈上运行，清 `g_cpu_leaving`
+不会让别的核访问 prev 的旧栈。
+
+### 10.3 D2 侧的安全网（防御性）
+
+`rx_drain` 末尾增加一次检查：若本次 drain 没从入槽路径取到等待者，但
+`consumer != nullptr && head != tail` 同时成立，则补取 + flush，并计入
+`rx_slot.wake_safety`。它覆盖“等待者仍留在槽里、但入槽路径没取到”这一类
+（正常不应发生），**不能**覆盖 10.1 那种“槽已被取走、任务没被调度”的
+形态——那个必须靠调度器修复。
+
+`e1000e status` 的 `rx_slot:` 行新增 `safety=` 与 `consumer=0|1`，
+下一次压测可直接判：`consumer=0` 且 `waits-wakes=1` 就是 10.1 复发。
+
+### 10.4 待重跑
+
+调度器修复后需重跑 `e1000e_rx_d2_stress.txt`（tester 仍带 linger）。
+判据新增：整轮结束 `wake_safety` 应为 0（或极少），且三个窗口都能收口
+（`received==limit` 或软 deadline 退出），不再出现 `job still pending`。

@@ -585,6 +585,19 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
 
     // D2：槽环锁已释放，才做唤醒（bq_flush_pending 内部取 task_lock →
     // sched_lock；与 TX 回收的两段式相同）。ISR 出口据 woke_out 返回调度 token。
+    //
+    // 安全网（2026-11-30 实机 1.5K 压测暴露）：如果本次 drain 没有从入槽
+    // 路径取到等待者，但「有帧 + 还有 consumer 登记」同时成立，说明唤醒在
+    // 某个交接窗口里丢了（实测 head-tail=1024、consumer 仍睡着）。这里补一次
+    // 取槽 + flush；它只是恢复，不改变正常路径。
+    if (wake_consumer == nullptr) {
+        spinlock_interrupt_about_guard g(rx_slots_.lock);
+        if (rx_slots_.consumer != nullptr && rx_slots_.head != rx_slots_.tail) {
+            wake_consumer = rx_slots_.consumer;
+            rx_slots_.consumer = nullptr;
+            ++rx_slots_.wake_safety;
+        }
+    }
     if (wake_consumer != nullptr) {
         ++rx_slots_.wake_calls;
         blocked_tasks_clamps_t clamp;
@@ -712,6 +725,7 @@ loc_code_t e1000e_device_v1_t::rx_arm(const rx_arm_params_t& p)
     rx_slots_.wait_calls = 0;
     rx_slots_.wait_wakes = 0;
     rx_slots_.wake_calls = 0;
+    rx_slots_.wake_safety = 0;
     rx_slots_.consumer = nullptr;       // D2 单消费者等待槽；arm 前必须为空
 
     rx_slots_meta_pa_ = meta_pa;

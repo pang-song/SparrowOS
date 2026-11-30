@@ -84,7 +84,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 
 | 子系统 | 锁序 | 权威位置 |
 |--------|------|----------|
-| Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock`；单槽版（调用号 9）为「调用方锁 > task_lock」 | `block_if_equal_pointer_draft.md` §二 / §七.10 |
+| Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock`；单槽版（调用号 9）为「调用方锁 > task_lock」；`sched_commit_publish` 在 `prev->task_lock` 内完成「换登记 + 补投 wake_pending + 清 `g_cpu_leaving`」，三者不可拆开（2026-11-30 丢唤醒修复） | `block_if_equal_pointer_draft.md` §二 / §七.10 / `per_processor_scheduler.cpp` 交接段注释 |
 | NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；等待位在 `sq_lock` 下，无独立队列锁 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock`）为**唯一写者锁 + 快照读锁**；叶锁，临界区内禁止 I/O / printk / 解析 / 分配。panic 旁路豁免（见 §四.5） | `kcirclebufflogMgr.h` |
 | r8169 TX | `tx.ring_lock` 独立；与 `tx_entry[].waitq.lock` **不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | `r8169_kernel_tx.cpp` 头注释 |
