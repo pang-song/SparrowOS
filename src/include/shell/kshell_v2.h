@@ -284,6 +284,10 @@ private:
     static int   read_line();             // 经 front.get_line 读入 s_line.raw_buffer，返回行长(<0=终止)
     static KURD_t parse_line(line_t* line);          // 复用旧词法（bin/hex/dec 自动识别）
     static KURD_t execute(const line_t* line);       // 查表 → 风控 → 确认 → handler(line, slice)
+    // 把本轮【实际执行的完整命令文本】作为切片（= 原始环的上游）首条记录。
+    // 放在核心而不是各前端：所有前端（脚本 / CI / 屏幕 / SpDB）自动获得审计条目，
+    // 且命令与它的输出同属一条 run，落盘回写不会把两者拆开。
+    static void  log_command(const char* text);
     static bool  confirm_dangerous(const kshell_v2_cmd_t* cmd);  // 经 front->confirm 取确认结果（非 get_line；策略归前端）
     static void  commit_and_emit();       // 输出两段：切片→持久环，再→前端回调
     static void  commit_slice_to_ring();  // 切片记录逐条【灌入 s_ring】（环自盖 ts/seq；分片落盘留后话）

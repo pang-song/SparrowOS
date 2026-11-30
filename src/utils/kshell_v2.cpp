@@ -51,6 +51,13 @@ inline KURD_t kurd_fail(uint16_t reason, uint8_t evt = 0)
     return KURD_t(result_code::FAIL, reason, module_code::INFRA,
                   KSHELL_V2_LOC, evt, level_code::ERROR, err_domain::CORE_MODULE);
 }
+
+// ── 本轮输入的原始命令文本（read_line 填写）──
+// 为什么要另存一份：parse_line 会【原地分词】——把 raw_buffer 里的空格/制表符
+// 改写成 '\0'。等走到 execute() 之前，raw_buffer 已经不再是一整条命令，因此
+// 想记「实际执行的完整命令」必须在这之前把原文拷出来。容量与 raw_buffer 同源
+// （LINE_MAX），不引入新的行长上限。
+char g_cmd_text[kshell_v2_cfg::LINE_MAX];
 }  // namespace
 
 // ════════════════════════════════════════════════════════════════
@@ -184,6 +191,7 @@ void* kshell_v2::main_loop(void* arg)
             if (lease != 0)
             {
                 s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+                log_command(g_cmd_text);          // exit 被拒也是一次实际执行的命令
                 s_slice->print(klog::level::WARNING,
                                "refused: kshell_log holds %c:; use reset\n",
                                (char)lease);
@@ -207,6 +215,12 @@ void* kshell_v2::main_loop(void* arg)
             const char* pos = s_front->position(s_front->in_ctx);
             if (pos) s_slice->print(klog::level::INFO, "[script] %s\n", pos);
         }
+
+        // ── 审计条目：本轮实际执行的完整命令 ──
+        //   position 只回答「死在哪一行」，落盘日志里没有命令正文就无法复核
+        //   「这一行到底发了什么」。命令正文必须进同一条切片，才能随同一次
+        //   commit → 原始环 → 落盘回写一起留下来。
+        log_command(g_cmd_text);
 
         execute(&s_line);
 
@@ -247,6 +261,7 @@ KURD_t kshell_v2::run_line(const char* text)
 
     // 与主循环同序：先重置切片（seq 基准继承会话环），再执行，最后两段输出。
     s_slice->reset(s_ring->get_soul()->accumulate_record_count);
+    log_command(text);          // 收尾命令（log flush / reset）同样要能被审计
     KURD_t r = execute(&s_line);
     commit_and_emit();
     return r;
@@ -340,7 +355,18 @@ void kshell_v2::register_builtin_commands()
 int kshell_v2::read_line()
 {
     if (!s_front || !s_front->get_line) return -1;
-    return s_front->get_line(s_front->in_ctx, s_line.raw_buffer, kshell_v2_cfg::LINE_MAX);
+    const int n = s_front->get_line(s_front->in_ctx, s_line.raw_buffer, kshell_v2_cfg::LINE_MAX);
+
+    // 原文快照：必须在 parse_line 之前取（分词会就地改 raw_buffer）。
+    // n==0（空行/暂无输入）不覆盖 —— 空行不会被 execute，快照只服务实际执行的命令。
+    if (n > 0)
+    {
+        uint32_t m = (uint32_t)n;
+        if (m >= kshell_v2_cfg::LINE_MAX) m = kshell_v2_cfg::LINE_MAX - 1;
+        for (uint32_t i = 0; i < m; ++i) g_cmd_text[i] = s_line.raw_buffer[i];
+        g_cmd_text[m] = '\0';
+    }
+    return n;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -443,6 +469,19 @@ KURD_t kshell_v2::execute(const line_t* line)
     KURD_t r = cmd->handler(line, *s_slice);
     if (error_kurd(r)) ++s_stats.commands_failed;
     return r;
+}
+
+// 把本轮实际执行的完整命令文本写进切片首条记录。
+//   · 位置：调用点都在 s_slice->reset() 之后、execute() 之前（或收尾命令之前）；
+//   · level=NOTICE + 前缀 "[cmd] "：与 handler 的 INFO 输出区分，读日志时一眼定位
+//     命令边界；同一 run 内它永远排第一；
+//   · 单条超过 LOG_LINE_MAX 时由 exec_log_slice::print 截断并在行尾补
+//     "...[truncated]"（显式标记，不静默丢）；命令行本身受 LINE_MAX(4096) 约束，
+//     1 KiB 以上的命令极罕见，真撞上也能从标记看出来。
+void kshell_v2::log_command(const char* text)
+{
+    if (!s_slice || text == nullptr || text[0] == '\0') return;
+    s_slice->print(klog::level::NOTICE, "[cmd] %s\n", text);
 }
 
 bool kshell_v2::confirm_dangerous(const kshell_v2_cmd_t* cmd)

@@ -39,6 +39,15 @@ static KURD_t command_unregister(const char* name);                 // 动态删
 - **输出**：① `commit_slice_to_ring()` 把切片灌进**会话持久环**；② `emit_slice_to_front()`
   把**整片切片**交给前端（`emit_one_run(out_ctx, const exec_log_slice*)`）。
 
+> **命令审计条目（2026-11-30）**：核心在 `s_slice->reset()` 之后、`execute()` 之前，
+> 把本轮【实际执行的完整命令原文】作为一条 `NOTICE` 记录写进切片：
+> body = `[cmd] <原文>`。`position` 只回答"死在哪一行"，命令正文必须和它的输出
+> 同属一条 run，才能随 `commit → 原始环 → 落盘回写` 一起留下来，否则日志卷里只有
+> 输出、没有"这条输出是谁产生的"。原文在 `read_line()` 里、`parse_line` 就地分词
+> **之前**拷出（`g_cmd_text`），所以参数与空白都是用户/脚本写的那一版。
+> `run_line()`（`log flush` / `reset` 等收尾命令）走同一个 `log_command()`，
+> 收尾命令同样可审计。所有前端（SCRIPT / CI / SCREEN / SpDB）自动获得该条目。
+
 终止：内建 `exit` 或前端 `get_line` 返回 <0。
 
 ## 4. 双层日志
