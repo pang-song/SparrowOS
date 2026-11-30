@@ -688,16 +688,21 @@ KURD_t rx_d1_body(void*)
     const long dmpc  = (long)r.at_teardown.mpc  - (long)r.at_setup.mpc;
     const long drnbc = (long)r.at_teardown.rnbc - (long)r.at_setup.rnbc;
 
+    // 分两行：klog 有单行上限，合成一行会把 `dropped` 及之后的判据字段截掉
+    // （QEMU 首跑实测：`... enqueued=64 dro`）。第一行只放退出/位图判据，
+    // 第二行放槽环/错误/中断计数。
     job_note(klog::level::INFO,
              "[e1000e] rx_d1: done expected=%u received=%u missing=%u "
              "duplicate=%u out_of_range=%u bad_len=%u hdr_mismatch=%u "
-             "disconnect=%u drained=%lu consumed=%lu enqueued=%lu "
-             "dropped=%lu oversize_for_slot=%lu non_eop=%lu bad_frame=%lu "
-             "runt=%lu irqs=%lu elapsed_ms=%lu\n",
+             "disconnect=%u\n",
              (unsigned)limit, (unsigned)received,
              (unsigned)(limit > received ? limit - received : 0u),
              (unsigned)dup, (unsigned)out_of_range, (unsigned)bad_len,
-             (unsigned)hdr_mismatch, disconnect ? 1u : 0u,
+             (unsigned)hdr_mismatch, disconnect ? 1u : 0u);
+    job_note(klog::level::INFO,
+             "[e1000e] rx_d1: stats drained=%lu consumed=%lu enqueued=%lu "
+             "dropped=%lu oversize_for_slot=%lu non_eop=%lu bad_frame=%lu "
+             "runt=%lu irqs=%lu elapsed_ms=%lu\n",
              (unsigned long)st.frames, (unsigned long)consumed,
              (unsigned long)enqueued, (unsigned long)dropped,
              (unsigned long)oversize_slot, (unsigned long)st.non_eop,
