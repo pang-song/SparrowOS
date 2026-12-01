@@ -1,0 +1,601 @@
+#pragma once
+/**
+ * r8169_device_v1.hpp — kernel.elf 独占的 RTL8168 设备对象（v1：TX 可用）
+ *
+ * 定位
+ * ----
+ *   本头**故意**与 kernel 世界耦合：直接用 `pcie_cfg`（ECAM）、
+ *   `pcie_type0`（BAR 版面）、`phyaddr_t` / `PHYACC_VA`（DMA 线性映射）、
+ *   `spinlock_cpp_t`、`bitmap_base`、调度器的单槽阻塞原语。
+ *   硬件契约（寄存器偏移 / 位 / 描述符 / PHY / tally / 固件格式）一律从
+ *   `r8169_abi` 取，本头不重复定义任何数值。
+ *
+ * 本跳边界（2026-12-01 设计方口径）
+ * --------------------------------
+ *   · **只提供 `online` / `offline` 两个生命周期入口，不提供显式软件复位。**
+ *     复位是 `online` 内部的 bring-up 步骤（先静默、后 PHY、再使能），
+ *     不作为一个可被任意调用的公共动作暴露。
+ *   · **中断只接受 MSI-X**。能力链上没有 MSI-X、或表 BAR 不可映射，
+ *     `online` 直接失败，不做 MSI / INTx 回退。
+ *   · **RX 不进入本头**：压测与软件栈设计是后续跳；本跳不预先设计
+ *     `rx_start/rx_drain/sink` 之类接口，避免把未验证的形状冻结成契约。
+ *   · **放行范围暂时只有 LpVice 上那颗 RTL8168H**：vendor 0x10ec、
+ *     device 0x8168、XID 0x541 / `RTL_GIGA_MAC_VER_46`。
+ *     其它任何身份都在写硬件之前失败（停在 `located` / `failed`），
+ *     不做“尽量试试”的兼容。
+ *   · **寄存器窗口取第一个可用内存 BAR**，不绑死 BAR0：RTL8168 在
+ *     `Config1.MEMMAP=0` 时 BAR0 是 256 B I/O 窗口。
+ *
+ * 固件处理的**两层分工**（设计方 2026-12-01 拍板）
+ * ----------------------------------------------
+ *   1. kshell 层：命令带一个 initramfs.img 地址参数，自己解析
+ *      `initramfs_header` 并 `initramfs_lookup("/rtl_nic/rtl8168h-2.fw")`；
+ *      解析失败只影响该命令，不影响驱动。
+ *   2. 设备层：`online(const r8169_blob_desc* fw)` 只接受一个
+ *      **已定位、只读、生命周期由调用方保证** 的字节视图。
+ *      本层不认识 initramfs、资产表、文件系统，也不复制字节。
+ *   8168H 有厂商 PHY 补丁（契约表 `chip_info::fw_name`）；`fw == nullptr`
+ *   时 `online` 显式失败，不偷偷降级成“没固件也试试”。
+ *
+ * 生命周期（四态 + failed）
+ * ------------------------
+ *     absent ──online──> located ──online──> quiesced ──online──> phy_ready
+ *                                                                   │
+ *                                                                   └──online──> tx_ready
+ *     tx_ready ──offline──> quiesced（保留 BAR 映射与身份）
+ *     failed   ──offline──> quiesced（能拉回就拉回；不能也保持 failed）
+ *
+ *   · `online()` 在 `tx_ready` 上重入 = 先 `offline()` 再走一遍；
+ *   · `offline()` **不 detach**：BAR 映射、身份、代数都保留，
+ *     下一次 online 不必重新扫 ECAM/BAR；
+ *   · `absent` 之外的阶段都允许 `offline()`，幂等。
+ *
+ * 为什么阶段里没有 `reset`：
+ *   复位只在 `quiesced` 这一步内部发生，而且是**两次**：
+ *     ① 接管时：清掉固件/PXE 可能留下的别人的环（复位不清环基址，
+ *        必须显式零化并回读，真机已证）；
+ *     ② PHY bring-up 之后、置 `CmdTxEnb` 之前：使能位必须在 PHY 之后。
+ *   把复位暴露成公共方法会诱导调用方绕过这个顺序 —— Q7 事故的指纹
+ *   （门铃被完全忽略、`DescOwn` 永不清）正是顺序错。
+ *
+ * TX 批次语义
+ * -----------
+ *   `send_frame_async()` 一次提交 N 帧，每帧**一个描述符**（不做分段、不做
+ *   TSO）。描述符 `opts1 = DescOwn | len | FirstFrag | LastFrag`
+ *   （环的物理最后一格再加 `RingEnd`）。RTL **没有** e1000e 的 RS/DD：
+ *   完成判据是硬件清 `DescOwn`。回收仍按「批」推进（只看批尾槽），
+ *   handle 仍按批生成，理由与 e1000e 相同：
+ *     · 中间帧没有独立完成事件，按槽判会卡死；
+ *     · 一批只唤醒一次，唤醒次数 = 提交次数，便于对账。
+ *
+ * 两条硬纪律（硬件事实，不是风格）
+ * ------------------------------
+ *   1. 满环时软件游标与硬件取指指针不可区分 → **永远留一个空槽**；
+ *      可用槽数 = `tx_desc_count - 在飞槽数 - 1`。
+ *   2. `IntrMitigate` 保持 0、不引入完成延迟；中断只负责“有完成”，
+ *      真正判定仍看描述符 `DescOwn`。
+ *
+ * 对象存放
+ * --------
+ *   `bitmap_base` 持有指向自身成员的指针 → **禁止拷贝/移动**。
+ *   调用方必须把实例放在静态存储上并 `new (ptr) r8169_device_v1_t(bdf)`
+ *   （禁止全局 C++ 构造函数；`-Werror=class-memaccess` 也不允许 memset
+ *   代替构造）。
+ */
+#include <stdint.h>
+
+#include "abi/src_loc.h"                                        // loc_code_t / SRC_LOC()
+#include "arch/x86_64/PCIe/pcie_config.h"                       // pcie_cfg::bdf_t
+#include "arch/x86_64/PCIe/pcie_type0_bars.h"                   // pcie_type0::result
+#include "arch/x86_64/core_hardwares/r8169/r8169_abi.hpp"        // 硬件契约
+#include "lib/bitmap.h"                                         // bitmap_base
+#include "memory/memory_base.h"                                 // phyaddr_t / vm_interval
+#include "util/lock.h"                                          // spinlock_cpp_t
+
+class task;                 // wait_slots[]：单槽等待者
+struct interrupt_token_t;   // MSI-X 向量 token
+
+class r8169_device_v1_t;
+/// ISR 入口：`interrupt_token_t.func` 直接取它的地址；token_private 存 this。
+uint64_t r8169_v1_tx_isr(interrupt_token_t* token);
+
+/**
+ * 一帧的物理视图。**缓冲归调用方**：驱动不复制、不分配、不回收帧内存，
+ * 只把 `frame_base` 写进描述符。调用方必须保证这段物理内存在批次完成前
+ * 不被释放/复用。
+ */
+struct r8169_frame_descriptor_t {
+    phyaddr_t frame_base;   ///< 从 14 B 以太头开始的**物理**地址
+    uint16_t  len;          ///< 含 14 B 头、**不含** FCS（FCS 由硬件追加）
+};
+
+/**
+ * PHY 固件字节视图（设备层唯一认识的固件形态）。
+ *
+ * 生命周期与地址空间由调用方保证，本对象只读、不接管、不释放：
+ *   · 通常是 initramfs 映射窗口内的只读指针；
+ *   · kshell 层负责“带地址参数 → 找 initramfs → lookup 路径”；
+ *   · 设备层只做格式校验 + opcode 播放。
+ */
+struct r8169_blob_desc {
+    const uint8_t* data = nullptr;
+    uint32_t       bytes = 0;
+
+    bool valid() const { return data != nullptr && bytes != 0; }
+};
+
+/**
+ * PHY 段日志落点。nullptr 的 `print` = 落 `klog::printk` 持久环；
+ * kshell 可以传命令输出切片（逐行上串口）。
+ */
+struct r8169_log_sink {
+    void (*print)(void* ud, uint8_t level, const char* fmt, ...);
+    void* ud;
+};
+
+class r8169_device_v1_t {
+    friend uint64_t r8169_v1_tx_isr(interrupt_token_t* token);
+
+public:
+    /// 本跳能到达的阶段。没有 rx 相关阶段：RX 不进入本头。
+    enum class phase_t : uint8_t {
+        absent = 0,   ///< 未定位；只有构造后的初值
+        located,      ///< 身份 + 寄存器窗口已映射，尚未写设备状态机
+        quiesced,     ///< 中断关、TX 停、内部复位完成、环寄存器清零并回读
+        phy_ready,    ///< 固件播放 + 自协商 + 链路已起（link 是 online 的硬条件）
+        tx_ready,     ///< TX 环编程、ChipCmd.TE 已置、MSI-X 已 arm
+        failed,       ///< 任意一步失败；offline() 尽量拉回 quiesced
+    };
+
+    enum class link_state_t : uint8_t {
+        unknown = 0,
+        down,
+        up,
+    };
+
+    /// 统计与证据。所有 TX 写者都在 `TX_lock` 内或 ISR 原子计数里。
+    struct stats_t {
+        // ── 生命周期证据 ─────────────────────────────────────────
+        uint64_t reset_polls_used;      ///< 第一次内部复位实际用掉的轮数
+        uint64_t reset2_polls_used;     ///< 第二次（PHY 之后）复位轮数
+        bool     quiesce_zero_verified; ///< 环寄存器显式零化后回读一致
+        bool     phy_fw_ok;             ///< 固件格式 + 播放都成功
+        bool     link_up;               ///< 自协商后链路是否起来
+        uint32_t link_waited_ms;        ///< 等链路实际耗时
+        uint32_t link_speed_mbps;       ///< 解码后的速率；0 = 未知
+        bool     link_full_duplex;
+
+        // ── TX 提交 / 完成 ───────────────────────────────────────
+        uint64_t batches_submitted;
+        uint64_t frames_submitted;
+        uint64_t batches_completed;
+        uint64_t frames_completed;
+        uint64_t doorbells;             ///< TxPoll.NPQ 写次数（一批一次）
+        uint64_t reclaimed_slots;       ///< 回收的槽数累计
+        uint64_t rejected_not_ready;    ///< phase != tx_ready 的提交
+        uint64_t rejected_no_room;      ///< 留一空槽后仍放不下
+        uint64_t rejected_bad_len;      ///< len < 14 或 > max_frame_bytes
+        uint64_t rejected_bad_arg;      ///< desc_arr / out_wait_token 为空
+        uint64_t tx_stuck_polls;        ///< 队头批次连续未完成的自增计数
+        uint64_t last_completed_handle;
+
+        // ── 中断面 ───────────────────────────────────────────────
+        uint64_t tx_irqs;               ///< ISR 命中 TX 原因位的次数
+        uint64_t isr_entries;           ///< ISR 进入次数（含空 IntrStatus）
+        uint64_t isr_spurious;          ///< 进入但 IntrStatus == 0
+        uint64_t isr_unhandled;         ///< 读到未 arm 原因的次数（mask-on-fault）
+        uint64_t wait_calls;            ///< tx_wait_on 调用次数
+        uint64_t wait_blocks;           ///< 真的落槽睡下去的次数
+        uint64_t wait_wakeups;          ///< 由 ISR/offline 唤醒返回的次数
+        uint64_t wait_races;            ///< 进 tx_wait_on 时谓词已翻、直接返回
+        uint64_t wait_spurious;         ///< 醒来但谓词仍相等（正常恒 0）
+        uint64_t wait_aborted;          ///< 醒来发现 phase 已离开 tx_ready
+        uint64_t teardown_isr_busy;     ///< teardown 时 ISR 仍在飞、跳过环释放
+    };
+
+    // ── 构造（BDF 由调用方注入；不做内部枚举、不碰硬件、不失败）──────
+    /**
+     * 构造函数只做「字段初始化 + 绑定 bdf + `flying_slots.enable(raw_map, 256)`」。
+     *
+     * 为什么必须显式 enable：`bitmap_base` 没有构造函数（`bitmap`/`bitcount`
+     * 是裸成员），不 enable 就是野指针；而 `TX_complex_t` 含
+     * `spinlock_cpp_t`，不是 POD，不能靠 memset。
+     * 这是本头唯一「清零 ≠ 构造」的落点，改动时不要顺手换掉。
+     */
+    explicit r8169_device_v1_t(const pcie_cfg::bdf_t& bdf);
+
+    r8169_device_v1_t(const r8169_device_v1_t&) = delete;
+    r8169_device_v1_t& operator=(const r8169_device_v1_t&) = delete;
+
+    // ── 生命周期（只有 online / offline）──────────────────────────
+    /**
+     * 把设备从任意阶段带到 `tx_ready`。失败返回 `SRC_LOC()` 并置 `failed`
+     * （已分配的资源在返回前释放，不留给下一次猜）。
+     *
+     * 完整顺序（每一步都是硬顺序，不接受“看起来等价”的重排）：
+     *
+     *   ① locate（若尚未 located）
+     *        vendor/device/revision；ECAM 页；`pcie_type0::probe` 探 BAR；
+     *        Command 只置 MEM；**第一个可用内存 BAR** 映射 UC；
+     *        读 `TxConfig` 取 XID，查 `r8169_abi::device::get_chip_version`。
+     *
+     *   ② 身份门禁（写硬件之前）
+     *        只放行 vendor=0x10ec / device=0x8168 /
+     *        XID=0x541 / version=RTL_GIGA_MAC_VER_46。
+     *        其它任何身份 → `failed`，**一个设备寄存器都不写**。
+     *
+     *   ③ Command |= MEM | BusMaster（DMA 前提）
+     *
+     *   ④ quiesce（第一次内部复位）
+     *        IntrMask=0 → 读 IntrStatus 并 W1C 清残留 → ChipCmd=0
+     *        → ChipCmd.CmdReset 并轮询自清（100 × 100 µs）
+     *        → 显式零化 TxDescStartAddr / RxDescStartAddr / CounterAddr
+     *          并回读。
+     *        **不能**用“复位后读回 0”当判据：真机已证复位不清环基址。
+     *
+     *   ⑤ PHY bring-up（`fw` 在此使用）
+     *        固件格式校验 → opcode 播放（GPHY_OCP / MAC OCP 双通道）
+     *        → PHY 软复位 → 写通告 → 重启自协商 → 有界等链路。
+     *        `fw == nullptr` / 格式非法 / 播放失败 / 链路未起 → `failed`。
+     *        **不降级**：8168H 没有厂商补丁不算“可工作的 online”。
+     *
+     *   ⑥ 第二次内部复位（PHY 之后）
+     *        与 ④ 同一份语义。使能位必须在 PHY 之后置（Q7）。
+     *
+     *   ⑦ tx_setup
+     *        分配 256 × 16 B 环（4 KiB，页对齐）；
+     *        Cfg9346 解锁 → MaxTxPacketSize（VER_46 属 evl_up → EarlySize）
+     *        → 锁回；写 TSAD（先 high 后 low）并回读；
+     *        ChipCmd |= CmdTxEnb；TxConfig = burst | IFG | auto-fifo；
+     *        IntrMask=0、IntrStatus W1C 清残留。
+     *        顺序依据是真机 W-C1 的实测，不是 Linux 字面顺序；
+     *        写 TSAD 同时把软件游标归零。
+     *
+     *   ⑧ isr_setup（MSI-X only）
+     *        能力链找 0x11；表所在 BAR 必须可映射；全表项先 Mask；
+     *        申请向量；编程 entry[0]；最后 `IntrMask = TX 原因位` +
+     *        Enable=1 + FunctionMask=0。
+     *        没有 MSI-X / 表 BAR 不可映射 / 向量申请失败 → `failed`，
+     *        **不回退 MSI/INTx**。
+     *
+     *   ⑨ phase = tx_ready。
+     *
+     * 执行上下文：要求线程上下文且允许睡眠（PHY 自协商会等 2~3 s）。
+     * **panic 路径不能用本函数**。
+     */
+    loc_code_t online(const r8169_blob_desc* fw);
+
+    /**
+     * 从任意阶段回到 `quiesced`（保留 BAR 映射、身份、generation）。
+     *
+     * 顺序（与 online 反序，任何一步失败都不提前 free 环）：
+     *   1. 若 MSI-X active：`IntrMask=0` → `IntrStatus` W1C 清残留
+     *      → 表项 Mask → 配置空间 Enable=0 / FunctionMask=1；
+     *   2. 有界等 ISR in-flight 归零；
+     *   3. 释放向量；
+     *   4. `ChipCmd=0`（先停 TX/RX）；
+     *   5. 放弃在飞批次：清 handle、`++slot_generation[]`、
+     *      **取走等待者并唤醒**；
+     *   6. 零化 TxDescStartAddr / RxDescStartAddr / CounterAddr 并回读；
+     *      回读不通过 → 把 TSAD 指到永久全零静态隔离区，再释放原环；
+     *   7. 释放环内存；phase = quiesced。
+     *
+     * 被唤醒的 `tx_wait_on()` 只能知道“这批结束了”，拿不到成败；
+     * 它醒来先看 `phase()`，发现已离开 `tx_ready` 就返回 `SRC_LOC()`，
+     * 不把“被放弃”当“已完成”。
+     */
+    loc_code_t offline();
+
+    // ── 数据面（本跳唯一目标）─────────────────────────────────────
+    /**
+     * 按 `desc_arr[0..descs_count-1]` 顺序把 N 帧倾倒到 TX 环，写
+     * `TxPoll.NPQ` 门铃后立即返回；整批 handle 写入 `*out_wait_token`。
+     *
+     * handle 编码（与 e1000e 同构，便于共用 dump/CI 断言）：
+     *   bit  0..15  批尾槽号
+     *   bit 16..23  TX 队列号（v1 恒 0）
+     *   bit 24..31  保留，写 0
+     *   bit 32..63  per-slot generation（槽每完成一批 +1）
+     *
+     * generation 从 1 起：槽 0 + 队列 0 + gen 0 会编码成 0，与 `token_none`
+     * 撞车。环重建不清 generation：跨周期的旧 handle 必须继续被识别为
+     * “已完成”，否则会误等到新批次。
+     *
+     * 前置检查（全部在 TX_lock 内、先检查后写描述符，失败不留半批）：
+     *   1. phase == tx_ready；
+     *   2. `desc_arr/out_wait_token` 非空；
+     *   3. `1 <= descs_count <= tx_desc_count - 1`；
+     *   4. 每帧 `14 <= len <= max_frame_bytes`（默认 9014）；
+     *   5. 可用槽数 ≥ descs_count。
+     */
+    loc_code_t send_frame_async(r8169_frame_descriptor_t* desc_arr,
+                                uint16_t descs_count,
+                                uint64_t* out_wait_token);
+
+    /**
+     * 回收：从 `next_to_clean` 起逐批看**批尾槽的 DescOwn**；批尾被硬件清零
+     * 则整批释放、`++slot_generation[批尾]`、清 handle。返回本次回收槽数。
+     *
+     * 主调用者是 TX ISR；公开入口留给诊断/兜底。两个调用者走同一份
+     * `reclaim_core()`，语义一致。
+     *
+     * 唤醒纪律（锁序 `TX_lock > task_lock`）：
+     *   · 锁内只判完成、释放槽、翻谓词、**取走**等待者；
+     *   · 出锁后才 `bq_flush_pending()`；
+     *   · 一次回收可能完成很多批，clamp 装满时先出锁冲刷再回来。
+     */
+    uint16_t tx_reclaim();
+
+    /**
+     * 等待该 handle 对应的批次完成。真阻塞（`block_if_equal_slot`），
+     * 没有超时出口；硬件挂死时等待者会一直睡，可观测性交给 stats/CI。
+     *
+     * 返回 0：批次已完成（进入时已完成与睡下后被唤醒同义）。
+     * 返回 `SRC_LOC()`：参数非法，或进入/醒来时 `phase() != tx_ready`
+     * （后者说明是 `offline()` 放弃批次把你叫醒的，不是成功）。
+     *
+     * 纪律：**一批只允许一个等待者**；第二个等待者会在 trap 内 panic。
+     */
+    loc_code_t tx_wait_on(uint64_t wait_token);
+
+    /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
+    uint16_t tx_free_slots();
+
+    // ── handle 编解码（dump/CI 断言要用，故公开）──────────────────
+    static constexpr uint64_t handle_slot_mask = 0x000000000000FFFFull;
+    static constexpr uint64_t handle_qid_mask  = 0x0000000000FF0000ull;
+    static constexpr uint64_t handle_qid_shift = 16;
+    static constexpr uint64_t handle_gen_shift = 32;
+
+    static constexpr uint64_t make_handle(uint16_t slot, uint8_t qid, uint32_t gen)
+    {
+        return (uint64_t)slot
+             | ((uint64_t)qid << handle_qid_shift)
+             | ((uint64_t)gen << handle_gen_shift);
+    }
+    static constexpr uint16_t handle_slot(uint64_t h)
+    { return (uint16_t)(h & handle_slot_mask); }
+    static constexpr uint8_t handle_qid(uint64_t h)
+    { return (uint8_t)((h & handle_qid_mask) >> handle_qid_shift); }
+    static constexpr uint32_t handle_gen(uint64_t h)
+    { return (uint32_t)(h >> handle_gen_shift); }
+
+    // ── 观测 ─────────────────────────────────────────────────────
+    phase_t phase() const { return phase_; }
+    uint16_t vendor_id() const { return vendor_id_; }
+    uint16_t device_id() const { return device_id_; }
+    uint8_t  revision() const { return revision_; }
+    uint32_t xid() const { return xid_; }
+    r8169_abi::device::mac_version mac_version() const { return mac_version_; }
+    const char* chip_name() const { return chip_name_; }
+    const char* fw_name() const { return fw_name_; }
+
+    /// 寄存器窗口（第一个可用内存 BAR）的位置与尺寸。
+    uint8_t  bar_index() const { return bar_index_; }
+    uint64_t bar_pa() const { return bar_pa_; }
+    uint64_t bar_bytes() const { return bar_bytes_; }
+
+    const stats_t& stats() const { return stats_; }
+    link_state_t link_state() const { return link_state_; }
+
+    /// 站 MAC（MAC0/MAC4）。`tx_setup()` 成功后读一次并缓存；
+    /// 返回 false = 缓存尚无效（还没成功 online）。
+    bool station_mac(uint8_t out[6]) const;
+
+    /// PHY 段日志落点。nullptr = 落 klog 持久环。
+    void set_log_sink(const r8169_log_sink& sink) { log_sink_ = sink; }
+
+    /// MSI-X 面观测（未建立时 vector=0xFF、cap=0、active=false）。
+    bool    msix_active() const { return msix_active_; }
+    uint8_t msix_vector() const { return msix_vector_; }
+    uint8_t msix_cap_offset() const { return msix_cap_off_; }
+    uint16_t msix_vectors() const { return msix_vectors_; }
+    uint16_t msix_ctrl_at_probe() const { return msix_ctrl_at_probe_; }
+    uint16_t intr_mask_armed() const { return intr_mask_armed_; }
+
+    /**
+     * 寄存器直读/直写（仅诊断与静默/回读使用；数据面走描述符）。
+     * 未映射时返回 0xFFFFFFFF / 写入无效 —— 调用方必须先用 `phase()`
+     * 保证已 locate。
+     */
+    uint32_t read_reg(uint32_t off) const;
+    void     write_reg(uint32_t off, uint32_t value);
+    uint8_t  read_reg8(uint32_t off) const;
+    void     write_reg8(uint32_t off, uint8_t value);
+    uint16_t read_reg16(uint32_t off) const;
+    void     write_reg16(uint32_t off, uint16_t value);
+
+    /// MMIO 写屏障：回读一个与写操作无关的寄存器把写压到设备。
+    /// 所有“写完立刻回读校验”的路径在写与回读之间都要过它。
+    void flush_mmio() const;
+
+    /// 默认 MTU / 单帧最大 L2 长度（含 14 B 头、不含 FCS）。
+    /// 与 IPC/协议前端的参数上界必须一致，故公开。
+    static constexpr uint16_t default_mtu_bytes       = 9000;
+    static constexpr uint16_t default_max_frame_bytes = default_mtu_bytes + 14;
+
+private:
+    // ── 环与槽位 ─────────────────────────────────────────────────
+    static constexpr uint16_t tx_desc_count = 256;
+    static constexpr uint16_t min_frame_bytes = 14;
+    static constexpr uint16_t max_frame_bytes = default_max_frame_bytes;
+
+    /// 环深必须是 2 的幂（`next_index` 用取模通用式，但位图容量按 256）。
+    static_assert((tx_desc_count & (tx_desc_count - 1)) == 0,
+                  "TX ring depth must be a power of two");
+    static_assert((tx_desc_count + 63) / 64 == 4,
+                  "flying_slots_raw_map[] length must match tx_desc_count");
+
+    static constexpr uint64_t token_none = 0;
+    static constexpr uint32_t slot_generation_init = 1;
+
+    struct alignas(64) TX_complex_t {
+        phyaddr_t                  ring_pa;  ///< 环物理基址（TSAD 写它）
+        r8169_abi::desc::tx_desc*  ring;     ///< 环虚拟视图（PHYACC_VA）
+
+        uint16_t next_to_use;    ///< 下一个可写槽（软件游标）
+        uint16_t next_to_clean;  ///< 下一个待回收的**批首**槽
+
+        bitmap_base flying_slots;
+        uint64_t    flying_slots_raw_map[4];
+        uint16_t    free_slots;  ///< 已扣除留空那一个的可用槽数
+
+        /// 仅在批首槽上有意义：该批的最后一个槽号。
+        uint16_t batch_last_slot[tx_desc_count];
+
+        /// 仅在批尾槽上可能非 0：在飞批次 handle。
+        uint64_t block_tokens[tx_desc_count];
+
+        /// 每槽批次代数，只用于生成不重复 handle；环重建不清零。
+        uint32_t slot_generation[tx_desc_count];
+
+        spinlock_cpp_t TX_lock;
+
+        /// 每槽一个单槽等待者（futex 语义：一槽最多一个人）。
+        alignas(64) task* wait_slots[tx_desc_count];
+    };
+
+    // ── 阶段实现 ─────────────────────────────────────────────────
+    /// 只读身份与 BAR 版面；不判家族门禁、不动 BusMaster。
+    loc_code_t identify(pcie_type0::result* bars);
+
+    /// absent → located：identity + 第一个可用内存 BAR 的 UC 映射。
+    loc_code_t locate();
+
+    /// → quiesced：中断关、停 TX/RX、内部复位、环寄存器零化并回读。
+    /// @param polls_used 输出本次复位轮询次数（可为 nullptr）
+    loc_code_t quiesce(uint32_t* polls_used);
+
+    /// quiesced → phy_ready：固件格式校验 + 播放 + PHY 复位/通告/自协商/等链路。
+    loc_code_t phy_bringup(const r8169_blob_desc* fw);
+
+    /// → tx_ready：环内存 + TSAD + MTPS + ChipCmd.TE + TxConfig。
+    loc_code_t tx_setup();
+    void       tx_teardown();
+
+    /// → tx_ready 的最后一步：MSI-X only 的中断面。
+    loc_code_t isr_setup();
+    void       isr_teardown();
+
+    /// ISR 本体（ISR 上下文）。返回 `TOKEN_FLAG_MASK_TOKEN_SCHEDULE`
+    /// 表示本次唤醒了至少一个等待者。
+    uint64_t on_interrupt();
+
+    /**
+     * 回收核心：返回本次回收槽数；`woke_out` 报告是否取走了等待者。
+     * 调用者不持 TX_lock（函数内部按 clamp 分段加锁/冲刷）。
+     */
+    uint16_t reclaim_core(bool* woke_out);
+
+    // ── PCI / BAR ────────────────────────────────────────────────
+    /// 把 `bars.bars[idx]` 映射成 UC 窗口；成功时更新 bar_* 字段。
+    loc_code_t map_mem_bar(const pcie_type0::result& bars, uint8_t idx,
+                           vm_interval* mapped_out,
+                           volatile uint8_t** regs_out);
+
+    /// 能力链上找第一个指定 ID 的能力；返回 0 = 未找到。
+    uint8_t find_capability(uint8_t cap_id) const;
+
+    // ── 内部复位 / 静默 ──────────────────────────────────────────
+    /// `ChipCmd = CmdReset` → 等自清（100 × 100 µs）；不重试。
+    loc_code_t hw_reset(uint32_t* polls_used);
+
+    /// 显式零化三个环基址寄存器并回读；不一致返回 SRC_LOC()。
+    loc_code_t zero_ring_registers();
+
+    // ── PHY / 固件 ───────────────────────────────────────────────
+    bool phy_ocp_usable() const;
+    bool gphy_ocp_read(uint32_t addr, uint16_t* out);
+    bool gphy_ocp_write(uint32_t addr, uint16_t val);
+    bool mac_ocp_read(uint32_t reg, uint16_t* out);
+    bool mac_ocp_write(uint32_t reg, uint16_t val);
+
+    /// MII 寄存器（标准 0x00..0x1f，经 GPHY_OCP）。
+    bool mii_read(uint32_t reg, uint16_t* out);
+    bool mii_write(uint32_t reg, uint16_t val);
+
+    /// 固件 blob 的格式校验 + opcode 播放（无文件系统依赖）。
+    bool play_firmware(const r8169_blob_desc& fw);
+
+    /// PHY 软复位 → 写通告 → 重启自协商 → 有界等链路。
+    loc_code_t phy_reset_and_autoneg(uint32_t link_timeout_ms,
+                                     uint32_t* waited_ms, bool* up);
+    loc_code_t phy_wait_link(uint32_t timeout_ms, uint32_t* waited_ms, bool* up);
+    bool phy_read_status(bool* link, bool* aneg_done, uint16_t* bmsr_raw);
+    void observe_link_state();
+
+    // ── 小工具 ───────────────────────────────────────────────────
+    static uint16_t next_index(uint16_t idx)
+    {
+        ++idx;
+        return idx == tx_desc_count ? 0 : idx;
+    }
+
+    uint16_t free_slots_locked() const;
+    bool slot_busy_locked(uint16_t idx) const { return TX.flying_slots[idx]; }
+
+    /// PHY 段日志：有 sink 走 sink，否则落 klog；前缀 `[r8169] ` 在实现侧补。
+    void log_line(uint8_t level, const char* fmt, ...)
+        __attribute__((format(printf, 3, 4)));
+
+    // ── 字段 ─────────────────────────────────────────────────────
+    pcie_cfg::bdf_t bdf_;
+    phase_t          phase_;
+    uint16_t         vendor_id_;
+    uint16_t         device_id_;
+    uint8_t          revision_;
+
+    // 芯片身份（locate() 从 TxConfig 读 XID 后填充）
+    uint32_t                       xid_;
+    r8169_abi::device::mac_version mac_version_;
+    const char*                    chip_name_;
+    const char*                    fw_name_;
+
+    r8169_log_sink log_sink_;
+
+    // 寄存器窗口（第一个可用内存 BAR；不假定 BAR0）
+    uint8_t            bar_index_;
+    uint64_t           bar_pa_;
+    uint64_t           bar_bytes_;
+    volatile uint8_t*  regs_;
+    vm_interval        bar_map_;      ///< 已解析的映射区间（unmap 用）
+    bool               bar_mapped_;
+    pcie_type0::result bars_;         ///< MSI-X 表 BAR 选址要用
+
+    // 接管时现场证据
+    uint16_t chipcmd_at_probe_;
+    uint16_t intrmask_at_probe_;
+    uint16_t intrstatus_at_probe_;
+    uint32_t txconfig_at_probe_;
+    uint32_t tsad_at_probe_lo_;
+    uint32_t tsad_at_probe_hi_;
+
+    // 链路观测
+    link_state_t link_state_;
+    uint32_t     link_speed_mbps_;
+    bool         link_full_duplex_;
+
+    // 站 MAC 缓存（tx_setup 成功后填充）
+    uint8_t mac_[6];
+    bool    mac_valid_;
+
+    // ── MSI-X 现场 ───────────────────────────────────────────────
+    uint8_t          msix_cap_off_;
+    uint16_t         msix_vectors_;
+    uint16_t         msix_ctrl_at_probe_;
+    uint8_t          msix_table_bir_;
+    uint32_t         msix_table_offset_;
+    uint64_t         msix_table_pa_;
+    uint64_t         msix_table_bytes_;
+    volatile void*   msix_table_va_;
+    bool             msix_table_mapped_;
+    uint8_t          msix_vector_;
+    uint32_t         msix_cpu_id_;
+    uint32_t         msix_x2apic_id_;
+    uint16_t         intr_mask_armed_;
+    bool             msix_active_;
+    volatile uint32_t isr_inflight_;
+
+    TX_complex_t TX;
+    stats_t      stats_;
+};
