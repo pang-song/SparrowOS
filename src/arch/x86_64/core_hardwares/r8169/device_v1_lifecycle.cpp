@@ -48,6 +48,7 @@
 #include <cstdarg>
 
 #include "abi/os_error_definitions.h"                 // KURD_t / error_kurd
+#include "Scheduler/kthread_abi.h"                    // kthread_sleep
 #include "arch/x86_64/PCIe/pcie_type0_bars.h"
 #include "ktime.h"                                    // microsecond_polling
 #include "log/printk.h"                               // klog::printk / level
@@ -472,6 +473,56 @@ loc_code_t r8169_device_v1_t::quiesce(uint32_t* polls_used)
 }
 
 // ════════════════════════════════════════════════════════════════
+// hw_init_8168g — B3：Linux `rtl_hw_init_8168g()`（probe 期状态机）
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * 8168g 系（VER_40..48，含本机的 VER_46）在 probe 阶段必须走一遍的
+ * MCU / link-list 握手。Linux 在 `rtl_hw_initialize()` 里、*第一次复位之前*
+ * 调用（r8169_main.c:5499-5512）。
+ *
+ * 少这一步时，MCU 的 `NOW_IS_OOB` 状态与 link-list share FIFO 的 ready
+ * 握手都没归位，后续寄存器写入的可见性没有保证。
+ *
+ * 时序常量照 Linux：`msleep(1)`；`r8168g_wait_ll_share_fifo_ready` 是
+ * 100 次 × 42 µs 的轮询（rtl_loop_wait_high(…, 100, 42)）。
+ */
+loc_code_t r8169_device_v1_t::hw_init_8168g()
+{
+    if (regs_ == nullptr)
+        return SRC_LOC();
+
+    // ① 先打开 RXDV gate（Linux rtl_enable_rxdvgate），再停 TX/RX。
+    write_reg(regs::MISC, read_reg(regs::MISC) | rbits::RXDV_GATED_EN);
+    write_reg8(regs::ChipCmd,
+               static_cast<uint8_t>(read_reg8(regs::ChipCmd) &
+                                    static_cast<uint8_t>(
+                                        ~(rbits::CmdTxEnb | rbits::CmdRxEnb))));
+    flush_mmio();
+    kthread_sleep(1000);   // Linux msleep(1)
+
+    // ② 清 MCU.NOW_IS_OOB。
+    write_reg8(regs::MCU,
+               static_cast<uint8_t>(read_reg8(regs::MCU) & ~rbits::NOW_IS_OOB));
+
+    // ③ 0xe8de 两次握手，每次都要等 link-list share FIFO ready。
+    (void)mac_ocp_modify(0xe8de, 1u << 14, 0u);
+    for (uint32_t i = 0; i < 100u; ++i) {
+        if ((read_reg8(regs::MCU) & rbits::LINK_LIST_RDY) != 0)
+            break;
+        ktime::microsecond_polling(42);
+    }
+    (void)mac_ocp_modify(0xe8de, 0u, 1u << 15);
+    for (uint32_t i = 0; i < 100u; ++i) {
+        if ((read_reg8(regs::MCU) & rbits::LINK_LIST_RDY) != 0)
+            break;
+        ktime::microsecond_polling(42);
+    }
+
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════
 // online — 生命周期编排（本跳只负责“到 quiesced 为止”的硬顺序）
 // ════════════════════════════════════════════════════════════════
 
@@ -533,6 +584,14 @@ loc_code_t r8169_device_v1_t::online(const r8169_blob_desc* fw)
         }
     }
 
+    // ③'' B3：8168g 系 probe 期 MCU/link-list 握手（Linux rtl_hw_initialize，
+    //      位置在第一次复位之前）。失败即停，不带着半初始化状态继续。
+    if (hw_init_8168g() != 0) {
+        log_line(klog::level::ERROR, "online: hw_init_8168g failed");
+        phase_ = phase_t::failed;
+        return SRC_LOC();
+    }
+
     // ④ 第一次静默：清掉固件/PXE 可能留下的别人的环。
     uint32_t polls = 0;
     if (quiesce(&polls) != 0) {
@@ -540,7 +599,6 @@ loc_code_t r8169_device_v1_t::online(const r8169_blob_desc* fw)
         return SRC_LOC();
     }
     stats_.reset_polls_used = polls;
-
     // ⑤ PHY bring-up（固件播放 + 自协商 + 链路）。实现见后续跳。
     if (phy_bringup(fw) != 0) {
         log_line(klog::level::ERROR, "online: phy bring-up failed");

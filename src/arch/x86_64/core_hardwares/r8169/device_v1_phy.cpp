@@ -39,6 +39,12 @@ namespace fwabi = r8169_abi::fw;
 constexpr uint32_t kOcpPollCount      = 10;
 constexpr uint32_t kOcpPollIntervalUs = 25;
 
+// ERI / EPHY 窗口预算（照 Linux：ERI 100×100 µs，EPHY 10×10 µs + 10 µs 尾延迟）
+constexpr uint32_t kEriPollCount       = 100;
+constexpr uint32_t kEriPollIntervalUs  = 100;
+constexpr uint32_t kEphyPollCount      = 10;
+constexpr uint32_t kEphyPollIntervalUs = 10;
+
 // 固件头布局（r8169_firmware.hpp 的 packed fw_info）
 constexpr uint32_t kFwInfoBytes = 45;
 constexpr uint32_t kOffMagic   = 0;
@@ -136,6 +142,113 @@ bool r8169_device_v1_t::mac_ocp_read(uint32_t reg, uint16_t* out)
     write_reg(regs::OCPDR, (reg & 0xFFFFu) << 15);
     *out = static_cast<uint16_t>(read_reg(regs::OCPDR) & 0xFFFFu);
     return true;
+}
+
+bool r8169_device_v1_t::mac_ocp_modify(uint32_t reg, uint16_t mask, uint16_t set)
+{
+    uint16_t v = 0;
+    if (!mac_ocp_read(reg, &v))
+        return false;
+    return mac_ocp_write(reg, static_cast<uint16_t>((v & ~mask) | set));
+}
+
+// ── ERI（ExGMAC 扩展空间）────────────────────────────────────────
+// Linux `_rtl_eri_write/_rtl_eri_read` 的等价物。写：ERIDR 先落值，再写
+// ERIAR（含 WRITE 命令 + byte-enable mask + 地址），硬件完成后自清 FLAG。
+// 读：ERIAR 只写地址（READ 命令 + 全 mask），完成后 FLAG 置位，数据在 ERIDR。
+
+bool r8169_device_v1_t::eri_write(uint32_t addr, uint32_t mask, uint32_t val)
+{
+    if (regs_ == nullptr || (addr & 3u) != 0 || mask == 0)
+        return false;
+
+    write_reg(regs::ERIDR, val);
+    write_reg(regs::ERIAR,
+              rbits::ERIAR_WRITE_CMD | rbits::ERIAR_EXGMAC | mask | addr);
+    for (uint32_t i = 0; i < kEriPollCount; ++i) {
+        if ((read_reg(regs::ERIAR) & rbits::ERIAR_FLAG) == 0)
+            return true;
+        ktime::microsecond_polling(kEriPollIntervalUs);
+    }
+    log_line(klog::level::ERROR,
+             "eri: write timeout addr=0x%x mask=0x%x val=0x%08x",
+             static_cast<unsigned>(addr), static_cast<unsigned>(mask),
+             static_cast<unsigned>(val));
+    return false;
+}
+
+bool r8169_device_v1_t::eri_read(uint32_t addr, uint32_t* out)
+{
+    if (regs_ == nullptr || out == nullptr || (addr & 3u) != 0)
+        return false;
+
+    write_reg(regs::ERIAR,
+              rbits::ERIAR_READ_CMD | rbits::ERIAR_EXGMAC |
+              rbits::ERIAR_MASK_1111 | addr);
+    for (uint32_t i = 0; i < kEriPollCount; ++i) {
+        if ((read_reg(regs::ERIAR) & rbits::ERIAR_FLAG) != 0) {
+            *out = read_reg(regs::ERIDR);
+            return true;
+        }
+        ktime::microsecond_polling(kEriPollIntervalUs);
+    }
+    log_line(klog::level::ERROR, "eri: read timeout addr=0x%x",
+             static_cast<unsigned>(addr));
+    return false;
+}
+
+bool r8169_device_v1_t::eri_modify(uint32_t addr, uint32_t set, uint32_t clear)
+{
+    uint32_t v = 0;
+    if (!eri_read(addr, &v))
+        return false;
+    return eri_write(addr, rbits::ERIAR_MASK_1111,
+                     (v & ~clear) | set);
+}
+
+// ── EPHY（MAC 侧内嵌 PHY，EPHYAR 窗口）────────────────────────────
+// Linux `rtl_ephy_write`：写 FLAG 置位、完成后硬件自清；写完固定 udelay(10)。
+// 读：只写地址，等 FLAG 置位后取低 16 位。
+
+bool r8169_device_v1_t::ephy_read(uint32_t reg, uint16_t* out)
+{
+    if (regs_ == nullptr || out == nullptr || reg > 0x1fu)
+        return false;
+
+    write_reg(regs::EPHYAR,
+              (reg & rbits::EPHYAR_REG_MASK) << rbits::EPHYAR_REG_SHIFT);
+    for (uint32_t i = 0; i < kEphyPollCount; ++i) {
+        const uint32_t v = read_reg(regs::EPHYAR);
+        if ((v & rbits::EPHYAR_FLAG) != 0) {
+            *out = static_cast<uint16_t>(v & rbits::EPHYAR_DATA_MASK);
+            return true;
+        }
+        ktime::microsecond_polling(kEphyPollIntervalUs);
+    }
+    log_line(klog::level::ERROR, "ephy: read timeout reg=0x%x",
+             static_cast<unsigned>(reg));
+    return false;
+}
+
+bool r8169_device_v1_t::ephy_write(uint32_t reg, uint16_t val)
+{
+    if (regs_ == nullptr || reg > 0x1fu)
+        return false;
+
+    write_reg(regs::EPHYAR,
+              rbits::EPHYAR_WRITE_CMD |
+              (static_cast<uint32_t>(val) & rbits::EPHYAR_DATA_MASK) |
+              ((reg & rbits::EPHYAR_REG_MASK) << rbits::EPHYAR_REG_SHIFT));
+    for (uint32_t i = 0; i < kEphyPollCount; ++i) {
+        if ((read_reg(regs::EPHYAR) & rbits::EPHYAR_FLAG) == 0) {
+            ktime::microsecond_polling(10);   // Linux 的 udelay(10)
+            return true;
+        }
+        ktime::microsecond_polling(kEphyPollIntervalUs);
+    }
+    log_line(klog::level::ERROR, "ephy: write timeout reg=0x%x val=0x%04x",
+             static_cast<unsigned>(reg), static_cast<unsigned>(val));
+    return false;
 }
 
 bool r8169_device_v1_t::mii_read(uint32_t reg, uint16_t* out)
@@ -542,6 +655,22 @@ loc_code_t r8169_device_v1_t::phy_bringup(const r8169_blob_desc* fw)
     log_line(klog::level::INFO, "phy: firmware playback ok (%u bytes, %s)",
              static_cast<unsigned>(fw->bytes),
              (fw_name_ != nullptr) ? fw_name_ : "(unnamed)");
+
+    // B6：关 EEE —— Linux `rtl8168h_2_hw_phy_config` 的最后一项
+    // （`rtl8168g_config_eee_phy`：page 0x0a43 reg 0x11 清 bit4）。
+    // 固件播放不包含这一条；EEE/LPI 会让 TX 在空闲后进退 LPI，和完成时序
+    // 纠缠。失败不致命（链路能起），但记一条 WARNING。
+    {
+        const uint32_t eee_addr = phyabi::paged_phy_addr(0x0a43u, 0x11u);
+        uint16_t eee = 0;
+        if (gphy_ocp_read(eee_addr, &eee)) {
+            (void)gphy_ocp_write(
+                eee_addr, static_cast<uint16_t>(eee & ~(1u << 4)));
+        } else {
+            log_line(klog::level::WARNING,
+                     "phy: EEE disable readback failed (page 0x0a43 reg 0x11)");
+        }
+    }
 
     uint32_t waited_ms = 0;
     bool up = false;

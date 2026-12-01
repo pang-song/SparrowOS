@@ -282,7 +282,7 @@ void print_status(r8169_v1& dev, exec_log_slice& out)
     out.print(klog::level::NOTICE,
               "[r8169] msix active=%u vec=0x%02x cap=0x%02x vectors=%u "
               "ctrl0=0x%04x armed=0x%04x irqs=%lu entries=%lu spurious=%lu "
-              "ackwin=%lu\n",
+              "ackwin=%lu rekick=%lu\n",
               dev.msix_active() ? 1u : 0u,
               static_cast<unsigned>(dev.msix_vector()),
               static_cast<unsigned>(dev.msix_cap_offset()),
@@ -292,7 +292,8 @@ void print_status(r8169_v1& dev, exec_log_slice& out)
               static_cast<unsigned long>(dev.stats().tx_irqs),
               static_cast<unsigned long>(dev.stats().isr_entries),
               static_cast<unsigned long>(dev.stats().isr_spurious),
-              static_cast<unsigned long>(dev.stats().ack_window_events));
+              static_cast<unsigned long>(dev.stats().ack_window_events),
+              static_cast<unsigned long>(dev.stats().doorbell_rekicks));
 }
 
 KURD_t do_online(const line_t& line, exec_log_slice& out)

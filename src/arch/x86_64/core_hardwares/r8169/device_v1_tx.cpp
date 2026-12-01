@@ -45,6 +45,7 @@ namespace {
 namespace regs = r8169_abi::regs;
 namespace rbits = r8169_abi::bits;
 namespace dabi = r8169_abi::desc;
+namespace phyabi = r8169_abi::phy;
 
 /**
  * TX 阻塞路径的上屏追踪开关（默认关）。
@@ -86,6 +87,111 @@ bool isolated_ring_pa(phyaddr_t* out)
 }
 
 }  // namespace
+
+// ════════════════════════════════════════════════════════════════
+// hw_start_8168h_1 — B 组：Linux `rtl_hw_start_8168h_1` 的等价物
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * 8168H 专属 MAC 初始化（Linux r8169_main.c:3555-3612，VER_46 分支）。
+ *
+ * 为什么单独成函数：这段是「芯片代际的固定咒语」，和环/描述符无关；
+ * 放在 tx_setup 里会把本该一眼看懂的门铃/TSAD 顺序埋掉。
+ *
+ * 与 Linux 的唯一差异：`rtl_set_def_aspm_entry_latency(0x27)`（配置空间
+ * 0x070f 字节写）没有搬 —— `pcie_cfg` 的写入口只对 Command / MSI(-X)
+ * 控制位开放（见 `pcie_config.h` 的纪律），且我们不开 ASPM，L0s/L1 进入
+ * 延迟与 TX 完成中断无关。要做必须单独开一个「配置空间延迟写」入口。
+ */
+loc_code_t r8169_device_v1_t::hw_start_8168h_1()
+{
+    // ① EPHY 表（Linux e_info_8168h_1）：每项读-改-写。
+    struct ephy_fixup { uint32_t reg; uint16_t mask; uint16_t bits; };
+    static constexpr ephy_fixup kEphy[] = {
+        {0x1e, 0x0800, 0x0001},
+        {0x1d, 0x0000, 0x0800},
+        {0x05, 0xffff, 0x2089},
+        {0x06, 0xffff, 0x5881},
+        {0x04, 0xffff, 0x854a},
+        {0x01, 0xffff, 0x068b},
+    };
+    for (const ephy_fixup& e : kEphy) {
+        uint16_t v = 0;
+        if (!ephy_read(e.reg, &v))
+            return SRC_LOC();
+        if (!ephy_write(e.reg, static_cast<uint16_t>((v & ~e.mask) | e.bits)))
+            return SRC_LOC();
+    }
+
+    // ② B1：TX/RX FIFO 尺寸 + pause 门限（TXCFG_AUTO_FIFO 必须配套这四条）。
+    //    Linux rtl_set_fifo_size(0x08, 0x10, 0x02, 0x06)。
+    if (!eri_write(0x0c8, rbits::ERIAR_MASK_1111, (0x08u << 16) | 0x02u))
+        return SRC_LOC();
+    if (!eri_write(0x0e8, rbits::ERIAR_MASK_1111, (0x10u << 16) | 0x06u))
+        return SRC_LOC();
+    if (!eri_write(0x0cc, rbits::ERIAR_MASK_0001, 0x38u))   // low
+        return SRC_LOC();
+    if (!eri_write(0x0d0, rbits::ERIAR_MASK_0001, 0x48u))   // high
+        return SRC_LOC();
+
+    // ③ 包过滤器复位（Linux rtl_reset_packet_filter：bit0 先清后置的一个脉冲）。
+    if (!eri_modify(0x0dc, 0u, 1u << 0))
+        return SRC_LOC();
+    if (!eri_modify(0x0dc, 1u << 0, 0u))
+        return SRC_LOC();
+    if (!eri_modify(0x0dc, 0x001cu, 0u))
+        return SRC_LOC();
+
+    // ④ 其余 ERI 固定值（Linux 同源）。
+    if (!eri_write(0x5f0, rbits::ERIAR_MASK_0011, 0x4f87u))
+        return SRC_LOC();
+    if (!eri_write(0x0c0, rbits::ERIAR_MASK_0011, 0x0000u))
+        return SRC_LOC();
+    if (!eri_write(0x0b8, rbits::ERIAR_MASK_0011, 0x0000u))
+        return SRC_LOC();
+    if (!eri_modify(0x1b0, 0u, 1u << 12))
+        return SRC_LOC();
+
+    // ⑤ DLLPR / MISC_1：关 PFM 与 10M 省电（Linux 逐位清）。
+    write_reg8(regs::DLLPR, static_cast<uint8_t>(
+        read_reg8(regs::DLLPR) & ~rbits::PFM_EN));
+    write_reg8(regs::MISC_1, static_cast<uint8_t>(
+        read_reg8(regs::MISC_1) & ~rbits::PFM_D3COLD_EN));
+    write_reg8(regs::DLLPR, static_cast<uint8_t>(
+        read_reg8(regs::DLLPR) & ~rbits::TX_10M_PS_EN));
+
+    // ⑥ 关 RXDV gate（Linux rtl_disable_rxdvgate，MISC 是 32 位）。
+    write_reg(regs::MISC, read_reg(regs::MISC) & ~rbits::RXDV_GATED_EN);
+
+    // ⑦ PCIe L2/L3 状态保护（Linux rtl_pcie_state_l2l3_disable）。
+    write_reg8(regs::Config3, static_cast<uint8_t>(
+        read_reg8(regs::Config3) & ~rbits::Rdy_to_L23));
+
+    // ⑧ rg_saw_cnt 换算 1 ms 分频（Linux：page 0x0c42 reg 0x13 低 14 位）。
+    {
+        uint16_t saw = 0;
+        if (gphy_ocp_read(phyabi::paged_phy_addr(0x0c42u, 0x13u), &saw)) {
+            const uint32_t cnt = static_cast<uint32_t>(saw & 0x3fffu);
+            if (cnt > 0) {
+                const uint16_t ini = static_cast<uint16_t>(
+                    (16000000u / cnt) & 0x0fffu);
+                (void)mac_ocp_modify(0xd412, 0x0fff, ini);
+            }
+        }
+    }
+
+    // ⑨ MAC OCP 尾段（Linux 逐条 modify / write）。
+    (void)mac_ocp_modify(0xe056, 0x00f0, 0x0000);
+    (void)mac_ocp_modify(0xe052, 0x6000, 0x8008);
+    (void)mac_ocp_modify(0xe0d6, 0x01ff, 0x017f);
+    (void)mac_ocp_modify(0xd420, 0x0fff, 0x047f);
+    (void)mac_ocp_write(0xe63e, 0x0001);
+    (void)mac_ocp_write(0xe63e, 0x0000);
+    (void)mac_ocp_write(0xc094, 0x0000);
+    (void)mac_ocp_write(0xc09e, 0x0000);
+
+    return 0;
+}
 
 // ════════════════════════════════════════════════════════════════
 // tx_setup — quiesced → TX 环 / TSAD / MTPS / CmdTxEnb / TxConfig
@@ -141,12 +247,39 @@ loc_code_t r8169_device_v1_t::tx_setup()
         // slot_generation[] 保留上一周期（从 1 起，只增不减）
     }
 
-    // ① 解锁 9346 配置窗口 → MaxTxPacketSize → 锁回。
+    // ① 解锁 9346 配置窗口 → B5 CPlusCmd → B6 EEE TX-idle → MaxTxPacketSize → 锁回。
     //    8168H 属于 evl_up，Linux 的取值是 EarlySize。
     write_reg8(regs::Cfg9346, static_cast<uint8_t>(rbits::Cfg9346_Unlock));
+
+    // B5：CPlusCmd —— Linux probe 期读 & CPCMD_MASK、hw_start 原样写回。
+    // 手册 A-1 把它列为 "Step1: 在配置其它寄存器之前" 的钥匙寄存器。
+    write_reg16(regs::CPlusCmd,
+                static_cast<uint16_t>(read_reg16(regs::CPlusCmd) &
+                                      rbits::CPCMD_MASK));
+
+    // B6：EEE TX-idle timer（Linux rtl_set_eee_txidle_timer，VER_46 走 MAC OCP
+    // 0xe048）：mtu + ETH_HLEN + 0x20 = 1500 + 14 + 32。
+    (void)mac_ocp_write(0xe048, static_cast<uint16_t>(1500u + 14u + 0x20u));
+
     if (r8169_abi::device::is_8168evl_up(mac_version_))
         write_reg8(regs::MaxTxPacketSize,
                    static_cast<uint8_t>(rbits::EarlySize));
+
+    // ①' B1+B2：8168H 专属 MAC 初始化（Linux rtl_hw_start_8168 →
+    //     rtl_hw_config → rtl_hw_start_8168h_1），仍在 Cfg9346 解锁窗口内。
+    if (hw_start_8168h_1() != 0) {
+        log_line(klog::level::ERROR, "tx: hw_start_8168h_1 failed");
+        (void)FreePagesAllocator::free(ring_pa, ring_bytes);
+        TX.ring_pa = 0;
+        TX.ring = nullptr;
+        TX.free_slots = 0;
+        TX.flying_slots.disable();
+        return SRC_LOC();
+    }
+
+    // 中断抑制保持 0（Linux rtl_hw_start_8168 同位置同值）。
+    write_reg16(regs::IntrMitigate, 0x0000);
+
     write_reg8(regs::Cfg9346, static_cast<uint8_t>(rbits::Cfg9346_Lock));
 
     // ② TSAD：Linux 的 magic spell 是先 high 后 low。
@@ -172,9 +305,13 @@ loc_code_t r8169_device_v1_t::tx_setup()
         return SRC_LOC();
     }
 
-    // ③ 使能 TX（RMW，别把 RX 使能位一起冲掉）。
+    // ③ B4：使能 TX 前先读一次 ChipCmd —— 等价 Linux `rtl_pci_commit()`，
+    //    把 TSAD/配置的 posted write 落盘，避免 CmdTxEnb 先于它们生效。
+    //    （RMW 自身读 ChipCmd，但这里显式 flush 一次，语义与 Linux 对齐。）
+    flush_mmio();
     write_reg8(regs::ChipCmd,
                static_cast<uint8_t>(read_reg8(regs::ChipCmd) | rbits::CmdTxEnb));
+    flush_mmio();
 
     // ④ TxConfig = burst | IFG | auto-FIFO（Linux rtl_set_tx_config_registers）。
     const uint32_t txcfg =
@@ -186,7 +323,6 @@ loc_code_t r8169_device_v1_t::tx_setup()
     // ⑤ 中断保持全关；清掉上一任留下的挂起位。
     write_reg16(regs::IntrMask, 0x0000);
     write_reg16(regs::IntrStatus, 0xFFFF);
-    write_reg16(regs::IntrMitigate, 0x0000);
     flush_mmio();
 
     // ⑥ 站 MAC：MAC0/MAC4（小端）。环已建立，后续不会再被本驱动改。
@@ -454,6 +590,7 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
         (uint8_t)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
     blocked_tasks_clamps_t clamp;
     uint16_t reclaimed = 0;
+    bool any_stalled = false;   // B7：本轮回收是否因「队头未完成」而 stall
 
     for (;;) {
         bool clamp_full = false;
@@ -524,8 +661,27 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
             if (woke_out != nullptr)
                 *woke_out = true;
         }
+        if (stalled)
+            any_stalled = true;
         if (stalled || !clamp_full)
             break;
+    }
+
+    // B7：Linux 8168 erratum —— "TxPoll requests are lost when the Tx packets
+    // are too close"。回收正好 stall（队头批尾 OWN 仍置位）说明硬件可能没被
+    // 门铃叫醒/被别的时序吞过；补敲一次 NPQ 让它重新扫环（Linux 在 rtl_tx
+    // 里检测到仍有在飞描述符时同样补敲）。写 1 无效、硬件发完自清，重复敲
+    // 无副作用。
+    if (any_stalled) {
+        bool in_flight = false;
+        {
+            spinlock_interrupt_about_guard g(TX.TX_lock);
+            in_flight = (TX.next_to_clean != TX.next_to_use);
+        }
+        if (in_flight) {
+            write_reg8(regs::TxPoll, static_cast<uint8_t>(rbits::NPQ));
+            ++stats_.doorbell_rekicks;
+        }
     }
 
     return reclaimed;

@@ -186,6 +186,8 @@ public:
         uint64_t isr_unhandled;         ///< 读到未 arm 原因的次数（mask-on-fault）
         uint64_t ack_window_events;     ///< A2′：W1C 后 IntrStatus 仍非 0 的次数
                                         ///< （= 处理窗口内新到的事件，重新 arm 后被补发救回）
+        uint64_t doorbell_rekicks;      ///< B7：回收 stall 时的补敲门铃次数
+                                        ///< （Linux 8168 erratum：TxPoll 在包太密时会丢）
         uint64_t wait_calls;            ///< tx_wait_on 调用次数
         uint64_t wait_blocks;           ///< 真的落槽睡下去的次数
         uint64_t wait_wakeups;          ///< 由 ISR/offline 唤醒返回的次数
@@ -504,6 +506,14 @@ private:
     loc_code_t tx_setup();
     void       tx_teardown();
 
+    /// B2：Linux `rtl_hw_start_8168h_1` 的等价物（EPHY 表 / FIFO / pause
+    /// 门限 / ERI / DLLPR / MAC OCP 尾段）。tx_setup 内调用。
+    loc_code_t hw_start_8168h_1();
+
+    /// B3：Linux `rtl_hw_init_8168g`（probe 期：停 TX/RX、清 NOW_IS_OOB、
+    /// 0xe8de 两次握手 + 等 link-list share FIFO ready）。online() 调用。
+    loc_code_t hw_init_8168g();
+
     /// → tx_ready 的最后一步：MSI-X only 的中断面。
     loc_code_t isr_setup();
     void       isr_teardown();
@@ -540,6 +550,20 @@ private:
     bool gphy_ocp_write(uint32_t addr, uint16_t val);
     bool mac_ocp_read(uint32_t reg, uint16_t* out);
     bool mac_ocp_write(uint32_t reg, uint16_t val);
+    /// Linux `r8168_mac_ocp_modify`：读-改-写（mask 清位、set 置位）。
+    bool mac_ocp_modify(uint32_t reg, uint16_t mask, uint16_t set);
+
+    // ── ERI（ExGMAC 扩展空间）/ EPHY 窗口（B 组配置对齐 Linux）────
+    /// Linux `rtl_eri_write`：ERIDR=val → ERIAR=WRITE|mask|addr → 等 FLAG 清。
+    bool eri_write(uint32_t addr, uint32_t mask, uint32_t val);
+    /// Linux `rtl_eri_read`：ERIAR=READ|MASK_1111|addr → 等 FLAG 置 → 读 ERIDR。
+    bool eri_read(uint32_t addr, uint32_t* out);
+    /// Linux `rtl_w0w1_eri`：读-改-写（`set` 置位、`clear` 清位）。
+    bool eri_modify(uint32_t addr, uint32_t set, uint32_t clear);
+
+    /// Linux `rtl_ephy_read/write`（EPHYAR 窗口，MAC 侧内嵌 PHY）。
+    bool ephy_read(uint32_t reg, uint16_t* out);
+    bool ephy_write(uint32_t reg, uint16_t val);
 
     /// MII 寄存器（标准 0x00..0x1f，经 GPHY_OCP）。
     bool mii_read(uint32_t reg, uint16_t* out);

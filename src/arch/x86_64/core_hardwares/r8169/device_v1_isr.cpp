@@ -12,8 +12,9 @@
  *   2. 表所在 BAR 必须是已探测、已分配的内存 BAR；表区间必须完整落在 BAR 内。
  *   3. 映射表 → **全表项先 Mask**（表里可能躺着 Linux/固件留下的 addr/data）。
  *   4. 申请向量 → 解析 x2APIC ID → 编程 entry[0]（保持 Mask）。
- *   5. 最后才放开：`IntrMask = TX 原因位` → `IntrStatus` W1C →
- *      entry[0] 解 Mask → capability `Enable=1 / FunctionMask=0`。
+ *   5. 最后才放开（B8，Linux 顺序）：芯片 `IntrMask = 0` → `IntrStatus` W1C →
+ *      entry[0] 解 Mask → capability `Enable=1 / FunctionMask=0` →
+ *      **`IntrMask = 原因位` 是最后一条写**。
  *
  * 拆除是建立的反序：IntrMask=0 → IntrStatus W1C → entry Mask →
  * Enable=0 / FunctionMask=1 → 有界等 in-flight → 释放向量 → 解映射。
@@ -51,8 +52,11 @@ namespace rbits = r8169_abi::bits;
 
 constexpr uint8_t kMsixCapId = 0x11;
 constexpr uint32_t kMsixEntryBytes = 16;
+// B8：事件掩码对齐 Linux `rtl_set_irq_mask`（TxOK|TxErr|LinkChg）。TDU 我们
+// 额外 arm —— 逐帧模式下硬件扫到空闲描述符会报 TDU，这是除 TxOK 之外唯一
+// 的「完成侧」事件源（Linux 有 RX/链路事件兜底，我们没有，保留它）。
 constexpr uint16_t kTxIntrMask = static_cast<uint16_t>(
-    rbits::TxOK | rbits::TxErr | rbits::TxDescUnavail);
+    rbits::TxOK | rbits::TxErr | rbits::TxDescUnavail | rbits::LinkChg);
 
 inline void fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -246,9 +250,11 @@ loc_code_t r8169_device_v1_t::isr_setup()
     }
     program_entry(e0, apic, vec);
 
-    // ⑤ 放开：芯片 IntrMask → 清挂起 → entry 解 Mask → capability 总闸。
-    write_reg16(regs::IntrMask, kTxIntrMask);
-    intr_mask_armed_ = kTxIntrMask;
+    // ⑤ 放开（B8，顺序照 Linux：整条链全部就位之后，IntrMask 才是最后一条写）：
+    //    芯片掩码保持 0 → 清挂起 → entry 解 Mask → capability 总闸 → 最后 arm。
+    //    这样 setup 窗口内不会出现「线已抬起、MSI-X 通道还没开」的丢边沿。
+    write_reg16(regs::IntrMask, 0x0000);
+    intr_mask_armed_ = 0;
     write_reg16(regs::IntrStatus, 0xFFFF);
 
     e0->vector_control &= ~1u;
@@ -268,6 +274,12 @@ loc_code_t r8169_device_v1_t::isr_setup()
         isr_teardown();
         return SRC_LOC();
     }
+
+    // 最后一条：arm 芯片掩码。此刻 IntrStatus 若已有位（setup 期间的
+    // 链路变化等），线抬起即产生一次边沿，正好被 ISR 收掉。
+    write_reg16(regs::IntrMask, kTxIntrMask);
+    intr_mask_armed_ = kTxIntrMask;
+    flush_mmio();
 
     msix_active_ = true;
     log_line(klog::level::INFO,
