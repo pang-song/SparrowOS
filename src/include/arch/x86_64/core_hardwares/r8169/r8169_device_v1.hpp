@@ -184,6 +184,8 @@ public:
         uint64_t isr_entries;           ///< ISR 进入次数（含空 IntrStatus）
         uint64_t isr_spurious;          ///< 进入但 IntrStatus == 0
         uint64_t isr_unhandled;         ///< 读到未 arm 原因的次数（mask-on-fault）
+        uint64_t ack_window_events;     ///< A2′：W1C 后 IntrStatus 仍非 0 的次数
+                                        ///< （= 处理窗口内新到的事件，重新 arm 后被补发救回）
         uint64_t wait_calls;            ///< tx_wait_on 调用次数
         uint64_t wait_blocks;           ///< 真的落槽睡下去的次数
         uint64_t wait_wakeups;          ///< 由 ISR/offline 唤醒返回的次数

@@ -20,6 +20,16 @@
  *
  * ISR 只碰本对象，不碰已被 offline 释放的环：offline 先 isr_teardown
  * （含 in-flight 等待）再 tx_teardown。
+ *
+ * ack 纪律（A2′，2026-12-01 实机丢中断修复）
+ * ------------------------------------------
+ * 运行期 ISR 的形状照 Linux `rtl8169_interrupt`：**读 st → 关 IntrMask →
+ * 处理/回收 → W1C 只清读到的位 → 最后恢复 IntrMask**。不能裸 ack：
+ * 事件 B 若在「读 st」与「W1C」之间置位，而事件 A 的位还高着，B 的置位
+ * 不产生上升沿（中断行已高）；W1C 又只清 A 读到的位 → 行被 B 撑住永远
+ * 不落下 → 后续再无边沿，IntrStatus 里 TxOK 恒挂着而中断永不再来
+ * （实机指纹：`intr=0x0004`、ISR entries 冻结）。关 IntrMask 强制行落下；
+ * 重新 arm 时任何 pending 位都会补发一次中断，处理期间新到的事件不丢。
  */
 
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
@@ -305,6 +315,14 @@ void r8169_device_v1_t::isr_teardown()
            ktime::get_microsecond_stamp() < deadline)
         ktime::microsecond_polling(50);
 
+    // ④b 在飞 ISR 的尾部会恢复 IntrMask（A2′ 的最后一步）；等它归零后再
+    //    断言一次 0，否则第①步写的 0 可能被收尾中的 ISR 覆盖回去。
+    if (regs_ != nullptr) {
+        write_reg16(regs::IntrMask, 0);
+        flush_mmio();
+    }
+    intr_mask_armed_ = 0;
+
     // ⑤ 释放向量（在 Enable 已关之后）。
     if (msix_vector_ != 0xFF) {
         const KURD_t kurd = out_interrupt_vec_free(msix_vector_, msix_cpu_id_);
@@ -342,6 +360,11 @@ uint64_t r8169_device_v1_t::on_interrupt()
         return 0;
     }
 
+    // A2′：先关掩码让中断行落下（见文件头「ack 纪律」）。Linux 对应
+    // `rtl_irq_disable()`；事件位照常置位，只是不再产生边沿。
+    write_reg16(regs::IntrMask, 0);
+    intr_mask_armed_ = 0;
+
     uint16_t ack = 0;
     bool schedule = false;
 
@@ -372,6 +395,17 @@ uint64_t r8169_device_v1_t::on_interrupt()
 
     if (ack != 0)
         write_reg16(regs::IntrStatus, ack);
+
+    // 窗口探针：ack 之后仍置位的位 = 处理期间新到（或重置）的事件。
+    // A2′ 下它们会在重新 arm 时补发中断被救回来；这个计数就是「孤儿窗口
+    // 被命中」的直接证据（A2′ 之前同样的事件会永久留在 IntrStatus 里）。
+    if (read_reg16(regs::IntrStatus) != 0)
+        ++stats_.ack_window_events;
+
+    // 最后恢复掩码（必须是本函数最后一条设备写）：pending 位 → 行抬起 →
+    // 新边沿 → 补发中断 → 再进一次 ISR 把它们收掉。
+    write_reg16(regs::IntrMask, kTxIntrMask);
+    intr_mask_armed_ = kTxIntrMask;
 
     __atomic_sub_fetch(&isr_inflight_, 1u, __ATOMIC_ACQ_REL);
     return schedule ? TOKEN_FLAG_MASK_TOKEN_SCHEDULE : 0;
