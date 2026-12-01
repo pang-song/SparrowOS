@@ -270,5 +270,48 @@ src/arch/x86_64/core_hardwares/r8169/device_v1_lifecycle.cpp
 - 两个 TU 用 kernel 实际编译选项（`-ffreestanding -mno-red-zone
   -mgeneral-regs-only -Werror=class-memaccess -DKERNEL_MODE -DPGLV_4`）
   各自 `g++ -c` 通过，无警告。
-- 未跑 TCG：本跳没有进入构建，也没有可执行入口；按 §12 第 2 条，
-  等 TX/ISR/PHY 三块到位后一次性接入并跑 `##KSH_READY##`。
+- 当时未接入构建；第二跳补 PHY/TX/ISR 后一起接入。
+
+## 14. 完整驱动 + 实机验证（2026-12-01）
+
+### 14.1 补齐的三个 TU
+
+```
+device_v1_phy.cpp   GPHY_OCP / 厂商固件播放 / 复位 / 自协商 / 链路
+device_v1_tx.cpp    TX 环 / 提交 / 回收 / 等待 / 拆除
+device_v1_isr.cpp   MSI-X only 的中断面 + ISR 本体
+r8169_kshell_commands.cpp   kshell `r8169` 命令面
+```
+
+接入 `r8169_kernel_module`（OBJECT 库）并注入 `kernel.elf`；
+`kshell_v2` 注册 `r8169` 命令。
+
+### 14.2 实机结果（LpVice / RTL8168H，BDF 03:00.0）
+
+证据：`real_mechain_test/logs/20261201-1305_lpvice_r8169_v1.md`
+（kshell 日志 `kshell_log_VN65EVEXPRMC0TAADCA1.txt`）。
+
+| 项 | 实测 |
+|----|------|
+| 身份 | `10ec:8168 rev=15 xid=0x541 mac_ver=36`（RTL8168h/8111h） |
+| 窗口 | BAR2（第一个内存 BAR），pa `0x72204000`，size `0x1000` |
+| 固件 | 从资产表 initramfs 找到 `/firmware/rtl8168h-2.fw`，976 B，播放成功 |
+| 复位 | 第一次 1 轮、第二次 1 轮自清；环基址零化回读 OK |
+| 链路 | 4216 ms 起来，1000 Mbps / 全双工 |
+| TX | 2 帧广播（60 B + 9014 B）`PASS`，batches 2/2，doorbells 2 |
+| MSI-X | cap 0xb0、4 向量、vector 0x23；ISR entries=4、spurious=0 |
+| offline | 回 `phase=2 (quiesced)`，MSI-X 关闭、环释放 |
+
+### 14.3 这轮暴露的脚本前端问题（与本驱动无关）
+
+第一次脚本以 `log status` / `log flush` / `kglog` 开场，机器在 `log status`
+之后复位；没有 panic、没有 vmcore。把 r8169 放到第一条命令、并把
+`kshell.script.job_wait_ms` 置 0 后全链路通过。暂按“脚本前端/日志卷的
+先跑 `kglog` 路径问题”记录，后续单独查，不混进驱动 commit。
+
+### 14.4 仍未做
+
+- RX 环/排空/软件栈：按设计方口径留到压测之后。
+- 自定义 `r8169` 命令的 `reset` 收尾仍走 kshell 的 DANGEROUS 确认路径；
+  实机 `finish=RESET` 能在确认后复位，但日志最后一行停在
+  “awaiting confirmation”，后续可考虑给脚本收尾单独放行。

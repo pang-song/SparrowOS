@@ -215,6 +215,7 @@ add_executable(kernel.elf
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
     $<TARGET_OBJECTS:e1000e_kernel_module>
+    $<TARGET_OBJECTS:r8169_kernel_module>
     $<TARGET_OBJECTS:spdb_net_module>
     $<TARGET_OBJECTS:Block_module>
     # RavenFS 裁剪版核心（平台中立）。平台四钩子由 rfs_kshell_module 提供。

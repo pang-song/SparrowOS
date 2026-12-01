@@ -328,6 +328,8 @@ void kshell_v2::register_builtin_commands()
     extern void register_nvme_kshell_v2_commands();
     // Intel e1000e 第一跳（src/arch/x86_64/core_hardwares/e1000e/）
     extern void register_e1000e_kshell_v2_commands();
+    // Realtek r8169（src/arch/x86_64/core_hardwares/r8169/）
+    extern void register_r8169_kshell_v2_commands();
     // RavenFS 测试脚手架（src/fs/rfs_kshell/rfs_trimmed_kshell.cpp）
     extern void register_rfs_trimmed_kshell_v2_commands();
     // kshell 日志卷控制（src/fs/rfs_kshell/rfs_log_kshell.cpp）
@@ -342,6 +344,7 @@ void kshell_v2::register_builtin_commands()
     register_pcie_kshell_v2_commands();
     register_nvme_kshell_v2_commands();
     register_e1000e_kshell_v2_commands();
+    register_r8169_kshell_v2_commands();
     register_rfs_trimmed_kshell_v2_commands();
     register_rfs_log_kshell_v2_commands();
 }

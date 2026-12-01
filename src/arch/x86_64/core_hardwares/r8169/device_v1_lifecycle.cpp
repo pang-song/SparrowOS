@@ -136,6 +136,7 @@ r8169_device_v1_t::r8169_device_v1_t(const pcie_cfg::bdf_t& bdf)
       msix_table_pa_(0),
       msix_table_bytes_(0),
       msix_table_va_(nullptr),
+      msix_table_map_{},
       msix_table_mapped_(false),
       msix_vector_(0xFF),
       msix_cpu_id_(0),

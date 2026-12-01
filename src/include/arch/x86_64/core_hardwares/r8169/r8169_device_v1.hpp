@@ -588,6 +588,7 @@ private:
     uint64_t         msix_table_pa_;
     uint64_t         msix_table_bytes_;
     volatile void*   msix_table_va_;
+    vm_interval      msix_table_map_;   ///< 表 BAR 的 UC 映射区间（unmap 用）
     bool             msix_table_mapped_;
     uint8_t          msix_vector_;
     uint32_t         msix_cpu_id_;
