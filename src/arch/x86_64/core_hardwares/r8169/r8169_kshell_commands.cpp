@@ -342,6 +342,8 @@ KURD_t do_status(exec_log_slice& out)
     return KURD_t{};
 }
 
+void print_msix_line(r8169_v1& dev, const char* tag, exec_log_slice& out);
+
 /// TX 冒烟：只用广播帧，不要求对端；完成判据是描述符 DescOwn 被清。
 KURD_t do_tx(const line_t& line, exec_log_slice& out)
 {
@@ -410,21 +412,229 @@ KURD_t do_tx(const line_t& line, exec_log_slice& out)
                       static_cast<unsigned long>(c));
             continue;
         }
-        const loc_code_t wrc = g_dev->tx_wait_on(token);
+        // 用有界轮询等待（3 s），不用 tx_wait_on 的无限阻塞：kshell 线程
+        // 一旦睡死就再也拿不到现场。超时把硬件状态打出来再判 FAIL。
+        uint32_t waited_ms = 0;
+        const loc_code_t wrc = g_dev->tx_wait_on_poll(
+            token, 3000, &waited_ms);
         if (wrc == 0) {
             ++ok;
         } else {
             ++fail;
             out.print(klog::level::ERROR,
-                      "[r8169] tx: cycle %lu wait failed (phase=%u)\n",
+                      "[r8169] tx: cycle %lu wait TIMEOUT waited=%u ms "
+                      "head_opts1=0x%08x own=%u phase=%u\n",
                       static_cast<unsigned long>(c),
+                      static_cast<unsigned>(waited_ms),
+                      static_cast<unsigned>(g_dev->tx_head_opts1()),
+                      ((g_dev->tx_head_opts1() & 0x80000000u) != 0) ? 1u : 0u,
                       static_cast<unsigned>(g_dev->phase()));
+            print_msix_line(*g_dev, "tx-timeout:", out);
         }
     }
 
     (void)FreePagesAllocator::free(pa, kFrameBytes);
     out.print(fail == 0 ? klog::level::NOTICE : klog::level::ERROR,
               "[r8169] tx: verdict %s ok=%lu fail=%lu cycles=%lu\n",
+              fail == 0 ? "PASS" : "FAIL",
+              static_cast<unsigned long>(ok),
+              static_cast<unsigned long>(fail),
+              static_cast<unsigned long>(cycles));
+    print_status(*g_dev, out);
+    return KURD_t{};
+}
+
+
+/// 一行打印 MSI-X + 中断现场（诊断）：IntrStatus/IntrMask/表项 0/能力寄存器。
+void print_msix_line(r8169_v1& dev, const char* tag, exec_log_slice& out)
+{
+    r8169_v1::msix_snapshot_t snap{};
+    (void)dev.msix_snapshot(&snap);
+    out.print(klog::level::NOTICE,
+              "[r8169] %s msix active=%u vec=0x%02x cpu=%u apic=%u "
+              "cap_ctrl=0x%04x table=%s entry[addr=0x%08x upper=0x%08x "
+              "data=0x%02x ctrl=0x%08x] intr_status=0x%04x intr_mask=0x%04x\n",
+              tag,
+              dev.msix_active() ? 1u : 0u,
+              static_cast<unsigned>(snap.vector),
+              static_cast<unsigned>(snap.cpu_id),
+              static_cast<unsigned>(snap.apic_id),
+              static_cast<unsigned>(snap.cap_ctrl),
+              snap.table_mapped ? "mapped" : "unmapped",
+              static_cast<unsigned>(snap.entry_addr),
+              static_cast<unsigned>(snap.entry_upper),
+              static_cast<unsigned>(snap.entry_data),
+              static_cast<unsigned>(snap.entry_control),
+              static_cast<unsigned>(dev.hw_intr_status()),
+              static_cast<unsigned>(dev.hw_intr_mask()));
+}
+
+KURD_t do_msix(exec_log_slice& out)
+{
+    if (g_dev == nullptr) {
+        out.print(klog::level::INFO, "[r8169] msix: no device object\n");
+        return KURD_t{};
+    }
+    print_msix_line(*g_dev, "msix:", out);
+    return KURD_t{};
+}
+
+/// 轮询版 TX 冒烟：提交 1 帧后**不睡**，轮询回收直到完成或超时，
+/// 并把硬件现场（批尾 DescOwn / IntrStatus / MSI-X 表项）打出来。
+/// 用途：区分“帧没发完”与“发完了但中断没送到”。
+KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
+{
+    if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
+        out.print(klog::level::ERROR,
+                  "[r8169] txpoll: device not tx_ready (run online first)\n");
+        return KURD_t{};
+    }
+
+    uint64_t timeout_ms = 2000;
+    if (line.token_count >= 3) {
+        uint64_t v = 0;
+        if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 30000) {
+            out.print(klog::level::ERROR,
+                      "[r8169] txpoll: timeout_ms must be 1..30000\n");
+            return KURD_t{};
+        }
+        timeout_ms = v;
+    }
+
+    uint8_t mac[6] = {0};
+    if (!g_dev->station_mac(mac)) {
+        out.print(klog::level::ERROR, "[r8169] txpoll: station MAC unknown\n");
+        return KURD_t{};
+    }
+
+    constexpr uint64_t kFrameBytes = 4096;
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+    params.align_log2 = 12;
+    KURD_t kurd{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        kFrameBytes, params, page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd)) {
+        out.print(klog::level::ERROR, "[r8169] txpoll: frame buffer alloc failed\n");
+        return KURD_t{};
+    }
+
+    auto* buf = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(pa)));
+    __builtin_memset(buf, 0, kFrameBytes);
+    buf[0] = 0xFF; buf[1] = 0xFF; buf[2] = 0xFF;
+    buf[3] = 0xFF; buf[4] = 0xFF; buf[5] = 0xFF;
+    for (uint32_t i = 0; i < 6; ++i)
+        buf[6 + i] = mac[i];
+    buf[12] = 0x88; buf[13] = 0xB5;
+    for (uint16_t i = 14; i < 60; ++i)
+        buf[i] = static_cast<uint8_t>(i);
+
+    print_msix_line(*g_dev, "txpoll-pre:", out);
+
+    r8169_frame_descriptor_t fd{};
+    fd.frame_base = pa;
+    fd.len = 60;
+    uint64_t token = 0;
+    const loc_code_t src = g_dev->send_frame_async(&fd, 1, &token);
+    if (src != 0) {
+        (void)FreePagesAllocator::free(pa, kFrameBytes);
+        out.print(klog::level::ERROR,
+                  "[r8169] txpoll: submit failed (src=0x%lx)\n",
+                  static_cast<unsigned long>(src));
+        return KURD_t{};
+    }
+
+    uint32_t waited_ms = 0;
+    const loc_code_t rc = g_dev->tx_wait_on_poll(token, static_cast<uint32_t>(timeout_ms),
+                                                 &waited_ms);
+    (void)FreePagesAllocator::free(pa, kFrameBytes);
+
+    const uint32_t head = g_dev->tx_head_opts1();
+    out.print(rc == 0 ? klog::level::NOTICE : klog::level::ERROR,
+              "[r8169] txpoll: %s waited=%u ms head_opts1=0x%08x own=%u "
+              "batches=%lu/%lu irqs=%lu entries=%lu\n",
+              rc == 0 ? "PASS" : "TIMEOUT",
+              static_cast<unsigned>(waited_ms),
+              static_cast<unsigned>(head),
+              ((head & 0x80000000u) != 0) ? 1u : 0u,
+              static_cast<unsigned long>(g_dev->stats().batches_completed),
+              static_cast<unsigned long>(g_dev->stats().batches_submitted),
+              static_cast<unsigned long>(g_dev->stats().tx_irqs),
+              static_cast<unsigned long>(g_dev->stats().isr_entries));
+    print_msix_line(*g_dev, "txpoll-post:", out);
+    return KURD_t{};
+}
+
+
+/// 阻塞版 TX 冒烟（诊断专用）：走 `tx_wait_on`（真睡、无超时出口）。
+/// 只在“要复现 kshell 卡死”时用；正常情况下请用 `tx`（有界轮询）。
+KURD_t do_txb(const line_t& line, exec_log_slice& out)
+{
+    if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
+        out.print(klog::level::ERROR,
+                  "[r8169] txb: device not tx_ready (run online first)\n");
+        return KURD_t{};
+    }
+
+    uint64_t cycles = 1;
+    if (line.token_count >= 3) {
+        uint64_t v = 0;
+        if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 8) {
+            out.print(klog::level::ERROR, "[r8169] txb: count must be 1..8\n");
+            return KURD_t{};
+        }
+        cycles = v;
+    }
+
+    uint8_t mac[6] = {0};
+    if (!g_dev->station_mac(mac)) {
+        out.print(klog::level::ERROR, "[r8169] txb: station MAC unknown\n");
+        return KURD_t{};
+    }
+
+    constexpr uint64_t kFrameBytes = 4096;
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+    params.align_log2 = 12;
+    KURD_t kurd{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        kFrameBytes, params, page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd)) {
+        out.print(klog::level::ERROR, "[r8169] txb: frame buffer alloc failed\n");
+        return KURD_t{};
+    }
+
+    auto* buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    __builtin_memset(buf, 0, kFrameBytes);
+    buf[0] = 0xFF; buf[1] = 0xFF; buf[2] = 0xFF;
+    buf[3] = 0xFF; buf[4] = 0xFF; buf[5] = 0xFF;
+    for (uint32_t i = 0; i < 6; ++i)
+        buf[6 + i] = mac[i];
+    buf[12] = 0x88; buf[13] = 0xB5;
+
+    uint64_t ok = 0;
+    uint64_t fail = 0;
+    for (uint64_t c = 0; c < cycles; ++c) {
+        r8169_frame_descriptor_t fd{};
+        fd.frame_base = pa;
+        fd.len = 60;
+        uint64_t token = 0;
+        const loc_code_t src = g_dev->send_frame_async(&fd, 1, &token);
+        if (src != 0) {
+            ++fail;
+            continue;
+        }
+        const loc_code_t wrc = g_dev->tx_wait_on(token);
+        if (wrc == 0)
+            ++ok;
+        else
+            ++fail;
+    }
+    (void)FreePagesAllocator::free(pa, kFrameBytes);
+
+    out.print(fail == 0 ? klog::level::NOTICE : klog::level::ERROR,
+              "[r8169] txb: verdict %s ok=%lu fail=%lu cycles=%lu\n",
               fail == 0 ? "PASS" : "FAIL",
               static_cast<unsigned long>(ok),
               static_cast<unsigned long>(fail),
@@ -450,9 +660,16 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_status(out);
     if (tok_is(line->tokens[1], "tx"))
         return do_tx(*line, out);
+    if (tok_is(line->tokens[1], "txb"))
+        return do_txb(*line, out);
+    if (tok_is(line->tokens[1], "txpoll"))
+        return do_txpoll(*line, out);
+    if (tok_is(line->tokens[1], "msix"))
+        return do_msix(out);
 
     out.print(klog::level::ERROR,
-              "[r8169] unknown subcommand (online / offline / status / tx)\n");
+              "[r8169] unknown subcommand (online / offline / status / tx / "
+              "txpoll / msix)\n");
     return KURD_t{};
 }
 

@@ -387,3 +387,49 @@ uint64_t r8169_v1_tx_isr(interrupt_token_t* token)
         return 0;
     return self->on_interrupt();
 }
+
+// ════════════════════════════════════════════════════════════════
+// 诊断快照（只读）
+// ════════════════════════════════════════════════════════════════
+
+bool r8169_device_v1_t::msix_snapshot(msix_snapshot_t* out) const
+{
+    if (out == nullptr)
+        return false;
+    __builtin_memset(out, 0, sizeof(*out));
+    out->vector   = msix_vector_;
+    out->cpu_id   = msix_cpu_id_;
+    out->apic_id  = msix_x2apic_id_;
+    out->table_pa = msix_table_pa_;
+    out->table_mapped = msix_table_mapped_ && (msix_table_va_ != nullptr);
+
+    if (msix_cap_off_ != 0) {
+        out->cap_ctrl = pcie_cfg::read16(
+            bdf_, static_cast<uint16_t>(msix_cap_off_ + 2));
+    }
+    if (!out->table_mapped)
+        return true;
+
+    volatile const MSIX_entry_t* e0 = entry_at(msix_table_va_, 0);
+    if (e0 != nullptr) {
+        out->entry_addr    = e0->message_addr;
+        out->entry_upper   = e0->message_upper_addr;
+        out->entry_data    = e0->message_data;
+        out->entry_control = e0->vector_control;
+    }
+    return true;
+}
+
+uint16_t r8169_device_v1_t::hw_intr_status() const
+{
+    if (regs_ == nullptr)
+        return 0xFFFFu;
+    return read_reg16(regs::IntrStatus);
+}
+
+uint16_t r8169_device_v1_t::hw_intr_mask() const
+{
+    if (regs_ == nullptr)
+        return 0xFFFFu;
+    return read_reg16(regs::IntrMask);
+}

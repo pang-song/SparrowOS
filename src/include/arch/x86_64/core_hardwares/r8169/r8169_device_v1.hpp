@@ -338,6 +338,12 @@ public:
      */
     loc_code_t tx_wait_on(uint64_t wait_token);
 
+    /// 轮询版等待（诊断 / kshell 冒烟用）：不睡，循环 `reclaim_core()` 直到
+    /// 谓词翻转或超时。返回 0 = 完成；`SRC_LOC()` = 参数非法、phase 不对，
+    /// 或超时（`waited_ms` 给出实际等待时长，便于判读硬件是否根本没发完）。
+    loc_code_t tx_wait_on_poll(uint64_t wait_token, uint32_t timeout_ms,
+                               uint32_t* waited_ms);
+
     /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
     uint16_t tx_free_slots();
 
@@ -392,6 +398,29 @@ public:
     uint16_t msix_vectors() const { return msix_vectors_; }
     uint16_t msix_ctrl_at_probe() const { return msix_ctrl_at_probe_; }
     uint16_t intr_mask_armed() const { return intr_mask_armed_; }
+
+    /// MSI-X 表现场快照（诊断用）：表项 0 的 addr/upper/data/control +
+    /// 能力寄存器 Message Control。未建立 / 表未映射时 `table_mapped=false`。
+    struct msix_snapshot_t {
+        bool     table_mapped;
+        uint64_t table_pa;
+        uint32_t entry_addr;
+        uint32_t entry_upper;
+        uint32_t entry_data;
+        uint32_t entry_control;
+        uint16_t cap_ctrl;
+        uint8_t  vector;
+        uint32_t cpu_id;
+        uint32_t apic_id;
+    };
+    bool msix_snapshot(msix_snapshot_t* out) const;
+
+    // ── 寄存器现场（诊断用，只读）────────────────────────────────
+    uint16_t hw_intr_status() const;   ///< IntrStatus 当前值（W1C，读不清）
+    uint16_t hw_intr_mask() const;     ///< IntrMask 当前值
+    /// `next_to_clean` 所属批次的**批尾**描述符 opts1（最高位 = DescOwn）。
+    /// 环未建立返回 0；越界/无批次返回 0xFFFFFFFF。
+    uint32_t tx_head_opts1();
 
     /**
      * 寄存器直读/直写（仅诊断与静默/回读使用；数据面走描述符）。

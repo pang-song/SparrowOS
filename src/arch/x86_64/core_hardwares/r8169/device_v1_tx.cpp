@@ -33,6 +33,7 @@
 #include "Scheduler/kthread_abi.h"                   // block_if_equal_slot
 #include "ktime.h"                                   // get_microsecond_stamp
 #include "log/printk.h"                              // klog::level
+#include "log/init_printk.h"                         // 临时追踪：TX 阻塞路径上屏
 #include "memory/AddresSpace.h"                      // kernel_va_to_phys_contiguous
 #include "memory/FreePagesAllocator.h"               // FreePagesAllocator
 #include "memory/main_phyaddr_access_window.h"       // PHYACC_VA
@@ -44,6 +45,16 @@ namespace {
 namespace regs = r8169_abi::regs;
 namespace rbits = r8169_abi::bits;
 namespace dabi = r8169_abi::desc;
+
+/**
+ * TX 阻塞路径的上屏追踪开关（默认关）。
+ *
+ * 2026-12-01 实机出现一次「第 2 轮 online 后 tx 睡死」的偶发卡死：把这里改 true
+ * 重编，`init_printk` 会把 TXSUB / TXBLK / TXWOKE 打到 GOP（需 boot.cfg 的
+ * log.gop=1），卡住时屏幕停在最后一行即可判定是「没提交」「睡下没被叫醒」
+ * 还是「正常唤醒」。平时保持 false —— 每条帧一次格式化输出，别拿它当常态。
+ */
+constexpr bool kTxTrace = false;
 
 /// 描述符/门铃之间的写屏障：描述符必须先于 NPQ 门铃可见。
 inline void tx_store_fence()
@@ -420,6 +431,13 @@ loc_code_t r8169_device_v1_t::send_frame_async(
     write_reg8(regs::TxPoll, static_cast<uint8_t>(rbits::NPQ));
     ++stats_.doorbells;
 
+    if constexpr (kTxTrace) {
+        // 门铃已敲：确认提交成功、拿到 handle。
+        init_printk("R8169 TXSUB h=%lx n=%u\n",
+                    static_cast<unsigned long>(handle),
+                    static_cast<unsigned>(descs_count));
+    }
+
     *out_wait_token = handle;
     return 0;
 }
@@ -550,11 +568,22 @@ loc_code_t r8169_device_v1_t::tx_wait_on(uint64_t wait_token)
         first_probe = false;
 
         ++stats_.wait_blocks;
-        (void)block_if_equal_slot(&TX.TX_lock,
+        if constexpr (kTxTrace) {
+            // 即将睡下：若之后没有 TXWOKE，就是“睡下没被叫醒”。
+            init_printk("R8169 TXBLK h=%lx slot=%u\n",
+                        static_cast<unsigned long>(wait_token),
+                        static_cast<unsigned>(slot));
+        }
+        const uint64_t woke = block_if_equal_slot(&TX.TX_lock,
                                   &TX.wait_slots[slot],
                                   &TX.block_tokens[slot],
                                   wait_token,
                                   task::event_type_t::wait_io);
+        if constexpr (kTxTrace) {
+            init_printk("R8169 TXWOKE h=%lx r=%lu\n",
+                        static_cast<unsigned long>(wait_token),
+                        static_cast<unsigned long>(woke));
+        }
 
         {
             spinlock_interrupt_about_guard g(TX.TX_lock);
@@ -569,5 +598,59 @@ loc_code_t r8169_device_v1_t::tx_wait_on(uint64_t wait_token)
         }
 
         ++stats_.wait_spurious;
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
+// 诊断：轮询版等待 + 批尾描述符现场
+// ════════════════════════════════════════════════════════════════
+
+uint32_t r8169_device_v1_t::tx_head_opts1()
+{
+    if (TX.ring == nullptr)
+        return 0;
+    spinlock_interrupt_about_guard g(TX.TX_lock);
+    if (TX.next_to_clean == TX.next_to_use)
+        return 0;
+    const uint16_t tail = TX.batch_last_slot[TX.next_to_clean];
+    if (tail >= tx_desc_count)
+        return 0xFFFFFFFFu;
+    return TX.ring[tail].opts1;
+}
+
+loc_code_t r8169_device_v1_t::tx_wait_on_poll(uint64_t wait_token,
+                                             uint32_t timeout_ms,
+                                             uint32_t* waited_ms)
+{
+    if (waited_ms != nullptr)
+        *waited_ms = 0;
+    if (wait_token == token_none)
+        return SRC_LOC();
+
+    const uint16_t slot = handle_slot(wait_token);
+    const uint8_t  qid  = handle_qid(wait_token);
+    const uint32_t gen  = handle_gen(wait_token);
+    if (slot >= tx_desc_count || qid != 0 || gen == 0)
+        return SRC_LOC();
+
+    ++stats_.wait_calls;
+    const uint64_t start = ktime::get_microsecond_stamp();
+    for (;;) {
+        bool woke = false;
+        (void)reclaim_core(&woke);
+        {
+            spinlock_interrupt_about_guard g(TX.TX_lock);
+            if (phase_ != phase_t::tx_ready)
+                return SRC_LOC();
+            if (TX.block_tokens[slot] != wait_token)
+                return 0;
+        }
+        const uint32_t elapsed = static_cast<uint32_t>(
+            (ktime::get_microsecond_stamp() - start) / 1000ull);
+        if (waited_ms != nullptr)
+            *waited_ms = elapsed;
+        if (elapsed >= timeout_ms)
+            return SRC_LOC();
+        ktime::microsecond_polling(50);
     }
 }
