@@ -317,7 +317,7 @@ public:
      * 则整批释放、`++slot_generation[批尾]`、清 handle。返回本次回收槽数。
      *
      * 主调用者是 TX ISR；公开入口留给诊断/兜底。两个调用者走同一份
-     * `reclaim_core()`，语义一致。
+     * `tx_reclaim_core()`，语义一致。
      *
      * 唤醒纪律（锁序 `TX_lock > task_lock`）：
      *   · 锁内只判完成、释放槽、翻谓词、**取走**等待者；
@@ -338,7 +338,7 @@ public:
      */
     loc_code_t tx_wait_on(uint64_t wait_token);
 
-    /// 轮询版等待（诊断 / kshell 冒烟用）：不睡，循环 `reclaim_core()` 直到
+    /// 轮询版等待（诊断 / kshell 冒烟用）：不睡，循环 `tx_reclaim_core()` 直到
     /// 谓词翻转或超时。返回 0 = 完成；`SRC_LOC()` = 参数非法、phase 不对，
     /// 或超时（`waited_ms` 给出实际等待时长，便于判读硬件是否根本没发完）。
     loc_code_t tx_wait_on_poll(uint64_t wait_token, uint32_t timeout_ms,
@@ -514,7 +514,7 @@ private:
      * 回收核心：返回本次回收槽数；`woke_out` 报告是否取走了等待者。
      * 调用者不持 TX_lock（函数内部按 clamp 分段加锁/冲刷）。
      */
-    uint16_t reclaim_core(bool* woke_out);
+    uint16_t tx_reclaim_core(bool* woke_out);
 
     // ── PCI / BAR ────────────────────────────────────────────────
     /// 把 `bars.bars[idx]` 映射成 UC 窗口；成功时更新 bar_* 字段。

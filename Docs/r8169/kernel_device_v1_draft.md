@@ -175,7 +175,7 @@ addr  = frame_base
   `Enable=1 / FunctionMask=0`；
 - ISR：
   - 读 `IntrStatus`（W1C）；
-  - 只要有 TX 相关原因就 `reclaim_core()`（TxOK 是队列级/聚合位，
+  - 只要有 TX 相关原因就 `tx_reclaim_core()`（TxOK 是队列级/聚合位，
     不能“一位对应一个槽”）；
   - 回写已处理位清中断；未 arm 的原因计数后写 1 清掉（mask-on-fault）；
   - 进出 `isr_inflight_`，offline 有界等待归零后才释放向量与环。

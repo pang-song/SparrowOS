@@ -442,7 +442,7 @@ loc_code_t r8169_device_v1_t::send_frame_async(
     return 0;
 }
 
-uint16_t r8169_device_v1_t::reclaim_core(bool* woke_out)
+uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
 {
     if (woke_out != nullptr)
         *woke_out = false;
@@ -534,7 +534,7 @@ uint16_t r8169_device_v1_t::reclaim_core(bool* woke_out)
 uint16_t r8169_device_v1_t::tx_reclaim()
 {
     bool woke = false;
-    const uint16_t n = reclaim_core(&woke);
+    const uint16_t n = tx_reclaim_core(&woke);
     (void)woke;
     return n;
 }
@@ -637,7 +637,7 @@ loc_code_t r8169_device_v1_t::tx_wait_on_poll(uint64_t wait_token,
     const uint64_t start = ktime::get_microsecond_stamp();
     for (;;) {
         bool woke = false;
-        (void)reclaim_core(&woke);
+        (void)tx_reclaim_core(&woke);
         {
             spinlock_interrupt_about_guard g(TX.TX_lock);
             if (phase_ != phase_t::tx_ready)

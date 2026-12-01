@@ -348,7 +348,7 @@ uint64_t r8169_device_v1_t::on_interrupt()
     if ((st & kTxIntrMask) != 0) {
         ++stats_.tx_irqs;
         bool woke = false;
-        (void)reclaim_core(&woke);
+        (void)tx_reclaim_core(&woke);
         if (woke)
             schedule = true;
         ack |= static_cast<uint16_t>(st & kTxIntrMask);
