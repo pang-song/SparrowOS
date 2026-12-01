@@ -101,8 +101,6 @@ add_executable(init.elf
     $<TARGET_OBJECTS:serial_module>      # 三端共用轮询串口
 
     # ── init 私有子系统 ──
-    $<TARGET_OBJECTS:r8169_core_init>
-    $<TARGET_OBJECTS:r8169_module>
     $<TARGET_OBJECTS:init_gop_module>
 )
 

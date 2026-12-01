@@ -499,20 +499,6 @@ const kshell_v2_help_t g_help_texts[] = {
       "    卸载只发生在 reset 收尾（后续里程碑）。\n"
       "  · log status 在任何状态都可用；log mount 只读探测 + 正常挂载，不改写其他卷。" },
 
-    // ── RTL8168 第一跳（r8169_kshell_commands.cpp）──
-    { "r8169",
-      "r8169 poll_test [seg:]bus:dev.func\n"
-      "  示例: r8169 poll_test 3:00.0\n"
-      "  示例: r8169 poll_test 0000:03:00.0",
-      "第一跳全链路轮询测试：BDF 定位 → 关中断源 → BAR 探测/映射 → 芯片校验\n"
-      "  （只接受 xid=0x541 / RTL8168h/8111h）→ PHY 固件预检（缺失即 FAIL）→\n"
-      "  DMA 分配 → 复位 → 播放固件 + 自协商 + 等链路 → 再复位 → RX/TX 启动 →\n"
-      "  RX 窗口 3s（对端 B/L/J）→ TX 4 帧（1×60B + 3×9014B）→ verdict → 直接关机。\n"
-      "  · 会抢 DMA、改 PCI Command、让链路 down/up 一次，需二次确认。\n"
-      "  · 需要 PSLaptop 侧同时用 spdb_tx.py --classes BLJ 发帧（MTU 9000）。\n"
-      "  · verdict = link && fw && rx && tx && clean；命令整体耗时约 6~10 s。\n"
-      "  · 结论在输出里（最后一行 verdict），不靠错误码表达测试失败。" },
-
 };
 
 constexpr unsigned HELP_TEXT_COUNT = sizeof(g_help_texts) / sizeof(g_help_texts[0]);

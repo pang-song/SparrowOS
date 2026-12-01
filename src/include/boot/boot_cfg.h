@@ -66,22 +66,11 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "pt.ring_shift",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
 
-    // ── init 世界：日志落盘 / 行锤总闸 / r8169 探针 ──
+    // ── init 世界：日志落盘 / 行锤总闸 ──
     { "init.leave_with_log", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.target_partition_uuid", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.dump_full_ram",        BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.leave_with_log.row_hammer_attackt_reasearch", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_probe",     BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_reset_experiment", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_tx_hello", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_clock_ruler", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_tx_timeline", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_fwd_window", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_rx_window",  BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_rx_reset",   BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_jumbo",      BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_rx_variant", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
-    { "init.leave_with_log.r8169_phy_firmware", BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_INIT },
     { "init.uart", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     { "init.log.gop", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_INIT },
     // ── panic 世界：转储行为总闸 / 全量转储目标卷（panic 自己从文本解析）──
@@ -164,30 +153,6 @@ struct boot_cfg_t {
     char        leave_with_log_target_uuid[BOOT_CFG_UUID_STR_MAX + 1]; // RavenFS volume UUID 文本
     bool        leave_with_log_dump_full_ram; // init.leave_with_log.dump_full_ram：0/1
     bool        leave_with_log_row_hammer;    // init.leave_with_log.row_hammer_attackt_reasearch：0/1
-    bool        leave_with_log_r8169_probe;   // init.leave_with_log.r8169_probe：0/1
-    // 复位判据的独立实体机实验（会写假环址并真复位芯片，默认关）
-    bool        leave_with_log_r8169_reset_experiment;
-    // 首帧 TX 冒烟（3 轮幂等；会分配 DMA 并真发包，默认关）
-    bool        leave_with_log_r8169_tx_hello;
-    // 时基尺子实验（W-T1 delay 偏差 + W-T4 轮询一圈代价，同轮开机默认关）
-    bool        leave_with_log_r8169_clock_ruler;
-    // 完成语义实验（W-C1 四信号时序 + W-W1 RMON 自证；会真发帧，默认关）
-    bool        leave_with_log_r8169_tx_timeline;
-    // 对端转发窗口实验（W-W3：链路 up 后 100 ms 步进连发，不 settle，默认关）
-    bool        leave_with_log_r8169_fwd_window;
-    // RX 轮询收包闭环（W-R1：**被动**实验 —— 自己不产流量，靠对端持续发帧）
-    bool        leave_with_log_r8169_rx_window;
-    // 同轮开机内多次复位后仍能收（W-R3：panic 转储广播的机制前置；默认关）
-    bool        leave_with_log_r8169_rx_reset;
-    // 9K 巨帧收发（W-J1：TX 1x60B + 3x9014B，RX 收 B/L/J；默认关）
-    bool        leave_with_log_r8169_jumbo;
-    // W-R2 单变量消融选哪个变体（base / no_rxdvgate / accept0 / myphys_only /
-    // maxsize96 / mar0_zero；空串 = base）。字符串而不是整数：现有 boot_cfg
-    // 只有 bool01 与路径字符串两种解析器，加 int 类型是一次 schema 改动。
-    char        leave_with_log_r8169_rx_variant[BOOT_CFG_PATH_STR_MAX + 1];
-    // PHY 厂商固件在 initramfs 内的路径（空串 = 不播放）。
-    // 解压后的裸 .fw 由构建期打进 initramfs（976 B 量级，不压缩）。
-    char        leave_with_log_r8169_phy_fw[BOOT_CFG_PATH_STR_MAX + 1];
     // init.uart：init_printk 的 UART 文本后端（与 kernel 侧 log.uart 独立）。
     // 实体机是没有外显 UART 的现代 PC —— 这个开关的主要用途就是在那种机器上关掉它。
     bool        init_log_uart;
@@ -231,17 +196,6 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .leave_with_log_target_uuid = { 0 },
     .leave_with_log_dump_full_ram = false,
     .leave_with_log_row_hammer = false,
-    .leave_with_log_r8169_probe = false,
-    .leave_with_log_r8169_reset_experiment = false,
-    .leave_with_log_r8169_tx_hello = false,
-    .leave_with_log_r8169_clock_ruler = false,
-    .leave_with_log_r8169_tx_timeline = false,
-    .leave_with_log_r8169_fwd_window = false,
-    .leave_with_log_r8169_rx_window = false,
-    .leave_with_log_r8169_rx_reset = false,
-    .leave_with_log_r8169_jumbo = false,
-    .leave_with_log_r8169_rx_variant = { 0 },
-    .leave_with_log_r8169_phy_fw = { 0 },
     .init_log_uart = true,   // = 编译期 INIT_LOG_UART；TCG 取证依赖串口，默认不改
     .init_log_gop = false,
     .panic_mvp = 0,

@@ -55,45 +55,6 @@ target_include_directories(block_module PRIVATE
 
 target_link_libraries(block_module PRIVATE freestanding_module_flags)
 
-# ── r8169（init.elf）──────────────────────────────────
-# 共享核心（controller / phy / phy_fw / rmon / rx）的源清单唯一一份：
-# cmake/r8169_core_sources.cmake，由 init.elf / panic.elf / kernel.elf 三个
-# 世界各自编译。本文件只列 init 侧实验 wrapper 与平台适配器，绝不列共享核心
-# 文件（否则会出现第二份清单，漂移从这里开始）。
-# 第一跳：只读寄存器版面探针 + scan 面平台适配器。同样依赖 UEFI 世界的
-# PCIe 定位，panic 侧不上网。
-include(${CMAKE_SOURCE_DIR}/cmake/r8169_core_sources.cmake)
-
-set(r8169_SOURCE
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_probe.cpp     # 硬件契约探针
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_locate.cpp    # 定位 + BAR 版面 + 开窗
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_reset_experiment.cpp # 复位判据（实体机实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_clock_ruler.cpp # 时基尺子（W-T1 + W-T4 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_tx_timeline.cpp # 完成语义（W-C1 + W-W1 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_tx_hello.cpp   # 首帧 TX 冒烟（3 轮幂等）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_fwd_window.cpp # 对端转发窗口（W-W3 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_rx_window.cpp  # 轮询收包闭环（W-R1 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_rx_reset.cpp    # 同轮复位后重收（W-R3 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_jumbo.cpp        # 9K 巨帧收发（W-J1 实验）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_phy_fw_play.cpp # 固件播放的 init 半边（取文件/通道换算）
-    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_init_env.cpp  # init 平台（scan 面 + 驱动面）
-)
-
-# 共享核心（init.elf 世界的一份 .o；同一份源，编译选项与 kernel 不同）
-add_library(r8169_core_init OBJECT ${R8169_CORE_SOURCES})
-target_include_directories(r8169_core_init PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/include
-)
-target_link_libraries(r8169_core_init PRIVATE freestanding_module_flags)
-target_compile_definitions(r8169_core_init PRIVATE R8169_CORE_TU=1)
-
-# init 世界的实验 wrapper + 平台适配器
-add_library(r8169_module OBJECT ${r8169_SOURCE})
-target_include_directories(r8169_module PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/include
-)
-target_link_libraries(r8169_module PRIVATE freestanding_module_flags)
-
 # ── UEFI GOP 帧缓冲（仅 init.elf）──────────────────────
 # 唯一一个直接 include <efi.h> 的 init 模块（只为 PixelBlueGreenRed... 枚举），
 # 走 gnu_efi_headers 的纯头文件接口，不链 libefi。

@@ -214,8 +214,6 @@ add_executable(kernel.elf
     src/utils/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
-    $<TARGET_OBJECTS:r8169_core_kernel>
-    $<TARGET_OBJECTS:r8169_kernel_module>
     $<TARGET_OBJECTS:e1000e_kernel_module>
     $<TARGET_OBJECTS:spdb_net_module>
     $<TARGET_OBJECTS:Block_module>

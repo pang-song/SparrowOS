@@ -61,63 +61,6 @@ init.leave_with_log.row_hammer_attackt_reasearch = 0
 # e1000e 硬件契约探针 / 第一帧 TX 冒烟：都会改 PCI 配置并真发包，默认关
 init.leave_with_log.e1000e_probe    = 0
 init.leave_with_log.e1000e_tx_hello = 0
-# r8169 硬件契约探针（RTL8168H 起点）：只读寄存器版面探测——
-# 唯一的写是为读 BAR 临时开 PCI Memory Space；无 Realtek 网卡时扫空打一行即退
-init.leave_with_log.r8169_probe = 1
-# r8169 复位判据的独立实体机实验（第二跳 2b，2026-11-04）：
-#   1 = 写假环基址 → 真复位芯片 → 读回判据。会改 ChipCmd 且复用后不复原，
-#   跑完芯片处于未初始化状态；只在该轮专门取证时开启，默认关。
-init.leave_with_log.r8169_reset_experiment = 0
-# r8169 首帧 TX 冒烟（第二跳 2c）：会分配 DMA、置 BusMaster 并真发 3 帧广播
-# SpDB 帧（payload "Hello,World"）；每轮停/复位/释放。默认关。
-init.leave_with_log.r8169_tx_hello = 0
-# r8169 时基尺子实验（W-T1 + W-T4，2026-11-04）：
-#   W-T1 = TSC 与 HPET 同时量 delay_us(1us..5s)，出偏差；
-#   W-T4 = 轮询一圈多少 ns（纯 CPU / 单次 MMIO / 与 send_frame 同构）。
-#   不置 TxEnb、不发包、不改 PHY；W-T4 会开窗并临时分配一页 DMA。
-#   同轮开机顺序做，日志分 clock_ruler.delay / clock_ruler.poll 两段。默认关。
-init.leave_with_log.r8169_clock_ruler = 0
-# r8169 完成语义实验（W-C1 四信号时序 + W-W1 RMON 自证，2026-11-04）：
-#   每帧同时观测 IntrStatus.TxOK / DescOwn / MCU.TX_EMPTY / TxConfig.TXCFG_EMPTY，
-#   发帧前后各 dump 一次硬件计数器对账。会真发 12 帧（60B 广播），不做 link settle。
-#   芯片若要求 CmdRxEnb 才肯 dump，会走"全零 RX 描述符页"的受控回退。默认关。
-init.leave_with_log.r8169_tx_timeline = 0
-# r8169 对端转发窗口（W-W3，2026-11-04）：
-#   链路一 up 就开始以 100 ms 步进连发 24 档（**不做 settle**），档位编号写在
-#   payload（W3C<cycle>S<slot>），同轮用 RMON 对账设备侧计数；3 个链路周期。
-#   需要人在 PSLaptop 侧同时跑 real_mechain_test/tools/spdb_rx.py 抓 0x88B5。
-#   判据是"对端日志里最早出现的档位 × 100 ms"，内核侧看不见对端，故不进 verdict。
-init.leave_with_log.r8169_fwd_window = 0
-# r8169 轮询收包闭环（W-R1，第三跳，2026-11-04）：
-#   **被动**实验 —— 自己不产流量，帧由 PSLaptop 侧
-#   real_mechain_test/tools/spdb_tx.py --matrix --count 0 持续打过来。
-#   触发顺序是硬前提：先起对端、再点火这里；实验内部等第一帧（≤10 s），
-#   等不到判 no_stimulus 而不是挂死。判据：B/U/X/L 四类都收到、
-#   60B 帧读到 64（含 FCS）、L 读到 1518、正常帧错误位为 0。默认关。
-init.leave_with_log.r8169_rx_window = 0
-# 上面那个实验跑哪个变体（W-R2 单变量消融）：
-#   base | no_rxdvgate | accept0 | myphys_only | maxsize96 | mar0_zero
-#   空串 = base。字符串而不是整数：boot_cfg 现有解析器只有 bool01 与路径字符串。
-init.leave_with_log.r8169_rx_variant = base
-# r8169 同轮复位后重收（W-R3，2026-11-04）：
-#   一次开机里四个周期，逐步加深：control（什么都不做）→ soft（只关 RX 使能）
-#   → mac_reset（CmdReset）→ reinit（复位 + 重编程 + 真发 3 帧广播）。
-#   验的是 panic 转储广播的机制前置：复位打断正在收包的 MAC 之后，能否
-#   **零分配**地重新武装、继续收；同时读回 RxConfig/MISC/MAR0/RxMaxSize，
-#   看芯片在复位后会把哪些位自己还原。仍是被动实验：先起对端
-#   spdb_tx.py --matrix --count 0，再点火。默认关。
-init.leave_with_log.r8169_rx_reset = 0
-# r8169 9K 巨帧收发（W-J1，2026-11-04）：
-#   RX 收对端的 B/L/J 三类，TX 发 1 帧 60B + 3 帧 9014B。两端 MTU 取小 =
-#   9000（PSLaptop 的 I219 max_hw_frame_size=9022 ⇒ MTU 上限 9000），
-#   线上 9014B、SUT 读到 9018B（含 4B FCS）。前置：对端先
-#   `sudo ip link set <iface> mtu 9000` 再 `spdb_tx.py --classes BLJ --count 0`，
-#   并另开 spdb_rx.py 确认收到我们的巨帧。默认关。
-init.leave_with_log.r8169_jumbo = 0
-# r8169 PHY 厂商固件（rtl8168h-2.fw）在 **initramfs 内** 的路径。
-#   构建期由宿主解压（zstd -d）后按裸字节打进镜像（约 1 KB），内核不解压；
-#   空串 = 不播放（链路仍可起，但缺厂商 trim，不是"全量正式"路径）。
-init.leave_with_log.r8169_phy_firmware =
 # init.elf 的 init_printk 是否输出到 UART（与 kernel 侧 log.uart 独立）
 #   实体机（LpVice / PSLaptop 这类没有外显 UART 的现代 PC）建议置 0：
 #   串口顶多是固件遗留的"看起来存在"的 0x3F8，轮询发送白等 LSR.THRE，日志也到不了任何人。

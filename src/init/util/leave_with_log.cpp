@@ -19,15 +19,6 @@
 #include "init/init_asset_registry.h"  /* g_asset_registry：kernel 四段 / GS 复合体 */
 #include "abi/asset_names.h"           /* asset_names::kernel_* / gs_complexes */
 #include "init/rowhammer/rowhammer_attack.h"  /* 行锤攻击业务入口（sink 之前） */
-#include "init/core_hardwares/r8169/r8169_probe.h"    /* r8169 契约探针（sink 之前） */
-#include "init/core_hardwares/r8169/r8169_clock_ruler.h" /* r8169 时基尺子实验（W-T1/T4） */
-#include "init/core_hardwares/r8169/r8169_tx_timeline.h" /* r8169 完成语义实验（W-C1/W-W1） */
-#include "init/core_hardwares/r8169/r8169_reset_experiment.h" /* r8169 复位判据实体机实验 */
-#include "init/core_hardwares/r8169/r8169_tx_hello.h" /* r8169 首帧 TX 冒烟 */
-#include "init/core_hardwares/r8169/r8169_fwd_window.h" /* r8169 对端转发窗口（W-W3） */
-#include "init/core_hardwares/r8169/r8169_rx_window.h"   /* r8169 轮询收包闭环（W-R1） */
-#include "init/core_hardwares/r8169/r8169_rx_reset.h"    /* 同轮复位后重收（W-R3） */
-#include "init/core_hardwares/r8169/r8169_jumbo.h"        /* 9K 巨帧收发（W-J1） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -43,112 +34,6 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
 {
     if (!g_init_boot_cfg.leave_with_log) {
         return false;
-    }
-
-    /* ── r8169 硬件契约探针（第一跳，RTL8168 家族）──
-     * 与 e1000e 探针同一位置纪律：sink 之前、target uuid 检查之前——
-     * 不需要 NVMe/落盘，只要 init 的 P1 还活着，日志就留在 ring/UART 里。
-     * 只读寄存器版面（含为读 BAR 临时开 Memory Space），不启动 RX/TX、
-     * 不碰中断/DMA、不发起 ERI/CSI/OCP/PHY 间接访问。
-     * 总闸：init.leave_with_log.r8169_probe（无 Realtek 网卡的机器
-     * 扫空打一行即退，无副作用）。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_probe) {
-        (void)r8169_probe(mmio_partition);
-    } else {
-        init_printk("r8169: 总闸关闭（init.leave_with_log.r8169_probe=0），跳过");
-    }
-
-    /* ── r8169 时基尺子（W-T1 + W-T4，独立实体机实验）──
-     * 排在探针之后、复位实验之前：此刻设备还保持固件留下的状态，
-     * W-T4 的"一圈多少 ns"不会踩在上一个实验的残值上。
-     * 它只量平台/CPU + 只读 IntrStatus，不置 TxEnb、不发包、不改 PHY。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_clock_ruler) {
-        (void)r8169::clock_ruler(mmio_partition);
-    } else {
-        init_printk("r8169: clock_ruler 总闸关闭"
-                    "（init.leave_with_log.r8169_clock_ruler=0），跳过");
-    }
-
-    /* ── r8169 完成语义（W-C1 四信号 + W-W1 RMON，独立实体机实验）──
-     * 会真发 12 帧、会触发 tally dump。排在复位实验之前：它自己会复位并
-     * 重新 bring-up，且要在"固件留下的残值"上而不是在上一轮实验之后跑。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_tx_timeline) {
-        (void)r8169::tx_timeline(mmio_partition);
-    } else {
-        init_printk("r8169: tx_timeline 总闸关闭"
-                    "（init.leave_with_log.r8169_tx_timeline=0），跳过");
-    }
-
-    /* ── r8169 复位判据（独立实体机实验，第二跳 2b）──
-     * 设计方 2026-11-04 第二节裁定：复位验证不塞进驱动路径，做成独立实验。
-     * 它**会写假环基址并真复位芯片**，所以：① 自己的总闸，默认关；
-     * ② 必须排在探针之后（探针要读“复位前的固件基线”）；
-     * ③ 复位后芯片处于未初始化状态，后续驱动自行 bring-up。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_reset_experiment) {
-        (void)r8169::reset_experiment(mmio_partition);
-    } else {
-        init_printk("r8169: reset_experiment 总闸关闭"
-                    "（init.leave_with_log.r8169_reset_experiment=0），跳过");
-    }
-
-    /* ── r8169 首帧 TX 冒烟（第二跳 2c，3 轮幂等）──
-     * 会分配 DMA、置 Command.BusMaster 并真发 3 帧广播 SpDB 帧。
-     * 排在复位实验之后：两者都改设备状态，按“先取证后驱动”的顺序摆。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_tx_hello) {
-        (void)r8169::tx_hello(mmio_partition);
-    } else {
-        init_printk("r8169: tx_hello 总闸关闭"
-                    "（init.leave_with_log.r8169_tx_hello=0），跳过");
-    }
-
-    /* ── r8169 对端转发窗口（W-W3，独立实体机实验）──
-     * 排在 tx_hello 之后：两者都完整 bring-up 一遍，但本实验**不做 settle**、
-     * 每 100 ms 一档，专门去撞"链路 up 之后对端什么时候才开始转发"这段空白。
-     * 它需要人肉配合：PSLaptop 侧同时跑 tools/spdb_rx.py 抓 0x88B5。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_fwd_window) {
-        (void)r8169::fwd_window(mmio_partition);
-    } else {
-        init_printk("r8169: fwd_window 总闸关闭"
-                    "（init.leave_with_log.r8169_fwd_window=0），跳过");
-    }
-
-    /* ── r8169 轮询收包闭环（W-R1，独立实体机实验）──
-     * **被动**实验：自己不产流量，靠 PSLaptop 侧 `tools/spdb_tx.py --matrix
-     * --count 0` 持续发帧。触发顺序是硬前提：先起对端、再点火这里。
-     * 实验内部会等第一帧（≤10 s），等不到判 no_stimulus 而不是挂死 ——
-     * 所以"忘了起对端"的代价是一轮 80 s，不是一台机器卡住。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_rx_window) {
-        const char* v = g_init_boot_cfg.leave_with_log_r8169_rx_variant;
-        uint32_t vlen = 0;
-        while (v[vlen] != '\0' && vlen < BOOT_CFG_PATH_STR_MAX) ++vlen;
-        (void)r8169::rx_window(mmio_partition, v, vlen);
-    } else {
-        init_printk("r8169: rx_window 总闸关闭"
-                    "（init.leave_with_log.r8169_rx_window=0），跳过");
-    }
-
-    /* ── r8169 同轮复位后重收（W-R3，独立实体机实验）──
-     * 一次开机里跑四个周期（control / soft / mac_reset / reinit），验
-     * panic 转储广播的机制前置：复位打断正在收包的 MAC 之后，能否**零分配**
-     * 地重新武装、继续收，以及复位后哪些寄存器会被芯片自己还原。
-     * 同样是被动实验：先起对端 spdb_tx.py --matrix --count 0，再点火。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_rx_reset) {
-        (void)r8169::rx_reset(mmio_partition);
-    } else {
-        init_printk("r8169: rx_reset 总闸关闭"
-                    "（init.leave_with_log.r8169_rx_reset=0），跳过");
-    }
-
-    /* ── r8169 9K 巨帧收发（W-J1，独立实体机实验）──
-     * RX：收对端的 B/L/J 三类；TX：发 1 帧 60B + 3 帧 9014B。
-     * 前置（人在对端做）：`sudo ip link set <iface> mtu 9000`，然后
-     * `spdb_tx.py --classes BLJ --count 0`；对端还要跑 spdb_rx.py 确认
-     * 收到我们的巨帧（内核侧看不见对端）。 */
-    if (g_init_boot_cfg.leave_with_log_r8169_jumbo) {
-        (void)r8169::jumbo(mmio_partition);
-    } else {
-        init_printk("r8169: jumbo 总闸关闭"
-                    "（init.leave_with_log.r8169_jumbo=0），跳过");
     }
 
     const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;
