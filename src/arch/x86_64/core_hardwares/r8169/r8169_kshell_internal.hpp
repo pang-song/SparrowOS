@@ -10,9 +10,12 @@
  * （`Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md` §2.5）。`tx_wait_on` 是无超时
  * 阻塞原语；3000 帧的阻塞压测若放在 handler 里，一挂就把 kshell 线程一起
  * 带走，脚本再也无法继续取证。作业体的纪律是：
- *   · 阻塞动作只跑在独立 kthread；
- *   · shell 只做「启动 / 查询 / 收尸」，永不 join；
- *   · 作业有预算，超预算由 shell 侧宣告失败，而不是假装还在跑。
+ *   · 无界的阻塞动作只跑在独立 kthread；
+ *   · shell 不是甩手异步：`tx burst` 按 1 Gbps 线速算出等待预算后
+ *     `kthread_sleep` 分片等，等到就收尸、等不到就宣告失败；
+ *   · 作业体接受 kshell 传来的**日志打印器引用**，行落进本次命令的
+ *     `exec_log_slice`，命令一返回由 kshell 核心统一 commit —— 不自建
+ *     静态文本环（不复造 e1000e 那个轮子）。
  */
 
 #include <stdint.h>
@@ -31,10 +34,11 @@ r8169_v1* device();
 /// 作业状态机（定义在 job.cpp）。
 bool job_busy();
 
-/// `r8169 tx burst <len> <n> [budget_ms]` —— 启动后台阻塞压测。
+/// `r8169 tx burst <len> <n> [wait_ms]` —— 启动后台阻塞压测，并在**本条
+/// 命令内**按预算睡着等它收尾（等不到就判失败并打现场）。
 KURD_t do_tx_burst(const line_t& line, exec_log_slice& out);
 
-/// `r8169 tx job` —— 只读快照 + 收割作业日志；未完成/超预算 = 本条命令失败。
+/// `r8169 tx job` —— 只读快照（作业日志由 `tx burst` 自己带回）。
 KURD_t do_tx_job(exec_log_slice& out);
 
 /// 把「还有作业在跑吗」登记到脚本前端（模块无关接口）。

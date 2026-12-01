@@ -339,7 +339,8 @@ log flush
 1. RX window 的窗口上限与对端发送器归属（是否共用 e1000e 的 peer 脚本）；
 2. `n` 上限 65535 是否长期够用（更大总量继续靠多行拼）。
 
-## 10. 落地记录（2026-12-01）：`tx burst` 后台作业
+
+## 10. 落地记录（2026-12-01）：`tx burst` 作业 + 命令内有界等待
 
 第一跳没有按 §3.3 的分块契约实现，而是刻意用**逐帧**的
 `send_frame_async(1) + tx_wait_on`：
@@ -348,42 +349,67 @@ log flush
   次数压到 `n/255`；逐帧等才能把它走满 n 次。
 - 分块合并门铃（默认路径）留给后续吞吐基线，不在本跳混入。
 
-命令面：
+### 10.1 命令面（设计方两轮拍板后的形状）
 
 ```
-r8169 tx burst <len> <n> [budget_ms]   # 启动后台作业，立即返回
-r8169 tx job                          # 只读快照 + 收割作业日志
+r8169 tx burst <len> <n> [wait_ms]   # 启动作业 + 本条命令内有界等待 + verdict
+r8169 tx job                          # 只读快照（复查用，不再负责收割日志）
 ```
 
-纪律（对应 `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md` §2.5）：
+关键点是**这条命令不是甩手异步**：
 
-1. 阻塞动作只在作业 kthread 里；handler 不做任何等待。
-2. 单设备单作业：作业 pending 时 `online` / `offline` / `tx` / `txb` /
-   `txpoll` 一律拒绝，不排队、不等待。
-3. 完成即收尸：作业体最后自己 `tx_reclaim()` + 释放帧缓冲，并把
-   `done / frames / reclaimed / free` 与 `wait_*` 增量写进作业日志。
-4. 不完成即宣告失败：作业带 `budget_ms`；前端等待超时后 `r8169 tx job`
-   把 pending 直接判成 `FAILED timeout`，并打出 `tx_head_opts1` /
-   `IntrStatus` / `IntrMask` 现场。**不把「挂死」误读成「还在跑」。**
+1. handler 校验参数 → `job_launch()`（起 per-job kthread）→ 立即进入观测位；
+2. **等待预算按 1 Gbps 线速推断**：`线上时间 ≈ n × (len + 24) × 8 / 1e9`，
+   `wait_ms = 线上时间 × 1.5 + 5 s`（§3.2 的口径），可用第 4 参数显式覆盖；
+3. shell 只做 `kthread_sleep(10 ms)` 分片等 —— **不忙等、不 join、不碰 TX**；
+   无界的 `tx_wait_on` 一定在作业线程里；
+4. 等到收尾 → 打 `PASS ... frames=n/n`；等不到 → 打
+   `FAILED timeout ... frames=done/n ... tx_head_opts1 / IntrStatus / IntrMask`
+   并把作业标成 failed。**不把「挂死」说成「还在跑」**。
 
-第一次实机跑（3 组 × 3000 帧）就撞到了 `tx_wait_on` 睡死，而且同一轮
-里有的帧长组跑完、有的一组中途停住。停住的指纹在三组之间一致：
+### 10.2 日志：把打印器交给作业体，不复造静态文本环
 
-- 作业停在中途，`batches = 已完成 + 1`，`free = 254`（一个槽在飞）；
-- 批尾描述符 `DescOwn` 已经清零（硬件完成了），但 `IntrStatus` 里
-  TxOK 仍然挂着，ISR 计数不再增长；
-- 已睡下的等待者永远等不到唤醒。
+作业体接受 kshell 传来的**日志打印器引用**（`kthread_creating_package.args[0]`
+→ `tx_burst_body(void* arg)`），行落进**发起命令的 `exec_log_slice`**：
+命令一返回，kshell 核心就把整片 commit 进环 / 落盘，作业过程与 verdict
+天然在同一条 run 里。因此**不再需要** e1000e 那个 8 KiB 静态文本环 +
+`status` 收割的轮子。
 
-这组原始读数与日志见 `real_mechain_test` 仓，kernel 侧只记机制。
-作业隔离在这种情况下生效：shell 继续跑完后续命令并给出
-`FAILED timeout`，而不是整条 kshell 线程睡死。
+`exec_log_slice` 的头注写死了「单线程 by construction、无锁、禁止在其它
+线程上触碰」，所以跨线程必须补**唯一的门**（`r8169_kshell_job.cpp` 头注）：
 
-该现象与 §15.3（`Docs/r8169/kernel_device_v1_draft.md`）的丢失唤醒假设
-一致，但也暴露了更精确的形状：**每一帧的 ISR 都在 OWN 写回可见之前就
-读到 TxOK 并做了 W1C**（`stuck` 每帧 +1）；正常情况下硬件还会再补一次
-中断让回收成功（9K 组 `blocks=3000 / wakeups=3000`、每帧约 2 次 ISR），
-偶发情况下补的那次没来，已睡下的等待者就永久挂起。
+- 门 = 静态单作业对象上的 `lock + slice`；作业线程写切片前先拿门；
+- 命令返回前 `job_printer_detach()` 拿门把 `slice` 置空，此后作业线程再也
+  碰不到切片；
+- 命令自己的结论行在 **detach 之后**才打 —— 切片上每个时刻只有一个写者。
 
-修复方向仍按 §15.3：ISR 对批尾 OWN 做**有界自旋**、确认回收到再 ack；
-等待侧保留「先睡」并加分片复查与 `missed_wakeups` 计数。修法属于数据面
-语义变更，等设计方拍板后单独一笔，不混进本作业提交。
+另外作业行**恒**先落 `klog::printk` 持久环（kglog 取证通道），切片只是
+第二份；交接期丢了切片行，证据也还在。
+
+### 10.3 隔离铁律
+
+- 无界阻塞只在作业 kthread；handler 永不 join；
+- 单设备单作业：作业 pending 时 `online` / `offline` / `tx` / `txb` /
+  `txpoll` 一律拒绝（BUSY），不排队、不等待；
+- 前端仍登记 `kshell_v2_job_register("r8169")`：作业若在预算内没收尾而
+  命令已经返回，下一行命令前前端会先 `log flush`（证据落盘）再继续，
+  `kshell.script.job_wait_ms` 置 0（真正的等待已由 `tx burst` 自己管）。
+
+### 10.4 第一次实机跑（3 组 × 3000 帧）
+
+9K 组 `PASS frames=3000/3000 elapsed=342 ms`，`wait_ms=5324` 是按线速算出来
+的（实际只用了 6% 的预算）；1.5K 组在第 530 帧睡死，`FAILED timeout` 在
+**5.07 s** 就给出（改造前要等 50 s），指纹与之前一致：`batches = 已完成 + 1`、
+`free = 254`、批尾 `DescOwn` 已清零而 `IntrStatus` 的 TxOK 仍挂着、ISR 计数
+不再增长。`stuck` 每帧 +1，说明 OWN 写回滞后于 TxOK 是常态。
+
+作业隔离在这种情况下生效：shell 继续跑完后续命令，`offline` 被 BUSY 正确
+拒绝，脚本以 `finish=RESET` 收尾，没有把整条 kshell 线程带死。
+
+原始读数与日志见 `real_mechain_test` 仓；kernel 侧只记机制。
+
+### 10.5 仍未做
+
+- 修复本身（ISR 有界自旋 + 确认回收到再 ack、等待侧分片复查 +
+  `missed_wakeups` 计数）属数据面语义变更，单独提交；
+- RX 环 / 排空 / 软件栈：按设计方口径留到压测之后。
