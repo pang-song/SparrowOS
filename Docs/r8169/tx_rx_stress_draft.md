@@ -408,8 +408,45 @@ r8169 tx job                          # 只读快照（复查用，不再负责�
 
 原始读数与日志见 `real_mechain_test` 仓；kernel 侧只记机制。
 
-### 10.5 仍未做
+### 10.5 修复记录（2026-12-01）：A2′ + B 组
 
-- 修复本身（ISR 有界自旋 + 确认回收到再 ack、等待侧分片复查 +
-  `missed_wakeups` 计数）属数据面语义变更，单独提交；
+**A2′（ISR ack 纪律，commit 6a85c4d）**
+
+丢中断的第一个变体（实机指纹 `intr=0x0004`、ISR entries 冻结）：事件 B 在
+「读 IntrStatus」与「W1C」之间置位时，事件 A 的位还高着，B 的置位不产生
+上升沿（中断行已高）；W1C 只清 A 读到的位 → 行被 B 撑住永远不落下 → 之后
+再无新边沿。手册只给了 W1C 语义，没写这个竞态；Linux `rtl8169_interrupt`
+的形状是 `read → rtl_irq_disable → … → ack → (poll 末) rtl_irq_enable`。
+
+我们的 ISR 现在照抄这个形状：读 st → `IntrMask=0`（强制行落下）→ 回收/唤醒
+→ W1C 只清读到的位 → 探针读一次 IntrStatus（`ack_window_events`）→ 最后
+恢复 `IntrMask`。处理窗口内新到的事件在重新 arm 时补发，不再丢。
+`isr_teardown` 在等 in-flight 归零后再断言一次 `IntrMask=0`。
+
+实机（1.5K×3000 逐帧）：`PASS frames=3000/3000 elapsed=116 ms`，
+`ackwin=5`（孤儿窗口命中 5 次，全部被补发救回）。此前后同脚本在 483/530/342
+帧必挂。
+
+**B 组（配置对齐 Linux 7.3.5，commit 8847489）**
+
+A2′ 之后 64B 仍挂，但指纹不同：`intr=0x0000`、批尾 OWN 已清、`stuck` 每帧
++1 —— TxOK/TDU 事件都已被本轮 ISR 消费，而描述符写回还没落地，之后再无
+事件来救（Linux 有 RX/链路事件与 tx 超时兜底，我们没有；那是 A1，属 RX
+业务的结构性补齐）。
+
+配置侧补齐了 8 项（细节见 commit message）：
+`B1` ERI FIFO 尺寸 + pause 门限（开了 `TXCFG_AUTO_FIFO` 却从没写配套值）、
+`B2` `rtl_hw_start_8168h_1` 整段（EPHY 表 / 包过滤器 / ERI / DLLPR / MAC OCP
+尾段）、`B3` `rtl_hw_init_8168g`（probe 期 MCU 握手）、`B4` `rtl_pci_commit`、
+`B5` CPlusCmd、`B6` 关 EEE + OCP 0xe048 TX-idle、`B7` 门铃补敲（8168
+"TxPoll requests are lost when the Tx packets are too close" erratum）、
+`B8` arm 顺序（`IntrMask` 最后一条写，掩码补 LinkChg）。
+
+实机效果：64B 的 `stuck` 从 6001（每帧 +1）降到 **7**，`irqs` 从 ~2/帧降到
+~1/帧；`rekick=7` 与 `stuck` 完全对应。3 档矩阵 9K/1.5K/64B 全部
+`PASS`（9000/9000 帧）。
+
+### 10.6 仍未做
+
+- A1：多事件源 / tx 超时看门狗（属 RX 业务的结构性补齐，设计方暂不指望）；
 - RX 环 / 排空 / 软件栈：按设计方口径留到压测之后。
