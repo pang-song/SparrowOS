@@ -163,6 +163,14 @@ void tx_reap_isr();
 /// 只读快照。
 tx_stats tx_current();
 
+/**
+ * 当前还能提交多少帧：`环容量 - 在飞 - 1`（永远留一个空槽）。
+ *
+ * 与 e1000e 的 `tx_free_slots()` 同义。压测分块用它取现场值，而不是把
+ * `kTxDescCount - 1` 写死当契约 —— 环容量若改，压测不用跟着改。
+ */
+uint16_t tx_free_slots();
+
 bool tx_ready();
 
 }  // namespace kernel

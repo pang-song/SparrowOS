@@ -1,0 +1,340 @@
+# r8169 TX / RX 分离压测设计草案
+
+> draft — 2026-12-01
+> 设计方定方向：**不再用 fullmem_dump 当第一跳验收；TX、RX 分别压**。
+> TX 压测照 `e1000e burst` 的形态设计；LpVice 实体机测试走顺序 kshell 脚本引擎。
+> 关联：`Docs/r8169/dump_throughput_draft.md`（fullmem_dump 的失败复盘）、
+> `Docs/NIC_I219/e1000e_i219_tx_execution_board_draft.md` H3.1/H3.1.1、
+> `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md` §2.5（job_wait_ms）、
+> `Docs/r8169/tx_ping_m2_draft.md`（现有人工 TX 探针）。
+> 机器事实、原始日志、对端计数只进 `real_mechain_test` 仓。
+
+---
+
+## 0. 一句话
+
+`r8169 dump mem` 同时压 TX、RX、SpDB 协议与 ACK 引擎，任何一环出问题都
+无法归因；它是**集成测试**，不是第一跳。第一跳必须是：
+
+```
+TX 压测：只有我方发，对端只收 / 只计数
+RX 压测：只有对端发，我方只收 / 不碰 TX
+```
+
+两者都做成 **kshell 后台作业**，由顺序脚本引擎逐条等待、逐条取证。
+
+---
+
+## 1. 为什么 fullmem_dump 不能当第一跳（复盘口径）
+
+`Docs/r8169/dump_throughput_draft.md` 里已经出现过的形状：
+
+- 同一 boot 内跑过两次大转储之后，后续不管什么帧长都塌；帧长不是自变量，
+  `boot 内第 N 次 dump` 才是 —— 说明状态在 TX/RX/协议三者之间串了；
+- 1.5k 档 300 µs/帧、9k 档 89 µs/帧，链路长期空转，但 `undrn=0`；
+- `dump stop` 超时收不回来，线程卡在 `tx_wait` 的无超时阻塞上。
+
+这些现象里，**TX 环回收、RX 环回收、ISR 唤醒、协议 checkpoint 往返**四个
+候选混在一起。fullmem_dump 只适合在 TX/RX 各自单压都通过之后，用来回答
+"合起来还能不能跑"。
+
+因此本草案把 fullmem_dump 降级为：
+
+- 不进入第一跳验收脚本；
+- 不作为吞吐数字的来源；
+- 保留命令与代码，等 TX/RX 单压各自有稳定基线后再作为集成项。
+
+---
+
+## 2. e1000e TX 压测解剖（照抄什么，不照抄什么）
+
+`e1000e burst <len> <n>`（`cff7df6` 前的 `e1000e_kshell_burst.cpp`）的骨架：
+
+| 设计点 | e1000e 做法 | 为什么有效 |
+|---|---|---|
+| 作业模型 | 起一个 per-job kthread，命令立即返回 | shell 线程不被阻塞；脚本能继续下一条；`status` 可随时收割 |
+| 分块 | `cap = tx_free_slots()` 现场取，`take = min(剩余, cap)` | 不把 `tx_desc_count - 1` 写死成契约，环换了也不用改压测 |
+| 帧缓冲 | 专用 DMA 区，**每帧独立物理地址** `pa + i*len` | 批内帧不再逐字节相同，对端丢帧可归因到具体帧 |
+| 序号 | 偏移 14..17 大端 32 位 seq，每帧不同 | 对端 pcap / 计数器可判 gap / dup / 乱序 |
+| 等待 | 只等块尾一个完成，不等每一帧 | 环按序回收，块尾完成 ⇒ 块内全部完成；省掉 N-1 次唤醒 |
+| 进度 | 每 256 帧一行，收尾一行汇总 | 日志有界；卡死时最后一行能定位到块号 |
+| 失败 | `free_slots==0` 直接失败收尾，不忙等 | 环卡死时把现场留在日志里，而不是挂住整台机 |
+| 判据 | 本侧 `frames_completed` + 对端计数 + tally | 双侧对账，避免"自己说自己成功" |
+
+不照抄的部分：e1000e 的 `batches_completed / reclaimed_slots / tx_irqs` 是它
+自己的统计面；r8169 对应的是 `tx_current()` 的
+`submitted / completed / full_waits / doorbells / rekicks / in_flight` 与
+`rmon` 的 `tx_packets / tx_errors / tx_aborted / tx_underrun`。
+
+---
+
+## 3. r8169 TX 压测设计（H1）
+
+### 3.1 命令面
+
+```
+r8169 tx burst <len> <n> [--no-merge] [--dst <mac>]
+```
+
+- `len`：帧长（不含 FCS），范围 **60..9014**。60 是最小以太帧；
+  9014 = 9000 MTU + 14 B 头。9K 需要两侧 MTU 都到 9000，脚本里单独一组。
+- `n`：总帧数，范围 **1..65535**（单条命令内），压测总量靠脚本多行拼；
+  `n` 不设 4096 那种硬上限 —— r8169 环 256，分块后总量与环无关。
+- **默认合并门铃**（`tx_submit_many()`，整块一次 `TxPoll`）；
+  `--no-merge` 退回逐帧门铃，用于 A/B 对照。默认值按设计方 2026-12-01 拍板。
+- `--dst <mac>`：目的 MAC，默认广播 `ff:ff:ff:ff:ff:ff`。需要单播时显式给，
+  避免依赖对端邻居表 / ARP。
+- 设备必须 `online` 完全体（TX ready + MSI-X armed）。未 ready 直接失败，
+  不自动 `online`（压测只压一件事）。
+
+配套只读命令：
+
+```
+r8169 tx stats          # 现有：TX 通道计数
+r8169 tx job            # 作业快照：id / state / done / blocks / rc
+r8169 rmon              # 现有：tally 计数，第二次调用打 Δ
+```
+
+### 3.2 作业模型（顺序引擎的接口）
+
+TX burst **必须是后台作业**，不能像现有 `tx ping` 一样在 handler 里阻塞循环：
+
+- 命令 handler 只校验参数 → `job_launch()` → 立即返回；
+- 作业体在 kthread 里执行分块提交；
+- 作业状态挂到 **kshell 作业注册表**（`kshell_v2_job_register`），
+  `pending()` / `result()` 非阻塞；
+- 顺序脚本引擎在下一行命令前自动 `kshell_v2_jobs_wait(job_wait_ms)`，
+  于是脚本天然满足"上一条压完再发下一条"。
+
+约束：
+
+1. **同一时刻只允许一个 TX 作业**；新命令遇 pending 直接 BUSY，
+   不排队、不等待（与 e1000e 单设备单作业同口径）。
+2. 作业 pending 时，会动设备的命令（`offline` / `msix off` / `dump mem`）
+   必须拒绝，理由写进错误行。
+3. 单条作业时长**不写死 30 s**：`kshell.script.job_wait_ms` 是显式参数
+   （毫秒），按线速推断后写进本轮的 boot 配置 / 脚本包。推断口径：
+   `线上时间 ≈ n × (len + 24) × 8 / 1e9` 秒（24 B ≈ 前导/IFG/FCS 余量），
+   等待预算取 `线上时间 × 1.5 + 5 s`。例：1 Gbps、1514 B、100 万帧 ≈ 12.3 s
+   线上时间，预算取 ~23.5 s。总量超过单次预算时用多行 `tx burst` 拼。
+   脚本作者负责让每条作业落在自己的等待预算内，不靠引擎兜底。
+4. `offline` 入口先检查 TX 作业 / dump 线程 / worker，任何还活着都拒绝。
+
+> 现状缺口：r8169 目前**没有任何** `kshell_v2_job_register`。`dump mem` 起了
+> 线程却没登记，顺序引擎不知道它在跑。H1 把 TX burst 作为第一个登记的作业；
+> `dump` 的登记另开一笔，避免混改。
+
+### 3.3 分块契约
+
+```
+剩余 = n；done = 0；blocks = 0
+while 剩余 > 0:
+    cap  = tx_free_slots()              # 现场值 = ring - in_flight - 1
+    if cap == 0: 失败收尾（打印 done/n、blocks、tx stats）
+    take = min(剩余, cap, kStressMaxBlock)
+    填 take 张描述符 → tx_submit_many / 逐帧 tx_submit
+    只等这一块的**最后一张** cookie（tx_wait）
+    剩余 -= take；done += take；blocks += 1
+```
+
+- `tx_free_slots()` 是 H1 新增的只读接口：`kTxDescCount - (cur - dirty) - 1`。
+  与 e1000e 的 `tx_free_slots()` 同义，扣掉"永远留一个空槽"。
+- `kStressMaxBlock` 取 255（= `kTxDescCount - 1`）只作数组兜底；正常 `take`
+  由 `cap` 决定。
+- 只等块尾：r8169 的 `tx_reap_isr()` 按 `dirty..cur` 顺序写回 cookie，
+  块尾 `done` ⇒ 块内全部完成。这是**环按序回收**的推论，不是偷懒。
+- `tx_submit_many()` 中途失败时，已交出的帧照样敲门铃（现有实现），
+  调用方不再等这些帧；作业以失败收尾并把 `posted` 打进日志。
+
+### 3.4 帧缓冲与序号
+
+- 每帧独立物理地址：`base_pa + i * len`。缓冲一次性 `dma_alloc`
+  `kStressMaxBlock * len`（9K 时 ≈ 2.3 MiB），作业开始时分配、结束时归还。
+- 帧内容：
+  - 12 B 目的/源 MAC（源用 `MAC0/MAC4` 读出的本站地址）；
+  - 偏移 12..13：`0x88B5`（与现有测试帧一致，对端好过滤）；
+  - 偏移 14..17：**大端 32 位 seq**，全作业单调（`done + i + 1`）；
+  - 偏移 18..len-1：固定图案 `0x40 + (i & 0x3F)`。
+- `len < 18` 时不写 seq，日志标 `seq=off`（实际最小 60，正常不会触发）。
+
+### 3.5 日志契约（CI grep 用，字段顺序固定）
+
+作业线程不能直接用命令切片（sink 只在命令上下文绑定）。H1 的取舍：
+
+- 作业往**画板文本环**写进度（复用 `board_log_at` / `board_pop`，
+  `r8169 tx job` 在命令上下文吐出）；
+- 同时用 `klog::printk` 写一行收尾，保证串口 / 持久环有锚点。
+
+契约行：
+
+```
+[r8169] tx burst: start id=<id> len=<len> n=<n> merge=<0|1> dst=<mac>
+[r8169] tx burst: progress done=<d>/<n> blocks=<b>
+[r8169] tx burst: done len=<len> n=<n> blocks=<b> frames=<done>/<n>
+        elapsed_ms=<ms> fps=<fps> merge=<0|1>
+[r8169] tx burst: stats submitted=<n> completed=<n> in_flight=0
+        full_waits=<n> doorbells=<n> rekicks=<n> not_contig=<n> bad_len=<n>
+```
+
+失败时最后一行改为：
+
+```
+[r8169] tx burst: failed at blocks=<b> done=<d>/<n> free_slots=<f> rc=0x<kurd>
+```
+
+### 3.6 验收判据（TX 单压）
+
+本侧（`r8169 tx stats` / `r8169 rmon`）：
+
+- `submitted == completed == n`，`in_flight == 0`；
+- `not_contig == 0`（DMA 缓冲本来是连续的；非 0 = 提交路径给错地址）；
+- `bad_len == 0`；
+- `full_waits` 允许非 0（环满时按设计阻塞），但 `rekicks` 不应持续 ≈ 帧数；
+- `rmon` Δ：`tx_packets == n`，`tx_errors == 0`，`tx_aborted == 0`，
+  `tx_underrun == 0`。
+
+对端（PSLaptop / stock Linux，人工或脚本）：
+
+- 计数增量 == `n`；
+- seq 检查：`gap == 0`、`dup` 只允许出现在测试脚本的 linger 模式，
+  乱序不计失败但必须记录；
+- 坏 FCS 只允许出现在 9K 组，且必须单独列账。
+
+任一侧对不上就不算通过；先看 `rmon` 定位"发没发出去"，再看对端定位
+"线上丢没丢"。
+
+### 3.7 失败指纹
+
+| 现象 | 先查 |
+|---|---|
+| `free_slots=0` 且 `in_flight` 不降 | 环没被 MAC 消费：`TxPoll` / `ChipCmd.TxEnb` / 链路灯 |
+| `completed` 落后 `submitted` | ISR 没扫或没唤醒；`tx_reap_isr` 的补敲是否触发 |
+| `tx_underrun` 增长 | 9K + `EarlyTxThreshold` 组合；用 `r8169 mxpkt` 扫阈值 |
+| 本侧全对、对端少帧 | 线上 / 对端 RX；再跑 RX 单压区分 |
+| 8K 以上坏 FCS | 我侧 TX FIFO 截断；看 `rmon` 是否仍报 0（手册说残帧不计） |
+
+---
+
+## 4. r8169 RX 压测设计（H2，与 TX 解耦）
+
+RX 单压时**我方不发任何数据帧**，只让对端按已知 seq 打流，我方只收。
+
+### 4.1 命令面（草案）
+
+```
+r8169 rx window <ms> [--expect <n>]
+```
+
+- 同样做成后台作业：窗口内只轮询/统计，不碰 TX；
+- 统计口径复用 `poll_test` 的 `blj_collector`：按 `rx_probe` 的 `cls/seq`
+  记 `got / len / gaps / dups / err_mask / foreign`；
+- 收尾输出 `rx: window ms=... got=... gaps=... dups=... err=... rmon Δ`；
+- 对端发送器与 TX 压测共用帧格式（`0x88B5` + 偏移 14..17 seq），
+  只是方向反过来。
+
+### 4.2 验收判据
+
+- 本侧描述符 `err_mask == 0`（`RxCRC/RxRUNT/RxRES/RxRWT` 全 0）；
+- `rmon` Δ：`rx_packets` 跟上对端发送数，`rx_errors == 0`；
+- `gaps == 0`；`dups == 0`（除非对端明确 linger）；
+- `foreign` 只应来自背景广播，且对端用独立 ethertype 时 `foreign` 应为 0。
+
+### 4.3 与 TX 压测的边界
+
+- RX 窗口期间不主动发帧；需要 ACK / 控制帧的协议（SpDB memdump）不参与；
+- RX 压测只回答"环 + ISR + worker + 订阅者"这条链，不回答 TX；
+- fullmem_dump 放在两者都通过之后，作为集成项。
+
+---
+
+## 5. LpVice 实体机：顺序 kshell 执行引擎
+
+实体机无人值守测试不再手敲命令，统一走 initramfs 里的顺序脚本
+（`kshell.script.path`），由 `src/utils/kshell_v2_script.cpp` 前端执行。
+
+### 5.1 已有机制
+
+- 一行一条命令，无变量 / 分支 / 循环；
+- 每行前调用 `kshell_v2_jobs_wait(job_wait_ms)`：先 `log flush`，再以 10 ms
+  步长等已注册作业完成；超时只记一次，然后继续；
+- 收尾 `##SCRIPT_DONE##` → 审查窗口 → `log flush` → 真机强制 `reset`。
+
+### 5.2 r8169 侧要补的
+
+1. **作业登记**：TX burst 调用 `kshell_v2_job_register({name="r8169",
+   pending, result, ud})`；启动新作业时 `kshell_v2_job_reset_wait("r8169")`。
+2. **只读收尾命令**：脚本在 burst 之后固定跟
+   `r8169 tx stats`、`r8169 rmon`、`r8169 tx job`，把结论写进同一份日志。
+3. **禁止并行**：作业 pending 时拒绝 `offline` / `dump mem` / `msix off`，
+   否则顺序引擎超时后继续执行会把设备拆在作业脚下。
+4. **脚本包**：`scripts/kshell/r8169_tx_stress_{64,1500,9000}.txt`，
+   每组总时长压在 30 s 内，用多行拼总量（与 e1000e 压测脚本同法）。
+
+### 5.3 脚本骨架（TX 64B 示例）
+
+```
+log status
+log flush
+kglog
+
+r8169 online 3:00.0
+r8169 tx stats
+r8169 rmon                    # 基线
+
+r8169 tx burst 60 4096
+r8169 tx stats
+r8169 tx burst 60 4096
+r8169 tx stats
+r8169 rmon                    # Δ
+r8169 tx job
+kglog
+log flush
+
+r8169 offline
+kglog
+log flush
+```
+
+> 注：BDF 与对端 MAC 随机器不同，脚本里用占位/由构建期配置注入；
+> 机器事实不写进 kernel 仓。
+
+---
+
+## 6. 落地跳次（每跳单独 commit、可编译）
+
+| 跳 | 内容 | 判据 |
+|---|---|---|
+| H1a | `tx_free_slots()` 只读接口 + `tx_stats` 暴露 | 编译过；不改变现有行为 |
+| H1b | TX burst 作业体 + `r8169 tx burst` + 作业登记 | TCG 编译过；本侧 `submitted==completed` |
+| H1c | 进度/收尾日志契约 + `r8169 tx job` | 日志字段固定，CI 可 grep |
+| H1d | 三组实体机脚本 + 对端计数口径 | LpVice 实机跑完 `##SCRIPT_DONE## status=OK` |
+| H2a | RX window 作业 + 统计 | 与 TX 互不干扰 |
+| H2b | RX 实体机脚本 | gaps/dups/err 判据 |
+| H3 | fullmem_dump 集成复跑（可选） | TX/RX 基线都稳定后 |
+
+重构与功能分开：H1a 是纯接口新增，H1b 才是压测功能；不要在 H1b 里顺手改
+`tx_wait` 的超时语义（另开 bugfix）。
+
+---
+
+## 7. 本草案不做的事
+
+- 不改 `tx_wait()` 的无超时语义（这是现有失败形态，另开修复）；
+- 不改 fullmem_dump 的协议与实现；
+- 不在 TX 压测里做 ACK / 重传 / 协议校验；
+- 不做多队列 / RSS / TSO / 多设备并发压测；
+- 不把机器 MAC / IP / BDF 写进代码或脚本模板。
+
+---
+
+## 8. 已拍板（2026-12-01）
+
+1. 命令名：`r8169 tx burst <len> <n>`（挂在 `tx` 子命令下）。
+2. 默认合并门铃；`--no-merge` 退回逐帧。
+3. 作业等待时间走 **显式参数** `kshell.script.job_wait_ms`（毫秒），
+   由脚本/配置按线速推断后写入；不在驱动里写死 30 s。
+
+## 9. 仍待确认
+
+1. RX window 的窗口上限与对端发送器归属（是否共用 e1000e 的 peer 脚本）；
+2. `n` 上限 65535 是否长期够用（更大总量继续靠多行拼）。

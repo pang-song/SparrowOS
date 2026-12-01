@@ -439,6 +439,19 @@ void tx_reap_isr()
     }
 }
 
+uint16_t tx_free_slots()
+{
+    if (!tx_ready())
+        return 0;
+
+    const uint64_t cur = __atomic_load_n(&g_tx.cur, __ATOMIC_RELAXED);
+    const uint64_t dirty = __atomic_load_n(&g_tx.dirty, __ATOMIC_RELAXED);
+    const uint64_t inflight = (cur >= dirty) ? (cur - dirty) : 0;
+    if (inflight >= kTxDescCount)
+        return 0;
+    return static_cast<uint16_t>(kTxDescCount - inflight - 1u);
+}
+
 tx_stats tx_current()
 {
     tx_stats s{};

@@ -41,6 +41,7 @@
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rx_sub.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_rxlog.h"
 #include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx.h"
+#include "arch/x86_64/core_hardwares/r8169/kernel/r8169_kernel_tx_stress.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_phy.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_regs.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_rmon.h"
@@ -684,6 +685,9 @@ void print_usage(exec_log_slice& out)
               "          r8169 worker start|stop rx_worker（ISR 敲铃，无手工 kick）\n"
               "          r8169 sub start|stats|stop   4 RX subscribers (M1a)\n"
               "          r8169 tx ping <dmac> <sip> <dip> [count] [gap_ms] [payload]\n"
+              "          r8169 tx burst <len> <n> [--no-merge] [--dst <mac>]\n"
+              "                                    TX 单压作业（H1；默认整块一次门铃）\n"
+              "          r8169 tx job             burst 作业快照（id/state/done/rc）\n"
               "          r8169 tx stats           TX 通道计数（零拷贝 + per-entry waitq）\n"
               "          r8169 dump mem <dmac> [burst] [limit_mb] <l2_payload> [--merge]\n"
               "                                    全量内存转储（M2c；--merge=整批一个门铃）\n"
@@ -776,6 +780,26 @@ KURD_t do_offline(const line_t* line, exec_log_slice& out)
         out.print(klog::level::INFO,
                   "r8169 offline: already offline (nothing to do)\n");
         return KURD_t{};
+    }
+
+    // 压测作业还在跑时拆设备 = 把环从线程脚下抽走。命令层直接拒绝，
+    // 顺序脚本引擎超时后继续执行到 `offline` 也不会造成 UAF。
+    if (r8169::kernel::tx_burst_pending()) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] r8169 offline: tx burst still pending — "
+                  "wait for `r8169 tx job` to leave pending\n");
+        return KURD_t{};
+    }
+    // 已结束但 kthread 未收尸：先收尸再拆，收不掉就拒绝。
+    if (r8169::kernel::tx_burst_thread_alive()) {
+        r8169::kernel::kernel_platform& plat0 = r8169::kernel::active_platform();
+        sink_scope scope0(plat0, out);
+        if (r8169::kernel::tx_burst_reap(plat0) != 0) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 offline: tx burst kthread did not exit — "
+                      "keeping device online\n");
+            return KURD_t{};
+        }
     }
 
     // 设备在线时下线会抢总线、停链路 —— 和 online 一样要确认。
@@ -1064,6 +1088,8 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[ERROR] Usage:\n"
                   "          r8169 tx stats\n"
+                  "          r8169 tx job\n"
+                  "          r8169 tx burst <len> <n> [--no-merge] [--dst <mac>]\n"
                   "          r8169 tx ping <dst-mac> <src-ip> <dst-ip> "
                   "[count] [interval_ms] [payload_bytes]\n");
         return KURD_t{};
@@ -1090,9 +1116,116 @@ KURD_t do_tx(const line_t* line, exec_log_slice& out)
         return KURD_t{};
     }
 
+    if (tok_is(line->tokens[2], "job")) {
+        const r8169::kernel::tx_burst_snapshot s =
+            r8169::kernel::tx_burst_current();
+        const char* name = "idle";
+        switch (s.state) {
+        case r8169::kernel::tx_burst_state::pending: name = "pending"; break;
+        case r8169::kernel::tx_burst_state::done:    name = "done";    break;
+        case r8169::kernel::tx_burst_state::failed:  name = "failed";  break;
+        default:                                     name = "idle";    break;
+        }
+        out.print(s.state == r8169::kernel::tx_burst_state::failed
+                      ? klog::level::ERROR : klog::level::INFO,
+                  "tx job: state=%s id=%lu len=%lu n=%lu done=%lu blocks=%lu "
+                  "merge=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n"
+                  "tx job: rc=0x%lx elapsed_ms=%lu launched_us=%lu "
+                  "pending=%u alive=%u\n",
+                  name,
+                  (unsigned long)s.id, (unsigned long)s.len,
+                  (unsigned long)s.n, (unsigned long)s.done,
+                  (unsigned long)s.blocks, (unsigned)s.merge,
+                  s.dst_mac[0], s.dst_mac[1], s.dst_mac[2],
+                  s.dst_mac[3], s.dst_mac[4], s.dst_mac[5],
+                  (unsigned long)s.rc,
+                  (unsigned long)(s.elapsed_us / 1000ull),
+                  (unsigned long)s.launched_us,
+                  r8169::kernel::tx_burst_pending() ? 1u : 0u,
+                  r8169::kernel::tx_burst_thread_alive() ? 1u : 0u);
+        return KURD_t{};
+    }
+
+    if (tok_is(line->tokens[2], "burst")) {
+        if (line->token_count < 5) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] Usage: r8169 tx burst <len> <n> "
+                      "[--no-merge] [--dst <mac>]\n");
+            return KURD_t{};
+        }
+
+        uint32_t len = 0;
+        uint32_t n = 0;
+        if (!parse_u32_dec(line->tokens[3], &len) ||
+            !parse_u32_dec(line->tokens[4], &n)) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 tx burst: bad len/n (decimal)\n");
+            return KURD_t{};
+        }
+
+        r8169::kernel::tx_burst_params p{};
+        p.len = len;
+        p.n = n;
+        p.merge = true;
+        for (uint32_t i = 0; i < 6; ++i)
+            p.dst_mac[i] = 0xFF;
+
+        for (uint32_t i = 5; i < line->token_count; ++i) {
+            if (tok_is(line->tokens[i], "--no-merge")) {
+                p.merge = false;
+            } else if (tok_is(line->tokens[i], "--dst")) {
+                if (i + 1u >= line->token_count ||
+                    !parse_mac(line->tokens[i + 1u], p.dst_mac)) {
+                    out.print(klog::level::ERROR,
+                              "[ERROR] r8169 tx burst: --dst needs a MAC "
+                              "(aa:bb:cc:dd:ee:ff)\n");
+                    return KURD_t{};
+                }
+                ++i;
+            } else {
+                out.print(klog::level::ERROR,
+                          "[ERROR] r8169 tx burst: unknown option\n");
+                return KURD_t{};
+            }
+        }
+
+        if (len < r8169::kernel::kTxBurstMinLen ||
+            len > r8169::kernel::kTxBurstMaxLen) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 tx burst: len %u..%u\n",
+                      (unsigned)r8169::kernel::kTxBurstMinLen,
+                      (unsigned)r8169::kernel::kTxBurstMaxLen);
+            return KURD_t{};
+        }
+        if (n == 0 || n > r8169::kernel::kTxBurstMaxN) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 tx burst: n 1..%u\n",
+                      (unsigned)r8169::kernel::kTxBurstMaxN);
+            return KURD_t{};
+        }
+        if (r8169::kernel::state() != r8169::kernel::driver_state::online_poll) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] r8169 tx burst: device offline — "
+                      "run `r8169 online` first\n");
+            return KURD_t{};
+        }
+
+        r8169::kernel::kernel_platform& plat =
+            r8169::kernel::active_platform();
+        sink_scope scope(plat, out);
+
+        const loc_code_t rc = r8169::kernel::tx_burst_launch(plat, p);
+        out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
+                  "r8169 tx burst: %s (rc=0x%lx) len=%lu n=%lu merge=%u\n",
+                  rc == 0 ? "started" : "FAILED", (unsigned long)rc,
+                  (unsigned long)len, (unsigned long)n,
+                  p.merge ? 1u : 0u);
+        return KURD_t{};
+    }
+
     if (!tok_is(line->tokens[2], "ping")) {
         out.print(klog::level::ERROR,
-                  "[ERROR] r8169 tx: unknown action (stats / ping)\n");
+                  "[ERROR] r8169 tx: unknown action (stats / job / burst / ping)\n");
         return KURD_t{};
     }
 
@@ -1819,7 +1952,8 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 
 const kshell_v2_cmd_t g_r8169_v2_command_table[] = {
     {"r8169",
-     "RTL8168 <poll_test <BDF> | online <BDF> [bare] | offline | rmon | tx ping|stats>",
+     "RTL8168 <poll_test <BDF> | online <BDF> [bare] | offline | rmon | "
+     "tx ping|burst|job|stats>",
      cmd_r8169, command_risk_level_t::SAFE, false},
 };
 
@@ -1830,4 +1964,7 @@ void register_r8169_kshell_v2_commands()
     kshell_v2::command_register_table(
         g_r8169_v2_command_table,
         sizeof(g_r8169_v2_command_table) / sizeof(g_r8169_v2_command_table[0]));
+
+    // TX burst 是后台作业：顺序脚本前端据此在每行前有界等待。
+    r8169::kernel::tx_burst_register_job();
 }
