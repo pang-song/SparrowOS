@@ -212,10 +212,63 @@ addr  = frame_base
 
 ## 12. 实现顺序（下一跳起）
 
-1. `device_v1_mmio.cpp` + `lifecycle.cpp` 的 locate / 身份门禁（只读，TCG 可验）；
-2. `quiesce` + 两次内部复位 + 零化回读；
+1. ✅ `device_v1_mmio.cpp` + `lifecycle.cpp` 的 locate / 身份门禁；
+2. ✅ `quiesce` + 两次内部复位 + 零化回读（第一跳已落，见 §13）；
 3. `device_v1_tx.cpp`（环/提交/回收/等待）+ TX 相关统计；
 4. `device_v1_isr.cpp`（MSI-X only）+ `tx_reclaim/tx_wait_on` 打通；
 5. `device_v1_phy.cpp`（固件播放 + GPHY_OCP + 自协商 + 链路）；
 6. kshell 命令（initramfs 地址参数 + online/offline/tx 冒烟）；
 7. RX 压测与软件栈：另立草案。
+
+## 13. 第一跳落地记录（2026-12-01，生命周期 online/offline）
+
+### 13.1 本跳产物与边界
+
+```
+src/arch/x86_64/core_hardwares/r8169/device_v1_mmio.cpp
+src/arch/x86_64/core_hardwares/r8169/device_v1_lifecycle.cpp
+```
+
+- **不写数据通路、不写 ISR**：`phy_bringup()` / `tx_setup()` /
+  `tx_teardown()` / `isr_setup()` / `isr_teardown()` 仍只有声明。
+  两个 TU 可以单独编成 object（未解析符号只到链接期才需要），
+  **本跳不接 CMake**；接入时必须让缺失的 TU 同时到位，否则链接期显式
+  报未定义 —— 这是“缺一块就停”，不是静默半上线。
+- 归属本跳的实现：构造、`identify`、`locate`、`map_mem_bar`、
+  `find_capability`、身份门禁、`quiesce`、`hw_reset`、
+  `zero_ring_registers`、`online` 编排、`offline` 编排、`station_mac`、
+  `log_line`、MMIO 访问器与 `flush_mmio`。
+
+### 13.2 已固化的实现判据
+
+| 点 | 落地方式 |
+|----|----------|
+| 窗口 | `bars.first_mem`（第一个 valid && assigned 内存 BAR），下限 `0x100`；不读 BAR0 假设 |
+| 身份 | `0x10ec:0x8168` + XID `0x541` + `VER_46`；门禁在 BusMaster/复位之前 |
+| XID | `TxConfig` 32 位读 → `xid_from_txconfig` → `get_chip_version(xid, gmii)` |
+| 固件 | `online` 在任何设备写之前检查 `fw != nullptr && fw->valid()`；缺失直接 `failed` |
+| 复位 | 8 位 `ChipCmd = CmdReset` → 100 µs → 100 × 100 µs 轮询自清，超时不重试 |
+| 静默 | `IntrMask=0` → `IntrStatus` W1C → `ChipCmd=0` → 复位 → 6 个环基址寄存器写 0 并回读 |
+| 两次复位 | 第一次在 PHY 前（`reset_polls_used`），第二次在 PHY 后（`reset2_polls_used`） |
+| offline | `located`/`quiesced` 直接返回；`tx_ready` 先降阶段再 `tx_teardown`；其余停 MAC + 零化回读 |
+| 字节访问 | `ChipCmd`/`Cfg9346` 走 8 位；32 位读-改-写会连带 `TxPoll`(0x38) 误敲门铃 |
+| 屏障 | `flush_mmio()` 读 `TxConfig`（32 位、无读副作用），不用 `IntrStatus`/`TxPoll` |
+
+### 13.3 本跳刻意没做的
+
+- **没有** `reset()` 公共方法：复位仍是 `online` 内部步骤（两次）。
+- **没有** 把 `phy_bringup`/`tx_setup`/`isr_setup` 写成桩：桩会让 `online`
+  看起来“能跑”，实际半上线，违反“失败要显式”。
+- **没有** TSAD 隔离页回退：`zero_ring_registers()` 失败时 `offline` 返回
+  `SRC_LOC()` 并置 `failed`。等 `tx_teardown` 落地、知道环的物理地址后，
+  再把 TSAD 指向永久全零隔离区。
+- **没有** 碰 `bars_` 之外的 BAR 映射（MSI-X 表 BAR 属于 isr 跳）。
+- **没有** 读写站 MAC：`mac_valid_` 留给 `tx_setup()` 成功后填充。
+
+### 13.4 验证
+
+- 两个 TU 用 kernel 实际编译选项（`-ffreestanding -mno-red-zone
+  -mgeneral-regs-only -Werror=class-memaccess -DKERNEL_MODE -DPGLV_4`）
+  各自 `g++ -c` 通过，无警告。
+- 未跑 TCG：本跳没有进入构建，也没有可执行入口；按 §12 第 2 条，
+  等 TX/ISR/PHY 三块到位后一次性接入并跑 `##KSH_READY##`。
