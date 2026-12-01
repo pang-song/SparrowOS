@@ -338,3 +338,52 @@ log flush
 
 1. RX window 的窗口上限与对端发送器归属（是否共用 e1000e 的 peer 脚本）；
 2. `n` 上限 65535 是否长期够用（更大总量继续靠多行拼）。
+
+## 10. 落地记录（2026-12-01）：`tx burst` 后台作业
+
+第一跳没有按 §3.3 的分块契约实现，而是刻意用**逐帧**的
+`send_frame_async(1) + tx_wait_on`：
+
+- 压测目标是「阻塞等待被唤醒」这条路径。按块等只会把 `tx_wait_on` 的调用
+  次数压到 `n/255`；逐帧等才能把它走满 n 次。
+- 分块合并门铃（默认路径）留给后续吞吐基线，不在本跳混入。
+
+命令面：
+
+```
+r8169 tx burst <len> <n> [budget_ms]   # 启动后台作业，立即返回
+r8169 tx job                          # 只读快照 + 收割作业日志
+```
+
+纪律（对应 `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md` §2.5）：
+
+1. 阻塞动作只在作业 kthread 里；handler 不做任何等待。
+2. 单设备单作业：作业 pending 时 `online` / `offline` / `tx` / `txb` /
+   `txpoll` 一律拒绝，不排队、不等待。
+3. 完成即收尸：作业体最后自己 `tx_reclaim()` + 释放帧缓冲，并把
+   `done / frames / reclaimed / free` 与 `wait_*` 增量写进作业日志。
+4. 不完成即宣告失败：作业带 `budget_ms`；前端等待超时后 `r8169 tx job`
+   把 pending 直接判成 `FAILED timeout`，并打出 `tx_head_opts1` /
+   `IntrStatus` / `IntrMask` 现场。**不把「挂死」误读成「还在跑」。**
+
+第一次实机跑（3 组 × 3000 帧）就撞到了 `tx_wait_on` 睡死，而且同一轮
+里有的帧长组跑完、有的一组中途停住。停住的指纹在三组之间一致：
+
+- 作业停在中途，`batches = 已完成 + 1`，`free = 254`（一个槽在飞）；
+- 批尾描述符 `DescOwn` 已经清零（硬件完成了），但 `IntrStatus` 里
+  TxOK 仍然挂着，ISR 计数不再增长；
+- 已睡下的等待者永远等不到唤醒。
+
+这组原始读数与日志见 `real_mechain_test` 仓，kernel 侧只记机制。
+作业隔离在这种情况下生效：shell 继续跑完后续命令并给出
+`FAILED timeout`，而不是整条 kshell 线程睡死。
+
+该现象与 §15.3（`Docs/r8169/kernel_device_v1_draft.md`）的丢失唤醒假设
+一致，但也暴露了更精确的形状：**每一帧的 ISR 都在 OWN 写回可见之前就
+读到 TxOK 并做了 W1C**（`stuck` 每帧 +1）；正常情况下硬件还会再补一次
+中断让回收成功（9K 组 `blocks=3000 / wakeups=3000`、每帧约 2 次 ISR），
+偶发情况下补的那次没来，已睡下的等待者就永久挂起。
+
+修复方向仍按 §15.3：ISR 对批尾 OWN 做**有界自旋**、确认回收到再 ack；
+等待侧保留「先睡」并加分片复查与 `missed_wakeups` 计数。修法属于数据面
+语义变更，等设计方拍板后单独一笔，不混进本作业提交。

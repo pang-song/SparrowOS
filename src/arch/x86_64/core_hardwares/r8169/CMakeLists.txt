@@ -35,11 +35,13 @@ set(r8169_kernel_layer_SOURCE
     # tx        = TX 环建立 / 提交 / 回收 / 等待 / 拆除
     # isr       = MSI-X only 的中断面 + ISR 本体
     # commands  = kshell `r8169` 命令面
+    # job       = 后台 TX 阻塞压测作业（独立 kthread + 作业登记）
     ${CMAKE_CURRENT_SOURCE_DIR}/device_v1_lifecycle.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_v1_mmio.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_v1_phy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_v1_tx.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_v1_isr.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kshell_job.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/r8169_kshell_commands.cpp
 )
 

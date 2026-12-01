@@ -20,9 +20,11 @@
  */
 
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
+#include "r8169_kshell_internal.hpp"                   // 后台 TX 作业（burst / job）
 
 #include "abi/asset_names.h"                          // asset_names::initramfs
 #include "abi/boot.h"                                 // movable_file_entry_t
+#include "abi/os_error_definitions.h"                 // set_result_fail_and_error_level
 #include "boot/asset_table.h"                         // g_asset_table
 #include "init/initramfs_lookup.h"                    // initramfs_lookup
 #include "ktime.h"                                    // 时间戳
@@ -38,6 +40,20 @@
 namespace {
 
 using r8169_v1 = r8169_device_v1_t;
+
+/// kshell handler 的失败返回：result 字段非 0，脚本前端据此计入 failed。
+KURD_t fail_now() { return set_result_fail_and_error_level(KURD_t{}); }
+
+/// 后台 TX 作业还活着时，会并行动硬件的命令一律拒绝（单设备单作业）。
+bool refuse_if_job_busy(exec_log_slice& out, const char* what)
+{
+    if (!r8169_shell::job_busy())
+        return false;
+    out.print(klog::level::WARNING,
+              "[r8169] %s: BUSY — tx burst job still pending "
+              "(wait for `r8169 tx job` to report done/failed)\n", what);
+    return true;
+}
 
 alignas(64) uint8_t g_dev_storage[sizeof(r8169_v1)];
 r8169_v1* g_dev = nullptr;
@@ -289,8 +305,11 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
     if (!parse_bdf(line.tokens[2], &bdf)) {
         out.print(klog::level::ERROR,
                   "[r8169] online: bad BDF (want [seg:]bus:dev.func)\n");
-        return KURD_t{};
+        return fail_now();
     }
+
+    if (refuse_if_job_busy(out, "online"))
+        return fail_now();
 
     if (g_dev == nullptr) {
         g_dev = new (g_dev_storage) r8169_v1(bdf);
@@ -320,6 +339,8 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
 
 KURD_t do_offline(exec_log_slice& out)
 {
+    if (refuse_if_job_busy(out, "offline"))
+        return fail_now();
     if (g_dev == nullptr) {
         out.print(klog::level::INFO, "[r8169] offline: no device\n");
         return KURD_t{};
@@ -347,6 +368,8 @@ void print_msix_line(r8169_v1& dev, const char* tag, exec_log_slice& out);
 /// TX 冒烟：只用广播帧，不要求对端；完成判据是描述符 DescOwn 被清。
 KURD_t do_tx(const line_t& line, exec_log_slice& out)
 {
+    if (refuse_if_job_busy(out, "tx"))
+        return fail_now();
     if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] tx: device not tx_ready (run online first)\n");
@@ -412,24 +435,17 @@ KURD_t do_tx(const line_t& line, exec_log_slice& out)
                       static_cast<unsigned long>(c));
             continue;
         }
-        // 用有界轮询等待（3 s），不用 tx_wait_on 的无限阻塞：kshell 线程
-        // 一旦睡死就再也拿不到现场。超时把硬件状态打出来再判 FAIL。
-        uint32_t waited_ms = 0;
-        const loc_code_t wrc = g_dev->tx_wait_on_poll(
-            token, 3000, &waited_ms);
+        // 走真实数据面语义：tx_wait_on 真睡、等中断唤醒、没有超时出口。
+        // 卡死就是 bug（Linux 不卡），不许用轮询把它盖过去。
+        const loc_code_t wrc = g_dev->tx_wait_on(token);
         if (wrc == 0) {
             ++ok;
         } else {
             ++fail;
             out.print(klog::level::ERROR,
-                      "[r8169] tx: cycle %lu wait TIMEOUT waited=%u ms "
-                      "head_opts1=0x%08x own=%u phase=%u\n",
+                      "[r8169] tx: cycle %lu wait failed (phase=%u)\n",
                       static_cast<unsigned long>(c),
-                      static_cast<unsigned>(waited_ms),
-                      static_cast<unsigned>(g_dev->tx_head_opts1()),
-                      ((g_dev->tx_head_opts1() & 0x80000000u) != 0) ? 1u : 0u,
                       static_cast<unsigned>(g_dev->phase()));
-            print_msix_line(*g_dev, "tx-timeout:", out);
         }
     }
 
@@ -484,6 +500,8 @@ KURD_t do_msix(exec_log_slice& out)
 /// 用途：区分“帧没发完”与“发完了但中断没送到”。
 KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
 {
+    if (refuse_if_job_busy(out, "txpoll"))
+        return fail_now();
     if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] txpoll: device not tx_ready (run online first)\n");
@@ -571,6 +589,8 @@ KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
 /// 只在“要复现 kshell 卡死”时用；正常情况下请用 `tx`（有界轮询）。
 KURD_t do_txb(const line_t& line, exec_log_slice& out)
 {
+    if (refuse_if_job_busy(out, "txb"))
+        return fail_now();
     if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] txb: device not tx_ready (run online first)\n");
@@ -658,8 +678,13 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_offline(out);
     if (tok_is(line->tokens[1], "status"))
         return do_status(out);
-    if (tok_is(line->tokens[1], "tx"))
+    if (tok_is(line->tokens[1], "tx")) {
+        if (line->token_count >= 3 && tok_is(line->tokens[2], "burst"))
+            return r8169_shell::do_tx_burst(*line, out);
+        if (line->token_count >= 3 && tok_is(line->tokens[2], "job"))
+            return r8169_shell::do_tx_job(out);
         return do_tx(*line, out);
+    }
     if (tok_is(line->tokens[1], "txb"))
         return do_txb(*line, out);
     if (tok_is(line->tokens[1], "txpoll"))
@@ -668,23 +693,40 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_msix(out);
 
     out.print(klog::level::ERROR,
-              "[r8169] unknown subcommand (online / offline / status / tx / "
-              "txpoll / msix)\n");
-    return KURD_t{};
+              "[r8169] unknown subcommand (online / offline / status / "
+              "tx [count] | tx burst <len> <n> [budget_ms] | tx job | "
+              "txb | txpoll | msix)\n");
+    return fail_now();
 }
 
 const kshell_v2_cmd_t g_r8169_command_table[] = {
     {"r8169",
      "Realtek RTL8168H: online <BDF> [initramfs_pa] | offline | status | "
-     "tx [count]",
+     "tx [count] | tx burst <len> <n> [budget_ms] | tx job | txb | txpoll | msix",
      cmd_r8169, command_risk_level_t::DANGEROUS, false},
 };
 
 }  // namespace
+
+namespace r8169_shell {
+
+/// 命令面持有的设备对象。作业体只读这个指针；offline/online 在作业 pending
+/// 时会被 `refuse_if_job_busy` 挡下，因此作业期间指针不会失效。
+r8169_v1* device()
+{
+    return g_dev;
+}
+
+}  // namespace r8169_shell
 
 void register_r8169_kshell_v2_commands()
 {
     kshell_v2::command_register_table(
         g_r8169_command_table,
         sizeof(g_r8169_command_table) / sizeof(g_r8169_command_table[0]));
+
+    // 把「还有 TX 作业在跑吗」登记到脚本前端：每行命令前由前端做一次
+    // 有界等待（等待前先 log flush），于是作业即使永久丢失唤醒，日志也
+    // 已经在盘上，shell 也不会被它拖死。
+    r8169_shell::register_job_frontend();
 }
