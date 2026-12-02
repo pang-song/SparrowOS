@@ -149,7 +149,8 @@ static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
  * 0=心跳帧：SUT向tester报告链路存活
  * 1=命令帧：tester向SUT发送的命令执行帧，一个命令必须完全在一个帧之内，纯文本
  * 2=命令执行日志帧：SUT向tester发布的，kshell的日志链表中的日志，推荐保留原始序列号，时间戳，日志等级的二进制性，文本渲染交给tester进程
- * 3 run_end SUT→tester（一次命令运行结束）
+ * 3 run_end SUT→tester（一次命令运行结束；带命令序号 + SUT 宏观/微观时间。
+ *    本轮所有 log 帧发完之后**最后**发这一条，tester 见它才宣告本轮结束）
  * 4 confirm_req SUT→tester
  * 5 confirm_rsp tester→SUT
  * 6 心跳 tester→SUT（SUT 判对端存活用），虽然这个实现级别很后面，毕竟真要实现就得构思考量tester断网了怎么办，降级策略等一大串非良定义问题，第一版本绕过。
@@ -159,7 +160,11 @@ static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
  * 10 busy SUT→tester（SUT 在「正忙」时丢弃了 tester 的帧；子头带丢弃计数。
  *    只可能由 cmd 触发：执行期间新到的 cmd 一律不执行、不排队，在这里回话。
  *    注意 v1 的 TX 是线程上下文阻塞接口，ISR 发不了帧，所以 busy 只能在
- *    当前命令的 run_end **之后**由 kshell 线程补发。）
+ *    当前命令的 run_end **之后**由 kshell 线程补发。busy 不属于任何一轮，
+ *    是本轮收尾之后的独立通知。）
+ * 11 run_begin SUT→tester（命令被接受、即将执行；带命令序号 + SUT 宏观/微观
+ *    时间 + 回显命令正文。它是「接受契约」：发不出去就不执行、不发 run_end，
+ *    避免 tester 超时重发导致重复执行。）
  *
  * SUT 的 RX 只消费 tester→SUT 的三类：1 cmd / 5 confirm_rsp / 9 hello_ack；
  * 其余方向相反的帧一律丢弃并计数（回环 / 串味 / 未来心跳）。
