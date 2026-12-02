@@ -31,6 +31,16 @@
  * 不落下 → 后续再无边沿，IntrStatus 里 TxOK 恒挂着而中断永不再来
  * （实机指纹：`intr=0x0004`、ISR entries 冻结）。关 IntrMask 强制行落下；
  * 重新 arm 时任何 pending 位都会补发一次中断，处理期间新到的事件不丢。
+ *
+ * 掩码单写者（R2a 同构，2026-12-02）
+ * ----------------------------------
+ *   `intr_mask_armed_` 是**唯一真值源**，改它必须持 `intr_mask_lock_`。
+ *   ISR 入口只写寄存器 0、不动真值源；出口在同一把锁内把真值源写回。
+ *   这样「处理期间有人 disarm」最后写回的一定是新值 —— 否则 disarm 之后
+ *   出口会用旧掩码把 RX 中断重新打开，而环可能已经释放（UAF）。
+ *   与 e1000e 的差别只在 ack 机制：r8169 没有 IMC，摘位靠重写 IntrMask。
+ *   RX 原因位（`kRxIntrMask`）在 D1 之前不进掩码，故 `handled` 恒等于
+ *   `kTxIntrMask` —— 本跳是**行为保持**的纯并发修复。
  */
 
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
@@ -57,6 +67,14 @@ constexpr uint32_t kMsixEntryBytes = 16;
 // 的「完成侧」事件源（Linux 有 RX/链路事件兜底，我们没有，保留它）。
 constexpr uint16_t kTxIntrMask = static_cast<uint16_t>(
     rbits::TxOK | rbits::TxErr | rbits::TxDescUnavail | rbits::LinkChg);
+
+/// RX 原因位（Linux `rtl_irq_mask` 的 RX 半边）。
+///
+/// D0 不 arm 它（纯轮询）；D1 的 `rx_arm()` 才把它 OR 进 `intr_mask_armed_`。
+/// `RxOK` 在 `RX128_INT_EN` 下不是「一帧一次」，所以**帧数只能数描述符**，
+/// 中断次数只在「证明中断真的在走」时当证据。
+constexpr uint16_t kRxIntrMask = static_cast<uint16_t>(
+    rbits::RxOK | rbits::RxErr | rbits::RxOverflow | rbits::RxFIFOOver);
 
 inline void fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -254,7 +272,10 @@ loc_code_t r8169_device_v1_t::isr_setup()
     //    芯片掩码保持 0 → 清挂起 → entry 解 Mask → capability 总闸 → 最后 arm。
     //    这样 setup 窗口内不会出现「线已抬起、MSI-X 通道还没开」的丢边沿。
     write_reg16(regs::IntrMask, 0x0000);
-    intr_mask_armed_ = 0;
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ = 0;
+    }
     write_reg16(regs::IntrStatus, 0xFFFF);
 
     e0->vector_control &= ~1u;
@@ -277,8 +298,11 @@ loc_code_t r8169_device_v1_t::isr_setup()
 
     // 最后一条：arm 芯片掩码。此刻 IntrStatus 若已有位（setup 期间的
     // 链路变化等），线抬起即产生一次边沿，正好被 ISR 收掉。
-    write_reg16(regs::IntrMask, kTxIntrMask);
-    intr_mask_armed_ = kTxIntrMask;
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ = kTxIntrMask;
+        write_reg16(regs::IntrMask, intr_mask_armed_);
+    }
     flush_mmio();
 
     msix_active_ = true;
@@ -309,7 +333,10 @@ void r8169_device_v1_t::isr_teardown()
         write_reg16(regs::IntrStatus, 0xFFFF);
         flush_mmio();
     }
-    intr_mask_armed_ = 0;
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ = 0;
+    }
 
     // ② entry[0] 先 Mask。
     if (had_table && msix_table_va_ != nullptr)
@@ -329,11 +356,14 @@ void r8169_device_v1_t::isr_teardown()
 
     // ④b 在飞 ISR 的尾部会恢复 IntrMask（A2′ 的最后一步）；等它归零后再
     //    断言一次 0，否则第①步写的 0 可能被收尾中的 ISR 覆盖回去。
-    if (regs_ != nullptr) {
-        write_reg16(regs::IntrMask, 0);
-        flush_mmio();
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ = 0;
+        if (regs_ != nullptr) {
+            write_reg16(regs::IntrMask, 0);
+            flush_mmio();
+        }
     }
-    intr_mask_armed_ = 0;
 
     // ⑤ 释放向量（在 Enable 已关之后）。
     if (msix_vector_ != 0xFF) {
@@ -374,8 +404,11 @@ uint64_t r8169_device_v1_t::on_interrupt()
 
     // A2′：先关掩码让中断行落下（见文件头「ack 纪律」）。Linux 对应
     // `rtl_irq_disable()`；事件位照常置位，只是不再产生边沿。
+    //
+    // 注意只写寄存器、**不改 `intr_mask_armed_`**：它才是唯一真值源
+    // （arm/disarm 在 `intr_mask_lock_` 下改）。本函数出口按真值源回写，
+    // 于是「处理期间有人 disarm」最后写回的一定是新值，不会被旧值复活。
     write_reg16(regs::IntrMask, 0);
-    intr_mask_armed_ = 0;
 
     uint16_t ack = 0;
     bool schedule = false;
@@ -398,8 +431,19 @@ uint64_t r8169_device_v1_t::on_interrupt()
         schedule = true;
     }
 
-    const uint16_t unhandled =
-        static_cast<uint16_t>(st & ~(kTxIntrMask | rbits::LinkChg));
+    // 「本 ISR 处理得了」的集合 = TX 原因 + **当前已 arm** 的 RX 原因。
+    // 未 arm 的 RX 位（D1 之后才会出现）必须算未处理，不能被当成常驻原因
+    // 反复投递；反过来，已 arm 的 RX 位绝不能进未处理集合，否则第一次
+    // RxOK 之后被 mask-on-fault 永久摘掉（e1000e R2a 踩过）。
+    uint16_t armed = 0;
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        armed = intr_mask_armed_;
+    }
+    const uint16_t handled =
+        static_cast<uint16_t>(kTxIntrMask | (armed & kRxIntrMask));
+
+    const uint16_t unhandled = static_cast<uint16_t>(st & ~handled);
     if (unhandled != 0) {
         ++stats_.isr_unhandled;
         ack |= unhandled;   // mask-on-fault：不认识的位写 1 清掉
@@ -416,8 +460,13 @@ uint64_t r8169_device_v1_t::on_interrupt()
 
     // 最后恢复掩码（必须是本函数最后一条设备写）：pending 位 → 行抬起 →
     // 新边沿 → 补发中断 → 再进一次 ISR 把它们收掉。
-    write_reg16(regs::IntrMask, kTxIntrMask);
-    intr_mask_armed_ = kTxIntrMask;
+    //
+    // 与 arm/disarm 的掩码修改同锁：否则 disarm 先写 IMC/0、本出口后写回
+    // 旧掩码 → 环已释放后 RX 中断重开 → UAF。
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        write_reg16(regs::IntrMask, intr_mask_armed_);
+    }
 
     __atomic_sub_fetch(&isr_inflight_, 1u, __ATOMIC_ACQ_REL);
     return schedule ? TOKEN_FLAG_MASK_TOKEN_SCHEDULE : 0;

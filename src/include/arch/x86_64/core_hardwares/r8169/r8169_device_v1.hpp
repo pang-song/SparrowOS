@@ -826,7 +826,13 @@ private:
     uint8_t          msix_vector_;
     uint32_t         msix_cpu_id_;
     uint32_t         msix_x2apic_id_;
-    uint16_t         intr_mask_armed_;
+    uint16_t         intr_mask_armed_;   ///< **唯一真值源**：ISR 出口只写它
+    /// 保护 `intr_mask_armed_` 与「写 `IntrMask`」这一对动作。
+    ///
+    /// 为什么必须是一把锁：disarm 若先把 RX 位从掩码里摘掉，而飞行中的 ISR
+    /// 出口随后把旧值写回去，环可能已经释放 → 下一帧 UAF。锁序：叶锁，
+    /// 与 `TX_lock`、RX 槽环锁都不嵌套（ISR 先 drain 释放槽环锁，再取本锁）。
+    spinlock_cpp_t   intr_mask_lock_;
     bool             msix_active_;
     volatile uint32_t isr_inflight_;
 
