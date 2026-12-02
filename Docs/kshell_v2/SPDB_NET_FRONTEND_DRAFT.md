@@ -43,7 +43,8 @@
    前者是地基没打牢就冲高的产物，后者是测试脚手架。
 6. **v1 发现只做单播**：tester MAC 提前配在 `boot.cfg`。
 7. **v1 不做加密**：可信链路假设（直连 / 物理隔离）。
-8. **占号**：7=`bye`、8=`hello`、9=`hello_ack`、10=`busy`。
+8. **占号**：7=`bye`、8=`hello`（双向，SUT 发起）、9=**已释放**、
+   10=`busy`、11=`run_begin`。9 号不复用（避免与旧 `hello_ack` 撞语义）。
 9. **驱动面只走 `net::device`**（2026-12-02 追加）：e1000e / r8169 的综合纯虚类
    已落地（`f06882e` / `9e78a56`），本前端及 `spdb_rx` 不得再 include 任何
    具体驱动头，不得 `dynamic_cast`，不得靠驱动私有方法搭便车。
@@ -114,17 +115,27 @@
 | 5 | confirm_rsp | tester→SUT | 8 |
 | 6 | heartbeat | tester→SUT | **v1 不实现**（占号） |
 | 7 | bye | SUT→tester | 8 |
-| 8 | hello | SUT→tester | 12 |
-| 9 | hello_ack | tester→SUT | 12 |
+| 8 | hello | 双向（SUT 发起，tester 应答） | 8 |
+| 9 | — | **已释放** | — |
 | 10 | busy | SUT→tester | 8 |
 | 11 | run_begin | SUT→tester | 28 + 命令正文 |
+
+### 2.0 帧尺寸
+
+- **L2 上限硬编码 9014 B**（含 14 B 以太头、不含 FCS），与两驱动的
+  `default_max_frame_bytes`（`default_mtu_bytes=9000 + 14`）一致。
+  **不协商**，hello 里也不带 `max_l2` 字段。
+- 下限 60 B（以太最小帧 64 含 FCS）；不足补 0，接收端按公共头/子头的
+  长度字段截取，忽略帧尾填充。
+- RX 单槽、TX 页、tester 缓冲统一按 9014 开，不再出现 1514/1478
+  这类只适配标准 MTU 的常量。
 
 ### 2.1 cmd（1）
 
 ```
 +0  u16 version=1
 +2  u16 bytes=8
-+4  u16 text_len        // 命令正文字节数；受 MTU 约束，实际 ≤ 1478
++4  u16 text_len        // 命令正文字节数；≤ 4095（kshell LINE_MAX−1）
 +6  u16 pad=0
 +8  char text[text_len] // 不要求 NUL；帧尾补 0 不算正文
 ```
@@ -195,17 +206,28 @@ confirm_rsp:  +0 u16 version  +2 u16 bytes=8  +4 u8 yes  +5 u8 pad  +6 u16 pad
 +6 u16 last_status  // 最后一条命令的 run_end.status
 ```
 
-### 2.6 hello / hello_ack（8/9）
+### 2.6 hello（8）—— 双向协商，SUT 发起
 
 ```
-hello:      +0 u16 version  +2 u16 bytes=12  +4 u32 nonce  +8 u16 max_l2  +10 u16 pad
-hello_ack:  +0 u16 version  +2 u16 bytes=12  +4 u32 nonce  +8 u16 max_l2  +10 u16 pad
+{common head}
++0  u16 version=1
++2  u16 bytes=8
++4  u32 nonce
 ```
 
-- v1 `hello` 是**单播**，目的 MAC = `spdb.tester.mac`。
-- `nonce` 由 SUT 生成（TSC 低 32 位即可，不要求密码学随机）；
-  `hello_ack` 原样回显。
-- `max_l2` 只做记录，v1 不据此改帧长（1500 足够）。
+- **只由 SUT 发起**：SUT → `hello(nonce=N)`，**单播**到 `spdb.tester.mac`；
+  tester 校验后回一条**同 subtype** 的 `hello(nonce=N)`（nonce 原样回显）。
+  没有独立的 `hello_ack`；方向 + nonce 回显足以区分请求与应答。
+- **版本对齐只看公共头**：两边都读 `spdb_frame_common_head_t.version`。
+  - tester 收到 version 与自己不一致 → **直接报错**（不猜、不降级解析），
+    本机不进会话；
+  - SUT 收到 version 不一致 → 握手失败 → 工厂返回 nullptr（落 SCREEN）。
+  - hello 子头自己的 `version` 是子协议版本，不参与协商（当前恒 1）。
+- **不协商 L2 尺寸**：9014 已写死（§2.0），所以子头里没有 `max_l2`。
+- `nonce` 由 SUT 生成（TSC 低 32 位即可，不要求密码学随机）；SUT 只认
+  nonce 与自己这一轮相同的应答。
+- tester 在会话中又收到 hello = SUT 复位/重来：重置自己的轮次状态，
+  重新应答，不当成旧会话。
 
 ### 2.7 busy（10）
 
@@ -250,8 +272,8 @@ hello_ack:  +0 u16 version  +2 u16 bytes=12  +4 u32 nonce  +8 u16 max_l2  +10 u1
   执行超时；`epoch_ms` 让 tester 把自己的墙钟与 SUT 对到 ms 级。
 - 空行（`text_len=0`）不执行、不 emit → **也不发 run_begin**（与 run_end
   现状一致）。
-- 正文长度受 MTU 约束（L2 ≤ 1500，实际 ≤ 1478 B），超长帧在接收侧
-  就被 `spdb_parse` 判死。
+- 正文长度受 kshell 行缓冲约束（≤ 4095）；L2 上限 9014 足够装下
+  整条命令 + run_begin 的 28 B 子头。
 
 ---
 
@@ -307,8 +329,8 @@ kshell_v2_spdb_frontend():
   ④ dev->rx_start()                                // 幂等
   ⑤ spdb_rx_slot_start(dev)                        // 注册 spdb sink（单槽）
   ⑥ dev->station_mac(src) + 读 link_* 记一行日志
-  ⑦ spdb_rx_slot_expect(hello_ack)；发 hello（dst=spdb.tester.mac），
-     等 hello_ack（有界重试）
+  ⑦ spdb_rx_slot_expect(hello)；发 hello（dst=spdb.tester.mac，
+     nonce=N），等 tester 回来的 hello(nonce=N)（有界重试）
   ⑧ 填充静态 frontend（in_ctx == out_ctx == &g_ctx）
   任一步失败 → 回滚（spdb_rx_slot_stop → 不碰设备 RX）→ 返回 nullptr
 ```
@@ -341,15 +363,17 @@ SPDB_NET 工厂返回 nullptr → 尝试 SCREEN → 仍为 nullptr 才 NONE
 ### 4.3 握手
 
 ```
-hello ──(单播, nonce=N)──> tester
-     <─(hello_ack, nonce=N)─
+hello(v=1, nonce=N) ──单播──> tester
+                     <─hello(v=1, nonce=N)─   // 同 subtype，回显 nonce
 ```
 
+- **SUT 永远是发起方**；tester 不主动发 hello。
+- tester 先对 `version`：不等就报错；相等才回 hello。
 - 重试 `spdb.handshake_retries` 次 × `spdb.handshake_timeout_ms`；
-  全部失败 → 工厂返回 nullptr（触发 §4.2 降级）。
-- 收到 ack 后进入命令循环。
+  全部失败（含版本不一致）→ 工厂返回 nullptr（触发 §4.2 降级）。
+- 收到 nonce 匹配的应答后进入命令循环。
 - **只握手一次**，不是持续心跳（subtype 6 推迟）。
-- 握手期间接收层只期待 `hello_ack`：其它帧**丢弃并计数**，
+- 握手期间接收层只期待 `hello`：其它帧**丢弃并计数**，
   不缓存到命令循环（避免把「上线前的脏帧」当命令执行）。
 
 ---
@@ -362,9 +386,10 @@ hello ──(单播, nonce=N)──> tester
 |---|---|---|---|---|---|
 | 1 | cmd | tester→SUT | ✅ | kshell `get_line` | 空闲、等命令 |
 | 5 | confirm_rsp | tester→SUT | ✅ | kshell `confirm` | 一次确认内 |
-| 9 | hello_ack | tester→SUT | ✅ | 前端工厂 | 启动握手 |
+| 8 | hello（应答） | tester→SUT | ✅ | 前端工厂 | 启动握手 |
 | 6 | heartbeat | tester→SUT | ❌ v1 未实现 | — | 永远丢 |
-| 0/2/3/4/7/8/10 | SUT→tester | ❌ 方向相反 | — | 永远丢（回环 / 串味） |
+| 0/2/3/4/7/10/11 | SUT→tester | ❌ 方向相反 | — | 永远丢（回环 / 串味） |
+| 9 | （已释放） | — | ❌ | 永远丢 |
 
 结论两条：
 
@@ -377,8 +402,8 @@ hello ──(单播, nonce=N)──> tester
 ### 5.2 状态机：谁在期待什么
 
 ```
-工厂握手        expect = {hello_ack}
-   │ hello_ack 到达 → take（expect 清空）→ 进入命令循环
+工厂握手        expect = {hello}
+   │ tester 的 hello（nonce 回显）到达 → take → 进入命令循环
    ▼
 空闲            expect = {cmd}                 ← finish_cmd() 之后
    │ cmd 到达 → take（expect 清空、cmd_in_flight=1）
@@ -437,7 +462,7 @@ spdb_rx_slot_stats_t spdb_rx_slot_stats();
 
 ```cpp
 struct spdb_rx_slot_t {
-    uint8_t  frame[1514];        // L2 上限；驱动已去 FCS
+    uint8_t  frame[9014];        // kSpdbMaxL2；驱动已去 FCS
     uint16_t len;
     uint16_t expect;             // 0xFFFF = 不收
     bool     filled;
@@ -513,8 +538,8 @@ tester                    SUT
 confirm_req / bye / busy）都走同一条发送路径**：
 
 ```
-frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留）
-  └─ 组装完整 L2 帧：14 B 以太头 + 8 B 公共头 + subhead + 载荷
+frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 9014 B 开）
+  └─ 组装完整 L2 帧：14 B 以太头 + 8 B 公共头 + subhead + 载荷（≤ 9014）
        以太头：dst = spdb.tester.mac，src = station_mac()，type = 0x88B5
        len 含 14 B 头、不含 FCS；< 60 补 0（以太最小帧 64 含 FCS）
   └─ frame_descriptor_t d{ .frame_base = phyaddr_t(pa + off), .len = len }
@@ -606,7 +631,8 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留）
 
 | 现象 | 可能原因 | 观测点 |
 |---|---|---|
-| 工厂返回 nullptr | boot_cfg 缺键 / 装配层无此 BDF / `ready()==false` / 握手超时 | 启动日志一条 `spdb: ...` |
+| 工厂返回 nullptr | boot_cfg 缺键 / 装配层无此 BDF / `ready()==false` / 握手超时 / 版本不一致 | 启动日志一条 `spdb: ...` |
+| tester 侧握手报错 | 公共头 `version` 与 tester 不一致 | tester stderr；SUT 侧等不到应答 → 落回 SCREEN |
 | 收不到 cmd | tester MAC 配错 / 目的 MAC 不是本机 / sink 没注册 / RX 没开 | `dev->rx_ready()`；`spdb_rx_slot_stats().stored`；驱动 `unhandled[spdb]` |
 | 收到帧但丢弃 | `spdb_parse` 失败 / 不在期待里的 subtype | 单槽 `bad_frame`、`wrong_subtype` |
 | 命令被丢但 tester 没收到 busy | 只发得出 run_end 之后的补发；执行期间无处可发 | 单槽 `busy_cmd`；tester 侧超时 |
@@ -645,7 +671,7 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留）
 |---|---|---|
 | **S0** | ✅ 已落地（`f06882e` / `9e78a56` / `0778f5e`）：`net::device` 纯虚接口；`spdb_rx` 设备无关；r8169 RX 收口成 sink、`online` 内常开；sink 运行期热插拔；`rx_d1/rx_d2` 改走 `spdb_rx` | 编译 + TCG 通过；**实机三窗回归（S0-c3）待跑** |
 | **S1** | `spdb.*` boot_cfg 键 + 装配层 `netdev_bring_up(bdf)` + `kshell_v2_spdb_frontend()` 骨架（恒返 nullptr）+ 选择链降级到 SCREEN | TCG 启动不 panic；`kshell.frontend=2` 时落回 SCREEN；`spdb status`-类日志能看到 BDF 解析结果 |
-| **S2** | 单槽接收（`spdb_rx_slot`，含 `spdb_parse`）+ hello/hello_ack + 宿主工具 `Tools/spdb-kshell`（只做握手） | 实机：SUT 打 `hello`，工具回 `hello_ack`，SUT 进命令循环；期间非 `hello_ack` 帧被计数丢弃 |
+| **S2** | 单槽接收（`spdb_rx_slot`，含 `spdb_parse`）+ hello 双向协商（SUT 发起、tester 回同型帧）+ 宿主工具 `Tools/spdb-kshell`（只做握手） | 实机：SUT 打 `hello`，工具校验版本后回 `hello`，SUT 进命令循环；版本不一致时 tester 报错、SUT 落回 SCREEN |
 | **S3** | cmd → run_begin → log* → run_end 最小闭环（含 TX 页分配与逐帧 `tx_wait_on`）+ busy 补发 | 网线发 `meminfo`，拿回完整日志 + `run_end`；忙时第二条 cmd 被丢并回 busy |
 | **S4** | confirm + bye + 降级/超时 | 危险命令走确认；`exit` 后 tester 收到 `bye` |
 | **S5** | 拆脚手架：删 `rx_d1/rx_d2/rx_slot`、`spdb-tester` 测试流；删 `spdb_rx` 深槽环（生产只剩单槽）；memdump 协议作废清单 | 命令面只剩生产接口 |
@@ -688,4 +714,4 @@ S0 已把「持续 RX」这件事交给驱动：前端只需要注册 sink，不
 10. **`expect` 是否允许中途换类型**：`confirm` 在执行中把 expect 从 `{}`
    改成 `{confirm_rsp}`。这条路径要不要限制成「只有 cmd_in_flight 时才允许
    设置」？不加限制的话，任何线程都能改期待，属于误用面；加限制则
-   hello_ack（无 cmd_in_flight）需要另一个入口。
+   hello（握手期没有 cmd_in_flight）需要另一个入口。

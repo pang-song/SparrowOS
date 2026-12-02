@@ -54,6 +54,9 @@ inline constexpr uint16_t kSpdbEthHeaderBytes = 14;
 inline constexpr uint16_t kSpdbMagic       = 0x5053;  // 'S','P'
 inline constexpr uint16_t kSpdbVersion     = 1;
 inline constexpr uint16_t kSpdbFrameMin    = 60;      // 不含 FCS
+// L2 上限：硬编码，不协商。与两驱动 default_mtu_bytes=9000 + 14 对齐
+// （含 14 B 以太头，不含 FCS）。RX 单槽 / TX 页 / tester 都按它开。
+inline constexpr uint16_t kSpdbMaxL2       = 9014;
 
 // ── 小端读（内核与宿主共用，不要各写一套）─────────────────────────
 static inline uint16_t spdb_rd_le16(const uint8_t* p)
@@ -155,8 +158,13 @@ static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
  * 5 confirm_rsp tester→SUT
  * 6 心跳 tester→SUT（SUT 判对端存活用），虽然这个实现级别很后面，毕竟真要实现就得构思考量tester断网了怎么办，降级策略等一大串非良定义问题，第一版本绕过。
  * 7 bye SUT→tester（收摊宣告：exit / reset / shutdown / offline；reason 见子头）
- * 8 hello SUT→tester（前端就绪；v1 **单播**到 boot.cfg 里配置的 tester MAC）
- * 9 hello_ack tester→SUT（回显 nonce，宣告 tester 在位；启动握手一次）
+ * 8 hello 握手协商帧，**双向、只由 SUT 发起**：
+ *     SUT→tester 先发（单播到 boot.cfg 的 tester MAC）；tester 校验
+ *     spdb_frame_common_head_t.version 后，回一条**同 subtype** 的 hello，
+ *     nonce 原样回显。版本对不上 tester 直接报错（不猜、不降级解析）。
+ *     L2 尺寸不协商（9014 写死），所以 hello 里没有 max_l2 字段。
+ * 9 【已释放】原 hello_ack；握手应答改为复用 subtype 8，此号不再使用，
+ *     也不要拿来占新类型——避免和旧解析器撞语义。
  * 10 busy SUT→tester（SUT 在「正忙」时丢弃了 tester 的帧；子头带丢弃计数。
  *    只可能由 cmd 触发：执行期间新到的 cmd 一律不执行、不排队，在这里回话。
  *    注意 v1 的 TX 是线程上下文阻塞接口，ISR 发不了帧，所以 busy 只能在
