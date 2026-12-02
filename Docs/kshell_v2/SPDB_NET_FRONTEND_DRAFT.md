@@ -12,6 +12,8 @@
 > - 选择链 `src/utils/kshell_v2_frontends.cpp`
 > - sink 化与落地记录 `Docs/r8169/rx_sink_draft.md`
 > - RX 实验判据 `Docs/r8169/rx_d2_draft.md`
+> - **tester 侧工具集** `Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md`
+>   （常驻 `spdbd` + 函数式 `spdb-run`；本草案只写 SUT，tester 侧不在本文展开）
 
 ---
 
@@ -771,7 +773,7 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 |---|---|---|
 | **S0** | ✅ 已落地（`f06882e` / `9e78a56` / `0778f5e`）：`net::device` 纯虚接口；`spdb_rx` 设备无关；r8169 RX 收口成 sink、`online` 内常开；sink 运行期热插拔；`rx_d1/rx_d2` 改走 `spdb_rx` | 编译 + TCG 通过；**实机三窗回归（S0-c3）待跑** |
 | **S1** | `spdb.*` boot_cfg 键 + 装配层 `netdev_bring_up(driver)` + `kshell_v2_spdb_frontend()` 骨架（恒返 nullptr）+ 选择链按环境降级（bare→SCREEN / KVM·TCG→SCRIPT） | TCG 启动不 panic；`kshell.frontend=2` 且缺键时落 SCRIPT；真机同条件落 SCREEN |
-| **S2** | 单槽接收（`spdb_rx_slot`，含 `spdb_parse`）+ hello 双向协商（SUT 发起、tester 回同型帧）+ 宿主工具 `Tools/spdb-kshell`（只做握手） | 实机：SUT 打 `hello`，工具校验版本后回 `hello`，SUT 进命令循环；版本不一致时 tester 报错、SUT 落回 SCREEN |
+| **S2** | 单槽接收（`spdb_rx_slot`，含 `spdb_parse`）+ hello 双向协商（SUT 发起、tester 回同型帧）+ tester 侧 `spdbd`/`spdb-run` 的握手路径（见 `SPDB_TESTER_TOOLSET_DRAFT.md` T2） | 实机：SUT 打 `hello`，工具校验版本后回 `hello`，SUT 进命令循环；版本不一致时 tester 报错、SUT 落回 SCREEN |
 | **S3** | cmd → run_begin → log*（打包 + 双缓冲）→ run_end 最小闭环；busy 补发 | 网线发 `meminfo`，拿回完整日志 + `run_end`；忙时第二条 cmd 被丢并回 busy |
 | **S4** | confirm + bye + 降级/超时 | 危险命令走确认；`exit` 后 tester 收到 `bye` |
 | **S5** | 拆脚手架：删 `rx_d1/rx_d2/rx_slot`、`spdb-tester` 测试流；删 `spdb_rx` 深槽环（生产只剩单槽）；memdump 协议作废清单 | 命令面只剩生产接口 |
@@ -791,8 +793,11 @@ S0 已把「持续 RX」这件事交给驱动：前端只需要注册 sink，不
    可读日志（前端只看到 nullptr）。
 2. **S0-c3 实机回归**：`rx_d1/rx_d2` 三窗是否与 RX3 完全一致（判据不变），
    以及 `rx_ok ≈ sink_delivered + Σunhandled + 帧级丢弃` 恒等式是否成立。
-3. **`Tools/spdb-kshell` 的形态**：C++（复用 `spdb_frame_common.h`）还是 Python
-   （快，但要复制常量）？建议 C++，与 `spdb-tester` 同目录风格。
+3. **tester 侧工具集的形态**：已单独出草案
+   `Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md`（C++ 常驻 `spdbd` +
+   IPC 客户端 `spdb-run`，直接 include 本仓 `spdb_frame_common.h`）。
+   该草案自己的 §11 还有若干待拍板项，最终形态以那边为准；
+   本草案只约定「帧格式不变、tester 不主动发 hello」。
 4. **memdump 作废的实际动作**：删除 `src/include/abi/spdb_memdump.h` 与
    宿主 server，还是只标记 deprecated？删除范围需要单独确认。
 5. **前端错误可见性**：SPDB_NET 生效时按 §10 不落 kout。工厂失败/握手失败
