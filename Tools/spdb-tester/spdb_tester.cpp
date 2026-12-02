@@ -35,6 +35,7 @@
 #endif
 
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,46 @@ double now_s()
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<double>(ts.tv_sec) +
            static_cast<double>(ts.tv_nsec) / 1e9;
+}
+
+// ── 带墙钟时间戳的输出 ──────────────────────────────────────────
+//
+// 为什么每行都要打：实机 D1 前三轮 tester 与 SUT 的日志对不上 —— SUT 侧
+// kshell 行首 `[ts]` 是内核单调微秒（起点本次开机），本程序这边是 Linux
+// `CLOCK_MONOTONIC`，两个钟不同源、不可比，于是「tester 何时启动 / rx_req
+// 何时到达」无法与 SUT 的窗口对表。第 3 轮就是因此没看出 tester 晚起，
+// 把 1514 窗的 0/1000 误读成复现。
+//
+// 用 `CLOCK_REALTIME`（墙钟）而不是 MONOTONIC：要跨机对表就必须与另一台
+// 机器的墙钟同量纲 —— SUT 的 `date` 命令给的 `epoch=` 正是 POSIX 秒。
+// 格式取 `epoch.mmm`：整数部分与 SUT `epoch=` 直接做差，小数部分区分
+// 同秒内的先后（本机事件间隔是秒级，毫秒足够）。
+//
+// 不加在 usage()/参数报错上：那些发生在实验开始之前，没有时序可对。
+void ts_printf(const char* fmt, ...)
+{
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    printf("[%lld.%03ld] ", static_cast<long long>(ts.tv_sec),
+           ts.tv_nsec / 1000000L);
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+}
+
+/// 错误行同样带时间戳：stderr 无缓冲、stdout 块缓冲，两者交错时
+/// 各自的时间戳仍能让每一行独立对表。
+void ts_eprintf(const char* fmt, ...)
+{
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    fprintf(stderr, "[%lld.%03ld] ", static_cast<long long>(ts.tv_sec),
+            ts.tv_nsec / 1000000L);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
 }
 
 // ── 参数 ────────────────────────────────────────────────────────
@@ -274,7 +315,7 @@ window_result send_window(spdb::packet_socket& sock, const spdb::rx_req& req,
         wr.total  += n;
 
         if (now_s() >= next_progress) {
-            printf("[spdb] progress sent=%llu/%u pps=%.0f\n",
+            ts_printf("[spdb] progress sent=%llu/%u pps=%.0f\n",
                    static_cast<unsigned long long>(wr.unique),
                    req.limit,
                    wr.unique / (now_s() - t0));
@@ -319,13 +360,13 @@ int run_tester(const options& o)
 {
     spdb::packet_socket sock;
     if (!sock.open(o.iface, /*promisc=*/true, /*ignore_outgoing=*/true)) {
-        fprintf(stderr, "[spdb] open: %s\n", sock.error());
+        ts_eprintf( "[spdb] open: %s\n", sock.error());
         return 2;
     }
 
     uint8_t mac[6] = {};
     if (!sock.local_mac(mac)) {
-        fprintf(stderr, "[spdb] SIOCGIFHWADDR(%s) failed\n", o.iface);
+        ts_eprintf( "[spdb] SIOCGIFHWADDR(%s) failed\n", o.iface);
         return 2;
     }
     const int mtu = sock.mtu();
@@ -335,7 +376,7 @@ int run_tester(const options& o)
 
     char mac_str[24];
     spdb::format_mac(mac, mac_str, sizeof mac_str);
-    printf("[spdb] tester: iface=%s mac=%s mtu=%d max_l2=%zu "
+    ts_printf("[spdb] tester: iface=%s mac=%s mtu=%d max_l2=%zu "
            "timeout=%.1f window_timeout=%.1f linger=%d\n",
            o.iface, mac_str, mtu, max_l2, o.timeout, o.window_timeout,
            o.linger ? 1 : 0);
@@ -353,12 +394,12 @@ int run_tester(const options& o)
     // 认不出的帧（背景流量、自己发的、别的协议）一律计数丢弃。
     while (!g_stop) {
         if (now_s() >= deadline) {
-            printf("[spdb] tester: total timeout (%.1fs)\n", o.timeout);
+            ts_printf("[spdb] tester: total timeout (%.1fs)\n", o.timeout);
             break;
         }
         const int r = sock.wait(500);
         if (r < 0) {
-            fprintf(stderr, "[spdb] poll: %s\n", strerror(errno));
+            ts_eprintf( "[spdb] poll: %s\n", strerror(errno));
             return 1;
         }
         if (r == 0)
@@ -368,7 +409,7 @@ int run_tester(const options& o)
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN)
                 continue;
-            fprintf(stderr, "[spdb] recv: %s\n", strerror(errno));
+            ts_eprintf( "[spdb] recv: %s\n", strerror(errno));
             return 1;
         }
 
@@ -380,13 +421,13 @@ int run_tester(const options& o)
 
         // 认出实验开始帧了 —— 这里才是「实验」的边界。
         if (req.limit == 0 || req.limit > spdb::kLimitMax) {
-            fprintf(stderr, "[spdb] skip rx_req: bad limit=%u\n", req.limit);
+            ts_eprintf( "[spdb] skip rx_req: bad limit=%u\n", req.limit);
             ++ignored;
             continue;
         }
         if (req.length < spdb::kFrameMin ||
             static_cast<size_t>(req.length) > max_l2) {
-            fprintf(stderr,
+            ts_eprintf(
                     "[spdb] skip rx_req: len=%u outside [%zu, %zu] "
                     "(mtu=%d)\n",
                     req.length, spdb::kFrameMin, max_l2, mtu);
@@ -396,7 +437,7 @@ int run_tester(const options& o)
 
         char guest[24];
         spdb::format_mac(req.guest_mac, guest, sizeof guest);
-        printf("[spdb] rx_req #%llu: guest=%s len=%u limit=%u session=0x%08x\n",
+        ts_printf("[spdb] rx_req #%llu: guest=%s len=%u limit=%u session=0x%08x\n",
                static_cast<unsigned long long>(windows + 1), guest, req.length,
                req.limit, req.session);
         fflush(stdout);
@@ -404,13 +445,13 @@ int run_tester(const options& o)
         const window_result wr = send_window(sock, req, mac, o);
         if (!wr.aborted && wr.unique == 0 && wr.total == 0) {
             // send_window 内部失败（sendmmsg 报错）
-            fprintf(stderr, "[spdb] send failed: %s\n", sock.error());
+            ts_eprintf( "[spdb] send failed: %s\n", sock.error());
             return 1;
         }
 
         ++windows;
         frames += wr.total;
-        printf("[spdb] window %llu: SENT=%llu UNIQUE=%llu LINGER=%llu "
+        ts_printf("[spdb] window %llu: SENT=%llu UNIQUE=%llu LINGER=%llu "
                "ELAPSED_MS=%.0f PPS=%.0f STOP=%s\n",
                static_cast<unsigned long long>(windows),
                static_cast<unsigned long long>(wr.total),
@@ -426,7 +467,7 @@ int run_tester(const options& o)
             break;
     }
 
-    printf("[spdb] tester: exit windows=%llu frames=%llu ignored=%llu\n",
+    ts_printf("[spdb] tester: exit windows=%llu frames=%llu ignored=%llu\n",
            static_cast<unsigned long long>(windows),
            static_cast<unsigned long long>(frames),
            static_cast<unsigned long long>(ignored));
@@ -442,20 +483,20 @@ int run_sut(const options& o)
     // SUT 收的是发给自己真实 MAC 的数据帧，不需要 promisc；
     // ignore_outgoing 用来不把自己发的 rx_req 收回来。
     if (!sock.open(o.iface, /*promisc=*/false, /*ignore_outgoing=*/true)) {
-        fprintf(stderr, "[spdb] open: %s\n", sock.error());
+        ts_eprintf( "[spdb] open: %s\n", sock.error());
         return 2;
     }
 
     uint8_t mac[6] = {};
     if (!sock.local_mac(mac)) {
-        fprintf(stderr, "[spdb] SIOCGIFHWADDR(%s) failed\n", o.iface);
+        ts_eprintf( "[spdb] SIOCGIFHWADDR(%s) failed\n", o.iface);
         return 2;
     }
     const int mtu = sock.mtu();
     const size_t max_l2 = (mtu > 0) ? static_cast<size_t>(mtu) + spdb::kEthHdr
                                     : 65535u;
     if (static_cast<size_t>(o.len) > max_l2) {
-        fprintf(stderr, "[spdb] --len=%u > max_l2=%zu (mtu=%d)\n",
+        ts_eprintf( "[spdb] --len=%u > max_l2=%zu (mtu=%d)\n",
                 o.len, max_l2, mtu);
         return 2;
     }
@@ -475,14 +516,14 @@ int run_sut(const options& o)
     sll.sll_ifindex  = sock.ifindex();
     if (::sendto(sock.fd(), req_frame, req_len, 0,
                  reinterpret_cast<sockaddr*>(&sll), sizeof sll) < 0) {
-        fprintf(stderr, "[spdb] sendto(rx_req): %s\n", strerror(errno));
+        ts_eprintf( "[spdb] sendto(rx_req): %s\n", strerror(errno));
         return 1;
     }
 
     char mac_s[24], dst_s[24];
     spdb::format_mac(mac, mac_s, sizeof mac_s);
     spdb::format_mac(o.dst_mac, dst_s, sizeof dst_s);
-    printf("[spdb] sut: iface=%s mac=%s rx_req -> %s len=%u limit=%u "
+    ts_printf("[spdb] sut: iface=%s mac=%s rx_req -> %s len=%u limit=%u "
            "session=0x%08x\n",
            o.iface, mac_s, dst_s, o.len, o.limit, session);
     fflush(stdout);
@@ -500,7 +541,7 @@ int run_sut(const options& o)
     while (received < o.limit && !g_stop && now_s() < deadline) {
         const int r = sock.wait(100);
         if (r < 0) {
-            fprintf(stderr, "[spdb] poll: %s\n", strerror(errno));
+            ts_eprintf( "[spdb] poll: %s\n", strerror(errno));
             return 1;
         }
         if (r == 0) {
@@ -516,7 +557,7 @@ int run_sut(const options& o)
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN)
                 continue;
-            fprintf(stderr, "[spdb] recv: %s\n", strerror(errno));
+            ts_eprintf( "[spdb] recv: %s\n", strerror(errno));
             return 1;
         }
 
@@ -547,7 +588,7 @@ int run_sut(const options& o)
 
     const double elapsed = now_s() - t_start;
     const uint64_t missing = o.limit - received;
-    printf("[spdb] sut: done expected=%u received=%llu missing=%llu "
+    ts_printf("[spdb] sut: done expected=%u received=%llu missing=%llu "
            "duplicate=%llu out_of_range=%llu bad_len=%llu disconnect=%d "
            "ignored=%llu elapsed_ms=%.0f\n",
            o.limit, static_cast<unsigned long long>(received),
@@ -561,7 +602,7 @@ int run_sut(const options& o)
 
     const bool pass = (received == o.limit) && duplicate == 0 &&
                       bad_len == 0 && !disconnect && !g_stop;
-    printf("[spdb] sut: %s\n", pass ? "PASS" : "FAIL");
+    ts_printf("[spdb] sut: %s\n", pass ? "PASS" : "FAIL");
     fflush(stdout);
     return pass ? 0 : 1;
 }

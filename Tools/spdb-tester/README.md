@@ -109,6 +109,50 @@ sudo build-spdb-tester/spdb-tester --iface <tester_iface> --timeout 0 \
 build-spdb-tester/spdb-tester --role sut --iface <if> --len 1514 --limit 1000
 ```
 
+## 输出格式
+
+**每行实验输出带墙钟时间戳**（`[epoch.mmm]`），用 `CLOCK_REALTIME` 取：
+
+```
+[1796200536.442] [spdb] tester: iface=... mac=... mtu=9000 ...
+[1796200536.743] [spdb] rx_req #1: guest=... len=1514 limit=1000 session=0x...
+[1796200536.745] [spdb] window 1: SENT=1000 UNIQUE=1000 LINGER=0 ELAPSED_MS=1 ...
+```
+
+为什么每行都要打：SUT 侧 kshell 行首 `[ts]` 是内核单调微秒（起点本次开机），
+本程序这边是 Linux `CLOCK_MONOTONIC` —— **两个钟不同源、不可比**，于是
+「tester 何时启动 / `rx_req` 何时到达」无法与 SUT 的窗口对表。第 3 轮就是
+因此没看出 tester 晚起，把 1514 窗的 0/1000 误读成复现。
+
+用墙钟而非 MONOTONIC：跨机对表必须与另一台机器的墙钟同量纲 —— SUT 的
+`date` 命令给的 `epoch=` 正是 POSIX 秒。整数部分直接做差，小数部分区分
+同秒内的先后。
+
+对表方法（SUT 侧每轮 `rx_d1` 前都打了 `date`）：
+
+```
+SUT:    date: epoch=1796200536 utc=... mono_us=1368532
+        [11187773] rx_d1: start ...          ← 行首 ts 是 mono_us 同源
+        ↓
+SUT 该行的墙钟 ≈ 1796200536 - (1368532 - 11187773)/1e6
+tester: [1796200536.743] rx_req #1: ...       ← 直接就是墙钟
+        ↓
+两者相减 = rx_req 从发出到被收到的时延；再与 tester 的
+[1796200536.442] tester: iface=... 比 → tester 是否晚起一眼可见。
+```
+
+`usage()` 与参数报错不带时间戳：那些发生在实验开始之前，没有时序可对。
+
+窗口完成行的字段：
+
+| 字段 | 含义 |
+|---|---|
+| `SENT` | 实际发出的总帧数（含 linger） |
+| `UNIQUE` | 不同 seq 数（应等于 `rx_req` 的 limit） |
+| `LINGER` | linger 阶段发的重复 seq 帧数 |
+| `ELAPSED_MS` / `PPS` | 本窗口耗时与帧率 |
+| `STOP` | `count`（发满）/ `window-timeout` / `linger-timeout` / `signal` |
+
 ## 退出码
 
 | 码 | 含义 |
