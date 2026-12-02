@@ -405,6 +405,33 @@ tagged 窗 `vlan_seen≈N` 且 `spdb≈N`（偏移 16）。
   （1000 = 1 Gbps 打满）。
 - 每一窗之间 `offline` + `online`（e1000e 的金丝雀绕法；r8169 是否有同类现象未知，
   先按更严的做，代价只有 1.4 s 链路等待）。
+
+**RX3 首机结果（2026-12-02，`32b84f0` + `3793cec`）**
+
+| len | SUT received | util‰ | tester SENT | tester pps | 线速所需 pps |
+|---|---|---|---|---|---|
+| 9014 | 191 764 | 923 | 197 952 | 13 185 | 13 830 |
+| 1514 | 1 164 561 | 954 | 1 172 480 | 78 151 | 81 272 |
+| 60 | 9 101 721 | 407 | 9 113 600 | 607 543 | 1 488 095 |
+
+三窗 `dropped/duplicate/out_of_range/bad_len/hdr_mismatch/disconnect = 0`，
+`bad_frame/runt/fragmented/oversize/overflow/rxerr/safety = 0`，
+`rx_ok ≈ enqueued + cls_dropped`，`wait_blocks == wait_wakes`。
+**RX 路径在三个尺寸上都不丢帧。**
+
+`util_permille` 不足 1000 的部分全在发送侧，与 RX 无关：
+- 9K / 1.5K：发送机 `fq_codel` 丢帧（`tc -s qdisc` 的 `dropped` 随帧长变多，
+  与 SENT−received 的差额 3.1% / 0.68% / 0.13% 同向）；
+- 64B：单线程 `sendmmsg` 的 pps 天花板 ≈610 k，线速需 1489 k。
+
+**判据口径因此要分开读**：`util_permille` 量的是「这条链路被灌了多少」，
+不是「RX 吃了多少」；RX 是否丢帧看 `dropped` / `rx_ok` 恒等式，两者不能混。
+要真正灌满 64B，发送侧得换 `PACKET_TX_RING` 零拷贝（另起工具跳，不混进 RX 路径）。
+
+另记一个**未复现**的异常：首轮第三窗（64B）卡死 —— `received=0`、`enq=1`、
+3.06 M 次中断、`ackwin=3.06 M`、`offline` 被判 BUSY；随后 64B 单窗与
+64B 作第三窗两次都 9.1 M 帧全收。1/2 复现率、无解释，`rx_slot` 已补
+`rx_live` 两行供下次判树。
 - 每窗结束 `log flush`；D0 的取样与 D1/D2 的汇总都进持久环，`kglog` 取回。
 
 ---
@@ -438,7 +465,7 @@ Q3 tally 必读 · Q4 64 B 跑但接受丢帧 · Q5 `rx` 命令 D2 后删除（R
 | RX1a | ✅ 已落地（`c5b3baa`） | `intr_mask_armed_` 单写者 + `intr_mask_lock_`；行为保持；TCG 绿 |
 | RX1b | ✅ 已落地（`d2fa353`） | `rx_arm/rx_disarm` + 槽环 + ISR `rx_drain` + `r8169 rx_d1`；TCG 绿；**实机 E1 三窗通过（2026-12-02，见下）** |
 | RX2 | ✅ 已落地 | `rx_slot_wait`（`block_if_equal_slot` 单槽）+ ISR 唤醒 + `r8169 rx_d2` + `r8169 rx_slot`；TCG 绿 |
-| RX3 | ⬜ | 实机 D2 压测（9K / 1.5K / 64B，linger） |
+| RX3 | 🟡 部分达成 | 实机 D2 三窗：RX 零丢帧 ✔；「线速灌满」被发送侧挡住（见 §10 E6） |
 | RX4 | ⬜ | 删 `r8169 rx`（D0 工具） |
 
 **D1 实机结论（2026-12-02，`3793cec` 之后）**：同样的三窗脚本（1514×1000 连跑两次
