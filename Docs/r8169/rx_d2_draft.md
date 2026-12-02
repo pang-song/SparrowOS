@@ -411,7 +411,9 @@ Q3 tally 必读 · Q4 64 B 跑但接受丢帧 · Q5 `rx` 命令 D2 后删除（R
 
 | 跳 | 状态 | 自证 |
 |---|---|---|
-| RX0 | ✅ 已落地 | `device_v1_rx.cpp` + `r8169 rx <ms>`；`build_image.sh` 通过；TCG `RESULT=KSHELL REASON=MATCH`（0 PANIC）。**实机 D0 未跑** |
-| RX1a | ⬜ | — |
-| RX1b | ⬜ | — |
-| RX2 | ⬜ | — |
+| RX0 | ✅ 已落地（`05c0c5b`） | `device_v1_rx.cpp` + `r8169 rx <ms>`；`build_image.sh` 通过；TCG `RESULT=KSHELL REASON=MATCH`（0 PANIC）。**实机 D0 未跑** |
+| RX1a | ✅ 已落地（`c5b3baa`） | `intr_mask_armed_` 单写者 + `intr_mask_lock_`；行为保持；TCG 绿 |
+| RX1b | ✅ 已落地（`d2fa353`） | `rx_arm/rx_disarm` + 槽环 + ISR `rx_drain` + `r8169 rx_d1`；TCG 绿；**实机 E1–E5 未跑** |
+| RX2 | ✅ 已落地 | `rx_slot_wait`（`block_if_equal_slot` 单槽）+ ISR 唤醒 + `r8169 rx_d2` + `r8169 rx_slot`；TCG 绿 |
+| RX3 | ⬜ | 实机 D2 压测（9K / 1.5K / 64B，linger） |
+| RX4 | ⬜ | 删 `r8169 rx`（D0 工具） |

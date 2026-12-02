@@ -528,6 +528,9 @@ public:
         uint64_t consumed;      ///< 被消费者取走
         uint64_t dropped;       ///< 槽满丢最新
         uint64_t oversize;      ///< 帧长 > stride
+        uint64_t wake_calls;    ///< ISR 取走等待者的次数（D2）
+        uint64_t wake_safety;   ///< 安全网补唤醒次数（正常应为 0）
+        bool     consumer_waiting;  ///< 当前有 task* 落在等待槽里
         bool     ready;
     };
 
@@ -550,6 +553,15 @@ public:
     /// ISR 专用：扫环 → 校验 → 分类 → SpDB 入槽。返回处理的描述符数。
     /// `woke_out` 在 D2 里由槽环的唤醒路径置 true（D1 恒 false）。
     uint32_t rx_drain(bool* woke_out = nullptr);
+
+    /**
+     * D2：在槽环上真阻塞，直到 `head != tail` 或被 disarm 唤醒（单消费者）。
+     *
+     * 返回 0 = 进函数时谓词已翻（没睡）；1 = 落槽后被唤醒。
+     * 没有超时 —— `window_ms` 在 D2 退化成软 deadline（只在被唤醒后检查），
+     * 所以 tester 必须 linger（见 `Docs/r8169/rx_d2_draft.md` §6）。
+     */
+    uint64_t rx_slot_wait();
 
     /// 取一槽（消费者线程）：最多拷 `cap` 字节，`*len_out` 是完整 L2 长度。
     /// 返回 false = 空环 / 槽环未 ready。
@@ -927,6 +939,8 @@ private:
         uint64_t   slot_consumed;
         uint64_t   slot_dropped;
         uint64_t   slot_oversize;
+        uint64_t   slot_wake_calls;
+        uint64_t   slot_wake_safety;
         task*      slot_consumer;    ///< D2 单槽；D1 恒 nullptr
         bool       slot_ready;
     };
@@ -956,7 +970,9 @@ private:
     uint32_t rx_scan(uint32_t max_frames, bool deliver, bool* woke_out);
 
     /// 槽环入槽（ISR 上下文）。返回 true = 真的进槽。
-    bool rx_slot_enqueue(const uint8_t* frame, uint16_t len);
+    /// `woke_out`：本次入槽取走了等待者并 `bq_flush_pending` 时置 true。
+    bool rx_slot_enqueue(const uint8_t* frame, uint16_t len,
+                         bool* woke_out = nullptr);
 
     /// `rx_poll()` 内部：把 idx 槽的交付视图拷进取样（若还有空位）。
     void rx_take_sample(uint16_t idx, uint16_t len_with_fcs, uint16_t len_l2,

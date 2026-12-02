@@ -53,6 +53,13 @@ KURD_t do_rx(const line_t& line, exec_log_slice& out);
 /// SpDB 槽环 → 睡眠轮询消费者 + seq 位图。
 KURD_t do_rx_d1(const line_t& line, exec_log_slice& out);
 
+/// `r8169 rx_d2 <limit> <len> <tester_mac> [window_ms]` —— D2：同一套环与位图，
+/// 消费者阻塞在槽环上、由 ISR 唤醒（`block_if_equal_slot` 单槽语义）。
+KURD_t do_rx_d2(const line_t& line, exec_log_slice& out);
+
+/// `r8169 rx_slot` —— 槽环实时快照（armed/head/tail/enq/drop/waits/irqs）。
+KURD_t do_rx_slot(exec_log_slice& out);
+
 /// 把「还有作业在跑吗」登记到脚本前端（模块无关接口）。
 void register_job_frontend();
 

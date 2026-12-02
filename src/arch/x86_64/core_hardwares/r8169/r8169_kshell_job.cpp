@@ -1354,6 +1354,7 @@ struct rx_d1_args_t
     uint32_t len;
     uint32_t window_ms;
     uint32_t session;
+    bool     blocking;      ///< false = D1 睡眠轮询；true = D2 阻塞唤醒
     uint8_t  tester_mac[6];
 };
 
@@ -1389,6 +1390,12 @@ struct rx_d1_report_t
     uint64_t runt;
     uint64_t oversize_frame;
     uint64_t len_saturated;
+
+    uint64_t wait_calls;
+    uint64_t wait_blocks;
+    uint64_t wait_wakes;
+    uint64_t wake_calls;
+    uint64_t wake_safety;
 
     uint64_t rx_irqs;
     uint64_t isr_entries;
@@ -1592,6 +1599,9 @@ KURD_t rx_d1_body(void* arg)
     // ④ 消费：睡眠轮询槽环（D1），置位图，两次空收割 = 断联
     const uint64_t irq0 = dev->stats().rx_irqs;
     const uint64_t isr0 = dev->stats().isr_entries;
+    uint64_t wait_calls = 0;
+    uint64_t wait_blocks = 0;
+    uint64_t wait_wakes = 0;
     uint64_t received = 0;
     uint64_t consumed = 0;
     uint64_t duplicate = 0;
@@ -1649,6 +1659,23 @@ KURD_t rx_d1_body(void* arg)
             if (received >= limit)
                 break;                   // 完成判定优先于断联判定
 
+            if (a->blocking) {
+                // D2：软 deadline —— 只在这次 drain 之后检查一次。
+                // 没有帧时消费者会一直睡，直到 test 结束（tester 必须
+                // linger，否则少一帧就永远等不到 received == limit）。
+                if (now_us() >= deadline_us)
+                    break;
+                ++wait_calls;
+                const uint64_t r = dev->rx_slot_wait();
+                if (r == 0)
+                    ;                       // 帧在 take 与 wait 之间到了
+                else {
+                    ++wait_blocks;
+                    ++wait_wakes;
+                }
+                continue;
+            }
+
             if (got > 0) {
                 empty = 0;
                 armed_for_disconnect = true;   // 首帧之后才启用断联判据
@@ -1663,7 +1690,7 @@ KURD_t rx_d1_body(void* arg)
             if (now >= next_progress_us) {
                 const auto ss = dev->rx_slot_stats();
                 job_log(klog::level::INFO,
-                        "[r8169] rx_d1: progress received=%lu/%u consumed=%lu "
+                        "[r8169] rx_slot: progress received=%lu/%u consumed=%lu "
                         "enq=%lu drop=%lu irqs=%lu\n",
                         static_cast<unsigned long>(received),
                         static_cast<unsigned>(limit),
@@ -1718,6 +1745,11 @@ KURD_t rx_d1_body(void* arg)
         g_rx_d1_report.runt         = st.runt;
         g_rx_d1_report.oversize_frame = st.oversize;
         g_rx_d1_report.len_saturated = st.len_saturated;
+        g_rx_d1_report.wait_calls   = wait_calls;
+        g_rx_d1_report.wait_blocks  = wait_blocks;
+        g_rx_d1_report.wait_wakes   = wait_wakes;
+        g_rx_d1_report.wake_calls   = ss.wake_calls;
+        g_rx_d1_report.wake_safety  = ss.wake_safety;
         g_rx_d1_report.rx_irqs      = dev->stats().rx_irqs - irq0;
         g_rx_d1_report.isr_entries  = dev->stats().isr_entries - isr0;
         g_rx_d1_report.hw_valid     = (h0.valid && h1.valid);
@@ -1736,7 +1768,7 @@ KURD_t rx_d1_body(void* arg)
     }
 
     job_log(klog::level::INFO,
-            "[r8169] rx_d1: done expected=%lu received=%lu missing=%lu "
+            "[r8169] rx_slot: done expected=%lu received=%lu missing=%lu "
             "duplicate=%lu oor=%lu bad_len=%lu hdr_mismatch=%lu disconnect=%u "
             "elapsed_ms=%u\n",
             static_cast<unsigned long>(limit),
@@ -1749,7 +1781,7 @@ KURD_t rx_d1_body(void* arg)
             static_cast<unsigned>(disconnect),
             static_cast<unsigned>(g_rx_d1_report.elapsed_ms));
     job_log(klog::level::INFO,
-            "[r8169] rx_d1: stats drained=%lu enqueued=%lu consumed=%lu "
+            "[r8169] rx_slot: stats drained=%lu enqueued=%lu consumed=%lu "
             "dropped=%lu oversize_slot=%lu cls_dropped=%lu fragmented=%lu "
             "bad_frame=%lu runt=%lu oversize=%lu len_sat=%lu irqs=%lu "
             "isr=%lu\n",
@@ -1782,7 +1814,7 @@ bool job_launch_rx_d1(const rx_d1_args_t& args, exec_log_slice& out)
         spinlock_interrupt_about_guard g(g_job_lock);
         if (g_job.worker_alive) {
             out.print(klog::level::WARNING,
-                      "[r8169] rx_d1: BUSY — job id=%u still pending\n",
+                      "[r8169] rx_slot: BUSY — job id=%u still pending\n",
                       static_cast<unsigned>(g_job.id));
             return false;
         }
@@ -1819,7 +1851,7 @@ bool job_launch_rx_d1(const rx_d1_args_t& args, exec_log_slice& out)
             g_job.state = job_state_t::idle;
             g_job.worker_alive = false;
         }
-        out.print(klog::level::ERROR, "[r8169] rx_d1: creat_kthread failed\n");
+        out.print(klog::level::ERROR, "[r8169] rx_slot: creat_kthread failed\n");
         return false;
     }
     (void)kshell_v2_job_reset_wait("r8169");
@@ -1834,40 +1866,42 @@ bool job_launch_rx_d1(const rx_d1_args_t& args, exec_log_slice& out)
  * tester 契约（`real_mechain_test/tools/d1_stress.py`）：收到本命令发出的
  * `rx_req` 后**背靠背**发 `seq = 0..limit-1`；D2 还要 `--linger`。
  */
-KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
+/// D1/D2 共用的命令实现：参数解析 → 起作业 → 有界等待 → 报告。
+///
+/// 两级只差 `blocking`（消费者的等待方式），其余（位图、槽环规格、
+/// 控制帧、计数口径）完全一致 —— 这样 E1/E2 的结论能直接对比。
+static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
+                             const char* tag, bool blocking)
 {
     r8169_v1* dev = device();
     if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
-                  "[r8169] rx_d1: device not tx_ready (run online first)\n");
+                  "[r8169] %s: device not tx_ready (run online first)\n", tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
     if (dev->rx_state() != r8169_v1::rx_state_t::off || dev->rx_armed()) {
-        out.print(klog::level::ERROR,
-                  "[r8169] rx_d1: RX ring already up\n");
+        out.print(klog::level::ERROR, "[r8169] %s: RX ring already up\n", tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
     if (line.token_count < 5) {
         out.print(klog::level::ERROR,
-                  "[r8169] usage: r8169 rx_d1 <limit> <len> <tester_mac> "
-                  "[window_ms]\n");
+                  "[r8169] usage: r8169 %s <limit> <len> <tester_mac> "
+                  "[window_ms]\n", tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
 
     rx_d1_args_t args{};
     uint64_t v = 0;
-    if (!token_to_uint64(line.tokens[2], &v) || v == 0 ||
-        v > 67108864ull) {                       // 位图上限 8 MiB
+    if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 67108864ull) {
         out.print(klog::level::ERROR,
-                  "[r8169] rx_d1: limit must be 1..67108864\n");
+                  "[r8169] %s: limit must be 1..67108864\n", tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
     args.limit = static_cast<uint32_t>(v);
 
     if (!token_to_uint64(line.tokens[3], &v) || v < 60ull ||
         v > r8169_v1::default_max_frame_bytes) {
-        out.print(klog::level::ERROR,
-                  "[r8169] rx_d1: len must be 60..%u\n",
+        out.print(klog::level::ERROR, "[r8169] %s: len must be 60..%u\n", tag,
                   static_cast<unsigned>(r8169_v1::default_max_frame_bytes));
         return set_result_fail_and_error_level(KURD_t{});
     }
@@ -1875,7 +1909,7 @@ KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
 
     if (!parse_mac_token(line.tokens[4], args.tester_mac)) {
         out.print(klog::level::ERROR,
-                  "[r8169] rx_d1: tester_mac must be xx:xx:xx:xx:xx:xx\n");
+                  "[r8169] %s: tester_mac must be xx:xx:xx:xx:xx:xx\n", tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
 
@@ -1884,26 +1918,29 @@ KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
         if (!token_to_uint64(line.tokens[5], &v) ||
             v < 1000ull || v > 300000ull) {
             out.print(klog::level::ERROR,
-                      "[r8169] rx_d1: window_ms must be 1000..300000\n");
+                      "[r8169] %s: window_ms must be 1000..300000\n", tag);
             return set_result_fail_and_error_level(KURD_t{});
         }
         args.window_ms = static_cast<uint32_t>(v);
     }
 
-    // session：开机时间戳低 32 位（tester 原样回填进数据帧，用来区分多轮）。
+    // session：开机时间戳低 32 位（tester 原样回填，用来区分多轮）。
     args.session = static_cast<uint32_t>(now_us() & 0xFFFFFFFFull);
+    args.blocking = blocking;
 
     if (!job_launch_rx_d1(args, out))
         return set_result_fail_and_error_level(KURD_t{});
 
     out.print(klog::level::NOTICE,
-              "[r8169] rx_d1: start limit=%u len=%u window_ms=%u session=0x%08x "
-              "depth=%u stride=%u\n",
-              static_cast<unsigned>(args.limit), static_cast<unsigned>(args.len),
+              "[r8169] %s: start limit=%u len=%u window_ms=%u session=0x%08x "
+              "depth=%u stride=%u mode=%s\n",
+              tag, static_cast<unsigned>(args.limit),
+              static_cast<unsigned>(args.len),
               static_cast<unsigned>(args.window_ms),
               static_cast<unsigned>(args.session),
               static_cast<unsigned>(kRxd1SlotDepth),
-              static_cast<unsigned>(kRxd1SlotStride));
+              static_cast<unsigned>(kRxd1SlotStride),
+              blocking ? "blocking (D2：ISR 唤醒)" : "sleep-poll (D1)");
 
     const bool finished = job_wait_finished(args.window_ms + 5000u);
     const job_slot_t s = job_snapshot();
@@ -1921,9 +1958,10 @@ KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
     }
 
     out.print(klog::level::NOTICE,
-              "[r8169] rx_d1: done expected=%lu received=%lu missing=%lu "
+              "[r8169] %s: done expected=%lu received=%lu missing=%lu "
               "duplicate=%lu out_of_range=%lu bad_len=%lu hdr_mismatch=%lu "
               "disconnect=%u elapsed=%u ms\n",
+              tag,
               static_cast<unsigned long>(rep.expected),
               static_cast<unsigned long>(rep.received),
               static_cast<unsigned long>(rep.missing),
@@ -1934,8 +1972,9 @@ KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
               static_cast<unsigned>(rep.disconnect),
               static_cast<unsigned>(rep.elapsed_ms));
     out.print(klog::level::NOTICE,
-              "[r8169] rx_d1: stats drained=%lu enqueued=%lu consumed=%lu "
+              "[r8169] %s: stats drained=%lu enqueued=%lu consumed=%lu "
               "dropped=%lu oversize_slot=%lu cls_dropped=%lu\n",
+              tag,
               static_cast<unsigned long>(rep.drained),
               static_cast<unsigned long>(rep.enqueued),
               static_cast<unsigned long>(rep.consumed),
@@ -1943,22 +1982,30 @@ KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
               static_cast<unsigned long>(rep.oversize_slot),
               static_cast<unsigned long>(rep.cls_dropped));
     out.print(klog::level::NOTICE,
-              "[r8169] rx_d1: drops fragmented=%lu bad_frame=%lu runt=%lu "
+              "[r8169] %s: drops fragmented=%lu bad_frame=%lu runt=%lu "
               "oversize=%lu len_saturated=%lu\n",
+              tag,
               static_cast<unsigned long>(rep.fragmented),
               static_cast<unsigned long>(rep.bad_frame),
               static_cast<unsigned long>(rep.runt),
               static_cast<unsigned long>(rep.oversize_frame),
               static_cast<unsigned long>(rep.len_saturated));
     out.print(klog::level::NOTICE,
-              "[r8169] rx_d1: irq rx_irqs=%lu isr_entries=%lu mask=0x%04x\n",
+              "[r8169] %s: irq rx_irqs=%lu isr_entries=%lu mask=0x%04x "
+              "waits=%lu blocks=%lu wakes=%lu wake_calls=%lu safety=%lu\n",
+              tag,
               static_cast<unsigned long>(rep.rx_irqs),
               static_cast<unsigned long>(rep.isr_entries),
-              static_cast<unsigned>(dev->hw_intr_mask()));
+              static_cast<unsigned>(dev->hw_intr_mask()),
+              static_cast<unsigned long>(rep.wait_calls),
+              static_cast<unsigned long>(rep.wait_blocks),
+              static_cast<unsigned long>(rep.wait_wakes),
+              static_cast<unsigned long>(rep.wake_calls),
+              static_cast<unsigned long>(rep.wake_safety));
     if (rep.hw_valid) {
         out.print(klog::level::NOTICE,
                   "[r8169] rx_hw: delta rx_ok=%lu rx_er=%lu missed=%lu fae=%lu "
-                  "(gprc 类比：rx_ok 应 ≈ enqueued + cls_dropped)\n",
+                  "(rx_ok 应 ≈ enqueued + cls_dropped)\n",
                   static_cast<unsigned long>(rep.rx_ok_delta),
                   static_cast<unsigned long>(rep.rx_er_delta),
                   static_cast<unsigned long>(rep.missed_delta),
@@ -1967,11 +2014,12 @@ KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
         out.print(klog::level::WARNING,
                   "[r8169] rx_hw: tally delta unavailable\n");
     }
-    out.print(klog::level::NOTICE,
-              "[r8169] rx_d1: missing_ranges=%u",
+
+    out.print(klog::level::NOTICE, "[r8169] %s: missing_ranges=%u", tag,
               static_cast<unsigned>(rep.missing_ranges));
     const uint32_t shown =
-        (rep.missing_ranges < kRxd1RangeMax) ? rep.missing_ranges : kRxd1RangeMax;
+        (rep.missing_ranges < kRxd1RangeMax) ? rep.missing_ranges
+                                             : kRxd1RangeMax;
     for (uint32_t i = 0; i < shown; ++i) {
         out.print(klog::level::NOTICE, " [%u+%u]",
                   static_cast<unsigned>(rep.range[i].first),
@@ -1982,16 +2030,57 @@ KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
     const bool ok = finished && s.state == job_state_t::done && !rep.disconnect;
     if (!ok) {
         out.print(klog::level::ERROR,
-                  "[r8169] rx_d1: FAILED %s id=%u worker_alive=%u\n",
+                  "[r8169] %s: FAILED %s id=%u worker_alive=%u\n",
+                  tag,
                   finished ? (rep.disconnect ? "disconnect" : "job error")
                            : "timeout",
                   static_cast<unsigned>(s.id), s.worker_alive ? 1u : 0u);
         return set_result_fail_and_error_level(KURD_t{});
     }
-    out.print(klog::level::NOTICE,
-              "[r8169] rx_d1: PASS received=%lu/%lu\n",
-              static_cast<unsigned long>(rep.received),
+    out.print(klog::level::NOTICE, "[r8169] %s: PASS received=%lu/%lu\n",
+              tag, static_cast<unsigned long>(rep.received),
               static_cast<unsigned long>(rep.expected));
+    return KURD_t{};
+}
+
+/// `r8169 rx_d1 ...` —— D1：ISR 收帧 → 槽环 → **睡眠轮询**消费者。
+KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
+{
+    return run_rx_consume(line, out, "rx_d1", /*blocking=*/false);
+}
+
+/// `r8169 rx_d2 ...` —— D2：同一套环/位图，消费者**真阻塞**、ISR 唤醒。
+KURD_t do_rx_d2(const line_t& line, exec_log_slice& out)
+{
+    return run_rx_consume(line, out, "rx_d2", /*blocking=*/true);
+}
+
+/// `r8169 rx_slot` —— 槽环实时快照（pending 时也能读）。
+KURD_t do_rx_slot(exec_log_slice& out)
+{
+    r8169_v1* dev = device();
+    if (dev == nullptr) {
+        out.print(klog::level::INFO, "[r8169] rx_slot: no device object\n");
+        return KURD_t{};
+    }
+    const auto s = dev->rx_slot_stats();
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_slot: armed=%u ready=%u depth=%u stride=%u "
+              "head=%lu tail=%lu enq=%lu cons=%lu drop=%lu oversize=%lu "
+              "wakes=%lu safety=%lu consumer=%u irqs=%lu state=%u\n",
+              dev->rx_armed() ? 1u : 0u, s.ready ? 1u : 0u,
+              static_cast<unsigned>(s.depth), static_cast<unsigned>(s.stride),
+              static_cast<unsigned long>(s.head),
+              static_cast<unsigned long>(s.tail),
+              static_cast<unsigned long>(s.enqueued),
+              static_cast<unsigned long>(s.consumed),
+              static_cast<unsigned long>(s.dropped),
+              static_cast<unsigned long>(s.oversize),
+              static_cast<unsigned long>(s.wake_calls),
+              static_cast<unsigned long>(s.wake_safety),
+              s.consumer_waiting ? 1u : 0u,
+              static_cast<unsigned long>(dev->stats().rx_irqs),
+              static_cast<unsigned>(dev->rx_state()));
     return KURD_t{};
 }
 

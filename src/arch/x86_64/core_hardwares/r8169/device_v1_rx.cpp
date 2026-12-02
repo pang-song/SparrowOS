@@ -31,7 +31,8 @@
 
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
-#include "Scheduler/kthread_abi.h"                   // task / 单槽等待（D2）
+#include "Scheduler/bq_system.h"                     // blocked_tasks_clamps_t
+#include "Scheduler/kthread_abi.h"                   // block_if_equal_slot（D2）
 #include "ktime.h"                                   // microsecond_polling
 #include "log/printk.h"                              // klog::level
 #include "memory/FreePagesAllocator.h"               // FreePagesAllocator
@@ -496,6 +497,27 @@ uint32_t r8169_device_v1_t::rx_drain(bool* woke_out)
     return rx_scan(0, /*deliver=*/true, woke_out);
 }
 
+uint64_t r8169_device_v1_t::rx_slot_wait()
+{
+    if (!rx_.slot_ready)
+        return 0;
+
+    uint64_t empty_token = 0;
+    {
+        spinlock_interrupt_about_guard g(rx_slot_lock_);
+        if (rx_.slot_head != rx_.slot_tail)
+            return 0;                  // take 与 wait 之间到了帧
+        empty_token = rx_.slot_tail;
+    }
+
+    // 判谓词 + 落槽由 `block_if_equal_slot` 在**同一把** `rx_slot_lock_`
+    // 内完成；ISR 入槽与取 consumer 也在这把锁里，所以不存在
+    // 「消费者读到空、ISR 看不到等待者」的窗口。
+    return block_if_equal_slot(&rx_slot_lock_, &rx_.slot_consumer,
+                               &rx_.slot_head, empty_token,
+                               task::event_type_t::wait_other);
+}
+
 uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
                                     bool* woke_out)
 {
@@ -564,7 +586,10 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
                 if (!rx_.slot_ready || cls != rx_class_t::spdb) {
                     ++rx_stats_.cls_dropped;
                 } else {
-                    (void)rx_slot_enqueue(frame, len_l2);
+                    bool woke = false;
+                    (void)rx_slot_enqueue(frame, len_l2, &woke);
+                    if (woke && woke_out != nullptr)
+                        *woke_out = true;
                 }
             }
         }
@@ -581,12 +606,16 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
 // D1 槽环：入槽 / 取槽 / 快照
 // ════════════════════════════════════════════════════════════════
 
-bool r8169_device_v1_t::rx_slot_enqueue(const uint8_t* frame, uint16_t len)
+bool r8169_device_v1_t::rx_slot_enqueue(const uint8_t* frame, uint16_t len,
+                                        bool* woke_out)
 {
+    if (woke_out != nullptr)
+        *woke_out = false;
     if (frame == nullptr || !rx_.slot_ready)
         return false;
 
     bool enqueued = false;
+    task* wake = nullptr;
     {
         // ISR 侧 IF 已为 0；guard 只是把「保存/恢复中断状态」的纪律统一。
         spinlock_interrupt_about_guard g(rx_slot_lock_);
@@ -605,9 +634,27 @@ bool r8169_device_v1_t::rx_slot_enqueue(const uint8_t* frame, uint16_t len)
             ++rx_.slot_head;
             ++rx_.slot_enqueued;
             enqueued = true;
+
+            // D2：一次 drain 只取走一个等待者。取走后立刻置空，消费者被唤醒
+            // 可以马上重新落槽；若被同一次 drain 的后续入槽覆盖成 nullptr，
+            // 任务会永远睡着（e1000e 2026-11-30 首跑事故）。
+            if (rx_.slot_consumer != nullptr) {
+                wake = rx_.slot_consumer;
+                rx_.slot_consumer = nullptr;
+                ++rx_.slot_wake_calls;
+            }
         }
     }
-    // D2 在这里取走 `slot_consumer` 并出锁 `bq_flush_pending`。
+    // 锁内只取槽，出锁才 flush：`bq_flush_pending` 内部要取
+    // task_lock → sched_lock（与 TX `reclaim_core` 同一套两段式）。
+    if (wake != nullptr) {
+        blocked_tasks_clamps_t clamp;
+        clamp.arr[0] = wake;
+        clamp.batch_count = 1;
+        bq_flush_pending(&clamp);
+        if (woke_out != nullptr)
+            *woke_out = true;
+    }
     return enqueued;
 }
 
@@ -650,6 +697,9 @@ r8169_device_v1_t::rx_slot_stats_t r8169_device_v1_t::rx_slot_stats() const
     s.consumed  = rx_.slot_consumed;
     s.dropped   = rx_.slot_dropped;
     s.oversize  = rx_.slot_oversize;
+    s.wake_calls = rx_.slot_wake_calls;
+    s.wake_safety = rx_.slot_wake_safety;
+    s.consumer_waiting = (rx_.slot_consumer != nullptr);
     s.ready     = rx_.slot_ready;
     return s;
 }
@@ -773,12 +823,20 @@ loc_code_t r8169_device_v1_t::rx_disarm()
             rx_.slot_pa[i] = 0;
         }
     }
+    task* wake = nullptr;
     {
         spinlock_interrupt_about_guard g(rx_slot_lock_);
         rx_.slot_ready = false;
         rx_.slot_depth = 0;
         rx_.slot_stride = 0;
+        wake = rx_.slot_consumer;      // 防御性：正常路径消费者自己在跑
         rx_.slot_consumer = nullptr;
+    }
+    if (wake != nullptr) {
+        blocked_tasks_clamps_t clamp;
+        clamp.arr[0] = wake;
+        clamp.batch_count = 1;
+        bq_flush_pending(&clamp);
     }
 
     log_line(klog::level::INFO, "rx: disarm ok irq_mask=0x%04x",
