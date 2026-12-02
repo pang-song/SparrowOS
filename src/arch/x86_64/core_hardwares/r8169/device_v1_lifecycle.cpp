@@ -708,9 +708,22 @@ loc_code_t r8169_device_v1_t::online(const r8169_blob_desc* fw)
         return SRC_LOC();
     }
 
+    // ⑨ 先把阶段置 tx_ready：`rx_setup()` 的前置检查依赖它（与 e1000e 的
+    //    `probe()` 同序：先置阶段，再 `rx_start()`）。
     phase_ = phase_t::tx_ready;
+
+    // ⑩ RX 常开：建环 → EN 之后才开中断。失败时把 TX/中断面一起拆掉，
+    //    不留「只有 TX 的半上线」。
+    if (rx_start() != 0) {
+        log_line(klog::level::ERROR, "online: rx_start failed");
+        phase_ = phase_t::failed;
+        isr_teardown();
+        tx_teardown();
+        return SRC_LOC();
+    }
+
     log_line(klog::level::INFO,
-             "online: tx_ready (reset1=%u polls, reset2=%u polls, "
+             "online: data plane up (tx + rx) (reset1=%u polls, reset2=%u polls, "
              "zero_verified=%u, mac_ver=%u)",
              static_cast<unsigned>(stats_.reset_polls_used),
              static_cast<unsigned>(stats_.reset2_polls_used),
@@ -738,16 +751,16 @@ loc_code_t r8169_device_v1_t::offline()
     if (phase_ == phase_t::quiesced)
         return 0;                        // 幂等
 
-    // ① 先断中断，再拆环：ISR 是唯一会碰环的异步上下文。
-    //    isr_teardown() 内部做 IntrMask=0 → IntrStatus W1C → 表项 Mask →
-    //    配置空间 Enable=0；未 active 时应是 no-op。
+    // ① RX 先拆（与 e1000e 的 `offline()` 同序）：停 CmdRxEnb → 摘 RX 掩码
+    //    → 等 in-flight ISR/DMA → sink quiesce → 拆环。**必须在
+    //    isr_teardown 之前**；未建环时幂等返回 0。
+    (void)rx_stop();
+
+    // ①' 再断中断：isr_teardown() 内部做 IntrMask=0 → IntrStatus W1C →
+    //     表项 Mask → 配置空间 Enable=0；未 active 时应是 no-op。
     isr_teardown();
 
     if (phase_ == phase_t::tx_ready) {
-        // RX 环必须在离开 tx_ready 之前拆掉：它是在 tx_ready 上建立的
-        // （`rx_setup` 的前置条件），而且 DMA 还开着 —— 先释放页再停
-        // CmdRxEnb 就是让硬件往已释放的页里写。
-        (void)rx_teardown();
         // 先离开 tx_ready，再让 tx_teardown 唤醒被放弃的等待者：等待者醒来
         // 必须在锁内看到 quiesced，才能把“被 offline 放弃”判成失败。
         phase_ = phase_t::quiesced;

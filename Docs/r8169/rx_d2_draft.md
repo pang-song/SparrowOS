@@ -18,6 +18,10 @@
 >   FCS 口径、`rxdvgate`、复位后重来）
 >
 > 机器事实、原始日志、tester 侧记录只落 `real_mechain_test`。
+>
+> **2026-12-02 后续**：正式 RX（sink 注册 + ISR 分发 + `online` 常开）的接口
+> 与纪律见 `Docs/r8169/rx_sink_draft.md`。本文件 D1/D2 的槽环在 S0-c 落地时
+> 删除，届时本文 §3.2 / §6 / §7 的槽环部分一并作废。
 
 ---
 

@@ -1,10 +1,11 @@
 #pragma once
 /**
- * spdb_rx.h — SpDB RX 前端（e1000e sink 的正式归属地）
+ * spdb_rx.h — SpDB RX 前端（设备无关：只依赖 net::device）
  *
  * 设计正本：`Docs/NIC_I219/e1000e_rx_formal_draft.md` §4。
  *
- * 驱动只把通过帧级校验的 0x88B5 帧以 `rx_frame_view_t` 投递进来；
+ * 驱动（e1000e / r8169）只把通过帧级校验的 0x88B5 帧以 `net::rx_frame_view_t`
+ * 投递进来；
  * 本模块负责：
  *   · 自己分配/释放槽环（depth × stride，驱动不再硬编码 spdb_buff）；
  *   · ISR 侧 deliver：锁内判满 → 拷贝 → head++ → 取走单消费者；
@@ -17,6 +18,7 @@
 #include <stdint.h>
 
 #include "abi/src_loc.h"
+#include "net/net_device.h"   // net::device / 共享 view / class
 
 /// 槽环深度/步长上限（只防误输入；实际由调用方决定）。
 inline constexpr uint32_t kSpdbRxDepthMax  = 1u << 20;
@@ -37,8 +39,9 @@ struct spdb_rx_stats_t {
     uint64_t wake_safety;   ///< 安全网补唤醒次数（应为 0）
 };
 
-/// 分配槽环并注册 e1000e spdb sink。必须在驱动 RX 停止时调用。
-loc_code_t spdb_rx_start(uint32_t depth, uint32_t stride);
+/// 在 `dev` 上分配槽环并注册 spdb sink（`net::rx_class_t::spdb`）。
+/// 必须在该设备 RX 停止时调用；`dev` 必须活到 `spdb_rx_stop()`。
+loc_code_t spdb_rx_start(net::device* dev, uint32_t depth, uint32_t stride);
 
 /// 注销 sink 并释放槽环。驱动 RX 已停止后调用；幂等。
 loc_code_t spdb_rx_stop();

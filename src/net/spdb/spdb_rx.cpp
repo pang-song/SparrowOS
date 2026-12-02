@@ -9,7 +9,7 @@
  */
 #include "net/spdb/spdb_rx.h"
 
-#include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
+#include "net/net_device.h"
 #include "Scheduler/bq_system.h"
 #include "Scheduler/kthread_abi.h"
 #include "memory/FreePagesAllocator.h"
@@ -42,6 +42,7 @@ struct spdb_rx_ring_t {
 
 spdb_rx_ring_t g_ring;
 bool           g_ready = false;
+net::device*   g_dev = nullptr;   ///< 注册方；stop 时用它注销
 
 bool alloc_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
 {
@@ -60,7 +61,7 @@ bool alloc_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
     return true;
 }
 
-uint32_t deliver(void* ctx, const e1000e_device_v1_t::rx_frame_view_t* f)
+uint32_t deliver(void* ctx, const net::rx_frame_view_t* f)
 {
     auto* r = static_cast<spdb_rx_ring_t*>(ctx);
     if (r == nullptr || f == nullptr)
@@ -92,7 +93,7 @@ uint32_t deliver(void* ctx, const e1000e_device_v1_t::rx_frame_view_t* f)
         clamp.arr[0] = wake;
         clamp.batch_count = 1;
         bq_flush_pending(&clamp);
-        return e1000e_device_v1_t::kRxSinkWoke;
+        return net::kRxSinkWoke;
     }
     return 0;
 }
@@ -116,13 +117,13 @@ void quiesce(void* ctx)
     }
 }
 
-const e1000e_device_v1_t::rx_sink_ops g_spdb_ops{deliver, quiesce};
+const net::rx_sink_ops g_spdb_ops{deliver, quiesce};
 
 }  // namespace
 
-loc_code_t spdb_rx_start(uint32_t depth, uint32_t stride)
+loc_code_t spdb_rx_start(net::device* dev, uint32_t depth, uint32_t stride)
 {
-    if (g_ready)
+    if (g_ready || dev == nullptr)
         return SRC_LOC();
     if (depth == 0 || depth > kSpdbRxDepthMax)
         return SRC_LOC();
@@ -166,8 +167,8 @@ loc_code_t spdb_rx_start(uint32_t depth, uint32_t stride)
     g_ring.wake_safety = 0;
     g_ring.consumer  = nullptr;
 
-    const loc_code_t rc = e1000e_rx_sink_register(
-        e1000e_device_v1_t::rx_class_t::spdb, &g_spdb_ops, &g_ring);
+    const loc_code_t rc = dev->rx_sink_register(
+        net::rx_class_t::spdb, &g_spdb_ops, &g_ring);
     if (rc != 0) {
         g_ring.len = nullptr;
         g_ring.buf = nullptr;
@@ -176,6 +177,7 @@ loc_code_t spdb_rx_start(uint32_t depth, uint32_t stride)
         return rc;
     }
 
+    g_dev = dev;
     g_ready = true;
     return 0;
 }
@@ -185,10 +187,11 @@ loc_code_t spdb_rx_stop()
     if (!g_ready)
         return 0;
 
-    // 驱动 RX 已停后才能注销；调用方顺序：rx_stop() → spdb_rx_stop()。
-    // 若 RX 仍在跑，拒绝释放槽环——否则 ISR 可能拿着已释放的 ctx 投递。
-    const loc_code_t rc = e1000e_rx_sink_unregister(
-        e1000e_device_v1_t::rx_class_t::spdb);
+    // 驱动 RX 已停后才能注销；调用方顺序：dev->rx_stop() → spdb_rx_stop()。
+    // 若 RX 仍在跑，驱动会拒绝——否则 ISR 可能拿着已释放的 ctx 投递。
+    const loc_code_t rc =
+        g_dev != nullptr ? g_dev->rx_sink_unregister(net::rx_class_t::spdb)
+                         : loc_code_t{};
     if (rc != 0)
         return rc;
 
@@ -203,6 +206,7 @@ loc_code_t spdb_rx_stop()
     g_ring.buf_pa = 0;
     g_ring.consumer = nullptr;
     g_ready = false;
+    g_dev = nullptr;
 
     if (len_pa != 0 && len_bytes != 0)
         (void)FreePagesAllocator::free(len_pa, len_bytes);

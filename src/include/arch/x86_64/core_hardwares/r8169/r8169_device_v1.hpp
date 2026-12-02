@@ -17,8 +17,13 @@
  *     不作为一个可被任意调用的公共动作暴露。
  *   · **中断只接受 MSI-X**。能力链上没有 MSI-X、或表 BAR 不可映射，
  *     `online` 直接失败，不做 MSI / INTx 回退。
- *   · **RX 不进入本头**：压测与软件栈设计是后续跳；本跳不预先设计
- *     `rx_start/rx_drain/sink` 之类接口，避免把未验证的形状冻结成契约。
+ *   · **RX 正式化（S0，2026-12-02 设计方口径）已落地**：`online()` 末尾
+ *     `rx_start()`、`offline()` 开头 `rx_stop()`；ISR 内做「帧级校验 →
+ *     14 B 分类 → 五类 EtherType 外部 sink 回调」，驱动不认识协议载荷。
+ *     `net::device`（`src/include/net/net_device.h`）是 SpDB 的操作面。
+ *     过渡实现：D0 `rx_poll()` 与 D1 槽环（`rx_arm/rx_disarm/rx_slot_*`）
+ *     仍在；`rx_arm` 只挂槽环、`rx_disarm` 不拆 online 拥有的环，S0-c
+ *     剩余跳里整段删除。
  *   · **放行范围暂时只有 LpVice 上那颗 RTL8168H**：vendor 0x10ec、
  *     device 0x8168、XID 0x541 / `RTL_GIGA_MAC_VER_46`。
  *     其它任何身份都在写硬件之前失败（停在 `located` / `failed`），
@@ -90,6 +95,7 @@
 #include "arch/x86_64/core_hardwares/r8169/r8169_abi.hpp"        // 硬件契约
 #include "lib/bitmap.h"                                         // bitmap_base
 #include "memory/memory_base.h"                                 // phyaddr_t / vm_interval
+#include "net/net_device.h"                                     // net::device（SpDB 接口）
 #include "util/lock.h"                                          // spinlock_cpp_t
 
 class task;                 // wait_slots[]：单槽等待者
@@ -100,14 +106,12 @@ class r8169_device_v1_t;
 uint64_t r8169_v1_tx_isr(interrupt_token_t* token);
 
 /**
- * 一帧的物理视图。**缓冲归调用方**：驱动不复制、不分配、不回收帧内存，
- * 只把 `frame_base` 写进描述符。调用方必须保证这段物理内存在批次完成前
+ * 一帧的物理视图（`net::frame_descriptor_t` 的历史名字）。
+ * **缓冲归调用方**：驱动不复制、不分配、不回收帧内存，只把
+ * `frame_base` 写进描述符；调用方必须保证这段物理内存在批次完成前
  * 不被释放/复用。
  */
-struct r8169_frame_descriptor_t {
-    phyaddr_t frame_base;   ///< 从 14 B 以太头开始的**物理**地址
-    uint16_t  len;          ///< 含 14 B 头、**不含** FCS（FCS 由硬件追加）
-};
+using r8169_frame_descriptor_t = net::frame_descriptor_t;
 
 /**
  * PHY 固件字节视图（设备层唯一认识的固件形态）。
@@ -133,17 +137,51 @@ struct r8169_log_sink {
     void* ud;
 };
 
-class r8169_device_v1_t {
+/**
+ * 正式 RX 的协议侧视图（设备无关部分）。
+ *
+ * 现在这两个名字都变成 `net::` 的别名（`src/include/net/net_device.h`），
+ * 公共接口 `net::device` 是唯一真值源；命名空间只作为既有调用点的
+ * 兼容壳保留。新代码应直接写 `net::rx_class_t` 等。
+ */
+namespace r8169_rx {
+
+using rx_class_t      = net::rx_class_t;
+using rx_frame_view_t = net::rx_frame_view_t;
+using rx_sink_ops     = net::rx_sink_ops;
+inline constexpr uint32_t kRxClassCount = net::kRxClassCount;
+inline constexpr uint32_t kRxSinkWoke   = net::kRxSinkWoke;
+
+}  // namespace r8169_rx
+
+/**
+ * 注册/注销某类 EtherType 的 sink（v1 单设备，注册表是文件内全局表）。
+ *
+ * 纪律（与 e1000e 逐条一致）：
+ *   · **只允许在 RX 停止时调用**（`rx_start()` 之前、`rx_stop()` 之后）；
+ *     运行期热插拔返回失败，不做半安全折中；
+ *   · 同一类别重复注册相同 (ops, ctx) 幂等成功，不同则失败；
+ *   · 未注册的类别只计 `rx_stats().unhandled[class]`，帧照常交还，不是错误；
+ *   · `deliver` 内禁止分配 / 阻塞 / 打印 / 睡眠；允许取前端自己的叶锁、
+ *     拷贝、推游标、取走一个 `task*`，**出锁后**再 `bq_flush_pending`。
+ */
+loc_code_t r8169_rx_sink_register(r8169_rx::rx_class_t cls,
+                                  const r8169_rx::rx_sink_ops* ops,
+                                  void* ctx);
+loc_code_t r8169_rx_sink_unregister(r8169_rx::rx_class_t cls);
+
+class r8169_device_v1_t : public net::device {
     friend uint64_t r8169_v1_tx_isr(interrupt_token_t* token);
 
 public:
-    /// 本跳能到达的阶段。没有 rx 相关阶段：RX 不进入本头。
+    /// 本跳能到达的阶段。RX 没有独立阶段：S0 起 `tx_ready` = TX + RX 全开
+    /// （`rx_start()` 在 online 末尾执行），避免全仓状态机跟着漂。
     enum class phase_t : uint8_t {
         absent = 0,   ///< 未定位；只有构造后的初值
         located,      ///< 身份 + 寄存器窗口已映射，尚未写设备状态机
         quiesced,     ///< 中断关、TX 停、内部复位完成、环寄存器清零并回读
         phy_ready,    ///< 固件播放 + 自协商 + 链路已起（link 是 online 的硬条件）
-        tx_ready,     ///< TX 环编程、ChipCmd.TE 已置、MSI-X 已 arm
+        tx_ready,     ///< TX 环 + MSI-X + **RX 环与 RX 中断**全部就绪，数据面双向可用
         failed,       ///< 任意一步失败；offline() 尽量拉回 quiesced
     };
 
@@ -269,10 +307,20 @@ public:
      *        没有 MSI-X / 表 BAR 不可映射 / 向量申请失败 → `failed`，
      *        **不回退 MSI/INTx**。
      *
-     *   ⑨ phase = tx_ready。
+     *   ⑨ phase = tx_ready（**先置阶段**：`rx_start()` 的前置检查依赖它，
+     *        与 e1000e `probe()` 的顺序一致）
+     *
+     *   ⑩ rx_start（S0：RX 常开）
+     *        建 RX 环（`rx_setup()`：256 × 16 KiB，逐块申请）→ 最后把
+     *        `rx_intr_mask` OR 进 `intr_mask_armed_` 并写 `IntrMask`。
+     *        顺序与 TX 同一纪律：**EN 之后才开中断**，早开只会收到上一任
+     *        的残留原因。RX 建环失败 → `failed`，并把 TX 面也拆掉
+     *        （不留「只有 TX 的半上线」）。
+     *        注册表必须在 `online()` 之前完成注册（`r8169_rx_sink_register`），
+     *        `rx_start()` 之后拒绝热插拔。
      *
      * 执行上下文：要求线程上下文且允许睡眠（PHY 自协商会等 2~3 s）。
-     * **panic 路径不能用本函数**。
+     * 失败路径要求可分配内存；**panic 路径不能用本函数**。
      */
     loc_code_t online(const r8169_blob_desc* fw);
 
@@ -280,6 +328,11 @@ public:
      * 从任意阶段回到 `quiesced`（保留 BAR 映射、身份、generation）。
      *
      * 顺序（与 online 反序，任何一步失败都不提前 free 环）：
+     *   0. （S0）`rx_stop()`：停 `CmdRxEnb` → 锁内摘 RX 掩码并写回 →
+     *      有界等 in-flight ISR → 10 ms 等在飞 DMA → 逐 sink `quiesce`
+     *      （叫醒卡在自己环里的消费者）→ `rx_teardown()` 释放环。**必须在
+     *      `isr_teardown()` 之前**：否则 `IntrMask` 已关、sink 观察不到
+     *      「RX 已停」，消费者会永远等一个已经不存在的环；
      *   1. 若 MSI-X active：`IntrMask=0` → `IntrStatus` W1C 清残留
      *      → 表项 Mask → 配置空间 Enable=0 / FunctionMask=1；
      *   2. 有界等 ISR in-flight 归零；
@@ -321,7 +374,7 @@ public:
      */
     loc_code_t send_frame_async(r8169_frame_descriptor_t* desc_arr,
                                 uint16_t descs_count,
-                                uint64_t* out_wait_token);
+                                uint64_t* out_wait_token) override;
 
     /**
      * 回收：从 `next_to_clean` 起逐批看**批尾槽的 DescOwn**；批尾被硬件清零
@@ -347,7 +400,7 @@ public:
      *
      * 纪律：**一批只允许一个等待者**；第二个等待者会在 trap 内 panic。
      */
-    loc_code_t tx_wait_on(uint64_t wait_token);
+    loc_code_t tx_wait_on(uint64_t wait_token) override;
 
     /// 轮询版等待（诊断 / kshell 冒烟用）：不睡，循环 `tx_reclaim_core()` 直到
     /// 谓词翻转或超时。返回 0 = 完成；`SRC_LOC()` = 参数非法、phase 不对，
@@ -356,7 +409,7 @@ public:
                                uint32_t* waited_ms);
 
     /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
-    uint16_t tx_free_slots();
+    uint16_t tx_free_slots() override;
 
     // ── RX（D0：纯轮询取证，不接中断、不建槽环）──────────────────
     //
@@ -411,7 +464,14 @@ public:
         uint64_t cls_other;
         uint64_t cls_vlan_seen;
         /// 通过帧级校验但不是 SpDB（ARP/IPv4/IPv6/other）：只计数、不入槽。
+        /// **过渡字段**：D1 槽环专用；S0 落地后由下面的 `unhandled[]` 取代
+        /// （恒等式 `frames == sink_delivered + Σunhandled + 各类丢弃`）。
         uint64_t cls_dropped;
+
+        // ── 正式 RX（S0）：sink 分发计数 ─────────────────────────
+        uint64_t sink_delivered;         ///< 成功交给某 sink 的帧数
+        uint64_t sink_woke;              ///< sink 报告唤醒了消费者的次数
+        uint64_t unhandled[r8169_rx::kRxClassCount]; ///< 无 sink 的类别计数
     };
 
     /// `DTCCR` tally 快照（一次 dump 的绝对值；delta 由调用方做差）。
@@ -460,7 +520,8 @@ public:
     };
 
     /**
-     * 建 RX 环（`phase_` 必须是 `tx_ready`；RX 依赖 link up + TX 环已建）。
+     * 建 RX 环（`phase_` 必须是 `tx_ready`：正式路径由 `rx_start()` 在
+     * online 置好阶段之后调用；RX 依赖 link up + TX 环已建）。
      *
      * 顺序照 Linux `rtl_hw_start()`：
      *   1. 分配环（256 × 16 B，页对齐）与 256 块 16 KiB 缓冲（**逐块**申请）；
@@ -502,22 +563,104 @@ public:
      */
     bool tally_dump(rx_hw_counters_t* out);
 
-    bool rx_ready() const { return rx_.state == rx_state_t::ready; }
+    /// 本次 `rx_setup()` 以来记录到的取样（`*count_out` ≤ `rx_sample_capacity`）。
+    const rx_sample_t* rx_samples(uint32_t* count_out) const;
+
+    // ══════════════════════════════════════════════════════════════
+    // 正式 RX：EtherType 分类 → 外部 sink 回调（S0）
+    // ══════════════════════════════════════════════════════════════
+    //
+    // 定位（2026-12-02 设计方口径，`Docs/r8169/rx_sink_draft.md`）：
+    //   驱动只做「硬件环 → 帧级校验 → 14 B 头分类 → 投递」。协议缓冲、
+    //   seq 对账、消费者阻塞全部属于注册进来的前端；驱动不认识任何
+    //   协议载荷，也不持有协议缓冲。分类口径与 e1000e 逐项一致
+    //   （`r8169_rx::rx_class_t`：arp / ipv4 / ipv6 / spdb / other，
+    //   含一层 VLAN 内层 EtherType），目的是把 `spdb_rx` 收成设备无关。
+    //
+    // 回调上下文：**ISR（IF=0）**。禁止分配 / 阻塞 / 打印 / 睡眠；
+    //   `f->data` 只在回调期间有效，要留存必须自己拷。
+    //
+    // 与 e1000e 的唯一结构差异：r8169 没有 `RDT`，投递完立刻
+    //   `rx_rearm(idx)` 逐格交还描述符。所以「投递」与「交还硬件」天然
+    //   解耦：sink 慢只会让**前端自己的环**满（前端计 dropped），不会
+    //   卡住硬件环；反过来，前端也不能指望「回调返回后帧还在」。
+    //
+    // 分类/校验失败一律 **不进 sink**：`fragmented / bad_frame / runt /
+    //   oversize` 只计数；`unhandled[class]` 只表示「帧好，但没人注册
+    //   这一类的 sink」，不是错误。
+
+    /**
+     * 正式 RX 起环（S0）：`rx_setup()` → 最后把 `rx_intr_mask` OR 进
+     * `intr_mask_armed_` 并写 `IntrMask`（`EN` 之后才开中断）。
+     *
+     * 前置：`phase() == tx_ready`（online 在置阶段之后调用）；已 ready 时
+     * 幂等返回 0。失败走 `rx_teardown()` 回滚，`phase` 由调用方置 failed。
+     */
+    loc_code_t rx_start() override;
+
+    /// `net::device` 入口：注册表是 v1 单设备文件内全局表，
+    /// 与自由函数 `r8169_rx_sink_register` 共用同一张表。
+    loc_code_t rx_sink_register(net::rx_class_t cls,
+                                const net::rx_sink_ops* ops,
+                                void* ctx) override;
+    loc_code_t rx_sink_unregister(net::rx_class_t cls) override;
+
+    /**
+     * 正式 RX 停环（S0），与 `rx_start()` 严格反序：
+     *   ① 停 `CmdRxEnb`（先断新 DMA）；
+     *   ② `intr_mask_lock_` 内摘掉 `rx_intr_mask` 写回 `IntrMask`
+     *      （ISR 出口用同一把锁，旧掩码不可能被写回来）；
+     *   ③ 有界等 `isr_inflight_` 归零；
+     *   ④ 10 ms 等在飞 DMA 落地；
+     *   ⑤ 逐 sink `quiesce()`——**在拆环之前**叫醒消费者，否则它们会
+     *      永远等一个不存在的环；
+     *   ⑥ `rx_teardown()`（dump tally → 停接收 → 零化 RDSA → 释放内存）。
+     *
+     * 幂等；从未 start 时返回 0。调用方上下文：线程、允许睡眠。
+     */
+    loc_code_t rx_stop() override;
+
+    /**
+     * 扫环并**投递**（ISR 专用；`rx_poll()` 是同一份 `rx_scan()` 的
+     * 非交付式入口）。对每个完成描述符：
+     *   OWN 清 → 载荷屏障 → 长度/状态校验 → 去 FCS → 14 B 分类 →
+     *   投递到已注册 sink（ISR 上下文）→ `rx_rearm()` 交还。
+     *
+     * `woke_out`：任一 sink 返回 `kRxSinkWoke` 时置 true；ISR 据此
+     * 返回调度 token。
+     *
+     * 预算：一次扫到「队首 OWN=1」或整环为止。`RX128_INT_EN` 下
+     * `RxOK` 不是一帧一中断，所以**扫到 0 条是正常现象**，不是错误。
+     * 环深 256 是硬上界，ISR 内的最坏工作量有界。
+     */
+    uint32_t rx_drain(bool* woke_out = nullptr);
+
+    bool rx_ready() const override { return rx_.state == rx_state_t::ready; }
     rx_state_t rx_state() const { return rx_.state; }
     const rx_stats_t& rx_stats() const { return rx_stats_; }
     const rx_report_t& rx_report() const { return rx_report_; }
 
-    /// 本次 `rx_setup()` 以来记录到的取样（`*count_out` ≤ `rx_sample_capacity`）。
-    const rx_sample_t* rx_samples(uint32_t* count_out) const;
+    /// 注册/注销窗口：RX 未起（`state == off` 且未 arm）时才允许。
+    /// 落在类里而不是散在调用方，是为了让「什么时候能注册」只有一个判据。
+    bool rx_sink_window_open() const
+    {
+        return rx_.state == rx_state_t::off && !rx_.armed;
+    }
 
-    // ── D1：ISR 收帧 → 分类 → SpDB 槽环（睡眠轮询消费）─────────────
+    // ── D1：ISR 收帧 → 分类 → SpDB 槽环（**过渡脚手架，S0 后删除**）──
     //
     // 与 D0 的关系：**同一套环、同一套帧级校验**，只是把扫描从「调用线程
     // 轮询」搬进 ISR，并把通过校验的 0x88B5 帧拷进槽环（`rx_slot_ring_t`）。
-    // `rx_poll()` 保留（非交付式扫描，供内核内诊断），两条路径共用 `rx_scan()`。
+    // `rx_poll()` 保留（非交付式扫描，供内核内诊断），三条路径共用
+    // `rx_scan()`。
     //
     // 槽环是**实验脚手架**（设计方 2026-12-02 口径）：`rx_arm/rx_disarm`
-    // 只由 `r8169 rx_d1` 作业调用，`online/offline` 不收编它。
+    // 只由 `r8169 rx_d1/rx_d2` 作业调用。S0 起 RX 已由 `online()` 常开：
+    //   · `rx_arm()` 在环已 ready 时**只挂槽环**，不重复建环/开中断；
+    //   · `rx_disarm()` 只摘槽环，不拆 online 拥有的环（只补一次 tally
+    //     快照，D1 报告的前后差才有值）；
+    //   · 只有「online 没开 RX、由 rx_arm 自己起环」时才由 disarm 负责停。
+    // 剩余 S0-c 跳把整段删除，槽环职责搬到 `src/net/spdb/`（`spdb_rx`）。
 
     /// 槽环上限（深度 / 步长）。深度按伪代码 1024，步长 16 KiB 足够装 9K。
     static constexpr uint32_t rx_slot_depth_max  = 1024;
@@ -555,10 +698,6 @@ public:
 
     bool rx_armed() const { return rx_.armed; }
 
-    /// ISR 专用：扫环 → 校验 → 分类 → SpDB 入槽。返回处理的描述符数。
-    /// `woke_out` 在 D2 里由槽环的唤醒路径置 true（D1 恒 false）。
-    uint32_t rx_drain(bool* woke_out = nullptr);
-
     /**
      * D2：在槽环上真阻塞，直到 `head != tail` 或被 disarm 唤醒（单消费者）。
      *
@@ -595,6 +734,18 @@ public:
 
     // ── 观测 ─────────────────────────────────────────────────────
     phase_t phase() const { return phase_; }
+
+    // ── net::device 身份 / 观测 ─────────────────────────────────
+    const char* name() const override { return "r8169"; }
+    /// 数据面全开（TX + 正式 RX）。S0-c 之前 `tx_ready` 只代表 TX 面，
+    /// RX 需要显式 `rx_start()`；届时由 `rx_ready()` 补全判据。
+    bool ready() const override
+    {
+        return phase_ == phase_t::tx_ready && rx_.state == rx_state_t::ready;
+    }
+    bool link_up() const override { return link_state_ == link_state_t::up; }
+    uint32_t link_speed_mbps() const override { return link_speed_mbps_; }
+    bool link_full_duplex() const override { return link_full_duplex_; }
     uint16_t vendor_id() const { return vendor_id_; }
     uint16_t device_id() const { return device_id_; }
     uint8_t  revision() const { return revision_; }
@@ -613,7 +764,7 @@ public:
 
     /// 站 MAC（MAC0/MAC4）。`tx_setup()` 成功后读一次并缓存；
     /// 返回 false = 缓存尚无效（还没成功 online）。
-    bool station_mac(uint8_t out[6]) const;
+    bool station_mac(uint8_t out[6]) const override;
 
     /// PHY 段日志落点。nullptr = 落 klog 持久环。
     void set_log_sink(const r8169_log_sink& sink) { log_sink_ = sink; }
@@ -934,7 +1085,14 @@ private:
         phyaddr_t                 tally_pa;
         volatile uint8_t*         tally_va;
 
-        bool                      armed;     ///< D1：RX 原因位已进 IntrMask
+        bool                      armed;     ///< D1 过渡标志：RX 原因位已在 IntrMask
+                                              ///< （S0 后由 `rx_start/stop` 直接维护
+                                              ///< `intr_mask_armed_`，此标志删除）
+
+        /// D1 过渡：本次 `rx_arm()` 是否**自己**启动了 RX。
+        /// online 已经常开 RX 时为 false —— 此时 `rx_disarm()` 只摘槽环、
+        /// 不 `rx_stop()`，否则会把 online 拥有的环一起拆掉。
+        bool                      arm_started_rx;
 
         /// ── D1 槽环（CPU 内存，单生产者 ISR / 单消费者作业线程）──
         /// `meta[]` 与 `pa[]` 是定长成员：槽环深度上限 1024，不动态分配
@@ -955,8 +1113,9 @@ private:
         bool       slot_ready;
     };
 
-    /// RX 原因位（Linux `rtl_irq_mask` 的 RX 半边）。D0 不 arm；
-    /// D1 的 `rx_arm()` 才把它 OR 进 `intr_mask_armed_`。
+    /// RX 原因位（Linux `rtl_irq_mask` 的 RX 半边）。
+    /// D0 不 arm；**正式 RX 的 `rx_start()`** 把它 OR 进 `intr_mask_armed_`
+    /// （S0 之前的过渡实现是 D1 的 `rx_arm()`）。
     ///
     /// `RxOK` 在 `RX128_INT_EN` 下不是「一帧一次」，所以帧数只能数描述符；
     /// 中断次数只在「证明中断真的在走」时当证据。
@@ -975,8 +1134,9 @@ private:
     rx_sample_t  rx_samples_[rx_sample_capacity];
     uint32_t     rx_sample_count_;
 
-    /// 扫描主体（D0 轮询与 D1 ISR 共用）。`deliver=true` 时把通过校验的
-    /// 0x88B5 帧拷进槽环；`false` 时只分类计数（D0）。
+    /// 扫描主体（`rx_poll()` / `rx_drain()` 共用）。`deliver=true` 时
+    /// 走正式 RX：帧级校验 → 分类 → 已注册 sink 投递（S0；过渡期
+    /// `rx_arm()` 下仍把 0x88B5 拷进槽环）；`false` 时只分类计数（D0）。
     uint32_t rx_scan(uint32_t max_frames, bool deliver, bool* woke_out);
 
     /// 槽环入槽（ISR 上下文）。返回 true = 真的进槽。

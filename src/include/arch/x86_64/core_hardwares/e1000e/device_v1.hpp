@@ -93,6 +93,7 @@
 #include "arch/x86_64/core_hardwares/e1000e/phy_access.hpp" // family_profile / phy_ctx
 #include "lib/bitmap.h"                                     // bitmap_base
 #include "memory/memory_base.h"                             // phyaddr_t
+#include "net/net_device.h"                                 // net::device（SpDB 接口）
 #include "util/lock.h"                                      // spinlock_cpp_t
 
 class task;   // wait_slots[]：单槽等待者（Scheduler/kthread_abi.h block_if_equal_slot）
@@ -103,14 +104,13 @@ class e1000e_device_v1_t;
 uint64_t e1000e_v1_tx_isr(interrupt_token_t* token);
 
 /**
- * 一帧的物理视图。**缓冲归调用方**：驱动不复制、不分配、不回收帧内存，
- * 只把 `frame_base` 写进描述符。调用方必须保证这段物理内存在帧完成前
- * 不被释放/复用（这是零拷贝的代价，也是 `block_token` 存在的理由）。
+ * 一帧的物理视图（`net::frame_descriptor_t` 的历史名字）。
+ *
+ * **缓冲归调用方**：驱动不复制、不分配、不回收帧内存，只把 `frame_base`
+ * 写进描述符。调用方必须保证这段物理内存在帧完成前不被释放/复用
+ * （这是零拷贝的代价，也是 `block_token` 存在的理由）。
  */
-struct mac_frame_descriptors_t {
-    phyaddr_t frame_base;   ///< 从 14 B 以太头开始的**物理**地址
-    uint16_t  len;          ///< 含 14 B 头、**不含** FCS（FCS 由硬件按 IFCS 追加）
-};
+using mac_frame_descriptors_t = net::frame_descriptor_t;
 
 /**
  * PHY 段日志落点（H1）。为什么需要它：
@@ -126,7 +126,7 @@ struct e1000e_log_sink {
     void* ud;
 };
 
-class e1000e_device_v1_t {
+class e1000e_device_v1_t : public net::device {
     friend uint64_t e1000e_v1_tx_isr(interrupt_token_t* token);
 
 public:
@@ -408,7 +408,7 @@ public:
      */
     loc_code_t send_frame_async(mac_frame_descriptors_t* desc_arr,
                                 uint16_t descs_count,
-                                uint64_t* out_wait_token);
+                                uint64_t* out_wait_token) override;
 
     /**
      * 回收：从 `next_to_clean` 起逐**批**判 DD（只看批尾槽），完成则整批
@@ -460,9 +460,9 @@ public:
      * handle 里带队列号但**不带设备实例号**：v1 单设备没有实际风险，但把它
      * 传给另一颗设备的同名对象不会被发现——调用方自己保证来源正确。
      */
-    loc_code_t tx_wait_on(uint64_t wait_token);
+    loc_code_t tx_wait_on(uint64_t wait_token) override;
     /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
-    uint16_t tx_free_slots();
+    uint16_t tx_free_slots() override;
 
     // ── handle 编解码（dump/CI 断言要用，故公开）──────────────────
     static constexpr uint64_t handle_slot_mask = 0x000000000000FFFFull;
@@ -482,6 +482,14 @@ public:
 
     // ── 观测 ─────────────────────────────────────────────────────
     phase_t phase() const { return phase_; }
+
+    // ── net::device 身份 / 观测 ─────────────────────────────────
+    const char* name() const override { return "e1000e"; }
+    /// 数据面全开（TX + 正式 RX）。`probe()` 在返回前已 `rx_start()`。
+    bool ready() const override { return phase_ == phase_t::tx_ready; }
+    bool link_up() const override { return link_state_ == link_state_t::up; }
+    uint32_t link_speed_mbps() const override { return link_speed_; }
+    bool link_full_duplex() const override { return link_fd_; }
     uint16_t device_id() const { return device_id_; }
     uint16_t vendor_id() const { return vendor_id_; }
     e1000e_abi::device::mac_type mac_type() const { return mac_type_; }
@@ -490,7 +498,6 @@ public:
     // ── H1：PHY / 链路观测 ───────────────────────────────────────
     link_state_t link_state() const { return link_state_; }
     uint32_t     link_speed() const { return link_speed_; }  ///< Mbit/s；0 = 未知
-    bool         link_full_duplex() const { return link_fd_; }
     uint32_t     phy_id() const { return phy_id_; }
     /**
      * H3：站 MAC（RAR0）缓存。`tx_setup()` 成功后读 RAL0/RAH0 一次并缓存，
@@ -498,7 +505,7 @@ public:
      * 返回 false = 缓存尚无效（还没成功 probe/tx_setup）。
      * `out` 必须是 6 字节；失败时不写。
      */
-    bool station_mac(uint8_t out[6]) const;
+    bool station_mac(uint8_t out[6]) const override;
 
     /// MSI 面观测（未建立时 vector=0xFF、cap=0、active=false）。
     bool     msi_active() const { return msi_enabled_; }
@@ -633,43 +640,27 @@ public:
     //
     // 回调上下文：**ISR（IF=0）**。禁止分配 / 阻塞 / 打印 / 睡眠；
     // `f->data` 只在回调期间有效，要留存必须自己拷。
-    enum class rx_class_t : uint8_t {
-        arp = 0,
-        ipv4,
-        ipv6,
-        spdb,
-        other,
-        count,      ///< = other + 1，仅用于数组尺寸
-    };
-
-    struct rx_frame_view_t {
-        const uint8_t* data;      ///< 14 B 以太头起；回调返回后失效
-        uint16_t len;             ///< 不含 FCS
-        uint16_t ethertype;       ///< VLAN 已剥到内层
-        uint16_t vlan_tci;        ///< 有标签时有效
-        uint8_t  flags;           ///< bit0 = 有 VLAN
-    };
-
-    /// `deliver` 返回值：本次投递真的取走并唤醒了前端等待者。
-    static constexpr uint32_t kRxSinkWoke = 1u << 0;
-
-    struct rx_sink_ops {
-        /// 投递一帧（ISR 上下文）。返回 `kRxSinkWoke` 表示唤醒了消费者。
-        uint32_t (*deliver)(void* ctx, const rx_frame_view_t* f);
-        /// `rx_stop()` 时调用：叫醒本前端所有等待者（可为 nullptr）。
-        void (*quiesce)(void* ctx);
-    };
+    //
+    // 类型来自 `net/net_device.h`（两驱动共用）：历史名字
+    // `e1000e_device_v1_t::rx_class_t` 等继续可用，`spdb_rx` 只依赖
+    // `net::` 那套，不再 include 本头。
+    using rx_class_t          = net::rx_class_t;
+    using rx_frame_view_t     = net::rx_frame_view_t;
+    using rx_sink_ops         = net::rx_sink_ops;
+    static constexpr uint32_t kRxSinkWoke = net::kRxSinkWoke;
 
     /**
-     * 注册某类 EtherType 的 sink。**只允许在 RX 停止时调用**。
-     * 同一类别重复注册相同 (ops, ctx) 幂等成功；不同则失败。
-     * 未注册的类别只计 `unhandled[]`，帧照常交还。
+     * 注册某类 EtherType 的 sink（实现见文件末尾的自由函数）。
+     * **只允许在 RX 停止时调用**；同一类别重复注册相同 (ops, ctx) 幂等
+     * 成功，不同则失败。未注册的类别只计 `unhandled[]`，帧照常交还。
      *
-     * 注册表是 v1 单设备的全局表（驱动只有一个 e1000e 实例）；
-     * 放在自由函数里，避免协议前端反向依赖设备对象实例。
+     * 接口层（`net::device`）的入口；自由函数版本保留给只拿得到
+     * 全局表的调用方（v1 单设备，两者共用同一张表）。
      */
-    // 注册/注销是 v1 单设备的自由函数，见文件末尾。
-
+    loc_code_t rx_sink_register(net::rx_class_t cls,
+                                const net::rx_sink_ops* ops,
+                                void* ctx) override;
+    loc_code_t rx_sink_unregister(net::rx_class_t cls) override;
 
     /**
      * 正式 RX：`online` 内建环并常开，`offline` 内停环。
@@ -678,12 +669,16 @@ public:
      * `ims_armed_` 并写 IMS。调用方必须是允许分配内存与睡眠的上下文
      * （probe 作业线程）。已 ready 时幂等返回 0。
      *
+     * `rx_start_with`：带缓冲尺寸的扩展入口（`RCTL.BSIZE` 是 D0 的
+     * 自变量）。`net::device` 只暴露无参版本，等价于默认 16384。
+     *
      * `rx_stop`：停 `RCTL.EN` → 锁内清 RX 掩码并 IMC → 有界等 in-flight
      * ISR → 10 ms 等在飞 DMA → 调用各 sink 的 `quiesce` → `rx_teardown`。
      * 幂等；未 ready 时返回 0。
      */
-    loc_code_t rx_start(uint32_t buf_bytes = rx_default_buffer_bytes);
-    loc_code_t rx_stop();
+    loc_code_t rx_start() override;
+    loc_code_t rx_start_with(uint32_t buf_bytes);
+    loc_code_t rx_stop() override;
 
     /**
      * 把 MAC 地址写进 RAR0（`e1000e_init_rx_addrs()` 的 RAR[0] 那一格）。
@@ -736,7 +731,7 @@ public:
      */
     uint32_t rx_drain(uint32_t max_frames, bool* woke_out = nullptr);
 
-    bool rx_ready() const { return rx_.state == rx_state_t::ready; }
+    bool rx_ready() const override { return rx_.state == rx_state_t::ready; }
     rx_state_t rx_state() const { return rx_.state; }
     const rx_stats_t& rx_stats() const { return rx_stats_; }
     const rx_report_t& rx_report() const { return rx_report_; }

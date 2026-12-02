@@ -317,6 +317,19 @@ loc_code_t e1000e_rx_sink_unregister(e1000e_device_v1_t::rx_class_t cls)
     return 0;
 }
 
+// `net::device` 入口：v1 单设备，与上面的自由函数共用同一张表。
+loc_code_t e1000e_device_v1_t::rx_sink_register(net::rx_class_t cls,
+                                                const net::rx_sink_ops* ops,
+                                                void* ctx)
+{
+    return e1000e_rx_sink_register(cls, ops, ctx);
+}
+
+loc_code_t e1000e_device_v1_t::rx_sink_unregister(net::rx_class_t cls)
+{
+    return e1000e_rx_sink_unregister(cls);
+}
+
 loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
 {
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
@@ -651,7 +664,12 @@ loc_code_t e1000e_device_v1_t::rx_teardown()
 // 正式 RX：start / stop
 // ════════════════════════════════════════════════════════════════
 
-loc_code_t e1000e_device_v1_t::rx_start(uint32_t buf_bytes)
+loc_code_t e1000e_device_v1_t::rx_start()
+{
+    return rx_start_with(rx_default_buffer_bytes);
+}
+
+loc_code_t e1000e_device_v1_t::rx_start_with(uint32_t buf_bytes)
 {
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
         return SRC_LOC();

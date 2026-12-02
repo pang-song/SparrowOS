@@ -99,38 +99,62 @@ uint16_t ether_type_at(const uint8_t* frame, uint32_t off)
                                  static_cast<uint16_t>(frame[off + 1]));
 }
 
-enum class rx_class_t : uint8_t { arp = 0, ipv4, ipv6, spdb, other };
+using rx_class_t = net::rx_class_t;
+
+struct rx_class_result_t {
+    rx_class_t cls;
+    uint16_t   ethertype;
+    uint16_t   vlan_tci;
+    uint8_t    flags;
+};
 
 /// 纯 14 B 头分类：不解析载荷、不做 ARP 应答、不看 IP 头。
 /// `CPlusCmd.RxVlan=0`，tag 留在帧内，所以 `0x8100/0x88A8` 时按偏移 16
 /// 取内层 EtherType，并单独记 `vlan_seen`（否则带 tag 的 SpDB 会被算 other）。
-rx_class_t classify_frame(const uint8_t* frame, uint16_t len,
-                          r8169_device_v1_t::rx_stats_t& s)
+rx_class_result_t classify_frame(const uint8_t* frame, uint16_t len,
+                                 r8169_device_v1_t::rx_stats_t& s)
 {
+    rx_class_result_t r{rx_class_t::other, 0, 0, 0};
     if (frame == nullptr || len < 14) {
         ++s.cls_other;
-        return rx_class_t::other;
+        return r;
     }
 
     uint32_t off = 12;
     const uint16_t outer = ether_type_at(frame, off);
     if (outer == 0x8100u || outer == 0x88A8u) {
         ++s.cls_vlan_seen;
+        r.flags |= 1u;
+        r.vlan_tci = ether_type_at(frame, 14);
         off += 4;
         if (len < off + 2) {
             ++s.cls_other;
-            return rx_class_t::other;
+            return r;
         }
     }
 
-    switch (ether_type_at(frame, off)) {
-    case 0x0806u: ++s.cls_arp;  return rx_class_t::arp;
-    case 0x0800u: ++s.cls_ipv4; return rx_class_t::ipv4;
-    case 0x86DDu: ++s.cls_ipv6; return rx_class_t::ipv6;
-    case 0x88B5u: ++s.cls_spdb; return rx_class_t::spdb;
-    default:      ++s.cls_other; return rx_class_t::other;
+    r.ethertype = ether_type_at(frame, off);
+    switch (r.ethertype) {
+    case 0x0806u: ++s.cls_arp;  r.cls = rx_class_t::arp;  return r;
+    case 0x0800u: ++s.cls_ipv4; r.cls = rx_class_t::ipv4; return r;
+    case 0x86DDu: ++s.cls_ipv6; r.cls = rx_class_t::ipv6; return r;
+    case 0x88B5u: ++s.cls_spdb; r.cls = rx_class_t::spdb; return r;
+    default:      ++s.cls_other; r.cls = rx_class_t::other; return r;
     }
 }
+
+/// v1 单设备 sink 表（与 e1000e 同构：自由函数注册、ISR 锁内只拷指针）。
+struct rx_sink_entry_t {
+    const net::rx_sink_ops* ops;
+    void*                   ctx;
+};
+
+rx_sink_entry_t g_rx_sinks[net::kRxClassCount];
+spinlock_cpp_t  g_rx_sink_lock;
+
+/// RX 是否已起（`rx_start()` / `rx_arm()` 成功后置 true，stop 进入时置 false）。
+/// 注册/注销只允许在这个窗口之外进行。
+bool g_rx_active = false;
 
 }  // namespace
 
@@ -248,6 +272,59 @@ bool r8169_device_v1_t::tally_dump(rx_hw_counters_t* out)
     out->tx_errors   = c.tx_errors;
     out->tx_underrun = c.tx_underrun;
     return true;
+}
+
+// ════════════════════════════════════════════════════════════════
+// sink 注册表（自由函数 + net::device 成员入口，共用同一张表）
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t r8169_rx_sink_register(r8169_rx::rx_class_t cls,
+                                  const r8169_rx::rx_sink_ops* ops,
+                                  void* ctx)
+{
+    if (ops == nullptr || ops->deliver == nullptr)
+        return SRC_LOC();
+    if (cls >= net::rx_class_t::count)
+        return SRC_LOC();
+    if (g_rx_active)
+        return SRC_LOC();               // RX 已起：拒绝运行期热插拔
+
+    const uint32_t idx = static_cast<uint32_t>(cls);
+    spinlock_interrupt_about_guard g(g_rx_sink_lock);
+    if (g_rx_sinks[idx].ops != nullptr) {
+        if (g_rx_sinks[idx].ops == ops && g_rx_sinks[idx].ctx == ctx)
+            return 0;                   // 幂等
+        return SRC_LOC();
+    }
+    g_rx_sinks[idx].ops = ops;
+    g_rx_sinks[idx].ctx = ctx;
+    return 0;
+}
+
+loc_code_t r8169_rx_sink_unregister(r8169_rx::rx_class_t cls)
+{
+    if (cls >= net::rx_class_t::count)
+        return SRC_LOC();
+    if (g_rx_active)
+        return SRC_LOC();
+
+    const uint32_t idx = static_cast<uint32_t>(cls);
+    spinlock_interrupt_about_guard g(g_rx_sink_lock);
+    g_rx_sinks[idx].ops = nullptr;
+    g_rx_sinks[idx].ctx = nullptr;
+    return 0;
+}
+
+loc_code_t r8169_device_v1_t::rx_sink_register(net::rx_class_t cls,
+                                               const net::rx_sink_ops* ops,
+                                               void* ctx)
+{
+    return r8169_rx_sink_register(cls, ops, ctx);
+}
+
+loc_code_t r8169_device_v1_t::rx_sink_unregister(net::rx_class_t cls)
+{
+    return r8169_rx_sink_unregister(cls);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -578,19 +655,47 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
 
             rx_take_sample(idx, static_cast<uint16_t>(len_with_fcs), len_l2,
                            opts1, opts2);
-            const rx_class_t cls = classify_frame(frame, len_l2, rx_stats_);
+            const rx_class_result_t cls =
+                classify_frame(frame, len_l2, rx_stats_);
 
-            // D1：只有 SpDB 有消费者；ARP/IPv4/IPv6/other 只计数、不入槽
-            // （`rx_stats_.cls_dropped` 是「帧级校验通过但没人要」的那一桶，
-            // 计数恒等式靠它闭合）。D0 不走这里（deliver=false）。
             if (deliver) {
-                if (!rx_.slot_ready || cls != rx_class_t::spdb) {
-                    ++rx_stats_.cls_dropped;
-                } else {
+                // 正式 RX：已注册 sink 先拿；没有 sink 才回落到 D1 槽环
+                // （SpDB 一类专属）。两者互斥，避免同一帧投递两次。
+                net::rx_sink_ops sink{};
+                void* sink_ctx = nullptr;
+                const uint32_t ci = static_cast<uint32_t>(cls.cls);
+                {
+                    spinlock_interrupt_about_guard g(g_rx_sink_lock);
+                    if (g_rx_sinks[ci].ops != nullptr) {
+                        sink = *g_rx_sinks[ci].ops;
+                        sink_ctx = g_rx_sinks[ci].ctx;
+                    }
+                }
+
+                if (sink.deliver != nullptr) {
+                    net::rx_frame_view_t view{};
+                    view.data      = frame;
+                    view.len       = len_l2;
+                    view.ethertype = cls.ethertype;
+                    view.vlan_tci  = cls.vlan_tci;
+                    view.flags     = cls.flags;
+                    const uint32_t r = sink.deliver(sink_ctx, &view);
+                    ++rx_stats_.sink_delivered;
+                    if ((r & net::kRxSinkWoke) != 0) {
+                        ++rx_stats_.sink_woke;
+                        if (woke_out != nullptr)
+                            *woke_out = true;
+                    }
+                } else if (rx_.slot_ready && cls.cls == net::rx_class_t::spdb) {
                     bool woke = false;
                     (void)rx_slot_enqueue(frame, len_l2, &woke);
                     if (woke && woke_out != nullptr)
                         *woke_out = true;
+                } else {
+                    ++rx_stats_.unhandled[ci];
+                    // 过渡期兼容：D1 的计数恒等式按 cls_dropped 闭合。
+                    if (rx_.slot_ready)
+                        ++rx_stats_.cls_dropped;
                 }
             }
         }
@@ -601,6 +706,106 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
     }
 
     return drained;
+}
+
+// ════════════════════════════════════════════════════════════════
+// rx_start / rx_stop（正式 RX 生命周期，S0）
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t r8169_device_v1_t::rx_start()
+{
+    if (regs_ == nullptr || phase_ != phase_t::tx_ready)
+        return SRC_LOC();
+    if (rx_.state == rx_state_t::ready)
+        return 0;                            // 幂等
+
+    if (rx_setup() != 0)
+        return SRC_LOC();                    // rx_setup 内部已回滚
+
+    // EN 之后才开中断：早开只会收到上一任的残留原因。
+    // 只 OR 自己的原因位，绝不动 TX 位；`intr_mask_armed_` 是唯一真值源。
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ =
+            static_cast<uint16_t>(intr_mask_armed_ | rx_intr_mask);
+        if (msix_active_)
+            write_reg16(regs::IntrMask, intr_mask_armed_);
+    }
+    flush_mmio();
+
+    rx_.armed = true;
+    g_rx_active = true;
+
+    log_line(klog::level::INFO, "rx: start ok ring_pa=0x%lx irq_mask=0x%04x",
+             static_cast<unsigned long>(rx_.ring_pa),
+             static_cast<unsigned>(intr_mask_armed_));
+    return 0;
+}
+
+loc_code_t r8169_device_v1_t::rx_stop()
+{
+    if (regs_ == nullptr)
+        return 0;
+
+    g_rx_active = false;
+    const bool was_ready = (rx_.state == rx_state_t::ready);
+    bool was_armed = false;
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        was_armed = (intr_mask_armed_ & rx_intr_mask) != 0;
+    }
+    if (!was_ready && !was_armed)
+        return 0;                            // 从未 start：幂等成功
+
+    // ① 先断新 DMA，后续 ISR 只处理已经完成的描述符。
+    write_reg8(regs::ChipCmd,
+               static_cast<uint8_t>(read_reg8(regs::ChipCmd) &
+                                    ~rbits::CmdRxEnb));
+    flush_mmio();
+
+    // ② 摘 RX 掩码并写回（只按位清，不动 TX 位；ISR 出口用同一把锁）。
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ =
+            static_cast<uint16_t>(intr_mask_armed_ & ~rx_intr_mask);
+        if (msix_active_)
+            write_reg16(regs::IntrMask, intr_mask_armed_);
+    }
+    flush_mmio();
+
+    // ③ 有界等已经进入 ISR 的那一发退出。
+    const uint64_t deadline = ktime::get_microsecond_stamp() + 5000ull;
+    while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
+           ktime::get_microsecond_stamp() < deadline)
+        ktime::microsecond_polling(50);
+
+    // ④ 在拆环之前叫醒各前端消费者：否则它们会永远等一个不存在的环。
+    {
+        net::rx_sink_ops quiesce_ops[net::kRxClassCount] = {};
+        void*            quiesce_ctx[net::kRxClassCount] = {};
+        uint32_t         n = 0;
+        {
+            spinlock_interrupt_about_guard g(g_rx_sink_lock);
+            for (uint32_t i = 0; i < net::kRxClassCount; ++i) {
+                if (g_rx_sinks[i].ops != nullptr &&
+                    g_rx_sinks[i].ops->quiesce != nullptr) {
+                    quiesce_ops[n] = *g_rx_sinks[i].ops;
+                    quiesce_ctx[n] = g_rx_sinks[i].ctx;
+                    ++n;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            quiesce_ops[i].quiesce(quiesce_ctx[i]);
+    }
+
+    // ⑤ 拆环（内部：dump tally → 停 CmdRxEnb → 10 ms → 零化 RDSA → 释放）。
+    rx_.armed = false;
+    const loc_code_t rc = was_ready ? rx_teardown() : loc_code_t{};
+
+    log_line(klog::level::INFO, "rx: stop ok irq_mask=0x%04x",
+             static_cast<unsigned>(intr_mask_armed_));
+    return rc;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -706,14 +911,18 @@ r8169_device_v1_t::rx_slot_stats_t r8169_device_v1_t::rx_slot_stats() const
 }
 
 // ════════════════════════════════════════════════════════════════
-// rx_arm / rx_disarm（D1：测试作业独占，online/offline 不收编）
+// rx_arm / rx_disarm（D1 过渡脚手架）
+//
+// S0 起 RX 由 `online()` 常开：`rx_arm()` 在环已 ready 时**只挂槽环**，
+// 不再重复建环/开中断；`rx_disarm()` 也只摘槽环，不拆 online 拥有的环。
+// 只有「online 没开 RX、由 rx_arm 自己起环」时才由 disarm 负责 rx_stop。
 // ════════════════════════════════════════════════════════════════
 
 loc_code_t r8169_device_v1_t::rx_arm(uint32_t depth, uint32_t stride)
 {
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
         return SRC_LOC();
-    if (rx_.state != rx_state_t::off || rx_.slot_ready)
+    if (rx_.slot_ready)
         return SRC_LOC();
     if (depth == 0 || depth > rx_slot_depth_max)
         return SRC_LOC();
@@ -758,28 +967,24 @@ loc_code_t r8169_device_v1_t::rx_arm(uint32_t depth, uint32_t stride)
         rx_.slot_ready    = true;
     }
 
-    // ③ 建硬件环（D0 的同一套 setup：填描述符 → RDSA → CmdRxEnb → RxConfig）。
-    if (rx_setup() != 0) {
-        for (uint32_t i = 0; i < depth; ++i) {
-            (void)FreePagesAllocator::free(rx_.slot_pa[i], stride);
-            rx_.slot_pa[i] = 0;
+    // ③ 硬件环：online 已常开时只挂槽环；否则自己起环（旧 D1 路径）。
+    bool started_here = false;
+    if (rx_.state != rx_state_t::ready) {
+        if (rx_start() != 0) {
+            for (uint32_t i = 0; i < depth; ++i) {
+                (void)FreePagesAllocator::free(rx_.slot_pa[i], stride);
+                rx_.slot_pa[i] = 0;
+            }
+            {
+                spinlock_interrupt_about_guard g(rx_slot_lock_);
+                rx_.slot_ready = false;
+                rx_.slot_depth = 0;
+            }
+            return SRC_LOC();
         }
-        {
-            spinlock_interrupt_about_guard g(rx_slot_lock_);
-            rx_.slot_ready = false;
-            rx_.slot_depth = 0;
-        }
-        return SRC_LOC();
+        started_here = true;
     }
-
-    // ④ 最后 arm：`EN` 之后才开中断。早开只会收到上一任的残留原因。
-    rx_.armed = true;
-    if (msix_active_) {
-        spinlock_interrupt_about_guard g(intr_mask_lock_);
-        intr_mask_armed_ = static_cast<uint16_t>(intr_mask_armed_ | rx_intr_mask);
-        write_reg16(regs::IntrMask, intr_mask_armed_);
-    }
-    flush_mmio();
+    rx_.arm_started_rx = started_here;
 
     log_line(klog::level::INFO,
              "rx: arm ok depth=%u stride=%u ring_pa=0x%lx irq_mask=0x%04x",
@@ -794,36 +999,24 @@ loc_code_t r8169_device_v1_t::rx_disarm()
     if (regs_ == nullptr)
         return 0;
 
-    // ① 先摘 RX 中断：ISR 是唯一会碰环/槽环的异步上下文。
-    if (msix_active_) {
-        spinlock_interrupt_about_guard g(intr_mask_lock_);
-        intr_mask_armed_ =
-            static_cast<uint16_t>(intr_mask_armed_ & ~rx_intr_mask);
-        write_reg16(regs::IntrMask, intr_mask_armed_);
-    }
-    rx_.armed = false;
-    flush_mmio();
-
-    // ② 有界等飞行中的 ISR 退出（复用 isr_teardown 同量级 5 ms）。
-    const uint64_t deadline = ktime::get_microsecond_stamp() + 5000ull;
-    while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
-           ktime::get_microsecond_stamp() < deadline) {
-        ktime::microsecond_polling(50);
+    // ① 如果 RX 是 rx_arm 自己起的，先按正式路径停掉（停 CmdRxEnb →
+    //    摘掩码 → 等 in-flight ISR/DMA → sink quiesce → 拆环）。
+    //    online 常开的环不归 disarm 所有：只摘槽环，RX 继续跑。
+    const bool owned = rx_.arm_started_rx;
+    rx_.arm_started_rx = false;
+    if (owned) {
+        (void)rx_stop();
+    } else if (rx_.state == rx_state_t::ready) {
+        // online 常开时 RX 不归 disarm 停：但仍要在环还活着时抓一次
+        // tally 快照，否则 D1 报告的前后差恒为 0（tally 只在
+        // `CmdRxEnb=1` 时可读）。
+        (void)tally_dump(&rx_report_.at_teardown);
     }
 
-    // ③ 拆硬件环：先 dump tally（CmdRxEnb=1 时才读得到）→ 停接收 →
-    //    10 ms 等在飞 DMA → 零化 RDSA → 释放环与缓冲。
-    (void)rx_teardown();
-
-    // ④ 释放槽环（ISR 已确认退出、环已停，才允许摘指针）。
+    // ② 先摘槽环（持锁把 ready 置假，`rx_slot_enqueue` 在同一把锁内
+    //    复查，所以置假之后不会再有新的拷贝），再释放缓冲。
     const uint32_t depth  = rx_.slot_depth;
     const uint32_t stride = rx_.slot_stride;
-    for (uint32_t i = 0; i < depth; ++i) {
-        if (rx_.slot_pa[i] != 0) {
-            (void)FreePagesAllocator::free(rx_.slot_pa[i], stride);
-            rx_.slot_pa[i] = 0;
-        }
-    }
     task* wake = nullptr;
     {
         spinlock_interrupt_about_guard g(rx_slot_lock_);
@@ -832,6 +1025,12 @@ loc_code_t r8169_device_v1_t::rx_disarm()
         rx_.slot_stride = 0;
         wake = rx_.slot_consumer;      // 防御性：正常路径消费者自己在跑
         rx_.slot_consumer = nullptr;
+    }
+    for (uint32_t i = 0; i < depth; ++i) {
+        if (rx_.slot_pa[i] != 0) {
+            (void)FreePagesAllocator::free(rx_.slot_pa[i], stride);
+            rx_.slot_pa[i] = 0;
+        }
     }
     if (wake != nullptr) {
         blocked_tasks_clamps_t clamp;
