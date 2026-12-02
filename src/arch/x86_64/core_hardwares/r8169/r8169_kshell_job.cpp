@@ -1398,6 +1398,8 @@ struct rx_d1_report_t
     uint64_t wake_safety;
 
     uint64_t rx_irqs;
+    uint64_t rx_overflow_irqs;
+    uint64_t rx_err_irqs;
     uint64_t isr_entries;
     bool     hw_valid;
     uint64_t rx_ok_delta;
@@ -1598,6 +1600,8 @@ KURD_t rx_d1_body(void* arg)
 
     // ④ 消费：睡眠轮询槽环（D1），置位图，两次空收割 = 断联
     const uint64_t irq0 = dev->stats().rx_irqs;
+    const uint64_t ovf0 = dev->stats().rx_overflow_irqs;
+    const uint64_t err0 = dev->stats().rx_err_irqs;
     const uint64_t isr0 = dev->stats().isr_entries;
     uint64_t wait_calls = 0;
     uint64_t wait_blocks = 0;
@@ -1751,6 +1755,8 @@ KURD_t rx_d1_body(void* arg)
         g_rx_d1_report.wake_calls   = ss.wake_calls;
         g_rx_d1_report.wake_safety  = ss.wake_safety;
         g_rx_d1_report.rx_irqs      = dev->stats().rx_irqs - irq0;
+        g_rx_d1_report.rx_overflow_irqs = dev->stats().rx_overflow_irqs - ovf0;
+        g_rx_d1_report.rx_err_irqs  = dev->stats().rx_err_irqs - err0;
         g_rx_d1_report.isr_entries  = dev->stats().isr_entries - isr0;
         g_rx_d1_report.hw_valid     = (h0.valid && h1.valid);
         if (h0.valid && h1.valid) {
@@ -1991,10 +1997,13 @@ static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
               static_cast<unsigned long>(rep.oversize_frame),
               static_cast<unsigned long>(rep.len_saturated));
     out.print(klog::level::NOTICE,
-              "[r8169] %s: irq rx_irqs=%lu isr_entries=%lu mask=0x%04x "
+              "[r8169] %s: irq rx_irqs=%lu overflow=%lu rxerr=%lu "
+              "isr_entries=%lu mask=0x%04x "
               "waits=%lu blocks=%lu wakes=%lu wake_calls=%lu safety=%lu\n",
               tag,
               static_cast<unsigned long>(rep.rx_irqs),
+              static_cast<unsigned long>(rep.rx_overflow_irqs),
+              static_cast<unsigned long>(rep.rx_err_irqs),
               static_cast<unsigned long>(rep.isr_entries),
               static_cast<unsigned>(dev->hw_intr_mask()),
               static_cast<unsigned long>(rep.wait_calls),
@@ -2002,6 +2011,26 @@ static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
               static_cast<unsigned long>(rep.wait_wakes),
               static_cast<unsigned long>(rep.wake_calls),
               static_cast<unsigned long>(rep.wake_safety));
+    // 前 8 帧取样：D0 的 FCS 硬判据（60→64 / 1514→1518 / 9014→9018）在
+    // D1/D2 窗口里同样要能当场看到，否则一次 9K 失败得再开机跑 D0。
+    {
+        uint32_t nsamples = 0;
+        const r8169_v1::rx_sample_t* samples = dev->rx_samples(&nsamples);
+        for (uint32_t i = 0; i < nsamples; ++i) {
+            char hdr[3u * r8169_v1::rx_sample_header_bytes + 1u];
+            format_hex_bytes(hdr, static_cast<uint32_t>(sizeof(hdr)),
+                             samples[i].hdr,
+                             r8169_v1::rx_sample_header_bytes);
+            out.print(klog::level::NOTICE,
+                      "[r8169] %s: sample[%u] len_fcs=%u len=%u opts1=0x%08x "
+                      "hdr=%s\n",
+                      tag, static_cast<unsigned>(i),
+                      static_cast<unsigned>(samples[i].len_with_fcs),
+                      static_cast<unsigned>(samples[i].len_l2),
+                      static_cast<unsigned>(samples[i].opts1), hdr);
+        }
+    }
+
     if (rep.hw_valid) {
         out.print(klog::level::NOTICE,
                   "[r8169] rx_hw: delta rx_ok=%lu rx_er=%lu missed=%lu fae=%lu "
@@ -2027,7 +2056,10 @@ static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
     }
     out.print(klog::level::NOTICE, "\n");
 
-    const bool ok = finished && s.state == job_state_t::done && !rep.disconnect;
+    // PASS 的硬条件包含「收满」：只判「作业正常收尾」会把 received=0
+    // 也报成 PASS（D1 首跑就踩了）。
+    const bool ok = finished && s.state == job_state_t::done && !rep.disconnect &&
+                    rep.received == rep.expected;
     if (!ok) {
         out.print(klog::level::ERROR,
                   "[r8169] %s: FAILED %s id=%u worker_alive=%u\n",

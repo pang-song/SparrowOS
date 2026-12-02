@@ -419,6 +419,12 @@ uint64_t r8169_device_v1_t::on_interrupt()
 
     if ((st & rx_armed) != 0) {
         ++stats_.rx_irqs;
+        // 溢出/错误位单独计数：压测里「帧没进来」到底是 FIFO 溢出还是
+        // MAC 侧错误，只有这两个计数能一眼分开（tally 的 MissPkt 不一定涨）。
+        if ((st & static_cast<uint16_t>(rbits::RxOverflow | rbits::RxFIFOOver)) != 0)
+            ++stats_.rx_overflow_irqs;
+        if ((st & static_cast<uint16_t>(rbits::RxErr)) != 0)
+            ++stats_.rx_err_irqs;
         bool woke = false;
         (void)rx_drain(&woke);
         if (woke)

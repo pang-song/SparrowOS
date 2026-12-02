@@ -189,6 +189,8 @@ public:
         uint64_t doorbell_rekicks;      ///< B7：回收 stall 时的补敲门铃次数
                                         ///< （Linux 8168 erratum：TxPoll 在包太密时会丢）
         uint64_t rx_irqs;               ///< ISR 命中 RX 原因位的次数（D1）
+        uint64_t rx_overflow_irqs;      ///< 其中 RxOverflow/RxFIFOOver（FIFO 溢出直证）
+        uint64_t rx_err_irqs;           ///< 其中 RxErr（MAC 侧接收错误事件）
         uint64_t rx_wakes;              ///< D2：ISR 从槽环取走等待者的次数
         uint64_t wait_calls;            ///< tx_wait_on 调用次数
         uint64_t wait_blocks;           ///< 真的落槽睡下去的次数
