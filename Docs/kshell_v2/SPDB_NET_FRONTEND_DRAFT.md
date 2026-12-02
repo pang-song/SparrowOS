@@ -316,7 +316,7 @@ tester                    SUT
 
 | 跳 | 内容 | 自证 |
 |---|---|---|
-| **S0** | r8169 RX 收口成 sink 模型（对齐 e1000e）；`spdb_rx` 改为设备无关（共享 `rx_frame_view_t`/`rx_sink_ops`）；`online` 内 RX 常开 | `rx_d1/rx_d2` 改用 spdb_rx 后三窗结果不变 |
+| **S0** | ✅ 已落地（`f06882e` / `9e78a56`）：`net::device` 纯虚接口；`spdb_rx` 设备无关；r8169 RX 收口成 sink 模型、`online` 内常开；`rx_d1/rx_d2` 改走 spdb_rx | 编译 + TCG 通过；实机三窗回归待跑（S0-c3） |
 | **S1** | `spdb.*` boot_cfg 键 + `kshell_v2_spdb_frontend()` 骨架（恒返 nullptr）+ 选择链降级到 SCREEN | TCG 启动不 panic；`kshell.frontend=2` 时落回 SCREEN |
 | **S2** | hello/hello_ack + 宿主工具 `Tools/spdb-kshell`（只做握手） | 实机：SUT 打 `hello`，工具回 `hello_ack`，SUT 进命令循环 |
 | **S3** | cmd/log/run_end 最小闭环 | 网线发 `meminfo`，拿回完整日志 + `run_end` |
