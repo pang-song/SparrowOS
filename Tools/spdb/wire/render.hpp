@@ -93,11 +93,29 @@ inline std::string wall_str(uint64_t wall_us, bool utc)
 
 /// 正文转义：反斜杠先转（否则 `\n` 会和真实换行的转义歧义），
 /// 再换行/Tab/NUL/CR。其它字节（含 UTF-8）原样保留。
+///
+/// 结尾行终止符例外（2026-12-03 实机反馈「每行尾巴挂着 `\n`」）：
+/// SUT 的每条记录 body 都以一个换行结尾 —— kshell 的输出前端就是按
+/// 「记录不成行则补行」假设写的（`src/utils/kshell_v2_screen.cpp::
+/// emit_visit`），命令格式串（如 `"=== APIC Status ===\n"`）也自带
+/// `\n`。CLI 输出每列记录时自己已经补了行终止符；再把 body 结尾那个
+/// 换行转义成字面量 `\n`，终端上就会看到它。
+///
+/// 所以这里先剥掉**一个**结尾换行序列（`\n` 或 `\r\n`）再转义：
+/// 记录 = 一行，正文的内部换行/Tab 仍按契约转义，保证四列一行不被破坏。
 inline std::string escape_body(const std::string& body)
 {
+    size_t end = body.size();
+    if (end > 0 && body[end - 1] == '\n') {
+        --end;
+        if (end > 0 && body[end - 1] == '\r')
+            --end;
+    }
+
     std::string out;
-    out.reserve(body.size() + 8);
-    for (unsigned char c : body) {
+    out.reserve(end + 8);
+    for (size_t i = 0; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(body[i]);
         switch (c) {
         case '\\': out += "\\\\"; break;
         case '\n': out += "\\n"; break;

@@ -620,7 +620,7 @@ spdb-emu --link qemu:... 或 --pair-with <spdbd 的 socketpair 端>
 | 1 `LEVEL` | `INFO` / `NOTICE` / `WARNING` / `ERROR` / `FATAL`（`0` → `INVALID`） | `ERROR` |
 | 2 `SEQ` | `exec_log_record.seq`，十进制 | `57` |
 | 3 `WALL` | 墙钟，`YYYY-MM-DDTHH:MM:SS.ffffff`（**本地时区默认**，`--tz utc` 切换）；无时基 → `-` | `2026-12-02T19:03:21.123456` |
-| 4 `BODY` | 原正文；`\n` `\t` `\0` 分别转义成 `\n` `\t` `\0` | `meminfo: free=...` |
+| 4 `BODY` | 原正文；正文内部 `\n` `\t` `\0` 分别转义成 `\n` `\t` `\0`。**记录结尾的一个换行序列（`\n` / `\r\n`）先剥掉**（记录本身就是一行，行终止由 CLI 提供） | `meminfo: free=...` |
 
 设计取舍：
 
@@ -630,6 +630,8 @@ spdb-emu --link qemu:... 或 --pair-with <spdbd 的 socketpair 端>
   按序号或时间过滤走第 2/3 列。
 - **为什么正文在第 4 列且转义换行**：一条记录必须一行，否则下游行过滤失效。
   想要原始多行，用 `--format json` 或 `--save`。
+  注意结尾换行不算「正文内部换行」：SUT 每条 body 自带结尾 `\n`，
+  不剥掉它终端每行尾巴都会多一个字面量 `\n`（2026-12-03 实机反馈）。
 - `--color` 默认 `never`（管道场景必须无 ANSI）；`auto` 只在 `isatty(1)` 上色，
   颜色加在级别列的前后，**不改列内容**。
 
