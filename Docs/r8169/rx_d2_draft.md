@@ -417,3 +417,73 @@ Q3 tally 必读 · Q4 64 B 跑但接受丢帧 · Q5 `rx` 命令 D2 后删除（R
 | RX2 | ✅ 已落地 | `rx_slot_wait`（`block_if_equal_slot` 单槽）+ ISR 唤醒 + `r8169 rx_d2` + `r8169 rx_slot`；TCG 绿 |
 | RX3 | ⬜ | 实机 D2 压测（9K / 1.5K / 64B，linger） |
 | RX4 | ⬜ | 删 `r8169 rx`（D0 工具） |
+
+---
+
+## 13. 上机手顺（2026-12-02 起，代码已就位，实机未跑）
+
+### 13.1 D0（先跑，只用现成发射器）
+
+对端（观察位机器，root）：
+
+```sh
+sudo ip link set <tester_iface> mtu 9000
+sudo python3 tools/spdb_tx.py --iface <tester_iface> \
+     --classes B,L,J --count 0 --interval-ms 20
+```
+
+SUT（kshell 脚本里）：
+
+```
+r8169 online 03:00.0
+r8169 rx 5000
+r8169 rx 5000
+r8169 offline
+```
+
+判据：`rx_sample[*]` 的 `len_fcs` 必须是 60→64 / 1514→1518 / 9014→9018
+（**含 FCS**），`fragmented == 0`，样本 `hdr` 的 dst/src/EtherType 与
+`spdb_tx` 一致；`rx_hw` 的 `setup_dump/teardown_dump` 都是 1（tally 可读）。
+
+### 13.2 D1
+
+对端：`sudo python3 tools/d1_stress.py --iface <tester_iface> --timeout 180`
+（**不加** `--linger`；D1 有断联判据与 deadline，不需要撑窗口）。
+
+SUT：
+
+```
+r8169 online 03:00.0
+r8169 rx_d1 1000 1514 02:00:00:00:00:01 30000
+r8169 status
+r8169 offline
+```
+
+判据：`received=1000 missing=0 dropped=0 disconnect=0`、
+`rx_ok ≈ enqueued + cls_dropped`、`missed=0`、`rx_irqs > 0`。
+
+### 13.3 D2（本轮目标）
+
+对端：`--linger` **必须**加（D2 没有超时出口）：
+
+```sh
+sudo python3 tools/d1_stress.py --iface <tester_iface> \
+     --window-timeout 15 --linger
+```
+
+SUT：把 `/boot.cfg` 的 `kshell.script.path` 指到
+`/scripts/r8169_rx_d2_stress.txt`（已注册进 `machines/lpvice/machine.json`），
+或手工按脚本三窗敲。判据见该脚本头注与本文 §10 E6。
+
+### 13.4 已知坑（上机前先读）
+
+1. **tester 必须先起**：SUT 从开机到 `online` 要十几秒，`rx_req` 丢了只能
+   等 deadline；tester 常驻（`--timeout 0`/180）可以把这段盖住。
+2. **`rx_d1/rx_d2` 发 `rx_req` 用的是 `tx_wait_on`（无超时）**：若 TX 面本身
+   卡住，作业会永久 pending，命令超时后 `offline` 会被 BUSY 拒绝 —— 那时先
+   `r8169 tx job` / `r8169 status` 看 TX 现场，再重启。这是已知的作业模型
+   缺口（与 TX 压测同源），不在本轮修。
+3. **64 B 档预期 `dropped` 很大**：只判「consumed 持续增长、槽环不冻结」。
+4. D2 若出现 `waits > wakes` 且 `consumer=0`：先查调度器的 `wake_pending`
+   交接窗口（e1000e `e1000e_rx_d2_draft.md` §10.1 已有修复，r8169 共用同一
+   段调度代码）；再看 `wake_calls` 是否为 0（ISR 没取到等待者）。
