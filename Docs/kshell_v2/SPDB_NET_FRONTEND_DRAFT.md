@@ -50,17 +50,14 @@
    具体驱动头，不得 `dynamic_cast`，不得靠驱动私有方法搭便车。
 10. **一轮三段**（2026-12-02 追加）：`run_begin(11)` → `log(2) × N` → `run_end(3)`。
    run_begin 与 run_end 都带同一个 `seq` 和 SUT 的宏观/微观时间；run_end 是
-   本轮**最后一帧首发 TX**（日志重传帧可以出现在它之后，见 §5.9）。
-   序号由 SUT 生成（不是 tester→SUT 的会话号），
+   本轮**最后一帧 TX**。序号由 SUT 生成（不是 tester→SUT 的会话号），
    只用于自描述与漏轮检测；匹配请求仍靠 run_begin 回显的命令正文。
 11. **日志打包**（2026-12-02 追加）：一个 log 帧装「尽可能多的完整记录」，
-   绝不跨帧切记录；帧级引入 `frame_seq`（本轮内从 1 起）作为重传单位。
-   新旧格式对比与装帧规则见 §2.2。
-12. **日志重传**（2026-12-02 追加）：tester 用 `log_nack(12)` 按帧号区间
-   请求重发；SUT 从日志**留存环**找回原帧重发，不发新号、内容不改。
-   NACK 走 RX 的**旁路环**（`rx ring → tx ring`），不受单槽 expect 门限制，
-   发送日志期间和空闲等待命令期间都必须能被消费。留存深度、重传上限、
-   与 run_end 的先后关系见 §5.9。
+   绝不跨帧切记录；帧级引入 `frame_seq`（本轮内从 1 起），只用于缺口统计与
+   和落盘日志对表。新旧格式对比与装帧规则见 §2.2。
+12. **v1 不做日志重传**（2026-12-02 追加）：实际业务里除了线上实时日志，
+   还有一份落盘日志，两份可以交叉校验；为丢包引入留存环 + NACK + 旁路环
+   不值得。`log_nack(12)` 只占号不启用，SUT 不消费；理由与替代校验见 §5.9。
 
 ---
 
@@ -70,7 +67,7 @@
 ┌────────────────────────────────────────────────────────────────┐
 │ L3  kshell 前端（本草案）                                        │
 │   get_line ← cmd 帧 → run_begin                                  │
-│   emit_one_run → log 帧 × N（打包）→ run_end（最后一帧首发）       │
+│   emit_one_run → log 帧 × N（打包）→ run_end（本轮最后一帧）       │
 │   confirm ← confirm_rsp    on_end → bye                          │
 ├────────────────────────────────────────────────────────────────┤
 │ L2  SpDB 接收（src/net/spdb/）                                    │
@@ -128,7 +125,7 @@
 | 9 | — | **已释放** | — |
 | 10 | busy | SUT→tester | 8 |
 | 11 | run_begin | SUT→tester | 28 + 命令正文 |
-| 12 | log_nack | tester→SUT | 12 + 区间表 |
+| 12 | log_nack | tester→SUT | **预留（v1 不启用）** |
 
 ### 2.0 帧尺寸
 
@@ -160,7 +157,7 @@
 ```
 +0  u16 version=1
 +2  u16 bytes=12
-+4  u32 frame_seq      // 本轮内从 1 起；帧级重传单位
++4  u32 frame_seq      // 本轮内从 1 起；缺口统计 / 与落盘日志对表
 +8  u16 record_count
 +10 u16 pad
 +12 record[record_count]   // 条目流，见下
@@ -202,10 +199,9 @@
 +36 u32 status       // 0=ok 1=unknown_cmd 2=parse_error 3=too_long 4=internal
 ```
 
-- **run_end 是本轮最后一帧「首发」TX**：所有 `log` 帧都 `tx_wait_on`
-  完成之后才发它。`frames` 告诉 tester 本轮应有的 `frame_seq` 范围，
-  尾部丢帧只能靠它发现；本轮的**重传帧**允许在这之后出现（§5.9），
-  按 `frame_seq` 插回，不算新一轮。
+- **run_end 是本轮最后一帧 TX**：所有 `log` 帧都 `tx_wait_on` 完成之后
+  才发它。`frames` 告诉 tester 本轮应有的 `frame_seq` 范围，配合 `records`
+  算「线上收到了多少、少了多少」，与落盘日志对表用（§5.9）。
 - **零条日志也必须有一条 run_end**：空输出命令靠它收尾。
 - `status != 0` 时日志帧仍照发（错误信息本身是日志）。
 - `seq` 用来验「begin/end 成对」；`elapsed_ms` 是冗余但好用的派生值，
@@ -306,26 +302,23 @@ confirm_rsp:  +0 u16 version  +2 u16 bytes=8  +4 u8 yes  +5 u8 pad  +6 u16 pad
 
 ---
 
-### 2.9 log_nack（12）
+### 2.9 log_nack（12）—— 预留，v1 不启用
 
-tester→SUT，**旁路环**：不参与单槽 expect 门。
+帧格式先占号留档，**SUT 不消费、tester 不发**：
 
 ```
 +0  u16 version=1
 +2  u16 bytes=12
-+4  u32 run_seq        // 对应 run_begin/run_end 的 seq；不匹配直接忽略
-+8  u16 range_count    // 1..64
++4  u32 run_seq
++8  u16 range_count
 +10 u16 pad
-+12 range[range_count] // { u32 first_frame; u16 count }，6 B/条，count ≥ 1
++12 range[range_count] // { u32 first_frame; u16 count }
 ```
 
-- SUT 收到后从日志留存环按 `frame_seq` **找回原帧原样重发**：内容不改、
-  不发新号，tester 凭 `frame_seq` 插回重排缓冲。
-- 请求的帧已被留存环淘汰 → 静默忽略并计 `retx_missed`；tester 重试到
-  上限就标记该帧丢失。
-- `run_seq` 不匹配（上一轮的迟到请求）→ 忽略，避免重发成当前轮的内容。
-- 一条最多 64 个区间（子头 12 + 384 = 396 B）；更多缺口由 tester 拆成
-  多条 NACK。NACK 环满时丢弃并计数，靠 tester 重试。
+- 放弃理由：实际业务同时有线上日志与落盘日志，两份可交叉校验；为偶发
+  丢包维护留存环 + NACK + 旁路环的复杂度不划算（设计方 2026-12-02）。
+- 号保留但**不得改作他用**：将来若出现「落盘日志不可用、只能靠线上」
+  的部署，再按原设计启用，帧格式与 `frame_seq` 都已经预留好。
 
 ---
 
@@ -370,16 +363,21 @@ tally —— 它们要么在纯虚接口之外，要么属于命令面诊断。�
 
 ### 4.1 工厂自举（鸡生蛋）
 
-`kshell.frontend=2` 只是“想要 SPDB_NET”，但 shell 没起来就敲不了
-`r8169 online`。所以前端工厂必须自己拿到一台**已 ready** 的设备：
+开启 SPDB_NET 必须三键同时成立，缺一即工厂失败：
+
+| 键 | 值 |
+|---|---|
+| `kshell.frontend` | `2`（SPDB_NET） |
+| `spdb.nic.driver` | `e1000e` 或 `r8169` |
+| `spdb.tester.mac` | tester 的 6 字节单播 MAC |
 
 ```
 kshell_v2_spdb_frontend():
-  ① 读 boot_cfg：spdb.nic.bdf / spdb.tester.mac（缺失或非法 → nullptr）
-  ② dev = 装配层按 BDF 上电并返回 net::device*     // 见下
+  ① 校验三键（缺失/非法/未知驱动名 → nullptr）
+  ② dev = netdev_bring_up(spdb.nic.driver)   // 扫 PCIe → 构造 → online
   ③ dev->ready() == false → nullptr
-  ④ dev->rx_start()                                // 幂等
-  ⑤ spdb_rx_slot_start(dev)                        // 注册 spdb sink（单槽）
+  ④ dev->rx_start()                          // 幂等
+  ⑤ spdb_rx_slot_start(dev)                  // 注册 spdb sink（单槽）
   ⑥ dev->station_mac(src) + 读 link_* 记一行日志
   ⑦ spdb_rx_slot_expect(hello)；发 hello（dst=spdb.tester.mac，
      nonce=N），等 tester 回来的 hello(nonce=N)（有界重试）
@@ -387,30 +385,51 @@ kshell_v2_spdb_frontend():
   任一步失败 → 回滚（spdb_rx_slot_stop → 不碰设备 RX）→ 返回 nullptr
 ```
 
-**为什么 ② 必须是装配层**：`net::device` 故意不含上电（`net_device.h`
-「分工」段）：e1000e 是 `probe()`、r8169 是 `online(fw)`，固件字节来自
-initramfs、BDF 来自 boot_cfg —— 全是装配决策，不属于协议前端。
-v1 约定装配层提供唯一入口（形状待拍板，草案 §13.1），前端只认返回值：
+**② 装配层做什么**：按驱动名扫 PCIe、构造静态实例、上电。
 
 ```
-net::device* netdev_bring_up(const pcie_cfg::bdf_t& bdf);  // 候选签名
+net::device* netdev_bring_up(const char* driver);   // 候选签名
 ```
 
-- 返回 nullptr 表示「这个 BDF 上没有能上线的、实现了 `net::device` 的网卡」；
-- 成功返回时 `ready() == true`（TX+RX 全开），前端不再调 `online`；
-- 实例由装配层持有（静态），前端只借指针。
+- `"r8169"`：扫 `10ec:8168`（XID 白名单在 `online` 内部）；从 initramfs
+  取 `/firmware/rtl8168h-2.fw`（资产表 → `initramfs_lookup`），
+  再 `online(&blob)`。
+- `"e1000e"`：扫它支持的 device id，构造 `e1000e_device_v1_t` 后 `probe()`。
+- 同型号多张卡：v1 取**第一张**并记日志（不做 BDF 选择器，真需要再加）。
+- 返回 nullptr = 没扫到 / 构造失败 / 上电失败；每一步失败都要能说清是哪步
+  （前端只看到 nullptr，原因落 kout/日志后端）。
 
-### 4.2 选择链降级
+**为什么是驱动名而不是 BDF**：BDF 随机器与插槽变，驱动型号稳定；扫描本来
+就要按厂商/设备号匹配，BDF 只是结果，不该让用户先算出来。**为什么 `net::device`
+不含 online**：`net_device.h` 的「分工」段说得很清楚——e1000e 是 `probe()`、
+r8169 是 `online(fw)`，固件字节来自 initramfs，这些是装配决策，不是协议契约。
 
-`kshell_v2_frontend_select()` 现在对“未落地前端”是 `CI_MAGICBP → NONE`。
-SPDB 需要和 SCRIPT 一样**降级到 SCREEN**：
+**上下文与幂等**：
+
+- 工厂在 `kthread_ymir` 的 `spawn_kshell_frontend()` 里同步执行，是线程上下文，
+  允许睡眠 / 等链路；**不能**推迟到 `get_line` 再上电，否则选择链无法在
+  失败时降级。
+- `kshell_v2_frontend_for()` 在选择链里可能被调用多次，工厂必须用静态状态
+  做一次性构造：**首次失败缓存 nullptr，首次成功缓存指针**，后续直接返回，
+  绝不重复 online。
+
+### 4.2 选择链降级（按环境分叉）
+
+SPDB 工厂失败（缺键 / 扫不到卡 / online 失败 / 握手超时 / 版本不一致）
+时按运行环境降级，**不走 `CI_MAGICBP`**：
 
 ```
-SPDB_NET 工厂返回 nullptr → 尝试 SCREEN → 仍为 nullptr 才 NONE
+SPDB_NET 失败 ─┬─ ENV_BARE_METAL        → SCREEN（i8042 + GOP）
+               └─ ENV_KVM / ENV_TCG     → SCRIPT（initramfs 顺序脚本）
+                                          └ 脚本不可用 → SCREEN → 最后 NONE
 ```
 
-理由：真机上 `CI_MAGICBP` 能力门必然不满足，直接落 NONE 等于把机器变成
-“无声砖头”；SCREEN 至少还能敲键盘。
+- 真机上 `CI_MAGICBP` 能力门（补丁 QEMU）必然不满足，老逻辑会一路退到
+  NONE，把机器变成“无声砖头”。实体机要的是能敲键盘，所以落 SCREEN。
+- KVM/TCG 是自动化环境，落 SCRIPT 才能继续跑 CI；脚本路径缺失时沿用现有
+  行为再退 SCREEN。
+- `g_env`（`exec_env_detect.h`）在选择链里现读，不需要额外的 boot_cfg 键。
+- 只有 `kshell.frontend == 2` 才尝试 SPDB；其它取值的行为完全不变。
 
 ### 4.3 握手
 
@@ -432,15 +451,15 @@ hello(v=1, nonce=N) ──单播──> tester
 
 ## 5. SUT 侧接收模型：单槽「期待门」，不是队列
 
-### 5.1 盘点：SUT 的 RX 消费四帧（三条期待门 + 一条旁路）
+### 5.1 盘点：SUT 的 RX 只消费三帧
 
 | subtype | 名称 | 方向 | SUT 消费？ | 消费者 | 期待窗口 |
 |---|---|---|---|---|---|
 | 1 | cmd | tester→SUT | ✅ | kshell `get_line` | 空闲、等命令 |
 | 5 | confirm_rsp | tester→SUT | ✅ | kshell `confirm` | 一次确认内 |
 | 8 | hello（应答） | tester→SUT | ✅ | 前端工厂 | 启动握手 |
-| 12 | log_nack | tester→SUT | ✅ | 日志发送器（旁路环） | 发日志 / 空闲等命令 |
 | 6 | heartbeat | tester→SUT | ❌ v1 未实现 | — | 永远丢 |
+| 12 | log_nack | tester→SUT | ❌ 预留不启用 | — | 永远丢 |
 | 0/2/3/4/7/10/11 | SUT→tester | ❌ 方向相反 | — | 永远丢（回环 / 串味） |
 | 9 | （已释放） | — | ❌ | 永远丢 |
 
@@ -451,8 +470,7 @@ hello(v=1, nonce=N) ──单播──> tester
 2. **这三者不能是队列**。深度 > 1 的缓冲会把「忙时发来的 cmd」推迟到下一次
    执行 —— 而 v1 的协议要求**丢弃并告知 tester**（§5.2）。深度 = 1 + 显式
    忙碌门，才是这个协议的语义。
-3. **log_nack 是唯一的旁路**：它是「补发请求」，不属于任何期待窗口。
-   用一条独立的小环接住，空闲等命令和发送日志的循环都要顺手抽干它。
+3. **没有旁路**：v1 不做日志重传（§5.9），RX 侧只有这一扇期待门。
 
 ### 5.2 状态机：谁在期待什么
 
@@ -474,8 +492,6 @@ hello(v=1, nonce=N) ──单播──> tester
         → 若 busy_cmd > 0：补发一条 busy（subtype 10，带计数）
         → finish_cmd()：cmd_in_flight=0，expect={cmd}
 
-旁路（上面每一个「等」的地方都要顺手抽干）：
-   log_nack(12) → 旁路环 → 按 frame_seq 从留存环重发；不改变 expect
 ```
 
 四条硬规则：
@@ -508,12 +524,9 @@ loc_code_t spdb_rx_slot_start(net::device* dev);   // 注册 spdb sink
 loc_code_t spdb_rx_slot_stop();                    // 注销 + 清槽
 bool       spdb_rx_slot_ready();
 
-enum class spdb_rx_event_t : uint8_t { frame, nack, quiesce };
-
 void spdb_rx_slot_expect(uint16_t subtype);        // 设置唯一期待的类型
-spdb_rx_event_t spdb_rx_slot_wait();               // 等「期待帧 / NACK / quiesce」
+bool spdb_rx_slot_wait();                          // 阻塞到「有帧」或 quiesce
 bool spdb_rx_slot_take(spdb_frame_view_t* out);    // 有帧即取；expect 清空
-bool spdb_rx_slot_take_nack(spdb_frame_view_t* out);// 取一条 NACK（旁路环）
 uint32_t spdb_rx_slot_take_busy();                 // 读走并清零 busy 计数
 void spdb_rx_slot_finish_cmd();                    // 重新期待 cmd
 spdb_rx_slot_stats_t spdb_rx_slot_stats();
@@ -528,24 +541,18 @@ struct spdb_rx_slot_t {
     uint16_t expect;             // 0xFFFF = 不收
     bool     filled;
     bool     cmd_in_flight;
-    task*    consumer;           // 两条 lane 共用同一个等待者
-    // 旁路：NACK 小环（每条 ≤396 B，见 §2.9）
-    uint8_t  nack[4][512];
-    uint16_t nack_len[4];
-    uint8_t  nack_head, nack_tail;
-    uint64_t /* stored/taken/bad/nack_dropped/... 见上 */;
+    task*    consumer;
+    uint64_t /* stored/taken/bad/... 见上 */;
     spinlock_cpp_t lock;
 };
 ```
 
 - **不再用 `FreePagesAllocator` + `PHYACC`**：RX 是「驱动 DMA → sink 回调 →
-  RAM 拷贝」，槽本身不需要物理地址；9014 B 主槽 + 4×512 B NACK 旁路环
-  ≈ 11 KiB 静态数组足够。
+  RAM 拷贝」，槽本身不需要物理地址；一块 9014 B 静态数组足够。
 - ISR 侧投递顺序（sink 回调内）：
 
 ```
 spdb_parse(frame, len) 失败      → bad_frame++
-subtype == log_nack              → 拷进旁路环（满则 nack_dropped++）→ 取走 consumer
 subtype == cmd && cmd_in_flight  → busy_cmd++
 expect != subtype                → wrong_subtype++
 filled                           → cmd ? busy_cmd++ : duplicate++
@@ -574,9 +581,9 @@ tester                    SUT
   │  run_begin(seq,t0,    │<─ run_begin（接受契约：发不出去就不执行）
   │            text)       │
   │                        │  kshell 核心 parse/execute
-  │  log × N（打包）        │  emit_one_run（多记录/帧，双缓冲流水，顺手抽 NACK）
+  │  log × N（打包）        │  emit_one_run（多记录/帧，双缓冲流水）
   │<───────────────────────┤
-  │  run_end(seq,records)  │  run_end 是本轮最后一帧首发
+  │  run_end(seq,records)  │  run_end 是本轮最后一帧
   │<───────────────────────┤
   │                        │  busy? → busy 帧 → finish_cmd
 ```
@@ -589,8 +596,7 @@ tester                    SUT
   即按坏帧丢弃。
 - 设备 `ready()` 在每次 `get_line` 前检查：`false` 说明被 `offline`
   或有别的东西拆了数据面，前端收摊（发不出 `bye` 也要退出）。
-- `slot_wait()` 返回 `nack` → 服务旁路环（§5.9），然后继续等；
-  返回 `quiesce` 且无帧 → 按收摊处理，不是协议错误。
+- `slot_wait()` 被 quiesce 叫醒且无帧 → 按收摊处理，不是协议错误。
 
 ### 5.6 `cmd` 帧的边界
 
@@ -617,19 +623,18 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 - **非日志帧逐帧等**：`hello` / `run_begin` / `run_end` / `confirm_req` /
   `bye` / `busy` 一帧一个 token，提交后立刻 `tx_wait_on`。它们数量少、
   要求严格顺序，不值得为它们引入流水。
-- **日志帧流式双缓冲**：`log` 不逐帧等。发送器维护 K 个 9014 B 帧槽
-  （K = `spdb.log_retx_depth`，默认 16），既是 TX 缓冲池也是重传留存环：
-  - 填槽 `i = frame_seq % K` → `send_frame_async(&d, 1, &tok[i])`；
-  - **只在下次回填同一槽之前** `tx_wait_on(tok[i])`，因此同时有 K−1 帧
-    在飞，构建下一帧与上一帧上线重叠；
+- **日志帧双缓冲**：`log` 不逐帧等。发送器只管两个 9014 B 帧槽 A/B：
+  - 填 A → `send_frame_async(&dA, 1, &tokA)`；
+  - 填 B → `send_frame_async(&dB, 1, &tokB)`（此时 A 还在飞）；
+  - 回填 A 之前 `tx_wait_on(tokA)`，然后提交下一帧 → 交替推进；
   - 顺序仍由 TX 描述符环保证（先提交的先上线），不需要逐帧等待；
-  - 本轮最后一帧提交完 → **等齐所有未完成 token** → 再发 `run_end`。
+  - 本轮最后一帧提交完 → **等齐两个 token** → 再发 `run_end`。
+  - 只有两个槽：不做留存环、不保留历史帧（v1 不重传，§5.9）。
 - **一轮的帧序固定**：`run_begin` → `log`（打包流水）→ `run_end`。
-  `run_end` 之后只允许两种帧：`busy`（不属于任何一轮）与**本轮的日志
-  重传帧**（§5.9）；不允许插进下一轮的 `run_begin`。
-- **缓冲归属**：驱动不复制帧内存。一帧提交后到 `tx_wait_on` 返回之前，
-  这块内存不得重写 —— 单缓冲 + 逐帧等待天然满足；将来批量化必须按
-  「批内每帧一块」或「覆盖前先等对应 batch」来管。
+  `run_end` 之后只允许 `busy`（不属于任何一轮）；不允许插进下一轮的
+  `run_begin`。
+- **缓冲归属**：驱动不复制帧内存。A/B 两块各自只在自己的 token 完成前
+  持有；回填前必须 `tx_wait_on` 旧 token，保证设备不再读这块内存。
 - **物理连续**：`frame_descriptor_t` 只给基址 + 长度，每帧自身必须物理
   连续。用 `FreePagesAllocator` 分配的页天然连续；跨页拼接不允许。
 - **环满**：`send_frame_async` 直接返回 `SRC_LOC()`（不排队、不重试）。
@@ -649,48 +654,39 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 
 ---
 
-### 5.9 日志流的可靠性：留存环 + NACK
+### 5.9 日志完整性：不做重传，靠两份日志交叉校验
+
+**决定（设计方 2026-12-02）**：v1 不实现日志重传。实际业务里除了线上实时
+日志，还有一份落盘日志，两份可以交叉校验；为偶发丢包维护留存环 + NACK +
+旁路环不值得。`log_nack(12)` 占号但禁用（§2.9）。
+
+线上侧仍然保留三个可观测量的理由：
+
+| 字段 | 用途 |
+|---|---|
+| `log.frame_seq` | 本轮内帧序连续；tester 统计缺口位置（不是重传句柄） |
+| `run_end.frames` | 本轮应有多少帧 → 少了几帧一眼可见 |
+| `run_end.records` | 本轮记录总条数 → 与 `Σ record_count` 对账 |
+
+**交叉校验怎么做**
 
 ```
-            ┌──────────── SUT ────────────────────────────────┐
- log 记录 ──▶ 打包器（9014 B/帧）──▶ 留存环 K 槽（frame_seq）│
-                                    │  ↑ 回填前等旧 token    │
-                                    ▼                        │
-                                  TX 环 ──▶ 线上 ──▶ tester  │
-                                    ▲                        │
-          log_nack(12) ──▶ RX 旁路环 ──┘（按 frame_seq 找回原帧）│
-            └────────────────────────────────────────────────┘
+线上：tester 收到的记录（按 seq）      ┐
+                                       ├─ 按记录 seq 对齐、比正文
+落盘：SUT 日志卷里的同一轮记录（按 seq）┘
 ```
 
-**留存环**
-- K 帧（默认 16，可配），每帧 ≤ 9014 B → 约 144 KiB；启动时一次性分配，
-  运行期不再分配。
-- 回填第 `i` 槽时，`i` 上的旧帧（`frame_seq − K`）自动出窗；此后对它的
-  重传请求只能被忽略（计 `retx_missed`）。**窗口 = 最近 K 帧**，
-  这是重传能兑现的最大时间跨度。
-- 槽在回填前必须等它上一次的 TX token，保证设备不再读这块内存。
+- 记录头里的 `seq` 是**会话全局单调**的（与持久层同口径），两份日志天然
+  可对齐；线上缺的记录会表现为 seq 空洞，直接去落盘那份补齐/核对。
+- 因此「线上丢一帧」不再影响结论正确性，只影响实时观感。
+- 前提：`rfs-kernel` 日志卷可挂载。若本次启动没有可用日志卷（落盘镜像
+  缺失 / 挂载失败），这条兜底不存在 —— 属于已知部署约束，不是协议缺陷；
+  tester 侧应在会话报告里注明「无落盘对表」。
 
-**谁在什么时候服务 NACK**
-1. **发送日志期间**：每装完/提交一帧，非阻塞抽一次旁路环；有请求就按区间
-   重发（每帧提交后立刻 `tx_wait_on`，把重传的在飞数量压到 1）。
-2. **空闲等命令期间**：`get_line` 的等待被 NACK 唤醒后，先服务完旁路环
-   再继续等 cmd。这样 `run_end` 之后到达的尾部补发请求也有人管。
-3. **执行命令期间**：kshell 线程在 handler 里，抽不了；旁路环先接住，
-   等回到 `emit_one_run` 再服务。环满（默认 4 条）则丢弃并计数，
-   tester 重试。
+**不做的东西（明确）**
 
-**尾部丢帧怎么发现**
-- tester 只按 `frame_seq` 判缺口；最后一帧丢了没有「后一帧」可比，
-  所以靠 `run_end.frames` 得知本轮应有多少帧，再发 NACK 补齐。
-- 因此一轮的完整判定 = 收齐 `1..frames` **且** 收齐 `records` 条记录，
-  而不是「收到 run_end 就完事」。tester 在收到 run_end 后给一个
-  `spdb.log_grace_ms`（建议 20–50 ms）收尾窗口，再决定是否标记丢帧。
-
-**丢弃与降级**
-- 重传不改内容、不发新号；tester 按 `frame_seq` 去重。
-- 重传本身丢包 = 再来一次 NACK；tester 有重试上限（建议 3 次），
-  超过就把该帧标记为永久缺失并在会话报告里列出。
-- 留存环淘汰导致补不回来的帧同样走「永久缺失」路径，不做无限重传。
+- 不做 ACK / 滑动窗口 / 留存环 / 重传请求；SUT 发完即忘。
+- 不因丢帧重发或重跑命令；tester 只标记缺口。
 
 ---
 
@@ -717,20 +713,24 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | 键 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `kshell.frontend` | u64 | 4 | 2 = SPDB_NET |
-| `spdb.nic.bdf` | text | 空 | 如 `03:00.0`；为空 → 工厂失败 |
-| `spdb.tester.mac` | text | 空 | 如 `xx:xx:xx:xx:xx:xx`；为空 → 工厂失败 |
+| `spdb.nic.driver` | text | 空 | `e1000e` / `r8169`；空或未知 → 工厂失败 |
+| `spdb.tester.mac` | text | 空 | `xx:xx:xx:xx:xx:xx`（单播）；空/非法 → 工厂失败 |
 | `spdb.handshake_retries` | u64 | 5 | hello 重试次数 |
 | `spdb.handshake_timeout_ms` | u64 | 1000 | 每次等待 ack 的上限 |
-| `spdb.log_retx_depth` | u64 | 16 | 日志留存环深度（帧）；同时是发送缓冲槽数 |
-| `spdb.log_grace_ms` | u64 | 30 | tester 侧收尾窗口（协议建议值，SUT 不读） |
 | `spdb.rx_depth` | u64 | 1024 | **仅 D1/D2 测量环**（临时，S5 删除）；生产单槽不需要 |
 | `spdb.rx_stride` | u64 | 16384 | 同上 |
 
-- **机器相关的值（BDF / MAC）只写在 `real_mechain_test/machines/<m>/machine.json`**，
-  kernel 仓只定义 schema 与默认值（宪法 §7.8 仓库分工）。
-- 所有值缺失/非法时**不能猜**，直接让工厂失败并降级。
-- 前端**不读** `r8169` / `e1000e` 专属键：哪个驱动、要不要固件，由装配层
-  在 ② 内部决定。
+- **三键互锁**：`kshell.frontend=2` + 合法 `spdb.nic.driver` +
+  合法 `spdb.tester.mac`，缺任何一个都不开启 SPDB，按 §4.2 降级。
+- **MAC 校验**：能解析成 6 字节、是单播（首字节 bit0=0）、非全零、非广播，
+  且不等于本机 `station_mac`；任一条不满足 = 非法。
+- **机器相关的值（驱动型号 / MAC）只写在
+  `real_mechain_test/machines/<m>/machine.json`**，kernel 仓只定义 schema
+  与默认值（宪法 §7.8 仓库分工）。
+- `BOOT_CFG_VAL_TEXT` 的上限是 36 字符，驱动名（≤6）与 MAC（17）都放得下，
+  不需要改 schema 的文本宽度。
+- 前端**不读** `r8169` / `e1000e` 专属键：要不要固件、扫哪个 device id，
+  由装配层在 ② 内部按驱动名决定。
 
 ---
 
@@ -741,7 +741,7 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | `in_ctx` / `out_ctx` | 同一个静态 ctx（单连接，天然共用；内含 `net::device*`） |
 | `get_line` | `expect(cmd)` → `slot_wait` → `slot_take(view)` → 拷子头 `text`；执行完 `finish_cmd` |
 | `confirm` | 发 `confirm_req`，阻塞等 `confirm_rsp`；无响应按拒绝 |
-| `emit_one_run` | `record_count/for_each` → 按 9014 B 打包成 `log` 帧（多记录/帧）→ 双缓冲流水提交、顺手服务 NACK → 等齐后发 `run_end` |
+| `emit_one_run` | `record_count/for_each` → 按 9014 B 打包成 `log` 帧（多记录/帧）→ 双缓冲流水提交 → 等齐后发 `run_end` |
 | `position` | nullptr（无“脚本行号”概念） |
 | `on_end` | 发 `bye` + 一次 `tx_wait_on`，然后 `spdb_rx_slot_stop` |
 | `name` | `"spdb_net"` |
@@ -759,8 +759,7 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | 命令被丢但 tester 没收到 busy | 只发得出 run_end 之后的补发；执行期间无处可发 | 单槽 `busy_cmd`；tester 侧超时 |
 | cmd 执行了但 tester 收不到输出 | TX 环满 / 未 `tx_wait_on` / 缓冲被提前复用 | `send_frame_async` 返回值、`tx_free_slots()`、前端 `tx_rejected` |
 | 发送中途放弃 | `tx_wait_on` 返回 `SRC_LOC()`（phase 离开 ready） | `dev->ready()`、前端断链计数 |
-| tester 报日志缺帧 | 丢包 / 帧超过留存窗口 / 重传上限用完 | tester 的永久缺失清单；SUT `retx_missed` |
-| NACK 发了但 SUT 没反应 | 旁路环满 / run_seq 不匹配 / 帧已被淘汰 | `nack_dropped`、`retx_missed`、NACK 环 head/tail |
+| tester 报日志缺帧 | 链路偶发丢包 | 线上 `frame_seq` 缺口 vs 落盘日志（§5.9）；不重传 |
 | 收到 run_begin 但迟迟没有 run_end | 命令还在跑 / SUT 死在执行中 | tester 用 run_begin 的 t0 + 自己的超时判；日志帧照常打印 |
 | run_begin 与 run_end 的 seq 不配对 | 前端序号没在 take 后自增 | 前端 `seq_mismatch` 计数；属实现错误 |
 | tester 先收到 run_end 后收到 log | 未按顺序 wait | 实现错误，不是协议错误 |
@@ -793,9 +792,9 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | 跳 | 内容 | 自证 |
 |---|---|---|
 | **S0** | ✅ 已落地（`f06882e` / `9e78a56` / `0778f5e`）：`net::device` 纯虚接口；`spdb_rx` 设备无关；r8169 RX 收口成 sink、`online` 内常开；sink 运行期热插拔；`rx_d1/rx_d2` 改走 `spdb_rx` | 编译 + TCG 通过；**实机三窗回归（S0-c3）待跑** |
-| **S1** | `spdb.*` boot_cfg 键 + 装配层 `netdev_bring_up(bdf)` + `kshell_v2_spdb_frontend()` 骨架（恒返 nullptr）+ 选择链降级到 SCREEN | TCG 启动不 panic；`kshell.frontend=2` 时落回 SCREEN；`spdb status`-类日志能看到 BDF 解析结果 |
+| **S1** | `spdb.*` boot_cfg 键 + 装配层 `netdev_bring_up(driver)` + `kshell_v2_spdb_frontend()` 骨架（恒返 nullptr）+ 选择链按环境降级（bare→SCREEN / KVM·TCG→SCRIPT） | TCG 启动不 panic；`kshell.frontend=2` 且缺键时落 SCRIPT；真机同条件落 SCREEN |
 | **S2** | 单槽接收（`spdb_rx_slot`，含 `spdb_parse`）+ hello 双向协商（SUT 发起、tester 回同型帧）+ 宿主工具 `Tools/spdb-kshell`（只做握手） | 实机：SUT 打 `hello`，工具校验版本后回 `hello`，SUT 进命令循环；版本不一致时 tester 报错、SUT 落回 SCREEN |
-| **S3** | cmd → run_begin → log*（打包 + 双缓冲）→ run_end 最小闭环；留存环 + `log_nack` 重传；busy 补发 | 网线发 `meminfo`，拿回完整日志 + `run_end`；忙时第二条 cmd 被丢并回 busy |
+| **S3** | cmd → run_begin → log*（打包 + 双缓冲）→ run_end 最小闭环；busy 补发 | 网线发 `meminfo`，拿回完整日志 + `run_end`；忙时第二条 cmd 被丢并回 busy |
 | **S4** | confirm + bye + 降级/超时 | 危险命令走确认；`exit` 后 tester 收到 `bye` |
 | **S5** | 拆脚手架：删 `rx_d1/rx_d2/rx_slot`、`spdb-tester` 测试流；删 `spdb_rx` 深槽环（生产只剩单槽）；memdump 协议作废清单 | 命令面只剩生产接口 |
 
@@ -806,42 +805,31 @@ S0 已把「持续 RX」这件事交给驱动：前端只需要注册 sink，不
 
 ## 13. 待拍板 / 未验证
 
-1. **装配层入口的形状**：`net::device* netdev_bring_up(const bdf&)` 由谁实现？
-   - 候选 a：放在 `src/net/` 的设备装配模块，内部 `#include` 两个驱动头，
-     逐个试（先 r8169 再 e1000e）；
-   - 候选 b：各驱动各出一个 `xxx_try_online(bdf)`，装配层只做顺序调用；
-   - 候选 c：boot 阶段更早就把网卡拉起来，前端只取指针（`netdev_find(bdf)`）。
-   我倾向 a：前端与 `src/net/spdb/` 都不 include 驱动头，唯一知道驱动的地方
-   集中在一处。
+1. **装配层放哪**：`netdev_bring_up(driver)` 由 `src/net/` 的设备装配模块
+   实现（内部 `#include` 两个驱动头，前端与 `src/net/spdb/` 不 include 驱动）。
+   更细的取舍：r8169 的固件查找（资产表 + initramfs）放在装配层还是让
+   `r8169_device_v1_t` 自己拿？驱动契约是「只收已定位的 blob」，所以只能
+   在装配层做。附带问题：装配层要不要把 `online` 的耗时/失败原因也落一份
+   可读日志（前端只看到 nullptr）。
 2. **S0-c3 实机回归**：`rx_d1/rx_d2` 三窗是否与 RX3 完全一致（判据不变），
    以及 `rx_ok ≈ sink_delivered + Σunhandled + 帧级丢弃` 恒等式是否成立。
-3. **TX 输出策略**：每条日志 `tx_wait_on`（简单、保证顺序）还是整片批量
-   提交后一次等待（快、要管环满与缓冲复用）？v1 建议逐帧等待，S3 先用
-   最简单的形状。
-4. **`Tools/spdb-kshell` 的形态**：C++（复用 `spdb_frame_common.h`）还是 Python
+3. **`Tools/spdb-kshell` 的形态**：C++（复用 `spdb_frame_common.h`）还是 Python
    （快，但要复制常量）？建议 C++，与 `spdb-tester` 同目录风格。
-5. **memdump 作废的实际动作**：删除 `src/include/abi/spdb_memdump.h` 与
+4. **memdump 作废的实际动作**：删除 `src/include/abi/spdb_memdump.h` 与
    宿主 server，还是只标记 deprecated？删除范围需要单独确认。
-6. **前端错误可见性**：SPDB_NET 生效时按 §10 不落 kout。工厂失败/握手失败
+5. **前端错误可见性**：SPDB_NET 生效时按 §10 不落 kout。工厂失败/握手失败
    这一条「为什么落回 SCREEN」要不要破例打一行到 kout（GOP/串口）？
    不打则现场无痕，打则违反「不落 kout」的口径 —— 需要一个明确取舍。
-7. **单槽模块的落点**：新建 `spdb_rx_slot.{h,cpp}`（推荐，D1/D2 槽环原样
+6. **单槽模块的落点**：新建 `spdb_rx_slot.{h,cpp}`（推荐，D1/D2 槽环原样
    保留到 S5），还是把 `spdb_rx` 改造成「单槽生产路径 + 深环测量路径」两种
    模式？前者改动面小、删除干净；后者少一个文件但两种语义挤在一起。
-8. **busy 帧是否足够**：`dropped` + `last_status` 两字段够不够 tester 把
+7. **busy 帧是否足够**：`dropped` + `last_status` 两字段够不够 tester 把
    「忙时被丢的那条」和「刚完成的 run」分开？还是要在 tester 侧约定
    「收到 busy 一律重发、不推进命令流」就够了（v1 建议后者，字段只做诊断）？
-9. **日志留存深度与重传参数**：`spdb.log_retx_depth`（默认 16 帧 ≈
-   144 KiB）、`spdb.log_grace_ms`（默认 30）、tester 重试上限（建议 3）。
-   深度越大越能兜住乱序/突发丢包，代价是内存与「多久以后才淘汰」。
-10. **run_end 与重传的先后**：run_end 定义为「本轮最后一条**首发**帧」，
-   本轮的日志重传帧允许在它之后出现、到下一轮 run_begin 为止。如果要求
-   run_end 是最严格的「最后一条 TX」，就必须先等 tester 的确认（引入
-   ACK），属于更大的改动——v1 选前者。
-11. **序号复位与溢出**：握手成功后 `seq` 从 1 起；u32 回绕（>40 亿轮）
+8. **序号复位与溢出**：握手成功后 `seq` 从 1 起；u32 回绕（>40 亿轮）
    v1 认为到不了，不特判。若将来要长期挂机，再决定是否按 64 位或按
    握手重置——不改帧宽度的做法是「tester 只要求严格递增，不要求连续」。
-12. **`expect` 是否允许中途换类型**：`confirm` 在执行中把 expect 从 `{}`
+9. **`expect` 是否允许中途换类型**：`confirm` 在执行中把 expect 从 `{}`
    改成 `{confirm_rsp}`。这条路径要不要限制成「只有 cmd_in_flight 时才允许
    设置」？不加限制的话，任何线程都能改期待，属于误用面；加限制则
    hello（握手期没有 cmd_in_flight）需要另一个入口。
