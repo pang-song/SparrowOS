@@ -413,10 +413,26 @@ Q3 tally 必读 · Q4 64 B 跑但接受丢帧 · Q5 `rx` 命令 D2 后删除（R
 |---|---|---|
 | RX0 | ✅ 已落地（`05c0c5b`） | `device_v1_rx.cpp` + `r8169 rx <ms>`；`build_image.sh` 通过；TCG `RESULT=KSHELL REASON=MATCH`（0 PANIC）。**实机 D0 未跑** |
 | RX1a | ✅ 已落地（`c5b3baa`） | `intr_mask_armed_` 单写者 + `intr_mask_lock_`；行为保持；TCG 绿 |
-| RX1b | ✅ 已落地（`d2fa353`） | `rx_arm/rx_disarm` + 槽环 + ISR `rx_drain` + `r8169 rx_d1`；TCG 绿；**实机 E1–E5 未跑** |
+| RX1b | ✅ 已落地（`d2fa353`） | `rx_arm/rx_disarm` + 槽环 + ISR `rx_drain` + `r8169 rx_d1`；TCG 绿；**实机 E1 三窗通过（2026-12-02，见下）** |
 | RX2 | ✅ 已落地 | `rx_slot_wait`（`block_if_equal_slot` 单槽）+ ISR 唤醒 + `r8169 rx_d2` + `r8169 rx_slot`；TCG 绿 |
 | RX3 | ⬜ | 实机 D2 压测（9K / 1.5K / 64B，linger） |
 | RX4 | ⬜ | 删 `r8169 rx`（D0 工具） |
+
+**D1 实机结论（2026-12-02，`3793cec` 之后）**：同样的三窗脚本（1514×1000 连跑两次
++ 9014×1000）三窗全绿，`received=1000/1000`、`elapsed` 44/43/100 ms、`overflow=0`
+`rxerr=0`、`rx_ok = enqueued + cls_dropped`。
+
+此前「1514 时好时坏、9014 基本能过」**不是尺寸相关**：每窗都走 `offline`+`online`，
+旧 `online` 在 BMSR 见 link 后数毫秒即返回，窗口落在链路仍在重协商的 ~3 s 内，
+L2 裸帧无重传即整窗丢光。加 `phy_wait_link_stable()`（链路连续稳定 3 s 才进
+`tx_ready`，见 `Docs/r8169/tx_link_stability_draft.md`、
+`Docs/Drivers/v1_link_binding_declaration.md`）后同一实验全过。
+
+观察待查：首次 online `settle_ms=7035`（= 3 s 窗口用满后清零重来过）但
+`link_evt=0/0` —— 翻转由稳定等待的轮询发现，`LinkChg` 中断分支没计到。
+v1 剪枝下不影响正确性，但「ISR 翻转计数」暂不能当唯一凭据。
+
+机器事实与原始日志：`real_mechain_test/logs/20261202-1830_lpvice_rx_d1_settle.md`。
 
 ---
 
