@@ -21,6 +21,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
@@ -70,6 +71,18 @@ public:
         sll.sll_ifindex  = ifindex_;
         if (::bind(fd_, reinterpret_cast<sockaddr*>(&sll), sizeof sll) != 0) {
             *err = "bind(" + iface_ + "): " + strerror(errno);
+            close();
+            return false;
+        }
+
+        // **必须非阻塞**：daemon 的 `poll_link()` 会一直 recv 到「没有帧」为止，
+        // `recv_frame()` 用 EAGAIN → 0 表达这一状态。阻塞 fd 会让 daemon 在
+        // 收完 hello 后永久卡在 recv 里，`accept`/IPC 全部停摆。
+        // QEMU 的 socket 后端本来就设了 O_NONBLOCK，所以 E2E 没暴露；
+        // 实机 iface: 路径必现（2026-12-03 实机首次点火）。
+        const int fl = ::fcntl(fd_, F_GETFL, 0);
+        if (fl < 0 || ::fcntl(fd_, F_SETFL, fl | O_NONBLOCK) < 0) {
+            *err = std::string("fcntl(O_NONBLOCK): ") + strerror(errno);
             close();
             return false;
         }
