@@ -62,6 +62,13 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     // 0 = 不等待（只在取行时看一眼 pending，立刻走）。见 kshell.script.job_wait_ms。
     { "kshell.script.job_wait_ms",   BOOT_CFG_VAL_U64, BOOT_CFG_OWNER_KERNEL },
     { "kshell.script.finish",        BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
+    // ── kshell_v2 SPDB_NET 前端（以太网 SpDB kshell 流；见 Docs/kshell_v2/）──
+    // 三键互锁：kshell.frontend=2 + 合法驱动名 + 合法 tester MAC，缺一即工厂失败。
+    // 默认空串 / 5 次 / 1000 ms；机器相关值只写在 real_mechain_test 的 machine.json。
+    { "spdb.nic.driver",             BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
+    { "spdb.tester.mac",             BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
+    { "spdb.handshake_retries",      BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
+    { "spdb.handshake_timeout_ms",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "require.i8042",   BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_KERNEL },
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "pt.ring_shift",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
@@ -93,7 +100,9 @@ inline const boot_cfg_key_spec* boot_cfg_spec_find(const char* key, uint16_t len
 }
 
 // RavenFS volume UUID 的规范文本形态：8-4-4-4-12 = 36 字符（+ NUL）。
+// 普通有界文本键（驱动名 / MAC）复用同一宽度：36 字符足够装下两者。
 constexpr uint32_t BOOT_CFG_UUID_STR_MAX = 36;
+constexpr uint32_t BOOT_CFG_TEXT_STR_MAX = 36;
 // initramfs 内文件路径（如 "/firmware/rtl8168h-2.fw"）的上限（+ NUL）。
 constexpr uint32_t BOOT_CFG_PATH_STR_MAX = 96;
 
@@ -167,6 +176,15 @@ struct boot_cfg_t {
     char        panic_dump_target_uuid[BOOT_CFG_UUID_STR_MAX + 1];
     // pt.ring_shift：每处理器 PT 环大小 = 128 KiB << pt_ring_shift（0..16）
     uint8_t     pt_ring_shift;
+    // ── kshell_v2 SPDB_NET 前端（以太网 SpDB kshell 流）──
+    // 字符串键只做「有界文本」保存；MAC / 驱动名的语义校验在前端工厂里做
+    // （空串或非法值 = 工厂失败，不在这里猜默认）。MAC 文本形如
+    // "xx:xx:xx:xx:xx:xx"（17 字符 + NUL，远小于 TEXT 上限）。
+    char        spdb_nic_driver[BOOT_CFG_TEXT_STR_MAX + 1];
+    char        spdb_tester_mac[BOOT_CFG_TEXT_STR_MAX + 1];
+    // hello 重试次数 × 每次等待上限（ms）。0 次重试 = 只发一轮。
+    uint32_t    spdb_handshake_retries;
+    uint32_t    spdb_handshake_timeout_ms;
     // uint8_t fpa_strategy; // 保留（未接线）
 };
 
@@ -202,6 +220,11 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     .panic_dump_mode = 0,   // 默认不转储：落盘是重操作，必须显式开启
     .panic_dump_target_uuid = { 0 },
     .pt_ring_shift = 0,
+    // SPDB_NET：默认空驱动名 / 空 MAC = 三键不成立 → 工厂失败 → 选择链降级。
+    .spdb_nic_driver = { 0 },
+    .spdb_tester_mac = { 0 },
+    .spdb_handshake_retries = 5,
+    .spdb_handshake_timeout_ms = 1000,
 };
 
 // 解析统计：摸黑阶段不打印，先落在这里；boot_cfg_report() 输出子系统就绪后补打。

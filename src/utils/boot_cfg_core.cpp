@@ -96,6 +96,32 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
         return true;
     }
 
+    // ── kernel 世界：kshell_v2 SPDB_NET 前端 ──
+    // 这里只保存有界文本；驱动名 / MAC 的语义校验（是否为空、是否合法）
+    // 归前端工厂，缺键或非法值一律让工厂失败，不在解析层猜默认。
+    if (text_cfg_key_is(e, "spdb.nic.driver")) {
+        if (e->val_len > BOOT_CFG_TEXT_STR_MAX) return false;
+        copy_text(out->spdb_nic_driver, e);
+        return true;
+    }
+    if (text_cfg_key_is(e, "spdb.tester.mac")) {
+        if (e->val_len > BOOT_CFG_TEXT_STR_MAX) return false;
+        copy_text(out->spdb_tester_mac, e);
+        return true;
+    }
+    if (text_cfg_key_is(e, "spdb.handshake_retries")) {
+        // 0 = 只发一轮；上限 100 防止一次启动里把 shell 挂太久。
+        if (!text_cfg_u64(e, &u) || u > 100) return false;
+        out->spdb_handshake_retries = (uint32_t)u;
+        return true;
+    }
+    if (text_cfg_key_is(e, "spdb.handshake_timeout_ms")) {
+        // 每次等待上限 1..60000 ms（与其它有界等待同口径，不挂死）。
+        if (!text_cfg_u64(e, &u) || u == 0 || u > 60000) return false;
+        out->spdb_handshake_timeout_ms = (uint32_t)u;
+        return true;
+    }
+
     // ── kernel 世界：kshell_v2 SCRIPT 前端 ──
     // 端口 token = 显式字符串、单选。未知 token 一律返回 false → 保持编译期默认
     // （echo/review 的默认是 NONE、finish 的默认是 RESET）并计 invalid。

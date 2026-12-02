@@ -18,6 +18,7 @@
 
 #include "log/printk.h"
 #include "memory/kpoolmemmgr.h"                  // placement new
+#include "net/netdev_bringup.h"                  // netdev::claimed / release
 
 namespace e1000e_shell {
 
@@ -75,6 +76,13 @@ KURD_t online_body(void*)
 /// 作业体只调 `probe()`，不新建、不销毁对象 —— 否则 status 会踩到已析构的对象。
 KURD_t do_online(const line_t* line, exec_log_slice& out)
 {
+    // SPDB 前端已经占用本驱动实例：不允许 kshell 命令重新 probe 同一张卡
+    // （两个对象扫同一 BDF 会互相拆环）。offline 同理，见下。
+    if (netdev::claimed("e1000e")) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] online: device is claimed by the kshell net frontend\n");
+        return fail();
+    }
     if (refuse_if_job_busy(out, "online"))
         return fail();
 
@@ -180,6 +188,11 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
 
 KURD_t do_offline(exec_log_slice& out)
 {
+    if (netdev::claimed("e1000e")) {
+        out.print(klog::level::ERROR,
+                  "[e1000e] offline: device is claimed by the kshell net frontend\n");
+        return fail();
+    }
     // offline 保持**同步**：它只含 ≤20 ms 的有界等待（offline 内部的 drain），
     // 而且它是恢复路径 —— 作业 pending 时不能抢硬件，只能 BUSY。
     if (refuse_if_job_busy(out, "offline"))

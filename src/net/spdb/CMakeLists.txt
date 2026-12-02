@@ -5,6 +5,12 @@
 
 set(spdb_net_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/spdb_rx.cpp
+    # 生产接收：单槽「期待门」（S2/S3）；D1/D2 深槽环留在 spdb_rx.cpp 到 S5。
+    ${CMAKE_CURRENT_SOURCE_DIR}/spdb_rx_slot.cpp
+    # 以太网 kshell 前端工厂（S1–S3）。
+    ${CMAKE_CURRENT_SOURCE_DIR}/spdb_frontend.cpp
+    # 装配层：唯一同时认识 e1000e / r8169 的网络侧 TU（前端只看 net::device）。
+    ${CMAKE_CURRENT_SOURCE_DIR}/../netdev_bringup.cpp
 )
 
 add_library(spdb_net_module OBJECT ${spdb_net_SOURCE})

@@ -34,6 +34,7 @@
 #include "memory/FreePagesAllocator.h"                // TX 冒烟缓冲
 #include "memory/kpoolmemmgr.h"                       // placement new
 #include "memory/main_phyaddr_access_window.h"        // PHYACC_VA
+#include "net/netdev_bringup.h"                        // netdev::claimed / release
 #include "shell/kshell_commands.h"                    // line_t / token_t
 #include "shell/kshell_v2.h"                          // kshell_v2_cmd_t
 
@@ -324,6 +325,12 @@ void print_status(r8169_v1& dev, exec_log_slice& out)
 
 KURD_t do_online(const line_t& line, exec_log_slice& out)
 {
+    // SPDB 前端已经占用本驱动实例：不允许 kshell 命令重新 online 同一张卡。
+    if (netdev::claimed("r8169")) {
+        out.print(klog::level::ERROR,
+                  "[r8169] online: device is claimed by the kshell net frontend\n");
+        return fail_now();
+    }
     if (line.token_count < 3) {
         out.print(klog::level::ERROR,
                   "[r8169] usage: r8169 online <BDF> [initramfs_pa]\n");
@@ -368,6 +375,11 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
 
 KURD_t do_offline(exec_log_slice& out)
 {
+    if (netdev::claimed("r8169")) {
+        out.print(klog::level::ERROR,
+                  "[r8169] offline: device is claimed by the kshell net frontend\n");
+        return fail_now();
+    }
     if (refuse_if_job_busy(out, "offline"))
         return fail_now();
     if (g_dev == nullptr) {
