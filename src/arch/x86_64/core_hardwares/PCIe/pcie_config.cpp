@@ -11,7 +11,9 @@
  *   · 读为主；写入口按用途分家，禁止互相借用：
  *       `write32`     —— 只给 BAR 大小探测（`lspci -B` 显式确认分支）；
  *       `write16`     —— 只给 Command 与 MSI/MSI-X Message Control 的
- *                        Enable/FunctionMask 开关；
+ *                        Enable/FunctionMask 开关，以及 PCIe Device Control
+ *                        的 MaxReadReq[14:12]（2026-12-02 设计方拍板：
+ *                        `pcie_set_readrq(4096)` 的性能对齐）；
  *       `write_msi32/16` —— 只给已解析出的 MSI 能力结构体里的
  *                        Message Address / Data（及 per-vector Mask），
  *                        调用前必须已静默投递；

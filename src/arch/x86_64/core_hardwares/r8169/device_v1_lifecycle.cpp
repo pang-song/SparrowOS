@@ -523,6 +523,73 @@ loc_code_t r8169_device_v1_t::hw_init_8168g()
 }
 
 // ════════════════════════════════════════════════════════════════
+// raise_max_read_req — Linux `pcie_set_readrq(4096)`
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * 把 PCIe Device Control 的 MaxReadReq 抬到 4096 B。
+ *
+ * 依据：Linux `rtl_jumbo_config()`（r8169_main.c:2627）尾部
+ *   `if (pci_is_pcie(tp->pci_dev) && tp->supports_gmii)
+ *        pcie_set_readrq(tp->pci_dev, readrq);`
+ * 其中 `readrq` 默认 **4096**，只有 `jumbo && VER_17..26` 才降到 512。
+ * 这段在 `if (jumbo)` **之外**，所以 r8169 每次 hw_start 都无条件抬高它，
+ * 与 MTU 无关。
+ *
+ * 为什么对 9K 特别重要：MRRS 是 NIC 的 **DMA 读请求大小**。一帧 9014 B
+ * 在 MRRS=512 时要拆 18 个读请求，4096 只要 3 个；1514 B 两种设置几乎
+ * 没差。实机测到「9K 亏 21%、1.5K 只亏 7%」的形状与此吻合。
+ *
+ * 失败不致命：Linux 也忽略 `pcie_set_readrq()` 的返回值。这是性能提示，
+ * 不是正确性前提；读回不一致只记 WARNING。
+ */
+void r8169_device_v1_t::raise_max_read_req()
+{
+    // PCI_CAP_ID_EXP = 0x10；DevCtl 在能力结构 +0x08（16 位）。
+    constexpr uint8_t kPcieCapId = 0x10u;
+    constexpr uint16_t kDevCtlOff = 0x08u;
+    constexpr uint16_t kMrrsShift = 12u;
+    constexpr uint16_t kMrrs4096  = 5u;    // 编码 5 = 4096 B
+
+    const uint8_t cap = find_capability(kPcieCapId);
+    if (cap == 0u) {
+        log_line(klog::level::WARNING,
+                 "pcie: no PCIe capability; skip MaxReadReq raise");
+        return;
+    }
+
+    const uint16_t off = static_cast<uint16_t>(cap + kDevCtlOff);
+    const uint16_t before = pcie_cfg::read16(bdf_, off);
+    const uint16_t want = static_cast<uint16_t>(
+        (before & ~(0x7u << kMrrsShift)) | (kMrrs4096 << kMrrsShift));
+
+    if (want != before &&
+        !pcie_cfg::write16(bdf_, off, want)) {
+        log_line(klog::level::WARNING,
+                 "pcie: DevCtl write failed (off=0x%02x want=0x%04x)",
+                 static_cast<unsigned>(off), static_cast<unsigned>(want));
+        return;
+    }
+
+    const uint16_t after = pcie_cfg::read16(bdf_, off);
+    // MRRS[14:12] 与 MaxPayload[7:5] 的编码都是 128 B << n。
+    const uint32_t mrrs_b = 128u << ((after >> kMrrsShift) & 0x7u);
+    const uint32_t mps_b  = 128u << ((after >> 5) & 0x7u);
+    log_line(klog::level::INFO,
+             "pcie: DevCtl 0x%04x -> 0x%04x (MaxReadReq=%lu B, MaxPayload=%lu B)",
+             static_cast<unsigned>(before), static_cast<unsigned>(after),
+             static_cast<unsigned long>(mrrs_b),
+             static_cast<unsigned long>(mps_b));
+
+    if (after != want) {
+        log_line(klog::level::WARNING,
+                 "pcie: MaxReadReq readback mismatch (want 0x%04x got 0x%04x) "
+                 "— DMA 读请求仍按硬件实际值生效",
+                 static_cast<unsigned>(want), static_cast<unsigned>(after));
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
 // online — 生命周期编排（本跳只负责“到 quiesced 为止”的硬顺序）
 // ════════════════════════════════════════════════════════════════
 
@@ -583,6 +650,10 @@ loc_code_t r8169_device_v1_t::online(const r8169_blob_desc* fw)
             return SRC_LOC();
         }
     }
+
+    // ③''' Linux `pcie_set_readrq(4096)`：DMA 读请求大小。必须在 BusMaster
+    //       之后（设备已获准发起 DMA）才能生效；失败只记日志，不停链路。
+    raise_max_read_req();
 
     // ③'' B3：8168g 系 probe 期 MCU/link-list 握手（Linux rtl_hw_initialize，
     //      位置在第一次复位之前）。失败即停，不带着半初始化状态继续。

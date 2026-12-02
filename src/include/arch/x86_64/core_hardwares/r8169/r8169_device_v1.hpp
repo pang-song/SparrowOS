@@ -514,6 +514,12 @@ private:
     /// 0xe8de 两次握手 + 等 link-list share FIFO ready）。online() 调用。
     loc_code_t hw_init_8168g();
 
+    /// Linux `pcie_set_readrq(4096)`：把 PCIe Device Control 的 MaxReadReq
+    /// 抬到 4096 B。`rtl_jumbo_config()` 里**无条件**做这一步（readrq 默认
+    /// 4096，只有 VER_17..26 的 jumbo 才降到 512），与 MTU 无关。失败不致命
+    /// （性能提示，不是正确性前提），只记日志。online() 在 BusMaster 之后调用。
+    void raise_max_read_req();
+
     /// → tx_ready 的最后一步：MSI-X only 的中断面。
     loc_code_t isr_setup();
     void       isr_teardown();
@@ -553,6 +559,13 @@ private:
     /// Linux `r8168_mac_ocp_modify`：读-改-写（mask 清位、set 置位）。
     bool mac_ocp_modify(uint32_t reg, uint16_t mask, uint16_t set);
 
+    /// Linux `phy_modify_paged`：页内 `reg` 读-改-写（`mask` 清位、`set` 置位）。
+    bool gphy_modify_paged(uint32_t page, uint32_t reg, uint16_t mask,
+                           uint16_t set);
+    /// Linux `r8168g_phy_param`：页 0x0a43 的 0x13/0x14 间接窗口，对内部
+    /// 参数 `parm` 读-改-写（固件用的是同一个窗口）。
+    bool gphy_param(uint16_t parm, uint16_t mask, uint16_t set);
+
     // ── ERI（ExGMAC 扩展空间）/ EPHY 窗口（B 组配置对齐 Linux）────
     /// Linux `rtl_eri_write`：ERIDR=val → ERIAR=WRITE|mask|addr → 等 FLAG 清。
     bool eri_write(uint32_t addr, uint32_t mask, uint32_t val);
@@ -571,6 +584,15 @@ private:
 
     /// 固件 blob 的格式校验 + opcode 播放（无文件系统依赖）。
     bool play_firmware(const r8169_blob_desc& fw);
+
+    /// Linux `rtl8168h_2_get_adc_bias_ioffset`：经 MAC OCP 0xdd02/0xdd00
+    /// 读回 ADC bias 标定值。返回 false = 通道读失败（调用方跳过写入）。
+    bool adc_bias_ioffset(uint16_t* out);
+
+    /// Linux `rtl8168h_2_hw_phy_config` 在固件播放之后的 9 条 PHY 补丁
+    /// （CHIN EST / R-tune / 10M / ADC bias / rlen / PFM / 10M PLL / ALDPS /
+    /// EEE）。顺序与参考驱动逐条对应，不合并。
+    loc_code_t phy_config_8168h_tail();
 
     /// PHY 软复位 → 写通告 → 重启自协商 → 有界等链路。
     loc_code_t phy_reset_and_autoneg(uint32_t link_timeout_ms,

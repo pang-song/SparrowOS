@@ -152,6 +152,190 @@ bool r8169_device_v1_t::mac_ocp_modify(uint32_t reg, uint16_t mask, uint16_t set
     return mac_ocp_write(reg, static_cast<uint16_t>((v & ~mask) | set));
 }
 
+// ── 分页 PHY 读-改-写 / 内部参数窗口 ─────────────────────────────
+// Linux `phy_modify_paged` 与 `r8168g_phy_param` 的等价物。两者都落在
+// GPHY_OCP 的 16 位地址空间里，不需要维护“当前页”状态：本驱动一律传
+// 完整页地址（`paged_phy_addr(page, reg)`），页选择寄存器只由固件播放器
+// 当作内部状态吸收。
+
+bool r8169_device_v1_t::gphy_modify_paged(uint32_t page, uint32_t reg,
+                                          uint16_t mask, uint16_t set)
+{
+    const uint32_t addr = phyabi::paged_phy_addr(page, reg);
+    uint16_t v = 0;
+    if (!gphy_ocp_read(addr, &v))
+        return false;
+    return gphy_ocp_write(addr, static_cast<uint16_t>((v & ~mask) | set));
+}
+
+/**
+ * Linux `r8168g_phy_param(parm, mask, val)`：
+ *   phy_select_page(0x0a43); __phy_write(0x13, parm);
+ *   __phy_modify(0x14, mask, val); phy_restore_page();
+ *
+ * 即“先往页 0x0a43 的 0x13 写内部参数地址，再对 0x14 做读-改-写”。
+ * 固件播放器走的是同一个窗口（只是它用绝对地址），所以顺序上必须
+ * 在固件之后执行 —— 否则会被固件里的写入覆盖。
+ */
+bool r8169_device_v1_t::gphy_param(uint16_t parm, uint16_t mask, uint16_t set)
+{
+    constexpr uint32_t kPage = 0x0a43u;
+    if (!gphy_ocp_write(phyabi::paged_phy_addr(kPage, 0x13u), parm))
+        return false;
+    return gphy_modify_paged(kPage, 0x14u, mask, set);
+}
+
+/**
+ * Linux `rtl8168h_2_get_adc_bias_ioffset()`（r8169_main.c:2516）：
+ *   mac_ocp_write(0xdd02, 0x807d); data1 = mac_ocp_read(0xdd02);
+ *   data2 = mac_ocp_read(0xdd00);
+ *   ioffset = ((data2 >> 1) & 0x7ff8) | (data2 & 0x0007);
+ *   if (data1 & BIT(7)) ioffset |= BIT(15);
+ *
+ * 单位与物理含义未公开；照抄参考驱动的位拼法即可，不做“解释”。
+ */
+bool r8169_device_v1_t::adc_bias_ioffset(uint16_t* out)
+{
+    if (out == nullptr)
+        return false;
+    if (!mac_ocp_write(0xdd02u, 0x807du))
+        return false;
+    uint16_t data1 = 0;
+    uint16_t data2 = 0;
+    if (!mac_ocp_read(0xdd02u, &data1))
+        return false;
+    if (!mac_ocp_read(0xdd00u, &data2))
+        return false;
+
+    uint16_t ioffset = static_cast<uint16_t>(((data2 >> 1) & 0x7ff8u) |
+                                             (data2 & 0x0007u));
+    if ((data1 & (1u << 7)) != 0)
+        ioffset = static_cast<uint16_t>(ioffset | (1u << 15));
+    *out = ioffset;
+    return true;
+}
+
+/**
+ * Linux `rtl8168h_2_hw_phy_config()` 在 `r8169_apply_firmware()` 之后的
+ * **9 条**代码级补丁（VER_46/VER_48 共用）。逐条对应、不合并：
+ *
+ *   ① r8168g_phy_param(0x808a, 0x003f, 0x000a)   CHIN EST 参数（信道估计）
+ *   ② r8168g_phy_param(0x0811, 0, 0x0800)        开 R-tune / PGA-retune
+ *   ③ phy_modify_paged(0x0a42, 0x16, 0, BIT(1))  R-tune 配套
+ *   ④ phy_modify_paged(0x0a44, 0x11, 0, BIT(11)) 使能 GPHY 10M
+ *   ⑤ adc_bias_ioffset() → phy_write_paged(0x0bcf, 0x16)   ADC bias 校准
+ *   ⑥ rlen → phy_write_paged(0x0bcd, 0x17)       TX LPF 拐点频率
+ *   ⑦ phy_modify_paged(0x0a44, 0x11, BIT(7), 0)  关 PHY PFM 模式
+ *   ⑧ phy_modify_paged(0x0a43, 0x10, BIT(0), 0)  关 10M PLL off
+ *   ⑨ phy_modify_paged(0x0a43, 0x10, BIT(2), 0)  关 ALDPS（链路断开省电）
+ *   ⑩ rtl8168g_config_eee_phy()                  关 EEE
+ *
+ * 固件 blob 本身只写内部参数 a000..a01a / b820.. 等地址（0x13/0x14 窗口），
+ * 不含上述任何一条 —— 2026-12-02 解码 `rtl8168h-2.fw`（976 B / 211 action）
+ * 逐条核对过，所以这 9 条是纯粹的缺口，不是与固件重复。
+ *
+ * 失败策略：①②③④⑥⑦⑧⑨⑩ 是参考驱动的必备写入，失败即中止 bring-up；
+ * ⑤ 依赖 MAC OCP 标定值，读不到时跳过并留 WARNING（不写垃圾值）。
+ */
+loc_code_t r8169_device_v1_t::phy_config_8168h_tail()
+{
+    // ① CHIN EST 参数更新
+    if (!gphy_param(0x808au, 0x003fu, 0x000au)) {
+        log_line(klog::level::ERROR, "phy: 0x808a CHIN EST write failed");
+        return SRC_LOC();
+    }
+
+    // ② 开 R-tune & PGA-retune
+    if (!gphy_param(0x0811u, 0x0000u, 0x0800u)) {
+        log_line(klog::level::ERROR, "phy: 0x0811 R-tune enable failed");
+        return SRC_LOC();
+    }
+
+    // ③ R-tune 配套
+    if (!gphy_modify_paged(0x0a42u, 0x16u, 0x0000u, 0x0002u)) {
+        log_line(klog::level::ERROR, "phy: 0x0a42/0x16 R-tune pair failed");
+        return SRC_LOC();
+    }
+
+    // ④ 使能 GPHY 10M
+    if (!gphy_modify_paged(0x0a44u, 0x11u, 0x0000u,
+                           static_cast<uint16_t>(1u << 11))) {
+        log_line(klog::level::ERROR, "phy: 0x0a44/0x11 10M enable failed");
+        return SRC_LOC();
+    }
+
+    // ⑤ ADC bias 校准（先读 MAC OCP 的标定值，再写 PHY）
+    {
+        uint16_t ioffset = 0xFFFFu;
+        if (adc_bias_ioffset(&ioffset) && ioffset != 0xFFFFu) {
+            if (!gphy_ocp_write(phyabi::paged_phy_addr(0x0bcfu, 0x16u),
+                                ioffset)) {
+                log_line(klog::level::ERROR,
+                         "phy: 0x0bcf/0x16 adc bias write failed (0x%04x)",
+                         static_cast<unsigned>(ioffset));
+                return SRC_LOC();
+            }
+            log_line(klog::level::INFO,
+                     "phy: adc bias ioffset=0x%04x",
+                     static_cast<unsigned>(ioffset));
+        } else {
+            log_line(klog::level::WARNING,
+                     "phy: adc bias readback failed (mac ocp 0xdd02/0xdd00); "
+                     "skip 0x0bcf/0x16");
+        }
+    }
+
+    // ⑥ rlen（TX LPF 拐点频率）：由 0x0bcd/0x16 低 4 位算，写 0x0bcd/0x17
+    {
+        uint16_t rd = 0;
+        if (!gphy_ocp_read(phyabi::paged_phy_addr(0x0bcd, 0x16), &rd)) {
+            log_line(klog::level::ERROR, "phy: rlen source read failed");
+            return SRC_LOC();
+        }
+        const uint16_t nib = static_cast<uint16_t>(rd & 0x000fu);
+        const uint16_t rlen = (nib > 3u) ? static_cast<uint16_t>(nib - 3u) : 0u;
+        const uint16_t packed = static_cast<uint16_t>(
+            rlen | static_cast<uint16_t>(rlen << 4) |
+            static_cast<uint16_t>(rlen << 8) |
+            static_cast<uint16_t>(rlen << 12));
+        if (!gphy_ocp_write(phyabi::paged_phy_addr(0x0bcd, 0x17), packed)) {
+            log_line(klog::level::ERROR, "phy: rlen write failed");
+            return SRC_LOC();
+        }
+        log_line(klog::level::INFO,
+                 "phy: rlen=0x%04x (low nibble 0x%x of 0x0bcd/0x16)",
+                 static_cast<unsigned>(packed), static_cast<unsigned>(nib));
+    }
+
+    // ⑦ 关 PHY PFM 模式（电源）
+    if (!gphy_modify_paged(0x0a44u, 0x11u, static_cast<uint16_t>(1u << 7), 0u)) {
+        log_line(klog::level::ERROR, "phy: 0x0a44/0x11 PFM disable failed");
+        return SRC_LOC();
+    }
+
+    // ⑧ 关 10M PLL off（电源）
+    if (!gphy_modify_paged(0x0a43u, 0x10u, static_cast<uint16_t>(1u << 0), 0u)) {
+        log_line(klog::level::ERROR, "phy: 0x0a43/0x10 10M PLL failed");
+        return SRC_LOC();
+    }
+
+    // ⑨ ALDPS（链路断开省电，rtl8168g_disable_aldps）
+    if (!gphy_modify_paged(0x0a43u, 0x10u, static_cast<uint16_t>(1u << 2), 0u)) {
+        log_line(klog::level::ERROR, "phy: 0x0a43/0x10 ALDPS disable failed");
+        return SRC_LOC();
+    }
+
+    // ⑩ 关 EEE（rtl8168g_config_eee_phy：页 0x0a43 reg 0x11 清 bit4）
+    if (!gphy_modify_paged(0x0a43u, 0x11u, static_cast<uint16_t>(1u << 4), 0u)) {
+        log_line(klog::level::ERROR, "phy: 0x0a43/0x11 EEE disable failed");
+        return SRC_LOC();
+    }
+
+    log_line(klog::level::INFO,
+             "phy: 8168h_2 config tail applied (9 params + eee)");
+    return 0;
+}
+
 // ── ERI（ExGMAC 扩展空间）────────────────────────────────────────
 // Linux `_rtl_eri_write/_rtl_eri_read` 的等价物。写：ERIDR 先落值，再写
 // ERIAR（含 WRITE 命令 + byte-enable mask + 地址），硬件完成后自清 FLAG。
@@ -656,20 +840,11 @@ loc_code_t r8169_device_v1_t::phy_bringup(const r8169_blob_desc* fw)
              static_cast<unsigned>(fw->bytes),
              (fw_name_ != nullptr) ? fw_name_ : "(unnamed)");
 
-    // B6：关 EEE —— Linux `rtl8168h_2_hw_phy_config` 的最后一项
-    // （`rtl8168g_config_eee_phy`：page 0x0a43 reg 0x11 清 bit4）。
-    // 固件播放不包含这一条；EEE/LPI 会让 TX 在空闲后进退 LPI，和完成时序
-    // 纠缠。失败不致命（链路能起），但记一条 WARNING。
-    {
-        const uint32_t eee_addr = phyabi::paged_phy_addr(0x0a43u, 0x11u);
-        uint16_t eee = 0;
-        if (gphy_ocp_read(eee_addr, &eee)) {
-            (void)gphy_ocp_write(
-                eee_addr, static_cast<uint16_t>(eee & ~(1u << 4)));
-        } else {
-            log_line(klog::level::WARNING,
-                     "phy: EEE disable readback failed (page 0x0a43 reg 0x11)");
-        }
+    // B6′：Linux `rtl8168h_2_hw_phy_config` 在固件之后的 9 条 PHY 补丁
+    // （含关 EEE）。固件播放不含这些，见 `phy_config_8168h_tail()` 头注。
+    if (phy_config_8168h_tail() != 0) {
+        log_line(klog::level::ERROR, "phy: 8168h_2 config tail failed");
+        return SRC_LOC();
     }
 
     uint32_t waited_ms = 0;

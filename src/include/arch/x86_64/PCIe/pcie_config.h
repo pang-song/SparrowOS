@@ -48,8 +48,13 @@ bool present(const bdf_t& bdf);
  * 路径都不应导入此函数。
  */
 bool write32(const bdf_t& bdf, uint16_t off, uint32_t value);
-/// 16 位写：RMW 两字节。只用于 Command 与 MSI/MSI-X 控制寄存器的
-/// Enable 位开关（驱动 bring-up 的一次性静默），调用方负责保存/恢复。
+/// 16 位写：RMW 两字节。用途是**穷举**的，只有两类：
+///   · Command 与 MSI/MSI-X 控制寄存器的 Enable 位开关（驱动 bring-up 的
+///     一次性静默），调用方负责保存/恢复；
+///   · PCIe Device Control（能力结构 +0x08）的 **MaxReadReq[14:12]**，
+///     2026-12-02 设计方拍板新增：`pcie_set_readrq(4096)` 的性能对齐，
+///     只改读请求大小、不动报告位与 MaxPayload。
+/// 新增用途必须先改这条注释 —— 写入口的边界靠它自证。
 bool write16(const bdf_t& bdf, uint16_t off, uint16_t value);
 
 /**
