@@ -188,6 +188,8 @@ public:
                                         ///< （= 处理窗口内新到的事件，重新 arm 后被补发救回）
         uint64_t doorbell_rekicks;      ///< B7：回收 stall 时的补敲门铃次数
                                         ///< （Linux 8168 erratum：TxPoll 在包太密时会丢）
+        uint64_t rx_irqs;               ///< ISR 命中 RX 原因位的次数（D1）
+        uint64_t rx_wakes;              ///< D2：ISR 从槽环取走等待者的次数
         uint64_t wait_calls;            ///< tx_wait_on 调用次数
         uint64_t wait_blocks;           ///< 真的落槽睡下去的次数
         uint64_t wait_wakeups;          ///< 由 ISR/offline 唤醒返回的次数
@@ -403,6 +405,8 @@ public:
         uint64_t cls_spdb;
         uint64_t cls_other;
         uint64_t cls_vlan_seen;
+        /// 通过帧级校验但不是 SpDB（ARP/IPv4/IPv6/other）：只计数、不入槽。
+        uint64_t cls_dropped;
     };
 
     /// `DTCCR` tally 快照（一次 dump 的绝对值；delta 由调用方做差）。
@@ -500,6 +504,58 @@ public:
 
     /// 本次 `rx_setup()` 以来记录到的取样（`*count_out` ≤ `rx_sample_capacity`）。
     const rx_sample_t* rx_samples(uint32_t* count_out) const;
+
+    // ── D1：ISR 收帧 → 分类 → SpDB 槽环（睡眠轮询消费）─────────────
+    //
+    // 与 D0 的关系：**同一套环、同一套帧级校验**，只是把扫描从「调用线程
+    // 轮询」搬进 ISR，并把通过校验的 0x88B5 帧拷进槽环（`rx_slot_ring_t`）。
+    // `rx_poll()` 保留（D0 对照工具），两条路径共用 `rx_scan()`。
+    //
+    // 槽环是**实验脚手架**（设计方 2026-12-02 口径）：`rx_arm/rx_disarm`
+    // 只由 `r8169 rx_d1` 作业调用，`online/offline` 不收编它。
+
+    /// 槽环上限（深度 / 步长）。深度按伪代码 1024，步长 16 KiB 足够装 9K。
+    static constexpr uint32_t rx_slot_depth_max  = 1024;
+    static constexpr uint32_t rx_slot_stride_max = rx_max_size_reg;
+
+    /// 槽环计数快照（`rx_d1` 报告与 `rx_slot` 诊断共用）。
+    struct rx_slot_stats_t {
+        uint32_t depth;
+        uint32_t stride;
+        uint64_t head;          ///< 生产者（ISR）游标
+        uint64_t tail;          ///< 消费者游标
+        uint64_t enqueued;      ///< 成功进槽
+        uint64_t consumed;      ///< 被消费者取走
+        uint64_t dropped;       ///< 槽满丢最新
+        uint64_t oversize;      ///< 帧长 > stride
+        bool     ready;
+    };
+
+    /**
+     * arm：分配槽环 → `rx_setup()` 建硬件环 → **最后**把 RX 原因位 OR 进
+     * `intr_mask_armed_`（`EN` 之后才开中断；早开只会收到上一任的残留）。
+     *
+     * 槽环逐槽申请（每槽 16 KiB 自身连续即可），失败整体回滚并返回
+     * `SRC_LOC()` —— 不退化、不留半套。
+     */
+    loc_code_t rx_arm(uint32_t depth = rx_slot_depth_max,
+                      uint32_t stride = rx_slot_stride_max);
+
+    /// disarm：先摘 RX 中断（ISR 是唯一异步读者）→ 有界等 in-flight →
+    /// `rx_teardown()`（内部先 dump tally 再停 `CmdRxEnb`）→ 释放槽环。幂等。
+    loc_code_t rx_disarm();
+
+    bool rx_armed() const { return rx_.armed; }
+
+    /// ISR 专用：扫环 → 校验 → 分类 → SpDB 入槽。返回处理的描述符数。
+    /// `woke_out` 在 D2 里由槽环的唤醒路径置 true（D1 恒 false）。
+    uint32_t rx_drain(bool* woke_out = nullptr);
+
+    /// 取一槽（消费者线程）：最多拷 `cap` 字节，`*len_out` 是完整 L2 长度。
+    /// 返回 false = 空环 / 槽环未 ready。
+    bool rx_slot_take(uint8_t* dst, uint32_t cap, uint16_t* len_out);
+
+    rx_slot_stats_t rx_slot_stats() const;
 
     // ── handle 编解码（dump/CI 断言要用，故公开）──────────────────
     static constexpr uint64_t handle_slot_mask = 0x000000000000FFFFull;
@@ -855,14 +911,52 @@ private:
         /// tally dump 的 DMA 目标（一页里用前 64 B；64 B 对齐要求由页对齐覆盖）。
         phyaddr_t                 tally_pa;
         volatile uint8_t*         tally_va;
+
+        bool                      armed;     ///< D1：RX 原因位已进 IntrMask
+
+        /// ── D1 槽环（CPU 内存，单生产者 ISR / 单消费者作业线程）──
+        /// `meta[]` 与 `pa[]` 是定长成员：槽环深度上限 1024，不动态分配
+        /// 元数据；只有缓冲区本身逐槽从 FPA 申请。
+        uint32_t   slot_depth;
+        uint32_t   slot_stride;
+        uint16_t   slot_len[rx_slot_depth_max];
+        phyaddr_t  slot_pa[rx_slot_depth_max];
+        uint64_t   slot_head;
+        uint64_t   slot_tail;
+        uint64_t   slot_enqueued;
+        uint64_t   slot_consumed;
+        uint64_t   slot_dropped;
+        uint64_t   slot_oversize;
+        task*      slot_consumer;    ///< D2 单槽；D1 恒 nullptr
+        bool       slot_ready;
     };
 
+    /// RX 原因位（Linux `rtl_irq_mask` 的 RX 半边）。D0 不 arm；
+    /// D1 的 `rx_arm()` 才把它 OR 进 `intr_mask_armed_`。
+    ///
+    /// `RxOK` 在 `RX128_INT_EN` 下不是「一帧一次」，所以帧数只能数描述符；
+    /// 中断次数只在「证明中断真的在走」时当证据。
+    static constexpr uint16_t rx_intr_mask = static_cast<uint16_t>(
+        r8169_abi::bits::RxOK | r8169_abi::bits::RxErr |
+        r8169_abi::bits::RxOverflow | r8169_abi::bits::RxFIFOOver);
+
     RX_complex_t rx_;
+    /// 保护槽内容 + 游标 + 计数 + consumer（`rx_.slot_*`）。
+    /// ISR 侧 IF=0 直接取；消费者侧用关中断版 guard；叶锁，不与
+    /// `TX_lock` / `intr_mask_lock_` 嵌套。
+    spinlock_cpp_t rx_slot_lock_;
     rx_stats_t   rx_stats_;
     rx_report_t  rx_report_;
 
     rx_sample_t  rx_samples_[rx_sample_capacity];
     uint32_t     rx_sample_count_;
+
+    /// 扫描主体（D0 轮询与 D1 ISR 共用）。`deliver=true` 时把通过校验的
+    /// 0x88B5 帧拷进槽环；`false` 时只分类计数（D0）。
+    uint32_t rx_scan(uint32_t max_frames, bool deliver, bool* woke_out);
+
+    /// 槽环入槽（ISR 上下文）。返回 true = 真的进槽。
+    bool rx_slot_enqueue(const uint8_t* frame, uint16_t len);
 
     /// `rx_poll()` 内部：把 idx 槽的交付视图拷进取样（若还有空位）。
     void rx_take_sample(uint16_t idx, uint16_t len_with_fcs, uint16_t len_l2,

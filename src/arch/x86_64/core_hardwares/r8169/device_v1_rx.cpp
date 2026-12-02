@@ -31,11 +31,13 @@
 
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
+#include "Scheduler/kthread_abi.h"                   // task / 单槽等待（D2）
 #include "ktime.h"                                   // microsecond_polling
 #include "log/printk.h"                              // klog::level
 #include "memory/FreePagesAllocator.h"               // FreePagesAllocator
 #include "memory/main_phyaddr_access_window.h"       // PHYACC_VA
 #include "memory/memory_base.h"                      // page_state_t
+#include "util/lock.h"                               // spinlock_interrupt_about_guard
 
 namespace {
 
@@ -393,6 +395,11 @@ loc_code_t r8169_device_v1_t::rx_setup()
     rx_report_.cpluscmd_after    = read_reg16(regs::CPlusCmd);
     rx_report_.misc_after        = read_reg(regs::MISC);
 
+    // 每次 arm/setup 都是一个新的观测窗口：统计与取样清零，否则报告里
+    // 的 drained/enqueued 会跨窗口累加，计数恒等式当场失效。
+    __builtin_memset(&rx_stats_, 0, sizeof rx_stats_);
+    rx_sample_count_ = 0;
+
     rx_.state = rx_state_t::ready;
 
     // ⑧ 硬件基线（tally 只在 CmdRxEnb=1 时可读）。
@@ -469,6 +476,7 @@ loc_code_t r8169_device_v1_t::rx_teardown()
     rx_.tally_pa = 0;
     rx_.tally_va = nullptr;
     rx_.state = rx_state_t::off;
+    rx_.armed = false;      // 环没了，armed 标志不能留成 true（诊断会撒谎）
 
     log_line(klog::level::INFO, "rx: teardown ok");
     return 0;
@@ -480,6 +488,19 @@ loc_code_t r8169_device_v1_t::rx_teardown()
 
 uint32_t r8169_device_v1_t::rx_poll(uint32_t max_frames)
 {
+    return rx_scan(max_frames, /*deliver=*/false, nullptr);
+}
+
+uint32_t r8169_device_v1_t::rx_drain(bool* woke_out)
+{
+    return rx_scan(0, /*deliver=*/true, woke_out);
+}
+
+uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
+                                    bool* woke_out)
+{
+    if (woke_out != nullptr)
+        *woke_out = false;
     if (rx_.state != rx_state_t::ready || rx_.ring == nullptr)
         return 0;
 
@@ -534,7 +555,18 @@ uint32_t r8169_device_v1_t::rx_poll(uint32_t max_frames)
 
             rx_take_sample(idx, static_cast<uint16_t>(len_with_fcs), len_l2,
                            opts1, opts2);
-            (void)classify_frame(frame, len_l2, rx_stats_);
+            const rx_class_t cls = classify_frame(frame, len_l2, rx_stats_);
+
+            // D1：只有 SpDB 有消费者；ARP/IPv4/IPv6/other 只计数、不入槽
+            // （`rx_stats_.cls_dropped` 是「帧级校验通过但没人要」的那一桶，
+            // 计数恒等式靠它闭合）。D0 不走这里（deliver=false）。
+            if (deliver) {
+                if (!rx_.slot_ready || cls != rx_class_t::spdb) {
+                    ++rx_stats_.cls_dropped;
+                } else {
+                    (void)rx_slot_enqueue(frame, len_l2);
+                }
+            }
         }
 
         rx_rearm(idx);
@@ -543,4 +575,213 @@ uint32_t r8169_device_v1_t::rx_poll(uint32_t max_frames)
     }
 
     return drained;
+}
+
+// ════════════════════════════════════════════════════════════════
+// D1 槽环：入槽 / 取槽 / 快照
+// ════════════════════════════════════════════════════════════════
+
+bool r8169_device_v1_t::rx_slot_enqueue(const uint8_t* frame, uint16_t len)
+{
+    if (frame == nullptr || !rx_.slot_ready)
+        return false;
+
+    bool enqueued = false;
+    {
+        // ISR 侧 IF 已为 0；guard 只是把「保存/恢复中断状态」的纪律统一。
+        spinlock_interrupt_about_guard g(rx_slot_lock_);
+
+        if (len > rx_.slot_stride) {
+            ++rx_.slot_oversize;          // 帧比槽步长大：丢，不截断
+        } else if (rx_.slot_head - rx_.slot_tail >= rx_.slot_depth) {
+            ++rx_.slot_dropped;           // 槽满：丢**最新**，描述符照常交还
+        } else {
+            const uint32_t slot =
+                static_cast<uint32_t>(rx_.slot_head % rx_.slot_depth);
+            rx_.slot_len[slot] = len;
+            auto* dst = reinterpret_cast<uint8_t*>(
+                static_cast<uintptr_t>(PHYACC_VA(rx_.slot_pa[slot])));
+            __builtin_memcpy(static_cast<void*>(dst), frame, len);
+            ++rx_.slot_head;
+            ++rx_.slot_enqueued;
+            enqueued = true;
+        }
+    }
+    // D2 在这里取走 `slot_consumer` 并出锁 `bq_flush_pending`。
+    return enqueued;
+}
+
+bool r8169_device_v1_t::rx_slot_take(uint8_t* dst, uint32_t cap,
+                                     uint16_t* len_out)
+{
+    if (dst == nullptr || len_out == nullptr || !rx_.slot_ready)
+        return false;
+
+    spinlock_interrupt_about_guard g(rx_slot_lock_);
+    if (rx_.slot_tail == rx_.slot_head)
+        return false;
+
+    const uint32_t slot =
+        static_cast<uint32_t>(rx_.slot_tail % rx_.slot_depth);
+    const uint16_t len = rx_.slot_len[slot];
+    *len_out = len;
+
+    uint32_t copy = len;
+    if (copy > cap)
+        copy = cap;
+    const auto* src = reinterpret_cast<const uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(rx_.slot_pa[slot])));
+    __builtin_memcpy(static_cast<void*>(dst), src, copy);
+
+    ++rx_.slot_tail;
+    ++rx_.slot_consumed;
+    return true;
+}
+
+r8169_device_v1_t::rx_slot_stats_t r8169_device_v1_t::rx_slot_stats() const
+{
+    rx_slot_stats_t s{};
+    spinlock_interrupt_about_guard g(const_cast<spinlock_cpp_t&>(rx_slot_lock_));
+    s.depth     = rx_.slot_depth;
+    s.stride    = rx_.slot_stride;
+    s.head      = rx_.slot_head;
+    s.tail      = rx_.slot_tail;
+    s.enqueued  = rx_.slot_enqueued;
+    s.consumed  = rx_.slot_consumed;
+    s.dropped   = rx_.slot_dropped;
+    s.oversize  = rx_.slot_oversize;
+    s.ready     = rx_.slot_ready;
+    return s;
+}
+
+// ════════════════════════════════════════════════════════════════
+// rx_arm / rx_disarm（D1：测试作业独占，online/offline 不收编）
+// ════════════════════════════════════════════════════════════════
+
+loc_code_t r8169_device_v1_t::rx_arm(uint32_t depth, uint32_t stride)
+{
+    if (regs_ == nullptr || phase_ != phase_t::tx_ready)
+        return SRC_LOC();
+    if (rx_.state != rx_state_t::off || rx_.slot_ready)
+        return SRC_LOC();
+    if (depth == 0 || depth > rx_slot_depth_max)
+        return SRC_LOC();
+    if (stride < 64 || stride > rx_slot_stride_max)
+        return SRC_LOC();
+
+    // ① 槽环缓冲区逐槽申请：16 MiB 整片连续在本机未证过，而「每槽连续」
+    //    就够（槽之间不需要连续）。失败整体回滚，不退化。
+    uint32_t allocated = 0;
+    for (; allocated < depth; ++allocated) {
+        phyaddr_t pa = 0;
+        uint8_t* va = nullptr;
+        if (!alloc_pages(stride, 12, &pa, &va))
+            break;
+        rx_.slot_pa[allocated] = pa;
+    }
+    if (allocated != depth) {
+        log_line(klog::level::ERROR,
+                 "rx: slot alloc failed at %u/%u (stride=%u)",
+                 static_cast<unsigned>(allocated), static_cast<unsigned>(depth),
+                 static_cast<unsigned>(stride));
+        for (uint32_t i = 0; i < allocated; ++i) {
+            (void)FreePagesAllocator::free(rx_.slot_pa[i], stride);
+            rx_.slot_pa[i] = 0;
+        }
+        return SRC_LOC();
+    }
+
+    // ② 槽环先发布：ISR 一旦起来就会往里写。计数清零在这里做，
+    //    `rx_setup()` 之后才 arm 中断（顺序见步骤 ④）。
+    {
+        spinlock_interrupt_about_guard g(rx_slot_lock_);
+        rx_.slot_depth    = depth;
+        rx_.slot_stride   = stride;
+        rx_.slot_head     = 0;
+        rx_.slot_tail     = 0;
+        rx_.slot_enqueued = 0;
+        rx_.slot_consumed = 0;
+        rx_.slot_dropped  = 0;
+        rx_.slot_oversize = 0;
+        rx_.slot_consumer = nullptr;
+        rx_.slot_ready    = true;
+    }
+
+    // ③ 建硬件环（D0 的同一套 setup：填描述符 → RDSA → CmdRxEnb → RxConfig）。
+    if (rx_setup() != 0) {
+        for (uint32_t i = 0; i < depth; ++i) {
+            (void)FreePagesAllocator::free(rx_.slot_pa[i], stride);
+            rx_.slot_pa[i] = 0;
+        }
+        {
+            spinlock_interrupt_about_guard g(rx_slot_lock_);
+            rx_.slot_ready = false;
+            rx_.slot_depth = 0;
+        }
+        return SRC_LOC();
+    }
+
+    // ④ 最后 arm：`EN` 之后才开中断。早开只会收到上一任的残留原因。
+    rx_.armed = true;
+    if (msix_active_) {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ = static_cast<uint16_t>(intr_mask_armed_ | rx_intr_mask);
+        write_reg16(regs::IntrMask, intr_mask_armed_);
+    }
+    flush_mmio();
+
+    log_line(klog::level::INFO,
+             "rx: arm ok depth=%u stride=%u ring_pa=0x%lx irq_mask=0x%04x",
+             static_cast<unsigned>(depth), static_cast<unsigned>(stride),
+             static_cast<unsigned long>(rx_.ring_pa),
+             static_cast<unsigned>(intr_mask_armed_));
+    return 0;
+}
+
+loc_code_t r8169_device_v1_t::rx_disarm()
+{
+    if (regs_ == nullptr)
+        return 0;
+
+    // ① 先摘 RX 中断：ISR 是唯一会碰环/槽环的异步上下文。
+    if (msix_active_) {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        intr_mask_armed_ =
+            static_cast<uint16_t>(intr_mask_armed_ & ~rx_intr_mask);
+        write_reg16(regs::IntrMask, intr_mask_armed_);
+    }
+    rx_.armed = false;
+    flush_mmio();
+
+    // ② 有界等飞行中的 ISR 退出（复用 isr_teardown 同量级 5 ms）。
+    const uint64_t deadline = ktime::get_microsecond_stamp() + 5000ull;
+    while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
+           ktime::get_microsecond_stamp() < deadline) {
+        ktime::microsecond_polling(50);
+    }
+
+    // ③ 拆硬件环：先 dump tally（CmdRxEnb=1 时才读得到）→ 停接收 →
+    //    10 ms 等在飞 DMA → 零化 RDSA → 释放环与缓冲。
+    (void)rx_teardown();
+
+    // ④ 释放槽环（ISR 已确认退出、环已停，才允许摘指针）。
+    const uint32_t depth  = rx_.slot_depth;
+    const uint32_t stride = rx_.slot_stride;
+    for (uint32_t i = 0; i < depth; ++i) {
+        if (rx_.slot_pa[i] != 0) {
+            (void)FreePagesAllocator::free(rx_.slot_pa[i], stride);
+            rx_.slot_pa[i] = 0;
+        }
+    }
+    {
+        spinlock_interrupt_about_guard g(rx_slot_lock_);
+        rx_.slot_ready = false;
+        rx_.slot_depth = 0;
+        rx_.slot_stride = 0;
+        rx_.slot_consumer = nullptr;
+    }
+
+    log_line(klog::level::INFO, "rx: disarm ok irq_mask=0x%04x",
+             static_cast<unsigned>(intr_mask_armed_));
+    return 0;
 }

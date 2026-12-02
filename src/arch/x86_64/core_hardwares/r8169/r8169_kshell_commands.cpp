@@ -694,6 +694,8 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
         return do_txb(*line, out);
     if (tok_is(line->tokens[1], "rx"))
         return r8169_shell::do_rx(*line, out);
+    if (tok_is(line->tokens[1], "rx_d1"))
+        return r8169_shell::do_rx_d1(*line, out);
     if (tok_is(line->tokens[1], "txpoll"))
         return do_txpoll(*line, out);
     if (tok_is(line->tokens[1], "msix"))
@@ -703,7 +705,7 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
               "[r8169] unknown subcommand (online / offline / status / "
               "tx [count] | tx burst <len> <n> [wait_ms] | "
               "tx batch <len> <wire_s> [wait_ms] | tx job | "
-              "rx <ms> | txb | txpoll | msix)\n");
+              "rx <ms> | rx_d1 <limit> <len> <mac> [ms] | txb | txpoll | msix)\n");
     return fail_now();
 }
 
@@ -711,7 +713,8 @@ const kshell_v2_cmd_t g_r8169_command_table[] = {
     {"r8169",
      "Realtek RTL8168H: online <BDF> [initramfs_pa] | offline | status | "
      "tx [count] | tx burst <len> <n> [wait_ms] | "
-     "tx batch <len> <wire_s> [wait_ms] | tx job | rx <ms> | txb | txpoll | msix",
+     "tx batch <len> <wire_s> [wait_ms] | tx job | rx <ms> | "
+     "rx_d1 <limit> <len> <mac> [ms] | txb | txpoll | msix",
      cmd_r8169, command_risk_level_t::DANGEROUS, false},
 };
 

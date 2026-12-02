@@ -49,6 +49,10 @@ KURD_t do_tx_job(exec_log_slice& out);
 /// D2 收口后本命令删除（设计方 2026-12-02 口径）。
 KURD_t do_rx(const line_t& line, exec_log_slice& out);
 
+/// `r8169 rx_d1 <limit> <len> <tester_mac> [window_ms]` —— D1：ISR 收帧 →
+/// SpDB 槽环 → 睡眠轮询消费者 + seq 位图。
+KURD_t do_rx_d1(const line_t& line, exec_log_slice& out);
+
 /// 把「还有作业在跑吗」登记到脚本前端（模块无关接口）。
 void register_job_frontend();
 

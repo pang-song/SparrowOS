@@ -1319,6 +1319,682 @@ KURD_t do_tx_job(exec_log_slice& out)
     return set_result_fail_and_error_level(KURD_t{});
 }
 
+
+// ════════════════════════════════════════════════════════════════
+// D1 作业：ISR → 槽环 → 睡眠轮询消费者 + seq 位图
+// ════════════════════════════════════════════════════════════════
+//
+// 与 D0 的差别只有三处：① 中断真的 arm 了（`rx_arm`）；② 帧由 ISR 拷进
+// 槽环，消费者从槽环取；③ 消费者手里有 seq 位图与 deadline。环、帧级校验、
+// 分类、描述符交还全部复用设备层，一行不改。
+
+namespace {
+
+/// 控制帧/数据帧的 SpDB 头（与 `real_mechain_test/tools/d1_link.py` 逐字节一致，
+/// 见 `Docs/NIC_I219/e1000e_rx_d1_draft.md` §6.3）。**本轮不冻结线上格式**，
+/// 但两边必须同源，否则 tester 收不到 rx_req。
+constexpr uint32_t kSpdbHdrBytes  = 12;
+constexpr uint32_t kSpdbReqBytes  = 24;   ///< 头 + len/pad/id_limit/session
+constexpr uint32_t kSpdbDataBytes = 16;   ///< 头 + seq
+constexpr uint8_t  kSpdbMagic     = 'S';
+constexpr uint8_t  kSpdbVersion   = 1;
+constexpr uint8_t  kSpdbStream    = 5;    ///< test-local，不占正式流号
+constexpr uint8_t  kSpdbOpReq     = 1;
+constexpr uint8_t  kSpdbOpData    = 2;
+
+constexpr uint32_t kRxd1SlotDepth  = 1024;   ///< 设计方口径（伪代码）
+constexpr uint32_t kRxd1SlotStride = 16384;
+constexpr uint32_t kRxd1FrameCap   = 16384;  ///< 消费者一次拷贝的上限
+constexpr uint32_t kRxd1RangeMax   = 16;     ///< 缺号段最多报 16 段
+
+struct rx_d1_args_t
+{
+    uint32_t id;
+    uint32_t limit;
+    uint32_t len;
+    uint32_t window_ms;
+    uint32_t session;
+    uint8_t  tester_mac[6];
+};
+
+rx_d1_args_t g_rx_d1_args;
+
+/// 报告必须比位图活得久：线程结束会释放位图，而 `status` 可能之后才敲。
+struct rx_d1_report_t
+{
+    uint32_t state;            ///< 0=idle 1=running 2=done 3=failed
+    uint32_t limit;
+    uint32_t len;
+    uint32_t window_ms;
+    uint32_t session;
+    uint32_t elapsed_ms;
+    uint32_t disconnect;       ///< 1 = 连续两次收割无新帧（提前失败）
+
+    uint64_t expected;
+    uint64_t received;
+    uint64_t missing;
+    uint64_t duplicate;
+    uint64_t out_of_range;
+    uint64_t bad_len;
+    uint64_t hdr_mismatch;
+
+    uint64_t drained;
+    uint64_t enqueued;
+    uint64_t consumed;
+    uint64_t dropped;
+    uint64_t oversize_slot;
+    uint64_t cls_dropped;
+    uint64_t fragmented;
+    uint64_t bad_frame;
+    uint64_t runt;
+    uint64_t oversize_frame;
+    uint64_t len_saturated;
+
+    uint64_t rx_irqs;
+    uint64_t isr_entries;
+    bool     hw_valid;
+    uint64_t rx_ok_delta;
+    uint64_t rx_er_delta;
+    uint64_t missed_delta;
+    uint64_t fae_delta;
+
+    uint32_t missing_ranges;
+    struct rx_d1_range_t { uint32_t first; uint32_t count; };
+    rx_d1_range_t range[kRxd1RangeMax];
+};
+
+rx_d1_report_t g_rx_d1_report;
+
+/// 消费者一帧的落点（静态 BSS，16 KiB；作业期间独占）。
+uint8_t g_rx_d1_frame[kRxd1FrameCap];
+
+/// 本 TU 的页对齐分配（`device_v1_rx.cpp` 里的同名 helper 是文件内可见的）。
+bool d1_alloc(uint64_t bytes, uint32_t align_log2, phyaddr_t* pa_out,
+              uint8_t** va_out)
+{
+    if (pa_out == nullptr || va_out == nullptr || bytes == 0)
+        return false;
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
+    params.align_log2 = align_log2;
+    KURD_t kurd{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        bytes, params, page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd))
+        return false;
+    *pa_out = pa;
+    *va_out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    return true;
+}
+
+inline uint16_t rd_le16(const uint8_t* p)
+{
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
+}
+inline uint32_t rd_le32(const uint8_t* p)
+{
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+inline void wr_le16(uint8_t* p, uint16_t v)
+{
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+inline void wr_le32(uint8_t* p, uint32_t v)
+{
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+/// `xx:xx:xx:xx:xx:xx` → 6 字节。只接受 17 字符、冒号分隔、两位十六进制。
+bool parse_mac_token(const token_t& t, uint8_t out[6])
+{
+    if (t.str == nullptr || out == nullptr)
+        return false;
+    // 允许 `aa:bb:...` 与 `aa-bb-...` 两种写法（与 d1_link.py 的宽松输入一致）。
+    if (t.len != 17)
+        return false;
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (uint32_t i = 0; i < 6; ++i) {
+        const uint32_t o = i * 3;
+        const int hi = hex(t.str[o]);
+        const int lo = hex(t.str[o + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        if (i != 5 && t.str[o + 2] != ':' && t.str[o + 2] != '-')
+            return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+/// 组一条 `rx_req`（SUT → tester，60 B，dst = tester MAC）。
+void build_rx_req(uint8_t* buf, const uint8_t tester[6], const uint8_t self[6],
+                  uint32_t len, uint32_t limit, uint32_t session)
+{
+    __builtin_memset(static_cast<void*>(buf), 0, 60);
+    for (uint32_t i = 0; i < 6; ++i) {
+        buf[i] = tester[i];
+        buf[6 + i] = self[i];
+    }
+    buf[12] = 0x88;
+    buf[13] = 0xB5;
+    uint8_t* h = buf + 14;
+    h[0] = kSpdbMagic;
+    h[1] = kSpdbVersion;
+    h[2] = kSpdbStream;
+    h[3] = kSpdbOpReq;
+    wr_le16(h + 4, 0);
+    wr_le16(h + 6, static_cast<uint16_t>(kSpdbReqBytes));
+    wr_le32(h + 8, session);
+    wr_le16(h + 12, static_cast<uint16_t>(len));
+    wr_le16(h + 14, 0);
+    wr_le32(h + 16, limit);
+    wr_le32(h + 20, session);
+}
+
+/// 位图缺号段扫描：只报前 `kRxd1RangeMax` 段，`*total_out` 给总段数。
+uint32_t bitmap_missing_ranges(const uint8_t* bits, uint32_t limit,
+                               uint32_t* total_out,
+                               rx_d1_report_t::rx_d1_range_t* out,
+                               uint32_t out_cap)
+{
+    auto bit = [bits](uint32_t i) -> bool {
+        return (bits[i >> 3] & static_cast<uint8_t>(1u << (i & 7u))) != 0;
+    };
+    uint32_t total = 0;
+    uint32_t stored = 0;
+    uint32_t i = 0;
+    while (i < limit) {
+        if (bit(i)) {
+            ++i;
+            continue;
+        }
+        const uint32_t first = i;
+        while (i < limit && !bit(i))
+            ++i;
+        if (stored < out_cap && out != nullptr) {
+            out[stored].first = first;
+            out[stored].count = i - first;
+            ++stored;
+        }
+        ++total;
+    }
+    if (total_out != nullptr)
+        *total_out = total;
+    return stored;
+}
+
+/// D1 作业体。
+KURD_t rx_d1_body(void* arg)
+{
+    const auto* a = static_cast<const rx_d1_args_t*>(arg);
+    r8169_v1* dev = device();
+    if (dev == nullptr || a == nullptr) {
+        job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
+        return KURD_t{};
+    }
+
+    const uint32_t limit = a->limit;
+    const uint32_t bmp_bytes = (limit + 7u) / 8u;
+
+    uint64_t rc = 0;
+    phyaddr_t bmp_pa = 0;
+    uint8_t* bmp = nullptr;
+    phyaddr_t req_pa = 0;
+    uint8_t* req_buf = nullptr;
+
+    // ① 位图（动态申请/归还；limit 上限在命令层已挡到 64M）
+    if (!d1_alloc(bmp_bytes, 12, &bmp_pa, &bmp))
+        rc = static_cast<uint64_t>(SRC_LOC());
+    if (rc == 0) {
+        __builtin_memset(static_cast<void*>(bmp), 0, bmp_bytes);
+        // ② arm：槽环 + 硬件环 + RX 中断（顺序见 `rx_arm`）
+        if (dev->rx_arm(kRxd1SlotDepth, kRxd1SlotStride) != 0)
+            rc = static_cast<uint64_t>(SRC_LOC());
+    }
+
+    // ③ 发 rx_req（走真实 TX 面：提交 1 帧 + 等完成）
+    if (rc == 0) {
+        if (!d1_alloc(4096, 12, &req_pa, &req_buf)) {
+            rc = static_cast<uint64_t>(SRC_LOC());
+        } else {
+            uint8_t self[6] = {0};
+            if (!dev->station_mac(self)) {
+                rc = static_cast<uint64_t>(SRC_LOC());
+            } else {
+                build_rx_req(req_buf, a->tester_mac, self, a->len, limit,
+                             a->session);
+                r8169_frame_descriptor_t fd{};
+                fd.frame_base = req_pa;
+                fd.len = 60;
+                uint64_t token = 0;
+                if (dev->send_frame_async(&fd, 1, &token) != 0 ||
+                    dev->tx_wait_on(token) != 0)
+                    rc = static_cast<uint64_t>(SRC_LOC());
+            }
+            (void)FreePagesAllocator::free(req_pa, 4096);
+            req_pa = 0;
+        }
+    }
+
+    // ④ 消费：睡眠轮询槽环（D1），置位图，两次空收割 = 断联
+    const uint64_t irq0 = dev->stats().rx_irqs;
+    const uint64_t isr0 = dev->stats().isr_entries;
+    uint64_t received = 0;
+    uint64_t consumed = 0;
+    uint64_t duplicate = 0;
+    uint64_t out_of_range = 0;
+    uint64_t bad_len = 0;
+    uint64_t hdr_mismatch = 0;
+    uint32_t disconnect = 0;
+    const uint64_t start_us = now_us();
+    const uint64_t deadline_us = start_us + uint64_t(a->window_ms) * 1000ull;
+    uint64_t next_progress_us = start_us + 1000000ull;
+
+    if (rc == 0) {
+        uint32_t empty = 0;
+        bool armed_for_disconnect = false;
+        for (;;) {
+            uint32_t got = 0;
+            uint16_t len = 0;
+            while (dev->rx_slot_take(g_rx_d1_frame, kRxd1FrameCap, &len)) {
+                ++got;
+                ++consumed;
+
+                // SpDB 头必须逐项对上：背景 0x88B5 流量（别的 session）不能
+                // 污染位图。`seq` 在以太偏移 26..29（小端）。
+                bool hdr_ok = (len >= 14u + kSpdbDataBytes) &&
+                              g_rx_d1_frame[12] == 0x88 &&
+                              g_rx_d1_frame[13] == 0xB5 &&
+                              g_rx_d1_frame[14] == kSpdbMagic &&
+                              g_rx_d1_frame[15] == kSpdbVersion &&
+                              g_rx_d1_frame[16] == kSpdbStream &&
+                              g_rx_d1_frame[17] == kSpdbOpData &&
+                              rd_le16(g_rx_d1_frame + 20) == kSpdbDataBytes &&
+                              rd_le32(g_rx_d1_frame + 22) == a->session;
+                if (!hdr_ok) {
+                    ++hdr_mismatch;
+                    continue;
+                }
+                if (len != a->len)
+                    ++bad_len;
+
+                const uint32_t seq = rd_le32(g_rx_d1_frame + 26);
+                if (seq >= limit) {
+                    ++out_of_range;      // 不索引位图
+                    continue;
+                }
+                const uint32_t byte = seq >> 3;
+                const uint8_t mask = static_cast<uint8_t>(1u << (seq & 7u));
+                if ((bmp[byte] & mask) != 0) {
+                    ++duplicate;         // 重复 seq 不改 received
+                } else {
+                    bmp[byte] |= mask;
+                    ++received;
+                }
+            }
+
+            if (received >= limit)
+                break;                   // 完成判定优先于断联判定
+
+            if (got > 0) {
+                empty = 0;
+                armed_for_disconnect = true;   // 首帧之后才启用断联判据
+            } else if (armed_for_disconnect) {
+                if (++empty >= 2u) {           // 两次收割无新帧 ≈ 40 ms
+                    disconnect = 1;
+                    break;
+                }
+            }
+
+            const uint64_t now = now_us();
+            if (now >= next_progress_us) {
+                const auto ss = dev->rx_slot_stats();
+                job_log(klog::level::INFO,
+                        "[r8169] rx_d1: progress received=%lu/%u consumed=%lu "
+                        "enq=%lu drop=%lu irqs=%lu\n",
+                        static_cast<unsigned long>(received),
+                        static_cast<unsigned>(limit),
+                        static_cast<unsigned long>(consumed),
+                        static_cast<unsigned long>(ss.enqueued),
+                        static_cast<unsigned long>(ss.dropped),
+                        static_cast<unsigned long>(dev->stats().rx_irqs));
+                next_progress_us = now + 1000000ull;
+            }
+            if (now >= deadline_us)
+                break;
+            kthread_sleep(500);
+        }
+    }
+
+    // ⑤ disarm（先 dump tally，再停接收；报告在 disarm 之后采样）
+    if (dev->rx_state() == r8169_v1::rx_state_t::ready ||
+        dev->rx_armed() || dev->rx_slot_stats().ready)
+        (void)dev->rx_disarm();
+
+    const auto ss = dev->rx_slot_stats();
+    const auto& st = dev->rx_stats();
+    const auto& rep = dev->rx_report();
+    const auto& h0 = rep.at_setup;
+    const auto& h1 = rep.at_teardown;
+
+    // ⑥ 静态报告（位图与槽环之后会被释放，报告要活得更久）
+    {
+        spinlock_interrupt_about_guard g(g_job_lock);
+        g_rx_d1_report.state        = (rc == 0) ? 2u : 3u;
+        g_rx_d1_report.limit        = limit;
+        g_rx_d1_report.len          = a->len;
+        g_rx_d1_report.window_ms    = a->window_ms;
+        g_rx_d1_report.session      = a->session;
+        g_rx_d1_report.elapsed_ms   = static_cast<uint32_t>((now_us() - start_us) / 1000ull);
+        g_rx_d1_report.disconnect   = disconnect;
+        g_rx_d1_report.expected     = limit;
+        g_rx_d1_report.received     = received;
+        g_rx_d1_report.missing      = (received <= limit) ? (limit - received) : 0;
+        g_rx_d1_report.duplicate    = duplicate;
+        g_rx_d1_report.out_of_range = out_of_range;
+        g_rx_d1_report.bad_len      = bad_len;
+        g_rx_d1_report.hdr_mismatch = hdr_mismatch;
+        g_rx_d1_report.drained      = st.frames;
+        g_rx_d1_report.enqueued     = ss.enqueued;
+        g_rx_d1_report.consumed     = ss.consumed;
+        g_rx_d1_report.dropped      = ss.dropped;
+        g_rx_d1_report.oversize_slot = ss.oversize;
+        g_rx_d1_report.cls_dropped  = st.cls_dropped;
+        g_rx_d1_report.fragmented   = st.fragmented;
+        g_rx_d1_report.bad_frame    = st.bad_frame;
+        g_rx_d1_report.runt         = st.runt;
+        g_rx_d1_report.oversize_frame = st.oversize;
+        g_rx_d1_report.len_saturated = st.len_saturated;
+        g_rx_d1_report.rx_irqs      = dev->stats().rx_irqs - irq0;
+        g_rx_d1_report.isr_entries  = dev->stats().isr_entries - isr0;
+        g_rx_d1_report.hw_valid     = (h0.valid && h1.valid);
+        if (h0.valid && h1.valid) {
+            g_rx_d1_report.rx_ok_delta  = h1.rx_packets - h0.rx_packets;
+            g_rx_d1_report.rx_er_delta  = h1.rx_errors - h0.rx_errors;
+            g_rx_d1_report.missed_delta = h1.rx_missed - h0.rx_missed;
+            g_rx_d1_report.fae_delta    = h1.align_errors - h0.align_errors;
+        }
+        if (bmp != nullptr && limit != 0) {
+            uint32_t total = 0;
+            (void)bitmap_missing_ranges(bmp, limit, &total,
+                                        g_rx_d1_report.range, kRxd1RangeMax);
+            g_rx_d1_report.missing_ranges = total;
+        }
+    }
+
+    job_log(klog::level::INFO,
+            "[r8169] rx_d1: done expected=%lu received=%lu missing=%lu "
+            "duplicate=%lu oor=%lu bad_len=%lu hdr_mismatch=%lu disconnect=%u "
+            "elapsed_ms=%u\n",
+            static_cast<unsigned long>(limit),
+            static_cast<unsigned long>(received),
+            static_cast<unsigned long>(limit - received),
+            static_cast<unsigned long>(duplicate),
+            static_cast<unsigned long>(out_of_range),
+            static_cast<unsigned long>(bad_len),
+            static_cast<unsigned long>(hdr_mismatch),
+            static_cast<unsigned>(disconnect),
+            static_cast<unsigned>(g_rx_d1_report.elapsed_ms));
+    job_log(klog::level::INFO,
+            "[r8169] rx_d1: stats drained=%lu enqueued=%lu consumed=%lu "
+            "dropped=%lu oversize_slot=%lu cls_dropped=%lu fragmented=%lu "
+            "bad_frame=%lu runt=%lu oversize=%lu len_sat=%lu irqs=%lu "
+            "isr=%lu\n",
+            static_cast<unsigned long>(st.frames),
+            static_cast<unsigned long>(ss.enqueued),
+            static_cast<unsigned long>(ss.consumed),
+            static_cast<unsigned long>(ss.dropped),
+            static_cast<unsigned long>(ss.oversize),
+            static_cast<unsigned long>(st.cls_dropped),
+            static_cast<unsigned long>(st.fragmented),
+            static_cast<unsigned long>(st.bad_frame),
+            static_cast<unsigned long>(st.runt),
+            static_cast<unsigned long>(st.oversize),
+            static_cast<unsigned long>(st.len_saturated),
+            static_cast<unsigned long>(dev->stats().rx_irqs),
+            static_cast<unsigned long>(dev->stats().isr_entries));
+
+    if (bmp_pa != 0)
+        (void)FreePagesAllocator::free(bmp_pa, bmp_bytes);
+
+    job_mark_finished(rc, received);
+    return KURD_t{};
+}
+
+/// 起 rx_d1 作业。打印器先 detach（作业期只写持久环）。
+bool job_launch_rx_d1(const rx_d1_args_t& args, exec_log_slice& out)
+{
+    job_printer_detach();
+    {
+        spinlock_interrupt_about_guard g(g_job_lock);
+        if (g_job.worker_alive) {
+            out.print(klog::level::WARNING,
+                      "[r8169] rx_d1: BUSY — job id=%u still pending\n",
+                      static_cast<unsigned>(g_job.id));
+            return false;
+        }
+        ++g_job_next_id;
+        g_job.state = job_state_t::pending;
+        g_job.id = g_job_next_id;
+        g_job.rc = 0;
+        g_job.len = args.len;
+        g_job.n = args.limit;
+        g_job.wait_ms = args.window_ms;
+        g_job.start_us = now_us();
+        g_job.end_us = 0;
+        g_job.frames_done = 0;
+        g_job.worker_alive = true;
+        g_job.timeout_declared = false;
+
+        g_rx_d1_args = args;
+        g_rx_d1_args.id = g_job.id;
+        g_rx_d1_report.state = 1;
+        g_rx_d1_report.received = 0;
+        g_rx_d1_report.missing_ranges = 0;
+    }
+
+    kthread_creating_package pkg{};
+    pkg.func_raw = reinterpret_cast<uint64_t>(&rx_d1_body);
+    pkg.args[0] = reinterpret_cast<uint64_t>(&g_rx_d1_args);
+    pkg.launch_pid = fast_get_processor_id();
+
+    KURD_t kurd{};
+    const uint64_t tid = creat_kthread(&pkg, &kurd);
+    if (tid == INVALID_TID || error_kurd(kurd)) {
+        {
+            spinlock_interrupt_about_guard g(g_job_lock);
+            g_job.state = job_state_t::idle;
+            g_job.worker_alive = false;
+        }
+        out.print(klog::level::ERROR, "[r8169] rx_d1: creat_kthread failed\n");
+        return false;
+    }
+    (void)kshell_v2_job_reset_wait("r8169");
+    return true;
+}
+
+}  // namespace
+
+/**
+ * `r8169 rx_d1 <limit> <len> <tester_mac> [window_ms]` —— D1 主实验。
+ *
+ * tester 契约（`real_mechain_test/tools/d1_stress.py`）：收到本命令发出的
+ * `rx_req` 后**背靠背**发 `seq = 0..limit-1`；D2 还要 `--linger`。
+ */
+KURD_t do_rx_d1(const line_t& line, exec_log_slice& out)
+{
+    r8169_v1* dev = device();
+    if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx_d1: device not tx_ready (run online first)\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    if (dev->rx_state() != r8169_v1::rx_state_t::off || dev->rx_armed()) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx_d1: RX ring already up\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    if (line.token_count < 5) {
+        out.print(klog::level::ERROR,
+                  "[r8169] usage: r8169 rx_d1 <limit> <len> <tester_mac> "
+                  "[window_ms]\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+
+    rx_d1_args_t args{};
+    uint64_t v = 0;
+    if (!token_to_uint64(line.tokens[2], &v) || v == 0 ||
+        v > 67108864ull) {                       // 位图上限 8 MiB
+        out.print(klog::level::ERROR,
+                  "[r8169] rx_d1: limit must be 1..67108864\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    args.limit = static_cast<uint32_t>(v);
+
+    if (!token_to_uint64(line.tokens[3], &v) || v < 60ull ||
+        v > r8169_v1::default_max_frame_bytes) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx_d1: len must be 60..%u\n",
+                  static_cast<unsigned>(r8169_v1::default_max_frame_bytes));
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    args.len = static_cast<uint32_t>(v);
+
+    if (!parse_mac_token(line.tokens[4], args.tester_mac)) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx_d1: tester_mac must be xx:xx:xx:xx:xx:xx\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+
+    args.window_ms = 5000;
+    if (line.token_count >= 6) {
+        if (!token_to_uint64(line.tokens[5], &v) ||
+            v < 1000ull || v > 300000ull) {
+            out.print(klog::level::ERROR,
+                      "[r8169] rx_d1: window_ms must be 1000..300000\n");
+            return set_result_fail_and_error_level(KURD_t{});
+        }
+        args.window_ms = static_cast<uint32_t>(v);
+    }
+
+    // session：开机时间戳低 32 位（tester 原样回填进数据帧，用来区分多轮）。
+    args.session = static_cast<uint32_t>(now_us() & 0xFFFFFFFFull);
+
+    if (!job_launch_rx_d1(args, out))
+        return set_result_fail_and_error_level(KURD_t{});
+
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d1: start limit=%u len=%u window_ms=%u session=0x%08x "
+              "depth=%u stride=%u\n",
+              static_cast<unsigned>(args.limit), static_cast<unsigned>(args.len),
+              static_cast<unsigned>(args.window_ms),
+              static_cast<unsigned>(args.session),
+              static_cast<unsigned>(kRxd1SlotDepth),
+              static_cast<unsigned>(kRxd1SlotStride));
+
+    const bool finished = job_wait_finished(args.window_ms + 5000u);
+    const job_slot_t s = job_snapshot();
+    if (!finished) {
+        spinlock_interrupt_about_guard g(g_job_lock);
+        g_job.timeout_declared = true;
+        g_job.state = job_state_t::failed;
+        g_job.rc = static_cast<uint64_t>(SRC_LOC());
+    }
+
+    rx_d1_report_t rep{};
+    {
+        spinlock_interrupt_about_guard g(g_job_lock);
+        rep = g_rx_d1_report;
+    }
+
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d1: done expected=%lu received=%lu missing=%lu "
+              "duplicate=%lu out_of_range=%lu bad_len=%lu hdr_mismatch=%lu "
+              "disconnect=%u elapsed=%u ms\n",
+              static_cast<unsigned long>(rep.expected),
+              static_cast<unsigned long>(rep.received),
+              static_cast<unsigned long>(rep.missing),
+              static_cast<unsigned long>(rep.duplicate),
+              static_cast<unsigned long>(rep.out_of_range),
+              static_cast<unsigned long>(rep.bad_len),
+              static_cast<unsigned long>(rep.hdr_mismatch),
+              static_cast<unsigned>(rep.disconnect),
+              static_cast<unsigned>(rep.elapsed_ms));
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d1: stats drained=%lu enqueued=%lu consumed=%lu "
+              "dropped=%lu oversize_slot=%lu cls_dropped=%lu\n",
+              static_cast<unsigned long>(rep.drained),
+              static_cast<unsigned long>(rep.enqueued),
+              static_cast<unsigned long>(rep.consumed),
+              static_cast<unsigned long>(rep.dropped),
+              static_cast<unsigned long>(rep.oversize_slot),
+              static_cast<unsigned long>(rep.cls_dropped));
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d1: drops fragmented=%lu bad_frame=%lu runt=%lu "
+              "oversize=%lu len_saturated=%lu\n",
+              static_cast<unsigned long>(rep.fragmented),
+              static_cast<unsigned long>(rep.bad_frame),
+              static_cast<unsigned long>(rep.runt),
+              static_cast<unsigned long>(rep.oversize_frame),
+              static_cast<unsigned long>(rep.len_saturated));
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d1: irq rx_irqs=%lu isr_entries=%lu mask=0x%04x\n",
+              static_cast<unsigned long>(rep.rx_irqs),
+              static_cast<unsigned long>(rep.isr_entries),
+              static_cast<unsigned>(dev->hw_intr_mask()));
+    if (rep.hw_valid) {
+        out.print(klog::level::NOTICE,
+                  "[r8169] rx_hw: delta rx_ok=%lu rx_er=%lu missed=%lu fae=%lu "
+                  "(gprc 类比：rx_ok 应 ≈ enqueued + cls_dropped)\n",
+                  static_cast<unsigned long>(rep.rx_ok_delta),
+                  static_cast<unsigned long>(rep.rx_er_delta),
+                  static_cast<unsigned long>(rep.missed_delta),
+                  static_cast<unsigned long>(rep.fae_delta));
+    } else {
+        out.print(klog::level::WARNING,
+                  "[r8169] rx_hw: tally delta unavailable\n");
+    }
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d1: missing_ranges=%u",
+              static_cast<unsigned>(rep.missing_ranges));
+    const uint32_t shown =
+        (rep.missing_ranges < kRxd1RangeMax) ? rep.missing_ranges : kRxd1RangeMax;
+    for (uint32_t i = 0; i < shown; ++i) {
+        out.print(klog::level::NOTICE, " [%u+%u]",
+                  static_cast<unsigned>(rep.range[i].first),
+                  static_cast<unsigned>(rep.range[i].count));
+    }
+    out.print(klog::level::NOTICE, "\n");
+
+    const bool ok = finished && s.state == job_state_t::done && !rep.disconnect;
+    if (!ok) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx_d1: FAILED %s id=%u worker_alive=%u\n",
+                  finished ? (rep.disconnect ? "disconnect" : "job error")
+                           : "timeout",
+                  static_cast<unsigned>(s.id), s.worker_alive ? 1u : 0u);
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d1: PASS received=%lu/%lu\n",
+              static_cast<unsigned long>(rep.received),
+              static_cast<unsigned long>(rep.expected));
+    return KURD_t{};
+}
+
 void register_job_frontend()
 {
     const kshell_v2_job_ops ops{ "r8169", job_frontend_pending,

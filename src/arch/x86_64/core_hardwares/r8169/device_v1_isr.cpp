@@ -68,13 +68,6 @@ constexpr uint32_t kMsixEntryBytes = 16;
 constexpr uint16_t kTxIntrMask = static_cast<uint16_t>(
     rbits::TxOK | rbits::TxErr | rbits::TxDescUnavail | rbits::LinkChg);
 
-/// RX 原因位（Linux `rtl_irq_mask` 的 RX 半边）。
-///
-/// D0 不 arm 它（纯轮询）；D1 的 `rx_arm()` 才把它 OR 进 `intr_mask_armed_`。
-/// `RxOK` 在 `RX128_INT_EN` 下不是「一帧一次」，所以**帧数只能数描述符**，
-/// 中断次数只在「证明中断真的在走」时当证据。
-constexpr uint16_t kRxIntrMask = static_cast<uint16_t>(
-    rbits::RxOK | rbits::RxErr | rbits::RxOverflow | rbits::RxFIFOOver);
 
 inline void fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -410,8 +403,28 @@ uint64_t r8169_device_v1_t::on_interrupt()
     // 于是「处理期间有人 disarm」最后写回的一定是新值，不会被旧值复活。
     write_reg16(regs::IntrMask, 0);
 
+    // 「本 ISR 处理得了」的集合 = TX 原因 + **当前已 arm** 的 RX 原因。
+    // 未 arm 的 RX 位必须算未处理（mask-on-fault 清掉），否则会反复投递；
+    // 反过来，已 arm 的 RX 位绝不能进未处理集合，否则第一次 RxOK 之后就被
+    // 永久摘掉（e1000e R2a 踩过）。
+    uint16_t armed = 0;
+    {
+        spinlock_interrupt_about_guard g(intr_mask_lock_);
+        armed = intr_mask_armed_;
+    }
+    const uint16_t rx_armed = static_cast<uint16_t>(armed & rx_intr_mask);
+
     uint16_t ack = 0;
     bool schedule = false;
+
+    if ((st & rx_armed) != 0) {
+        ++stats_.rx_irqs;
+        bool woke = false;
+        (void)rx_drain(&woke);
+        if (woke)
+            schedule = true;
+        ack |= static_cast<uint16_t>(st & rx_armed);
+    }
 
     if ((st & kTxIntrMask) != 0) {
         ++stats_.tx_irqs;
@@ -431,17 +444,8 @@ uint64_t r8169_device_v1_t::on_interrupt()
         schedule = true;
     }
 
-    // 「本 ISR 处理得了」的集合 = TX 原因 + **当前已 arm** 的 RX 原因。
-    // 未 arm 的 RX 位（D1 之后才会出现）必须算未处理，不能被当成常驻原因
-    // 反复投递；反过来，已 arm 的 RX 位绝不能进未处理集合，否则第一次
-    // RxOK 之后被 mask-on-fault 永久摘掉（e1000e R2a 踩过）。
-    uint16_t armed = 0;
-    {
-        spinlock_interrupt_about_guard g(intr_mask_lock_);
-        armed = intr_mask_armed_;
-    }
     const uint16_t handled =
-        static_cast<uint16_t>(kTxIntrMask | (armed & kRxIntrMask));
+        static_cast<uint16_t>(kTxIntrMask | rx_armed);
 
     const uint16_t unhandled = static_cast<uint16_t>(st & ~handled);
     if (unhandled != 0) {
