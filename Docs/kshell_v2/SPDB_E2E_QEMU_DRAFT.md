@@ -206,7 +206,7 @@ spdb.handshake_timeout_ms = 1000
 | tester 队（T1–T3 + E2E） | ✅ `cef8026` |
 | M1 TCG | ✅ PASS（2026-12-02，PM 独立构建复跑） |
 | M2 KVM | ✅ PASS（同日） |
-| M3 confirm/bye/busy | 部分：bye/busy 已联调；confirm 仅 emu 自测 |
+| M3 confirm/bye/busy | ✅ 实机 confirm 两路径通过（2026-12-03）；bye/busy 走 QEMU/emu |
 | M4 清理 | 未开始 |
 
 ### 6.1 M1/M2 实测记录（2026-12-02）
@@ -224,6 +224,20 @@ stderr: spdb-run: run_seq=1 status=ok records=2/2 frames=1/1 elapsed=0ms
 同一会话连跑：date rc=0 / meminfo rc=0 / --strict date rc=0 /
 exit rc=0（bye reason=exit(0)，daemon 回 listen）
 ```
+
+
+### 6.3 M3 实机（2026-12-03）
+
+PSLaptop（I219，iface 后端）↔ LpVice（RTL8168H）：hello、date/meminfo/
+strict、confirm=yes 预授权、非 tty 拒绝（rc=1、0 s）、拒绝后立即 date、
+tty 重敲 reset 批准并复位，全部通过；9K 单帧（help 52 条 ~3.5 KB）正常。
+过程中修复两个只在实机暴露的 bug：AF_PACKET 必须 O_NONBLOCK（3aae9e8）、
+DANGEROUS 小 run 的 run_end 要 hold 到确认后（ad9fef1）。
+
+机器事实、镜像哈希与原始日志在
+`../real_mechain_test/docs/spdb_m3_real_20261203.md` 与
+`../real_mechain_test/logs/raw/20261203-0010_pslaptop_spdb_m3/`（宪法 §7.8：
+kernel 仓不落机器数据）。未覆盖：跨 9014 B 的多帧日志、实机 exit/bye。
 
 ### 6.2 未覆盖（下一阶段）
 
