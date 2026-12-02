@@ -31,7 +31,7 @@ if [ -z "${BIN_DIR:-}" ]; then
 fi
 BIN_DIR="${BIN_DIR:-/tmp/build-spdb}"
 
-for t in spdbd spdb-run spdb-status spdb-emu; do
+for t in spdbd spdb-run spdb-tail spdb-status spdb-emu; do
   [ -x "$BIN_DIR/$t" ] || {
     echo "missing $BIN_DIR/$t" >&2
     echo "先构建：cmake -S Tools/spdb -B /tmp/build-spdb && cmake --build /tmp/build-spdb -j" >&2
@@ -213,6 +213,79 @@ start_phase p6b --logs 3 --records-per-frame 1 --bye-after-end
 RC=$?
 [ "$RC" -eq 0 ] || fail "p6b: run before bye exit $RC"
 [ "$(wc -l < "$TMP/p6b.out")" -eq 3 ] || fail "p6b: expected 3 records before bye"
+
+# ── 阶段 7：观察者 spdb-tail（草案 §5.2）──────────────────────────
+# 默认看全部轮次 / 全部级别；不占执行位、不参与 confirm：执行者两轮都必须
+# 照常 0 退出、各 5 条记录。--run-seq 过滤只影响观察者自己的 stdout。
+echo "── phase 7: observer tail ──"
+start_phase p7 --logs 5 --records-per-frame 2 --levels 1,3,4
+
+"$BIN_DIR/spdb-tail" --sock "$SOCK" > "$TMP/p7.tail" 2> "$TMP/p7.tail.err" &
+TPID=$!
+PIDS+=("$TPID")
+sleep 0.3
+
+"$BIN_DIR/spdb-run" --sock "$SOCK" --quiet meminfo \
+    > "$TMP/p7a.out" 2> "$TMP/p7a.err" || fail "p7: run 1 with observer attached failed"
+[ "$(wc -l < "$TMP/p7a.out")" -eq 5 ] || fail "p7: observer disturbed run 1"
+
+# 只看第二轮（run_seq=2）；启动得比第二轮早，所以能完整覆盖它。
+"$BIN_DIR/spdb-tail" --sock "$SOCK" --run-seq 2 > "$TMP/p7f.out" 2> "$TMP/p7f.err" &
+FPID=$!
+PIDS+=("$FPID")
+sleep 0.2
+
+"$BIN_DIR/spdb-run" --sock "$SOCK" --quiet meminfo \
+    > "$TMP/p7b.out" 2> "$TMP/p7b.err" || fail "p7: run 2 with observer attached failed"
+[ "$(wc -l < "$TMP/p7b.out")" -eq 5 ] || fail "p7: observer disturbed run 2"
+
+for _ in $(seq 1 100); do
+  [ "$(wc -l < "$TMP/p7.tail")" -ge 10 ] && break
+  sleep 0.05
+done
+
+kill -INT "$TPID" 2>/dev/null
+wait "$TPID" 2>/dev/null
+TRC=$?
+[ "$TRC" -eq 0 ] || fail "p7: spdb-tail should exit 0 on SIGINT, got $TRC"
+
+[ "$(wc -l < "$TMP/p7.tail")" -eq 10 ] \
+    || fail "p7: expected 10 records from two rounds, got $(wc -l < "$TMP/p7.tail")"
+awk -F'\t' 'NF != 4 { bad = 1 } END { exit bad }' "$TMP/p7.tail" \
+    || fail "p7: tail stdout is not 4 tab-separated columns"
+grep -q 'run_seq=1' "$TMP/p7.tail.err" || fail "p7: tail stderr missing run 1 summary"
+grep -q 'run_seq=2' "$TMP/p7.tail.err" || fail "p7: tail stderr missing run 2 summary"
+
+for _ in $(seq 1 100); do
+  [ "$(wc -l < "$TMP/p7f.out")" -ge 5 ] && break
+  sleep 0.05
+done
+kill -INT "$FPID" 2>/dev/null
+wait "$FPID" 2>/dev/null
+FRC=$?
+[ "$FRC" -eq 0 ] || fail "p7: filtered spdb-tail should exit 0 on SIGINT, got $FRC"
+[ "$(wc -l < "$TMP/p7f.out")" -eq 5 ] \
+    || fail "p7: --run-seq 2 should show 5 records, got $(wc -l < "$TMP/p7f.out")"
+
+# --min-level 过滤：p7 的记录级别循环为 1,3,4，只留 >= 4 时应少于 10 条。
+"$BIN_DIR/spdb-tail" --sock "$SOCK" --min-level ERROR > "$TMP/p7m.out" 2> "$TMP/p7m.err" &
+MPID=$!
+PIDS+=("$MPID")
+sleep 0.2
+"$BIN_DIR/spdb-run" --sock "$SOCK" --quiet meminfo \
+    > "$TMP/p7c.out" 2> "$TMP/p7c.err" || fail "p7: run 3 with filtered observer failed"
+for _ in $(seq 1 100); do
+  [ "$(wc -l < "$TMP/p7m.out")" -ge 1 ] && sleep 0.1 && break
+  sleep 0.05
+done
+kill -INT "$MPID" 2>/dev/null
+wait "$MPID" 2>/dev/null
+MRC=$?
+[ "$MRC" -eq 0 ] || fail "p7: --min-level tail should exit 0 on SIGINT, got $MRC"
+MLINES=$(wc -l < "$TMP/p7m.out")
+[ "$MLINES" -lt 5 ] || fail "p7: --min-level ERROR printed $MLINES records (expected < 5)"
+awk -F'\t' '$1 == "INFO" || $1 == "NOTICE" || $1 == "WARNING" { bad = 1 } END { exit bad }' \
+    "$TMP/p7m.out" || fail "p7: --min-level ERROR let a lower level through"
 
 echo "all phases passed"
 echo "RESULT=PASS"

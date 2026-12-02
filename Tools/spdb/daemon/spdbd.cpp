@@ -56,6 +56,9 @@ volatile sig_atomic_t g_stop = 0;
 
 void on_signal(int) { g_stop = 1; }
 
+// 实机直连的目标 MTU（kSpdbMaxL2 = 9014 含 14 B 以太头）。
+constexpr int kSpdbMinMtu = 9000;
+
 // ── 时间 ────────────────────────────────────────────────────────
 int64_t now_ms()
 {
@@ -72,6 +75,19 @@ struct options {
     bool  promisc = false;
     bool  check = false;
     bool  verbose = false;
+
+    // socket 权限（实机关键）：daemon 常以 root/sudo 启动，默认 0600 会让
+    // 普通用户的 spdb-run 连不上。`--sock-owner` 在 bind 之后 chown 成调用者
+    // （sudo 场景给 `$SUDO_UID:$SUDO_GID`），失败必须报错退出、不静默。
+    mode_t sock_mode = 0600;
+    bool   sock_owner_set = false;
+    uid_t  sock_uid = 0;
+    bool   sock_gid_set = false;
+    gid_t  sock_gid = 0;
+
+    // 实机测试用：给了就要求 mtu >= N，否则启动失败。
+    int   require_mtu = 0;
+
     int   queue_limit = 8;
     int   accept_timeout_ms = 2000;
     int   accept_retries = 3;
@@ -101,6 +117,10 @@ void usage()
 "  --src-mac MAC            qemu 后端必填；iface 后端默认 ioctl 读（给了则覆盖）\n"
 "  --sock PATH              IPC 路径；默认 $SPDB_SOCKET → $XDG_RUNTIME_DIR/spdbd.sock\n"
 "                           → /run/spdbd.sock\n"
+"  --sock-mode MODE         socket 权限，八进制（默认 0600）\n"
+"  --sock-owner UID[:GID]   bind 后 chown socket（sudo 启动时给调用者 UID）；\n"
+"                           失败则报错退出，不静默\n"
+"  --require-mtu N          要求链路 mtu >= N，否则启动失败退出（实机测试用）\n"
 "  --queue N                执行队列深度（默认 8），满则 error=queue_full\n"
 "  --accept-timeout-ms N    等 run_begin 的超时（默认 2000）\n"
 "  --accept-retries N       等 run_begin 期间重发 cmd 的次数（默认 3）\n"
@@ -122,6 +142,53 @@ bool parse_int(const char* s, int* out)
     if (end == nullptr || *end != '\0')
         return false;
     *out = static_cast<int>(v);
+    return true;
+}
+
+// 八进制 mode（`--sock-mode 0640` / `--sock-mode 0660`）。
+bool parse_mode(const char* s, mode_t* out, std::string* err)
+{
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long v = std::strtoul(s, &end, 8);
+    if (end == nullptr || *end != '\0' || errno != 0 || v > 07777ul) {
+        *err = std::string("bad octal mode '") + s + "'";
+        return false;
+    }
+    *out = static_cast<mode_t>(v);
+    return true;
+}
+
+// 数字 UID[:GID]。只认数字：sudo 场景拿到的就是 `$SUDO_UID`/`$SUDO_GID`，
+// 额外查 passwd 会引入「同名不同 UID」的歧义。
+bool parse_owner(const char* s, options* opt, std::string* err)
+{
+    const std::string spec(s);
+    const size_t colon = spec.find(':');
+    const std::string uid_s = (colon == std::string::npos) ? spec : spec.substr(0, colon);
+    const std::string gid_s = (colon == std::string::npos) ? std::string() : spec.substr(colon + 1);
+
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long uid = std::strtoul(uid_s.c_str(), &end, 10);
+    if (uid_s.empty() || end == nullptr || *end != '\0' || errno != 0 || uid > 0xFFFFFFFFul) {
+        *err = "--sock-owner UID must be numeric, got '" + uid_s + "'";
+        return false;
+    }
+    opt->sock_uid = static_cast<uid_t>(uid);
+    opt->sock_owner_set = true;
+
+    if (colon != std::string::npos) {
+        errno = 0;
+        const unsigned long gid = std::strtoul(gid_s.c_str(), &end, 10);
+        if (gid_s.empty() || end == nullptr || *end != '\0' || errno != 0 ||
+            gid > 0xFFFFFFFFul) {
+            *err = "--sock-owner GID must be numeric, got '" + gid_s + "'";
+            return false;
+        }
+        opt->sock_gid = static_cast<gid_t>(gid);
+        opt->sock_gid_set = true;
+    }
     return true;
 }
 
@@ -359,7 +426,32 @@ bool spdbd_t::init_socket(std::string* err)
         *err = "bind(" + path + "): " + strerror(errno);
         return false;
     }
-    (void)::chmod(path.c_str(), 0600);
+
+    // 先按 --sock-mode 定权限（umask 只保证创建时不是 0777）。
+    if (::chmod(path.c_str(), opt_.sock_mode) != 0) {
+        *err = "chmod(" + path + ", 0" + std::to_string(static_cast<unsigned>(opt_.sock_mode)) +
+               "): " + strerror(errno);
+        (void)::unlink(path.c_str());
+        return false;
+    }
+
+    // bind 后 chown：sudo 启动的 daemon 若不做这一步，普通用户连不上。
+    // 失败**必须报错退出**——静默降级会让人以为权限已经交接好了。
+    if (opt_.sock_owner_set) {
+        const gid_t gid = opt_.sock_gid_set ? opt_.sock_gid
+                                            : static_cast<gid_t>(-1);   // -1 = 不改组
+        if (::chown(path.c_str(), opt_.sock_uid, gid) != 0) {
+            *err = "chown(" + path + ", " + std::to_string(static_cast<unsigned long long>(opt_.sock_uid)) +
+                   (opt_.sock_gid_set
+                        ? ":" + std::to_string(static_cast<unsigned long long>(opt_.sock_gid))
+                        : std::string()) +
+                   "): " + strerror(errno) +
+                   " (changing socket owner needs root)";
+            (void)::unlink(path.c_str());
+            return false;
+        }
+    }
+
     if (::listen(listen_fd_, 16) != 0) {
         *err = std::string("listen: ") + strerror(errno);
         return false;
@@ -376,13 +468,20 @@ void spdbd_t::print_banner() const
     if (have_mac_)
         spdbwire::mac_str(my_mac_).copy(mac, 17);
     const int mtu = link_->mtu();
-    printf("[spdbd] link=%s mac=%s mtu=%d carrier=%s sock=%s queue=%d\n",
+    // 实机启动第一屏就是这一行（草案 §2.5）：iface / MAC / MTU / carrier。
+    printf("[spdbd] link=%s mac=%s mtu=%d carrier=%s\n",
            link_->describe().c_str(), mac, mtu,
-           link_->carrier() ? "up" : "down",
-           opt_.sock_path.c_str(), opt_.queue_limit);
-    if (mtu > 0 && mtu < static_cast<int>(kSpdbMaxL2))
-        printf("[spdbd] warn: mtu %d < %u，>%d B 的 log 帧会在本机被丢\n",
-               mtu, static_cast<unsigned>(kSpdbMaxL2), mtu);
+           link_->carrier() ? "up" : "down");
+    printf("[spdbd] sock=%s mode=0%o queue=%d\n",
+           opt_.sock_path.c_str(), static_cast<unsigned>(opt_.sock_mode),
+           opt_.queue_limit);
+    // 9000 是实机直连的目标 MTU（kSpdbMaxL2=9014 含 14 B 以太头）。
+    // 不够不阻止启动（小命令照样能跑），但 >1514 B 的 log 帧会被驱动丢掉，
+    // daemon 只会看到 run_end 的帧/记录缺口（§6.3 的缺口解释）。
+    if (mtu > 0 && mtu < kSpdbMinMtu)
+        printf("[spdbd] warn: mtu %d < %d，>1514 B 的 log 帧会在本机被丢；"
+               "sudo ip link set dev <if> mtu 9000\n",
+               mtu, kSpdbMinMtu);
     fflush(stdout);
 }
 
@@ -1188,16 +1287,32 @@ int spdbd_t::run()
         return 3;
     }
 
-    if (opt_.check) {
-        print_banner();
-        return 0;
+    // 打印启动横幅（link=/mac=/mtu=/carrier=）是实机第一屏；--check 与
+    // --require-mtu 都在这一行之后判定，方便人对着日志核对。
+    print_banner();
+
+    if (opt_.require_mtu > 0) {
+        const int mtu = link_->mtu();
+        if (mtu <= 0) {
+            fprintf(stderr, "[spdbd] --require-mtu %d but mtu unknown\n",
+                    opt_.require_mtu);
+            return 3;
+        }
+        if (mtu < opt_.require_mtu) {
+            fprintf(stderr, "[spdbd] --require-mtu %d but mtu=%d "
+                            "(sudo ip link set dev <if> mtu %d)\n",
+                    opt_.require_mtu, mtu, opt_.require_mtu);
+            return 3;
+        }
     }
+
+    if (opt_.check)
+        return 0;
 
     if (!init_socket(&err)) {
         fprintf(stderr, "[spdbd] ipc: %s\n", err.c_str());
         return 3;
     }
-    print_banner();
 
     struct sigaction sa {};
     sa.sa_handler = on_signal;
@@ -1317,6 +1432,24 @@ int main(int argc, char** argv)
             opt.sock_path = need("--sock");
         } else if (a == "--src-mac") {
             opt.src_mac = need("--src-mac");
+        } else if (a == "--sock-mode") {
+            std::string perr;
+            if (!parse_mode(need("--sock-mode"), &opt.sock_mode, &perr)) {
+                fprintf(stderr, "spdbd: %s\n", perr.c_str());
+                return 2;
+            }
+        } else if (a == "--sock-owner") {
+            std::string perr;
+            if (!parse_owner(need("--sock-owner"), &opt, &perr)) {
+                fprintf(stderr, "spdbd: %s\n", perr.c_str());
+                return 2;
+            }
+        } else if (a == "--require-mtu") {
+            if (!parse_int(need("--require-mtu"), &opt.require_mtu) ||
+                opt.require_mtu < 1) {
+                fprintf(stderr, "spdbd: bad --require-mtu\n");
+                return 2;
+            }
         } else if (a == "--queue") {
             if (!parse_int(need("--queue"), &opt.queue_limit) || opt.queue_limit < 1)
                 { fprintf(stderr, "spdbd: bad --queue\n"); return 2; }

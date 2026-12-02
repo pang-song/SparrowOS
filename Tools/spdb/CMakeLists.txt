@@ -8,7 +8,7 @@
 #   cmake -S Tools/spdb -B /tmp/build-spdb
 #   cmake --build /tmp/build-spdb -j
 #
-# 产物：spdbd、spdb-run、spdb-status、spdb-emu
+# 产物：spdbd、spdb-run、spdb-tail、spdb-status、spdb-emu
 #
 # 帧格式唯一真值 = 内核头 src/include/net/spdb/spdb_frame_common.h，
 # 本工程通过 include 路径直接引用，**不复制偏移/常量**。
@@ -33,11 +33,13 @@ target_compile_options(spdb_common INTERFACE -Wall -Wextra)
 
 add_executable(spdbd      daemon/spdbd.cpp)
 add_executable(spdb-run   cli/spdb_run.cpp)
+add_executable(spdb-tail  cli/spdb_tail.cpp)
 add_executable(spdb-status cli/spdb_status.cpp)
 add_executable(spdb-emu   emu/spdb_emu.cpp)
 
 target_link_libraries(spdbd       PRIVATE spdb_common)
 target_link_libraries(spdb-run    PRIVATE spdb_common)
+target_link_libraries(spdb-tail   PRIVATE spdb_common)
 target_link_libraries(spdb-status PRIVATE spdb_common)
 target_link_libraries(spdb-emu    PRIVATE spdb_common)
 
