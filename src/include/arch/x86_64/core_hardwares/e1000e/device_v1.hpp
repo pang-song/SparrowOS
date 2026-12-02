@@ -651,8 +651,13 @@ public:
 
     /**
      * 注册某类 EtherType 的 sink（实现见文件末尾的自由函数）。
-     * **只允许在 RX 停止时调用**；同一类别重复注册相同 (ops, ctx) 幂等
-     * 成功，不同则失败。未注册的类别只计 `unhandled[]`，帧照常交还。
+     *
+     * **线程上下文**；允许 RX 运行期注册/注销：`deliver` 与本函数在
+     * 同一把 sink 锁内串行，注销返回后保证没有在飞 `deliver` 还拿着
+     * 这个 ctx（前端必须在注册前把消费者准备好、注销后再释放 ctx）。
+     *
+     * 同一类别重复注册相同 (ops, ctx) 幂等成功，不同则失败；未注册的
+     * 类别只计 `unhandled[]`，帧照常交还。
      *
      * 接口层（`net::device`）的入口；自由函数版本保留给只拿得到
      * 全局表的调用方（v1 单设备，两者共用同一张表）。
@@ -1048,7 +1053,8 @@ private:
 
 /**
  * v1 单设备的 RX sink 注册表（自由函数，见 rx_sink_register 的注释）。
- * 注册/注销只允许在 RX 停止时调用；未注册类别只计 unhandled。
+ * 注册/注销是线程入口，允许 RX 运行期调用（deliver 与注销在同一把
+ * sink 锁内串行，注销返回后无在飞 deliver）；未注册类别只计 unhandled。
  */
 loc_code_t e1000e_rx_sink_register(e1000e_device_v1_t::rx_class_t cls,
                                    const e1000e_device_v1_t::rx_sink_ops* ops,

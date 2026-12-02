@@ -132,9 +132,7 @@ constexpr uint32_t kRxSinkCount =
     static_cast<uint32_t>(rx_class_t::count);
 rx_sink_entry_t g_rx_sinks[kRxSinkCount];
 spinlock_cpp_t  g_rx_sink_lock;
-/// RX 是否已开（rx_start 成功后置 true，rx_stop 进入时置 false）。
-/// 注册/注销只允许在 false 窗口内进行。
-bool            g_rx_active = false;
+
 
 struct rx_class_result_t {
     rx_class_t cls;
@@ -288,8 +286,6 @@ loc_code_t e1000e_rx_sink_register(e1000e_device_v1_t::rx_class_t cls,
         return SRC_LOC();
     if (cls >= e1000e_device_v1_t::rx_class_t::count)
         return SRC_LOC();
-    if (g_rx_active)
-        return SRC_LOC();               // RX 已开：拒绝运行期热插拔
 
     const uint32_t idx = static_cast<uint32_t>(cls);
     spinlock_interrupt_about_guard g(g_rx_sink_lock);
@@ -306,8 +302,6 @@ loc_code_t e1000e_rx_sink_register(e1000e_device_v1_t::rx_class_t cls,
 loc_code_t e1000e_rx_sink_unregister(e1000e_device_v1_t::rx_class_t cls)
 {
     if (cls >= e1000e_device_v1_t::rx_class_t::count)
-        return SRC_LOC();
-    if (g_rx_active)
         return SRC_LOC();
 
     const uint32_t idx = static_cast<uint32_t>(cls);
@@ -535,21 +529,32 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
 
         // 正式 RX：分类后交给已注册的 sink（ISR 上下文）。
         // 未注册的类别只计 unhandled；描述符照常交还。
+        //
+        // `deliver` 在 **sink 锁内**调用：注销/换绑也取同一把锁，因此
+        // `rx_sink_unregister()` 返回后可以保证「没有在飞 deliver 还在用
+        // 这个 ctx」，允许 RX 运行期安全热插拔（online 已常开 RX）。
+        // 锁序：`g_rx_sink_lock > 前端叶锁 > task_lock`（前端在锁外
+        // `bq_flush_pending` 时本锁仍持有，顺序仍成立；反向路径不存在）。
         if (good) {
             const uint32_t ci = static_cast<uint32_t>(cls.cls);
-            rx_sink_entry_t sink{};
+            rx_frame_view_t view{};
+            view.data      = frame;
+            view.len       = len;
+            view.ethertype = cls.ethertype;
+            view.vlan_tci  = cls.vlan_tci;
+            view.flags     = cls.flags;
+
+            uint32_t r = 0;
+            bool delivered = false;
             {
                 spinlock_interrupt_about_guard g(g_rx_sink_lock);
-                sink = g_rx_sinks[ci];
+                const rx_sink_entry_t& sink = g_rx_sinks[ci];
+                if (sink.ops != nullptr && sink.ops->deliver != nullptr) {
+                    r = sink.ops->deliver(sink.ctx, &view);
+                    delivered = true;
+                }
             }
-            if (sink.ops != nullptr && sink.ops->deliver != nullptr) {
-                rx_frame_view_t view{};
-                view.data      = frame;
-                view.len       = len;
-                view.ethertype = cls.ethertype;
-                view.vlan_tci  = cls.vlan_tci;
-                view.flags     = cls.flags;
-                const uint32_t r = sink.ops->deliver(sink.ctx, &view);
+            if (delivered) {
                 ++rx_stats_.sink_delivered;
                 if ((r & kRxSinkWoke) != 0) {
                     ++rx_stats_.sink_woke;
@@ -692,7 +697,6 @@ loc_code_t e1000e_device_v1_t::rx_start_with(uint32_t buf_bytes)
         write_reg(regs::IMS, ims_armed_);
     }
     flush_mmio();
-    g_rx_active = true;
     return 0;
 }
 
@@ -701,7 +705,6 @@ loc_code_t e1000e_device_v1_t::rx_stop()
     if (regs_ == nullptr)
         return 0;
 
-    g_rx_active = false;
     const bool was_ready = rx_.state == rx_state_t::ready;
     if (!was_ready && (ims_armed_ & kRxCauseMask) == 0)
         return 0;                       // 从未 start：幂等成功
@@ -733,23 +736,15 @@ loc_code_t e1000e_device_v1_t::rx_stop()
     ktime::microsecond_polling(kDrainTimeoutUs);
 
     // ⑤ 通知各协议前端：RX 要停了，叫醒它们自己的等待者。
+    //    在 sink 锁内调用：与 deliver / 注销同一把锁，注销方不会在
+    //    quiesce 还拿着 ctx 时把 ctx 释放掉。
     {
-        rx_sink_ops quiesce_ops[kRxSinkCount] = {};
-        void*       quiesce_ctx[kRxSinkCount] = {};
-        uint32_t    n = 0;
-        {
-            spinlock_interrupt_about_guard g(g_rx_sink_lock);
-            for (uint32_t i = 0; i < kRxSinkCount; ++i) {
-                if (g_rx_sinks[i].ops != nullptr &&
-                    g_rx_sinks[i].ops->quiesce != nullptr) {
-                    quiesce_ops[n] = *g_rx_sinks[i].ops;
-                    quiesce_ctx[n] = g_rx_sinks[i].ctx;
-                    ++n;
-                }
-            }
+        spinlock_interrupt_about_guard g(g_rx_sink_lock);
+        for (uint32_t i = 0; i < kRxSinkCount; ++i) {
+            if (g_rx_sinks[i].ops != nullptr &&
+                g_rx_sinks[i].ops->quiesce != nullptr)
+                g_rx_sinks[i].ops->quiesce(g_rx_sinks[i].ctx);
         }
-        for (uint32_t i = 0; i < n; ++i)
-            quiesce_ops[i].quiesce(quiesce_ctx[i]);
     }
 
     // ⑥ 拆环。ISR 已停、sink 已 quiesce。

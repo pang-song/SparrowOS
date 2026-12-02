@@ -40,7 +40,9 @@ struct spdb_rx_stats_t {
 };
 
 /// 在 `dev` 上分配槽环并注册 spdb sink（`net::rx_class_t::spdb`）。
-/// 必须在该设备 RX 停止时调用；`dev` 必须活到 `spdb_rx_stop()`。
+/// 线程上下文；允许设备 RX 正在运行（注册/注销与 deliver 串行）。
+/// `dev` 必须活到 `spdb_rx_stop()`；推荐先 `spdb_rx_stop()` 再
+/// `dev->rx_stop()`（与驱动 quiesce 同序），注销返回后前端才可以释放槽环。
 loc_code_t spdb_rx_start(net::device* dev, uint32_t depth, uint32_t stride);
 
 /// 注销 sink 并释放槽环。驱动 RX 已停止后调用；幂等。

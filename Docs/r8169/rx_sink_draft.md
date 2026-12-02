@@ -9,8 +9,8 @@
 > sink ops 提升到 `src/include/net/net_device.h` 的 `net::device` 纯虚接口，
 > 两个驱动实现它，`spdb_rx` 改为设备无关。
 >
-> 落地状态见 §9；尚未完成的部分（`online` 常开、D1 槽环删除、kshell 迁移）
-> 仍按 S0-c/S0-d 执行。
+> 落地状态见 §9：S0-a/b/c1/c2/d 已落地；只剩 S0-c3（实机三窗回归）
+> 按原脚本跑一遍确认行为不变。
 >
 > 输入：
 > - `src/include/arch/x86_64/core_hardwares/e1000e/device_v1.hpp`（正式 RX 参照）
@@ -124,7 +124,6 @@ loc_code_t r8169_rx_sink_unregister(r8169_rx::rx_class_t);
 loc_code_t rx_start();
 loc_code_t rx_stop();
 uint32_t   rx_drain(bool* woke_out = nullptr);   // ISR 专用
-bool       rx_sink_window_open() const;          // 注册窗口判据
 ```
 
 ### 2.2 历史名字怎么处理
@@ -138,8 +137,10 @@ bool       rx_sink_window_open() const;          // 注册窗口判据
 
 ### 2.3 注册纪律（与 e1000e 一致）
 
-- **只允许在 RX 停止时调用**：`rx_sink_window_open()` 为真
-  （`rx_state == off && !armed`）才放行；运行期热插拔返回 `SRC_LOC()`。
+- **线程上下文，允许 RX 运行期注册/注销**：`deliver` 与注册/注销在同一把
+  sink 锁内串行，**注销返回后保证没有在飞 `deliver` 还拿着这个 ctx**。
+  前端必须先建好消费者再注册、先注销再释放 ctx（`online` 常开 RX，
+  前端不可能等到 RX 停才挂上来）。
 - 同一类别重复注册相同 `(ops, ctx)` 幂等成功，不同则失败；
   同一类别只允许一个 sink（单消费者）。要多消费者就在该 sink 的
   `deliver` 内部再分发，驱动不管。
@@ -223,8 +224,8 @@ offline
   环已 ready 时只把槽环挂上去，不重复建环；`rx_disarm()` 只摘槽环，
   不拆 online 拥有的环。
 - `rx_start()` 已 ready 时幂等 0；`rx_stop()` 从未 start 时幂等 0。
-- 注册必须在 `online()` 之前完成；`rx_start()` 之后 `rx_sink_window_open()`
-  为假，`r8169_rx_sink_register` 返回失败。
+- 注册/注销是线程入口，允许在 `online()` 之后（RX 常开）进行；
+  注销返回即保证没有在飞 `deliver`，所以前端可以安全释放自己的 ctx。
 
 ### 4.1 与 e1000e 的生命周期差异
 
@@ -345,8 +346,9 @@ on_interrupt:
 | **S0-a** | ✅ 本跳：`net::device` 纯虚接口 + `net/` 共享 view/class + 两驱动实现 + r8169 sink 分发 + `spdb_rx` 设备无关 | 所有相关 TU `-fsyntax-only` 通过 |
 | **S0-b** | ✅ 并入 S0-a：`rx_scan` 先投 sink，未注册才回落 D1 槽环；`rx_start/rx_stop` 落地，`rx_arm/disarm` 改为复用它们 | `rx_d1/rx_d2` 仍走槽环路径，计数恒等式不变 |
 | **S0-c1** | ✅ `online()` 末尾 `rx_start()`、`offline()` 开头 `rx_stop()`；`rx_arm/rx_disarm` 改为「只挂/只摘槽环」，D1 命令在常开 RX 下继续可用 | 编译 + TCG 通过 |
-| **S0-c2** | ⬜ 待做：删 `rx_arm/rx_disarm/rx_slot_*` 与槽环成员；`rx_d1/rx_d2` 改走 `spdb_rx` | 实机三窗结果不变；`rx_ok ≈ sink + unhandled` |
-| **S0-d** | ⬜ 待做：`status` 加 RX 摘要；`Docs/LockDiscipline.md` 增删对应行（槽环锁删除） | 只读 CI + 实机 `status` |
+| **S0-c2** | ✅ 删除 `rx_arm/rx_disarm/rx_slot_*` 与槽环成员；`rx_d1/rx_d2` 改走 `spdb_rx`；注册改为运行期安全 | 编译 + TCG 通过 |
+| **S0-c3** | ⬜ 待做：实机三窗回归（脚本与 tester 不变） | `rx_ok ≈ sink + unhandled`，D1/D2 判据不变 |
+| **S0-d** | ✅ `status` 加 RX 摘要（sink/unhandled/irqs）；`Docs/LockDiscipline.md` 删槽环锁、补 sink 锁序 | 编译通过；TCG 零变化 |
 
 拆分理由：S0-b 是「加投递、不改控制面」，S0-c 才动生命周期；两跳之间
 可以跑 `rx_d1` 回归，证明 sink 化没有改变收帧结果。锁档案与代码同
@@ -378,6 +380,10 @@ commit 更新（宪法 §3.3）。
 | `src/include/.../r8169/r8169_device_v1.hpp` | 继承 `net::device`；`namespace r8169_rx` 变别名壳；`r8169_frame_descriptor_t` 变别名；补 `rx_start/rx_stop/rx_sink_*/name/ready/link_*` |
 | `src/arch/.../r8169/device_v1_rx.cpp` | sink 表 + 注册/注销 + `rx_scan` 投递（未注册回落 D1 槽环）+ `rx_start/rx_stop`；`rx_arm/rx_disarm` 改为复用它们（on line 常开时只挂/只摘槽环） |
 | `src/arch/.../r8169/device_v1_lifecycle.cpp` | `online()` 末尾 `rx_start()`（失败回滚 TX/中断面）；`offline()` 开头 `rx_stop()`（在 `isr_teardown()` 之前） |
+| `src/arch/.../e1000e/device_v1_rx.cpp` | 两驱动 `deliver` 移入 sink 锁内；删除“RX 停止才可注册”的 `g_rx_active` 门 |
+| `src/arch/.../r8169/r8169_kshell_job.cpp` | `rx_d1/rx_d2` 改用 `spdb_rx_start/take/wait/stats/stop`；报告前 `rx_tally_snapshot()` |
+| `src/arch/.../r8169/r8169_kshell_commands.cpp` | `status` 增 RX 摘要行 |
+| `Docs/LockDiscipline.md` | 删 `rx_slot_lock_`，补 `g_rx_sink_lock` 与锁序 |
 | `src/include/net/spdb/spdb_rx.h` / `spdb_rx.cpp` | `spdb_rx_start(net::device*, depth, stride)`；只依赖 `net::`，不再 include 具体设备头 |
 
 **行为保持**：

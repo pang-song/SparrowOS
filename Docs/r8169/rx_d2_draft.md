@@ -20,8 +20,13 @@
 > 机器事实、原始日志、tester 侧记录只落 `real_mechain_test`。
 >
 > **2026-12-02 后续**：正式 RX（sink 注册 + ISR 分发 + `online` 常开）的接口
-> 与纪律见 `Docs/r8169/rx_sink_draft.md`。本文件 D1/D2 的槽环在 S0-c 落地时
-> 删除，届时本文 §3.2 / §6 / §7 的槽环部分一并作废。
+> 与纪律见 `Docs/r8169/rx_sink_draft.md`。
+>
+> **S0-c2 已落地（同上日期）**：设备内嵌槽环与 `rx_arm/rx_disarm/rx_slot_*`
+> 已删除，槽环搬进 `src/net/spdb/spdb_rx.*`；`rx_d1/rx_d2` 命令现在通过
+> `spdb_rx_start(dev, depth, stride)` 注册 sink、从 `spdb_rx_take/wait` 消费。
+> 本文 §3.2 / §6 / §7 中「设备内嵌槽环 / `rx_slot_*`」的描述是当时的设计
+> 记录，**不再是代码现状**；判据与线上格式不变。
 
 ---
 

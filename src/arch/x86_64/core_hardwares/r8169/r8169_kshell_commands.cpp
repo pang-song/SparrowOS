@@ -297,6 +297,29 @@ void print_status(r8169_v1& dev, exec_log_slice& out)
               static_cast<unsigned long>(dev.stats().isr_spurious),
               static_cast<unsigned long>(dev.stats().ack_window_events),
               static_cast<unsigned long>(dev.stats().doorbell_rekicks));
+
+    const auto& rs = dev.rx_stats();
+    out.print(klog::level::NOTICE,
+              "[r8169] rx ready=%u frames=%lu bytes=%lu sink=%lu woke=%lu "
+              "unhandled=%lu/%lu/%lu/%lu/%lu bad=%lu runt=%lu oversize=%lu "
+              "frag=%lu irqs=%lu ovf=%lu rxerr=%lu\n",
+              dev.rx_ready() ? 1u : 0u,
+              static_cast<unsigned long>(rs.frames),
+              static_cast<unsigned long>(rs.bytes),
+              static_cast<unsigned long>(rs.sink_delivered),
+              static_cast<unsigned long>(rs.sink_woke),
+              static_cast<unsigned long>(rs.unhandled[0]),
+              static_cast<unsigned long>(rs.unhandled[1]),
+              static_cast<unsigned long>(rs.unhandled[2]),
+              static_cast<unsigned long>(rs.unhandled[3]),
+              static_cast<unsigned long>(rs.unhandled[4]),
+              static_cast<unsigned long>(rs.bad_frame),
+              static_cast<unsigned long>(rs.runt),
+              static_cast<unsigned long>(rs.oversize),
+              static_cast<unsigned long>(rs.fragmented),
+              static_cast<unsigned long>(dev.stats().rx_irqs),
+              static_cast<unsigned long>(dev.stats().rx_overflow_irqs),
+              static_cast<unsigned long>(dev.stats().rx_err_irqs));
 }
 
 KURD_t do_online(const line_t& line, exec_log_slice& out)

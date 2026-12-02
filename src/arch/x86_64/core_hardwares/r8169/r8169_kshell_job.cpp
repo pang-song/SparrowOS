@@ -39,6 +39,7 @@
 #include "memory/FreePagesAllocator.h"                // 帧缓冲
 #include "memory/main_phyaddr_access_window.h"        // PHYACC_VA
 #include "memory/memory_base.h"                       // page_state_t
+#include "net/spdb/spdb_rx.h"                         // D1/D2 槽环前端（设备无关）
 #include "shell/kshell_v2.h"                          // kshell_v2_job_register
 #include "util/lock.h"                                // spinlock_cpp_t
 
@@ -1002,9 +1003,10 @@ KURD_t do_tx_job(exec_log_slice& out)
 // D1 作业：ISR → 槽环 → 睡眠轮询消费者 + seq 位图
 // ════════════════════════════════════════════════════════════════
 //
-// 与 D0 的差别只有三处：① 中断真的 arm 了（`rx_arm`）；② 帧由 ISR 拷进
-// 槽环，消费者从槽环取；③ 消费者手里有 seq 位图与 deadline。环、帧级校验、
-// 分类、描述符交还全部复用设备层，一行不改。
+// 与 D0 的差别只有三处：① RX 中断由 online 常开（旧 `rx_arm` 已删除）；
+// ② 帧由 ISR 经 sink 投递进 `spdb_rx` 槽环（设备无关前端），消费者从
+// 槽环取；③ 消费者手里有 seq 位图与 deadline。环、帧级校验、分类、
+// 描述符交还全部复用设备层，一行不改。
 
 namespace {
 
@@ -1271,8 +1273,8 @@ KURD_t rx_d1_body(void* arg)
         rc = static_cast<uint64_t>(SRC_LOC());
     if (rc == 0) {
         __builtin_memset(static_cast<void*>(bmp), 0, bmp_bytes);
-        // ② arm：槽环 + 硬件环 + RX 中断（顺序见 `rx_arm`）
-        if (dev->rx_arm(kRxd1SlotDepth, kRxd1SlotStride) != 0)
+        // ② 挂前端槽环（RX 已由 online 常开；spdb_rx 只注册 sink）
+        if (spdb_rx_start(dev, kRxd1SlotDepth, kRxd1SlotStride) != 0)
             rc = static_cast<uint64_t>(SRC_LOC());
     }
 
@@ -1306,8 +1308,6 @@ KURD_t rx_d1_body(void* arg)
     const uint64_t err0 = dev->stats().rx_err_irqs;
     const uint64_t isr0 = dev->stats().isr_entries;
     uint64_t wait_calls = 0;
-    uint64_t wait_blocks = 0;
-    uint64_t wait_wakes = 0;
     uint64_t received = 0;
     uint64_t consumed = 0;
     uint64_t duplicate = 0;
@@ -1325,7 +1325,7 @@ KURD_t rx_d1_body(void* arg)
         for (;;) {
             uint32_t got = 0;
             uint16_t len = 0;
-            while (dev->rx_slot_take(g_rx_d1_frame, kRxd1FrameCap, &len)) {
+            while (spdb_rx_take(g_rx_d1_frame, kRxd1FrameCap, &len)) {
                 ++got;
                 ++consumed;
 
@@ -1372,13 +1372,7 @@ KURD_t rx_d1_body(void* arg)
                 if (now_us() >= deadline_us)
                     break;
                 ++wait_calls;
-                const uint64_t r = dev->rx_slot_wait();
-                if (r == 0)
-                    ;                       // 帧在 take 与 wait 之间到了
-                else {
-                    ++wait_blocks;
-                    ++wait_wakes;
-                }
+                spdb_rx_wait();             // 内部判空后才真正落槽；唤醒由 sink 完成
                 continue;
             }
 
@@ -1394,7 +1388,7 @@ KURD_t rx_d1_body(void* arg)
 
             const uint64_t now = now_us();
             if (now >= next_progress_us) {
-                const auto ss = dev->rx_slot_stats();
+                const auto ss = spdb_rx_stats();
                 job_log(klog::level::INFO,
                         "[r8169] rx_slot: progress received=%lu/%u consumed=%lu "
                         "enq=%lu drop=%lu irqs=%lu\n",
@@ -1412,12 +1406,15 @@ KURD_t rx_d1_body(void* arg)
         }
     }
 
-    // ⑤ disarm（先 dump tally，再停接收；报告在 disarm 之后采样）
-    if (dev->rx_state() == r8169_v1::rx_state_t::ready ||
-        dev->rx_armed() || dev->rx_slot_stats().ready)
-        (void)dev->rx_disarm();
+    // ⑤ 摘前端（sink 注销在 sink 锁内串行，返回后无在飞 deliver）；
+    //    RX 由 online 常开，这里**不**拆硬件环。报告前抓一次 tally：
+    //    tally 只在 CmdRxEnb=1 时可读，窗口结束时不拆环正好还能读。
+    if (spdb_rx_ready())
+        (void)spdb_rx_stop();
 
-    const auto ss = dev->rx_slot_stats();
+    (void)dev->rx_tally_snapshot();
+
+    const auto ss = spdb_rx_stats();
     const auto& st = dev->rx_stats();
     const auto& rep = dev->rx_report();
     const auto& h0 = rep.at_setup;
@@ -1451,9 +1448,9 @@ KURD_t rx_d1_body(void* arg)
         g_rx_d1_report.runt         = st.runt;
         g_rx_d1_report.oversize_frame = st.oversize;
         g_rx_d1_report.len_saturated = st.len_saturated;
-        g_rx_d1_report.wait_calls   = wait_calls;
-        g_rx_d1_report.wait_blocks  = wait_blocks;
-        g_rx_d1_report.wait_wakes   = wait_wakes;
+        g_rx_d1_report.wait_calls   = ss.wait_calls;
+        g_rx_d1_report.wait_blocks  = ss.wait_calls;   // spdb 里 wait_calls = 真正落槽次数
+        g_rx_d1_report.wait_wakes   = ss.wait_wakes;
         g_rx_d1_report.wake_calls   = ss.wake_calls;
         g_rx_d1_report.wake_safety  = ss.wake_safety;
         g_rx_d1_report.rx_irqs      = dev->stats().rx_irqs - irq0;
@@ -1670,8 +1667,9 @@ static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
                   "[r8169] %s: device not tx_ready (run online first)\n", tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
-    if (dev->rx_state() != r8169_v1::rx_state_t::off || dev->rx_armed()) {
-        out.print(klog::level::ERROR, "[r8169] %s: RX ring already up\n", tag);
+    if (spdb_rx_ready()) {
+        out.print(klog::level::ERROR, "[r8169] %s: spdb rx ring already attached\n",
+                  tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
 
@@ -1857,12 +1855,12 @@ KURD_t do_rx_slot(exec_log_slice& out)
         out.print(klog::level::INFO, "[r8169] rx_slot: no device object\n");
         return KURD_t{};
     }
-    const auto s = dev->rx_slot_stats();
+    const auto s = spdb_rx_stats();
     out.print(klog::level::NOTICE,
-              "[r8169] rx_slot: armed=%u ready=%u depth=%u stride=%u "
+              "[r8169] rx_slot: ready=%u depth=%u stride=%u "
               "head=%lu tail=%lu enq=%lu cons=%lu drop=%lu oversize=%lu "
-              "wakes=%lu safety=%lu consumer=%u irqs=%lu state=%u\n",
-              dev->rx_armed() ? 1u : 0u, s.ready ? 1u : 0u,
+              "wakes=%lu safety=%lu irqs=%lu rx_state=%u\n",
+              spdb_rx_ready() ? 1u : 0u,
               static_cast<unsigned>(s.depth), static_cast<unsigned>(s.stride),
               static_cast<unsigned long>(s.head),
               static_cast<unsigned long>(s.tail),
@@ -1872,7 +1870,6 @@ KURD_t do_rx_slot(exec_log_slice& out)
               static_cast<unsigned long>(s.oversize),
               static_cast<unsigned long>(s.wake_calls),
               static_cast<unsigned long>(s.wake_safety),
-              s.consumer_waiting ? 1u : 0u,
               static_cast<unsigned long>(dev->stats().rx_irqs),
               static_cast<unsigned>(dev->rx_state()));
 

@@ -187,8 +187,9 @@ loc_code_t spdb_rx_stop()
     if (!g_ready)
         return 0;
 
-    // 驱动 RX 已停后才能注销；调用方顺序：dev->rx_stop() → spdb_rx_stop()。
-    // 若 RX 仍在跑，驱动会拒绝——否则 ISR 可能拿着已释放的 ctx 投递。
+    // 注销与 ISR 的 deliver 在同一把 sink 锁内串行：本函数返回后
+    // 不会有在飞 deliver 还拿着 &g_ring，因此下面可以直接释放槽环。
+    // RX 是否仍在跑不影响安全性（online 常开时 rx 不会停）。
     const loc_code_t rc =
         g_dev != nullptr ? g_dev->rx_sink_unregister(net::rx_class_t::spdb)
                          : loc_code_t{};

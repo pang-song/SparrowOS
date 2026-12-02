@@ -150,7 +150,11 @@ public:
     virtual bool rx_ready() const = 0;
 
     /**
-     * 注册某类 EtherType 的 sink。**只允许在 RX 停止时调用**；
+     * 注册某类 EtherType 的 sink（线程上下文）。
+     *
+     * 允许 RX 运行期注册/注销：驱动保证 `deliver` 与注册/注销在同一把
+     * sink 锁内串行，**注销返回后没有在飞 `deliver` 还拿着该 ctx**。
+     * 前端必须先把消费者建好再注册，先注销再释放 ctx。
      * 同一类别重复注册相同 (ops, ctx) 幂等成功，不同则失败。
      */
     virtual loc_code_t rx_sink_register(rx_class_t cls,
