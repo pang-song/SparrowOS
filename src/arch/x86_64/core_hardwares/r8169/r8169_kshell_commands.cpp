@@ -261,13 +261,16 @@ void print_status(r8169_v1& dev, exec_log_slice& out)
               dev.stats().link_full_duplex ? 1u : 0u);
     out.print(klog::level::NOTICE,
               "[r8169] reset1=%lu reset2=%lu zero_ok=%u fw_ok=%u link_up=%u "
-              "link_ms=%u\n",
+              "link_ms=%u settle_ms=%u link_evt=%lu/%lu\n",
               static_cast<unsigned long>(dev.stats().reset_polls_used),
               static_cast<unsigned long>(dev.stats().reset2_polls_used),
               dev.stats().quiesce_zero_verified ? 1u : 0u,
               dev.stats().phy_fw_ok ? 1u : 0u,
               dev.stats().link_up ? 1u : 0u,
-              static_cast<unsigned>(dev.stats().link_waited_ms));
+              static_cast<unsigned>(dev.stats().link_waited_ms),
+              static_cast<unsigned>(dev.stats().link_settle_ms),
+              static_cast<unsigned long>(dev.stats().link_up_events),
+              static_cast<unsigned long>(dev.stats().link_down_events));
     out.print(klog::level::NOTICE,
               "[r8169] tx batches=%lu/%lu frames=%lu/%lu doorbells=%lu "
               "reclaimed=%lu stuck=%lu free=%u\n",

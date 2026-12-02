@@ -35,6 +35,17 @@ namespace rbits = r8169_abi::bits;
 namespace phyabi = r8169_abi::phy;
 namespace fwabi = r8169_abi::fw;
 
+// 链路稳定窗口（v1 剪枝：只在 online 等一次，之后整个生命周期不再判链路）。
+// 物理事实：本端 PHY 报 link up ≠ 线上已可收——对端驱动在链路建立后还要
+// 重编程 RX（秒级窗口）。实机复跑实测：本端 link-up 到对端 RX 就绪差 ≈2.5 s，
+// 期间发出的 L2 裸帧全部丢失（无重传兜底）。3000 ms 覆盖该窗口。
+constexpr uint32_t kLinkSettleMs = 3000u;
+// 稳定性等待总预算：窗口内反复翻链路时，超过预算即判 online 失败，
+// 不带半稳链路进 tx_ready。
+constexpr uint32_t kLinkStableBudgetMs = 10000u;
+// 稳定性轮询间隔（与 phy_wait_link 同量级）
+constexpr uint32_t kStablePollMs = 100u;
+
 // GPHY_OCP 访问预算（Linux rtl_loop_wait 的量级）
 constexpr uint32_t kOcpPollCount      = 10;
 constexpr uint32_t kOcpPollIntervalUs = 25;
@@ -718,6 +729,102 @@ loc_code_t r8169_device_v1_t::phy_wait_link(uint32_t timeout_ms,
     }
 }
 
+/**
+ * 链路连续稳定窗口（v1 剪枝的唯一落点，只在 online 里调用）。
+ *
+ * 为什么需要它（实机复跑，见 `Docs/r8169/tx_link_stability_draft.md`）：
+ *   `phy_wait_link()` 的判据是**本端 PHY** 的 BMSR link 位；对端驱动在链路
+ *   建立后还要重新 open/configure（重编程 RX、调 C-state 等），那个窗口里
+ *   线上收到的帧直接丢。L2 裸帧没有重传兜底，所以发送侧必须等。
+ *
+ * 判据：link 位（且 autoneg 完成）**连续 `settle_ms` 不翻转**才算稳；
+ * 中途任一帧读到 down 就清零计时重来。总耗时超过 `budget_ms` 判失败。
+ *
+ * 与 Linux 的对应：phylib 以 `PHY_STATE_TIME = HZ`（1 s）轮询、只在翻转时
+ * `phy_link_up()`；它没有「等对端」语义（丢包靠 TCP 重传吸收）。我们把这个
+ * 偶然缓冲换成显式窗口。
+ */
+loc_code_t r8169_device_v1_t::phy_wait_link_stable(uint32_t settle_ms,
+                                                   uint32_t budget_ms,
+                                                   uint32_t* waited_ms)
+{
+    if (waited_ms != nullptr)
+        *waited_ms = 0;
+    if (regs_ == nullptr || settle_ms == 0u)
+        return SRC_LOC();
+
+    const uint64_t start = ktime::get_microsecond_stamp();
+    uint64_t stable_since = 0;      // 本次连续 up 的起点；0 = 当前不在 up
+    uint32_t last_log_ms = 0;
+
+    for (;;) {
+        bool link = false;
+        bool aneg = false;
+        uint16_t bmsr = 0;
+        if (!phy_read_status(&link, &aneg, &bmsr)) {
+            log_line(klog::level::ERROR, "phy: settle: BMSR read failed");
+            return SRC_LOC();
+        }
+
+        const uint64_t now = ktime::get_microsecond_stamp();
+        const uint32_t elapsed_ms = static_cast<uint32_t>((now - start) / 1000ull);
+
+        if (link && aneg) {
+            if (stable_since == 0) {
+                stable_since = now;
+                log_line(klog::level::INFO,
+                         "phy: link up, settling %u ms (bmsr=0x%04x)",
+                         static_cast<unsigned>(settle_ms),
+                         static_cast<unsigned>(bmsr));
+            } else {
+                const uint32_t stable_ms = static_cast<uint32_t>(
+                    (now - stable_since) / 1000ull);
+                if (stable_ms >= settle_ms) {
+                    if (waited_ms != nullptr)
+                        *waited_ms = elapsed_ms;
+                    log_line(klog::level::INFO,
+                             "phy: link stable after %u ms "
+                             "(settle=%u ms, bmsr=0x%04x)",
+                             static_cast<unsigned>(elapsed_ms),
+                             static_cast<unsigned>(settle_ms),
+                             static_cast<unsigned>(bmsr));
+                    return 0;
+                }
+            }
+        } else if (stable_since != 0) {
+            // 窗口内又翻了：清零重来。这是「本端也不稳」，与对端慢不同，
+            // 必须留下证据。
+            log_line(klog::level::WARNING,
+                     "phy: link dropped during settle "
+                     "(bmsr=0x%04x link=%u aneg=%u) — restart window",
+                     static_cast<unsigned>(bmsr), link ? 1u : 0u,
+                     aneg ? 1u : 0u);
+            stable_since = 0;
+        }
+
+        if (elapsed_ms >= last_log_ms + 1000u) {
+            last_log_ms = elapsed_ms;
+            log_line(klog::level::INFO,
+                     "phy: settling... %u ms (bmsr=0x%04x link=%u aneg=%u)",
+                     static_cast<unsigned>(elapsed_ms),
+                     static_cast<unsigned>(bmsr), link ? 1u : 0u,
+                     aneg ? 1u : 0u);
+        }
+
+        if (elapsed_ms >= budget_ms) {
+            log_line(klog::level::ERROR,
+                     "phy: link did not stay up %u ms within %u ms "
+                     "(bmsr=0x%04x) — online fails",
+                     static_cast<unsigned>(settle_ms),
+                     static_cast<unsigned>(budget_ms),
+                     static_cast<unsigned>(bmsr));
+            return SRC_LOC();
+        }
+
+        kthread_sleep(static_cast<uint64_t>(kStablePollMs) * 1000ull);
+    }
+}
+
 loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(uint32_t link_timeout_ms,
                                                     uint32_t* waited_ms,
                                                     bool* up)
@@ -861,6 +968,18 @@ loc_code_t r8169_device_v1_t::phy_bringup(const r8169_blob_desc* fw)
                  "phy: link down — online fails (MAC would hold TX descriptors)");
         return SRC_LOC();
     }
+
+    // B6″（2026-12-02）：本端 link-up 只是 PHY 视角。对端驱动在链路建立后
+    // 还要重编程 RX（秒级窗口），此窗口内发出的帧全丢且无重传。v1 剪枝：
+    // online 一次等稳，之后整个生命周期不再判链路。
+    uint32_t settle_waited_ms = 0;
+    if (phy_wait_link_stable(kLinkSettleMs, kLinkStableBudgetMs,
+                             &settle_waited_ms) != 0) {
+        log_line(klog::level::ERROR,
+                 "phy: link unstable — online fails (not entering tx_ready)");
+        return SRC_LOC();
+    }
+    stats_.link_settle_ms = settle_waited_ms;
 
     phase_ = phase_t::phy_ready;
     return 0;

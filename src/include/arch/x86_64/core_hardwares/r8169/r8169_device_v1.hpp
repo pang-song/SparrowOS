@@ -162,6 +162,9 @@ public:
         bool     phy_fw_ok;             ///< 固件格式 + 播放都成功
         bool     link_up;               ///< 自协商后链路是否起来
         uint32_t link_waited_ms;        ///< 等链路实际耗时
+        uint32_t link_settle_ms;        ///< online 等链路连续稳定实际耗时
+        uint64_t link_up_events;        ///< ISR 观察到的 link 0→1 翻转次数
+        uint64_t link_down_events;      ///< ISR 观察到的 link 1→0 翻转次数
         uint32_t link_speed_mbps;       ///< 解码后的速率；0 = 未知
         bool     link_full_duplex;
 
@@ -818,6 +821,11 @@ private:
     loc_code_t phy_reset_and_autoneg(uint32_t link_timeout_ms,
                                      uint32_t* waited_ms, bool* up);
     loc_code_t phy_wait_link(uint32_t timeout_ms, uint32_t* waited_ms, bool* up);
+    /// 链路连续稳定窗口：link 必须连续 `settle_ms` 不翻转才算稳。
+    /// v1 剪枝：**只有 `online()` 调用它**，把「物理链路稳定」收敛成
+    /// online 的唯一出口条件；数据面不再判链路（见 tx_link_stability_draft.md）。
+    loc_code_t phy_wait_link_stable(uint32_t settle_ms, uint32_t budget_ms,
+                                    uint32_t* waited_ms);
     bool phy_read_status(bool* link, bool* aneg_done, uint16_t* bmsr_raw);
     void observe_link_state();
 

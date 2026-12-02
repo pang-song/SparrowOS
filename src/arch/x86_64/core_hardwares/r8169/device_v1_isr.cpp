@@ -443,9 +443,17 @@ uint64_t r8169_device_v1_t::on_interrupt()
 
     if ((st & rbits::LinkChg) != 0) {
         const uint8_t ps = read_reg8(regs::PHYstatus);
-        link_state_ = (ps & rbits::LinkStatus) != 0
-                          ? link_state_t::up : link_state_t::down;
-        stats_.link_up = (ps & rbits::LinkStatus) != 0;
+        const bool up = (ps & rbits::LinkStatus) != 0;
+        // 翻转计数：v1 剪枝后只有 online 等稳，运行期链路掉没掉只能靠这两个
+        // 计数（+ 事后 kshell status 对比）判定，不能再「靠反推」。
+        if (up != stats_.link_up) {
+            if (up)
+                ++stats_.link_up_events;
+            else
+                ++stats_.link_down_events;
+        }
+        link_state_ = up ? link_state_t::up : link_state_t::down;
+        stats_.link_up = up;
         ack |= static_cast<uint16_t>(rbits::LinkChg);
         schedule = true;
     }

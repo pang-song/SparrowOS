@@ -14,6 +14,9 @@
 - 单 `kernel.elf` 路径；e1000e 至少提供 **online / offline 两套**操作。
 - **online（probe）** = 全量初始化到 MAC/PHY 正常工作，**可以收发数据**；
   是否与链路层接通（link）**不影响 online 的成败**。
+  **⚠ 2026-12-02 设计方修正（作废本句）**：v1 网卡驱动（r8169/e1000e）
+  **把链路绑死在 online** —— `online` 成功 ⟺ 链路已稳定；运行期不再管理
+  链路。原文见 `Docs/Drivers/v1_link_binding_declaration.md`。
 - **offline** = 释放内存资源 + **失效化 TX/RX 的 DMA 引子**；
   **尽可能少对硬件状态机搞幺蛾子**。
 - 必须允许 **online/offline 循环**。
@@ -43,6 +46,9 @@
    零化环基址并回读，**回读不通过就绝不 free**。
 6. **资源配平**：N 轮 online/offline 之后，DMA 内存计数必须回到 0。
 7. **panic 路径不依赖堆/锁/调度**，只依赖静态存储与有界轮询。
+8. **（2026-12-02 链路绑死）online 必须等链路连续稳定**：稳定窗口内任何
+   翻转都清零重来，超时进 `failed`；运行期不再管理链路。
+   见 `Docs/Drivers/v1_link_binding_declaration.md`。
 
 ### 1.2 MUST NOT
 
@@ -58,7 +64,10 @@
    坑允许策略性绕过**（ULP / SMBus `FORCE_SMBUS` / LANPHYPC / `BMCR.PDOWN` /
    K1 / `SMB_PERST`）。绕过动作按 `e1000e_i219_tx_path_plan_draft.md` §3.2
    的具名 step 执行，有界、可记录。
-3. 不把 **link** 当作 online 成败或 TX/RX 使能的前置条件。
+3. ~~不把 **link** 当作 online 成败或 TX/RX 使能的前置条件。~~
+   **2026-12-02 设计方修正**：**link 是 online 的成败条件**（链路连续稳定
+   才允许 online 成功）；TX/RX 仍不因运行期 link 变化而启停——link 管理
+   只发生在 online 这一次。见 `Docs/Drivers/v1_link_binding_declaration.md`。
 4. offline 不动 PHY 配置、不动 NVM、不动 MAC 过滤表——只做「停 + 断 + 释放」。
 5. 不缓存跨二进制的状态：每次 online 都重新从硬件读身份/MAC/PHY 状态。
 6. 不用「自动复位/自动重试」掩盖失败；失败停在 `failed`，保留现场。
@@ -83,7 +92,9 @@ enum class phase : uint8_t {
 };
 ```
 
-**link 不是 phase**，是 `online` 内部的一个只读观测字段：
+**link 不是 phase**，是 `online` 内部的一个只读观测字段
+（**2026-12-02 修正**：link 仍是字段、不是 phase，但它是 **online 的成败
+条件**——稳定判据只在 `online` 里执行一次）：
 
 ```cpp
 enum class link_state : uint8_t { unknown, down, up };
@@ -268,13 +279,16 @@ panic 层         静态缓冲、静态对象、有界轮询
 ## 6. link 的位置
 
 - link 只是 `online` 的**观测字段**，不是 phase，不是 online 的前置条件。
+  **2026-12-02 修正**：link 仍是字段、仍不是 phase，但**是 online 的成败
+  条件** —— online 负责把链路等到稳定，稳定窗口内翻转即重来，超时即
+  `failed`。运行期仍只观测（不启停 TX/RX、不重连）。
 - `e1000e link` 命令：读 `ICR`（清 LSC）+ 双读 `BMSR` + `STATUS`，
   更新 `link`、`speed`、`duplex`、`link_gen`。
-- **TX/RX 不因 link 变化而启停**。后果要写清楚：
+- **TX/RX 不因运行期 link 变化而启停**。后果要写清楚：
   - link down 时提交的帧，硬件可能不消费（Linux 注释：控制器停止 DMA），
     `tx_stuck_us` 会增长；这是可观测的，不自动复位。
   - 「发送成功」的语义 = **描述符被硬件消费并置 DD**，不等于「上了线」。
-- `offline` 不改变 link 字段的含义；再次 online 后重新观测。
+- `offline` 不改变 link 字段的含义；再次 online 后重新观测并重新等稳。
 
 ---
 
@@ -288,7 +302,7 @@ panic 层         静态缓冲、静态对象、有界轮询
 | 多队列 / RSS / MSI-X 多向量 | 不做 |
 | TSO / 校验和卸载 / VLAN 卸载 / 巨帧 / EEE / 1588 | 不做 |
 | 固件共存（AMT/ME 的 `DRV_LOAD`、ULP 协调） | 暂不做；视为「不能危害驱动」的只读障碍 |
-| link 作为状态机 | 不做；只做观测 |
+| link 作为状态机 | 不做；**稳定判据只在 online 执行一次**（2026-12-02 链路绑死） |
 
 ---
 
@@ -318,7 +332,9 @@ CI 关键用例：
 
 1. **冷启动 → online → offline**：断言 `reset_count=0`（证明全程无复位）。
 2. **online/offline × N**：每轮后 `dma_live=0`，最后一轮仍能 online。
-3. **无 link 的 online**：断言仍成功；`link=down` 不影响 `phase=online`。
+3. **无 link 的 online**：断言**失败**（`phase=failed`，错误点=link 未稳定）；
+   **2026-12-02 修正**：原「仍成功、link=down 不影响 phase」作废——
+   链路绑死在 online，见 `Docs/Drivers/v1_link_binding_declaration.md`。
 4. **link down 下 TX**：断言 `submitted` 成功、`tx_stuck_us` 可增长、
    `offline` 仍能完成且不 free 未失效的内存。
 5. **残留模拟**：先由命令写入一个假环基址/开 TX，再 `online`，
