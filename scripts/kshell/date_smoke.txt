@@ -1,0 +1,25 @@
+# date_smoke.txt —— kshell `date` 命令的顺序脚本冒烟（构建期打进 initramfs）
+#
+# 验什么（对应 A 跳：新增宏观墙钟命令）：
+#   1. `help date` 走通 → 帮助文本表里确实登记了这条命令；
+#   2. `date` 打出 `epoch= / utc= / mono_us=` 三段；
+#   3. 连打两次 `date` → `mono_us` 必须单调递增（同一个钟，不是每次现读 CMOS）；
+#   4. `epoch` 与 `utc` 必须自洽（epoch 换算回日历年月日 = utc 那行）。
+#
+# 为什么还要一条 `rdtsc`：它是**相对**时间（since boot），`date` 的 `epoch`
+# 是**绝对**墙钟 —— 两条并排，正好把「跨机不可比 vs 跨机可比」这组对照
+# 钉在同一次日志里。
+#
+# 判据（Tools/tcg-trace 串口 grep）：
+#   · `date: epoch=` 至少出现 3 次；
+#   · 三次的 `mono_us=` 严格递增；
+#   · 无 PANIC。
+#
+# 语法限制（SCRIPT 前端）：不支持变量 / 分支 / 循环 / 引号 / 续行 / 行尾注释，
+# 一行一条命令原样交词法器。所以这里没法写断言，判据在宿主侧 grep。
+
+help date
+date
+date
+rdtsc
+date

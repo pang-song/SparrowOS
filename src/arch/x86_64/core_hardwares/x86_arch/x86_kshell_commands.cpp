@@ -20,6 +20,8 @@
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/port_io.h"
+#include "ktime.h"                                    // GetTime_in_os / get_microsecond_stamp
+#include "arch/x86_64/core_hardwares/rtc.h"           // macro_tm_to_epoch_sec
 
 // ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
 // kshell_v2 不再经由该头提供这些常量；按值就地复刻，保持 KURD 的
@@ -300,7 +302,9 @@ KURD_t cmd_rdtsc(const line_t* line, exec_log_slice& out) {
               (unsigned long long)tsc, (unsigned long long)tsc);
 
     extern bool is_tsc_reliable;
-    extern uint64_t tsc_fs_per_cycle;
+    // tsc_fs_per_cycle 的真身是 uint32_t（tsc.cpp:14，ktime.h 同款声明）。
+    // 此处原先写的是 `extern uint64_t` —— 同名符号按 64 位解释，读值时会把
+    // 相邻内存一并吞进来（UB）。引 ktime.h 后由编译器暴露，一并改正。
     if (is_tsc_reliable && tsc_fs_per_cycle > 0) {
         uint64_t ns = (tsc / 1000000) * (tsc_fs_per_cycle / 1000);
         out.print(klog::level::INFO, "  ~%llu ns since boot  (freq=%llu fs/cycle)\n",
@@ -568,6 +572,55 @@ KURD_t cmd_hpet(const line_t* line, exec_log_slice& out) {
     return ok;
 }
 
+// ── date ────────────────────────────────────────────────────────
+//
+// 宏观墙钟查询：一行同时给 **epoch**（跨机可比）与 **mono_us**（与 kshell
+// 日志行首 `[ts]` 前缀同源），于是本次日志里任意一行都能换算成墙钟：
+//
+//     epoch_at_line = epoch - (mono_us - ts) / 1e6
+//
+// 为什么两个都必须给：`[ts]` 是 ktime 单调微秒（`now_ts_us()` ==
+// `ktime::get_microsecond_stamp()`），起点是本次开机，**跨机不可比**；epoch
+// 才是对得上对端 `date +%s` 的绝对时间。只给其一都完不成跨机对齐 ——
+// 实机 D1 前三轮就是因为两边都只有单调时间，tester 与 SUT 的窗口才对不上。
+//
+// epoch 口径：`macro_tm_to_epoch_sec()` 按 **UTC** 算（days*86400 + h*3600
+// + …，不加时区偏移），前提是 CMOS 存 UTC（LpVice `RTC in local TZ: no`
+// 已证）。若某台机器 CMOS 存本地时间，epoch 会整体偏移一个时区 —— 上机
+// 第一次务必与对端 `date +%s` 对表，对不上就是这条假设破了。
+//
+// 精度：CMOS 只有秒级，`rtc_read_time()` 不填 `millisecond`（首读恒 0），
+// 故只打到秒。对齐用途是区分相隔 ≥20 s 的实验窗口，秒级足够。
+KURD_t cmd_date(const line_t* line, exec_log_slice& out) {
+    (void)line;
+    KURD_t ok = make_ok();
+    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+
+    // 先取 epoch（首调会读 CMOS 并锚定），再取单调钟：两者是相邻采样，
+    // 差值落在 CMOS 读取耗时内，不影响秒级对齐。
+    const macro_tm t = ktime::GetTime_in_os();
+    const uint64_t mono_us = ktime::get_microsecond_stamp();
+
+    if (t.year < 1970) {
+        // CMOS 读失败 → rtc_read_time 清零结构体。按 wall_clock.h 契约，
+        // 不把 1970-01-01 当合法墙钟打出去；mono_us 仍可信，单独给。
+        out.print(klog::level::ERROR,
+                  "[ERROR] date: no wall clock (rtc read failed) "
+                  "mono_us=%llu\n",
+                  (unsigned long long)mono_us);
+        return ok;
+    }
+
+    out.print(klog::level::INFO,
+              "date: epoch=%llu utc=%04u-%02u-%02u %02u:%02u:%02u "
+              "mono_us=%llu\n",
+              (unsigned long long)macro_tm_to_epoch_sec(&t),
+              (unsigned)t.year, (unsigned)t.month, (unsigned)t.day,
+              (unsigned)t.hour, (unsigned)t.minute, (unsigned)t.second,
+              (unsigned long long)mono_us);
+    return ok;
+}
+
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
 //   （原先集中在 utils/kshell_commands_regist.cpp 的 g_x86_command_table
@@ -587,6 +640,8 @@ static const kshell_v2_cmd_t g_x86_v2_command_table[] = {
         cmd_rdtsc,    command_risk_level_t::SAFE, false},
     {"hpet",     "HPET timer query",
         cmd_hpet,     command_risk_level_t::SAFE, false},
+    {"date",     "Wall clock: epoch + UTC + mono_us",
+        cmd_date,     command_risk_level_t::SAFE, false},
     {"inb",      "Read IO port byte <port> [count]",
         cmd_inb,      command_risk_level_t::SAFE, false},
     {"inw",      "Read IO port word <port>",

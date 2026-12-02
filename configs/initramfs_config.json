@@ -25,6 +25,10 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/smoke.txt"
     },
     {
+      "dest_path": "/scripts/date_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/date_smoke.txt"
+    },
+    {
       "dest_path": "/scripts/boot.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/boot.txt"
     },

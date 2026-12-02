@@ -338,6 +338,22 @@ const kshell_v2_help_t g_help_texts[] = {
       "查询 HPET：打印当前时间戳（微秒与毫秒）。\n"
       "  · 若 readonly_timer==nullptr（HPET 不可用）则打印 'HPET not available'。纯只读。" },
 
+    { "date",
+      "date\n"
+      "  （无参数）",
+      "查询宏观墙钟，一行给三个量：\n"
+      "  · epoch=  Unix 纪元秒（UTC），**跨机可比** —— 与另一台机器的 date +%s 直接对表；\n"
+      "  · utc=    人读日历年月日时分秒（便于肉眼核对）；\n"
+      "  · mono_us= 单调微秒，与本日志行首 [ts] 前缀**同一个钟**（now_ts_us）。\n"
+      "  换算：日志里某行 ts 对应的墙钟 ≈ epoch - (mono_us - ts)/1e6。\n"
+      "  · epoch 按 UTC 算（macro_tm_to_epoch_sec 不加时区偏移），前提是 CMOS 存 UTC；\n"
+      "    若某台机器 CMOS 存本地时间，epoch 会整体偏移一个时区 —— 首次上机务必\n"
+      "    与对端 date +%s 对表，对不上即此假设不成立。\n"
+      "  · 精度只有秒级（CMOS 粒度，rtc_read_time 不填毫秒）；首读 millisecond 恒 0。\n"
+      "  · RTC 读失败时 year<1970，只打 mono_us 并报错，**不**把 1970-01-01 当合法时间。\n"
+      "  · 用途：给 kshell 脚本的每一轮打时间锚，让 SUT 与 tester 两侧日志能对齐。\n"
+      "  纯只读。" },
+
     { "inb",
       "inb <port> [count]\n"
       "  示例: inb 0x64        # 读一个字节\n"
