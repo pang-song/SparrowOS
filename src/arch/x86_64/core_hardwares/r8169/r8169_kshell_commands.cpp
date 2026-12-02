@@ -712,7 +712,7 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
               "[r8169] unknown subcommand (online / offline / status / "
               "tx [count] | tx burst <len> <n> [wait_ms] | "
               "tx batch <len> <wire_s> [wait_ms] | tx job | "
-              "rx <ms> | rx_d1|rx_d2 <limit> <len> <mac> [ms] | rx_slot | "
+              "rx <ms> | rx_d1|rx_d2 <limit|auto> <len> <mac> [ms] | rx_slot | "
               "txb | txpoll | msix)\n");
     return fail_now();
 }
@@ -722,7 +722,7 @@ const kshell_v2_cmd_t g_r8169_command_table[] = {
      "Realtek RTL8168H: online <BDF> [initramfs_pa] | offline | status | "
      "tx [count] | tx burst <len> <n> [wait_ms] | "
      "tx batch <len> <wire_s> [wait_ms] | tx job | rx <ms> | "
-     "rx_d1|rx_d2 <limit> <len> <mac> [ms] | rx_slot | txb | txpoll | msix",
+     "rx_d1|rx_d2 <limit|auto> <len> <mac> [ms] | rx_slot | txb | txpoll | msix",
      cmd_r8169, command_risk_level_t::DANGEROUS, false},
 };
 

@@ -1461,6 +1461,30 @@ inline void wr_le32(uint8_t* p, uint32_t v)
     p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
 }
 
+/// 单 token 与字面量完全相等（本 TU 自足版：不引 OS_utils 的字符串函数）。
+bool tok_is(const token_t& t, const char* s)
+{
+    if (t.str == nullptr || s == nullptr)
+        return false;
+    uint32_t i = 0;
+    for (; i < t.len && s[i] != '\0'; ++i) {
+        if (t.str[i] != s[i])
+            return false;
+    }
+    return i == t.len && s[i] == '\0';
+}
+
+/// 1000BASE-T 下一个 L2 帧在线上占的位数（含前导、FCS、帧间隙）。
+///
+/// `len` 是 L2 帧长（不含 FCS）。线上真正占用的字节数：
+///   7 B 前导 + 1 B SFD + len B 帧 + 4 B FCS + 12 B IFG = len + 24
+/// 1 Gbps = 1 bit/ns，所以一帧占 `(len+24)*8` ns。窗口内的线速帧数
+/// = `window_ms * 1e6 / frame_bits`（窗口微秒数 = 纳秒数 / 1e3... 见下）。
+inline uint64_t frame_bits_on_wire(uint32_t len)
+{
+    return (static_cast<uint64_t>(len) + 24ull) * 8ull;
+}
+
 /// `xx:xx:xx:xx:xx:xx` → 6 字节。只接受 17 字符、冒号分隔、两位十六进制。
 bool parse_mac_token(const token_t& t, uint8_t out[6])
 {
@@ -1867,10 +1891,13 @@ bool job_launch_rx_d1(const rx_d1_args_t& args, exec_log_slice& out)
 }  // namespace
 
 /**
- * `r8169 rx_d1 <limit> <len> <tester_mac> [window_ms]` —— D1 主实验。
+ * `r8169 rx_d1 <limit|auto> <len> <tester_mac> [window_ms]` —— D1 主实验。
  *
- * tester 契约（`real_mechain_test/tools/d1_stress.py`）：收到本命令发出的
- * `rx_req` 后**背靠背**发 `seq = 0..limit-1`；D2 还要 `--linger`。
+ * tester 契约（`kernel/Tools/spdb-tester`）：收到本命令发出的 `rx_req` 后
+ * **背靠背**（sendmmsg 硬灌）发 `seq = 0..limit-1`；D2 还要 `--linger`。
+ *
+ * `limit = auto` 时，帧数由命令按 1000BASE-T 线速与 `window_ms` 估算后写进
+ * `rx_req`（见 run_rx_consume 里 auto_limit 段的注释）。
  */
 /// D1/D2 共用的命令实现：参数解析 → 起作业 → 有界等待 → 报告。
 ///
@@ -1879,31 +1906,35 @@ bool job_launch_rx_d1(const rx_d1_args_t& args, exec_log_slice& out)
 static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
                              const char* tag, bool blocking)
 {
-    r8169_v1* dev = device();
-    if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
-        out.print(klog::level::ERROR,
-                  "[r8169] %s: device not tx_ready (run online first)\n", tag);
-        return set_result_fail_and_error_level(KURD_t{});
-    }
-    if (dev->rx_state() != r8169_v1::rx_state_t::off || dev->rx_armed()) {
-        out.print(klog::level::ERROR, "[r8169] %s: RX ring already up\n", tag);
-        return set_result_fail_and_error_level(KURD_t{});
-    }
     if (line.token_count < 5) {
         out.print(klog::level::ERROR,
-                  "[r8169] usage: r8169 %s <limit> <len> <tester_mac> "
-                  "[window_ms]\n", tag);
+                  "[r8169] %s: usage: r8169 %s <limit|auto> <len> <tester_mac> "
+                  "[window_ms]\n", tag, tag);
         return set_result_fail_and_error_level(KURD_t{});
     }
 
     rx_d1_args_t args{};
     uint64_t v = 0;
-    if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 67108864ull) {
-        out.print(klog::level::ERROR,
-                  "[r8169] %s: limit must be 1..67108864\n", tag);
-        return set_result_fail_and_error_level(KURD_t{});
+
+    // ── limit：显式帧数，或 `auto` = 按 1000BASE-T 线速 × 窗口长度估算 ──
+    //
+    // 为什么有 auto（设计方 2026-12-02，RX3）：tester 用 `sendmmsg` 硬灌、
+    // 不做节奏控制，因此本轮先按「TX 一刻不停」的模型做实验。这个模型下，
+    // 收端在 `window_ms` 内最多能收到多少帧**完全由物理层决定**：一帧在线
+    // 上占 `(len + 24)` 字节（见 frame_bits_on_wire）。
+    //
+    // 手写这个数字有两个毛病：随窗口长度变、且算错不会有人发现。让命令自己
+    // 算，并把结果原样写进 `rx_req` 的 limit 字段（tester 照单回灌）——
+    // 于是「实验开始帧携带物理层估算的帧数」是唯一口径，两侧不会各算一套。
+    const bool auto_limit = tok_is(line.tokens[2], "auto");
+    if (!auto_limit) {
+        if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 67108864ull) {
+            out.print(klog::level::ERROR,
+                      "[r8169] %s: limit must be 1..67108864 or 'auto'\n", tag);
+            return set_result_fail_and_error_level(KURD_t{});
+        }
+        args.limit = static_cast<uint32_t>(v);
     }
-    args.limit = static_cast<uint32_t>(v);
 
     if (!token_to_uint64(line.tokens[3], &v) || v < 60ull ||
         v > r8169_v1::default_max_frame_bytes) {
@@ -1928,6 +1959,42 @@ static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
             return set_result_fail_and_error_level(KURD_t{});
         }
         args.window_ms = static_cast<uint32_t>(v);
+    }
+
+    if (auto_limit) {
+        // 窗口纳秒数 / 每帧纳秒数 = 线速帧数（1 Gbps ⇒ 1 bit/ns）。
+        const uint64_t fb = frame_bits_on_wire(args.len);
+        const uint64_t n = (static_cast<uint64_t>(args.window_ms) * 1000000ull) / fb;
+        if (n == 0ull || n > 67108864ull) {
+            out.print(klog::level::ERROR,
+                      "[r8169] %s: auto limit out of range (%lu); "
+                      "shorten window_ms or adjust len\n", tag,
+                      static_cast<unsigned long>(n));
+            return set_result_fail_and_error_level(KURD_t{});
+        }
+        args.limit = static_cast<uint32_t>(n);
+        // 自审：把「算出来的帧数 × 每帧位数」折回时长打出来，与 window_ms 对得上
+        // 才说明这一跳的算式没写错（不用另写宿主单测）。
+        out.print(klog::level::INFO,
+                  "[r8169] %s: auto limit=%lu (1000BASE-T: (%u+24)*8=%lu bit/frame, "
+                  "window_ms=%u => %lu ms at line rate)\n",
+                  tag, static_cast<unsigned long>(args.limit),
+                  static_cast<unsigned>(args.len), static_cast<unsigned long>(fb),
+                  static_cast<unsigned>(args.window_ms),
+                  static_cast<unsigned long>(n * fb / 1000000ull));
+    }
+
+    // 设备状态检查放在**参数校验之后**：非法参数在任何状态下都应报参数错，
+    // 且 `auto` 的估算式因此在无卡环境（TCG）也能跑一遍。
+    r8169_v1* dev = device();
+    if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
+        out.print(klog::level::ERROR,
+                  "[r8169] %s: device not tx_ready (run online first)\n", tag);
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    if (dev->rx_state() != r8169_v1::rx_state_t::off || dev->rx_armed()) {
+        out.print(klog::level::ERROR, "[r8169] %s: RX ring already up\n", tag);
+        return set_result_fail_and_error_level(KURD_t{});
     }
 
     // session：开机时间戳低 32 位（tester 原样回填，用来区分多轮）。
@@ -1977,6 +2044,23 @@ static KURD_t run_rx_consume(const line_t& line, exec_log_slice& out,
               static_cast<unsigned long>(rep.hdr_mismatch),
               static_cast<unsigned>(rep.disconnect),
               static_cast<unsigned>(rep.elapsed_ms));
+
+    // 线速利用率：把「收到了多少帧」折成「占了多少带宽」。`util_permille`
+    // 1000 = 1 Gbps 打满。D2 压测的判据不是「received == limit」（对端 TX
+    // 达不到线速时永远差一点），而是这个比值：贴着 1000 才算灌满。
+    if (rep.elapsed_ms > 0 && rep.received > 0) {
+        const uint64_t fb = frame_bits_on_wire(args.len);
+        const uint64_t util_permille =
+            (static_cast<uint64_t>(rep.received) * fb) /
+            (static_cast<uint64_t>(rep.elapsed_ms) * 1000ull);
+        out.print(klog::level::INFO,
+                  "[r8169] %s: rate pps=%lu util_permille=%lu (1000 = 线速)\n",
+                  tag,
+                  static_cast<unsigned long>(
+                      static_cast<uint64_t>(rep.received) * 1000ull /
+                      static_cast<uint64_t>(rep.elapsed_ms)),
+                  static_cast<unsigned long>(util_permille));
+    }
     out.print(klog::level::NOTICE,
               "[r8169] %s: stats drained=%lu enqueued=%lu consumed=%lu "
               "dropped=%lu oversize_slot=%lu cls_dropped=%lu\n",

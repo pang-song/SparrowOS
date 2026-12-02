@@ -252,11 +252,26 @@ on_interrupt:
 
 ```
 r8169 rx <ms>                              # D0：纯轮询取证，不接中断、不建槽环
-r8169 rx_d1 <limit> <len> <tester_mac> [window_ms]
-r8169 rx_d2 <limit> <len> <tester_mac> [window_ms]
+r8169 rx_d1 <limit|auto> <len> <tester_mac> [window_ms]
+r8169 rx_d2 <limit|auto> <len> <tester_mac> [window_ms]
 r8169 rx_slot                              # 槽环实时快照（pending 时也能读）
 r8169 status                               # 现有；追加 RX 汇总行
 ```
+
+`limit = auto`（2026-12-02，RX3 口径）：帧数由命令按 1000BASE-T 物理层估算，
+写进 `rx_req` 的 `limit` 字段，tester 照单回灌，两侧不各算一套。
+
+```
+一帧线上占用 = len + 24 字节（7 B 前导 + 1 B SFD + len + 4 B FCS + 12 B IFG）
+1 Gbps ⇒ 1 bit/ns
+limit = window_ms * 1e6 / ((len + 24) * 8)      # 整数截断
+```
+
+15 s 窗：9K=207457、1.5K=1219115、64B=22321428。启动行旁边打
+`auto limit=... => N ms at line rate` 做自审，N 必须等于 `window_ms`（差 1 ms
+是整除截断）。理由：tester 用 `sendmmsg` 硬灌、不做节奏控制，本轮按「TX
+一刻不停」模型做实验——这个模型下窗口内能收到多少帧只由物理层决定，手写
+数字既随窗口变、算错也没人发现。
 
 - `rx_d1/rx_d2` 走现有作业模型（独立 kthread、命令立即返回、`status` 收割），
   与 `tx burst/batch` 共用作业槽与前端登记（`register_job_frontend`）。
@@ -297,6 +312,9 @@ drained           = good_frames + bad_frame + runt + oversize + fragmented
 - `MissPkt`（FIFO 溢出）> 0 → 降速或查 PBA，不是驱动 bug。
 - 位图：`bytes = (limit + 7) / 8`，FPA 申请，`limit ≤ 64M`（位图 ≤ 8 MiB）。
   报告里带首 16 段缺号区间。
+- 线速利用率（2026-12-02 新增，D2 主判据）：
+  `util_permille = received * (len+24)*8 / (elapsed_ms * 1000)`，1000 = 1 Gbps
+  打满。它把「收了多少帧」折成带宽占比，与 `window_ms` 和发送侧能力都解耦。
 
 ### 8.1 新增 tally dump（`DTCCR`）
 
@@ -375,11 +393,16 @@ tagged 窗 `vlan_seen≈N` 且 `spdb≈N`（偏移 16）。
 
 | 组 | len | limit | 窗口 | 备注 |
 |---|---|---|---|---|
-| 9K | 9014 | 165965 | 15 s + linger | 主判据：`received==limit`、`dropped==0` |
-| 1.5K | 1514 | 975292 | 15 s + linger | 同上 |
-| 64B | 60 | 17045454 | 15 s + linger | 预期 `dropped` 很大（e1000e 93.6%）；判「consumed 持续增长、无停摆」 |
+| 9K | 9014 | `auto` → 207457 | 15 s + linger | 主判据：`util_permille` ≈ 1000、`dropped==0` |
+| 1.5K | 1514 | `auto` → 1219115 | 15 s + linger | 同上 |
+| 64B | 60 | `auto` → 22321428 | 15 s + linger | 预期 `dropped` 很大（e1000e 93.6%）；判「consumed 持续增长、无停摆」 |
 
-- 帧数口径与 e1000e RX 压测、r8169 TX 压测**同一套线速换算**（`(len+24)×8`）。
+- 帧数口径与 e1000e RX 压测、r8169 TX 压测**同一套线速换算**（`(len+24)×8`），
+  但改为由命令自算（§7 `limit=auto`）：满窗口线速，而不是手写的 12 s 量。
+- **`received == limit` 不是 D2 判据**（2026-12-02 修正）：limit 恰是线速上限，
+  tester 的 `sendmmsg` 循环自身有开销，收端不可能超线速；差的那部分是发送侧
+  能力，和 RX 路径丢帧必须分开读。改看 `rx_d2: rate` 行的 `util_permille`
+  （1000 = 1 Gbps 打满）。
 - 每一窗之间 `offline` + `online`（e1000e 的金丝雀绕法；r8169 是否有同类现象未知，
   先按更严的做，代价只有 1.4 s 链路等待）。
 - 每窗结束 `log flush`；D0 的取样与 D1/D2 的汇总都进持久环，`kglog` 取回。
@@ -480,11 +503,12 @@ r8169 offline
 
 ### 13.3 D2（本轮目标）
 
-对端：`--linger` **必须**加（D2 没有超时出口）：
+对端（`kernel/Tools/spdb-tester`）：`--linger` **必须**加（D2 没有超时出口），
+`--window-timeout` 必须 ≥ 脚本的 `window_ms`：
 
 ```sh
-sudo python3 tools/d1_stress.py --iface <tester_iface> \
-     --window-timeout 15 --linger
+sudo kernel/build-spdb-tester/spdb-tester --iface <tester_iface> \
+     --timeout 0 --linger --window-timeout 15
 ```
 
 SUT：把 `/boot.cfg` 的 `kshell.script.path` 指到
