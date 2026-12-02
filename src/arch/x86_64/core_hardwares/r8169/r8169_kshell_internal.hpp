@@ -45,10 +45,6 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out);
 /// `r8169 tx job` —— 只读快照（作业日志由 `tx burst` 自己带回）。
 KURD_t do_tx_job(exec_log_slice& out);
 
-/// `r8169 rx <ms>` —— D0：纯轮询收包窗口（不接中断、不建槽环）。
-/// D2 收口后本命令删除（设计方 2026-12-02 口径）。
-KURD_t do_rx(const line_t& line, exec_log_slice& out);
-
 /// `r8169 rx_d1 <limit> <len> <tester_mac> [window_ms]` —— D1：ISR 收帧 →
 /// SpDB 槽环 → 睡眠轮询消费者 + seq 位图。
 KURD_t do_rx_d1(const line_t& line, exec_log_slice& out);

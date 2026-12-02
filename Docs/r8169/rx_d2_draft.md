@@ -33,8 +33,9 @@ RX2 (D2)  消费者阻塞在槽环、ISR 唤醒    → 证明 wait_blocks == wai
 RX3       实机 D2 压测（9K / 1.5K / 64B，linger）
 ```
 
-每一级只引入一个变量，且**上一级同时是下一级的对照工具**（`r8169 rx` 永远保留，
-用来回答「中断路径坏了但环是好的」）。
+每一级只引入一个变量，且**上一级同时是下一级的对照工具**。RX0 的 `r8169 rx`
+曾充当这个对照（回答「中断路径坏了但环是好的」），但按 §0.1 第 5 条已在
+RX4 删除；对照能力改为保留内核内的非交付式扫描 `rx_poll()`（不对外暴露命令）。
 
 ---
 
@@ -251,7 +252,6 @@ on_interrupt:
 ## 7. 命令面
 
 ```
-r8169 rx <ms>                              # D0：纯轮询取证，不接中断、不建槽环
 r8169 rx_d1 <limit|auto> <len> <tester_mac> [window_ms]
 r8169 rx_d2 <limit|auto> <len> <tester_mac> [window_ms]
 r8169 rx_slot                              # 槽环实时快照（pending 时也能读）
@@ -344,7 +344,7 @@ tally_dump(out64B):
 | **RX1b** | 槽环 + `rx_arm/rx_disarm` + ISR RX 原因 + `rx_drain` + 分类 + `r8169 rx_d1` + 位图 + 报告 + `Docs/LockDiscipline.md` 两行 | 实机 E1；D1 判据 1/2/3 |
 | **RX2** | `consumer` 单槽 + `rx_slot_wait` + ISR 唤醒 + `r8169 rx_d2` + `rx_slot` 快照 | 实机 E2；`wait_blocks == wait_wakes > 0` |
 | **RX3** | 压测脚本 + tester（`d1_stress.py --linger`）+ 报告 | 9K / 1.5K / 64B 三窗 |
-| **RX4** | **删掉 `r8169 rx`（D0 工具）**，保留内部 `rx_poll()` 作为 `status` 诊断 | 命令面回归：`r8169 rx` 变 unknown subcommand |
+| **RX4** | **删掉 `r8169 rx`（D0 工具）**，保留内部 `rx_poll()` 作为内核内非交付式扫描 | 命令面回归：`r8169 rx` 变 unknown subcommand |
 
 拆分理由与 e1000e 完全一致：RX0 只证「环与语义」，RX1a 是纯并发修复（可独立回归），
 RX1b 才引入中断，RX2 只换等待方式。
@@ -466,7 +466,14 @@ Q3 tally 必读 · Q4 64 B 跑但接受丢帧 · Q5 `rx` 命令 D2 后删除（R
 | RX1b | ✅ 已落地（`d2fa353`） | `rx_arm/rx_disarm` + 槽环 + ISR `rx_drain` + `r8169 rx_d1`；TCG 绿；**实机 E1 三窗通过（2026-12-02，见下）** |
 | RX2 | ✅ 已落地 | `rx_slot_wait`（`block_if_equal_slot` 单槽）+ ISR 唤醒 + `r8169 rx_d2` + `r8169 rx_slot`；TCG 绿 |
 | RX3 | 🟡 部分达成 | 实机 D2 三窗：RX 零丢帧 ✔；「线速灌满」被发送侧挡住（见 §10 E6） |
-| RX4 | ⬜ | 删 `r8169 rx`（D0 工具） |
+| RX4 | ✅ 已落地 | 删 `r8169 rx`（D0 工具）；`rx_poll()` 保留为内核内非交付式扫描；TCG 回归见下 |
+
+**RX4 回归（2026-12-02）**：`r8169 rx 100` 现在走
+`unknown subcommand (... rx_d1|rx_d2 ... )`，D0 代码（`do_rx` / `rx0_body` /
+`job_launch_rx` / `rx_args_t`）连同命令表项一并删除；`rx_poll()` 及其注释
+改为「非交付式扫描，供内核内诊断」，`rx_scan()` 仍是 ISR `rx_drain` 与它
+共用的唯一实现。TCG 顺序脚本 `scripts/kshell/r8169_rx_auto.txt` 已加这条
+断言。
 
 **D1 实机结论（2026-12-02，`3793cec` 之后）**：同样的三窗脚本（1514×1000 连跑两次
 + 9014×1000）三窗全绿，`received=1000/1000`、`elapsed` 44/43/100 ms、`overflow=0`

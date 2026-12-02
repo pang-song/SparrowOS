@@ -13,6 +13,7 @@
 #   · `auto limit=` 出现 4 次（三种尺寸各一次 + rx_d1 那次）；
 #   · 每个 auto 行折算出的时长 == 传进去的 window_ms（人读核对）；
 #   · `limit must be 1..67108864 or 'auto'` 出现 1 次（0 的反例）；
+#   · RX4 回归：`r8169 rx 100` 必须走 unknown subcommand（D0 命令已删除）；
 #   · 无 PANIC。
 
 r8169 status
@@ -22,5 +23,7 @@ r8169 rx_d2 auto 1514 02:00:00:00:00:01 15000
 r8169 rx_d2 auto 60 02:00:00:00:00:01 15000
 r8169 rx_d1 auto 1514 02:00:00:00:00:01 3000
 r8169 rx_d2 0 1514 02:00:00:00:00:01 3000
+# RX4：D0 命令已删除，这里必须报 unknown subcommand（不是执行成功）。
+r8169 rx 100
 r8169 rx_slot
 r8169 status
