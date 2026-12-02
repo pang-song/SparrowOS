@@ -112,7 +112,7 @@ struct burst_args_t
     uint32_t        len = 0;
     uint32_t        n = 0;
     uint32_t        wait_ms = 0;
-    uint32_t        batch_max = 1;   ///< 1 = 逐帧；>1 = 批量提交
+    uint32_t        batch_max = 1;   ///< 1 = 逐帧单块；>1 = A/B 双缓冲流水线
 };
 
 burst_args_t g_burst;
@@ -185,7 +185,21 @@ constexpr uint64_t kLineRateBps       = 1000000000ull;
 /// `send_frame_async()` 头注），当前环长 256 故为 255。这里用字面量而不是
 /// 去碰设备私有常量：即使环长将来变大，我们只是提交得更小，不会越界；
 /// 真越界时 `send_frame_async` 会拒绝并记账。
+///
+/// 批量模式下它的作用退化为「两块同时在飞」的上限校验：真正的单块帧数由
+/// `chunk_frames_for_len()` 按线上时间反算，且不超过 `kBatchMax / 2`。
 constexpr uint32_t kBatchMax = 255;
+
+/// 双缓冲（A/B）块数：两块同时在飞 —— CPU 补 A 的货时，B 正被 MAC 消费。
+constexpr uint32_t kStageCount = 2u;
+
+/// 单块最大帧数：两块同时占环时不能越过后台上限 `tx_desc_count - 1` = 255。
+constexpr uint32_t kChunkMax = kBatchMax / kStageCount;   // 127
+
+/// 单块目标的**线上时间**（ms）。块大小按它反算，而不是写死帧数 ——
+/// 64 帧在 9K 上是 4.6 ms，在 60 B 上只有 44 µs（一次唤醒都不止），
+/// 同一个帧数在不同 len 下差 100 倍，所以必须按时间算。
+constexpr uint32_t kChunkWireTargetMs = 5u;
 
 constexpr uint64_t kPageBytes = 4096ull;
 constexpr uint64_t align_up_page(uint64_t v)
@@ -201,6 +215,18 @@ uint64_t frames_for_wire_ms(uint32_t len, uint64_t wire_ms)
         (static_cast<uint64_t>(len) + kWireOverheadBytes) * 8ull;
     const uint64_t n = (wire_ms * (kLineRateBps / 1000ull)) / bits_per_frame;
     return (n == 0ull) ? 1ull : n;
+}
+
+/// 双缓冲单块的帧数：按 `kChunkWireTargetMs` 线上时间反算，夹在 [1, kChunkMax]。
+///   9K   → 138 → 127（9.2 ms/块）
+///   1.5K → 413 → 127（1.6 ms/块）
+///   60 B → 7101 → 127（89 µs/块，环深给的物理上限）
+uint32_t chunk_frames_for_len(uint32_t len)
+{
+    const uint64_t want = frames_for_wire_ms(len, kChunkWireTargetMs);
+    const uint32_t k =
+        (want > kChunkMax) ? kChunkMax : static_cast<uint32_t>(want);
+    return (k == 0u) ? 1u : k;
 }
 
 void build_frame(uint8_t* buf, uint32_t len, const uint8_t mac[6], uint32_t seq)
@@ -231,39 +257,74 @@ void build_frame(uint8_t* buf, uint32_t len, const uint8_t mac[6], uint32_t seq)
 r8169_frame_descriptor_t g_desc[kBatchMax];
 
 /**
- * TX 压测作业体（逐帧 / 批量两种模式共用）。
+ * 把 `count` 帧从某一块的池区装进 `g_desc`，一次 `send_frame_async` 提交。
+ * 帧序号从 `seq_base + 1` 起（`seq_base` = 已提交帧数）。
+ *
+ * 池区必须属于「当前空闲的那一块」：该块上一批已被 `tx_wait_on` 确认整块
+ * 归还，硬件不会再读它。
+ */
+loc_code_t submit_chunk(r8169_v1* dev, uint8_t* buf, phyaddr_t pa,
+                        uint32_t len, const uint8_t mac[6],
+                        uint64_t seq_base, uint32_t count,
+                        uint64_t* out_token)
+{
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint64_t off = static_cast<uint64_t>(j) * len;
+        build_frame(buf + off, len, mac,
+                    static_cast<uint32_t>(seq_base + j + 1ull));
+        g_desc[j].frame_base = static_cast<phyaddr_t>(pa + off);
+        g_desc[j].len = static_cast<uint16_t>(len);
+    }
+    return dev->send_frame_async(g_desc, static_cast<uint16_t>(count),
+                                 out_token);
+}
+
+/**
+ * TX 压测作业体（逐帧 / 双缓冲批量两种模式共用）。
  *
  * 模式由 `batch_max` 决定：
- *   · `batch_max == 1`（`r8169 tx burst`）：每帧一次
+ *   · `batch_max == 1`（`r8169 tx burst`）：一块、每块 1 帧，每帧一次
  *     `send_frame_async(1)` + `tx_wait_on`，把阻塞等待路径走满 n 次；
- *   · `batch_max > 1`（`r8169 tx batch`）：每轮按**当前空闲槽数**尽量灌满
- *     环（上限 `tx_desc_count - 1`），整批一次 `send_frame_async`，然后
- *     阻塞在这批**最后一个描述符**的 handle 上等唤醒。
+ *   · `batch_max > 1`（`r8169 tx batch`）：**A/B 双缓冲流水线** ——
+ *     两块各 `chunk` 帧（按 5 ms 线上时间反算，上限 127），先各灌一批，
+ *     之后「等最老的那块 → 立刻补它的货」交替推进：
  *
- * 两种模式共用同一套收尸/统计，差异只体现在「一次提交几帧」：
- * 批量模式下 `send_frame_async` 次数 ≈ n/255，`tx_wait_on` 次数同步下降。
+ *         prime:  submit A    submit B
+ *         loop :  wait A  → submit A'   （此刻 B 正被 MAC 消费）
+ *                 wait B  → submit B'   （此刻 A' 正被 MAC 消费）
  *
- * 帧缓冲池按 `batch_max × len` 申请：环里同时在飞的每帧必须各占一块，
- * 否则硬件 DMA 读到的就是下一轮覆盖后的内容。批完成（wait 返回）之后
- * 才复用，故只需「在飞槽位数」块。
+ *     环里因此始终至少有一整块（约 5 ms 线上时间）在飞，消除了旧写法
+ *     「每轮必须把环排空到 0 才补货」造成的 DMA 停摆窗口。
+ *
+ * 为什么必须等**最老**的那一块：`tx_reclaim_core` 从队头按批 FIFO 回收
+ * （`next_to_clean`），等最新一批等于等全部排干，就退化成旧行为了；A/B
+ * 严格交替天然是 FIFO 顺序。
+ *
+ * 帧缓冲池按 `stages × chunk × len` 申请，每块一块连续物理区：在飞的每块
+ * 各有自己的池区，块被 `tx_wait_on` 确认整块归还后才复写，否则硬件 DMA
+ * 读到的就是下一批覆盖后的内容。
  */
 KURD_t tx_burst_body(void* arg)
 {
     const auto* a = static_cast<const burst_args_t*>(arg);
     const uint32_t len = a->len;
     const uint64_t n   = a->n;
-    const uint32_t batch_max = (a->batch_max == 0u) ? 1u : a->batch_max;
-    const uint64_t pool_bytes =
-        align_up_page(static_cast<uint64_t>(batch_max) * len);
+    const bool     pipelined = (a->batch_max > 1u);
+    const uint32_t stages = pipelined ? kStageCount : 1u;
+    const uint32_t chunk  = pipelined ? chunk_frames_for_len(len) : 1u;
+    const uint64_t stage_bytes = static_cast<uint64_t>(chunk) * len;
+    const uint64_t pool_bytes  = align_up_page(stage_bytes * stages);
 
     r8169_v1* dev = device();
     job_log(klog::level::INFO,
             "[r8169] tx burst: start id=%u len=%u n=%lu wait_ms=%u "
-            "batch_max=%u pool_bytes=%lu\n",
+            "stages=%u chunk=%u chunk_wire_target_ms=%u pool_bytes=%lu\n",
             static_cast<unsigned>(a->id), static_cast<unsigned>(len),
             static_cast<unsigned long>(n),
             static_cast<unsigned>(a->wait_ms),
-            static_cast<unsigned>(batch_max),
+            static_cast<unsigned>(stages),
+            static_cast<unsigned>(chunk),
+            static_cast<unsigned>(kChunkWireTargetMs),
             static_cast<unsigned long>(pool_bytes));
 
     if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
@@ -309,11 +370,17 @@ KURD_t tx_burst_body(void* arg)
     const uint64_t start_us = now_us();
 
     loc_code_t rc = 0;
-    uint64_t done = 0;
-    uint64_t batches = 0;
+    uint64_t submitted = 0;          ///< 已提交（已编号）的帧数
+    uint64_t completed = 0;          ///< 已确认整块归还的帧数
+    uint64_t batches = 0;            ///< send_frame_async 次数
     uint32_t seen_min = 0xFFFFFFFFu;
     uint32_t seen_max = 0;
-    uint64_t last_token = 0;
+    uint64_t tok[kStageCount] = {0, 0};   ///< 每块在飞批次的 handle
+    uint32_t cnt[kStageCount] = {0, 0};   ///< 该块这一批的帧数（收尾时记账用）
+
+    // 诊断用的时间切分：补货（CPU 侧）vs 等待（含线上时间 + 空档）。
+    uint64_t t_submit_us = 0;
+    uint64_t t_wait_us = 0;
 
     // 17.8M 帧也要把进度控制在 ~20 行（每档 5%）。
     uint64_t log_step = n / 20ull;
@@ -321,89 +388,96 @@ KURD_t tx_burst_body(void* arg)
         log_step = 512ull;
     uint64_t next_log = log_step;
 
-    while (done < n) {
-        const uint32_t free = static_cast<uint32_t>(dev->tx_free_slots());
-
-        // 环里一个空槽都没有：睡在最后一个已提交批次的尾描述符上。
-        // 正常路径下每轮提交后都已等待（free 会回到满），这里只兜
-        // 「环被别的东西占住」的异常。
-        if (free == 0u) {
-            if (last_token == 0u) {
-                job_log(klog::level::ERROR,
-                        "[r8169] tx burst: ring full with no in-flight batch "
-                        "frames=%lu/%lu free=0\n",
-                        static_cast<unsigned long>(done),
-                        static_cast<unsigned long>(n));
-                rc = SRC_LOC();
-                break;
-            }
-            const loc_code_t wrc = dev->tx_wait_on(last_token);
-            if (wrc != 0) {
-                job_log(klog::level::ERROR,
-                        "[r8169] tx burst: drain wait failed frames=%lu/%lu "
-                        "handle=0x%lx phase=%u\n",
-                        static_cast<unsigned long>(done),
-                        static_cast<unsigned long>(n),
-                        static_cast<unsigned long>(last_token),
-                        static_cast<unsigned>(dev->phase()));
-                rc = wrc;
-                break;
-            }
-            last_token = 0;
-            continue;
-        }
-
-        // 本次提交多少帧：当前空闲槽数、批上限、剩余帧数三者取小。
-        uint32_t k = free;
-        if (k > batch_max)
-            k = batch_max;
-        const uint64_t remain = n - done;
+    /// 本块还能提交多少帧：块上限、当前空闲槽、剩余帧数三者取小。
+    /// 正常稳态下空闲槽 ≥ chunk（刚被 wait 确认归还），故恒等于 chunk。
+    auto take_k = [&]() -> uint32_t {
+        uint32_t k = chunk;
+        const uint32_t free_now = static_cast<uint32_t>(dev->tx_free_slots());
+        if (k > free_now) k = free_now;
+        const uint64_t remain = n - submitted;
         if (static_cast<uint64_t>(k) > remain)
             k = static_cast<uint32_t>(remain);
+        return k;
+    };
 
-        for (uint32_t j = 0; j < k; ++j) {
-            const uint64_t off = static_cast<uint64_t>(j) * len;
-            build_frame(buf + off, len, mac,
-                        static_cast<uint32_t>(done + j + 1ull));
-            g_desc[j].frame_base = static_cast<phyaddr_t>(pa + off);
-            g_desc[j].len = static_cast<uint16_t>(len);
-        }
-
+    /// 往某一块提交一批。失败时打日志并返回错误码（调用方 break）。
+    auto fill = [&](uint32_t stage) -> loc_code_t {
+        const uint32_t k = take_k();
+        if (k == 0u)
+            return 0;
+        const uint64_t t0 = now_us();
         uint64_t token = 0;
-        const loc_code_t src =
-            dev->send_frame_async(g_desc, static_cast<uint16_t>(k), &token);
+        const loc_code_t src = submit_chunk(
+            dev, buf + static_cast<uint64_t>(stage) * stage_bytes,
+            static_cast<phyaddr_t>(pa + static_cast<uint64_t>(stage) * stage_bytes),
+            len, mac, submitted, k, &token);
+        t_submit_us += now_us() - t0;
         if (src != 0) {
             job_log(klog::level::ERROR,
                     "[r8169] tx burst: submit rejected frames=%lu/%lu "
-                    "batch=%u phase=%u free=%u src=0x%lx\n",
-                    static_cast<unsigned long>(done),
+                    "stage=%u batch=%u phase=%u free=%u src=0x%lx\n",
+                    static_cast<unsigned long>(submitted),
                     static_cast<unsigned long>(n),
+                    static_cast<unsigned>(stage),
                     static_cast<unsigned>(k),
                     static_cast<unsigned>(dev->phase()),
                     static_cast<unsigned>(dev->tx_free_slots()),
                     static_cast<unsigned long>(src));
-            rc = src;
-            break;
+            return src;
         }
-
-        done += k;
+        tok[stage] = token;
+        cnt[stage] = k;
+        submitted += k;
         ++batches;
         if (k < seen_min) seen_min = k;
         if (k > seen_max) seen_max = k;
-        job_set_progress(done);
-        last_token = token;
+        return 0;
+    };
+
+    // ── 预热：A、B 各灌一批，让环里一开始就有两块在飞 ──
+    for (uint32_t s = 0; s < stages && rc == 0; ++s)
+        rc = fill(s);
+
+    // ── 稳态：等最老的那块排干 → 立刻补它的货，交替推进 ──
+    // 严格交替保证「等的一定是队头那一批」：提交序 A,B,A',B' 与等待序
+    // A,B,A',B' 同序，`tx_reclaim_core` 的 FIFO 回收因此总能整块归还。
+    uint32_t cur = 0;
+    uint32_t empty_hops = 0;   // 连续跳过几块（应始终 < stages）
+    while (rc == 0 && completed < n) {
+        const uint32_t s = cur;
+        cur = (cur + 1u) % stages;
+
+        if (tok[s] == 0u) {
+            // 该块没有在飞批次（帧已全部提交完则属正常，轮流跳过后收尾）。
+            // 若有块没货、又还没完工，说明记账出错 —— 宁可报错，不空转。
+            if (++empty_hops >= stages) {
+                job_log(klog::level::ERROR,
+                        "[r8169] tx burst: no in-flight batch but not done "
+                        "completed=%lu/%lu submitted=%lu stages=%u\n",
+                        static_cast<unsigned long>(completed),
+                        static_cast<unsigned long>(n),
+                        static_cast<unsigned long>(submitted),
+                        static_cast<unsigned>(stages));
+                rc = SRC_LOC();
+            }
+            continue;
+        }
+        empty_hops = 0;
 
         // 阻塞在这批**最后一个描述符**上等唤醒：真睡、等中断、无超时出口。
-        const loc_code_t wrc = dev->tx_wait_on(token);
+        const uint64_t t0 = now_us();
+        const loc_code_t wrc = dev->tx_wait_on(tok[s]);
+        t_wait_us += now_us() - t0;
         if (wrc != 0) {
             job_log(klog::level::ERROR,
                     "[r8169] tx burst: wait failed frames=%lu/%lu "
-                    "handle=0x%lx batch=%u phase=%u head_opts1=0x%08x "
-                    "intr=0x%04x mask=0x%04x\n",
-                    static_cast<unsigned long>(done),
+                    "handle=0x%lx stage=%u batch=%u phase=%u "
+                    "head_opts1=0x%08x intr=0x%04x mask=0x%04x\n",
+                    static_cast<unsigned long>(completed),
                     static_cast<unsigned long>(n),
-                    static_cast<unsigned long>(token),
-                    static_cast<unsigned>(k),
+                    static_cast<unsigned long>(tok[s]),
+                    static_cast<unsigned>(s),
+                    static_cast<unsigned>(cnt[s]),
                     static_cast<unsigned>(dev->phase()),
                     static_cast<unsigned>(dev->tx_head_opts1()),
                     static_cast<unsigned>(dev->hw_intr_status()),
@@ -411,15 +485,25 @@ KURD_t tx_burst_body(void* arg)
             rc = wrc;
             break;
         }
-        last_token = 0;
 
-        if (done >= next_log || done == n) {
+        completed += cnt[s];
+        tok[s] = 0;
+        job_set_progress(completed);
+
+        // 立刻补货：此时另一块正在被 MAC 消费，这块的池区已确认归还。
+        rc = fill(s);
+        if (rc != 0)
+            break;
+
+        if (completed >= next_log || completed == n) {
             job_log(klog::level::INFO,
-                    "[r8169] tx burst: progress done=%lu/%lu batches=%lu\n",
-                    static_cast<unsigned long>(done),
+                    "[r8169] tx burst: progress done=%lu/%lu batches=%lu "
+                    "submitted=%lu\n",
+                    static_cast<unsigned long>(completed),
                     static_cast<unsigned long>(n),
-                    static_cast<unsigned long>(batches));
-            next_log = done + log_step;
+                    static_cast<unsigned long>(batches),
+                    static_cast<unsigned long>(submitted));
+            next_log = completed + log_step;
         }
     }
 
@@ -428,25 +512,59 @@ KURD_t tx_burst_body(void* arg)
     const uint16_t free_slots = dev->tx_free_slots();
     const r8169_v1::stats_t after = dev->stats();
 
-    (void)FreePagesAllocator::free(pa, pool_bytes);
+    // 归还帧池的前提是「环里没有指向它的描述符」。成功路径上 completed==n
+    // 意味着每一批都被 tx_wait_on 确认归还，可以安全释放；失败路径上可能
+    // 仍有批次在飞（tx_wait_on 无超时，作业只能放弃），此时释放等于让硬件
+    // DMA 写进可能已被复用的页 —— 宁可漏一块，也不冒这个险。
+    if (rc == 0) {
+        (void)FreePagesAllocator::free(pa, pool_bytes);
+    } else {
+        job_log(klog::level::ERROR,
+                "[r8169] tx burst: 失败路径残留批次，帧池不归还 "
+                "pa=0x%lx bytes=%lu\n",
+                static_cast<unsigned long>(pa),
+                static_cast<unsigned long>(pool_bytes));
+    }
 
-    const uint64_t elapsed_ms = (now_us() - start_us) / 1000ull;
+    const uint64_t elapsed_us = now_us() - start_us;
+    const uint64_t elapsed_ms = elapsed_us / 1000ull;
 
     job_log(rc == 0 ? klog::level::NOTICE : klog::level::ERROR,
             "[r8169] tx burst: %s id=%u len=%u n=%lu frames=%lu/%lu "
-            "batches=%lu batch_min=%u batch_max=%u reclaimed=%lu free=%u "
-            "elapsed_ms=%lu\n",
+            "batches=%lu stages=%u chunk=%u batch_min=%u batch_max=%u "
+            "reclaimed=%lu free=%u elapsed_ms=%lu\n",
             rc == 0 ? "done" : "failed",
             static_cast<unsigned>(a->id), static_cast<unsigned>(len),
             static_cast<unsigned long>(n),
-            static_cast<unsigned long>(done),
+            static_cast<unsigned long>(completed),
             static_cast<unsigned long>(n),
             static_cast<unsigned long>(batches),
+            static_cast<unsigned>(stages),
+            static_cast<unsigned>(chunk),
             static_cast<unsigned>(batches == 0 ? 0u : seen_min),
             static_cast<unsigned>(seen_max),
             static_cast<unsigned long>(reclaimed),
             static_cast<unsigned>(free_slots),
             static_cast<unsigned long>(elapsed_ms));
+
+    // 时间切分：补货（CPU 侧） vs 等待（线上时间 + 空档）。
+    // ratio_x100 == 100 即在 1 Gbps 线速；>100 就是有空档/跟不上。
+    {
+        const uint64_t wire_ideal_us =
+            (completed * (static_cast<uint64_t>(len) + kWireOverheadBytes) * 8ull)
+            / 1000ull;
+        const uint64_t ratio_x100 = (wire_ideal_us == 0ull)
+            ? 0ull : (elapsed_us * 100ull) / wire_ideal_us;
+        job_log(klog::level::INFO,
+                "[r8169] tx burst: split submit_us=%lu wait_us=%lu "
+                "wire_ideal_us=%lu elapsed_us=%lu ratio_x100=%lu "
+                "(100 = 1 Gbps 线速)\n",
+                static_cast<unsigned long>(t_submit_us),
+                static_cast<unsigned long>(t_wait_us),
+                static_cast<unsigned long>(wire_ideal_us),
+                static_cast<unsigned long>(elapsed_us),
+                static_cast<unsigned long>(ratio_x100));
+    }
 
     job_log(klog::level::INFO,
             "[r8169] tx burst: delta wait_calls=%lu blocks=%lu wakeups=%lu "
@@ -460,7 +578,7 @@ KURD_t tx_burst_body(void* arg)
             static_cast<unsigned long>(after.tx_irqs - before.tx_irqs),
             static_cast<unsigned long>(after.isr_entries - before.isr_entries));
 
-    job_mark_finished(static_cast<uint64_t>(rc), done);
+    job_mark_finished(static_cast<uint64_t>(rc), completed);
     return KURD_t{};
 }
 
@@ -616,7 +734,7 @@ static KURD_t run_tx_job(const char* tag, uint32_t len, uint32_t n,
               static_cast<unsigned>(n), static_cast<unsigned>(wait_ms),
               static_cast<unsigned>(auto_wait_ms),
               static_cast<unsigned>(batch_max),
-              (batch_max > 1u) ? "batch (fill ring, block on batch tail)"
+              (batch_max > 1u) ? "batch (A/B 双缓冲：等最老块 → 补它的货)"
                                : "blocking (send_frame_async + tx_wait_on)");
 
     // shell 观测位：睡着等，不 join、不参与 TX。
@@ -733,13 +851,14 @@ KURD_t do_tx_burst(const line_t& line, exec_log_slice& out)
 }
 
 /**
- * `r8169 tx batch <len> <wire_s> [wait_ms]` —— 批量提交压测。
+ * `r8169 tx batch <len> <wire_s> [wait_ms]` —— 双缓冲流水线压测。
  *
  * 帧数不手填：按 1 Gbps 线速（含 FCS 4 + 前导码/SFD 8 + 帧间 gap 12）
  * 算出「在线上占满 `wire_s` 秒」所需的帧数。等待预算默认 15000 ms。
  *
- * 作业体每轮按当前空闲槽数尽量灌满环（上限 `tx_desc_count - 1` = 255），
- * 整批一次 `send_frame_async`，然后阻塞在这批最后一个描述符上等唤醒。
+ * 作业体把环分成 A/B 两块，块大小按 5 ms 线上时间反算（上限 127 帧，
+ * 两块合计不越过后台 255 槽）：先各灌一批，之后「等最老的块排干 →
+ * 立刻补它的货」交替推进，环里因此始终至少有一整块在飞。
  */
 KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
 {
