@@ -480,7 +480,8 @@ emit(record):
       if drain 失败:
           标记错误 (→ IO_ERROR)；本条不写；计数丢弃
           return
-  record_add(len, level); putsk(body)
+  record_add(len, level, ts)   // ts 由调用点采样传入（环内不采样，2026-12-02）
+  putsk(body)
   P = soul->accumulate_mileage
 ```
 

@@ -2,7 +2,7 @@
 // printk.cpp（init.elf 专用面层）
 //
 // 流程：固定 "[INIT] " 前缀（调用点不写，全由函数加）→ vprintkv2 写 body
-// → 整条落 ring_log（record_add 截获 {ts_us,seq} → putsk）
+// → 整条落 ring_log（write_record，ts 调用点采样 now_ts_us() → 头）
 // → 文本后端：UART / GOP 两个【运行期】开关，各自独立
 //   （/boot.cfg 的 init.uart / init.log.gop），初值 = 编译期 INIT_LOG_UART / INIT_LOG_GOP。
 //
@@ -11,6 +11,10 @@
 #include "init/util/printk.h"
 #include "init/util/ring_log.h"
 #include "abi/os_error_definitions.h"   // level_code
+
+// 时基：init.elf 侧由 util/hpet_early.cpp 提供（无 HPET 恒 0）。
+// 环（DmesgRingBuffer_v2）不再内部采样，ts 一律调用点传入（2026-12-02）。
+extern "C" uint64_t now_ts_us();
 
 // —— 文本后端编译期开关（至少一套宏控制）——
 #ifndef INIT_LOG_UART
@@ -92,7 +96,8 @@ void init_printk(const char* fmt, ...)
     //    init.elf 在 handoff 前是事实上的单写者（IF=0、单 BSP），走同一入口是为了
     //    「一条纪律一套代码」：共享环的写路径只有 write_record 一个。
     log_record_head_compressed hdr =
-        ring_log.write_record(buf, total, (uint8_t)level_code::INFO);
+        ring_log.write_record(buf, total, (uint8_t)level_code::INFO,
+                              now_ts_us());
 
     // 4) 文本后端：前缀复用环回传的同一 ts/seq，body 为 buf（含 [INIT]）
     char     pfx[64];

@@ -103,7 +103,8 @@ void init_printk(const char* fmt, ...)
     uint64_t seq = 0;
     if (g_ring) {
         log_record_head_compressed h =
-            g_ring->write_record(buf, (uint16_t)n, (uint8_t)level_code::INFO);
+            g_ring->write_record(buf, (uint16_t)n, (uint8_t)level_code::INFO,
+                                 now_ts_us());
         ts  = h.ts_us;
         seq = h.record_seq;
     }

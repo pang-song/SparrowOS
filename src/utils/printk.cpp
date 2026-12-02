@@ -136,7 +136,7 @@ void panic_printk(const char* fmt, ...)
     //   代价：被停在半写处的记录可能不自洽（转储是 best-effort），不在此修复。
     DmesgRingBuffer_v2* ring = kernel_ring();
     if (ring) {
-        ring->record_add((uint16_t)n, (uint8_t)level_code::FATAL);
+        ring->record_add((uint16_t)n, (uint8_t)level_code::FATAL, now_ts_us());
         ring->putsk(buf, (uint16_t)n);
     }
     // GOP 文本同步上屏（PutString 为同步直写，无锁）。
@@ -171,7 +171,7 @@ void printk(level_t level, const char* fmt, ...)
     DmesgRingBuffer_v2* ring = kernel_ring();
     if (ring)
     {
-        ring->write_record(buf, (uint16_t)n, (uint8_t)level);
+        ring->write_record(buf, (uint16_t)n, (uint8_t)level, now_ts_us());
     }
 }
 

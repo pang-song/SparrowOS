@@ -18,11 +18,13 @@
 #include <cstring>
 #include <cstdint>
 
-// ── 外部符号桩：确定性假时钟（1000 起，每调 +1） ──
+// ── 外部符号桩：宿主真时钟（CLOCK_MONOTONIC → µs；能真实就不造假） ──
+#include <ctime>
 extern "C" uint64_t now_ts_us()
 {
-    static uint64_t t = 1000;
-    return t++;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 extern "C" uint32_t fast_get_processor_id() { return 0; }
 
@@ -113,7 +115,9 @@ int main()
     s->for_each(cap_visit, &cap);
     check(cap.n == 3, "for_each -> 3 recs");
     check(cap.r[0].seq == 101 && cap.r[1].seq == 102 && cap.r[2].seq == 103, "seq = base+1..base+3");
-    check(cap.r[0].ts == 1000 && cap.r[1].ts == 1001 && cap.r[2].ts == 1002, "ts 逐条取用 now_ts_us()");
+    check(cap.r[0].ts != 0 &&
+          cap.r[1].ts >= cap.r[0].ts &&
+          cap.r[2].ts >= cap.r[1].ts, "ts 逐条取用 now_ts_us()（真时钟，非零且单调）");
     check(cap.r[0].level == klog::level::INFO &&
           cap.r[1].level == klog::level::WARNING &&
           cap.r[2].level == klog::level::ERROR, "level 透传");

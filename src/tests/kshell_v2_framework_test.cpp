@@ -27,10 +27,13 @@
 // ════════════════════════════════════════════════════════════════
 // 外部符号桩
 // ════════════════════════════════════════════════════════════════
+// 宿主真时钟（能真实就不造假；框架测试不断言具体 ts 值）
+#include <ctime>
 extern "C" uint64_t now_ts_us()
 {
-    static uint64_t t = 1000;
-    return t++;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
 extern "C" int strlen_in_kernel(const char* s)

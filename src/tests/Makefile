@@ -98,7 +98,7 @@ exec_log_slice_test: $(ELS_OBJS)
 # ring_v2_test — DmesgRingBuffer_v2 宿主验收（共用资产）
 ring_v2_test.o: ring_v2_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-RINGV2_OBJS = ring_v2_test.o ../utils/kcirclebufflogMgr_v2.o
+RINGV2_OBJS = ring_v2_test.o ../utils/kcirclebufflogMgr_v2.o ../utils/lock.o
 ring_v2_test: $(RINGV2_OBJS)
 	$(CXX) -o $@ $(RINGV2_OBJS) $(LDFLAGS)
 
@@ -108,7 +108,8 @@ ring_v2_test: $(RINGV2_OBJS)
 kshell_v2_framework_test.o: kshell_v2_framework_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
 KSV2W_OBJS = kshell_v2_framework_test.o ../utils/kshell_v2.o ../utils/exec_log_slice.o \
-             ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../os_error_definitions.o
+             ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../os_error_definitions.o \
+             ../utils/lock.o
 kshell_v2_framework_test: $(KSV2W_OBJS)
 	$(CXX) -o $@ $(KSV2W_OBJS) $(LDFLAGS)
 
@@ -117,14 +118,14 @@ kshell_v2_framework_test: $(KSV2W_OBJS)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 init_printk_test.o: init_printk_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-IPK_OBJS = init_printk_test.o ../init/util/printk.o ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o
+IPK_OBJS = init_printk_test.o ../init/util/printk.o ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../utils/lock.o
 init_printk_test: $(IPK_OBJS)
 	$(CXX) -o $@ $(IPK_OBJS) $(LDFLAGS)
 
 # ring_bind_test — 复现 init.elf 真实路径 init_ring_bind + init_printk
 ring_bind_test.o: ring_bind_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-RBT_OBJS = ring_bind_test.o ../init/util/ring_log.o ../init/util/printk.o ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o
+RBT_OBJS = ring_bind_test.o ../init/util/ring_log.o ../init/util/printk.o ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../utils/lock.o
 ring_bind_test: $(RBT_OBJS)
 	$(CXX) -o $@ $(RBT_OBJS) $(LDFLAGS)
 

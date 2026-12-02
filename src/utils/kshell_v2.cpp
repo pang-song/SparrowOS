@@ -17,6 +17,7 @@
 #include "util/OS_utils.h"
 #include "Scheduler/kthread_abi.h" // kthread_sleep（作业有界等待的 10 ms 步长）
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
+#include "log/printk.h"          // now_ts_us()（commit 时对 ts=0 记录的兜底采样）
 
 #ifdef KERNEL_MODE
 #  include "arch/x86_64/core_hardwares/PortDriver.h"   // polling_puts（启动探针直写串口）
@@ -522,7 +523,13 @@ void kshell_v2::commit_and_emit()
 void kshell_v2::commit_slice_to_ring()
 {
     if (!s_ring || !s_slice) return;
-    // 逐条灌入：环自盖 ts/seq（record_add 生成），切片是只读遍历。
+    // 逐条灌入：ts 用【切片创建时】采好的 rec->ts_us（命令执行时刻），
+    // 环只落头不再采样（2026-12-02 设计方拍板：record_add/write_record 的
+    // ts 一律外部传入）。曾经的 bug：环内重采样把整片记录的时间统一覆盖成
+    // commit 时刻 —— 命令耗时被伪造成上一条命令之后的空档，命令内所有行
+    // 挤在同一个时间戳上（长作业如 tx batch 的进度时间线整体失效）。
+    // rec->ts_us==0（时基未就绪的极端情形）才在本调用点兜底采样一次。
+    // seq 仍由环分配（record_add 生成），与持久层 record_count 同口径。
     // 入环前过日志层的容量闸（KR-07）：READY 时可能同步 drain 腾空间，
     // IO_ERROR / 单条过大时拒写本条 —— 屏幕输出不受影响（emit_slice_to_front
     // 仍在后面照常执行）。
@@ -534,7 +541,8 @@ void kshell_v2::commit_slice_to_ring()
         extern int rfs_log_ring_guard(uint32_t body_len);
         if (!rfs_log_ring_guard(rec->len)) return;
 #endif
-        c->ring->record_add(rec->len, rec->level);
+        const uint64_t ts = (rec->ts_us != 0) ? rec->ts_us : now_ts_us();
+        c->ring->record_add(rec->len, rec->level, ts);
         c->ring->putsk(const_cast<char*>(rec->body), rec->len);
     }, &ctx);
     ++s_stats.slices_committed;
