@@ -35,6 +35,7 @@ spdb-run meminfo | awk -F'\t' '$1=="ERROR"'
 | 一条链路、严格串行执行 | 命令并发 / 流水线 |
 | 被动等 `hello`（SUT 发起） | daemon 主动探测 / ARP / 广播发现 |
 | 实时日志流式输出 | 日志重传（SUT 侧已定不做，这里也不造） |
+| IPC 只走 JSON Lines（命令 + 日志） | 大块数据 / 文件传输（未来的 FTP 之类绝不走本通道） |
 | QEMU 的 e1000e（tap / socket 两种接法） | 用户态 slirp（`-netdev user`，不传 L2） |
 | 单播 + 以太类型过滤 | 加密 / 认证 |
 
@@ -90,8 +91,9 @@ spdb-run meminfo | awk -F'\t' '$1=="ERROR"'
 **代价与接受**：单线程里 daemon 自己不能做重活（例如把每帧同步 `fsync` 到磁盘）。
 所以：
 
-- 日志落盘（`--spool`）只能是**可选的、缓冲写**，不阻塞链路；
-- 需要「收完再批量处理」的重活，交给客户端的 `--save`，或将来单开 writer 线程；
+- **daemon 不做任何日志落盘**（设计方 2026-12-02：这不是 spdbd 的职责，不设
+  `--spool`）；要留档用客户端的 `--save`；
+- 需要「收完再批量处理」的重活，交给客户端；
 - 如果将来真出现第二个必须并行的角色（例如同时在同一条链路做 pcap 取证），
   **只加一个只读的旁路线程**，会话状态机仍然单线程——这条限制写死，免得后人
   把 FSM 拆散。
@@ -138,6 +140,9 @@ Tools/spdb/
 | 实机 | LpVice 真网卡 `enp3s0` | `--link iface:enp0s31f6` | 需要 `CAP_NET_RAW` | 独占网卡；同链路另有 SSH 时用 BPF 过滤 |
 | VM + tap（最保真） | QEMU `-device e1000e` | `--link iface:spdbtap0` | 建 tap 要 root；daemon 可 setcap | tap 两端 MTU 都要 ≥ 9000 |
 | VM + socket（免 root） | QEMU `-device e1000e` | `--link qemu:127.0.0.1:12345` | **不需要** | 点对点，无 MAC 过滤；CI 首选 |
+
+`spdbd` **不提供 `--link auto`**：监听对象必须显式。一台机器可以同时起
+多个实例（实机一张卡 + QEMU 一个端口），各自 `--sock`，互不冲突（§4.1）。
 
 三种形态在 daemon 里是**同一个 `link` 接口**，FSM 与协议层零差别：
 
@@ -326,35 +331,45 @@ records_got     = 累计条数
 - **不重传、不重跑**（SUT 草案 §5.9）。缺口是观测结果，不是错误恢复点。
 - `run_end.status != 0` 时日志仍照常转发（错误信息本身是日志）。
 
-### 3.5 `confirm` 仲裁
+### 3.5 `confirm` 仲裁（daemon 只收集，不裁决）
 
-`confirm_req(name)` 到达时：
+设计方 2026-12-02：**daemon 层只负责把 `confirm_req` 转给发起该轮的执行者，
+不自作主张批准危险命令；超时按失败处理（参照 sudo 的超时失败）。**
+「批准」这个动作永远发生在 `spdb-run` 那一端的人手里。
 
 ```
-查 run 的 owner client
-  ├─ 该 client 已带 --yes/--confirm=yes  → 立即回 confirm_rsp(yes=1)
-  ├─ 该 client 已带 --confirm=no         → 立即回 confirm_rsp(yes=0)
-  └─ 默认 ask：
-       ├─ client 是 tty → 发 IPC {"t":"confirm","id":...,"name":...}
-       │                  client 提示用户 → 回 {"t":"confirm_reply"} 
-       └─ client 非 tty → 视为 no（不为非交互脚本猜「同意」）
+confirm_req(name) 到达
+  └─ 找该轮的 owner client（执行者）
+       ├─ 执行者带 --confirm=yes（IPC run 消息 confirm=yes）→ 立即回 yes=1
+       └─ 执行者默认 ask：
+            ├─ 是 tty → 发 IPC {"t":"confirm"}；
+            │            CLI 要求用户**重新敲一遍命令名**（sudo 式），
+            │            一致才回 yes=1，否则 yes=0
+            └─ 非 tty → CLI 回 yes=0，并在 stderr 说明需要 --confirm=yes
 ```
 
-- 等待上限 `--confirm-timeout`（默认 60 s）；超时按 `no` 回，SUT 侧按拒绝处理。
-- **SUT 在等 `confirm_rsp` 期间是阻塞的**（SUT 草案 §5.8），所以 daemon 必须
-  及时回；这也是为什么 `confirm` 不走"下一条命令"队列。
-- 客户端中途断开：当前轮的后续 `confirm_req` 一律回 `no`，run 继续读到
-  `run_end`（不能取消 SUT 侧执行），然后回 `READY`。
+- 等待上限 `--confirm-timeout-ms`（默认 60 s）；超时 daemon 回 `yes=0`，
+  SUT 侧按拒绝执行。**daemon 没有 `--confirm=no` 这类默认裁决开关**——
+  它只负责转发与计时。
+- `--confirm=yes` 是**明确的人工预先授权**（等价 `sudo -n` 已授权场景），
+  只对执行者有效；观察者无权答复，daemon 不接受非 owner 的 `confirm_reply`。
+- 客户端中途断开：本轮后续 `confirm_req` 一律回 `yes=0`，run 继续读到
+  `run_end`（SUT 侧没有取消帧），然后回 `READY`。
+- SUT 在等 `confirm_rsp` 期间是阻塞的（SUT 草案 §5.8），所以 daemon 必须
+  及时回；确认请求不进入命令队列。
 
-### 3.6 多客户端
+### 3.6 多客户端：执行者唯一，观察者随意
 
-- daemon 允许**多个 IPC 连接**：一个执行者 + 若干观察者。
-- **执行权全局唯一**：任一时刻只有一个 `run` 在跑；其它 `run` 请求进入
-  FIFO（深度 `--queue`，默认 8，满则回 `error=queue_full`）。
-  队列保证 `spdb-run a; spdb-run b` 这种脚本顺序不会互相踩。
-- 观察者（`spdb-tail` / `--follow`）收到所有轮次记录的**副本**，带 `run_seq`
-  区分；不参与 `confirm`，不占执行位。
-- 每个客户端有独立的出队缓冲（§4.4），互不拖累。
+- daemon 允许**多个 IPC 连接**；**同一时刻只有一个执行者（executor）**，
+  观察者数量不限（设计方 2026-12-02）。
+- 执行请求串行：其它 `run` 请求进入 FIFO（`--queue`，默认 8，满则
+  `error=queue_full`），保证 `spdb-run a; spdb-run b` 这种脚本顺序不互相踩。
+  排队中的请求在轮到自己之前不占链路、不预发 `cmd`。
+- 观察者（`spdb-tail` / `spdb-run --follow`）收到**所有轮次的全部输出**
+  （设计方 2026-12-02：默认呈现全部），`--run-seq` / `--min-level` 只是可选过滤；
+  不占执行位、不参与 `confirm`。
+- 每个客户端一条独立出队缓冲（§4.4），观察者慢了不拖累执行者。
+- `spdb-status` 可随时插入，只读。
 
 ### 3.7 超时表
 
@@ -364,7 +379,7 @@ records_got     = 累计条数
 | 等 `hello` | — | — | 不超时（SUT 可能还没开机）；`spdb-run` 侧有 `--connect-timeout` |
 | 等 `run_begin` | `--accept-timeout-ms` | 2000 | 重发 `cmd`，最多 `--accept-retries`（默认 3）；仍无 → `error=no_accept` |
 | 等 `run_end` | `--run-timeout-ms` | 0（关） | 0 = 只要还在收帧就等；非 0 超时 → `error=run_timeout`，**不重发** |
-| 等 `confirm_rsp` 的客户端 | `--confirm-timeout-ms` | 60000 | 按 `no` 回 |
+| 等执行者答复 `confirm` | `--confirm-timeout-ms` | 60000 | 超时按拒绝（`yes=0`）回；daemon 不自行批准 |
 | 链路静默告警 | `--idle-warn-ms` | 300000 | 只在 `spdb-status` 报，不断链 |
 
 ### 3.8 收摊
@@ -383,6 +398,23 @@ records_got     = 累计条数
 
 - 路径：`--sock` > `$SPDB_SOCKET` > `$XDG_RUNTIME_DIR/spdbd.sock` >
   `/run/spdbd.sock`。
+- **多实例**（设计方 2026-12-02）：`spdbd` 必须被**显式**指定监听对象
+  （`--link iface:...` / `--link qemu:...`），**不做 `auto`**——隐式回退会在
+  实机上误连到 tap。同一台机器可以同时起多个实例（例如一个占 `00:1f.6`
+  的 I219 做 LpVice 的 tester，另一个连 QEMU 的 socket 端口），资源不冲突，
+  条件只是**每个实例 `--sock` 不同**：
+
+  ```sh
+  spdbd --link iface:enp0s31f6        --sock /run/spdbd-lpvice.sock
+  spdbd --link qemu:127.0.0.1:12345   --sock /run/spdbd-qemu.sock
+  ```
+
+  单次性的 `spdb-run` / `spdb-tail` / `spdb-status` 通过**注入环境变量**
+  选择实例（`--sock` 优先级更高）：
+
+  ```sh
+  SPDB_SOCKET=/run/spdbd-qemu.sock spdb-run meminfo
+  ```
 - 权限：`0600`，owner = 启动 daemon 的用户（用 `setcap` 跑 daemon，见 §8）。
 - 传输：**UTF-8 JSON，一行一个对象，`\n` 分隔**。为什么不用二进制：
   一条记录 ≤ 1 KB，IPC 量是 KB/s 级；JSON 行可以直接用 `socat - UNIX-CONNECT:...`
@@ -403,7 +435,7 @@ records_got     = 累计条数
 
 | `t` | 字段 | 说明 |
 |---|---|---|
-| `run` | `id`, `argv` / `raw`, `confirm`(`ask/yes/no`), `timeout_ms`, `follow` | 提交一条 kshell 命令 |
+| `run` | `id`, `argv`（已拼好的整行）, `confirm`(`ask/yes`), `timeout_ms`, `follow` | 提交一条 kshell 命令 |
 | `confirm_reply` | `id`, `yes` | 回答 `confirm` 请求 |
 | `cancel` | `id` | 尽力而为；SUT 无取消帧，只是本地放弃并继续读到 `run_end` |
 | `subscribe` | `filter`（`min_level`, `run_seq`） | 观察者模式 |
@@ -446,7 +478,8 @@ daemon → 客户端：
 | `run_timeout` | 有 `run_begin` 但超时没 `run_end` | 4 |
 | `sut_reboot` | 轮次中收到新的 `hello` | 7 |
 | `sut_bye` | 轮次中收到 `bye` | 7 |
-| `busy` | SUT 回 `busy(10)`（理论不该发生，daemon 已串行） | 5 |
+| `busy` | SUT 回 `busy(10)`（理论不该发生，daemon 已串行）；**daemon 不自动重发，原样转给 `spdb-run` 定夺** | 5 |
+| `confirm_denied` | 危险命令没被批准（用户拒绝 / 非 tty 且无 `--confirm=yes` / 超时） | 1 |
 | `queue_full` | 执行队列满 | 5 |
 | `slow_consumer` | 客户端出队缓冲溢出 | 6 |
 
@@ -459,8 +492,8 @@ daemon → 客户端：
   - 观察者被截断不影响执行者。
 - **为什么不是「暂停读链路」**：暂停读只会让内核 socket 缓冲溢出，帧被丢，
   结果是**悄悄丢日志**——比明确截断更糟。
-- 真要保证不丢：`spdb-run --save FILE`（客户端边收边落盘）或 daemon `--spool`
-  （可选，缓冲写）。kshell 是人类速度，这条主要是 `dmesg` 这类大输出时的保险。
+- 真要保证不丢：`spdb-run --save FILE`（客户端边收边落盘）。daemon 不落盘
+  （§9）。kshell 是人类速度，这条主要是 `dmesg` 这类大输出时的保险。
 
 ---
 
@@ -471,6 +504,7 @@ daemon → 客户端：
 ```
 spdb-run [options] -- <kshell_cmd> [args...]
 spdb-run [options] "<kshell_cmd> [args...]"
+spdb-run [options] --raw <kshell_cmd> <kshell_args...> EOL [options]
 ```
 
 语义：**一次调用 = 一条命令 = 一轮**，CLI 自身不持有任何会话状态（会话在
@@ -496,19 +530,35 @@ spdb-run [options] "<kshell_cmd> [args...]"
 | `--sock PATH` | 见 §4.1 | IPC 路径 |
 | `--connect-timeout MS` | 30000 | 等 daemon 就绪（含等 SUT 的 hello）；0 = 一直等 |
 | `--timeout MS` | 0 | 本轮 `run_end` 超时；0 = 关 |
-| `--confirm ask\|yes\|no` | `ask` | `ask` 且 stdin 非 tty 时按 `no` |
+| `--confirm ask\|yes` | `ask` | `ask` = 像 sudo 一样要求用户重打命令名；`yes` = 人工预先授权；非 tty + `ask` 视为拒绝 |
 | `--format plain\|json` | `plain` | §6.1 |
-| `--tz utc\|local` | `utc` | 墙钟显示时区 |
+| `--tz local\|utc` | `local` | 墙钟显示时区（默认本地） |
 | `--color auto\|always\|never` | `auto` | 只在 tty 上色；**默认输出无颜色** |
 | `--save FILE` | — | 把 IPC 原始 JSON 行追加到文件（不依赖 stdout 消费者速度） |
 | `--strict` | off | 出现缺口 / 截断也以非 0 退出 |
 | `--quiet` | off | 不打印 stderr 摘要 |
-| `--raw` | off | 把参数当一整行发送，不做 argv 拼接 |
+| `--raw` | off | 从下一个参数起原样收集，直到字面量 `EOL` |
+| `--eol TOKEN` | `EOL` | `--raw` 的终止符 |
+| `--retry-busy N` | 0 | 收到 `busy` 后由 **CLI** 重发 N 次（daemon 不重发） |
 
-**argv 拼接规则**：`spdb-run meminfo` → 发送 `meminfo`；多参数用单个空格连接。
-kshell 的分词只认**空格和 Tab**（`src/utils/kshell_v2.cpp`），**没有引号/转义**，
-所以参数里不能含空格。需要含空格的内容，只能由命令自己定义编码方式——
-这条限制写进 `--help`，不要假装支持 shell 引号。
+**argv 拼接规则**：默认把 `--` 之后的参数用**单个空格**连接
+（`spdb-run meminfo` → 发送 `meminfo`）。kshell 的分词只认**空格和 Tab**
+（`src/utils/kshell_v2.cpp`），**没有引号/转义**，所以参数里不能含空格。
+需要含空格的内容只能由命令自己定义编码方式——这条写进 `--help`，
+不要假装支持 shell 引号。
+
+**`--raw ... EOL`**（设计方 2026-12-02 的点子）：`--raw` 之后到**独立的
+字面量 `EOL`** 之前的参数原样收集、空格连接后发送；`EOL` 之后继续按
+`spdb-run` 的选项解析。这样命令参数和客户端选项可以共存：
+
+```sh
+spdb-run --raw dmesg tail 50 EOL --format json --save /tmp/r.jsonl
+```
+
+- 终止符默认 `EOL`，用 `--eol TOKEN` 换成别的（命令本身要发一个字面量
+  `EOL` 时的解法）。
+- `EOL` 必须是独立参数（前后有空格），不能是某个参数的后缀。
+- 不带 `--raw` 时不需要 `EOL`；两种形式二选一，混用按用法错误处理。
 
 空命令（`spdb-run ""`）不提交，直接退出 2。
 
@@ -518,8 +568,9 @@ kshell 的分词只认**空格和 Tab**（`src/utils/kshell_v2.cpp`），**没�
 spdb-tail [--sock PATH] [--run-seq N] [--min-level WARNING] [--format plain|json]
 ```
 
-- 以观察者身份订阅，打印所有轮次的记录（或指定 `run_seq`）。
-- 不占执行位、不参与 `confirm`；`confirm` 一律按 `no` 处理（观察者无权批准）。
+- 默认**呈现全部输出**（设计方 2026-12-02）：所有轮次、所有级别；
+  `--run-seq` / `--min-level` 是可选过滤，不是默认行为。
+- 不占执行位、不参与 `confirm`（观察者无权批准；`confirm` 只发给执行者）。
 - 用途：多终端排障、CI 旁路取证、人工盯 SUT 是否复位（`session` 消息）。
 - Ctrl-C 退出不影响 daemon，也不影响正在跑的轮次。
 
@@ -568,7 +619,7 @@ spdb-emu --link qemu:... 或 --pair-with <spdbd 的 socketpair 端>
 |---|---|---|
 | 1 `LEVEL` | `INFO` / `NOTICE` / `WARNING` / `ERROR` / `FATAL`（`0` → `INVALID`） | `ERROR` |
 | 2 `SEQ` | `exec_log_record.seq`，十进制 | `57` |
-| 3 `WALL` | 墙钟，`YYYY-MM-DDTHH:MM:SS.ffffff`（UTC 默认）；无时基 → `-` | `2026-12-02T19:03:21.123456` |
+| 3 `WALL` | 墙钟，`YYYY-MM-DDTHH:MM:SS.ffffff`（**本地时区默认**，`--tz utc` 切换）；无时基 → `-` | `2026-12-02T19:03:21.123456` |
 | 4 `BODY` | 原正文；`\n` `\t` `\0` 分别转义成 `\n` `\t` `\0` | `meminfo: free=...` |
 
 设计取舍：
@@ -600,7 +651,7 @@ wall_us(record) = run_begin.epoch_ms * 1000
 - `record.ts_us == 0`（无时基）→ `WALL` 打 `-`，不要用 0 冒充 1970 年。
 - 跨轮比较墙钟会有 ms 级漂移（每轮重新锚定 RTC）；跨机核对以
   `run_begin.epoch_ms` 为准。
-- `--tz local` 只影响显示，`wall_us` 始终是 UTC 微秒。
+- `--tz` 只影响显示（默认 local），`wall_us` 始终是 UTC 微秒。
 
 ### 6.3 缺口与摘要（stderr，不污染 stdout）
 
@@ -748,6 +799,9 @@ RestartSec=1
 WantedBy=default.target
 ```
 
+多实例时用模板 unit（`spdbd@.service`），把 `--link` / `--sock` 作为实例参数，
+每个实例一个 socket 文件。
+
 ### 8.3 实机前置
 
 ```sh
@@ -788,10 +842,14 @@ SUT 侧 `spdb.tester.mac=52:54:00:00:00:02`、`spdb.nic.driver=e1000e`。
 
 - 不做日志重传 / ACK / 滑动窗口（SUT 侧已定，tester 侧不另造）。
 - 不做 SUT 存活判定 / 心跳帧（subtype 6 未实现）；空闲不是死亡。
-- 不做多 SUT、多链路、多 daemon 共享一张网卡。
+- 一个 `spdbd` 只对**一个 SUT、一条链路**；多个 daemon 可以共存在同一台
+  机器上（不同网卡 / 不同 QEMU 端口，各自 `--sock`），但**不允许两个 daemon
+  抢同一张网卡**。
 - 不做命令并发；队列只保证顺序，不保证吞吐。
 - 不做协议加密 / 认证。
 - 不做 pcap 落盘（可组合 `tcpdump`，但不是本工具职责）。
+- **daemon 不做日志落盘**（不设 `--spool`）；留档归客户端 `--save`。
+- **不做 `--link auto`**：监听对象必须显式给，避免实机上误连 tap。
 - 不做插件化链路后端（v1 只有 `iface:` 与 `qemu:` 两种）。
 
 ---
@@ -811,23 +869,29 @@ T1 不依赖 SUT 侧 S1/S2 完成——daemon 可以先对 `spdb-emu` 自测；S
 
 ---
 
-## 11. 待拍板
+## 11. 已拍板（设计方 2026-12-02）
 
-1. **JSON Lines 是否够**：IPC 用文本行（本文档方案）还是 length-prefixed 二进制？
-   我倾向文本：量小、可 `socat` 调试；如果将来要传大块 memdump，再加二进制旁路。
-2. **多客户端语义**：执行请求排队（默认 8）还是直接 `busy`？观察者订阅是否需要
-   `--run-seq` 过滤，还是全量？
-3. **`confirm` 默认策略**：非 tty 默认 `no`（本文档）还是直接报错退出？
-4. **`spdb-run` 的 argv 拼接**：空格连接 + 不支持引号（本文档），还是要求用户
-   自己 `--raw` 传整行？
-5. **daemon 是否要 `--spool`**：把每轮原始帧写成 per-run 文件（便于事后与落盘
-   日志对表），还是只靠客户端 `--save`？
-6. **`spdb-tail` 的权限面**：观察者能看到所有命令输出，是否需要 `--allow-tail`
-   之类的 daemon 开关？
-7. **`spdb-emu` 的归属**：留在 `Tools/spdb/` 做长期自测，还是仅 S2/S3 期间临时？
-8. **QEMU socket 后端要不要默认尝试**：`--link auto` 先试 `qemu:` 再试 `iface:`？
-   我倾向不做 auto，参数必须显式——隐式回退会在实机上误连到 tap。
-9. **`--format plain` 的 `WALL` 列**：默认 UTC 还是本地时区？UTC 便于跨机对表，
-   本地便于人读。
-10. **`busy` 的重发策略**：daemon 收到 `busy` 后自动重发一次，还是把 `busy` 直接
-    报给 `spdb-run` 让它决定？我倾向「daemon 有限重发（1 次）+ 仍失败才报」。
+| # | 议题 | 决定 |
+|---|---|---|
+| 1 | IPC 编码 | **只用 JSON Lines**；命令与日志走这条通道。未来可能的 FTP 之类大块传输**绝不走本通道**，另开 |
+| 2 | 多客户端 | **执行者唯一，观察者随意，多客户端**；执行请求串行，观察者默认看全部输出 |
+| 3 | `confirm` | **daemon 只收集执行者的答复，不自作主张**；超时按失败（sudo 式）。`spdb-run` 不带 `--confirm=yes` 时要求用户**重打一遍危险命令名** |
+| 4 | 命令参数终止 | `--raw <kshell_cmd> <kshell_args...> **EOL**`，用独立字面量 `EOL` 标定命令结束；`EOL` 之后继续解析客户端选项（`--eol` 可改终止符） |
+| 5 | `--spool` | **不搞**。日志落盘不是 spdbd 的职责，只有客户端 `--save` |
+| 6 | 观察者权限 | 默认**呈现全部输出**，不需要 `--allow-tail` 之类的开关 |
+| 7 | `spdb-emu` | **留在 `Tools/spdb/`**，长期测试会一直用 |
+| 8 | 链路选择 | **必须显式给监听对象，不做 `--link auto`**；同一机器可起多个 `spdbd`（不同网卡 / 不同 QEMU 端口），各自 `--sock`；`spdb-run` 等用 `SPDB_SOCKET` 选实例 |
+| 9 | `WALL` 时区 | **默认本地时区**；`--tz utc` 可切 |
+| 10 | `busy` | **原样转发给 `spdb-run` 定夺**，daemon 不自动重发；CLI 提供 `--retry-busy N`（默认 0） |
+
+### 11.1 仍待确认（小事）
+
+1. **队列默认深度**：`--queue 8` 是否合适？队列满时回 `queue_full` 还是让
+   新请求一直等（我倾向前者，失败快、不制造假排队）。
+2. **`confirm` 超时默认值**：60 s 够不够（sudo 默认 15 min 是交互体验，不是
+   安全边界；这里 SUT 是阻塞的，早失败更好）。
+3. **`--retry-busy` 的退避**：固定间隔还是指数退避？建议固定 200 ms，简单可预期。
+4. **`spdb-tail` 的启动点**：默认从「当前轮之后」开始，还是回放最近一轮的
+   已收记录？我倾向只从连上之后开始，不回放（daemon 不存历史，符合「不落盘」）。
+5. **`spdb-status --json` 的字段名**：是否要与 `session`/`counters` 的 IPC
+   消息完全同名？我倾向同构，减少两套解析。
