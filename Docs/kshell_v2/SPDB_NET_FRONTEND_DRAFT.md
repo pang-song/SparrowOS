@@ -50,8 +50,17 @@
    具体驱动头，不得 `dynamic_cast`，不得靠驱动私有方法搭便车。
 10. **一轮三段**（2026-12-02 追加）：`run_begin(11)` → `log(2) × N` → `run_end(3)`。
    run_begin 与 run_end 都带同一个 `seq` 和 SUT 的宏观/微观时间；run_end 是
-   本轮**最后一帧 TX**。序号由 SUT 生成（不是 tester→SUT 的会话号），
+   本轮**最后一帧首发 TX**（日志重传帧可以出现在它之后，见 §5.9）。
+   序号由 SUT 生成（不是 tester→SUT 的会话号），
    只用于自描述与漏轮检测；匹配请求仍靠 run_begin 回显的命令正文。
+11. **日志打包**（2026-12-02 追加）：一个 log 帧装「尽可能多的完整记录」，
+   绝不跨帧切记录；帧级引入 `frame_seq`（本轮内从 1 起）作为重传单位。
+   新旧格式对比与装帧规则见 §2.2。
+12. **日志重传**（2026-12-02 追加）：tester 用 `log_nack(12)` 按帧号区间
+   请求重发；SUT 从日志**留存环**找回原帧重发，不发新号、内容不改。
+   NACK 走 RX 的**旁路环**（`rx ring → tx ring`），不受单槽 expect 门限制，
+   发送日志期间和空闲等待命令期间都必须能被消费。留存深度、重传上限、
+   与 run_end 的先后关系见 §5.9。
 
 ---
 
@@ -61,7 +70,7 @@
 ┌────────────────────────────────────────────────────────────────┐
 │ L3  kshell 前端（本草案）                                        │
 │   get_line ← cmd 帧 → run_begin                                  │
-│   emit_one_run → log 帧 × N → run_end（本轮最后一帧）             │
+│   emit_one_run → log 帧 × N（打包）→ run_end（最后一帧首发）       │
 │   confirm ← confirm_rsp    on_end → bye                          │
 ├────────────────────────────────────────────────────────────────┤
 │ L2  SpDB 接收（src/net/spdb/）                                    │
@@ -109,8 +118,8 @@
 |---|---|---|---|
 | 0 | heartbeat | SUT→tester | 4（无载荷） |
 | 1 | cmd | tester→SUT | 8 |
-| 2 | log | SUT→tester | 20 |
-| 3 | run_end | SUT→tester | 36 |
+| 2 | log | SUT→tester | 12 + 记录条目流 |
+| 3 | run_end | SUT→tester | 40 |
 | 4 | confirm_req | SUT→tester | 8 + 命令名 |
 | 5 | confirm_rsp | tester→SUT | 8 |
 | 6 | heartbeat | tester→SUT | **v1 不实现**（占号） |
@@ -119,6 +128,7 @@
 | 9 | — | **已释放** | — |
 | 10 | busy | SUT→tester | 8 |
 | 11 | run_begin | SUT→tester | 28 + 命令正文 |
+| 12 | log_nack | tester→SUT | 12 + 区间表 |
 
 ### 2.0 帧尺寸
 
@@ -145,38 +155,57 @@
   `run_end(status=too_long)`，不执行。
 - 空行（`text_len=0`）合法，`get_line` 返回 0（不发 run_begin / run_end）。
 
-### 2.2 log（2）
+### 2.2 log（2）—— 多条记录打包
 
 ```
 +0  u16 version=1
-+2  u16 bytes=20
-+4  u32 seq        // exec_log_record.seq
-+8  u64 ts_us      // exec_log_record.ts_us
-+16 u16 body_len
-+18 u8  level      // klog::level_t
-+19 u8  flags      // 0
-+20 char body[body_len]
++2  u16 bytes=12
++4  u32 frame_seq      // 本轮内从 1 起；帧级重传单位
++8  u16 record_count
++10 u16 pad
++12 record[record_count]   // 条目流，见下
 ```
 
-- **一条 `exec_log_record` 一帧**，`body_len ≤ 1024`（`LOG_LINE_MAX`），
-  加头后仍 < 1500，所以 v1 不需要分片。
+每条 record 条目（紧密相邻，不做对齐）：
+
+```
++0  u32 seq        // exec_log_record.seq（会话全局单调）
++4  u64 ts_us      // exec_log_record.ts_us
++12 u16 body_len   // ≤ 1024（LOG_LINE_MAX）
++14 u8  level      // klog::level_t
++15 u8  flags      // 0
++16 char body[body_len]
+```
+
+- **一个条目 = 一条完整记录，绝不跨帧切记录**。装帧规则：只要
+  `帧长 + 16 + body_len ≤ 9014` 就继续塞；塞不下就把整条留到下一帧。
+  单条记录最大 1024 B，所以一帧最多装约 560 条空记录 / 8 条满行。
+- 解析：从 `subhead + bytes` 起逐条读 `record_count` 条，任意一次越界即
+  整帧判坏（`bad_frame`）。帧里不带「总长」字段，长度由外层 L2 长度给。
+- 收益（不含 FCS）：旧格式一条记录 = 14 + 20 + body；新格式 = 14 + 12
+  帧头 + n×(16 + body)。短行（~60 B）线上开销从 ~57% 降到 ~27%，
+  满行（1024 B）从 ~3.3% 降到 ~2%；同时 TX 完成次数、tester 侧收包
+  次数都按 `record_count` 摊薄。
 - 文本渲染（颜色、缩写、时间格式）全归 tester；SUT 只送二进制。
 
 ### 2.3 run_end（3）
 
 ```
 +0  u16 version=1
-+2  u16 bytes=36
-+4  u32 seq          // 与 run_begin 同一个序号
++2  u16 bytes=40
++4  u32 seq          // 与本轮 run_begin 同一个序号（run_seq）
 +8  u64 mono_us      // 结束时刻：ktime::get_microsecond_stamp()
 +16 u64 epoch_ms     // 结束时刻：RTC 锚定墙钟（ms 粒度）
-+24 u32 records      // 本次运行的日志帧数
-+28 u32 elapsed_ms   // = (结束 mono_us − run_begin mono_us) / 1000
-+32 u32 status       // 0=ok 1=unknown_cmd 2=parse_error 3=too_long 4=internal
++24 u32 records      // 本轮日志记录总条数（Σ record_count）
++28 u32 frames       // 本轮 log 帧总数 = 最高 frame_seq
++32 u32 elapsed_ms   // = (结束 mono_us − run_begin mono_us) / 1000
++36 u32 status       // 0=ok 1=unknown_cmd 2=parse_error 3=too_long 4=internal
 ```
 
-- **run_end 是本轮最后一帧 TX**：所有 `log` 帧都 `tx_wait_on` 完成之后才发它。
-  tester 收到它才宣告本轮结束、可以发下一条命令。
+- **run_end 是本轮最后一帧「首发」TX**：所有 `log` 帧都 `tx_wait_on`
+  完成之后才发它。`frames` 告诉 tester 本轮应有的 `frame_seq` 范围，
+  尾部丢帧只能靠它发现；本轮的**重传帧**允许在这之后出现（§5.9），
+  按 `frame_seq` 插回，不算新一轮。
 - **零条日志也必须有一条 run_end**：空输出命令靠它收尾。
 - `status != 0` 时日志帧仍照发（错误信息本身是日志）。
 - `seq` 用来验「begin/end 成对」；`elapsed_ms` 是冗余但好用的派生值，
@@ -274,6 +303,29 @@ confirm_rsp:  +0 u16 version  +2 u16 bytes=8  +4 u8 yes  +5 u8 pad  +6 u16 pad
   现状一致）。
 - 正文长度受 kshell 行缓冲约束（≤ 4095）；L2 上限 9014 足够装下
   整条命令 + run_begin 的 28 B 子头。
+
+---
+
+### 2.9 log_nack（12）
+
+tester→SUT，**旁路环**：不参与单槽 expect 门。
+
+```
++0  u16 version=1
++2  u16 bytes=12
++4  u32 run_seq        // 对应 run_begin/run_end 的 seq；不匹配直接忽略
++8  u16 range_count    // 1..64
++10 u16 pad
++12 range[range_count] // { u32 first_frame; u16 count }，6 B/条，count ≥ 1
+```
+
+- SUT 收到后从日志留存环按 `frame_seq` **找回原帧原样重发**：内容不改、
+  不发新号，tester 凭 `frame_seq` 插回重排缓冲。
+- 请求的帧已被留存环淘汰 → 静默忽略并计 `retx_missed`；tester 重试到
+  上限就标记该帧丢失。
+- `run_seq` 不匹配（上一轮的迟到请求）→ 忽略，避免重发成当前轮的内容。
+- 一条最多 64 个区间（子头 12 + 384 = 396 B）；更多缺口由 tester 拆成
+  多条 NACK。NACK 环满时丢弃并计数，靠 tester 重试。
 
 ---
 
@@ -380,24 +432,27 @@ hello(v=1, nonce=N) ──单播──> tester
 
 ## 5. SUT 侧接收模型：单槽「期待门」，不是队列
 
-### 5.1 盘点：SUT 的 RX 只消费三帧
+### 5.1 盘点：SUT 的 RX 消费四帧（三条期待门 + 一条旁路）
 
 | subtype | 名称 | 方向 | SUT 消费？ | 消费者 | 期待窗口 |
 |---|---|---|---|---|---|
 | 1 | cmd | tester→SUT | ✅ | kshell `get_line` | 空闲、等命令 |
 | 5 | confirm_rsp | tester→SUT | ✅ | kshell `confirm` | 一次确认内 |
 | 8 | hello（应答） | tester→SUT | ✅ | 前端工厂 | 启动握手 |
+| 12 | log_nack | tester→SUT | ✅ | 日志发送器（旁路环） | 发日志 / 空闲等命令 |
 | 6 | heartbeat | tester→SUT | ❌ v1 未实现 | — | 永远丢 |
 | 0/2/3/4/7/10/11 | SUT→tester | ❌ 方向相反 | — | 永远丢（回环 / 串味） |
 | 9 | （已释放） | — | ❌ | 永远丢 |
 
-结论两条：
+结论三条：
 
-1. **只有三个消费者，且时间上互斥**：握手 → 命令循环，`confirm` 是执行期间
-   的一个子阶段。同一时刻只有一个「我在等什么」。
-2. **这里不能是队列**。深度 > 1 的缓冲会把「忙时发来的 cmd」推迟到下一次
+1. **三个前瞻消费者时间上互斥**：握手 → 命令循环，`confirm` 是执行期间的
+   子阶段。同一时刻只有一个「我在等什么」。
+2. **这三者不能是队列**。深度 > 1 的缓冲会把「忙时发来的 cmd」推迟到下一次
    执行 —— 而 v1 的协议要求**丢弃并告知 tester**（§5.2）。深度 = 1 + 显式
    忙碌门，才是这个协议的语义。
+3. **log_nack 是唯一的旁路**：它是「补发请求」，不属于任何期待窗口。
+   用一条独立的小环接住，空闲等命令和发送日志的循环都要顺手抽干它。
 
 ### 5.2 状态机：谁在期待什么
 
@@ -415,9 +470,12 @@ hello(v=1, nonce=N) ──单播──> tester
 确认中          expect = {confirm_rsp}          ← cmd 仍计 busy
    │ confirm_rsp 到达 → take（expect 清空）→ 回到执行中
    ▼
-执行结束 → 发 log 帧 → 发 run_end（subtype 3：同一 seq + t1）
+执行结束 → 发 log 帧（打包 + 双缓冲）→ 发 run_end（3：同一 seq + t1）
         → 若 busy_cmd > 0：补发一条 busy（subtype 10，带计数）
         → finish_cmd()：cmd_in_flight=0，expect={cmd}
+
+旁路（上面每一个「等」的地方都要顺手抽干）：
+   log_nack(12) → 旁路环 → 按 frame_seq 从留存环重发；不改变 expect
 ```
 
 四条硬规则：
@@ -450,9 +508,12 @@ loc_code_t spdb_rx_slot_start(net::device* dev);   // 注册 spdb sink
 loc_code_t spdb_rx_slot_stop();                    // 注销 + 清槽
 bool       spdb_rx_slot_ready();
 
+enum class spdb_rx_event_t : uint8_t { frame, nack, quiesce };
+
 void spdb_rx_slot_expect(uint16_t subtype);        // 设置唯一期待的类型
-bool spdb_rx_slot_wait();                          // 阻塞到「有帧」或 quiesce
+spdb_rx_event_t spdb_rx_slot_wait();               // 等「期待帧 / NACK / quiesce」
 bool spdb_rx_slot_take(spdb_frame_view_t* out);    // 有帧即取；expect 清空
+bool spdb_rx_slot_take_nack(spdb_frame_view_t* out);// 取一条 NACK（旁路环）
 uint32_t spdb_rx_slot_take_busy();                 // 读走并清零 busy 计数
 void spdb_rx_slot_finish_cmd();                    // 重新期待 cmd
 spdb_rx_slot_stats_t spdb_rx_slot_stats();
@@ -467,18 +528,24 @@ struct spdb_rx_slot_t {
     uint16_t expect;             // 0xFFFF = 不收
     bool     filled;
     bool     cmd_in_flight;
-    task*    consumer;
-    uint64_t /* stored/taken/bad/... 见上 */;
+    task*    consumer;           // 两条 lane 共用同一个等待者
+    // 旁路：NACK 小环（每条 ≤396 B，见 §2.9）
+    uint8_t  nack[4][512];
+    uint16_t nack_len[4];
+    uint8_t  nack_head, nack_tail;
+    uint64_t /* stored/taken/bad/nack_dropped/... 见上 */;
     spinlock_cpp_t lock;
 };
 ```
 
 - **不再用 `FreePagesAllocator` + `PHYACC`**：RX 是「驱动 DMA → sink 回调 →
-  RAM 拷贝」，槽本身不需要物理地址；2 KiB 静态数组足够。
+  RAM 拷贝」，槽本身不需要物理地址；9014 B 主槽 + 4×512 B NACK 旁路环
+  ≈ 11 KiB 静态数组足够。
 - ISR 侧投递顺序（sink 回调内）：
 
 ```
 spdb_parse(frame, len) 失败      → bad_frame++
+subtype == log_nack              → 拷进旁路环（满则 nack_dropped++）→ 取走 consumer
 subtype == cmd && cmd_in_flight  → busy_cmd++
 expect != subtype                → wrong_subtype++
 filled                           → cmd ? busy_cmd++ : duplicate++
@@ -507,9 +574,9 @@ tester                    SUT
   │  run_begin(seq,t0,    │<─ run_begin（接受契约：发不出去就不执行）
   │            text)       │
   │                        │  kshell 核心 parse/execute
-  │  log × N               │  emit_one_run（逐条记录一帧，逐帧等 TX 完成）
+  │  log × N（打包）        │  emit_one_run（多记录/帧，双缓冲流水，顺手抽 NACK）
   │<───────────────────────┤
-  │  run_end(seq,records)  │  run_end 是本轮最后一帧
+  │  run_end(seq,records)  │  run_end 是本轮最后一帧首发
   │<───────────────────────┤
   │                        │  busy? → busy 帧 → finish_cmd
 ```
@@ -522,8 +589,8 @@ tester                    SUT
   即按坏帧丢弃。
 - 设备 `ready()` 在每次 `get_line` 前检查：`false` 说明被 `offline`
   或有别的东西拆了数据面，前端收摊（发不出 `bye` 也要退出）。
-- `slot_wait()` 被 quiesce 叫醒且无帧 → `take` 返回 `false`，按收摊处理，
-  不是协议错误。
+- `slot_wait()` 返回 `nack` → 服务旁路环（§5.9），然后继续等；
+  返回 `quiesce` 且无帧 → 按收摊处理，不是协议错误。
 
 ### 5.6 `cmd` 帧的边界
 
@@ -547,12 +614,19 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
   └─ rc = dev->tx_wait_on(token)                    // 真阻塞，保证顺序
 ```
 
-- **为什么每帧 `tx_wait_on`**：tester 端按「run_begin → log × N → run_end」
-  的顺序判一轮；等待是顺序的唯一保证。v1 命令频率是人手打字级别，
-  一次等待的代价远小于乱序带来的判据复杂度。批量策略见 §13.3。
-- **一轮的帧序固定**：`run_begin` → `log`（逐条）→ `run_end`。
-  `run_end` 之后到 `finish_cmd()` 之间只允许出现 `busy`（不属于任何一轮），
-  不允许插进下一轮的 `run_begin`。
+- **非日志帧逐帧等**：`hello` / `run_begin` / `run_end` / `confirm_req` /
+  `bye` / `busy` 一帧一个 token，提交后立刻 `tx_wait_on`。它们数量少、
+  要求严格顺序，不值得为它们引入流水。
+- **日志帧流式双缓冲**：`log` 不逐帧等。发送器维护 K 个 9014 B 帧槽
+  （K = `spdb.log_retx_depth`，默认 16），既是 TX 缓冲池也是重传留存环：
+  - 填槽 `i = frame_seq % K` → `send_frame_async(&d, 1, &tok[i])`；
+  - **只在下次回填同一槽之前** `tx_wait_on(tok[i])`，因此同时有 K−1 帧
+    在飞，构建下一帧与上一帧上线重叠；
+  - 顺序仍由 TX 描述符环保证（先提交的先上线），不需要逐帧等待；
+  - 本轮最后一帧提交完 → **等齐所有未完成 token** → 再发 `run_end`。
+- **一轮的帧序固定**：`run_begin` → `log`（打包流水）→ `run_end`。
+  `run_end` 之后只允许两种帧：`busy`（不属于任何一轮）与**本轮的日志
+  重传帧**（§5.9）；不允许插进下一轮的 `run_begin`。
 - **缓冲归属**：驱动不复制帧内存。一帧提交后到 `tx_wait_on` 返回之前，
   这块内存不得重写 —— 单缓冲 + 逐帧等待天然满足；将来批量化必须按
   「批内每帧一块」或「覆盖前先等对应 batch」来管。
@@ -572,6 +646,51 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 - 确认期间到达的 `cmd` 仍按 busy 丢弃（`cmd_in_flight` 优先于 expect）。
 - v1 没有 tester→SUT 心跳：tester 已死时 kshell 线程会永久阻塞在
   `slot_wait()`。这是 §0.1 明确接受的边界（外部复位是唯一出口）。
+
+---
+
+### 5.9 日志流的可靠性：留存环 + NACK
+
+```
+            ┌──────────── SUT ────────────────────────────────┐
+ log 记录 ──▶ 打包器（9014 B/帧）──▶ 留存环 K 槽（frame_seq）│
+                                    │  ↑ 回填前等旧 token    │
+                                    ▼                        │
+                                  TX 环 ──▶ 线上 ──▶ tester  │
+                                    ▲                        │
+          log_nack(12) ──▶ RX 旁路环 ──┘（按 frame_seq 找回原帧）│
+            └────────────────────────────────────────────────┘
+```
+
+**留存环**
+- K 帧（默认 16，可配），每帧 ≤ 9014 B → 约 144 KiB；启动时一次性分配，
+  运行期不再分配。
+- 回填第 `i` 槽时，`i` 上的旧帧（`frame_seq − K`）自动出窗；此后对它的
+  重传请求只能被忽略（计 `retx_missed`）。**窗口 = 最近 K 帧**，
+  这是重传能兑现的最大时间跨度。
+- 槽在回填前必须等它上一次的 TX token，保证设备不再读这块内存。
+
+**谁在什么时候服务 NACK**
+1. **发送日志期间**：每装完/提交一帧，非阻塞抽一次旁路环；有请求就按区间
+   重发（每帧提交后立刻 `tx_wait_on`，把重传的在飞数量压到 1）。
+2. **空闲等命令期间**：`get_line` 的等待被 NACK 唤醒后，先服务完旁路环
+   再继续等 cmd。这样 `run_end` 之后到达的尾部补发请求也有人管。
+3. **执行命令期间**：kshell 线程在 handler 里，抽不了；旁路环先接住，
+   等回到 `emit_one_run` 再服务。环满（默认 4 条）则丢弃并计数，
+   tester 重试。
+
+**尾部丢帧怎么发现**
+- tester 只按 `frame_seq` 判缺口；最后一帧丢了没有「后一帧」可比，
+  所以靠 `run_end.frames` 得知本轮应有多少帧，再发 NACK 补齐。
+- 因此一轮的完整判定 = 收齐 `1..frames` **且** 收齐 `records` 条记录，
+  而不是「收到 run_end 就完事」。tester 在收到 run_end 后给一个
+  `spdb.log_grace_ms`（建议 20–50 ms）收尾窗口，再决定是否标记丢帧。
+
+**丢弃与降级**
+- 重传不改内容、不发新号；tester 按 `frame_seq` 去重。
+- 重传本身丢包 = 再来一次 NACK；tester 有重试上限（建议 3 次），
+  超过就把该帧标记为永久缺失并在会话报告里列出。
+- 留存环淘汰导致补不回来的帧同样走「永久缺失」路径，不做无限重传。
 
 ---
 
@@ -602,6 +721,8 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | `spdb.tester.mac` | text | 空 | 如 `xx:xx:xx:xx:xx:xx`；为空 → 工厂失败 |
 | `spdb.handshake_retries` | u64 | 5 | hello 重试次数 |
 | `spdb.handshake_timeout_ms` | u64 | 1000 | 每次等待 ack 的上限 |
+| `spdb.log_retx_depth` | u64 | 16 | 日志留存环深度（帧）；同时是发送缓冲槽数 |
+| `spdb.log_grace_ms` | u64 | 30 | tester 侧收尾窗口（协议建议值，SUT 不读） |
 | `spdb.rx_depth` | u64 | 1024 | **仅 D1/D2 测量环**（临时，S5 删除）；生产单槽不需要 |
 | `spdb.rx_stride` | u64 | 16384 | 同上 |
 
@@ -620,7 +741,7 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | `in_ctx` / `out_ctx` | 同一个静态 ctx（单连接，天然共用；内含 `net::device*`） |
 | `get_line` | `expect(cmd)` → `slot_wait` → `slot_take(view)` → 拷子头 `text`；执行完 `finish_cmd` |
 | `confirm` | 发 `confirm_req`，阻塞等 `confirm_rsp`；无响应按拒绝 |
-| `emit_one_run` | `record_count/for_each` → 每条一个 `log` 帧（逐帧 `tx_wait_on`）→ 最后发 `run_end`（本轮最后一帧） |
+| `emit_one_run` | `record_count/for_each` → 按 9014 B 打包成 `log` 帧（多记录/帧）→ 双缓冲流水提交、顺手服务 NACK → 等齐后发 `run_end` |
 | `position` | nullptr（无“脚本行号”概念） |
 | `on_end` | 发 `bye` + 一次 `tx_wait_on`，然后 `spdb_rx_slot_stop` |
 | `name` | `"spdb_net"` |
@@ -638,6 +759,8 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | 命令被丢但 tester 没收到 busy | 只发得出 run_end 之后的补发；执行期间无处可发 | 单槽 `busy_cmd`；tester 侧超时 |
 | cmd 执行了但 tester 收不到输出 | TX 环满 / 未 `tx_wait_on` / 缓冲被提前复用 | `send_frame_async` 返回值、`tx_free_slots()`、前端 `tx_rejected` |
 | 发送中途放弃 | `tx_wait_on` 返回 `SRC_LOC()`（phase 离开 ready） | `dev->ready()`、前端断链计数 |
+| tester 报日志缺帧 | 丢包 / 帧超过留存窗口 / 重传上限用完 | tester 的永久缺失清单；SUT `retx_missed` |
+| NACK 发了但 SUT 没反应 | 旁路环满 / run_seq 不匹配 / 帧已被淘汰 | `nack_dropped`、`retx_missed`、NACK 环 head/tail |
 | 收到 run_begin 但迟迟没有 run_end | 命令还在跑 / SUT 死在执行中 | tester 用 run_begin 的 t0 + 自己的超时判；日志帧照常打印 |
 | run_begin 与 run_end 的 seq 不配对 | 前端序号没在 take 后自增 | 前端 `seq_mismatch` 计数；属实现错误 |
 | tester 先收到 run_end 后收到 log | 未按顺序 wait | 实现错误，不是协议错误 |
@@ -672,7 +795,7 @@ frontend 自己的 TX 页（FreePagesAllocator + PHYACC_VA，静态保留，按 
 | **S0** | ✅ 已落地（`f06882e` / `9e78a56` / `0778f5e`）：`net::device` 纯虚接口；`spdb_rx` 设备无关；r8169 RX 收口成 sink、`online` 内常开；sink 运行期热插拔；`rx_d1/rx_d2` 改走 `spdb_rx` | 编译 + TCG 通过；**实机三窗回归（S0-c3）待跑** |
 | **S1** | `spdb.*` boot_cfg 键 + 装配层 `netdev_bring_up(bdf)` + `kshell_v2_spdb_frontend()` 骨架（恒返 nullptr）+ 选择链降级到 SCREEN | TCG 启动不 panic；`kshell.frontend=2` 时落回 SCREEN；`spdb status`-类日志能看到 BDF 解析结果 |
 | **S2** | 单槽接收（`spdb_rx_slot`，含 `spdb_parse`）+ hello 双向协商（SUT 发起、tester 回同型帧）+ 宿主工具 `Tools/spdb-kshell`（只做握手） | 实机：SUT 打 `hello`，工具校验版本后回 `hello`，SUT 进命令循环；版本不一致时 tester 报错、SUT 落回 SCREEN |
-| **S3** | cmd → run_begin → log* → run_end 最小闭环（含 TX 页分配与逐帧 `tx_wait_on`）+ busy 补发 | 网线发 `meminfo`，拿回完整日志 + `run_end`；忙时第二条 cmd 被丢并回 busy |
+| **S3** | cmd → run_begin → log*（打包 + 双缓冲）→ run_end 最小闭环；留存环 + `log_nack` 重传；busy 补发 | 网线发 `meminfo`，拿回完整日志 + `run_end`；忙时第二条 cmd 被丢并回 busy |
 | **S4** | confirm + bye + 降级/超时 | 危险命令走确认；`exit` 后 tester 收到 `bye` |
 | **S5** | 拆脚手架：删 `rx_d1/rx_d2/rx_slot`、`spdb-tester` 测试流；删 `spdb_rx` 深槽环（生产只剩单槽）；memdump 协议作废清单 | 命令面只剩生产接口 |
 
@@ -708,10 +831,17 @@ S0 已把「持续 RX」这件事交给驱动：前端只需要注册 sink，不
 8. **busy 帧是否足够**：`dropped` + `last_status` 两字段够不够 tester 把
    「忙时被丢的那条」和「刚完成的 run」分开？还是要在 tester 侧约定
    「收到 busy 一律重发、不推进命令流」就够了（v1 建议后者，字段只做诊断）？
-9. **序号复位与溢出**：握手成功后 `seq` 从 1 起；u32 回绕（>40 亿轮）
+9. **日志留存深度与重传参数**：`spdb.log_retx_depth`（默认 16 帧 ≈
+   144 KiB）、`spdb.log_grace_ms`（默认 30）、tester 重试上限（建议 3）。
+   深度越大越能兜住乱序/突发丢包，代价是内存与「多久以后才淘汰」。
+10. **run_end 与重传的先后**：run_end 定义为「本轮最后一条**首发**帧」，
+   本轮的日志重传帧允许在它之后出现、到下一轮 run_begin 为止。如果要求
+   run_end 是最严格的「最后一条 TX」，就必须先等 tester 的确认（引入
+   ACK），属于更大的改动——v1 选前者。
+11. **序号复位与溢出**：握手成功后 `seq` 从 1 起；u32 回绕（>40 亿轮）
    v1 认为到不了，不特判。若将来要长期挂机，再决定是否按 64 位或按
    握手重置——不改帧宽度的做法是「tester 只要求严格递增，不要求连续」。
-10. **`expect` 是否允许中途换类型**：`confirm` 在执行中把 expect 从 `{}`
+12. **`expect` 是否允许中途换类型**：`confirm` 在执行中把 expect 从 `{}`
    改成 `{confirm_rsp}`。这条路径要不要限制成「只有 cmd_in_flight 时才允许
    设置」？不加限制的话，任何线程都能改期待，属于误用面；加限制则
    hello（握手期没有 cmd_in_flight）需要另一个入口。

@@ -151,7 +151,11 @@ static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
  * 我能构思出来的 subtype（帧类型；新增必须来这里占号，避免撞号）：
  * 0=心跳帧：SUT向tester报告链路存活
  * 1=命令帧：tester向SUT发送的命令执行帧，一个命令必须完全在一个帧之内，纯文本
- * 2=命令执行日志帧：SUT向tester发布的，kshell的日志链表中的日志，推荐保留原始序列号，时间戳，日志等级的二进制性，文本渲染交给tester进程
+ * 2=命令执行日志帧：SUT→tester。**一帧装尽可能多条完整记录**（不跨帧切记录），
+ *    子头带帧序号 frame_seq（本轮内从 1 起、重传单位）与 record_count，
+ *    其后是 record 条目流：{u32 seq, u64 ts_us, u16 body_len, u8 level,
+ *    u8 flags, body[body_len]}。原始序号/时间戳/等级保持二进制，文本渲染
+ *    交给 tester。
  * 3 run_end SUT→tester（一次命令运行结束；带命令序号 + SUT 宏观/微观时间。
  *    本轮所有 log 帧发完之后**最后**发这一条，tester 见它才宣告本轮结束）
  * 4 confirm_req SUT→tester
@@ -173,8 +177,13 @@ static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
  * 11 run_begin SUT→tester（命令被接受、即将执行；带命令序号 + SUT 宏观/微观
  *    时间 + 回显命令正文。它是「接受契约」：发不出去就不执行、不发 run_end，
  *    避免 tester 超时重发导致重复执行。）
+ * 12 log_nack tester→SUT（日志重传请求；带 run_seq + 若干 {frame_seq, count}
+ *    区间。SUT 从日志留存环里按 frame_seq 找回原帧重发，不发新号。
+ *    它走 RX 的**旁路环**，不受单槽 expect 门限制：发送日志期间和空闲等待
+ *    命令期间都要能被消费。）
  *
- * SUT 的 RX 只消费 tester→SUT 的三类：1 cmd / 5 confirm_rsp / 9 hello_ack；
+ * SUT 的 RX 消费 tester→SUT 的四类：1 cmd / 5 confirm_rsp / 8 hello（应答）/
+ * 12 log_nack。前三个走单槽期待门；12 走旁路环（可在执行/发日志期间到达）。
  * 其余方向相反的帧一律丢弃并计数（回环 / 串味 / 未来心跳）。
  *
  * v1 发现策略（设计方 2026-12-02 拍板）：**只做单播**，tester MAC 提前配在
