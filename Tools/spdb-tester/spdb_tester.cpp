@@ -291,7 +291,12 @@ window_result send_window(spdb::packet_socket& sock, const spdb::rx_req& req,
     const double t0       = now_s();
     const double deadline = (o.window_timeout > 0)
                                 ? t0 + o.window_timeout : 1e300;
-    const double next_progress = t0 + 1.0;
+    // 进度行的节拍：**每秒一行**。这里必须是变量并且每次打完 `+= 1.0`——
+    // 首版写成 `const double next_progress = t0 + 1.0` 且从不前进，于是第一秒
+    // 之后**每个 batch 都打一行**（64B 档 batch=1024、609 kpps ⇒ 595 行/秒，
+    // 一个 15 s 窗口 8300+ 行 + 每行一次 fflush），把串口/终端日志淹掉的同时
+    // 也给发送路径平白加了一次 clock_gettime + write。
+    double next_progress = t0 + 1.0;
 
     // ① 唯一 seq 阶段
     while (wr.unique < req.limit) {
@@ -314,12 +319,16 @@ window_result send_window(spdb::packet_socket& sock, const spdb::rx_req& req,
         wr.unique += n;
         wr.total  += n;
 
-        if (now_s() >= next_progress) {
+        const double now = now_s();
+        if (now >= next_progress) {
             ts_printf("[spdb] progress sent=%llu/%u pps=%.0f\n",
                    static_cast<unsigned long long>(wr.unique),
                    req.limit,
-                   wr.unique / (now_s() - t0));
+                   wr.unique / (now - t0));
             fflush(stdout);
+            // 按节拍前进而不是 `now + 1.0`：即使某一秒被打断也不累积漂移。
+            while (next_progress <= now)
+                next_progress += 1.0;
         }
     }
 

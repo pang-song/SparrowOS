@@ -2197,6 +2197,55 @@ KURD_t do_rx_slot(exec_log_slice& out)
               s.consumer_waiting ? 1u : 0u,
               static_cast<unsigned long>(dev->stats().rx_irqs),
               static_cast<unsigned>(dev->rx_state()));
+
+    // ── 实时诊断：中断原因拆分 + 描述符级统计 ──
+    //
+    // 为什么必须打：64B 首跑（2026-12-02）出现「3M 次 RX 中断、只入槽 1 帧、
+    // 作业卡死到 deadline」——`rx_d2` 的汇总行是**作业收尾时**才写的，作业
+    // 卡住时那一片全是上一窗的旧值，看不出现场。这两个行直接读 `dev->stats()`
+    // 与 `dev->rx_stats()`（ISR 里实时累加），作业 pending 时也有效。
+    //
+    // 判读：`ovf`（RxOverflow/RxFIFOOver）涨 → MAC 侧环形缓冲来不及吃；
+    // `frames` 涨但 `spdb` 不涨 → 描述符在走、分类不认；`frames` 不涨而
+    // `irqs` 疯涨 → 中断在响但环上没有新完成描述符（环停在 OWN）。
+    {
+        const auto& st = dev->stats();
+        const auto& rs = dev->rx_stats();
+        out.print(klog::level::NOTICE,
+                  "[r8169] rx_live: irqs=%lu ovf=%lu rxerr=%lu txirq=%lu "
+                  "entries=%lu spurious=%lu unhandled=%lu ackwin=%lu "
+                  "link_evt=%lu/%lu wakes=%lu\n",
+                  static_cast<unsigned long>(st.rx_irqs),
+                  static_cast<unsigned long>(st.rx_overflow_irqs),
+                  static_cast<unsigned long>(st.rx_err_irqs),
+                  static_cast<unsigned long>(st.tx_irqs),
+                  static_cast<unsigned long>(st.isr_entries),
+                  static_cast<unsigned long>(st.isr_spurious),
+                  static_cast<unsigned long>(st.isr_unhandled),
+                  static_cast<unsigned long>(st.ack_window_events),
+                  static_cast<unsigned long>(st.link_up_events),
+                  static_cast<unsigned long>(st.link_down_events),
+                  static_cast<unsigned long>(st.rx_wakes));
+        out.print(klog::level::NOTICE,
+                  "[r8169] rx_live: frames=%lu bad=%lu runt=%lu frag=%lu "
+                  "oversize=%lu lensat=%lu bytes=%lu cls=%lu spdb=%lu "
+                  "arp=%lu ipv4=%lu other=%lu min=%u max=%u errbits=0x%x\n",
+                  static_cast<unsigned long>(rs.frames),
+                  static_cast<unsigned long>(rs.bad_frame),
+                  static_cast<unsigned long>(rs.runt),
+                  static_cast<unsigned long>(rs.fragmented),
+                  static_cast<unsigned long>(rs.oversize),
+                  static_cast<unsigned long>(rs.len_saturated),
+                  static_cast<unsigned long>(rs.bytes),
+                  static_cast<unsigned long>(rs.cls_dropped),
+                  static_cast<unsigned long>(rs.cls_spdb),
+                  static_cast<unsigned long>(rs.cls_arp),
+                  static_cast<unsigned long>(rs.cls_ipv4),
+                  static_cast<unsigned long>(rs.cls_other),
+                  static_cast<unsigned>(rs.min_len),
+                  static_cast<unsigned>(rs.max_len),
+                  static_cast<unsigned>(rs.err_bits_ored));
+    }
     return KURD_t{};
 }
 
