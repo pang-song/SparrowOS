@@ -177,13 +177,11 @@ static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
  * 11 run_begin SUT→tester（命令被接受、即将执行；带命令序号 + SUT 宏观/微观
  *    时间 + 回显命令正文。它是「接受契约」：发不出去就不执行、不发 run_end，
  *    避免 tester 超时重发导致重复执行。）
- * 12 log_nack tester→SUT（日志重传请求）—— **预留，v1 不启用**。
- *    设计方 2026-12-02：线上日志与落盘日志可交叉校验，不做重传，所以 SUT
- *    不消费本帧。号保留、格式留档，将来「只能靠线上日志」的部署再启用。
  *
  * SUT 的 RX 只消费 tester→SUT 的三类：1 cmd / 5 confirm_rsp / 8 hello（应答），
- * 全部走单槽期待门。12 log_nack 预留不启用；其余方向相反的帧一律丢弃并计数
- * （回环 / 串味 / 未来心跳）。
+ * 全部走单槽期待门。其余方向相反的帧一律丢弃并计数（回环 / 串味 / 未来心跳）。
+ * 日志**不做重传**：线上日志与落盘日志按记录 seq 交叉校验即可，所以没有
+ * 任何 NACK / ACK / 重传帧——不要为丢包造回传通道。
  *
  * v1 发现策略（设计方 2026-12-02 拍板）：**只做单播**，tester MAC 提前配在
  * boot.cfg（`spdb.tester.mac`）。不广播，不做 MAC 学习，不引入 session。
