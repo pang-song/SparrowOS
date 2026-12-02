@@ -33,6 +33,18 @@ kshell.frontend = 4
 # finish=NONE 只退出 kshell 线程（日志已 flush，但卷租约不释放；
 # 仅 KVM/TCG 用，真机强制改判 RESET）。
 kshell.script.path = /scripts/boot.txt
+
+# ── kshell_v2 SPDB_NET 前端（以太网 kshell 流）──────────────────
+# 三键互锁：kshell.frontend=2 + 合法驱动名 + 合法 tester MAC，缺一即工厂失败，
+# 并按运行环境降级（裸机 → SCREEN；KVM/TCG → SCRIPT → SCREEN → NONE）。
+# 默认空串 = 不启用。机器相关值只写在 real_mechain_test/machines/<m>/machine.json。
+#   spdb.nic.driver         = e1000e | r8169
+#   spdb.tester.mac         = xx:xx:xx:xx:xx:xx（单播，且 ≠ 本机 MAC）
+spdb.nic.driver =
+spdb.tester.mac =
+# hello 握手：重试次数 × 每次等待上限（ms）。实机 r8169 PHY 起链慢时可调大。
+spdb.handshake_retries = 5
+spdb.handshake_timeout_ms = 1000
 kshell.script.echo = NONE
 kshell.script.review = NONE
 kshell.script.job_wait_ms = 30000
