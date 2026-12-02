@@ -585,6 +585,19 @@ const char* risk_name(command_risk_level_t r)
     return "?";
 }
 
+// 风险级 → 总览用的短标签（与 risk_name 的中文长名分开：列表要窄，且
+// 中文的显示宽度是 2 而字节数是 3，混进 %-Ns 对齐会歪）。
+const char* risk_tag(command_risk_level_t r)
+{
+    switch (r)
+    {
+        case command_risk_level_t::SAFE:      return "SAFE";
+        case command_risk_level_t::WARNING:   return "WARNING";
+        case command_risk_level_t::DANGEROUS: return "DANGEROUS";
+    }
+    return "?";
+}
+
 // 逐行打印预排版中文文本：每行独立成一条 record（避单条超 LOG_LINE_MAX 截断）
 void print_multiline(exec_log_slice& out, klog::level_t lvl, const char* text)
 {
@@ -642,13 +655,20 @@ KURD_t kshell_v2::cmd_help(const line_t* line, exec_log_slice& out)
     }
 
     // ── 无参：总览（一行一条 + 提示怎么查详情）──
+    //   2026-12-03 设计方反馈：总览只有名字+简述，看不到风险级与是否需要
+    //   二次确认，必须逐条 help <命令名> 才知道哪条会弹 confirm。这里把
+    //   两列提到总览：风险级用注册表里的枚举名（SAFE/WARNING/DANGEROUS），
+    //   确认位 yes/no。详情行仍走 help <命令名>。
     out.print(klog::level::INFO,
-              "已注册命令（输入 help <命令名> 查看用法与详细说明）:\n");
+              "已注册命令（列：名称 / 风险 / 需二次确认 / 简述；"
+              "输入 help <命令名> 查看用法与详细说明）:\n");
     if (s_cmd_tree && !s_cmd_tree->empty())
     {
         for (auto it = s_cmd_tree->begin(); it != s_cmd_tree->end(); ++it)
-            out.print(klog::level::INFO, "  %-16s %s\n",
-                      it->name, it->description ? it->description : "");
+            out.print(klog::level::INFO, "  %-16s %-10s %-4s %s\n",
+                      it->name, risk_tag(it->risk),
+                      it->need_confirm ? "yes" : "no",
+                      it->description ? it->description : "");
     }
     else
     {

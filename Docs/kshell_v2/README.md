@@ -93,7 +93,8 @@ struct kshell_v2_frontend {
 
 ## 7.1 help 命令与中文帮助文本（2026-09-24）
 
-- `help`（无参）：列出所有已注册命令（按 name 字典序，每行 `名字 + 简述`）。
+- `help`（无参）：列出所有已注册命令（按 name 字典序，每行 `名称 / 风险 /
+  需二次确认 / 简述`；风险列 = `SAFE`/`WARNING`/`DANGEROUS`，确认列 = `yes`/`no`）。
 - `help <命令名>`：arg0 标记目标命令，**在命令红黑树里查到该节点**后，打印它的
   简述/风险级/用法/详细说明。未注册 → 警告 + `R_NOT_FOUND`。
 - 帮助文本与注册解耦：集中放在 `utils/kshell_v2_help_texts.cpp`（`kshell_v2_help_t[]`，
