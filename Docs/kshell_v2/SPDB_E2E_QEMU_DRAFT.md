@@ -237,7 +237,7 @@ DANGEROUS 小 run 的 run_end 要 hold 到确认后（ad9fef1）。
 机器事实、镜像哈希与原始日志在
 `../real_mechain_test/docs/spdb_m3_real_20261203.md` 与
 `../real_mechain_test/logs/raw/20261203-0010_pslaptop_spdb_m3/`（宪法 §7.8：
-kernel 仓不落机器数据）。未覆盖：跨 9014 B 的多帧日志、实机 exit/bye。
+kernel 仓不落机器数据）。多帧日志已补测（4 KB 配置 dump → frames=2/2，records 259/259 与 273/273，--strict rc=0）；未覆盖只剩实机 exit/bye（QEMU 已验）。
 
 ### 6.2 未覆盖（下一阶段）
 
