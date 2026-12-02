@@ -186,6 +186,11 @@ struct spdb_ctx_t {
     uint16_t     log_record_count;
     bool         tx_allocated;
     uint64_t     tx_rejected;
+    // kshell 的 DANGEROUS 确认是「先 emit 一次小 run（[cmd] + awaiting 提示），
+    // 再调 front->confirm」。协议要求一轮只有一条 run_end，所以前端必须把
+    // 这次小 run 的 run_end 推迟到确认之后，和真正的执行输出合并。
+    bool         confirm_hold;
+    bool         marker_seen;
 };
 
 spdb_ctx_t g_ctx;
@@ -404,11 +409,37 @@ void log_add(const exec_log_record* rec)
     ++g_ctx.log_record_count;
 }
 
+bool body_has(const char* body, uint16_t len, const char* needle)
+{
+    if (body == nullptr || needle == nullptr)
+        return false;
+    uint32_t nl = 0;
+    while (needle[nl] != '\0')
+        ++nl;
+    if (nl == 0 || len < nl)
+        return false;
+    for (uint32_t i = 0; i + nl <= len; ++i) {
+        uint32_t k = 0;
+        while (k < nl && body[i + k] == needle[k])
+            ++k;
+        if (k == nl)
+            return true;
+    }
+    return false;
+}
+
+// kshell 核心在 DANGEROUS+need_confirm 时先 commit/emit 一次「小 run」
+// （正文含 "[kshell_v2] DANGEROUS: <name> — awaiting confirmation"），
+// 然后才调 front->confirm。用这条正文当标记：小 run 不结束本轮。
+constexpr const char* kDangerMarker = "DANGEROUS:";
+
 void log_visit(const exec_log_record* rec, void*)
 {
     if (rec == nullptr)
         return;
     ++g_ctx.run_records;
+    if (!g_ctx.marker_seen && body_has(rec->body, rec->len, kDangerMarker))
+        g_ctx.marker_seen = true;
     log_add(rec);
 }
 
@@ -518,6 +549,8 @@ int spdb_get_line(void*, char* buf, size_t cap)
     g_ctx.run_records = 0;
     g_ctx.frame_seq = 0;
     g_ctx.log_open = false;
+    g_ctx.confirm_hold = false;
+    g_ctx.marker_seen = false;
 
     if (text_len >= cap) {
         // 能走到执行层但正文超行缓冲：不执行，直接以 too_long 收尾。
@@ -534,6 +567,12 @@ int spdb_get_line(void*, char* buf, size_t cap)
 
 bool spdb_confirm(void*, const char* cmd_name)
 {
+    // 小 run 已经 emit 过（confirm_hold=1）；无论确认结果如何，这里之后
+    // 都要把 hold 放掉，让随后的 emit（真 run / 空 run）能发 run_end。
+    struct hold_reset {
+        ~hold_reset() { g_ctx.confirm_hold = false; }
+    } hold_guard;
+
     if (g_ctx.dev == nullptr || !g_ctx.dev->ready())
         return false;
     const uint16_t name_len = static_cast<uint16_t>(bounded_len(cmd_name, 4095));
@@ -567,13 +606,21 @@ void spdb_emit_one_run(void*, const exec_log_slice* run)
     if (g_ctx.dev == nullptr || run == nullptr)
         return;
 
-    g_ctx.run_records = 0;
-    g_ctx.frame_seq = 0;
-    g_ctx.log_open = false;
-
+    // 计数在 get_line 的 run_begin 之后已经清零；这里**不能**重置：
+    // DANGEROUS 命令会有「确认前小 run + 确认后真 run」两次 emit，
+    // 两次的记录/帧号必须累计到同一条 run_end 上。
+    g_ctx.marker_seen = false;
     run->for_each(log_visit, nullptr);
     if (g_ctx.log_open)
         log_close();
+
+    // 小 run（危险命令的 waiting 提示）：日志照发，但不发 run_end，也不
+    // finish_cmd —— 本轮还在等 confirm_rsp。
+    if (g_ctx.marker_seen && !g_ctx.confirm_hold) {
+        g_ctx.confirm_hold = true;
+        (void)tx_wait_all();
+        return;
+    }
 
     // run_end 是本轮最后一帧：先等齐所有 log 帧的 token。
     (void)tx_wait_all();
@@ -593,6 +640,8 @@ void spdb_emit_one_run(void*, const exec_log_slice* run)
         (void)send_busy(static_cast<uint16_t>(dropped),
                         static_cast<uint16_t>(g_ctx.last_status));
 
+    g_ctx.confirm_hold = false;
+    g_ctx.marker_seen = false;
     spdb_rx_slot_finish_cmd();
 }
 

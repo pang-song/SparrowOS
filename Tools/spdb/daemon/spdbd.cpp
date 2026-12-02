@@ -1092,7 +1092,14 @@ void spdbd_t::on_confirm_req(const spdb_frame_view_t& v)
         return;
     }
     if (!run_.active) {
+        // 会话里出现孤儿 confirm_req（本轮 run_end 之后才到）：SUT 侧此时
+        // 可能正阻塞在确认上，**必须回一帧**把它放出来；不能静默丢弃，
+        // 否则对方会卡到自己的确认超时（2026-12-03 实机踩到）。
         counters_.wrong_subtype++;
+        if (have_sut_)
+            send_to_sut(spdbwire::build_confirm_rsp(sut_mac_, my_mac_, false));
+        if (opt_.verbose)
+            fprintf(stderr, "[spdbd] orphan confirm_req -> no\n");
         return;
     }
 
