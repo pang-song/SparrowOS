@@ -92,6 +92,58 @@ static inline bool spdb_head_valid(const uint8_t* frame, uint32_t frame_len)
                frame_len - static_cast<uint32_t>(kSpdbEthHeaderBytes);
 }
 
+// ── 一帧的解析视图（只读、指向原始帧，不做拷贝）────────────────────
+//
+// 这是接收路径的**唯一入口**：先判 magic/version，再按 subhead_off 找子头，
+// 再按子头自带的 bytes 算载荷起点。通过后，消费方只碰 view，不再自己算偏移。
+struct spdb_frame_view_t
+{
+    const uint8_t* frame;        // L2 起点（dst MAC）
+    uint16_t       len;          // L2 长度，不含 FCS
+    const uint8_t* common;       // frame + 14：公共头
+    const uint8_t* subhead;      // frame + 14 + subhead_off
+    const uint8_t* payload;      // subhead + 子头 bytes
+    uint16_t       payload_len;  // 载荷到帧尾的字节数（可为 0）
+    uint16_t       subtype;
+};
+
+// 成功返回 true 并填 out；失败返回 false 并把 out 清空。
+// 失败即「不是 SpDB 帧 / 版本不符 / 子头越界」，调用方只计数，不再细分。
+static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
+                              spdb_frame_view_t* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = spdb_frame_view_t{};
+
+    if (!spdb_head_valid(frame, frame_len))
+        return false;
+
+    const uint8_t* h = frame + kSpdbEthHeaderBytes;
+    const uint32_t off = spdb_rd_le16(h + 4);
+    if (static_cast<uint32_t>(frame_len) - kSpdbEthHeaderBytes - off <
+        sizeof(spdb_subhead_common_t))
+        return false;
+
+    const uint8_t* sh = h + off;
+    const uint16_t bytes = spdb_rd_le16(sh + 2);
+    if (bytes < sizeof(spdb_subhead_common_t))
+        return false;
+    if (static_cast<uint32_t>(bytes) >
+        static_cast<uint32_t>(frame_len) - kSpdbEthHeaderBytes - off)
+        return false;
+
+    out->frame       = frame;
+    out->len         = static_cast<uint16_t>(frame_len);
+    out->common      = h;
+    out->subhead     = sh;
+    out->payload     = sh + bytes;
+    out->payload_len = static_cast<uint16_t>(
+        frame_len - kSpdbEthHeaderBytes - off - bytes);
+    out->subtype     = spdb_rd_le16(h + 6);
+    return true;
+}
+
 /**
  * 我能构思出来的 subtype（帧类型；新增必须来这里占号，避免撞号）：
  * 0=心跳帧：SUT向tester报告链路存活
@@ -104,6 +156,13 @@ static inline bool spdb_head_valid(const uint8_t* frame, uint32_t frame_len)
  * 7 bye SUT→tester（收摊宣告：exit / reset / shutdown / offline；reason 见子头）
  * 8 hello SUT→tester（前端就绪；v1 **单播**到 boot.cfg 里配置的 tester MAC）
  * 9 hello_ack tester→SUT（回显 nonce，宣告 tester 在位；启动握手一次）
+ * 10 busy SUT→tester（SUT 在「正忙」时丢弃了 tester 的帧；子头带丢弃计数。
+ *    只可能由 cmd 触发：执行期间新到的 cmd 一律不执行、不排队，在这里回话。
+ *    注意 v1 的 TX 是线程上下文阻塞接口，ISR 发不了帧，所以 busy 只能在
+ *    当前命令的 run_end **之后**由 kshell 线程补发。）
+ *
+ * SUT 的 RX 只消费 tester→SUT 的三类：1 cmd / 5 confirm_rsp / 9 hello_ack；
+ * 其余方向相反的帧一律丢弃并计数（回环 / 串味 / 未来心跳）。
  *
  * v1 发现策略（设计方 2026-12-02 拍板）：**只做单播**，tester MAC 提前配在
  * boot.cfg（`spdb.tester.mac`）。不广播，不做 MAC 学习，不引入 session。
