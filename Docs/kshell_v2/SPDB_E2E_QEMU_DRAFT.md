@@ -202,7 +202,33 @@ spdb.handshake_timeout_ms = 1000
 | 项 | 状态 |
 |---|---|
 | 冻结接口 / 计划 | ✅ 本文档 |
-| SUT 队（S1–S3） | 进行中 |
-| tester 队（T1–T3） | 进行中 |
-| M1 TCG | 待集成 |
-| M2 KVM | 待 M1 |
+| SUT 队（S1–S3） | ✅ `50e4dd8` |
+| tester 队（T1–T3 + E2E） | ✅ `cef8026` |
+| M1 TCG | ✅ PASS（2026-12-02，PM 独立构建复跑） |
+| M2 KVM | ✅ PASS（同日） |
+| M3 confirm/bye/busy | 部分：bye/busy 已联调；confirm 仅 emu 自测 |
+| M4 清理 | 未开始 |
+
+### 6.1 M1/M2 实测记录（2026-12-02）
+
+```
+$ BIN_DIR=/tmp/build-spdb-pm Tools/spdb/e2e/run-qemu-e2e.sh --accel tcg
+RESULT=PASS ACCEL=tcg RECORDS=2
+$ BIN_DIR=/tmp/build-spdb-pm Tools/spdb/e2e/run-qemu-e2e.sh --accel kvm
+RESULT=PASS ACCEL=kvm RECORDS=2
+
+NOTICE  1  2026-12-02T23:46:22.000119  [cmd] date
+INFO    2  2026-12-02T23:46:22.000123  date: epoch=1796226382 utc=2026-12-02 15:46:22 ...
+stderr: spdb-run: run_seq=1 status=ok records=2/2 frames=1/1 elapsed=0ms
+
+同一会话连跑：date rc=0 / meminfo rc=0 / --strict date rc=0 /
+exit rc=0（bye reason=exit(0)，daemon 回 listen）
+```
+
+### 6.2 未覆盖（下一阶段）
+
+- **confirm 全链路**：daemon 侧只有 `spdb-emu` 自测；真实 SUT 的危险命令
+  （如 `rfs_trimmed mount`）还没在 QEMU 上走过确认。
+- **r8169 实机**：只编译；QEMU 没有该模型。
+- **iface 后端**：AF_PACKET 路径未在真网卡上跑（QEMU 用的是 socket 后端）。
+- **M4 清理**：删 D1/D2 脚手架、`spdb-tester` 测试流、memdump 作废。
