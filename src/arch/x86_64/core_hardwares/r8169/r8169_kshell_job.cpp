@@ -583,6 +583,108 @@ KURD_t tx_burst_body(void* arg)
 }
 
 // ════════════════════════════════════════════════════════════════
+// RX0 作业体（D0：纯轮询取证，不接中断）
+// ════════════════════════════════════════════════════════════════
+
+/// 取样用的十六进制串（"ff ff ff ..."），不引入 printf 的扩展格式。
+void format_hex_bytes(char* dst, uint32_t cap, const uint8_t* src, uint32_t n)
+{
+    static const char kHex[] = "0123456789abcdef";
+    if (dst == nullptr || cap == 0)
+        return;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < n && (w + 3u) < cap; ++i) {
+        dst[w++] = kHex[(src[i] >> 4) & 0x0Fu];
+        dst[w++] = kHex[src[i] & 0x0Fu];
+        dst[w++] = ' ';
+    }
+    if (w > 0)
+        --w;                         // 去掉尾部空格
+    dst[w] = '\0';
+}
+
+/// RX 作业参数。与 `burst_args_t` 分开：RX 没有帧数/批大小这些 TX 概念，
+/// 也不持有打印器（D0 的汇总由命令线程在作业收尾后从设备对象读出来打）。
+struct rx_args_t
+{
+    uint32_t id = 0;
+    uint32_t window_ms = 0;
+};
+
+rx_args_t g_rx;
+
+/// D0 作业体：arm 环 → 紧轮询 → teardown。
+///
+/// 为什么紧轮询（不是 `kthread_sleep`）：D0 要看的是「硬件写回了什么」，
+/// 而 `kthread_sleep` 的实际唤醒粒度是心跳的 ~20 ms —— 1514 B 帧在
+/// 1 Gbps 下 12 µs 就一帧，睡一轮就错过整段证据。空转用 `pause`，
+/// 每 4096 次空轮让一次 CPU（与 e1000e `rx` 同一口径）。
+///
+/// 打印：作业期间只打进度（进持久环，`g_burst.slice` 在 RX 作业期恒为
+/// nullptr —— 单作业槽保证 TX 作业不在跑，且启动前已 detach）。
+KURD_t rx0_body(void* arg)
+{
+    const auto* a = static_cast<const rx_args_t*>(arg);
+    r8169_v1* dev = device();
+    if (dev == nullptr || a == nullptr) {
+        job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
+        return KURD_t{};
+    }
+
+    uint64_t rc = 0;
+    if (dev->rx_setup() != 0) {
+        job_log(klog::level::ERROR, "[r8169] rx: setup failed\n");
+        job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
+        return KURD_t{};
+    }
+
+    job_log(klog::level::INFO,
+            "[r8169] rx: window=%u ms state=ready (poll-only, no RX irq armed)\n",
+            static_cast<unsigned>(a->window_ms));
+
+    const uint64_t start_us = now_us();
+    const uint64_t deadline_us = start_us + uint64_t(a->window_ms) * 1000ull;
+    uint64_t frames = 0;
+    uint64_t empty = 0;
+    uint64_t next_progress_us = start_us + 500000ull;
+
+    for (;;) {
+        const uint32_t n = dev->rx_poll(0);
+        frames += n;
+        if (n == 0) {
+            ++empty;
+            __asm__ __volatile__("pause");
+            if ((empty & 0xFFFull) == 0ull)
+                kthread_yield();
+        } else {
+            empty = 0;
+        }
+
+        const uint64_t now = now_us();
+        if (now >= next_progress_us) {
+            const r8169_v1::rx_stats_t& s = dev->rx_stats();
+            job_log(klog::level::INFO,
+                    "[r8169] rx: progress frames=%lu bytes=%lu min=%u max=%u "
+                    "bad=%lu frag=%lu\n",
+                    static_cast<unsigned long>(frames),
+                    static_cast<unsigned long>(s.bytes),
+                    static_cast<unsigned>(s.min_len),
+                    static_cast<unsigned>(s.max_len),
+                    static_cast<unsigned long>(s.bad_frame),
+                    static_cast<unsigned long>(s.fragmented));
+            next_progress_us = now + 500000ull;
+        }
+        if (now >= deadline_us)
+            break;
+    }
+
+    // teardown 里会做最后一笔 tally 快照（CmdRxEnb=0 之后就读不到了）。
+    (void)dev->rx_teardown();
+    job_mark_finished(rc, frames);
+    return KURD_t{};
+}
+
+// ════════════════════════════════════════════════════════════════
 // 启动 / 等待 / 观测
 // ════════════════════════════════════════════════════════════════
 
@@ -651,6 +753,62 @@ bool job_launch_burst(uint32_t len, uint32_t n, uint32_t wait_ms,
     return true;
 }
 
+/// 起 RX 作业（D0）。打印器先 detach：RX 作业期不写命令切片（汇总由命令
+/// 线程在收尾后从设备对象读出），detach 同时保证上一次 TX 作业的切片不会被
+/// 本作业的 `job_log` 误写。
+bool job_launch_rx(uint32_t window_ms, uint32_t* out_id, exec_log_slice& out)
+{
+    job_printer_detach();
+
+    {
+        spinlock_interrupt_about_guard g(g_job_lock);
+        if (g_job.worker_alive) {
+            out.print(klog::level::WARNING,
+                      "[r8169] rx: BUSY — job id=%u still pending "
+                      "(single device, single job; no queue, no wait)\n",
+                      static_cast<unsigned>(g_job.id));
+            return false;
+        }
+        ++g_job_next_id;
+        g_job.state = job_state_t::pending;
+        g_job.id = g_job_next_id;
+        g_job.rc = 0;
+        g_job.len = 0;
+        g_job.n = 0;
+        g_job.wait_ms = window_ms;
+        g_job.start_us = now_us();
+        g_job.end_us = 0;
+        g_job.frames_done = 0;
+        g_job.worker_alive = true;
+        g_job.timeout_declared = false;
+    }
+
+    g_rx.id = g_job.id;
+    g_rx.window_ms = window_ms;
+
+    kthread_creating_package pkg{};
+    pkg.func_raw = reinterpret_cast<uint64_t>(&rx0_body);
+    pkg.args[0] = reinterpret_cast<uint64_t>(&g_rx);
+    pkg.launch_pid = fast_get_processor_id();
+
+    KURD_t kurd{};
+    const uint64_t tid = creat_kthread(&pkg, &kurd);
+    if (tid == INVALID_TID || error_kurd(kurd)) {
+        {
+            spinlock_interrupt_about_guard g(g_job_lock);
+            g_job.state = job_state_t::idle;
+            g_job.worker_alive = false;
+        }
+        out.print(klog::level::ERROR, "[r8169] rx: creat_kthread failed\n");
+        return false;
+    }
+
+    (void)kshell_v2_job_reset_wait("r8169");
+    if (out_id != nullptr)
+        *out_id = g_job.id;
+    return true;
+}
+
 /// shell 侧有界等待：睡着等（不忙等），直到作业收尾或预算用尽。
 /// 返回 true = 作业已收尾（done 或 failed 都算收尾）。
 bool job_wait_finished(uint32_t wait_ms)
@@ -668,7 +826,6 @@ bool job_wait_finished(uint32_t wait_ms)
         kthread_sleep(kWaitStepUs);
     }
 }
-
 // ── 前端注册回调（非阻塞、会话线程上下文）──────────────────────────
 bool job_frontend_pending(void*)
 {
@@ -935,6 +1092,191 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
  * 独立的静态环可收割）。用途：交互式地再看一眼 / 在超时之后复查作业
  * 是否最终收尾。
  */
+/**
+ * `r8169 rx <ms>` —— D0：纯轮询收包窗口（不接中断、不建槽环）。
+ *
+ * 作业体 arm 环 → 紧轮询 → teardown；命令线程在收尾后从设备对象读出
+ * 汇总、取样与 tally 前后快照，全部打给本次命令的切片（落盘可查）。
+ *
+ * 判据（D0）：60 B 帧描述符长度 64、1514 → 1518、9014 → 9018，
+ * `fragmented == 0`，样本前 14 B 与对端发送内容一致。
+ */
+KURD_t do_rx(const line_t& line, exec_log_slice& out)
+{
+    r8169_v1* dev = device();
+    if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx: device not tx_ready (run online first)\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    if (dev->rx_state() != r8169_v1::rx_state_t::off) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx: ring already up (arm/disarm only via this command)\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+
+    if (line.token_count < 3) {
+        out.print(klog::level::ERROR, "[r8169] usage: r8169 rx <ms>\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+
+    uint64_t ms64 = 0;
+    if (!token_to_uint64(line.tokens[2], &ms64) ||
+        ms64 < 100ull || ms64 > 60000ull) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx: window_ms must be 100..60000\n");
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+    const uint32_t window_ms = static_cast<uint32_t>(ms64);
+
+    uint32_t id = 0;
+    if (!job_launch_rx(window_ms, &id, out))
+        return set_result_fail_and_error_level(KURD_t{});
+
+    out.print(klog::level::NOTICE,
+              "[r8169] rx: start id=%u window_ms=%u mode=poll-only "
+              "irq=off slot_ring=none\n",
+              static_cast<unsigned>(id), static_cast<unsigned>(window_ms));
+
+    const bool finished = job_wait_finished(window_ms + 5000u);
+    const job_slot_t s = job_snapshot();
+
+    if (!finished) {
+        spinlock_interrupt_about_guard g(g_job_lock);
+        g_job.timeout_declared = true;
+        g_job.state = job_state_t::failed;
+        g_job.rc = static_cast<uint64_t>(SRC_LOC());
+    }
+
+    // ── 报告（rx_stats/rx_report 是设备对象里的静态快照，teardown 不清）──
+    const r8169_v1::rx_report_t& rep = dev->rx_report();
+    const r8169_v1::rx_stats_t&  st  = dev->rx_stats();
+
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d0: rxconfig_before=0x%08x rxconfig=0x%08x "
+              "rxmaxsize=%u rdsa=0x%lx ring_pa=0x%lx buf0_pa=0x%lx "
+              "ring0.buffer_addr=0x%lx\n",
+              static_cast<unsigned>(rep.rxconfig_before),
+              static_cast<unsigned>(rep.rxconfig_after),
+              static_cast<unsigned>(rep.rxmaxsize_readback),
+              static_cast<unsigned long>(rep.rdsa_readback),
+              static_cast<unsigned long>(rep.ring_pa),
+              static_cast<unsigned long>(rep.buf0_pa),
+              static_cast<unsigned long>(rep.ring0_addr));
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_d0: cpluscmd_before=0x%04x after=0x%04x "
+              "misc_before=0x%08x after=0x%08x chipcmd=0x%02x "
+              "mar0=0x%08x mar4=0x%08x\n",
+              static_cast<unsigned>(rep.cpluscmd_before),
+              static_cast<unsigned>(rep.cpluscmd_after),
+              static_cast<unsigned>(rep.misc_before),
+              static_cast<unsigned>(rep.misc_after),
+              static_cast<unsigned>(rep.chipcmd_readback),
+              static_cast<unsigned>(rep.mar0),
+              static_cast<unsigned>(rep.mar4));
+
+    out.print(klog::level::NOTICE,
+              "[r8169] rx: done frames=%lu bytes=%lu min=%u max=%u "
+              "fragmented=%lu bad_frame=%lu runt=%lu oversize=%lu "
+              "len_saturated=%lu err_bits=0x%08x\n",
+              static_cast<unsigned long>(st.frames),
+              static_cast<unsigned long>(st.bytes),
+              static_cast<unsigned>(st.min_len),
+              static_cast<unsigned>(st.max_len),
+              static_cast<unsigned long>(st.fragmented),
+              static_cast<unsigned long>(st.bad_frame),
+              static_cast<unsigned long>(st.runt),
+              static_cast<unsigned long>(st.oversize),
+              static_cast<unsigned long>(st.len_saturated),
+              static_cast<unsigned>(st.err_bits_ored));
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_cls: arp=%lu ipv4=%lu ipv6=%lu spdb=%lu "
+              "other=%lu vlan_seen=%lu\n",
+              static_cast<unsigned long>(st.cls_arp),
+              static_cast<unsigned long>(st.cls_ipv4),
+              static_cast<unsigned long>(st.cls_ipv6),
+              static_cast<unsigned long>(st.cls_spdb),
+              static_cast<unsigned long>(st.cls_other),
+              static_cast<unsigned long>(st.cls_vlan_seen));
+
+    uint32_t nsamples = 0;
+    const r8169_v1::rx_sample_t* samples = dev->rx_samples(&nsamples);
+    for (uint32_t i = 0; i < nsamples; ++i) {
+        char hdr[3 * r8169_v1::rx_sample_header_bytes + 1];
+        format_hex_bytes(hdr, static_cast<uint32_t>(sizeof(hdr)),
+                         samples[i].hdr,
+                         r8169_v1::rx_sample_header_bytes);
+        out.print(klog::level::NOTICE,
+                  "[r8169] rx_sample[%u] len_fcs=%u len=%u opts1=0x%08x "
+                  "opts2=0x%08x hdr=%s\n",
+                  static_cast<unsigned>(i),
+                  static_cast<unsigned>(samples[i].len_with_fcs),
+                  static_cast<unsigned>(samples[i].len_l2),
+                  static_cast<unsigned>(samples[i].opts1),
+                  static_cast<unsigned>(samples[i].opts2),
+                  hdr);
+    }
+
+    const r8169_v1::rx_hw_counters_t& a0 = rep.at_setup;
+    const r8169_v1::rx_hw_counters_t& a1 = rep.at_teardown;
+    out.print(klog::level::NOTICE,
+              "[r8169] rx_hw: setup_dump=%u teardown_dump=%u "
+              "rx_ok=%lu rx_er=%lu missed=%lu fae=%lu ucast=%lu bcast=%lu "
+              "mcast=%lu tx_er=%lu tx_undrn=%lu\n",
+              a0.valid ? 1u : 0u, a1.valid ? 1u : 0u,
+              static_cast<unsigned long>(a1.rx_packets),
+              static_cast<unsigned long>(a1.rx_errors),
+              static_cast<unsigned long>(a1.rx_missed),
+              static_cast<unsigned long>(a1.align_errors),
+              static_cast<unsigned long>(a1.rx_unicast),
+              static_cast<unsigned long>(a1.rx_broadcast),
+              static_cast<unsigned long>(a1.rx_multicast),
+              static_cast<unsigned long>(a1.tx_errors),
+              static_cast<unsigned long>(a1.tx_underrun));
+    if (a0.valid && a1.valid) {
+        out.print(klog::level::NOTICE,
+                  "[r8169] rx_hw: delta rx_ok=%lu rx_er=%lu missed=%lu "
+                  "fae=%lu bcast=%lu mcast=%lu tx_er=%lu tx_undrn=%lu\n",
+                  static_cast<unsigned long>(a1.rx_packets - a0.rx_packets),
+                  static_cast<unsigned long>(a1.rx_errors - a0.rx_errors),
+                  static_cast<unsigned long>(a1.rx_missed - a0.rx_missed),
+                  static_cast<unsigned long>(a1.align_errors - a0.align_errors),
+                  static_cast<unsigned long>(a1.rx_broadcast - a0.rx_broadcast),
+                  static_cast<unsigned long>(a1.rx_multicast - a0.rx_multicast),
+                  static_cast<unsigned long>(a1.tx_errors - a0.tx_errors),
+                  static_cast<unsigned long>(a1.tx_underrun - a0.tx_underrun));
+    } else {
+        out.print(klog::level::WARNING,
+                  "[r8169] rx_hw: tally delta unavailable (dump failed; "
+                  "CmdRxEnb or chip state)\n");
+    }
+
+    const uint32_t elapsed_ms = (s.end_us != 0 && s.start_us != 0)
+        ? static_cast<uint32_t>((s.end_us - s.start_us) / 1000ull)
+        : window_ms;
+
+    if (!finished || s.state != job_state_t::done) {
+        out.print(klog::level::ERROR,
+                  "[r8169] rx: FAILED id=%u %s frames=%lu elapsed=%u ms "
+                  "worker_alive=%u rx_state=%u\n",
+                  static_cast<unsigned>(s.id),
+                  finished ? "job error" : "timeout",
+                  static_cast<unsigned long>(s.frames_done),
+                  static_cast<unsigned>(elapsed_ms),
+                  s.worker_alive ? 1u : 0u,
+                  static_cast<unsigned>(dev->rx_state()));
+        return set_result_fail_and_error_level(KURD_t{});
+    }
+
+    out.print(klog::level::NOTICE,
+              "[r8169] rx: PASS id=%u frames=%lu elapsed=%u ms window=%u ms\n",
+              static_cast<unsigned>(s.id),
+              static_cast<unsigned long>(s.frames_done),
+              static_cast<unsigned>(elapsed_ms),
+              static_cast<unsigned>(window_ms));
+    return KURD_t{};
+}
+
 KURD_t do_tx_job(exec_log_slice& out)
 {
     const job_slot_t s = job_snapshot();

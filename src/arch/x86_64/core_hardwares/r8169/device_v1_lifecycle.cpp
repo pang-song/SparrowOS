@@ -165,6 +165,14 @@ r8169_device_v1_t::r8169_device_v1_t(const pcie_cfg::bdf_t& bdf)
 
     // stats_t 是纯标量聚合：无多态、无成员函数依赖，可以整块清零。
     __builtin_memset(&stats_, 0, sizeof stats_);
+
+    // RX（D0）同样是纯标量 + POD 环描述；`rx_state_t::off == 0`，整块清零
+    // 即得到「环未建立」的合法初值。
+    __builtin_memset(&rx_, 0, sizeof rx_);
+    __builtin_memset(&rx_stats_, 0, sizeof rx_stats_);
+    __builtin_memset(&rx_report_, 0, sizeof rx_report_);
+    __builtin_memset(rx_samples_, 0, sizeof rx_samples_);
+    rx_sample_count_ = 0;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -736,6 +744,10 @@ loc_code_t r8169_device_v1_t::offline()
     isr_teardown();
 
     if (phase_ == phase_t::tx_ready) {
+        // RX 环必须在离开 tx_ready 之前拆掉：它是在 tx_ready 上建立的
+        // （`rx_setup` 的前置条件），而且 DMA 还开着 —— 先释放页再停
+        // CmdRxEnb 就是让硬件往已释放的页里写。
+        (void)rx_teardown();
         // 先离开 tx_ready，再让 tx_teardown 唤醒被放弃的等待者：等待者醒来
         // 必须在锁内看到 quiesced，才能把“被 offline 放弃”判成失败。
         phase_ = phase_t::quiesced;

@@ -351,6 +351,156 @@ public:
     /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
     uint16_t tx_free_slots();
 
+    // ── RX（D0：纯轮询取证，不接中断、不建槽环）──────────────────
+    //
+    // 本轮只回答一个问题：**这颗 8168H 的 RX 环、长度口径（含 FCS）、
+    // 过滤/放行位是不是真的照 Linux 的形状工作**。所以刻意：
+    //   · 不 arm 任何 RX 中断（IntrMask 不加 RxOK/RxErr…）；
+    //   · 不建 spdb 槽环、不做位图；
+    //   · 由调用方在同一线程里 `rx_poll()`，取样只留前 8 帧。
+    // D1 才把扫描搬进 ISR 并把帧拷进槽环（`Docs/r8169/rx_d2_draft.md` §9）。
+    //
+    // 环与缓冲的生命周期：`rx_setup()` 一次分配、整段持有；`rx_teardown()`
+    // 释放。**不随单次窗口分配/释放**（与 TX 环同一口径）。
+
+    /// 环深（硬件要求 256，Linux `NUM_RX_DESC`）。
+    static constexpr uint16_t rx_desc_count = 256;
+
+    /// 单描述符缓冲长度：Linux `R8169_RX_BUF_SIZE = SZ_16K - 1`。
+    ///
+    /// 为什么是 16383 而不是 16384：描述符 `opts1` 的长度字段是 **14 位**
+    /// （`DESC_LEN_MASK = 0x3FFF`），16384 写不进去；Linux 的 `RxMaxSize`
+    /// 才是 16384（`R8169_RX_BUF_SIZE + 1`，注释「Low hurts, disable the
+    /// filtering」）。两者不要混。
+    static constexpr uint32_t rx_buffer_bytes = 16383;
+    static constexpr uint32_t rx_max_size_reg = rx_buffer_bytes + 1;
+
+    /// D0 取样槽数（前 N 帧的 len/opts1/opts2/前 16 B）。
+    static constexpr uint32_t rx_sample_capacity = 8;
+    static constexpr uint32_t rx_sample_header_bytes = 16;
+
+    enum class rx_state_t : uint8_t {
+        off = 0,   ///< 环未建立（或已拆除）
+        ready,     ///< 环已建立、CmdRxEnb=1
+    };
+
+    struct rx_stats_t {
+        uint64_t frames;         ///< 处理过的完成描述符数（含被丢弃的）
+        uint64_t bytes;          ///< 累计交付长度（**不含** FCS）
+        uint64_t fragmented;     ///< FirstFrag/LastFrag 不齐（丢弃）
+        uint64_t bad_frame;      ///< `RxRES` 汇总（CRC/RUNT/RWT/FAE，丢弃）
+        uint64_t runt;           ///< `len_with_fcs < 64`
+        uint64_t oversize;       ///< `len_with_fcs > rx_buffer_bytes`
+        uint64_t len_saturated;  ///< `len_with_fcs == rx_buffer_bytes`：满格/被截
+        uint32_t min_len;        ///< 见过的最小交付长度（`frames==0` 时无意义）
+        uint32_t max_len;        ///< 见过的最大交付长度
+        uint32_t err_bits_ored;  ///< 所有帧 opts1 高位状态位的并集（取证）
+        // 分类桶：只数通过帧级校验的帧；VLAN 帧记 vlan_seen **并且**按
+        // 内层 EtherType 再进一个桶（`CPlusCmd.RxVlan=0`，tag 留在帧内）。
+        uint64_t cls_arp;
+        uint64_t cls_ipv4;
+        uint64_t cls_ipv6;
+        uint64_t cls_spdb;
+        uint64_t cls_other;
+        uint64_t cls_vlan_seen;
+    };
+
+    /// `DTCCR` tally 快照（一次 dump 的绝对值；delta 由调用方做差）。
+    /// `valid == false` 时其余字段无意义（dump 超时 / 环未起）。
+    struct rx_hw_counters_t {
+        bool     valid;
+        uint64_t rx_packets;    ///< RxOk：MAC 认下的好帧
+        uint64_t rx_errors;     ///< RxEr：接收错误总数
+        uint64_t rx_missed;     ///< MissPkt：RX FIFO 溢出丢包
+        uint64_t align_errors;  ///< FAE：对齐错
+        uint64_t rx_unicast;    ///< RxOkPhy
+        uint64_t rx_broadcast;  ///< RxOkBrd
+        uint64_t rx_multicast;  ///< RxOkMul
+        uint64_t tx_errors;     ///< TxER（顺带：TX 侧唯一可对账的错因汇总）
+        uint64_t tx_underrun;   ///< TxUndrn（顺带：jumbo 欠载判据）
+    };
+
+    /// `rx_setup()` 的回读证据。D0 的判据全在这里，不靠「配了就应该生效」。
+    struct rx_report_t {
+        uint32_t buffer_bytes;
+        uint32_t rxconfig_before;    ///< 编程前（上游残留）
+        uint32_t rxconfig_after;     ///< 置 accept 之后的回读
+        uint32_t rxmaxsize_readback;
+        uint32_t mar0;               ///< MAR0 回读
+        uint32_t mar4;               ///< MAR0+4 回读
+        uint16_t chipcmd_readback;   ///< 含 CmdRxEnb / RxBufEmpty
+        uint16_t cpluscmd_before;
+        uint16_t cpluscmd_after;     ///< RxVlan / RxChkSum 是否真的清掉
+        uint32_t misc_before;        ///< MISC（rxdvgate 位）编程前
+        uint32_t misc_after;
+        uint64_t rdsa_readback;      ///< RxDescStartAddr 回读（== ring_pa）
+        uint64_t ring_pa;
+        uint64_t buf0_pa;
+        uint64_t ring0_addr;         ///< 描述符 0 的 addr 字段（自证用）
+        rx_hw_counters_t at_setup;
+        rx_hw_counters_t at_teardown;
+    };
+
+    /// D0 取样：一帧的「所见」。`hdr` 是**交付内容**的前 16 B（从目的 MAC 起）。
+    struct rx_sample_t {
+        uint16_t len_with_fcs;
+        uint16_t len_l2;
+        uint32_t opts1;
+        uint32_t opts2;
+        uint8_t  hdr[rx_sample_header_bytes];
+    };
+
+    /**
+     * 建 RX 环（`phase_` 必须是 `tx_ready`；RX 依赖 link up + TX 环已建）。
+     *
+     * 顺序照 Linux `rtl_hw_start()`：
+     *   1. 分配环（256 × 16 B，页对齐）与 256 块 16 KiB 缓冲（**逐块**申请）；
+     *   2. 填描述符（`DescOwn | eor? | 16383`，最后一格加 `RingEnd`）；
+     *   3. `Cfg9346` 解锁 → `RxMaxSize = 16384`、`CPlusCmd &= ~(RxVlan|RxChkSum)`
+     *      → 锁回；
+     *   4. `RxDescStartAddrHigh/Low`（先 high 后 low）+ 回读；
+     *   5. `ChipCmd |= CmdRxEnb`（**先使能**）；
+     *   6. `RxConfig = RX128_INT_EN|RX_MULTI_EN|RX_DMA_BURST|RX_EARLY_OFF|accept`
+     *      （**后配**），`MAR0..MAR0+28 = 0xFFFFFFFF`。
+     *
+     * 任一步失败：停 `CmdRxEnb`、零化 `RxDescStartAddr`、释放全部内存、
+     * `rx_.state = off`，返回 `SRC_LOC()`；不留半套环。
+     */
+    loc_code_t rx_setup();
+
+    /// 拆环（幂等）：先 dump tally（`CmdRxEnb=1` 时才 dump 得出来）→
+    /// 停 `CmdRxEnb` → 等 10 ms（在飞 DMA 落地）→ 零化 `RxDescStartAddr`
+    /// 并回读 → 释放缓冲与环 → `off`。
+    loc_code_t rx_teardown();
+
+    /**
+     * 扫环（**调用线程**里跑，D0 专用）：从 `next_to_clean` 起，遇到
+     * `DescOwn=1` 即停（环按序完成）；每条做帧级校验 + 14 B 分类 +
+     * 取样（前 `rx_sample_capacity` 帧）→ **整写 opts1/opts2 交还**。
+     *
+     * 返回本次处理的描述符数。`max_frames == 0` 表示一次最多扫完整环。
+     */
+    uint32_t rx_poll(uint32_t max_frames = 0);
+
+    /**
+     * 读 `DTCCR` tally 快照（非破坏性）。前置条件：`CmdRxEnb=1`。
+     *
+     * 协议（Linux `rtl8169_do_counters`）：
+     *   CounterAddrHigh = pa>>32 → 读一个寄存器做 PCI commit →
+     *   CounterAddrLow = pa_low → CounterAddrLow = pa_low | CounterDump →
+     *   轮询 `CounterAddrLow & (Dump|Reset) == 0` → 读 64 B。
+     * 失败返回 false（`out->valid=false`），不阻断调用方。
+     */
+    bool tally_dump(rx_hw_counters_t* out);
+
+    bool rx_ready() const { return rx_.state == rx_state_t::ready; }
+    rx_state_t rx_state() const { return rx_.state; }
+    const rx_stats_t& rx_stats() const { return rx_stats_; }
+    const rx_report_t& rx_report() const { return rx_report_; }
+
+    /// 本次 `rx_setup()` 以来记录到的取样（`*count_out` ≤ `rx_sample_capacity`）。
+    const rx_sample_t* rx_samples(uint32_t* count_out) const;
+
     // ── handle 编解码（dump/CI 断言要用，故公开）──────────────────
     static constexpr uint64_t handle_slot_mask = 0x000000000000FFFFull;
     static constexpr uint64_t handle_qid_mask  = 0x0000000000FF0000ull;
@@ -608,6 +758,12 @@ private:
         return idx == tx_desc_count ? 0 : idx;
     }
 
+    static uint16_t next_rx_index(uint16_t idx)
+    {
+        ++idx;
+        return idx == rx_desc_count ? 0 : idx;
+    }
+
     uint16_t free_slots_locked() const;
     bool slot_busy_locked(uint16_t idx) const { return TX.flying_slots[idx]; }
 
@@ -676,4 +832,36 @@ private:
 
     TX_complex_t TX;
     stats_t      stats_;
+
+    // ── RX（D0）────────────────────────────────────────────────────
+    /// RX 环 + 缓冲池。环 4 KiB、缓冲 256 × 16 KiB（逐块申请）。
+    ///
+    /// `buf_pa[]` 留一份物理地址表，是为了 teardown 时能逐块 free；
+    /// 描述符里的 `addr` 虽然硬件不覆写，但不能拿「设备内存里的值」
+    /// 当释放依据（一旦被误写就 double free / 泄漏）。
+    struct alignas(64) RX_complex_t {
+        phyaddr_t                 ring_pa;
+        r8169_abi::desc::rx_desc* ring;      ///< PHYACC_VA 视图
+        phyaddr_t                 buf_pa[rx_desc_count];
+        uint16_t                  next_to_clean;
+        rx_state_t                state;
+
+        /// tally dump 的 DMA 目标（一页里用前 64 B；64 B 对齐要求由页对齐覆盖）。
+        phyaddr_t                 tally_pa;
+        volatile uint8_t*         tally_va;
+    };
+
+    RX_complex_t rx_;
+    rx_stats_t   rx_stats_;
+    rx_report_t  rx_report_;
+
+    rx_sample_t  rx_samples_[rx_sample_capacity];
+    uint32_t     rx_sample_count_;
+
+    /// `rx_poll()` 内部：把 idx 槽的交付视图拷进取样（若还有空位）。
+    void rx_take_sample(uint16_t idx, uint16_t len_with_fcs, uint16_t len_l2,
+                        uint32_t opts1, uint32_t opts2);
+
+    /// 交还一条描述符（整写 opts2/opts1，保留 eor）。
+    void rx_rearm(uint16_t idx);
 };

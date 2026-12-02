@@ -45,6 +45,10 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out);
 /// `r8169 tx job` —— 只读快照（作业日志由 `tx burst` 自己带回）。
 KURD_t do_tx_job(exec_log_slice& out);
 
+/// `r8169 rx <ms>` —— D0：纯轮询收包窗口（不接中断、不建槽环）。
+/// D2 收口后本命令删除（设计方 2026-12-02 口径）。
+KURD_t do_rx(const line_t& line, exec_log_slice& out);
+
 /// 把「还有作业在跑吗」登记到脚本前端（模块无关接口）。
 void register_job_frontend();
 

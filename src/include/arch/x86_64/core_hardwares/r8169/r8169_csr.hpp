@@ -55,7 +55,7 @@ namespace regs {
 // ════════════════════════════════════════════════════════════════
 inline constexpr uint32_t MAC0                   = 0x0000; // IDR0：站址低 4 字节 - RW
 inline constexpr uint32_t MAC4                   = 0x0004; // IDR4/IDR5：站址高 2 字节 - RW
-inline constexpr uint32_t MAR0                   = 0x0008; // 组播过滤首 dword（8 个 dword，只许 32 位访问）- RW
+inline constexpr uint32_t MAR0                   = 0x0008; // 组播哈希 dword0（MAR0/MAR0+4 两个 dword，只许 32 位访问）- RW
 inline constexpr uint32_t CounterAddrLow         = 0x0010; // DTCCR 低 32 位；低 6 位是命令 - RW
 inline constexpr uint32_t CounterAddrHigh        = 0x0014; // DTCCR 高 32 位 - RW
 inline constexpr uint32_t TxDescStartAddrLow     = 0x0020; // TNPDS 低（256 B 对齐）- RW
