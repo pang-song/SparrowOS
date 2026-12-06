@@ -23,7 +23,8 @@
  *   /tmp/opencode/rbtree_intrusive_test [seed]
  *
  * 通过判据：退出码 0，stdout 出现
- *   ##RBTREE_UNIT_PASS## ##RBTREE_SENTINEL_PASS## ##RBTREE_DUAL_PASS##
+ *   ##RBTREE_UNIT_PASS## ##RBTREE_SENTINEL_PASS## ##RBTREE_INPLACE_PASS##
+ *   ##RBTREE_DUAL_PASS##
  *   ##RBTREE_CHAOS_PASS## ops=1000000
  */
 #include <cstddef>
@@ -372,6 +373,68 @@ static void test_sentinel()
 }
 
 /* ══════════════════════════════════════════════════════════════════════
+ * ①c 「原地改键」判据（key_fits_in_place，2026-12-07 F 笔）
+ *
+ * 判据是「新键仍严格落在本节点的中序前驱与后继之间」。这一步只做判定、不代写
+ * 键，所以它必须是**纯函数**：判完树一点没动。
+ * 对拍方式：std::set 给出真实的 prev/next，与判据逐次比较；判定为真时直接改键
+ * 再 check() —— 若 BST 不变量或 leftmost 缓存因此坏掉，check() 会当场抓住。
+ * ══════════════════════════════════════════════════════════════════════ */
+static void test_inplace()
+{
+    constexpr uint64_t N = 400;
+    static rec pool[N + 1];
+    tree_t t;
+    std::set<uint64_t> model;
+
+    for (uint64_t i = 0; i < N; ++i) {
+        pool[i] = rec{i * 2, 0, 0, {}};
+        CHECK(t.insert(pool[i]) == true);
+        model.insert(pool[i].key);
+    }
+    CHECK(t.check() && t.size() == N);
+
+    for (uint64_t it = 0; it < 20000; ++it) {
+        rec& r = pool[rng_below(N)];
+        auto pos = model.find(r.key);
+        CHECK(pos != model.end());
+
+        rec probe = r;
+        probe.key = rng_below(N * 3);
+
+        auto nx = std::next(pos);
+        auto pv = (pos == model.begin()) ? model.end() : std::prev(pos);
+        const bool expect = (pv == model.end() || *pv < probe.key) &&
+                            (nx == model.end() || probe.key < *nx);
+
+        /* 判据是纯函数：调用前后树必须一模一样 */
+        const size_t before = t.size();
+        CHECK(t.key_fits_in_place(r, probe) == expect);
+        CHECK(t.size() == before && t.is_queued(r.node));
+
+        if (expect) {
+            /* 原地改键：不动树结构，只改键 → 不变量与最左缓存必须仍然自洽 */
+            model.erase(r.key);
+            r.key = probe.key;
+            model.insert(r.key);
+            CHECK(t.check());
+        }
+        if ((it & 0x3FF) == 0) {
+            /* 与模型的中序对拍 */
+            auto mi = model.begin();
+            for (rec* p = t.first(); p; p = t.next(*p)) {
+                CHECK(mi != model.end() && p->key == *mi);
+                ++mi;
+            }
+            CHECK(mi == model.end());
+        }
+    }
+
+    std::printf("##RBTREE_INPLACE_PASS##\n");
+    std::fflush(stdout);
+}
+
+/* ══════════════════════════════════════════════════════════════════════
  * ② 双挂单测：一条元素同时挂 pos 树与 size 树（fr 主从树的同构）
  *    验证两棵树各自独立正确、摘挂顺序（从先主后 / 主先从后）都不留脏链。
  * ══════════════════════════════════════════════════════════════════════ */
@@ -624,6 +687,7 @@ int main(int argc, char** argv)
 
     test_unit();
     test_sentinel();
+    test_inplace();
     test_dual();
     /* 大魔王：百万随机增删（1M key 宇宙，常态 live ≈ 12 万） */
     test_chaos(1u << 20, 1000000ULL);

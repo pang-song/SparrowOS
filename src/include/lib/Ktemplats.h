@@ -964,6 +964,26 @@ public:
     /* 该节点当前是否在某棵树里（哨兵位）。 */
     bool is_queued(const Node& n) const { return n.queued; }
 
+    /* 原地改键的**判据**（不改任何东西）：probe 里带着新键，value 是队列里的元素。
+     * 返回 true = 把 value 的键改成 probe 的键之后，它仍严格落在中序相邻两节点
+     * 之间 ⇒ 调用方可以直接改键，不必 erase + insert（省一次 rebalance）。
+     * 成立性：BST 的中序前驱是「比它小的最大者」、后继是「比它大的最小者」，
+     * 前驱 < 新键 < 后继 ⇒ 与左子树/右子树/祖先的序关系全部保持。
+     * 缓存：能通过判据 ⇒ 新键不可能越过后继 ⇒ 最左节点若仍是它，它仍是最小，
+     *       leftmost_ 无需重算。
+     * 为什么只给判据、不代写键：容器不知道 T 的哪个字段是键；若先写键再判失败，
+     * 树在「失败→erase」之间会处于逻辑不一致状态，任何按键操作都会踩到。 */
+    bool key_fits_in_place(const T& value, const T& probe) const
+    {
+        Node& n = Hooks::node(const_cast<T&>(value));
+        if (!n.queued) return false;
+        Node* pv = predecessor(&n);
+        Node* nx = successor(&n);
+        if (pv != nullptr && Compare(Hooks::owner(*pv), probe) >= 0) return false;
+        if (nx != nullptr && Compare(probe, Hooks::owner(*nx)) >= 0) return false;
+        return true;
+    }
+
     /* 摘掉全部节点：只清根与计数，**不释放、不改元素的链接字段**。
      * 但会把每个节点的 queued 位清掉 —— 否则复用元素时 insert 会被
      * 「已在树中」误拒。 */

@@ -122,6 +122,9 @@ namespace ktime
         bool erase_node(timer_node& n)    { return base_t::erase_node(n.rb); }
         /* 该节点当前是否在队列里（哨兵位）；接受元素而不是树节点。 */
         bool is_queued(const timer_node& n) const { return base_t::is_queued(n.rb); }
+        /* 原地改键判据：probe 带新键；true 时调用方直接改键即可。 */
+        bool key_fits_in_place(const timer_node& n, const timer_node& probe) const
+        { return base_t::key_fits_in_place(n, probe); }
 
         timer_node* earliest()            { return base_t::first(); }   // O(1)
         timer_node* latest()              { return base_t::last(); }
@@ -149,17 +152,29 @@ namespace ktime
         bool insert(timer_node& n)     { return q.insert(n); }
         bool erase(timer_node& n)      { return q.erase_node(n); }
 
-        /* 时间片：覆盖写（0 = 解除武装）。第一版 erase + insert；
-         * 第二版在原位置改键（见草案 §八 F 笔）。false = 逻辑违约。 */
+        /* 时间片：覆盖写（0 = 解除武装）。
+         * 第二版（F 笔）：已入队时先试**原地改键**（hrtimer_can_update_in_place 的
+         * 对应物），位置仍然合法就不动树结构；否则退回 erase + insert。 */
         bool renew_timeslice(uint64_t ddline_us)
         {
-            if (q.is_queued(slice)) q.erase_node(slice);
-            if (ddline_us == 0) return true;
+            if (ddline_us == 0) {
+                if (q.is_queued(slice)) q.erase_node(slice);
+                return true;
+            }
+            if (q.is_queued(slice)) {
+                timer_node probe = slice;      /* 只带新键，用于判据 */
+                probe.ddline_us  = ddline_us;
+                if (q.key_fits_in_place(slice, probe)) {   /* 原地改键，不动树结构 */
+                    slice.ddline_us = ddline_us;
+                    return true;
+                }
+                q.erase_node(slice);
+            }
             slice.ddline_us = ddline_us;
-            slice.seq       = next_seq();
-            slice.func      = nullptr;
-            slice.ctx       = nullptr;
-            slice.kind      = node_kind::timeslice;
+            slice.seq  = next_seq();
+            slice.func = nullptr;
+            slice.ctx  = nullptr;
+            slice.kind = node_kind::timeslice;
             return q.insert(slice);
         }
 

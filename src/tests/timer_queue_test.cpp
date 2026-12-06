@@ -301,6 +301,57 @@ static void test_chaos()
     for (uint64_t k = 0; k < N; ++k) CHECK(base.q.is_queued(pool[k]) == false);
 }
 
+/* ══════════════════════════════════════════════════════════════════════
+ * ⑦ 时间片「原地改键」：位置仍合法就不动树结构，否则退回 erase+insert
+ *    （对齐 hrtimer_can_update_in_place；seq 是否变化就是走了哪条分支的指纹）
+ * ══════════════════════════════════════════════════════════════════════ */
+static void test_renew_in_place()
+{
+    ktime::per_cpu_timer_base base;
+    static timer_node a, b;
+
+    CHECK(base.renew_timeslice(1000) == true);
+    const uint64_t seq0 = base.slice.seq;
+
+    /* 队列里只有它：没有邻居 ⇒ 必然原地 */
+    CHECK(base.renew_timeslice(2000) == true);
+    CHECK(base.slice.seq == seq0);
+    CHECK(base.q.size() == 1 && base.next_deadline() == 2000 && base.q.check());
+
+    /* 插入 1500 的邻居：slice 2000→3000 仍在它之后 ⇒ 原地 */
+    mk(a, 1500, base.next_seq(), node_kind::wake_task);
+    CHECK(base.insert(a) == true);
+    CHECK(base.renew_timeslice(3000) == true);
+    CHECK(base.slice.seq == seq0);                 /* seq 未变 = 走了原地分支 */
+    CHECK(base.next_deadline() == 1500);
+    CHECK(base.q.next(a) == &base.slice);          /* 序：a(1500) < slice(3000) */
+
+    /* 把 slice 调到 1200（跑到邻居前面）⇒ 必须 erase + insert（seq 会变） */
+    CHECK(base.renew_timeslice(1200) == true);
+    CHECK(base.slice.seq != seq0);
+    CHECK(base.q.earliest() == &base.slice);
+    CHECK(base.q.next(base.slice) == &a);
+    CHECK(base.next_deadline() == 1200 && base.q.check());
+
+    /* 夹在中间：a(1500) < slice < b(5000) ⇒ 原地；队首仍是 a */
+    mk(b, 5000, base.next_seq(), node_kind::wake_task);
+    CHECK(base.insert(b) == true);
+    CHECK(base.renew_timeslice(4000) == true);
+    CHECK(base.q.earliest() == &a);
+    CHECK(base.next_deadline() == 1500);
+    CHECK(base.q.check());
+
+    /* 连续 700 次原地改键：size 恒 3、seq 不变、队首不变 */
+    const uint64_t seq1 = base.slice.seq;
+    for (uint64_t i = 0; i < 700; ++i) {
+        CHECK(base.renew_timeslice(4200 + i) == true);
+        CHECK(base.q.size() == 3);
+        CHECK(base.slice.seq == seq1);
+    }
+    CHECK(base.q.check());
+    CHECK(base.q.earliest() == &a && base.next_deadline() == 1500);
+}
+
 int main(int argc, char** argv)
 {
     if (argc > 1) {
@@ -312,6 +363,7 @@ int main(int argc, char** argv)
     test_timeslice_slot();
     test_detach_due();
     test_expired_then_renew();
+    test_renew_in_place();
     test_copy_discipline();
     test_chaos();
 
