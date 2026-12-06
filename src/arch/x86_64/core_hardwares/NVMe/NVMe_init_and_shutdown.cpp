@@ -101,7 +101,7 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
     const uint64_t buf_bytes = (uint64_t)page_count << 12;
 
     phyaddr_t buf_pa = FreePagesAllocator::alloc(
-        buf_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, kurd);
+        buf_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
     if (error_kurd(kurd) || buf_pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
         hmb_buffer = {};  // zero all fields
         return NVMe::make_not_success_kurd(kurd);
@@ -141,7 +141,7 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
 
     NVMe::command_result_t r = cmd_submit_and_process(0, cmd);
     if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-        FreePagesAllocator::free(buf_pa, buf_bytes);
+        FreePagesAllocator::free(buf_pa, buf_bytes, true);
         hmb_buffer = {};
         return r;
     }
@@ -170,7 +170,7 @@ NVMe::command_result_t NVMe_Controller::hmb_free()
     cmd_submit_and_process(0, NVMe::cmd::set_features(
         NVMe::features::FID_HOST_MEMORY_BUFFER, dis.raw));
 
-    FreePagesAllocator::free(hmb_buffer.pbase(), hmb_buffer.byte_cnt());
+    FreePagesAllocator::free(hmb_buffer.pbase(), hmb_buffer.byte_cnt(), true);
     hmb_buffer = {};
 
     pr_info("[NVMe] HMB freed\n");
@@ -528,7 +528,7 @@ KURD_t NVMe_Controller::pre_init()
         const uint64_t pages = align_up(bytes, 4096) >> 12;
         KURD_t ak;
         phyaddr_t pa = FreePagesAllocator::alloc(
-            pages << 12, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, ak);
+            pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, ak);
         if (error_kurd(ak) || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return ak;
         void* va = (void*)PHYACC_VA(pa);
         ksetmem_8(va, 0, bytes);
@@ -674,7 +674,7 @@ KURD_t NVMe_Controller::pre_init()
                     const uint64_t pages = align_up(bytes, 4096) >> 12;
                     KURD_t ak;
                     phyaddr_t pa = FreePagesAllocator::alloc(
-                        pages << 12, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, ak);
+                        pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, ak);
                     if (error_kurd(ak) || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return ak;
                     void* va = (void*)PHYACC_VA(pa);
                     ksetmem_8(va, 0, bytes);
@@ -927,11 +927,11 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
     // io_queue_init 收缩后的 sq_count/cq_count。
     {
         uint64_t bytes = align_up(sizeof(sq_complex_t) * sqs_alloc_count, 4096);
-        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes));
+        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes, true));
     }
     {
         uint64_t bytes = align_up(sizeof(cq_complex) * cqs_alloc_count, 4096);
-        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes));
+        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes, true));
     }
     delete[] gendisks;
     delete[] prp_table;
