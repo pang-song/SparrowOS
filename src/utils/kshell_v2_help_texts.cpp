@@ -307,14 +307,19 @@ const kshell_v2_help_t g_help_texts[] = {
       "读取 MSR（地址须 <=0xFFFFFFFF，否则拒绝），打印原始 64 位值。\n"
       "  · 常见 MSR 位域解码：0x1B（IA32_APIC_BASE）打印 BSP/x2APIC/xAPIC/Base；\n"
       "    0x3A（IA32_FEATURE_CONTROL）打印 Lock/VMXON/VMXSMX；0x3B（IA32_TSC_ADJUST）打印调整值。\n"
-      "  · 副作用：读不存在的 MSR 会触发 #GP。" },
+      "  · 危险：读**未实现**的 MSR 会触发 #GP，而内核没有 exception table，\n"
+      "    这条 #GP 直接进 panic（2026-12-07 LpVice 实机：`rdmsr 0x60` 就是这么\n"
+      "    打崩整机的）。因此本命令标 DANGEROUS、需要二次确认。\n"
+      "  · 0x60 不是 IA32_POWER_CTL（那是 0x1FC），而是 LBR CORE_TO 区间，\n"
+      "    只有 PMU/LBR 能力的型号才实现 —— 典型的地雷号。" },
 
     { "wrmsr",
       "wrmsr <msr_addr> <value>\n"
       "  示例: wrmsr 0x1B 0xfee00900",
       "写 MSR（地址须 <=0xFFFFFFFF）。写入前先 rdmsr 取旧值，写入后打印 old/new。\n"
       "  · 危险点：直接改写任意 MSR，可能改 APIC/定时器/电源等关键寄存器；写只读或不存在的 MSR 触发 #GP。\n"
-      "  · 注意：副作用虽大，注册表里它仍标为 SAFE 且不要求二次确认——用者自担。" },
+      "  · 注意：注册表里本命令 2026-12-07 起标 DANGEROUS 并要求二次确认\n"
+      "    （同 rdmsr 的 #GP 理由，且写坏关键 MSR 连转储都不一定有）。" },
 
     { "rdtsc",
       "rdtsc\n"

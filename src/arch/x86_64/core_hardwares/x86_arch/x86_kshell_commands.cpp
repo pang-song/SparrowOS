@@ -631,10 +631,14 @@ static const kshell_v2_cmd_t g_x86_v2_command_table[] = {
         cmd_cpuid,    command_risk_level_t::SAFE, false},
     {"cpuinfo",  "CPU comprehensive info",
         cmd_cpuinfo,  command_risk_level_t::SAFE, false},
-    {"rdmsr",    "Read MSR <address>",
-        cmd_rdmsr,    command_risk_level_t::SAFE, false},
-    {"wrmsr",    "Write MSR <address> <value>",
-        cmd_wrmsr,    command_risk_level_t::SAFE, false},
+    // 2026-12-07 实机事故：读一个未实现的 MSR（0x60，LBR CORE_TO 区间，
+    // i5-1135G7 上没有）→ #GP → 整机 panic。内核没有 exception table，这种
+    // 访问没有任何回收路径，所以「读 MSR」不是只读安全操作：它能把机器打崩，
+    // 代价是一次 53 s 的全量转储 + 重启。降为 DANGEROUS + 二次确认。
+    {"rdmsr",    "Read MSR <address> (unimplemented MSR => #GP => panic)",
+        cmd_rdmsr,    command_risk_level_t::DANGEROUS, true},
+    {"wrmsr",    "Write MSR <address> <value> (same #GP hazard as rdmsr)",
+        cmd_wrmsr,    command_risk_level_t::DANGEROUS, true},
     {"rdtsc",    "Read timestamp counter",
         cmd_rdtsc,    command_risk_level_t::SAFE, false},
     {"hpet",     "HPET timer query",
