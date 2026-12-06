@@ -58,9 +58,14 @@ public:
     ctx_choose choose = priv;
 
     task();
+    ~task();
     bool usage_of_search_set_tid(uint64_t new_tid);
     uint64_t get_tid() const;
-    static task* basic_constructor();
+    // 线程名：堆上独立副本（char*），由构造时注入、析构时无条件释放。
+    // 允许为 nullptr（未注入名字），delete[] nullptr 安全。
+    const char* get_name() const { return name; }
+    // name 由调用方提供（生命周期只需覆盖本次调用）；本体在堆上深拷贝。
+    static task* basic_constructor(const char* name = nullptr);
     static void idle_specified_constructor(task* task_ptr);
     void atomic_load();
     // [FIX-F2 / MS-6] 与 atomic_load() 同 choose 分支，但用【调用方在锁内快照好的】上下文
@@ -79,6 +84,8 @@ private:
     event_type_t current_event = event_type_t::init;
     task_state_t task_state = task_state_t::init;
     uint64_t tid = 0;
+    // 线程名（独占堆字符串，见 basic_constructor）。随 task 销毁一起释放。
+    char* name = nullptr;
     miusecond_time_stamp_t current_event_start_stamp = 0;
     miusecond_time_stamp_t accumulates_time_bank[event_type_COUNT] = {};
     uint64_t accumulates_counters_bank[event_type_COUNT] = {};

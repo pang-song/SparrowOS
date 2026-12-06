@@ -55,6 +55,7 @@ static uint64_t spawn_worker(void* (*fn)(void*), void* arg, uint32_t cpu)
     p.func_raw   = (uint64_t)fn;
     p.args[0]    = (uint64_t)arg;
     p.launch_pid = cpu;
+    p.name       = "sleep_sync_worker";
 
     KURD_t k{};
     const uint64_t tid = creat_kthread(&p, &k);

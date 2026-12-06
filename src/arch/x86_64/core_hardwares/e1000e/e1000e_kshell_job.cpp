@@ -19,6 +19,7 @@
 #include "Scheduler/kthread_abi.h"               // creat_kthread / INVALID_TID
 #include "arch/x86_64/cpuid_intel.h"             // fast_get_processor_id
 #include "log/printk.h"                          // klog::printk / vprintkv2
+#include "log/vprintkv2.h"                       // format_to（线程名）
 #include "shell/kshell_v2.h"                     // kshell_v2_job_reset_wait
 #include "util/lock.h"                           // spinlock_cpp_t / guard
 
@@ -276,8 +277,11 @@ bool job_launch(job_kind_t kind, job_body_fn body, uint32_t len, uint32_t n,
     const uint32_t id = job_start(kind, len, n);
 
     kthread_creating_package pkg{};
+    char thread_name[32];
+    klog::format_to(thread_name, sizeof(thread_name), "e1000e_%s", job_kind_name(kind));
     pkg.func_raw   = (uint64_t)(uintptr_t)body;
     pkg.launch_pid = fast_get_processor_id();
+    pkg.name       = thread_name;
 
     KURD_t kurd{};
     const uint64_t tid = creat_kthread(&pkg, &kurd);

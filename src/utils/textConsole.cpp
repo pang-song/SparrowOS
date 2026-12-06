@@ -213,7 +213,7 @@ bool textconsole_GoP::RuntimeInitServiceThread()
         runtime_service_create_lock.unlock();
         return true;
     }
-    kthread_creating_package pkg;
+    kthread_creating_package pkg{};
     pkg.func_raw = (uint64_t)textconsole_GoP::RuntimeServiceThreadMain;
     pkg.args[0] = 0;
     pkg.args[1] = 0;
@@ -221,6 +221,7 @@ bool textconsole_GoP::RuntimeInitServiceThread()
     pkg.args[3] = 0;
     pkg.args[4] = 0;
     pkg.launch_pid = fast_get_processor_id();
+    pkg.name = "textconsole_runtime_service";
     KURD_t kurd = KURD_t();
     runtime_service_tid = creat_kthread(&pkg, &kurd);
     runtime_service_create_lock.unlock();

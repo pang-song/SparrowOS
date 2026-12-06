@@ -498,6 +498,7 @@ bool dump_start(char letter, dump_start_result* out)
     kthread_creating_package pkg{};
     pkg.func_raw  = (uint64_t)(uintptr_t)&dump_thread;
     pkg.launch_pid = fast_get_processor_id();
+    pkg.name      = "rfs_trimmed_dump";
 
     const uint64_t tid = creat_kthread(&pkg, &kurd);
     if (tid == INVALID_TID || error_kurd(kurd)) {

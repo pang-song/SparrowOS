@@ -275,6 +275,7 @@ KURD_t cmd_kbdcons(const line_t* line, exec_log_slice& out) {
         pkg.func_raw = (uint64_t)kbdcons_main;
         pkg.args[0]  = (uint64_t)nullptr;
         pkg.launch_pid = 0;
+        pkg.name = "kbdcons";
         KURD_t kurd{};
         const uint64_t tid = creat_kthread(&pkg, &kurd);
         if (error_kurd(kurd) || tid == INVALID_TID) {

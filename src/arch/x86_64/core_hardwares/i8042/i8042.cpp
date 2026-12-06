@@ -462,6 +462,7 @@ void i8042_led_worker_init(){
     pkg.func_raw = (uint64_t)i8042_led_worker_main;
     pkg.args[0]  = (uint64_t)nullptr;
     pkg.launch_pid = 0;
+    pkg.name = "i8042_led";
     KURD_t kurd{};
     i8042_led_tid = creat_kthread(&pkg, &kurd);
     if(error_kurd(kurd) || i8042_led_tid == INVALID_TID){

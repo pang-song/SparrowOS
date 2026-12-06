@@ -3,6 +3,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/cpuid_intel.h"
+#include "util/OS_utils.h"          // strlen_in_kernel（线程名深拷贝）
 #include "ktime.h"
 
 extern u64ka g_next_tid;
@@ -16,6 +17,12 @@ extern "C" void fred_pctx_load(x64_standard_context_v2* context);
  * 而整对象 memset 又会把成员的构造结果一并覆盖。字段清单化后，
  * 「零值」语义不变，且新增成员忘了给初值时编译器会提示放宽的检查。 */
 task::task() = default;
+
+task::~task()
+{
+    // 线程名恒为堆副本（由 basic_constructor 深拷贝）；无条件释放即可。
+    delete[] name;
+}
 
 bool task::usage_of_search_set_tid(uint64_t new_tid)
 {
@@ -87,9 +94,16 @@ void task::task_event_shift(event_type_t new_event)
     }
 }
 
-task* task::basic_constructor()
+task* task::basic_constructor(const char* name)
 {
     task* t = task_pool::spawn();
+    if (name != nullptr) {
+        const uint64_t len = (uint64_t)strlen_in_kernel(name);
+        char* copy = new char[len + 1];
+        for (uint64_t i = 0; i <= len; ++i)
+            copy[i] = name[i];
+        t->name = copy;
+    }
     t->task_state = task_state_t::init;
     t->current_event = event_type_t::init;
     t->current_event_start_stamp = ktime::get_microsecond_stamp();

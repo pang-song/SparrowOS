@@ -205,6 +205,7 @@ int serial_init_stage2() {
     pkg.func_raw  = (uint64_t)uart_runtime_service_thread_main;
     pkg.args[0]   = (uint64_t)nullptr;
     pkg.launch_pid = 0;
+    pkg.name      = "uart_runtime_service";
     KURD_t kurd = KURD_t();
     const uint64_t tid = creat_kthread(&pkg, &kurd);
     if (error_kurd(kurd) || tid == INVALID_TID) {

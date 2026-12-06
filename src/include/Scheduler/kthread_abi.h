@@ -12,6 +12,9 @@ struct kthread_creating_package {
     uint64_t func_raw;
     uint64_t args[5];
     uint32_t launch_pid;
+    // 线程名（外部注入）：仅借用指针，creat_kthread 在堆上深拷贝后交给 task；
+    // 调用方无需保证 name 在任务存活期间有效。
+    const char* name = nullptr;
 };
 
 extern "C" {

@@ -443,6 +443,7 @@ extern "C" void text_input_subscriber_init()
     pkg.func_raw = (uint64_t)i8042_text_input_subscriber_main;
     pkg.args[0]  = (uint64_t)nullptr;
     pkg.launch_pid = 0;
+    pkg.name = "i8042_text_input_subscriber";
     KURD_t kurd{};
     text_input_subscriber_tid = creat_kthread(&pkg, &kurd);
     if (error_kurd(kurd) || text_input_subscriber_tid == INVALID_TID) {

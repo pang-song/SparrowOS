@@ -616,7 +616,7 @@ ckurd kthread_init(task *t, kthread_creating_package *p)
 
 uint64_t creat_kthread(kthread_creating_package *p,KURD_t*kurd)
 {
-    task* t=task::basic_constructor();
+    task* t=task::basic_constructor(p->name);
     uint64_t tid=t->get_tid();
     ckurd kp=kthread_init(t,p);
     *kurd=raw_analyze(kp);

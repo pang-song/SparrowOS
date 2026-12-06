@@ -59,6 +59,7 @@ static void spawn_kshell_frontend()
         kp.func_raw   = (uint64_t)kshell_v2::main_loop;
         kp.args[0]    = (uint64_t)fe;              // 仅用 arg0：前端结构体指针
         kp.launch_pid = 0;
+        kp.name       = "kshell_frontend";
         // 注意：kshell 曾因 RavenFS 把 8K inode 片放在栈上而临时把私有栈
         // 加到 64 KiB（commit eded5bd）。根因修在 ravenfs 侧（rfs_mount.cpp
         // 的 piece_mem：8K 片走堆、退出即还），此处回到默认 4 页 16 KiB。
@@ -98,6 +99,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
             kthread_creating_package kp = {};
             kp.func_raw   = (uint64_t)panic_probe_thread;
             kp.launch_pid = (g_boot_cfg.panic_mvp == 4 && logical_processor_count > 1) ? 1 : 0;
+            kp.name       = "panic_probe";
             KURD_t kp_k{};
             uint64_t probe_tid = creat_kthread(&kp, &kp_k);
             if (error_kurd(kp_k))

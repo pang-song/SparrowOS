@@ -652,6 +652,7 @@ bool job_launch_burst(uint32_t len, uint32_t n, uint32_t wait_ms,
     pkg.func_raw = reinterpret_cast<uint64_t>(&tx_burst_body);
     pkg.args[0] = reinterpret_cast<uint64_t>(&g_burst);   // → 作业体的 arg
     pkg.launch_pid = fast_get_processor_id();
+    pkg.name = "r8169_tx_burst";
 
     KURD_t kurd{};
     const uint64_t tid = creat_kthread(&pkg, &kurd);
@@ -1547,6 +1548,7 @@ bool job_launch_rx_d1(const rx_d1_args_t& args, exec_log_slice& out)
     pkg.func_raw = reinterpret_cast<uint64_t>(&rx_d1_body);
     pkg.args[0] = reinterpret_cast<uint64_t>(&g_rx_d1_args);
     pkg.launch_pid = fast_get_processor_id();
+    pkg.name = "r8169_rx_slot";
 
     KURD_t kurd{};
     const uint64_t tid = creat_kthread(&pkg, &kurd);
