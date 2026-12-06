@@ -293,8 +293,8 @@ ktime::timer_base().arm_if_needed();                                        // 5
 |---|---|---|
 | **A** ✅ | `RBIntrusiveNode` 哨兵 + public `erase_node` + `is_queued` + `leftmost_` 缓存 + `check()` 扩充 + 单测 | 已落地：`1764cbc`；宿主单测 5 seed 全绿 + TCG `RESULT=KSHELL` |
 | **B** | `ktime.h` 新增 `timer_node`/`deadline_queue`/`per_cpu_timer_base`；`task` 新增 `timer_node` 字段；新增高精度睡眠入口（专用调用号，编号待定）。**不动老 sleep** | 宿主单测（等键 FIFO、erase_node、拷贝重初始化）；TCG `RESULT=KSHELL` + `REASON=MATCH` |
-| **C** | `timer_isr` 点火 + 10 µs/5 µs + 3 次重试/100 ms + 软件 `armed_us` | KVM 量新调用号的 1 ms 睡眠 |
-| **D** | `sched():577` 改 renew（无条件 20 ms，含 idle）+ 出口统一武装 | 同上；另跑 `Tools/kshell-ci/run-script.sh` |
+| **C** ✅ | `timer_isr` 点火 + 10 µs/5 µs + 3 次重试/100 ms + 软件 `armed_us`（与 D 合成 `f1214f0`） | TCG/KVM SCRIPT 冒烟绿；裸串口验针确认 ISR 触发 |
+| **D** ✅ | `sched():577` 改 `renew_slice`（无条件 20 ms，含 idle）+ 入口全程 IF=0（`f1214f0`） | 同上 |
 | **E** | 通用回调 `timer_register` / `timer_cancel_sync` | 单测 |
 | **B2** | **辞旧**：`sleep_queue` / `min_wakeup_stamp` / 老 `kthread_sleep` 退役（新入口验证通过 + 调用号定稿后） | 老路径用例迁移到新调用号，TCG/KVM 全绿 |
 | **F** | 第二版：原地改键 + `timerqueue_linked` 式线索（O(1) next/prev） | 混沌单测 |
