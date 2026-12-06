@@ -358,10 +358,10 @@ void find_name(const ksym_view& v, const std::string& want) {
 }
 
 void usage(const char* argv0) {
-    std::cerr << "用法: " << argv0 << " --input-file <ksym> [--find-addr <hex>] [--find-name <名>]\n"
-              << "  --input-file  待解析的 ksym 文件（见 src/include/abi/ksym_file.h）\n"
-              << "  --find-addr   可选：按地址查符号（支持 0x 前缀）\n"
-              << "  --find-name   可选：按完整符号名查所有条目\n";
+    std::cerr << "用法: " << argv0 << " <ksym文件> [--find-addr <hex>] [--find-name <名>]\n"
+              << "  <ksym文件>   位置参数，待解析的 ksym 文件（见 src/include/abi/ksym_file.h）\n"
+              << "  --find-addr  可选：按地址查符号（支持 0x 前缀）\n"
+              << "  --find-name  可选：按完整符号名查所有条目\n";
 }
 
 }  // namespace
@@ -372,26 +372,29 @@ int main(int argc, char* argv[]) {
     std::string find_name_s;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--input-file" || a == "--find-addr" || a == "--find-name") {
+        if (a == "--find-addr" || a == "--find-name") {
             if (i + 1 >= argc) {
                 usage(argv[0]);
                 return 2;
             }
-            std::string& dst = (a == "--input-file")   ? input
-                               : (a == "--find-addr") ? find_addr_s
-                                                      : find_name_s;
-            dst = argv[++i];
+            (a == "--find-addr" ? find_addr_s : find_name_s) = argv[++i];
         } else if (a == "-h" || a == "--help") {
             usage(argv[0]);
             return 0;
-        } else {
+        } else if (!a.empty() && a[0] == '-') {
             std::cerr << "未知参数: " << a << "\n";
+            usage(argv[0]);
+            return 2;
+        } else if (input.empty()) {
+            input = a;  // 位置参数：ksym 文件
+        } else {
+            std::cerr << "多余的参数: " << a << "（ksym 文件只收一个）\n";
             usage(argv[0]);
             return 2;
         }
     }
     if (input.empty()) {
-        std::cerr << "--input-file 是必填项\n";
+        std::cerr << "缺少位置参数: ksym 文件\n";
         usage(argv[0]);
         return 2;
     }
