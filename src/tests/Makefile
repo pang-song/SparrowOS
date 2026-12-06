@@ -21,7 +21,7 @@ SHARED_OBJS = ../memory/mixed_bitmap.o \
               panic_stub.o
 
 # BCB_test
-BCB_OBJS = BCB_test.o ../memory/FreePagesAllocator_BCB.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o $(SHARED_OBJS)
+BCB_OBJS = BCB_test.o ../memory/FreePagesAllocator_BCB.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o ../utils/BCB_fnd_ScanFirst.o $(SHARED_OBJS)
 BCB_test: $(BCB_OBJS)
 	$(CXX) -o $@ $(BCB_OBJS) $(LDFLAGS)
 
@@ -47,6 +47,19 @@ run_kpool_suite: test_kpoolmemmgr.x
 FND_OBJS = BCB_foundation_test.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o $(SHARED_OBJS)
 BCB_foundation_test: $(FND_OBJS)
 	$(CXX) -o $@ $(FND_OBJS) $(LDFLAGS)
+
+# BCB_16g_stress — 16 GiB / order-22 单 BCB 压测
+#   一 BCB = 2^22 页；buddy_way 与 exact_pages 两族流量各占一半（调度表精确 50/50
+#   后洗牌），水位 78%~82%、硬上限 86%，水位以上按随机顺序 alloc/free 循环。
+#   每 250k op 交叉核对 free_bytes + btree_validation，影子页表逐页查重叠。
+BCB16_OBJS = BCB_16g_stress.o BCB_16g_stress_stubs.o \
+             ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
+             ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o \
+             ../utils/BCB_fnd_ScanFirst.o \
+             ../utils/os_utils_portable_min.o ../os_error_definitions.o
+BCB_16g_stress: CXXFLAGS += -std=c++23
+BCB_16g_stress: $(BCB16_OBJS)
+	$(CXX) -o $@ $(BCB16_OBJS) $(LDFLAGS)
 
 # BCB_juvenile_test — 幼年/成年态 + 成年仪式
 # 测试自身用 -O0 保证源码行级断点精确（库对象仍 -O2）
@@ -141,6 +154,7 @@ init_asset_registry_test: $(IAR_OBJS)
 
 clean:
 	rm -f BCB_test BCB_foundation_test BCB_juvenile_test benchmark_triple test_kpoolmemmgr.x
+	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
 	rm -f init_bcb_juvenile_test
 	rm -f init_asset_registry_test
 	rm -f BCB_test.o BCB_foundation_test.o BCB_juvenile_test.o benchmark_triple.o

@@ -235,6 +235,7 @@ add_executable(kernel.elf
     src/arch/x86_64/boot/mem_init.cpp
     src/utils/BuddyControlBlock_foundation.cpp
     src/utils/BCB_fnd_DeepFirst.cpp 
+    src/utils/BCB_fnd_ScanFirst.cpp
 )
 
 # =====================================================

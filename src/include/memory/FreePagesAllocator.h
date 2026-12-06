@@ -4,7 +4,7 @@
 #include "memory/memory_base.h"
 #include "util/lock.h"
 #include "lib/Ktemplats.h"
-#include "memory/BCB_fnd_DeepFirst.h"
+#include "memory/BCB_fnd_ScanFirst.h"
 #include "memory/all_pages_arr.h"
 class KspacePageTable;
 struct fpa_stats {
@@ -157,7 +157,9 @@ public:
         bool cache_pick(uint8_t order, uint64_t& out_idx);
 
         // ── v4 伙伴系统底座 ──
-        BCB_fnd_DeepFirst fnd;
+        // 默认 = ScanFirst（平铺层扫描 + next-fit 游标）；
+        // DeepFirst / ShallowFirst 仍保留，可替换本行做 A/B。
+        BCB_fnd_ScanFirst fnd;
 
         struct BCB_statistics {
             uint64_t suggest_hit[DESINGED_MAX_SUPPORT_ORDER];

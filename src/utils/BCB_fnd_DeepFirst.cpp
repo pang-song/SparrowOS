@@ -82,6 +82,34 @@ static KURD_t default_fatal()
 }
 
 // ================================================================
+// find_candidate 族共用错误构造（供派生策略复用）
+// ================================================================
+
+KURD_t BCB_fnd_DeepFirst::find_cand_no_candidate()
+{
+    using namespace FIND_CANDIDATE_RESULTS::fail_reasons;
+    KURD_t k = default_error();
+    k.event_code = FIND_CANDIDATE;
+    k.reason     = no_more_candidate;
+    return k;
+}
+
+KURD_t BCB_fnd_DeepFirst::find_cand_free_count_violation()
+{
+    KURD_t k = default_fatal();
+    k.event_code = FIND_CANDIDATE;
+    k.reason     = common_fatal_reasons::FREE_COUNT_VIOLAITON;
+    return k;
+}
+
+KURD_t BCB_fnd_DeepFirst::find_cand_success()
+{
+    KURD_t k = default_success();
+    k.event_code = FIND_CANDIDATE;
+    return k;
+}
+
+// ================================================================
 // DFS 只读查找
 // ================================================================
 
