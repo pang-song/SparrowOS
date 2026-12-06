@@ -14,6 +14,8 @@ bits 64
 %define KTHREAD_CALL_BLOCK_IF_EQUAL_TAGGED  8
 ; 9 号：单槽版（futex 风格）。rdi=锁, rsi=task** 槽, rdx=谓词, rcx=哨兵, r8=wait_type。
 %define KTHREAD_CALL_BLOCK_IF_EQUAL_SLOT    9
+; 10 号：高精度睡眠（每核时钟事件队列）。rdi = 相对微秒。
+%define KTHREAD_CALL_SLEEP_HRES            10
 idt_style_load:
     ;这里还要根据特权级是不是ring 3进行swapgs
     mov rsp, rdi
@@ -140,6 +142,11 @@ KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL_TAGGED
 global block_if_equal_slot
 block_if_equal_slot:
 KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL_SLOT
+
+; 高精度睡眠（10 号）：rdi = 相对微秒。走每核时钟事件队列，不进 sleep_queue。
+global kthread_sleep_hres
+kthread_sleep_hres:
+KTREAD_CALL_TEMPLATE KTHREAD_CALL_SLEEP_HRES
 
 global gs_offsetptr_dumper
 gs_offsetptr_dumper:

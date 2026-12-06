@@ -140,6 +140,11 @@ namespace kthread_call_num {
     //   rsi = task** 单槽    rdx = 谓词地址    rcx = 哨兵    r8 = wait_type
     // 无节点分配、无队列锁：唤醒侧在同一把锁下取走槽指针，出锁后 flush。
     constexpr uint64_t block_if_equal_slot = 9;
+    // 10 号：高精度睡眠。rdi = 相对微秒。
+    //   与 1 号 `sleep` 的区别是它不进 sleep_queue，而是把内嵌节点挂进
+    //   ktime 的「每核 deadline 队列」，由 timer_tick 按队首精确唤醒；
+    //   「先迎新后辞旧」期间 1 号原样保留。
+    constexpr uint64_t sleep_hres = 10;
 };
 
 constexpr uint8_t DEFAULT_PRIVSTACK_PGS_COUNT = 4;

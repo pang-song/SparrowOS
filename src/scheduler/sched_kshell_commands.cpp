@@ -492,12 +492,77 @@ KURD_t cmd_affinity_stress(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ── sleep_hres —— 高精度睡眠（10 号调用）的端到端时延，附老路径对照 ──
+//
+// 目的：把「唤醒精度受不受 20 ms 时间片兜底限制」变成可测数字，并且**同一条命令
+// 里 A/B 对比两条路径**：
+//   · 1 号 sleep：唤醒只看调度点 → 量级 ~20 ms（时间片兜底）；
+//   · 10 号 sleep_hres：节点挂进每核 deadline 队列 → 由时钟 ISR 按队首唤醒。
+// 只做观测、不设硬门禁：TCG 是虚拟时钟，抖动量级不可控；KVM / 真机才看具体数字。
+// 用法：sleep_hres [req_us=1000] [iters=20]
+KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
+{
+    uint64_t req_us = 1000;
+    uint64_t iters  = 20;
+    if (line != nullptr && line->token_count >= 2 &&
+        !token_to_uint64(line->tokens[1], &req_us)) {
+        out.print(klog::level::ERROR, "usage: sleep_hres [req_us 1..1000000] [iters 1..1000]\n");
+        return aff_stress_fail();
+    }
+    if (line != nullptr && line->token_count >= 3 &&
+        !token_to_uint64(line->tokens[2], &iters)) {
+        out.print(klog::level::ERROR, "usage: sleep_hres [req_us] [iters]\n");
+        return aff_stress_fail();
+    }
+    if (req_us == 0)      req_us = 1;
+    if (req_us > 1000000) req_us = 1000000;
+    if (iters == 0)       iters  = 1;
+    if (iters > 1000)     iters  = 1000;
+
+    struct probe_stat { uint64_t min_ov, avg_ov, max_ov; };
+    auto run = [&](bool hres) -> probe_stat {
+        uint64_t min_ov = ~0ull, max_ov = 0, sum_ov = 0;
+        for (uint64_t i = 0; i < iters; ++i) {
+            const uint64_t t0 = ktime::get_microsecond_stamp();
+            if (hres) kthread_sleep_hres(req_us);
+            else      kthread_sleep(req_us);
+            const uint64_t t1 = ktime::get_microsecond_stamp();
+            const uint64_t el = (t1 >= t0) ? (t1 - t0) : 0;
+            const uint64_t ov = (el >= req_us) ? (el - req_us) : 0;
+            if (ov < min_ov) min_ov = ov;
+            if (ov > max_ov) max_ov = ov;
+            sum_ov += ov;
+        }
+        return probe_stat{min_ov, sum_ov / iters, max_ov};
+    };
+
+    const probe_stat h = run(true);
+    const probe_stat o = run(false);
+    /* 与 20 ms 兜底对比：avg 明显更小 = 唤醒确实来自 deadline 队列本身。 */
+    const bool hres_ok = (h.avg_ov < 5000);
+
+    out.print(klog::level::INFO,
+              "SLEEP_HRES req_us=%llu iters=%llu min_ov_us=%llu avg_ov_us=%llu "
+              "max_ov_us=%llu hint=%s\n",
+              (unsigned long long)req_us, (unsigned long long)iters,
+              (unsigned long long)h.min_ov, (unsigned long long)h.avg_ov,
+              (unsigned long long)h.max_ov, hres_ok ? "hres" : "coarse");
+    out.print(klog::level::INFO,
+              "SLEEP_OLD  req_us=%llu iters=%llu min_ov_us=%llu avg_ov_us=%llu max_ov_us=%llu\n",
+              (unsigned long long)req_us, (unsigned long long)iters,
+              (unsigned long long)o.min_ov, (unsigned long long)o.avg_ov,
+              (unsigned long long)o.max_ov);
+    return KURD_t{};
+}
+
 // ── 注册 ──────────────────────────────────────────────────────
 static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
     {"ps", "List tasks: tid / state / cpu / ctx / name",
         cmd_ps, command_risk_level_t::SAFE, false},
     {"affinity_stress", "Mixed free/pinned scheduler stress: affinity_stress <budget_ms> [max_workers]",
         cmd_affinity_stress, command_risk_level_t::WARNING, false},
+    {"sleep_hres", "High-res sleep latency probe: sleep_hres [req_us] [iters]",
+        cmd_sleep_hres, command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t SCHED_V2_CMD_COUNT =

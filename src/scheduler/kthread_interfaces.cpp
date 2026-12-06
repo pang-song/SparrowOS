@@ -32,6 +32,8 @@
 #include "memory/FreePagesAllocator.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：帧自证 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
+#include "arch/x86_64/Interrupt_system/Interrupt.h"              // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"   // send_resched_ipi
 namespace {
 constexpr uint64_t kthread_yield_saved_stack_delta = 16 * sizeof(uint64_t);
 spinlock_cpp_t global_tid_lock;
@@ -383,6 +385,75 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
         return kurd_get_raw(fail);
     }
 }
+// ── 高精度睡眠（调用号 10）──
+//
+// 到点唤醒回调：由本核时钟 ISR（ktime::timer_tick）在 IF=0、不持任何时钟队列锁
+// 的上下文里调用。契约：O(1)、不睡眠、不分配；只按「task_lock → 目标核
+// sched_lock」各取一次，两者不嵌套（与 sleep_tasks_wake 的批量形状一致）。
+static uint64_t sched_timer_wake_task(void* ctx)
+{
+    task* w = (task*)ctx;
+    if (w == nullptr) return 0;
+
+    {
+        spinlock_interrupt_about_guard g(w->task_lock);
+        if (w->get_state() != task_state_t::blocked) {
+            /* 已被别的路径唤醒（IO / 信号 / 老 sleep 路径）：幂等空转。 */
+            return 0;
+        }
+        w->on_blockers_queue_bit = false;
+        if (!w->set_ready())
+            panic_with_kurd(make_kthreads_set_state_fatal(),
+                            (char*)"hres timer: set_ready failed on blocked task");
+    }
+
+    /* [affinity] 落点按掩码选：本核在掩码内就回本核，否则交给允许的核。 */
+    const uint32_t self_cpu   = fast_get_processor_id();
+    const uint32_t target_cpu = task_pick_cpu(w, w->belonged_processor_id, self_cpu);
+    per_processor_scheduler* target = get_other_scheduler(target_cpu);
+    {
+        spinlock_interrupt_about_guard g(target->sched_lock);
+        KURD_t kurd = target->insert_ready_task(w);
+        if (error_kurd(kurd))
+            panic_with_kurd(kurd, (char*)"hres timer: insert_ready_task failed");
+    }
+    /* 目标在别的核时别让它等到下一个 20 ms 兜底 tick。 */
+    if (target_cpu != self_cpu) send_resched_ipi(target_cpu);
+
+    return TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
+}
+
+[[noreturn]] void kthread_sleep_hres_cppenter(x64_standard_context_v2*context)
+{
+    per_processor_scheduler* scheduler = get_self_scheduler();
+    task* sleeper_task = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    ktime::per_cpu_timer_base& base = ktime::timer_base();
+    {
+        spinlock_interrupt_about_guard g(sleeper_task->task_lock);
+        kthread_common_save(context, true, sleeper_task);
+        ktime::timer_node& n = sleeper_task->timer_node;
+        n.ddline_us = ktime::get_microsecond_stamp() + context->rdi;
+        n.seq       = base.next_seq();
+        n.func      = &sched_timer_wake_task;
+        n.ctx       = sleeper_task;
+        n.kind      = ktime::node_kind::wake_task;
+        n.next_due  = nullptr;
+        if (!sleeper_task->set_blocked())
+            panic_with_kurd(context, make_kthreads_set_state_fatal());
+        sleeper_task->on_blockers_queue_bit = true;
+        sleeper_task->task_event_shift(task::event_type_t::sleep);
+        /* 先置 blocked 再入队：否则 ISR 可能先摘走节点、而任务还没进入 blocked。 */
+        if (!base.insert(n))
+            panic_v2(context, "hres sleep: duplicate timer node (task already queued)");
+    }
+    /* 队首可能因这次插入变早 —— 立刻判一次是否需要重武装。 */
+    base.arm_if_needed(ktime::get_microsecond_stamp());
+
+    scheduler->next_task_with_routine();
+    panic_with_kurd(context, make_kthreads_set_state_fatal(),
+                    (char*)"scheduler returned after hres sleep (blocked task)");
+}
+
 [[noreturn]] void kthread_sleep_cppenter(x64_standard_context_v2*context)
 {
     per_processor_scheduler*scheduler=get_other_scheduler(fast_get_processor_id());
@@ -569,6 +640,11 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
         case kthread_call_num::sleep:
         {
             kthread_sleep_cppenter(frame);
+            break;
+        }
+        case kthread_call_num::sleep_hres:
+        {
+            kthread_sleep_hres_cppenter(frame);
             break;
         }
         case kthread_call_num::yield:

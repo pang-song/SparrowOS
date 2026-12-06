@@ -31,6 +31,9 @@ extern "C" {
     void kthread_exit(uint64_t will);
     void kthread_self_blocked(task_blocked_reason_t reason);
     void kthread_sleep(miusecond_time_stamp_t offset);
+    // 高精度睡眠（调用号 10）：把任务的内嵌 timer_node 挂进本核 deadline 队列，
+    // 由时钟 ISR 按队首精确唤醒。与 kthread_sleep 的区别只在唤醒源，不在 ABI。
+    void kthread_sleep_hres(miusecond_time_stamp_t offset);
     ckurd wakeup_thread(uint64_t tid, bool front_insert = false);
     // 指针版（调用号 7）：arg0 直接是等待队列本体，无查表、无句柄。
     //   · 判谓词 + 入队在 q->lock 一个临界区内完成（见 Ktemplats::locked_list 注释）
