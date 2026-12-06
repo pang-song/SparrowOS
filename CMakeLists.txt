@@ -52,15 +52,26 @@ add_custom_target(playos_loader
 )
 
 # ── 内核符号表（ksymbols）─────────────────────────────────────
-# 只负责生成 build-gcc/ksymbols.bin；镜像装配由 scripts/build_image.sh 负责。
-# 根路径由 symbols_dumper 的 PJ_ROOT_PATH = CMAKE_BINARY_DIR 决定。
+# 【已架空】旧 nm|sort → 128B 定长记录，仅保留目标定义，不再由
+# scripts/build_image.sh 调用；新路径见下方 ksym_kernel。
 add_custom_target(ksymbols
     COMMAND ${CMAKE_BINARY_DIR}/symbols_dumper
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${CMAKE_BINARY_DIR}/symbols_dumper
-    COMMENT "Generating kernel symbols table"
+    COMMENT "Generating kernel symbols table (legacy)"
 )
 add_dependencies(ksymbols symbols_dumper init.elf kernel.elf)
+
+# ── 内核符号表 v2（kernel-only）────────────────────────────────
+# 产物 build-gcc/ksym_kernel.ksym，格式见 src/include/abi/ksym_file.h。
+# 只提取 kernel.elf；init.elf 不参与（内核侧不该解析到 init 地址）。
+add_custom_target(ksym_kernel
+    COMMAND ${CMAKE_BINARY_DIR}/ksym_producer
+            --input-file  ${CMAKE_BINARY_DIR}/kernel.elf
+            --output-file ${CMAKE_BINARY_DIR}/ksym_kernel.ksym
+    DEPENDS ksym_producer kernel.elf
+    COMMENT "Generating ksym_kernel.ksym (v2, kernel-only)"
+)
 
 # boot.cfg / initramfs 的装配已全部移出 CMake：
 #   · var/ 物化、blob 生成、镜像打包、三大件发布 → scripts/build_image.sh

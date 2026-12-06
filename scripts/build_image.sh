@@ -2,7 +2,7 @@
 # build_image.sh —— SparrowOS 唯一构建入口
 #
 # 职责：
-#   · 固定 build-gcc/ + Ninja，编译 kernel.elf / init.elf / panic.elf / ksymbols；
+#   · 固定 build-gcc/ + Ninja，编译 kernel.elf / init.elf / panic.elf / ksym_kernel.ksym；
 #   · 编译 UEFI loader（../edk2），blob 与 initramfs 打包；
 #   · 把 PlayOSloader.efi / initramfs.img / init.elf 三大件发布到 --out-dir。
 #
@@ -140,7 +140,8 @@ if [ "$DO_BUILD" = 1 ]; then
 
     log "build artifacts (build-gcc)"
     cmake --build "$BUILD_DIR"
-    cmake --build "$BUILD_DIR" --target ksymbols
+    # 符号表：v2 格式，只收 kernel.elf（旧的 ksymbols 目标已架空，不再调用）
+    cmake --build "$BUILD_DIR" --target ksym_kernel
 
     # loader 来自共享 ../edk2：单独共享锁
     [ -n "$EDK2_DIR" ] || die "找不到 ../edk2（loader 构建需要它）"
@@ -156,7 +157,7 @@ if [ "$DO_BUILD" = 1 ]; then
 fi
 
 for f in "$BUILD_DIR/kernel.elf" "$BUILD_DIR/init.elf" \
-         "$BUILD_DIR/panic.elf" "$BUILD_DIR/ksymbols.bin"; do
+         "$BUILD_DIR/panic.elf" "$BUILD_DIR/ksym_kernel.ksym"; do
     need_file "$f"
 done
 [ -n "$EDK2_DIR" ] || die "找不到 ../edk2"

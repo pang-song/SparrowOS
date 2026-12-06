@@ -5,8 +5,8 @@
       "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
     },
     {
-      "dest_path": "/ksymbols.bin",
-      "src": "${PROJECT_ROOT}/build-gcc/ksymbols.bin"
+      "dest_path": "/ksym_kernel.ksym",
+      "src": "${PROJECT_ROOT}/build-gcc/ksym_kernel.ksym"
     },
     {
       "dest_path": "/panic.elf",
@@ -107,6 +107,10 @@
     {
       "dest_path": "/scripts/e1000e_rx_d2_stress.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d2_stress.txt"
+    },
+    {
+      "dest_path": "/scripts/ksym_probe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ksym_probe.txt"
     }
   ]
 }

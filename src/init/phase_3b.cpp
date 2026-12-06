@@ -12,7 +12,6 @@
 #include "init/init_linker_symbols.h"    // __init_ringlog_start / _end
 #include "init/init_xsdt.h"              // g_init_xsdt_pbase（Phase 1a 全局定格）
 #include "init/init_v4_adopt.h"          // init_va_to_pa（映像 VA → PA 唯一来源）
-#include "init/util/stack_trace.h"       // init_trace::bind_ksymbols（异常取证符号表）
 
 // ============================================================================
 // p3b_ctx — 生产函数共享上下文（.rodata 表驱动前先立类型）
@@ -135,28 +134,28 @@ static loc_code_t build_ring_log(p3b_ctx& ctx, const char* name) {
 }
 
 // ---- symtable_file（movable）：probe + initramfs_lookup，纯物理描述符不做页表映射 ----
+// 文件内容 = kernel.elf 的 v2 符号表（abi/ksym_file.h，kernel-only）。
+// init 自己不再解析它（旧 128B 记录已停用）：这里只负责把字节搬到内核页，
+// 名字/地址解释全部归内核 ksymmanager。
 static loc_code_t build_ksymbols(p3b_ctx& ctx, const char* name) {
     uint64_t sym_in_ramfs_va = 0; uint64_t sym_sz = 0;
     if (ctx.em->ramfs_base) {
         // v4：ramfs_base 是 PA，经 init 世界窗口访问；lookup 返回值与 rh 同址空间（VA）
         auto* rh = (const initramfs_header*)(uint64_t)PHYACC_VA(ctx.em->ramfs_base);
-        sym_in_ramfs_va = initramfs_lookup(rh, "/ksymbols.bin", &sym_sz);
+        sym_in_ramfs_va = initramfs_lookup(rh, "/ksym_kernel.ksym", &sym_sz);
     }
     if (sym_in_ramfs_va == 0 || sym_sz == 0) {
-        init_printk("Phase 3b: ksymbols.bin not found");
+        init_printk("Phase 3b: ksym_kernel.ksym not found");
         return 0;   // 可选资产，跳过
     }
     uint64_t sz  = align_up(sym_sz, 4096);
     uint64_t npg = sz >> 12;
     phyaddr_t p  = page_allocator_v2::free_ram_explore(npg, 21);
     if (!p) { init_printk("Phase 3b: sym OOM"); return SRC_LOC(); }
-    // ksymbols = 从 initramfs 解包出的文件 → kernel_file_property
+    // 符号表 = 从 initramfs 解包出的文件 → kernel_file_property
     if (page_allocator_v2::pages_set({p, sz}, page_state_t::kernel_file_property) != 0) return SRC_LOC();
     memmove((void*)(uint64_t)PHYACC_VA(p), (void*)(uint64_t)sym_in_ramfs_va, sym_sz);
     asset_reg_add(name, new movable_file_entry_t{ .base_ppn = p >> 12, .size = sym_sz });
-    // 异常取证：解包后的 ksymbols 同时给 init 自己的栈回溯用（只记物理描述，
-    // 查表走 PHYACC_VA 窗口）。phase 3b 之前异常只有裸地址，属预期降级。
-    init_trace::bind_ksymbols((uint64_t)p, sym_sz);
     init_printk("Phase 3b: symtable: p=0x%lx size=%lu", (unsigned long)p, (unsigned long)sym_sz);
     return 0;
 }

@@ -55,7 +55,7 @@ ESP_SRC="$VM/efi_partion.img"
 BOOTLOADER="${BOOTLOADER:-$BASE/edk2/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi}"
 KERNEL="$REPO_ROOT/build-gcc/kernel.elf"
 INIT="$REPO_ROOT/out/human/init.elf"
-KSYMS="$REPO_ROOT/build-gcc/ksymbols.bin"
+KSYMS="$REPO_ROOT/build-gcc/ksym_kernel.ksym"
 PANIC="$REPO_ROOT/build-gcc/panic.elf"
 BOOTCFG_SRC="$REPO_ROOT/var/boot.cfg"
 
@@ -155,7 +155,7 @@ cat > "$OUTDIR/initramfs.json" <<EOF
 {
   "files": [
     {"dest_path": "/kernel.elf", "src": "$KERNEL"},
-    {"dest_path": "/ksymbols.bin", "src": "$KSYMS"},
+    {"dest_path": "/ksym_kernel.ksym", "src": "$KSYMS"},
     {"dest_path": "/panic.elf", "src": "$PANIC"},
     {"dest_path": "/boot.cfg.blob", "src": "$OUTDIR/boot.cfg.blob"}
   ]

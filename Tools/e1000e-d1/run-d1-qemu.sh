@@ -29,7 +29,7 @@ OVMF="$VM/OVMF.fd"
 ESP_SRC="$VM/efi_partion.img"
 INIT_ELF="${INIT_ELF:-$REPO_ROOT/out/human/init.elf}"
 KERNEL_ELF="${KERNEL_ELF:-$REPO_ROOT/build-gcc/kernel.elf}"
-KSYMS="${KSYMS:-$REPO_ROOT/build-gcc/ksymbols.bin}"
+KSYMS="${KSYMS:-$REPO_ROOT/build-gcc/ksym_kernel.ksym}"
 PANIC="${PANIC:-$REPO_ROOT/build-gcc/panic.elf}"
 SCRIPT="${SCRIPT:-$REPO_ROOT/scripts/kshell/e1000e_rx_d1.txt}"
 BUILDER="$REPO_ROOT/build-gcc/build_utils/initramfs_builder/initramfs-builder"
@@ -99,7 +99,7 @@ cat > "$OUTDIR/initramfs.json" <<EOF
 {
   "files": [
     {"dest_path": "/kernel.elf", "src": "$KERNEL_ELF"},
-    {"dest_path": "/ksymbols.bin", "src": "$KSYMS"},
+    {"dest_path": "/ksym_kernel.ksym", "src": "$KSYMS"},
     {"dest_path": "/panic.elf", "src": "$PANIC"},
     {"dest_path": "/boot.cfg.blob", "src": "$OUTDIR/boot.cfg.blob"},
     {"dest_path": "/scripts/e1000e_rx_d1.txt", "src": "$SCRIPT"}

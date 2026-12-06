@@ -162,7 +162,7 @@ scripts/build_image.sh
 #   out/human/initramfs.img
 #   out/human/init.elf
 #
-# 中间产物在 build-gcc/（kernel.elf / init.elf / panic.elf / ksymbols.bin）
+# 中间产物在 build-gcc/（kernel.elf / init.elf / panic.elf / ksym_kernel.ksym）
 ```
 
 CI / 实机通过 `--boot-cfg` / `--initramfs-config` / `--out-dir` 显式指定输入输出；

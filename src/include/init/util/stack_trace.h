@@ -12,19 +12,16 @@
  *     的极早期窗口（_init_entry 尚未 lea rsp, __init_stack_end），那种情况下
  *     栈外指针直接判为不可信、停止回溯 —— 绝不去读未映射页（避免异常套异常）。
  *   · 帧指针必须 8 字节对齐、严格单调上行，深度有上限，防环。
- *   · 符号表来自 initramfs 的 ksymbols.bin（kernel.elf + init.elf 合并、按地址
- *     升序）。phase 3b 解包后 bind 物理基址；未 bind 时只打裸地址。
- *     查表经主物理窗口 PHYACC_VA 线性读，不在异常现场建映射、不拷贝。
- *
- * 为什么可以符号化 init.elf：ksymbols.bin 的地址就是链接地址，而 v4 下
- * init 以 INIT_BASE(32TiB) 为活动基址执行，异常帧里的 RIP 与表内地址同空间。
+ *   · 符号表来自 initramfs（旧格式 ksymbols.bin：kernel.elf + init.elf 合并、
+ *     按地址升序）。2026-12-06 起 initramfs 只装 kernel-only 的 v2 符号表
+ *     （abi/ksym_file.h），phase 3b 已不再 bind —— 本模块保留但不启用，
+ *     回溯退化为裸地址。等 init 也需要符号化时，按 v2 重新实现。
  */
 #include <stdint.h>
 
 namespace init_trace {
 
-// phase 3b：ksymbols.bin 已解包到物理页 pbase（共 bytes 字节）后登记。
-// 只记物理描述，不拷贝、不映射。pbase == 0 时清空（回溯退化为裸地址）。
+// phase 3b：旧流程在 ksymbols.bin 解包后调用（只记物理描述）。当前不调用。
 void bind_ksymbols(uint64_t pbase, uint64_t bytes);
 
 // 单个地址的符号还原：命中时写 "name+0x<off>" 到 out（NUL 结尾）并返回 true。

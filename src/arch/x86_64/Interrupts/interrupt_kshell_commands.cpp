@@ -53,11 +53,8 @@ static KURD_t cmd_ok(uint8_t evt) {
 
 /* return symbol name for a kernel address, or "<no-sym>" */
 static const char* sym_name_of(uint64_t addr) {
-    const symbol_entry* se = ksymmanager::get_entry_near_addr(addr);
-    if (se && se->address == addr) {
-        return se->name;
-    }
-    return "<no-sym>";
+    const char* name = ksymmanager::name_at((vaddr_t)addr);
+    return name ? name : "<no-sym>";
 }
 
 /* ────────────────────────────────────────────────────────────────

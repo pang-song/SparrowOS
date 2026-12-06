@@ -256,8 +256,9 @@ uint8_t vec_demux::alloc_vec(interrupt_token_t* token,
         kurd.reason = fail_reason_code::BAD_FUNC_PTR;
         return 0;
     }
-    {   const symbol_entry* se = ksymmanager::get_entry_near_addr((vaddr_t)token->func);
-        if (!se || se->address != (uint64_t)token->func) {
+    {   // 入口必须精确命中某个符号：符号表缺失/错位时宁可拒绝注册，
+        // 也不让 IRQ 挂到一个查不到出处的函数上。
+        if (!ksymmanager::name_at((vaddr_t)token->func)) {
             kurd = fail_k;
             kurd.reason = fail_reason_code::SYM_NOT_FOUND;
             return 0;
@@ -394,8 +395,9 @@ uint8_t vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, uint32_t x2_api
         kurd.reason = fail_reason_code::BAD_FUNC_PTR;
         return 0;
     }
-    {   const symbol_entry* se = ksymmanager::get_entry_near_addr((vaddr_t)token->func);
-        if (!se || se->address != (uint64_t)token->func) {
+    {   // 入口必须精确命中某个符号：符号表缺失/错位时宁可拒绝注册，
+        // 也不让 IRQ 挂到一个查不到出处的函数上。
+        if (!ksymmanager::name_at((vaddr_t)token->func)) {
             kurd = fail_k;
             kurd.reason = fail_reason_code::SYM_NOT_FOUND;
             return 0;

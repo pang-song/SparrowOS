@@ -1,0 +1,20 @@
+# ksym_probe.txt —— 符号表（v2, kernel-only）在线验证脚本
+#
+# 验什么（符号表从 nm|sort 128B 记录切到 abi/ksym_file.h v2 之后）：
+#   1. 启动本身：中断向量注册（vec_demux::alloc_vec）要求 token->func
+#      精确命中符号入口，符号表没装好/装错会直接 boot_halt 或 SYM_NOT_FOUND；
+#   2. s_int_spec  —— 软中断函数表：把每个非空向量的函数地址翻译成符号名；
+#   3. out_int_spec —— 硬件中断函数表：同上，按处理器切片；
+#   4. 两次全量输出应完全一致（同一张只读表，查表无副作用）。
+#
+# 判据（宿主侧 grep 串口）：
+#   · `=== soft-interrupt function table ===` 至少出现 2 次；
+#   · `s_int[` / 向量行里的名字不是 `<no-sym>`（允许个别汇编桩查不到，
+#     但整表若全 <no-sym> 说明表没绑上）；
+#   · 无 PANIC、##SCRIPT_DONE## 且 failed=0。
+
+help s_int_spec
+s_int_spec
+s_int_spec 32
+out_int_spec 0
+s_int_spec
