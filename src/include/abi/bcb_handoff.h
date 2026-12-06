@@ -9,10 +9,11 @@
 //   - kernel.elf 用 BuddyControlBlock_foundation 收养（init_from_leaves）
 //     并按自己的节奏执行成年仪式（fold_up_from_leaves）
 //
-// 位图布局（每 BCB 一块独立物理分配，全布局 3·2^N bits）：
-//   [0, 2^(N+1))        非 order0 内部节点区 — 2-bit/node，init 清零后不碰
-//   [2^(N+1), 3·2^N)    order0 叶子区          — 1-bit/page，init 写实
-//   叶子位 1 = 空闲，0 = 占用（与 kernel foundation leaf_read 位偏移一致）
+// 位图布局（V5，每 BCB 全布局 2·2^N bits）：
+//   bit 0                保留（恒 0）
+//   [1, 2^N)             非 order0 内部节点 — 1-bit/node，heap 编码
+//   [2^N, 2^(N+1))       order0 叶子区        — 1-bit/page，init 写实
+//   节点位 1 = 该块整块空闲，0 = 非空闲（与 kernel foundation 一致）
 //
 // 约定：交接时所有 BCB 的位图都处于幼年态（只叶子区有意义），
 //       由 kernel.elf 自行决断每个 BCB 何时成年。
@@ -20,16 +21,16 @@
 
 // ── 布局常量（单一事实源：两世界据此算叶子位偏移/区大小） ──
 
-// 叶子区起点位偏移（= 2^(N+1)），页 o 的叶子位 = 该值 + o
-constexpr uint64_t bcb_leaf_bit_offset(uint8_t order) { return 1ull << (order + 1); }
+// 叶子区起点位偏移（= 2^N），页 o 的叶子位 = 该值 + o
+constexpr uint64_t bcb_leaf_bit_offset(uint8_t order) { return 1ull << order; }
 
-// 每 BCB 全布局总位数（= 3·2^N）
-constexpr uint64_t bcb_region_bits(uint8_t order)     { return 3ull << order; }
+// 每 BCB 全布局总位数（= 2·2^N）
+constexpr uint64_t bcb_region_bits(uint8_t order)     { return 2ull << order; }
 
 // 每 BCB 位图字节数
 constexpr uint64_t bcb_region_bytes(uint8_t order)    { return bcb_region_bits(order) >> 3; }
 
-// 叶子区起始字节偏移（= 2^(N+1)/8 = 2^(N-2)）
+// 叶子区起始字节偏移（= 2^N/8 = 2^(N-3)）
 constexpr uint64_t bcb_leaf_byte_offset(uint8_t order){ return bcb_leaf_bit_offset(order) >> 3; }
 
 // ── BCB 描述（唯一 plan 源：init.elf 产出 → kernel.elf 收养） ──

@@ -236,6 +236,7 @@ add_executable(kernel.elf
     src/utils/BuddyControlBlock_foundation.cpp
     src/utils/BCB_fnd_DeepFirst.cpp 
     src/utils/BCB_fnd_ScanFirst.cpp
+    src/utils/BCB_fnd_V5.cpp
 )
 
 # =====================================================

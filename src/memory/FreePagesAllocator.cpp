@@ -281,8 +281,8 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy,vm_interval* VM_intervals_bc
     uint64_t constructed = 0;
     for (uint64_t pi = 0; pi < sorted_count; ++pi) {
         const BCB_plan_entry plan = sorted_plan[pi];
-        // 位图全布局 3·2^N bits（见 bcb_handoff.h / foundation pure_init）
-        const uint64_t need_bytes = (3ull << plan.order) >> 3;
+        // 位图全布局 2·2^N bits（V5：1-bit/节点；见 bcb_handoff.h）
+        const uint64_t need_bytes = (2ull << plan.order) >> 3;
         uint64_t alloc_base = align_up_u64(bitmap_cursor, 8);
 
         bool enough_bitmap = false;

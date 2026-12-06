@@ -21,7 +21,7 @@ SHARED_OBJS = ../memory/mixed_bitmap.o \
               panic_stub.o
 
 # BCB_test
-BCB_OBJS = BCB_test.o ../memory/FreePagesAllocator_BCB.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o ../utils/BCB_fnd_ScanFirst.o $(SHARED_OBJS)
+BCB_OBJS = BCB_test.o ../memory/FreePagesAllocator_BCB.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o ../utils/BCB_fnd_ScanFirst.o ../utils/BCB_fnd_V5.o $(SHARED_OBJS)
 BCB_test: $(BCB_OBJS)
 	$(CXX) -o $@ $(BCB_OBJS) $(LDFLAGS)
 
@@ -55,7 +55,7 @@ BCB_foundation_test: $(FND_OBJS)
 BCB16_OBJS = BCB_16g_stress.o BCB_16g_stress_stubs.o \
              ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
              ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o \
-             ../utils/BCB_fnd_ScanFirst.o \
+             ../utils/BCB_fnd_ScanFirst.o ../utils/BCB_fnd_V5.o \
              ../utils/os_utils_portable_min.o ../os_error_definitions.o
 BCB_16g_stress: CXXFLAGS += -std=c++23
 BCB_16g_stress: $(BCB16_OBJS)
