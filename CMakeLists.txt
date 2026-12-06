@@ -136,6 +136,15 @@ target_compile_definitions(symbols_dumper PRIVATE
     PJ_ROOT_PATH="${CMAKE_BINARY_DIR}"
 )
 
+# ksym 符号表生产者（宿主工具，格式见 src/include/abi/ksym_file.h）。
+# 只接受显式 --input-file / --output-file，不设默认路径；暂未接入 ksymbols 目标。
+add_executable(ksym_producer
+    build_utils/ksym_producer.cpp
+)
+target_include_directories(ksym_producer PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/include
+)
+
 # 内核可执行文件
 # rfs_kshell_module 先定义（kernel.elf 直接引用其 OBJECT 文件）；同目录下的
 # ravenfs_module / block_module 由后面的 add_subdirectory 定义，生成表达式在
