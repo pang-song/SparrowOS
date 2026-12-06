@@ -246,24 +246,41 @@ struct buddy_alloc_params{
     uint64_t numa;//不支持，暂时
     uint64_t try_lock_always_try:1;//多BCB的架构下，会尝试多次获取锁，失败次数过高会失败返回繁忙重试，这个标志位为1则永远尝试直到成功获取锁
     uint64_t must_down_4gb:1;
+    // 1 = 精确页分配（BCB allocate_exact_pages）：按需求页数 N 只占头部，
+    //     尾部 [N, 2^order) 保持空闲；
+    // 0 = 整块分配（BCB allocate_buddy_way）：整块 2^order 占用。
+    // 选择精确分配后，释放必须调 FreePagesAllocator::free(base, size, true)，
+    // 两种占用形态不可交叉释放。
+    uint64_t exact_alloc:1;
     uint8_t align_log2;
 };
 constexpr buddy_alloc_params BUDDY_ALLOC_DEFAULT_FLAG{
     .numa = 0,
     .try_lock_always_try = 0,
     .must_down_4gb = 0,
+    .exact_alloc = 0,
     .align_log2 = 12
 };
 constexpr buddy_alloc_params BUDDY_ALLOC_ALWAYS_TRY{
     .numa = 0,
     .try_lock_always_try = 1,
     .must_down_4gb = 0,
+    .exact_alloc = 0,
     .align_log2 = 12
 };
 constexpr buddy_alloc_params BUDDY_ALLOC_DOWN_4GB{
     .numa = 0,
     .try_lock_always_try = 0,
     .must_down_4gb = 1,
+    .exact_alloc = 0,
+    .align_log2 = 12
+};
+// 精确页分配 + 默认锁重试/不限 4GB；需要其它组合时在副本上改字段。
+constexpr buddy_alloc_params BUDDY_ALLOC_EXACT{
+    .numa = 0,
+    .try_lock_always_try = 0,
+    .must_down_4gb = 0,
+    .exact_alloc = 1,
     .align_log2 = 12
 };
 struct phymem_segment {

@@ -52,10 +52,8 @@ KURD_t cmd_palloc(const line_t* line, exec_log_slice& out) {
         }
     }
 
-    buddy_alloc_params params;
+    buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = (uint8_t)align;
-    params.numa = 0;
-    params.try_lock_always_try = false;
 
     KURD_t kurd;
     phyaddr_t pa = FreePagesAllocator::alloc(size, params, page_state_t::kernel_pinned, kurd);

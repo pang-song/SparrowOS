@@ -492,7 +492,9 @@ phyaddr_t FreePagesAllocator::alloc
             return INVALID_ALLOC_BASE;
         }
 
-        phyaddr_t alloc_base = bcb.allocate_buddy_way(size, kurd, params.align_log2);
+        phyaddr_t alloc_base = params.exact_alloc
+                                   ? bcb.allocate_exact_pages(size, kurd, params.align_log2)
+                                   : bcb.allocate_buddy_way(size, kurd, params.align_log2);
         if (error_kurd(kurd)) {
             make_session_level_permenant_fail(idx);
             return INVALID_ALLOC_BASE;
@@ -510,7 +512,11 @@ phyaddr_t FreePagesAllocator::alloc
             }
             if (page_frame_state_mgr::idx_base_state_set(base_idx + offset_pages,
                                                          page_count, interval_type) != 0) {
-                (void)bcb.free_buddy_way(alloc_base, size);
+                if (params.exact_alloc) {
+                    (void)bcb.free_exact_pages(alloc_base, size);
+                } else {
+                    (void)bcb.free_buddy_way(alloc_base, size);
+                }
                 make_session_level_permenant_fail(idx);
                 kurd = fail;
                 return INVALID_ALLOC_BASE;
@@ -590,7 +596,7 @@ phyaddr_t FreePagesAllocator::alloc
         return INVALID_ALLOC_BASE;
     }
 }
-KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size)
+KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
 {
     KURD_t success = default_success();
     KURD_t fail = default_error();
@@ -641,7 +647,8 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size)
     }
 
     { spintrylock_spin_guard _g(bcb.lock);
-    KURD_t bcb_kurd = bcb.free_buddy_way(base, size);
+    KURD_t bcb_kurd = exact ? bcb.free_exact_pages(base, size)
+                            : bcb.free_buddy_way(base, size);
     if (error_kurd(bcb_kurd)) {
         return bcb_kurd;
     }

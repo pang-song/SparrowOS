@@ -263,7 +263,12 @@ public:
     public:
     static KURD_t Init(strategy_t strategy,vm_interval* VM_intervals_bcbs_bitmap);
     static phyaddr_t alloc(uint64_t size, buddy_alloc_params params,page_state_t interval_type,KURD_t&kurd);//params只有在
-    static KURD_t free(phyaddr_t base, uint64_t size);
+    // exact = false（默认）：按整块 2^order 返还（free_buddy_way）；
+    // exact = true         ：按分配时的精确页数 N 逐块返还（free_exact_pages）。
+    // 必须与 alloc 时的 params.exact_alloc 一致：两种占用形态不可交叉释放，
+    // 传错会命中 TARGET_NOT_FREE / 静默释放相邻块（V5 底座无法区分
+    // OCCUPIED 与 NONLEAF），调用方必须配对。
+    static KURD_t free(phyaddr_t base, uint64_t size, bool exact = false);
     static fpa_stats get_fpa_stats();//当前本地 CPU 的统计数据，必须在 second_stage 初始化完成后才可以调用，否则行为未定义
     static fpa_stats get_fpa_stats(uint64_t pid);//pid 为处理器 id，必须在 second_stage 初始化完成后才可以调用，否则行为未定义，不提供锁保护
     static fpa_stats get_fpa_stats_all();//所有统计信息的总计，除 bcb_scan_max 是取最大，其他字段是求和，不在锁保护下
