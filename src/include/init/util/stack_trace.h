@@ -1,6 +1,9 @@
 #pragma once
 /**
- * init.elf 栈回溯（异常取证用）—— 与 kernel.elf panic 的 else_trace 同构：
+ * init.elf 栈回溯（异常取证用）—— 独立实现，与 kernel 侧无关。
+ * （kernel 的 RBP 回溯单元已于 2026-12-06 拆除：panic 急停 + 用户态全量
+ *   内存转储是首选取证；init 阶段还没有 panic.elf/转储链路，故保留。）
+ *
  * 沿 RBP 链逐帧取返回地址，能查到符号就带符号，查不到只打裸地址。
  *
  * 设计边界（init 阶段的特殊约束，与 kernel 不同）：

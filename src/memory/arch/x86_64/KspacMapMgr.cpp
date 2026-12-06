@@ -5,7 +5,6 @@
 #include "abi/os_error_definitions.h"
 #include "linker_symbols.h"
 #include "util/OS_utils.h"
-#include "debug/kptrace.h"
 #include "log/printk.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"

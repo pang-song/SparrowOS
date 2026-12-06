@@ -16,7 +16,6 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "memory/FreePagesAllocator.h"
-#include "debug/kptrace.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include <cstring>

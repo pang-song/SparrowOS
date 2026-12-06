@@ -1,7 +1,6 @@
 #include <arch/x86_64/core_hardwares/i8042.h>
 #include <memory/AddresSpace.h>
 #include <panic.h>
-#include <debug/kptrace.h>
 #include "log/printk.h"
 #include <string.h>
 

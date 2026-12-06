@@ -47,6 +47,9 @@ ksymname <symbol_name> [mode] — 符号名解析
     模糊匹配输出所有匹配项的表
 
 4. Phase 1 命令
+> 2026-12-06 决策：kernel 内 RBP 回溯已拆除（panic 急停 + 用户态全量内存转储
+> 是首选取证）。下面 kstack / kptrace / kthreadcheck 三条命令**取消**，
+> 不再实现；其余符号查询命令不受影响。
 kstack [depth] — 当前栈回溯
 
     遍历 RBP 链，深度默认 20，最大 128
@@ -97,6 +100,5 @@ ksymcrossref <address> — 交叉引用分析
 
     ksymmanager 静态成员：symbol_table、entry_count
 
-    kptrace_current_stack_has_kthread_entry()
-
-    self_trace()、else_trace(rbp)
+    （原 kptrace_current_stack_has_kthread_entry / self_trace / else_trace
+      已随 RBP 回溯单元于 2026-12-06 拆除，不再是数据来源。）

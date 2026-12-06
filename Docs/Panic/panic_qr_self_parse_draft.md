@@ -58,6 +58,9 @@ Bare metal（实体机）:  strategy_tree → QR 按分辨率布局
 **自解析插入点：胜者打印块之后、`cli; hlt` 之前（panic.cpp:183）。**
 
 关键前提：
+> ⚠ 2026-12-06 变更：kernel 侧 `else_trace` / RBP 回溯单元已拆除。本文后续若落地，
+>   栈帧来源需改为 `panic_frame` 捕获的最内层 rbp/rip + `.debug_frame`（CFI），
+>   或直接以用户态全量转储（`Tools/postmortem`）为准；下面对 `else_trace` 的前提已失效。
 - `resources_shift` 已把 GS 拍平 → **自解析全链路禁 reentrant 锁 / `fast_get_processor_id`**
 - 胜者独占全机（其它核已 IPI_HALT）→ 快照免锁（禁中断即可）
 - `else_trace` 已走 rbp 链（`StackFrame{rbp, rip}`，kptrace.cpp:161），每帧有返回地址 rip + rbp

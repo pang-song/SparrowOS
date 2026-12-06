@@ -138,6 +138,7 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
    让出 CPU（`kbdcons start` 驻留等待 / `kbdcons wait` 就是为此）。
 2. `i8042_blockable_keyboard_listening` 自带 `kptrace` 栈帧门槛，测试线程用它会静默早返回
    成忙循环；测试消费者直接调 `i8042_char_wait_event` + `read_event_by_seq` 更可靠。
+   （2026-12-06：该接口与其 RBP 门槛已整体删除。）
 
 ## 六、第 3 跳验证记录（2026-11-06）
 
@@ -238,5 +239,7 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
 - [ ] `kbdcons` / `kbdinject` 是测试入口（kshell 命令）。第 4 跳后句柄系统已走，它们
       留下作为「指针版阻塞原语」的回归探针（CI 用人肉命令清单驱动）；若要收编进正式
       键盘测试套件或删除，另行决定。
-- [ ] `i8042_blockable_keyboard_listening` 仍零调用者（真实消费 API 未接线）；其
+- [x] `i8042_blockable_keyboard_listening` 仍零调用者（真实消费 API 未接线）；其
       `kptrace` 门槛对「新造线程」误判的问题另案处理。
+      → 2026-12-06 定案：接口与门槛一并删除（见 commit `bac9271`）；kernel 内
+      RBP 回溯随后整体拆除，panic 取证走全量转储。

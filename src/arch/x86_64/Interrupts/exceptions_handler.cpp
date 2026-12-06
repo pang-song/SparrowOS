@@ -6,7 +6,6 @@
 #include "util/OS_utils.h"
 #include "panic.h"
 #include "arch/x86_64/abi/pt_regs.h"
-#include "debug/kptrace.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：异常帧自证 + 留证环
 #include "boot/panic_v2.h"        // panic_gate()：SMP panic 公共门闩

@@ -13,7 +13,6 @@
 #include "panic.h"
 #include "boot/panic_v2.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
-#include "debug/kptrace.h"
 #include "log/printk.h"
 #include "memory/init_memory_info.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
@@ -155,7 +154,6 @@ KURD_t KspacePageTable::_4lv_pte_4KB_entries_set(
 
     PageTableEntryUnion& pdpte = kspaceUPpdpt[pdpte_index];
     if(pdpte.raw & PDPTE::PS_MASK){
-        self_trace();
         fatal.reason = pages_set_results::FATAL_REASONS::REASON_CODE_HUGE_PDPTE_WHEN_GET_SUB;
         return fatal;
     }
@@ -377,7 +375,6 @@ KURD_t KspacePageTable::_4lv_pde_2MB_entries_set(
     
     // 检查页目录指针表项是否存在且不是1GB页面
     if (pdpte.raw & PDPTE::PS_MASK) {
-        self_trace();
         fatal.reason = pages_set_results::FATAL_REASONS::REASON_CODE_HUGE_PDPTE_WHEN_GET_SUB;
         return fatal;
     }
@@ -456,8 +453,7 @@ KURD_t KspacePageTable::_4lv_pdpte_1GB_entries_set(phyaddr_t phybase,
     for (uint16_t i = 0; i < count; i++) {
         PageTableEntryUnion& entry = kspaceUPpdpt[pdpt_index + i];
         if (entry.raw & PageTableEntry::P_MASK) [[unlikely]] {
-            self_trace();
-            fatal.reason = pages_set_results::FATAL_REASONS::REASON_CODE_HUGE_PDPTE_WHEN_GET_SUB;
+                fatal.reason = pages_set_results::FATAL_REASONS::REASON_CODE_HUGE_PDPTE_WHEN_GET_SUB;
             return fatal;
         }
         PDPTEEntry1GB& huge = entry.pdpte1GB;
