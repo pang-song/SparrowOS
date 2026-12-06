@@ -601,9 +601,16 @@ ckurd kthread_init(task *t, kthread_creating_package *p)
     t->priv_ctx.r9  = p->args[4];
     KURD_t kurd;
     if (!t->priv_stack_base) {
-        char stack_name[64];
-        interval_name_with_id(stack_name, sizeof(stack_name),
-                              "priv_stack_of_", t->get_tid());
+        char stack_name[96];
+        const char* thread_name = t->get_name();
+        if (thread_name != nullptr) {
+            // 命名跟着线程名走：<thread_name>_priv_stack（可读，不依赖 tid）。
+            klog::format_to(stack_name, sizeof(stack_name),
+                            "%s_priv_stack", thread_name);
+        } else {
+            interval_name_with_id(stack_name, sizeof(stack_name),
+                                  "priv_stack_of_", t->get_tid());
+        }
         t->priv_stack_base = stack_alloc(&kurd, DEFAULT_PRIVSTACK_PGS_COUNT, stack_name);
         if (error_kurd(kurd)) return kurd_get_raw(kurd);
         t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
