@@ -3,13 +3,19 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
+#include "arch/x86_64/abi/base.h"                            // MAX_PROCESSORS_COUNT
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/core_hardwares/tsc.h"
 #include "arch/x86_64/core_hardwares/rtc.h"
+#include "arch/x86_64/Interrupt_system/Interrupt.h"          // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
 #include "log/printk.h"
 #include "exec_env_detect.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
+#include "memory/FreePagesAllocator.h"                       // 每核实例：精确页
+#include "memory/AddresSpace.h"
+#include "memory/main_phyaddr_access_window.h"               // PHYACC_VA
 #include "debug/wraith_probe.h"   // WRAITH 取证：取时分派自证探针（H0/H1）
+#include <new>                    // placement new：每核实例出生
 
 // ── RTC 锚定状态 ─────────────────────────────────────────────
 static bool        g_rtc_ready        = false;
@@ -139,6 +145,147 @@ int ktime::timer_cmp(const timer_node& a, const timer_node& b)
     if (a.ddline_us != b.ddline_us) return a.ddline_us < b.ddline_us ? -1 : 1;
     if (a.seq       != b.seq)       return a.seq       < b.seq       ? -1 : 1;
     return 0;
+}
+
+// ── 每核时钟事件队列实例 ─────────────────────────────────────
+//   · 与 global_schedulers 同命运：纯 RAM、内核生命周期、FPA 精确页 +
+//     placement new（per_cpu_timer_base 含非平凡成员，不能 memset 代替构造）；
+//   · 数组按 MAX_PROCESSORS_COUNT 取上限，只构造 ncpu 个；boot 已断言核数 ≤ 上限。
+namespace
+{
+ktime::per_cpu_timer_base* g_timer_bases = nullptr;
+uint32_t                   g_timer_ncpu  = 0;
+
+constexpr uint64_t kArmMinUs         = 10;      // 武装下限（hrtick_start: 10000 ns）
+constexpr uint64_t kArmDeadbandUs    = 5;       // 重编程死区（hrtick_needs_rearm: 5000 ns）
+constexpr uint64_t kHangBackoffMaxUs = 100000;  // hang 退避上限（100 ms）
+constexpr uint32_t kTickRetryMax     = 3;       // ISR 内连续处理轮数上限
+
+inline ktime::per_cpu_timer_base& base_of_self()
+{
+    uint32_t cpu = fast_get_processor_id();
+    if (cpu >= g_timer_ncpu) cpu = 0;   // 防御：boot 已断言核数 ≤ MAX_PROCESSORS_COUNT
+    return g_timer_bases[cpu];
+}
+} // namespace
+
+bool ktime::timer_base_ready() { return g_timer_bases != nullptr; }
+
+ktime::per_cpu_timer_base& ktime::timer_base()
+{
+    static_assert(sizeof(per_cpu_timer_base) % 8 == 0, "timer base should stay 8B-aligned");
+    return base_of_self();
+}
+
+bool ktime::timer_base_init(uint32_t ncpu)
+{
+    if (g_timer_bases != nullptr) return true;
+    if (ncpu == 0) return false;
+    if (ncpu > MAX_PROCESSORS_COUNT) ncpu = MAX_PROCESSORS_COUNT;
+
+    const uint64_t bytes = sizeof(ktime::per_cpu_timer_base) * (uint64_t)ncpu;
+    const uint64_t pages = (bytes + 0xFFFull) >> 12;
+    KURD_t kurd{};
+    const phyaddr_t pbase = FreePagesAllocator::alloc(
+        pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
+    if (pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+        return false;
+
+    ktime::per_cpu_timer_base* p =
+        reinterpret_cast<ktime::per_cpu_timer_base*>(PHYACC_VA(pbase));
+    for (uint32_t i = 0; i < ncpu; ++i) new (&p[i]) ktime::per_cpu_timer_base();
+    g_timer_ncpu  = ncpu;
+    g_timer_bases = p;
+    return true;
+}
+
+void ktime::per_cpu_timer_base::arm_if_needed(uint64_t now_us)
+{
+    const uint64_t next = next_deadline();
+    if (next == 0) {
+        if (armed_us != 0) { heart_beat_alarm::cancel_clock(); armed_us = 0; }
+        return;
+    }
+
+    /* 过去的 deadline（或近到不足 10 µs）一律推到 now+10 µs：既不让硬件见到 0
+     * （写 0 = 解除武装，绝不能当“立即”），也不给 timer DoS 留口子。 */
+    uint64_t target = next;
+    if (target < now_us + kArmMinUs) target = now_us + kArmMinUs;
+
+    if (armed_us != 0) {
+        if (target >= armed_us)                  return;   /* 更晚：吃提前中断更便宜 */
+        if (armed_us - target <= kArmDeadbandUs) return;   /* 死区：不值得重写 MSR */
+    }
+    heart_beat_alarm::set_clock_by_offset(target - now_us);
+    armed_us = target;
+}
+
+uint64_t ktime::timer_tick()
+{
+    /* 未就绪（boot 极早期）：维持旧行为（强制 resched），什么都不碰。 */
+    if (g_timer_bases == nullptr) return TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
+
+    per_cpu_timer_base& base = base_of_self();
+    base.armed_us = 0;                    /* one-shot 已被消费 */
+
+    bool     need_resched = false;
+    uint32_t retries      = 0;
+    const uint64_t entry  = get_microsecond_stamp();
+
+    for (;;) {
+        const uint64_t now = get_microsecond_stamp();
+        timer_node* due = base.detach_due(now);
+        if (due == nullptr) break;
+
+        /* 先整批摘下再逐个回调：回调里可以自由 insert/cancel，树始终一致。 */
+        for (timer_node* n = due; n != nullptr; ) {
+            timer_node* nx = n->next_due;
+            n->next_due = nullptr;
+            if (n->kind == node_kind::timeslice) {
+                /* 常驻槽位：不回池、不重插；由 sched() 出口的 renew 重设。 */
+                need_resched = true;
+            } else if (n->func != nullptr &&
+                       (n->func(n->ctx) & TOKEN_FLAG_MASK_TOKEN_SCHEDULE) != 0) {
+                need_resched = true;
+            }
+            n = nx;                       /* 节点归属主：这里不释放 */
+        }
+
+        if (++retries < kTickRetryMax) continue;   /* 还有到期项 → 再扫一轮 */
+
+        /* 连续 kTickRetryMax 轮都还有到期项：判定 hang（回调太慢 / 被虚拟化拖走），
+         * 主动退避，避免中断活锁。对齐 hrtimer_interrupt 的 retries/hang_detected。 */
+        const uint64_t now2 = get_microsecond_stamp();
+        const uint64_t next = base.next_deadline();
+        ++base.nr_retries;
+        if (next != 0 && next <= now2) {
+            const uint64_t delta = now2 - entry;
+            if (delta > base.max_hang_us) base.max_hang_us = (uint32_t)delta;
+            uint64_t backoff = delta;
+            if (backoff < kArmMinUs)         backoff = kArmMinUs;
+            if (backoff > kHangBackoffMaxUs) backoff = kHangBackoffMaxUs;
+            heart_beat_alarm::set_clock_by_offset(backoff);
+            base.armed_us = now2 + backoff;
+            return need_resched ? TOKEN_FLAG_MASK_TOKEN_SCHEDULE : 0;
+        }
+        break;
+    }
+
+    base.arm_if_needed(get_microsecond_stamp());
+    return need_resched ? TOKEN_FLAG_MASK_TOKEN_SCHEDULE : 0;
+}
+
+void ktime::renew_slice(uint64_t ddline_us)
+{
+    if (g_timer_bases == nullptr) return;
+    per_cpu_timer_base& base = base_of_self();
+    if (!base.renew_timeslice(ddline_us)) {
+        /* 只可能是「同一节点重复插入」= 逻辑违约。就地停住，不带着坏队列跑。 */
+        pr_err("[ktime] renew_timeslice: duplicate insert cpu=%u\n",
+               (uint32_t)fast_get_processor_id());
+        for (;;) asm volatile("cli; hlt" ::: "memory");
+    }
+    base.arm_if_needed(get_microsecond_stamp());
 }
 
 // ── Heart beat alarm ─────────────────────────────────────────

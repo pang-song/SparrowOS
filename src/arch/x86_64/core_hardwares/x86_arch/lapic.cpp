@@ -73,8 +73,10 @@ void x2apic::x2apic_driver::write_eoi()
     wrmsr_func(msr::apic::IA32_X2APIC_EOI,0);
 }
 extern "C" uint64_t lapic_timer_stub_enter(interrupt_token_t* token){
-    (void)token;  // 时钟中断暂时为空桩，仅确认硬件信号到达
-    return 1;
+    (void)token;
+    /* 到点了：摘到期项 → 跑回调 → 重新武装。返回值决定要不要 resched。
+     * 具体语义见 ktime::timer_tick()（Docs/Sched/per_cpu_timer_draft.md §六）。 */
+    return ktime::timer_tick();
 }
 
 void x2apic::lapic_timer_one_shot::processor_regist()
@@ -192,6 +194,12 @@ void x2apic::lapic_timer_one_shot::set_clock_by_offset(uint64_t offset_mius)
     time_complex*complex=(time_complex*)read_gs_u64(TIME_COMPLEX_GS_INDEX);
     uint32_t lapic_fs_per_cycle=complex->lapic_fs_per_cycle;
     uint64_t init_count=(__uint128_t)offset_mius*FS_per_mius/lapic_fs_per_cycle;
+    /* 计数器是 32 位：0xFFFFFFFF 是上限，0 = 解除武装。
+     *   · 下限 1：绝不让「近到不足一个 tick」的请求变成「解除武装」；
+     *   · 上限 0xFFFFFFFE：超长 deadline 先按上限武装，到点后由 timer_tick()
+     *     按队首续一次（自纠），避免静默截断导致提前唤醒。 */
+    if (init_count == 0)            init_count = 1;
+    if (init_count > 0xFFFFFFFEull) init_count = 0xFFFFFFFEull;
     x2apic_driver::raw_config_timer_init_count(init_count);
 }
 uint32_t x2apic::lapic_timer_one_shot::get_current_clock()

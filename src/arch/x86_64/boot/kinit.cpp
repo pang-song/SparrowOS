@@ -235,6 +235,12 @@ extern "C" void kernel_start()
     sched_handoff_init();
     gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&global_schedulers[fast_get_processor_id()]);
 
+    // 每核时钟事件队列实例：与 global_schedulers 同法（FPA 精确页 + placement new）。
+    // 必须早于第一次 sched()：sched() 出口要按队首武装硬件。
+    if (!ktime::timer_base_init(logical_processor_count)) {
+        init_printk("[FATAL] per-cpu timer base alloc failed");
+        init_fatal::halt(SRC_LOC());
+    }
 
     // ── IRQ-safe 断言 / 日志环：AP bring-up 前就绪 ──
     // AP 起来后所有核都会写它（断言 / 中断），故必须早于 ap_init_one_by_one。

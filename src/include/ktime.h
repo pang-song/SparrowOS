@@ -134,8 +134,14 @@ namespace ktime
         timer_node     slice;      // 时间片槽位：常驻节点；未武装时不在 q 里
         uint64_t       armed_us;   // 软件镜像（TSC-deadline MSR 架构上不可回读）
         uint64_t       seq_next;   // 单调发放的次键
+        uint32_t       nr_retries; // ISR 内「连续还有到期项」的累计次数（取证）
+        uint32_t       max_hang_us;// 观测到的最大单次 ISR 拖延（取证）
 
-        per_cpu_timer_base() : armed_us(0), seq_next(1) { timer_node_reset(slice); }
+        per_cpu_timer_base()
+            : armed_us(0), seq_next(1), nr_retries(0), max_hang_us(0)
+        {
+            timer_node_reset(slice);
+        }
 
         uint64_t next_seq() { return seq_next++; }
 
@@ -182,7 +188,26 @@ namespace ktime
             }
             return head;
         }
+
+        /* 按当前队首决定是否写硬件（定义在 time.cpp：要用 heart_beat_alarm）。
+         * 语义：更晚不动硬件（吃一次提前到达的中断更便宜）、5 µs 内不动、
+         * 10 µs 下限、队列空则解除武装。 */
+        void arm_if_needed(uint64_t now_us);
     };
+
+    /* 每核实例：FPA 精确页 + placement new（boot 期一次，见 time.cpp）。
+     * timer_base_init 必须在任何 sched() 之前调用；失败返回 false。 */
+    bool timer_base_init(uint32_t ncpu);
+    bool timer_base_ready();
+    per_cpu_timer_base& timer_base();
+
+    /* 时钟中断点火：摘到期项 → 跑回调 → 重新武装。返回
+     * TOKEN_FLAG_MASK_TOKEN_SCHEDULE 表示请求切换（0 = 不用切）。
+     * 由 lapic 的定时器向量入口调用（IF=0、同核上下文）。 */
+    uint64_t timer_tick();
+
+    /* sched() 出口调用：续时间片 + 按队首武装。未 init 时安全空转。 */
+    void renew_slice(uint64_t ddline_us);
 
     namespace heart_beat_alarm
     {

@@ -482,6 +482,18 @@ uint32_t task_pick_cpu(const task* t, uint32_t belonged, uint32_t fallback)
 
 void per_processor_scheduler::sched()
 {
+    // ── [timer] 全程 IF=0（设计方 2026-12-06 决策）────────────────────────
+    // 目的：定时器 ISR 不得落在「已选好 to_run」与「提交切换」之间 —— 否则
+    // resched() 的「正在调度门」会把本次抢占请求连同 ISR 栈帧一起丢掉。
+    // 真正切换的路径靠 iretq 用新任务帧的 RFLAGS 恢复 IF；只有「不换人」的
+    // 落地路径会回到本函数末尾，届时按【进入时的真实 IF】还原（不能无条件 sti：
+    // 本函数也可能是被中断里的 resched() 调进来的）。
+    struct irq_off_scope {
+        uint64_t flags;
+        irq_off_scope() { asm volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory"); }
+        ~irq_off_scope() { if (flags & (1ull << 9)) asm volatile("sti" ::: "memory"); }
+    } irq_off;
+
     // ── WRAITH 首爆取证：入口指纹（连锁的「叶」；resched→next_task→sched）──
     WRAITH_TRACE("S0 sched pid=%u gs=%llx rsp=%llx tsk=%llx\n",
         (unsigned)fast_get_processor_id(),
@@ -574,7 +586,13 @@ void per_processor_scheduler::sched()
         break;
     }
     }
-    ktime::heart_beat_alarm::set_clock_by_offset(20000);
+    // ── [timer] 时间片截止线 ────────────────────────────────────────────────
+    // 无条件每 20 ms 续一次（含 idle —— 设计方决策：保留周期兜底 tick 换鲁棒性，
+    // 丢唤醒/漏 IPI 最多 20 ms 必被本核自己捞回来）。
+    // 只「记录 + 判更早」，真正的硬件写在 arm_if_needed 里按 5 µs 死区决定；
+    // 位置必须在下面 need_publish 分支【之前】—— 那条分支里的
+    // sched_commit_and_iret() 不返回，放到之后等于让所有换人路径漏掉续期。
+    ktime::renew_slice(ktime::get_microsecond_stamp() + DEFALUT_TIMER_SPAN_MIUS);
     // ═══════════════════════════════════════════════════════════════════════
     // [FIX-H1] 交接：从这里开始，本核不得再读写 prev 的栈
     //
