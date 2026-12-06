@@ -52,6 +52,10 @@ public:
     x64_standard_context_v2 priv_ctx = {};
     vaddr_t priv_stack_base = 0;
     uint32_t priv_stack_pages = 0;
+    // 线程名：独占堆字符串（char*），构造时注入、析构时无条件释放。
+    // 公开可见：kshell / panic 事后分析（Tools/postmortem）把它当作
+    // 「人机共同理解的锚点」，按 offsetof 直接读，不为此绕私有访问。
+    char* name = nullptr;
     u_ctx_t* uctx = nullptr;
 
     enum ctx_choose { priv, u_ctx, vCPU };
@@ -84,8 +88,7 @@ private:
     event_type_t current_event = event_type_t::init;
     task_state_t task_state = task_state_t::init;
     uint64_t tid = 0;
-    // 线程名（独占堆字符串，见 basic_constructor）。随 task 销毁一起释放。
-    char* name = nullptr;
+    // 线程名不在这里：它是公开字段（见上），事后分析工具要按 offsetof 读。
     miusecond_time_stamp_t current_event_start_stamp = 0;
     miusecond_time_stamp_t accumulates_time_bank[event_type_COUNT] = {};
     uint64_t accumulates_counters_bank[event_type_COUNT] = {};

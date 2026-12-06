@@ -480,6 +480,77 @@
         }
       },
       "additionalProperties": true
+    },
+    "vm_intervals": {
+      "type": "object",
+      "description": "kspace_vm_table 区间快照（RBTree 中序，按 vaddr 升序）。只用于给物理/虚拟区间贴名字，不拿它翻译地址。树节点在堆里，读不出来时 available=false + why。",
+      "required": [
+        "available"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "why": {
+          "type": "string"
+        },
+        "table_va": {
+          "type": "integer"
+        },
+        "root_va": {
+          "type": "integer"
+        },
+        "node_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "intervals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "vaddr",
+              "paddr",
+              "bytes",
+              "name_read"
+            ],
+            "properties": {
+              "vaddr": {
+                "type": "integer"
+              },
+              "paddr": {
+                "type": "integer"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "is_pinterval_alloced": {
+                "type": "boolean"
+              },
+              "committed_full": {
+                "type": "boolean"
+              },
+              "name_va": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name_read": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "additionalProperties": true
     }
   }
 }

@@ -99,6 +99,12 @@ def main(argv):
             add("task[%s].read" % pid, "warn",
                 "pid %s 的 task 结构读不出来（页表无映射或地址不对）" % pid)
             continue
+        if c.get("name_read"):
+            add("task[%s].name" % pid, "ok",
+                "pid %s 线程名=%s（task::name 堆字符串）" % (pid, c.get("name")))
+        else:
+            add("task[%s].name" % pid, "warn",
+                "pid %s 线程名读不出来（name 指针为空 / 字符串越界 / 非可见 ASCII）" % pid)
         if c.get("rsp_below_base"):
             add("task[%s].stack_overflow" % pid, "fail",
                 "pid %s 的 rsp=0x%x 低于登记栈底 0x%x —— guard 页已被越过"

@@ -190,16 +190,27 @@ g_panic_ncpu != 0 | g_cpu_running[] 非空 | task_pool 树根存在
 
 C 路是判"AP 卡在 bring-up"的**唯一可靠入口**，不依赖调度器是否健康。
 
-**落地状态（2026-11-09）**：A 路与 C 路已落地（`stage_3.py`）：
+**落地状态（2026-12-06 更新）**：A 路与 C 路已落地（`stage_3.py`）：
 - 阶段判据用两个布尔就能切开，不需要猜：`g_panic_ncpu == 0` → `EARLY`；
   `!g_panic_aps_launched` → `AP_BRINGUP`；其余 → `SCHED_UP`；
 - A 路读 `g_cpu_running[pid]` → `task`，只取 public 字段（`belonged_processor_id`
   / `priv_stack_base` / `priv_stack_pages` / `priv_ctx` 的 iret 三元组）；
-  `tid`/`current_event` 是 private，目前读不到（不为此改内核头）；
+  `tid`/`current_event` 是 private，目前读不到；
+- **线程名锚点（2026-12-06）**：`task::name` 改为 public 的 `char*`（独占堆字符串），
+  pm-dump 按 `offsetof(task, name)` 取指针，再经页表把堆字符串读回 `threads.cores[].name`。
+  stage 3 对读不出的名字单独记 `task[pid].name`（warn），不影响栈体检结论。
 - 体检先做能做的：`rsp` 是否落在登记栈内 / 是否越过栈底（guard）、栈顶 256 B
   里有没有非规范地址。**过滤而不是全扫** —— 只体检正在跑的核。
 - **B 路未支持**：`task_pool` 的 RB 树是 `Ktemplats` 内部布局，没有稳定 ABI
   快照；硬读等于把实现细节写成契约。报告里如实标 `unavailable`。
+
+**VM 区间名锚点（2026-12-06）**：`kernel_vm_desc.interval_name` 同样是人机讨论焦点。
+pm-dump 现在从 `kspace_vm_table` 符号出发：先读 `RBTree::root`（只需 RBTree 基类里
+root 的字节偏移，用一个同源派生探针取得），再沿节点 `left/right` 遍历；每个节点读出
+`core_map` 与 `interval_name` 指针，经页表把名字读回 `vm_intervals.intervals[].name`。
+读名字的字符串循环按“页内剩余长度”切块，绝不跨页请求（名字贴页尾时不会假失败）。
+树节点在堆里，panic 现场堆可能已坏：读不到就 `available=false + why`，**只贴名字，
+不拿这棵树做地址翻译**；上限 8192 节点，超限记 `truncated`。
 
 **CFI 已就位（2026-11-09）**：`-fno-asynchronous-unwind-tables` 让 gcc 把 CFI 写进
 **`.debug_frame`**（`SHF_ALLOC=0`：只进文件、不进映像），`kld.ld` 显式列举该段保住段名，

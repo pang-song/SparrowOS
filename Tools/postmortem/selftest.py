@@ -220,7 +220,7 @@ def main(argv):
     for name, val in (("g_panic_slots", slots_va), ("g_panic_ncpu", 4),
                       ("g_panic_owner", 3),
                       ("global_pt_blackboxes", boxes_va), ("g_pt_blackbox_count", 2),
-                      ("g_pt_capable", 1)):
+                      ("g_pt_capable", 1), ("kspace_vm_table", slots_va + 0xFE0)):
         va = syms.get(name)
         if va is None:
             raise SystemExit("elf 里找不到符号 %s（需要带 .symtab 的 kernel.elf）" % name)
@@ -270,12 +270,18 @@ def main(argv):
     ptbl_off = align_up(bbs_off + len(bbs), 0x1000)
     slot_page = bytearray(0x1000)
     slot_page[:len(slot_bytes)] = slot_bytes
-    # task 结构（416 B）：public 字段 + priv_ctx.core_ctx.idtctx.iret
+    # task 结构（424 B）：public 字段 + priv_ctx.core_ctx.idtctx.iret
     task_off = 0xD00
+    task_name = b"kthread_ymir"
+    task_name_off = 0xEB0
+    slot_page[task_name_off:task_name_off + len(task_name)] = task_name
     struct.pack_into("<I", slot_page, task_off + 16, 0)       # belonged_processor_id
-    struct.pack_into("<I", slot_page, task_off + 240, 0)      # choose = priv
+    struct.pack_into("<I", slot_page, task_off + 248, 0)      # choose = priv
     struct.pack_into("<Q", slot_page, task_off + 216, task_va)  # priv_stack_base
     struct.pack_into("<I", slot_page, task_off + 224, 1)      # priv_stack_pages
+    # name @232：指向本页内的堆字符串（人机共同锚点）
+    struct.pack_into("<Q", slot_page, task_off + 232,
+                     task_va - task_off + task_name_off)
     # priv_ctx @32, iret @+128：rip / cs / rflags / rsp / ss
     struct.pack_into("<Q", slot_page, task_off + 32 + 128, 0xFFFF800000000000)  # rip
     struct.pack_into("<Q", slot_page, task_off + 32 + 136, 0x08)                # cs
@@ -295,6 +301,24 @@ def main(argv):
                      (RING_BYTES >> 12))
     struct.pack_into("<Q", slot_page, box1 + 32, 0)
     slot_page[box1 + 45] = 1  # prepared
+
+    # kspace_vm_table：一个 RBTree 节点 + 一个区间名（验证名字锚点管线）。
+    # Node{parent,left,right,is_red,data}：data @32；kernel_vm_desc @data：
+    # palloc@+0 / full@+1 / vm_interval@+8（vpn,ppn,npages,access）/ name@+40
+    vm_node_off = 0xF80
+    vm_name = b"pcie0_ecam"
+    vm_name_off = 0xFD0
+    slot_page[vm_name_off:vm_name_off + len(vm_name)] = vm_name
+    vm_data = vm_node_off + 32
+    slot_page[vm_data + 0] = 1          # is_pinterval_alloced
+    slot_page[vm_data + 1] = 1          # committed_full
+    struct.pack_into("<Q", slot_page, vm_data + 8, slots_va >> 12)
+    struct.pack_into("<Q", slot_page, vm_data + 16, (heap_pa + 0x1000) >> 12)
+    struct.pack_into("<Q", slot_page, vm_data + 24, 1)
+    struct.pack_into("<Q", slot_page, vm_data + 40,
+                     slots_va + vm_name_off)
+    # 假 table 对象：只需 root 字段（对象起始 +8）；root = 节点 VA
+    struct.pack_into("<Q", slot_page, 0xFE8, slots_va + vm_node_off)
     if os.environ.get("PM_SELFTEST_DEBUG"):
         print("[debug] slot_bytes[1568+264]=%d page[1568+264]=%d len=%d"
               % (slot_bytes[1568 + 264], slot_page[1568 + 264], len(slot_bytes)))
@@ -410,7 +434,16 @@ def main(argv):
     want(s3["phase"] == "AP_BRINGUP", "阶段判据应为 AP_BRINGUP，实际 %s" % s3["phase"])
     c0 = next((c for c in s3["cores"] if c["pid"] == 0), None)
     want(c0 and c0.get("has_task"), "pid 0 应登记在跑任务")
+    want(c0 and c0.get("name_read") and c0.get("name") == "kthread_ymir",
+         "pid 0 的线程名应读出 kthread_ymir，实际 %r" % (c0 or {}).get("name"))
     want(c0 and c0.get("rsp_in_stack"), "pid 0 的 rsp 应落在登记栈内")
+
+    facts = json.load(open(facts_path))
+    vm = facts.get("vm_intervals") or {}
+    want(vm.get("available"), "vm_intervals 应可读：%s" % (vm.get("why") or ""))
+    vi = (vm.get("intervals") or [{}])[0]
+    want(vi.get("name_read") and vi.get("name") == "pcie0_ecam",
+         "VM 区间名应读出 pcie0_ecam，实际 %r" % vi.get("name"))
 
     stage4 = os.path.join(sd, "stage4.json")
     subprocess.run([sys.executable, os.path.join(self_dir, "stage_4.py"), facts_path,

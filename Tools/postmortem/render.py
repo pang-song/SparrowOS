@@ -102,6 +102,29 @@ def main(argv):
                         for k in note.get("kintervals", [])]))
         L.append("")
 
+    vm = facts.get("vm_intervals") or {}
+    if vm:
+        L.append("### 内核 VM 区间（kspace_vm_table，名字锚点）\n")
+        if not vm.get("available"):
+            L.append("不可读：%s\n" % (vm.get("why") or "未知"))
+        else:
+            rows = []
+            for v in vm.get("intervals") or []:
+                rows.append([
+                    "`%s`" % (v.get("name") if v.get("name_read") else "（无名）"),
+                    "0x%x" % v.get("vaddr", 0),
+                    "0x%x" % v.get("paddr", 0),
+                    fmt_bytes(v.get("bytes", 0)),
+                    "Y" if v.get("is_pinterval_alloced") else "N",
+                    "Y" if v.get("committed_full") else "N",
+                ])
+            L.append(table(["name", "vaddr", "paddr", "bytes", "palloc", "full"], rows))
+            if vm.get("truncated"):
+                L.append("\n> 截断：节点数达到上限，仅列出已读到的区间。")
+            L.append("\n> 区间名是内核 `kernel_vm_desc.interval_name` 指向的堆字符串；"
+                     "读不出名字时标 `（无名）`，不影响区间本身。\n")
+        L.append("")
+
     L.append("## 2. 镜像身份（stage 0 核心）\n")
     L.append(table(["指纹", "证什么", "值"], [
         ["build_id（note）", "是同一份文件", ident.get("note_build_id") or "（无）"],
@@ -169,6 +192,20 @@ def main(argv):
                          "；".join(s.get("reasons") or [])])
         L.append(table(["stage", "status", "gate", "理由"], rows))
         L.append("")
+        # stage 3 A 路：每核正在跑的 task（名字是内核堆字符串锚点）
+        s3 = stages.get(3)
+        cores = (s3 or {}).get("cores") or []
+        if cores:
+            L.append("### 每核在跑线程（stage 3 A 路）\n")
+            L.append(table(
+                ["pid", "task", "name", "stack", "rsp", "rip"],
+                [["%s" % c.get("pid"),
+                  ("0x%x" % c.get("task_va", 0)) if c.get("has_task") else "—",
+                  ("`%s`" % c.get("name")) if c.get("name_read") else "（无名）",
+                  ("0x%x/%s 页" % (c.get("stack_base", 0), c.get("stack_pages", 0))),
+                  "0x%x" % c.get("rsp", 0),
+                  "0x%x" % c.get("rip", 0)] for c in cores]))
+            L.append("")
 
     L.append("## 6. 结论（待填）\n")
     L.append("```")

@@ -44,6 +44,8 @@
 #include "arch/x86_64/abi/GS_complex.h"         // gs_complex_t / 硬件栈布局
 #include "Scheduler/task.h"                     // task（public 字段的布局）
 #include "Scheduler/sched_handoff.h"            // g_cpu_running[]
+#include "memory/AddresSpace.h"                 // kspace_vm_table / kernel_vm_desc
+#include "memory/memory_base.h"                 // vm_interval
 
 namespace {
 
@@ -733,11 +735,43 @@ bool is_canonical(uint64_t v)
     return top == 0 || top == 0x1FFFF;
 }
 
+/// 读内核 VA 上的 C 字符串（上限 cap 字节，含 NUL）。
+/// 只接受可见 ASCII；读不出 / 非 NUL 结尾 / 出现不可打印字节 → false。
+bool read_kstring(const Dump& d, const SparrowOS_note_struct_t& nd,
+                  uint64_t pdpt_pa, uint64_t va, std::string* out,
+                  uint32_t cap = 96)
+{
+    if (va == 0 || !is_canonical(va) || cap == 0) return false;
+    std::string s;
+    uint32_t done = 0;
+    while (done < cap) {
+        // read_va 要求整段可读；名字可能恰好贴在页尾，故按页内剩余长度切块，
+        // 绝不跨页请求（跨到未映射页会让整段读失败、把短名字也一起判死）。
+        const uint32_t in_page = 4096u - static_cast<uint32_t>((va + done) & 0xFFFu);
+        const uint32_t chunk = std::min<uint32_t>(cap - done, in_page);
+        std::vector<char> buf(chunk, 0);
+        if (!d.read_va(nd, pdpt_pa, va + done, buf.data(), buf.size())) return false;
+        for (uint32_t i = 0; i < chunk; ++i) {
+            const unsigned char c = static_cast<unsigned char>(buf[i]);
+            if (c == 0) {
+                *out = s;
+                return true;
+            }
+            if (c < 0x20 || c >= 0x7f) return false;
+            s.push_back(static_cast<char>(c));
+        }
+        done += chunk;
+    }
+    return false;   // 没有 NUL：不猜长度
+}
+
 struct CoreThread {
     uint32_t pid = 0;
     bool has_task = false;
     uint64_t task_va = 0;
     bool task_read = false;
+    std::string name;          ///< task::name 指向的堆字符串（人机共同锚点）
+    bool name_read = false;
     uint32_t belonged_pid = 0;
     uint32_t choose = 0;
     uint64_t stack_base = 0;
@@ -812,6 +846,11 @@ ThreadsFacts read_threads(const Dump& d, const SparrowOS_note_struct_t& nd,
                 c.choose = trd32(offsetof(task, choose));
                 c.stack_base = trd64(offsetof(task, priv_stack_base));
                 c.stack_pages = trd32(offsetof(task, priv_stack_pages));
+                uint64_t name_va = 0;
+                if (d.read_va(nd, pdpt_pa, tva + offsetof(task, name),
+                              &name_va, sizeof(name_va))) {
+                    c.name_read = read_kstring(d, nd, pdpt_pa, name_va, &c.name);
+                }
                 c.rip = trd64(ctx + TASK_RIP_OFF);
                 c.rsp = trd64(ctx + TASK_RSP_OFF);
                 c.cs = trd64(ctx + TASK_CS_OFF) & 0xFFFF;
@@ -843,6 +882,112 @@ ThreadsFacts read_threads(const Dump& d, const SparrowOS_note_struct_t& nd,
     }
     tf.available = true;
     return tf;
+}
+
+/* ── kspace_vm_table：区间名锚点（不拿它翻译，只给物理/虚拟区间贴名字） ──
+ *
+ * 树节点在堆里：必须走页表（read_va 会）。这里只读 RBTree 的 root 指针和
+ * Node{left,right,data} 的既有布局；Node 的成员全部公开，root 是 protected，
+ * 故用一个同源派生类只为了拿 root 在本对象里的字节偏移。
+ * 该偏移对 kspace_vm_table_t 同样成立：RBTree 是唯一基类、位于对象起始。
+ */
+struct VmTreeProbe : Ktemplats::RBTree<kernel_vm_desc, VM_desc_cmp> {
+    static uint64_t root_offset()
+    {
+        VmTreeProbe probe;
+        return static_cast<uint64_t>(reinterpret_cast<const char*>(&probe.root) -
+                                     reinterpret_cast<const char*>(&probe));
+    }
+};
+
+struct VmIntervalFact {
+    uint64_t vaddr = 0;
+    uint64_t paddr = 0;
+    uint64_t bytes = 0;
+    bool is_pinterval_alloced = false;
+    bool committed_full = false;
+    uint64_t name_va = 0;
+    bool name_read = false;
+    std::string name;
+};
+
+struct VmFacts {
+    bool available = false;
+    std::string why;
+    uint64_t table_va = 0;
+    uint64_t root_va = 0;
+    uint32_t node_count = 0;
+    bool truncated = false;
+    std::vector<VmIntervalFact> intervals;
+};
+
+VmFacts read_vm_intervals(const Dump& d, const SparrowOS_note_struct_t& nd,
+                          const ElfInfo& elf, uint64_t pdpt_pa)
+{
+    VmFacts vf;
+    auto it = elf.syms.find("kspace_vm_table");
+    if (it == elf.syms.end()) {
+        vf.why = "候选 elf 里找不到 kspace_vm_table";
+        return vf;
+    }
+    uint64_t table_va = 0;
+    if (!d.read_va(nd, pdpt_pa, it->second, &table_va, sizeof(table_va)) ||
+        table_va == 0) {
+        vf.why = "kspace_vm_table 指针为空 / 读不出来";
+        return vf;
+    }
+    vf.table_va = table_va;
+
+    uint64_t root_va = 0;
+    if (!d.read_va(nd, pdpt_pa, table_va + VmTreeProbe::root_offset(),
+                   &root_va, sizeof(root_va))) {
+        vf.why = "kspace_vm_table.root 读不出来";
+        return vf;
+    }
+    vf.root_va = root_va;
+
+    using VmNode = kspace_vm_table_t::Node;
+    constexpr uint32_t kMaxNodes = 8192;   // 防御：堆坏时的环 / 无界树
+
+    std::vector<uint64_t> todo;
+    if (root_va != 0) todo.push_back(root_va);
+    while (!todo.empty()) {
+        if (vf.node_count >= kMaxNodes) {
+            vf.truncated = true;
+            break;
+        }
+        const uint64_t node_va = todo.back();
+        todo.pop_back();
+        if (node_va == 0) continue;
+        ++vf.node_count;
+
+        uint64_t left = 0, right = 0;
+        d.read_va(nd, pdpt_pa, node_va + offsetof(VmNode, left), &left, sizeof(left));
+        d.read_va(nd, pdpt_pa, node_va + offsetof(VmNode, right), &right, sizeof(right));
+
+        kernel_vm_desc desc{};
+        if (d.read_va(nd, pdpt_pa, node_va + offsetof(VmNode, data),
+                      &desc, sizeof(desc))) {
+            VmIntervalFact f;
+            f.vaddr = desc.core_map.vbase();
+            f.paddr = desc.core_map.pbase();
+            f.bytes = desc.core_map.byte_cnt();
+            f.is_pinterval_alloced = desc.is_pinterval_alloced;
+            f.committed_full = desc.committed_full;
+            f.name_va = reinterpret_cast<uint64_t>(desc.interval_name);
+            f.name_read = read_kstring(d, nd, pdpt_pa, f.name_va, &f.name, 128);
+            vf.intervals.push_back(f);
+        }
+        if (left != 0) todo.push_back(left);
+        if (right != 0) todo.push_back(right);
+    }
+
+    std::sort(vf.intervals.begin(), vf.intervals.end(),
+              [](const VmIntervalFact& a, const VmIntervalFact& b) {
+                  return a.vaddr < b.vaddr;
+              });
+    vf.available = true;
+    return vf;
 }
 
 } // namespace
@@ -1152,6 +1297,18 @@ int main(int argc, char** argv)
         threads = read_threads(d, nd, elf, pdpt_pa);
     }
 
+    VmFacts vms;
+    if (!have_elf) {
+        vms.why = "未提供候选 kernel.elf：VM 区间树要符号地址";
+    } else if (!is_ours) {
+        vms.why = "不是 SparrowOS 转储";
+    } else if (!symbol_ok) {
+        vms.why = "镜像未验明（" + verdict +
+                  "）：按错 elf 的符号读 kspace_vm_table 只会得到错布局";
+    } else {
+        vms = read_vm_intervals(d, nd, elf, pdpt_pa);
+    }
+
     PtFacts pt;
     if (!have_elf) {
         pt.why = "未提供候选 kernel.elf：PT 黑匣子要符号地址";
@@ -1313,6 +1470,8 @@ int main(int argc, char** argv)
             j.kbool("has_task", c.has_task);
             j.ku64("task_va", c.task_va);
             j.kbool("task_read", c.task_read);
+            j.kbool("name_read", c.name_read);
+            if (c.name_read) j.kstr("name", c.name);
             j.ku64("belonged_pid", c.belonged_pid);
             j.ku64("choose", c.choose);
             j.ku64("stack_base", c.stack_base);
@@ -1326,6 +1485,32 @@ int main(int argc, char** argv)
             j.ku64("noncanon_in_stack", c.noncanon_in_stack);
             j.ku64("hw_stacks_va", c.hw_stacks_va);
             j.kbool("hw_stacks_read", c.hw_stacks_read);
+            j.close_obj();
+        }
+        j.close_arr();
+    }
+    j.close_obj();
+
+    j.kobj("vm_intervals");
+    j.kbool("available", vms.available);
+    if (!vms.available) {
+        j.kstr("why", vms.why);
+    } else {
+        j.ku64("table_va", vms.table_va);
+        j.ku64("root_va", vms.root_va);
+        j.ku64("node_count", vms.node_count);
+        j.kbool("truncated", vms.truncated);
+        j.karr("intervals");
+        for (const auto& v : vms.intervals) {
+            j.elem_obj();
+            j.ku64("vaddr", v.vaddr);
+            j.ku64("paddr", v.paddr);
+            j.ku64("bytes", v.bytes);
+            j.kbool("is_pinterval_alloced", v.is_pinterval_alloced);
+            j.kbool("committed_full", v.committed_full);
+            j.ku64("name_va", v.name_va);
+            j.kbool("name_read", v.name_read);
+            if (v.name_read) j.kstr("name", v.name);
             j.close_obj();
         }
         j.close_arr();
