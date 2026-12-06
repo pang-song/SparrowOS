@@ -77,6 +77,8 @@ namespace MEMMODULE_LOCATIONS{
         namespace allocate_results::FAIL_REASONS {
             constexpr uint16_t FAIL_REASON_CODE_ACQUIRE_SIZE_TO_BIG = 0x100;
             constexpr uint16_t FAIL_REASON_CODE_NO_AVALIABLE_BUDDY  = 0x101;
+            // 精确页分配专用：size == 0（无法换算成页数，也不该被上取整成 1 页）。
+            constexpr uint16_t FAIL_REASON_CODE_INVALID_SIZE        = 0x102;
         }
         namespace conanico_free_results::FAIL_REASONS {
             constexpr uint16_t FAIL_REASON_CODE_INVALID_PAGE_INDEX = 0x100;
@@ -203,6 +205,27 @@ public:
         uint8_t get_order();
         uint64_t get_pages_arr_base_idx() const { return pages_arr_base_idx; }
         KURD_t free_buddy_way(
+            phyaddr_t base,
+            uint64_t size
+        );
+        // ── 精确页分配 / 精确返还（BCB 层独立入口，FPA 尚未接线）──
+        // allocate_exact_pages:
+        //   size 按 4K 上取整得 N 页；按最小上界 order 找到候选块后，
+        //   沿需求边界分裂，只把头部 [0, N) 的极大二进制块占用，
+        //   尾部 [N, 2^order) 保持 FREE（不占用再返还）。
+        //   返回 N 页连续物理区基址；失败返回 0，result 填 FAIL/FATAL。
+        // free_exact_pages:
+        //   base/size 必须与 allocate_exact_pages 的实参一致（size 允许落在
+        //   同一个 4K 内，base 必须 4K 对齐），按同一组 (order, offset)
+        //   逐块 order_return。
+        //   与 allocate_buddy_way / free_buddy_way 的占用形态不兼容，
+        //   禁止交叉释放（前者整块 OCCUPIED，后者是 NONLEAF + 子块）。
+        phyaddr_t allocate_exact_pages(
+            uint64_t size,
+            KURD_t& result,
+            uint8_t align_log2 = 0
+        );
+        KURD_t free_exact_pages(
             phyaddr_t base,
             uint64_t size
         );
