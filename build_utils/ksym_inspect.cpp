@@ -133,6 +133,12 @@ ksym_view load(const std::string& path) {
     require(v.h->name_blob_off <= v.buf.size() &&
                 v.h->name_blob_size <= v.buf.size() - v.h->name_blob_off,
             "name_blob 越界");
+    require(v.h->build_id_off <= v.buf.size() &&
+                v.h->build_id_size <= v.buf.size() - v.h->build_id_off,
+            "build_id 越界");
+    require((v.h->build_id_size != 0) == (v.h->build_id_type != KSYM_BUILD_ID_NONE),
+            "build_id_type 与 build_id_size 不自洽（有 id 却没 type，或反之）");
+    require(v.h->reserved0 == 0, "head.reserved0 非 0");
 
     v.entries = reinterpret_cast<const main_table_entry_t*>(v.buf.data() + v.h->symbol_table_off);
     v.name_offsets = reinterpret_cast<const uint64_t*>(v.buf.data() + v.h->name_offsets_off);
@@ -153,13 +159,15 @@ void print_regions(const ksym_view& v) {
     const ksym_file_head_t& h = *v.h;
     const uint64_t n = h.symbol_count;
     const uint64_t u = h.unique_name_count;
-    const region regions[] = {
+    std::vector<region> regions = {
         {"header",        0,                    KSYM_FILE_HEAD_BYTES,      0, 0},
         {"symbol_table",  h.symbol_table_off,   n * KSYM_MAIN_ENTRY_BYTES, n, KSYM_MAIN_ENTRY_BYTES},
         {"name_offsets",  h.name_offsets_off,   u * sizeof(uint64_t),      u, sizeof(uint64_t)},
         {"name_order",    h.name_order_off,     n * sizeof(uint64_t),      n, sizeof(uint64_t)},
         {"name_blob",     h.name_blob_off,      h.name_blob_size,          0, 0},
     };
+    if (h.build_id_size != 0)
+        regions.push_back({"build_id", h.build_id_off, h.build_id_size, 0, 0});
     std::cout << "\n区间布局（相对文件头偏移；elem=元素字节数，0 表示字节区）\n";
     std::printf("  %-14s %10s %10s %12s %10s %12s\n",
                 "区间", "off", "end", "bytes", "count", "elem");
@@ -259,7 +267,13 @@ void self_check(const ksym_view& v) {
               << "  · 唯一名 " << u << " 个全部 NUL 结尾且严格字典序上升\n"
               << "  · name_order 是 0.." << (n - 1) << " 的排列，键序 = (name_id, vaddr, 主表下标)\n"
               << "  · 无符号大小(st_size==0)的条目: " << zero_size << "（0 表示大小未知，不是零长度）\n"
-              << "  · 地址为 0 的条目: " << zero_addr << "（绝对符号，不在任何段内）\n";
+              << "  · 地址为 0 的条目: " << zero_addr << "（绝对符号，不在任何段内）\n"
+              << "  · build-id: "
+              << (v.h->build_id_size == 0
+                      ? "无（该文件不绑定具体镜像）"
+                      : std::to_string(v.h->build_id_size) + " B，type=" +
+                            std::to_string(v.h->build_id_type))
+              << "\n";
 }
 
 void print_stats(const ksym_view& v) {
@@ -420,6 +434,15 @@ int main(int argc, char* argv[]) {
         std::printf("unique names: %llu 个（name_blob %llu B）\n",
                     (unsigned long long)h.unique_name_count,
                     (unsigned long long)h.name_blob_size);
+        std::cout << "build id    : ";
+        if (h.build_id_size == 0) {
+            std::cout << "(无；生成的源 ELF 没有 build-id)\n";
+        } else {
+            for (uint64_t i = 0; i < h.build_id_size; ++i)
+                std::printf("%02x", v.buf[h.build_id_off + i]);
+            std::printf("（type=%u，%llu B）\n", h.build_id_type,
+                        (unsigned long long)h.build_id_size);
+        }
 
         print_regions(v);
         self_check(v);

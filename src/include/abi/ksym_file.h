@@ -8,11 +8,22 @@
 // 直接得到对应数组/区间。所有数组偏移按 8 字节对齐；名字区间按字节对齐。
 //
 // 字节序：x86_64 小端；magic 按内存字节序读作 "KSYM"。
+//
+// 版本沿革：
+//   v1 — 初版：header 72 B，四张表 + name_blob。
+//   v2 — header 96 B，增加 GNU build-id（type/off/size），把符号文件绑定到
+//        具体镜像；没有 build-id 的 ELF 记为 size=0，不伪造身份。
 #define KSYM_FILE_MAGIC        0x4D59534Bu   // 'K' 'S' 'Y' 'M'（小端）
-#define KSYM_FILE_VERSION      1u
-#define KSYM_FILE_HEAD_BYTES   72u
+#define KSYM_FILE_VERSION      2u
+#define KSYM_FILE_HEAD_BYTES   96u
 #define KSYM_MAIN_ENTRY_BYTES  24u
 #define KSYM_TABLE_ALIGN       8u
+
+// build_id_type 取值：与 ELF note 的 n_type 同义；0 表示该 ELF 没有 build-id。
+#ifndef NT_GNU_BUILD_ID
+#define NT_GNU_BUILD_ID        3
+#endif
+#define KSYM_BUILD_ID_NONE     0u
 
 struct ksym_file_head_t {
     uint32_t magic;
@@ -41,6 +52,15 @@ struct ksym_file_head_t {
     // name_blob 的起始位置与字节数（含每个名字末尾的 '\0'）。
     uint64_t name_blob_off;
     uint64_t name_blob_size;
+
+    // 源 ELF 的 build-id（原样搬运 ELF note 的 desc，不截断、不重算）。
+    // type = ELF note 的 n_type（NT_GNU_BUILD_ID = 3）；无 build-id 时
+    // type = 0、size = 0。消费方应与运行中镜像的自己的 build-id 比对，
+    // 不一致就拒绝使用这张符号表。
+    uint32_t build_id_type;
+    uint32_t reserved0;       // 必须写 0
+    uint64_t build_id_off;    // 相对文件头偏移；按字节对齐
+    uint64_t build_id_size;   // 字节数；0 = 无 build-id
 
     // 整个文件的字节数（含文件头、所有表与对齐填充）。
     uint64_t file_size;
@@ -115,7 +135,11 @@ static_assert(offsetof(ksym_file_head_t, name_offsets_off)     == 32, "head.name
 static_assert(offsetof(ksym_file_head_t, name_order_off)       == 40, "head.name_order_off");
 static_assert(offsetof(ksym_file_head_t, name_blob_off)        == 48, "head.name_blob_off");
 static_assert(offsetof(ksym_file_head_t, name_blob_size)       == 56, "head.name_blob_size");
-static_assert(offsetof(ksym_file_head_t, file_size)            == 64, "head.file_size");
+static_assert(offsetof(ksym_file_head_t, build_id_type)        == 64, "head.build_id_type");
+static_assert(offsetof(ksym_file_head_t, reserved0)            == 68, "head.reserved0");
+static_assert(offsetof(ksym_file_head_t, build_id_off)         == 72, "head.build_id_off");
+static_assert(offsetof(ksym_file_head_t, build_id_size)        == 80, "head.build_id_size");
+static_assert(offsetof(ksym_file_head_t, file_size)            == 88, "head.file_size");
 
 static_assert(offsetof(main_table_entry_t, entry_vaddr)       == 0,  "entry.entry_vaddr");
 static_assert(offsetof(main_table_entry_t, name_id)           == 8,  "entry.name_id");

@@ -18,7 +18,9 @@
 //   · 丢弃 SHN_UNDEF（无地址）、STT_FILE / STT_SECTION（无名字语义）、
 //     SHN_COMMON（st_value 是对齐量，不是地址）；
 //   · 保留 STT_NOTYPE 的链接器符号（text_begin / text_end 之类），它们是
-//     地址空间的观察锚点。
+//     地址空间的观察锚点；
+//   · build-id 从 ELF note 原样搬运（NT_GNU_BUILD_ID），把符号表绑定到具体
+//     镜像；源 ELF 没有 build-id 时记 type=0/size=0，不伪造身份。
 //
 // 写完后自动回读校验（magic/尺寸/顺序/索引是排列），校验失败返回非 0。
 
@@ -184,6 +186,40 @@ std::vector<sym_rec> parse_elf(const std::vector<uint8_t>& img, parse_stat& st) 
     return out;
 }
 
+// 从 SHT_NOTE 段里原样取出 NT_GNU_BUILD_ID 的 desc（链接器算出的字节）。
+// 没有就返回空，绝不拿文件 sha 冒充。多个 note 段时取第一个命中的。
+std::vector<uint8_t> extract_build_id(const std::vector<uint8_t>& img) {
+    const Elf64_Ehdr* eh = at<Elf64_Ehdr>(img, 0);
+    const Elf64_Shdr* sh = at<Elf64_Shdr>(img, eh->e_shoff);
+    const uint64_t shnum = eh->e_shnum ? eh->e_shnum : sh[0].sh_size;
+    at<Elf64_Shdr>(img, eh->e_shoff, shnum);
+
+    for (uint64_t i = 0; i < shnum; ++i) {
+        if (sh[i].sh_type != SHT_NOTE) continue;
+        const uint8_t* base = at<uint8_t>(img, sh[i].sh_offset, sh[i].sh_size);
+        uint64_t pos = 0;
+        while (sh[i].sh_size - pos >= 12) {
+            uint32_t namesz = 0, descsz = 0, ntype = 0;
+            std::memcpy(&namesz, base + pos, 4);
+            std::memcpy(&descsz, base + pos + 4, 4);
+            std::memcpy(&ntype, base + pos + 8, 4);
+            pos += 12;
+            const uint64_t name_pad = (static_cast<uint64_t>(namesz) + 3) & ~3ull;
+            const uint64_t desc_pad = (static_cast<uint64_t>(descsz) + 3) & ~3ull;
+            if (name_pad > sh[i].sh_size - pos) break;
+            const char* name = reinterpret_cast<const char*>(base + pos);
+            pos += name_pad;
+            if (desc_pad > sh[i].sh_size - pos) break;
+            if (ntype == NT_GNU_BUILD_ID && namesz == 4 &&
+                std::memcmp(name, "GNU", 4) == 0) {
+                return std::vector<uint8_t>(base + pos, base + pos + descsz);
+            }
+            pos += desc_pad;
+        }
+    }
+    return {};
+}
+
 // 主表顺序：地址升序；同地址用名字/大小/类型/可见性定序，保证可复现。
 bool main_less(const sym_rec& a, const sym_rec& b) {
     if (a.vaddr != b.vaddr) return a.vaddr < b.vaddr;
@@ -199,7 +235,8 @@ bool main_less(const sym_rec& a, const sym_rec& b) {
 uint64_t align_up8(uint64_t v) { return (v + KSYM_TABLE_ALIGN - 1) & ~(uint64_t)(KSYM_TABLE_ALIGN - 1); }
 
 // 把已排序的记录编码成文件字节流。
-std::vector<uint8_t> encode(std::vector<sym_rec>& recs, uint64_t& unique_count) {
+std::vector<uint8_t> encode(std::vector<sym_rec>& recs, const std::vector<uint8_t>& build_id,
+                           uint64_t& unique_count) {
     std::sort(recs.begin(), recs.end(), main_less);
     const uint64_t n = recs.size();
 
@@ -245,7 +282,7 @@ std::vector<uint8_t> encode(std::vector<sym_rec>& recs, uint64_t& unique_count) 
         return a < b;
     });
 
-    // 布局：header | 主表 | name_offsets | name_order | name_blob | padding
+    // 布局：header | 主表 | name_offsets | name_order | name_blob | build_id
     ksym_file_head_t h{};
     uint64_t off = KSYM_FILE_HEAD_BYTES;
     h.symbol_table_off = off;
@@ -256,6 +293,8 @@ std::vector<uint8_t> encode(std::vector<sym_rec>& recs, uint64_t& unique_count) 
     off = align_up8(off + n * sizeof(uint64_t));
     h.name_blob_off = off;
     off += blob.size();
+    h.build_id_off = align_up8(off);
+    off = h.build_id_off + build_id.size();
     h.file_size = align_up8(off);
 
     h.magic = KSYM_FILE_MAGIC;
@@ -264,6 +303,8 @@ std::vector<uint8_t> encode(std::vector<sym_rec>& recs, uint64_t& unique_count) 
     h.symbol_count = n;
     h.unique_name_count = u;
     h.name_blob_size = blob.size();
+    h.build_id_type = build_id.empty() ? KSYM_BUILD_ID_NONE : NT_GNU_BUILD_ID;
+    h.build_id_size = build_id.size();
 
     std::vector<uint8_t> out(static_cast<size_t>(h.file_size), 0);
     std::memcpy(out.data(), &h, sizeof(h));
@@ -284,6 +325,8 @@ std::vector<uint8_t> encode(std::vector<sym_rec>& recs, uint64_t& unique_count) 
     std::memcpy(out.data() + h.name_order_off, order.data(),
                 order.size() * sizeof(uint64_t));
     std::memcpy(out.data() + h.name_blob_off, blob.data(), blob.size());
+    if (!build_id.empty())
+        std::memcpy(out.data() + h.build_id_off, build_id.data(), build_id.size());
     return out;
 }
 
@@ -311,6 +354,15 @@ void verify(const std::string& path) {
         fail("校验: name_order 越界或未对齐");
     if (h->name_blob_off > buf.size() || h->name_blob_size > buf.size() - h->name_blob_off)
         fail("校验: name_blob 越界");
+    if (h->build_id_size != 0) {
+        if (h->build_id_type == KSYM_BUILD_ID_NONE) fail("校验: 有 build-id 但 type 为 0");
+        if (h->build_id_off > buf.size() || h->build_id_size > buf.size() - h->build_id_off)
+            fail("校验: build_id 越界");
+        if (h->build_id_off < h->name_blob_off + h->name_blob_size)
+            fail("校验: build_id 与 name_blob 重叠");
+    } else if (h->build_id_type != KSYM_BUILD_ID_NONE) {
+        fail("校验: build_id_size 为 0 但 type 非 0");
+    }
 
     const auto* e = reinterpret_cast<const main_table_entry_t*>(buf.data() + h->symbol_table_off);
     const auto* noff = reinterpret_cast<const uint64_t*>(buf.data() + h->name_offsets_off);
@@ -395,11 +447,13 @@ int main(int argc, char* argv[]) {
 
     try {
         parse_stat st;
-        std::vector<sym_rec> recs = parse_elf(read_file(input), st);
+        const std::vector<uint8_t> img = read_file(input);
+        std::vector<sym_rec> recs = parse_elf(img, st);
         if (recs.empty()) fail("输入 ELF 没有可收录的符号");
+        const std::vector<uint8_t> build_id = extract_build_id(img);
 
         uint64_t unique_count = 0;
-        const std::vector<uint8_t> out = encode(recs, unique_count);
+        const std::vector<uint8_t> out = encode(recs, build_id, unique_count);
         write_file(output, out);
         verify(output);
 
@@ -413,7 +467,14 @@ int main(int argc, char* argv[]) {
                   << "  丢弃 无名条目   : " << st.noname << "\n"
                   << "  收录            : " << st.kept << "\n"
                   << "唯一名       : " << unique_count << "\n"
-                  << "文件大小     : " << out.size() << " B (" << (out.size() / 1024.0 / 1024.0)
+                  << "build-id     : ";
+        if (build_id.empty()) {
+            std::cout << "(无；该 ELF 未链接 --build-id)\n";
+        } else {
+            for (uint8_t c : build_id) std::printf("%02x", c);
+            std::cout << "（type=" << NT_GNU_BUILD_ID << "，" << build_id.size() << " B）\n";
+        }
+        std::cout << "文件大小     : " << out.size() << " B (" << (out.size() / 1024.0 / 1024.0)
                   << " MiB)，回读校验通过\n";
         if (st.size_clamped != 0)
             std::cout << "警告         : " << st.size_clamped
