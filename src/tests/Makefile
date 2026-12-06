@@ -12,19 +12,6 @@ LDFLAGS = -lpthread
 ../utils/%.o: ../utils/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-# Shared objects
-SHARED_OBJS = ../memory/mixed_bitmap.o \
-              ../os_error_definitions.o \
-              ../utils/lock.o ../utils/bitmap.o ../utils/util.o \
-              ../utils/os_utils_portable_min.o \
-              bsp_kout_stub.o \
-              panic_stub.o
-
-# BCB_test
-BCB_OBJS = BCB_test.o ../memory/FreePagesAllocator_BCB.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o ../utils/BCB_fnd_ScanFirst.o ../utils/BCB_fnd_V5.o $(SHARED_OBJS)
-BCB_test: $(BCB_OBJS)
-	$(CXX) -o $@ $(BCB_OBJS) $(LDFLAGS)
-
 # test_kpoolmemmgr
 #   注意：这里曾经引用 `kpoolmemmgr_HCBv3.cpp`，文件改名成 HCBv2 之后本目标就
 #   一直编不过 —— 套件在树里"看着有覆盖"，实际从没跑过（2026-11-08 发现）。
@@ -43,47 +30,17 @@ run_kpool_suite: test_kpoolmemmgr.x
 
 .PHONY: run_kpool_suite
 
-# BCB_foundation_test
-FND_OBJS = BCB_foundation_test.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o $(SHARED_OBJS)
-BCB_foundation_test: $(FND_OBJS)
-	$(CXX) -o $@ $(FND_OBJS) $(LDFLAGS)
-
 # BCB_16g_stress — 16 GiB / order-22 单 BCB 压测
 #   一 BCB = 2^22 页；buddy_way 与 exact_pages 两族流量各占一半（调度表精确 50/50
 #   后洗牌），水位 78%~82%、硬上限 86%，水位以上按随机顺序 alloc/free 循环。
 #   每 250k op 交叉核对 free_bytes + btree_validation，影子页表逐页查重叠。
 BCB16_OBJS = BCB_16g_stress.o BCB_16g_stress_stubs.o \
              ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
-             ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o \
-             ../utils/BCB_fnd_ScanFirst.o ../utils/BCB_fnd_V5.o \
+             ../utils/BCB_fnd_V5.o \
              ../utils/os_utils_portable_min.o ../os_error_definitions.o
 BCB_16g_stress: CXXFLAGS += -std=c++23
 BCB_16g_stress: $(BCB16_OBJS)
 	$(CXX) -o $@ $(BCB16_OBJS) $(LDFLAGS)
-
-# BCB_juvenile_test — 幼年/成年态 + 成年仪式
-# 测试自身用 -O0 保证源码行级断点精确（库对象仍 -O2）
-BCB_juvenile_test.o: BCB_juvenile_test.cpp
-	$(CXX) $(BASE_FLAGS) -O0 -Wno-unused-variable -c -o $@ $<
-JUV_OBJS = BCB_juvenile_test.o ../utils/BuddyControlBlock_foundation.o ../utils/BCB_fnd_DeepFirst.o $(SHARED_OBJS)
-BCB_juvenile_test: $(JUV_OBJS)
-	$(CXX) -o $@ $(JUV_OBJS) $(LDFLAGS)
-
-# init_bcb_juvenile_test — plan_and_setup 切分效果（test_set JSON 驱动）
-../init/init_bcb_juvenile.o: ../init/init_bcb_juvenile.cpp
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
-../../user_utils/json_configs_prase.o: ../../user_utils/json_configs_prase.cpp
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
-init_bcb_juvenile_test.o: init_bcb_juvenile_test.cpp
-	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-IBJ_OBJS = init_bcb_juvenile_test.o ../init/init_bcb_juvenile.o ../../user_utils/json_configs_prase.o
-init_bcb_juvenile_test: $(IBJ_OBJS)
-	$(CXX) -o $@ $(IBJ_OBJS) $(LDFLAGS)
-
-# benchmark_triple — 三路对比
-BENCH_OBJS = benchmark_triple.o ../utils/BuddyControlBlock_foundation.o $(SHARED_OBJS)
-benchmark_triple: $(BENCH_OBJS)
-	$(CXX) -o $@ $(BENCH_OBJS) $(LDFLAGS)
 
 # printk_ring_test — printk 宿主验收（file sink + mmap 环，freestanding 风味）
 printk_ring_test.o: printk_ring_test.cpp
@@ -153,19 +110,16 @@ init_asset_registry_test: $(IAR_OBJS)
 	$(CXX) -o $@ $(IAR_OBJS) $(LDFLAGS)
 
 clean:
-	rm -f BCB_test BCB_foundation_test BCB_juvenile_test benchmark_triple test_kpoolmemmgr.x
+	rm -f test_kpoolmemmgr.x
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
-	rm -f init_bcb_juvenile_test
 	rm -f init_asset_registry_test
-	rm -f BCB_test.o BCB_foundation_test.o BCB_juvenile_test.o benchmark_triple.o
-	rm -f init_bcb_juvenile_test.o ../init/init_bcb_juvenile.o ../../user_utils/json_configs_prase.o
 	rm -f init_asset_registry_test.o ../init/init_asset_registry.o
 	rm -f gpt_volume_host_test
-	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/mixed_bitmap.o
+	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o ../utils/BCB_fnd_V5.o
 	rm -f ../memory/kpoolmemmgr_HCBv3.o ../memory/kpoolmemmgr.o
 	rm -f ../os_error_definitions.o ../utils/lock.o ../utils/bitmap.o
-	rm -f ../utils/util.o ../utils/BuddyControlBlock_foundation.o
-	rm -f bsp_kout_stub.o panic_stub.o
+	rm -f ../utils/util.o ../utils/os_utils_portable_min.o
+	rm -f panic_stub.o
 	rm -f test_kpoolmemmgr/test_main.o
 	rm -f printk_ring_test printk_ring_test.o ../utils/printk.o
 	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../utils/vprintkv2.o

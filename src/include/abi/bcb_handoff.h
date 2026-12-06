@@ -6,7 +6,7 @@
 //
 // 这是两个世界唯一的字节级契约（KURD-free，两世界都 include）：
 //   - init.elf 用独立的纯幼年 BCB 分配器产出此描述数组 + 穿越位图
-//   - kernel.elf 用 BuddyControlBlock_foundation 收养（init_from_leaves）
+//   - kernel.elf 用 BCB_fnd_V5 收养（inherit_init + fold_up_from_leaves）
 //     并按自己的节奏执行成年仪式（fold_up_from_leaves）
 //
 // 位图布局（V5，每 BCB 全布局 2·2^N bits）：
@@ -43,7 +43,7 @@ struct bcb_desc_t {
 struct bcb_desc_v2_t {
     uint64_t bcb_district_descriptor;   // [0:5]是order[6:11]目前保留，[12:63]是描述物理基址的[12:63],
     // 位图区基址，双世界语义：
-    //   init.elf 侧（源 desc，init_bcb_juvenile 产出）：绝对物理基址（UEFI 恒等映射下即访问地址）
+    //   init.elf 侧（源 desc，init 侧生产者产出）：绝对物理基址（UEFI 恒等映射下即访问地址）
     //   packet 内（info_fill 序列化）：重定位为相对 fpa_bitmaps 位图池基址的偏移
     //   kernel 侧：bitmap_va = fpa_bitmaps.vbase() + offset
     uint64_t bitmap_region_base_pa;       // 该 BCB 全布局位图区的位图池内偏移（packet 内语义）

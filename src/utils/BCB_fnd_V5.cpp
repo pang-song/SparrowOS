@@ -17,7 +17,7 @@
 
 namespace {
 
-// 与 BCB_fnd_DeepFirst.cpp 的 KURD 字段保持一致（module/location/event）
+// 与 BCB 错误树既有 KURD 字段保持一致（module/location/event）
 constexpr uint8_t  LOC            = 1;   // LOCATION_CODE_BCB_FOUNDATION
 constexpr uint8_t  EV_FIND        = 1;
 constexpr uint8_t  EV_SPLIT       = 2;

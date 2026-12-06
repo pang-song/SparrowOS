@@ -12,7 +12,6 @@ set(MEMORY_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/FreePagesAllocator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/FreePagesAllocator_BCB.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/FreePagesAllocator_BCB_exact.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/mixed_bitmap.cpp
 )
 
 add_library(Mem_module OBJECT ${MEMORY_SOURCE})

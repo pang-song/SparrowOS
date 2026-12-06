@@ -233,9 +233,6 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:ravenfs_module>
     $<TARGET_OBJECTS:rfs_kshell_module>
     src/arch/x86_64/boot/mem_init.cpp
-    src/utils/BuddyControlBlock_foundation.cpp
-    src/utils/BCB_fnd_DeepFirst.cpp 
-    src/utils/BCB_fnd_ScanFirst.cpp
     src/utils/BCB_fnd_V5.cpp
 )
 

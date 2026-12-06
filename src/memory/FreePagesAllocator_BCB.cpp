@@ -7,10 +7,10 @@
 #include "abi/src_loc.h"
 
 // ════════════════════════════════════════════════════════════════
-// BCB_v4 移植: BuddyControlBlock_foundation 适配
-//   - 移除 mixed_bitmap_v2, 使用 v4 底座 (3×2^N bits, 4-state nodes)
-//   - BCB 层缓存: 单 hint/order（last_free_hint），用 is_free 低成本验证
-//   - 底座负责树操作: find_candidate + split + order_occupy_try + order_return
+// BCB v5: BCB_fnd_V5 适配
+//   - 1-bit 堆编码位图 (2·2^N bits)，单层扫描 + next-fit 游标
+//   - BCB 层缓存: 单 hint/order，用 is_free 低成本验证
+//   - 底座负责块操作: find_candidate + split + order_occupy_try + order_return
 // ════════════════════════════════════════════════════════════════
 
 // ================================================================
