@@ -298,7 +298,7 @@ static void init_readonly_view()
             .npages = (sizeof(text_input_ring) + 0xFFF) >> 12,
             .access = KspacePageTable::PG_R
         };
-        vaddr_t vbase = Kspace_pinterval_alloc_and_map(view, &kurd);
+        vaddr_t vbase = Kspace_pinterval_alloc_and_map(view, &kurd, "i8042_text_view");
         if (vbase != 0 && success_all_kurd(kurd)) {
             text_input_ring_readonly_view = (const text_input_event*)vbase;
         }

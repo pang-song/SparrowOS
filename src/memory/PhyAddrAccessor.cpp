@@ -99,7 +99,7 @@ vaddr_t PhyAddrAccessor::resolve_addr(phyaddr_t addr)
             .access = KSPACE_RW_UC_ACCESS,
         };
         KURD_t kurd;
-        vaddr_t vbase = Kspace_pinterval_alloc_and_map(new_interval, &kurd);
+        vaddr_t vbase = Kspace_pinterval_alloc_and_map(new_interval, &kurd, "phyaddr_accessor");
         if (vbase == 0 || error_kurd(kurd)) [[unlikely]]
             return 0;
 

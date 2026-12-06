@@ -36,7 +36,8 @@ static void fpa_wrapped_pgs_vfree(void* addr, uint64_t pages)
 static void* fpa_wrapped_pgs_valloc(KURD_t* kurd, uint64_t pages, page_state_t state, uint8_t align_log2)
 {
 #ifdef KERNEL_MODE
-    return __wrapped_pgs_valloc(kurd, pages, state, align_log2);
+    return __wrapped_pgs_valloc(kurd, pages, state, align_log2,
+                                "fpa_wrapped_pgs_valloc");
 #endif
 #ifdef USER_MODE
     (void)state;

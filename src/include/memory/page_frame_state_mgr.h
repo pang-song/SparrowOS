@@ -113,7 +113,9 @@ public:
 // ── 页级分配包装（迁移期保留于此；后续可归 FPA / out_surfaces）──
 extern "C" {
     void* __wrapped_pgs_valloc(KURD_t* kurd_out, uint64_t _4kbpgscount,
-                               page_state_t TYPE, uint8_t alignment_log2);
+                               page_state_t TYPE, uint8_t alignment_log2,
+                               const char* interval_name);
     KURD_t __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount);
-    vaddr_t stack_alloc(KURD_t* kurd_out, uint64_t _4kbpgscount);
+    vaddr_t stack_alloc(KURD_t* kurd_out, uint64_t _4kbpgscount,
+                        const char* interval_name);
 }

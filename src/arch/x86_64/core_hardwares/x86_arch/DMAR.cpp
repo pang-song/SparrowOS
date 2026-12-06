@@ -219,7 +219,7 @@ dmar::driver::driver(acpi::DRHD_table *drhd)
     regs_interval.vpn = 0;
 
     KURD_t kurd;
-    vaddr_t regs_vaddr = Kspace_pinterval_alloc_and_map(regs_interval, &kurd);
+    vaddr_t regs_vaddr = Kspace_pinterval_alloc_and_map(regs_interval, &kurd, "dmar_regs");
     regs = reinterpret_cast<head_regs*>(regs_vaddr);
     regs_interval.vpn = regs_vaddr >> 12;
 

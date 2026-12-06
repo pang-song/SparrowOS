@@ -404,8 +404,8 @@ extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak);//返回�
 extern "C" void utlb_invalidate_ipis(uspace_tlb_shutdown_infopak* pak);
 extern spinlock_cpp_t kspace_pagetable_modify_lock;//此锁的用途在于保证“修改vm区间红黑树+修改页表结构”的原子性
 extern "C" int userspace_compatible_phymem_direct_map_enable();
-extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* kurd);
-extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval);
+extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* kurd, const char* interval_name);
+extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval, const char* interval_name);
 extern "C" KURD_t Kspace_phyaddr_direct_unmap(vm_interval interval);
 extern "C" KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t* pak);
 extern "C" int userspace_compatible_phymem_direct_map_disable();

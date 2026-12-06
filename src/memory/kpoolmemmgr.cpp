@@ -119,7 +119,8 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
         KURD_t kurd;
         HCB_ARRAY = (HCB_v2*)__wrapped_pgs_valloc(&kurd,
             alignup_and_shift_right(sizeof(HCB_v2) * hcb_count, 12),
-            page_state_t::kernel_pinned, 12);
+            page_state_t::kernel_pinned, 12,
+            "kpool_hcb_array");
         if(error_kurd(kurd))
             return kurd;
     }

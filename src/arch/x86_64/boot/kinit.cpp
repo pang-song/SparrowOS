@@ -206,7 +206,8 @@ extern "C" void kernel_start()
     size_t sched_pages = (sched_bytes + 4095) / 4096;
     KURD_t alloc_kurd;
     global_schedulers = (per_processor_scheduler*)__wrapped_pgs_valloc(
-        &alloc_kurd, sched_pages, page_state_t::kernel_pinned, 12);
+        &alloc_kurd, sched_pages, page_state_t::kernel_pinned, 12,
+        "global_schedulers");
     if (!global_schedulers || error_kurd(alloc_kurd)) {
         init_printk("[FATAL] global_schedulers alloc failed kurd=0x%lx",
                     (unsigned long)kurd_get_raw(alloc_kurd));

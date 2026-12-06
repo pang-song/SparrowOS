@@ -168,7 +168,7 @@ extern "C" int userspace_compatible_phymem_direct_map_disable()
 #endif
 }
 
-extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval)
+extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval, const char* interval_name)
 {
     using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
     KURD_t success = out_surfaces_default_success();
@@ -184,7 +184,7 @@ extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval)
     interrupt_guard g;
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
-    if (!kspace_vm_table->insert(true, true, interval, "kdirect_map")) {
+    if (!kspace_vm_table->insert(true, true, interval, interval_name)) {
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         return fail;
     }
@@ -196,7 +196,7 @@ extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval)
     return success;
 }
 
-extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* kurd)
+extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* kurd, const char* interval_name)
 {
     using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
     KURD_t success = out_surfaces_default_success();
@@ -228,7 +228,7 @@ extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* 
         .npages = interval.npages,
         .access = interval.access,
     };
-    if (!kspace_vm_table->insert(true, true, mapped, "kpinterval")) {
+    if (!kspace_vm_table->insert(true, true, mapped, interval_name)) {
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         *kurd = fail;
         return 0;
@@ -471,10 +471,11 @@ KURD_t pgtable_page_free(phyaddr_t base)
 #endif
 }
 
-void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t TYPE, uint8_t alignment_log2) {
+void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t TYPE, uint8_t alignment_log2, const char* interval_name) {
 #ifdef USER_MODE
     (void)TYPE;
     (void)alignment_log2;
+    (void)interval_name;
     if (kurd_out == nullptr || _4kbpgscount == 0) {
         if (kurd_out) {
             *kurd_out = KURD_t(result_code::FAIL,
@@ -546,7 +547,7 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
         .npages = _4kbpgscount,
         .access = KspacePageTable::PG_RW,
     };
-    if (!kspace_vm_table->insert(true, true, interval, "pgs_valloc")) {
+    if (!kspace_vm_table->insert(true, true, interval, interval_name)) {
         (void)FreePagesAllocator::free(result, _4kbpgscount * 0x1000);
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         *kurd_out = fail;
@@ -564,9 +565,10 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
 //   [base - 4K, base)                    — guard page（未映射，#PF not-present）
 //   [base, base + 4K * _4kbpgscount)     — 可用栈空间（RSP 向下增长到 base）
 //   base + 4K * _4kbpgscount - 64        — 初始 RSP
-vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount)
+vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount, const char* interval_name)
 {
 #ifdef USER_MODE
+    (void)interval_name;
     if (kurd_out == nullptr || _4kbpgscount == 0) {
         if (kurd_out) {
             *kurd_out = KURD_t(result_code::FAIL,
@@ -663,7 +665,7 @@ vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount)
         .npages = total_virt_pages,
         .access = KspacePageTable::PG_RW,
     };
-    if (!kspace_vm_table->insert(true, true, ledger_interval, "kstack")) {
+    if (!kspace_vm_table->insert(true, true, ledger_interval, interval_name)) {
         (void)FreePagesAllocator::free(phys_base, _4kbpgscount * 0x1000);
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         *kurd_out = fail;

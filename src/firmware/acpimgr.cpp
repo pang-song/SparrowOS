@@ -36,7 +36,7 @@ int acpimgr_t::Init(phyaddr_t xsdt_pa)
         .access = {1,1,0,0,1,WB}     // kernel, RW, no X
     };
     KURD_t kurd;
-    acpi_seg_vbase = Kspace_pinterval_alloc_and_map(acpi_iv, &kurd);
+    acpi_seg_vbase = Kspace_pinterval_alloc_and_map(acpi_iv, &kurd, "acpi_tables");
     if (acpi_seg_vbase == 0 || error_kurd(kurd)) {
         init_printk("[ACPI] Kspace_pinterval_alloc_and_map failed");
         return -1;

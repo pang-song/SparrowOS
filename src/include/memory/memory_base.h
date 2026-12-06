@@ -328,6 +328,36 @@ struct kernel_vm_desc{
     // kernel_panic 时刻转储时更容易有人机讨论焦点。允许为空；后续单独维护。
     const char* interval_name;
 };
+
+// 生成 "<prefix><十进制 id>" 形式的区间名（供 stack/commit 栈等按 tid/CPU 命名）。
+// out 至少 64 字节；超长截断并保证 NUL 结尾。返回写入长度（不含 NUL）。
+inline uint32_t interval_name_with_id(char* out, uint32_t cap,
+                                      const char* prefix, uint64_t id)
+{
+    if (out == nullptr || cap == 0) return 0;
+    uint32_t n = 0;
+    if (prefix) {
+        while (prefix[n] && n + 1 < cap) {
+            out[n] = prefix[n];
+            ++n;
+        }
+    }
+    char digits[20];
+    uint32_t d = 0;
+    if (id == 0) {
+        digits[d++] = '0';
+    } else {
+        while (id != 0 && d < sizeof(digits)) {
+            digits[d++] = static_cast<char>('0' + (id % 10));
+            id /= 10;
+        }
+    }
+    while (d != 0 && n + 1 < cap) {
+        out[n++] = digits[--d];
+    }
+    out[n] = '\0';
+    return n;
+}
 struct vm_interval_payload{
     vm_interval interval;
     uint64_t is_fixed_property:1;

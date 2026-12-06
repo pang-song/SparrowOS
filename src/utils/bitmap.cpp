@@ -120,7 +120,8 @@ KURD_t huge_bitmap::second_stage_init()
     #ifdef KERNEL_MODE
     
     uint64_t pgs4kbcount=(bitmap_size_in_64bit_units+511)/512;
-    bitmap=(uint64_t*)__wrapped_pgs_valloc(&ret,pgs4kbcount,page_state_t::kernel_pinned,12);
+    bitmap=(uint64_t*)__wrapped_pgs_valloc(&ret,pgs4kbcount,page_state_t::kernel_pinned,12,
+                                           "kernel_bitmap");
     #endif
     #ifdef USER_MODE
     bitmap=(uint64_t*)malloc(bitmap_size_in_64bit_units*sizeof(uint64_t));

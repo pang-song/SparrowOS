@@ -304,7 +304,8 @@ KURD_t assets_remap(){
         }
 
         // 普通 mem 型：Kspace_phyaddr_direct_map 一站式（登记 kernel_vm_desc + 建页表）
-        KURD_t k = Kspace_phyaddr_direct_map(iv);
+        // 区间名 = 资产名；insert 会在堆上复制一份，资产表之后卸掉也不影响。
+        KURD_t k = Kspace_phyaddr_direct_map(iv, e->name);
         if (error_kurd(k)) {
             init_printk("[assets_remap] direct map fail: %s", name);
             return k;

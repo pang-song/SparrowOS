@@ -125,7 +125,8 @@ KURD_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
 
     KURD_t alloc_kurd;
     void* va = __wrapped_pgs_valloc(&alloc_kurd, pages,
-                                    page_state_t::kernel_pinned, align_log2);
+                                    page_state_t::kernel_pinned, align_log2,
+                                    "pt_blackbox");
     if (!va)
         return alloc_kurd;
 

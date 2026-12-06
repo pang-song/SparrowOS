@@ -592,7 +592,9 @@ KURD_t NVMe_Controller::pre_init()
                     .vpn = 0, .ppn = bar_base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
-                vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd);
+                char bar_name[64];
+                interval_name_with_id(bar_name, sizeof(bar_name), "nvme_bar_", bar_idx);
+                vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd, bar_name);
                 if (!error_kurd(kurd)) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;
                     bar_intervals[bar_idx].ppn = bar_base >> 12;
@@ -619,7 +621,9 @@ KURD_t NVMe_Controller::pre_init()
                     .vpn = 0, .ppn = base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
-                vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd);
+                char bar_name[64];
+                interval_name_with_id(bar_name, sizeof(bar_name), "nvme_bar_", bar_idx);
+                vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd, bar_name);
                 if (!error_kurd(kurd)) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;
                     bar_intervals[bar_idx].ppn = base >> 12;

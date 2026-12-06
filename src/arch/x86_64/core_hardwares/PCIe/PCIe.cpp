@@ -330,7 +330,7 @@ ecams_container_t::ecams_container_t(MCFG_Table* mcfg){
         node.vminterval.vpn = 0;
 
         KURD_t kurd = KURD_t();
-        vaddr_t vbase = Kspace_pinterval_alloc_and_map(node.vminterval, &kurd);
+        vaddr_t vbase = Kspace_pinterval_alloc_and_map(node.vminterval, &kurd, "pcie_ecam");
         if (vbase == 0 || error_kurd(kurd)) {
             continue;
         }

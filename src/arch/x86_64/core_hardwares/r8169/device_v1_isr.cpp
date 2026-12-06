@@ -121,7 +121,7 @@ loc_code_t map_region(uint64_t pa, uint64_t bytes, vm_interval* out,
     iv.access = KSPACE_RW_UC_ACCESS;
 
     KURD_t kurd{};
-    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd);
+    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd, "r8169_isr_window");
     if (vbase == 0 || error_kurd(kurd))
         return SRC_LOC();
 

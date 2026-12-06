@@ -118,7 +118,12 @@ KURD_t cmd_valloc(const line_t* line, exec_log_slice& out) {
     }
 
     KURD_t kurd;
-    void* va = __wrapped_pgs_valloc(&kurd, pages, page_state_t::kernel_pinned, (uint8_t)align);
+    static uint64_t s_valloc_seq = 0;
+    char interval_name[64];
+    interval_name_with_id(interval_name, sizeof(interval_name),
+                          "kshell_valloc_", ++s_valloc_seq);
+    void* va = __wrapped_pgs_valloc(&kurd, pages, page_state_t::kernel_pinned, (uint8_t)align,
+                                    interval_name);
     if (error_kurd(kurd) || va == nullptr) {
         out.print(klog::level::ERROR, "[ERROR] valloc failed (result=%u reason=%u)\n",
                   (unsigned)kurd.result, (unsigned)kurd.reason);
@@ -185,7 +190,11 @@ KURD_t cmd_pread(const line_t* line, exec_log_slice& out) {
         .access = rd_acc
     };
     KURD_t map_kurd;
-    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &map_kurd);
+    static uint64_t s_pread_seq = 0;
+    char interval_name[64];
+    interval_name_with_id(interval_name, sizeof(interval_name),
+                          "kshell_pread_", ++s_pread_seq);
+    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &map_kurd, interval_name);
     if (mapped == 0 || error_kurd(map_kurd)) {
         out.print(klog::level::ERROR, "[ERROR] Failed to map physical address\n");
         return map_kurd;
@@ -261,7 +270,11 @@ KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out) {
         .access = rw_acc
     };
     KURD_t mk;
-    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &mk);
+    static uint64_t s_pwrite_seq = 0;
+    char interval_name[64];
+    interval_name_with_id(interval_name, sizeof(interval_name),
+                          "kshell_pwrite_", ++s_pwrite_seq);
+    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &mk, interval_name);
     if (mapped == 0 || error_kurd(mk)) {
         out.print(klog::level::ERROR, "[ERROR] Failed to map physical address\n");
         return mk;
@@ -323,7 +336,11 @@ KURD_t cmd_pmap(const line_t* line, exec_log_slice& out) {
         .npages = size >> 12,
         .access = access
     };
-    KURD_t mk = Kspace_phyaddr_direct_map(iv);
+    static uint64_t s_pmap_seq = 0;
+    char interval_name[64];
+    interval_name_with_id(interval_name, sizeof(interval_name),
+                          "kshell_pmap_", ++s_pmap_seq);
+    KURD_t mk = Kspace_phyaddr_direct_map(iv, interval_name);
     if (error_kurd(mk)) {
         out.print(klog::level::ERROR, "[ERROR] pmap failed\n");
         return mk;
@@ -388,7 +405,11 @@ KURD_t cmd_dmap(const line_t* line, exec_log_slice& out) {
         .access = rw_acc
     };
     KURD_t mk;
-    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &mk);
+    static uint64_t s_dmap_seq = 0;
+    char interval_name[64];
+    interval_name_with_id(interval_name, sizeof(interval_name),
+                          "kshell_dmap_", ++s_dmap_seq);
+    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &mk, interval_name);
     if (mapped == 0 || error_kurd(mk)) {
         out.print(klog::level::ERROR, "[ERROR] dmap failed\n");
         return mk;
@@ -419,7 +440,11 @@ KURD_t cmd_stackalloc(const line_t* line, exec_log_slice& out) {
     //   top - 64               新线程初始 rsp（kthread_init 同式）
     // stack_alloc 返回 bottom（低地址），不是栈顶——此处曾把方向写反。
     KURD_t kurd;
-    vaddr_t stack_bottom = stack_alloc(&kurd, pages);
+    static uint64_t s_stackalloc_seq = 0;
+    char interval_name[64];
+    interval_name_with_id(interval_name, sizeof(interval_name),
+                          "kshell_stackalloc_", ++s_stackalloc_seq);
+    vaddr_t stack_bottom = stack_alloc(&kurd, pages, interval_name);
     if (error_kurd(kurd) || stack_bottom == 0) {
         out.print(klog::level::ERROR, "[ERROR] stack_alloc failed (result=%u reason=%u)\n",
                   (unsigned)kurd.result, (unsigned)kurd.reason);

@@ -244,7 +244,7 @@ loc_code_t e1000e_device_v1_t::map_first_mem_bar(const pcie_type0::result& bars,
     iv.access = KSPACE_RW_UC_ACCESS;
 
     KURD_t kurd{};
-    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd);
+    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd, "e1000e_bar");
     if (vbase == 0 || error_kurd(kurd))
         return SRC_LOC();
 

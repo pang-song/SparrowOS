@@ -288,7 +288,9 @@ loc_code_t r8169_device_v1_t::map_mem_bar(const pcie_type0::result& bars,
     iv.access = KSPACE_RW_UC_ACCESS;
 
     KURD_t kurd{};
-    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd);
+    char bar_name[64];
+    interval_name_with_id(bar_name, sizeof(bar_name), "r8169_bar_", idx);
+    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd, bar_name);
     if (vbase == 0 || error_kurd(kurd))
         return SRC_LOC();
 

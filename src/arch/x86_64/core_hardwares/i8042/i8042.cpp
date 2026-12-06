@@ -573,7 +573,7 @@ KURD_t i8042_init(){
         .access = KspacePageTable::PG_R
     };
     KURD_t ro_map_kurd;
-    vaddr_t ro_vbase = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_map_kurd);
+    vaddr_t ro_vbase = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_map_kurd, "i8042_ro_view");
     i8042_event_ring_readonly_view =
         (ro_vbase != 0 && success_all_kurd(ro_map_kurd))
             ? (const ps_2_keyboard_event*)ro_vbase

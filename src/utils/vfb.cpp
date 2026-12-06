@@ -164,7 +164,8 @@ int vfb_create(uint32_t w, uint32_t h, const char* tag, KURD_t* kurd_out)
     if (pages == 0 || pages > 0x100000ull) { *kurd_out = vfb_fail(); return -1; }
 
     KURD_t k;
-    void* va = __wrapped_pgs_valloc(&k, pages, pol->state, pol->align_log2);
+    void* va = __wrapped_pgs_valloc(&k, pages, pol->state, pol->align_log2,
+                                    "vfb");
     if (error_kurd(k) || va == nullptr) { *kurd_out = k; return -1; }
 
     // 出生即全零（黑）：确定初始态 + 不泄残留 RAM

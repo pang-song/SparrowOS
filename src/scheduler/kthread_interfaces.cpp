@@ -601,7 +601,10 @@ ckurd kthread_init(task *t, kthread_creating_package *p)
     t->priv_ctx.r9  = p->args[4];
     KURD_t kurd;
     if (!t->priv_stack_base) {
-        t->priv_stack_base = stack_alloc(&kurd, DEFAULT_PRIVSTACK_PGS_COUNT);
+        char stack_name[64];
+        interval_name_with_id(stack_name, sizeof(stack_name),
+                              "priv_stack_of_", t->get_tid());
+        t->priv_stack_base = stack_alloc(&kurd, DEFAULT_PRIVSTACK_PGS_COUNT, stack_name);
         if (error_kurd(kurd)) return kurd_get_raw(kurd);
         t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
     }

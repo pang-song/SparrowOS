@@ -334,7 +334,8 @@ void sched_handoff_init()
     const uint64_t pages = (bytes + 0xFFFull) >> 12;
     KURD_t kurd{};
     void* raw = __wrapped_pgs_valloc(&kurd, pages,
-                                     page_state_t::kernel_pinned, 12);
+                                     page_state_t::kernel_pinned, 12,
+                                     "sched_commit_area");
     if (raw == nullptr || error_kurd(kurd))
         init_fatal::halt(SRC_LOC());
     g_sched_commit = static_cast<sched_commit_area*>(raw);
@@ -349,7 +350,10 @@ void sched_handoff_init()
     for (uint32_t i = 0; i < n; ++i) {
         sched_commit_area* const a = &g_sched_commit[i];
         KURD_t sk{};
-        const vaddr_t base = stack_alloc(&sk, k_commit_stack_pages);
+        char stack_name[64];
+        interval_name_with_id(stack_name, sizeof(stack_name),
+                              "commit_stack_of_processor_", i);
+        const vaddr_t base = stack_alloc(&sk, k_commit_stack_pages, stack_name);
         if (base == 0 || error_kurd(sk))
             init_fatal::halt(SRC_LOC());
         a->stack_base   = base;
