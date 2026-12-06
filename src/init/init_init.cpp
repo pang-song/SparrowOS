@@ -767,7 +767,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
 
     init_printk("Phase 4: info_pkt: paddr=%p pages=%u phymem_segments=%lu processors=%u",
                 (void*)(uint64_t)pkt, (unsigned)PKT_PAGES, (unsigned long)segcnt,
-                (unsigned)header->logical_processor_count);
+                 (unsigned)header->logical_processor_count);
 
     // init.leave_with_log=1 时，把 ring_log 复制一份到目标 RavenFS volume。
     // 必须发生在 self-eliminate / E2 之前：ring_log 活体与 P1 MMIO 能力此刻都还有效。

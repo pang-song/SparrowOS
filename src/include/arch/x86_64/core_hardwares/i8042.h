@@ -49,8 +49,9 @@ void i8042_led_worker_init();
 extern u64ka i8042_led_ok_count;
 extern u64ka i8042_led_fail_count;
 extern uint8_t i8042_led_current;
-// 二级启动：控制器探测/初始化成功后才起订阅/服务线程（需 SCHEDUL_READY 之后）。
-// 内部以 i8042_present 为门：失败则整体降级，不起任何二级线程。
+// 二级启动：控制器探测/初始化成功后才起 LED 服务线程（需 SCHEDUL_READY 之后）。
+// 内部以 i8042_present 为门：失败则整体降级，不起二级线程。
+// （char / text_input 两条订阅管线已删除：键盘输入由 kshell 前端直接消费 ps/2 原始环。）
 void i8042_post_sched_init();
 
 enum class ps2_key_action : uint8_t {
@@ -79,30 +80,6 @@ struct ps_2_keyboard_event{
 };
 static_assert(sizeof(ps_2_keyboard_event)==16,"ps_2_keyboard_event should be 16 bytes");
 constexpr uint16_t i8042_buffer_max_size = 256;
-constexpr uint16_t i8042_char_buffer_max_size = 1024;
-
-enum kbd_char_flags : uint16_t {
-    kbd_char_flag_none         = 0,
-    kbd_char_flag_repeat       = 1 << 0,
-    kbd_char_flag_from_keypad  = 1 << 1,
-    kbd_char_flag_drop_hint    = 1 << 2
-};
-
-struct kbd_char_event {
-    char ch;
-    uint8_t reserved0;
-    uint16_t flags;
-    uint32_t source_key;
-    uint64_t decisive_event_seq;
-};
-struct text_input_event{
-    uint8_t event_type;//0:普通字符事件；1：文本控制事件（上下左右del,PgUP,PgDn,esc)
-    uint8_t reserved0;
-    uint16_t data;
-    uint64_t decisive_event_seq;
-};
-static_assert(sizeof(kbd_char_event)==16,"kbd_char_event should be 16 bytes");
-static_assert(sizeof(text_input_event)==16,"text_input_event should be 16 bytes");
 
 extern u16ka i8042_event_tail_idx;
 extern u64ka i8042_event_publish_seq;
@@ -110,60 +87,13 @@ extern u64ka i8042_ring_overflow_count;
 extern u64ka i8042_parser_error_count;
 extern u64ka i8042_event_generated_count;
 extern const ps_2_keyboard_event* i8042_event_ring_readonly_view;
-extern u16ka i8042_char_event_tail_idx;
-extern u64ka i8042_char_publish_seq;
-extern u64ka i8042_char_drop_count;
-extern const kbd_char_event* i8042_char_ring_readonly_view;
 
 // 订阅队列（指针版，2026-11-06 第 2 跳）：本体直挂，不入全局容器、无句柄。
 // 等待侧 block_if_equal(q, …, wait_other)，唤醒侧锁内 bq_pop_all → 出锁 flush。
 // scancode 队列（只 new 从未用）已随句柄系统在 2026-11-06 第 4 跳删除。
 extern Ktemplats::locked_list<task*>* i8042_analyzed_buffer_subscriber_queue;
-extern Ktemplats::locked_list<task*>* i8042_char_buffer_subscriber_queue;
 
 extern "C" bool i8042_read_event_by_seq(uint64_t seq, ps_2_keyboard_event* out_event);
 extern "C" uint64_t i8042_get_publish_seq();
 extern "C" void i8042_wait_event(uint64_t last_publish_seq);
-extern "C" bool i8042_char_read_event_by_seq(uint64_t seq, kbd_char_event* out_event);
-extern "C" uint64_t i8042_char_get_publish_seq();
-extern "C" void i8042_char_wait_event(uint64_t last_publish_seq);
-extern "C" void i8042_char_subscriber_init();
-
-// ============================================================
-// text_input_event 控制事件码
-// ============================================================
-constexpr uint16_t TEXT_CTRL_UP       = 0x0001;
-constexpr uint16_t TEXT_CTRL_DOWN     = 0x0002;
-constexpr uint16_t TEXT_CTRL_LEFT     = 0x0003;
-constexpr uint16_t TEXT_CTRL_RIGHT    = 0x0004;
-constexpr uint16_t TEXT_CTRL_HOME     = 0x0005;
-constexpr uint16_t TEXT_CTRL_END      = 0x0006;
-constexpr uint16_t TEXT_CTRL_PGUP     = 0x0007;
-constexpr uint16_t TEXT_CTRL_PGDN     = 0x0008;
-constexpr uint16_t TEXT_CTRL_INSERT   = 0x0009;
-constexpr uint16_t TEXT_CTRL_DELETE   = 0x000A;
-constexpr uint16_t TEXT_CTRL_ESCAPE   = 0x000B;
-constexpr uint16_t TEXT_CTRL_TAB      = 0x000C;
-constexpr uint16_t TEXT_CTRL_ENTER    = 0x000D;
-constexpr uint16_t TEXT_CTRL_BACKSPACE= 0x000E;
-
-// text_input_event ring 全局变量
-extern u16ka text_input_event_tail_idx;
-extern u64ka text_input_publish_seq;
-extern u64ka text_input_drop_count;
-extern const text_input_event* text_input_ring_readonly_view;
-// 同 analyzed/char：指针版订阅队列（订阅线程当前未启用——init 在 ymir 里被注释）
-extern Ktemplats::locked_list<task*>* text_input_subscribers_queue;
-
-// text_input_event Level 1：单事件
-extern "C" bool   text_input_read_event_by_seq(uint64_t seq, text_input_event* out);
-extern "C" uint64_t text_input_get_publish_seq();
-extern "C" void   text_input_wait_event(uint64_t last_publish_seq);
-extern "C" void   text_input_subscriber_init();
-
-// text_input_event Level 2：批量读取
-extern "C" uint32_t text_input_batch_read(
-    uint64_t start_seq,
-    text_input_event* out_events,
-    uint32_t max_count);
 

@@ -5,6 +5,9 @@
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
 > 配套：`Docs/SparrowOS_user_call/spawn_thread_process_draft.md`（进程/线程创建原语）
+> 路线图：`Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md` ——
+> **E1** 以 `mmap`/VFS/页缓存为主；`pipe2`/`futex`/线程属 **E2**；
+> 完整 `sparrow_process_spawn`/`wait4` 属 **E3**，E1 不暴露。
 > 编号参照源：`linux-7.3.5/arch/x86/entry/syscalls/syscall_64.tbl`
 > errno 参照源：`linux-7.3.5/include/uapi/asm-generic/errno-base.h`、`errno.h`
 

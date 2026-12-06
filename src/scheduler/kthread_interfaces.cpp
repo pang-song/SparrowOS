@@ -172,10 +172,21 @@ KURD_t task_launch(task *t, uint32_t pid)
         return k;
     }
 
-    // ④ 目标处理器调度器
+    // ④ [affinity] 创建期亲和：掩码非 0 时，首发目标核必须在掩码内。
+    //    校验放在状态迁移之前——拒绝时任务仍停在 init，不被误发布。
+    //    掩码本身的高位合法性由 creat_kthread 提前拒绝；这里只需查成员关系。
+    if (t->affinity != 0) {
+        if (pid >= 64 || (t->affinity & (1ull << pid)) == 0) {
+            KURD_t k = mkfail();
+            k.reason = fr::LAUNCH_CPU_NOT_IN_AFFINITY;
+            return k;
+        }
+    }
+
+    // ⑤ 目标处理器调度器
     per_processor_scheduler*target=get_other_scheduler(pid);
 
-    // ⑤ 状态机：init → ready
+    // ⑥ 状态机：init → ready
     {
         spinlock_interrupt_about_guard g(t->task_lock);
         if(!t->set_ready()){
@@ -185,7 +196,7 @@ KURD_t task_launch(task *t, uint32_t pid)
         }
     }
 
-    // ⑥ 插入目标 ready_queue
+    // ⑦ 插入目标 ready_queue
     KURD_t kurd;
     {
         spinlock_interrupt_about_guard g(target->sched_lock);
@@ -337,7 +348,12 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
         return kurd_get_raw(kurd);
     }
     spinlock_interrupt_about_guard l(task_ptr->task_lock);
-    per_processor_scheduler*target_scheduler=get_other_scheduler(task_ptr->belonged_processor_id);
+    // [affinity] 唤醒落点按掩码选：0（随波逐流）→ 上次核（软亲和）；
+    // 非 0 → 优先上次核（若在掩码内），否则最低置位核。保证入队核一定允许该任务。
+    const uint32_t target_cpu = task_pick_cpu(task_ptr,
+                                              task_ptr->belonged_processor_id,
+                                              fast_get_processor_id());
+    per_processor_scheduler*target_scheduler=get_other_scheduler(target_cpu);
     if(task_ptr->get_state()==task_state_t::ready||
     task_ptr->get_state()==task_state_t::running){
         success.reason=ev::wakeup_thread_results::SUCCESS_REASONS::ALREADY_RUNNING_OR_WAKEUP;
@@ -623,8 +639,25 @@ ckurd kthread_init(task *t, kthread_creating_package *p)
 
 uint64_t creat_kthread(kthread_creating_package *p,KURD_t*kurd)
 {
+    namespace ev = Scheduler::KTHREADS_EVENTS;
+    namespace fr = ev::task_launch_results::FAIL_REASONS;
+
+    // [affinity] 掩码本身先校验：只有 [0, logical_processor_count) 位有意义。
+    // 高位为 1 会两种坏结果——被静默裁掉（用户以为绑了）或让 pick_cpu 选中不存在的核；
+    // 因此直接拒绝，不分配任务。affinity==0（随波逐流）永远合法。
+    if (p->affinity & ~scheduler_valid_cpu_mask()) {
+        *kurd = KURD_t(result_code::FAIL, fr::AFFINITY_MASK_INVALID,
+                       module_code::SCHEDULER, Scheduler::KTHREADS,
+                       ev::EVENT_CODE_TASK_LAUNCH,
+                       level_code::ERROR, err_domain::CORE_MODULE);
+        return INVALID_TID;
+    }
+
     task* t=task::basic_constructor(p->name);
     uint64_t tid=t->get_tid();
+    // [affinity] 创建期写入；必须早于 task_launch（后者把任务发布到 ready_queue 后，
+    // 调度器即开始无锁读取本字段）。task_launch 会再校验 launch_pid ∈ 掩码。
+    t->affinity = p->affinity;
     ckurd kp=kthread_init(t,p);
     *kurd=raw_analyze(kp);
     if(error_kurd(*kurd))return INVALID_TID;

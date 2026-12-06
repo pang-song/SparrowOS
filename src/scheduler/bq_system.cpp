@@ -101,7 +101,11 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
     for (uint32_t i = 0; i < clamp->batch_count; ++i) {
         task* t = clamp->arr[i];
         if (!t) continue;
-        per_processor_scheduler* target = get_other_scheduler(t->belonged_processor_id);
+        // [affinity] 唤醒落点按掩码选：0（随波逐流）→ 上次核（软亲和）；
+        // 非 0 → 优先上次核（若在掩码内），否则最低置位核。
+        const uint32_t target_cpu = task_pick_cpu(t, t->belonged_processor_id,
+                                                  fast_get_processor_id());
+        per_processor_scheduler* target = get_other_scheduler(target_cpu);
         {
             spinlock_interrupt_about_guard gs(target->sched_lock);
             KURD_t kurd = target->insert_ready_task(t, false);
@@ -115,8 +119,8 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
         // ready 队列入队本身不会踢它；补一发定向 resched IPI，把唤醒延迟
         // 从「下一个定时器心跳」压到微秒级。同核唤醒不投（中断返回路径的
         // TOKEN_FLAG 已负责调度）。
-        if (t->belonged_processor_id != fast_get_processor_id())
-            send_resched_ipi(t->belonged_processor_id);
+        if (target_cpu != fast_get_processor_id())
+            send_resched_ipi(target_cpu);
     }
 }
 

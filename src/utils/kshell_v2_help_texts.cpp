@@ -23,6 +23,19 @@ const kshell_v2_help_t g_help_texts[] = {
       "  未找到则返回 NOT_FOUND，并提示「未知命令: xxx（输入 help 查看全部）」。\n"
       "命令名取自第 2 个 token，最长截取 63 字节。" },
 
+    // ── 调度器诊断（sched_kshell_commands.cpp）──
+    { "ps",
+      "ps              列出每核当前任务 + task_pool 全量快照",
+      "无参数。分两段输出：\n"
+      "  · running per cpu：逐核打印 g_cpu_running[] 登记的任务 tid 与线程名；\n"
+      "    (no registration) 表示该核尚无登记（启动早期）或当前无任务。\n"
+      "  · tasks (N)：task_pool 红黑树的全量快照，列为\n"
+      "    tid / state(init|ready|running|blocked|zombie|dead) / cpu / ctx(priv|u_ctx|vCPU) / name。\n"
+      "  · 名字为分配时注入的线程名，未注入显示 (unnamed)；超长截断到 31 字节。\n"
+      "  · 快照在池读锁内只拷贝字段，打印在锁外完成；两次遍历之间新建的任务\n"
+      "    可能只计入总数而不再列出（尾部提示 appeared during snapshot）。\n"
+      "  · 只读命令，不改任何调度状态。" },
+
     // ── 内存操作（mem_kshell_commands.cpp）──
     { "palloc",
       "palloc <size_bytes> [align_log2]\n"
@@ -239,7 +252,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "kbdstatus\n"
       "  （无参数）",
       "打印键盘子系统计数器快照：present、已发布事件数、事件环溢出数、解析错误数、生成事件数、\n"
-      "  已发布字符数、丢弃字符数、LED 成功/失败次数，以及当前 LED 掩码（i8042_led_current）。\n"
+      "  LED 成功/失败次数，以及当前 LED 掩码（i8042_led_current）。\n"
       "  · 代码忽略任何参数（旧文档里的 brief/normal/full 并不存在）。纯只读。" },
 
     { "kbdmon",
@@ -248,13 +261,6 @@ const kshell_v2_help_t g_help_texts[] = {
       "打印最近 count 条按键事件（默认 16，从发布序号尾部回溯）。\n"
       "  每条：序号 #s、key=扫描码、动作(MAKE/BREAK/REPEAT)、flags、mod 修饰键位。\n"
       "  · count 非数字则用默认 16；大于已发布事件数时从 0 起算。读取失败的序号会被跳过。纯只读。" },
-
-    { "kbdchars",
-      "kbdchars [count]\n"
-      "  示例: kbdchars 20",
-      "打印最近 count 条字符事件（默认 16，从字符发布序号尾部回溯）。\n"
-      "  每条：序号 #s、字符（可打印原样、\\n/\\t/\\b 转义、其余 0xNN）、来源扫描码、flags。\n"
-      "  · count 非数字则用默认 16。纯只读。（旧文档里的 summary/distribution/drops 子命令并不存在。）" },
 
     { "kbdled",
       "kbdled                          # 查看当前 LED 掩码 + 用法\n"
@@ -267,22 +273,6 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 三参数：按 caps/num/scroll 定位位，on 置位/off 清位/toggle 翻转，随后下发。\n"
       "  · 错误：led 键非 caps/num/scroll → 'unknown led key'；动作非 on/off/toggle → 'expected on/off/toggle'。\n"
       "  · 仅动键盘灯，无系统副作用。" },
-
-    { "kbdcons",
-      "kbdcons start                 # spawn char 队列测试消费者（等其真正驻留后返回）\n"
-      "kbdcons wait [ms]             # guest 内等一次唤醒（默认 3000ms 预算）\n"
-      "kbdcons status                # 打印消费者计数与队列深度（缺省）",
-      "char 订阅队列的测试消费者（句柄系统退役验证用，设计方 2026-11-06 批准）。\n"
-      "  · start：spawn 一个永久消费者线程，阻塞在 i8042_char_buffer_subscriber_queue（指针版\n"
-      "    block_if_equal，wait_other）；随后在 **guest 内**轮询队列深度直到消费者真正驻留\n"
-      "    （≤5s）才返回。必须如此：CI 宿主侧 sleep 时 target 仍是 stopped，只有 guest 自己\n"
-      "    kthread_sleep 让出 CPU，别的线程才会跑。\n"
-      "  · wait：在 guest 内 sleep 轮询，直到 rounds 增加或超预算 → 输 WOKEN / TIMEOUT。\n"
-      "  · status：alive / rounds（被唤醒次数）/ chars（累计消费字符）/ q_depth /\n"
-      "    char_pub_seq。\n"
-      "  · 无 stop：消费者内部 while(true) 自持；把 stop 标志塞进「判谓词→入队」之间会引入\n"
-      "    丢唤醒窗口（无超时兜底），不为测试命令冒这个险。线程阻塞驻留零成本。\n"
-      "  · 配套注入用 kbdinject；纯测试，无系统副作用。" },
 
     { "kbdinject",
       "kbdinject <scancode 0x00..0xFF>   # 例: kbdinject 0x1e   ('a' make)",

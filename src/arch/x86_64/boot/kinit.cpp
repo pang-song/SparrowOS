@@ -28,7 +28,7 @@
 #include "Scheduler/task_pool.h"
 #include "kernel_boot_functions.h"
 #include "ktime.h"   // tsc_fs_per_cycle / fs_per_ns（AP 唤醒时延观测：TSC→ns 换算）
-
+#include "log/printk.h"
 
 
 #undef __stack_chk_fail
@@ -66,7 +66,7 @@ static volatile uint64_t* g_wake_arrive_tsc = nullptr;
 void ipi_start_sched(x64_standard_context_v2* ctx){
     (void)ctx;
     uint32_t self_processor_id=fast_get_processor_id();
-    //init_printk("processor id %u start scheduling\n", self_processor_id);
+    //pr_info("processor id %u start scheduling\n", self_processor_id);
     // 唤醒时延观测：到岗戳按 processor_id 落槽（代替上面注释掉的 printk）
     if (g_wake_arrive_tsc)
         g_wake_arrive_tsc[self_processor_id] = rdtsc();
@@ -202,26 +202,39 @@ extern "C" void kernel_start()
 
     gAnalyzer = new APIC_table_analyzer((MADT_Table*)gAcpiVaddrSapceMgr.get_acpi_table("APIC"));
 
-    // 调度器数组必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5）
+    // task_pool 必须先于每核 idle 任务构造：Init 会把 tid 发号器清零，
+    // 之后 idle 依次占 0..N-1，create_first_kthread 的 spawn 再从 N 接着发号。
+    // 顺序颠倒（历史版本）会让 idle 先取 0..N-1、Init 又清零、池内任务重号，
+    // 破坏 "tid 全局唯一" 这一 ps / get_by_tid 的前提。
+    Status = task_pool::Init();
+    if (Status) {
+        init_printk("task_pool::Init Failed"); return;
+    }
+
+    // 调度器数组必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5）。
+    // 它是纯 RAM、内核生命周期、无越界访问风险 → FPA 精确页分配后直接用主窗口
+    // （PHYACC_VA）访问，不再占用一块独立 VA 映射；语义与 NVMe DMA 数组一致。
     size_t sched_bytes = sizeof(per_processor_scheduler) * logical_processor_count;
     size_t sched_pages = (sched_bytes + 4095) / 4096;
     KURD_t alloc_kurd;
-    global_schedulers = (per_processor_scheduler*)__wrapped_pgs_valloc(
-        &alloc_kurd, sched_pages, page_state_t::kernel_pinned, 12,
-        "global_schedulers");
-    if (!global_schedulers || error_kurd(alloc_kurd)) {
+    phyaddr_t sched_pbase = FreePagesAllocator::alloc(
+        sched_pages << 12, BUDDY_ALLOC_EXACT,
+        page_state_t::kernel_pinned, alloc_kurd);
+    if (sched_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(alloc_kurd)) {
         init_printk("[FATAL] global_schedulers alloc failed kurd=0x%lx",
                     (unsigned long)kurd_get_raw(alloc_kurd));
         init_fatal::halt(SRC_LOC());
     }
+    global_schedulers = reinterpret_cast<per_processor_scheduler*>(PHYACC_VA(sched_pbase));
     for (uint32_t i = 0; i < logical_processor_count; i++) {
         new (&global_schedulers[i]) per_processor_scheduler();
         gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + i * GS_COMPLEX_STRIDE);
-        global_schedulers[i].placed_init(cx->stacks_ptr);
+        global_schedulers[i].placed_init(cx->stacks_ptr, i);
     }
     // [FIX-F3/F4/F5] 初始化「每核当前运行任务」登记 / 每核调度门（必须在首次调度前）。
     sched_handoff_init();
     gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&global_schedulers[fast_get_processor_id()]);
+
 
     // ── IRQ-safe 断言 / 日志环：AP bring-up 前就绪 ──
     // AP 起来后所有核都会写它（断言 / 中断），故必须早于 ap_init_one_by_one。
@@ -280,10 +293,6 @@ extern "C" void kernel_start()
         panic_v2(nullptr, "panic.mvp=2: BSP panic after ALL APs landed, before SCHED_READY");
     }
 
-    Status = task_pool::Init();
-    if (Status) {
-        init_printk("task_pool::Init Failed"); return;
-    }
     asm volatile("sti");
     //中断接管工作
     dmar::Init((dmar::acpi::DMAR_head*)gAcpiVaddrSapceMgr.get_acpi_table("DMAR"));
@@ -291,7 +300,7 @@ extern "C" void kernel_start()
     {
         // i8042：完整控制器初始化（自检/CTR 稳定读写/强制 XLATE/flush）。
         // 失败按 boot.cfg 的硬性要求决定：require.i8042 → boot fatal（收尸）；
-        // 否则降级继续（订阅者空转，见 i8042_char_subscriber_init）。
+        // 否则降级继续（i8042_present=0，二级初始化整体跳过）。
         KURD_t i8042_kurd = i8042_init();
         if (error_kurd(i8042_kurd)) {
             if (g_boot_cfg.require_i8042) {

@@ -15,6 +15,11 @@ struct kthread_creating_package {
     // 线程名（外部注入）：仅借用指针，creat_kthread 在堆上深拷贝后交给 task；
     // 调用方无需保证 name 在任务存活期间有效。
     const char* name = nullptr;
+    // [affinity] 创建期 CPU 亲和掩码：位 i = 允许 CPU i，0 = 不限制（随波逐流）。
+    // 置位必须落在 [0, logical_processor_count) 内，否则 creat_kthread 拒绝；
+    // 非 0 时 launch_pid 必须落在掩码内，否则 task_launch 拒绝。
+    // 创建后不可改（本跳不做运行期 setaffinity）。
+    uint64_t affinity = 0;
 };
 
 extern "C" {

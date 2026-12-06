@@ -597,7 +597,7 @@ KURD_t NVMe_Controller::pre_init()
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
                 char bar_name[64];
-                klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_bar_%u",
+                klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_nvme_bar_%u",
                                 (unsigned)pcie_seg, (unsigned)pcie_bus,
                                 (unsigned)pcie_dev, (unsigned)pcie_func,
                                 (unsigned)bar_idx);
@@ -629,7 +629,7 @@ KURD_t NVMe_Controller::pre_init()
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
                 char bar_name[64];
-                klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_bar_%u",
+                klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_nvme_bar_%u",
                                 (unsigned)pcie_seg, (unsigned)pcie_bus,
                                 (unsigned)pcie_dev, (unsigned)pcie_func,
                                 (unsigned)bar_idx);

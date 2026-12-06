@@ -94,28 +94,48 @@ void task::task_event_shift(event_type_t new_event)
     }
 }
 
+static char* task_name_dup(const char* name)
+{
+    if (name == nullptr) return nullptr;
+    const uint64_t len = (uint64_t)strlen_in_kernel(name);
+    char* copy = new char[len + 1];
+    if (copy == nullptr) return nullptr;
+    for (uint64_t i = 0; i <= len; ++i)
+        copy[i] = name[i];
+    return copy;
+}
+
 task* task::basic_constructor(const char* name)
 {
     task* t = task_pool::spawn();
-    if (name != nullptr) {
-        const uint64_t len = (uint64_t)strlen_in_kernel(name);
-        char* copy = new char[len + 1];
-        for (uint64_t i = 0; i <= len; ++i)
-            copy[i] = name[i];
-        t->name = copy;
-    }
+    t->name = task_name_dup(name);
     t->task_state = task_state_t::init;
     t->current_event = event_type_t::init;
     t->current_event_start_stamp = ktime::get_microsecond_stamp();
     return t;
 }
 
-void task::idle_specified_constructor(task* task_ptr)
+void task::idle_specified_constructor(task* task_ptr, uint32_t processor_id)
 {
     task_ptr->task_state = task_state_t::init;
     task_ptr->current_event = event_type_t::init;
     task_ptr->current_event_start_stamp = ktime::get_microsecond_stamp();
     task_ptr->tid = g_next_tid.add_ka(1);
+    task_ptr->belonged_processor_id = processor_id;
+
+    // 名字固定为 idle_<pid>：idle 不在 task_pool 里，若不显式命名，
+    // ps / panic 事后分析只能看到 "(unnamed)"，且无法与池内任务区分。
+    char buf[24];
+    static constexpr char PREFIX[] = "idle_";
+    uint64_t n = 0;
+    while (PREFIX[n] != '\0' && n + 1 < sizeof(buf)) {
+        buf[n] = PREFIX[n];
+        ++n;
+    }
+    n += format_num_to_buffer(buf + n, processor_id,
+                              num_format_t::u64, numer_system_select::DEC);
+    buf[n] = '\0';
+    task_ptr->name = task_name_dup(buf);
 }
 
 task_state_t task::get_state()

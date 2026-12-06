@@ -2,7 +2,6 @@
  * @file mem_kshell_commands.cpp
  * @brief kshell 内存操作命令实现
  *
- * 遵行 Docs/kshell_memory_operations_design.md。
  * 包含 palloc/pfree/valloc/vfree/pread/pwrite/pmap/punmap/dmap/stackalloc。
  * 零 libc/libc++ 依赖。
  *

@@ -11,7 +11,7 @@
 #include <cstring>
 #endif
 #include "memory/AddresSpace.h"
-#include "memory/all_pages_arr.h"
+#include "memory/main_phyaddr_access_window.h"  // PHYACC_VA（纯 RAM 走主窗口直映射）
 #include "firmware/ACPI_APIC.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -115,15 +115,23 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
     };
 #else
     {
-        KURD_t kurd;
-        HCB_ARRAY = (HCB_v2*)__wrapped_pgs_valloc(&kurd,
-            alignup_and_shift_right(sizeof(HCB_v2) * hcb_count, 12),
-            page_state_t::kernel_pinned, 12,
-            "kpool_hcb_array");
-        if(error_kurd(kurd))
+        // HCB 数组是纯 RAM、内核生命周期、无越界访问风险 → FPA 精确页分配，
+        // 直接走主窗口 PHYACC_VA；不再登记独立 VA 区间（vminfo 里不应再出现
+        // kpool_hcb_array）。注意：分配必须晚于 exec_env_prepare 的
+        // main_window_vbase 就绪（multi_heap_enable 由 basic_init 调用，满足）。
+        const uint64_t hcb_pages =
+            alignup_and_shift_right(sizeof(HCB_v2) * hcb_count, 12);
+        KURD_t kurd{};
+        const phyaddr_t hcb_pbase = FreePagesAllocator::alloc(
+            hcb_pages << 12,
+            BUDDY_ALLOC_EXACT,
+            page_state_t::kernel_pinned,
+            kurd);
+        if (hcb_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
             return kurd;
+        HCB_ARRAY = reinterpret_cast<HCB_v2*>(PHYACC_VA(hcb_pbase));
     }
-    /* mmap / pgs_valloc 只给「可读写的全零页」，不跑构造：HCB_v2 含
+    /* FPA 只给「可读写的全零页」，不跑构造：HCB_v2 含
      * spintrylock 等带构造函数的成员，必须逐个 placement new（同时完成
      * 数值清零）。见 Ktemplats.h 头注「构造纪律」。 */
     for (uint64_t i = 0; i < hcb_count; ++i)

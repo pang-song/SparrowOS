@@ -45,6 +45,11 @@ namespace Scheduler {
                 constexpr uint16_t TARGET_NOT_KERNEL_ADDR = 3;
                 constexpr uint16_t NOT_PRIV_CTX           = 4;
                 constexpr uint16_t STATE_TRANSITION_FAIL  = 5;
+                // [affinity] 创建期 CPU 亲和校验（2026-12-06）
+                //   AFFINITY_MASK_INVALID：掩码含 ≥ logical_processor_count 的位（u64 高位）
+                //   LAUNCH_CPU_NOT_IN_AFFINITY：掩码非 0，但 launch_pid 不在掩码内
+                constexpr uint16_t AFFINITY_MASK_INVALID      = 6;
+                constexpr uint16_t LAUNCH_CPU_NOT_IN_AFFINITY = 7;
             }
         }
         constexpr uint8_t EVENT_CODE_RELEASE_KTHREAD     = 3;

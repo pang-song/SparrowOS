@@ -2,7 +2,6 @@
  * @file x86_kshell_commands.cpp
  * @brief kshell x86 架构诊断命令
  *
- * 遵行 Docs/kshell_x86_architecture_commands_design.md。
  * 所有命令 SAFE 等级，直接执行无确认。
  * 零 libc/libc++ 依赖。
  *

@@ -82,3 +82,37 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
         }
     }
 }
+
+// ================================================================
+// snapshot — 只读任务快照（kshell ps / 事后分析用）
+//
+// 持池读锁遍历 RBTree，只做字段拷贝：不分配、不打印、不调用可能睡眠的路径。
+// 名字在快照内深拷贝，调用方出锁后仍可安全使用。
+// ================================================================
+uint32_t task_pool::snapshot(task_pool_snapshot_t* out, uint32_t cap)
+{
+    uint32_t n = 0;
+    spinrwlock_interrupt_about_read_guard l(lock);
+    for (auto it = m_tree.begin(); it != m_tree.end(); ++it) {
+        if (out != nullptr && n < cap) {
+            task& t = *it;
+            task_pool_snapshot_t& s = out[n];
+            s.tid   = t.get_tid();
+            s.cpu   = t.belonged_processor_id;
+            s.state = static_cast<uint8_t>(t.get_state());
+            s.ctx   = static_cast<uint8_t>(t.choose);
+
+            const char* nm = t.get_name();
+            uint32_t i = 0;
+            if (nm != nullptr) {
+                while (nm[i] != '\0' && i + 1 < sizeof(s.name)) {
+                    s.name[i] = nm[i];
+                    ++i;
+                }
+            }
+            s.name[i] = '\0';
+        }
+        ++n;
+    }
+    return n;
+}

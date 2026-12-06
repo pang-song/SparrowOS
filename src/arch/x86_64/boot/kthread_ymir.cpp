@@ -14,7 +14,7 @@
 #include "log/printk.h"                                      // printk / pr_*
 #include "shell/kshell_v2.h"                                 // kshell_v2 / main_loop
 #include "shell/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
-#include "arch/x86_64/core_hardwares/i8042.h"               // i8042_char_subscriber_init
+#include "arch/x86_64/core_hardwares/i8042.h"               // i8042_post_sched_init
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep
 #include "boot/boot_cfg.h"                                   // g_boot_cfg（ymir 世界选择）
@@ -59,7 +59,9 @@ static void spawn_kshell_frontend()
         kp.func_raw   = (uint64_t)kshell_v2::main_loop;
         kp.args[0]    = (uint64_t)fe;              // 仅用 arg0：前端结构体指针
         kp.launch_pid = 0;
-        kp.name       = "kshell_frontend";
+        // 任务名表达的是「kshell 主体引擎」：它自己按 boot_cfg 选前端并跑主循环，
+        // 不是某个具体前端（SCREEN/SCRIPT/SPDB 只是它的输入输出手法）。
+        kp.name       = "kshell_engine";
         // 注意：kshell 曾因 RavenFS 把 8K inode 片放在栈上而临时把私有栈
         // 加到 64 KiB（commit eded5bd）。根因修在 ravenfs 侧（rfs_mount.cpp
         // 的 piece_mem：8K 片走堆、退出即还），此处回到默认 4 页 16 KiB。
@@ -90,7 +92,6 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         //pcie_text_praser();
         // 并行初始化所有 NVMe 控制器（每控制器一线程，共享 u64 汇报画板，≤5s 轮询提前退出）
         nvme_parallel_init_all();
-        //text_input_subscriber_init();
 
         spawn_kshell_frontend();
 

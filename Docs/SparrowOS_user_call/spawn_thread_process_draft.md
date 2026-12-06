@@ -1,10 +1,13 @@
 # 进程 / 线程创建原语（process_spawn · thread_spawn）设计草案
 
-> 草案 — 2026-11-30
+> 草案 — 2026-11-30（同日修订：`rflags` 移出 `thread_ctx` 入口定死 `0x202`；`stack_base`/`stack_size` 移出 `thread_ctx`，用户栈归始祖线程管；`spawn_req` 砍 `image`/`image_size` 与 `SPAWN_FROM_BLOB`，v1 程序来源只认 `path`）
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
 > 配套：`Docs/SparrowOS_user_call/user_syscall_v1_draft.md`（v1 调用子集与 ABI 元规则）
+> 路线图：`Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md` ——
+> 本文的 `thread_spawn` 属 **E2**、完整 `process_spawn`（`fd_actions`/`wait4`）属 **E3**；
+> **E1** 只借用其装载/退出/回收语义（内核内部 `user_exec_once`，不暴露 ABI）。
 
 ---
 
@@ -87,7 +90,7 @@ int sparrow_process_spawn(const struct spawn_req* req);
 3. **缺 ABI 需要的东西**：没有 `fs_base` / `gs_base`（它们只在 `u_ctx_t` 里）、没有 `clear_child_tid`、没有栈界、没有 flags。
 4. **它是内部实现**：IDT→FRED 重构或帧加字段都会变成 ABI break。
 
-**结论：定义稳定的 `thread_ctx`，内核翻译。** 设计方要的「选择性加载 rip/rflags/rsp」逻辑不变，只是作用在自己的结构上。
+**结论：定义稳定的 `thread_ctx`，内核翻译。** 设计方要的「选择性加载 rip/rsp」逻辑不变，只是作用在自己的结构上；`rflags` 不进 ABI（见 §3.4）。
 
 ### 3.2 结构定义（提案）
 
@@ -95,12 +98,9 @@ int sparrow_process_spawn(const struct spawn_req* req);
 struct thread_ctx {
     uint64_t rip;              // 必填，user canonical
     uint64_t rsp;              // 必填，user canonical 且落在已映射区
-    uint64_t rflags;           // 掩码校验，见 §3.4
     uint64_t fs_base;          // TLS；0 合法；非 0 必须在 user 区
     uint64_t gs_base;          // v1 必须 0，见 §3.5
     uint64_t clear_child_tid;  // 0 = 无；退出时清零 + futex 唤醒
-    uint64_t stack_base;       // 可选，记账 / 未来 guard
-    uint64_t stack_size;       // 可选
     uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint32_t flags;            // SPAWN_DETACHED 等
@@ -109,6 +109,14 @@ struct thread_ctx {
 ```
 
 - 全部 GPR 可设：这就是「原子上下文指派」的完整含义，顺带支持协程迁移 / 上下文恢复。
+- **`rflags` 不在结构里**：入口 rflags 由内核定死，见 §3.4。
+- **不带 `stack_base` / `stack_size`**（设计方拍板 2026-11-30）：内核对新线程的用户栈
+  **零职责**——栈的分配、大小、guard、记账、回收全是进程地址空间内部的管理事务，
+  归进程的始祖线程（运行时 / 分配器持有全部元数据）。内核唯一碰栈的时刻是校验
+  `rsp` 落在 user 区（§3.6），它连页表都不 walk，收这两个字段只能存个没人读的数。
+  输入只有 `rsp` 一个值；`stack_base`/`stack_size` 属于进程运行时自己的元数据。
+  （对照：`process_spawn` 的 `spawn_req.stack_size` 保留——那边内核真要铺初始栈，
+  有信息源。）
 - 新线程的约定起点由运行时 trampoline 决定（例如 `rdi` 放入参），内核不替它做主。
 - 结构定长、字段只追加不改；`reserved` 必须为 0（未来扩展用）。
 
@@ -118,37 +126,51 @@ struct thread_ctx {
 void task_build_user_entry_frame(task* t,
                                  const struct thread_ctx* u,
                                  bool fred_mode);
-//  IDT 模式：填 idtctx.iret.{rip,rflags,rsp}；强制 cs=user_cs、ss=user_ss；
-//            num.vec = USER_ABI_ENTER(227)；reserved 清零。
-//  FRED 模式：填 fred.{rip,rflags,rsp} 并设 type 等私有位。
+//  IDT 模式：填 idtctx.iret.{rip,rsp}，rflags 写死 INIT_DEFAULT_RFLAGS；
+//            强制 cs=user_cs、ss=user_ss；num.vec = USER_ABI_ENTER(227)；
+//            reserved 清零。
+//  FRED 模式：填 fred.{rip,rsp}，rflags 同样写死；并设 type 等私有位。
 //  两种模式都填 uctx->{fs_base,gs_base,xcr0_mask,cr4_mask}。
 ```
 
 IDT/FRED 双路径在这一处消化，**用户态永远只认 `thread_ctx`**。
 
-### 3.4 rflags：掩码，不是「发现非法就报错」
+### 3.4 rflags：不进 ABI，内核入口定死 `0x202`（设计方拍板 2026-11-30）
 
-`iretq` 到 CPL3 对 RFLAGS 的危险位是**静默生效**的：
+`thread_ctx` **没有 `rflags` 字段**。内核在建初始帧时写死一个值，并向用户态许诺：
 
-| 位 | 用户传 1 的后果 |
-|---|---|
-| IOPL (12–13) | 用户获得 `in/out` 端口特权 → **完整提权** |
-| IF (9) | 用户 IF=0 ⇒ 该 CPU 定时器中断被屏蔽 ⇒ 该线程不被抢占，**饿死整机** |
-| VM (17) | long mode 非法 → `iretq` 在**内核态** #GP → panic |
-| NT (14) / RF (16) | 任务链 / 重启语义未定义 |
-| TF (8) | 第一条指令后 #DB；v1 无信号投递，等于随机崩 |
+> **入口 rflags 恒为 `0x202`**（bit1 恒 1 + IF=1；IOPL/VM/NT/RF/TF/DF/AC 及算术位全 0），
+> 用户态不可选择、不可请求覆盖。
 
-做法：
+直接复用既有常量 `INIT_DEFAULT_RFLAGS = 0x202`
+（`src/include/Scheduler/scheduler_types.h:143`，kthread 创建的
+`per_processor_scheduler.cpp:558`、`kthread_interfaces.cpp:595` 已在写死同一值）——
+用户线程与内核线程从此同一个入口 rflags 语义。
 
-```c
-#define U_RFLAGS_ALLOWED  0x200AD7ull  // CF|PF|AF|ZF|SF|OF|IF|ID|bit1
-#define U_RFLAGS_FORCE    0x0202ull    // bit1 恒 1，IF 恒 1
-rflags = (user & U_RFLAGS_ALLOWED) | U_RFLAGS_FORCE;
-```
+**为什么定死比掩码强：**
 
-- **TF / DF / AC 先清掉**，等有信号/单步调试再加；
-- IOPL 被 ALLOWED 排除，自然归零——这是**安全边界**，必须写注释；
-- 掩码而非拒绝，是为了不被未来 CPU 特性位误伤。
+1. **IF / IOPL 是终身承诺，不是初始值。** CPL3 下 `popf` 改不动 IF（需 CPL ≤ IOPL）、
+   改不动 IOPL（需 CPL=0）。入口写死 `0x202` 后，该线程一生 IF=1、IOPL=0——
+   「用户屏蔽中断饿死整机」「用户拿 IOPL 提权」从结构上封死，不依赖掩码逻辑每次算对。
+2. **掩码方案的安全收益为零。** 原白名单想清的 TF/DF/AC/算术位，用户入口后 `popf`
+   自己就能设回去，从来不是安全边界；真正要防的只有特权位，而特权位恰好全部是
+   `popf` 改不动的。白名单只剩复杂度。
+3. **与主流 ABI 惯例一致。** SysV AMD64 只要求函数入口 DF=0、其余 flags 未定义；
+   Linux `start_thread()` 同样把子任务 rflags 定死为
+   `X86_EFLAGS_IF | X86_EFLAGS_FIXED`（= `0x202`）。新线程没有任何合法理由依赖
+   「入口处的算术 flags」——跨 call 本来就是死值。
+4. **少一个 64 位输入 = 少一整类攻击面。** 原 §3.4 那张危险位表（IOPL/IF/VM/NT/RF/TF）
+   不是被掩码过滤掉，是**没有输入路径**；`task_build_user_entry_frame` 里不再有
+   rflags 校验分支。
+
+**代价（写明防后悔）：** `thread_ctx` 不能用于「把已停线程的完整现场经 spawn 复活」
+（checkpoint-restore 类用法）。v1 不做该场景：
+
+- 协程让出点必在 call 边界，SysV 下 flags 跨 call 全是死值，无需恢复；
+- 被抢占线程的 rflags 由中断帧硬件保存/恢复，走调度器路径，不经 `thread_spawn`。
+
+将来若真要：`flags` 追加 `CTX_SET_RFLAGS` 位 + 结构尾部追加 `rflags` 字段
+（「只追加不改」规则不破坏，老用户态不置位仍走 `0x202`）。这是 v2 的账，v1 不留口子。
 
 ### 3.5 v1 的 `gs_base` 强制 0
 
@@ -173,13 +195,11 @@ rflags = (user & U_RFLAGS_ALLOWED) | U_RFLAGS_FORCE;
 ```c
 struct spawn_req {
     const char*              path;        // initramfs 扁平路径，如 "/bin/sh"
-    const void*              image;       // 可选：直接给 blob（用户态 loader）
-    uint64_t                 image_size;
     const char* const*       argv;
     const char* const*       envp;
     const struct fd_action*  fd_actions;  // 关键：重定向也是原子事务的一部分
     uint32_t                 fd_action_count;
-    uint32_t                 flags;       // SPAWN_DETACHED / SPAWN_FROM_BLOB
+    uint32_t                 flags;       // SPAWN_DETACHED 等
     uint64_t                 stack_size;  // 0 = 默认
 };
 
@@ -189,6 +209,10 @@ struct fd_action {                        // 与 posix_spawn 的 file_actions �
     int64_t  arg;
 };
 ```
+
+- **`image` / `image_size` 已砍**（设计方拍板 2026-11-30）：v1 程序来源只有 `path` 一条路——
+  initramfs 查表取静态链接 EXEC 型 ELF，按段表 `PT_LOAD` 的虚拟地址区间装载。
+  用户态 loader（blob 直给）与动态加载是同一串口子，一起不进 v1，见 §4.2 / §10.3。
 
 ### 4.1 为什么 `fd_actions` 是必需项
 
@@ -202,13 +226,15 @@ process_spawn("/bin/wc", { fd_action: DUP2(0, p.r) }, ...);
 
 ### 4.2 路径解析
 
-`path` 交给退化解析器：只接受 `/` 开头的绝对路径，无目录、无符号链接、`.`/`..` 拒绝、只读；实现即 `initramfs_lookup`。
+`path` 是**唯一程序来源**，交给退化解析器：只接受 `/` 开头的绝对路径，无目录、无符号链接、`.`/`..` 拒绝、只读；实现即 `initramfs_lookup`。查到即是一段静态链接 EXEC 型 ELF，装载 = 按段表 `PT_LOAD` 的虚拟地址区间映射（§4.3）；没有「用户态 loader 递归进来」的第二条路。
 
 **ABI 保持 POSIX 形状**（`path` 参数名与语义不变），换的只是解析器。将来 VFS 落地时替换实现，不动 ABI。
 
 > 建议把 `initramfs_lookup` 从 `src/init/` 提升为共享模块（格式头 `src/include/initramfs/fs_format.h` 已在共享区，函数本身无堆纯函数）。那个 `PHYACC_VA` 地址空间语义的坑抄两遍必然分叉。
 
 ### 4.3 装载校验
+
+装载模型固定：**按段表 `PT_LOAD` 的虚拟地址区间逐段映射**（p_vaddr 起、p_memsz 覆盖、p_filesz 拷贝、余量清零），不做动态重定位、不解析 `PT_INTERP`/`PT_DYNAMIC`。
 
 非 x86-64、非静态（有 `PT_INTERP`）、`p_align` 非法、段重叠、越界 → 一律 `-ENOEXEC`，**绝不 panic**。initramfs 里的 blob 是可以被构建脚本打错的。
 
@@ -323,11 +349,11 @@ commit 之后，子线程/子进程可能**在另一个 CPU 上立刻运行**，
 
 ## 10. 待设计方拍板
 
-1. `thread_ctx` 是否一次性给全 GPR，还是 v1 只给 `rip/rsp/rflags/fs_base` + `rdi/rsi`（更小的 ABI 面）。
+1. `thread_ctx` 是否一次性给全 GPR，还是 v1 只给 `rip/rsp/fs_base` + `rdi/rsi`（更小的 ABI 面）。（`rflags` 已拍板移出 ABI，见 §3.4，不在此列）
 2. `process_spawn` 返回 pid 还是「进程句柄」（后者便于未来的 pid 复用防护）。
-3. v1 是否支持 `SPAWN_FROM_BLOB`（用户态 loader），还是只认 `path`。
+3. ~~v1 是否支持 `SPAWN_FROM_BLOB`（用户态 loader），还是只认 `path`。~~ **已拍板 2026-11-30：砍掉**——`image`/`image_size` 字段与 `SPAWN_FROM_BLOB` 一并移出 ABI，v1 只认 `path`（见 §4 / §4.2）。
 4. `SPAWN_SUSPENDED` 要不要——它与原子性冲突，建议 v1 不要。
 5. `fd_action` v1 的动作集合（提案：`DUP2` / `CLOSE` / `OPEN_CONSOLE`）。
-6. 默认用户栈大小与内核栈大小。
+6. 用户栈默认大小（只约束 `process_spawn` 铺初始栈；`thread_spawn` 的栈归始祖线程管）与内核栈大小（`thread_spawn` 仍要给新线程分配 `priv_stack_base`，见 §6）。
 7. pid / tid 是否共用同一计数器（当前 `g_next_tid` 单一来源）。
 8. 是否把 `initramfs_lookup` 提升为 kernel/init 共享模块（涉及搬家 commit）。

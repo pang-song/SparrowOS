@@ -36,7 +36,7 @@ extern task* volatile g_cpu_running[MAX_PROCESSORS_COUNT];
 // [FIX-H1] 每核「正在离开的任务栈」：sched() 已决定切走，但本核还没切到每核提交栈、
 //          也还没发布。此期间 prev 的栈【仍被本核使用】（iret 帧 + sched 局部变量）。
 //          只有 sched_commit_publish() 在提交栈上跑完才会清空。
-//          [方案 C] 发布点是 stack_alloc() 给的每核 4 KiB 提交栈（栈底带未映射
+//          [方案 C] 发布点是 commit_stack_territory 内的每核 4 KiB 提交栈（栈底带未映射
 //          guard page）：`sched_commit_publish()` 内**禁止任何堆分配**；
 //          ready_queue 节点由 sched() 在 cli 之前、用 prev 的内核栈预先分配
 //          （sched_commit_area::ready_spare），publish 只做链接。

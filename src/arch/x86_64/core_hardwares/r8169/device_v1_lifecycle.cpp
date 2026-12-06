@@ -289,7 +289,7 @@ loc_code_t r8169_device_v1_t::map_mem_bar(const pcie_type0::result& bars,
 
     KURD_t kurd{};
     char bar_name[64];
-    klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_bar_%u",
+    klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_r8169_bar_%u",
                     (unsigned)bdf_.seg, (unsigned)bdf_.bus,
                     (unsigned)bdf_.dev, (unsigned)bdf_.func, (unsigned)idx);
     const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd, bar_name);

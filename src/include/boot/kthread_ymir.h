@@ -21,7 +21,6 @@ void* kthread_ymir(void* null);
 
 // 其它预置内核线程（定义在各自模块，这里统一声明，供 ymir 派生 / 测试引用）：
 void* burnin_thread(void* arg);
-void* i8042_char_listener_thread(void* arg);
 
 // ── 运行模式开关 ─────────────────────────────────────────────
 // 世界选择由启动期 boot_cfg.ymir 决定（见 boot/boot_cfg.h）：

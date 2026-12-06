@@ -444,7 +444,6 @@ void i8042_post_sched_init(){
     if(!i8042_present){
         return;
     }
-    i8042_char_subscriber_init();
     i8042_led_worker_init();
 }
 

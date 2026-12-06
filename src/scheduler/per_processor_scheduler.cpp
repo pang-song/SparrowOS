@@ -11,7 +11,9 @@
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
 #include "arch/x86_64/mem_init.h"     // logical_processor_count
 #include "init/init_fatal.h"          // sched_handoff_init 分配失败：boot 收尸
-#include "memory/all_pages_arr.h"     // __wrapped_pgs_valloc / stack_alloc
+#include "memory/FreePagesAllocator.h"          // FPA 精确页分配（提交区 / 提交栈领地）
+#include "memory/AddresSpace.h"                 // kspace_vm_table / enable_VMentry
+#include "memory/main_phyaddr_access_window.h"  // PHYACC_VA（纯 RAM 走主窗口直映射）
 
 extern "C" void secure_hlt();
 static void* secure_hlt_wrapper(void* unused) {
@@ -204,12 +206,19 @@ void per_processor_scheduler::sleep_tasks_wake()
                     (unsigned long long)wraith::rsp_now());
                 panic_with_kurd(default_fatal());
             }
-            spinlock_interrupt_about_guard g(this->sched_lock);
-            for (uint8_t i = 0; i < batch_count; i++) {
-                kurd = this->insert_ready_task(batch[i]);
-                if (error_kurd(kurd)) {
-                    panic_with_kurd(kurd);
-                }
+        }
+        // [affinity] 睡眠到期不一定回「正在跑定时器的那一核」：按掩码选落点。
+        // 旧实现一律入 this 队列，对绑核睡眠者是错的落点（虽会被 try_take 挡住，
+        // 但要多绕一圈才被允许的核领走）。affinity==0 时 pick 返回 belonged。
+        for (uint8_t i = 0; i < batch_count; i++) {
+            task* w = batch[i];
+            const uint32_t target_cpu = task_pick_cpu(
+                w, w->belonged_processor_id, fast_get_processor_id());
+            per_processor_scheduler* target = get_other_scheduler(target_cpu);
+            spinlock_interrupt_about_guard g(target->sched_lock);
+            kurd = target->insert_ready_task(w);
+            if (error_kurd(kurd)) {
+                panic_with_kurd(kurd);
             }
         }
     }
@@ -231,14 +240,22 @@ uint32_t g_sched_ncpu = 0;
 //
 // 本结构每核一份：帧放提交区，发布函数在独立提交栈上跑，最后从 frame iretq。
 // 发布之后本核对旧栈零读写 ⇒ 新属主再怎么踩旧栈都踩不到交接数据。
-// 提交区本体（含每核 stack_alloc 出来的 4 KiB 栈）在首次调度前按真实核数分配，
+//
+// 分配方式（2026-12-06 设计方定稿）：
+//   · 提交区本体是纯 RAM、内核生命周期、永不释放 → FPA 精确页分配
+//     （BUDDY_ALLOC_EXACT），不登记独立 VM 区间，直接用主窗口 PHYACC_VA 访问。
+//   · 每核提交栈不再各调一次 stack_alloc（那会产生 n 个互不相关的 2 页区间），
+//     而是学 hdstacks：先在 kspace_vm_table 圈一块连续领地
+//     "commit_stack_territory"（n × [4K guard + 4K 可用]），再在领地内逐核
+//     只映射可用页；guard 页永久 not-present，栈溢出立即 #PF。
+//     vminfo 因此只看到一块语义明确的领地，而不是 2n 个碎片区间。
 // BSS 只留 g_sched_commit 指针。
 // ═══════════════════════════════════════════════════════════════════════════
 struct sched_commit_area {
     x64_standard_context_v2 frame;              // 必须是首字段：asm 直接用 &area 当帧指针
-    // 发布专用栈：由 stack_alloc() 单独分配 1 个 4 KiB 可用页；[stack_base-4K,
-    // stack_base) 是未映射的 guard page，栈向低处长、踩穿即 #PF（not-present），
-    // 不会再静默改写 frame。stack_top 是 asm 的 rsi（初始 rsp）。
+    // 发布专用栈：领地内每核 4 KiB 可用页；[stack_base-4K, stack_base) 是未映射的
+    // guard page，栈向低处长、踩穿即 #PF（not-present），不会再静默改写 frame。
+    // stack_top 是 asm 的 rsi（初始 rsp）。
     vaddr_t  stack_base;
     vaddr_t  stack_top;
     per_processor_scheduler* sched;             // 本核调度器（补投 prev 要拿 sched_lock）
@@ -258,7 +275,7 @@ struct sched_commit_area {
 // sched_commit_area 大数组。
 static sched_commit_area* g_sched_commit = nullptr;
 
-// 每核提交栈的可用页数（不含 stack_alloc 自带的 guard page）。
+// 每核提交栈的可用页数（领地内每核另有 1 页 guard，见 sched_handoff_init）。
 constexpr uint64_t k_commit_stack_pages = 1;
 
 // asm（src/scheduler/yield.asm）：rsp 切到每核提交栈 → call sched_commit_publish →
@@ -268,7 +285,7 @@ extern "C" [[noreturn]] void sched_commit_and_iret(sched_commit_area* a, uint8_t
 // 在【每核 4 KiB 提交栈】上执行发布：此时本核已不在 prev 的栈上。
 // 语义与旧交接点一致（task_lock 内换登记 + wake_pending 补投），只是发生时机后移。
 //
-// [方案 C] 本函数运行在 stack_alloc() 给的 4 KiB 页上（栈底是不可访问的 guard
+// [方案 C] 本函数运行在 commit_stack_territory 内的 4 KiB 页上（栈底是不可访问的 guard
 // page，踩穿即 #PF，不会静默改写 frame）：**禁止任何堆分配**（new / kalloc /
 // FreePagesAllocator / list_doubly::allocate_node）。ready_queue 节点由 sched()
 // 在切栈之前预先分配好（a->ready_spare），这里只做链接。
@@ -304,6 +321,8 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
         if (enqueue) {
             // 与 insert_ready_task 的语义对齐：idle 不入 ready_queue（try_take 直接兜底）。
             // 其余前置条件已由上面 set_ready() 保证（非空、state==ready）。
+            // [affinity] prev 刚在本核运行 ⇒ 本核必在它的允许集合内（创建期亲和不可变，
+            // 偷取只挑允许的核），因此直接回本核队列；不需要 pick_cpu。
             if (!a->sched->is_the_idle_task(prev)) {
                 spinlock_interrupt_about_guard gs2(a->sched->sched_lock);
                 if (!a->sched->ready_queue.link_prepared_back(a->ready_spare))
@@ -326,20 +345,29 @@ void sched_handoff_init()
     if (n == 0 || n > MAX_PROCESSORS_COUNT) n = MAX_PROCESSORS_COUNT;
     g_sched_ncpu = n;
 
-    // ── 提交区：BSS 只留指针，本体按真实核数堆分配（首次调度前，只做一次）──
+    // [affinity] task::affinity 是 u64 掩码：CPU 数 > 64 时 1ull<<cpu 会越界，
+    // 且高位无法表示。本跳不做位图扩容，直接 fail-fast，避免静默半支持。
+    if (n > 64)
+        init_fatal::halt(SRC_LOC());
+
+    // ── 提交区本体：纯 RAM + 内核生命周期，FPA 精确分配，主窗口直接访问 ──
+    // 不登记独立 VM 区间：它不是设备/越界风险内存，没必要占用一块 VA 映射；
+    // PHYACC_VA 是内核既有的「脚踏实地 RAM」访问方式（与 NVMe DMA 数组同源）。
     if (g_sched_commit != nullptr)
         return;
 
-    const uint64_t bytes = (uint64_t)n * sizeof(sched_commit_area);
-    const uint64_t pages = (bytes + 0xFFFull) >> 12;
-    KURD_t kurd{};
-    void* raw = __wrapped_pgs_valloc(&kurd, pages,
-                                     page_state_t::kernel_pinned, 12,
-                                     "sched_commit_area");
-    if (raw == nullptr || error_kurd(kurd))
+    const uint64_t commit_bytes = (uint64_t)n * sizeof(sched_commit_area);
+    const uint64_t commit_pages = (commit_bytes + 0xFFFull) >> 12;
+    KURD_t commit_kurd{};
+    const phyaddr_t commit_pbase = FreePagesAllocator::alloc(
+        commit_pages << 12,
+        BUDDY_ALLOC_EXACT,
+        page_state_t::kernel_pinned,
+        commit_kurd);
+    if (commit_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(commit_kurd))
         init_fatal::halt(SRC_LOC());
-    g_sched_commit = static_cast<sched_commit_area*>(raw);
-    __builtin_memset(g_sched_commit, 0, pages << 12);
+    g_sched_commit = reinterpret_cast<sched_commit_area*>(PHYACC_VA(commit_pbase));
+    __builtin_memset(g_sched_commit, 0, commit_pages << 12);
 
     for (uint32_t i = 0; i < MAX_PROCESSORS_COUNT; ++i) {
         g_cpu_running[i] = nullptr;
@@ -347,17 +375,53 @@ void sched_handoff_init()
         g_cpu_in_sched[i] = 0;
     }
 
+    // ── 提交栈领地：先圈地，再内部逐核映射（guard 页永久缺页）──
+    // 布局（每核 stride = 1 guard + k_commit_stack_pages 可用）：
+    //   [i*stride + 0] guard（不映射，#PF not-present）
+    //   [i*stride + 1 .. i*stride + k] 可用栈，RSP 从栈顶向下长
+    // VA 与 PA 偏移保持一致（与 hdstacks 领地同构），便于 vminfo/事后核对。
+    const uint64_t pages_per_cpu = k_commit_stack_pages + 1;   // +1 guard
+    const uint64_t territory_pages = (uint64_t)n * pages_per_cpu;
+    KURD_t stack_kurd{};
+    const phyaddr_t stack_pbase = FreePagesAllocator::alloc(
+        territory_pages << 12,
+        BUDDY_ALLOC_EXACT,
+        page_state_t::kernel_pinned,
+        stack_kurd);
+    if (stack_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(stack_kurd))
+        init_fatal::halt(SRC_LOC());
+
+    spinlock_interrupt_about_guard territory_guard(kspace_pagetable_modify_lock);
+
+    const vaddr_t territory_vaddr = kspace_vm_table->alloc_available_space(
+        territory_pages << 12, (uint32_t)(stack_pbase % 0x40000000));
+    if (territory_vaddr == 0)
+        init_fatal::halt(SRC_LOC());
+
+    vm_interval territory = {
+        .vpn    = territory_vaddr >> 12,
+        .ppn    = stack_pbase >> 12,
+        .npages = territory_pages,
+        .access = KspacePageTable::PG_RW,
+    };
+    if (!kspace_vm_table->insert(true, true, territory, "commit_stack_territory"))
+        init_fatal::halt(SRC_LOC());
+
     for (uint32_t i = 0; i < n; ++i) {
-        sched_commit_area* const a = &g_sched_commit[i];
-        KURD_t sk{};
-        char stack_name[64];
-        interval_name_with_id(stack_name, sizeof(stack_name),
-                              "commit_stack_of_processor_", i);
-        const vaddr_t base = stack_alloc(&sk, k_commit_stack_pages, stack_name);
-        if (base == 0 || error_kurd(sk))
+        const uint64_t off = ((uint64_t)i * pages_per_cpu + 1) << 12;
+        vm_interval map = {
+            .vpn    = (territory_vaddr + off) >> 12,
+            .ppn    = (stack_pbase + off) >> 12,
+            .npages = k_commit_stack_pages,
+            .access = KspacePageTable::PG_RW,
+        };
+        KURD_t map_kurd = KspacePageTable::enable_VMentry(map);
+        if (error_kurd(map_kurd))
             init_fatal::halt(SRC_LOC());
-        a->stack_base   = base;
-        a->stack_top    = base + (k_commit_stack_pages << 12);
+
+        sched_commit_area* const a = &g_sched_commit[i];
+        a->stack_base   = territory_vaddr + off;
+        a->stack_top    = a->stack_base + (k_commit_stack_pages << 12);
         a->cpu          = i;
         a->need_publish = 0;
         a->ready_spare  = nullptr;
@@ -388,6 +452,34 @@ bool sched_running_off_cpu(const task* t, uint32_t self_cpu)
     return false;
 }
 
+// ── [affinity] 创建期 CPU 亲和：u64 位图，0 = 无约束 ─────────────────────
+// 字段在创建期写入、发布后只读（见 task.h），所以这里直接用普通读。
+uint64_t scheduler_valid_cpu_mask()
+{
+    const uint32_t n = logical_processor_count;
+    if (n == 0 || n >= 64) return ~0ull;
+    return (1ull << n) - 1ull;
+}
+
+bool task_allows_cpu(const task* t, uint32_t cpu)
+{
+    if (t == nullptr) return false;
+    const uint64_t aff = t->affinity;
+    if (aff == 0) return true;               // 随波逐流：任核可跑、可偷
+    if (cpu >= 64) return false;
+    return (aff & (1ull << cpu)) != 0;
+}
+
+uint32_t task_pick_cpu(const task* t, uint32_t belonged, uint32_t fallback)
+{
+    const uint64_t aff = (t != nullptr) ? t->affinity : 0;
+    if (aff == 0) return belonged;           // 无约束：沿用软亲和（上次核）
+    const uint64_t m = aff & scheduler_valid_cpu_mask();
+    if (m == 0) return fallback;             // 创建期已拒绝；防御字段被写坏
+    if (belonged < 64 && (m & (1ull << belonged)) != 0) return belonged;
+    return (uint32_t)__builtin_ctzll(m);
+}
+
 void per_processor_scheduler::sched()
 {
     // ── WRAITH 首爆取证：入口指纹（连锁的「叶」；resched→next_task→sched）──
@@ -415,6 +507,12 @@ void per_processor_scheduler::sched()
             ++examined;
             if (popped && sched_running_off_cpu(popped, self_cpu)) {
                 s->ready_queue.push_back(popped);   // 延后
+                continue;
+            }
+            // [affinity] 硬约束：本核不在候选的允许集合内就绝不领走，放回原队列，
+            // 由掩码内某个核在它自己的 sched() 里（扫描各队列时）领走。
+            if (popped && !task_allows_cpu(popped, self_cpu)) {
+                s->ready_queue.push_back(popped);   // 非法核延后
                 continue;
             }
             return popped;
@@ -499,7 +597,7 @@ void per_processor_scheduler::sched()
     //   节点，会走 operator new → kalloc → alloc_heap → FreePagesAllocator::alloc
     //   → BCB DFS，这条深度随堆碎片增长的链（实测 ≥2112 B），最先踩到紧随栈底的
     //   iret 帧，表现为 iretq #GP(cs=1)（rip=sched_commit_and_iret）。
-    //   现在：① 分配提到 ⓪；② 提交栈改为 stack_alloc() 的 4 KiB 独立页，栈底自带
+    //   现在：① 分配提到 ⓪；② 提交栈改为 commit_stack_territory 的 4 KiB 独立页，栈底自带
     //   未映射 guard page —— 将来再踩穿是 #PF，而不是静默改写 frame。
     // ═══════════════════════════════════════════════════════════════════════
     if (area->need_publish) {
@@ -556,10 +654,11 @@ KURD_t per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
     }
     return success;
 }
-void per_processor_scheduler::placed_init(per_processor_hardware_stack_t* stacks_ptr)
+void per_processor_scheduler::placed_init(per_processor_hardware_stack_t* stacks_ptr,
+                                          uint32_t processor_id)
 {
     task& t=this->idle;
-    task::idle_specified_constructor(&t);
+    task::idle_specified_constructor(&t, processor_id);
     t.priv_ctx.core_ctx.idtctx.iret.rip=(uint64_t)&common_idle;
     t.priv_ctx.core_ctx.idtctx.iret.cs=K_cs_idx<<3;
     t.priv_ctx.core_ctx.idtctx.iret.ss=K_ds_ss_idx<<3;

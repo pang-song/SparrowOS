@@ -47,6 +47,18 @@ public:
     // bit1 曾是「超时唤醒」，随 5s 超时兜底一起删除（2026-11-06 第 4 跳）。
     volatile uint64_t wake_pending_rax = 0;
     uint32_t belonged_processor_id = 0;
+    // ── [affinity] 创建期 CPU 亲和掩码（2026-12-06）────────────────────────
+    // 有效位 = [0, logical_processor_count)，boot 期已断言该值 ≤ 64。
+    //   0    → 无硬约束（"随波逐流"）：任意核可运行、可被偷取；唤醒仍按
+    //          belonged_processor_id 做软亲和。
+    //   非 0 → 硬约束：只允许在置位的 CPU 上运行。若落点核不在掩码内，
+    //          它宁可留在别的核队列里等允许的核来领，也不会被非法核偷走。
+    // 生命周期：创建期由 creat_kthread 写入，发布到 ready_queue 之后【只读】；
+    //          本跳不提供运行期改亲和，因此调度器读侧不加锁、不加原子。
+    // 拷贝纪律：task 在 task_pool::spawn() 里被拷贝进树节点、get_by_tid 里被
+    //          栈上构造——这两处 affinity 必须为 0（默认值），否则裸字段会被
+    //          复制成两份语义。分配/写入只允许发生在 spawn() 之后。
+    uint64_t affinity = 0;
     spinlock_cpp_t task_lock;
     miusecond_time_stamp_t min_wakeup_stamp = 0;
     x64_standard_context_v2 priv_ctx = {};
@@ -70,7 +82,10 @@ public:
     const char* get_name() const { return name; }
     // name 由调用方提供（生命周期只需覆盖本次调用）；本体在堆上深拷贝。
     static task* basic_constructor(const char* name = nullptr);
-    static void idle_specified_constructor(task* task_ptr);
+    // 每核 idle 专用：从 g_next_tid 取号、绑定所属核、名字固定为 idle_<pid>。
+    // 调用顺序要求：必须在 task_pool::Init() 之后（Init 会把发号器清零），
+    // 这样 idle 先占 0..N-1，kthread spawn 从 N 接着发，不会重号。
+    static void idle_specified_constructor(task* task_ptr, uint32_t processor_id);
     void atomic_load();
     // [FIX-F2 / MS-6] 与 atomic_load() 同 choose 分支，但用【调用方在锁内快照好的】上下文
     // 落地：避免在 task_lock 之外读 priv_ctx 与并发的 kthread_common_save 整结构体赋值竞态。
