@@ -129,13 +129,6 @@ extern "C" uint64_t i8042_char_get_publish_seq();
 extern "C" void i8042_char_wait_event(uint64_t last_publish_seq);
 extern "C" void i8042_char_subscriber_init();
 
-typedef struct {
-    char data[1024];
-    uint16_t len;
-} buff_t;
-
-extern "C" void i8042_blockable_keyboard_listening(buff_t* buf);
-
 // ============================================================
 // text_input_event 控制事件码
 // ============================================================

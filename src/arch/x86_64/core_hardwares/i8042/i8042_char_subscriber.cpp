@@ -3,14 +3,14 @@
 #include <memory/FreePagesAllocator.h>          // FPA：char 环分配
 #include <memory/main_phyaddr_access_window.h>  // PHYACC_VA：内核可写视图
 #include <panic.h>
-#include <debug/kptrace.h>
 #include "log/printk.h"
 u16ka i8042_char_event_tail_idx;
 u64ka i8042_char_publish_seq;
 u64ka i8042_char_drop_count;
 const kbd_char_event* i8042_char_ring_readonly_view = nullptr;
 // char 订阅队列：指针版（第 2 跳），本体直挂、无句柄/全局表。
-// 唤醒方 = char 订阅线程（publish_char_event）；等待方 = i8042_blockable_keyboard_listening。
+// 唤醒方 = char 订阅线程（publish_char_event）；消费方 = kbdcons 测试线程
+// （直接 read_event_by_seq，不再经过旧的阻塞式 listening 接口）。
 Ktemplats::locked_list<task*>* i8042_char_buffer_subscriber_queue;
 
 namespace {
@@ -343,55 +343,5 @@ extern "C" void i8042_char_subscriber_init()
     i8042_char_subscriber_tid = creat_kthread(&pkg, &kurd);
     if(error_kurd(kurd) || i8042_char_subscriber_tid == INVALID_TID){
         i8042_char_subscriber_tid = INVALID_TID;
-    }
-}
-
-extern "C" void i8042_blockable_keyboard_listening(buff_t* buf)
-{
-    // 这个接口设计为"只允许在内核线程上下文里阻塞使用"。
-    if(!kptrace_current_stack_has_kthread_entry() || buf == nullptr){
-        if(buf) buf->len = 0;
-        return;
-    }
-
-    // 持久化消费者序列号，确保跨调用连续性
-    static uint64_t read_seq = 0;
-
-    while(true){
-        uint64_t publish_seq = i8042_char_get_publish_seq();
-        
-        // 首次调用：初始化到当前已发布位置
-        if(read_seq == 0){
-            read_seq = publish_seq;
-        }
-
-        // 等待新数据
-        if(read_seq >= publish_seq){
-            i8042_char_wait_event(read_seq);
-            continue;
-        }
-        
-        // 消费者掉队（未读字符已被覆盖）→ 记一次丢失后跳到安全窗口
-        if((publish_seq - read_seq) > i8042_char_buffer_max_size){
-            i8042_char_drop_count.add_ka(1, atomic_memory_order::relaxed);
-            read_seq = publish_seq - i8042_char_buffer_max_size;
-        }
-
-        // 一次性排出所有可用字符到 buf
-        buf->len = 0;
-        while(read_seq < publish_seq && buf->len < 1024){
-            kbd_char_event ev{};
-            if(i8042_char_read_event_by_seq(read_seq, &ev)){
-                buf->data[buf->len++] = ev.ch;
-            }
-            read_seq++;
-        }
-
-        if(buf->len > 0){
-            return;  // 至少有一个字符时返回
-        }
-
-        // 所有事件都是无效的（filtered out），继续等
-        // 理论上不应进入此分支
     }
 }

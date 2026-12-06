@@ -205,8 +205,8 @@ KURD_t cmd_kbdled(const line_t* line, exec_log_slice& out) {
 // 为什么需要它（设计方 2026-11-06 拍板「加」）：
 //   CI 是 magic-port/kshell 驱动，宿主 sendkey 进不了 guest（九月实测
 //   Docs/i8042_kshell_ci_tests.md §4 T2 BLOCKED）；而 char 队列的等待侧
-//   本来就没有任何生产调用者（i8042_blockable_keyboard_listening 零调用），
-//   只迁代码不造消费者 = 等待侧永远踩不到。
+//   本来就没有生产调用者（旧的阻塞式 listening 接口零调用，已于 2026-12-06
+//   删除），只迁代码不造消费者 = 等待侧永远踩不到。
 // 配套注入手段（不碰宿主 sendkey）：kshell 两条 outb 即可造出**真 IRQ1**：
 //   outb 0x64 0xd2   # QEMU i8042 命令 WRITE_OBUF：挂起 write_cmd
 //   outb 0x60 <code> # 字节被 kbd_queue() → ps2_queue() → ps2_raise_irq()
@@ -227,10 +227,9 @@ static u64ka g_kbdcons_chars;                   // 累计消费字符数
 static void* kbdcons_main(void* not_use)
 {
     (void)not_use;
-    // 直接用 i8042_char_wait_event + read_event_by_seq 组最小消费者：
-    // 不走 i8042_blockable_keyboard_listening —— 那里有 kptrace 栈帧门槛
-    // （只允许「栈上能找到 allkthread_true_enter」的上下文阻塞），对测试线程
-    // 是否命中依赖调用路径，实测会静默早返回成忙循环（第 2 跳首轮 CI 现象）。
+    // 直接用 i8042_char_wait_event + read_event_by_seq 组最小消费者。
+    // 旧的阻塞式 listening 接口已于 2026-12-06 删除（零调用、且其上下文闸门
+    // 依赖 RBP 栈回溯；panic 后的全量转储才是首选取证）。
     // 本消费者要测的正是 block_if_equal 指针版本身，越薄越好。
     uint64_t seen = i8042_char_get_publish_seq();
     while (true) {                               // 永久消费者（见上：无 stop）
