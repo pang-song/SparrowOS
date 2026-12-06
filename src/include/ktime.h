@@ -78,11 +78,12 @@ namespace ktime
     struct timer_node
     {
         Ktemplats::RBIntrusiveNode rb;          // 树钩子（嵌入在属主里）
-        uint64_t      ddline_us;                // 绝对 µs（主键）
+        uint64_t      ddline_us;                // 绝对 µs（主键；0 保留给「未武装」）
         uint64_t      seq;                      // 同 ddline 的稳定序（次键）
         uint64_t    (*func)(void*);             // 到点动作；nullptr = 只作占位
         void*         ctx;                      // token（wake_task 时为 task*）
         node_kind     kind;
+        uint8_t       owner_cpu;                // 注册时所在核（跨核取消用）
         timer_node*   next_due;                 // 仅「已离树、尚未归还属主」期间有效
     };
 
@@ -208,6 +209,32 @@ namespace ktime
 
     /* sched() 出口调用：续时间片 + 按队首武装。未 init 时安全空转。 */
     void renew_slice(uint64_t ddline_us);
+
+    /* ── 通用定时事件（节点由调用方提供并保证生命周期）──────────────
+     *
+     * 回调上下文 = 本核时钟 ISR（IF=0，不持任何时钟队列锁）。契约（违反即
+     * 视为该 commit 未完成）：O(1)、不睡眠、不分配、不取会被任务跨调度持有的锁、
+     * 不调用 resched()/sched()。返回值 TOKEN_FLAG_MASK_TOKEN_SCHEDULE = 请求切换。
+     *
+     * timer_register：把 n 挂进**当前核**的队列，ddline_us 是绝对微秒（禁止 0，
+     *   0 在队列里表示「未武装」）。false = ddline 非法 / 节点已在队列 / fn 为空 /
+     *   时钟队列未初始化。
+     *
+     * timer_cancel_sync：跨核也安全（属主核通过 returnable IPI 执行摘除，
+     *   期间回调若正在跑则等它跑完）。**只能在任务上下文调用**（IF=1）。
+     *   返回 cancelled   = 已摘除，回调此后不会再执行，节点可立即复用/释放；
+     *        already_fired = 它已经到期过（回调可能已执行），节点同样可复用；
+     *        failed        = 无法确认（IPI 超时/忙），节点必须原样保留，稍后再试。
+     */
+    enum class cancel_result : uint8_t
+    {
+        cancelled     = 0,
+        already_fired = 1,
+        failed        = 2,
+    };
+    bool timer_register(timer_node& n, uint64_t ddline_us,
+                        uint64_t (*fn)(void*), void* ctx);
+    cancel_result timer_cancel_sync(timer_node& n);
 
     namespace heart_beat_alarm
     {

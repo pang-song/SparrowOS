@@ -555,6 +555,96 @@ KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ── timer_selftest —— 通用定时事件（timer_register / timer_cancel_sync）──
+//
+// 判据（硬门禁，失败即命令失败）：
+//   ① 4 个 generic 事件都在各自 deadline 之后触发，且触发顺序与 deadline 一致；
+//   ② 「注册后立刻取消」的事件一次都不触发（cancelled）；
+//   ③ 对已经到期的事件再 cancel → already_fired。
+// 回调跑在时钟 ISR 里：只写内存、不打印、不取锁（契约见 ktime.h）。
+namespace {
+
+constexpr uint32_t TS_N = 4;
+
+ktime::timer_node g_ts_node[TS_N];
+uint64_t          g_ts_deadline[TS_N];
+uint64_t          g_ts_fire[TS_N];
+uint32_t          g_ts_fired;
+
+ktime::timer_node g_ts_cancel_node;
+uint32_t          g_ts_cancel_fired;
+
+uint64_t ts_fire_cb(void* ctx)
+{
+    const uint32_t i = (uint32_t)(uintptr_t)ctx;
+    if (i < TS_N) {
+        g_ts_fire[i] = ktime::get_microsecond_stamp();
+        __atomic_fetch_add(&g_ts_fired, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+uint64_t ts_cancel_cb(void* /*ctx*/)
+{
+    __atomic_fetch_add(&g_ts_cancel_fired, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+} // namespace
+
+KURD_t cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
+{
+    g_ts_fired        = 0;
+    g_ts_cancel_fired = 0;
+    for (uint32_t i = 0; i < TS_N; ++i) g_ts_fire[i] = 0;
+
+    const uint64_t now = ktime::get_microsecond_stamp();
+
+    for (uint32_t i = 0; i < TS_N; ++i) {
+        g_ts_deadline[i] = now + 1000ull * (i + 1);
+        if (!ktime::timer_register(g_ts_node[i], g_ts_deadline[i], ts_fire_cb,
+                                   (void*)(uintptr_t)i)) {
+            out.print(klog::level::ERROR, "TIMER_SELFTEST FAIL register i=%u\n", i);
+            return aff_stress_fail();
+        }
+    }
+
+    /* 注册后立刻取消：绝不能触发。 */
+    if (!ktime::timer_register(g_ts_cancel_node, now + 1000000ull, ts_cancel_cb, nullptr)) {
+        out.print(klog::level::ERROR, "TIMER_SELFTEST FAIL register cancel-node\n");
+        return aff_stress_fail();
+    }
+    const ktime::cancel_result cr = ktime::timer_cancel_sync(g_ts_cancel_node);
+    const bool cancel_ok = (cr == ktime::cancel_result::cancelled);
+
+    /* 等所有 deadline 过去（最晚 +4 ms，留 20 ms 余量）。 */
+    kthread_sleep_hres(20000);
+
+    bool order_ok = true;
+    for (uint32_t i = 0; i < TS_N; ++i) {
+        if (g_ts_fire[i] < g_ts_deadline[i]) order_ok = false;
+        if (i > 0 && g_ts_fire[i] < g_ts_fire[i - 1]) order_ok = false;
+    }
+
+    const ktime::cancel_result cr2 = ktime::timer_cancel_sync(g_ts_node[0]);
+    const bool already_ok = (cr2 == ktime::cancel_result::already_fired);
+
+    const bool pass = cancel_ok && (g_ts_cancel_fired == 0) &&
+                      (g_ts_fired == TS_N) && order_ok && already_ok;
+
+    out.print(pass ? klog::level::INFO : klog::level::ERROR,
+              "TIMER_SELFTEST %s fired=%u/%u cancel=%s cancel_fired=%u order=%s already=%s\n",
+              pass ? "PASS" : "FAIL",
+              g_ts_fired, TS_N,
+              cancel_ok ? "cancelled" : "WRONG",
+              g_ts_cancel_fired,
+              order_ok ? "ok" : "BAD",
+              already_ok ? "already_fired" : "WRONG");
+
+    if (!pass) return aff_stress_fail();
+    return KURD_t{};
+}
+
 // ── 注册 ──────────────────────────────────────────────────────
 static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
     {"ps", "List tasks: tid / state / cpu / ctx / name",
@@ -563,6 +653,8 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_affinity_stress, command_risk_level_t::WARNING, false},
     {"sleep_hres", "High-res sleep latency probe: sleep_hres [req_us] [iters]",
         cmd_sleep_hres, command_risk_level_t::SAFE, false},
+    {"timer_selftest", "Generic timer events: register / cancel_sync self-test",
+        cmd_timer_selftest, command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t SCHED_V2_CMD_COUNT =

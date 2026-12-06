@@ -113,8 +113,8 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/ksym_probe.txt"
     },
     {
-      "dest_path": "/scripts/sleep_hres.txt",
-      "src": "${PROJECT_ROOT}/scripts/kshell/sleep_hres.txt"
+      "dest_path": "/scripts/timer_probe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/timer_probe.txt"
     }
   ]
 }

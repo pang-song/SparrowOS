@@ -8,6 +8,7 @@
 #include "arch/x86_64/core_hardwares/tsc.h"
 #include "arch/x86_64/core_hardwares/rtc.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"          // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"   // returnable_ipi_send
 #include "log/printk.h"
 #include "exec_env_detect.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
@@ -288,8 +289,75 @@ void ktime::renew_slice(uint64_t ddline_us)
     base.arm_if_needed(get_microsecond_stamp());
 }
 
+// ── 通用定时事件 ─────────────────────────────────────────────
+namespace
+{
+/* 在属主核的 IPI 处理体里执行：把节点从本核队列摘掉。
+ * IPI 处理体天然 IF=0，与同核时钟 ISR 互斥 ⇒ 不需要额外锁。 */
+uint64_t timer_erase_on_owner(void* arg)
+{
+    ktime::timer_node* n = (ktime::timer_node*)arg;
+    return base_of_self().erase(*n) ? 1ull : 0ull;
+}
+} // namespace
+
+bool ktime::timer_register(timer_node& n, uint64_t ddline_us,
+                           uint64_t (*fn)(void*), void* ctx)
+{
+    if (g_timer_bases == nullptr)          return false;
+    if (fn == nullptr || ddline_us == 0)   return false;   /* 0 = 「未武装」，保留 */
+    if (n.rb.queued)                       return false;   /* 已在某条队列里 */
+
+    uint64_t flags;
+    asm volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    per_cpu_timer_base& b = base_of_self();
+    n.ddline_us = ddline_us;
+    n.seq       = b.next_seq();
+    n.func      = fn;
+    n.ctx       = ctx;
+    n.kind      = node_kind::generic;
+    n.owner_cpu = (uint8_t)fast_get_processor_id();
+    n.next_due  = nullptr;
+    const bool ok = b.insert(n);
+    if (ok) b.arm_if_needed(get_microsecond_stamp());
+    if (flags & (1ull << 9)) asm volatile("sti" ::: "memory");
+    return ok;
+}
+
+ktime::cancel_result ktime::timer_cancel_sync(timer_node& n)
+{
+    if (g_timer_bases == nullptr) return cancel_result::failed;
+
+    const uint32_t self = (uint32_t)fast_get_processor_id();
+    if (n.owner_cpu == self) {
+        /* 同核：cli 后与时钟 ISR 互斥，摘到就是摘到、摘不到就是已经到期。 */
+        uint64_t flags;
+        asm volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+        const bool erased = base_of_self().erase(n);
+        if (flags & (1ull << 9)) asm volatile("sti" ::: "memory");
+        return erased ? cancel_result::cancelled : cancel_result::already_fired;
+    }
+
+    /* 跨核：让属主核自己摘（每核队列 CPU-local，绝不代写别人的队列）。
+     * 回调若正在跑，等它跑完；返回之后回调不会再执行。 */
+    ipi_package_t ipi{};
+    ipi.arg           = &n;
+    ipi.func          = (uint64_t)&timer_erase_on_owner;
+    ipi.id            = n.owner_cpu;
+    ipi.is_apicid     = false;
+    ipi.is_returnable = true;
+    const __uint128_t res = returnable_ipi_send(&ipi);
+    const uint64_t lo = (uint64_t)res;
+    if (lo == 1)
+        return ((uint64_t)(res >> 64) != 0) ? cancel_result::cancelled
+                                            : cancel_result::already_fired;
+
+    pr_err("[ktime] timer_cancel_sync: remote erase failed lo=%llu owner=%u\n",
+           (unsigned long long)lo, (uint32_t)n.owner_cpu);
+    return cancel_result::failed;
+}
+
 // ── Heart beat alarm ─────────────────────────────────────────
-//
 // TCG        → lapic_timer_one_shot（虚拟时钟）
 // KVM/BARE   → lapic_timer_tsc_ddline（硬件 TSC deadline）
 
