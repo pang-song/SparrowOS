@@ -58,6 +58,18 @@ kshell.script.finish = RESET
 # 留成"存在但为空"而不是整行注释：机器 profile 的覆盖项必须能在 base 里
 # 找到同名键（real_mechain_test/tools/bootcfg.py 用这个判拼写错误）。
 kshell_log.target_uuid =
+# ── 每逻辑核电源类 MSR 快照（取证反查；默认关）──────────────────
+# MSR 的作用域是 per-logical-processor（SDM Vol.4 每行 Scope 列）。kshell 的
+# `rdmsr` 只见得到 kshell 所在核，所以「8 个核各自看到什么」必须让每个核自己读：
+#   cpu.msr_report.ap  = 1  → 每个 AP 在 ap_bootstrap_init 里打一份
+#   cpu.msr_report.bsp = 1  → BSP 在 AP bring-up 之前打一份（对照）
+# 读的是一组电源/P-state MSR（0E2/1FC/198/199/1B0/770/774），**只读不写**，
+# 且只看 CPUID 明确枚举存在的（1B0 需 CPUID.06H:ECX[3]、770/774 需 EAX[7]）。
+# 输出「一条 MSR 一行」进全局日志环 → kshell `log flush` 落盘 → 复位后打捞。
+# 默认 0 = 不动：开着会让每次启动多几十行日志。
+cpu.msr_report.ap  = 0
+cpu.msr_report.bsp = 0
+
 # 本次启动的硬指标（B 段）：1 = 要求 i8042 初始化成功，否则 boot fatal。
 #   不写 = 不强制。注：i8042 本身由 init 初始化，判定在 kernel 首跳。
 # require.i8042 = 0

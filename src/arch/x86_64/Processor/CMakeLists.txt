@@ -7,6 +7,7 @@ set(Processor_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/cmpxchg16b.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/fast_get_ids.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/gs_complex_load_gdt_tss.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/msr_report.cpp
 )
 
 add_library(Processor_module OBJECT ${Processor_SOURCE})

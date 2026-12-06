@@ -2,6 +2,8 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"
+#include "arch/x86_64/msr_report.h"
+#include "boot/boot_cfg.h"
 #include "log/printk.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 
@@ -76,6 +78,13 @@ extern "C" uint64_t ap_bootstrap_init()
     // ── 5. Checkpoint: longmode enter ─────────────────────────────────
     longmode_enter_checkpoint.success_word = ~self->slots[PROCESSOR_ID_GS_INDEX];
     asm volatile("sfence");
+
+    /* ── 5b. 电源类 MSR 快照（boot.cfg: cpu.msr_report.ap）──────────────
+     * 必须放在 GS_BASE 装好之后：msr_report_emit 要用 fast_get_processor_id /
+     * fast_get_x2apic_id（都走 GS 槽）。也必须在 AP 自己的核上执行 —— MSR 作用域
+     * 是 per-logical-processor，BSP 代读不到别的核的值（这正是这份报告的意义）。
+     * 默认关；开启后每个核往日志环里打「一条 MSR 一行」，崩溃时最后一行即证据。 */
+    if (g_boot_cfg.cpu_msr_report_ap) msr_report_emit("ap");
 
     // ── 6. 返回 hdstacks 中本核的 rsp0 栈底 ──────────────────────────
     return self->tss.rsp0;

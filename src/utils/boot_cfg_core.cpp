@@ -153,6 +153,18 @@ bool apply_entry(const text_cfg_entry* e, boot_cfg_t* out)
         return false;   // 未知 token → 保持默认 RESET，计 invalid
     }
 
+    // ── kernel 世界：每逻辑核 MSR 快照（取证）──
+    if (text_cfg_key_is(e, "cpu.msr_report.ap")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        out->cpu_msr_report_ap = b;
+        return true;
+    }
+    if (text_cfg_key_is(e, "cpu.msr_report.bsp")) {
+        if (!text_cfg_bool01(e, &b)) return false;
+        out->cpu_msr_report_bsp = b;
+        return true;
+    }
+
     // ── kernel 世界：B 段硬性启动要求 ──
     if (text_cfg_key_is(e, "require.i8042")) {
         if (!text_cfg_bool01(e, &b)) return false;

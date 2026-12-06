@@ -6,6 +6,7 @@
 #include "memory/FreePagesAllocator.h"            // FreePagesAllocator::alloc（4MiB 环内存）
 #include "memory/main_phyaddr_access_window.h"    // PHYACC_VA（主窗口直映射重链）
 #include "arch/x86_64/cpuid_intel.h"
+#include "arch/x86_64/msr_report.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "console/textConsole.h"
 #include "log/init_printk.h"   // 启动期日志（kio::kout 接替者）
@@ -286,6 +287,11 @@ extern "C" void kernel_start()
     // 契约：init.elf 只负责 kernel.elf 的四个高半段，低半 trampoline 由
     // kernel.elf 自己从 kimg 找到并装载（load_low_half_segments）。
     ap_init_patch_idt_pe();
+
+    // ── BSP 自己的电源类 MSR 快照（boot.cfg: cpu.msr_report.bsp）──
+    //   放在 AP bring-up 之前：日志顺序就是「BSP 先报自己的，再逐个 AP 报」，
+    //   对照起来最直观。MSR 是 per-logical-processor，BSP 这一份只代表 BSP。
+    if (g_boot_cfg.cpu_msr_report_bsp) msr_report_emit("bsp");
 
     bsp_init_kurd = ap_init_one_by_one();
     if (error_kurd(bsp_init_kurd)) {

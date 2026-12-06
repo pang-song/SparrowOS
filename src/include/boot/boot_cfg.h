@@ -69,6 +69,12 @@ inline constexpr boot_cfg_key_spec BOOT_CFG_SCHEMA[] = {
     { "spdb.tester.mac",             BOOT_CFG_VAL_TEXT, BOOT_CFG_OWNER_KERNEL },
     { "spdb.handshake_retries",      BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "spdb.handshake_timeout_ms",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
+    // ── kernel 世界：每逻辑核电源类 MSR 快照（取证用；默认全关）──
+    //   MSR 是 per-logical-processor 的（SDM Vol.4 Scope 列），kshell 的 rdmsr
+    //   只看得到 kshell 所在核，所以要在 AP bring-up 窗口让每个核自己读一遍。
+    //   .ap = AP 各自打一份；.bsp = BSP 也打一份（对照）。见 arch/x86_64/msr_report.h。
+    { "cpu.msr_report.ap",  BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_KERNEL },
+    { "cpu.msr_report.bsp", BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_KERNEL },
     { "require.i8042",   BOOT_CFG_VAL_BOOL, BOOT_CFG_OWNER_KERNEL },
     { "panic.mvp",       BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
     { "pt.ring_shift",   BOOT_CFG_VAL_U64,  BOOT_CFG_OWNER_KERNEL },
@@ -154,6 +160,12 @@ struct boot_cfg_t {
     // 继续执行下一行（日志已先 flush，证据不丢）。0 = 不等待。
     uint32_t    kshell_script_job_wait_ms;
     kshell_script_finish_t kshell_script_finish;  // flush 之后的终局
+    // ── 每逻辑核电源类 MSR 快照（cpu.msr_report.*；默认关）──
+    //   MSR 作用域是 per-logical-processor，单核读不到别人的值；这两个开关
+    //   让 AP / BSP 在 bring-up 窗口各自把 cpu 0x0E2/0x1FC/0x198/0x199/0x1B0/
+    //   0x770/0x774 打进日志环，随后由 kshell 落盘打捞。
+    bool        cpu_msr_report_ap;
+    bool        cpu_msr_report_bsp;
     // ── B 段：硬性启动要求（一个要求一个 bool；不进位图，纯 key-value）──
     // 不满足 → boot fatal（收尸）。默认全 false = 不强制任何要求。
     bool        require_i8042;   // require.i8042：本次启动 i8042 必须初始化成功
@@ -209,6 +221,8 @@ inline constexpr boot_cfg_t BOOT_CFG_DEFAULT = {
     // 又不会在丢唤醒时把 shell 永久挂住（超时后照常继续，日志先落盘）。
     .kshell_script_job_wait_ms = 30000,
     .kshell_script_finish = kshell_script_finish_t::RESET,
+    .cpu_msr_report_ap = false,    // 取证开关：默认关（会多几十行日志）
+    .cpu_msr_report_bsp = false,
     .require_i8042 = false,
     .leave_with_log = false,
     .leave_with_log_target_uuid = { 0 },
