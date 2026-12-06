@@ -21,7 +21,7 @@
  *     不假定 BAR0：`Config1.MEMMAP=0` 时 BAR0 是 256 B I/O 窗口。
  *   · 时间：`ktime::microsecond_polling` 只用于 < 1 ms 的寄存器时序
  *     （复位首次 100 µs + 100 × 100 µs 轮询）。更长等待（PHY 自协商 /
- *     链路）属于 phy 段，后续跳会用 `kthread_sleep`，**不在本文件**。
+ *     链路）属于 phy 段，后续跳会用 `kthread_sleep_hres`，**不在本文件**。
  *
  * 为什么复位不暴露成公共方法
  * --------------------------
@@ -48,7 +48,7 @@
 #include <cstdarg>
 
 #include "abi/os_error_definitions.h"                 // KURD_t / error_kurd
-#include "Scheduler/kthread_abi.h"                    // kthread_sleep
+#include "Scheduler/kthread_abi.h"                    // kthread_sleep_hres
 #include "arch/x86_64/PCIe/pcie_type0_bars.h"
 #include "ktime.h"                                    // microsecond_polling
 #include "log/printk.h"                               // klog::printk / level
@@ -511,7 +511,7 @@ loc_code_t r8169_device_v1_t::hw_init_8168g()
                                     static_cast<uint8_t>(
                                         ~(rbits::CmdTxEnb | rbits::CmdRxEnb))));
     flush_mmio();
-    kthread_sleep(1000);   // Linux msleep(1)
+    kthread_sleep_hres(1000);   // Linux msleep(1)
 
     // ② 清 MCU.NOW_IS_OOB。
     write_reg8(regs::MCU,

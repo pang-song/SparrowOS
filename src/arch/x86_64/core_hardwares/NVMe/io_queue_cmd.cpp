@@ -139,7 +139,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
         uint32_t waited = 0;
         while (waited < DRAIN_PER_BIT_MS) {
             if (!sqs[qid].flying_slots[i]) break;
-            kthread_sleep(1 * 1000);
+            kthread_sleep_hres(1 * 1000);
             waited++;
         }
 

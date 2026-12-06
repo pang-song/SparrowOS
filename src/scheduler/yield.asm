@@ -4,7 +4,7 @@ extern sched_commit_publish      ; [FIX-H1] 由 per_processor_scheduler.cpp 提�
 bits 64
 %define kthread_call_ivec 226
 %define KTHREAD_CALL_EXIT   0
-%define KTHREAD_CALL_SLEEP  1
+; 1 号 sleep 于 2026-12-07 退役，编号不复用（见 scheduler_types.h）。
 %define KTHREAD_CALL_YIELD  2
 %define KTHREAD_CALL_WAIT   3
 %define KTHREAD_CALL_BLOCK  4
@@ -116,9 +116,6 @@ global kthread_self_blocked
 kthread_self_blocked:
 KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK
 
-global kthread_sleep
-kthread_sleep:
-KTREAD_CALL_TEMPLATE KTHREAD_CALL_SLEEP
 
 global kthread_wait_truly_wait
 kthread_wait_truly_wait:

@@ -19,7 +19,7 @@
  * 执行上下文（H2b 实机“无响应”修复，2026-11-26）
  * ----------------------------------------------
  *   `probe()` / PHY 段（含 `observe_link` 的 50 ms 轮询）现在要求**线程上下文
- *   且允许睡眠**（H1.5 的 job worker）：≥ 1 ms 的等待一律 `kthread_sleep`，
+ *   且允许睡眠**（H1.5 的 job worker）：≥ 1 ms 的等待一律 `kthread_sleep_hres`，
  *   忙等只保留 < 1 ms 的短时序。实机上 3 s 的 link 忙等会饿死同 CPU 的 shell /
  *   i8042 LED worker，看起来像死锁。
  *   **panic 路径以后必须走单独入口，不能直接复用本函数**（panic 里不能睡眠）。

@@ -15,7 +15,7 @@
 #include "log/exec_log_slice.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/sched_handoff.h"
-#include "Scheduler/kthread_abi.h"        // creat_kthread / kthread_sleep / zombie_observe
+#include "Scheduler/kthread_abi.h"        // creat_kthread / kthread_sleep_hres / zombie_observe
 #include "arch/x86_64/cpuid_intel.h"      // fast_get_processor_id
 #include "arch/x86_64/mem_init.h"         // logical_processor_count
 #include "log/vprintkv2.h"                // klog::format_to（线程名）
@@ -377,7 +377,7 @@ KURD_t cmd_affinity_stress(const line_t* line, exec_log_slice& out)
     while (true) {
         const uint64_t now = ktime::get_microsecond_stamp();
         if (now - start >= budget_us) break;
-        kthread_sleep(50 * 1000);                 // 50ms
+        kthread_sleep_hres(50 * 1000);                 // 50ms
         const uint64_t t = ktime::get_microsecond_stamp() - start;
         if (t < next_report) continue;
         next_report = t + 500 * 1000;             // 每 ~500ms 一次
@@ -408,7 +408,7 @@ KURD_t cmd_affinity_stress(const line_t* line, exec_log_slice& out)
             zombie_observe_results_t z = ZOMBIE_ALIVE;
             (void)zombie_observe(ctx->tids[i], &z);
             if (z == ZOMBIE_DEAD || z == ZOMBIE_TID_NOT_FOUND) { dead = true; break; }
-            kthread_sleep(2 * 1000);
+            kthread_sleep_hres(2 * 1000);
         }
         if (!dead) {
             ++timed_out;
@@ -492,12 +492,12 @@ KURD_t cmd_affinity_stress(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
-// ── sleep_hres —— 高精度睡眠（10 号调用）的端到端时延，附老路径对照 ──
+// ── sleep_hres —— 高精度睡眠（10 号调用）的端到端时延 ──────────
 //
-// 目的：把「唤醒精度受不受 20 ms 时间片兜底限制」变成可测数字，并且**同一条命令
-// 里 A/B 对比两条路径**：
-//   · 1 号 sleep：唤醒只看调度点 → 量级 ~20 ms（时间片兜底）；
-//   · 10 号 sleep_hres：节点挂进每核 deadline 队列 → 由时钟 ISR 按队首唤醒。
+// 目的：把「唤醒精度受不受 20 ms 时间片兜底限制」变成可测数字。
+// 老 1 号 sleep（唤醒只看调度点，量级 ~20 ms）已于 2026-12-07 退役，现在
+// 全仓库只剩这一条睡眠路径；历史对照数字留在
+// Docs/Sched/per_cpu_timer_draft.md 与 commit message 里。
 // 只做观测、不设硬门禁：TCG 是虚拟时钟，抖动量级不可控；KVM / 真机才看具体数字。
 // 用法：sleep_hres [req_us=1000] [iters=20]
 KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
@@ -519,39 +519,27 @@ KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
     if (iters == 0)       iters  = 1;
     if (iters > 1000)     iters  = 1000;
 
-    struct probe_stat { uint64_t min_ov, avg_ov, max_ov; };
-    auto run = [&](bool hres) -> probe_stat {
-        uint64_t min_ov = ~0ull, max_ov = 0, sum_ov = 0;
-        for (uint64_t i = 0; i < iters; ++i) {
-            const uint64_t t0 = ktime::get_microsecond_stamp();
-            if (hres) kthread_sleep_hres(req_us);
-            else      kthread_sleep(req_us);
-            const uint64_t t1 = ktime::get_microsecond_stamp();
-            const uint64_t el = (t1 >= t0) ? (t1 - t0) : 0;
-            const uint64_t ov = (el >= req_us) ? (el - req_us) : 0;
-            if (ov < min_ov) min_ov = ov;
-            if (ov > max_ov) max_ov = ov;
-            sum_ov += ov;
-        }
-        return probe_stat{min_ov, sum_ov / iters, max_ov};
-    };
-
-    const probe_stat h = run(true);
-    const probe_stat o = run(false);
+    uint64_t min_ov = ~0ull, max_ov = 0, sum_ov = 0;
+    for (uint64_t i = 0; i < iters; ++i) {
+        const uint64_t t0 = ktime::get_microsecond_stamp();
+        kthread_sleep_hres(req_us);
+        const uint64_t t1 = ktime::get_microsecond_stamp();
+        const uint64_t el = (t1 >= t0) ? (t1 - t0) : 0;
+        const uint64_t ov = (el >= req_us) ? (el - req_us) : 0;
+        if (ov < min_ov) min_ov = ov;
+        if (ov > max_ov) max_ov = ov;
+        sum_ov += ov;
+    }
+    const uint64_t avg_ov = sum_ov / iters;
     /* 与 20 ms 兜底对比：avg 明显更小 = 唤醒确实来自 deadline 队列本身。 */
-    const bool hres_ok = (h.avg_ov < 5000);
+    const bool hres = (avg_ov < 5000);
 
     out.print(klog::level::INFO,
               "SLEEP_HRES req_us=%llu iters=%llu min_ov_us=%llu avg_ov_us=%llu "
               "max_ov_us=%llu hint=%s\n",
               (unsigned long long)req_us, (unsigned long long)iters,
-              (unsigned long long)h.min_ov, (unsigned long long)h.avg_ov,
-              (unsigned long long)h.max_ov, hres_ok ? "hres" : "coarse");
-    out.print(klog::level::INFO,
-              "SLEEP_OLD  req_us=%llu iters=%llu min_ov_us=%llu avg_ov_us=%llu max_ov_us=%llu\n",
-              (unsigned long long)req_us, (unsigned long long)iters,
-              (unsigned long long)o.min_ov, (unsigned long long)o.avg_ov,
-              (unsigned long long)o.max_ov);
+              (unsigned long long)min_ov, (unsigned long long)avg_ov,
+              (unsigned long long)max_ov, hres ? "hres" : "coarse");
     return KURD_t{};
 }
 

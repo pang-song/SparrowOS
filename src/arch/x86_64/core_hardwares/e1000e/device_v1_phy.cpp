@@ -19,7 +19,7 @@
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // STATUS 的 LU/SPEED/FD
-#include "Scheduler/kthread_abi.h"                       // kthread_sleep（link 轮询，≥1 ms 一律睡）
+#include "Scheduler/kthread_abi.h"                       // kthread_sleep_hres（link 轮询，≥1 ms 一律睡）
 #include "ktime.h"                                       // get_microsecond_stamp
 #include "log/printk.h"                                  // log_line 格式化（vprintkv2）+ 持久环兜底
 
@@ -635,7 +635,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         if (waited_us >= kLinkStableTimeoutUs)
             break;
 
-        kthread_sleep(kLinkPollIntervalUs);   // 100 ms：睡眠，不忙等
+        kthread_sleep_hres(kLinkPollIntervalUs);   // 100 ms：睡眠，不忙等
     }
 
     link_state_ = up ? link_state_t::up : link_state_t::down;

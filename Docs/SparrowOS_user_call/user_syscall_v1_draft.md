@@ -108,7 +108,7 @@ dispatcher（唯一）→  kurd_to_errno()  →  int64_t（-errno 或非负结�
 | 60 | `exit` | 终止**当前线程** | 调度器 set_dead / zombie |
 | 231 | `exit_group` | 终止**整个进程** | 同上 + 组内广播 |
 | 228 | `clock_gettime` | `CLOCK_MONOTONIC` / `CLOCK_REALTIME` | `ktime` + `wall_clock_point_t` |
-| 35 | `nanosleep` | 阻塞到指定相对时间 | 阻塞队列 + `min_wakeup_stamp` |
+| 35 | `nanosleep` | 阻塞到指定相对时间 | `ktime` 每核 deadline 队列（`kthread_sleep_hres`）|
 
 **判据**：静态程序 `write(1, "hello\n")` 后 `nanosleep(1s)`。
 

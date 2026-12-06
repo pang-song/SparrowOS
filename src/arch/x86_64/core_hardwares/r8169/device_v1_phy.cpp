@@ -19,12 +19,12 @@
  * 执行上下文
  * ----------
  *   `phy_bringup()` 要求线程上下文且允许睡眠：自协商/链路等待是 100 ms
- *   量级的 `kthread_sleep`，不是忙等。panic 路径不能复用本文件。
+ *   量级的 `kthread_sleep_hres`，不是忙等。panic 路径不能复用本文件。
  */
 
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
-#include "Scheduler/kthread_abi.h"                    // kthread_sleep
+#include "Scheduler/kthread_abi.h"                    // kthread_sleep_hres
 #include "ktime.h"                                    // microsecond_polling
 #include "log/printk.h"                               // klog::level
 
@@ -642,7 +642,7 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
             break;
         case fwabi::opcode::PHY_DELAY_MS:
             if (d != 0)
-                kthread_sleep(static_cast<uint64_t>(d) * 1000ull);
+                kthread_sleep_hres(static_cast<uint64_t>(d) * 1000ull);
             break;
         default:
             return false;
@@ -725,7 +725,7 @@ loc_code_t r8169_device_v1_t::phy_wait_link(uint32_t timeout_ms,
                      static_cast<unsigned>(bmsr), aneg ? 1u : 0u);
             return 0;   // 链路没起由 *up 表达，不是调用失败
         }
-        kthread_sleep(100000u);   // 100 ms
+        kthread_sleep_hres(100000u);   // 100 ms
     }
 }
 
@@ -821,7 +821,7 @@ loc_code_t r8169_device_v1_t::phy_wait_link_stable(uint32_t settle_ms,
             return SRC_LOC();
         }
 
-        kthread_sleep(static_cast<uint64_t>(kStablePollMs) * 1000ull);
+        kthread_sleep_hres(static_cast<uint64_t>(kStablePollMs) * 1000ull);
     }
 }
 
@@ -860,7 +860,7 @@ loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(uint32_t link_timeout_ms,
                      static_cast<unsigned>(bmcr));
             return SRC_LOC();
         }
-        kthread_sleep(static_cast<uint64_t>(
+        kthread_sleep_hres(static_cast<uint64_t>(
             phyabi::soft_reset_poll_interval_ms) * 1000ull);
     }
     log_line(klog::level::INFO,

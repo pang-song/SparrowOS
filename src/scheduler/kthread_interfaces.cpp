@@ -10,12 +10,10 @@
  *   调用前必须释放所有 RAII 锁守卫（spinlock_guard / spinlock_interrupt_about_guard），
  *   否则锁在析构前就飞走，永久泄漏。
  *
- * ── scheduler.sleep_tasks_wake() ──
- *   内部两次获取/释放 this->sched_lock：
- *     ① 遍历 sleep_queue 收集到期的任务到本地 list
- *     ② 遍历本地 list 调用 insert_ready_task
- *   两次获取之间有短暂的 sched_lock 释放窗口。
- *   调用者不可持有任何调度器锁。
+ * ── 睡眠到期不再在这里处理 ──
+ *   老 sleep_queue 与 sleep_tasks_wake() 已于 2026-12-07 退役：睡眠节点现在挂在
+ *   ktime 的每核 deadline 队列上，由时钟 ISR（ktime::timer_tick）按队首唤醒，
+ *   回调 sched_timer_wake_task 只做「set_ready + 入就绪队列」，不扫描、不分配。
  * ========================================================================== */
 
 #include "Scheduler/per_processor_scheduler.h"
@@ -389,7 +387,7 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
 //
 // 到点唤醒回调：由本核时钟 ISR（ktime::timer_tick）在 IF=0、不持任何时钟队列锁
 // 的上下文里调用。契约：O(1)、不睡眠、不分配；只按「task_lock → 目标核
-// sched_lock」各取一次，两者不嵌套（与 sleep_tasks_wake 的批量形状一致）。
+// sched_lock」各取一次，两者不嵌套（一次只持一把锁）。
 static uint64_t sched_timer_wake_task(void* ctx)
 {
     task* w = (task*)ctx;
@@ -454,28 +452,6 @@ static uint64_t sched_timer_wake_task(void* ctx)
                     (char*)"scheduler returned after hres sleep (blocked task)");
 }
 
-[[noreturn]] void kthread_sleep_cppenter(x64_standard_context_v2*context)
-{
-    per_processor_scheduler*scheduler=get_other_scheduler(fast_get_processor_id());
-    task* sleeper_task=(task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
-    {
-        spinlock_interrupt_about_guard g(sleeper_task->task_lock);
-        kthread_common_save(context,true,sleeper_task);
-        sleeper_task->min_wakeup_stamp=ktime::get_microsecond_stamp()+context->rdi;
-        if (!sleeper_task->set_blocked())
-            panic_with_kurd(context, make_kthreads_set_state_fatal());
-        sleeper_task->on_blockers_queue_bit = true;
-        sleeper_task->task_event_shift( task::event_type_t::sleep);
-        {
-        spinlock_interrupt_about_guard h(scheduler->sched_lock);
-        scheduler->sleep_queue.insert(sleeper_task);
-        }
-    }
-    
-    scheduler->next_task_with_routine();
-    panic_with_kurd(context, make_kthreads_set_state_fatal(),
-                    (char*)"scheduler returned after sleep (blocked task)");
-}
 // ── 指针版 block_if_equal（调用号 7，唯一的阻塞入口）──────────────────
 // arg0 直接是等待队列本体（Ktemplats::locked_list<task*>*）：无全局容器、
 // 无 bq_id_t 查表、无 container_lock 读锁 + rb_map::find。
@@ -519,8 +495,8 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
             blocked_task->task_event_shift(wait_type);
             blocked_task->on_blockers_queue_bit = true;
             blocked_task->wait_kind = wait_kind;
-            // min_wakeup_stamp 只服务 sleep_queue（kthread_sleep）；阻塞在等待队列上的
-            // 任务不参与任何扫描，无需写它。
+            // 阻塞在等待队列上的任务不挂 deadline 队列，也不需要任何时间戳字段：
+            // 它们只由唤醒者 pop + flush 叫醒（本原语无超时兜底）。
             if (!q->inner.push_back(blocked_task)) {
                 // 节点分配失败 = 任务已 blocked 却没进队：没有任何路径会来唤它，
                 // 而本原语无超时兜底 → 静默返回就是永久挂起，必须就地炸。
@@ -635,11 +611,6 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
         case kthread_call_num::exit:
         {
             kthread_exit_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::sleep:
-        {
-            kthread_sleep_cppenter(frame);
             break;
         }
         case kthread_call_num::sleep_hres:

@@ -425,7 +425,7 @@ static void* i8042_led_worker_main(void* not_use){
                                (uint64_t*)&i8042_led_seq_block_token, seen,
                                task::event_type_t::wait_other);
             } else {
-                kthread_sleep(1000000);
+                kthread_sleep_hres(1000000);
             }
             continue;
         }

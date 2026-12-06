@@ -16,7 +16,7 @@
 #include "shell/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
 #include "arch/x86_64/core_hardwares/i8042.h"               // i8042_post_sched_init
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
-#include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep
+#include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep_hres
 #include "boot/boot_cfg.h"                                   // g_boot_cfg（ymir 世界选择）
 #include "boot/memdump_boot.h"                               // TEST_MEMDUMP 启动期转储
 #include "Scheduler/sleep_sync_selftest.h"                   // TEST_SYNC 合成回归
@@ -35,7 +35,7 @@
 // 先睡 200ms：等 AP 都已经进 idle/调度，才制造「真线程运行时」的现场。
 static void* panic_probe_thread(void*)
 {
-    kthread_sleep(200000);                       // 200ms（该接口单位 µs）
+    kthread_sleep_hres(200000);                       // 200ms（该接口单位 µs）
     volatile uint64_t* p = (volatile uint64_t*)0;
     *p = 0xdeadbeef;                             // 写地址 0 → #PF，errcode 存在
     return nullptr;
@@ -135,7 +135,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
 
     while (true)
     {
-        kthread_sleep(1000000);
+        kthread_sleep_hres(1000000);
     }
 
     return nullptr;

@@ -76,7 +76,7 @@ bool NVMe_Controller::wait_for_ready(head_regs_t* regs, bool target,
         uint32_t csts = regs->controller_status;
         if (csts & CSTS_CFS) return false;
         if (((csts & CSTS_RDY) != 0) == target) return true;
-        kthread_sleep(1 * 1000);
+        kthread_sleep_hres(1 * 1000);
         remain_ms--;
     }
     return false;
@@ -1057,7 +1057,7 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
             result = shutdown_fail(reasons::shst_timeout);
             break;
         }
-        kthread_sleep(1 * 1000);
+        kthread_sleep_hres(1 * 1000);
     }
 
     // ---- 4. SHUTTING_DOWN → SHUTDOWN：主机资源（ring / BAR / MSI-X）按设计保留 ----

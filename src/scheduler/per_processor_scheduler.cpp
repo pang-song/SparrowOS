@@ -22,53 +22,6 @@ static void* secure_hlt_wrapper(void* unused) {
     return nullptr;
 }
 
-// ── sleep_queue_t::insert ──
-KURD_t per_processor_scheduler::sleep_queue_t::insert(task* task_ptr)
-{
-    if (task_ptr == nullptr) return KURD_t();
-
-    node* n = allocate_node(task_ptr);
-    if (n == nullptr) return KURD_t();       /* 注入堆可失败 */
-
-    if (!m_head) {
-        m_head = m_tail = n;
-        ++m_size;
-        return KURD_t();
-    }
-
-    const miusecond_time_stamp_t new_stamp = task_ptr->min_wakeup_stamp;
-    node* cur = m_head;
-    while (cur) {
-        task* cur_task = cur->value;
-        if (cur_task && cur_task->min_wakeup_stamp > new_stamp) {
-            break;
-        }
-        cur = cur->next;
-    }
-
-    if (!cur) {
-        n->prev = m_tail;
-        m_tail->next = n;
-        m_tail = n;
-        ++m_size;
-        return KURD_t();
-    }
-
-    if (cur == m_head) {
-        n->next = m_head;
-        m_head->prev = n;
-        m_head = n;
-        ++m_size;
-        return KURD_t();
-    }
-
-    n->next = cur;
-    n->prev = cur->prev;
-    cur->prev->next = n;
-    cur->prev = n;
-    ++m_size;
-    return KURD_t();
-}
 namespace {
 constexpr uint64_t kthread_yield_saved_stack_delta = 16 * sizeof(uint64_t);
 constexpr uint32_t invalid_task_id = ~0u;
@@ -131,97 +84,6 @@ KURD_t per_processor_scheduler::default_fail()
 KURD_t per_processor_scheduler::default_fatal()
 {
     return set_fatal_result_level(default_kurd());
-}
-void per_processor_scheduler::sleep_tasks_wake()
-{
-    // ── WRAITH 首爆取证探针（只读自证；不改任何时序）──
-    // 报告 w13：本函数帧底保存槽 [rbp-0x268] 被「取时帧」覆盖 → 野 this=0x2C700。
-    // 这里只增一个局部 oracle（GS 真值），用 this≠get_self_scheduler() 捕捉帧底被踩：
-    //   · GS 真值不受任何栈槽污染影响，是最鲁棒的判定；
-    //   · 刻意不加多余局部，尽量减少对帧布局的扰动（降低 Heisenbug 风险）。
-    per_processor_scheduler* const self_sched = get_self_scheduler();
-    WRAITH_TRACE("W0 sleep_wake pid=%u this=%llx self=%llx gs=%llx rsp=%llx\n",
-        (unsigned)fast_get_processor_id(),
-        (unsigned long long)(uint64_t)this,
-        (unsigned long long)(uint64_t)self_sched,
-        (unsigned long long)wraith::gs_now(),
-        (unsigned long long)wraith::rsp_now());
-    if (this != self_sched) {
-        // 入口 this 即野（帧底保存槽在进入前已坏，或调用方传错）。
-        WRAITH_LOG("W1 WILD-THIS-ENTRY pid=%u this=%llx self=%llx gs=%llx rsp=%llx\n",
-            (unsigned)fast_get_processor_id(),
-            (unsigned long long)(uint64_t)this,
-            (unsigned long long)(uint64_t)self_sched,
-            (unsigned long long)wraith::gs_now(),
-            (unsigned long long)wraith::rsp_now());
-        panic_with_kurd(default_fatal());
-    }
-
-    while (true) {
-        constexpr uint8_t BATCH_MAX = 64;
-        task* batch[BATCH_MAX];
-        uint8_t batch_count = 0;
-        KURD_t kurd;
-        miusecond_time_stamp_t current_stamp = ktime::get_microsecond_stamp();
-
-        {
-            if (this != self_sched) {
-                // 帧底 [rbp-0x268] 在同一次调用执行途中被覆盖（w13 崩点=line171）。
-                // 用 GS 真值 self_sched 判定：不依赖任何栈槽。
-                WRAITH_LOG("W2 SLOT-CLOBBER@1 pid=%u this=%llx self=%llx gs=%llx rsp=%llx\n",
-                    (unsigned)fast_get_processor_id(),
-                    (unsigned long long)(uint64_t)this,
-                    (unsigned long long)(uint64_t)self_sched,
-                    (unsigned long long)wraith::gs_now(),
-                    (unsigned long long)wraith::rsp_now());
-                panic_with_kurd(default_fatal());
-            }
-            spinlock_interrupt_about_guard g(this->sched_lock);
-            while (batch_count < BATCH_MAX) {
-                task** candidate = this->sleep_queue.front();
-                if (!candidate) break;
-                task* candidate_task = *candidate;
-                if (candidate_task->min_wakeup_stamp > current_stamp) break;
-                this->sleep_queue.pop_front();
-                batch[batch_count++] = candidate_task;
-            }
-        }
-        if (batch_count == 0) break;
-
-        for (uint8_t i = 0; i < batch_count; i++) {
-            spinlock_interrupt_about_guard g(batch[i]->task_lock);
-            batch[i]->on_blockers_queue_bit = false;
-            if (!batch[i]->set_ready())
-                panic_with_kurd(make_sched_set_state_fatal());
-        }
-
-        {
-            if (this != self_sched) {
-                // ← 与 w13 崩溃点（第三条 g(this->sched_lock)）同址。
-                WRAITH_LOG("W3 SLOT-CLOBBER@3 pid=%u this=%llx self=%llx gs=%llx rsp=%llx\n",
-                    (unsigned)fast_get_processor_id(),
-                    (unsigned long long)(uint64_t)this,
-                    (unsigned long long)(uint64_t)self_sched,
-                    (unsigned long long)wraith::gs_now(),
-                    (unsigned long long)wraith::rsp_now());
-                panic_with_kurd(default_fatal());
-            }
-        }
-        // [affinity] 睡眠到期不一定回「正在跑定时器的那一核」：按掩码选落点。
-        // 旧实现一律入 this 队列，对绑核睡眠者是错的落点（虽会被 try_take 挡住，
-        // 但要多绕一圈才被允许的核领走）。affinity==0 时 pick 返回 belonged。
-        for (uint8_t i = 0; i < batch_count; i++) {
-            task* w = batch[i];
-            const uint32_t target_cpu = task_pick_cpu(
-                w, w->belonged_processor_id, fast_get_processor_id());
-            per_processor_scheduler* target = get_other_scheduler(target_cpu);
-            spinlock_interrupt_about_guard g(target->sched_lock);
-            kurd = target->insert_ready_task(w);
-            if (error_kurd(kurd)) {
-                panic_with_kurd(kurd);
-            }
-        }
-    }
 }
 task* volatile g_cpu_running[MAX_PROCESSORS_COUNT];
 task* volatile g_cpu_leaving[MAX_PROCESSORS_COUNT];   // [FIX-H1] 正在离开本核栈的任务
@@ -722,9 +584,6 @@ void per_processor_scheduler::next_task_with_routine()
         const uint32_t c = fast_get_processor_id();
         if (c < MAX_PROCESSORS_COUNT) g_cpu_in_sched[c] = 1;
     }
-    // 睡眠队列超时唤醒
-    sleep_tasks_wake();
-
     // 调度
     sched();
 }

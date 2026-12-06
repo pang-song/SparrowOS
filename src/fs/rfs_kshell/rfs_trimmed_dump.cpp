@@ -387,7 +387,7 @@ bool dump_stop(char* reason, uint32_t cap)
                 (unsigned long)g_tid, (unsigned long)kReapBudgetUs);
             return false;
         }
-        kthread_sleep(kReapPollUs);
+        kthread_sleep_hres(kReapPollUs);
     }
 
     (void)release_kthread(g_tid);
@@ -649,7 +649,7 @@ void dump_boot_test()
                        (unsigned long)(sv.total_bytes >> 20),
                        (unsigned long)sv.age_ms);
         }
-        kthread_sleep(500ULL * 1000ULL);
+        kthread_sleep_hres(500ULL * 1000ULL);
     }
 
     /* 收尾：把剩余日志吐到串口，然后收尸（释放租约 + busy）。 */

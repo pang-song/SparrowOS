@@ -50,7 +50,7 @@
  * 执行上下文（H2b 实机“无响应”修复，2026-11-26）
  * ----------------------------------------------
  *   `probe()` / PHY 访问现在要求**线程上下文且允许睡眠**（H1.5 的 job worker）：
- *   ≥ 1 ms 的硬件等待一律 `kthread_sleep(us)`，只有 100/300 us、MDIC 50 us
+ *   ≥ 1 ms 的硬件等待一律 `kthread_sleep_hres(us)`，只有 100/300 us、MDIC 50 us
  *   这类短等待才忙等。原因：PCH 的 ULP/reset/LANPHYPC/LAN_INIT 累计可达
  *   数百 ms，忙等会饿死同 CPU 的 shell / i8042 LED worker。
  *   **panic 路径以后必须走单独入口，不能直接复用本函数**（panic 里不能睡眠）。
@@ -61,7 +61,7 @@
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // bits::ctrl / extcnf_ctrl / fwsm
 #include "arch/x86_64/core_hardwares/e1000e/nvm.hpp"        // nvm::eeprom::SUM（校验和自证）
 #include "arch/x86_64/core_hardwares/e1000e/phy.hpp"        // hv / igp / smb / ulp / mii
-#include "Scheduler/kthread_abi.h"                           // kthread_sleep（≥1 ms 不忙等）
+#include "Scheduler/kthread_abi.h"                           // kthread_sleep_hres（≥1 ms 不忙等）
 #include "ktime.h"                                          // microsecond_polling（短延时）
 #include "log/printk.h"                                     // klog::printk
 
@@ -105,8 +105,8 @@ constexpr uint32_t kResetBlockPollMs    = 10;   // usleep_range(10000, 11000)（
 constexpr uint32_t kMasterDisablePoll    = 200;
 constexpr uint64_t kMasterDisablePollUs  = 100;
 constexpr uint32_t kChipResetSettleMs    = 10;
-// ⚠ 单位是**毫秒**，必须经 `wait_ms()` 喂给 `kthread_sleep`（后者吃微秒）。
-// 2026-11-29 的实机死锁就是这里把 20 直接传给了 `kthread_sleep`（= 20 µs）。
+// ⚠ 单位是**毫秒**，必须经 `wait_ms()` 喂给 `kthread_sleep_hres`（后者吃微秒）。
+// 2026-11-29 的实机死锁就是这里把 20 直接传给了 `kthread_sleep_hres`（= 20 µs）。
 constexpr uint32_t kChipResetDelayMs     = 20;
 constexpr uint32_t kCfgDoneDelayMs      = 10;   // e1000e_get_cfg_done_generic: mdelay(10)（phy.c:2169）
 constexpr uint32_t kLanInitTimeout      = 300;  // E1000_ICH8_LAN_INIT_TIMEOUT = 1500 × 200 us
@@ -179,7 +179,7 @@ inline void wait_us(uint64_t us)
 inline void wait_ms(uint32_t ms)
 {
     if (ms != 0)
-        kthread_sleep(static_cast<miusecond_time_stamp_t>(ms) * 1'000u);
+        kthread_sleep_hres(static_cast<miusecond_time_stamp_t>(ms) * 1'000u);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -208,7 +208,7 @@ loc_code_t pch_swflag_acquire(phy_ctx& ctx)
                          (unsigned)extcnf_ctrl);
             return SRC_LOC();
         }
-        kthread_sleep(kSwflagPollIntervalUs);
+        kthread_sleep_hres(kSwflagPollIntervalUs);
         extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
         --timeout;
     }
@@ -223,7 +223,7 @@ loc_code_t pch_swflag_acquire(phy_ctx& ctx)
             return 0;
         if (timeout == 0)
             break;
-        kthread_sleep(kSwflagPollIntervalUs);
+        kthread_sleep_hres(kSwflagPollIntervalUs);
         --timeout;
     }
 
@@ -496,7 +496,7 @@ loc_code_t pch_reconfigure_k1_locked(phy_ctx& ctx)
     mmio_write32(ctx.regs, regs::FEXTNVM12, fextnvm12);
 
     // Wait for the interface to settle（1.1 ms：走睡眠，不忙等）
-    kthread_sleep(kK1SettleUs);
+    kthread_sleep_hres(kK1SettleUs);
 
     uint16_t phy_timeout = 0;
     if (pch_read_locked(ctx, kPageI217Timeouts, kRegI217Timeouts,
@@ -1162,7 +1162,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
     // （shell 不再出下一行、i8042 的 LED worker 也不跑，大写锁定灯不变）。
     // 2026-11-29 实机三份日志（KSEVATJ…/Z43VT1…/H8CC4T…）就是在
     // `online: started` 之后一行都没有：那一版这里写了 flush，且把
-    // `kChipResetDelayMs` 直接当微秒喂给了 `kthread_sleep`（20 µs）。
+    // `kChipResetDelayMs` 直接当微秒喂给了 `kthread_sleep_hres`（20 µs）。
     wait_ms(kChipResetDelayMs);                          // Linux msleep(20)
 
     // 复位之后**这 20 ms 之内一次寄存器都不碰**，这是 Linux 的隐式契约：
@@ -1191,7 +1191,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
             lan_init_done = true;
             break;
         }
-        kthread_sleep(kLanInitPollUs);
+        kthread_sleep_hres(kLanInitPollUs);
     }
 
     // Linux `e1000_lan_init_done_ich8lan` 是 void：等不到只 e_dbg，不阻断。

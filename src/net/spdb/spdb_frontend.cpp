@@ -459,7 +459,7 @@ bool hexpect_matching(uint32_t nonce, uint64_t deadline_us)
                 return true;
             }
         }
-        kthread_sleep(5000);   // 5 ms
+        kthread_sleep_hres(5000);   // 5 ms
     }
     return false;
 }
@@ -596,7 +596,7 @@ bool spdb_confirm(void*, const char* cmd_name)
             }
             spdb_rx_slot_expect(kSubConfirmRsp);
         }
-        kthread_sleep(5000);
+        kthread_sleep_hres(5000);
     }
     return false;   // 无响应按拒绝
 }

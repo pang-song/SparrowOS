@@ -60,7 +60,6 @@ public:
     //          复制成两份语义。分配/写入只允许发生在 spawn() 之后。
     uint64_t affinity = 0;
     spinlock_cpp_t task_lock;
-    miusecond_time_stamp_t min_wakeup_stamp = 0;
     // 高精度睡眠的定时器节点（每核 deadline 队列；节点内嵌，零分配零释放）。
     // 拷贝纪律：值初始化只保证「新构造」的这一份是零；task 被 task_pool::spawn()
     //          拷进树节点时 rb.queued 会跟着 memcpy 复制 ⇒ 若将来在「已入队」状态

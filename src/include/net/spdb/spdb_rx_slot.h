@@ -13,7 +13,7 @@
  * 接口纪律
  * --------
  *   · `take` 是**非阻塞**的：握手 / confirm 的超时用「take 失败 +
- *     kthread_sleep」实现（`block_if_equal_slot` 没有超时出口）；
+ *     kthread_sleep_hres」实现（`block_if_equal_slot` 没有超时出口）；
  *   · `wait` 是阻塞的（有帧 / quiesce 才返回）；
  *   · sink 的 `deliver` 在 ISR（IF=0）：锁内只拷贝 / 推游标 / 取 task*，
  *     出锁后 `bq_flush_pending`，不分配、不打印、不睡眠；

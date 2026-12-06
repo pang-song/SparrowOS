@@ -12,7 +12,6 @@ private:
     KURD_t default_fail();
     KURD_t default_fatal();
     task idle;
-    void sleep_tasks_wake();
     void sched();
 public:
     static constexpr uint32_t GANTT_CAPACITY = 4096;
@@ -20,18 +19,8 @@ public:
     uint32_t dts_gantt_head = 0;
     Ktemplats::list_doubly<task*> ready_queue;
 
-    class sleep_queue_t : Ktemplats::list_doubly<task*> {
-    public:
-        using list_doubly<task*>::empty;
-        using list_doubly<task*>::front;
-        using list_doubly<task*>::back;
-        using list_doubly<task*>::pop_front_value;
-        using list_doubly<task*>::size;
-        using list_doubly<task*>::pop_front;
-        sleep_queue_t() = default;
-        KURD_t insert(task* task_ptr);
-    };
-    sleep_queue_t sleep_queue;
+    // sleep_queue / sleep_tasks_wake 已于 2026-12-07 退役：睡眠节点改挂
+    // ktime 的每核 deadline 队列（见 Docs/Sched/per_cpu_timer_draft.md）。
     spinlock_cpp_t sched_lock;
     bool is_idle;
     void next_task_with_routine();

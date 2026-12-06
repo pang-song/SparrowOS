@@ -30,9 +30,8 @@ extern "C" {
     uint64_t* get_scheduler_private_stack_top();
     void kthread_exit(uint64_t will);
     void kthread_self_blocked(task_blocked_reason_t reason);
-    void kthread_sleep(miusecond_time_stamp_t offset);
     // 高精度睡眠（调用号 10）：把任务的内嵌 timer_node 挂进本核 deadline 队列，
-    // 由时钟 ISR 按队首精确唤醒。与 kthread_sleep 的区别只在唤醒源，不在 ABI。
+    // 由时钟 ISR 按队首精确唤醒。老 1 号 `sleep` 已退役（2026-12-07）。
     void kthread_sleep_hres(miusecond_time_stamp_t offset);
     ckurd wakeup_thread(uint64_t tid, bool front_insert = false);
     // 指针版（调用号 7）：arg0 直接是等待队列本体，无查表、无句柄。

@@ -127,7 +127,8 @@ namespace kthread_call_num {
     // 5 = block_to_queue、6 = block_to_queue_if_equal 随句柄系统退役删除，编号不复用
     // （历史栈回溯/日志里的调用号需要保持可解读；3 = WAIT 从未落地，同此理留空）。
     constexpr uint64_t exit = 0;
-    constexpr uint64_t sleep = 1;
+    // 1 号 `sleep` 于 2026-12-07 退役（老 sleep_queue 路径整体删除），
+    // 编号不复用；高精度睡眠见 10 号 `sleep_hres`。
     constexpr uint64_t yield = 2;
     constexpr uint64_t block = 4;
     // 指针版 block_if_equal：arg0 = Ktemplats::locked_list<task*>*，第 4 参 = wait_type。
@@ -140,10 +141,9 @@ namespace kthread_call_num {
     //   rsi = task** 单槽    rdx = 谓词地址    rcx = 哨兵    r8 = wait_type
     // 无节点分配、无队列锁：唤醒侧在同一把锁下取走槽指针，出锁后 flush。
     constexpr uint64_t block_if_equal_slot = 9;
-    // 10 号：高精度睡眠。rdi = 相对微秒。
-    //   与 1 号 `sleep` 的区别是它不进 sleep_queue，而是把内嵌节点挂进
-    //   ktime 的「每核 deadline 队列」，由 timer_tick 按队首精确唤醒；
-    //   「先迎新后辞旧」期间 1 号原样保留。
+    // 10 号：高精度睡眠。rdi = 相对微秒。把任务的内嵌 timer_node 挂进 ktime 的
+    // 「每核 deadline 队列」，由 timer_tick 按队首精确唤醒。1 号已退役后，这是
+    // 全仓库唯一的睡眠路径（`kthread_sleep_hres`）。
     constexpr uint64_t sleep_hres = 10;
 };
 

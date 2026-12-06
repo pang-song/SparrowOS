@@ -45,7 +45,7 @@ static bool wait_value(u64ka& v, uint64_t want, u64ka& abort, uint64_t deadline)
         if (v.load(atomic_memory_order::acquire) == want) return true;
         if (abort.load(atomic_memory_order::acquire)) return false;
         if (now_us() > deadline) return false;
-        kthread_sleep(kPollUs);
+        kthread_sleep_hres(kPollUs);
     }
 }
 
@@ -72,14 +72,14 @@ static bool join_worker(uint64_t tid, uint64_t deadline)
         (void)zombie_observe(tid, &zr);
         if (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND) break;
         if (now_us() > deadline) return false;
-        kthread_sleep(kPollUs);
+        kthread_sleep_hres(kPollUs);
     }
 
     for (;;) {
         const ckurd raw = release_kthread(tid);
         if (!error_kurd(raw_analyze(raw))) return true;
         if (now_us() > deadline) return false;
-        kthread_sleep(kPollUs);
+        kthread_sleep_hres(kPollUs);
     }
 }
 
@@ -89,7 +89,7 @@ static bool wait_mutex_waiters(kmutex& m, uint32_t want, u64ka& abort, uint64_t 
         if (m.waiter_count() >= want) return true;
         if (abort.load(atomic_memory_order::acquire)) return false;
         if (now_us() > deadline) return false;
-        kthread_sleep(kPollUs);
+        kthread_sleep_hres(kPollUs);
     }
 }
 
@@ -99,7 +99,7 @@ static bool wait_rw_waiters(krwlock& rw, uint32_t want, u64ka& abort, uint64_t d
         if (rw.waiter_count() >= want) return true;
         if (abort.load(atomic_memory_order::acquire)) return false;
         if (now_us() > deadline) return false;
-        kthread_sleep(kPollUs);
+        kthread_sleep_hres(kPollUs);
     }
 }
 
@@ -109,7 +109,7 @@ static bool wait_sem_waiters(ksemaphore& s, uint32_t want, u64ka& abort, uint64_
         if (s.waiter_count() >= want) return true;
         if (abort.load(atomic_memory_order::acquire)) return false;
         if (now_us() > deadline) return false;
-        kthread_sleep(kPollUs);
+        kthread_sleep_hres(kPollUs);
     }
 }
 
@@ -446,7 +446,7 @@ static const char* test_sem_fifo()
                     (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
                 return "sem_fifo: wake timeout";
             }
-            kthread_sleep(kPollUs);
+            kthread_sleep_hres(kPollUs);
         }
     }
 
@@ -549,7 +549,7 @@ static const char* test_stress()
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "stress: timeout";
         }
-        kthread_sleep(kPollUs);
+        kthread_sleep_hres(kPollUs);
     }
 
     bool joined = true;

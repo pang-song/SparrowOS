@@ -1,6 +1,5 @@
 # 每核时钟事件队列探针（高精度睡眠 + 通用定时事件自检）。
-# 判读：SLEEP_HRES hint=hres 表示平均超时明显小于 20 ms 时间片兜底；
-#       SLEEP_OLD 是老 1 号 sleep 的同一指标（对照）。
+# 判读：SLEEP_HRES hint=hres 表示平均超时明显小于 20 ms 时间片兜底。
 #       TIMER_SELFTEST 必须 PASS（register / cancel_sync / 到期顺序）。
 sleep_hres 1000 20
 sleep_hres 5000 10

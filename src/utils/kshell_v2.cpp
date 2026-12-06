@@ -15,7 +15,7 @@
 #include "shell/kshell_v2_help.h"       // 中文帮助文本表（usage/detail 回填）
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"
-#include "Scheduler/kthread_abi.h" // kthread_sleep（作业有界等待的 10 ms 步长）
+#include "Scheduler/kthread_abi.h" // kthread_sleep_hres（作业有界等待的 10 ms 步长）
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
 #include "log/printk.h"          // now_ts_us()（commit 时对 ts=0 记录的兜底采样）
 
@@ -700,7 +700,7 @@ kshell_v2_stats kshell_v2::stats()
 namespace
 {
 constexpr uint32_t kJobNameMax    = 32;   // 含结尾 NUL
-constexpr uint32_t kJobPollStepMs = 10;   // 轮询步长（kthread_sleep 的惯用粒度）
+constexpr uint32_t kJobPollStepMs = 10;   // 轮询步长（kthread_sleep_hres 的惯用粒度）
 
 struct job_slot
 {
@@ -803,7 +803,7 @@ bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
         {
             if (!j.pending(j.ud)) { done = true; break; }
             if (waited_ms >= timeout_ms) break;
-            kthread_sleep((miusecond_time_stamp_t)kJobPollStepMs * 1000);
+            kthread_sleep_hres((miusecond_time_stamp_t)kJobPollStepMs * 1000);
             waited_ms += kJobPollStepMs;
         }
 

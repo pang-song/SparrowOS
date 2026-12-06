@@ -303,7 +303,7 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
 // poll_report_board: 轮询并行汇报画板
 //
 // 不超过 timeout_us 内反复遍历 board[0..count)，每次遍历后睡眠
-// poll_us（kthread_sleep 微秒级）。全部槽位非 0（全部汇报完成）
+// poll_us（kthread_sleep_hres 微秒级）。全部槽位非 0（全部汇报完成）
 // 即提前退出；全部成功返回 true。
 // ============================================================
 static bool poll_report_board(volatile uint64_t* board, uint32_t count,
@@ -328,9 +328,9 @@ static bool poll_report_board(volatile uint64_t* board, uint32_t count,
         if (reported == count) break;
         // 超时硬上限
         if (ktime::get_microsecond_stamp() >= deadline) break;
-        // 非忙等（原始触发面）：走 kthread_sleep_cppenter → next_task_with_routine（sleep/wake 调度路径）。
+        // 非忙等（原始触发面）：走 kthread_sleep_hres_cppenter → next_task_with_routine（sleep/wake 调度路径）。
         //   （曾于 4b300a0 临时改为 ktime::microsecond_polling 忙等做 bisect；此处回滚以恢复复现率 ~8/20）
-        kthread_sleep(poll_us);
+        kthread_sleep_hres(poll_us);
     }
 
     if (ok_count_out) *ok_count_out = ok;
@@ -364,7 +364,7 @@ static bool reap_threads(uint64_t* tids, uint32_t count)
         }
         if (alive == 0) break;
         if (ktime::get_microsecond_stamp() >= deadline) break;
-        kthread_sleep(NVME_PARALLEL_POLL_US);
+        kthread_sleep_hres(NVME_PARALLEL_POLL_US);
     } while (true);
     return alive == 0;
 }

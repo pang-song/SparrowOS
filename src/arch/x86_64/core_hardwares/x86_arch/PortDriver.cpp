@@ -130,7 +130,7 @@ static void serial_tx_buf_flush(void)
     // Sleep for estimated drain time:
     // 115200 8N1: 1 byte = 10 bits / 115200 = ~87 μs
     // n bytes × 87 μs ≈ hardware has drained by wakeup
-    kthread_sleep((uint64_t)n * 87);
+    kthread_sleep_hres((uint64_t)n * 87);
 }
 
 static void serial_tx_buf_putc(char c)

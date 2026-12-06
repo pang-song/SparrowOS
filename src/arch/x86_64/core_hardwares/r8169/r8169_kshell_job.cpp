@@ -6,7 +6,7 @@
  *      等中断唤醒、没有超时出口）；
  *   2. 服从 kshell 隔离铁律：**无界的阻塞只跑在独立 kthread**，shell 是观测位；
  *   3. shell 侧不是「甩手异步」，而是**按线速算出等待预算后睡着等**：
- *      `tx burst` handler 在 `job_launch` 之后 `kthread_sleep` 分片等作业结束，
+ *      `tx burst` handler 在 `job_launch` 之后 `kthread_sleep_hres` 分片等作业结束，
  *      等到就收尸，等不到就宣告失败；
  *   4. 作业体**接受 kshell 传来的日志打印器**，行直接落进本次命令的
  *      `exec_log_slice` —— 命令一返回，kshell 核心就把整片 commit 进环 / 落盘，
@@ -31,7 +31,7 @@
 
 #include <stdarg.h>
 
-#include "Scheduler/kthread_abi.h"                   // creat_kthread / kthread_sleep
+#include "Scheduler/kthread_abi.h"                   // creat_kthread / kthread_sleep_hres
 #include "abi/os_error_definitions.h"                 // set_result_fail_and_error_level
 #include "arch/x86_64/cpuid_intel.h"                  // fast_get_processor_id
 #include "ktime.h"                                    // get_microsecond_stamp
@@ -688,7 +688,7 @@ bool job_wait_finished(uint32_t wait_ms)
         const uint64_t elapsed_ms = (now_us() - start) / 1000ull;
         if (elapsed_ms >= wait_ms)
             return false;
-        kthread_sleep(kWaitStepUs);
+        kthread_sleep_hres(kWaitStepUs);
     }
 }
 // ── 前端注册回调（非阻塞、会话线程上下文）──────────────────────────
@@ -735,7 +735,7 @@ bool job_busy()
  * 起作业 → 有界等待 → verdict。逐帧（`tx burst`）与批量（`tx batch`）
  * 共用这一份收尾逻辑，只有 `tag` 与 `batch_max` 不同。
  *
- * 等待纪律不变：命令只 `kthread_sleep` 分片等，不做任何 TX 等待 ——
+ * 等待纪律不变：命令只 `kthread_sleep_hres` 分片等，不做任何 TX 等待 ——
  * 无界的 `tx_wait_on` 一定在作业线程里。没在预算内收尾就判失败，不把
  * 「挂死」说成「还在跑」。
  */
@@ -1403,7 +1403,7 @@ KURD_t rx_d1_body(void* arg)
             }
             if (now >= deadline_us)
                 break;
-            kthread_sleep(500);
+            kthread_sleep_hres(500);
         }
     }
 

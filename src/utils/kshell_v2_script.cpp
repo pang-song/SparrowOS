@@ -26,7 +26,7 @@
 #include "init/initramfs_lookup.h"                    // initramfs_lookup / initramfs_header
 #include "memory/main_phyaddr_access_window.h"        // PHYACC_VA
 #include "shell/kshell_v2_screen.h"                    // 借用 SCREEN 的 emit_one_run / screen_puts
-#include "Scheduler/kthread_abi.h"                     // kthread_sleep（审查窗口）
+#include "Scheduler/kthread_abi.h"                     // kthread_sleep_hres（审查窗口）
 #include "util/OS_utils.h"                             // strlen_in_kernel
 #include "arch/x86_64/core_hardwares/serial_port.h"    // polling_puts（##SCRIPT_*## 直写串口）
 #include "arch/x86_64/port_io.h"                       // outb（DBGCON = 0xE9）
@@ -679,7 +679,7 @@ void script_on_end(void* in_ctx)
         sink_puts_nl(review, t.b);
 
         if (g_ctx.review_wait_ms > 0)
-            kthread_sleep((miusecond_time_stamp_t)g_ctx.review_wait_ms * 1000);
+            kthread_sleep_hres((miusecond_time_stamp_t)g_ctx.review_wait_ms * 1000);
     }
 
     // ③ 公共步骤：两种终局都先 log flush —— 最核心的是让日志落盘。

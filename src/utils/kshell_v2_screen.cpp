@@ -9,7 +9,7 @@
 //   §3 输入层：直取 i8042 原始事件环（read_seq 存 ctx），翻译表本前端自造；
 //      make/repeat 当按键、break 忽略、modifiers 每事件自带不维护状态；
 //      溢出/断层 → 头部报错 + 跳 publish，不死不阻塞（A-1）。
-//   §4 定时  ：轮询 + kthread_sleep 小步长，500ms 翻转光标（方案 a，不加调度 API）。
+//   §4 定时  ：轮询 + kthread_sleep_hres 小步长，500ms 翻转光标（方案 a，不加调度 API）。
 //   §5 布局  ：head=5 行只放错误；body=会话逐字稿；提示符是普通体段行。
 //   §6 行编辑：buf 核心给、编辑态进 ctx；定点重绘（scroll=false + clear_to_eol）。
 //   §7 confirm：重打命令名 ×3、精确匹配、Backspace、必回显、无光标块无闪烁。
@@ -21,7 +21,7 @@
 #include "log/exec_log_slice.h"                            // exec_log_slice / exec_log_record
 #include "arch/x86_64/core_hardwares/primitive_gop.h"      // RawFB_t / UEFI_inherited_gop_fb
 #include "arch/x86_64/core_hardwares/i8042.h"              // 原始事件环（i8042.h 自带 OS_utils）
-#include "Scheduler/kthread_abi.h"                         // kthread_sleep（µs）
+#include "Scheduler/kthread_abi.h"                         // kthread_sleep_hres（µs）
 #include "unifont_embed.h"                                 // unifont_plane0/width（唯一嵌入点在 unifont_embed.cpp）
 
 // ── SCREEN 前端常量（全部来自规格；改这里前先改文档）──
@@ -593,7 +593,7 @@ int get_line_impl(void* in_ctx, char* buf, size_t cap)
             c->cursor_on = !c->cursor_on;
             redraw_edit(c, buf);
         }
-        kthread_sleep(screen_fe_cfg::POLL_US);                     // 方案 a：轮询，不加调度 API
+        kthread_sleep_hres(screen_fe_cfg::POLL_US);                     // 方案 a：轮询，不加调度 API
     }
 }
 
@@ -695,7 +695,7 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
             head_error("confirm failed: 3 mismatches, denied");
             return false;
         }
-        kthread_sleep(screen_fe_cfg::POLL_US);                     // 无闪烁 → 纯轮询
+        kthread_sleep_hres(screen_fe_cfg::POLL_US);                     // 无闪烁 → 纯轮询
     }
 }
 
