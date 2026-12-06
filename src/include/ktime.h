@@ -1,8 +1,10 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 #include "abi/os_error_definitions.h"
 #include "abi/arch_code.h"
 #include "exec_env_detect.h"
+#include "lib/Ktemplats.h"   // RBTreeIntrusive：每核时钟事件队列的轮子
 #include "util/ns_timer.h"   // timing::raw_time_counter / ns_timer / tsc_counter
 
 typedef  uint64_t miusecond_time_stamp_t;
@@ -51,6 +53,136 @@ namespace ktime
     uint64_t get_nanosecond_stamp();    // 依赖 tsc_fs_per_cycle（TCG 下不可用）
 
     void microsecond_polling(uint64_t microseconds);
+
+    /*
+     * ── 每核时钟事件队列 ─────────────────────────────────────────────────
+     *
+     * 详设、不变量与竞态推演：Docs/Sched/per_cpu_timer_draft.md（草案）。
+     * 参考实现：linux-7.3.5 kernel/time/hrtimer.c、include/linux/timerqueue.h。
+     *
+     * 三句话：
+     *   · 节点**内嵌在属主里**（task / 本结构的时间片槽 / 通用注册者），
+     *     队列零分配、零释放；
+     *   · 排序键 (ddline_us, seq)：ddline 是绝对微秒，seq 让同刻到期按插入先后 FIFO；
+     *   · 「在不在树里」由 rb.queued 哨兵位判定（Ktemplats::RBTreeIntrusive），
+     *     对不在树里的节点 erase 必须安全返回 false —— ISR 与 sched() 出口会
+     *     先后操作同一个时间片节点。
+     */
+    enum class node_kind : uint8_t
+    {
+        wake_task = 1,   // 到点唤醒任务；ctx = task*
+        timeslice = 2,   // 时间片槽位（常驻节点，ctx = nullptr）
+        generic   = 3,   // 通用回调（注册者自备节点）
+    };
+
+    struct timer_node
+    {
+        Ktemplats::RBIntrusiveNode rb;          // 树钩子（嵌入在属主里）
+        uint64_t      ddline_us;                // 绝对 µs（主键）
+        uint64_t      seq;                      // 同 ddline 的稳定序（次键）
+        uint64_t    (*func)(void*);             // 到点动作；nullptr = 只作占位
+        void*         ctx;                      // token（wake_task 时为 task*）
+        node_kind     kind;
+        timer_node*   next_due;                 // 仅「已离树、尚未归还属主」期间有效
+    };
+
+    /* 归零一个节点：只清链字段与业务字段，**不触碰属主**。
+     * 纪律：timer_node 内嵌进 task 这类可被拷贝的结构后，拷贝出来的那份必须再调
+     * 本函数 —— rb.queued 会跟着 memcpy 复制，不清就会被 insert 当成「已在树中」拒掉。 */
+    inline void timer_node_reset(timer_node& n)
+    {
+        __builtin_memset(&n, 0, sizeof n);
+    }
+
+    struct timer_hooks
+    {
+        static Ktemplats::RBIntrusiveNode& node(timer_node& n) { return n.rb; }
+        static timer_node& owner(Ktemplats::RBIntrusiveNode& n)
+        {
+            return *reinterpret_cast<timer_node*>(
+                reinterpret_cast<char*>(&n) - offsetof(timer_node, rb));
+        }
+    };
+
+    /* 定义在 src/arch/x86_64/time.cpp（模板非类型参数要求外部链接）。 */
+    int timer_cmp(const timer_node& a, const timer_node& b);
+
+    class deadline_queue
+        : private Ktemplats::RBTreeIntrusive<timer_node, timer_hooks, timer_cmp>
+    {
+        using base_t = Ktemplats::RBTreeIntrusive<timer_node, timer_hooks, timer_cmp>;
+    public:
+        using base_t::empty;
+        using base_t::size;
+
+        /* false = 同一节点重复插入（逻辑违约，调用方按 panic 处理）。 */
+        bool insert(timer_node& n)        { return base_t::insert(n); }
+        /* false = 该节点本来就不在树里（幂等）。 */
+        bool erase_node(timer_node& n)    { return base_t::erase_node(n.rb); }
+        /* 该节点当前是否在队列里（哨兵位）；接受元素而不是树节点。 */
+        bool is_queued(const timer_node& n) const { return base_t::is_queued(n.rb); }
+
+        timer_node* earliest()            { return base_t::first(); }   // O(1)
+        timer_node* latest()              { return base_t::last(); }
+        timer_node* next(timer_node& n)   { return base_t::next(n); }
+        bool        check() const         { return base_t::check(); }
+    };
+
+    struct per_cpu_timer_base
+    {
+        deadline_queue q;
+        timer_node     slice;      // 时间片槽位：常驻节点；未武装时不在 q 里
+        uint64_t       armed_us;   // 软件镜像（TSC-deadline MSR 架构上不可回读）
+        uint64_t       seq_next;   // 单调发放的次键
+
+        per_cpu_timer_base() : armed_us(0), seq_next(1) { timer_node_reset(slice); }
+
+        uint64_t next_seq() { return seq_next++; }
+
+        bool insert(timer_node& n)     { return q.insert(n); }
+        bool erase(timer_node& n)      { return q.erase_node(n); }
+
+        /* 时间片：覆盖写（0 = 解除武装）。第一版 erase + insert；
+         * 第二版在原位置改键（见草案 §八 F 笔）。false = 逻辑违约。 */
+        bool renew_timeslice(uint64_t ddline_us)
+        {
+            if (q.is_queued(slice)) q.erase_node(slice);
+            if (ddline_us == 0) return true;
+            slice.ddline_us = ddline_us;
+            slice.seq       = next_seq();
+            slice.func      = nullptr;
+            slice.ctx       = nullptr;
+            slice.kind      = node_kind::timeslice;
+            return q.insert(slice);
+        }
+
+        /* 下一次硬件该武装到哪一刻（绝对 µs）；0 = 队列空，无需武装。
+         * 时间片也在这条队列里，所以就是「队首」。 */
+        uint64_t next_deadline()
+        {
+            timer_node* h = q.earliest();
+            return h ? h->ddline_us : 0;
+        }
+
+        /* 把 ddline_us <= now 的节点按序摘下、串到 next_due 链上并返回链头。
+         * 摘完即离树；节点仍归属主，回调走完由属主自己复用（**本函数不释放**）。
+         * 保留 FIFO 顺序（同刻到期按 seq 先后）。 */
+        timer_node* detach_due(uint64_t now)
+        {
+            timer_node* head = nullptr;
+            timer_node* tail = nullptr;
+            while (timer_node* n = q.earliest())
+            {
+                if (n->ddline_us > now) break;
+                q.erase_node(*n);
+                n->next_due = nullptr;
+                if (tail) tail->next_due = n;
+                else      head = n;
+                tail = n;
+            }
+            return head;
+        }
+    };
 
     namespace heart_beat_alarm
     {

@@ -128,6 +128,19 @@ int ktime::modify_time(macro_tm time)
     return 0;
 }
 
+// ── 每核时钟事件队列 ─────────────────────────────────────────
+//
+// 排序键 (ddline_us, seq)：ddline 不同就按它；相同则按插入先后（FIFO）。
+// 复合键保证「两个不同节点」的 Compare 永不返回 0 —— 于是
+// deadline_queue::insert 返回 false 只可能是「同一节点重复插入」这一个真实 bug，
+// 调用方可直接 panic，不用再猜是不是等键。
+int ktime::timer_cmp(const timer_node& a, const timer_node& b)
+{
+    if (a.ddline_us != b.ddline_us) return a.ddline_us < b.ddline_us ? -1 : 1;
+    if (a.seq       != b.seq)       return a.seq       < b.seq       ? -1 : 1;
+    return 0;
+}
+
 // ── Heart beat alarm ─────────────────────────────────────────
 //
 // TCG        → lapic_timer_one_shot（虚拟时钟）
