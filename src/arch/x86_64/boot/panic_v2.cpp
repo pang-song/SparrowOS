@@ -20,6 +20,11 @@
 // 那个头会把调度器/中断的一大堆类型拖进本 TU，panic 不该有这种编译期依赖。
 extern "C" void broadcast_halt();
 
+// 遗言落盘（2026-12-07 实机事故后补）：由 src/fs/rfs_kshell/rfs_log_backend.cpp
+// 提供。语义见那里的注释 —— 只在「没有任何核在日志路径里」时才真写盘，
+// 返回 false 一律当作「跳过」，panic 侧不做任何补救。
+extern "C" bool rfs_log_panic_flush_best_effort(uint64_t* out_bytes);
+
 // 全局（常量初始化，无动态构造）
 panic_cpu_slot* g_panic_slots = nullptr;
 uint32_t        g_panic_ncpu  = 0;
@@ -410,6 +415,17 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
                   (unsigned)__atomic_load_n(&g_panic_park_latched, __ATOMIC_ACQUIRE),
                   (unsigned)__atomic_load_n(&g_panic_nmi_fast_count, __ATOMIC_RELAXED));
     }
+
+    // ── ⑦ 遗言落盘 ──
+    //   环里的最后几 KB 只在内存里（inode 只有 close 才提交），而 panic 不等命令
+    //   边界。这里在「世界已经安静、尚未跳蹦床」的唯一窗口做一次 drain + commit，
+    //   让卷上的 kshell_log_*.txt 带着崩溃前的尾巴。守卫条件在 backend 侧：
+    //   任何核在日志/NVMe 路径上就跳过 —— 宁可少一段文本，不能丢转储。
+    uint64_t witness_bytes = 0;
+    const bool witness_ok = rfs_log_panic_flush_best_effort(&witness_bytes);
+    pp_printf("[panic] witness-log: %s bytes=%llu\r\n",
+              witness_ok ? "committed" : "skipped",
+              (unsigned long long)witness_bytes);
 
     // ── 跳低半蹦床（保持原实现不变）──
     // ⚠ CR3 不变量：蹦床（VA=PA=0x80000）只映射在 **gKernelSpace 的低半**。

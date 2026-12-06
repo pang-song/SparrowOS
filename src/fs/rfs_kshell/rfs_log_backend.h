@@ -173,6 +173,16 @@ struct kglog_result {
 flush_result flush_now();
 
 /**
+ * panic 路径专用（2026-12-07 实机事故后补）：把 kshell 环 drain + commit 到
+ * kernel 日志卷，让卷上的 `kshell_log_*.txt` 在 panic 之后仍有最后一段文本。
+ *
+ * 守卫：日志必须 READY、没有转储在跑、**且没有任何核正在日志路径里**
+ * （`g_log_path_busy == 0`）——panic 现场绝不为了文本去抢锁，宁可返回 false。
+ * 返回 true 时 `*out_bytes` = 提交后的文件大小。由 panic_v2 在停核之后调用一次。
+ */
+extern "C" bool rfs_log_panic_flush_best_effort(uint64_t* out_bytes);
+
+/**
  * `reset` 的日志收尾（KR-09 / §7.3）：drain（READY）→ commit（close，
  * 不 reopen）→ 释放句柄钉 → 释放卷租约 → umount。非 READY 时跳过 drain，
  * 但**仍释放已持有的租约 / 句柄并卸载**（否则 exit 守卫会永久锁死）。

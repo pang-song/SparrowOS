@@ -50,6 +50,25 @@ namespace rfs_log {
 
 using namespace rfs_trimmed;
 
+// ── 日志路径占用计数（2026-12-07 实机 panic 事故后补）───────────────
+//
+// 用途：panic 路径想「把 kshell 环 drain+commit 到卷上」时，必须先确认
+// **没有任何核正在日志路径里**。否则可能出现两种死法：
+//   · 本核就是在日志/NVMe 路径上 panic 的（比如 drain 时 I/O 超时），
+//     panic 里再进一次 = 同一把锁自锁；
+//   · 别的核正持着日志层的锁被 panic 门闩停住，赢家等它 = 永久卡死，
+//     连转储都跑不出来。
+// 计数为 0 才允许 panic 侧落盘；宁可丢一段文本，绝不丢转储。
+static uint32_t g_log_path_busy = 0;
+
+struct log_path_guard
+{
+    log_path_guard()  { __atomic_fetch_add(&g_log_path_busy, 1, __ATOMIC_RELAXED); }
+    ~log_path_guard() { __atomic_fetch_sub(&g_log_path_busy, 1, __ATOMIC_RELAXED); }
+    log_path_guard(const log_path_guard&) = delete;
+    log_path_guard& operator=(const log_path_guard&) = delete;
+};
+
 namespace {
 
 constexpr const char* kTargetKey = "kshell_log.target_uuid";
@@ -473,6 +492,7 @@ void render_rec(text_out& o, const ring_rec& r)
 /// 把 C..P 的原始记录全部渲染落盘。失败保持 C 不动并置 IO_ERROR（§5.2）。
 bool drain_now()
 {
+    log_path_guard clip_guard;   // 见 g_log_path_busy：panic 侧落盘的门槛
     if (g_status.state != log_state::ready || !g_file_open || g_ring == nullptr) {
         return true;
     }
@@ -679,6 +699,7 @@ bool reopen_after_commit(volume_slot* vs)
  */
 bool commit_file(bool reopen)
 {
+    log_path_guard clip_guard;   // 见 g_log_path_busy：panic 侧落盘的门槛
     if (!g_file_open) return true;
 
     volume_slot* vs = volume_by_index(g_vol_index);
@@ -1080,6 +1101,7 @@ void boot_probe()
 
 void mount_now()
 {
+    log_path_guard clip_guard;   // 见 g_log_path_busy：panic 侧落盘的门槛
     if (!g_probed) {
         boot_probe();
         return;
@@ -1163,6 +1185,33 @@ flush_result flush_now()
     return r;
 }
 
+// ════════════════════════════════════════════════════════════════════
+// panic 路径专用：把 kshell 环 drain + commit 到 kernel 日志卷
+//
+// 为什么需要（2026-12-07 LpVice 实机事故）：`kshell rdmsr 0x60` 触发 #GP，
+// 整机 panic 后卷上的 `kshell_log_*.txt` 停在 **0 字节** —— 环里最后 7.7 KB
+// 只在内存里。原因是 inode 只有 close 才提交（`log flush` 的语义），而 kshell
+// 每轮只做 drain、不做 commit；panic 又不会等命令边界。结果「最后的遗言」
+// 只能从 8.3 GB 的 vmcore 里挖，SUT 侧没有可直接 scp 的文本。
+//
+// 契约（三条，违反即视为该 commit 未完成）：
+//   ① 只在 g_log_path_busy == 0 时动手 —— 任何核在日志/NVMe 路径上时一律跳过，
+//      否则 panic 里自锁或等被门闩停住的核 = 连转储都跑不出来；
+//   ② 失败即返回 false，**不重试、不改状态机**（panic 现场不是修日志的地方）；
+//   ③ 由 panic_v2 在「世界已经安静、尚未跳蹦床」那一刻调用一次。
+// ════════════════════════════════════════════════════════════════════
+extern "C" bool rfs_log_panic_flush_best_effort(uint64_t* out_bytes)
+{
+    if (out_bytes != nullptr) *out_bytes = 0;
+    if (__atomic_load_n(&g_log_path_busy, __ATOMIC_RELAXED) != 0) return false;
+    if (g_status.state != log_state::ready || !g_file_open)       return false;
+    if (rfs_trimmed::dump_busy_letter() != 0)                     return false;
+
+    const flush_result r = flush_now();
+    if (r.ok && out_bytes != nullptr) *out_bytes = r.bytes;
+    return r.ok;
+}
+
 shutdown_result shutdown_finalize()
 {
     shutdown_result r{};
@@ -1226,6 +1275,7 @@ shutdown_result shutdown_finalize()
 
 kglog_result kglog_now(const char* spec)
 {
+    log_path_guard clip_guard;   // 见 g_log_path_busy：panic 侧落盘的门槛
     kglog_result r{};
     if (spec == nullptr || spec[0] == '\0') {
         spec = default_kglog_path;
