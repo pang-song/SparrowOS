@@ -1,6 +1,7 @@
 #include "firmware/gSTResloveAPIs.h"
 #include "memory/memory_base.h"
 #include "memory/AddresSpace.h"
+#include "memory/main_phyaddr_access_window.h"   // PHYACC_VA：WB 内存走主直映射窗
 #include "memory/init_memory_info.h"
 #include "abi/os_error_definitions.h"
 #include "panic.h"
@@ -25,20 +26,13 @@ int acpimgr_t::Init(phyaddr_t xsdt_pa)
         return -1;
     }
 
-    // ---- 2. 映射整个 ACPI 段到内核 VA ----
+    // ---- 2. ACPI 段是 WB RAM，不重映射：直接走主物理窗口 [0,dram_top) ----
+    // 这里只记物理基址 + 段大小；后续一律用 PHYACC_VA(pa) 换算。
     acpi_seg_pbase = acpi_seg->start;
     acpi_seg_size  = acpi_seg->size;
-
-    vm_interval acpi_iv = {
-        .vpn    = 0,
-        .ppn    = acpi_seg_pbase >> 12,
-        .npages = acpi_seg_size >> 12,
-        .access = {1,1,0,0,1,WB}     // kernel, RW, no X
-    };
-    KURD_t kurd;
-    acpi_seg_vbase = Kspace_pinterval_alloc_and_map(acpi_iv, &kurd, "acpi_tables");
-    if (acpi_seg_vbase == 0 || error_kurd(kurd)) {
-        init_printk("[ACPI] Kspace_pinterval_alloc_and_map failed");
+    acpi_seg_vbase = PHYACC_VA(acpi_seg_pbase);
+    if (acpi_seg_vbase == 0) {
+        init_printk("[ACPI] main phyaddr window not ready");
         return -1;
     }
 

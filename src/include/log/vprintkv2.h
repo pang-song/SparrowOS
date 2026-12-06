@@ -28,4 +28,9 @@ constexpr uint32_t LOG_LINE_MAX = 1024;
 //   未知转换 → `<%x? unknown>`（不静默吐字面量）。
 uint64_t vprintkv2(const char* fmt, va_list ap, void* out_buff, uint32_t max_limit);
 
+// variadic 便利入口：仅用于「格式化成一段可读字符串」的调用方
+// （例如给 kernel_vm_desc 生成 BDF 前缀的区间名）。
+// buffer 语义与 vprintkv2 相同（cap 含结尾 NUL）；返回实际写入长度。
+uint32_t format_to(char* out, uint32_t cap, const char* fmt, ...);
+
 }  // namespace klog

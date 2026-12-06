@@ -108,6 +108,11 @@ private:
     uint16_t IO_CQ_ENTRY_COUNT;
     vm_interval bar_intervals[6];
     vaddr_t ecam;
+    // 设备自身的 BDF：只用于给 kernel_vm_desc 生成可读区间名。
+    uint16_t pcie_seg;
+    uint8_t  pcie_bus;
+    uint8_t  pcie_dev;
+    uint8_t  pcie_func;
     uint32_t mps_shift;            // CC.MPS 固化（second_stage_init 配置后缓存）
     uint32_t max_transfer_bytes;   // MDTS 折算单次传输上限（MDTS=0 → 2MB）
     uint32_t shutdown_timeout_us;  // max(Identify.RTD3E, 1s)，shutdown 等 SHST 的预算
@@ -316,7 +321,8 @@ public:
      * （gendisk 的 pick_qid）需要这个选择，故公开为只读查询。
      */
     uint16_t pick_submit_qid() const;
-    NVMe_Controller(vaddr_t ecam);
+    NVMe_Controller(vaddr_t ecam, uint16_t pcie_seg, uint8_t pcie_bus,
+                    uint8_t pcie_dev, uint8_t pcie_func);
     static KURD_t device_init(NVMe_Controller* dev);
     // 生命周期迁移见 Docs/Drivers/NVMe/ctrl_state_machine.mmd：
     //   offline : READY → OFFLINING → UNINIT（不写 SHN；允许再次 device_init）

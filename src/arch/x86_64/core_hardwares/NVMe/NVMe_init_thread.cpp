@@ -199,7 +199,11 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
     // ---- 4. 创建 NVMe_Controller 实例 ----
     // 先全部创建完再 spawn 线程，避免 node_array 的不确定性
     for (uint32_t i = 0; i < nvme_count; i++) {
-        node_array[i].controller = new NVMe_Controller(node_array[i].ecam_va);
+        node_array[i].controller = new NVMe_Controller(
+            node_array[i].ecam_va,
+            node_array[i].pcie_seg, node_array[i].pcie_bus,
+            static_cast<uint8_t>(node_array[i].pcie_dev),
+            static_cast<uint8_t>(node_array[i].pcie_func));
     }
 
     // ---- 5. 并行初始化 ----
@@ -467,8 +471,11 @@ void nvme_parallel_init_all()
 
         // 先全部创建实例再并行 spawn，避免 node_array 状态不确定
         for (uint32_t i = 0; i < nvme_count; i++) {
-            NVMe_Controller::node_array[i].controller =
-                new NVMe_Controller(NVMe_Controller::node_array[i].ecam_va);
+            NVMe_Controller::node& nd = NVMe_Controller::node_array[i];
+            nd.controller = new NVMe_Controller(
+                nd.ecam_va, nd.pcie_seg, nd.pcie_bus,
+                static_cast<uint8_t>(nd.pcie_dev),
+                static_cast<uint8_t>(nd.pcie_func));
         }
     }
 

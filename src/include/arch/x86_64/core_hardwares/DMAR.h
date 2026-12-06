@@ -360,7 +360,7 @@ namespace dmar{
     void command_enable_root_table();
     public:
     KURD_t device_regist(pcie_location location);//根据一个BDF进行相关上下文表的注册，现在统一初始化为PT,FDP简化设计
-    driver(acpi::DRHD_table* drhd);//构造会强制开启对应的重映射硬件的下游设备的中断重映射，dma重映射,以及msi的错误报告中断
+    driver(acpi::DRHD_table* drhd, uint32_t drhd_idx);//构造会强制开启对应的重映射硬件的下游设备的中断重映射，dma重映射,以及msi的错误报告中断
     // 提供公共访问方法以获取中断重映射表
     translation_structs::irte* get_interrupt_remmaptable() const { return interrupt_remmaptable; }
     KURD_t regist_interrupt_simp(regist_remmap_struct arg,uint16_t&idx);//支持持投递到一个CPU

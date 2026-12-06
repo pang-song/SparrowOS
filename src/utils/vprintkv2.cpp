@@ -276,4 +276,13 @@ uint64_t vprintkv2(const char* fmt, va_list ap, void* out_buff, uint32_t max_lim
     return packed;
 }
 
+uint32_t format_to(char* out, uint32_t cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    uint64_t packed = vprintkv2(fmt, ap, out, cap);
+    va_end(ap);
+    return static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+}
+
 }  // namespace klog

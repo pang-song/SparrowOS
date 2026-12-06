@@ -8,6 +8,7 @@
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
 #include <log/printk.h>
+#include <log/vprintkv2.h>
 #include <arch/x86_64/PCIe/base.h>
 #include <arch/x86_64/cpuid_intel.h>
 #include "Scheduler/kthread_abi.h"
@@ -175,7 +176,10 @@ NVMe::command_result_t NVMe_Controller::hmb_free()
     pr_info("[NVMe] HMB freed\n");
     return NVMe::command_result_t{};
 }
-NVMe_Controller::NVMe_Controller(vaddr_t ecam) : ecam(ecam)
+NVMe_Controller::NVMe_Controller(vaddr_t ecam, uint16_t pcie_seg, uint8_t pcie_bus,
+                                 uint8_t pcie_dev, uint8_t pcie_func)
+    : ecam(ecam), pcie_seg(pcie_seg), pcie_bus(pcie_bus),
+      pcie_dev(pcie_dev), pcie_func(pcie_func)
 {
     sqs   = nullptr;
     cqs   = nullptr;
@@ -593,7 +597,10 @@ KURD_t NVMe_Controller::pre_init()
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
                 char bar_name[64];
-                interval_name_with_id(bar_name, sizeof(bar_name), "nvme_bar_", bar_idx);
+                klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_bar_%u",
+                                (unsigned)pcie_seg, (unsigned)pcie_bus,
+                                (unsigned)pcie_dev, (unsigned)pcie_func,
+                                (unsigned)bar_idx);
                 vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd, bar_name);
                 if (!error_kurd(kurd)) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;
@@ -622,7 +629,10 @@ KURD_t NVMe_Controller::pre_init()
                     .access = KSPACE_RW_UC_ACCESS };
                 KURD_t kurd;
                 char bar_name[64];
-                interval_name_with_id(bar_name, sizeof(bar_name), "nvme_bar_", bar_idx);
+                klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_bar_%u",
+                                (unsigned)pcie_seg, (unsigned)pcie_bus,
+                                (unsigned)pcie_dev, (unsigned)pcie_func,
+                                (unsigned)bar_idx);
                 vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd, bar_name);
                 if (!error_kurd(kurd)) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;

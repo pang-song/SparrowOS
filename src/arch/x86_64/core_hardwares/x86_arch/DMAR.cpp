@@ -171,7 +171,7 @@ int dmar::Init(acpi::DMAR_head *head)
         }
         if (sub->table_type == acpi::sub_table_type::DRHD) {
             acpi::DRHD_table* drhd = reinterpret_cast<acpi::DRHD_table*>(const_cast<uint8_t*>(cur));
-            dmar_table[dmar_idx] = new driver(drhd);
+            dmar_table[dmar_idx] = new driver(drhd, dmar_idx);
             if (drhd->flag_INCLUDE_PCI_ALL) {
                 main_dmar_id = dmar_idx;
             }
@@ -206,7 +206,7 @@ int dmar::Init(acpi::DMAR_head *head)
         return OS_SUCCESS;
     }
 }
-dmar::driver::driver(acpi::DRHD_table *drhd)
+dmar::driver::driver(acpi::DRHD_table *drhd, uint32_t drhd_idx)
 {
     this->drhd = drhd;
 
@@ -219,7 +219,9 @@ dmar::driver::driver(acpi::DRHD_table *drhd)
     regs_interval.vpn = 0;
 
     KURD_t kurd;
-    vaddr_t regs_vaddr = Kspace_pinterval_alloc_and_map(regs_interval, &kurd, "dmar_regs");
+    char regs_name[64];
+    interval_name_with_id(regs_name, sizeof(regs_name), "dmar", drhd_idx);
+    vaddr_t regs_vaddr = Kspace_pinterval_alloc_and_map(regs_interval, &kurd, regs_name);
     regs = reinterpret_cast<head_regs*>(regs_vaddr);
     regs_interval.vpn = regs_vaddr >> 12;
 

@@ -1,5 +1,6 @@
 #include "arch/x86_64/PCIe/prased.h"
 #include "log/printk.h"
+#include "log/vprintkv2.h"
 
 // NVMe 设备注册回调（由 NVMe 模块实现）
 // 在 PCIe 枚举过程中对每个 NVMe 设备调用一次
@@ -330,7 +331,10 @@ ecams_container_t::ecams_container_t(MCFG_Table* mcfg){
         node.vminterval.vpn = 0;
 
         KURD_t kurd = KURD_t();
-        vaddr_t vbase = Kspace_pinterval_alloc_and_map(node.vminterval, &kurd, "pcie_ecam");
+        char ecam_name[64];
+        klog::format_to(ecam_name, sizeof(ecam_name), "pcie%x_ecam",
+                        (unsigned)e.PciSegmentGroupNumber);
+        vaddr_t vbase = Kspace_pinterval_alloc_and_map(node.vminterval, &kurd, ecam_name);
         if (vbase == 0 || error_kurd(kurd)) {
             continue;
         }
