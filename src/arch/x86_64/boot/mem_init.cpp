@@ -148,18 +148,11 @@ static KURD_t remap_hdstacks(const vm_interval& hd)
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
     // ---- 1. 跑马圈地：整段 VA（含全部 guard）登记为一块领地 ----
-    VM_DESC territory = {
-        .start           = hd.vbase(),
-        .end             = hd.vbase() + hd.byte_cnt(),
-        .map_type        = VM_DESC::map_type_t::MAP_PHYSICAL,
-        .phys_start      = hd.pbase(),
-        .access          = hd.access,
-        .committed_full  = true,
-        .is_vaddr_alloced = false,
-        // 这块领地由 VM 表直接登记（非地址空间管理器分配），按 VM_DESC 的约定
-        // is_out_bound_protective 只在 is_vaddr_alloced=1 时有意义，此处恒为 0。
-        // 显式写出而非留空：聚合初始化缺项会触发 -Wmissing-field-initializers。
-        .is_out_bound_protective = false,
+    kernel_vm_desc territory = {
+        .is_pinterval_alloced = true,
+        .committed_full       = true,
+        .core_map             = hd,
+        .interval_name        = "hdstack_territory",
     };
     if (kspace_vm_table->insert(territory) != OS_SUCCESS) return placeholder_fail();
 
@@ -315,7 +308,7 @@ KURD_t assets_remap(){
             conjucnt_GSs=*(vm_interval*)e->data;
         }
 
-        // 普通 mem 型：Kspace_phyaddr_direct_map 一站式（登记 VM_DESC + 建页表）
+        // 普通 mem 型：Kspace_phyaddr_direct_map 一站式（登记 kernel_vm_desc + 建页表）
         KURD_t k = Kspace_phyaddr_direct_map(iv);
         if (error_kurd(k)) {
             init_printk("[assets_remap] direct map fail: %s", name);

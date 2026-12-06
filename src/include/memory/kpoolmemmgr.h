@@ -237,8 +237,8 @@ public:
     static KURD_t alloc_heap(uint32_t idx);
     static KURD_t free_heap(uint32_t idx);
     static HCB_v2* find_hcb_by_address(void* ptr);
-    static VM_DESC heap_area;
-    static VM_DESC heap_area_bitmaps;
+    static kernel_vm_desc heap_area;
+    static kernel_vm_desc heap_area_bitmaps;
 
 public:
     // ── 诊断快照（只读；不加 hcb_lock，多核并发下为近似值）──

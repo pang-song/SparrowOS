@@ -559,7 +559,7 @@ KURD_t cmd_phymem(const line_t* line, exec_log_slice& out) {
 // 为什么分轮次而不是一次遍历到底：树节点是堆内存，且 IF=0 的按需映射路径也会
 // insert/remove 同一棵树——不能在扛锁/关中断下边遍历边 out.print（切片每条记录都
 // operator new，持 IF=0 进堆 = 找死）。故每轮在 snapshot_after 的小临界区内把一批
-// VM_DESC 拷到栈上副本，出临界区后再灌进输出切片（复制到副本 → 入链表）。
+// kernel_vm_desc 拷到栈上副本，出临界区后再灌进输出切片（复制到副本 → 入链表）。
 KURD_t cmd_vminfo(const line_t* line, exec_log_slice& out) {
     (void)line;
     if (kspace_vm_table == nullptr) {
@@ -568,7 +568,7 @@ KURD_t cmd_vminfo(const line_t* line, exec_log_slice& out) {
     }
 
     constexpr uint32_t BATCH = 32;               // 每轮临界区拷多少条（短小临界区）
-    VM_DESC  batch[BATCH];
+    kernel_vm_desc batch[BATCH];
 
     out.print(klog::level::INFO,
               "=== Kernel VM Intervals (kspace_vm_table, in-order) ===\n");
@@ -580,28 +580,29 @@ KURD_t cmd_vminfo(const line_t* line, exec_log_slice& out) {
         const uint32_t n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
         if (n == 0) break;                        // 已到末尾
         for (uint32_t i = 0; i < n; ++i) {
-            const VM_DESC& d = batch[i];
+            const kernel_vm_desc& d = batch[i];
+            const vaddr_t  d_start = d.core_map.vbase();
+            const uint64_t d_bytes = d.core_map.byte_cnt();
             out.print(klog::level::INFO,
-                      "  [%llu]  0x%llx-0x%llx  size=%llu  phys=0x%llx  type=%u  "
-                      "acc=%c%c%c%c%c  cache=%u  full=%u  alloced=%u  guard=%u\n",
+                      "  [%llu]  0x%llx-0x%llx  size=%llu  phys=0x%llx  name=%s  "
+                      "palloc=%u  full=%u  acc=%c%c%c%c%c  cache=%u\n",
                       (unsigned long long)(total + i),
-                      (unsigned long long)d.start,
-                      (unsigned long long)d.end,
-                      (unsigned long long)(d.end - d.start),
-                      (unsigned long long)d.phys_start,
-                      (unsigned)d.map_type,
-                      d.access.is_kernel ? 'K' : 'U',
-                      d.access.is_readable ? 'R' : '-',
-                      d.access.is_writeable ? 'W' : '-',
-                      d.access.is_executable ? 'X' : '-',
-                      d.access.is_global ? 'G' : '-',
-                      (unsigned)d.access.cache_strategy,
+                      (unsigned long long)d_start,
+                      (unsigned long long)(d_start + d_bytes),
+                      (unsigned long long)d_bytes,
+                      (unsigned long long)d.core_map.pbase(),
+                      d.interval_name ? d.interval_name : "-",
+                      (unsigned)d.is_pinterval_alloced,
                       (unsigned)d.committed_full,
-                      (unsigned)d.is_vaddr_alloced,
-                      (unsigned)d.is_out_bound_protective);
+                      d.core_map.access.is_kernel ? 'K' : 'U',
+                      d.core_map.access.is_readable ? 'R' : '-',
+                      d.core_map.access.is_writeable ? 'W' : '-',
+                      d.core_map.access.is_executable ? 'X' : '-',
+                      d.core_map.access.is_global ? 'G' : '-',
+                      (unsigned)d.core_map.access.cache_strategy);
         }
         total += n;
-        cursor = batch[n - 1].start;              // 下一轮从此 start 之后继续
+        cursor = batch[n - 1].core_map.vbase();   // 下一轮从此 start 之后继续
         first  = false;
         if (n < BATCH) break;                     // 本批未装满 → 树已枚举完
     }
@@ -654,20 +655,20 @@ void sample_memory(mem_sample_t* s)
         return;
 
     constexpr uint32_t BATCH = 32;
-    VM_DESC batch[BATCH];
+    kernel_vm_desc batch[BATCH];
     vaddr_t cursor = 0;
     bool    first  = true;
     for (;;) {
         const uint32_t n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
         if (n == 0) break;
         for (uint32_t i = 0; i < n; ++i) {
-            const uint64_t bytes = batch[i].end - batch[i].start;
+            const uint64_t bytes = batch[i].core_map.byte_cnt();
             s->vm_bytes += bytes;
-            if (batch[i].map_type == VM_DESC::MAP_PHYSICAL)
+            if (batch[i].is_pinterval_alloced)
                 s->vm_phys_bytes += bytes;
         }
         s->vm_count += n;
-        cursor = batch[n - 1].start;
+        cursor = batch[n - 1].core_map.vbase();
         first  = false;
     }
 }

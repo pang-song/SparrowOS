@@ -13,7 +13,7 @@ namespace PAGE_TBALE_LV{
 constexpr uint16_t KERNEL_SPACE_PCID=0;
 extern bool pglv_4_or_5;//true代表4级页表，false代表5级页表,在KspacMapMgr.cpp存在
 
-int VM_vaddr_cmp(VM_DESC* a,VM_DESC* b);
+int VM_vaddr_cmp(kernel_vm_desc* a,kernel_vm_desc* b);
 namespace MEMMODULE_LOCATIONS{
     namespace ADDRESSPACE_EVENTS{
         constexpr uint8_t EVENT_CODE_INIT=0x00;
@@ -214,7 +214,7 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
         uint16_t if_not_currunt_space:1;
         uint16_t if_hardware_addresspace_id_valid:1;
     };
-    KURD_t invalidate_tlb_of_VM_desc(VM_DESC desc,tlb_invalidate_flags flags);
+    KURD_t invalidate_tlb_of_VM_desc(kernel_vm_desc desc,tlb_invalidate_flags flags);
     KURD_t second_stage_init();//new完之后马上最快的速度调用此接口，并且接受返回值进行分析
     uint64_t get_occupyied_size(){
         return occupyied_size;
@@ -235,12 +235,12 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
 extern AddressSpace*gKernelSpace;
 
 cache_table_idx_struct_t cache_strategy_to_idx(cache_strategy_t cache_strategy);
-int VM_desc_cmp(const VM_DESC& a,const VM_DESC& b);
+int VM_desc_cmp(const kernel_vm_desc& a,const kernel_vm_desc& b);
 class kpoolmemmgr_t;
-class kspace_vm_table_t:Ktemplats::RBTree<VM_DESC,VM_desc_cmp>
+class kspace_vm_table_t:Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>
 {
 public:
-    using Node = Ktemplats::RBTree<VM_DESC,VM_desc_cmp>::Node;
+    using Node = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::Node;
 // v3: 精简 alloc_flags_t
 static constexpr alloc_flags_t specify_alloc_flag={
     .force_first_linekd_heap=true,
@@ -248,7 +248,7 @@ static constexpr alloc_flags_t specify_alloc_flag={
     .align_require_log2=3
 };
 protected:
-    Node* allocate_node(const VM_DESC& val) override
+    Node* allocate_node(const kernel_vm_desc& val) override
     {
         #ifdef KERNEL_MODE
         return new (specify_alloc_flag) Node(val);
@@ -264,13 +264,13 @@ private:
     public:
     void all_node_print();
     kspace_vm_table_t();
-    Node* search(vaddr_t vaddr);//是否落在对应VM_desc的[VM_DESC.start,VM_DESC.end)
-    int insert(VM_DESC data);
-    int remove(vaddr_t vaddr);//删除VM_desc若vaddr落在其[VM_DESC.start,VM_DESC.end)
+    Node* search(vaddr_t vaddr);//是否落在对应区间 [core_map.vbase(), core_map.vbase()+byte_cnt())
+    int insert(kernel_vm_desc data);
+    int remove(vaddr_t vaddr);//删除区间若vaddr落在其 [core_map.vbase(), +byte_cnt())
     vaddr_t alloc_available_space(uint64_t size,uint32_t target_vaddroffset);
     // ── 快照式枚举（供 kshell 等调试打印；勿在临界区内做任何堆分配/I-O）──
     // 在【关中断 + 表锁】的小临界区内，把按 start 升序、start > after_start 起的最多
-    // max_count 个 VM_DESC 拷进 out，返回实际拷贝数（0 = 已到末尾）。first=true 时忽略
+    // max_count 个 kernel_vm_desc 拷进 out，返回实际拷贝数（0 = 已到末尾）。first=true 时忽略
     // after_start，从最小节点开始。
     // 为什么这么拧：
     //   · 树上 insert/remove 可能来自 IF=0 路径（缺页/IRQ 的按需映射）→ 取锁必须关中断，
@@ -278,7 +278,7 @@ private:
     //   · 出临界区后调用方才可 out.print（输出切片每条 operator new）= 持副本离场。
     //   · 断点用 after_start = 上批最后一条的 start（严格 >），保证不断进/不死循环；
     //     并发增删可能漏掉 start 已越过断点的新节点 —— 调试视图可接受。
-    uint32_t snapshot_after(vaddr_t after_start, bool first, VM_DESC* out, uint32_t max_count);
+    uint32_t snapshot_after(vaddr_t after_start, bool first, kernel_vm_desc* out, uint32_t max_count);
 };
 extern kspace_vm_table_t*kspace_vm_table;
 /**

@@ -13,10 +13,12 @@
 #include "arch/x86_64/mem_init.h"      /* Kspace_phyaddr_access_window（直映射窗边界） */
 #include "ktime.h"
 spinlock_cpp_t kspace_pagetable_modify_lock;
-int VM_vaddr_cmp(VM_DESC *a, VM_DESC *b)
+int VM_vaddr_cmp(kernel_vm_desc *a, kernel_vm_desc *b)
 {
-    if(a->start < b->start&&a->end <= b->start)return -1;
-    if(a->start > b->start&&a->start >= b->end)return 1;
+    vaddr_t as = a->core_map.vbase(), ae = as + a->core_map.byte_cnt();
+    vaddr_t bs = b->core_map.vbase(), be = bs + b->core_map.byte_cnt();
+    if(as < bs && ae <= bs)return -1;
+    if(as > bs && as >= be)return 1;
     return 0;
 }
 // 定义KspaceMapMgr的静态成员变量
@@ -63,19 +65,24 @@ void kspace_vm_table_t::all_node_print()
     auto inorder = [&](auto&& self, Node* n) -> void {
         if (!n) return;
         self(self, n->left);
-        const VM_DESC& d = n->data;
-        pr_info("  node: start=0x%llx, end=0x%llx, phys=0x%llx, map_type=%u, "
+        const kernel_vm_desc& d = n->data;
+        vaddr_t d_start = d.core_map.vbase();
+        vaddr_t d_end   = d_start + d.core_map.byte_cnt();
+        pr_info("  node: start=0x%llx, end=0x%llx, phys=0x%llx, name=%s, "
+                "palloc=%u, committed=%u, "
                 "access(k=%u, w=%u, r=%u, x=%u, g=%u, cache=%u), color=%s\n",
-                (unsigned long long)d.start,
-                (unsigned long long)d.end,
-                (unsigned long long)d.phys_start,
-                static_cast<uint32_t>(d.map_type),
-                static_cast<uint32_t>(d.access.is_kernel),
-                static_cast<uint32_t>(d.access.is_writeable),
-                static_cast<uint32_t>(d.access.is_readable),
-                static_cast<uint32_t>(d.access.is_executable),
-                static_cast<uint32_t>(d.access.is_global),
-                static_cast<uint32_t>(d.access.cache_strategy),
+                (unsigned long long)d_start,
+                (unsigned long long)d_end,
+                (unsigned long long)d.core_map.pbase(),
+                d.interval_name ? d.interval_name : "-",
+                static_cast<uint32_t>(d.is_pinterval_alloced),
+                static_cast<uint32_t>(d.committed_full),
+                static_cast<uint32_t>(d.core_map.access.is_kernel),
+                static_cast<uint32_t>(d.core_map.access.is_writeable),
+                static_cast<uint32_t>(d.core_map.access.is_readable),
+                static_cast<uint32_t>(d.core_map.access.is_executable),
+                static_cast<uint32_t>(d.core_map.access.is_global),
+                static_cast<uint32_t>(d.core_map.access.cache_strategy),
                 (n->is_red ? "R" : "B"));
         self(self, n->right);
     };
@@ -120,7 +127,7 @@ namespace {
 // 快照式枚举（供 kshell 调试打印）：见 AddresSpace.h 的契约注释。
 // 关键：关中断 + 表锁的小临界区内【只拷贝】，绝不换出/堆分配；副本出临界区再打印。
 uint32_t kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
-                                          VM_DESC* out, uint32_t max_count)
+                                          kernel_vm_desc* out, uint32_t max_count)
 {
     if (out == nullptr || max_count == 0) return 0;
     spinlock_interrupt_about_guard g(lock);      // 关中断 + 树锁（IF=0 的按需映射路径也会增删此树）
@@ -132,8 +139,8 @@ uint32_t kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
         // BST 下降，记首个 start > after_start 的节点（严格 >，保证前进、不回退不重复）
         Node* n = root;
         while (n) {
-            if (n->data.start > after_start) { cur = n; n = n->left; }
-            else                             { n = n->right; }
+            if (n->data.core_map.vbase() > after_start) { cur = n; n = n->left; }
+            else                                           { n = n->right; }
         }
     }
 
@@ -149,9 +156,11 @@ kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
     lock.lock();
     Node* cur = root;
     while (cur) {
-        if (vaddr < cur->data.start) {
+        vaddr_t s = cur->data.core_map.vbase();
+        vaddr_t e = s + cur->data.core_map.byte_cnt();
+        if (vaddr < s) {
             cur = cur->left;
-        } else if (vaddr >= cur->data.end) {
+        } else if (vaddr >= e) {
             cur = cur->right;
         } else {
             lock.unlock();
@@ -162,9 +171,9 @@ kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
     return nullptr;
 }
 
-int kspace_vm_table_t::insert(VM_DESC data) {
+int kspace_vm_table_t::insert(kernel_vm_desc data) {
     lock.lock();
-    bool ret = Ktemplats::RBTree<VM_DESC,VM_desc_cmp>::insert(data);
+    bool ret = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::insert(data);
     lock.unlock();
     return ret?OS_SUCCESS:OS_MEMRY_ALLOCATE_FALT;
 }
@@ -173,9 +182,11 @@ int kspace_vm_table_t::remove(vaddr_t vaddr) {
     lock.lock();
     Node* cur = root;
     while (cur) {
-        if (vaddr < cur->data.start) {
+        vaddr_t s = cur->data.core_map.vbase();
+        vaddr_t e = s + cur->data.core_map.byte_cnt();
+        if (vaddr < s) {
             cur = cur->left;
-        } else if (vaddr >= cur->data.end) {
+        } else if (vaddr >= e) {
             cur = cur->right;
         } else {
             break;
@@ -185,7 +196,7 @@ int kspace_vm_table_t::remove(vaddr_t vaddr) {
         lock.unlock();
         return -1;
     }
-    int ret = Ktemplats::RBTree<VM_DESC,VM_desc_cmp>::erase(cur->data) ? 0 : -1;
+    int ret = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::erase(cur->data) ? 0 : -1;
     lock.unlock();
     return ret;
 }
@@ -667,9 +678,11 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
     auto search_no_lock = [&](vaddr_t vaddr) -> Node* {
         Node* cur = root;
         while (cur) {
-            if (vaddr < cur->data.start) {
+            vaddr_t s = cur->data.core_map.vbase();
+            vaddr_t e = s + cur->data.core_map.byte_cnt();
+            if (vaddr < s) {
                 cur = cur->left;
-            } else if (vaddr >= cur->data.end) {
+            } else if (vaddr >= e) {
                 cur = cur->right;
             } else {
                 return cur;
@@ -745,8 +758,9 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
     // 缓存未命中或空间不足，尝试从最高地址之后分配
     kspace_vm_table_t::Node* maxnode=subtree_max(this->root);
     if(maxnode!=nullptr){
-        VM_DESC*maxentry=&maxnode->data;
-      vaddr_t upper_alloc_base=base_addr_modifier(maxentry->end);
+        kernel_vm_desc* maxentry=&maxnode->data;
+        vaddr_t max_end = maxentry->core_map.vbase() + maxentry->core_map.byte_cnt();
+      vaddr_t upper_alloc_base=base_addr_modifier(max_end);
       uint64_t upper_top_avaliable=~upper_alloc_base+1;
         if(upper_top_avaliable>size){
             this->last_alloc_end=upper_alloc_base+size;  // 更新缓存
@@ -767,8 +781,8 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
     kspace_vm_table_t::Node* backnode=minnode;
     kspace_vm_table_t::Node* front_node=successor(minnode);
     do{
-      vaddr_t gap_start=base_addr_modifier(backnode->data.end);
-      vaddr_t gap_end=front_node->data.start;
+      vaddr_t gap_start=base_addr_modifier(backnode->data.core_map.vbase() + backnode->data.core_map.byte_cnt());
+      vaddr_t gap_end=front_node->data.core_map.vbase();
         if(gap_end>gap_start&&(gap_end-gap_start)>=size){
             this->last_alloc_end=gap_start+size;  // 更新缓存
 

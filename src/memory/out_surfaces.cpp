@@ -184,14 +184,11 @@ extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval)
     interrupt_guard g;
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
-    VM_DESC new_desc = {
-        .start = interval.vbase(),
-        .end = interval.vbase() + interval.byte_cnt(),
-        .map_type = VM_DESC::map_type_t::MAP_PHYSICAL,
-        .phys_start = interval.pbase(),
-        .access = interval.access,
+    kernel_vm_desc new_desc = {
+        .is_pinterval_alloced = true,
         .committed_full = true,
-        .is_vaddr_alloced = false,
+        .core_map = interval,
+        .interval_name = "kdirect_map",
     };
     int res = kspace_vm_table->insert(new_desc);
     if (res != OS_SUCCESS) {
@@ -238,14 +235,11 @@ extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* 
         .npages = interval.npages,
         .access = interval.access,
     };
-    VM_DESC new_desc = {
-        .start = vbase,
-        .end = vbase + interval.byte_cnt(),
-        .map_type = VM_DESC::map_type_t::MAP_PHYSICAL,
-        .phys_start = interval.pbase(),
-        .access = interval.access,
+    kernel_vm_desc new_desc = {
+        .is_pinterval_alloced = true,
         .committed_full = true,
-        .is_vaddr_alloced = true,
+        .core_map = mapped,
+        .interval_name = "kpinterval",
     };
     int res = kspace_vm_table->insert(new_desc);
     if (res != OS_SUCCESS) {
@@ -560,14 +554,17 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
         return nullptr;
     }
 
-    VM_DESC new_desc = {
-        .start = vbase,
-        .end = vbase + _4kbpgscount * 0x1000,
-        .map_type = VM_DESC::map_type_t::MAP_PHYSICAL,
-        .phys_start = result,
+    vm_interval interval = {
+        .vpn    = vbase >> 12,
+        .ppn    = result >> 12,
+        .npages = _4kbpgscount,
         .access = KspacePageTable::PG_RW,
+    };
+    kernel_vm_desc new_desc = {
+        .is_pinterval_alloced = true,
         .committed_full = true,
-        .is_vaddr_alloced = true,
+        .core_map = interval,
+        .interval_name = "pgs_valloc",
     };
     int res = kspace_vm_table->insert(new_desc);
     if (res != OS_SUCCESS) {
@@ -577,12 +574,6 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
         return nullptr;
     }
 
-    vm_interval interval = {
-        .vpn    = vbase >> 12,
-        .ppn    = result >> 12,
-        .npages = _4kbpgscount,
-        .access = KspacePageTable::PG_RW,
-    };
     *kurd_out = KspacePageTable::enable_VMentry(interval);
     return (void*)vbase;
 #endif
@@ -679,14 +670,24 @@ vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount)
 
     vaddr_t base = vaddr + 0x1000;
 
-    VM_DESC new_desc = {
-        .start = vaddr,
-        .end   = vaddr + total_virt_pages * 0x1000,
-        .map_type = VM_DESC::map_type_t::MAP_PHYSICAL,
-        .phys_start = phys_base,
+    vm_interval map_interval = {
+        .vpn    = base >> 12,
+        .ppn    = phys_base >> 12,
+        .npages = _4kbpgscount,
         .access = KspacePageTable::PG_RW,
+    };
+    // 台账登记整段（guard + 可用区）；guard 页不建映射，但 VA 必须先圈住，
+    // 否则后续分配可能把别的区间塞进 guard。核心区间的 npages 用总页数。
+    kernel_vm_desc new_desc = {
+        .is_pinterval_alloced = true,
         .committed_full = true,
-        .is_vaddr_alloced = true,
+        .core_map = {
+            .vpn    = vaddr >> 12,
+            .ppn    = phys_base >> 12,
+            .npages = total_virt_pages,
+            .access = KspacePageTable::PG_RW,
+        },
+        .interval_name = "kstack",
     };
     int res = kspace_vm_table->insert(new_desc);
     if (res != OS_SUCCESS) {
@@ -696,13 +697,7 @@ vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount)
         return 0;
     }
 
-    vm_interval interval = {
-        .vpn    = base >> 12,
-        .ppn    = phys_base >> 12,
-        .npages = _4kbpgscount,
-        .access = KspacePageTable::PG_RW,
-    };
-    *kurd_out = KspacePageTable::enable_VMentry(interval);
+    *kurd_out = KspacePageTable::enable_VMentry(map_interval);
     return base;
 #endif
 }

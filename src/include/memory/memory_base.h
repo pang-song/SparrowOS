@@ -219,24 +219,6 @@ constexpr pgaccess KSPACE_RW_WC_ACCESS={
     .cache_strategy=WC
 };
 
-struct VM_DESC
-{
-    vaddr_t start;    // inclusive
-    vaddr_t end;      // exclusive
-                      // 区间长度 = end - start
-    enum map_type_t : uint8_t {
-        MAP_NONE = 0,     // 未分配物理页（仅占位）
-        MAP_PHYSICAL,     // 连续物理页,只有内核因为立即要求而使用，用户空间不能用
-        MAP_FILE,         // 文件映射
-        MAP_ANON,          // 匿名映射（默认用户空间）
-    } map_type;
-    phyaddr_t phys_start;  // 当 map_type=MAP_PHYSICAL 时有效
-                           // MAP_NONE 没有意义
-    pgaccess access;       // 页权限/缓存策略
-    uint8_t committed_full:1;   // 物理页是否完全已经分配（lazy allocation 用）
-    uint8_t is_vaddr_alloced:1;    // 虚拟地址是否由地址空间管理器分配（否则为固定映射）
-    uint8_t is_out_bound_protective:1; // 是否有越界保护区,只有is_vaddr_alloced为1的bit此位才有意义，
-};
 // v2.1: 恢复 align_require_log2 (v3 砍掉的)
 struct alloc_flags_t{
     uint8_t force_first_linekd_heap:1;    // 强制使用 first_linekd_heap
@@ -334,6 +316,18 @@ struct vm_interval{
      */
     seg_to_pages_info_pakage_t to_pages_info() const;
 };
+struct kernel_vm_desc{
+    // 物理区间是否已真正落地（原 MAP_PHYSICAL）。false = 只圈 VA、暂不建 V->P
+    // 映射（原 MAP_NONE：堆的数据域/位图域等占位区间）。MAP_FILE / MAP_ANON
+    // 当前无人使用，随旧枚举一并淘汰。
+    bool is_pinterval_alloced;
+    // 物理页是否完全已经分配（lazy allocation 用）。
+    bool committed_full;
+    vm_interval core_map;
+    // 内核区间每一个区间都应该有自己的名字，方便被 kshell 查看，以及方便
+    // kernel_panic 时刻转储时更容易有人机讨论焦点。允许为空；后续单独维护。
+    const char* interval_name;
+};
 struct vm_interval_payload{
     vm_interval interval;
     uint64_t is_fixed_property:1;
@@ -342,7 +336,6 @@ struct p_interval{//默认4k页
     uint64_t ppn;
     uint64_t pages_count;
 };
-int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, VM_DESC vmentry);
 int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval interval);
 extern loaded_VM_interval* VM_intervals;
 extern uint64_t VM_intervals_count;

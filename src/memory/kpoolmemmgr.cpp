@@ -32,8 +32,8 @@
 bool    kpoolmemmgr_t::is_muli_heap_enabled = false;
 kpoolmemmgr_t::HCB_v2 kpoolmemmgr_t::first_linekd_heap;
 kpoolmemmgr_t::HCB_v2* kpoolmemmgr_t::HCB_ARRAY = nullptr;
-VM_DESC kpoolmemmgr_t::heap_area_bitmaps = { .end=0, .map_type=VM_DESC::MAP_NONE };
-VM_DESC kpoolmemmgr_t::heap_area = { .start=0, .end=0, .map_type=VM_DESC::MAP_NONE };
+kernel_vm_desc kpoolmemmgr_t::heap_area_bitmaps = {};
+kernel_vm_desc kpoolmemmgr_t::heap_area = {};
 
 kpoolmemmgr_t::HCB_v2* kpoolmemmgr_t::find_hcb_by_address(void* ptr)
 {
@@ -41,9 +41,11 @@ kpoolmemmgr_t::HCB_v2* kpoolmemmgr_t::find_hcb_by_address(void* ptr)
         return &first_linekd_heap;
     if (!HCB_ARRAY) return nullptr;
     uint64_t uptr = (uint64_t)ptr;
-    if (uptr < heap_area.start || uptr >= heap_area.end)
+    vaddr_t heap_start = heap_area.core_map.vbase();
+    vaddr_t heap_end   = heap_start + heap_area.core_map.byte_cnt();
+    if (uptr < heap_start || uptr >= heap_end)
         return nullptr;
-    uint64_t idx = (uptr - heap_area.start) / HCB_DEFAULT_SIZE;
+    uint64_t idx = (uptr - heap_start) / HCB_DEFAULT_SIZE;
     HCB_v2* hcb = &HCB_ARRAY[idx];
     if (!hcb->valid) return nullptr;
     return hcb;
@@ -100,12 +102,18 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
                            PROT_READ|PROT_WRITE,
                            MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     if (heap_mem == MAP_FAILED) { return fail; }
-    heap_area.start = (vaddr_t)heap_mem;
-    heap_area.end   = heap_area.start + heap_area_size;
-    heap_area.is_vaddr_alloced = 1;
-    heap_area_bitmaps.start = heap_area.end;
-    heap_area_bitmaps.end   = heap_area_bitmaps.start + bitmap_area_size;
-    heap_area_bitmaps.is_vaddr_alloced = 1;
+    heap_area.core_map = {
+        .vpn    = (vaddr_t)heap_mem >> 12,
+        .ppn    = 0,
+        .npages = heap_area_size >> 12,
+        .access = pgaccess{},
+    };
+    heap_area_bitmaps.core_map = {
+        .vpn    = ((vaddr_t)heap_mem + heap_area_size) >> 12,
+        .ppn    = 0,
+        .npages = bitmap_area_size >> 12,
+        .access = pgaccess{},
+    };
 #else
     {
         KURD_t kurd;
@@ -121,25 +129,39 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
     for (uint64_t i = 0; i < hcb_count; ++i)
         new (&HCB_ARRAY[i]) HCB_v2();
 
-    heap_area.start = kspace_vm_table->alloc_available_space(heap_area_size, 0);
-    if (heap_area.start == 0) {
+    vaddr_t heap_va = kspace_vm_table->alloc_available_space(heap_area_size, 0);
+    if (heap_va == 0) {
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
         return fail;
     }
-    heap_area.end = heap_area.start + heap_area_size;
-    heap_area.is_vaddr_alloced = 1;
+    heap_area.is_pinterval_alloced = false;   // 只圈 VA，页框按需映射
+    heap_area.committed_full = false;
+    heap_area.core_map = {
+        .vpn    = heap_va >> 12,
+        .ppn    = 0,
+        .npages = heap_area_size >> 12,
+        .access = pgaccess{},
+    };
+    heap_area.interval_name = "kheap_area";
     if (kspace_vm_table->insert(heap_area) != OS_SUCCESS) {
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_VM_ADD_FAIL;
         return fail;
     }
 
-    heap_area_bitmaps.start = kspace_vm_table->alloc_available_space(bitmap_area_size, 0);
-    if (heap_area_bitmaps.start == 0) {
+    vaddr_t bitmap_va = kspace_vm_table->alloc_available_space(bitmap_area_size, 0);
+    if (bitmap_va == 0) {
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
         return fail;
     }
-    heap_area_bitmaps.end = heap_area_bitmaps.start + bitmap_area_size;
-    heap_area_bitmaps.is_vaddr_alloced = 1;
+    heap_area_bitmaps.is_pinterval_alloced = false;
+    heap_area_bitmaps.committed_full = false;
+    heap_area_bitmaps.core_map = {
+        .vpn    = bitmap_va >> 12,
+        .ppn    = 0,
+        .npages = bitmap_area_size >> 12,
+        .access = pgaccess{},
+    };
+    heap_area_bitmaps.interval_name = "kheap_bitmaps";
     if (kspace_vm_table->insert(heap_area_bitmaps) != OS_SUCCESS) {
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_VM_ADD_FAIL;
         return fail;
@@ -168,8 +190,8 @@ KURD_t kpoolmemmgr_t::alloc_heap(uint32_t idx)
         return fail;
     }
 
-    vaddr_t data_va   = heap_area.start + HCB_DEFAULT_SIZE * idx;
-    vaddr_t bitmap_va = heap_area_bitmaps.start + (HCB_DEFAULT_SIZE / 64) * idx;
+    vaddr_t data_va   = heap_area.core_map.vbase() + HCB_DEFAULT_SIZE * idx;
+    vaddr_t bitmap_va = heap_area_bitmaps.core_map.vbase() + (HCB_DEFAULT_SIZE / 64) * idx;
     return HCB_ARRAY[idx].online(HCB_DEFAULT_SIZE, data_va, bitmap_va);
 }
 

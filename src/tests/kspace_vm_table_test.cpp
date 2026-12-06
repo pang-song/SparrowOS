@@ -7,17 +7,19 @@
 static constexpr uint64_t kInsertTotal = 10000;
 static constexpr uint64_t kPrintEvery = 1000;
 
-int VM_desc_cmp(const VM_DESC& a, const VM_DESC& b)
+int VM_desc_cmp(const kernel_vm_desc& a, const kernel_vm_desc& b)
 {
-    if (a.start >= b.end) return 1;
-    if (a.end <= b.start) return -1;
+    vaddr_t as = a.core_map.vbase(), ae = as + a.core_map.byte_cnt();
+    vaddr_t bs = b.core_map.vbase(), be = bs + b.core_map.byte_cnt();
+    if (as >= be) return 1;
+    if (ae <= bs) return -1;
     return 0;
 }
 
-class kspace_vm_table_t : public Ktemplats::RBTree<VM_DESC, VM_desc_cmp>
+class kspace_vm_table_t : public Ktemplats::RBTree<kernel_vm_desc, VM_desc_cmp>
 {
 public:
-    using Node = Ktemplats::RBTree<VM_DESC, VM_desc_cmp>::Node;
+    using Node = Ktemplats::RBTree<kernel_vm_desc, VM_desc_cmp>::Node;
 
     void all_node_print()
     {
@@ -25,12 +27,15 @@ public:
         auto inorder = [&](auto&& self, Node* n) -> void {
             if (!n) return;
             self(self, n->left);
-            const VM_DESC& d = n->data;
+            const kernel_vm_desc& d = n->data;
+            vaddr_t d_start = d.core_map.vbase();
+            vaddr_t d_end = d_start + d.core_map.byte_cnt();
             std::cout << "  node: "
-                      << "start=0x" << std::hex << d.start
-                      << ", end=0x" << d.end
-                      << ", phys=0x" << d.phys_start << std::dec
-                      << ", map_type=" << static_cast<uint32_t>(d.map_type)
+                      << "start=0x" << std::hex << d_start
+                      << ", end=0x" << d_end
+                      << ", phys=0x" << d.core_map.pbase() << std::dec
+                      << ", palloc=" << static_cast<uint32_t>(d.is_pinterval_alloced)
+                      << ", name=" << (d.interval_name ? d.interval_name : "-")
                       << ", color=" << (n->is_red ? "R" : "B")
                       << '\n';
             self(self, n->right);
@@ -42,9 +47,11 @@ public:
     {
         Node* cur = root;
         while (cur) {
-            if (vaddr < cur->data.start) {
+            vaddr_t cs = cur->data.core_map.vbase();
+            vaddr_t ce = cs + cur->data.core_map.byte_cnt();
+            if (vaddr < cs) {
                 cur = cur->left;
-            } else if (vaddr >= cur->data.end) {
+            } else if (vaddr >= ce) {
                 cur = cur->right;
             } else {
                 return cur;
@@ -53,36 +60,36 @@ public:
         return nullptr;
     }
 
-    int insert(VM_DESC data)
+    int insert(kernel_vm_desc data)
     {
-        return Ktemplats::RBTree<VM_DESC, VM_desc_cmp>::insert(data) ? 0 : -1;
+        return Ktemplats::RBTree<kernel_vm_desc, VM_desc_cmp>::insert(data) ? 0 : -1;
     }
 
     int remove(vaddr_t vaddr)
     {
         Node* cur = search(vaddr);
         if (!cur) return -1;
-        return Ktemplats::RBTree<VM_DESC, VM_desc_cmp>::erase(cur->data) ? 0 : -1;
+        return Ktemplats::RBTree<kernel_vm_desc, VM_desc_cmp>::erase(cur->data) ? 0 : -1;
     }
 };
 
-static VM_DESC make_desc(uint64_t index)
+static kernel_vm_desc make_desc(uint64_t index)
 {
     constexpr uint64_t kStride = 0x2000;  // 8KB
     constexpr uint64_t kSize = 0x1000;    // 4KB
     constexpr uint64_t kVbase = 0xffff800010000000ull;
     constexpr uint64_t kPbase = 0x10000000ull;
 
-    VM_DESC d{};
-    d.start = kVbase + index * kStride;
-    d.end = d.start + kSize;
-    d.map_type = VM_DESC::MAP_PHYSICAL;
-    d.phys_start = kPbase + index * kSize;
-    d.access = KSPACE_RW_ACCESS;
-    d.committed_full = 1;
-    d.is_vaddr_alloced = 0;
-    d.is_out_bound_protective = 0;
-    d.SEG_SIZE_ONLY_UES_IN_BASIC_SEG = 0;
+    kernel_vm_desc d{};
+    d.core_map = {
+        .vpn    = (kVbase + index * kStride) >> 12,
+        .ppn    = (kPbase + index * kSize) >> 12,
+        .npages = kSize >> 12,
+        .access = KSPACE_RW_ACCESS,
+    };
+    d.is_pinterval_alloced = true;
+    d.committed_full = true;
+    d.interval_name = "test";
     return d;
 }
 
@@ -107,14 +114,14 @@ int main()
 
     std::cout << "[Phase 1] insert begin\n";
     for (uint64_t i = 0; i < insert_total; ++i) {
-        VM_DESC d = make_desc(i);
+        kernel_vm_desc d = make_desc(i);
         if (table.insert(d) != 0) {
             std::cerr << "insert failed at i=" << i << '\n';
             return 1;
         }
-        inserted_starts.push_back(d.start);
+        inserted_starts.push_back(d.core_map.vbase());
 
-        const vaddr_t probe = d.start + ((d.end - d.start) >> 1);
+        const vaddr_t probe = d.core_map.vbase() + (d.core_map.byte_cnt() >> 1);
         if (table.search(probe) == nullptr) {
             std::cerr << "search verify failed after insert, i=" << i << '\n';
             return 1;

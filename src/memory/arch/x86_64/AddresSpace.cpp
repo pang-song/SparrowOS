@@ -41,7 +41,7 @@ KURD_t AddressSpace::default_fatal()
     fatal=set_fatal_result_level(fatal);
     return fatal;
 }
-KURD_t AddressSpace::invalidate_tlb_of_VM_desc(VM_DESC desc, tlb_invalidate_flags flags)
+KURD_t AddressSpace::invalidate_tlb_of_VM_desc(kernel_vm_desc desc, tlb_invalidate_flags flags)
 {
     KURD_t success=default_success();
    KURD_t fail=default_fail();
@@ -50,7 +50,7 @@ KURD_t AddressSpace::invalidate_tlb_of_VM_desc(VM_DESC desc, tlb_invalidate_flag
    fail.event_code=EVENT_CODE_INVALIDATE_TLB;
    fatal.event_code=EVENT_CODE_INVALIDATE_TLB;
     seg_to_pages_info_pakage_t info_package;
-    int stauts=vm_interval_to_pages_info(info_package,desc);
+    int stauts=vm_interval_to_pages_info(info_package,desc.core_map);
     if(stauts){
         fail.reason=COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
         return fail;
@@ -1069,10 +1069,12 @@ phyaddr_t AddressSpace::vaddr_to_paddr(vaddr_t vaddr,KURD_t& kurd)
 /**
  * 不对pcid内容进行校验直接位运算
  */
-int VM_desc_cmp(const VM_DESC &a, const VM_DESC &b)
+int VM_desc_cmp(const kernel_vm_desc &a, const kernel_vm_desc &b)
 {
-    if(a.start>=b.end)return 1;
-    if(a.end<=b.start)return -1;
+    vaddr_t as=a.core_map.vbase(), ae=as+a.core_map.byte_cnt();
+    vaddr_t bs=b.core_map.vbase(), be=bs+b.core_map.byte_cnt();
+    if(as>=be)return 1;
+    if(ae<=bs)return -1;
     return 0;
 }
 void AddressSpace::unsafe_load_pml4_to_cr3(uint16_t pcid)

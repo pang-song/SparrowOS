@@ -146,9 +146,9 @@ const kshell_v2_help_t g_help_texts[] = {
       "vminfo\n"
       "  （无参数）",
       "遍历内核 VM 区间红黑树（kspace_vm_table）中序打印实时映射，末尾给出区间总数。\n"
-      "  每行字段：地址区间 0xstart-0xend、size、phys、map_type，以及权限位 K/U R/W/X/G、\n"
-      "  cache 策略、committed_full、is_vaddr_alloced、out_bound_protective(guard)。\n"
-      "  · 逐批快照：每轮在短临界区内拷 32 条 VM_DESC 到栈，出临界区后再打印，避免持锁/关中断进堆。\n"
+      "  每行字段：地址区间 0xstart-0xend、size、phys、name，以及 palloc（是否已落地物理区间）、\n"
+      "  committed_full、权限位 K/U R/W/X/G、cache 策略。\n"
+      "  · 逐批快照：每轮在短临界区内拷 32 条 kernel_vm_desc 到栈，出临界区后再打印，避免持锁/关中断进堆。\n"
       "  · 若 kspace_vm_table 尚未就绪，打印错误并原样返回。" },
 
     { "meminfo",
@@ -160,7 +160,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "    -v 追加逐 BCB 的 free_bytes。\n"
       "  · HEAP：在线堆数/容量、used/total 与占比、alloc/free/fail/oom 计数；\n"
       "    -v 追加逐堆明细（idx 0 = first_linekd_heap）。\n"
-      "  · MMU：gKernelSpace 已映射字节、VM 区间数与跨度、MAP_PHYSICAL 字节，\n"
+      "  · MMU：gKernelSpace 已映射字节、VM 区间数与跨度、已落地物理区间字节，\n"
       "    以及 kernel.elf 侧页表页 live 数（自 pgtable_page_alloc 起算）。\n"
       "  · 口径：先采样后打印；FPA free 与堆 used 是无锁快照（输出带 '~'），\n"
       "    多核运行中只作趋势参考，不作强一致判据。纯只读。" },

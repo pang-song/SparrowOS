@@ -20,7 +20,7 @@
 //        重叠校验不必另写一遍；
 //      · lookup/unmap 拿一个 4KB 探针区间就能命中"包含它的条目"，不需要第二索引。
 //    前提是树内条目确实两两不重叠——否则比较器不是全序，BST 形状失去意义。
-//    与 kernel 侧 AddresSpace.cpp 的 VM_DESC 版本同名同语义，只是参数换成
+//    与 kernel 侧 AddresSpace.cpp 的 kernel_vm_desc 版本同名同语义，只是参数换成
 //    vm_interval：这个重载由本文件提供。
 //
 // 3. 页表页回收三态（谁负责回收）：

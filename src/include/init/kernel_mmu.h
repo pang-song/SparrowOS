@@ -199,7 +199,7 @@ private:
 // 台账 = vm_interval 红黑树；比较函数复用 kernel 侧 kspace_vm_table 的
 // VM_desc_cmp 约定（[start,end) 重叠即同键 → insert 自动拒绝重叠）。
 // 这里是 vm_interval 的重载（定义在 kernel_mmu.cpp，M1 落地），
-// 与 AddresSpace.h 的 VM_DESC 版本同名同语义。
+// 与 AddresSpace.h 的 kernel_vm_desc 版本同名同语义。
 int VM_desc_cmp(const vm_interval& a, const vm_interval& b);
 
 // 组合用法（kspace_vm_table 是私有继承 RBTree，这里只持一个成员）

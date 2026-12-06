@@ -145,156 +145,17 @@ bool is_addr_kernel_address(void *addr)
 }
 int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval interval)
 {
-    // 权限位与三个标志位显式写出，不留空：
-    //   · 下游 vm_interval_to_pages_info(result, VM_DESC) 只读 start/end/phys_start，
-    //     下面这些字段一次都不参与运算；
-    //   · 但"省略即补零"会触发 -Wmissing-field-initializers，而零值 pgaccess 恰好
-    //     等于「内核不可读不可写 UC 页」——留空会让人误以为那是一处有意的权限配置。
-    VM_DESC tmp = {
-        .start = interval.vbase(),
-        .end = interval.vbase() + interval.byte_cnt(),
-        .map_type = VM_DESC::MAP_NONE,
-        .phys_start = interval.pbase(),
-        .access = pgaccess{},
-        .committed_full = false,
-        .is_vaddr_alloced = false,
-        .is_out_bound_protective = false,
-    };
-    return vm_interval_to_pages_info(result, tmp);
+    // 统一走 vm_interval::to_pages_info()（三世界共用的唯一拆分实现）。
+    result.clear();
+    if (interval.npages == 0) {
+        // 空区间与旧的 VM_DESC 版本保持同一判定：start >= end 视为非法。
+        // （旧结构体已淘汰，这里保留行为口径，避免调用方悄然失去参数校验。）
+        return OS_INVALID_PARAMETER;
+    }
+    result = interval.to_pages_info();
+    return OS_SUCCESS;
 }
 
-int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, VM_DESC vmentry)
-{
-    constexpr uint32_t _4KB_SIZE=0x1000;
-    constexpr uint32_t _2MB_SIZE=1ULL<<21;
-    constexpr uint32_t _1GB_SIZE=1ULL<<30;    
-  result.clear();
-    
-    // 参数校验
-    if(vmentry.start % _4KB_SIZE || vmentry.end % _4KB_SIZE || vmentry.phys_start % _4KB_SIZE) {
-        // 参数未 4KB 对齐，返回错误
-      return OS_INVALID_PARAMETER;
-    }
-    
-    // 处理边界情况
-    if (vmentry.start >= vmentry.end) {
-      return OS_INVALID_PARAMETER;
-    }
-    
-    // 计算同余级别
-    if(vmentry.start % _1GB_SIZE == vmentry.phys_start % _1GB_SIZE) {
-      result.congruence_level = congruence_level_1gb;
-    } else if(vmentry.start % _2MB_SIZE == vmentry.phys_start % _2MB_SIZE) {
-      result.congruence_level = congruence_level_2mb;
-    } else {
-      result.congruence_level = congruence_level_4kb;
-    }
-    
-    // 辅助 lambda 函数
-    auto paddr = [vbase = vmentry.start, pbase = vmentry.phys_start](vaddr_t vaddr) -> phyaddr_t{
-      return pbase + vaddr - vbase;
-    };
-    
-    auto min = [](vaddr_t a, vaddr_t b) -> vaddr_t{
-      return a < b ? a : b;
-    };
-    
-    auto max = [](vaddr_t a, vaddr_t b) -> vaddr_t{
-      return a > b ? a : b;
-    };
-    
-    switch(result.congruence_level) {
-        case congruence_level_1gb: {
-          vaddr_t _1gb_begin = align_up(vmentry.start, _1GB_SIZE);
-          vaddr_t _1gb_end = align_down(vmentry.end, _1GB_SIZE);
-            
-            if(_1gb_end > _1gb_begin) {
-                // 1GB 区域（中间对齐部分）
-              result.entryies[0].vbase = _1gb_begin;
-              result.entryies[0].phybase = paddr(_1gb_begin);
-              result.entryies[0].num_of_pages = (_1gb_end - _1gb_begin) / _1GB_SIZE;
-              result.entryies[0].page_size_in_byte = _1GB_SIZE;
-                
-              vaddr_t _2mb_begin = align_up(vmentry.start, _2MB_SIZE);
-              vaddr_t _2mb_end = align_down(vmentry.end, _2MB_SIZE);
-                
-                // 2MB 区域（1GB 前后的对齐部分）
-                if(_2mb_begin < _1gb_begin) {
-                  result.entryies[1].vbase = _2mb_begin;
-                  result.entryies[1].phybase = paddr(_2mb_begin);
-                  result.entryies[1].num_of_pages = (min(_2mb_end, _1gb_begin) - _2mb_begin) / _2MB_SIZE;
-                  result.entryies[1].page_size_in_byte = _2MB_SIZE;
-                }
-                if(_1gb_end < _2mb_end) {
-                  result.entryies[2].vbase = _1gb_end;
-                  result.entryies[2].phybase = paddr(_1gb_end);
-                  result.entryies[2].num_of_pages = (_2mb_end - max(_1gb_end, _2mb_begin)) / _2MB_SIZE;
-                  result.entryies[2].page_size_in_byte = _2MB_SIZE;
-                }
-                
-                // 4KB 区域（最前和最后的剩余部分）
-                if(vmentry.start < _2mb_begin) {
-                  result.entryies[3].vbase = vmentry.start;
-                  result.entryies[3].phybase = vmentry.phys_start;
-                  result.entryies[3].num_of_pages = (_2mb_begin - vmentry.start) / _4KB_SIZE;
-                  result.entryies[3].page_size_in_byte = _4KB_SIZE;
-                }
-                if(_2mb_end < vmentry.end) {
-                  result.entryies[4].vbase = _2mb_end;
-                  result.entryies[4].phybase = paddr(_2mb_end);
-                  result.entryies[4].num_of_pages = (vmentry.end - _2mb_end) / _4KB_SIZE;
-                  result.entryies[4].page_size_in_byte = _4KB_SIZE;
-                }
-                break;
-            }
-        }
-        [[fallthrough]];
-        
-        case congruence_level_2mb: {
-          vaddr_t _2mb_begin = align_up(vmentry.start, _2MB_SIZE);
-          vaddr_t _2mb_end = align_down(vmentry.end, _2MB_SIZE);
-            
-            if(_2mb_begin < _2mb_end) {
-                // 2MB 区域（中间对齐部分）
-              result.entryies[0].vbase = _2mb_begin;
-              result.entryies[0].phybase = paddr(_2mb_begin);
-              result.entryies[0].num_of_pages = (_2mb_end - _2mb_begin) / _2MB_SIZE;
-              result.entryies[0].page_size_in_byte = _2MB_SIZE;
-                
-                // 4KB 区域（前后剩余部分）
-                if(vmentry.start < _2mb_begin) {
-                  result.entryies[1].vbase = vmentry.start;
-                  result.entryies[1].phybase = vmentry.phys_start;
-                  result.entryies[1].num_of_pages = (_2mb_begin - vmentry.start) / _4KB_SIZE;
-                  result.entryies[1].page_size_in_byte = _4KB_SIZE;
-                }
-                if(_2mb_end < vmentry.end) {
-                  result.entryies[2].vbase = _2mb_end;
-                  result.entryies[2].phybase = paddr(_2mb_end);
-                  result.entryies[2].num_of_pages = (vmentry.end - _2mb_end) / _4KB_SIZE;
-                  result.entryies[2].page_size_in_byte = _4KB_SIZE;
-                }
-                break;
-            }
-        }
-        [[fallthrough]];
-        
-        case congruence_level_4kb: {
-          result.entryies[0].vbase = vmentry.start;
-          result.entryies[0].phybase = vmentry.phys_start;
-          result.entryies[0].num_of_pages = (vmentry.end - vmentry.start) / _4KB_SIZE;
-          result.entryies[0].page_size_in_byte = _4KB_SIZE;
-            break;
-        }
-        
-        default: {
-            // 不应该到达这里
-          return OS_UNREACHABLE_CODE;
-        }
-    }
-   
-  return OS_SUCCESS;
-}
 // 获取2bit宽度位图中指定索引的值（返回0-3）
 uint64_t align_up(uint64_t value, uint64_t alignment) {
     // 检查alignment是否为2的幂
