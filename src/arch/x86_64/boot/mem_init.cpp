@@ -148,13 +148,8 @@ static KURD_t remap_hdstacks(const vm_interval& hd)
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
     // ---- 1. 跑马圈地：整段 VA（含全部 guard）登记为一块领地 ----
-    kernel_vm_desc territory = {
-        .is_pinterval_alloced = true,
-        .committed_full       = true,
-        .core_map             = hd,
-        .interval_name        = "hdstack_territory",
-    };
-    if (kspace_vm_table->insert(territory) != OS_SUCCESS) return placeholder_fail();
+    if (!kspace_vm_table->insert(true, true, hd, "hdstack_territory"))
+        return placeholder_fail();
 
     // ---- 2. 内部精细映射：逐处理器逐栈跳过 guard ----
     //      VA/PA 偏移相同（VA 与 PA 对 stride 基址线性同构）。

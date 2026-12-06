@@ -184,14 +184,7 @@ extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval)
     interrupt_guard g;
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
-    kernel_vm_desc new_desc = {
-        .is_pinterval_alloced = true,
-        .committed_full = true,
-        .core_map = interval,
-        .interval_name = "kdirect_map",
-    };
-    int res = kspace_vm_table->insert(new_desc);
-    if (res != OS_SUCCESS) {
+    if (!kspace_vm_table->insert(true, true, interval, "kdirect_map")) {
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         return fail;
     }
@@ -235,14 +228,7 @@ extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* 
         .npages = interval.npages,
         .access = interval.access,
     };
-    kernel_vm_desc new_desc = {
-        .is_pinterval_alloced = true,
-        .committed_full = true,
-        .core_map = mapped,
-        .interval_name = "kpinterval",
-    };
-    int res = kspace_vm_table->insert(new_desc);
-    if (res != OS_SUCCESS) {
+    if (!kspace_vm_table->insert(true, true, mapped, "kpinterval")) {
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         *kurd = fail;
         return 0;
@@ -560,14 +546,7 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
         .npages = _4kbpgscount,
         .access = KspacePageTable::PG_RW,
     };
-    kernel_vm_desc new_desc = {
-        .is_pinterval_alloced = true,
-        .committed_full = true,
-        .core_map = interval,
-        .interval_name = "pgs_valloc",
-    };
-    int res = kspace_vm_table->insert(new_desc);
-    if (res != OS_SUCCESS) {
+    if (!kspace_vm_table->insert(true, true, interval, "pgs_valloc")) {
         (void)FreePagesAllocator::free(result, _4kbpgscount * 0x1000);
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         *kurd_out = fail;
@@ -678,19 +657,13 @@ vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount)
     };
     // 台账登记整段（guard + 可用区）；guard 页不建映射，但 VA 必须先圈住，
     // 否则后续分配可能把别的区间塞进 guard。核心区间的 npages 用总页数。
-    kernel_vm_desc new_desc = {
-        .is_pinterval_alloced = true,
-        .committed_full = true,
-        .core_map = {
-            .vpn    = vaddr >> 12,
-            .ppn    = phys_base >> 12,
-            .npages = total_virt_pages,
-            .access = KspacePageTable::PG_RW,
-        },
-        .interval_name = "kstack",
+    vm_interval ledger_interval = {
+        .vpn    = vaddr >> 12,
+        .ppn    = phys_base >> 12,
+        .npages = total_virt_pages,
+        .access = KspacePageTable::PG_RW,
     };
-    int res = kspace_vm_table->insert(new_desc);
-    if (res != OS_SUCCESS) {
+    if (!kspace_vm_table->insert(true, true, ledger_interval, "kstack")) {
         (void)FreePagesAllocator::free(phys_base, _4kbpgscount * 0x1000);
         fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
         *kurd_out = fail;

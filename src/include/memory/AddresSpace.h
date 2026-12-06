@@ -248,16 +248,8 @@ static constexpr alloc_flags_t specify_alloc_flag={
     .align_require_log2=3
 };
 protected:
-    Node* allocate_node(const kernel_vm_desc& val) override
-    {
-        #ifdef KERNEL_MODE
-        return new (specify_alloc_flag) Node(val);
-        #endif
-    }
-    void deallocate_node(Node* node) override
-    {
-        delete node;
-    }
+    Node* allocate_node(const kernel_vm_desc& val) override;
+    void deallocate_node(Node* node) override;
 private:
     vaddr_t last_alloc_end=0;  // 缓存上次分配的虚拟地址结尾，用于优化连续分配场景
     spinlock_cpp_t lock;
@@ -265,7 +257,13 @@ private:
     void all_node_print();
     kspace_vm_table_t();
     Node* search(vaddr_t vaddr);//是否落在对应区间 [core_map.vbase(), core_map.vbase()+byte_cnt())
-    int insert(kernel_vm_desc data);
+    // 三段拷贝 + 节点/字符串内部分配：
+    //   · 外部传入的 interval_name 只在本调用期间有效；insert 在堆上复制一份，
+    //     节点被 erase/clear 时由 deallocate_node 确定性释放；
+    //   · 任一步分配失败 → false，树不变、已复制的字符串立即归还；
+    //   · 重复区间/等键 → false（同样归还字符串）。
+    bool insert(bool is_pinterval_alloced, bool committed_full,
+                const vm_interval& core_map, const char* interval_name);
     int remove(vaddr_t vaddr);//删除区间若vaddr落在其 [core_map.vbase(), +byte_cnt())
     vaddr_t alloc_available_space(uint64_t size,uint32_t target_vaddroffset);
     // ── 快照式枚举（供 kshell 等调试打印；勿在临界区内做任何堆分配/I-O）──

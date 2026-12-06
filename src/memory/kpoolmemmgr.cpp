@@ -134,16 +134,14 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
         return fail;
     }
-    heap_area.is_pinterval_alloced = false;   // 只圈 VA，页框按需映射
-    heap_area.committed_full = false;
     heap_area.core_map = {
         .vpn    = heap_va >> 12,
         .ppn    = 0,
         .npages = heap_area_size >> 12,
         .access = pgaccess{},
     };
-    heap_area.interval_name = "kheap_area";
-    if (kspace_vm_table->insert(heap_area) != OS_SUCCESS) {
+    // 只圈 VA、页框按需映射：palloc=false, committed=false。
+    if (!kspace_vm_table->insert(false, false, heap_area.core_map, "kheap_area")) {
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_VM_ADD_FAIL;
         return fail;
     }
@@ -153,16 +151,13 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
         return fail;
     }
-    heap_area_bitmaps.is_pinterval_alloced = false;
-    heap_area_bitmaps.committed_full = false;
     heap_area_bitmaps.core_map = {
         .vpn    = bitmap_va >> 12,
         .ppn    = 0,
         .npages = bitmap_area_size >> 12,
         .access = pgaccess{},
     };
-    heap_area_bitmaps.interval_name = "kheap_bitmaps";
-    if (kspace_vm_table->insert(heap_area_bitmaps) != OS_SUCCESS) {
+    if (!kspace_vm_table->insert(false, false, heap_area_bitmaps.core_map, "kheap_bitmaps")) {
         fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_VM_ADD_FAIL;
         return fail;
     }

@@ -1,5 +1,6 @@
 #include "memory/AddresSpace.h"
 #include "memory/memory_base.h"
+#include "memory/kpoolmemmgr.h"
 #include "memory/all_pages_arr.h"
 #include "abi/os_error_definitions.h"
 #include "linker_symbols.h"
@@ -171,11 +172,58 @@ kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
     return nullptr;
 }
 
-int kspace_vm_table_t::insert(kernel_vm_desc data) {
+kspace_vm_table_t::Node* kspace_vm_table_t::allocate_node(const kernel_vm_desc& val)
+{
+#ifdef KERNEL_MODE
+    return new (specify_alloc_flag) Node(val);
+#else
+    (void)val;
+    return nullptr;
+#endif
+}
+
+void kspace_vm_table_t::deallocate_node(Node* node)
+{
+    // interval_name 的唯一所有者是节点：insert 在堆上复制，节点销毁时归还。
+    // erase 的 transplant 只搬节点指针、不交换 data，所以这里拿到的就是
+    // 当初为这条区间分配的字符串。
+    if (node->data.interval_name)
+        __wrapped_heap_free(const_cast<char*>(node->data.interval_name));
+    delete node;
+}
+
+bool kspace_vm_table_t::insert(bool is_pinterval_alloced, bool committed_full,
+                               const vm_interval& core_map, const char* interval_name)
+{
+    // 先在树锁外复制字符串：分配可能进 kpool 的 hcb_lock，不在表锁内叠加。
+    char* name_copy = nullptr;
+    if (interval_name) {
+        uint64_t len = 0;
+        while (interval_name[len]) ++len;
+        KURD_t kurd;
+        name_copy = static_cast<char*>(
+            __wrapped_heap_alloc(len + 1, &kurd, default_flags));
+        if (name_copy == nullptr || error_kurd(kurd))
+            return false;
+        for (uint64_t i = 0; i <= len; ++i)
+            name_copy[i] = interval_name[i];
+    }
+
+    kernel_vm_desc data = {
+        .is_pinterval_alloced = is_pinterval_alloced,
+        .committed_full       = committed_full,
+        .core_map             = core_map,
+        .interval_name        = name_copy,
+    };
+
     lock.lock();
     bool ret = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::insert(data);
     lock.unlock();
-    return ret?OS_SUCCESS:OS_MEMRY_ALLOCATE_FALT;
+
+    // 失败（重复/等键/节点分配失败）→ 树未接管字符串，立即归还。
+    if (!ret && name_copy)
+        __wrapped_heap_free(name_copy);
+    return ret;
 }
 
 int kspace_vm_table_t::remove(vaddr_t vaddr) {
