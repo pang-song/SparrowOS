@@ -145,6 +145,14 @@ target_include_directories(ksym_producer PRIVATE
     ${CMAKE_SOURCE_DIR}/src/include
 )
 
+# ksym 文件解析/自检工具：打印文件头与区间布局，可做地址/名字查询。
+add_executable(ksym_inspect
+    build_utils/ksym_inspect.cpp
+)
+target_include_directories(ksym_inspect PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/include
+)
+
 # 内核可执行文件
 # rfs_kshell_module 先定义（kernel.elf 直接引用其 OBJECT 文件）；同目录下的
 # ravenfs_module / block_module 由后面的 add_subdirectory 定义，生成表达式在
