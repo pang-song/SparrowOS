@@ -287,21 +287,28 @@ ktime::timer_base().arm_if_needed();                                        // 5
 
 ---
 
-## 八、提交计划
+## 八、提交计划（已全部落地）
 
-| 笔 | 内容 | 判据 |
+| 笔 | 内容 | 落地 |
 |---|---|---|
-| **A** ✅ | `RBIntrusiveNode` 哨兵 + public `erase_node` + `is_queued` + `leftmost_` 缓存 + `check()` 扩充 + 单测 | 已落地：`1764cbc`；宿主单测 5 seed 全绿 + TCG `RESULT=KSHELL` |
-| **B** | `ktime.h` 新增 `timer_node`/`deadline_queue`/`per_cpu_timer_base`；`task` 新增 `timer_node` 字段；新增高精度睡眠入口（专用调用号，编号待定）。**不动老 sleep** | 宿主单测（等键 FIFO、erase_node、拷贝重初始化）；TCG `RESULT=KSHELL` + `REASON=MATCH` |
-| **C** ✅ | `timer_isr` 点火 + 10 µs/5 µs + 3 次重试/100 ms + 软件 `armed_us`（与 D 合成 `f1214f0`） | TCG/KVM SCRIPT 冒烟绿；裸串口验针确认 ISR 触发 |
-| **D** ✅ | `sched():577` 改 `renew_slice`（无条件 20 ms，含 idle）+ 入口全程 IF=0（`f1214f0`） | 同上 |
-| **E** | 通用回调 `timer_register` / `timer_cancel_sync` | 单测 |
-| **B2** | **辞旧**：`sleep_queue` / `min_wakeup_stamp` / 老 `kthread_sleep` 退役（新入口验证通过 + 调用号定稿后） | 老路径用例迁移到新调用号，TCG/KVM 全绿 |
-| **F** | 第二版：原地改键 + `timerqueue_linked` 式线索（O(1) next/prev） | 混沌单测 |
+| **A** | `RBIntrusiveNode` 哨兵 + public `erase_node` + `is_queued` + `leftmost_` 缓存 + `check()` 扩充 + 单测 | `1764cbc` |
+| **B1** | `ktime.h`：`timer_node` / `deadline_queue` / `per_cpu_timer_base`（纯数据结构，不接运行时） | `4492ae2` |
+| **C+D** | 武装策略（10 µs / 5 µs / 3 次重试 / 100 ms 退避）+ `timer_tick` 点火 + `sched()` 出口续期 + 入口全程 IF=0 | `f1214f0` |
+| **1** | 调用号 10 `sleep_hres` + `task::timer_node` + 到点唤醒回调 + kshell 时延探针 | `ba44b88` |
+| **E** | 通用定时事件 `timer_register` / `timer_cancel_sync`（跨核取消走 returnable IPI）+ `timer_selftest` | `1083e9a` |
+| **F** | `key_fits_in_place` 判据 + 时间片续期改走原地改键（不再每次 erase+insert） | `954b7e3` |
+| **B2** | 辞旧：1 号 `sleep` / `sleep_queue` / `sleep_tasks_wake` / `min_wakeup_stamp` 全部删除，44 处调用点迁到 `kthread_sleep_hres` | `49f3804` |
 
-一笔一 commit，message 记设计方反馈与否决理由（`HISTORIAN.md` / 宪法 §7）。
+### 实测（同一台机器，KVM / TCG，`timer_probe` 脚本）
 
----
+| 场景 | KVM | TCG |
+|---|---|---|
+| 1 ms 睡眠 avg 超时（老 1 号，B2 前） | 16 977 µs | 16 105 µs |
+| 1 ms 睡眠 avg 超时（10 号） | **11 µs**（max 21） | 134 µs（max 494） |
+| 5 ms 睡眠 avg 超时（10 号） | 18 µs（max 33） | 191 µs（max 236） |
+| `timer_selftest` | PASS | PASS |
+
+「老 1 号」的 17 ms 不是抖动，是时间片兜底的粒度：它只在调度点被扫到。
 
 ## 九、已定 / 未决
 
