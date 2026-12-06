@@ -19,7 +19,10 @@
    - `task::timer_node sleep_node`（取代今天的 `sleep_queue` 指针节点）
    - `per_processor_scheduler::timer_node slice_node`（时间片，可再生槽位）
    - 通用注册者自备（栈 / 内嵌 / 池），`deadline_queue` 不碰其生命周期
-4. **`task::min_wakeup_stamp` 删除**：排序键搬进 `timer_node::ddline_us`。
+4. **先迎新后辞旧**（设计方 2026-12-06）：本系列先**新增**一条独立的高精度睡眠路径
+   （专用调用号，编号待定），老 `kthread_sleep` / `sleep_queue` / `min_wakeup_stamp`
+   **原样保留**；等新路径在 KVM/TCG 上验证通过、调用号定下来之后，再单独一笔退役老路径。
+   ⇒ 本系列**不出现**「删掉老 sleep 之后没有可用的 sleep」的中间态。
 5. 取消 = **按节点摘除**（`erase_node`，不查键）；节点「在不在树里」由哨兵
    `parent == &node`（对齐 Linux `RB_EMPTY_NODE`）唯一判定，不用额外 `cancelled` 位。
 6. 第一版时间片 renew = **erase + insert**；原地改键（`hrtimer_can_update_in_place` 的对应物）
@@ -165,36 +168,50 @@ per_cpu_timer_base& timer_base();          // 按 fast_get_processor_id() 取本
 
 ---
 
-## 五、B 笔接口（队列落地 + `min_wakeup_stamp` 删除）
+## 五、B 笔接口（队列落地；**不动老 sleep**）
 
-### 5.1 迁移落点
+> 「先迎新后辞旧」：本笔只**新增**节点与队列，以及一条新的高精度睡眠入口。
+> 老 `sleep_queue` / `min_wakeup_stamp` / `kthread_sleep` 一行不动，
+> 退役落在 **B2 笔**（新入口验证通过、调用号定稿之后）。
+
+### 5.1 新增（不改老路径）
+
+| 位置 | 改动 |
+|---|---|
+| `src/include/ktime.h` | 新增 `timer_node` / `deadline_queue` / `per_cpu_timer_base` 声明 |
+| `src/include/Scheduler/task.h` | 新增 `ktime::timer_node timer_node;`（**新增字段**，不动 `min_wakeup_stamp`） |
+| `scheduler/*.cpp` | 新增 `sched_timer_wake_task()`（节点回调本体） |
+| `scheduler_types.h` | 新增调用号枚举（**编号待设计方定**），对应新的高精度 sleep |
+
+### 5.2 B2 笔（辞旧）——等新入口验证通过后再做
 
 | 位置 | 现状 | 改动 |
 |---|---|---|
-| `src/include/Scheduler/task.h:63` | `miusecond_time_stamp_t min_wakeup_stamp` | **删除**；新增 `ktime::timer_node sleep_node;` |
-| `src/include/Scheduler/per_processor_scheduler.h:23-34` | `class sleep_queue_t : list_doubly<task*>` + `sleep_queue` | **整体删除**；`sleep_queue` 由 `ktime::timer_base()` 取代 |
-| `src/scheduler/per_processor_scheduler.cpp:35-88` | `sleep_queue_t::insert`（分配节点、按戳插序） | 删除；改 `ktime::deadline_queue::insert` |
-| `src/scheduler/per_processor_scheduler.cpp:135-230` | `sleep_tasks_wake` 扫 `front()->min_wakeup_stamp` | 改扫 `q.earliest()->ddline_us`（**行为不变**，本笔只换容器） |
-| `src/scheduler/kthread_interfaces.cpp:393` | `min_wakeup_stamp = now + ctx->rdi` | 改 `sleep_node.ddline_us = now + ctx->rdi; seq = ...; func/ctx/kind 填入` |
-| `Docs/SparrowOS_user_call/user_syscall_v1_draft.md:111` | 提到 `min_wakeup_stamp` | 同步改为 `timer_node.ddline_us` |
+| `src/include/Scheduler/task.h:63` | `miusecond_time_stamp_t min_wakeup_stamp` | 删除（键已在 `timer_node.ddline_us`） |
+| `src/include/Scheduler/per_processor_scheduler.h:23-34` | `class sleep_queue_t : list_doubly<task*>` + `sleep_queue` | 整体删除；由 `ktime::timer_base()` 取代 |
+| `src/scheduler/per_processor_scheduler.cpp:35-88` | `sleep_queue_t::insert`（分配节点、按戳插序） | 删除 |
+| `src/scheduler/per_processor_scheduler.cpp:135-230` | `sleep_tasks_wake` 扫 `front()->min_wakeup_stamp` | 改扫 `q.earliest()->ddline_us` |
+| `src/scheduler/kthread_interfaces.cpp:393` | `min_wakeup_stamp = now + ctx->rdi` | 改走新调用号 + `timer_node.ddline_us` |
+| `Docs/SparrowOS_user_call/user_syscall_v1_draft.md:111` | 提到 `min_wakeup_stamp` | 同步改写 |
 | `Docs/Debug/WRAITH/*`、`Docs/Debug/sched_handoff_stack_race_static_review.md:354` | 历史现场记录 | **不改**（§7.8：历史文档不追溯） |
 
-### 5.2 插入路径（任务上下文，持 `sched_lock`）
+### 5.3 插入路径（任务上下文，持 `sched_lock`）
 
 ```cpp
 auto& base = ktime::timer_base();
-ktime::timer_node& n = sleeper_task->sleep_node;
+ktime::timer_node& n = sleeper_task->timer_node;
 n.ddline_us = ktime::get_microsecond_stamp() + offset;
 n.seq       = base.next_seq();
 n.kind      = ktime::node_kind::wake_task;
 n.func      = &sched_timer_wake_task;   // 本体在 scheduler/*.cpp
 n.ctx       = sleeper_task;
 if (!base.q.insert(n)) panic(/* 同一节点重复插入 */);
-base.arm_if_needed();                   // B 笔先只做「记录 + 判更早」，C 笔才真打硬件
+base.arm_if_needed();                   // B 笔只做「记录 + 判更早」，C 笔才真打硬件
 ```
 
-**`sleep_queue_t::insert` 的分配失败隐患随之消失**（今天 `kthread_interfaces.cpp:400`
-忽略返回值 = 任务永久挂起）。
+新路径不经过 `sleep_queue_t::insert`，所以那个「分配失败被忽略 = 任务永久挂起」
+的既有隐患（`kthread_interfaces.cpp:400`）在新路径上直接不存在；老路径要等
+B2 退役时一并消失。
 
 ---
 
@@ -274,11 +291,12 @@ ktime::timer_base().arm_if_needed();                                        // 5
 
 | 笔 | 内容 | 判据 |
 |---|---|---|
-| **A** | `RBIntrusiveNode` 哨兵 + public `erase_node` + `is_queued` + `leftmost_` 缓存 + `check()` 扩充 + 5 条单测 | `rbtree_intrusive_test` 全绿；构建零错误 |
-| **B** | `ktime.h` 新增 `timer_node`/`deadline_queue`；`task::sleep_node`；`sleep_queue` 整套删除；`min_wakeup_stamp` 删除；`sleep_tasks_wake` 换容器（行为不变） | 宿主单测（等键 FIFO、erase_node、拷贝重初始化）；TCG `RESULT=KSHELL` + `REASON=MATCH` |
-| **C** | `per_cpu_timer_base` + `timer_isr` 点火 + 10 µs/5 µs + 3 次重试/100 ms | KVM 量 `kthread_sleep(1000)` ≈ 1 ms |
-| **D** | `sched():577` 改 renew + 出口统一武装；`sleep_tasks_wake` 降级为兜底 | 同上；另跑 `Tools/kshell-ci/run-script.sh` |
+| **A** ✅ | `RBIntrusiveNode` 哨兵 + public `erase_node` + `is_queued` + `leftmost_` 缓存 + `check()` 扩充 + 单测 | 已落地：`1764cbc`；宿主单测 5 seed 全绿 + TCG `RESULT=KSHELL` |
+| **B** | `ktime.h` 新增 `timer_node`/`deadline_queue`/`per_cpu_timer_base`；`task` 新增 `timer_node` 字段；新增高精度睡眠入口（专用调用号，编号待定）。**不动老 sleep** | 宿主单测（等键 FIFO、erase_node、拷贝重初始化）；TCG `RESULT=KSHELL` + `REASON=MATCH` |
+| **C** | `timer_isr` 点火 + 10 µs/5 µs + 3 次重试/100 ms + 软件 `armed_us` | KVM 量新调用号的 1 ms 睡眠 |
+| **D** | `sched():577` 改 renew（无条件 20 ms，含 idle）+ 出口统一武装 | 同上；另跑 `Tools/kshell-ci/run-script.sh` |
 | **E** | 通用回调 `timer_register` / `timer_cancel_sync` | 单测 |
+| **B2** | **辞旧**：`sleep_queue` / `min_wakeup_stamp` / 老 `kthread_sleep` 退役（新入口验证通过 + 调用号定稿后） | 老路径用例迁移到新调用号，TCG/KVM 全绿 |
 | **F** | 第二版：原地改键 + `timerqueue_linked` 式线索（O(1) next/prev） | 混沌单测 |
 
 一笔一 commit，message 记设计方反馈与否决理由（`HISTORIAN.md` / 宪法 §7）。
