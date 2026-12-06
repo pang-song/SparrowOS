@@ -23,7 +23,8 @@
  *   /tmp/opencode/rbtree_intrusive_test [seed]
  *
  * 通过判据：退出码 0，stdout 出现
- *   ##RBTREE_UNIT_PASS## ##RBTREE_DUAL_PASS## ##RBTREE_CHAOS_PASS## ops=1000000
+ *   ##RBTREE_UNIT_PASS## ##RBTREE_SENTINEL_PASS## ##RBTREE_DUAL_PASS##
+ *   ##RBTREE_CHAOS_PASS## ops=1000000
  */
 #include <cstddef>
 #include <cstdint>
@@ -269,6 +270,108 @@ static void test_unit()
 }
 
 /* ══════════════════════════════════════════════════════════════════════
+ * ①b 哨兵位 / 按节点删除（2026-12-06，每核时钟队列 A 笔）
+ *
+ * 为什么单独测：
+ *   定时器路径手里只有 `&timer_node`，必须能「按节点摘」而不查键；而且它会被
+ *   两种序列真实击中：
+ *     · ISR 已把节点摘走 → `sched()` 出口再 erase 同一节点（幂等，必须 false）；
+ *     · 任务被提前唤醒 → 取消一个还在树里的节点（正常 true）。
+ *   `erase_node` 若对「不在树里」的节点做 transplant，会静默毁树；
+ *   这一组用例就是那条防线。
+ * ══════════════════════════════════════════════════════════════════════ */
+static void test_sentinel()
+{
+    /* ── 1. 重复 erase_node 幂等；删根两次也安全 ── */
+    {
+        tree_t t;
+        static rec pool[8];
+        for (uint64_t i = 0; i < 8; ++i) {
+            pool[i] = rec{i * 10, 0, 0, {}};
+            CHECK(t.insert(pool[i]) == true);
+            CHECK(t.is_queued(pool[i].node) == true);
+        }
+        CHECK(t.check());
+
+        CHECK(t.erase_node(pool[3].node) == true);
+        CHECK(t.is_queued(pool[3].node) == false);
+        CHECK(t.erase_node(pool[3].node) == false);    /* 第二次：false，树不动 */
+        CHECK(t.size() == 7 && t.check());
+
+        CHECK(t.erase_node(pool[0].node) == true);     /* 删根（同时是 leftmost） */
+        CHECK(t.first() != nullptr && t.first()->key == 10);
+        CHECK(t.erase_node(pool[0].node) == false);    /* 再删一次 */
+        CHECK(t.check());
+    }
+
+    /* ── 2. 对「从未插入」/「已被 clear」的节点 erase_node → false ── */
+    {
+        tree_t t;
+        static rec pool[4];
+        for (uint64_t i = 0; i < 4; ++i) pool[i] = rec{i, 0, 0, {}};
+        CHECK(t.insert(pool[0]) == true);
+        CHECK(t.erase_node(pool[2].node) == false);    /* 没插过 */
+        CHECK(t.size() == 1 && t.check());
+
+        t.clear();
+        CHECK(t.erase_node(pool[0].node) == false);    /* clear 之后也算不在树中 */
+        CHECK(t.check());
+    }
+
+    /* ── 3. clear() 清 queued 位：同一批节点可立即重插（含逆序，逼 leftmost 重算）── */
+    {
+        tree_t t;
+        static rec pool[32];
+        for (uint64_t i = 0; i < 32; ++i) {
+            pool[i] = rec{i, 0, 0, {}};
+            CHECK(t.insert(pool[i]) == true);
+        }
+        t.clear();
+        for (uint64_t i = 0; i < 32; ++i) CHECK(t.is_queued(pool[i].node) == false);
+        CHECK(t.first() == nullptr && t.check());
+
+        for (uint64_t i = 0; i < 32; ++i) CHECK(t.insert(pool[i]) == true);
+        CHECK(t.size() == 32 && t.first() == &pool[0] && t.check());
+
+        for (uint64_t i = 0; i < 32; ++i) CHECK(t.erase_node(pool[i].node) == true);
+        CHECK(t.empty() && t.check());
+
+        for (uint64_t i = 32; i-- > 0;) CHECK(t.insert(pool[i]) == true);   /* 逆序 */
+        CHECK(t.first() == &pool[0] && t.check());
+    }
+
+    /* ── 4. 同一节点重复 insert → false（哨兵位拦在最前面）── */
+    {
+        tree_t t;
+        static rec a{1, 0, 0, {}};
+        CHECK(t.insert(a) == true);
+        CHECK(t.insert(a) == false);
+        CHECK(t.size() == 1 && t.check());
+    }
+
+    /* ── 5. 连续删最小 200 次：leftmost 缓存必须每次重算正确 ── */
+    {
+        constexpr uint64_t N = 200;
+        static rec pool[N];
+        tree_t t;
+        for (uint64_t i = 0; i < N; ++i) {
+            pool[i] = rec{N - i, 0, 0, {}};            /* 逆序插入 → 天然偏斜 */
+            CHECK(t.insert(pool[i]) == true);
+        }
+        for (uint64_t k = 0; k < N; ++k) {
+            rec* mn = t.first();
+            CHECK(mn != nullptr && mn->key == k + 1);
+            CHECK(t.erase_node(mn->node) == true);
+            if ((k & 31) == 0) CHECK(t.check());
+        }
+        CHECK(t.empty() && t.check() && t.first() == nullptr && t.last() == nullptr);
+    }
+
+    std::printf("##RBTREE_SENTINEL_PASS##\n");
+    std::fflush(stdout);
+}
+
+/* ══════════════════════════════════════════════════════════════════════
  * ② 双挂单测：一条元素同时挂 pos 树与 size 树（fr 主从树的同构）
  *    验证两棵树各自独立正确、摘挂顺序（从先主后 / 主先从后）都不留脏链。
  * ══════════════════════════════════════════════════════════════════════ */
@@ -375,31 +478,38 @@ static void test_chaos(uint64_t univ, uint64_t ops)
     for (uint64_t op = 0; op < ops; ++op) {
         const uint64_t roll = rng_below(100);
 
-        if (roll < 45) {                            /* 插入（含等键路径） */
+        if (roll < 45) {                            /* 插入（含等键/重复插入路径） */
             rec& r = pool[rng_below(UNIV)];
             if (model.count(r.key)) {
-                CHECK(t.insert(r) == false);        /* 已在树内：等键被拒 */
+                CHECK(t.insert(r) == false);        /* 同一节点已在树内：被拒 */
+                CHECK(t.is_queued(r.node) == true);
                 ++n_dup;
             } else {
                 CHECK(t.insert(r) == true);
+                CHECK(t.is_queued(r.node) == true);
                 model.insert(r.key);
                 r.pos = static_cast<uint32_t>(live.size());
                 live.push_back(&r);
                 ++n_ins;
             }
-        } else if (roll < 75) {                     /* 删除（随机在树元素） */
+        } else if (roll < 75) {                     /* 删除（随机在树元素；两条入口交替） */
             if (!live.empty()) {
                 const uint64_t i = rng_below(live.size());
                 rec* r = live[i];
                 live[i] = live.back();
                 live[i]->pos = static_cast<uint32_t>(i);
                 live.pop_back();
-                CHECK(t.erase(*r) == true);
+                if (op & 1) CHECK(t.erase(*r) == true);
+                else        CHECK(t.erase_node(r->node) == true);
+                /* 已摘节点：queued 位清掉，再摘必 false 且不毁树（定时器路径的常态） */
+                CHECK(t.is_queued(r->node) == false);
+                CHECK(t.erase_node(r->node) == false);
                 model.erase(r->key);
                 ++n_del;
             } else {
                 rec& r = pool[rng_below(UNIV)];
                 CHECK(t.erase(r) == false);         /* 空树删：必 false */
+                CHECK(t.erase_node(r.node) == false);
                 ++n_miss;
             }
         } else if (roll < 90) {                     /* lower/upper_bound 对拍 */
@@ -481,7 +591,8 @@ static void test_chaos(uint64_t univ, uint64_t ops)
         live[i] = live.back();
         live[i]->pos = static_cast<uint32_t>(i);
         live.pop_back();
-        CHECK(t.erase(*r) == true);
+        if (live.size() & 1) CHECK(t.erase_node(r->node) == true);
+        else                 CHECK(t.erase(*r) == true);
         model.erase(r->key);
         if ((live.size() & 0x3FFF) == 0) CHECK(t.check());
     }
@@ -493,6 +604,8 @@ static void test_chaos(uint64_t univ, uint64_t ops)
     for (uint64_t i = 0; i < 64; ++i) {
         rec& r = pool[rng_below(UNIV)];
         CHECK(t.erase(r) == false);
+        CHECK(t.erase_node(r.node) == false);
+        CHECK(t.is_queued(r.node) == false);
         CHECK(t.find(r) == nullptr);
     }
     CHECK(t.check());
@@ -510,6 +623,7 @@ int main(int argc, char** argv)
     std::printf("seed=0x%llx\n", (unsigned long long)seed);
 
     test_unit();
+    test_sentinel();
     test_dual();
     /* 大魔王：百万随机增删（1M key 宇宙，常态 live ≈ 12 万） */
     test_chaos(1u << 20, 1000000ULL);

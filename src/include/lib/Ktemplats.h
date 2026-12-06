@@ -848,7 +848,8 @@ private:
  *
  * 返回值纪律：**所有成功/失败一律 bool**（true = 成功），不再返回 errno / 结果码。
  *   · insert 等键 → false，树一位不动（key 唯一契约）；
- *   · erase  未命中 → false；
+ *   · insert 同一节点第二次 → false（节点带「在树中」位，重复插入会毁树，直接拒）；
+ *   · erase  未命中 → false；erase_node 节点不在树中 → false（幂等）；
  *   · check  不变量被破坏 → false。
  *   查找类返回 T*（nullptr = 未命中）——那不是「成功/失败」，是「有没有」，与
  *   find/first/next 的家常写法一致。
@@ -881,8 +882,10 @@ private:
  *
  * 纪律：
  *   · 元素存储与生命周期全归调用方；erase 只摘链，不碰元素内存；
- *   · clear() 只把根置空（不回调任何释放），复用元素前需自行 insert；
- *   · cmp **不得**读 left/right/parent/is_red（树内部字段）；
+ *   · clear() 清根与计数、清各节点 queued 位（不回调任何释放），复用元素前需自行 insert；
+ *   · 元素被 memcpy 时 queued 位会跟着复制 ⇒ 拷贝后必须重新 insert（insert 会拒
+ *     已 queued 的节点），或显式清零 queued；
+ *   · cmp **不得**读 left/right/parent/is_red/queued（树内部字段）；
  *   · 单线程无锁；并发场景由调用方用 kmutex/krwlock 或 spinlock 包住。
  * ════════════════════════════════════════════════════════════════════════ */
 struct RBIntrusiveNode {
@@ -890,6 +893,14 @@ struct RBIntrusiveNode {
     RBIntrusiveNode* right;
     RBIntrusiveNode* parent;
     bool             is_red;   /* true = 红，false = 黑 */
+    /* 「在树中」位（哨兵）。对齐 Linux 的 RB_EMPTY_NODE 意图，但用显式位而不是
+     * parent==self：根节点的 parent 本来就是 nullptr，self 指针法在「根」上
+     * 和「从没插入过」撞车。显式位无歧义、memset 0 即「不在树中」，且 sizeof
+     * 不变（24B 指针 + 2B bool → 仍是 32B）。
+     *   · insert 置 true；erase_node/erase/clear 置 false；
+     *   · 与元素一起被 memcpy 时该位会跟着复制 → 拷贝后必须 RB_CLEAR/重新
+     *     insert（与 task::affinity 同一条拷贝纪律）。 */
+    bool             queued;
 };
 
 template <typename T, typename Hooks, int (*Compare)(const T&, const T&)>
@@ -907,6 +918,7 @@ public:
     bool insert(T& value)
     {
         Node& node = Hooks::node(value);
+        if (node.queued) return false;   /* 已在某棵树里：拒绝（重复插入会毁树） */
         Node** link = &root_;
         Node* parent = nullptr;
 
@@ -921,9 +933,12 @@ public:
         node.left = nullptr;
         node.right = nullptr;
         node.is_red = true;
+        node.queued = true;
         *link = &node;
         insert_fixup(&node);
         ++count_;
+        if (leftmost_ == nullptr || Compare(value, Hooks::owner(*leftmost_)) < 0)
+            leftmost_ = &node;
         return true;
     }
 
@@ -932,15 +947,31 @@ public:
     {
         Node* target = find_node(value);
         if (target == nullptr) return false;
-        erase_node(target);
-        --count_;
+        erase_node_impl(target);
         return true;
     }
 
-    /* 摘掉全部节点：只清根与计数，**不释放、不改元素的链接字段**。 */
+    /* 删除（按节点）：false = 该节点本来就不在树里。
+     * 定时器/唤醒路径手里已经有 `&task->timer_node`，不该再拿键查一遍；
+     * 同时它必须对「已经被 ISR 摘走」的节点安全返回 false（哨兵位保证）。 */
+    bool erase_node(Node& n)
+    {
+        if (!n.queued) return false;
+        erase_node_impl(&n);
+        return true;
+    }
+
+    /* 该节点当前是否在某棵树里（哨兵位）。 */
+    bool is_queued(const Node& n) const { return n.queued; }
+
+    /* 摘掉全部节点：只清根与计数，**不释放、不改元素的链接字段**。
+     * 但会把每个节点的 queued 位清掉 —— 否则复用元素时 insert 会被
+     * 「已在树中」误拒。 */
     void clear()
     {
+        clear_queued(root_);
         root_ = nullptr;
+        leftmost_ = nullptr;
         count_ = 0;
     }
 
@@ -970,11 +1001,11 @@ public:
         return n ? &Hooks::owner(*n) : nullptr;
     }
 
-    /* 最左 / 最右；空树 nullptr。 */
+    /* 最左 / 最右；空树 nullptr。first() 走 leftmost_ 缓存，O(1)。 */
     T* first()
     {
-        if (root_ == nullptr) return nullptr;
-        return &Hooks::owner(*subtree_min(root_));
+        if (leftmost_ == nullptr) return nullptr;
+        return &Hooks::owner(*leftmost_);
     }
     T* last()
     {
@@ -1011,13 +1042,25 @@ public:
         const T* prev_value = nullptr;
         size_t visited = 0;
         int black_height = 0;
+        if (root_ != nullptr && leftmost_ != subtree_min(root_)) return false;
+        if (root_ == nullptr && leftmost_ != nullptr) return false;
         return check_rec(root_, nullptr, prev_value, visited, black_height) &&
                visited == count_;
     }
 
 private:
     Node* root_ = nullptr;
+    Node* leftmost_ = nullptr;   /* 最左节点缓存；insert/erase/clear 维护 */
     size_t count_ = 0;
+
+    /* clear() 用：中序把 queued 位清掉（不碰 left/right/parent，元素可复用）。 */
+    static void clear_queued(Node* n)
+    {
+        if (n == nullptr) return;
+        clear_queued(n->left);
+        clear_queued(n->right);
+        n->queued = false;
+    }
 
     static Node* subtree_min(Node* n)
     {
@@ -1241,12 +1284,13 @@ private:
         if (x) x->is_red = false;
     }
 
-    void erase_node(Node* node)
+    void erase_node_impl(Node* node)
     {
         Node* y = node;
         Node* x;
         Node* xparent;
         bool y_was_red = node->is_red;
+        const bool was_leftmost = (leftmost_ == node);
 
         if (!node->left) {                                 /* ≤1 孩子 */
             x = node->right;
@@ -1274,6 +1318,11 @@ private:
             y->is_red = node->is_red;
         }
         if (!y_was_red) erase_fixup(x, xparent);
+
+        node->queued = false;
+        --count_;
+        if (was_leftmost)
+            leftmost_ = (root_ != nullptr) ? subtree_min(root_) : nullptr;
     }
 
     static bool check_rec(const Node* n, const Node* parent,
@@ -1281,6 +1330,7 @@ private:
     {
         if (n == nullptr) { black_height = 1; return true; }
         if (n->parent != parent) return false;
+        if (!n->queued) return false;                              /* 可达节点必须在树中 */
         if (n->is_red && parent && parent->is_red) return false;   /* 红红不相邻 */
         ++visited;
 
