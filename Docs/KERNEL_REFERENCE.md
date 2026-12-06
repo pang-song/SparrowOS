@@ -145,7 +145,7 @@ kernel/
 | 文件 | 内容 |
 |------|------|
 | `Ktemplats.h` | 模板容器：`kernel_bitmap`、`sparse_table_2level`、`list_doubly`、`RBTree` |
-| `bitmap.h` / `huge_bitmap.h` | 位图（字节内不反转）+ 大位图二级初始化 |
+| `bitmap.h` | 位图（字节内不反转）；`bitmap_base` 为内存/功能解耦的位图视图（`operator[]` + `bit_proxy`） |
 | `rb_map.h` | 基于红黑树的有序 K/V 映射 |
 | `RB_btree.h` | v1 红黑树（遗留，仅自用；后续以 `Ktemplats::RBTree` 取代） |
 
