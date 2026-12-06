@@ -140,7 +140,7 @@ if [ "$DO_BUILD" = 1 ]; then
 
     log "build artifacts (build-gcc)"
     cmake --build "$BUILD_DIR"
-    # 符号表：v2 格式，只收 kernel.elf（旧的 ksymbols 目标已架空，不再调用）
+    # 符号表：v2 格式，只收 kernel.elf（旧 ksymbols 目标与 nm 管线已删除）
     cmake --build "$BUILD_DIR" --target ksym_kernel
 
     # loader 来自共享 ../edk2：单独共享锁

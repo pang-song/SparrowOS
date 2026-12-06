@@ -47,7 +47,7 @@ kernel/
 ### 构建布局（2026-11-03 按世界拆分）
 
 根 CMakeLists.txt 只留：项目级配置、gnu-efi / EDK2 bootloader、宿主工具
-（`symbols_dumper` / `src_loc_dumper` / `initramfs-builder`）、`kernel.elf` 目标，
+（`ksym_producer` / `ksym_inspect` / `src_loc_dumper` / `initramfs-builder`）、`kernel.elf` 目标，
 以及 `add_subdirectory()` 分发。两个非 kernel 镜像各自落档：
 
 | CMakeLists | 目标 | 内容 |

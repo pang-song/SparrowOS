@@ -51,7 +51,7 @@
    `scripts/build_image.sh`：
    - 固定构建目录 `build-gcc/`、固定生成器 Ninja；
    - `CMAKE_CXX_COMPILER=/usr/bin/g++`；
-   - 宿主工具（`symbols_dumper` / `initramfs-builder` /
+   - 宿主工具（`ksym_producer` / `ksym_inspect` / `initramfs-builder` /
      `boot_cfg_blob_builder`）也在同一目录构建。
    **TCG/KVM 读取的产物位置**：
    - `build-gcc/kernel.elf`
@@ -150,7 +150,7 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
 2. **同一项目目录树同一时刻只允许一个构建**：
    - 树锁 `<repo>/.build.lock`，`flock -n`，**fail-fast**，不等待、不重试；
    - loader 共享锁 `<edk2>/.sparrow-loader.lock`；顺序固定为先树锁、后共享锁；
-   - 锁范围覆盖 configure → 编译 → ksymbols → blob → 打包 → 三大件发布。
+   - 锁范围覆盖 configure → 编译 → ksym_kernel → blob → 打包 → 三大件发布。
 3. 构建目录固定 `build-gcc/`，生成器固定 Ninja；输出目录固定
    `out/human/`（human）或由 `--out-dir` 显式指定（CI / 实机）。
 4. `scripts/build_image.sh` 是唯一允许合成配置/输出绝对路径的层；
@@ -528,7 +528,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 三端同源远程控制 / 批量（TCG / KVM / 真机） | `Tools/spdb`（`frontend=2` = SPDB_NET：`spdbd` + `spdb-run`；QEMU 走 `-netdev socket`，真机走 r8169 ↔ tester 网卡） | `Tools/spdb/README.md`、`Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md` |
 | KVM 抓取（含 ring 打捞） | `Tools/kvm-run/kvm-run.sh` | `Tools/kvm-run/README.md` |
 | 调度器验收（截停后栈检查） | `Tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
-| 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksymbols` → `build-gcc/ksymbols.bin`；`build_utils/ksymbols_dumper` | `Docs/kshell_kernel_symbol_commands_design.md` |
+| 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksym_kernel` → `build-gcc/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `build_utils/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
 | 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
 | VM 启动（人类路径） | `VMtest.sh`（读 `kernel/out/human/` + `kernel/build-gcc/kernel.elf`） | `Docs/CICD/kshell_magic_port.md` §3 |

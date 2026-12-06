@@ -25,18 +25,17 @@ build_utils/*/-MD
 *.so
 *.so.*
 *.ko
-symbols_dumper
 test_set_dump
 kspace_vm_table_test
 operation_log_dump
-build_utils/ksymbols_dumper
 build_utils/initramfs_builder/initramfs-builder
 build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder
 user_utils/physmem_timing
 initramfs.img
 initramfs.tar.gz
 
-# ── 符号表 / 排序表（生成产物） ──────────────────
+# ── 符号表（生成产物；构建目录已整体忽略，这里兜底仓库根的残留） ──
+ksym_kernel.ksym
 ksymbols.bin
 ksymbols.txt
 ksymbols_sorted.txt

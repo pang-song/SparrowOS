@@ -456,8 +456,9 @@ const GlobalBasicGraphicInfoType* find_graphics_info(const BootInfoHeader_v2* he
     return nullptr;
 }
 
-// kimg（kernel.elf 瞬态映像）内容基址。符号定位从它的 .symtab 读——
-// 比 /ksymbols.bin 强的地方是有 st_size：字库两块的长度可以直接对账。
+// kimg（kernel.elf 瞬态映像）内容基址。符号定位从它的 .symtab 读，
+// 只取带 st_size 的少量锚点（字库两块的长度对账），与运行期 ksymmanager
+// 的 v2 表（/ksym_kernel.ksym）互相独立。
 const uint8_t* kimg_elf_base()
 {
     const asset_entry_t* ka = g_asset_registry->read(asset_names::kimg);

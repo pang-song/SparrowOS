@@ -17,13 +17,8 @@
 //   · 唯一名驻留 + name_id，名字不再按 119 字节截断；
 //   · 带 build-id，符号表与具体 kernel.elf 绑定；
 //   · 只收 kernel.elf，init 地址不再在这张表里（init 自己也不查表）。
-// 旧 128B 定长记录（symbol_entry）只保留给 kmods 符号导出框架引用。
-
-struct symbol_entry {          // 旧 ksymbols.bin 记录布局，现仅 kmods 使用
-    uint64_t address;
-    char name[119];
-    uint8_t type;
-};
+// 旧 128B 定长记录已随旧 ksymbols.bin 一起删除；kmods 导出符号框架若要
+// 自带记录类型，定义在自己的头里（kmods/out_symbols_mgr.h）。
 
 // 一次查表命中：vaddr 是符号入口，name 在 name_blob 内以 '\0' 结尾。
 struct ksym_hit {

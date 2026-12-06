@@ -51,18 +51,7 @@ add_custom_target(playos_loader
     DEPENDS ${PLAYOSLOADER_OUT}
 )
 
-# ── 内核符号表（ksymbols）─────────────────────────────────────
-# 【已架空】旧 nm|sort → 128B 定长记录，仅保留目标定义，不再由
-# scripts/build_image.sh 调用；新路径见下方 ksym_kernel。
-add_custom_target(ksymbols
-    COMMAND ${CMAKE_BINARY_DIR}/symbols_dumper
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${CMAKE_BINARY_DIR}/symbols_dumper
-    COMMENT "Generating kernel symbols table (legacy)"
-)
-add_dependencies(ksymbols symbols_dumper init.elf kernel.elf)
-
-# ── 内核符号表 v2（kernel-only）────────────────────────────────
+# ── 内核符号表（ksym v2，kernel-only）──────────────────────────
 # 产物 build-gcc/ksym_kernel.ksym，格式见 src/include/abi/ksym_file.h。
 # 只提取 kernel.elf；init.elf 不参与（内核侧不该解析到 init 地址）。
 add_custom_target(ksym_kernel
@@ -75,7 +64,7 @@ add_custom_target(ksym_kernel
 
 # boot.cfg / initramfs 的装配已全部移出 CMake：
 #   · var/ 物化、blob 生成、镜像打包、三大件发布 → scripts/build_image.sh
-#   · CMake 只保留可执行目标与 ksymbols / playos_loader 两个产物型 target。
+#   · CMake 只保留可执行目标与 ksym_kernel / playos_loader 两个产物型 target。
 
 # =====================================================
 # src_loc — 源码位置定位码解码表（纯宿主产物，不进映像）
@@ -138,17 +127,8 @@ add_subdirectory(src/scheduler)
 # $<TARGET_OBJECTS:boot_cfg_core_module>。
 add_subdirectory(src/utils)
 
-add_executable(symbols_dumper
-    build_utils/ksymbols_dumper.cpp
-)
-
-# 为 symbols_dumper 设置项目根路径编译宏
-target_compile_definitions(symbols_dumper PRIVATE
-    PJ_ROOT_PATH="${CMAKE_BINARY_DIR}"
-)
-
 # ksym 符号表生产者（宿主工具，格式见 src/include/abi/ksym_file.h）。
-# 只接受显式 --input-file / --output-file，不设默认路径；暂未接入 ksymbols 目标。
+# 只接受显式 --input-file / --output-file，不设默认路径；由 ksym_kernel 目标调用。
 add_executable(ksym_producer
     build_utils/ksym_producer.cpp
 )

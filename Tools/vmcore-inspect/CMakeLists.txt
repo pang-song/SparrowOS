@@ -3,8 +3,8 @@
 # 为什么要独立 CMake 工程而不是塞进根 CMakeLists：
 #   根工程是 freestanding 内核构建（-nostdlib / -ffreestanding / 禁 libc），
 #   本工具恰好相反（用 libc/libstdc++ 读文件、格式化输出）。两者的编译选项
-#   不能共处一个 target 树；`build_utils/ksymbols_dumper.cpp` 是历史例外，
-#   不再复制那种做法。
+#   不能共处一个 target 树（早年的 symbols_dumper 就是硬塞进来的历史例外，
+#   已随旧 ksymbols.bin 一起删除）；本工具单独成树。
 #
 # 唯一依赖：内核源码树里的 ABI 头（src/include/abi/sparrowos_vmcore.h 及它
 # 引到的 memory/memory_base.h），保证盘上结构只有一份定义。

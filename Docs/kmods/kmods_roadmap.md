@@ -100,7 +100,7 @@
 
 - **命令注册/注销**：`kshell_v2::command_register/_unregister/_register_table` 已实现（runtime RBTree，erase）。`kshell_v2.h` 已明写「**模块时代**」「动态增删」「红黑树选型正是为了动态性」「加锁留待模块时代」。
 - **ELF 解析**：`src/init/phase_3a.cpp`（ELF64 段/节装载）。
-- **符号表**：`ksymmanager`（`kptrace.h/cpp`）——`symbol_entry{addr,name,type}`，ksymbols.bin → 只读映射；**缺 name→addr**。
+- **符号表**：`ksymmanager`（`kptrace.h/cpp`）——按 `abi/ksym_file.h` v2 解释 `/ksym_kernel.ksym`（kernel-only，主表按地址升序 + 唯一名 + `name_order`）；地址→名字可用，名字→地址需走 `name_order`（尚未封装成命令）。**模块链接不许用这张调试表**，仍按 §「EXPORT_SYMBOL 白名单」另做。
 - **TLB**：`broadcast_invalidate_tlb`（shootdown v4，可中断）。
 - **重启原语**：`UefiRunTimeServices` / `legacy_reboot`（v4 底座）。
 - **CI 面**：魔法断点前端 + `Tools/kshell-ci`（**模块注册的命令自动变 CI 可注入**）。
