@@ -364,7 +364,9 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
         // sanity check: vbase and base should be aligned to page size
         if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
             fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-            GMlock.unlock();
+            /* 不手工 GMlock.unlock()：guard 析构会解锁。此前「手工解锁 +
+             * guard 再解锁」= 双重解锁，两次之间若有别的核抢到 GMlock，
+             * 第二次 unlock 会清掉它的持锁状态 → 两核同时改页表。 */
             return fail;
         }
 
@@ -725,11 +727,12 @@ extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
  */
 vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_vaddroffset)
 {
-    spinlock_interrupt_about_guard guard(lock);
+    /* 参数校验只读形参，放到锁外：既缩短临界区，也避免「guard 已上锁 →
+     * 手工 unlock → guard 析构再 unlock」的双重解锁。 */
     if(size==0||size%_4KB_SIZE||target_vaddroffset>=_1GB_SIZE||target_vaddroffset%_4KB_SIZE){
-        lock.unlock();
         return 0;
     }
+    spinlock_interrupt_about_guard guard(lock);
     auto search_no_lock = [&](vaddr_t vaddr) -> Node* {
         Node* cur = root;
         while (cur) {
