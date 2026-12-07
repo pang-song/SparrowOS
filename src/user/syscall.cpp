@@ -444,6 +444,7 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
      * PCB 的正式记录 + 调度器/zombie_observe 读取的 priv_ctx.rdi +
      * 已保存的用户上下文副本，三处同步。 */
     p->exit_status        = status;
+    p->termination.kind   = (uint8_t)termination_kind_t::exited;
     t->priv_ctx.rdi       = status;
     t->uctx->xtd_ctx.rdi  = status;
 

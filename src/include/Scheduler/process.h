@@ -21,6 +21,23 @@ class task;
  * 单点释放；本结构体禁止按值拷贝（拷贝 = 双释放）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+/* 终止原因（v0.0.0.2）：区分「exit 正常退出」与「ring3 异常被斩杀」。
+ * 这是 process 的权威字段；exit_status 只是给 wait/日志看的数值。 */
+enum class termination_kind_t : uint8_t {
+    running = 0,   // 还没终止（创建时）
+    exited  = 1,   // exit(nr=60)
+    fault   = 2,   // ring3 硬件异常 → 异常入口直接标 zombie
+};
+
+struct termination_record_t {
+    uint8_t  kind     = 0;   // termination_kind_t
+    uint8_t  vector   = 0;   // fault 向量号；exited 时为 0
+    uint16_t reserved = 0;
+    uint32_t errcode  = 0;   // 硬件错误码（#PF/#GP/#TS；无则 0）
+    uint64_t address  = 0;   // #PF 的 CR2；其余为 0
+    uint64_t rip      = 0;   // 故障指令 RIP
+};
+
 struct process {
     // ── 身份 ──
     uint64_t pid           = 0;       // v0.0.0: = main_task->get_tid()
@@ -40,6 +57,7 @@ struct process {
     vaddr_t  stack_vbase   = 0;       // [stack_vbase, stack_vbase + 16K)
     uint64_t stack_pages   = 0;       // v0.0.0 固定 4
 
-    // ── 退出 ──
-    uint64_t exit_status   = 0;       // exit(rdi)；低 8 位为 wait 可见状态
+    // ── 退出 / 终止 ──
+    uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
+    termination_record_t termination; // 权威原因：exited / fault + 现场
 };
