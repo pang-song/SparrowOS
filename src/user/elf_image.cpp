@@ -1,0 +1,266 @@
+/* ════════════════════════════════════════════════════════════════════════
+ * user/elf_image.cpp — initramfs 镜像解包 + 严格 ELF 校验
+ *
+ * 拆分来源：process_create.cpp（2026-12-08）。
+ * 校验分三段：ELF 头 → 程序头循环（逐条 PT_LOAD 规则）→ 全局布局
+ * （区间不重叠 + entry 落在可执行段）。三段都无锁、无副作用。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+#include "user/elf_image.h"
+
+#include <stdint.h>
+#include <elf.h>
+
+#include "ummu/ummu.h"                     // USER_VA_ARENA_BOTTOM / _TOP
+
+#include "memory/FreePagesAllocator.h"
+#include "memory/main_phyaddr_access_window.h"
+
+#include "boot/asset_table.h"
+#include "abi/asset_names.h"
+#include "abi/boot.h"                      // movable_file_entry_t
+#include "init/initramfs_lookup.h"
+#include "initramfs/fs_format.h"
+
+#include "log/printk.h"
+#include "user/uproc.h"
+
+namespace {
+
+/* 用 why 记录原因并返回 -ENOEXEC；已有更具体的 why 时不覆盖。 */
+KURD_t reject(const char** why, const char* w)
+{
+    if (why && *why == nullptr) *why = w;
+    return uproc::fail(uproc::ENOEXEC, uproc::ev::ELF);
+}
+
+/* ── 第一段：ELF 头 ─────────────────────────────────────────────────── */
+bool ehdr_ok(const Elf64_Ehdr* eh, uint64_t size, const char** why)
+{
+    if (size < sizeof(Elf64_Ehdr)) { if (why) *why = "file smaller than Elf64_Ehdr"; return false; }
+
+    if (eh->e_ident[EI_MAG0] != ELFMAG0 ||
+        eh->e_ident[EI_MAG1] != ELFMAG1 ||
+        eh->e_ident[EI_MAG2] != ELFMAG2 ||
+        eh->e_ident[EI_MAG3] != ELFMAG3) { if (why) *why = "bad ELF magic"; return false; }
+    if (eh->e_ident[EI_CLASS] != ELFCLASS64)  { if (why) *why = "not ELF64"; return false; }
+    if (eh->e_ident[EI_DATA] != ELFDATA2LSB)  { if (why) *why = "not little-endian"; return false; }
+    if (eh->e_type != ET_EXEC)                { if (why) *why = "e_type != ET_EXEC"; return false; }
+    if (eh->e_machine != EM_X86_64)           { if (why) *why = "e_machine != EM_X86_64"; return false; }
+
+    if (eh->e_phentsize != sizeof(Elf64_Phdr)) { if (why) *why = "bad e_phentsize"; return false; }
+    if (eh->e_phnum == 0)                      { if (why) *why = "e_phnum == 0"; return false; }
+    if (eh->e_phnum > ELF_MAX_PHNUM)           { if (why) *why = "e_phnum too large"; return false; }
+
+    if (eh->e_phoff > size) { if (why) *why = "e_phoff out of file"; return false; }
+    const uint64_t ph_bytes = static_cast<uint64_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+    if (ph_bytes > size - eh->e_phoff) {
+        if (why) *why = "program header table out of file";
+        return false;
+    }
+    return true;
+}
+
+/* 单条 PT_LOAD 规则（p_type 已确认是 PT_LOAD）。 */
+bool phdr_ok(const Elf64_Phdr* ph, uint64_t size, const char** why)
+{
+    if ((ph->p_offset & ELF_PAGE_MASK) != 0) { if (why) *why = "p_offset not 4K aligned"; return false; }
+    if ((ph->p_vaddr  & ELF_PAGE_MASK) != 0) { if (why) *why = "p_vaddr not 4K aligned"; return false; }
+    if ((ph->p_filesz & ELF_PAGE_MASK) != 0) { if (why) *why = "p_filesz not 4K aligned"; return false; }
+    if ((ph->p_memsz  & ELF_PAGE_MASK) != 0) { if (why) *why = "p_memsz not 4K aligned"; return false; }
+    if (ph->p_memsz == 0)                    { if (why) *why = "p_memsz == 0"; return false; }
+    if (ph->p_memsz < ph->p_filesz)          { if (why) *why = "p_memsz < p_filesz"; return false; }
+
+    if (ph->p_offset > size)                 { if (why) *why = "p_offset beyond file"; return false; }
+    if (ph->p_filesz > size - ph->p_offset)  { if (why) *why = "p_offset + p_filesz beyond file"; return false; }
+
+    /* 用户低半区 + 无 64 位溢出（用 TOP 相减同时完成溢出判定）。 */
+    if (ph->p_vaddr < USER_VA_ARENA_BOTTOM) { if (why) *why = "p_vaddr below user arena"; return false; }
+    if (ph->p_vaddr >= USER_VA_ARENA_TOP)   { if (why) *why = "p_vaddr above user half"; return false; }
+    if (ph->p_memsz > USER_VA_ARENA_TOP - ph->p_vaddr) {
+        if (why) *why = "p_vaddr + p_memsz crosses user half";
+        return false;
+    }
+
+    /* p_align：0/1 = 无对齐要求；否则必须是 >=4K 的 2 的幂。 */
+    if (ph->p_align != 0 && ph->p_align != 1) {
+        if (ph->p_align < ELF_PAGE_SIZE ||
+            (ph->p_align & (ph->p_align - 1)) != 0) {
+            if (why) *why = "p_align not a >=4K power of two";
+            return false;
+        }
+    }
+
+    /* W^X：拒绝同时可写 + 可执行。 */
+    if ((ph->p_flags & PF_W) && (ph->p_flags & PF_X)) {
+        if (why) *why = "p_flags W+X rejected (W^X)";
+        return false;
+    }
+    return true;
+}
+
+/* ── 第二段：程序头循环 → 收集 PT_LOAD ──────────────────────────────── */
+bool collect_segments(const uint8_t* img, uint64_t size, const Elf64_Ehdr* eh,
+                      load_seg* segs, uint32_t& nload, const char** why)
+{
+    const uint64_t ph_tbl = static_cast<uint64_t>(eh->e_phoff);
+    nload = 0;
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(eh->e_phnum); ++i) {
+        const Elf64_Phdr* ph = reinterpret_cast<const Elf64_Phdr*>(
+            img + ph_tbl + static_cast<uint64_t>(i) * sizeof(Elf64_Phdr));
+
+        if (ph->p_type == PT_INTERP) { if (why) *why = "PT_INTERP forbidden"; return false; }
+        if (ph->p_type != PT_LOAD) continue;   // PT_NOTE / others ignored
+
+        if (nload >= ELF_MAX_LOAD_SEGS) { if (why) *why = "too many PT_LOAD segments"; return false; }
+        if (!phdr_ok(ph, size, why)) return false;
+
+        load_seg& s = segs[nload++];
+        s.vaddr  = ph->p_vaddr;
+        s.vend   = ph->p_vaddr + ph->p_memsz;
+        s.offset = ph->p_offset;
+        s.filesz = ph->p_filesz;
+        s.memsz  = ph->p_memsz;
+        s.flags  = ph->p_flags;
+    }
+
+    if (nload == 0) { if (why) *why = "no PT_LOAD segment"; return false; }
+    return true;
+}
+
+/* ── 第三段：全局布局（两两不重叠 + entry 落点）────────────────────── */
+bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char** why)
+{
+    for (uint32_t i = 0; i < nload; ++i) {
+        for (uint32_t j = i + 1; j < nload; ++j) {
+            if (segs[i].vaddr < segs[j].vend && segs[j].vaddr < segs[i].vend) {
+                if (why) *why = "PT_LOAD intervals overlap";
+                return false;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < nload; ++i) {
+        if ((segs[i].flags & PF_X) && entry >= segs[i].vaddr && entry < segs[i].vend)
+            return true;
+    }
+    if (why) *why = "e_entry not inside an executable PT_LOAD";
+    return false;
+}
+
+}  // namespace
+
+KURD_t elf_validate(const uint8_t* img, uint64_t size,
+                    load_seg* segs, uint32_t& nload,
+                    uint64_t& entry, const char** why)
+{
+    nload = 0;
+    entry = 0;
+    if (why) *why = nullptr;
+
+    if (img == nullptr) return reject(why, "image pointer is null");
+    if (size < sizeof(Elf64_Ehdr)) return reject(why, "file smaller than Elf64_Ehdr");
+
+    const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(img);
+    if (!ehdr_ok(eh, size, why)) return reject(why, "bad ELF header");
+
+    if (!collect_segments(img, size, eh, segs, nload, why)) return reject(why, "bad program header");
+
+    entry = static_cast<uint64_t>(eh->e_entry);
+    if (!layout_ok(segs, nload, entry, why)) return reject(why, "bad segment layout");
+
+    return uproc::ok(uproc::ev::ELF);
+}
+
+KURD_t elf_image_load(const char* path, elf_image* out)
+{
+    if (out == nullptr) return uproc::fail(uproc::EINVAL, uproc::ev::IMAGE);
+    *out = elf_image{};
+
+    /* ── 1. asset → initramfs_lookup ── */
+    if (g_asset_table == nullptr) {
+        pr_err("[uproc] asset table unavailable\n");
+        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
+    }
+    const asset_table_entry* e = g_asset_table->read(asset_names::initramfs);
+    if (e == nullptr || e->data == nullptr ||
+        e->desc_size != sizeof(movable_file_entry_t)) {
+        pr_err("[uproc] initramfs asset missing/invalid\n");
+        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
+    }
+    const movable_file_entry_t file =
+        *static_cast<const movable_file_entry_t*>(e->data);
+    if (file.base_ppn == 0 || file.size == 0) {
+        pr_err("[uproc] initramfs descriptor empty\n");
+        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
+    }
+    const uint64_t hdr_pa = static_cast<uint64_t>(file.base_ppn) << 12;
+    const initramfs_header* hdr = reinterpret_cast<const initramfs_header*>(
+        static_cast<uintptr_t>(PHYACC_VA(hdr_pa)));
+
+    uint64_t file_size = 0;
+    const uint64_t src = initramfs_lookup(hdr, path, &file_size);
+    if (src == 0 || file_size == 0) {
+        pr_err("[uproc] %s not found in initramfs\n", path);
+        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
+    }
+    if (file_size > ELF_MAX_IMAGE_BYTES) {
+        pr_err("[uproc] %s too large (%llu bytes)\n", path,
+               static_cast<unsigned long long>(file_size));
+        return uproc::fail(uproc::ENOMEM, uproc::ev::IMAGE);
+    }
+    pr_info("[uproc] path=%s bytes=%llu\n", path,
+            static_cast<unsigned long long>(file_size));
+
+    /* ── 2. FPA exact 解包镜像 + PHYACC_VA 拷贝 ── */
+    const uint64_t image_pages = (file_size + ELF_PAGE_MASK) >> 12;
+    if (image_pages == 0) {
+        pr_err("[uproc] empty image\n");
+        return uproc::fail(uproc::ENOEXEC, uproc::ev::IMAGE);
+    }
+
+    KURD_t ak{};
+    const phyaddr_t image_pbase = FreePagesAllocator::alloc(
+        file_size, BUDDY_ALLOC_EXACT, page_state_t::user_file, ak);
+    if (image_pbase == 0 || image_pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(ak)) {
+        pr_err("[uproc] image alloc failed (%llu pages)\n",
+               static_cast<unsigned long long>(image_pages));
+        return uproc::fail(uproc::ENOMEM, uproc::ev::IMAGE);
+    }
+    __builtin_memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(image_pbase))),
+                     reinterpret_cast<const void*>(static_cast<uintptr_t>(src)),
+                     file_size);
+    pr_info("[uproc] image pbase=0x%llx pages=%llu\n",
+            static_cast<unsigned long long>(image_pbase),
+            static_cast<unsigned long long>(image_pages));
+
+    /* ── 3. 严格 ELF 校验（在镜像副本上做） ── */
+    const uint8_t* img = reinterpret_cast<const uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(image_pbase)));
+    out->pbase = image_pbase;
+    out->size  = file_size;
+    out->pages = image_pages;
+
+    const char* why = nullptr;
+    KURD_t vk = elf_validate(img, file_size, out->segs, out->nload, out->entry, &why);
+    if (error_kurd(vk)) {
+        pr_err("[uproc] strict ELF reject: %s (-ENOEXEC)\n",
+               why != nullptr ? why : "(unknown)");
+        elf_image_release(out);
+        return vk;
+    }
+    pr_info("[uproc] ELF ok: loads=%u entry=0x%llx\n",
+            static_cast<unsigned>(out->nload),
+            static_cast<unsigned long long>(out->entry));
+    return uproc::ok(uproc::ev::ELF);
+}
+
+void elf_image_release(elf_image* img)
+{
+    if (img == nullptr || img->pbase == 0) return;
+    (void)FreePagesAllocator::free(img->pbase, img->pages * ELF_PAGE_SIZE,
+                                   /*exact=*/true);
+    img->pbase = 0;
+}

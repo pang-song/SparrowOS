@@ -1,0 +1,185 @@
+/* ════════════════════════════════════════════════════════════════════════
+ * scheduler/process_teardown.cpp — 用户进程资源拆除（单一实现）
+ *
+ * 拆分来源：release_user_process 与 process_create 的 rollback 合并。
+ * 锁序：process_vm_table.lock > mem_access_proxy_t.lock。
+ *       撤 PTE 只操作页表（无 AS 级锁），不引入 vm.lock → proxy.lock 的逆序。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+#include "Scheduler/process_teardown.h"
+
+#include "Scheduler/task.h"
+#include "Scheduler/task_pool.h"
+#include "Scheduler/process.h"
+#include "Scheduler/scheduler_types.h"
+
+#include "ummu/ummu.h"
+
+#include "memory/AddresSpace.h"
+#include "memory/FreePagesAllocator.h"
+#include "memory/all_pages_arr.h"
+
+#include "log/printk.h"
+
+namespace {
+
+constexpr uint64_t PAGE_SIZE_4K = 0x1000ull;
+
+namespace fr = Scheduler::KTHREADS_EVENTS::release_user_process_results::FAIL_REASONS;
+
+/* 记录首个失败（后续失败只打印，不覆盖首个原因）。 */
+void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
+{
+    if (rep == nullptr || rep->failed) return;
+    rep->failed = true;
+    rep->reason = reason;
+    rep->inner_raw = inner_raw;
+}
+
+/* 撤掉一段 interval 对应的所有已驻留页的 PTE。
+ *
+ * 页的物理记录在 proxy.pages（RBTree<in_window_chunk>）里：
+ *   · anon proxy：chunk.real_address 是匿名物理页；
+ *   · blob proxy：chunk.real_address 指向 PCB.image_pbase 的镜像页（由 loader 填）。
+ * 两者都必须先撤 PTE 才能释放背衬/页表；blob 背衬本身归 PCB，destroy 不碰。
+ *
+ * 返回首个失败 KURD；成功返回的 KURD error_kurd()==false。 */
+KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
+{
+    KURD_t first_fail{};
+    bool failed = false;
+    if (as == nullptr) return first_fail;
+
+    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+        proxy_node_t* node = &*it;
+        mem_access_proxy_t* px = node->proxy;
+        if (px == nullptr) continue;
+
+        /* chunk 迭代期间不改树，持 proxy.lock 只为读取稳定的页记录。
+         * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
+        spinlock_interrupt_about_guard g(px->lock);
+        for (auto cit = px->pages.begin(); cit != px->pages.end(); ++cit) {
+            const in_window_chunk& c = *cit;
+            if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) continue;
+
+            vm_interval di{};
+            di.vpn    = (node->vbase + node->proxy_off + c.in_window_off) >> 12;
+            di.ppn    = c.real_address >> 12;
+            di.npages = 1;
+            di.access = iv->prot;
+
+            KURD_t dk = as->disable_low_half_vm_interval(di);
+            if (error_kurd(dk)) {
+                if (!failed) {
+                    first_fail = dk;
+                    failed = true;
+                }
+            }
+        }
+    }
+    return first_fail;
+}
+
+}  // namespace
+
+void process_release_resources(process* p, process_release_report* report)
+{
+    if (p == nullptr) return;
+
+    /* ── 1) 逐段拆 VMA：pop（持表写锁）→ 锁外撤 PTE → teardown ── */
+    if (p->vm != nullptr) {
+        for (;;) {
+            ummu_interval_t* iv = nullptr;
+            {
+                spinrwlock_interrupt_about_write_guard g(p->vm->lock);
+                iv = p->vm->pop_first_interval();
+            }
+            if (iv == nullptr) break;
+
+            KURD_t dk = unmap_interval_pages(p->as, iv);
+            if (error_kurd(dk)) {
+                note(report, fr::DISABLE_PTE_FAIL, kurd_get_raw(dk));
+                pr_warn("[reap] interval vbase=0x%llx: disable PTE failed raw=0x%llx\n",
+                        static_cast<unsigned long long>(iv->vbase),
+                        static_cast<unsigned long long>(kurd_get_raw(dk)));
+            }
+
+            /* teardown：unbind → destroy proxies（anon 页 exact free）→ destroy interval。
+             * 失败也继续下一段：reap 必须尽量把能还的页还掉。 */
+            KURD_t tk{};
+            (void)ummu_interval_teardown(iv, tk);
+            if (error_kurd(tk)) {
+                note(report, fr::INTERVAL_TEARDOWN_FAIL, kurd_get_raw(tk));
+                pr_warn("[reap] interval vbase=0x%llx: teardown failed raw=0x%llx\n",
+                        static_cast<unsigned long long>(iv->vbase),
+                        static_cast<unsigned long long>(kurd_get_raw(tk)));
+            }
+        }
+    }
+
+    /* ── 2) 销毁 AS（PTE 页已由 disable 归还；~AddressSpace 归还根表）── */
+    if (p->as != nullptr) {
+        delete p->as;
+        p->as = nullptr;
+    }
+
+    /* ── 3) 释放 VMA 表本体（interval 已全部弹出）── */
+    if (p->vm != nullptr) {
+        delete p->vm;
+        p->vm = nullptr;
+    }
+
+    /* ── 4) 归还解包镜像（FPA exact，必须与分配时的 exact 配对）── */
+    if (p->image_pbase != 0) {
+        KURD_t ik = FreePagesAllocator::free(p->image_pbase,
+                                             p->image_pages * PAGE_SIZE_4K,
+                                             /*exact=*/true);
+        if (error_kurd(ik)) {
+            note(report, fr::FREE_IMAGE_FAIL, kurd_get_raw(ik));
+            pr_warn("[reap] image pbase=0x%llx pages=%llu: free failed raw=0x%llx\n",
+                    static_cast<unsigned long long>(p->image_pbase),
+                    static_cast<unsigned long long>(p->image_pages),
+                    static_cast<unsigned long long>(kurd_get_raw(ik)));
+        } else {
+            p->image_pbase = 0;
+        }
+    }
+
+    /* ── 5) 用户上下文 / 内核栈 / task 节点 ── */
+    task* t = p->main_task;
+    if (t != nullptr) {
+        const uint64_t tid = t->get_tid();
+        if (t->uctx != nullptr) {
+            delete t->uctx;
+            t->uctx = nullptr;
+        }
+
+        /* 归还内核栈（调用方必须已确认任务离核；仍占栈 = UAF）。 */
+        if (t->priv_stack_base != 0) {
+            KURD_t vk = __wrapped_pgs_vfree(reinterpret_cast<void*>(t->priv_stack_base),
+                                            t->priv_stack_pages);
+            if (error_kurd(vk)) {
+                note(report, fr::VFREE_STACK_FAIL, kurd_get_raw(vk));
+                pr_warn("[reap] priv_stack base=0x%llx pages=%u: vfree failed raw=0x%llx\n",
+                        static_cast<unsigned long long>(t->priv_stack_base),
+                        static_cast<unsigned>(t->priv_stack_pages),
+                        static_cast<unsigned long long>(kurd_get_raw(vk)));
+            } else {
+                t->priv_stack_base = 0;
+                t->priv_stack_pages = 0;
+            }
+        }
+
+        /* 从任务池摘除（触发 ~task 释放 name；此后不得再碰 t）。 */
+        KURD_t rk = task_pool::release(tid);
+        if (error_kurd(rk)) {
+            note(report, fr::RELEASE_TASK_FAIL, kurd_get_raw(rk));
+            pr_warn("[reap] task_pool::release failed raw=0x%llx\n",
+                    static_cast<unsigned long long>(kurd_get_raw(rk)));
+        }
+        p->main_task = nullptr;
+    }
+
+    /* ── 6) PCB 最后释放（所有指向它的资源已归还）── */
+    delete p;
+}

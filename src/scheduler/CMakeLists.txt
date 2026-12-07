@@ -8,6 +8,7 @@ set(Scheduler_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/task_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/task.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/user_process.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/process_teardown.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sched_kshell_commands.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/yield.asm
 )
