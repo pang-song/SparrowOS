@@ -865,12 +865,7 @@ auto _4lv_pdpte_1GB_entries_clear = [pml4tb_phyaddr_base, will_invalidate_soon](
 
     // 主流程
     seg_to_pages_info_pakage_t package=interval.to_pages_info();
-    int status;
     pages_clear_error_status clear_status;
-    if (status != OS_SUCCESS) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
-    }
     if (pglv_4_or_5 == PAGE_TBALE_LV::LV_4) {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
         switch (package.congruence_level) {
