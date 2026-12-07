@@ -53,6 +53,7 @@
 #include "initramfs/fs_format.h"
 
 #include "arch/x86_64/cpuid_intel.h"       // fast_get_processor_id
+#include "arch/x86_64/Interrupt_system/exc_stats.h"  // vector_name
 #include "ktime.h"                          // 观察窗口 / after_us 计时
 
 #include "log/printk.h"
@@ -637,6 +638,44 @@ const char* task_event_name(uint8_t e)
     }
 }
 
+const char* termination_kind_name(uint8_t kind)
+{
+    switch (kind) {
+    case (uint8_t)termination_kind_t::running: return "running";
+    case (uint8_t)termination_kind_t::exited:  return "exited";
+    case (uint8_t)termination_kind_t::fault:   return "fault";
+    default:                                   return "?";
+    }
+}
+
+/* PCB 的终止原因：exit 正常退出 vs ring3 异常斩杀（含向量/错误码/现场）。
+ * 必须在 release_user_process 之前调用。 */
+void print_termination(exec_log_slice& out, uint64_t tid, const process* p)
+{
+    if (p == nullptr) return;
+    const termination_record_t& r = p->termination;
+
+    if (r.kind == (uint8_t)termination_kind_t::fault) {
+        out.print(klog::level::NOTICE,
+                  "[uexec] termination tid=%llu kind=fault vec=%u(%s) err=0x%x "
+                  "addr=0x%llx rip=0x%llx status=%llu\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned>(r.vector),
+                  excstats::vector_name(r.vector),
+                  static_cast<unsigned>(r.errcode),
+                  static_cast<unsigned long long>(r.address),
+                  static_cast<unsigned long long>(r.rip),
+                  static_cast<unsigned long long>(p->exit_status));
+        return;
+    }
+
+    out.print(klog::level::NOTICE,
+              "[uexec] termination tid=%llu kind=%s status=%llu\n",
+              static_cast<unsigned long long>(tid),
+              termination_kind_name(r.kind),
+              static_cast<unsigned long long>(p->exit_status));
+}
+
 /* 收尸前打印 task 时间桶：用户程序「跑了多久、睡了几次、各占多少」。
  * 必须在 release_user_process 之前调用 —— 之后 task 节点就没了。
  * 当前事件那段尚未结算（task_event_shift 在切换点才结算），以 cur= 单列。 */
@@ -915,6 +954,10 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
         /* 运行凭证：run_uthread / sleep / offline 的累计时长与切换次数。
          * 必须在 reap 之前读，reap 会把 task 节点从池里摘掉。 */
         print_task_time_bank(out, tid);
+
+        /* 终止原因：exited（exit nr=60）还是 fault（ring3 异常斩杀）。
+         * 同样是 PCB 权威字段，必须在 release_user_process 之前读。 */
+        print_termination(out, tid, p);
 
         ckurd raw = release_user_process(tid);
         KURD_t rk = raw_analyze(raw);
