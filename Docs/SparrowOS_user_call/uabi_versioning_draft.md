@@ -9,6 +9,7 @@
 > - `Docs/SparrowOS_user_call/mmap_munmap_exit_v0.0.0_draft.md`（0.0.0 的首批调用）
 > - `Docs/SparrowOS_user_call/user_program_profile_v0.0_draft.md`（v0.0 用户程序约束）
 > - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`（v0.0.0 ELF ABI + 加载约束）
+> - `Docs/SparrowOS_user_call/user_process_exit_reap_draft.md`（exit/reap 实现标准）
 > - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`（E1/E2/E3 的原始排序）
 > - `Docs/Sched/task_v3设计.md`（执行模型）
 
@@ -89,7 +90,8 @@ major . minor . patch
 
 > v0.0 世代的用户程序一律按 `user_program_profile_v0.0_draft.md` 构建：
 > **freestanding C++，无 FPU/libc/TLS**，严格 ELF ABI，静态链接。
-> 0.0.0 的加载器与严格 ELF ABI 见 `user_elf_abi_v0.0.0_draft.md`。
+> 0.0.0 的加载器与严格 ELF ABI 见 `user_elf_abi_v0.0.0_draft.md`；
+> exit/reap 的资源边界见 `user_process_exit_reap_draft.md`。
 
 | 版本 | 内容 | 验收要点 |
 |---|---|---|

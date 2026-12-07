@@ -8,6 +8,7 @@
 > - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（rax 编码 / class / SysV 六参数）
 > - `Docs/SparrowOS_user_call/user_program_profile_v0.0_draft.md`（v0.0 测试程序的构建约束）
 > - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`（加载器侧的严格 ELF ABI）
+> - `Docs/SparrowOS_user_call/user_process_exit_reap_draft.md`（exit/reap 实现标准）
 > - `src/include/memory/AddresSpace.h`（v0.0.0 的页表落点）
 
 ---
@@ -155,11 +156,12 @@ void exit(int status);   // 直接层：rdi = status
 
 ### 4.2 v0.0.0 语义
 
-1. 记录退出码（低 8 位是 POSIX `wait` 可见的状态；内核可保存完整 32 位）。
-2. 释放用户 `AddressSpace`：撤映射、归还用户物理页（**立即释放**，不等收尸）。
-3. 当前 task 置 `zombie`，进入不可运行状态；保留 `task` 结构与退出码。
+1. 记录退出码（低 8 位是 POSIX `wait` 可见的状态；内核可保存完整 32 位），写入 `priv_ctx.rdi`。
+2. **不释放正在使用的 `AddressSpace` / 页表 / 内核栈**：CR3 仍指着它，释放等于自杀；
+   这些物理资源留给收尸者在任务离核后统一释放（见 `user_process_exit_reap_draft.md`）。
+3. 当前 task 置 `zombie`，进入不可运行状态；保留 `task` 结构、退出码与待释放资源指针。
 4. 调用调度器让出；之后该 task 不再被调度，等待外部收尸者（v0.0.0 = kshell / 内核 reaper）
-   读取退出码并销毁 `task`。
+   读取退出码并调用 `release_user_process(tid)` 销毁 `task` 与释放资源。
 5. `wait4` 在 v0.0.0 **不暴露**；收尸由内核侧完成。
 
 ### 4.3 class 2（BLOCK）的含义

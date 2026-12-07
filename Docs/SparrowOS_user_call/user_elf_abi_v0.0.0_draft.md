@@ -7,6 +7,7 @@
 > 关联：
 > - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`（版本/代际）
 > - `Docs/SparrowOS_user_call/user_program_profile_v0.0_draft.md`（用户程序构建约束）
+> - `Docs/SparrowOS_user_call/user_process_exit_reap_draft.md`（exit/reap 实现标准）
 > - `Docs/SparrowOS_user_call/mmap_munmap_exit_v0.0.0_draft.md`（v0.0.0 的三个调用）
 > - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（rax 编码 / class）
 > - `Docs/Sched/task_v3设计.md`（task / u_ctx / priv_stack）
@@ -215,8 +216,10 @@ uexec(path, sleep_us):
   - `ZOMBIE_TID_NOT_FOUND`：tid 不存在。
 - 若睡眠结束时 `ZOMBIE_ALIVE`：先 dump 现场，再强制该 task 退出/置 dead，然后回收；
 - `exit` 的实现必须把退出码写进 `priv_ctx.rdi`，与 `zombie_observe` 的约定对齐；
+- **回收由 `release_user_process(tid)` 完成**（见 `user_process_exit_reap_draft.md`）；
+  `exit` 不释放 AS/页表/内核栈，这些在任务离核后由收尸者统一释放；
 - 回收必须归还：用户 VA 的 PTE、匿名页、blob image、`process_vm_table`、
-  `AddressSpace`、`task`；
+  `AddressSpace`、`priv_stack`、`task`；
 - 记录回收前后的空闲页计数。
 
 ---
