@@ -86,8 +86,9 @@ offset 必须为 0
 ### 2.4 v0.0.0 语义
 
 1. `length` 向上取整到 4K，得到 `npages`。
-2. 在进程用户低半区选一段**不与既有映射重叠**的区间（`addr` 只作提示，v0.0.0 可忽略；
-   返回地址页对齐）。
+2. 由 `process_vm_table::alloc_available_space(npages*4K, 4K)` 在用户低半区
+   吞一段**不与既有 interval 重叠**的区间（`addr` 只作提示，v0.0.0 可忽略；
+   返回地址页对齐）。分配与 `insert_interval` 必须在同一写临界区完成。
 3. **立即**分配 `npages` 个物理页，**整段清零**（匿名内存必须零初始化），
    以 `PROT_*` 与 U/S=1 映射进当前 `AddressSpace`。
 4. 成功返回该虚拟基址；失败不留下任何映射/物理页（全有或全无）。
@@ -219,8 +220,10 @@ void *p = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE,
 - 页表：`AddressSpace::enable_low_half_vm_interval` / `disable_low_half_vm_interval`
   + `invalidate_tlb_of_VM_desc`。
 - 物理页：`FreePagesAllocator`（FPA）取/还页；清零走已映射窗口。
-- VMA：v0.0.0 可先用 `AddressSpace` + 简单的低半区空档选择；**UMMU
-  （`process_vm_table`/`proxy`）尚未接线，不阻塞 v0.0.0**。
+- VMA：v0.0.0 的 `mmap` 直接用 `process_vm_table`：
+  `alloc_available_space` 吞 VA → 建 anon interval/proxy → `insert_interval`。
+  （早期若 UMMU 未接线，可临时用 `AddressSpace` 直映，但 `alloc_available_space`
+  这条 VA 分配路径应保留在 `process_vm_table` 里，不要退回 per-process cursor。）
 - zombie：`task::set_zombie` + 调度器；reaper 由 kshell 侧收。
 - 入口：`user_abi_cpp_enter`（当前空桩）接 dispatcher；`mmap`/`munmap` 走 class 1，
   `exit` 走 class 2。

@@ -7,6 +7,7 @@
 > 关联：
 > - `Docs/SparrowOS_user_call/mmap_munmap_exit_v0.0.0_draft.md`（exit 的 ABI 语义）
 > - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`（uexec 实验流程）
+> - `Docs/SparrowOS_user_call/process_pcb_draft.md`（PCB `process` 结构）
 > - `Docs/Sched/task_v3设计.md`（task / u_ctx / zombie）
 > - `src/scheduler/kthread_interfaces.cpp`（kthread_exit / release_kthread）
 > - `src/scheduler/task_pool.cpp`（zombie_observe / release）
@@ -89,20 +90,24 @@ ckurd release_user_process(uint64_t tid);
 ```
 release_user_process(tid):
   1. t = task_pool::get_by_tid(tid)             // 不存在 → fail
+     p = t->uctx->proc                           // 用户任务必有；null → fail
   2. 持 t->task_lock:
        if (t->state != zombie) fail(TASK_NOT_ZOMBIE)
        if (!t->set_dead())     fail(BAD_STATE)
   3. 等 sched_owner_cpu(t) < 0                  // 必须已离核、离 AS
        有界自旋；仍不满足 → fail(TASK_STILL_ON_CPU)，本轮不释放
-  4. exit_code = t->priv_ctx.rdi                // 先取退出码，再释放
+  4. exit_code = p->exit_status                 // 与 t->priv_ctx.rdi 同源，先取再释放
   5. 释放用户资源：
-       - 遍历 PCB/vm 的 interval/proxy：撤 PTE、归还匿名页、归还 blob image
-       - 销毁 AddressSpace（页表页归还）
-       - 释放 PCB / process_vm_table / proxy 节点
+       - 遍历 p->vm 的 interval/proxy：撤 PTE、归还匿名页、归还 blob 页
+         （用户栈 = 独立 16 KiB interval + 唯一 anon proxy，走同一条归还路径）
+       - 销毁 p->as（页表页归还）
+       - 释放 p->vm / proxy 节点
+       - FreePagesAllocator::free(p->image_pbase, p->image_pages * 4096, exact=true)
        - 释放 uctx（含 xsave_area）
   6. __wrapped_pgs_vfree(t->priv_stack_base, t->priv_stack_pages)
   7. task_pool::release(tid)                    // 摘树，~task 释放 name
-  8. return exit_code
+  8. delete p
+  9. return exit_code
 ```
 
 ### 3.1 顺序理由
@@ -122,7 +127,7 @@ release_user_process(tid):
 |---|---|---|---|
 | 退出码 | 写 `priv_ctx.rdi` | ✅ | 读出后随 task 消失 |
 | `AddressSpace` / 页表 | ❌ | ✅ 指针 | ✅ 销毁 |
-| 用户匿名页 / blob image | ❌ | ✅ | ✅ 归还 |
+| 用户匿名页 / blob image / 用户栈（16 KiB interval + 唯一 anon proxy） | ❌ | ✅ | ✅ 归还 |
 | `uctx` / `xsave_area` | ❌（或仅数据） | ✅ | ✅ 释放 |
 | `priv_stack`（内核栈） | ❌ | ✅ | ✅ `__wrapped_pgs_vfree` |
 | `task` 节点 / `name` | ❌ | ✅ | ✅ `task_pool::release` |
