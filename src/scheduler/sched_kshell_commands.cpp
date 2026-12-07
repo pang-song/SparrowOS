@@ -19,6 +19,7 @@
 #include "arch/x86_64/cpuid_intel.h"      // fast_get_processor_id
 #include "arch/x86_64/mem_init.h"         // logical_processor_count
 #include "log/vprintkv2.h"                // klog::format_to（线程名）
+#include "user/uexec.h"                   // user_uexec_run（WP4 加载器）
 
 namespace {
 
@@ -633,6 +634,39 @@ KURD_t cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ── uexec —— 加载并运行 initramfs 内的严格 ABI 用户 ELF ──────────
+//
+// 用法：uexec <initramfs_abs_path> <sleep_us>
+//   · path 必须以 '/' 开头，长度 ≤ 255（复制到本地 NUL 缓冲防 token 非 NUL 结尾）；
+//   · sleep_us 直接喂 kthread_sleep_hres，到期后 zombie_observe / reap；
+//   · 失败 reason 为 errno（8=ENOEXEC 等），日志里同时打可读文本。
+KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count < 3) {
+        out.print(klog::level::ERROR,
+                  "usage: uexec <initramfs_abs_path> <sleep_us>\n");
+        return aff_stress_fail();
+    }
+
+    const token_t& pt = line->tokens[1];
+    if (pt.str == nullptr || pt.len == 0 || pt.len > 255 || pt.str[0] != '/') {
+        out.print(klog::level::ERROR,
+                  "uexec: path must be absolute (/...) and length <= 255\n");
+        return aff_stress_fail();
+    }
+    char path[256];
+    for (size_t i = 0; i < pt.len; ++i) path[i] = pt.str[i];
+    path[pt.len] = '\0';
+
+    uint64_t sleep_us = 0;
+    if (!token_to_uint64(line->tokens[2], &sleep_us)) {
+        out.print(klog::level::ERROR, "uexec: bad sleep_us token\n");
+        return aff_stress_fail();
+    }
+
+    return user_uexec_run(path, sleep_us, out);
+}
+
 // ── 注册 ──────────────────────────────────────────────────────
 static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
     {"ps", "List tasks: tid / state / cpu / ctx / name",
@@ -643,6 +677,8 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_sleep_hres, command_risk_level_t::SAFE, false},
     {"timer_selftest", "Generic timer events: register / cancel_sync self-test",
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
+    {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <sleep_us>",
+        cmd_uexec, command_risk_level_t::WARNING, false},
 };
 
 static constexpr size_t SCHED_V2_CMD_COUNT =
