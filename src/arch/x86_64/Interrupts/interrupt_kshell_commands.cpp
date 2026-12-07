@@ -14,6 +14,8 @@
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_complex.h"
+#include "arch/x86_64/abi/base.h"                  // MAX_PROCESSORS_COUNT
+#include "arch/x86_64/Interrupt_system/exc_stats.h"
 
 // ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
 // kshell_v2 不再经由该头提供这些常量；按值就地复刻，保持 KURD 的
@@ -171,6 +173,67 @@ KURD_t cmd_out_int_spec(const line_t* line, exec_log_slice& out) {
     return ok;
 }
 
+/* ────────────────────────────────────────────────────────────────
+ * excstat [reset] — 每 CPU 硬件异常计数（v0.0.0.2）
+ *
+ * 计数器由异常入口在硬件事件发生时自增（excstats::count），与日志通道
+ * 独立 —— 这是「用户态异常确实发生过」的旁路证据。
+ *   · 无参  ：打印所有 CPU 的非零向量计数 + 最近一次用户态斩杀现场
+ *   · reset : 清零全部计数（跑用例前先清，delta 更直观）
+ * ──────────────────────────────────────────────────────────────── */
+KURD_t cmd_excstat(const line_t* line, exec_log_slice& out) {
+    KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
+
+    if (line->token_count >= 2) {
+        const token_t& sub = line->tokens[1];
+        const bool is_reset =
+            sub.len == 5 && sub.str != nullptr &&
+            sub.str[0] == 'r' && sub.str[1] == 'e' && sub.str[2] == 's' &&
+            sub.str[3] == 'e' && sub.str[4] == 't';
+        if (is_reset) {
+            excstats::reset();
+            out.print(klog::level::NOTICE, "excstat: counters cleared\n");
+            return ok;
+        }
+        out.print(klog::level::ERROR, "excstat: usage: excstat [reset]\n");
+        return ok;
+    }
+
+    const uint32_t pc = logical_processor_count;
+    for (uint32_t p = 0; p < pc && p < MAX_PROCESSORS_COUNT; ++p) {
+        const excstats::cpu_stats_t& s = excstats::g_cpu[p];
+        out.print(klog::level::NOTICE,
+                  "excstat cpu%u: user_kills=%llu\n",
+                  (unsigned)p, (unsigned long long)s.user_kills);
+
+        bool any = false;
+        for (uint32_t v = 0; v < excstats::VECTOR_COUNT; ++v) {
+            if (s.count[v] == 0 && s.user_count[v] == 0) continue;
+            out.print(klog::level::INFO,
+                      "  [%u] %s total=%llu user=%llu\n",
+                      (unsigned)v, excstats::vector_name((uint8_t)v),
+                      (unsigned long long)s.count[v],
+                      (unsigned long long)s.user_count[v]);
+            any = true;
+        }
+        if (!any) {
+            out.print(klog::level::INFO, "  (no exception recorded)\n");
+        }
+        if (s.user_kills != 0) {
+            out.print(klog::level::NOTICE,
+                      "  last-kill: tid=0x%llx vec=%u(%s) err=0x%llx "
+                      "rip=0x%llx cr2=0x%llx\n",
+                      (unsigned long long)s.last_tid,
+                      (unsigned)s.last_vector,
+                      excstats::vector_name((uint8_t)s.last_vector),
+                      (unsigned long long)s.last_errcode,
+                      (unsigned long long)s.last_rip,
+                      (unsigned long long)s.last_cr2);
+        }
+    }
+    return ok;
+}
+
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
 //   （原先集中在 utils/kshell_commands_regist.cpp 的 g_intr_command_table
@@ -182,6 +245,8 @@ static const kshell_v2_cmd_t g_intr_v2_command_table[] = {
         cmd_s_int_spec,   command_risk_level_t::SAFE, false},
     {"out_int_spec", "Hard-interrupt function table [proc_id] [vec]",
         cmd_out_int_spec, command_risk_level_t::SAFE, false},
+    {"excstat",      "Per-CPU hardware exception counters: excstat [reset]",
+        cmd_excstat,      command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t INTR_V2_CMD_COUNT =
