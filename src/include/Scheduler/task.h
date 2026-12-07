@@ -6,10 +6,13 @@
 #include "memory/AddresSpace.h"
 
 class task_pool;
+struct process;
 
 struct u_ctx_t {
     x64_standard_context_v2 xtd_ctx;
     AddressSpace* as;
+    // 反指所属 PCB：只有用户执行流有 u_ctx；内核线程 uctx == nullptr。
+    process* proc = nullptr;
     uint32_t xcr0_mask;
     uint64_t cr4_mask;
     uint64_t drs[8];
