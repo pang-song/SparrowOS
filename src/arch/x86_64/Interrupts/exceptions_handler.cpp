@@ -153,8 +153,7 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
     const uint64_t cs = IDT_CS(frame);
     const uint8_t  lo = (uint8_t)(cs & 0x3);
     if(lo == 0x3){
-        // 用户态 #PF：v0.0.0 无按需分页，回跳 = 同指令再 #PF 风暴。
-        // 留证（vec/errcode/cr2/rip/rsp/cs/ss/rflags/tid/pid）后 panic。
+        // 用户态 #PF：v0.0.0.2 起不再 panic —— 留证后标死 task 并切走。
         // 懒分配代在这里换成「能补的映射补上 → 返回；补不了 → 标死 task」。
         user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
                              frame, errcode, (uint64_t)liner_addr, true);
@@ -176,7 +175,8 @@ static void general_protection_handler(x64_standard_context_v2* frame,uint64_t e
     const uint64_t cs = IDT_CS(frame);
     const uint8_t  lo = (uint8_t)(cs & 0x3);
     if(lo == 0x3){
-        // 用户态 #GP：无「可修复的段/权限例外」语义（v0.0.0），直接留证 + 终止。
+        // 用户态 #GP：无「可修复的段/权限例外」语义，留证 + 斩杀。
+        // 典型来源：ring3 执行特权指令（如 wbinvd / cli / hlt），errcode=0。
         user_fault_kill("GP-user", x86_exceptions::GENERAL_PROTECTION_FAULT,
                              frame, errcode, 0, false);
     } else {

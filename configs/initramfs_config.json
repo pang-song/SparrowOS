@@ -137,6 +137,10 @@
       "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_de"
     },
     {
+      "dest_path": "/tests/ufault_gp",
+      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_gp"
+    },
+    {
       "dest_path": "/scripts/user_0_0_0.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_0.txt"
     },

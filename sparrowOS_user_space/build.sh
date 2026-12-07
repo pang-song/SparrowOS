@@ -162,6 +162,7 @@ build_one nanosleep  "$here/apps/nanosleep/nanosleep.cpp"
 build_one ufault_pf  "$here/apps/ufault/ufault.cpp" -DUF_KIND=1
 build_one ufault_ud  "$here/apps/ufault/ufault.cpp" -DUF_KIND=2
 build_one ufault_de  "$here/apps/ufault/ufault.cpp" -DUF_KIND=3
+build_one ufault_gp  "$here/apps/ufault/ufault.cpp" -DUF_KIND=4
 
 echo "== result"
 echo "all apps: strict ELF ABI OK -> $out_dir"

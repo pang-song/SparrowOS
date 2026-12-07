@@ -4,12 +4,13 @@
 #   ufault_pf → #PF(14)  写未映射用户地址
 #   ufault_ud → #UD(6)   ud2
 #   ufault_de → #DE(0)   div 0
+#   ufault_gp → #GP(13)  wbinvd（ring0 特权指令）
 # 每次 uexec 都应观察到 zombie、收尸成功，串口打印 termination kind=fault；
 # 最后 excstat 用计数器证明「异常确实发生过」，而不是只看日志。
 #
 # 判绿（见 Docs/SparrowOS_user_call/user_fault_kill_v0.0.0.2_draft.md §4）：
-#   · 3 条 `termination ... kind=fault`，vec 分别为 14 / 6 / 0；
-#   · 3 条 `reaped ... delta=0`；
+#   · 4 条 `termination ... kind=fault`，vec 分别为 14 / 6 / 0 / 13；
+#   · 4 条 `reaped ... delta=0`；
 #   · excstat 里对应向量 user 计数 = 1（计数器独立于日志）；
 #   · 全程无 PANIC，脚本 status=OK failed=0。
 #
@@ -18,4 +19,5 @@ excstat reset
 uexec /tests/ufault_pf 200000
 uexec /tests/ufault_ud 200000
 uexec /tests/ufault_de 200000
+uexec /tests/ufault_gp 200000
 excstat

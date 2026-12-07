@@ -176,6 +176,7 @@ excstat cpu1: user_kills=3
 | `ufault_pf` | 写未映射用户地址 `0xdead0000` | 14 #PF |
 | `ufault_ud` | `ud2` | 6 #UD |
 | `ufault_de` | `div %rcx`，rcx=0 | 0 #DE |
+| `ufault_gp` | `cli`（CPL=3 且 IOPL=0） | 13 #GP |
 
 脚本 `scripts/kshell/user_0_0_2.txt`：
 
@@ -184,22 +185,29 @@ excstat reset
 uexec /tests/ufault_pf 200000
 uexec /tests/ufault_ud 200000
 uexec /tests/ufault_de 200000
+uexec /tests/ufault_gp 200000
 excstat
 ```
 
 判绿：
 
-- 3 条 `termination ... kind=fault`，vec = 14 / 6 / 0，`status` = 142 / 134 / 128；
-- 3 条 `reaped ... delta=0`；
-- `excstat` 对应向量 `user=1`，`user_kills` 之和 = 3；
+- 4 条 `termination ... kind=fault`，vec = 14 / 6 / 0 / 13，`status` = 142 / 134 / 128 / 141；
+- 4 条 `reaped ... delta=0`；
+- `excstat` 对应向量 `user=1`（DE/UD/PF/GP），`user_kills` 之和 = 4；
 - 全程无 `PANIC`，脚本 `status=OK failed=0`。
 
 实测（TCG 与 KVM 各一轮）：
 
 ```
-TCG: [14] PF total=1 user=1 / [6] UD total=1 user=1 / [0] DE total=1 user=1
-KVM: 同上；三轮 after_us ≈ 2.1–2.2 ms
+TCG: [0] DE / [6] UD / [13] GP / [14] PF —— 各 total=1 user=1
+KVM: 同上；四轮 after_us ≈ 2 ms
 ```
+
+`#GP` 用 `cli`（0F FA）：CPL(3) > IOPL(0) → #GP(0)。
+
+**坑（实测）**：最初用 `wbinvd`（0F 09），但在 QEMU TCG 下这条指令不做 CPL
+检查，ring3 执行会静默变成 no-op（进程直接走到 exit(0)，`kind=exited`）。
+`cli`/`hlt` 这类 QEMU 有显式 privilege check 的指令才是可靠的 #GP 来源。
 
 ---
 
