@@ -7,7 +7,7 @@
 > 关联：
 > - `Docs/Sched/task_v3设计.md`（priv_ctx / priv_stack / atomic_load / 竖直切换）
 > - `Docs/LockDiscipline.md` §3.4.1（IF=0 自旋锁内分配的受控例外；raw body vs priv shadow）
-> - `Docs/SparrowOS_user_call/user_syscall_v1_draft.md`（int 227 入口与 errno 边界）
+> - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（int 227 入口 / class / errno 边界）
 > - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`（M0/M1）
 > - `src/include/ummu/ummu.h`（伞头；process_vm_table / ummu_interval_t / mem_access_proxy_t）
 
@@ -323,7 +323,7 @@ return_to_user(uctx):
 1. **路由**：只有 `CS.RPL==3` 的 #PF 进 upcall。内核态访问用户地址（`copy_from_user`）
    的缺页走异常表 fixup，**绝不**进 upcall（会重入）。
 2. **fault ≠ next**：`uctx.iret.rip` 是故障指令本身；回调**不得改 RIP**，成功返回即重试。
-   （与 int 227 相反：那边 RIP 指向下一条，见 `user_syscall_v1_draft.md` §1.3。）
+   （与 int 227 相反：那边 RIP 指向下一条，见 `direct_syscall_abi_draft.md` §5。）
 3. **重入 guard**：`task->fault_depth` 非 0 时再 #PF = 内核 bug → panic。
 4. **priv_ctx 双用隔离**：raw body 先把用户现场存 `uctx`，再用 `priv_ctx` 写入口帧
    （trampoline + args + priv_stack rsp）并 `choose=priv` → `atomic_load()`；

@@ -7,7 +7,7 @@
 > 为 SparrowOS 的 `user_exec_once` / `process_spawn` 提供可照抄与不可照抄的清单。
 >
 > 关联：`Docs/SparrowOS_user_call/spawn_thread_process_draft.md` §4.3 / §5、
-> `Docs/SparrowOS_user_call/user_syscall_v1_draft.md` §4.1。
+> `Docs/SparrowOS_user_call/spawn_thread_process_draft.md` §4（初始栈与 auxv）。
 
 ---
 

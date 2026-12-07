@@ -4,7 +4,7 @@
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
-> 配套：`Docs/SparrowOS_user_call/user_syscall_v1_draft.md`（v1 调用子集与 ABI 元规则）
+> 配套：`Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（直接系统调用层 ABI）
 > 路线图：`Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md` ——
 > 本文的 `thread_spawn` 属 **E2**、完整 `process_spawn`（`fd_actions`/`wait4`）属 **E3**；
 > **E1** 只借用其装载/退出/回收语义（内核内部 `user_exec_once`，不暴露 ABI）。

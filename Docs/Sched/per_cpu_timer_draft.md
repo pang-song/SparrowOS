@@ -192,7 +192,7 @@ per_cpu_timer_base& timer_base();          // 按 fast_get_processor_id() 取本
 | `src/scheduler/per_processor_scheduler.cpp:35-88` | `sleep_queue_t::insert`（分配节点、按戳插序） | 删除 |
 | `src/scheduler/per_processor_scheduler.cpp:135-230` | `sleep_tasks_wake` 扫 `front()->min_wakeup_stamp` | 改扫 `q.earliest()->ddline_us` |
 | `src/scheduler/kthread_interfaces.cpp:393` | `min_wakeup_stamp = now + ctx->rdi` | 改走新调用号 + `timer_node.ddline_us` |
-| `Docs/SparrowOS_user_call/user_syscall_v1_draft.md:111` | 提到 `min_wakeup_stamp` | 同步改写 |
+| `Docs/SparrowOS_user_call/user_syscall_v1_draft.md`（已删除） | 曾提到 `min_wakeup_stamp` | 不追溯（源文档已删除） |
 | `Docs/Debug/WRAITH/*`、`Docs/Debug/sched_handoff_stack_race_static_review.md:354` | 历史现场记录 | **不改**（§7.8：历史文档不追溯） |
 
 ### 5.3 插入路径（任务上下文，持 `sched_lock`）
