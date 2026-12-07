@@ -79,6 +79,34 @@
 #include "ummu/interval.h"
 #include "ummu/process_vm_table.h"
 
+#include <abi/os_error_definitions.h>   // KURD_t
+
+/* ════════════════════════════════════════════════════════════════════════
+ * ummu.cpp 可链接实体接口（v0.0.0）
+ *
+ * 页表 PTE 仍由 AddressSpace 写；本层只做 interval / proxy / binding 元数据。
+ * 所有 `KURD_t&` 输出参数在失败时返回 error_kurd()==true 的 KURD。
+ * ════════════════════════════════════════════════════════════════════════ */
+KURD_t ummu_init(KURD_t& kurd);
+proxy_pool_t* ummu_pool();
+
+ummu_interval_t* ummu_interval_create(uint64_t vbase, uint64_t npages,
+                                      pgaccess prot, KURD_t& kurd);
+KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
+
+mem_access_proxy_t* ummu_proxy_blob_create(phyaddr_t blob_pbase, uint64_t bytes,
+                                           KURD_t& kurd);
+mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd);
+KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd);
+
+KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
+                 uint64_t vbase, uint64_t bytes, KURD_t& kurd);
+KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);
+
+/* 拆一段 interval：收集绑定的 proxy -> unbind -> destroy proxy -> destroy interval。
+ * 调用方必须先撤掉该 interval 的 PTE；本函数不碰页表。 */
+KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd);
+
 /* ════════════════════════════════════════════════════════════════════════
  * 设计约束 / 待拍板（与 git log 同步，不在此复述完整推理）
  *

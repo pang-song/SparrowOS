@@ -91,6 +91,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 | e1000e 作业面（H1.5） | `g_job_log.lock` 与 `g_job_lock` **互不嵌套**，也不与 device 的 `TX_lock` 嵌套（作业体先出环锁/状态锁，再调设备 API；反之亦然） | `e1000e_kshell_commands.cpp` 头注释 |
 | e1000e RX（正式） | `rx_sink_lock`、`spdb_rx_ring_t::lock`、`rx_mask_lock` **三者互不嵌套**：ISR 在 sink 表锁内直接 `deliver`（sink 再取自己的槽环锁，出锁后才 `bq_flush_pending`），sink 锁**不跨到** `rx_mask_lock`；ISR 出口再取 `rx_mask_lock`。锁序 `rx_sink_lock > spdb ring lock > task_lock`；`rx_stop` 按「掩码段 → 有界等待 → 10 ms → quiesce（sink 锁，出锁才 flush）→ 拆环」顺序，不重叠 | `Docs/NIC_I219/e1000e_rx_formal_draft.md` §2/§3；`spdb_rx.cpp` 头注释 |
 | 内存 | **未登记**（见 §八） | — |
+| UMMU（v0.0.0） | `process_vm_table::lock > mem_access_proxy_t::lock`；`proxy_pool_t::lock_` 为叶锁，不与 proxy.lock 嵌套；`AddressSpace::lock` 也是叶锁，调用方必须先放掉 `vm.lock` 再调 `enable/disable_low_half_vm_interval` | `src/include/ummu/ummu.h` 头注释、`src/user/syscall.cpp`、`src/scheduler/user_process.cpp` |
 
 > `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
 > 三个已消亡的别名：~~`bq_lock`~~（= 旧 `container_lock`）、~~`cq_wq_lock`~~（= 旧
@@ -237,7 +238,10 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `kspace_vm_table_t::lock` | spinlock | 内核 VA 区间红黑树（节点指针 / 旋转 / `last_alloc_end`） | memory | **层 4**：`modify_lock > 本锁 > hcb_lock`。**必须 irq-save**（2026-12-07 从裸 `lock()` 改为 `spinlock_interrupt_about_guard`）。临界区内允许 `new`/`delete` 节点（§3.4.1 受控例外）；锁内不做 I/O（`all_node_print` / `snapshot_after` 均为锁内拷贝、锁外输出） | **新增 2026-12-07** |
 | `KspacePageTable::GMlock` | spinlock | 内核页表结构（`kspaceUPpdpt` 及下层 PD/PT 写入） | memory | **层 2**：`table_lock > hcb_lock > GMlock > bcb.lock`；`modify_lock > GMlock`。**禁止持本锁分配**（见 §3.4.1 条件 4） | **新增 2026-12-07** |
 | `kspace_pagetable_modify_lock` | spinlock | 「内核 VA 区间树 + 页表结构」组合原子性（`Kspace_pinterval_alloc_and_map` / `Kspace_phyaddr_direct_unmap` / `mem_init` / 提交栈 territory） | memory | **层 5（最外）**：`modify_lock > table_lock`、`modify_lock > GMlock`；不得在其内取 `task_lock` / 睡眠锁 | **新增 2026-12-07** |
-| `AddressSpace::lock`（低半区映射） | rwlock | 进程虚拟地址空间 | memory | 待补 | 待登记 |
+| `AddressSpace::lock`（低半区映射） | rwlock | 进程虚拟地址空间 | memory | **叶锁**；`enable/disable_low_half_vm_interval` 内取；调用方不得在持 `vm.lock` / `proxy.lock` 时进入（v0.0.0 的 mmap/reap 均先出表锁再调 AS） | **2026-12-08 登记（v0.0.0）** |
+| `process_vm_table::lock` | rwlock | intervals 红黑树 / count / last_alloc_end | ummu（每进程） | **UMMU 外层**：`vm.lock > proxy.lock`。`alloc_available_space + insert_interval` 必须在同一写临界区；irq-save；临界区内允许 new/delete 节点（§3.4.1 受控例外） | **新增 2026-12-08（v0.0.0）** |
+| `mem_access_proxy_t::lock` | spinlock | pages 红黑树 / rmap / window_size | ummu（全局 proxy 池槽） | **UMMU 内层**：在 `vm.lock` 之下；irq-save；pages 节点 insert/delete 在锁内（§3.4.1 受控例外）；反查两段式（锁内收集、锁外刷 TLB） | **新增 2026-12-08（v0.0.0）** |
+| `proxy_pool_t::lock_` | spinlock | 全局 proxy 槽位图 / used-free 链 / generation | ummu（全局） | **叶锁**；alloc/free 先出池锁再操作 proxy，不与 `proxy.lock` 嵌套 | **新增 2026-12-08（v0.0.0）** |
 | `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
 | `textConsole` 锁（实例 + `runtime_service_create_lock`） | trylock | GOP 控制台 / 创建 | console | 待补 | 待登记 |
 | `PortDriver::lock` | trylock | 串口寄存器访问 | driver | 待补 | 待登记 |

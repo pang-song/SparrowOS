@@ -122,6 +122,7 @@ add_subdirectory(src/arch/x86_64/Processor)
 add_subdirectory(src/arch/x86_64/Interrupts)
 add_subdirectory(src/firmware)
 add_subdirectory(src/scheduler)
+add_subdirectory(src/ummu)
 # 三端共用 util：boot_util_module（init/panic）+ boot_cfg_core_module
 # （init/kernel/panic）。必须早于 kernel.elf，后者直接引用
 # $<TARGET_OBJECTS:boot_cfg_core_module>。
@@ -205,6 +206,7 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:firmware_module>
     $<TARGET_OBJECTS:Mem_module>
     $<TARGET_OBJECTS:Scheduler_module>
+    $<TARGET_OBJECTS:Ummu_module>
 
     # kernel 底座（原 SRC_COMMON —— 名字已废：它从来只服务 kernel.elf）
     #   · src/utils/util.cpp 在 init.elf 的清单里另编一份（两边都要，但 init

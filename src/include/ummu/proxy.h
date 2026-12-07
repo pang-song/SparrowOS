@@ -15,6 +15,7 @@
 #include <lib/Ktemplats.h>
 #include <util/lock.h>
 
+#include "memory/memory_base.h"    /* phyaddr_t */
 #include "ummu/chunk.h"
 
 struct ummu_interval_t;     /* interval.h */
@@ -74,6 +75,12 @@ struct mem_access_proxy_t {
     Inode_t* source_inode = nullptr;   /* 匿名 = nullptr */
     uint64_t in_inode_base = 0;    /* 文件窗口在 inode 内的字节偏移 */
     uint32_t slot_index = UMMU_PROXY_SLOT_NONE;  /* 所属全局槽池下标 */
+
+    /* 文件/镜像 proxy 的物理背衬基址（FPA exact，PCB.image_pbase 同源）。
+     * 0 = 纯匿名 / 无外部背衬；本结构**不拥有**它——销毁 proxy 时不得释放，
+     * 背衬生命周期归创建方（loader / process PCB）。
+     * 访问方式：(void*)PHYACC_VA(blob_pbase)，不经 AddressSpace::vaddr_to_paddr。 */
+    phyaddr_t blob_pbase = 0;
 
     /* 注意：RBTree 无析构函数，proxy 回收前必须显式 pages.clear()，否则节点泄漏。
      * pages 节点在 proxy.lock 临界区内 new/delete（§3.4.1 受控例外）。 */

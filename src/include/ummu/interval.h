@@ -17,6 +17,7 @@
 
 #include <lib/Ktemplats.h>
 
+#include "memory/memory_base.h"    /* pgaccess */
 #include "ummu/proxy.h"
 
 class process_vm_table;   /* process_vm_table.h */
@@ -24,6 +25,9 @@ class process_vm_table;   /* process_vm_table.h */
 struct ummu_interval_t {
     uint64_t vbase = 0;
     uint64_t vend = 0;                /* [vbase, vend) */
+    /* 该 VMA 的页权限模板（PTE 权限来源）。UMMU 只存元数据，真正写 PTE 由
+     * AddressSpace 按此 pgaccess 生成；v0.0.0 一个 interval 权限统一。 */
+    pgaccess prot{};
     proxy_binding_list_t bindings;    /* 按 vbase 升序（insert_sorted） */
     process_vm_table* owner_slot = nullptr;   /* 回指进程 VMA 表 */
 

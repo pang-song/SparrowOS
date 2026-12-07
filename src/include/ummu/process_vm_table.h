@@ -55,6 +55,10 @@ public:
 
     bool erase_interval(ummu_interval_t& iv);
 
+    /* 摘除并返回当前最小 vbase 的 interval（只摘树，不销毁对象）。
+     * 供 reap 逐段拆除：pop -> 清 bindings/proxy -> destroy interval。 */
+    ummu_interval_t* pop_first_interval();
+
     /* 在用户低半区空洞里吞一段 [vbase, vbase+size)（只返回基址，不插入）。
      * 不自带锁：调用方必须持本表写锁，并在同一临界区里完成 insert_interval，
      * 否则 alloc 与 insert 之间会被别的分配插队。
@@ -139,6 +143,16 @@ inline bool process_vm_table::erase_interval(ummu_interval_t& iv)
     if (!intervals.erase(&iv)) return false;
     --count_;
     return true;
+}
+
+inline ummu_interval_t* process_vm_table::pop_first_interval()
+{
+    if (intervals.empty()) return nullptr;
+    auto it = intervals.begin();
+    ummu_interval_t* iv = *it;
+    if (!intervals.erase(iv)) return nullptr;
+    --count_;
+    return iv;
 }
 
 inline uint64_t process_vm_table::alloc_available_space(uint64_t size, uint64_t align)
