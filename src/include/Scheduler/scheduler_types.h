@@ -50,6 +50,15 @@ namespace Scheduler {
                 //   LAUNCH_CPU_NOT_IN_AFFINITY：掩码非 0，但 launch_pid 不在掩码内
                 constexpr uint16_t AFFINITY_MASK_INVALID      = 6;
                 constexpr uint16_t LAUNCH_CPU_NOT_IN_AFFINITY = 7;
+                // v0.0.0 用户任务发布（user_task_launch）：
+                //   NULL_UCTX             ：uctx 未分配
+                //   NOT_USER_CTX          ：choose/CS 不是 ring3
+                //   TARGET_NOT_USER_ADDR  ：rip/rsp 落在内核高半区或非法
+                constexpr uint16_t NULL_UCTX                  = 8;
+                constexpr uint16_t NOT_USER_CTX               = 9;
+                constexpr uint16_t TARGET_NOT_USER_ADDR       = 10;
+                constexpr uint16_t NULL_PROCESS               = 11;
+                constexpr uint16_t UCTX_ALLOC_FAIL            = 12;
             }
         }
         constexpr uint8_t EVENT_CODE_RELEASE_KTHREAD     = 3;
@@ -79,6 +88,31 @@ namespace Scheduler {
             }
         }
         constexpr uint8_t EVENT_CODE_SET_STATE = 6;
+        // v0.0.0 用户进程收尸（release_user_process）：比 release_kthread 多释放
+        // 用户 AS / VMA / 匿名页 / blob 镜像 / uctx / PCB。事件码 7 续在既有 6 之后，
+        // 不复用 release_kthread 的 3（其 reason 语义只覆盖内核栈 + task 节点）。
+        constexpr uint8_t EVENT_CODE_RELEASE_USER_PROCESS   = 7;
+        namespace release_user_process_results {
+            namespace FAIL_REASONS {
+                // 与 release_kthread 的取值保持对齐：2 = 非 zombie，3 = 仍在核上。
+                constexpr uint16_t TASK_NOT_ZOMBIE     = 2;
+                constexpr uint16_t TASK_STILL_ON_CPU   = 3;
+                // 认领（zombie -> dead）失败：状态在锁内被别的收尸者先改走。
+                constexpr uint16_t BAD_STATE           = 4;
+                // 用户任务必备字段缺失：不是用户进程 / PCB 未建立 / AS 或 VMA 表为空。
+                constexpr uint16_t NULL_UCTX           = 5;
+                constexpr uint16_t NULL_PROCESS        = 6;
+                constexpr uint16_t NULL_ADDRESS_SPACE  = 7;
+                constexpr uint16_t NULL_VM_TABLE       = 8;
+                // 逐段拆除的部分失败：已记录首个错误并继续归还剩余资源。
+                constexpr uint16_t DISABLE_PTE_FAIL    = 9;
+                constexpr uint16_t INTERVAL_TEARDOWN_FAIL = 10;
+                // 尾部单点释放失败（仍继续执行后续释放步骤）。
+                constexpr uint16_t FREE_IMAGE_FAIL     = 11;
+                constexpr uint16_t VFREE_STACK_FAIL    = 12;
+                constexpr uint16_t RELEASE_TASK_FAIL   = 13;
+            }
+        }
     }
 
     namespace TASK_POOL_EVENTS {

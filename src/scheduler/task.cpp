@@ -147,12 +147,19 @@ void task::atomic_load()
 {
     switch (this->choose) {
     case ctx_choose::priv:
+        if (gKernelSpace) shift_addresSpace(gKernelSpace);
         if (fred_support_catch_bit) {
             fred_pctx_load(&this->priv_ctx);
         } else {
             idt_style_load(&this->priv_ctx);
         }
     case ctx_choose::u_ctx: {
+        // v0.0.0：用户上下文只加载 GPRs + iret 帧（与内核态同法）。
+        // FPU / FS / GS / DR 一律不碰（0.1 libc 代再解禁）。
+        if (this->uctx == nullptr) break;
+        shift_addresSpace(this->uctx->as);
+        idt_style_load(&this->uctx->xtd_ctx);
+        break;
     };
     case ctx_choose::vCPU: {
     }
@@ -166,12 +173,19 @@ void task::atomic_load_from(x64_standard_context_v2* ctx)
 {
     switch (this->choose) {
     case ctx_choose::priv:
+        if (gKernelSpace) shift_addresSpace(gKernelSpace);
         if (fred_support_catch_bit) {
             fred_pctx_load(ctx);
         } else {
             idt_style_load(ctx);
         }
     case ctx_choose::u_ctx: {
+        // v0.0.0：只加载 GPRs + iret；CR3 切到用户 AS。
+        // 不写 FS/GS base、不切 FPU —— 用户程序在 0.1 之前禁止使用这些。
+        if (this->uctx == nullptr) break;
+        shift_addresSpace(this->uctx->as);
+        idt_style_load(ctx);
+        break;
     };
     case ctx_choose::vCPU: {
     }

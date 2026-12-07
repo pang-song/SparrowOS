@@ -7,6 +7,7 @@
 #include "arch/x86_64/abi/pt_regs.h"
 struct kthread_creating_package;
 class task;
+struct process;
 
 struct kthread_creating_package {
     uint64_t func_raw;
@@ -25,6 +26,10 @@ struct kthread_creating_package {
 extern "C" {
     ckurd kthread_init(task* t, kthread_creating_package* p);
     KURD_t task_launch(task* t, uint32_t pid);
+    // v0.0.0 用户任务：填 ring3 iret 帧 + uctx，然后发布到目标核。
+    // 用户上下文只含 GPRs + iret；FPU / FS / GS / DR 不参与（0.1 起解禁）。
+    KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top);
+    KURD_t user_task_launch(task* t, uint32_t pid);
     uint64_t creat_kthread(kthread_creating_package* p, KURD_t* kurd);
     void kthread_yield();
     uint64_t* get_scheduler_private_stack_top();
@@ -57,6 +62,11 @@ extern "C" {
                                  uint64_t block_token, task::event_type_t wait_type);
     uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result);
     ckurd release_kthread(uint64_t tid);
+    // 用户进程收尸（WP5）：与 release_kthread 同形，但在任务离核后额外释放
+    // 用户 AS / VMA(interval/proxy/匿名页) / blob 镜像 / uctx / PCB。
+    // 只接受 zombie 用户任务；失败码见 scheduler_types.h
+    // KTHREADS_EVENTS::release_user_process_results。
+    ckurd release_user_process(uint64_t tid);
     // bq_pop_all / bq_flush_pending 见 Scheduler/bq_system.h（C++ 链接，非 syscall 入口）
     void common_idle();
     extern char allkthread_true_enter;

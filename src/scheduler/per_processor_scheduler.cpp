@@ -424,6 +424,7 @@ void per_processor_scheduler::sched()
     area->to_run = to_run;
     area->sched = this;
     area->need_publish = (prev && prev != to_run && self_cpu < MAX_PROCESSORS_COUNT) ? 1u : 0u;
+    bool to_run_user = false;
     {
     spinlock_interrupt_about_guard g1(to_run->task_lock);
     if (!to_run->set_running())
@@ -433,7 +434,9 @@ void per_processor_scheduler::sched()
     // [FIX-F4] 任务已被调度执行 → 任何先前被延后的唤醒意图已被“正在运行”满足，清除 pending
     // （状态已是 running，后续唤醒不会再置位，故此处无需额外锁）。
     to_run->wake_pending = false;
-    area->frame = to_run->priv_ctx;   // [FIX-F2/MS-6] 锁内快照（避免与并发 kthread_common_save 撕裂）
+    // v0.0.0：用户上下文只加载 GPRs + iret；不碰 FPU / FS / GS。
+    to_run_user = (to_run->choose == task::ctx_choose::u_ctx && to_run->uctx != nullptr);
+    area->frame = to_run_user ? to_run->uctx->xtd_ctx : to_run->priv_ctx;
     switch(to_run->choose){
         case task::ctx_choose::priv :
         to_run->task_event_shift(task::event_type_t::run_kthread);
@@ -490,6 +493,13 @@ void per_processor_scheduler::sched()
         }
         g_cpu_leaving[self_cpu] = prev;    // ①
         asm volatile("cli" ::: "memory");  // ②
+        // v0.0.0：切到目标地址空间。用户任务 -> 其 AS；其余 -> gKernelSpace。
+        // 内核高半区在所有 AS 共享，所以仍在 prev 栈上执行这段是安全的。
+        if (to_run_user) {
+            shift_addresSpace(to_run->uctx->as);
+        } else if (gKernelSpace) {
+            shift_addresSpace(gKernelSpace);
+        }
         sched_commit_and_iret(
             area, reinterpret_cast<uint8_t*>(area->stack_top));  // ③④⑤（不返回）
     }

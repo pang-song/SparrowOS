@@ -9,10 +9,12 @@ class task_pool;
 struct process;
 
 struct u_ctx_t {
-    x64_standard_context_v2 xtd_ctx;
+    x64_standard_context_v2 xtd_ctx;   // v0.0.0：唯一参与加载的用户上下文（GPRs + iret）
     AddressSpace* as;
     // 反指所属 PCB：只有用户执行流有 u_ctx；内核线程 uctx == nullptr。
     process* proc = nullptr;
+    // ── 以下字段 v0.0.0 一律不加载（保持 0 / nullptr）──
+    // FPU / DR / GS / FS 在 0.1「libc 能力代」之前禁止用户态使用。
     uint32_t xcr0_mask;
     uint64_t cr4_mask;
     uint64_t drs[8];
