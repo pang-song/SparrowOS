@@ -92,21 +92,37 @@ set_ready + 入队）因此只有一份实现，不在 `syscall.cpp` 复制。
 3. 钉死的 `rbx`/`r10..r15` 哨兵逐位一致（`uctx` 的 GPR 恢复）。
 
 `uexec` 的第二个参数语义改为**观察窗口上限**（每 2 ms 轮询 `zombie_observe`），
-日志新增 `after_us`：
+日志新增 `after_us` 与收尸前的 `time_bank`：
 
 ```
-[NOTICE] [uexec] tid=8 state=zombie exit=7 after_us=80587
+[NOTICE] [uexec] tid=8 state=zombie exit=7 after_us=80579
+[NOTICE] [uexec] time_bank tid=8 init=14us/1 run_uthread=68us/4 offline=0us/4 sleep=80029us/4 cur=run_uthread+481us
 [NOTICE] [uexec] reaped tid=8 exit=7 fpa_pages=...->... delta=0
 ```
 
-`after_us` 就是用户程序自己的运行时长。4 × 20 ms 睡眠应当落在 80–95 ms：
-如果 `nanosleep` 退化成 no-op，`after_us` 会掉到个位数毫秒，即使 `exit=7`
-也判失败（人工/脚本核对）。TCG 因 20 ms tick 粒度实测 ~90.7 ms，KVM ~80.6 ms。
+`after_us` 是 uexec 从 launch 观察到 zombie 的墙钟；`time_bank` 来自 task 内嵌的
+`accumulates_time_bank[] / accumulates_counters_bank[]`（`task_event_shift` 在事件
+切换点结算），是更硬的运行凭证：
+
+- `sleep=80029us/4` = 4 次睡眠累计 80.029 ms，直接证明每次 nanosleep 都真的
+  阻塞到 deadline 才回来；
+- `run_uthread=.../N` = 用户态实际运行切片（N 大于 4 说明中途被 tick 抢占过，
+  TCG 下实测 7 次）；
+- `cur=run_uthread+481us` = 退出瞬间尚未结算的那一段（`task_event_shift` 只在
+  事件切换点结算，zombie 之后没有下一次切换）。
+
+`time_bank` 必须在 `release_user_process` 之前读：reap 会把 task 节点从池里摘掉。
+
+4 × 20 ms 睡眠应当落在 80–95 ms：如果 `nanosleep` 退化成 no-op，`after_us`
+会掉到个位数毫秒、`sleep=` 桶也不会出现，即使 `exit=7` 也能判出来。
+TCG 因 20 ms tick 粒度实测 `after_us≈90.8 ms`（`sleep=80342us/4`），
+KVM 实测 `after_us≈80.6 ms`（`sleep=80029us/4`）。
 
 判绿：
 
 - `status=OK failed=0 unknown=0 parse_err=0`；
 - `exit=7` 且 `after_us >= 70000`；
+- `time_bank` 出现 `sleep=80xxxus/4`；
 - `delta=0`（FPA 回基线，说明 4 次睡眠没有泄漏任何页）；
 - 无 `USER-FAULT` / `PANIC`。
 
@@ -114,8 +130,8 @@ set_ready + 入队）因此只有一份实现，不在 `syscall.cpp` 复制。
 
 ## 5. 已知缺口
 
-1. **用户态没有时钟调用**，所以「睡满」只能由内核侧 `after_us` 佐证，用户程序
-   无法自证；`clock_gettime`（class 0）是下一步的自然补充。
+1. **用户态没有时钟调用**，所以「睡满」只能由内核侧的 `after_us` / `time_bank`
+   佐证，用户程序无法自证；`clock_gettime`（class 0）是下一步的自然补充。
 2. **`pr_notice` 的睡眠日志只进 ring，不上串口**（runtime printk 绑死 ring sink），
    所以串口证据走 `uexec` 的 `out`，不是 `[usys] nanosleep` 行。
 3. `ns == 0` 走一次完整 blocked→唤醒，比 Linux 的「立即返回」多一个 tick 量级

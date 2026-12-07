@@ -621,6 +621,57 @@ void build_task_name(const char* path, char* out, uint32_t cap)
     out[n] = '\0';
 }
 
+const char* task_event_name(uint8_t e)
+{
+    switch (e) {
+    case task::event_type_t::init:        return "init";
+    case task::event_type_t::run_kthread: return "run_kthread";
+    case task::event_type_t::run_uthread: return "run_uthread";
+    case task::event_type_t::run_vCPU:    return "run_vCPU";
+    case task::event_type_t::offline:     return "offline";
+    case task::event_type_t::sleep:       return "sleep";
+    case task::event_type_t::wait_io:     return "wait_io";
+    case task::event_type_t::wait_other:  return "wait_other";
+    case task::event_type_t::wait_mutex:  return "wait_mutex";
+    default:                              return "?";
+    }
+}
+
+/* 收尸前打印 task 时间桶：用户程序「跑了多久、睡了几次、各占多少」。
+ * 必须在 release_user_process 之前调用 —— 之后 task 节点就没了。
+ * 当前事件那段尚未结算（task_event_shift 在切换点才结算），以 cur= 单列。 */
+void print_task_time_bank(exec_log_slice& out, uint64_t tid)
+{
+    task_time_bank_t bank{};
+    KURD_t bk = task_pool::time_bank(tid, &bank);
+    if (error_kurd(bk)) {
+        out.print(klog::level::WARNING,
+                  "[uexec] time_bank unavailable tid=%llu raw=0x%llx\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(kurd_get_raw(bk)));
+        return;
+    }
+
+    char buf[256];
+    uint32_t n = 0;
+    buf[0] = '\0';
+    for (uint32_t i = 0; i < (uint32_t)task::event_type_COUNT; ++i) {
+        if (bank.time_us[i] == 0 && bank.counters[i] == 0) continue;
+        if (n + 1 >= sizeof(buf)) break;
+        n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n),
+                             " %s=%lluus/%llu",
+                             task_event_name((uint8_t)i),
+                             static_cast<unsigned long long>(bank.time_us[i]),
+                             static_cast<unsigned long long>(bank.counters[i]));
+    }
+
+    out.print(klog::level::NOTICE,
+              "[uexec] time_bank tid=%llu%s cur=%s+%lluus\n",
+              static_cast<unsigned long long>(tid), buf,
+              task_event_name(bank.current_event),
+              static_cast<unsigned long long>(bank.current_elapsed_us));
+}
+
 }  // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -860,6 +911,10 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
                   static_cast<unsigned long long>(tid),
                   static_cast<unsigned long long>(code),
                   static_cast<unsigned long long>(after_us));
+
+        /* 运行凭证：run_uthread / sleep / offline 的累计时长与切换次数。
+         * 必须在 reap 之前读，reap 会把 task 节点从池里摘掉。 */
+        print_task_time_bank(out, tid);
 
         ckurd raw = release_user_process(tid);
         KURD_t rk = raw_analyze(raw);
