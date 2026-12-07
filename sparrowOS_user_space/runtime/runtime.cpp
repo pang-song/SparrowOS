@@ -121,6 +121,11 @@ extern "C" long user_munmap(void* addr, unsigned long length)
     return syscall6(UABI_SYS_MUNMAP, (u64)addr, (u64)length, 0, 0, 0, 0);
 }
 
+extern "C" long user_nanosleep(unsigned long ns)
+{
+    return syscall6(UABI_SYS_NANOSLEEP, (u64)ns, 0, 0, 0, 0, 0);
+}
+
 extern "C" [[noreturn]] void user_exit(int status)
 {
     (void)syscall6(UABI_SYS_EXIT, (u64)(long)status, 0, 0, 0, 0, 0);

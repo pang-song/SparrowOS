@@ -1,0 +1,18 @@
+# user_0_0_1.txt —— v0.0.0.1 nanosleep 恢复路径验收脚本
+#
+# 一条命令：把 initramfs 里的 /tests/nanosleep 作为 ring-3 用户进程启动，
+# 观察窗口上限 400 ms（进程提前退出就立刻收尸），
+# 程序内部做 3 次 20 ms nanosleep（外加 1 次钉寄存器的睡眠），每次醒来校验：
+#   · 返回值 0；
+#   · mmap 匿名页 pattern 未丢；
+#   · 钉死的 GPR 哨兵逐位一致（内联汇编版）。
+#
+# 判绿（见 Docs/SparrowOS_user_call/nanosleep_v0.0.0.1_draft.md §4）：
+#   · 串口出现 4 条 `[usys] nanosleep ... -> block`；
+#   · `[uexec] tid=8 state=zombie exit=7`；
+#   · `[uexec] reaped tid=8 exit=7 ... delta=0`；
+#   · `##SCRIPT_DONE## ... status=OK failed=0`。
+#
+# 语法限制（SCRIPT 前端，Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §4.1）：
+# 一行一条命令、行首 '#' 整行注释；不支持变量/分支/引号/续行/行尾注释。
+uexec /tests/nanosleep 400000

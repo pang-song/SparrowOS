@@ -18,6 +18,7 @@
 /* 用户侧命名别名（保持既有测试程序可读；值全部来自 usercall_abi.h）。 */
 inline constexpr uint64_t UABI_SYS_MMAP   = SPARROW_RAX_MMAP;
 inline constexpr uint64_t UABI_SYS_MUNMAP = SPARROW_RAX_MUNMAP;
+inline constexpr uint64_t UABI_SYS_NANOSLEEP = SPARROW_RAX_NANOSLEEP;
 inline constexpr uint64_t UABI_SYS_EXIT   = SPARROW_RAX_EXIT;
 
 inline constexpr uint64_t UABI_PROT_NONE  = USER_PROT_NONE;
@@ -42,6 +43,11 @@ void user_main();
 long user_mmap(void* addr, unsigned long length, unsigned long prot,
                unsigned long flags, long fd, unsigned long offset);
 long user_munmap(void* addr, unsigned long length);
+
+/* v0.0.0.1：相对纳秒睡眠（class 2 BLOCK）。rdi 直接传纳秒标量，不传
+ * timespec 指针（见 Docs/SparrowOS_user_call/nanosleep_v0.0.0.1_draft.md）。
+ * 返回 0 = 睡满醒来；负 = -errno（当前只有超上限的 -EINVAL）。 */
+long user_nanosleep(unsigned long ns);
 
 /* 永不返回：内核把 rdi 记成退出码，任务进 zombie 等收尸。 */
 [[noreturn]] void user_exit(int status);

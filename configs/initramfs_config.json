@@ -121,8 +121,16 @@
       "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/uhello"
     },
     {
+      "dest_path": "/tests/nanosleep",
+      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/nanosleep"
+    },
+    {
       "dest_path": "/scripts/user_0_0_0.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_0.txt"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_1.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_1.txt"
     }
   ]
 }
