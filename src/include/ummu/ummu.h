@@ -36,9 +36,10 @@
  *                operator new / kalloc，但取锁必须用 irq-save guard（先关中断
  *                再上锁），否则 __wrapped_heap_alloc 的 interrupt_guard 会把中断
  *                开回来、表锁还握着。
- *   · intervals —— 侵入式 RBTreeIntrusive：ummu_interval_t 含不可拷贝的
- *                ListIntrusive bindings，拥有式树按值存 T 编不过；且区间地址
- *                必须稳定（proxy_node_t::owner_interval 回指）。
+ *   · intervals —— 拥有式 RBTree<ummu_interval_t*>：树逐次分配节点（逐节点
+ *                分配）；树只存 interval 指针，interval 对象本身堆分配
+ *                （kpoolmemmgr）。所以 ummu_interval_t 不内嵌树节点，也不要求
+ *                可拷贝（其 bindings 是不可拷贝的侵入链表）。
  *   · bindings / rmap —— 侵入式 ListIntrusive：proxy_node_t 在锁外分配好后，
  *                锁内只做 link/unlink。
  *   · proxy —— 全局**固定槽池**（proxy_pool_t：位图 + 空闲链 + generation +
