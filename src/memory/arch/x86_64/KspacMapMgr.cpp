@@ -880,20 +880,27 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
         return first_alloc;
     }
     
-    kspace_vm_table_t::Node* backnode=minnode;
-    kspace_vm_table_t::Node* front_node=successor(minnode);
-    do{
-      vaddr_t gap_start=base_addr_modifier(backnode->data.core_map.vbase() + backnode->data.core_map.byte_cnt());
-      vaddr_t gap_end=front_node->data.core_map.vbase();
-        if(gap_end>gap_start&&(gap_end-gap_start)>=size){
-            this->last_alloc_end=gap_start+size;  // 更新缓存
-
+    /* 空隙扫描：只在【相邻两节点之间】找洞，从 minnode 一路走到最右节点。
+     *
+     * 旧实现是 do/while (front_node != maxnode)，两处必崩：
+     *   · 单节点树 → successor(min) == nullptr，首轮就 front_node->data 解引用；
+     *   · 多节点树 → 遍历到 maxnode 的那轮之后 front_node 变 nullptr，
+     *     条件 nullptr != maxnode 仍成立，下一轮继续解引用 nullptr。
+     * 现在以「后继为空」为终止条件：边界就是树的终点，不再假设 maxnode 一定
+     * 会被 successor 命中。maxnode 之后的空间由上面的 upper 分支负责，这里不重复。 */
+    KspaceNode* backnode = minnode;
+    KspaceNode* front_node = successor(minnode);
+    while (front_node != nullptr) {
+        vaddr_t gap_start = base_addr_modifier(backnode->data.core_map.vbase()
+                                               + backnode->data.core_map.byte_cnt());
+        vaddr_t gap_end = front_node->data.core_map.vbase();
+        if (gap_end > gap_start && (gap_end - gap_start) >= size) {
+            this->last_alloc_end = gap_start + size;  // 更新缓存
             return gap_start;
         }
-        backnode=front_node;
-        front_node=successor(front_node);
-    }while(front_node!=maxnode);
-    
+        backnode = front_node;
+        front_node = successor(front_node);
+    }
 
     return 0;  // 未找到足够的连续空间
 }
