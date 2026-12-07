@@ -125,12 +125,28 @@
       "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/nanosleep"
     },
     {
+      "dest_path": "/tests/ufault_pf",
+      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_pf"
+    },
+    {
+      "dest_path": "/tests/ufault_ud",
+      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_ud"
+    },
+    {
+      "dest_path": "/tests/ufault_de",
+      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_de"
+    },
+    {
       "dest_path": "/scripts/user_0_0_0.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_0.txt"
     },
     {
       "dest_path": "/scripts/user_0_0_1.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_1.txt"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_2.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_2.txt"
     }
   ]
 }

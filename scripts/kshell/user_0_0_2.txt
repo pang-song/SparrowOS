@@ -1,0 +1,21 @@
+# user_0_0_2.txt —— v0.0.0.2 用户态异常斩杀验收脚本
+#
+# 先清零每 CPU 异常计数，再依次跑三个 ring3 异常程序：
+#   ufault_pf → #PF(14)  写未映射用户地址
+#   ufault_ud → #UD(6)   ud2
+#   ufault_de → #DE(0)   div 0
+# 每次 uexec 都应观察到 zombie、收尸成功，串口打印 termination kind=fault；
+# 最后 excstat 用计数器证明「异常确实发生过」，而不是只看日志。
+#
+# 判绿（见 Docs/SparrowOS_user_call/user_fault_kill_v0.0.0.2_draft.md §4）：
+#   · 3 条 `termination ... kind=fault`，vec 分别为 14 / 6 / 0；
+#   · 3 条 `reaped ... delta=0`；
+#   · excstat 里对应向量 user 计数 = 1（计数器独立于日志）；
+#   · 全程无 PANIC，脚本 status=OK failed=0。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释。
+excstat reset
+uexec /tests/ufault_pf 200000
+uexec /tests/ufault_ud 200000
+uexec /tests/ufault_de 200000
+excstat

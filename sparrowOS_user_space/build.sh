@@ -94,6 +94,7 @@ check_elf() {
 
         fsv=$((filesz)); msz=$((memsz)); vav=$((va)); alv=$((align))
         (( msz >= fsv )) || note "MemSiz=$memsz < FileSiz=$filesz"
+        (( msz > 0 ))   || note "MemSiz == 0 (loader rejects empty PT_LOAD)"
         (( alv == 4096 )) || note "p_align=$align != 0x1000"
 
         if (( vav < prev_end )); then
@@ -127,6 +128,7 @@ check_elf() {
 build_one() {
     local name=$1
     local src=$2
+    shift 2
     local elf="$out_dir/$name"
 
     echo "== build: $elf"
@@ -145,6 +147,7 @@ build_one() {
         -I "$here/include" \
         -I "$repo/src/include" \
         -T "$here/link/user.ld" \
+        "$@" \
         "$src" "$here/runtime/runtime.cpp" \
         -lgcc \
         -o "$elf"
@@ -155,6 +158,10 @@ build_one() {
 
 build_one uhello     "$here/apps/uhello/uhello.cpp"
 build_one nanosleep  "$here/apps/nanosleep/nanosleep.cpp"
+# 同一份 ufault.cpp 编三个程序，各触发一种 ring3 异常（#PF / #UD / #DE）。
+build_one ufault_pf  "$here/apps/ufault/ufault.cpp" -DUF_KIND=1
+build_one ufault_ud  "$here/apps/ufault/ufault.cpp" -DUF_KIND=2
+build_one ufault_de  "$here/apps/ufault/ufault.cpp" -DUF_KIND=3
 
 echo "== result"
 echo "all apps: strict ELF ABI OK -> $out_dir"
