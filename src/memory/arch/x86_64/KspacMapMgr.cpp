@@ -58,41 +58,6 @@ constexpr uint32_t _4KB_SIZE=0x1000;
 constexpr uint32_t _2MB_SIZE=0x200000;
 kspace_vm_table_t::kspace_vm_table_t() = default;
 
-void kspace_vm_table_t::all_node_print()
-{
-    /* 调试专用（kernel 内无调用点，仅宿主测试用）。
-     * 取锁规矩与其它成员一致：先关中断再上锁，否则 IF=1 窗口里同核中断若也
-     * 增删此树，会在 lock 上自旋等自己。锁内 pr_info 是已知的延迟成本
-     * （printk 是栈缓冲、无堆分配，环锁是叶锁，不会死锁），路径不热，不拆。 */
-    spinlock_interrupt_about_guard g(lock);
-    pr_info("[KSPACE_VM_TABLE] inorder traversal:\n");
-    auto inorder = [&](auto&& self, Node* n) -> void {
-        if (!n) return;
-        self(self, n->left);
-        const kernel_vm_desc& d = n->data;
-        vaddr_t d_start = d.core_map.vbase();
-        vaddr_t d_end   = d_start + d.core_map.byte_cnt();
-        pr_info("  node: start=0x%llx, end=0x%llx, phys=0x%llx, name=%s, "
-                "palloc=%u, committed=%u, "
-                "access(k=%u, w=%u, r=%u, x=%u, g=%u, cache=%u), color=%s\n",
-                (unsigned long long)d_start,
-                (unsigned long long)d_end,
-                (unsigned long long)d.core_map.pbase(),
-                d.interval_name ? d.interval_name : "-",
-                static_cast<uint32_t>(d.is_pinterval_alloced),
-                static_cast<uint32_t>(d.committed_full),
-                static_cast<uint32_t>(d.core_map.access.is_kernel),
-                static_cast<uint32_t>(d.core_map.access.is_writeable),
-                static_cast<uint32_t>(d.core_map.access.is_readable),
-                static_cast<uint32_t>(d.core_map.access.is_executable),
-                static_cast<uint32_t>(d.core_map.access.is_global),
-                static_cast<uint32_t>(d.core_map.access.cache_strategy),
-                (n->is_red ? "R" : "B"));
-        self(self, n->right);
-    };
-    inorder(inorder, root);
-}
-
 namespace {
     using KspaceNode = kspace_vm_table_t::Node;
 
@@ -124,6 +89,85 @@ namespace {
             p = p->parent;
         }
         return p;
+    }
+
+    /* 首个 start > after_start 的节点（BST 下降；与 snapshot_after 同一前进规则）。 */
+    KspaceNode* first_node_after(KspaceNode* root, vaddr_t after_start)
+    {
+        KspaceNode* found = nullptr;
+        for (KspaceNode* n = root; n; ) {
+            if (n->data.core_map.vbase() > after_start) { found = n; n = n->left; }
+            else                                        { n = n->right; }
+        }
+        return found;
+    }
+}
+
+void kspace_vm_table_t::all_node_print()
+{
+    /* 调试打印：锁内只做拷贝，pr_info 全部搬到锁外。
+     *
+     * 为什么必须搬：本表在 IF=0 的按需映射路径也会被增删，锁内 printk 既拉长
+     * 临界区，又把「表锁 → 环锁」这条边塞进调试路径。区间名一并拷进栈上小批，
+     * 否则解锁后 interval_name 可能指向已被 erase 释放的节点 —— 悬空读。
+     *
+     * 分批不变量：每批按 start 升序，下一批断点 = 上一批最后一条的 vbase
+     * （严格 >，与 snapshot_after 同一套规则）；并发增删可能漏掉 start 已越过
+     * 断点的新节点，调试视图可接受。名字超过 39 字节截断（调试够用）。 */
+    struct row_t {
+        kernel_vm_desc desc;
+        bool           is_red;
+        char           name[40];
+    };
+    constexpr uint32_t kBatch = 8;
+    row_t rows[kBatch];
+
+    pr_info("[KSPACE_VM_TABLE] inorder traversal:\n");
+
+    vaddr_t after_start = 0;
+    bool first = true;
+    for (;;) {
+        uint32_t n = 0;
+        {
+            spinlock_interrupt_about_guard g(lock);
+            Node* cur = first ? subtree_min(root)
+                              : first_node_after(root, after_start);
+            for (; cur && n < kBatch; cur = successor(cur)) {
+                row_t& r = rows[n++];
+                r.desc   = cur->data;          // 值拷贝（含 interval_name 指针，下面另存名）
+                r.is_red = cur->is_red;
+                uint32_t k = 0;
+                if (cur->data.interval_name) {
+                    for (; cur->data.interval_name[k] && k + 1 < sizeof r.name; ++k)
+                        r.name[k] = cur->data.interval_name[k];
+                }
+                r.name[k] = '\0';
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            const kernel_vm_desc& d = rows[i].desc;
+            vaddr_t d_start = d.core_map.vbase();
+            vaddr_t d_end   = d_start + d.core_map.byte_cnt();
+            pr_info("  node: start=0x%llx, end=0x%llx, phys=0x%llx, name=%s, "
+                    "palloc=%u, committed=%u, "
+                    "access(k=%u, w=%u, r=%u, x=%u, g=%u, cache=%u), color=%s\n",
+                    (unsigned long long)d_start,
+                    (unsigned long long)d_end,
+                    (unsigned long long)d.core_map.pbase(),
+                    rows[i].name[0] ? rows[i].name : "-",
+                    static_cast<uint32_t>(d.is_pinterval_alloced),
+                    static_cast<uint32_t>(d.committed_full),
+                    static_cast<uint32_t>(d.core_map.access.is_kernel),
+                    static_cast<uint32_t>(d.core_map.access.is_writeable),
+                    static_cast<uint32_t>(d.core_map.access.is_readable),
+                    static_cast<uint32_t>(d.core_map.access.is_executable),
+                    static_cast<uint32_t>(d.core_map.access.is_global),
+                    static_cast<uint32_t>(d.core_map.access.cache_strategy),
+                    rows[i].is_red ? "R" : "B");
+        }
+        if (n < kBatch) break;
+        after_start = rows[n - 1].desc.core_map.vbase();
+        first = false;
     }
 }
 
