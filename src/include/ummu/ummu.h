@@ -1,0 +1,101 @@
+#pragma once
+
+/* ════════════════════════════════════════════════════════════════════════
+ * ummu/ummu.h — 用户态 MMU 元数据层（伞头；草案，非契约）
+ *
+ * 定位：UMMU 只做「元数据层」——VMA / 映射对象 / 页记录。
+ *       页表的物理机制（写 PTE、TLB bitmap、shootdown）仍归 AddressSpace，
+ *       这里只持有 AddressSpace* ，不重造第二套页表。
+ *
+ * 三层对象：
+ *   process_vm_table    每进程 VMA 表（等价于 mmap_lock 的粒度）
+ *     └ ummu_interval_t 一段连续虚拟区间 [vbase, vend)
+ *          └ proxy_node_t  绑定：虚拟子窗 → mem_access_proxy_t
+ *   mem_access_proxy_t  映射对象（≈ vm_object / address_space）
+ *     ├ pages           窗口内页记录（in_window_chunk，按 in_window_off）
+ *     └ rmap            反查：谁绑定了我（proxy_node_t 反向链）
+ *
+ * 文件划分（按语义）：
+ *   chunk.h              in_window_chunk / ummu_chunk_state_t
+ *   proxy.h              proxy_node_t（绑定）+ mem_access_proxy_t（映射对象）
+ *   proxy_pool.h         proxy 全局固定槽池
+ *   interval.h           ummu_interval_t（VMA）
+ *   process_vm_table.h   每进程 VMA 表 + vaddr 查找
+ *   ummu.h（本文件）      伞头 + 架构/纪律说明
+ *
+ * 【不变量】(proxy 中心模型的根)
+ *   稳定时刻，一张物理页只被一个 in_window_chunk 拥有；
+ *   共享 = 多个 proxy_node_t 绑定同一个 proxy，而不是多个 chunk 指向同一 paddr。
+ *   依附结论：rmap 的虚拟侧 = 遍历 proxy.rmap；无需全局 mem_map。
+ *
+ * 【容器选择】
+ *   · pages  —— 拥有式 RBTree<in_window_chunk>：节点由树在 proxy.lock 临界区内
+ *                new/delete，chunk 是**堆对象**（不是嵌在别处的 POD）。
+ *                依据 Docs/LockDiscipline.md §3.4.1「受控例外」：红黑树 insert
+ *                的旋转与节点分配必须原子，允许在**已关中断**的自旋锁临界区内
+ *                operator new / kalloc，但取锁必须用 irq-save guard（先关中断
+ *                再上锁），否则 __wrapped_heap_alloc 的 interrupt_guard 会把中断
+ *                开回来、表锁还握着。
+ *   · intervals —— 侵入式 RBTreeIntrusive：ummu_interval_t 含不可拷贝的
+ *                ListIntrusive bindings，拥有式树按值存 T 编不过；且区间地址
+ *                必须稳定（proxy_node_t::owner_interval 回指）。
+ *   · bindings / rmap —— 侵入式 ListIntrusive：proxy_node_t 在锁外分配好后，
+ *                锁内只做 link/unlink。
+ *   · proxy —— 全局**固定槽池**（proxy_pool_t：位图 + 空闲链 + generation +
+ *                used-list）。共享性高、kswapd 需要全局遍历，所以不做逐个 new，
+ *                也不在运行时 realloc 搬移。容量先固定上限
+ *                （UMMU_PROXY_POOL_CAPACITY），FPA exact 一次性分配。
+ *   · interval —— 堆分配（kpoolmemmgr）：per-process、无共享、无全局遍历；
+ *                插入 process_vm_table 前 placement new，释放前先从 intervals
+ *                树摘除并清空 bindings。
+ *
+ *   ⚠️ §3.4.1 条件 5：ISR / NMI / **fault 处理体**内一律禁止分配。所以 pages
+ *   的 insert 若落在 #PF 处理体内，与条件 5 冲突；这要求缺页路径把「建 chunk +
+ *   挂树」挪到可分配上下文（或先标记 FAULTING、由线程补建），不要在原始 #PF
+ *   栈上直接 new。
+ *
+ * 【锁序】（宪法 §3.3 + LockDiscipline §3.4.1；落地时同步 Docs/LockDiscipline.md）
+ *   process_vm_table.lock  >  mem_access_proxy_t.lock
+ *   取 proxy.lock 必须用 spinlock_interrupt_about_guard（先关中断再上锁）——
+ *   pages.insert 会在临界区内 new，必须满足 §3.4.1 条件 1「入口 IF 已为 0」。
+ *   反查必须两段式：
+ *     持 proxy.lock 收集 (AddressSpace*, vaddr) → 放锁 → 逐 AS 持锁刷 TLB。
+ *   禁止在持 proxy.lock 时去拿 AS.lock（逆序死锁）。
+ *
+ * 【构造纪律】宪法 §3.4：mem_access_proxy_t / process_vm_table / ummu_interval_t
+ *   都含非平凡成员（RBTreeIntrusive / ListIntrusive）。落在 FPA 页、BSS、原始内存
+ *   上时必须 placement new（`new (p) T()`），禁止 ksetmem/memset 清零。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+#include "ummu/chunk.h"
+#include "ummu/proxy.h"
+#include "ummu/proxy_pool.h"
+#include "ummu/interval.h"
+#include "ummu/process_vm_table.h"
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 设计约束 / 待拍板（与 git log 同步，不在此复述完整推理）
+ *
+ * 1. rmap 两段式：proxy.rmap 只解「虚拟侧反查」。刷 TLB 必须
+ *      持 proxy.lock 收集 → 放锁 → 逐 AddressSpace 持锁 invalidate，
+ *    否则与 process_vm_table.lock 逆序。
+ *
+ * 2. COW / fork 的共享页（必须为多进程准备好，但操作可推迟到 E2）：
+ *    本文件按「一页一 owner」建模。fork 时父子共享同一 proxy（refcount++），
+ *    写缺页再决定：
+ *      A. 页粒度 clone-proxy：把该页抽成私有 anon proxy，重绑子区间；
+ *      B. 薄共享页身份：chunk.real_address 升级为 shared_page_t*（refcount +
+ *         chunk 链），按需创建、refcount→0 销毁——它不是全局 mem_map。
+ *    二选一未定；选 B 时只改 chunk 的 real_address 形状，proxy.rmap 不变。
+ *
+ * 3. paddr → owner（按 paddr 反查）**只有两类路径需要**：
+ *      · RAS：MCE / hwpoison（事件只给 paddr）；
+ *      · DMA / pin / IOMMU / hotplug / compaction（设备或硬件按物理地址发起）。
+ *    缺页 / COW / munmap / 对象驱动回收 / swap 都走 vaddr→proxy→chunk 或
+ *    chunk→proxy，**不需要** paddr→owner。因此 BAR 仅做寄存器 peek/poke
+ *    （无 DMA）时零负担；一旦让设备对用户页 DMA，才引入「只覆盖 pinned 页」
+ *    的小索引（chunk.pin_count 即钩子），不要复活全局 mem_map。
+ *
+ * 4. pin 语义：pin_count > 0 的页不许迁移/回收/换出；fork-COW 遇到可能被
+ *    DMA pin 的匿名页必须立即复制（Linux 同款判据：maybe_dma_pinned）。
+ * ════════════════════════════════════════════════════════════════════════ */

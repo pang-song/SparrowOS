@@ -1,0 +1,88 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * ummu/proxy.h — 映射对象（mem_access_proxy_t）与绑定节点（proxy_node_t）
+ *
+ * proxy ≈ vm_object / address_space，是「共享与记账的单位」；
+ * proxy_node_t 是「虚拟子窗 → proxy」的一次绑定，双归属：
+ *   · interval 的有序链 by_vma  （前向：vaddr → 绑定，按 vbase 升序）
+ *   · proxy 的反查链 by_proxy   （反向：proxy → 所有绑定，无序）
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include <lib/Ktemplats.h>
+#include <util/lock.h>
+
+#include "ummu/chunk.h"
+
+struct ummu_interval_t;     /* interval.h */
+struct mem_access_proxy_t;
+struct Inode_t;             /* 占位：VFS 落地时接真身 */
+
+inline constexpr uint32_t UMMU_PROXY_SLOT_NONE = 0xFFFFFFFFu;
+
+/* ── 绑定节点 ──
+ * 必须逐个分配（kpoolmemmgr），**绝不能放进可扩容数组**——扩容搬移会让两条
+ * 侵入链的指针全部悬空。 */
+struct proxy_node_t {
+    uint64_t vbase = 0;                 /* 该 proxy 窗口在 interval 里的落点 */
+    uint64_t proxy_off = 0;             /* 从 proxy 窗口哪个偏移起映射（v0 恒 0） */
+    mem_access_proxy_t* proxy = nullptr;
+    ummu_interval_t* owner_interval = nullptr;    /* 回指 → process_vm_table → AddressSpace */
+    Ktemplats::ListIntrusiveNode by_vma{};        /* 值初始化：linked=false */
+    Ktemplats::ListIntrusiveNode by_proxy{};
+};
+
+struct proxy_node_vma_hooks {
+    static Ktemplats::ListIntrusiveNode& node(proxy_node_t& n) { return n.by_vma; }
+    static proxy_node_t& owner(Ktemplats::ListIntrusiveNode& x) {
+        return *reinterpret_cast<proxy_node_t*>(
+            reinterpret_cast<char*>(&x) - offsetof(proxy_node_t, by_vma));
+    }
+};
+struct proxy_node_rmap_hooks {
+    static Ktemplats::ListIntrusiveNode& node(proxy_node_t& n) { return n.by_proxy; }
+    static proxy_node_t& owner(Ktemplats::ListIntrusiveNode& x) {
+        return *reinterpret_cast<proxy_node_t*>(
+            reinterpret_cast<char*>(&x) - offsetof(proxy_node_t, by_proxy));
+    }
+};
+
+inline int proxy_node_vbase_cmp(const proxy_node_t& a, const proxy_node_t& b)
+{
+    if (a.vbase < b.vbase) return -1;
+    if (a.vbase > b.vbase) return 1;
+    return 0;
+}
+
+using proxy_binding_list_t = Ktemplats::ListIntrusive<proxy_node_t, proxy_node_vma_hooks>;
+using proxy_rmap_list_t    = Ktemplats::ListIntrusive<proxy_node_t, proxy_node_rmap_hooks>;
+
+/* ── 映射对象 ── */
+enum ummu_proxy_flag_t : uint64_t {
+    UMMU_PROXY_ANON   = 1ull << 0,   /* 匿名内存（无 inode） */
+    UMMU_PROXY_FILE   = 1ull << 1,   /* 文件背衬（source_inode 有效） */
+    UMMU_PROXY_SHARED = 1ull << 2,   /* MAP_SHARED：多绑定共享同一 paddr */
+};
+
+struct mem_access_proxy_t {
+    uint64_t flags = 0;            /* ummu_proxy_flag_t */
+    uint64_t refcount = 0;         /* 绑定/快照持有数；增减走 proxy_pool_t 的 ref 助手（pool lock 保护） */
+    uint64_t window_size = 0;      /* 窗口字节长度 */
+    Inode_t* source_inode = nullptr;   /* 匿名 = nullptr */
+    uint64_t in_inode_base = 0;    /* 文件窗口在 inode 内的字节偏移 */
+    uint32_t slot_index = UMMU_PROXY_SLOT_NONE;  /* 所属全局槽池下标 */
+
+    /* 注意：RBTree 无析构函数，proxy 回收前必须显式 pages.clear()，否则节点泄漏。
+     * pages 节点在 proxy.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
+    Ktemplats::RBTree<in_window_chunk, in_window_chunk_cmp> pages;  /* 拥有式：节点堆分配 */
+    proxy_rmap_list_t rmap;    /* 反查链：谁绑定了我 */
+
+    spinlock_cpp_t lock;   /* 保护 pages / rmap / window_size（util/lock.h，全局命名空间） */
+
+    mem_access_proxy_t() = default;
+    mem_access_proxy_t(const mem_access_proxy_t&) = delete;
+    mem_access_proxy_t& operator=(const mem_access_proxy_t&) = delete;
+};
