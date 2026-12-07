@@ -213,98 +213,107 @@ void destroy_mmap_interval(process* p, ummu_interval_t* iv)
  * 失败 = 全有或全无：
  *   · VA 先占住（vm 写锁内 alloc + insert），防并发重复分配；
  *   · proxy 建立/绑定/逐页映射任一步失败 → 撤 PTE、出表、teardown（还页）。
+ *
+ * 2026-12-08 拆分：参数校验 / VA 占位 / 安装三段独立，do_mmap 只做编排。
  * ════════════════════════════════════════════════════════════════════════ */
-int64_t do_mmap(process* p, x64_standard_context_v2* frame)
-{
-    const uint64_t addr   = frame->rdi;   // 提示地址；v0.0.0 不做 MAP_FIXED
-    const uint64_t length = frame->rsi;
-    const uint64_t prot   = frame->rdx;
-    const uint64_t flags  = frame->rcx;
-    const uint64_t fd     = frame->r8;
-    const uint64_t offset = frame->r9;
 
-    /* ── 1. 参数校验（errno 表见 mmap_munmap_exit_v0.0.0_draft.md §2.3）── */
-    if (length == 0) {
+struct mmap_args {
+    uint64_t addr, length, prot, flags, fd, offset;
+};
+
+struct mmap_plan {
+    uint64_t npages = 0;
+    uint64_t bytes  = 0;
+    pgaccess prot{};
+};
+
+/* 参数校验（errno 表见 mmap_munmap_exit_v0.0.0_draft.md §2.3）。
+ * 成功返回 0 并填 plan；失败返回负 errno。 */
+int64_t mmap_check(const mmap_args& a, mmap_plan* plan)
+{
+    if (a.length == 0) {
         pr_warn("[usys] mmap: length==0 -> EINVAL\n");
         return -EINVAL_V;
     }
-    if (length > UINT64_MAX - PAGE_MASK_4K) {
+    if (a.length > UINT64_MAX - PAGE_MASK_4K) {
         pr_warn("[usys] mmap: length overflow -> ENOMEM\n");
         return -ENOMEM_V;
     }
-    const uint64_t npages = (length + PAGE_MASK_4K) >> 12;
+    const uint64_t npages = (a.length + PAGE_MASK_4K) >> 12;
     if (npages == 0 || npages > (UINT64_MAX >> 12)) {
         pr_warn("[usys] mmap: page count overflow -> ENOMEM\n");
         return -ENOMEM_V;
     }
     const uint64_t bytes = npages << 12;
 
-    if (prot & ~(USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC)) {
+    if (a.prot & ~(USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC)) {
         pr_warn("[usys] mmap: bad prot=0x%llx -> EINVAL\n",
-                (unsigned long long)prot);
+                (unsigned long long)a.prot);
         return -EINVAL_V;
     }
     const uint64_t known_flags = USER_MAP_SHARED | USER_MAP_PRIVATE |
                                  USER_MAP_FIXED  | USER_MAP_ANONYMOUS;
-    if (flags & ~known_flags) {
+    if (a.flags & ~known_flags) {
         pr_warn("[usys] mmap: unknown flags=0x%llx -> EINVAL\n",
-                (unsigned long long)flags);
+                (unsigned long long)a.flags);
         return -EINVAL_V;
     }
-    if ((flags & USER_MAP_ANONYMOUS) == 0) {
+    if ((a.flags & USER_MAP_ANONYMOUS) == 0) {
         pr_warn("[usys] mmap: no MAP_ANONYMOUS -> EINVAL\n");
         return -EINVAL_V;
     }
-    const bool want_private = (flags & USER_MAP_PRIVATE) != 0;
-    const bool want_shared  = (flags & USER_MAP_SHARED)  != 0;
+    const bool want_private = (a.flags & USER_MAP_PRIVATE) != 0;
+    const bool want_shared  = (a.flags & USER_MAP_SHARED)  != 0;
     if (want_private == want_shared) {   // 两者都有 / 都没有
         pr_warn("[usys] mmap: bad PRIVATE/SHARED flags=0x%llx -> EINVAL\n",
-                (unsigned long long)flags);
+                (unsigned long long)a.flags);
         return -EINVAL_V;
     }
     if (want_shared) {
         pr_warn("[usys] mmap: MAP_SHARED unsupported in v0.0.0 -> EOPNOTSUPP\n");
         return -EOPNOTSUPP_V;
     }
-    if (flags & USER_MAP_FIXED) {
+    if (a.flags & USER_MAP_FIXED) {
         pr_warn("[usys] mmap: MAP_FIXED unsupported in v0.0.0 -> EOPNOTSUPP\n");
         return -EOPNOTSUPP_V;
     }
-    if ((int64_t)fd != -1 || offset != 0) {
+    if ((int64_t)a.fd != -1 || a.offset != 0) {
         pr_warn("[usys] mmap: fd=%lld offset=0x%llx -> EINVAL\n",
-                (long long)(int64_t)fd, (unsigned long long)offset);
+                (long long)(int64_t)a.fd, (unsigned long long)a.offset);
         return -EINVAL_V;
     }
-    if (addr != 0) {
-        if (addr & PAGE_MASK_4K) {
+    if (a.addr != 0) {
+        if (a.addr & PAGE_MASK_4K) {
             pr_warn("[usys] mmap: unaligned hint addr=0x%llx -> EINVAL\n",
-                    (unsigned long long)addr);
+                    (unsigned long long)a.addr);
             return -EINVAL_V;
         }
-        if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr) {
+        if (a.addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - a.addr) {
             pr_warn("[usys] mmap: hint addr crosses user half -> ENOMEM\n");
             return -ENOMEM_V;
         }
     }
 
-    if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
-        pr_err("[usys] mmap: process has no vm/as\n");
-        return -ENOMEM_V;
-    }
+    plan->npages = npages;
+    plan->bytes  = bytes;
+    plan->prot   = prot_to_pgaccess(a.prot);
+    return 0;
+}
 
-    const pgaccess prot_user = prot_to_pgaccess(prot);
-
-    /* ── 2. VA 先占住：alloc + 建 interval + 插入，同一个 vm 写临界区 ──
-     * alloc_available_space 不自带锁，必须与 insert_interval 原子完成，
-     * 否则两次 mmap 会拿到同一段空洞。 */
+/* VA 先占住：alloc + 建 interval + 插入，同一个 vm 写临界区。
+ * alloc_available_space 不自带锁，必须与 insert_interval 原子完成，
+ * 否则两次 mmap 会拿到同一段空洞。 */
+int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
+                        vaddr_t* vbase_out, ummu_interval_t** iv_out)
+{
     vaddr_t vbase = 0;
     ummu_interval_t* iv = nullptr;
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
-        vbase = p->vm->alloc_available_space(bytes, PAGE_SIZE_4K);
+        vbase = p->vm->alloc_available_space(plan.bytes, PAGE_SIZE_4K);
         if (vbase != 0) {
             KURD_t ck{};
-            iv = ummu_interval_create(vbase, npages, prot_user, ck);
+            iv = ummu_interval_create(vbase, plan.npages, plan.prot, ck);
             if (iv != nullptr) {
                 iv->owner_slot = p->vm;
                 if (!p->vm->insert_interval(*iv)) {
@@ -316,27 +325,34 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
     }
     if (vbase == 0 || iv == nullptr) {
         pr_warn("[usys] mmap: no VA hole for %llu pages -> ENOMEM\n",
-                (unsigned long long)npages);
+                (unsigned long long)plan.npages);
         return -ENOMEM_V;
     }
+    *vbase_out = vbase;
+    *iv_out = iv;
+    return 0;
+}
 
-    /* ── 3. 物理页 + proxy（ummu_init 幂等：首次调用才建全局槽池）── */
+/* 物理页 + proxy + 绑定 + 逐页 PTE；任一步失败按全有或全无回滚。
+ * 成功返回 vbase（>=0），失败返回负 errno。 */
+int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
+                     const mmap_plan& plan)
+{
     KURD_t k{};
     if (error_kurd(ummu_init(k))) {
         pr_err("[usys] mmap: ummu_init failed -> ENOMEM\n");
         drop_interval(p, iv);
         return -ENOMEM_V;
     }
-    mem_access_proxy_t* proxy = ummu_proxy_anon_create(npages, k);
+    mem_access_proxy_t* proxy = ummu_proxy_anon_create(plan.npages, k);
     if (proxy == nullptr) {
         pr_warn("[usys] mmap: anon proxy alloc failed (%llu pages) -> ENOMEM\n",
-                (unsigned long long)npages);
+                (unsigned long long)plan.npages);
         drop_interval(p, iv);
         return -ENOMEM_V;
     }
 
-    /* ── 4. 绑定 + 逐页 PTE ── */
-    k = ummu_bind(iv, proxy, vbase, bytes, k);
+    k = ummu_bind(iv, proxy, vbase, plan.bytes, k);
     if (error_kurd(k)) {
         pr_err("[usys] mmap: bind failed -> ENOMEM\n");
         drop_interval(p, iv);              // bind 失败 = 无绑定，单独销毁 proxy
@@ -345,21 +361,45 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
         return -ENOMEM_V;
     }
 
-    const uint64_t mapped = map_anon_pages(p->as, vbase, proxy, npages, prot_user);
-    if (mapped != npages) {
+    const uint64_t mapped = map_anon_pages(p->as, vbase, proxy, plan.npages, plan.prot);
+    if (mapped != plan.npages) {
         /* 部分映射：先撤已建立 PTE，再由 teardown 还页 + 销毁 interval/proxy。 */
-        unmap_anon_pages(p->as, vbase, proxy, mapped, prot_user);
+        unmap_anon_pages(p->as, vbase, proxy, mapped, plan.prot);
         destroy_mmap_interval(p, iv);
         pr_warn("[usys] mmap: mapped %llu/%llu pages, rolled back -> ENOMEM\n",
-                (unsigned long long)mapped, (unsigned long long)npages);
+                (unsigned long long)mapped, (unsigned long long)plan.npages);
+        return -ENOMEM_V;
+    }
+    return (int64_t)vbase;
+}
+
+int64_t do_mmap(process* p, x64_standard_context_v2* frame)
+{
+    const mmap_args a{frame->rdi, frame->rsi, frame->rdx,
+                      frame->rcx, frame->r8, frame->r9};
+
+    mmap_plan plan;
+    int64_t rc = mmap_check(a, &plan);
+    if (rc < 0) return rc;
+
+    if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
+        pr_err("[usys] mmap: process has no vm/as\n");
         return -ENOMEM_V;
     }
 
+    vaddr_t vbase = 0;
+    ummu_interval_t* iv = nullptr;
+    rc = mmap_reserve_va(p, plan, &vbase, &iv);
+    if (rc < 0) return rc;
+
+    rc = mmap_install(p, iv, vbase, plan);
+    if (rc < 0) return rc;
+
     pr_info("[usys] mmap len=%llu prot=0x%llx flags=0x%llx -> vbase=0x%llx pages=%llu\n",
-            (unsigned long long)length, (unsigned long long)prot,
-            (unsigned long long)flags, (unsigned long long)vbase,
-            (unsigned long long)npages);
-    return (int64_t)vbase;
+            (unsigned long long)a.length, (unsigned long long)a.prot,
+            (unsigned long long)a.flags, (unsigned long long)vbase,
+            (unsigned long long)plan.npages);
+    return rc;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
