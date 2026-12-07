@@ -416,8 +416,11 @@ user_abi_entry (asm):
   //       标记 gs->fpu_dirty = false（干净，还没动）
 
   // 阶段 3: 切到 priv_stack
-  // 初始RSP = priv_stack_base - 64B（见§三栈布局）
-  mov rsp, self->priv_stack_base - 64
+  // 初始RSP = priv_stack_base + 4K * priv_stack_pages - 64B（见§三栈布局）
+  //   注意：priv_stack_base 是「最低可访问地址」，guard page 在 [base-4K, base)；
+  //   写成 base - 64 会直接落进 guard page（2026-12-07 修正）。
+  //   与 kthread_interfaces.cpp:114 的 stack_bottom 公式一致。
+  mov rsp, self->priv_stack_base + (self->priv_stack_pages << 12) - 64
 
   // 正常处理，需要 FPU 时先检查：
   //   if (gs->fpu_domain_type == U_CTX)
