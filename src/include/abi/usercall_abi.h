@@ -43,9 +43,21 @@ inline constexpr uint64_t SPARROW_SC_BLOCK  = 2;   // 直接调度器操作（ex
 inline constexpr uint64_t SPARROW_SC_RSVD   = 3;   // 保留 → -ENOSYS
 
 /* ── v0.0.0 调用号（已实现；编号沿用 Linux x86_64）── */
-inline constexpr uint64_t SPARROW_NR_MMAP   = 9;    // class 1 SHADOW
-inline constexpr uint64_t SPARROW_NR_MUNMAP = 11;   // class 1 SHADOW
-inline constexpr uint64_t SPARROW_NR_EXIT   = 60;   // class 2 BLOCK
+inline constexpr uint64_t SPARROW_NR_MMAP     = 9;  // class 1 SHADOW
+inline constexpr uint64_t SPARROW_NR_MUNMAP   = 11; // class 1 SHADOW
+inline constexpr uint64_t SPARROW_NR_NANOSLEEP = 35; // class 2 BLOCK
+inline constexpr uint64_t SPARROW_NR_EXIT     = 60; // class 2 BLOCK
+
+/* ── v0.0.0.1 nanosleep（class 2 BLOCK，见
+ *    Docs/SparrowOS_user_call/nanosleep_v0.0.0.1_draft.md）
+ *
+ * 参数：rdi = **相对纳秒**（单个 64 位标量；不读用户内存，不传 timespec 指针）。
+ * 返回：0 = 睡满醒来；-EINVAL = 超上限。
+ * 上限 1 小时：v0.0.0.1 的 deadline 直接加在 uint64 µs 上，只是防呆，
+ * 不是 POSIX 语义的一部分。 */
+inline constexpr uint64_t SPARROW_NANOSLEEP_MAX_NS =
+    3600ull * 1000ull * 1000ull * 1000ull;
+inline constexpr uint64_t SPARROW_NS_PER_US = 1000ull;
 
 /* ── errno（照抄 asm-generic/errno-base.h + errno.h）── */
 inline constexpr int64_t EINVAL_V      = 22;
@@ -73,5 +85,7 @@ inline constexpr uint64_t SPARROW_RAX_MMAP =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MMAP);
 inline constexpr uint64_t SPARROW_RAX_MUNMAP =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MUNMAP);
+inline constexpr uint64_t SPARROW_RAX_NANOSLEEP =
+    sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_NANOSLEEP);
 inline constexpr uint64_t SPARROW_RAX_EXIT =
     sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_EXIT);

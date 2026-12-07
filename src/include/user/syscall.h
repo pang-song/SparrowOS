@@ -14,7 +14,9 @@
  * v0.0.0 的执行路径简化（重要，别当最终语义）：
  *   int 227 从 TSS.rsp0 进入，IF=0。本版 **不做 priv_stack 影子切换**：
  *   class 0/1 全部在 rsp0 上同步跑完（调用都有界），class 2 的 exit
- *   直接走调度器切走。SHADOW 影子栈在 0.0.1 / 0.1 补。
+ *   直接走调度器切走；nanosleep（v0.0.0.1）把用户帧留在 uctx 里
+ *   blocked，醒来由 sched() 从 uctx iret 回 ring3。
+ *   SHADOW 影子栈在 0.0.1 / 0.1 补。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "abi/usercall_abi.h"          // 唯一契约：class / nr / errno / mmap 常量

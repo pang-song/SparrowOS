@@ -9,7 +9,8 @@
  * int 227 从 TSS.rsp0 进入，IF=0。本版**不做 priv_stack 影子上下文切换**：
  *   · class 0/1：直接在 rsp0 上同步跑完（调用都有界：mmap/munmap 的分配
  *     与页表写入都在这里一次做完）；
- *   · class 2：exit 直接调调度器切走，永不返回。
+ *   · class 2：exit 直接调调度器切走，永不返回；nanosleep（v0.0.0.1）
+ *     把用户帧留在 uctx 里 blocked，醒来由 sched() 从 uctx iret 回 ring3。
  * 0.0.1 / 0.1 的 SHADOW 代再补 priv_stack + IF=1 可抢占语义；那时 dispatcher
  * 的「保存帧 → 切影子」骨架不变，只在这里多一步竖直切换。
  *
@@ -28,10 +29,12 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"          // read_gs_u64
 #include "Scheduler/task.h"                   // task / u_ctx_t / task_lock
+#include "Scheduler/kthread_abi.h"            // user_task_sleep_hres（class-2 睡眠）
 #include "Scheduler/process.h"                // process PCB
 #include "Scheduler/per_processor_scheduler.h" // next_task_with_routine
 #include "memory/AddresSpace.h"               // AddressSpace + gKernelSpace
 #include "ummu/ummu.h"                        // interval / proxy / bind
+#include "ktime.h"                            // 睡眠日志时间戳（只读）
 
 namespace {
 
@@ -464,6 +467,46 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
     panic_v2(frame, "user syscall exit: scheduler returned to exit path");
 }
 
+/* ════════════════════════════════════════════════════════════════════════
+ * nanosleep — nr=35 / class=2（v0.0.0.1）
+ *
+ * 参数：rdi = 相对纳秒（标量，不读用户内存；见 usercall_abi.h 头注）。
+ * 返回：0 = 睡满醒来；> SPARROW_NANOSLEEP_MAX_NS → -EINVAL。
+ *
+ * 执行：dispatcher 已把用户帧存进 uctx 并置 choose=u_ctx；这里只把返回值
+ * 写进 frame->rax，再由 user_task_sleep_hres 置 blocked + 挂 deadline 队列
+ * 并切走。到点由时钟 ISR 唤醒，sched() 按 choose==u_ctx 从 uctx iret 回
+ * 用户态 —— 那就是 int 227 的返回现场，rax 是这里写下的 0。
+ *
+ * 为什么不直接调 kthread_sleep_hres：那个入口从 context->rdi 取微秒，并把
+ * 帧存进 priv_ctx；本路径必须存进 uctx（CS.RPL 分流在共享的
+ * sleep_hres_commit -> kthread_common_save 内完成）。
+ * ════════════════════════════════════════════════════════════════════════ */
+int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
+{
+    const uint64_t ns = frame->rdi;
+    if (ns > SPARROW_NANOSLEEP_MAX_NS) {
+        pr_warn("[usys] nanosleep: ns=%llu over cap=%llu -> EINVAL\n",
+                (unsigned long long)ns,
+                (unsigned long long)SPARROW_NANOSLEEP_MAX_NS);
+        return -EINVAL_V;
+    }
+
+    /* 向上取整：1..999 ns 也要睡到下一个 µs，不能退化成「不睡」。 */
+    const uint64_t us = (ns + (SPARROW_NS_PER_US - 1)) / SPARROW_NS_PER_US;
+
+    /* NOTICE 级：串口只放行 NOTICE 及以上，INFO 会停在环里。
+     * now/deadline 是为了事后从日志核对「确实睡满」，不依赖用户态时钟。 */
+    const uint64_t now_us = ktime::get_microsecond_stamp();
+    pr_notice("[usys] nanosleep tid=%llu req_us=%llu now_us=%llu deadline_us=%llu -> block\n",
+              (unsigned long long)t->get_tid(), (unsigned long long)us,
+              (unsigned long long)now_us, (unsigned long long)(now_us + us));
+
+    frame->rax = 0;                       // 醒来看到的是 uctx 里这一份
+    user_task_sleep_hres(t, frame, us);   // 成功路径永不返回
+    return 0;                             // 不可达：仅给编译器一个出口
+}
+
 } // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -523,9 +566,18 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = do_munmap(p, frame);
         break;
 
-    case SPARROW_NR_EXIT:
+    case SPARROW_NR_NANOSLEEP:
         if (cls != SPARROW_SC_BLOCK) {
-            pr_warn("[usys] exit wrong class=%llu (expect 2) -> EINVAL\n",
+            pr_warn("[usys] nanosleep wrong class=%llu (expect 2) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        ret = do_nanosleep(t, frame);   // 成功 = 已切走，回不到这里
+        break;
+
+    case SPARROW_NR_EXIT:
+        if (cls != SPARROW_SC_BLOCK) {            pr_warn("[usys] exit wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
             ret = -EINVAL_V;
             break;
