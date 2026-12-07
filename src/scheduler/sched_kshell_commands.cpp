@@ -636,15 +636,16 @@ KURD_t cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
 
 // ── uexec —— 加载并运行 initramfs 内的严格 ABI 用户 ELF ──────────
 //
-// 用法：uexec <initramfs_abs_path> <sleep_us>
+// 用法：uexec <initramfs_abs_path> <timeout_us>
 //   · path 必须以 '/' 开头，长度 ≤ 255（复制到本地 NUL 缓冲防 token 非 NUL 结尾）；
-//   · sleep_us 直接喂 kthread_sleep_hres，到期后 zombie_observe / reap；
+//   · timeout_us 是观察窗口上限：每 2 ms 轮询 zombie_observe，进程提前退出
+//     立刻收尸，超时才按 still alive 处理；日志里的 after_us 是实际等待时长；
 //   · 失败 reason 为 errno（8=ENOEXEC 等），日志里同时打可读文本。
 KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 3) {
         out.print(klog::level::ERROR,
-                  "usage: uexec <initramfs_abs_path> <sleep_us>\n");
+                  "usage: uexec <initramfs_abs_path> <timeout_us>\n");
         return aff_stress_fail();
     }
 
@@ -658,13 +659,13 @@ KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
     for (size_t i = 0; i < pt.len; ++i) path[i] = pt.str[i];
     path[pt.len] = '\0';
 
-    uint64_t sleep_us = 0;
-    if (!token_to_uint64(line->tokens[2], &sleep_us)) {
-        out.print(klog::level::ERROR, "uexec: bad sleep_us token\n");
+    uint64_t timeout_us = 0;
+    if (!token_to_uint64(line->tokens[2], &timeout_us)) {
+        out.print(klog::level::ERROR, "uexec: bad timeout_us token\n");
         return aff_stress_fail();
     }
 
-    return user_uexec_run(path, sleep_us, out);
+    return user_uexec_run(path, timeout_us, out);
 }
 
 // ── 注册 ──────────────────────────────────────────────────────
@@ -677,7 +678,7 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_sleep_hres, command_risk_level_t::SAFE, false},
     {"timer_selftest", "Generic timer events: register / cancel_sync self-test",
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
-    {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <sleep_us>",
+    {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <timeout_us>",
         cmd_uexec, command_risk_level_t::WARNING, false},
 };
 

@@ -15,7 +15,7 @@
  *   5. 逐 PT_LOAD：interval → blob proxy / anon proxy → bind → insert → 逐页 PTE
  *   6. 16 KiB 用户栈：独立 interval + 唯一 anon proxy，4 页 eager
  *   7. user_task_init / user_task_launch
- *   8. kthread_sleep_hres → zombie_observe →（DEAD）release_user_process
+ *   8. kthread_sleep_hres 轮询 → zombie_observe →（DEAD）release_user_process
  *
  * 纪律：
  *   · 零 STL / 零全局构造；非平凡对象 new T{}，POD 值初始化。
@@ -53,6 +53,7 @@
 #include "initramfs/fs_format.h"
 
 #include "arch/x86_64/cpuid_intel.h"       // fast_get_processor_id
+#include "ktime.h"                          // 观察窗口 / after_us 计时
 
 #include "log/printk.h"
 #include "log/exec_log_slice.h"
@@ -625,7 +626,7 @@ void build_task_name(const char* path, char* out, uint32_t cap)
 /* ════════════════════════════════════════════════════════════════════════
  * user_uexec_run — v0.0.0 唯一用户程序启动路径
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t user_uexec_run(const char* path, uint64_t sleep_us, exec_log_slice& out)
+KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out)
 {
     if (path == nullptr || path[0] != '/') {
         out.print(klog::level::ERROR, "[uexec] path must be absolute (/...)\n");
@@ -835,17 +836,30 @@ KURD_t user_uexec_run(const char* path, uint64_t sleep_us, exec_log_slice& out)
               static_cast<unsigned long long>(entry),
               static_cast<unsigned long long>(stack_top));
 
-    /* ── 8. 观察窗口 → zombie_observe → reap ── */
-    kthread_sleep_hres(sleep_us);
+    /* ── 8. 观察窗口（轮询）→ zombie_observe → reap ──
+     * timeout_us 现在是**上限**而不是固定睡眠：进程提前变 zombie 就立刻收尸。
+     * 于是 after_us 能反映用户程序自身的运行/睡眠时长 —— v0.0.0.1 的
+     * nanosleep 验收就靠它把「真的睡满了」变成串口可见的证据。 */
+    const uint64_t t_launch = ktime::get_microsecond_stamp();
+    constexpr uint64_t POLL_US = 2000;
 
     zombie_observe_results_t zr = ZOMBIE_ALIVE;
-    uint64_t code = zombie_observe(tid, &zr);
+    uint64_t code = INVALID_TID;
+    for (;;) {
+        code = zombie_observe(tid, &zr);
+        if (zr != ZOMBIE_ALIVE) break;
+        const uint64_t now = ktime::get_microsecond_stamp();
+        if (now - t_launch >= timeout_us) break;
+        kthread_sleep_hres(POLL_US);
+    }
+    const uint64_t after_us = ktime::get_microsecond_stamp() - t_launch;
 
     if (zr == ZOMBIE_DEAD) {
         out.print(klog::level::NOTICE,
-                  "[uexec] tid=%llu state=zombie exit=%llu\n",
+                  "[uexec] tid=%llu state=zombie exit=%llu after_us=%llu\n",
                   static_cast<unsigned long long>(tid),
-                  static_cast<unsigned long long>(code));
+                  static_cast<unsigned long long>(code),
+                  static_cast<unsigned long long>(after_us));
 
         ckurd raw = release_user_process(tid);
         KURD_t rk = raw_analyze(raw);
@@ -880,7 +894,7 @@ KURD_t user_uexec_run(const char* path, uint64_t sleep_us, exec_log_slice& out)
                   "[uexec] WARN tid=%llu still alive after %llu us "
                   "(no force-kill in v0.0.0; resources not reaped)\n",
                   static_cast<unsigned long long>(tid),
-                  static_cast<unsigned long long>(sleep_us));
+                  static_cast<unsigned long long>(after_us));
         return uexec_fail(UEXEC_EBUSY, uexec_ev::RUN);
     }
 
