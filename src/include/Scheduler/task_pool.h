@@ -7,6 +7,18 @@ static int task_tid_compare(const task& a, const task& b) {
     return a.get_tid() - b.get_tid();
 }
 
+// 单个任务的时间桶只读快照（task_event_shift 的累计值）。
+//   · time_us[e] / counters[e]：已经结算进第 e 个事件的累计时长/次数；
+//   · current_event / current_elapsed_us：当前事件尚未结算的那一段（读的瞬间
+//     到现在）。消费方需要「含当前段」的总量时自己把这段加到 current_event 桶上。
+// 用途：收尸前打印运行凭证（run_uthread / sleep / offline 各占多少、切了几次）。
+struct task_time_bank_t {
+    uint64_t time_us[task::event_type_COUNT];
+    uint64_t counters[task::event_type_COUNT];
+    uint8_t  current_event;        // task::event_type_t
+    uint64_t current_elapsed_us;
+};
+
 // task_pool 的只读快照条目：供 kshell / 事后分析工具在不持有池锁时消费。
 // name 在快照内深拷贝（task 释放后仍有效），超长截断。
 struct task_pool_snapshot_t {
@@ -31,4 +43,6 @@ public:
     // 全树遍历期间持读锁，但只做字段拷贝，不做分配/打印；out 可为 nullptr + cap=0
     // 用于先取总数。
     static uint32_t snapshot(task_pool_snapshot_t* out, uint32_t cap);
+    // 只读时间桶（task_lock 内拷贝，不分配、不打印）。失败返回 get_by_tid 的 KURD。
+    static KURD_t time_bank(uint64_t tid, task_time_bank_t* out);
 };

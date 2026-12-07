@@ -1,6 +1,7 @@
 #include "Scheduler/task_pool.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "abi/os_error_definitions.h"
+#include "ktime.h"
 
 u64ka g_next_tid;
 
@@ -89,6 +90,42 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
 // 持池读锁遍历 RBTree，只做字段拷贝：不分配、不打印、不调用可能睡眠的路径。
 // 名字在快照内深拷贝，调用方出锁后仍可安全使用。
 // ================================================================
+// ================================================================
+// time_bank — 单任务时间桶只读快照
+// 持 task_lock 拷贝；current_elapsed_us 是「当前事件还没结算的那一段」，
+// 只用于诊断，真正的结算仍由 task_event_shift 在事件切换点完成。
+// ================================================================
+KURD_t task_pool::time_bank(uint64_t tid, task_time_bank_t* out)
+{    if (out == nullptr) {
+        KURD_t k = KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
+                          Scheduler::TASK_POOL,
+                          Scheduler::TASK_POOL_EVENTS::EVENT_CODE_GET_BY_TID,
+                          level_code::ERROR, err_domain::CORE_MODULE);
+        k.reason = Scheduler::TASK_POOL_EVENTS::COMMON_FAIL_REASONS::BAD_TID;
+        return k;
+    }
+    KURD_t kurd{};
+    task* t = get_by_tid(tid, kurd);
+    if (t == nullptr) return kurd;
+
+    {
+        spinlock_interrupt_about_guard l(t->task_lock);
+        for (uint32_t i = 0; i < (uint32_t)task::event_type_COUNT; ++i) {
+            out->time_us[i]  = t->accumulates_time_bank[i];
+            out->counters[i] = t->accumulates_counters_bank[i];
+        }
+        out->current_event = (uint8_t)t->current_event;
+        const uint64_t now = ktime::get_microsecond_stamp();
+        out->current_elapsed_us =
+            now >= t->current_event_start_stamp ? now - t->current_event_start_stamp : 0;
+    }
+
+    return KURD_t(result_code::SUCCESS, 0, module_code::SCHEDULER,
+                  Scheduler::TASK_POOL,
+                  Scheduler::TASK_POOL_EVENTS::EVENT_CODE_GET_BY_TID,
+                  level_code::INFO, err_domain::CORE_MODULE);
+}
+
 uint32_t task_pool::snapshot(task_pool_snapshot_t* out, uint32_t cap)
 {
     uint32_t n = 0;
