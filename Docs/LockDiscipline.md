@@ -114,6 +114,36 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 范式：`bq_pop_all（锁内）→ 栈上 batch → 出锁后 bq_flush_pending`（`Scheduler/bq_system.cpp`）。
 点唤醒同源：`bq_pop_head` / `bq_pop_head_n` 锁内只弹队首，出锁才 flush。
 
+#### 3.4.1 受控例外：IF=0 自旋锁临界区内分配（2026-12-07 登记）
+
+**默认仍按上面办：能先分配、后上锁的，一律先分配。** 但存在一类结构，节点分配与
+「链接到容器」必须原子（红黑树 insert 的旋转），把分配挪出去要改容器 API；这类
+调用点允许在**已关中断**的自旋锁临界区内调用 `kalloc` / `operator new`，当且仅当
+下面五条全部成立：
+
+1. **入口 IF 已为 0**，且取锁用 `spinlock_interrupt_about_guard`（不许出现
+   「持锁但 IF=1」的窗口——否则 `__wrapped_heap_alloc` 的 `interrupt_guard`
+   析构会把中断开回来，表锁还握着）；
+2. **分配路径不睡眠、不等事件**（不进 scheduler、不取 `kmutex` / `krwlock` /
+   `ksemaphore`）；
+3. **不触发缺页**（kpool 的 data / bitmap 段必须在 online 时整段映射好，热路径
+   只碰已映射页；一旦改成按需映射，缺页路径会反取 `modify_lock` / 表锁 → 自死锁）；
+4. **不递归、不反向**（`hcb::alloc` 不得再调 `kalloc`；锁序必须是
+   `table_lock > hcb_lock > GMlock > bcb.lock`，尤其**禁止持 `GMlock` 分配**，
+   那会把 `hcb → GM` 反转成环）；
+5. **ISR / NMI / fault 处理体内一律禁止分配**（`cli` 挡得住可屏蔽中断，挡不住
+   NMI/MCE；同核被打断者正持 `hcb_lock` 时即自旋等自己）。
+
+现场实现：`kspace_vm_table_t::insert / remove`（`KspacMapMgr.cpp`）——字符串在锁外
+复制，节点在表锁内 `new` / `delete`；`RC` 见 `allocate_node` / `deallocate_node`。
+
+不满足任一条 → 回到「先分配、后上锁」形态。
+
+**反例（已修，2026-12-07）**：同一张表树此前用裸 `lock.lock()`，锁自己不管 IF，
+条件 1 全靠调用方自觉；`search` / `insert` / `remove` / `all_node_print` 已统一
+改为 irq-save guard。同时修掉两处「guard 作用域内又手工 `unlock()`」的双重解锁
+（`alloc_available_space` 参数校验分支、`enable_VMentry` 的 2MB 对齐失败分支）。
+
 ### 3.5 睡眠锁的层级（独立于自旋锁）
 
 `kmutex` / `krwlock` / `ksemaphore` **不进入**上面的自旋锁层级；它们自己按子系统
@@ -189,14 +219,30 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `GS_complex::tokens_lock` | spinlock | `tokens[]` | arch | 待补 | 待登记 |
 | `interrupt_manage_lock` | spinlock | 中断信息通路（低频全局大锁） | arch | 待补 | 待登记 |
 | `FPA_modify` | spinlock | FPA 元数据 | memory | 待补 | 待登记 |
-| `BuddyControlBlock::lock` | trylock | BCB 空闲链表 | memory | 待补 | 待登记 |
-| `hcb_lock` | trylock | heap 控制块 | memory | **必须 irq-save**：`kalloc/kfree` 持它时同核中断会重入（NVMe CQ ISR → `bq_pop_all` → `operator delete` → `kfree`）；已用 `spintrylock_*_interrupt_about_guard` | 2026-11-17 止血（KVM 自死锁） |
-| `AddresSpace::lock`（两处）、`GMlock`、`kspace_pagetable_modify_lock` | rwlock / spinlock | 地址空间 / 页表结构 | memory | 待补 | 待登记 |
+| `BuddyControlBlock::lock` | trylock | BCB 空闲链表 / bitmap（`FreePagesAllocator::alloc` try-lock 失败即换下一个 BCB；`free` 用阻塞 spin） | memory | **最低（层 1）**：`… > GMlock > bcb.lock`；锁内不做 I/O / 分配 | **2026-12-07 登记** |
+| `hcb_lock` | trylock | heap 控制块 | memory | **层 3**：`table_lock > hcb_lock > GMlock > bcb.lock`。`kalloc` 的 Phase 1/2 是 try-lock 失败换堆，Phase 3 `first_linekd_heap` 才阻塞。**冷堆 online 时在 `hcb_lock` 内取 `GMlock`**（`HCB_v2::online` → `enable_VMentry`），这条边只允许这个方向。**必须 irq-save**：`kalloc/kfree` 持它时同核中断会重入（NVMe CQ ISR → `bq_pop_all` → `operator delete` → `kfree`）；已用 `spintrylock_*_interrupt_about_guard` | 2026-11-17 止血（KVM 自死锁）；2026-12-07 补锁序层与 `hcb > GM` 边 |
+| `kspace_vm_table_t::lock` | spinlock | 内核 VA 区间红黑树（节点指针 / 旋转 / `last_alloc_end`） | memory | **层 4**：`modify_lock > 本锁 > hcb_lock`。**必须 irq-save**（2026-12-07 从裸 `lock()` 改为 `spinlock_interrupt_about_guard`）。临界区内允许 `new`/`delete` 节点（§3.4.1 受控例外）；调试用 `all_node_print` 锁内 `pr_info` 属已知延迟成本 | **新增 2026-12-07** |
+| `KspacePageTable::GMlock` | spinlock | 内核页表结构（`kspaceUPpdpt` 及下层 PD/PT 写入） | memory | **层 2**：`table_lock > hcb_lock > GMlock > bcb.lock`；`modify_lock > GMlock`。**禁止持本锁分配**（见 §3.4.1 条件 4） | **新增 2026-12-07** |
+| `kspace_pagetable_modify_lock` | spinlock | 「内核 VA 区间树 + 页表结构」组合原子性（`Kspace_pinterval_alloc_and_map` / `Kspace_phyaddr_direct_unmap` / `mem_init` / 提交栈 territory） | memory | **层 5（最外）**：`modify_lock > table_lock`、`modify_lock > GMlock`；不得在其内取 `task_lock` / 睡眠锁 | **新增 2026-12-07** |
+| `AddressSpace::lock`（低半区映射） | rwlock | 进程虚拟地址空间 | memory | 待补 | 待登记 |
 | `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
 | `textConsole` 锁（实例 + `runtime_service_create_lock`） | trylock | GOP 控制台 / 创建 | console | 待补 | 待登记 |
 | `PortDriver::lock` | trylock | 串口寄存器访问 | driver | 待补 | 待登记 |
 
 > 「待登记」= 锁实体存在、但**没有成文锁序**。加锁路径若跨子系统，必须先补锁序再改代码。
+
+**memory 子系统自旋锁总序（2026-12-07 登记）**：
+
+```
+kspace_pagetable_modify_lock  >  kspace_vm_table_t::lock  >  hcb_lock  >  GMlock  >  BuddyControlBlock::lock
+        (层 5, 最外)                  (层 4)                  (层 3)      (层 2)          (层 1, 最内)
+```
+
+- `table_lock → hcb_lock`：`insert` / `remove` 在表锁内 `new` / `delete` 节点（§3.4.1 例外）。
+- `hcb_lock → GMlock`：`kalloc` 命中冷堆 → `HCB_v2::online` → `enable_VMentry`。
+- **反向一律禁止**：持 `GMlock` 时不得 `kalloc`；持 `hcb_lock` 时不得取 `table_lock`。
+- 层 3 / 层 1 用 try-lock 优先（失败换堆 / 换 BCB），所以即使将来出现顺序不一致，
+  也不会立刻 ABBA 自旋；但这**不是**放宽锁序的理由。
 
 ---
 
@@ -280,6 +326,21 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
    再渲染/落盘。panic 旁路保留无锁，但写成显式豁免（§四.5）。
    代价：快照临界区是一次 ≤2 MiB memcpy（拷贝有效前缀，通常远小于 2 MiB），
    IF=0 窗口随环大小线性增长；这是「不撕裂」的硬成本，登记在案。
+12. **IF=0 自旋锁内允许分配，但必须是「闭包成立」的受控例外**（2026-12-07）
+   起因：`kspace_vm_table_t::insert/remove` 长期在表锁内 `new`/`delete` 节点
+   （字符串已提前到锁外复制），运行没有翻车；设计方要求解释「为什么没出问题」，
+   并要求先把 RAII 改好、再补文档。
+   审计结论：安全 ≠「自旋锁里分配天然安全」。kpool 路径满足一组闭包（不睡眠、
+   不等待事件、不触发缺页、不回头递归、锁序单调 `table>hcb>GM>bcb`），加上
+   调用方保证入口 IF=0，才使「持锁分配」在正确性上无懈可击。任一条破了就是
+   自死锁或缺页风暴，所以写成 §3.4.1 的五条硬条件，而不是一句「允许」。
+   同批修掉的两个隐患（代码先落、文档同批登记）：
+   · `search/insert/remove/all_node_print` 的裸 `lock()` → irq-save guard
+     （条件 1 从「靠调用方自觉」变成「锁自己保证」）；
+   · `alloc_available_space` / `enable_VMentry` 的「guard 外又手工 unlock」
+     双重解锁（§四.2）。
+   附带登记：`table_lock > hcb_lock > GMlock > bcb.lock` 全序，以及
+   `hcb_lock → GMlock`（冷堆 online）这条不显眼的边。
 
 ---
 
