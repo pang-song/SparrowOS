@@ -5,6 +5,7 @@ set(MEMORY_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kpoolmemmgr.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kpoolmemmgr_HCBv2.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/arch/x86_64/AddresSpace.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/x86_64/AddresSpace_lowhalf.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/arch/x86_64/KspacMapMgr.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/arch/x86_64/KspacMapMgr_pagediretct_operate.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/out_surfaces.cpp

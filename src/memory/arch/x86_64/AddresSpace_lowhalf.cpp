@@ -1,0 +1,800 @@
+/* ════════════════════════════════════════════════════════════════════════
+ * memory/arch/x86_64/AddresSpace_lowhalf.cpp
+ *   — 低半区（用户 VA）映射的 enable / disable 两条路径
+ *
+ * 2026-12-08 从 AddresSpace.cpp 拆出（该文件曾 1303 行，其中这两条路径
+ * 共 844 行）。同时把原函数内的四个页粒度量 lambda（get_sub_tb /
+ * 4KB / 2MB / 1GB）升格为文件内 ctx 结构的方法，使 enable/disable
+ * 本体只保留「参数校验 + 分派」。
+ *
+ * 语义与拆分前逐行一致：
+ *   · enable：按 entry.page_size_in_byte 分派到三级 setter，跨 512 边界切批；
+ *   · disable：按 congruence_level 分派到三级 clear，失败经 clear_status 映射。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+#include "memory/AddresSpace.h"
+#include "memory/memory_base.h"
+#include "memory/all_pages_arr.h"
+#include "memory/kpoolmemmgr.h"
+#include "memory/FreePagesAllocator.h"
+#include "memory/phyaddr_accessor.h"
+#include "memory/main_phyaddr_access_window.h"
+#include "memory/pgtable_page.h"
+#include "linker_symbols.h"
+#include "util/OS_utils.h"
+#include "log/printk.h"
+#include <arch/x86_64/cpuid_intel.h>
+#include "arch/x86_64/abi/GS_complex.h"
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
+#include "ktime.h"
+#include "panic.h"
+#include "boot/panic_v2.h"
+
+using namespace MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS;
+
+namespace {
+
+constexpr uint16_t ILLEAGLE_PAGES_COUNT = 0x1;
+constexpr uint16_t PAGES_COUNT_AND_BASE_OUT_OF_RANGE = 0x2;
+constexpr uint16_t NOT_ALIGNED_INPUT_BASE = 0x3;
+constexpr uint16_t TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY = 0x4;
+
+/* 页粒度常量：原实现用的是 AddressSpace / 内部类的静态成员，在自由函数
+ * （本文件的 ctx 方法）里不可见，这里按同值在文件作用域补齐。 */
+constexpr uint32_t _4KB_SIZE = 0x1000;
+constexpr uint32_t _2MB_SIZE = 1ULL << 21;
+constexpr uint32_t _1GB_SIZE = 1ULL << 30;
+
+/* ════════════════════════════════════════════════════════════════════════
+ * enable 侧：三级 setter + 公共子表获取
+ * ════════════════════════════════════════════════════════════════════════ */
+struct lowhalf_enable_ctx {
+    pgaccess access;
+    cache_table_idx_struct_t cache;
+    phyaddr_t pml4_base;
+    bool kernel_space;
+
+    phyaddr_t get_sub_tb(PageTableEntryUnion& entry, PageTableEntryType level)
+    {
+        if (level == PageTableEntryType::PT) return 0;
+        constexpr uint32_t _4KB_SIZE_LOCAL = 0x1000;
+        PageTableEntryUnion copy = entry;
+        if (copy.raw & PageTableEntry::P_MASK) {
+            phyaddr_t subtb_phybase = (copy.pte.page_addr * _4KB_SIZE_LOCAL) & PHYS_ADDR_MASK;
+            if (level == PageTableEntryType::PDPT || level == PageTableEntryType::PD) {
+                if (copy.raw & PDE::PS_MASK) return 0;
+            }
+            return subtb_phybase;
+        } else {
+            KURD_t contain;
+            phyaddr_t entry_to_alloc_phybase = pgtable_page_alloc(
+                kernel_space ? BUDDY_ALLOC_DOWN_4GB : BUDDY_ALLOC_DEFAULT_FLAG, contain);
+            if (!entry_to_alloc_phybase || error_kurd(contain)) return 0;
+
+            entry.raw = 0;
+            entry.pte.KERNELbit = 1;
+            entry.pte.present = 1;
+            entry.pte.RWbit = 1;
+            entry.pte.page_addr = entry_to_alloc_phybase / _4KB_SIZE_LOCAL;
+            return entry_to_alloc_phybase;
+        }
+    }
+
+    uint16_t pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    {
+        if (count == 0 || count > 512) {
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:invalid count\n");
+            return ILLEAGLE_PAGES_COUNT;
+        }
+        if (phybase % _4KB_SIZE || vaddr_base % _4KB_SIZE) {
+            return NOT_ALIGNED_INPUT_BASE;
+        }
+        uint16_t pml4_index = (vaddr_base >> 39) & ((1 << 9) - 1);
+        uint16_t pdpte_index = (vaddr_base >> 30) & ((1 << 9) - 1);
+        uint16_t pde_index = (vaddr_base >> 21) & ((1 << 9) - 1);
+        uint16_t pte_index = (vaddr_base >> 12) & ((1 << 9) - 1);
+        if (pte_index + count > 512) {
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:cross page directory boundary not allowed\n");
+            return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
+        }
+
+        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        uint64_t pml4_addr = pml4_base + pml4_offset;
+        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+        phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
+        if (!pdpte_tb_phyaddr) return OS_OUT_OF_MEMORY;
+
+        if (!(pml4_raw & PageTableEntry::P_MASK) && (pml4e.pml4.present)) {
+            PHYACC_WRITEU64(pml4_addr, pml4e.raw);
+        }
+
+        uint64_t pdpte_offset = sizeof(PageTableEntryUnion) * pdpte_index;
+        uint64_t pdpte_addr = pdpte_tb_phyaddr + pdpte_offset;
+        uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+        PageTableEntryUnion pdpte_entry = { .raw = pdpte_raw };
+
+        phyaddr_t pde_tb_phyaddr = get_sub_tb(pdpte_entry, PageTableEntryType::PDPT);
+        if (!pde_tb_phyaddr) {
+            if ((pdpte_raw & PDPTE::PS_MASK) && (pdpte_raw & PageTableEntry::P_MASK))
+                return TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY;
+            else
+                return OS_OUT_OF_MEMORY;
+        }
+        if (!(pdpte_raw & PageTableEntry::P_MASK) && (pdpte_entry.pdpte.present)) {
+            PHYACC_WRITEU64(pdpte_addr, pdpte_entry.raw);
+        }
+
+        uint64_t pde_offset = sizeof(PageTableEntryUnion) * pde_index;
+        uint64_t pde_addr = pde_tb_phyaddr + pde_offset;
+        uint64_t pde_raw = PHYACC_READU64(pde_addr);
+        PageTableEntryUnion pde_entry = { .raw = pde_raw };
+
+        phyaddr_t pte_tb_phyaddr = get_sub_tb(pde_entry, PageTableEntryType::PD);
+        if (!pte_tb_phyaddr) {
+            if (pde_raw & PageTableEntry::P_MASK && pde_raw & PDE::PS_MASK)
+                return TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY;
+            else
+                return OS_OUT_OF_MEMORY;
+        }
+
+        if (!(pde_raw & PageTableEntry::P_MASK) && (pde_entry.pde.present)) {
+            PHYACC_WRITEU64(pde_addr, pde_entry.raw);
+        }
+
+        PageTableEntryUnion* pte_arr = (PageTableEntryUnion*)PHYACC_VA(pte_tb_phyaddr);
+        for (uint16_t i = 0; i < count; i++) {
+            PageTableEntryUnion pte_entry;
+            pte_entry.raw = 0;
+            pte_entry.pte.present = 1;
+            pte_entry.pte.RWbit = access.is_writeable;
+            pte_entry.pte.KERNELbit = !access.is_kernel;
+            pte_entry.pte.page_addr = (phybase / 0x1000) + i;
+            pte_entry.pte.PWT = cache.PWT;
+            pte_entry.pte.PCD = cache.PCD;
+            pte_entry.pte.PAT = cache.PAT;
+            pte_entry.pte.EXECUTE_DENY = !access.is_executable;
+            pte_entry.pte.global = access.is_global;
+
+            pte_arr[pte_index + i].raw = pte_entry.raw;
+        }
+        return 0;
+    }
+
+    uint16_t pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    {
+        if (count == 0 || count > 512) {
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross invalid count\n");
+            return ILLEAGLE_PAGES_COUNT;
+        }
+        constexpr uint32_t _2MB_SIZE_LOCAL = 0x200000;
+        if (phybase % _2MB_SIZE_LOCAL || vaddr_base % _2MB_SIZE_LOCAL) {
+            return NOT_ALIGNED_INPUT_BASE;
+        }
+
+        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
+
+        if (pde_index + count > 512) {
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross page directory boundary not allowed\n");
+            return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
+        }
+
+        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        uint64_t pml4_addr = pml4_base + pml4_offset;
+        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+        phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
+        if (!pdpte_tb_phyaddr) return OS_OUT_OF_MEMORY;
+
+        if (!(pml4_raw & PageTableEntry::P_MASK) && (pml4e.pml4.present)) {
+            PHYACC_WRITEU64(pml4_addr, pml4e.raw);
+        }
+
+        uint64_t pdpte_offset = sizeof(PageTableEntryUnion) * pdpte_index;
+        uint64_t pdpte_addr = pdpte_tb_phyaddr + pdpte_offset;
+        uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+        PageTableEntryUnion pdpte_entry = { .raw = pdpte_raw };
+
+        phyaddr_t pde_tb_phyaddr = get_sub_tb(pdpte_entry, PageTableEntryType::PDPT);
+        if (!pde_tb_phyaddr) {
+            if ((pdpte_raw & PDPTE::PS_MASK) && (pdpte_raw & PageTableEntry::P_MASK))
+                return TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY;
+            else
+                return OS_OUT_OF_MEMORY;
+        }
+
+        if (!(pdpte_raw & PageTableEntry::P_MASK) && (pdpte_entry.pdpte.present)) {
+            PHYACC_WRITEU64(pdpte_addr, pdpte_entry.raw);
+        }
+
+        PageTableEntryUnion* pde_arr = (PageTableEntryUnion*)PHYACC_VA(pde_tb_phyaddr);
+        for (uint16_t i = 0; i < count; i++) {
+            PageTableEntryUnion pde_entry;
+            pde_entry.raw = 0;
+            pde_entry.raw |= PDE::PS_MASK;
+            pde_entry.pde2MB.present = 1;
+            pde_entry.pde2MB.RWbit = access.is_writeable;
+            pde_entry.pde2MB.KERNELbit = !access.is_kernel;
+            pde_entry.pde2MB._2mb_Addr = phybase / _2MB_SIZE_LOCAL + i;
+            pde_entry.pde2MB.PWT = cache.PWT;
+            pde_entry.pde2MB.PCD = cache.PCD;
+            pde_entry.pde2MB.PAT = cache.PAT;
+            pde_entry.pde2MB.EXECUTE_DENY = !access.is_executable;
+            pde_entry.pde2MB.global = access.is_global;
+
+            pde_arr[pde_index + i].raw = pde_entry.raw;
+        }
+        return 0;
+    }
+
+    uint16_t pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
+    {
+        if (count == 0 || count > 512) {
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:invalid pages count\n");
+            return ILLEAGLE_PAGES_COUNT;
+        }
+        constexpr uint64_t _1GB_SIZE_LOCAL = 0x40000000ULL;
+        if (phybase % _1GB_SIZE_LOCAL || vaddr_base % _1GB_SIZE_LOCAL) {
+            return NOT_ALIGNED_INPUT_BASE;
+        }
+
+        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
+
+        if (pdpte_index + count > 512) {
+            pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:cross page directory boundary not allowed\n");
+            return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
+        }
+
+        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        uint64_t pml4_addr = pml4_base + pml4_offset;
+        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+        phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
+        if (!pdpte_tb_phyaddr) return OS_OUT_OF_MEMORY;
+
+        if (!(pml4_raw & PageTableEntry::P_MASK) && (pml4e.pml4.present)) {
+            PHYACC_WRITEU64(pml4_addr, pml4e.raw);
+        }
+
+        PageTableEntryUnion* pdpte_arr = (PageTableEntryUnion*)PHYACC_VA(pdpte_tb_phyaddr);
+        for (uint16_t i = 0; i < count; i++) {
+            PageTableEntryUnion pdpte_entry;
+            pdpte_entry.raw = 0;
+            pdpte_entry.raw |= PDPTE::PS_MASK;
+            pdpte_entry.pdpte1GB.present = 1;
+            pdpte_entry.pdpte1GB.RWbit = access.is_writeable;
+            pdpte_entry.pdpte1GB.KERNELbit = !access.is_kernel;
+            pdpte_entry.pdpte1GB._1GB_Addr = (phybase / _1GB_SIZE_LOCAL) + i;
+            pdpte_entry.pdpte1GB.PWT = cache.PWT;
+            pdpte_entry.pdpte1GB.PCD = cache.PCD;
+            pdpte_entry.pdpte1GB.PAT = cache.PAT;
+            pdpte_entry.pdpte1GB.EXECUTE_DENY = !access.is_executable;
+            pdpte_entry.pdpte1GB.global = access.is_global;
+
+            pdpte_arr[pdpte_index + i].raw = pdpte_entry.raw;
+        }
+        return 0;
+    }
+};
+
+/* ════════════════════════════════════════════════════════════════════════
+ * disable 侧：三级 clear + 页表回收
+ * ════════════════════════════════════════════════════════════════════════ */
+enum pages_clear_error_status : uint8_t {
+    SUCCESS,
+    COUNT_OUT_OF_RANGE,
+    ADDRESS_NOT_ALIGNED,
+    TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE,
+    TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE,
+    TRY_TO_CLEAR_UNPRESENT_PAGE,
+    CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY
+};
+
+struct lowhalf_clear_ctx {
+    phyaddr_t pml4_base;
+    bool will_invalidate_soon;
+
+    pages_clear_error_status pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    {
+        if (count == 0 || count > 512) {
+            pr_err("OS_PGTB_FREE_VALIDATION_FAIL\n");
+            return COUNT_OUT_OF_RANGE;
+        }
+        if (phybase % _4KB_SIZE || vaddr_base % _4KB_SIZE) return ADDRESS_NOT_ALIGNED;
+
+        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
+        uint16_t pte_index   = (vaddr_base >> 12) & 0x1FF;
+
+        if (pte_index + count > 512) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+
+        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        uint64_t pml4_addr = pml4_base + pml4_offset;
+        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+        phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
+        uint64_t pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
+        if (!(pdpte_raw & PageTableEntry::P_MASK)) {
+            return TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE;
+        } else {
+            if (pdpte_raw & PDPTE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+        }
+        phyaddr_t pde_base = align_down(pdpte_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
+        uint64_t pde_raw = PHYACC_READU64(pde_base + pde_index * sizeof(PageTableEntryUnion));
+        if (!(pde_raw & PageTableEntry::P_MASK)) {
+            return TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE;
+        } else {
+            if (pde_raw & PDE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+        }
+        phyaddr_t pte_base = align_down(pde_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
+        PageTableEntryUnion* pte_arr = (PageTableEntryUnion*)PHYACC_VA(pte_base);
+        for (uint16_t i = pte_index; i < pte_index + count; i++) {
+            uint64_t raw = pte_arr[i].raw;
+            if (!(raw & PageTableEntry::P_MASK)) {
+                return TRY_TO_CLEAR_UNPRESENT_PAGE;
+            }
+            phyaddr_t pte_phyaddr = align_down(raw, _4KB_SIZE) & PHYS_ADDR_MASK;
+            if (pte_phyaddr != phybase + (i - pte_index) * _4KB_SIZE)
+                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+        }
+        ksetmem_64(&pte_arr[pte_index], 0, sizeof(PageTableEntryUnion) * count);
+        bool all_clear = true;
+        for (uint16_t i = 0; i < 512; i++) {
+            if (pte_arr[i].raw) {
+                all_clear = false;
+                break;
+            }
+        }
+        if (all_clear) {
+            pgtable_page_free(pte_base);
+            PHYACC_WRITEU64(pde_base + pde_index * sizeof(PageTableEntryUnion), 0);
+
+            PageTableEntryUnion* pd_arr = (PageTableEntryUnion*)PHYACC_VA(pde_base);
+            bool pd_all_clear = true;
+            for (uint16_t i = 0; i < 512; i++) {
+                if (pd_arr[i].raw) {
+                    pd_all_clear = false;
+                    break;
+                }
+            }
+
+            if (pd_all_clear) {
+                pgtable_page_free(pde_base);
+                PHYACC_WRITEU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion), 0);
+
+                PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
+                bool pdpt_all_clear = true;
+                for (uint16_t i = 0; i < 512; i++) {
+                    if (pdpt_arr[i].raw) {
+                        pdpt_all_clear = false;
+                        break;
+                    }
+                }
+
+                if (pdpt_all_clear) {
+                    pgtable_page_free(pdpt_base);
+                    PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
+                }
+            }
+        }
+        return SUCCESS;
+    }
+
+    pages_clear_error_status pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    {
+        if (count == 0 || count > 512) {
+            pr_err("AddressSpace::disable_low_half_vm_interval: out of range\n");
+            return COUNT_OUT_OF_RANGE;
+        }
+        constexpr uint32_t _2MB_SIZE_LOCAL = 0x200000;
+        if (vaddr_base % _2MB_SIZE_LOCAL) return ADDRESS_NOT_ALIGNED;
+
+        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
+
+        if (pde_index + count > 512) return COUNT_OUT_OF_RANGE;
+
+        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        uint64_t pml4_addr = pml4_base + pml4_offset;
+        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+        phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
+        uint64_t pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
+
+        if (!(pdpte_raw & PageTableEntry::P_MASK)) {
+            return TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE;
+        } else {
+            if (pdpte_raw & PDPTE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+        }
+
+        phyaddr_t pde_base = align_down(pdpte_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
+
+        uint64_t expected_2mb = phybase / _2MB_SIZE_LOCAL;
+        PageTableEntryUnion* pd_arr = (PageTableEntryUnion*)PHYACC_VA(pde_base);
+        for (int i = 0; i < count; i++) {
+            uint64_t raw = pd_arr[pde_index + i].raw;
+            if (!(raw & PDE::PS_MASK)) {
+                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+            }
+            uint64_t pde_phyaddr = align_down(raw, _2MB_SIZE_LOCAL) & PHYS_ADDR_MASK;
+            if (pde_phyaddr != (expected_2mb + i) * _2MB_SIZE_LOCAL) {
+                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+            }
+        }
+        ksetmem_64(&pd_arr[pde_index], 0, sizeof(PageTableEntryUnion) * count);
+        if (will_invalidate_soon) {
+            for (int i = 0; i < count; i++) {
+                vaddr_t va = vaddr_base + (vaddr_t)i * _2MB_SIZE_LOCAL;
+                (void)va;   // 与拆分前一致：此路径历史上未发 invlpg
+            }
+        }
+
+        bool pde_all_empty = true;
+        for (int i = 0; i < 512; i++) {
+            if (pd_arr[i].raw) {
+                pde_all_empty = false;
+                break;
+            }
+        }
+        if (!pde_all_empty) return SUCCESS;
+
+        pgtable_page_free(pde_base);
+        PHYACC_WRITEU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion), 0);
+
+        PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
+        bool pdpt_all_empty = true;
+        for (int i = 0; i < 512; i++) {
+            if (pdpt_arr[i].raw) {
+                pdpt_all_empty = false;
+                break;
+            }
+        }
+        if (!pdpt_all_empty) return SUCCESS;
+
+        pgtable_page_free(pdpt_base);
+        PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
+        return SUCCESS;
+    }
+
+    pages_clear_error_status pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
+    {
+        if (count == 0 || count > 512) {
+            pr_err("AddressSpace::disable_low_half_vm_interval::_4lv_pdpte_1GB_entries_clear: invalid count\n");
+            return COUNT_OUT_OF_RANGE;
+        }
+        constexpr uint64_t _1GB_SIZE_LOCAL = 0x40000000ULL;
+        if (vaddr_base % _1GB_SIZE_LOCAL) return ADDRESS_NOT_ALIGNED;
+
+        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
+
+        if (pdpte_index + count > 512) return COUNT_OUT_OF_RANGE;
+
+        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        uint64_t pml4_addr = pml4_base + pml4_offset;
+        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+        phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
+
+        uint64_t expected_1gb = phybase / _1GB_SIZE_LOCAL;
+        PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
+        for (uint16_t i = 0; i < count; i++) {
+            uint64_t raw = pdpt_arr[pdpte_index + i].raw;
+            if (!(raw & PDPTE::PS_MASK)) return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+            uint64_t pdpte_phyaddr = align_down(raw, _1GB_SIZE_LOCAL) & PHYS_ADDR_MASK;
+            if (pdpte_phyaddr != (expected_1gb + i) * _1GB_SIZE_LOCAL)
+                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+        }
+        ksetmem_64(&pdpt_arr[pdpte_index], 0, sizeof(PageTableEntryUnion) * count);
+        for (uint16_t i = 0; i < count; i++) {
+            if (will_invalidate_soon) {
+                vaddr_t va = vaddr_base + (vaddr_t)i * _1GB_SIZE_LOCAL;
+                asm volatile("invlpg %0" : : "m"(va));
+            }
+        }
+
+        bool pdpt_all_empty = true;
+        for (uint16_t i = 0; i < 512; i++) {
+            if (pdpt_arr[i].raw) {
+                pdpt_all_empty = false;
+                break;
+            }
+        }
+        if (!pdpt_all_empty) return SUCCESS;
+
+        pgtable_page_free(pdpt_base);
+        PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
+        return SUCCESS;
+    }
+};
+
+uint64_t min_u64(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+}  // namespace
+
+KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
+{
+    KURD_t success = default_success();
+    KURD_t fail = default_fail();
+    KURD_t fatal = default_fatal();
+    success.event_code = EVENT_CODE_ENABLE_VMENTRY;
+    fail.event_code = EVENT_CODE_ENABLE_VMENTRY;
+    fatal.event_code = EVENT_CODE_ENABLE_VMENTRY;
+
+    vaddr_t curr_vaddr = interval.vbase();
+    phyaddr_t curr_paddr = interval.pbase();
+    vaddr_t end_vaddr = interval.vbase() + interval.byte_cnt();
+    bool is_reach_va_bottom = false;
+    if (curr_vaddr < ADDR_VM_BOTTOM) {
+        uint32_t gap = ADDR_VM_BOTTOM - curr_vaddr;
+        curr_vaddr = ADDR_VM_BOTTOM;
+        curr_paddr += gap;
+        is_reach_va_bottom = true;
+    }
+    if (curr_vaddr >= end_vaddr ||
+        end_vaddr > (pglv_4_or_5 ? PAGE_LV4_USERSPACE_SIZE : PAGE_LV5_USERSPACE_SIZE) ||
+        curr_vaddr % _4KB_SIZE ||
+        end_vaddr % _4KB_SIZE) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+        return fail;
+    }
+
+    lowhalf_enable_ctx ctx{};
+    ctx.access = interval.access;
+    ctx.cache = cache_strategy_to_idx(interval.access.cache_strategy);
+    ctx.pml4_base = pml4_phybase;
+    ctx.kernel_space = (this == gKernelSpace);
+
+    seg_to_pages_info_pakage_t package = interval.to_pages_info();
+    uint16_t contain = 0;
+    if (pglv_4_or_5 == PAGE_TBALE_LV::LV_4) {
+        spinrwlock_interrupt_about_write_guard lock_guard(lock);
+        for (int i = 0; i < 5; i++) {
+            auto& entry = package.entryies[i];
+            if (entry.num_of_pages == 0) continue;
+            uint64_t psize = entry.page_size_in_byte;
+            if (psize == 0) goto page_size_invalid;
+            if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
+                fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+                goto bad_vmentry_unlock;
+            }
+            switch (entry.page_size_in_byte) {
+            case _1GB_SIZE: {
+                uint64_t left = entry.num_of_pages;
+                uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
+                uint64_t processed = 0;
+                while (left > 0) {
+                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
+                    phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
+                    vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
+                    contain = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
+                    if (contain == OS_OUT_OF_MEMORY) goto pages_runout_chech;
+                    if (contain != 0) goto sub_step_invalid;
+                    left -= this_count;
+                    processed += this_count;
+                    pdpte_idx = 0;
+                }
+                break;
+            }
+            case _2MB_SIZE: {
+                uint64_t left = entry.num_of_pages;
+                uint16_t pde_idx = (entry.vbase / _2MB_SIZE) & 0x1FF;
+                uint64_t processed = 0;
+                while (left > 0) {
+                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pde_idx));
+                    phyaddr_t this_phybase = entry.phybase + processed * _2MB_SIZE;
+                    vaddr_t this_vbase = entry.vbase + processed * _2MB_SIZE;
+                    contain = ctx.pde_2mb(this_phybase, this_vbase, this_count);
+                    if (contain == OS_OUT_OF_MEMORY) goto pages_runout_chech;
+                    if (contain != 0) goto sub_step_invalid;
+                    left -= this_count;
+                    processed += this_count;
+                    pde_idx = 0;
+                }
+                break;
+            }
+            case _4KB_SIZE: {
+                uint64_t left = entry.num_of_pages;
+                uint16_t pte_idx = (entry.vbase / _4KB_SIZE) & 0x1FF;
+                uint64_t processed = 0;
+                while (left > 0) {
+                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pte_idx));
+                    phyaddr_t this_phybase = entry.phybase + processed * _4KB_SIZE;
+                    vaddr_t this_vbase = entry.vbase + processed * _4KB_SIZE;
+                    contain = ctx.pte_4kb(this_phybase, this_vbase, this_count);
+                    if (contain == OS_OUT_OF_MEMORY) goto pages_runout_chech;
+                    if (contain != 0) goto sub_step_invalid;
+                    left -= this_count;
+                    processed += this_count;
+                    pte_idx = 0;
+                }
+                break;
+            }
+            default:
+                goto page_size_invalid;
+            }
+        }
+        occupyied_size += (end_vaddr - curr_vaddr);
+        goto success;
+    } else {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
+    }
+
+success:
+    if (is_reach_va_bottom) {
+        success.result = result_code::SUCCESS_BUT_SIDE_AFFECTS;
+        success.reason = enable_vmentry_results::SUCCESS_BUT_SIDE_AFFECTS::REASON_CODE_MAP_LOW_16K;
+    }
+    return success;
+page_size_invalid:
+    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALID_PAGE_SIZE;
+    return fatal;
+bad_vmentry_unlock:
+    return fail;
+sub_step_invalid:
+    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_TRY_TO_GET_SUB_PAGE_IN_ATOM_PAGE;
+pages_runout_chech:
+    return KURD_t();
+}
+
+KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval)
+{
+    KURD_t success = default_success();
+    KURD_t fail = default_fail();
+    KURD_t fatal = default_fatal();
+    success.event_code = EVENT_CODE_DISABLE_VMENTRY;
+    fail.event_code = EVENT_CODE_DISABLE_VMENTRY;
+    fatal.event_code = EVENT_CODE_DISABLE_VMENTRY;
+
+    vaddr_t end_vaddr = interval.vbase() + interval.byte_cnt();
+    if (interval.vbase() >= end_vaddr ||
+        end_vaddr > (pglv_4_or_5 ? PAGE_LV4_USERSPACE_SIZE : PAGE_LV5_USERSPACE_SIZE) ||
+        interval.pbase() < 16 * _4KB_SIZE) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+        return fail;
+    }
+
+    uint64_t currunt_roottb_phyaddr = 0;
+    asm volatile("mov %%cr3, %0" : "=r"(currunt_roottb_phyaddr));
+    lowhalf_clear_ctx ctx{};
+    ctx.pml4_base = pml4_phybase;
+    ctx.will_invalidate_soon =
+        align_down(currunt_roottb_phyaddr, _4KB_SIZE) == this->pml4_phybase;
+
+    seg_to_pages_info_pakage_t package = interval.to_pages_info();
+    pages_clear_error_status clear_status = SUCCESS;
+    if (pglv_4_or_5 == PAGE_TBALE_LV::LV_4) {
+        spinrwlock_interrupt_about_write_guard lock_guard(lock);
+        switch (package.congruence_level) {
+        case congruence_level_1gb: {
+            for (int i = 0; i < 5; i++) {
+                auto& entry = package.entryies[i];
+                if (entry.num_of_pages == 0) continue;
+                uint64_t psize = entry.page_size_in_byte;
+                if (psize == 0) goto page_size_invalid;
+                if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
+                    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+                    goto bad_vmentry_unlock;
+                }
+                switch (entry.page_size_in_byte) {
+                case _1GB_SIZE: {
+                    uint64_t left = entry.num_of_pages;
+                    uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
+                    uint64_t processed = 0;
+                    while (left > 0) {
+                        uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
+                        phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
+                        vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
+                        clear_status = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
+                        if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
+                        left -= this_count;
+                        processed += this_count;
+                        pdpte_idx = 0;
+                    }
+                    break;
+                }
+                case _2MB_SIZE: {
+                    clear_status = ctx.pde_2mb(entry.phybase, entry.vbase,
+                                               static_cast<uint16_t>(entry.num_of_pages));
+                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
+                    break;
+                }
+                case _4KB_SIZE: {
+                    clear_status = ctx.pte_4kb(entry.phybase, entry.vbase,
+                                               static_cast<uint16_t>(entry.num_of_pages));
+                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
+                    break;
+                }
+                default:
+                    goto page_size_invalid;
+                }
+            }
+            break;
+        }
+        case congruence_level_2mb: {
+            for (int i = 0; i < 5; i++) {
+                auto& entry = package.entryies[i];
+                if (entry.num_of_pages == 0) continue;
+                uint64_t psize = entry.page_size_in_byte;
+                if (psize == 0) goto page_size_invalid;
+                if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
+                    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+                    goto bad_vmentry_unlock;
+                }
+                switch (entry.page_size_in_byte) {
+                case _2MB_SIZE: {
+                    for (uint64_t j = 0; j < entry.num_of_pages; j++) {
+                        clear_status = ctx.pde_2mb(entry.phybase + j * _2MB_SIZE,
+                                                   entry.vbase + j * _2MB_SIZE, 1);
+                        if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
+                    }
+                    break;
+                }
+                case _4KB_SIZE: {
+                    clear_status = ctx.pte_4kb(entry.phybase, entry.vbase,
+                                               static_cast<uint16_t>(entry.num_of_pages));
+                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
+                    break;
+                }
+                default:
+                    goto page_size_invalid;
+                }
+            }
+            break;
+        }
+        case congruence_level_4kb: {
+            for (int i = 0; i < 5; i++) {
+                auto& entry = package.entryies[i];
+                if (entry.page_size_in_byte != _4KB_SIZE) continue;
+                for (uint64_t j = 0; j < entry.num_of_pages; j++) {
+                    clear_status = ctx.pte_4kb(entry.phybase + j * _4KB_SIZE,
+                                               entry.vbase + j * _4KB_SIZE, 1);
+                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
+                }
+            }
+            break;
+        }
+        default:
+            goto page_size_invalid;
+        }
+        occupyied_size -= interval.byte_cnt();
+        goto success;
+    } else {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
+        return fail;
+    }
+
+success:
+    return success;
+page_size_invalid:
+    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALID_PAGE_SIZE;
+    return fatal;
+bad_vmentry_unlock:
+    return fail;
+sub_step_invalid:
+    switch (clear_status) {
+    case pages_clear_error_status::TRY_TO_CLEAR_UNPRESENT_PAGE:
+        fatal.reason = disable_vmentry_results::FATAL_REASONS::REASON_CODE_TRY_TO_CLEAR_UNPRESENT_PAGE;
+        break;
+    case pages_clear_error_status::TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE:
+        fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_TRY_TO_GET_SUB_PAGE_IN_ATOM_PAGE;
+        break;
+    case pages_clear_error_status::CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY:
+        fatal.reason = disable_vmentry_results::FATAL_REASONS::REASON_CODE_CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+        break;
+    default:
+        fatal.reason = disable_vmentry_results::FATAL_REASONS::REASON_CODE_OTHER_PAGES_SET_FATAL;
+    }
+    return fatal;
+}
