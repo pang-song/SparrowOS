@@ -49,6 +49,11 @@
  *   · interval —— 堆分配（kpoolmemmgr）：per-process、无共享、无全局遍历；
  *                插入 process_vm_table 前 placement new，释放前先从 intervals
  *                树摘除并清空 bindings。
+ *   · VA 分配 —— process_vm_table::alloc_available_space()：照
+ *                kspace_vm_table_t 的空洞扫描（last_alloc_end_ 快路径 →
+ *                最高 interval 之后 → 窗口底部重扫）。只返回基址、不插入；
+ *                调用方持表写锁并在同一临界区 insert_interval。
+ *                窗口常量见 USER_VA_ARENA_BOTTOM / USER_VA_ARENA_TOP。
  *
  *   ⚠️ §3.4.1 条件 5：ISR / NMI / **fault 处理体**内一律禁止分配。所以 pages
  *   的 insert 若落在 #PF 处理体内，与条件 5 冲突；这要求缺页路径把「建 chunk +

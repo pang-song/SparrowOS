@@ -25,6 +25,13 @@
 
 class AddressSpace;   /* 页表机制层；本层只持指针 */
 
+/* 用户低半区 VA 分配窗（v0.0.0 固定策略）：
+ *   · 底部避开 0..64K 的哨兵/保留区；
+ *   · 顶部取 4 级页表用户半区上界（不含），end 允许等于该值。
+ * 分配从上次分配末尾继续向上吞；失败后回退到窗口内空洞重扫。 */
+inline constexpr uint64_t USER_VA_ARENA_BOTTOM = 0x0000000000010000ull;  /* 64 KiB */
+inline constexpr uint64_t USER_VA_ARENA_TOP    = 0x0000800000000000ull;  /* 低半区顶（不含） */
+
 /* RBTree 的 Compare 签名是 int(const T&, const T&)，T = ummu_interval_t*。 */
 inline int ummu_interval_ptr_cmp(ummu_interval_t* const& a, ummu_interval_t* const& b)
 {
@@ -48,6 +55,12 @@ public:
 
     bool erase_interval(ummu_interval_t& iv);
 
+    /* 在用户低半区空洞里吞一段 [vbase, vbase+size)（只返回基址，不插入）。
+     * 不自带锁：调用方必须持本表写锁，并在同一临界区里完成 insert_interval，
+     * 否则 alloc 与 insert 之间会被别的分配插队。
+     * 返回 0 = 窗口内没有足够连续空间。 */
+    uint64_t alloc_available_space(uint64_t size, uint64_t align = 0x1000);
+
     size_t interval_count() const { return count_; }
 
     AddressSpace* address_space = nullptr;   /* 反查刷 TLB 用 */
@@ -56,6 +69,7 @@ public:
 private:
     Ktemplats::RBTree<ummu_interval_t*, ummu_interval_ptr_cmp> intervals;
     size_t count_ = 0;            /* RBTree::size() 是 O(n)，这里维护 O(1) 计数 */
+    uint64_t last_alloc_end_ = 0; /* 上次 alloc 的末尾；连续向上吞的快路径 */
 };
 
 inline ummu_interval_t* process_vm_table::find_by_vaddr(uint64_t vaddr)
@@ -125,4 +139,52 @@ inline bool process_vm_table::erase_interval(ummu_interval_t& iv)
     if (!intervals.erase(&iv)) return false;
     --count_;
     return true;
+}
+
+inline uint64_t process_vm_table::alloc_available_space(uint64_t size, uint64_t align)
+{
+    if (size == 0) return 0;
+    if (align == 0) align = 0x1000;
+    if ((align & (align - 1)) != 0) return 0;                  /* 只接受 2 的幂 */
+    if (size > USER_VA_ARENA_TOP - USER_VA_ARENA_BOTTOM) return 0;
+
+    auto round_up = [align](uint64_t v) -> uint64_t {
+        return (v + align - 1) & ~(align - 1);
+    };
+
+    /* 从 start 起向上扫：跳过既有 interval，返回第一个装得下的洞。
+     * intervals 按 vbase 升序。 */
+    auto scan_from = [&](uint64_t start) -> uint64_t {
+        uint64_t cand = round_up(start);
+        if (cand < USER_VA_ARENA_BOTTOM) cand = round_up(USER_VA_ARENA_BOTTOM);
+        if (cand > USER_VA_ARENA_TOP || size > USER_VA_ARENA_TOP - cand) return 0;
+
+        for (auto it = intervals.begin(); it != intervals.end(); ++it) {
+            ummu_interval_t* iv = *it;
+            if (iv->vend <= cand) continue;
+            if (iv->vbase >= cand + size) return cand;          /* 洞够大 */
+            cand = round_up(iv->vend);                          /* 与区间重叠：推到尾部 */
+            if (cand > USER_VA_ARENA_TOP || size > USER_VA_ARENA_TOP - cand)
+                return 0;
+        }
+        return cand;
+    };
+
+    uint64_t got = 0;
+    if (last_alloc_end_ != 0) {
+        /* 快路径：从上次分配末尾继续向上吞。 */
+        got = scan_from(last_alloc_end_);
+    }
+    if (got == 0 && !intervals.empty()) {
+        /* 次选：从最高 interval 之后继续吞（与 kspace_vm_table 同序）。 */
+        auto it = intervals.end();
+        --it;
+        got = scan_from((*it)->vend);
+    }
+    if (got == 0) {
+        /* 兜底：从窗口底部重扫空洞（munmap 之后复用低地址）。 */
+        got = scan_from(USER_VA_ARENA_BOTTOM);
+    }
+    if (got != 0) last_alloc_end_ = got + size;
+    return got;
 }
