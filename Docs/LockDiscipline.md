@@ -134,6 +134,19 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 5. **ISR / NMI / fault 处理体内一律禁止分配**（`cli` 挡得住可屏蔽中断，挡不住
    NMI/MCE；同核被打断者正持 `hcb_lock` 时即自旋等自己）。
 
+**条件 5 的边界：raw fault body vs priv shadow（2026-12-07 登记）。**
+用户态 #PF 的落点不是铁板一块，按「是否已 iretq 到 priv_stack」分两段：
+
+| 段 | 栈 | IF | 可抢占 | 可分配 | 定位 |
+|---|---|---|---|---|---|
+| **raw fault body** | 每 CPU `TSS.RSP0` 栈 | 0 | 否 | **禁止** | 只做：读 CR2/errcode、`filt_frame`、存用户现场到 `uctx`、填 `priv_ctx` + `choose=priv`、`atomic_load()` 切走 |
+| **priv shadow** | 本 task `priv_stack` | 1（`INIT_DEFAULT_RFLAGS=0x202`） | **是**（时钟可打断） | **允许**（同线程上下文） | 真正的 fault 回调：建 chunk、抓页、页缓存 I/O、阻塞 |
+
+分界线 = 一条 `iretq`：之前是 fault 处理体（条件 5 禁止分配），之后是线程
+上下文（可以 `kalloc`/`operator new`）。实现上不要在 raw body 里建 chunk；
+把「建 chunk + 挂 pages 树」放到 priv shadow 的回调里。
+（详见 `Docs/SparrowOS_user_call/ummu_fault_upcall_draft.md`。）
+
 现场实现：`kspace_vm_table_t::insert / remove`（`KspacMapMgr.cpp`）——字符串在锁外
 复制，节点在表锁内 `new` / `delete`；`RC` 见 `allocate_node` / `deallocate_node`。
 
