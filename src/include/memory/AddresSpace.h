@@ -259,7 +259,13 @@ private:
     public:
     void all_node_print();
     kspace_vm_table_t();
-    Node* search(vaddr_t vaddr);//是否落在对应区间 [core_map.vbase(), core_map.vbase()+byte_cnt())
+    // 锁内定位并【值拷贝】命中区间：vaddr 落在某区间 [vbase, vbase+byte_cnt())
+    // 时返回 true，*out 为锁内快照。
+    // 为什么不返回 Node*：旧接口解锁后交付节点指针，调用方在锁外读 data，
+    // 一旦并发 remove，erase 会 free 节点和字符串 —— 悬空引用。
+    // 副本的 interval_name 一律置空：字符串所有权仍归节点，解锁后就可能被释放；
+    // 需要名字的调试路径用 snapshot_after / all_node_print（它们自己做了拷贝）。
+    bool search(vaddr_t vaddr, kernel_vm_desc* out);
     // 三段拷贝 + 节点/字符串内部分配：
     //   · 外部传入的 interval_name 只在本调用期间有效；insert 在堆上复制一份，
     //     节点被 erase/clear 时由 deallocate_node 确定性释放；

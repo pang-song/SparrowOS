@@ -199,9 +199,11 @@ uint32_t kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
     return count;
 }
 
-kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
-    /* 关中断 + 表锁：缺页/IRQ 的按需映射路径也会增删此树，裸 lock() 会留下
-     * 「持锁但 IF=1」的窗口（同核中断重入即自旋等自己）。 */
+bool kspace_vm_table_t::search(vaddr_t vaddr, kernel_vm_desc* out)
+{
+    if (out == nullptr) return false;
+    /* 关中断 + 表锁：缺页/IRQ 的按需映射路径也会增删此树。锁内只做值拷贝，
+     * 解锁后交付的是副本，不携带节点指针（节点随时可能被 erase 释放）。 */
     spinlock_interrupt_about_guard g(lock);
     Node* cur = root;
     while (cur) {
@@ -212,10 +214,14 @@ kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
         } else if (vaddr >= e) {
             cur = cur->right;
         } else {
-            return cur;
+            *out = cur->data;
+            /* 字符串所有权归节点：副本不转交指针，解锁后它可能已被释放。
+             * 需要名字的调用方用 snapshot_after / all_node_print。 */
+            out->interval_name = nullptr;
+            return true;
         }
     }
-    return nullptr;
+    return false;
 }
 
 kspace_vm_table_t::Node* kspace_vm_table_t::allocate_node(const kernel_vm_desc& val)
