@@ -221,7 +221,7 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `FPA_modify` | spinlock | FPA 元数据 | memory | 待补 | 待登记 |
 | `BuddyControlBlock::lock` | trylock | BCB 空闲链表 / bitmap（`FreePagesAllocator::alloc` try-lock 失败即换下一个 BCB；`free` 用阻塞 spin） | memory | **最低（层 1）**：`… > GMlock > bcb.lock`；锁内不做 I/O / 分配 | **2026-12-07 登记** |
 | `hcb_lock` | trylock | heap 控制块 | memory | **层 3**：`table_lock > hcb_lock > GMlock > bcb.lock`。`kalloc` 的 Phase 1/2 是 try-lock 失败换堆，Phase 3 `first_linekd_heap` 才阻塞。**冷堆 online 时在 `hcb_lock` 内取 `GMlock`**（`HCB_v2::online` → `enable_VMentry`），这条边只允许这个方向。**必须 irq-save**：`kalloc/kfree` 持它时同核中断会重入（NVMe CQ ISR → `bq_pop_all` → `operator delete` → `kfree`）；已用 `spintrylock_*_interrupt_about_guard` | 2026-11-17 止血（KVM 自死锁）；2026-12-07 补锁序层与 `hcb > GM` 边 |
-| `kspace_vm_table_t::lock` | spinlock | 内核 VA 区间红黑树（节点指针 / 旋转 / `last_alloc_end`） | memory | **层 4**：`modify_lock > 本锁 > hcb_lock`。**必须 irq-save**（2026-12-07 从裸 `lock()` 改为 `spinlock_interrupt_about_guard`）。临界区内允许 `new`/`delete` 节点（§3.4.1 受控例外）；调试用 `all_node_print` 锁内 `pr_info` 属已知延迟成本 | **新增 2026-12-07** |
+| `kspace_vm_table_t::lock` | spinlock | 内核 VA 区间红黑树（节点指针 / 旋转 / `last_alloc_end`） | memory | **层 4**：`modify_lock > 本锁 > hcb_lock`。**必须 irq-save**（2026-12-07 从裸 `lock()` 改为 `spinlock_interrupt_about_guard`）。临界区内允许 `new`/`delete` 节点（§3.4.1 受控例外）；锁内不做 I/O（`all_node_print` / `snapshot_after` 均为锁内拷贝、锁外输出） | **新增 2026-12-07** |
 | `KspacePageTable::GMlock` | spinlock | 内核页表结构（`kspaceUPpdpt` 及下层 PD/PT 写入） | memory | **层 2**：`table_lock > hcb_lock > GMlock > bcb.lock`；`modify_lock > GMlock`。**禁止持本锁分配**（见 §3.4.1 条件 4） | **新增 2026-12-07** |
 | `kspace_pagetable_modify_lock` | spinlock | 「内核 VA 区间树 + 页表结构」组合原子性（`Kspace_pinterval_alloc_and_map` / `Kspace_phyaddr_direct_unmap` / `mem_init` / 提交栈 territory） | memory | **层 5（最外）**：`modify_lock > table_lock`、`modify_lock > GMlock`；不得在其内取 `task_lock` / 睡眠锁 | **新增 2026-12-07** |
 | `AddressSpace::lock`（低半区映射） | rwlock | 进程虚拟地址空间 | memory | 待补 | 待登记 |
@@ -341,6 +341,12 @@ kspace_pagetable_modify_lock  >  kspace_vm_table_t::lock  >  hcb_lock  >  GMlock
      双重解锁（§四.2）。
    附带登记：`table_lock > hcb_lock > GMlock > bcb.lock` 全序，以及
    `hcb_lock → GMlock`（冷堆 online）这条不显眼的边。
+   后续同批修复（不改变锁序，故不再单独改条文）：
+   · `all_node_print` 改为锁内拷贝、锁外 `pr_info`（名字一并拷进栈上小批）；
+   · `alloc_available_space` 空隙扫描的 `do/while(front_node != maxnode)`
+     空指针解引用（单节点树 / 走到最右节点后必崩）；
+   · `search()` 由「解锁后返回 `Node*`」改为「锁内值拷贝 `kernel_vm_desc`」，
+     副本 `interval_name` 置空，杜绝并发 `erase` 下的悬空读。
 
 ---
 
