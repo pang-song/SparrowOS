@@ -1,0 +1,17 @@
+# user_0_0_0.txt —— v0.0.0 用户程序验收脚本（WP7）
+#
+# 一条命令：把 initramfs 里的 /tests/uhello 作为 ring-3 用户进程跑 200 ms，
+# 然后由 kshell 主线程观察 + 收尸。
+#
+# 判绿（见 Docs/SparrowOS_user_call/v0.0.0_implementation_plan_draft.md §0）：
+#   · 串口有 ##KSH_READY##（已有）；
+#   · uexec 返回后打印 task 状态、退出码、mmap/munmap 返回、页计数 before/after；
+#   · 退出码 = 7（uhello 全部检查通过）；
+#   · uhello 内部等价断言：mmap 返回 3 页且页对齐、前 3 页全 0、
+#     写 pattern 后读回一致、munmap 返回 0、.init_array 跑过、.bss 全 0；
+#   · 收尸后 FPA 空闲页数回到执行前。
+#
+# 语法限制（SCRIPT 前端，Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §4.1）：
+# 一行一条命令、行首 '#' 整行注释；不支持变量/分支/引号/续行/行尾注释。
+# 所以本文件只有下面这一条命令行。
+uexec /tests/uhello 200000

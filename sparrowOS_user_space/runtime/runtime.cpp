@@ -1,0 +1,164 @@
+/*
+ * sparrowOS_user_space/runtime/runtime.cpp —— v0.0.0 freestanding C++ runtime（程序侧）
+ *
+ * 提供（见 user_program_profile_v0.0_draft.md §2）：
+ *   1. _start：16 字节对齐栈 → 跑 .init_array → user_main() → exit(0)
+ *      （user_main 自己调用 user_exit 时走不到 exit(0)）
+ *   2. memcpy / memset / memmove / memcmp 的 GPR 版
+ *      —— 不链接内核实现，也不用 libc/libgcc；-mgeneral-regs-only 下
+ *         编译器不会生成 SSE 版本，这里再显式用 rep movs/stos 钉死。
+ *   3. syscall shim：int $227，参数按 SysV 六寄存器
+ *      rdi/rsi/rdx/rcx/r8/r9，rax 进 rax 出。
+ *
+ * 注意：加载器不代跑 .init_array；有全局构造就必须走这里。
+ */
+
+#include "user_runtime.h"
+
+/* ------------------------------------------------------------------ */
+/* 类型：不用任何标准头，全部用内建类型                                 */
+/* ------------------------------------------------------------------ */
+using u8 = unsigned char;
+using u64 = unsigned long;
+
+/* ------------------------------------------------------------------ */
+/* 1. 内存原语（GPR only）                                             */
+/* ------------------------------------------------------------------ */
+extern "C" void* memcpy(void* dst, const void* src, u64 n)
+{
+    void* ret = dst;
+    /* DF 契约：用户态入口 RFLAGS.DF=0；这里显式 cld 保证不依赖上一手。 */
+    asm volatile("cld; rep movsb"
+                 : "+D"(dst), "+S"(src), "+c"(n)
+                 :
+                 : "memory");
+    return ret;
+}
+
+extern "C" void* memset(void* dst, int c, u64 n)
+{
+    void* ret = dst;
+    asm volatile("cld; rep stosb"
+                 : "+D"(dst), "+c"(n)
+                 : "a"(c)
+                 : "memory");
+    return ret;
+}
+
+extern "C" void* memmove(void* dst, const void* src, u64 n)
+{
+    if (dst == src || n == 0)
+        return dst;
+
+    u64 d = (u64)dst;
+    u64 s = (u64)src;
+
+    /* 不重叠 / 目标在源之前：正着拷。 */
+    if (d < s || d >= s + n)
+        return memcpy(dst, src, n);
+
+    /* 重叠且目标在后：从尾往头拷，DF=1 窗口内完成后立刻 cld。 */
+    u8* dp = (u8*)dst + n;
+    const u8* sp = (const u8*)src + n;
+    asm volatile("std; rep movsb; cld"
+                 : "+D"(dp), "+S"(sp), "+c"(n)
+                 :
+                 : "memory");
+    return dst;
+}
+
+extern "C" int memcmp(const void* a, const void* b, u64 n)
+{
+    const u8* p = (const u8*)a;
+    const u8* q = (const u8*)b;
+    while (n-- != 0)
+    {
+        if (*p != *q)
+            return (int)*p - (int)*q;
+        ++p;
+        ++q;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. 系统调用 shim（int $227）                                         */
+/* ------------------------------------------------------------------ */
+namespace {
+
+/* 六个参数全用：rax 编码里 class 在 [63:62]、nr 在 [61:0]。
+ * 用显式寄存器变量，防止编译器把 rcx/r8/r9 挪走（它们同时是
+ * 参数寄存器和潜在的临时寄存器）。 */
+long syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
+{
+    register u64 r_rax asm("rax") = nr;
+    register u64 r_rdi asm("rdi") = a0;
+    register u64 r_rsi asm("rsi") = a1;
+    register u64 r_rdx asm("rdx") = a2;
+    register u64 r_rcx asm("rcx") = a3;
+    register u64 r_r8  asm("r8")  = a4;
+    register u64 r_r9  asm("r9")  = a5;
+
+    asm volatile("int $227"
+                 : "+r"(r_rax)
+                 : "r"(r_rdi), "r"(r_rsi), "r"(r_rdx),
+                   "r"(r_rcx), "r"(r_r8),  "r"(r_r9)
+                 : "memory", "cc");
+    return (long)r_rax;
+}
+
+}  /* namespace */
+
+extern "C" long user_mmap(void* addr, unsigned long length, unsigned long prot,
+                          unsigned long flags, long fd, unsigned long offset)
+{
+    return syscall6(UABI_SYS_MMAP, (u64)addr, (u64)length, (u64)prot,
+                    (u64)flags, (u64)fd, (u64)offset);
+}
+
+extern "C" long user_munmap(void* addr, unsigned long length)
+{
+    return syscall6(UABI_SYS_MUNMAP, (u64)addr, (u64)length, 0, 0, 0, 0);
+}
+
+extern "C" [[noreturn]] void user_exit(int status)
+{
+    (void)syscall6(UABI_SYS_EXIT, (u64)(long)status, 0, 0, 0, 0, 0);
+    /* exit 永不返回；真回来了说明内核 dispatcher 坏了，直接 ud2 留现场。 */
+    __builtin_unreachable();
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. 入口                                                             */
+/* ------------------------------------------------------------------ */
+extern "C" void (*__init_array_start[])();
+extern "C" void (*__init_array_end[])();
+
+extern "C" void __user_start()
+{
+    for (void (**fn)() = __init_array_start; fn != __init_array_end; ++fn)
+        (*fn)();
+
+    user_main();
+
+    /* user_main 正常返回 = 成功；测试程序自己 exit(N) 时走不到这里。 */
+    user_exit(0);
+}
+
+/*
+ * _start 只做三件事：对齐栈、调 __user_start、兜底 ud2。
+ * 入口契约（user_elf_abi §2.5）：初始 RSP = stack_vbase + 16K - 16，
+ * 已是 16 对齐；这里再 andq 一次，保证 SysV 调用约定成立
+ * （call 之后被调方看到 rsp % 16 == 8）。
+ */
+asm(
+    ".section .text.start,\"ax\",@progbits\n"
+    ".globl _start\n"
+    ".type  _start,@function\n"
+    "_start:\n"
+    "    andq $-16, %rsp\n"
+    "    xorl %ebp, %ebp\n"
+    "    call __user_start\n"
+    "    ud2\n"
+    ".size _start, . - _start\n"
+    ".text\n");
