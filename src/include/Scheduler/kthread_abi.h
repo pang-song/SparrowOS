@@ -38,6 +38,12 @@ extern "C" {
     // 高精度睡眠（调用号 10）：把任务的内嵌 timer_node 挂进本核 deadline 队列，
     // 由时钟 ISR 按队首精确唤醒。老 1 号 `sleep` 已退役（2026-12-07）。
     void kthread_sleep_hres(miusecond_time_stamp_t offset);
+    // v0.0.0.1 用户 task 的 class-2 nanosleep：把**用户帧**存进 uctx（不碰
+    // priv_ctx）、置 blocked、挂同一个 deadline 队列；到点由
+    // sched_timer_wake_task 唤醒，调度器按 choose==u_ctx 从 uctx iret 回用户态。
+    // 永不返回（返回 = 调度器在 blocked 路径上折返，就地 panic）。
+    // 调用前提：t 正在 running、frame->CS.RPL==3、*frame 已含最终返回值。
+    void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us);
     ckurd wakeup_thread(uint64_t tid, bool front_insert = false);
     // 指针版（调用号 7）：arg0 直接是等待队列本体，无查表、无句柄。
     //   · 判谓词 + 入队在 q->lock 一个临界区内完成（见 Ktemplats::locked_list 注释）

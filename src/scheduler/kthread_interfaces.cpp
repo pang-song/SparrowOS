@@ -435,35 +435,53 @@ static uint64_t sched_timer_wake_task(void* ctx)
     return TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
 }
 
-[[noreturn]] void kthread_sleep_hres_cppenter(x64_standard_context_v2*context)
+/* 把「当前 running 任务」按微秒 deadline 睡下去。调用方必须已经确认：任务
+ * 处于 running，且 frame 里的现场就是醒来后要恢复的现场。分流在
+ * kthread_common_save 内按 CS.RPL 完成：内核帧 → priv_ctx，用户帧 → uctx。 */
+[[noreturn]] static void sleep_hres_commit(task* sleeper_task,
+                                           x64_standard_context_v2* frame,
+                                           uint64_t us)
 {
     per_processor_scheduler* scheduler = get_self_scheduler();
-    task* sleeper_task = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
     ktime::per_cpu_timer_base& base = ktime::timer_base();
     {
         spinlock_interrupt_about_guard g(sleeper_task->task_lock);
-        kthread_common_save(context, true, sleeper_task);
+        kthread_common_save(frame, true, sleeper_task);
         ktime::timer_node& n = sleeper_task->timer_node;
-        n.ddline_us = ktime::get_microsecond_stamp() + context->rdi;
+        n.ddline_us = ktime::get_microsecond_stamp() + us;
         n.seq       = base.next_seq();
         n.func      = &sched_timer_wake_task;
         n.ctx       = sleeper_task;
         n.kind      = ktime::node_kind::wake_task;
         n.next_due  = nullptr;
         if (!sleeper_task->set_blocked())
-            panic_with_kurd(context, make_kthreads_set_state_fatal());
+            panic_with_kurd(frame, make_kthreads_set_state_fatal());
         sleeper_task->on_blockers_queue_bit = true;
         sleeper_task->task_event_shift(task::event_type_t::sleep);
         /* 先置 blocked 再入队：否则 ISR 可能先摘走节点、而任务还没进入 blocked。 */
         if (!base.insert(n))
-            panic_v2(context, "hres sleep: duplicate timer node (task already queued)");
+            panic_v2(frame, "hres sleep: duplicate timer node (task already queued)");
     }
     /* 队首可能因这次插入变早 —— 立刻判一次是否需要重武装。 */
     base.arm_if_needed(ktime::get_microsecond_stamp());
 
     scheduler->next_task_with_routine();
-    panic_with_kurd(context, make_kthreads_set_state_fatal(),
+    panic_with_kurd(frame, make_kthreads_set_state_fatal(),
                     (char*)"scheduler returned after hres sleep (blocked task)");
+}
+
+[[noreturn]] void kthread_sleep_hres_cppenter(x64_standard_context_v2*context)
+{
+    task* sleeper_task = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    sleep_hres_commit(sleeper_task, context, context->rdi);
+}
+
+/* v0.0.0.1 class-2 用户睡眠：与 kthread_sleep_hres 同一条 deadline 队列，
+ * 区别只在「保存到哪」—— 用户帧进 uctx，醒来由 sched() 按 choose==u_ctx
+ * 直接 iret 回 ring3，不经过本函数的返回路径。 */
+void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us)
+{
+    sleep_hres_commit(t, frame, us);
 }
 
 // ── 指针版 block_if_equal（调用号 7，唯一的阻塞入口）──────────────────
