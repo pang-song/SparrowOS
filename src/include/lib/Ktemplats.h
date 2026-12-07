@@ -272,6 +272,202 @@ public:
     iterator begin() { return iterator(m_head); }
     iterator end()   { return iterator(nullptr); }
 };
+
+/* ════════════════════════════════════════════════════════════════════════
+ * ListIntrusiveNode / ListIntrusive —— 侵入式双向链表（零分配）
+ *
+ * 与 list_doubly 的分工（两者互不影响，list_doubly 一行未改）：
+ *   · list_doubly   —— 容器**拥有**节点：allocate_node/deallocate_node 可覆写
+ *                      成池分配，push 自动建节点、clear 自动释放；
+ *   · ListIntrusive —— 节点**嵌在调用方元素里**，轮子不分配、不释放、也没有任何
+ *                      分配接口。同一元素可嵌多个 ListIntrusiveNode → 同时挂多
+ *                      条链（UMMU 的 proxy_node_t 就同时挂「interval 有序链」和
+ *                      「proxy 反查链」）。
+ *
+ * 成员判定：
+ *   · 节点带 `linked` 哨兵位；memset 0 / 值初始化 `{}` 即「不在链中」，与
+ *     RBIntrusiveNode::queued 同一口径。**不要**用 prev==nullptr 判成员——
+ *     链表头元素的 prev 本来就是 nullptr，会和「未入链」撞车。
+ *   · 元素被 memcpy 时 linked/prev/next 会跟着复制 ⇒ 拷贝后必须重新 link，
+ *     或显式清 linked（link/insert 会拒已 linked 的节点，见返回值纪律）。
+ *
+ * 模板参数：
+ *   T     —— 元素类型；
+ *   Hooks —— 双向映射，两个 static 内联函数：
+ *              static ListIntrusiveNode& node(T& v);
+ *              static T& owner(ListIntrusiveNode& n);
+ *            owner 一律写成
+ *              `*reinterpret_cast<T*>((char*)&n - offsetof(T, hook))`（零成本）。
+ *            为什么不做成员指针：成员指针→偏移只能取空指针成员地址（UB），
+ *            offsetof(成员名) 才是这条链路上干净的口子（与 RBTreeIntrusive 一致）。
+ *
+ * 返回值纪律（与 RBTreeIntrusive 一致）：
+ *   · link/push/insert/erase 一律 bool（true = 成功）；
+ *   · push 一个已 linked 的元素 → false，链与元素都不改；
+ *   · erase/erase_node 未命中或已摘 → false（幂等）；
+ *   · pop_front/pop_back 返回被摘元素指针（nullptr = 空链），**内存不释放**。
+ *
+ * 纪律：
+ *   · 元素存储与生命周期全归调用方；erase/pop 只摘链，不碰元素内存；
+ *   · 单线程无锁；并发场景由调用方用 spinlock/spinrwlock 包住；
+ *   · head_/tail_/count_ 显式维护（非环形哨兵）：O(1) size、空链 front()==nullptr
+ *     直白；代价是每个 link/unlink 多一次边界判断（热路径可接受）。
+ * ════════════════════════════════════════════════════════════════════════ */
+struct ListIntrusiveNode {
+    ListIntrusiveNode* prev;
+    ListIntrusiveNode* next;
+    bool               linked;   /* 在链中位；值初始化即 false */
+};
+
+template <typename T, typename Hooks>
+class ListIntrusive {
+public:
+    using Node = ListIntrusiveNode;
+
+    ListIntrusive() = default;
+    ListIntrusive(const ListIntrusive&) = delete;
+    ListIntrusive& operator=(const ListIntrusive&) = delete;
+
+    /* ── 规模 ── */
+    bool   empty() const { return head_ == nullptr; }
+    size_t size()  const { return count_; }
+
+    /* ── 首尾（空链 nullptr）── */
+    T* front() { return head_ ? &Hooks::owner(*head_) : nullptr; }
+    T* back()  { return tail_ ? &Hooks::owner(*tail_) : nullptr; }
+    const T* front() const { return head_ ? &Hooks::owner(*head_) : nullptr; }
+    const T* back()  const { return tail_ ? &Hooks::owner(*tail_) : nullptr; }
+
+    bool is_linked(const T& v) const {
+        return Hooks::node(const_cast<T&>(v)).linked;
+    }
+
+    /* ── 链接原语（全部 O(1)、不分配）──
+     * 返回 false = 该元素已在某条链里（linked==true），链与元素都不改。 */
+    bool push_front(T& v) { return link_before(head_, v); }
+    bool push_back(T& v)  { return link_after(tail_, v); }
+
+    bool insert_before(T& pos, T& v) {
+        Node& p = Hooks::node(pos);
+        if (!p.linked) return false;          /* pos 不在链里，链结构会坏 */
+        return link_before(&p, v);
+    }
+    bool insert_after(T& pos, T& v) {
+        Node& p = Hooks::node(pos);
+        if (!p.linked) return false;
+        return link_after(&p, v);
+    }
+
+    /* 按 Compare 升序插入（Compare(a,b)：a<b 返负，==0，a>b 返正）。
+     * 等键返回 false（键唯一契约，链不动）。 */
+    template <int (*Compare)(const T&, const T&)>
+    bool insert_sorted(T& v) {
+        Node& n = Hooks::node(v);
+        if (n.linked) return false;
+        Node* cur = head_;
+        while (cur) {
+            const int c = Compare(v, Hooks::owner(*cur));
+            if (c < 0) break;
+            if (c == 0) return false;         /* 等键：唯一 */
+            cur = cur->next;
+        }
+        return link_before(cur, v);           /* cur==nullptr ⇒ 追加到尾部 */
+    }
+
+    /* ── 摘链（返回被摘元素，内存不释放）── */
+    T* pop_front() {
+        if (!head_) return nullptr;
+        Node* n = head_;
+        unlink_node(*n);
+        return &Hooks::owner(*n);
+    }
+    T* pop_back() {
+        if (!tail_) return nullptr;
+        Node* n = tail_;
+        unlink_node(*n);
+        return &Hooks::owner(*n);
+    }
+    bool erase(T& v)         { return erase_node(Hooks::node(v)); }
+    bool erase_node(Node& n) {
+        if (!n.linked) return false;
+        unlink_node(n);
+        return true;
+    }
+
+    /* 摘掉全部：只清链接字段与计数，不释放、不回调。复用元素前需重新 link。 */
+    void clear() {
+        Node* cur = head_;
+        while (cur) {
+            Node* next = cur->next;
+            cur->prev = nullptr;
+            cur->next = nullptr;
+            cur->linked = false;
+            cur = next;
+        }
+        head_ = nullptr;
+        tail_ = nullptr;
+        count_ = 0;
+    }
+
+    /* ── 邻接查询（给「边遍历边摘」用；不改变链）── */
+    T* next_of(T& v) { Node& n = Hooks::node(v); return n.next ? &Hooks::owner(*n.next) : nullptr; }
+    T* prev_of(T& v) { Node& n = Hooks::node(v); return n.prev ? &Hooks::owner(*n.prev) : nullptr; }
+
+    /* ── 前向迭代 ── */
+    class iterator {
+        Node* cur_;
+    public:
+        explicit iterator(Node* n) : cur_(n) {}
+        T& operator*()  const { return Hooks::owner(*cur_); }
+        T* operator->() const { return &Hooks::owner(*cur_); }
+        iterator& operator++() { if (cur_) cur_ = cur_->next; return *this; }
+        bool operator!=(const iterator& o) const { return cur_ != o.cur_; }
+        bool operator==(const iterator& o) const { return cur_ == o.cur_; }
+    };
+    iterator begin() { return iterator(head_); }
+    iterator end()   { return iterator(nullptr); }
+
+private:
+    Node*  head_  = nullptr;
+    Node*  tail_  = nullptr;
+    size_t count_ = 0;
+
+    /* 把 v 链到 pos 之前（pos==nullptr ⇒ 追加到尾部）。 */
+    bool link_before(Node* pos, T& v) {
+        Node& n = Hooks::node(v);
+        if (n.linked) return false;
+        n.next = pos;
+        n.prev = pos ? pos->prev : tail_;
+        if (n.prev) n.prev->next = &n; else head_ = &n;
+        if (pos)    pos->prev = &n;    else tail_ = &n;
+        n.linked = true;
+        ++count_;
+        return true;
+    }
+
+    /* 把 v 链到 pos 之后（pos==nullptr ⇒ 插到头部）。 */
+    bool link_after(Node* pos, T& v) {
+        Node& n = Hooks::node(v);
+        if (n.linked) return false;
+        n.prev = pos;
+        n.next = pos ? pos->next : head_;
+        if (n.next) n.next->prev = &n; else tail_ = &n;
+        if (pos)    pos->next = &n;    else head_ = &n;
+        n.linked = true;
+        ++count_;
+        return true;
+    }
+
+    void unlink_node(Node& n) {
+        if (n.prev) n.prev->next = n.next; else head_ = n.next;
+        if (n.next) n.next->prev = n.prev; else tail_ = n.prev;
+        n.prev = nullptr;
+        n.next = nullptr;
+        n.linked = false;
+        --count_;
+    }
+};
+
 template <typename T, int (*Compare)(const T&, const T&) = nullptr>
 class RBTree {//int (*Compare)(const T& a, const T& b) a>b则大于0
     //a==b则等于0
