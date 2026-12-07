@@ -252,6 +252,9 @@ protected:
     void deallocate_node(Node* node) override;
 private:
     vaddr_t last_alloc_end=0;  // 缓存上次分配的虚拟地址结尾，用于优化连续分配场景
+    // 表锁：所有成员一律用 spinlock_interrupt_about_guard 取用（先关中断再上锁），
+    // 不再出现裸 lock() —— 本树会被 IF=0 的按需映射路径增删，裸 lock() 的
+    // 「持锁但 IF=1」窗口是同核重入自死锁的入口。
     spinlock_cpp_t lock;
     public:
     void all_node_print();

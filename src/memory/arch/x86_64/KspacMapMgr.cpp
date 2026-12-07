@@ -60,7 +60,11 @@ kspace_vm_table_t::kspace_vm_table_t() = default;
 
 void kspace_vm_table_t::all_node_print()
 {
-    lock.lock();
+    /* 调试专用（kernel 内无调用点，仅宿主测试用）。
+     * 取锁规矩与其它成员一致：先关中断再上锁，否则 IF=1 窗口里同核中断若也
+     * 增删此树，会在 lock 上自旋等自己。锁内 pr_info 是已知的延迟成本
+     * （printk 是栈缓冲、无堆分配，环锁是叶锁，不会死锁），路径不热，不拆。 */
+    spinlock_interrupt_about_guard g(lock);
     pr_info("[KSPACE_VM_TABLE] inorder traversal:\n");
     auto inorder = [&](auto&& self, Node* n) -> void {
         if (!n) return;
@@ -87,7 +91,6 @@ void kspace_vm_table_t::all_node_print()
         self(self, n->right);
     };
     inorder(inorder, root);
-    lock.unlock();
 }
 
 namespace {
@@ -153,7 +156,9 @@ uint32_t kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
 }
 
 kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
-    lock.lock();
+    /* 关中断 + 表锁：缺页/IRQ 的按需映射路径也会增删此树，裸 lock() 会留下
+     * 「持锁但 IF=1」的窗口（同核中断重入即自旋等自己）。 */
+    spinlock_interrupt_about_guard g(lock);
     Node* cur = root;
     while (cur) {
         vaddr_t s = cur->data.core_map.vbase();
@@ -163,11 +168,9 @@ kspace_vm_table_t::Node* kspace_vm_table_t::search(vaddr_t vaddr) {
         } else if (vaddr >= e) {
             cur = cur->right;
         } else {
-            lock.unlock();
             return cur;
         }
     }
-    lock.unlock();
     return nullptr;
 }
 
@@ -215,9 +218,15 @@ bool kspace_vm_table_t::insert(bool is_pinterval_alloced, bool committed_full,
         .interval_name        = name_copy,
     };
 
-    lock.lock();
-    bool ret = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::insert(data);
-    lock.unlock();
+    /* 表锁临界区：只有「节点挂接 + 旋转」。节点自身的分配仍在锁内（RBTree 的
+     * allocate_node 钩子），属 LockDiscipline.md §3.4 登记的受控例外——前提是
+     * 调用方入口 IF=0（本 guard 保证），且分配路径不睡眠/不触发缺页/不再回头
+     * 取本锁。字符串已提前到锁外复制，不在这里叠加第二次分配。 */
+    bool ret;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        ret = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::insert(data);
+    }
 
     // 失败（重复/等键/节点分配失败）→ 树未接管字符串，立即归还。
     if (!ret && name_copy)
@@ -226,7 +235,7 @@ bool kspace_vm_table_t::insert(bool is_pinterval_alloced, bool committed_full,
 }
 
 int kspace_vm_table_t::remove(vaddr_t vaddr) {
-    lock.lock();
+    spinlock_interrupt_about_guard g(lock);
     Node* cur = root;
     while (cur) {
         vaddr_t s = cur->data.core_map.vbase();
@@ -240,12 +249,11 @@ int kspace_vm_table_t::remove(vaddr_t vaddr) {
         }
     }
     if (!cur) {
-        lock.unlock();
         return -1;
     }
-    int ret = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::erase(cur->data) ? 0 : -1;
-    lock.unlock();
-    return ret;
+    /* erase 会经 deallocate_node 归还节点与字符串，即在锁内进一次 hcb_lock ——
+     * 与 insert 同属 §3.4 的受控例外（理由见 insert 处注释）。 */
+    return Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::erase(cur->data) ? 0 : -1;
 }
 KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
 {
