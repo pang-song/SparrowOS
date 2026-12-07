@@ -281,6 +281,34 @@ commit 之后，子线程/子进程可能**在另一个 CPU 上立刻运行**，
 
 ---
 
+### 5.5 内核内部先行：`creat_user_process`（2026-12-08 设计方拍板「走原子流启动」）
+
+设计方决定：先不改「同步原子创建」的语义，把 `uexec` 里那条龙抽成内核原语，
+形状对标 `creat_kthread`，并**剥离 kshell 依赖**。落地为：
+
+```cpp
+struct user_process_creating_package {
+    const char* path;        // initramfs 绝对路径
+    uint32_t    launch_pid;  // 目标核（语义同 creat_kthread）
+    uint64_t    affinity;    // 创建期写死，0 = 不限制
+    const char* name;        // nullptr → "uproc:<path>"
+};
+uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* kurd);
+```
+
+- 位置：`src/include/user/process_create.h` / `src/user/process_create.cpp`。
+- 返回 tid / `INVALID_TID`；失败即全量回滚（镜像页→PCB→AS→VMA→栈→task），
+  零残留。成功时进程已在 `launch_pid` 的 ready_queue 上。
+- **不接收 `exec_log_slice`**：构建期日志走 `pr_*`；观察窗口 / 收尸仍是调用方
+  职责（kshell 的 `user_uexec_run` 只保留「启动 → 轮询 → 打印 → 收尸」）。
+- 已知债：构建期 task 已由 `task::basic_constructor` 插入 `task_pool`，`ps` 可能
+  瞬时看到 state=init 的条目。把「取 pid + 入池」推迟到 commit（§5.3）是后续一笔，
+  本原语不顺手做。
+- 该原语就是 §5.1 两阶段提交在内核内部的先导；将来用户态 `process_spawn`
+  （0x1021）的 commit 阶段直接复用它。
+
+---
+
 ## 6. 线程侧必须先补齐的四块上下文切换
 
 「原子上下文指派」只完成一半；另一半是**切换时真正加载**：

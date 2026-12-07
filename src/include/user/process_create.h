@@ -1,0 +1,69 @@
+#pragma once
+
+/* ════════════════════════════════════════════════════════════════════════
+ * user/process_create.h — 用户进程「一条龙创建 + 目标核入队」（draft，非契约）
+ *
+ * 定位：用户态的 creat_kthread。
+ *   creat_kthread：填 kthread 包 → 建 task → 发布到 target CPU 的 ready_queue。
+ *   creat_user_process：initramfs 取 ELF → 严格校验 → 建 PCB/AS/VMA/用户栈/uctx
+ *                       → 发布到 launch_pid 的 ready_queue。
+ *
+ * 与 creat_kthread 的对称性：
+ *   · 返回值    ：成功 = tid；失败 = INVALID_TID（没有任何东西被创建）。
+ *   · 出参 KURD ：成功/失败的完整错误编码（调用方传 nullptr 表示不关心）。
+ *   · target CPU：包里的 launch_pid，语义同 creat_kthread；affinity 同样在创建期
+ *                 写入，0 = 不限制。
+ *
+ * 「原子」的准确含义（v0.0.0）：
+ *   · 返回 INVALID_TID ⇒ 镜像页 / PCB / AS / VMA / 栈 / task 全部回滚，调用方无需
+ *     做任何清理；进程从未进入过任何 ready_queue。
+ *   · 构建期 task 已存在于 task_pool（`task::basic_constructor` 的既有行为），
+ *     `ps` 可能瞬间看到一个 state=init 的 task；失败路径会立刻摘除。把 pid 分配
+ *     推迟到 commit 需要 task_pool 提供「不插入池的构造」，属后续一笔，本文不做。
+ *
+ * 本层**不依赖 kshell**：
+ *   · 不接收 exec_log_slice，不等待、不轮询、不回收；
+ *   · 构建期日志走内核 pr_*（INFO 进环、ERROR/WARNING 上串口）；
+ *   · 进程的「观察 / 收尸」是调用方职责（kshell `uexec` 由 user_uexec_run 负责，
+ *     未来父进程由 wait4 / reaper 负责）。
+ *
+ * 纪律：
+ *   · 零 STL / 零全局构造；非平凡对象 new T{}，POD 值初始化。
+ *   · 锁序：process_vm_table.lock > mem_access_proxy_t.lock；proxy.pages 的
+ *     insert/clear 一律在 spinlock_interrupt_about_guard 内。
+ *   · 失败路径只在「任务尚未成功 launch」时使用 rollback_user_process；
+ *     launch 成功后所有权归 PCB，由 release_user_process 单点释放。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+#include <stdint.h>
+
+#include "abi/os_error_definitions.h"   // KURD_t
+
+struct user_process_creating_package {
+    /* 必填：initramfs 扁平绝对路径（'/' 开头）。 */
+    const char* path;
+
+    /* 目标核：首线程（= main_task）发布到该核的 ready_queue。
+     * 语义与 creat_kthread 的 launch_pid 完全一致。 */
+    uint32_t launch_pid;
+
+    /* 创建期 CPU 亲和掩码：位 i = 允许 CPU i，0 = 不限制。
+     * 置位必须落在 [0, logical_processor_count) 内，且 launch_pid 必须在掩码内；
+     * 违反时创建失败、不留任何资源（同 creat_kthread 口径）。 */
+    uint64_t affinity;
+
+    /* 任务名（可读前缀）。nullptr → 默认 "uproc:<path>"。
+     * 仅借用指针：本函数在 task 构造时深拷贝。 */
+    const char* name;
+};
+
+/* 成功返回 tid（> 0），失败返回 INVALID_TID。
+ *
+ * KURD 拓扑（v0.0.0，待设计方正式编排）：
+ *   module_code = USER_KERNEL_ABI，err_domain = USER；
+ *   event = LOOKUP/IMAGE/ELF/PROCESS/VMA/STACK/LAUNCH；
+ *   reason = errno（2=ENOENT / 8=ENOEXEC / 12=ENOMEM / 22=EINVAL ...）。
+ *
+ * 成功返回时进程已在 launch_pid 的 ready_queue 上，随时可能在另一核开始执行；
+ * 调用方此后不得再触碰构建期对象（PCB 归 scheduler / reaper 所有）。 */
+uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* kurd);

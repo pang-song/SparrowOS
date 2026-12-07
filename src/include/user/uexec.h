@@ -9,13 +9,15 @@
  *   Docs/SparrowOS_user_call/process_pcb_draft.md
  *   Docs/SparrowOS_user_call/user_process_exit_reap_draft.md
  *
- * 职责（单点）：
- *   initramfs 取文件 → FPA exact 解包镜像 → 严格 ELF 校验 →
- *   interval / proxy 切分 + 逐页映射 → 16 KiB 用户栈 →
- *   user_task_init/launch → 轮询 zombie_observe → release_user_process。
+ * 职责（2026-12-08 拆分后）：
+ *   进程「一条龙创建 + 目标核入队」在 `user/process_create.h::creat_user_process`
+ *   （对标 creat_kthread，零 kshell 依赖）；
+ *   本文件只剩 kshell 会话需要的：启动 → 轮询 zombie_observe →
+ *   打印时间桶 / 终止原因 → release_user_process。
  *
- * 观测通道：v0.0.0 没有 read/write，全部日志写 exec_log_slice& out
- * （调用方保证其生命期覆盖本函数；本函数不持锁时打印）。
+ * 观测通道：v0.0.0 没有 read/write，本文件日志写 exec_log_slice& out
+ * （调用方保证其生命期覆盖本函数；本函数不持锁时打印）。创建期的细节日志
+ * 走内核 pr_*，由 dmesg 环承载，不再进 kshell 输出。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include <stdint.h>

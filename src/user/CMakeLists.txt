@@ -4,6 +4,7 @@ set(User_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/uproc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/elf_image.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/process_map.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/process_create.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/uexec.cpp
 )
 
