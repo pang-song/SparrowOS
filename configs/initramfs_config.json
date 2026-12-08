@@ -151,6 +151,14 @@
     {
       "dest_path": "/scripts/user_0_0_2.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_2.txt"
+    },
+    {
+      "dest_path": "/tests/ustack",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ustack"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_3.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_3.txt"
     }
   ]
 }

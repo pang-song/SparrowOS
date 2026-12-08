@@ -72,3 +72,6 @@ ul00_app(ufault_de  apps/ufault/ufault.cpp)
 target_compile_definitions(ul_${GEN_TAG}_ufault_de PRIVATE UF_KIND=3)
 ul00_app(ufault_gp  apps/ufault/ufault.cpp)
 target_compile_definitions(ul_${GEN_TAG}_ufault_gp PRIVATE UF_KIND=4)
+
+# 用户栈懒补页 / 零初始化验收（配合 8 MiB 栈区间 + #PF 懒分配）。
+ul00_app(ustack apps/ustack/ustack.cpp)
