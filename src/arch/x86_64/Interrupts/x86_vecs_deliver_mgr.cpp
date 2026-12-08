@@ -89,7 +89,10 @@ static void fred_init_stklvls()
         FRED_STKLVL(x86_exceptions::DEBUG,              FRED_DB_STACK_LEVEL)  |
         FRED_STKLVL(x86_exceptions::NMI,                FRED_NMI_STACK_LEVEL) |
         FRED_STKLVL(x86_exceptions::MACHINE_CHECK,       FRED_MC_STACK_LEVEL)  |
-        FRED_STKLVL(x86_exceptions::PAGE_FAULT,          FRED_MC_STACK_LEVEL)  |  /* ⚠️WRAITH 权宜: 同 IDT 借 #MC 栈级 */
+        /* #PF 不再借用 #MC 栈级：走 SL0（IA32_FRED_RSP0 = TSS.rsp0）。
+         * 理由见 2026-12-08 决策：用户态 #PF 的 raw body 在 RSP0 上保存现场后
+         * 立即切 priv_stack，不需要独立 IST；让 #PF 与普通内核入口共用一条
+         * 入口栈，也避免 #PF/#MC 在 IST2 上互相覆盖。 */
         FRED_STKLVL(x86_exceptions::GENERAL_PROTECTION_FAULT, FRED_NMI_STACK_LEVEL) |  /* ⚠️WRAITH 权宜: 同 IDT 借 #NMI 栈级 */
         FRED_STKLVL(x86_exceptions::DOUBLE_FAULT,       FRED_DF_STACK_LEVEL);
 
@@ -133,8 +136,11 @@ void vec_demux::early_init()
     template_idt[x86_exceptions::INVALID_TSS].handler    = &invalid_tss_bare_enter;
 
     template_idt[x86_exceptions::GENERAL_PROTECTION_FAULT].handler = &general_protection_bare_enter;
-    template_idt[x86_exceptions::PAGE_FAULT].handler     = &page_fault_bare_enter;
-    template_idt[x86_exceptions::PAGE_FAULT].ist_index     = 2;
+    template_idt[x86_exceptions::PAGE_FAULT].handler      = &page_fault_bare_enter;
+    /* 2026-12-08：ist_index=0——#PF 不再借 IST2，CPL3→0 时用 TSS.rsp0，
+     * CPL0 时直接叠在当前内核栈。raw body 保存完用户现场就切 priv_stack，
+     * 不依赖独立栈；代价是栈溢出触发的 #PF 无法再用独立栈取证（会走 #DF）。 */
+    template_idt[x86_exceptions::PAGE_FAULT].ist_index    = 0;
     template_idt[x86_exceptions::MACHINE_CHECK].handler   = &machine_check_bare_enter;
     template_idt[x86_exceptions::MACHINE_CHECK].ist_index = 2;
 
