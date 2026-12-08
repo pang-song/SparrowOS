@@ -229,6 +229,50 @@ void AddressSpace::unsafe_load_pml4_to_cr3(uint16_t pcid)
 
 AddressSpace::~AddressSpace()//深度优先搜索折构低一半的页表
 {
+    /* 低半 DFS：回收本 AS 私有的 PDPT/PD/PT。
+     *
+     * 为什么需要这一步：disable_low_half_vm_interval 是「按 interval 增量清」，
+     * 只有某级表 512 项全空才会级联 free 上层；一个进程有多个 interval
+     * （PT_LOAD + 8 MiB 栈 + mmap）时，最后几段清完仍可能留下未被级联的
+     * PDPT/PD/PT。旧实现只 free(pml4)，这些表就永久留在 FPA 里。
+     * 2026-12-09 实测：每个进程稳定漏 3 页（meminfo page-table live
+     * 6 轮 +18，FPA 同步 -18 页）；umem（不用 FPU）同样复现，与 0.1.0 无关。
+     *
+     * 这里只走 PML4 的低 256 项（用户半区）；高半是内核共享表，绝不释放。
+     * 1GB/2MB 大页没有下级表，直接跳过（叶子数据页归 interval teardown）。
+     * 已被 disable 释放的表在父项里已清零，DFS 自然跳过，不会 double free。
+     * gKernelSpace 的根表不在这里回收（全局对象，生命周期到关机）。 */
+    if (pml4_phybase != 0 && this != gKernelSpace) {
+        constexpr uint64_t kPageMask = ~(uint64_t(_4KB_SIZE) - 1);
+        for (uint16_t i = 0; i < 256; ++i) {
+            const uint64_t pml4e_raw = PHYACC_READU64(
+                pml4_phybase + i * sizeof(PageTableEntryUnion));
+            if ((pml4e_raw & PageTableEntry::P_MASK) == 0) continue;
+            if (pml4e_raw & PML4E::PS_MASK) continue;
+            const phyaddr_t pdpt =
+                (pml4e_raw & kPageMask) & PHYS_ADDR_MASK;
+            for (uint16_t j = 0; j < 512; ++j) {
+                const uint64_t pdpte_raw = PHYACC_READU64(
+                    pdpt + j * sizeof(PageTableEntryUnion));
+                if ((pdpte_raw & PageTableEntry::P_MASK) == 0) continue;
+                if (pdpte_raw & PDPTE::PS_MASK) continue;   // 1GB 叶子
+                const phyaddr_t pd =
+                    (pdpte_raw & kPageMask) & PHYS_ADDR_MASK;
+                for (uint16_t k = 0; k < 512; ++k) {
+                    const uint64_t pde_raw = PHYACC_READU64(
+                        pd + k * sizeof(PageTableEntryUnion));
+                    if ((pde_raw & PageTableEntry::P_MASK) == 0) continue;
+                    if (pde_raw & PDE::PS_MASK) continue;   // 2MB 叶子
+                    const phyaddr_t pt =
+                        (pde_raw & kPageMask) & PHYS_ADDR_MASK;
+                    pgtable_page_free(pt);
+                }
+                pgtable_page_free(pd);
+            }
+            pgtable_page_free(pdpt);
+        }
+    }
+
     KURD_t status=pgtable_page_free(pml4_phybase);
     if(status.result!=result_code::SUCCESS){
         pr_err("phymemspace_mgr::pages_recycle failed in result:\n");
