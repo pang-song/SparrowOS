@@ -33,6 +33,8 @@
 #include "memory/FreePagesAllocator.h"
 #include "memory/main_phyaddr_access_window.h"
 
+#include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
+
 /* ────────────────────────────────────────────────────────────────────────
  * KURD 拓扑（草案，待设计方拍板；当前只保证 module=VMM、同文件内自洽）
  *
@@ -325,6 +327,7 @@ mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd)
         return nullptr;
     }
 
+    obs_anon_alloc(obs_current_process(), npages);
     kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
     return p;
 }
@@ -480,6 +483,7 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
                               UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
         }
 
+        obs_anon_alloc(obs_current_process(), 1);
         *out_paddr = page;
         *out_cache = WB;
         return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
@@ -656,6 +660,7 @@ KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd)
     }
 
     const bool is_anon = (proxy->flags & UMMU_PROXY_ANON) != 0;
+    uint64_t freed_pages = 0;
 
     {
         spinlock_interrupt_about_guard g(proxy->lock);
@@ -672,12 +677,17 @@ KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd)
                 if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
                     (void)FreePagesAllocator::free(c.real_address, 4096,
                                                    /*exact=*/true);
+                    ++freed_pages;
                 }
             }
         }
         /* RBTree 无析构：节点必须显式释放（受控例外，IF=0 内 delete）。 */
         proxy->pages.clear();
     }
+
+    /* 观测回扣：teardown 在会话 kthread 里跑（取不到用户 process）→ 不回扣，
+     * 正好符合「reap 打印在 release 之前」的口径。 */
+    obs_anon_free(obs_current_process(), freed_pages);
 
     /* 丢弃创建引用（create 时 refcount=1）。若仍有外部快照引用，free 会拒绝。 */
     (void)g_pool->unref(proxy);

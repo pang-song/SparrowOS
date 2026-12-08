@@ -35,6 +35,7 @@
 #include "memory/AddresSpace.h"               // AddressSpace + gKernelSpace
 #include "ummu/ummu.h"                        // interval / proxy / bind
 #include "ktime.h"                            // 睡眠日志时间戳（只读）
+#include "user/user_obs.h"                    // 每任务 syscall 观测账本
 
 namespace {
 
@@ -526,6 +527,11 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
     t->choose = task::ctx_choose::u_ctx;
     process* p = t->uctx->proc;
 
+    /* 观测：先记次数 + nr 位图；rdtsc 累计只覆盖会返回的调用
+     * （exit / nanosleep 切走后不回来，cycles 不记）。 */
+    const uint64_t obs_tsc0 = obs_rdtsc();
+    obs_note_syscall(t, nr);
+
     int64_t ret = 0;
 
     switch (nr) {
@@ -577,6 +583,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         break;
     }
 
+    obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
     frame->rax = (uint64_t)ret;
     return ret;
 }

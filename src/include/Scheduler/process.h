@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "memory/memory_base.h"   // vaddr_t / phyaddr_t
+#include "Scheduler/obs.h"        // mem_obs：匿名页账本
 
 class AddressSpace;
 class process_vm_table;
@@ -61,4 +62,7 @@ struct process {
     // ── 退出 / 终止 ──
     uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
     termination_record_t termination; // 权威原因：exited / fault + 现场
+
+    // ── 观测账本（anon 页；reap 打印在 release 之前）──
+    mem_obs mem = {};
 };

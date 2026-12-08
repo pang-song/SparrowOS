@@ -20,6 +20,7 @@
 
 #include "Scheduler/kthread_abi.h"                    // save_user_frame_to_uctx
 #include "ummu/process_vm_table.h"                    // find_by_vaddr / vm->lock
+#include "user/user_obs.h"                            // ring3 #PF 观测账本
 #include "arch/x86_64/Interrupt_system/loacl_processor.h" // K_cs_idx / K_ds_ss_idx
 
 // 懒 #PF upcall 的降落地（arch/x86_64/Interrupts/ummu_fault_entry.asm）
@@ -125,9 +126,14 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         process* p = (t != nullptr && t->uctx != nullptr) ? t->uctx->proc : nullptr;
         process_vm_table* vm = (p != nullptr) ? p->vm : nullptr;
 
+        /* 观测：进入 ring3 #PF 就计数（无论后面是补页还是斩杀）。
+         * resolved / killed 分别在两个 terminal 里结算。 */
+        obs_note_pf(t);
+
         if (t == nullptr || p == nullptr || vm == nullptr ||
             vm->address_space == nullptr ||
             t->priv_stack_base == 0 || t->priv_stack_pages == 0) {
+            obs_note_pf_killed(t);
             user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
                             frame, errcode, cr2, true);
         }
@@ -151,17 +157,20 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
 
         if (snap.iv == nullptr) {
             // 无 VMA，或 VMA 声明「本区间不可缺页」→ 没有可调用的 handler。
+            obs_note_pf_killed(t);
             user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
                             frame, errcode, cr2, true);
         }
 
         const char* tag = classify_ring3_pf(errcode, snap.prot, snap.bound);
         if (tag != nullptr) {
+            obs_note_pf_killed(t);
             user_fault_kill(tag, x86_exceptions::PAGE_FAULT,
                             frame, errcode, cr2, true);
         }
 
         if (pf_retry_tick(t, cr2, IDT_RIP(frame))) {
+            obs_note_pf_killed(t);
             user_fault_kill("PF-retry", x86_exceptions::PAGE_FAULT,
                             frame, errcode, cr2, true);
         }

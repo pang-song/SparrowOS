@@ -22,6 +22,7 @@
 #include "ummu/process_vm_table.h"              // USER_VA_ARENA_TOP
 #include "log/printk.h"
 #include "abi/os_error_definitions.h"           // kurd_get_raw
+#include "user/user_obs.h"                      // #PF resolved / killed 观测
 
 [[noreturn]] void ummu_fault_resume_user(const ummu_fault_ctx_t* ctx)
 {
@@ -31,6 +32,8 @@
                  "ummu_fault_resume_user: null task/uctx "
                  "[#PF resume without a user context]");
     }
+
+    obs_note_pf_resolved(t);
 
     // 本 walk 结束：raw #PF body 递增的深度在此回收。
     if (t->fault_depth > 0) {
@@ -74,6 +77,7 @@
     }
 
     task* t = ctx->t;
+    obs_note_pf_killed(t);
     if (t != nullptr && t->fault_depth > 0) {
         t->fault_depth--;
     }

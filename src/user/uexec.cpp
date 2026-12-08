@@ -43,6 +43,7 @@
 #include "log/exec_log_slice.h"
 
 #include "user/process_create.h"                     // creat_user_process
+#include "user/user_obs.h"                           // 观测账本打印
 
 namespace {
 
@@ -153,6 +154,54 @@ void print_termination(exec_log_slice& out, uint64_t tid, const process* p)
               static_cast<unsigned long long>(p->exit_status));
 }
 
+/* 收尸前打印观测账本：syscall 次数 / rdtsc / nr 位图 / #PF / anon 页。
+ * 必须在 release_user_process 之前调用 —— 之后 task 与 PCB 都没了。
+ *
+ * 字段口径：
+ *   syscalls  —— 进入 dispatcher 的次数（含 exit 这类不返回的调用）
+ *   cycles    —— rdtsc 累计，advisory（TCG 下与宿主机频率不同）
+ *   pf=a/b/c  —— 进入 priv shadow / resume / handler 判决斩杀
+ *   nr0/nr1   —— nr 0..63 / 64..127 的命中位图
+ *   feat      —— 稳定功能位（OBS_FEAT_*），脚本可直接断言
+ *   anon      —— 本进程当前/峰值/累计分配/累计释放的 anon 页数 */
+void print_obs(exec_log_slice& out, uint64_t tid, const process* p)
+{
+    KURD_t fk{};
+    task* t = task_pool::get_by_tid(tid, fk);
+    if (t == nullptr || error_kurd(fk)) {
+        out.print(klog::level::WARNING,
+                  "[uexec] obs unavailable tid=%llu raw=0x%llx\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(kurd_get_raw(fk)));
+        return;
+    }
+
+    const task_obs& o = t->obs;
+    out.print(klog::level::NOTICE,
+              "[uexec] obs tid=%llu syscalls=%llu cycles=%llu pf=%llu/%llu/%llu\n",
+              static_cast<unsigned long long>(tid),
+              static_cast<unsigned long long>(o.syscall_count),
+              static_cast<unsigned long long>(o.syscall_cycles),
+              static_cast<unsigned long long>(o.pf_count),
+              static_cast<unsigned long long>(o.pf_resolved),
+              static_cast<unsigned long long>(o.pf_killed));
+    out.print(klog::level::NOTICE,
+              "[uexec] obs nr0=0x%llx nr1=0x%llx feat=0x%llx\n",
+              static_cast<unsigned long long>(o.nr_bitmap[0]),
+              static_cast<unsigned long long>(o.nr_bitmap[1]),
+              static_cast<unsigned long long>(obs_feature_mask(o)));
+
+    if (p != nullptr) {
+        const mem_obs& m = p->mem;
+        out.print(klog::level::NOTICE,
+                  "[uexec] obs anon cur=%llu peak=%llu total=%llu freed=%llu\n",
+                  static_cast<unsigned long long>(m.anon_pages_cur),
+                  static_cast<unsigned long long>(m.anon_pages_peak),
+                  static_cast<unsigned long long>(m.anon_pages_total),
+                  static_cast<unsigned long long>(m.anon_pages_freed));
+    }
+}
+
 /* 收尸前打印 task 时间桶：用户程序「跑了多久、睡了几次、各占多少」。
  * 必须在 release_user_process 之前调用 —— 之后 task 节点就没了。
  * 当前事件那段尚未结算（task_event_shift 在切换点才结算），以 cur= 单列。 */
@@ -260,6 +309,7 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
         /* 终止原因：exited（exit nr=60）还是 fault（ring3 异常斩杀）。
          * 同样是 PCB 权威字段，必须在 release_user_process 之前读。 */
         print_termination(out, tid, find_process(tid));
+        print_obs(out, tid, find_process(tid));
 
         ckurd raw = release_user_process(tid);
         KURD_t rk = raw_analyze(raw);

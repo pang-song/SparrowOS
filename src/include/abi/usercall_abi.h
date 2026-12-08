@@ -44,7 +44,9 @@ inline constexpr uint64_t SPARROW_SC_RSVD   = 3;   // 保留 → -ENOSYS
 
 /* ── v0.0.0 调用号（已实现；编号沿用 Linux x86_64）── */
 inline constexpr uint64_t SPARROW_NR_MMAP     = 9;  // class 1 SHADOW
+inline constexpr uint64_t SPARROW_NR_MPROTECT = 10; // class 1 SHADOW（0.0.2 预留）
 inline constexpr uint64_t SPARROW_NR_MUNMAP   = 11; // class 1 SHADOW
+inline constexpr uint64_t SPARROW_NR_BRK      = 12; // class 1 SHADOW（0.0.2 预留）
 inline constexpr uint64_t SPARROW_NR_NANOSLEEP = 35; // class 2 BLOCK
 inline constexpr uint64_t SPARROW_NR_EXIT     = 60; // class 2 BLOCK
 
@@ -83,8 +85,12 @@ inline constexpr uint64_t SPARROW_PAGE_MASK = SPARROW_PAGE_SIZE - 1;
 /* ── 编码后的入口 rax（用户 shim 直接用）── */
 inline constexpr uint64_t SPARROW_RAX_MMAP =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MMAP);
+inline constexpr uint64_t SPARROW_RAX_MPROTECT =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MPROTECT);
 inline constexpr uint64_t SPARROW_RAX_MUNMAP =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MUNMAP);
+inline constexpr uint64_t SPARROW_RAX_BRK =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_BRK);
 inline constexpr uint64_t SPARROW_RAX_NANOSLEEP =
     sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_NANOSLEEP);
 inline constexpr uint64_t SPARROW_RAX_EXIT =

@@ -5,6 +5,7 @@
 #include "util/lock.h"
 #include "memory/AddresSpace.h"
 #include "ummu/fault.h"          /* ummu_fault_ctx_t（在途 #PF 现场） */
+#include "Scheduler/obs.h"       /* task_obs：syscall / #PF 观测账本 */
 
 class task_pool;
 struct process;
@@ -86,6 +87,10 @@ public:
      * 同一 task 同时只有一个在途 #PF，由 fault_depth 保证。 */
     ummu_fault_ctx_t pf_ctx = {};
     uint32_t fault_depth = 0;
+
+    /* 观测账本（POD）：dispatcher / #PF / 收尸打印使用；不参与上下文切换。
+     * 生命周期 = task；task_pool::spawn 的默认构造把它清零。 */
+    task_obs obs = {};
 
     /* 懒 #PF 三振计数（per-task）。
      * 语义：只对「同 (pf_retry_vaddr, pf_retry_rip) 的连续缺页」累加；
