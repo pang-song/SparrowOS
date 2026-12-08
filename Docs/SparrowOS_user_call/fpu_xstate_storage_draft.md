@@ -205,6 +205,31 @@ switch_to(next):
 > （P2 110 / P3 100 cycles）；`XSAVES` 走压缩格式、写入字节更少，
 > 真实值应在内核态实测后回填（不写死估计）。
 
+### 6.1 验证矩阵（2026-12-08 修正：走实体机 + SPDB，不在 LpVice 上部署 KVM）
+
+| 档 | 载体 | 实测 `XCR0` | 保存方式 | 覆盖点 |
+|---|---|---|---|---|
+| **P2** | QEMU/TCG `-cpu max` | `0x7` | **XSAVEOPT** | 懒分配、owner 跟踪、`#NM`/`#MF`、模板、标准格式兜底 |
+| **P3** | LpVice 实体机 + SPDB | `0xE7` | **XSAVES**（压缩） | 压缩格式、AVX-512 组件、真实 `XSAVES` 成本与 `#NM` 时序 |
+
+为什么不部署 KVM：
+
+- LpVice 实机 + SPDB 链路已经跑通，成本低于在实机装 KVM、配 host CPU 透传；
+- P3 + `XSAVES` 本来就是「只有真机才有的路径」，KVM 只是多一层间接；
+- TCG 的 `CPUID.0DH.1` 没有 `XSAVES`（`TCG_XSAVE_FEATURES` 只有
+  `XSAVEOPT|XGETBV1`），所以 TCG 天然只能验 P2 + 兜底链；
+  boot 日志必须能看出「选了 XSAVEOPT 而不是 XSAVES」，这是一条硬判据。
+
+入口：
+
+- 一键（造镜像 → 推 ESP → 重启 → 拉起 `spdbd` → TUI）：
+  `../real_mechain_test/scripts/lpvice_spdb_shell.sh`
+- 单条命令：`spdb-run <kshell 命令>`；输出跟随用 `spdb-tail`。
+- **PSLaptop 是主控**，重启即失去 AI 会话，不作为 SUT；它只当 tester。
+
+SPDB 的前置（tester 网卡 MTU 9000、`spdbd` 的 `cap_net_raw`）已在
+`Tools/spdb/README.md` 固化，不再重复。
+
 ---
 
 ## 7. 0.1 落地边界

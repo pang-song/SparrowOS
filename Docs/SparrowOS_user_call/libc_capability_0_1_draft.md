@@ -239,6 +239,9 @@ SparrowOS 的 nr 空间与 Linux 对齐（`int 227` + class 位，见 `direct_sy
 | `musl hello` | 静态 musl `puts("hi")`；exit code 0；无 `#PF`/`PANIC` |
 | `TLS 负例` | 不实现 FS 选择子时 `%fs` 访问必须 `#GP`（证明这个坑真实存在） |
 
+验证载体（2026-12-08 修正）：**TCG 验 P2 + 兜底链，LpVice 实体机 + SPDB 验 P3 + `XSAVES`**；
+不在 LpVice 上部署 KVM。矩阵与判据见 `fpu_xstate_storage_draft.md` §6.1。
+
 ---
 
 ## 9. SDM 检索对照（本机副本）
