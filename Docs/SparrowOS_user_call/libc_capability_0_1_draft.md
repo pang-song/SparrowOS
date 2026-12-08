@@ -96,9 +96,10 @@
   （SDM Vol 1 ch 16「Interoperability of the XSAVE Feature Set and FXSAVE/FXRSTOR」）。
 - 开 AVX 的额外成本：`XCR0=0x7`、区域 `576 + 256 = 832 B`、用户态切出 AVX 前要
   `VZEROUPPER`（否则后续 SSE 有过渡惩罚，且 `XRSTOR` 语义有坑）。
-- 结论（2026-12-08 修正）：设计方定「用户态 CPUID 可见能力全量释放」，
-  因此 **`XCR0` = `CPUID.0DH.0` 的用户位全集**，AVX-512/AMX 一并放开；
-  `FXSAVE` 降级为不可用（丢状态）。存储方案、档位尺寸与切换成本见
+- 结论（2026-12-08 二次修正）：设计方定「FPU 能力全量释放」——
+  **`XCR0` = `CPUID.0DH.0` 用户位 ∩ FPU 掩码 `{0,1,2,5,6,7}`**；
+  PKRU / MPX / AMX 剪枝（`CR4.PKE=0`，`WRPKRU` → `#UD`），
+  `FXSAVE` 不能作主路径（丢 ZMM/opmask）。存储方案、档位尺寸与切换成本见
   `fpu_xstate_storage_draft.md`。
 
 ---
@@ -214,7 +215,8 @@ SparrowOS 的 nr 空间与 Linux 对齐（`int 227` + class 位，见 `direct_sy
 
 1. **FPU 切换策略**：见 `fpu_xstate_storage_draft.md` §8（已定全量能力，
    剩 `XSAVES`/`XSAVEOPT` 优先级、懒分配时机、SMP `XCR0` 一致性等）。
-2. ~~`XCR0` 是否启用 AVX~~ —— 已拍板：全量释放，`XCR0` 取 `CPUID.0DH.0` 用户位全集。
+2. ~~`XCR0` 是否启用 AVX~~ —— 已拍板：FPU 能力全量释放，
+   `XCR0` 取 `CPUID.0DH.0` 用户位 ∩ `{0,1,2,5,6,7}`；PKRU/MPX/AMX 剪枝。
 3. **`write` 放不放 0.1**：不放则「能跑」只能用 exit code 判；放则要定「fd 1/2 去串口还是 GOP」，
    且暗示一个最小 fd 表（与 0.2 的 VFS 边界需要划清）。
 4. **`#MF` / `#NM` 入口**：`#MF` 无论哪种策略都必须补；`#NM` 只在 B 方案需要。
