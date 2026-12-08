@@ -52,6 +52,7 @@ namespace UMMU_ERR {
         constexpr uint8_t PROXY_DESTROY    = 4;
         constexpr uint8_t BIND             = 5;
         constexpr uint8_t UNBIND           = 6;
+        constexpr uint8_t FETCH_PAGE       = 7;   /* ummu_proxy_fetch_page */
     }
 
     namespace REASONS {
@@ -65,6 +66,12 @@ namespace UMMU_ERR {
         constexpr uint16_t OUT_OF_RANGE         = 0x107;
         constexpr uint16_t REFCOUNT_NOT_ZERO    = 0x108;
         constexpr uint16_t ALREADY_INITIALISED  = 0x109;
+        /* 取页（fetch）专用；0x108/0x109 已被 destroy/init 占用，故从 0x10a 起。
+         * 草案，待设计方拍板（原任务书给的 0x108..0x10b 与本文件既有码撞车）。 */
+        constexpr uint16_t PAGE_BAD_OFFSET      = 0x10a;
+        constexpr uint16_t PAGE_NOT_BACKED      = 0x10b;
+        constexpr uint16_t PAGE_INODE_UNSUPPORTED = 0x10c;
+        constexpr uint16_t PAGE_ALLOC_FAILED    = 0x10d;
     }
 }
 
@@ -320,6 +327,182 @@ mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd)
 
     kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
     return p;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * proxy: 懒 anon（窗口占位，物理页按需补）
+ *
+ *   eager 版（ummu_proxy_anon_create）一次性 FPA 整窗分配 + 清零 + 逐页插
+ *   chunk；懒版只向池取槽、写 window_size，pages 保持空。物理页由
+ *   ummu_proxy_fetch_page 在真正 #PF 时单页补，形成「先有虚拟窗口、后有物理
+ *   背衬」的语义。
+ *
+ *   代价/边界：destroy 仍按 pages 里实际存在的 chunk 逐页 exact free，所以
+ *   懒版与 eager 共用同一套回收路径；未被 fetch 过的页天然不占物理内存。
+ * ════════════════════════════════════════════════════════════════════════ */
+mem_access_proxy_t* ummu_proxy_anon_create_lazy(uint64_t npages, KURD_t& kurd)
+{
+    if (!g_pool_ready) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
+                          UMMU_ERR::REASONS::NOT_INITIALISED);
+        return nullptr;
+    }
+    if (npages == 0 || npages > (UINT64_MAX >> 12)) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return nullptr;
+    }
+
+    /* window_size 先占位：窗口 = [0, npages*4K)，页记录由 fetch_page 补。 */
+    const uint64_t bytes = npages << 12;
+
+    mem_access_proxy_t* p = g_pool->alloc(UMMU_PROXY_ANON, bytes, nullptr, 0);
+    if (p == nullptr) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
+                          UMMU_ERR::REASONS::POOL_EXHAUSTED);
+        return nullptr;
+    }
+
+    /* 未发布前单写者，无需持 proxy.lock；pages 保持空即「全部未背衬」。 */
+    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
+    return p;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * ummu_proxy_fetch_page — 缺页路径的取页帮助函数
+ *
+ *   调用时序（handler 内）：
+ *     ① 锁内 find 命中 → 拷 paddr 出来，放锁返回（热路径，不分配）。
+ *     ② 未命中 → 放锁分配单页 + 清零 → 再锁内 find：
+ *        - 别人已插入 → free 自己这页，返回已存在页（并发同页只赢一个）；
+ *        - 仍未命中 → 插 chunk{off, paddr, RESIDENT}，失败则 free 页报错。
+ *
+ *   锁纪律（宪法 §3.3）：FPA 分配/清零、将来的 inode I/O 都在锁外；
+ *   proxy->lock 只用 spinlock_interrupt_about_guard（先关中断再上锁），
+ *   因为 pages.insert 会在临界区内 new 红黑树节点（LockDiscipline §3.4.1
+ *   受控例外，要求入口 IF=0）。
+ *
+ *   window_size 在 create 后不再变化，读它不必持锁（只有 pages/rmap 需要）。
+ * ════════════════════════════════════════════════════════════════════════ */
+KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
+                             bool write, uint64_t* out_paddr,
+                             cache_strategy_t* out_cache)
+{
+    if (proxy == nullptr || out_paddr == nullptr) {
+        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+    }
+    if ((in_window_off & 0xFFFull) != 0 ||
+        in_window_off >= proxy->window_size) {
+        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                          UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
+    }
+
+    /* v0 无 COW / 无文件回写：write 暂不参与决策，保留给后续语义。 */
+    (void)write;
+
+    const uint64_t flags = proxy->flags;
+
+    /* ── anon：命中即返回，未命中补一页 ── */
+    if ((flags & UMMU_PROXY_ANON) != 0) {
+        /* 探针只带键（in_window_off），比较函数只看该字段。 */
+        in_window_chunk probe{};
+        probe.in_window_off = in_window_off;
+
+        uint64_t hit_pa = 0;
+        {
+            spinlock_interrupt_about_guard g(proxy->lock);
+            in_window_chunk* hit = proxy->pages.find(probe);
+            if (hit != nullptr) {
+                if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
+                    hit_pa = hit->real_address;
+                } else {
+                    /* FAULTING / SWAPPED：等待者阻塞与换入均未落地（v0）。 */
+                    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                                      UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                }
+            }
+        }
+
+        if (hit_pa != 0) {
+            *out_paddr = hit_pa;
+            *out_cache = WB;   /* 默认提示；最终由 interval->prot 决定 */
+            return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+        }
+
+        /* 慢路径：锁外分配 + 清零（原始页区 = 字节区，允许 __builtin_memset）。 */
+        KURD_t alloc_kurd{};
+        const phyaddr_t page = FreePagesAllocator::alloc(
+            4096, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_kurd);
+        if (page == 0 || page == FreePagesAllocator::INVALID_ALLOC_BASE ||
+            kurd_failed(alloc_kurd)) {
+            return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                              UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
+        }
+        __builtin_memset(reinterpret_cast<void*>(PHYACC_VA(page)), 0, 4096);
+
+        /* 回锁复检：可能已有并发 fault 把同页插进来了。 */
+        bool inserted  = false;
+        bool resident  = false;
+        uint64_t existing_pa = 0;
+        {
+            spinlock_interrupt_about_guard g(proxy->lock);
+            in_window_chunk* hit = proxy->pages.find(probe);
+            if (hit != nullptr) {
+                resident = (hit->state == UMMU_CHUNK_RESIDENT &&
+                            hit->real_address != 0);
+                if (resident) existing_pa = hit->real_address;
+            } else {
+                /* in_window_chunk 带默认成员初始化器 → 值初始化，
+                 * 不用 __builtin_memset（规避 -Werror=class-memaccess）。 */
+                in_window_chunk c{};
+                c.in_window_off = in_window_off;
+                c.real_address  = page;
+                c.order         = 0;
+                c.state         = UMMU_CHUNK_RESIDENT;
+                c.map_count     = 0;
+                c.pin_count     = 0;
+                inserted = proxy->pages.insert(c);
+            }
+        }
+
+        if (resident) {
+            /* 输掉竞争：归还自己这页，返回别人已建的页。 */
+            (void)FreePagesAllocator::free(page, 4096, /*exact=*/true);
+            *out_paddr = existing_pa;
+            *out_cache = WB;
+            return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+        }
+        if (!inserted) {
+            /* insert 失败 = 等键竞态 / 树节点池空；页必须还回去。 */
+            (void)FreePagesAllocator::free(page, 4096, /*exact=*/true);
+            return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                              UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
+        }
+
+        *out_paddr = page;
+        *out_cache = WB;
+        return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+    }
+
+    /* ── blob（文件/镜像背衬）：只算偏移，不分配、不插 chunk ── */
+    if ((flags & UMMU_PROXY_FILE) != 0 && proxy->blob_pbase != 0) {
+        if (proxy->blob_pbase > UINT64_MAX - in_window_off) {
+            return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                              UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
+        }
+        *out_paddr = proxy->blob_pbase + in_window_off;
+        *out_cache = WB;
+        return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+    }
+
+    /* ── 其余：inode 背衬（VFS 未落地）或完全无背衬 ── */
+    if (proxy->source_inode != nullptr) {
+        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                          UMMU_ERR::REASONS::PAGE_INODE_UNSUPPORTED);
+    }
+    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                      UMMU_ERR::REASONS::PAGE_NOT_BACKED);
 }
 
 /* ════════════════════════════════════════════════════════════════════════

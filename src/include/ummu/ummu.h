@@ -99,7 +99,31 @@ KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
 mem_access_proxy_t* ummu_proxy_blob_create(phyaddr_t blob_pbase, uint64_t bytes,
                                            KURD_t& kurd);
 mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd);
+
+/* 懒分配版 anon proxy：只占窗口（window_size = npages<<12），**不**分配物理页、
+ * 不插 chunk；pages 保持空，物理页由 ummu_proxy_fetch_page 在缺页路径按需补。 */
+mem_access_proxy_t* ummu_proxy_anon_create_lazy(uint64_t npages, KURD_t& kurd);
+
 KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd);
+
+/* ── 取页帮助函数（普通函数，不是回调）──
+ *
+ * 语义：给出 proxy 窗口内 in_window_off 这一 4K 页的物理地址与默认 cache 策略。
+ *   · anon：命中 pages 直接返回；未命中则 FPA 单页 exact 分配 + 清零 + 插 chunk。
+ *     真正的「挂 PTE」仍由调用方（#PF handler）经 AddressSpace 完成。
+ *   · blob（FILE 且 blob_pbase != 0）：paddr = blob_pbase + in_window_off，不分配。
+ *   · 其余（source_inode 非空或无背衬）：返回 NOT_SUPPORT 类 KURD（VFS 未落地）。
+ *
+ * 锁纪律：FPA 分配 / 清零 / inode I/O 一律不在 proxy->lock 内；只有 pages 树的
+ *         find / insert 在 spinlock_interrupt_about_guard 临界区里。
+ *
+ * out_cache 只是「默认提示」（当前恒 WB），最终 PTE 的 cache 属性由
+ * interval->prot 决定。
+ *
+ * write 目前对 anon 不参与逻辑（v0 无 COW / 无文件回写），保留给后续语义。 */
+KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
+                             bool write, uint64_t* out_paddr,
+                             cache_strategy_t* out_cache);
 
 KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
                  uint64_t vbase, uint64_t bytes, KURD_t& kurd);
