@@ -35,7 +35,7 @@ v0.0.0 的用户程序来源**只有一种**：打包在 `initramfs.img` 里的�
 
 ## 1. 严格 ELF ABI（v0.0.0）
 
-### 1.1 四条硬约束（每个 `PT_LOAD`）
+### 1.1 v0.0.0 的四条硬约束（0.0.1 已放宽，见下方注记）
 
 ```
 Offset   % 4096 == 0
@@ -52,12 +52,23 @@ v0.0.0 这四条不是「建议」，是加载器的接受条件；不满足 →
 的分界（`p_vaddr + p_filesz`）正好落在页边界。这是 v0.0.0 能只靠
 `ummu_interval_t` + proxy 切分来加载的前提。
 
-> **0.0.1 起放宽（2026-12-08，已落地）**：`FileSiz` / `MemSiz` 不再要求
-> 4K 对齐。加载器按页切三段：整页文件 → blob；文件尾不足一页 → 私有
-> anon 页 + 拷文件尾 + 其余零；文件后 → 懒 anon 零页。
-> `Offset` / `VirtAddr` 仍要求 4K 对齐；`MemSiz >= FileSiz`、`p_align`、
-> W^X 等其余校验不变。验收程序 `/tests/ucompat`（RW 段
-> `filesz=0x100 / memsz=0x238b`）。
+> **0.0.1 起放宽（2026-12-08，已落地）——对齐规则只剩 congruence：**
+>
+> ```
+> Offset ≡ VirtAddr (mod 4096)      ← 唯一保留的对齐硬约束（Linux elf_map 同款）
+> MemSiz >= FileSiz
+> MemSiz > 0
+> ```
+>
+> `FileSiz` / `MemSiz` 不要求整页；`Offset` / `VirtAddr` 也不要求各自页对齐，
+> 只要求二者同余。加载器按页切三段：整页文件 → blob；文件尾不足一页 →
+> 私有 anon 页 + 拷文件尾 + 其余零；文件后 → 懒 anon 零页。
+> `p_align`（≥4K 的 2 的幂）与 W^X 校验不变；LOAD 区间重叠按
+> **[page_align(vaddr), align_up(end))** 判定（VMA 粒度是 4K）。
+>
+> 验收：`/tests/ucompat`（`filesz=0x100 / memsz=0x238b`，vaddr 对齐）、
+> `/tests/ucongruent`（两个 LOAD 的 vaddr/offset 都带页内偏移 0x180，
+> 但同余；入口就在非页对齐的段首）。
 
 ### 1.2 其余校验
 
@@ -70,7 +81,7 @@ v0.0.0 这四条不是「建议」，是加载器的接受条件；不满足 →
 | `p_offset + p_fileSiz` | ≤ 文件大小（不信文件） |
 | `p_vaddr + p_memsz` | 用户低半区、无 64 位溢出 |
 | `p_memsz` | 必须 > 0（空段拒绝） |
-| LOAD 区间 | 两两不重叠（按 vaddr 排序后 `prev_end <= next_vaddr`） |
+| LOAD 区间 | 页区间两两不重叠：`[page_align(vaddr), align_up(vend))`（VMA 粒度 4K） |
 | `e_entry` | 落在某个可执行 LOAD 的 `[vaddr, vaddr+memsz)` 内 |
 | `e_phoff/e_phnum` | 合理、在文件内；未知 phdr 类型忽略（PT_NOTE 可忽略） |
 | `p_flags` | `PF_R/W/X`；建议拒绝 `W+X`（W^X），至少记录 |
@@ -132,19 +143,24 @@ for each PT_LOAD ph:
 | `> 0` | `> FileSiz` | 文件 proxy + 匿名 proxy（**常见**） |
 | `== 0` | `> 0` | 只有匿名 proxy（纯 bss） |
 
-> 0.0.1 起按页细分：`FileSiz` 非页对齐时，文件 proxy 只覆盖整页部分，
-> 末页改用「私有 anon + copy 前缀」；`MemSiz` 非页对齐时，最后一段
-> 零页按 `align_up(memsz)` 覆盖。
+> 0.0.1 起按页细分（`delta = p_vaddr & 0xFFF`）：
+> `span_file = delta + FileSiz`，整页部分 `span_file & ~0xFFF` 用文件 proxy，
+> 余下不足一页改用「私有 anon + copy 前缀」；`span_all = delta + MemSiz`，
+> 最后一段零页按 `align_up(span_all)` 覆盖。纯 bss（`FileSiz == 0`）整段
+> 匿名零页，不读文件。
 
 > 设计方原话「至少两个 proxy」对应最常见情形；纯 bss / 纯文件段自然退化为一个。
 
 ### 2.4 映射
 
-- 文件 proxy 的每一页：`paddr = image_pbase + p_offset + i*4K`，
-  以段的 `prot` 映射进用户 VA（U/S=1，cache WB）；
+- 映射基址是 `map_start = page_align(p_vaddr)`，文件偏移同步回退
+  `delta = p_vaddr & 0xFFF`：`map_off = p_offset - delta`（congruence 保证页对齐）；
+- 文件 proxy 的每一页：`paddr = image_pbase + map_off + i*4K`，
+  以段的 `prot` 映射进用户 VA（U/S=1，cache WB）；页内前缀 `[map_start, p_vaddr)`
+  也来自文件（Linux 整页映射语义）；
 - 匿名 proxy 的每一页：FPA 分配零页，清零，再映射；
 - 文件尾不足一页：私有 anon 页，handler 建 PTE 前从镜像拷入末段字节，
-  其余保持零；
+  其余保持零（文件字节因 congruence 恒从边界页偏移 0 开始）；
 - 映射入口：`AddressSpace::enable_low_half_vm_interval`（`vpn/ppn/npages/access`）；
 - 每页独立映射（文件页与匿名页物理上不连续）。
 
@@ -307,7 +323,8 @@ v0.0.0 的观测**全部在内核侧**，写入 `kshell_log` / `kglog`：
 
 构造若干坏 ELF，确认加载器返回 `-ENOEXEC` 而不是崩溃/加载：
 
-- `Offset/VirtAddr` 任一非 4K 对齐（0.0.1 起 `FileSiz/MemSiz` 不再要求）；
+- `Offset` 与 `VirtAddr` 不同余（mod 4K）——0.0.1 起这是唯一的对齐拒绝条件；
+- `FileSiz/MemSiz` 非 4K、`Offset/VirtAddr` 非页对齐本身都**合法**，不再拒绝；
 - `MemSiz < FileSiz`；
 - `PT_INTERP` 存在；
 - LOAD 区间重叠；

@@ -1164,3 +1164,29 @@ Linux 的 `elf_map` 用 `page_start(p_vaddr)` + offset 修正专门支持这种�
 8. **PT_LOAD 对齐 ABI**：采用 Level A（`p_offset ≡ p_vaddr mod 4K` + `p_align` 2 的幂）
    + 可选 Level B（native 严格四对齐），还是坚持「四项 4K 对齐」硬 ABI？
    实测 `/bin` 3756 个 ELF：四项全对齐 0 个；只 v/off 对齐 4 个（0.11%）。
+
+---
+
+## 11. 落地状态（SparrowOS 0.0.1，2026-12-08）
+
+按 §4.12 / §6.5 的结论，静态 ELF 的 PT_LOAD 对齐已分两步解禁，最终
+**只保留 congruence 一条硬约束**（`p_offset ≡ p_vaddr (mod 4K)`）：
+
+1. `b8443a8`：`p_filesz` / `p_memsz` 不要求 4K 对齐（部分文件页 + BSS 零页），
+   `p_offset` / `p_vaddr` 仍要求页对齐。验收 `/tests/ucompat`（`e75bf5c`）。
+2. `6653214`：`p_offset` / `p_vaddr` 也不再要求各自页对齐，只要求同余。
+   懒加载从 `page_align(p_vaddr)` 起建 VMA，文件偏移回退 `p_vaddr & 0xFFF`；
+   文件字节因此恒从边界页偏移 0 开始，三段绑定（blob / 边界 anon + copy /
+   anon 零页）与已对齐段的代码完全同构。验收 `/tests/ucongruent`（`85b214f`）。
+
+与本文建议的差异 / 仍未做：
+
+- 仍是 M0 load-copy 的变体（blob 直接映射每个进程自己的镜像副本，不共享
+  page cache）；file-backed + COW 属 M4。
+- `p_filesz == 0` 的纯 bss 段走整段匿名零页（`lib` 侧对应 `vm_brk_flags`），
+  已支持；`p_memsz == 0` 仍按空段拒绝（与本文「no-op」建议不同，保留严格）。
+- 重叠策略比 Linux 严格：同一 4K 页内 prot 不同的 LOAD 直接 `-ENOEXEC`，
+  不采用 `MAP_FIXED` 后者覆盖前者。
+- `p_offset % p_align != p_vaddr % p_align`（p_align > 4K 时）未额外校验；
+  只执行 4K congruence，与 Linux `vm_mmap` 的实际判据一致。
+- static PIE（`ET_DYN`）、`PT_INTERP` 仍不支持，未在本次范围内。

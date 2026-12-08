@@ -6,7 +6,8 @@
 >
 > **实现状态（2026-12-08）**：mmap 匿名段、**用户栈**、**PT_LOAD** 的懒 #PF
 > 均已接通并通过 TCG 验证（`b5a37f7`、`7736af3`、`b8443a8`）；PT_LOAD 的
-> 文件尾部分页走“私有页 + 前缀拷贝”，见 §7.1。
+> 文件尾部分页走“私有页 + 前缀拷贝”，见 §7.1。ELF 对齐已放宽到只要求
+> `p_offset ≡ p_vaddr (mod 4K)`（`6653214`）。
 > 0.0.0.2 的 fail 路径（`user_fault_kill` → termination → zombie → 调度）
 > 保留为“无法懒补”的兜底；懒路径能补页时走
 > `ummu_fault_default → resume_user`，补不了才由 handler 判决 kill。
@@ -582,6 +583,14 @@ termination 记录（见 §7.2）。
 20. **ELF 兼容性放宽**（`b8443a8`）：`p_filesz/p_memsz` 不再要求 4K
     对齐；`p_offset/p_vaddr` 仍 4K 对齐。验收 `/tests/ucompat`
     （RW 段 filesz=0x100 / memsz=0x238b）`exit=7`（`e75bf5c`）。
+21. **对齐只剩 congruence**（`6653214`）：`p_offset/p_vaddr` 不再各自
+    页对齐，只要求 `p_offset ≡ p_vaddr (mod 4K)`（Linux elf_map 同款）。
+    段首带 `delta = p_vaddr & 0xFFF` 时，VMA 从 `page_align(p_vaddr)`
+    起、文件偏移回退 `delta`（`map_off = p_offset - delta`）；三段切分用
+    `span_file = delta+filesz` / `span_all = delta+memsz`，文件字节恒从
+    边界页偏移 0 开始拷贝。纯 bss 整段匿名零页。
+    验收 `/tests/ucongruent`：两个 LOAD 的 vaddr/offset 都带 0x180 页内
+    偏移、入口就在非页对齐段首，`exit=7`（`85b214f`）。
 
 ### 7.2 未完成（后续代次）
 
