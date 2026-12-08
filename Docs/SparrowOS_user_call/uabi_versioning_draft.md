@@ -98,7 +98,7 @@ major . minor . patch
 |---|---|---|
 | **0.0.0** | `mmap`（立即分配匿名）、`munmap`（整段）、`exit`（zombie + 收尸） | 见 `mmap_munmap_exit_v0.0.0_draft.md` |
 | **0.0.1** | 匿名 mmap 与**用户栈区间**的懒分配（#PF upcall）；栈区间上限扩到 **8 MiB** | mmap 大段只碰少量页 → 只占少量物理页；栈从 16 KiB 起按需向下扩到 8 MiB |
-| **0.0.2** | `mprotect`、`brk`、部分 `munmap`（按页拆分）；先落 proxy refcount + binding 子窗口 + 空洞清扫（见 `ummu_proxy_binding_draft.md`） | mprotect 后写触发保护；brk 伸缩正确 |
+| **0.0.2** | `mprotect`、`brk`、部分 `munmap`（按页拆分）；先落 proxy refcount + binding 子窗口 + 空洞清扫（见 `ummu_proxy_binding_draft.md`）。**2026-12-08 已落地**（`c9f94d6`、`e17c4cf`） | mprotect 后写触发保护；brk 伸缩正确；`/tests/umem` exit=7 |
 | **0.0.3** | `vm_object` 抽象 + 页缓存骨架（RAM-backed 伪文件） | 两个执行流并发读写同一伪文件，页只抓一次 |
 
 > 0.0.1 起才引入「按需映射」；0.0.0 的契约不受影响（对用户程序不可见）。

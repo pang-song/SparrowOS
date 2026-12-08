@@ -595,13 +595,12 @@ termination 记录（见 §7.2）。
 
 ### 7.2 未完成（后续代次）
 
-1. **栈的 guard / 下限策略**：当前 8 MiB 栈 VMA 由
-   `alloc_available_space` 放在最高 interval 之上，`stack_vbase` 直接贴着
-   上一个 PT_LOAD；向下越界若落进那个 VMA 会被当作合法访问。彻底隔离需要
-   在栈下方留一个 guard interval（无绑定、`fault=nullptr`）。另外本轮采用
-   “8 MiB VMA 一次建好、页按需补”，没有“当前 limit 逐步向下扩”的状态；
-   若要后者，需要专用栈 handler + 可移动 limit。`stack_pages` 现在只是
-   上限页数，不反映驻留页数。
+1. **栈的 guard / 下限策略**：0.0.2 起 8 MiB 栈 VMA **固定在
+   `USER_VA_ARENA_TOP - 8MiB`**（不再用 `alloc_available_space`），与
+   PT_LOAD / brk / mmap 分离。向下越界若落进相邻 VMA 仍会被当作合法访问；
+   彻底隔离需要在栈下方留 guard interval（无绑定、`fault=nullptr`）。
+   本轮仍是“8 MiB VMA 一次建好、页按需补”，没有“当前 limit 逐步向下扩”
+   的状态；`stack_pages` 只是上限页数。
 2. **PT_LOAD 的 PTE 记账与文件背衬 munmap**：blob 整页的 PTE 不在
    `proxy.pages` 留 chunk，`process_teardown::unmap_interval_pages()`
    看不到它们；当前靠“进程退出直接销毁 AS”兜底。将来若要支持文件背衬

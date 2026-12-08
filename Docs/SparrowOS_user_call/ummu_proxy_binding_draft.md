@@ -451,6 +451,13 @@ KURD 事件 / reason 编号（新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`�
 
 > 0.0.2 的 brk 实现依据。`sbrk` 是 libc 包装（`old + inc` 后调 `brk`），
 > 内核只实现 `brk(addr)`；`addr` 是**新的绝对 program break**，不是增量。
+>
+> **实现状态（2026-12-08，已落地 `e17c4cf`）**：PCB 增加 `start_brk`/`brk`；
+> `process_map_segments` 末尾设初值；增长优先扩顶段，顶段非 RW / 堆空时
+> **新建独立 lazy anon proxy**（`window_size = TOP - old_vend`），而不是复用
+> 旧 proxy 的窗口——语义等价、避免跨段 `proxy_off`，后续可再优化为复用。
+> 用户栈从 0.0.2 起固定落在 `USER_VA_ARENA_TOP - 8MiB`，把低地址空洞留给
+> mmap/brk（否则栈会压在 `start_brk` 上）。
 
 ### 15.1 三层窗口
 
@@ -601,3 +608,41 @@ new < 当前 brk:
 | 8e | `mprotect(PROT_NONE)` 顶部一段后再增长 | 新段 RW；保护段不被扩张 |
 | 8f | 堆缩回 `start_brk` 再增长 | interval/proxy 重建；旧内容不保留 |
 | 8g | `brk` 增长撞上 mmap 区 | `-ENOMEM`，不破坏既有映射 |
+
+---
+
+## 16. 落地状态（2026-12-08）
+
+按本草案已落地并通过 TCG 验证（提交 `c9f94d6`、`e17c4cf`）：
+
+| 部分 | 状态 |
+|---|---|
+| refcount（创建/绑定/快照）与 `ummu_proxy_put` | ✅ |
+| binding 子窗口 `proxy_off` + `ummu_interval_split` | ✅ |
+| `ummu_proxy_sweep_holes`（rmap 并集求补集） | ✅ |
+| `AddressSpace::protect_low_half_range` | ✅ |
+| mprotect（跨 VMA 三分、空洞 -ENOMEM、允许 W+X、仅 anon 背衬） | ✅ |
+| 部分 munmap（split + 撤 PTE + unbind + sweep） | ✅ |
+| brk（§15 三层窗口，增长/收缩/重建） | ✅ |
+| 用户栈固定 VA 顶端（给 brk/mmap 让路） | ✅ |
+
+验收程序：`/tests/umem`（单进程存活，exit=7，obs feat=0x2f；
+mmap/munmap/mprotect/brk/exit 全覆盖）、`/tests/ufault_prot`、
+`/tests/ufault_hole`（均 vec14 斩杀）；`user_0_0_0..7` 全绿。
+
+### 16.1 本代明确未做（记入后续）
+
+1. **`chunk.map_count` 尚未接线**：孤儿回收完全由「rmap 覆盖集合」决定，
+   munmap 不需要它；swap/reclaim 落地前必须把 PTE 建/撤计数补上。
+2. **x86 无「禁止读」位**：`PROT_NONE` / 纯 `PROT_WRITE` 的读保护不生效；
+   本代 mprotect 实际只改 RW / X / US / cache。要真 PROT_NONE，需要在
+   mprotect 时撤 PTE、VMA prot 记 NONE，缺页走 `PF-prot-none` 斩杀。
+3. **mmap 仍自底向上分配**：brk 从 PT_LOAD 末尾向上，两者可能在空洞里相遇；
+   brk 撞上已有 VMA 时返回 `-ENOMEM`（Linux 语义），但当前分配策略可能让
+   mmap 先占 `start_brk`。后续应改成「mmap 自栈下方 top-down」，把中间
+   双向增长做成 Linux 同构。
+4. **mprotect/部分 munmap 仍只支持 anon 背衬**；file/blob 返回 `-EINVAL`，
+   等页缓存把文件页记进 `proxy.pages`（0.0.3/0.2）。
+5. **VMA 合并未做**（只切不并）；相邻同 prot 的 interval 会保留。
+6. `ummu_interval_teardown_sweep` 的存活判定依赖 0.0.x 单用户线程；
+   0.3 多线程需把「refcount 归零判定」并入池锁原子操作。
