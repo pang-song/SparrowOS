@@ -240,6 +240,14 @@ Linux 基线 vs SparrowOS 的 rounds/GFLOPS/切换次数对比见 test 仓
 2. `run-script.sh` 的 `INIT_ELF` 默认取 `out/human/init.elf`；必须同时传
    `INIT_ELF=<out-dir>/init.elf`，否则页表/内核修复不会进被测镜像。
 
+**测试副产品（已修，`ab21acd`）**：连续 `uexec` 任意用户程序时
+`fpa_pages` 每轮稳定 -3，`meminfo page-table pages live` 6 轮 +18。
+`umem`（0.0、不用 FPU）同样复现 ⇒ 不是 FPU 路径。根因是
+`disable_low_half_vm_interval` 按 interval 增量清、不保证级联释放上层
+PDPT/PD/PT，而 `~AddressSpace` 只放 PML4。已在析构里补低半 DFS
+（高半共享表、1GB/2MB 叶子不碰）。KVM 6× umem + 6× ufpu_nm 验证：
+首轮 -640（进程首次资源），之后每轮 delta=0，page-table live 稳定 17。
+
 ---
 
 ## 5. 风险清单（开工前写死，别边写边发现）
