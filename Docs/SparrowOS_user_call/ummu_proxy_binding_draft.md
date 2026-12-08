@@ -1,0 +1,410 @@
+# UMMU proxy / binding 模型与 0.0.2 根基草案（方案 B）
+
+> 草案 — 2026-12-08
+> **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
+> 决策上下文在 git log；本文件只写「方案 B 的模型、不变量、操作与验收」。
+>
+> 决策来源（2026-12-08 设计方）：
+> 1. **采用方案 B**：`proxy` 与 VMA（`ummu_interval_t`）解耦，一个 proxy 可被任意多个
+>    VMA / 进程通过 binding 共享；mprotect **只切 VMA 与 binding，不切 proxy**。
+> 2. 权限只属于 `ummu_interval_t::prot`；proxy / binding 不带 R/W/X。
+> 3. 空洞判定不新增字段：用 `proxy.rmap` 的窗口并集求补集（「绝对空隙」），
+>    驻留 chunk 不得落在空隙里；孤儿页在变孤儿的那次操作内释放，绝不交给 swap。
+>
+> 关联：
+> - `Docs/SparrowOS_user_call/ummu_fault_upcall_draft.md`（#PF upcall / fetch_page / 默认 handler）
+> - `Docs/SparrowOS_user_call/mmap_munmap_exit_v0.0.0_draft.md`（mmap/munmap 首批调用）
+> - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`（0.0.2 = mprotect / brk / 部分 munmap）
+> - `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`（§4.13 / §4.14：file + anon + COW 语义）
+> - `Docs/LockDiscipline.md`（锁分法 / 锁序；本文件的锁改动必须同步该档案）
+
+---
+
+## 0. 一句话
+
+> **proxy 是背衬对象，interval 是 VMA（权限唯一来源），binding 是两者之间的子窗口映射。**
+> mprotect / 部分 munmap 只切 VMA 与 binding；proxy 的生命周期靠 refcount；
+> 页的正确性靠「驻留 chunk 集合 ⊆ rmap 窗口并集」。
+
+A 方案（proxy ⊆ 单个 VMA、切分时要拆 proxy）被否决。B 的代价不是拆 proxy，
+而是维护 **binding 子窗口 + refcount + 空洞清扫**；这三样在后面 fork / COW /
+shared file mmap / swap 里都要用，属于一次投入长期复用。
+
+---
+
+## 1. 三层对象（沿用现有结构，不新增大类）
+
+```
+process_vm_table（每进程 VMA 表）
+  └ ummu_interval_t        一段连续 VA，**持 prot**，bindings 升序
+       └ proxy_node_t      binding：[vbase, vbase+bytes) ⊂ interval
+                             → proxy 窗口 [proxy_off, proxy_off+bytes)
+  mem_access_proxy_t       背衬对象：窗口 [0, window_size)，持 pages / rmap
+```
+
+| 对象 | 现有字段 | 语义 |
+|---|---|---|
+| `ummu_interval_t` | `vbase/vend/prot/bindings/fault/owner_slot` | VMA；**权限唯一来源** |
+| `proxy_node_t` | `vbase/bytes/proxy_off/proxy/owner_interval/by_vma/by_proxy` | 一次子窗口映射；双侵入链（interval 有序链 + proxy 反查链） |
+| `mem_access_proxy_t` | `flags/refcount/window_size/source_inode/in_inode_base/slot_index/blob_pbase/copy_pbase/copy_bytes/pages/rmap/lock` | 背衬对象；无虚拟地址、**无权限** |
+| `in_window_chunk` | `in_window_off/real_address/order/state/map_count/pin_count` | 窗口内页记录（驻留 / 换出 / FAULTING） |
+
+### 1.1 现状对照（哪些已经设计好、哪些还没接线）
+
+| 设计点 | 现状 | 本文件要求 |
+|---|---|---|
+| `proxy_node_t.proxy_off` | 存在，但 `ummu_bind` 恒写 0 | 正式启用：binding 可以是 proxy 的任意子窗口 |
+| `mem_access_proxy_t.refcount` | 仅 `create` 置 1、`destroy` 减 1；`bind` 不增减 | bind/unbind 各增减一个「绑定引用」；归零释放 |
+| `mem_access_proxy_t.rmap` | 已存在，`bind` 插入 / `unbind` 摘除 | 作为「覆盖集合」的**唯一权威**，用于空洞判定 |
+| `in_window_chunk.map_count` | 字段存在，从未 ++ | #PF 建 PTE 时 ++，撤 PTE 时 --；供 reclaim 判定「当前是否映射」 |
+| `AddressSpace::protect_low_half_range` | **不存在** | 新增：按范围改 present PTE 的 access 位（保留 ppn） |
+| `ummu_interval_teardown` | 按 interval 收集 proxy 并 destroy | 改为只 unbind；proxy 在最后一个引用归零时回收 |
+| `ummu_bind` | 不校验 `proxy_off + bytes`、不增 ref | 增加 `proxy_off` 参数 + 范围校验 + ref++ |
+
+---
+
+## 2. 硬不变量
+
+违反任意一条 = 该 commit 未完成。
+
+- **I1 权限唯一来源**：R/W/X 只存在于 `ummu_interval_t::prot`。proxy / binding /
+  chunk 不携带任何访问权限。
+- **I2 binding ⊆ interval**：`iv.vbase ≤ b.vbase && b.vbase + b.bytes ≤ iv.vend`。
+- **I3 binding ⊆ proxy 窗口**：`b.proxy_off + b.bytes ≤ b.proxy->window_size`。
+- **I4 多对多共享**：一个 interval 可以绑多个 proxy；一个 proxy 可以被任意多个
+  interval（跨进程亦可）通过各自的 binding 引用。binding 节点**不跨 interval 共享**。
+- **I5 refcount**：`refcount = 创建引用(1) + 绑定引用(N) + 快照引用(M)`；只有归零
+  才允许 `pages.clear()` + 归还池槽。
+- **I6 无孤儿页**：任一时刻，proxy 的驻留 chunk 集合必须 ⊆ rmap 窗口并集
+  （记作 `C`）。即 `[0, window_size) \ C`（记作 `H`，绝对空隙）内不得有 chunk。
+- **I7 页身份**：一个 chunk 对应 proxy 窗口内的一个 4K 偏移；v0 一页一 owner。
+  共享靠「同一 proxy 被多次绑定」，不靠多个 chunk 指向同一 paddr。
+- **I8 VMA 内 binding 有序不重叠**：`bindings` 按 `vbase` 升序；同 interval 内
+  相邻 binding 不重叠（切分负责保持）。
+- **I9 一个 interval 一个 prot**：全区间统一；要出现两种 prot，必须切成两个 interval。
+- **I10 没有 binding 就没有 PTE**：PTE 只由「binding + interval->prot」产生；
+  binding 摘除后，对应 VA 的 PTE 必须先撤掉。
+
+---
+
+## 3. refcount 生命周期
+
+### 3.1 引用种类
+
+| 引用 | 谁持有 | 何时增 | 何时减 |
+|---|---|---|---|
+| 创建引用 | `ummu_proxy_*_create` 的调用方（loader / mmap / stack） | create 后 `refcount=1` | bind 成功后显式 `ummu_proxy_put()`；失败路径同样 put |
+| 绑定引用 | 每个 `proxy_node_t` | `ummu_bind` | unbind / 切分删除该节点 |
+| 快照引用 | `proxy_pool_t::lookup_ref`（诊断 / 未来迁移） | lookup_ref | 对应 put |
+
+**注意**：`create` 返回值本身不是「绑定」，必须显式释放创建引用；否则 teardown
+后 refcount 永远不会归零，proxy 池慢性泄漏。这是 B 方案最容易漏的一处，
+每个 create → bind 站点（`process_map.cpp` 三段、`process_map_stack`、
+`syscall.cpp` mmap）都要逐个核对。
+
+### 3.2 状态迁移
+
+```
+create        ref=1
+bind          ref++
+bind 失败回滚  ref--（回到 create 引用）
+put（创建方）  ref--
+unbind        ref--
+ref==0        → 释放 anon 物理页 → pages.clear() → pool.free(slot)
+```
+
+- `ummu_proxy_put(p)`：放弃一个非绑定引用；归零时走释放。
+- `ummu_bind` / `ummu_unbind*`：内部维护绑定引用，调用方不用手工加。
+- `proxy_pool_t::free` 仍要求 `refcount==0 && rmap.empty() && pages.empty()`；
+  「归零释放」路径负责把 pages 清干净（归零 ⇒ 无 binding ⇒ 无 PTE ⇒ 全部是
+  空洞，见 §7）。
+
+---
+
+## 4. binding 操作
+
+### 4.1 bind（带子窗口）
+
+```
+ummu_bind(iv, proxy, vbase, bytes, proxy_off, kurd)
+  校验 I2 / I3 / vbase+bytes 不溢出
+  分配 proxy_node_t（kpool）
+  插入 iv->bindings（按 vbase 升序；调用方持 vm 写锁）
+  proxy ref++（池锁）
+  持 proxy->lock：rmap.push_back(node)
+  失败：逆序回滚（摘链、ref--、delete node）
+```
+
+现有调用点传 `proxy_off = 0`。
+
+### 4.2 unbind
+
+- 单节点：从 `iv->bindings` 摘除 → 持 `proxy->lock` 从 `rmap` 摘除 → ref-- →
+  delete node；ref 归零则释放。
+- `ummu_unbind_all(iv)`：循环单节点；**不再**收集 proxy 去 destroy。
+
+### 4.3 split（单切点，核心原语）
+
+对 binding `b: [V, V+B)`、`proxy_off = p`、切点 `X`（页对齐，`V < X < V+B`）：
+
+```
+左：vbase=V,     bytes=X-V,       proxy_off=p,           proxy=P  （原地改 b）
+右：vbase=X,     bytes=V+B-X,     proxy_off=p+(X-V),     proxy=P  （新建，ref++）
+```
+
+- 不修改 `window_size`、不搬 chunk、不复制物理页；
+- 若 `X == V` 或 `X == V+B`，不切；
+- 右节点的 `proxy_off` 是 B 方案正式启用的字段。
+
+### 4.4 split（三分）
+
+mprotect 在 interval 中间时，先按 `a` 切一次，再对右侧按 `b` 切一次，得到
+`[V,a)`、`[a,b)`、`[b,V+B)` 三段。每段各自 interval + 各自 prot；binding 用
+§4.3 的公式逐段调整。**三段拼起来仍覆盖原范围，`C` 不变，不产生空洞。**
+
+---
+
+## 5. mprotect（0.0.2）
+
+### 5.1 参数与校验
+
+- `addr` 必须页对齐，否则 `-EINVAL`；
+- `len` 向上取整到页；`len == 0` → 成功 no-op；
+- `prot` 只取 R/W/X 三位，其余位忽略（与 Linux 一致）；
+- W^X：是否允许 mprotect 造出 `W+X`，**待拍板**（建议拒绝，保持仓库 W^X 策略）；
+- 范围空洞（区间未被 VMA 覆盖）：**待拍板**（POSIX 倾向 `-ENOMEM`，Linux 历史
+  行为偏宽松，建议显式选严格 `-ENOMEM`）。
+
+### 5.2 流程
+
+```
+for 每个与 [addr, addr+len) 相交的 interval iv:
+    改写区间 m = [max(iv.vbase, addr), min(iv.vend, addr+len))
+    if m == iv 全区间:
+        直接改 iv->prot
+    else:
+        split iv at m.start 与 m.end（§4.4）
+        把 m 对应 interval 的 prot 设为新值
+// 元数据完成后（放 vm 写锁）
+for 每个被改写的 m:
+    as->protect_low_half_range(m.vbase>>12, npages, m.prot)   // 只改 access 位
+    按 AS 需要 flush / shootdown
+```
+
+### 5.3 已有 PTE 的处理
+
+**不要**用 `enable_low_half_vm_interval` 重映射来「改权限」——它需要 paddr，而
+blob 页不在 `proxy.pages` 里（§10.3）。新增：
+
+```
+AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access)
+  - 遍历范围内 present PTE，仅改写权限/缓存位，保留 ppn；
+  - 不分配页、不改 VMA；
+  - 由调用方决定 flush / shootdown 范围。
+```
+
+### 5.4 合并（推迟）
+
+切分后不合并相邻同 prot 的 interval。正确性无损，只是 VMA 数增加。
+`vma_merge` 留到有性能需求的代际，不混进 0.0.2。
+
+---
+
+## 6. 部分 munmap（0.0.2）
+
+```
+1. 按 §4.4 把目标范围从 interval 中切出来（得到待删 interval D）
+2. 对 D 的每个 VA 页：
+     - 若该页已驻留（能找到对应 chunk）：chunk.map_count--
+     - 撤 PTE（disable_low_half_vm_interval 的范围版）
+3. ummu_unbind_all(D)              // binding ref--
+4. ummu_proxy_sweep_holes(proxy)   // 见 §7；把因此产生的孤儿页立即释放
+5. 销毁 D 的 interval 对象
+```
+
+注意顺序：**先撤 PTE，再 unbind，再 sweep 释放页**。反过来会留下指向已释放
+物理页的 PTE。
+
+---
+
+## 7. 空洞与页状态（B 方案的核心补充）
+
+### 7.1 定义
+
+对 proxy `P`：
+
+```
+C = ∪  [node.proxy_off, node.proxy_off + node.bytes)   for node in P.rmap
+H = [0, P.window_size) \ C                              // 绝对空隙
+```
+
+`C` 是「有主人的偏移集合」；`H` 是没有任何 binding 覆盖的偏移。
+`P.rmap` 是全局反查链（跨 interval、跨进程），所以 `C/H` 天然全局正确。
+
+### 7.2 三种页状态
+
+| 状态 | 判定 | 含义 | 回收动作 |
+|---|---|---|---|
+| 已映射 | `off ∈ C && chunk.map_count > 0` | 有 PTE 指向 | 正常 swap / COW |
+| 有主未映射 | `off ∈ C && chunk.map_count == 0` | 有 binding 覆盖，当前没装 PTE（别的 VMA/进程可能装） | 可换出，换回后仍能被 #PF 找到 |
+| **孤儿** | `off ∉ C`（即 `off ∈ H`） | **没有任何 binding 覆盖** | **立即释放，禁止 swap** |
+
+### 7.3 为什么孤儿不能 swap
+
+换出的前提是「将来还能换回」。孤儿没有任何 binding，**没有任何路径能再缺页
+到该偏移**。脏页写进 swap 后永远不会被读回——不是占物理页，是**永久占 swap
+槽**。所以必须先释放，而不是让 swap 扫描器去猜。
+
+### 7.4 sweep 算法
+
+```
+ummu_proxy_sweep_holes(proxy):
+    # proxy->lock 内：收集 + 求并集
+    intervals = [ (n.proxy_off, n.proxy_off + n.bytes) for n in proxy.rmap ]
+    sort intervals by begin; merge overlaps
+    holes = complement(intervals, 0, proxy.window_size)
+
+    victims = [ c for c in proxy.pages if c.in_window_off ∈ holes ]
+    # 擦除 pages 必须在收集之后（RBTree 不支持边遍历边 erase）
+    for c in victims: proxy.pages.erase(c)
+    # 物理页释放：anon 逐页 FreePagesAllocator::free；
+    # 文件 chunk（将来记账）只丢记录，不释放 backing
+```
+
+复杂度 `O(k log k + |victims|)`，`k = rmap.size()`。
+
+### 7.5 调用时机
+
+- **unbind / interval 收缩 / 部分 munmap 之后**立即调用：孤儿在产生的那次操作
+  内被释放，swap 扫描永远看不到 `H` 内的页；
+- **swap / reclaim 扫描入口**再调用一次（或 assert `H` 内无 chunk）作为防御；
+- **bind 不产生空洞**（只缩小 `H`），不需要 sweep；
+- **mprotect 的 split 不改变 `C`**，理论上不需要 sweep，可顺手 assert。
+
+### 7.6 文件背衬
+
+blob / inode 页当前不进 `proxy.pages`（`fetch_page` 直接返回背衬地址），
+因此「孤儿 chunk」问题只存在于 anon。将来若给文件页记账，同样遵守 I6：
+chunk ⊆ C；空洞内的文件 chunk 只丢记录，backing 不动。
+
+---
+
+## 8. `map_count`
+
+- 定义：当前有多少个 PTE 映射到这个 chunk（跨 VMA / 跨进程累计）。
+- 维护点：
+  - `#PF` 成功 `enable_low_half_vm_interval` 后 `++`；
+  - 部分 munmap 撤 PTE 时 `--`；
+  - 进程 teardown 直接销毁 AS，可不维护（没有后续读者）。
+- 用途：reclaim 判断「有主未映射」；**不**用于空洞判定（空洞只看 `C`）。
+
+---
+
+## 9. 锁序与并发
+
+沿用并明确（改动须同步 `Docs/LockDiscipline.md`）：
+
+```
+process_vm_table.lock  >  mem_access_proxy_t.lock
+取 proxy.lock 必须 spinlock_interrupt_about_guard（先关中断；pages 树的 insert 可在该临界区内分配，属受控例外）
+```
+
+- `refcount` 增减走池锁；**池锁与 proxy.lock 不嵌套**：bind 先改 interval 链，
+  再 `ref++`（池锁），再持 `proxy->lock` 推 rmap；失败反向回滚。
+- 刷 TLB 两段式：持 proxy.lock 收集 (AS*, vaddr) → 放锁 → 逐 AS 持锁 invalidate。
+- 0.0.x 假设：一个进程只有一个用户线程，interval 的切分/删除只可能来自该任务
+  自己的 syscall，#PF 不会与之并发；因此 `ctx->interval` 裸指针暂时安全。
+  **0.3 多线程共享 AS 时必须给 interval 增加 pin / 引用计数**（记入 §12）。
+
+---
+
+## 10. teardown
+
+```
+process_release_resources:
+  for each interval (pop_first_interval):
+      ummu_unbind_all(iv)        // 绑定 ref--；最后一个可能触发 proxy 释放
+      destroy interval
+  destroy AddressSpace
+  free image_pbase
+```
+
+- 不再按 interval「收集 proxy 再 destroy」；`MAX_BOUND_PROXIES` 去重逻辑删除。
+- proxy 归零释放的顺序：物理页 → pages.clear() → 池槽。若 AS 仍持有 PTE，
+  必须先销毁 AS 或先撤 PTE（当前 teardown 是销毁 AS 兜底）。
+
+---
+
+## 11. 接口草案（签名，待设计方确认）
+
+```cpp
+/* bind 支持子窗口；proxy_off 默认 0 的调用点不变语义 */
+KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
+                 uint64_t vbase, uint64_t bytes, uint64_t proxy_off, KURD_t& kurd);
+
+KURD_t ummu_unbind_node(proxy_node_t* node, KURD_t& kurd);   // 单节点
+KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);   // 现有，行为改为只 unbind
+
+/* 放弃一个非绑定引用（创建 / 快照）；归零释放 */
+KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd);
+
+/* 空洞清扫：按 rmap 并集求补集，释放空洞内 chunk */
+void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy);
+
+/* interval 切分：在 X 处一分为二；返回右半（调用方持 vm 写锁） */
+ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X, KURD_t& kurd);
+
+/* 页表属性范围改写 */
+KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+                                            pgaccess access);
+```
+
+KURD 事件 / reason 编号（新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`、
+`MPROTECT_*` 等）**待设计方编排**，本文不自造枚举。
+
+---
+
+## 12. 0.0.2 验收清单
+
+| # | 用例 | 期望 |
+|---|---|---|
+| 1 | 同一 proxy 被两个 interval 绑定，mprotect 其中一个 | 另一个 binding/proxy 不变；页内容不变 |
+| 2 | mprotect 覆盖多个相邻 VMA | 每个 VMA 各自 prot；边界不被误伤 |
+| 3 | mprotect 只覆盖 VMA 前缀 / 中段 / 后缀 | 正确三分，binding 的 `proxy_off` 正确 |
+| 4 | mprotect 后访问：写只读页 | #PF 斩杀（`PF-prot`），不静默写 |
+| 5 | 部分 munmap 后访问被删范围 | 缺页 → 无 VMA → `PF-user` 斩杀 |
+| 6 | 部分 munmap 产生空洞 | 空洞内 anon 页被释放（FPA 账目下降），不进 swap |
+| 7 | 部分 munmap 共享 proxy 的一段 | 另一 binding 仍可读写；页不被误释放 |
+| 8 | brk 增长后写入 / 收缩后访问 | 增长页零初始化；收缩后访问斩杀 |
+| 9 | 现有 0.0.0 / 0.0.1 回归 | `uhello/ustack/ucompat/ucongruent/ufault_*/nanosleep` 全绿 |
+
+---
+
+## 13. 边界与待拍板
+
+1. mprotect 范围含空洞：`-ENOMEM`（POSIX）还是忽略（Linux 历史行为）？
+2. mprotect 是否允许 `W+X`（建议拒绝，保持 W^X）。
+3. VMA 合并（`vma_merge`）何时做；0.0.2 只切不并。
+4. blob / inode 页何时进 `proxy.pages`；在此之前「文件背衬 VMA 的部分 munmap」
+   要么拒绝，要么走 PTE 区间扫描。
+5. `proxy_pool_t::lookup_ref` 的快照引用与「孤儿页」的交互：快照引用保持 proxy
+   存活但不提供覆盖，`C` 为空时 sweep 会把所有页清掉（语义上正确，快照只持有
+   对象句柄）。
+6. 多线程共享 AS（0.3）时 `ctx->interval` 的 pin / 引用计数。
+7. `ummu_proxy_put` 与现有 `ummu_proxy_destroy` 的命名取舍（建议 put 作为公开
+   语义，destroy 退化为内部释放）。
+8. refcount 归零释放时的物理页释放位置：锁内（现有 destroy 风格）还是收集到
+   锁外；后者要保证 chunk 已摘树。
+
+---
+
+## 14. 与后续代际的关系
+
+- **0.0.3 页缓存骨架 / 0.2 VFS**：`proxy` 就是 `vm_object` 的雏形；file chunk
+  记账落在这里，`source_inode + in_inode_base + proxy_off` 已经够表达文件窗口。
+- **fork / COW（0.4）**：页粒度 clone-proxy 或共享页身份，binding/refcount/
+  `map_count` / `pin_count` 复用；孤儿规则不变。
+- **swap（0.2+）**：reclaim 只处理 `off ∈ C` 的页；`H` 内页由 sweep 负责，
+  永不进入 swap。`chunk.state = SWAPPED` 的编码在此代落地。
+- **shared file mmap**：同一 proxy 被多 AS 绑定，`C` 跨进程求并集，本文件的
+  不变量直接适用。

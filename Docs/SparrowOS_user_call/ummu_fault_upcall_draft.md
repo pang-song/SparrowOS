@@ -15,6 +15,7 @@
 > 两个 terminal、fetch_page、raw body 分类均已落地（见 §7.1）。
 >
 > 关联：
+> - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`（proxy/binding 共享模型、refcount、空洞清扫；0.0.2 根基）
 > - `Docs/Sched/task_v3设计.md`（priv_ctx / priv_stack / atomic_load / 竖直切换）
 > - `Docs/LockDiscipline.md` §3.4.1（IF=0 自旋锁内分配的受控例外；raw body vs priv shadow）
 > - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（int 227 入口 / class / errno 边界）
