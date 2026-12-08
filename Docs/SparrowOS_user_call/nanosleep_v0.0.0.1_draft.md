@@ -82,7 +82,7 @@ set_ready + 入队）因此只有一份实现，不在 `syscall.cpp` 复制。
 
 ## 4. 验收
 
-新增 `sparrowOS_user_space/apps/nanosleep/nanosleep.cpp`，脚本
+新增 `userland/apps/nanosleep/nanosleep.cpp`，脚本
 `scripts/kshell/user_0_0_1.txt`（`uexec /tests/nanosleep 400000`）。
 
 程序做 4 轮睡眠（3 轮普通调用 + 1 轮内联汇编钉寄存器），每轮醒来校验：

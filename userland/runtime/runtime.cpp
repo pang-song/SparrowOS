@@ -1,5 +1,5 @@
 /*
- * sparrowOS_user_space/runtime/runtime.cpp —— v0.0.0 freestanding C++ runtime（程序侧）
+ * userland/runtime/runtime.cpp —— v0.0.0 freestanding C++ runtime（程序侧）
  *
  * 提供（见 user_program_profile_v0.0_draft.md §2）：
  *   1. _start：16 字节对齐栈 → 跑 .init_array → user_main() → exit(0)

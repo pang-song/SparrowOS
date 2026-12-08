@@ -5,7 +5,7 @@
  *
  * 这是**内核与用户空间之间唯一的 ABI 头**：
  *   · 内核侧：src/user/syscall.cpp / src/include/user/syscall.h 只从本文件取常量；
- *   · 用户侧：sparrowOS_user_space/ 的 runtime 只从本文件取常量；
+ *   · 用户侧：userland/ 的 runtime 只从本文件取常量；
  *   · 本文件必须保持 freestanding-safe：只依赖 <stdint.h>，不引任何内核头。
  *
  * 任何调用号 / class / errno / mmap 常量 / 结构体布局的变化，都先改本文件，

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# sparrowOS_user_space/build.sh —— v0.0.0 用户程序构建 + 严格 ELF ABI 自检
+# userland/build.sh —— v0.0.0 用户程序构建 + 严格 ELF ABI 自检
 #
-# 产出 sparrowOS_user_space/build/<app>（当前：uhello、nanosleep），
+# 产出 userland/build/<app>（当前：uhello、nanosleep），
 # 不碰内核构建（不取 .build.lock、不写 out/human、不调 scripts/build_image.sh）。
 #
 # 严格 ABI 自检（对应 Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md §1）：

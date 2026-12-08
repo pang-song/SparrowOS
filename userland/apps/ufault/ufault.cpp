@@ -1,5 +1,5 @@
 /*
- * sparrowOS_user_space/apps/ufault/ufault.cpp —— v0.0.0.2 用户态异常斩杀验收
+ * userland/apps/ufault/ufault.cpp —— v0.0.0.2 用户态异常斩杀验收
  *
  * 同一份源码按 UF_KIND 编成三个程序，各触发一种 ring3 硬件异常：
  *   1 → #PF：写一个未映射的用户地址（0xdead0000，低半区、无 VMA）

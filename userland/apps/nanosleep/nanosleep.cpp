@@ -1,5 +1,5 @@
 /*
- * sparrowOS_user_space/apps/nanosleep/nanosleep.cpp —— v0.0.0.1 恢复路径压测
+ * userland/apps/nanosleep/nanosleep.cpp —— v0.0.0.1 恢复路径压测
  *
  * 目的：验证 class 2 `nanosleep` 的「切走 → 时钟唤醒 → 从 uctx iret 回用户态」
  * 这条恢复路径，重点是两件事：

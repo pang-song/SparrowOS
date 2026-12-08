@@ -118,27 +118,27 @@
     },
     {
       "dest_path": "/tests/uhello",
-      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/uhello"
+      "src": "${PROJECT_ROOT}/userland/build/uhello"
     },
     {
       "dest_path": "/tests/nanosleep",
-      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/nanosleep"
+      "src": "${PROJECT_ROOT}/userland/build/nanosleep"
     },
     {
       "dest_path": "/tests/ufault_pf",
-      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_pf"
+      "src": "${PROJECT_ROOT}/userland/build/ufault_pf"
     },
     {
       "dest_path": "/tests/ufault_ud",
-      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_ud"
+      "src": "${PROJECT_ROOT}/userland/build/ufault_ud"
     },
     {
       "dest_path": "/tests/ufault_de",
-      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_de"
+      "src": "${PROJECT_ROOT}/userland/build/ufault_de"
     },
     {
       "dest_path": "/tests/ufault_gp",
-      "src": "${PROJECT_ROOT}/sparrowOS_user_space/build/ufault_gp"
+      "src": "${PROJECT_ROOT}/userland/build/ufault_gp"
     },
     {
       "dest_path": "/scripts/user_0_0_0.txt",

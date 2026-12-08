@@ -168,7 +168,7 @@ excstat cpu1: user_kills=3
 
 ## 6. 验收
 
-新增 `sparrowOS_user_space/apps/ufault/ufault.cpp`，同一份源码按 `UF_KIND`
+新增 `userland/apps/ufault/ufault.cpp`，同一份源码按 `UF_KIND`
 编成三个程序：
 
 | 程序 | 触发 | 向量 |
