@@ -4,8 +4,9 @@
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
-> **实现状态（2026-12-08）**：mmap 匿名段与**用户栈**的懒 #PF 均已接通并通过
-> TCG 验证（`b5a37f7`、`7736af3`）；PT_LOAD 仍 eager，见 §7.2。
+> **实现状态（2026-12-08）**：mmap 匿名段、**用户栈**、**PT_LOAD** 的懒 #PF
+> 均已接通并通过 TCG 验证（`b5a37f7`、`7736af3`、`b8443a8`）；PT_LOAD 的
+> 文件尾部分页走“私有页 + 前缀拷贝”，见 §7.1。
 > 0.0.0.2 的 fail 路径（`user_fault_kill` → termination → zombie → 调度）
 > 保留为“无法懒补”的兜底；懒路径能补页时走
 > `ummu_fault_default → resume_user`，补不了才由 handler 判决 kill。
@@ -573,6 +574,14 @@ termination 记录（见 §7.2）。
 17. **栈验收**（`1764cc2`）：`/tests/ustack` 在 top−4K / −1MiB / −4MiB
     三页验证零初始化 + 写读回，`exit=7`；uhello / ufault_* / nanosleep
     同时回归全绿。
+18. **PT_LOAD 懒分配**（`b8443a8`）：加载时不再写 PTE；每个段按
+    “整页文件（blob）/ 文件尾不足一页（私有 anon + copy 前缀）/
+    文件后零页（anon）”三段绑定，统一挂 `ummu_fault_default`。
+19. **文件尾前缀拷贝**（`09e8b24`）：`mem_access_proxy_t.copy_pbase/
+    copy_bytes` + handler 建 PTE 前拷入；proxy 池 alloc 复位背衬字段。
+20. **ELF 兼容性放宽**（`b8443a8`）：`p_filesz/p_memsz` 不再要求 4K
+    对齐；`p_offset/p_vaddr` 仍 4K 对齐。验收 `/tests/ucompat`
+    （RW 段 filesz=0x100 / memsz=0x238b）`exit=7`（`e75bf5c`）。
 
 ### 7.2 未完成（后续代次）
 
@@ -583,9 +592,11 @@ termination 记录（见 §7.2）。
    “8 MiB VMA 一次建好、页按需补”，没有“当前 limit 逐步向下扩”的状态；
    若要后者，需要专用栈 handler + 可移动 limit。`stack_pages` 现在只是
    上限页数，不反映驻留页数。
-2. **PT_LOAD 文件页懒分配**：blob 分支的 `fetch_page` 已具备，但 loader
-   仍逐页 `enable_low_half_vm_interval`；改懒需要处理 `.bss` 零页与
-   文件尾不足一页的补齐。
+2. **PT_LOAD 的 PTE 记账与文件背衬 munmap**：blob 整页的 PTE 不在
+   `proxy.pages` 留 chunk，`process_teardown::unmap_interval_pages()`
+   看不到它们；当前靠“进程退出直接销毁 AS”兜底。将来若要支持文件背衬
+   VMA 的 munmap / 局部撤图，需要 handler 记 chunk 或 teardown 改按
+   interval 区间扫 PTE。`copy_bytes` 也只支持窗口首页 ≤4K 的拷贝。
 3. **部分 munmap / mprotect**：当前 munmap 只接受整段；`PROT_NONE` 首触
    kill 是临时策略，`mprotect` 落地后改为改 prot 并 resume。
 4. **inode 背衬**：`fetch_page` 的 inode 分支返回

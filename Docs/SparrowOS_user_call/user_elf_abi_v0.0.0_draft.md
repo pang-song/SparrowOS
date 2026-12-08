@@ -45,12 +45,19 @@ MemSiz   % 4096 == 0
 MemSiz  >= FileSiz
 ```
 
-这四条不是「建议」，是加载器的接受条件；不满足 → `-ENOEXEC`。
+v0.0.0 这四条不是「建议」，是加载器的接受条件；不满足 → `-ENOEXEC`。
 
 **为什么**：`FileSiz` 页对齐 + `MemSiz >= FileSiz` 让每个段天然切成
 「整数个文件页 + 整数个匿名页」，**没有段尾混合页**——文件 proxy 和匿名 proxy
 的分界（`p_vaddr + p_filesz`）正好落在页边界。这是 v0.0.0 能只靠
 `ummu_interval_t` + proxy 切分来加载的前提。
+
+> **0.0.1 起放宽（2026-12-08，已落地）**：`FileSiz` / `MemSiz` 不再要求
+> 4K 对齐。加载器按页切三段：整页文件 → blob；文件尾不足一页 → 私有
+> anon 页 + 拷文件尾 + 其余零；文件后 → 懒 anon 零页。
+> `Offset` / `VirtAddr` 仍要求 4K 对齐；`MemSiz >= FileSiz`、`p_align`、
+> W^X 等其余校验不变。验收程序 `/tests/ucompat`（RW 段
+> `filesz=0x100 / memsz=0x238b`）。
 
 ### 1.2 其余校验
 
@@ -125,6 +132,10 @@ for each PT_LOAD ph:
 | `> 0` | `> FileSiz` | 文件 proxy + 匿名 proxy（**常见**） |
 | `== 0` | `> 0` | 只有匿名 proxy（纯 bss） |
 
+> 0.0.1 起按页细分：`FileSiz` 非页对齐时，文件 proxy 只覆盖整页部分，
+> 末页改用「私有 anon + copy 前缀」；`MemSiz` 非页对齐时，最后一段
+> 零页按 `align_up(memsz)` 覆盖。
+
 > 设计方原话「至少两个 proxy」对应最常见情形；纯 bss / 纯文件段自然退化为一个。
 
 ### 2.4 映射
@@ -132,8 +143,14 @@ for each PT_LOAD ph:
 - 文件 proxy 的每一页：`paddr = image_pbase + p_offset + i*4K`，
   以段的 `prot` 映射进用户 VA（U/S=1，cache WB）；
 - 匿名 proxy 的每一页：FPA 分配零页，清零，再映射；
+- 文件尾不足一页：私有 anon 页，handler 建 PTE 前从镜像拷入末段字节，
+  其余保持零；
 - 映射入口：`AddressSpace::enable_low_half_vm_interval`（`vpn/ppn/npages/access`）；
 - 每页独立映射（文件页与匿名页物理上不连续）。
+
+> **0.0.1 起不再在加载时逐页映射**：只建 interval + 三段绑定 +
+> `ummu_fault_default`，首次缺页按页补。`process_map.cpp` 里的
+> `map_anon_pages` / `fill_blob_pages` 已删除。
 
 ### 2.5 用户栈：独立 16 KiB 区间 + 唯一 anon proxy
 
@@ -290,7 +307,7 @@ v0.0.0 的观测**全部在内核侧**，写入 `kshell_log` / `kglog`：
 
 构造若干坏 ELF，确认加载器返回 `-ENOEXEC` 而不是崩溃/加载：
 
-- `Offset/VirtAddr/FileSiz/MemSiz` 任一非 4K 对齐；
+- `Offset/VirtAddr` 任一非 4K 对齐（0.0.1 起 `FileSiz/MemSiz` 不再要求）；
 - `MemSiz < FileSiz`；
 - `PT_INTERP` 存在；
 - LOAD 区间重叠；
