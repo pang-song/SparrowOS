@@ -4,12 +4,13 @@
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
-> **实现状态（2026-12-08）**：本文描述的是 **0.0.x 懒 #PF 代**，尚未接通运行路径。
-> 0.0.0.2 已经落地的是它的 **fail 路径**：ring3 #PF 直接进 `user_fault_kill()`，
-> 留证 → 写 `process.termination.kind=fault` → `set_zombie()` →
-> `next_task_with_routine()`。效果是「谁缺页谁僵死，内核继续调度」，**不是**
-> 本文的补页重试。本文的契约头 `src/include/ummu/fault.h` 及若干字段已先行落地，
-> 但 handler / terminal / raw body 尚未接线（见 §7）。
+> **实现状态（2026-12-08）**：mmap 匿名段的懒 #PF **已接通并通过 TCG 验证**
+> （`b5a37f7` + 前序）；用户栈与 PT_LOAD 仍 eager，见 §7.2。
+> 0.0.0.2 的 fail 路径（`user_fault_kill` → termination → zombie → 调度）
+> 保留为“无法懒补”的兜底；懒路径能补页时走
+> `ummu_fault_default → resume_user`，补不了才由 handler 判决 kill。
+> 契约头 `src/include/ummu/fault.h`、interval/task 字段、entry stub、
+> 两个 terminal、fetch_page、raw body 分类均已落地（见 §7.1）。
 >
 > 关联：
 > - `Docs/Sched/task_v3设计.md`（priv_ctx / priv_stack / atomic_load / 竖直切换）
@@ -542,42 +543,50 @@ termination 记录（见 §7.2）。
 4. **task 在途现场**：`task::pf_ctx` + `task::fault_depth`。
 5. **0.0.0.2 fail 路径**：`user_fault_kill()` + `process.termination` +
    `excstats` + `uexec` 收尸。
-6. **用户上下文保存**：`kthread_common_save` 的 `cs&3==3` 分支已走
-   `kthread_save_user_frame()`；`atomic_load()` / `atomic_load_from()` 的
-   `u_ctx` 分支已落地（`a7ca084`）。
+6. **用户上下文保存**：`kthread_common_save` 的 `cs&3==3` 分支走
+   `save_user_frame_to_uctx()`（公共接口，`c15d441`）；`atomic_load()` /
+   `atomic_load_from()` 的 `u_ctx` 分支已落地（`a7ca084`）。
 7. **priv_stack 公式**：`base + (pages<<12) - 64`（`faf0b43`）。
 8. **proxy 固定槽池**：`proxy_pool_t` 已随 UMMU 实体层落地（`d9b29e5`）。
+9. **entry stub**：`ummu_fault_entry.asm`（`c15d441`）——cld + SysV 对齐 +
+   `call handler` + `ud2`。
+10. **两个 terminal + 无 frame 收割**：`ummu_fault_terminal.cpp`、
+    `user_fault_kill_from_uctx`（`0fc2d22`）。
+11. **取页机制 + 懒 proxy**：`ummu_proxy_fetch_page` /
+    `ummu_proxy_anon_create_lazy`（`52907f7`）。
+12. **raw body 接线**：ring3 分类（`PF-cow/PF-wronly/PF-ifetch/PF-prot/
+    PF-rsvd/PF-prot-none/PF-unbound/PF-retry`）、三振字段、`pf_ctx` +
+    `priv_ctx` 入口帧 → `atomic_load()`（`248815e`）。
+13. **mmap 匿名段懒分配**：`syscall.cpp` 只建区间 + 懒 proxy + 绑定 +
+    挂 `ummu_fault_default`；`map_anon_pages` 已删除（`b5a37f7`）。
+14. **运行时验证**（2026-12-08 TCG + SCRIPT 前端）：
+    `/tests/uhello`（3 页 mmap → 读零 → 写 pattern → 读回 → munmap）
+    `exit=7`、`termination kind=exited`、无 `USER-FAULT`；
+    `/tests/ufault_*`、`nanosleep` 回归 OK。mmap 已无 eager 映射，
+    uhello 能读出页内容即证明懒 #PF 路径生效。
 
-### 7.2 未完成（懒 #PF 代本体）
+### 7.2 未完成（后续代次）
 
-1. **`ummu_fault_entry_stub`**（asm）：栈对齐 + `call handler` + `ud2`。
-2. **raw #PF body 接线**：`cs&3==3` 且有 `iv->fault` 时，先做 §3.3.0 分类
-   （`P==1` / `PROT_NONE` / 三振 在 raw body 直接判死），再填 `pf_ctx` +
-   `priv_ctx` 入口帧 + `choose=priv` + `atomic_load()`；无 handler 时保持
-   0.0.0.2 的 raw-frame 斩杀。IDT 与 FRED 两个入口都要接。
-   同时把 `kthread_interfaces.cpp` 里的 static `kthread_save_user_frame()`
-   提升为 Interrupts 可调用的公共接口（`save_user_frame_to_uctx`），
-   否则 raw body 无法落用户帧。
-3. **`ummu_fault_resume_user` / `ummu_fault_kill_current` 实现**：
-   `fault_depth--`、`cli` 校验、`choose=u_ctx` + `atomic_load()`；
-   或 termination + zombie + `next_task_with_routine()`。
-4. **`user_fault_kill_from_uctx`**：不再依赖 raw 异常 frame；日志改用
-   uctx + termination 记录。
-5. **`ummu_proxy_fetch_page`**：anon / blob / inode 三路分派 + 锁纪律；
-   anon 新页分配后清零；以及默认 handler `ummu_fault_default`（按 proxy flags 分派）。
-6. **默认 `fault` 注册**：interval 创建/绑定时按 VMA 类型挂
-   `ummu_fault_default`（PLT_LOAD / anon mmap）或专用 handler（栈增长）。
-7. **三振守卫（已拍板，N=3）**：`task` 加 `pf_retry / pf_retry_vaddr /
-   pf_retry_rip`；raw body 同键自增，>3 kill（§4 第 11 条）。
-8. **mmap 改懒（本代目标）**：
-   - `mmap_install` 不再整窗分配物理页，只建懒 anon proxy（`window_size` 有值、
-     `pages` 为空）并挂 `iv->fault = ummu_fault_default`；
-   - **删除 `syscall.cpp` 的 `map_anon_pages`**（`process_map.cpp` 里 PT_LOAD/栈
-     的同名函数是另一份，保留到 0.0.1 栈懒分配时再动）；
-   - `unmap_anon_pages` / teardown 保持按 chunks 遍历，稀疏页树天然安全；
-   - `mmap_check` 的 `prot==0`（PROT_NONE）保留，首触 kill（§3.3.0）。
-9. **文档同步**：`mmap_munmap_exit_v0.0.0_draft.md` 的「一律立即分配」标注为
-   0.0.0 的历史行为，懒分配由本文件接管（0.0.1）。
+1. **用户栈懒分配**：`process_map.cpp` 仍 4 页 eager；0.0.1 后半段要把栈
+   区间换成懒 + 专用 handler（guard / grow 判定），并把上限扩到 8 MiB。
+2. **PT_LOAD 文件页懒分配**：blob 分支的 `fetch_page` 已具备，但 loader
+   仍逐页 `enable_low_half_vm_interval`；改懒需要处理 `.bss` 零页与
+   文件尾不足一页的补齐。
+3. **部分 munmap / mprotect**：当前 munmap 只接受整段；`PROT_NONE` 首触
+   kill 是临时策略，`mprotect` 落地后改为改 prot 并 resume。
+4. **inode 背衬**：`fetch_page` 的 inode 分支返回
+   `PAGE_INODE_UNSUPPORTED`，等 VFS / readpage。
+5. **COW**：`PF-cow` 目前直接 kill；0.1 改为复制页 / clone-proxy 后
+   重映射可写并 resume。
+6. **阻塞型 fault**：`fetch_page` 的 `EAGAIN`/换入路径尚未定义等待语义
+   （anon 不会阻塞，文件页才会）。
+7. **出锁后的 VMA 裸指针**：raw body 读锁释放后仍持 `iv`（`ctx.interval`
+   契约）；v0 单线程安全，多线程 + 并发 munmap 需要 pin / 引用计数。
+8. **destroy 锁内 free**：`ummu_proxy_destroy` 仍在 `proxy->lock` 内逐页
+   `FreePagesAllocator::free`（既有），后续单独一笔收集到锁外。
+9. **FRED 的 u_ctx 返回**：`atomic_load()` 的 `u_ctx` 分支无条件用
+   `idt_style_load`（iretq），只有 `priv` 分支看 `fred_support_catch_bit`；
+   既有行为，真机 FRED 验证时单独处理。
 
 ---
 
