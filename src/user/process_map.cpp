@@ -24,7 +24,9 @@ namespace {
 
 constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
 constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
-constexpr uint64_t USER_STACK_PGS = 4;
+/* 用户栈区间上限：8 MiB（2048 × 4K）。这是 VMA 的尺寸，不是驻留页数——
+ * 页由 #PF 懒补（见 process_map_stack）。 */
+constexpr uint64_t USER_STACK_PGS = 2048;
 constexpr uint64_t USER_STACK_SZ  = USER_STACK_PGS * PAGE_SIZE_4K;
 constexpr uint32_t CHUNK_BATCH    = 32;
 
@@ -280,14 +282,16 @@ KURD_t process_map_stack(process* p, uint64_t* stack_top)
         }
     }
     if (vbase == 0 || iv == nullptr) {
-        pr_err("[uproc] stack: no VA hole for 16K\n");
+        pr_err("[uproc] stack: no VA hole for 8 MiB\n");
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
     }
 
     p->stack_vbase = vbase;
-    p->stack_pages = USER_STACK_PGS;
+    p->stack_pages = USER_STACK_PGS;   // 区间上限页数，不是已驻留页数
 
-    mem_access_proxy_t* anon = ummu_proxy_anon_create(USER_STACK_PGS, k);
+    /* 懒分配：proxy 只登记窗口（window_size = 8 MiB），不建 chunk、不占物理页；
+     * 物理页在 #PF 路径由 ummu_proxy_fetch_page 按需补。 */
+    mem_access_proxy_t* anon = ummu_proxy_anon_create_lazy(USER_STACK_PGS, k);
     if (anon == nullptr) {
         pr_err("[uproc] stack: anon proxy create failed\n");
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
@@ -299,16 +303,14 @@ KURD_t process_map_stack(process* p, uint64_t* stack_top)
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
     }
 
-    const uint64_t mapped = map_anon_pages(p->as, vbase, anon, USER_STACK_PGS, prot);
-    if (mapped != USER_STACK_PGS) {
-        pr_err("[uproc] stack: mapped %llu/%llu pages\n",
-               static_cast<unsigned long long>(mapped),
-               static_cast<unsigned long long>(USER_STACK_PGS));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
-    }
+    /* 8 MiB VMA 从创建时即存在，页按 #PF 懒补；stack_vbase 是硬下限——
+     * 往更低地址访问没有 VMA，走 PF-user 斩杀。默认 handler 覆盖整个 8 MiB
+     * 区间（合法 → 补页挂 PTE；区间外 → 由 VMA 缺失先行拦截），
+     * 因此不另建专用栈 handler。 */
+    iv->fault = ummu_fault_default;
 
     *stack_top = vbase + USER_STACK_SZ - 16;   // 16 字节对齐
-    pr_info("[uproc] stack vbase=0x%llx top=0x%llx pages=%llu\n",
+    pr_info("[uproc] stack vbase=0x%llx top=0x%llx max_pages=%llu lazy=1\n",
             static_cast<unsigned long long>(vbase),
             static_cast<unsigned long long>(*stack_top),
             static_cast<unsigned long long>(USER_STACK_PGS));

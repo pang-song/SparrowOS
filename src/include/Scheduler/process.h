@@ -53,9 +53,10 @@ struct process {
     uint64_t  image_size   = 0;       // 文件字节数
     uint64_t  image_pages  = 0;       // 4K 页数（exact 释放用）
 
-    // ── 用户栈（独立 16 KiB interval + 唯一 anon proxy）──
-    vaddr_t  stack_vbase   = 0;       // [stack_vbase, stack_vbase + 16K)
-    uint64_t stack_pages   = 0;       // v0.0.0 固定 4
+    // ── 用户栈：独立 8 MiB interval（0.0.1 起；懒分配，实际只驻留被触碰页）
+    //    + 唯一 anon proxy ──
+    vaddr_t  stack_vbase   = 0;       // 栈区间硬下限；[stack_vbase, stack_vbase + 8 MiB)
+    uint64_t stack_pages   = 0;       // 栈区间上限页数（2048），不是已驻留页数
 
     // ── 退出 / 终止 ──
     uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
