@@ -150,6 +150,13 @@ for each PT_LOAD ph:
 | 权限 | RW、U/S=1、NX、global=0、cache WB |
 | guard 页 | **不设**；16 KiB 之外就是未映射区，访问走用户 fault 路径 |
 
+> **后续（0.0.1，已落地）**：上表是 v0.0.0 的历史契约。0.0.1 起栈区间改为
+> **8 MiB（2048 × 4K）**、`ummu_proxy_anon_create_lazy` + `#PF` 按页补，
+> 不再 4 页 eager；`stack_top` 仍在区间顶端，向下按需长。guard 页仍不设，
+> 但 VMA 下限就是 8 MiB 硬边界（更低地址无 VMA → 用户 fault）。
+> 实现见 `ummu_fault_upcall_draft.md` §7.1 第 15–17 条与
+> `src/user/process_map.cpp::process_map_stack`。
+
 约束：
 
 - `stack_vbase = p->vm->alloc_available_space(16K, 4K)`：由 `process_vm_table`

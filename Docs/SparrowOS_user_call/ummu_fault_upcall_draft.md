@@ -4,8 +4,8 @@
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
-> **实现状态（2026-12-08）**：mmap 匿名段的懒 #PF **已接通并通过 TCG 验证**
-> （`b5a37f7` + 前序）；用户栈与 PT_LOAD 仍 eager，见 §7.2。
+> **实现状态（2026-12-08）**：mmap 匿名段与**用户栈**的懒 #PF 均已接通并通过
+> TCG 验证（`b5a37f7`、`7736af3`）；PT_LOAD 仍 eager，见 §7.2。
 > 0.0.0.2 的 fail 路径（`user_fault_kill` → termination → zombie → 调度）
 > 保留为“无法懒补”的兜底；懒路径能补页时走
 > `ummu_fault_default → resume_user`，补不了才由 handler 判决 kill。
@@ -564,11 +564,25 @@ termination 记录（见 §7.2）。
     `exit=7`、`termination kind=exited`、无 `USER-FAULT`；
     `/tests/ufault_*`、`nanosleep` 回归 OK。mmap 已无 eager 映射，
     uhello 能读出页内容即证明懒 #PF 路径生效。
+15. **用户栈 8 MiB + 懒分配**（`7736af3`）：`process_map_stack` 只建
+    8 MiB interval + 懒 proxy + 挂 `ummu_fault_default`；物理页按触碰补，
+    `stack_vbase` 为硬下限。
+16. **CR2 页对齐修正**（`ddc9dc5`）：handler 传 `fetch_page` 的窗口偏移
+    必须 `& ~0xFFF`（CR2 是页内任意字节），否则非页基址访问被
+    `PAGE_BAD_OFFSET` 误杀。
+17. **栈验收**（`1764cc2`）：`/tests/ustack` 在 top−4K / −1MiB / −4MiB
+    三页验证零初始化 + 写读回，`exit=7`；uhello / ufault_* / nanosleep
+    同时回归全绿。
 
 ### 7.2 未完成（后续代次）
 
-1. **用户栈懒分配**：`process_map.cpp` 仍 4 页 eager；0.0.1 后半段要把栈
-   区间换成懒 + 专用 handler（guard / grow 判定），并把上限扩到 8 MiB。
+1. **栈的 guard / 下限策略**：当前 8 MiB 栈 VMA 由
+   `alloc_available_space` 放在最高 interval 之上，`stack_vbase` 直接贴着
+   上一个 PT_LOAD；向下越界若落进那个 VMA 会被当作合法访问。彻底隔离需要
+   在栈下方留一个 guard interval（无绑定、`fault=nullptr`）。另外本轮采用
+   “8 MiB VMA 一次建好、页按需补”，没有“当前 limit 逐步向下扩”的状态；
+   若要后者，需要专用栈 handler + 可移动 limit。`stack_pages` 现在只是
+   上限页数，不反映驻留页数。
 2. **PT_LOAD 文件页懒分配**：blob 分支的 `fetch_page` 已具备，但 loader
    仍逐页 `enable_low_half_vm_interval`；改懒需要处理 `.bss` 零页与
    文件尾不足一页的补齐。
