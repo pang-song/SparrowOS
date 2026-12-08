@@ -9,6 +9,7 @@
 #include "boot/panic_v2.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：自证指纹 / 面包屑 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
+#include "Scheduler/fpu_switch.h"    // WP3：唯一换人点上的 xstate 切换
 #include "arch/x86_64/mem_init.h"     // logical_processor_count
 #include "init/init_fatal.h"          // sched_handoff_init 分配失败：boot 收尸
 #include "memory/FreePagesAllocator.h"          // FPA 精确页分配（提交区 / 提交栈领地）
@@ -157,6 +158,18 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
     task* const prev = a->prev;
     task* const to_run = a->to_run;
 
+    // ── FPU 切出（WP3）：必须发生在「本核宣告 prev 已离核」之前 ──────────
+    // 收尸侧（user_process.cpp）在 sched_owner_cpu() < 0（g_cpu_running /
+    // g_cpu_leaving 都不再指向 prev）之后才 process_release_resources →
+    // delete uctx / free_task_area。若 XSAVES 晚于 g_cpu_leaving[cpu]=nullptr，
+    // 收尸可以先把 prev 的 uctx/xsave 区释放掉，而本核仍在 switch_out(prev)
+    // 里往那块区写 → UAF。所以先把 prev 的状态存回它自己的区，再换登记。
+    // 判据仍是 need_publish（== prev && prev != to_run）：只有真正换人才切 FPU。
+    // 这里运行在提交栈上、尚未进任何锁区；switch_out 不分配、只碰 prev 的区与
+    // CR0/XSAVE，安全。
+    if (a->need_publish && prev != nullptr && prev != to_run)
+        fpu::switch_out(prev);
+
     if (a->need_publish && cpu < MAX_PROCESSORS_COUNT) {
         bool enqueue = false;
         {
@@ -199,6 +212,19 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
         g_cpu_leaving[cpu] = nullptr;
         g_cpu_in_sched[cpu] = 0;
     }
+
+    // ── FPU 切入（WP3）：换人已全部登记完，to_run 已 set_running，不会被收尸 ──
+    // 判据 = need_publish（== prev && prev != to_run）。
+    //   · 直接落地路径（prev==to_run / prev==nullptr）在 sched() 里根本不进本函数
+    //     （sched_commit_and_iret 只在 need_publish 时调用），它不改变当前执行
+    //     上下文，因此不做 FPU 切换 —— 否则 prev==to_run 会变成自我 XSAVES→XRSTOR，
+    //     既浪费又触发 switch_in 的「有区却 TS==0」断言；
+    //   · prev==nullptr 同理：本核还没有「上一个任务」的寄存器状态可存。首个被
+    //     调度任务若 area==nullptr，它自己的 switch_in 路径（下一次换人时）会把
+    //     TS 置 1，首条 FPU 指令走 #NM 懒分配。
+    // 后来者不要为了「补全」把它搬进 else 分支：那会造成重复恢复。
+    if (a->need_publish && a->prev != a->to_run)
+        fpu::switch_in(a->to_run);
 }
 
 void sched_handoff_init()

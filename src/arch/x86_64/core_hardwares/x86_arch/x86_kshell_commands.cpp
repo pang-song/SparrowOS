@@ -602,6 +602,15 @@ KURD_t cmd_fpu(const line_t* line, exec_log_slice& out) {
                   (unsigned)(got == xcr0 ? 1u : 0u));
     }
 
+    out.print(klog::level::INFO,
+              "[fpu] lazy allocs=%llu live=%llu bytes=%llu\n",
+              (unsigned long long)__atomic_load_n(&fpu::g_fpu.lazy_allocs,
+                                                  __ATOMIC_RELAXED),
+              (unsigned long long)__atomic_load_n(&fpu::g_fpu.live_areas,
+                                                  __ATOMIC_RELAXED),
+              (unsigned long long)__atomic_load_n(&fpu::g_fpu.lazy_bytes,
+                                                  __ATOMIC_RELAXED));
+
     const uint64_t cr0 = read_cr0();
     out.print(klog::level::INFO, "[fpu] ts=%u\n", (unsigned)((cr0 >> 3) & 1u));
     return ok;

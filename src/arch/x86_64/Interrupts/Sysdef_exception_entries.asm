@@ -241,6 +241,13 @@ extern invalid_opcode_cpp_enter
 invalid_opcode_bare_enter:
     EXCEPTION_ENTRY 6, invalid_opcode_cpp_enter
 
+; #NM(7)：不是内核碰 FPU（那边 panic），就是用户首次/切回后首次执行 FPU 指令
+; （CR0.TS=1）→ C handler 懒分配 + XRSTOR + 清 TS，iretq 重试原指令。
+global device_not_available_bare_enter
+extern device_not_available_cpp_enter
+device_not_available_bare_enter:
+    EXCEPTION_ENTRY 7, device_not_available_cpp_enter
+
 global general_protection_bare_enter
 extern general_protection_cpp_enter
 general_protection_bare_enter:
@@ -262,6 +269,12 @@ global machine_check_bare_enter
 extern machine_check_cpp_enter
 machine_check_bare_enter:
     EXCEPTION_ENTRY 18, machine_check_cpp_enter
+
+; #MF(16)：x87 未屏蔽异常（用户态斩杀；内核态 panic）。
+global x87_fpu_error_bare_enter
+extern x87_fpu_error_cpp_enter
+x87_fpu_error_bare_enter:
+    EXCEPTION_ENTRY 16, x87_fpu_error_cpp_enter
 
 global invalid_tss_bare_enter
 extern invalid_tss_cpp_enter

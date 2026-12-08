@@ -13,6 +13,7 @@
 #include "Scheduler/process.h"    // process::pid（u_ctx->proc 反指）
 #include "user/syscall.h"         // user_syscall_dispatch：int 227 直接系统调用
 #include "arch/x86_64/Interrupt_system/user_fault.h"
+#include "Scheduler/fpu_switch.h"                     // #NM 懒分配：#NM 路由用
 
 #include "arch/x86_64/Interrupt_system/exc_stats.h"   // 每 CPU 异常计数 / 斩杀现场
 #include "Scheduler/per_processor_scheduler.h"        // next_task_with_routine
@@ -400,6 +401,52 @@ void simd_floating_point_cpp_enter(x64_standard_context_v2 *frame)
     }
 }
 
+// ── #NM(7)：Device Not Available ────────────────────────────────────────
+// CR0.TS=1 时执行任何 x87/SSE/AVX 指令都会到这里。
+//   · ring3：这是懒加载的常规入口 —— 必要时分配区 + 模板重灌 + XRSTOR + 清 TS，
+//     返回后 iretq 重试被中断的原指令；
+//   · ring0：内核代码碰了 FPU = I3 绊线命中（设计上内核一根 XMM 都不许碰），
+//     panic 留证。
+// 本 handler 全程 GPR 代码：不能自己触发第二次 #NM。
+extern "C" void device_not_available_cpp_enter(x64_standard_context_v2 *frame)
+{
+    const bool from_user = (IDT_CS(frame) & 0x3) == 0x3;
+    excstats::count(x86_exceptions::DEVICE_NOT_AVAILABLE, from_user);
+
+    if (from_user) {
+        // 与 #PF 同一条归属链自证：GS 槽 → task。不可信指针不托付。
+        const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+        task* t = nullptr;
+        if (t_raw != 0 && wraith::kernel_va_ok((const void*)t_raw))
+            t = (task*)t_raw;
+        if (t == nullptr)
+            panic_v2(frame, "[fpu] #NM from ring3 without a valid running task");
+
+        if (fpu::nm_restore(t)) return;   // TS=0 已就绪 → 硬件重试原指令
+
+        // 分配失败（R6）：内存问题不该停整机 —— 按用户异常斩杀并留证。
+        user_fault_kill("NM-user", x86_exceptions::DEVICE_NOT_AVAILABLE,
+                        frame, 0, 0, false);
+    }
+
+    panic_v2(frame, "kernel_context cause #NM(Device Not Available)");
+}
+
+// ── #MF(16)：x87 FPU Error ──────────────────────────────────────────────
+// x87 未屏蔽异常（IM/PM/UM/OM/ZM/DM 任一为 0 且对应标志置位）。0.1.0 无信号
+// 投递，ring3 一律斩杀；ring0 是内核自己的数值错误 → panic。
+extern "C" void x87_fpu_error_cpp_enter(x64_standard_context_v2 *frame)
+{
+    const bool from_user = (IDT_CS(frame) & 0x3) == 0x3;
+    excstats::count(x86_exceptions::X87_FPU_ERROR, from_user);
+
+    if (from_user) {
+        user_fault_kill("MF-user", x86_exceptions::X87_FPU_ERROR,
+                        frame, 0, 0, false);
+    }
+    panic_v2(frame, "kernel_context cause #MF(x87 FPU Error)");
+}
+
 void virtualization_cpp_enter(x64_standard_context_v2 *frame)
 {
     excstats::count(x86_exceptions::VIRTUALIZATION_EXCEPTION, (IDT_CS(frame) & 0x3) == 0x3);
@@ -467,6 +514,15 @@ static void fred_exceptions_router(x64_standard_context_v2* context)
         machine_check_cpp_enter(context); return;
     case x86_exceptions::SIMD_FLOATING_POINT_EXCEPTION:
         simd_floating_point_cpp_enter(context); return;
+    // FRED 下 #NM/#MF 同样走异常（type=3），vec 是 7/16。没有这两条时
+    // default 静默 return → eretu 回到同一指令 → #NM 死循环 / #MF 反复。
+    // handler 的 CS 判定读 IDT_CS(frame)&3（与 #XM/#UD 同法：filt_frame 把
+    // fred 上下文按 iret 兼容布局放进 core_ctx）；errcode 对两者无意义，
+    // handler 不读它（传 0 语义）。
+    case x86_exceptions::DEVICE_NOT_AVAILABLE:
+        device_not_available_cpp_enter(context); return;
+    case x86_exceptions::X87_FPU_ERROR:
+        x87_fpu_error_cpp_enter(context); return;
     case x86_exceptions::VIRTUALIZATION_EXCEPTION:
         virtualization_cpp_enter(context); return;
     case x86_exceptions::CONTROL_PROTECTION_EXCEPTION:

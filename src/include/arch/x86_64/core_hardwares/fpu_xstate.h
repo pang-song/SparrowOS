@@ -43,6 +43,16 @@ struct global_t {
     uint8_t  ready;         // BSP 发布标志（release）；0 = 模板未就绪
     uint8_t  _reserved[7];  // 显式补齐，使 template_area 自然落在 8 字节边界
     uint8_t* template_area; // 64 B 对齐，容量 >= area_size
+
+    // 懒分配账本（WP2）。异常上下文的 pr_* 只进全局环、不进 kshell 的
+    // exec_log_slice，所以判据不能靠日志行，必须可查询：
+    //   lazy_allocs = 累计 #NM 分配次数（每个用过 FPU 的任务恰好 +1）
+    //   lazy_bytes  = 累计分配的区字节数（size class × 次数）
+    //   live_areas  = 当前仍存活的区数（退出回收 -1）
+    uint64_t lazy_allocs;
+    uint64_t lazy_bytes;
+    uint64_t live_areas;
+
     // 每核 xcr0 快照：核 c 只写自己的槽（BSP 在 boot_probe_bsp、AP 在
     // boot_load_ap 断言通过后），kshell `fpu` 命令只读。它是「不依赖
     // log.uart 开关」的取证入口：启动横幅可能不进串口，这里的快照让三组

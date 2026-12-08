@@ -12,6 +12,7 @@
 #include "Scheduler/task_pool.h"
 #include "Scheduler/process.h"
 #include "Scheduler/scheduler_types.h"
+#include "Scheduler/fpu_switch.h"   // WP2：退出前回收每任务 xstate 区
 
 #include "ummu/ummu.h"
 
@@ -158,6 +159,9 @@ void process_release_resources(process* p, process_release_report* report)
     if (t != nullptr) {
         const uint64_t tid = t->get_tid();
         if (t->uctx != nullptr) {
+            /* 先回收每任务 xstate 区（清零 + 回 slab），再拆 uctx：
+             * 区指针存在 uctx 里，delete 之后再也拿不到。 */
+            fpu::free_task_area(t);
             delete t->uctx;
             t->uctx = nullptr;
         }

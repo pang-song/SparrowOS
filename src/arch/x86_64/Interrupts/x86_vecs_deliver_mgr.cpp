@@ -115,6 +115,7 @@ void vec_demux::early_init()
     extern char general_protection_bare_enter, page_fault_bare_enter;
     extern char machine_check_bare_enter, simd_floating_point_bare_enter;
     extern char virtualization_bare_enter;
+    extern char device_not_available_bare_enter, x87_fpu_error_bare_enter;
 
     template_idt[x86_exceptions::DIVIDE_ERROR].handler   = &div_by_zero_bare_enter;
 
@@ -129,6 +130,18 @@ void vec_demux::early_init()
     template_idt[x86_exceptions::OVERFLOW].dpl           = 3;
 
     template_idt[x86_exceptions::INVALID_OPCODE].handler = &invalid_opcode_bare_enter;
+
+    /* #NM(7) / #MF(16)：DPL0、不借 IST（与 #UD/#XM 同档）。
+     * #NM 是用户态懒加载的常规入口（每条首次 FPU 指令一次），#MF 是 x87
+     * 未屏蔽异常；ring3 斩杀、ring0 panic 由 C handler 判定。
+     * dpl 必须为 0：用户态用 FPU 指令触发的是异常，不是 int 7/int 16。 */
+    template_idt[x86_exceptions::DEVICE_NOT_AVAILABLE].handler = &device_not_available_bare_enter;
+    template_idt[x86_exceptions::DEVICE_NOT_AVAILABLE].dpl       = 0;
+    template_idt[x86_exceptions::DEVICE_NOT_AVAILABLE].ist_index = 0;
+
+    template_idt[x86_exceptions::X87_FPU_ERROR].handler = &x87_fpu_error_bare_enter;
+    template_idt[x86_exceptions::X87_FPU_ERROR].dpl       = 0;
+    template_idt[x86_exceptions::X87_FPU_ERROR].ist_index = 0;
 
     template_idt[x86_exceptions::DOUBLE_FAULT].handler    = &double_fault_bare_enter;
     template_idt[x86_exceptions::DOUBLE_FAULT].ist_index  = 1;
