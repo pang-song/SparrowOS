@@ -1,141 +1,178 @@
-# UMMU 缺页 upcall 设计草案（#PF → priv shadow → 单层 interval 回调）
+# UMMU 缺页 upcall 设计草案（#PF → priv shadow → 单层 interval 回调 + noreturn 判决）
 
-> 草案 — 2026-12-07（2026-12-08 同步实现状态 + 单层回调定案）
+> 草案 — 2026-12-07（2026-12-08 重构：ctx 精简 + handler noreturn）
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
-> **实现状态（2026-12-08）**：本文件描述的是 **0.0.x 懒 #PF 代**（priv shadow +
-> 单层 interval 回调 + 补页后重试），**尚未落地**。0.0.0.2 先落实的是它的 **fail 路径**：
-> ring3 #PF 直接进 `user_fault_kill()`（`src/arch/x86_64/Interrupts/user_fault.cpp`），
+> **实现状态（2026-12-08）**：本文描述的是 **0.0.x 懒 #PF 代**，尚未接通运行路径。
+> 0.0.0.2 已经落地的是它的 **fail 路径**：ring3 #PF 直接进 `user_fault_kill()`，
 > 留证 → 写 `process.termination.kind=fault` → `set_zombie()` →
 > `next_task_with_routine()`。效果是「谁缺页谁僵死，内核继续调度」，**不是**
-> 本文的补页重试。所以：§3 的 raw body / trampoline / 单层回调是**目标形态**，
-> 不要拿 0.0.0.2 的现状去逐条核对；而 §6 的失败语义已经由 0.0.0.2 实现，
-> 本文只负责把 upcall 的失败接回那条既有路径。
-> fail 路径的权威文档：`user_fault_kill_v0.0.0.2_draft.md`。
+> 本文的补页重试。本文的契约头 `src/include/ummu/fault.h` 及若干字段已先行落地，
+> 但 handler / terminal / raw body 尚未接线（见 §7）。
 >
 > 关联：
 > - `Docs/Sched/task_v3设计.md`（priv_ctx / priv_stack / atomic_load / 竖直切换）
 > - `Docs/LockDiscipline.md` §3.4.1（IF=0 自旋锁内分配的受控例外；raw body vs priv shadow）
 > - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（int 227 入口 / class / errno 边界）
-> - `Docs/SparrowOS_user_call/user_fault_kill_v0.0.0.2_draft.md`（已实现的 fail 路径：终止记账 + 收割）
+> - `Docs/SparrowOS_user_call/user_fault_kill_v0.0.0.2_draft.md`（已实现的 fail 路径）
 > - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`（M0/M1）
-> - `src/include/ummu/ummu.h`（伞头；process_vm_table / ummu_interval_t / mem_access_proxy_t）
+> - `src/include/ummu/fault.h`（本文件 §2 的实际头文件）
+> - `src/include/ummu/{interval,proxy,process_vm_table}.h`（VMA / 绑定 / 映射对象）
 
 ---
 
-## 0. 结论（先看这五条）
+## 0. 结论（先看这六条）
 
 1. **#PF 不是新机制，是 v3 已有的「用户→内核竖直切换」**：和 `int 227` 同构，
    只是分派用 `CR2→interval`，返回是**重试故障指令**而不是下一条。
 2. **raw #PF body 与 priv shadow 分两段**：raw body 在每 CPU `TSS.RSP0` 栈、IF=0、
-   **禁止分配**，只做「取 CR2/errcode → 存用户现场 → 填 priv_ctx + choose=priv → atomic_load() 切走」；
-   priv shadow 在本 task `priv_stack`、IF=1、可被时钟抢占、**允许分配**。
-3. **回调只有一层，挂在 interval**（2026-12-08 设计方定案）：
-   - `ummu_interval_t::fault` —— 唯一的回调，认识虚拟地址、绑定、prot/cache；
-   - `mem_access_proxy_t` **不挂任何回调**：它是数据中心结构（全局固定槽池、
-     可被多 interval 共享、kswapd 要全局遍历），只提供 `pages` 树 /
-     `source_inode` / `blob_pbase`；
-   - 「窗口偏移 → paddr」是普通帮助函数 `ummu_proxy_fetch_page(...)`，
-     按 `proxy->flags` 分派 anon / blob / inode，**不是第二层回调**；
-   - 顺序固定：**interval 回调 → `fetch_page` 拿到 paddr → `AddressSpace` 映射**。
-4. **fault 路径不 spawn 新进程、不做信号**：回调失败 = 杀当前 task（v1 无信号投递）。
-5. `fault_ctx_t*` 只交给 interval 回调；proxy 侧不收 fault 上下文，也**不出现
-   任何函数指针**——行为归 VMA 策略，proxy 只存数据。
+   **禁止分配**，只做「取 CR2/errcode → 存用户现场到 `t->uctx` → 填 `t->pf_ctx`
+   + 入口帧 → `atomic_load()` 切走」；priv shadow 在本 task `priv_stack`、IF=1、
+   可被时钟抢占、**允许分配**。分界线是一条 `iretq`。
+3. **回调只有一层，挂在 interval**：`ummu_interval_t::fault`。
+   `mem_access_proxy_t` 不挂任何回调——它是数据中心结构（全局固定槽池、可共享、
+   kswapd 要全局遍历）；「窗口偏移 → paddr」是普通帮助函数
+   `ummu_proxy_fetch_page()`，不是第二层回调。
+4. **handler 是 priv_ctx iret 的落点，noreturn**：raw body 下面没有可返回的调用帧，
+   用户现场也已经在 `t->uctx`。handler 不能用返回值表达成功/失败，结尾只能落到
+   两个 terminal 之一：
+   - `ummu_fault_resume_user()` —— 映射已建立，`choose=u_ctx` + `atomic_load()`
+     回到用户态，RIP 仍是故障指令，自动重试；
+   - `ummu_fault_kill_current()` —— 判决当前用户进程死刑（0.0.0.2 终止语义），
+     再切到下一个任务。
+5. **ctx 只传现场事实 + 归属链**：`vaddr / errcode / t / p / vm / as / interval`。
+   不传 `flags`、`binding`、`in_window_off`、`uctx`、`out_*`；这些要么 handler
+   自己探查，要么已经从 `t->uctx` / `interval->find_binding()` 得到。
+6. **不做信号、fault 路径不 spawn 新进程**：失败 = 当前进程被斩杀。
+   仍然 panic 的三种情形沿用 0.0.0.2：`#DF`、内核态（RPL==0）异常、
+   ring3 异常但拿不到 PCB（无法归因）。
+
+> 历史（已否决，只留结论）：proxy 级 `backing_fault` 两层回调、`int`/`KURD_t`
+> 返回值表达成功失败、带 `cr2/flags/binding/proxy/in_window_off/uctx/out_*` 的
+> 富 ctx、`ummu_fault_fn_v2`——全部作废。理由见 §1 和 §3.6；完整拉扯见 git log。
 
 ---
 
-## 1. 为什么回调只能挂在 ummu_interval_t 层
+## 1. 为什么只能是一层 interval 回调，而且必须 noreturn
+
+### 1.1 proxy 是数据，不是行为主体
 
 一句话：**认识虚拟地址的只有 interval/binding，proxy 不认识。**
 
 | 对象 | 知道什么 | 不知道什么 |
 |---|---|---|
 | `process_vm_table` | 进程 VMA 全表 | 某一页怎么抓 |
-| `ummu_interval_t` | `[vbase, vend)`、每个 bindings 的 `vbase/proxy_off`、prot/cache | 页从哪来 |
+| `ummu_interval_t` | `[vbase, vend)`、bindings 的 `vbase/bytes/proxy_off`、prot | 页从哪来 |
 | `proxy_node_t` | 某 proxy 窗口在本 interval 的落点 | proxy 内部页布局 |
-| `mem_access_proxy_t` | `window_size`、`in_inode_base`、`source_inode`、`pages` 树 | **虚拟地址、prot、cache、当前 task/AS** |
+| `mem_access_proxy_t` | `window_size`、`source_inode`、`blob_pbase`、`pages` 树 | **虚拟地址、prot、cache、当前 task/AS** |
 | `AddressSpace` | 页表物理机制 | 页从哪来、为什么缺 |
 
 所以：
 
 - **虚拟地址→窗口偏移** 的换算只能在 interval 层做：
   `off = vaddr - binding->vbase + binding->proxy_off`；
-- **prot / cache_strategy** 是 interval 级的（`vm_interval.access`），proxy 不该知道；
+- **prot / cache_strategy** 是 interval 级的（`vm_interval.access`）；
 - **映射进哪张页表** 只有 `process_vm_table::address_space` 知道。
 
-proxy 只做数据：`pages` 树记录「窗口内哪个偏移已经驻留在哪个 paddr」，
+proxy 只做数据：`pages` 树记录「窗口内哪个偏移驻留在哪个 paddr」，
 `source_inode` / `in_inode_base` / `blob_pbase` 记录背衬来源。它不需要知道虚拟地址，
-也不该知道「缺页了该怎么办」。
+也不该知道「缺页了该怎么办」。回调是策略，策略归 VMA；机制是普通函数。
 
 > 设计方原话：proxy 是数据为中心的结构体，应该是 ummu_interval 级别的回调看到
 > 地址操弄数据结构；实在不行找 inode 里面的回调，也不可能找 proxy 级别的。
-> 对。因此 `fault_ctx_t*` 只归 interval；proxy **连回调都不挂**，
-> 「给定窗口偏移抓一页」退化为普通帮助函数（§2.2），不是第二层回调。
+
+### 1.2 handler 没有调用者，所以不能返回
+
+进入 priv shadow 的方式是 **`priv_ctx` + `atomic_load()` + iret**：
+
+```
+raw #PF body (RSP0, IF=0)
+    │  保存用户现场到 t->uctx
+    │  填 t->pf_ctx（本文件 §2.1）
+    │  priv_ctx.rdi = &t->pf_ctx
+    │  priv_ctx.iret.rip = entry stub
+    │  priv_ctx.iret.rsp = priv_stack 顶
+    ▼
+atomic_load() ── iret（不是 call）──▶ entry stub ── call ──▶ handler
+```
+
+因此：
+
+- raw body 的栈帧**不在 handler 下面**，没有「返回 raw body」这条路；
+- 用户现场已由 raw body 存进 `t->uctx`，handler 不需要再保存；
+- handler 的「返回值」没有消费者——它必须自己决定：
+  - 装好映射后，**切回用户上下文**重试故障指令；
+  - 或**杀掉当前用户进程**，接回调度器。
+
+这就是 `ummu_fault_fn` 为 `void (*)(const ummu_fault_ctx_t*)` + 约定 noreturn
+的原因。成功/失败由两个 terminal helper 表达，不由返回值表达。
 
 ---
 
 ## 2. 数据结构
 
-### 2.1 交给 interval 回调的 `ummu_fault_ctx_t`
-
-带 CR2 / errcode / vaddr / interval / binding / uctx（设计方指定），外加 vm/as/proxy
-与输出字段。
+### 2.1 `ummu_fault_ctx_t`（实际头文件 `src/include/ummu/fault.h`）
 
 ```cpp
-/* 由 x86 #PF error code 译出的语义位，避免各回调自己拆位 */
-enum ummu_fault_flag_t : uint64_t {
-    UMMU_PF_WRITE   = 1ull << 0,   /* 写访问（COW / 写缺页） */
-    UMMU_PF_PRESENT = 1ull << 1,   /* P=1：保护性缺页，不是 not-present */
-    UMMU_PF_USER    = 1ull << 2,   /* 用户态发起 */
-    UMMU_PF_IFETCH  = 1ull << 3,   /* 取指缺页 */
-    UMMU_PF_RSVD    = 1ull << 4,   /* 保留位被置 */
-    UMMU_PF_PK      = 1ull << 5,   /* 保护密钥 */
-    UMMU_PF_SHSTK   = 1ull << 6,   /* shadow stack */
-    UMMU_PF_SGX     = 1ull << 7,
-};
-
 struct ummu_fault_ctx_t {
-    /* ── raw #PF 现场 ── */
-    uint64_t cr2;          /* 故障线性地址（进入 raw body 第一条就读，防被覆盖） */
-    uint64_t errcode;      /* 原始 error code（未翻译） */
-    uint64_t flags;        /* ummu_fault_flag_t 位组合 */
-    uint64_t vaddr;        /* = cr2；显式冗余，便于回调断言 vaddr 落在 interval 内 */
+    /* ── 现场事实 ── */
+    uint64_t vaddr;      /* CR2；故障线性地址 */
+    uint64_t errcode;    /* 原始 #PF error code，不预解码；handler 自己拆位 */
 
-    /* ── 归属链（raw body 已解析好，回调直接用）── */
-    process_vm_table*    vm;
-    AddressSpace*        as;        /* = vm->address_space */
-    ummu_interval_t*     interval;  /* vaddr 命中的 VMA */
-    proxy_node_t*        binding;   /* interval 内命中的绑定 */
-    mem_access_proxy_t*  proxy;     /* = binding->proxy（冗余） */
-    uint64_t             in_window_off;  /* 已算好：vaddr - binding->vbase + binding->proxy_off */
-
-    /* ── 用户现场（返回用；RIP = 故障指令，返回即重试）── */
-    x64_standard_context_v2* uctx;
-
-    /* ── 输出（interval 回调写入，返回路径/AddressSpace 消费）── */
-    uint64_t         out_paddr;    /* fetch_page 拿到的物理页 */
-    cache_strategy_t out_cache;    /* interval 级 cache 策略（UC/WC/WB…） */
-    uint8_t          out_prot;     /* r/w/x，来自 interval 的 prot */
-    KURD_t           status;       /* 回调返回值镜像（便于审计） */
+    /* ── 归属链 ── */
+    task*             t;         /* 当前用户任务（TCB；用户帧在 t->uctx） */
+    process*          p;         /* 当前用户进程 PCB；ring3 缺页时非空 */
+    process_vm_table* vm;        /* = p->vm（只读便捷） */
+    AddressSpace*     as;        /* = vm->address_space（只读便捷） */
+    ummu_interval_t*  interval;  /* vaddr 命中的 VMA；raw body 已保证 fault 非空 */
 };
-
-using ummu_fault_fn = KURD_t (*)(ummu_fault_ctx_t*);
 ```
 
-挂到 `ummu_interval_t`（草案头文件下一版加）：
+设计取舍：
+
+- **不传 `flags`**：`errcode` 原样给 handler，由它用
+  `ummu_pf_is_present/write/user/rsvd/ifetch()`（`fault.h` 内联）自己拆位。
+  是缺页业务还是 COW，只有 handler 自己最清楚。
+- **不传 `binding` / `in_window_off`**：handler 用
+  `ctx->interval->find_binding(ctx->vaddr)` 自己找；
+  `find_binding()` 校验 `[vbase, vbase+bytes)` 与 proxy 窗口，返回 `proxy_node_t*`。
+- **不传 `uctx`**：raw body 已把用户帧存进 `t->uctx`，handler 直接读。
+- **不传 `out_paddr/prot/cache`**：handler 自己调 `fetch_page`、自己映射，
+  没有「交给上层消费」的输出。
+- **不传 `cr2` 别名**：`vaddr` 就是 CR2。
+
+### 2.2 handler 类型与两个 terminal
+
+```cpp
+using ummu_fault_fn = void (*)(const ummu_fault_ctx_t* ctx);
+
+/* 成功：映射已建立，切回用户上下文重试故障指令（单条 iretq）。 */
+[[noreturn]] void ummu_fault_resume_user(const ummu_fault_ctx_t* ctx);
+
+/* 失败：按 0.0.0.2 的终止语义收割当前进程，再切到下一个任务。
+ * why 只用于留证/日志，不参与控制流。 */
+[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, KURD_t why);
+```
+
+挂到 interval（`src/include/ummu/interval.h` 已落地）：
 
 ```cpp
 struct ummu_interval_t {
     // ... 现有字段 ...
-    ummu_fault_fn fault;   /* 本 VMA 的缺页回调（唯一一层）；nullptr = 不可缺页（拒绝） */
+    ummu_fault_fn fault = nullptr;   /* nullptr = 本 VMA 不可缺页：命中即拒绝 */
+    proxy_node_t* find_binding(uint64_t vaddr);   // 见 interval.h 内联实现
 };
 ```
 
-### 2.2 页抓取帮助函数 `ummu_proxy_fetch_page`（普通函数，不是回调）
+`fault` 是 **VMA 策略覆盖点**：默认实现按所绑定 proxy 的 flags 分派
+anon / blob / inode；纯匿名段复用同一个；将来栈增长等特殊 VMA 可换成自己的实现
+（先做 guard / grow 判定，再调同一个 `ummu_proxy_fetch_page`）。
 
-「把窗口偏移变成一页」是**机制**，按设计方决定不挂在 proxy 上做回调。
-机制收敛为一个普通函数，由 interval 回调显式调用：
+### 2.3 页抓取帮助函数 `ummu_proxy_fetch_page`（普通函数，不是回调）
+
+「把窗口偏移变成一页」是**机制**，不挂在 proxy 上做回调。机制收敛为一个普通函数，
+由 handler 显式调用：
 
 ```cpp
 /* 纯机制：把 proxy 窗口偏移变成可用 paddr。
@@ -158,23 +195,37 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
 约束：
 
 - `proxy.lock` **只包住** `pages` 树的查 / 插；拿完 paddr 先放锁，
-  映射 PTE 与 inode I/O 一律不在锁内（锁序见 `ummu.h`：`process_vm_table.lock > proxy.lock`）。
+  映射 PTE 与 inode I/O 一律不在锁内（锁序见 `ummu.h`：
+  `process_vm_table.lock > proxy.lock`）。
 - 同一 proxy 被多个 interval 绑定时（将来 `MAP_SHARED` / fork），两核同时缺同一页
   靠 `pages` 树插入的原子性去重；`in_window_chunk::state=FAULTING` 的等待语义保留。
 - **cache 不由它决定**：`out_cache` 只是数据侧默认提示，最终映射用 interval 的
-  `ctx->out_cache`（见 §8 第 2 条，已定）。
+  策略（见 §8 第 2 条）。
+- inode 的 readpage 回调只出现在这个帮助函数里；handler 完全不需要知道 VFS。
 
-> inode 的 readpage 回调只出现在这个帮助函数里；interval 回调完全不需要知道 VFS。
+### 2.4 interval / binding / task 侧新增字段
 
-### 2.3 职责边界（写死，别互相越界）
+| 位置 | 字段 / 方法 | 作用 |
+|---|---|---|
+| `ummu_interval_t` | `fault` | 唯一缺页回调；nullptr = 拒绝 |
+| `ummu_interval_t` | `find_binding(vaddr)` | vaddr → 绑定；校验 `[vbase, vbase+bytes)` |
+| `proxy_node_t` | `bytes` | 本次绑定的虚拟窗口长度（原 `ummu_bind` 收了却没存） |
+| `task` | `pf_ctx` | 在途 #PF 现场；必须挂 task，不能放 RSP0 栈局部 |
+| `task` | `fault_depth` | 同一 task 同时只允许一个在途 #PF |
 
-| 动作 | interval 回调 | `fetch_page` 帮助函数 | AddressSpace |
+`pf_ctx` 必须挂 task 的原因：handler 返回用户后 IF=1，时钟可能立刻抢占并调度另一个
+用户任务；那个任务从 CPL3 陷入时会复用本核 `TSS.RSP0`，把栈上的 ctx 踩掉。
+每个 task 同时只有一个在途 #PF（`fault_depth` 保证），所以一个内嵌 `pf_ctx` 足够。
+
+### 2.5 职责边界（写死，别互相越界）
+
+| 动作 | interval handler | `fetch_page` 帮助函数 | AddressSpace |
 |---|---|---|---|
-| 解析 vaddr → binding/offset | ✅ | ❌ 只收 `in_window_off` | ❌ |
+| 解析 vaddr → binding/offset | ✅（`find_binding`） | ❌ 只收 `in_window_off` | ❌ |
 | 决定 prot / cache_strategy | ✅ | cache 只给默认提示，prot 不管 | 只执行 |
 | 分配物理页 / 读页缓存 / 换入 | ❌ 交给 `fetch_page` | ✅ | ❌ |
 | 写 PTE / TLB invalidation | ❌ | ❌ | ✅ |
-| 决定失败是否杀 task | ✅（上层策略） | 只返回 KURD | ❌ |
+| 决定 resume 还是 kill | ✅（terminal helper） | 只返回 KURD | ❌ |
 
 ---
 
@@ -193,185 +244,174 @@ page_fault_cpp_enter(raw_frame):
       // 真内核 bug → wraith 留证 + panic
       return kernel_fault_path(raw_frame, errcode, cr2)
 
-  uctx = task->uctx                    // v3: 入口即存用户现场
-  filt_frame(uctx, raw_frame)          // 原始帧 → 标准 x64_standard_context_v2
-  // 此刻 uctx->iret.rip = 故障指令（fault，不是 next），返回即重试
+  // 1) 用户现场先落 uctx（RIP = 故障指令，返回即重试）
+  //    现存实现是 kthread_interfaces.cpp 里的 static kthread_save_user_frame()，
+  //    需要提升为 Interrupts 可调用的接口（见 §7.2）。
+  p = t->uctx ? t->uctx->proc : nullptr
+  if (!p || !p->vm):
+      user_fault_kill("PF-user", 14, raw_frame, errcode, cr2, true)  // 不返回
+  save_user_frame_to_uctx(t, raw_frame)      // 用户帧 → t->uctx->xtd_ctx
 
-  iv = task->vm->find_by_vaddr(cr2)
+  // 2) 找 VMA / 回调；没有就沿用 0.0.0.2 的 raw-frame 斩杀，不进 shadow
+  iv = p->vm->find_by_vaddr(cr2)
   if (!iv || !iv->fault):
-      kill_task(task)                  // v1 无信号
-      return
-  binding = iv->find_binding_containing(cr2)   // interval 方法：沿 bindings 找 vbase 前驱（待加）
-  if (!binding):
-      kill_task(task); return
+      user_fault_kill("PF-user", 14, raw_frame, errcode, cr2, true)  // 不返回
+  if (t->fault_depth++ != 0):
+      panic("nested #PF in priv shadow")      // 内核 bug，不递归
 
-  // fault_ctx 必须放 task 上（task->pf_ctx），不能放 RSP0 栈局部：
-  //   iretq 后 IF=1，时钟可能立刻打断影子并调度另一个用户任务；那个任务从
-  //   CPL3 陷入时会复用本 CPU 的 TSS.RSP0，把栈上的 fault_ctx 踩掉。
-  //   每个 task 同时只有一个在途 #PF（fault_depth 保证），所以一个内嵌 pf_ctx 足够。
-  __builtin_memset(&task->pf_ctx, 0, sizeof task->pf_ctx);
-  task->pf_ctx.cr2          = cr2;
-  task->pf_ctx.errcode      = errcode;
-  task->pf_ctx.flags        = decode_pf_flags(errcode);
-  task->pf_ctx.vaddr        = cr2;
-  task->pf_ctx.vm           = task->vm;
-  task->pf_ctx.as           = task->vm->address_space;
-  task->pf_ctx.interval     = iv;
-  task->pf_ctx.binding      = binding;
-  task->pf_ctx.proxy        = binding->proxy;
-  task->pf_ctx.in_window_off = cr2 - binding->vbase + binding->proxy_off;
-  task->pf_ctx.uctx         = uctx;
+  // 3) 填在途现场（挂 task，不放栈上）
+  __builtin_memset(&t->pf_ctx, 0, sizeof t->pf_ctx)
+  t->pf_ctx.vaddr    = cr2
+  t->pf_ctx.errcode  = errcode
+  t->pf_ctx.t        = t
+  t->pf_ctx.p        = p
+  t->pf_ctx.vm       = p->vm
+  t->pf_ctx.as       = p->vm->address_space
+  t->pf_ctx.interval = iv
 
-  // 入口帧写进 task->priv_ctx（一次性 bootstrap；用户现场已在 uctx）
-  //   priv_ctx 就是「寄存器文件」：GPRs 在头部，iret 帧在 core_ctx 里。
-  //   清零一律 __builtin_memset(&priv_ctx, 0, sizeof priv_ctx)（宪法 §3.4，
-  //   不要用 ksetmem 擦掉类型）。
-  __builtin_memset(&task->priv_ctx, 0, sizeof task->priv_ctx);
-  task->priv_ctx.rdi        = (uint64_t)&task->pf_ctx;
-  task->priv_ctx.rsi        = cr2;
-  task->priv_ctx.rdx        = errcode;
-  task->priv_ctx.core_ctx.idtctx.iret.rip    = (uint64_t)&ummu_fault_upcall_entry;
-  task->priv_ctx.core_ctx.idtctx.iret.rsp    = task->priv_stack_base
-                                               + ((uint64_t)task->priv_stack_pages << 12) - 64;
-  task->priv_ctx.core_ctx.idtctx.iret.cs     = K_cs_idx << 3;
-  task->priv_ctx.core_ctx.idtctx.iret.ss     = K_ds_ss_idx << 3;
-  task->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;  // 0x202: IF=1, DF=0
+  // 4) 入口帧：handler 是 iret 落点；rsi 传 handler 地址（给 asm stub 用）
+  __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx)
+  t->priv_ctx.rdi        = (uint64_t)&t->pf_ctx
+  t->priv_ctx.rsi        = (uint64_t)iv->fault
+  t->priv_ctx.core_ctx.idtctx.iret.rip    = (uint64_t)&ummu_fault_entry_stub
+  t->priv_ctx.core_ctx.idtctx.iret.rsp    = t->priv_stack_base
+                                            + ((uint64_t)t->priv_stack_pages << 12) - 64
+  t->priv_ctx.core_ctx.idtctx.iret.cs     = K_cs_idx << 3
+  t->priv_ctx.core_ctx.idtctx.iret.ss     = K_ds_ss_idx << 3
+  t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS   // 0x202: IF=1, DF=0
 
-  task->choose = task::ctx_choose::priv;   // 选好牌子
-  task->atomic_load();                     // 单一大跳空降（不返回）
+  t->choose = task::ctx_choose::priv
+  t->atomic_load()                     // 单一大跳空降（不返回）
 ```
-
-> **为什么走 `atomic_load()` 而不是裸 `idt_style_load(&entry_ctx)`：**
-> `atomic_load()` 是 v3 唯一的「按 `choose` 装载上下文」出口，和 `kthread_init`
-> 的启动路径、调度器 `sched()` 的恢复路径同源。fault 入口只是把「要装载的帧」
-> 换成了 trampoline，没必要再开一条旁路。`atomic_load()` 内部对 `priv` 调
-> `idt_style_load`/`fred_pctx_load`，长模式 iret 无条件弹 RSP/SS，所以
-> `iret.rsp` 能真正落到 priv_stack 顶。
->
-> 调用前提：当前 task 正在本核 `running`，没有别的核在并发 `kthread_common_save`
-> 覆盖它的 `priv_ctx`。若将来要求更严，用 `atomic_load_from(&snapshot)` 传入
-> 锁内快照（与 sched 同款），语义不变。
 
 > raw body 里**只看不建**：不建 chunk、不 new、不做页缓存 I/O。见 §5。
 
-### 3.2 priv shadow（priv_stack，IF=1，可抢占，可分配）
+### 3.2 entry stub（asm 胶水，不是判决层）
+
+`priv_ctx` 用 iret 落地，不能直接把 C++ handler 当 iret 目标——`allkthread_true_enter`
+已经在做同样的栈对齐修正。保留几行 asm：
 
 ```
-ummu_fault_upcall_entry(ummu_fault_ctx_t* ctx):   // 固定 trampoline
-  task = current
-  if (task->fault_depth++ != 0):      // 重入 guard
-      panic("nested #PF in priv shadow")   // 内核 bug，不递归
-  k = ctx->interval->fault(ctx)       // ← 唯一回调
-  task->fault_depth--
-  if (k is success):
-      return_to_user(ctx)             // 见 §3.4：choose=u_ctx + atomic_load()
-                                      // iretq；RIP=故障指令 → 重试
-  else:
-      kill_task(task)                 // v1 无信号
+ummu_fault_entry_stub:
+    push rbp                    // iret 落点 rsp = priv_stack 顶（16 对齐）
+    mov  rbp, rsp
+    add  rsp, 8                 // 使 call 后 handler 看到 SysV 入口对齐
+    mov  rax, rsi               // rsi = iv->fault（raw body 填的）
+    call rax                    // rdi 已经是 &t->pf_ctx
+    ud2                         // handler 违约返回 = 内核 bug
 ```
 
-> 这里的 `kill_task(task)` **不是新函数**：接 0.0.0.2 已实现的 `user_fault_kill()`
-> 终止路径（写 `process.termination` → `set_zombie()` → `next_task_with_routine()`）。
-> 懒 #PF 代只是把「缺页即杀」改成「先补页，补页失败才杀」；终止记账与收割共用一套。
+stub 只做 ABI 胶水；**判决仍在 handler 里**。
 
-### 3.3 interval 回调（唯一一层，典型实现）
+### 3.3 handler（唯一一层，典型实现）
 
 ```
-KURD_t interval_fault(ummu_fault_ctx_t* ctx):
-  // 1. 绑定已知（raw body 已算 in_window_off），但保险起见再校验
-  if (ctx->vaddr < ctx->binding->vbase || ... out of window): return fail
+[[noreturn]] void interval_fault(const ummu_fault_ctx_t* ctx):
+  // 1. vaddr → 绑定（ctx 不传 binding，自己找）
+  b = ctx->interval->find_binding(ctx->vaddr)
+  if (!b):
+      ummu_fault_kill_current(ctx, <EFAULT 类 KURD>)
 
   // 2. 机制层：拿页（anon 分配 / blob 背衬 / inode 读页），不碰页表
-  bool write = !!(ctx->flags & UMMU_PF_WRITE)
-  k = ummu_proxy_fetch_page(ctx->proxy, ctx->in_window_off, write,
-                            &ctx->out_paddr, &ctx->out_cache)   // 普通函数
-  if (k fail): return k
+  off = ctx->vaddr - b->vbase + b->proxy_off
+  KURD_t k = ummu_proxy_fetch_page(b->proxy, off,
+                                   ummu_pf_is_write(ctx->errcode),
+                                   &paddr, &cache)
+  if (error_kurd(k)):
+      ummu_fault_kill_current(ctx, k)          // 不返回
 
-  // 3. 策略层：prot/cache 是本 interval 的，fetch_page 无权决定
-  ctx->out_prot = interval_prot_to_bit(ctx->interval)
-  vm_interval iv{
-      .vpn    = (ctx->vaddr & ~0xFFFull) >> 12,   // 页对齐
-      .ppn    = ctx->out_paddr >> 12,
-      .npages = 1,
-      .access = { .is_kernel     = 0,
-                  .is_writeable  = !!(ctx->out_prot & W),
-                  .is_readable   = !!(ctx->out_prot & R),
-                  .is_executable = !!(ctx->out_prot & X),
-                  .is_global     = 0,
-                  .cache_strategy= ctx->out_cache },
-  };
-  return ctx->as->enable_low_half_vm_interval(iv)
+  // 3. 策略层：prot 是本 interval 的，fetch_page 无权决定
+  map_one_page(ctx->as, ctx->vaddr, paddr,
+               ctx->interval->prot, cache)     // 现有 enable_low_half_vm_interval
+
+  // 4. 唯一出口
+  ummu_fault_resume_user(ctx)                  // 不返回
 ```
 
-> 注：`vm_interval` 的真实字段是 `vpn / ppn / npages / access`（见
-> `src/include/memory/memory_base.h:299`），没有 `vbase/pbase/len`；上面用页号写法。
-> `enable_low_half_vm_interval` 是现有接口，要求 vbase/pbase 4K 对齐。
-
-> 顺序是设计方定的：**interval 回调 → `fetch_page` → AddressSpace 映射**。
-> 不允许 `fetch_page` 自己写 PTE；也不允许 interval 回调自己读 inode。
+- handler 运行在 IF=1，**可以阻塞**（inode / 页缓存 I/O 睡一觉再回来继续）；
+  noreturn 只是说不回到 stub / raw body，不是不能中途被调度。
+- handler 不得改 `uctx` 的 RIP；成功 = 故障指令原样重试。
 
 **PT_LOAD 与纯匿名怎么复用同一层回调**：
 
 - 一个 **PT_LOAD 段**：文件前缀挂 blob proxy、匿名尾巴挂 anon proxy（同一 interval
-  两个 binding，或拆成两个相邻 interval）。raw body 已按 vaddr 选中 binding，
-  这一份 `interval_fault` 靠 `proxy->flags` 分派即可——**不需要为「文件部分 /
-  匿名部分」各写一个回调**。
-- **纯匿名 mmap 段**：复用同一个通用回调；将来栈要 `MAP_GROWSDOWN`，那是 interval
-  级策略，可给该 interval 换专用 `fault`（先做 guard / grow 判定，再调同一个
-  `ummu_proxy_fetch_page`）。
-- `fault` 字段因此是 **VMA 策略覆盖点**，不是机制复制点：默认实现
-  `ummu_fault_default` 按 proxy flags 分派，特殊 VMA 覆盖它。
+  两个 binding，或拆成两个相邻 interval）。handler 用 `find_binding` 选中 binding，
+  再靠 `proxy->flags` 分派——不需要为「文件部分 / 匿名部分」各写一个回调。
+- **纯匿名 mmap 段**：复用同一个通用 handler。
+- **特殊 VMA**（栈增长 / 设备窗口）：给该 interval 换自己的 `fault`，
+  先做 guard / grow / 拒绝判定，再调同一个 `fetch_page`。
 
-### 3.4 返回用户态（原子切回）
-
-入口和返回最终应走同一个出口：**设 `choose` + `atomic_load()`**。
+### 3.4 terminal A：`ummu_fault_resume_user`
 
 ```
-返回（目标形态）:
-  task->choose = task::ctx_choose::u_ctx;   // 牌子翻到用户
-  task->atomic_load();                      // u_ctx 分支 → iretq 回 CPL3
+[[noreturn]] void ummu_fault_resume_user(const ummu_fault_ctx_t* ctx):
+  t = ctx->t
+  t->fault_depth--
+  cli
+  校验 uctx 完整（CS.RPL==3、RSP/SS 合法、RIP 可执行）
+  // FPU / FS / GS：0.1 之前一律不碰（见 §4 第 7 条）
+  t->choose = task::ctx_choose::u_ctx
+  t->atomic_load()        // u_ctx 分支：shift_addresSpace(uctx->as) + iretq
+                          // iretq 从用户帧恢复 RFLAGS.IF；本函数不返回
 ```
 
-> 2026-12-08 同步：`atomic_load()` / `atomic_load_from()` 的 `u_ctx` 分支**已落地**
-> （`a7ca084`；实现见 `src/scheduler/task.cpp`，切 CR3 到 `uctx->as` 后
-> `idt_style_load(&uctx->xtd_ctx)`）。所以返回路径直接用 `choose` + `atomic_load()`，
-> 不要再新开 `return_to_user` 旁路——入口/返回同一条出口。
+「原子」的定义：**整帧建好 + IF=0 校验 + 最后单条 iretq**。在此之前被时钟抢占不算
+破坏（影子可恢复）；但**不得在半建好的返回帧中途开中断**。
+
+### 3.5 terminal B：`ummu_fault_kill_current`
 
 ```
-返回（实际实现）:
-  持 IF=0:
-    校验 uctx 完整（CS.RPL==3、RSP/SS 合法、RIP 可执行）
-    // FPU / FS / GS：0.1 之前一律不碰（见 §4 第 5 条与 task::atomic_load 注释）
-    task->choose = task::ctx_choose::u_ctx;
-    task->atomic_load();   // u_ctx 分支 → shift_addresSpace(uctx->as) + iretq
-                           // iretq 从用户帧恢复 RFLAGS.IF，本段不返回
+[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, KURD_t why):
+  t = ctx->t; p = ctx->p
+  t->fault_depth--
+  没有 p（内核线程 / uctx 已拆）→ panic（无法归因）
+  写 p->termination = { kind=fault, vector=14, errcode=ctx->errcode,
+                        address=ctx->vaddr,
+                        rip=t->uctx->xtd_ctx.core_ctx.idtctx.iret.rip }
+  p->exit_status = 128 + 14
+  同步 t->priv_ctx.rdi / t->uctx->xtd_ctx.rdi
+  task_lock 内 task_event_shift(offline) + set_zombie()
+  next_task_with_routine()        // 与 0.0.0.2 / kthread exit 同一条交接路径
 ```
 
-> 若落地时发现「校验 + 整帧」必须拆开做，允许临时 `idt_style_load(&uctx->xtd_ctx)`
-> 兜底；但**长期只留 `atomic_load()` 一条出口**，与 `sched()` 同源。
+注意：**不能再调用 0.0.0.2 那个吃 raw 异常 frame 的 `user_fault_kill`**——
+priv shadow 里已经没有那个 frame 了。需要拆出一个
+`user_fault_kill_from_uctx(t, vec, errcode, cr2, rip)`，日志也改用 uctx +
+termination 记录（见 §7.2）。
 
-「原子」的定义：**整帧建好 + IF=0 校验 + 最后单条 iretq**。在此之前被时钟抢占不算破坏
-（影子可恢复）；但**不得在半建好的返回帧中途开中断**。
+### 3.6 为什么否决「返回 int/KURD_t」
+
+- handler 是 iret 落点，没有调用者；返回码没有消费者；
+- 若保留返回值，trampoline 就得在 handler 返回后做 `if (ok) resume else kill`，
+  等于把判决从 handler 挪回一个中间层，和「handler 自己判决」的设计冲突；
+- 内部操作仍然返回 `KURD_t`（`ummu_proxy_fetch_page`、映射接口）；
+  handler 拿 KURD 做判决，terminal helper 不返回。
+  这样也避免在回调边界上自造一套 errno/负数编码，不碰宪法 §3.2 的 KURD 模型。
 
 ---
 
 ## 4. Handler 契约（硬规则）
 
-1. **路由**：只有 `CS.RPL==3` 的 #PF 进 upcall。内核态访问用户地址（`copy_from_user`）
-   的缺页走异常表 fixup，**绝不**进 upcall（会重入）。
-2. **fault ≠ next**：`uctx.iret.rip` 是故障指令本身；回调**不得改 RIP**，成功返回即重试。
-   （与 int 227 相反：那边 RIP 指向下一条，见 `direct_syscall_abi_draft.md` §5。）
-3. **重入 guard**：`task->fault_depth` 非 0 时再 #PF = 内核 bug → panic。
-4. **priv_ctx 双用隔离**：raw body 先把用户现场存 `uctx`，再用 `priv_ctx` 写入口帧
-   （trampoline + args + priv_stack rsp）并 `choose=priv` → `atomic_load()`；
-   一旦进入影子，`priv_ctx` 就归调度器（时钟抢占会覆盖），别再回头读入口参数。
-5. **FPU**：影子用 FPU 前先 `XSAVEC` 用户态到 `uctx`；`-mgeneral-regs-only` 下
-   回调本不该碰 FPU，保持零 FPU。
-6. **可抢占 ⇒ 并发正确**：回调运行在 IF=1，可被时钟打断；UMMU 锁要短、irq-save、
-   不跨阻塞。阻塞型 fault（M4 文件 I/O）就是正常调度切换——「不换调度」只约束入口那一步。
-7. **DF=0**：宪法 §3.5；`INIT_DEFAULT_RFLAGS=0x202` 已含。
-8. **栈**：影子跑在 `priv_stack`（`DEFAULT_PRIVSTACK_PGS_COUNT=4` 页），
-   `kthread_common_save` 会校验 rsp ∈ `[base, base+pages*4K-64]`；guard page 负责抓溢出。
+1. **路由**：只有 `CS.RPL==3` 的 #PF 进 upcall。内核态访问用户地址
+   （`copy_from_user`）的缺页走异常表 fixup，**绝不**进 upcall（会重入）。
+2. **noreturn**：handler 不得返回；结尾只能调用
+   `ummu_fault_resume_user()` 或 `ummu_fault_kill_current()`。
+   stub 里的 `ud2` 是违约兜底。
+3. **fault ≠ next**：`uctx` 的 RIP 是故障指令本身；handler **不得改 RIP**，
+   `resume_user` 成功即重试。
+4. **ctx 只读**：handler 通过 `ctx->interval / binding / proxy / as` 操弄数据结构，
+   不改 `ctx` 本身。
+5. **重入 guard**：raw body `fault_depth++`，两个 terminal 里 `fault_depth--`；
+   非 0 时再进 #PF = 内核 bug → panic。
+6. **priv_ctx 双用隔离**：raw body 先用 `priv_ctx` 写入口帧，进入影子后
+   `priv_ctx` 归调度器（时钟抢占会覆盖）；handler 只读 `t->pf_ctx`。
+7. **FPU**：影子用 FPU 前先 `XSAVEC` 用户态到 `uctx`；`-mgeneral-regs-only` 下
+   handler 本不该碰 FPU，保持零 FPU（0.1 之前用户态也禁用）。
+8. **可抢占 ⇒ 并发正确**：handler 运行在 IF=1，可被时钟打断；UMMU 锁要短、
+   irq-save、不跨阻塞。阻塞型 fault（M4 文件 I/O）就是正常调度切换。
+9. **DF=0**：宪法 §3.5；`INIT_DEFAULT_RFLAGS=0x202` 已含。
+10. **栈**：影子跑在 `priv_stack`（`DEFAULT_PRIVSTACK_PGS_COUNT=4` 页），
+    `kthread_common_save` 校验 rsp ∈ `[base, base+pages*4K-64]`；guard page 抓溢出。
 
 ---
 
@@ -383,79 +423,82 @@ KURD_t interval_fault(ummu_fault_ctx_t* ctx):
 | 段 | 栈 | IF | 可分配 | 本文定位 |
 |---|---|---|---|---|
 | raw #PF body | 每 CPU `TSS.RSP0` | 0 | ❌ | fault 处理体（只保存+切换） |
-| priv shadow | task `priv_stack` | 1 | ✅ | 线程上下文（建 chunk / 抓页 / I/O） |
+| priv shadow handler | task `priv_stack` | 1 | ✅ | 线程上下文（建 chunk / 抓页 / I/O） |
 
 分界线 = 一条 `iretq`。所以 `in_window_chunk` 的 `new` 发生在 priv shadow 的
 `ummu_proxy_fetch_page` 里，**不在** raw body 里——合规。
 
 ---
 
-## 6. 失败语义（v1，已由 0.0.0.2 实现）
+## 6. 失败语义（v1，接 0.0.0.2）
 
-> 2026-12-08 同步：0.0.0.2 已经落地「ring3 异常 → 杀当前进程 → 继续调度」，
-> 权威文档 `user_fault_kill_v0.0.0.2_draft.md`。本节不重新定义终止语义，只规定
-> **upcall 回调失败后如何接回那条既有路径**。
+> 0.0.0.2 已经落地「ring3 异常 → 杀当前进程 → 继续调度」，权威文档
+> `user_fault_kill_v0.0.0.2_draft.md`。本节不重新定义终止语义，只规定
+> **handler 判决失败后如何接回那条既有路径**。
 
-- 回调返回非成功 `KURD_t` → 走 `user_fault_kill()` 已有的终止记账：
+- handler 调 `ummu_fault_kill_current(ctx, why)` → 走 0.0.0.2 的终止记账：
   `termination.kind=fault`、`termination.vector/errcode/address/rip`、
-  `exit_status = 128 + vector`、`set_zombie()`、`next_task_with_routine()`；
+  `exit_status = 128 + 14`、`set_zombie()`、`next_task_with_routine()`；
   回收由 `uexec` / 父进程侧完成（`release_user_process`）。
 - v1 无信号，所以「用户态坏地址」= 杀进程，不是 SIGSEGV。
-- `ummu_proxy_fetch_page` 只返回 `KURD_t`，不决定杀不杀；杀 task 是 interval / 上层策略。
+- `ummu_proxy_fetch_page` 只返回 `KURD_t`，不决定杀不杀；杀 task 是 handler 判决。
 - 与 0.0.0.2 的唯一区别在**触发点**：0.0.0.2 是「缺页本身 = 失败 → 杀」；
-  懒 #PF 代是「先尝试补页，回调失败才杀」。终止记录字段、`exit_status` 编码、
-  zombie 收割路径三者完全一致，不新增第二套失败语义。
+  懒 #PF 代是「先尝试补页，handler 判决失败才杀」。终止记录字段、
+  `exit_status` 编码、zombie 收割路径三者完全一致，不新增第二套失败语义。
 - 仍然 panic 的三种情形沿用 0.0.0.2：`#DF`、内核态（RPL==0）异常、
   ring3 异常但拿不到 PCB（无法归因）。
 
 ---
 
-## 7. 落地前置
+## 7. 落地状态
 
-> 2026-12-08 核对 git 树：原前置 1/2/3/7 已随 0.0.0 实现（`a7ca084` / `fede4fa` /
-> `faf0b43` / `d9b29e5`），从「未完成」清单移出，只留档避免重复实现。
-> 下面「未完成」才是懒 #PF 代真正要补的东西。
+### 7.1 已落地（留档，勿重复实现）
 
-### 7.1 已完成（留档，勿重复实现）
-
-1. **user-save 路径**：`kthread_common_save` 的 `cs&3==3` 分支已改走
-   `kthread_save_user_frame()`（`src/scheduler/kthread_interfaces.cpp`），
-   不再对用户帧 panic；影子被时钟抢占的保存前提已具备。
-2. **`choose` 归属 / `u_ctx` 分支**：`sched()` 已按 `choose` 取
-   `priv_ctx` / `uctx->xtd_ctx`，`u_ctx` 分支可用（`a7ca084`）。
-   §3.4 的返回形态因此可以直接用「设 `choose=u_ctx` + `atomic_load()`」，
-   不需要再维护 `return_to_user` 旁路。
-3. **priv_stack 公式**：`base + (pages<<12) - 64`（`faf0b43` 修 `task_v3设计.md` §五）。
-4. **proxy 来自全局固定槽池**：`proxy_pool_t` 已随 UMMU 实体层落地
-   （`ummu/proxy_pool.h`，位图 + 空闲链 + generation + used-list）；
-   `fault_ctx.proxy` 直接指向池槽，不再逐个 `new`。
+1. **契约头**：`src/include/ummu/fault.h`（ctx / `ummu_fault_fn` /
+   两个 terminal 声明 / `ummu_pf_is_*` 解码）。
+2. **interval 钩子**：`ummu_interval_t::fault` + `find_binding()`。
+3. **绑定窗口**：`proxy_node_t.bytes`，`ummu_bind()` 已写入（原来收了 `bytes`
+   却没存，`find_binding` 无法判断边界）。
+4. **task 在途现场**：`task::pf_ctx` + `task::fault_depth`。
+5. **0.0.0.2 fail 路径**：`user_fault_kill()` + `process.termination` +
+   `excstats` + `uexec` 收尸。
+6. **用户上下文保存**：`kthread_common_save` 的 `cs&3==3` 分支已走
+   `kthread_save_user_frame()`；`atomic_load()` / `atomic_load_from()` 的
+   `u_ctx` 分支已落地（`a7ca084`）。
+7. **priv_stack 公式**：`base + (pages<<12) - 64`（`faf0b43`）。
+8. **proxy 固定槽池**：`proxy_pool_t` 已随 UMMU 实体层落地（`d9b29e5`）。
 
 ### 7.2 未完成（懒 #PF 代本体）
 
-1. **`ummu_fault_upcall_entry` trampoline**：固定内核函数；raw body 把
-   `priv_ctx.core_ctx.idtctx.iret.rip` 指向它，`choose=priv`，再 `atomic_load()`。
-   当前 IDT #PF 入口直接进 `user_fault_kill()`，没有这条路。
-2. **`ummu_interval_t::fault` 字段 + `ummu_proxy_fetch_page` 帮助函数**：
-   `interval.h` 加唯一回调字段；`ummu.h` / `ummu.cpp` 加取页帮助函数
-   （anon / blob / inode 分派）。**`proxy.h` 不加任何回调字段**——设计方
-   2026-12-08 定案：单层回调，proxy 只做数据。
-3. **`task::pf_ctx` 字段 + `fault_depth`**：在途 #PF 的 `fault_ctx` 必须挂 task，
-   不能放 RSP0 栈局部（见 §3.1 的被踩风险）；单槽由 `fault_depth==0` 保证。
-   当前 `task.h` 无这两个字段。
-4. **raw #PF body 的入口帧构造**：`cs&3==3` 时不再直接杀，而是填 `pf_ctx` +
-   `priv_ctx` 入口帧 + `choose=priv` + `atomic_load()`；内核态仍走原路径。
+1. **`ummu_fault_entry_stub`**（asm）：栈对齐 + `call handler` + `ud2`。
+2. **raw #PF body 接线**：`cs&3==3` 且有 `iv->fault` 时填 `pf_ctx` +
+   `priv_ctx` 入口帧 + `choose=priv` + `atomic_load()`；无 handler 时保持
+   0.0.0.2 的 raw-frame 斩杀。
+   同时把 `kthread_interfaces.cpp` 里的 static `kthread_save_user_frame()`
+   提升为 Interrupts 可调用的公共接口（`save_user_frame_to_uctx`），
+   否则 raw body 无法落用户帧。
+3. **`ummu_fault_resume_user` / `ummu_fault_kill_current` 实现**：
+   `fault_depth--`、`cli` 校验、`choose=u_ctx` + `atomic_load()`；
+   或 termination + zombie + `next_task_with_routine()`。
+4. **`user_fault_kill_from_uctx`**：不再依赖 raw 异常 frame；日志改用
+   uctx + termination 记录。
+5. **`ummu_proxy_fetch_page`**：anon / blob / inode 三路分派 + 锁纪律；
+   以及默认 handler `ummu_fault_default`（按 proxy flags 分派）。
+6. **默认 `fault` 注册**：interval 创建/绑定时按 VMA 类型挂
+   `ummu_fault_default`（PLT_LOAD / anon mmap）或专用 handler（栈增长）。
+7. **可选重试保护**：同 `(vaddr, rip)` 连续缺页 N 次 → kill/panic，
+   防 handler 装漏 PTE 导致无限 #PF。
 
 ---
 
 ## 8. 待拍板
 
-1. `ummu_proxy_fetch_page` 返回 `EAGAIN`（需阻塞）时，是 interval 回调内部睡，
-   还是返回给 trampoline 决定？
-   （建议：interval 回调内部用现有 `block_if_equal` 睡；`fetch_page` 本身不睡，
-   trampoline 只负责 fail→kill。）
-2. ~~`out_cache` 归属~~ —— **已定（2026-12-08）**：interval 决定。
-   `fetch_page` 的 `out_cache` 仅是数据侧默认提示，interval 可覆盖或忽略。
-3. 设备（BAR）区间是否挂 `fault`？建议 **nullptr**：设备页必须 eager 映射，
-   缺页即 bug（不属于可分配路径）。
-4. `fault_depth` 放 `task` 还是 per-CPU？（建议：per-task，因为影子是 task 的竖直延伸。）
-5. GS/FS base 的返回还原，放本轮还是推后？（当前 `idt_style_load` 无 swapgs。）
+1. **重试保护**：N 取几？记在 task 还是 per-CPU？（建议：per-task
+   `pf_retry`，成功/换 RIP 清零，N=3 后 kill。）
+2. **阻塞型 fault**：`fetch_page` 返回 `EAGAIN`（需读 inode / 换入）时，
+   handler 内部用现有 `block_if_equal` 睡完再继续判决；`fetch_page` 本身不睡。
+   （建议按此定，避免 terminal 前持锁。）
+3. **设备（BAR）区间**：`fault = nullptr`，设备页必须 eager 映射，缺页即 bug。
+4. **GS/FS base 与 FPU**：0.1 之前一律不碰；`resume_user` 只加载 GPRs + iret。
+5. **`user_fault_kill_from_uctx` 的日志格式**：wraith / `excstat` 仍要能检索
+   `USER-FAULT` / `USER-KILL` 锚点，具体字段沿用 0.0.0.2。
