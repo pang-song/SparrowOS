@@ -1,6 +1,7 @@
 # 用户态系统调用子系统模块（int 227 dispatcher + mmap/munmap/exit）
 set(User_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/syscall.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ummu_fault_default.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/uproc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/elf_image.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/process_map.cpp

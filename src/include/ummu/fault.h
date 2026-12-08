@@ -52,6 +52,11 @@ using ummu_fault_fn = void (*)(const ummu_fault_ctx_t* ctx);
  * 再切到下一个任务。why 只用于留证/日志，不参与控制流。 */
 [[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, KURD_t why);
 
+/* 默认 interval handler：find_binding → fetch_page → 映射 → resume/kill。
+ * 由 mmap / 文件 VMA 安装时写入 interval->fault；特殊 VMA（如栈增长）可换成
+ * 自己的实现。noreturn，失败经 ummu_fault_kill_current 表达。 */
+[[noreturn]] void ummu_fault_default(const ummu_fault_ctx_t* ctx);
+
 /* x86 #PF error code 便捷解码（handler 按需使用，不强制）。 */
 inline bool ummu_pf_is_present(uint64_t e) { return (e & (1ull << 0)) != 0; }
 inline bool ummu_pf_is_write(uint64_t e)   { return (e & (1ull << 1)) != 0; }

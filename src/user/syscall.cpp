@@ -7,8 +7,8 @@
  *
  * ── v0.0.0 的执行路径简化（临时，别当最终语义）──────────────────────────
  * int 227 从 TSS.rsp0 进入，IF=0。本版**不做 priv_stack 影子上下文切换**：
- *   · class 0/1：直接在 rsp0 上同步跑完（调用都有界：mmap/munmap 的分配
- *     与页表写入都在这里一次做完）；
+ *   · class 0/1：直接在 rsp0 上同步跑完（mmap 只建区间 + 懒 proxy +
+ *     缺页 handler，物理页与 PTE 由 #PF 路径按页补）；
  *   · class 2：exit 直接调调度器切走，永不返回；nanosleep（v0.0.0.1）
  *     把用户帧留在 uctx 里 blocked，醒来由 sched() 从 uctx iret 回 ring3。
  * 0.0.1 / 0.1 的 SHADOW 代再补 priv_stack + IF=1 可抢占语义；那时 dispatcher
@@ -90,53 +90,11 @@ uint32_t proxy_read_chunks(mem_access_proxy_t* proxy, uint64_t start_idx,
     return n;
 }
 
-/* 逐页 enable 4KB 映射，返回成功映射的页数（<npages 即失败，调用方回滚）。 */
-uint64_t map_anon_pages(AddressSpace* as, vaddr_t base,
-                        mem_access_proxy_t* proxy, uint64_t npages,
-                        pgaccess prot)
-{
-    uint64_t mapped = 0;
-    while (mapped < npages) {
-        uint64_t remain = npages - mapped;
-        uint32_t want = (remain > (uint64_t)CHUNK_BATCH) ? CHUNK_BATCH
-                                                         : (uint32_t)remain;
-        in_window_chunk batch[CHUNK_BATCH];
-        uint32_t n = proxy_read_chunks(proxy, mapped, want, batch);
-        if (n == 0) return mapped;   // pages 树比 window_size 小 = 元数据损坏
-
-        for (uint32_t i = 0; i < n; ++i) {
-            /* v0.0.0 anon proxy pages are always RESIDENT; if a chunk is not,
-             * roll back the pages already mapped instead of guessing paddr. */
-            if (batch[i].state != UMMU_CHUNK_RESIDENT ||
-                batch[i].real_address == 0) {
-                pr_warn("[usys] mmap: non-resident chunk off=0x%llx\n",
-                        (unsigned long long)batch[i].in_window_off);
-                return mapped;
-            }
-
-            vm_interval mi{};
-            mi.vpn    = (base + batch[i].in_window_off) >> 12;
-            mi.ppn    = batch[i].real_address >> 12;
-            mi.npages = 1;           // 逐页：不跨 PTE 页边界，也不受大页同余约束
-            mi.access = prot;
-
-            KURD_t k{};
-            k = as->enable_low_half_vm_interval(mi);
-            if (error_kurd(k)) {
-                pr_warn("[usys] mmap: enable PTE failed va=%llx ppn=%llx\n",
-                        (unsigned long long)(mi.vpn << 12),
-                        (unsigned long long)(mi.ppn));
-                return mapped;
-            }
-            ++mapped;
-        }
-    }
-    return mapped;
-}
-
-/* 撤掉 [base, base+npages*4K) 的逐页 PTE（映射/回滚共用）。
- * 失败只告警、继续：回滚路径不能因为一页清表失败而把整个 interval 的
- * 元数据留在半拆状态（teardown 仍会释放物理页与 interval）。 */
+/* 撤掉 [base, base+npages*4K) 的逐页 PTE（munmap 用）。
+ * anon proxy 改为懒分配后，没被触碰过的页根本没有 chunk（也没建 PTE），
+ * 所以按 resident chunk 遍历即覆盖全部已建立映射。
+ * 失败只告警、继续：不能因为一页清表失败而把整个 interval 的元数据留在
+ * 半拆状态（teardown 仍会释放物理页与 interval）。 */
 void unmap_anon_pages(AddressSpace* as, vaddr_t base,
                       mem_access_proxy_t* proxy, uint64_t npages,
                       pgaccess prot)
@@ -172,25 +130,13 @@ void unmap_anon_pages(AddressSpace* as, vaddr_t base,
     }
 }
 
-/* 只摘 interval（已建立、未绑定 proxy 的阶段回滚）：先出 VMA 表，再销毁对象。 */
-void drop_interval(process* p, ummu_interval_t* iv)
-{
-    if (iv == nullptr) return;
-    {
-        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
-        (void)p->vm->erase_interval(*iv);
-    }
-    KURD_t k{};
-    (void)ummu_interval_destroy(iv, k);
-}
-
-/* mmap 的失败回滚序列（此时 proxy 可能已创建、可能已绑定）：
- *   1. 先撤已建立的 PTE（调用方已做过 unmap_anon_pages）；
- *   2. 从 VMA 表摘 interval；
- *   3. ummu_interval_teardown：unbind → destroy proxy（anon 页 exact free）→
- *      destroy interval。
- * 对「bind 还没成功」的场景，bindings 为空，teardown 只会销毁 interval，
- * 因此单独先销毁 proxy。 */
+/* mmap 的失败回滚：先出 VMA 表，再 ummu_interval_teardown
+ * （unbind → destroy proxy（anon 页 exact free）→ destroy interval）。
+ *
+ * 「bind 还没成功」也用本函数：此时 bindings 为空（ummu_bind 内部要么完整
+ * 挂链、要么整体回滚），teardown 只销毁 interval；若 proxy 已创建但未绑定，
+ * 由调用方在调本函数后单独 ummu_proxy_destroy（teardown 看不到它）。
+ * 懒分配成功后还没有任何 PTE，因此失败路径不需要撤页表。 */
 void destroy_mmap_interval(process* p, ummu_interval_t* iv)
 {
     if (iv == nullptr) return;
@@ -208,11 +154,14 @@ void destroy_mmap_interval(process* p, ummu_interval_t* iv)
  * mmap — nr=9 / class=1
  *
  * v0.0.0 只支持 MAP_PRIVATE|MAP_ANONYMOUS, fd=-1, offset=0；
- * 立即分配 npages（4K 上取整）个物理页、全部映射，返回页对齐 vbase。
+ * 返回页对齐 vbase。物理页**懒分配**：本调用只建 VA 区间 + 懒 anon proxy
+ * + 绑定 + 挂 ummu_fault_default，不分配物理页、不写 PTE；第一次触碰时由
+ * #PF handler 按页 fetch + 映射。
  *
  * 失败 = 全有或全无：
  *   · VA 先占住（vm 写锁内 alloc + insert），防并发重复分配；
- *   · proxy 建立/绑定/逐页映射任一步失败 → 撤 PTE、出表、teardown（还页）。
+ *   · ummu_init / 懒 proxy 建立 / 绑定任一步失败 → 出表、teardown、还 proxy。
+ * 绑定成功后不再有可失败的步骤，直接返回 vbase。
  *
  * 2026-12-08 拆分：参数校验 / VA 占位 / 安装三段独立，do_mmap 只做编排。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -333,43 +282,36 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
     return 0;
 }
 
-/* 物理页 + proxy + 绑定 + 逐页 PTE；任一步失败按全有或全无回滚。
- * 成功返回 vbase（>=0），失败返回负 errno。 */
+/* 懒分配安装：只建 proxy + 绑定 + 挂默认缺页 handler，不分配物理页、不写 PTE。
+ * 成功返回 vbase（>=0），失败返回负 errno（失败路径全部回滚到调用前）。 */
 int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
                      const mmap_plan& plan)
 {
     KURD_t k{};
     if (error_kurd(ummu_init(k))) {
         pr_err("[usys] mmap: ummu_init failed -> ENOMEM\n");
-        drop_interval(p, iv);
+        destroy_mmap_interval(p, iv);
         return -ENOMEM_V;
     }
-    mem_access_proxy_t* proxy = ummu_proxy_anon_create(plan.npages, k);
+    mem_access_proxy_t* proxy = ummu_proxy_anon_create_lazy(plan.npages, k);
     if (proxy == nullptr) {
         pr_warn("[usys] mmap: anon proxy alloc failed (%llu pages) -> ENOMEM\n",
                 (unsigned long long)plan.npages);
-        drop_interval(p, iv);
+        destroy_mmap_interval(p, iv);
         return -ENOMEM_V;
     }
 
     k = ummu_bind(iv, proxy, vbase, plan.bytes, k);
     if (error_kurd(k)) {
         pr_err("[usys] mmap: bind failed -> ENOMEM\n");
-        drop_interval(p, iv);              // bind 失败 = 无绑定，单独销毁 proxy
+        destroy_mmap_interval(p, iv);   // 无绑定，teardown 只销 interval
         KURD_t dk{};
-        (void)ummu_proxy_destroy(proxy, dk);
+        (void)ummu_proxy_destroy(proxy, dk);   // proxy 未被 teardown 看到
         return -ENOMEM_V;
     }
 
-    const uint64_t mapped = map_anon_pages(p->as, vbase, proxy, plan.npages, plan.prot);
-    if (mapped != plan.npages) {
-        /* 部分映射：先撤已建立 PTE，再由 teardown 还页 + 销毁 interval/proxy。 */
-        unmap_anon_pages(p->as, vbase, proxy, mapped, plan.prot);
-        destroy_mmap_interval(p, iv);
-        pr_warn("[usys] mmap: mapped %llu/%llu pages, rolled back -> ENOMEM\n",
-                (unsigned long long)mapped, (unsigned long long)plan.npages);
-        return -ENOMEM_V;
-    }
+    /* 首触由默认 handler 按页补页 + 建 PTE。 */
+    iv->fault = ummu_fault_default;
     return (int64_t)vbase;
 }
 
