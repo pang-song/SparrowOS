@@ -225,6 +225,12 @@ kernel 仓只放机制与判据（宪法 §7.8）。
 | KVM(host) | exit=7，lazy 1 | vec=16(MF) | vec=19(XM) | umem exit=7；负例 vec14 |
 | LpVice | exit=7，lazy 1（2432 B） | **vec=16(MF)** | **vec=19(XM)** | 8 核 `XGETBV=0xE7` |
 
+**附加压力测试**：`userland/0.1/apps/ufpu_stress`（LpVice P3 专用，
+BSS 内 256³ fp64、TSC 自校准 10 秒、退出码 = rounds）已落地；它把
+20ms 时钟抢占与 XSAVES/XRSTOR 的完整 ZMM 状态串成一条压力链。
+Linux 基线 vs SparrowOS 的 rounds/GFLOPS/切换次数对比见 test 仓
+`data/fpu_stress_{linux,sparrowos}_lpvice_20261209.md`（机器数据不复制到本仓）。
+
 **测试链路的两个坑（已写进提交信息）**：
 
 1. `build_image.sh` 默认优先 `var/initramfs_config.json`（本机覆盖）。
