@@ -76,20 +76,23 @@ static inline KURD_t make_kthreads_set_state_fatal()
              (unsigned long long)kurd_get_raw(kurd));
 }
 
+} // namespace
+
 // v0.0.0：用户上下文 = GPRs + iret 帧，和内核态同法保存；
 // 不碰 FPU / FS / GS / DR（0.1 libc 代再解禁）。
-static inline void kthread_save_user_frame(task* task_ptr, x64_standard_context_v2* frame)
+// 公共入口：raw #PF body → uctx（懒 #PF upcall 落地前先把用户现场落账，
+// 再由 priv_ctx iret 到 ummu_fault_entry_stub；见 Scheduler/kthread_abi.h）。
+void save_user_frame_to_uctx(task* task_ptr, x64_standard_context_v2* frame)
 {
-    if (task_ptr == nullptr || task_ptr->uctx == nullptr) {
+    if (task_ptr == nullptr || frame == nullptr || task_ptr->uctx == nullptr) {
         KURD_t fatal = make_kthreads_fatal(
             Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_COMMON_SAVE,
             Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::NULL_RUNNING_TASK);
-        panic_with_kurd(frame, fatal, (char*)"kthread_save_user_frame: null uctx");
+        panic_with_kurd(frame, fatal, (char*)"save_user_frame_to_uctx: null uctx");
     }
     task_ptr->uctx->xtd_ctx = *frame;
     task_ptr->choose = task::ctx_choose::u_ctx;
 }
-} // namespace
 void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task* task_ptr)
 {
     if (!task_ptr) {
@@ -125,7 +128,7 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
     }else{
         if((frame->core_ctx.fred.cs & 0x3)==3){
             // v0.0.0：用户帧只保存 GPRs + iret 到 uctx；不碰 FPU/FS/GS。
-            kthread_save_user_frame(task_ptr, frame);
+            save_user_frame_to_uctx(task_ptr, frame);
         }else{
             vaddr_t stack_bottom = task_ptr->priv_stack_base+(task_ptr->priv_stack_pages<<12)-64;
             vaddr_t stack_top   = task_ptr->priv_stack_base;

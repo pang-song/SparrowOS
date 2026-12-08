@@ -80,3 +80,9 @@ extern "C" {
     // （让进行中的那次调度在退栈时完成），调用方需处理“返回”分支。
     void resched(x64_standard_context_v2* frame);
 }
+// raw #PF body → uctx：把已经冻结的 ring3 现场（GPRs + iret 帧）存进
+// task->uctx，并把 choose 切到 u_ctx。懒 #PF upcall 的公共入口：
+// 唯一调用点是 raw #PF body（存现场后切 priv shadow）；
+// ummu_fault_resume_user 只做 choose=u_ctx + atomic_load，不再保存帧。
+// 前置：task 与 uctx 非空；frame 是刚刚的 #PF 现场，不是伪造帧。
+void save_user_frame_to_uctx(task* task_ptr, x64_standard_context_v2* frame);
