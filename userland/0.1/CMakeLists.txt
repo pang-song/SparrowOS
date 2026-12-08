@@ -104,3 +104,45 @@ endfunction()
 ul01_app(ufpu_nm apps/ufpu_nm/ufpu_nm.cpp)
 ul01_app(ufpu_mf apps/ufpu_mf/ufpu_mf.cpp)
 ul01_app(ufpu_xm apps/ufpu_xm/ufpu_xm.cpp)
+
+# LpVice 专用 AVX-512 烤机：公共 0.1 flags 带 -mno-avx512f（TCG/KVM 的
+# XCR0=0x7），且 INTERFACE flags 在命令行上排在 target 选项之后，直接
+# 追加 -mavx512f 会被它重新关掉。这里给这个 target 单独一套 flags。
+add_library(ul_${GEN_TAG}_avx512_flags INTERFACE)
+target_compile_options(ul_${GEN_TAG}_avx512_flags INTERFACE
+    $<$<COMPILE_LANGUAGE:CXX>:
+    -std=c++23
+    -ffreestanding -nostdlib -static
+    -fno-exceptions -fno-rtti
+    -fno-threadsafe-statics -fno-use-cxa-atexit
+    -fno-stack-protector -fno-PIC
+    -mavx512f -mavx512dq -mavx512vl -mprefer-vector-width=512
+    -fno-asynchronous-unwind-tables -fno-unwind-tables
+    -Wall -Wextra
+    -O3
+    >)
+target_include_directories(ul_${GEN_TAG}_avx512_flags INTERFACE
+    ${UL_00_DIR}/include
+    ${SPARROW_REPO_ROOT}/src/include)
+
+function(ul01_app_avx512 name src)
+    set(_tgt ul_${GEN_TAG}_${name})
+    add_executable(${_tgt} ${src} $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>)
+    target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_avx512_flags gcc)
+    target_link_options(${_tgt} PRIVATE
+        -nostdlib -static -no-pie
+        -Wl,--build-id=none
+        -Wl,-z,max-page-size=0x1000
+        -Wl,-z,noseparate-code
+        -T${UL_00_DIR}/link/user_relaxed.ld)
+    set_target_properties(${_tgt} PROPERTIES
+        OUTPUT_NAME ${name}
+        RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
+        LINK_DEPENDS ${UL_00_DIR}/link/user_relaxed.ld)
+    add_custom_command(TARGET ${_tgt} POST_BUILD
+        COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
+                $<TARGET_FILE:${_tgt}>
+        COMMENT "strict ELF ABI check: ${name}")
+endfunction()
+
+ul01_app_avx512(ufpu_stress apps/ufpu_stress/ufpu_stress.cpp)

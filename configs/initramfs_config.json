@@ -219,6 +219,10 @@
     {
       "dest_path": "/scripts/fpu_0_1_0_xm.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/fpu_0_1_0_xm.txt"
+    },
+    {
+      "dest_path": "/tests/ufpu_stress",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_stress"
     }
   ]
 }
