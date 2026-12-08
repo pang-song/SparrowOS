@@ -223,6 +223,31 @@ KURD_t process_map_segments(process* p, const load_seg* segs, uint32_t nload,
             return lk;
         }
     }
+
+    /* ── 设定 brk 起点（ummu_proxy_binding_draft.md §15.3）──
+     * start_brk = align_up(整页映射后最高的 PT_LOAD 末尾)，终生不变；
+     * 初始不建 heap interval，brk(0) 直接返回这个值。
+     *
+     * 用与 map_one_segment 相同的页对齐公式（delta 吸收 + pages*4K），
+     * 而不是原始 p_vaddr+p_memsz：heap 必须从「VMA 实际映射上界」开始，
+     * 否则会和段尾不足一页的 anon 边界页重叠。 */
+    uint64_t max_vend = 0;
+    for (uint32_t i = 0; i < nload; ++i) {
+        const uint64_t delta = segs[i].vaddr & PAGE_MASK_4K;
+        const uint64_t pages = (delta + segs[i].memsz + PAGE_MASK_4K) >> 12;
+        const uint64_t vend  = (segs[i].vaddr - delta) + pages * PAGE_SIZE_4K;
+        if (vend > max_vend) max_vend = vend;
+    }
+    if (max_vend == 0) {
+        /* 无 PT_LOAD 的极端镜像：退到用户 VA 窗底部，至少让 brk 有一个合法基址。 */
+        max_vend = USER_VA_ARENA_BOTTOM;
+    }
+    p->start_brk = (max_vend + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    p->brk       = p->start_brk;
+
+    pr_info("[uproc] brk start=0x%llx (max PT_LOAD vend=0x%llx)\n",
+            static_cast<unsigned long long>(p->start_brk),
+            static_cast<unsigned long long>(max_vend));
     return uproc::ok(uproc::ev::VMA);
 }
 
@@ -243,23 +268,29 @@ KURD_t process_map_stack(process* p, uint64_t* stack_top)
     uint64_t vbase = 0;
     ummu_interval_t* iv = nullptr;
 
-    /* alloc 与 insert 必须在同一 vm 写临界区（alloc 不自带锁）。 */
+    /* ── 栈放在用户 VA 窗口顶部（0.0.2 起）──
+     * 原因：brk 从 PT_LOAD 末尾（start_brk）向上长，而 alloc_available_space 也
+     * 只向上吞；若栈仍按「最高 interval 之后」分配，就会正好压在 start_brk 上，
+     * brk 首次跨页增长立即撞栈。把 8 MiB 栈固定到窗口顶端，低地址留给 brk /
+     * mmap 的空洞分配，两者互不干扰（mmap 从窗口底部重扫时落到 PT_LOAD 之下）。
+     * 栈自身仍是懒分配，VA 落点对用户不可见（ustack 只认「当前 RSP 往下」）。 */
+    vbase = USER_VA_ARENA_TOP - USER_STACK_SZ;
+
+    /* insert 仍是「建 interval + 插入」同一临界区（alloc 不自带锁的旧约束在这里
+     * 退化为固定地址，但保持同样的一次性插入语义）。 */
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
-        vbase = p->vm->alloc_available_space(USER_STACK_SZ, PAGE_SIZE_4K);
-        if (vbase != 0) {
-            iv = ummu_interval_create(vbase, USER_STACK_PGS, prot, k);
-            if (iv != nullptr) {
-                iv->owner_slot = p->vm;
-                if (!p->vm->insert_interval(*iv)) {
-                    (void)ummu_interval_destroy(iv, k);
-                    iv = nullptr;
-                }
+        iv = ummu_interval_create(vbase, USER_STACK_PGS, prot, k);
+        if (iv != nullptr) {
+            iv->owner_slot = p->vm;
+            if (!p->vm->insert_interval(*iv)) {
+                (void)ummu_interval_destroy(iv, k);
+                iv = nullptr;
             }
         }
     }
-    if (vbase == 0 || iv == nullptr) {
-        pr_err("[uproc] stack: no VA hole for 8 MiB\n");
+    if (iv == nullptr) {
+        pr_err("[uproc] stack: fixed-top interval create/insert failed\n");
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
     }
 

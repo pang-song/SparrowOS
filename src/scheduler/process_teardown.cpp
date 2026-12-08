@@ -62,8 +62,16 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
             const in_window_chunk& c = *cit;
             if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) continue;
 
+            /* binding 是 proxy 的子窗口 [proxy_off, proxy_off+bytes)；
+             * 只处理落在本窗口内的 chunk，且 VA = vbase + (off - proxy_off)。
+             * （旧公式把 proxy_off 加到 vbase 上，proxy_off 非零的 split
+             *  interval 会算错 VPN，导致 disable 失败。见 bind 子窗口 §4.3。） */
+            if (c.in_window_off < node->proxy_off) continue;
+            const uint64_t rel = c.in_window_off - node->proxy_off;
+            if (rel >= node->bytes) continue;
+
             vm_interval di{};
-            di.vpn    = (node->vbase + node->proxy_off + c.in_window_off) >> 12;
+            di.vpn    = (node->vbase + rel) >> 12;
             di.ppn    = c.real_address >> 12;
             di.npages = 1;
             di.access = iv->prot;

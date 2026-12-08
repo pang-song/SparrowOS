@@ -59,6 +59,14 @@ struct process {
     vaddr_t  stack_vbase   = 0;       // 栈区间硬下限；[stack_vbase, stack_vbase + 8 MiB)
     uint64_t stack_pages   = 0;       // 栈区间上限页数（2048），不是已驻留页数
 
+    // ── brk / heap（0.0.2）──
+    //   start_brk = align_up(max(PT_LOAD vend))，由加载器设定、终生不变；
+    //   brk       = 用户可见的精确 break（可非页对齐），heap VMA 的 vend 是
+    //               align_up(brk)。初始不建 heap interval/proxy，首次跨页增长
+    //               时才创建（见 ummu_proxy_binding_draft.md §15）。
+    uint64_t start_brk = 0;
+    uint64_t brk       = 0;
+
     // ── 退出 / 终止 ──
     uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
     termination_record_t termination; // 权威原因：exited / fault + 现场

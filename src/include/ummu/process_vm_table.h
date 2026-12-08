@@ -50,6 +50,11 @@ public:
     /* 区间查找：首个 vbase > vaddr 的前驱 + 范围判定（区间树不是精确键树）。 */
     ummu_interval_t* find_by_vaddr(uint64_t vaddr);
 
+    /* 首个 vbase >= vaddr 的 interval；不要求 vaddr 落入区间。
+     * 供「跨空洞向上扫描」（部分 munmap / brk 收缩）使用：find_by_vaddr 在
+     * 空洞里返回 nullptr，无法继续向右走，必须靠本函数跳到下一个区间。 */
+    ummu_interval_t* find_first_at_or_after(uint64_t vaddr);
+
     /* 插入 interval（树存指针）：拒绝 [vbase, vend) 与既有区间重叠 / 等键。 */
     bool insert_interval(ummu_interval_t& iv);
 
@@ -101,6 +106,18 @@ inline ummu_interval_t* process_vm_table::find_by_vaddr(uint64_t vaddr)
     if (cand && vaddr >= cand->vbase && vaddr < cand->vend)
         return cand;
     return nullptr;
+}
+
+inline ummu_interval_t* process_vm_table::find_first_at_or_after(uint64_t vaddr)
+{
+    if (intervals.empty()) return nullptr;
+
+    /* cmp(cur) = cur->vbase >= vaddr ? 1 : -1：upper_bound_by 给首个「判定为 1」
+     * 的节点，即首个 vbase >= vaddr。没有则返回 end()。 */
+    auto ge = intervals.upper_bound_by([vaddr](ummu_interval_t* const& cur) -> int {
+        return cur->vbase >= vaddr ? 1 : -1;
+    });
+    return (ge == intervals.end()) ? nullptr : *ge;
 }
 
 inline bool process_vm_table::insert_interval(ummu_interval_t& iv)

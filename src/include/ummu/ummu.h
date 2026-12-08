@@ -161,6 +161,19 @@ void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy);
  * 调用方必须先撤掉该 interval 的 PTE；本函数不碰页表。 */
 KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd);
 
+/* 拆一段 interval，并对「因仍被别的 interval 绑定而存活」的共享 proxy 立刻
+ * 做空洞清扫（ummu_proxy_sweep_holes），把本次 unbind 产生的孤儿页释放。
+ *
+ * 为什么需要单独一个入口：ummu_interval_teardown 是进程收尸用的整体销毁，
+ * 共享 proxy 的孤儿页由最后持有者的 teardown 顺带处理；而部分 munmap / brk
+ * 收缩删掉的只是 proxy 的一个子窗口，proxy 本身还活着，必须在解绑后立即
+ * sweep（草案 §6 / §7.5），否则孤儿页要等到进程退出才回收。
+ *
+ * 存活判定在 unbind 之前做快照：统计本 interval 内每个 proxy 的绑定节点数，
+ * 若 proxy->refcount > 该数，则解绑后它仍有外部引用、不会在 unbind 内被释放，
+ * 可安全 sweep。调用方必须先撤掉该 interval 的 PTE，并持 vm 写锁。 */
+KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd);
+
 /* ════════════════════════════════════════════════════════════════════════
  * 设计约束 / 待拍板（与 git log 同步，不在此复述完整推理）
  *

@@ -91,43 +91,77 @@ uint32_t proxy_read_chunks(mem_access_proxy_t* proxy, uint64_t start_idx,
     return n;
 }
 
-/* 撤掉 [base, base+npages*4K) 的逐页 PTE（munmap 用）。
- * anon proxy 改为懒分配后，没被触碰过的页根本没有 chunk（也没建 PTE），
- * 所以按 resident chunk 遍历即覆盖全部已建立映射。
- * 失败只告警、继续：不能因为一页清表失败而把整个 interval 的元数据留在
- * 半拆状态（teardown 仍会释放物理页与 interval）。 */
-void unmap_anon_pages(AddressSpace* as, vaddr_t base,
-                      mem_access_proxy_t* proxy, uint64_t npages,
-                      pgaccess prot)
+/* 用户默认 RW 页属性（heap 段）：用户页、可读写、不可执行、非 global、WB。 */
+pgaccess user_rw_pgaccess()
 {
-    uint64_t done = 0;
-    while (done < npages) {
-        uint64_t remain = npages - done;
-        uint32_t want = (remain > (uint64_t)CHUNK_BATCH) ? CHUNK_BATCH
-                                                         : (uint32_t)remain;
-        in_window_chunk batch[CHUNK_BATCH];
-        uint32_t n = proxy_read_chunks(proxy, done, want, batch);
-        if (n == 0) break;
+    pgaccess a{};
+    a.is_kernel      = 0;
+    a.is_writeable   = 1;
+    a.is_readable    = 1;
+    a.is_executable  = 0;
+    a.is_global      = 0;
+    a.cache_strategy = WB;
+    return a;
+}
 
-        for (uint32_t i = 0; i < n; ++i) {
-            vaddr_t va = base + batch[i].in_window_off;
-            vm_interval mi{};
-            mi.vpn    = va >> 12;
-            mi.ppn    = batch[i].real_address >> 12;
-            mi.npages = 1;
-            mi.access = prot;
+/* 撤掉 interval 内落在 [from, to) 的逐页 PTE（部分 munmap / brk 收缩用）。
+ *
+ * anon proxy 改为懒分配后，未触碰的页没有 chunk、也没建 PTE，按 resident chunk
+ * 遍历即覆盖全部已建立映射。
+ *
+ * 关键点：binding 可能有非零 proxy_off（split 把子窗口切出来，见草案 §4.3），
+ * 所以 VA 不能直接拿 binding.vbase + chunk.in_window_off 算，必须先把窗口偏移
+ * 减去 proxy_off，再叠到 binding 的虚拟基址上。
+ *
+ * 失败只告警、继续：不能因为一页清表失败而把整个 interval 的元数据留在半拆
+ * 状态（teardown 仍会释放物理页与 interval）。 */
+void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
+                         uint64_t from, uint64_t to)
+{
+    if (as == nullptr || iv == nullptr) return;
 
-            KURD_t k{};
-            k = as->disable_low_half_vm_interval(mi);
-            if (error_kurd(k)) {
-                pr_warn("[usys] munmap: disable PTE failed va=%llx ppn=%llx\n",
-                        (unsigned long long)va,
-                        (unsigned long long)(mi.ppn));
-                continue;
+    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+        mem_access_proxy_t* proxy = it->proxy;
+        if (proxy == nullptr) continue;
+        if ((proxy->flags & UMMU_PROXY_ANON) == 0) continue;   /* file 背衬不走本路径 */
+
+        uint64_t done_idx = 0;
+        for (;;) {
+            in_window_chunk batch[CHUNK_BATCH];
+            const uint32_t n = proxy_read_chunks(proxy, done_idx, CHUNK_BATCH, batch);
+            if (n == 0) break;
+
+            for (uint32_t i = 0; i < n; ++i) {
+                if (batch[i].state != UMMU_CHUNK_RESIDENT ||
+                    batch[i].real_address == 0) {
+                    continue;
+                }
+                const uint64_t off = batch[i].in_window_off;
+                if (off < it->proxy_off) continue;         /* 属于别的子窗口 */
+                const uint64_t rel = off - it->proxy_off;
+                if (rel >= it->bytes) continue;
+
+                const vaddr_t va = static_cast<vaddr_t>(it->vbase + rel);
+                if (va < from || va >= to) continue;
+
+                vm_interval mi{};
+                mi.vpn    = va >> 12;
+                mi.ppn    = batch[i].real_address >> 12;
+                mi.npages = 1;
+                mi.access = iv->prot;
+
+                KURD_t k{};
+                k = as->disable_low_half_vm_interval(mi);
+                if (error_kurd(k)) {
+                    pr_warn("[usys] unmap: disable PTE failed va=%llx ppn=%llx\n",
+                            (unsigned long long)va,
+                            (unsigned long long)(mi.ppn));
+                    continue;
+                }
+                user_tlb_invlpg(va);
             }
-            user_tlb_invlpg(va);
+            done_idx += n;
         }
-        done += n;
     }
 }
 
@@ -351,12 +385,186 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * munmap — nr=11 / class=1
+ * mprotect — nr=10 / class=1（0.0.2）
  *
- * v0.0.0 只接受「一次 mmap 的完整范围」（addr == iv->vbase 且
- * length == iv->vend - vbase）；部分 unmap 是版本限制，返回 -EINVAL。
- * 顺序：出 VMA 表 → 撤 PTE + invlpg → teardown（unbind / 还 anon 页 / 销 interval）。
+ * 参数：rdi=addr、rsi=len、rdx=prot（只取 R/W/X 三位，允许 W+X）。
+ *
+ * 语义（ummu_proxy_binding_draft.md §5）：
+ *   · addr 必须页对齐 → 否则 -EINVAL；len 向上取整，len==0 → 0；
+ *   · [addr, addr+len) 必须被 VMA 完全覆盖，任一页没有 VMA → 整笔 -ENOMEM；
+ *   · 0.0.2 只支持 anon 背衬：范围触及 UMMU_PROXY_FILE binding → 整笔 -EINVAL；
+ *   · 先整段校验（覆盖性 + 背衬类型），再动元数据——绝不半做。
+ *
+ * 实现：一个 interval 一个 prot（I9），所以对每个相交 interval 用
+ * ummu_interval_split 在范围端点切分，只改中间段的 prot；切分不改变 rmap
+ * 覆盖集合 C，不产生/消除空洞。已驻留 PTE 由 protect_low_half_range 原位
+ * 改权限位；未驻留页将来 #PF 直接用新的 interval->prot 建 PTE。
+ *
+ * 锁：元数据全程持 p->vm 写锁（split 会在锁内 new interval，属 §3.4.1 受控
+ * 例外）；PTE 刷新必须等放掉 vm 锁后再调 AddressSpace（AS.lock 是叶锁，
+ * 不得与 vm 锁嵌套，见 LockDiscipline）。
  * ════════════════════════════════════════════════════════════════════════ */
+
+/* 一次 mprotect 最多切出多少段需要刷新的子区间。超过则整笔 -ENOMEM（在改任何
+ * 元数据之前判定），避免固定数组溢出后「只刷了一半」。 */
+constexpr uint32_t MAX_PROTECT_RANGES = 32;
+
+struct protect_range {
+    uint64_t vpn;
+    uint64_t npages;
+    pgaccess prot;
+};
+
+int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t addr = frame->rdi;
+    const uint64_t length = frame->rsi;
+    const uint64_t prot_bits = frame->rdx &
+        (USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC);
+
+    if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
+        pr_err("[usys] mprotect: process has no vm/as\n");
+        return -EINVAL_V;
+    }
+    if ((addr & PAGE_MASK_4K) != 0) {
+        pr_warn("[usys] mprotect: unaligned addr=0x%llx -> EINVAL\n",
+                (unsigned long long)addr);
+        return -EINVAL_V;
+    }
+    if (length == 0) return 0;                       /* no-op */
+
+    if (length > UINT64_MAX - PAGE_MASK_4K) {
+        pr_warn("[usys] mprotect: len overflow -> ENOMEM\n");
+        return -ENOMEM_V;
+    }
+    const uint64_t bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr) {
+        pr_warn("[usys] mprotect: range crosses user half -> ENOMEM\n");
+        return -ENOMEM_V;
+    }
+    const uint64_t end = addr + bytes;
+    const pgaccess newprot = prot_to_pgaccess(prot_bits);
+
+    protect_range out[MAX_PROTECT_RANGES];
+    uint32_t nout = 0;
+
+    {
+        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
+
+        /* ── 第一遍：整段覆盖性 + 背衬类型校验（不碰元数据）── */
+        uint64_t cur = addr;
+        uint32_t seg_count = 0;
+        while (cur < end) {
+            ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
+            if (iv == nullptr) {
+                pr_warn("[usys] mprotect: hole at 0x%llx -> ENOMEM\n",
+                        (unsigned long long)cur);
+                return -ENOMEM_V;
+            }
+            const uint64_t mend = (iv->vend < end) ? iv->vend : end;
+
+            for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+                if (it->vbase >= mend) break;
+                if (it->vbase + it->bytes <= cur) continue;
+                if (it->proxy != nullptr &&
+                    (it->proxy->flags & UMMU_PROXY_FILE) != 0) {
+                    pr_warn("[usys] mprotect: file-backed range at 0x%llx -> EINVAL\n",
+                            (unsigned long long)cur);
+                    return -EINVAL_V;
+                }
+            }
+
+            ++seg_count;
+            if (seg_count > MAX_PROTECT_RANGES) {
+                pr_warn("[usys] mprotect: too many VMA segments (>%u) -> ENOMEM\n",
+                        (unsigned)MAX_PROTECT_RANGES);
+                return -ENOMEM_V;
+            }
+            cur = mend;
+        }
+
+        /* ── 第二遍：切分 + 改 prot + 收集刷新区间 ── */
+        cur = addr;
+        while (cur < end) {
+            ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
+            /* 第一遍已保证非空；这里重查是因为前面的 split 已经改了树。 */
+            if (iv == nullptr) return -ENOMEM_V;
+            const uint64_t mend = (iv->vend < end) ? iv->vend : end;
+
+            ummu_interval_t* mid = iv;
+            if (mid->vbase < cur) {
+                KURD_t k{};
+                ummu_interval_t* right = ummu_interval_split(mid, cur, k);
+                if (right == nullptr) {
+                    pr_err("[usys] mprotect: split@0x%llx failed -> ENOMEM\n",
+                           (unsigned long long)cur);
+                    return -ENOMEM_V;
+                }
+                mid = right;
+            }
+            if (mid->vend > mend) {
+                KURD_t k{};
+                ummu_interval_t* right = ummu_interval_split(mid, mend, k);
+                if (right == nullptr) {
+                    pr_err("[usys] mprotect: split@0x%llx failed -> ENOMEM\n",
+                           (unsigned long long)mend);
+                    return -ENOMEM_V;
+                }
+                /* mid 保持 [cur, mend)，right 是 [mend, ...)。 */
+            }
+            mid->prot = newprot;
+
+            out[nout].vpn    = cur >> 12;
+            out[nout].npages = (mend - cur) >> 12;
+            out[nout].prot   = newprot;
+            ++nout;
+            cur = mend;
+        }
+    }
+
+    /* ── PTE 刷新：放掉 vm 锁之后逐段调 AddressSpace（AS 叶锁，不嵌套）── */
+    for (uint32_t i = 0; i < nout; ++i) {
+        KURD_t k = p->as->protect_low_half_range(out[i].vpn, out[i].npages,
+                                                 out[i].prot);
+        if (error_kurd(k)) {
+            /* 元数据已是新 prot；这里只影响「已驻留页的即时权限」，未驻留页
+             * 将来 #PF 会用新 prot。大页命中的话这里会失败，0.0.2 的懒分配
+             * 全是 4K 页，正常不会走到。 */
+            pr_err("[usys] mprotect: protect_low_half_range failed "
+                   "vpn=0x%llx npages=%llu\n",
+                   (unsigned long long)out[i].vpn,
+                   (unsigned long long)out[i].npages);
+        }
+    }
+
+    pr_info("[usys] mprotect addr=0x%llx len=%llu prot=0x%llx segs=%u -> 0\n",
+            (unsigned long long)addr, (unsigned long long)length,
+            (unsigned long long)prot_bits, (unsigned)nout);
+    return 0;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * munmap — nr=11 / class=1（0.0.2 支持部分 unmap）
+ *
+ * 参数：rdi=addr、rsi=len；addr 页对齐，len 向上取整，len==0 → 0。
+ *
+ * 语义（草案 §6）：
+ *   · 支持在区间中间挖洞：对每个相交 interval，用 ummu_interval_split 切出
+ *     待删区间 D；
+ *   · 未映射的洞不报错（Linux 语义），跳过即可；
+ *   · 0.0.2 只看 anon 背衬：待删范围触及 UMMU_PROXY_FILE binding → 整笔 -EINVAL。
+ *
+ * 顺序（禁止颠倒，否则留下指向已释放物理页的 PTE）：
+ *   ① 撤 D 的 PTE + invlpg（锁外，AS 叶锁）
+ *   ② erase D + unbind + 对仍存活的共享 proxy sweep + destroy D（vm 写锁）
+ *
+ * 锁：split / erase / unbind 在 vm 写锁内；PTE 撤除必须在放掉 vm 锁之后做，
+ * 两段式（LockDiscipline：AS.lock 是叶锁，不得与 vm.lock 嵌套）。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+/* 一次 munmap 最多切出多少个待删区间。超过则整笔 -ENOMEM（改元数据之前判定）。 */
+constexpr uint32_t MAX_MUNMAP_RANGES = 32;
+
 int64_t do_munmap(process* p, x64_standard_context_v2* frame)
 {
     const uint64_t addr   = frame->rdi;
@@ -366,56 +574,356 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
         pr_err("[usys] munmap: process has no vm/as\n");
         return -EINVAL_V;
     }
-    if ((addr & PAGE_MASK_4K) || length == 0) {
-        pr_warn("[usys] munmap: bad addr=0x%llx len=%llu -> EINVAL\n",
-                (unsigned long long)addr, (unsigned long long)length);
+    if ((addr & PAGE_MASK_4K) != 0) {
+        pr_warn("[usys] munmap: unaligned addr=0x%llx -> EINVAL\n",
+                (unsigned long long)addr);
         return -EINVAL_V;
     }
-    if (addr >= USER_VA_ARENA_TOP || length > USER_VA_ARENA_TOP - addr) {
+    if (length == 0) return 0;                       /* no-op */
+    if (length > UINT64_MAX - PAGE_MASK_4K) {
+        pr_warn("[usys] munmap: len overflow -> ENOMEM\n");
+        return -ENOMEM_V;
+    }
+    const uint64_t bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr) {
         pr_warn("[usys] munmap: range crosses user half -> EINVAL\n");
         return -EINVAL_V;
     }
+    const uint64_t end = addr + bytes;
 
-    /* ── 1. 在 vm 写锁内定位并摘下 interval（整段校验）── */
-    ummu_interval_t* iv = nullptr;
+    ummu_interval_t* doomed[MAX_MUNMAP_RANGES];
+    uint32_t ndoomed = 0;
+
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
-        iv = p->vm->find_by_vaddr(addr);
-        if (iv == nullptr || iv->vbase != addr ||
-            length != iv->vend - iv->vbase) {
-            iv = nullptr;
-        } else if (!p->vm->erase_interval(*iv)) {
-            iv = nullptr;
+
+        /* ── 第一遍：校验待删范围的背衬类型（FILE → 整笔 -EINVAL）──
+         * 空洞跳过；先全量校验，避免「前几段已删、后面才 -EINVAL」的半做。 */
+        uint64_t cur = addr;
+        uint32_t seg_count = 0;
+        while (cur < end) {
+            ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
+            if (iv == nullptr) {
+                ummu_interval_t* next = p->vm->find_first_at_or_after(cur);
+                if (next == nullptr || next->vbase >= end) break;
+                cur = next->vbase;                   /* 跨过空洞 */
+                continue;
+            }
+            const uint64_t dend = (iv->vend < end) ? iv->vend : end;
+
+            for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+                if (it->vbase >= dend) break;
+                if (it->vbase + it->bytes <= cur) continue;
+                if (it->proxy != nullptr &&
+                    (it->proxy->flags & UMMU_PROXY_FILE) != 0) {
+                    pr_warn("[usys] munmap: file-backed range at 0x%llx -> EINVAL\n",
+                            (unsigned long long)cur);
+                    return -EINVAL_V;
+                }
+            }
+
+            ++seg_count;
+            if (seg_count > MAX_MUNMAP_RANGES) {
+                pr_warn("[usys] munmap: too many VMA segments (>%u) -> ENOMEM\n",
+                        (unsigned)MAX_MUNMAP_RANGES);
+                return -ENOMEM_V;
+            }
+            cur = dend;
+        }
+
+        /* ── 第二遍：切分并收集 D ──
+         * D 保留在树里，等 PTE 撤完再出表；单用户线程 0.0.x 不会有人并发访问。 */
+        cur = addr;
+        while (cur < end) {
+            ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
+            if (iv == nullptr) {
+                ummu_interval_t* next = p->vm->find_first_at_or_after(cur);
+                if (next == nullptr || next->vbase >= end) break;
+                cur = next->vbase;
+                continue;
+            }
+            const uint64_t dend = (iv->vend < end) ? iv->vend : end;
+
+            ummu_interval_t* mid = iv;
+            if (mid->vbase < cur) {
+                KURD_t k{};
+                ummu_interval_t* right = ummu_interval_split(mid, cur, k);
+                if (right == nullptr) {
+                    pr_err("[usys] munmap: split@0x%llx failed -> ENOMEM\n",
+                           (unsigned long long)cur);
+                    return -ENOMEM_V;
+                }
+                mid = right;
+            }
+            if (mid->vend > dend) {
+                KURD_t k{};
+                ummu_interval_t* right = ummu_interval_split(mid, dend, k);
+                if (right == nullptr) {
+                    pr_err("[usys] munmap: split@0x%llx failed -> ENOMEM\n",
+                           (unsigned long long)dend);
+                    return -ENOMEM_V;
+                }
+            }
+            doomed[ndoomed++] = mid;
+            cur = dend;
         }
     }
-    if (iv == nullptr) {
-        pr_warn("[usys] munmap addr=0x%llx len=%llu -> EINVAL (no exact VMA)\n",
-                (unsigned long long)addr, (unsigned long long)length);
-        return -EINVAL_V;
+
+    /* ── ① 撤 PTE（放掉 vm 锁；AS 叶锁）── */
+    for (uint32_t i = 0; i < ndoomed; ++i) {
+        unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
     }
 
-    /* ── 2. 撤 PTE（按每个绑定的 anon proxy 的 chunk 走）──
-     * v0.0.0 的 mmap interval 只有一个 anon proxy 绑定在 iv->vbase；
-     * 仍按 node->vbase + chunk.in_window_off 计算 VA，兼容未来多绑定。 */
-    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-        mem_access_proxy_t* proxy = it->proxy;
-        if (proxy == nullptr) continue;
-        if ((proxy->flags & UMMU_PROXY_ANON) == 0) continue;   // 文件页暂不在本路径
-        const uint64_t pages = proxy->window_size >> 12;
-        unmap_anon_pages(p->as, (vaddr_t)it->vbase, proxy, pages, iv->prot);
+    /* ── ② 元数据：出表 → unbind → 存活 proxy sweep → destroy D ── */
+    {
+        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
+        for (uint32_t i = 0; i < ndoomed; ++i) {
+            (void)p->vm->erase_interval(*doomed[i]);
+            KURD_t k{};
+            if (error_kurd(ummu_interval_teardown_sweep(doomed[i], k))) {
+                pr_err("[usys] munmap: teardown_sweep failed\n");
+            }
+        }
     }
 
-    /* ── 3. 拆元数据：unbind → destroy proxy（anon 页 exact free）→ destroy interval ── */
-    KURD_t k{};
-    if (error_kurd(ummu_interval_teardown(iv, k))) {
-        pr_err("[usys] munmap: interval teardown failed\n");
-        return -EINVAL_V;
-    }
-
-    pr_info("[usys] munmap addr=0x%llx len=%llu pages=%llu -> 0\n",
+    pr_info("[usys] munmap addr=0x%llx len=%llu pages=%llu segs=%u -> 0\n",
             (unsigned long long)addr, (unsigned long long)length,
-            (unsigned long long)(length >> 12));
+            (unsigned long long)(bytes >> 12), (unsigned)ndoomed);
     return 0;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * brk — nr=12 / class=1（0.0.2）
+ *
+ * 参数：rdi=addr（新的绝对 program break；0 = 查询）。返回新 brk / -errno。
+ *
+ * 三层窗口（草案 §15）：用户可见 process.brk 精确到字节；heap VMA 的 vend 与
+ * 顶 binding.bytes 按页对齐；懒 anon proxy 的 window_size 一次到顶、永不改。
+ *
+ * 增长：
+ *   · 页内增长（align_up 不变）只改 process.brk；
+ *   · 顶段存在且 prot 是默认 RW → 原地扩 vend 与该段顶部 binding.bytes；
+ *   · 否则（堆空 / 顶段被 mprotect 改过权限）→ 在 [old_vend, need_vend)
+ *     新建 RW interval + 新懒 proxy（window_size = TOP - old_vend）；
+ *   · 不建任何 PTE：首次访问才 #PF → fetch_page。
+ *
+ * 收缩：
+ *   · 先撤 [need_vend, old_vend) 的 PTE，再改/删 VMA 与 binding，最后对存活
+ *     proxy sweep 释放孤儿页；缩回 start_brk 后堆为空，再增长按新建路径重建，
+ *     旧内容不保留（Linux shrink 语义）。
+ *
+ * 锁：元数据在 vm 写锁内；PTE 撤除在放锁后做（两段式）。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_vend)
+{
+    KURD_t k{};
+    {
+        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
+
+        /* 与后邻 VMA 冲突？[old_vend, need_vend) 里只要有一页落在别的 interval
+         * 上就 -ENOMEM。
+         *   · find_by_vaddr(old_vend)：抓「起点 < old_vend、跨过 old_vend」的
+         *     interval，以及恰好从 old_vend 起始的相邻段；
+         *   · find_first_at_or_after(old_vend) 的 vbase < need_vend：抓起点落在
+         *     增长窗口内部、且不与 need_vend-1 同页的 interval（只探测末端会漏）。
+         * 单点探测 find_by_vaddr(need_vend-1) 不足以覆盖中间空洞后的区间。 */
+        if (p->vm->find_by_vaddr(old_vend) != nullptr) {
+            pr_warn("[usys] brk: grow to 0x%llx hits VMA at old_vend -> ENOMEM\n",
+                    (unsigned long long)need_vend);
+            return -ENOMEM_V;
+        }
+        {
+            ummu_interval_t* next = p->vm->find_first_at_or_after(old_vend);
+            if (next != nullptr && next->vbase < need_vend) {
+                pr_warn("[usys] brk: grow to 0x%llx overlaps VMA at 0x%llx -> ENOMEM\n",
+                        (unsigned long long)need_vend,
+                        (unsigned long long)next->vbase);
+                return -ENOMEM_V;
+            }
+        }
+
+        /* 找当前 heap 顶段：old_brk-1 所在的 interval，且其 vend 必须等于
+         * 当前页对齐上界、且起点不低于 start_brk（防止误认别的映射）。 */
+        ummu_interval_t* top = nullptr;
+        if (old_vend > p->start_brk) {
+            top = p->vm->find_by_vaddr(old_vend - 1);
+            if (top != nullptr &&
+                (top->vend != old_vend || top->vbase < p->start_brk)) {
+                top = nullptr;
+            }
+        }
+
+        bool extended = false;
+        if (top != nullptr) {
+            const bool heap_rw = (top->prot.is_writeable != 0) &&
+                                 (top->prot.is_readable != 0) &&
+                                 (top->prot.is_executable == 0);
+            if (heap_rw) {
+                proxy_node_t* b = top->find_binding(old_vend - 1);
+                if (b != nullptr && b->proxy != nullptr) {
+                    const uint64_t newbytes = need_vend - b->vbase;
+                    if (b->proxy_off <= b->proxy->window_size &&
+                        newbytes <= b->proxy->window_size - b->proxy_off) {
+                        top->vend = need_vend;      /* H2 */
+                        b->bytes  = newbytes;       /* H3 */
+                        extended  = true;
+                    }
+                }
+            }
+        }
+
+        if (!extended) {
+            /* 堆空 / 顶段非 RW：新建一段 RW，并给它一个新的懒 anon proxy。
+             * 不复用旧 proxy 的窗口（任务口径：window_size = TOP - old_vend，
+             * proxy_off = 0），旧窗口留给旧段继续持有。 */
+            const uint64_t span = need_vend - old_vend;
+            ummu_interval_t* niv = ummu_interval_create(
+                old_vend, span >> 12, user_rw_pgaccess(), k);
+            if (niv == nullptr) {
+                pr_err("[usys] brk: interval_create failed -> ENOMEM\n");
+                return -ENOMEM_V;
+            }
+            niv->owner_slot = p->vm;
+            if (!p->vm->insert_interval(*niv)) {
+                KURD_t dk{};
+                (void)ummu_interval_destroy(niv, dk);
+                pr_err("[usys] brk: interval insert failed -> ENOMEM\n");
+                return -ENOMEM_V;
+            }
+
+            const uint64_t win = USER_VA_ARENA_TOP - old_vend;
+            mem_access_proxy_t* proxy =
+                ummu_proxy_anon_create_lazy(win >> 12, k);
+            if (proxy == nullptr) {
+                (void)p->vm->erase_interval(*niv);
+                KURD_t dk{};
+                (void)ummu_interval_destroy(niv, dk);
+                pr_err("[usys] brk: anon proxy create failed -> ENOMEM\n");
+                return -ENOMEM_V;
+            }
+            if (error_kurd(ummu_bind(niv, proxy, old_vend, span, 0, k))) {
+                KURD_t dk{};
+                (void)ummu_proxy_put(proxy, dk);
+                (void)p->vm->erase_interval(*niv);
+                (void)ummu_interval_destroy(niv, dk);
+                pr_err("[usys] brk: bind failed -> ENOMEM\n");
+                return -ENOMEM_V;
+            }
+            /* bind 成功：绑定引用已在 ummu_bind 内 +1，放弃创建引用。 */
+            {
+                KURD_t dk{};
+                (void)ummu_proxy_put(proxy, dk);
+            }
+            niv->fault = ummu_fault_default;
+        }
+
+        p->brk = addr;
+    }
+
+    pr_info("[usys] brk grow old_vend=0x%llx need=0x%llx brk=0x%llx -> 0\n",
+            (unsigned long long)old_vend, (unsigned long long)need_vend,
+            (unsigned long long)addr);
+    return (int64_t)addr;
+}
+
+int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_vend)
+{
+    ummu_interval_t* doomed[MAX_MUNMAP_RANGES];
+    uint32_t ndoomed = 0;
+
+    {
+        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
+
+        /* 从 need_vend 向上收集 [need_vend, old_vend) 内的 interval。
+         * need_vend 可能落在某个 interval 中间（mprotect 切出的顶段）→ 先切开；
+         * 若某 interval 越过 old_vend（防御，正常 heap 顶段止于 old_vend）→
+         * 在 old_vend 处切开，只删逻辑上属于堆的部分。 */
+        uint64_t cur = need_vend;
+        while (cur < old_vend) {
+            ummu_interval_t* iv = p->vm->find_first_at_or_after(cur);
+            if (iv == nullptr || iv->vbase >= old_vend) break;
+
+            if (iv->vbase < need_vend) {
+                KURD_t k{};
+                ummu_interval_t* right = ummu_interval_split(iv, need_vend, k);
+                if (right == nullptr) {
+                    pr_err("[usys] brk shrink: split@0x%llx failed -> ENOMEM\n",
+                           (unsigned long long)need_vend);
+                    return -ENOMEM_V;
+                }
+                iv = right;
+            }
+            if (iv->vend > old_vend) {
+                KURD_t k{};
+                ummu_interval_t* right = ummu_interval_split(iv, old_vend, k);
+                if (right == nullptr) {
+                    pr_err("[usys] brk shrink: split@0x%llx failed -> ENOMEM\n",
+                           (unsigned long long)old_vend);
+                    return -ENOMEM_V;
+                }
+            }
+            if (ndoomed >= MAX_MUNMAP_RANGES) {
+                pr_warn("[usys] brk shrink: too many segments (>%u) -> ENOMEM\n",
+                        (unsigned)MAX_MUNMAP_RANGES);
+                return -ENOMEM_V;
+            }
+            doomed[ndoomed++] = iv;
+            cur = iv->vend;
+        }
+    }
+
+    /* ① 先撤 PTE（锁外，AS 叶锁）。 */
+    for (uint32_t i = 0; i < ndoomed; ++i) {
+        unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
+    }
+
+    /* ② 出表 → unbind → 存活 proxy sweep → destroy。 */
+    {
+        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
+        for (uint32_t i = 0; i < ndoomed; ++i) {
+            (void)p->vm->erase_interval(*doomed[i]);
+            KURD_t k{};
+            if (error_kurd(ummu_interval_teardown_sweep(doomed[i], k))) {
+                pr_err("[usys] brk shrink: teardown_sweep failed\n");
+            }
+        }
+    }
+
+    p->brk = addr;
+    pr_info("[usys] brk shrink old_vend=0x%llx need=0x%llx brk=0x%llx segs=%u -> 0\n",
+            (unsigned long long)old_vend, (unsigned long long)need_vend,
+            (unsigned long long)addr, (unsigned)ndoomed);
+    return (int64_t)addr;
+}
+
+int64_t do_brk(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t addr = frame->rdi;
+
+    if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
+        pr_err("[usys] brk: process has no vm/as\n");
+        return -ENOMEM_V;
+    }
+    if (addr == 0) return (int64_t)p->brk;          /* 查询 */
+    if (addr < p->start_brk || addr >= USER_VA_ARENA_TOP) {
+        pr_warn("[usys] brk: addr=0x%llx out of [0x%llx, TOP) -> ENOMEM\n",
+                (unsigned long long)addr,
+                (unsigned long long)p->start_brk);
+        return -ENOMEM_V;
+    }
+
+    const uint64_t old_brk  = p->brk;
+    const uint64_t old_vend = (old_brk + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    const uint64_t need_vend = (addr + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+
+    /* 页内抬升/回落（含 addr == old_brk）：只改精确 break，不动 VMA/binding。 */
+    if (need_vend == old_vend) {
+        p->brk = addr;
+        return (int64_t)addr;
+    }
+    if (need_vend > old_vend) return brk_grow(p, addr, old_vend, need_vend);
+    return brk_shrink(p, addr, old_vend, need_vend);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -550,6 +1058,16 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = do_mmap(p, frame);
         break;
 
+    case SPARROW_NR_MPROTECT:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] mprotect wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        ret = do_mprotect(p, frame);
+        break;
+
     case SPARROW_NR_MUNMAP:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] munmap wrong class=%llu (expect 1) -> EINVAL\n",
@@ -558,6 +1076,16 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             break;
         }
         ret = do_munmap(p, frame);
+        break;
+
+    case SPARROW_NR_BRK:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] brk wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        ret = do_brk(p, frame);
         break;
 
     case SPARROW_NR_NANOSLEEP:

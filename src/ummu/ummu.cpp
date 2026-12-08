@@ -887,6 +887,65 @@ KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
+ * ummu_interval_teardown_sweep — 解绑 + 对存活共享 proxy 清扫空洞
+ *
+ * 部分 munmap / brk 收缩删的是 proxy 的一个子窗口，proxy 常被别的 interval
+ * （同一进程的左右残段，或跨进程）继续绑定。unbind 后这些 proxy 仍活着，
+ * 而 PTE 已由调用方撤掉；此时必须立即 sweep，把落在空洞里的 chunk 释放
+ * （草案 §7.5：孤儿在产生它的那次操作内回收，永不进 swap）。
+ *
+ * 存活判定的关键：unbind_all 可能把某个 proxy 的 refcount 打到 0 并当场
+ * 释放（pages 清空、槽归还）。释放后再 sweep 就是 use-after-free。所以
+ * 先做「本 interval 内每个 proxy 的绑定节点数」快照；refcount 严格大于该
+ * 数目的 proxy，解绑后必然还剩外部引用，才进入 sweep 名单。
+ * ════════════════════════════════════════════════════════════════════════ */
+KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd)
+{
+    if (iv == nullptr) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_DESTROY,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+
+    /* 0.0.2 单 interval 的绑定数很小（PT_LOAD ≤ 3、mmap 1、heap 1~2）；
+     * 固定数组避免锁内堆分配。溢出只影响「孤儿回收及时性」，不影响正确性：
+     * 溢出的 proxy 不 sweep，等它最后一个绑定者 teardown 时再回收。 */
+    constexpr uint32_t kMaxProxies = 32;
+    mem_access_proxy_t* survivors[kMaxProxies];
+    uint32_t bind_counts[kMaxProxies];
+    uint32_t n = 0;
+
+    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+        mem_access_proxy_t* p = it->proxy;
+        if (p == nullptr) continue;
+        uint32_t k = 0;
+        while (k < n && survivors[k] != p) ++k;
+        if (k < n) {
+            ++bind_counts[k];
+        } else if (n < kMaxProxies) {
+            survivors[n]   = p;
+            bind_counts[n] = 1;
+            ++n;
+        }
+    }
+
+    /* 在 unbind 之前定下存活名单（此时本 interval 的节点还没扣减 refcount）。 */
+    bool alive[kMaxProxies];
+    for (uint32_t i = 0; i < n; ++i) {
+        alive[i] = (survivors[i]->refcount > bind_counts[i]);
+    }
+
+    KURD_t sub = ummu_unbind_all(iv, kurd);
+    if (kurd_failed(sub)) return sub;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        if (alive[i]) ummu_proxy_sweep_holes(survivors[i]);
+    }
+
+    return ummu_interval_destroy(iv, kurd);
+}
+
+/* ════════════════════════════════════════════════════════════════════════
  * proxy 引用：put / destroy / 空洞清扫
  * ════════════════════════════════════════════════════════════════════════ */
 
