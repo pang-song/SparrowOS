@@ -1,13 +1,24 @@
 # UMMU 缺页 upcall 设计草案（#PF → priv shadow → 两级回调）
 
-> 草案 — 2026-12-07
+> 草案 — 2026-12-07（2026-12-08 同步实现状态）
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
+>
+> **实现状态（2026-12-08）**：本文件描述的是 **0.0.x 懒 #PF 代**（priv shadow +
+> 两级回调 + 补页后重试），**尚未落地**。0.0.0.2 先落实的是它的 **fail 路径**：
+> ring3 #PF 直接进 `user_fault_kill()`（`src/arch/x86_64/Interrupts/user_fault.cpp`），
+> 留证 → 写 `process.termination.kind=fault` → `set_zombie()` →
+> `next_task_with_routine()`。效果是「谁缺页谁僵死，内核继续调度」，**不是**
+> 本文的补页重试。所以：§3 的 raw body / trampoline / 两级回调是**目标形态**，
+> 不要拿 0.0.0.2 的现状去逐条核对；而 §6 的失败语义已经由 0.0.0.2 实现，
+> 本文只负责把 upcall 的失败接回那条既有路径。
+> fail 路径的权威文档：`user_fault_kill_v0.0.0.2_draft.md`。
 >
 > 关联：
 > - `Docs/Sched/task_v3设计.md`（priv_ctx / priv_stack / atomic_load / 竖直切换）
 > - `Docs/LockDiscipline.md` §3.4.1（IF=0 自旋锁内分配的受控例外；raw body vs priv shadow）
 > - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（int 227 入口 / class / errno 边界）
+> - `Docs/SparrowOS_user_call/user_fault_kill_v0.0.0.2_draft.md`（已实现的 fail 路径：终止记账 + 收割）
 > - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`（M0/M1）
 > - `src/include/ummu/ummu.h`（伞头；process_vm_table / ummu_interval_t / mem_access_proxy_t）
 
@@ -247,6 +258,10 @@ ummu_fault_upcall_entry(ummu_fault_ctx_t* ctx):   // 固定 trampoline
       kill_task(task)                 // v1 无信号
 ```
 
+> 这里的 `kill_task(task)` **不是新函数**：接 0.0.0.2 已实现的 `user_fault_kill()`
+> 终止路径（写 `process.termination` → `set_zombie()` → `next_task_with_routine()`）。
+> 懒 #PF 代只是把「缺页即杀」改成「先补页，补页失败才杀」；终止记账与收割共用一套。
+
 ### 3.3 interval 主回调（典型实现）
 
 ```
@@ -299,19 +314,23 @@ KURD_t interval_fault(ummu_fault_ctx_t* ctx):
   task->atomic_load();                      // u_ctx 分支 → iretq 回 CPL3
 ```
 
-但 `atomic_load()` 的 `u_ctx` 分支目前是空的（`task_v3设计.md` §四 TBD），所以本轮先：
+> 2026-12-08 同步：`atomic_load()` / `atomic_load_from()` 的 `u_ctx` 分支**已落地**
+> （`a7ca084`；实现见 `src/scheduler/task.cpp`，切 CR3 到 `uctx->as` 后
+> `idt_style_load(&uctx->xtd_ctx)`）。所以返回路径直接用 `choose` + `atomic_load()`，
+> 不要再新开 `return_to_user` 旁路——入口/返回同一条出口。
 
 ```
-return_to_user(uctx):
-  持 IF=0：
+返回（实际实现）:
+  持 IF=0:
     校验 uctx 完整（CS.RPL==3、RSP/SS 合法、RIP 可执行）
-    // 若 handler 用过 FPU：XSAVEC 用户态到 uctx / 或先懒保存
-    // 同任务纵向返回：CR3 不换（AS 未变）
-    // TODO: GS/FS base 还原（yield.asm 的 swapgs 仍是 TODO）
-  idt_style_load(uctx)    // 单条 iretq；RIP=故障指令 → 重试；RFLAGS.IF 由用户帧恢复
+    // FPU / FS / GS：0.1 之前一律不碰（见 §4 第 5 条与 task::atomic_load 注释）
+    task->choose = task::ctx_choose::u_ctx;
+    task->atomic_load();   // u_ctx 分支 → shift_addresSpace(uctx->as) + iretq
+                           // iretq 从用户帧恢复 RFLAGS.IF，本段不返回
 ```
 
-等 `u_ctx` 分支落地后，把 `return_to_user` 收编进 `atomic_load()`，入口/返回一条路。
+> 若落地时发现「校验 + 整帧」必须拆开做，允许临时 `idt_style_load(&uctx->xtd_ctx)`
+> 兜底；但**长期只留 `atomic_load()` 一条出口**，与 `sched()` 同源。
 
 「原子」的定义：**整帧建好 + IF=0 校验 + 最后单条 iretq**。在此之前被时钟抢占不算破坏
 （影子可恢复）；但**不得在半建好的返回帧中途开中断**。
@@ -353,30 +372,58 @@ return_to_user(uctx):
 
 ---
 
-## 6. 失败语义（v1）
+## 6. 失败语义（v1，已由 0.0.0.2 实现）
 
-- 回调返回非成功 `KURD_t` → 当前 task 进入 `dead/zombie`，由调度器回收；
-- v1 无信号，所以「用户态坏地址」= 杀进程，不是 SIGSEGV；
-- `backing_fault` 只返回 `KURD_t`，不决定杀不杀；杀 task 是 interval/上层策略。
+> 2026-12-08 同步：0.0.0.2 已经落地「ring3 异常 → 杀当前进程 → 继续调度」，
+> 权威文档 `user_fault_kill_v0.0.0.2_draft.md`。本节不重新定义终止语义，只规定
+> **upcall 回调失败后如何接回那条既有路径**。
+
+- 回调返回非成功 `KURD_t` → 走 `user_fault_kill()` 已有的终止记账：
+  `termination.kind=fault`、`termination.vector/errcode/address/rip`、
+  `exit_status = 128 + vector`、`set_zombie()`、`next_task_with_routine()`；
+  回收由 `uexec` / 父进程侧完成（`release_user_process`）。
+- v1 无信号，所以「用户态坏地址」= 杀进程，不是 SIGSEGV。
+- `backing_fault` 只返回 `KURD_t`，不决定杀不杀；杀 task 是 interval / 上层策略。
+- 与 0.0.0.2 的唯一区别在**触发点**：0.0.0.2 是「缺页本身 = 失败 → 杀」；
+  懒 #PF 代是「先尝试补页，回调失败才杀」。终止记录字段、`exit_status` 编码、
+  zombie 收割路径三者完全一致，不新增第二套失败语义。
+- 仍然 panic 的三种情形沿用 0.0.0.2：`#DF`、内核态（RPL==0）异常、
+  ring3 异常但拿不到 PCB（无法归因）。
 
 ---
 
-## 7. 落地前置（不解决就别谈回调）
+## 7. 落地前置
 
-1. **user-save 路径**：`kthread_common_save` 目前对 `cs&3==3` 直接 panic
-   （`src/scheduler/kthread_interfaces.cpp:106-108`）；影子被时钟抢占前必须补齐。
-2. **`choose` 归属**：`kthread_common_save` 只 copy `priv_ctx`，未写 `choose`；
-   换影子前后谁立 `choose=priv` 要明确。
-3. **priv_stack 公式**：`base + (pages<<12) - 64`（已修 `task_v3设计.md` §五）。
-4. **`ummu_fault_upcall_entry` trampoline**：固定内核函数；raw body 把
+> 2026-12-08 核对 git 树：原前置 1/2/3/7 已随 0.0.0 实现（`a7ca084` / `fede4fa` /
+> `faf0b43` / `d9b29e5`），从「未完成」清单移出，只留档避免重复实现。
+> 下面「未完成」才是懒 #PF 代真正要补的东西。
+
+### 7.1 已完成（留档，勿重复实现）
+
+1. **user-save 路径**：`kthread_common_save` 的 `cs&3==3` 分支已改走
+   `kthread_save_user_frame()`（`src/scheduler/kthread_interfaces.cpp`），
+   不再对用户帧 panic；影子被时钟抢占的保存前提已具备。
+2. **`choose` 归属 / `u_ctx` 分支**：`sched()` 已按 `choose` 取
+   `priv_ctx` / `uctx->xtd_ctx`，`u_ctx` 分支可用（`a7ca084`）。
+   §3.4 的返回形态因此可以直接用「设 `choose=u_ctx` + `atomic_load()`」，
+   不需要再维护 `return_to_user` 旁路。
+3. **priv_stack 公式**：`base + (pages<<12) - 64`（`faf0b43` 修 `task_v3设计.md` §五）。
+4. **proxy 来自全局固定槽池**：`proxy_pool_t` 已随 UMMU 实体层落地
+   （`ummu/proxy_pool.h`，位图 + 空闲链 + generation + used-list）；
+   `fault_ctx.proxy` 直接指向池槽，不再逐个 `new`。
+
+### 7.2 未完成（懒 #PF 代本体）
+
+1. **`ummu_fault_upcall_entry` trampoline**：固定内核函数；raw body 把
    `priv_ctx.core_ctx.idtctx.iret.rip` 指向它，`choose=priv`，再 `atomic_load()`。
-5. **`ummu_interval_t::fault` / `mem_access_proxy_t::backing_fault` 字段**
-   （`ummu/proxy.h` 下一版加）。
-6. **`task::pf_ctx` 字段 + `fault_depth`**：在途 #PF 的 `fault_ctx` 必须挂 task，
+   当前 IDT #PF 入口直接进 `user_fault_kill()`，没有这条路。
+2. **`ummu_interval_t::fault` / `mem_access_proxy_t::backing_fault` 字段**：
+   `src/include/ummu/interval.h` / `proxy.h` 里还没有（grep 为空）。
+3. **`task::pf_ctx` 字段 + `fault_depth`**：在途 #PF 的 `fault_ctx` 必须挂 task，
    不能放 RSP0 栈局部（见 §3.1 的被踩风险）；单槽由 `fault_depth==0` 保证。
-7. **proxy 来自全局固定槽池**：`mem_access_proxy_t` 由 `proxy_pool_t` 分配
-   （`ummu/proxy_pool.h`，位图 + 空闲链 + generation + used-list），不走逐个 `new`；
-   `fault_ctx.proxy` 指向池槽。
+   当前 `task.h` 无这两个字段。
+4. **raw #PF body 的入口帧构造**：`cs&3==3` 时不再直接杀，而是填 `pf_ctx` +
+   `priv_ctx` 入口帧 + `choose=priv` + `atomic_load()`；内核态仍走原路径。
 
 ---
 
