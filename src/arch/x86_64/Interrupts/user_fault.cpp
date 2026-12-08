@@ -123,3 +123,90 @@
              (unsigned)vec);
 }
 
+/* ────────────────────────────────────────────────────────────────────────
+ * 无 raw frame 的同一终止语义（UMMU #PF 上呼使用）。
+ *
+ * 现场来源换成 t->uctx->xtd_ctx：用户 iret 帧已在 raw #PF body 里存好，
+ * 这里没有 x64_standard_context_v2 可交给 wraith::log_exc_frame（不伪造）。
+ * 记账、写 PCB、标死、调度与 user_fault_kill 逐字段对应。
+ * ──────────────────────────────────────────────────────────────────────── */
+[[noreturn]] void user_fault_kill_from_uctx(const char* tag, task* t, uint8_t vec,
+                                            uint64_t errcode, uint64_t cr2,
+                                            bool cr2_valid)
+{
+    (void)tag;   // 首帧留证由 raw #PF body 完成；此处只做文本锚点日志
+
+    if (t == nullptr || t->uctx == nullptr) {
+        panic_v2(nullptr,
+                 "user_fault_kill_from_uctx: null task/uctx (vec=%u) "
+                 "[USER-FAULT: cannot attribute to a PCB]",
+                 (unsigned)vec);
+    }
+
+    const iret_complex_context& iret = t->uctx->xtd_ctx.core_ctx.idtctx.iret;
+    const uint64_t rip = iret.rip;
+    const uint64_t rsp = iret.rsp;
+    const uint64_t cs  = iret.cs;
+    const uint64_t ss  = iret.ss;
+    const uint64_t rfl = iret.rflags;
+    const uint64_t tid = t->get_tid();
+
+    process* p = t->uctx->proc;
+
+    // 1) 串口/屏幕留证：检索锚点与 user_fault_kill 一致。
+    pr_err("[USER-FAULT] vec=%u err=%llx cr2=%llx rip=%llx rsp=%llx "
+           "cs=%llx ss=%llx rflags=%llx tid=%llx pid=%llu pid_ok=%u\n",
+           (unsigned)vec, (unsigned long long)errcode,
+           (unsigned long long)(cr2_valid ? cr2 : ~0ULL),
+           (unsigned long long)rip, (unsigned long long)rsp,
+           (unsigned long long)cs, (unsigned long long)ss,
+           (unsigned long long)rfl, (unsigned long long)tid,
+           (unsigned long long)(p != nullptr ? p->pid : 0),
+           (unsigned)(p != nullptr ? 1 : 0));
+
+    if (p == nullptr) {
+        panic_v2(nullptr,
+                 "user_context fault without a valid process (vec=%u) "
+                 "[USER-FAULT: cannot attribute to a PCB]",
+                 (unsigned)vec);
+    }
+
+    // 2) per-CPU 记账：与硬件异常路径同口径。
+    excstats::record_user_kill(tid, vec, errcode, rip,
+                               cr2_valid ? cr2 : 0);
+
+    // 3) 写 PCB 终止原因 + 给 wait/日志看的数值（字段语义同 user_fault_kill）。
+    p->termination.kind    = (uint8_t)termination_kind_t::fault;
+    p->termination.vector  = vec;
+    p->termination.errcode = (uint32_t)errcode;
+    p->termination.address = cr2_valid ? cr2 : 0;
+    p->termination.rip     = rip;
+    p->exit_status         = 128ull + vec;
+    t->priv_ctx.rdi        = p->exit_status;
+    t->uctx->xtd_ctx.rdi   = p->exit_status;
+
+    // 4) 标死：task_lock 内结算当前事件并置 zombie。
+    bool ok = false;
+    {
+        spinlock_interrupt_about_guard g(t->task_lock);
+        t->task_event_shift(task::event_type_t::offline);
+        ok = t->set_zombie();
+    }
+    if (!ok) {
+        panic_v2(nullptr,
+                 "user fault: set_zombie rejected state (vec=%u tid=%llx)",
+                 (unsigned)vec, (unsigned long long)tid);
+    }
+
+    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> zombie status=%llu\n",
+              (unsigned long long)tid, (unsigned long long)p->pid, (unsigned)vec,
+              (unsigned long long)p->exit_status);
+
+    // 5) 从本上下文接入调度器：放弃当前帧，下一个任务通过 iret 恢复。
+    get_self_scheduler()->next_task_with_routine();
+
+    panic_v2(nullptr,
+             "user fault: scheduler returned to fault path (vec=%u)",
+             (unsigned)vec);
+}
+

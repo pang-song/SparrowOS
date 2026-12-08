@@ -2,6 +2,7 @@
 set(Interrupts_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/exceptions_handler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/user_fault.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ummu_fault_terminal.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exc_stats.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/x86_vecs_deliver_mgr.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/interrupt_kshell_commands.cpp
