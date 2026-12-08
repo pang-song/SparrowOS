@@ -94,3 +94,11 @@ ul00_app(ucompat apps/ucompat/ucompat.cpp)
 
 # 「只保 congruence」验收：段首 delta、边界页零填充、BSS 匿名零页。
 ul00_app(ucongruent apps/ucongruent/ucongruent.cpp)
+
+# 0.0.2 内存管理单进程存活验收：mprotect(R/RW/RWX) + 部分 munmap + brk。
+# 程序侧成功 exit(7)，失败码 1..9（避开 7），见 apps/umem/umem.cpp 头注。
+ul00_app(umem apps/umem/umem.cpp)
+
+# 0.0.2 保护 / 空洞负例：两个独立进程，各自被 #PF 斩杀（vec14），不 exit(7)。
+ul00_app(ufault_prot apps/ufault_prot/ufault_prot.cpp)
+ul00_app(ufault_hole apps/ufault_hole/ufault_hole.cpp)

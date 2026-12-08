@@ -1,0 +1,18 @@
+# user_0_0_7.txt —— 0.0.2 保护 / 空洞负例脚本（两次 #PF 斩杀）
+#
+# 两条命令，各起一个独立 ring-3 进程，观察窗口上限 200 ms：
+#   1. uexec /tests/ufault_prot —— mmap 1 页 RW、写入、mprotect(R)、再写；
+#      预期用户态写只读页 → #PF（向量 14，errcode P=1 W=1 US=1）→ 斩杀。
+#   2. uexec /tests/ufault_hole —— mmap 2 页、munmap 第 2 页、写第 2 页；
+#      预期访问空洞 → #PF（向量 14，errcode P=0）→ 斩杀。
+#
+# 判绿（两次都必须是「异常斩杀」，不是正常退出）：
+#   · 串口各出现一次故障现场 + `termination=kind=fault`（vec=14）；
+#   · uexec 的 zombie / reaped 记录里**没有** exit=7（两者都不会自己 exit）；
+#   · 两个进程都被收尸后整机仍在运行，无 PANIC，脚本 status=OK failed=0。
+# 若某条出现 exit=0 / exit=1，说明前置 mmap/mprotect/munmap 失败或保护没落地，
+# 按失败处理（程序内 EXIT_PREREQ=1 就是给这种情形留的标记）。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释。
+uexec /tests/ufault_prot 200000
+uexec /tests/ufault_hole 200000

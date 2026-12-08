@@ -175,6 +175,26 @@
     {
       "dest_path": "/scripts/user_0_0_5.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_5.txt"
+    },
+    {
+      "dest_path": "/tests/umem",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/umem"
+    },
+    {
+      "dest_path": "/tests/ufault_prot",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_prot"
+    },
+    {
+      "dest_path": "/tests/ufault_hole",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_hole"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_6.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_6.txt"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_7.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_7.txt"
     }
   ]
 }

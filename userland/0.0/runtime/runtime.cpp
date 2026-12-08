@@ -9,6 +9,7 @@
  *         编译器不会生成 SSE 版本，这里再显式用 rep movs/stos 钉死。
  *   3. syscall shim：int $227，参数按 SysV 六寄存器
  *      rdi/rsi/rdx/rcx/r8/r9，rax 进 rax 出。
+ *      v0.0.0.2 追加 mprotect / brk（class 1 SHADOW）。
  *
  * 注意：加载器不代跑 .init_array；有全局构造就必须走这里。
  */
@@ -119,6 +120,18 @@ extern "C" long user_mmap(void* addr, unsigned long length, unsigned long prot,
 extern "C" long user_munmap(void* addr, unsigned long length)
 {
     return syscall6(UABI_SYS_MUNMAP, (u64)addr, (u64)length, 0, 0, 0, 0);
+}
+
+extern "C" int user_mprotect(void* addr, unsigned long length, unsigned long prot)
+{
+    return (int)syscall6(UABI_SYS_MPROTECT, (u64)addr, (u64)length, (u64)prot,
+                         0, 0, 0);
+}
+
+extern "C" void* user_brk(void* addr)
+{
+    /* rax 出参按指针宽度原样透传：成功是新 break，失败是 -errno 位型。 */
+    return (void*)syscall6(UABI_SYS_BRK, (u64)addr, 0, 0, 0, 0, 0);
 }
 
 extern "C" long user_nanosleep(unsigned long ns)
