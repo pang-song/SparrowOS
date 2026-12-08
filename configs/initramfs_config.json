@@ -167,6 +167,14 @@
     {
       "dest_path": "/scripts/user_0_0_4.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_4.txt"
+    },
+    {
+      "dest_path": "/tests/ucongruent",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ucongruent"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_5.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_5.txt"
     }
   ]
 }

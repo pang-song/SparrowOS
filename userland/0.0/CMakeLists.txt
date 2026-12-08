@@ -90,3 +90,7 @@ ul00_app(ustack apps/ustack/ustack.cpp)
 # 非页对齐 FileSiz/MemSiz 验收：改用 link/user_unpadded.ld，故意产出
 # 非 4K 对齐的 RW PT_LOAD，验证部分文件页零填充 + BSS 匿名零页。
 ul00_app(ucompat apps/ucompat/ucompat.cpp ${CMAKE_CURRENT_SOURCE_DIR}/link/user_unpadded.ld)
+
+# 「只保 congruence」验收：p_offset / p_vaddr 都不页对齐但同余，
+# 验证段首 delta、边界页零填充、BSS 匿名零页（link/user_congruent.ld）。
+ul00_app(ucongruent apps/ucongruent/ucongruent.cpp ${CMAKE_CURRENT_SOURCE_DIR}/link/user_congruent.ld)

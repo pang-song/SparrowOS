@@ -5,13 +5,15 @@
 # 契约来源：Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md §1
 #   - e_type == ET_EXEC、e_machine == EM_X86_64；
 #   - 无 PT_INTERP；
-#   - 每个 PT_LOAD：Offset/VirtAddr % 4096 == 0，MemSiz >= FileSiz，
-#     MemSiz > 0，p_align == 0x1000，LOAD 区间两两不重叠；
+#   - 每个 PT_LOAD：Offset ≡ VirtAddr (mod 4096)，MemSiz >= FileSiz，
+#     MemSiz > 0，p_align == 0x1000，页对齐后的 LOAD 区间两两不重叠；
 #   - e_entry 落在某个 PF_X 的 LOAD 的 [vaddr, vaddr+memsz) 内。
 #
-# FileSiz / MemSiz 不再要求 4K 对齐：内核侧已放宽 PT_LOAD 兼容性，
-# 支持部分文件页 + BSS 零页（见 userland/0.0/link/user_unpadded.ld 与
-# apps/ucompat）。Offset/VirtAddr/entry 这些加载器硬依赖仍保持严格。
+# 对齐规则已放宽到「只保 congruence」（与 Linux elf_map 一致）：
+#   · FileSiz / MemSiz 不要求 4K 对齐（部分文件页 + BSS 零页）；
+#   · Offset / VirtAddr 也不要求各自 4K 对齐，只要求二者同余；
+#   · 内核按 page_align(vaddr) 起映射、用 offset-delta 修正文件偏移。
+# 见 userland/0.0/link/user_congruent.ld 与 apps/ucongruent。
 # 任一条不满足 → 打印原因并 exit 1（不留「看着像通过」的半成品）。
 #
 # 独立成脚本而不是内联在构建系统里：CMake 的 POST_BUILD 与 build.sh
@@ -71,31 +73,29 @@ loads=$(awk '
 ' <<<"$ph")
 [ -n "$loads" ] || { echo "no PT_LOAD found" >&2; exit 1; }
 
-# 3) 每条 LOAD：Offset/VirtAddr 4K 对齐 + MemSiz>=FileSiz + align + 非重叠 + entry
-#    （FileSiz/MemSiz 允许非 4K 对齐，见文件头说明。）
+# 3) 每条 LOAD：Offset ≡ VirtAddr (mod 4K) + MemSiz>=FileSiz + align
+#    + 页对齐区间不重叠 + entry（FileSiz/MemSiz 允许非 4K 对齐。）
 prev_end=0 prev_desc="" entry_ok=0
 off="" va="" filesz="" memsz="" flags="" align=""
 while read -r off va filesz memsz flags align; do
     [ -n "$off" ] || continue
 
-    for pair in "Offset=$off" "VirtAddr=$va"; do
-        name=${pair%%=*}
-        hexv=${pair#*=}
-        if (( hexv % 4096 != 0 )); then
-            note "$name=$hexv not 4K aligned"
-        fi
-    done
-
-    fsv=$((filesz)); msz=$((memsz)); vav=$((va)); alv=$((align))
+    offv=$((off)); vav=$((va)); fsv=$((filesz)); msz=$((memsz)); alv=$((align))
+    if (( (offv % 4096) != (vav % 4096) )); then
+        note "p_offset=$off and p_vaddr=$va not congruent mod 4K"
+    fi
     (( msz >= fsv )) || note "MemSiz=$memsz < FileSiz=$filesz"
     (( msz > 0 ))   || note "MemSiz == 0 (loader rejects empty PT_LOAD)"
     (( alv == 4096 )) || note "p_align=$align != 0x1000"
 
-    if (( vav < prev_end )); then
-        note "LOAD overlap: $prev_desc overlaps vaddr=$va"
+    # 内核 VMA 粒度是 4K：按 [page_align(vaddr), align_up(end)) 判重叠。
+    pg_start=$(( vav & ~4095 ))
+    pg_end=$(( (vav + msz + 4095) & ~4095 ))
+    if (( pg_start < prev_end )); then
+        note "LOAD page-aligned overlap: $prev_desc overlaps vaddr=$va"
     fi
-    prev_end=$((vav + msz))
-    prev_desc="[vaddr=$va, end=$prev_end)"
+    prev_end=$pg_end
+    prev_desc="[vaddr=$va, end=$((vav + msz)))"
 
     if [[ "$flags" == *E* ]] && (( entry >= vav && entry < vav + msz )); then
         entry_ok=1
