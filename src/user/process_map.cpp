@@ -44,24 +44,44 @@ pgaccess prot_from_flags(uint32_t flags)
 
 /* ── 单个 PT_LOAD：interval / proxy 切分 + 插入，不建任何 PTE ──────────
  *
- * 懒加载三段切分（vaddr 已由 elf_validate 保证 4K 对齐）：
- *   full_file = filesz & ~0xFFF                 整页文件部分
- *   partial   = filesz - full_file              文件尾不足一页（0..4095）
- *   anon_start= align_up(filesz) = full_file+(partial?4K:0)
- *   pages     = ceil(memsz/4K)                  区间总页数
+ * 宽松 ABI（只要求 congruence：p_offset ≡ p_vaddr (mod 4K)，见 elf_image.cpp）：
+ * 段首可以落在页中间，delta = p_vaddr & 0xFFF。映射从页边界开始，
+ * 文件偏移同步回退 delta（Linux elf_map 的 off = p_offset - delta）：
  *
- *   [vaddr,            vaddr+full_file)   blob proxy  → 整页直接映射镜像
- *   [vaddr+full_file,  vaddr+anon_start)  anon 1 页   → 私有页，补拷文件尾
- *   [vaddr+anon_start, vaddr+pages*4K)    anon N 页   → 普通零页（BSS/尾巴）
+ *   delta      = p_vaddr & 0xFFF
+ *   map_start  = p_vaddr - delta                  VMA / 绑定基址（页对齐）
+ *   map_off    = p_offset - delta                 该页在文件里的偏移（页对齐）
+ *   span_file  = delta + filesz                  （filesz==0 时视为 0）
+ *   full_file  = span_file & ~0xFFF              整页文件部分（字节数）
+ *   partial    = span_file - full_file           文件尾不足一页（0..4095）
+ *   anon_start = full_file + (partial ? 4K : 0)  文件后零页起点（窗口内偏移）
+ *   pages      = ceil((delta + memsz) / 4K)      区间总页数
+ *
+ *   [map_start,        +full_file)         blob  : PA = image_pbase+map_off+i*4K
+ *   [..,               +full_file+4K)      anon 1 页 + copy 前缀（partial 字节）
+ *   [..,               +pages*4K)          anon N 页（BSS/尾巴零页）
+ *
+ * 关键点：congruence 让「文件页 → 虚拟页」是整页对整页的平移，文件字节永远
+ * 从页偏移 0 开始（delta 已被 map_off 吸收）。所以文件尾的 partial 字节
+ * 拷到边界页的**页首**，页首之前的 padding 也自然来自文件（Linux 同语义）。
+ * 纯 bss（filesz==0）不读文件，整段 anon 零页（含页首 padding）。
  *
  * 绑定按 vbase 升序调用；PTE 全部留空，由 ummu_fault_default 首访补页。 */
 KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
 {
-    const uint64_t pages = (s.memsz + PAGE_MASK_4K) >> 12;
+    const uint64_t delta      = s.vaddr & PAGE_MASK_4K;
+    const uint64_t map_start  = s.vaddr - delta;
+    const uint64_t map_off    = s.offset - delta;   /* congruence ⇒ 不下溢 */
+    const uint64_t span_file  = (s.filesz == 0) ? 0 : delta + s.filesz;
+    const uint64_t full_file  = span_file & ~PAGE_MASK_4K;
+    const uint64_t partial    = span_file - full_file;
+    const uint64_t anon_start = (partial != 0) ? full_file + PAGE_SIZE_4K : full_file;
+    const uint64_t pages      = (delta + s.memsz + PAGE_MASK_4K) >> 12;
+    const uint64_t seg_bytes  = pages * PAGE_SIZE_4K;
     const pgaccess prot = prot_from_flags(s.flags);
 
     pr_info("[uproc] load vaddr=0x%llx off=0x%llx filesz=0x%llx memsz=0x%llx "
-            "flags=%c%c%c pages=%llu lazy=1\n",
+            "flags=%c%c%c delta=0x%llx map=0x%llx pages=%llu lazy=1\n",
             static_cast<unsigned long long>(s.vaddr),
             static_cast<unsigned long long>(s.offset),
             static_cast<unsigned long long>(s.filesz),
@@ -69,10 +89,12 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
             (s.flags & PF_R) ? 'R' : '-',
             (s.flags & PF_W) ? 'W' : '-',
             (s.flags & PF_X) ? 'X' : '-',
+            static_cast<unsigned long long>(delta),
+            static_cast<unsigned long long>(map_start),
             static_cast<unsigned long long>(pages));
 
     KURD_t k{};
-    ummu_interval_t* iv = ummu_interval_create(s.vaddr, pages, prot, k);
+    ummu_interval_t* iv = ummu_interval_create(map_start, pages, prot, k);
     if (iv == nullptr) {
         pr_err("[uproc] interval_create failed vaddr=0x%llx\n",
                static_cast<unsigned long long>(s.vaddr));
@@ -90,37 +112,32 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
         }
     }
 
-    /* 三段切分公式（见函数头注释）。 */
-    const uint64_t full_file  = s.filesz & ~PAGE_MASK_4K;
-    const uint64_t partial    = s.filesz - full_file;
-    const uint64_t anon_start = (s.filesz + PAGE_MASK_4K) & ~PAGE_MASK_4K;
-    const uint64_t seg_bytes  = pages * PAGE_SIZE_4K;
-
-    /* ── 段 1：整页文件部分 → blob（PA = image_pbase + offset + i*4K）── */
+    /* ── 段 1：整页文件部分 → blob（PA = image_pbase + map_off + i*4K）── */
     if (full_file > 0) {
-        const phyaddr_t blob_pbase = image_pbase + s.offset;
+        const phyaddr_t blob_pbase = image_pbase + map_off;
         mem_access_proxy_t* blob = ummu_proxy_blob_create(blob_pbase, full_file, k);
         if (blob == nullptr) {
             pr_err("[uproc] blob proxy create failed bytes=0x%llx\n",
                    static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, blob, s.vaddr, full_file, k))) {
+        if (error_kurd(ummu_bind(iv, blob, map_start, full_file, k))) {
             (void)ummu_proxy_destroy(blob, k);
-            pr_err("[uproc] blob bind failed vaddr=0x%llx bytes=0x%llx\n",
-                   static_cast<unsigned long long>(s.vaddr),
+            pr_err("[uproc] blob bind failed vbase=0x%llx bytes=0x%llx\n",
+                   static_cast<unsigned long long>(map_start),
                    static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
         pr_info("[uproc]   file  blob pbase=0x%llx vbase=0x%llx bytes=0x%llx pages=%llu\n",
                 static_cast<unsigned long long>(blob_pbase),
-                static_cast<unsigned long long>(s.vaddr),
+                static_cast<unsigned long long>(map_start),
                 static_cast<unsigned long long>(full_file),
                 static_cast<unsigned long long>(full_file >> 12));
     }
 
-    /* ── 段 2：文件尾不足一页 → 私有 anon 页 + 前缀拷贝描述 ──
-     * anon 页首次 #PF 时 fetch 给零页，handler 再从 copy_pbase 拷 partial 字节。 */
+    /* ── 段 2：文件尾不足一页 → 私有 anon 页 + 页首前缀拷贝 ──
+     * 边界页的文件字节从页偏移 0 开始（delta 已被 map_off 吸收），
+     * 首次 #PF fetch 给零页后，handler 从 copy_pbase 拷 partial 字节。 */
     if (partial > 0) {
         mem_access_proxy_t* one = ummu_proxy_anon_create_lazy(1, k);
         if (one == nullptr) {
@@ -128,18 +145,18 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
                    static_cast<unsigned long long>(partial));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        one->copy_pbase = image_pbase + s.offset + full_file;
+        one->copy_pbase = image_pbase + map_off + full_file;
         one->copy_bytes = partial;
-        if (error_kurd(ummu_bind(iv, one, s.vaddr + full_file, PAGE_SIZE_4K, k))) {
+        if (error_kurd(ummu_bind(iv, one, map_start + full_file, PAGE_SIZE_4K, k))) {
             (void)ummu_proxy_destroy(one, k);
             pr_err("[uproc] partial bind failed vbase=0x%llx bytes=0x%llx\n",
-                   static_cast<unsigned long long>(s.vaddr + full_file),
+                   static_cast<unsigned long long>(map_start + full_file),
                    static_cast<unsigned long long>(partial));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
         pr_info("[uproc]   file  tail vbase=0x%llx copy_bytes=0x%llx "
                 "from=0x%llx pages=1\n",
-                static_cast<unsigned long long>(s.vaddr + full_file),
+                static_cast<unsigned long long>(map_start + full_file),
                 static_cast<unsigned long long>(partial),
                 static_cast<unsigned long long>(one->copy_pbase));
     }
@@ -153,15 +170,15 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
                    static_cast<unsigned long long>(anon_bytes >> 12));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, anon, s.vaddr + anon_start, anon_bytes, k))) {
+        if (error_kurd(ummu_bind(iv, anon, map_start + anon_start, anon_bytes, k))) {
             (void)ummu_proxy_destroy(anon, k);
             pr_err("[uproc] anon bind failed vbase=0x%llx bytes=0x%llx\n",
-                   static_cast<unsigned long long>(s.vaddr + anon_start),
+                   static_cast<unsigned long long>(map_start + anon_start),
                    static_cast<unsigned long long>(anon_bytes));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
         pr_info("[uproc]   anon  zero  vbase=0x%llx bytes=0x%llx pages=%llu\n",
-                static_cast<unsigned long long>(s.vaddr + anon_start),
+                static_cast<unsigned long long>(map_start + anon_start),
                 static_cast<unsigned long long>(anon_bytes),
                 static_cast<unsigned long long>(anon_bytes >> 12));
     }

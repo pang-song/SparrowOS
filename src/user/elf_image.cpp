@@ -62,12 +62,22 @@ bool ehdr_ok(const Elf64_Ehdr* eh, uint64_t size, const char** why)
 }
 
 /* 单条 PT_LOAD 规则（p_type 已确认是 PT_LOAD）。
- * 对齐要求已放宽：p_offset / p_vaddr 仍须 4K 对齐，p_filesz / p_memsz 不再要求
- * 整页——文件尾/BSS 尾由懒加载按页切分处理（process_map.cpp）。 */
+ * 对齐规则只保 congruence（与 Linux elf_map 一致）：
+ *   p_offset ≡ p_vaddr (mod 4K)。这是唯一仍被强制的「对齐」条件——
+ *   页内偏移必须一致，loader 才能用 page_align(p_vaddr) 起映射、
+ *   用 off = p_offset - (p_vaddr & 0xFFF) 修正文件偏移。
+ * p_filesz / p_memsz 不要求整页：文件尾/BSS 尾由懒加载按页切分处理
+ * （process_map.cpp）。p_offset - delta 在 congruence 下天然非负（见下）。 */
 bool phdr_ok(const Elf64_Phdr* ph, uint64_t size, const char** why)
 {
-    if ((ph->p_offset & ELF_PAGE_MASK) != 0) { if (why) *why = "p_offset not 4K aligned"; return false; }
-    if ((ph->p_vaddr  & ELF_PAGE_MASK) != 0) { if (why) *why = "p_vaddr not 4K aligned"; return false; }
+    const uint64_t off_delta = ph->p_offset & ELF_PAGE_MASK;
+    const uint64_t va_delta  = ph->p_vaddr  & ELF_PAGE_MASK;
+    if (off_delta != va_delta) {
+        if (why) *why = "p_offset and p_vaddr not congruent mod 4K";
+        return false;
+    }
+    /* congruence ⇒ p_offset % 4K == delta ⇒ p_offset >= delta：映射基址
+     * 对应的文件偏移 off = p_offset - delta 不会下溢。 */
     if (ph->p_memsz == 0)                    { if (why) *why = "p_memsz == 0"; return false; }
     if (ph->p_memsz < ph->p_filesz)          { if (why) *why = "p_memsz < p_filesz"; return false; }
 
@@ -140,14 +150,16 @@ bool collect_segments(const uint8_t* img, uint64_t size, const Elf64_Ehdr* eh,
 /* ── 第三段：全局布局（两两不重叠 + entry 落点）────────────────────── */
 bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char** why)
 {
-    /* 映射粒度是 PTE 页，所以重叠按页对齐后的区间判定：
-     * [vaddr, align_up(vend))（vaddr 已在 phdr_ok 要求 4K 对齐）。
-     * entry 判定仍用原始 [vaddr, vend)：页尾的空隙不是程序内容。 */
+    /* 映射粒度是 PTE 页，且 vaddr 可以非页对齐（只要求 congruence）：
+     * 每个段实际占 [page_align(vaddr), align_up(vend))，重叠按这个页区间判定。
+     * entry 判定仍用原始 [vaddr, vend)：页首 padding 不是程序内容。 */
     for (uint32_t i = 0; i < nload; ++i) {
-        const uint64_t ivend = (segs[i].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
+        const uint64_t istart = segs[i].vaddr & ~ELF_PAGE_MASK;
+        const uint64_t ivend  = (segs[i].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
         for (uint32_t j = i + 1; j < nload; ++j) {
-            const uint64_t jvend = (segs[j].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
-            if (segs[i].vaddr < jvend && segs[j].vaddr < ivend) {
+            const uint64_t jstart = segs[j].vaddr & ~ELF_PAGE_MASK;
+            const uint64_t jvend  = (segs[j].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
+            if (istart < jvend && jstart < ivend) {
                 if (why) *why = "PT_LOAD page-aligned intervals overlap";
                 return false;
             }
