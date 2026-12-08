@@ -360,6 +360,7 @@ KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
         return kurd;
     }
     node->vbase          = vbase;
+    node->bytes          = bytes;
     node->proxy_off      = 0;
     node->proxy          = proxy;
     node->owner_interval = iv;

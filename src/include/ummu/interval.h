@@ -18,6 +18,7 @@
 #include <lib/Ktemplats.h>
 
 #include "memory/memory_base.h"    /* pgaccess */
+#include "ummu/fault.h"            /* ummu_fault_fn / ummu_fault_ctx_t */
 #include "ummu/proxy.h"
 
 class process_vm_table;   /* process_vm_table.h */
@@ -31,7 +32,36 @@ struct ummu_interval_t {
     proxy_binding_list_t bindings;    /* 按 vbase 升序（insert_sorted） */
     process_vm_table* owner_slot = nullptr;   /* 回指进程 VMA 表 */
 
+    /* 唯一缺页回调（ummu/fault.h）。nullptr = 本 VMA 不可缺页：命中即拒绝。
+     * 回调是 VMA 策略覆盖点：默认实现按所绑定 proxy 的 flags 分派
+     * anon / blob / inode，特殊 VMA（如栈增长）可换成自己的实现。 */
+    ummu_fault_fn fault = nullptr;
+
+    /* 找 vaddr 命中的绑定；找不到返回 nullptr。
+     * 绑定链按 vbase 升序，线性扫最后一个 vbase <= vaddr 的节点，
+     * 再校验落在该次绑定的 [vbase, vbase+bytes) 窗口内。
+     * 只读、无锁：调用方须保证本 interval 的 bindings 不在并发增删。 */
+    proxy_node_t* find_binding(uint64_t vaddr);
+
     ummu_interval_t() = default;
     ummu_interval_t(const ummu_interval_t&) = delete;
     ummu_interval_t& operator=(const ummu_interval_t&) = delete;
 };
+
+inline proxy_node_t* ummu_interval_t::find_binding(uint64_t vaddr)
+{
+    if (vaddr < vbase || vaddr >= vend) return nullptr;
+
+    proxy_node_t* best = nullptr;
+    for (auto it = bindings.begin(); it != bindings.end(); ++it) {
+        if (it->vbase > vaddr) break;
+        best = &*it;
+    }
+    if (best == nullptr || best->proxy == nullptr) return nullptr;
+
+    const uint64_t off = vaddr - best->vbase;
+    if (off >= best->bytes) return nullptr;
+    if (best->proxy_off > best->proxy->window_size) return nullptr;
+    if (off >= best->proxy->window_size - best->proxy_off) return nullptr;
+    return best;
+}

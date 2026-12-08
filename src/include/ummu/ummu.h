@@ -17,6 +17,7 @@
  *
  * 文件划分（按语义）：
  *   chunk.h              in_window_chunk / ummu_chunk_state_t
+ *   fault.h              #PF upcall 契约（ummu_fault_ctx_t / noreturn handler）
  *   proxy.h              proxy_node_t（绑定）+ mem_access_proxy_t（映射对象）
  *   proxy_pool.h         proxy 全局固定槽池
  *   interval.h           ummu_interval_t（VMA）
@@ -74,6 +75,7 @@
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "ummu/chunk.h"
+#include "ummu/fault.h"
 #include "ummu/proxy.h"
 #include "ummu/proxy_pool.h"
 #include "ummu/interval.h"

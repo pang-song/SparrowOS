@@ -4,6 +4,7 @@
 #include "arch/x86_64/abi/base.h"
 #include "util/lock.h"
 #include "memory/AddresSpace.h"
+#include "ummu/fault.h"          /* ummu_fault_ctx_t（在途 #PF 现场） */
 
 class task_pool;
 struct process;
@@ -78,6 +79,13 @@ public:
     // 「人机共同理解的锚点」，按 offsetof 直接读，不为此绕私有访问。
     char* name = nullptr;
     u_ctx_t* uctx = nullptr;
+
+    /* 在途 #PF 现场：raw #PF body 填好 → priv shadow handler 只读使用。
+     * 必须挂 task，不能放 RSP0 栈局部：handler 返回用户后时钟可立即抢占，
+     * 下一个 ring3 陷入会复用本核 TSS.RSP0，把栈上的 ctx 踩掉。
+     * 同一 task 同时只有一个在途 #PF，由 fault_depth 保证。 */
+    ummu_fault_ctx_t pf_ctx = {};
+    uint32_t fault_depth = 0;
 
     enum ctx_choose { priv, u_ctx, vCPU };
     ctx_choose choose = priv;
