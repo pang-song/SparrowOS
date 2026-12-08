@@ -54,12 +54,18 @@ extern "C" void user_main()
                  : "m"(cw)
                  : "memory");
 
-    /* 3. st0=0.0(st 顶)、st1=1.0；fdivp 令 st1 = st1 / st0 = 1/0。
+    /* 3. st0=0.0(st 顶)、st1=1.0；要算 st1 / st0 = 1/0。
+     *
+     * ⚠ GAS 的 x87 除法助记符与 Intel 文档的直觉相反：
+     *   fdivp  → DE F1，实测算的是 0/1（不触发）；
+     *   fdivrp → DE F9，实测算的是 1/0（触发 ZE）。
+     * 这里必须用 fdivrp 才制造除零；写成 fdivp 会静默得到 0 并 exit(99)
+     * （2026-12-09 KVM 实测）。
      * 未屏蔽 → #MF，进程被内核斩杀。若内核漏了掩码处理，这里会得到
      * +inf 并继续往下走，用 exit(99) 作为「没有被斩杀」的标志。 */
     asm volatile("fld1\n\t"
                  "fldz\n\t"
-                 "fdivp %%st, %%st(1)\n\t"
+                 "fdivrp\n\t"
                  "fstp %%st(0)"
                  :
                  :
