@@ -72,14 +72,11 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
     u->xtd_ctx.core_ctx.idtctx.iret.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
     u->as = p->as;
     u->proc = p;
-    // v0.0.0：以下字段保持中性值，不参与上下文加载。
-    u->xcr0_mask = 0;
-    u->cr4_mask = 0;
-    u->gs_base = 0;
-    u->fs_base = 0;
+    // 0.1 起：FPU/TLS 字段按任务保存；xcr0/cr4 已剪枝为 boot 全局，
+    // 用户 GS base 恒 0，DR 未启用（见 task.h 的字段注释）。
+    u->fs_base    = 0;
     u->xsave_area = nullptr;
     u->xsave_size = 0;
-    __builtin_memset(u->drs, 0, sizeof u->drs);
 
     t->uctx = u;
     t->choose = task::ctx_choose::u_ctx;

@@ -169,11 +169,23 @@ P3 同理：标准 2688（Hi16_ZMM 结束于 2687），压缩 2432。
 
 ### 5.2 每任务字段
 
+`u_ctx_t`（`src/include/Scheduler/task.h`）只保留三项：
+
 ```
-xstate_ptr   // 64 B 对齐；null = 从未用过 FPU
-xstate_cap   // 容量（按档位，AMX 授权后变大）
-xstate_flags // FPU_LIVE（硬件里是本任务的） / AMX_GRANTED
+fs_base     // TLS 基址（arch_prctl(ARCH_SET_FS)）
+xsave_area  // 64 B 对齐；nullptr = 从未用过 FPU
+xsave_size  // 该区容量（按全局档位；AMX 分层时才逐任务不同）
 ```
+
+**不放 `xcr0_mask` / `cr4_mask` / `drs[8]` / `gs_base`**（2026-12-08 剪枝）：
+
+- `XCR0`、`CR4` 是**每 CPU** 的控制寄存器，不是每任务状态；任务迁移时不会跟着走，
+  存一份每任务副本只会制造「看起来保存了」的假象。`XCR0` 由 boot 一次定全局，
+  `CR4` 固定位 boot 设好，SMAP 这类临时位用 `stac/clac` 原地开关。
+- 用户 GS base 恒 0（不实现 `ARCH_SET_GS`），`swapgs` 只交换内核/用户 GS base。
+- `DR` 在支持调试/断点之前无人写，`drs[8]` 是 64 B/任务的死重量。
+
+「是否用过 FPU」不额外存标志位：切出时读 `CR0.TS` 即可判定（见 §5.3）。
 
 ### 5.3 切换策略：保存急切、恢复按需、分配懒
 

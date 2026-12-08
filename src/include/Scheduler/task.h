@@ -15,15 +15,22 @@ struct u_ctx_t {
     AddressSpace* as;
     // 反指所属 PCB：只有用户执行流有 u_ctx；内核线程 uctx == nullptr。
     process* proc = nullptr;
-    // ── 以下字段 v0.0.0 一律不加载（保持 0 / nullptr）──
-    // FPU / DR / GS / FS 在 0.1「libc 能力代」之前禁止用户态使用。
-    uint32_t xcr0_mask;
-    uint64_t cr4_mask;
-    uint64_t drs[8];
-    vaddr_t gs_base;
-    vaddr_t fs_base;
-    void* xsave_area;
-    uint64_t xsave_size;
+    // ── 0.1 起按任务保存的用户态状态（只有这三项）──
+    //   fs_base    : TLS 基址；arch_prctl(ARCH_SET_FS) 写它，任务切换时落 IA32_FS_BASE。
+    //   xsave_area : FPU 状态区，64 B 对齐、懒分配；nullptr = 该任务从未用过 FPU。
+    //   xsave_size : 该区容量（由 boot 的全局 xstate 档位决定；将来 AMX 分层才逐任务不同）。
+    //
+    // 为什么这里没有 xcr0_mask / cr4_mask / drs / gs_base（2026-12-08 剪枝）：
+    //   · XCR0 与 CR4 是**每 CPU** 的控制寄存器，不是每任务状态：任务迁移到另一颗核，
+    //     这两个寄存器不会跟着走，per-task 副本只会制造"看起来保存了"的假象。
+    //     XCR0 由 boot 一次定全局（FPU 掩码，见 fpu_xstate_storage_draft.md），
+    //     CR4 固定位在 boot 设好；SMAP 这类临时位用 stac/clac 在原处开关。
+    //   · 用户 GS base 恒 0（不实现 ARCH_SET_GS），swapgs 只交换内核/用户 GS base，
+    //     没有需要逐任务保存的内容。
+    //   · DR 在支持调试/断点之前无人写，drs[8] 是 64 B 的死重量。
+    vaddr_t fs_base    = 0;
+    void*   xsave_area = nullptr;
+    uint64_t xsave_size = 0;
 };
 
 class task {
