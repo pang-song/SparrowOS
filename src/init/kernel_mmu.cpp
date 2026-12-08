@@ -264,7 +264,9 @@ loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
         pdpte.raw = 0;
         pdpte.pdpte1GB.present   = 1;
         pdpte.pdpte1GB.RWbit     = 1;
-        pdpte.pdpte1GB.KERNELbit = 1;
+        /* 叶子层的 U/S 必须跟随 acc：硬编码 1 = user，会让 SMEP/SMAP
+         * 在内核自己的代码/数据大页上触发 #PF（2026-12-08 实测）。 */
+        pdpte.pdpte1GB.KERNELbit = !acc.is_kernel;
         pdpte.pdpte1GB.large     = 1;
         pdpte.pdpte1GB.global    = acc.is_global;
         pdpte.pdpte1GB._1GB_Addr = (pa >> 30) & ((1ULL << 22) - 1);
@@ -297,7 +299,8 @@ loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
         pde.raw = 0;
         pde.pde2MB.present   = 1;
         pde.pde2MB.RWbit     = 1;
-        pde.pde2MB.KERNELbit = 1;
+        /* 同上：2MB 叶子是真正生效的 U/S 位，必须跟随 acc.is_kernel。 */
+        pde.pde2MB.KERNELbit = !acc.is_kernel;
         pde.pde2MB.large     = 1;
         pde.pde2MB.global    = acc.is_global;
         pde.pde2MB._2mb_Addr = (pa >> 21) & ((1ULL << 31) - 1);
