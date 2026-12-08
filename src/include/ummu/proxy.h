@@ -83,6 +83,12 @@ struct mem_access_proxy_t {
      * 访问方式：(void*)PHYACC_VA(blob_pbase)，不经 AddressSpace::vaddr_to_paddr。 */
     phyaddr_t blob_pbase = 0;
 
+    /* 可选：本 proxy 窗口开头的 copy_bytes 字节不是零，而是从 copy_pbase 拷来。
+     * 用于 PT_LOAD 文件尾不足一页的私有页：anon 先给零页，handler 再拷文件尾。
+     * 同样**不拥有** copy_pbase 的背衬；blob 页不设这两个字段（保持 0）。 */
+    phyaddr_t copy_pbase = 0;
+    uint64_t  copy_bytes = 0;
+
     /* 注意：RBTree 无析构函数，proxy 回收前必须显式 pages.clear()，否则节点泄漏。
      * pages 节点在 proxy.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
     Ktemplats::RBTree<in_window_chunk, in_window_chunk_cmp> pages;  /* 拥有式：节点堆分配 */

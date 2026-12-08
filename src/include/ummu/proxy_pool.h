@@ -164,6 +164,10 @@ inline mem_access_proxy_t* proxy_pool_t::alloc(uint64_t flags, uint64_t window_s
     p.source_inode = inode;
     p.in_inode_base = in_inode_base;
     p.slot_index = idx;
+    /* 槽复用必须清背衬字段：上一任可能是 blob / 文件尾私有页。 */
+    p.blob_pbase = 0;
+    p.copy_pbase = 0;
+    p.copy_bytes = 0;
     p.pages.clear();      /* 应为空；双保险（clear 遍历空根，零分配） */
     p.rmap.clear();
 

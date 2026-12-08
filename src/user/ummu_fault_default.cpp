@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include "memory/AddresSpace.h"          /* AddressSpace / vm_interval / pgaccess */
+#include "memory/main_phyaddr_access_window.h"   /* PHYACC_VA（文件尾前缀拷贝） */
 #include "ummu/ummu.h"                    /* interval / proxy / fetch_page */
 #include "abi/os_error_definitions.h"     /* KURD_t / module_code / result_code */
 
@@ -71,7 +72,21 @@ KURD_t fault_efault_kurd()
         ummu_fault_kill_current(ctx, k);
     }
 
-    /* ── 4. 只补这一页：cache 属性取 interval->prot（不是 fetch 的 cache）── */
+    /* ── 4. 文件尾私有页：anon 页刚由 fetch 分配并清零，这里补拷文件尾字节。
+     * 只对绑定在「文件尾不足一页」窗口的私有 anon 页生效：
+     *   · blob 整页映射的 proxy 不设 copy_* 字段（恒 0），不会拷；
+     *   · copy_bytes 只描述窗口首页，当前最多一幕 4K；
+     *   · 命中已存在页（非首次填充）时重复拷贝同源字节，无副作用。
+     * 失败路径不变：拷贝之后仍按原流程 enable → resume / kill。 */
+    if (b->proxy->copy_bytes != 0) {
+        uint64_t n = b->proxy->copy_bytes;
+        if (n > 0x1000) n = 0x1000;   /* 当前只支持窗口首页整段拷贝 */
+        __builtin_memcpy(reinterpret_cast<void*>(PHYACC_VA(paddr)),
+                         reinterpret_cast<const void*>(PHYACC_VA(b->proxy->copy_pbase)),
+                         n);
+    }
+
+    /* ── 5. 只补这一页：cache 属性取 interval->prot（不是 fetch 的 cache）── */
     vm_interval mi{};
     mi.vpn    = ctx->vaddr >> 12;
     mi.ppn    = paddr >> 12;
@@ -83,6 +98,6 @@ KURD_t fault_efault_kurd()
         ummu_fault_kill_current(ctx, mk);
     }
 
-    /* ── 5. 映射已建立：回用户态重试故障指令（不返回）── */
+    /* ── 6. 映射已建立：回用户态重试故障指令（不返回）── */
     ummu_fault_resume_user(ctx);
 }
