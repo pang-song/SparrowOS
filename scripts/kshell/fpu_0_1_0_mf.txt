@@ -1,0 +1,22 @@
+# fpu_0_1_0_mf.txt —— 0.1.0 FPU x87 异常（#MF）斩杀验收脚本
+#
+# 一条命令：把 initramfs 里的 /tests/ufpu_mf 作为 ring-3 用户进程启动，
+# 观察窗口上限 200 ms。
+#
+# 覆盖点：
+#   1. 进程先做一次正常 FPU 操作，确保已过 #NM 懒分配（避免把分配失败
+#      误判成 #MF 路径问题）；
+#   2. 清 x87 控制字的异常屏蔽位（CW 的 IM/DM/ZM/OM/UM/PM），
+#      再 `fldz` / `fdivp` 制造 0/0 → x87 异常 → #MF（vec 16）；
+#   3. 内核 ring3 #MF 路径 `user_fault_kill("MF-user", 16, ...)` 斩杀进程。
+#
+# 判绿（三个条件同时满足）：
+#   · 串口出现 `kind=fault vec=16(MF)`（或等价的 std=16 斩杀记录）；
+#   · 进程被杀死（zombie/reaped，非 exit=7；exit 码按程序头注的失败码表）；
+#   · 无 PANIC、无 `kernel_context cause #MF`（ring0 #MF = 内核自己出了 x87 错）。
+# 若看到 vec=19 说明走成了 SSE 的 #XM 路径 → 测试程序或内核向量号映射有误。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释。
+fpu
+uexec /tests/ufpu_mf 200000
+fpu

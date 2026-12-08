@@ -1,0 +1,21 @@
+# fpu_0_1_0_xm.txt —— 0.1.0 SSE 异常（#XM）斩杀验收脚本
+#
+# 一条命令：把 initramfs 里的 /tests/ufpu_xm 作为 ring-3 用户进程启动，
+# 观察窗口上限 200 ms。
+#
+# 覆盖点：
+#   1. 进程先做一次正常 SSE 操作，确保已过 #NM 懒分配；
+#   2. `ldmxcsr` 清 MXCSR 的 ZM（除零屏蔽）位，再执行 SSE `0.0/0.0`
+#      → #XM（vec 19）；
+#   3. 内核 ring3 #XM 路径斩杀进程（与 #MF 同一套 user_fault_kill）。
+#
+# 判绿（三个条件同时满足）：
+#   · 串口出现 `kind=fault vec=19(XM)`（或等价的 std=19 斩杀记录）；
+#   · 进程被杀死（zombie/reaped，非 exit=7；exit 码按程序头注的失败码表）；
+#   · 无 PANIC、无 `kernel_context cause #XM`。
+# 若看到 vec=16 说明触发的是 x87 而非 SSE → 测试程序写错或 MXCSR 没生效。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释。
+fpu
+uexec /tests/ufpu_xm 200000
+fpu

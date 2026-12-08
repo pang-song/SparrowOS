@@ -161,7 +161,7 @@ if [ "$DO_BUILD" = 1 ]; then
     # 以前只靠手动跑 build.sh 刷新 → 二进制过期时打包会静默用旧程序。
     # 现在同一把树锁内、打包之前重编，保证镜像里就是当前源码。
     # 世代选择走环境变量（默认 0.0），不写死进配置。
-    USERLAND_GENS="${SPARROW_USERLAND_GENS:-0.0}"
+    USERLAND_GENS="${SPARROW_USERLAND_GENS:-0.0;0.1}"
     USERLAND_BUILD_DIR="$REPO/build-userland"
     log "build userland (gens=$USERLAND_GENS)"
     cmake -G Ninja -S "$REPO/userland" -B "$USERLAND_BUILD_DIR" \

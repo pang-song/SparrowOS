@@ -1,0 +1,30 @@
+# fpu_0_1_0_nm.txt —— 0.1.0 FPU 懒分配（#NM）验收脚本
+#
+# 一条命令：把 initramfs 里的 /tests/ufpu_nm 作为 ring-3 用户进程启动，
+# 观察窗口上限 200 ms（进程提前退出就立刻收尸）。
+#
+# 覆盖点：
+#   1. 进程首次执行 SSE/AVX2 指令时 CR0.TS=1 → #NM，内核在 ring3 路径
+#      懒分配 xsave_area 并 XRSTOR 后 iret 重试原指令（只分配一次）；
+#   2. 计算中途 nanosleep 数轮：每次切出 XSAVES/XSAVEOPT、切入 XRSTOR，
+#      用于验证「切出保存、切入恢复、可能换核不串味」；
+#   3. 醒来后校验 xmm/ymm 累加器仍等于预期值；
+#   4. 校验初始 MXCSR=0x1F80、x87 CW=0x037F（模板灌入正确）。
+#
+# 判绿（三个条件同时满足）：
+#   · 程序自身 user_exit(7)：串口出现
+#       `[uexec] tid=... state=zombie exit=7`
+#       `[uexec] reaped ... exit=7 ...`
+#   · 懒分配日志 **恰好一次**：`[fpu] lazy alloc tid=... size=...`；
+#     之后同一任务不得再出现第二条（重复分配 = 切换路径漏存或 #NM 重入）；
+#   · 无 PANIC、无 `kernel_context cause #NM`（ring0 #NM = 内核自己碰了 FPU）。
+# 非 7 的退出码对照 userland/0.1/ 下 ufpu_nm 源文件头注的失败码表。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释。
+#
+# 先取证环境：fpu 命令打印 xcr0/area/std/cmp/save + 每核 XGETBV 快照 + TS。
+# 这条命令是三组环境（TCG/KVM/SPDB）的统一锚点，不依赖 log.uart 开关。
+fpu
+uexec /tests/ufpu_nm 200000
+# 再查一次：lazy allocs 必须恰好 +1，live 回到 0（进程已被收尸）。
+fpu
