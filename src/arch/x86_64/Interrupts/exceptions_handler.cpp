@@ -18,6 +18,13 @@
 #include "Scheduler/per_processor_scheduler.h"        // next_task_with_routine
 #include "util/lock.h"                                // task_lock 守卫
 
+#include "Scheduler/kthread_abi.h"                    // save_user_frame_to_uctx
+#include "ummu/process_vm_table.h"                    // find_by_vaddr / vm->lock
+#include "arch/x86_64/Interrupt_system/loacl_processor.h" // K_cs_idx / K_ds_ss_idx
+
+// 懒 #PF upcall 的降落地（arch/x86_64/Interrupts/ummu_fault_entry.asm）
+extern "C" char ummu_fault_entry_stub;
+
 // ════════════════════════════════════════════════════════════════════════
 // 用户态（ring3）异常策略 —— v0.0.0.2：留证 + 标死 task + 调度走
 //
@@ -51,15 +58,150 @@ static void double_fault_handler(x64_standard_context_v2* frame,uint64_t errcode
     panic_v2(frame, "kernel_context cause #DF(Double Fault)");
 }
 
+/* ── ring3 #PF 分类：只看 errcode + VMA 权限，不读 PTE ──
+ * 返回非空 = 立刻终止的留证 tag；返回 nullptr = 可进 priv shadow（懒 #PF）。
+ * P==1 一律不进 shadow：present 的 PTE 仍缺页意味着 COW / 写保护 / 取指违例 /
+ * 保护位冲突 / 保留位被踩，都不是「补一条映射」能解决的事，留给后续代数。 */
+static const char* classify_ring3_pf(uint64_t errcode, const pgaccess& prot, bool bound)
+{
+    const bool present = (errcode & (1ull << 0)) != 0;   // P
+    const bool write   = (errcode & (1ull << 1)) != 0;   // W/R
+    const bool rsvd    = (errcode & (1ull << 3)) != 0;   // RSVD
+    const bool ifetch  = (errcode & (1ull << 4)) != 0;   // I/D
+
+    if (present) {
+        if (rsvd) return "PF-rsvd";                      // 优先于其余 present 分类
+        if (write) return prot.is_writeable ? "PF-cow" : "PF-wronly";
+        if (ifetch) return "PF-ifetch";
+        return "PF-prot";
+    }
+
+    // P==0：VMA 完全无访问权 → 根本不该有绑定；无绑定 → 没东西可补。
+    if (!prot.is_readable && !prot.is_writeable && !prot.is_executable)
+        return "PF-prot-none";
+    if (!bound) return "PF-unbound";
+    return nullptr;
+}
+
+/* 三振 tick：同 (vaddr,rip) 连续缺页累加，故障键一变就归零。
+ * 返回 true = 已超过 3 次 → 判定该 VMA 补不上，走终止。 */
+static bool pf_retry_tick(task* t, uint64_t cr2, uint64_t rip)
+{
+    if (t->pf_retry_vaddr == cr2 && t->pf_retry_rip == rip) {
+        ++t->pf_retry;
+    } else {
+        t->pf_retry_vaddr = cr2;
+        t->pf_retry_rip = rip;
+        t->pf_retry = 1;
+    }
+    return t->pf_retry > 3;
+}
+
+/* 读锁内取出的 VMA 只读快照：出锁后不再解引用 interval 的可变成员。 */
+struct pf_vma_snapshot {
+    ummu_interval_t* iv = nullptr;   // 命中的 VMA；nullptr = 无 VMA / 无 fault 回调
+    ummu_fault_fn    fault = nullptr;
+    pgaccess         prot{};
+    bool             bound = false;  // cr2 落在某个 proxy binding 窗口内
+};
+
 static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,vaddr_t liner_addr){
     excstats::count(x86_exceptions::PAGE_FAULT, (IDT_CS(frame) & 0x3) == 0x3);
     const uint64_t cs = IDT_CS(frame);
     const uint8_t  lo = (uint8_t)(cs & 0x3);
     if(lo == 0x3){
-        // 用户态 #PF：v0.0.0.2 起不再 panic —— 留证后标死 task 并切走。
-        // 懒分配代在这里换成「能补的映射补上 → 返回；补不了 → 标死 task」。
-        user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
-                             frame, errcode, (uint64_t)liner_addr, true);
+        // 用户态 #PF：先尝试懒 #PF（能补的映射补上 → 返回重试）；
+        // 分类为不可补 / 三振 / 归属链不完整时，才回退到 v0.0.0.2 的
+        // 留证 + 标死 task 兜底（user_fault_kill 原样保留）。
+        const uint64_t cr2 = (uint64_t)liner_addr;
+
+        // 与 user_fault_kill 同一条自证：GS 槽 → task → uctx → proc → vm。
+        // 任一级缺失/野指针 = 没有可托付的用户现场，直接走斩杀兜底。
+        const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+        task* t = nullptr;
+        if (t_raw != 0 && wraith::kernel_va_ok((const void*)t_raw))
+            t = (task*)t_raw;
+
+        process* p = (t != nullptr && t->uctx != nullptr) ? t->uctx->proc : nullptr;
+        process_vm_table* vm = (p != nullptr) ? p->vm : nullptr;
+
+        if (t == nullptr || p == nullptr || vm == nullptr ||
+            vm->address_space == nullptr ||
+            t->priv_stack_base == 0 || t->priv_stack_pages == 0) {
+            user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
+                            frame, errcode, cr2, true);
+        }
+
+        // 先把用户现场冻结进 uctx：priv shadow 只从 uctx 读，不再碰异常帧。
+        save_user_frame_to_uctx(t, frame);
+
+        // 读锁只覆盖 find_vaddr / find_binding；快照取出即释放。
+        // 绝不在持锁状态下调用任何 noreturn 路径（kill/atomic_load）。
+        pf_vma_snapshot snap;
+        {
+            spinrwlock_interrupt_about_read_guard g(vm->lock);
+            ummu_interval_t* iv = vm->find_by_vaddr(cr2);
+            if (iv != nullptr && iv->fault != nullptr) {
+                snap.iv    = iv;
+                snap.fault = iv->fault;
+                snap.prot  = iv->prot;
+                snap.bound = (iv->find_binding(cr2) != nullptr);
+            }
+        }
+
+        if (snap.iv == nullptr) {
+            // 无 VMA，或 VMA 声明「本区间不可缺页」→ 没有可调用的 handler。
+            user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
+                            frame, errcode, cr2, true);
+        }
+
+        const char* tag = classify_ring3_pf(errcode, snap.prot, snap.bound);
+        if (tag != nullptr) {
+            user_fault_kill(tag, x86_exceptions::PAGE_FAULT,
+                            frame, errcode, cr2, true);
+        }
+
+        if (pf_retry_tick(t, cr2, IDT_RIP(frame))) {
+            user_fault_kill("PF-retry", x86_exceptions::PAGE_FAULT,
+                            frame, errcode, cr2, true);
+        }
+
+        // ── 进入 priv shadow（RSP0 → priv_stack，iret 落到 asm 胶水）──
+        if (t->fault_depth++ != 0) {
+            panic_v2(frame,
+                     "nested #PF in priv shadow (tid=%llx cr2=%llx rip=%llx)",
+                     (unsigned long long)t->get_tid(),
+                     (unsigned long long)cr2,
+                     (unsigned long long)IDT_RIP(frame));
+        }
+
+        __builtin_memset(&t->pf_ctx, 0, sizeof t->pf_ctx);
+        t->pf_ctx.vaddr    = cr2;
+        t->pf_ctx.errcode  = errcode;
+        t->pf_ctx.t        = t;
+        t->pf_ctx.p        = p;
+        t->pf_ctx.vm       = vm;
+        t->pf_ctx.as       = vm->address_space;
+        t->pf_ctx.interval = snap.iv;
+
+        __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
+        t->priv_ctx.rdi = (uint64_t)&t->pf_ctx;                 // 第 1 参：现场 + 归属链
+        t->priv_ctx.rsi = (uint64_t)snap.fault;                 // 第 2 参：VMA handler
+        t->priv_ctx.core_ctx.idtctx.iret.rip =
+            (uint64_t)&ummu_fault_entry_stub;
+        // 栈顶向下留 64 字节红区外的余量，asm 胶水还会压 rbp。
+        t->priv_ctx.core_ctx.idtctx.iret.rsp =
+            t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
+        t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
+        t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
+        t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
+
+        t->choose = task::ctx_choose::priv;
+        t->atomic_load();   // 不返回；priv 分支 iret 到 ummu_fault_entry_stub
+
+        panic_v2(frame,
+                 "priv shadow atomic_load returned (tid=%llx cr2=%llx)",
+                 (unsigned long long)t->get_tid(), (unsigned long long)cr2);
     } else {
         // 内核态 panic；或 CS 低位【既非 0 也非 3】= 异常帧已被踩坏。
         // 原实现后者两个分支都不进 → 静默 iretq 回野帧（报告 w22：首爆 #PF 被吞的放大器）。

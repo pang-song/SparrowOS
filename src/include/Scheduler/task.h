@@ -87,6 +87,17 @@ public:
     ummu_fault_ctx_t pf_ctx = {};
     uint32_t fault_depth = 0;
 
+    /* 懒 #PF 三振计数（per-task）。
+     * 语义：只对「同 (pf_retry_vaddr, pf_retry_rip) 的连续缺页」累加；
+     *       一旦故障键变了（换 vaddr 或换指令），计数归零并从 1 重新计。
+     *       pf_retry > 3 → 判定 VMA 补不上（handler 反复 resume 后原指令
+     *       仍缺页），走终止而不是无限重试。
+     * 为什么挂 task 不放栈：resume 回用户后任务可能被抢占，栈上状态早没了；
+     *       计数必须跨「raw #PF → priv shadow → 用户重试 → 再次 #PF」整圈存活。 */
+    uint32_t pf_retry = 0;
+    uint64_t pf_retry_vaddr = 0;
+    uint64_t pf_retry_rip = 0;
+
     enum ctx_choose { priv, u_ctx, vCPU };
     ctx_choose choose = priv;
 
