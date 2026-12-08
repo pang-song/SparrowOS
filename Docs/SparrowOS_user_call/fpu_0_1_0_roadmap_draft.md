@@ -122,8 +122,12 @@ switch_in(t):
 | 程序 | 行为 | 期望 |
 |---|---|---|
 | `ufpu_nm` | 首次执行 SSE/AVX2（触发 `#NM`）→ 计算 → `nanosleep` 数轮 → 校验 xmm/ymm 累加器；检查初始 `MXCSR=0x1F80`、x87 CW=`0x037F` | `exit(7)`；串口出现**一次**懒分配日志，之后无 `#NM` |
-| `ufpu_mf` | 清 x87 异常屏蔽位后 `fldz / fdivp` → `#MF` | `kind=fault vec=16(MF)`，进程被杀，无 PANIC |
-| `ufpu_xm` | `ldmxcsr` 清 ZM 位后 SSE `0/0` → `#XM` | `kind=fault vec=19(XM)`，进程被杀，无 PANIC |
+| `ufpu_mf` | 清 x87 CW 的 IM/ZM 后 `1.0 / 0.0` → `#MF` | `kind=fault vec=16(MF)`，进程被杀，无 PANIC |
+| `ufpu_xm` | `ldmxcsr` 清 IM/ZM 后 SSE `0/0` → `#XM` | `kind=fault vec=19(XM)`，进程被杀，无 PANIC |
+
+> 屏蔽位已按实测修正：`0.0/0.0` 触发的是 IE（invalid），`1.0/0.0` 触发的是
+> ZE（divide-by-zero）；只清一个位不会产生异常。两个程序都先做一次正常 SSE
+> 热身，把「懒分配」与「异常斩杀」两个现场分开。
 
 > `ufpu_nm` 的 `nanosleep` 是**故意**的：它是 0.1.0 里唯一能强制任务切出
 > （可能换核）的合法路径，用来验证「切出保存、切入恢复、迁移不串味」。
@@ -148,31 +152,86 @@ switch_in(t):
 
 ## 4. 验证矩阵与判绿锚点
 
-| 组 | 载体 | 期望 `XCR0` | 保存方式 | 判据 |
+| 组 | 载体 | 实测 `XCR0` | 保存方式 | 判据 |
 |---|---|---|---|---|
-| T1 | QEMU/TCG `-cpu max` | `0x7`（P2） | `XSAVEOPT`（TCG 无 XSAVES） | 横幅；`ufpu_nm` exit=7；`ufpu_mf/xm` 斩杀 |
-| T2 | PSLaptop KVM `-cpu host` | 以实测为准（可能 `0xE7`） | 有 XSAVES 则 `XSAVES` | 同上；记录真实 `XCR0`/面积 |
-| T3 | LpVice 裸机 + SPDB | 预期 `0xE7`（P3） | `XSAVES` | 同上；实机报告进 `real_mechain_test` |
+| T1 | QEMU/TCG `-cpu max` | `0x7`（P2） | `XSAVEOPT`（TCG 无 XSAVES） | `ufpu_nm` exit=7 + `lazy allocs 0→1`；**mf/xm 不判绿**（见下） |
+| T2 | PSLaptop KVM `-cpu host` | `0x7`（host 透传的实际值） | `XSAVES`（KVM 报 XSAVES，即使 XCR0 只有 AVX） | nm exit=7；**mf vec16**；**xm vec19** |
+| T3 | LpVice 裸机 + SPDB | 预期 `0xE7`（P3） | `XSAVES` | 同 T2；实机报告进 `real_mechain_test` |
 
-**启动横幅（机器可读）**：
+> **TCG 不投递 x87/SIMD 异常（2026-12-09 实测）**：同一份 `ufpu_mf`/`ufpu_xm`
+> 在 TCG 下分别 exit=99/98（异常被忽略），在 KVM 下正确得到 vec16/vec19。
+> 所以 TCG 组只判 `#NM` 懒分配与 xstate 保存/恢复；**错误斩杀路径的判绿
+> 必须落在 KVM 与裸机上**。这不是内核分支差异，是 TCG 模拟的放水，写进
+> `real_mechain_test` 的实测记录。
+>
+> **KVM 抓到的真实 bug**：`XRSTOR` 自身受 `CR0.TS` 约束。`nm_restore` /
+> `switch_in` 原顺序是先 `XRSTOR` 再清 TS，KVM 上首次 FPU 直接 ring0
+> `#NM`（RIP 落在 `xrstor`），TCG 不报。已改为先清 TS 再 `XRSTOR`。
+
+**启动横幅（机器可读，`log.uart=1` 时才进串口）**：
 
 ```
 [fpu] xcr0=0x7 area=832 std=832 cmp=832 save=XSAVEOPT xstate=on
 [fpu] ap cpu=1 xcr0 ok
 ```
 
+> **取证件必须用 kshell `fpu`，不能只靠启动横幅**：`var/boot.cfg` 默认
+> `log.uart=0`，TCG 实测串口从 `boot.cfg: unpack` 直接跳到 `##KSH_READY##`，
+> 内核启动期 `init_printk` 一行都看不到。`fpu` 命令走 kshell 输出（串口 /
+> SPDB 都可见），并带每核 `XGETBV` 快照，是三组环境的统一锚点。
+
+```
+[fpu] xcr0=0x7 area=832 std=832 cmp=832 save=XSAVEOPT
+[fpu] cpu=0 xgetbv=0x7 ok=1
+[fpu] cpu=1 xgetbv=0x7 ok=1
+[fpu] ts=0
+```
+
+判据里的 `xcr0/area/save` 以这条命令为准；`ts` 在 kshell 上下文应为 1
+（内核绊线），用户态运行期间才会是 0。
+
 **必须同时满足**：
 
 1. 横幅的 `xcr0` 与设计档一致，`save=` 与硬件能力一致（TCG 必须是 `XSAVEOPT`）；
-2. `ufpu_nm` 首次使用前 TS=1，出现一次 `[fpu] lazy alloc tid=... size=...`，之后同一任务
-   无第二次分配；
+2. `ufpu_nm` 首次使用前 TS=1；uexec 前后各跑一次 `fpu`，`lazy allocs`
+   必须恰好 `0→1`、`live` 回到 0、`bytes` 等于 `area_size`；
+   （异常上下文的 `pr_*` 只进全局环、不进 kshell 的 `exec_log_slice`，
+   所以不能靠日志行判绿。）
 3. `ufpu_mf` → `vec=16(MF)`；`ufpu_xm` → `vec=19(XM)`；均 `kind=fault`，无 PANIC；
+   **TCG 不投递这两类异常，只在 KVM / 裸机判**；
 4. `kernel.elf` 反汇编 `xmm/ymm/zmm/k` 命中数 = 0（放行 boot 模板的
    `fninit/ldmxcsr/xsave(s)` 指令本身，它们不带向量寄存器操作数）；
 5. 三组都 **无 PANIC**，且 TCG/KVM 的 `run-script.sh` 末行 `RESULT=OK`。
 
 **实机数据归属**：机器事实、原始串口、实测 cycle 全部进 `real_mechain_test`；
 kernel 仓只放机制与判据（宪法 §7.8）。
+
+### 4.1 实施状态（2026-12-09）
+
+| 阶段 | commit | 状态 |
+|---|---|---|
+| WP1 boot 地基 + `fpu` 命令 | `1ec22c3` | ✅ TCG 4 核 `0x7/832/XSAVEOPT/ok=1` |
+| WP5 userland 0.1 + 三个程序 | `d6a77d5` | ✅ 独立构建、check_elf 全过 |
+| WP2+3+4 分配/切换/#NM/#MF | `386aca5` | ✅ TCG nm；KVM nm/mf/xm |
+| ufpu_mf 的 x87 助记符修正 | `d88704c` | ✅ KVM vec16 |
+| WP6 门禁/脚本/默认世代 | `fc8b9f9` | ✅ 门禁 0 命中 |
+
+**已跑矩阵**：
+
+| 组 | nm | mf | xm | 0.0 回归 |
+|---|---|---|---|---|
+| TCG | exit=7，lazy 1 | exit=99（TCG 不投递） | exit=98（TCG 不投递） | smoke OK |
+| KVM(host) | exit=7，lazy 1 | vec=16(MF) | vec=19(XM) | umem exit=7；负例 vec14 |
+| LpVice | 待跑 | 待跑 | 待跑 | — |
+
+**测试链路的两个坑（已写进提交信息）**：
+
+1. `build_image.sh` 默认优先 `var/initramfs_config.json`（本机覆盖）。
+   CI/验收必须显式传
+   `--initramfs-config "$PWD/configs/initramfs_config.json"`，否则新脚本
+   和 0.1 程序不进镜像，SCRIPT 前端会停在 `##KSH_READY##` 后等不到脚本。
+2. `run-script.sh` 的 `INIT_ELF` 默认取 `out/human/init.elf`；必须同时传
+   `INIT_ELF=<out-dir>/init.elf`，否则页表/内核修复不会进被测镜像。
 
 ---
 
