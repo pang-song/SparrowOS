@@ -296,6 +296,15 @@ SMEP/SMAP 开）。
 `RIP=0xffff8000000287a3`）。代价是用户态也能 `WRFSBASE`，与 Linux 一致；
 FS base 仍然逐任务保存（切出读 MSR）。
 
+> **SDM 口径（容易被二手资料带偏，这里写死）**：`CR4.FSGSBASE` **不是**
+> "只允许 CPL3"的开关。Vol 3A 2-19 只写"Enables the instructions
+> RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE"；Vol 2B 4-543 的 64 位 #UD 条件
+> 只有三条——LOCK 前缀、`CR4.FSGSBASE=0`、`CPUID.7.0:EBX[0]=0`，**没有 CPL**。
+> 也就是说 CPL0 执行这四条同样受该位约束。"用户态可用"是这个位存在的
+> *动机*（CPL0 本来就能走 `RDMSR/WRMSR IA32_FS_BASE`），不是它的语义边界。
+> 推论：想禁掉用户态 `WRFSBASE` 不能清这个位（会连内核 `rdgsbase` 一起废掉），
+> 只能把内核改成 `RDMSR` 或接受现状。
+
 **开启 SMEP/SMAP 暴露出的真实 bug（已修）**：`init/kernel_mmu.cpp` 的
 **2MB / 1GB 叶子**把 U/S 位硬编码为 1（user），只有 4KB 叶子按
 `acc.is_kernel` 计算。`.text` 正好 2MB 对齐、`.bss` 12MB，都走大页 ⇒
