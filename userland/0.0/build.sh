@@ -1,68 +1,35 @@
 #!/usr/bin/env bash
 #
-# userland/0.0/build.sh —— v0.0.0 用户程序构建 + 严格 ELF ABI 自检
+# userland/0.0/build.sh —— 0.0 世代单独构建入口（人类快速迭代用）
 #
-# 产出 userland/0.0/build/<app>（当前：uhello、nanosleep、ufault×4），
-# 不碰内核构建（不取 .build.lock、不写 out/human、不调 scripts/build_image.sh）。
+# 真正的构建定义在 userland/CMakeLists.txt + userland/0.0/CMakeLists.txt；
+# 本脚本只是「只刷 userland、不碰 kernel」的便捷入口，不取树锁、
+# 不写 out/human、不调 scripts/build_image.sh。
 #
-# 严格 ABI 自检的判据在 userland/tools/check_elf.sh（与 CMake POST_BUILD
-# 共用同一份脚本），本文件不再内联拷贝。
-
+# 全量镜像构建（kernel + userland + initramfs）走 scripts/build_image.sh，
+# 它会在同一把树锁内调用同一个 CMake 工程，保证打包的永远是刚编出来的产物。
+#
+# 环境变量：
+#   SPARROW_USERLAND_OPT  覆盖优化档（默认 -O0；压测可传 -O2）
+#   BUILD_DIR             覆盖构建目录（默认 <repo>/build-userland）
+#   CMAKE_BIN             覆盖 cmake 可执行（默认 cmake）
 set -euo pipefail
-
-# readelf 的输出被 grep/awk 解析，锁死 C locale（否则本地化标题会变中文）。
-export LC_ALL=C
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-out_dir="$here/build"
-check="$here/../tools/check_elf.sh"
+build_dir=${BUILD_DIR:-$repo/build-userland}
+CMAKE_BIN=${CMAKE_BIN:-cmake}
 
-CXX=${CXX:-g++}
+configure_args=(
+    -G Ninja
+    -S "$repo/userland"
+    -B "$build_dir"
+    -DCMAKE_CXX_COMPILER=/usr/bin/g++
+    -DSPARROW_USERLAND_GENS=0.0
+)
+if [ -n "${SPARROW_USERLAND_OPT:-}" ]; then
+    configure_args+=("-DSPARROW_USERLAND_OPT=$SPARROW_USERLAND_OPT")
+fi
 
-mkdir -p "$out_dir"
-
-# ------------------------------------------------------------------ #
-# 构建一个 app：公共 runtime + 单个 app 源文件                        #
-# ------------------------------------------------------------------ #
-build_one() {
-    local name=$1
-    local src=$2
-    shift 2
-    local elf="$out_dir/$name"
-
-    echo "== build: $elf"
-    "$CXX" \
-        -std=c++23 \
-        -ffreestanding -nostdlib -static \
-        -fno-exceptions -fno-rtti \
-        -fno-threadsafe-statics -fno-use-cxa-atexit \
-        -fno-stack-protector -fno-PIC -no-pie \
-        -mgeneral-regs-only \
-        -fno-asynchronous-unwind-tables -fno-unwind-tables \
-        -Wall -Wextra \
-        -Wl,--build-id=none \
-        -Wl,-z,max-page-size=0x1000 \
-        -Wl,-z,noseparate-code \
-        -I "$here/include" \
-        -I "$repo/src/include" \
-        -T "$here/link/user.ld" \
-        "$@" \
-        "$src" "$here/runtime/runtime.cpp" \
-        -lgcc \
-        -o "$elf"
-
-    echo "== size: $(stat -c '%s bytes' "$elf")"
-    "$check" "$elf"
-}
-
-build_one uhello     "$here/apps/uhello/uhello.cpp"
-build_one nanosleep  "$here/apps/nanosleep/nanosleep.cpp"
-# 同一份 ufault.cpp 编三个程序，各触发一种 ring3 异常（#PF / #UD / #DE）。
-build_one ufault_pf  "$here/apps/ufault/ufault.cpp" -DUF_KIND=1
-build_one ufault_ud  "$here/apps/ufault/ufault.cpp" -DUF_KIND=2
-build_one ufault_de  "$here/apps/ufault/ufault.cpp" -DUF_KIND=3
-build_one ufault_gp  "$here/apps/ufault/ufault.cpp" -DUF_KIND=4
-
-echo "== result"
-echo "all apps: strict ELF ABI OK -> $out_dir"
+"$CMAKE_BIN" "${configure_args[@]}" >/dev/null
+exec "$CMAKE_BIN" --build "$build_dir"
