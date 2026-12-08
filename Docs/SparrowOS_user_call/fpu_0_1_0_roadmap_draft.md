@@ -156,7 +156,7 @@ switch_in(t):
 |---|---|---|---|---|
 | T1 | QEMU/TCG `-cpu max` | `0x7`（P2） | `XSAVEOPT`（TCG 无 XSAVES） | `ufpu_nm` exit=7 + `lazy allocs 0→1`；**mf/xm 不判绿**（见下） |
 | T2 | PSLaptop KVM `-cpu host` | `0x7`（host 透传的实际值） | `XSAVES`（KVM 报 XSAVES，即使 XCR0 只有 AVX） | nm exit=7；**mf vec16**；**xm vec19** |
-| T3 | LpVice 裸机 + SPDB | 预期 `0xE7`（P3） | `XSAVES` | 同 T2；实机报告进 `real_mechain_test` |
+| T3 | LpVice 裸机 + SPDB | **`0xE7`（P3）** | **`XSAVES`** | 同 T2；8 核实测一致；数据见 `real_mechain_test/data/fpu_0_1_0_lpvice_20261209.md` |
 
 > **TCG 不投递 x87/SIMD 异常（2026-12-09 实测）**：同一份 `ufpu_mf`/`ufpu_xm`
 > 在 TCG 下分别 exit=99/98（异常被忽略），在 KVM 下正确得到 vec16/vec19。
@@ -215,6 +215,7 @@ kernel 仓只放机制与判据（宪法 §7.8）。
 | WP2+3+4 分配/切换/#NM/#MF | `386aca5` | ✅ TCG nm；KVM nm/mf/xm |
 | ufpu_mf 的 x87 助记符修正 | `d88704c` | ✅ KVM vec16 |
 | WP6 门禁/脚本/默认世代 | `fc8b9f9` | ✅ 门禁 0 命中 |
+| WP7 三组验证 | 本文 + `e60ec25`（test 仓） | ✅ TCG / KVM / LpVice |
 
 **已跑矩阵**：
 
@@ -222,7 +223,7 @@ kernel 仓只放机制与判据（宪法 §7.8）。
 |---|---|---|---|---|
 | TCG | exit=7，lazy 1 | exit=99（TCG 不投递） | exit=98（TCG 不投递） | smoke OK |
 | KVM(host) | exit=7，lazy 1 | vec=16(MF) | vec=19(XM) | umem exit=7；负例 vec14 |
-| LpVice | 待跑 | 待跑 | 待跑 | — |
+| LpVice | exit=7，lazy 1（2432 B） | **vec=16(MF)** | **vec=19(XM)** | 8 核 `XGETBV=0xE7` |
 
 **测试链路的两个坑（已写进提交信息）**：
 
