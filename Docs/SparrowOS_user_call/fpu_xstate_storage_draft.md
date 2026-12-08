@@ -18,8 +18,9 @@
 2. **保存用 `XSAVES`（压缩格式）+ `XRSTOR(S)`**；无 `XSAVES` 时退 `XSAVEOPT`，
    再退 `XSAVE`。`FXSAVE`（512 B，只覆盖 x87+SSE）不能作为主路径。
 3. **每任务区按「压缩格式最大尺寸」分配，但懒分配**：从没碰过 FPU 的任务 0 字节。
-4. **切换用 owner 跟踪**：状态已经在硬件里的那个任务，切回来只清 `CR0.TS`，
-   不 `XRSTOR`。单用户线程 0.1 的常态切换成本因此是 **0**。
+4. **保存急切、恢复按需、分配懒**：用过 FPU 的任务**切出即 `XSAVES`**
+   （迁移安全的最低成本实现），切入时「有区就 `XRSTOR`」；从未用过的任务
+   只切 `CR0.TS`，0 字节 0 周期。`TS` 同时充当内核绊线。
 5. **将来开 AMX 时用 `XFD` 分层**：`TILEDATA` 单组件 8 KiB，是大头；
    只在任务被授予 AMX 时才扩区。本代不开，结构保留。
 6. **`IA32_XSS = 0`**：PT / CET_U / CET_S / UINTR 这些监督态组件不进用户任务区。
@@ -145,32 +146,66 @@ xstate_cap   // 容量（按档位，AMX 授权后变大）
 xstate_flags // FPU_LIVE（硬件里是本任务的） / AMX_GRANTED
 ```
 
-### 5.3 切换（owner 跟踪）
+### 5.3 切换策略：保存急切、恢复按需、分配懒
+
+三条不变量：
+
+- **I1** 某个任务的状态只可能在两处：它的内核区，或当前 CPU 的寄存器。
+- **I2** 用过 FPU 的任务切出时，状态必须已经落到它的区（迁移安全）。
+- **I3** 内核任何时刻 `CR0.TS=1`，除非正在运行一个已把状态装入寄存器的用户任务。
 
 ```
-switch_to(next):
-    if next.xstate_flags & FPU_LIVE:      # 状态就在硬件里
-        CR0.TS = 0                         # 什么都不做
-    else if next.xstate_ptr == null:       # 从未用过 FPU
-        CR0.TS = 1                         # 等到第一条 FPU 指令再 #NM
-    else:
-        XRSTOR(S) next.xstate_ptr
-        next.flags |= FPU_LIVE; CR0.TS = 0
+switch_in(t):
+    if t.xstate_ptr != null:        # 以前用过 FPU
+        XRSTOR(S) t.xstate_ptr
+        CR0.TS = 0
+    else:                           # 从未用过
+        CR0.TS = 1                  # 第一条 FPU 指令再 #NM
 
-    若 prev 是 FPU_LIVE 且 prev != next:
-        XSAVES prev.xstate_ptr
-        prev.flags &= ~FPU_LIVE
+switch_out(t):
+    if CR0.TS == 0:                 # 这一片里 FPU 真被用过
+        XSAVES t.xstate_ptr
+    CR0.TS = 1                      # 无论存没存，切出即上绊线
 ```
 
-- 单用户线程 0.1：用户任务 `FPU_LIVE` 一直为真，切到内核线程再切回来，
-  既没有 `XSAVES` 也没有 `XRSTOR`——**零成本**。
-- 只有「两个都用 FPU 的执行流真正交替」时才付 ~110 cycles（`XSAVE+FXRSTOR` 实测）。
+**为什么不能像早期草案那样「owner 跟踪、切回来不 XRSTOR」**：
+任务可能被唤醒到另一颗 CPU。留在本核寄存器里的状态对另一颗核不可见；
+若等「下一个需要 FPU 的人先存旧的」，就会把陈旧寄存器写回同一个任务的区，
+**覆盖掉它在另一颗核上的新状态**。所以「用过就存」才是迁移安全的最低成本实现。
+（0.3 若 profiling 证明切换成本有意义，再考虑「切出位置可预知」时的延迟保存；
+那需要调度器在 dequeue 时就知道下次落点，属于优化不属于地基。）
 
-### 5.4 `#NM` 处理（懒分配）
+**为什么切入「有区就装」而不是一律靠 #NM**：
+`#NM` 是一次异常（数百 cycles），`XRSTOR` 约 45 cycles。已经用过 FPU 的任务
+大概率继续用，装比异常便宜；真正的懒只留给「从未用过」的任务。
 
-- 分配区（size class = `cmp_size`）→ 从模板 `memcpy` 初始化 →
-  `XRSTOR(S)` → 清 `TS` → 记 `FPU_LIVE` → `iret` 重试指令。
-- 若 `IA32_XFD_ERR` 非 0：这是 AMX 未授权，不是懒分配 → 走权限/斩杀路径。
+**为什么切出无条件 `TS=1`**：
+`TS` 不只是懒加载开关，还是**内核绊线**——内核线程或中断若意外执行 SSE，
+会在 `#NM` 里立刻暴露成 panic，而不是静默改坏用户寄存器。
+这是「能力最大化」必须配的安全网：用户态拿到了全部 xstate，内核就必须
+证明自己一根 XMM 都没碰。
+
+成本：
+
+| 切换 | 代价 |
+|---|---|
+| 从未用过 FPU 的任务 ⇄ 任意 | 0（只切 `TS`） |
+| 用过 FPU ⇄ 用过 FPU | `XSAVES` + `XRSTOR` ≈ 105 cyc |
+| 用过 FPU → 从未用过 | `XSAVES` ≈ 60 cyc |
+| 内核线程 ⇄ 内核线程 | 0 |
+
+0.1 单用户线程：用户任务只在 exit / nanosleep 时切出，全程最多两次 `XSAVES`。
+
+### 5.4 `#NM` 处理
+
+- **先看 CS**：ring0 的 `#NM` 只有一个含义——内核代码碰了 FPU → `panic_v2`。
+  这条断言是 I3 绊线的落点，也是"能力最大化"下唯一能守住内核纯净的硬检查。
+- ring3：
+  - 有区 → `XRSTOR`；
+  - 无区 → 分配（size class = `cmp_size`）→ 从模板 `memcpy` → `XRSTOR`；
+  - 清 `TS`，`iret` 重试被中断的那条指令。
+- 若 `IA32_XFD_ERR` 非 0：那是 AMX 未授权，不是懒分配 → 走权限/斩杀路径
+  （本代不开 AMX，只留判据）。
 
 ### 5.5 AMX 分层（P5）
 
@@ -189,16 +224,28 @@ switch_to(next):
 - 任务退出：区回 slab；**重新分配时一律从模板重灌**，不信任旧内容（防跨进程泄漏）。
 - 内核线程不分配；`u_ctx_t` 的 `xcr0_mask/fs_base/xsave_area` 字段直接启用（已有）。
 
+### 5.7 能力最大化配套的两条守卫
+
+1. **内核不得出现向量指令**（硬门禁）：`kernel.elf` 反汇编中不允许出现
+   `xmm/ymm/zmm/k` 寄存器操作数。`-mgeneral-regs-only` 是编译期约束，
+   反汇编扫描是**结果期**约束——它能抓到"某个模块漏了选项"或"链接进来的
+   libgcc 特化"这类编译期管不到的情况。加进 CI，失败即红。
+   - 唯一例外：boot 期生成初始模板的 `FNINIT` / `LDMXCSR` / `XSAVES`，
+     在单线程、`TS=0` 下执行一次，需在清单里显式放行。
+2. **`XCR0` 每核一致**：迁移要求所有 CPU 的 `XCR0` 相同。boot 每核各设一次，
+   并断言 `XGETBV(0) == FPU_MASK`；不一致就是 bug，不是性能问题。
+
 ---
 
 ## 6. 时空预算
 
 | 场景 | P2（AVX 档） | P3（AVX-512 档） |
 |---|---|---|
-| 不用 FPU 的任务 | 0 B / 0 cyc | 0 B / 0 cyc |
-| 只核内核线程间切换 | 0 B / 0 cyc | 0 B / 0 cyc |
-| 用 FPU、但只有一个执行流 | 832 B / 0 cyc | 2432 B / 0 cyc |
-| 两个 FPU 执行流交替 | 832 B / ~110 cyc/切 | 2432 B / ~100 cyc/切 |
+| 整个生命周期不用 FPU | 0 B / 0 cyc | 0 B / 0 cyc |
+| 内核线程之间切换 | 0 B / 0 cyc | 0 B / 0 cyc |
+| 首次使用 FPU（分配 + 模板） | 832 B / 一次 `#NM` | 2432 B / 一次 `#NM` |
+| 用过 FPU 的任务切出 | 0 / ~60 cyc | 0 / ~55 cyc |
+| 切回用过 FPU 的任务 | 0 / ~45 cyc | 0 / ~45 cyc |
 | 100 个线程都碰 FPU | 81 KiB | 238 KiB |
 
 > 上表的切换成本取自两台测试机用户态实测的 `XSAVE+FXRSTOR`
