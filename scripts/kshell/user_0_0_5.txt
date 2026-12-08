@@ -3,7 +3,7 @@
 # 一条命令：把 initramfs 里的 /tests/ucongruent 作为 ring-3 用户进程启动，
 # 观察窗口上限 200 ms（进程提前退出就立刻收尸）。
 #
-# 被测程序用 userland/0.0/link/user_congruent.ld 链接，两个 PT_LOAD 的
+# 被测程序用默认的 userland/0.0/link/user_relaxed.ld 链接，两个 PT_LOAD 的
 # p_offset / p_vaddr 都**不是** 4K 对齐，但满足唯一的硬约束
 #   p_offset ≡ p_vaddr (mod 4K)
 #   LOAD0: off=0x180  vaddr=0x401180 filesz=0xe80 memsz=0xe80 (R E)

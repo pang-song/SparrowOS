@@ -13,7 +13,7 @@
 #   · FileSiz / MemSiz 不要求 4K 对齐（部分文件页 + BSS 零页）；
 #   · Offset / VirtAddr 也不要求各自 4K 对齐，只要求二者同余；
 #   · 内核按 page_align(vaddr) 起映射、用 offset-delta 修正文件偏移。
-# 见 userland/0.0/link/user_congruent.ld 与 apps/ucongruent。
+# 见 userland/0.0/link/user_relaxed.ld（0.0 世代的默认脚本）。
 # 任一条不满足 → 打印原因并 exit 1（不留「看着像通过」的半成品）。
 #
 # 独立成脚本而不是内联在构建系统里：CMake 的 POST_BUILD 与 build.sh

@@ -7,8 +7,8 @@
  *     · 文件尾不足一页：私有 anon 页 + 拷文件尾 + 其余零；
  *     · BSS / 文件后部分：匿名零页。
  *
- * 本程序用 link/user_unpadded.ld 链接，故意让 RW PT_LOAD 的
- * FileSiz / MemSiz 都不是 4K 整数倍，然后逐字节核对：
+ * 本程序用默认的 link/user_relaxed.ld 链接，RW PT_LOAD 的 FileSiz / MemSiz
+ * 都不是 4K 整数倍，然后逐字节核对：
  *   1. 文件背衬数据 g_data 的内容与编译期常量 pattern 完全一致
  *      （证明文件尾确实被拷进用户页，没有被截断 / 错位）；
  *   2. 从 `__file_data_end`（.data 最后一个字节之后）到所在 4K 页末尾

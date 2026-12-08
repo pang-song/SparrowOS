@@ -3,8 +3,8 @@
 # 一条命令：把 initramfs 里的 /tests/ucompat 作为 ring-3 用户进程启动，
 # 观察窗口上限 200 ms（进程提前退出就立刻收尸）。
 #
-# 被测程序用 userland/0.0/link/user_unpadded.ld 链接，RW PT_LOAD 的
-# FileSiz / MemSiz 故意都不是 4K 整数倍（p_vaddr / p_offset 仍页对齐）。
+# 被测程序用默认的 userland/0.0/link/user_relaxed.ld 链接，RW PT_LOAD 的
+# FileSiz / MemSiz 都不是 4K 整数倍，且 vaddr/offset 带 0x180 页内偏移。
 # 程序内部逐字节核对：
 #   · 文件背衬数据 g_data 与编译期常量 pattern 一致（文件尾被完整拷入）；
 #   · __file_data_end..所在 4K 页末尾 全 0（部分文件页零填充）；
