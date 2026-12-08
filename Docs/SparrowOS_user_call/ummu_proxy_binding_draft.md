@@ -375,7 +375,7 @@ KURD 事件 / reason 编号（新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`�
 | 5 | 部分 munmap 后访问被删范围 | 缺页 → 无 VMA → `PF-user` 斩杀 |
 | 6 | 部分 munmap 产生空洞 | 空洞内 anon 页被释放（FPA 账目下降），不进 swap |
 | 7 | 部分 munmap 共享 proxy 的一段 | 另一 binding 仍可读写；页不被误释放 |
-| 8 | brk 增长后写入 / 收缩后访问 | 增长页零初始化；收缩后访问斩杀 |
+| 8 | brk 增长后写入 / 收缩后访问；页内增长、跨页增长、mprotect 切过 heap 后再增长 | 增长页零初始化；收缩后访问斩杀；顶部 prot 不被错误继承（见 §15） |
 | 9 | 现有 0.0.0 / 0.0.1 回归 | `uhello/ustack/ucompat/ucongruent/ufault_*/nanosleep` 全绿 |
 
 ---
@@ -408,3 +408,160 @@ KURD 事件 / reason 编号（新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`�
   永不进入 swap。`chunk.state = SWAPPED` 的编码在此代落地。
 - **shared file mmap**：同一 proxy 被多 AS 绑定，`C` 跨进程求并集，本文件的
   不变量直接适用。
+
+---
+
+## 15. brk / heap 的三层窗口增长
+
+> 0.0.2 的 brk 实现依据。`sbrk` 是 libc 包装（`old + inc` 后调 `brk`），
+> 内核只实现 `brk(addr)`；`addr` 是**新的绝对 program break**，不是增量。
+
+### 15.1 三层窗口
+
+heap 是纯匿名、只向上长，所以把「上界」和「当前大小」分成三层：
+
+```
+start_brk                     brk (= process.brk)
+    │                              │
+    │←──── binding.bytes ─────────→│      ← 跟着 brk 缓慢增长（只改 bytes）
+    │                              │
+    │←──────── proxy.window_size ──────────────────────────────→│
+    │                              │      ← 创建时一次到顶，永不修改
+    ├── interval [vbase, vend) ────┤      ← vbase 不动，只改 vend
+```
+
+| 层 | 字段 | 取值 | 是否随 brk 变 |
+|---|---|---|---|
+| 用户可见 | `process.brk` | 用户请求的**精确字节地址** | ✅ |
+| VMA | `heap_iv.vend` | `align_up(process.brk)` | ✅（页粒度） |
+| 映射窗口 | `top_binding.bytes` | `heap_iv.vend - top_binding.vbase` | ✅（页粒度） |
+| 背衬上界 | `proxy.window_size` | `USER_VA_ARENA_TOP - 段起点`（一次设定） | ❌ |
+
+**为什么页粒度**：`interval.vend` / `binding.bytes` 必须是页对齐（VMA / PTE 粒度）；
+用户传入的 `brk` 可以非页对齐，内核记录精确值，映射向上取整到页。
+最后那个不满一页的部分被映射、但逻辑上超出 break（Linux 同语义，程序不应访问）。
+
+### 15.2 不变量（§2 的补充）
+
+- **H1**：`start_brk ≤ process.brk < USER_VA_ARENA_TOP`；`start_brk` 由加载器
+  设为 `align_up(max(p_vaddr + p_memsz))`，终生不变。
+- **H2**：heap 顶段存在时，`heap_iv.vend == align_up(process.brk)`。
+- **H3**：heap 顶 binding 满足 `binding.vbase + binding.bytes == heap_iv.vend`。
+- **H4**：`binding.proxy_off + binding.bytes ≤ proxy.window_size`（I3 的特例）。
+- **H5**：`proxy.window_size` 创建后**永不修改**；因此其它路径无锁读它仍然安全。
+
+### 15.3 PCB 字段
+
+`process`（或 PCB）新增：
+
+```cpp
+uint64_t start_brk = 0;   // 页对齐，加载器设定
+uint64_t brk       = 0;   // 用户可见的精确 break（可非页对齐）
+```
+
+`process_map_segments` 成功后：`start_brk = brk = align_up(max(segs[i].vend))`。
+初始不建 heap interval / proxy；堆为空时 `brk(0)` 返回 `start_brk`。
+
+### 15.4 增长
+
+```
+sys_brk(addr):
+    if addr == 0: return process.brk            // 查询（Linux 原始系统调用语义）
+    if addr < start_brk || addr >= TOP: return -ENOMEM
+
+    need_vend = align_up(addr)
+    if need_vend == 当前 vend:                   // 页内增长
+        process.brk = addr; return addr
+
+    if 顶段存在:
+        检查后邻 interval（vbase >= 当前 vend）的 vbase >= need_vend，否则 -ENOMEM
+        if 顶段 prot 是 heap 默认 RW:
+            heap_iv.vend      = need_vend
+            top_binding.bytes = need_vend - top_binding.vbase
+        else:
+            // 顶段被 mprotect 改过权限，不能继承 → 新建一段 RW
+            new_iv = interval_create(当前 vend, need_vend - 当前 vend, RW)
+            proxy_off = top_binding.proxy_off + top_binding.bytes   // 接着原窗口
+            bind(new_iv, top_binding.proxy, 当前 vend,
+                 need_vend - 当前 vend, proxy_off)                 // ref++
+    else:                                        // 堆为空：首次增长
+        create proxy(ANON lazy, window_size = TOP - start_brk)
+        iv = interval_create(start_brk, need_vend - start_brk, RW)
+        bind(iv, proxy, start_brk, need_vend - start_brk, proxy_off = 0)
+
+    process.brk = addr
+    return addr                                  // 成功返回新 brk
+```
+
+- **不建任何 PTE**：增长仍然是懒的，首次访问才触发 `#PF → fetch_page`。
+- 页内增长（`align_up` 不变）只改 `process.brk`，VMA/binding 不动。
+- 冲突检查在 `need_vend` 与后邻 VMA 之间做；撞上就 `-ENOMEM`（glibc 会退回 mmap）。
+
+### 15.5 收缩
+
+```
+new < 当前 brk:
+    need_vend = align_up(new)
+    // 1) 先撤 PTE
+    if need_vend < 顶段 vend:
+        disable PTE [need_vend, 顶段 vend)
+    // 2) 从顶向下删整段（mprotect / munmap 可能制造多段）
+    while 存在 interval 且其 vbase >= need_vend:
+        disable 其全部 PTE
+        ummu_unbind_all(iv)          // 绑定 ref--；可能触发 proxy 释放
+        destroy interval
+    // 3) 处理跨过 need_vend 的那一段
+    if 顶段 vbase < need_vend < 顶段 vend:
+        disable PTE [need_vend, 顶段 vend)
+        top_binding.bytes = need_vend - top_binding.vbase
+        iv.vend = need_vend
+    // 4) 释放变孤儿的页
+    for 受影响的 proxy: ummu_proxy_sweep_holes(proxy)
+    process.brk = new
+```
+
+- 顺序固定：**撤 PTE → 改/删 VMA 与 binding → sweep 释放页**；反过来会留下悬空 PTE。
+- 缩回 `start_brk`：binding `bytes == 0` 不合法（`ummu_bind` 要求 > 0），
+  直接 unbind + 销毁 interval + `ummu_proxy_put`；下次增长重建（窗口重新
+  `TOP - start_brk`）。
+- 收缩后内容不保留：被 sweep 的页下次缺页得到**新的零页**（与 Linux shrink 语义一致）。
+
+### 15.6 mprotect 切过 heap 之后再增长
+
+- 增长只作用于**最顶部**那段；
+- 顶段 prot 不是 heap 默认 RW（例如 `PROT_NONE` / `PROT_READ`）时，**不扩它**，
+  而是在 `[old_vend, need_vend)` 新建 RW interval，并复用同一个 proxy 的窗口
+  （`proxy_off = 顶 binding 末尾偏移`）。这样新页拿到 RW，不继承保护属性；
+- 相邻同 prot 段可留待后续 merge，不在 0.0.2 做。
+
+### 15.7 与 munmap 打洞的关系
+
+- `process.brk` 只表示 `[start_brk, brk)` 这个逻辑上界；`munmap` 可以在其中打洞，
+  brk 的语义不因此改变（洞就是洞，访问照样缺页 → 无 VMA → 斩杀）。
+- 收缩时「从顶向下删段」按实际存在的 interval 走，遇到洞就跳过；
+  增长时若 `old_vend` 处没有顶段（顶部被 munmap 掉），按 §15.4 的「堆为空 / 新建段」
+  分支处理。
+
+### 15.8 锁与原子性
+
+- `brk` 是 class 1 SHADOW 调用（可分配、可缺页），入口持 `process_vm_table.lock` 写锁
+  做 VMA / binding 变更；
+- `process.brk`、`interval.vend`、`binding.bytes` 在**同一临界区**更新；
+- `binding.bytes` 会被 `proxy.rmap` 的覆盖计算（sweep / reclaim）读取，
+  0.0.x 依赖「单用户线程、无并发读者」；0.3 多线程后需要补 interval pin /
+  引用计数（§13 待办 6）；
+- PTE 撤除与 TLB flush 在元数据变更之前完成；两段式（收集 → 放锁 → 刷）不变。
+
+### 15.9 与 §12 验收的对应
+
+除 §12 第 8 条外，brk 额外覆盖：
+
+| # | 用例 | 期望 |
+|---|---|---|
+| 8a | `brk` 非页对齐增长（页内） | 只改 `process.brk`，不建 VMA/页 |
+| 8b | 跨页增长后写入 | 新页零初始化；`vend` 与 `bytes` 同步 |
+| 8c | 收缩到页中间 | 只改 `process.brk`；页不撤 |
+| 8d | 收缩跨页后访问尾部 | 缺页斩杀；FPA 页数下降（sweep 生效） |
+| 8e | `mprotect(PROT_NONE)` 顶部一段后再增长 | 新段 RW；保护段不被扩张 |
+| 8f | 堆缩回 `start_brk` 再增长 | interval/proxy 重建；旧内容不保留 |
+| 8g | `brk` 增长撞上 mmap 区 | `-ENOMEM`，不破坏既有映射 |
