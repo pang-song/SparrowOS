@@ -16,6 +16,7 @@
 #include "Scheduler/sched_handoff.h"   // [FIX-F3/F4/F5] 每核运行任务登记 / 调度门 初始化
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
+#include "arch/x86_64/core_hardwares/fpu_xstate.h"   // FPU 解禁 boot 地基（WP1）
 #include "arch/x86_64/core_hardwares/ioapic.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
 #include "boot/boot_cfg.h"        // g_boot_cfg.require_i8042（硬性启动要求）
@@ -292,6 +293,13 @@ extern "C" void kernel_start()
     //   放在 AP bring-up 之前：日志顺序就是「BSP 先报自己的，再逐个 AP 报」，
     //   对照起来最直观。MSR 是 per-logical-processor，BSP 这一份只代表 BSP。
     if (g_boot_cfg.cpu_msr_report_bsp) msr_report_emit("bsp");
+
+    // ── FPU 解禁 boot 地基：CPUID 门槛 + XCR0 剪枝 + 全局模板 ──────────
+    //   必须在 ap_init_one_by_one 之前：AP 的 fpu::boot_load_ap() 直接读
+    //   这里 release 发布的 g_fpu.xcr0，读到 0 即 boot fatal（roadmap R5）。
+    //   模板放 .bss 静态区，不依赖 FPA，所以放在 task/sched 初始化之后只是
+    //   为了让日志顺序落在「内核基础设施已就绪」这一段。
+    fpu::boot_probe_bsp();
 
     bsp_init_kurd = ap_init_one_by_one();
     if (error_kurd(bsp_init_kurd)) {

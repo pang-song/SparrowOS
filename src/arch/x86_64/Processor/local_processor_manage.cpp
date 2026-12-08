@@ -2,6 +2,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"
+#include "arch/x86_64/core_hardwares/fpu_xstate.h"   // AP xstate 加载（WP1）
 #include "arch/x86_64/msr_report.h"
 #include "boot/boot_cfg.h"
 #include "log/printk.h"
@@ -85,6 +86,13 @@ extern "C" uint64_t ap_bootstrap_init()
      * 是 per-logical-processor，BSP 代读不到别的核的值（这正是这份报告的意义）。
      * 默认关；开启后每个核往日志环里打「一条 MSR 一行」，崩溃时最后一行即证据。 */
     if (g_boot_cfg.cpu_msr_report_ap) msr_report_emit("ap");
+
+    /* ── 5c. FPU/xstate 加载（WP1）──────────────────────────────────────
+     * 位置硬约束：必须在 GS/CPU 号可用之后（boot_load_ap 的日志用
+     * fast_get_processor_id 走 GS 槽），也必须在任何用户态任务可能被调度
+     * 之前。AP 不自己探测：读 BSP 发布的 g_fpu.xcr0 → XSETBV → 双重断言，
+     * 失败走 boot fatal（收尸），不降级。 */
+    fpu::boot_load_ap();
 
     // ── 6. 返回 hdstacks 中本核的 rsp0 栈底 ──────────────────────────
     return self->tss.rsp0;

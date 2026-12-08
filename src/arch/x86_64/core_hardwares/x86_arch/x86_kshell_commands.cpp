@@ -17,6 +17,7 @@
 #include "util/OS_utils.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/core_hardwares/HPET.h"
+#include "arch/x86_64/core_hardwares/fpu_xstate.h"     // g_fpu：模板 + 每核 XCR0 快照
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/port_io.h"
 #include "ktime.h"                                    // GetTime_in_os / get_microsecond_stamp
@@ -552,6 +553,60 @@ KURD_t cmd_cr(const line_t* line, exec_log_slice& out) {
     return ok;
 }
 
+// ── fpu ──────────────────────────────────────────────────────
+//
+// 三组环境（TCG/KVM/SPDB）的取证入口：启动横幅走 init_printk，但
+// var/boot.cfg 里 log.uart=0 时它不进串口，串口从 boot.cfg: unpack 直接到
+// ##KSH_READY##。所以把「模板参数 + 每核 XCR0 快照 + 当前 CR0.TS」做成一条
+// 只读命令，不依赖任何启动日志开关。
+//
+// 输出格式刻意固定（可 grep）：
+//   [fpu] xcr0=0x... area=... std=... cmp=... save=XSAVES
+//   [fpu] cpu=<c> xgetbv=0x... ok=<0|1>
+//   [fpu] ts=<0|1>
+// 每个非 0 快照槽一行；ok = 该核 xcr0 是否等于 BSP 发布的全局值。
+static const char* fpu_save_name(uint32_t k) {
+    switch (static_cast<fpu::save_kind>(k)) {
+        case fpu::save_kind::XSAVES:   return "XSAVES";
+        case fpu::save_kind::XSAVEOPT: return "XSAVEOPT";
+        case fpu::save_kind::XSAVE:    return "XSAVE";
+    }
+    return "?";
+}
+
+KURD_t cmd_fpu(const line_t* line, exec_log_slice& out) {
+    (void)line;
+    KURD_t ok = make_ok();
+    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+
+    if (__atomic_load_n(&fpu::g_fpu.ready, __ATOMIC_ACQUIRE) == 0) {
+        out.print(klog::level::INFO, "[fpu] not ready\n");
+        return ok;
+    }
+
+    const uint64_t xcr0 = __atomic_load_n(&fpu::g_fpu.xcr0, __ATOMIC_ACQUIRE);
+    out.print(klog::level::INFO,
+              "[fpu] xcr0=0x%llx area=%u std=%u cmp=%u save=%s\n",
+              (unsigned long long)xcr0,
+              (unsigned)fpu::g_fpu.area_size,
+              (unsigned)fpu::g_fpu.std_size,
+              (unsigned)fpu::g_fpu.cmp_size,
+              fpu_save_name(fpu::g_fpu.save_kind));
+
+    // 只读每核快照；非 0 槽 = 该核已经跑过 boot_probe_bsp / boot_load_ap。
+    for (uint32_t c = 0; c < 64; ++c) {
+        const uint64_t got = fpu::g_fpu.cpu_xcr0[c];
+        if (got == 0) continue;
+        out.print(klog::level::INFO, "[fpu] cpu=%u xgetbv=0x%llx ok=%u\n",
+                  (unsigned)c, (unsigned long long)got,
+                  (unsigned)(got == xcr0 ? 1u : 0u));
+    }
+
+    const uint64_t cr0 = read_cr0();
+    out.print(klog::level::INFO, "[fpu] ts=%u\n", (unsigned)((cr0 >> 3) & 1u));
+    return ok;
+}
+
 // ── hpet ──────────────────────────────────────────────────────
 
 KURD_t cmd_hpet(const line_t* line, exec_log_slice& out) {
@@ -661,6 +716,8 @@ static const kshell_v2_cmd_t g_x86_v2_command_table[] = {
         cmd_apic,     command_risk_level_t::SAFE, false},
     {"cr",       "Read control register <0|2|3|4>",
         cmd_cr,       command_risk_level_t::SAFE, false},
+    {"fpu",      "FPU/xstate template + per-CPU XCR0 snapshot",
+        cmd_fpu,      command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t X86_V2_CMD_COUNT =

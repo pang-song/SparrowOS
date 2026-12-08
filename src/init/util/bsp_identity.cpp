@@ -314,14 +314,25 @@ void bsp_identity_report(uint32_t logical_processor_count)
     //   于是"FPU 真的可用"变成一条前提。这条前提若被固件换版打破，init 会
     //   在第一条 SSE 指令上静默死掉（#NM/#UD → 异常链），排查看不到任何线索。
     //   所以把 CR0/CR4 的几个关键位打进第一屏：ts/em 应为 0，osfxsr/osxmexcpt 应为 1。
+    //
+    //   avx 一项曾误读 CR4 bit27（那是 OSXSAVE 之外的保留位，CR4 根本没有 AVX 位）。
+    //   「AVX 是否可用」的判据是 XCR0 的 bit2（YMM 状态被使能），前提是
+    //   CR4.OSXSAVE=1 且执行 XGETBV 合法；OSXSAVE=0 时打 0 而不是猜。
     {
         uint64_t cr0 = 0, cr4 = 0;
         asm volatile("mov %%cr0, %0" : "=r"(cr0));
         asm volatile("mov %%cr4, %0" : "=r"(cr4));
+        const uint64_t osxsave = (cr4 >> 18) & 1u;
+        uint64_t avx = 0;
+        if (osxsave) {
+            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            asm volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            avx = ((uint64_t)xcr0_hi << 32 | xcr0_lo) >> 2 & 1u;
+        }
         init_printk("bsp: fpu cr0.ts=%lu cr0.em=%lu cr4.osfxsr=%lu cr4.osxmexcpt=%lu "
-                    "cr4.osxsave=%lu cr4.avx=%lu",
+                    "cr4.osxsave=%lu avx=%lu",
                     (unsigned long)((cr0 >> 3) & 1u), (unsigned long)((cr0 >> 2) & 1u),
                     (unsigned long)((cr4 >> 9) & 1u), (unsigned long)((cr4 >> 10) & 1u),
-                    (unsigned long)((cr4 >> 18) & 1u), (unsigned long)((cr4 >> 27) & 1u));
+                    (unsigned long)osxsave, (unsigned long)avx);
     }
 }
