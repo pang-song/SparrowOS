@@ -133,6 +133,8 @@ P3 同理：标准 2688（Hi16_ZMM 结束于 2687），压缩 2432。
 | XSAVE | `1:ECX[26]` | 唯一可用的保存族（见 §4） |
 | AVX | `1:ECX[28]` | 设备矩阵地板之上；隐含 XSAVE，但仍显式检查 |
 | **AVX2** | `7.0:EBX[5]` | **项目设备矩阵的硬地板** |
+| SMEP | `7.0:EBX[7]` | CR4 基线静态置位；不满足会 #GP |
+| SMAP | `7.0:EBX[20]` | 同上；内核访问用户页必须 `stac/clac` |
 
 - 位置：**`init.elf` Phase 0，identity 横幅之后、建页表之前**。那里还能用
   `init_printk` 把缺哪一项打清楚，`init_fatal::halt(SRC_LOC())` 收尸；
@@ -140,8 +142,10 @@ P3 同理：标准 2688（Hi16_ZMM 结束于 2687），压缩 2432。
 - `kernel.elf` 启动期**再断言一次**（同一组位）：kernel 将来可能被别的 loader
   装载，不能假设 init 已经查过。
 - 声明 AVX2 为地板是**项目范围决定**，不是硬件事实：x86-64 官方基线只到 SSE2。
-  代价是 `-cpu qemu64` 这类调试档跑不起来，所以留一个显式逃生门
-  （`boot.cfg` 的 `fpu.require_avx2=0`，默认 1，**只给调试，真机与 CI 不得关**）。
+  代价是 `-cpu qemu64` 这类调试档跑不起来。
+- **没有运行时逃生门**：CR0/CR4 基线是**静态宏**（`processor_baseline.inc`），
+  在 asm 入口直接写死；`boot.cfg` 开关救不了「CR4 位不存在」的 #GP。
+  要跑更老的硬件只能改宏重编 —— 这正是它作为硬门槛而不是配置项的原因。
 
 **动态探查（不设门槛）**：AVX-512 是否开，只看
 `CPUID.7.0:EBX[16]`（AVX512F）与 `CPUID.0DH.0:EAX` 的 bit5/6/7；
@@ -275,6 +279,30 @@ switch_out(t):
      在单线程、`TS=0` 下执行一次，需在清单里显式放行。
 2. **`XCR0` 每核一致**：迁移要求所有 CPU 的 `XCR0` 相同。boot 每核各设一次，
    并断言 `XGETBV(0) == FPU_MASK`；不一致就是 bug，不是性能问题。
+
+### 5.8 CR0 / CR4 基线（`processor_baseline.inc`）
+
+BSP 与 AP 共用一份宏，读-改-写（不写常量，保留本文件不拥有的位，例如
+`CR4.FRED` bit32）。实测值：`CR0=0x80050033`、`CR4=0x3706e8`（KVM/MTL，
+SMEP/SMAP 开）。
+
+| 寄存器 | 置 1 | 清 0 | 理由 |
+|---|---|---|---|
+| CR0 | PE MP NE WP AM PG | EM TS | 有 FPU；内核也受只读页约束；`TS` 由切换逻辑按任务管理 |
+| CR4 | DE PAE MCE PGE OSFXSR OSXMMEXCPT **FSGSBASE** PCIDE OSXSAVE **SMEP SMAP** | PSE PCE UMIP LA57 PKE | SSE/xstate 可用；内核不许执行/访问用户页；FSGSBASE 是内核自己 `RDGSBASE` 的前提 |
+
+**FSGSBASE 为什么必须开**：`GS_complex.h::get_gs_base()` 与 `scheduler/yield.asm`
+都用 `rdgsbase`；关掉后内核第一条就 `#UD`（2026-12-08 KVM 实测，
+`RIP=0xffff8000000287a3`）。代价是用户态也能 `WRFSBASE`，与 Linux 一致；
+FS base 仍然逐任务保存（切出读 MSR）。
+
+**开启 SMEP/SMAP 暴露出的真实 bug（已修）**：`init/kernel_mmu.cpp` 的
+**2MB / 1GB 叶子**把 U/S 位硬编码为 1（user），只有 4KB 叶子按
+`acc.is_kernel` 计算。`.text` 正好 2MB 对齐、`.bss` 12MB，都走大页 ⇒
+内核代码/数据在页表里是「用户可访问」。SMEP 一开，取指立刻 `#PF`
+（`err=0x11`，`RIP=CR2=0xffff8000000153e3`）；SMAP 一开，写 `.bss`
+立刻 `#PF`（`err=0x3`，`CR2=0xffff800000866860`）。两处叶子已改为
+`!acc.is_kernel`。这不是「SMEP 太严」，是页表权限本来就错了。
 
 ---
 

@@ -1,6 +1,7 @@
 ; 物理地址类型 (MAXPHYADDR ≤ 52)
 %define phys_addr_t dq
 %include "check_point.inc"
+%include "processor_baseline.inc"   ; CR0/CR4 统一基线（BSP/AP 共用）
 ; 页大小数组
 %define PAGE_SIZE_IN_LV_0 (1 << 12)    ; NORMAL_4kb_MASK_OFFSET
 %define PAGE_SIZE_IN_LV_1 (1 << 21)    ; NORMAL_2MB_MASK_OFFSET
@@ -94,10 +95,7 @@ cli
     ; 加载GDT
     lgdt [gdt_descriptor]
     ; 设置CR0寄存器，启用保护模式
-    mov eax, cr0
-    or eax, 1                           ; Set PE (Protection Enable) bit
-    
-    mov cr0, eax
+    ENSURE_CR0_PE                       ; Set PE (Protection Enable) bit
     
     ; 长跳转到保护模式代码段
     jmp 0x8:.ap_start_pe               ; 使用代码段选择子0x08 (代码段在GDT中的偏移)
@@ -125,14 +123,8 @@ bits 32
     ; 随后 :134 置 PG 时 PE=0 且 PG=1 → #GP(0)，AP 永远进不了长模式。
     ; （2026-11-03 LpVice 取证：AP 栈实模式异常帧 IP=0x407b 正落在置 PG 的那条
     ;   mov cr0 上；详见 Docs/Debug/BUG_ap_cr0_cpuid_shift_count.md）
-    mov eax, cr0
-    or eax, 1                           ; 保住/重置 PE，别让 cpuid 的 EAX 生效
-    mov cr0, eax
-    mov eax, cr4
-    or eax, 1<<5
-    and eax, ~(((1 << 12)))    ; 修复位运算表达式语法
-    and eax, ~(((1 << 4)))     ; 修复位运算表达式语法
-    mov cr4, eax
+    ENSURE_CR0_PE                       ; 保住/重置 PE，别让 cpuid 的 EAX 生效
+    APPLY_CR4_PE_TRANSITION             ; 仅 PAE + 清 LA57/PSE；完整基线留给 64 位段
     mov eax, [assigned_cr3]
     mov cr3, eax
     mov ecx, 0xC0000080
@@ -148,13 +140,7 @@ bits 32
 .ap_start_64:
 bits 64
 
-    mov rax, cr0
-    or rax, (1<<5)|(1<<16)
-    mov cr0, rax
-
-    mov rax, cr4
-    or rax, 0x668| (1<<17)|(1<<16)|(1<<8)|(1<<7)|(1<<18)
-    mov cr4, rax
+    APPLY_PROCESSOR_BASELINE            ; AP 的 CR0/CR4 统一基线
     
     mov rax, ap_bootstrap_init
     call rax                                                             
@@ -250,12 +236,7 @@ _kernel_Init:
     rdmsr
     or eax, (1<<11)|(1<<8)|1
     wrmsr
-    mov rax, cr0
-    or rax, (1<<16)
-    mov cr0, rax
-    mov rax, cr4
-    or rax, 0x668| (1<<17)|(1<<16)|(1<<8)|(1<<7)|(1<<18)
-    mov cr4, rax
+    APPLY_PROCESSOR_BASELINE            ; BSP 的 CR0/CR4 统一基线
     ; 注意：ap_init_patch_idt_pe 不在这里调用。它补的是低半 .ap_bootstrap_data
     ; 的 idt_table_pe（AP real→pe 用），其内容由 mem_init::load_low_half_segments
     ; 从 kimg 装载并映射；在 _kernel_Init 阶段低半尚未就位，写了必炸。
