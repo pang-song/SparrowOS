@@ -1,5 +1,5 @@
 /*
- * userland/apps/uhello/uhello.cpp —— v0.0.0 验收程序
+ * userland/0.0/apps/uhello/uhello.cpp —— v0.0.0 验收程序
  *
  * 覆盖 Docs/SparrowOS_user_call/mmap_munmap_exit_v0.0.0_draft.md §6：
  *   1. mmap(3*4K, RW, PRIVATE|ANONYMOUS, -1, 0)，返回页对齐、非负；

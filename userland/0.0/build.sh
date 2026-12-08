@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# userland/build.sh —— v0.0.0 用户程序构建 + 严格 ELF ABI 自检
+# userland/0.0/build.sh —— v0.0.0 用户程序构建 + 严格 ELF ABI 自检
 #
-# 产出 userland/build/<app>（当前：uhello、nanosleep），
+# 产出 userland/0.0/build/<app>（当前：uhello、nanosleep），
 # 不碰内核构建（不取 .build.lock、不写 out/human、不调 scripts/build_image.sh）。
 #
 # 严格 ABI 自检（对应 Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md §1）：
@@ -19,7 +19,7 @@ set -euo pipefail
 export LC_ALL=C
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-repo=$(cd "$here/.." && pwd)
+repo=$(cd "$here/../.." && pwd)
 out_dir="$here/build"
 
 CXX=${CXX:-g++}

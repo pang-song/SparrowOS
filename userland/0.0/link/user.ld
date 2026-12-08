@@ -1,5 +1,5 @@
 /*
- * userland/link/user.ld —— v0.0.0 用户程序独立链接脚本
+ * userland/0.0/link/user.ld —— v0.0.0 用户程序独立链接脚本
  *
  * 契约（见 Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md §1）：
  *   每个 PT_LOAD:

@@ -1,5 +1,5 @@
 /*
- * userland/include/user_runtime.h —— v0.0.0 用户程序侧 runtime 接口
+ * userland/0.0/include/user_runtime.h —— v0.0.0 用户程序侧 runtime 接口
  *
  * 只声明「程序侧自己负责」的东西（user_program_profile_v0.0_draft.md §2）：
  *   - 入口 user_main()（由 runtime/runtime.cpp 的 _start 调用）；
