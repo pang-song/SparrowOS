@@ -9,6 +9,8 @@
 > → `Docs/KERNEL_REFERENCE.md`，需要时再查，不注入 prompt
 > 锁的分法/锁序/登记表 → 独立档案 `Docs/LockDiscipline.md`
 > commit 粒度与 message 细则 → 本文 §七；CI/验证入口 → 本文 §八
+> 用户态主线（UABI 路线图/版本规划）→ `Docs/SparrowOS_user_call/uabi_versioning_draft.md`，
+> 按需读取、不注入 prompt；版本纪律硬约束 → 本文 §九
 
 ---
 
@@ -29,6 +31,7 @@
 | 11 | 每一跳 commit 必须可编译，目标过 TCG 摸到运行时（`RESULT=KSHELL`） | §7.4 |
 | 12 | 仓库分工：kernel 仓只放代码与纯工程文档；实机实验报告、机器隐私数据（MAC / 序列号 / IP / 凭据）、寄存器与内存原始采样、日志路径一律进 `real_mechain_test` 仓 | §7.8 |
 | 13 | 禁止「清零代替构造」：非平凡类型必须真构造；结构体清零一律 `__builtin_memset(&obj, 0, sizeof obj)`，由 `-Werror=class-memaccess` 兜底 | §3.4 |
+| 14 | UABI 版本纪律：major/minor/patch 触发条件、同 major 兼容、新调用只追加不复用；路线图按需读 `uabi_versioning_draft.md`，不注入 prompt | §9 |
 
 ---
 
@@ -378,6 +381,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 - 本文件（宪法）= **规则**（system prompt，保持精简；事实性内容一律外链 `KERNEL_REFERENCE.md`）
 - `Docs/KERNEL_REFERENCE.md` = **考古事实**（可滞后于代码，随代码同步更新）
 - `Docs/LockDiscipline.md` = **锁的唯一总表**（分法/锁序/登记表；锁改动只改它，不改本文件）
+- 用户态路线图 = `Docs/SparrowOS_user_call/uabi_versioning_draft.md`（**当前主菜**，按需读取；版本纪律硬约束在本文 §9）
 - 设计草案 → `_draft.md`；编译 + 测试 + 冷却后才升 `_spec.md`（生命周期见工作区 `HISTORIAN.md`）
 
 ---
@@ -572,6 +576,33 @@ GOP 屏幕（`src/utils/kshell_v2_screen.cpp`），**永不入串口**。所以�
 - 判绿要同时看 `RESULT=KSHELL` **和** `REASON=MATCH`；`REASON=TIMEOUT`
   一律按"没确认到运行时"处理。交叉验证见
   `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md` §2.1。
+
+---
+
+## 九、用户态主线与 UABI 版本纪律（2026-12-08 修宪）
+
+> 当前工程主菜是**用户态**：在 UABI 草案基础上迭代，逐步完成用户程序跑起来的全链路。
+> 本章只写「必须怎么做」；路线图现状（世代表、0.0.x 细分、待拍板）留在草案按需读取。
+
+**指针（按需读取，不注入 prompt）：**
+
+- 路线图 / 版本规划入口：`Docs/SparrowOS_user_call/uabi_versioning_draft.md`
+- 用户态设计文档全目录：`Docs/SparrowOS_user_call/`（ABI、ELF 加载、exit/reap、
+  fault upcall、进程 PCB 等各自的 `*_draft.md`）
+- 原始排序依据：`Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`
+
+**版本纪律（硬约束，源自 `uabi_versioning_draft.md` §1 的共识）：**
+
+1. **三段号 `major.minor.patch` 语义固定**：major = 旧用户程序必须重写（换入口机制、
+   class 编码重排、执行模型重写）；minor = 新能力代（新调用族 / 新 ABI 面）；
+   patch = 同代兼容增补（新调用 / 新 flag / 行为补齐）。
+2. **版本号只管用户可见契约**（调用号、class、寄存器、语义、errno、结构体布局）；
+   内部里程碑（FPU 解禁、VFS、线程等）不必然动版本号——「解禁 FPU」本身不是 ABI 变更。
+3. **兼容政策**：同一 major 内旧调用语义不变；新调用只追加、编号不复用，废弃返回
+   `-ENOSYS`；改某个调用的 class = 破坏性变更（要么 major，要么新 nr）；
+   errno 映射 / 结构体字节布局变更 = 破坏性变更。
+4. **版本规划文档是 draft**：世代表顺序、待拍板项由设计方拍板，AI 不得自行挪动
+   调用的首次版本归属；草案升级为 spec 仍走 编译 + 测试 + 冷却 三关（`HISTORIAN.md`）。
 
 ---
 
