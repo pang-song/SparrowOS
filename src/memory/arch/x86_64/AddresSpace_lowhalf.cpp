@@ -798,3 +798,132 @@ sub_step_invalid:
     }
     return fatal;
 }
+
+/* ════════════════════════════════════════════════════════════════════════
+ * protect_low_half_range — 只改 access / cache 位，保留 ppn
+ *
+ * 为什么直接写 PTE 而不是复用 enable_low_half_vm_interval：
+ *   · enable 需要 paddr（它把整页重新填一遍），而 blob 页不在 proxy.pages 里，
+ *     调用方根本拿不到 paddr；走 vaddr_to_paddr 还要为每页多做一次 walk。
+ *   · enable 会重写 present / accessed / dirty 等位，本身也会动 pages_set 统计
+ *     和 occupied_size；mprotect 不应该改占用账目。
+ * 所以这里做一次只读 walk + 原位改写：
+ *   · 上级表项不存在 → 该页未映射，跳过（不是错误）；
+ *   · 命中 1GB / 2MB 大页 → 失败（无法在不拆页的前提下只改子范围权限）；
+ *   · 4KB 页 present → 保留 page_addr / accessed / dirty / reserved，
+ *     只改 RW / US / XD / PAT / PWT / PCD / global。
+ *
+ * TLB 方案：
+ *   · CR3 正好是本 AS 时，逐页 invlpg（精确、开销与页数线性）；
+ *   · 否则不能用 invlpg（它只作用于当前 CR3），退化为 INVPCID type 2
+ *     （all-context，忽略 PCID）。用户页 is_global=0，所以整机失效不会漏。
+ *     调用方若日后在别的 AS 上下文中调用，应自行评估 shootdown 成本。
+ *
+ * 不分配页、不改 VMA、不更新 occupied_size。
+ * ════════════════════════════════════════════════════════════════════════ */
+KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+                                             pgaccess access)
+{
+    KURD_t success = default_success();
+    KURD_t fail = default_fail();
+    KURD_t fatal = default_fatal();
+    success.event_code = EVENT_CODE_ENABLE_VMENTRY;
+    fail.event_code = EVENT_CODE_ENABLE_VMENTRY;
+    fatal.event_code = EVENT_CODE_ENABLE_VMENTRY;
+
+    if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
+        return fail;
+    }
+    if (npages == 0) return success;                 /* 空范围 = no-op */
+    if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+        return fail;
+    }
+    const uint64_t start_vaddr = vpn << 12;
+    const uint64_t end_vaddr   = start_vaddr + (npages << 12);
+    if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+        return fail;
+    }
+
+    const cache_table_idx_struct_t cache =
+        cache_strategy_to_idx(access.cache_strategy);
+
+    uint64_t cr3_raw = 0;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3_raw));
+    const bool is_current = (align_down(cr3_raw, _4KB_SIZE) == pml4_phybase);
+
+    {
+        spinrwlock_interrupt_about_write_guard lock_guard(lock);
+
+        for (uint64_t i = 0; i < npages; ++i) {
+            const uint64_t cur_vpn = vpn + i;
+
+            /* 每页从 PML4 重新走：范围一般不跨页表边界，但按页独立最稳。 */
+            const uint16_t pml4_index  = (cur_vpn >> 27) & 0x1FF;
+            const uint16_t pdpte_index = (cur_vpn >> 18) & 0x1FF;
+            const uint16_t pde_index   = (cur_vpn >> 9)  & 0x1FF;
+            const uint16_t pte_index   =  cur_vpn        & 0x1FF;
+
+            const uint64_t pml4_addr =
+                pml4_phybase + pml4_index * sizeof(PageTableEntryUnion);
+            const uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+            if (!(pml4_raw & PageTableEntry::P_MASK)) continue;   /* 未映射 */
+            const PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+            const phyaddr_t pdpt_base = (pml4e.pml4.pdpte_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pdpte_addr =
+                pdpt_base + pdpte_index * sizeof(PageTableEntryUnion);
+            const uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+            if (!(pdpte_raw & PageTableEntry::P_MASK)) continue;
+            if (pdpte_raw & PDPTE::PS_MASK) goto huge_page_unsupported;  /* 1GB */
+
+            const PageTableEntryUnion pdpte = { .raw = pdpte_raw };
+            const phyaddr_t pde_base = (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pde_addr = pde_base + pde_index * sizeof(PageTableEntryUnion);
+            const uint64_t pde_raw = PHYACC_READU64(pde_addr);
+            if (!(pde_raw & PageTableEntry::P_MASK)) continue;
+            if (pde_raw & PDE::PS_MASK) goto huge_page_unsupported;       /* 2MB */
+
+            const PageTableEntryUnion pde = { .raw = pde_raw };
+            const phyaddr_t pt_base = (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pte_addr = pt_base + pte_index * sizeof(PageTableEntryUnion);
+            const uint64_t pte_raw = PHYACC_READU64(pte_addr);
+            if (!(pte_raw & PageTableEntry::P_MASK)) continue;   /* 未映射：跳过 */
+
+            PageTableEntryUnion np = { .raw = pte_raw };   /* 保留 page_addr 等 */
+            np.pte.RWbit        = access.is_writeable;
+            np.pte.KERNELbit    = !access.is_kernel;
+            np.pte.EXECUTE_DENY = !access.is_executable;
+            np.pte.global       = access.is_global;
+            np.pte.PWT          = cache.PWT;
+            np.pte.PCD          = cache.PCD;
+            np.pte.PAT          = cache.PAT;
+            PHYACC_WRITEU64(pte_addr, np.raw);
+
+            if (is_current) {
+                const vaddr_t va = cur_vpn << 12;
+                asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+            }
+        }
+    }
+
+    if (!is_current) {
+        /* 非当前 AS：不能用 invlpg。INVPCID type 3 = all-context including
+         * globals（type 2 不含 global；用户页 is_global=0，但 type 3 更保险）。
+         * 描述符 16 字节：PCID + 线性地址；type 3 忽略二者内容。 */
+        struct { uint64_t pcid; uint64_t vaddr; } desc = { 0, 0 };
+        const uint64_t type = 3;
+        asm volatile("invpcid (%1), %0"
+                     :
+                     : "r"(type), "r"(&desc)
+                     : "memory");
+    }
+    return success;
+
+huge_page_unsupported:
+    /* 大页无法在不拆分的前提下只改子范围权限；调用方应先避免大页 VMA。 */
+    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY_CANT_SPLIT;
+    return fail;
+}

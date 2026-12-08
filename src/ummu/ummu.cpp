@@ -19,10 +19,12 @@
  *   · interval      —— 堆对象，ummu_interval_create 产、ummu_interval_destroy 消；
  *                      销毁前必须 bindings 为空（先 ummu_unbind_all）。
  *   · proxy         —— 全局池槽，ummu_proxy_*_create 产（refcount=1，创建方持有）、
- *                      ummu_proxy_destroy 消（丢弃创建引用）。
- *   · anon proxy    —— 拥有 FPA exact 物理页；destroy 逐页 exact free。
- *   · blob proxy    —— 不拥有 blob 背衬；destroy 不释放 blob_pbase。
- *   · proxy_node_t  —— ummu_bind 逐个 new；ummu_unbind_all 从两条链摘除后 delete。
+ *                      ummu_proxy_put 放弃一个非绑定引用；归零才 pages 释放 + 还槽。
+ *                      绑定引用由 ummu_bind / ummu_unbind_node 维护。
+ *   · anon proxy    —— 拥有 FPA exact 物理页；释放路径逐页 exact free。
+ *   · blob proxy    —— 不拥有 blob 背衬；释放不释放 blob_pbase。
+ *   · proxy_node_t  —— ummu_bind 逐个 new；ummu_unbind_node / unbind_all 从两条链
+ *                      摘除后 delete，绑定引用 --。
  *   · 物理页        —— 只有 anon proxy 拥有；blob 背衬归 loader/PCB。
  * ════════════════════════════════════════════════════════════════════════ */
 
@@ -111,6 +113,77 @@ phyaddr_t     g_pool_pbase  = 0;
 bool          g_pool_ready  = false;
 
 inline bool kurd_failed(const KURD_t& k) { return error_kurd(k); }
+
+/* ── refcount 归零后的真正释放（内部 helper，调用前 refcount 必须已是 0）──
+ *
+ * 顺序（草案 §10）：anon 物理页逐页 exact free → pages.clear() → 池槽归还。
+ * rmap 必须已空（refcount==0 正常意味着没有 binding；这里仍显式复核，
+ * 不静默吞掉悬空反查链）。
+ * 页释放沿用既有 destroy 风格：在 proxy->lock 的 IF=0 临界区内做
+ * （LockDiscipline §3.4.1 受控例外；FreePagesAllocator 不睡眠）。
+ */
+KURD_t ummu_release_proxy_impl(mem_access_proxy_t* proxy, KURD_t& kurd)
+{
+    if (proxy == nullptr) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+    if (!g_pool_ready) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
+                          UMMU_ERR::REASONS::NOT_INITIALISED);
+        return kurd;
+    }
+
+    const bool is_anon = (proxy->flags & UMMU_PROXY_ANON) != 0;
+    uint64_t freed_pages = 0;
+
+    {
+        spinlock_interrupt_about_guard g(proxy->lock);
+        if (!proxy->rmap.empty()) {
+            kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
+                              UMMU_ERR::REASONS::RMAP_NOT_EMPTY);
+            return kurd;
+        }
+
+        if (is_anon) {
+            for (auto it = proxy->pages.begin(); it != proxy->pages.end(); ++it) {
+                const in_window_chunk& c = *it;
+                if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
+                    (void)FreePagesAllocator::free(c.real_address, 4096,
+                                                   /*exact=*/true);
+                    ++freed_pages;
+                }
+            }
+        }
+        /* RBTree 无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
+        proxy->pages.clear();
+    }
+
+    /* 观测回扣：teardown 在会话 kthread 里跑（取不到用户 process）→ 不回扣，
+     * 正好符合「reap 打印在 release 之前」的口径。 */
+    obs_anon_free(obs_current_process(), freed_pages);
+
+    if (!g_pool->free(proxy)) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
+                          UMMU_ERR::REASONS::REFCOUNT_NOT_ZERO);
+        return kurd;
+    }
+
+    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
+    return kurd;
+}
+
+/* rmap 窗口 [off, off+bytes) 是否覆盖 chunk 偏移。调用方持 proxy->lock。 */
+bool proxy_rmap_covers(mem_access_proxy_t* proxy, uint64_t off)
+{
+    for (auto it = proxy->rmap.begin(); it != proxy->rmap.end(); ++it) {
+        const proxy_node_t& n = *it;
+        if (off < n.proxy_off) continue;
+        if (off - n.proxy_off < n.bytes) return true;
+    }
+    return false;
+}
 
 } // namespace
 
@@ -510,34 +583,47 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * bind / unbind
+ * bind / unbind / interval split
  *
  *   bind：逐节点 new（kpool 堆，绝不可放进可扩容数组——双侵入链会悬空）；
- *         先按 vbase 升序插入 interval->bindings，再把同一节点链进
- *         proxy->rmap（持 proxy.lock）。两链各自用不同 ListIntrusiveNode。
- *   unbind：从两条链摘除并 delete 节点；遍历用 front() 边摘边取。
+ *         先按 vbase 升序插入 interval->bindings，再 ref++（池锁），
+ *         最后持 proxy.lock 把同一节点链进 proxy->rmap。失败逆序回滚。
  *
- *   v0.0.0 简化：bind 不增减 proxy.refcount（引用计数只记创建/快照引用，
- *   绑定关系由 rmap 表达）；若要按绑定计数，需在 pool 侧加 ref 助手。
+ *   【锁序 / 不嵌套】process_vm_table.lock > mem_access_proxy_t.lock，
+ *   池锁（proxy_pool_t::lock_）与 proxy.lock **不嵌套**：本函数对 interval 链
+ *   的修改不需要任何 proxy 锁；ref++ 走池锁、出一层作用域后释放，再单独拿
+ *   proxy.lock 推 rmap。这样池锁临界区里永不出现 proxy.lock。
+ *
+ *   unbind：从两条链摘除并 delete 节点，再放弃绑定引用（ref--）；归零则
+ *   走 ummu_release_proxy_impl 释放物理页 + 池槽。
  * ════════════════════════════════════════════════════════════════════════ */
 KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
-                 uint64_t vbase, uint64_t bytes, KURD_t& kurd)
+                 uint64_t vbase, uint64_t bytes, uint64_t proxy_off,
+                 KURD_t& kurd)
 {
     if (iv == nullptr || proxy == nullptr || bytes == 0) {
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
+    /* I2：binding ⊆ interval。 */
     if (vbase < iv->vbase || vbase >= iv->vend ||
         bytes > iv->vend - vbase) {
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
         return kurd;
     }
-    if (bytes > proxy->window_size) {
+    /* vbase + bytes 不得回绕。 */
+    if (vbase > UINT64_MAX - bytes) {
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
         return kurd;
     }
-    if (vbase > UINT64_MAX - bytes) {
+    /* I3：binding ⊆ proxy 窗口（proxy_off + bytes ≤ window_size，含溢出保护）。 */
+    if (proxy_off > proxy->window_size ||
+        bytes > proxy->window_size - proxy_off) {
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
+        return kurd;
+    }
+    if (!g_pool_ready) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::NOT_INITIALISED);
         return kurd;
     }
 
@@ -548,7 +634,7 @@ KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
     }
     node->vbase          = vbase;
     node->bytes          = bytes;
-    node->proxy_off      = 0;
+    node->proxy_off      = proxy_off;
     node->proxy          = proxy;
     node->owner_interval = iv;
 
@@ -560,6 +646,14 @@ KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
         return kurd;
     }
 
+    /* 绑定引用 +1（池锁；与 proxy.lock 不嵌套）。 */
+    if (!g_pool->ref(proxy)) {
+        (void)iv->bindings.erase(*node);
+        delete node;
+        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+
     bool linked = false;
     {
         spinlock_interrupt_about_guard g(proxy->lock);
@@ -567,6 +661,7 @@ KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
     }
     if (!linked) {
         (void)iv->bindings.erase(*node);
+        (void)g_pool->unref(proxy);      /* 回滚绑定引用 */
         delete node;
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
@@ -576,6 +671,49 @@ KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
     return kurd;
 }
 
+KURD_t ummu_unbind_node(proxy_node_t* node, KURD_t& kurd)
+{
+    if (node == nullptr) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+
+    ummu_interval_t* iv = node->owner_interval;
+    mem_access_proxy_t* p = node->proxy;
+
+    /* 顺序：interval 链 → proxy rmap → delete node → ref--。
+     * 节点 delete 前两条链都必须摘掉，否则反查链悬空。 */
+    if (iv != nullptr) {
+        (void)iv->bindings.erase(*node);
+    }
+    if (p != nullptr) {
+        spinlock_interrupt_about_guard g(p->lock);
+        (void)p->rmap.erase(*node);
+    }
+    delete node;
+
+    if (p == nullptr) {
+        kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
+        return kurd;
+    }
+
+    /* 放弃一个绑定引用。池锁内只做计数，释放物理页在锁外（下面 impl 自己
+     * 按既有 destroy 风格在 proxy.lock 内做）。 */
+    if (!g_pool->unref(p)) {
+        /* 未持有的引用：refcount==0 还来 unbind，属内部账目错。
+         * KURD 细分（PROXY_REF_UNDERFLOW）待设计方编排，这里先复用现有 reason。 */
+        kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+    /* 单用户线程 0.0.x：这里读 refcount 与上面的 unref 之间无并发写者；
+     * 0.3 多线程共享 AS 时需把「归零判定」并入池锁原子操作（见草案 §9/§13）。 */
+    if (p->refcount != 0) {
+        kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
+        return kurd;
+    }
+    return ummu_release_proxy_impl(p, kurd);
+}
+
 KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd)
 {
     if (iv == nullptr) {
@@ -583,20 +721,153 @@ KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd)
         return kurd;
     }
 
-    /* 边摘边取：front() 每次给出当前链首，erase 后节点不再属于 interval。 */
+    /* 边摘边取：front() 每次给出当前链首，unbind_node 会把节点摘掉并 delete。 */
     while (proxy_node_t* node = iv->bindings.front()) {
-        (void)iv->bindings.erase(*node);
-
-        mem_access_proxy_t* p = node->proxy;
-        if (p != nullptr) {
-            spinlock_interrupt_about_guard g(p->lock);
-            (void)p->rmap.erase(*node);
-        }
-        delete node;
+        KURD_t sub = ummu_unbind_node(node, kurd);
+        if (kurd_failed(sub)) return sub;
     }
 
     kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
     return kurd;
+}
+
+/* ── interval 切分（单切点）──
+ *
+ * 前置：调用方持 process_vm_table 写锁；X 页对齐且 iv.vbase < X < iv.vend。
+ * 右半继承 prot / fault / owner_slot；binding 按 §4.3 规则重新归属：
+ *   · vbase >= X         ：整个节点搬到右半（不增引用）；
+ *   · vbase < X < vbase+bytes：左原地缩短，右新建节点（proxy_off 平移，
+ *                              绑定引用 +1）。
+ * 失败时把已做的搬移/切分逆序回滚，interval 树与两条链保持原状。
+ */
+ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
+                                     KURD_t& kurd)
+{
+    if (iv == nullptr || (X & 0xFFFull) != 0 ||
+        X <= iv->vbase || X >= iv->vend) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return nullptr;
+    }
+
+    const uint64_t right_pages = (iv->vend - X) >> 12;
+    KURD_t ck{};
+    ummu_interval_t* right = ummu_interval_create(X, right_pages, iv->prot, ck);
+    if (right == nullptr) {
+        kurd = ck;
+        return nullptr;
+    }
+    right->fault       = iv->fault;
+    right->owner_slot  = iv->owner_slot;
+
+    const uint64_t orig_vend = iv->vend;
+    /* 先缩短左半：树里 iv 的 [vbase, vend) 若仍覆盖 X，插入右半会被判重叠。 */
+    iv->vend = X;
+
+    bool right_inserted = false;
+    if (iv->owner_slot != nullptr) {
+        right_inserted = iv->owner_slot->insert_interval(*right);
+        if (!right_inserted) {
+            iv->vend = orig_vend;
+            (void)ummu_interval_destroy(right, ck);
+            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
+                              UMMU_ERR::REASONS::OUT_OF_RANGE);
+            return nullptr;
+        }
+    }
+
+    /* 逆序回滚：把右半已有的节点搬回左半，恢复 vend，出树，销毁右半。
+     * 跨切点节点会在使用前先自行撤销，因此这里看到的都是「整体搬移」节点。 */
+    auto rollback = [&]() {
+        while (!right->bindings.empty()) {
+            proxy_node_t* n = right->bindings.front();
+            (void)right->bindings.erase(*n);
+            n->owner_interval = iv;
+            (void)iv->bindings.insert_sorted<proxy_node_vbase_cmp>(*n);
+        }
+        iv->vend = orig_vend;
+        if (right_inserted) {
+            (void)iv->owner_slot->erase_interval(*right);
+        }
+        KURD_t dk{};
+        (void)ummu_interval_destroy(right, dk);
+    };
+
+    /* 1) vbase >= X 的 binding 整体搬到右半。bindings 升序，这些都在尾部。 */
+    while (!iv->bindings.empty()) {
+        proxy_node_t* b = iv->bindings.back();
+        if (b->vbase < X) break;
+        (void)iv->bindings.erase(*b);
+        b->owner_interval = right;
+        if (!right->bindings.insert_sorted<proxy_node_vbase_cmp>(*b)) {
+            /* 键唯一且节点已摘链，理论不可达；兜底放回后整体回滚。 */
+            b->owner_interval = iv;
+            (void)iv->bindings.insert_sorted<proxy_node_vbase_cmp>(*b);
+            rollback();
+            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
+                              UMMU_ERR::REASONS::DUPLICATE_VBASE);
+            return nullptr;
+        }
+    }
+
+    /* 2) 跨 X 的 binding：[V, V+B) → 左 [V, X) 原地缩短 + 右 [X, V+B) 新建。 */
+    proxy_node_t* cross = iv->bindings.empty() ? nullptr : iv->bindings.back();
+    if (cross != nullptr && cross->vbase < X &&
+        cross->vbase + cross->bytes > X) {
+        const uint64_t left_bytes = X - cross->vbase;
+        proxy_node_t* rn = new proxy_node_t{};
+        if (rn == nullptr) {
+            rollback();
+            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
+                              UMMU_ERR::REASONS::NO_MEMORY);
+            return nullptr;
+        }
+        rn->vbase          = X;
+        rn->bytes          = cross->vbase + cross->bytes - X;
+        rn->proxy_off      = cross->proxy_off + left_bytes;
+        rn->proxy          = cross->proxy;
+        rn->owner_interval = right;
+
+        /* 先链 interval（右半），再 ref++（池锁），再 proxy.lock 推 rmap；
+         * 与 ummu_bind 同序，失败逆序回滚。 */
+        if (!g_pool->ref(cross->proxy)) {
+            delete rn;
+            rollback();
+            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
+                              UMMU_ERR::REASONS::POOL_EXHAUSTED);
+            return nullptr;
+        }
+        cross->bytes = left_bytes;
+
+        if (!right->bindings.insert_sorted<proxy_node_vbase_cmp>(*rn)) {
+            cross->bytes += rn->bytes;
+            (void)g_pool->unref(cross->proxy);
+            delete rn;
+            rollback();
+            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
+                              UMMU_ERR::REASONS::DUPLICATE_VBASE);
+            return nullptr;
+        }
+
+        bool linked = false;
+        {
+            spinlock_interrupt_about_guard g(cross->proxy->lock);
+            linked = cross->proxy->rmap.push_back(*rn);
+        }
+        if (!linked) {
+            (void)right->bindings.erase(*rn);
+            cross->bytes += rn->bytes;
+            (void)g_pool->unref(cross->proxy);
+            delete rn;
+            rollback();
+            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
+                              UMMU_ERR::REASONS::INVALID_PARAM);
+            return nullptr;
+        }
+    }
+
+    kurd = ummu_success(UMMU_ERR::EVENTS::INTERVAL_CREATE);
+    return right;
 }
 
 KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd)
@@ -607,46 +878,22 @@ KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd)
         return kurd;
     }
 
-    /* v0.0.0：一段 interval 最多绑 2 个 proxy（文件 + 匿名）；给 8 个余量。
-     * 同一 proxy 重复绑定只销毁一次（按绑定出现顺序去重）。 */
-    constexpr uint32_t MAX_BOUND_PROXIES = 8;
-    mem_access_proxy_t* proxies[MAX_BOUND_PROXIES] = {};
-    uint32_t n = 0;
-    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-        mem_access_proxy_t* p = it->proxy;
-        if (p == nullptr) continue;
-        bool seen = false;
-        for (uint32_t i = 0; i < n; ++i) {
-            if (proxies[i] == p) { seen = true; break; }
-        }
-        if (seen) continue;
-        if (n == MAX_BOUND_PROXIES) {
-            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_DESTROY,
-                              UMMU_ERR::REASONS::OUT_OF_RANGE);
-            return kurd;
-        }
-        proxies[n++] = p;
-    }
-
+    /* 只 unbind：每个绑定 ref--，最后一个引用归零的 proxy 由 unbind 内部释放。
+     * 不再按 interval 收集 proxy 去 destroy（草案 §10）。 */
     KURD_t sub = ummu_unbind_all(iv, kurd);
     if (kurd_failed(sub)) return sub;
-
-    for (uint32_t i = 0; i < n; ++i) {
-        sub = ummu_proxy_destroy(proxies[i], kurd);
-        if (kurd_failed(sub)) return sub;
-    }
 
     return ummu_interval_destroy(iv, kurd);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * proxy destroy
- *
- *   前置：rmap 为空（所有绑定已 unbind）。anon：逐页 exact free 后 pages.clear()。
- *   blob：不释放 blob_pbase（不拥有），只清元数据。
- *   最后丢弃创建引用并归还池槽（pool->free 要求 refcount==0 / pages 空 / rmap 空）。
+ * proxy 引用：put / destroy / 空洞清扫
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd)
+
+/* 放弃一个非绑定引用（创建 / 快照）；归零才释放。
+ * 旧名 ummu_proxy_destroy 保留为别名：语义从「强制销毁」收窄为「放弃一个
+ * 创建引用」，与草案 §11 一致。 */
+KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd)
 {
     if (proxy == nullptr) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
@@ -658,45 +905,71 @@ KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd)
                           UMMU_ERR::REASONS::NOT_INITIALISED);
         return kurd;
     }
-
-    const bool is_anon = (proxy->flags & UMMU_PROXY_ANON) != 0;
-    uint64_t freed_pages = 0;
-
-    {
-        spinlock_interrupt_about_guard g(proxy->lock);
-        if (!proxy->rmap.empty()) {
-            kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                              UMMU_ERR::REASONS::RMAP_NOT_EMPTY);
-            return kurd;
-        }
-
-        /* anon 页逐页 exact 释放；blob 背衬不归本对象，跳过。 */
-        if (is_anon) {
-            for (auto it = proxy->pages.begin(); it != proxy->pages.end(); ++it) {
-                const in_window_chunk& c = *it;
-                if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
-                    (void)FreePagesAllocator::free(c.real_address, 4096,
-                                                   /*exact=*/true);
-                    ++freed_pages;
-                }
-            }
-        }
-        /* RBTree 无析构：节点必须显式释放（受控例外，IF=0 内 delete）。 */
-        proxy->pages.clear();
-    }
-
-    /* 观测回扣：teardown 在会话 kthread 里跑（取不到用户 process）→ 不回扣，
-     * 正好符合「reap 打印在 release 之前」的口径。 */
-    obs_anon_free(obs_current_process(), freed_pages);
-
-    /* 丢弃创建引用（create 时 refcount=1）。若仍有外部快照引用，free 会拒绝。 */
-    (void)g_pool->unref(proxy);
-    if (!g_pool->free(proxy)) {
+    if (!g_pool->unref(proxy)) {
+        /* refcount==0 还来 put：账目错。细分 reason 待设计方编排。 */
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::REFCOUNT_NOT_ZERO);
+                          UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
+    if (proxy->refcount != 0) {
+        kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
+        return kurd;
+    }
+    return ummu_release_proxy_impl(proxy, kurd);
+}
 
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
-    return kurd;
+KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd)
+{
+    return ummu_proxy_put(proxy, kurd);
+}
+
+/* ── 空洞清扫（草案 §7.4）──
+ *
+ * C = ∪ [n.proxy_off, n.proxy_off+n.bytes)，H = [0,window_size) \ C。
+ * 收集落在 H 里的 chunk，从 pages 擦除：anon 释放物理页，file 只丢记录。
+ *
+ * 复杂度：每批扫一遍 pages × 每条 rmap（O(|pages|·|rmap|)）后擦除至多
+ * kBatch 个，直到没有新的孤儿；页数很小，接受这种简单实现（RBTree 不能
+ * 边遍历边 erase，所以必须先收集副本、再按 key 擦除）。
+ */
+void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy)
+{
+    if (proxy == nullptr) return;
+
+    const bool is_anon = (proxy->flags & UMMU_PROXY_ANON) != 0;
+    constexpr uint32_t kBatch = 32;
+
+    for (;;) {
+        in_window_chunk victims[kBatch];
+        uint32_t n = 0;
+        {
+            spinlock_interrupt_about_guard g(proxy->lock);
+            for (auto it = proxy->pages.begin();
+                 it != proxy->pages.end() && n < kBatch; ++it) {
+                const in_window_chunk& c = *it;
+                if (proxy_rmap_covers(proxy, c.in_window_off)) continue;
+                victims[n++] = c;
+            }
+            if (n == 0) break;
+
+            /* 收集完再擦：erase 会让当前迭代器失效。 */
+            for (uint32_t i = 0; i < n; ++i) {
+                in_window_chunk key{};
+                key.in_window_off = victims[i].in_window_off;
+                (void)proxy->pages.erase(key);
+            }
+        }
+
+        uint64_t freed = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!is_anon) continue;   /* 文件 chunk：只丢记录，背衬不动 */
+            if (victims[i].state == UMMU_CHUNK_RESIDENT &&
+                victims[i].real_address != 0) {
+                (void)FreePagesAllocator::free(victims[i].real_address, 4096,
+                                               /*exact=*/true);
+                ++freed;
+            }
+        }
+        obs_anon_free(obs_current_process(), freed);
+    }
 }

@@ -30,7 +30,7 @@ inline constexpr uint32_t UMMU_PROXY_SLOT_NONE = 0xFFFFFFFFu;
 struct proxy_node_t {
     uint64_t vbase = 0;                 /* 该 proxy 窗口在 interval 里的落点 */
     uint64_t bytes = 0;                 /* 本次绑定覆盖的虚拟字节数：窗口 = [vbase, vbase+bytes) */
-    uint64_t proxy_off = 0;             /* 从 proxy 窗口哪个偏移起映射（v0 恒 0） */
+    uint64_t proxy_off = 0;             /* 从 proxy 窗口哪个偏移起映射（子窗口绑定；I3） */
     mem_access_proxy_t* proxy = nullptr;
     ummu_interval_t* owner_interval = nullptr;    /* 回指 → process_vm_table → AddressSpace */
     Ktemplats::ListIntrusiveNode by_vma{};        /* 值初始化：linked=false */

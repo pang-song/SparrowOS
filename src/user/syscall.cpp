@@ -136,7 +136,7 @@ void unmap_anon_pages(AddressSpace* as, vaddr_t base,
  *
  * 「bind 还没成功」也用本函数：此时 bindings 为空（ummu_bind 内部要么完整
  * 挂链、要么整体回滚），teardown 只销毁 interval；若 proxy 已创建但未绑定，
- * 由调用方在调本函数后单独 ummu_proxy_destroy（teardown 看不到它）。
+ * 由调用方在调本函数后单独 ummu_proxy_put 放弃创建引用（teardown 看不到它）。
  * 懒分配成功后还没有任何 PTE，因此失败路径不需要撤页表。 */
 void destroy_mmap_interval(process* p, ummu_interval_t* iv)
 {
@@ -302,13 +302,18 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
         return -ENOMEM_V;
     }
 
-    k = ummu_bind(iv, proxy, vbase, plan.bytes, k);
+    k = ummu_bind(iv, proxy, vbase, plan.bytes, 0, k);
     if (error_kurd(k)) {
         pr_err("[usys] mmap: bind failed -> ENOMEM\n");
         destroy_mmap_interval(p, iv);   // 无绑定，teardown 只销 interval
         KURD_t dk{};
-        (void)ummu_proxy_destroy(proxy, dk);   // proxy 未被 teardown 看到
+        (void)ummu_proxy_put(proxy, dk);   // 放弃创建引用（proxy 未被 teardown 看到）
         return -ENOMEM_V;
+    }
+    /* bind 成功：绑定引用已 +1，放弃创建引用；归零释放交给 unbind。 */
+    {
+        KURD_t dk{};
+        (void)ummu_proxy_put(proxy, dk);
     }
 
     /* 首触由默认 handler 按页补页 + 建 PTE。 */

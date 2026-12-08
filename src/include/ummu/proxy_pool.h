@@ -80,6 +80,10 @@ public:
     /* 快照项复活：锁内校验 state/generation 并 refcount++。
      * false = 槽已释放或被复用；调用方丢弃该快照项。 */
     bool lookup_ref(uint32_t slot_index, uint32_t generation, mem_access_proxy_t** out);
+
+    /* 增加一个引用（池锁保护）。false = 槽不在 LIVE 状态 / refcount 已溢出。
+     * 绑定引用与创建引用都走这里，保证 refcount 的增减永远在同一把池锁下。 */
+    bool ref(mem_access_proxy_t* p);
     bool unref(mem_access_proxy_t* p);
 
     uint32_t live_count();
@@ -220,6 +224,18 @@ inline bool proxy_pool_t::lookup_ref(uint32_t slot_index, uint32_t generation,
     if (s.state != PROXY_SLOT_LIVE || s.generation != generation) return false;
     ++s.proxy.refcount;
     *out = &s.proxy;
+    return true;
+}
+
+inline bool proxy_pool_t::ref(mem_access_proxy_t* p)
+{
+    spinlock_interrupt_about_guard g(lock_);
+    if (!slots_ || !p) return false;
+    if (p->slot_index == UMMU_PROXY_SLOT_NONE || p->slot_index >= CAPACITY) return false;
+    proxy_slot_t& s = slots_[p->slot_index];
+    if (s.state != PROXY_SLOT_LIVE || &s.proxy != p) return false;
+    if (p->refcount == UINT64_MAX) return false;
+    ++p->refcount;
     return true;
 }
 

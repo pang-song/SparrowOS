@@ -104,6 +104,11 @@ mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd);
  * 不插 chunk；pages 保持空，物理页由 ummu_proxy_fetch_page 在缺页路径按需补。 */
 mem_access_proxy_t* ummu_proxy_anon_create_lazy(uint64_t npages, KURD_t& kurd);
 
+/* 放弃一个「非绑定」引用（创建引用 / 快照引用）。refcount 归零时按 §10 顺序
+ * 释放：anon 物理页逐页 exact free → pages.clear() → 池槽归还。
+ * 这是公开的唯一释放入口；ummu_proxy_destroy 退化为它的别名（旧调用点语义
+ * 仍是「放弃一个创建引用」，不是「强制销毁」）。 */
+KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd);
 KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd);
 
 /* ── 取页帮助函数（普通函数，不是回调）──
@@ -125,11 +130,34 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
                              bool write, uint64_t* out_paddr,
                              cache_strategy_t* out_cache);
 
+/* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
+ * 对应 proxy 窗口 [proxy_off, proxy_off+bytes) ⊆ [0, window_size)。
+ * 调用方持 process_vm_table 写锁。成功时对 proxy 增一个「绑定引用」（池锁）。 */
 KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
-                 uint64_t vbase, uint64_t bytes, KURD_t& kurd);
+                 uint64_t vbase, uint64_t bytes, uint64_t proxy_off,
+                 KURD_t& kurd);
+
+/* 摘除单个 binding：interval 链 → proxy rmap → delete node → ref--；
+ * ref 归零则释放 proxy。调用方持 process_vm_table 写锁。 */
+KURD_t ummu_unbind_node(proxy_node_t* node, KURD_t& kurd);
+
+/* 摘除 interval 的全部 binding（逐个走 ummu_unbind_node），不再在 interval 内
+ * 收集 proxy 去 destroy——释放只由 refcount 归零触发。 */
 KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);
 
-/* 拆一段 interval：收集绑定的 proxy -> unbind -> destroy proxy -> destroy interval。
+/* interval 切分：在页对齐的 X（iv->vbase < X < iv->vend）处一分为二。
+ * 右半继承 prot / fault / owner_slot 并插入 owner_slot；vbase >= X 的 binding
+ * 移到右半，跨 X 的 binding 切成两个节点（共享 proxy，绑定引用各 +1）。
+ * 返回右半指针；失败返回 nullptr 并保持原状。调用方持 vm 写锁。 */
+ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
+                                     KURD_t& kurd);
+
+/* 空洞清扫：按 proxy.rmap 的窗口并集求 [0, window_size) 的补集，
+ * 把落在补集里（孤儿）的 chunk 从 pages 擦除并释放 anon 物理页。
+ * 文件 chunk 只丢记录、不释放背衬。 */
+void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy);
+
+/* 拆一段 interval：ummu_unbind_all（各绑定 ref--，归零者释放）+ destroy interval。
  * 调用方必须先撤掉该 interval 的 PTE；本函数不碰页表。 */
 KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd);
 

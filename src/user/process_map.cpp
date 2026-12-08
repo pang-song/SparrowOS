@@ -121,12 +121,19 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
                    static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, blob, map_start, full_file, k))) {
-            (void)ummu_proxy_destroy(blob, k);
+        if (error_kurd(ummu_bind(iv, blob, map_start, full_file, 0, k))) {
+            KURD_t dk{};
+            (void)ummu_proxy_put(blob, dk);   /* 放弃创建引用 */
             pr_err("[uproc] blob bind failed vbase=0x%llx bytes=0x%llx\n",
                    static_cast<unsigned long long>(map_start),
                    static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+        }
+        /* bind 成功：绑定引用已在 ummu_bind 内 +1，这里放弃创建引用；
+         * 归零释放交给 teardown 的 unbind。 */
+        {
+            KURD_t dk{};
+            (void)ummu_proxy_put(blob, dk);
         }
         pr_info("[uproc]   file  blob pbase=0x%llx vbase=0x%llx bytes=0x%llx pages=%llu\n",
                 static_cast<unsigned long long>(blob_pbase),
@@ -147,12 +154,18 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
         }
         one->copy_pbase = image_pbase + map_off + full_file;
         one->copy_bytes = partial;
-        if (error_kurd(ummu_bind(iv, one, map_start + full_file, PAGE_SIZE_4K, k))) {
-            (void)ummu_proxy_destroy(one, k);
+        if (error_kurd(ummu_bind(iv, one, map_start + full_file,
+                                  PAGE_SIZE_4K, 0, k))) {
+            KURD_t dk{};
+            (void)ummu_proxy_put(one, dk);    /* 放弃创建引用 */
             pr_err("[uproc] partial bind failed vbase=0x%llx bytes=0x%llx\n",
                    static_cast<unsigned long long>(map_start + full_file),
                    static_cast<unsigned long long>(partial));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+        }
+        {
+            KURD_t dk{};
+            (void)ummu_proxy_put(one, dk);    /* bind 成功：放弃创建引用 */
         }
         pr_info("[uproc]   file  tail vbase=0x%llx copy_bytes=0x%llx "
                 "from=0x%llx pages=1\n",
@@ -170,12 +183,18 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
                    static_cast<unsigned long long>(anon_bytes >> 12));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, anon, map_start + anon_start, anon_bytes, k))) {
-            (void)ummu_proxy_destroy(anon, k);
+        if (error_kurd(ummu_bind(iv, anon, map_start + anon_start,
+                                 anon_bytes, 0, k))) {
+            KURD_t dk{};
+            (void)ummu_proxy_put(anon, dk);   /* 放弃创建引用 */
             pr_err("[uproc] anon bind failed vbase=0x%llx bytes=0x%llx\n",
                    static_cast<unsigned long long>(map_start + anon_start),
                    static_cast<unsigned long long>(anon_bytes));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+        }
+        {
+            KURD_t dk{};
+            (void)ummu_proxy_put(anon, dk);   /* bind 成功：放弃创建引用 */
         }
         pr_info("[uproc]   anon  zero  vbase=0x%llx bytes=0x%llx pages=%llu\n",
                 static_cast<unsigned long long>(map_start + anon_start),
@@ -254,11 +273,16 @@ KURD_t process_map_stack(process* p, uint64_t* stack_top)
         pr_err("[uproc] stack: anon proxy create failed\n");
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
     }
-    if (error_kurd(ummu_bind(iv, anon, vbase, USER_STACK_SZ, k))) {
-        (void)ummu_proxy_destroy(anon, k);
+    if (error_kurd(ummu_bind(iv, anon, vbase, USER_STACK_SZ, 0, k))) {
+        KURD_t dk{};
+        (void)ummu_proxy_put(anon, dk);       /* 放弃创建引用 */
         pr_err("[uproc] stack: bind failed vbase=0x%llx\n",
                static_cast<unsigned long long>(vbase));
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+    {
+        KURD_t dk{};
+        (void)ummu_proxy_put(anon, dk);       /* bind 成功：放弃创建引用 */
     }
 
     /* 8 MiB VMA 从创建时即存在，页按 #PF 懒补；stack_vbase 是硬下限——

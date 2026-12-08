@@ -209,6 +209,12 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     AddressSpace();
     KURD_t enable_low_half_vm_interval(vm_interval interval);
     KURD_t disable_low_half_vm_interval(vm_interval interval);
+
+    /* 按范围改写「已存在」的 4KB PTE 的 access / cache 位，保留 ppn。
+     * 不分配页、不动上级页表、不改 VMA；未映射（或大页）页跳过/报错见实现。
+     * 只在当前 AS 处于 CR3 时逐页 invlpg；否则退化为整机 TLB 失效。
+     * 供 mprotect 元数据完成后的权限刷新使用（本跳不接 syscall）。 */
+    KURD_t protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access);
     struct tlb_invalidate_flags{
         uint64_t hardware_addresspace_id;
         uint16_t if_not_currunt_space:1;
