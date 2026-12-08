@@ -27,6 +27,10 @@
 
 `mmap` 在 v0.0.0 一律**立即分配**物理页并建立 PTE：返回时映射已完整可用。
 
+> **后续（0.0.1）**：匿名段改为 **#PF 懒分配**，本节“立即分配”降级为 0.0.0 的
+> 历史行为，权威设计见 `ummu_fault_upcall_draft.md`。落地时 `syscall.cpp` 的
+> `map_anon_pages` 会被删除，`mmap` 只建懒 anon proxy + 挂 `iv->fault`。
+
 ---
 
 ## 1. 三个调用的入口编码
