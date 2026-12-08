@@ -70,13 +70,13 @@
    （保留位，恒 0），AVX 可用性是 `XCR0.AVX`（bit 2），要 `XGETBV` 才读得到
    （且需 `CR4.OSXSAVE=1`）。这是诊断误报，不影响功能，接 0.1 时顺手修。
 
-### 1.4 建议（待拍板，见 §7）
+### 1.4 建议
 
-| 方案 | 做法 | 代价 | 适合 |
-|---|---|---|---|
-| **A. eager FXSAVE** | 每次任务切换 `FXSAVE`→`FXRSTOR`，`CR0.TS=0` | 切换 +~200 cycles；代码最少 | **0.1 推荐** |
-| B. lazy + `#NM` | 切换置 `CR0.TS=1`，`#NM` 里换状态 | 省一个从不碰 FPU 的进程的开销；要多一个异常入口 + 状态机 | 0.3 多线程再评估 |
-| C. 不切换 | 单用户线程，靠「进程启动时 FNINIT」兜底 | 进程间残留仍可能通过别的路径泄漏；E2 必返工 | 不建议 |
+**已被 `fpu_xstate_storage_draft.md` 取代**：设计方定的是「全量能力释放」，
+所以不用 `FXSAVE`（它会丢 ZMM/opmask/PKRU），改用
+**`XSAVES` 压缩格式 + 懒分配 + owner 跟踪**。
+不用 FPU 的任务 0 字节 0 周期；只有两个用 FPU 的执行流真正交替时才付
+~110 cycles/切换。详见该文件 §5。
 
 ---
 
@@ -96,8 +96,10 @@
   （SDM Vol 1 ch 16「Interoperability of the XSAVE Feature Set and FXSAVE/FXRSTOR」）。
 - 开 AVX 的额外成本：`XCR0=0x7`、区域 `576 + 256 = 832 B`、用户态切出 AVX 前要
   `VZEROUPPER`（否则后续 SSE 有过渡惩罚，且 `XRSTOR` 语义有坑）。
-- 结论：**0.1 用 `FXSAVE/FXRSTOR`，`XCR0` 不启用、`CR4.OSXSAVE` 可保持 boot 现状**；
-  AVX 留给真正需要时（`CPUID.0DH` 已在 boot 打印，选型数据现成）。
+- 结论（2026-12-08 修正）：设计方定「用户态 CPUID 可见能力全量释放」，
+  因此 **`XCR0` = `CPUID.0DH.0` 的用户位全集**，AVX-512/AMX 一并放开；
+  `FXSAVE` 降级为不可用（丢状态）。存储方案、档位尺寸与切换成本见
+  `fpu_xstate_storage_draft.md`。
 
 ---
 
@@ -210,8 +212,9 @@ SparrowOS 的 nr 空间与 Linux 对齐（`int 227` + class 位，见 `direct_sy
 
 ## 7. 待拍板
 
-1. **FPU 切换策略**：§1.4 的 A（eager `FXSAVE`，推荐）/ B（lazy `#NM`）/ C（不切换）。
-2. **`XCR0` 是否启用 AVX**：建议 0.1 只 `FXSAVE`，AVX 押后。
+1. **FPU 切换策略**：见 `fpu_xstate_storage_draft.md` §8（已定全量能力，
+   剩 `XSAVES`/`XSAVEOPT` 优先级、懒分配时机、SMP `XCR0` 一致性等）。
+2. ~~`XCR0` 是否启用 AVX~~ —— 已拍板：全量释放，`XCR0` 取 `CPUID.0DH.0` 用户位全集。
 3. **`write` 放不放 0.1**：不放则「能跑」只能用 exit code 判；放则要定「fd 1/2 去串口还是 GOP」，
    且暗示一个最小 fd 表（与 0.2 的 VFS 边界需要划清）。
 4. **`#MF` / `#NM` 入口**：`#MF` 无论哪种策略都必须补；`#NM` 只在 B 方案需要。
