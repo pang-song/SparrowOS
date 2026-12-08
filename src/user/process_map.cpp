@@ -28,7 +28,6 @@ constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
  * 页由 #PF 懒补（见 process_map_stack）。 */
 constexpr uint64_t USER_STACK_PGS = 2048;
 constexpr uint64_t USER_STACK_SZ  = USER_STACK_PGS * PAGE_SIZE_4K;
-constexpr uint32_t CHUNK_BATCH    = 32;
 
 /* PF_* → AddressSpace 的 pgaccess（用户页、非 global、WB）。 */
 pgaccess prot_from_flags(uint32_t flags)
@@ -43,85 +42,26 @@ pgaccess prot_from_flags(uint32_t flags)
     return a;
 }
 
-/* blob proxy 的文件页记录：reap 的 unmap 依赖这些 chunk。 */
-bool fill_blob_pages(mem_access_proxy_t* blob, phyaddr_t blob_pbase, uint64_t bytes)
-{
-    if (blob == nullptr || (bytes & PAGE_MASK_4K) != 0) return false;
-    const uint64_t pages = bytes >> 12;
-
-    spinlock_interrupt_about_guard g(blob->lock);
-    for (uint64_t i = 0; i < pages; ++i) {
-        in_window_chunk c{};
-        c.in_window_off = i << 12;
-        c.real_address  = blob_pbase + (i << 12);
-        c.order         = 0;
-        c.state         = UMMU_CHUNK_RESIDENT;
-        c.map_count     = 0;
-        c.pin_count     = 0;
-        if (!blob->pages.insert(c)) {
-            blob->pages.clear();
-            return false;
-        }
-    }
-    return true;
-}
-
-/* 持 proxy.lock 批量拷出 POD chunk；映射/页表写在锁外。 */
-uint32_t proxy_read_chunks(mem_access_proxy_t* proxy, uint64_t start_idx,
-                           uint32_t max_count, in_window_chunk* out)
-{
-    if (proxy == nullptr || max_count == 0) return 0;
-    uint32_t n = 0;
-    uint64_t idx = 0;
-    spinlock_interrupt_about_guard g(proxy->lock);
-    for (auto it = proxy->pages.begin(); it != proxy->pages.end(); ++it) {
-        if (idx++ < start_idx) continue;
-        out[n++] = *it;
-        if (n == max_count) break;
-    }
-    return n;
-}
-
-/* 逐页映射 anon proxy 的页：VA = base + chunk.in_window_off，PA = real_address。 */
-uint64_t map_anon_pages(AddressSpace* as, vaddr_t base,
-                        mem_access_proxy_t* proxy, uint64_t npages,
-                        pgaccess prot)
-{
-    uint64_t mapped = 0;
-    while (mapped < npages) {
-        const uint64_t remain = npages - mapped;
-        const uint32_t want = (remain > CHUNK_BATCH) ? CHUNK_BATCH
-                                                     : static_cast<uint32_t>(remain);
-        in_window_chunk batch[CHUNK_BATCH];
-        const uint32_t n = proxy_read_chunks(proxy, mapped, want, batch);
-        if (n == 0) return mapped;   // pages 树比 window_size 小 = 元数据损坏
-
-        for (uint32_t i = 0; i < n; ++i) {
-            if (batch[i].state != UMMU_CHUNK_RESIDENT ||
-                batch[i].real_address == 0) {
-                return mapped;
-            }
-            vm_interval mi{};
-            mi.vpn    = (base + batch[i].in_window_off) >> 12;
-            mi.ppn    = batch[i].real_address >> 12;
-            mi.npages = 1;
-            mi.access = prot;
-            if (error_kurd(as->enable_low_half_vm_interval(mi)))
-                return mapped;
-            ++mapped;
-        }
-    }
-    return mapped;
-}
-
-/* ── 单个 PT_LOAD：interval / proxy 切分 + 插入 + 逐页 PTE ───────────── */
+/* ── 单个 PT_LOAD：interval / proxy 切分 + 插入，不建任何 PTE ──────────
+ *
+ * 懒加载三段切分（vaddr 已由 elf_validate 保证 4K 对齐）：
+ *   full_file = filesz & ~0xFFF                 整页文件部分
+ *   partial   = filesz - full_file              文件尾不足一页（0..4095）
+ *   anon_start= align_up(filesz) = full_file+(partial?4K:0)
+ *   pages     = ceil(memsz/4K)                  区间总页数
+ *
+ *   [vaddr,            vaddr+full_file)   blob proxy  → 整页直接映射镜像
+ *   [vaddr+full_file,  vaddr+anon_start)  anon 1 页   → 私有页，补拷文件尾
+ *   [vaddr+anon_start, vaddr+pages*4K)    anon N 页   → 普通零页（BSS/尾巴）
+ *
+ * 绑定按 vbase 升序调用；PTE 全部留空，由 ummu_fault_default 首访补页。 */
 KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
 {
-    const uint64_t npages = s.memsz >> 12;
+    const uint64_t pages = (s.memsz + PAGE_MASK_4K) >> 12;
     const pgaccess prot = prot_from_flags(s.flags);
 
     pr_info("[uproc] load vaddr=0x%llx off=0x%llx filesz=0x%llx memsz=0x%llx "
-            "flags=%c%c%c pages=%llu\n",
+            "flags=%c%c%c pages=%llu lazy=1\n",
             static_cast<unsigned long long>(s.vaddr),
             static_cast<unsigned long long>(s.offset),
             static_cast<unsigned long long>(s.filesz),
@@ -129,10 +69,10 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
             (s.flags & PF_R) ? 'R' : '-',
             (s.flags & PF_W) ? 'W' : '-',
             (s.flags & PF_X) ? 'X' : '-',
-            static_cast<unsigned long long>(npages));
+            static_cast<unsigned long long>(pages));
 
     KURD_t k{};
-    ummu_interval_t* iv = ummu_interval_create(s.vaddr, npages, prot, k);
+    ummu_interval_t* iv = ummu_interval_create(s.vaddr, pages, prot, k);
     if (iv == nullptr) {
         pr_err("[uproc] interval_create failed vaddr=0x%llx\n",
                static_cast<unsigned long long>(s.vaddr));
@@ -150,83 +90,84 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
         }
     }
 
-    /* 前段：文件页（blob proxy 背衬 = image 内 [offset, offset+filesz)）。 */
-    if (s.filesz > 0) {
+    /* 三段切分公式（见函数头注释）。 */
+    const uint64_t full_file  = s.filesz & ~PAGE_MASK_4K;
+    const uint64_t partial    = s.filesz - full_file;
+    const uint64_t anon_start = (s.filesz + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    const uint64_t seg_bytes  = pages * PAGE_SIZE_4K;
+
+    /* ── 段 1：整页文件部分 → blob（PA = image_pbase + offset + i*4K）── */
+    if (full_file > 0) {
         const phyaddr_t blob_pbase = image_pbase + s.offset;
-        mem_access_proxy_t* blob = ummu_proxy_blob_create(blob_pbase, s.filesz, k);
+        mem_access_proxy_t* blob = ummu_proxy_blob_create(blob_pbase, full_file, k);
         if (blob == nullptr) {
-            pr_err("[uproc] blob proxy create failed\n");
+            pr_err("[uproc] blob proxy create failed bytes=0x%llx\n",
+                   static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (!fill_blob_pages(blob, blob_pbase, s.filesz)) {
+        if (error_kurd(ummu_bind(iv, blob, s.vaddr, full_file, k))) {
             (void)ummu_proxy_destroy(blob, k);
-            pr_err("[uproc] blob pages fill failed\n");
+            pr_err("[uproc] blob bind failed vaddr=0x%llx bytes=0x%llx\n",
+                   static_cast<unsigned long long>(s.vaddr),
+                   static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, blob, s.vaddr, s.filesz, k))) {
-            (void)ummu_proxy_destroy(blob, k);
-            pr_err("[uproc] blob bind failed vaddr=0x%llx\n",
-                   static_cast<unsigned long long>(s.vaddr));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-        }
-        pr_info("[uproc]   file proxy pbase=0x%llx vbase=0x%llx bytes=0x%llx pages=%llu\n",
+        pr_info("[uproc]   file  blob pbase=0x%llx vbase=0x%llx bytes=0x%llx pages=%llu\n",
                 static_cast<unsigned long long>(blob_pbase),
                 static_cast<unsigned long long>(s.vaddr),
-                static_cast<unsigned long long>(s.filesz),
-                static_cast<unsigned long long>(s.filesz >> 12));
+                static_cast<unsigned long long>(full_file),
+                static_cast<unsigned long long>(full_file >> 12));
     }
 
-    /* 后段：匿名页（bss / 段尾）。 */
-    const uint64_t anon_bytes = s.memsz - s.filesz;
-    mem_access_proxy_t* anon = nullptr;
-    if (anon_bytes > 0) {
-        anon = ummu_proxy_anon_create(anon_bytes >> 12, k);
+    /* ── 段 2：文件尾不足一页 → 私有 anon 页 + 前缀拷贝描述 ──
+     * anon 页首次 #PF 时 fetch 给零页，handler 再从 copy_pbase 拷 partial 字节。 */
+    if (partial > 0) {
+        mem_access_proxy_t* one = ummu_proxy_anon_create_lazy(1, k);
+        if (one == nullptr) {
+            pr_err("[uproc] partial anon proxy create failed bytes=0x%llx\n",
+                   static_cast<unsigned long long>(partial));
+            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+        }
+        one->copy_pbase = image_pbase + s.offset + full_file;
+        one->copy_bytes = partial;
+        if (error_kurd(ummu_bind(iv, one, s.vaddr + full_file, PAGE_SIZE_4K, k))) {
+            (void)ummu_proxy_destroy(one, k);
+            pr_err("[uproc] partial bind failed vbase=0x%llx bytes=0x%llx\n",
+                   static_cast<unsigned long long>(s.vaddr + full_file),
+                   static_cast<unsigned long long>(partial));
+            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+        }
+        pr_info("[uproc]   file  tail vbase=0x%llx copy_bytes=0x%llx "
+                "from=0x%llx pages=1\n",
+                static_cast<unsigned long long>(s.vaddr + full_file),
+                static_cast<unsigned long long>(partial),
+                static_cast<unsigned long long>(one->copy_pbase));
+    }
+
+    /* ── 段 3：文件之后的 BSS/尾巴 → 普通懒 anon 零页 ── */
+    if (anon_start < seg_bytes) {
+        const uint64_t anon_bytes = seg_bytes - anon_start;
+        mem_access_proxy_t* anon = ummu_proxy_anon_create_lazy(anon_bytes >> 12, k);
         if (anon == nullptr) {
             pr_err("[uproc] anon proxy create failed pages=%llu\n",
                    static_cast<unsigned long long>(anon_bytes >> 12));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, anon, s.vaddr + s.filesz, anon_bytes, k))) {
+        if (error_kurd(ummu_bind(iv, anon, s.vaddr + anon_start, anon_bytes, k))) {
             (void)ummu_proxy_destroy(anon, k);
             pr_err("[uproc] anon bind failed vbase=0x%llx bytes=0x%llx\n",
-                   static_cast<unsigned long long>(s.vaddr + s.filesz),
+                   static_cast<unsigned long long>(s.vaddr + anon_start),
                    static_cast<unsigned long long>(anon_bytes));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        pr_info("[uproc]   anon proxy vbase=0x%llx bytes=0x%llx pages=%llu\n",
-                static_cast<unsigned long long>(s.vaddr + s.filesz),
+        pr_info("[uproc]   anon  zero  vbase=0x%llx bytes=0x%llx pages=%llu\n",
+                static_cast<unsigned long long>(s.vaddr + anon_start),
                 static_cast<unsigned long long>(anon_bytes),
                 static_cast<unsigned long long>(anon_bytes >> 12));
     }
 
-    /* 文件页逐页 PTE：PA = image_pbase + p_offset + i*4K。 */
-    const uint64_t file_pages = s.filesz >> 12;
-    for (uint64_t i = 0; i < file_pages; ++i) {
-        vm_interval mi{};
-        mi.vpn    = (s.vaddr >> 12) + i;
-        mi.ppn    = (image_pbase >> 12) + (s.offset >> 12) + i;
-        mi.npages = 1;
-        mi.access = prot;
-        if (error_kurd(p->as->enable_low_half_vm_interval(mi))) {
-            pr_err("[uproc] map file page failed va=0x%llx ppn=0x%llx\n",
-                   static_cast<unsigned long long>(mi.vpn << 12),
-                   static_cast<unsigned long long>(mi.ppn));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-        }
-    }
-
-    /* 匿名页逐页 PTE。 */
-    if (anon != nullptr) {
-        const uint64_t mapped = map_anon_pages(p->as, s.vaddr + s.filesz, anon,
-                                               anon_bytes >> 12, prot);
-        if (mapped != (anon_bytes >> 12)) {
-            pr_err("[uproc] map anon pages %llu/%llu failed\n",
-                   static_cast<unsigned long long>(mapped),
-                   static_cast<unsigned long long>(anon_bytes >> 12));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-        }
-    }
-
+    /* 全部绑定成功后才挂 handler：半成品 interval 不带可执行策略。 */
+    iv->fault = ummu_fault_default;
     return uproc::ok(uproc::ev::VMA);
 }
 

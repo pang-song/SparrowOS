@@ -61,24 +61,32 @@ bool ehdr_ok(const Elf64_Ehdr* eh, uint64_t size, const char** why)
     return true;
 }
 
-/* 单条 PT_LOAD 规则（p_type 已确认是 PT_LOAD）。 */
+/* 单条 PT_LOAD 规则（p_type 已确认是 PT_LOAD）。
+ * 对齐要求已放宽：p_offset / p_vaddr 仍须 4K 对齐，p_filesz / p_memsz 不再要求
+ * 整页——文件尾/BSS 尾由懒加载按页切分处理（process_map.cpp）。 */
 bool phdr_ok(const Elf64_Phdr* ph, uint64_t size, const char** why)
 {
     if ((ph->p_offset & ELF_PAGE_MASK) != 0) { if (why) *why = "p_offset not 4K aligned"; return false; }
     if ((ph->p_vaddr  & ELF_PAGE_MASK) != 0) { if (why) *why = "p_vaddr not 4K aligned"; return false; }
-    if ((ph->p_filesz & ELF_PAGE_MASK) != 0) { if (why) *why = "p_filesz not 4K aligned"; return false; }
-    if ((ph->p_memsz  & ELF_PAGE_MASK) != 0) { if (why) *why = "p_memsz not 4K aligned"; return false; }
     if (ph->p_memsz == 0)                    { if (why) *why = "p_memsz == 0"; return false; }
     if (ph->p_memsz < ph->p_filesz)          { if (why) *why = "p_memsz < p_filesz"; return false; }
 
     if (ph->p_offset > size)                 { if (why) *why = "p_offset beyond file"; return false; }
     if (ph->p_filesz > size - ph->p_offset)  { if (why) *why = "p_offset + p_filesz beyond file"; return false; }
 
-    /* 用户低半区 + 无 64 位溢出（用 TOP 相减同时完成溢出判定）。 */
+    /* 用户低半区 + 无 64 位溢出（用 TOP 相减同时完成溢出判定）。
+     * 越界判定按页对齐后的末端：memsz 不必整页，但映射到最后一个 PTE 页的
+     * 虚拟区间（[vaddr, align_up(vaddr+memsz))）仍不得越过用户半区。 */
     if (ph->p_vaddr < USER_VA_ARENA_BOTTOM) { if (why) *why = "p_vaddr below user arena"; return false; }
     if (ph->p_vaddr >= USER_VA_ARENA_TOP)   { if (why) *why = "p_vaddr above user half"; return false; }
     if (ph->p_memsz > USER_VA_ARENA_TOP - ph->p_vaddr) {
         if (why) *why = "p_vaddr + p_memsz crosses user half";
+        return false;
+    }
+    const uint64_t vend_aligned =
+        (ph->p_vaddr + ph->p_memsz + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
+    if (vend_aligned > USER_VA_ARENA_TOP) {
+        if (why) *why = "align_up(p_vaddr + p_memsz) crosses user half";
         return false;
     }
 
@@ -132,10 +140,15 @@ bool collect_segments(const uint8_t* img, uint64_t size, const Elf64_Ehdr* eh,
 /* ── 第三段：全局布局（两两不重叠 + entry 落点）────────────────────── */
 bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char** why)
 {
+    /* 映射粒度是 PTE 页，所以重叠按页对齐后的区间判定：
+     * [vaddr, align_up(vend))（vaddr 已在 phdr_ok 要求 4K 对齐）。
+     * entry 判定仍用原始 [vaddr, vend)：页尾的空隙不是程序内容。 */
     for (uint32_t i = 0; i < nload; ++i) {
+        const uint64_t ivend = (segs[i].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
         for (uint32_t j = i + 1; j < nload; ++j) {
-            if (segs[i].vaddr < segs[j].vend && segs[j].vaddr < segs[i].vend) {
-                if (why) *why = "PT_LOAD intervals overlap";
+            const uint64_t jvend = (segs[j].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
+            if (segs[i].vaddr < jvend && segs[j].vaddr < ivend) {
+                if (why) *why = "PT_LOAD page-aligned intervals overlap";
                 return false;
             }
         }
