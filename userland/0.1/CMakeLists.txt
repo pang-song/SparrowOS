@@ -1,0 +1,106 @@
+# userland/0.1/CMakeLists.txt —— 0.1 世代（FPU 解禁）用户程序
+#
+# 世代属性（不是 userland 全局属性）：
+#   · freestanding C++，**去掉 -mgeneral-regs-only** —— 0.1.0 内核解禁
+#     FPU/SSE/AVX2（XCR0 至少 0x7）。这是与 0.0 唯一的语义分野：
+#     0.0 的 flags 把向量寄存器彻底挡住，这里放开并按 -mavx2 生成。
+#   · -mavx2 是项目硬地板（Docs/SparrowOS_user_call/fpu_0_1_0_roadmap_draft.md
+#     §3）：AVX-512 不静态编译（-mno-avx512f），向量宽度锁 256
+#     （-mprefer-vector-width=256），保证跨 TCG / KVM / 裸机三档行为一致。
+#   · 仍然无 libc / TLS / 动态链接：runtime 复用 0.0 的 ABI 层
+#     （userland/0.0/runtime/runtime.cpp + userland/0.0/include），
+#     0.0 目录一个字节都不改（roadmap §3 末段、§7 开放问题 3 的结论）。
+#
+# 若直接 `cmake -S userland/0.1`（不经 userland/CMakeLists.txt），下面两个
+# 变量没有定义：给出与顶层一致的默认值，让独立配置也可行。经顶层配置时
+# 它们已存在，这两段不生效。cmake_minimum_required 放在这里只为独立配置
+# （子目录里声明版本是合法且局部的；经顶层配置时与顶层一致）。
+
+cmake_minimum_required(VERSION 3.15)
+
+if(NOT DEFINED SPARROW_REPO_ROOT)
+    get_filename_component(SPARROW_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+endif()
+if(NOT DEFINED SPARROW_USERLAND_OPT)
+    set(SPARROW_USERLAND_OPT "-O0" CACHE STRING
+        "用户态优化档（独立配置 userland/0.1 时的默认值）")
+endif()
+if(NOT DEFINED CMAKE_CXX_COMPILER_ID OR CMAKE_CXX_COMPILER_ID STREQUAL "")
+    project(SparrowUserlandGen01 LANGUAGES CXX)
+endif()
+
+# target 名前缀：目录名 "0.1" 带点，直接拼进 target 名会散进生成器，
+# 统一用 ul_0_1_ 前缀，源目录/输出路径保持真实的 0.1。
+set(GEN_TAG "0_1")
+
+# 0.0 世代根：runtime / 头文件 / 链接脚本都从这里复用（只读，不改）。
+set(UL_00_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../0.0)
+
+# ── 本世代公共编译选项 ────────────────────────────────────────────
+add_library(ul_${GEN_TAG}_flags INTERFACE)
+target_compile_options(ul_${GEN_TAG}_flags INTERFACE
+    $<$<COMPILE_LANGUAGE:CXX>:
+    -std=c++23
+    -ffreestanding -nostdlib -static
+    -fno-exceptions -fno-rtti
+    -fno-threadsafe-statics -fno-use-cxa-atexit
+    -fno-stack-protector -fno-PIC
+    -mavx2 -mno-avx512f -mprefer-vector-width=256
+    -fno-asynchronous-unwind-tables -fno-unwind-tables
+    -Wall -Wextra
+    ${SPARROW_USERLAND_OPT}
+    >)
+# 头文件搜索顺序：0.0 的 runtime 接口（ABI 层共享）+ kernel 的 UABI 常量。
+target_include_directories(ul_${GEN_TAG}_flags INTERFACE
+    ${UL_00_DIR}/include
+    ${SPARROW_REPO_ROOT}/src/include)
+
+# ── 公共 runtime：_start / 内存原语 / syscall shim ────────────────
+# 直接引用 0.0 的源文件（不复制、不改动），按 0.1 的 flags 另编一份
+# OBJECT 库：0.1 的 FPU 放开不应反向污染 0.0 的构建产物。
+add_library(ul_${GEN_TAG}_runtime OBJECT ${UL_00_DIR}/runtime/runtime.cpp)
+target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
+
+# 产物固定落 <gen>/build/（与 0.0 同构）。
+set(UL_OUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/build)
+
+# ── 一个用户程序 = 自己的 main + 公共 runtime ─────────────────────
+# ul01_app(<name> <src> [<linker-script>])
+#   第三个参数可选：自定义链接脚本；默认复用 0.0 的 link/user_relaxed.ld
+#   （链接布局与 ABI 契约和世代无关，0.1.0 不引入新的 ELF 形态）。
+function(ul01_app name src)
+    set(_tgt ul_${GEN_TAG}_${name})
+    if(ARGC GREATER 2)
+        if(ARGC GREATER 3)
+            message(FATAL_ERROR "ul01_app(${name}): too many arguments")
+        endif()
+        set(_ld_script ${ARGV2})
+    else()
+        set(_ld_script ${UL_00_DIR}/link/user_relaxed.ld)
+    endif()
+    add_executable(${_tgt} ${src} $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>)
+    target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_flags gcc)
+    target_link_options(${_tgt} PRIVATE
+        -nostdlib -static -no-pie
+        -Wl,--build-id=none
+        -Wl,-z,max-page-size=0x1000
+        -Wl,-z,noseparate-code
+        -T${_ld_script})
+    set_target_properties(${_tgt} PROPERTIES
+        OUTPUT_NAME ${name}
+        RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
+        LINK_DEPENDS ${_ld_script})
+    # 严格 ELF ABI 自检：构建即验收，失败 = 构建失败（与 0.0 同一份判据）。
+    add_custom_command(TARGET ${_tgt} POST_BUILD
+        COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
+                $<TARGET_FILE:${_tgt}>
+        COMMENT "strict ELF ABI check: ${name}")
+endfunction()
+
+# 0.1.0 三个 FPU 测试程序（Docs/SparrowOS_user_call/fpu_0_1_0_roadmap_draft.md §3）：
+#   ufpu_nm —— 首次 SSE/AVX2（触发 #NM 懒分配）→ 多轮 nanosleep → 校验累加器；
+#   ufpu_mf —— x87 未屏蔽除零 → 期望 vec16(#MF) 斩杀；
+#   ufpu_xm —— SSE 未屏蔽 0/0 → 期望 vec19(#XM) 斩杀。
+ul01_app(ufpu_nm apps/ufpu_nm/ufpu_nm.cpp)
+ul01_app(ufpu_mf apps/ufpu_mf/ufpu_mf.cpp)
+ul01_app(ufpu_xm apps/ufpu_xm/ufpu_xm.cpp)
