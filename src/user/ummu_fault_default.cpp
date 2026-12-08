@@ -55,8 +55,11 @@ KURD_t fault_efault_kurd()
         ummu_fault_kill_current(ctx, fault_efault_kurd());
     }
 
-    /* ── 2. 故障地址 → proxy 窗口内偏移 ── */
-    const uint64_t off = ctx->vaddr - b->vbase + b->proxy_off;
+    /* ── 2. 故障地址 → proxy 窗口内偏移（按页下取整）──
+     * CR2 是页内任意字节地址，不是页基址；fetch_page 的契约要求 4K 对齐，
+     * 这里必须 & ~0xFFF。vpn 映射本来就用 vaddr>>12，所以两者一致。 */
+    const uint64_t off =
+        (ctx->vaddr - b->vbase + b->proxy_off) & ~0xFFFull;
 
     /* ── 3. 按需取页（anon：未命中的 4K 页在此 FPA exact 分配 + 挂 chunk）── */
     uint64_t paddr = 0;
