@@ -181,13 +181,15 @@ g++ -std=c++23 \
     -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
     -fno-stack-protector -fno-PIC -fno-PIE -mgeneral-regs-only \
     -fno-asynchronous-unwind-tables -fno-unwind-tables \
-    -T user.ld -Wl,--build-id=none \
+    -T user_relaxed.ld -Wl,--build-id=none \
     prog.cpp runtime.cpp -lgcc -o prog.elf
 ```
 
 验收：
 
-- `readelf -lW prog.elf`：所有 `PT_LOAD` 满足 4K 对齐 / `MemSiz>=FileSiz` / 不重叠；
+- `readelf -lW prog.elf`：所有 `PT_LOAD` 满足 `p_offset ≡ p_vaddr (mod 4K)`
+  （0.0.1 起唯一对齐约束，取代此前的四项 4K 对齐）/ `MemSiz>=FileSiz` /
+  页对齐区间不重叠；
 - 无 `PT_INTERP`；`e_entry` 在可执行段；
 - 加载后跑完 `mmap → 读写 → munmap → exit`，退出码被 reaper 看到。
 

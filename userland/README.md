@@ -11,7 +11,7 @@ userland/
     ├── CMakeLists.txt    本世代 flags INTERFACE 库 + app 清单
     ├── apps/             uhello / nanosleep / ufault（同一份源码四种异常）
     ├── include/          user_runtime.h（程序侧接口）
-    ├── link/user.ld      用户程序链接脚本（严格 4K 对齐布局）
+    ├── link/user_relaxed.ld  用户程序链接脚本（只保 congruence，段首非页对齐）
     ├── runtime/          公共 runtime：_start / 内存原语 / int 227 shim
     ├── build/            产物（gitignore）
     └── build.sh          单独刷 userland 的便捷入口（不碰 kernel）
