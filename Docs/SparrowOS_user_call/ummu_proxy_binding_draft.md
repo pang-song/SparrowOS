@@ -171,9 +171,12 @@ mprotect 在 interval 中间时，先按 `a` 切一次，再对右侧按 `b` 切
 - `addr` 必须页对齐，否则 `-EINVAL`；
 - `len` 向上取整到页；`len == 0` → 成功 no-op；
 - `prot` 只取 R/W/X 三位，其余位忽略（与 Linux 一致）；
-- W^X：是否允许 mprotect 造出 `W+X`，**待拍板**（建议拒绝，保持仓库 W^X 策略）；
-- 范围空洞（区间未被 VMA 覆盖）：**待拍板**（POSIX 倾向 `-ENOMEM`，Linux 历史
-  行为偏宽松，建议显式选严格 `-ENOMEM`）。
+- **W+X 允许**（设计方 2026-12-08）：x86 PTE 的 W 与 X 是两个独立位，
+  0.0.2 不做安全策略，`ummu_interval_t::prot` / PTE 照实设置；
+  注意 ELF 加载器对 `p_flags` 的 W^X 拒绝**保持不变**，仅 mprotect 放开；
+- **范围含空洞 → `-ENOMEM`**（设计方 2026-12-08，POSIX 口径）：
+  `[addr, addr+len)` 必须被 VMA 完全覆盖；任一页没有 VMA 就整笔失败，
+  不做「跳过空洞」的半成功。
 
 ### 5.2 流程
 
@@ -206,7 +209,24 @@ AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess acc
 ### 5.4 合并（推迟）
 
 切分后不合并相邻同 prot 的 interval。正确性无损，只是 VMA 数增加。
-`vma_merge` 留到有性能需求的代际，不混进 0.0.2。
+`vma_merge` 等 VFS 成熟后再做，不混进 0.0.2。
+
+### 5.5 0.0.2 的映射种类范围
+
+mprotect / 部分 munmap 在 0.0.2 只支持 **anon 背衬**的 VMA：
+
+- 用户栈（`process_map_stack` 的懒 anon proxy）；
+- mmap 匿名段；
+- PT_LOAD 的匿名尾巴（BSS / 文件后零页）以及文件尾的私有边界页
+  （`copy_pbase/copy_bytes` 那个 anon proxy）。
+
+只要目标范围触及 `UMMU_PROXY_FILE`（blob 整页文件背衬）的 binding，
+整笔返回 `-EINVAL`，不静默半支持。file-backed 的 mprotect / 部分 munmap
+留到 0.0.3 / 0.2 页缓存把文件页记进 `proxy.pages` 之后。
+
+注意：一个 PT_LOAD interval 往往同时含 blob binding 和 anon tail binding，
+所以对 PT_LOAD 做 mprotect/部分 munmap 时，范围必须只落在 anon 尾巴上；
+跨到 blob 部分就整笔 `-EINVAL`。
 
 ---
 
@@ -224,6 +244,9 @@ AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess acc
 
 注意顺序：**先撤 PTE，再 unbind，再 sweep 释放页**。反过来会留下指向已释放
 物理页的 PTE。
+
+0.0.2 只对 anon 背衬执行（§5.5）；范围触及 blob binding 时直接 `-EINVAL`，
+不进入上述流程。
 
 ---
 
@@ -345,7 +368,8 @@ KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
 KURD_t ummu_unbind_node(proxy_node_t* node, KURD_t& kurd);   // 单节点
 KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);   // 现有，行为改为只 unbind
 
-/* 放弃一个非绑定引用（创建 / 快照）；归零释放 */
+/* 放弃一个非绑定引用（创建 / 快照）；归零释放。
+ * 公开的唯一释放入口；ummu_proxy_destroy 退化为内部释放 helper。 */
 KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd);
 
 /* 空洞清扫：按 rmap 并集求补集，释放空洞内 chunk */
@@ -377,24 +401,36 @@ KURD 事件 / reason 编号（新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`�
 | 7 | 部分 munmap 共享 proxy 的一段 | 另一 binding 仍可读写；页不被误释放 |
 | 8 | brk 增长后写入 / 收缩后访问；页内增长、跨页增长、mprotect 切过 heap 后再增长 | 增长页零初始化；收缩后访问斩杀；顶部 prot 不被错误继承（见 §15） |
 | 9 | 现有 0.0.0 / 0.0.1 回归 | `uhello/ustack/ucompat/ucongruent/ufault_*/nanosleep` 全绿 |
+| 10 | mprotect 范围含未映射页 | `-ENOMEM`，不部分生效 |
+| 11 | mprotect 设 `PROT_READ\|PROT_WRITE\|PROT_EXEC` | 成功；写与执行都可用（0.0.2 不限制 W+X） |
+| 12 | 对 PT_LOAD 文件页（blob）做 mprotect / 部分 munmap | `-EINVAL`（0.0.2 范围外） |
 
 ---
 
-## 13. 边界与待拍板
+## 13. 决策记录与仍待定
 
-1. mprotect 范围含空洞：`-ENOMEM`（POSIX）还是忽略（Linux 历史行为）？
-2. mprotect 是否允许 `W+X`（建议拒绝，保持 W^X）。
-3. VMA 合并（`vma_merge`）何时做；0.0.2 只切不并。
-4. blob / inode 页何时进 `proxy.pages`；在此之前「文件背衬 VMA 的部分 munmap」
-   要么拒绝，要么走 PTE 区间扫描。
-5. `proxy_pool_t::lookup_ref` 的快照引用与「孤儿页」的交互：快照引用保持 proxy
-   存活但不提供覆盖，`C` 为空时 sweep 会把所有页清掉（语义上正确，快照只持有
-   对象句柄）。
-6. 多线程共享 AS（0.3）时 `ctx->interval` 的 pin / 引用计数。
-7. `ummu_proxy_put` 与现有 `ummu_proxy_destroy` 的命名取舍（建议 put 作为公开
-   语义，destroy 退化为内部释放）。
-8. refcount 归零释放时的物理页释放位置：锁内（现有 destroy 风格）还是收集到
-   锁外；后者要保证 chunk 已摘树。
+### 13.1 已拍板（设计方 2026-12-08）
+
+| # | 问题 | 决策 | 落地位置 |
+|---|---|---|---|
+| 1 | mprotect 范围含空洞 | **`-ENOMEM`**：范围必须被 VMA 完全覆盖，不跳过空洞 | §5.1 |
+| 2 | mprotect 是否允许 W+X | **允许**：x86 W/X 是独立位，0.0.2 不做安全策略；ELF 加载器的 W^X 检查不变 | §5.1 |
+| 3 | VMA 合并 | 0.0.2 **只切不并**；合并等 VFS 成熟后再做 | §5.4 |
+| 4 | mprotect / 部分 munmap 的映射范围 | 0.0.2 只做 **anon 背衬**：用户栈、mmap 匿名段、PT_LOAD 匿名尾巴（含文件尾边界页）；触及 blob binding 整笔 `-EINVAL` | §5.5 / §6 |
+| 5 | 快照引用与孤儿页 | 保持原文：快照只持对象句柄；`C` 为空时 sweep 清掉所有页 | §7 |
+| 6 | 多线程共享 AS 的计数 | `proxy.refcount` 已统计所有 AS 的 `ummu_interval_t` 窗口引用；多线程单进程共享一个 AS，**不新增 per-AS 计数**；interval 裸指针的并发安全留到 0.3 在锁纪律里处理 | §9 |
+| 7 | put / destroy 命名 | 公开语义用 **`ummu_proxy_put`**；`ummu_proxy_destroy` 退化为内部释放 | §3 / §11 |
+| 8 | refcount 归零时的页释放位置 | 沿用现有 destroy 风格：`proxy->lock` 内释放 anon 页并 `pages.clear()`，再还槽。proxy 是固定槽池、长期结构只复用不真正回收，不做锁外收集优化 | §3.2 / §10 |
+
+### 13.2 仍待定
+
+1. 多线程（0.3）下 interval 切分与 #PF 裸指针的并发方案（pin / 引用计数 /
+   vm 锁串行化）——按 13.1 第 6 条，不在 proxy refcount 里加 per-AS 计数。
+2. file-backed VMA 的 mprotect / 部分 munmap：等页缓存把文件页记进
+   `proxy.pages` 之后再开。
+3. `vma_merge` 的具体时机（VFS 成熟后）。
+4. refcount 归零时若仍有快照引用（M>0），由快照自己负责 put；若快照泄漏，
+   proxy 槽会一直占着（可接受，槽池是长期结构）。
 
 ---
 
