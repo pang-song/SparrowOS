@@ -26,10 +26,15 @@
 
 1. **#PF 不是新机制，是 v3 已有的「用户→内核竖直切换」**：和 `int 227` 同构，
    只是分派用 `CR2→interval`，返回是**重试故障指令**而不是下一条。
-2. **raw #PF body 与 priv shadow 分两段**：raw body 在每 CPU `TSS.RSP0` 栈、IF=0、
+2. **raw #PF body 与 priv shadow 分两段**：raw body 在**内核入口栈**上跑、IF=0、
    **禁止分配**，只做「取 CR2/errcode → 存用户现场到 `t->uctx` → 填 `t->pf_ctx`
    + 入口帧 → `atomic_load()` 切走」；priv shadow 在本 task `priv_stack`、IF=1、
    可被时钟抢占、**允许分配**。分界线是一条 `iretq`。
+   具体栈（2026-12-08 起）：用户态 `#PF` 用每 CPU 的 `TSS.rsp0`（`#PF` 已从
+   IST2 切到 IST0，见 `2192653`）；内核态 `#PF` 直接叠在当前内核栈。
+   两种都是**每 CPU 单例**：下一次 CPL3 陷入会从 `TSS.rsp0` 顶部重新压帧，
+   所以 raw body 里留下的任何栈局部都活不过下一次陷入——这是 `pf_ctx` 必须挂
+   task 的直接原因（见 §2.4）。
 3. **回调只有一层，挂在 interval**：`ummu_interval_t::fault`。
    `mem_access_proxy_t` 不挂任何回调——它是数据中心结构（全局固定槽池、可共享、
    kswapd 要全局遍历）；「窗口偏移 → paddr」是普通帮助函数
@@ -87,7 +92,7 @@ proxy 只做数据：`pages` 树记录「窗口内哪个偏移驻留在哪个 pa
 进入 priv shadow 的方式是 **`priv_ctx` + `atomic_load()` + iret**：
 
 ```
-raw #PF body (RSP0, IF=0)
+raw #PF body (TSS.rsp0, IF=0)
     │  保存用户现场到 t->uctx
     │  填 t->pf_ctx（本文件 §2.1）
     │  priv_ctx.rdi = &t->pf_ctx
@@ -210,11 +215,13 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
 | `ummu_interval_t` | `fault` | 唯一缺页回调；nullptr = 拒绝 |
 | `ummu_interval_t` | `find_binding(vaddr)` | vaddr → 绑定；校验 `[vbase, vbase+bytes)` |
 | `proxy_node_t` | `bytes` | 本次绑定的虚拟窗口长度（原 `ummu_bind` 收了却没存） |
-| `task` | `pf_ctx` | 在途 #PF 现场；必须挂 task，不能放 RSP0 栈局部 |
+| `task` | `pf_ctx` | 在途 #PF 现场；必须挂 task，不能放 `TSS.rsp0` 栈局部 |
 | `task` | `fault_depth` | 同一 task 同时只允许一个在途 #PF |
+| `task` | `pf_retry` / `pf_retry_vaddr` / `pf_retry_rip` | 三振出局守卫（§4 第 11 条）；同 `(vaddr,rip)` 连续缺页计数 |
 
-`pf_ctx` 必须挂 task 的原因：handler 返回用户后 IF=1，时钟可能立刻抢占并调度另一个
-用户任务；那个任务从 CPL3 陷入时会复用本核 `TSS.RSP0`，把栈上的 ctx 踩掉。
+`pf_ctx` 必须挂 task 的原因：`#PF` 自 2026-12-08 起走 IST0——用户态缺页的
+raw body 落在每 CPU 的 `TSS.rsp0` 上，而 `TSS.rsp0` 是本 CPU 所有任务共用的一条
+入口栈；下一次任意任务的 CPL3 陷入都会从栈顶重新压帧，把留在栈上的 ctx 直接覆盖。
 每个 task 同时只有一个在途 #PF（`fault_depth` 保证），所以一个内嵌 `pf_ctx` 足够。
 
 ### 2.5 职责边界（写死，别互相越界）
@@ -231,7 +238,14 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
 
 ## 3. 控制流
 
-### 3.1 raw #PF body（RSP0 栈，IF=0，禁止分配）
+### 3.1 raw #PF body（内核入口栈，IF=0，禁止分配）
+
+> 栈位置（2026-12-08 起）：`#PF` 的 `ist_index=0`（commit `2192653`）。
+> 用户态 `#PF` 由 CPL3→0 切到每 CPU 的 `TSS.rsp0`（0x8000 字节，前后各有
+> guard page）；内核态 `#PF` 不切栈，直接叠在当前 rsp 上。
+> 因此**内核态 #PF 的帧完整性取决于 rsp 本身**——rsp 坏了就进 #DF panic；
+> 栈溢出触发的 #PF 也走 #DF，不再有独立异常栈可取证（这是切 IST0 的有意代价）。
+> 用户态 raw body 的现场在切私栈后即被放弃，真正要保住的是 `t->pf_ctx`。
 
 ```
 page_fault_cpp_enter(raw_frame):
@@ -256,6 +270,21 @@ page_fault_cpp_enter(raw_frame):
   iv = p->vm->find_by_vaddr(cr2)
   if (!iv || !iv->fault):
       user_fault_kill("PF-user", 14, raw_frame, errcode, cr2, true)  // 不返回
+
+  // 2.5) 先分类（不分配、不建对象）：这几种在 raw body 就判死，不进 shadow
+  //      P==1 不是缺页，是权限类；细分见 §3.3.0
+  if (ummu_pf_is_present(errcode)):
+      user_fault_kill(classify_pf_tag(iv, errcode), 14,
+                      raw_frame, errcode, cr2, true)   // PF-cow / PF-wronly / PF-ifetch
+  if (!vma_allows_any_access(iv->prot)):               // PROT_NONE：0.0.x 首触即杀
+      user_fault_kill("PF-prot-none", 14, raw_frame, errcode, cr2, true)
+  if (!iv->find_binding(cr2)):                         // VMA 内没有 proxy 窗口
+      user_fault_kill("PF-unbound", 14, raw_frame, errcode, cr2, true)
+  if (pf_retry_bump(t, cr2, rip) > PF_RETRY_MAX):      // 三振出局（§4 第 11 条）
+      user_fault_kill("PF-retry", 14, raw_frame, errcode, cr2, true)
+
+  // 只有真·懒缺页才进影子；fault_depth++ 放在分类之后，
+  // 免得被分类斩杀的任务把计数留在 TCB 上。
   if (t->fault_depth++ != 0):
       panic("nested #PF in priv shadow")      // 内核 bug，不递归
 
@@ -285,6 +314,9 @@ page_fault_cpp_enter(raw_frame):
 ```
 
 > raw body 里**只看不建**：不建 chunk、不 new、不做页缓存 I/O。见 §5。
+> `classify_pf_tag` / `vma_allows_any_access` / `pf_retry_bump` / `PF_RETRY_MAX`
+> 是伪代码名字，落地时按 §3.3.0 表实现为 `Interrupts` 内的 inline helper。
+> `rip` 取 `IDT_RIP(raw_frame)`；COW 判定只看 `interval->prot`，不读 PTE。
 
 ### 3.2 entry stub（asm 胶水，不是判决层）
 
@@ -303,16 +335,45 @@ ummu_fault_entry_stub:
 
 stub 只做 ABI 胶水；**判决仍在 handler 里**。
 
+### 3.3.0 #PF 先分类（P 位决定：进 shadow 还是直接斩杀）
+
+分类只读 `errcode` + `interval->prot`，**不读 PTE、不分配**，所以放在 raw body。
+只有 `P==0` 且 VMA 允许访问的缺页才进 priv shadow；其余全部走 0.0.0.2 的
+raw-frame 斩杀，tag 写进日志用于区分原因。
+
+| P | 条件 | 含义 | 0.0.x 动作 |
+|---|---|---|---|
+| 0 | VMA prot 有任一访问位 | 真·未驻留（懒分配目标） | **进 shadow**，anon/blob 补页 |
+| 0 | VMA prot 全 0（`PROT_NONE`） | 预留但不可访问 | kill `PF-prot-none`；不分配页 |
+| 0 | `find_binding` 无命中 | VMA 内没有 proxy 窗口 | kill `PF-unbound` |
+| 1 | W=1 且 VMA **可写** | **COW 形态**（PTE 只读、VMA 可写） | kill `PF-cow`（0.0.x 无 COW） |
+| 1 | W=1 且 VMA **不可写** | 违反写契约 | kill `PF-wronly` |
+| 1 | W=0 且 I/D=1 | 取指违反可执行契约（NX） | kill `PF-ifetch` |
+| 1 | W=0 且 I/D=0 | 读违反可读契约 | kill `PF-prot` |
+| 1 | RSVD=1 | 页表项保留位被置 | kill `PF-rsvd`（内核页表 bug 倾向 panic） |
+
+**COW 与真违规必须分开记**：
+`P==1 && W==1 && interval->prot.is_writeable` 是“私有可写匿名页被摆成只读”的
+COW 形态；0.0.x 没有 COW 实现，所以仍杀，但 termination/tag 记 `PF-cow`，
+不是笼统的 `PF-prot`。等 0.1 做 COW 时，这里换成「clone-proxy 或复制页 →
+重映射为可写 → resume」；`W==1 && !is_writeable` 的真违规保持杀。
+判据只看 VMA 权限，不需要读 PTE，所以现在就能落。
+
+> 取指（I/D）与读写分开的理由：同一个 `P=1` 在事后日志里语义完全不同，
+> 混成一个 `PF-prot` 会让“用户写只读数据”和“用户跳到 NX 页”无法区分。
+
 ### 3.3 handler（唯一一层，典型实现）
 
 ```
 [[noreturn]] void interval_fault(const ummu_fault_ctx_t* ctx):
+  // 前置（raw body 已判）：P==0、VMA 允许访问、未超重试上限
   // 1. vaddr → 绑定（ctx 不传 binding，自己找）
   b = ctx->interval->find_binding(ctx->vaddr)
   if (!b):
       ummu_fault_kill_current(ctx, <EFAULT 类 KURD>)
 
   // 2. 机制层：拿页（anon 分配 / blob 背衬 / inode 读页），不碰页表
+  //    anon 新页由 fetch_page 分配后清零（匿名语义），返回 paddr
   off = ctx->vaddr - b->vbase + b->proxy_off
   KURD_t k = ummu_proxy_fetch_page(b->proxy, off,
                                    ummu_pf_is_write(ctx->errcode),
@@ -327,6 +388,9 @@ stub 只做 ABI 胶水；**判决仍在 handler 里**。
   // 4. 唯一出口
   ummu_fault_resume_user(ctx)                  // 不返回
 ```
+
+> `cache` 对 anon 是冗余的：`interval->prot.cache_strategy` 在 mmap 时已是 WB，
+> 映射直接用 interval 的 pgaccess；`fetch_page` 的 `out_cache` 只对 blob/inode 有意义。
 
 - handler 运行在 IF=1，**可以阻塞**（inode / 页缓存 I/O 睡一觉再回来继续）；
   noreturn 只是说不回到 stub / raw body，不是不能中途被调度。
@@ -412,6 +476,16 @@ termination 记录（见 §7.2）。
 9. **DF=0**：宪法 §3.5；`INIT_DEFAULT_RFLAGS=0x202` 已含。
 10. **栈**：影子跑在 `priv_stack`（`DEFAULT_PRIVSTACK_PGS_COUNT=4` 页），
     `kthread_common_save` 校验 rsp ∈ `[base, base+pages*4K-64]`；guard page 抓溢出。
+11. **三振出局（重试保护，已拍板）**：per-task 记 `(pf_retry_vaddr, pf_retry_rip)`
+    + `pf_retry`；raw body 里若与上次同键则 `++pf_retry`，否则重置为 1 并换键；
+    `pf_retry > 3` 即 kill（tag `PF-retry`）。目的是抓「handler 说补好了、故障指令
+    却继续缺」的死循环。
+    **实现注记**：这里的“成功清零”按「换了一次故障键」理解。如果 `resume_user`
+    成功也把计数清零，守卫就永远抓不到死循环——两者是冲突的。若设计方坚持
+    resume 清零，需要另加一条兜底（例如同键命中 N 次后不再尝试补页）。
+12. **内核态 #PF 一律 panic**：`copy_from_user` 的缺页走异常表 fixup，不进本路径；
+    其余 RPL==0 缺页是内核 bug。`#PF` 自 `2192653` 起走 **IST0**：内核态缺页
+    直接在当前 rsp 上压帧（rsp 坏了就进 #DF），用户态缺页落在每 CPU `TSS.rsp0`。
 
 ---
 
@@ -422,7 +496,7 @@ termination 记录（见 §7.2）。
 
 | 段 | 栈 | IF | 可分配 | 本文定位 |
 |---|---|---|---|---|
-| raw #PF body | 每 CPU `TSS.RSP0` | 0 | ❌ | fault 处理体（只保存+切换） |
+| raw #PF body | 用户：每 CPU `TSS.rsp0`；内核：当前 rsp | 0 | ❌ | fault 处理体（只保存+切换） |
 | priv shadow handler | task `priv_stack` | 1 | ✅ | 线程上下文（建 chunk / 抓页 / I/O） |
 
 分界线 = 一条 `iretq`。所以 `in_window_chunk` 的 `new` 发生在 priv shadow 的
@@ -442,6 +516,12 @@ termination 记录（见 §7.2）。
   回收由 `uexec` / 父进程侧完成（`release_user_process`）。
 - v1 无信号，所以「用户态坏地址」= 杀进程，不是 SIGSEGV。
 - `ummu_proxy_fetch_page` 只返回 `KURD_t`，不决定杀不杀；杀 task 是 handler 判决。
+- **失败原因分级（已拍板）**：日志 tag 至少分 `PF-user`（无 VMA/无 handler）、
+  `PF-prot-none`（PROT_NONE 首触）、`PF-unbound`（窗口内无绑定）、`PF-cow`
+  （COW 形态、0.0.x 未实现）、`PF-wronly`（写不可写 VMA）、`PF-ifetch`
+  （NX 取指）、`PF-prot`（读权限）、`PF-retry`（三振）。`termination` 字段
+  仍只记 kind/vector/errcode/address/rip，不新增字段；细分靠 tag 进日志与
+  `excstat`，便于事后区分「用户真的越权」和「内核把 PTE 摆错了」。
 - 与 0.0.0.2 的唯一区别在**触发点**：0.0.0.2 是「缺页本身 = 失败 → 杀」；
   懒 #PF 代是「先尝试补页，handler 判决失败才杀」。终止记录字段、
   `exit_status` 编码、zombie 收割路径三者完全一致，不新增第二套失败语义。
@@ -471,9 +551,10 @@ termination 记录（见 §7.2）。
 ### 7.2 未完成（懒 #PF 代本体）
 
 1. **`ummu_fault_entry_stub`**（asm）：栈对齐 + `call handler` + `ud2`。
-2. **raw #PF body 接线**：`cs&3==3` 且有 `iv->fault` 时填 `pf_ctx` +
+2. **raw #PF body 接线**：`cs&3==3` 且有 `iv->fault` 时，先做 §3.3.0 分类
+   （`P==1` / `PROT_NONE` / 三振 在 raw body 直接判死），再填 `pf_ctx` +
    `priv_ctx` 入口帧 + `choose=priv` + `atomic_load()`；无 handler 时保持
-   0.0.0.2 的 raw-frame 斩杀。
+   0.0.0.2 的 raw-frame 斩杀。IDT 与 FRED 两个入口都要接。
    同时把 `kthread_interfaces.cpp` 里的 static `kthread_save_user_frame()`
    提升为 Interrupts 可调用的公共接口（`save_user_frame_to_uctx`），
    否则 raw body 无法落用户帧。
@@ -483,22 +564,43 @@ termination 记录（见 §7.2）。
 4. **`user_fault_kill_from_uctx`**：不再依赖 raw 异常 frame；日志改用
    uctx + termination 记录。
 5. **`ummu_proxy_fetch_page`**：anon / blob / inode 三路分派 + 锁纪律；
-   以及默认 handler `ummu_fault_default`（按 proxy flags 分派）。
+   anon 新页分配后清零；以及默认 handler `ummu_fault_default`（按 proxy flags 分派）。
 6. **默认 `fault` 注册**：interval 创建/绑定时按 VMA 类型挂
    `ummu_fault_default`（PLT_LOAD / anon mmap）或专用 handler（栈增长）。
-7. **可选重试保护**：同 `(vaddr, rip)` 连续缺页 N 次 → kill/panic，
-   防 handler 装漏 PTE 导致无限 #PF。
+7. **三振守卫（已拍板，N=3）**：`task` 加 `pf_retry / pf_retry_vaddr /
+   pf_retry_rip`；raw body 同键自增，>3 kill（§4 第 11 条）。
+8. **mmap 改懒（本代目标）**：
+   - `mmap_install` 不再整窗分配物理页，只建懒 anon proxy（`window_size` 有值、
+     `pages` 为空）并挂 `iv->fault = ummu_fault_default`；
+   - **删除 `syscall.cpp` 的 `map_anon_pages`**（`process_map.cpp` 里 PT_LOAD/栈
+     的同名函数是另一份，保留到 0.0.1 栈懒分配时再动）；
+   - `unmap_anon_pages` / teardown 保持按 chunks 遍历，稀疏页树天然安全；
+   - `mmap_check` 的 `prot==0`（PROT_NONE）保留，首触 kill（§3.3.0）。
+9. **文档同步**：`mmap_munmap_exit_v0.0.0_draft.md` 的「一律立即分配」标注为
+   0.0.0 的历史行为，懒分配由本文件接管（0.0.1）。
 
 ---
 
-## 8. 待拍板
+## 8. 已拍板（2026-12-08）与剩余待定
 
-1. **重试保护**：N 取几？记在 task 还是 per-CPU？（建议：per-task
-   `pf_retry`，成功/换 RIP 清零，N=3 后 kill。）
-2. **阻塞型 fault**：`fetch_page` 返回 `EAGAIN`（需读 inode / 换入）时，
+已拍板：
+
+1. **重试保护**：per-task，`(vaddr, rip)` 同键计数，N=3 kill（三振出局）。
+   清零口径见 §4 第 11 条的实现注记。
+2. **`P==1` 语义**：必须区分 COW 形态与真的违反写/读/取指契约，分类表见
+   §3.3.0；0.0.x 无 COW，统一杀，但 tag 分开记。
+3. **`PROT_NONE`**：首次触摸即 kill（`PF-prot-none`），不为它分配页；
+   `mprotect` 落地后再改。
+4. **内核态 #PF**：一律 panic。`#PF` 已改为 **IST0**（commit `2192653`）：
+   用户态缺页用每 CPU `TSS.rsp0`，内核态缺页叠在当前 rsp 上；栈溢出/#DF
+   不再有独立异常栈可取证，属有意接受的代价。`pf_ctx` 挂 task 的约束不变。
+
+仍待定：
+
+1. **阻塞型 fault**：`fetch_page` 返回 `EAGAIN`（需读 inode / 换入）时，
    handler 内部用现有 `block_if_equal` 睡完再继续判决；`fetch_page` 本身不睡。
    （建议按此定，避免 terminal 前持锁。）
-3. **设备（BAR）区间**：`fault = nullptr`，设备页必须 eager 映射，缺页即 bug。
-4. **GS/FS base 与 FPU**：0.1 之前一律不碰；`resume_user` 只加载 GPRs + iret。
-5. **`user_fault_kill_from_uctx` 的日志格式**：wraith / `excstat` 仍要能检索
+2. **设备（BAR）区间**：`fault = nullptr`，设备页必须 eager 映射，缺页即 bug。
+3. **GS/FS base 与 FPU**：0.1 之前一律不碰；`resume_user` 只加载 GPRs + iret。
+4. **`user_fault_kill_from_uctx` 的日志格式**：wraith / `excstat` 仍要能检索
    `USER-FAULT` / `USER-KILL` 锚点，具体字段沿用 0.0.0.2。
