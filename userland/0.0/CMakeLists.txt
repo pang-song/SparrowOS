@@ -39,8 +39,19 @@ target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 set(UL_OUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/build)
 
 # ── 一个用户程序 = 自己的 main + 公共 runtime ─────────────────────
+# ul00_app(<name> <src> [<linker-script>])
+#   第三个参数可选：自定义链接脚本，默认 link/user.ld（严格 4K 对齐版）。
+#   验收「非页对齐 FileSiz/MemSiz」的程序显式传 link/user_unpadded.ld。
 function(ul00_app name src)
     set(_tgt ul_${GEN_TAG}_${name})
+    if(ARGC GREATER 2)
+        if(ARGC GREATER 3)
+            message(FATAL_ERROR "ul00_app(${name}): too many arguments")
+        endif()
+        set(_ld_script ${ARGV2})
+    else()
+        set(_ld_script ${CMAKE_CURRENT_SOURCE_DIR}/link/user.ld)
+    endif()
     add_executable(${_tgt} ${src} $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>)
     target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_flags gcc)
     target_link_options(${_tgt} PRIVATE
@@ -48,11 +59,11 @@ function(ul00_app name src)
         -Wl,--build-id=none
         -Wl,-z,max-page-size=0x1000
         -Wl,-z,noseparate-code
-        -T${CMAKE_CURRENT_SOURCE_DIR}/link/user.ld)
+        -T${_ld_script})
     set_target_properties(${_tgt} PROPERTIES
         OUTPUT_NAME ${name}
         RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
-        LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/link/user.ld)
+        LINK_DEPENDS ${_ld_script})
     # 严格 ELF ABI 自检：构建即验收，失败 = 构建失败（不产出半成品）。
     add_custom_command(TARGET ${_tgt} POST_BUILD
         COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
@@ -75,3 +86,7 @@ target_compile_definitions(ul_${GEN_TAG}_ufault_gp PRIVATE UF_KIND=4)
 
 # 用户栈懒补页 / 零初始化验收（配合 8 MiB 栈区间 + #PF 懒分配）。
 ul00_app(ustack apps/ustack/ustack.cpp)
+
+# 非页对齐 FileSiz/MemSiz 验收：改用 link/user_unpadded.ld，故意产出
+# 非 4K 对齐的 RW PT_LOAD，验证部分文件页零填充 + BSS 匿名零页。
+ul00_app(ucompat apps/ucompat/ucompat.cpp ${CMAKE_CURRENT_SOURCE_DIR}/link/user_unpadded.ld)

@@ -1,0 +1,24 @@
+# user_0_0_4.txt —— 非页对齐 PT_LOAD / 部分页零填充验收脚本
+#
+# 一条命令：把 initramfs 里的 /tests/ucompat 作为 ring-3 用户进程启动，
+# 观察窗口上限 200 ms（进程提前退出就立刻收尸）。
+#
+# 被测程序用 userland/0.0/link/user_unpadded.ld 链接，RW PT_LOAD 的
+# FileSiz / MemSiz 故意都不是 4K 整数倍（p_vaddr / p_offset 仍页对齐）。
+# 程序内部逐字节核对：
+#   · 文件背衬数据 g_data 与编译期常量 pattern 一致（文件尾被完整拷入）；
+#   · __file_data_end..所在 4K 页末尾 全 0（部分文件页零填充）；
+#   · .bss g_bss[5003] 首读全 0（匿名零页），写后读回一致。
+#
+# 验收点：
+#   · 非 4K 对齐的 FileSiz/MemSiz 能被加载器接受（懒分配）；
+#   · 文件尾不足一页 → 私有页 + 拷文件尾 + 其余零；
+#   · BSS / 文件后部分 → 匿名零页。
+#
+# 判绿：
+#   · `[uexec] tid=... state=zombie exit=7`；
+#   · `[uexec] reaped ... exit=7 ...`；
+#   · 全程无 PANIC，脚本 status=OK failed=0。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释。
+uexec /tests/ucompat 200000

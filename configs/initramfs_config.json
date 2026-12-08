@@ -159,6 +159,14 @@
     {
       "dest_path": "/scripts/user_0_0_3.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_3.txt"
+    },
+    {
+      "dest_path": "/tests/ucompat",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ucompat"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_4.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_4.txt"
     }
   ]
 }
