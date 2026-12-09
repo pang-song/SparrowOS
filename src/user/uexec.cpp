@@ -33,6 +33,7 @@
 #include "Scheduler/task_pool.h"
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/out_ring.h"                      // stdout/stderr 环（消费侧）
+#include "Scheduler/bq_system.h"                     // bq_pop_all / bq_flush_pending
 
 #include "memory/FreePagesAllocator.h"
 
@@ -192,8 +193,11 @@ void emit_desc(exec_log_slice& out, const out_desc& d, const uint8_t* data)
     }
 }
 
-/* drain 一条环：锁内取槽 + 拷贝 + 让出槽，锁外打印（draft §7.2）。
- * 幂等：head == tail 即退出，可在一轮里被调用多次。 */
+/* drain 一条环：锁内取槽 + 拷贝 + 让出槽，锁外唤醒 + 打印（draft §7.2）。
+ * 幂等：head == tail 即退出，可在一轮里被调用多次。
+ *
+ * 锁序（draft §6.2 / LockDiscipline）：先释放 ring->lock，再单独拿
+ * waiters.lock 做「锁内 pop_all → 出锁 flush」。绝不把两把锁嵌套持有。 */
 void drain_ring(exec_log_slice& out, out_ring* r)
 {
     if (r == nullptr) return;
@@ -208,7 +212,17 @@ void drain_ring(exec_log_slice& out, out_ring* r)
             __builtin_memcpy(g_desc_data, r->data + (uint64_t)slot * OUT_DESC_DATA_MAX, d.len);
             r->tail = r->tail + 1;
             r->space_gen = r->space_gen + 1;
+        }                                                // ← ring->lock 已释放
+
+        /* 让出一个槽：唤醒睡在 waiters 上的写者（两段式，锁内只搬）。
+         * clamp 在栈上构造，batch_count 由构造函数清零。 */
+        blocked_tasks_clamps_t clamp;
+        {
+            spinlock_interrupt_about_guard w(r->waiters.lock);
+            bq_pop_all(&r->waiters, &clamp);
         }
+        if (clamp.batch_count) bq_flush_pending(&clamp);
+
         emit_desc(out, d, g_desc_data);                  // 锁外打印
     }
 }

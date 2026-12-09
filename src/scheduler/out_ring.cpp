@@ -13,8 +13,8 @@
  * 必须 placement new（宪法 §3.4.1 / -Werror=class-memaccess）。__builtin_memset
  * 只碰数据块这片真正的裸字节区。
  *
- * 锁：每条环一把 spinlock_cpp_t，IF=0 临界区；本里程碑无等待队列、不阻塞，
- * 环满即返回 0（由调用方决定 short write / 重试）。
+ * 锁：每条环一把 spinlock_cpp_t，IF=0 临界区；环满时写者经 `waiters`
+ * （locked_list<task*>）阻塞，消费者 drain 让出槽后唤醒（M3.2）。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "Scheduler/out_ring.h"

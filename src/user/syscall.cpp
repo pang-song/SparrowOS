@@ -1023,12 +1023,13 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
  * 语义（console_ring_0_1_draft.md §4 / §4.1 / §6.1）：
  *   · 按 OUT_DESC_DATA_MAX（8 KiB）切块，每块一条 desc —— 大写入不丢、不拆内容；
  *   · 用户字节经 user_mem::read_span **直接读进槽**，无内核暂存二次拷贝；
- *   · 持 ring->lock（IF=0）跨 read_span 是有意为之：本里程碑 read_span 只走页表
+ *   · 持 ring->lock（IF=0）跨 read_span 是有意为之：read_span 只走页表
  *     校验 + GPR memcpy，不分配、不睡眠；
- *   · 环满即停：已写 >0 → short write；一个字节都没收 → -EAGAIN。
+ *   · 环满：已写 >0 → short write；一个字节都没写 → 释放环锁后
+ *     block_if_equal 睡在 waiters 上，drain 让出槽后被唤醒重试。
  *
- * **本里程碑刻意非阻塞**：环满不挂等待队列、不切影子上下文。阻塞唤醒
- * （等待队列 + priv_ctx 影子切换）留给 SHADOW 的后续一笔。
+ * **M3.2 起阻塞是真阻塞**：write 跑在 class 1 SHADOW 的 priv_stack 上（IF=1），
+ * 可以合法调用内核线程阻塞原语；-EAGAIN 不再是环满的结果。
  * ════════════════════════════════════════════════════════════════════════ */
 int64_t do_write(process* p, x64_standard_context_v2* frame)
 {
@@ -1062,29 +1063,46 @@ int64_t do_write(process* p, x64_standard_context_v2* frame)
                                    ? (uint32_t)remain
                                    : OUT_DESC_DATA_MAX;
 
+        /* 环满且尚未写入任何字节 → 需要阻塞等消费者让出槽。
+         * 环锁必须在调用 block_if_equal 之前释放（持自旋锁睡眠 = 自死锁）。 */
+        bool must_block = false;
+        uint64_t token = 0;
+
         {
             spinlock_interrupt_about_guard g(ring->lock);
 
             uint8_t* dst = out_ring_free_slot(ring);
-            if (dst == nullptr) break;       /* 环满：见下方 short / EAGAIN 判定 */
-
-            KURD_t k = user_mem::read_span(p, uva + written, dst, chunk);
-            if (error_kurd(k)) {
-                /* 已提交的块保留（用户可据返回值重试剩余部分）。 */
+            if (dst == nullptr) {
+                /* 环满：与 POSIX short write 兼容——已经写出去的部分原样返回；
+                 * 一个字节都没写才阻塞（draft §6.1 第 2 条）。 */
                 if (written > 0) return (int64_t)written;
-                pr_warn("[usys] write: read user buf 0x%llx len=%u -> EFAULT\n",
-                        (unsigned long long)(uva + written), (unsigned)chunk);
-                return -EFAULT_V;
+                token = ring->space_gen;
+                ++ring->stat_blocks;
+                must_block = true;
+            } else {
+                KURD_t k = user_mem::read_span(p, uva + written, dst, chunk);
+                if (error_kurd(k)) {
+                    /* 已提交的块保留（用户可据返回值重试剩余部分）。 */
+                    if (written > 0) return (int64_t)written;
+                    pr_warn("[usys] write: read user buf 0x%llx len=%u -> EFAULT\n",
+                            (unsigned long long)(uva + written), (unsigned)chunk);
+                    return -EFAULT_V;
+                }
+                out_ring_commit_slot(ring, chunk);
+                written += chunk;
+                continue;
             }
-            out_ring_commit_slot(ring, chunk);
         }
-        written += chunk;
+
+        if (must_block) {
+            /* 谓词 = space_gen，与入队在 waiters.lock 内原子判入；返回 0 =
+             * 谓词已翻（消费者在释放环锁后已让出槽），1 = 阻塞后被唤醒。
+             * 两条路都回到循环重试，槽位由 ring->lock 重新判定。 */
+            (void)block_if_equal(&ring->waiters, &ring->space_gen, token,
+                                 task::event_type_t::wait_io);
+        }
     }
 
-    if (written == 0) {
-        /* 非阻塞里程碑：一个字节都没收下 → EAGAIN（暂不阻塞等待消费者）。 */
-        return -EAGAIN_V;
-    }
     return (int64_t)written;
 }
 

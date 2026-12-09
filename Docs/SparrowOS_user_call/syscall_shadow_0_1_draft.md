@@ -192,4 +192,27 @@ user_syscall_shadow_entry:
 - `obs cycles` 在影子路径为 0：旧的 rdtsc 包裹在 `user_syscall_dispatch`
   里，影子路径绕开了它。计时应在后续移进 `user_syscall_shadow_main`。
 - 只切 `write`；`mmap/mprotect/munmap/brk` 仍是旧路径（M3.1）。
-- 尚未加等待队列 / 阻塞（M3.2）。
+- ~~尚未加等待队列 / 阻塞~~ → M3.2 已落地，见下。
+
+### 8.1 M3.2（2026-12-10）：环满阻塞
+
+- `out_ring` 内嵌 `Ktemplats::locked_list<task*> waiters`；`space_gen`
+  作为唤醒 token。
+- 写者：环满且 `written==0` → 读 token、`stat_blocks++`、**释放 ring 锁**，
+  再 `block_if_equal(&waiters, &space_gen, token, wait_io)`；醒来重试。
+  已写 >0 仍按 POSIX short write。
+- 消费者：`tail++` / `space_gen++` 后**先释放 ring 锁**，再取
+  `waiters.lock` 做 `bq_pop_all`，出锁 `bq_flush_pending`。
+  ring 锁与 waiters 锁从不嵌套。
+- `stat_blocks` 现在有真实计数。
+
+实测：
+
+| 环境 | `writes` | `bytes` | `blocks` | `sh` | 结果 |
+|---|---|---|---|---|---|
+| TCG flood（300×1B） | 300 | 300 | **0** | 300 | OK，时序上没顶满环 |
+| KVM flood（同脚本） | 300 | 300 | **1** | 300 | OK，阻塞一次后正确唤醒 |
+
+结论：阻塞/唤醒路径在 KVM 上实测成立；TCG 因写者慢于 1 ms drain 未触发
+环满，属时序而非功能缺失。后续若要 TCG 也稳定触发，需要可控消费者
+（例如测试专用的 drain 延迟），不在 M3.2 范围。
