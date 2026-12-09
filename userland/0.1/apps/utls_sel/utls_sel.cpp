@@ -25,6 +25,7 @@
  *   7 = nanosleep 返回非 0
  *   8 = 跨越睡眠后 %fs:0 / %gs:0 魔数被破坏（切换未保存恢复）
  *   9 = 跨越睡眠后 GET_* 值变了，或选择子变了
+ *  10 = GET_* 对空指针没有返回 -EFAULT（安全拷贝没挡住 ring0 #PF）
  *   0x80 | fs_idx | (gs_idx << 4) = 全部通过；idx = (选择子 >> 3) & 7
  *        （0x80=A:0x00；0x84=B:0x23；0x82=C:0x10；前提 GS 选择子为 0）
  */
@@ -61,6 +62,7 @@ constexpr int EXIT_GS_GET     = 6;
 constexpr int EXIT_SLEEP      = 7;
 constexpr int EXIT_AFTER_MAGIC = 8;
 constexpr int EXIT_AFTER_STATE = 9;
+constexpr int EXIT_EPTR       = 10;
 
 inline u16 read_fs_selector()
 {
@@ -153,6 +155,12 @@ void user_main()
     const u16 gs_sel1 = read_gs_selector();
     if (fs_sel1 != fs_sel0 || gs_sel1 != gs_sel0)
         user_exit(EXIT_AFTER_STATE);
+
+    /* R5 自检：GET_* 的用户指针为空 / 未映射时必须返回 -EFAULT，而不是让
+     * 内核在 ring0 触发 #PF（那会 panic 整机）。这里用 0 号 VA（不在
+     * 用户 VA 分配窗内）。 */
+    if (user_arch_prctl(USER_ARCH_GET_FS, 0) != -EFAULT_V)
+        user_exit(EXIT_EPTR);
 
     /* 全部通过：把**启动期装的选择子**编进退出码（自报，供串口判读）。 */
     const int fs_idx = (fs_sel0 >> 3) & 0x7;

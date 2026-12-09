@@ -178,6 +178,9 @@ FS 没有 `swapgs`，内核态 `IA32_FS_BASE` 就是用户的，直接读写。
 负例 N1（同一镜像）：`utls_nofs` 直接碰 `%fs:0` →
 `kind=fault vec=14(PF) err=0x4 addr=0x0`，进程被斩杀、无 PANIC。
 
+程序末尾还自检 R5：`arch_prctl(GET_FS, 0)` 必须返回 `-EFAULT`（空指针 / 未映射
+用户 VA 不得让内核在 ring0 触发 #PF）。实测通过（否则 `utls_sel` 会 exit=10）。
+
 **结论：**
 
 1. **选择子不参与 64 位模式的访问检查**（§2 的 SDM 推理成立）：A/B/C 三档
