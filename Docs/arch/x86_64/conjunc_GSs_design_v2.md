@@ -69,14 +69,11 @@ struct gs_complex_t {
     TSSDescriptorEntry  tss_descriptor;      // 0x1030 — 0x1040
     TSSentry            tss;                 // 0x1040 — 0x10A8 (104 B)
 
-    // 对齐 → fpu_area 64B 边界
-    uint8_t             _pad0[0x10C0 - 0x10A8];  // 0x10A8 — 0x10C0 (24 B)
-
-    // FPU/SIMD 暂存区 (XSAVE64/XRSTOR64)
-    uint8_t             fpu_area[XSAVE_SIZE_MAX]; // 0x10C0 — 0x30C0 (8 KB)
+    // fpu_area 已于 2026-12-09 删除：内核不持有 per-CPU FPU 画布，
+    // 用户态 xstate 走每任务 u_ctx_t::xsave_area。现行布局以 GS_complex.h 为准。
 
     // 页对齐垫片
-    uint8_t             _pad1[0x4000 - 0x30C0];   // 0x30C0 — 0x4000
+    uint8_t             _pad1[0x4000 - 0x10A8];   // 0x10A8 — 0x4000
 
     // ═══════════════════════════════════════════════════
     // 硬件栈指针  [0x4000)
@@ -153,8 +150,6 @@ conjunc_GSs.pbase (页对齐)
   │   │ dispatch[256]  │
   │   ├────────────────┤
   │   │ gdt+tss  ~168B │
-  │   ├────────────────┤
-  │   │ fpu_area  8KB  │
   │   ├────────────────┤
   │   │ stacks_ptr     │   ← 指向 hdstacks 中对应实例
   │   └────────────────┘
@@ -428,7 +423,6 @@ AP 醒来:
 | `gdt[6]` | 0x1000 | 8B 对齐 |
 | `tss_descriptor` | 0x1030 | 8B 对齐 |
 | `tss` | 0x1040 | 8B 对齐 |
-| `fpu_area` | 0x10C0 | **64B 对齐**（XSAVE 要求） |
 | `stacks_ptr` | 0x4000 | 8B 对齐 |
 | `sizeof(gs_complex_t)` | ≈ 0x4008 | — |
 
@@ -468,13 +462,12 @@ AP 醒来:
 
 1. `gs_complex_t` 各字段 offset 符合布局预期
 2. `GS_COMPLEX_STRIDE` 按页对齐
-3. `fpu_area` 64B 对齐
-4. 每个栈页被映射，每个 guard 页不被映射
-5. TSS 栈指针指向各栈顶部（-0x40 保留异常帧空间）
-6. 中断分发 `self->dispatch[vec]()` 零间接命中
-7. BSP/AP 的 `IA32_GS_BASE` 指向各自 `gs_complex_t` 实例
-8. `stacks_ptr` 在 Phase 3b 设置无误
-9. AP 醒来后 `gs_complex_load_gdt_tss` 正确装载 LGDT + LTR
+3. 每个栈页被映射，每个 guard 页不被映射
+4. TSS 栈指针指向各栈顶部（-0x40 保留异常帧空间）
+5. 中断分发 `self->dispatch[vec]()` 零间接命中
+6. BSP/AP 的 `IA32_GS_BASE` 指向各自 `gs_complex_t` 实例
+7. `stacks_ptr` 在 Phase 3b 设置无误
+8. AP 醒来后 `gs_complex_load_gdt_tss` 正确装载 LGDT + LTR
 
 ## 11. 相关文件索引
 

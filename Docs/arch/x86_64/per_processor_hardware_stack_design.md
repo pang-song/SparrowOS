@@ -10,7 +10,7 @@ gs_complex_t                per_processor_hardware_stack_t
   │ slots[256]   │              │ guard1     4KB   │ ← 未映射
   │ tokens[256]  │              │ stack_rsp0 32KB  │ ← 映射
   │ gdt/tss      │  ──stack──►  │ guard2     4KB   │ ← 未映射
-  │ fpu_area     │    s_ptr     │ stack_ist1 32KB  │ ← 映射
+  │ local_ipi    │    s_ptr     │ stack_ist1 32KB  │ ← 映射
   │ local_ipi    │              │ ...               │
   │ stacks_ptr ──┘              └──────────────────┘
 ```

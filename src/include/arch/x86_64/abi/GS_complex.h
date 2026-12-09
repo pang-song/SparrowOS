@@ -6,7 +6,13 @@
 // ============================================================================
 //
 // 每个逻辑处理器的 GS 段指向一个 gs_complex_t 实例。
-// 所有 per-CPU 元数据、GDT/TSS、FPU 暂存区、硬件栈**一次分配**，物理连续。
+// 所有 per-CPU 元数据、GDT/TSS、硬件栈**一次分配**，物理连续。
+//
+// 本结构**不持有 FPU 状态区**（2026-12-09 删除 fpu_area，设计方拍板）：
+// 内核/内核线程不碰 FPU，用户态 xstate 按任务放在 u_ctx_t::xsave_area
+// （懒分配 slab，576/832/2432 B 三档）。per-CPU 固定 8 KiB 画布既超出
+// AVX-512 压缩区（2432 B），又装不下 AMX（TILEDATA 单组件 8 KiB），
+// 没有可扮演的角色。FPU 纪律见 CONSTITUTION §3.4 / fpu_xstate_storage_draft §5.3。
 //
 // gs_complex_t 使用 __attribute__((packed)) + alignas() 精确控制布局，
 // 不依赖手动 hex 偏移常数。所有成员位置由 offsetof 导出。
@@ -20,9 +26,6 @@
 //
 // 逻辑区间占用 vm_interval 的虚拟地址区间，只对栈真实占用空间
 // 进行 WB_RW 映射，guard 页不映射以捕获页错误。
-
-// ── FPU/SIMD 暂存区大小（保守上限，覆盖 AVX-512 + AMX） ────────────────
-constexpr uint64_t XSAVE_SIZE_MAX = 8192;   // 8 KB
 
 struct per_processor_hardware_stack_t;
 struct pcid_entry_t{
@@ -72,8 +75,6 @@ struct  alignas(4096) gs_complex_t {
     x64_gdtentry        gdt[6];
     TSSDescriptorEntry  tss_descriptor;
     TSSentry            tss;
-    // ── FPU/SIMD 暂存区（64B 对齐，满足 XSAVE64/XRSTOR64 要求） ──────────
-    alignas(64) uint8_t fpu_area[XSAVE_SIZE_MAX];
     alignas(64) __uint128_t local_ipi_complex;
     uint64_t padding[6]; // 填充至 64B，方便umwait监视
     pcid_complex_t pcid_complex;
@@ -131,9 +132,6 @@ static_assert(sizeof(gs_complex_t::slots) == 256 * sizeof(uint64_t),
 
 static_assert(sizeof(gs_complex_t::out_interrupt_count) == 256 * 8,
               "out_interrupt_count must index all 256 vectors");
-
-static_assert(offsetof(gs_complex_t, fpu_area) % 64 == 0,
-              "fpu_area must be 64-byte aligned for XSAVE");
 
 static_assert(sizeof(gs_complex_t) % 4096 == 0,
               "gs_complex_t size must be 4096-byte aligned (alignas(4096))");

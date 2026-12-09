@@ -39,10 +39,9 @@ struct __attribute__((packed)) alignas(4096) gs_complex_t {
     x64_gdtentry        gdt[6];             // @0x2000
     TSSDescriptorEntry  tss_descriptor;     // @0x2030
     TSSentry            tss;                // @0x2040
-    alignas(64) uint8_t fpu_area[8192];     // @0x20C0
-    alignas(64) __uint128_t local_ipi_complex; // @0x40C0 — 16B 原子槽
+    alignas(64) __uint128_t local_ipi_complex; // @0x20C0 — 16B 原子槽
     uint64_t padding[6];                    // 填满 64B 缓存线
-    per_processor_hardware_stack_t* stacks_ptr; // @0x4100
+    per_processor_hardware_stack_t* stacks_ptr; // @0x2100
 };
 ```
 
