@@ -13,12 +13,18 @@
 `hw/i386/pc.c::ioport80_write`）在此 `vm_stop(RUN_STATE_DEBUG)` 暂停整机；宿主（gdb/QMP）观测到 STOP 后
 读写 guest 内存、再放行。未打补丁的 QEMU / 实体机上该写只是无害的 POST 口写。
 
-## 2. 共享信箱（`kshell_v2_ci_mailbox`，全局符号，宿主 gdb 直接寻址）
+## 2. 共享信箱（`g_kshell_v2_ci_mailbox` 是**指针**，宿主 gdb 先读指针再按偏移寻址）
 
 ```
 host → guest :  in_ready(u32)  in_abort(u32)  in_line[512]
 guest → host :  req_kind(u32)  out_ready(u32) out_count(u32) out_bytes(u32) out_area[16K]
 ```
+
+信箱在 `kshell_v2_ci_frontend()` 首次被调用且该前端获选时才 FPA exact 分配
+（16 KiB），未选中不占内存。`g_kshell_v2_ci_mailbox` 符号类型是
+`kshell_v2_ci_mailbox*`：宿主必须先读这个指针值，为 0 = 未分配 → 明确报错
+（`kshell_ci_driver.py` 的 `MailboxUnavailable`，不继续空转），非 0 才按结构体
+偏移访问。
 
 ## 3. 一次交互（每次 STOP = 一次往返）
 

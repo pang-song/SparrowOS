@@ -10,6 +10,8 @@
 - guest 侧每次取输入/确认前写 `outb(0xDB, 0x80)`；**打过补丁的 QEMU** 据此
   `vm_stop(RUN_STATE_DEBUG)` 暂停整机（补丁见 `Tools/tcg-trace/patches/`）。
 - host 侧 gdb **监听 STOP 事件**（不在符号下断点），每次停就：
+  0. 先读 `g_kshell_v2_ci_mailbox` **指针值**（信箱懒分配；符号是指针不是对象，
+     为 0 = 未分配 → 驱动明确报错并保持停机，绝不按偏移读 0 地址）；
   1. 读走上一轮输出（`out_ready` + `out_area`）；
   2. 按 `req_kind` 回写：`INPUT` → 下一条命令；`CONFIRM` → `yes`/`no`；队列空 → `in_abort`；
   3. 自动继续。

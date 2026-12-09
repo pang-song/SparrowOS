@@ -2,8 +2,10 @@
 # ════════════════════════════════════════════════════════════════
 # kshell_ci_driver.py —— kshell_v2「魔法断点 + gdb」宿主驱动（STOP 事件驱动）
 #
-# 配对 guest 侧前端 include/util/kshell_v2_ci.h：
-#   · 共享信箱 g_kshell_v2_ci_mailbox（gdb 直接寻址）
+# 配对 guest 侧前端 include/shell/kshell_v2_ci.h：
+#   · 共享信箱【指针】g_kshell_v2_ci_mailbox（gdb 读符号得指针，再按结构体偏移访问）
+#     ↳ 该符号现在是指针，不再是信箱对象：信箱由 guest 在 CI 前端获选时才分配。
+#       指针为 0 = 信箱未分配 → 明确报错，绝不按偏移读 0 地址。
 #   · 魔法断点 = guest 写 outb(0xDB, 0x80) → 打过补丁的 QEMU vm_stop(RUN_STATE_DEBUG)
 #   · 故【不再是】在某符号上下断点 —— 而是监听 gdb 的 STOP 事件（vm_stop 会让 gdb 停）
 #
@@ -33,10 +35,15 @@ import time
 
 LINE_MAX = 512
 _MB_SYM = "g_kshell_v2_ci_mailbox"
+_MB_STRUCT = "kshell_v2_ci_mailbox"
 
 # 与 guest kshell_v2_ci.h 的 KSHELL_CI_REQ_* 一致
 REQ_INPUT = 0
 REQ_CONFIRM = 1
+
+
+class MailboxUnavailable(RuntimeError):
+    """信箱指针不可用（符号读不到 / 为 0 = guest 尚未分配）。"""
 
 
 def _type_offsets(typename):
@@ -48,11 +55,35 @@ class Driver:
     def __init__(self, commands):
         self.commands = list(commands)
         self.idx = 0
-        self.base = int(gdb.parse_and_eval("&%s" % _MB_SYM))
-        self.off = _type_offsets("kshell_v2_ci_mailbox")
+        # 注意：不再缓存基址。符号是指针，且 guest 可能在本驱动 source 之后才分配，
+        # 故每次 STOP 都经 _refresh_base() 重新读一次指针值。
+        self.base = None
+        self.off = _type_offsets(_MB_STRUCT)
         self.inf = gdb.selected_inferior()
         # 危险命令确认策略（缺省 no，安全优先）
         self.confirm_ans = (os.environ.get("KSHELL_CI_CONFIRM", "no").strip().lower() or "no")
+
+    def _refresh_base(self):
+        """读 g_kshell_v2_ci_mailbox（指针）当前值，作为本轮信箱基址。
+
+        符号类型是 `kshell_v2_ci_mailbox *`；parse_and_eval 直接求符号值即指针值，
+        再 cast 成整数地址。为 0 表示 guest 尚未分配信箱（CI 前端未获选 / 分配失败），
+        此时必须报错，而不是拿 0 当地址去读结构体字段。
+        """
+        try:
+            val = gdb.parse_and_eval(_MB_SYM)
+        except gdb.error as e:
+            raise MailboxUnavailable("cannot evaluate %s: %s" % (_MB_SYM, e)) from e
+        try:
+            base = int(val.cast(gdb.lookup_type("unsigned long long")))
+        except gdb.error as e:
+            raise MailboxUnavailable("cannot convert %s to an address: %s"
+                                     % (_MB_SYM, e)) from e
+        if base == 0:
+            raise MailboxUnavailable(
+                "%s == 0: mailbox not allocated (CI frontend not selected / alloc failed)"
+                % _MB_SYM)
+        self.base = base
 
     def rd_u32(self, name):
         return struct.unpack("<I", self.inf.read_memory(self.base + self.off[name], 4).tobytes())[0]
@@ -95,6 +126,7 @@ class Driver:
 
     def deliver(self):
         """一次 STOP 的动作：读上一轮输出 + 按 req_kind 回写（命令 / 确认 / abort）。"""
+        self._refresh_base()   # 先解析指针；为空直接抛 MailboxUnavailable
         req = self.rd_u32("req_kind")
 
         # 1) 读走上一轮输出（若有）
@@ -148,7 +180,14 @@ _DRV = None
 def _on_stop(event):
     if _DRV is None:
         return
-    _DRV.deliver()
+    try:
+        _DRV.deliver()
+    except MailboxUnavailable as e:
+        # 不静默读 0、也不继续空转：把 STOP 留给人工处理。
+        gdb.write("[kshell-ci] ERROR: %s\n"
+                  "  -> guest stopped; NOT continuing. Check kshell.frontend / "
+                  "CI frontend selection, then inspect manually.\n" % e)
+        return
     gdb.post_event(lambda: gdb.execute("continue"))   # 自动继续
 
 

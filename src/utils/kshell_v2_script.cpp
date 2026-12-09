@@ -11,7 +11,8 @@
 //
 // 纪律：
 //   · initramfs 文件不保证 NUL 结尾 → 全程 [cur,end) 有界读，禁止 strlen/strchr；
-//   · 所有状态都是静态 ctx（300 KiB 量级），不往 kshell 线程 16 KiB 栈上放；
+//   · 所有状态都在一个会话 ctx 里（300 KiB 量级），不往 kshell 线程 16 KiB 栈上放；
+//     ctx 在工厂确认脚本可用后才 FPA exact 分配，未选中 SCRIPT 前端不占内存；
 //   · 只在 kshell 会话线程内访问（与切片同纪律，无锁）。
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2_script.h"
@@ -25,6 +26,8 @@
 #include "boot/asset_table.h"                         // g_asset_table
 #include "init/initramfs_lookup.h"                    // initramfs_lookup / initramfs_header
 #include "memory/main_phyaddr_access_window.h"        // PHYACC_VA
+#include "memory/FreePagesAllocator.h"                // FPA exact 分配（ctx 懒分配）
+#include "memory/memory_base.h"                       // BUDDY_ALLOC_EXACT / page_state_t
 #include "shell/kshell_v2_screen.h"                    // 借用 SCREEN 的 emit_one_run / screen_puts
 #include "Scheduler/kthread_abi.h"                     // kthread_sleep_hres（审查窗口）
 #include "util/OS_utils.h"                             // strlen_in_kernel
@@ -337,7 +340,10 @@ struct script_ctx
     script_log_store store;
 };
 
-script_ctx g_ctx;
+// 前端实例：只有 boot_cfg 选中 SCRIPT 且脚本资产全部校验通过之后才 FPA exact 分配
+// （约 340 KiB；未选中该前端就完全不占内存）。分配后活到本次 boot 结束：
+// finish=RESET 直接复位、shutdown 亦不回收，故不做 free。
+script_ctx* g_ctx = nullptr;
 
 // ── 十进制 / 字符串小工具（无 printf 依赖）──
 struct text_buf
@@ -437,19 +443,19 @@ void sink_record_body(kshell_script_sink_t sink, uint8_t level,
 // ── §4.2 插桩文本：<path>:<line> ──
 const char* build_position()
 {
-    if (!g_ctx.started || g_ctx.in_epilogue || g_ctx.line_no == 0) return nullptr;
+    if (!g_ctx->started || g_ctx->in_epilogue || g_ctx->line_no == 0) return nullptr;
 
     text_buf t{};
     t.n = 0;
-    tb_puts(t, g_ctx.path ? g_ctx.path : "?");
+    tb_puts(t, g_ctx->path ? g_ctx->path : "?");
     tb_put(t, ':');
-    tb_dec(t, g_ctx.line_no);
+    tb_dec(t, g_ctx->line_no);
     tb_finish(t);
 
-    if (t.n >= sizeof(g_ctx.pos_buf)) t.n = sizeof(g_ctx.pos_buf) - 1;
-    for (uint32_t i = 0; i < t.n; ++i) g_ctx.pos_buf[i] = t.b[i];
-    g_ctx.pos_buf[t.n] = '\0';
-    return g_ctx.pos_buf;
+    if (t.n >= sizeof(g_ctx->pos_buf)) t.n = sizeof(g_ctx->pos_buf) - 1;
+    for (uint32_t i = 0; i < t.n; ++i) g_ctx->pos_buf[i] = t.b[i];
+    g_ctx->pos_buf[t.n] = '\0';
+    return g_ctx->pos_buf;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -461,7 +467,7 @@ const char* build_position()
 int script_get_line(void* in_ctx, char* buf, size_t cap)
 {
     (void)in_ctx;
-    if (g_ctx.fatal) return -1;
+    if (g_ctx->fatal) return -1;
 
     // ── H1.5：每行命令前的后台作业有界等待 ──
     //   · 没有注册作业 / 没有 pending → 开销为 0（只读几个 bool）；
@@ -472,8 +478,8 @@ int script_get_line(void* in_ctx, char* buf, size_t cap)
     {
         // 等待里的 `log flush` 会自己 emit 一条 run；把上一行的命令原文清掉，
         // 免得那条 run 冒领上一行（下一段解析会重新填 line_buf）。
-        g_ctx.line_len    = 0;
-        g_ctx.line_buf[0] = '\0';
+        g_ctx->line_len    = 0;
+        g_ctx->line_buf[0] = '\0';
 
         const char* job_name    = nullptr;
         bool        job_timeout = false;
@@ -495,58 +501,58 @@ int script_get_line(void* in_ctx, char* buf, size_t cap)
         }
     }
 
-    if (g_ctx.cur == nullptr || g_ctx.cur >= g_ctx.end)
+    if (g_ctx->cur == nullptr || g_ctx->cur >= g_ctx->end)
     {
-        g_ctx.eof = true;
+        g_ctx->eof = true;
         return -1;
     }
 
-    if (!g_ctx.started)
+    if (!g_ctx->started)
     {
-        g_ctx.started = true;
+        g_ctx->started = true;
         text_buf t{};
         t.n = 0;
         tb_puts(t, "##SCRIPT_BEGIN## path=");
-        tb_puts(t, g_ctx.path ? g_ctx.path : "?");
+        tb_puts(t, g_ctx->path ? g_ctx->path : "?");
         tb_finish(t);
         sink_puts_nl(kshell_script_sink_t::UART, t.b);
     }
 
-    const uint8_t* start = g_ctx.cur;
+    const uint8_t* start = g_ctx->cur;
     const uint8_t* p = start;
-    while (p < g_ctx.end && *p != '\n') ++p;
+    while (p < g_ctx->end && *p != '\n') ++p;
 
     uint32_t n = (uint32_t)(p - start);
-    g_ctx.cur = (p < g_ctx.end) ? (p + 1) : p;
-    ++g_ctx.line_no;
+    g_ctx->cur = (p < g_ctx->end) ? (p + 1) : p;
+    ++g_ctx->line_no;
 
     if (n > 0 && start[n - 1] == '\r') --n;          // CRLF 兼容
 
     if ((size_t)n + 1 > cap)
     {
-        g_ctx.fatal = true;
+        g_ctx->fatal = true;
         return -1;
     }
 
-    for (uint32_t i = 0; i < n; ++i) g_ctx.line_buf[i] = (char)start[i];
-    g_ctx.line_buf[n] = '\0';
+    for (uint32_t i = 0; i < n; ++i) g_ctx->line_buf[i] = (char)start[i];
+    g_ctx->line_buf[n] = '\0';
 
     // 去首尾空白（行号已按物理行计过，空行/注释不改变这一点）。
     uint32_t s = 0, e = n;
-    while (s < e && (g_ctx.line_buf[s] == ' ' || g_ctx.line_buf[s] == '\t')) ++s;
-    while (e > s && (g_ctx.line_buf[e - 1] == ' ' || g_ctx.line_buf[e - 1] == '\t')) --e;
-    if (e == s) { g_ctx.line_len = 0; return 0; }         // 空行
-    if (g_ctx.line_buf[s] == '#') { g_ctx.line_len = 0; return 0; }   // 整行注释
+    while (s < e && (g_ctx->line_buf[s] == ' ' || g_ctx->line_buf[s] == '\t')) ++s;
+    while (e > s && (g_ctx->line_buf[e - 1] == ' ' || g_ctx->line_buf[e - 1] == '\t')) --e;
+    if (e == s) { g_ctx->line_len = 0; return 0; }         // 空行
+    if (g_ctx->line_buf[s] == '#') { g_ctx->line_len = 0; return 0; }   // 整行注释
 
     const uint32_t m = e - s;
     for (uint32_t i = 0; i < m; ++i)
     {
-        g_ctx.line_buf[i] = g_ctx.line_buf[s + i];
-        buf[i] = g_ctx.line_buf[i];
+        g_ctx->line_buf[i] = g_ctx->line_buf[s + i];
+        buf[i] = g_ctx->line_buf[i];
     }
-    g_ctx.line_buf[m] = '\0';
+    g_ctx->line_buf[m] = '\0';
     buf[m] = '\0';
-    g_ctx.line_len = (uint16_t)m;
+    g_ctx->line_len = (uint16_t)m;
     return (int)m;
 }
 
@@ -573,39 +579,39 @@ void script_emit(void* out_ctx, const exec_log_slice* run)
 
     // status 不改前端 ABI：用 stats 差分判 OK / FAIL / UNKNOWN。
     uint8_t status = (uint8_t)run_status_t::OK;
-    if (st.unknown_commands > g_ctx.snap_unknown)
+    if (st.unknown_commands > g_ctx->snap_unknown)
         status = (uint8_t)run_status_t::UNKNOWN;
-    else if (st.commands_failed > g_ctx.snap_failed)
+    else if (st.commands_failed > g_ctx->snap_failed)
         status = (uint8_t)run_status_t::FAIL;
 
     run_desc d{};
-    d.script_id = g_ctx.script_id;
-    d.line_no   = g_ctx.line_no;
-    d.cmd       = g_ctx.line_buf;
-    d.cmd_len   = g_ctx.line_len;
+    d.script_id = g_ctx->script_id;
+    d.line_no   = g_ctx->line_no;
+    d.cmd       = g_ctx->line_buf;
+    d.cmd_len   = g_ctx->line_len;
     d.status    = status;
     d.risk      = 0;
-    append_run(g_ctx.store, *run, d);
+    append_run(g_ctx->store, *run, d);
 
-    switch (g_ctx.echo)
+    switch (g_ctx->echo)
     {
         case kshell_script_sink_t::UART:
         case kshell_script_sink_t::DBGCON:
         {
-            slice_dump_ctx c{ g_ctx.echo };
+            slice_dump_ctx c{ g_ctx->echo };
             run->for_each(slice_dump_visit, &c);
             break;
         }
         case kshell_script_sink_t::SCREEN:
-            if (g_ctx.screen && g_ctx.screen->emit_one_run)
-                g_ctx.screen->emit_one_run(g_ctx.screen->out_ctx, run);
+            if (g_ctx->screen && g_ctx->screen->emit_one_run)
+                g_ctx->screen->emit_one_run(g_ctx->screen->out_ctx, run);
             break;
         default:
             break;
     }
 
-    g_ctx.snap_failed  = st.commands_failed;
-    g_ctx.snap_unknown = st.unknown_commands;
+    g_ctx->snap_failed  = st.commands_failed;
+    g_ctx->snap_unknown = st.unknown_commands;
 }
 
 // 插桩回调（核心在每轮 execute 之前调用一次）。
@@ -626,26 +632,26 @@ void review_visit(const rec_view& v, void* ud)
 void script_on_end(void* in_ctx)
 {
     (void)in_ctx;
-    g_ctx.in_epilogue = true;
+    g_ctx->in_epilogue = true;
 
     const kshell_v2_stats st = kshell_v2::stats();
-    const log_counters& c = g_ctx.store.cnt;
+    const log_counters& c = g_ctx->store.cnt;
 
     // ① ##SCRIPT_DONE##：CI 判据锚点，无条件走串口（不受 echo/review 旋钮影响）。
     {
         text_buf t{};
         t.n = 0;
         tb_puts(t, "##SCRIPT_DONE## path=");
-        tb_puts(t, g_ctx.path ? g_ctx.path : "?");
+        tb_puts(t, g_ctx->path ? g_ctx->path : "?");
         tb_puts(t, " status=");
-        tb_puts(t, g_ctx.fatal ? "ABORT" : "OK");
-        tb_puts(t, " lines=");      tb_dec(t, g_ctx.line_no);
+        tb_puts(t, g_ctx->fatal ? "ABORT" : "OK");
+        tb_puts(t, " lines=");      tb_dec(t, g_ctx->line_no);
         tb_puts(t, " cmds=");       tb_dec(t, st.commands_run);
         tb_puts(t, " failed=");     tb_dec(t, st.commands_failed);
         tb_puts(t, " unknown=");    tb_dec(t, st.unknown_commands);
         tb_puts(t, " parse_err=");  tb_dec(t, st.parse_errors);
         tb_puts(t, " out_records=");tb_dec(t, c.records_appended);
-        tb_puts(t, " out_bytes=");  tb_dec(t, live_bytes(g_ctx.store));
+        tb_puts(t, " out_bytes=");  tb_dec(t, live_bytes(g_ctx->store));
         tb_puts(t, " evicted=");    tb_dec(t, c.runs_evicted);
         tb_finish(t);
         sink_puts_nl(kshell_script_sink_t::UART, t.b);
@@ -653,33 +659,33 @@ void script_on_end(void* in_ctx)
 
     // ② 审查窗口（可选）：把内存仓整体倒到一个端口，再等一会儿。
     //    审查输出不重新入仓、不经过 echo 端口（避免二次污染）。
-    const kshell_script_sink_t review = g_ctx.review;
+    const kshell_script_sink_t review = g_ctx->review;
     if (review != kshell_script_sink_t::NONE)
     {
         text_buf t{};
         t.n = 0;
         tb_puts(t, "=== script review: ");
-        tb_puts(t, g_ctx.path ? g_ctx.path : "?");
-        tb_puts(t, " lines=");   tb_dec(t, g_ctx.line_no);
-        tb_puts(t, " records="); tb_dec(t, g_ctx.store.rec_count);
-        tb_puts(t, " bytes=");   tb_dec(t, live_bytes(g_ctx.store));
+        tb_puts(t, g_ctx->path ? g_ctx->path : "?");
+        tb_puts(t, " lines=");   tb_dec(t, g_ctx->line_no);
+        tb_puts(t, " records="); tb_dec(t, g_ctx->store.rec_count);
+        tb_puts(t, " bytes=");   tb_dec(t, live_bytes(g_ctx->store));
         tb_puts(t, " evicted="); tb_dec(t, c.runs_evicted);
         tb_puts(t, " ===");
         tb_finish(t);
         sink_puts_nl(review, t.b);
 
         review_ctx rc{ review };
-        for_each_record(g_ctx.store, review_visit, &rc);
+        for_each_record(g_ctx->store, review_visit, &rc);
 
         t.n = 0;
         tb_puts(t, "=== review end: finish in ");
-        tb_dec(t, g_ctx.review_wait_ms);
+        tb_dec(t, g_ctx->review_wait_ms);
         tb_puts(t, " ms ===");
         tb_finish(t);
         sink_puts_nl(review, t.b);
 
-        if (g_ctx.review_wait_ms > 0)
-            kthread_sleep_hres((miusecond_time_stamp_t)g_ctx.review_wait_ms * 1000);
+        if (g_ctx->review_wait_ms > 0)
+            kthread_sleep_hres((miusecond_time_stamp_t)g_ctx->review_wait_ms * 1000);
     }
 
     // ③ 公共步骤：两种终局都先 log flush —— 最核心的是让日志落盘。
@@ -688,7 +694,7 @@ void script_on_end(void* in_ctx)
     (void)kshell_v2::run_line("log flush");
 
     // ④ finish 只决定 flush 之后干什么。真机不允许 NONE（日志优先 → 强制 RESET）。
-    kshell_script_finish_t fin = g_ctx.finish;
+    kshell_script_finish_t fin = g_ctx->finish;
     if (fin == kshell_script_finish_t::NONE && g_env == ENV_BARE_METAL)
     {
         fin = kshell_script_finish_t::RESET;
@@ -770,51 +776,70 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
         return nullptr;
     }
 
-    // ④ 填静态 ctx。BSS 已零初始化；store 是平凡 POD，用 __builtin_memset 归零
-    //    （类型在编译器视野里；不是"清零代替构造"——它没有构造函数/vptr）。
-    __builtin_memset(&g_ctx.store, 0, sizeof(g_ctx.store));
+    // ④ 脚本确认可用 → 才为本次会话分配唯一实例（约 340 KiB）。
+    //    未选中该前端时一个字节都不占。分配点只在工厂首次成功路径上
+    //    （state 缓存保证 state==1/2 都会短路，不会重复分配）。
+    //    生命周期到本次 boot 结束：finish=RESET 直接复位，无回收窗口，不做 free。
+    {
+        KURD_t kurd{};
+        const phyaddr_t pa = FreePagesAllocator::alloc(
+            sizeof(script_ctx), BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
+        if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+        {
+            state = 2;
+            sink_puts_nl(kshell_script_sink_t::UART,
+                         "[script] ctx alloc failed; SCRIPT frontend disabled (fallback: screen)");
+            return nullptr;
+        }
+        g_ctx = reinterpret_cast<script_ctx*>(
+            static_cast<uintptr_t>(PHYACC_VA(pa)));
+    }
 
-    g_ctx.path          = path;
-    g_ctx.base          = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(va));
-    g_ctx.end           = g_ctx.base + size;
-    g_ctx.cur           = g_ctx.base;
-    g_ctx.line_no       = 0;
-    g_ctx.started       = false;
-    g_ctx.eof           = false;
-    g_ctx.fatal         = false;
-    g_ctx.in_epilogue   = false;
+    // 实例是标准布局 POD（数组 + 标量 + 裸指针，无构造函数/vptr），整块清零合法；
+    // 不是"清零代替构造"。
+    __builtin_memset(g_ctx, 0, sizeof(script_ctx));
+
+    g_ctx->path          = path;
+    g_ctx->base          = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(va));
+    g_ctx->end           = g_ctx->base + size;
+    g_ctx->cur           = g_ctx->base;
+    g_ctx->line_no       = 0;
+    g_ctx->started       = false;
+    g_ctx->eof           = false;
+    g_ctx->fatal         = false;
+    g_ctx->in_epilogue   = false;
     // 同一路径在一个会话内只有一份实例：script_id 固定 1（boot 内唯一脚本）。
-    g_ctx.script_id     = 1;
-    g_ctx.line_len      = 0;
-    g_ctx.snap_failed   = 0;
-    g_ctx.snap_unknown  = 0;
-    g_ctx.echo          = g_boot_cfg.kshell_script_echo;
-    g_ctx.review        = g_boot_cfg.kshell_script_review;
-    g_ctx.finish        = g_boot_cfg.kshell_script_finish;
-    g_ctx.review_wait_ms = g_boot_cfg.kshell_script_review_wait_ms;
-    g_ctx.screen        = nullptr;
+    g_ctx->script_id     = 1;
+    g_ctx->line_len      = 0;
+    g_ctx->snap_failed   = 0;
+    g_ctx->snap_unknown  = 0;
+    g_ctx->echo          = g_boot_cfg.kshell_script_echo;
+    g_ctx->review        = g_boot_cfg.kshell_script_review;
+    g_ctx->finish        = g_boot_cfg.kshell_script_finish;
+    g_ctx->review_wait_ms = g_boot_cfg.kshell_script_review_wait_ms;
+    g_ctx->screen        = nullptr;
 
     // ⑤ 需要屏幕的端口：借 SCREEN 工厂（幂等；能力不济 → 该端口降级为不打印）。
-    if (g_ctx.echo == kshell_script_sink_t::SCREEN ||
-        g_ctx.review == kshell_script_sink_t::SCREEN)
+    if (g_ctx->echo == kshell_script_sink_t::SCREEN ||
+        g_ctx->review == kshell_script_sink_t::SCREEN)
     {
-        g_ctx.screen = kshell_v2_screen_frontend();
-        if (g_ctx.screen == nullptr)
+        g_ctx->screen = kshell_v2_screen_frontend();
+        if (g_ctx->screen == nullptr)
         {
-            if (g_ctx.echo == kshell_script_sink_t::SCREEN)
-                g_ctx.echo = kshell_script_sink_t::NONE;
-            if (g_ctx.review == kshell_script_sink_t::SCREEN)
-                g_ctx.review = kshell_script_sink_t::NONE;
+            if (g_ctx->echo == kshell_script_sink_t::SCREEN)
+                g_ctx->echo = kshell_script_sink_t::NONE;
+            if (g_ctx->review == kshell_script_sink_t::SCREEN)
+                g_ctx->review = kshell_script_sink_t::NONE;
             sink_puts_nl(kshell_script_sink_t::UART,
                          "[script] screen frontend unavailable; SCREEN sink degraded to NONE");
         }
     }
 
     // ⑥ 组装（追加的两个可选回调也在末尾）。
-    fe.in_ctx       = &g_ctx;
+    fe.in_ctx       = g_ctx;
     fe.get_line     = script_get_line;
     fe.confirm      = script_confirm;
-    fe.out_ctx      = &g_ctx;
+    fe.out_ctx      = g_ctx;
     fe.emit_one_run = script_emit;
     fe.name         = "script";
     fe.position     = script_position;

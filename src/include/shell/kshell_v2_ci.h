@@ -66,10 +66,15 @@ struct kshell_v2_ci_mailbox
 #define KSHELL_CI_MAGIC_PORT 0x80
 #define KSHELL_CI_MAGIC_BYTE 0xDB
 
-// ── 共享信箱实例（全局符号，host 可经 gdb/kernel.elf 符号直接寻址）──
-extern "C" kshell_v2_ci_mailbox g_kshell_v2_ci_mailbox;
+// ── 共享信箱实例指针（全局符号，host 可经 gdb/kernel.elf 符号寻址）──
+//   ⚠️ ABI/协议变化：该符号现在是指针（kshell_v2_ci_mailbox*），不再是信箱对象本身。
+//   信箱在 kshell_v2_ci_frontend() 首次被调用且该前端获选时才 FPA exact 分配；
+//   未选中（或被选择链降级）时指针保持 nullptr。
+//   宿主必须先经符号读一次指针值，得到非零地址后再按结构体偏移访问；
+//   指针为空 = 信箱未分配，必须明确报错，禁止按偏移读 0 地址。
+extern "C" kshell_v2_ci_mailbox* g_kshell_v2_ci_mailbox;
 
-// ── 信箱运行时地址（供无符号表的 host 抓取）──
+// ── 信箱运行时地址（供无符号表的 host 抓取）；未分配时返回 nullptr ──
 extern "C" const void* kshell_v2_ci_mailbox_addr(void);
 
 // ── 前端工厂：返回静态 kshell_v2_frontend 的地址 ──

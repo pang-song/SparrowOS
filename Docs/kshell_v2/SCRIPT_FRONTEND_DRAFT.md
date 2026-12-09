@@ -645,7 +645,11 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void);
    `[script] empty script <path>; SCRIPT frontend disabled (fallback: screen)` 并返回
    `nullptr`。语义 = "这次启动不跑脚本"，不是"跑一个零命令脚本"（后者在真机会
    EOF→RESET→重启循环）。
-5. 填静态 ctx（base/end/cur）与仓上限；组装前端返回。
+5. **懒分配会话 ctx**：以上都通过后，才用 FPA exact（`BUDDY_ALLOC_EXACT`，
+   `kernel_pinned`）分配 `sizeof(script_ctx)`（约 340 KiB），`PHYACC_VA` 取 VA、
+   整块清零；分配失败 → 返回 `nullptr`（选择链退 `SCREEN`）。未选中 SCRIPT
+   前端时不占这块内存。ctx 活到本次 boot 结束（`finish=RESET` 直接复位），不 free。
+   填 ctx（base/end/cur）与仓上限；组装前端返回。
 
 **工厂必须幂等**（对齐 `kshell_v2_screen_frontend()`）：成功一次即缓存指针，
 `kshell_v2_frontend_select()` 的能力探测与 `spawn_kshell_frontend()` 的再次取用
