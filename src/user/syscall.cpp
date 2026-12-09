@@ -940,22 +940,38 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * exit — nr=60 / class=2
+ * exit — nr=60 / class=2（0.1 线程语义，T1）
  *
- * 不释放 AddressSpace / 页表 / 内核栈：CR3 还指着它们，释放=自杀；
- * 全部留给收尸者 release_user_process 在任务离核后处理。
- * 本函数永不返回：set_zombie 后交调度器；若调度器返回则是内核 bug → panic。
+ * 只退**调用线程**：
+ *   · 记录本线程退出码；clear_child_tid 只写 0（T1 无 futex，不唤醒）；
+ *   · 本线程置 zombie；
+ *   · 原子递减 process->thread_count；**只有减到 0 的那个线程**才写
+ *     process->exit_status / termination 并置 process zombie；
+ *   · 释放本线程的 AddressSpace 引用；切走。
+ *
+ * 不释放 AddressSpace / 页表 / 内核栈 / TCB：它们由收尸者
+ * release_user_process 在整组线程离核后统一处理（线程跑在自己的内核栈上，
+ * 不能自己释放自己）。
+ * 本函数永不返回：切走后若调度器返回则是内核 bug → panic。
  * ════════════════════════════════════════════════════════════════════════ */
-[[noreturn]] void do_exit(task* t, process* p, x64_standard_context_v2* frame,
-                          uint64_t status)
+[[noreturn]] void do_thread_exit(task* t, process* p, x64_standard_context_v2* frame,
+                                 uint64_t status)
 {
-    /* 退出码的单写点（process_pcb_draft.md §3.1）：
-     * PCB 的正式记录 + 调度器/zombie_observe 读取的 priv_ctx.rdi +
-     * 已保存的用户上下文副本，三处同步。 */
-    p->exit_status        = status;
-    p->termination.kind   = (uint8_t)termination_kind_t::exited;
-    t->priv_ctx.rdi       = status;
-    t->uctx->xtd_ctx.rdi  = status;
+    /* 退出码：本线程 + 已保存的用户上下文副本（收尸/诊断读）。 */
+    t->exit_status       = status;
+    t->priv_ctx.rdi      = status;
+    if (t->uctx != nullptr) t->uctx->xtd_ctx.rdi = status;
+
+    /* clear_child_tid：T1 只写 0，不做 futex 唤醒。写失败（页面不可写）不
+     * 影响线程退出——join 侧最多轮询超时。 */
+    if (t->clear_child_tid != 0) {
+        KURD_t mk = user_mem::write_u64(p, t->clear_child_tid, 0);
+        if (error_kurd(mk)) {
+            pr_warn("[usys] exit tid=%llu clear_child_tid=0x%llx write failed\n",
+                    (unsigned long long)t->get_tid(),
+                    (unsigned long long)t->clear_child_tid);
+        }
+    }
 
     bool ok = false;
     {
@@ -966,15 +982,72 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
         panic_v2(frame, "user syscall exit: set_zombie() rejected state");
     }
 
-    pr_info("[usys] exit tid=%llu pid=%llu status=%llu -> zombie\n",
-            (unsigned long long)t->get_tid(), (unsigned long long)p->pid,
-            (unsigned long long)status);
+    /* 进程级判定：thread_count 原子递减，归零者唯一宣布 process zombie。
+     * zombie 标志由 threads_lock 保护；thread_count 本身用原子，读侧
+     * （thread_spawn 拒绝 / zombie_observe）不需要 seq 一致。 */
+    bool last = false;
+    {
+        spinlock_interrupt_about_guard g(p->threads_lock);
+        const uint32_t rem = __atomic_sub_fetch(&p->thread_count, 1u,
+                                                __ATOMIC_ACQ_REL);
+        if (rem == 0) {
+            p->exit_status          = status;
+            p->termination.kind     = (uint8_t)termination_kind_t::exited;
+            p->zombie               = true;
+            last = true;
+        }
+    }
+
+    /* 释放本线程的 AS 引用（最后一个线程退出后 refcount 归零，但真正 delete
+     * 仍留给 reaper；先退出的线程绝不能析构别的核还在用的 AS）。 */
+    if (t->uctx != nullptr && t->uctx->as_ref_held) {
+        t->uctx->as_ref_held = false;
+        t->uctx->as->put_ref();
+    }
+
+    if (last) {
+        pr_info("[usys] exit tid=%llu pid=%llu status=%llu -> last thread, process zombie\n",
+                (unsigned long long)t->get_tid(),
+                (unsigned long long)p->pid,
+                (unsigned long long)status);
+    } else {
+        pr_info("[usys] exit tid=%llu pid=%llu status=%llu -> thread zombie (count=%u)\n",
+                (unsigned long long)t->get_tid(),
+                (unsigned long long)p->pid,
+                (unsigned long long)status,
+                (unsigned)__atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE));
+    }
 
     get_self_scheduler()->next_task_with_routine();
 
     /* 走到这里说明调度器在当前栈上返回了（v0.0.0 不应发生：
      * 切走路径会换栈/换帧）。不能 iretq 回用户态继续跑一个 zombie。 */
     panic_v2(frame, "user syscall exit: scheduler returned to exit path");
+}
+
+/* exit_group — nr=231 / class=2（T1 诚实占位）
+ *
+ * 单线程：与 exit 等价。多线程：T1 **不承诺**杀掉同组其它线程（真语义需要
+ * 信号系统的跨核异步终止，见 spawn_thread_process_draft.md §7.4），只退调用
+ * 线程并打 NOTICE；用户态多线程程序在 T1 不应依赖 exit_group。 */
+[[noreturn]] void do_exit_group(task* t, process* p, x64_standard_context_v2* frame,
+                                uint64_t status)
+{
+    const uint32_t n = __atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE);
+    if (n > 1) {
+        pr_notice("[usys] exit_group tid=%llu pid=%llu threads=%u: T1 only exits "
+                  "calling thread (no signal system yet)\n",
+                  (unsigned long long)t->get_tid(),
+                  (unsigned long long)p->pid, (unsigned)n);
+    }
+    do_thread_exit(t, p, frame, status);
+}
+
+/* 兼容包装：旧调用点仍写 do_exit，语义 = 线程退出。 */
+[[noreturn]] void do_exit(task* t, process* p, x64_standard_context_v2* frame,
+                          uint64_t status)
+{
+    do_thread_exit(t, p, frame, status);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1641,14 +1714,14 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         break;
 
     case SPARROW_NR_EXIT_GROUP:
-        /* 单进程 / 单线程模型：exit_group == exit，复用 do_exit（§16 M2）。 */
+        /* T1：单线程等价 exit；多线程只退调用线程并 NOTICE（§7.4）。 */
         if (cls != SPARROW_SC_BLOCK) {
             pr_warn("[usys] exit_group wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
             ret = -EINVAL_V;
             break;
         }
-        do_exit(t, p, frame, frame->rdi);   // [[noreturn]]
+        do_exit_group(t, p, frame, frame->rdi);   // [[noreturn]]
         break;
 
     default:
