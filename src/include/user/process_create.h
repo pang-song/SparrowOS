@@ -43,7 +43,7 @@ struct user_process_creating_package {
     /* 必填：initramfs 扁平绝对路径（'/' 开头）。 */
     const char* path;
 
-    /* 目标核：首线程（= main_task）发布到该核的 ready_queue。
+    /* 目标核：首线程（= leader）发布到该核的 ready_queue。
      * 语义与 creat_kthread 的 launch_pid 完全一致。 */
     uint32_t launch_pid;
 

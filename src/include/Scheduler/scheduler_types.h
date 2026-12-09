@@ -111,6 +111,9 @@ namespace Scheduler {
                 constexpr uint16_t FREE_IMAGE_FAIL     = 11;
                 constexpr uint16_t VFREE_STACK_FAIL    = 12;
                 constexpr uint16_t RELEASE_TASK_FAIL   = 13;
+                // 0.1 多线程：收尸时 AS 引用计数未归零（只可能出现在回滚
+                // 异常路径；仍销毁但记录失败，见 process_teardown.cpp）。
+                constexpr uint16_t AS_REFCOUNT_NOT_ZERO = 14;
             }
         }
     }

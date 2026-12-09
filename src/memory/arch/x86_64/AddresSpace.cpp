@@ -110,6 +110,21 @@ AddressSpace::AddressSpace()
 {
 }
 
+void AddressSpace::add_ref()
+{
+    __atomic_add_fetch(&refcount, 1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t AddressSpace::put_ref()
+{
+    return __atomic_sub_fetch(&refcount, 1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t AddressSpace::ref_count()
+{
+    return __atomic_load_n(&refcount, __ATOMIC_ACQUIRE);
+}
+
 // ─── TLB 存在性位图 CAS 操作 ────────────────────────────
 
 bool AddressSpace::tlb_on_set()

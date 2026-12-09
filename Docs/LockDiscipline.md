@@ -214,6 +214,7 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
 | ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
 | `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
+| `process::threads_lock` | spinlock | `process::threads` 链表头 / `process::zombie`；**叶锁**，不得与 `task_lock` 嵌套（加锁代码先取本锁、放锁后再取 `task_lock`，见 `do_thread_exit` / `zombie_observe`） | scheduler（每进程） | 叶锁（不参与调度链嵌套） | **新增 2026-12-10（0.1 多线程）**；`process::thread_count` 另用原子递减，不受本锁保护 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
 | `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / waiters（每 cid 单槽）/ complete_commands_bank / SQ 计数器；等待侧「判谓词 → 落槽」与中断侧「翻谓词 → 取槽」同锁 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结；2026-11-25 保护对象增 `waiters[]`（等待队列锁随之消失） |
 | `cq_complex::cq_lock` | spinlock | CQ 环状态：head_idx / phase / is_first_time / 计数器 / doorbell 推进；仅 IRQ 路径持有 | NVMe | NVMe 外层（> `sq_lock`） | 新增 2026-11-06（替代搭车的 `wait_queue.qlock`） |

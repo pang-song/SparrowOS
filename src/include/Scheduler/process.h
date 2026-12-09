@@ -4,6 +4,7 @@
 
 #include "memory/memory_base.h"   // vaddr_t / phyaddr_t
 #include "Scheduler/obs.h"        // mem_obs：匿名页账本
+#include "util/lock.h"            // spinlock_cpp_t（线程集合锁）
 
 class AddressSpace;
 class process_vm_table;
@@ -16,11 +17,11 @@ struct out_ring;
  * 定位：只描述「这个进程持有什么」，不承载行为；默认成员全 public。
  * 执行流 / 调度 / 内核栈 / 用户 uctx 属于 task（TCB），这里不复制。
  *
- * v0.0.0 = 1 process : 1 task（main_task 是唯一 TCB）；
- * 后续能力代按需追加字段（线程列表 / fd 表 / parent / process 表链…）。
+ * 0.1 = 1 process : N task（leader 是线程组首线程，其余线程经 threads 侵入式
+ * 单链表挂接，next_thread 字段在 task 上）。线程共享 as / vm / image / out_ring。
  *
- * 所有权：as / vm / image_pbase / main_task 都由 reaper（release_user_process）
- * 单点释放；本结构体禁止按值拷贝（拷贝 = 双释放）。
+ * 所有权：as / vm / image_pbase / leader（及其线程链上的每个 task）都由 reaper
+ * （release_user_process）单点释放；本结构体禁止按值拷贝（拷贝 = 双释放）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 /* 终止原因（v0.0.0.2）：区分「exit 正常退出」与「ring3 异常被斩杀」。
@@ -42,8 +43,18 @@ struct termination_record_t {
 
 struct process {
     // ── 身份 ──
-    uint64_t pid           = 0;       // v0.0.0: = main_task->get_tid()
-    task*    main_task     = nullptr; // 唯一 TCB；解绑 / 回收前始终有效
+    uint64_t pid           = 0;       // = leader->get_tid()（保留旧语义）
+    uint64_t tgid          = 0;       // 线程组 id；v1 恒等于 pid
+    task*    leader        = nullptr; // 线程组首线程；解绑 / 回收前始终有效
+
+    // ── 线程集合（1:N，0.1）──
+    // 侵入式单链表，节点 = task::next_thread。表头 + 计数由 threads_lock 保护；
+    // 退出线程只置 zombie、不从链表摘除（收尸遍历需要看到全部 TCB），
+    // thread_count 用原子递减，归零者才写 process zombie（见 do_thread_exit）。
+    task*    threads       = nullptr; // 链表头（含 leader）
+    uint32_t thread_count  = 0;       // 原子读 / 原子递减；0 ⇒ process zombie
+    bool     zombie        = false;   // 最后一个线程退出时置位（threads_lock 保护）
+    spinlock_cpp_t threads_lock;      // 保护 threads / zombie（叶锁，不与 task_lock 嵌套）
 
     // ── 地址空间 ──
     AddressSpace*     as   = nullptr; // 拥有；reap 时先撤映射再销毁

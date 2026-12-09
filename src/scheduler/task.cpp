@@ -115,6 +115,11 @@ task* task::basic_constructor(const char* name)
     return t;
 }
 
+char* task::name_deep_copy(const char* name)
+{
+    return task_name_dup(name);
+}
+
 void task::idle_specified_constructor(task* task_ptr, uint32_t processor_id)
 {
     task_ptr->task_state = task_state_t::init;

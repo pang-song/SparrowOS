@@ -78,6 +78,7 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
     u->gs_base    = 0;
     u->xsave_area = nullptr;
     u->xsave_size = 0;
+    u->as_ref_held = true;    // 0.1：每个用户线程持一份 AS 引用
 
     t->uctx = u;
     t->choose = task::ctx_choose::u_ctx;

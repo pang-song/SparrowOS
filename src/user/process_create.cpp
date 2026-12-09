@@ -70,13 +70,18 @@ process* create_process_objects(elf_image& img, const char* task_name)
     p->image_pages = img.pages;
     img.pbase = 0;
 
-    p->main_task = task::basic_constructor(task_name);
-    if (p->main_task == nullptr) {
+    p->leader = task::basic_constructor(task_name);
+    if (p->leader == nullptr) {
         pr_err("[uproc] task alloc failed\n");
         process_release_resources(p, nullptr);
         return nullptr;
     }
-    p->pid = p->main_task->get_tid();
+    p->pid = p->leader->get_tid();
+    p->tgid = p->pid;
+    /* 0.1 线程集合：创建时链上 leader，计数 1。后续 thread_spawn 在
+     * threads_lock 内追加。 */
+    p->threads = p->leader;
+    p->thread_count = 1;
 
     p->as = new AddressSpace{};
     if (p->as == nullptr) {
@@ -109,15 +114,15 @@ process* create_process_objects(elf_image& img, const char* task_name)
 KURD_t launch_process(process* p, uint64_t entry, uint64_t stack_top,
                       uint32_t launch_pid, uint64_t* tid)
 {
-    KURD_t uk = user_task_init(p->main_task, p, entry, stack_top);
+    KURD_t uk = user_task_init(p->leader, p, entry, stack_top);
     if (error_kurd(uk)) {
         pr_err("[uproc] user_task_init failed raw=0x%llx\n",
                static_cast<unsigned long long>(kurd_get_raw(uk)));
         return uproc::fail(uproc::ENOMEM, uproc::ev::LAUNCH);
     }
 
-    *tid = p->main_task->get_tid();
-    KURD_t lk = user_task_launch(p->main_task, launch_pid);
+    *tid = p->leader->get_tid();
+    KURD_t lk = user_task_launch(p->leader, launch_pid);
     if (error_kurd(lk)) {
         pr_err("[uproc] user_task_launch failed launch_pid=%u raw=0x%llx\n",
                static_cast<unsigned>(launch_pid),
@@ -179,7 +184,7 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
         /* create_process_objects 已把镜像释放（或转移后由 teardown 释放）。 */
         return fail(uproc::fail(uproc::ENOMEM, uproc::ev::PROCESS));
     }
-    p->main_task->affinity = pkg->affinity;   // 必须早于 user_task_launch
+    p->leader->affinity = pkg->affinity;   // 必须早于 user_task_launch
 
     /* ── 用户输出环：两条环建好才发布；失败走统一回滚（teardown 幂等释放）── */
     KURD_t ok = out_ring_init_all(p);

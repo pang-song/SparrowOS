@@ -90,6 +90,48 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
     return first_fail;
 }
 
+/* 释放单个线程的 TCB（uctx / xstate 区 / 内核栈 / 池节点）。
+ *
+ * 调用方必须已确认该 task 已离核（见 user_process.cpp 的收尸握手）；
+ * 这里只做物理归还，不再判状态——列表里残留的 zombie/dead 都允许。
+ * 返回后 t 指针失效（task_pool::release 触发 ~task 释放 name）。 */
+void release_thread_tcb(task* t, process_release_report* report)
+{
+    if (t == nullptr) return;
+    const uint64_t tid = t->get_tid();
+    if (t->uctx != nullptr) {
+        /* 先回收每任务 xstate 区（清零 + 回 slab），再拆 uctx：
+         * 区指针存在 uctx 里，delete 之后再也拿不到。 */
+        fpu::free_task_area(t);
+        delete t->uctx;
+        t->uctx = nullptr;
+    }
+
+    /* 归还内核栈（调用方必须已确认任务离核；仍占栈 = UAF）。 */
+    if (t->priv_stack_base != 0) {
+        KURD_t vk = __wrapped_pgs_vfree(reinterpret_cast<void*>(t->priv_stack_base),
+                                        t->priv_stack_pages);
+        if (error_kurd(vk)) {
+            note(report, fr::VFREE_STACK_FAIL, kurd_get_raw(vk));
+            pr_warn("[reap] priv_stack base=0x%llx pages=%u: vfree failed raw=0x%llx\n",
+                    static_cast<unsigned long long>(t->priv_stack_base),
+                    static_cast<unsigned>(t->priv_stack_pages),
+                    static_cast<unsigned long long>(kurd_get_raw(vk)));
+        } else {
+            t->priv_stack_base = 0;
+            t->priv_stack_pages = 0;
+        }
+    }
+
+    /* 从任务池摘除（触发 ~task 释放 name；此后不得再碰 t）。 */
+    KURD_t rk = task_pool::release(tid);
+    if (error_kurd(rk)) {
+        note(report, fr::RELEASE_TASK_FAIL, kurd_get_raw(rk));
+        pr_warn("[reap] task_pool::release failed raw=0x%llx\n",
+                static_cast<unsigned long long>(kurd_get_raw(rk)));
+    }
+}
+
 }  // namespace
 
 void process_release_resources(process* p, process_release_report* report)
@@ -127,8 +169,26 @@ void process_release_resources(process* p, process_release_report* report)
         }
     }
 
-    /* ── 2) 销毁 AS（PTE 页已由 disable 归还；~AddressSpace 归还根表）── */
+    /* ── 2) 线程 AS 引用结清 + 销毁 AS（PTE 页已由 disable 归还）──
+     * 正常退出路径：每个线程 do_thread_exit 已 put_ref，refcount 应为 0。
+     * 失败回滚路径：任务从未 exit，仍持着自己的引用——这里为「仍持有」的
+     * 线程补一次 put_ref。之后 refcount 必须归零，才允许析构 AS。 */
     if (p->as != nullptr) {
+        for (task* t = p->threads; t != nullptr; t = t->next_thread) {
+            if (t->uctx != nullptr && t->uctx->as == p->as && t->uctx->as_ref_held) {
+                t->uctx->as_ref_held = false;
+                p->as->put_ref();
+            }
+        }
+        const uint32_t rc = p->as->ref_count();
+        if (rc != 0) {
+            /* 走到这里说明有线程既没退出、也没在链上：AS 仍可能被别的核使用，
+             * 但调用方已保证离核；记失败但不泄漏（强制销毁会 UAF，仍选择销毁
+             * 只会把「不可能状态」变成崩溃；这里保持可诊断并继续）。 */
+            note(report, fr::AS_REFCOUNT_NOT_ZERO, rc);
+            pr_err("[reap] AddressSpace refcount=%u != 0 at teardown\n",
+                   static_cast<unsigned>(rc));
+        }
         delete p->as;
         p->as = nullptr;
     }
@@ -155,42 +215,20 @@ void process_release_resources(process* p, process_release_report* report)
         }
     }
 
-    /* ── 5) 用户上下文 / 内核栈 / task 节点 ── */
-    task* t = p->main_task;
-    if (t != nullptr) {
-        const uint64_t tid = t->get_tid();
-        if (t->uctx != nullptr) {
-            /* 先回收每任务 xstate 区（清零 + 回 slab），再拆 uctx：
-             * 区指针存在 uctx 里，delete 之后再也拿不到。 */
-            fpu::free_task_area(t);
-            delete t->uctx;
-            t->uctx = nullptr;
+    /* ── 5) 线程 TCB：遍历 process->threads（含 leader），逐个归还 ──
+     * 调用方已保证全部线程离核；退出线程不自行释放 TCB（它跑在自己的内核栈上），
+     * 统一由这里收尸。 */
+    {
+        task* t = p->threads;
+        if (t == nullptr) t = p->leader;   // 防御：链表未建立（早期失败回滚）
+        while (t != nullptr) {
+            task* next = t->next_thread;
+            release_thread_tcb(t, report);
+            t = next;
         }
-
-        /* 归还内核栈（调用方必须已确认任务离核；仍占栈 = UAF）。 */
-        if (t->priv_stack_base != 0) {
-            KURD_t vk = __wrapped_pgs_vfree(reinterpret_cast<void*>(t->priv_stack_base),
-                                            t->priv_stack_pages);
-            if (error_kurd(vk)) {
-                note(report, fr::VFREE_STACK_FAIL, kurd_get_raw(vk));
-                pr_warn("[reap] priv_stack base=0x%llx pages=%u: vfree failed raw=0x%llx\n",
-                        static_cast<unsigned long long>(t->priv_stack_base),
-                        static_cast<unsigned>(t->priv_stack_pages),
-                        static_cast<unsigned long long>(kurd_get_raw(vk)));
-            } else {
-                t->priv_stack_base = 0;
-                t->priv_stack_pages = 0;
-            }
-        }
-
-        /* 从任务池摘除（触发 ~task 释放 name；此后不得再碰 t）。 */
-        KURD_t rk = task_pool::release(tid);
-        if (error_kurd(rk)) {
-            note(report, fr::RELEASE_TASK_FAIL, kurd_get_raw(rk));
-            pr_warn("[reap] task_pool::release failed raw=0x%llx\n",
-                    static_cast<unsigned long long>(kurd_get_raw(rk)));
-        }
-        p->main_task = nullptr;
+        p->threads = nullptr;
+        p->leader  = nullptr;
+        p->thread_count = 0;
     }
 
     /* ── 6) 用户输出环（uexec 已 drain 完；与失败回滚同一条路径）── */

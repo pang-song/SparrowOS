@@ -35,6 +35,11 @@ class task_pool {
 public:
     static task* get_by_tid(uint64_t tid, KURD_t& kurd);
     static task* spawn();
+    /* 两阶段提交（0.1 线程）：调用方先离线构造完整 task（不含 tid），本函数在
+     * 池写锁内「取号 + 插入」同一临界区完成，返回池内节点指针。池节点拿到的是
+     * src 的拷贝，commit 成功后调用方必须把 src.name 置 nullptr（名字所有权已
+     * 转移）；失败返回 nullptr，src 仍归调用方。 */
+    static task* commit(task& src);
     static KURD_t release(uint64_t tid);
     static int Init();
 

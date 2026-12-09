@@ -65,26 +65,30 @@ ckurd release_user_process(uint64_t tid)
     if (p->as == nullptr) return kurd_get_raw(mkfail(fr::NULL_ADDRESS_SPACE));
     if (p->vm == nullptr) return kurd_get_raw(mkfail(fr::NULL_VM_TABLE));
 
-    /* 收尸认领位：zombie → dead，只有第一个收尸者能成功。 */
-    {
-        spinlock_interrupt_about_guard g(t->task_lock);
-        if (t->get_state() != task_state_t::zombie)
-            return kurd_get_raw(mkfail(fr::TASK_NOT_ZOMBIE));
-        if (!t->set_dead())
-            return kurd_get_raw(mkfail(fr::BAD_STATE));
+    /* ── 收尸握手（0.1 多线程）：先等整组线程离核，再统一认领 zombie→dead ──
+     * 两遍式：
+     *   ① 等待：任一 task 仍登记在某核 running/leaving ⇒ 本轮不释放（栈 UAF）；
+     *   ② 认领：全部离核后逐个 zombie→dead，只有第一个收尸者能成功。
+     * 先等后认领，避免「认领了一部分、另一个还在核上」的半拆状态。 */
+    task* list_head = (p->threads != nullptr) ? p->threads : t;
+
+    for (task* q = list_head; q != nullptr; q = q->next_thread) {
+        if (sched_owner_cpu(q) >= 0) {
+            for (uint32_t relax = 0; relax < 2000000u; ++relax) {
+                if (sched_owner_cpu(q) < 0) break;
+                asm volatile("pause" ::: "memory");
+            }
+        }
+        if (sched_owner_cpu(q) >= 0)
+            return kurd_get_raw(mkfail(fr::TASK_STILL_ON_CPU));
     }
 
-    /* 等离核（同 release_kthread 的有界 pause 自旋）：退出者可能仍在某核的
-     * running/leaving 登记里跑完 sched()；此时释放内核栈 = 栈 UAF。 */
-    if (sched_owner_cpu(t) >= 0) {
-        for (uint32_t relax = 0; relax < 2000000u; ++relax) {
-            if (sched_owner_cpu(t) < 0) break;
-            asm volatile("pause" ::: "memory");
-        }
-    }
-    if (sched_owner_cpu(t) >= 0) {
-        // 极端情况仍未被交接点换出：本轮不释放，返回可重试。
-        return kurd_get_raw(mkfail(fr::TASK_STILL_ON_CPU));
+    for (task* q = list_head; q != nullptr; q = q->next_thread) {
+        spinlock_interrupt_about_guard g(q->task_lock);
+        if (q->get_state() != task_state_t::zombie)
+            return kurd_get_raw(mkfail(fr::TASK_NOT_ZOMBIE));
+        if (!q->set_dead())
+            return kurd_get_raw(mkfail(fr::BAD_STATE));
     }
 
     process_release_report rep;

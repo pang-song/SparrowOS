@@ -1,4 +1,5 @@
 #include "Scheduler/task_pool.h"
+#include "Scheduler/process.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "abi/os_error_definitions.h"
 #include "ktime.h"
@@ -43,6 +44,16 @@ task* task_pool::spawn()
     return m_tree.find(tmp);
 }
 
+task* task_pool::commit(task& src)
+{
+    spinrwlock_interrupt_about_write_guard l(lock);
+    /* 「取号 + 插入」同一临界区：tid 在对象已经完整构造之后才分配，插入后
+     * 才可能被 get_by_tid / ps 看见，消除「先可见、后构造」窗口。 */
+    src.tid = g_next_tid.add_ka(1);
+    if (!m_tree.insert(src)) return nullptr;
+    return m_tree.find(src);
+}
+
 KURD_t task_pool::release(uint64_t tid)
 {
     spinrwlock_interrupt_about_write_guard l(lock);
@@ -72,6 +83,24 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
         *result = ZOMBIE_TID_NOT_FOUND;
         return INVALID_TID;
     }
+
+    /* 0.1 多线程：用户进程的「整体死亡」判据是 thread_count 归零（process::zombie）。
+     * 单个线程先退出不能让 wait/uexec 提前收尸——否则会把仍在别的核上跑的
+     * sibling 的 AS/栈/uctx 一起释放。这里先看进程级标志（不嵌套 task_lock：
+     * 先取 threads_lock 读标志、放锁，再取 task_lock 读任务状态）。 */
+    process* p = (t->uctx != nullptr) ? t->uctx->proc : nullptr;
+    if (p != nullptr) {
+        bool proc_zombie = false;
+        {
+            spinlock_interrupt_about_guard g(p->threads_lock);
+            proc_zombie = p->zombie;
+        }
+        if (!proc_zombie) {
+            *result = ZOMBIE_ALIVE;
+            return INVALID_TID;
+        }
+    }
+
     {
         spinlock_interrupt_about_guard l(t->task_lock);
         if (t->get_state() != task_state_t::zombie) {

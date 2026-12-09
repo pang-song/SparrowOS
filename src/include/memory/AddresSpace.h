@@ -201,6 +201,12 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     static constexpr uint32_t _1GB_SIZE=1ULL<<30;
     static constexpr uint32_t ADDR_VM_BOTTOM=4*_4KB_SIZE;
     spinrwlock_cpp_t lock;
+    /* 引用计数（0.1 线程共享 AS）：每个用户线程持一份；进程 PCB 不单独持有。
+     * 初值 1（创建进程时由 leader 持有）；新线程 add_ref，线程退出 put_ref。
+     * 归零只表示「可以析构」，真正的 delete 仍由 reaper（process_release_resources）
+     * 在确认 refcount==0 后做——先退出的线程绝不能把别的核还在跑的 AS 析构掉。
+     * gKernelSpace 同样初值 1，永远不会被 put 到 0。 */
+    uint32_t refcount = 1;
     KURD_t   default_kurd();
     KURD_t   default_success();
     KURD_t   default_fail();
@@ -236,6 +242,11 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     uint64_t* get_tlb_hoding_bitmap(){
         return tlb_holding_bitmap;
     }
+    /* 线程共享 AS 的引用计数（原子）。add_ref 恒成功；put_ref 返回递减后的值，
+     * 0 = 最后一个持有者已释放，允许析构（但析构仍由 reaper 执行）。 */
+    void add_ref();
+    uint32_t put_ref();
+    uint32_t ref_count();
     ~AddressSpace();//如果cr3还装载这这个页表，删除会在堆里释放根表，虽然不会马上报错但是极度危险，最好别这么干
 };
 extern AddressSpace*gKernelSpace;

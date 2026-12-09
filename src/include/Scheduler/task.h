@@ -32,6 +32,10 @@ struct u_ctx_t {
     vaddr_t gs_base    = 0;
     void*   xsave_area = nullptr;
     uint64_t xsave_size = 0;
+    // 0.1 线程共享 AS：本线程当前是否持有 as 的引用（创建 = true，退出 put_ref
+    // 后置 false）。收尸路径据此只为「还没释放过」的线程补一次 put_ref，
+    // 避免正常退出线程被二次递减。
+    bool as_ref_held = false;
 };
 
 class task {
@@ -89,6 +93,15 @@ public:
     char* name = nullptr;
     u_ctx_t* uctx = nullptr;
 
+    // ── 0.1 线程（1 process : N task）──
+    // 进程线程集合的侵入式链指针（process::threads）。只在 process::threads_lock
+    // 内改链；task_pool 节点生命周期覆盖整条链。
+    task* next_thread = nullptr;
+    // 线程退出码（do_thread_exit 单写，收尸/诊断只读）。
+    uint64_t exit_status = 0;
+    // 线程 join 的用户地址（clear_child_tid）：退出时只写 0，不 futex 唤醒（T1）。
+    uint64_t clear_child_tid = 0;
+
     /* 在途 #PF 现场：raw #PF body 填好 → priv shadow handler 只读使用。
      * 必须挂 task，不能放 RSP0 栈局部：handler 返回用户后时钟可立即抢占，
      * 下一个 ring3 陷入会复用本核 TSS.RSP0，把栈上的 ctx 踩掉。
@@ -123,6 +136,9 @@ public:
     const char* get_name() const { return name; }
     // name 由调用方提供（生命周期只需覆盖本次调用）；本体在堆上深拷贝。
     static task* basic_constructor(const char* name = nullptr);
+    // 线程命名的堆深拷贝（nullptr 安全）。供 task_pool::commit 的两阶段路径使用：
+    // 调用方先把拷贝挂到临时 task，commit 后所有权转给池节点。
+    static char* name_deep_copy(const char* name);
     // 每核 idle 专用：从 g_next_tid 取号、绑定所属核、名字固定为 idle_<pid>。
     // 调用顺序要求：必须在 task_pool::Init() 之后（Init 会把发号器清零），
     // 这样 idle 先占 0..N-1，kthread spawn 从 N 接着发，不会重号。
