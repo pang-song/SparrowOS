@@ -1,0 +1,21 @@
+# uthreads_smoke.txt —— M-7T：线程创建/退出线程语义冒烟（TCG/KVM 可跑）
+#
+# 被测程序 /tests/uthreads_smoke（userland/0.1/apps/uthreads_smoke）：
+#   · leader + 2 worker，共 3 条线程共享同一 AddressSpace；
+#   · leader 10 ms 后先 exit(0)，worker0/1 分别睡 60/80 ms 后 exit(0)；
+#   · 每个 worker 有独立用户栈与内核栈。
+#
+# 判绿：
+#   · 串口按序出现 main-start / worker0-start / worker1-start /
+#     main-exit / worker0-exit / worker1-exit；
+#   · leader 退出后进程**不**立即 zombie；最后一条 worker-exit 之后才出现
+#     `[uexec] tid=... state=zombie exit=0` 与 `[uexec] reaped ... exit=0`；
+#   · ##SCRIPT_DONE## status=OK failed=0，且无 PANIC / USER-FAULT。
+#
+# 为什么不用 uthreads_avx512 做 TCG 判据：TCG/KVM 的 XCR0 只到 0x7，执行
+# zmm 必然 #UD；那条脚本只用于 LpVice 实机 + SpDB。本脚本刻意不含任何
+# AVX-512 指令，保证三档环境都能跑。
+#
+# 程序自报失败码：exit=3 = thread_spawn 失败；exit=4 = 用户栈 mmap 失败。
+#
+uexec /tests/uthreads_smoke 400000

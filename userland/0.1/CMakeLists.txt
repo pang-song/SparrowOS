@@ -166,3 +166,8 @@ ul01_app_avx512(ufpu_stress apps/ufpu_stress/ufpu_stress.cpp)
 #   · 沿用 ul01_app_avx512：本 target 单独开 -mavx512f/-mavx512dq/-mavx512vl，
 #     这是对 0.1 公共 -mno-avx512f 的显式例外（理由见 target 头注与源文件头注）。
 ul01_app_avx512(uthreads_avx512 apps/uthreads_avx512/main.cpp)
+
+# M-7T 线程地基冒烟（TCG/KVM 可跑，不含 AVX-512）：
+#   leader + 2 worker 共享 AS；leader 先 exit；最后一个 worker 退出后进程才
+#   zombie。用于回归 1:N 创建 + exit 线程语义 + 收尸，不依赖 zmm。
+ul01_app(uthreads_smoke apps/uthreads_smoke/main.cpp)
