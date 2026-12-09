@@ -42,6 +42,17 @@ BCB_16g_stress: CXXFLAGS += -std=c++23
 BCB_16g_stress: $(BCB16_OBJS)
 	$(CXX) -o $@ $(BCB16_OBJS) $(LDFLAGS)
 
+# BCB_ctor_stress — 构造期批量写叶子位图专项压测
+#   N=6..14，图样覆盖全 free / 全脏 / 多档随机密度 / 成簇脏页 / 每字一脏 /
+#   整字交错；每个图样构造 BCB 后逐页精确分配，验证「可分配页集合 == 账本
+#   free 集合」且 free_bytes / btree_validation 同时成立。
+BCB_CTOR_OBJS = BCB_ctor_stress.o BCB_16g_stress_stubs.o \
+                ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
+                ../utils/BCB_fnd_V5.o ../utils/os_utils_portable_min.o ../os_error_definitions.o
+BCB_ctor_stress: CXXFLAGS += -std=c++23
+BCB_ctor_stress: $(BCB_CTOR_OBJS)
+	$(CXX) -o $@ $(BCB_CTOR_OBJS) $(LDFLAGS)
+
 # printk_ring_test — printk 宿主验收（file sink + mmap 环，freestanding 风味）
 printk_ring_test.o: printk_ring_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
