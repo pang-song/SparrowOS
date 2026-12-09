@@ -119,6 +119,42 @@ bool FreePagesAllocator::BuddyControlBlock::can_alloc(uint8_t order)
 }
 
 // ================================================================
+// 叶子位图批量打包（构造期专用，纯 GPR 无 SIMD）
+// ================================================================
+// 账本每条 = 1 字节（page_state_t），free == 0。一次读 8 页（8 字节）压成 8 bit：
+//   · 快路：v == 0（8 页全 free）直接 0xFF —— 真实负载绝大多数走这里；
+//   · 慢路：精确零字节判定
+//       t = (v & 0x7F..) + 0x7F..  非零页的 bit7 必被顶成 1，且不进位到相邻字节；
+//       z = ~(t | v | 0x7F..)      只有零页残留 0x80；
+//       z 的 bit7 落在 0/8/…/56，乘 0x0102040810204080 后高 8 位即压缩结果
+//     （乘法的高位项被 64 位截断，只有 j==i 的对齐项落在 bit 56+i）。
+namespace {
+
+static_assert(sizeof(page) == 1, "pages_arr 必须是 1B/页，批量打包以此为前提");
+
+inline uint64_t pack_eight_page_states(uint64_t v)
+{
+    if (v == 0) return 0xFFull;
+    const uint64_t t = (v & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL;
+    const uint64_t z = ~(t | v | 0x7F7F7F7F7F7F7F7FULL) & 0x8080808080808080ULL;
+    return ((z >> 7) * 0x0102040810204080ULL) >> 56;
+}
+
+// 64 页状态 → 一个叶位图字（bit i = 第 i 页 free）
+inline uint64_t pack_leaf_word(const page* pages)
+{
+    uint64_t word = 0;
+    for (uint64_t g = 0; g < 8; ++g) {
+        uint64_t v;
+        __builtin_memcpy(&v, pages + (g << 3), sizeof v);   // 1B/页 × 8 页
+        word |= pack_eight_page_states(v) << (g << 3);
+    }
+    return word;
+}
+
+} // namespace
+
+// ================================================================
 // 构造
 // ================================================================
 
@@ -126,12 +162,19 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
 {
     this->max_supprt_order = max_support_order;
     this->base = base;
+
+    // 一次区间定位，同时拿到 pages_arr 在该区间上的线性入口。
+    // 之后整块叶子位图都在这条连续 VA 上批量读，不再逐页做区间二分。
+    page_frame_state_mgr::region_desc_t region;
+    const bool region_ok = (page_frame_state_mgr::region_of(base, &region) == 0);
+    const uint64_t region_off_pages = region_ok ? ((base - region.base) >> 12) : 0;
+
     // 计算本 BCB 页基址在 page_frame_state_mgr::pages_arr 中的条目下标
     // （alloc/free 据此用 idx_base_* 直写账本）。失败置 INVALID，alloc/free 会拒绝。
     {
-        uint64_t bidx = 0;
-        if (page_frame_state_mgr::phyaddr_to_page_idx(base, &bidx) != 0)
-            bidx = INVALID_INBCB_INDEX;
+        uint64_t bidx = INVALID_INBCB_INDEX;
+        if (region_ok && region_off_pages < region.numof4kbpgs)
+            bidx = region.baseidx_in_memmap + region_off_pages;
         this->pages_arr_base_idx = bidx;
     }
     for (uint8_t i = 0; i < DESINGED_MAX_SUPPORT_ORDER; i++) {
@@ -142,10 +185,14 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
     __builtin_memset(&statistics, 0, sizeof(statistics));
 
     // 依据 page_frame_state_mgr（收养自 init 的 pages_arr 账本）写实 order-0 叶子位图：
-    // 本 BCB 管理物理区间 [base, base + 2^max_support_order 页)，逐页查账本状态，
-    // free → 叶位置 1，否则 0。随后 inherit_init 按叶子位图统计 free_count[0]。
+    // 本 BCB 管理物理区间 [base, base + 2^max_support_order 页)，free → 叶位置 1，
+    // 否则 0。随后 inherit_init 按叶子位图统计 free_count[0]。
     // V5 位图布局：bit [0,2^N) 内部节点，bit [2^N,2^(N+1)) 叶子；
     // 第 i 叶对应物理页 base + i*4096，叶子位 = (1<<N) + i。
+    //
+    // 批量口径（2026-12-09 第三修）：账本在区间内是连续 1B/页，region_of 一次
+    // 定位给出入口后，按 8 页一个 u64 读、压成 8 bit，整块叶子位图一次扫完；
+    // 不再每页一次 state_query（那等于每页重复一次区间二分）。
     //
     // 清 0 纪律（2026-12-09）：
     //   · 叶区不做预清零：按 64 页一个 u64 字整字覆盖写（0 也写），
@@ -158,22 +205,34 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
         const uint64_t leaf_bit_base = 1ull << max_support_order;
         uint64_t* const words        = reinterpret_cast<uint64_t*>(bitmap_vbase);
 
+        // BCB 计划块由 Init 从某个区间内部切出，正常情况下整块落在同一区间内。
+        // 覆盖校验失败才退回旧的逐页 state_query 路径（防御，正常不触发）。
+        const bool region_covers =
+            region_ok && region_off_pages <= region.numof4kbpgs &&
+            leaf_cnt <= region.numof4kbpgs - region_off_pages;
+
         if (max_support_order >= 6) {
             // 叶区起点 2^N 是 64 的整数倍（N>=6），可整字覆盖写。
             const uint64_t leaf_word_base = leaf_bit_base >> 6;
             const uint64_t leaf_word_cnt  = leaf_cnt >> 6;
-            for (uint64_t w = 0; w < leaf_word_cnt; ++w) {
-                uint64_t word = 0;
-                const uint64_t page_base = w << 6;   // 本字第 0 页在本 BCB 内的页偏移
-                for (uint64_t b = 0; b < 64; ++b) {
-                    const phyaddr_t page = base + ((page_base + b) << 12);
-                    page_state_t st;
-                    const bool is_free = (page_frame_state_mgr::state_query(page, &st) == 0)
-                                      && (st == page_state_t::free);
-                    if (is_free)
-                        word |= (1ull << b);
+            if (region_covers) {
+                const page* src = region.pages + region_off_pages;
+                for (uint64_t w = 0; w < leaf_word_cnt; ++w)
+                    words[leaf_word_base + w] = pack_leaf_word(src + (w << 6));
+            } else {
+                for (uint64_t w = 0; w < leaf_word_cnt; ++w) {
+                    uint64_t word = 0;
+                    const uint64_t page_base = w << 6;   // 本字第 0 页在本 BCB 内的页偏移
+                    for (uint64_t b = 0; b < 64; ++b) {
+                        const phyaddr_t page = base + ((page_base + b) << 12);
+                        page_state_t st;
+                        const bool is_free = (page_frame_state_mgr::state_query(page, &st) == 0)
+                                          && (st == page_state_t::free);
+                        if (is_free)
+                            word |= (1ull << b);
+                    }
+                    words[leaf_word_base + w] = word;
                 }
-                words[leaf_word_base + w] = word;
             }
         } else {
             // 兼容路径：N<6 时叶区不足一字，逐位清 + 置。当前 FPA 只构造

@@ -324,6 +324,28 @@ page_frame_state_mgr::interval_desc_t* page_frame_state_mgr::intervals_snapshot(
 }
 
 // ================================================================
+// region_of — 单地址 → 所属区间的完整描述（批量读账本的入口）
+// ================================================================
+// 语义：等价于 state_query 之前的「区间定位」这一步，但把定位结果连同
+// pages_arr 的线性入口一起交出去。调用方随后可以在 pages 上连续读，不必
+// 每页重复 locate_interval 的二分。页数组在区间内连续是 adopt 的既有不变量
+// （baseidx_in_memmap 单调递增）。
+loc_code_t page_frame_state_mgr::region_of(phyaddr_t phyaddr, region_desc_t* out)
+{
+    if (!out) return SRC_LOC();
+    if (!pages_arr) return SRC_LOC();
+
+    interval_t* iv = locate_interval(phyaddr);
+    if (!iv) return SRC_LOC();
+
+    out->base              = iv->base;
+    out->numof4kbpgs       = iv->numof4kbpgs;
+    out->baseidx_in_memmap = iv->baseidx_in_memmap;
+    out->pages             = pages_arr + iv->baseidx_in_memmap;
+    return 0;
+}
+
+// ================================================================
 // locate_interval — phyaddr 定位所属区间（二分；区间数少也可线性）
 // ================================================================
 page_frame_state_mgr::interval_t* page_frame_state_mgr::locate_interval(phyaddr_t base)

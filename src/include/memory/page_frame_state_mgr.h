@@ -96,6 +96,20 @@ public:
     // 失败返回 nullptr 且 out_count 置 0。
     static interval_desc_t* intervals_snapshot(uint64_t* out_count);
 
+    // ── 单地址 → 所属区间描述（批量读账本的入口）──
+    // 与 intervals_snapshot 的差别：只要落在某个区间内的一个物理地址，就把该
+    // 区间的「物理基址 / 页数 / pages_arr 起始下标 / 该下标对应的 VA」一次性给出。
+    // 调用方拿到 pages 指针后可直接线性读账本，不必逐页再做区间二分定位。
+    // 约束：区间内页在 pages_arr 中连续，且 pages[i] 对应物理页 base + i*4096。
+    // 返回非 0（SRC_LOC）当且仅当地址不在任何区间内或账本未就绪。
+    struct region_desc_t {
+        uint64_t   base;               // 所属区间物理基址
+        uint64_t   numof4kbpgs;        // 区间总页数
+        uint64_t   baseidx_in_memmap;  // 区间首页在 pages_arr 的下标
+        const page* pages;             // = pages_arr + baseidx_in_memmap（区间首页 VA）
+    };
+    static loc_code_t region_of(phyaddr_t phyaddr, region_desc_t* out);
+
     // ── 初始时期接口 ──
     static phyaddr_t early_alloc(uint64_t page_count, uint8_t align_log2,
                                  page_state_t state = page_state_t::kernel_persisit);
