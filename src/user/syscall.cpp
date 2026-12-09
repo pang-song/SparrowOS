@@ -31,6 +31,7 @@
 #include "Scheduler/task.h"                   // task / u_ctx_t / task_lock
 #include "Scheduler/kthread_abi.h"            // user_task_sleep_hres（class-2 睡眠）
 #include "Scheduler/process.h"                // process PCB
+#include "Scheduler/out_ring.h"               // 每进程 stdout/stderr 环（write）
 #include "Scheduler/per_processor_scheduler.h" // next_task_with_routine
 #include "memory/AddresSpace.h"               // AddressSpace + gKernelSpace
 #include "ummu/ummu.h"                        // interval / proxy / bind
@@ -1007,6 +1008,81 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
     return 0;                             // 不可达：仅给编译器一个出口
 }
 
+/* ════════════════════════════════════════════════════════════════════════
+ * write — nr=1 / class=1（0.1 stdout/stderr 环）
+ *
+ * 参数：rdi=fd（1=stdout、2=stderr）、rsi=用户 buf VA、rdx=len。
+ * 返回：实际接受的字节数（可能 short write）；fd 非 1/2 → -EBADF；
+ *       buf==0 / 环缺失 / 读用户页失败 → -EFAULT。
+ *
+ * 语义（console_ring_0_1_draft.md §4 / §4.1 / §6.1）：
+ *   · 按 OUT_DESC_DATA_MAX（8 KiB）切块，每块一条 desc —— 大写入不丢、不拆内容；
+ *   · 用户字节经 user_mem::read_span **直接读进槽**，无内核暂存二次拷贝；
+ *   · 持 ring->lock（IF=0）跨 read_span 是有意为之：本里程碑 read_span 只走页表
+ *     校验 + GPR memcpy，不分配、不睡眠；
+ *   · 环满即停：已写 >0 → short write；一个字节都没收 → -EAGAIN。
+ *
+ * **本里程碑刻意非阻塞**：环满不挂等待队列、不切影子上下文。阻塞唤醒
+ * （等待队列 + priv_ctx 影子切换）留给 SHADOW 的后续一笔。
+ * ════════════════════════════════════════════════════════════════════════ */
+int64_t do_write(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd  = frame->rdi;
+    const uint64_t uva = frame->rsi;
+    const uint64_t len = frame->rdx;
+
+    if (fd != OUT_FD_STDOUT && fd != OUT_FD_STDERR) {
+        pr_warn("[usys] write: bad fd=%llu -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+    if (len == 0) return 0;                  /* 空写：不碰环，直接成功 */
+    if (uva == 0) {
+        pr_warn("[usys] write: null buf len=%llu -> EFAULT\n",
+                (unsigned long long)len);
+        return -EFAULT_V;
+    }
+
+    out_ring* ring = p->out[fd - 1];         /* fd1→out[0] / fd2→out[1] */
+    if (ring == nullptr) {
+        pr_err("[usys] write: fd=%llu has no ring -> EFAULT\n",
+               (unsigned long long)fd);
+        return -EFAULT_V;
+    }
+
+    uint64_t written = 0;
+    while (written < len) {
+        const uint64_t remain = len - written;
+        const uint32_t chunk = (remain < OUT_DESC_DATA_MAX)
+                                   ? (uint32_t)remain
+                                   : OUT_DESC_DATA_MAX;
+
+        {
+            spinlock_interrupt_about_guard g(ring->lock);
+
+            uint8_t* dst = out_ring_free_slot(ring);
+            if (dst == nullptr) break;       /* 环满：见下方 short / EAGAIN 判定 */
+
+            KURD_t k = user_mem::read_span(p, uva + written, dst, chunk);
+            if (error_kurd(k)) {
+                /* 已提交的块保留（用户可据返回值重试剩余部分）。 */
+                if (written > 0) return (int64_t)written;
+                pr_warn("[usys] write: read user buf 0x%llx len=%u -> EFAULT\n",
+                        (unsigned long long)(uva + written), (unsigned)chunk);
+                return -EFAULT_V;
+            }
+            out_ring_commit_slot(ring, chunk);
+        }
+        written += chunk;
+    }
+
+    if (written == 0) {
+        /* 非阻塞里程碑：一个字节都没收下 → EAGAIN（暂不阻塞等待消费者）。 */
+        return -EAGAIN_V;
+    }
+    return (int64_t)written;
+}
+
 } // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1145,6 +1221,16 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
     int64_t ret = 0;
 
     switch (nr) {
+    case SPARROW_NR_WRITE:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] write wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        ret = do_write(p, frame);
+        break;
+
     case SPARROW_NR_MMAP:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] mmap wrong class=%llu (expect 1) -> EINVAL\n",
