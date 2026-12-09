@@ -250,10 +250,27 @@ switch_out(t):
 
 0.1 单用户线程：用户任务只在 exit / nanosleep 时切出，全程最多两次 `XSAVES`。
 
+### 5.3.1 内核侧边界：运行时禁止，不借给 kthread
+
+（2026-12-09 设计方拍板；硬约束落在宪法 §3.4.2）
+
+- **`init.elf` 与 `kernel.elf` boot 模板生成允许 FPU**：前者单线程、无用户
+  xstate；后者只在 `boot_probe_bsp()` 内短暂 `TS=0`，生成完立刻 `TS=1`。
+- **调度器接管后禁止**：`TS` 恒 1，kthread / 中断 / panic 一律 GPR-only；
+  ring0 `#NM` = `panic_v2`。**不提供 kthread RAII 借用接口。**
+- 原因：`TS` 是每 CPU（不是每任务）；用户 xstate 可能正在寄存器里；guard
+  区必须关中断 + 关抢占；内核 SIMD 收益接近 0。要开必须走调度器级 WP，
+  不能在局部 guard 里私开（详见宪法 §3.4.2）。
+- **状态位置只有两处**：`u_ctx_t::xsave_area` 或当前 CPU 寄存器。
+  `gs_complex_t` **不持有** per-CPU FPU 画布——原 `fpu_area[8192]` 已删除：
+  8 KiB 对 AVX-512 压缩区（2432 B）过大，对 AMX（TILEDATA 单组件 8192 B）
+  又不足，且与每任务 slab 方案职责冲突。
+
 ### 5.4 `#NM` 处理
 
 - **先看 CS**：ring0 的 `#NM` 只有一个含义——内核代码碰了 FPU → `panic_v2`。
-  这条断言是 I3 绊线的落点，也是"能力最大化"下唯一能守住内核纯净的硬检查。
+  这条断言是 I3 绊线的落点，也是"能力最大化"下唯一能守住内核纯净的硬检查
+  （宪法 §3.4.2）。
 - ring3：
   - 有区 → `XRSTOR`；
   - 无区 → 分配（size class = `cmp_size`）→ 从模板 `memcpy` → `XRSTOR`；
@@ -279,7 +296,8 @@ switch_out(t):
   再回 slab；重新分配时仍从模板重灌，不信任旧内容。
   退出不是高频路径，清零成本可忽略；它挡的是「残留 state 被调试/转储捞走」
   这类与泄漏有关的问题，不只是正确性。
-- 内核线程不分配；`u_ctx_t` 的 `xcr0_mask/fs_base/xsave_area` 字段直接启用（已有）。
+- 内核线程不分配，也不借用（无 RAII / 临时 `TS=0` 通道）；`u_ctx_t` 的
+  `xcr0_mask/fs_base/xsave_area` 字段直接启用（已有）。
 
 ### 5.7 能力最大化配套的两条守卫
 
@@ -287,8 +305,10 @@ switch_out(t):
    `xmm/ymm/zmm/k` 寄存器操作数。`-mgeneral-regs-only` 是编译期约束，
    反汇编扫描是**结果期**约束——它能抓到"某个模块漏了选项"或"链接进来的
    libgcc 特化"这类编译期管不到的情况。加进 CI，失败即红。
-   - 唯一例外：boot 期生成初始模板的 `FNINIT` / `LDMXCSR` / `XSAVES`，
-     在单线程、`TS=0` 下执行一次，需在清单里显式放行。
+   - 放行集合只有 boot 期生成初始模板的 `FNINIT` / `LDMXCSR` / `XSAVES`，
+     在单线程、`TS=0` 下执行一次；`init.elf` 不在本门禁范围内，其 FPU 许可
+     见宪法 §1.3 / §3.4.2。除这两处之外，内核任何形式的向量寄存器使用
+     （含 kthread 局部 guard）一律红。
 2. **`XCR0` 每核一致**：迁移要求所有 CPU 的 `XCR0` 相同。boot 每核各设一次，
    并断言 `XGETBV(0) == FPU_MASK`；不一致就是 bug，不是性能问题。
 

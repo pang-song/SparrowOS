@@ -32,6 +32,7 @@
 | 12 | 仓库分工：kernel 仓只放代码与纯工程文档；实机实验报告、机器隐私数据（MAC / 序列号 / IP / 凭据）、寄存器与内存原始采样、日志路径一律进 `real_mechain_test` 仓 | §7.8 |
 | 13 | 禁止「清零代替构造」：非平凡类型必须真构造；结构体清零一律 `__builtin_memset(&obj, 0, sizeof obj)`，由 `-Werror=class-memaccess` 兜底 | §3.4 |
 | 14 | UABI 版本纪律：major/minor/patch 触发条件、同 major 兼容、新调用只追加不复用；路线图按需读 `uabi_versioning_draft.md`，不注入 prompt | §9 |
+| 15 | FPU：调度器接管后内核禁止任何向量寄存器指令；状态只在用户任务 `xsave_area`，`gs_complex_t` 不持 per-CPU 画布；kthread 不提供 RAII 借 FPU 通道 | §3.4.2 |
 
 ---
 
@@ -129,6 +130,8 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
   FPU 可用"就是一条未经检查的假设。
 - 边界：AVX/ymm **未开**（XCR0 的 YMM 位固件通常没给，动了要自己 `xsetbv`）。
   要开必须单独一笔，并在同一 commit 里补 banner 的 `cr4.osxsave/avx` 判据与真机验证。
+- 本例外只覆盖 `init.elf`；`kernel.elf` 侧的 FPU 边界见 §3.4.2（运行时禁止，
+  仅 boot 模板生成例外）。
 
 ### 1.4 两 ELF 世界
 
@@ -310,6 +313,49 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 **一般化**：不设全局 `-Werror`（历史噪声多、会淹没真问题）；但任何被确认为
 「真实缺陷前兆」的警告类别，必须用 `-Werror=<类别>` 固定下来，并在同一批
 清洗中让该类别归零——`class-memaccess` 是第一例，后续按此办理。
+
+#### 3.4.2 FPU / 向量寄存器纪律（2026-12-09 修宪）
+
+**结论：运行时禁止，不是能力缺失。** 时间边界三条，越界即违规：
+
+| 阶段 | 允许？ | 前提 |
+|------|--------|------|
+| `init.elf`（UEFI 世界） | ✅ | 单线程、无上下文切换、无用户 xstate；FPU 可用性由 `init_entry.asm` 自证并打进横幅（§1.3） |
+| `kernel.elf` boot 模板生成 | ✅ | 仅 `fpu::boot_probe_bsp()`：单线程，`CR0.TS=0` 只覆盖生成窗口，结束立刻 `TS=1`；指令限定为 `fninit` / `ldmxcsr` / `xsave{,opt,s}` 这类操作数为内存区的指令 |
+| 调度器接管后（含 kthread / 中断 / panic） | ❌ | `CR0.TS` 恒 1；ring0 `#NM` 一律 `panic_v2`。不提供「临时借 FPU」接口，不加 RAII guard |
+
+**为什么 kthread 也不给 RAII guard**（设计方 2026-12-09 拍板，否决该方案）：
+
+1. `CR0.TS` 是**每 CPU**，不是每任务。guard 清 `TS` 后，同核中断/NMI 也在
+   `TS=0` 下运行；「ring0 碰 FPU = panic」这条唯一硬检查随之失效。
+2. 用户任务运行时 xstate 正在寄存器里。kthread 要用 FPU，必须先把它
+   `XSAVES` 回任务区，并让 `switch_out` 知道不能把内核垃圾写回用户区——
+   这是调度器级第三态，局部 guard 封不住。
+3. guard 区必须全程关中断 + 关抢占，否则中途切走时内核 scratch 无归宿。
+4. 收益接近 0：内核热路径的 `memcpy` / `memset` 已是 GPR 版；确需 SIMD 的
+   密码学指令同样吃 xmm，逃不掉上面三条。
+
+若将来出现非做不可的内核 SIMD 需求：**新开 WP + 显式调度器级接口**
+（`cli` + 关抢占、处理在位用户 xstate、per-CPU scratch 归属、`TS` 复位），
+并同步修改本条；不得在模块内用内联汇编或局部 guard 私开通道。
+
+**强制机制（三道，缺一不可）：**
+
+1. **编译期**：`kernel.elf` 与所有内核 OBJECT 库保持 `-mgeneral-regs-only`
+   （§1.3 的 `init.elf` 例外不外溢）。
+2. **结果期**：`Tools/fpu-vector-check/check.sh` 扫描 `kernel.elf`，
+   出现 `%xmm` / `%ymm` / `%zmm` / `%k0-7` 操作数即红。
+3. **运行期**：`CR0.TS=1` 绊线 + ring0 `#NM` panic；`switch_in` / `switch_out`
+   是唯一写 `TS` 的路径（boot 模板生成除外）。
+
+**存储位置**：FPU 状态只存在于两处——用户任务的 `u_ctx_t::xsave_area`
+（懒分配 slab，576 / 832 / 2432 B 三档）或当前 CPU 寄存器。
+`gs_complex_t` **不持有** per-CPU FPU 画布（2026-12-09 删除 `fpu_area`：
+8 KiB 对 AVX-512 过大、对 AMX 不足，且与每任务 slab 方案冲突）。
+未开的组件（PKRU / MPX / AMX）连同其配套 CR4 位一起关闭，不留「报了支持
+但行为未定义」的灰区。
+
+> 契约来源：`Docs/SparrowOS_user_call/fpu_xstate_storage_draft.md` §5.3 / §5.7。
 
 ### 3.5 ASM 纪律
 
