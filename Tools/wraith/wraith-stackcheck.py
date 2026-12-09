@@ -6,7 +6,7 @@
 # assertion / magic breakpoint), run these checks on the halt snapshot
 # (.core virtual view) or a live gdbstub:
 #   (1) INV-A double-scheduling canary: no task may be registered on two cores
-#       in g_cpu_running[] at once;
+#       in the per-core running registration at once;
 #   (2) per test thread (g_wraith_slots[]): state / kernel-stack range / saved
 #       context (iret) / stack canary self-consistency.
 #
@@ -54,9 +54,16 @@ class WraithStackCheck(gdb.Command):
         state_names = {0: "init", 1: "ready", 2: "running", 3: "blocked",
                        4: "zombie", 5: "dead"}
 
-        # -- cpu count + g_cpu_running[] ------------------------------------
+        # -- cpu count + per-core running registration -----------------------
+        # Jump 1 of the each_cpu_sched_cmplx consolidation removed the old
+        # g_cpu_running[] / g_sched_ncpu: .bss only holds the pointer
+        # g_each_cpu_sched_cmplx (= FPA array base), and each core's running is
+        # read as g_each_cpu_sched_cmplx[i].running -- gdb derives the offset
+        # from DWARF, same source as the C++ side. An unreadable value must be
+        # reported as unavailable, never silently treated as 0 (keep this file
+        # ASCII-only).
         try:
-            ncpu = _u("g_sched_ncpu")
+            ncpu = _u("g_each_cpu_sched_cmplx_ncpu")
         except gdb.error:
             ncpu = 0
         if ncpu <= 0:
@@ -66,15 +73,38 @@ class WraithStackCheck(gdb.Command):
                 ncpu = 1
         print("[sc] ncpu=%d" % ncpu)
 
-        running = []
-        for c in range(ncpu):
-            try:
-                running.append(_u("g_cpu_running[%d]" % c))
-            except gdb.error:
-                running.append(0)
-        print("[sc] g_cpu_running = " +
-              ", ".join("cpu%d=%s" % (c, ("%#x" % p) if p else "0")
-                        for c, p in enumerate(running)))
+        running = [0] * ncpu
+        route_a = "ok"                     # ok / early / unavailable
+        try:
+            cplx_ptr = _u("(unsigned long long)g_each_cpu_sched_cmplx")
+        except gdb.error:
+            cplx_ptr = -1
+        if cplx_ptr < 0:
+            route_a = "unavailable"
+            print("[sc] !!! route A ABORT: no symbol g_each_cpu_sched_cmplx "
+                  "(built after jump 1 of the consolidation; g_cpu_running[] "
+                  "is gone)")
+        elif cplx_ptr == 0:
+            route_a = "early"
+            print("[sc] route A: array not allocated yet (g_each_cpu_sched_cmplx "
+                  "== 0) - no registration possible, INV-A vacuously holds")
+        else:
+            for c in range(ncpu):
+                try:
+                    running[c] = _u("g_each_cpu_sched_cmplx[%d].running" % c)
+                except gdb.error as e:
+                    route_a = "unavailable"
+                    print("[sc] !!! route A ABORT @cpu%d: %s" % (c, e))
+                    print("[sc]     each_cpu_sched_cmplx type/symbol not "
+                          "readable (need DWARF in kernel.elf); failing "
+                          "instead of treating 0 as 'not running'")
+                    break
+        if route_a == "ok":
+            print("[sc] running = " +
+                  ", ".join("cpu%d=%s" % (c, ("%#x" % p) if p else "0")
+                            for c, p in enumerate(running)))
+        elif route_a == "unavailable":
+            print("[sc] running = <unreadable> - double-scheduling canary NOT run")
 
         seen = {}
         for c, p in enumerate(running):
@@ -86,7 +116,10 @@ class WraithStackCheck(gdb.Command):
                 print("[sc] !!! INV-A VIOLATION: task %#x registered on cpus %s "
                       "(double-scheduling!)" % (p, cs))
         else:
-            print("[sc] INV-A ok: no task registered on >1 cpu")
+            if route_a == "unavailable":
+                print("[sc] INV-A NOT evaluated (route A unavailable)")
+            else:
+                print("[sc] INV-A ok: no task registered on >1 cpu")
 
         # -- test-thread registry (only with -DKTHREAD_TEST_SCENARIO) --------
         try:
@@ -94,7 +127,8 @@ class WraithStackCheck(gdb.Command):
         except gdb.error:
             print("[sc] g_wraith_slots absent -- kernel not built with "
                   "-DKTHREAD_TEST_SCENARIO; only double-scheduling check done.")
-            print("[sc] VERDICT=%s" % ("FAIL" if dup else "PASS"))
+            print("[sc] VERDICT=%s" % ("FAIL" if (dup or route_a == "unavailable")
+                                       else "PASS"))
             return
 
         print("[sc] test slots=%d" % nslots)
@@ -126,7 +160,8 @@ class WraithStackCheck(gdb.Command):
             wp = int(t["wake_pending"])
             iret = t["priv_ctx"]["core_ctx"]["idtctx"]["iret"]
             irip = int(iret["rip"]); irsp = int(iret["rsp"]); ics = int(iret["cs"])
-            on = [c for c in range(ncpu) if running[c] == tptr]
+            on = ([] if route_a == "unavailable"
+                  else [c for c in range(ncpu) if running[c] == tptr])
 
             errs = []
             note = None
@@ -142,8 +177,11 @@ class WraithStackCheck(gdb.Command):
             # so those are reported as notes, not failures.
             if len(on) > 1:
                 errs.append("registered on cpus %s (double-scheduling!)" % on)
+            elif route_a == "unavailable":
+                note = "registration unknown (route A unavailable)"
             elif st == 2 and not on:
-                note = "running, pre-register window (not yet in g_cpu_running[])"
+                note = ("running, pre-register window (not yet in "
+                        "each_cpu_sched_cmplx[].running)")
             elif st != 2 and len(on) == 1:
                 note = ("handoff window: %s but still registered on cpu%d"
                         % (state_names.get(st, st), on[0]))
@@ -170,9 +208,9 @@ class WraithStackCheck(gdb.Command):
                      ("ok" if canary_ok else ("BAD" if canary_ok is False else "n/a")),
                      extra))
 
-        ok = (bad == 0 and not dup)
-        print("[sc] VERDICT=%s (bad_slots=%d, double_sched=%d)"
-              % ("PASS" if ok else "FAIL", bad, len(dup)))
+        ok = (bad == 0 and not dup and route_a != "unavailable")
+        print("[sc] VERDICT=%s (bad_slots=%d, double_sched=%d, route_a=%s)"
+              % ("PASS" if ok else "FAIL", bad, len(dup), route_a))
 
 
 WraithStackCheck()

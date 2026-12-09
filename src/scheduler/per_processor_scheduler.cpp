@@ -308,7 +308,6 @@ void sched_handoff_init()
         sched_commit_area* const a = &g_each_cpu_sched_cmplx[i].commit;
         a->stack_base   = territory_vaddr + off;
         a->stack_top    = a->stack_base + (k_commit_stack_pages << 12);
-        a->cpu          = i;
         a->need_publish = 0;
         a->ready_spare  = nullptr;
     }
@@ -447,7 +446,6 @@ void per_processor_scheduler::sched()
     // 本核结构体经 GS 槽 6 取：不再有 cidx 索引，也就没有静默回绕分支。
     each_cpu_sched_cmplx& self_cplx = each_cpu_self();
     sched_commit_area* const area = &self_cplx.commit;
-    area->cpu = self_cpu;
     area->prev = prev;
     area->to_run = to_run;
     area->sched = this;

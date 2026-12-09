@@ -14,6 +14,8 @@
  *            build_id（PT_NOTE 里的 NT_GNU_BUILD_ID）+ 四段源字节 FNV-1a，
  *            v1 老 dump（note 176 B）则退化为"用 dump 里的字节现算再比"。
  *   --json   输出路径；缺省写 stdout。
+ *   --print-layout  不读输入，打印 each_cpu_sched_cmplx / task 的编译期布局
+ *                   （size 与关键字段偏移）给宿主脚本用 —— 见 main 开头注释。
  *
  * 退出码：0 = facts 已写出（判定结论在 JSON 里，不在退出码里）；
  *         2 = 用法错误 / 打不开输入 / 连 ELF 头都读不出来。
@@ -43,7 +45,10 @@
 #include "arch/x86_64/intel_processor_trace.h"  // pt_blackbox / pt_ctl 位域
 #include "arch/x86_64/abi/GS_complex.h"         // gs_complex_t / 硬件栈布局
 #include "Scheduler/task.h"                     // task（public 字段的布局）
-#include "Scheduler/sched_handoff.h"            // g_cpu_running[]
+// 每核 running 的宿主（收归跳 1 起）：g_each_cpu_sched_cmplx 是**运行期指针**，
+// .bss 里只存 8 字节、值 = FPA 分配的数组基址 —— 与写入方同一份头，offsetof /
+// sizeof 直接取编译期布局，不硬编码偏移（契约：盘上布局只认 src/include 下的头）。
+#include "Scheduler/each_cpu_sched_cmplx.h"     // g_each_cpu_sched_cmplx / running 布局
 #include "memory/AddresSpace.h"                 // kspace_vm_table / kernel_vm_desc
 #include "memory/memory_base.h"                 // vm_interval
 
@@ -801,11 +806,15 @@ ThreadsFacts read_threads(const Dump& d, const SparrowOS_note_struct_t& nd,
         auto it = elf.syms.find(name);
         return it == elf.syms.end() ? 0 : it->second;
     };
-    const uint64_t s_running = get("g_cpu_running");
+    // 每核 running 的宿主是结构体数组，符号 g_each_cpu_sched_cmplx 只是**指针**：
+    // 先解引用它拿到数组基址，再按编译期布局（offsetof / sizeof）逐核求字段地址。
+    // 老的 g_cpu_running[] 是 .bss 数组（链接期地址即元素 0），符号名换代后不能
+    // 当字符串改一改了事 —— 直接读符号地址会读到指针本身而不是 running[0]。
+    const uint64_t s_cplx = get("g_each_cpu_sched_cmplx");
     const uint64_t s_ncpu = get("g_panic_ncpu");
     const uint64_t s_aps = get("g_panic_aps_launched");
-    if (s_running == 0 || s_ncpu == 0) {
-        tf.why = "候选 elf 里找不到 g_cpu_running / g_panic_ncpu";
+    if (s_cplx == 0 || s_ncpu == 0) {
+        tf.why = "候选 elf 里找不到 g_each_cpu_sched_cmplx / g_panic_ncpu";
         return tf;
     }
     if (!d.read_va(nd, pdpt_pa, s_ncpu, &tf.ncpu, sizeof(tf.ncpu))) {
@@ -818,12 +827,23 @@ ThreadsFacts read_threads(const Dump& d, const SparrowOS_note_struct_t& nd,
     }
     if (s_aps != 0) d.read_va(nd, pdpt_pa, s_aps, &tf.aps_launched, 1);
 
+    uint64_t cplx_base = 0;
+    if (!d.read_va(nd, pdpt_pa, s_cplx, &cplx_base, sizeof(cplx_base)) ||
+        cplx_base == 0) {
+        tf.why = "g_each_cpu_sched_cmplx 指针读不出来（数组未分配 / 页表无映射）";
+        return tf;
+    }
+    const uint64_t cplx_stride = sizeof(each_cpu_sched_cmplx);
+    const uint64_t off_running = offsetof(each_cpu_sched_cmplx, running);
+
     const uint64_t gs_base = nd.GS_complex_base;
     for (uint32_t i = 0; i < tf.ncpu; ++i) {
         CoreThread c;
         c.pid = i;
         uint64_t tva = 0;
-        if (d.read_va(nd, pdpt_pa, s_running + i * 8, &tva, 8) && tva != 0) {
+        const uint64_t running_va =
+            cplx_base + (uint64_t)i * cplx_stride + off_running;
+        if (d.read_va(nd, pdpt_pa, running_va, &tva, 8) && tva != 0) {
             c.has_task = true;
             c.task_va = tva;
             // 不构造 task 对象（构造/析构在内核里，宿主链接不到）：
@@ -996,6 +1016,29 @@ VmFacts read_vm_intervals(const Dump& d, const SparrowOS_note_struct_t& nd,
 
 int main(int argc, char** argv)
 {
+    // 宿主脚本（selftest.py 等）取编译期布局的入口：唯一真源是
+    // src/include 下的头 —— 不读 dump、不查符号，直接打 JSON。
+    // Python 侧拿不到 offsetof，硬编码偏移会与结构体漂移（task 布局就漂过一次，
+    // 2026-12-08 剪 u_ctx_t 字段之后 selftest 的常量全错位）；问这里要就不会。
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--print-layout") == 0) {
+            std::printf(
+                "{\"each_cpu_sched_cmplx\":{\"size\":%zu,\"running\":%zu},"
+                "\"task\":{\"size\":%zu,\"belonged_processor_id\":%zu,"
+                "\"choose\":%zu,\"priv_stack_base\":%zu,\"priv_stack_pages\":%zu,"
+                "\"name\":%zu,\"iret_rip\":%zu,\"iret_cs\":%zu,\"iret_rsp\":%zu}}\n",
+                sizeof(each_cpu_sched_cmplx),
+                offsetof(each_cpu_sched_cmplx, running),
+                sizeof(task), offsetof(task, belonged_processor_id),
+                offsetof(task, choose), offsetof(task, priv_stack_base),
+                offsetof(task, priv_stack_pages), offsetof(task, name),
+                offsetof(task, priv_ctx) + TASK_RIP_OFF,
+                offsetof(task, priv_ctx) + TASK_CS_OFF,
+                offsetof(task, priv_ctx) + TASK_RSP_OFF);
+            return 0;
+        }
+    }
+
     const char* dump_path = nullptr;
     const char* elf_path = nullptr;
     const char* json_path = nullptr;

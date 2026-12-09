@@ -238,3 +238,38 @@ timer 与 AP 侧位置不变。**调用时机完全不变 ⇒ 无新的时序风
 |---|---|---|
 | 1 | `1118681` | **已落地**：新头文件 + 槽 6 + `commit/running/leaving/in_sched` 溶解；build 零错误，KVM `smoke` + `fpu_0_1_0_{nm,mf,xm}` 全 `RESULT=OK` |
 | 2 | 本 commit | **已落地**：`sched` 首字段 + `global_schedulers` 全部痕迹溶解 + `get_other_scheduler` 收口到 `each_cpu_at()`（0 容忍上界）；build 零错误零警告，KVM `smoke` / `user_0_0_0` / `fpu_0_1_0_{nm,mf,xm}` 五条全 `RESULT=OK` 且 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，五份串口 `PANIC` 计数全 0；`affinity_stress.txt` 未打进 initramfs（`configs/initramfs_config.json` 未列，归跳 4），本轮按指定的 5 条清单验证 |
+| 3 | 本 commit | **已落地**：收尾三件事 —— `Tools/` 符号名同步（跳 1/2 删了 `g_cpu_running[]` / `g_sched_ncpu`，按符号查表的工具已断）、`sched_commit_area::cpu` 死字段清理（只写无读者，`frame` 仍首字段、其余字段未动）、文档同步；build 零错误零警告，KVM `smoke` / `user_0_0_0` / `fpu_0_1_0_{nm,mf,xm}` 五条全 `RESULT=OK` 且 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，五份串口 `PANIC` 计数全 0；`Tools/postmortem/selftest.py` 自检 `SELFTEST OK`（见 §10.1） |
+
+### 10.1 跳 3 的工具处理结论与遗留债务（2026-12-09）
+
+**关键事实**：`g_each_cpu_sched_cmplx` 是**运行期指针**（.bss 只存 8 字节，值 = FPA
+分配的数组基址），不像原 `g_cpu_running[]` 那样链接期就有元素地址 —— 所以不能按
+"改字符串"处理，必须「先解引用指针拿基址，再按 `offsetof(each_cpu_sched_cmplx, running)`
++ `i * sizeof(each_cpu_sched_cmplx)` 求每核字段地址」。
+
+**A 项处理结论（逐工具）：**
+
+| 工具 | 改法 |
+|---|---|
+| `Tools/postmortem/pm-dump.cpp` | include `Scheduler/each_cpu_sched_cmplx.h`，用 `offsetof` / `sizeof`（编译期布局，与写入方同一份头，不硬编码偏移）；`read_threads` 先读 8 字节指针值再逐核走页表。新增 `--print-layout`（不读输入、不查符号，只打编译期布局 JSON），**不新增构建目标、不动 CMake** |
+| `Tools/postmortem/selftest.py` | 合成转储改为「.bss 写指针 + 数组页 + task 独占页」，页数与偏移全部来自 `pm-dump --print-layout`（同源，不硬编码）；符号缺失显式 `SystemExit` |
+| `Tools/postmortem/stage_3.py` | 只改措辞（docstring 的 A 路描述 + 一条 warn 文案），判据与产物不变 —— 它只消费 `facts.json`，不自己查符号 |
+| `Tools/wraith/wraith-stackcheck.py` | gdb 直接读 `g_each_cpu_sched_cmplx[i].running`（DWARF 算偏移，与 C++ 同源）；ncpu 改读 `g_each_cpu_sched_cmplx_ncpu`。**读不到 → 显式 `route_a=unavailable` + `VERDICT=FAIL`**，绝不拿 0 当"没在跑"静默放过双调度；`g_each_cpu_sched_cmplx == 0`（数组未分配的早期）如实报 `early` 并说明 INV-A 空真 |
+| `Tools/postmortem/README.md` / `Tools/wraith/README.md` | 当前态符号名同步（`g_cpu_running` → `g_each_cpu_sched_cmplx` / `each_cpu_sched_cmplx::running`） |
+
+**顺带修掉的既有欠账（与收归无关，但不修自检就跑不绿）**：`selftest.py` 里 task 的
+手写偏移在 `1243633`（2026-12-08 剪 `u_ctx_t` 字段）之后就已错位 —— 合成 task 全是 0、
+stage 3 的 name/rsp 断言必挂。本跳一并改成从 `pm-dump --print-layout` 同源取值
+（`task` 的 `size` / 各字段偏移 / iret rip/cs/rsp），并把 task 从槽位页挪出独占一页
+（`sizeof(task)` 已到 1 KiB 量级，塞不进槽位页尾）。
+
+**遗留债务（超出跳 3 范围，未动）：**
+
+- `Docs/Postmortem/postmortem_automation_draft.md` 的 A 路描述仍写 `g_cpu_running[]`；
+- `Docs/Sched/per_cpu_timer_draft.md` §十 时间线里还有三处 `g_cpu_in_sched[cpu]` 旧名
+  （§九.2 第 2 条的"与 `global_schedulers` 同命运"已按跳 3 改成"与每核调度域结构体同法"，
+  **ktime 的设计结论一字未动**）；
+- `Docs/Debug/sched_handoff_commit_fix_draft.md` 的 `sched_commit_area` 草图仍含 `cpu`
+  字段与更早的 2048 B 栈形态（历史 draft）；
+- `Docs/Debug/WRAITH/*` 按史官纪律**不改写** —— 里面的 `g_cpu_running[]` 是当时的事实。
+

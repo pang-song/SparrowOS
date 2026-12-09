@@ -315,7 +315,7 @@ ktime::timer_base().arm_if_needed();                                        // 5
 已定（设计方 2026-12-06）：
 
 1. `timer_node::kind` 只保留 `wake_task` / `timeslice` / `generic` 三个。
-2. `per_cpu_timer_base` 与 `global_schedulers` 同命运：per-CPU **精确 FPA::alloc**，
+2. `per_cpu_timer_base` 与每核调度域结构体同法：per-CPU **精确 FPA::alloc**，
    定义在 `ktime.cpp`，经 `ktime::timer_base()` 取本核实例。不挂
    `per_processor_scheduler`，不新增 GS 槽。
 3. `renew_timeslice` 在 `sched()` 的 **`need_publish` 分叉之后**执行；

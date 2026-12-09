@@ -34,8 +34,9 @@ cmake -DKTHREAD_TEST_SCENARIO=OFF . && make kernel.elf initramfs
 
 ## 检查项
 
-- **INV-A 双调度金丝雀**：任一 task 不得同时登记在两个核的 `g_cpu_running[]` 上
-  （= WRAITH 定义式；同 task 双核即违规）。
+- **INV-A 双调度金丝雀**：任一 task 不得同时登记在两个核的每核 running 登记
+  （`each_cpu_sched_cmplx::running`，经 `g_each_cpu_sched_cmplx[i].running` 读）
+  上（= WRAITH 定义式；同 task 双核即违规）。
 - **测试线程逐个**（内核以 `-DKTHREAD_TEST_SCENARIO` 构建时）：状态 / 内核栈区间 /
   保存现场(`priv_ctx.iret`) / 栈金丝雀 自洽。
   - `handoff window` / `pre-register window` 为 F4 的**合法单步瞬态**，报为 `[note]`，不计 FAIL。

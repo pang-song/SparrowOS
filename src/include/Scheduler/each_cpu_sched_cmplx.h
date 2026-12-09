@@ -46,7 +46,6 @@ struct sched_commit_area {
     per_processor_scheduler* sched;             // 本核调度器（补投 prev 要拿 sched_lock）
     task*    prev;
     task*    to_run;
-    uint32_t cpu;
     uint32_t need_publish;                      // prev && prev != to_run
     // [方案 C] 预先分配好的 ready_queue 节点：由 sched() 在 prev 的内核栈上、
     // 任何自旋锁之外、cli 之前准备好；publish 在 4 KiB 提交栈上只做链接，不再分配。

@@ -2,7 +2,9 @@
 """stage 3 —— 线程世代与栈（判据见 Docs/Postmortem §3.3）
 
 三路枚举里目前落地两路，第三路如实标"未支持"：
-  A. g_cpu_running[]        —— 每核**正在跑**的 task（符号 + 页表行走）
+  A. each_cpu_sched_cmplx::running —— 每核**正在跑**的 task
+     （符号 g_each_cpu_sched_cmplx 是指针：解引用拿数组基址 + offsetof 求字段，
+       再走页表读 task；收归跳 1 起取代原 g_cpu_running[]）
   C. GS 复合体 stacks_ptr   —— 每核 rsp0 / IST1-3 / idle 栈 + guard 页
   B. task_pool 的 RB 树     —— **未支持**：树节点是 Ktemplats 内部布局，
                                没有稳定 ABI 快照；硬读等于把实现细节写成契约。
@@ -92,7 +94,7 @@ def main(argv):
 
     running = [c for c in cores if c.get("has_task")]
     if not running:
-        add("route_a", "warn", "g_cpu_running 全空：没有核登记在跑任务")
+        add("route_a", "warn", "每核 running 全空：没有核登记在跑任务")
     for c in running:
         pid = c.get("pid")
         if not c.get("task_read"):
