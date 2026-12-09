@@ -36,6 +36,9 @@
 #include "ummu/ummu.h"                        // interval / proxy / bind
 #include "ktime.h"                            // 睡眠日志时间戳（只读）
 #include "user/user_obs.h"                    // 每任务 syscall 观测账本
+#include "user/user_mem.h"                    // ARCH_GET_* 写用户指针（0.1）
+#include "arch/x86_64/abi/msr_offsets_definitions.h"  // IA32_FS_BASE / KERNEL_GS_BASE
+#include "arch/x86_64/cpuid_intel.h"          // rdmsr / wrmsr_func
 
 namespace {
 
@@ -1007,6 +1010,96 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
 } // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
+ * arch_prctl — nr=158 / class=0 FAST（0.1 TLS）
+ *
+ * 只实现 FS/GS 四个 code；ARCH_SET_CPUID 与其余一切 code → -EINVAL。
+ * 关键语义（见 tls_fs_gs_0_1_draft.md §3）：
+ *   · FS：内核态 IA32_FS_BASE 就是用户的，直接 rd/wrmsr；
+ *   · GS：内核态 swapgs 之后 IA32_KERNEL_GS_BASE 才是用户 base，
+ *         **绝不能**碰 IA32_GS_BASE（那是内核每核 base，写坏即崩）。
+ * SET_* 同步 uctx 字段：任务切换不在本临界区内，立即同步可避免
+ * 「刚设完就切走、切回时用旧值」的窗口（§6.2）。
+ * ════════════════════════════════════════════════════════════════════════ */
+namespace {
+
+/* 4 级分页下的规范地址：bit47 决定 bit63:47 必须全 0 或全 1。
+ * 非规范值写 MSR 会在 ring0 触发 #GP —— 必须在这里挡掉（§6.3 / R4）。 */
+inline bool is_canonical_4l(uint64_t v)
+{
+    const uint64_t hi = v >> 47;
+    return hi == 0 || hi == 0x1FFFFull;
+}
+
+int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
+{
+    u_ctx_t* u = t->uctx;
+    process* p = u->proc;
+    const uint64_t code = frame->rdi;
+    const uint64_t arg  = frame->rsi;
+
+    int64_t ret = 0;
+    switch (code) {
+    case SPARROW_ARCH_SET_FS:
+        if (!is_canonical_4l(arg)) {
+            pr_warn("[usys] arch_prctl SET_FS: non-canonical 0x%llx -> EINVAL\n",
+                    (unsigned long long)arg);
+            ret = -EINVAL_V;
+            break;
+        }
+        wrmsr_func(msr::syscall::IA32_FS_BASE, arg);
+        u->fs_base = arg;                 // 切换恢复源（§6.2）
+        break;
+
+    case SPARROW_ARCH_SET_GS:
+        if (!is_canonical_4l(arg)) {
+            pr_warn("[usys] arch_prctl SET_GS: non-canonical 0x%llx -> EINVAL\n",
+                    (unsigned long long)arg);
+            ret = -EINVAL_V;
+            break;
+        }
+        // swapgs 之后，用户 GS base 只存在于 KERNEL_GS_BASE（§3 / R1）。
+        wrmsr_func(msr::syscall::IA32_KERNEL_GS_BASE, arg);
+        u->gs_base = arg;
+        break;
+
+    case SPARROW_ARCH_GET_FS: {
+        const uint64_t v = rdmsr(msr::syscall::IA32_FS_BASE);
+        KURD_t k = user_mem::write_u64(p, arg, v);
+        if (error_kurd(k)) {
+            pr_warn("[usys] arch_prctl GET_FS: bad user ptr 0x%llx -> EFAULT\n",
+                    (unsigned long long)arg);
+            ret = -EFAULT_V;
+        }
+        break;
+    }
+
+    case SPARROW_ARCH_GET_GS: {
+        const uint64_t v = rdmsr(msr::syscall::IA32_KERNEL_GS_BASE);
+        KURD_t k = user_mem::write_u64(p, arg, v);
+        if (error_kurd(k)) {
+            pr_warn("[usys] arch_prctl GET_GS: bad user ptr 0x%llx -> EFAULT\n",
+                    (unsigned long long)arg);
+            ret = -EFAULT_V;
+        }
+        break;
+    }
+
+    default:
+        pr_warn("[usys] arch_prctl code=0x%llx unsupported -> EINVAL\n",
+                (unsigned long long)code);
+        ret = -EINVAL_V;
+        break;
+    }
+
+    pr_notice("[usys] arch_prctl tid=%llu code=0x%llx arg=0x%llx ret=%lld\n",
+              (unsigned long long)t->get_tid(), (unsigned long long)code,
+              (unsigned long long)arg, (long long)ret);
+    return ret;
+}
+
+} // namespace
+
+/* ════════════════════════════════════════════════════════════════════════
  * dispatcher 入口
  *
  * 1. 先保存 *frame 到 t->uctx->xtd_ctx 并置 choose=u_ctx（resched / exit 的
@@ -1096,6 +1189,16 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             break;
         }
         ret = do_nanosleep(t, frame);   // 成功 = 已切走，回不到这里
+        break;
+
+    case SPARROW_NR_ARCH_PRCTL:
+        if (cls != SPARROW_SC_FAST) {
+            pr_warn("[usys] arch_prctl wrong class=%llu (expect 0) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        ret = do_arch_prctl(t, frame);
         break;
 
     case SPARROW_NR_EXIT:

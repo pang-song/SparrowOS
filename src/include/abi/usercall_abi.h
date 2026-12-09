@@ -50,6 +50,21 @@ inline constexpr uint64_t SPARROW_NR_BRK      = 12; // class 1 SHADOW（0.0.2 �
 inline constexpr uint64_t SPARROW_NR_NANOSLEEP = 35; // class 2 BLOCK
 inline constexpr uint64_t SPARROW_NR_EXIT     = 60; // class 2 BLOCK
 
+/* ── 0.1 TLS：arch_prctl（class 0 FAST，见
+ *    Docs/SparrowOS_user_call/tls_fs_gs_0_1_draft.md §6）
+ *
+ * 参数：rdi = code，rsi = arg（SET_* 是 base 值；GET_* 是用户 u64 指针）。
+ * 返回：0 / -EINVAL（code 不支持 / base 非规范）/ -EFAULT（GET_* 指针不可写）。
+ * 编号沿用 Linux x86_64（158），但**只实现 FS/GS 四个 code**：
+ * ARCH_SET_CPUID 明确不支持（-EINVAL），其余 code 一律 -EINVAL。 */
+inline constexpr uint64_t SPARROW_NR_ARCH_PRCTL = 158; // class 0 FAST
+
+inline constexpr uint64_t SPARROW_ARCH_SET_GS   = 0x1001;
+inline constexpr uint64_t SPARROW_ARCH_SET_FS   = 0x1002;
+inline constexpr uint64_t SPARROW_ARCH_GET_FS   = 0x1003;
+inline constexpr uint64_t SPARROW_ARCH_GET_GS   = 0x1004;
+inline constexpr uint64_t SPARROW_ARCH_SET_CPUID = 0x1011;  // 不支持 → -EINVAL
+
 /* ── v0.0.0.1 nanosleep（class 2 BLOCK，见
  *    Docs/SparrowOS_user_call/nanosleep_v0.0.0.1_draft.md）
  *
@@ -63,6 +78,7 @@ inline constexpr uint64_t SPARROW_NS_PER_US = 1000ull;
 
 /* ── errno（照抄 asm-generic/errno-base.h + errno.h）── */
 inline constexpr int64_t EINVAL_V      = 22;
+inline constexpr int64_t EFAULT_V      = 14;
 inline constexpr int64_t ENOMEM_V      = 12;
 inline constexpr int64_t EOPNOTSUPP_V  = 95;
 inline constexpr int64_t ENOSYS_V      = 38;
@@ -95,3 +111,5 @@ inline constexpr uint64_t SPARROW_RAX_NANOSLEEP =
     sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_NANOSLEEP);
 inline constexpr uint64_t SPARROW_RAX_EXIT =
     sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_EXIT);
+inline constexpr uint64_t SPARROW_RAX_ARCH_PRCTL =
+    sparrow_syscall_enc(SPARROW_SC_FAST, SPARROW_NR_ARCH_PRCTL);
