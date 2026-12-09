@@ -16,10 +16,20 @@
 // ════════════════════════════════════════════════════════════════
 
 // first_linekd_heap 的静态 BSS 数据
-constexpr uint32_t DEFAULT_FIRST_HEAP_SIZE  = 1 << 22;  // 4MB
-constexpr uint32_t DEFAULT_FIRST_BITMAP_SIZE = DEFAULT_FIRST_HEAP_SIZE / 8 / 8;  // 4MB/64 = 64KB
+//
+// 必须与 kpoolmemmgr_t::HCB_DEFAULT_SIZE（2MB）一致：linktime_init() 用
+// HCB_DEFAULT_SIZE 写 total_size_ / total_bits_，数组若更大，多出来的尾部
+// 永远不会被 bitmap 覆盖，is_addr_belong() 也判不进去 —— 纯属白占 BSS。
+constexpr uint32_t DEFAULT_FIRST_HEAP_SIZE  = 0x200000;  // 2MB，与 HCB_DEFAULT_SIZE 一致
+constexpr uint32_t DEFAULT_FIRST_BITMAP_SIZE = DEFAULT_FIRST_HEAP_SIZE / 8 / 8;  // 2MB/64 = 32KB
 uint8_t first_heap[DEFAULT_FIRST_HEAP_SIZE];
 uint8_t first_heap_bitmap[DEFAULT_FIRST_BITMAP_SIZE];
+
+// HCB_DEFAULT_SIZE 在非 TEST_MODE 下是 private，无法直接引用，用数值断言锁住。
+static_assert(DEFAULT_FIRST_HEAP_SIZE == 0x200000,
+              "first_heap must match kpoolmemmgr_t::HCB_DEFAULT_SIZE");
+static_assert(DEFAULT_FIRST_BITMAP_SIZE == (0x200000 / 8 / 8),
+              "first_heap bitmap must cover 2MiB at 1bit/8B");
 
 // ═══ KURD 位置级模板 — <LOCATION_CODE_KPOOLMEMMGR_HCB> ═══
 

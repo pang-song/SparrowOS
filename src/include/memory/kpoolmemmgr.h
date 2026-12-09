@@ -124,7 +124,7 @@ class kpoolmemmgr_t {
 #ifdef TEST_MODE
 public:
 #endif
-    static constexpr uint32_t HCB_DEFAULT_SIZE = 0x200000; // 2MB
+    static constexpr uint32_t HCB_DEFAULT_SIZE = 0x200000; // 2MB；first_heap 静态数组按此大小开
     static constexpr uint8_t  BYTES_PER_BIT    = 8;         // bitmap 1 bit = 8 bytes
     static constexpr uint8_t  PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2 = 0x4; // 16 heaps/CPU
 

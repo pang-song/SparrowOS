@@ -148,9 +148,9 @@ kpoolmemmgr 的初始化贯穿内核启动的两个阶段：
 ### 阶段 1：单堆时代（BSS 预分配）
 
 在 mem_init.cpp 的 `bsp_init_kurd = kpoolmemmgr_t::multi_heap_enable()` 之前，
-内核只有 `first_linekd_heap` 一个 HCB 可用。它在 BSS 段预占了 4MB 虚拟空间
-（`DEFAULT_FIRST_HEAP_SIZE = 1 << 22`）和对应的 bitmap 空间
-（`DEFAULT_FIRST_BITMAP_SIZE = 4MB / 128 = 32KB`），通过 `linktime_init()`
+内核只有 `first_linekd_heap` 一个 HCB 可用。它在 BSS 段预占了 2MB 虚拟空间
+（`DEFAULT_FIRST_HEAP_SIZE = 0x200000`，须与 `HCB_DEFAULT_SIZE` 一致）和对应的
+bitmap 空间（`DEFAULT_FIRST_BITMAP_SIZE = 2MB / 64 = 32KB`），通过 `linktime_init()`
 初始化底座。
 
 这是最小的引导堆，足够支持早期页分配器、KspacePageTable 等基础设施的初始化。
