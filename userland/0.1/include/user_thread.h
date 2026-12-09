@@ -1,0 +1,23 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * userland/0.1/include/user_thread.h — 0.1 世代线程创建用户侧 shim 声明
+ *
+ * 为什么单开一个头而不是改 userland/0.0/include/user_runtime.h：
+ *   0.0 的 runtime/ABI 层按世代纪律「一个字节都不改」，thread_spawn（nr
+ *   0x1020）只属于 0.1。
+ *
+ * ABI 结构 / 调用号 / class 编码 / 打开标志全部来自内核契约头
+ * abi/usercall_abi.h（构建时 -I<repo>/src/include），这里不手抄数值。
+ * 结构体布局与 reserved 必须按 ABI 头为准，本次内核侧并行实现。
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include "user_runtime.h"        // 复用 user_runtime.h 里的 ABI 头包含
+
+/* sparrow_thread_spawn（class 1 SHADOW，nr 0x1020）：
+ *   ctx  = 指向用户态 const struct sparrow_thread_ctx（内核只读拷贝）；
+ *   flags= 0（本轮不依赖 DETACHED；跨进程 join 仍待 futex）。
+ * 返回：新线程 tid（>0）/ -errno（内核尚未落地时可能是 -ENOSYS）。
+ * 入口 rflags 恒为 0x202；rsp/rip 必须落在已映射的用户区。 */
+extern "C" long user_thread_spawn(const struct sparrow_thread_ctx* ctx,
+                                   unsigned long flags);

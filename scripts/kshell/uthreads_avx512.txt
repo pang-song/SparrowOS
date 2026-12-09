@@ -1,0 +1,29 @@
+# uthreads_avx512.txt —— M-7T：7 线程 AVX-512 GEMM 压测（LpVice 实机 / SpDB）
+#
+# 被测程序 /tests/uthreads_avx512（userland/0.1/apps/uthreads_avx512）：
+#   · 主线程 spawn 6 个 worker，自己再作为第 7 条流，共 7 条；
+#   · 每条流各自 mmap 用户栈 + A/B/C 工作区，跑 12 秒 128³ fp64 AVX-512 GEMM；
+#   · 每秒 write(1) 一条 "[t=<id>] sec=<n> checksum=0x........"，最后 "[t=<id>] done"；
+#   · 每条流独立 exit(60)，最后一条退出时 process 才 zombie。
+#
+# 依赖（缺一不可，否则本脚本无法判绿）：
+#   1) 内核 thread_spawn（nr 0x1020，class 1 SHADOW）与 thread 级 exit(60) 已落地；
+#   2) 机器原生 AVX-512（LpVice i5-1135G7，XCR0=0xE7）。
+#      TCG / 老 KVM 的 XCR0 只到 0x7，执行 zmm 会 #UD —— 本脚本不在那种环境验收。
+#
+# 判绿：
+#   · 串口出现 7 组、每组 12 条 "[t=N] sec=..."（N=0..6），以及 7 条 "[t=N] done"；
+#   · "[uexec] tid=... state=zombie exit=60" 与 "[uexec] reaped ... exit=60"；
+#   · uexec stat stdout:writes = 7*13 = 91（每流 12 进度 + 1 done）；
+#   · 全程无 PANIC。
+#
+# 时间预算：每流 12 秒 + spawn 开销；uexec timeout_us 给 25 s 余量（硬上限，
+# 进程提前全退就立刻收尸，不会等满）。
+#
+# 语法限制（SCRIPT 前端，Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §4.1）：
+# 一行一条命令、行首 '#' 整行注释；不支持变量/分支/引号/续行/行尾注释。
+#
+# 先取证 FPU 环境（xcr0 / 每核 XGETBV / TS），跑完再查一次 lazy alloc。
+fpu
+uexec /tests/uthreads_avx512 25000000
+fpu

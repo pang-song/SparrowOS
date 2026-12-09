@@ -63,7 +63,8 @@ target_include_directories(ul_${GEN_TAG}_flags INTERFACE
 # 0.1 自己新增的 syscall shim（arch_prctl）放在 runtime/ 下，只进 0.1。
 add_library(ul_${GEN_TAG}_runtime OBJECT
     ${UL_00_DIR}/runtime/runtime.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp)
 target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 
 # 产物固定落 <gen>/build/（与 0.0 同构）。
@@ -134,6 +135,7 @@ target_compile_options(ul_${GEN_TAG}_avx512_flags INTERFACE
     >)
 target_include_directories(ul_${GEN_TAG}_avx512_flags INTERFACE
     ${UL_00_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${SPARROW_REPO_ROOT}/src/include)
 
 function(ul01_app_avx512 name src)
@@ -157,3 +159,10 @@ function(ul01_app_avx512 name src)
 endfunction()
 
 ul01_app_avx512(ufpu_stress apps/ufpu_stress/ufpu_stress.cpp)
+
+# M-7T（2026-12-10）：7 线程 AVX-512 GEMM 压测，LpVice 实机 + SpDB。
+#   · 依赖内核 thread_spawn（nr 0x1020，class 1 SHADOW）与 thread 级 exit(60)；
+#     内核未落地时 spawn 返回 -ENOSYS，程序按退出码 3 收场（构建不受影响）。
+#   · 沿用 ul01_app_avx512：本 target 单独开 -mavx512f/-mavx512dq/-mavx512vl，
+#     这是对 0.1 公共 -mno-avx512f 的显式例外（理由见 target 头注与源文件头注）。
+ul01_app_avx512(uthreads_avx512 apps/uthreads_avx512/main.cpp)

@@ -271,6 +271,14 @@
     {
       "dest_path": "/scripts/console_ring_0_1_block.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1_block.txt"
+    },
+    {
+      "dest_path": "/tests/uthreads_avx512",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx512"
+    },
+    {
+      "dest_path": "/scripts/uthreads_avx512.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_avx512.txt"
     }
   ]
 }
