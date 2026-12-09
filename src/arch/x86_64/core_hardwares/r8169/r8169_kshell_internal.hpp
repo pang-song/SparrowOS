@@ -45,14 +45,6 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out);
 /// `r8169 tx job` —— 只读快照（作业日志由 `tx burst` 自己带回）。
 KURD_t do_tx_job(exec_log_slice& out);
 
-/// `r8169 rx_d1 <limit> <len> <tester_mac> [window_ms]` —— D1：ISR 收帧 →
-/// SpDB 槽环 → 睡眠轮询消费者 + seq 位图。
-KURD_t do_rx_d1(const line_t& line, exec_log_slice& out);
-
-/// `r8169 rx_d2 <limit> <len> <tester_mac> [window_ms]` —— D2：同一套环与位图，
-/// 消费者阻塞在槽环上、由 ISR 唤醒（`block_if_equal_slot` 单槽语义）。
-KURD_t do_rx_d2(const line_t& line, exec_log_slice& out);
-
 /// `r8169 rx_slot` —— 槽环实时快照（armed/head/tail/enq/drop/waits/irqs）。
 KURD_t do_rx_slot(exec_log_slice& out);
 
