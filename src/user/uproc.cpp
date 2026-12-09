@@ -32,6 +32,7 @@ const char* errno_name(uint16_t reason)
     case ENOMEM:  return "ENOMEM";
     case EBUSY:   return "EBUSY";
     case EINVAL:  return "EINVAL";
+    case EFAULT:  return "EFAULT";
     default:      return "E?";
     }
 }

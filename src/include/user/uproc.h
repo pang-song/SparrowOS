@@ -23,6 +23,7 @@ constexpr uint16_t ENOEXEC = 8;
 constexpr uint16_t ENOMEM  = 12;
 constexpr uint16_t EBUSY   = 16;
 constexpr uint16_t EINVAL  = 22;
+constexpr uint16_t EFAULT  = 14;
 
 /* 本模块自用事件码（与 reason 组成可检索的 KURD） */
 namespace ev {
@@ -33,6 +34,7 @@ constexpr uint8_t PROCESS = 4;
 constexpr uint8_t VMA     = 5;
 constexpr uint8_t STACK   = 6;
 constexpr uint8_t LAUNCH  = 7;
+constexpr uint8_t COPY    = 8;   // user_mem：安全读写用户内存
 }  // namespace ev
 
 KURD_t mk(uint16_t result, uint16_t reason, uint8_t ev, uint8_t level);
