@@ -1,7 +1,7 @@
 # 0.1 TLS：arch_prctl 与逐 task FS/GS base（草案）
 
-> 草案 — 2026-12-09。**不是契约。** 已过编译 + KVM 实测（A/B/C 三档 + 负例），
-> TCG / 裸机未跑、未冷却，设计方一句话即可覆盖。
+> 草案 — 2026-12-09。**不是契约。** 已过编译 + TCG / KVM / LpVice 实机三组实测
+> （A/B/C 三档 + 负例），未冷却，设计方一句话即可覆盖。
 > 决策上下文进 git log，本文件只写「查到了什么、准备怎么做」。
 >
 > 上位文档：
@@ -196,6 +196,17 @@ FS 没有 `swapgs`，内核态 `IA32_FS_BASE` 就是用户的，直接读写。
    实测 `%gs:0` 正常。`mov gs, ax` 是否按隐藏描述符改 GS base 未实测，
    不在本实验里冒险（见 `tls_experiment.h` 头注）。
 
+**三组环境（TCG / KVM / LpVice 实机）结论一致：**
+
+| 环境 | A(0x00) exit | B(0x23) exit | C(0x10) exit | N1 |
+|---|---|---|---|---|
+| QEMU/TCG `-cpu max` | 128 | 132 | 128（被清 0） | vec=14 err=0x4 addr=0 |
+| QEMU/KVM `-cpu host` 4 vCPU | 128 | 132 | 128（被清 0） | 同上 |
+| LpVice 实机（i5-1135G7，8 线程） | 128 | 132 | 128（被清 0） | 同上 |
+| CR4.FSGSBASE（三组） | 0（`0x3706e8`） | 同 | 同 | — |
+
+实机原始日志见 `real_mechain_test/logs/20261209_lpvice_tls_fsgs/`。
+
 ### 4.4 选择子装载位置（无论选 0 还是 0x23）
 
 - 修改 `runtime_processor_regist.asm`：`mov fs, ax` 的 ax 改由调用方给；
@@ -366,8 +377,8 @@ host 无 FRED）**未实测**，属待验证代码。
 
 每笔必须可编译；2、3、4 每笔后在 TCG 上跑对应脚本。
 纯选择子实验可以先在实验分支做，结论回填本文再入主线。
-> 本轮（2026-12-09）1–4、6、7 已落地，并在 **KVM** 上跑了 A/B/C 三档 + 负例；
-> TCG 与裸机尚未跑（§10 只勾 KVM 列）。
+> 本轮（2026-12-09）1–4、6、7 已落地，并在 **TCG / KVM / LpVice 实机**三组
+> 各跑了 A/B/C 三档 + 负例（§4.3 / §10）。
 
 ---
 
@@ -375,18 +386,19 @@ host 无 FRED）**未实测**，属待验证代码。
 
 | 项 | TCG | KVM | 裸机 | 判据 |
 |---|---|---|---|---|
-| `SET_FS` + `%fs:0` 读写 | — | ✅ | — | exit=128/132/130（自报选择子）；跨 syscall/sleep 值不变 |
-| `SET_GS` + `%gs:0` 读写 | — | ✅ | — | 同上（走 KERNEL_GS_BASE） |
-| `GET_FS/GET_GS` | — | ✅ | — | 读回等于写入（GET 前后各一次，含 sleep 后） |
-| 跨 `nanosleep` 迁移 | — | ✅ | — | 4 轮 5 ms；值不变（切出读活值） |
-| 无 arch_prctl 负例 | — | ✅ | — | `kind=fault vec=14 addr=0`，不是 PANIC |
+| `SET_FS` + `%fs:0` 读写 | ✅ | ✅ | ✅ | exit=128/132（C 也是 128，选择子被 iret 清 0）；跨 syscall/sleep 值不变 |
+| `SET_GS` + `%gs:0` 读写 | ✅ | ✅ | ✅ | 同上（走 KERNEL_GS_BASE） |
+| `GET_FS/GET_GS` | ✅ | ✅ | ✅ | 读回等于写入（GET 前后各一次，含 sleep 后） |
+| 跨 `nanosleep` 迁移 | ✅ | ✅ | ✅ | 4 轮 5 ms；值不变（切出读活值） |
+| 无 arch_prctl 负例 | ✅ | ✅ | ✅ | `kind=fault vec=14 addr=0`，不是 PANIC |
 | `WRFSBASE`（若开 FSGSBASE） | — | — | — | 未开 CR4.FSGSBASE，本轮不做 |
-| AP 一致性 | — | ⚠️ | — | 选择子为编译期常量、全核同源；但**未逐核取样** |
+| AP 一致性 | ⚠️ | ⚠️ | ⚠️ | 选择子为编译期常量、全核同源；实机任务落到 cpu=0/3/7 均通过，但**未逐核取样** |
 | musl 静态 `hello` | — | — | — | 需 `write`+`exit_group`，本轮未做 |
 
 > 选择子实验（§4.2/§4.3）的原始数据进 `real_mechain_test`；本仓只记结论。
-> 判据锚点仍是串口 `##KSH_READY##` + 脚本终局（宪法 §8）：本轮三档均
-> `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`。
+> 判据锚点：TCG/KVM 用串口 `##KSH_READY##` + 脚本终局（宪法 §8）；
+> 实机无串口，用 SCRIPT 收尾的 `log flush` 落盘日志（三档均
+> `status=OK` 等价证据：`utls_sel exit` + `log flush: ok state=READY`）。
 
 ---
 
@@ -422,22 +434,42 @@ host 无 FRED）**未实测**，属待验证代码。
 
 ---
 
-## 14. 复现命令（KVM，SCRIPT 前端）
+## 14. 复现命令（三组环境）
 
 ```sh
 # 变体切换：改 src/include/arch/x86_64/abi/tls_experiment.h 的
 #           SPARROW_TLS_EXPERIMENT_FS_SELECTOR（0x00 / 0x23 / 0x10）后重建
-OUT=/tmp/tls-kvm
+OUT=/tmp/tls
 scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json" \
     --out-dir "$OUT"
+
+# TCG
+INITRAMFS="$OUT/initramfs.img" INIT_ELF="$OUT/init.elf" \
+  Tools/kshell-ci/run-script.sh --mode tcg \
+    --script /scripts/tls_fs_gs_0_1.txt --finish NONE --tag tls-tcg
+
+# KVM
 INITRAMFS="$OUT/initramfs.img" INIT_ELF="$OUT/init.elf" \
   Tools/kshell-ci/run-script.sh --mode kvm \
-    --script /scripts/tls_fs_gs_0_1.txt --finish NONE --tag tls
-# 判绿：##SCRIPT_DONE## status=OK failed=0
-# 读数：utls_sel 的 exit（128=A / 132=B；C(0x10) 也是 128，因为 0x10 被
-#       iret 回 CPL3 时清成 NULL，用户态读到 0）；
-#       utls_nofs 必须 kind=fault vec=14 addr=0，且无 exit=7、无 PANIC
+    --script /scripts/tls_fs_gs_0_1.txt --finish NONE --tag tls-kvm
 ```
+
+实机（LpVice，机器 profile 管线，日志走 RavenFS kernel 卷）：
+
+```sh
+cd ../real_mechain_test
+scripts/build_sparrow_image.sh lpvice --set kshell.script.path=/scripts/tls_fs_gs_0_1.txt
+scripts/deploy_sparrow_esp.sh lpvice --apply
+ssh agent_admin@192.168.50.2 'sudo efibootmgr --bootnext 0001'
+ssh agent_admin@192.168.50.2 'sudo systemctl reboot'
+# 机器自动复位回 Linux 后，取最新一份 TLS 日志：
+ssh agent_admin@192.168.50.2 \
+  'L=$(sudo grep -l tls_fs_gs_0_1 /rfs-kernel/sparrowOS_logs/kshell_log_*.txt | xargs ls -t | head -1); sudo cat "$L"'
+# 读数：utls_sel exit（128=A/C、132=B）；utls_nofs kind=fault vec=14 addr=0
+```
+
+判绿：TCG/KVM 看 `##SCRIPT_DONE## status=OK failed=0`；
+实机看 `log flush: ok state=READY` 且日志里有上面的 exit/fault 行。
 
 ---
 
