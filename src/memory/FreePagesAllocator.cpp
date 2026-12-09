@@ -135,12 +135,10 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
     // 不再单独记账。候选集只收 order >= min_bcb_order 的桶。
 
     init_printk("[FPA::Init] intervals (from page_frame_state_mgr): %lu", (unsigned long)iv_count);
-    uint64_t total_interval_pages = 0;
     for (uint64_t i = 0; i < iv_count; ++i) {
         const auto& iv = ivs[i];
         const phyaddr_t seg_base = iv.base;
         const uint64_t  seg_size = iv.numof4kbpgs << 12;
-        total_interval_pages += iv.numof4kbpgs;
         init_printk("  iv[%lu] base=0x%lx size=0x%lx end=0x%lx",
                     (unsigned long)i, (unsigned long)seg_base,
                     (unsigned long)seg_size, (unsigned long)(seg_base + seg_size));
@@ -181,28 +179,6 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
         }
     }
     delete[] ivs;
-
-    // ── 位图池：Init 自取（不再由 init.elf 预分配穿越）──
-    // 预算 3bit × 区间总页；BCB 全布局只需 2bit/页，故 1.5× 余量。
-    // 必须在 BCB 构造之前 early_alloc（state_set 写账本），构造时逐页查账本
-    // 才会把池页写成"非空闲"叶子——否则同一片物理页会被重复分配。
-    const uint64_t bitmap_pool_bytes =
-        ((((total_interval_pages * 3) + 7) >> 3) + 0xFFF) & ~0xFFFULL;
-    if (bitmap_pool_bytes == 0) {
-        return fatal;
-    }
-    const phyaddr_t bitmap_pool_pa = page_frame_state_mgr::early_alloc(
-        bitmap_pool_bytes >> 12, 12, page_state_t::kernel_persisit);
-    if (bitmap_pool_pa == 0) {
-        init_printk("[FPA::Init] bitmap pool OOM (%lu bytes)",
-                    (unsigned long)bitmap_pool_bytes);
-        return fatal;
-    }
-    const uint64_t bitmap_pool_base = PHYACC_VA(bitmap_pool_pa);
-    const uint64_t bitmap_pool_size = bitmap_pool_bytes;
-    init_printk("[FPA::Init] bitmap pool: pa=0x%lx va=0x%lx size=0x%lx",
-                (unsigned long)bitmap_pool_pa, (unsigned long)bitmap_pool_base,
-                (unsigned long)bitmap_pool_size);
 
     const uint64_t candidate_count = g_bcb_candidate->size();
     if (candidate_count == 0) {
@@ -282,6 +258,31 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
         }
         sorted_plan[j] = key;
     }
+
+    // ── 位图池：Init 自取（不再由 init.elf 预分配穿越）──
+    // V5 全布局 = 2·2^N bits / 2^N 页 = 精确 2bit/页（BCB v2 曾上调到 3bit/页，
+    // V5 回到 2bit/页）。按最终 plan 精确求和，外加每个 BCB 区 8B 对齐的零头。
+    // 必须先于 BCB 构造 early_alloc：构造时逐页查账本，池页才会是非空闲叶子。
+    uint64_t bitmap_pool_bytes = 0;
+    for (uint64_t i = 0; i < sorted_count; ++i) {
+        const uint64_t region = (((2ull << sorted_plan[i].order) >> 3) + 7) & ~7ULL;
+        bitmap_pool_bytes += region;
+    }
+    const uint64_t bitmap_pool_pages =
+        ((bitmap_pool_bytes + 0xFFF) & ~0xFFFULL) >> 12;
+    const phyaddr_t bitmap_pool_pa = page_frame_state_mgr::early_alloc(
+        bitmap_pool_pages, 12, page_state_t::kernel_persisit);
+    if (bitmap_pool_pa == 0) {
+        delete[] sorted_plan;
+        init_printk("[FPA::Init] bitmap pool OOM (%lu bytes)",
+                    (unsigned long)bitmap_pool_bytes);
+        return fatal;
+    }
+    const uint64_t bitmap_pool_base = PHYACC_VA(bitmap_pool_pa);
+    const uint64_t bitmap_pool_size = bitmap_pool_bytes;
+    init_printk("[FPA::Init] bitmap pool: pa=0x%lx va=0x%lx size=0x%lx (2bit/page)",
+                (unsigned long)bitmap_pool_pa, (unsigned long)bitmap_pool_base,
+                (unsigned long)bitmap_pool_size);
 
     // BCB 对象存储：同样由 Init 自取物理页（早分配先于构造，账本会把这批页
     // 标成非空闲；若落在某 BCB 管理区间内，构造函数逐页查账本自然写成 0 叶子）。

@@ -20,32 +20,29 @@ init.elf 是一个**临时测量员**。其生命周期只有三个阶段：
 
 ## 2. 什么必须由 init.elf 做？
 
-### 2.1 MEM_MAP + FPA_bitmaps：分配器自举的双胞胎
+### 2.1 MEM_MAP：唯一必须穿越的分配器账本
 
 | 字段 | 内容 | 谁分配 | 大小依据 |
 |------|------|--------|---------|
 | MEM_MAP (`pages_arr`) | 每物理页 1 字节 `page_state_t` | `page_allocator` 在 Phase 2 内部建立，Phase 4.5 `relinquish_mem_map()` 转交内核 | `dram_free_page_count × 1B` |
-| FPA_bitmaps (`FPA_bitmaps`) | 所有 BCB 的位图池（3bit/页） | init.elf Phase 3b `probe_keep` | `dram_page_count × 3/8 B` |
 
-**为什么不能 kernel.elf 自己分配？**
+FPA 位图池与 BCB 对象存储**不再由 init.elf 分配**：kernel 的
+`FreePagesAllocator::Init` 经 `page_frame_state_mgr::early_alloc` 自取物理页
+（`kernel_persisit`），再经主窗口 `PHYACC_VA` 访问。位图预算为 V5 全布局的
+精确 2bit/页（BCB 3bit 树时代的上调已作废）。
 
-kernel.elf 内部的 FreePagesAllocator（BCB）需要位图才能运行。BCB 不知道自己的位图在哪里。这是一个**硬鸡生蛋问题**：
+**为什么 kernel.elf 现在能自己分配？**
 
-- "请分配位图给我" → "好，位图大小是 X"
-- → "好，给我一个空闲物理地址来放位图"
-- → "我需要分配器才能判断哪些物理地址是空闲的"
+BCB 仍然需要位图才能运行，但自举不再依赖 BCB 自身：`page_frame_state_mgr`
+先收养 init 穿越的 `page[]` 账本 + free_segs 描述符，在 FPA 构造之前就提供了
+`early_alloc`。于是"给我空闲物理页"由账本回答，而不是由尚未启动的 BCB 回答：
 
-唯一的解法是让**一个已经能分配的东西**来分配位图。这个"已经能分配的东西"不能是 kernel.elf 自身，因为 kernel.elf 的 allocator 正是需要位图才能启动的那个。
+- `pages_arr` 账本（init 建好、kernel 收养）→ `page_frame_state_mgr::early_alloc`
+  → 位图池 / BCB 存储 → 再构造 BCB。
 
-init.elf 的 `page_allocator` 能分配，是因为它之上还有 `basic_allocator`（单链表线性分配器），而 `basic_allocator` 之上还有 UEFI memory map。这是三层分配器栈：
-
-```
-UEFI MemDesc → basic_allocator(单链表) → page_allocator(page[]两区) → kernel.elf BCB
-```
-
-每一层只依赖上一层，不依赖自身。
-
-更微妙的问题是**难以挪动性**。即使 kernel.elf 绕过循环依赖硬分配了位图，那几页也会被钉在分配当时的位置——可能与 PT_LOAD 段的加载地址交错、可能落在低 1MB 碎片区、可能紧挨着 GCC 生成的不可移动数据。init.elf 在 Phase 3b 分配时，整个物理地址空间除了自身 16MB 映像和 wait 中的 kernel.elf 文件之外几乎全空，`probe_keep` 能从最干净的位置切出连续保持端。
+真正无法自举的只剩账本本身，所以 init.elf 只需要穿越 `pages_arr` 一个资产。
+代价是池页现在落在某个 BCB 管理区间内部，构造函数逐页查账本会把它们写成
+非空闲叶子——少几页可整块合并的空间，但不会重复分配。
 
 这就是"临时可死"的独特优势：init.elf **不在物理内存中留长驻足迹**，所以不在乎自己的数据被放到哪个角落。
 
@@ -165,14 +162,14 @@ init.elf 对 `BootInfoHeader.logical_processor_count` 是完全信任的。这�
 | FIRST_HEAP / 位图 | 固定大小固定用途，直接放 kernel.elf **BSS**，不走信息包通道 | kernel.elf BSS |
 | BSP_INIT_STACK | 入口栈统一为 GS slot 0，所有 CPU 走同一结构 | GS 复合体 |
 | UP_KSPACE_PDPT | 高半唯一 PDPT 地址可通过 **kBSS 的程序头表解析** 间接获得——init.elf 加载后程序头表 `p_paddr` 被覆写为实际物理地址，本身已构成加载日志 | 程序头表自省 |
-| FIRST_BCB_BITMAP | 静态固定大小 → 按 `dram_pages_count` **动态**计算的 `FPA_bitmaps` | `header.FPA_bitmaps` |
+| FIRST_BCB_BITMAP | 静态固定大小 → 由 kernel `FreePagesAllocator::Init` 经 `page_frame_state_mgr::early_alloc` 自取（2bit/页） | kernel 页账本 |
 
 ### 4.3 四个升格者
 
 | 字段 | 升格形态 | 架构使命 |
 |------|---------|---------|
 | `pages_arr` (0x1007) | header 一等 vm_interval | 物理内存地形图：每个页框的状态数组。**分配器自举的核心交付件** |
-| `FPA_bitmaps` (0x1008) | header 一等 vm_interval | BCB 位图池。**分配器自举的第二个核心交付件** |
+| `FPA_bitmaps` (原 0x1008) | 已取消：kernel `FreePagesAllocator::Init` 自取 | BCB 位图池不再穿越；预算 2bit/页，池由 `early_alloc` + `PHYACC_VA` 落地 |
 | `log_buffer` (0x1004) | header 一等 vm_interval | 跨 init→kernel 的日志延续。**从开始打 log 就不中断** |
 | `symtable_file` (0x1006) | header 一等 `movable_file_entry_t` | 拿到文件就可用 addr_to_sym。**让第一条可能崩溃可调** |
 
@@ -193,7 +190,7 @@ v1 (fa5cbd8, Mar 11)              v2 (f34f7f3, May 9)              当前 (Jun 3
 0x1003 FIRST_HEAP                 → extra VM arr                     🔴 放 BSS
 0x1004 LOGBUFFER                  → header.log_buffer                🟢 一等字段
 0x1005 FIRST_BCB_BITMAP           🔴 删除                            🔴 消灭
-                                  └→ 0x1008 BCBS_BITMAPS             🟢 header.FPA_bitmaps
+                                  └→ 0x1008 BCBS_BITMAPS             🔴 取消（kernel early_alloc 自取）
 0x1006 KSYMBOLS                   → header.symtable_file             🟢 movable_file_entry_t
                                   └→ 0x1007 MEM_MAP                  🟢 header.pages_arr
 0x2001 UP_KSPACE_PDPT             → extra VM arr                     🔴 程序头表推导
@@ -218,7 +215,7 @@ init_to_kernel_header (≈200B, 4 页 = 16KB, 瞬态端分配):
 │  ├── kIMG_self_window + size    │ kernel.elf 完整文件窗口
 │  ├── kBSS_interval = {}         │ (已废弃，从程序头表自省)
 │  ├── pages_arr (Phase 4.5 填入) │ [2.1] MEM_MAP
-│  ├── FPA_bitmaps                 │ [2.1] FPA_bitmaps
+│  ├── (FPA_bitmaps 已取消)       │ kernel Init 经 early_alloc 自取
 │  ├── log_buffer                  │ [2.2] 日志延续
 │  ├── symtable_file               │ [2.3] 符号表
 │  ├── initramfs_file              │ initramfs 窗口
@@ -248,7 +245,7 @@ init_to_kernel_header (≈200B, 4 页 = 16KB, 瞬态端分配):
 
 | 原则 | 例子 |
 |------|------|
-| **需要分配器才能启动分配器的不可径直接推给 kernel** | MEM_MAP + FPA_bitmaps |
+| **需要分配器才能启动分配器的不可径直接推给 kernel** | MEM_MAP（FPA 位图池改由 kernel 的 `page_frame_state_mgr::early_alloc` 自取） |
 | **测量时点在运行 kernel 之前**不被复用的优先前移 | logical_processor_count → bootloader |
 | **跨阶段必须不中断的记录**由 init 准备 | LOG_BUFFER |
 | **第一条可能出错就能找到原因** | KSYMBOLS |
