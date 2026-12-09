@@ -240,44 +240,6 @@ run_pcie_type0_bars: pcie_type0_bars_test
 
 
 # ────────────────────────────────────────────────────────────────
-# spdb_memdump_host — SpDB 流 04 发送引擎的宿主闭环（假接收端）
-#   被测：../utils/spdb_memdump.cpp —— 与 kernel.elf 同一份源。
-#   run_spdb_memdump       : 干净链路（镜像逐字节 + note 字节数对账）
-#   run_spdb_memdump_drop  : 丢 seq=0 一次，验证重传与幂等写
-#   run_spdb_memdump_storm : 丢 seq=16 八次，验证重传窗口不扩散
-#   run_spdb_memdump_limit : limit 在段中间截断 + 丢最后一个短帧
-#   run_spdb_memdump_stuck : 洞永远补不上，必须判死（ack_timeout）而不是活锁
-#   run_spdb_memdump_neg   : 尺寸协商降级（提议 4000，接收端只能 1500）
-#   run_spdb_memdump_refuse: 接收端拒绝尺寸（l2_payload=0）→ no_space
-# ────────────────────────────────────────────────────────────────
-SPDB_MD_SRCS = ../utils/spdb_memdump.cpp
-spdb_memdump_host: spdb_memdump_host.cpp $(SPDB_MD_SRCS)
-	$(CXX) $(CXXFLAGS) -std=c++23 -I ../include -o $@ $^
-
-run_spdb_memdump: spdb_memdump_host
-	./spdb_memdump_host
-
-run_spdb_memdump_drop: spdb_memdump_host
-	./spdb_memdump_host d
-
-run_spdb_memdump_storm: spdb_memdump_host
-	./spdb_memdump_host s
-
-run_spdb_memdump_limit: spdb_memdump_host
-	./spdb_memdump_host l
-
-run_spdb_memdump_stuck: spdb_memdump_host
-	./spdb_memdump_host x
-
-run_spdb_memdump_neg: spdb_memdump_host
-	./spdb_memdump_host n
-
-run_spdb_memdump_refuse: spdb_memdump_host
-	./spdb_memdump_host r
-
-.PHONY: run_spdb_memdump run_spdb_memdump_drop run_spdb_memdump_storm run_spdb_memdump_limit run_spdb_memdump_stuck run_spdb_memdump_neg run_spdb_memdump_refuse
-
-# ────────────────────────────────────────────────────────────────
 # kpool_bitmap_test — kpool 位图"整段置位/清位"的宿主回归
 #   被测：../memory/kpoolmemmgr_HCBv2.cpp（与 kernel.elf 同一份源，-DTEST_MODE）
 #   历史：batch==64 时 (1ULL<<64) 是 UB，mask 归零，整字被静默跳过 →

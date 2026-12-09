@@ -32,7 +32,7 @@ SUT 侧（kshell `r8169 dump log`）：
 - `tally| ok/er/abt/undrn` → DTCCR 一次 dump 四个字段，`ok` 是自证量；
 - `memdump: t=… burst=… frames=… retx=… seq=… ack=… lag=… cp=…`。
 
-接收端（`spdb_memdump_server`）：
+接收端（memdump 宿主 server，已随模块删除；以下为历史对账口径）：
 
 - `data` **含重复帧**（源码里 dup 也 `++w.data`），`retx` 才是重复数；
 - `nic rx` 是网卡收帧计数（含内核随后丢掉的），`crc` 是坏 FCS；

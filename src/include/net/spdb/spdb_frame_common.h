@@ -4,7 +4,7 @@
 
 // SpDB 公共帧头（EtherType 0x88B5 之后）。单 tester ↔ 单 SUT 的 v1。
 //
-// 语言范围：本头是 **C++ 头**（同 `abi/spdb_memdump.h` 口径：`constexpr` /
+// 语言范围：本头是 **C++ 头**（`constexpr` /
 // `static_assert` / 不做 `struct` 前缀兼容）。将来若有纯 C 消费者，再单独
 // 出一份 C 友好的薄头，不要把本头改成双语言宏汤。
 //

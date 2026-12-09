@@ -15,11 +15,11 @@
 | 1.5 | **dmesg 无缝转储**（暂定） | 正常上下文把 DmesgRingBuffer 自动落盘（kshell 征战 I219 时背后记录全日志） | 依赖 1 的写路径 |
 | 2 | **panic_dump 工程** | 预注册区段表：boot 期用 FS truncate 占位 + 量出 extent 物理区段 → panic 现场按图(sou)索骥轮询裸写，零分配零锁零 FS | 依赖 1（规划器）+ NVMe 轮询写 |
 | 3 | **e1000e QEMU 战役** | 裸机 e1000e 驱动 skeleton(PCIe probe/BAR/MSI-X/TX-RX 环/DMA) + MAC 帧收发(0x88B5) | 可独立并行（走通用 e1000e MAC 路径；I219 专属 bringup 留实体机） |
-| 4 | **物理机 I219 战役** | MTP I219-V18 bringup（reset/PHY/flashless-NVM shadow-RAM）+ 复用 QEMU 环/DMA 逻辑 + SpDB 四流上线 | 依赖 2 + 3；经 LpVice 千兆脐带验证 |
+| 4 | **物理机 I219 战役** | MTP I219-V18 bringup（reset/PHY/flashless-NVM shadow-RAM）+ 复用 QEMU 环/DMA 逻辑 + SpDB 多流上线 | 依赖 2 + 3；经 LpVice 千兆脐带验证 |
 
 ## 关键已定决策
 
-- **SpDB 帧协议不过早设计**（当前仅定基调：MAC 帧 + EtherType 0x88B5 + 流型 01 kshell/02 logcat/03 gdbstub/04 memdump）。
+- **SpDB 帧协议不过早设计**（当前仅定基调：MAC 帧 + EtherType 0x88B5 + 流型 01 kshell/02 logcat/03 gdbstub）。
 - **IOMMU 已关**（`DMAR.cpp`）→ DMA 走 identity/phys，和 NVMe PRP 同款，无 IOVA 映射负担。
 - **panic 跑不了活 FS** → FS 只做 **boot 期区段规划器**；panic 现场按预注册 phys 区段表裸写。
 - **panic dump 的 FS 化**= 占位文件（truncate 定大小）→ 量 extent → 拍平注册表 → panic 按表写。比硬编码 LBA 优雅，且 host 端 RavenFS 工具链现成读回。
@@ -28,9 +28,8 @@
 ## 待定/风险（钉死前不做大动作）
 
 1. **其它核 PT tail_offset 新鲜度**：IPI_HALT 只 cli;hlt，其它核未 `disable_blackbox`，其 struct.tail_offset 可能旧 → 胜者 dump 其它核 PT 前需处理（halt 路径先 disable 或读取时钳位）。
-2. **memdump 占位 = 全量 DRAM 大小**：PSLaptop 32GB，实验盘容量需确认；不足则 v1 截断或零页/空闲页跳过（草案 v2）。
-3. **extent → LBA 换算 + 注册表最小字段格式**（类型/起始 LBA/长度/核号），占位文件可能 direct(连续) 或 extent(多 run)，须按实际 run 记录。
-4. **NVMe 写函数优化**：轮询裸写吃注册表（无 LBA 换算）；MDTS 未存，先定 256KB 块。
+2. **extent → LBA 换算 + 注册表最小字段格式**（类型/起始 LBA/长度/核号），占位文件可能 direct(连续) 或 extent(多 run)，须按实际 run 记录。
+3. **NVMe 写函数优化**：轮询裸写吃注册表（无 LBA 换算）；MDTS 未存，先定 256KB 块。
 
 ## 复用面（内核已有）
 

@@ -9,7 +9,7 @@
 >   §4 arm/disarm、§5 分类与计数、§6 协商协议（R3）、§7 测试线程（R3）、§8 位图（R3）；
 > - `e1000e_rx_d0_draft.md`（D0 实验设计，已收口）；
 > - `Docs/r8169/rx_delivery_draft.md`（RX = 发布/订阅，不是 TX 的 token 模型）；
-> - `Docs/ravenfs/spdb_memdump_draft.md` §2（SpDB 12 B 头形状）。
+> - SpDB 12 B 头形状（本文 §6.3 自包含定义；旧 stream 4 草案已删除）。
 
 ---
 
@@ -394,7 +394,7 @@ e1000e status                 收割作业日志（含 rx_d1 报告、位图摘�
 ### 6.3 控制帧 `rx_req`（暂定，不冻结线上格式）
 
 **载体**：EtherType `0x88B5`、`stream = 5`（stream draft 裁定 10：test-local，不占正式流号）。
-12 B 头形状复用 `Docs/ravenfs/spdb_memdump_draft.md` §2。
+12 B 头形状沿用 SpDB 旧 12 B 头（定义见下；旧 stream 4 草案已删除）。
 
 ```
 hdr (12 B): magic('S') version stream(=5) op(=rx_req) flags(u16) hdr_bytes(u16) session(u32)

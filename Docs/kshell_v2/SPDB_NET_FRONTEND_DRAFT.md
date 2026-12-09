@@ -41,7 +41,7 @@
 3. **subtype = 帧类型，不是行为**；不引入 op。行为写在各子协议里。
 4. **不做 session / run id**：一个 tester、一条未完成命令，严格串行。
    （加密会把它带回来，所以加密是 v2+ 的事。）
-5. **`spdb_memdump.h`（stream 4）与 `spdb-tester` 时代的帧协议作废**：
+5. **stream 4（memdump）与 `spdb-tester` 时代的帧协议作废**：
    前者是地基没打牢就冲高的产物，后者是测试脚手架。
 6. **v1 发现只做单播**：tester MAC 提前配在 `boot.cfg`。
 7. **v1 不做加密**：可信链路假设（直连 / 物理隔离）。
@@ -798,8 +798,8 @@ S0 已把「持续 RX」这件事交给驱动：前端只需要注册 sink，不
    IPC 客户端 `spdb-run`，直接 include 本仓 `spdb_frame_common.h`）。
    该草案自己的 §11 还有若干待拍板项，最终形态以那边为准；
    本草案只约定「帧格式不变、tester 不主动发 hello」。
-4. **memdump 作废的实际动作**：删除 `src/include/abi/spdb_memdump.h` 与
-   宿主 server，还是只标记 deprecated？删除范围需要单独确认。
+4. **（已收口）memdump 作废**：stream 4 的线上头（`src/include/abi/` 下）、
+   发送引擎与宿主 server 已按本裁定整体删除，不再保留 deprecated 标记。
 5. **前端错误可见性**：SPDB_NET 生效时按 §10 不落 kout。工厂失败/握手失败
    这一条「为什么落回 SCREEN」要不要破例打一行到 kout（GOP/串口）？
    不打则现场无痕，打则违反「不落 kout」的口径 —— 需要一个明确取舍。

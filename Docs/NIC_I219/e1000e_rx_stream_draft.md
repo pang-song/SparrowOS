@@ -9,7 +9,7 @@
 > 关联：`e1000e_kernel_lifecycle_scope_draft.md`（phase/ISR inflight）、
 > `e1000e_i219_jumbo_draft.md`（PCH 巨帧 workaround）、
 > `Docs/r8169/rx_delivery_draft.md`（RX 公开/订阅处分，本文在其上落地）、
-> `Docs/ravenfs/spdb_memdump_draft.md`（SpDB 12 B 头形状）。
+> SpDB 12 B 头形状（本文 §6 自包含定义；旧 stream 4 草案已删除）。
 
 ---
 
@@ -318,7 +318,7 @@ v0 约定 tester 不打 tag，但 `vlan_seen` 计数器必须有。
 
 ## 6. 协商协议（test-local）
 
-复用 SpDB 的 12 B 头形状（`spdb_memdump_draft.md` §2），
+沿用 SpDB 旧 12 B 头形状（定义见下；旧 stream 4 草案已删除），
 `stream = 5`，**仅为 test-local 占用**（裁定 10）：不进正式流号表、不改
 `spdb_roadmap`；将来若要转正，另开一版协商。
 全部字段小端。
