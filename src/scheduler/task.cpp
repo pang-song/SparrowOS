@@ -159,11 +159,14 @@ void task::atomic_load()
             idt_style_load(&this->priv_ctx);
         }
     case ctx_choose::u_ctx: {
-        // v0.0.0：用户上下文只加载 GPRs + iret 帧（与内核态同法）。
-        // FPU / FS / GS / DR 一律不碰（0.1 libc 代再解禁）。
+        // 0.1：用户上下文按 CPU 能力选择 IDT/FRED 入口帧（帧已在构建时扁平化）。
         if (this->uctx == nullptr) break;
         shift_addresSpace(this->uctx->as);
-        idt_style_load(&this->uctx->xtd_ctx);
+        if (fred_support_catch_bit) {
+            fred_uctx_load(&this->uctx->xtd_ctx);
+        } else {
+            idt_style_load(&this->uctx->xtd_ctx);
+        }
         break;
     };
     case ctx_choose::vCPU: {
@@ -185,11 +188,14 @@ void task::atomic_load_from(x64_standard_context_v2* ctx)
             idt_style_load(ctx);
         }
     case ctx_choose::u_ctx: {
-        // v0.0.0：只加载 GPRs + iret；CR3 切到用户 AS。
-        // 不写 FS/GS base、不切 FPU —— 用户程序在 0.1 之前禁止使用这些。
+        // 0.1：用户上下文按 CPU 能力选择 IDT/FRED 入口帧。
         if (this->uctx == nullptr) break;
         shift_addresSpace(this->uctx->as);
-        idt_style_load(ctx);
+        if (fred_support_catch_bit) {
+            fred_uctx_load(ctx);
+        } else {
+            idt_style_load(ctx);
+        }
         break;
     };
     case ctx_choose::vCPU: {

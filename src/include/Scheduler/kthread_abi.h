@@ -8,6 +8,7 @@
 struct kthread_creating_package;
 class task;
 struct process;
+struct sparrow_thread_ctx;
 
 struct kthread_creating_package {
     uint64_t func_raw;
@@ -30,6 +31,11 @@ extern "C" {
     // 用户上下文只含 GPRs + iret；FPU / FS / GS / DR 不参与（0.1 起解禁）。
     KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top);
     KURD_t user_task_launch(task* t, uint32_t pid);
+    // 0.1 thread_spawn：把用户 thread_ctx 翻译成入口帧（IDT/FRED 双路径）。
+    // 前置：t->uctx 已分配、t->priv_stack_base 已就绪。两种模式都写
+    // uctx->{fs_base,gs_base}，xsave_area/xsave_size 保持 0（懒分配）。
+    void task_build_user_entry_frame(task* t, const sparrow_thread_ctx* u,
+                                     bool fred_mode);
     uint64_t creat_kthread(kthread_creating_package* p, KURD_t* kurd);
     void kthread_yield();
     uint64_t* get_scheduler_private_stack_top();

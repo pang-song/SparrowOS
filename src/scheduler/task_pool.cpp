@@ -50,6 +50,8 @@ task* task_pool::commit(task& src)
     /* 「取号 + 插入」同一临界区：tid 在对象已经完整构造之后才分配，插入后
      * 才可能被 get_by_tid / ps 看见，消除「先可见、后构造」窗口。 */
     src.tid = g_next_tid.add_ka(1);
+    src.current_event = task::event_type_t::init;
+    src.current_event_start_stamp = ktime::get_microsecond_stamp();
     if (!m_tree.insert(src)) return nullptr;
     return m_tree.find(src);
 }

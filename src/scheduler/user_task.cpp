@@ -19,7 +19,10 @@
 #include "memory/kpoolmemmgr.h"        // ::operator new
 
 #include "abi/os_error_definitions.h"
+#include "abi/usercall_abi.h"                                // sparrow_thread_ctx / INIT rflags
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"   // U_cs_idx / U_ds_ss_idx
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // fred_support_catch_bit
+#include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h" // USER_ABI_ENTER
 
 namespace {
 
@@ -65,11 +68,20 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
     if (u == nullptr) return mkfail(fr::UCTX_ALLOC_FAIL);
 
     __builtin_memset(&u->xtd_ctx, 0, sizeof u->xtd_ctx);
-    u->xtd_ctx.core_ctx.idtctx.iret.rip    = entry;
-    u->xtd_ctx.core_ctx.idtctx.iret.cs     = (uint64_t(U_cs_idx) << 3) | 3;
-    u->xtd_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
-    u->xtd_ctx.core_ctx.idtctx.iret.rsp    = stack_top;
-    u->xtd_ctx.core_ctx.idtctx.iret.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
+    if (fred_support_catch_bit) {
+        /* FRED 路径：eretu 读 fred_complex。CS/SS 仍是 ring3 选择子。 */
+        u->xtd_ctx.core_ctx.fred.rip    = entry;
+        u->xtd_ctx.core_ctx.fred.cs     = (uint64_t(U_cs_idx) << 3) | 3;
+        u->xtd_ctx.core_ctx.fred.rflags = INIT_DEFAULT_RFLAGS;
+        u->xtd_ctx.core_ctx.fred.rsp    = stack_top;
+        u->xtd_ctx.core_ctx.fred.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
+    } else {
+        u->xtd_ctx.core_ctx.idtctx.iret.rip    = entry;
+        u->xtd_ctx.core_ctx.idtctx.iret.cs     = (uint64_t(U_cs_idx) << 3) | 3;
+        u->xtd_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
+        u->xtd_ctx.core_ctx.idtctx.iret.rsp    = stack_top;
+        u->xtd_ctx.core_ctx.idtctx.iret.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
+    }
     u->as = p->as;
     u->proc = p;
     // 0.1 起：FPU/TLS 字段按任务保存；xcr0/cr4 已剪枝为 boot 全局，
@@ -90,6 +102,59 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
     return ok;
 }
 
+/* 0.1 thread_spawn：用户 thread_ctx → 入口帧（IDT / FRED 双路径）。
+ *
+ * 设计依据：spawn_thread_process_draft.md §3.3。
+ *   · 入口 rflags 写死 INIT_DEFAULT_RFLAGS(0x202)，不从结构读；
+ *   · 全部 GPR 按用户给定值落地（支持原子上下文指派 / 协程迁移）；
+ *   · 两种模式都写 uctx->{fs_base,gs_base}；xsave_area 保持 nullptr（#NM 懒分配）。
+ *   · 不在这里做地址合法性校验——调用方（syscall）已校验，非法值到达即内核 bug。
+ */
+void task_build_user_entry_frame(task* t, const sparrow_thread_ctx* u,
+                                 bool fred_mode)
+{
+    if (t == nullptr || t->uctx == nullptr || u == nullptr) return;
+
+    x64_standard_context_v2& f = t->uctx->xtd_ctx;
+    __builtin_memset(&f, 0, sizeof f);
+
+    f.rax = u->rax;
+    f.rbx = u->rbx;
+    f.rcx = u->rcx;
+    f.rdx = u->rdx;
+    f.rsi = u->rsi;
+    f.rdi = u->rdi;
+    f.r8  = u->r8;
+    f.r9  = u->r9;
+    f.r10 = u->r10;
+    f.r11 = u->r11;
+    f.r12 = u->r12;
+    f.r13 = u->r13;
+    f.r14 = u->r14;
+    f.r15 = u->r15;
+    f.rbp = u->rbp;
+
+    if (fred_mode) {
+        f.core_ctx.fred.rip    = u->rip;
+        f.core_ctx.fred.cs     = (uint64_t(U_cs_idx) << 3) | 3;
+        f.core_ctx.fred.rflags = INIT_DEFAULT_RFLAGS;
+        f.core_ctx.fred.rsp    = u->rsp;
+        f.core_ctx.fred.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
+    } else {
+        f.core_ctx.idtctx.num.vec          = x86_softinterrupt_abi::USER_ABI_ENTER;
+        f.core_ctx.idtctx.iret.rip         = u->rip;
+        f.core_ctx.idtctx.iret.cs          = (uint64_t(U_cs_idx) << 3) | 3;
+        f.core_ctx.idtctx.iret.rflags      = INIT_DEFAULT_RFLAGS;
+        f.core_ctx.idtctx.iret.rsp         = u->rsp;
+        f.core_ctx.idtctx.iret.ss          = (uint64_t(U_ds_ss_idx) << 3) | 3;
+    }
+
+    t->uctx->fs_base    = u->fs_base;
+    t->uctx->gs_base    = u->gs_base;
+    t->uctx->xsave_area = nullptr;
+    t->uctx->xsave_size = 0;
+}
+
 KURD_t user_task_launch(task* t, uint32_t pid)
 {
     namespace ev = Scheduler::KTHREADS_EVENTS;
@@ -108,12 +173,22 @@ KURD_t user_task_launch(task* t, uint32_t pid)
     if (t->choose != task::ctx_choose::u_ctx) return mkfail(fr::NOT_USER_CTX);
     if (t->uctx == nullptr) return mkfail(fr::NULL_UCTX);
 
-    const auto& ir = t->uctx->xtd_ctx.core_ctx.idtctx.iret;
-    if ((ir.cs & 0x3) != 0x3) return mkfail(fr::NOT_USER_CTX);
-    if (ir.rip == 0 || ir.rsp == 0 ||
-        is_addr_kernel_address((void*)ir.rip) ||
-        is_addr_kernel_address((void*)ir.rsp) ||
-        (ir.rsp & 0xF) != 0) {
+    uint64_t rip = 0, rsp = 0, cs = 0;
+    if (fred_support_catch_bit) {
+        rip = t->uctx->xtd_ctx.core_ctx.fred.rip;
+        rsp = t->uctx->xtd_ctx.core_ctx.fred.rsp;
+        cs  = t->uctx->xtd_ctx.core_ctx.fred.cs;
+    } else {
+        const auto& ir = t->uctx->xtd_ctx.core_ctx.idtctx.iret;
+        rip = ir.rip;
+        rsp = ir.rsp;
+        cs  = ir.cs;
+    }
+    if ((cs & 0x3) != 0x3) return mkfail(fr::NOT_USER_CTX);
+    if (rip == 0 || rsp == 0 ||
+        is_addr_kernel_address((void*)rip) ||
+        is_addr_kernel_address((void*)rsp) ||
+        (rsp & 0xF) != 0) {
         return mkfail(fr::TARGET_NOT_USER_ADDR);
     }
 

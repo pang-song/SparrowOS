@@ -29,6 +29,7 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"          // read_gs_u64
 #include "Scheduler/task.h"                   // task / u_ctx_t / task_lock
+#include "Scheduler/task_pool.h"              // 两阶段提交（thread_spawn）
 #include "Scheduler/kthread_abi.h"            // user_task_sleep_hres（class-2 睡眠）
 #include "Scheduler/process.h"                // process PCB
 #include "Scheduler/out_ring.h"               // 每进程 stdout/stderr 环（write）
@@ -38,10 +39,13 @@
 #include "ktime.h"                            // 睡眠日志时间戳（只读）
 #include "user/user_obs.h"                    // 每任务 syscall 观测账本
 #include "user/user_mem.h"                    // ARCH_GET_* 写用户指针（0.1）
+#include "memory/all_pages_arr.h"             // stack_alloc（每线程内核栈）
 #include "arch/x86_64/abi/msr_offsets_definitions.h"  // IA32_FS_BASE / KERNEL_GS_BASE
 #include "arch/x86_64/cpuid_intel.h"          // rdmsr / wrmsr_func
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"  // K_cs_idx / K_ds_ss_idx
 #include "Scheduler/scheduler_types.h"        // INIT_DEFAULT_RFLAGS
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // fred_support_catch_bit
+#include "util/OS_utils.h"                    // format_num_to_buffer（线程命名）
 
 /* priv shadow 的 asm 降落地（arch/x86_64/Interrupts/user_syscall_shadow_entry.asm）。 */
 extern "C" char user_syscall_shadow_entry;
@@ -1107,6 +1111,206 @@ int64_t do_write(process* p, x64_standard_context_v2* frame)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
+ * thread_spawn — nr 0x1020 / class 1 SHADOW（0.1 真内核多线程，WP2）
+ *
+ * 参数：rdi = const struct sparrow_thread_ctx*（用户指针），rsi = flags。
+ * 返回：新线程 tid（>0）/ -errno。
+ *
+ * 原子创建、失败零残留：
+ *   · 先把 thread_ctx 拷进内核、校验地址（canonical + 低半区 + rip/rsp 非 0；
+ *     不在 syscall 里 walk 页表，首访留给 #PF）；
+ *   · 每线程资源：uctx + 独立内核栈；AS/VM/镜像/输出环共享，AS 引用 +1；
+ *   · task 离线构造完成后由 task_pool::commit 在池写锁内「取号 + 插入」，
+ *     随后挂进 process->threads，最后 set_ready + 入 CPU0 就绪队列；
+ *   · 任一步失败：摘链、减 thread_count、put AS 引用、还内核栈、删 uctx、
+ *     从池里摘节点，对外只看到一个 errno。
+ *
+ * FPU：xsave_area 保持 nullptr（首条 FPU 指令 #NM 懒分配，见 fpu_switch）。
+ * clear_child_tid：只记录，退出时写 0（T1 不做 futex 唤醒）。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+/* 用户地址只能是 4 级分页低半区（bit47=0）。与 arch_prctl 的
+ * is_user_low_addr 同口径；rip/rsp 另要求非 0。 */
+inline bool thread_ctx_user_addr(uint64_t v)
+{
+    return (v >> 47) == 0;
+}
+
+int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
+{
+    (void)cur;
+    const uint64_t ctx_uva = frame->rdi;
+    const uint64_t flags   = frame->rsi;
+
+    if (p == nullptr || p->as == nullptr) {
+        pr_err("[usys] thread_spawn: process has no as\n");
+        return -EINVAL_V;
+    }
+
+    sparrow_thread_ctx sc;
+    KURD_t ck = user_mem::read_span(p, ctx_uva, &sc, sizeof sc);
+    if (error_kurd(ck)) {
+        pr_warn("[usys] thread_spawn: read thread_ctx @0x%llx -> EFAULT\n",
+                (unsigned long long)ctx_uva);
+        return -EFAULT_V;
+    }
+
+    /* flags / reserved：v1 只认 SPAWN_DETACHED。 */
+    const uint64_t known_flags = SPARROW_SPAWN_DETACHED;
+    if ((flags & ~known_flags) != 0 ||
+        (sc.flags & ~(uint32_t)known_flags) != 0 ||
+        sc.reserved != 0) {
+        pr_warn("[usys] thread_spawn: bad flags=0x%llx/0x%x reserved=0x%x -> EINVAL\n",
+                (unsigned long long)flags, (unsigned)sc.flags,
+                (unsigned)sc.reserved);
+        return -EINVAL_V;
+    }
+
+    if (sc.rip == 0 || sc.rsp == 0 ||
+        !thread_ctx_user_addr(sc.rip) || !thread_ctx_user_addr(sc.rsp) ||
+        (sc.fs_base != 0 && !thread_ctx_user_addr(sc.fs_base)) ||
+        (sc.gs_base != 0 && !thread_ctx_user_addr(sc.gs_base)) ||
+        (sc.clear_child_tid != 0 && !thread_ctx_user_addr(sc.clear_child_tid))) {
+        pr_warn("[usys] thread_spawn: bad ctx rip=0x%llx rsp=0x%llx "
+                "fs=0x%llx gs=0x%llx cctid=0x%llx -> EINVAL\n",
+                (unsigned long long)sc.rip, (unsigned long long)sc.rsp,
+                (unsigned long long)sc.fs_base, (unsigned long long)sc.gs_base,
+                (unsigned long long)sc.clear_child_tid);
+        return -EINVAL_V;
+    }
+
+    /* 进程已宣布 zombie（最后一个线程刚退出）时不允许再拉新线程。 */
+    {
+        bool proc_zombie = false;
+        {
+            spinlock_interrupt_about_guard g(p->threads_lock);
+            proc_zombie = p->zombie;
+        }
+        if (proc_zombie) return -EINVAL_V;
+    }
+
+    u_ctx_t* u = new u_ctx_t{};
+    if (u == nullptr) {
+        pr_err("[usys] thread_spawn: uctx alloc failed -> ENOMEM\n");
+        return -ENOMEM_V;
+    }
+
+    KURD_t sk{};
+    vaddr_t stack = stack_alloc(&sk, DEFAULT_PRIVSTACK_PGS_COUNT,
+                                "uthread_priv_stack");
+    if (stack == 0 || error_kurd(sk)) {
+        pr_err("[usys] thread_spawn: priv stack alloc failed -> ENOMEM\n");
+        delete u;
+        return -ENOMEM_V;
+    }
+
+    /* 离线构造完整 task（tid 由 commit 在池锁内分配）。 */
+    task tmp;
+    char namebuf[40];
+    {
+        const char prefix[] = "uthread:";
+        uint32_t n = 0;
+        for (uint32_t i = 0; prefix[i] != '\0' && n + 1 < sizeof(namebuf); ++i)
+            namebuf[n++] = prefix[i];
+        n += (uint32_t)format_num_to_buffer(namebuf + n, p->pid,
+                                            num_format_t::u64,
+                                            numer_system_select::DEC);
+        namebuf[n] = '\0';
+    }
+    tmp.name              = task::name_deep_copy(namebuf);
+    tmp.priv_stack_base   = stack;
+    tmp.priv_stack_pages  = DEFAULT_PRIVSTACK_PGS_COUNT;
+    tmp.uctx              = u;
+    tmp.choose            = task::ctx_choose::u_ctx;
+    tmp.clear_child_tid   = sc.clear_child_tid;
+    tmp.exit_status       = 0;
+
+    u->as           = p->as;
+    u->proc         = p;
+    u->fs_base      = sc.fs_base;
+    u->gs_base      = sc.gs_base;
+    u->xsave_area   = nullptr;
+    u->xsave_size   = 0;
+    u->as_ref_held  = false;   // 挂链成功后才置 true 并 add_ref
+
+    task_build_user_entry_frame(&tmp, &sc, fred_support_catch_bit);
+
+    task* t = task_pool::commit(tmp);
+    if (t == nullptr) {
+        pr_err("[usys] thread_spawn: task_pool commit failed -> ENOMEM\n");
+        /* tmp 析构负责 name；栈与 uctx 归我们。 */
+        KURD_t vk{};
+        (void)__wrapped_pgs_vfree(reinterpret_cast<void*>(stack),
+                                  DEFAULT_PRIVSTACK_PGS_COUNT);
+        (void)vk;
+        delete u;
+        return -ENOMEM_V;
+    }
+    tmp.name = nullptr;    // 名字所有权已转给池节点
+    const uint64_t tid = t->get_tid();
+
+    /* 挂进进程线程集合 + 持一份 AS 引用（同一临界区，防与 do_thread_exit
+     * 的 thread_count 归零判定交错）。 */
+    bool linked = false;
+    {
+        spinlock_interrupt_about_guard g(p->threads_lock);
+        if (!p->zombie) {
+            p->as->add_ref();
+            u->as_ref_held = true;
+            t->next_thread = p->threads;
+            p->threads = t;
+            __atomic_add_fetch(&p->thread_count, 1u, __ATOMIC_ACQ_REL);
+            linked = true;
+        }
+    }
+    if (!linked) {
+        KURD_t rk = task_pool::release(tid);
+        (void)rk;
+        KURD_t vk{};
+        (void)__wrapped_pgs_vfree(reinterpret_cast<void*>(stack),
+                                  DEFAULT_PRIVSTACK_PGS_COUNT);
+        (void)vk;
+        delete u;
+        return -EINVAL_V;
+    }
+
+    KURD_t lk = user_task_launch(t, 0);   // 默认 CPU0，affinity 0 = 无约束
+    if (error_kurd(lk)) {
+        pr_err("[usys] thread_spawn: launch failed raw=0x%llx -> ENOMEM\n",
+               (unsigned long long)kurd_get_raw(lk));
+        /* 全量回滚：摘链 → 减计数 → 还 AS 引用 → 还栈/uctx → 摘池节点。 */
+        {
+            spinlock_interrupt_about_guard g(p->threads_lock);
+            task** pp = &p->threads;
+            while (*pp != nullptr && *pp != t) pp = &(*pp)->next_thread;
+            if (*pp == t) *pp = t->next_thread;
+            __atomic_sub_fetch(&p->thread_count, 1u, __ATOMIC_ACQ_REL);
+        }
+        if (u->as_ref_held) {
+            u->as_ref_held = false;
+            p->as->put_ref();
+        }
+        KURD_t vk{};
+        (void)__wrapped_pgs_vfree(reinterpret_cast<void*>(stack),
+                                  DEFAULT_PRIVSTACK_PGS_COUNT);
+        (void)vk;
+        delete u;
+        KURD_t rk = task_pool::release(tid);
+        (void)rk;
+        return -ENOMEM_V;
+    }
+
+    pr_notice("[usys] thread_spawn tid=%llu pid=%llu rip=0x%llx rsp=0x%llx "
+              "fs=0x%llx gs=0x%llx cctid=0x%llx flags=0x%llx\n",
+              (unsigned long long)tid, (unsigned long long)p->pid,
+              (unsigned long long)sc.rip, (unsigned long long)sc.rsp,
+              (unsigned long long)sc.fs_base, (unsigned long long)sc.gs_base,
+              (unsigned long long)sc.clear_child_tid,
+              (unsigned long long)flags);
+    return (int64_t)tid;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
  * user_syscall_shadow_main — class 1 SHADOW 影子业务体（priv_stack 上，IF=1）
  *
  * 由 asm 胶水 user_syscall_shadow_entry 调用：rdi = task*，契约 noreturn。
@@ -1415,6 +1619,16 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             break;
         }
         ret = do_arch_prctl(t, frame);
+        break;
+
+    case SPARROW_NR_THREAD_SPAWN:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] thread_spawn wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        ret = do_thread_spawn(t, p, frame);
         break;
 
     case SPARROW_NR_EXIT:
