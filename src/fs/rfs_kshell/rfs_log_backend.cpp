@@ -41,6 +41,7 @@
 #include "log/printk.h"                         // klog::printk
 #include "boot/platform_facts.h"                // boot_salt_kernel（init 冻结的启动盐）
 #include "log/vprintkv2.h"                      // klog::vprintkv2
+#include "memory/FreePagesAllocator.h"          // kglog 快照暂存按需分配
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
 #include "rfs_trimmed_handles.h"                // 1024 槽句柄表（KR-21 句柄钉）
 #include "util/OS_utils.h"                      // strcmp_in_kernel
@@ -113,13 +114,10 @@ char     g_text[kTextChunk];
 /// `default_kglog_path` 的静态落点（§4.2：指向静态缓冲，禁全局构造函数）。
 char g_kglog_default[96] = {};
 
-/// kglog 快照暂存（锁外渲染/落盘的工作副本）。
-/// 尺寸对齐 init.ld / init_v4.ld 的 INIT_RING_SIZE（2 MiB）；环若变大，
-/// snapshot_valid() 返回 false → 命令报 `reason=snapshot`，绝不截断输出。
-/// 为什么常驻 BSS：kglog 是低频取证命令，2 MiB 换来「快照与活环彻底解耦」，
-/// 比在命令路径上向 kpoolmemmgr 要一块大页更可控（宪法 §3.4：不做隐式分配）。
-constexpr uint64_t kKglogStageBytes = 2ull << 20;
-uint8_t g_kglog_stage[kKglogStageBytes];
+// kglog 快照暂存不再常驻 BSS：dump_kernel_ring_file() 每次按环的 buffSize
+// 向 FPA 精确分配，用完立即归还。旧实现是一块 2 MiB 静态数组，与
+// INIT_RING_SIZE 硬耦合且常驻占用；取证命令本就低频，按需分配更省。
+// 缓冲来源是物理页，访问一律经 PHYACC_VA(pa)。
 
 void copy_str(char* dst, uint32_t cap, const char* src)
 {
@@ -753,8 +751,43 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
         return false;
     }
 
+    // 快照暂存大小 = 环几何。环未绑定（buffSize=0）或几何为 0 时不做分配。
+    const DmesgRingBuffer_soul* soul = ring->get_soul();
+    const uint64_t need = (soul != nullptr) ? soul->buffSize : 0;
+    if (need == 0) {
+        copy_str(out.reason, sizeof(out.reason), "no_ring");
+        copy_str(out.detail, sizeof(out.detail), "buff_size");
+        return false;
+    }
+
+    // FPA 精确分配 need 字节的暂存区；guard 保证任一返回路径都归还
+    // （open / truncate / pwrite / close 失败也走同一析构）。
+    struct stage_guard_t
+    {
+        phyaddr_t pa;
+        uint64_t  bytes;
+        ~stage_guard_t()
+        {
+            if (pa != 0 && pa != FreePagesAllocator::INVALID_ALLOC_BASE) {
+                (void)FreePagesAllocator::free(pa, bytes, /*exact=*/true);
+            }
+        }
+    };
+
+    KURD_t alloc_kurd{};
+    const phyaddr_t stage_pa = FreePagesAllocator::alloc(
+        need, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, alloc_kurd);
+    if (stage_pa == 0 || stage_pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+        copy_str(out.reason, sizeof(out.reason), "no_space");
+        copy_str(out.detail, sizeof(out.detail), "stage_alloc");
+        return false;
+    }
+    stage_guard_t stage_guard{ stage_pa, need };
+    uint8_t* stage = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(stage_pa)));
+    __builtin_memset(stage, 0, need);
+
     DmesgRing_snapshot snap{};
-    if (!ring->snapshot_valid(g_kglog_stage, sizeof(g_kglog_stage), &snap)) {
+    if (!ring->snapshot_valid(stage, need, &snap)) {
         copy_str(out.reason, sizeof(out.reason), "snapshot");
         copy_str(out.detail, sizeof(out.detail), "ring_unbound_or_too_large");
         return false;
@@ -793,7 +826,7 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
     uint64_t off = 0;
     const struct { const uint8_t* p; uint64_t n; } segs[2] = {
         { reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr) },
-        { g_kglog_stage, valid },
+        { stage, valid },
     };
     for (uint32_t i = 0; i < 2; ++i) {
         if (segs[i].n == 0) continue;
