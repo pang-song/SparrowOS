@@ -57,6 +57,11 @@ inline constexpr uint64_t SPARROW_NR_MUNMAP   = 11; // class 1 SHADOW
 inline constexpr uint64_t SPARROW_NR_BRK      = 12; // class 1 SHADOW（0.0.2 预留）
 inline constexpr uint64_t SPARROW_NR_NANOSLEEP = 35; // class 2 BLOCK
 inline constexpr uint64_t SPARROW_NR_EXIT     = 60; // class 2 BLOCK
+/* ── 0.1 exit_group（class 2 BLOCK，见 console_ring_0_1_draft.md §8/§16）
+ *
+ * 单进程 / 单线程模型下与 exit(60) 语义相同：都复用 do_exit。
+ * 编号沿用 Linux x86_64（231）；真实 musl 程序用它收尾。 */
+inline constexpr uint64_t SPARROW_NR_EXIT_GROUP = 231; // class 2 BLOCK
 
 /* ── 0.1 TLS：arch_prctl（class 0 FAST，见
  *    Docs/SparrowOS_user_call/tls_fs_gs_0_1_draft.md §6）
@@ -123,5 +128,7 @@ inline constexpr uint64_t SPARROW_RAX_NANOSLEEP =
     sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_NANOSLEEP);
 inline constexpr uint64_t SPARROW_RAX_EXIT =
     sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_EXIT);
+inline constexpr uint64_t SPARROW_RAX_EXIT_GROUP =
+    sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_EXIT_GROUP);
 inline constexpr uint64_t SPARROW_RAX_ARCH_PRCTL =
     sparrow_syscall_enc(SPARROW_SC_FAST, SPARROW_NR_ARCH_PRCTL);

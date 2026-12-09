@@ -1300,6 +1300,17 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         do_exit(t, p, frame, frame->rdi);   // [[noreturn]]
         break;
 
+    case SPARROW_NR_EXIT_GROUP:
+        /* 单进程 / 单线程模型：exit_group == exit，复用 do_exit（§16 M2）。 */
+        if (cls != SPARROW_SC_BLOCK) {
+            pr_warn("[usys] exit_group wrong class=%llu (expect 2) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        do_exit(t, p, frame, frame->rdi);   // [[noreturn]]
+        break;
+
     default:
         /* 未知 nr（含保留段与 class 3）→ -ENOSYS。
          * v0.0.0 无日志限流设施，直接一条告警；调用频率由用户程序控制。 */
