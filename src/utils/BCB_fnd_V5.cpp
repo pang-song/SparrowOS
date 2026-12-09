@@ -112,16 +112,26 @@ void BCB_fnd_V5::init_from_leaves(vaddr_t bitmap_va, uint8_t max_order_val)
 
 // 自底向上把叶子合并成规范的最大空闲块。
 //
-// 两级加速（2026-12-09 修）：
-//   · u64 整字投机：一层里连续 64 个节点 bit 全 1 → 它们正好是 2^6 个对齐块，
-//     一步折叠 6 层成 1 个节点；全 0 直接跳过；混合字才老实做 6 轮单级合并。
-//   · 层数不足 64 节点的顶部（max_order - L < 6）没有 6 层可投机，退回单级。
-// 叶子层（order 0）与内部层（order>=6）共用同一套"字内 6 轮"逻辑。
+// 三段式（2026-12-09 第二修）：
+//   1) 极端图一步到位：inherit_init 已经扫过 order-0，free_count[0] 就是空闲
+//      叶子数。等于 2^N → 整块空闲，清内部+叶子后直接置 root；等于 0 →
+//      空树。两种极端图都 O(1)（外加必要的 memset），不再二次扫叶区。
+//   2) 混合图按叶字扫描：order-0 以 64 页一个 u64 字为单位。
+//      · 全 0 字：无贡献，跳过；
+//      · 混合字：字内 6 轮单级合并，最多产生 order-5 节点；
+//      · 全 1 字：不立刻落成 order-6，而是攒成连续 run。
+//        叶字 w 就是 order-6 块 offset w；一条连续 cnt 个满字的 run 可按
+//        对齐的 2^k 叶字块直接落成 order (6+k) 节点（二进制分解），
+//        run 被非满字打断时已落的块保留（继承部分遗产）。
+//   3) 不再需要内部层逐级合并：混合字产生不了 order-6（那要求 64 叶全 1），
+//      而 64 页叶字边界本身与 order-6 对齐，所以 1..5 阶节点不会跨字合并；
+//      6 阶以上的节点全部由 run 的二进制分解直接给出，天然是规范的最大块。
 //
 // 前置条件：非叶半区必须已经是 0。调用方（构造函数 / inherit_init）只保证
 // 叶区写实；叶区里可能被啃洞（0），若非叶区残留父节点 1，折叠后会得到
 // "父=1 而子=0"，直接破坏规范态。故这里先用 __builtin_memset 把
-// [0, 2^N) 位（即非叶半区）整段归零，再开始折叠。叶区不做清零。
+// [0, 2^N) 位（即非叶半区）整段归零，再开始折叠。叶区不做清零
+// （除全空闲图的整片叶子清 0）。
 tmp_error_locator BCB_fnd_V5::fold_up_from_leaves()
 {
     if (state != STATE_JUVENILE)
@@ -136,9 +146,32 @@ tmp_error_locator BCB_fnd_V5::fold_up_from_leaves()
         bitmap[0] &= ~((1ull << internal_bits) - 1ull);
     }
 
+    // inherit_init 已经扫过一遍 order-0，free_count[0] 就是空闲叶子数。
+    // 全空闲 / 全占用两张极端图不必再扫第二遍：直接一步成型（继承这份遗产）。
+    const uint64_t leaf_total = 1ull << max_order;
+    const uint64_t leaf_free  = free_count[0];
+
     for (uint8_t i = 0; i < ORDER_COUNT; ++i) {
         free_count[i] = 0;
         scan_hint[i]  = 0;
+    }
+
+    if (leaf_free == leaf_total) {          // 整块全空闲 → root
+        // 规范态父 1 ⇒ 子 0：整片叶子也要清掉，不能只置 root。
+        if (max_order >= 3) {
+            __builtin_memset(reinterpret_cast<uint8_t*>(bitmap) + (leaf_total >> 3),
+                             0, leaf_total >> 3);
+        } else {
+            bitmap[0] &= ~(((1ull << leaf_total) - 1ull) << leaf_total);
+        }
+        bit_set(idx_of(max_order, 0), true);
+        free_count[max_order] = 1;
+        state = STATE_ADULT;
+        return 0;
+    }
+    if (leaf_free == 0) {                   // 整块全占用 → 空树
+        state = STATE_ADULT;
+        return 0;
     }
 
     // 把 src_level 层的一个 u64 字（64 个节点）做 6 轮单级合并。
@@ -176,53 +209,65 @@ tmp_error_locator BCB_fnd_V5::fold_up_from_leaves()
         }
     };
 
+    // 一条连续全 1 叶字 run 的"一步到位"落账：
+    // 叶字 w 就是 order-6 块 offset w；连续 cnt 个全 1 叶字可以按
+    // 对齐的 2^k 叶字块直接落成 order (6+k) 节点，跳过中间层的逐级写读。
+    // run 被非全 1 字打断时，已经落下的块全部保留（继承部分遗产）。
+    auto emit_full_word_run = [this](uint64_t start, uint64_t cnt) {
+        if (cnt == 1) {   // 最常见的孤立满字：不必走对齐分解
+            bit_set(idx_of(6, start), true);
+            free_count[6] += 1;
+            return;
+        }
+        uint64_t w = start, rem = cnt;
+        while (rem) {
+            const uint64_t hp = 1ull << (63 - __builtin_clzll(rem));
+            const uint64_t align = (w == 0) ? hp : (w & (~w + 1ull));
+            const uint64_t sz = (align < hp) ? align : hp;   // 2^k
+            const uint8_t  k  = (uint8_t)(63 - __builtin_clzll(sz));
+            bit_set(idx_of((uint8_t)(6 + k), w >> k), true);
+            free_count[6 + k] += 1;
+            w   += sz;
+            rem -= sz;
+        }
+    };
+
     const uint64_t leaf_base_bit = 1ull << max_order;
     const uint64_t leaf_cnt      = 1ull << max_order;
 
     if (max_order >= 6) {
         // ── 叶区：每 64 页一个 u64 字 ──
+        // 全 1 字不立刻写成 order-6，而是先攒成 run；run 结束时按对齐大块
+        // 一次性落到尽量高的 order。全 1 字自身仍然清 0（规范态父 1 子 0）。
         const uint64_t leaf_word_base = leaf_base_bit >> 6;
         const uint64_t leaf_word_cnt  = leaf_cnt >> 6;
-        for (uint64_t w = 0; w < leaf_word_cnt; ++w) {
-            const uint64_t word = bitmap[leaf_word_base + w];
-            if (word == 0)
-                continue;
-            if (word == ~0ull) {
-                // 64 叶全 1 → 直接一个 order-6 块（相当于连折 6 层）
-                bit_set(idx_of(6, w), true);
-                free_count[6] += 1;
-                bitmap[leaf_word_base + w] = 0;
-                continue;
-            }
-            // 混合字：先记 order-0 的落单叶子，再做 6 轮单级合并
-            free_count[0] += (uint64_t)__builtin_popcountll(word);
-            fold_six_rounds(0, w);
-        }
 
-        // ── 内部层：同样按 u64 字投机 ──
-        // rem >= 6：该层节点数是 64 的整数倍，字起点 = 2^(N-L)/64 = 2^(rem-6)。
-        // rem < 6：只剩不足 64 个节点，逐级两两合并。
-        for (uint8_t L = 6; L < max_order; ++L) {
-            const uint8_t rem = (uint8_t)(max_order - L);
-            if (rem >= 6) {
-                const uint64_t word_cnt = 1ull << (rem - 6);
-                uint64_t* const level   = bitmap + (1ull << (rem - 6));
-                for (uint64_t w = 0; w < word_cnt; ++w) {
-                    const uint64_t word = level[w];
-                    if (word == 0)
-                        continue;
-                    if (word == ~0ull) {
-                        bit_set(idx_of((uint8_t)(L + 6), w), true);
-                        free_count[L]     -= 64;
-                        free_count[L + 6] += 1;
-                        level[w] = 0;
-                        continue;
-                    }
-                    fold_six_rounds(L, w);
-                }
-            } else {
-                fold_one_level(L, 1ull << (rem - 1));
+        // 主扫描：全 0 / 混合字走老路；遇到全 1 字时把它后面连续的满字
+        // 一起吃掉，flushing 成对齐大块。run 中断时已 emit 的块保留。
+        uint64_t w = 0;
+        while (w < leaf_word_cnt) {
+            const uint64_t word = bitmap[leaf_word_base + w];
+            if (word == 0) {
+                ++w;
+                continue;
             }
+            if (word != ~0ull) {
+                // 混合字：先记 order-0 的落单叶子，再做 6 轮单级合并。
+                // 混合字不可能产生 order-6（那要求 64 叶全 1），所以它产生的
+                // 1..5 阶节点天然不会跨 64 页叶字边界（边界与 order-6 对齐），
+                // 不需要再走内部层合并。
+                free_count[0] += (uint64_t)__builtin_popcountll(word);
+                fold_six_rounds(0, w);
+                ++w;
+                continue;
+            }
+            const uint64_t run_start = w;
+            do {
+                bitmap[leaf_word_base + w] = 0;   // 折到父块后叶子清 0
+                ++w;
+            } while (w < leaf_word_cnt &&
+                     bitmap[leaf_word_base + w] == ~0ull);
+            emit_full_word_run(run_start, w - run_start);
         }
     } else {
         // max_order < 6：叶区不足一个 u64 字，全部单级折叠。

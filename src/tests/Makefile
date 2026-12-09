@@ -42,6 +42,15 @@ BCB_16g_stress: CXXFLAGS += -std=c++23
 BCB_16g_stress: $(BCB16_OBJS)
 	$(CXX) -o $@ $(BCB16_OBJS) $(LDFLAGS)
 
+# BCB_fold_stress — fold_up_from_leaves 专项压测
+#   穷举 N=0..11 的全部叶位图 + N=0..22 结构化 / 随机形状；每个用例用
+#   独立 oracle 重算规范树并逐节点对账，再用 btree_validation 复核账本。
+BCB_FOLD_OBJS = BCB_fold_stress.o ../utils/BCB_fnd_V5.o \
+                ../utils/os_utils_portable_min.o ../os_error_definitions.o
+BCB_fold_stress: CXXFLAGS += -std=c++23
+BCB_fold_stress: $(BCB_FOLD_OBJS)
+	$(CXX) -o $@ $(BCB_FOLD_OBJS) $(LDFLAGS)
+
 # BCB_ctor_stress — 构造期批量写叶子位图专项压测
 #   N=6..14，图样覆盖全 free / 全脏 / 多档随机密度 / 成簇脏页 / 每字一脏 /
 #   整字交错；每个图样构造 BCB 后逐页精确分配，验证「可分配页集合 == 账本
@@ -123,6 +132,7 @@ init_asset_registry_test: $(IAR_OBJS)
 clean:
 	rm -f test_kpoolmemmgr.x
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
+	rm -f BCB_fold_stress BCB_fold_stress.o
 	rm -f init_asset_registry_test
 	rm -f init_asset_registry_test.o ../init/init_asset_registry.o
 	rm -f gpt_volume_host_test
