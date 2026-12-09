@@ -82,6 +82,9 @@ ul00_app(ubadptr     apps/ubadptr/ubadptr.cpp)
 ul00_app(uwrite_seq  apps/uwrite_seq/uwrite_seq.cpp)
 ul00_app(uexitgroup  apps/uexitgroup/uexitgroup.cpp)
 
+# 0.1 console-ring M3.2：300 次单字节写触发环满阻塞 / 唤醒。
+ul00_app(uwrite_flood apps/uwrite_flood/uwrite_flood.cpp)
+
 # 同一份 ufault.cpp 编四个程序，各触发一种 ring3 异常（#PF / #UD / #DE / #GP）。
 ul00_app(ufault_pf  apps/ufault/ufault.cpp)
 target_compile_definitions(ul_${GEN_TAG}_ufault_pf PRIVATE UF_KIND=1)

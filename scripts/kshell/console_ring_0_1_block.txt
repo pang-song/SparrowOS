@@ -1,0 +1,9 @@
+# console_ring_0_1_block.txt —— M3.2 环满阻塞 / 唤醒验收脚本
+#
+# 一条命令：跑 /tests/uwrite_flood（300 次单字节 write，环深 256）。
+# 写者必然遇到满环 → block_if_equal 睡在 out_ring::waiters；kshell 每轮
+# drain 让出槽并唤醒它继续。期望 stat stdout:writes=300 bytes=300、
+# sh=300、reaped exit=7，且 stat_blocks 非 0（时序相关，见 run 报告）。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释。
+uexec /tests/uwrite_flood 200000

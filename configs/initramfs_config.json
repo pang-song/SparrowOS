@@ -263,6 +263,14 @@
     {
       "dest_path": "/scripts/console_ring_0_1_m2.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1_m2.txt"
+    },
+    {
+      "dest_path": "/tests/uwrite_flood",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_flood"
+    },
+    {
+      "dest_path": "/scripts/console_ring_0_1_block.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1_block.txt"
     }
   ]
 }
