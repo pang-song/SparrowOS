@@ -237,8 +237,8 @@ timer 与 AP 侧位置不变。**调用时机完全不变 ⇒ 无新的时序风
 | 跳 | commit | 状态 |
 |---|---|---|
 | 1 | `1118681` | **已落地**：新头文件 + 槽 6 + `commit/running/leaving/in_sched` 溶解；build 零错误，KVM `smoke` + `fpu_0_1_0_{nm,mf,xm}` 全 `RESULT=OK` |
-| 2 | 本 commit | **已落地**：`sched` 首字段 + `global_schedulers` 全部痕迹溶解 + `get_other_scheduler` 收口到 `each_cpu_at()`（0 容忍上界）；build 零错误零警告，KVM `smoke` / `user_0_0_0` / `fpu_0_1_0_{nm,mf,xm}` 五条全 `RESULT=OK` 且 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，五份串口 `PANIC` 计数全 0；`affinity_stress.txt` 未打进 initramfs（`configs/initramfs_config.json` 未列，归跳 4），本轮按指定的 5 条清单验证 |
-| 3 | 本 commit | **已落地**：收尾三件事 —— `Tools/` 符号名同步（跳 1/2 删了 `g_cpu_running[]` / `g_sched_ncpu`，按符号查表的工具已断）、`sched_commit_area::cpu` 死字段清理（只写无读者，`frame` 仍首字段、其余字段未动）、文档同步；build 零错误零警告，KVM `smoke` / `user_0_0_0` / `fpu_0_1_0_{nm,mf,xm}` 五条全 `RESULT=OK` 且 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，五份串口 `PANIC` 计数全 0；`Tools/postmortem/selftest.py` 自检 `SELFTEST OK`（见 §10.1） |
+| 2 | `3a64c36` | **已落地**：`sched` 首字段 + `global_schedulers` 全部痕迹溶解 + `get_other_scheduler` 收口到 `each_cpu_at()`（0 容忍上界）；build 零错误零警告，KVM `smoke` / `user_0_0_0` / `fpu_0_1_0_{nm,mf,xm}` 五条全 `RESULT=OK` 且 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，五份串口 `PANIC` 计数全 0；`affinity_stress.txt` 未打进 initramfs（`configs/initramfs_config.json` 未列，归跳 4），本轮按指定的 5 条清单验证 |
+| 3 | `cdebabd` | **已落地**：收尾三件事 —— `Tools/` 符号名同步（跳 1/2 删了 `g_cpu_running[]` / `g_sched_ncpu`，按符号查表的工具已断）、`sched_commit_area::cpu` 死字段清理（只写无读者，`frame` 仍首字段、其余字段未动）、文档同步；build 零错误零警告，KVM `smoke` / `user_0_0_0` / `fpu_0_1_0_{nm,mf,xm}` 五条全 `RESULT=OK` 且 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，五份串口 `PANIC` 计数全 0；`Tools/postmortem/selftest.py` 自检 `SELFTEST OK`（见 §10.1） |
 
 ### 10.1 跳 3 的工具处理结论与遗留债务（2026-12-09）
 
@@ -272,4 +272,41 @@ stage 3 的 name/rsp 断言必挂。本跳一并改成从 `pm-dump --print-layou
 - `Docs/Debug/sched_handoff_commit_fix_draft.md` 的 `sched_commit_area` 草图仍含 `cpu`
   字段与更早的 2048 B 栈形态（历史 draft）；
 - `Docs/Debug/WRAITH/*` 按史官纪律**不改写** —— 里面的 `g_cpu_running[]` 是当时的事实。
+
+### 10.2 收归后 A/B 验证（KVM，同一 uelf SCRIPT 前端，2026-12-09）
+
+**设置**：A = `2489f0d`（改动前构建，串口留档 `/tmp/opencode/ab/A/`）；
+B = 跳 3 完成后（`/tmp/opencode/ab/B/`）。两侧同为
+`Tools/kshell-ci/run-script.sh --mode kvm`，**同一组脚本**
+`fpu_0_1_0_{nm,mf,xm}.txt` + `smoke.txt`；比对脚本 `/tmp/opencode/ab/ab_compare.sh`
+（两级判据：硬门 + 观察项）。
+
+**硬门结果 —— `AB_RESULT=PASS`（4/4）**：
+
+| 脚本 | verdict | 关键行为行 | PANIC(A/B) |
+|---|---|---|---|
+| `fpu_0_1_0_nm` | OK / OK | **IDENTICAL**（6 行） | 0 / 0 |
+| `fpu_0_1_0_mf` | OK / OK | **IDENTICAL**（6 行） | 0 / 0 |
+| `fpu_0_1_0_xm` | OK / OK | **IDENTICAL**（6 行） | 0 / 0 |
+| `smoke` | OK / OK | **IDENTICAL** | 0 / 0 |
+
+逐字一致的语义行：`exit=7` / `exit=144` / `exit=147`、`kind=fault vec=16(MF)` /
+`vec=19(XM)`、`lazy allocs 0→1` + `bytes=832`、`fpa_pages … delta=-640`、
+`status=OK failed=0 unknown=0 parse_err=0`。
+
+**比对方法的两条教训（写死，别再踩）**：
+
+1. **天然抖动字段必须归一化**：`after_us`（KVM 原生时序）、`fpa_pages` 绝对值、
+   `SCRIPT_DONE` 的 `out_bytes` 同一份镜像跑多遍就不同。首轮把它们纳入硬门，
+   三份 fpu 全报 DIFF —— 那是**比对工具的问题，不是回归**（判据修订后才 PASS）。
+2. **资源计数不能作 A/B 判据**：B 侧**同一份镜像连跑三遍**，
+   FPA `calls: alloc` = 38 / 40 / 40、`heaps online` = 3 / 4 / 4、
+   heap `alloc` = 450 / 450 / 461 —— **运行间噪声 ≥ 预期效应**。
+   所以「收归把 3 次 FPA 分配合并成 2 次、`alloc` 应少 1」这个预期收益
+   **用 `meminfo` 抽样测不出来**，要换判据（vminfo 逐条区间 / 逐次分配打点）。
+   两侧稳定的只有 `budget` 与 heap `used=85865`。
+
+**范围声明**：本 A/B 只证明**行为等价**（交接 / FPU 切换 / 异常斩杀 / 资源回收全不变），
+不测性能（KVM 原生时序抖动大，`after_us` 20141~20204 同镜像内就漂）。
+`.bss` 减 68 KiB 是编译期确定值，未做独立复测。
 
