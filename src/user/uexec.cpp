@@ -32,6 +32,7 @@
 #include "Scheduler/process.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/kthread_abi.h"
+#include "Scheduler/out_ring.h"                      // stdout/stderr 环（消费侧）
 
 #include "memory/FreePagesAllocator.h"
 
@@ -41,6 +42,7 @@
 
 #include "log/printk.h"
 #include "log/exec_log_slice.h"
+#include "log/vprintkv2.h"                           // klog::format_to（行拼装）
 
 #include "user/process_create.h"                     // creat_user_process
 #include "user/user_obs.h"                           // 观测账本打印
@@ -124,6 +126,100 @@ process* find_process(uint64_t tid)
     task* t = task_pool::get_by_tid(tid, fk);
     if (t == nullptr || t->uctx == nullptr) return nullptr;
     return t->uctx->proc;
+}
+
+/* ── 环消费：逐 desc 打印到 kshell 会话切片（draft §7.3.1）── */
+
+/* desc 数据暂存区。
+ *
+ * kshell 单线程，本消费函数是它唯一的用户；没有 IRQ / 重入路径会同时进来，
+ * 所以一个文件级静态缓冲就够。存在它的意义：ring 锁是 IF=0 自旋锁，而
+ * out.print 会做堆分配（exec_log_slice 每条记录一次）——绝不能持锁打印；
+ * 出锁后槽位立刻可被生产者复用，所以必须在锁内拷走数据再出锁打印。 */
+static uint8_t g_desc_data[OUT_DESC_DATA_MAX];
+
+void emit_desc(exec_log_slice& out, const out_desc& d, const uint8_t* data)
+{
+    char buf[128];
+
+    klog::format_to(buf, (uint32_t)sizeof(buf), "[uexec]   seq=%llu",
+                    (unsigned long long)d.seq);
+    out.print(klog::level::NOTICE, "%s\n", buf);
+
+    klog::format_to(buf, (uint32_t)sizeof(buf), "[uexec]   t_us=%llu",
+                    (unsigned long long)d.t_us);
+    out.print(klog::level::NOTICE, "%s\n", buf);
+
+    klog::format_to(buf, (uint32_t)sizeof(buf), "[uexec]   len=%u",
+                    (unsigned)d.len);
+    out.print(klog::level::NOTICE, "%s\n", buf);
+
+    klog::format_to(buf, (uint32_t)sizeof(buf), "[uexec]   fd=%u",
+                    (unsigned)d.fd);
+    out.print(klog::level::NOTICE, "%s\n", buf);
+
+    klog::format_to(buf, (uint32_t)sizeof(buf), "[uexec]   flags=0x%04x",
+                    (unsigned)d.flags);
+    out.print(klog::level::NOTICE, "%s\n", buf);
+
+    klog::format_to(buf, (uint32_t)sizeof(buf), "[uexec]   hex len=%u:",
+                    (unsigned)d.len);
+    out.print(klog::level::NOTICE, "%s\n", buf);
+
+    /* 16 字节/行 + 4 位偏移 + ASCII 旁注；末行按缺字节补 3 空格，使 ASCII 列对齐。 */
+    for (uint32_t off = 0; off < d.len; off += 16) {
+        uint32_t n = 0;
+        n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n), "%04x  ", (unsigned)off);
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (off + i < d.len) {
+                n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n),
+                                     "%02x ", (unsigned)data[off + i]);
+            } else {
+                n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n), "   ");
+            }
+        }
+        n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n), " |");
+        for (uint32_t i = 0; i < 16; ++i) {
+            char c = ' ';
+            if (off + i < d.len) {
+                const uint8_t b = data[off + i];
+                c = (b >= 0x20 && b < 0x7f) ? (char)b : '.';
+            }
+            n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n), "%c", c);
+        }
+        n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n), "|");
+        out.print(klog::level::NOTICE, "%s\n", buf);
+    }
+}
+
+/* drain 一条环：锁内取槽 + 拷贝 + 让出槽，锁外打印（draft §7.2）。
+ * 幂等：head == tail 即退出，可在一轮里被调用多次。 */
+void drain_ring(exec_log_slice& out, out_ring* r)
+{
+    if (r == nullptr) return;
+    for (;;) {
+        out_desc d;
+        {
+            spinlock_interrupt_about_guard g(r->lock);   // IF=0
+            if (r->head == r->tail) break;
+            const uint32_t slot = r->tail % OUT_RING_DEPTH;
+            d = r->descs[slot];
+            if (d.len > OUT_DESC_DATA_MAX) d.len = OUT_DESC_DATA_MAX;  // 防御：坏 len 不越界
+            __builtin_memcpy(g_desc_data, r->data + (uint64_t)slot * OUT_DESC_DATA_MAX, d.len);
+            r->tail = r->tail + 1;
+            r->space_gen = r->space_gen + 1;
+        }
+        emit_desc(out, d, g_desc_data);                  // 锁外打印
+    }
+}
+
+/* 一轮消费：顺序固定——先 stderr(fd2, out[1])，再 stdout(fd1, out[0])。
+ * （设计方 2026-12-09 定，便于复现。）p 可能因竞态为空，安全跳过。 */
+void drain_process_output(exec_log_slice& out, process* p)
+{
+    if (p == nullptr) return;
+    drain_ring(out, p->out[1]);
+    drain_ring(out, p->out[0]);
 }
 
 /* PCB 的终止原因：exit 正常退出 vs ring3 异常斩杀（含向量/错误码/现场）。
@@ -282,11 +378,15 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
      * 于是 after_us 能反映用户程序自身的运行/睡眠时长 —— v0.0.0.1 的
      * nanosleep 验收就靠它把「真的睡满了」变成串口可见的证据。 */
     const uint64_t t_launch = ktime::get_microsecond_stamp();
-    constexpr uint64_t POLL_US = 2000;
+    constexpr uint64_t POLL_US = 1000;
 
     zombie_observe_results_t zr = ZOMBIE_ALIVE;
     uint64_t code = INVALID_TID;
     for (;;) {
+        /* 每轮先消费两条环（stderr 先、stdout 后），再判死。
+         * 进程存活期间就开始消费，kshell 上边跑边看输出（draft §7.3）。 */
+        drain_process_output(out, find_process(tid));
+
         code = zombie_observe(tid, &zr);
         if (zr != ZOMBIE_ALIVE) break;
         const uint64_t now = ktime::get_microsecond_stamp();
@@ -296,6 +396,24 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
     const uint64_t after_us = ktime::get_microsecond_stamp() - t_launch;
 
     if (zr == ZOMBIE_DEAD) {
+        /* 退出前最后一段输出可能刚写进环还没被上一轮捞到：先补 drain，
+         * 再打 stat 汇总行（draft §9）；两者都必须在 reap 之前。 */
+        process* p = find_process(tid);
+        drain_process_output(out, p);
+        if (p != nullptr) {
+            const out_ring* ro = p->out[0];
+            const out_ring* re = p->out[1];
+            out.print(klog::level::NOTICE,
+                      "[uexec] stat stdout:writes=%llu bytes=%llu blocks=%llu "
+                      "stderr:writes=%llu bytes=%llu blocks=%llu\n",
+                      static_cast<unsigned long long>(ro ? ro->stat_writes : 0),
+                      static_cast<unsigned long long>(ro ? ro->stat_bytes : 0),
+                      static_cast<unsigned long long>(ro ? ro->stat_blocks : 0),
+                      static_cast<unsigned long long>(re ? re->stat_writes : 0),
+                      static_cast<unsigned long long>(re ? re->stat_bytes : 0),
+                      static_cast<unsigned long long>(re ? re->stat_blocks : 0));
+        }
+
         out.print(klog::level::NOTICE,
                   "[uexec] tid=%llu state=zombie exit=%llu after_us=%llu\n",
                   static_cast<unsigned long long>(tid),
@@ -308,8 +426,8 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
 
         /* 终止原因：exited（exit nr=60）还是 fault（ring3 异常斩杀）。
          * 同样是 PCB 权威字段，必须在 release_user_process 之前读。 */
-        print_termination(out, tid, find_process(tid));
-        print_obs(out, tid, find_process(tid));
+        print_termination(out, tid, p);
+        print_obs(out, tid, p);
 
         ckurd raw = release_user_process(tid);
         KURD_t rk = raw_analyze(raw);
