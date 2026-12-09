@@ -94,6 +94,7 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
 
     t->uctx = u;
     t->choose = task::ctx_choose::u_ctx;
+    u->as->add_ref();          // 0.1：leader 持一份 AS 引用（refcount 0 → 1）
 
     KURD_t ok = kthreads_default_kurd();
     ok.result = result_code::SUCCESS;

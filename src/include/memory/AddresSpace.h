@@ -202,11 +202,11 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     static constexpr uint32_t ADDR_VM_BOTTOM=4*_4KB_SIZE;
     spinrwlock_cpp_t lock;
     /* 引用计数（0.1 线程共享 AS）：每个用户线程持一份；进程 PCB 不单独持有。
-     * 初值 1（创建进程时由 leader 持有）；新线程 add_ref，线程退出 put_ref。
-     * 归零只表示「可以析构」，真正的 delete 仍由 reaper（process_release_resources）
-     * 在确认 refcount==0 后做——先退出的线程绝不能把别的核还在跑的 AS 析构掉。
-     * gKernelSpace 同样初值 1，永远不会被 put 到 0。 */
-    uint32_t refcount = 1;
+     * 初值 0；leader 在 user_task_init 成功时 add_ref（=1），新线程再 add_ref。
+     * 线程退出 put_ref；归零只表示「可以析构」，真正的 delete 仍由 reaper
+     * （process_release_resources）在确认 refcount==0 后做——先退出的线程绝
+     * 不能把别的核还在跑的 AS 析构掉。gKernelSpace 从不 add/put，恒 0。 */
+    uint32_t refcount = 0;
     KURD_t   default_kurd();
     KURD_t   default_success();
     KURD_t   default_fail();
