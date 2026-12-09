@@ -29,7 +29,7 @@
 #     --kernel   解析符号 kspace_up_half（默认 ./kernel.elf）
 #     --pdpt-phys 直接给 kspace_up_half 物理基址（跳过符号/资产推导）
 #     --skip-alias    跳过 assets 里名为 phyaddr_window 的整段 PA 恒等别名
-#                     （默认【保留】——很多资产如内存元数据(fpa_bitmaps/pages_arr)
+#                     （默认【保留】——很多资产如内存元数据(pages_arr)
 #                      经恒等窗口访问；代价是 core 会胀到≈全 RAM）
 #     --with-phys     额外为已映射帧加 p_vaddr=物理 的 LOAD（同物理地址也能读）
 #     --report F      把「可疑页表项」清单写 F

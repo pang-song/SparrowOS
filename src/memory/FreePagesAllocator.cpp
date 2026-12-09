@@ -6,6 +6,7 @@
 #include "log/printk.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "log/init_printk.h"
+#include "memory/main_phyaddr_access_window.h"   // PHYACC_VA：位图池 / BCB 存储访问
 #ifdef KERNEL_MODE
 #include "memory/kpoolmemmgr.h"
 #endif
@@ -99,7 +100,7 @@ namespace {
     uint64_t g_all_avaliable_mem_accumulate = 0;
     Ktemplats::list_doubly<BCB_plan_entry>* g_bcb_candidate = nullptr;
 }
-KURD_t FreePagesAllocator::Init(strategy_t strategy,vm_interval* VM_intervals_bcbs_bitmap)
+KURD_t FreePagesAllocator::Init(strategy_t strategy)
 {
     g_all_avaliable_mem_accumulate = 0;
 
@@ -134,10 +135,12 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy,vm_interval* VM_intervals_bc
     // 不再单独记账。候选集只收 order >= min_bcb_order 的桶。
 
     init_printk("[FPA::Init] intervals (from page_frame_state_mgr): %lu", (unsigned long)iv_count);
+    uint64_t total_interval_pages = 0;
     for (uint64_t i = 0; i < iv_count; ++i) {
         const auto& iv = ivs[i];
         const phyaddr_t seg_base = iv.base;
         const uint64_t  seg_size = iv.numof4kbpgs << 12;
+        total_interval_pages += iv.numof4kbpgs;
         init_printk("  iv[%lu] base=0x%lx size=0x%lx end=0x%lx",
                     (unsigned long)i, (unsigned long)seg_base,
                     (unsigned long)seg_size, (unsigned long)(seg_base + seg_size));
@@ -178,6 +181,28 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy,vm_interval* VM_intervals_bc
         }
     }
     delete[] ivs;
+
+    // ── 位图池：Init 自取（不再由 init.elf 预分配穿越）──
+    // 预算 3bit × 区间总页；BCB 全布局只需 2bit/页，故 1.5× 余量。
+    // 必须在 BCB 构造之前 early_alloc（state_set 写账本），构造时逐页查账本
+    // 才会把池页写成"非空闲"叶子——否则同一片物理页会被重复分配。
+    const uint64_t bitmap_pool_bytes =
+        ((((total_interval_pages * 3) + 7) >> 3) + 0xFFF) & ~0xFFFULL;
+    if (bitmap_pool_bytes == 0) {
+        return fatal;
+    }
+    const phyaddr_t bitmap_pool_pa = page_frame_state_mgr::early_alloc(
+        bitmap_pool_bytes >> 12, 12, page_state_t::kernel_persisit);
+    if (bitmap_pool_pa == 0) {
+        init_printk("[FPA::Init] bitmap pool OOM (%lu bytes)",
+                    (unsigned long)bitmap_pool_bytes);
+        return fatal;
+    }
+    const uint64_t bitmap_pool_base = PHYACC_VA(bitmap_pool_pa);
+    const uint64_t bitmap_pool_size = bitmap_pool_bytes;
+    init_printk("[FPA::Init] bitmap pool: pa=0x%lx va=0x%lx size=0x%lx",
+                (unsigned long)bitmap_pool_pa, (unsigned long)bitmap_pool_base,
+                (unsigned long)bitmap_pool_size);
 
     const uint64_t candidate_count = g_bcb_candidate->size();
     if (candidate_count == 0) {
@@ -258,18 +283,25 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy,vm_interval* VM_intervals_bc
         sorted_plan[j] = key;
     }
 
-    // Allocate storage for all BCB objects first, then placement-new one by one.
-    uint8_t* bcb_storage = new uint8_t[plan_count * sizeof(BuddyControlBlock)];
-    if (bcb_storage == nullptr) {
-        delete[] sorted_plan;
-        return fatal;
+    // BCB 对象存储：同样由 Init 自取物理页（早分配先于构造，账本会把这批页
+    // 标成非空闲；若落在某 BCB 管理区间内，构造函数逐页查账本自然写成 0 叶子）。
+    // 不走 first_linekd_heap：大内存机器 plan_count × sizeof(BCB) 可超 2MiB 静态堆。
+    {
+        const uint64_t bcb_storage_bytes = plan_count * sizeof(BuddyControlBlock);
+        const uint64_t bcb_storage_pages = ((bcb_storage_bytes + 0xFFF) & ~0xFFFULL) >> 12;
+        const phyaddr_t bcb_storage_pa = page_frame_state_mgr::early_alloc(
+            bcb_storage_pages, 12, page_state_t::kernel_persisit);
+        if (bcb_storage_pa == 0) {
+            delete[] sorted_plan;
+            init_printk("[FPA::Init] BCB storage OOM (%lu bytes)",
+                        (unsigned long)bcb_storage_bytes);
+            return fatal;
+        }
+        BCBS = reinterpret_cast<BuddyControlBlock*>(PHYACC_VA(bcb_storage_pa));
+        init_printk("[FPA::Init] BCB storage: pa=0x%lx pages=%lu",
+                    (unsigned long)bcb_storage_pa, (unsigned long)bcb_storage_pages);
     }
-    BCBS = reinterpret_cast<BuddyControlBlock*>(bcb_storage);
 
-    const uint64_t bitmap_pool_base = VM_intervals_bcbs_bitmap ? VM_intervals_bcbs_bitmap->vbase() : 0;
-    const uint64_t bitmap_pool_size = VM_intervals_bcbs_bitmap ? VM_intervals_bcbs_bitmap->byte_cnt() : 0;
-    init_printk("[FPA::Init] bitmap pool: base=0x%lx size=0x%lx",
-                (unsigned long)bitmap_pool_base, (unsigned long)bitmap_pool_size);
     uint64_t bitmap_cursor = bitmap_pool_base;
     uint64_t bitmap_end = bitmap_pool_base + bitmap_pool_size;
 

@@ -36,8 +36,6 @@ class occupied_property_table;
  *                                      baseidx_in_memmap }（一等字段，索引式，无需重定位）
  *   - pages_arr mem 资产             ← mem_map 状态数组缓冲（movable_file_entry_t，
  *                                      纯物理描述符，phase_3b 不建页表映射）
- *   - fpa_bitmaps mem 资产           ← 纯预留池（零状态语义；池预算 3bit×总空闲页，
- *                                      调用方 free_ram_explore + pages_set(reserved) 预留并清零）
  *   不变量：phymem_segments 与纯洁视图同序同内容（禁止过滤/重排）；
  *           free_segs_descriptors 只覆盖 freeSystemRam 子集，1:1 对应纯洁视图条目。
  *
@@ -53,7 +51,7 @@ class occupied_property_table;
  *              occ 是 occupied_property_table（占用声明单，局部件）：
  *              本类既不自己声明已知占用，也不自己评估"谁不能碰"，
  *              只做三件事——挖缓冲、补登只有它自己知道的占用、按表物化 mem_map。
- *   phase 3b   把 mem_map 缓冲 + fpa_bitmaps 池登记为 mem 资产（本类只暴露 getter）
+ *   phase 3b   把 mem_map 缓冲登记为 mem 资产（本类只暴露 getter）
  *   phase 4    构建 free_segs_descriptors_table 一等字段：get_free_segs()/get_free_segs_count()
  *   phase 4.5  自裁归还：init 镜像/header/init 堆页 经 pages_set(_, free) 翻回空闲
  *              （替代旧 init_bcb_juvenile::free；"归还"在状态数组上就是翻状态）

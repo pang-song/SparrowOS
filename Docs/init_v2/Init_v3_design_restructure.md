@@ -194,7 +194,7 @@ mem_map 状态数组 → phase_3b 登记 pages_arr 资产 → phase_4.5 翻 free
 
 | 资产类 | 处理方式 |
 |--------|----------|
-| 纯内存资产（fpa_bitmaps/pages_arr/log_buffer/ksymbols/initramfs/kimg） | 只传 `{base_ppn, size}` 纯物理描述符（movable），**不做 KMMU 映射**；kernel 经主窗口 `PHYACC_VA` 重链访问 |
+| 纯内存资产（pages_arr/log_buffer/ksymbols/initramfs/kimg） | 只传 `{base_ppn, size}` 纯物理描述符（movable），**不做 KMMU 映射**；kernel 经主窗口 `PHYACC_VA` 重链访问 |
 | ISA 级资产（gs_complexes / hdstacks） | init 侧 KMMU 映射（BSP 跳转后即用 rsp0 栈，不可动）；kernel 侧 `assets_remap` 重映射 / 精细重映射 |
 | arch MMIO 资产（hpet_mmio / gop_framebuffer） | init 侧 KMMU 映射 + kernel 侧重映射（现状保留） |
 | 标量资产（xsdt_pbase） | 纯标量穿越，kernel `assets_remap` 落账 `g_xsdt_base` |

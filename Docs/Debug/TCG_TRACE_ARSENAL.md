@@ -149,7 +149,7 @@ vmcore-mkcore.py <vmcore> <serial> [--kernel KERNEL_ELF] [--out CORE]
   `PA_BASE = 对齐4K(note_end) ≥ 0x1000`。
 - **收页判据（两信号取交）**：`P=1 且 phys∈vmcore RAM 段 且 缓存∉{UC,UC-}`（PAT idx 2/3/6）。
   排设备 MMIO（HPET/IOMMU/ECAM/NVMe BAR 全 UC）；保留 WC 帧缓冲；**切忌"==WB"一刀切**。
-- **恒等窗口默认保留**（很多资产如 `fpa_bitmaps`/`pages_arr` 经 `phyaddr_window` 恒等别名访问）
+- **恒等窗口默认保留**（很多资产如 `pages_arr` 经 `phyaddr_window` 恒等别名访问）
   ⇒ `.core` 会胀到≈全 RAM；`--skip-alias` 丢弃巨别名换瘦身（~20MB）。可由 `.vmcore` 随时重清洗。
 - 越界/不可信页表项 → `--report`（**WRAITH 探针**：树↔页表分歧/野帧）；`--baseline` 喂一份
   健康态 report，则其中的非 RAM 映射视为预期、不再报异常；`--max-suspicious` 默认 40。

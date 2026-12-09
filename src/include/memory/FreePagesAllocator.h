@@ -261,7 +261,10 @@ public:
     static KURD_t default_fatal();
     static KURD_t default_retry();
     public:
-    static KURD_t Init(strategy_t strategy,vm_interval* VM_intervals_bcbs_bitmap);
+    // 位图池与 BCB 存储都在 Init 内部经 page_frame_state_mgr::early_alloc
+    // 自取物理页（kernel_persisit），再经主窗口 PHYACC_VA 访问；不再由
+    // init.elf 预分配池，也不再占用 first_linekd_heap。
+    static KURD_t Init(strategy_t strategy);
     static phyaddr_t alloc(uint64_t size, buddy_alloc_params params,page_state_t interval_type,KURD_t&kurd);//params只有在
     // exact = false（默认）：按整块 2^order 返还（free_buddy_way）；
     // exact = true         ：按分配时的精确页数 N 逐块返还（free_exact_pages）。

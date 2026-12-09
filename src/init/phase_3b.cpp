@@ -62,23 +62,8 @@ static loc_code_t kpart_map(p3b_ctx& ctx, const char* name, phyaddr_t pbase,
 //   - 可选资产（ksymbols/initramfs/GOP/HPET）找不到时生产函数打警告返回 0 跳过
 //   - 硬错误（OOM / 预置缺失 / 分区 map 失败）返回 SRC_LOC()，由 init_main halt
 
-// ---- FPA_bitmaps（mem）：kernel FPA::Init 的位图雕刻池，纯预留穿越 ----
-//      池预算 = 3bit × 总空闲页（与 BCB 时代同款），从 page_allocator_v2 挖取并
-//      pages_set(kernel_persisit) 钉住（kernel 侧 free_segs 不包含池页，不会双分配），
-//      再清零。此处只映射 + 塞入资产，kernel FPA 在池上自行规划/雕刻自己的位图。
-static loc_code_t build_fpa_bitmaps(p3b_ctx&, const char* name) {
-    const uint64_t total_pages = page_allocator_v2::total_page_count();
-    uint64_t sz  = align_up((total_pages * 3 + 7) >> 3, 0x1000);   // 3bit × 总空闲页
-    if (sz == 0) { init_printk("Phase 3b: fpa pool size 0"); return SRC_LOC(); }
-    uint64_t npg = sz >> 12;
-    phyaddr_t p  = page_allocator_v2::free_ram_explore(npg, 12);
-    if (!p) { init_printk("Phase 3b: fpa pool OOM"); return SRC_LOC(); }
-    if (page_allocator_v2::pages_set({p, sz}, page_state_t::kernel_persisit) != 0) return SRC_LOC();
-    ksetmem_8((void*)(uint64_t)PHYACC_VA(p), 0, sz);   // 纯预留池清零：kernel FPA 自行雕刻
-    asset_reg_add(name, new movable_file_entry_t{.base_ppn=p>>12,.size=sz });
-    init_printk("Phase 3b: FPA_bitmaps(pool): p=0x%lx sz=%p", (unsigned long)p, (void*)sz);
-    return 0;
-}
+// ---- FPA 位图池不再由 init 生产：kernel FreePagesAllocator::Init 经
+//      page_frame_state_mgr 自取物理页 + PHYACC_VA 访问。init 侧无对应资产。----
 
 // ---- pages_arr（mem）：page_allocator_v2 的 mem_map 状态数组缓冲，整体穿越 ----
 //      mem_map 是唯一物理内存账本（1B/页，语义态 = page_state_t）。init() 内已 self-mark
@@ -336,7 +321,6 @@ static const struct {
     const char* name;
     loc_code_t (*build)(p3b_ctx&, const char*);
 } k_p3b_assets[] = {
-    { asset_names::fpa_bitmaps,     build_fpa_bitmaps },
     { asset_names::pages_arr,       build_pages_arr },
     { asset_names::ring_log,        build_ring_log },
     { asset_names::ksymbols,        build_ksymbols },

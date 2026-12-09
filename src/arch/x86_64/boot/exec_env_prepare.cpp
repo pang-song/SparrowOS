@@ -158,8 +158,8 @@ static void init_panic_early_support(void)
         if (Kspace_phyaddr_access_window.vbase() != s_handoff_window_vbase_arg1)
             boot_halt(SRC_LOC());
         // 物理地址访问器：窗口从资产表落账后立即初始化主窗口直映射基址
-        // （main_window_vbase / BASIC_interval）。pages_arr / fpa_bitmaps /
-        // log_buffer 已改 movable（纯物理描述符，无 KMMU 映射），后续一切
+        // （main_window_vbase / BASIC_interval）。pages_arr / log_buffer
+        // 已改 movable（纯物理描述符，无 KMMU 映射），后续一切
         // phys→VA 均经窗口重链（含 page_frame_state_mgr 收养），必须先行。
         PhyAddrAccessor::Init(Kspace_phyaddr_access_window);
     }

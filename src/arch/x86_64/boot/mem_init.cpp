@@ -354,18 +354,10 @@ KURD_t mem_init(){
         return fail;
     }
     {
-    const asset_table_entry*fpa_bitmap=g_asset_table->read(asset_names::fpa_bitmaps);
-    movable_file_entry_t*fpa_pinterval=(movable_file_entry_t*)fpa_bitmap->data;
-    // access 显式写出（通常用不上）：FreePagesAllocator::Init 只取 vbase()/byte_cnt()
-    // 定位位图池，权限位不参与；留空会触发 -Wmissing-field-initializers，且零值
-    // pgaccess 等于"不可读不可写 UC"，容易被误读成有意的权限设置。
-    vm_interval fpa_vinterval={
-        .vpn=PHYACC_VA(fpa_pinterval->base_ppn<<12)>>12,
-        .ppn=fpa_pinterval->base_ppn,
-        .npages=align_up(fpa_pinterval->size,0x1000)>>12,
-        .access=pgaccess{}
-    };
-    bsp_init_kurd=FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT,&fpa_vinterval);
+    // 位图池与 BCB 存储由 FreePagesAllocator::Init 自行从 page_frame_state_mgr
+    // 领取（kernel_persisit），并经主窗口 PHYACC_VA 访问——不再需要 init.elf
+    // 预分配 fpa_bitmaps 池穿越。
+    bsp_init_kurd=FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT);
     if(error_kurd(bsp_init_kurd)){
         init_printk("FreePagesAllocator Init Failed");
         return bsp_init_kurd;
