@@ -544,6 +544,12 @@ KURD_t cmd_cr(const line_t* line, exec_log_slice& out) {
             out.print(klog::level::INFO, "  SMEP=%llu SMAP=%llu PKE=%llu\n",
                       (unsigned long long)((val>>20)&1), (unsigned long long)((val>>21)&1),
                       (unsigned long long)((val>>22)&1));
+            // FSGSBASE / PCIDE / OSXSAVE / UMIP / LA57 单列一行：曾因只看到
+            // 上一行没有 FSGSBASE 而把 0x3706e8 误判成「bit16=0」（实际是 1）。
+            out.print(klog::level::INFO, "  FSGSBASE=%llu PCIDE=%llu OSXSAVE=%llu UMIP=%llu LA57=%llu\n",
+                      (unsigned long long)((val>>16)&1), (unsigned long long)((val>>17)&1),
+                      (unsigned long long)((val>>18)&1), (unsigned long long)((val>>11)&1),
+                      (unsigned long long)((val>>12)&1));
             break;
         default:
             out.print(klog::level::ERROR, "[ERROR] CR%llu not supported (use 0/2/3/4)\n",

@@ -9,9 +9,11 @@
  *   · switch_out(prev)：把 prev **活值**存回 prev->uctx；
  *   · switch_in(next) ：把 next->uctx 的值装进 MSR。
  *
- * 为什么 switch_out 读活值而不是信任 uctx->fs_base / gs_base：
- *   用户态拿到 CR4.FSGSBASE 后可以自己 WRFSBASE/WRGSBASE，内核缓存会过期。
- *   本实验里 FSGSBASE 未开，但纪律先立住（§5.3）。
+ * 为什么 switch_out 读 MSR 活值而不是信任 uctx->fs_base / gs_base：
+ *   本内核 CR4.FSGSBASE 关闭，用户态只能经 arch_prctl 改 base；规范路径下
+ *   uctx 与 MSR 始终一致。但切出时读一次 MSR 成本可忽略，且能让「MSR 是
+ *   唯一事实来源」，将来若重新开启 FSGSBASE（用户可 WRFSBASE）也不必改这里。
+ *   （arch_prctl SET_* 也会同步写 uctx，见 §6.2。）
  *
  * 内核态下「用户 GS base」的位置（swapgs 之后）：
  *   IA32_GS_BASE        = 内核 per-CPU base（%gs 正常访问 GS 复合体）

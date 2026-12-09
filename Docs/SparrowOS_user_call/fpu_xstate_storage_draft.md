@@ -295,18 +295,20 @@ switch_out(t):
 ### 5.8 CR0 / CR4 基线（`processor_baseline.inc`）
 
 BSP 与 AP 共用一份宏，读-改-写（不写常量，保留本文件不拥有的位，例如
-`CR4.FRED` bit32）。实测值：`CR0=0x80050033`、`CR4=0x3706e8`（KVM/MTL，
-SMEP/SMAP 开）。
+`CR4.FRED` bit32）。实测值：`CR0=0x80050033`、`CR4=0x3606e8`（KVM/MTL，
+SMEP/SMAP 开、FSGSBASE 关；关闭前为 `0x3706e8`）。
 
 | 寄存器 | 置 1 | 清 0 | 理由 |
 |---|---|---|---|
 | CR0 | PE MP NE WP AM PG | EM TS | 有 FPU；内核也受只读页约束；`TS` 由切换逻辑按任务管理 |
-| CR4 | DE PAE MCE PGE OSFXSR OSXMMEXCPT **FSGSBASE** PCIDE OSXSAVE **SMEP SMAP** | PSE PCE UMIP LA57 PKE | SSE/xstate 可用；内核不许执行/访问用户页；FSGSBASE 是内核自己 `RDGSBASE` 的前提 |
+| CR4 | DE PAE MCE PGE OSFXSR OSXMMEXCPT PCIDE OSXSAVE **SMEP SMAP** | PSE PCE UMIP LA57 **FSGSBASE** PKE | SSE/xstate 可用；内核不许执行/访问用户页 |
 
-**FSGSBASE 为什么必须开**：`GS_complex.h::get_gs_base()` 与 `scheduler/yield.asm`
-都用 `rdgsbase`；关掉后内核第一条就 `#UD`（2026-12-08 KVM 实测，
-`RIP=0xffff8000000287a3`）。代价是用户态也能 `WRFSBASE`，与 Linux 一致；
-FS base 仍然逐任务保存（切出读 MSR）。
+**FSGSBASE 为什么关（2026-12-09 设计方拍板）**：`GS_complex.h::get_gs_base()` 与
+`scheduler/yield.asm` 原用 `rdgsbase`，所以历史上这个位被迫打开——代价是用户态也能
+`WRFSBASE` 静默改 base。现在两处都改成 `RDMSR IA32_GS_BASE`（读的是同一架构状态），
+于是可以统一关闭：用户态写 FS/GS base 只剩 `arch_prctl` 一条内核校验过的路径
+（低频操作，不差这一次 syscall），并且只接受低规范半区地址。
+谁要重开，必须同时把内核读 base 改回 `RDGSBASE`，不能只改 CR4。
 
 > **SDM 口径（容易被二手资料带偏，这里写死）**：`CR4.FSGSBASE` **不是**
 > "只允许 CPL3"的开关。Vol 3A 2-19 只写"Enables the instructions
@@ -314,8 +316,9 @@ FS base 仍然逐任务保存（切出读 MSR）。
 > 只有三条——LOCK 前缀、`CR4.FSGSBASE=0`、`CPUID.7.0:EBX[0]=0`，**没有 CPL**。
 > 也就是说 CPL0 执行这四条同样受该位约束。"用户态可用"是这个位存在的
 > *动机*（CPL0 本来就能走 `RDMSR/WRMSR IA32_FS_BASE`），不是它的语义边界。
-> 推论：想禁掉用户态 `WRFSBASE` 不能清这个位（会连内核 `rdgsbase` 一起废掉），
-> 只能把内核改成 `RDMSR` 或接受现状。
+> 推论：要禁掉用户态 `WRFSBASE`，正确做法是先把内核读 base 的路径改成 `RDMSR`，
+> 再清这个位；只清位不改内核会立刻 `#UD`（2026-12-08 KVM 实测，
+> `RIP=0xffff8000000287a3`）。
 
 **开启 SMEP/SMAP 暴露出的真实 bug（已修）**：`init/kernel_mmu.cpp` 的
 **2MB / 1GB 叶子**把 U/S 位硬编码为 1（user），只有 4KB 叶子按

@@ -1017,17 +1017,21 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
  *   · FS：内核态 IA32_FS_BASE 就是用户的，直接 rd/wrmsr；
  *   · GS：内核态 swapgs 之后 IA32_KERNEL_GS_BASE 才是用户 base，
  *         **绝不能**碰 IA32_GS_BASE（那是内核每核 base，写坏即崩）。
+ *   · SET_* 只接受低规范半区地址（bit47=0，< 0x0000800000000000）：
+ *     CR4.FSGSBASE 关闭后 base 写入只有这一条内核路径，索性把用户
+ *     FS/GS base 钉死在低半区，内核侧不必再考虑 base 落在内核 VA 的情形。
  * SET_* 同步 uctx 字段：任务切换不在本临界区内，立即同步可避免
  * 「刚设完就切走、切回时用旧值」的窗口（§6.2）。
  * ════════════════════════════════════════════════════════════════════════ */
 namespace {
 
-/* 4 级分页下的规范地址：bit47 决定 bit63:47 必须全 0 或全 1。
- * 非规范值写 MSR 会在 ring0 触发 #GP —— 必须在这里挡掉（§6.3 / R4）。 */
-inline bool is_canonical_4l(uint64_t v)
+/* 用户 FS/GS base 的合法域：4 级分页低规范半区。
+ *   · bit47 == 0  ⇒ 地址落在 0x0000_0000_0000_0000 – 0x0000_7FFF_FFFF_FFFF；
+ *   · 同时排除非规范值（bit47=1 但 bit63:47 不全 1）与内核高半区；
+ *   · 写 MSR 前挡掉，避免 ring0 里因为非规范值吃 #GP（§6.3 / R4）。 */
+inline bool is_user_low_addr(uint64_t v)
 {
-    const uint64_t hi = v >> 47;
-    return hi == 0 || hi == 0x1FFFFull;
+    return (v >> 47) == 0;
 }
 
 int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
@@ -1040,8 +1044,8 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
     int64_t ret = 0;
     switch (code) {
     case SPARROW_ARCH_SET_FS:
-        if (!is_canonical_4l(arg)) {
-            pr_warn("[usys] arch_prctl SET_FS: non-canonical 0x%llx -> EINVAL\n",
+        if (!is_user_low_addr(arg)) {
+            pr_warn("[usys] arch_prctl SET_FS: not a low user addr 0x%llx -> EINVAL\n",
                     (unsigned long long)arg);
             ret = -EINVAL_V;
             break;
@@ -1051,8 +1055,8 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
         break;
 
     case SPARROW_ARCH_SET_GS:
-        if (!is_canonical_4l(arg)) {
-            pr_warn("[usys] arch_prctl SET_GS: non-canonical 0x%llx -> EINVAL\n",
+        if (!is_user_low_addr(arg)) {
+            pr_warn("[usys] arch_prctl SET_GS: not a low user addr 0x%llx -> EINVAL\n",
                     (unsigned long long)arg);
             ret = -EINVAL_V;
             break;

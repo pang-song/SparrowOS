@@ -44,7 +44,7 @@ syscall（arch_prctl）+ 每次任务切换的保存恢复**」。选择子不�
 | `arch_prctl` | 158 / class 0 FAST；FS/GS 四个 code；CPUID faulting → `-EINVAL` | `src/user/syscall.cpp` |
 | MSR 常量 | 三个都有 | `src/include/arch/x86_64/abi/msr_offsets_definitions.h` |
 | GDT/TSS 装载 | FS 选择子由编译期常量给定（A/B/C），**GS 选择子不装** | `gs_complex_load_gdt_tss.cpp`、`runtime_processor_regist.asm` |
-| `CR4.FSGSBASE` | 未开（`cr 4` 实测 `CR4=0x3706e8`，bit16=0） | — |
+| `CR4.FSGSBASE` | **关**（`processor_baseline.inc` 的 `CR4_BASE_CLR`）；kernel 读 GS base 走 `RDMSR IA32_GS_BASE` | `processor_baseline.inc`、`GS_complex.h` |
 | 用户入口 | `int 227`，asm 侧 `swapgs`；**进入 ring3 前新增 swapgs**（此前缺失） | `Sysdef_exception_entries.asm`、`yield.asm` |
 | 入口寄存器 | GPR 全清零（等价 `ELF_PLAT_INIT`） | `user_task.cpp` |
 | 用户内存安全访问 | `user_mem::write_u64 / read_span`（只认已驻留 4K 页） | `src/user/user_mem.cpp` |
@@ -125,7 +125,8 @@ IA32_KERNEL_GS_BASE = 当前用户任务的 GS base
 FS 没有 `swapgs`，内核态 `IA32_FS_BASE` 就是用户的，直接读写。
 
 > **纪律**：内核里不能用 `RDGSBASE/WRGSBASE` 操作用户 GS base；它们只碰 `IA32_GS_BASE`。
-> FS 可用 `RDFSBASE/WRFSBASE`（若开了 FSGSBASE），GS 必须 `RDMSR/WRMSR 0xC0000102`。
+> `CR4.FSGSBASE` 已关闭（§5），这些指令在用户态与内核态都会 `#UD`：用户 GS base 必须
+> `RDMSR/WRMSR 0xC0000102`，FS base 必须 `RDMSR/WRMSR 0xC0000100`。
 
 ---
 
@@ -203,7 +204,10 @@ FS 没有 `swapgs`，内核态 `IA32_FS_BASE` 就是用户的，直接读写。
 | QEMU/TCG `-cpu max` | 128 | 132 | 128（被清 0） | vec=14 err=0x4 addr=0 |
 | QEMU/KVM `-cpu host` 4 vCPU | 128 | 132 | 128（被清 0） | 同上 |
 | LpVice 实机（i5-1135G7，8 线程） | 128 | 132 | 128（被清 0） | 同上 |
-| CR4.FSGSBASE（三组） | 0（`0x3706e8`） | 同 | 同 | — |
+
+> 注：这三轮实验时 `CR4.FSGSBASE` 实际是**开**的（`CR4=0x3706e8` 的 bit16 为 1，
+> 早期草案把这一位误读成 0）。实验证明的是 **arch_prctl 路径本身**，与 FSGSBASE
+> 是否开启无关；随后设计方拍板**统一关闭**（§5），代码已改，见 §5.5 的复核。
 
 实机原始日志见 `real_mechain_test/logs/20261209_lpvice_tls_fsgs/`。
 
@@ -235,20 +239,39 @@ FS 没有 `swapgs`，内核态 `IA32_FS_BASE` 就是用户的，直接读写。
 | 纪律 | base 副本不能跨切换信任，switch_out 必须读活值 | 内核是唯一写者，缓存可信 |
 | 风险 | 用户可静默改 base，调试时容易误判 | 无 |
 
-### 5.3 建议
+### 5.3 决策（2026-12-09 设计方拍板）：**统一关闭**
 
-**开**（硬件都有，且用户态 TLS 性能更好），但配套三条纪律：
+理由：
 
-1. `switch_out` **必须读活值**（`rdmsr`/`rdfsbase`、`rdmsr 0xC0000102`），不得直接信任
-   `uctx->fs_base / gs_base`；
-2. `uctx` 副本只用于 **switch_in 恢复**，不用于「判断用户当前 base」；
-3. 启动横幅打 `cr4.fsgsbase=1`，AP bring-up 断言该位已置。
+1. FS/GS base 的设置是**低频操作**（进程启动、线程创建时各一次），不是性能敏感点；
+2. 关掉之后用户态**只有 `arch_prctl` 一条写入路径**，内核可以在这里做统一校验
+   （§6.3 的低地址约束），不必再考虑用户静默改 base 的各种边角；
+3. 内核原本依赖的两处 `RDGSBASE`（`GS_complex.h::get_gs_base()`、
+   `yield.asm::gs_offsetptr_dumper`）改成 `RDMSR IA32_GS_BASE`，两者读的是同一架构
+   状态，语义等价、成本可忽略。
 
-### 5.4 验收补充
+代价：用户态若要换 TLS，必须走一次 syscall。0.1 接受这个代价。
 
-- `ufsbase` 程序：`WRFSBASE` 后跨两次 syscall 读回，值不变；
-- `nanosleep` 之后（可能换核）再读，值不变（验证 switch_out/in 读的是活值）；
-- 关闭 `CR4.FSGSBASE`（编译期开关）时同一程序仍能通过——证明 arch_prctl 路径独立可用。
+### 5.4 关闭后的必须动作（已落地）
+
+| 项 | 处理 |
+|---|---|
+| CR4 基线 | `CR4_BASE_SET` 去掉 `CR4_FSGSBASE`，移入 `CR4_BASE_CLR`（BSP/AP 共用一个宏） |
+| 内核读 GS base | `get_gs_base()` / `gs_offsetptr_dumper` 改 `rdmsr 0xC0000101` |
+| 诊断 | kshell `cr 4` 增打 `FSGSBASE/PCIDE/OSXSAVE/UMIP/LA57`，避免再次误判 |
+| 用户写入路径 | `arch_prctl` 的 `SET_FS/SET_GS` 只接受低规范半区地址（§6.3） |
+
+### 5.5 复核结果（2026-12-09，TCG）
+
+改动后重建并跑 `tls_fs_gs_0_1`：
+
+- `cr 4` → `CR4 = 0x3606e8`，新打印行 `FSGSBASE=0 PCIDE=1 OSXSAVE=1 UMIP=0 LA57=0`；
+- `utls_sel` → `exit=128`（`SET_FS/GET_FS` 与 `%fs:0` 正常，说明内核已不依赖 `RDGSBASE`）；
+- `utls_nofs` → `kind=fault vec=14(PF) err=0x4 addr=0x0`，无 PANIC；
+- 无 `#UD`（若内核还有 `rdgsbase` 残留，第一条 `get_gs_base()` 就会 #UD + PANIC）。
+
+A/B/C 的选择子结论与 FSGSBASE 无关，沿用 §4.3。若将来重新开启，必须同时恢复
+`get_gs_base()` 的 `RDGSBASE` 与 §5.3 的边界纪律，不能只改 CR4。
 
 ---
 
@@ -271,16 +294,24 @@ FS 没有 `swapgs`，内核态 `IA32_FS_BASE` 就是用户的，直接读写。
 
 ### 6.2 为什么 `SET_FS` 也要写 `uctx->fs_base`
 
-虽然 FSGSBASE 开启后 switch_out 会读活值，但 `uctx->fs_base` 仍是 switch_in 的恢复源。
 `arch_prctl` 与任务切换不在同一临界区，所以这里立刻同步字段，避免「刚设完就切走、
-切回时用旧值」的窗口。`SET_GS` 同理。
+切回时用旧值」的窗口。`SET_GS` 同理。（FSGSBASE 已关，正常路径下 MSR 与 uctx 不会分叉；
+同步字段是消除窗口，不是兜底用户态直写。）
 
-### 6.3 边界
+### 6.3 边界：只接受低规范半区地址
 
-- base 必须是**规范地址**（canonical）；非规范值 `wrmsr` 会 `#GP`。内核应先判
-  `x` 是否 canonical（高位全 0 或全 1），否则返回 `-EINVAL`，不要让它变成 ring0 `#GP`。
-- `x` 允许为 0（清 TLS）。
-- 0.1 单用户线程，`fs_base` 写进 MSR 后不会有人覆盖；但**任务切换与迁移必须保存恢复**。
+CR4.FSGSBASE 关闭后，`arch_prctl` 是 base 的唯一写入路径，所以在这里把域收紧成
+**低规范半区**：
+
+```c
+// bit47 == 0  ⇒  0x0000_0000_0000_0000 .. 0x0000_7FFF_FFFF_FFFF
+inline bool is_user_low_addr(uint64_t v) { return (v >> 47) == 0; }
+```
+
+- 拒绝内核高半区（bit47=1）与所有非规范值 → `-EINVAL`；
+  绝不让它们落到 ring0 的 `wrmsr` 去触发 `#GP`；
+- `x = 0` 合法（清 TLS）；
+- 0.1 单用户线程，但**任务切换与迁移必须保存恢复**（已由 `tls::switch_*` 实现）。
 
 ---
 
@@ -371,7 +402,7 @@ host 无 FRED）**未实测**，属待验证代码。
 2. `arch: FS 选择子装载参数化（0.1 TLS 实验旋钮）`（§4.4；A/B/C 编译期常量）
 3. `sched: u_ctx_t 恢复 gs_base + 切换保存/恢复 FS/GS + 用户入口 swapgs`（§8）
 4. `usys: arch_prctl 支持 FS/GS（不含 CPUID faulting）`（§6）
-5. `boot: 可选开启 CR4.FSGSBASE + 横幅/AP 断言`（§5，若拍板开启；本轮未做）
+5. `boot: 统一关闭 CR4.FSGSBASE + 内核 GS base 改走 RDMSR`（§5；替换原「可选开启」计划）
 6. `userland: utls_sel / utls_nofs + tls_fs_gs_0_1 脚本与镜像条目`（§4.2）
 7. `Docs: TLS/FS-GS 结论与实测`（本文）
 
@@ -391,7 +422,7 @@ host 无 FRED）**未实测**，属待验证代码。
 | `GET_FS/GET_GS` | ✅ | ✅ | ✅ | 读回等于写入（GET 前后各一次，含 sleep 后） |
 | 跨 `nanosleep` 迁移 | ✅ | ✅ | ✅ | 4 轮 5 ms；值不变（切出读活值） |
 | 无 arch_prctl 负例 | ✅ | ✅ | ✅ | `kind=fault vec=14 addr=0`，不是 PANIC |
-| `WRFSBASE`（若开 FSGSBASE） | — | — | — | 未开 CR4.FSGSBASE，本轮不做 |
+| `WRFSBASE`（用户态直写 base） | — | — | — | 设计方拍板关闭 FSGSBASE（§5），不做；用户态写 base 一律 `#UD` |
 | AP 一致性 | ⚠️ | ⚠️ | ⚠️ | 选择子为编译期常量、全核同源；实机任务落到 cpu=0/3/7 均通过，但**未逐核取样** |
 | musl 静态 `hello` | — | — | — | 需 `write`+`exit_group`，本轮未做 |
 
@@ -408,8 +439,8 @@ host 无 FRED）**未实测**，属待验证代码。
 |---|---|---|
 | R1 | `SET_GS` 写错 MSR，改掉内核每核 GS | §3 的表写死；代码里只允许一个 helper 碰 `KERNEL_GS_BASE` |
 | R2 | 首次切换没覆盖 `KERNEL_GS_BASE`，用户继承内核 base | §8.3；`switch_in` 无条件写 |
-| R3 | 开了 FSGSBASE 却缓存 base，迁移后旧值 | switch_out 读活值（§5.3） |
-| R4 | 用户传非规范 base → ring0 `#GP` | `arch_prctl` 先判 canonical（§6.3） |
+| R3 | 缓存 base 与 MSR 不一致 | switch_out 读 MSR 活值作为唯一事实来源（§5.4） |
+| R4 | 用户传非规范/高半区 base → ring0 `#GP` | `arch_prctl` 只收低规范半区地址（§6.3） |
 | R5 | `GET_*` 写野指针 → ring0 `#PF` | §7 原语；先做这一拍 |
 | R6 | 选择子 DPL3 结论未经实验就固化 | §4.2 三变体实验先行 |
 | R7 | iretq 装 FS/GS 的错觉 | §2.4；选择子在 boot/入口 asm 装 |
@@ -421,8 +452,9 @@ host 无 FRED）**未实测**，属待验证代码。
 
 1. ~~**FS/GS 选择子取 0 还是 0x23**？~~ 已实测（§4.3）：取 **0**，A/B/C 都不影响访问，
    且 C(0x10) 会在 iret 边界被硬件清成 NULL。默认值已固化；旋钮保留。
-2. **`CR4.FSGSBASE` 开不开**？本文建议开；若不开，arch_prctl 仍完整可用。
-   本轮未开（`cr 4` 实测 bit16=0），`WRFSBASE` 验收项未跑。
+2. ~~**`CR4.FSGSBASE` 开不开**？~~ 设计方已拍板：**统一关闭**（§5.3）。
+   内核 `RDGSBASE` 依赖已改为 `RDMSR`；用户态写 base 只剩 `arch_prctl` 一条路径，
+   且只接受低规范半区地址（§6.3）。
 3. ~~**`ARCH_SET_GS` 是否 0.1 就做全**？~~ 已做全（需同时补用户入口 swapgs，见 §8.3）。
 4. ~~**`gs_base` 是否现在加进 `u_ctx_t`**~~ 已加。
 5. **`ARCH_SET_CPUID`**：已定不支持，返回 `-EINVAL`，不再讨论。

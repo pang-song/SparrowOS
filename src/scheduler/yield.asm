@@ -165,7 +165,13 @@ KTREAD_CALL_TEMPLATE KTHREAD_CALL_SLEEP_HRES
 
 global gs_offsetptr_dumper
 gs_offsetptr_dumper:
-    rdgsbase rax
+    ; 读 IA32_GS_BASE（0xC0000101）的当前核 gs_complex 基址，加偏移返回。
+    ; 不用 rdgsbase：CR4.FSGSBASE 关闭后它 #UD；rdmsr 读同一状态。
+    ; 按 SysV，rdi 是入参，rcx/rdx/rax 都是调用者保存寄存器，可随意覆盖。
+    mov ecx, 0xC0000101
+    rdmsr
+    shl rdx, 32
+    or  rax, rdx
     add rax, rdi
     ret
 global common_idle

@@ -146,13 +146,16 @@ static_assert(offsetof(per_processor_hardware_stack_t, stack_rsp0) % 4096 == 0,
 constexpr uint64_t GS_COMPLEX_STRIDE = (sizeof(gs_complex_t) + 4095) & ~4095ULL;
 
 // ── 读取 GS 段基址 ───────────────────────────────────────────────────
-// RDGSBASE 无特权级限制，直接读 IA32_GS_BASE MSR 到通用寄存器。
-// 返回值即指向当前核 gs_complex_t 实例的指针。
+// 走 RDMSR IA32_GS_BASE（0xC0000101），不用 RDGSBASE：
+//   · CR4.FSGSBASE 本内核刻意关闭（用户态只能经 arch_prctl 改 base），
+//     RDGSBASE/RDGSBASE 族指令在 ring0 也会 #UD；
+//   · RDMSR 与 RDGSBASE 读的是同一个架构状态（IA32_GS_BASE），语义等价。
+// 调用点全在内核 C++（CPL0），RDMSR 特权级足够。
 static inline gs_complex_t* get_gs_base()
 {
-    void* ptr;
-    asm volatile("rdgsbase %0" : "=r"(ptr) ::);
-    return (gs_complex_t*)ptr;
+    uint32_t lo = 0, hi = 0;
+    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000101u));
+    return (gs_complex_t*)(((uint64_t)hi << 32) | lo);
 }
 
 // ── GS_BASE 合法性钳位 ────────────────────────────────────────────────

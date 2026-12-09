@@ -143,8 +143,15 @@ src/arch/x86_64/Interrupts/*.asm: 用户入口不加载 FS/GS
 - 0.1 单用户线程，`fs_base` 写进 MSR 后不会有人覆盖；但**任务切换必须保存/恢复**
   （写进 `u_ctx_t::fs_base` 即可，切出时读 MSR、切入时写 MSR）。
 - `ARCH_SET_CPUID`（`0x1011`）不需要：默认 `CR4.UMIP=0`，CPL3 可用 `CPUID`。
-- FSGSBASE 指令位**不必须**：走 MSR 已够；开了可以让 libc 用 `WRFSBASE` 省一次 syscall，
-  但会引入「用户可任意改 base」的语义，0.1 不开更稳。
+- FSGSBASE 指令位**不必须**：走 MSR 已够。**2026-12-09 设计方拍板统一关闭**
+  （`CR4.FSGSBASE=0`）：用户态写 base 只剩 `arch_prctl` 一条路径，只接受低规范
+  半区地址；内核读 GS base 走 `RDMSR IA32_GS_BASE`。详见
+  `tls_fs_gs_0_1_draft.md` §5/§6.3。
+
+> **勘误（2026-12-09 实测）**：上面 §3.2「选择子必须 DPL3，否则 `%fs:0` 仍 #GP」
+> 的推理不成立。三组环境（TCG/KVM/实机）的 A/B/C 实验证明：64 位模式访问不做
+> 选择子 DPL 检查，NULL 选择子（0）即可，base 全由 MSR 决定；DPL0 选择子反而会在
+> `iret` 回 CPL3 时被硬件清成 NULL。结论以 `tls_fs_gs_0_1_draft.md` §4.3 为准。
 
 ---
 
@@ -224,7 +231,7 @@ SparrowOS 的 nr 空间与 Linux 对齐（`int 227` + class 位，见 `direct_sy
    安全等级由设计方定；0.1 单用户可先接受弱熵，但要写明。
 6. **FPU 状态区的分配方式**：512 B 从 FPA 单独取页，还是随 `u_ctx_t` 一起 `new` 一块
    对齐内存（需保证 16 B 对齐；FPA 页天然满足）。
-7. **是否顺带开 FSGSBASE**：建议不开（见 §3.3）。
+7. ~~**是否顺带开 FSGSBASE**~~：已定 **不开**（§3.3，2026-12-09 拍板）。
 
 ---
 

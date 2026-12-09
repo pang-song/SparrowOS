@@ -160,7 +160,8 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
         fpu::switch_out(prev);
 
     // ── TLS 切出（0.1）：与 FPU 同址、同样必须在 prev 宣告离核之前 ──────
-    // 读 MSR 活值存回 prev->uctx（FSGSBASE 开启后缓存不可信的纪律先立住）。
+    // 读 MSR 活值存回 prev->uctx：MSR 作为唯一事实来源，切出成本可忽略
+    // （FSGSBASE 已关，规范路径下与 uctx 一致；留着也能兼容将来重开）。
     if (a->need_publish && prev != nullptr && prev != to_run)
         tls::switch_out(prev);
 

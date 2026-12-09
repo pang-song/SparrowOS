@@ -67,10 +67,10 @@
 ;   PCE   —— 不向用户态开放 RDPMC（CPL0 的 RDPMC 不受影响）
 ;   UMIP  —— 不开（保持现状；它不影响 CPUID）
 ;   LA57  —— 本内核 4 级页表
-;   FSGSBASE —— 必须开：内核自己就在用 RDGSBASE（GS_complex.h::get_gs_base、
-;                scheduler/yield.asm）。关掉会立刻 #UD（2026-12-08 KVM 实测）。
-;                代价是用户态也能执行 WRFSBASE；这与 Linux 一致——FS base 仍是
-;                每任务保存的（切出读 MSR），arch_prctl 只是规范路径而非唯一路径。
+;   FSGSBASE —— 关：用户态只能经 arch_prctl 改 FS/GS base（低频操作），
+;                kernel 侧读 GS base 一律走 RDMSR IA32_GS_BASE，不依赖
+;                RDFSBASE/RDGSBASE。关闭后 WRFSBASE/WRGSBASE 在用户态 #UD，
+;                FS/GS base 的写入路径收敛成内核校验的唯一入口。
 ;   PKE   —— 纯 PKU 状态已剪枝，配套位一起关；WRPKRU 因此 #UD
 ;
 ; PCIDE 为什么保留：AddressSpace 的 CR3/INVPCID 路径已经在用 PCID 字段
@@ -80,9 +80,9 @@
 %define CR0_BASE_CLR  (CR0_EM | CR0_TS)
 
 %define CR4_BASE_SET  (CR4_DE | CR4_PAE | CR4_MCE | CR4_PGE | CR4_OSFXSR | \
-                       CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_PCIDE | CR4_OSXSAVE | CR4_SMEP | CR4_SMAP)
+                       CR4_OSXMMEXCPT | CR4_PCIDE | CR4_OSXSAVE | CR4_SMEP | CR4_SMAP)
 %define CR4_BASE_CLR  (CR4_PSE | CR4_PCE | CR4_UMIP | CR4_LA57 | \
-                       CR4_PKE)
+                       CR4_FSGSBASE | CR4_PKE)
 
 ; ── 32 位保护模式过渡基线 ─────────────────────────────────────────────
 ; AP 的 real → PE → 长模式要走两段：32 位段只需要 PAE（置 PG 的前提）
