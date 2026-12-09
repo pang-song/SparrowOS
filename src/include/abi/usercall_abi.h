@@ -63,6 +63,36 @@ inline constexpr uint64_t SPARROW_NR_EXIT     = 60; // class 2 BLOCK
  * 编号沿用 Linux x86_64（231）；真实 musl 程序用它收尾。 */
 inline constexpr uint64_t SPARROW_NR_EXIT_GROUP = 231; // class 2 BLOCK
 
+/* ── 0.1 thread_spawn（class 1 SHADOW，nr 0x1020，见
+ *    Docs/SparrowOS_user_call/spawn_thread_process_draft.md §2/§3）
+ *
+ * 参数：rdi = const struct sparrow_thread_ctx*，rsi = flags。
+ * 返回：新线程 tid（>0）/ -errno。
+ * FPU 不在结构里：新线程首次触碰 FPU 由内核交付「架构复位态」（§4）。 */
+inline constexpr uint64_t SPARROW_NR_THREAD_SPAWN = 0x1020; // class 1 SHADOW
+inline constexpr uint64_t SPARROW_RAX_THREAD_SPAWN =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_THREAD_SPAWN);
+
+inline constexpr uint32_t SPARROW_SPAWN_DETACHED = 0x1u;
+
+/* 线程创建上下文。字段只追加不改；reserved 必须为 0。
+ * rflags 不在 ABI：入口恒为 0x202。
+ * fs_base / gs_base：0 合法；非 0 必须在 user canonical 区。
+ * clear_child_tid：0 = 无；v1 无 futex 时仅「退出时写 0」，不做唤醒。 */
+struct sparrow_thread_ctx {
+    uint64_t rip;
+    uint64_t rsp;
+    uint64_t fs_base;
+    uint64_t gs_base;
+    uint64_t clear_child_tid;
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint32_t flags;
+    uint32_t reserved;
+};
+static_assert(sizeof(sparrow_thread_ctx) == 21 * sizeof(uint64_t),
+              "sparrow_thread_ctx layout is ABI");
+
 /* ── 0.1 TLS：arch_prctl（class 0 FAST，见
  *    Docs/SparrowOS_user_call/tls_fs_gs_0_1_draft.md §6）
  *
