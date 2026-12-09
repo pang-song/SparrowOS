@@ -5,7 +5,8 @@
  *   · 命令层只做「空间闸门 → 取租约 → 置 busy → spawn」，随后立即返回；
  *   · 引擎 fullmemdump 在独立 kthread 里跑，平台日志/进度/停止三个出口
  *     全部由本文件接管（info.log_line / progress / stop）；
- *   · 线程日志进 128B × 512 私有文本环，不碰 klog 也不碰日志卷；
+ *   · 线程日志进 128B × 512 私有文本环（64KiB，FPA exact 按需分配、用完释放），
+ *     不碰 klog 也不碰日志卷；
  *     `dump log` 在命令上下文吐进 kshell 切片（这时才随日志卷落盘）；
  *   · `dump stats` 读原子进度 + 该卷控制器每 SQ/CQ 累计计数；
  *   · `dump stop` 置停止旗标，≤2s 内 zombie_observe + release_kthread；
@@ -32,7 +33,8 @@
 #include "init/ravenfs/rfs_platform.h"            // rfs::platform_time_now
 #include "log/printk.h"
 #include "log/vprintkv2.h"
-#include "memory/main_phyaddr_access_window.h"    // main_window_vbase
+#include "memory/FreePagesAllocator.h"            // 环存储按需分配（exact）
+#include "memory/main_phyaddr_access_window.h"    // main_window_vbase / PHYACC_VA
 #include "memory/memory_base.h"
 #include "util/OS_utils.h"                        // strcmp_in_kernel
 #include "util/fullmemdump.h"
@@ -47,12 +49,54 @@
 namespace rfs_trimmed {
 namespace {
 
-/* ── 私有日志环（r8169 同款；转储行比其逐秒 TX 行少，512 行足够）── */
+/* ── 私有日志环（r8169 同款；转储行比其逐秒 TX 行少，512 行足够）──
+ *
+ * 存储不在 BSS 常驻：64KiB 只在 dump 作业期间需要，改为 FPA exact 分配
+ * （按需分配、交付完 `dump log` 且没有活跃 dump 时释放）。
+ * 分配失败不算致命：ring_push 丢弃该行并计数，`dump log` 返回空。 */
 constexpr uint32_t kLogLineBytes = 128;
 constexpr uint32_t kLogRingLines = 512;
-char g_log_ring[kLogRingLines][kLogLineBytes];
+constexpr uint64_t kLogRingBytes = (uint64_t)kLogRingLines * (uint64_t)kLogLineBytes;
+
+char* g_log_ring = nullptr;         ///< PHYACC_VA(g_log_ring_pa)；nullptr = 未分配
+phyaddr_t g_log_ring_pa = 0;        ///< FPA 返回的物理基址（exact 释放要它）
 volatile uint64_t g_log_head = 0;   ///< 已写入行数（单调）
 uint64_t g_log_read = 0;            ///< `dump log` 的读游标（命令上下文）
+volatile uint32_t g_log_dropped = 0;///< 环不可用时丢弃的行数（诊断用，gdb 可读）
+
+/// 确保环已分配（幂等；失败返回 false，调用方决定降级方式）。
+bool log_ring_ensure()
+{
+    if (g_log_ring != nullptr) return true;
+
+    buddy_alloc_params p = BUDDY_ALLOC_DEFAULT_FLAG;
+    p.exact_alloc = 1;                 // 必须配 free(pa, bytes, true)
+    KURD_t k{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        kLogRingBytes, p, page_state_t::kernel_pinned, k);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return false;
+
+    g_log_ring_pa = pa;
+    g_log_ring = reinterpret_cast<char*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    __builtin_memset(g_log_ring, 0, kLogRingBytes);
+    return true;
+}
+
+/// 释放环（只允许在没有活跃 dump 写者时调用；先摘指针再 free）。
+void log_ring_release()
+{
+    if (g_log_ring == nullptr) return;
+    const phyaddr_t pa = g_log_ring_pa;
+
+    g_log_ring    = nullptr;
+    g_log_ring_pa = 0;
+    __atomic_store_n(&g_log_head, 0ull, __ATOMIC_RELEASE);
+    g_log_read    = 0;
+    __atomic_store_n(&g_log_dropped, 0u, __ATOMIC_RELAXED);
+
+    if (pa != 0 && pa != FreePagesAllocator::INVALID_ALLOC_BASE)
+        (void)FreePagesAllocator::free(pa, kLogRingBytes, true);
+}
 
 /* ── 线程生命周期 / 进度（原子，不锁）── */
 uint64_t g_tid = 0;
@@ -95,9 +139,15 @@ void fmt(char* dst, uint32_t cap, const char* f, ...)
 
 void ring_push(const char* s, uint32_t n)
 {
+    if (s == nullptr) return;
+    /* 环未分配（分配失败 / 已释放）：丢弃该行并计数，绝不空指针写。 */
+    if (g_log_ring == nullptr) {
+        (void)__atomic_add_fetch(&g_log_dropped, 1u, __ATOMIC_RELAXED);
+        return;
+    }
     if (n >= kLogLineBytes) n = kLogLineBytes - 1u;
     const uint64_t head = __atomic_load_n(&g_log_head, __ATOMIC_RELAXED);
-    char* dst = g_log_ring[head % kLogRingLines];
+    char* dst = g_log_ring + (head % kLogRingLines) * kLogLineBytes;
     for (uint32_t i = 0; i < n; ++i) dst[i] = s[i];
     dst[n] = '\0';
     __atomic_store_n(&g_log_head, head + 1ull, __ATOMIC_RELEASE);
@@ -291,7 +341,10 @@ char dump_letter() { return g_letter; }
 
 void dump_log_reset()
 {
+    /* 新一轮开始：环必须先就位（幂等）；失败则保持 nullptr，写侧丢弃。 */
+    (void)log_ring_ensure();
     __atomic_store_n(&g_log_head, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_log_dropped, 0u, __ATOMIC_RELAXED);
     g_log_read = 0;
 }
 
@@ -337,6 +390,7 @@ uint32_t dump_log_drain(void (*fn)(void* ctx, const char* line), void* ctx,
 {
     if (skipped != nullptr) *skipped = 0;
     if (fn == nullptr) return 0;
+    if (g_log_ring == nullptr) return 0;   // 未分配 / 已释放：无内容可交付
 
     const uint64_t head = __atomic_load_n(&g_log_head, __ATOMIC_ACQUIRE);
     uint64_t from = g_log_read;
@@ -348,8 +402,17 @@ uint32_t dump_log_drain(void (*fn)(void* ctx, const char* line), void* ctx,
         from = oldest;
     }
     for (uint64_t i = from; i < head; ++i)
-        fn(ctx, &g_log_ring[i % kLogRingLines][0]);
+        fn(ctx, g_log_ring + (i % kLogRingLines) * kLogLineBytes);
     g_log_read = head;
+
+    /* 内容已交付，且没有活跃 dump 会再写（tid 已收尸 + 终局 phase）：
+     * 释放 64KiB。之后迟到的 ring_printf（如 reaped 行）由 null 判空丢弃。 */
+    const uint64_t phase = __atomic_load_n(&g_phase, __ATOMIC_ACQUIRE);
+    if (g_tid == 0 && (phase == (uint64_t)dump_phase::done ||
+                       phase == (uint64_t)dump_phase::failed ||
+                       phase == (uint64_t)dump_phase::stopped)) {
+        log_ring_release();
+    }
     return (uint32_t)(head - from);
 }
 
@@ -407,6 +470,13 @@ bool dump_start(char letter, dump_start_result* out)
     if (g_tid != 0) {
         fmt(out->reason, sizeof(out->reason), "dump_active tid=%lu",
             (unsigned long)g_tid);
+        return false;
+    }
+
+    /* 私有日志环（64KiB）在 hold 之前就位：拿不到内存直接拒绝启动，
+     * 比 spawn 之后才发现无日志可看要好收拾。 */
+    if (!log_ring_ensure()) {
+        fmt(out->reason, sizeof(out->reason), "log_ring_alloc");
         return false;
     }
 
