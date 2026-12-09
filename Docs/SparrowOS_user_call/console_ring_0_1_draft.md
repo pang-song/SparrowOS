@@ -568,7 +568,9 @@ TCG 必过（纯内存 + 阻塞调度，与硬件无关）；KVM 顺带。多进
 2. `usys: write(1/2) 接入双环（非阻塞里程碑版）`
 3. `kshell: uexec 1ms 轮询消费双环 + hex 回放 + stat 汇总`
 4. `userland: uwrite 测试程序 + /tests 打包 + 验收脚本`
-5. 本文件
+5. `usys: exit_group(231) 复用 do_exit`（M2）
+6. `userland: M2 输出完整性测试 + 验收脚本`
+7. 本文件
 
 ### 15.1 milestone 实测（TCG / SCRIPT 前端 / stock QEMU）
 
@@ -592,6 +594,20 @@ TCG 必过（纯内存 + 阻塞调度，与硬件无关）；KVM 顺带。多进
 - FPA：首跳 `delta=-640`（分配器首次做 2 MiB exact 切分的一次性水位），
   同一会话第二跳 `delta=0`，基线稳定，判为无逐进程泄漏。
 
+### 15.1.1 M2 实测（TCG，2026-12-10）
+
+命令：`scripts/kshell/console_ring_0_1_m2.txt`（4 个程序，`##SCRIPT_DONE## status=OK`，
+`0 PANIC`）：
+
+| 程序 | 实测 |
+|---|---|
+| `ubadptr` | `-EFAULT` 在内核内部消化，程序 `exit=7`；`stat stdout:writes=0` |
+| `uwrite_seq` | 三条 desc `seq=0/1/2`、`len=1/2/3`、hex `41` / `42 43` / `44 45 46` |
+| `uexitgroup` | 一条 `bye\n` desc；`termination kind=exited status=7` |
+| `uwrite_big` | `len=8192 / 8192 / 3616`，`seq=0/1/2`，`stat bytes=20000`；hex 逐字节匹配 pattern |
+
+同一会话 FPA：首跳 `-640`（已知一次性切分），其后全部 `delta=0`。
+
 ### 15.2 已知偏离（必须保留在案）
 
 - **`write` 当前是非阻塞版**：dispatcher 尚无 `priv_ctx` 影子上下文，class 1
@@ -603,5 +619,75 @@ TCG 必过（纯内存 + 阻塞调度，与硬件无关）；KVM 顺带。多进
 - 因无等待队列，`out_ring` 暂不含 `waiters` / `space_gen` 的唤醒路径
   （`space_gen` 字段保留，消费者仍 `+1`，留给后续阻塞实现）。
 - `stat_blocks` 在当前版本恒为 0（只有阻塞才计数）。
-- `exit_group`(231) 尚未接入；当前 `uwrite` 走 `exit(60)`。真实 musl 程序
-  会需要 `exit_group`，属后续一笔。
+- `exit_group`(231) 已在 M2 接入（class 2，单进程复用 `do_exit`），
+  `uexitgroup` 已实测 `status=7`；真实 musl 程序不再缺这一环。
+- 大写入的拆分由 `write` 内核侧完成（8 KiB/条），用户程序只看到返回总字节数；
+  M2 实测 20000 B → 8192/8192/3616。
+
+---
+
+## 16. 后续里程碑（2026-12-10 规划）
+
+> 只规划「输出通道」这条线；每个里程碑独立可验收，不把下一里程碑的假设
+> 塞进当前实现。
+
+### M2 — 输出通道完整性（非阻塞阶段收口）
+
+目标：把当前非阻塞 `write` 的语义边界全部变成可复现的测试，并补齐 libc
+最小面里与退出相关的硬缺口。
+
+| 项 | 内容 | 判据 |
+|---|---|---|
+| `exit_group` | nr=231 / class 2，单进程语义 = `do_exit` 复用 | 用户程序 `exit_group(7)` 被 reaper 记为 `exit=7` |
+| 大写入 | `uwrite_big` 写 20000 B | 3 条 desc（8192/8192/3616），seq 连续、内容逐字节正确 |
+| 野指针 | `uwrite_badptr` 写 `0xdeadbeef` | `-EFAULT`，无 PANIC（证明 §4 生效） |
+| 退出即输出 | `uwrite_exitgroup` 写 1 条后立刻 `exit_group` | 收尸前 uexec 已回放该条 |
+| 连续运行 | 同一会话连跑多个程序 | 每跳 FPA 稳定，第二跳起 `delta=0` |
+
+本里程碑**不引入**阻塞、不碰调度器；环满行为继续是 short write / `-EAGAIN`。
+
+### M3 — 阻塞写入（需要 `priv_ctx` 影子上下文）
+
+目标：让 `write` 真正兑现 class 1 SHADOW 的契约，环满时阻塞而不是失败。
+
+前置（缺一不可）：
+1. task v3 的竖直切换落地：`priv_stack` + `priv_ctx` + IF=1 可抢占；
+   `int 227` 的 class 1 入口切影子，返回沿保存帧恢复。
+2. `Docs/Sched/priv_stack_layout.md` 的栈布局与 guard page 已实现并自检。
+
+本里程碑内容：
+- `out_ring` 增加 `waiters`（`locked_list<task*>`）与 `space_gen` 唤醒 token；
+- 写者环满：`block_if_equal(waiters, &space_gen, token, wait_other)`，
+  判谓词与入队必须在 `q->lock` 同一临界区；**不得持 `ring->lock` 睡觉**；
+- 消费者 `tail++` 后 `space_gen++` → `bq_pop_all` → 出锁 `bq_flush_pending`；
+- `stat_blocks` 开始有真实计数。
+
+验收：环满写者不占 CPU、drain 后继续；无丢唤醒；`uexec timeout` 到点仍能
+返回且不把内核锁死（超时进程资源保留的既有限制不变）。
+
+### M4 — 真实 libc hello（静态 musl）
+
+目标：`printf("hello\n")` 走真实 libc 路径落到本输出环。
+
+前置：`Docs/SparrowOS_user_call/libc_capability_0_1_draft.md` 的 TLS/FPU/
+auxv/stdio 面就绪；`exit_group` 已在 M2 补齐。
+
+验收：静态 musl `hello` 由 `uexec` 启动，kshell 回放 `hello\n` 的 desc，
+退出码正确，无 PANIC。
+
+### M5 — 0.2 重定向（不在 0.1）
+
+把消费者从 `exec_log_slice` 换成 VFS 文件；`write` ABI 与环布局不变。
+仅作方向锚点，不排期。
+
+### 依赖关系
+
+```
+M2（非阻塞收口 + exit_group）
+  └─ M3（priv_ctx 影子 + 阻塞写）── 独立于 M4 的 libc 面
+       └─ M4（musl hello）── 还依赖 libc/TLS 线
+            └─ M5（0.2 VFS 重定向）
+```
+
+M3 与 M4 可以并行推进，但 M3 的调度器改动必须先有设计方对 task v3 竖直
+切换的拍板；M2 不需要任何新架构决策，可立即开工。
