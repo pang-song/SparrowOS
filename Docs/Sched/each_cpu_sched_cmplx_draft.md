@@ -1,0 +1,225 @@
+# `each_cpu_sched_cmplx` — 每核调度域结构体收归 设计草案
+
+> 状态：**draft（非契约，可随时覆盖）** — 2026-12-09
+> 参与者：设计方（PS）决策 / AI（Raven）调研与方案
+> 本文只写最终设计结论；博弈过程与否决理由进 git commit message（`HISTORIAN.md` §一.3）
+
+---
+
+## 0. 一句话目标
+
+把**调度器业务**的每核状态从「4096 定长 .bss 数组 + 各自独立的 FPA 数组 + 散落指针」
+收归成**一个每核大结构体数组** `each_cpu_sched_cmplx[logical_processor_count]`，
+用 FPA exact 一次性分配、永不释放（**明确不支持 CPU 热插拔**）。
+
+### 0.1 设计方裁决记录（2026-12-09，五条）
+
+| # | 裁决 | 落点 |
+|---|---|---|
+| 1 | 命名 `each_cpu_rt_private` → **`each_cpu_sched_cmplx`** | 全文 / §2 |
+| 2 | 只溶解**调度器业务**；其它 per-processor 结构功能边界清晰就不动 | §1.1 收 / §1.2 不收 |
+| 3 | 早期异常**只能空指针跳过**，其唯一后果**有且仅有 panic** | §1.3 |
+| 4 | `AddressSpace::tlb_holding_bitmap` 是 AddressSpace 自己的成员，**不收** | §1.2 |
+| 5 | `each_cpu_at(pid)` 越界 **0 容忍，直接 panic**（WRAITH `G8` 的"只记录不 panic"作废） | §7 |
+
+---
+
+## 1. 范围
+
+### 1.1 收（调度器业务，边界同属 `src/scheduler/` + `Scheduler/sched_handoff.h`）
+
+| 溶解对象 | 现状 | 现位置 |
+|---|---|---|
+| `per_processor_scheduler sched` | `global_schedulers[]`，FPA exact + placement new | 定义 `per_processor_scheduler.cpp:589`；分配 `kinit.cpp:219-235` |
+| `sched_commit_area commit` | `g_sched_commit[]`，FPA exact + memset | `per_processor_scheduler.cpp:139, 247-258` |
+| `task* volatile running` | **`.bss[4096]`，32 KiB** | `per_processor_scheduler.cpp:89`（声明 `sched_handoff.h:34`） |
+| `task* volatile leaving` | **`.bss[4096]`，32 KiB** | `per_processor_scheduler.cpp:90`（`sched_handoff.h:43`） |
+| `volatile uint8_t in_sched` | **`.bss[4096]`，4 KiB** | `per_processor_scheduler.cpp:91`（`sched_handoff.h:47`） |
+| `g_sched_ncpu`（核数快照） | 全局标量 | `per_processor_scheduler.cpp:92`（`sched_handoff.h:50`） |
+
+### 1.2 不收（功能边界清晰，不动 —— 设计方 2026-12-09 裁决）
+
+| 对象 | 为什么不动 |
+|---|---|
+| `ktime::per_cpu_timer_base`（`g_timer_bases[]`） | **设计方裁决不收**，留在 ktime。`Docs/Sched/per_cpu_timer_draft.md` §九.2 已定项（"与 `global_schedulers` 同命运、不挂 `per_processor_scheduler`、不新增 GS 槽"）**原样有效，本次不改判** |
+| `excstats::g_cpu[4096]`（≈2.19 MiB .bss） | 异常统计，非调度器业务，边界清晰 |
+| `AddressSpace::tlb_holding_bitmap` | **设计方裁决不收** —— 它是 `AddressSpace` 自己的成员（每实例一份），语义是"哪些核欠我一次失效"，不是 per-CPU 私有 |
+| `HCB_ARRAY`、`fpa statistics_arr`、`kspace_pagetable_statistics`、`g_panic_slots`、`global_pt_blackboxes`、NVMe `sqs/cqs`、`gs_complex_t`、hdstacks | 已是正确形态（指针 + 启动期按 `logical_processor_count` 分配），缺的只是一两行边界断言，不是重构 |
+| `g_gs_by_apicid[]` | 索引键是 **x2APIC ID** 不是 pid，与本结构不同域 |
+
+> 调研全景（含 memory / 驱动 / utils 的逐条清单与越界清单）见本轮调研记录；
+> 本文件只落**已拍板的设计**，不复述调研过程。
+
+### 1.3 早期异常策略（设计方 2026-12-09 裁决）
+
+**早期异常的唯一后果有且仅有一个：panic。**
+
+- 能跳过的地方（访问器发现结构体未就绪）→ 空指针跳过；
+- 跳不过的地方（例如异常路径里要重调度）→ 就让它 panic，**不为早期异常做兜底/双份存储**。
+- 本次范围下实测**无早期窗口**：异常/IRQ 路径对调度侧数据的唯一引用是
+  `user_fault.cpp:119/206` 的 `get_self_scheduler()->next_task_with_routine()`，
+  而 ring3 斩杀远晚于 `kernel_start`；`g_cpu_running/leaving/in_sched`、
+  `g_sched_commit`、`global_schedulers` 在异常/IRQ 路径**零引用**。
+  （原方案里的 `exc_stats` 才有 IDT 早于 FPA 的窗口 —— 它已移出范围，问题消解。）
+
+---
+
+## 2. 结构体
+
+```cpp
+// src/include/Scheduler/each_cpu_sched_cmplx.h   （只声明，不新增 .cpp，不动 CMake）
+struct each_cpu_sched_cmplx {
+    per_processor_scheduler   sched;      // 溶解 global_schedulers[pid]；alignas(64)
+    sched_commit_area         commit;     // ⚠️ frame 必须保持是首字段（见 §9.1）
+    task* volatile            running;    // 溶解 g_cpu_running[pid]
+    task* volatile            leaving;    // 溶解 g_cpu_leaving[pid]
+    volatile uint8_t          in_sched;   // 溶解 g_cpu_in_sched[pid]
+};
+
+static each_cpu_sched_cmplx* g_each_cpu_sched_cmplx;   // .bss 只留指针
+static uint32_t              g_each_cpu_sched_cmplx_ncpu;   // 取代 g_sched_ncpu
+```
+
+- **`sched_commit_area` 从 `per_processor_scheduler.cpp` 内部挪进本头文件**（它是本结构的
+  一个成员，必须对成员声明可见）；`per_processor_scheduler` 仍留在
+  `per_processor_scheduler.h`，本头 include 它 —— **不产生循环包含**
+  （`per_processor_scheduler.h` 不 include 本头）。
+- `g_sched_ncpu` 更名为 `g_each_cpu_sched_cmplx_ncpu`（全局快照，非每核字段）。
+- `sched_commit_area::sched` 字段 v1 **保留**（`sched_commit_publish:202` 用它取
+  `sched_lock`），不动它 = 少改一行；后续可选清理。
+
+### 2.1 访问器
+
+```cpp
+// 本核（热路径）：GS 槽 6 → &g_each_cpu_sched_cmplx[fast_get_processor_id()]
+inline each_cpu_sched_cmplx& each_cpu_self();
+// 跨核：上界 = g_each_cpu_sched_cmplx_ncpu，越界直接 panic（0 容忍，见 §7）
+each_cpu_sched_cmplx& each_cpu_at(uint32_t pid);
+```
+
+**GS 槽位**（`src/include/arch/x86_64/abi/GS_Slots_index_definitions.h`，现用 0~5）：
+
+| 槽 | 语义 | 变化 |
+|---|---|---|
+| 5 `PROCESSOR_SCHEDULER_GS_INDEX` | `per_processor_scheduler*` | **语义不变**，值改为 `&g_each_cpu_sched_cmplx[pid].sched` ⇒ `get_self_scheduler()`（`per_processor_scheduler.cpp:597-599`）**函数体与 13 个调用点零改动** |
+| **6 `EACH_CPU_SCHED_CMPLX_GS_INDEX`（新增）** | `each_cpu_sched_cmplx*` | 给 `commit` / `running` / `leaving` / `in_sched` 的本核快路径用 |
+
+备选（不推荐）：只开槽 6，`get_self_scheduler()` 改成 `&read_gs_u64(6)->sched`
+——省一个槽，代价是热路径多一次解引用 + 改一个被 13 处调用的函数。
+
+写入点**只有两处**：`kinit.cpp:238`（BSP）与 `kinit.cpp:351`（AP 自己的 GS 落地），
+两处各写 5、6 两个槽。
+
+---
+
+## 3. 分配（设计方 2026-12-09 裁决：FPA exact、不释放、不支持热插拔）
+
+抄 `kinit.cpp:219-235` / `time.cpp:181-201` 的既有范式：
+
+```cpp
+const uint64_t bytes = (uint64_t)n * sizeof(each_cpu_sched_cmplx);
+const uint64_t pages = (bytes + 0xFFFull) >> 12;
+phyaddr_t pbase = FreePagesAllocator::alloc(pages << 12, BUDDY_ALLOC_EXACT,
+                                            page_state_t::kernel_pinned, kurd);
+g_each_cpu_sched_cmplx = reinterpret_cast<each_cpu_sched_cmplx*>(PHYACC_VA(pbase));
+__builtin_memset(g_each_cpu_sched_cmplx, 0, pages << 12);   // 只清字节区
+for (uint32_t i = 0; i < n; ++i)
+    new (&g_each_cpu_sched_cmplx[i]) each_cpu_sched_cmplx();  // 非平凡类型必须真构造
+```
+
+- **不登记独立 VM 区间**，走主窗口 `PHYACC_VA`（与 NVMe DMA 数组、`g_sched_commit` 同源）；
+- **没有 free 路径**：`page_state_t::kernel_pinned` 维持到 panic。
+  **"明确不支持 CPU 热插拔"写进 struct 头注**，否则后人会以为是漏了释放；
+- `n` 沿用 `sched_handoff_init()` 的 fail-fast：`n==0 || n>MAX_PROCESSORS_COUNT → MAX`，
+  `n > 64 → init_fatal::halt`（affinity u64 掩码限制，`per_processor_scheduler.cpp:238-239`）；
+- `per_processor_scheduler` 含 `spinlock_cpp_t` / `task idle` / `list_doubly`（非平凡）
+  ⇒ **必须 placement new**，禁止只 memset（宪法 §3.4.1）。
+
+---
+
+## 4. 初始化时序
+
+现状（`kinit.cpp`，均在 AP 启动前）：
+
+```
+:219-235  alloc global_schedulers + placement new + placed_init(cx->stacks_ptr, i)
+:237      sched_handoff_init()  → alloc g_sched_commit + 清 4096 项 + 提交栈领地
+:238      gs_u64_write(slot5, &global_schedulers[self])
+:242      ktime::timer_base_init()        ← 不动（§1.2）
+:351      AP 侧 gs_u64_write(slot5, ...)  ← 同步改写 slot5 + slot6
+```
+
+收归后：`:219-238` 三段合并成**一次 `each_cpu_sched_cmplx_init()`**
+（分配 → 逐核 placement new + `placed_init` → 提交栈领地 → 写槽 5/6 → 记 ncpu），
+`:242` timer 与 AP 侧 `:351` 位置不变。**调用时机完全不变 ⇒ 无新的时序风险。**
+
+---
+
+## 5. 溶解映射（旧 → 新）
+
+| 旧访问 | 新访问 | 位置 |
+|---|---|---|
+| `global_schedulers[pid]` / `get_other_scheduler(pid)` | `each_cpu_at(pid).sched` | `per_processor_scheduler.cpp:626-629`（**当前零上界**，收归时一并收口，见 §7-B） |
+| `get_self_scheduler()` | 不变（槽 5） | `per_processor_scheduler.cpp:597` |
+| `&g_sched_commit[cidx]` | `&each_cpu_self().commit` | `:447`（原 `cidx = self_cpu < g_sched_ncpu ? : 0` 静默回绕 → 消失） |
+| `g_cpu_running[i]` | `each_cpu_at(i).running`（跨核扫）/ `each_cpu_self().running`（本核） | `:177/:261/:325/:533-534`、`sched_kshell_commands.cpp:73` |
+| `g_cpu_leaving[i]` | 同上 | `:193/:212/:262/:326/:338/:520` |
+| `g_cpu_in_sched[i]` | 同上 | `:194/:213/:263/:539/:621`、`kthread_interfaces.cpp:256/264` |
+| `g_sched_ncpu` | `g_each_cpu_sched_cmplx_ncpu` | `:234/:323/:334/:446`、`sched_kshell_commands.cpp:68` |
+
+**跨文件调用点只有两个**：`src/scheduler/sched_kshell_commands.cpp` 与
+`src/scheduler/kthread_interfaces.cpp`；其余全在 `per_processor_scheduler.cpp` 内。
+
+`MAX_PROCESSORS_COUNT` 的 `< MAX` 门在收归后**多数自然消失**：本核访问走 GS 槽
+（无需索引，无需边界），跨核访问统一走 `each_cpu_at()`（一个上界）。
+
+---
+
+## 6. 提交拆分（bisect-safe，宪法 §7）
+
+| 跳 | 内容 | 每跳验证 |
+|---|---|---|
+| **1** | 新头文件 + FPA 分配 + 槽 6 + ncpu 改名；溶解 `sched_commit_area` + `running/leaving/in_sched`（`sched_commit_publish` 一个函数内三者联动，必须同跳） | `build-gcc` + `run-script.sh --mode kvm --script /scripts/smoke.txt` + **`fpu_0_1_0_{nm,mf,xm}`**（交接路径强相关） |
+| **2** | 溶解 `global_schedulers`（`get_other_scheduler` 收口 + 上界落地） | 同上 + `affinity_stress.txt`（跨核选核） |
+| **3** | 收尾：删 `.bss` 三数组与 `g_sched_commit` 残留、删 `MAX_PROCESSORS_COUNT` 余留引用、文档同步 | 同跳 1 |
+
+**同 commit 必须同步 `Docs/LockDiscipline.md`**（宪法红线 6）：`:87` 那行明确写着
+"`sched_commit_publish` 在 `prev->task_lock` 内完成…清 `g_cpu_leaving`"——
+跳 1 改了 `g_cpu_leaving` 的宿主，跳 2 让 `sched_lock` 换宿主（数组元素 → 结构体成员），
+两跳都要碰该行。
+
+---
+
+## 7. 越界处置（设计方 2026-12-09 裁决：**0 容忍，直接 panic**）
+
+`each_cpu_at(pid)` 的上界 = `g_each_cpu_sched_cmplx_ncpu`，**越界不兜底、不降级、不只记录，
+直接 `panic_with_kurd(...)` fail-fast**。
+
+- pid 来自 `task::belonged_processor_id`，可被踩坏；越界后原本会「链链表 + 取放
+  `sched_lock`」写野内存（WRAITH `P3/MS-11`）。0 容忍 = 把「索引被踩」当场定性为真 bug，
+  宁可 panic 也不静默损坏。
+- 与 §1.3 同一口径：**早期/坏数据的唯一后果就是 panic**，不做任何兜底分支。
+- WRAITH 补丁 `G8` 的"只记录不 panic"建议**按本裁决作废**（不再落地）。
+- 现状零上界（`per_processor_scheduler.cpp:626-629`）随之补上 —— 这是收归的一部分，
+  不是可选项。
+
+---
+
+## 8. 风险与硬约束
+
+| # | 约束 | 依据 |
+|---|---|---|
+| 9.1 | **`sched_commit_area::frame 必须是首字段`**（asm `r12 = &area` → `mov rsp, r12` 直接把 `&area` 当帧指针）。嵌进大结构体不破坏它（成员内偏移不变），但**禁止重排 `sched_commit_area` 内部字段** | `yield.asm:166-182` |
+| 9.2 | `sched_commit_publish` 运行在 4 KiB 提交栈上，**禁止任何堆分配**；经 GS 槽 6 取结构体指针不涉及分配，合规 | `per_processor_scheduler.cpp:151-154` |
+| 9.3 | `ktime` 的 4 处 `g_timer_bases == nullptr` 守卫（`time.cpp:227/281/307/329`）**不受影响**（timer 不收） | §1.2 |
+| 9.4 | 本结构**不在** `gs_complex_t` 里：后者是 init.elf 所有的 ABI 容器（`phase_3b.cpp:247` 分配），内核每核私有状态另起 FPA 数组 + GS 快指针，边界干净 | `GS_complex.h` |
+| 9.5 | 提交栈领地 `commit_stack_territory`（`per_processor_scheduler.cpp:266-316`）仍需独立 VA 映射（有 guard 页），**不并入**本结构的物理分配 | 同左 |
+
+---
+
+## 9. 收益
+
+- `.bss` 减 **68 KiB**（三数组 4096 项 → ncpu 项，实践中 ncpu ≤ 64）；
+- 每核调度域状态从 4 个载体（2 个 FPA 数组 + 1 个 .bss 数组 + 指针）→ **1 个数组、1 个指针、1 个 GS 槽**；
+- 跨核索引从 6 处散落上界 → **1 个 `each_cpu_at()`**，`get_other_scheduler` 零上界洞（WRAITH `P3/MS-11`）随收归消解；
+- `cidx` 静默回绕（`:446`）、`g_sched_ncpu ?: MAX` 退化扫描（`:323/:334`）等防御分支一并消失。
