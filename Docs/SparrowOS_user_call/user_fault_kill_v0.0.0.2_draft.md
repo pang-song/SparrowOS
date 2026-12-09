@@ -66,7 +66,8 @@ struct termination_record_t {
 ```cpp
 constexpr uint32_t VECTOR_COUNT = 32;
 
-struct cpu_stats_t {
+// 存储已溶解进每核 gs_complex_t（GS_complex.h）：
+struct exc_stats_t {
     uint64_t count[32];       // 进入该向量的次数（任意 CPL）
     uint64_t user_count[32];  // 其中 CS.RPL == 3
     uint64_t user_kills;      // 用户态异常斩杀总次数
@@ -76,12 +77,13 @@ struct cpu_stats_t {
     uint64_t last_rip;
     uint64_t last_cr2;
 };
-
-extern cpu_stats_t g_cpu[MAX_PROCESSORS_COUNT];   // .bss，kernel.elf 内分配
+// gs_complex_t::exc_stats —— 每核一份，取代原 excstats::g_cpu[MAX_PROCESSORS_COUNT]
 ```
 
-- 写入：异常入口 `excstats::count(vec, from_user)`，per-CPU 无锁自增；
-  越界向量/CPU 静默丢弃（计数是旁路，不能成为新的故障源）。
+- 写入：异常入口 `excstats::count(vec, from_user)`，写本核 `gs_complex_t::exc_stats`，
+  per-CPU 无锁自增；越界向量静默丢弃（计数是旁路，不能成为新的故障源）。
+- 访问：本核 `get_gs_base()->exc_stats`；跨核按
+  `conjucnt_GSs.vbase() + p * GS_COMPLEX_STRIDE` 定位。
 - 读取：kshell `excstat` 命令。因为读侧可能看到 64 位字段的半更新快照，
   这是**诊断数据**，不做事务语义；`user_kills` 最后自增，保证看到它变化时
   现场字段已经写完。
@@ -150,7 +152,8 @@ excstat cpu1: user_kills=3
   last-kill: tid=0xffff800202009a10 vec=0(DE) err=0x0 rip=0x401029 cr2=0x0
 ```
 
-- `reset` 在跑用例前清零，delta 更直观；
+- `reset` 在跑用例前清零，delta 更直观；它只清 `gs_complex_t::exc_stats`
+  （count/user_count/user_kills/last_*），**不清** `out_interrupt_count`（硬件中断递送计数）。
 - 计数器是硬件事件的旁路证据，与串口日志是否被读无关。
 
 ### 5.2 `uexec` 收尾

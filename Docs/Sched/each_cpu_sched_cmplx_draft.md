@@ -42,7 +42,7 @@
 | 对象 | 为什么不动 |
 |---|---|
 | `ktime::per_cpu_timer_base`（`g_timer_bases[]`） | **设计方裁决不收**，留在 ktime。`Docs/Sched/per_cpu_timer_draft.md` §九.2 已定项（"与 `global_schedulers` 同命运、不挂 `per_processor_scheduler`、不新增 GS 槽"）**原样有效，本次不改判** |
-| `excstats::g_cpu[4096]`（≈2.19 MiB .bss） | 异常统计，非调度器业务，边界清晰 |
+| ~~`excstats::g_cpu[4096]`~~ → 已溶入 `gs_complex_t::exc_stats` | 本任务改判：异常统计随 GS 复合体走（每核 560 B），不再保留全局数组；不属于调度器域 |
 | `AddressSpace::tlb_holding_bitmap` | **设计方裁决不收** —— 它是 `AddressSpace` 自己的成员（每实例一份），语义是"哪些核欠我一次失效"，不是 per-CPU 私有 |
 | `HCB_ARRAY`、`fpa statistics_arr`、`kspace_pagetable_statistics`、`g_panic_slots`、`global_pt_blackboxes`、NVMe `sqs/cqs`、`gs_complex_t`、hdstacks | 已是正确形态（指针 + 启动期按 `logical_processor_count` 分配），缺的只是一两行边界断言，不是重构 |
 | `g_gs_by_apicid[]` | 索引键是 **x2APIC ID** 不是 pid，与本结构不同域 |
@@ -60,7 +60,8 @@
   `user_fault.cpp:119/206` 的 `get_self_scheduler()->next_task_with_routine()`，
   而 ring3 斩杀远晚于 `kernel_start`；`g_cpu_running/leaving/in_sched`、
   `g_sched_commit`、`global_schedulers` 在异常/IRQ 路径**零引用**。
-  （原方案里的 `exc_stats` 才有 IDT 早于 FPA 的窗口 —— 它已移出范围，问题消解。）
+  （`exc_stats` 已溶入 `gs_complex_t`，其初始化随 GS 复合体在 IDT 之前完成，
+  不像原方案那样有 IDT 早于 FPA 的窗口 —— 问题消解。）
 
 ---
 

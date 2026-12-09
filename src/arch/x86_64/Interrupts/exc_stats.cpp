@@ -4,36 +4,34 @@
  * 见 include/arch/x86_64/Interrupt_system/exc_stats.h 的契约。
  * 纪律：
  *   · 计数路径在异常入口（IF=0），只做数组自增，不加锁、不分配、不打印；
- *   · 数组落 .bss（静态零初始化），无全局构造函数；
- *   · 越界 CPU / 向量号静默丢弃：计数是旁路，不能把异常入口变成新的故障源。
+ *   · 计数槽住在每核 gs_complex_t::exc_stats（无全局数组、无构造函数）；
+ *   · 越界向量号静默丢弃：计数是旁路，不能把异常入口变成新的故障源。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
 
-#include "arch/x86_64/cpuid_intel.h"   // fast_get_processor_id()
+#include "arch/x86_64/abi/GS_complex.h"
+#include "arch/x86_64/mem_init.h"      // conjucnt_GSs
+
+extern uint32_t logical_processor_count;
 
 namespace excstats {
-
-cpu_stats_t g_cpu[MAX_PROCESSORS_COUNT] = {};
 
 void count(uint8_t vec, bool from_user)
 {
     if (vec >= VECTOR_COUNT) return;
-    const uint32_t cpu = fast_get_processor_id();
-    if (cpu >= MAX_PROCESSORS_COUNT) return;
+    exc_stats_t& s = get_gs_base()->exc_stats;
 
-    ++g_cpu[cpu].count[vec];
-    if (from_user) ++g_cpu[cpu].user_count[vec];
+    ++s.count[vec];
+    if (from_user) ++s.user_count[vec];
 }
 
 void record_user_kill(uint64_t tid, uint8_t vec, uint64_t errcode,
                       uint64_t rip, uint64_t cr2)
 {
     if (vec >= VECTOR_COUNT) return;
-    const uint32_t cpu = fast_get_processor_id();
-    if (cpu >= MAX_PROCESSORS_COUNT) return;
+    exc_stats_t& s = get_gs_base()->exc_stats;
 
-    cpu_stats_t& s = g_cpu[cpu];
     s.last_tid     = tid;
     s.last_vector  = vec;
     s.last_errcode = errcode;
@@ -73,8 +71,11 @@ const char* vector_name(uint8_t vec)
 
 void reset()
 {
-    /* 原始字节区（per-CPU 计数槽），不是需要构造的对象。 */
-    __builtin_memset(g_cpu, 0, sizeof g_cpu);
+    for (uint32_t p = 0; p < logical_processor_count; ++p) {
+        gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() +
+                                           p * GS_COMPLEX_STRIDE);
+        __builtin_memset(&cx->exc_stats, 0, sizeof cx->exc_stats);
+    }
 }
 
 }  // namespace excstats

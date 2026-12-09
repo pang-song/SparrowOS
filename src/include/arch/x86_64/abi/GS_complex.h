@@ -33,6 +33,24 @@ struct pcid_complex_t{
     pcid_entry_t entries[6];//0号槽清0
     uint8_t now_using_pcid_idx;
 };
+
+// ── 每核硬件异常计数（原 excstats::g_cpu[] 的 per-CPU 槽，v0.0.0.2） ─────
+// 只统计 IDT 架构异常向量 0..31；32 以上属于软中断/IPI/外部中断，走
+// out_interrupt_count（本结构之外的独立口径）。
+// 写入：异常入口（本核，IF=0）只做数组自增；读侧（kshell excstat）允许
+// 看到 64 位字段的半更新快照 —— 诊断用，不做事务语义。
+struct exc_stats_t {
+    uint64_t count[32];       // 进入该向量的次数（任意 CPL）
+    uint64_t user_count[32];  // 其中 CS.RPL == 3
+    uint64_t user_kills;      // 用户态异常触发斩杀的总次数
+    // 最近一次用户态斩杀（写者 = 发生核；读者 = 任意核）
+    uint64_t last_tid;        // task*（内核 VA）
+    uint64_t last_vector;     // 向量号
+    uint64_t last_errcode;    // 硬件错误码（无错误码向量为 0）
+    uint64_t last_rip;        // 故障指令 RIP
+    uint64_t last_cr2;        // #PF 的 CR2；其余为 0
+};
+static_assert(sizeof(exc_stats_t) == 560, "exc_stats_t layout changed");
 // ── GS 复合体结构 ─────────────────────────────────────────────────────────
 struct  alignas(4096) gs_complex_t {
     // ═══════════════════════════════════════════════════════════════════════
@@ -42,6 +60,9 @@ struct  alignas(4096) gs_complex_t {
     // ── 中断函数指针表 ─────────────────────────────────────────────────────
     interrupt_token_t tokens[256];
     spinlock_cpp_t    tokens_lock;  // 保护 tokens[] 读写
+
+    // ── 每核硬件异常统计（溶解自 excstats::g_cpu[]） ──────────────────────
+    exc_stats_t exc_stats;
 
     // ── GDT + TSS ─────────────────────────────────────────────────────────
     x64_gdtentry        gdt[6];

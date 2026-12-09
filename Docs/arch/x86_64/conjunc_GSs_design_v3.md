@@ -59,7 +59,7 @@ v2 用 `_pad0[0x10C0 - 0x10A8]`、`_pad1[0x4000 - 0x30C0]` 等手动计算推着
 
 1. **去 ABI 耦合** — 如果每个字段的 offset 都变成 ABI，改字段排序或增删字段就需要更新所有 `[gs:offset]` 的引用处。v2 的手算 _pad 体系本质上是手写 ABI 表，改了 struct 就得重算。
 2. **编译器保证正确性** — `offsetof` 比手算可靠，`packed` + 编译器自动排列比手写 _pad 可维护。
-3. **热路径性能不损失** — C++ `complex->tokens[vec]()` 编译为 `mov rax, [gs:offset_of_tokens + vec*24]; call [rax]`，与手动 `[gs:0x800 + vec*24]` 效果相同，但前者不依赖偏移常数。
+3. **热路径性能不损失** — C++ `complex->tokens[vec]()` 编译为 `mov rax, [gs:offset_of_tokens + vec*32]; call [rax]`，与手动 `[gs:0x800 + vec*32]` 效果相同，但前者不依赖偏移常数。
 
 ---
 
@@ -189,7 +189,8 @@ ap_bootstrap_init():
 
 | 子系统 | 注入字段 | 类型 | 用途 |
 |--------|---------|------|------|
-| 中断子系统 | `tokens[256]` | `interrupt_token_t[256]` (24B × 256) | 256 向量中断 token 表 |
+| 中断子系统 | `tokens[256]` | `interrupt_token_t[256]` (32B × 256) | 256 向量中断 token 表 |
+| 中断子系统 | `exc_stats` | `exc_stats_t` (560B) | 每核架构异常向量 0..31 计数 + 用户态斩杀现场（原 `excstats::g_cpu[]`） |
 | GDT/TSS 子系统 | `gdt[6]` | `x64_gdtentry[6]` | 全局描述符表（Kcode/Kdata/Ucode/Udata + TSS 描述符） |
 | GDT/TSS 子系统 | `tss_descriptor` | `TSSDescriptorEntry` | TSS 段描述符（基址 = &tss） |
 | GDT/TSS 子系统 | `tss` | `TSSentry` | 任务状态段（含 IST 栈指针） |
@@ -232,16 +233,19 @@ struct interrupt_token_t {
 gs_complex_t (packed, alignas 4096):
 
   0x0000  slots[256]                      256 × 8   = 2048 B
-  0x0800  tokens[256]                     256 × 24  = 6144 B
-  0x2000  gdt[6]                          6 × 8     = 48 B
-  0x2030  tss_descriptor                  1 × 16    = 16 B
-  0x2040  tss                             1 × 104   = 104 B
-  0x20A8  fpu_area[XSAVE_SIZE_MAX]        8192 B    (alignas(64) → 0x20C0 起步)
-  0x40C0  local_ipi_complex               16 B      (alignas(64))
-  0x40D0  padding[6]                      6 × 8     = 48 B
-  0x4100  stacks_ptr                      8 B
+  0x0800  tokens[256]                     256 × 32  = 8192 B
+  0x2800  tokens_lock                     1 B
+  0x2808  exc_stats                       560 B     (8B 对齐，x86exc 计数 + 斩杀现场)
+  0x2A38  gdt[6]                          6 × 8     = 48 B
+  0x2A68  tss_descriptor                  1 × 16    = 16 B
+  0x2A78  tss                             1 × 104   = 104 B
+  0x2B00  fpu_area[XSAVE_SIZE_MAX]        8192 B    (alignas(64) 起点本就 64B 对齐)
+  0x4B00  local_ipi_complex               16 B      (alignas(64))
+  0x4B10  padding[6]                      6 × 8     = 48 B
+  0x4B40  pcid_complex                    104 B
+  0x4BA8  stacks_ptr                      8 B
   ──────────────────────────────
-  sizeof ≈ 0x4108 → alignas(4096) → 0x5000
+  sizeof = 0x5000（尾部 padding 至 4096 倍数）
   GS_COMPLEX_STRIDE = 0x5000 (= 20 KB, 5 页)
 ```
 

@@ -14,7 +14,6 @@
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_complex.h"
-#include "arch/x86_64/abi/base.h"                  // MAX_PROCESSORS_COUNT
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
 
 // ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
@@ -200,8 +199,10 @@ KURD_t cmd_excstat(const line_t* line, exec_log_slice& out) {
     }
 
     const uint32_t pc = logical_processor_count;
-    for (uint32_t p = 0; p < pc && p < MAX_PROCESSORS_COUNT; ++p) {
-        const excstats::cpu_stats_t& s = excstats::g_cpu[p];
+    for (uint32_t p = 0; p < pc; ++p) {
+        const gs_complex_t* cx =
+            (const gs_complex_t*)(conjucnt_GSs.vbase() + p * GS_COMPLEX_STRIDE);
+        const exc_stats_t& s = cx->exc_stats;
         out.print(klog::level::NOTICE,
                   "excstat cpu%u: user_kills=%llu\n",
                   (unsigned)p, (unsigned long long)s.user_kills);
