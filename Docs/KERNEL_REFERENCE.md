@@ -112,7 +112,7 @@ kernel/
 | `PCIe/base.h` + `prased.h` | PCIe 枚举与解析 |
 | `i8042.h` | 键盘控制器 |
 | `serial_port.h` | **三端共用**轮询串口（16550）：`g_uart_base_port` / `serial_set_base_port` / `serial_port_init` / `polling_putc` / `polling_puts`；实现见 `src/arch/x86_64/core_hardwares/serial/serial_port.cpp`（CMake `serial_module`，同时注入 kernel.elf / init.elf / panic.elf） |
-| `PortDriver.h` | kernel.elf 独有：串口发送环 + 服务线程（`serial_init_stage1/2`）；串口本体已并入 `serial_port.h` |
+| `PortDriver.h` | kernel.elf 独有：串口发送环 + 服务线程（`serial_init_stage1/2`）；串口本体已并入 `serial_port.h`。发送环不再常驻 BSS，`serial_init_stage2()` 真正拉起服务线程时才 FPA 分配（2026-12-09） |
 | `lapic.h`, `ioapic.h` | APIC |
 | `HPET.h` | 高精度定时器 |
 | `DMAR.h` | DMA 重映射 |

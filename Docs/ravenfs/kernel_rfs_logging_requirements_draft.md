@@ -786,7 +786,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | R5 | 运行期 extent 树 / 位图窗口写入 | 只影响 kernel 日志卷；必要时限制 direct-only |
 | R6 | kernel 日志卷崩溃变脏 | 不影响 panic；挂载时按可达集重建 fr + 重钉目录树节点块（§7.4，v7.10）；恢复不了才拒绝挂载 + 宿主重建 |
 | R7 | 配置误指 init / panic 卷 | KR-03 硬拒绝（`REFUSED_SHARED_VOLUME`），配置层先判 + SB 复查双闸；§2.7 |
-| R8 | kglog 快照尾部 / 撕裂 | 已消除（2026-11-26）：`.bin` 与 `-t` 都走 `snapshot_valid()` 锁内拷贝，锁外渲染/落盘；代价是一次 ≤2 MiB memcpy 的 IF=0 窗口 + 2 MiB 暂存 BSS |
+| R8 | kglog 快照尾部 / 撕裂 | 已消除（2026-11-26）：`.bin` 与 `-t` 都走 `snapshot_valid()` 锁内拷贝，锁外渲染/落盘；代价是一次 ≤2 MiB memcpy 的 IF=0 窗口。暂存区不再常驻 BSS：`dump_kernel_ring_file()` 按 `ring->get_soul()->buffSize` 向 FPA 精确分配，写完立即归还（2026-12-09） |
 | R9 | 关机路径分散 | 统一收尾钩子 / 关机命令内显式调用 |
 | R10 | 无串口 | `log status` 走屏幕；关机打确认行 |
 | **R11** | **在 fs 未测稳前就接日志层 → 故障归因混乱** | **§3 S1 闸门：CI 全绿 + 冷却才进 S2** |
