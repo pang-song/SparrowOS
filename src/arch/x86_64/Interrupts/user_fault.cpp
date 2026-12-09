@@ -1,9 +1,10 @@
 /* ════════════════════════════════════════════════════════════════════════
- * arch/x86_64/Interrupts/user_fault.cpp — ring3 异常终止策略（v0.0.0.2）
+ * arch/x86_64/Interrupts/user_fault.cpp — ring3 异常终止策略（0.1 线程语义）
  *
  * 2026-12-08 从 exceptions_handler.cpp 拆出（该文件 520 行 / 28 个函数，
- * 混着 20+ 向量桩与路由器）。语义逐行不变：留证 → 记账 → 写 PCB 终止原因
- * → task_lock 内标 zombie → next_task_with_routine 放弃异常帧。
+ * 混着 20+ 向量桩与路由器）。2026-12-10（M-7T）改为线程级结算：
+ * 留证 → 只写本线程退出码/终止现场 → thread_count 原子递减、归零者才写
+ * process 级 termination / zombie → 释放本线程 AS 引用 → 切走收尸。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "arch/x86_64/Interrupt_system/user_fault.h"
@@ -24,6 +25,75 @@
 #include "Scheduler/process.h"
 #include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
+
+namespace {
+
+/* ────────────────────────────────────────────────────────────────────────
+ * ring3 故障的线程级结算（0.1 1 process : N task，T1）
+ *
+ * 与 do_thread_exit 同一套记账，**只退当前线程**：
+ *   1) 本线程：exit_status / termination 不写进程字段；priv_ctx.rdi 与
+ *      uctx 副本同步 128+vec；
+ *   2) task_lock 内结算离线时间片 + set_zombie；
+ *   3) threads_lock 内原子递减 thread_count；**归零者才**写 process 级
+ *      exit_status / termination / zombie（最后一条终止原因生效）；
+ *   4) 释放本线程的 AS 引用（as_ref_held 只放一次）。
+ *
+ * 锁序：task_lock 与 process::threads_lock 不嵌套（先放 task_lock 再取
+ * threads_lock）；thread_count 本身用原子，读侧无需持锁。
+ *
+ * T1 取舍（进程级 termination 只有一条）：最后退出的线程决定 kind/status。
+ *   · 前面的线程正常 exit、最后一个 fault → 记 fault；
+ *   · 前面的线程 fault、最后一个正常 exit → 记 exited（fault 现场仍可在
+ *     该线程的 priv_ctx / 串口 USER-FAULT 留证里查到）。
+ * 真「任一线程 fault 即整组 fault」需要信号系统，属 T2。
+ * ──────────────────────────────────────────────────────────────────────── */
+uint64_t settle_user_thread_fault(task* t, process* p, uint8_t vec,
+                                  uint32_t errcode, uint64_t cr2, bool cr2_valid,
+                                  uint64_t rip, x64_standard_context_v2* frame)
+{
+    const uint64_t status = 128ull + vec;
+
+    t->exit_status = status;
+    t->priv_ctx.rdi = status;
+    if (t->uctx != nullptr) t->uctx->xtd_ctx.rdi = status;
+
+    bool ok = false;
+    {
+        spinlock_interrupt_about_guard g(t->task_lock);
+        t->task_event_shift(task::event_type_t::offline);
+        ok = t->set_zombie();
+    }
+    if (!ok) {
+        panic_v2(frame,
+                 "user fault: set_zombie rejected state (vec=%u tid=%llx)",
+                 (unsigned)vec, (unsigned long long)t->get_tid());
+    }
+
+    {
+        spinlock_interrupt_about_guard g(p->threads_lock);
+        const uint32_t rem = __atomic_sub_fetch(&p->thread_count, 1u,
+                                                __ATOMIC_ACQ_REL);
+        if (rem == 0) {
+            p->exit_status         = status;
+            p->termination.kind    = (uint8_t)termination_kind_t::fault;
+            p->termination.vector  = vec;
+            p->termination.errcode = errcode;
+            p->termination.address = cr2_valid ? cr2 : 0;
+            p->termination.rip     = rip;
+            p->zombie              = true;
+        }
+    }
+
+    if (t->uctx != nullptr && t->uctx->as_ref_held) {
+        t->uctx->as_ref_held = false;
+        t->uctx->as->put_ref();
+    }
+
+    return status;
+}
+
+}  // namespace
 
 [[noreturn]] void user_fault_kill(const char* tag, uint8_t vec,
                                          x64_standard_context_v2* frame,
@@ -82,37 +152,17 @@
     excstats::record_user_kill(tid, vec, errcode, rip,
                                cr2_valid ? cr2 : 0);
 
-    // 4) 写 PCB 终止原因（权威字段）+ 给 wait/日志看的数值。
-    //    128+vec 是借用 shell 的「被信号杀死」编码，便于一眼看出不是正常 exit；
-    //    vec 在 0..31，所以 128+vec 落在 128..159，不会溢出低 8 位。
-    p->termination.kind    = (uint8_t)termination_kind_t::fault;
-    p->termination.vector  = vec;
-    p->termination.errcode = (uint32_t)errcode;
-    p->termination.address = cr2_valid ? cr2 : 0;
-    p->termination.rip     = rip;
-    p->exit_status         = 128ull + vec;
-    // zombie_observe 从 priv_ctx.rdi 取退出码；uctx 副本同步一份，
-    // 与 do_exit 的三处单写点保持一致。
-    t->priv_ctx.rdi        = p->exit_status;
-    t->uctx->xtd_ctx.rdi   = p->exit_status;
+    // 4) 线程级结算（与 do_thread_exit 同一套记账，见 helper 头注）：
+    //    只退当前线程；归零者才写 process 级终止原因并宣布 process zombie。
+    const uint64_t status =
+        settle_user_thread_fault(t, p, vec, (uint32_t)errcode, cr2, cr2_valid,
+                                 rip, frame);
 
-    // 5) 标死：task_lock 内结算当前事件（time_bank 的 run_uthread 切片）
-    //    并置 zombie。ring3 故障时任务没持任何内核锁，临界区很短。
-    bool ok = false;
-    {
-        spinlock_interrupt_about_guard g(t->task_lock);
-        t->task_event_shift(task::event_type_t::offline);
-        ok = t->set_zombie();
-    }
-    if (!ok) {
-        panic_v2(frame,
-                 "user fault: set_zombie rejected state (vec=%u tid=%llx)",
-                 (unsigned)vec, (unsigned long long)tid);
-    }
-
-    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> zombie status=%llu\n",
+    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> thread zombie status=%llu "
+              "threads_left=%u\n",
               (unsigned long long)tid, (unsigned long long)pid, (unsigned)vec,
-              (unsigned long long)p->exit_status);
+              (unsigned long long)status,
+              (unsigned)__atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE));
 
     // 6) 从异常上下文接入调度器：放弃本异常帧，下一个任务通过 iret 恢复。
     //    此后本栈不再被触碰（与 kthread exit 同一条交接路径）。
@@ -175,32 +225,16 @@
     excstats::record_user_kill(tid, vec, errcode, rip,
                                cr2_valid ? cr2 : 0);
 
-    // 3) 写 PCB 终止原因 + 给 wait/日志看的数值（字段语义同 user_fault_kill）。
-    p->termination.kind    = (uint8_t)termination_kind_t::fault;
-    p->termination.vector  = vec;
-    p->termination.errcode = (uint32_t)errcode;
-    p->termination.address = cr2_valid ? cr2 : 0;
-    p->termination.rip     = rip;
-    p->exit_status         = 128ull + vec;
-    t->priv_ctx.rdi        = p->exit_status;
-    t->uctx->xtd_ctx.rdi   = p->exit_status;
+    // 3) 线程级结算：与 user_fault_kill 共用同一 helper（不复制第二份逻辑）。
+    const uint64_t status =
+        settle_user_thread_fault(t, p, vec, (uint32_t)errcode, cr2, cr2_valid,
+                                 rip, nullptr);
 
-    // 4) 标死：task_lock 内结算当前事件并置 zombie。
-    bool ok = false;
-    {
-        spinlock_interrupt_about_guard g(t->task_lock);
-        t->task_event_shift(task::event_type_t::offline);
-        ok = t->set_zombie();
-    }
-    if (!ok) {
-        panic_v2(nullptr,
-                 "user fault: set_zombie rejected state (vec=%u tid=%llx)",
-                 (unsigned)vec, (unsigned long long)tid);
-    }
-
-    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> zombie status=%llu\n",
+    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> thread zombie status=%llu "
+              "threads_left=%u\n",
               (unsigned long long)tid, (unsigned long long)p->pid, (unsigned)vec,
-              (unsigned long long)p->exit_status);
+              (unsigned long long)status,
+              (unsigned)__atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE));
 
     // 5) 从本上下文接入调度器：放弃当前帧，下一个任务通过 iret 恢复。
     get_self_scheduler()->next_task_with_routine();
