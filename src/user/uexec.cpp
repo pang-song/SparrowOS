@@ -274,13 +274,14 @@ void print_obs(exec_log_slice& out, uint64_t tid, const process* p)
 
     const task_obs& o = t->obs;
     out.print(klog::level::NOTICE,
-              "[uexec] obs tid=%llu syscalls=%llu cycles=%llu pf=%llu/%llu/%llu\n",
+              "[uexec] obs tid=%llu syscalls=%llu cycles=%llu pf=%llu/%llu/%llu sh=%llu\n",
               static_cast<unsigned long long>(tid),
               static_cast<unsigned long long>(o.syscall_count),
               static_cast<unsigned long long>(o.syscall_cycles),
               static_cast<unsigned long long>(o.pf_count),
               static_cast<unsigned long long>(o.pf_resolved),
-              static_cast<unsigned long long>(o.pf_killed));
+              static_cast<unsigned long long>(o.pf_killed),
+              static_cast<unsigned long long>(o.shadow_count));
     out.print(klog::level::NOTICE,
               "[uexec] obs nr0=0x%llx nr1=0x%llx feat=0x%llx\n",
               static_cast<unsigned long long>(o.nr_bitmap[0]),

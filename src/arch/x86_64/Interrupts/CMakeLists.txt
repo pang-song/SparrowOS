@@ -8,6 +8,7 @@ set(Interrupts_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/interrupt_kshell_commands.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Sysdef_exception_entries.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/ummu_fault_entry.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/user_syscall_shadow_entry.asm
 )
 
 add_library(Interrupts_module OBJECT ${Interrupts_SOURCE})

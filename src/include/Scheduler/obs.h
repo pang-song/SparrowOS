@@ -37,6 +37,7 @@ struct task_obs {
     uint64_t pf_count         = 0;   /* 进入 priv shadow 的 ring3 #PF 次数 */
     uint64_t pf_resolved      = 0;   /* resume_user 的次数 */
     uint64_t pf_killed        = 0;   /* handler 判决斩杀（kill_current）的次数 */
+    uint64_t shadow_count     = 0;   /* class 1 SHADOW 系统调用进入 priv_stack 的次数 */
     uint64_t nr_bitmap[OBS_NR_WORDS] = {};   /* nr -> bit */
 };
 

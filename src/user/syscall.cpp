@@ -40,6 +40,11 @@
 #include "user/user_mem.h"                    // ARCH_GET_* 写用户指针（0.1）
 #include "arch/x86_64/abi/msr_offsets_definitions.h"  // IA32_FS_BASE / KERNEL_GS_BASE
 #include "arch/x86_64/cpuid_intel.h"          // rdmsr / wrmsr_func
+#include "arch/x86_64/Interrupt_system/loacl_processor.h"  // K_cs_idx / K_ds_ss_idx
+#include "Scheduler/scheduler_types.h"        // INIT_DEFAULT_RFLAGS
+
+/* priv shadow 的 asm 降落地（arch/x86_64/Interrupts/user_syscall_shadow_entry.asm）。 */
+extern "C" char user_syscall_shadow_entry;
 
 namespace {
 
@@ -1083,7 +1088,110 @@ int64_t do_write(process* p, x64_standard_context_v2* frame)
     return (int64_t)written;
 }
 
+/* ════════════════════════════════════════════════════════════════════════
+ * user_syscall_shadow_main — class 1 SHADOW 影子业务体（priv_stack 上，IF=1）
+ *
+ * 由 asm 胶水 user_syscall_shadow_entry 调用：rdi = task*，契约 noreturn。
+ * 用户现场唯一副本在 t->uctx->xtd_ctx（try 入口已在 IF=0 临界区存好），
+ * 这里只读它、最后写回 rax，绝不重新保存内核影子帧。
+ *
+ * M3.0 只接管 write（见 user_syscall_shadow_try 的门）；
+ * M3.1 会把全部 class 1 路由到这里。
+ * ════════════════════════════════════════════════════════════════════════ */
+[[noreturn]] void user_syscall_shadow_main(task* t)
+{
+    if (t == nullptr || t->uctx == nullptr) {
+        panic_v2(nullptr, "shadow main: null task/uctx");
+    }
+
+    process* p = t->uctx->proc;
+    if (p == nullptr) {
+        panic_v2(nullptr, "shadow main: null proc (tid=%llx)",
+                 (unsigned long long)t->get_tid());
+    }
+
+    x64_standard_context_v2* uf = &t->uctx->xtd_ctx;
+    const uint64_t nr = sparrow_syscall_nr(uf->rax);
+    obs_note_syscall(t, nr);
+
+    int64_t ret;
+    if (nr == SPARROW_NR_WRITE) {
+        ret = do_write(p, uf);            // 读 uf->rdi/rsi/rdx
+    } else {
+        /* 不应到达：门只放 write 进来。到达即说明入口门漏了，属内核 bug 线索。 */
+        pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
+                (unsigned long long)nr, (unsigned long long)t->get_tid());
+        ret = -ENOSYS_V;
+    }
+
+    uf->rax = (uint64_t)ret;
+    t->choose = task::ctx_choose::u_ctx;
+    t->atomic_load();   // u_ctx 分支：shift_addresSpace(user AS) + iret，不返回
+
+    panic_v2(nullptr, "shadow main atomic_load returned (tid=%llx nr=%llu)",
+             (unsigned long long)t->get_tid(), (unsigned long long)nr);
+}
+
 } // namespace
+
+/* ════════════════════════════════════════════════════════════════════════
+ * user_syscall_shadow_try — class 1 SHADOW 入口门（M3.0 只放 write）
+ *
+ * 返回 false = 不走影子，调用方继续走旧直通路径；
+ * 返回 true  = 已接管，**永不返回**（critical section 内配置 priv_ctx 后
+ *             atomic_load() 切到 priv_stack）。
+ *
+ * M3.0 gate：只有 class 1 SHADOW + SPARROW_NR_WRITE。class 0/2 与 class 1
+ * 的其他 nr（mmap/mprotect/munmap/brk）保持旧路径；M3.1 会放开全部 class 1。
+ * ════════════════════════════════════════════════════════════════════════ */
+extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
+{
+    if (frame == nullptr) return false;
+
+    const uint64_t entry_rax = frame->rax;
+    if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
+    const uint64_t nr = sparrow_syscall_nr(entry_rax);
+    if (nr != SPARROW_NR_WRITE) return false;
+
+    /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。
+     * 交回旧路径，由它统一报错。 */
+    const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    task* t = reinterpret_cast<task*>((uint64_t)t_raw);
+    if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
+        return false;
+    }
+    if (t->priv_stack_base == 0 || t->priv_stack_pages == 0) return false;
+
+    /* 临界区：int 227 entry IF=0，本核正在跑该任务，不会被调度走。
+     * 只做「保存用户帧 → 配置 priv_ctx → atomic_load」，不调 sched()。 */
+    t->uctx->xtd_ctx = *frame;      // 用户 GPR + iret 帧的唯一副本
+    ++t->obs.shadow_count;          // 观测量：本次写入影子（uexec obs 行可见）
+
+    __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
+    t->priv_ctx.rdi = (uint64_t)t;                          // 第 1 参：task*
+    t->priv_ctx.rsi = (uint64_t)&user_syscall_shadow_main;  // 第 2 参：业务入口
+    t->priv_ctx.core_ctx.idtctx.iret.rip =
+        (uint64_t)&user_syscall_shadow_entry;
+    /* 栈顶向下留 64 字节余量（asm 胶水还会压 rbp），与 #PF 路径同法。 */
+    t->priv_ctx.core_ctx.idtctx.iret.rsp =
+        t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
+    t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
+    t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
+    t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;  // IF=1
+
+    /* 取证：只在本次 boot 第一次进影子时打一条，不刷爆串口。 */
+    static bool evidence_logged = false;
+    if (!evidence_logged) {
+        evidence_logged = true;
+        pr_notice("[usys-shadow] write entered priv_stack tid=%llu\n",
+                  (unsigned long long)t->get_tid());
+    }
+
+    t->choose = task::ctx_choose::priv;
+    t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
+
+    panic_v2(frame, "shadow atomic_load returned");
+}
 
 /* ════════════════════════════════════════════════════════════════════════
  * arch_prctl — nr=158 / class=0 FAST（0.1 TLS）

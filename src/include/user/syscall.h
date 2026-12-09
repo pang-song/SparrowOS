@@ -25,3 +25,8 @@
 /* user_abi_cpp_enter（int 227 的 C 侧）调这里。
  * 返回值同时会写回 frame->rax；exit 永不返回（调度走）。 */
 extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame);
+
+/* class 1 SHADOW 入口门（M3.0 只放 write）。
+ * 返回 false = 不走影子，调用方继续走旧 user_syscall_dispatch；
+ * 返回 true  = 已接管，永不返回（切到 priv_stack 影子上下文）。 */
+extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame);
