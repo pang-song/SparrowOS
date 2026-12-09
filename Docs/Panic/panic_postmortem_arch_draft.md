@@ -175,7 +175,9 @@ CR3 切回 gKernelSpace（用户进程的低半没有蹦床映射）
 IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 128 MiB 堆 → MMU 重建 → 申请大栈
 ```
 
-- 页框账本：在 init 交接的 `pages_arr` 上重建（`panic_pmem`），并做一次探针分配自证；
+- 页框账本：在 init 交接的 `pages_arr` 上重建（`panic_pmem`）；默认先把整份
+  账本复制到私有页再分配，原始 `pages_arr` 保持只读（见
+  `Docs/Panic/panic_ledger_copy_draft.md`），并做一次探针分配自证；
 - 堆：128 MiB 数据面 + 位图，**必须早于 MMU**（`mmu_partition` 的 RBTree 走全局 `new`）；
 - MMU：`adopt 根 → mark_foreign → claim 同名槽 → 逐条 adopt 台账 → set_arena → seal`，
   重建后重算 FNV-1a 与 bbs 指纹比对；

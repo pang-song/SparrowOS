@@ -233,6 +233,15 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
                           (unsigned long)st->by_state[(unsigned)page_state_t::dma],
                           (unsigned long)st->by_state[(unsigned)page_state_t::kernel_file_property],
                           (unsigned long)st->reserved_pages);
+        // 账本副本：copy=on 表示 g_pages 指向私有副本，原始 pages_arr 只读。
+        panic_log::printk("mem: ledger copy=%s orig_pa=0x%lx copy_pa=0x%lx "
+                          "bytes=%lu pages=%lu crc=0x%08x\n",
+                          st->ledger_copied ? "on" : "off(in-place)",
+                          (unsigned long)st->ledger_orig_pa,
+                          (unsigned long)st->ledger_copy_pa,
+                          (unsigned long)st->ledger_bytes,
+                          (unsigned long)st->ledger_copy_pages,
+                          (unsigned)st->ledger_crc);
         // 探针：真实环境里走一次分配（1 页），证明账本/窗口/状态改写是通的。
         const phyaddr_t probe =
             panic_pmem_alloc(1, 12, page_state_t::panic_property);
@@ -398,6 +407,19 @@ extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
                      (unsigned long)bbs->kernel_dot_matrix_base,
                      (unsigned long)bbs->kernel_dot_matrix_width_base);
     panic_log::printk("will: %s\n", bbs->will[0] ? bbs->will : "(empty)");
+
+    // ── 账本只读自证：copy 模式下，原始 pages_arr 从 init 到现在应一字未改 ──
+    //   放在转储之前：此前所有分配/释放都已发生，是最有说服力的检查点。
+    {
+        const panic_pmem_stats* ps = panic_pmem_get_stats();
+        if (ps->ledger_copied) {
+            panic_log::printk("mem: ledger intact=%s (crc=0x%08x)\n",
+                              panic_pmem_ledger_intact() ? "yes" : "NO",
+                              (unsigned)ps->ledger_crc);
+        } else {
+            panic_log::printk("mem: ledger in-place; crash-time ledger was mutable\n");
+        }
+    }
 
     // ── 核心业务：全量内存转储（DRAM → 目标卷根目录的 .vmcore）──
     //   放在遗言之后：先让外面看到"谁、为什么"，再打写盘进度（实测 KVM 7 s /

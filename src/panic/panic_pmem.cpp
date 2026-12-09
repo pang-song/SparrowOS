@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "util/OS_utils.h"   // memmove（wheels.asm，panic/init 同源）
+#include "util/crc32.h"      // 原始账本指纹：证明 copy 模式下一字未改
+
 // ════════════════════════════════════════════════════════════════════
 // panic_pmem.cpp — 在 init 交接的 mem_map 上做页框分配
 //
@@ -46,6 +49,12 @@ const interval_t* g_intervals = nullptr;
 uint64_t          g_interval_count = 0;
 bool              g_ready = false;
 
+// ── 账本副本（方案 A）：原始 pages_arr 只读，只给取证与 CRC 用 ──
+page*             g_orig_pages = nullptr;
+uint64_t          g_orig_bytes = 0;
+uint32_t          g_orig_crc = 0;
+bool              g_orig_crc_valid = false;
+
 cursor_t          g_cursor[kOrderCount];
 panic_pmem_stats  g_stats;
 panic_pmem_journal_entry g_journal[kJournalCap];
@@ -54,6 +63,77 @@ uint64_t          g_journal_count = 0;
 inline uint64_t align_up_u64(uint64_t v, uint64_t a)
 {
     return (v + (a - 1)) & ~(a - 1);
+}
+
+// ── 方案 A 的 bootstrap：复制账本前的只读扫描与副本自标记 ──
+
+inline bool bytes_equal(const void* a, const void* b, uint64_t n)
+{
+    const uint8_t* x = static_cast<const uint8_t*>(a);
+    const uint8_t* y = static_cast<const uint8_t*>(b);
+    for (uint64_t i = 0; i < n; ++i) {
+        if (x[i] != y[i]) return false;
+    }
+    return true;
+}
+
+/**
+ * 在原始账本里只读找一段连续 free 页（绝不写 pages[]）。
+ *
+ * 从最高区间向最低区间扫：panic 后续游标从低地址向上消费，把副本放到
+ * 高地址，尽量不切碎低端的大 run（panic_heap 要连续 128 MiB）。
+ * 只认 free，不为了复制元数据去吃 user_* / kernel_file_property / reserved。
+ */
+bool find_free_run_ro(const page* pages, const interval_t* ivs, uint64_t iv_count,
+                      uint64_t need_pages, phyaddr_t* out_pa)
+{
+    if (pages == nullptr || ivs == nullptr || out_pa == nullptr || need_pages == 0)
+        return false;
+
+    for (uint64_t k = iv_count; k > 0; --k) {
+        const interval_t& iv = ivs[k - 1];
+        uint64_t off = 0;
+        while (off < iv.numof4kbpgs) {
+            if (pages[iv.baseidx_in_memmap + off].state != page_state_t::free) {
+                ++off;
+                continue;
+            }
+            uint64_t run_end = off;
+            while (run_end < iv.numof4kbpgs &&
+                   pages[iv.baseidx_in_memmap + run_end].state == page_state_t::free) {
+                ++run_end;
+            }
+            if (run_end - off >= need_pages) {
+                *out_pa = iv.base + (off << 12);
+                return true;
+            }
+            off = run_end;
+        }
+    }
+    return false;
+}
+
+/// 在副本里把「副本自己占用的页」标成 panic_property，防止被二次分配。
+bool mark_copy_own_pages(page* copy, const interval_t* ivs, uint64_t iv_count,
+                         phyaddr_t copy_pa, uint64_t copy_pages)
+{
+    if (copy == nullptr || ivs == nullptr || copy_pages == 0) return false;
+
+    for (uint64_t k = 0; k < iv_count; ++k) {
+        const interval_t& iv = ivs[k];
+        const phyaddr_t end = iv.base + (iv.numof4kbpgs << 12);
+        if (copy_pa < iv.base || copy_pa >= end) continue;
+
+        const uint64_t off = (copy_pa - iv.base) >> 12;
+        if (off + copy_pages > iv.numof4kbpgs) return false;
+
+        const uint64_t idx = iv.baseidx_in_memmap + off;
+        for (uint64_t p = 0; p < copy_pages; ++p) {
+            copy[idx + p].state = page_state_t::panic_property;
+        }
+        return true;
+    }
+    return false;
 }
 
 inline bool state_is_forbidden(page_state_t s)
@@ -115,6 +195,12 @@ bool panic_pmem_init(const panic_pmem_desc* desc)
     g_journal_count = 0;
     g_stats = panic_pmem_stats{};
 
+    // 纯 init 不建立“原始账本”语义；由 init_from_bbs 在成功之后填回。
+    g_orig_pages = nullptr;
+    g_orig_bytes = 0;
+    g_orig_crc = 0;
+    g_orig_crc_valid = false;
+
     if (desc == nullptr || desc->pages == nullptr || desc->entries == 0 ||
         desc->intervals == nullptr || desc->interval_count == 0 ||
         desc->interval_count > kMaxIntervals) {
@@ -172,7 +258,50 @@ bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase)
     d.intervals = reinterpret_cast<const interval_t*>(
         reinterpret_cast<const uint8_t*>(bbs) + iv_off);
     d.interval_count = bbs->pages_arr_segs_count;
-    return panic_pmem_init(&d);
+
+    // ── 方案 A：先把整份账本复制到私有页，原账本从此刻起只读 ──
+    //   bootstrap 只从 free 类找连续 run（不先破坏证据），从高区间向下找
+    //   （后续游标从低地址向上消费，副本放高处不切碎大 run）。找不到就退回
+    //   原地模式：能力不变，只是没有“原账本未被改写”的保证。
+    page* const orig_pages = d.pages;
+    const uint64_t orig_bytes = d.entries * sizeof(page);
+    const uint32_t orig_crc = crc32::compute(orig_pages, orig_bytes);
+
+    const uint64_t copy_bytes = orig_bytes;
+    const uint64_t copy_pages = (copy_bytes + kPageBytes - 1) / kPageBytes;
+    phyaddr_t copy_pa = 0;
+    page* ledger = orig_pages;
+
+    if (copy_pages != 0 &&
+        find_free_run_ro(d.pages, d.intervals, d.interval_count, copy_pages, &copy_pa)) {
+        page* const dst = reinterpret_cast<page*>(vbase + copy_pa);
+        memmove(dst, d.pages, copy_bytes);
+        // 拷贝必须逐字节成立，且副本自身占用的页要在副本里标成 panic_property。
+        if (bytes_equal(d.pages, dst, copy_bytes) &&
+            mark_copy_own_pages(dst, d.intervals, d.interval_count, copy_pa, copy_pages)) {
+            ledger = dst;
+        } else {
+            // 不该发生：run 是从同一批 interval 里挑的。退回原地，不 halt。
+            copy_pa = 0;
+        }
+    }
+
+    d.pages = ledger;
+    const bool ok = panic_pmem_init(&d);
+    if (ok) {
+        g_orig_pages = orig_pages;
+        g_orig_bytes = orig_bytes;
+        g_orig_crc = orig_crc;
+        g_orig_crc_valid = true;
+
+        g_stats.ledger_orig_pa    = bbs->pages_arr_base;
+        g_stats.ledger_bytes      = orig_bytes;
+        g_stats.ledger_crc        = orig_crc;
+        g_stats.ledger_copied     = (ledger != orig_pages) ? 1u : 0u;
+        g_stats.ledger_copy_pa    = g_stats.ledger_copied ? copy_pa : 0;
+        g_stats.ledger_copy_pages = g_stats.ledger_copied ? copy_pages : 0;
+    }
+    return ok;
 }
 
 phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark)
@@ -320,4 +449,12 @@ bool panic_pmem_state_at(phyaddr_t pa, page_state_t* out_state)
         return true;
     }
     return false;
+}
+
+bool panic_pmem_ledger_intact()
+{
+    if (!g_ready || !g_orig_crc_valid || g_orig_pages == nullptr) return false;
+    // 原地模式本来就会改账本，谈“未改写”没有意义。
+    if (g_stats.ledger_copied == 0) return false;
+    return crc32::compute(g_orig_pages, g_orig_bytes) == g_orig_crc;
 }

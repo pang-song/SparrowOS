@@ -7,9 +7,17 @@
 // ════════════════════════════════════════════════════════════════════
 // panic_pmem — panic 世界的页框级内存管理
 //
-// 数据真相只有一个：init 交接的 mem_map（page[] 状态数组，1B/页）。
-// 本模块不复制账本、不建位图、不碰 FPA BCB —— 直接在 mem_map 上按状态选页，
-// 命中即改标（原地），并把改标前的状态记进 journal。
+// 数据真相：init 交接的 mem_map（page[] 状态数组，1B/页）。
+//
+// 账本有两种模式（设计方 2026-12-09 拍板方案 A）：
+//   · copy（默认）：init_from_bbs 先只读扫描原始账本，找一段连续 free 页，
+//     把整份账本逐字节复制过去，g_pages 指向副本；之后 alloc/free/journal
+//     只改副本。原始 pages_arr 从此刻起**只读**，是崩溃瞬间的取证真相；
+//   · in-place（降级）：找不到足够大的连续 free run 时退回原地改标，
+//     能力不变，但没有“原始账本未被改写”的保证（stats.ledger_copied=0）。
+//
+// 选页仍按状态分级（kOrder），命中即改标，并把改标前的状态记进 journal。
+// 不建位图、不碰 FPA BCB；不修改共享的 page_frame_state_mgr。
 //
 // 分配策略（设计方 2026-10-31 拍板）：
 //   禁止：panic_property / panic_bbs / kernel_pgtable / kernel_persisit /
@@ -43,6 +51,15 @@ struct panic_pmem_stats {
     uint64_t stolen_runs;        ///< 本模块成功分配过的 run 数
     uint64_t stolen_pages;       ///< 本模块成功分配过的页数
     uint64_t journal_overflow;   ///< journal 满后未能记录的 run 数
+
+    // ── 账本副本（方案 A）──
+    phyaddr_t ledger_orig_pa;    ///< 原始 pages_arr 物理基址（只读真相）
+    phyaddr_t ledger_copy_pa;    ///< 副本物理基址；0 = 未复制（原地模式）
+    uint64_t  ledger_bytes;      ///< 账本字节数（entries * sizeof(page)）
+    uint64_t  ledger_copy_pages; ///< 副本占用的物理页数
+    uint32_t  ledger_crc;        ///< 原始账本的 CRC32（init 时取，崩溃瞬间指纹）
+    uint8_t   ledger_copied;     ///< 1 = g_pages 指向副本；0 = 原地改标
+    uint8_t   ledger_reserved[3];
 };
 
 /// journal 里 mark 的「已归还」记号（不是合法 page_state_t，故不会与真状态撞值）。
@@ -89,3 +106,13 @@ const panic_pmem_journal_entry* panic_pmem_journal(uint64_t* out_count);
 
 // 物理地址 → 状态（不在任何区间内返回 false）。
 bool panic_pmem_state_at(phyaddr_t pa, page_state_t* out_state);
+
+/**
+ * @brief 原始 pages_arr 是否仍与 init 时记录的 CRC32 一致。
+ *
+ * 只在副本模式（stats.ledger_copied == 1）下有含义：
+ *   true  = 从 init 到现在，原始账本一个字节都没被改；
+ *   false = 已被改写，或当前是原地模式（原地模式本来就允许改）。
+ * 单线程；会完整遍历一遍账本（≤ 数 MiB），只在关键节点调用。
+ */
+bool panic_pmem_ledger_intact();

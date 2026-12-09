@@ -204,8 +204,8 @@ ss_show: shell_screen_host_test
 # panic_pmem_test — panic 页框级 MM（合成 mem_map，无内核依赖）
 ../panic/%.o: ../panic/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
-panic_pmem_test: panic_pmem_test.o ../panic/panic_pmem.o
-	$(CXX) -o $@ panic_pmem_test.o ../panic/panic_pmem.o $(LDFLAGS)
+panic_pmem_test: panic_pmem_test.o ../panic/panic_pmem.o ../utils/crc32.o
+	$(CXX) -o $@ panic_pmem_test.o ../panic/panic_pmem.o ../utils/crc32.o $(LDFLAGS)
 
 # gpt_volume_host_test — 512e/4Kn GPT + partition_device + 整盘→GPT 认卷
 #   被测：core_hardwares/gpt.cpp、core_hardwares/partition_device.cpp、
