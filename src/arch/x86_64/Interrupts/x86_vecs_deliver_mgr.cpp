@@ -506,6 +506,9 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
         return;
     }
     gs_complex_t* self = (gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE);
+    /* 硬件中断递送计数：软中断（int N）已在上面 return，到这里才是真·外部
+     * 中断/IPI/spurious。入口 IF=0、本核私有，无锁自增。 */
+    ++self->out_interrupt_count[vec];
     __uint128_t*local_ipi_complex = (__uint128_t*)&self->local_ipi_complex;
     struct local_ipi_complex_fnbox_t{
         void*(*func)(void*);
@@ -607,6 +610,8 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
 void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
 {
     gs_complex_t* self = (gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE);
+    /* 本函数只收 FRED type 0（外部中断），入口直接计数。 */
+    ++self->out_interrupt_count[vec];
     __uint128_t* slot = &self->local_ipi_complex;
     __uint128_t msg = *slot;
     uint32_t pid = fast_get_processor_id();

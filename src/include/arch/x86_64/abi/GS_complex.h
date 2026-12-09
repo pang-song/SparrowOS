@@ -61,6 +61,10 @@ struct  alignas(4096) gs_complex_t {
     interrupt_token_t tokens[256];
     spinlock_cpp_t    tokens_lock;  // 保护 tokens[] 读写
 
+    // ── 每核硬件中断递送计数（公共 demux 点自增，含 IPI/spurious） ────────
+    // 索引 = 中断向量 32..255（入口已排除 <32）；与 exc_stats（架构异常
+    // 0..31）是两套独立口径：excstat reset 不清这张表。
+    uint64_t out_interrupt_count[256];
     // ── 每核硬件异常统计（溶解自 excstats::g_cpu[]） ──────────────────────
     exc_stats_t exc_stats;
 
@@ -124,6 +128,9 @@ constexpr uint64_t IDLE_TASK_STACK_BOTTOM_OFF = IDLE_TASK_STACK_BASE_OFF + IDLE_
 // ── 编译期校验 ───────────────────────────────────────────────────────────
 static_assert(sizeof(gs_complex_t::slots) == 256 * sizeof(uint64_t),
               "slot zone must be exactly 256 slots");
+
+static_assert(sizeof(gs_complex_t::out_interrupt_count) == 256 * 8,
+              "out_interrupt_count must index all 256 vectors");
 
 static_assert(offsetof(gs_complex_t, fpu_area) % 64 == 0,
               "fpu_area must be 64-byte aligned for XSAVE");

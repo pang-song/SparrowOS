@@ -173,6 +173,71 @@ KURD_t cmd_out_int_spec(const line_t* line, exec_log_slice& out) {
 }
 
 /* ────────────────────────────────────────────────────────────────
+ * out_int_count [proc_id] [vec] — 每核硬件中断递送计数
+ *
+ * 计数点在 idt_vec_demux_entry（软中断分支之后）/ fred_vec_demux_hw_dispatch
+ * 入口：只统计真·外部中断、IPI 与 spurious，不含 int N 软中断。
+ *   · 无参        ：所有 CPU 的非零向量
+ *   · proc_id     ：该核的非零向量
+ *   · proc_id vec ：该核该向量的计数
+ * 与 excstat（架构异常 0..31）是独立统计；excstat reset 不清这张表。
+ * ──────────────────────────────────────────────────────────────── */
+KURD_t cmd_out_int_count(const line_t* line, exec_log_slice& out) {
+    KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
+
+    uint32_t first = 0;
+    uint32_t last  = logical_processor_count;
+    uint64_t want_vec = 0;
+    bool     has_vec  = false;
+
+    if (line->token_count >= 2) {
+        uint64_t pid;
+        if (!token_to_uint64(line->tokens[1], &pid) ||
+            pid >= logical_processor_count) {
+            out.print(klog::level::ERROR, "out_int_count: invalid processor_id (0-%u)\n",
+                      (unsigned)(logical_processor_count - 1));
+            return ok;
+        }
+        first = (uint32_t)pid;
+        last  = first + 1;
+
+        if (line->token_count >= 3) {
+            if (!token_to_uint64(line->tokens[2], &want_vec) || want_vec > 255) {
+                out.print(klog::level::ERROR, "out_int_count: invalid vector (0-255)\n");
+                return ok;
+            }
+            has_vec = true;
+        }
+    }
+
+    for (uint32_t p = first; p < last; ++p) {
+        const gs_complex_t* cx =
+            (const gs_complex_t*)(conjucnt_GSs.vbase() + p * GS_COMPLEX_STRIDE);
+        const uint64_t* cnt = cx->out_interrupt_count;
+
+        if (has_vec) {
+            out.print(klog::level::INFO, "out_int_count[pid=%u][%u] = %llu\n",
+                      (unsigned)p, (unsigned)want_vec,
+                      (unsigned long long)cnt[want_vec]);
+            continue;
+        }
+
+        out.print(klog::level::INFO, "=== out-interrupt count for processor %u ===\n",
+                  (unsigned)p);
+        bool any = false;
+        for (uint16_t v = 32; v <= 255; v++) {
+            if (cnt[v] == 0) continue;
+            out.print(klog::level::INFO, "  [%u] count=%llu\n",
+                      (unsigned)v, (unsigned long long)cnt[v]);
+            any = true;
+        }
+        if (!any)
+            out.print(klog::level::INFO, "  (empty)\n");
+    }
+    return ok;
+}
+
+/* ────────────────────────────────────────────────────────────────
  * excstat [reset] — 每 CPU 硬件异常计数（v0.0.0.2）
  *
  * 计数器由异常入口在硬件事件发生时自增（excstats::count），与日志通道
@@ -248,6 +313,8 @@ static const kshell_v2_cmd_t g_intr_v2_command_table[] = {
         cmd_out_int_spec, command_risk_level_t::SAFE, false},
     {"excstat",      "Per-CPU hardware exception counters: excstat [reset]",
         cmd_excstat,      command_risk_level_t::SAFE, false},
+    {"out_int_count", "Per-CPU hardware interrupt delivery counters [proc_id] [vec]",
+        cmd_out_int_count, command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t INTR_V2_CMD_COUNT =

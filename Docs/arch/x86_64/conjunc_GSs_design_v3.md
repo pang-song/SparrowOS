@@ -190,6 +190,7 @@ ap_bootstrap_init():
 | 子系统 | 注入字段 | 类型 | 用途 |
 |--------|---------|------|------|
 | 中断子系统 | `tokens[256]` | `interrupt_token_t[256]` (32B × 256) | 256 向量中断 token 表 |
+| 中断子系统 | `out_interrupt_count` | `uint64_t[256]` | 每核硬件中断递送计数（公共 demux 点，含 IPI/spurious） |
 | 中断子系统 | `exc_stats` | `exc_stats_t` (560B) | 每核架构异常向量 0..31 计数 + 用户态斩杀现场（原 `excstats::g_cpu[]`） |
 | GDT/TSS 子系统 | `gdt[6]` | `x64_gdtentry[6]` | 全局描述符表（Kcode/Kdata/Ucode/Udata + TSS 描述符） |
 | GDT/TSS 子系统 | `tss_descriptor` | `TSSDescriptorEntry` | TSS 段描述符（基址 = &tss） |
@@ -235,18 +236,19 @@ gs_complex_t (packed, alignas 4096):
   0x0000  slots[256]                      256 × 8   = 2048 B
   0x0800  tokens[256]                     256 × 32  = 8192 B
   0x2800  tokens_lock                     1 B
-  0x2808  exc_stats                       560 B     (8B 对齐，x86exc 计数 + 斩杀现场)
-  0x2A38  gdt[6]                          6 × 8     = 48 B
-  0x2A68  tss_descriptor                  1 × 16    = 16 B
-  0x2A78  tss                             1 × 104   = 104 B
-  0x2B00  fpu_area[XSAVE_SIZE_MAX]        8192 B    (alignas(64) 起点本就 64B 对齐)
-  0x4B00  local_ipi_complex               16 B      (alignas(64))
-  0x4B10  padding[6]                      6 × 8     = 48 B
-  0x4B40  pcid_complex                    104 B
-  0x4BA8  stacks_ptr                      8 B
+  0x2808  out_interrupt_count[256]        256 × 8   = 2048 B  (硬件中断递送计数，含 IPI/spurious)
+  0x3008  exc_stats                       560 B     (8B 对齐，x86exc 计数 + 斩杀现场)
+  0x3238  gdt[6]                          6 × 8     = 48 B
+  0x3268  tss_descriptor                  1 × 16    = 16 B
+  0x3278  tss                             1 × 104   = 104 B
+  0x3300  fpu_area[XSAVE_SIZE_MAX]        8192 B    (alignas(64) 起点本就 64B 对齐)
+  0x5300  local_ipi_complex               16 B      (alignas(64))
+  0x5310  padding[6]                      6 × 8     = 48 B
+  0x5340  pcid_complex                    104 B
+  0x53A8  stacks_ptr                      8 B
   ──────────────────────────────
-  sizeof = 0x5000（尾部 padding 至 4096 倍数）
-  GS_COMPLEX_STRIDE = 0x5000 (= 20 KB, 5 页)
+  sizeof = 0x6000（尾部 padding 至 4096 倍数）
+  GS_COMPLEX_STRIDE = 0x6000 (= 24 KB, 6 页)
 ```
 
 <readers-note>

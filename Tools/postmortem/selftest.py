@@ -168,8 +168,8 @@ def main(argv):
     ptbl_pa = align_up(bbs_pa + 0x1000, 0x1000)
     pd_pa, pt_pa, heap_pa = ptbl_pa, ptbl_pa + 0x1000, ptbl_pa + 0x2000
     gs_pa = ptbl_pa + 0x3000
-    GS_COMPLEX_BYTES = 20480          # sizeof(gs_complex_t) = 5 页（stride 同值）
-    ring_pa = ptbl_pa + 0x8000        # PT 环（2 页）：前 0x100 是"垃圾"，尾部是真包
+    GS_COMPLEX_BYTES = 24576          # sizeof(gs_complex_t) = 6 页（stride 同值）
+    ring_pa = ptbl_pa + 0x9000        # PT 环（2 页）：前 0x100 是"垃圾"，尾部是真包
     RING_BYTES = 0x2000
     dram_top = ring_pa + RING_BYTES
 
@@ -378,7 +378,7 @@ def main(argv):
         print("[debug] slot_bytes[1568+264]=%d page[1568+264]=%d len=%d"
               % (slot_bytes[1568 + 264], slot_page[1568 + 264], len(slot_bytes)))
     gs_page = bytearray(GS_COMPLEX_BYTES)
-    struct.pack_into("<Q", gs_page, 19368, slots_va + 0xE00)  # gs_complex_t::stacks_ptr
+    struct.pack_into("<Q", gs_page, 21416, slots_va + 0xE00)  # gs_complex_t::stacks_ptr
     # PT 包流（编码按 libipt 的 pt_opcodes.h：PSB=02 82×8 —— 注意是 82 不是 83，
     # 02 83 是 ext-stop；MTC=59+1、TSC=19+7、TIP=(ipc<<5)|0x0d + 8B、
     # TIP.PGD=(ipc<<5)|0x01 + 8B、PSBEND=02 23）

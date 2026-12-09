@@ -422,6 +422,16 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 带 proc_id：须 < logical_processor_count，否则报 'invalid processor_id (0-N)'；再逐个打印该核非空向量。\n"
       "  · 带 proc_id + vec：打印该核该向量（vec>255 报错）。每条打印向量号、函数地址、符号名。纯只读。" },
 
+    { "out_int_count",
+      "out_int_count [proc_id] [vec]\n"
+      "  示例: out_int_count        # 所有处理器 32~255 的非零递送计数\n"
+      "  示例: out_int_count 0 0x20 # 处理器 0 的向量 0x20 计数",
+      "查询每核硬件中断递送计数 out_interrupt_count[256]（公共 demux 点自增，含 IPI/spurious）。\n"
+      "  · 不带参数：遍历所有处理器，打印向量 32~255 中非零的计数（全零提示 (empty)）。\n"
+      "  · 带 proc_id：须 < logical_processor_count，否则报 'invalid processor_id (0-N)'；只打印该核。\n"
+      "  · 带 proc_id + vec：打印该核该向量计数（vec>255 报错）。\n"
+      "  · 与 excstat（架构异常 0..31）独立；excstat reset 不清这张表。纯只读。" },
+
     // ── vFB 验收层（vfb.cpp）──
     { "vfb",
       "vfb                          # 等价 vfb list\n"
