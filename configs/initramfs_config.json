@@ -223,6 +223,18 @@
     {
       "dest_path": "/tests/ufpu_stress",
       "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_stress"
+    },
+    {
+      "dest_path": "/tests/utls_sel",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_sel"
+    },
+    {
+      "dest_path": "/tests/utls_nofs",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_nofs"
+    },
+    {
+      "dest_path": "/scripts/tls_fs_gs_0_1.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/tls_fs_gs_0_1.txt"
     }
   ]
 }

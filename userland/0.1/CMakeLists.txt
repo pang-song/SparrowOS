@@ -50,15 +50,20 @@ target_compile_options(ul_${GEN_TAG}_flags INTERFACE
     -Wall -Wextra
     ${SPARROW_USERLAND_OPT}
     >)
-# 头文件搜索顺序：0.0 的 runtime 接口（ABI 层共享）+ kernel 的 UABI 常量。
+# 头文件搜索顺序：0.0 的 runtime 接口（ABI 层共享）+ kernel 的 UABI 常量
+# + 本世代私有头（0.1 新增的 arch_prctl shim 等，不污染 0.0）。
 target_include_directories(ul_${GEN_TAG}_flags INTERFACE
     ${UL_00_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${SPARROW_REPO_ROOT}/src/include)
 
 # ── 公共 runtime：_start / 内存原语 / syscall shim ────────────────
 # 直接引用 0.0 的源文件（不复制、不改动），按 0.1 的 flags 另编一份
 # OBJECT 库：0.1 的 FPU 放开不应反向污染 0.0 的构建产物。
-add_library(ul_${GEN_TAG}_runtime OBJECT ${UL_00_DIR}/runtime/runtime.cpp)
+# 0.1 自己新增的 syscall shim（arch_prctl）放在 runtime/ 下，只进 0.1。
+add_library(ul_${GEN_TAG}_runtime OBJECT
+    ${UL_00_DIR}/runtime/runtime.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp)
 target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 
 # 产物固定落 <gen>/build/（与 0.0 同构）。
@@ -104,6 +109,12 @@ endfunction()
 ul01_app(ufpu_nm apps/ufpu_nm/ufpu_nm.cpp)
 ul01_app(ufpu_mf apps/ufpu_mf/ufpu_mf.cpp)
 ul01_app(ufpu_xm apps/ufpu_xm/ufpu_xm.cpp)
+
+# 0.1 TLS（Docs/SparrowOS_user_call/tls_fs_gs_0_1_draft.md §4.2）：
+#   utls_sel  —— FS/GS 的 SET/GET + %fs:0/%gs:0 魔数 + 跨 nanosleep；退出码自报选择子；
+#   utls_nofs —— 负例 N1：不设 base 直接碰 %fs:0，期望被 #PF 斩杀（不是 exit）。
+ul01_app(utls_sel apps/utls_sel/utls_sel.cpp)
+ul01_app(utls_nofs apps/utls_nofs/utls_nofs.cpp)
 
 # LpVice 专用 AVX-512 烤机：公共 0.1 flags 带 -mno-avx512f（TCG/KVM 的
 # XCR0=0x7），且 INTERFACE flags 在命令行上排在 target 选项之后，直接
