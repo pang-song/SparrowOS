@@ -11,6 +11,7 @@
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
 #include "Scheduler/each_cpu_sched_cmplx.h" // 收归跳 1：每核调度域结构体 + 访问器
 #include "Scheduler/fpu_switch.h"    // WP3：唯一换人点上的 xstate 切换
+#include "Scheduler/tls_switch.h"    // 0.1 TLS：同一交接点上的 FS/GS base 切换
 #include "arch/x86_64/mem_init.h"     // logical_processor_count
 #include "init/init_fatal.h"          // sched_handoff_init 分配失败：boot 收尸
 #include "memory/FreePagesAllocator.h"          // FPA 精确页分配（提交区 / 提交栈领地）
@@ -158,6 +159,11 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
     if (a->need_publish && prev != nullptr && prev != to_run)
         fpu::switch_out(prev);
 
+    // ── TLS 切出（0.1）：与 FPU 同址、同样必须在 prev 宣告离核之前 ──────
+    // 读 MSR 活值存回 prev->uctx（FSGSBASE 开启后缓存不可信的纪律先立住）。
+    if (a->need_publish && prev != nullptr && prev != to_run)
+        tls::switch_out(prev);
+
     if (a->need_publish) {
         bool enqueue = false;
         {
@@ -213,6 +219,12 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
     // 后来者不要为了「补全」把它搬进 else 分支：那会造成重复恢复。
     if (a->need_publish && a->prev != a->to_run)
         fpu::switch_in(a->to_run);
+
+    // ── TLS 切入（0.1）：换人已登记完，to_run 已 set_running ───────────
+    // 无条件写 FS_BASE / KERNEL_GS_BASE；随后进入 ring3 的 asm 会用
+    // swapgs 把 KERNEL_GS_BASE 换到 GS_BASE（见 yield.asm 的注释）。
+    if (a->need_publish && a->prev != a->to_run)
+        tls::switch_in(a->to_run);
 }
 
 void sched_handoff_init()

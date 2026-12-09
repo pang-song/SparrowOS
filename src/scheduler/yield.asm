@@ -17,8 +17,17 @@ bits 64
 ; 10 号：高精度睡眠（每核时钟事件队列）。rdi = 相对微秒。
 %define KTHREAD_CALL_SLEEP_HRES            10
 idt_style_load:
-    ;这里还要根据特权级是不是ring 3进行swapgs
     mov rsp, rdi
+    ; 0.1 TLS：进入 ring3 前必须 swapgs，让 IA32_GS_BASE 承载用户 base，
+    ; 而 KERNEL_GS_BASE 留内核 base（与异常入口的反向 swapgs 成对）。
+    ; 帧布局：15 GPR(120) + core_ctx；core_ctx 首 8 字节是 vec/errcode，
+    ; RIP 在 +128、CS 在 +136。这里在 pop 前用 rax 当 scratch（马上会被
+    ; pop 覆盖，不会污染用户 rax）。内核线程（CS.RPL==0）不 swapgs。
+    mov rax, [rsp + 15 * 8 + 16]
+    test al, 3
+    jz .idt_no_swap
+    swapgs
+.idt_no_swap:
     pop rax
     pop rbx
     pop rcx
@@ -39,6 +48,15 @@ idt_style_load:
 global fred_uctx_load
 fred_uctx_load:
     mov rsp, rdi
+    ; 0.1 TLS：与 idt_style_load 同纪律。FRED 帧 fred_complex 的 CS 也在
+    ; 15 GPR 之后 +16（errcode/reserved 8B、RIP 8B、CS 的低 16 位）。
+    ; ⚠ 本路径只在 CPUID 报 FRED 的机器上走；当前实验矩阵（TCG/KVM host）
+    ;   没有 FRED，属未实测分支，改动与 iret 路径保持对称。
+    mov rax, [rsp + 15 * 8 + 16]
+    test al, 3
+    jz .fred_no_swap
+    swapgs
+.fred_no_swap:
     pop rax
     pop rbx
     pop rcx
@@ -180,6 +198,14 @@ sched_commit_and_iret:
     mov rdi, r12
     call sched_commit_publish   ; ② 在提交栈上发布（登记换人/补投/清 leaving+门）
     mov rsp, r12            ; ③ rsp = &area->frame（提交区）
+    ; 0.1 TLS：目标 CS.RPL==3 → swapgs 后再 iretq（与异常入口反向成对）。
+    ; 整个切换路径 cli 到 iretq，swapgs 与 iretq 之间没有可投递中断的窗口。
+    ; 用 rax 当 scratch：随后 pop rax 会覆盖它。
+    mov rax, [rsp + 15 * 8 + 16]
+    test al, 3
+    jz .commit_no_swap
+    swapgs
+.commit_no_swap:
     pop rax
     pop rbx
     pop rcx

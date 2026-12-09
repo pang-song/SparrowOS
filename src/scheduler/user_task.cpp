@@ -73,8 +73,9 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
     u->as = p->as;
     u->proc = p;
     // 0.1 起：FPU/TLS 字段按任务保存；xcr0/cr4 已剪枝为 boot 全局，
-    // 用户 GS base 恒 0，DR 未启用（见 task.h 的字段注释）。
+    // DR 未启用（见 task.h 的字段注释）。
     u->fs_base    = 0;
+    u->gs_base    = 0;
     u->xsave_area = nullptr;
     u->xsave_size = 0;
 
