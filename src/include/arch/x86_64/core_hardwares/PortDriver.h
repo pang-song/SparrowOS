@@ -11,8 +11,9 @@
 // 端口编程（serial_port_init）与轮询收发（polling_putc / polling_puts）已经
 // 搬进 serial_module，三端共用（见上面包含的 serial_port.h）。本头只保留
 // kernel 多出来的两段：
-//   · serial_init_stage1：serial_port_init + 复位发送环、放行提交；
-//   · serial_init_stage2：拉起发送服务线程（依赖调度器，panic.elf 用不上）。
+//   · serial_init_stage1：serial_port_init，只放行"串口可用"（不分配发送环）；
+//   · serial_init_stage2：FPA 分配发送环 + 拉起发送服务线程
+//     （依赖调度器，panic.elf 用不上）。未调用 stage2 时环不占内存。
 // ════════════════════════════════════════════════════════════════
 
 #ifdef __cplusplus

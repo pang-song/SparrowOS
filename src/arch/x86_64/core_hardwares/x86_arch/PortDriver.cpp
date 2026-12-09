@@ -6,6 +6,9 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/port_io.h"
 #include "exec_env_detect.h"
+#include "memory/FreePagesAllocator.h"          // 发送环按需 FPA 精确页分配
+#include "memory/main_phyaddr_access_window.h"  // PHYACC_VA（纯 RAM 走主窗口直映射）
+#include "memory/kpoolmemmgr.h"                 // placement new 声明（operator new(size_t, void*)）
 // 串口基址与轮询收发在 serial_module（三端共用，见 PortDriver.h 的包含）。
 // 本文件只剩 kernel 独有部分：运行时发送环 + 服务线程 + 数字格式化。
 static inline uint16_t uart_base() { return (uint16_t)g_uart_base_port; }
@@ -14,7 +17,10 @@ void* uart_runtime_service_thread_main(void* data);
 
 namespace {
 spintrylock_cpp_t g_uart_runtime_service_create_lock = {};
-tc_uart_ring g_uart_runtime_ring = {};
+// 发送环只在 serial_init_stage2 真正拉起服务线程时才分配（见 stage2）。
+// 不启用服务时它保持 nullptr —— 没必要为此在 .bss 里常驻 ~32KB 死存储。
+tc_uart_ring* g_uart_runtime_ring = nullptr;
+phyaddr_t g_uart_runtime_ring_pa = 0;   // 与上面指针配对，供失败回收
 uint64_t g_uart_runtime_service_tid = INVALID_TID;
 bool g_uart_runtime_ready = false;
 
@@ -25,81 +31,84 @@ static inline uint32_t ring_next_index(uint32_t idx)
 
 bool uart_runtime_submit_string(const char* str, uint64_t len, bool urgent)
 {
-    if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID || !str || len == 0) {
+    if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID ||
+        g_uart_runtime_ring == nullptr || !str || len == 0) {
         return false;
     }
-    g_uart_runtime_ring.lock.lock();
-    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring.tail);
-    if (next_tail == g_uart_runtime_ring.head) {
-        g_uart_runtime_ring.drop_count++;
-        g_uart_runtime_ring.lock.unlock();
+    g_uart_runtime_ring->lock.lock();
+    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring->tail);
+    if (next_tail == g_uart_runtime_ring->head) {
+        g_uart_runtime_ring->drop_count++;
+        g_uart_runtime_ring->lock.unlock();
         return false;
     }
-    tc_uart_slot& slot = g_uart_runtime_ring.slots[g_uart_runtime_ring.tail];
+    tc_uart_slot& slot = g_uart_runtime_ring->slots[g_uart_runtime_ring->tail];
     slot.head.type = tc_uart_msg_type::string;
     slot.head.reserved = 0;
     slot.head.flags = urgent ? 1u : 0u;
     slot.head.producer_cpu = fast_get_processor_id();
-    slot.head.seq = g_uart_runtime_ring.seq_gen++;
+    slot.head.seq = g_uart_runtime_ring->seq_gen++;
     slot.payload.s.string = str;
     slot.payload.s.len = len;
-    g_uart_runtime_ring.tail = next_tail;
-    g_uart_runtime_ring.push_count++;
-    g_uart_runtime_ring.lock.unlock();
+    g_uart_runtime_ring->tail = next_tail;
+    g_uart_runtime_ring->push_count++;
+    g_uart_runtime_ring->lock.unlock();
     wakeup_thread(g_uart_runtime_service_tid);
     return true;
 }
 
 bool uart_runtime_submit_num(uint64_t raw, num_format_t format, numer_system_select radix, bool urgent)
 {
-    if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID) {
+    if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID ||
+        g_uart_runtime_ring == nullptr) {
         return false;
     }
-    g_uart_runtime_ring.lock.lock();
-    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring.tail);
-    if (next_tail == g_uart_runtime_ring.head) {
-        g_uart_runtime_ring.drop_count++;
-        g_uart_runtime_ring.lock.unlock();
+    g_uart_runtime_ring->lock.lock();
+    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring->tail);
+    if (next_tail == g_uart_runtime_ring->head) {
+        g_uart_runtime_ring->drop_count++;
+        g_uart_runtime_ring->lock.unlock();
         return false;
     }
-    tc_uart_slot& slot = g_uart_runtime_ring.slots[g_uart_runtime_ring.tail];
+    tc_uart_slot& slot = g_uart_runtime_ring->slots[g_uart_runtime_ring->tail];
     slot.head.type = tc_uart_msg_type::num;
     slot.head.reserved = 0;
     slot.head.flags = urgent ? 1u : 0u;
     slot.head.producer_cpu = fast_get_processor_id();
-    slot.head.seq = g_uart_runtime_ring.seq_gen++;
+    slot.head.seq = g_uart_runtime_ring->seq_gen++;
     slot.payload.n.num_raw = raw;
     slot.payload.n.format = format;
     slot.payload.n.radix = radix;
-    g_uart_runtime_ring.tail = next_tail;
-    g_uart_runtime_ring.push_count++;
-    g_uart_runtime_ring.lock.unlock();
+    g_uart_runtime_ring->tail = next_tail;
+    g_uart_runtime_ring->push_count++;
+    g_uart_runtime_ring->lock.unlock();
     wakeup_thread(g_uart_runtime_service_tid);
     return true;
 }
 
 bool uart_runtime_submit_char(char ch, bool urgent)
 {
-    if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID) {
+    if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID ||
+        g_uart_runtime_ring == nullptr) {
         return false;
     }
-    g_uart_runtime_ring.lock.lock();
-    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring.tail);
-    if (next_tail == g_uart_runtime_ring.head) {
-        g_uart_runtime_ring.drop_count++;
-        g_uart_runtime_ring.lock.unlock();
+    g_uart_runtime_ring->lock.lock();
+    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring->tail);
+    if (next_tail == g_uart_runtime_ring->head) {
+        g_uart_runtime_ring->drop_count++;
+        g_uart_runtime_ring->lock.unlock();
         return false;
     }
-    tc_uart_slot& slot = g_uart_runtime_ring.slots[g_uart_runtime_ring.tail];
+    tc_uart_slot& slot = g_uart_runtime_ring->slots[g_uart_runtime_ring->tail];
     slot.head.type = tc_uart_msg_type::single_character;
     slot.head.reserved = 0;
     slot.head.flags = urgent ? 1u : 0u;
     slot.head.producer_cpu = fast_get_processor_id();
-    slot.head.seq = g_uart_runtime_ring.seq_gen++;
+    slot.head.seq = g_uart_runtime_ring->seq_gen++;
     slot.payload.c.ch = ch;
-    g_uart_runtime_ring.tail = next_tail;
-    g_uart_runtime_ring.push_count++;
-    g_uart_runtime_ring.lock.unlock();
+    g_uart_runtime_ring->tail = next_tail;
+    g_uart_runtime_ring->push_count++;
+    g_uart_runtime_ring->lock.unlock();
     wakeup_thread(g_uart_runtime_service_tid);
     return true;
 }
@@ -185,12 +194,10 @@ void serial_init_stage1() {
 
     // 旧 kio::kout 流已下线（日志统一走 klog::printk）；UART 文本输出由启动期
     // init_printk 的文本 sink 承担，此处不再向 kout 注册后端。
-    g_uart_runtime_ring.head = 0;
-    g_uart_runtime_ring.tail = 0;
-    g_uart_runtime_ring.seq_gen = 0;
-    g_uart_runtime_ring.drop_count = 0;
-    g_uart_runtime_ring.push_count = 0;
-    g_uart_runtime_ring.pop_count = 0;
+    //
+    // 发送环这里不碰：它的存储由 serial_init_stage2 真正拉起服务线程时才
+    // 分配（未启用服务时 g_uart_runtime_ring 恒为 nullptr）。stage1 只放行
+    // 硬件层面的"串口可用"。
     g_uart_runtime_ready = true;
 }
 // 串口运行时发送服务线程（轮询发送，不使用串口中断）
@@ -201,6 +208,28 @@ int serial_init_stage2() {
         g_uart_runtime_service_create_lock.unlock();
         return OS_SUCCESS;
     }
+
+    // 服务线程要读 g_uart_runtime_ring，必须在线程创建之前就发布好。
+    if (g_uart_runtime_ring == nullptr) {
+        KURD_t alloc_kurd{};
+        const phyaddr_t ring_pa = FreePagesAllocator::alloc(
+            sizeof(tc_uart_ring), BUDDY_ALLOC_EXACT,
+            page_state_t::kernel_pinned, alloc_kurd);
+        if (ring_pa == 0 || ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+            error_kurd(alloc_kurd)) {
+            g_uart_runtime_service_create_lock.unlock();
+            return -1;
+        }
+        void* ring_mem = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(PHYACC_VA(ring_pa)));
+        // 裸字节区（刚拿到的 FPA 页，还不是对象）：先清零；
+        // tc_uart_ring 内含 spintrylock_cpp_t（有构造函数），构造状态只能由
+        // placement new 建立，不能靠清零冒充。
+        __builtin_memset(ring_mem, 0, sizeof(tc_uart_ring));
+        g_uart_runtime_ring = new (ring_mem) tc_uart_ring();
+        g_uart_runtime_ring_pa = ring_pa;
+    }
+
     kthread_creating_package pkg = {};
     pkg.func_raw  = (uint64_t)uart_runtime_service_thread_main;
     pkg.args[0]   = (uint64_t)nullptr;
@@ -209,6 +238,11 @@ int serial_init_stage2() {
     KURD_t kurd = KURD_t();
     const uint64_t tid = creat_kthread(&pkg, &kurd);
     if (error_kurd(kurd) || tid == INVALID_TID) {
+        // 线程没起来 → 环白拿了，还回去并置空，保持"未启用服务 = 无环"。
+        (void)FreePagesAllocator::free(g_uart_runtime_ring_pa,
+                                       sizeof(tc_uart_ring), /*exact=*/true);
+        g_uart_runtime_ring = nullptr;
+        g_uart_runtime_ring_pa = 0;
         g_uart_runtime_service_create_lock.unlock();
         return -1;
     }
@@ -254,18 +288,21 @@ static void uart_runtime_p_num(uint64_t raw, num_format_t format, numer_system_s
 void* uart_runtime_service_thread_main(void* data)
 {
     (void)data;
+    // 兜底：服务线程只会由 serial_init_stage2 在环已就绪后创建，
+    // 但入口仍然判空，避免未来调用路径变动把空指针带进来。
+    if (g_uart_runtime_ring == nullptr) return nullptr;
     tc_uart_service_local_batch local_batch{};
     for (;;) {
         local_batch.count = 0;
-        g_uart_runtime_ring.lock.lock();
-        while (g_uart_runtime_ring.head != g_uart_runtime_ring.tail &&
+        g_uart_runtime_ring->lock.lock();
+        while (g_uart_runtime_ring->head != g_uart_runtime_ring->tail &&
                local_batch.count < UART_TC_SERVICE_POP_BATCH) {
-            local_batch.items[local_batch.count] = g_uart_runtime_ring.slots[g_uart_runtime_ring.head];
-            g_uart_runtime_ring.head = ring_next_index(g_uart_runtime_ring.head);
-            g_uart_runtime_ring.pop_count++;
+            local_batch.items[local_batch.count] = g_uart_runtime_ring->slots[g_uart_runtime_ring->head];
+            g_uart_runtime_ring->head = ring_next_index(g_uart_runtime_ring->head);
+            g_uart_runtime_ring->pop_count++;
             local_batch.count++;
         }
-        g_uart_runtime_ring.lock.unlock();
+        g_uart_runtime_ring->lock.unlock();
 
         if (local_batch.count == 0) {
             kthread_self_blocked(task_blocked_reason_t::no_job);
