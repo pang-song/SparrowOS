@@ -8,6 +8,7 @@
 class AddressSpace;
 class process_vm_table;
 class task;
+struct out_ring;
 
 /* ────────────────────────────────────────────────────────────────────────
  * Scheduler/process.h — 用户进程 PCB（数据优先）
@@ -70,6 +71,10 @@ struct process {
     // ── 退出 / 终止 ──
     uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
     termination_record_t termination; // 权威原因：exited / fault + 现场
+
+    // ── 用户输出环（0.1）：per-process，创建时预分配，reap 时统一释放 ──
+    //   [0] = stdout(fd1)，[1] = stderr(fd2)；生命周期见 Scheduler/out_ring.h。
+    out_ring* out[2] = {nullptr, nullptr};
 
     // ── 观测账本（anon 页；reap 打印在 release 之前）──
     mem_obs mem = {};

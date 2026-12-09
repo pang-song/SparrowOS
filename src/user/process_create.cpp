@@ -23,6 +23,7 @@
 
 #include "Scheduler/task.h"
 #include "Scheduler/process.h"
+#include "Scheduler/out_ring.h"
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/process_teardown.h"
@@ -179,6 +180,14 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
         return fail(uproc::fail(uproc::ENOMEM, uproc::ev::PROCESS));
     }
     p->main_task->affinity = pkg->affinity;   // 必须早于 user_task_launch
+
+    /* ── 用户输出环：两条环建好才发布；失败走统一回滚（teardown 幂等释放）── */
+    KURD_t ok = out_ring_init_all(p);
+    if (error_kurd(ok)) {
+        pr_err("[uproc] out_ring_init_all failed -> rollback\n");
+        process_release_resources(p, nullptr);
+        return fail(ok);
+    }
 
     /* ── 地址空间铺设：PT_LOAD + 用户栈 ── */
     KURD_t mk = process_map_segments(p, img.segs, img.nload, p->image_pbase);

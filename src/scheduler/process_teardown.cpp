@@ -11,6 +11,7 @@
 #include "Scheduler/task.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/process.h"
+#include "Scheduler/out_ring.h"
 #include "Scheduler/scheduler_types.h"
 #include "Scheduler/fpu_switch.h"   // WP2：退出前回收每任务 xstate 区
 
@@ -192,6 +193,9 @@ void process_release_resources(process* p, process_release_report* report)
         p->main_task = nullptr;
     }
 
-    /* ── 6) PCB 最后释放（所有指向它的资源已归还）── */
+    /* ── 6) 用户输出环（uexec 已 drain 完；与失败回滚同一条路径）── */
+    out_ring_destroy_all(p);
+
+    /* ── 7) PCB 最后释放（所有指向它的资源已归还）── */
     delete p;
 }

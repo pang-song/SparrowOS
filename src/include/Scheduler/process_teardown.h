@@ -9,7 +9,7 @@
  *
  * 顺序（逆序、与文档一致）：
  *   VMA(interval/proxy/匿名页) → AddressSpace → process_vm_table →
- *   镜像 blob → uctx → 内核栈 → task 节点 → PCB
+ *   镜像 blob → uctx → 内核栈 → task 节点 → 输出环 → PCB
  *
  * 边界：
  *   · 本函数不检查/不修改 task 状态，调用方负责“已离核”与“只调用一次”；
