@@ -111,85 +111,124 @@ void BCB_fnd_V5::init_from_leaves(vaddr_t bitmap_va, uint8_t max_order_val)
 }
 
 // 自底向上把叶子合并成规范的最大空闲块。
-// 快路径：对齐的 64 叶字全 1 → 直接生成一个 order-6 空闲块；
-//         全 0 → 整组不可用，跳过；混合字在组内做 1..6 级合并。
+//
+// 两级加速（2026-12-09 修）：
+//   · u64 整字投机：一层里连续 64 个节点 bit 全 1 → 它们正好是 2^6 个对齐块，
+//     一步折叠 6 层成 1 个节点；全 0 直接跳过；混合字才老实做 6 轮单级合并。
+//   · 层数不足 64 节点的顶部（max_order - L < 6）没有 6 层可投机，退回单级。
+// 叶子层（order 0）与内部层（order>=6）共用同一套"字内 6 轮"逻辑。
+//
+// 前置条件：非叶半区必须已经是 0。调用方（构造函数 / inherit_init）只保证
+// 叶区写实；叶区里可能被啃洞（0），若非叶区残留父节点 1，折叠后会得到
+// "父=1 而子=0"，直接破坏规范态。故这里先用 __builtin_memset 把
+// [0, 2^N) 位（即非叶半区）整段归零，再开始折叠。叶区不做清零。
 tmp_error_locator BCB_fnd_V5::fold_up_from_leaves()
 {
     if (state != STATE_JUVENILE)
         return SRC_LOC();
 
-    // 内部节点区清零（叶子区保持）
+    // 非叶半区：bit [0, 2^N)。N>=3 时是整字节，直接 memset；
+    // N<3 时与叶区共用一个字节，只能按位清。
     const uint64_t internal_bits = 1ull << max_order;
-    __builtin_memset(bitmap, 0, internal_bits >> 3);
+    if (max_order >= 3) {
+        __builtin_memset(bitmap, 0, internal_bits >> 3);
+    } else {
+        bitmap[0] &= ~((1ull << internal_bits) - 1ull);
+    }
 
     for (uint8_t i = 0; i < ORDER_COUNT; ++i) {
         free_count[i] = 0;
         scan_hint[i]  = 0;
     }
 
+    // 把 src_level 层的一个 u64 字（64 个节点）做 6 轮单级合并。
+    // 合并只会把"同父且都=1"的兄弟清掉、把父置 1；落单的 1 留在原层。
+    auto fold_six_rounds = [this](uint8_t src_level, uint64_t w) {
+        for (uint8_t o = 1; o <= 6; ++o) {
+            const uint64_t cnt = 1ull << (6 - o);
+            for (uint64_t j = 0; j < cnt; ++j) {
+                const uint64_t off = (w << (6 - o)) + j;
+                const uint64_t l   = idx_of((uint8_t)(src_level + o - 1), off << 1);
+                const uint64_t r   = l + 1;
+                if (bit_get(l) && bit_get(r)) {
+                    bit_set(l, false);
+                    bit_set(r, false);
+                    bit_set(idx_of((uint8_t)(src_level + o), off), true);
+                    free_count[src_level + o - 1] -= 2;
+                    free_count[src_level + o]     += 1;
+                }
+            }
+        }
+    };
+
+    // 单级折叠：src_level 层两两合并到 src_level+1（顶部不足 64 节点时用）。
+    auto fold_one_level = [this](uint8_t src_level, uint64_t pair_cnt) {
+        for (uint64_t j = 0; j < pair_cnt; ++j) {
+            const uint64_t l = idx_of(src_level, j << 1);
+            const uint64_t r = l + 1;
+            if (bit_get(l) && bit_get(r)) {
+                bit_set(l, false);
+                bit_set(r, false);
+                bit_set(idx_of((uint8_t)(src_level + 1), j), true);
+                free_count[src_level]     -= 2;
+                free_count[src_level + 1] += 1;
+            }
+        }
+    };
+
     const uint64_t leaf_base_bit = 1ull << max_order;
     const uint64_t leaf_cnt      = 1ull << max_order;
 
     if (max_order >= 6) {
+        // ── 叶区：每 64 页一个 u64 字 ──
         const uint64_t leaf_word_base = leaf_base_bit >> 6;
-        const uint64_t word_cnt       = leaf_cnt >> 6;
-        for (uint64_t w = 0; w < word_cnt; ++w) {
+        const uint64_t leaf_word_cnt  = leaf_cnt >> 6;
+        for (uint64_t w = 0; w < leaf_word_cnt; ++w) {
             const uint64_t word = bitmap[leaf_word_base + w];
             if (word == 0)
                 continue;
             if (word == ~0ull) {
+                // 64 叶全 1 → 直接一个 order-6 块（相当于连折 6 层）
                 bit_set(idx_of(6, w), true);
-                free_count[6]++;
+                free_count[6] += 1;
                 bitmap[leaf_word_base + w] = 0;
                 continue;
             }
+            // 混合字：先记 order-0 的落单叶子，再做 6 轮单级合并
             free_count[0] += (uint64_t)__builtin_popcountll(word);
-            for (uint8_t o = 1; o <= 6; ++o) {
-                const uint64_t base_off = w << (6 - o);
-                const uint64_t cnt      = 1ull << (6 - o);
-                for (uint64_t j = 0; j < cnt; ++j) {
-                    const uint64_t off = base_off + j;
-                    const uint64_t l   = idx_of(o - 1, off << 1);
-                    const uint64_t r   = l + 1;
-                    if (bit_get(l) && bit_get(r)) {
-                        bit_set(l, false);
-                        bit_set(r, false);
-                        bit_set(idx_of(o, off), true);
-                        free_count[o - 1] -= 2;
-                        free_count[o]     += 1;
-                    }
-                }
-            }
+            fold_six_rounds(0, w);
         }
-        for (uint8_t o = 7; o <= max_order; ++o) {
-            const uint64_t cnt = 1ull << (max_order - o);
-            for (uint64_t j = 0; j < cnt; ++j) {
-                const uint64_t l = idx_of(o - 1, j << 1);
-                const uint64_t r = l + 1;
-                if (bit_get(l) && bit_get(r)) {
-                    bit_set(l, false);
-                    bit_set(r, false);
-                    bit_set(idx_of(o, j), true);
-                    free_count[o - 1] -= 2;
-                    free_count[o]     += 1;
+
+        // ── 内部层：同样按 u64 字投机 ──
+        // rem >= 6：该层节点数是 64 的整数倍，字起点 = 2^(N-L)/64 = 2^(rem-6)。
+        // rem < 6：只剩不足 64 个节点，逐级两两合并。
+        for (uint8_t L = 6; L < max_order; ++L) {
+            const uint8_t rem = (uint8_t)(max_order - L);
+            if (rem >= 6) {
+                const uint64_t word_cnt = 1ull << (rem - 6);
+                uint64_t* const level   = bitmap + (1ull << (rem - 6));
+                for (uint64_t w = 0; w < word_cnt; ++w) {
+                    const uint64_t word = level[w];
+                    if (word == 0)
+                        continue;
+                    if (word == ~0ull) {
+                        bit_set(idx_of((uint8_t)(L + 6), w), true);
+                        free_count[L]     -= 64;
+                        free_count[L + 6] += 1;
+                        level[w] = 0;
+                        continue;
+                    }
+                    fold_six_rounds(L, w);
                 }
+            } else {
+                fold_one_level(L, 1ull << (rem - 1));
             }
         }
     } else {
+        // max_order < 6：叶区不足一个 u64 字，全部单级折叠。
         free_count[0] = count_set_bits_range(bitmap, leaf_base_bit, leaf_cnt);
         for (uint8_t o = 1; o <= max_order; ++o) {
-            const uint64_t cnt = 1ull << (max_order - o);
-            for (uint64_t j = 0; j < cnt; ++j) {
-                const uint64_t l = idx_of(o - 1, j << 1);
-                const uint64_t r = l + 1;
-                if (bit_get(l) && bit_get(r)) {
-                    bit_set(l, false);
-                    bit_set(r, false);
-                    bit_set(idx_of(o, j), true);
-                    free_count[o - 1] -= 2;
-                    free_count[o]     += 1;
-                }
-            }
+            fold_one_level((uint8_t)(o - 1), 1ull << (max_order - o));
         }
     }
 

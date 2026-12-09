@@ -146,23 +146,49 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
     // free → 叶位置 1，否则 0。随后 inherit_init 按叶子位图统计 free_count[0]。
     // V5 位图布局：bit [0,2^N) 内部节点，bit [2^N,2^(N+1)) 叶子；
     // 第 i 叶对应物理页 base + i*4096，叶子位 = (1<<N) + i。
+    //
+    // 清 0 纪律（2026-12-09）：
+    //   · 叶区不做预清零：按 64 页一个 u64 字整字覆盖写（0 也写），
+    //     既省掉"逐位清 2^N 次"的扫描，也不留旧位。
+    //   · 非叶区不在这里清：fold_up_from_leaves 折叠前会用 __builtin_memset
+    //     把整个非叶半区归零。叶区被啃洞（0）时，若残留父节点 1，折叠后会
+    //     出现"父=1 而子=0"的结构性矛盾——所以半区清零是折叠的前置条件。
     {
         const uint64_t leaf_cnt      = 1ull << max_support_order;
         const uint64_t leaf_bit_base = 1ull << max_support_order;
         uint64_t* const words        = reinterpret_cast<uint64_t*>(bitmap_vbase);
 
-        // 防御：先清零叶子位图区（bitmap_vbase 由调用方从池中刻出，可能含残留）
-        for (uint64_t b = leaf_bit_base; b < leaf_bit_base + leaf_cnt; b++)
-            words[b >> 6] &= ~(1ull << (b & 63));
-
-        for (uint64_t i = 0; i < leaf_cnt; i++) {
-            const phyaddr_t page = base + (i << 12);
-            page_state_t st;
-            const bool is_free = (page_frame_state_mgr::state_query(page, &st) == 0)
-                              && (st == page_state_t::free);
-            if (is_free) {
-                const uint64_t bit = leaf_bit_base + i;
-                words[bit >> 6] |= (1ull << (bit & 63));
+        if (max_support_order >= 6) {
+            // 叶区起点 2^N 是 64 的整数倍（N>=6），可整字覆盖写。
+            const uint64_t leaf_word_base = leaf_bit_base >> 6;
+            const uint64_t leaf_word_cnt  = leaf_cnt >> 6;
+            for (uint64_t w = 0; w < leaf_word_cnt; ++w) {
+                uint64_t word = 0;
+                const uint64_t page_base = w << 6;   // 本字第 0 页在本 BCB 内的页偏移
+                for (uint64_t b = 0; b < 64; ++b) {
+                    const phyaddr_t page = base + ((page_base + b) << 12);
+                    page_state_t st;
+                    const bool is_free = (page_frame_state_mgr::state_query(page, &st) == 0)
+                                      && (st == page_state_t::free);
+                    if (is_free)
+                        word |= (1ull << b);
+                }
+                words[leaf_word_base + w] = word;
+            }
+        } else {
+            // 兼容路径：N<6 时叶区不足一字，逐位清 + 置。当前 FPA 只构造
+            // order>=min_bcb_order(10) 的 BCB，这里仅为类契约完整保留。
+            for (uint64_t b = leaf_bit_base; b < leaf_bit_base + leaf_cnt; b++)
+                words[b >> 6] &= ~(1ull << (b & 63));
+            for (uint64_t i = 0; i < leaf_cnt; i++) {
+                const phyaddr_t page = base + (i << 12);
+                page_state_t st;
+                const bool is_free = (page_frame_state_mgr::state_query(page, &st) == 0)
+                                  && (st == page_state_t::free);
+                if (is_free) {
+                    const uint64_t bit = leaf_bit_base + i;
+                    words[bit >> 6] |= (1ull << (bit & 63));
+                }
             }
         }
     }
