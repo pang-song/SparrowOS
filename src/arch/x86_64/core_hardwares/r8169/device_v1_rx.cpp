@@ -59,11 +59,22 @@ constexpr uint32_t kRxStatusMask =
     dabi::RxRUNT | dabi::RxCRC | dabi::RxProtoMask | dabi::RxCSFailMask;
 
 /// `RxConfig` 基值：Linux 对 VER_40..52 的取值 + 默认 accept。
-/// `RX128_INT_EN` 表示「按 128 字节粒度报 RxOK」，所以**中断次数不能当帧数**
-/// —— D0 根本没 arm 它，D1 的帧数也只数描述符。
+/// 实验（2026-12-09）：去掉 `RX128_INT_EN`，把中断频次交给 `IntrMitigate`
+/// 的 RX 合并控制。`RX128_INT_EN` 在 Linux/厂商驱动里都默认开，本身不是
+/// 频次放大器（实测 1514/9014 B 是 1 中断/帧，不是每 128 B 一次）。
 constexpr uint32_t kRxConfigBase =
-    rbits::RX128_INT_EN | rbits::RX_MULTI_EN | rbits::RX_DMA_BURST |
-    rbits::RX_EARLY_OFF;
+    rbits::RX_MULTI_EN | rbits::RX_DMA_BURST | rbits::RX_EARLY_OFF;
+
+/// `CPlusCmd[1:0]` 的 INTT 标度。8168@1000M 的 base 是 5000 ns：
+/// INTT=0/1/2/3 → 每单位 5/40/80/160 us。这里取 1（40 us/单位）。
+constexpr uint32_t kInttScale = 1;
+
+/// `IntrMitigate(0xe2)`：只开 RX 合并，TX 半区保持 0（不延迟完成）。
+/// 字段：TX_USECS[15:12] TX_FRAMES[11:8] RX_USECS[7:4] RX_FRAMES[3:0]；
+/// 帧数字段以 4 帧为单位，故 15 = 60 帧。上限 60 帧 < RX 环 256，
+/// 先撞帧限再撞时间限，不会把环灌爆。
+constexpr uint16_t kIntrMitigate =
+    static_cast<uint16_t>((15u << 4) | 15u);   // RX_USECS=15, RX_FRAMES=15
 
 constexpr uint32_t kRxAcceptDefault =
     rbits::AcceptBroadcast | rbits::AcceptMulticast | rbits::AcceptMyPhys;
@@ -411,9 +422,17 @@ loc_code_t r8169_device_v1_t::rx_setup()
     // ③ CPlusCmd：按契约关掉 RX 侧的 VLAN 剥离与校验和卸载。
     //    Linux probe 期保留 CPCMD_MASK 里的这两位（features 再决定）；
     //    我们的交付契约是「tag 留在帧内、校验和走软件」，所以显式清。
+    //    同时把 INTT[1:0] 设成 kInttScale：它是 IntrMitigate 的时间单位
+    //    （见文件头的合并档位说明）。
+    const uint16_t cpcmd = read_reg16(regs::CPlusCmd);
     write_reg16(regs::CPlusCmd,
-                static_cast<uint16_t>(read_reg16(regs::CPlusCmd) &
-                                      ~(rbits::RxVlan | rbits::RxChkSum)));
+                static_cast<uint16_t>(
+                    (cpcmd & ~(rbits::RxVlan | rbits::RxChkSum |
+                               rbits::INTT_MASK)) | kInttScale));
+
+    // ③b 硬件中断合并：只写 RX 半区，TX 保持 0。必须在 Cfg9346 解锁窗口内
+    //    写（与厂商驱动 `rtl8168_hw_start` 的位置一致）。
+    write_reg16(regs::IntrMitigate, kIntrMitigate);
 
     // ④ RDSA：Linux 的 magic spell 是先 high 后 low。
     write_reg(regs::RxDescAddrHigh,
