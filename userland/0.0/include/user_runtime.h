@@ -23,6 +23,7 @@ inline constexpr uint64_t UABI_SYS_BRK      = SPARROW_RAX_BRK;
 inline constexpr uint64_t UABI_SYS_NANOSLEEP = SPARROW_RAX_NANOSLEEP;
 inline constexpr uint64_t UABI_SYS_WRITE  = SPARROW_RAX_WRITE;
 inline constexpr uint64_t UABI_SYS_EXIT   = SPARROW_RAX_EXIT;
+inline constexpr uint64_t UABI_SYS_EXIT_GROUP = SPARROW_RAX_EXIT_GROUP;
 
 inline constexpr uint64_t UABI_PROT_NONE  = USER_PROT_NONE;
 inline constexpr uint64_t UABI_PROT_READ  = USER_PROT_READ;
@@ -72,5 +73,8 @@ long user_write(int fd, const void* buf, unsigned long n);
 
 /* 永不返回：内核把 rdi 记成退出码，任务进 zombie 等收尸。 */
 [[noreturn]] void user_exit(int status);
+
+/* 永不返回：exit_group(231)，单进程模型下与 user_exit 同义（复用 do_exit）。 */
+[[noreturn]] void user_exit_group(int status);
 
 }  /* extern "C" */

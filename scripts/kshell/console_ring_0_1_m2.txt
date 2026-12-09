@@ -1,0 +1,17 @@
+# console_ring_0_1_m2.txt —— 0.1 输出环 M2 验收脚本
+#
+# 连跑四个 ring-3 用户进程，验证非阻塞 write 的语义边界 + exit_group：
+#
+# 判绿（见 Docs/SparrowOS_user_call/console_ring_0_1_draft.md §16 M2）：
+#   · ubadptr   : write(0xdeadbeef) 内部 -EFAULT，程序仍 exit=7，且全程无 PANIC；
+#   · uwrite_seq: 三条 desc seq=0/1/2 len=1/2/3 fd=1，hex 为 A / BC / DEF；
+#   · uexitgroup: 收尸前回放一条 "bye\n"(62 79 65 0a) desc，termination kind=exited status=7；
+#   · uwrite_big: 每条 8192/8192/3616 三条 desc，stat stdout:writes=3 bytes=20000，无 PANIC；
+#   · 同一会话连跑，FPA pinned 从第二跳起 delta=0。
+#
+# 语法限制（SCRIPT 前端，Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §4.1）：
+# 一行一条命令、行首 '#' 整行注释；不支持变量/分支/引号/续行/行尾注释。
+uexec /tests/ubadptr 200000
+uexec /tests/uwrite_seq 200000
+uexec /tests/uexitgroup 200000
+uexec /tests/uwrite_big 200000

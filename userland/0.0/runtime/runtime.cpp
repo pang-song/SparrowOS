@@ -154,6 +154,14 @@ extern "C" [[noreturn]] void user_exit(int status)
     __builtin_unreachable();
 }
 
+/* v0.1 exit_group（class 2 BLOCK，nr=231）：单进程模型下与 exit 同义，
+ * 复用内核 do_exit。真实 musl 程序用它收尾。 */
+extern "C" [[noreturn]] void user_exit_group(int status)
+{
+    (void)syscall6(UABI_SYS_EXIT_GROUP, (u64)(long)status, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
 /* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
 /* ------------------------------------------------------------------ */

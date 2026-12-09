@@ -76,6 +76,12 @@ ul00_app(uhello     apps/uhello/uhello.cpp)
 ul00_app(nanosleep  apps/nanosleep/nanosleep.cpp)
 ul00_app(uwrite     apps/uwrite/uwrite.cpp)
 
+# 0.1 console-ring M2：大写入 / 野指针 / 连续写 / exit_group 验收。
+ul00_app(uwrite_big  apps/uwrite_big/uwrite_big.cpp)
+ul00_app(ubadptr     apps/ubadptr/ubadptr.cpp)
+ul00_app(uwrite_seq  apps/uwrite_seq/uwrite_seq.cpp)
+ul00_app(uexitgroup  apps/uexitgroup/uexitgroup.cpp)
+
 # 同一份 ufault.cpp 编四个程序，各触发一种 ring3 异常（#PF / #UD / #DE / #GP）。
 ul00_app(ufault_pf  apps/ufault/ufault.cpp)
 target_compile_definitions(ul_${GEN_TAG}_ufault_pf PRIVATE UF_KIND=1)

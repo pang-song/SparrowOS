@@ -243,6 +243,26 @@
     {
       "dest_path": "/scripts/console_ring_0_1.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1.txt"
+    },
+    {
+      "dest_path": "/tests/uwrite_big",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_big"
+    },
+    {
+      "dest_path": "/tests/ubadptr",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ubadptr"
+    },
+    {
+      "dest_path": "/tests/uwrite_seq",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_seq"
+    },
+    {
+      "dest_path": "/tests/uexitgroup",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uexitgroup"
+    },
+    {
+      "dest_path": "/scripts/console_ring_0_1_m2.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1_m2.txt"
     }
   ]
 }
