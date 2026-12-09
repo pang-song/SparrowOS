@@ -4,7 +4,8 @@
 #   1. utls_sel：arch_prctl(SET_FS/SET_GS) → %fs:0 / %gs:0 读回魔数 → GET_* 校验
 #      → 跨 4 轮 nanosleep（切出/切入、可能换核）后全部仍成立；
 #      退出码自报启动期装到的选择子：0x80|fs_idx|(gs_idx<<4)
-#        A(FS=0x00) → 128；B(FS=0x23) → 132；C(FS=0x10) → 130
+#        A(FS=0x00) → 128；B(FS=0x23) → 132；
+#        C(FS=0x10) → 128（0x10 在 iret 回 CPL3 时被硬件清成 NULL，读到 0）
 #      （GS 选择子本实验不装载，正常为 0；若固件留了别的值，高半 nibble 会体现）
 #   2. utls_nofs：负例 N1 —— 不设 base 直接访问 %fs:0，期望 ring3 #PF 斩杀，
 #      uexec 打 kind=fault 且**没有** exit=7；整机不 PANIC。

@@ -431,7 +431,8 @@ INITRAMFS="$OUT/initramfs.img" INIT_ELF="$OUT/init.elf" \
   Tools/kshell-ci/run-script.sh --mode kvm \
     --script /scripts/tls_fs_gs_0_1.txt --finish NONE --tag tls
 # 判绿：##SCRIPT_DONE## status=OK failed=0
-# 读数：utls_sel 的 exit（128=A / 132=B / 130→128=C 被 iret 清成 0）；
+# 读数：utls_sel 的 exit（128=A / 132=B；C(0x10) 也是 128，因为 0x10 被
+#       iret 回 CPL3 时清成 NULL，用户态读到 0）；
 #       utls_nofs 必须 kind=fault vec=14 addr=0，且无 exit=7、无 PANIC
 ```
 
