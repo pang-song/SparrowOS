@@ -74,6 +74,7 @@ endfunction()
 
 ul00_app(uhello     apps/uhello/uhello.cpp)
 ul00_app(nanosleep  apps/nanosleep/nanosleep.cpp)
+ul00_app(uwrite     apps/uwrite/uwrite.cpp)
 
 # 同一份 ufault.cpp 编四个程序，各触发一种 ring3 异常（#PF / #UD / #DE / #GP）。
 ul00_app(ufault_pf  apps/ufault/ufault.cpp)

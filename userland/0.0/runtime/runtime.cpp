@@ -139,6 +139,14 @@ extern "C" long user_nanosleep(unsigned long ns)
     return syscall6(UABI_SYS_NANOSLEEP, (u64)ns, 0, 0, 0, 0, 0);
 }
 
+/* v0.1 write（class 1 SHADOW）：rdi=fd rsi=buf rdx=len。
+ * 返回被接受的字节数（可能 short write）或 -errno。 */
+extern "C" long user_write(int fd, const void* buf, unsigned long len)
+{
+    return syscall6(UABI_SYS_WRITE, (u64)(long)fd, (u64)buf, (u64)len,
+                    0, 0, 0);
+}
+
 extern "C" [[noreturn]] void user_exit(int status)
 {
     (void)syscall6(UABI_SYS_EXIT, (u64)(long)status, 0, 0, 0, 0, 0);

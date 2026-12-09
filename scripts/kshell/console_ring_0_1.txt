@@ -1,0 +1,15 @@
+# console_ring_0_1.txt —— 0.1 用户输出环 milestone 验收脚本
+#
+# 一条命令：把 initramfs 里的 /tests/uwrite 作为 ring-3 用户进程跑 200 ms，
+# 由 kshell 主线程 1 ms 轮询消费双环，再观察 + 收尸。
+#
+# 判绿（见 Docs/SparrowOS_user_call/console_ring_0_1_draft.md §12）：
+#   · 串口有 ##KSH_READY##；
+#   · uexec 期间打印 stderr 环的 desc（fd=2，hex 含 6f 6f 70 73 0a = "oops\n"）；
+#   · uexec 期间打印 stdout 环的 desc（fd=1，hex 含 68 65 6c 6c 6f 0a = "hello\n"）；
+#   · 打印 `[uexec] stat stdout:writes=1 ... stderr:writes=1 ...`；
+#   · `[uexec] reaped ... exit=7 ...`，收尸后 FPA pinned 回基线。
+#
+# 语法限制（SCRIPT 前端，Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md §4.1）：
+# 一行一条命令、行首 '#' 整行注释；不支持变量/分支/引号/续行/行尾注释。
+uexec /tests/uwrite 200000

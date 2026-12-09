@@ -21,6 +21,7 @@ inline constexpr uint64_t UABI_SYS_MPROTECT = SPARROW_RAX_MPROTECT;
 inline constexpr uint64_t UABI_SYS_MUNMAP   = SPARROW_RAX_MUNMAP;
 inline constexpr uint64_t UABI_SYS_BRK      = SPARROW_RAX_BRK;
 inline constexpr uint64_t UABI_SYS_NANOSLEEP = SPARROW_RAX_NANOSLEEP;
+inline constexpr uint64_t UABI_SYS_WRITE  = SPARROW_RAX_WRITE;
 inline constexpr uint64_t UABI_SYS_EXIT   = SPARROW_RAX_EXIT;
 
 inline constexpr uint64_t UABI_PROT_NONE  = USER_PROT_NONE;
@@ -63,6 +64,11 @@ void* user_brk(void* addr);
  * timespec 指针（见 Docs/SparrowOS_user_call/nanosleep_v0.0.0.1_draft.md）。
  * 返回 0 = 睡满醒来；负 = -errno（当前只有超上限的 -EINVAL）。 */
 long user_nanosleep(unsigned long ns);
+
+/* v0.1 write（nr=1，class 1 SHADOW）：fd 1=stdout / 2=stderr，
+ * buf 为用户缓冲 VA，n 为字节数（见 console_ring_0_1_draft.md §12）。
+ * 返回被接受的字节数（可能 < n = short write）或 -errno（-EBADF / -EFAULT）。 */
+long user_write(int fd, const void* buf, unsigned long n);
 
 /* 永不返回：内核把 rdi 记成退出码，任务进 zombie 等收尸。 */
 [[noreturn]] void user_exit(int status);

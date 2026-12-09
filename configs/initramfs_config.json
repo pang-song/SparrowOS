@@ -125,6 +125,10 @@
       "src": "${PROJECT_ROOT}/userland/0.0/build/nanosleep"
     },
     {
+      "dest_path": "/tests/uwrite",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite"
+    },
+    {
       "dest_path": "/tests/ufault_pf",
       "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_pf"
     },
@@ -235,6 +239,10 @@
     {
       "dest_path": "/scripts/tls_fs_gs_0_1.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/tls_fs_gs_0_1.txt"
+    },
+    {
+      "dest_path": "/scripts/console_ring_0_1.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1.txt"
     }
   ]
 }
