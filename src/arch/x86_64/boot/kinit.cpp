@@ -12,7 +12,7 @@
 #include "log/init_printk.h"   // 启动期日志（kio::kout 接替者）
 #include "boot/kthread_ymir.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
-#include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler / global_schedulers
+#include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler
 #include "Scheduler/sched_handoff.h"   // [FIX-F3/F4/F5] 每核运行任务登记 / 调度门 初始化
 #include "Scheduler/each_cpu_sched_cmplx.h"   // 收归跳 1：每核调度域结构体（GS 槽 6）
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -214,35 +214,22 @@ extern "C" void kernel_start()
         init_printk("task_pool::Init Failed"); return;
     }
 
-    // 调度器数组必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5/6）。
-    // 它是纯 RAM、内核生命周期、无越界访问风险 → FPA 精确页分配后直接用主窗口
-    // （PHYACC_VA）访问，不再占用一块独立 VA 映射；语义与 NVMe DMA 数组一致。
-    size_t sched_bytes = sizeof(per_processor_scheduler) * logical_processor_count;
-    size_t sched_pages = (sched_bytes + 4095) / 4096;
-    KURD_t alloc_kurd;
-    phyaddr_t sched_pbase = FreePagesAllocator::alloc(
-        sched_pages << 12, BUDDY_ALLOC_EXACT,
-        page_state_t::kernel_pinned, alloc_kurd);
-    if (sched_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(alloc_kurd)) {
-        init_printk("[FATAL] global_schedulers alloc failed kurd=0x%lx",
-                    (unsigned long)kurd_get_raw(alloc_kurd));
-        init_fatal::halt(SRC_LOC());
-    }
-    global_schedulers = reinterpret_cast<per_processor_scheduler*>(PHYACC_VA(sched_pbase));
-    for (uint32_t i = 0; i < logical_processor_count; i++) {
-        new (&global_schedulers[i]) per_processor_scheduler();
-        gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + i * GS_COMPLEX_STRIDE);
-        global_schedulers[i].placed_init(cx->stacks_ptr, i);
-    }
-    // [FIX-F3/F4/F5] 初始化「每核当前运行任务」登记 / 每核调度门（必须在首次调度前）。
+    // 每核调度域（含 per_processor_scheduler sched —— 收归跳 2 已把原每核
+    // 调度器数组溶进结构体）必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5/6）。
+    // 分配（FPA 精确页 + 主窗口 PHYACC_VA，语义与 NVMe DMA 数组一致）、
+    // 逐核 placement new + placed_init、提交栈领地全部收在 sched_handoff_init() 里。
+    // [FIX-F3/F4/F5] 同时初始化「每核当前运行任务」登记 / 每核调度门（必须在首次调度前）。
     sched_handoff_init();
-    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&global_schedulers[fast_get_processor_id()]);
     // 收归跳 1：每核调度域结构体的本核快指针（commit/running/leaving/in_sched 热路径）。
     // 全内核只有两处写这个槽：这里（BSP）与 ap_init（AP 自己落地时）。
+    // 跳 2 起槽 6 必须先于槽 5：槽 5 的值经 each_cpu_self()（读槽 6）取得。
     gs_u64_write(EACH_CPU_SCHED_CMPLX_GS_INDEX,
                  (uint64_t)&each_cpu_at(fast_get_processor_id()));
+    // 槽 5 语义不变（仍是 per_processor_scheduler*，取证工具读 GS[5] 找调度器），
+    // 只是值改为每核结构体里的 sched 成员 —— 同一对象，两个视图。
+    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&each_cpu_self().sched);
 
-    // 每核时钟事件队列实例：与 global_schedulers 同法（FPA 精确页 + placement new）。
+    // 每核时钟事件队列实例：与每核调度域同法（FPA 精确页 + placement new）。
     // 必须早于第一次 sched()：sched() 出口要按队首武装硬件。
     if (!ktime::timer_base_init(logical_processor_count)) {
         init_printk("[FATAL] per-cpu timer base alloc failed");
@@ -353,10 +340,11 @@ extern "C" void ap_init()
     // 位置：pid/GS 可用之后、进调度器之前。环的物理页由 BSP 一次性分配，
     // 这里只写 MSR，不再向 FPA 要内存（AP 侧分配失败没有可用的收尸路径）。
     pt_blackbox_enable_self();
-    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&global_schedulers[fast_get_processor_id()]);
-    // 收归跳 1：本核调度域结构体指针（与 BSP 侧同法；数组由 BSP 预分配，这里只写槽）。
+    // 收归跳 2：槽 6 先落（与 BSP 侧同法；数组由 BSP 预分配，这里只写槽），
+    // 槽 5 的值经 each_cpu_self()（读槽 6）取得；槽 5 语义不变。
     gs_u64_write(EACH_CPU_SCHED_CMPLX_GS_INDEX,
                  (uint64_t)&each_cpu_at(fast_get_processor_id()));
+    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&each_cpu_self().sched);
     init_finish_checkpoint.success_word=~query_x2apicid();
     asm volatile("sfence");
     ap_final_work();

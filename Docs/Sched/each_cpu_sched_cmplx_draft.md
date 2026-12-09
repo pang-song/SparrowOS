@@ -30,7 +30,7 @@
 
 | 溶解对象 | 现状 | 现位置 |
 |---|---|---|
-| `per_processor_scheduler sched` | `global_schedulers[]`，FPA exact + placement new | 定义 `per_processor_scheduler.cpp:589`；分配 `kinit.cpp:219-235` |
+| `per_processor_scheduler sched` | **已溶入** `each_cpu_sched_cmplx::sched`（首字段），FPA exact + 逐核 placement new + `placed_init`（跳 2 落地） | 结构体 `Scheduler/each_cpu_sched_cmplx.h`；分配与逐核构造在 `per_processor_scheduler.cpp::sched_handoff_init()`（原 `kinit.cpp:219-235` 分配段已删） |
 | `sched_commit_area commit` | `g_sched_commit[]`，FPA exact + memset | `per_processor_scheduler.cpp:139, 247-258` |
 | `task* volatile running` | **`.bss[4096]`，32 KiB** | `per_processor_scheduler.cpp:89`（声明 `sched_handoff.h:34`） |
 | `task* volatile leaving` | **`.bss[4096]`，32 KiB** | `per_processor_scheduler.cpp:90`（`sched_handoff.h:43`） |
@@ -139,19 +139,23 @@ for (uint32_t i = 0; i < n; ++i)
 
 ## 4. 初始化时序
 
-现状（`kinit.cpp`，均在 AP 启动前）：
+现状（`kinit.cpp`，均在 AP 启动前；跳 2 落地后的实际形态）：
 
 ```
-:219-235  alloc global_schedulers + placement new + placed_init(cx->stacks_ptr, i)
-:237      sched_handoff_init()  → alloc g_sched_commit + 清 4096 项 + 提交栈领地
-:238      gs_u64_write(slot5, &global_schedulers[self])
-:242      ktime::timer_base_init()        ← 不动（§1.2）
-:351      AP 侧 gs_u64_write(slot5, ...)  ← 同步改写 slot5 + slot6
+:222      sched_handoff_init()  → alloc each_cpu_sched_cmplx + 逐核 placement new
+                                 + placed_init(cx->stacks_ptr, i) + 提交栈领地 + 记 ncpu
+                                 （原 :219-235 的 global_schedulers 分配段已并入此处）
+:226-230  gs_u64_write(slot6, &each_cpu_at(self))
+           → gs_u64_write(slot5, &each_cpu_self().sched)   ← 槽 6 必须先落（槽 5 值经它取）
+:234      ktime::timer_base_init()        ← 不动（§1.2）
+:345-347  AP 侧同样先写 slot6 再写 slot5（ap_init 内，位置不变）
 ```
 
-收归后：`:219-238` 三段合并成**一次 `each_cpu_sched_cmplx_init()`**
-（分配 → 逐核 placement new + `placed_init` → 提交栈领地 → 写槽 5/6 → 记 ncpu），
-`:242` timer 与 AP 侧 `:351` 位置不变。**调用时机完全不变 ⇒ 无新的时序风险。**
+`:219-238` 已合并成一次 `sched_handoff_init()`（分配 → 逐核 placement new +
+`placed_init` → 提交栈领地 → 记 ncpu；写槽留在 `kinit.cpp` 的调用点之后），
+timer 与 AP 侧位置不变。**调用时机完全不变 ⇒ 无新的时序风险。**
+⚠️ 槽 5 / 槽 6 在两处写入点内**顺序对调**（6 先 5 后）：槽 5 的值改走
+`each_cpu_self()`（读槽 6），先写 6 才读得到本核结构体指针。
 
 ---
 
@@ -159,7 +163,7 @@ for (uint32_t i = 0; i < n; ++i)
 
 | 旧访问 | 新访问 | 位置 |
 |---|---|---|
-| `global_schedulers[pid]` / `get_other_scheduler(pid)` | `each_cpu_at(pid).sched` | `per_processor_scheduler.cpp:626-629`（**当前零上界**，收归时一并收口，见 §7-B） |
+| `global_schedulers[pid]` / `get_other_scheduler(pid)` | `each_cpu_at(pid).sched`（**已落地**：`get_other_scheduler` 体内只此一句，上界 panic 由 `each_cpu_at` 承担，不另加一层兜底） | `per_processor_scheduler.cpp::get_other_scheduler`（跳 2；原 `:626-629` 零上界洞随之消解，见 §7） |
 | `get_self_scheduler()` | 不变（槽 5） | `per_processor_scheduler.cpp:597` |
 | `&g_sched_commit[cidx]` | `&each_cpu_self().commit` | `:447`（原 `cidx = self_cpu < g_sched_ncpu ? : 0` 静默回绕 → 消失） |
 | `g_cpu_running[i]` | `each_cpu_at(i).running`（跨核扫）/ `each_cpu_self().running`（本核） | `:177/:261/:325/:533-534`、`sched_kshell_commands.cpp:73` |
@@ -169,6 +173,8 @@ for (uint32_t i = 0; i < n; ++i)
 
 **跨文件调用点只有两个**：`src/scheduler/sched_kshell_commands.cpp` 与
 `src/scheduler/kthread_interfaces.cpp`；其余全在 `per_processor_scheduler.cpp` 内。
+（`get_other_scheduler` 的跨文件调用点另在 `bq_system.cpp` / `kthread_interfaces.cpp` /
+`user_task.cpp` —— 跳 2 起它们全都经 `each_cpu_at()` 的同一条上界。）
 
 `MAX_PROCESSORS_COUNT` 的 `< MAX` 门在收归后**多数自然消失**：本核访问走 GS 槽
 （无需索引，无需边界），跨核访问统一走 `each_cpu_at()`（一个上界）。
@@ -223,3 +229,12 @@ for (uint32_t i = 0; i < n; ++i)
 - 每核调度域状态从 4 个载体（2 个 FPA 数组 + 1 个 .bss 数组 + 指针）→ **1 个数组、1 个指针、1 个 GS 槽**；
 - 跨核索引从 6 处散落上界 → **1 个 `each_cpu_at()`**，`get_other_scheduler` 零上界洞（WRAITH `P3/MS-11`）随收归消解；
 - `cidx` 静默回绕（`:446`）、`g_sched_ncpu ?: MAX` 退化扫描（`:323/:334`）等防御分支一并消失。
+
+---
+
+## 10. 实施状态
+
+| 跳 | commit | 状态 |
+|---|---|---|
+| 1 | `1118681` | **已落地**：新头文件 + 槽 6 + `commit/running/leaving/in_sched` 溶解；build 零错误，KVM `smoke` + `fpu_0_1_0_{nm,mf,xm}` 全 `RESULT=OK` |
+| 2 | 本 commit | **已落地**：`sched` 首字段 + `global_schedulers` 全部痕迹溶解 + `get_other_scheduler` 收口到 `each_cpu_at()`（0 容忍上界）；build 零错误零警告，KVM `smoke` / `user_0_0_0` / `fpu_0_1_0_{nm,mf,xm}` 五条全 `RESULT=OK` 且 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，五份串口 `PANIC` 计数全 0；`affinity_stress.txt` 未打进 initramfs（`configs/initramfs_config.json` 未列，归跳 4），本轮按指定的 5 条清单验证 |

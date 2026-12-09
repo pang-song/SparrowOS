@@ -149,7 +149,7 @@ int ktime::timer_cmp(const timer_node& a, const timer_node& b)
 }
 
 // ── 每核时钟事件队列实例 ─────────────────────────────────────
-//   · 与 global_schedulers 同命运：纯 RAM、内核生命周期、FPA 精确页 +
+//   · 与每核调度域结构体（each_cpu_sched_cmplx）同命运：纯 RAM、内核生命周期、FPA 精确页 +
 //     placement new（per_cpu_timer_base 含非平凡成员，不能 memset 代替构造）；
 //   · 数组按 MAX_PROCESSORS_COUNT 取上限，只构造 ncpu 个；boot 已断言核数 ≤ 上限。
 namespace

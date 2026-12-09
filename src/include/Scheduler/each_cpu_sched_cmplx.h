@@ -13,12 +13,14 @@
  *     不是漏了释放，是设计如此；
  *   · 本头只声明：不新增 .cpp、不动 CMake；实现在 per_processor_scheduler.cpp。
  *
- * 本跳（跳 1）只收 commit / running / leaving / in_sched 与核数快照；
- * `global_schedulers`（sched 成员）是跳 2 的事。
+ * 收归跳 1 收 commit / running / leaving / in_sched 与核数快照；
+ * 收归跳 2 收 sched 成员（溶解原每核调度器数组，get_other_scheduler()
+ * 收口到 each_cpu_at() 的 0 容忍上界）—— 结构体至此是草案 §2 的完整形态。
  *
  * GS 槽：EACH_CPU_SCHED_CMPLX_GS_INDEX（=6），写入点只有 kinit.cpp 的
  * BSP（kernel_start）与 AP（ap_init）两处；槽 5 PROCESSOR_SCHEDULER_GS_INDEX
- * 本跳语义不变。
+ * 语义不变（仍是 per_processor_scheduler*，取证工具读 GS[5] 找调度器），
+ * 跳 2 起其值取 &each_cpu_self().sched（与槽 6 同一结构体的两个视图）。
  */
 #include <stdint.h>
 #include "Scheduler/per_processor_scheduler.h"   // per_processor_scheduler / task / Ktemplats（成员类型）
@@ -57,9 +59,15 @@ struct sched_commit_area {
 //    frame 必须仍在偏移 0。
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 每核调度域结构体（溶解 .bss 三标量数组 + g_sched_commit 数组 + g_sched_ncpu）
+// 每核调度域结构体（溶解原每核调度器数组 + .bss 三标量数组 + g_sched_commit 数组 + g_sched_ncpu）
 // ═══════════════════════════════════════════════════════════════════════════
 struct each_cpu_sched_cmplx {
+    // 收归跳 2：溶解原每核调度器数组的元素（原独立 FPA 数组，kinit 逐核
+    // placement new + placed_init）。字段顺序按草案 §2：sched / commit /
+    // running / leaving / in_sched —— sched 放首字段，commit 内部布局不受
+    // 外层影响（frame 仍在 sched_commit_area 偏移 0，见下方 asm 注记）。
+    // 含 spinlock / task idle / list_doubly（非平凡）⇒ 随外层一起真构造。
+    per_processor_scheduler sched;
     sched_commit_area       commit;   // 溶解 g_sched_commit[pid]（FPA exact 分配）
     // [FIX-F4 / MS-1/2/4/5] 每核「当前正在执行的任务」：sched() 完成交接后，该核
     // 占用的那片内核栈的属主。0/null = 本核尚无登记（启动早期）。只要一个 task

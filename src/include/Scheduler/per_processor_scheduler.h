@@ -34,7 +34,6 @@ public:
     void placed_init(per_processor_hardware_stack_t* stacks_ptr, uint32_t processor_id);
 };
 
-extern per_processor_scheduler* global_schedulers;
 per_processor_scheduler* get_self_scheduler();
 per_processor_scheduler* get_other_scheduler(uint32_t pid);
 

@@ -88,8 +88,9 @@ KURD_t per_processor_scheduler::default_fatal()
     return set_fatal_result_level(default_kurd());
 }
 // ═══════════════════════════════════════════════════════════════════════════
-// 每核调度域结构体（收归工程跳 1）：溶解原 g_cpu_running[] / g_cpu_leaving[] /
-// g_cpu_in_sched[] 三个 4096 项 .bss 数组、g_sched_commit[] 与 g_sched_ncpu。
+// 每核调度域结构体（收归跳 1 + 跳 2）：溶解原 g_cpu_running[] / g_cpu_leaving[] /
+// g_cpu_in_sched[] 三个 4096 项 .bss 数组、g_sched_commit[]、g_sched_ncpu，
+// 以及原每核调度器数组（sched 成员，跳 2）。
 // 结构体定义 / 访问器声明见 Scheduler/each_cpu_sched_cmplx.h。
 // ═══════════════════════════════════════════════════════════════════════════
 each_cpu_sched_cmplx* g_each_cpu_sched_cmplx = nullptr;
@@ -243,11 +244,21 @@ void sched_handoff_init()
     if (pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(alloc_kurd))
         init_fatal::halt(SRC_LOC());
     g_each_cpu_sched_cmplx = reinterpret_cast<each_cpu_sched_cmplx*>(PHYACC_VA(pbase));
-    // 先清字节区（页级原始内存），再逐元素真构造 —— 「清零 ≠ 构造」（宪法 §3.4.1）：
-    // commit 内含指针与结构，只 memset 完就用不算已构造的对象。
-    __builtin_memset(g_each_cpu_sched_cmplx, 0, pages << 12);
-    for (uint32_t i = 0; i < n; ++i)
+    // 先清字节区，再逐元素真构造 —— 「清零 ≠ 构造」（宪法 §3.4.1）：
+    // sched（spinlock / idle task / list_doubly）与 commit 内含非平凡成员，
+    // 只 memset 完就用不算已构造的对象。
+    // 这里清的是【裸字节区】：FPA 分配回来的原始页（pages << 12 字节，页对齐），
+    // 清完立刻逐元素 placement new，故按 §3.4.1 第 2/4 条走 void*（类型擦除 +
+    // 注明字节区），不违反「结构体清零写 __builtin_memset(&obj, …)」那条。
+    __builtin_memset(static_cast<void*>(g_each_cpu_sched_cmplx), 0, pages << 12);
+    for (uint32_t i = 0; i < n; ++i) {
         new (&g_each_cpu_sched_cmplx[i]) each_cpu_sched_cmplx();
+        // 收归跳 2：每核调度器的逐核构造 + placed_init（原 kinit.cpp 的
+        // 「alloc 每核调度器数组 + 逐核 placement new」整段搬到这里，
+        // 与结构体同一循环、同一 FPA 分配）。cx 用与旧 kinit 同法现算。
+        gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + i * GS_COMPLEX_STRIDE);
+        g_each_cpu_sched_cmplx[i].sched.placed_init(cx->stacks_ptr, i);
+    }
     g_each_cpu_sched_cmplx_ncpu = n;
 
     // ── 提交栈领地：先圈地，再内部逐核映射（guard 页永久缺页）──
@@ -575,7 +586,6 @@ void per_processor_scheduler::placed_init(per_processor_hardware_stack_t* stacks
     if (!t.set_ready())
         panic_with_kurd(make_sched_set_state_fatal());
 }
-per_processor_scheduler* global_schedulers = nullptr;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // [FIX-F3/F4/F5] 跨核 handoff 安全登记 + 每核调度门
@@ -627,9 +637,11 @@ void per_processor_scheduler::next_task_with_routine()
     // 调度
     sched();
 }
+// 收归跳 2：原每核调度器数组已溶解为 each_cpu_sched_cmplx::sched；
+// 跨核取调度器统一走 each_cpu_at(pid)（上界 0 容忍 panic，见其访问器注释）。
 per_processor_scheduler *get_other_scheduler(uint32_t pid)
 {
-    return &global_schedulers[pid];
+    return &each_cpu_at(pid).sched;
 }
 bool per_processor_scheduler::is_the_idle_task(task *t)
 {
