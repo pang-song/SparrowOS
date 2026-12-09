@@ -83,7 +83,7 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
             continue;
         }
         if (sched_owner_cpu(t) >= 0) {
-            // [FIX-F4 / MS-1] 该任务仍登记在某个核 g_cpu_running[] 上（=还没真正切离本栈）：
+            // [FIX-F4 / MS-1] 该任务仍登记在某个核的 running 登记上（=还没真正切离本栈）：
             // 绝此刻 set_ready/异核入队；改为 wake_pending，交由其拥有核在 sched() 交接点补投。
             t->wake_pending = true;
             t->wake_pending_rax = rax_enc;

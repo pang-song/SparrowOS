@@ -7,7 +7,7 @@
 // 并发口径：
 //   · 全量列表走 task_pool::snapshot()，只在池读锁内拷贝字段，
 //     出锁后再格式化打印（不在 IF=0 临界区里做堆分配/输出）；
-//   · 每核 g_cpu_running[] 是无锁只读登记：登记中的 task 不会被释放
+//   · 每核 running 登记（each_cpu_sched_cmplx::running）是无锁只读登记：登记中的 task 不会被释放
 //     （释放路径会等 sched_owner_cpu 清空），因此这里直接读字段安全；
 //     读到 nullptr 表示该核尚无登记（启动早期或空闲）。
 // ════════════════════════════════════════════════════════════════
@@ -15,6 +15,7 @@
 #include "log/exec_log_slice.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/sched_handoff.h"
+#include "Scheduler/each_cpu_sched_cmplx.h"    // 收归跳 1：每核结构体 / each_cpu_at
 #include "Scheduler/kthread_abi.h"        // creat_kthread / kthread_sleep_hres / zombie_observe
 #include "arch/x86_64/cpuid_intel.h"      // fast_get_processor_id
 #include "arch/x86_64/mem_init.h"         // logical_processor_count
@@ -65,12 +66,12 @@ KURD_t cmd_ps(const line_t* /*line*/, exec_log_slice& out)
 {
     // ── 每核当前执行者 ──
     out.print(klog::level::INFO, "== running per cpu ==\n");
-    const uint32_t ncpu = g_sched_ncpu;
+    const uint32_t ncpu = g_each_cpu_sched_cmplx_ncpu;
     if (ncpu == 0) {
         out.print(klog::level::INFO, "  (sched_handoff not initialized)\n");
     } else {
-        for (uint32_t c = 0; c < ncpu && c < MAX_PROCESSORS_COUNT; ++c) {
-            task* t = g_cpu_running[c];
+        for (uint32_t c = 0; c < ncpu; ++c) {
+            task* t = each_cpu_at(c).running;
             if (t == nullptr) {
                 out.print(klog::level::INFO, "  cpu%-2u  (no registration)\n", c);
             } else {

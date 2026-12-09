@@ -9,6 +9,7 @@
 #include "boot/panic_v2.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：自证指纹 / 面包屑 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
+#include "Scheduler/each_cpu_sched_cmplx.h" // 收归跳 1：每核调度域结构体 + 访问器
 #include "Scheduler/fpu_switch.h"    // WP3：唯一换人点上的 xstate 切换
 #include "arch/x86_64/mem_init.h"     // logical_processor_count
 #include "init/init_fatal.h"          // sched_handoff_init 分配失败：boot 收尸
@@ -86,10 +87,13 @@ KURD_t per_processor_scheduler::default_fatal()
 {
     return set_fatal_result_level(default_kurd());
 }
-task* volatile g_cpu_running[MAX_PROCESSORS_COUNT];
-task* volatile g_cpu_leaving[MAX_PROCESSORS_COUNT];   // [FIX-H1] 正在离开本核栈的任务
-volatile uint8_t g_cpu_in_sched[MAX_PROCESSORS_COUNT];
-uint32_t g_sched_ncpu = 0;
+// ═══════════════════════════════════════════════════════════════════════════
+// 每核调度域结构体（收归工程跳 1）：溶解原 g_cpu_running[] / g_cpu_leaving[] /
+// g_cpu_in_sched[] 三个 4096 项 .bss 数组、g_sched_commit[] 与 g_sched_ncpu。
+// 结构体定义 / 访问器声明见 Scheduler/each_cpu_sched_cmplx.h。
+// ═══════════════════════════════════════════════════════════════════════════
+each_cpu_sched_cmplx* g_each_cpu_sched_cmplx = nullptr;
+uint32_t g_each_cpu_sched_cmplx_ncpu = 0;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // [FIX-H1] 交接提交区 —— 发布动作必须在「已经不在 prev 的栈上」之后执行
@@ -112,31 +116,12 @@ uint32_t g_sched_ncpu = 0;
 //     "commit_stack_territory"（n × [4K guard + 4K 可用]），再在领地内逐核
 //     只映射可用页；guard 页永久 not-present，栈溢出立即 #PF。
 //     vminfo 因此只看到一块语义明确的领地，而不是 2n 个碎片区间。
-// BSS 只留 g_sched_commit 指针。
+// 结构体本体（sched_commit_area + each_cpu_sched_cmplx）已随收归挪进
+// Scheduler/each_cpu_sched_cmplx.h：commit 是每核结构体的成员，必须对成员声明
+// 可见。BSS 只留文件上方那一个指针 + 一个核数快照 —— 提交区按
+// logical_processor_count 在首次调度前分配（见 sched_handoff_init），不再为
+// MAX_PROCESSORS_COUNT 预留任何定长大数组。
 // ═══════════════════════════════════════════════════════════════════════════
-struct sched_commit_area {
-    x64_standard_context_v2 frame;              // 必须是首字段：asm 直接用 &area 当帧指针
-    // 发布专用栈：领地内每核 4 KiB 可用页；[stack_base-4K, stack_base) 是未映射的
-    // guard page，栈向低处长、踩穿即 #PF（not-present），不会再静默改写 frame。
-    // stack_top 是 asm 的 rsi（初始 rsp）。
-    vaddr_t  stack_base;
-    vaddr_t  stack_top;
-    per_processor_scheduler* sched;             // 本核调度器（补投 prev 要拿 sched_lock）
-    task*    prev;
-    task*    to_run;
-    uint32_t cpu;
-    uint32_t need_publish;                      // prev && prev != to_run
-    // [方案 C] 预先分配好的 ready_queue 节点：由 sched() 在 prev 的内核栈上、
-    // 任何自旋锁之外、cli 之前准备好；publish 在 4 KiB 提交栈上只做链接，不再分配。
-    // 未用掉时留作本核下一次的备用节点（提交栈上不 free：释放路径同样可能变深）。
-    // 只由本核 sched()/publish 触碰。
-    Ktemplats::list_doubly<task*>::node_handle* ready_spare;
-};
-
-// BSS 里只留数组指针：提交区按 logical_processor_count 在首次调度前堆分配
-// （见 sched_handoff_init）。这样 .bss 不再为 MAX_PROCESSORS_COUNT 预留一份
-// sched_commit_area 大数组。
-static sched_commit_area* g_sched_commit = nullptr;
 
 // 每核提交栈的可用页数（领地内每核另有 1 页 guard，见 sched_handoff_init）。
 constexpr uint64_t k_commit_stack_pages = 1;
@@ -154,14 +139,16 @@ extern "C" [[noreturn]] void sched_commit_and_iret(sched_commit_area* a, uint8_t
 // 在切栈之前预先分配好（a->ready_spare），这里只做链接。
 extern "C" void sched_commit_publish(sched_commit_area* a)
 {
-    const uint32_t cpu = a->cpu;
     task* const prev = a->prev;
     task* const to_run = a->to_run;
+    // 本核调度域结构体（GS 槽 6）：running / leaving / in_sched 的宿主，
+    // 取代旧的 g_cpu_running[cpu] / g_cpu_leaving[cpu] / g_cpu_in_sched[cpu]。
+    each_cpu_sched_cmplx& self = each_cpu_self();
 
     // ── FPU 切出（WP3）：必须发生在「本核宣告 prev 已离核」之前 ──────────
-    // 收尸侧（user_process.cpp）在 sched_owner_cpu() < 0（g_cpu_running /
-    // g_cpu_leaving 都不再指向 prev）之后才 process_release_resources →
-    // delete uctx / free_task_area。若 XSAVES 晚于 g_cpu_leaving[cpu]=nullptr，
+    // 收尸侧（user_process.cpp）在 sched_owner_cpu() < 0（running /
+    // leaving 都不再指向 prev）之后才 process_release_resources →
+    // delete uctx / free_task_area。若 XSAVES 晚于 leaving 清空，
     // 收尸可以先把 prev 的 uctx/xsave 区释放掉，而本核仍在 switch_out(prev)
     // 里往那块区写 → UAF。所以先把 prev 的状态存回它自己的区，再换登记。
     // 判据仍是 need_publish（== prev && prev != to_run）：只有真正换人才切 FPU。
@@ -170,11 +157,11 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
     if (a->need_publish && prev != nullptr && prev != to_run)
         fpu::switch_out(prev);
 
-    if (a->need_publish && cpu < MAX_PROCESSORS_COUNT) {
+    if (a->need_publish) {
         bool enqueue = false;
         {
             spinlock_interrupt_about_guard gp(prev->task_lock);
-            g_cpu_running[cpu] = to_run;      // 本核登记换人（原 :319）
+            self.running = to_run;      // 本核登记换人（原 :319）
             if (prev->wake_pending) {
                 prev->wake_pending = false;
                 if (prev->get_state() == task_state_t::blocked) {
@@ -187,11 +174,11 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
             // 【丢唤醒修复 2026-11-30】清 leaving 必须也在这把 task_lock 内：
             // 唤醒侧（bq_flush_pending）在同一把锁内用 sched_owner_cpu() 判
             // 「是否还在本核栈上」。若 check wake_pending 之后、清 leaving 之前
-            // 留窗口，唤醒侧会看到 g_cpu_leaving==prev，把 wake_pending 置位，
+            // 留窗口，唤醒侧会看到 leaving==prev，把 wake_pending 置位，
             // 而本次交接已经检查过它 → 永远没人补投，任务永久 blocked。
             // 实测形态：D2 消费者 waits-wakes==1、head-tail==1024、consumer 已空。
-            g_cpu_leaving[cpu] = nullptr;
-            g_cpu_in_sched[cpu] = 0;
+            self.leaving = nullptr;
+            self.in_sched = 0;
         }
         if (enqueue) {
             // 与 insert_ready_task 的语义对齐：idle 不入 ready_queue（try_take 直接兜底）。
@@ -206,11 +193,11 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
             }
         }
         // 未入队（无 wake / 非 blocked / idle）时 ready_spare 原样留给下一次。
-    } else if (cpu < MAX_PROCESSORS_COUNT) {
+    } else {
         // 到这里本核已在提交栈上、且（need_publish 时）登记/队列都已稳妥：
         // 现在才允许别的核把 prev 认领走、或让回收者释放 prev 的栈。
-        g_cpu_leaving[cpu] = nullptr;
-        g_cpu_in_sched[cpu] = 0;
+        self.leaving = nullptr;
+        self.in_sched = 0;
     }
 
     // ── FPU 切入（WP3）：换人已全部登记完，to_run 已 set_running，不会被收尸 ──
@@ -231,37 +218,37 @@ void sched_handoff_init()
 {
     uint32_t n = logical_processor_count;
     if (n == 0 || n > MAX_PROCESSORS_COUNT) n = MAX_PROCESSORS_COUNT;
-    g_sched_ncpu = n;
 
     // [affinity] task::affinity 是 u64 掩码：CPU 数 > 64 时 1ull<<cpu 会越界，
     // 且高位无法表示。本跳不做位图扩容，直接 fail-fast，避免静默半支持。
     if (n > 64)
         init_fatal::halt(SRC_LOC());
 
-    // ── 提交区本体：纯 RAM + 内核生命周期，FPA 精确分配，主窗口直接访问 ──
+    // ── 每核调度域结构体：纯 RAM + 内核生命周期，FPA 精确分配，主窗口直接访问 ──
     // 不登记独立 VM 区间：它不是设备/越界风险内存，没必要占用一块 VA 映射；
     // PHYACC_VA 是内核既有的「脚踏实地 RAM」访问方式（与 NVMe DMA 数组同源）。
-    if (g_sched_commit != nullptr)
+    // 没有 free 路径：page_state_t::kernel_pinned 维持到 panic ——
+    // 「明确不支持 CPU 热插拔」写死在结构体头注里，不是漏了释放。
+    if (g_each_cpu_sched_cmplx != nullptr)
         return;
 
-    const uint64_t commit_bytes = (uint64_t)n * sizeof(sched_commit_area);
-    const uint64_t commit_pages = (commit_bytes + 0xFFFull) >> 12;
-    KURD_t commit_kurd{};
-    const phyaddr_t commit_pbase = FreePagesAllocator::alloc(
-        commit_pages << 12,
+    const uint64_t bytes = (uint64_t)n * sizeof(each_cpu_sched_cmplx);
+    const uint64_t pages = (bytes + 0xFFFull) >> 12;
+    KURD_t alloc_kurd{};
+    const phyaddr_t pbase = FreePagesAllocator::alloc(
+        pages << 12,
         BUDDY_ALLOC_EXACT,
         page_state_t::kernel_pinned,
-        commit_kurd);
-    if (commit_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(commit_kurd))
+        alloc_kurd);
+    if (pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(alloc_kurd))
         init_fatal::halt(SRC_LOC());
-    g_sched_commit = reinterpret_cast<sched_commit_area*>(PHYACC_VA(commit_pbase));
-    __builtin_memset(g_sched_commit, 0, commit_pages << 12);
-
-    for (uint32_t i = 0; i < MAX_PROCESSORS_COUNT; ++i) {
-        g_cpu_running[i] = nullptr;
-        g_cpu_leaving[i] = nullptr;
-        g_cpu_in_sched[i] = 0;
-    }
+    g_each_cpu_sched_cmplx = reinterpret_cast<each_cpu_sched_cmplx*>(PHYACC_VA(pbase));
+    // 先清字节区（页级原始内存），再逐元素真构造 —— 「清零 ≠ 构造」（宪法 §3.4.1）：
+    // commit 内含指针与结构，只 memset 完就用不算已构造的对象。
+    __builtin_memset(g_each_cpu_sched_cmplx, 0, pages << 12);
+    for (uint32_t i = 0; i < n; ++i)
+        new (&g_each_cpu_sched_cmplx[i]) each_cpu_sched_cmplx();
+    g_each_cpu_sched_cmplx_ncpu = n;
 
     // ── 提交栈领地：先圈地，再内部逐核映射（guard 页永久缺页）──
     // 布局（每核 stride = 1 guard + k_commit_stack_pages 可用）：
@@ -307,7 +294,7 @@ void sched_handoff_init()
         if (error_kurd(map_kurd))
             init_fatal::halt(SRC_LOC());
 
-        sched_commit_area* const a = &g_sched_commit[i];
+        sched_commit_area* const a = &g_each_cpu_sched_cmplx[i].commit;
         a->stack_base   = territory_vaddr + off;
         a->stack_top    = a->stack_base + (k_commit_stack_pages << 12);
         a->cpu          = i;
@@ -319,11 +306,13 @@ void sched_handoff_init()
 int sched_owner_cpu(const task* t)
 {
     if (!t) return -1;
-    // 未初始化时退化为全界扫描（保证正确性优先于性能）。
-    const uint32_t n = g_sched_ncpu ? g_sched_ncpu : MAX_PROCESSORS_COUNT;
+    // 未初始化（ncpu==0）时是空扫描：那时还没有任何任务被登记到任何核上，
+    // 返回 -1 与事实一致；不再需要「退化为全界扫描」的兜底分支。
+    const uint32_t n = g_each_cpu_sched_cmplx_ncpu;
     for (uint32_t i = 0; i < n; ++i) {
-        if ((const task*)g_cpu_running[i] == t) return (int)i;
-        if ((const task*)g_cpu_leaving[i] == t) return (int)i;   // [FIX-H1] 仍在旧栈上
+        const each_cpu_sched_cmplx& c = each_cpu_at(i);
+        if ((const task*)c.running == t) return (int)i;
+        if ((const task*)c.leaving == t) return (int)i;   // [FIX-H1] 仍在旧栈上
     }
     return -1;
 }
@@ -331,11 +320,12 @@ int sched_owner_cpu(const task* t)
 bool sched_running_off_cpu(const task* t, uint32_t self_cpu)
 {
     if (!t) return false;
-    const uint32_t n = g_sched_ncpu ? g_sched_ncpu : MAX_PROCESSORS_COUNT;
+    const uint32_t n = g_each_cpu_sched_cmplx_ncpu;
     for (uint32_t i = 0; i < n; ++i) {
         if (i == self_cpu) continue;
-        if ((const task*)g_cpu_running[i] == t) return true;
-        if ((const task*)g_cpu_leaving[i] == t) return true;     // [FIX-H1] 还没离开旧栈
+        const each_cpu_sched_cmplx& c = each_cpu_at(i);
+        if ((const task*)c.running == t) return true;
+        if ((const task*)c.leaving == t) return true;     // [FIX-H1] 还没离开旧栈
     }
     return false;
 }
@@ -392,7 +382,7 @@ void per_processor_scheduler::sched()
     // 即将切离本核的任务——本函数当前使用的内核栈正是它的栈。
     task* prev = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
 
-    // [FIX-F4 / MS-1/2/4/5] 认领 to_run 时，跳过「仍登记在其它核 g_cpu_running[]」的任务：
+    // [FIX-F4 / MS-1/2/4/5] 认领 to_run 时，跳过「仍登记在其它核 running」的任务：
     // 它可能已被唤醒并入队，但拥有核还没真正切离本栈——此刻绝不能立即恢复它。
     // 放回原队列尾延后，由拥有核在交接点换出登记后再认领（见下方交接段）。
     auto try_take = [&](per_processor_scheduler* s)->task* {
@@ -443,13 +433,14 @@ void per_processor_scheduler::sched()
     }
     // [FIX-F2 / MS-6 / FIX-H1] 在 to_run->task_lock 内把上下文写进【每核提交帧】
     // （不再是本函数栈上的 snap：那份帧在发布之后会被 prev 栈的新属主覆盖）。
-    const uint32_t cidx = self_cpu < g_sched_ncpu ? self_cpu : 0;
-    sched_commit_area* const area = &g_sched_commit[cidx];
+    // 本核结构体经 GS 槽 6 取：不再有 cidx 索引，也就没有静默回绕分支。
+    each_cpu_sched_cmplx& self_cplx = each_cpu_self();
+    sched_commit_area* const area = &self_cplx.commit;
     area->cpu = self_cpu;
     area->prev = prev;
     area->to_run = to_run;
     area->sched = this;
-    area->need_publish = (prev && prev != to_run && self_cpu < MAX_PROCESSORS_COUNT) ? 1u : 0u;
+    area->need_publish = (prev && prev != to_run) ? 1u : 0u;
     bool to_run_user = false;
     {
     spinlock_interrupt_about_guard g1(to_run->task_lock);
@@ -493,7 +484,7 @@ void per_processor_scheduler::sched()
     // 新顺序：
     //   ⓪ 在 prev 的 32 KB 内核栈上、所有自旋锁之外、cli 之前，把 ready_queue 节点
     //      预分配好（方案 C）；publish 在 4 KiB 提交栈上只链接，绝不分配；
-    //   ① 声明 g_cpu_leaving[cpu]=prev（try_take / release_kthread 都会因此延后）；
+    //   ① 声明 leaving=prev（try_take / release_kthread 都会因此延后）；
     //   ② cli（保持到 iretq；帧里的 RFLAGS 再恢复 IF）；
     //   ③ 切到每核提交栈（asm 里 mov rsp）
     //   ④ 在提交栈上发布（登记换人 / 链接补投 / 清门）；
@@ -517,7 +508,7 @@ void per_processor_scheduler::sched()
             // 备用节点来自上一次调度，其 value 可能是别的 task；链接前重设。
             ready_queue.prepared_set_value(area->ready_spare, prev);
         }
-        g_cpu_leaving[self_cpu] = prev;    // ①
+        self_cplx.leaving = prev;       // ①
         asm volatile("cli" ::: "memory");  // ②
         // v0.0.0：切到目标地址空间。用户任务 -> 其 AS；其余 -> gKernelSpace。
         // 内核高半区在所有 AS 共享，所以仍在 prev 栈上执行这段是安全的。
@@ -529,14 +520,12 @@ void per_processor_scheduler::sched()
         sched_commit_and_iret(
             area, reinterpret_cast<uint8_t*>(area->stack_top));  // ③④⑤（不返回）
     }
-    if (self_cpu < MAX_PROCESSORS_COUNT) {
-        if ((const task*)g_cpu_running[self_cpu] != to_run)
-            g_cpu_running[self_cpu] = to_run;
-    }
+    if (self_cplx.running != to_run)
+        self_cplx.running = to_run;
     // [FIX-F3 / MS-2/14] 提交切换：清本核“正在调度”门（此后本核不再回到本栈）。
     // （need_publish 路径的这道门在 sched_commit_publish() 里、提交栈上清；
     //   这里只覆盖 prev==to_run / prev==nullptr 的就地落地路径。）
-    if (self_cpu < MAX_PROCESSORS_COUNT) g_cpu_in_sched[self_cpu] = 0;
+    self_cplx.in_sched = 0;
     to_run->atomic_load_from(&area->frame);   // [FIX-F2/H1] 提交帧落地
 }
 KURD_t per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
@@ -599,6 +588,24 @@ per_processor_scheduler *get_self_scheduler()
     return (per_processor_scheduler*)read_gs_u64(PROCESSOR_SCHEDULER_GS_INDEX);
 }
 
+// ── 每核调度域结构体访问器（GS 槽 6）──────────────────────────────────────
+// 本核热路径：直接解引用本核指针，无索引、无边界判断。
+each_cpu_sched_cmplx& each_cpu_self()
+{
+    return *(each_cpu_sched_cmplx*)read_gs_u64(EACH_CPU_SCHED_CMPLX_GS_INDEX);
+}
+
+// 跨核扫描的唯一入口：上界 = g_each_cpu_sched_cmplx_ncpu。越界 0 容忍直接
+// panic（设计方裁决 5，不兜底、不降级、不只记录）—— pid 可能来自被踩坏的
+// task::belonged_processor_id，兜底只会把「索引被踩」变成野内存写；
+// 宁可当场把它定性为真 bug。
+each_cpu_sched_cmplx& each_cpu_at(uint32_t pid)
+{
+    if (pid >= g_each_cpu_sched_cmplx_ncpu)
+        panic_with_kurd(set_fatal_result_level(scheduler_default_kurd()));
+    return g_each_cpu_sched_cmplx[pid];
+}
+
 
 void per_processor_scheduler::next_task_with_routine()
 {
@@ -616,10 +623,7 @@ void per_processor_scheduler::next_task_with_routine()
     }
     // [FIX-F3 / MS-2/14] 进入调度：置本核「正在调度」门。门在 sched() 提交切换前清除；
     // 期间 resched 见门即跳过（不嵌套）。
-    {
-        const uint32_t c = fast_get_processor_id();
-        if (c < MAX_PROCESSORS_COUNT) g_cpu_in_sched[c] = 1;
-    }
+    each_cpu_self().in_sched = 1;
     // 调度
     sched();
 }

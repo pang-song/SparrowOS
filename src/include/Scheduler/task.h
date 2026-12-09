@@ -53,7 +53,7 @@ public:
     // 由 block_if_equal_tagged 在 task_lock 内写入，bq_flush_pending 出队时清零；
     // 排队期间冻结，唤醒侧可在持有队列锁时只读它来决定醒几个。
     uint8_t wait_kind = 0;
-    // [FIX-F4 / MS-1/4] 延迟唤醒位：唤醒者发现本任务「仍登记在某个核的 g_cpu_running[]」
+    // [FIX-F4 / MS-1/4] 延迟唤醒位：唤醒者发现本任务「仍登记在某个核的 running 登记里」
     // （= 还没真正切离自己那片内核栈）时置位，绝不 set_ready/异核入队；
     // 由拥有核在 sched() 交接点补投（见 per_processor_scheduler::sched）。
     volatile bool wake_pending = false;

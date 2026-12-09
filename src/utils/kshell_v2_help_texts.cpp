@@ -27,7 +27,7 @@ const kshell_v2_help_t g_help_texts[] = {
     { "ps",
       "ps              列出每核当前任务 + task_pool 全量快照",
       "无参数。分两段输出：\n"
-      "  · running per cpu：逐核打印 g_cpu_running[] 登记的任务 tid 与线程名；\n"
+      "  · running per cpu：逐核打印每核 running 登记的任务 tid 与线程名；\n"
       "    (no registration) 表示该核尚无登记（启动早期）或当前无任务。\n"
       "  · tasks (N)：task_pool 红黑树的全量快照，列为\n"
       "    tid / state(init|ready|running|blocked|zombie|dead) / cpu / ctx(priv|u_ctx|vCPU) / name。\n"

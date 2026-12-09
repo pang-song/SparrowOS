@@ -74,8 +74,8 @@ ckurd release_user_process(uint64_t tid)
             return kurd_get_raw(mkfail(fr::BAD_STATE));
     }
 
-    /* 等离核（同 release_kthread 的有界 pause 自旋）：退出者可能仍在某核
-     * g_cpu_running[]/g_cpu_leaving[] 里跑完 sched()；此时释放内核栈 = 栈 UAF。 */
+    /* 等离核（同 release_kthread 的有界 pause 自旋）：退出者可能仍在某核的
+     * running/leaving 登记里跑完 sched()；此时释放内核栈 = 栈 UAF。 */
     if (sched_owner_cpu(t) >= 0) {
         for (uint32_t relax = 0; relax < 2000000u; ++relax) {
             if (sched_owner_cpu(t) < 0) break;

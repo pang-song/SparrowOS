@@ -14,6 +14,7 @@
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 #include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler / global_schedulers
 #include "Scheduler/sched_handoff.h"   // [FIX-F3/F4/F5] 每核运行任务登记 / 调度门 初始化
+#include "Scheduler/each_cpu_sched_cmplx.h"   // 收归跳 1：每核调度域结构体（GS 槽 6）
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/core_hardwares/fpu_xstate.h"   // FPU 解禁 boot 地基（WP1）
@@ -213,7 +214,7 @@ extern "C" void kernel_start()
         init_printk("task_pool::Init Failed"); return;
     }
 
-    // 调度器数组必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5）。
+    // 调度器数组必须在 AP 启动前就绪（AP 在 ap_init 中写 GS slot 5/6）。
     // 它是纯 RAM、内核生命周期、无越界访问风险 → FPA 精确页分配后直接用主窗口
     // （PHYACC_VA）访问，不再占用一块独立 VA 映射；语义与 NVMe DMA 数组一致。
     size_t sched_bytes = sizeof(per_processor_scheduler) * logical_processor_count;
@@ -236,6 +237,10 @@ extern "C" void kernel_start()
     // [FIX-F3/F4/F5] 初始化「每核当前运行任务」登记 / 每核调度门（必须在首次调度前）。
     sched_handoff_init();
     gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&global_schedulers[fast_get_processor_id()]);
+    // 收归跳 1：每核调度域结构体的本核快指针（commit/running/leaving/in_sched 热路径）。
+    // 全内核只有两处写这个槽：这里（BSP）与 ap_init（AP 自己落地时）。
+    gs_u64_write(EACH_CPU_SCHED_CMPLX_GS_INDEX,
+                 (uint64_t)&each_cpu_at(fast_get_processor_id()));
 
     // 每核时钟事件队列实例：与 global_schedulers 同法（FPA 精确页 + placement new）。
     // 必须早于第一次 sched()：sched() 出口要按队首武装硬件。
@@ -349,6 +354,9 @@ extern "C" void ap_init()
     // 这里只写 MSR，不再向 FPA 要内存（AP 侧分配失败没有可用的收尸路径）。
     pt_blackbox_enable_self();
     gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&global_schedulers[fast_get_processor_id()]);
+    // 收归跳 1：本核调度域结构体指针（与 BSP 侧同法；数组由 BSP 预分配，这里只写槽）。
+    gs_u64_write(EACH_CPU_SCHED_CMPLX_GS_INDEX,
+                 (uint64_t)&each_cpu_at(fast_get_processor_id()));
     init_finish_checkpoint.success_word=~query_x2apicid();
     asm volatile("sfence");
     ap_final_work();

@@ -31,6 +31,7 @@
 #include "memory/FreePagesAllocator.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：帧自证 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
+#include "Scheduler/each_cpu_sched_cmplx.h" // 收归跳 1：每核 in_sched 门（GS 槽 6）
 #include "arch/x86_64/Interrupt_system/Interrupt.h"              // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"   // send_resched_ipi
 namespace {
@@ -253,7 +254,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
     //   · 不丢调度：进行中的调度会切走到某个任务；本次中断里的设备处理（唤醒/入队）
     //     已经在其 handler 里完成，被唤醒的任务已在 ready 队列，下一次调度必然取到。
     //   · 同核重入本被中断门(IF=0)挡住，此门为防御性双保险。
-    if (sched_cpu < MAX_PROCESSORS_COUNT && g_cpu_in_sched[sched_cpu]) {
+    if (each_cpu_self().in_sched) {
         WRAITH_TRACE("R2 resched-skip pid=%u rsp=%llx gs=%llx tsk=%llx\n",
             (unsigned)sched_cpu,
             (unsigned long long)wraith::rsp_now(),
@@ -261,7 +262,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
             (unsigned long long)wraith::now_running_task());
         return;
     }
-    if (sched_cpu < MAX_PROCESSORS_COUNT) g_cpu_in_sched[sched_cpu] = 1;
+    each_cpu_self().in_sched = 1;
     // ── WRAITH 首爆取证：中断内嵌套调度的「首入口」指纹 ──
     // 报告 w22：NVMe CQ 中断 → idt_vec_demux_entry(默认分支) → resched(raw_frame)。
     // 记录被中断上下文的 iret.cs/rip/rsp + 当前 rsp/gs，并断言 iret.cs 合法；
@@ -766,7 +767,7 @@ ckurd release_kthread(uint64_t tid)
         return kurd_get_raw(fail);
     }
     // [FIX-F5 / MS-3] 退出者可能仍在本核/别核的栈上跑完 next_task_with_routine→sched（
-    // kthread_exit 先 set_zombie 发布、之后才切走）。只要它还登记在任一核 g_cpu_running[]，
+    // kthread_exit 先 set_zombie 发布、之后才切走）。只要它还登记在任一核的 running 登记里，
     // 就绝不能被回收其内核栈（否则栈 UAF / 物理页被二次分配为另一任务的栈）。
     // 拥有核的 sched() 交接点必然把它换出登记，且不需要本核做任何事（不会死锁）→ 有界自旋等待。
     if (sched_owner_cpu(t) >= 0) {
