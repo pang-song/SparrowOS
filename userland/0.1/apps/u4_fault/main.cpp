@@ -2,9 +2,9 @@
  * userland/0.1/apps/u4_fault/main.cpp — 4 线程「一线程犯错、全组陪葬」验收
  *
  * 4 线程（leader + 3 worker）共享同一 AddressSpace：
- *   · worker0 / worker1：循环 nanosleep（每 10 ms 醒一次）；
+ *   · worker0 / worker1：各睡一次 30 s 长 nanosleep（主动唤醒的验收点）；
  *   · worker2（actor）：睡 30 ms 后执行 ud2（#UD, vec=6）→ ring3 致命 fault；
- *   · leader：循环 nanosleep。
+ *   · leader：循环 nanosleep（每 10 ms 醒一次）。
  *
  * 期望（fault = 组终止，terminate 草案 §7.6）：
  *   · actor 的 #UD 让同组其余 3 条线程被连带终止；
@@ -34,7 +34,9 @@ void puts1(const char* s)
 void sleeper(const char* tag)
 {
     puts1(tag);
-    for (;;) user_nanosleep(10ull * 1000ull * 1000ull);
+    /* 30 s 单次长睡：若发送层不能主动摘 deadline 节点，组终止要等它到点，
+     * uexec 1 s 上限会直接判超时。这条等待就是主动唤醒的验收点。 */
+    for (;;) user_nanosleep(30ull * 1000ull * 1000ull * 1000ull);
 }
 
 void w0_entry() { sleeper("w0-start\n"); }

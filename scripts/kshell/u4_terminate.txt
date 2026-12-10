@@ -1,14 +1,20 @@
 # u4_terminate.txt —— 4 线程组终止双场景（同一内核镜像跑两个程序）
 #
+# worker0/worker1 各睡一次 30 s 长 nanosleep：组终止必须在 ~几十 ms 内把
+# 它们摘出每核 deadline 队列并唤醒（主动唤醒验收点）。uexec 上限 1 s，
+# 若退回「等定时器自然到点」，这里会先判超时（threads total=4 zombie<4）。
+#
 # 场景 A：/tests/u4_exitgroup —— actor 调 exit_group(7)，全组陪葬
 #   期望：main-start/w0-start/w1-start/actor-start/actor-exitgroup；
 #         [uexec] threads total=4 zombie=4；
-#         state=zombie exit=7；termination kind=exited status=7；reaped exit=7。
+#         state=zombie exit=7 after_us 远小于 1 s；
+#         termination kind=exited status=7；reaped exit=7。
 #
 # 场景 B：/tests/u4_fault —— actor 执行 ud2(#UD,vec=6)，全组陪葬
 #   期望：main-start/w0-start/w1-start/actor-start/actor-fault；
-#         USER-FAULT vec=6；[uexec] threads total=4 zombie=4；
-#         state=zombie exit=134；termination kind=fault status=134；reaped exit=134。
+#         [uexec] threads total=4 zombie=4；
+#         state=zombie exit=134 after_us 远小于 1 s；
+#         termination kind=fault vec=6(UD) status=134；reaped exit=134。
 #
 # 全程不得出现 PANIC；脚本最终 ##SCRIPT_DONE## status=OK failed=0。
 #
