@@ -1,0 +1,21 @@
+# uthreads_smoke_mem.txt —— 用 meminfo 三本账验证 FPA 收敛是「kpoolmemmgr HCB 一次性撑大」
+#
+# 背景：uthreads_smoke 5x 在 TCG 下 FPA delta = -640,-520,0,0,0，收敛后不再涨。
+# 假设：前两趟把 kpoolmemmgr 的 HCB（堆区）撑大，HCB 默认不回收，故 FPA free
+#       一次性下降；此后不再增长。用 meminfo 对照三本账：
+#   · FPA free：前两趟下降，之后持平；
+#   · HEAP total_bytes / capacity：前两趟上升，之后持平（= HCB 撑大后不回收）；
+#   · HEAP used：每趟回落到基线（无每进程常驻泄漏）；
+#   · page-table pages live：持平（无页表泄漏）。
+#
+meminfo
+uexec /tests/uthreads_smoke 400000
+meminfo
+uexec /tests/uthreads_smoke 400000
+meminfo
+uexec /tests/uthreads_smoke 400000
+meminfo
+uexec /tests/uthreads_smoke 400000
+meminfo
+uexec /tests/uthreads_smoke 400000
+meminfo

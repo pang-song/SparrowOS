@@ -1,0 +1,16 @@
+# uthreads_smoke_2x.txt —— 同会话连跑两次 uthreads_smoke，验证无逐进程泄漏
+#
+# 为什么要跑两次：FPA 的 fpa_pages 是**空闲页数**，reaped 行的 delta = after-before。
+# 首次创建进程时分配器要做一次 2 MiB exact 切分，产生一次性水位 delta=-640；
+# 这不是泄漏，但单跑一次无法区分「一次性水位」与「真泄漏」。
+# 判据（见 Docs/SparrowOS_user_call/console_ring_0_1_draft.md §15）：
+#   · 第一跳 reaped delta=-640（已知首跳水位，允许）；
+#   · 第二跳 reaped delta=0（回到基线 → 无逐进程泄漏）。
+#
+# 每一跳都应满足（uthreads_smoke 语义）：
+#   · main-start/worker0-start/worker1-start/main-exit/worker0-exit/worker1-exit 按序；
+#   · state=zombie 出现在末条 worker1-exit 之后；
+#   · [uexec] threads total=3 zombie=3（逐线程全 zombie 的直接证据）。
+#
+uexec /tests/uthreads_smoke 400000
+uexec /tests/uthreads_smoke 400000

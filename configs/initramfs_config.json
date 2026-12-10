@@ -289,6 +289,18 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke.txt"
     },
     {
+      "dest_path": "/scripts/uthreads_smoke_2x.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke_2x.txt"
+    },
+    {
+      "dest_path": "/scripts/uthreads_smoke_5x.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke_5x.txt"
+    },
+    {
+      "dest_path": "/scripts/uthreads_smoke_mem.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke_mem.txt"
+    },
+    {
       "dest_path": "/scripts/kill_test.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/kill_test.txt"
     },

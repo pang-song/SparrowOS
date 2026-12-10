@@ -1,0 +1,16 @@
+# uthreads_smoke_5x.txt —— 同会话连跑 5 次，诊断 FPA delta 趋势
+#
+# 目的：2x 在 TCG 下出现「首跳 -640、第二跳 -520」，KVM 下第二跳 0。
+# 需要区分：
+#   · 真·每趟泄漏：delta 序列持续非 0（约 -520/趟）；
+#   · 多级一次性水位 / 扫描噪声：delta 逐步收敛到 0。
+#
+# 判读：
+#   · 若第 3/4/5 趟持续 delta≈-520 → 线程路径每次泄漏 ~520 页，转 bug 调查；
+#   · 若逐趟收敛（如 0 或趋于 0）→ 属一次性水位/噪声，非每趟泄漏。
+#
+uexec /tests/uthreads_smoke 400000
+uexec /tests/uthreads_smoke 400000
+uexec /tests/uthreads_smoke 400000
+uexec /tests/uthreads_smoke 400000
+uexec /tests/uthreads_smoke 400000
