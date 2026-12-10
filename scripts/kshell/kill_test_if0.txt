@@ -1,0 +1,6 @@
+# kill_test if0 —— cli 自旋，预期 KILL_TIMEOUT（failed=1）的边界对照组
+# 不进 CI 绿线；跑完会永久占住一颗核（pin 到非 kshell 核）。
+# 判据：KILL_TIMEOUT + ##KILL_TEST_DONE## status=TIMEOUT + 后续 ps 仍能跑 + PANIC=0
+sleep 20000
+kill_test if0 50000
+ps

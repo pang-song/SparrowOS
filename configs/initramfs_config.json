@@ -295,6 +295,10 @@
     {
       "dest_path": "/scripts/kill_test_queue.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/kill_test_queue.txt"
+    },
+    {
+      "dest_path": "/scripts/kill_test_if0.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/kill_test_if0.txt"
     }
   ]
 }

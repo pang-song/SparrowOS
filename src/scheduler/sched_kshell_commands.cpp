@@ -81,6 +81,16 @@ static void* kill_test_sleep_victim(void*, void*, void*, void*, void*)
     return nullptr;
 }
 
+// 羔羊：关中断纯自旋（§6 边界）。时钟抢占被 IF=0 挡住，永远到不了
+// 调度点，故预期 KILL_TIMEOUT——这是"自愿点 + 抢占点都够不着"的对照组。
+// 注意：必须 pin 到非 kshell 核，否则 kshell 也会被冻死（见命令分发处）。
+static void* kill_test_if0_victim(void*, void*, void*, void*, void*)
+{
+    asm volatile("cli" ::: "memory");
+    for (;;) asm volatile("pause" ::: "memory");
+    return nullptr;
+}
+
 } // namespace
 
 KURD_t sched_cmd_fail()
@@ -378,11 +388,14 @@ KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
 //           没人唤醒就到不了调度点。killer 先 request_kill（叫不醒它），再
 //           放行 TXDW 让 ISR reclaim 唤醒 → 检查点 B 自裁 → KILL_OK。
 //           前置：设备必须已 `e1000e online`。
-// 用法：kill_test <spin|sleep|queue> <arm_us> [poll_us=2000]
+//   if0   → §6 边界对照：羔羊 `cli` 纯自旋，IF=0 挡住时钟抢占，永远到不了
+//           任何调度点 → 预期 KILL_TIMEOUT（failed++）。必须 pin 到非当前核，
+//           否则同核 kshell 一起冻死。不进默认 CI（永久占住一颗核）。
+// 用法：kill_test <spin|sleep|queue|if0> <arm_us> [poll_us=2000]
 KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
 {
     const char* usage =
-        "usage: kill_test <spin|sleep|queue> <arm_us> [poll_us]\n";
+        "usage: kill_test <spin|sleep|queue|if0> <arm_us> [poll_us]\n";
     if (line == nullptr || line->token_count < 3) {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
@@ -391,6 +404,7 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     const token_t& scene = line->tokens[1];
     kill_victim_fn victim_fn = nullptr;
     bool is_queue = false;
+    bool is_if0   = false;
     if (scene.len == 4 && strncmp_in_kernel(scene.str, "spin", 4) == 0) {
         victim_fn = kill_test_spin_victim;
     } else if (scene.len == 5 && strncmp_in_kernel(scene.str, "sleep", 5) == 0) {
@@ -398,6 +412,9 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     } else if (scene.len == 5 && strncmp_in_kernel(scene.str, "queue", 5) == 0) {
         victim_fn = e1000e_killtest_queue_victim;
         is_queue  = true;
+    } else if (scene.len == 3 && strncmp_in_kernel(scene.str, "if0", 3) == 0) {
+        victim_fn = kill_test_if0_victim;
+        is_if0    = true;
     } else {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
@@ -434,8 +451,24 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     kthread_creating_package pkg{};
     pkg.func_raw   = (uint64_t)victim_fn;
     pkg.launch_pid = fast_get_processor_id();
-    pkg.name       = is_queue ? "kill_test_queue" : "kill_test_victim";
+    pkg.name       = is_queue ? "kill_test_queue"
+                             : (is_if0 ? "kill_test_if0" : "kill_test_victim");
     pkg.affinity   = 0;
+    if (is_if0) {
+        // if0 羔羊 cli 自旋会永久占住一颗核。必须把它钉到"非当前核"：
+        // kshell_engine 用 per-CPU 定时器睡眠，留在原核；把羔羊送到 other
+        // 核，kshell 才不会被一起冻死，TIMEOUT 后 ps 仍能跑。
+        if (logical_processor_count < 2) {
+            out.print(klog::level::ERROR,
+                      "kill_test if0: needs >=2 cpus (have %u)\n",
+                      (unsigned)logical_processor_count);
+            return sched_cmd_fail();
+        }
+        const uint32_t cur   = fast_get_processor_id();
+        const uint32_t other = (cur + 1) % logical_processor_count;
+        pkg.affinity   = 1ull << other;
+        pkg.launch_pid = other;
+    }
     KURD_t k{};
     const uint64_t tid = creat_kthread(&pkg, &k);
     if (tid == INVALID_TID || error_kurd(k)) {
@@ -543,7 +576,7 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
     {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <timeout_us>",
         cmd_uexec, command_risk_level_t::WARNING, false},
-    {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep|queue> <arm_us> [poll_us]",
+    {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep|queue|if0> <arm_us> [poll_us]",
         cmd_kill_test, command_risk_level_t::WARNING, false},
 };
 
