@@ -169,6 +169,50 @@ KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ── sleep —— 一次节拍原语（脚本显式时序控制）──────────────────
+//
+// 与 sleep_hres 的严格分工（见 Docs/Sched/kthread_kill_draft.md §8.1）：
+//   · sleep_hres = 时延探针（循环 + min/avg/max 统计）；
+//   · sleep      = 一次节拍，只睡一次，回显实际耗时。
+// 后端是 kthread_sleep_hres：kshell 本体跑在 kshell_engine kthread 上，
+// 走内核高精度睡眠，不是用户态 nanosleep（后者服务 u_ctx 任务，kshell 到不了）。
+// 语义：
+//   · 参数必须正好 2 个（tokens[0] 是命令名），否则 usage + fail；
+//   · 非数字 token → fail（脚本的 failed= 才抓得到）；
+//   · 上限 60 s（探针那条只到 1 s，节拍器放宽）；
+//   · sleep 0 = no-op 成功，不调后端。
+// 用法：sleep <us 0..60000000>
+KURD_t cmd_sleep(const line_t* line, exec_log_slice& out)
+{
+    const char* usage = "usage: sleep <us 0..60000000>\n";
+    if (line == nullptr || line->token_count != 2) {
+        out.print(klog::level::ERROR, usage);
+        return sched_cmd_fail();
+    }
+
+    uint64_t us = 0;
+    if (!token_to_uint64(line->tokens[1], &us)) {
+        out.print(klog::level::ERROR, usage);
+        return sched_cmd_fail();
+    }
+    if (us > 60000000ull) { // 60 s 上限
+        out.print(klog::level::ERROR, usage);
+        return sched_cmd_fail();
+    }
+
+    if (us == 0) { // no-op 成功：不调后端
+        out.print(klog::level::INFO, "SLEEP done us=0\n");
+        return KURD_t{};
+    }
+
+    const uint64_t t0 = ktime::get_microsecond_stamp();
+    kthread_sleep_hres(us);
+    const uint64_t t1 = ktime::get_microsecond_stamp();
+    out.print(klog::level::INFO, "SLEEP done us=%llu\n",
+              (unsigned long long)(t1 - t0));
+    return KURD_t{};
+}
+
 // ── timer_selftest —— 通用定时事件（timer_register / timer_cancel_sync）──
 //
 // 判据（硬门禁，失败即命令失败）：
@@ -301,6 +345,8 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_affinity_stress, command_risk_level_t::WARNING, false},
     {"sleep_hres", "High-res sleep latency probe: sleep_hres [req_us] [iters]",
         cmd_sleep_hres, command_risk_level_t::SAFE, false},
+    {"sleep", "One-shot pacing sleep: sleep <us 0..60000000>",
+        cmd_sleep, command_risk_level_t::SAFE, false},
     {"timer_selftest", "Generic timer events: register / cancel_sync self-test",
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
     {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <timeout_us>",
