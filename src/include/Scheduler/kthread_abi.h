@@ -79,8 +79,9 @@ extern "C" {
                                  uint64_t block_token, task::event_type_t wait_type);
     uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result);
     ckurd release_kthread(uint64_t tid);
-    // 内部斩杀请求：只置 target->kill_pending，不 set_zombie。自裁由 victim
-    // 在调度点（sched 检查点 B / 阻塞原语入口）完成。v1 只允许内核实体杀内核实体。
+    // 内部斩杀请求：只置 target->pending_signals 的 SIGNAL_KILL 位，不 set_zombie。
+    // 自裁由 victim 在调度点（sched 检查点 B / 阻塞原语入口）完成。
+    // v1 只允许内核实体杀内核实体。
     // 返回 true=已置位；false=不允许（null/自我/user/unset，idle 因 unset 被拒）。
     bool request_kill(task* target);
     // 用户进程收尸（WP5）：与 release_kthread 同形，但在任务离核后额外释放

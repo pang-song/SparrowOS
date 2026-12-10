@@ -441,7 +441,7 @@ void per_processor_scheduler::sched()
     task* to_run = nullptr;
     bool to_run_user = false;
     // ── kthread 斩杀检查点 B（draft §5.2）──────────────────────────────────
-    // 选到候选之后、set_running() 之前自检 kill_pending：命中则自裁并重选。
+    // 选到候选之后、set_running() 之前自检 SIGNAL_KILL 位：命中则自裁并重选。
     //
     // 为什么检查必须在 try_take 之外：try_take 内部持 sched_lock，若在其中
     // 再取 candidate->task_lock 会形成 sched_lock → task_lock 逆序
@@ -485,7 +485,7 @@ void per_processor_scheduler::sched()
         bool killed = false;
         {
         spinlock_interrupt_about_guard g1(to_run->task_lock);
-        if (to_run->kill_pending) {
+        if (to_run->has_pending(SIGNAL_KILL)) {
             // 调度点自裁：绝不 set_running / 不写 GS / 不换帧 / 不计事件。
             // 该任务已由 try_take 从 ready_queue 弹出，且 ready 态不可能在
             // 等待/定时器队列上，故无需再摘除；zombie 的 prev 由 publish

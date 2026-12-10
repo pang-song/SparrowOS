@@ -374,9 +374,9 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         kthread_common_save(context,true,blocked_task);
         // 自愿点：已被请求斩杀 → 不进入 blocked，直接自裁（kthread_kill_draft §5.1）。
         // 必须先 save 再判：kthread_common_save 要求 running 态，且自裁后
-        // zombie_observe 要读 priv_ctx。kill_pending 的普通读在 task_lock 内，
+        // zombie_observe 要读 priv_ctx。pending_signals 的普通读在 task_lock 内，
         // 与 killer 的写互斥（LockDiscipline §五 task_lock 行）。
-        if (blocked_task->kill_pending) {
+        if (blocked_task->has_pending(SIGNAL_KILL)) {
             if (!blocked_task->set_zombie())
                 panic_with_kurd(context, make_kthreads_set_state_fatal());
         } else if (!blocked_task->set_blocked()) {
@@ -493,7 +493,7 @@ static uint64_t sched_timer_wake_task(void* ctx)
         // （kthread_kill_draft §5.1）。命中时下面一串「入队/挂表/事件记账」
         // 全部跳过，否则 zombie 会带着 on_blockers_queue_bit / timer_node
         // 的脏状态被回收。
-        if (sleeper_task->kill_pending) {
+        if (sleeper_task->has_pending(SIGNAL_KILL)) {
             if (!sleeper_task->set_zombie())
                 panic_with_kurd(frame, make_kthreads_set_state_fatal());
             killed = true;
@@ -584,7 +584,7 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
             kthread_common_save(context, true, blocked_task);
             // 自愿点：已被请求斩杀 → 不入队，直接自裁（kthread_kill_draft §5.1）。
             // 命中时绝不能 push 进 q：唤醒侧会 flush 到 zombie → set_ready panic。
-            if (blocked_task->kill_pending) {
+            if (blocked_task->has_pending(SIGNAL_KILL)) {
                 if (!blocked_task->set_zombie())
                     panic_with_kurd(context, make_kthreads_set_state_fatal());
                 killed = true;
@@ -688,7 +688,7 @@ static void block_if_equal_slot_commit(x64_standard_context_v2 *context,
                 // 自愿点：已被请求斩杀 → 不落槽、不进入 blocked，直接自裁
                 // （kthread_kill_draft §5.1）。命中时绝不能把 zombie 写进槽：
                 // 唤醒侧 flush zombie → set_ready panic。
-                if (blocked_task->kill_pending) {
+                if (blocked_task->has_pending(SIGNAL_KILL)) {
                     if (!blocked_task->set_zombie())
                         panic_with_kurd(context, make_kthreads_set_state_fatal());
                     killed = true;
@@ -899,7 +899,8 @@ ckurd release_kthread(uint64_t tid)
 }
 
 // 内部斩杀请求（Docs/Sched/kthread_kill_draft.md §四.1/§四.2）。
-// 只置 target->kill_pending，绝不远程 set_zombie：自裁由 victim 在调度点完成。
+// 只置 target->pending_signals 的 SIGNAL_KILL 位，绝不远程 set_zombie：
+// 自裁由 victim 在调度点完成。
 // 成对谓词 kill_allowed(killer, target)：target.task_class == kernel &&
 // killer.task_class == kernel && target != killer。idle 的 task_class 是
 // unset（idle_specified_constructor），因此天然被拒，无需显式判 &idle。
@@ -916,7 +917,7 @@ bool request_kill(task* target)
     int ipi_cpu = -1;
     {
         spinlock_interrupt_about_guard g(target->task_lock);
-        target->kill_pending = true;
+        target->pending_signals |= SIGNAL_KILL;
         // 目标正 running（登记在某核）时补一发定向 resched IPI，把它从当前
         // 长任务/自旋里立刻踢到调度点（检查点 B），而不是等下一个 20 ms
         // 定时心跳。ready 不投（迟早被选中，选中时 B 自裁）；blocked 投了也

@@ -66,15 +66,15 @@ enum class task_class_t : uint8_t {
 task_class_t task_class = task_class_t::unset;
 
 // 远程斩杀请求。唯一写者是 killer，唯一读者是 victim 自己（拥有核）在调度点自检。
-bool kill_pending = false;
+// 2026-12-10 起已并入统一位图（不再单独占 bool）：
+uint32_t pending_signals = 0;   // bit1 = SIGNAL_KILL（Scheduler/pending_signal.h）
 ```
 
-> **最终形态（跨到用户侧时）**：`kill_pending` 视为通用 pending 位图在
-> **kernel 目标**上的特化（`TERMINATE` 位 + `kind=killed`）。用户 terminate /
-> 信号骨架的存储与分派见 `Docs/SparrowOS_user_call/user_terminate_signal_draft.md`
-> §3（已定：位图统一存 `task`，按 `task_class` 只分派动作 / 交付点，不按 class
-> 分存储）。本文件 v1 保留 bool 实现，合并到 `pending_signals` 的时点由该草案
-> §10 c1 决定。
+> **已落地（2026-12-10，terminate 草案 §10 c1）**：`kill_pending` 已并入
+> `task::pending_signals` 的 `SIGNAL_KILL` 位。kernel 目标只收该位；用户
+> terminate 用 `SIGNAL_TERMINATE`，两者共用存储、各自判定，不并存两套。
+> 存储与分派见 `Docs/SparrowOS_user_call/user_terminate_signal_draft.md` §3。
+> `request_kill` 保留 kernel/kernel 策略谓词（本轮不扩用户 kill）。
 
 ### 写入口（已定 2026-12-10）：不扩创建包，三个创建函数各自写死
 
@@ -109,7 +109,7 @@ bool kill_pending = false;
 
    v1 里 killer 恒为 `kill_test` 的调用者（kshell_engine，`kernel`），victim 是它自己刚 spawn 的（`kernel`），所以这条谓词实际退化成"target 是 kernel && 不是 idle && 不是自己"。保留成对谓词是为了将来开通用 kill 时不用返工。
 
-2. **置位条件**：`kill_allowed` 通过后在 `target->task_lock` 下写 `target->kill_pending = true`。若此时 `target` 正 `running`（登记在某核），出锁后补发一发定向 `resched_ipi` 到其登记核（`sched_owner_cpu`），把生效点从"下一个 20 ms 定时心跳"压到"立刻进入 `sched()`"。`ready` 不投（迟早被选中时自裁）；`blocked` 不投（IPI 叫不醒，只能等自然唤醒，见 §6）；同核不投。与 `bq_flush_pending`（`bq_system.cpp:118-123`）同一范式。
+2. **置位条件**：`kill_allowed` 通过后在 `target->task_lock` 下写 `target->pending_signals |= SIGNAL_KILL`。若此时 `target` 正 `running`（登记在某核），出锁后补发一发定向 `resched_ipi` 到其登记核（`sched_owner_cpu`），把生效点从"下一个 20 ms 定时心跳"压到"立刻进入 `sched()`"。`ready` 不投（迟早被选中时自裁）；`blocked` 不投（IPI 叫不醒，只能等自然唤醒，见 §6）；同核不投。与 `bq_flush_pending`（`bq_system.cpp:118-123`）同一范式。
 
 3. **生效点 = victim 的下一个调度点**，v1 只认两处（详见 §五）：
    - 阻塞原语入口：命中则不 block，直接 `set_zombie()` + 切走；

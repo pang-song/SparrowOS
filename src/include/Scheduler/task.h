@@ -1,5 +1,6 @@
 #pragma once
 #include "Scheduler/scheduler_types.h"
+#include "Scheduler/pending_signal.h"   // pending_signals 位图（TERMINATE / KILL）
 #include "arch/x86_64/abi/pt_regs.h"
 #include "arch/x86_64/abi/base.h"
 #include "util/lock.h"
@@ -91,17 +92,17 @@ public:
     //   task_pool::spawn() 把 task 拷进树节点、get_by_tid() 在栈上构造，
     //   裸字段会被复制成两份语义。默认 unset；只在创建后、发布前写入。
     task_class_t task_class = task_class_t::unset;
-    // 远程斩杀请求。唯一写者是 killer（在 target->task_lock 内），
-    // 唯一读者是 victim 自己（拥有核）在调度点自检。v1 本跳只加字段、不使用。
-    volatile bool kill_pending = false;
-
-    // ── 组终止 pending（与 task_class 正交，统一存 task；terminate 草案 §3）──
-    // v1 只开 SIGNAL_TERMINATE 一位。send_pending 在 task_lock 内写；
-    // victim 在自己上下文（syscall 入口 / priv 落地 / sched 重定向）读。
-    // 注：kernel 目标的 kill_pending 视为本字段的特化，二者暂并存，c1 合并。
+    // 远程斩杀 / 组终止统一 pending 位图（Scheduler/pending_signal.h）。
+    // 唯一写者是 killer / 组终止发起者（在 target->task_lock 内）；
+    // 唯一读者是 victim 自己（拥有核）在调度点 / 私影落地 / syscall 入口自检。
+    //   SIGNAL_TERMINATE：user 组终止（exit_group / fault 连坐）
+    //   SIGNAL_KILL     ：kthread 内部斩杀（request_kill；kernel 杀 kernel）
     uint32_t pending_signals = 0;
     uint64_t pending_status  = 0;
     uint8_t  pending_kind    = 0;      // termination_kind_t 数值
+
+    // 位图查询（调用方必须已持有 task_lock，或确认无并发写者）。
+    bool has_pending(uint32_t bit) const { return (pending_signals & bit) != 0; }
     // fault → 组终止的现场：异常入口填，priv 落地后 group_terminate_main 读。
     uint8_t  fault_vec       = 0;
     uint32_t fault_err       = 0;

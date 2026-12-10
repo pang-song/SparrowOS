@@ -108,8 +108,9 @@ task*    kill_waiter     = nullptr;
 - 结构上留**位图**，v1 只用一位 `TERMINATE`。
 - 但 `status` / `kind` 必须同行，否则 `exit_group` 的组退出码、`128+sig`
   口径没处放（见 §7 / §8）。
-- `kill_pending`（kthread v1）可视为本骨架在 **kernel 目标**上的特化：
-  `SIGNAL_TERMINATE` 位 + `kind=killed`。二者应合并到同一字段，不并存两套。
+- `kill_pending`（kthread v1）**已并入本字段**（2026-12-10，c1）：kernel 目标
+  用 `SIGNAL_KILL` 位，user 组终止用 `SIGNAL_TERMINATE` 位；位图唯一定义在
+  `src/include/Scheduler/pending_signal.h`。
 
 ### 3.2 发送是「置位 + 唤醒」
 
@@ -552,7 +553,7 @@ fault 只是两个薄调用者：
 | 3 | `do_thread_exit` 最后者写 `p->exit_status` | 加 `group_exit_locked` 分支（§7.2） |
 | 4 | `do_exit_group` 只退调用线程 + NOTICE（`syscall.cpp:1033`） | 广播 + 组退出码单写点（§7） |
 | 5 | 用户阻塞入口无 pending 检查 | `nanosleep` / `futex_wait` / ring-full `write` 入队前 + 唤醒后各查一次 |
-| 6 | `kill_pending` bool 与未来位图两套 | 合并为 `pending_signals` 位图 + `pending_status/kind`（§3.1） |
+| 6 | `kill_pending` bool 与未来位图两套 | ✅ 已合并（2026-12-10）：`pending_signals` 位图 + `pending_status/kind`；kernel 用 `SIGNAL_KILL`、user 用 `SIGNAL_TERMINATE` |
 | 7 | `atomic_load` 各调用点分散 | 统一收口到 `user_deliver_pending(t)`（§5.2） |
 | 8 | 无「等目标死」能力 | 新增 `task::kill_waiter`（单等待者）+ `do_thread_exit` 出锁唤醒（§7.4） |
 | 9 | `do_exit_group` 无发起者选举 / 无进程码闸 | 加 `group_exit_in_progress` + `group_exit_locked`（§7.1/§7.2） |
@@ -565,8 +566,12 @@ fault 只是两个薄调用者：
 c1 纯重构：kill_pending 并入通用 pending（位图 + status/kind，含 kthread 的
            kill_pending）；request_kill 拆成 send_pending + 策略包装；
            抽出 pending_hit(t)。行为不变。
+           ✅ 已落地（2026-12-10）：位图共用、读者改用 has_pending(SIGNAL_KILL)；
+           request_kill 保留 kernel/kernel 谓词包装（uthread_kill 本轮不做，
+           未把用户 kill 接进 send_pending）。
 c2 机制  ：user 阻塞入口（nanosleep / ring-full write，futex 落地后补）加 pending 检查 +
            唤醒；用户回用户态路径接入 user_deliver_pending()。
+           ✅ 已落地（nanosleep 唤醒 + hres 节点摘除，2026-12-10）。
 c3 功能  ：exit_group（class 1 SHADOW）+ 发起者选举 + 进程码单写 + 广播 + 唤醒
            + kill_waiter opt-in「等目标死」；验收多线程含阻塞兄弟。
 c3b 功能 ：fault 路由到组终止（§7.6）：异常上下文只做最小捕获 + 配 priv_ctx，
@@ -633,7 +638,7 @@ c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 1
 | # | 项 | 结论 |
 |---|---|---|
 | 1 | `TERMINATE_CODE` | **65**（Linux 未占用：标准 1–31、实时 34–64，65 空闲），见 §7.2 |
-| 2 | `kill_pending` 合并时点 | **现在合并**：c1 把 kthread 的 `kill_pending` 并入 `pending_signals` |
+| 2 | `kill_pending` 合并时点 | **已合并（2026-12-10）**：kthread 的 `kill_pending` 并入 `pending_signals` 的 `SIGNAL_KILL` 位 |
 | 3 | `kill_waiter` opt-in 路径 | **随 c3 一起落**：与广播同批，便于一眼看出 opt-in 路径 |
 
 至此本轮 `exit_group` 主体拍板项全部关闭。fault 组终止（§7.6）是新增面，
