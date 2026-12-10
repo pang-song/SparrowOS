@@ -805,3 +805,22 @@ ckurd release_kthread(uint64_t tid)
     task_pool::release(tid);
     return kurd_get_raw(success);
 }
+
+// 内部斩杀请求（Docs/Sched/kthread_kill_draft.md §四.1/§四.2）。
+// 只置 target->kill_pending，绝不远程 set_zombie：自裁由 victim 在调度点完成。
+// 成对谓词 kill_allowed(killer, target)：target.task_class == kernel &&
+// killer.task_class == kernel && target != killer。idle 的 task_class 是
+// unset（idle_specified_constructor），因此天然被拒，无需显式判 &idle。
+bool request_kill(task* target)
+{
+    if (target == nullptr) return false;
+    task* self = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    if (self == nullptr || self == target) return false;
+    // 身份成对判定（task_class 创建后只读，无锁读安全）：
+    // v1 只允许 kernel 杀 kernel；user/unset（含 idle）一律拒绝。
+    if (self->task_class != task::task_class_t::kernel) return false;
+    if (target->task_class != task::task_class_t::kernel) return false;
+    spinlock_interrupt_about_guard g(target->task_lock);
+    target->kill_pending = true;
+    return true;
+}
