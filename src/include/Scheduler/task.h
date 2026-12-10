@@ -11,6 +11,7 @@
 
 class task_pool;
 struct process;
+struct futex_bucket;
 
 // ── 调度链钩子（侵入式，零分配）────────────────────────────────────────────
 // ready_queue 不再由容器分配节点，节点内嵌在 task 里。
@@ -166,8 +167,25 @@ public:
     task* next_thread = nullptr;
     // 线程退出码（do_thread_exit 单写，收尸/诊断只读）。
     uint64_t exit_status = 0;
-    // 线程 join 的用户地址（clear_child_tid）：退出时只写 0，不 futex 唤醒（T1）。
+    // 线程 join 的用户地址（clear_child_tid）：退出时写 0，并 futex_wake(addr,1)。
     uint64_t clear_child_tid = 0;
+
+    // ── futex 0.1（见 Scheduler/futex.h）────────────────────────────────
+    // 键/状态放 task 本体（设计方 2026-12-10 拍板）。只在排队期间有效：
+    //   futex_home 非空 ⇔ 正挂在 futex 桶里；killer/timeout 靠它找桶。
+    //   一个 task 同一时刻最多等一个 futex；wait_node 与 ready_node 互斥。
+    // 拷贝纪律：task_pool 拷贝 task 时这些字段会跟着 memcpy；拷贝源必须是
+    //   默认构造、未入队的临时量（与 timer_node / wait_node 同款）。
+    AddressSpace* futex_as     = nullptr;
+    uint64_t      futex_uaddr  = 0;
+    uint64_t      futex_expect = 0;
+    futex_bucket* futex_home   = nullptr;
+    uint8_t       futex_claim  = 0;   // 0=none 1=queued 2=wake 3=timeout 4=kill
+
+    // 普通 exit（nr=60）带 clear_child_tid 时，需要落到 priv shadow（IF=1）
+    // 才能安全 cancel join 等待者的 timer。与 self_exit_*（exit_group）分开。
+    uint64_t self_thread_exit_status  = 0;
+    bool     self_thread_exit_pending = false;
 
     /* 在途 #PF 现场：raw #PF body 填好 → priv shadow handler 只读使用。
      * 必须挂 task，不能放 RSP0 栈局部：handler 返回用户后时钟可立即抢占，

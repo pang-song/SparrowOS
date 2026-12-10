@@ -34,6 +34,7 @@
 #include "Scheduler/task.h"                   // task / u_ctx_t / task_lock
 #include "Scheduler/task_pool.h"              // 两阶段提交（thread_spawn）
 #include "Scheduler/kthread_abi.h"            // user_task_sleep_hres（class-2 睡眠）
+#include "Scheduler/futex.h"                  // futex_wait / futex_wake
 #include "Scheduler/process.h"                // process PCB
 #include "Scheduler/out_ring.h"               // 每进程 stdout/stderr 环（write）
 #include "Scheduler/per_processor_scheduler.h" // next_task_with_routine
@@ -965,14 +966,18 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
     t->priv_ctx.rdi      = status;
     if (t->uctx != nullptr) t->uctx->xtd_ctx.rdi = status;
 
-    /* clear_child_tid：T1 只写 0，不做 futex 唤醒。写失败（页面不可写）不
-     * 影响线程退出——join 侧最多轮询超时。 */
+    /* clear_child_tid：写 0 后 futex_wake(addr, 1)（0.1 v1 join）。
+     * 写失败（页面不可写）不影响线程退出——join 侧最多轮询超时。
+     * 本函数在带 clear_child_tid 的普通 exit 路径上由 priv shadow（IF=1）调用；
+     * 组终止路径同样已在 priv_stack。 */
     if (t->clear_child_tid != 0) {
         KURD_t mk = user_mem::write_u64(p, t->clear_child_tid, 0);
         if (error_kurd(mk)) {
             pr_warn("[usys] exit tid=%llu clear_child_tid=0x%llx write failed\n",
                     (unsigned long long)t->get_tid(),
                     (unsigned long long)t->clear_child_tid);
+        } else {
+            (void)futex_wake_internal(p, t->clear_child_tid, 1);
         }
     }
 
@@ -1061,10 +1066,22 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
              (unsigned long long)status);
 }
 
-/* 兼容包装：旧调用点仍写 do_exit，语义 = 线程退出。 */
+/* 兼容包装：旧调用点仍写 do_exit，语义 = 线程退出。
+ *
+ * 带 clear_child_tid 的普通 exit 必须落到 priv shadow（IF=1）才能安全
+ * `timer_cancel_sync`（join 等待者可能带 futex 超时）。没有 clear_child_tid
+ * 时保持原直通路径，零额外代价。 */
 [[noreturn]] void do_exit(task* t, process* p, x64_standard_context_v2* frame,
                           uint64_t status)
 {
+    if (t->clear_child_tid != 0) {
+        t->self_thread_exit_status  = status;
+        t->self_thread_exit_pending = true;
+        user_prepare_thread_exit_redirect(t);
+        t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
+        panic_v2(frame, "thread_exit shadow atomic_load returned (status=%llu)",
+                 (unsigned long long)status);
+    }
     do_thread_exit(t, p, frame, status);
 }
 
@@ -1438,6 +1455,8 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     int64_t ret;
     if (nr == SPARROW_NR_WRITE) {
         ret = do_write(p, uf);            // 读 uf->rdi/rsi/rdx
+    } else if (nr == SPARROW_NR_FUTEX_WAKE) {
+        ret = do_futex_wake(t, p, uf->rdi, uf->rsi);
     } else {
         /* 不应到达：门只放 write 进来。到达即说明入口门漏了，属内核 bug 线索。 */
         pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
@@ -1479,7 +1498,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     const uint64_t entry_rax = frame->rax;
     if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
     const uint64_t nr = sparrow_syscall_nr(entry_rax);
-    if (nr != SPARROW_NR_WRITE) return false;
+    if (nr != SPARROW_NR_WRITE && nr != SPARROW_NR_FUTEX_WAKE) return false;
 
     /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。
      * 交回旧路径，由它统一报错。 */
@@ -1755,6 +1774,28 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             break;
         }
         do_exit_group(t, p, frame, frame->rdi);   // [[noreturn]]
+        break;
+
+    case SPARROW_NR_FUTEX_WAIT:
+        if (cls != SPARROW_SC_BLOCK) {
+            pr_warn("[usys] futex_wait wrong class=%llu (expect 2) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        ret = do_futex_wait(t, frame, frame->rdi, frame->rsi, frame->rdx);
+        break;
+
+    case SPARROW_NR_FUTEX_WAKE:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] futex_wake wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        /* 正常由 shadow 入口接管；这里只作缺 uctx 时的安全回退
+         * （do_futex_wake 会按 IF 决定是否 cancel timer）。 */
+        ret = do_futex_wake(t, p, frame->rdi, frame->rsi);
         break;
 
     default:

@@ -96,6 +96,29 @@ KURD_t write_u64(process* p, uint64_t user_va, uint64_t value)
     return uproc::ok(uproc::ev::COPY);
 }
 
+KURD_t read_u64(process* p, uint64_t user_va, uint64_t* kdst)
+{
+    if (p == nullptr || kdst == nullptr)
+        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+    if (!user_range_ok(user_va, sizeof(uint64_t)))
+        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+    if ((user_va & 7ull) != 0 || (user_va & 0xFFFull) > 0xFF8ull)
+        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);   /* 不允许跨页 */
+
+    leaf_pte pte;
+    if (!walk_user_pte(p->as, user_va, pte))
+        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+    if ((pte.raw & PTE_US) == 0)
+        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+
+    /* 单次对齐 8 字节 load：futex expected 比较必须看到用户原子写的完整值，
+     * 不能用逐字节拷贝。PHYACC 窗口是恒映射的内核 VA，不会缺页。 */
+    const volatile uint64_t* src = reinterpret_cast<const volatile uint64_t*>(
+        PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
+    *kdst = *src;
+    return uproc::ok(uproc::ev::COPY);
+}
+
 KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
 {
     if (p == nullptr || kdst == nullptr)

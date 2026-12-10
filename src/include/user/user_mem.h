@@ -32,6 +32,10 @@ namespace user_mem {
 /* 向用户 VA 写一个 8 字节值。成功 = result SUCCESS；失败 = reason EFAULT。 */
 KURD_t write_u64(process* p, uint64_t user_va, uint64_t value);
 
+/* 从用户 VA 读一个对齐 8 字节值（单次原子 load，供 futex 的 expected 比较）。
+ * 成功 = result SUCCESS；失败 = reason EFAULT。 */
+KURD_t read_u64(process* p, uint64_t user_va, uint64_t* kdst);
+
 /* 从用户 VA 连续拷 n 字节到内核缓冲 kdst（逐页校验 present + user）。 */
 KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
 

@@ -4,6 +4,7 @@ set(Scheduler_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kthread_interfaces.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kill_waiter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bq_system.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/futex.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sleep_sync.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sleep_sync_selftest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/task_pool.cpp

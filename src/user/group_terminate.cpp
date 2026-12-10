@@ -23,6 +23,7 @@
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // send_resched_ipi
 #include "arch/x86_64/cpuid_intel.h"            // fast_get_processor_id
 #include "ktime.h"                              // timer_cancel_sync（摘 deadline 节点）
+#include "Scheduler/futex.h"                    // futex_wake_killed（阻塞在 futex 的兄弟）
 #include "boot/panic_v2.h"
 #include "panic.h"                              // error_kurd
 #include "util/lock.h"
@@ -96,11 +97,41 @@ static void wake_hres_sleeper(task* w)
     if (target_cpu != self) send_resched_ipi(target_cpu);
 }
 
+void user_prepare_thread_exit_redirect(task* t)
+{
+    if (t == nullptr) return;
+    __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
+    t->priv_ctx.rdi = (uint64_t)t;
+    t->priv_ctx.rsi = (uint64_t)&thread_exit_main;
+    t->priv_ctx.core_ctx.idtctx.iret.rip = (uint64_t)&user_syscall_shadow_entry;
+    t->priv_ctx.core_ctx.idtctx.iret.rsp =
+        t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
+    t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
+    t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
+    t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
+    t->choose = task::ctx_choose::priv;
+}
+
+[[noreturn]] void thread_exit_main(task* t)
+{
+    if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
+        panic_v2(nullptr, "thread_exit_main: null task/uctx/proc");
+    }
+    process* p = t->uctx->proc;
+    if (!t->self_thread_exit_pending) {
+        panic_v2(nullptr, "thread_exit_main: no pending thread exit");
+    }
+    t->self_thread_exit_pending = false;
+    const uint64_t st = t->self_thread_exit_status;
+    user_thread_exit(t, p, st);
+}
+
 bool send_pending(task* target, uint8_t kind, uint64_t status)
 {
     if (target == nullptr) return false;
 
     bool sleep_hit = false;
+    bool futex_hit = false;
     {
         spinlock_interrupt_about_guard g(target->task_lock);
         const task_state_t st = target->get_state();
@@ -116,9 +147,19 @@ bool send_pending(task* target, uint8_t kind, uint64_t status)
                     target->on_blockers_queue_bit &&
                     target->timer_node.rb.queued &&
                     target->timer_node.kind == ktime::node_kind::wake_task;
+
+        /* futex 等待：futex_home 非空 + claim==QUEUED。真正认领在桶锁内
+         * 重验；这里只是启发式（可能在出锁后被 wake/timeout 抢先）。 */
+        futex_hit = (st == task_state_t::blocked) &&
+                    target->futex_home != nullptr &&
+                    target->futex_claim == FUTEX_CLAIM_QUEUED;
     }
 
-    if (sleep_hit) wake_hres_sleeper(target);
+    if (futex_hit) {
+        (void)futex_wake_killed(target);
+    } else if (sleep_hit) {
+        wake_hres_sleeper(target);
+    }
     return true;
 }
 

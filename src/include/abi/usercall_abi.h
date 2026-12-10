@@ -81,6 +81,22 @@ inline constexpr uint32_t SPARROW_SPAWN_DETACHED = 0x1u;
  * 版本归属：patch 级增补（新 flag，既有语义不变）。 */
 inline constexpr uint32_t SPARROW_SPAWN_IMMEDIATE = 0x2u;
 
+/* ── futex 0.1（私有段，见 Docs/SparrowOS_user_call/futex_0_1_draft.md）──
+ *
+ * futex_wait（class 2 BLOCK，nr 0x1002）：
+ *   rdi = uaddr（u64；必须 8 字节对齐）
+ *   rsi = expected（u64；锁内与 *uaddr 比较）
+ *   rdx = wake_off（相对微秒；0 = 无限阻塞）
+ * futex_wake（class 1 SHADOW，nr 0x1003）：
+ *   rdi = uaddr，rsi = n（~0ull = 全部）
+ */
+inline constexpr uint64_t SPARROW_NR_FUTEX_WAIT = 0x1002;  // class 2 BLOCK
+inline constexpr uint64_t SPARROW_NR_FUTEX_WAKE = 0x1003;  // class 1 SHADOW
+inline constexpr uint64_t SPARROW_RAX_FUTEX_WAIT =
+    sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_FUTEX_WAIT);
+inline constexpr uint64_t SPARROW_RAX_FUTEX_WAKE =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FUTEX_WAKE);
+
 /* 线程创建上下文。字段只追加不改；reserved 必须为 0。
  * rflags 不在 ABI：入口恒为 0x202。
  * fs_base / gs_base：0 合法；非 0 必须在 user canonical 区。
@@ -133,6 +149,7 @@ inline constexpr int64_t EAGAIN_V      = 11;
 inline constexpr int64_t ENOMEM_V      = 12;
 inline constexpr int64_t EOPNOTSUPP_V  = 95;
 inline constexpr int64_t ENOSYS_V      = 38;
+inline constexpr int64_t ETIMEDOUT_V   = 110;
 
 /* ── mmap 用户态常量（Linux 值）── */
 inline constexpr uint64_t USER_PROT_NONE  = 0x0;

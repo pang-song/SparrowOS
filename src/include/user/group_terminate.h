@@ -43,6 +43,11 @@ bool send_pending(task* target, uint8_t kind, uint64_t status);
  * 并置 choose=priv。用于 fault 入口与 sched() 的 resume 重定向。 */
 void user_prepare_group_terminate_redirect(task* t);
 
+/* 普通 exit（nr=60）带 clear_child_tid 时的 priv shadow 跳板：
+ * 与 group 版同形，只是落地业务体为 thread_exit_main。 */
+void user_prepare_thread_exit_redirect(task* t);
+[[noreturn]] void thread_exit_main(task* t);
+
 /* 在用户线程「即将做系统调用」处交付 pending（自裁）；无 pending 时返回。 */
 void user_deliver_pending(task* t);
 
