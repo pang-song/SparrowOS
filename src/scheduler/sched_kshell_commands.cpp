@@ -24,6 +24,13 @@
 #include "user/uexec.h"
 #include "Scheduler/sched_kshell_commands.h"                   // user_uexec_run（WP4 加载器）
 
+// kill_test `queue` 场景的 e1000e 钩子（定义在
+// `src/arch/x86_64/core_hardwares/e1000e/e1000e_kshell_hello.cpp`）。
+// 设备句柄只在那边的私有头里，调度器侧只认这三个 C 链接入口。
+extern "C" bool  e1000e_killtest_queue_ready();
+extern "C" void* e1000e_killtest_queue_victim(void*, void*, void*, void*, void*);
+extern "C" void  e1000e_killtest_queue_release_tx();
+
 namespace {
 
 const char* task_state_name(uint8_t s)
@@ -367,10 +374,15 @@ KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
 //   spin  → §5.2（sched() 选到候选、set_running 之前的检查点）
 //           时钟抢占 → set_ready 入队 → sched() 选中 → 命中 kill_pending → 自裁。
 //   sleep → §5.1（kthread_sleep_hres 挂定时器前的阻塞自愿点自检）。
-// 用法：kill_test <spin|sleep> <arm_us> [poll_us=2000]
+//   queue → §6 边界对照：羔羊真阻塞在 e1000e TX 等待槽（block_if_equal_slot），
+//           没人唤醒就到不了调度点。killer 先 request_kill（叫不醒它），再
+//           放行 TXDW 让 ISR reclaim 唤醒 → 检查点 B 自裁 → KILL_OK。
+//           前置：设备必须已 `e1000e online`。
+// 用法：kill_test <spin|sleep|queue> <arm_us> [poll_us=2000]
 KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
 {
-    const char* usage = "usage: kill_test <spin|sleep> <arm_us> [poll_us]\n";
+    const char* usage =
+        "usage: kill_test <spin|sleep|queue> <arm_us> [poll_us]\n";
     if (line == nullptr || line->token_count < 3) {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
@@ -378,10 +390,14 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
 
     const token_t& scene = line->tokens[1];
     kill_victim_fn victim_fn = nullptr;
+    bool is_queue = false;
     if (scene.len == 4 && strncmp_in_kernel(scene.str, "spin", 4) == 0) {
         victim_fn = kill_test_spin_victim;
     } else if (scene.len == 5 && strncmp_in_kernel(scene.str, "sleep", 5) == 0) {
         victim_fn = kill_test_sleep_victim;
+    } else if (scene.len == 5 && strncmp_in_kernel(scene.str, "queue", 5) == 0) {
+        victim_fn = e1000e_killtest_queue_victim;
+        is_queue  = true;
     } else {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
@@ -407,10 +423,18 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
         }
     }
 
+    // queue 场景要先确认设备在线：羔羊入口只认 g_dev，没 online 时它只能
+    // 自旋，spawn 出来也验证不了阻塞语义。
+    if (is_queue && !e1000e_killtest_queue_ready()) {
+        out.print(klog::level::ERROR,
+                  "kill_test queue: e1000e not online (run 'e1000e online' first)\n");
+        return sched_cmd_fail();
+    }
+
     kthread_creating_package pkg{};
     pkg.func_raw   = (uint64_t)victim_fn;
     pkg.launch_pid = fast_get_processor_id();
-    pkg.name       = "kill_test_victim";
+    pkg.name       = is_queue ? "kill_test_queue" : "kill_test_victim";
     pkg.affinity   = 0;
     KURD_t k{};
     const uint64_t tid = creat_kthread(&pkg, &k);
@@ -436,11 +460,17 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
         return sched_cmd_fail();
     }
     if (!request_kill(target)) {
+        if (is_queue) e1000e_killtest_queue_release_tx();
         out.print(klog::level::ERROR,
                   "kill_test: request_kill rejected tid=%llu (not kernel/self)\n",
                   (unsigned long long)tid);
         return sched_cmd_fail();
     }
+
+    // queue：kill_pending 叫不醒阻塞在 TX 槽上的羔羊，必须放行 TXDW 让
+    // ISR reclaim 把它唤醒（随后检查点 B 自裁）。成败都要放行，否则设备
+    // 停在 TXDW 被 mask 的状态，后续 e1000e 用例会失去中断。
+    if (is_queue) e1000e_killtest_queue_release_tx();
 
     // 轮询只认 zr，绝不读 zombie_observe 的返回值（zombie 时那是 exit code）。
     constexpr uint64_t TIMEOUT_US = 2000000;  // 2 s
@@ -513,7 +543,7 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
     {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <timeout_us>",
         cmd_uexec, command_risk_level_t::WARNING, false},
-    {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep> <arm_us> [poll_us]",
+    {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep|queue> <arm_us> [poll_us]",
         cmd_kill_test, command_risk_level_t::WARNING, false},
 };
 

@@ -1,0 +1,6 @@
+# kill_test queue —— e1000e TX 等待槽羔羊（TCG/KVM，需 --nic e1000e）
+# 判绿：KILL_OK + ##KILL_TEST_DONE## status=OK；e1000e status 看 wait_blocks/wait_wakeups
+sleep 50000
+e1000e online
+kill_test queue 100000
+e1000e status

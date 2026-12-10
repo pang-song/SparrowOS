@@ -12,6 +12,7 @@
 
 #include "e1000e_kshell_internal.hpp"
 
+#include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // IMS/IMC 位
 #include "log/printk.h"
 
 namespace e1000e_shell {
@@ -213,6 +214,85 @@ KURD_t do_hello(const line_t* line, exec_log_slice& out)
               "[e1000e] job: start id=%u kind=hello cycles=%u\n",
               (unsigned)id, (unsigned)cycles);
     return KURD_t{};
+}
+
+// ════════════════════════════════════════════════════════════════
+// kill_test `queue` 场景的三根钩子（Docs/Sched/kthread_kill_draft.md §8.5）
+//
+// 为什么放在这个文件而不是 command 面：设备句柄 `g_dev` 只活在本目录的私有
+// 头里（`e1000e_kshell_internal.hpp` 不进 `src/include/`），调度器侧的
+// `sched_kshell_commands.cpp` 不能直接 include。三个函数用 C 链接导出，让
+// 调度器只看到「就绪查询 / 羔羊入口 / 放行等待」三件事，不碰设备类型。
+//
+// 场景语义：羔羊先 mask TXDW 再提交一帧，硬件照常写回 DD 但没人 reclaim，
+// `tx_wait_on()` 于是真阻塞在 `block_if_equal_slot` 上——这正是 §6 的
+// 「blocked 态到不了调度点」边界。`request_kill` 只置 kill_pending 叫不醒
+// 它；killer 随后调 release_tx 放开 IMS.TXDW，latch 住的 ICR.TXDW 立刻投递
+// → ISR reclaim → 唤醒 → 羔羊从 tx_wait_on 返回 → 检查点 B 自裁。
+//
+// 羔羊**绝不 return**：return 会走 kthread_exit 变 zombie，killer 会把它
+// 当成「斩杀成功」，掩盖「根本没阻塞成功」。所有失败路径一律原地自旋，
+// 让 `e1000e status` 的 wait_blocks 保持 0，能一眼看出场景没跑起来。
+// ════════════════════════════════════════════════════════════════
+
+namespace {
+
+namespace regs  = e1000e_abi::regs;
+namespace cbits = e1000e_abi::bits;
+
+/// 失败路径与「唤醒后退场」共用的死循环。IF=1（默认），时钟抢占会把它送进
+/// `sched()` 的检查点 B——即 normal 路径由这里完成自裁。
+[[noreturn]] void killtest_spin_forever()
+{
+    for (;;) asm volatile("pause" ::: "memory");
+}
+
+}  // namespace
+
+/// 羔羊能否进入 queue 场景：设备在线且 TX 环可用。
+extern "C" bool e1000e_killtest_queue_ready()
+{
+    return g_dev != nullptr &&
+           g_dev->phase() == e1000e_device_v1_t::phase_t::tx_ready;
+}
+
+/// 羔羊主体（creat_kthread 的 5×void* 入口约定，参数不用）。
+extern "C" void* e1000e_killtest_queue_victim(void*, void*, void*, void*, void*)
+{
+    if (!e1000e_killtest_queue_ready() || !ensure_frame_buffer(60))
+        killtest_spin_forever();
+
+    // ① 先关 TXDW 投递：DD 仍会写回描述符，但没有 ISR 就没有 reclaim，
+    //    tx_wait_on 的谓词不会被翻转 → 真阻塞。
+    g_dev->write_reg(regs::IMC, cbits::ims::TXDW);
+    g_dev->flush_mmio();
+
+    // ② 一帧 60 B（TCTL.PSP 会补到最小帧长），缓冲用全局 pinned DMA，
+    //    **不能用羔羊栈**——栈会被 release_kthread 回收。
+    mac_frame_descriptors_t d{};
+    d.frame_base = g_frame_pa;
+    d.len        = 60;
+
+    uint64_t tok = 0;
+    if (g_dev->send_frame_async(&d, 1, &tok) != 0)
+        killtest_spin_forever();
+
+    // ③ 真阻塞。killer 置 kill_pending 不会叫醒这里；只有 release_tx
+    //    放行 TXDW → ISR reclaim 才会返回。
+    (void)g_dev->tx_wait_on(tok);
+
+    // ④ 被唤醒（或被 release 放行后提前完成）→ 等时钟抢占送进检查点 B。
+    killtest_spin_forever();
+    return nullptr;   // 不可达
+}
+
+/// 放行被 mask 掉的 TXDW：latch 住的 ICR.TXDW 会立刻投递，ISR 随后 reclaim。
+extern "C" void e1000e_killtest_queue_release_tx()
+{
+    if (g_dev == nullptr)
+        return;
+    g_dev->write_reg(regs::IMS, cbits::ims::TXDW);
+    g_dev->flush_mmio();
 }
 
 
