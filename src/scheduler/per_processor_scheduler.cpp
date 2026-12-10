@@ -17,6 +17,7 @@
 #include "memory/FreePagesAllocator.h"          // FPA 精确页分配（提交区 / 提交栈领地）
 #include "memory/AddresSpace.h"                 // kspace_vm_table / enable_VMentry
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA（纯 RAM 走主窗口直映射）
+#include "Scheduler/kill_waiter.h"             // 死亡唤醒：单等待者（terminate §7.4）
 #include "user/group_terminate.h"               // 组终止 pending / resume 重定向
 
 extern "C" void secure_hlt();
@@ -528,7 +529,11 @@ void per_processor_scheduler::sched()
         }
         }
         }
-        if (killed) continue;   // 重选
+        if (killed) {
+            /* 死亡统一出口：唤醒「杀了等它死」的等待者（已出 task_lock）。 */
+            kill_waiter_on_death(to_run);
+            continue;   // 重选
+        }
         break;
     }
     // ── [timer] 时间片截止线 ────────────────────────────────────────────────

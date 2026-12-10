@@ -391,7 +391,9 @@ KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
 //   if0   → §6 边界对照：羔羊 `cli` 纯自旋，IF=0 挡住时钟抢占，永远到不了
 //           任何调度点 → 预期 KILL_TIMEOUT（failed++）。必须 pin 到非当前核，
 //           否则同核 kshell 一起冻死。不进默认 CI（永久占住一颗核）。
-// 用法：kill_test <spin|sleep|queue|if0> <arm_us> [poll_us=2000]
+//   wait  → kill_waiter 验收（terminate 草案 §7.4）：不轮询，登记为 victim 的
+//           单等待者后阻塞，由 victim 的死亡唤醒；到达时间应接近一次调度延迟。
+// 用法：kill_test <spin|sleep|queue|if0|wait> <arm_us> [poll_us=2000]
 KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
 {
     const char* usage =
@@ -405,6 +407,7 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     kill_victim_fn victim_fn = nullptr;
     bool is_queue = false;
     bool is_if0   = false;
+    bool is_wait  = false;
     if (scene.len == 4 && strncmp_in_kernel(scene.str, "spin", 4) == 0) {
         victim_fn = kill_test_spin_victim;
     } else if (scene.len == 5 && strncmp_in_kernel(scene.str, "sleep", 5) == 0) {
@@ -415,6 +418,11 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     } else if (scene.len == 3 && strncmp_in_kernel(scene.str, "if0", 3) == 0) {
         victim_fn = kill_test_if0_victim;
         is_if0    = true;
+    } else if (scene.len == 4 && strncmp_in_kernel(scene.str, "wait", 4) == 0) {
+        // 睡眠羔羊：killer 登记 waiter 后阻塞，victim 下一次定时唤醒到
+        // 检查点 B 自裁 → kill_waiter_on_death 唤醒 killer。
+        victim_fn = kill_test_sleep_victim;
+        is_wait   = true;
     } else {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
@@ -452,7 +460,9 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     pkg.func_raw   = (uint64_t)victim_fn;
     pkg.launch_pid = fast_get_processor_id();
     pkg.name       = is_queue ? "kill_test_queue"
-                             : (is_if0 ? "kill_test_if0" : "kill_test_victim");
+                             : (is_if0 ? "kill_test_if0"
+                                       : (is_wait ? "kill_test_wait"
+                                                  : "kill_test_victim"));
     pkg.affinity   = 0;
     if (is_if0) {
         // if0 羔羊 cli 自旋会永久占住一颗核。必须把它钉到"非当前核"：
@@ -514,14 +524,32 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     const uint64_t t0 = ktime::get_microsecond_stamp();
     zombie_observe_results_t zr = ZOMBIE_ALIVE;
     bool dead = false;
-    for (;;) {
+
+    if (is_wait) {
+        // kill_waiter 路径：不睡不轮询，登记后阻塞到 victim 死亡唤醒。
+        const uint64_t wr = kthread_wait_task_dead(target);
         (void)zombie_observe(tid, &zr);
-        if (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND) {
-            dead = true;
-            break;
+        dead = (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND);
+        if (wr == 2) {
+            out.print(klog::level::ERROR,
+                      "KILL_WAIT_BUSY tid=%llu (another waiter registered)\n",
+                      (unsigned long long)tid);
+        } else if (!dead) {
+            out.print(klog::level::ERROR,
+                      "KILL_WAIT_BADWAKE tid=%llu wr=%llu zr=%d\n",
+                      (unsigned long long)tid, (unsigned long long)wr,
+                      (int)zr);
         }
-        if (ktime::get_microsecond_stamp() - t0 >= TIMEOUT_US) break;
-        kthread_sleep_hres(poll_us);
+    } else {
+        for (;;) {
+            (void)zombie_observe(tid, &zr);
+            if (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND) {
+                dead = true;
+                break;
+            }
+            if (ktime::get_microsecond_stamp() - t0 >= TIMEOUT_US) break;
+            kthread_sleep_hres(poll_us);
+        }
     }
     const uint64_t after_us = ktime::get_microsecond_stamp() - t0;
 

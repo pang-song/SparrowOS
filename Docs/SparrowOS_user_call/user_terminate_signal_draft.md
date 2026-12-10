@@ -439,10 +439,25 @@ task* w = t->kill_waiter; t->kill_waiter = nullptr;
 // 出锁后唤醒 w；w 被唤醒后重查谓词（目标 zombie？thread_count？）
 ```
 
-- v1 **单等待者**：一个 task 只能有一个 killer 在上面等；够 `exit_group`（唯一
-  发起者）与未来「kill 后 wait」用。多等待者要等进程表 / `wait4`。
 - 唤醒必须在**锁外**（对齐 futex `bq_flush_pending` 两段式），锁序登记
   `Docs/LockDiscipline.md`。
+- v1 **单等待者**：一个 task 只能有一个 killer 在上面等；够 `exit_group`（唯一
+  发起者）与「kill 后 wait」用。多等待者要等进程表 / `wait4`。
+
+**实施状态（2026-12-10，已落地）：**
+
+- `task::kill_waiter` + `task::waiting_on`（反指）；API 在
+  `src/include/Scheduler/kill_waiter.h`，实现 `src/scheduler/kill_waiter.cpp`。
+- 等待入口是 kthread 调用号 11 `kthread_wait_task_dead(target)`：
+  返回 0 = 登记后阻塞、被死亡唤醒；1 = 目标已 zombie/dead；2 = 已有等待者。
+- victim 统一死亡出口 `kill_waiter_on_death(self)`：先持 `self->task_lock`
+  取走等待者并清空，**出锁后**再唤醒（两把 `task_lock` 不嵌套）；等待方自己
+  死亡时同一函数撤销 `waiting_on`，防止 victim 之后向已释放的 task 发唤醒。
+- 唤醒复用 `wake_pending` 两段式：等待者尚未 blocked 时置位，由它即将进入的
+  `sched_commit_publish` 补投。
+- 验收：`kill_test wait` 场景（睡眠羔羊，先 `request_kill` 再阻塞等待），
+  实测 TCG/KVM 均为 KILL_OK。
+- `exit_group` 仍默认异步不等（下文理由不变）。
 
 **双发起竞态（必须挡住）**：A、B 同时 `exit_group`，若都登记
 `other->kill_waiter = self` 并互等 → 死锁。用 §7.1 的

@@ -31,6 +31,7 @@
 #include "memory/FreePagesAllocator.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：帧自证 / 留证环
 #include "Scheduler/sched_handoff.h" // [FIX-F3/F4/F5] 跨核 handoff 登记 / 调度门
+#include "Scheduler/kill_waiter.h"   // 死亡唤醒：单等待者（terminate §7.4）
 #include "Scheduler/each_cpu_sched_cmplx.h" // 收归跳 1：每核 in_sched 门（GS 槽 6）
 #include "arch/x86_64/Interrupt_system/Interrupt.h"              // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"   // send_resched_ipi
@@ -376,6 +377,8 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         if (!exit_task->set_zombie())
             panic_with_kurd(context, make_kthreads_set_state_fatal());
     }
+    /* 死亡统一出口：唤醒「杀了等它死」的等待者（出锁后做）。 */
+    kill_waiter_on_death(exit_task);
     scheduler.next_task_with_routine();
     panic_with_kurd(context, make_kthreads_set_state_fatal(),
                     (char*)"scheduler returned after exit (zombie task)");
@@ -384,6 +387,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
 {
     per_processor_scheduler&scheduler=*get_self_scheduler();
     task* blocked_task=(task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    bool killed = false;
     {
         spinlock_interrupt_about_guard g(blocked_task->task_lock);
         kthread_common_save(context,true,blocked_task);
@@ -394,10 +398,12 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         if (blocked_task->has_pending(SIGNAL_KILL)) {
             if (!blocked_task->set_zombie())
                 panic_with_kurd(context, make_kthreads_set_state_fatal());
+            killed = true;
         } else if (!blocked_task->set_blocked()) {
             panic_with_kurd(context, make_kthreads_set_state_fatal());
         }
     }
+    if (killed) kill_waiter_on_death(blocked_task);
     scheduler.next_task_with_routine();
     panic_with_kurd(context, make_kthreads_set_state_fatal(),
                     (char*)"scheduler returned after block (blocked task)");
@@ -538,6 +544,8 @@ static uint64_t sched_timer_wake_task(void* ctx)
      * 命中斩杀时根本没插节点，重武装没有意义，跳过。 */
     if (!killed)
         base.arm_if_needed(ktime::get_microsecond_stamp());
+    else
+        kill_waiter_on_death(sleeper_task);
 
     scheduler->next_task_with_routine();
     panic_with_kurd(frame, make_kthreads_set_state_fatal(),
@@ -628,6 +636,7 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
     }
     if (killed) {
         // 两把锁都已释放，出锁再切走。
+        kill_waiter_on_death(blocked_task);
         scheduler->next_task_with_routine();
         panic_with_kurd(context, make_kthreads_set_state_fatal(),
                         (char*)"scheduler returned after kill (zombie task)");
@@ -725,6 +734,7 @@ static void block_if_equal_slot_commit(x64_standard_context_v2 *context,
     }
     if (killed) {
         // 已出 lk 与 task_lock，出锁再切走。
+        kill_waiter_on_death(blocked_task);
         scheduler->next_task_with_routine();
         panic_with_kurd(context, make_kthreads_set_state_fatal(),
                         (char*)"scheduler returned after kill (zombie task)");
@@ -742,6 +752,57 @@ void block_if_equal_slot_cppenter(x64_standard_context_v2 *context)
                                (uint64_t*)context->rdx,
                                context->rcx,
                                (task::event_type_t)context->r8);
+}
+
+/* 等待目标 task 变 zombie（调用号 11，terminate 草案 §7.4）。
+ * 返回通过 context->rax 交还：0 = 登记后阻塞、被死亡唤醒；1 = 已死；2 = busy。 */
+static void wait_task_dead_commit(x64_standard_context_v2* context, task* target)
+{
+    per_processor_scheduler* scheduler = get_self_scheduler();
+    task* self = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+
+    if (target == nullptr)
+        panic_v2(context, "wait_task_dead: null target");
+    if (target == self)
+        panic_v2(context, "wait_task_dead: self target tid=%llu",
+                 (unsigned long long)self->get_tid());
+
+    /* 先立反指再登记：victim 的 notify 只会在登记成功后看到本指针，
+     * 因此两个写者（本地 / victim 清空）在时间上串行。登记失败要撤回。 */
+    self->waiting_on = target;
+    const kill_wait_reg r = kill_waiter_register(target, self);
+    if (r == kill_wait_reg::already_dead) {
+        self->waiting_on = nullptr;
+        context->rax = 1;
+        return;
+    }
+    if (r == kill_wait_reg::busy) {
+        self->waiting_on = nullptr;
+        context->rax = 2;
+        return;
+    }
+
+    context->rax = 0;   // 醒来后的返回值 = 0（已等到）
+    bool killed = false;
+    {
+        spinlock_interrupt_about_guard g(self->task_lock);
+        kthread_common_save(context, true, self);
+        // 自愿点：已被请求斩杀 → 不入 blocked，直接自裁（同其它阻塞原语）。
+        if (self->has_pending(SIGNAL_KILL)) {
+            if (!self->set_zombie())
+                panic_with_kurd(context, make_kthreads_set_state_fatal());
+            killed = true;
+        } else {
+            if (!self->set_blocked())
+                panic_with_kurd(context, make_kthreads_set_state_fatal());
+            self->task_event_shift(task::event_type_t::wait_other);
+        }
+    }
+    if (killed) kill_waiter_on_death(self);
+
+    scheduler->next_task_with_routine();
+    panic_with_kurd(context, make_kthreads_set_state_fatal(),
+                    (char*)"scheduler returned after wait_task_dead (blocked task)");
 }
 
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
@@ -780,6 +841,11 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
         case kthread_call_num::block_if_equal_slot:
         {
             block_if_equal_slot_cppenter(frame);
+            break;
+        }
+        case kthread_call_num::wait_task_dead:
+        {
+            wait_task_dead_commit(frame, (task*)frame->rdi);
             break;
         }
         default:

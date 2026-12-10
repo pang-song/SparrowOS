@@ -204,6 +204,9 @@ namespace kthread_call_num {
     // 「每核 deadline 队列」，由 timer_tick 按队首精确唤醒。1 号已退役后，这是
     // 全仓库唯一的睡眠路径（`kthread_sleep_hres`）。
     constexpr uint64_t sleep_hres = 10;
+    // 11 号：等待目标 task 变 zombie（单等待者）。rdi = task* target。
+    // 返回 0=阻塞后被唤醒 / 1=目标已死 / 2=已有等待者（terminate 草案 §7.4）。
+    constexpr uint64_t wait_task_dead = 11;
 };
 
 constexpr uint8_t DEFAULT_PRIVSTACK_PGS_COUNT = 4;

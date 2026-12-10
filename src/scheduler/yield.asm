@@ -16,6 +16,9 @@ bits 64
 %define KTHREAD_CALL_BLOCK_IF_EQUAL_SLOT    9
 ; 10 号：高精度睡眠（每核时钟事件队列）。rdi = 相对微秒。
 %define KTHREAD_CALL_SLEEP_HRES            10
+; 11 号：等待目标 task 变 zombie（单等待者，terminate 草案 §7.4）。
+;   rdi = task* target；返回 0=阻塞后被唤醒 / 1=目标已死 / 2=已有等待者。
+%define KTHREAD_CALL_WAIT_TASK_DEAD        11
 idt_style_load:
     mov rsp, rdi
     ; 0.1 TLS：进入 ring3 前必须 swapgs，让 IA32_GS_BASE 承载用户 base，
@@ -162,6 +165,11 @@ KTREAD_CALL_TEMPLATE KTHREAD_CALL_BLOCK_IF_EQUAL_SLOT
 global kthread_sleep_hres
 kthread_sleep_hres:
 KTREAD_CALL_TEMPLATE KTHREAD_CALL_SLEEP_HRES
+
+; 等待目标 task 变 zombie：rdi = task* target（terminate 草案 §7.4）。
+global kthread_wait_task_dead
+kthread_wait_task_dead:
+KTREAD_CALL_TEMPLATE KTHREAD_CALL_WAIT_TASK_DEAD
 
 global gs_offsetptr_dumper
 gs_offsetptr_dumper:

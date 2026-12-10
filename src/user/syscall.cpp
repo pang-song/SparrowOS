@@ -25,6 +25,7 @@
 #include <stdint.h>
 
 #include "user/group_terminate.h"             // 组终止（exit_group / fault 共享核心）
+#include "Scheduler/kill_waiter.h"            // 死亡唤醒：单等待者（terminate §7.4）
 
 #include "log/printk.h"
 #include "boot/panic_v2.h"
@@ -983,6 +984,9 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
     if (!ok) {
         panic_v2(frame, "user syscall exit: set_zombie() rejected state");
     }
+
+    /* 死亡统一出口：唤醒「杀了等它死」的等待者（task_lock 已释放）。 */
+    kill_waiter_on_death(t);
 
     /* 进程级判定：thread_count 原子递减，归零者唯一宣布 process zombie。
      * zombie 标志由 threads_lock 保护；thread_count 本身用原子，读侧

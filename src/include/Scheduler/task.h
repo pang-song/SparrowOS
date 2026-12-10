@@ -107,6 +107,13 @@ public:
     uint64_t self_exit_status  = 0;
     bool     self_exit_pending = false;
 
+    // 「杀了等它死」的单等待者（terminate 草案 §7.4）。victim 的 task_lock
+    // 保护；on_death 出锁后才唤醒 waiter（两个 task_lock 不嵌套）。
+    // waiting_on 是等待方自己的反指：on_death 撤销，防止目标释放后仍被指向。
+    // 见 Scheduler/kill_waiter.h。
+    task* kill_waiter = nullptr;
+    task* waiting_on  = nullptr;
+
     // 位图查询（调用方必须已持有 task_lock，或确认无并发写者）。
     bool has_pending(uint32_t bit) const { return (pending_signals & bit) != 0; }
     // fault → 组终止的现场：异常入口填，priv 落地后 group_terminate_main 读。

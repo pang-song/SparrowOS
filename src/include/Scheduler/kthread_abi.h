@@ -49,6 +49,10 @@ extern "C" {
     // 高精度睡眠（调用号 10）：把任务的内嵌 timer_node 挂进本核 deadline 队列，
     // 由时钟 ISR 按队首精确唤醒。老 1 号 `sleep` 已退役（2026-12-07）。
     void kthread_sleep_hres(miusecond_time_stamp_t offset);
+    // 等待目标 task 变 zombie（调用号 11，单等待者，terminate 草案 §7.4）。
+    // 返回：0 = 登记后阻塞、被 victim 的死亡唤醒；1 = 目标已 zombie/dead；
+    //       2 = 已有等待者（v1 单等待者，调用方自行决定重试或放弃）。
+    uint64_t kthread_wait_task_dead(task* target);
     // v0.0.0.1 用户 task 的 class-2 nanosleep：把**用户帧**存进 uctx（不碰
     // priv_ctx）、置 blocked、挂同一个 deadline 队列；到点由
     // sched_timer_wake_task 唤醒，调度器按 choose==u_ctx 从 uctx iret 回用户态。

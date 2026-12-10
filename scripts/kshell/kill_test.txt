@@ -5,3 +5,5 @@
 sleep 50000
 kill_test spin 300000
 kill_test sleep 50000
+# kill_waiter 验收：登记后阻塞，victim 的死亡唤醒（docs:user_terminate_signal_draft §7.4）
+kill_test wait 50000
