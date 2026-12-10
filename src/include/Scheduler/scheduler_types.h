@@ -37,7 +37,12 @@ namespace Scheduler {
             constexpr uint16_t STATE_TRANSITION_FAIL = 4;
         }
         constexpr uint8_t EVENT_CODE_KTHREAD_INIT        = 1;
-        namespace kthread_init_results {}
+        namespace kthread_init_results {
+            namespace FAIL_REASONS {
+                // 同 task_launch：身份未声明即拒绝（本 event 独立码空间，用 13 保持语义一致）
+                constexpr uint16_t TASK_CLASS_UNSET = 13;
+            }
+        }
         constexpr uint8_t EVENT_CODE_TASK_LAUNCH         = 2;
         namespace task_launch_results {
             namespace FAIL_REASONS {
@@ -59,6 +64,9 @@ namespace Scheduler {
                 constexpr uint16_t TARGET_NOT_USER_ADDR       = 10;
                 constexpr uint16_t NULL_PROCESS               = 11;
                 constexpr uint16_t UCTX_ALLOC_FAIL            = 12;
+                // 身份未声明（task_class == unset）：拒绝启动（fail-safe）。
+                // 由 creat_kthread / user_task_init 之外的创建路径漏写身份时触发。
+                constexpr uint16_t TASK_CLASS_UNSET           = 13;
             }
         }
         constexpr uint8_t EVENT_CODE_RELEASE_KTHREAD     = 3;

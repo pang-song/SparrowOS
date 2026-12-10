@@ -94,6 +94,7 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
 
     t->uctx = u;
     t->choose = task::ctx_choose::u_ctx;
+    t->task_class = task::task_class_t::user;
     u->as->add_ref();          // 0.1：leader 持一份 AS 引用（refcount 0 → 1）
 
     KURD_t ok = kthreads_default_kurd();
@@ -171,6 +172,8 @@ KURD_t user_task_launch(task* t, uint32_t pid)
     };
 
     if (t == nullptr || t->get_tid() == INVALID_TID) return mkfail(fr::INVALID_TID);
+    // 身份必须已声明（fail-safe：漏写身份的线程不发布）。必须在 set_ready 发布点之前。
+    if (t->task_class == task::task_class_t::unset) return mkfail(fr::TASK_CLASS_UNSET);
     if (t->choose != task::ctx_choose::u_ctx) return mkfail(fr::NOT_USER_CTX);
     if (t->uctx == nullptr) return mkfail(fr::NULL_UCTX);
 

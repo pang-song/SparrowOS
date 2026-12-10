@@ -177,6 +177,13 @@ KURD_t task_launch(task *t, uint32_t pid)
         return k;
     }
 
+    // ①' 身份必须已声明（fail-safe：漏写身份的线程不发布）
+    if (t->task_class == task::task_class_t::unset) {
+        KURD_t k = mkfail();
+        k.reason = fr::TASK_CLASS_UNSET;
+        return k;
+    }
+
     // ② rip、rsp 必须在内核地址空间
     if(!is_addr_kernel_address((void*)t->priv_ctx.core_ctx.idtctx.iret.rip)||
        !is_addr_kernel_address((void*)t->priv_ctx.core_ctx.idtctx.iret.rsp)){
@@ -689,6 +696,15 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
 }
 ckurd kthread_init(task *t, kthread_creating_package *p)
 {
+    namespace ifr = Scheduler::KTHREADS_EVENTS::kthread_init_results::FAIL_REASONS;
+    // 身份闸：unset 拒绝启动，且必须在栈分配之前——拒绝后不留已分配未回收的栈。
+    if (t->task_class == task::task_class_t::unset) {
+        KURD_t k = KURD_t(result_code::FAIL, ifr::TASK_CLASS_UNSET,
+                          module_code::SCHEDULER, Scheduler::KTHREADS,
+                          Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_INIT,
+                          level_code::ERROR, err_domain::CORE_MODULE);
+        return kurd_get_raw(k);
+    }
     t->priv_ctx.core_ctx.idtctx.iret.cs = K_cs_idx << 3;
     t->priv_ctx.core_ctx.idtctx.iret.ss = K_ds_ss_idx << 3;
     t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
@@ -741,6 +757,9 @@ uint64_t creat_kthread(kthread_creating_package *p,KURD_t*kurd)
     // [affinity] 创建期写入；必须早于 task_launch（后者把任务发布到 ready_queue 后，
     // 调度器即开始无锁读取本字段）。task_launch 会再校验 launch_pid ∈ 掩码。
     t->affinity = p->affinity;
+    // 身份写死为 kernel（v1 内核子系统专用，不扩创建包）；必须在 kthread_init
+    // 之前写入，否则 kthread_init 的 unset 闸会拒绝启动。
+    t->task_class = task::task_class_t::kernel;
     ckurd kp=kthread_init(t,p);
     *kurd=raw_analyze(kp);
     if(error_kurd(*kurd))return INVALID_TID;

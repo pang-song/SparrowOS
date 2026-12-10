@@ -213,7 +213,7 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `kmutex` / `krwlock` / `ksemaphore` 各自的 `locked_list::lock` | spinlock | 原语状态字段 + 等待队列 inner | scheduler（`sleep_sync`） | 睡眠锁自身；不进自旋锁层级 | **新增 2026-11-15**；FIFO 点唤醒，`wait_kind` 标签 |
 | ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
 | ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
-| `task::task_lock` | spinlock | 任务状态机 | scheduler | 3 | 已冻结 |
+| `task::task_lock` | spinlock | 任务状态机；含 `kill_pending`（远程斩杀请求位，写者=killer、读者=拥有核，均在 task_lock 内） | scheduler | 3 | 已冻结；2026-12-10 扩保护对象 `kill_pending` |
 | `process::threads_lock` | spinlock | `process::threads` 链表头 / `process::zombie`；**叶锁**，不得与 `task_lock` 嵌套（加锁代码先取本锁、放锁后再取 `task_lock`，见 `do_thread_exit` / `zombie_observe`） | scheduler（每进程） | 叶锁（不参与调度链嵌套） | **新增 2026-12-10（0.1 多线程）**；`process::thread_count` 另用原子递减，不受本锁保护 |
 | `per_processor_scheduler::sched_lock` | spinlock | 就绪队列 | scheduler | 最低 | 已冻结 |
 | `sq_complex_t::sq_lock` | spinlock | sq bitmap / tail_idx / block_tokens / waiters（每 cid 单槽）/ complete_commands_bank / SQ 计数器；等待侧「判谓词 → 落槽」与中断侧「翻谓词 → 取槽」同锁 | NVMe | NVMe 内层（`cq_lock > sq_lock`） | 已冻结；2026-11-25 保护对象增 `waiters[]`（等待队列锁随之消失） |

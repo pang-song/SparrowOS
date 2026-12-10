@@ -1295,6 +1295,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     tmp.priv_stack_pages  = DEFAULT_PRIVSTACK_PGS_COUNT;
     tmp.uctx              = u;
     tmp.choose            = task::ctx_choose::u_ctx;
+    tmp.task_class        = task::task_class_t::user;
     tmp.clear_child_tid   = sc.clear_child_tid;
     tmp.exit_status       = 0;
 

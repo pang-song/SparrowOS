@@ -53,6 +53,15 @@ public:
         event_type_COUNT
     };
 
+    // 执行实体身份：创建函数内部写死、终生只读。
+    // 与 uctx 正交——用户实体可以借用内核执行上下文（uctx==nullptr），
+    // 身份仍是 user；kill 策略只认本字段，绝不看 uctx。
+    enum class task_class_t : uint8_t {
+        unset  = 0,   // 未声明 → 不可杀 + 拒绝启动（fail-safe）
+        kernel = 1,   // 内核执行实体（驱动线程、内核守护）
+        user   = 2,   // 用户执行实体（哪怕当前用内核上下文跑）
+    };
+
     bool on_blockers_queue_bit = false;
     // 等待队列标签（sync_wait_kind_t）：仅在 on_blockers_queue_bit==true 期间有效。
     // 由 block_if_equal_tagged 在 task_lock 内写入，bq_flush_pending 出队时清零；
@@ -78,6 +87,13 @@ public:
     //          栈上构造——这两处 affinity 必须为 0（默认值），否则裸字段会被
     //          复制成两份语义。分配/写入只允许发生在 spawn() 之后。
     uint64_t affinity = 0;
+    // 身份（见 task_class_t）。拷贝纪律同 affinity：
+    //   task_pool::spawn() 把 task 拷进树节点、get_by_tid() 在栈上构造，
+    //   裸字段会被复制成两份语义。默认 unset；只在创建后、发布前写入。
+    task_class_t task_class = task_class_t::unset;
+    // 远程斩杀请求。唯一写者是 killer（在 target->task_lock 内），
+    // 唯一读者是 victim 自己（拥有核）在调度点自检。v1 本跳只加字段、不使用。
+    volatile bool kill_pending = false;
     spinlock_cpp_t task_lock;
     // 高精度睡眠的定时器节点（每核 deadline 队列；节点内嵌，零分配零释放）。
     // 拷贝纪律：值初始化只保证「新构造」的这一份是零；task 被 task_pool::spawn()
