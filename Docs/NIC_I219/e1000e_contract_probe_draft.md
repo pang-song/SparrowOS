@@ -94,7 +94,7 @@ e1000e:   BAR0+0x00000 CTRL     = 0x...
 ...
 e1000e: decode STATUS: lu=1 fd=1 speed=1000 ...
 e1000e: decode RCTL: en=... bam=... lpe=... secrc=... bsex=... bsize=...
-e1000e: decode RAH0/RAL0: av=1 asel=0x0 mac=40:c2:ba:4c:cb:64
+e1000e: decode RAH0/RAL0: av=1 asel=0x0 mac=<real-mac>
 e1000e: check RAH0.AV + unicast MAC      PASS  AV=1, MAC is a valid unicast
 e1000e: check CTRL reset bits clear      PASS  RST=0, PHY_RST=0
 e1000e: check STATUS link/speed          PASS  LU=1 speed=1000 full-duplex
@@ -180,9 +180,9 @@ e1000e: decode TCTL: en=0 psp=1 rtlc=0 mulr=1 ct=15 cold=63
 e1000e: decode TIPG: ipgt=8 ipgr1=8 ipgr2=9 (raw=0x00902008)
 e1000e: decode PBA=0x0006001a (rxa=0x001a txa=0x0006) PBS=0x00000020
 e1000e: rings: RX base=0x5ee6d000 len=0x0 | TX base=0x5ee72000 len=0x0
-e1000e: decode RAH0/RAL0: av=1 asel=0x0 mac=40:c2:ba:4c:cb:64
+e1000e: decode RAH0/RAL0: av=1 asel=0x0 mac=<real-mac>
 e1000e: check RAH0.AV + unicast MAC   PASS
-e1000e: MAC matches recorded PSLaptop MAC 40:c2:ba:4c:cb:64
+e1000e: MAC matches recorded PSLaptop MAC <real-mac>
 e1000e: check STATUS link/speed       SKIP  LU=0 (no link)
 e1000e: probe: verdict PASS (2 pass / 0 fail / 2 skip)
 ```
@@ -192,7 +192,7 @@ e1000e: probe: verdict PASS (2 pass / 0 fail / 2 skip)
 | 事实 | 含义 |
 |---|---|
 | `id=8086:550b`、`BAR0 0x88300000/128K` | ECAM 扫描、BAR0 探测在真机上正确；与 Linux `lspci` 的 00:1f.6 一致 |
-| `RAH0.AV=1`、MAC `40:c2:ba:4c:cb:64` | RAR0 在 init 阶段已经有效，且与 `ip link` 一致——偏移/字节序契约通过 |
+| `RAH0.AV=1`、MAC `<real-mac>` | RAR0 在 init 阶段已经有效，且与 `ip link` 一致——偏移/字节序契约通过 |
 | `STATUS=0x40080080` | `PCIM_STATE=1`、`GIO_MASTER=1`、SPEED=1000、`LU=0`、`LAN_INIT_DONE=0`：设备仍在固件/管理态，PHY 链路未起 |
 | `CTRL=0x00100240` | `SLU=1`、SPEED=1000、`RST=0`、`PHY_RST=0`；已置 link-up 但 PHY 还没给出 LU |
 | `RCTL=0`、`TCTL.EN=0` | MAC 未开收/发；UEFI 只留了 RDBAL/TDBAL 基址，RDLEN/TDLEN=0 |
@@ -227,7 +227,7 @@ MAC 提取和 verdict 逻辑都能在真实 QEMU 设备模型上走通；剩下�
 2. 按 §2 打开两个键，装到 PSLaptop；
 3. 冷启动，抓串口或等 sink 落盘后读 `init_log_<salt>.txt`；
 4. 对账：
-   - MAC 是否等于 `ip link` 里的 `40:c2:ba:4c:cb:64`；
+   - MAC 是否等于 `ip link` 里的 `<real-mac>`；
    - `STATUS` 是否为 `LU=1 speed=1000 full-duplex`；
    - `RCTL/TCTL` 的 EN/BAM 等位是否与 UEFI 留下的状态自洽；
    - `verdict` 是否 PASS；

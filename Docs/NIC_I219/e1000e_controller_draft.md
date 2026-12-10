@@ -233,7 +233,7 @@ SMP=1 Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle
 e1000e: family: pch generation=11 (pci 8086:550b, ich8lan.c lifecycle)
 e1000e: pch: reset_hw done (do_phy_reset=1 ...)
 e1000e: pch: PHY id=0x015400a0 revision=... type=9 (i217=9 ...)
-e1000e: pch: MAC 40:c2:ba:4c:cb:64 (RAR0.AV=1 after reset)
+e1000e: pch: MAC <real-mac> (RAR0.AV=1 after reset)
 e1000e: pch: ready (link=1 speed=1000 duplex=2) ...
 e1000e: tx_hello: cycle N: done sent_ok=1 ... BALANCED
 e1000e: tx_hello: verdict PASS (3/3 cycles completed, ...)

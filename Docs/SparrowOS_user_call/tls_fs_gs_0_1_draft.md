@@ -492,10 +492,10 @@ INITRAMFS="$OUT/initramfs.img" INIT_ELF="$OUT/init.elf" \
 cd ../real_mechain_test
 scripts/build_sparrow_image.sh lpvice --set kshell.script.path=/scripts/tls_fs_gs_0_1.txt
 scripts/deploy_sparrow_esp.sh lpvice --apply
-ssh agent_admin@192.168.50.2 'sudo efibootmgr --bootnext 0001'
-ssh agent_admin@192.168.50.2 'sudo systemctl reboot'
+ssh agent_admin@<lpvice-ip> 'sudo efibootmgr --bootnext 0001'
+ssh agent_admin@<lpvice-ip> 'sudo systemctl reboot'
 # 机器自动复位回 Linux 后，取最新一份 TLS 日志：
-ssh agent_admin@192.168.50.2 \
+ssh agent_admin@<lpvice-ip> \
   'L=$(sudo grep -l tls_fs_gs_0_1 /rfs-kernel/sparrowOS_logs/kshell_log_*.txt | xargs ls -t | head -1); sudo cat "$L"'
 # 读数：utls_sel exit（128=A/C、132=B）；utls_nofs kind=fault vec=14 addr=0
 ```

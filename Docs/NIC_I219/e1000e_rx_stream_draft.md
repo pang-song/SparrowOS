@@ -639,7 +639,7 @@ NVM 读取实现（`nvm.hpp` 只有 ABI 常量）。而 `pch_reset()` 每次 pro
 >   `kshell_log_VXAQGEFYEF4HA5HW4HSN`）——否定**：
 >
 >   - 复位本身跑通了（`sw_lcd ok (writes=19)`、`post-reset ok`、
->     `mac: RAR0=40:c2:ba:4c:cb:64 AV=1`），但 RX **一点没变**：
+>     `mac: RAR0=<real-mac> AV=1`），但 RX **一点没变**：
 >     `frames=0`、`gprc=0`、`crcerrs=90`、`rlec=69`、`algnerrc=0`、`roc=0`。
 >   - `ring_at_end rdh=0 rdt=255 rdlen=0x1000`（这次采样点在 teardown 之前，
 >     可信）→ 描述符环**一次都没前进**：SECRC=1 把坏帧全丢了，我们至今

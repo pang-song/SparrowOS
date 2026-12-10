@@ -4,7 +4,8 @@
 > （SparrowOS Debug Bridge, EtherType 0x88B5），作为一条千兆"高性能 IO 脐带"，
 > 替换 GOP+i8042 输入输出栈，承接大块内存转储注入 / 热添加热修补 / 后续解放 iGPU。
 >
-> 对端 = LpVice (192.168.50.2, Realtek RTL8168), 1000Mb/s full, Linux 侧
+> 对端 = LpVice（Realtek RTL8168，千兆直连；具体地址/接口见机器 profile，
+> 不进 kernel 仓）, 1000Mb/s full, Linux 侧
 > AF_PACKET 收发包（零内核工作）。
 
 ## 排期主线（非严格瀑布，e1000e QEMU 前期可并行）

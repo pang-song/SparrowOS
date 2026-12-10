@@ -104,7 +104,7 @@ spdbd --link qemu-listen:127.0.0.1:12345 --src-mac 52:54:00:00:00:02
 启动横幅（实机第一屏，可直接对着核对）：
 
 ```
-[spdbd] link=iface:enp0s31f6 mac=40:c2:ba:4c:cb:64 mtu=1500 carrier=up
+[spdbd] link=iface:enp0s31f6 mac=<real-mac> mtu=1500 carrier=up
 [spdbd] warn: mtu 1500 < 9000，>1514 B 的 log 帧会在本机被丢；sudo ip link set dev <if> mtu 9000
 [spdbd] sock=/run/spdbd.sock mode=0600 queue=8
 ```
@@ -281,7 +281,7 @@ ip -br link show enp0s31f6
 cat /sys/class/net/enp0s31f6/address
 ```
 
-- tester 网卡同时承载 SSH（例如 192.168.50.1）时**不要**开 promisc：
+- tester 网卡同时承载 SSH（例如 <tester-ip>）时**不要**开 promisc：
   daemon 默认只挂 `ether proto 0x88b5` 的内核 BPF，SSH 流量不受影响。
 - 不要为了 SpDB 去改 SUT/交换机 MTU；改 MTU 是 sudo 步骤，只动 tester 侧。
 - SUT 侧 boot.cfg（机器 profile，不进 kernel 仓）：
@@ -289,7 +289,7 @@ cat /sys/class/net/enp0s31f6/address
   ```ini
   kshell.frontend = 2
   spdb.nic.driver = r8169
-  spdb.tester.mac = 40:c2:ba:4c:cb:64      # 示例：必须等于 tester 网卡 MAC
+  spdb.tester.mac = <real-mac>      # 示例：必须等于 tester 网卡 MAC
   spdb.handshake_retries = 5
   spdb.handshake_timeout_ms = 1000
   ```
@@ -318,7 +318,7 @@ SPDB_SOCKET=/run/spdbd.sock spdb-run --sock /run/spdbd.sock date
 Tools/spdb/e2e/run-real.sh \
     --iface enp0s31f6 \
     --sock /run/spdbd.sock \
-    --expect-mac 40:c2:ba:4c:cb:64 \
+    --expect-mac <real-mac> \
     --require-mtu 9000 \
     --ready-timeout 120 \
     --outdir /tmp/spdb-real --keep

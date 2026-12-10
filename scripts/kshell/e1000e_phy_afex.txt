@@ -82,7 +82,7 @@ kglog
 #      pch: chip-reset: GIO master still enabled   ← 不该出现
 #      pch: sw_lcd ok (writes=19)
 #      pch: KABGTXD=0x........ (BGSQLBIAS=1)
-#    以及文本日志里 `mac: RAR0=40:c2:ba:4c:cb:64 AV=1`（d987a1f 的自证）。
+#    以及文本日志里 `mac: RAR0=<real-mac> AV=1`（d987a1f 的自证）。
 # ════════════════════════════════════════════════════════════════
 e1000e online
 e1000e status

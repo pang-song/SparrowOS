@@ -85,7 +85,7 @@ sudo ip link set enp0s31f6 mtu 9000
 
 # ② 发激励（B/L/J 三类轮流；J 不参与 --matrix，必须显式写）
 sudo python3 tools/spdb_tx.py --iface enp0s31f6 --classes BLJ \
-     --count 0 --interval-ms 200 --dst-mac 30:d0:42:34:de:a5 2>&1 \
+     --count 0 --interval-ms 200 --dst-mac <peer-mac> 2>&1 \
      | tee -a /mnt/huge_data/sparrowOS_logs/LpVice_pkgs/rx_tx_jumbo.log
 
 # ③ 另开一个标签页，确认收到 SUT 发的巨帧（0x88b5，payload "TJ9K?"）
@@ -102,7 +102,7 @@ sudo python3 tools/spdb_rx.py --iface enp0s31f6 2>&1 \
 | RX | `J got=5 len=9018/9018 lenbad=0 err=0`；`B` 64、`L` 1518 同时收到 |
 | RX 对账 | RMON `rx_packets` +31 == 描述符 31（先排空 settle backlog 后取基线） |
 | TX | 4/4 帧（1×60 + 3×9014），RMON `tx_packets` +4、`tx_errors` 0 |
-| 对端（人肉） | `spdb_rx.py` 收到 `src=30:d0:42:34:de:a5`：2×60 B + **6×9014 B**（两轮），payload `TJ9K0/1/2` |
+| 对端（人肉） | `spdb_rx.py` 收到 `src=<peer-mac>`：2×60 B + **6×9014 B**（两轮），payload `TJ9K0/1/2` |
 
 **机制结论**：
 

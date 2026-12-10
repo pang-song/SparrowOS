@@ -222,7 +222,7 @@ SUT 的 `hello` 是单播到 `spdb.tester.mac`，帧头 `src` 就是 SUT 自己�
 daemon 启动时做一次 `--check`：
 
 ```
-[spdbd] link=iface:enp0s31f6 mac=40:c2:ba:4c:cb:64 mtu=9000 carrier=up
+[spdbd] link=iface:enp0s31f6 mac=<real-mac> mtu=9000 carrier=up
 [spdbd] warn: mtu 1500 < 9000，>1514 B 的 log 帧会在本机被丢
 ```
 
@@ -583,8 +583,8 @@ spdb-status [--sock PATH] [--json]
 输出（人类可读，一行一项）：
 
 ```
-link      iface:enp0s31f6 mac=40:c2:ba:4c:cb:64 mtu=9000 carrier=up
-session   ready epoch=3 sut=30:d0:42:34:de:a5 idle_for_ms=4123
+link      iface:enp0s31f6 mac=<real-mac> mtu=9000 carrier=up
+session   ready epoch=3 sut=<peer-mac> idle_for_ms=4123
 counters  rx=812 tx=97 bad=0 wrong=0 busy=0 gaps=0 truncated=0
 queue     depth=0 running=-
 ```

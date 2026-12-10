@@ -48,7 +48,7 @@ kglog
 #    该看的 kglog 行：
 #      pch: sw_lcd ok (writes=19)
 #      pch: KABGTXD=…（本机恒 0，RAZ，已知）
-#    文本日志：`mac: RAR0=40:c2:ba:4c:cb:64 AV=1`
+#    文本日志：`mac: RAR0=<real-mac> AV=1`
 # ════════════════════════════════════════════════════════════════
 e1000e online
 e1000e status

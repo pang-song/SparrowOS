@@ -36,7 +36,7 @@
 # 脚本自己不会发 9K；需要在 LpVice 上同时打 9K 原始 L2 帧，覆盖三个窗口：
 #   scp real_mechain_test/scripts/raw_frame_tx.py LpViceAgent:/tmp/
 #   ssh LpViceAgent 'sudo -n python3 /tmp/raw_frame_tx.py \
-#       --iface enp3s0 --dst 40:c2:ba:4c:cb:64 \
+#       --iface enp3s0 --dst <real-mac> \
 #       --len 9000 --count 150000 --interval-ms 0.2'
 # 约 30 s、5k pps；在脚本启动后立刻开始即可（前几秒的 online 丢帧无所谓）。
 
