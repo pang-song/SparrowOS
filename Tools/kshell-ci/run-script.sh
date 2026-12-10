@@ -88,7 +88,12 @@ python3 "${K}/Tools/kshell-ci/initramfs_patch_bootcfg.py" \
     --set "kshell.script.finish=${FINISH}" >/dev/null || exit 2
 
 # ── 2) ESP 副本（human 映像只读）──
-cp "${VM_RESOURCES}/efi_partion.img" "$WORK/efi.script.img"
+# cp 失败必须硬停：静默留下截断的 efi.script.img 会让 OVMF 不输出、
+# 测试表现为「串口空文件 + QEMU 挂死」，看起来像内核挂起（2026-12-10 踩过）。
+cp "${VM_RESOURCES}/efi_partion.img" "$WORK/efi.script.img" || {
+    echo "[script] ESP 副本失败（检查 /tmp 空间）: $WORK/efi.script.img" >&2
+    exit 2
+}
 "$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
     "$WORK/initramfs.script.img" ::/initramfs.img >/dev/null || exit 2
 "$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
