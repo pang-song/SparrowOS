@@ -5,6 +5,7 @@
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。
 >
 > 配套：`Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（直接系统调用层 ABI）
+> 终止 / 信号骨架（exit_group / uthread_kill 的机制）：`Docs/SparrowOS_user_call/user_terminate_signal_draft.md`
 > FPU：`Docs/SparrowOS_user_call/fpu_xstate_storage_draft.md`（§5.3/§5.4）、`fpu_0_1_0_roadmap_draft.md`
 > TLS：`Docs/SparrowOS_user_call/tls_fs_gs_0_1_draft.md`
 > 版本：`Docs/SparrowOS_user_call/uabi_versioning_draft.md`
@@ -23,7 +24,7 @@
 | D2 | **0.1 世代** | FS/GS/FPU 均已解禁；`thread_ctx` **不含** FPU 字段，FPU 初态由内核负责（§4） |
 | D3 | **FPU 首次触碰 = 架构复位态** | 不是「memset 0」：`FNINIT` + `MXCSR=0x1F80` + XMM/AVX 清零，复用既有模板（§4） |
 | D4 | **exit(60) 先落地线程语义** | 只把**调用线程**置 zombie；退出码记在该线程；**最后一个线程退出**才宣布 `process` zombie（§7） |
-| D5 | **exit_group(231) 分阶段** | 信号系统落地前不做真「杀全组」；单线程仍等价 `exit`，多线程暂不承诺（§7.4） |
+| D5 | **exit_group(231) 走 terminate 骨架** | 单线程等价 `exit`；多线程向同组广播 terminate pending（机制见 `user_terminate_signal_draft.md`，§7.4）；完整 signal 仍属后续能力代 |
 | D6 | **调用号 0x1020** | class 1 SHADOW；不借废弃号、不用超大号（§2） |
 | D7 | **签名冻结** | `int sparrow_thread_spawn(const struct thread_ctx*, uint32_t flags)` 不变；只追加字段 |
 
@@ -266,7 +267,7 @@ struct process {
 
 | 阶段 | `exit(60)` | `exit_group(231)` | process zombie |
 |---|---|---|---|
-| **T1（本稿）** | 退**当前线程** | 单线程 = `exit`；多线程**暂不承诺真语义** | 最后一个线程退出时 |
+| **T1（本稿）** | 退**当前线程** | 单线程 = `exit`；多线程走 terminate 骨架广播（见 §7.4 / terminate 草案） | 最后一个线程退出时 |
 | **T2（信号系统）** | 不变 | 向同组所有线程投递终止请求，跨核生效 | 全组退出后 |
 | **T3** | 不变 | 完整 group 语义（含阻塞在不可中断点的线程） | 全组退出后 |
 
@@ -293,6 +294,13 @@ do_thread_exit(t, status):
   在 1:N 下会导致**一个线程退出就终结整个进程**；
 - T1 必须拆成 `do_thread_exit()` 与 `do_exit_group()` 两个入口，`do_exit` 仅作兼容包装。
 
+> **外部请求的退出（`exit_group` 广播 / `uthread_kill`）不直接调 `do_thread_exit`。**
+> 它们先置 pending，再由 victim 在受控交付点（回用户态前 / 阻塞唤醒后 /
+> `sched()` resume 重定向）自己调 `do_thread_exit` 完成结算。分层与落点见
+> `Docs/SparrowOS_user_call/user_terminate_signal_draft.md` §5–§6。
+> 特别注意：`sched()` 选任务处对 user 候选**不能**就地 `set_zombie`——
+> 会漏 `thread_count` / AS 引用结算。
+
 ### 7.3 process zombie 的判定
 
 - 唯一判据：`process->thread_count == 0`（原子递减）。
@@ -300,20 +308,25 @@ do_thread_exit(t, status):
 - 其余线程退出**不得**改 `process->state` / `process->exit_status`。
 - 竞态：两个线程同时退出 → 递减必须原子，只有一个能看到 0；另一个直接走线程回收。
 
-### 7.4 T1 的 `exit_group`（诚实的占位）
+### 7.4 T1 的 `exit_group`（机制见 terminate 草案）
 
-musl 的 `exit()` 最终走 `exit_group`。T1 阶段：
+musl 的 `exit()` 最终走 `exit_group`。真语义 = 向每个 sibling 投递「终止」pending，
+让阻塞在 `read`/`futex`/`nanosleep` 的线程也能被唤醒并退出——这正是信号骨架的
+一个特例（组定向 terminate），不能靠「调度器扫一圈置 dead」硬来（会在任意指令
+边界撕裂用户态）。
 
-- **单线程进程**：`exit_group == exit`，直接复用 `do_thread_exit`（当前 `14e9b17` 的行为
+本稿把该机制独立成
+`Docs/SparrowOS_user_call/user_terminate_signal_draft.md`（发送 / 权限 / 交付 /
+结算四层）。落地路径收敛为：
+
+- **单线程进程**：`exit_group == exit`，直接复用 `do_thread_exit`（当前 `14e9b17`
   在单线程下仍正确）；
-- **多线程进程**：T1 **不承诺**「杀掉其他线程」。`exit_group` 只退调用线程，并在内核日志
-  记一条 NOTICE；用户态多线程程序在 T1 不应依赖它。
-- **为什么要等信号系统**：真正 group 终止 = 向每个 sibling 投递「你该死」的异步事件，
-  让阻塞在 `read`/`futex`/`nanosleep` 的线程也能被唤醒并退出。这正是信号/异步
-  中断机制，不能靠「调度器扫一圈置 dead」硬来——那会在任意指令边界撕裂用户态。
+- **多线程进程**：`do_exit_group` 广播 `send_pending(TERMINATE)` 到 `p->threads`
+  （含唤醒），再走 `do_thread_exit`；组退出码单写点在广播时钉死（见 terminate
+  草案 §7.2，修正本文件 §7.2「最后者写」与「调用者写」的冲突）。
 
-> 因此 `exit_group` 的 ABI（nr/class/参数）现在可以冻结，但**真语义**留给 T2。
-> 单线程程序观察不到差异，所以这不是 ABI break。
+> 因此 `exit_group` 的真语义**不再笼统推迟到「信号系统全面落地之后」**，而是
+> 以 terminate 骨架先行落地；完整 signal（掩码 / handler / 排队）仍是后续能力代。
 
 ### 7.5 线程 join（`clear_child_tid`）
 
@@ -400,7 +413,7 @@ T3  futex / join 正式化（若 T1 未落）
 
 1. **线程集合结构**：侵入式链表 vs 固定上限数组（后者简单、可静态分配，但限制线程数）。
 2. **futex 是否随 T1 一起落**：决定 join 走 futex 还是轮询。
-3. **T1 的 `exit_group` 多线程行为**：只退调用线程（本稿建议）还是返回 `-ENOSYS`。
+3. **`exit_group` 多线程行为**：已定——走 terminate 骨架广播，不再「只退调用线程 / 返回 `-ENOSYS`」；实现分层见 `user_terminate_signal_draft.md`（抢占交付 A/B 与组退出码字段仍待拍板）。
 4. **线程退出码**：是否需要 per-thread `exit_status` 暴露给用户（join 返回值），
    还是只保留 `clear_child_tid` 的「已退出」信号。
 5. **`thread_count` 上限 / 资源配额**：内核栈默认大小（沿用现行还是按线程档位）。

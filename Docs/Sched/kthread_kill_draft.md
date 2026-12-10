@@ -137,6 +137,20 @@ bool kill_pending = false;
 
 这是**最优落点**，也是为什么机制不能塞进 `atomic_load_from`（见 §七）。
 
+### 5.3 本检查点是 kthread 专属，**不可平移到 uthread**（2026-12-10 补）
+
+本节两个自裁点的「命中后 `set_zombie()`」只对 kthread 成立：kthread 无进程结算、
+`release_kthread()` 兜底。**user 线程不能照搬**，否则会漏掉
+`--process->thread_count` / AS `put_ref` / `clear_child_tid`，导致 process
+永远变不了 zombie、AS 引用泄漏。
+
+- `sched()` 选任务前的检查（§5.2）对 **user 候选** 只能做「veto + 重定向」，
+  不能就地 `do_thread_exit`：`do_thread_exit()` 结尾 `next_task_with_routine()`
+  不返回，在提交帧里递归换栈会撕掉提交区（与 §七 同因）。
+- user 的交付与结算分层、四段式（发送 / 权限 / 交付 / 结算）与 resume 重定向，
+  见 `Docs/SparrowOS_user_call/user_terminate_signal_draft.md`。
+- 结论：本文的「观察模式」可复用；「`set_zombie` 动作」只属于 kthread。
+
 ---
 
 ## 六、诚实边界（v1 明确不做，写死防止误解）

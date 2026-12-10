@@ -1,0 +1,382 @@
+# 用户线程终止 / 信号骨架设计草案（发送 / 权限 / 交付 / 结算 四层）
+
+> 草案 — 2026-12-10
+> **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
+> 决策上下文在 git log；本文件只写「当前讨论到哪」。
+>
+> 关联：
+> - `Docs/Sched/kthread_kill_draft.md`（kthread 斩杀 v1：远程置位 + 调度点自裁）
+> - `Docs/SparrowOS_user_call/spawn_thread_process_draft.md`（线程创建 / exit 线程语义 / T1）
+> - `Docs/SparrowOS_user_call/user_process_exit_reap_draft.md`（exit / reap 资源边界）
+> - `Docs/SparrowOS_user_call/process_pcb_draft.md`（`process` / `u_ctx_t`）
+> - `Docs/SparrowOS_user_call/futex_0_1_draft.md`（join / 阻塞入口）
+> - `Docs/SparrowOS_user_call/libc_capability_0_1_draft.md`（能力模型方向）
+> - `Docs/LockDiscipline.md`（`task_lock` / `threads_lock` 锁序）
+>
+> 本文回答三个问题：
+> 1. 先做 `exit_group` 还是先做 `uthread_kill`；
+> 2. 子线程能否「弑父」；
+> 3. `exit_group` 与 `uthread_kill` 是不是独立的点。
+>
+> 结论：**机制同源、策略分层；先做 `exit_group`。** 本文把这套机制抽象成
+> 「发送 / 权限 / 交付 / 结算」四层，`kill` 与 `exit_group` 只是同一 pending
+> 骨架的两个授权特例——本质上就是 signal 系统的骨架。
+
+---
+
+## 0. 结论速览
+
+| # | 结论 | 说明 |
+|---|---|---|
+| C1 | `exit_group` 与 `uthread_kill` **机制同源，策略独立** | 都是「置 pending → 受控点交付 → 执行动作」，差别只在授权与范围 |
+| C2 | **先做 `exit_group`** | libc（musl `exit`→`exit_group`）真需要；授权退化为组资格，可先不拍权限策略就把机制做对 |
+| C3 | 「子退全组」不是弑父 | 组终止语义，必须允许；与「定向杀父线程」是两个问题 |
+| C4 | 定向 `uthread_kill` 授权用**能力/句柄**，不用 uid/parent | 父→子默认有、子→父默认无；同进程为 v1 硬外边界 |
+| C5 | 复用 kthread 的**观察模式**，不复用它的 **`set_zombie` 动作** | user 命中后必须走 `do_thread_exit` 全结算，不能裸 `set_zombie` |
+| C6 | 抢占不是交付点 | 恢复走 `sched()` 的 `atomic_load_from`→`iretq`，绕过 victim 自己的返回路径；需 resume 重定向 |
+| C7 | 发送层是**动词**：置位 + 唤醒 | 只置位叫不醒阻塞的兄弟（`kthread_kill_draft.md` §六.1） |
+
+---
+
+## 1. 定位：这就是 signal 骨架
+
+内核里「一个执行实体让另一个执行实体退出」只有两条路：
+
+1. **自我了断**（`exit` / `kthread_exit` / fault kill）——已有；
+2. **外部请求 + victim 自裁**——本文。
+
+第 2 条的最小形态已经在内核侧验证过（`Docs/Sched/kthread_kill_draft.md`）：远程
+只置 `kill_pending`，**绝不远程 `set_zombie`**。用户侧完全同构，只是多了三样：
+
+- **权限**（用户实体之间、用户与内核之间谁杀谁）；
+- **结算**（user 线程退出要 `--thread_count` / AS `put_ref` / `clear_child_tid`）；
+- **交付路径**（user 线程有「回用户态」这条 kthread 没有的路，且抢占会绕过它）。
+
+把这三样从「置位」里剥出来，就得到与 Unix signal 同构的三段式：
+**pending 置位 / 受控点交付 / 权限判定**。`kill` 只是「default action = terminate」
+的那一个 pending；`exit_group` 是「组定向的 terminate」。
+
+> 顺着这个抽象长，将来加真信号（掩码、排队、handler）不用重盖地基；但本稿
+> **不承诺 POSIX 信号语义**，只借它的分层。
+
+---
+
+## 2. 四层模型
+
+```
+L1 发送层   send_pending(target, kind, status) [+ wake if blocked]
+             ↑ 只置位 + 唤醒；绝不改 target 的调度状态
+L2 权限层   allowed(sender, target, kind)   ← 只在 L1 调用前判一次
+L3 交付层   在受控点观察 pending（观察 ≠ 结算）
+L4 结算层   命中后执行动作：terminate → do_thread_exit（user） / set_zombie（kthread）
+```
+
+| 层 | 谁负责 | 关键约束 |
+|---|---|---|
+| L1 发送 | killer / exit_group 调用者 | 幂等；持 `target->task_lock` 置位；阻塞时连带唤醒 |
+| L2 权限 | 发送前谓词 | **send-time only**，交付阶段绝不复查 |
+| L3 交付 | victim 自己的核 / 调度器 | 只在「安全点」观察；提交帧里只 veto，不结算 |
+| L4 结算 | victim | user 走 `do_thread_exit`；kthread 走 `set_zombie` |
+
+> 原「发送层 / 自我执行层 / 权限层」三层里，「自我执行」把 **L3 观察** 与
+> **L4 动作** 揉在一起——kthread 恰好能揉（`set_zombie` 就够），user 不能。
+> 本稿把它拆开，是因为 user 的 L4 必须做全套结算。
+
+---
+
+## 3. L1 发送层
+
+### 3.1 pending 携带「为什么」
+
+不能只存一个 bit。至少：
+
+```cpp
+// 放 task（跟 kill_pending 同址；见 kthread_kill_draft.md §三）
+uint32_t pending_signals = 0;      // 位图；v1 只开 SIGNAL_TERMINATE 一位
+uint64_t pending_status  = 0;      // 退出码 / 信号号语义由 kind 定
+uint8_t  pending_kind    = 0;      // termination_kind_t（exited / killed / ...）
+```
+
+- 结构上留**位图**，v1 只用一位 `TERMINATE`。
+- 但 `status` / `kind` 必须同行，否则 `exit_group` 的组退出码、`128+sig`
+  口径没处放（见 §7 / §8）。
+- `kill_pending`（kthread v1）可视为本骨架在 **kernel 目标**上的特化：
+  `SIGNAL_TERMINATE` 位 + `kind=killed`。二者应合并到同一字段，不并存两套。
+
+### 3.2 发送是「置位 + 唤醒」
+
+```
+send_pending(target, kind, status):
+  1) 持 target->task_lock:
+       if target 已 zombie / dead / 正在退出 → no-op（幂等）
+       target->pending_signals |= bit(kind)
+       target->pending_status   = status
+       target->pending_kind     = kind
+  2) 若 target 阻塞在「该 kind 可打断」的等待上：
+       从等待队列 / 定时器摘除并置 ready（wake）
+  3) 绝不在此改 target 的 running/zombie
+```
+
+第 2 步不可省。`kthread_kill_draft.md` §六.1 的结论是「置位叫不醒永久阻塞者」，
+那是 **kernel v1 的已知边界**；但 `exit_group` 若要有用，必须至少能打断
+`nanosleep` / `futex_wait` / ring-full `write` 这三条可打断等待。仍到不了的点
+（`cli` 自旋 / 不可中断）照旧记为诚实的边界。
+
+> 发送层负责「让 victim 有机会到达交付点」，不负责让它立即死。
+
+---
+
+## 4. L2 权限层
+
+### 4.1 成对谓词，send-time only
+
+```
+allowed(sender, target, kind) :=
+     target != nullptr
+  && target != sender
+  && target->task_class != unset          // unset（idle 等）永不可杀
+  && class_policy(sender->task_class, target->task_class)
+  && scope_policy(sender, target, kind)
+```
+
+| sender → target | v1 |
+|---|---|
+| kernel → kernel | ✅（沿用 `kthread_kill_draft.md` §四.1） |
+| user → user（同进程） | ✅（`exit_group` / 定向 kill） |
+| user → user（跨进程） | ❌（无进程表 / `wait4`，暂不开） |
+| **user → kernel** | ❌（`uthread` 不能杀 `kthread`） |
+| kernel → user | 仅内核收尸 / 监督场景，另议（不随本稿开） |
+
+**交付阶段绝不复查权限。** 同一 pending 在不同交付点若行为不同就是 bug。
+
+### 4.2 `exit_group` 的授权退化为「组资格」
+
+- `exit_group` 的授权不是「能力」，而是 **`sender->proc == target->proc`**。
+- 它走同一个 `send_pending`，只是 `scope_policy` 换成「同 tgid 全体」。
+- 因此组广播**绕过逐目标能力判定**，但仍**硬限组内**——它无法碰别的进程，
+  也无法碰 `kthread`。
+
+### 4.3 定向 `kill` 的授权
+
+- 用**能力 / 句柄**，不用 uid / parent 关系。
+- spawn 者默认拿到子线程的 kill 句柄 → **父杀子默认可以**；
+- **子杀父默认不行**，除非父显式把句柄交给子；
+- v1 以「同进程」为硬外边界，句柄表等进程表落地再补。
+- **禁止裸 tid 当权限**：否则猜 tid 就能杀别人。
+
+> 「父子」在这里从**权限轴**降级为**默认句柄分配**。这不是 Unix 的
+> same-uid-kill-any 模型（SparrowOS 没有 uid，也没有 fork 的父子进程概念）。
+
+---
+
+## 5. L3 交付层
+
+### 5.1 交付点枚举
+
+| 交付点 | victim 处于 | 能否结算（L4） |
+|---|---|---|
+| syscall 返回前（`atomic_load` 调用之前） | 自己内核栈 | ✅ `do_thread_exit` |
+| fault 返回前（`ummu_fault_terminal` / `exceptions_handler` 的 atomic_load 前） | 自己内核栈 | ✅ |
+| 阻塞原语唤醒后（`next_task_with_routine` 返回处） | 自己内核栈 | ✅（对应 kthread §5.1，模式可复用） |
+| `sched()` 选到 user 候选、`set_running()` 之前 | 提交帧 | ❌ 只能 veto + **resume 重定向**（§6） |
+| `int 227` asm 入口临界区 | IF=0、用户帧未存全 | ❌ 只做「是否走 trampoline」的分派决定 |
+
+### 5.2 不要只放 `int 227`
+
+`int 227` 只是「syscall 返回」的一条路径。真正要共享的是：
+
+```cpp
+// 所有「即将回用户态」的调用点统一走它；返回 = 已处理并切走（不返回），
+// 或无需处理（继续 atomic_load）。
+void user_deliver_pending(task* t);
+```
+
+- `user_syscall_shadow_main` / `user_syscall_shadow_try` / `ummu_fault_terminal` /
+  `exceptions_handler` 的 `atomic_load()` 之前都插同一个 helper；
+- asm 入口只负责把用户帧存全，不塞业务。
+
+### 5.3 交付即结算（user）
+
+命中 `TERMINATE` 时：
+
+```
+user_deliver_pending(t):
+  if (t->pending_signals & SIGNAL_TERMINATE):
+      status = t->pending_status;
+      do_thread_exit(t, t->uctx->proc, /*frame=*/nullptr, status);   // 不返回
+  else:
+      return;   // 其余 pending 类型留给未来信号系统
+```
+
+`do_thread_exit` 已经做：写退出码 / `clear_child_tid` / `set_zombie` /
+`thread_count` 递减 / AS `put_ref` / 切走。**user 不做裸 `set_zombie`。**
+
+---
+
+## 6. L4 结算层 + 抢占 resume 重定向
+
+### 6.1 为什么 `sched()` 提交区不能直接结算 user
+
+`do_thread_exit()` 结尾调 `next_task_with_routine()`（不返回）。而
+`sched()` 在 `atomic_load_from(&area->frame)`（`per_processor_scheduler.cpp:583`）
+之前的提交区里若调用它，等于在提交帧里递归换栈——和 `kthread_kill_draft.md`
+§七 说「`atomic_load_from` 不能当自裁点」是同一个理由。
+
+### 6.2 关键事实：抢占不是交付点
+
+- 时钟抢占 → `set_ready` → 切走。**切走那一刻没机会结算。**
+- 恢复走 `sched()` 的 `atomic_load_from` 直接 `iretq` 回用户态，**绕过 victim
+  自己内核栈上的 C 返回路径**。
+- 所以「被重新加载 / 返回时看位图」在**纯用户自旋线程**身上没有 C 代码可跑。
+
+### 6.3 方案 A（推荐）：resume 重定向到 terminate trampoline
+
+`sched()` 选到 user 候选后、`set_running()` 之前，若 `pending & TERMINATE` 命中：
+
+```
+① 不按原 choose iretq 回用户态；
+② 把该 task 的恢复向量改到 priv_stack 上的 terminate trampoline
+   （照 user_syscall_shadow_entry.asm 的既有模板：choose=priv、
+     iret.rsp = priv_stack 顶、cs/ss = 内核段）；
+③ trampoline 入参 = (task*, status)，在自己的内核栈上调 do_thread_exit()；
+④ do_thread_exit 结算后 next_task_with_routine() 换碟。
+```
+
+- 好处：抢占路径也能安全结算，且不在提交帧里递归；
+- 代价：多一条 asm trampoline + 在 `sched()` 选任务处多一次 pending 判定；
+- 约束：trampoline 只做「进入 `do_thread_exit`」这一件事，不碰提交区字段。
+
+### 6.4 方案 B（简化备选）：只在自己内核栈的点交付
+
+不做重定向，只在 §5.1 前三个 ✅ 点交付。纯自旋用户线程要等它下一次
+syscall / fault 才死。`exit_group` 若对自旋兄弟不能及时生效，需要方案 A。
+
+> 本稿推荐 A；B 作为「先让 nanosleep/futex/write 场景跑通」的最小实现。
+
+---
+
+## 7. `exit_group` 的具体语义
+
+### 7.1 广播流程
+
+```
+do_exit_group(t, p, frame, status):
+  1) allowed?  trivially true（同组）
+  2) 持 threads_lock + 每目标 task_lock: 遍历 p->threads，
+       对每个 sibling（含 leader，排除自己）send_pending(kind=exited,
+       status=status)；阻塞者按 §3.2 唤醒
+  3) 设 group 退出码（见 §7.2）
+  4) 自己走 do_thread_exit(t, p, frame, status)  // 与兄弟同一结算路径
+```
+
+### 7.2 组退出码的单写点（与现有实现的冲突，须修正）
+
+**现状冲突**：`do_thread_exit` 当前是「最后一个线程用自己的 `status` 写
+`p->exit_status`」（`src/user/syscall.cpp:993-998`）。`exit_group` 下兄弟线程的
+`status` 不一致，最后死的那个兄弟会把组退出码改掉。
+
+**建议**：`exit_group` 在广播时先在 `threads_lock` 下钉死组退出码：
+
+```
+p->exit_status           = caller_status;
+p->termination.kind      = exited;
+p->group_exit_locked     = true;          // 新字段（命名待定）
+```
+
+随后 `do_thread_exit` 的 last-writer 分支改为：
+
+```
+if (rem == 0) {
+    if (!p->group_exit_locked) {           // 普通逐个 exit：仍用最后者
+        p->exit_status      = status;
+        p->termination.kind = exited;
+    }
+    p->zombie = true;
+}
+```
+
+- 语义对齐 `spawn_thread_process_draft.md` §7.2「exit_group 由调用者写入」；
+- 单线程 `exit_group == exit` 时行为不变。
+
+### 7.3 与 `exit` 的边界
+
+- 单个 `exit(60)`：只置自己，不改 `p->exit_status`（除非自己是最后一个）；
+- `exit_group(231)`：广播 + 组退出码单写点；
+- 两者共用 `do_thread_exit` 结算，`do_exit` 仍作兼容包装。
+
+---
+
+## 8. `uthread_kill` v1 定义（terminate，不是 cancel）
+
+- **v1 = terminate**：victim 直接死，不承诺 cleanup handler / TLS 析构 /
+  cancel point / 可捕获。文档与 ABI 都写清。
+- 授权见 §4.3（能力句柄 + 同进程）。
+- 结算：命中后走 `do_thread_exit`；`termination.kind = killed`（`termination_kind_t`
+  增一档），`exit_status = 128 + 信号号` 口径**待拍板**（`kthread_kill_draft.md`
+  §十.3 把这项留到 uthread 时再谈，现在到了）。
+- 是否给用户态暴露 `uthread_kill` 调用号、冻结时机 → §12 待拍板。
+
+---
+
+## 9. 与现有代码的差异清单（落地必改）
+
+| # | 现状 | 本稿要求 |
+|---|---|---|
+| 1 | `request_kill` 谓词写死 kernel/kernel（`kthread_interfaces.cpp:875-876`） | 拆成核心 `send_pending` + 策略包装；`request_kill` 保留为 kernel 版；`user` 走组 / 能力谓词 |
+| 2 | `sched()` 选 user 候选命中后裸 `set_zombie()`（`per_processor_scheduler.cpp:487`） | **对 user 是雷**：漏 `thread_count--` / AS `put_ref`。改为 veto + resume 重定向（§6.3），或只对 kthread 走此路 |
+| 3 | `do_thread_exit` 最后者写 `p->exit_status` | 加 `group_exit_locked` 分支（§7.2） |
+| 4 | `do_exit_group` 只退调用线程 + NOTICE（`syscall.cpp:1033`） | 广播 + 组退出码单写点（§7） |
+| 5 | 用户阻塞入口无 pending 检查 | `nanosleep` / `futex_wait` / ring-full `write` 入队前 + 唤醒后各查一次 |
+| 6 | `kill_pending` bool 与未来位图两套 | 合并为 `pending_signals` 位图 + `pending_status/kind`（§3.1） |
+| 7 | `atomic_load` 各调用点分散 | 统一收口到 `user_deliver_pending(t)`（§5.2） |
+
+---
+
+## 10. commit 切片（拆改分离）
+
+```
+c1 纯重构：kill_pending → 通用 pending（位图 + status/kind）；
+           request_kill 拆成 send_pending + 策略包装；抽出 pending_hit(t)。行为不变。
+c2 机制  ：user 阻塞入口（nanosleep / ring-full write，futex 落地后补）加 pending 检查 +
+           唤醒；用户回用户态路径接入 user_deliver_pending()。
+c3 功能  ：exit_group 广播 + 唤醒 + 组退出码单写点；验收多线程含阻塞兄弟。
+c4 功能  ：resume 重定向 trampoline（§6.3），使自旋兄弟也能及时交付。
+c5 功能  ：uthread_kill + 能力谓词 + termination_kind::killed + 128+sig 口径。
+```
+
+- c1 是纯重构，单独 commit（§7.2 拆改分离）；
+- c3 之前若只有方案 B，自旋兄弟延迟退出属已知边界，commit message 写明；
+- c5 依赖 §12 的权限/ABI 拍板，可最后做。
+
+---
+
+## 11. 验收判据
+
+1. **exit_group 有阻塞兄弟**：线程 A `nanosleep(长)`，线程 B `exit_group` →
+   A 被唤醒并退出、B 退出、`process->zombie` 成立、退出码 = B 的 status。
+2. **exit_group 有自旋兄弟**（仅方案 A 必过）：线程 A 纯自旋（无 syscall），
+   B `exit_group` → A 在有限时间内被 resume 重定向结算。
+3. **单线程 exit_group == exit**：行为与 `exit` 一致（退出码、reap）。
+4. **exit 不退全组**：A `exit`，B 继续跑；process 不变 zombie。
+5. **权限**：user → kernel 置 pending 被拒；跨进程定向 kill 被拒。
+6. **幂等**：对已 zombie 的目标 `send_pending` 是 no-op，不 panic。
+7. **无泄漏**：任一交付路径后 `thread_count` 递减正确、AS refcount 归零才析构
+   （KVM 双核压测）。
+8. **锁序**：`threads_lock` / `task_lock` 无 ABBA；登记 `Docs/LockDiscipline.md`。
+
+---
+
+## 12. 待设计方拍板
+
+1. **抢占交付方案 A / B**：本稿推荐 A（resume 重定向）；B 是最小实现。
+2. **pending 字段形态**：位图 + `status/kind` 是否合并 `kill_pending`，还是
+   并存到信号系统正式化时再合。
+3. **`uthread_kill` 是否给用户态开调用号**、何时冻结；v1 只做内核内部 terminate 也可。
+4. **`termination_kind_t::killed` 的 `exit_status` 口径**：`128 + 信号号` 还是独立编码。
+5. **能力句柄的落地时点**：v1 用「同进程」兜底，句柄表随进程表 / `wait4` 一起做？
+6. **组退出码字段命名**：`group_exit_locked` 与 `termination` 的关系。
+7. **`exit_group` 是否同步唤醒「不可打断阻塞」**：仍按已知边界（不承诺）？
+
+---
+
+*本文件为 draft，拍板前随时可覆盖；历史与决策理由以 git commit 为准。*
