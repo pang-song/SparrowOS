@@ -380,8 +380,9 @@ if (rem == 0) {
   普通 `exit` 路径恒 false。
 
 **兄弟线程的线程码**：`kind=killed`，`status = 128 + TERMINATE_CODE`。
-`TERMINATE_CODE` 是「组终止」的内部伪信号号（具体值**待定**，建议与用户信号
-段分开，避免和真信号混淆）。该码只进各自 `uctx`，不进 `p->exit_status`。
+`TERMINATE_CODE = 65`（已定 2026-12-10）。65 在 Linux 信号表中是**空闲号**
+（标准 1–31、实时 34–64 均已占满，65 未被使用），因此不会与真信号号混淆；
+它只作「组终止」的内部伪信号号，只进各自 `uctx`，不进 `p->exit_status`。
 
 - 语义对齐 `spawn_thread_process_draft.md` §7.2「exit_group 由调用者写入」；
 - 单线程 `exit_group == exit` 时行为不变（`rem==0` 但 `group_exit_locked` 已真，
@@ -488,21 +489,23 @@ v1 **不承诺**能立即杀掉卡在不可打断阻塞（如 `cli` 自旋、不
 ## 10. commit 切片（拆改分离）
 
 ```
-c1 纯重构：kill_pending → 通用 pending（位图 + status/kind）；
-           request_kill 拆成 send_pending + 策略包装；抽出 pending_hit(t)。行为不变。
+c1 纯重构：kill_pending 并入通用 pending（位图 + status/kind，含 kthread 的
+           kill_pending）；request_kill 拆成 send_pending + 策略包装；
+           抽出 pending_hit(t)。行为不变。
 c2 机制  ：user 阻塞入口（nanosleep / ring-full write，futex 落地后补）加 pending 检查 +
            唤醒；用户回用户态路径接入 user_deliver_pending()。
-c3 功能  ：exit_group（class 1 SHADOW）+ 发起者选举 + 进程码单写 + 广播 + 唤醒；
-           验收多线程含阻塞兄弟（默认异步不等）。
+c3 功能  ：exit_group（class 1 SHADOW）+ 发起者选举 + 进程码单写 + 广播 + 唤醒
+           + kill_waiter opt-in「等目标死」；验收多线程含阻塞兄弟。
 c4 功能  ：resume 重定向 trampoline（§6.3），使自旋兄弟也能及时交付。
-c5 可选  ：kill_waiter 的 opt-in「等目标死」路径（§7.4）；v1 默认路径不依赖它。
-c6 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 128+sig；
+c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 128+sig；
            **不开用户调用号**，排在 exit_group 稳定之后。
 ```
 
-- c1 是纯重构，单独 commit（§7.2 拆改分离）；
-- c3 之前若只有方案 B，自旋兄弟延迟退出属已知边界，commit message 写明；
-- c5/c6 均非 exit_group 主链路的阻塞项。
+- c1 是纯重构，单独 commit（§7.2 拆改分离）；kthread 的 `kill_pending` 在此
+  一并并入 `pending_signals`（已定）。
+- c3 的 opt-in 等待路径与广播同批落地（已定）：`kill_waiter` 字段及其使用
+  同在 c3 引入，便于一眼看出 opt-in 路径（不进 c1 的纯重构）。
+- c5 非 exit_group 主链路的阻塞项。
 
 ---
 
@@ -523,7 +526,7 @@ c6 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 1
 9. **双发起不死锁**：A、B 同时 `exit_group` → 一个当发起者、一个当 victim；
    无「互设 kill_waiter 互相等」，进程最终 `zombie`。
 10. **进程码不被最后兄弟篡改**：兄弟线程后死也不改 `p->exit_status`（group 闸）。
-11. **kill_waiter（若 c5 落地）**：killer 登记后被 victim 死亡唤醒；唤醒在
+11. **kill_waiter（随 c3 落地）**：killer 登记后被 victim 死亡唤醒；唤醒在
     锁外；对已死目标登记安全（幂等）。
 
 ---
@@ -542,16 +545,15 @@ c6 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 1
 | 6 | 退出码归属 | 线程码各写各的 `uctx`（`killed=128+TERMINATE_CODE`）；进程码由**发起者**单写（§7.2） |
 | 7 | 不可打断阻塞 | **不承诺立即杀**；只保证「醒来后发现已死」；立即杀单列一版（§7.5） |
 
-### 12.2 剩余待定
+### 12.2 补充已定（2026-12-10，原「剩余待定」三项已关闭）
 
-1. **`TERMINATE_CODE` 的具体值**（组终止伪信号号）：建议与用户信号号段分开，
-   避免和真信号混淆（§7.2）。
-2. **`kill_pending` 合并时点**：存储已定 A；现在就把 `kill_pending` 并进
-   `pending_signals`，还是并存到信号系统正式化时再合（§3.1 建议 c1 一并合并，
-   因为 c1 本来就要动这块，低风险）。
-3. **`kill_waiter` 的 opt-in 路径是否随 c3 一起落**（还是等 c5）：不影响
-   `exit_group` 主链路。
+| # | 项 | 结论 |
+|---|---|---|
+| 1 | `TERMINATE_CODE` | **65**（Linux 未占用：标准 1–31、实时 34–64，65 空闲），见 §7.2 |
+| 2 | `kill_pending` 合并时点 | **现在合并**：c1 把 kthread 的 `kill_pending` 并入 `pending_signals` |
+| 3 | `kill_waiter` opt-in 路径 | **随 c3 一起落**：与广播同批，便于一眼看出 opt-in 路径 |
 
+至此本轮 `exit_group` 的拍板项全部关闭，无剩余待定。
 ---
 
 *本文件为 draft，拍板前随时可覆盖；历史与决策理由以 git commit 为准。*
