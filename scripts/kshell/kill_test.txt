@@ -1,0 +1,5 @@
+# kill_test —— kthread 斩杀 v1 验收（Docs/Sched/kthread_kill_draft.md §8.4）
+# 判绿：串口 ##KILL_TEST_DONE## status=OK，且 ##SCRIPT_DONE## status=OK failed=0
+# spin 场景预期 KILL_OK（时钟抢占→sched 检查点 B→自裁）
+sleep 50000
+kill_test spin 300000

@@ -16,7 +16,8 @@
 #include "Scheduler/task_pool.h"
 #include "Scheduler/sched_handoff.h"
 #include "Scheduler/each_cpu_sched_cmplx.h"    // 收归跳 1：每核结构体 / each_cpu_at
-#include "Scheduler/kthread_abi.h"        // creat_kthread / kthread_sleep_hres / zombie_observe
+#include "Scheduler/kthread_abi.h"        // creat_kthread / kthread_sleep_hres / zombie_observe / request_kill
+#include "util/OS_utils.h"                // strncmp_in_kernel（kill_test 场景名比较）
 #include "arch/x86_64/cpuid_intel.h"      // fast_get_processor_id
 #include "arch/x86_64/mem_init.h"         // logical_processor_count
 #include "log/vprintkv2.h"                // klog::format_to（线程名）
@@ -51,6 +52,14 @@ const char* ctx_name(uint8_t c)
 const char* task_name_or(const char* name)
 {
     return (name != nullptr && name[0] != '\0') ? name : "(unnamed)";
+}
+
+// 羔羊：IF=1 纯自旋。不持锁、不阻塞、不打印。IF=1 是默认
+// （INIT_DEFAULT_RFLAGS=0x202），时钟抢占才能把它送进 sched() 的检查点 B。
+static void* kill_test_spin_victim(void*, void*, void*, void*, void*)
+{
+    for (;;) asm volatile("pause" ::: "memory");
+    return nullptr;
 }
 
 } // namespace
@@ -337,6 +346,135 @@ KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
     return user_uexec_run(path, timeout_us, out);
 }
 
+// ── kill_test —— kthread 斩杀 v1 自足验收 ─────────────────────
+//
+// Docs/Sched/kthread_kill_draft.md §8.4：一条命令、零反馈、硬判据。
+// 流程：spawn victim → arm 期睡眠（让 IF=1 自旋真跑起来）→ request_kill 置
+// kill_pending → 轮询 zombie_observe → release_kthread → ##KILL_TEST_DONE##。
+// spin 场景验证 §5.2（sched() 选到候选、set_running 之前的检查点）：
+// 时钟抢占 → set_ready 入队 → sched() 选中 → 命中 kill_pending → 自裁。
+// 用法：kill_test spin <arm_us> [poll_us=2000]
+KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
+{
+    const char* usage = "usage: kill_test spin <arm_us> [poll_us]\n";
+    if (line == nullptr || line->token_count < 3) {
+        out.print(klog::level::ERROR, usage);
+        return sched_cmd_fail();
+    }
+
+    const token_t& scene = line->tokens[1];
+    const bool is_spin = scene.len == 4 &&
+                         strncmp_in_kernel(scene.str, "spin", 4) == 0;
+    if (!is_spin) {
+        out.print(klog::level::ERROR, usage);
+        return sched_cmd_fail();
+    }
+
+    uint64_t arm_us = 0;
+    if (!token_to_uint64(line->tokens[2], &arm_us)) {
+        out.print(klog::level::ERROR, usage);
+        return sched_cmd_fail();
+    }
+
+    uint64_t poll_us = 2000;
+    if (line->token_count >= 4) {
+        if (!token_to_uint64(line->tokens[3], &poll_us) || poll_us == 0) {
+            poll_us = 2000;
+        }
+    }
+
+    kthread_creating_package pkg{};
+    pkg.func_raw   = (uint64_t)kill_test_spin_victim;
+    pkg.launch_pid = fast_get_processor_id();
+    pkg.name       = "kill_test_victim";
+    pkg.affinity   = 0;
+    KURD_t k{};
+    const uint64_t tid = creat_kthread(&pkg, &k);
+    if (tid == INVALID_TID || error_kurd(k)) {
+        out.print(klog::level::ERROR,
+                  "kill_test: spawn failed raw=0x%llx\n",
+                  (unsigned long long)kurd_get_raw(k));
+        return sched_cmd_fail();
+    }
+    out.print(klog::level::NOTICE, "##KILL_TEST_SPAWNED## tid=%llu\n",
+              (unsigned long long)tid);
+
+    // arm 期：kshell 自己睡下去，给 victim 一个真正跑起来的时间窗。
+    if (arm_us) kthread_sleep_hres(arm_us);
+
+    KURD_t tk{};
+    task* target = task_pool::get_by_tid(tid, tk);
+    if (target == nullptr) {
+        out.print(klog::level::ERROR,
+                  "kill_test: get_by_tid(%llu) failed raw=0x%llx\n",
+                  (unsigned long long)tid,
+                  (unsigned long long)kurd_get_raw(tk));
+        return sched_cmd_fail();
+    }
+    if (!request_kill(target)) {
+        out.print(klog::level::ERROR,
+                  "kill_test: request_kill rejected tid=%llu (not kernel/self)\n",
+                  (unsigned long long)tid);
+        return sched_cmd_fail();
+    }
+
+    // 轮询只认 zr，绝不读 zombie_observe 的返回值（zombie 时那是 exit code）。
+    constexpr uint64_t TIMEOUT_US = 2000000;  // 2 s
+    const uint64_t t0 = ktime::get_microsecond_stamp();
+    zombie_observe_results_t zr = ZOMBIE_ALIVE;
+    bool dead = false;
+    for (;;) {
+        (void)zombie_observe(tid, &zr);
+        if (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND) {
+            dead = true;
+            break;
+        }
+        if (ktime::get_microsecond_stamp() - t0 >= TIMEOUT_US) break;
+        kthread_sleep_hres(poll_us);
+    }
+    const uint64_t after_us = ktime::get_microsecond_stamp() - t0;
+
+    if (!dead) {
+        out.print(klog::level::ERROR,
+                  "KILL_TIMEOUT tid=%llu after_us=%llu\n",
+                  (unsigned long long)tid, (unsigned long long)after_us);
+        out.print(klog::level::ERROR,
+                  "##KILL_TEST_DONE## status=TIMEOUT tid=%llu after_us=%llu\n",
+                  (unsigned long long)tid, (unsigned long long)after_us);
+        return sched_cmd_fail();
+    }
+
+    // 回收：victim 可能仍登记在某核 running 里，release_kthread 返回
+    // TASK_STILL_ON_CPU 时有界重试（最多 ~50 次 × 2 ms）。
+    bool released = false;
+    KURD_t rk{};
+    for (uint32_t attempt = 0; attempt < 50; ++attempt) {
+        rk = raw_analyze(release_kthread(tid));
+        if (!error_kurd(rk)) {
+            released = true;
+            break;
+        }
+        if (rk.reason != Scheduler::KTHREADS_EVENTS::release_kthread_results::
+                             FAIL_REASONS::TASK_STILL_ON_CPU) {
+            break;
+        }
+        kthread_sleep_hres(2000);
+    }
+    if (!released) {
+        out.print(klog::level::WARNING,
+                  "kill_test: release_kthread(tid=%llu) not complete raw=0x%llx\n",
+                  (unsigned long long)tid,
+                  (unsigned long long)kurd_get_raw(rk));
+    }
+
+    out.print(klog::level::INFO, "KILL_OK tid=%llu after_us=%llu\n",
+              (unsigned long long)tid, (unsigned long long)after_us);
+    out.print(klog::level::INFO,
+              "##KILL_TEST_DONE## status=OK tid=%llu after_us=%llu\n",
+              (unsigned long long)tid, (unsigned long long)after_us);
+    return KURD_t{};
+}
+
 // ── 注册 ──────────────────────────────────────────────────────
 static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
     {"ps", "List tasks: tid / state / cpu / ctx / name",
@@ -351,6 +489,8 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
     {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <timeout_us>",
         cmd_uexec, command_risk_level_t::WARNING, false},
+    {"kill_test", "Kill a self-spun kthread (self-contained): kill_test spin <arm_us> [poll_us]",
+        cmd_kill_test, command_risk_level_t::WARNING, false},
 };
 
 static constexpr size_t SCHED_V2_CMD_COUNT =
