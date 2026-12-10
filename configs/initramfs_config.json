@@ -335,6 +335,34 @@
     {
       "dest_path": "/scripts/kill_test_if0.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/kill_test_if0.txt"
+    },
+    {
+      "dest_path": "/tests/ufutex_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufutex_smoke"
+    },
+    {
+      "dest_path": "/tests/upc_futex",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex"
+    },
+    {
+      "dest_path": "/scripts/futex_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/futex_pc.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_pc.txt"
+    },
+    {
+      "dest_path": "/scripts/futex_pc_x5.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_pc_x5.txt"
+    },
+    {
+      "dest_path": "/tests/upc_futex_ms",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex_ms"
+    },
+    {
+      "dest_path": "/scripts/futex_pc_ms.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_pc_ms.txt"
     }
   ]
 }

@@ -1,0 +1,13 @@
+# futex_smoke.txt —— futex 0.1 WAIT/WAKE 原语冒烟（TCG/KVM 可跑）
+#
+# 被测程序 /tests/ufutex_smoke（userland/0.1/apps/ufutex_smoke）：
+#   · 顺序跑 7 个场景（场景 6 的 exit_group 放最后）；
+#   · 判绿：FS_CASE 1..5 PASS + FS_CASE 7 PASS + FS_CASE 6 PASS + FS_PASS，
+#     且进程 exit=7（场景 6 的预期终态）。
+#
+# 注意：场景 6 用 user_exit_group(7) 结束进程，所以程序的正常退出码是 7，
+# 不是 0；uexec 只保证跑完，退出码判据由宿主侧断言补看。
+#
+# 程序自报失败码：exit=3 = mmap/spawn 失败；exit=5 = 场景断言失败。
+#
+uexec /tests/ufutex_smoke 5000000

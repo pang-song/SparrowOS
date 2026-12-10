@@ -1,0 +1,19 @@
+# futex_pc_x5.txt —— T4：upc_futex 重复 5 次 + FPA/HEAP 账本
+#
+# 目的：区分「每趟 uexec 泄漏」与「首趟 HCB/每核堆一次性撑大」。
+# 判据（宿主侧）：
+#   · 5 次 uexec 都 PC_PASS；
+#   · FPA free 前两趟允许一次性下降，第 3 趟起持平（对照 uthreads_smoke_mem）；
+#   · HEAP used 每趟回落到基线；page-table pages live 持平。
+#
+meminfo
+uexec /tests/upc_futex 8000000
+meminfo
+uexec /tests/upc_futex 8000000
+meminfo
+uexec /tests/upc_futex 8000000
+meminfo
+uexec /tests/upc_futex 8000000
+meminfo
+uexec /tests/upc_futex 8000000
+meminfo

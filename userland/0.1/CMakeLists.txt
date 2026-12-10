@@ -64,7 +64,8 @@ target_include_directories(ul_${GEN_TAG}_flags INTERFACE
 add_library(ul_${GEN_TAG}_runtime OBJECT
     ${UL_00_DIR}/runtime/runtime.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/futex.cpp)
 target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 
 # 产物固定落 <gen>/build/（与 0.0 同构）。
@@ -181,3 +182,16 @@ ul01_app(u4_exitgroup apps/u4_exitgroup/main.cpp)
 ul01_app(u4_fault apps/u4_fault/main.cpp)
 ul01_app(u4_pfault apps/u4_pfault/main.cpp)
 ul01_app(u4_ummukill apps/u4_ummukill/main.cpp)
+
+# futex 0.1（Docs/SparrowOS_user_call/futex_0_1_draft.md +
+# futex_pc_acceptance_draft.md）：
+#   ufutex_smoke —— WAIT/WAKE 原语级 7 场景冒烟（含 clear_child_tid join）；
+#   upc_futex    —— 1 进程 2 线程 + 用户态 futex 信号量的生产者/消费者验收。
+# 内核侧 futex 未落地时调用返回 -ENOSYS，程序按自身失败码收场；构建不受影响。
+ul01_app(ufutex_smoke apps/ufutex_smoke/main.cpp)
+ul01_app(upc_futex apps/upc_futex/main.cpp)
+
+# 实机 ms 档：同一份源码 + -DPC_PROFILE_MS（10/15/1000ms，P 超时 20ms）。
+# 供 LpVice / KVM 的 ms 级表演；TCG 默认档仍是 upc_futex（100/150/3000）。
+ul01_app(upc_futex_ms apps/upc_futex/main.cpp)
+target_compile_definitions(ul_0_1_upc_futex_ms PRIVATE PC_PROFILE_MS)

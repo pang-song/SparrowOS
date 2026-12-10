@@ -1,0 +1,14 @@
+# futex_pc.txt —— futex 0.1 生产者/消费者最终验收（TCG/KVM 可跑）
+#
+# 被测程序 /tests/upc_futex（userland/0.1/apps/upc_futex）：
+#   · 1 进程 2 线程，共享静态环形缓冲区（容量 5）；
+#   · mutex / empty / full 用 futex 在用户态自建；
+#   · 主线程到点置 stop，用 clear_child_tid join 等两个 worker，再校验不变量。
+#
+# 判绿（宿主侧补判）：PC_START / PC_SUMMARY 各 1 次、PC_PASS 出现、无 PC_FAIL；
+#   produced-consumed==remaining 且 remaining<=5；full_waits>=1 且 empty_waits>=1；
+#   消费者序号严格递增无缺口；进程 exit=0。
+#
+# 默认时间档：prod 100ms / cons 150ms / run 3000ms / P 超时 100ms。
+#
+uexec /tests/upc_futex 8000000

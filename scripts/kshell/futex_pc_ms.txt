@@ -1,0 +1,7 @@
+# futex_pc_ms.txt —— T5 实机 ms 档（LpVice / KVM）
+#
+# 被测程序 /tests/upc_futex_ms：producer 10ms / consumer 15ms / run 1000ms /
+# P 超时 20ms（编译期 -DPC_PROFILE_MS）。判据与 /scripts/futex_pc.txt 相同：
+#   PC_PASS + full_waits>=1 + empty_waits>=1 + 消费序号无缺口。
+#
+uexec /tests/upc_futex_ms 3000000
