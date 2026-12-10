@@ -50,3 +50,11 @@ bool task_allows_cpu(const task* t, uint32_t cpu);
 //           非 0 → belonged 在掩码内就用它，否则取最低置位核。
 // fallback 仅用于「掩码非 0 但有效位全 0」的防御分支（创建期已拒绝该输入）。
 uint32_t task_pick_cpu(const task* t, uint32_t belonged, uint32_t fallback);
+
+// ── 启动提交公共尾段（task_launch / user_task_launch 共用）────────────────
+// 前置：调用方已完成「身份 / 上下文形态 / rip-rsp 地址 / 掩码成员」校验，
+//       t 停在 init 态，pid 已确认在 [0, logical_processor_count)。
+// 职责：init→ready（task_lock）→ 插入目标核 ready_queue（sched_lock）。
+// state_fail_kurd：init→ready 失败时原样返回的 KURD —— 两条创建路径的事件码 /
+// 错误域各有既有口径，本函数不替它们决定，保持 trace 语义不变。
+KURD_t task_publish_ready(task* t, uint32_t pid, const KURD_t& state_fail_kurd);

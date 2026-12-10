@@ -158,6 +158,29 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
         }
     }
 }
+// ── 启动提交公共尾段（task_launch / user_task_launch 共用）────────────────
+// 2026-12-10：两条创建路径此前是逐行复制的同构代码（tid/身份/地址/掩码校验之后
+// 的三步完全相同）。校验口径不同（内核地址 vs ring3 地址 + CS.RPL + 16B 对齐），
+// 所以只抽"状态迁移 + 入队"这一半，校验留在各自函数里。
+KURD_t task_publish_ready(task* t, uint32_t pid, const KURD_t& state_fail_kurd)
+{
+    per_processor_scheduler* target = get_other_scheduler(pid);
+
+    // ⑥ 状态机：init → ready。发布点之前完成，失败则任务停在 init，不误入队。
+    {
+        spinlock_interrupt_about_guard g(t->task_lock);
+        if (!t->set_ready()) return state_fail_kurd;
+    }
+
+    // ⑦ 插入目标 ready_queue。入队失败原样返回（调用方 / 调用栈自行判 error_kurd）。
+    KURD_t kurd;
+    {
+        spinlock_interrupt_about_guard g(target->sched_lock);
+        kurd = target->insert_ready_task(t, false);
+    }
+    return kurd;
+}
+
 KURD_t task_launch(task *t, uint32_t pid)
 {//还是要符合从内核上下文线程开始，以及基础iret_complex校验的
     namespace ev = Scheduler::KTHREADS_EVENTS;
@@ -210,27 +233,11 @@ KURD_t task_launch(task *t, uint32_t pid)
         }
     }
 
-    // ⑤ 目标处理器调度器
-    per_processor_scheduler*target=get_other_scheduler(pid);
-
-    // ⑥ 状态机：init → ready
-    {
-        spinlock_interrupt_about_guard g(t->task_lock);
-        if(!t->set_ready()){
-            KURD_t k = mkfail();
-            k.reason = fr::STATE_TRANSITION_FAIL;
-            return k;
-        }
-    }
-
-    // ⑦ 插入目标 ready_queue
-    KURD_t kurd;
-    {
-        spinlock_interrupt_about_guard g(target->sched_lock);
-        kurd=target->insert_ready_task(t,false);
-    }
-
-    return kurd;
+    // ⑤~⑦ 目标处理器发布：init → ready → 插入其 ready_queue。
+    //     （尾段与 user_task_launch 共用，见 task_publish_ready）
+    KURD_t state_fail = mkfail();
+    state_fail.reason = fr::STATE_TRANSITION_FAIL;
+    return task_publish_ready(t, pid, state_fail);
 }
 // 同任务就地落地（prev == to_run）时 next_task_with_routine() 会正常返回，
 // 由 ivec 继续 iretq；因此本函数不能标 [[noreturn]]。

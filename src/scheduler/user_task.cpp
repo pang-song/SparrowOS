@@ -201,19 +201,9 @@ KURD_t user_task_launch(task* t, uint32_t pid)
             return mkfail(fr::LAUNCH_CPU_NOT_IN_AFFINITY);
     }
 
-    per_processor_scheduler* target = get_other_scheduler(pid);
-    if (target == nullptr) return mkfail(fr::STATE_TRANSITION_FAIL);
-
-    {
-        spinlock_interrupt_about_guard g(t->task_lock);
-        if (!t->set_ready()) return mkfail(fr::STATE_TRANSITION_FAIL);
-    }
-
-    KURD_t kurd;
-    {
-        spinlock_interrupt_about_guard g(target->sched_lock);
-        kurd = target->insert_ready_task(t, false);
-    }
-    return kurd;
+    // ⑤~⑦ 目标处理器发布：init → ready → 插入其 ready_queue。
+    //     （尾段与 task_launch 共用，见 task_publish_ready；target 的越界 panic
+    //       由 each_cpu_at 承担，get_other_scheduler 永不返回 nullptr）
+    return task_publish_ready(t, pid, mkfail(fr::STATE_TRANSITION_FAIL));
 }
 
