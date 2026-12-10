@@ -348,6 +348,66 @@ void print_task_time_bank(exec_log_slice& out, uint64_t tid)
               static_cast<unsigned long long>(bank.current_elapsed_us));
 }
 
+/* 逐线程状态快照（诊断，只读）：进程 zombie 后、release 之前，p->threads 仍
+ * 挂着全部 TCB。用于把「名下所有线程都 zombie」从构造保证变成串口可见证据。
+ *
+ * 锁：threads_lock 是叶锁（不与 task_lock 嵌套）；task::get_state() 只读一个
+ *      字节字段，此刻线程全部已退出、状态不再变化，故锁内快照安全。
+ * 纪律：本文件规定「日志只在未持锁时写 out」——这里先在锁内拷进栈数组，
+ *      出锁后再打印。超过 MAX_THREAD_SNAPSHOT 只记 total，不刷屏。 */
+const char* thread_state_name(uint8_t s)
+{
+    switch (s) {
+    case task_state_t::init:    return "init";
+    case task_state_t::ready:   return "ready";
+    case task_state_t::running: return "running";
+    case task_state_t::blocked: return "blocked";
+    case task_state_t::zombie:  return "zombie";
+    case task_state_t::dead:    return "dead";
+    default:                    return "?";
+    }
+}
+
+void print_threads(exec_log_slice& out, process* p)
+{
+    if (p == nullptr) return;
+    constexpr uint32_t MAX_THREAD_SNAPSHOT = 32;
+
+    struct snapshot { uint64_t tid; uint8_t state; uint64_t exit; };
+    snapshot snaps[MAX_THREAD_SNAPSHOT];
+    uint32_t n = 0;
+    uint32_t total = 0;
+    bool truncated = false;
+    {
+        spinlock_interrupt_about_guard g(p->threads_lock);
+        for (task* t = p->threads; t != nullptr; t = t->next_thread) {
+            ++total;
+            if (n < MAX_THREAD_SNAPSHOT) {
+                snaps[n].tid   = t->get_tid();
+                snaps[n].state = static_cast<uint8_t>(t->get_state());
+                snaps[n].exit  = t->exit_status;
+                ++n;
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    uint32_t zombie = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (snaps[i].state == static_cast<uint8_t>(task_state_t::zombie)) ++zombie;
+        out.print(klog::level::NOTICE,
+                  "[uexec] thread tid=%llu state=%s exit=%llu\n",
+                  static_cast<unsigned long long>(snaps[i].tid),
+                  thread_state_name(snaps[i].state),
+                  static_cast<unsigned long long>(snaps[i].exit));
+    }
+    out.print(klog::level::NOTICE,
+              "[uexec] threads total=%u zombie=%u%s\n",
+              static_cast<unsigned>(total), static_cast<unsigned>(zombie),
+              truncated ? " (truncated)" : "");
+}
+
 }  // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -443,6 +503,9 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
          * 同样是 PCB 权威字段，必须在 release_user_process 之前读。 */
         print_termination(out, tid, p);
         print_obs(out, tid, p);
+        /* 逐线程证据：进程 zombie 成立即 thread_count==0，此处应看到
+         * total==zombie（全体 zombie）。必须在 release 之前读，之后 TCB 全没。 */
+        print_threads(out, p);
 
         ckurd raw = release_user_process(tid);
         KURD_t rk = raw_analyze(raw);
