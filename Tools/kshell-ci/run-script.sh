@@ -16,8 +16,9 @@
 #                                 [--echo UART|NONE|DBGCON|SCREEN]
 #                                 [--review UART|NONE|DBGCON|SCREEN]
 #                                 [--wait-ms N] [--finish NONE|RESET]
-#                                 [--nic none|e1000e]
+#                                 [--nic none|e1000e] [--smp N]
 #                                 [--timeout SEC] [--work DIR] [--tag NAME]
+#   --smp N          guest CPU 数（默认 4；正整数）
 #   QEMU_BIN=/path/to/qemu-system-x86_64      # 默认 PATH 里的 stock 构建
 #   INITRAMFS=/path/to/initramfs.img          # 默认本树 out/human/initramfs.img
 #
@@ -39,6 +40,7 @@ INIT_ELF="${INIT_ELF:-${K}/out/human/init.elf}"
 MODE="tcg"; SCRIPT="/scripts/smoke.txt"; ECHO_SINK="UART"; REVIEW_SINK="UART"
 WAIT_MS=1000; FINISH="NONE"; TIMEOUT=180; TAG="script"; WORK="${KSHELL_SCRIPT_WORK:-/tmp/kshell-script}"
 NIC="none"
+SMP="${SMP:-4}"
 # 可选：挂一块 kernel 日志卷（RavenFS v2.0，4Kn），用于 log 命令面回归。
 # 空 = 不挂（默认，保持冒烟脚本的「任何机器都跑得起来」）。挂载走 qcow2 overlay，
 # raw 模板不被 guest 直写（与 run-ci.sh 同一隔离纪律）。
@@ -56,6 +58,7 @@ while [ $# -gt 0 ]; do
         --work)      WORK="${2:?}";      shift;;
         --tag)       TAG="${2:?}";       shift;;
         --nic)       NIC="${2:?}";       shift;;
+        --smp)       SMP="${2:?}";       shift;;
         --log-dev)   LOG_DEV="${2:?}";   shift;;
         -h|--help)   awk 'NR==1{next} /^set /{exit} {print}' "$0"; exit 0;;
         *) echo "未知参数: $1" >&2; exit 2;;
@@ -64,6 +67,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$MODE" in tcg|kvm) :;; *) echo "--mode 只认 tcg / kvm" >&2; exit 2;; esac
+case "$SMP" in ''|*[!0-9]*) echo "--smp 必须是正整数: $SMP" >&2; exit 2;; esac
+[ "$SMP" -ge 1 ] || { echo "--smp 必须是正整数: $SMP" >&2; exit 2; }
 
 for f in "$INITRAMFS" "${VM_RESOURCES}/OVMF.fd" "${VM_RESOURCES}/efi_partion.img" \
          "$MT/mcopy" "$MT/mmd"; do
@@ -125,7 +130,7 @@ case "$NIC" in
     *) echo "--nic 只认 none / e1000e" >&2; exit 2;;
 esac
 "$QEMU_BIN" -no-reboot \
-    -bios "${VM_RESOURCES}/OVMF.fd" -smp 4 \
+    -bios "${VM_RESOURCES}/OVMF.fd" -smp "$SMP" \
     -machine q35,kernel-irqchip=split \
     -device intel-iommu,intremap=on,caching-mode=on,aw-bits=39,eim=on,device-iotlb=on \
     "${NIC_ARGS[@]}" \
