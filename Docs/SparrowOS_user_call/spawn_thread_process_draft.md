@@ -362,6 +362,22 @@ musl 的 `exit()` 最终走 `exit_group`。真语义 = 向每个 sibling 投递�
 - **futex 依赖**见 §8：若 T1 还没有 futex，join 只能退化为「轮询 `clear_child_tid` +
   `nanosleep`」，验收降级。
 
+### 7.6 ring3 致命 fault = 组终止（2026-12-10 设计方提出）
+
+一条线程 ring3 致命异常（`#PF/#GP/#UD/...` 默认动作）是**进程级事件**：同组
+所有线程必须一起终止，等价 `exit_group`。当前 `user_fault.cpp`（`d1948c4`）
+是**线程级**结算，只退当前线程、兄弟继续跑；其头注把「任一线程 fault 即整组
+fault」标为「属 T2」，本稿提前。
+
+实现不再是「最后退出者写终止原因」，而是 fault 处理器作为**权威终止者**先锁
+进程终止（`termination = fault`、`exit_status = 128+vec`、置 `termination_locked`），
+再向兄弟广播 terminate pending（+唤醒），最后自己线程级结算。最后一个线程只置
+`p->zombie`，不许覆盖 fault 终止信息。详见
+`Docs/SparrowOS_user_call/user_terminate_signal_draft.md` §7.6。
+
+要点：fault 是 terminate 广播机制的第一个真实测试驱动（一条线程空指针即可
+触发），优先于 `exit_group` 做端到端验收；并需补 `clear_child_tid` 清理。
+
 ---
 
 ## 8. 落地顺序与验收

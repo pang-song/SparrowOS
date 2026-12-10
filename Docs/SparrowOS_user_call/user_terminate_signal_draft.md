@@ -38,6 +38,7 @@
 | C8 | pending 位图**统一存 `task`**，不按 class 分两套（方案 A） | 共享存储与骨架，按 class 只分派**动作 / 交付点**；详见 §3.3 |
 | C9 | `exit_group` = **class 1 SHADOW**；进程码由发起线程写，线程码各写各的 `uctx` | 进程码 wait 可见 = 发起者 status；兄弟线程码仅观测用（§7.2） |
 | C10 | `task::kill_waiter`（单等待者，可选）；`exit_group` v1 **默认异步不等** | 发起线程可 opt-in 阻塞等兄弟死；双发起用 election 防互相等待死锁（§7.4） |
+| C11 | 任一线程**致命 fault = 组终止**（与 exit_group 同源） | fault 是「权威终止者」：先锁进程级 `fault`，再向兄弟广播；最后一个只收尾不改因（§7.6） |
 
 ---
 
@@ -374,10 +375,13 @@ if (rem == 0) {
 **`group_exit_locked` 与 `termination` 的分工**：
 
 - `termination` 是**权威原因**（exited / fault / killed），进程级单值；
-- `group_exit_locked` 只是一个**布尔闸**，表示「进程码已经被发起者钉死，
+- `group_exit_locked` 只是一个**布尔闸**，表示「进程码已经被权威终止者钉死，
   后来者不许覆盖」；它不承载原因。
-- 二者都由 `threads_lock` 保护；`group_exit_locked` 只为 `exit_group` 存在，
-  普通 `exit` 路径恒 false。
+- 二者都由 `threads_lock` 保护；普通 `exit` 路径恒 false。
+- **闸的复用（重要）**：`exit_group` 发起者与 **`fault` 处理器**都是权威终止者，
+  共用同一把闸。建议把字段从 `group_exit_locked` 更名为 **`termination_locked`**
+  （语义 = 进程码已由权威原因钉死），避免为 fault 再开第二个布尔字段；字段名
+  待实现时定。谁先权威终止谁锁，之后任何人（含最后退出线程）只置 `p->zombie`。
 
 **兄弟线程的线程码**：`kind=killed`，`status = 128 + TERMINATE_CODE`。
 `TERMINATE_CODE = 65`（已定 2026-12-10）。65 在 Linux 信号表中是**空闲号**
@@ -451,6 +455,53 @@ v1 **不承诺**能立即杀掉卡在不可打断阻塞（如 `cli` 自旋、不
 - 要做「立即杀」，需在等待队列做取消 / 栈手术 / NMI 注入，**单列一版**，
   本稿不做（设计方 2026-12-10：改动有点大，先不碰）。
 
+### 7.6 致命 fault = 组终止（2026-12-10 设计方提出）
+
+**语义**：多线程进程里一条线程 ring3 致命异常（`#PF/#GP/#UD/#DE/...` 默认
+动作），是**进程级事件**——同组所有线程必须一起终止（等价 `exit_group`）。
+现状 `src/arch/x86_64/Interrupts/user_fault.cpp` 是**线程级**结算：只退当前
+线程、兄弟继续跑；其头注把「任一线程 fault 即整组 fault」标为「属 T2」。
+本稿把它提前：fault 处理器就是 terminate 骨架的**第二个权威终止者**（第一个
+是 `exit_group` 发起者）。
+
+```
+fault handler（异常上下文，IF=0，faulting thread 的内核栈）:
+  1) 权威锁定进程终止（若尚未锁）：
+       持 threads_lock:
+         if (!p->termination_locked):
+             p->termination_locked = true;
+             p->termination = {kind=fault, vector, errcode, address=cr2, rip};
+             p->exit_status = 128 + vec;
+         // 否则：已有权威终止（并发 fault / 已 exit_group），不覆盖
+  2) 快照 p->threads（threads_lock 内拷 task* 到栈数组、出锁）：
+       对每个 sibling（排除自己）send_pending(kind=killed, status=128+vec)
+       并唤醒其阻塞（§3.2）
+  3) 自己按线程级结算：写本线程 exit_status/128+vec、clear_child_tid（先写 0
+     再 futex wake）、set_zombie；thread_count--（归零只置 p->zombie，不再写终止因）
+  4) 释放本线程 AS 引用；next_task_with_routine() 切走
+```
+
+要点与理由：
+
+- **闸（`termination_locked`）是核心**：否则「先 fault、最后正常 exit」会被
+  原逻辑覆盖成 `exited`（当前 `user_fault.cpp` 的已知取舍）。fault 先手锁定后，
+  最后退出者只能置 `p->zombie`。
+- **fault 是广播，不是远程 `set_zombie`**：兄弟仍各自在交付点自裁（§5–§6），
+  避免撕裂仍在用户态运行的 sibling。
+- **锁序**：`threads_lock` 是叶锁，不能在其内取 `task_lock`；故先快照指针、
+  出锁后再逐个 `send_pending`（每个内部取目标 `task_lock`）。
+- **异常上下文不做睡眠**：fault handler 只置位 + 唤醒（状态迁移），不阻塞、
+  不 wait；等待能力（`kill_waiter`）不用于 fault 路径。
+- **`clear_child_tid` 必须补**：现 `settle_user_thread_fault` 没清，fault 死的
+  线程不会唤醒 joiner；改到组终止时按 `do_thread_exit` 的「先写 0 再 wake」补上。
+- **进程码 vs 线程码**：进程码 `exit_status=128+vec`、`kind=fault`；兄弟线程
+  per-thread 码也写 `128+vec`（被同一故障连带终止），但**不**进进程码。
+- **kthread 不适用**：`task_class==kernel` 的 fault 仍是内核事故，不走本路径。
+
+> 因此 fault 是验证「发送 / 权限 / 交付 / 结算」四层的**第一个真实驱动**：
+> 它比 `exit_group` 更容易在测试里触发（一条线程故意解引用空指针即可），
+> 可作为 c3 广播机制的首个端到端验收。
+
 ---
 
 ## 8. `uthread_kill` v1 定义（terminate；本轮不开用户调用号）
@@ -496,6 +547,9 @@ c2 机制  ：user 阻塞入口（nanosleep / ring-full write，futex 落地后�
            唤醒；用户回用户态路径接入 user_deliver_pending()。
 c3 功能  ：exit_group（class 1 SHADOW）+ 发起者选举 + 进程码单写 + 广播 + 唤醒
            + kill_waiter opt-in「等目标死」；验收多线程含阻塞兄弟。
+c3b 功能 ：fault 路由到组终止（§7.6）：fault handler 作为权威终止者先锁
+           termination、广播 siblings、补 clear_child_tid；可作为 c3 广播机制
+           的首个端到端验收（一条线程故意空指针即可触发）。
 c4 功能  ：resume 重定向 trampoline（§6.3），使自旋兄弟也能及时交付。
 c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 128+sig；
            **不开用户调用号**，排在 exit_group 稳定之后。
@@ -528,6 +582,12 @@ c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 1
 10. **进程码不被最后兄弟篡改**：兄弟线程后死也不改 `p->exit_status`（group 闸）。
 11. **kill_waiter（随 c3 落地）**：killer 登记后被 victim 死亡唤醒；唤醒在
     锁外；对已死目标登记安全（幂等）。
+12. **fault = 组终止**：3 线程进程里一条线程解引用空指针 → 其余线程全部退出；
+    进程 `termination.kind=fault`、`exit_status=128+vec`、`zombie`；兄弟线程
+    per-thread 码 `128+vec`；`threads total=N zombie=N`（逐线程 dump）。
+13. **闸不被覆盖**：线程 A fault、线程 B 随后正常 exit → 进程终止因仍是
+    `fault`（`termination_locked` 生效），退出码仍是 `128+vec`。
+14. **fault 无泄漏**：fault 组终止后同会话再跑一次，第二跳 `reaped delta=0`。
 
 ---
 
@@ -553,7 +613,19 @@ c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 1
 | 2 | `kill_pending` 合并时点 | **现在合并**：c1 把 kthread 的 `kill_pending` 并入 `pending_signals` |
 | 3 | `kill_waiter` opt-in 路径 | **随 c3 一起落**：与广播同批，便于一眼看出 opt-in 路径 |
 
-至此本轮 `exit_group` 的拍板项全部关闭，无剩余待定。
+至此本轮 `exit_group` 主体拍板项全部关闭。fault 组终止（§7.6）是新增面，
+仍有下列待定：
+
+### 12.3 fault 组终止待定（2026-12-10 新增）
+
+1. **进程终止闸字段名**：把 `group_exit_locked` 泛化为 `termination_locked`
+   （exit_group 与 fault 共用），还是各留一个。
+2. **兄弟线程 per-thread 码**：`128+vec`（建议，随故障）还是
+   `128+TERMINATE_CODE`（随组终止）。
+3. **`kind` 口径**：进程 `kind=fault`；兄弟线程无独立 kind 字段，是否需要在
+   `task` 上补一个 per-thread 终止原因（当前只有 `exit_status`）。
+4. **fault 是否也走 `send_pending` 的「阻塞唤醒」**：应当走（否则睡着的兄弟
+   永远不醒）；确认唤醒路径在异常上下文（IF=0）可用。
 ---
 
 *本文件为 draft，拍板前随时可覆盖；历史与决策理由以 git commit 为准。*
