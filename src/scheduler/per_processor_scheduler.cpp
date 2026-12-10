@@ -17,6 +17,7 @@
 #include "memory/FreePagesAllocator.h"          // FPA 精确页分配（提交区 / 提交栈领地）
 #include "memory/AddresSpace.h"                 // kspace_vm_table / enable_VMentry
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA（纯 RAM 走主窗口直映射）
+#include "user/group_terminate.h"               // 组终止 pending / resume 重定向
 
 extern "C" void secure_hlt();
 static void* secure_hlt_wrapper(void* unused) {
@@ -494,6 +495,14 @@ void per_processor_scheduler::sched()
             to_run->wake_pending = false;   // 对齐下方清 pending，防 resurrect 带脏位
             killed = true;
         } else {
+        // 组终止 resume 重定向（terminate 草案 §6.3）：pending 命中的用户任务
+        // 不在提交区自裁（会递归换栈），改为落地到 priv_stack 的
+        // group_terminate_main；set_running 后 to_run_user 由 choose=priv 自动变 false，
+        // area->frame 取 priv_ctx（就是这里配好的重定向帧）。
+        if (to_run->task_class == task::task_class_t::user &&
+            (to_run->pending_signals & SIGNAL_TERMINATE) != 0) {
+            user_prepare_group_terminate_redirect(to_run);
+        }
         if (!to_run->set_running())
             panic_with_kurd(make_sched_set_state_fatal());
         to_run->belonged_processor_id=self_cpu;

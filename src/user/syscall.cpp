@@ -24,6 +24,8 @@
 
 #include <stdint.h>
 
+#include "user/group_terminate.h"             // 组终止（exit_group / fault 共享核心）
+
 #include "log/printk.h"
 #include "boot/panic_v2.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -991,9 +993,13 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
         const uint32_t rem = __atomic_sub_fetch(&p->thread_count, 1u,
                                                 __ATOMIC_ACQ_REL);
         if (rem == 0) {
-            p->exit_status          = status;
-            p->termination.kind     = (uint8_t)termination_kind_t::exited;
-            p->zombie               = true;
+            /* 进程终止码已被权威终止者（exit_group / fault）钉死时，最后一个
+             * 线程只置 zombie，不覆盖 exit_status / termination（§7.2 的闸）。 */
+            if (!p->termination_locked) {
+                p->exit_status      = status;
+                p->termination.kind = (uint8_t)termination_kind_t::exited;
+            }
+            p->zombie = true;
             last = true;
         }
     }
@@ -1025,22 +1031,18 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
     panic_v2(frame, "user syscall exit: scheduler returned to exit path");
 }
 
-/* exit_group — nr=231 / class=2（T1 诚实占位）
+/* exit_group — nr=231 / class=2：组终止（同组所有线程一起死）。
  *
- * 单线程：与 exit 等价。多线程：T1 **不承诺**杀掉同组其它线程（真语义需要
- * 信号系统的跨核异步终止，见 spawn_thread_process_draft.md §7.4），只退调用
- * 线程并打 NOTICE；用户态多线程程序在 T1 不应依赖 exit_group。 */
+ * 与 ring3 致命 fault 共用 do_group_terminate（见 user/group_terminate.h 与
+ * user_terminate_signal_draft.md §7）：权威钉死进程码 = caller status、
+ * kind=exited，向兄弟发 terminate pending，自己线程级结算。 */
 [[noreturn]] void do_exit_group(task* t, process* p, x64_standard_context_v2* frame,
                                 uint64_t status)
 {
-    const uint32_t n = __atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE);
-    if (n > 1) {
-        pr_notice("[usys] exit_group tid=%llu pid=%llu threads=%u: T1 only exits "
-                  "calling thread (no signal system yet)\n",
-                  (unsigned long long)t->get_tid(),
-                  (unsigned long long)p->pid, (unsigned)n);
-    }
-    do_thread_exit(t, p, frame, status);
+    (void)frame;
+    do_group_terminate(t, p, status, (uint8_t)termination_kind_t::exited,
+                       /*rec=*/nullptr,
+                       /*sibling_status=*/128ull + TERMINATE_CODE);
 }
 
 /* 兼容包装：旧调用点仍写 do_exit，语义 = 线程退出。 */
@@ -1436,6 +1438,13 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
 }
 
 } // namespace
+
+/* 全局薄包装：把 syscall.cpp 内部匿名命名空间的 do_thread_exit 暴露给
+ * user/group_terminate.cpp（组终止核心）。语义与 do_thread_exit 一致。 */
+[[noreturn]] void user_thread_exit(task* t, process* p, uint64_t status)
+{
+    do_thread_exit(t, p, nullptr, status);
+}
 
 /* ════════════════════════════════════════════════════════════════════════
  * user_syscall_shadow_try — class 1 SHADOW 入口门（M3.0 只放 write）

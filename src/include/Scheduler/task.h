@@ -94,6 +94,21 @@ public:
     // 远程斩杀请求。唯一写者是 killer（在 target->task_lock 内），
     // 唯一读者是 victim 自己（拥有核）在调度点自检。v1 本跳只加字段、不使用。
     volatile bool kill_pending = false;
+
+    // ── 组终止 pending（与 task_class 正交，统一存 task；terminate 草案 §3）──
+    // v1 只开 SIGNAL_TERMINATE 一位。send_pending 在 task_lock 内写；
+    // victim 在自己上下文（syscall 入口 / priv 落地 / sched 重定向）读。
+    // 注：kernel 目标的 kill_pending 视为本字段的特化，二者暂并存，c1 合并。
+    uint32_t pending_signals = 0;
+    uint64_t pending_status  = 0;
+    uint8_t  pending_kind    = 0;      // termination_kind_t 数值
+    // fault → 组终止的现场：异常入口填，priv 落地后 group_terminate_main 读。
+    uint8_t  fault_vec       = 0;
+    uint32_t fault_err       = 0;
+    uint64_t fault_cr2       = 0;
+    uint64_t fault_rip       = 0;
+    bool     fault_cr2_valid = false;
+
     spinlock_cpp_t task_lock;
     // 高精度睡眠的定时器节点（每核 deadline 队列；节点内嵌，零分配零释放）。
     // 拷贝纪律：值初始化只保证「新构造」的这一份是零；task 被 task_pool::spawn()

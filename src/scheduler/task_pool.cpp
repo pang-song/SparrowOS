@@ -91,11 +91,13 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
      * sibling 的 AS/栈/uctx 一起释放。这里先看进程级标志（不嵌套 task_lock：
      * 先取 threads_lock 读标志、放锁，再取 task_lock 读任务状态）。 */
     process* p = (t->uctx != nullptr) ? t->uctx->proc : nullptr;
+    uint64_t proc_status = 0;
     if (p != nullptr) {
         bool proc_zombie = false;
         {
             spinlock_interrupt_about_guard g(p->threads_lock);
             proc_zombie = p->zombie;
+            proc_status = p->exit_status;
         }
         if (!proc_zombie) {
             *result = ZOMBIE_ALIVE;
@@ -110,7 +112,10 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
             return INVALID_TID;
         } else {
             *result = ZOMBIE_DEAD;
-            return t->priv_ctx.rdi;
+            /* 多线程：wait/uexec 可见的退出码是**进程码**（p->exit_status），
+             * 不是 leader 的 per-thread 码。组终止里 leader 只是被连坐兄弟
+             * （码 128+65），若返回它的 priv_ctx.rdi 会把进程码报错。 */
+            return (p != nullptr) ? proc_status : t->priv_ctx.rdi;
         }
     }
 }

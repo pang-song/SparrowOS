@@ -28,8 +28,9 @@ struct out_ring;
  * 这是 process 的权威字段；exit_status 只是给 wait/日志看的数值。 */
 enum class termination_kind_t : uint8_t {
     running = 0,   // 还没终止（创建时）
-    exited  = 1,   // exit(nr=60)
-    fault   = 2,   // ring3 硬件异常 → 异常入口直接标 zombie
+    exited  = 1,   // exit(nr=60) / exit_group 发起者
+    fault   = 2,   // ring3 硬件异常（进程级，组终止）
+    killed  = 3,   // 被组终止连坐的兄弟线程（per-thread 码 128+65/128+vec）
 };
 
 struct termination_record_t {
@@ -54,6 +55,10 @@ struct process {
     task*    threads       = nullptr; // 链表头（含 leader）
     uint32_t thread_count  = 0;       // 原子读 / 原子递减；0 ⇒ process zombie
     bool     zombie        = false;   // 最后一个线程退出时置位（threads_lock 保护）
+    // 进程终止码已被「权威终止者」（exit_group 发起者 / fault 处理器）钉死。
+    // 最后一个线程退出时只置 zombie，不再覆盖 exit_status / termination。
+    // threads_lock 保护。见 Docs/SparrowOS_user_call/user_terminate_signal_draft.md §7.2。
+    bool     termination_locked = false;
     spinlock_cpp_t threads_lock;      // 保护 threads / zombie（叶锁，不与 task_lock 嵌套）
 
     // ── 地址空间 ──

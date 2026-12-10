@@ -8,6 +8,7 @@ set(User_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/process_map.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/process_create.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/uexec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/group_terminate.cpp
 )
 
 add_library(User_module OBJECT ${User_SOURCE})

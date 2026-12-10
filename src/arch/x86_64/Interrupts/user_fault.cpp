@@ -25,6 +25,7 @@
 #include "Scheduler/process.h"
 #include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
+#include "user/group_terminate.h"      // 组终止：fault 与 exit_group 共享核心
 
 namespace {
 
@@ -48,7 +49,7 @@ namespace {
  *     该线程的 priv_ctx / 串口 USER-FAULT 留证里查到）。
  * 真「任一线程 fault 即整组 fault」需要信号系统，属 T2。
  * ──────────────────────────────────────────────────────────────────────── */
-uint64_t settle_user_thread_fault(task* t, process* p, uint8_t vec,
+[[maybe_unused]] uint64_t settle_user_thread_fault(task* t, process* p, uint8_t vec,
                                   uint32_t errcode, uint64_t cr2, bool cr2_valid,
                                   uint64_t rip, x64_standard_context_v2* frame)
 {
@@ -152,25 +153,23 @@ uint64_t settle_user_thread_fault(task* t, process* p, uint8_t vec,
     excstats::record_user_kill(tid, vec, errcode, rip,
                                cr2_valid ? cr2 : 0);
 
-    // 4) 线程级结算（与 do_thread_exit 同一套记账，见 helper 头注）：
-    //    只退当前线程；归零者才写 process 级终止原因并宣布 process zombie。
-    const uint64_t status =
-        settle_user_thread_fault(t, p, vec, (uint32_t)errcode, cr2, cr2_valid,
-                                 rip, frame);
+    // 4) 组终止（terminate 草案 §7.6）：把用户帧与 fault 现场存进 task/uctx，
+    //    切到 priv shadow 上下文后由 group_terminate_main → do_group_terminate
+    //    统一发起（与 exit_group 同源）。异常上下文不做广播 / 结算。
+    if (t->uctx != nullptr) t->uctx->xtd_ctx = *frame;
+    t->fault_vec       = vec;
+    t->fault_err       = (uint32_t)errcode;
+    t->fault_cr2       = cr2;
+    t->fault_rip       = rip;
+    t->fault_cr2_valid = cr2_valid;
 
-    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> thread zombie status=%llu "
-              "threads_left=%u\n",
-              (unsigned long long)tid, (unsigned long long)pid, (unsigned)vec,
-              (unsigned long long)status,
-              (unsigned)__atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE));
+    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> group terminate via shadow\n",
+              (unsigned long long)tid, (unsigned long long)pid, (unsigned)vec);
 
-    // 6) 从异常上下文接入调度器：放弃本异常帧，下一个任务通过 iret 恢复。
-    //    此后本栈不再被触碰（与 kthread exit 同一条交接路径）。
-    get_self_scheduler()->next_task_with_routine();
+    user_prepare_group_terminate_redirect(t);
+    t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
 
-    panic_v2(frame,
-             "user fault: scheduler returned to fault path (vec=%u)",
-             (unsigned)vec);
+    panic_v2(frame, "fault shadow atomic_load returned (vec=%u)", (unsigned)vec);
 }
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -225,22 +224,20 @@ uint64_t settle_user_thread_fault(task* t, process* p, uint8_t vec,
     excstats::record_user_kill(tid, vec, errcode, rip,
                                cr2_valid ? cr2 : 0);
 
-    // 3) 线程级结算：与 user_fault_kill 共用同一 helper（不复制第二份逻辑）。
-    const uint64_t status =
-        settle_user_thread_fault(t, p, vec, (uint32_t)errcode, cr2, cr2_valid,
-                                 rip, nullptr);
+    // 3) 组终止：现场已在 uctx->xtd_ctx；填 fault 字段后切 priv shadow，
+    //    由 group_terminate_main → do_group_terminate 统一发起。
+    t->fault_vec       = vec;
+    t->fault_err       = (uint32_t)errcode;
+    t->fault_cr2       = cr2;
+    t->fault_rip       = rip;
+    t->fault_cr2_valid = cr2_valid;
 
-    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> thread zombie status=%llu "
-              "threads_left=%u\n",
-              (unsigned long long)tid, (unsigned long long)p->pid, (unsigned)vec,
-              (unsigned long long)status,
-              (unsigned)__atomic_load_n(&p->thread_count, __ATOMIC_ACQUIRE));
+    pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> group terminate via shadow\n",
+              (unsigned long long)tid, (unsigned long long)p->pid, (unsigned)vec);
 
-    // 5) 从本上下文接入调度器：放弃当前帧，下一个任务通过 iret 恢复。
-    get_self_scheduler()->next_task_with_routine();
+    user_prepare_group_terminate_redirect(t);
+    t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
 
-    panic_v2(nullptr,
-             "user fault: scheduler returned to fault path (vec=%u)",
-             (unsigned)vec);
+    panic_v2(nullptr, "fault shadow atomic_load returned (vec=%u)", (unsigned)vec);
 }
 
