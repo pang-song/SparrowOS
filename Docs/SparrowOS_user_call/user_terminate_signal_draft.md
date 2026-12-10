@@ -36,6 +36,8 @@
 | C6 | 抢占不是交付点 | 恢复走 `sched()` 的 `atomic_load_from`→`iretq`，绕过 victim 自己的返回路径；需 resume 重定向 |
 | C7 | 发送层是**动词**：置位 + 唤醒 | 只置位叫不醒阻塞的兄弟（`kthread_kill_draft.md` §六.1） |
 | C8 | pending 位图**统一存 `task`**，不按 class 分两套（方案 A） | 共享存储与骨架，按 class 只分派**动作 / 交付点**；详见 §3.3 |
+| C9 | `exit_group` = **class 1 SHADOW**；进程码由发起线程写，线程码各写各的 `uctx` | 进程码 wait 可见 = 发起者 status；兄弟线程码仅观测用（§7.2） |
+| C10 | `task::kill_waiter`（单等待者，可选）；`exit_group` v1 **默认异步不等** | 发起线程可 opt-in 阻塞等兄弟死；双发起用 election 防互相等待死锁（§7.4） |
 
 ---
 
@@ -96,6 +98,10 @@ L4 结算层   命中后执行动作：terminate → do_thread_exit（user） / 
 uint32_t pending_signals = 0;      // 位图；v1 只开 SIGNAL_TERMINATE 一位
 uint64_t pending_status  = 0;      // 退出码 / 信号号语义由 kind 定
 uint8_t  pending_kind    = 0;      // termination_kind_t（exited / killed / ...）
+
+// 可选等待者：killer 想「杀了等它死」时登记自己（单等待者，protected by task_lock）。
+// victim 到 zombie 时唤醒它，并清空。v1 只给 exit_group / 未来 uthread_kill 用。
+task*    kill_waiter     = nullptr;
 ```
 
 - 结构上留**位图**，v1 只用一位 `TERMINATE`。
@@ -192,16 +198,22 @@ allowed(sender, target, kind) :=
 - 因此组广播**绕过逐目标能力判定**，但仍**硬限组内**——它无法碰别的进程，
   也无法碰 `kthread`。
 
-### 4.3 定向 `kill` 的授权
+### 4.3 定向 `kill` 的授权（v1 暂缓，先做 `exit_group`）
 
-- 用**能力 / 句柄**，不用 uid / parent 关系。
-- spawn 者默认拿到子线程的 kill 句柄 → **父杀子默认可以**；
-- **子杀父默认不行**，除非父显式把句柄交给子；
-- v1 以「同进程」为硬外边界，句柄表等进程表落地再补。
+**已定 2026-12-10：能力句柄现在不做，先把 `exit_group` 跑通。**
+本轮只落 `exit_group` 这一条「组定向 terminate」，它把授权退化成组资格
+（§4.2），不依赖句柄。通用 `uthread_kill` 的调用号**不开**（§8）。
+
+将来开定向 kill 时的方向（记下，不提前实现）：
+
+- 用**能力 / 句柄**，不用 uid / parent 关系——「父子」从**权限轴**降级为
+  **默认句柄分配**（spawn 者默认拿到子线程的 kill 句柄；子杀父默认无，除非
+  父显式交给子）；
+- v1 之外以「同进程」为硬外边界，句柄表随进程表 / `wait4` 一起做；
 - **禁止裸 tid 当权限**：否则猜 tid 就能杀别人。
 
-> 「父子」在这里从**权限轴**降级为**默认句柄分配**。这不是 Unix 的
-> same-uid-kill-any 模型（SparrowOS 没有 uid，也没有 fork 的父子进程概念）。
+> 这不是 Unix 的 same-uid-kill-any 模型（SparrowOS 没有 uid，也没有 fork 的
+> 父子进程概念）。当前阶段该小节**只作存档**，不产生代码。
 
 ---
 
@@ -293,46 +305,87 @@ syscall / fault 才死。`exit_group` 若对自旋兄弟不能及时生效，需
 
 ## 7. `exit_group` 的具体语义
 
-### 7.1 广播流程
+### 7.1 广播流程（class 1 SHADOW）
+
+`exit_group` 会分配、会阻塞原语，走 **class 1 SHADOW**（与 `thread_spawn`、
+`futex` 一致）。
 
 ```
 do_exit_group(t, p, frame, status):
-  1) allowed?  trivially true（同组）
-  2) 持 threads_lock + 每目标 task_lock: 遍历 p->threads，
-       对每个 sibling（含 leader，排除自己）send_pending(kind=exited,
-       status=status)；阻塞者按 §3.2 唤醒
-  3) 设 group 退出码（见 §7.2）
-  4) 自己走 do_thread_exit(t, p, frame, status)  // 与兄弟同一结算路径
+  1) 持 threads_lock 做「发起者选举 + 进程码单写」：
+       if (!p->group_exit_in_progress):
+           p->group_exit_in_progress = true;   // 只允许一个发起者
+           p->exit_status            = status; // 进程级码：发起者写（wait 可见）
+           p->termination.kind       = exited;
+           p->group_exit_locked      = true;   // 见 §7.2
+           I_am_initiator = true;
+       else:
+           I_am_initiator = false;             // 已有人在退全组，我只当 victim
+  2) if (I_am_initiator):
+       遍历 p->threads（含 leader，排除自己）对每个 sibling：
+         send_pending(kind=killed, status=128+TERMINATE_CODE)  // §7.2 / §8
+         阻塞者按 §3.2 唤醒
+       // 可选（§7.4）：登记 kill_waiter 并等待兄弟死；v1 默认不等
+  3) do_thread_exit(t, p, frame, status)        // 自己结算；last 由 group flag 保护
 ```
 
-### 7.2 组退出码的单写点（与现有实现的冲突，须修正）
+要点：
+
+- **进程码只有一个写者**：发起者。其余线程的 `do_thread_exit` 即使成为
+  `thread_count==0` 的最后者，也因 `group_exit_locked` 不改进程码（§7.2）。
+- **兄弟是 `killed` 不是 `exited`**：它们是被组终止的 victim，各自写自己
+  `uctx` 的线程码（`128 + TERMINATE_CODE`），此码**不 wait 可见**（§7.2）。
+- **选举解决双发起**：两个线程同时 `exit_group` 时，只有第一个是发起者
+  广播 + 可等待；第二个直接当 victim，避免「互设 kill_waiter 互相等」死锁（§7.4）。
+
+### 7.2 退出码：线程码各写各的，进程码发起者单写（已定 2026-12-10）
+
+**两层码，别混：**
+
+| 码 | 写者 | 落点 | wait 可见 |
+|---|---|---|---|
+| 线程码 | 每个线程自己的 `do_thread_exit` | `t->exit_status` / `t->priv_ctx.rdi` / `t->uctx->xtd_ctx.rdi` | ❌ 仅观测 |
+| 进程码 | **发起者**在广播时写一次 | `p->exit_status` / `p->termination` | ✅ |
 
 **现状冲突**：`do_thread_exit` 当前是「最后一个线程用自己的 `status` 写
-`p->exit_status`」（`src/user/syscall.cpp:993-998`）。`exit_group` 下兄弟线程的
-`status` 不一致，最后死的那个兄弟会把组退出码改掉。
+`p->exit_status`」（`src/user/syscall.cpp:993-998`）；`exit_group` 下最后死的
+兄弟会把进程码改掉。
 
-**建议**：`exit_group` 在广播时先在 `threads_lock` 下钉死组退出码：
+**修正**：发起者广播时先在 `threads_lock` 下钉死进程码并置锁：
 
 ```
-p->exit_status           = caller_status;
-p->termination.kind      = exited;
-p->group_exit_locked     = true;          // 新字段（命名待定）
+p->exit_status         = caller_status;
+p->termination.kind    = exited;
+p->group_exit_locked   = true;      // 新字段；与 termination 分工见下
 ```
 
-随后 `do_thread_exit` 的 last-writer 分支改为：
+`do_thread_exit` 的 last-writer 分支改为：
 
 ```
 if (rem == 0) {
-    if (!p->group_exit_locked) {           // 普通逐个 exit：仍用最后者
+    if (!p->group_exit_locked) {   // 普通逐个 exit：仍用最后者
         p->exit_status      = status;
         p->termination.kind = exited;
     }
-    p->zombie = true;
+    p->zombie = true;              // process zombie 唯一宣布点不变
 }
 ```
 
+**`group_exit_locked` 与 `termination` 的分工**：
+
+- `termination` 是**权威原因**（exited / fault / killed），进程级单值；
+- `group_exit_locked` 只是一个**布尔闸**，表示「进程码已经被发起者钉死，
+  后来者不许覆盖」；它不承载原因。
+- 二者都由 `threads_lock` 保护；`group_exit_locked` 只为 `exit_group` 存在，
+  普通 `exit` 路径恒 false。
+
+**兄弟线程的线程码**：`kind=killed`，`status = 128 + TERMINATE_CODE`。
+`TERMINATE_CODE` 是「组终止」的内部伪信号号（具体值**待定**，建议与用户信号
+段分开，避免和真信号混淆）。该码只进各自 `uctx`，不进 `p->exit_status`。
+
 - 语义对齐 `spawn_thread_process_draft.md` §7.2「exit_group 由调用者写入」；
-- 单线程 `exit_group == exit` 时行为不变。
+- 单线程 `exit_group == exit` 时行为不变（`rem==0` 但 `group_exit_locked` 已真，
+  写入值同发起者 status，无差异）。
 
 ### 7.3 与 `exit` 的边界
 
@@ -340,17 +393,79 @@ if (rem == 0) {
 - `exit_group(231)`：广播 + 组退出码单写点；
 - 两者共用 `do_thread_exit` 结算，`do_exit` 仍作兼容包装。
 
+### 7.4 「一个个关停」的原理 + `kill_waiter`（已定 2026-12-10）
+
+**发起者不是同步地逐个杀兄弟。** 它只做两件事：**广播 pending**，然后（可选）
+**等待**。真正「关停」是异步的：
+
+```
+发起者 A ──send_pending(killed)──▶ B、C、D   （只置位 + 唤醒）
+B ──到自己的交付点(§5.1/§6.3)──▶ do_thread_exit ──▶ zombie
+C ──到自己的交付点──────────────▶ do_thread_exit ──▶ zombie
+D ──(阻塞)被唤醒后到交付点──────▶ do_thread_exit ──▶ zombie
+最后一个把 thread_count 减到 0 ──▶ p->zombie（进程码已由 A 钉死）
+```
+
+- 顺序**不确定**：谁先到交付点谁先死。这就是「自我执行层」的必然结果——
+  不能远程 `set_zombie`（`kthread_kill_draft.md` §四.4）。
+- A 无需逐个驱动；它 fan-out 完就可以自己走 `do_thread_exit`。
+
+**`task::kill_waiter`（单等待者）**：给「想等目标死」的 killer 用。
+
+```
+// victim 到 zombie（do_thread_exit 内，持 task_lock）：
+task* w = t->kill_waiter; t->kill_waiter = nullptr;
+// 出锁后唤醒 w；w 被唤醒后重查谓词（目标 zombie？thread_count？）
+```
+
+- v1 **单等待者**：一个 task 只能有一个 killer 在上面等；够 `exit_group`（唯一
+  发起者）与未来「kill 后 wait」用。多等待者要等进程表 / `wait4`。
+- 唤醒必须在**锁外**（对齐 futex `bq_flush_pending` 两段式），锁序登记
+  `Docs/LockDiscipline.md`。
+
+**双发起竞态（必须挡住）**：A、B 同时 `exit_group`，若都登记
+`other->kill_waiter = self` 并互等 → 死锁。用 §7.1 的
+`group_exit_in_progress` 选举：只有胜出者是发起者、可等待；败者直接当 victim
+走 `do_thread_exit`，不登记 waiter。
+
+**v1 默认异步不等**：`exit_group` 广播后发起者直接 `do_thread_exit`，不阻塞。
+理由：
+
+1. 进程码已由发起者钉死（§7.2），不依赖「发起者是最后一个」；
+2. 避免与 §7.5「不可打断阻塞」边界耦合——若兄弟永远不到交付点，等待的发起者
+   会连带整个进程永久挂起（不等则兄弟挂着、进程同样完不成，但发起者不必陪挂）；
+3. `exit_group` 是 `[[noreturn]]`，ABI 没有「等等再退」的语义。
+
+等待能力作为 **opt-in** 留给将来（例如测试要确定性顺序、或定向 kill 要
+「kill 后 wait」），不进入 v1 的 `exit_group` 默认路径。
+
+### 7.5 不可打断阻塞：只保证「醒来时发现已死」（已定）
+
+v1 **不承诺**能立即杀掉卡在不可打断阻塞（如 `cli` 自旋、不可中断等待）的兄弟。
+保证只有一条：**它一旦被唤醒、走到交付点，就发现 `pending` 并自裁**。
+
+- 这是「到点自裁」语义的必然边界，与 `kthread_kill_draft.md` §六.1 一致；
+- 后果：这类兄弟会延迟（甚至永远推迟）`thread_count` 归零，从而推迟
+  进程 zombie；
+- 要做「立即杀」，需在等待队列做取消 / 栈手术 / NMI 注入，**单列一版**，
+  本稿不做（设计方 2026-12-10：改动有点大，先不碰）。
+
 ---
 
-## 8. `uthread_kill` v1 定义（terminate，不是 cancel）
+## 8. `uthread_kill` v1 定义（terminate；本轮不开用户调用号）
+
+**已定 2026-12-10：本轮只攻 `exit_group`，`uthread_kill` 不给用户态开调用号，
+只作为内核内部 terminate 骨架存在。** 理由：先让组终止这条主链路跑通，通用
+互杀（权限 / 取消语义 / 句柄）留到后面单独一版。
 
 - **v1 = terminate**：victim 直接死，不承诺 cleanup handler / TLS 析构 /
-  cancel point / 可捕获。文档与 ABI 都写清。
-- 授权见 §4.3（能力句柄 + 同进程）。
-- 结算：命中后走 `do_thread_exit`；`termination.kind = killed`（`termination_kind_t`
-  增一档），`exit_status = 128 + 信号号` 口径**待拍板**（`kthread_kill_draft.md`
-  §十.3 把这项留到 uthread 时再谈，现在到了）。
-- 是否给用户态暴露 `uthread_kill` 调用号、冻结时机 → §12 待拍板。
+  cancel point / 可捕获。
+- 授权：本轮无对外入口，故无授权面；将来见 §4.3（能力句柄 + 同进程）。
+- 结算：命中后走 `do_thread_exit`；`termination.kind = killed`
+  （`termination_kind_t` 增一档）。
+- **`killed` 的 `exit_status` 口径已定：`128 + 信号号`**（设计方 2026-12-10）。
+  组终止的兄弟线程用一个内部「组终止伪信号号」`TERMINATE_CODE`（值待定，§7.2）。
+- 用户调用号 / 冻结时机：**不排期**，等 `exit_group` 稳定后再议。
 
 ---
 
@@ -365,6 +480,8 @@ if (rem == 0) {
 | 5 | 用户阻塞入口无 pending 检查 | `nanosleep` / `futex_wait` / ring-full `write` 入队前 + 唤醒后各查一次 |
 | 6 | `kill_pending` bool 与未来位图两套 | 合并为 `pending_signals` 位图 + `pending_status/kind`（§3.1） |
 | 7 | `atomic_load` 各调用点分散 | 统一收口到 `user_deliver_pending(t)`（§5.2） |
+| 8 | 无「等目标死」能力 | 新增 `task::kill_waiter`（单等待者）+ `do_thread_exit` 出锁唤醒（§7.4） |
+| 9 | `do_exit_group` 无发起者选举 / 无进程码闸 | 加 `group_exit_in_progress` + `group_exit_locked`（§7.1/§7.2） |
 
 ---
 
@@ -375,21 +492,25 @@ c1 纯重构：kill_pending → 通用 pending（位图 + status/kind）；
            request_kill 拆成 send_pending + 策略包装；抽出 pending_hit(t)。行为不变。
 c2 机制  ：user 阻塞入口（nanosleep / ring-full write，futex 落地后补）加 pending 检查 +
            唤醒；用户回用户态路径接入 user_deliver_pending()。
-c3 功能  ：exit_group 广播 + 唤醒 + 组退出码单写点；验收多线程含阻塞兄弟。
+c3 功能  ：exit_group（class 1 SHADOW）+ 发起者选举 + 进程码单写 + 广播 + 唤醒；
+           验收多线程含阻塞兄弟（默认异步不等）。
 c4 功能  ：resume 重定向 trampoline（§6.3），使自旋兄弟也能及时交付。
-c5 功能  ：uthread_kill + 能力谓词 + termination_kind::killed + 128+sig 口径。
+c5 可选  ：kill_waiter 的 opt-in「等目标死」路径（§7.4）；v1 默认路径不依赖它。
+c6 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 128+sig；
+           **不开用户调用号**，排在 exit_group 稳定之后。
 ```
 
 - c1 是纯重构，单独 commit（§7.2 拆改分离）；
 - c3 之前若只有方案 B，自旋兄弟延迟退出属已知边界，commit message 写明；
-- c5 依赖 §12 的权限/ABI 拍板，可最后做。
+- c5/c6 均非 exit_group 主链路的阻塞项。
 
 ---
 
 ## 11. 验收判据
 
 1. **exit_group 有阻塞兄弟**：线程 A `nanosleep(长)`，线程 B `exit_group` →
-   A 被唤醒并退出、B 退出、`process->zombie` 成立、退出码 = B 的 status。
+   A 被唤醒并退出、B 退出、`process->zombie` 成立；**进程码 = B 的 status**，
+   A 的线程码 = `128+TERMINATE_CODE`（各自 `uctx` 可见）。
 2. **exit_group 有自旋兄弟**（仅方案 A 必过）：线程 A 纯自旋（无 syscall），
    B `exit_group` → A 在有限时间内被 resume 重定向结算。
 3. **单线程 exit_group == exit**：行为与 `exit` 一致（退出码、reap）。
@@ -399,20 +520,37 @@ c5 功能  ：uthread_kill + 能力谓词 + termination_kind::killed + 128+sig �
 7. **无泄漏**：任一交付路径后 `thread_count` 递减正确、AS refcount 归零才析构
    （KVM 双核压测）。
 8. **锁序**：`threads_lock` / `task_lock` 无 ABBA；登记 `Docs/LockDiscipline.md`。
+9. **双发起不死锁**：A、B 同时 `exit_group` → 一个当发起者、一个当 victim；
+   无「互设 kill_waiter 互相等」，进程最终 `zombie`。
+10. **进程码不被最后兄弟篡改**：兄弟线程后死也不改 `p->exit_status`（group 闸）。
+11. **kill_waiter（若 c5 落地）**：killer 登记后被 victim 死亡唤醒；唤醒在
+    锁外；对已死目标登记安全（幂等）。
 
 ---
 
-## 12. 待设计方拍板
+## 12. 已拍板 / 剩余待定
 
-1. **抢占交付方案 A / B**：本稿推荐 A（resume 重定向）；B 是最小实现。
-2. **pending 字段形态**：存储位置**已定 A**（统一存 `task`，见 §3.3）。**剩余**：
-   位图 + `status/kind` 是否现在就合并 `kill_pending`，还是并存到信号系统
-   正式化时再合（§3.1 建议合并）。
-3. **`uthread_kill` 是否给用户态开调用号**、何时冻结；v1 只做内核内部 terminate 也可。
-4. **`termination_kind_t::killed` 的 `exit_status` 口径**：`128 + 信号号` 还是独立编码。
-5. **能力句柄的落地时点**：v1 用「同进程」兜底，句柄表随进程表 / `wait4` 一起做？
-6. **组退出码字段命名**：`group_exit_locked` 与 `termination` 的关系。
-7. **`exit_group` 是否同步唤醒「不可打断阻塞」**：仍按已知边界（不承诺）？
+### 12.1 已拍板（2026-12-10）
+
+| # | 项 | 结论 |
+|---|---|---|
+| 1 | 抢占交付方案 | **A**（resume 重定向 trampoline） |
+| 3 | `uthread_kill` 用户调用号 | **不开**；先攻 `exit_group`，kill 骨架随后 |
+| 4 | `killed` 的 `exit_status` | **`128 + 信号号`** |
+| 5 | 能力句柄 | **暂不做**；本轮只落 `exit_group`（组资格授权） |
+| 5b | `kill_waiter` | 采用：`task::kill_waiter`（单等待者）；`exit_group` v1 默认异步不等，等待为 opt-in（§7.4） |
+| 6 | 退出码归属 | 线程码各写各的 `uctx`（`killed=128+TERMINATE_CODE`）；进程码由**发起者**单写（§7.2） |
+| 7 | 不可打断阻塞 | **不承诺立即杀**；只保证「醒来后发现已死」；立即杀单列一版（§7.5） |
+
+### 12.2 剩余待定
+
+1. **`TERMINATE_CODE` 的具体值**（组终止伪信号号）：建议与用户信号号段分开，
+   避免和真信号混淆（§7.2）。
+2. **`kill_pending` 合并时点**：存储已定 A；现在就把 `kill_pending` 并进
+   `pending_signals`，还是并存到信号系统正式化时再合（§3.1 建议 c1 一并合并，
+   因为 c1 本来就要动这块，低风险）。
+3. **`kill_waiter` 的 opt-in 路径是否随 c3 一起落**（还是等 c5）：不影响
+   `exit_group` 主链路。
 
 ---
 
