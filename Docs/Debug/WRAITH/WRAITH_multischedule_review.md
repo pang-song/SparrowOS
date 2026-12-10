@@ -2,7 +2,7 @@
 
 - **日期**：2026-09-17
 - **性质**：**纯静态**（只读源码/文档 + 只读工具阅读）。**未运行任何被测代码**：没插电、没跑 QEMU/tcg-trace/selfcheck、没 make/ninja、没改内核源码。
-- **输入**：样本报告 `analysis/w22_01_report.md`、`analysis/w13/w13_report.md`；战报 `Docs/Debug/WRAITH.md`；源码树 `/home/PS/PS_git/OS_pj_uefi/kernel`（HEAD `50f6c0e` 附近）。
+- **输入**：样本报告 `analysis/w22_01_report.md`、`analysis/w13/w13_report.md`；战报 `Docs/Debug/WRAITH.md`；源码树 `~/PS_git/OS_pj_uefi/kernel`（HEAD `50f6c0e` 附近）。
 - **目标**：穷举「**同一 task 重叠地在 ≥2 个核上被执行 / 被 ≥2 个核的调度器同时认领**」以及「**调度重入（sched 套 sched，含 IRQ 中 resched→sched）**」的所有代码路径 + 精确 `file:line` + 最小交错时序。
 - **裁定原则**：把已钉死的三枚样本事实当**硬约束**，收窄到能同时解释它们的机制：
   - w22：`NVMe CQ 中断 → idt_vec_demux_entry(默认分支) → resched(raw_frame) → next_task_with_routine → sched`；`#PF@RIP=0` 首爆、异常帧被同栈 `sched()` 覆盖；**中断上下文里跑整段调度**。
@@ -297,7 +297,7 @@ cq_interrupt_handler(>64 waiters):
 2. `probe_verbose=1/0/无探针` 三档对照异常率 + 宿主负载（2~4×`yes`）。
 3. 命令沿用 `WRAITH.md §5/§8`：
    ```
-   cd /home/PS/PS_git/OS_pj_uefi/kernel
+   cd ~/PS_git/OS_pj_uefi/kernel
    Tools/tcg-trace/tcg-trace.sh --tag sv --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
    ```
 

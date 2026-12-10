@@ -6,11 +6,11 @@
 ## 30 秒上手
 
 ```bash
-cd /home/PS/PS_git/OS_pj_uefi/kernel
+cd ~/PS_git/OS_pj_uefi/kernel
 
 # 0) patched QEMU 自检（TCG / KVM 各一次）
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 Tools/tcg-trace/tcg-trace.sh --selfcheck
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 Tools/kvm-run/kvm-run.sh   --selfcheck
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 Tools/tcg-trace/tcg-trace.sh --selfcheck
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 Tools/kvm-run/kvm-run.sh   --selfcheck
 
 # 1) 三类战役
 Tools/incidence/run_camp.sh tcg 100 tcr                # TCG 默认档

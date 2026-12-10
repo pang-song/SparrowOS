@@ -90,7 +90,7 @@ SparrowOS 在 **SMP 多核 + TCG 软件模拟** 下，于 **NVMe 并行初始化
 
 ```bash
 # 工具：kernel/Tools/tcg-trace/tcg-trace.sh（TCG + trace + 体积帽 + 可选内存转储）
-cd /home/PS/PS_git/OS_pj_uefi/kernel
+cd ~/PS_git/OS_pj_uefi/kernel
 
 # 单次（TCG -cpu max，SMP=6 由脚本内部 -smp 6；命中 PANIC/kshell/超时/超帽即停）
 Tools/tcg-trace/tcg-trace.sh --tag probe --timeout 40 --cap-gb 1
@@ -118,7 +118,7 @@ Tools/tcg-trace/tcg-trace.sh --tag hunt --repeat 40 --dump-vmcore
 **WRAITH 专用抓取配方**（工具见武器库 §3）：
 
 ```bash
-cd /home/PS/PS_git/OS_pj_uefi/kernel
+cd ~/PS_git/OS_pj_uefi/kernel
 # 带官方 vmcore 的连跑（只留 PANIC/FAULT；建议叠 2~4×yes 负载）：
 Tools/tcg-trace/tcg-trace.sh --tag w --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
 ```

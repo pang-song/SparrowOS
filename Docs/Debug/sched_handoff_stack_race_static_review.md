@@ -59,9 +59,9 @@ init 变长改变的是宿主 TCG 的 vCPU 线程调度历史/设备模型相位
 
 ### 2.1 环境
 
-- 工作树：`/home/PS/PS_git/OS_pj_uefi/kernel-rfs-port`（只读使用其**已编译产物**；
+- 工作树：`~/PS_git/OS_pj_uefi/kernel-rfs-port`（只读使用其**已编译产物**；
   该树另有 subagent 在改代码，本次审查未写入该树）。
-- QEMU：`/home/PS/PS_git/qemu/build/qemu-system-x86_64`（含 ioport80 魔法断点补丁）。
+- QEMU：`~/PS_git/qemu/build/qemu-system-x86_64`（含 ioport80 魔法断点补丁）。
   系统 `libnfs` 已升到 7.0.2，该构建需要 6.0.2 的 soname，用：
   `LD_LIBRARY_PATH=/tmp/qemu-libs/usr/lib`（从 pacman 缓存解包）。`--selfcheck` PASS。
 - 镜像：`VMresources/ravenfs-data-rfsport.img`（`RAVENFS_NS=` 传入）。
@@ -483,15 +483,15 @@ mkdir -p /tmp/qemu-libs && cd /tmp/qemu-libs
 bsdtar xf /var/cache/pacman/pkg/libnfs-6.0.2-5-x86_64.pkg.tar.zst usr/lib/
 
 # 2) 自检魔法断点
-cd /home/PS/PS_git/OS_pj_uefi/kernel-rfs-port
+cd ~/PS_git/OS_pj_uefi/kernel-rfs-port
 LD_LIBRARY_PATH=/tmp/qemu-libs/usr/lib \
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 \
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
   Tools/tcg-trace/tcg-trace.sh --selfcheck
 
 # 3) 连跑，故障时 dump vmcore（不改任何源码；stage_esp 会刷新共享 ESP 镜像）
 LD_LIBRARY_PATH=/tmp/qemu-libs/usr/lib \
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 \
-RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
+RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   Tools/tcg-trace/tcg-trace.sh --timeout 300 --tag myrepro \
     --repeat 6 --dump-fault-only --dump-vmcore
 ```

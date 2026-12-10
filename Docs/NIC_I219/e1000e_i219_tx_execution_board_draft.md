@@ -89,7 +89,7 @@
 
 **代码**：`02be8f1` + `a9d64f2`；TCG（82574）`status=OK`。
 
-- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 部署：`cd ~/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
 - 启动：按既有流程（GRUB 另开 session）。
 - **看 `[e1000e] phy` 行**（现在 page 0 走 **addr 2**）：
   - 若 `id=0x015400aX`（高 24 位 `0x015400`）→ **PHY 一直可达**，
@@ -124,7 +124,7 @@
 
 **代码**：`4f0650c` + `ab91e15`；TCG（82574）`status=OK`。
 
-- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 部署：`cd ~/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
 - 启动：按既有流程（GRUB 另开 session）。
 - **预期 `[e1000e] pch:` 行**（新）：
   - `gate ok`
@@ -186,7 +186,7 @@
 **代码**：`d2c8e32`（H2b.1 sleep/enter 日志）+ `6d9f5a5`（H2c）。
 TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
 
-- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 部署：`cd ~/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
 - 启动：按既有流程。
 - **先验证 H2b.1**：日志里应出现 `online_body: enter` / `phy: prepare begin` /
   `pch: enter gate` 等 begin 行；作业期间 caps lock 应能切换（或至少系统
@@ -224,7 +224,7 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
 **代码**：`4995bc1`（含 H2b.1/H2c）。TCG 1000 分支：
 `partner 1000=full`、`speed=1000`、`stable=yes samples=15 waited_ms=1415`。
 
-- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 部署：`cd ~/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
 - 启动后看：
   - `phy: partner 1000=full (stat1000=0x....)`；
   - `phy: link-up workaround applied speed=1000 fd=1`；
@@ -264,7 +264,7 @@ TCG：`link state=up speed=1000 fd=1`、`stable=yes samples=8 waited_ms=715`。
 **代码**：`5433f76`（含 H2d/H2c/H2b.1）。TCG：`partner 1000=full`、
 `speed=1000`、`stable=yes 1422ms`。
 
-- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 部署：`cd ~/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
 - 启动后看（顺序可能变）：
   - `phy: partner 1000=unknown (stat1000=0x0000 rc=0)` —— 10M 时正常；
   - 1G 窗口出现时应变成 `partner 1000=full`；
@@ -318,7 +318,7 @@ TCG：`status=OK`，`controller ready, src MAC 52:54:00:12:34:56`，
 LpVice 侧三条正则（`RE_SENT`/`RE_READY`/`RE_CYCLE`）当场验证全匹配，
 `len == 14 + len("Hello,World") == 25`。
 
-- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 部署：`cd ~/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
 - **先武装接收端**（先武装、后冷启动）：LpVice 上
   `spdb-hello-arm`（3 帧 / 900 s）或常驻 `install_spdb_rx.sh`。
 - 启动后看：
@@ -375,7 +375,7 @@ reject: not_ready=0 no_room=0 bad_len=0 bad_arg=0 bad_status=0 stuck=0
 > TCG 的 `elapsed_ms=0` 是虚拟时钟只走了几百 µs，`fps` 由微秒外推、**不代表吞吐**；
 > 实机才有效。
 
-- 部署：`cd /home/PS/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
+- 部署：`cd ~/PS_git/OS_pj_uefi && ./installandtestonthismechain.sh`
 - 脚本已自动包含（hello 之后、offline 之前）：
   `e1000e burst 64 1000` → `status` → `kglog` → `log flush`，然后
   `e1000e burst 1500 1000` → 同样收尾。一次启动跑完全套。

@@ -19,7 +19,7 @@
 #   TMO        TCG 单轮超时（默认 45；卡死轮吃满它，绿轮实测 ~7s）
 #   KMO        KVM 单轮超时（默认 45；绿轮实测 ~2-3s）
 #   D_CATS     -d 档位（透传给 tcg-trace.sh，见 TCG_TRACE_ARSENAL §3.1/§9）
-#   QEMU_BIN   patched QEMU（默认 /home/PS/PS_git/qemu/build/qemu-system-x86_64，
+#   QEMU_BIN   patched QEMU（默认 ${HOME}/PS_git/qemu/build/qemu-system-x86_64，
 #              须带 ioport80 魔法断点补丁，先 --selfcheck）
 #   CAMP_WORK  台账目录（默认 $SPARROW_DEBUG_STORE/incidence）
 #
@@ -41,7 +41,7 @@ OUT="$STORE/traces"
 WORK="${CAMP_WORK:-$STORE/incidence}"
 RES="$WORK/${MODE}_${PREFIX}.tsv"
 LOG="$WORK/${MODE}_${PREFIX}.tool.log"
-export QEMU_BIN="${QEMU_BIN:-/home/PS/PS_git/qemu/build/qemu-system-x86_64}"
+export QEMU_BIN="${QEMU_BIN:-${HOME}/PS_git/qemu/build/qemu-system-x86_64}"
 
 mkdir -p "$WORK" "$OUT"
 printf 'tag\ttool_result\treason\telapsed\tclass\tdetail\twall_s\n' >"$RES"

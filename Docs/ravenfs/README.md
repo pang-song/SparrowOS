@@ -5,7 +5,7 @@
 
 ## ① 源真值（唯一权威）——独立仓库,面向原型开发
 
-    /home/PS/PS_git/OS_pj_uefi/ravenfs/
+    ~/PS_git/OS_pj_uefi/ravenfs/
 
 | 内容 | 路径（相对 ravenfs/） |
 |------|----------------------|

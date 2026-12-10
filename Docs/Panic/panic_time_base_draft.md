@@ -203,7 +203,7 @@ panic_time: now epoch=1793457645 ns=000604562 src=2 us_ok=1
 KVM 普通启动（panic.mvp=0）2/2 到达 `##KSH_READY##`，无 panic；AP wake
 延迟从 TCG 的 `0 ns` 变成 40–98 µs，说明 TSC 确实在走。
 
-工具备注：本机 `Tools/kvm-run` 默认的 patched QEMU（`/home/PS/PS_git/qemu/build`）
+工具备注：本机 `Tools/kvm-run` 默认的 patched QEMU（`~/PS_git/qemu/build`）
 目前加载失败（`libnfs.so.16`，系统只有 libnfs 7 / `.so.17`）。本轮改用系统
 `qemu-system-x86_64`（11.1.2）+ `QEMU_BIN=` 覆盖，停机判据走串口正则而不是
 魔法断点；这不影响时间源验收，但 `--ring` / vmcore 打捞本轮不可用。

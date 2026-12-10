@@ -26,7 +26,7 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SELF_DIR/../../.." && pwd)"   # e2e → spdb → Tools → kernel
-BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"
+BASE="${BASE:-${HOME}/PS_git/OS_pj_uefi}"
 
 ACCEL=tcg
 TIMEOUT=180

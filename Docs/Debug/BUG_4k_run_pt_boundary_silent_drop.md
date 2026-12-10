@@ -12,7 +12,7 @@
 ## 1. 症状与复现
 
 TCG 启动（`./VMtest-nosudo.sh Debug --headless --timeout 840 --log <file> --scratch`，
-工作目录 `/home/PS/PS_git/OS_pj_uefi`）：
+工作目录 `~/PS_git/OS_pj_uefi`）：
 
 - kernel.elf 跑过 `BSP online`（kinit.cpp:174），在 `ap_init_one_by_one()`
   （`APs_bringup` 打印起点）之前的 GS 复杂体初始化循环里 **#PF**：
@@ -121,11 +121,11 @@ TCG 启动（`./VMtest-nosudo.sh Debug --headless --timeout 840 --log <file> --s
 ## 6. 验证（必须全过才算关单）
 
 ```bash
-cd /home/PS/PS_git/OS_pj_uefi/kernel
+cd ~/PS_git/OS_pj_uefi/kernel
 make kernel.elf -j2
 make initramfs kernel_resources      # 重打 kernel.elf 进 initramfs.img
 
-cd /home/PS/PS_git/OS_pj_uefi
+cd ~/PS_git/OS_pj_uefi
 ./VMtest-nosudo.sh Debug --headless --timeout 840 \
     --log /tmp/opencode/tcg/tailfix_<tag>.log --scratch
 ```
@@ -167,7 +167,7 @@ CI_MAGICBP → stock QEMU 能力门再降 NONE，见 §5）。要坐实 shell，
 patched QEMU，全部改副本，不碰人类工件）：
 
 ```sh
-cd /home/PS/PS_git/OS_pj_uefi
+cd ~/PS_git/OS_pj_uefi
 printf 'help\napic\nexit\n' > /tmp/opencode/kshell-ci/cmds.txt
 KSHELL_CI_WORK=/tmp/opencode/kshell-ci QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
   kernel/Tools/kshell-ci/run-ci.sh Debug &        # 起 VM（-s -S，gdb :1234）

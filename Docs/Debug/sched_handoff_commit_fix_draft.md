@@ -21,8 +21,8 @@
 抓取命令（每个样本 8.1 GB 物理转储 + 1.0 GB 虚拟视角 core + `.vmcore.regs` 全 CPU 寄存器）：
 
 ```sh
-cd /home/PS/PS_git/OS_pj_uefi/kernel
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 \
+cd ~/PS_git/OS_pj_uefi/kernel
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
   Tools/tcg-trace/tcg-trace.sh --tag fx003 --timeout 45 --dump-vmcore --mkcore
 ```
 

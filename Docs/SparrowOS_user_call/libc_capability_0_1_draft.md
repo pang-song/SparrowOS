@@ -7,7 +7,7 @@
 > 「0.1 的完整调用清单（TLS / 启动期到底需要哪些）」。
 >
 > 硬件依据：Intel SDM 325462-091（Combined Vol 1/2A-D/3A-D/4）。
-> 本机已转换出可检索副本：`/home/PS/Documents/05-硬件与OS规范/Intel/sdm_txt/`
+> 本机已转换出可检索副本：`~/Documents/05-硬件与OS规范/Intel/sdm_txt/`
 > （`INDEX.md` 为章节索引，`by_chapter/vol*/ch*.plain.txt` 按章切分）。
 > 下文引用格式 `SDM Vol x ch y`，具体行号指向该副本。
 

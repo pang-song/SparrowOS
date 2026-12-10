@@ -919,7 +919,7 @@ sham 0.52（低 4.1×）、每行每 64ms 24 万上下、soak 与常规段同速
 
 ### 2.30 他山之石：把 R5 放进 DDR5 文献里对照
 
-入口：`/home/PS/Downloads/DDR5-Rowhammer/01_attacks/`（7 篇 PDF，配套 README 索引）。
+入口：`~/Downloads/DDR5-Rowhammer/01_attacks/`（7 篇 PDF，配套 README 索引）。
 全文用 `pdftotext -layout` 解到临时目录读，不入库。本节只记**能改我们结论**的部分，
 不抄摘要。
 

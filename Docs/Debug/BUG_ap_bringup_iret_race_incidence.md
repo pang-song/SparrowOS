@@ -44,7 +44,7 @@
 |---|---|
 | 工作树 | `master` @ `4861fe4`（含当日未提交改动：`kinit.cpp` 注释调整、`boot.cfg` 关掉 log sink / e1000e / r8169 探针） |
 | 构建 | `make kernel_resources` 全绿；`kernel.elf` 11-05 16:42、`initramfs.img` 11-05 17:05（含新 `boot.cfg`） |
-| QEMU | `/home/PS/PS_git/qemu/build/qemu-system-x86_64`（ioport80 魔法断点补丁），TCG / KVM 两侧 `--selfcheck` 均 **PASS** |
+| QEMU | `~/PS_git/qemu/build/qemu-system-x86_64`（ioport80 魔法断点补丁），TCG / KVM 两侧 `--selfcheck` 均 **PASS** |
 | 加速器 | TCG 默认档：`-cpu max,+x2apic` + `-D -d in_asm,int,guest_errors,unimp,cpu_reset,pcall`；<br>TCG 去档：同参数但 `D_CATS=int`（只砍 `in_asm`，`check_exception` 的 dump 属 `CPU_LOG_INT`，取证不残，见 §5）；<br>KVM：`-cpu host,+invtsc`（硬编码，不落 trace） |
 | 资源 | `-smp 6 -m 8192`，宿主 22 核 / 30 GiB；镜像 `VMresources/{efi_partion.img, arch-root.qcow2, ravenfs-data.img}` |
 | 每轮 | TCG ~8 s（卡死轮 45 s 超时上限）；KVM ~2–3 s（同 45 s 上限） |
@@ -284,9 +284,9 @@ v2 的做法：只认 `check_exception` 块，块内前 300 行找 `^RIP=` 或 `
 ## 7. 复现命令（回归口径）
 
 ```sh
-cd /home/PS/PS_git/OS_pj_uefi/kernel
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 Tools/tcg-trace/tcg-trace.sh --selfcheck
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 Tools/kvm-run/kvm-run.sh   --selfcheck
+cd ~/PS_git/OS_pj_uefi/kernel
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 Tools/tcg-trace/tcg-trace.sh --selfcheck
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 Tools/kvm-run/kvm-run.sh   --selfcheck
 
 # 批量战役 + 逐轮分类（工具已入仓 Tools/incidence/；台账落 $SPARROW_DEBUG_STORE/incidence）
 Tools/incidence/run_camp.sh tcg 100 tcr               # TCG 默认档（in_asm,int,...）

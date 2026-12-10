@@ -1,4 +1,4 @@
-此文档是在/home/PS/PS_git/OS_pj_uefi/kernel/Docs/abi/page_table_switch.drawio这个顶层设计之后对init_tmp_table的生命周期以及结构进行设计的文档。
+此文档是在~/PS_git/OS_pj_uefi/kernel/Docs/abi/page_table_switch.drawio这个顶层设计之后对init_tmp_table的生命周期以及结构进行设计的文档。
 首先这个表是低一半页表，总体结构：
 [0,32T)临时蹦床，给uefi_loader从loader跳到init.elf入口处
 [32T,128T)活动区，这个地区才是init.elf的mmu可以为所欲为，自由映射的地方

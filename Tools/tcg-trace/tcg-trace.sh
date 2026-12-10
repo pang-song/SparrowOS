@@ -23,7 +23,7 @@
 #     --stop-on RE  串口命中即停的正则（默认 'PANIC|##KSH_READY##|#WF#'）
 #     --fwcfg STR   追加 -fw_cfg（可重复）；如 'name=opt/sparrow/test,string=fonly'
 #     --repeat N     连跑 N 次，抓到任一异常样本即停（默认 1）
-#     --base DIR     共享资源根（默认 /home/PS/PS_git/OS_pj_uefi；管 VMresources/
+#     --base DIR     共享资源根（默认 ${HOME}/PS_git/OS_pj_uefi；管 VMresources/
 #                    host_tools/edk2。⚠️ kernel 产物不走 BASE——固定取脚本所在
 #                    仓库根，worktree 里跑即验证该树的构建）
 #     --dump-always  连正常样本也转储（默认只对 PANIC/HANG/SIZECAP 转储）
@@ -58,7 +58,7 @@
 # =============================================================================
 set -uo pipefail
 
-BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"
+BASE="${BASE:-${HOME}/PS_git/OS_pj_uefi}"
 SMP="${SMP:-6}"
 # -d 日志档位可用环境变量覆盖（默认档位与档位纪律见 ARSENAL §9）。
 # 对照实验入口：D_CATS=int ⇒ 去掉 in_asm 大落盘，只留 int 事件（含 check_exception

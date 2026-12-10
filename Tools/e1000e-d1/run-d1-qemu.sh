@@ -21,7 +21,7 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
-BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"
+BASE="${BASE:-${HOME}/PS_git/OS_pj_uefi}"
 VM="$BASE/VMresources"
 MT="$BASE/host_tools/mtools/usr/bin"
 BOOTLOADER="${BOOTLOADER:-$BASE/edk2/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi}"

@@ -137,7 +137,7 @@ else_trace rbp 链 {rip,rbp} ≤64 帧
 - 内核侧可仿 `initramfs_lookup`（src/init/initramfs_lookup.cpp）写一个基于 Kspace 窗口的 panic 版
 
 **源码打包形态（已拍板）**：258 个源文件作为**独立条目 `/src/<relpath>`** 进 initramfs.img，
-与编译路径一致（`/src/arch/x86_64/panic.cpp` ↔ `/home/PS/.../src/arch/x86_64/panic.cpp`）。
+与编译路径一致（`/src/arch/x86_64/panic.cpp` ↔ `~/.../src/arch/x86_64/panic.cpp`）。
 这是 VFS 的芽孢：未来每个文件即一个 inode（initfs 已有 inode/簇体系，见 src/fs/fs_document.md）。
 
 ## 6. 策略树（QR 布局）

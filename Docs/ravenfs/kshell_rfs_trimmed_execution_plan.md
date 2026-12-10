@@ -258,13 +258,13 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 ## 6. CI 执行口径（测试组必读）
 
 ```sh
-cd /home/PS/PS_git/OS_pj_uefi
+cd ~/PS_git/OS_pj_uefi
 # 0) 先杀干净旧 QEMU（否则 qcow2 写锁失败）
 pgrep -af qemu-system | grep -v pgrep
 # 1) 构建（g++ 路径）
 make -C kernel kernel_resources
 # 2) 起 CI VM（后台；patched QEMU + gdb 桩）
-QEMU_BIN=/home/PS/PS_git/qemu/build/qemu-system-x86_64 kernel/Tools/kshell-ci/run-ci.sh Debug &
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/Tools/kshell-ci/run-ci.sh Debug &
 # 3) gdb 驱动（必须保持 stdin 打开；< /dev/null 会在首个 STOP 后 detach）
 sleep 240 | KSHELL_CI_CMDS=<case-file> KSHELL_CI_CONFIRM=yes \
   gdb -q -ex "set confirm off" -ex "target remote :1234" \

@@ -11,8 +11,10 @@
 // 复用内核侧 src_loc.h 的 hash44，保证宿主与内核同一算法、杜绝漂移
 #include "../src/include/abi/src_loc.h"
 
+// 官方构建由 CMake 注入 CMAKE_SOURCE_DIR（见根 CMakeLists.txt）；
+// 手工编译时退回当前工作目录，避免把开发者本机绝对路径写进仓库。
 #ifndef PJ_ROOT_PATH
-#define PJ_ROOT_PATH "/home/PS/PS_git/OS_pj_uefi/kernel"
+#define PJ_ROOT_PATH "."
 #endif
 
 constexpr char SRCLOC_JSON[] = "srcloc.json";

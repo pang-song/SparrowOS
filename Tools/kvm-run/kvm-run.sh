@@ -22,7 +22,7 @@
 #     --fwcfg STR     追加 -fw_cfg（可重复）；如 'name=opt/sparrow/test,string=mode=full'
 #     --cpu SPEC      CPU 型号（默认 'host,+invtsc'，勿轻易改）
 #     --outdir DIR    输出目录（默认 $SPARROW_DEBUG_STORE/traces，回退 <BASE>/VMresources/traces）
-#     --base DIR      仓库布局根（默认 /home/PS/PS_git/OS_pj_uefi）
+#     --base DIR      仓库布局根（默认 ${HOME}/PS_git/OS_pj_uefi）
 #     --stop-on RE    串口命中即停正则（默认 '#TB#|#WF#|PANIC'）
 #     --repeat N      连跑 N 次，命中任一样本即停（默认 1）
 #     --skip-noise-re RE  命中该正则判【噪声】：不转储、不算异常、连跑继续
@@ -31,7 +31,7 @@
 #     --ring          异常停止时（隐含 --mkcore）再 ring-dump 打捞 wraith_test_ring 并打印
 #     --selfcheck     只校验 QEMU_BIN 是否带 ioport80 魔法断点补丁（不启动 VM）
 #     -h|--help
-#   环境: QEMU_BIN(默认 /home/PS/PS_git/qemu/build/qemu-system-x86_64，须带 ioport80 补丁)
+#   环境: QEMU_BIN(默认 ${HOME}/PS_git/qemu/build/qemu-system-x86_64，须带 ioport80 补丁)
 #         SPARROW_DEBUG_STORE(默认 /mnt/huge_data/sparrowos_debug)
 #         RING_SYM(默认 wraith_test_ring)
 #
@@ -42,7 +42,7 @@
 # =============================================================================
 set -uo pipefail
 
-BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"   # 共享资源根（VMresources/host_tools/edk2）；kernel 产物走 REPO_ROOT
+BASE="${BASE:-${HOME}/PS_git/OS_pj_uefi}"   # 共享资源根（VMresources/host_tools/edk2）；kernel 产物走 REPO_ROOT
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 同 tcg-trace：kernel 产物固定取脚本所在仓库根，worktree 里跑即验证该树
 REPO_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
@@ -51,7 +51,7 @@ OUT_HUMAN="${OUT_HUMAN:-$REPO_ROOT/out/human}"
 INIT_ELF="${INIT_ELF:-$OUT_HUMAN/init.elf}"
 KERNEL_ELF="${KERNEL_ELF:-$REPO_ROOT/build-gcc/kernel.elf}"
 INITRAMFS_IMG="${INITRAMFS_IMG:-$OUT_HUMAN/initramfs.img}"
-QEMU_BIN="${QEMU_BIN:-/home/PS/PS_git/qemu/build/qemu-system-x86_64}"
+QEMU_BIN="${QEMU_BIN:-${HOME}/PS_git/qemu/build/qemu-system-x86_64}"
 SMP="${SMP:-6}"
 CPU="${CPU:-host,+invtsc}"
 

@@ -460,7 +460,7 @@ overlay 转成 raw 再挂载一次即可稳定复现。
 ## 8. 复现命令（最小集）
 
 ```bash
-R=/home/PS/PS_git/OS_pj_uefi/ravenfs
+R=~/PS_git/OS_pj_uefi/ravenfs
 A=$R/build_v20/tools/rfs_admin/rfs_admin
 
 # D2：删除后树不收缩

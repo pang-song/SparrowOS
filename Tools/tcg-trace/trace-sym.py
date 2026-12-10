@@ -102,8 +102,8 @@ def a2l(elf, addrs):
 def main():
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument('trace')
-    ap.add_argument('--init', default='/home/PS/PS_git/OS_pj_uefi/kernel/init.elf')
-    ap.add_argument('--kernel', default='/home/PS/PS_git/OS_pj_uefi/kernel/kernel.elf')
+    ap.add_argument('--init', default=os.path.expanduser('~/PS_git/OS_pj_uefi/kernel/init.elf'))
+    ap.add_argument('--kernel', default=os.path.expanduser('~/PS_git/OS_pj_uefi/kernel/kernel.elf'))
     ap.add_argument('--start', default='auto')
     ap.add_argument('--only-domain', default=None, choices=['init', 'kernel'],
                     help='只输出该链接域的指令行（事件/寄存器 dump 仍保留）')

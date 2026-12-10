@@ -18,7 +18,7 @@
 # ════════════════════════════════════════════════════════════════
 set -euo pipefail
 
-BASE_DIR="/home/PS/PS_git/OS_pj_uefi"
+BASE_DIR="${HOME}/PS_git/OS_pj_uefi"
 # kernel 产物取脚本所在仓库根（worktree 友好：在哪个树跑 CI 就测哪棵树；env 可覆盖）
 K="${K:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 VM_RESOURCES="${BASE_DIR}/VMresources"

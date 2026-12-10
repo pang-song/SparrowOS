@@ -48,7 +48,7 @@
 ```sh
 # 源树拷贝后 out-of-place 构建，避免污染工作树
 rsync -a --exclude .git --exclude out --exclude build \
-      /home/PS/PS_git/OS_pj_uefi/kernel/ /tmp/opencode/kernel-o2/
+      ~/PS_git/OS_pj_uefi/kernel/ /tmp/opencode/kernel-o2/
 cd /tmp/opencode/kernel-o2
 rm -rf CMakeCache.txt CMakeFiles
 cmake -DCMAKE_BUILD_TYPE=Release \
@@ -267,7 +267,7 @@ CC(0x14)←EN1、INTMS(0x0c)←0 六笔全部还在；doorbell 写后 `mfence` �
 
 - `/tmp/opencode/kernel-o1.elf`（-O1，带符号）
 - `/tmp/opencode/kernel-o2.elf`（-O2，带符号）
-- E1 上机样本：`/home/PS/PS_git/OS_pj_uefi/real_mechain_test/work/lpvice/`
+- E1 上机样本：`~/PS_git/OS_pj_uefi/real_mechain_test/work/lpvice/`
   （`-O3 -DNDEBUG` + `strip --strip-all`）
 
 > 样本是临时路径；如果要用作长期证据，应转存到 `bugs_materials/` 或

@@ -28,7 +28,7 @@
 # ════════════════════════════════════════════════════════════════
 set -uo pipefail
 
-BASE="${BASE:-/home/PS/PS_git/OS_pj_uefi}"
+BASE="${BASE:-${HOME}/PS_git/OS_pj_uefi}"
 K="${K:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 VM_RESOURCES="${BASE}/VMresources"
 MT="${BASE}/host_tools/mtools/usr/bin"

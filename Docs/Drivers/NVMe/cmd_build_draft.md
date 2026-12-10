@@ -2,7 +2,7 @@
 
 > 草案 — 2026-11-05
 > 状态：第一刀（构造层抽出）已落地并过编译 + TCG；切分层 / 代理层尚未开始。
-> 契约依据：`/home/PS/Documents/05-硬件与OS规范/NVMe/`
+> 契约依据：`~/Documents/05-硬件与OS规范/NVMe/`
 >   · NVM Express Base Specification Rev 2.2（2025.03.11 Ratified）
 >   · NVM Express NVM Command Set Specification Rev 1.1（2024.08.05 Ratified）
 

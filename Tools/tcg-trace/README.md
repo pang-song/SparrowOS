@@ -7,7 +7,7 @@
 ## 30 秒上手
 
 ```bash
-cd /home/PS/PS_git/OS_pj_uefi/kernel
+cd ~/PS_git/OS_pj_uefi/kernel
 
 # 取证前：确认 QEMU 带 ioport80 魔法断点补丁（+#PF/#GP 钩子已开启）
 QEMU_BIN=/path/to/patched/qemu-system-x86_64 Tools/tcg-trace/tcg-trace.sh --selfcheck

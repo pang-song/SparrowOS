@@ -31,7 +31,7 @@ K="$(cd "$HERE/../../.." && pwd)"          # kernel 仓库根
 BASE="$(cd "$K/.." && pwd)"                # ~/PS_git/OS_pj_uefi
 
 OUT="${M1_OUT:-/tmp/opencode/rfs-m1-tests}"
-QEMU_BIN="${QEMU_BIN:-/home/PS/PS_git/qemu/build/qemu-system-x86_64}"
+QEMU_BIN="${QEMU_BIN:-${HOME}/PS_git/qemu/build/qemu-system-x86_64}"
 GDB_TIMEOUT="${GDB_TIMEOUT:-300}"          # 单次 gdb 会话上限（秒）
 CASESETS=("$@")
 if [ ${#CASESETS[@]} -eq 0 ]; then

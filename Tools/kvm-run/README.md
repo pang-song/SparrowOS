@@ -38,4 +38,4 @@ Tools/kvm-run/kvm-run.sh --selfcheck          # 校验 QEMU_BIN 的 ioport80 补
 
 依赖同目录/邻目录的 python 助手（实际在 `Tools/tcg-trace/`：`qmp-status.py` / `qmp-wait-stop.py` /
 `qmp-dump-vmcore.py` / `vmcore-mkcore.py` / `ring-dump.py`）。`QEMU_BIN` 默认
-`/home/PS/PS_git/qemu/build/qemu-system-x86_64`（须带 `patches/qemu-ioport80-magic-bp.patch`）。
+`~/PS_git/qemu/build/qemu-system-x86_64`（须带 `patches/qemu-ioport80-magic-bp.patch`）。

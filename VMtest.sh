@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # 配置基础路径
-BASE_DIR="/home/PS/PS_git/OS_pj_uefi"
+BASE_DIR="${HOME}/PS_git/OS_pj_uefi"
 VM_RESOURCES="${BASE_DIR}/VMresources"
 
 # 配置路径变量

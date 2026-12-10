@@ -77,19 +77,19 @@ check_exception old: 0xffffffff new 0xd
 
 ### 4.1 环境
 
-- 仓库 worktree：`/home/PS/PS_git/OS_pj_uefi/kernel-rfs-port`（分支 `init/trimmed-ravenfs`）
-- 镜像：`/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img`
+- 仓库 worktree：`~/PS_git/OS_pj_uefi/kernel-rfs-port`（分支 `init/trimmed-ravenfs`）
+- 镜像：`~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img`
   （UUID 固定 `73677232-1dff-4e88-b205-c95a75ac6177`；每轮前重建保证 fresh）
 - 工具：`Tools/tcg-trace/tcg-trace.sh`（TCG，`--timeout 300`）
 
 ```sh
 # 每轮重建测试卷（fresh：W3 探针要求 /init.log 不存在）
 RAVENFS_NS_UUID=73677232-1dff-4e88-b205-c95a75ac6177 \
-RAVENFS_NS_IMG=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
-  /home/PS/PS_git/OS_pj_uefi/mk-ravenfs-ns.sh --force
+RAVENFS_NS_IMG=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
+  ~/PS_git/OS_pj_uefi/mk-ravenfs-ns.sh --force
 
 # 跑一轮（结果看 RESULT=；串口看 #WF# 前最后一条日志）
-RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
+RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   Tools/tcg-trace/tcg-trace.sh --timeout 300 --tag repro
 
 # 需要完整现场时加：--dump-vmcore --mkcore（生成 .core / .map-report.txt）
@@ -202,4 +202,4 @@ rfs::platform_log("ravenfs sink: DIAG spin end");
 | 纯空转 42M FAULT（野 RIP） | `traces/sp42_6.trace` |
 | 纯空转 42M KSHELL 对照 | `traces/sp42_2..5.serial` |
 | 跳过 W5 段全绿对照 | `traces/diag*.serial` |
-| master 基线 | `/home/PS/PS_git/OS_pj_uefi/kernel` 下 `--tag mbase*` |
+| master 基线 | `~/PS_git/OS_pj_uefi/kernel` 下 `--tag mbase*` |

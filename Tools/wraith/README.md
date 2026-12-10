@@ -14,7 +14,7 @@
 ## 端到端流程
 
 ```bash
-cd /home/PS/PS_git/OS_pj_uefi/kernel
+cd ~/PS_git/OS_pj_uefi/kernel
 
 # 1) 带测试分支构建（默认关；见 CMakeLists 的 KTHREAD_TEST_SCENARIO）
 cmake -DKTHREAD_TEST_SCENARIO=ON . && make kernel.elf initramfs

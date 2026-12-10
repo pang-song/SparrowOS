@@ -1,7 +1,7 @@
 # WRAITH 样本 w13 · 后验根因分析报告
 
 > 对象：`/mnt/huge_data/sparrowos_debug/traces/w13.*`（vmcore/core/serial/trace/符号化日志/map-report）
-> 内核：`/home/PS/PS_git/OS_pj_uefi/kernel/kernel.elf`（运行基址 `0xffff800000000000` == ELF vaddr）
+> 内核：`~/PS_git/OS_pj_uefi/kernel/kernel.elf`（运行基址 `0xffff800000000000` == ELF vaddr）
 > 方法：只读工件 + gdb + 自写页表/物理扫描脚本（见同目录 `*.py`）。不改源码、不跑 QEMU、不提交。
 > 结论级别：**关键事实已字节级钉死；"谁写坏了这一个字"未 100% 钉死（给出 top 候选 + 反证）。**
 

@@ -9,7 +9,7 @@
 VM_PORT="2222"
 VM_USER="ps"
 MODULE="ravenfs"
-MODULE_SRC="/home/PS/PS_git/OS_pj_uefi/kernel/ravenfs/${MODULE}.ko"
+MODULE_SRC="${HOME}/PS_git/OS_pj_uefi/kernel/ravenfs/${MODULE}.ko"
 GDB="/usr/bin/gdb"
 VMLINUX="/usr/lib/modules/$(uname -r)/build/vmlinux"
 

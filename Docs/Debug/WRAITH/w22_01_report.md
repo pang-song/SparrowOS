@@ -69,7 +69,7 @@ serial 的 NVMe 段（触发面背景）：`[NVMe] CQ 1 created` → `[NVMe] cre
 
 ```bash
 cd /mnt/huge_data/sparrowos_debug/traces
-gdb -q -batch -x w22_01.gdb /home/PS/PS_git/OS_pj_uefi/kernel/kernel.elf w22_01.core \
+gdb -q -batch -x w22_01.gdb ~/PS_git/OS_pj_uefi/kernel/kernel.elf w22_01.core \
     -ex "info registers" -ex "bt" -ex "x/8xb 0xffff8000000053a0"
 ```
 
@@ -307,7 +307,7 @@ python3 analysis/…（见 §7 diff 脚本）
 
 ```bash
 cd /mnt/huge_data/sparrowos_debug/traces
-python3 /home/PS/PS_git/OS_pj_uefi/kernel/Tools/tcg-trace/ram-read.py w22_01.ram 0x306000 --list --assets w22_01.serial
+python3 ~/PS_git/OS_pj_uefi/kernel/Tools/tcg-trace/ram-read.py w22_01.ram 0x306000 --list --assets w22_01.serial
 # kernel_code v=0xffff800000000000 p=0x01200000 size=0x200000
 # kernel_data v=0xffff800000200000 p=0x011dd000 size=0x1000
 # kernel_rodata v=0xffff800000201000 p=0x01400000 size=0x3ff000
@@ -377,7 +377,7 @@ python3 …/ram-read.py w22_01.ram 0x306000 0xffff8002dc604218 -n 16 --assets w2
 ```bash
 # ① GDB 后验 core（首选）
 cd /mnt/huge_data/sparrowos_debug/traces
-gdb -q -batch -x w22_01.gdb /home/PS/PS_git/OS_pj_uefi/kernel/kernel.elf w22_01.core \
+gdb -q -batch -x w22_01.gdb ~/PS_git/OS_pj_uefi/kernel/kernel.elf w22_01.core \
     -ex "info registers" -ex "bt" \
     -ex "x/6gx 0xffff8002dc6041e0" -ex "x/5gx 0xffff8002dc604218" \
     -ex "p/x (0xc9d51 & ~0x7)" -ex "p/d 0x9d51 >> 3" \

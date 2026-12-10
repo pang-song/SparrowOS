@@ -13,7 +13,7 @@
 > FSGSBASE 开不开、选择子到底要不要 DPL3。**
 >
 > 硬件依据：本机 SDM 副本
-> `/home/PS/Documents/05-硬件与OS规范/Intel/sdm_txt/by_chapter/`。
+> `~/Documents/05-硬件与OS规范/Intel/sdm_txt/by_chapter/`。
 > 引用格式 `SDM Vol x §y`。
 
 ---

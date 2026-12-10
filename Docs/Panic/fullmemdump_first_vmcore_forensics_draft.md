@@ -29,7 +29,7 @@ RavenFS 落盘。之所以第一眼像「Linux 全量转储」，是因为**热�
 | PA `0x161efa000` 处整段是 `Linux version 7.2.10-1-vfio (linux-vfio@archlinux) … #2 SMP PREEMPT_DYNAMIC Fri, 23 Oct 2026` 且周围是内核二进制而非文本 | 宿主内核镜像常驻 | 上一轮 Linux 的 `vmlinuz` 解压后镜像没被覆盖 |
 | PA `0x126952000` 处 `BOOT_IMAGE=/boot/vmlinuz-linux-vfio root=UUID=68e1fcfe-…` | 宿主内核 cmdline | 同上，`boot_params` 区残留 |
 | PA `0x1010ae800` 处成串的 `kworker/1:0H` `ksoftirqd/1` `migration/0` `rcu_preempt` `cgroup.threads` `dm.capacity` | 活的 `task_struct` | 上一轮 Linux 的 task 名/内核对象 |
-| 大量 `/home/PS/…`、opencode 会话文本（含本仓的 grep 命令行、旧 dump 的分析记录） | 宿主页缓存 | 上一轮 Linux 的 page cache |
+| 大量 `~/…`、opencode 会话文本（含本仓的 grep 命令行、旧 dump 的分析记录） | 宿主页缓存 | 上一轮 Linux 的 page cache |
 
 **为什么会这样**：热重启（warm reboot）不会清 DRAM，固件 POST 也只覆盖很小一部分。
 上一轮 Linux 的 `free -h` 是 `30Gi / used 7.9Gi / cache 23Gi`，合计约 31 GiB 脏页；

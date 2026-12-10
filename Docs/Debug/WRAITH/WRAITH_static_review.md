@@ -2,7 +2,7 @@
 
 - **日期**：2026-09-17
 - **性质**：**纯静态**（只读源码/文档 + grep/nm/objdump 式阅读）。**未运行任何东西**：没插电、没跑 QEMU/tcg-trace/selfcheck，没 make，没改内核源码。
-- **输入**：样本报告 `analysis/w22_01_report.md` · `analysis/w13/w13_report.md`；战报 `Docs/Debug/WRAITH.md` · 武器库 `TCG_TRACE_ARSENAL.md` · 纪律 `KERNEL_DISCIPLINE.md`；源码树 `/home/PS/PS_git/OS_pj_uefi/kernel`。
+- **输入**：样本报告 `analysis/w22_01_report.md` · `analysis/w13/w13_report.md`；战报 `Docs/Debug/WRAITH.md` · 武器库 `TCG_TRACE_ARSENAL.md` · 纪律 `KERNEL_DISCIPLINE.md`；源码树 `~/PS_git/OS_pj_uefi/kernel`。
 - **目标**：把「同一次函数调用途中，指针型栈槽被改野」当**结果**，穷举「**谁能写到别的执行上下文的栈槽**」的**代码级**路径并按证据排序。本轮**没有新 trace/vmcore**，全部推理基于已钉死的样本事实 + 现行源码。
 
 ---
@@ -165,7 +165,7 @@ uint64_t NVMe_Controller::interrupt_handle(interrupt_token_t *token){
 
 ### 4.4 配方（沿用武器库 §3，按 WRAITH §5/§8）
 ```bash
-cd /home/PS/PS_git/OS_pj_uefi/kernel
+cd ~/PS_git/OS_pj_uefi/kernel
 # 1) 冻结现场档（抓"首个 #PF/#GP"的全 RAM + 全核寄存器）：FAULT_FREEZE 已在 asm 打开
 Tools/tcg-trace/tcg-trace.sh --tag sv --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
 # 2) 观测竞态档（把探针环留全，别让 FAULT_FREEZE 早停）：

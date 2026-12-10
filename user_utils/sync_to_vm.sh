@@ -11,7 +11,7 @@ VM_PORT="2222"
 VM_USER="ps"
 VM_DIR="/home/${VM_USER}/ravenfs_test"
 
-KERNEL_DIR="/home/PS/PS_git/OS_pj_uefi/kernel"
+KERNEL_DIR="${HOME}/PS_git/OS_pj_uefi/kernel"
 
 set -euo pipefail
 

@@ -97,11 +97,11 @@ g++ -std=c++23 -g -O0 -I src/include -I /tmp/opencode/rfs-public \
 # （UUID=5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd —— 设计方 2026-10-28 定：
 #  与真盘 /mnt/huge_data、共享镜像 ravenfs-data.img **刻意同 UUID**，
 #  保持"同环境同标识"；镜像本体仍隔离，绝不写共享卷）
-RAVENFS_NS=/home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
+RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
 
 # 宿主读回
-../ravenfs/tools/sbinfo/sbinfo /home/PS/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img
+../ravenfs/tools/sbinfo/sbinfo ~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img
 ```
 
 ---
