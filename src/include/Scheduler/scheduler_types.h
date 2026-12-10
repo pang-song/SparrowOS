@@ -190,7 +190,7 @@ namespace kthread_call_num {
     // 编号不复用；高精度睡眠见 10 号 `sleep_hres`。
     constexpr uint64_t yield = 2;
     constexpr uint64_t block = 4;
-    // 指针版 block_if_equal：arg0 = Ktemplats::locked_list<task*>*，第 4 参 = wait_type。
+    // 指针版 block_if_equal：arg0 = task_wait_queue*，第 4 参 = wait_type。
     constexpr uint64_t block_if_equal = 7;
     // 带等待标签版：参数同 7，另加第 5 参 r8 = sync_wait_kind_t。
     // 睡眠锁（kmutex/krwlock/ksemaphore）用它入队；7 号继续服务既有驱动。

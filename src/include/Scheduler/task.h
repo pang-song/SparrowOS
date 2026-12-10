@@ -27,7 +27,10 @@ struct process;
 //   必须对副本清 linked（同 task::timer_node 的拷贝纪律，见 ktime.h）。
 struct task_sched_links {
     Ktemplats::ListIntrusiveNode ready_node{};
-    // 第二笔（block_queue 侵入式）在此追加 wait_node。
+    // 等待队列节点：与 ready_node **互斥、不复用**（一个 task 同一时刻要么在
+    // ready 链、要么在至多一条等待队列链上；共用节点会让「现在挂在哪」变成隐式
+    // 状态，排障困难）。值初始化 = 未入链。
+    Ktemplats::ListIntrusiveNode wait_node{};
 };
 
 struct u_ctx_t {
@@ -243,3 +246,16 @@ struct task_ready_hooks {
     }
 };
 using task_ready_list_t = Ktemplats::ListIntrusive<task, task_ready_hooks>;
+
+// ── 等待队列侵入式 Hooks（block_if_equal 的 arg0 载体）────────────────────
+// 与 task_ready_hooks 同一套「标准布局基类 + offsetof + 下转」手法，节点是
+// task_sched_links::wait_node。两类链节点互斥、不复用。
+struct task_wait_hooks {
+    static Ktemplats::ListIntrusiveNode& node(task& t) { return t.wait_node; }
+    static task& owner(Ktemplats::ListIntrusiveNode& n) {
+        task_sched_links* b = reinterpret_cast<task_sched_links*>(
+            reinterpret_cast<char*>(&n) - offsetof(task_sched_links, wait_node));
+        return static_cast<task&>(*b);
+    }
+};
+using task_wait_list_t = Ktemplats::ListIntrusive<task, task_wait_hooks>;

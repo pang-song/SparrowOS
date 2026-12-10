@@ -162,7 +162,7 @@ static inline void publish_event(uint8_t key_code, uint8_t action, uint16_t flag
         {
             // 真 IRQ 上下文两段式（第 2 跳）：锁内只 pop，出锁再 flush。
             // 与等待侧（i8042_wait_event → block_if_equal 的「判谓词+入队」）互斥，
-            // 这是无超时兜底下防丢唤醒的唯一防线（见 util/locked_list.h 头注）。
+            // 这是无超时兜底下防丢唤醒的唯一防线（见 Scheduler/wait_queue.h 头注）。
             spinlock_interrupt_about_guard g(i8042_analyzed_buffer_subscriber_queue->lock);
             bq_pop_all(i8042_analyzed_buffer_subscriber_queue, &clamps);
         }
@@ -262,7 +262,7 @@ union led_status {
 // analyzed 订阅队列：指针版（第 2 跳）。真 IRQ 上下文（publish_event）唤醒，
 // 等待侧是 char/text 订阅线程 —— 无句柄、不入全局容器。
 // （同批的 scancode 队列是从未使用的死代码，2026-11-06 第 4 跳随句柄系统删除。）
-Ktemplats::locked_list<task*>* i8042_analyzed_buffer_subscriber_queue;
+task_wait_queue* i8042_analyzed_buffer_subscriber_queue;
 led_status key_board_led;
 bool i8042_present = false;   // 控制器探测/初始化是否成功（订阅者空转判断）
 // LED 可观测计数（kshell 诊断用）
@@ -280,7 +280,7 @@ static volatile bool    i8042_led_busy = false;   // LED 下发并发护栏
 // ── LED 子系统：延迟请求 + worker 唤醒（IRQ 只置位，实际下发在线程做）──
 // 队列本体直挂：不入任何全局表、无句柄可传。
 // 指针版 block_if_equal 的 arg0 就是它，等待侧与唤醒侧共用这同一把 lock。
-static Ktemplats::locked_list<task*>* i8042_led_subscriber_queue = nullptr;
+static task_wait_queue* i8042_led_subscriber_queue = nullptr;
 static u64ka         i8042_led_publish_seq;      // 请求计数（原子，与事件环同型）
 static volatile uint64_t i8042_led_seq_block_token = 0;
 static volatile uint8_t  i8042_led_pending_mask = 0;
@@ -454,7 +454,7 @@ void i8042_led_worker_init(){
         // 队列本体直挂，无句柄、不进任何全局表。
         // 本路径**无超时兜底**（2026-11-06 决策）：唤醒只由 i8042_request_led
         // 的 pop+flush 一条路负责，丢了就是永久挂起，防线在 CI。
-        i8042_led_subscriber_queue = new Ktemplats::locked_list<task*>;
+        i8042_led_subscriber_queue = new task_wait_queue;
     }
     if(i8042_led_tid != INVALID_TID) return;
     kthread_creating_package pkg = {};
@@ -623,6 +623,6 @@ KURD_t i8042_init(){
     i8042_set_leds(key_board_led.raw);   // 开机 LED 全灭（boot 期直接下发，IRQ 已注册）
 
     // 订阅队列本体直挂：不入全局容器、不需要句柄（第 2 跳起）
-    i8042_analyzed_buffer_subscriber_queue = new Ktemplats::locked_list<task*>;
+    i8042_analyzed_buffer_subscriber_queue = new task_wait_queue;
     return KURD_t();
 }

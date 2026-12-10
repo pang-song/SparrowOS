@@ -567,7 +567,7 @@ void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us)
 }
 
 // ── 指针版 block_if_equal（调用号 7，唯一的阻塞入口）──────────────────
-// arg0 直接是等待队列本体（Ktemplats::locked_list<task*>*）：无全局容器、
+// arg0 直接是等待队列本体（task_wait_queue*）：无全局容器、
 // 无 bq_id_t 查表、无 container_lock 读锁 + rb_map::find。
 //
 // 契约：
@@ -575,11 +575,11 @@ void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us)
 //      直接记进任务的事件桶；不再有「从队列对象读事件类型」这条间接路径。
 //   2. 无超时兜底（2026-11-06 决策，第 4 跳彻底删除 sweeper）：
 //      丢唤醒 = 任务永久挂起，防线整体移交 CI。本原语没有第二道保险，
-//      所以「判谓词 + 入队」必须与唤醒侧严格互斥（见 util/locked_list.h 头注）。
+//      所以「判谓词 + 入队」必须与唤醒侧严格互斥（见 Scheduler/wait_queue.h 头注）。
 //   3. 返回值整字赋值、不做位运算。契约只有两个值：
 //      0 = 谓词已翻、没等；1 = 阻塞后被唤醒。
 static void block_if_equal_commit(x64_standard_context_v2 *context,
-                                  Ktemplats::locked_list<task*>* q,
+                                  task_wait_queue* q,
                                   uint64_t* check_address,
                                   uint64_t block_token,
                                   task::event_type_t wait_type,
@@ -597,7 +597,7 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
     bool should_block = false;
     bool killed = false;
     {
-        // 判谓词与入队必须在同一个 q->lock 临界区内（见 util/locked_list.h 头注）：
+        // 判谓词与入队必须在同一个 q->lock 临界区内（见 Scheduler/wait_queue.h 头注）：
         // 唤醒侧「锁内 bq_pop_all → 出锁 bq_flush_pending」与本段互斥，
         // 因此不存在「读到旧 token 且没被 pop 到」的丢唤醒窗口。
         spinlock_interrupt_about_guard g(q->lock);
@@ -619,10 +619,10 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
                 blocked_task->wait_kind = wait_kind;
                 // 阻塞在等待队列上的任务不挂 deadline 队列，也不需要任何时间戳字段：
                 // 它们只由唤醒者 pop + flush 叫醒（本原语无超时兜底）。
-                if (!q->inner.push_back(blocked_task)) {
-                    // 节点分配失败 = 任务已 blocked 却没进队：没有任何路径会来唤它，
-                    // 而本原语无超时兜底 → 静默返回就是永久挂起，必须就地炸。
-                    panic_v2(context, "block_if_equal: waiter node alloc failed");
+                if (!q->inner.push_back(*blocked_task)) {
+                    // 侵入式节点已在某条等待链上 = 双重阻塞/复用节点，属编程违约：
+                    // 本原语无超时兜底，静默返回就是永久挂起，必须就地炸。
+                    panic_v2(context, "block_if_equal: waiter already linked");
                 }
                 should_block = true;
             }
@@ -649,7 +649,7 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
 void block_if_equal_cppenter(x64_standard_context_v2 *context)
 {
     block_if_equal_commit(context,
-                          (Ktemplats::locked_list<task*>*)context->rdi,
+                          (task_wait_queue*)context->rdi,
                           (uint64_t*)context->rsi,
                           context->rdx,
                           (task::event_type_t)context->rcx,
@@ -665,7 +665,7 @@ void block_if_equal_tagged_cppenter(x64_standard_context_v2 *context)
         panic_v2(context, "block_if_equal_tagged: illegal wait_kind=%llu",
                  (unsigned long long)kind);
     block_if_equal_commit(context,
-                          (Ktemplats::locked_list<task*>*)context->rdi,
+                          (task_wait_queue*)context->rdi,
                           (uint64_t*)context->rsi,
                           context->rdx,
                           (task::event_type_t)context->rcx,
@@ -673,7 +673,7 @@ void block_if_equal_tagged_cppenter(x64_standard_context_v2 *context)
 }
 
 // ── 单槽版 block_if_equal（调用号 9）────────────────────────────────────
-// 与 7 号只差「等待者放在哪里」：7 号挂进 locked_list（链表 + 队列自带锁），
+// 与 7 号只差「等待者放在哪里」：7 号挂进 task_wait_queue（链表 + 队列自带锁），
 // 9 号交给调用方「每 (对象, 槽号) 一格」的 task* 单槽，并用调用方提供的锁
 // 让「判谓词 + 落槽」与唤醒侧互斥。不分配节点、不建表、不新增第二把锁。
 //

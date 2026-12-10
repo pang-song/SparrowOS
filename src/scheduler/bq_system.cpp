@@ -2,7 +2,7 @@
  * 阻塞唤醒的「两段式」搬运原语
  *
  * 本文件现在只剩两个函数：
- *   bq_pop_all       —— 队列锁内，把 locked_list<task*> 弹进栈上 clamp
+ *   bq_pop_all       —— 队列锁内，把 task_wait_queue 弹进栈上 clamp
  *   bq_flush_pending —— 队列锁外，批量 blocked → ready + 跨核入就绪队列
  *
  * 历史（2026-11-06 第 4 跳删除，别再加回来）：
@@ -12,7 +12,7 @@
  *   以及 bq_timeout_sweeper（5s 兜底自扫）。删除理由与顺序见
  *   Docs/LockDiscipline.md §七.7/§七.8 与 Docs/Sched/block_if_equal_pointer_draft.md。
  *
- * 锁纪律：locked_list::lock > task_lock > sched_lock（见 Docs/LockDiscipline.md §三）
+ * 锁纪律：task_wait_queue::lock > task_lock > sched_lock（见 Docs/LockDiscipline.md §三）
  * ═══════════════════════════════════════════════════════════════════════ */
 
 #include "Scheduler/kthread_abi.h"
@@ -27,39 +27,39 @@
 // ── 指针版队列的锁内弹出 ────────────────────────────────────────────────
 // 调用方必须持 q->lock；弹进栈上 clamp 后出锁，再由调用方 bq_flush_pending
 // 批量 set_ready（两段式：锁内只 pop，重活在锁外做）。
-void bq_pop_all(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* batch)
+void bq_pop_all(task_wait_queue* q, blocked_tasks_clamps_t* batch)
 {
     if (!q || !batch) return;
     batch->batch_count = 0;          // 入口复位：clamp 可跨轮复用
     while (!q->inner.empty()) {
         if (batch->batch_count >= 64) break;   // 写前判，杜绝 arr[64] 越界
-        task* t = q->inner.pop_front_value();
+        task* t = q->inner.pop_front();
         batch->arr[batch->batch_count++] = t;
     }
     batch->is_queue_empty = q->inner.empty();
 }
 
 // FIFO 点唤醒：只动队首。与 bq_pop_all 同一两段式纪律（锁内只搬，锁外 flush）。
-bool bq_pop_head(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* batch)
+bool bq_pop_head(task_wait_queue* q, blocked_tasks_clamps_t* batch)
 {
     if (!q || !batch) return false;
     batch->batch_count = 0;
     if (!q->inner.empty()) {
-        batch->arr[0] = q->inner.pop_front_value();
+        batch->arr[0] = q->inner.pop_front();
         batch->batch_count = 1;
     }
     batch->is_queue_empty = q->inner.empty();
     return batch->batch_count != 0;
 }
 
-uint32_t bq_pop_head_n(Ktemplats::locked_list<task*>* q,
+uint32_t bq_pop_head_n(task_wait_queue* q,
                        blocked_tasks_clamps_t* batch, uint32_t n)
 {
     if (!q || !batch || n == 0) return 0;
     batch->batch_count = 0;
     while (n-- && !q->inner.empty()) {
         if (batch->batch_count >= 64) break;   // 与 bq_pop_all 同一 clamp 上限
-        batch->arr[batch->batch_count++] = q->inner.pop_front_value();
+        batch->arr[batch->batch_count++] = q->inner.pop_front();
     }
     batch->is_queue_empty = q->inner.empty();
     return batch->batch_count;

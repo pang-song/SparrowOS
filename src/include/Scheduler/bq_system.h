@@ -1,11 +1,11 @@
 #pragma once
 #include "Scheduler/task.h"
-#include "util/locked_list.h"      // Ktemplats::locked_list（指针版 block_if_equal 的队列）
+#include "Scheduler/wait_queue.h"  // task_wait_queue（侵入式等待队列）
 
 /*
  * 阻塞唤醒的「两段式」搬运原语
  * ═══════════════════════════════════════════════════════════════════════
- * 等待侧（`block_if_equal`）在 `locked_list::lock` 内完成
+ * 等待侧（`block_if_equal`）在 `task_wait_queue::lock` 内完成
  *   「读谓词 → set_blocked → 入队」；
  * 唤醒侧对应
  *   「锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。
@@ -27,20 +27,20 @@ struct blocked_tasks_clamps_t {
 };
 
 /*
- * 指针版等待队列（Ktemplats::locked_list<task*>）的锁内弹出：
+ * 侵入式等待队列（task_wait_queue）的锁内弹出：
  *   调用方必须持有 q->lock，弹进栈上 clamp 后**出锁**再 bq_flush_pending
- *   （两段式：锁内只 pop，重活在锁外做）。
+ *   （两段式：锁内只 pop，重活在锁外做）。pop 只摘链，不释放节点。
  * 实现见 src/scheduler/bq_system.cpp。
  */
-void bq_pop_all(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* clamp);
+void bq_pop_all(task_wait_queue* q, blocked_tasks_clamps_t* clamp);
 
 /*
  * FIFO 点唤醒：调用方必须持 q->lock，从**队首**弹出 1 个 / 至多 n 个
  * 到栈上 clamp，出锁后再 bq_flush_pending。与 bq_pop_all 的广播相对：
  * 睡眠锁（kmutex/ksemaphore/krwlock）只醒该醒的人，不惊群。
  */
-bool bq_pop_head(Ktemplats::locked_list<task*>* q, blocked_tasks_clamps_t* clamp);
-uint32_t bq_pop_head_n(Ktemplats::locked_list<task*>* q,
+bool bq_pop_head(task_wait_queue* q, blocked_tasks_clamps_t* clamp);
+uint32_t bq_pop_head_n(task_wait_queue* q,
                        blocked_tasks_clamps_t* clamp, uint32_t n);
 
 /*

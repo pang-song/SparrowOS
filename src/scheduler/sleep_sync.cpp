@@ -7,7 +7,7 @@
  *   · 唤醒侧只从队首 pop（FIFO），锁内只搬指针，出锁后 bq_flush_pending。
  *   · 严格交接：unlock/post/grant 在锁内把状态直接写给被唤醒者，醒来不再重判。
  *
- * 锁序：locked_list::lock > task_lock > sched_lock（与既有调度链一致）。
+ * 锁序：task_wait_queue::lock > task_lock > sched_lock（与既有调度链一致）。
  * 注意：本文件的 q.lock 仍是 spinlock；睡眠锁的“可睡”指的是**不跨临界区
  * 自旋等待**——等待者被 block_if_equal 切走，锁本身只做状态搬运用。
  * ═══════════════════════════════════════════════════════════════════════ */
@@ -193,21 +193,21 @@ void krwlock::grant_locked(blocked_tasks_clamps_t* c)
         return;
     }
 
-    task* head = *q.inner.front();
+    task* head = q.inner.front();
     const uint8_t kind = head->wait_kind;
 
     if (kind == (uint8_t)sync_wait_kind_t::wait_reader) {
         // 只醒队首连续的一段读者；遇写者/上限即停，后面的人继续睡。
         do {
-            task* t = q.inner.pop_front_value();
+            task* t = q.inner.pop_front();
             c->arr[c->batch_count++] = t;
             ++readers;
-            head = q.inner.empty() ? nullptr : *q.inner.front();
+            head = q.inner.front();
         } while (head &&
                  head->wait_kind == (uint8_t)sync_wait_kind_t::wait_reader &&
                  c->batch_count < 64);
     } else if (kind == (uint8_t)sync_wait_kind_t::wait_writer) {
-        task* t = q.inner.pop_front_value();
+        task* t = q.inner.pop_front();
         c->arr[c->batch_count++] = t;
         writer_active = true;
         writer_owner = t;

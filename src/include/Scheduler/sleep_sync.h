@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "Scheduler/task.h"
-#include "util/locked_list.h"
+#include "Scheduler/wait_queue.h"
 
 struct blocked_tasks_clamps_t;
 
@@ -12,7 +12,7 @@ struct blocked_tasks_clamps_t;
  * 不替代 util/lock.h 的自旋锁：IRQ / IF=0 临界区仍只能用 spinlock。
  *
  * 共同底座（2026-11-15 设计方拍板）：
- *   · 每个原语自己持有 locked_list<task*> q；q.lock 同时保护「状态字段 +
+ *   · 每个原语自己持有 task_wait_queue q；q.lock 同时保护「状态字段 +
  *     等待队列」。判谓词与入队仍在 block_if_equal 的同一个 q->lock 临界区。
  *   · 等待者只 push_back（FIFO）；唤醒侧只从队首 pop（bq_pop_head /
  *     bq_pop_head_n / krwlock 的连续读者批），不做广播 → 不惊群。
@@ -46,7 +46,7 @@ public:
     uint32_t waiter_count();
 
 private:
-    Ktemplats::locked_list<task*> q;
+    task_wait_queue q;
     uint64_t state = 0;      ///< 0 = free / 1 = held（block_if_equal 的谓词）
     task*    owner = nullptr;
 };
@@ -81,7 +81,7 @@ private:
     /// 持 q.lock 调用：把队首连续的读者 / 一个写者填进 clamp。
     void grant_locked(blocked_tasks_clamps_t* clamp);
 
-    Ktemplats::locked_list<task*> q;
+    task_wait_queue q;
     uint64_t seq = 0;              ///< 入队门闩：任何放行/释放都 +1
     uint32_t readers = 0;
     bool     writer_active = false;
@@ -105,7 +105,7 @@ public:
     uint32_t waiter_count();
 
 private:
-    Ktemplats::locked_list<task*> q;
+    task_wait_queue q;
     uint64_t count = 0;          ///< 可用 permit（无等待者时才 > 0）
 };
 

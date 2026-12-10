@@ -3,10 +3,8 @@
 
 #include "memory/memory_base.h"   // phyaddr_t
 #include "util/lock.h"            // spinlock_cpp_t
-#include "lib/Ktemplats.h"        // Ktemplats::list_doubly（locked_list 的容器）
-#include "util/locked_list.h"     // Ktemplats::locked_list（环满写者等待队列）
+#include "Scheduler/wait_queue.h" // task_wait_queue（环满写者等待队列）
 
-struct task;                      // 只存 task*（等待队列节点），此处无需完整定义
 
 /* ────────────────────────────────────────────────────────────────────────
  * Scheduler/out_ring.h — per-process 用户输出环（0.1，双环 stdout/stderr）
@@ -62,7 +60,7 @@ struct out_ring {
      * 判谓词（space_gen）与入队由 block_if_equal 在 waiters.lock 内原子完成；
      * 消费者 tail++ / space_gen++ 后「锁内 bq_pop_all → 出锁 bq_flush_pending」。
      * 锁序：waiters.lock > task_lock；消费者绝不与 ring.lock 嵌套持有。 */
-    Ktemplats::locked_list<task*> waiters;
+    task_wait_queue waiters;
 
     uint16_t fd = 0;                   // 本环对应的 fd（1=stdout / 2=stderr），desc.fd 来源
                                        // （draft §3 未列此字段；desc 需要 fd，环自记一份）

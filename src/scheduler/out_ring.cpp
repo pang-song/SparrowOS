@@ -14,7 +14,7 @@
  * 只碰数据块这片真正的裸字节区。
  *
  * 锁：每条环一把 spinlock_cpp_t，IF=0 临界区；环满时写者经 `waiters`
- * （locked_list<task*>）阻塞，消费者 drain 让出槽后唤醒（M3.2）。
+ * （task_wait_queue）阻塞，消费者 drain 让出槽后唤醒（M3.2）。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "Scheduler/out_ring.h"

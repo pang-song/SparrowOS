@@ -16,7 +16,7 @@
 | 全局表读多写少 | `spinrwlock_cpp_t` + `spinrwlock_interrupt_about_{read,write}_guard` | 写者独占，读者共享；不要用普通 spinlock 把读打串行 |
 | 宁失败不等待（诊断/统计/可能已被中断持有） | `spintrylock_cpp_t` + `spintrylock_try_guard`（失败即退）/ `spintrylock_spin_guard`（自旋） | trylock 是**策略**，不是掩盖锁序问题的手段 |
 | 等待期间必须开中断 | `enable_interrupt_guard` | 只能用于**不持 IF=0 锁**的段；否则开了中断就可能被同核重入打断自己 |
-| 需要「睡到事件发生」 | 不用锁：`Ktemplats::locked_list<task*>` + task 状态机（`block_if_equal`） | 自旋锁上睡眠 = 必死；见 `Docs/Sched/block_if_equal_pointer_draft.md` §二 |
+| 需要「睡到事件发生」 | 不用锁：`task_wait_queue` + task 状态机（`block_if_equal`） | 自旋锁上睡眠 = 必死；见 `Docs/Sched/block_if_equal_pointer_draft.md` §二 |
 | 线程态、临界区可能较长（含堆分配 / STL 节点），允许睡眠 | `kmutex` / `krwlock` / `ksemaphore` + 配套 guard（`Scheduler/sleep_sync.h`） | FIFO 点唤醒、不惊群；**禁止**在 IRQ / IF=0 内使用；见 §三.4 |
 | 单写者计数器 / 只读诊断字段 | 不加锁，写注释标「单写者」 | 例：`cq_complex::interrupt_count` 仅中断路径累加 |
 
@@ -56,7 +56,7 @@
 
 ```
 调度链：
-locked_list::lock  >  task_lock  >  sched_lock
+task_wait_queue::lock  >  task_lock  >  sched_lock
       最高                             最低
 
 NVMe（与调度链正交，只在 IRQ/提交路径内部成立）：
@@ -65,7 +65,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 
 - 允许从高层往低层嵌套；**禁止逆向**。
 - 两个**不同**的 `task_lock` 之间没有固定顺序 → 禁止同时持有（ABBA）。
-- `locked_list::lock` 保护链表本体出入；「读谓词 → 入队」必须在其内部完成（§七.5）。
+- `task_wait_queue::lock` 保护链表本体出入；「读谓词 → 入队」必须在其内部完成（§七.5）。
 - 句柄系统（`container_lock` / `block_queue::qlock` / `bq_id_t`）已于 2026-11-06 第 4 跳整体
   退役（§七.7），调度链上不再有它们的位置。
 - NVMe 的 `cq_lock` / `sq_lock` 是子系统内部锁，**不进调度链**：`cq_lock` 只护 CQ 环状态
@@ -84,7 +84,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 
 | 子系统 | 锁序 | 权威位置 |
 |--------|------|----------|
-| Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock`；单槽版（调用号 9）为「调用方锁 > task_lock」；`sched_commit_publish` 在 `prev->task_lock` 内完成「换登记 + 补投 wake_pending + 清 `leaving`」，三者不可拆开（2026-11-30 丢唤醒修复）。`leaving` / `running` / `in_sched` 的宿主自收归跳 1 起为每核结构体 `each_cpu_sched_cmplx` 的字段（原 `g_cpu_leaving[]` 等 .bss 数组）；`sched_lock` 的宿主自收归跳 2 起为 `each_cpu_at(pid).sched.sched_lock`（原 `global_schedulers[pid].sched_lock`）——锁类型、锁序、保护对象均未变。`kill_waiter_on_death` 先释放 victim→task_lock，再取 waiter→task_lock，**两把 task_lock 不嵌套** | `block_if_equal_pointer_draft.md` §二 / §七.10 / `per_processor_scheduler.cpp` 交接段注释 / `src/scheduler/kill_waiter.cpp` |
+| Scheduler（`block_if_equal`） | `task_wait_queue::lock > task_lock > sched_lock`；单槽版（调用号 9）为「调用方锁 > task_lock」；`sched_commit_publish` 在 `prev->task_lock` 内完成「换登记 + 补投 wake_pending + 清 `leaving`」，三者不可拆开（2026-11-30 丢唤醒修复）。`leaving` / `running` / `in_sched` 的宿主自收归跳 1 起为每核结构体 `each_cpu_sched_cmplx` 的字段（原 `g_cpu_leaving[]` 等 .bss 数组）；`sched_lock` 的宿主自收归跳 2 起为 `each_cpu_at(pid).sched.sched_lock`（原 `global_schedulers[pid].sched_lock`）——锁类型、锁序、保护对象均未变。`kill_waiter_on_death` 先释放 victim→task_lock，再取 waiter→task_lock，**两把 task_lock 不嵌套** | `block_if_equal_pointer_draft.md` §二 / §七.10 / `per_processor_scheduler.cpp` 交接段注释 / `src/scheduler/kill_waiter.cpp` |
 | 组终止 / hres 唤醒 | `task_lock` 与每核 deadline 队列**不嵌套**：`send_pending` 在 `task_lock` 内只置 pending / 记 `sleep_hit`，出锁后才调 `ktime::timer_cancel_sync`（跨核 returnable IPI，等属主核摘节点 / 等回调跑完）；再取 `task_lock` 做 `set_ready`，最后取 `sched_lock` 入 ready。顺序：`task_lock →（出锁）→ deadline 队列/IPI →（出锁）→ task_lock → sched_lock`。前提：调用点必须在 priv shadow（IF=1、任务 priv_stack）上，绝不能在 int-227 每核 TSS 栈开中断（会触发 `kthread_common_save` OOR） | `src/user/group_terminate.cpp` 头注 / `Docs/SparrowOS_user_call/user_terminate_signal_draft.md` §3.2 |
 | NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；等待位在 `sq_lock` 下，无独立队列锁 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock`）为**唯一写者锁 + 快照读锁**；叶锁，临界区内禁止 I/O / printk / 解析 / 分配。panic 旁路豁免（见 §四.5） | `kcirclebufflogMgr.h` |
@@ -94,7 +94,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 | 内存 | **未登记**（见 §八） | — |
 | UMMU（v0.0.0） | `process_vm_table::lock > mem_access_proxy_t::lock`；`proxy_pool_t::lock_` 为叶锁，不与 proxy.lock 嵌套；`AddressSpace::lock` 也是叶锁，调用方必须先放掉 `vm.lock` 再调 `enable/disable_low_half_vm_interval` | `src/include/ummu/ummu.h` 头注释、`src/user/syscall.cpp`、`src/scheduler/user_process.cpp` |
 
-> `locked_list::lock` 是**实体名**（`src/include/util/locked_list.h`），不是别名。
+> `task_wait_queue::lock` 是**实体名**（`src/include/Scheduler/wait_queue.h`），不是别名。
 > 三个已消亡的别名：~~`bq_lock`~~（= 旧 `container_lock`）、~~`cq_wq_lock`~~（= 旧
 > `cq.wait_queue.qlock`）、~~`qlock`~~（旧 `block_queue` 的锁）。它们随句柄系统与 CQ 队列
 > 一起被删除，文档不再用别名指方向。
@@ -103,7 +103,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 
 ```
 ❌ sched_lock       → task_lock          // 必须先拿 task_lock
-❌ task_lock        → locked_list::lock  // 必须先拿 locked_list::lock
+❌ task_lock        → task_wait_queue::lock  // 必须先拿 task_wait_queue::lock
 ❌ sq_lock          → cq_lock            // NVMe：必须先拿 cq_lock
 ❌ 两个不同 task_lock 无固定顺序         // ABBA
 ❌ task_lock 内调 timer_cancel_sync      // 跨核 IPI 等待；属主核时钟 ISR 回调也要 task_lock → 互等
@@ -207,7 +207,7 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 > 改动任何锁（新增、删类型、改保护对象、改锁序）**必须同步更新此表**，否则视为未完成。
 >
 > r8169 的 `l2.ring`（单生产者 + 槽 stamp）与 `rx_text_ring[4]`（SPSC）
-> 是**无锁**结构，不登记为锁；等待者队列见 `locked_list` 行。
+> 是**无锁**结构，不登记为锁；等待者队列见 `task_wait_queue` 行。
 >
 > ktime 的每核 `per_cpu_timer_base::q`（deadline 红黑树）同样是**无锁**结构：
 > 只由属主核在 `cli` / 时钟 ISR（IF=0）里读写，不存在跨核直写；跨核摘除只经
@@ -218,8 +218,8 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|
-| `Ktemplats::locked_list<T>::lock`（i8042 全部订阅队列 + r8169 `rx_waitq` / `l2.waitq` / `tx_entry[256].waitq`） | spinlock | `locked_list::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 / r8169 | 最高（调度链） | 新增 2026-11-06；r8169 队列补登 2026-11-08；TX entry 队列补登 2026-11-08（M2a）；**NVMe 于 2026-11-25 退出本行**（改单槽等待位） |
-| `kmutex` / `krwlock` / `ksemaphore` 各自的 `locked_list::lock` | spinlock | 原语状态字段 + 等待队列 inner | scheduler（`sleep_sync`） | 睡眠锁自身；不进自旋锁层级 | **新增 2026-11-15**；FIFO 点唤醒，`wait_kind` 标签 |
+| `task_wait_queue::lock`（i8042 全部订阅队列；`task_wait_queue` = 侵入式 `ListIntrusive<task,...>` + spinlock） | spinlock | `task_wait_queue::inner` 出入；「读谓词 → 入队」必须同一临界区 | scheduler / i8042 | 最高（调度链） | 新增 2026-11-06；2026-12-10 改侵入式（节点内嵌 `task::wait_node`，零分配）；r8169 已无此队列（旧登记作废）；**NVMe 于 2026-11-25 退出本行**（改单槽等待位） |
+| `kmutex` / `krwlock` / `ksemaphore` 各自的 `task_wait_queue::lock` | spinlock | 原语状态字段 + 等待队列 inner | scheduler（`sleep_sync`） | 睡眠锁自身；不进自旋锁层级 | **新增 2026-11-15**；FIFO 点唤醒，`wait_kind` 标签 |
 | ~~`container_lock`（bq_lock）~~ | rwlock | 旧 BQ 池 `rb_map` | — | — | **已删除** 2026-11-06（§七.7） |
 | ~~`block_queue::qlock`~~ | spinlock | 旧句柄版 `inner_queue` | — | — | **已删除** 2026-11-06（§七.7） |
 | `task::task_lock` | spinlock | 任务状态机；含 `pending_signals` 位图（`SIGNAL_TERMINATE` 组终止 / `SIGNAL_KILL` kthread 斩杀请求；写者=killer/发起者、读者=拥有核，均在 task_lock 内）与 `kill_waiter`（单等待者，victim 侧）；`waiting_on` 为等待方反指，登记后仅 victim 清空 | scheduler | 3 | 已冻结；2026-12-10 扩保护对象 `pending_signals`/`kill_waiter`（`kill_pending` 已并入） |
@@ -253,7 +253,7 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `mem_access_proxy_t::lock` | spinlock | pages 红黑树 / rmap / window_size | ummu（全局 proxy 池槽） | **UMMU 内层**：在 `vm.lock` 之下；irq-save；pages 节点 insert/delete 在锁内（§3.4.1 受控例外）；反查两段式（锁内收集、锁外刷 TLB） | **新增 2026-12-08（v0.0.0）** |
 | `proxy_pool_t::lock_` | spinlock | 全局 proxy 槽位图 / used-free 链 / generation | ummu（全局） | **叶锁**；alloc/free 先出池锁再操作 proxy，不与 `proxy.lock` 嵌套 | **新增 2026-12-08（v0.0.0）** |
 | `out_ring::lock`（每进程 stdout/stderr 各一把，共 2 条独立环） | spinlock | 环内 `descs[]` / `head,tail` / 槽数据 / `space_gen` / `stat_*`；`out_ring_write` 的「拷数据 + 发布 desc + 推进 head」原子性；write 的「取槽 → 读用户页 → 提交」与 drain 的「拷贝 desc → `tail++` → `space_gen++`」 | scheduler（每进程，`process::out[2]`） | **叶锁**；锁内只 `memcpy` + 读时钟，不分配、不 I/O、不睡眠；**绝不与 `out_ring::waiters.lock` 嵌套**——写者必须先释放本锁再 `block_if_equal`，消费者必须先释放本锁再 pop waiters | **新增 2026-12-09（0.1 输出环）**；2026-12-10（M3.2）起保护对象补 `space_gen` 消费者自增，环满不再返回 0 而是走 `waiters` 阻塞 |
-| `out_ring::waiters.lock`（每进程 stdout/stderr 各一把） | spinlock | `Ktemplats::locked_list<task*>::inner`（环满阻塞的写者）；「读 `space_gen` → set_blocked → 入队」在 `block_if_equal` 内同一临界区 | scheduler（每进程，`process::out[2]`） | 叶等待队列锁；写者侧 `waiters.lock > task_lock`（`block_if_equal` 内部）；消费者侧只在**释放 `out_ring::lock` 之后**单独取本锁，锁内 `bq_pop_all`、出锁 `bq_flush_pending`；**消费者不嵌套 `out_ring::lock`** | **新增 2026-12-10（M3.2 环满阻塞）**；唤醒侧 `uexec::drain_ring` |
+| `out_ring::waiters.lock`（每进程 stdout/stderr 各一把） | spinlock | `task_wait_queue::inner`（环满阻塞的写者）；「读 `space_gen` → set_blocked → 入队」在 `block_if_equal` 内同一临界区 | scheduler（每进程，`process::out[2]`） | 叶等待队列锁；写者侧 `waiters.lock > task_lock`（`block_if_equal` 内部）；消费者侧只在**释放 `out_ring::lock` 之后**单独取本锁，锁内 `bq_pop_all`、出锁 `bq_flush_pending`；**消费者不嵌套 `out_ring::lock`** | **新增 2026-12-10（M3.2 环满阻塞）**；唤醒侧 `uexec::drain_ring` |
 | `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
 | `textConsole` 锁（实例 + `runtime_service_create_lock`） | trylock | GOP 控制台 / 创建 | console | 待补 | 待登记 |
 | `PortDriver::lock` | trylock | 串口寄存器访问 | driver | 待补 | 待登记 |
@@ -307,15 +307,15 @@ kspace_pagetable_modify_lock  >  kspace_vm_table_t::lock  >  hcb_lock  >  GMlock
    `bq_pop_all` / `bq_flush_pending`（`Scheduler/bq_system.cpp`）。
 4. **等待段开中断**（f7cb822）
    TLB shootdown v4 用 `enable_interrupt_guard` 让等待可中断，根治并行死锁；代价是等待期间不得持 IF=0 锁。
-5. **`locked_list::lock` 必须跨「判谓词 + 入队」整段持有**（2026-11-06）
-   指针版 `block_if_equal` 把 arg0 从 `bq_id_t` 换成队列本体指针：等待侧在 `locked_list::lock`
+5. **`task_wait_queue::lock` 必须跨「判谓词 + 入队」整段持有**（2026-11-06）
+   指针版 `block_if_equal` 把 arg0 从 `bq_id_t` 换成队列本体指针：等待侧在 `task_wait_queue::lock`
    内完成「读谓词 → set_blocked → 入队」，唤醒侧对应「锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。
    两段必须互斥，否则唤醒者可能恰在「判完谓词、尚未入队」之间把队列 pop 空 → 丢唤醒。
    而该原语**已无 5s 超时兜底**（自扫依赖全局容器枚举，随句柄系统退役）：丢了唤醒就是
    任务永久挂起，没有第二道防线——这把锁因此是「正确性锁」而非「性能锁」，不许缩短持有段。
 6. **唤醒侧可以在真 IRQ 上下文**（2026-11-06 第 2 跳实测）
    i8042 `publish_event`（`i8042_cpp_enter` 中断入口 → 解析 → 发布）就在 IRQ 里执行
-   「`locked_list::lock` 锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。安全前提是同核不重入：
+   「`task_wait_queue::lock` 锁内 `bq_pop_all` → 出锁 `bq_flush_pending`」。安全前提是同核不重入：
    等待侧持锁期间走 `spinlock_interrupt_about_guard`（先关中断再拿锁），所以本核中断不会
    在持锁段插入；跨核中断只是在锁上自旋等一小段（临界区内无睡眠、无等锁以外的等待）。
    `bq_flush_pending` 必须留在锁外——它要拿 `task_lock`（层级锁序 1 > 2），并在其中
@@ -384,12 +384,12 @@ kspace_pagetable_modify_lock  >  kspace_vm_table_t::lock  >  hcb_lock  >  GMlock
 - 内存子系统整体缺锁序表：`FPA_modify` / `BCB::lock` / `AddresSpace` 三把 /
   `kspace_pagetable_modify_lock` 之间的层级未记录，跨模块加锁路径无法校验。
   （`hcb_lock` 已于 2026-11-17 补上 IRQ 语义，见登记表；它与上述几把的层级仍未成文。）
-- **中断内不碰堆**（结构性未做，2026-11-17 记录）：`locked_list` 版 ISR 在
-  `locked_list::lock` 内 `bq_pop_all` → `operator delete` → `kfree`，于是一旦
-  堆锁不是 irq-save，就构成 `locked_list::lock → hcb_lock` 的中断内锁链。
-  当前靠 `hcb_lock` 自身 irq-save 止血；根治方向是 ISR 里不释放节点
-  （延迟归还 / 节点池化），以及 `sched()` 不要在 `sched_lock` 里 free ready 队列节点。
-  （NVMe 已于 2026-11-25 退出该链条：单槽等待位无节点可释放。）
+- **中断内不碰堆**（2026-12-10 已结构性消除）：等待队列与 ready 队列都改侵入式后，
+  ISR 的 `bq_pop_all` 只摘链、`sched()` 的 ready 入队/出队只做指针赋值，不再有
+  `operator delete` / `operator new` → 不再构成 `队列锁 → hcb_lock` 的中断内锁链。
+  （历史：`locked_list` 版 ISR 在队列锁内 `bq_pop_all` → `operator delete` → `kfree`，
+  2026-11-17 曾靠 `hcb_lock` 自身 irq-save 止血。NVMe 于 2026-11-25、ready/等待队列
+  于 2026-12-10 先后退出该链条。）
 - `block_queue_spec.md` 已随句柄系统冻结（文件顶部有退役横幅），其中 §3/§4 关于
-  `qlock → task_lock` 嵌套的字面张力不再维护——现行路径以 `locked_list::lock` 为准。
+  `qlock → task_lock` 嵌套的字面张力不再维护——现行路径以 `task_wait_queue::lock` 为准。
 - `spintrylock` 使用点的失败语义（重试间隔/放弃后的返回值）未统一，需一轮审计。

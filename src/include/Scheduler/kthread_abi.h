@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include "Scheduler/scheduler_types.h"
 #include "Scheduler/task.h"                  // task::event_type_t（指针版第 4 参）
-#include "util/locked_list.h"                // Ktemplats::locked_list（指针版 arg0）
+#include "Scheduler/wait_queue.h"            // task_wait_queue（指针版 arg0）
 #include "util/lock.h"                       // spinlock_cpp_t（单槽版 arg0）
 #include "arch/x86_64/abi/pt_regs.h"
 struct kthread_creating_package;
@@ -61,22 +61,22 @@ extern "C" {
     void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us);
     ckurd wakeup_thread(uint64_t tid, bool front_insert = false);
     // 指针版（调用号 7）：arg0 直接是等待队列本体，无查表、无句柄。
-    //   · 判谓词 + 入队在 q->lock 一个临界区内完成（见 Ktemplats::locked_list 注释）
+    //   · 判谓词 + 入队在 q->lock 一个临界区内完成（见 task_wait_queue 注释）
     //   · 无超时兜底：本原语睡下去就只有「唤醒者 pop + flush」一条出路
     //   · wait_type 记入 accumulates_bank 的桶（wait_io/wait_other/…）
     //   返回值：0 = 谓词已翻、没等；1 = 阻塞后被唤醒
-    uint64_t block_if_equal(Ktemplats::locked_list<task*>* q, uint64_t* checker,
+    uint64_t block_if_equal(task_wait_queue* q, uint64_t* checker,
                             uint64_t block_token, task::event_type_t wait_type);
     // 带等待标签版（调用号 8）：参数同 block_if_equal，另加第 5 参
     // wait_kind（sync_wait_kind_t）。标签在 trap 内、task_lock 下写入，
     // 与入队同一临界区；出队时由 bq_flush_pending 清零。
-    uint64_t block_if_equal_tagged(Ktemplats::locked_list<task*>* q, uint64_t* checker,
+    uint64_t block_if_equal_tagged(task_wait_queue* q, uint64_t* checker,
                                    uint64_t block_token, task::event_type_t wait_type,
                                    uint64_t wait_kind);
     // 单槽版（调用号 9）：等待者落进「每 (对象, 槽号) 一格」的 task* 单槽，
     // 「判谓词 + 落槽」由调用方提供的锁保护，不分配节点、不建链表、不引入队列锁。
     //   · 锁序：lk > task_lock；唤醒侧必须在**同一把 lk** 下取槽，出锁后再
-    //     bq_flush_pending（两段式，与 locked_list 版同纪律）
+    //     bq_flush_pending（两段式，与 task_wait_queue 版同纪律）
     //   · 槽位非空时再落第二个等待者 = 调用方记账错误，trap 内 panic
     //   返回值：0 = 谓词已翻、没等；1 = 阻塞后被唤醒
     uint64_t block_if_equal_slot(spinlock_cpp_t* lk, task** slot, uint64_t* checker,
