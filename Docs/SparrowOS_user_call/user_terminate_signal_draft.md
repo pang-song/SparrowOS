@@ -132,6 +132,13 @@ send_pending(target, kind, status):
 
 > 发送层负责「让 victim 有机会到达交付点」，不负责让它立即死。
 
+**当前落地范围（2026-12-10，c3b 之后）：** 只打断 `nanosleep`
+（`user_task_sleep_hres` 挂的每核 deadline 定时节点）。实现用
+`ktime::timer_cancel_sync` 在**锁外**同步摘节点（跨核时经 returnable IPI
+由属主核摘除、等回调跑完），再按 `sched_owner_cpu()` 两段式入 ready；
+`cancelled` 才由发送层唤醒，`already_fired` 交给到点回调，`failed` 不赌。
+futex 尚未实现，`block_if_equal` 等队列等待不做取消，仍按 §7.5 边界处理。
+
 ### 3.3 存储位置：统一存 `task`，不按 class 分两套（方案 A，已定 2026-12-10）
 
 pending 位图有两种放法，本稿选 **A**、否 **B**：

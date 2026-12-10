@@ -1,8 +1,9 @@
 /* ════════════════════════════════════════════════════════════════════════
  * user/group_terminate.cpp — 组终止共享核心（exit_group / fault 同源）
  *
- * 见 Docs/SparrowOS_user_call/user_terminate_signal_draft.md §7：
- *   · send_pending：L1 置位（在 target->task_lock 内写，不唤醒）；
+ * 见 Docs/SparrowOS_user_call/user_terminate_signal_draft.md §3.2 / §7：
+ *   · send_pending：L1 置位；target 阻塞在高精度睡眠上时把它从每核 deadline
+ *     队列摘掉并唤醒（只这一条可打断等待，futex 尚未实现，不做）；
  *   · do_group_terminate：权威锁进程码 → 快照线程 → 兄弟发 pending → 自己退；
  *   · group_terminate_main：priv_stack 影子落地业务体（fault 发起者 / 被连坐兄弟）；
  *   · user_prepare_group_terminate_redirect：配 priv_ctx 落到 shadow entry。
@@ -16,21 +17,108 @@
 #include "Scheduler/task.h"
 #include "Scheduler/process.h"
 #include "Scheduler/scheduler_types.h"          // task_state_t / INIT_DEFAULT_RFLAGS
+#include "Scheduler/per_processor_scheduler.h"  // task_pick_cpu / insert_ready_task
+#include "Scheduler/sched_handoff.h"            // sched_owner_cpu（是否仍在拥有核栈上）
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"  // K_cs_idx / K_ds_ss_idx
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // send_resched_ipi
+#include "arch/x86_64/cpuid_intel.h"            // fast_get_processor_id
+#include "ktime.h"                              // timer_cancel_sync（摘 deadline 节点）
 #include "boot/panic_v2.h"
+#include "panic.h"                              // error_kurd
 #include "util/lock.h"
 
 extern "C" char user_syscall_shadow_entry;      // priv shadow 落地 stub（asm）
 
+/* ── 主动唤醒：只处理「阻塞在高精度睡眠」的兄弟 ────────────────────────────
+ *
+ * 用户线程目前唯一会挂进定时器红黑树的阻塞入口是 nanosleep
+ * （user_task_sleep_hres → sleep_hres_commit：state=blocked + timer_node 入每核
+ * deadline 队列）。futex 尚未实现，block_if_equal 等队列等待不做取消，按
+ * terminate 草案 §7.5 的「不可打断阻塞」边界只保证醒来后发现已死。
+ *
+ * 为什么不能只置 pending 等它自然到点：兄弟可能睡了 30 s，进程 zombie 就被
+ * 拖到 30 s 后（uexec 1 s 上限会判超时）。摘队列让它立刻进 ready，sched()
+ * 选中时因 pending_signals 命中走 resume 重定向，落地即自裁。
+ *
+ * 锁序：timer_cancel_sync 会跨核 IPI 并等待属主核执行，**绝不能持 task_lock
+ * 调用**（属主核的时钟 ISR 回调 sched_timer_wake_task 也要取 task_lock，会
+ * 互等）。故本函数只在 send_pending 释放 task_lock 之后进入。
+ *
+ * IF：int 227 入口 IF=0，而 returnable_ipi_send 硬性要求等待段 IF=1（否则与
+ * 对端互等）。这里照 TLB shootdown 的既有范式用 enable_interrupt_guard 强制
+ * 开中断、出作用域按原状还原；前提是本处不持任何 IF=0 自旋锁（已满足）。
+ */
+static void wake_hres_sleeper(task* w)
+{
+    /* cancelled     = 节点已摘，回调此后不会执行 → 本函数负责把 w 放进 ready；
+     * already_fired = 已到期（回调已把它 set_ready，或别的路径已唤醒）→ 无需动作；
+     * failed        = 无法确认（IPI 超时，节点原样保留）→ 等它自然到点，
+     *                 不在这里赌一把。 */
+    {
+        enable_interrupt_guard irq;
+        if (ktime::timer_cancel_sync(w->timer_node) != ktime::cancel_result::cancelled)
+            return;
+    }
+
+    bool enqueue = false;
+    {
+        spinlock_interrupt_about_guard g(w->task_lock);
+        if (w->get_state() != task_state_t::blocked) return;   // 别路已唤醒
+        /* 节点虽已摘，但 w 可能还没真正切离拥有核的栈（sched() 交接点未走完）。
+         * 与 wakeup_thread / bq_flush_pending 同款两段式：此时只登记
+         * wake_pending，由拥有核在 sched_commit_publish 里补投 set_ready + 入队。 */
+        if (sched_owner_cpu(w) >= 0) {
+            w->wake_pending = true;
+            w->on_blockers_queue_bit = false;
+            w->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
+            return;
+        }
+        w->on_blockers_queue_bit = false;
+        w->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
+        if (!w->set_ready())
+            panic_v2(nullptr, "send_pending: hres waiter set_ready failed tid=%llu",
+                     (unsigned long long)w->get_tid());
+        w->task_event_shift(task::event_type_t::offline);
+        enqueue = true;
+    }
+    if (!enqueue) return;
+
+    const uint32_t self = fast_get_processor_id();
+    const uint32_t target_cpu = task_pick_cpu(w, w->belonged_processor_id, self);
+    per_processor_scheduler* target = get_other_scheduler(target_cpu);
+    {
+        spinlock_interrupt_about_guard gs(target->sched_lock);
+        if (error_kurd(target->insert_ready_task(w, false)))
+            panic_v2(nullptr, "send_pending: hres waiter insert_ready failed tid=%llu",
+                     (unsigned long long)w->get_tid());
+    }
+    /* 跨核唤醒：目标核可能在 hlt / 跑长任务，入队本身不踢它。 */
+    if (target_cpu != self) send_resched_ipi(target_cpu);
+}
+
 bool send_pending(task* target, uint8_t kind, uint64_t status)
 {
     if (target == nullptr) return false;
-    spinlock_interrupt_about_guard g(target->task_lock);
-    const task_state_t st = target->get_state();
-    if (st == task_state_t::zombie || st == task_state_t::dead) return false;
-    target->pending_signals |= SIGNAL_TERMINATE;
-    target->pending_status   = status;
-    target->pending_kind     = kind;
+
+    bool sleep_hit = false;
+    {
+        spinlock_interrupt_about_guard g(target->task_lock);
+        const task_state_t st = target->get_state();
+        if (st == task_state_t::zombie || st == task_state_t::dead) return false;
+        target->pending_signals |= SIGNAL_TERMINATE;
+        target->pending_status   = status;
+        target->pending_kind     = kind;
+
+        /* 只对「blocked + 挂着自己的 wake_task 定时节点」走主动唤醒。
+         * rb.queued 是启发式判据（ISR 会并发摘树）；权威判定交给
+         * timer_cancel_sync 的返回值，摘不到就什么都不做。 */
+        sleep_hit = (st == task_state_t::blocked) &&
+                    target->on_blockers_queue_bit &&
+                    target->timer_node.rb.queued &&
+                    target->timer_node.kind == ktime::node_kind::wake_task;
+    }
+
+    if (sleep_hit) wake_hres_sleeper(target);
     return true;
 }
 
