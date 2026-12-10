@@ -174,6 +174,9 @@ ul01_app(uthreads_smoke apps/uthreads_smoke/main.cpp)
 
 # 0.1 组终止验收（4 线程）：
 #   · u4_exitgroup：actor 调 exit_group(7) → 全组陪葬，进程 exit=7/kind=exited；
-#   · u4_fault    ：actor 执行 ud2(#UD) → 全组陪葬，进程 exit=134/kind=fault。
+#   · u4_fault    ：actor 执行 ud2(#UD) → 全组陪葬，进程 exit=134/kind=fault；
+#   · u4_pfault   ：actor 先首触懒分配页（ummu 决议 resume），再写 NULL 触发
+#                   #PF(vec=14) → 全组陪葬，进程 exit=142/kind=fault。
 ul01_app(u4_exitgroup apps/u4_exitgroup/main.cpp)
 ul01_app(u4_fault apps/u4_fault/main.cpp)
+ul01_app(u4_pfault apps/u4_pfault/main.cpp)
