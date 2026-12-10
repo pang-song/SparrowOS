@@ -1,6 +1,6 @@
 # init.elf 世界测量与资产交接
 
-> 历史溯源：`Docs/init_v2/init_protocal_v2_initelf_specification.md`
+> 历史溯源：`Docs/init_init/init_protocal_v2_initelf_specification.md`
 > 记录了 v2 协议的技术规格。本文档记录各个资产存在的**架构意义**和**淘汰逻辑**，
 > 以及"什么必须由 init.elf 做而不能推给 kernel.elf"的设计决策。
 

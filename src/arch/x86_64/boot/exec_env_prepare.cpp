@@ -40,7 +40,7 @@ static uint64_t s_handoff_window_vbase_arg1 = 0;
 
 extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t window_vbase)
 {
-    // ── 消费侧纪律第 1 条（Docs/init_v2/init_v4_init_tmp_table.md
+    // ── 消费侧纪律第 1 条（Docs/init_init/init_v4_init_tmp_table.md
     //    「补充：换乘参数 —— arg0 / arg1」）：入口第一件事就是落账 arg0/arg1。
     // E2 换表后 init 的 identical_window 已随低半消失，kernel 侧唯一可用的
     // 物理访问通道就是 arg1 给的这个高半窗口；所以在读包、读任何资产之前

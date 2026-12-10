@@ -7,7 +7,7 @@ ENTRY(_init_entry)
  * 本脚本是 v4 世界的第一块落地：只改链接布局，不改代码，不进 CMake。
  * 试链接方式见文件末尾注释。
  *
- * 地址世界（见 Docs/init_v2/init_v4_init_tmp_table.md / Docs/abi/ 页表切换图）：
+ * 地址世界（见 Docs/init_init/init_v4_init_tmp_table.md / Docs/abi/ 页表切换图）：
  *
  *   [0, 32T)      uefi_loader 临时蹦床：loader 自己可执行、可寻址的那一段
  *   [32T, 128T)   init 活动区：本镜像整体落在活动区起点

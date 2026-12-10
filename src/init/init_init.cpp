@@ -326,7 +326,7 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
                               phyaddr_t info_pbase, const ctx_intervals* iv,
                               uint64_t entry_vaddr, const BootInfoHeader_v2* header) {
     // ── E2 换乘参数：arg0 / arg1（D2 拍板，见
-    //    Docs/init_v2/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」）──
+    //    Docs/init_init/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」）──
     //   arg0 = 包在 kernel 世界页表下的 VA = kernel_window_vbase + info_pbase
     //   arg1 = kernel 世界窗口基址（kernel 自己的 Kspace_phyaddr_access_window，
     //          phase_3b 建进 P3 高半）——kernel 入口的唯一窗口来源。
@@ -459,7 +459,7 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
         vaddr_t bsp_rsp0  = bsp->tss.rsp0;
         // 与 create_kthread 同款帧，区别：RDI=arg0(包 VA)、RSI=arg1(kernel 世界
         // 窗口基址)、RFLAGS=KERNEL_INIT_RFLAGS。两个参数的分工与消费纪律见
-        // Docs/init_v2/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」。
+        // Docs/init_init/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」。
         x64_standard_context_v2 ctx = {};
         ctx.rdi                     = pkt_va;
         ctx.rsi                     = kernel_window_vbase;

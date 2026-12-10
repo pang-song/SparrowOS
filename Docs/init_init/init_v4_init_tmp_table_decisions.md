@@ -3,8 +3,8 @@
 > 状态：**draft / 待设计方拍板**。本文是 AI 的代码考古 + 提案，不是契约。
 > 输入：
 > - `Docs/abi/page_table_switch.drawio`（图，语义定稿；E1–E5 边标签是权威）
-> - `Docs/init_v2/init_v4_init_tmp_table.md`（草案，六行留白）
-> - `Docs/init_v2/Init_v4_mmu_abi_draft.md`（已删除；多数语义被 page_table_switch.drawio 沿用）
+> - `Docs/init_init/init_v4_init_tmp_table.md`（草案，六行留白）
+> - `Docs/init_init/Init_v4_mmu_abi_draft.md`（已删除；多数语义被 page_table_switch.drawio 沿用）
 > - 老代码现态（下文全部标 `file:line`）
 > 目的：把两件事分开说清楚 ——
 > 1. **新标准 → 老代码**：哪些行必须改、改成什么形状；

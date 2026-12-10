@@ -4,8 +4,8 @@
 //
 // 设计依据（冻结契约）：
 //   · src/include/abi/bl_to_init_abi.h（E1 入口契约 / PA-VA 矩阵 / 映射账本）
-//   · Docs/init_v2/init_v4_init_tmp_table.md（E1/E2 语义、dram_top、登记顺序）
-//   · Docs/init_v2/init_v4_mmu_root_partition_draft.md（T1 模板、F2、不变量 §九）
+//   · Docs/init_init/init_v4_init_tmp_table.md（E1/E2 语义、dram_top、登记顺序）
+//   · Docs/init_init/init_v4_mmu_root_partition_draft.md（T1 模板、F2、不变量 §九）
 //
 // 职责切分：
 //   kernel_mmu.h 的 mmu_root / mmu_partition —— 页表对象本身（root / 槽位 / 台账）；

@@ -22,8 +22,8 @@
 >
 > 输入：
 > - `Docs/abi/page_table_switch.drawio`（顶层语义）
-> - `Docs/init_v2/init_v4_init_tmp_table.md`（窗口 / arg0 / arg1 / 高半单例）
-> - `Docs/init_v2/init_v4_init_tmp_table_decisions.md`（D0–D13）
+> - `Docs/init_init/init_v4_init_tmp_table.md`（窗口 / arg0 / arg1 / 高半单例）
+> - `Docs/init_init/init_v4_init_tmp_table_decisions.md`（D0–D13）
 > - `Docs/Panic/panic_postmortem_arch_draft.md` §2（原 `panic_elf_draft.md` 的 D4 / D8 / §4.2，该文已删除）
 > - `src/include/init/kernel_mmu.h`（新类形状）
 > - 老代码：`src/init/kernel_mmu.cpp`、`phase_3a.cpp`、`phase_3b.cpp`、

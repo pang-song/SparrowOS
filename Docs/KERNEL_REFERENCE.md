@@ -15,7 +15,7 @@ kernel/
 ├── toolchain.cmake             编译器/汇编器/链接参数
 ├── kld.ld                      kernel.elf 链接脚本（活跃）
 ├── init.ld                     init.elf 链接脚本（活跃）
-├── init_v4.ld                  MMU v4 在用/在试的 init 布局（见 init_v2/ 草案）
+├── init_v4.ld                  MMU v4 在用/在试的 init 布局（见 init_init/ 草案）
 ├── linker_for_kernel.ld        遗留，未使用
 └── src/
     ├── arch/x86_64/
@@ -236,7 +236,7 @@ INIT_STACK_SIZE = 64K
 INIT_HEAP_SIZE = 2M
 ```
 
-> `init_v4.ld` 是 MMU v4 改造期的 init 布局草案，与 `Docs/init_v2/` 下文档配套；
+> `init_v4.ld` 是 MMU v4 改造期的 init 布局草案，与 `Docs/init_init/` 下文档配套；
 > 当前 `cmake/link-options.cmake` 仍只引用 `init.ld` / `kld.ld`。启动验证前先确认构建
 > 实际用的是哪个脚本，不要混用。
 

@@ -207,7 +207,7 @@ extern wrmsr_func
 extern vec_demux_init
 
 _kernel_Init:
-    ; 换乘参数（D2，见 Docs/init_v2/init_v4_init_tmp_table.md
+    ; 换乘参数（D2，见 Docs/init_init/init_v4_init_tmp_table.md
     ; 「补充：换乘参数 —— arg0 / arg1」）：
     ;   rdi = arg0 = 信息包在 kernel 世界页表下的 VA（落地即可解引用）
     ;   rsi = arg1 = kernel 世界 identical_window 的基址

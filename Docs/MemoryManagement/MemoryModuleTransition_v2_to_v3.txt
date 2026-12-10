@@ -557,7 +557,7 @@ MMU 自由:        VMA=物理+偏移 → VMA 独立
 **核心文档**：
 - `Docs/init_protocal.txt` — v3 boot protocol 设计（创建于 300705d）
 - `Docs/Memory/MemoryModuleDocv3.txt` — v3 初始化时序（创建于 300705d）
-- `Docs/init_v2/` — init_v2 协议细化（b485546 引入）
+- `Docs/init_init/` — init_v2 协议细化（b485546 引入）
 
 **一手资料**：上述 git 提交的快照和 diff 是本文档的所有信息来源。
 

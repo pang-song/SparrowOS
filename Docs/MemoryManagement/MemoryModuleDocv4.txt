@@ -569,6 +569,6 @@ v4 对 v3 的重构不是补丁式的增量修改，而是由 init_v2 协议升�
 
 *文档版本: v4*  
 *基于 commit f34f7f3（v3）→ 7cfa253（v4）*  
-*前置文档参考: `Docs/init_v2/init_protocal_v2_initelf_specification.md`*  
+*前置文档参考: `Docs/init_init/init_protocal_v2_initelf_specification.md`*  
 *其他关联文档: `Docs/Memory/FPAPollutionModel.md` (FPA 污染模型详细设计)*  
 *最后更新: 2026-05-13*

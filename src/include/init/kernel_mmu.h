@@ -4,7 +4,7 @@
 // kernel_mmu.h — init.elf 侧页表管理（mmu_root / mmu_partition 新框架）
 //
 // 新框架：mmu_root / mmu_partition（三模板四实例）
-//   设计依据：Docs/init_v2/init_v4_mmu_root_partition_draft.md
+//   设计依据：Docs/init_init/init_v4_mmu_root_partition_draft.md
 //     · 3 roots：init_tmp_table(adopt) / kernel_tmp_table(create) /
 //                panic_table(create)
 //     · 4 partitions：init / init.clone / kernel / panic
@@ -15,7 +15,7 @@
 // 约定：
 //   · 错误：loc_code_t（0 = 成功；失败 = SRC_LOC()）；
 //     构造函数带 loc_code_t* rc 出参，失败后对象为空壳，调用方不得使用。
-//   · 文档冻结：Docs/init_v2/init_v4_mmu_root_partition_draft.md 已冻结，
+//   · 文档冻结：Docs/init_init/init_v4_mmu_root_partition_draft.md 已冻结，
 //     本头文件继续迭代；与 draft 冲突处**以头文件为准**，代码落地后统一回写。
 //   · 页表页一律经 mmu_platform::pa_to_va 访问：init 世界由 loader 以非恒等
 //     窗口交付（基址 = arg1），panic 世界的窗基址由 bbs 交接；PA 不可当指针

@@ -215,7 +215,7 @@ struct vm_interval {
 | `src/memory/kpoolmemmgr_HCBv3.cpp` | HCB_v3 在线/离线 | ✅ Phase 2.2 |
 | `src/init/kernel_mmu.cpp` | kernel_mmu::map（vinterval 不受影响） | ✅ Phase 2.1 |
 | `src/KImage_Introspection.cpp` | ELF 自省（内部 `KImage.vbase` 待修） | ⏳ |
-| `Docs/init_v2/init_protocal_v2_initelf_specification.md` | 协议规范（含 ctx 交付范式） | ✅ 已同步 |
+| `Docs/init_init/init_protocal_v2_initelf_specification.md` | 协议规范（含 ctx 交付范式） | ✅ 已同步 |
 
 ## 7. 附产结构体
 

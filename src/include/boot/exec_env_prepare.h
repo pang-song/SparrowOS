@@ -38,7 +38,7 @@
 // 调用方：_kernel_Init asm（kernel_entry.asm）在 basic_init 之前调用。
 // ════════════════════════════════════════════════════════════════
 
-// 换乘参数（D2，见 Docs/init_v2/init_v4_init_tmp_table.md
+// 换乘参数（D2，见 Docs/init_init/init_v4_init_tmp_table.md
 // 「补充：换乘参数 —— arg0 / arg1」）。E2 换表后低半只留 init 映像本体，
 // 包与窗口都得由 init 显式交付，入口不得自行推导：
 //   pkg_va       — arg0：信息包在 kernel 世界页表下的 VA（= 窗口基址 + pkt_pa），

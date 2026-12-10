@@ -144,7 +144,7 @@ Phase 3 (可选):
 ```
 Linux thunderbolt 驱动: ~/PS_git/custom-kernel/linux-vfio/src/linux-7.0.6/drivers/thunderbolt/
 Linux e1000e 驱动:     ~/PS_git/custom-kernel/linux-vfio/src/linux-7.0.6/drivers/net/ethernet/intel/e1000e/
-内核 init 协议:        ~/PS_git/OS_pj_uefi/kernel/Docs/init_v2/init_protocal_v2_initelf_specification.md
+内核 init 协议:        ~/PS_git/OS_pj_uefi/kernel/Docs/init_init/init_protocal_v2_initelf_specification.md
 DMAR 初始化:           ~/PS_git/OS_pj_uefi/kernel/src/arch/x86_64/core_hardwares/x86_arch/DMAR.cpp
 内核主 init:           ~/PS_git/OS_pj_uefi/kernel/src/arch/x86_64/boot/kinit.cpp
 内存初始化:            ~/PS_git/OS_pj_uefi/kernel/src/arch/x86_64/boot/mem_init.cpp
