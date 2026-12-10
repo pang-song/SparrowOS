@@ -449,7 +449,7 @@ boot 里（同一个 QEMU 实例），这样才分得清「每趟泄漏」与「
 
 ---
 
-## 10. 实测状态（2026-12-10，TCG/KVM 8 核）
+## 10. 实测状态（2026-12-10，TCG/KVM 8 核 + LpVice 实机）
 
 | 级别 | 环境 | 结果 |
 |---|---|---|
@@ -461,22 +461,21 @@ boot 里（同一个 QEMU 实例），这样才分得清「每趟泄漏」与「
 | T3 T4 重复/泄漏 | KVM 8 核，单 boot 5 趟 | 5 趟全 `PC_PASS`；uexec FPA delta = -2721 / -520 / -520 / 0 / 0；page-table pages live 17→18 后持平 |
 | T3 T4 重复/泄漏 | TCG 8 核，单 boot 5 趟 | 5 趟全 `PC_PASS`；uexec FPA delta = -640 / 0 / 0 / 0 / 0；page-table pages live 收敛后持平 |
 | T5 实机 ms 档 | KVM 8 核（预演） | `upc_futex_ms` `PC_PASS`；produced=72 consumed=67；约 1.03 s |
-| T5 实机 | LpVice | **待设计方监制执行**（产物已生成，见下） |
+| T5 实机 | LpVice（SPDB_NET 交互前端） | **PASS**：smoke 9/9、`upc_futex_ms` 与 `upc_futex` 均 `PC_PASS`、连跑 5 趟 FPA 收敛；取证见 `real_mechain_test` @ `fc62ff6` |
 
 T5 产物（real_mechain_test）：
 
 ```
-scripts/build_sparrow_image.sh lpvice \
-  --set kshell.script.path=/scripts/futex_pc_ms.txt \
-  --set kshell.script.echo=SCREEN \
-  --set kshell.script.review=SCREEN \
-  --set kshell.script.finish=NONE
-# → work/lpvice/{PlayOSloader.efi,initramfs.img,init.elf,manifest.txt}
-# 镜像已确认包含 /tests/upc_futex_ms 与 /scripts/futex_pc_ms.txt
-
-scripts/deploy_sparrow_esp.sh lpvice          # 预演
-scripts/deploy_sparrow_esp.sh lpvice --apply  # 真推，需设计方在机旁监制
+# 实机走 SPDB_NET 交互前端（不是 SCRIPT），一次 BootNext 进入 SparrowOS：
+scripts/lpvice_spdb_shell.sh --no-tui     # 构建/推 ESP/重启/拉起 spdbd
+# 然后逐条驱动（spdb-run --sock /tmp/spdbd.sock …）：
+#   uexec /tests/ufutex_smoke 5000000
+#   uexec /tests/upc_futex_ms 3000000
+#   uexec /tests/upc_futex 8000000
+# 判定：Tools/kshell-ci/uexec_assert.py（输入取 spdb-run 的第 4 列 body）
 ```
+
+回 Linux：`spdb-run --confirm=yes reset`（`BootNext` 一次性，复位后回默认 GRUB）。
 
 实机运行结果（串口/屏幕日志、机器事实）按宪法 §7.8 写
 `real_mechain_test` 仓，不回填本文件。
