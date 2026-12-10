@@ -464,43 +464,58 @@ v1 **不承诺**能立即杀掉卡在不可打断阻塞（如 `cli` 自旋、不
 本稿把它提前：fault 处理器就是 terminate 骨架的**第二个权威终止者**（第一个
 是 `exit_group` 发起者）。
 
+**实现走「priv_ctx 影子落地 + 共享终止核心」，不在异常上下文里手写广播。**
+理由：#PF handler 本身就是 priv_ctx 切换的范式
+（`exceptions_handler.cpp:197-207`：存用户帧到 `uctx`、配 `priv_ctx`、
+`atomic_load` 落到 `ummu_fault_entry_stub`）；而 `user_syscall_shadow_entry` /
+`ummu_fault_entry_stub` 都是**通用函数指针跳板**（`rsi=handler`、`rdi=参数`、
+业务 noreturn）。fault 组终止是低频操作，多一次 priv_ctx 落地完全可接受，
+换来与 `exit_group` 的高度复用。
+
 ```
-fault handler（异常上下文，IF=0，faulting thread 的内核栈）:
-  1) 权威锁定进程终止（若尚未锁）：
-       持 threads_lock:
-         if (!p->termination_locked):
-             p->termination_locked = true;
-             p->termination = {kind=fault, vector, errcode, address=cr2, rip};
-             p->exit_status = 128 + vec;
-         // 否则：已有权威终止（并发 fault / 已 exit_group），不覆盖
-  2) 快照 p->threads（threads_lock 内拷 task* 到栈数组、出锁）：
-       对每个 sibling（排除自己）send_pending(kind=killed, status=128+vec)
-       并唤醒其阻塞（§3.2）
-  3) 自己按线程级结算：写本线程 exit_status/128+vec、clear_child_tid（先写 0
-     再 futex wake）、set_zombie；thread_count--（归零只置 p->zombie，不再写终止因）
-  4) 释放本线程 AS 引用；next_task_with_routine() 切走
+fault 入口（异常上下文，IF=0，faulting thread 的内核栈）:
+  A) 最小捕获：vec/errcode/cr2/rip 存进 per-task fault 记录（#PF 已有 pf_ctx），
+     用户 iret 帧存 uctx->xtd_ctx（#PF 已做）
+  B) 配 priv_ctx（照 exceptions_handler.cpp:197-207）：
+       rdi  = task*（或 &pf_ctx）
+       rsi  = &fault_group_terminate_main
+       iret.rip = 落地 stub（user_syscall_shadow_entry 或 ummu_fault_entry_stub）
+       iret.rsp = priv_stack 顶 - 余量；cs/ss = 内核段；
+       rflags   = INIT_DEFAULT_RFLAGS
+     choose = priv; atomic_load();          // 不返回
+fault_group_terminate_main(task* t)（priv_stack 上，IF=1，noreturn）:
+  读 t 的 fault 记录 → 调共享核心：
+     do_group_terminate(t, p, status=128+vec, kind=fault, record)
 ```
+
+`do_group_terminate` 就是 `exit_group` 的核心（§7.1：权威锁进程码 + 快照
+`p->threads` + 广播 `send_pending` + 唤醒 + `do_thread_exit`）。exit_group 与
+fault 只是两个薄调用者：
+
+- `exit_group`：`kind=exited`，`status=用户 rdi`；
+- `fault`：`kind=fault`，`status=128+vec`，带 fault record。
 
 要点与理由：
 
-- **闸（`termination_locked`）是核心**：否则「先 fault、最后正常 exit」会被
-  原逻辑覆盖成 `exited`（当前 `user_fault.cpp` 的已知取舍）。fault 先手锁定后，
-  最后退出者只能置 `p->zombie`。
-- **fault 是广播，不是远程 `set_zombie`**：兄弟仍各自在交付点自裁（§5–§6），
-  避免撕裂仍在用户态运行的 sibling。
-- **锁序**：`threads_lock` 是叶锁，不能在其内取 `task_lock`；故先快照指针、
-  出锁后再逐个 `send_pending`（每个内部取目标 `task_lock`）。
-- **异常上下文不做睡眠**：fault handler 只置位 + 唤醒（状态迁移），不阻塞、
-  不 wait；等待能力（`kill_waiter`）不用于 fault 路径。
-- **`clear_child_tid` 必须补**：现 `settle_user_thread_fault` 没清，fault 死的
-  线程不会唤醒 joiner；改到组终止时按 `do_thread_exit` 的「先写 0 再 wake」补上。
-- **进程码 vs 线程码**：进程码 `exit_status=128+vec`、`kind=fault`；兄弟线程
-  per-thread 码也写 `128+vec`（被同一故障连带终止），但**不**进进程码。
+- **不是调用 `exit_group` 的 syscall 入口**（那会读用户 `rdi`、走 class 分派）；
+  而是调用两者共享的内核函数 `do_group_terminate`。syscall 入口与 fault 落地
+  都只是它的壳。
+- **异常上下文只做最小捕获 + 配 priv_ctx**：不碰锁、不广播、不唤醒；这些全在
+  priv_stack 落地后的 `do_group_terminate` 里做，天然复用 exit_group 的锁序与
+  交付语义。
+- **闸（`termination_locked`）是核心**：在 `do_group_terminate` 内统一处理；
+  否则「先 fault、最后正常 exit」会被覆盖成 `exited`。fault 与 exit_group 谁
+  先权威谁锁，最后一个只置 `p->zombie`。
+- **`clear_child_tid` 自动补齐**：走 `do_thread_exit`，其「先写 0 再 futex wake」
+  即生效（现 `settle_user_thread_fault` 漏了这条）。
+- **fault 是广播，不是远程 `set_zombie`**：兄弟仍各自在交付点自裁（§5–§6）。
+- **preempted 用户态兄弟**：仍需 c4 resume 重定向；它同样可复用这类 priv_ctx
+  跳板——把「恢复向量」从「回用户态」改成「落到 `group_terminate_main`」。
 - **kthread 不适用**：`task_class==kernel` 的 fault 仍是内核事故，不走本路径。
 
 > 因此 fault 是验证「发送 / 权限 / 交付 / 结算」四层的**第一个真实驱动**：
 > 它比 `exit_group` 更容易在测试里触发（一条线程故意解引用空指针即可），
-> 可作为 c3 广播机制的首个端到端验收。
+> 且复用同一套 priv_ctx 跳板与 `do_group_terminate` 核心。
 
 ---
 
@@ -547,9 +562,10 @@ c2 机制  ：user 阻塞入口（nanosleep / ring-full write，futex 落地后�
            唤醒；用户回用户态路径接入 user_deliver_pending()。
 c3 功能  ：exit_group（class 1 SHADOW）+ 发起者选举 + 进程码单写 + 广播 + 唤醒
            + kill_waiter opt-in「等目标死」；验收多线程含阻塞兄弟。
-c3b 功能 ：fault 路由到组终止（§7.6）：fault handler 作为权威终止者先锁
-           termination、广播 siblings、补 clear_child_tid；可作为 c3 广播机制
-           的首个端到端验收（一条线程故意空指针即可触发）。
+c3b 功能 ：fault 路由到组终止（§7.6）：异常上下文只做最小捕获 + 配 priv_ctx，
+           落 地后调共享的 do_group_terminate(kind=fault)；复用现有
+           user_syscall_shadow_entry / ummu_fault_entry_stub 跳板与 exit_group
+           核心；可作为 c3 广播机制的首个端到端验收（一条线程空指针即可触发）。
 c4 功能  ：resume 重定向 trampoline（§6.3），使自旋兄弟也能及时交付。
 c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 128+sig；
            **不开用户调用号**，排在 exit_group 稳定之后。
@@ -625,7 +641,13 @@ c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 1
 3. **`kind` 口径**：进程 `kind=fault`；兄弟线程无独立 kind 字段，是否需要在
    `task` 上补一个 per-thread 终止原因（当前只有 `exit_status`）。
 4. **fault 是否也走 `send_pending` 的「阻塞唤醒」**：应当走（否则睡着的兄弟
-   永远不醒）；确认唤醒路径在异常上下文（IF=0）可用。
+   永远不醒）；落地在 priv_stack（IF=1）后的 `do_group_terminate` 内完成，
+   不在异常上下文。
+5. **复用哪个 priv_ctx 跳板**：`user_syscall_shadow_entry`（`rdi=task*`）还是
+   `ummu_fault_entry_stub`（`rdi=&pf_ctx`）；两者仅差第 1 参，后续是否统一成
+   一个通用 `kernel_shadow_entry`（`rdi/param`、`rsi=fn`）。
+6. **preempted 用户态兄弟的 resume 重定向**是否与 fault 共用同一
+   `group_terminate_main` 落地（建议共用，减少一条 trampoline）。
 ---
 
 *本文件为 draft，拍板前随时可覆盖；历史与决策理由以 git commit 为准。*
