@@ -213,15 +213,16 @@ spawn victim（场景） → 存 tid
 | 场景 | 羔羊行为 | 验证 | 预期 |
 |---|---|---|---|
 | `spin` | IF=1 纯自旋（默认） | §5.2 调度点检查（时钟抢占 → `sched()` 选中 → 命中） | KILL_OK |
-| `sleep` | 循环 `kthread_sleep_hres` | §5.1 阻塞自愿点（自检在真正 block 之前） | KILL_OK |
-| `queue` | 落 `block_if_equal` 等待队列、无人唤醒 | §6 边界（blocked 永远到不了调度点） | **KILL_TIMEOUT（预期）** |
-| `if0` | `cli` 纯自旋 | §6 边界（不可抢占） | **KILL_TIMEOUT（预期）**，会霸占核，**默认不进 CI** |
+| `sleep` | 循环 `kthread_sleep_hres` | §5.1 阻塞自愿点（自检在真正 block 之前）/ 唤醒后 §5.2 | KILL_OK |
+| `queue` | e1000e `send_frame_async` + `tx_wait_on`（mask TXDW 后真阻塞在 TX 等待槽） | §6 边界：阻塞态自己到不了调度点；killer 放行 TXDW → ISR reclaim 唤醒 → §5.2 自裁 | KILL_OK（`blocks=1 / wakeups=0`） |
+| `if0` | `cli` 纯自旋（pin 到非 kshell 核） | §6 边界（IF=0 挡住时钟抢占，永远到不了调度点） | **KILL_TIMEOUT（预期）**，`failed++`，**默认不进 CI** |
 
-- `queue` 比 `if0` 更适合作"杀不掉"对照组：它阻塞、不占 CPU，不会拖死机器；`if0` 只能手动跑。
-- `if0` 的"预期失败"要走专门记账（不能混进普通绿线的 `failed`）。
+- `queue` 用真实 e1000e TX 等待槽（不是合成队列）：`kill_test queue` 前必须先 `e1000e online`，脚本走 `--nic e1000e`。它验证的是"阻塞态任务被杀前一定先被唤醒出队"，`wakeups=0` 正是 B 抢在 `tx_wait_on` 返回前完成自裁的证据。TCG/KVM-only（QEMU 82574L 模型；真机 I219 无模型）。
+- `if0` 的失败按 `failed++` 记（§十.6），跑完永久占住一颗核，只手动跑；`ncpu<2` 直接拒绝。
+- **`if0` 残留风险**：pin 依赖"kshell 不会被调度到被占核"。kshell 用 per-CPU 定时器睡眠，正常留在原核，但理论上仍可被迁移到被占核而一起冻死——故仅手动、单次运行。
 - 迭代纪律：每个新场景 = 独立 commit，只换 victim 函数 + 场景名 + 预期判据，不改 `kill_test` 骨架。
 
-v1 kshell 只有 `kill_test`（自足模式）这一个斩杀命令。
+**实现状态（2026-12-10）**：`spin` / `sleep` / `queue` / `if0` 四场景均已落地并 TCG 验证，各自独立 commit。v1 kshell 仍只有 `kill_test`（自足模式）这一个斩杀命令。
 
 ---
 
