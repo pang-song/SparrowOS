@@ -432,63 +432,95 @@ void per_processor_scheduler::sched()
         }
         return nullptr;
     };
-    task* to_run=[&]()->task*{
-        {
-            task* c = try_take(this);
-            if (c) return c;
-        }
-        for(uint64_t i=0;i<logical_processor_count;i++){
-            per_processor_scheduler*other=get_other_scheduler(i);
-            if(other==this)continue;
-            task* c = try_take(other);
-            if (c) return c;
-        }
-        return &this->idle;
-    }();
-    if (!to_run || (uint64_t)to_run < 0xFFFF800000000000ULL) {
-        // 选出的任务是非内核指针（野 ready_queue 项 / 野 scheduler）—— 首爆即留证。
-        WRAITH_LOG("S1 BAD-TO-RUN pid=%u to_run=%llx gs=%llx rsp=%llx\n",
-            (unsigned)fast_get_processor_id(),
-            (unsigned long long)(uint64_t)to_run,
-            (unsigned long long)wraith::gs_now(),
-            (unsigned long long)wraith::rsp_now());
-        panic_with_kurd(default_fatal());
-    }
     // [FIX-F2 / MS-6 / FIX-H1] 在 to_run->task_lock 内把上下文写进【每核提交帧】
     // （不再是本函数栈上的 snap：那份帧在发布之后会被 prev 栈的新属主覆盖）。
     // 本核结构体经 GS 槽 6 取：不再有 cidx 索引，也就没有静默回绕分支。
     each_cpu_sched_cmplx& self_cplx = each_cpu_self();
     sched_commit_area* const area = &self_cplx.commit;
-    area->prev = prev;
-    area->to_run = to_run;
-    area->sched = this;
-    area->need_publish = (prev && prev != to_run) ? 1u : 0u;
+    task* to_run = nullptr;
     bool to_run_user = false;
-    {
-    spinlock_interrupt_about_guard g1(to_run->task_lock);
-    if (!to_run->set_running())
-        panic_with_kurd(make_sched_set_state_fatal());
-    to_run->belonged_processor_id=self_cpu;
-    gs_u64_write(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX,(uint64_t)to_run);
-    // [FIX-F4] 任务已被调度执行 → 任何先前被延后的唤醒意图已被“正在运行”满足，清除 pending
-    // （状态已是 running，后续唤醒不会再置位，故此处无需额外锁）。
-    to_run->wake_pending = false;
-    // v0.0.0：用户上下文只加载 GPRs + iret；不碰 FPU / FS / GS。
-    to_run_user = (to_run->choose == task::ctx_choose::u_ctx && to_run->uctx != nullptr);
-    area->frame = to_run_user ? to_run->uctx->xtd_ctx : to_run->priv_ctx;
-    switch(to_run->choose){
-        case task::ctx_choose::priv :
-        to_run->task_event_shift(task::event_type_t::run_kthread);
+    // ── kthread 斩杀检查点 B（draft §5.2）──────────────────────────────────
+    // 选到候选之后、set_running() 之前自检 kill_pending：命中则自裁并重选。
+    //
+    // 为什么检查必须在 try_take 之外：try_take 内部持 sched_lock，若在其中
+    // 再取 candidate->task_lock 会形成 sched_lock → task_lock 逆序
+    // （LockDiscipline 锁序：container_lock > qlock > task_lock > sched_lock）。
+    // 这里 try_take 已返回、sched_lock 已释放，取 task_lock 合法。
+    //
+    // 为什么命中后必须 continue 重选：被裁候选已由 try_take 从 ready_queue
+    // 弹出（ready 态不可能在等待/定时器队列上，无需再摘除）。若就地落地
+    // （prev==to_run）会走 sched() 末尾的 atomic_load_from → iretq 进一个
+    // 已 set_zombie 的任务；因此必须重选，让本轮 commit 区字段全部重算，
+    // 绝不把被裁候选的脏 area->to_run / area->frame 提交出去。
+    for (;;) {
+        to_run = [&]()->task*{
+            {
+                task* c = try_take(this);
+                if (c) return c;
+            }
+            for(uint64_t i=0;i<logical_processor_count;i++){
+                per_processor_scheduler*other=get_other_scheduler(i);
+                if(other==this)continue;
+                task* c = try_take(other);
+                if (c) return c;
+            }
+            return &this->idle;
+        }();
+        if (!to_run || (uint64_t)to_run < 0xFFFF800000000000ULL) {
+            // 选出的任务是非内核指针（野 ready_queue 项 / 野 scheduler）—— 首爆即留证。
+            WRAITH_LOG("S1 BAD-TO-RUN pid=%u to_run=%llx gs=%llx rsp=%llx\n",
+                (unsigned)fast_get_processor_id(),
+                (unsigned long long)(uint64_t)to_run,
+                (unsigned long long)wraith::gs_now(),
+                (unsigned long long)wraith::rsp_now());
+            panic_with_kurd(default_fatal());
+        }
+        // 每轮重算提交区字段：上一轮可能是被裁掉的候选，脏值绝不能留给下一轮提交。
+        area->prev = prev;
+        area->to_run = to_run;
+        area->sched = this;
+        area->need_publish = (prev && prev != to_run) ? 1u : 0u;
+        to_run_user = false;
+        bool killed = false;
+        {
+        spinlock_interrupt_about_guard g1(to_run->task_lock);
+        if (to_run->kill_pending) {
+            // 调度点自裁：绝不 set_running / 不写 GS / 不换帧 / 不计事件。
+            // 该任务已由 try_take 从 ready_queue 弹出，且 ready 态不可能在
+            // 等待/定时器队列上，故无需再摘除；zombie 的 prev 由 publish
+            // 的 wake_pending&&blocked 门自然挡住，不会被塞回 ready。
+            if (!to_run->set_zombie())
+                panic_with_kurd(make_sched_set_state_fatal());
+            to_run->wake_pending = false;   // 对齐下方清 pending，防 resurrect 带脏位
+            killed = true;
+        } else {
+        if (!to_run->set_running())
+            panic_with_kurd(make_sched_set_state_fatal());
+        to_run->belonged_processor_id=self_cpu;
+        gs_u64_write(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX,(uint64_t)to_run);
+        // [FIX-F4] 任务已被调度执行 → 任何先前被延后的唤醒意图已被“正在运行”满足，清除 pending
+        // （状态已是 running，后续唤醒不会再置位，故此处无需额外锁）。
+        to_run->wake_pending = false;
+        // v0.0.0：用户上下文只加载 GPRs + iret；不碰 FPU / FS / GS。
+        to_run_user = (to_run->choose == task::ctx_choose::u_ctx && to_run->uctx != nullptr);
+        area->frame = to_run_user ? to_run->uctx->xtd_ctx : to_run->priv_ctx;
+        switch(to_run->choose){
+            case task::ctx_choose::priv :
+            to_run->task_event_shift(task::event_type_t::run_kthread);
+            break;
+            case task::ctx_choose::u_ctx :
+            to_run->task_event_shift(task::event_type_t::run_uthread   );
+            break;
+            case task::ctx_choose::vCPU :
+            to_run->task_event_shift(task::event_type_t::run_vCPU);
+            break;
+            default:
+            break;
+        }
+        }
+        }
+        if (killed) continue;   // 重选
         break;
-        case task::ctx_choose::u_ctx :
-        to_run->task_event_shift(task::event_type_t::run_uthread   );
-        break;
-        case task::ctx_choose::vCPU :
-        to_run->task_event_shift(task::event_type_t::run_vCPU);
-        break;
-        default:
-        break;
-    }
     }
     // ── [timer] 时间片截止线 ────────────────────────────────────────────────
     // 无条件每 20 ms 续一次（含 idle —— 设计方决策：保留周期兜底 tick 换鲁棒性，
