@@ -874,7 +874,23 @@ bool request_kill(task* target)
     // v1 只允许 kernel 杀 kernel；user/unset（含 idle）一律拒绝。
     if (self->task_class != task::task_class_t::kernel) return false;
     if (target->task_class != task::task_class_t::kernel) return false;
-    spinlock_interrupt_about_guard g(target->task_lock);
-    target->kill_pending = true;
+
+    int ipi_cpu = -1;
+    {
+        spinlock_interrupt_about_guard g(target->task_lock);
+        target->kill_pending = true;
+        // 目标正 running（登记在某核）时补一发定向 resched IPI，把它从当前
+        // 长任务/自旋里立刻踢到调度点（检查点 B），而不是等下一个 20 ms
+        // 定时心跳。ready 不投（迟早被选中，选中时 B 自裁）；blocked 投了也
+        // 叫不醒（§6 边界，只能等它自然被唤醒）。同核不投——我们正占着本核，
+        // target 不可能在本核 running。
+        if (target->get_state() == task_state_t::running) {
+            const int owner = sched_owner_cpu(target);
+            if (owner >= 0 && owner != (int)fast_get_processor_id())
+                ipi_cpu = owner;
+        }
+    }
+    // 锁外发 IPI：只写 ICR、不等待，但没必要在 task_lock 临界区里做 MMIO。
+    if (ipi_cpu >= 0) send_resched_ipi((uint32_t)ipi_cpu);
     return true;
 }
