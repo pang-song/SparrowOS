@@ -47,11 +47,6 @@ struct sched_commit_area {
     task*    prev;
     task*    to_run;
     uint32_t need_publish;                      // prev && prev != to_run
-    // [方案 C] 预先分配好的 ready_queue 节点：由 sched() 在 prev 的内核栈上、
-    // 任何自旋锁之外、cli 之前准备好；publish 在 4 KiB 提交栈上只做链接，不再分配。
-    // 未用掉时留作本核下一次的备用节点（提交栈上不 free：释放路径同样可能变深）。
-    // 只由本核 sched()/publish 触碰。
-    Ktemplats::list_doubly<task*>::node_handle* ready_spare;
 };
 // ⚠️ 禁止重排 sched_commit_area 内部字段：src/scheduler/yield.asm 的
 //    sched_commit_and_iret 里 r12 = &area → mov rsp, r12，把 &area 直接当帧指针，
@@ -65,7 +60,7 @@ struct each_cpu_sched_cmplx {
     // placement new + placed_init）。字段顺序按草案 §2：sched / commit /
     // running / leaving / in_sched —— sched 放首字段，commit 内部布局不受
     // 外层影响（frame 仍在 sched_commit_area 偏移 0，见下方 asm 注记）。
-    // 含 spinlock / task idle / list_doubly（非平凡）⇒ 随外层一起真构造。
+    // 含 spinlock / task idle ⇒ 非平凡 ⇒ 随外层一起真构造。
     per_processor_scheduler sched;
     sched_commit_area       commit;   // 溶解 g_sched_commit[pid]（FPA exact 分配）
     // [FIX-F4 / MS-1/2/4/5] 每核「当前正在执行的任务」：sched() 完成交接后，该核

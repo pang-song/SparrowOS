@@ -7,9 +7,28 @@
 #include "memory/AddresSpace.h"
 #include "ummu/fault.h"          /* ummu_fault_ctx_t（在途 #PF 现场） */
 #include "Scheduler/obs.h"       /* task_obs：syscall / #PF 观测账本 */
+#include "lib/Ktemplats.h"       /* ListIntrusiveNode（ready_queue 侵入式钩子） */
 
 class task_pool;
 struct process;
+
+// ── 调度链钩子（侵入式，零分配）────────────────────────────────────────────
+// ready_queue 不再由容器分配节点，节点内嵌在 task 里。
+//
+// 为什么单独一个标准布局基类，而不是直接 members + offsetof(task, …)：
+//   task 有 public / private 混合数据成员，**不是 standard-layout**，
+//   offsetof(task, …) 会触发 -Winvalid-offsetof（-Wall 已开）。
+//   把节点放在标准布局基类上，offsetof 落在基类（合法、零告警），
+//   owner() 再 static_cast 下转回 task。
+//
+// 拷贝纪律：本结构随 task 被 memcpy 复制（task_pool::spawn / commit /
+//   get_by_tid），`prev/next/linked` 会跟着复制。现有拷贝源都是默认构造、
+//   未入链的临时量 ⇒ 副本也未入链，语义正确。若将来在「已入链」状态下拷贝，
+//   必须对副本清 linked（同 task::timer_node 的拷贝纪律，见 ktime.h）。
+struct task_sched_links {
+    Ktemplats::ListIntrusiveNode ready_node{};
+    // 第二笔（block_queue 侵入式）在此追加 wait_node。
+};
 
 struct u_ctx_t {
     x64_standard_context_v2 xtd_ctx;   // v0.0.0：唯一参与加载的用户上下文（GPRs + iret）
@@ -39,7 +58,7 @@ struct u_ctx_t {
     bool as_ref_held = false;
 };
 
-class task {
+class task : public task_sched_links {
 public:
     enum event_type_t {
         init,
@@ -212,3 +231,15 @@ private:
 
     friend class task_pool;
 };
+
+// ── ready_queue 侵入式 Hooks（必须在 task 完整定义之后）────────────────────
+// node(task&) : 值 → 节点；owner(node&) : 节点 → 值（经标准布局基类反查）。
+struct task_ready_hooks {
+    static Ktemplats::ListIntrusiveNode& node(task& t) { return t.ready_node; }
+    static task& owner(Ktemplats::ListIntrusiveNode& n) {
+        task_sched_links* b = reinterpret_cast<task_sched_links*>(
+            reinterpret_cast<char*>(&n) - offsetof(task_sched_links, ready_node));
+        return static_cast<task&>(*b);
+    }
+};
+using task_ready_list_t = Ktemplats::ListIntrusive<task, task_ready_hooks>;

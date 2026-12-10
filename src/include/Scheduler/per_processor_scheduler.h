@@ -17,7 +17,7 @@ public:
     static constexpr uint32_t GANTT_CAPACITY = 4096;
     dts_gantt_entry* dts_gantt = nullptr;
     uint32_t dts_gantt_head = 0;
-    Ktemplats::list_doubly<task*> ready_queue;
+    task_ready_list_t ready_queue;
 
     // sleep_queue / sleep_tasks_wake 已于 2026-12-07 退役：睡眠节点改挂
     // ktime 的每核 deadline 队列（见 Docs/Sched/per_cpu_timer_draft.md）。

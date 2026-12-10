@@ -137,10 +137,10 @@ extern "C" [[noreturn]] void sched_commit_and_iret(sched_commit_area* a, uint8_t
 // 在【每核 4 KiB 提交栈】上执行发布：此时本核已不在 prev 的栈上。
 // 语义与旧交接点一致（task_lock 内换登记 + wake_pending 补投），只是发生时机后移。
 //
-// [方案 C] 本函数运行在 commit_stack_territory 内的 4 KiB 页上（栈底是不可访问的 guard
+// 本函数运行在 commit_stack_territory 内的 4 KiB 页上（栈底是不可访问的 guard
 // page，踩穿即 #PF，不会静默改写 frame）：**禁止任何堆分配**（new / kalloc /
-// FreePagesAllocator / list_doubly::allocate_node）。ready_queue 节点由 sched()
-// 在切栈之前预先分配好（a->ready_spare），这里只做链接。
+// FreePagesAllocator）。ready_queue 是侵入式链表——节点内嵌在 task 里，这里的
+// 入队只做两次指针赋值，结构性地不需要分配，不再依赖「预先分配节点」的纪律。
 extern "C" void sched_commit_publish(sched_commit_area* a)
 {
     task* const prev = a->prev;
@@ -197,12 +197,12 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
             // 偷取只挑允许的核），因此直接回本核队列；不需要 pick_cpu。
             if (!a->sched->is_the_idle_task(prev)) {
                 spinlock_interrupt_about_guard gs2(a->sched->sched_lock);
-                if (!a->sched->ready_queue.link_prepared_back(a->ready_spare))
-                    panic_with_kurd(make_insert_ready_fail_kurd());   // 节点缺失=编排违约
-                a->ready_spare = nullptr;   // 句柄已归链表
+                // 侵入式节点内嵌在 task 里：链接只是两次指针赋值，提交栈上零分配。
+                // push_back 返回 false 只可能是「prev 已在某条链里」= 编排违约。
+                if (!a->sched->ready_queue.push_back(*prev))
+                    panic_with_kurd(make_insert_ready_fail_kurd());
             }
         }
-        // 未入队（无 wake / 非 blocked / idle）时 ready_spare 原样留给下一次。
     } else {
         // 到这里本核已在提交栈上、且（need_publish 时）登记/队列都已稳妥：
         // 现在才允许别的核把 prev 认领走、或让回收者释放 prev 的栈。
@@ -324,7 +324,6 @@ void sched_handoff_init()
         a->stack_base   = territory_vaddr + off;
         a->stack_top    = a->stack_base + (k_commit_stack_pages << 12);
         a->need_publish = 0;
-        a->ready_spare  = nullptr;
     }
 }
 
@@ -415,19 +414,18 @@ void per_processor_scheduler::sched()
         size_t n = s->ready_queue.size();
         size_t examined = 0;
         while (examined < n) {
-            task** candidate = s->ready_queue.front();
-            if (!candidate) { s->ready_queue.pop_front(); ++examined; continue; }
-            task* popped = *candidate;
-            s->ready_queue.pop_front();
+            task* popped = s->ready_queue.front();
+            if (!popped) break;                 // 空链
+            s->ready_queue.pop_front();         // 摘链（零分配、零释放）
             ++examined;
-            if (popped && sched_running_off_cpu(popped, self_cpu)) {
-                s->ready_queue.push_back(popped);   // 延后
+            if (sched_running_off_cpu(popped, self_cpu)) {
+                s->ready_queue.push_back(*popped);   // 延后（重新链入）
                 continue;
             }
             // [affinity] 硬约束：本核不在候选的允许集合内就绝不领走，放回原队列，
             // 由掩码内某个核在它自己的 sched() 里（扫描各队列时）领走。
-            if (popped && !task_allows_cpu(popped, self_cpu)) {
-                s->ready_queue.push_back(popped);   // 非法核延后
+            if (!task_allows_cpu(popped, self_cpu)) {
+                s->ready_queue.push_back(*popped);   // 非法核延后
                 continue;
             }
             return popped;
@@ -550,8 +548,8 @@ void per_processor_scheduler::sched()
     // 后续 call 的返回地址全在 prev 的栈上 → 新属主一开跑就踩（样本 fx003..fx008）。
     //
     // 新顺序：
-    //   ⓪ 在 prev 的 32 KB 内核栈上、所有自旋锁之外、cli 之前，把 ready_queue 节点
-    //      预分配好（方案 C）；publish 在 4 KiB 提交栈上只链接，绝不分配；
+    //   ⓪ ready_queue 是侵入式链表：节点内嵌在 task 里，链接在 publish 里
+    //      只做两次指针赋值，**不需要预分配**（旧方案 C 的 ready_spare 已删除）；
     //   ① 声明 leaving=prev（try_take / release_kthread 都会因此延后）；
     //   ② cli（保持到 iretq；帧里的 RFLAGS 再恢复 IF）；
     //   ③ 切到每核提交栈（asm 里 mov rsp）
@@ -561,21 +559,15 @@ void per_processor_scheduler::sched()
     // prev==to_run / prev==nullptr 时没有“换栈”语义，仍走原来的就地落地路径：
     // 此时本核仍独占这片栈，没有任何别的核能认领它，旧栈无并发写者。
     //
-    // [方案 C 根因] 旧提交栈只有 2 KB 且紧贴 frame。旧 publish 在栈上就地 new
-    //   节点，会走 operator new → kalloc → alloc_heap → FreePagesAllocator::alloc
-    //   → BCB DFS，这条深度随堆碎片增长的链（实测 ≥2112 B），最先踩到紧随栈底的
-    //   iret 帧，表现为 iretq #GP(cs=1)（rip=sched_commit_and_iret）。
-    //   现在：① 分配提到 ⓪；② 提交栈改为 commit_stack_territory 的 4 KiB 独立页，栈底自带
-    //   未映射 guard page —— 将来再踩穿是 #PF，而不是静默改写 frame。
+    // [提交栈禁分配 · 历史] 旧 publish 在栈上就地 new 节点，会走 operator new →
+    //   kalloc → alloc_heap → FreePagesAllocator::alloc → BCB DFS，这条深度随堆
+    //   碎片增长的链（实测 ≥2112 B），最先踩到紧随栈底的 iret 帧，表现为 iretq
+    //   #GP(cs=1)（rip=sched_commit_and_iret）。方案 C 用「切栈前预分配节点」
+    //   绕过；侵入式改造后节点内嵌在 task 里，入队零分配，约束由结构保证。
+    //   提交栈仍改为 commit_stack_territory 的 4 KiB 独立页，栈底自带未映射
+    //   guard page —— 将来再踩穿是 #PF，而不是静默改写 frame。
     // ═══════════════════════════════════════════════════════════════════════
     if (area->need_publish) {
-        if (!area->ready_spare) {
-            area->ready_spare = ready_queue.prepare_node(prev);
-            if (!area->ready_spare) panic_with_kurd(make_insert_ready_fail_kurd());
-        } else {
-            // 备用节点来自上一次调度，其 value 可能是别的 task；链接前重设。
-            ready_queue.prepared_set_value(area->ready_spare, prev);
-        }
         self_cplx.leaving = prev;       // ①
         asm volatile("cli" ::: "memory");  // ②
         // v0.0.0：切到目标地址空间。用户任务 -> 其 AS；其余 -> gKernelSpace。
@@ -615,13 +607,13 @@ KURD_t per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
         return fail;
     }
     if(front){
-        if(!ready_queue.push_front(task_ptr)){
-            fail.reason=ev::COMMON_FAIL_REASONS::INSERT_FAIL;
+        if(!ready_queue.push_front(*task_ptr)){
+            fail.reason=ev::COMMON_FAIL_REASONS::INSERT_FAIL;   // false = 已在某条链里（编排违约）
             return fail;
         }
     }else{
-        if(!ready_queue.push_back(task_ptr)){
-            fail.reason=ev::COMMON_FAIL_REASONS::INSERT_FAIL;
+        if(!ready_queue.push_back(*task_ptr)){
+            fail.reason=ev::COMMON_FAIL_REASONS::INSERT_FAIL;   // false = 已在某条链里（编排违约）
             return fail;
         }
     }
