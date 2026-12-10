@@ -57,6 +57,15 @@ using ummu_fault_fn = void (*)(const ummu_fault_ctx_t* ctx);
  * 自己的实现。noreturn，失败经 ummu_fault_kill_current 表达。 */
 [[noreturn]] void ummu_fault_default(const ummu_fault_ctx_t* ctx);
 
+/* ── 测试专用故障注入（默认 -1 = 关）──────────────────────────────────────
+ * page_index >= 0 时：若缺页地址在所属 VMA 内的页序号等于它，handler 在取页
+ * 前直接判失败 → ummu_fault_kill_current（from_uctx 终止出口）。
+ * 只由 kshell `ummu_inject` 设置/清除；生产路径永远 -1。页序号判据让注入
+ * 只命中测试程序显式触碰的那一页，不会误伤栈的首页（各类 VMA 的 page 0）。
+ * ──────────────────────────────────────────────────────────────────────── */
+void    ummu_fault_inject_set(int32_t page_index);
+int32_t ummu_fault_inject_get();
+
 /* x86 #PF error code 便捷解码（handler 按需使用，不强制）。 */
 inline bool ummu_pf_is_present(uint64_t e) { return (e & (1ull << 0)) != 0; }
 inline bool ummu_pf_is_write(uint64_t e)   { return (e & (1ull << 1)) != 0; }

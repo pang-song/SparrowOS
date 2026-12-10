@@ -21,6 +21,7 @@
 #include "memory/kpoolmemmgr.h"
 #include "memory/AddresSpace.h"
 #include "memory/pgtable_page.h"
+#include "ummu/fault.h"                 // 测试注入：ummu_fault_inject_set
 
 // ── 辅助 ────────────────────────────────────────────────────────
 
@@ -796,9 +797,33 @@ KURD_t cmd_meminfo(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ── ummu_inject —— 测试专用：按 VMA 页序号注入补页失败 ────────────
+// 用法：ummu_inject <page_index|off>
+//   命中时 ummu_fault_default 在取页前走 ummu_fault_kill_current，
+//   用于覆盖 user_fault_kill_from_uctx 终止出口（见 ummu/fault.h）。
+KURD_t cmd_ummu_inject(const line_t* line, exec_log_slice& out) {
+    if (line == nullptr || line->token_count < 2) {
+        out.print(klog::level::ERROR, "Usage: ummu_inject <page_index|off>\n");
+        return KURD_t{};
+    }
+    int32_t idx = -1;
+    if (!tok_eq(line->tokens[1], "off")) {
+        uint64_t v = 0;
+        if (!token_to_uint64(line->tokens[1], &v) || v > 4096) {
+            out.print(klog::level::ERROR,
+                      "ummu_inject: page_index must be 0..4096 or 'off'\n");
+            return KURD_t{};
+        }
+        idx = (int32_t)v;
+    }
+    ummu_fault_inject_set(idx);
+    out.print(klog::level::NOTICE, "ummu_inject: page_index=%d (%s)\n",
+              (int)idx, idx < 0 ? "off" : "armed");
+    return KURD_t{};
+}
+
 // ════════════════════════════════════════════════════════════════
-// kshell_v2 命令表 + 登记函数
-//   （原先集中在 utils/kshell_commands_regist.cpp 的 g_mem_command_table
+// kshell_v2 命令表 + 登记函数//   （原先集中在 utils/kshell_commands_regist.cpp 的 g_mem_command_table
 //     搬来此处；风险等级/确认取自原表，保持不变。）
 // ════════════════════════════════════════════════════════════════
 
@@ -833,6 +858,8 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_vminfo,      command_risk_level_t::SAFE, false},
     {"meminfo",     "Memory resource snapshot: FPA / heap / MMU [-v for detail]",
         cmd_meminfo,     command_risk_level_t::SAFE, false},
+    {"ummu_inject", "Test-only: fail lazy #PF fetch on VMA page <n|off>",
+        cmd_ummu_inject, command_risk_level_t::WARNING, false},
 };
 
 static constexpr size_t MEM_V2_CMD_COUNT =

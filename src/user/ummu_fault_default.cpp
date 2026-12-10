@@ -48,11 +48,34 @@ KURD_t fault_efault_kurd()
 
 } // namespace
 
+/* ── 测试专用故障注入：见 ummu/fault.h ── */
+namespace {
+int32_t g_ummu_inject_page = -1;   // -1 = 关；>=0 = 该 VMA 页序号命中时失败
+}
+
+void ummu_fault_inject_set(int32_t page_index)
+{
+    __atomic_store_n(&g_ummu_inject_page, page_index, __ATOMIC_RELEASE);
+}
+
+int32_t ummu_fault_inject_get()
+{
+    return __atomic_load_n(&g_ummu_inject_page, __ATOMIC_ACQUIRE);
+}
+
 [[noreturn]] void ummu_fault_default(const ummu_fault_ctx_t* ctx)
 {
     /* ── 1. 找本次故障地址命中的绑定；没有绑定 = 该 VMA 不可缺页 → EFAULT ── */
     proxy_node_t* b = ctx->interval->find_binding(ctx->vaddr);
     if (b == nullptr) {
+        ummu_fault_kill_current(ctx, fault_efault_kurd());
+    }
+
+    /* ── 1b. 测试注入：按 VMA 内页序号命中时强制判失败（默认关）──
+     * 放在绑定判定之后：只有真实可补页的路径才会被注入，语义就是「取页失败」。 */
+    const int32_t inj = ummu_fault_inject_get();
+    if (inj >= 0 &&
+        ((ctx->vaddr - ctx->interval->vbase) >> 12) == (uint64_t)inj) {
         ummu_fault_kill_current(ctx, fault_efault_kurd());
     }
 

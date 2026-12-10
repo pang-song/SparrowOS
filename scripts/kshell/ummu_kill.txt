@@ -1,0 +1,16 @@
+# ummu_kill.txt —— #PF「ummu 决议失败」终止出口（from_uctx）验收
+#
+# 注入：按 VMA 内页序号命中时补页失败（默认关）。测试程序在第 1 页（0-based，
+# 第二页）上触发 #PF；第 0 页仍走正常 ummu 补页 + resume。映射落在用户窗口
+# 低地址（实测 0x40000），页 1 = 0x41000，不会误伤 ELF 文本与各线程栈首页。
+#
+# 期望：
+#   · actor-page0-ok 出现（决议成功分支也顺带跑过）；
+#   · [uexec] threads total=4 zombie=4；exit=142；
+#   · termination kind=fault vec=14(PF) status=142，addr 非 0（= 映射基址+4096）；
+#   · reaped exit=142；
+#   · SCRIPT_DONE status=OK failed=0。
+#
+ummu_inject 1
+uexec /tests/u4_ummukill 1000000
+ummu_inject off

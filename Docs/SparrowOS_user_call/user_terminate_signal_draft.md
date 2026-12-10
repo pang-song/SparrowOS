@@ -601,6 +601,8 @@ c3b 功能 ：fault 路由到组终止（§7.6）：异常上下文只做最小�
            落 地后调共享的 do_group_terminate(kind=fault)；复用现有
            user_syscall_shadow_entry / ummu_fault_entry_stub 跳板与 exit_group
            核心；可作为 c3 广播机制的首个端到端验收（一条线程空指针即可触发）。
+           ✅ 已落地；ummu kill 出口由 ummu_kill.txt 覆盖（测试专用
+           ummu_inject，见 §11 第 15 条）。
 c4 功能  ：resume 重定向 trampoline（§6.3），使自旋兄弟也能及时交付。
 c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 128+sig；
            **不开用户调用号**，排在 exit_group 稳定之后。
@@ -639,6 +641,11 @@ c5 后续  ：uthread_kill 内核内部 terminate + termination_kind::killed + 1
 13. **闸不被覆盖**：线程 A fault、线程 B 随后正常 exit → 进程终止因仍是
     `fault`（`termination_locked` 生效），退出码仍是 `128+vec`。
 14. **fault 无泄漏**：fault 组终止后同会话再跑一次，第二跳 `reaped delta=0`。
+15. **ummu kill 出口（from_uctx）**：`ummu_kill.txt` 用测试专用
+    `ummu_inject <page>` 让指定 VMA 页的补页失败 → `ummu_fault_kill_current`
+    → `user_fault_kill_from_uctx` → 组终止；判据是 `vec=14(PF)`、`status=142`、
+    `termination.addr` 非 0（注入页）、全组 zombie。注入钩子默认关闭，只由
+    该脚本开启/关闭，生产路径不受影响。
 
 ---
 

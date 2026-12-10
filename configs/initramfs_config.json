@@ -313,8 +313,16 @@
       "src": "${PROJECT_ROOT}/userland/0.1/build/u4_pfault"
     },
     {
+      "dest_path": "/tests/u4_ummukill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_ummukill"
+    },
+    {
       "dest_path": "/scripts/u4_terminate.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/u4_terminate.txt"
+    },
+    {
+      "dest_path": "/scripts/ummu_kill.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_kill.txt"
     },
     {
       "dest_path": "/scripts/kill_test.txt",
