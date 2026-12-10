@@ -350,8 +350,16 @@ extern "C" void resched(x64_standard_context_v2 *frame)
     {
         spinlock_interrupt_about_guard g(blocked_task->task_lock);
         kthread_common_save(context,true,blocked_task);
-        if (!blocked_task->set_blocked())
+        // 自愿点：已被请求斩杀 → 不进入 blocked，直接自裁（kthread_kill_draft §5.1）。
+        // 必须先 save 再判：kthread_common_save 要求 running 态，且自裁后
+        // zombie_observe 要读 priv_ctx。kill_pending 的普通读在 task_lock 内，
+        // 与 killer 的写互斥（LockDiscipline §五 task_lock 行）。
+        if (blocked_task->kill_pending) {
+            if (!blocked_task->set_zombie())
+                panic_with_kurd(context, make_kthreads_set_state_fatal());
+        } else if (!blocked_task->set_blocked()) {
             panic_with_kurd(context, make_kthreads_set_state_fatal());
+        }
     }
     scheduler.next_task_with_routine();
     panic_with_kurd(context, make_kthreads_set_state_fatal(),
@@ -455,26 +463,39 @@ static uint64_t sched_timer_wake_task(void* ctx)
 {
     per_processor_scheduler* scheduler = get_self_scheduler();
     ktime::per_cpu_timer_base& base = ktime::timer_base();
+    bool killed = false;
     {
         spinlock_interrupt_about_guard g(sleeper_task->task_lock);
         kthread_common_save(frame, true, sleeper_task);
-        ktime::timer_node& n = sleeper_task->timer_node;
-        n.ddline_us = ktime::get_microsecond_stamp() + us;
-        n.seq       = base.next_seq();
-        n.func      = &sched_timer_wake_task;
-        n.ctx       = sleeper_task;
-        n.kind      = ktime::node_kind::wake_task;
-        n.next_due  = nullptr;
-        if (!sleeper_task->set_blocked())
-            panic_with_kurd(frame, make_kthreads_set_state_fatal());
-        sleeper_task->on_blockers_queue_bit = true;
-        sleeper_task->task_event_shift(task::event_type_t::sleep);
-        /* 先置 blocked 再入队：否则 ISR 可能先摘走节点、而任务还没进入 blocked。 */
-        if (!base.insert(n))
-            panic_v2(frame, "hres sleep: duplicate timer node (task already queued)");
+        // 自愿点：已被请求斩杀 → 不挂定时器、不进入 blocked，直接自裁
+        // （kthread_kill_draft §5.1）。命中时下面一串「入队/挂表/事件记账」
+        // 全部跳过，否则 zombie 会带着 on_blockers_queue_bit / timer_node
+        // 的脏状态被回收。
+        if (sleeper_task->kill_pending) {
+            if (!sleeper_task->set_zombie())
+                panic_with_kurd(frame, make_kthreads_set_state_fatal());
+            killed = true;
+        } else {
+            ktime::timer_node& n = sleeper_task->timer_node;
+            n.ddline_us = ktime::get_microsecond_stamp() + us;
+            n.seq       = base.next_seq();
+            n.func      = &sched_timer_wake_task;
+            n.ctx       = sleeper_task;
+            n.kind      = ktime::node_kind::wake_task;
+            n.next_due  = nullptr;
+            if (!sleeper_task->set_blocked())
+                panic_with_kurd(frame, make_kthreads_set_state_fatal());
+            sleeper_task->on_blockers_queue_bit = true;
+            sleeper_task->task_event_shift(task::event_type_t::sleep);
+            /* 先置 blocked 再入队：否则 ISR 可能先摘走节点、而任务还没进入 blocked。 */
+            if (!base.insert(n))
+                panic_v2(frame, "hres sleep: duplicate timer node (task already queued)");
+        }
     }
-    /* 队首可能因这次插入变早 —— 立刻判一次是否需要重武装。 */
-    base.arm_if_needed(ktime::get_microsecond_stamp());
+    /* 队首可能因这次插入变早 —— 立刻判一次是否需要重武装。
+     * 命中斩杀时根本没插节点，重武装没有意义，跳过。 */
+    if (!killed)
+        base.arm_if_needed(ktime::get_microsecond_stamp());
 
     scheduler->next_task_with_routine();
     panic_with_kurd(frame, make_kthreads_set_state_fatal(),
@@ -524,6 +545,7 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
     }
 
     bool should_block = false;
+    bool killed = false;
     {
         // 判谓词与入队必须在同一个 q->lock 临界区内（见 util/locked_list.h 头注）：
         // 唤醒侧「锁内 bq_pop_all → 出锁 bq_flush_pending」与本段互斥，
@@ -533,19 +555,27 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
             context->rax = 1;   // 返回值：1 = 已阻塞（醒来时由唤醒者覆写为 1）
             spinlock_interrupt_about_guard h(blocked_task->task_lock);
             kthread_common_save(context, true, blocked_task);
-            if (!blocked_task->set_blocked())
-                panic_with_kurd(context, make_kthreads_set_state_fatal());
-            blocked_task->task_event_shift(wait_type);
-            blocked_task->on_blockers_queue_bit = true;
-            blocked_task->wait_kind = wait_kind;
-            // 阻塞在等待队列上的任务不挂 deadline 队列，也不需要任何时间戳字段：
-            // 它们只由唤醒者 pop + flush 叫醒（本原语无超时兜底）。
-            if (!q->inner.push_back(blocked_task)) {
-                // 节点分配失败 = 任务已 blocked 却没进队：没有任何路径会来唤它，
-                // 而本原语无超时兜底 → 静默返回就是永久挂起，必须就地炸。
-                panic_v2(context, "block_if_equal: waiter node alloc failed");
+            // 自愿点：已被请求斩杀 → 不入队，直接自裁（kthread_kill_draft §5.1）。
+            // 命中时绝不能 push 进 q：唤醒侧会 flush 到 zombie → set_ready panic。
+            if (blocked_task->kill_pending) {
+                if (!blocked_task->set_zombie())
+                    panic_with_kurd(context, make_kthreads_set_state_fatal());
+                killed = true;
+            } else {
+                if (!blocked_task->set_blocked())
+                    panic_with_kurd(context, make_kthreads_set_state_fatal());
+                blocked_task->task_event_shift(wait_type);
+                blocked_task->on_blockers_queue_bit = true;
+                blocked_task->wait_kind = wait_kind;
+                // 阻塞在等待队列上的任务不挂 deadline 队列，也不需要任何时间戳字段：
+                // 它们只由唤醒者 pop + flush 叫醒（本原语无超时兜底）。
+                if (!q->inner.push_back(blocked_task)) {
+                    // 节点分配失败 = 任务已 blocked 却没进队：没有任何路径会来唤它，
+                    // 而本原语无超时兜底 → 静默返回就是永久挂起，必须就地炸。
+                    panic_v2(context, "block_if_equal: waiter node alloc failed");
+                }
+                should_block = true;
             }
-            should_block = true;
         } else {
             // 谓词已翻（要等的东西已经到了）→ 不阻塞，整字清零返回。
             // 不能做位掩码：rax 进本函数时是调用号 7（0b111），清 bit0 会把
@@ -553,6 +583,12 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
             // 历史现场见 Docs/Sched/block_if_equal_pointer_draft.md。
             context->rax = 0;
         }
+    }
+    if (killed) {
+        // 两把锁都已释放，出锁再切走。
+        scheduler->next_task_with_routine();
+        panic_with_kurd(context, make_kthreads_set_state_fatal(),
+                        (char*)"scheduler returned after kill (zombie task)");
     }
     if (should_block) {
         scheduler->next_task_with_routine();
@@ -609,6 +645,7 @@ static void block_if_equal_slot_commit(x64_standard_context_v2 *context,
         panic_v2(context, "block_if_equal_slot: null lock/slot/predicate");
 
     bool should_block = false;
+    bool killed = false;
     {
         // 「读谓词 → set_blocked → 落槽」同一临界区（与 7 号同一纪律）：
         // 唤醒侧「锁内取槽 → 出锁 bq_flush_pending」与之互斥，
@@ -621,17 +658,34 @@ static void block_if_equal_slot_commit(x64_standard_context_v2 *context,
             {
                 spinlock_interrupt_about_guard h(blocked_task->task_lock);
                 kthread_common_save(context, true, blocked_task);
-                if (!blocked_task->set_blocked())
-                    panic_with_kurd(context, make_kthreads_set_state_fatal());
-                blocked_task->task_event_shift(wait_type);
-                blocked_task->on_blockers_queue_bit = true;
-                blocked_task->wait_kind = (uint8_t)sync_wait_kind_t::wait_generic;
+                // 自愿点：已被请求斩杀 → 不落槽、不进入 blocked，直接自裁
+                // （kthread_kill_draft §5.1）。命中时绝不能把 zombie 写进槽：
+                // 唤醒侧 flush zombie → set_ready panic。
+                if (blocked_task->kill_pending) {
+                    if (!blocked_task->set_zombie())
+                        panic_with_kurd(context, make_kthreads_set_state_fatal());
+                    killed = true;
+                } else {
+                    if (!blocked_task->set_blocked())
+                        panic_with_kurd(context, make_kthreads_set_state_fatal());
+                    blocked_task->task_event_shift(wait_type);
+                    blocked_task->on_blockers_queue_bit = true;
+                    blocked_task->wait_kind = (uint8_t)sync_wait_kind_t::wait_generic;
+                }
             }
-            *slot = blocked_task;
-            should_block = true;
+            if (!killed) {
+                *slot = blocked_task;
+                should_block = true;
+            }
         } else {
             context->rax = 0;   // 谓词已翻：整字清零返回（同 7 号，不做位掩码）
         }
+    }
+    if (killed) {
+        // 已出 lk 与 task_lock，出锁再切走。
+        scheduler->next_task_with_routine();
+        panic_with_kurd(context, make_kthreads_set_state_fatal(),
+                        (char*)"scheduler returned after kill (zombie task)");
     }
     if (should_block) {
         scheduler->next_task_with_routine();
