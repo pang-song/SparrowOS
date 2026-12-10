@@ -337,6 +337,21 @@ extern "C" void resched(x64_standard_context_v2 *frame)
     }
     per_processor_scheduler&scheduler=*get_self_scheduler();
     task* interrupted_task=(task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+
+    /* 被中断的任务可能已经不在 running：退出/阻塞路径「改状态之后、真正
+     * next_task_with_routine 之前」存在可被时钟中断命中的窗口（set_zombie /
+     * set_blocked 的锁已释放、还没切走）。此时绝不能 common_save（会因
+     * expect_running 不符而 panic），也不能把它重新入 ready。它自己马上会切走，
+     * 本次抢占直接跳过即可。2026-12-10 kill_waiter 扩大退出窗口后暴露。 */
+    if (interrupted_task == nullptr ||
+        interrupted_task->get_state() != task_state_t::running) {
+        WRAITH_TRACE("R3 resched-skip-nonrunning pid=%u tsk=%llx\n",
+            (unsigned)fast_get_processor_id(),
+            (unsigned long long)(uint64_t)interrupted_task);
+        each_cpu_self().in_sched = 0;
+        return;
+    }
+
     {
         spinlock_interrupt_about_guard g(interrupted_task->task_lock);
         // 内核帧 -> priv_ctx；用户帧 -> uctx（kthread_common_save 内部按 CS.RPL 分流）。
