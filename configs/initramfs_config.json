@@ -301,6 +301,18 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke_mem.txt"
     },
     {
+      "dest_path": "/tests/u4_exitgroup",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_exitgroup"
+    },
+    {
+      "dest_path": "/tests/u4_fault",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_fault"
+    },
+    {
+      "dest_path": "/scripts/u4_terminate.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/u4_terminate.txt"
+    },
+    {
       "dest_path": "/scripts/kill_test.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/kill_test.txt"
     },

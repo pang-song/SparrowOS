@@ -171,3 +171,9 @@ ul01_app_avx512(uthreads_avx512 apps/uthreads_avx512/main.cpp)
 #   leader + 2 worker 共享 AS；leader 先 exit；最后一个 worker 退出后进程才
 #   zombie。用于回归 1:N 创建 + exit 线程语义 + 收尸，不依赖 zmm。
 ul01_app(uthreads_smoke apps/uthreads_smoke/main.cpp)
+
+# 0.1 组终止验收（4 线程）：
+#   · u4_exitgroup：actor 调 exit_group(7) → 全组陪葬，进程 exit=7/kind=exited；
+#   · u4_fault    ：actor 执行 ud2(#UD) → 全组陪葬，进程 exit=134/kind=fault。
+ul01_app(u4_exitgroup apps/u4_exitgroup/main.cpp)
+ul01_app(u4_fault apps/u4_fault/main.cpp)
