@@ -74,6 +74,12 @@ inline constexpr uint64_t SPARROW_RAX_THREAD_SPAWN =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_THREAD_SPAWN);
 
 inline constexpr uint32_t SPARROW_SPAWN_DETACHED = 0x1u;
+/* 0x2 = 入队后立刻启动：内核把新线程挂上目标核 ready_queue 之后，对那颗核补一发
+ * 定向 resched IPI，让它从 idle/hlt 或长任务里立刻进调度器。
+ * 缺省（0）= 只入队，等目标核下一个调度点认领 —— 与 0.1 之前的行为一致。
+ * 与落点正交：线程仍发布到 launch_pid（当前恒为 CPU0），本标志只改"是否马上叫醒"。
+ * 版本归属：patch 级增补（新 flag，既有语义不变）。 */
+inline constexpr uint32_t SPARROW_SPAWN_IMMEDIATE = 0x2u;
 
 /* 线程创建上下文。字段只追加不改；reserved 必须为 0。
  * rflags 不在 ABI：入口恒为 0x202。

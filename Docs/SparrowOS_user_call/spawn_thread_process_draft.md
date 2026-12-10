@@ -87,7 +87,7 @@ struct thread_ctx {
     uint64_t clear_child_tid;  // 0 = 无；线程退出时清零 + futex 唤醒
     uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    uint32_t flags;            // SPAWN_DETACHED 等
+    uint32_t flags;            // SPAWN_DETACHED / SPAWN_IMMEDIATE（§3.7）
     uint32_t reserved;         // 必须 0
 };
 ```
@@ -138,6 +138,32 @@ IDT/FRED 差异只在这一处消化，用户态永远只认 `thread_ctx`。
 - `rip` / `rsp`：canonical + user 区间 + 非 0。
 - `fs_base` / `gs_base`：非 0 时在 user 区间。
 - **不在 syscall 里 walk 页表**：首访 `#PF` 交给缺页处理。
+
+### 3.7 启动策略 flags（`SPAWN_IMMEDIATE`）
+
+`flags` 有两个位置（syscall 的 rsi 与结构内 `thread_ctx.flags`），内核两处都接受，
+沿用 `SPAWN_DETACHED` 的既有口径。目前两位：
+
+| 位 | 名字 | 语义 |
+|---|---|---|
+| `0x1` | `SPAWN_DETACHED` | 与创建者无 join 关系（v1 只记录，join 待 futex） |
+| `0x2` | `SPAWN_IMMEDIATE` | 入队后立刻踢目标核（定向 resched IPI） |
+
+**与落点正交**：线程仍发布到 `launch_pid`（当前恒为 CPU0），本标志只决定
+"放好之后要不要马上叫醒那颗核"。缺省 0 = 只入 ready_queue，等目标核下一个
+调度点认领 —— 与 0.1 之前的行为逐字节一致。
+
+为什么需要它：目标核可能正 `sti; hlt` 在 `common_idle`，也可能正跑长任务；
+`ready_queue` 入队本身不会踢核，不开这个位就要白等一个时钟 tick。反过来，
+同核启动不投 IPI（调用者返回路径迟早经过调度点）。
+
+内核侧对应 `Scheduler::LAUNCH_PREEMPT`（`kthread_creating_package.launch_flags`
+/ `user_process_creating_package.launch_flags`），两条创建路径共用同一实现
+（`task_publish_ready`，见 `src/scheduler/kthread_interfaces.cpp`）。
+
+**为什么不做"创建时挑空闲核"**：探测别核是否空闲是跨核竞态投机（扫到的
+"空闲"在入队前就可能失效），且会破坏 `launch_pid` 的强语义 —— 调用方明确
+指定落点时不该被"优化"挪走。落点与唤醒是两个独立问题，分开给两个旋钮。
 
 ---
 
@@ -372,6 +398,8 @@ T3  futex / join 正式化（若 T1 未落）
 ### 8.3 版本归属
 
 - `thread_spawn` 首次版本：**0.1.0**（本稿把原 0.3 提前）。
+- `SPAWN_IMMEDIATE`：**patch 级增补**（新 flag；缺省 0 时语义不变，不破坏
+  既有用户程序）。
 - `futex`：若 T1 需要真 join，则随线程进 0.1.x；否则仍在后续能力代（§11 待拍板）。
 - `exit_group` 真语义：不新增老版本号，作为 0.1 之后的语义加深（单线程不可观测）。
 

@@ -1228,8 +1228,10 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         return -EFAULT_V;
     }
 
-    /* flags / reserved：v1 只认 SPAWN_DETACHED。 */
-    const uint64_t known_flags = SPARROW_SPAWN_DETACHED;
+    /* flags / reserved：v1 认 SPAWN_DETACHED | SPAWN_IMMEDIATE。
+     * 两处都接受（rsi 与结构内 flags），沿用 DETACHED 的既有口径。 */
+    const uint64_t known_flags =
+        (uint64_t)SPARROW_SPAWN_DETACHED | (uint64_t)SPARROW_SPAWN_IMMEDIATE;
     if ((flags & ~known_flags) != 0 ||
         (sc.flags & ~(uint32_t)known_flags) != 0 ||
         sc.reserved != 0) {
@@ -1348,7 +1350,12 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         return -EINVAL_V;
     }
 
-    KURD_t lk = user_task_launch(t, 0, false);   // 默认 CPU0，affinity 0 = 无约束
+    /* 启动策略：SPAWN_IMMEDIATE 要求入队后立刻踢目标核（默认 CPU0）。
+     * 落点不变，只影响唤醒时机；见 Scheduler::LAUNCH_PREEMPT。 */
+    const bool kick_immediate =
+        (((uint32_t)flags | sc.flags) & SPARROW_SPAWN_IMMEDIATE) != 0;
+
+    KURD_t lk = user_task_launch(t, 0, kick_immediate);   // 默认 CPU0，affinity 0 = 无约束
     if (error_kurd(lk)) {
         pr_err("[usys] thread_spawn: launch failed raw=0x%llx -> ENOMEM\n",
                (unsigned long long)kurd_get_raw(lk));

@@ -60,8 +60,10 @@ void worker1_entry()
     user_exit(0);
 }
 
-/* 每个 worker 一段独立用户栈（懒分配；本测试只触碰栈顶页）。 */
-unsigned long spawn(void (*entry)())
+/* 每个 worker 一段独立用户栈（懒分配；本测试只触碰栈顶页）。
+ * flags 用 SPAWN_IMMEDIATE 传进**结构内** flags 字段（rsi 传 0）——
+ * 顺带验收"结构内 flags 也被内核承认"这条口径。 */
+unsigned long spawn(void (*entry)(), uint32_t flags)
 {
     constexpr unsigned long STACK_BYTES = 64 * 1024;
 
@@ -75,7 +77,7 @@ unsigned long spawn(void (*entry)())
     sparrow_thread_ctx ctx = {};
     ctx.rip     = (unsigned long)entry;
     ctx.rsp     = (unsigned long)base + STACK_BYTES - 16;  /* 16 字节对齐 */
-    ctx.flags   = 0;
+    ctx.flags   = flags;
     ctx.reserved = 0;
 
     long tid = user_thread_spawn(&ctx, 0);
@@ -92,8 +94,8 @@ void user_main()
     g_bss[0] = 1;
     puts1(MSG_MAIN);
 
-    const unsigned long t0 = spawn(worker0_entry);
-    const unsigned long t1 = spawn(worker1_entry);
+    const unsigned long t0 = spawn(worker0_entry, 0);
+    const unsigned long t1 = spawn(worker1_entry, SPARROW_SPAWN_IMMEDIATE);
     (void)t0;
     (void)t1;
 
