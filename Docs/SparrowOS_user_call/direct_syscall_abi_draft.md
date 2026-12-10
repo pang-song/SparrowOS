@@ -129,16 +129,20 @@ expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条�
   NVMe block/wakeup 那一套）——这些原语假定内核线程上下文，只有 SHADOW 提供。
 - 与 #PF upcall 共用 task v3 的竖直切换机制（`atomic_load` / `priv_ctx`）。
 - 典型：`mmap` / `munmap` / `mprotect` / `brk` / `close`、`read` / `write`、
-  `poll/ppoll`、`futex`（未来）、动态加载类。
+  `poll/ppoll`、`futex_wake`、动态加载类。
 
 ### 4.3 `SPARROW_SC_BLOCK`（class 2）
 
 - 在特权上下文里做**直接调度器操作**：`sched_yield`、`nanosleep`/`precise_sleep`
-  （deadline 队列）、`exit`/`exit_group`。
-- **不得**使用等待队列 / 完成量 / NVMe block-wakeup 这类内核线程阻塞原语——
-  那套原语假定内核线程上下文，凡是依赖它的调用必须归 class 1 SHADOW
-  （`read`/`write`/`poll`/`futex` 即属此类）。
-- 不切影子；唤醒后沿保存的调用帧返回（`exit` 除外）。
+  （deadline 队列）、`futex_wait`（私有 `0x1002`）、`exit`/`exit_group`。
+- **不得**使用 `block_if_equal` 那套「内核线程阻塞原语」——它们假定唤醒后要恢复
+  内核续体、跑在 `priv_stack` 上；raw 特权上下文给不了。凡是需要在唤醒后继续执行
+  内核代码的排队等待，必须归 class 1 SHADOW（`read`/`write`/`poll` 即属此类，
+  `futex_wake` 因要同步 cancel 定时器也归 class 1）。
+- class 2 可以**拥有自己的等待队列**（例如 futex 桶），前提是：
+  入队后直接按 nanosleep 的方式保存用户帧并切走，**唤醒后不恢复内核续体**，
+  由唤醒方/超时回调完成摘链和返回值写入。违反这条 = 内核 bug。
+- 不切影子；唤醒后沿保存的用户调用帧返回（`exit` 除外）。
 - 允许有界分配；若某调用需要大量可抢占工作，应归 class 1 而不是 2。
 
 ### 4.4 `SPARROW_SC_RSVD`（class 3）
@@ -196,18 +200,22 @@ expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条�
 ## 8. 初始分类建议（待设计方拍板）
 
 > 下表是**建议**，不是契约。每个 nr 的 class 一旦定下就是 ABI 的一部分。
+> 例外：futex 两项（`futex_wait 0x1002` class 2、`futex_wake 0x1003` class 1）
+> 已随 `futex_0_1_draft.md` 拍板。
 
 | class | 建议调用 |
 |---|---|
 | 0 FAST | `getpid`(39)、`gettid`(186)、`getppid`(110)、`getuid/getgid/geteuid/getegid`(102/104/107/108)、`clock_gettime`(228)、`clock_getres`(229)、`arch_prctl`(158)、`sparrow_abi_version`(0x1000) |
-| 1 SHADOW | `mmap`(9)、`munmap`(11)、`mprotect`(10)、`brk`(12)、`close`(3)、`read`(0)、`write`(1)、`poll/ppoll`(7/271)、`futex`(202，未来)、`sparrow_klog_write`(0x1001)、`sparrow_thread_spawn`(0x1020) / `process_spawn`(0x1021) |
-| 2 BLOCK | `sched_yield`(24)、`nanosleep`(35)、`clock_nanosleep`(230)、`precise_sleep`（私有，nr 待定）、`exit`(60)、`exit_group`(231) |
+| 1 SHADOW | `mmap`(9)、`munmap`(11)、`mprotect`(10)、`brk`(12)、`close`(3)、`read`(0)、`write`(1)、`poll/ppoll`(7/271)、`futex_wake`(0x1003)、`sparrow_klog_write`(0x1001)、`sparrow_thread_spawn`(0x1020) / `process_spawn`(0x1021) |
+| 2 BLOCK | `sched_yield`(24)、`nanosleep`(35)、`clock_nanosleep`(230)、`precise_sleep`（私有，nr 待定）、`futex_wait`(0x1002)、`exit`(60)、`exit_group`(231) |
 | 3 RSVD | — |
 
 边界说明：
-- **凡是依赖等待队列 / 完成量 / NVMe block-wakeup 等内核线程阻塞原语的调用，一律 class 1 SHADOW**：
-  那套原语假定内核线程上下文（`priv_stack`），raw 特权上下文给不了。`read`/`write`/`poll`/`futex` 都属此类。
-- class 2 只保留**直接调度器操作**（yield / sleep / exit），不经过等待队列。
+- **需要在唤醒后恢复内核续体的排队等待，一律 class 1 SHADOW**：
+  那套 `block_if_equal` 原语假定内核线程上下文（`priv_stack`），raw 特权上下文给不了。
+  `read`/`write`/`poll` 属此类；`futex_wake` 因要跨核 `timer_cancel_sync`（IF=1）也归此类。
+- class 2 除了 `yield` / `sleep` / `exit`，还可以做**自持等待队列、唤醒后不恢复内核续体**
+  的直接调度操作（`futex_wait` 即此型：入桶后按 nanosleep 切走，唤醒侧摘链并写返回帧）。
 - `close` 归 class 1：最后一个引用可能触发对象销毁/释放；不是纯有界快路径。
 - `exit`/`exit_group` 归 class 2 且永不返回。
 
