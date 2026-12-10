@@ -63,7 +63,7 @@ uexec /tests/upc_futex 8000000
 | `time/localtime/strftime` | 时间戳 | 不取墙钟；`uexec` 每条 write 自带 `t_us` |
 | `rand_r` | 随机产品号 | 改用**单调递增序号**，便于严格校验 |
 | `printf/vsnprintf/strerror` | 格式化 | 手写十进制/十六进制小工具，不引 libc |
-| `waitpid` | 等子进程 | worker 退出前置 `g_done_count` + `futex_wake`；主线程 `futex_wait` 等它到 2 |
+| `waitpid` | 等子进程 | `clear_child_tid`：内核退出时写 0 + wake；主线程 `futex_wait` 等值变 0 |
 | `shmdt/shmctl/semctl(RMID)` | 资源释放 | 无（静态内存随进程收尸释放） |
 
 **纪律**：原程序里的姓名缩写/学号等个人信息**不进 kernel 仓**（宪法 §7.8 的仓库
@@ -87,7 +87,9 @@ struct shared_area {
     alignas(8) u64 mutex;   // 1 = 可用
     alignas(8) u64 empty;   // 初值 BUF_SIZE
     alignas(8) u64 full;    // 初值 0
-    alignas(8) u64 done;    // worker 退出计数（主线程 futex_wait 到这里）
+    // clear_child_tid join：每 worker 一格，初值 1；线程退出时内核写 0 + wake。
+    // （ufutex_smoke 的纯 wait/wake 场景可另用一格 done 计数，不属于 PC 主路径。）
+    alignas(8) u64 child_tid[2];
     int  buf[BUF_SIZE];
     u32  in, out, count;
     u64  produced, consumed;
@@ -97,7 +99,7 @@ struct shared_area {
 static shared_area g;
 ```
 
-- `mutex/empty/full/done` 都是 `u64` 且 8 字节对齐，直接作为 `uaddr` 传给 futex。
+- `mutex/empty/full/child_tid[]` 都是 `u64` 且 8 字节对齐，直接作为 `uaddr` 传给 futex。
 - 线程共享 AS ⇒ 静态区天然共享；**不需要** mmap 共享段。
 - 每个 worker 的用户栈仍用 `user_mmap(MAP_PRIVATE|MAP_ANONYMOUS)`（照抄
   `uthreads_smoke`），64 KiB。
@@ -151,26 +153,36 @@ void sem_v(u64* c)
 - `full_waits/empty_waits` 各用「一段阻塞只记一次」的 `blocked` 局部标志
   （照抄原程序），用于证明两条路径都被走到。
 
-### 2.4 停止与收尾
+### 2.4 停止与收尾（v1 用 `clear_child_tid` join）
+
+`clear_child_tid` 的 exit wake 在 v1 必须完成，所以验收程序直接用这条路径 join，
+不再靠固定睡眠猜时间：
 
 ```
 主线程：
   1) 打印 PC_START，spawn producer、consumer（SPAWN_IMMEDIATE）
+     · 每个 worker 的 sparrow_thread_ctx.clear_child_tid = &g.child_tid[i]
+     · 主线程预先写 g.child_tid[i] = 1（非 0，join 的“未退出”值）
   2) run_ms 到点：g.stop = 1
-  3) 循环 futex_wait(&g.done, 0, 100ms) 直到 done == 2（两个 worker 各自
-     在退出前 __atomic_fetch_add(&g.done,1) + futex_wake(&g.done,~0ull)）
+  3) 对每个 worker：futex_wait(&g.child_tid[i], 1, 100ms) 循环到值变 0
+     （内核在线程退出时写 0 + wake；这就是 clear_child_tid join）
   4) 打印 PC_SUMMARY（produced/consumed/remaining/full_waits/empty_waits）
   5) 校验不变量；通过则 PC_PASS + user_exit_group(0)，失败则 PC_FAIL + exit_group(5)
 ```
 
-- worker 收到 `stop` 后**不再生产/消费**，打印自己的结束行，置 `done`，`user_exit(0)`。
-- 主线程用 `done` futex 等待，而不是固定 `nanosleep` 猜时间——顺带验收“多等待者 +
-  `~0ull` 唤醒全部”。
-- `user_exit_group(0)` 前两个 worker 已退出；组终止路径只作为兜底，不作为正常路径。
+- worker 收到 `stop` 后不再生产/消费，打印自己的结束行，然后 `user_exit(0)`；
+  内核在退出路径写 `*clear_child_tid = 0` 并 `futex_wake(addr, 1)`。
+- 主线程等的是“值变 0”，不是“计数到 2”；`g.child_tid[]` 是 u64、8 字节对齐，
+  直接作为 futex 字。
+- 顺带验收“多等待者 + exit wake”；`user_exit_group(0)` 前两个 worker 已退出，
+  组终止只作兜底，不作为正常路径。
+- 另保留一个显式 `done` futex 只用于 `ufutex_smoke` 的纯 wait/wake 场景，
+  PC 主路径不依赖它。
 
-### 2.5 日志协议（ASCII 锚点，便于宿主断言）
+### 2.5 日志协议（全 ASCII，便于宿主断言）
 
-每行一次 `write`，避免交错；中文可保留给人看，但**锚点必须是 ASCII**：
+每行一次 `write`，避免交错；**不使用中文**，所有锚点与正文都是 ASCII，
+解码器可直接按字节匹配：
 
 ```
 PC_START buf=5 prod_ms=100 cons_ms=150 run_ms=3000
@@ -190,12 +202,13 @@ PC_PASS
 
 | 档位 | prod_ms | cons_ms | run_ms | P 超时 | 总时长 | 用途 |
 |---|---|---|---|---|---|---|
-| TCG-fast（默认） | 100 | 150 | 3000 | 100 ms | ~3 s | TCG/CI，1.5 s 左右填满 5 格，能同时看到 full/empty |
-| 实机-ms | 10 | 15 | 1000 | 20 ms | ~1 s | 用户要求的 ms 级验收（LpVice / KVM） |
+| TCG-default（默认） | 100 | 150 | 3000 | 100 ms | ~3 s | TCG/CI，约 1.5 s 填满 5 格，能同时看到 full/empty |
+| TCG-fast | 50 | 75 | 2000 | 50 ms | ~2 s | 短跑 / 5x 重复 / 定时器粒度压测 |
+| 实机-ms | 10 | 15 | 1000 | 20 ms | ~1 s | LpVice/KVM 的 ms 级表演 |
 
-- 两档都保持 `producer < consumer` 速率，确保先出现 empty 等待、后出现 full 等待。
-- 若 TCG 定时器粒度导致 100 ms 抖动，可把 prod/cons 调到 150/200，run 4 s；
-  判据不变。
+- 三档都保持 `producer < consumer` 速率，确保先出现 empty 等待、后出现 full 等待。
+- 默认仍取 `TCG-default`；`TCG-fast` 不替代它，只用于短跑与压力场景。
+- 判据不因档位改变（§0.3）。
 
 ---
 
@@ -329,8 +342,9 @@ PC_PASS
 | 4 | 3 个等待者，wake(1) 再 wake(~0ull) | 先 1 后 2，计数正确 |
 | 5 | 两个不同 uaddr 命中同桶 | 互不误伤（A 不被 B 的 wake 叫醒） |
 | 6 | 一个线程无限等，主线程 exit_group | 进程整体退出，uexec 不超时、无泄漏 |
+| 7 | `clear_child_tid` join：子线程退出 | 内核写 0 + wake，等待方返回 0 |
 
-判据：`FS_CASE 1..6 PASS` + `FS_PASS` + `exit=0`。
+判据：`FS_CASE 1..7 PASS` + `FS_PASS` + `exit=0`。
 
 ### 6.3 T2 — `upc_futex` 主验收
 
@@ -414,17 +428,18 @@ meminfo
 1. `sched/futex: task 字段 + AS 桶表 + 空实现`（K1/K2，旧路径不受影响）
 2. `usys/futex: wait class 2 提交路径`（K3，配 `ufutex_smoke` 场景 1/2）
 3. `usys/futex: wake class 1 + 单认领`（K4/K5，场景 3/4/5）
-4. `usys/futex: 击杀/退出摘链 + clear_child_tid wake`（K6，场景 6）
+4. `usys/futex: 击杀/退出摘链 + clear_child_tid wake`（K6，场景 6/7）
 5. `userland: futex shim + upc_futex + kshell 脚本 + assert 工具`（T2/T3）
 6. `docs: futex PC 验收记录（测试结果写实验仓，kernel 只留判据）`
 
 ---
 
-## 9. 待拍板
+## 9. 已拍板
 
-1. app 名 `upc_futex` / 脚本名 `futex_pc.txt` 是否采用。
-2. TCG 默认档 100/150/3000 ms 是否合适，还是直接用 50/75/2000。
-3. 是否要在 v1 就把 `clear_child_tid` 的 exit wake 一起做（K6 的一部分），
-   还是 PC 程序先用显式 `done` futex，exit wake 单独跳。
-4. `uexec_assert.py` 放 `Tools/kshell-ci/` 还是 `userland/tools/`。
-5. 用户日志保留中文原文，还是全 ASCII（ASCII 对解码器最省事）。
+1. app 名 = **`upc_futex`**，脚本名 = **`futex_pc.txt`**。
+2. 时间档三档并存：默认 `TCG-default 100/150/3000`、`TCG-fast 50/75/2000`、
+   实机 `ms 10/15/1000`。默认仍是 TCG-default；两边（TCG / 实机）都保留自己的档位。
+3. **`clear_child_tid` 的 exit wake 在 v1 完成**；PC 主路径直接用
+   `clear_child_tid` join（§2.4），另在 `ufutex_smoke` 加第 7 个场景。
+4. `uexec_assert.py` 放 **`Tools/kshell-ci/`**。
+5. 用户日志**全 ASCII**，不使用中文（§2.5）。
