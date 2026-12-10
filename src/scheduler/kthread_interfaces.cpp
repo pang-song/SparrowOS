@@ -504,6 +504,11 @@ static uint64_t sched_timer_wake_task(void* ctx)
             n.func      = &sched_timer_wake_task;
             n.ctx       = sleeper_task;
             n.kind      = ktime::node_kind::wake_task;
+            // 属主核：本任务节点是**直接 insert** 的，不经过 timer_register，
+            // 必须在这里自己盖戳。timer_cancel_sync 靠它判断「同核直摘 / 跨核
+            // returnable IPI」；漏写会退化成「都以为是 cpu0」，去错误的红黑树
+            // 里 erase → 树损坏（2026-12-10，组终止主动唤醒暴露）。
+            n.owner_cpu = (uint8_t)fast_get_processor_id();
             n.next_due  = nullptr;
             if (!sleeper_task->set_blocked())
                 panic_with_kurd(frame, make_kthreads_set_state_fatal());
