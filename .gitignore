@@ -144,3 +144,6 @@ Docs/Strategy/2026-09-20_参赛决策心路*
 
 # ── 构建互斥锁（build_image.sh）──────────────────
 /.build.lock
+
+# ── 旧测试二进制（源码在 test_main.cpp；产物不入库）──
+/src/tests/test_kpoolmemmgr/test_kpoolmemmgr
