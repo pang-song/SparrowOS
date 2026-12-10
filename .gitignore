@@ -136,8 +136,11 @@ __pycache__/
 /hoYoKProtect.ctx
 /bugs_materials/
 
-# ── 用户态展望文档（个人规划，禁止入 git / GitHub） ──
+# ── 个人规划 / 决策心路（禁止入 git / GitHub） ──
+# 2026-12-11 起：正文已移至个人历史档案（历史研究/战略与规划/），
+# 此处保留忽略规则，防止误落回仓库。
 Docs/用户态展望*
+Docs/Strategy/2026-09-20_参赛决策心路*
 
 # ── 构建互斥锁（build_image.sh）──────────────────
 /.build.lock
