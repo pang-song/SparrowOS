@@ -180,6 +180,9 @@ futex_wait(uaddr, expected, wake_off):
             set_blocked
      // 第 4、5 步同一临界区，防丢唤醒
   6) wake_off != 0：武装 timer_node（deadline = now + wake_off）
+     // 定时器插入必须与入桶同处 bucket.q.lock 临界区（可在 task_lock 之后）：
+     // 否则 futex_wake 可能先摘走节点、再 cancel 一个尚未插入的 timer，
+     // 等 waiter 随后插入就永远没人再来摘。arm_if_needed 可放在两个锁释放之后。
   7) 把返回帧的 rax 写成 0（写到 uctx 的用户帧，不是 priv_ctx）
   8) 放锁 → 切走（不回内核续体，见 §3.2）
 ```
@@ -203,10 +206,11 @@ class 2 在 int-227 直通栈（每核 TSS.rsp0）上跑、IF=0。`futex_wait` �
   在 int-227 栈上开中断被抢占，`kthread_common_save` 因 rsp 不在 priv_stack 而 OOR）；
 - 唤醒后**不恢复内核续体**：节点摘链、返回值写入都由唤醒方/超时回调完成，
   任务直接由调度器从 `uctx` iret 回用户态；
-- 因此返回值必须写到 `t->uctx->xtd_ctx.rax`，**不能复用 `bq_flush_pending` 的
-  `priv_ctx.rax = 1`**（那是 class 1 shadow 的返回帧）。futex 需要自己的 flush 变体：
-  「set_ready + 跨核入就绪队列」这部分与 `bq_flush_pending` 相同，只是写 rax 的目标
-  与值不同（`0` 或 `-ETIMEDOUT`）。
+- 因此返回值必须写到 `t->uctx->xtd_ctx.rax`。`bq_flush_pending` 的**调度部分可以复用**
+  （set_ready + 跨核入就绪队列 + deferred wake），但它只写 `priv_ctx.rax = 1`，
+  对 class 2 的 `u_ctx` 返回帧无效；正确做法是**在调用 flush 之前**把
+  `uctx->xtd_ctx.rax` 写成 0（正常唤醒）或 `-ETIMEDOUT`（超时），再让
+  `bq_flush_pending` 只负责搬运。
 
 > 这条也意味着：`direct_syscall_abi_draft.md` §4.3「class 2 不得使用等待队列」
 > 的文字需要随本稿一起改写为「class 2 可以拥有**自己的**等待队列，但不得在唤醒后
