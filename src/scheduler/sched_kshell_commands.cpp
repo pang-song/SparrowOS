@@ -54,11 +54,23 @@ const char* task_name_or(const char* name)
     return (name != nullptr && name[0] != '\0') ? name : "(unnamed)";
 }
 
+// 羔羊入口：返回 void*，签名 5 个 void*（creat_kthread 入口约定）。
+typedef void* (*kill_victim_fn)(void*, void*, void*, void*, void*);
+
 // 羔羊：IF=1 纯自旋。不持锁、不阻塞、不打印。IF=1 是默认
 // （INIT_DEFAULT_RFLAGS=0x202），时钟抢占才能把它送进 sched() 的检查点 B。
 static void* kill_test_spin_victim(void*, void*, void*, void*, void*)
 {
     for (;;) asm volatile("pause" ::: "memory");
+    return nullptr;
+}
+
+// 羔羊：反复高精度睡眠。走 kthread_sleep_hres → 检查点 A2（挂定时器前自检）。
+// 若 pending 在它睡眠期间置位：下一次定时唤醒会把它送回 ready，再由
+// 检查点 B 在 sched() 选中时自裁。二者都覆盖，KILL_OK。
+static void* kill_test_sleep_victim(void*, void*, void*, void*, void*)
+{
+    for (;;) kthread_sleep_hres(1000);   // 1 ms
     return nullptr;
 }
 
@@ -348,27 +360,39 @@ KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
 
 // ── kill_test —— kthread 斩杀 v1 自足验收 ─────────────────────
 //
-// Docs/Sched/kthread_kill_draft.md §8.4：一条命令、零反馈、硬判据。
-// 流程：spawn victim → arm 期睡眠（让 IF=1 自旋真跑起来）→ request_kill 置
+// Docs/Sched/kthread_kill_draft.md §8.4/§8.5：一条命令、零反馈、硬判据。
+// 流程：spawn victim → arm 期睡眠（让 victim 真跑起来）→ request_kill 置
 // kill_pending → 轮询 zombie_observe → release_kthread → ##KILL_TEST_DONE##。
-// spin 场景验证 §5.2（sched() 选到候选、set_running 之前的检查点）：
-// 时钟抢占 → set_ready 入队 → sched() 选中 → 命中 kill_pending → 自裁。
-// 用法：kill_test spin <arm_us> [poll_us=2000]
+// 按 tokens[1] 选场景（victim 入口函数）：
+//   spin  → §5.2（sched() 选到候选、set_running 之前的检查点）
+//           时钟抢占 → set_ready 入队 → sched() 选中 → 命中 kill_pending → 自裁。
+//   sleep → §5.1（kthread_sleep_hres 挂定时器前的阻塞自愿点自检）。
+// 用法：kill_test <spin|sleep> <arm_us> [poll_us=2000]
 KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
 {
-    const char* usage = "usage: kill_test spin <arm_us> [poll_us]\n";
+    const char* usage = "usage: kill_test <spin|sleep> <arm_us> [poll_us]\n";
     if (line == nullptr || line->token_count < 3) {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
     }
 
     const token_t& scene = line->tokens[1];
-    const bool is_spin = scene.len == 4 &&
-                         strncmp_in_kernel(scene.str, "spin", 4) == 0;
-    if (!is_spin) {
+    kill_victim_fn victim_fn = nullptr;
+    if (scene.len == 4 && strncmp_in_kernel(scene.str, "spin", 4) == 0) {
+        victim_fn = kill_test_spin_victim;
+    } else if (scene.len == 5 && strncmp_in_kernel(scene.str, "sleep", 5) == 0) {
+        victim_fn = kill_test_sleep_victim;
+    } else {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
     }
+
+    // token 非 NUL 结尾：先复制到本地缓冲，供 %s 打印场景名。
+    char scene_name[16];
+    const size_t scene_len = scene.len < sizeof(scene_name) - 1
+                                 ? scene.len : sizeof(scene_name) - 1;
+    for (size_t i = 0; i < scene_len; ++i) scene_name[i] = scene.str[i];
+    scene_name[scene_len] = '\0';
 
     uint64_t arm_us = 0;
     if (!token_to_uint64(line->tokens[2], &arm_us)) {
@@ -384,7 +408,7 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     }
 
     kthread_creating_package pkg{};
-    pkg.func_raw   = (uint64_t)kill_test_spin_victim;
+    pkg.func_raw   = (uint64_t)victim_fn;
     pkg.launch_pid = fast_get_processor_id();
     pkg.name       = "kill_test_victim";
     pkg.affinity   = 0;
@@ -396,8 +420,8 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
                   (unsigned long long)kurd_get_raw(k));
         return sched_cmd_fail();
     }
-    out.print(klog::level::NOTICE, "##KILL_TEST_SPAWNED## tid=%llu\n",
-              (unsigned long long)tid);
+    out.print(klog::level::NOTICE, "##KILL_TEST_SPAWNED## scene=%s tid=%llu\n",
+              scene_name, (unsigned long long)tid);
 
     // arm 期：kshell 自己睡下去，给 victim 一个真正跑起来的时间窗。
     if (arm_us) kthread_sleep_hres(arm_us);
@@ -489,7 +513,7 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
     {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <timeout_us>",
         cmd_uexec, command_risk_level_t::WARNING, false},
-    {"kill_test", "Kill a self-spun kthread (self-contained): kill_test spin <arm_us> [poll_us]",
+    {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep> <arm_us> [poll_us]",
         cmd_kill_test, command_risk_level_t::WARNING, false},
 };
 
