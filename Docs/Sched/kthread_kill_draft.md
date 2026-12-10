@@ -102,7 +102,7 @@ bool kill_pending = false;
 
    v1 里 killer 恒为 `kill_test` 的调用者（kshell_engine，`kernel`），victim 是它自己刚 spawn 的（`kernel`），所以这条谓词实际退化成"target 是 kernel && 不是 idle && 不是自己"。保留成对谓词是为了将来开通用 kill 时不用返工。
 
-2. **置位条件**：`kill_allowed` 通过后在 `target->task_lock` 下写 `target->kill_pending = true`。
+2. **置位条件**：`kill_allowed` 通过后在 `target->task_lock` 下写 `target->kill_pending = true`。若此时 `target` 正 `running`（登记在某核），出锁后补发一发定向 `resched_ipi` 到其登记核（`sched_owner_cpu`），把生效点从"下一个 20 ms 定时心跳"压到"立刻进入 `sched()`"。`ready` 不投（迟早被选中时自裁）；`blocked` 不投（IPI 叫不醒，只能等自然唤醒，见 §6）；同核不投。与 `bq_flush_pending`（`bq_system.cpp:118-123`）同一范式。
 
 3. **生效点 = victim 的下一个调度点**，v1 只认两处（详见 §五）：
    - 阻塞原语入口：命中则不 block，直接 `set_zombie()` + 切走；
