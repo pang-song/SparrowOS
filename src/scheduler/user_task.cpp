@@ -157,7 +157,7 @@ void task_build_user_entry_frame(task* t, const sparrow_thread_ctx* u,
     t->uctx->xsave_size = 0;
 }
 
-KURD_t user_task_launch(task* t, uint32_t pid)
+KURD_t user_task_launch(task* t, uint32_t pid, bool kick_immediate)
 {
     namespace ev = Scheduler::KTHREADS_EVENTS;
     namespace fr = ev::task_launch_results::FAIL_REASONS;
@@ -201,9 +201,10 @@ KURD_t user_task_launch(task* t, uint32_t pid)
             return mkfail(fr::LAUNCH_CPU_NOT_IN_AFFINITY);
     }
 
-    // ⑤~⑦ 目标处理器发布：init → ready → 插入其 ready_queue。
+    // ⑤~⑦ 目标处理器发布：init → ready → 插入其 ready_queue（+ 可选踢核）。
     //     （尾段与 task_launch 共用，见 task_publish_ready；target 的越界 panic
     //       由 each_cpu_at 承担，get_other_scheduler 永不返回 nullptr）
-    return task_publish_ready(t, pid, mkfail(fr::STATE_TRANSITION_FAIL));
+    return task_publish_ready(t, pid, kick_immediate,
+                              mkfail(fr::STATE_TRANSITION_FAIL));
 }
 

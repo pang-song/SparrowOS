@@ -1348,7 +1348,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         return -EINVAL_V;
     }
 
-    KURD_t lk = user_task_launch(t, 0);   // 默认 CPU0，affinity 0 = 无约束
+    KURD_t lk = user_task_launch(t, 0, false);   // 默认 CPU0，affinity 0 = 无约束
     if (error_kurd(lk)) {
         pr_err("[usys] thread_spawn: launch failed raw=0x%llx -> ENOMEM\n",
                (unsigned long long)kurd_get_raw(lk));

@@ -112,7 +112,7 @@ process* create_process_objects(elf_image& img, const char* task_name)
 
 /* user_task_init + user_task_launch（= 发布到 launch_pid 的 ready_queue）。 */
 KURD_t launch_process(process* p, uint64_t entry, uint64_t stack_top,
-                      uint32_t launch_pid, uint64_t* tid)
+                      uint32_t launch_pid, bool kick_immediate, uint64_t* tid)
 {
     KURD_t uk = user_task_init(p->leader, p, entry, stack_top);
     if (error_kurd(uk)) {
@@ -122,7 +122,7 @@ KURD_t launch_process(process* p, uint64_t entry, uint64_t stack_top,
     }
 
     *tid = p->leader->get_tid();
-    KURD_t lk = user_task_launch(p->leader, launch_pid);
+    KURD_t lk = user_task_launch(p->leader, launch_pid, kick_immediate);
     if (error_kurd(lk)) {
         pr_err("[uproc] user_task_launch failed launch_pid=%u raw=0x%llx\n",
                static_cast<unsigned>(launch_pid),
@@ -153,6 +153,13 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
     if (pkg->affinity & ~scheduler_valid_cpu_mask()) {
         pr_err("[uproc] affinity mask 0x%llx out of range\n",
                static_cast<unsigned long long>(pkg->affinity));
+        return fail(uproc::fail(uproc::EINVAL, uproc::ev::LAUNCH));
+    }
+
+    /* [launch] 策略位校验：与 creat_kthread 同口径（未定义位拒绝）。 */
+    if (pkg->launch_flags & ~Scheduler::LAUNCH_PREEMPT) {
+        pr_err("[uproc] launch_flags 0x%x unknown bits\n",
+               static_cast<unsigned>(pkg->launch_flags));
         return fail(uproc::fail(uproc::EINVAL, uproc::ev::LAUNCH));
     }
 
@@ -211,7 +218,9 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
 
     /* ── 发布到目标核 ── */
     uint64_t tid = INVALID_TID;
-    KURD_t lk = launch_process(p, img.entry, stack_top, pkg->launch_pid, &tid);
+    KURD_t lk = launch_process(p, img.entry, stack_top, pkg->launch_pid,
+                               (pkg->launch_flags & Scheduler::LAUNCH_PREEMPT) != 0,
+                               &tid);
     if (error_kurd(lk)) {
         process_release_resources(p, nullptr);
         return fail(lk);

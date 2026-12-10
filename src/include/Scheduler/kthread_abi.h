@@ -22,15 +22,20 @@ struct kthread_creating_package {
     // 非 0 时 launch_pid 必须落在掩码内，否则 task_launch 拒绝。
     // 创建后不可改（本跳不做运行期 setaffinity）。
     uint64_t affinity = 0;
+    // [launch] 启动策略位（Scheduler::LAUNCH_PREEMPT 等）。0 = 只入队。
+    // 与 launch_pid 正交：本字段只影响"入队后是否立刻踢目标核"，不改落点。
+    uint32_t launch_flags = 0;
 };
 
 extern "C" {
     ckurd kthread_init(task* t, kthread_creating_package* p);
-    KURD_t task_launch(task* t, uint32_t pid);
+    // kick_immediate：入队后是否补发定向 resched IPI（见 Scheduler::LAUNCH_PREEMPT）。
+    // 落点始终由 pid / affinity 决定，本参数不影响 placement。
+    KURD_t task_launch(task* t, uint32_t pid, bool kick_immediate);
     // v0.0.0 用户任务：填 ring3 iret 帧 + uctx，然后发布到目标核。
     // 用户上下文只含 GPRs + iret；FPU / FS / GS / DR 不参与（0.1 起解禁）。
     KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top);
-    KURD_t user_task_launch(task* t, uint32_t pid);
+    KURD_t user_task_launch(task* t, uint32_t pid, bool kick_immediate);
     // 0.1 thread_spawn：把用户 thread_ctx 翻译成入口帧（IDT/FRED 双路径）。
     // 前置：t->uctx 已分配、t->priv_stack_base 已就绪。两种模式都写
     // uctx->{fs_base,gs_base}，xsave_area/xsave_size 保持 0（懒分配）。

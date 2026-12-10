@@ -7,6 +7,17 @@ namespace Scheduler {
     constexpr uint8_t SCHEDULER          = 1;
     constexpr uint8_t KTHREADS           = 2;
     constexpr uint8_t TASK_POOL          = 3;
+
+    // ── 启动策略位（kthread/process 创建包的 launch_flags）──────────────────
+    // 与 placement（launch_pid / affinity）正交：
+    //   placement 决定"放到哪颗核"，本位决定"放好之后是否立刻叫醒那颗核"。
+    //   0（默认）= 只入 ready_queue，等目标核下一个调度点自己认领；
+    //   LAUNCH_PREEMPT = 入队成功后补一发定向 resched IPI，把在 common_idle
+    //   的 hlt 里、或正跑长任务的目标核立刻踢进 sched()。
+    // 同核启动不投 IPI（调用者返回路径自己会经过调度点）。
+    // 设计记录：Docs/Sched/launch_kick_draft.md。
+    constexpr uint32_t LAUNCH_PREEMPT = 1u << 0;
+
     // 4 号（BLOCK_QUEUE_SYSTEM）随句柄系统退役，编号不复用：
     // 历史 vmcore/串口日志里的 KURD 仍以 4 表示旧 BQ 子系统，回收会让旧取证记录错读。
 
@@ -67,6 +78,9 @@ namespace Scheduler {
                 // 身份未声明（task_class == unset）：拒绝启动（fail-safe）。
                 // 由 creat_kthread / user_task_init 之外的创建路径漏写身份时触发。
                 constexpr uint16_t TASK_CLASS_UNSET           = 13;
+                // [launch] launch_flags 含未定义位：拒绝，不静默忽略
+                // （与 AFFINITY_MASK_INVALID 同口径——拼错策略位必须当场暴露）。
+                constexpr uint16_t LAUNCH_FLAGS_INVALID       = 14;
             }
         }
         constexpr uint8_t EVENT_CODE_RELEASE_KTHREAD     = 3;

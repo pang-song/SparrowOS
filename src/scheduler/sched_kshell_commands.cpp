@@ -468,6 +468,10 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
         const uint32_t other = (cur + 1) % logical_processor_count;
         pkg.affinity   = 1ull << other;
         pkg.launch_pid = other;
+        // 跨核首发：请求入队后立刻踢 other 核（它多半正 hlt 在 common_idle）。
+        // 这是 LAUNCH_PREEMPT 的真实用例——本场景要的就是"羔羊马上在那边转起来"，
+        // 否则要白等一个 tick 才占住核，与 arm 期窗口赛跑。
+        pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
     }
     KURD_t k{};
     const uint64_t tid = creat_kthread(&pkg, &k);

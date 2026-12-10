@@ -161,8 +161,16 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
 // ── 启动提交公共尾段（task_launch / user_task_launch 共用）────────────────
 // 2026-12-10：两条创建路径此前是逐行复制的同构代码（tid/身份/地址/掩码校验之后
 // 的三步完全相同）。校验口径不同（内核地址 vs ring3 地址 + CS.RPL + 16B 对齐），
-// 所以只抽"状态迁移 + 入队"这一半，校验留在各自函数里。
-KURD_t task_publish_ready(task* t, uint32_t pid, const KURD_t& state_fail_kurd)
+// 所以只抽"状态迁移 + 入队 + 可选踢核"这一半，校验留在各自函数里。
+//
+// kick_immediate 为什么必须发在入队之后：目标核收到 IPI 会立刻进 sched()，
+// 若此刻 ready_queue 里还没有它，目标核会选空、回去 hlt，反而把首发性拖到
+// 下一个 tick —— IPI 白费。顺序即正确性。
+//
+// 同核不投：调用者本身就在这颗核上，它返回路径（系统调用返回 / 内核线程
+// 继续执行）迟早经过调度点，再发 IPI 只是给本核插一个无意义的中断。
+KURD_t task_publish_ready(task* t, uint32_t pid, bool kick_immediate,
+                          const KURD_t& state_fail_kurd)
 {
     per_processor_scheduler* target = get_other_scheduler(pid);
 
@@ -178,10 +186,17 @@ KURD_t task_publish_ready(task* t, uint32_t pid, const KURD_t& state_fail_kurd)
         spinlock_interrupt_about_guard g(target->sched_lock);
         kurd = target->insert_ready_task(t, false);
     }
+    if (error_kurd(kurd)) return kurd;
+
+    // ⑧ 可选：立刻踢目标核。放在两把锁之外 —— send_resched_ipi 只写 ICR 不等结果，
+    //    没必要在 task_lock/sched_lock 临界区里做 MMIO（与 bq_flush_pending 同纪律）。
+    if (kick_immediate && pid != fast_get_processor_id())
+        send_resched_ipi(pid);
+
     return kurd;
 }
 
-KURD_t task_launch(task *t, uint32_t pid)
+KURD_t task_launch(task *t, uint32_t pid, bool kick_immediate)
 {//还是要符合从内核上下文线程开始，以及基础iret_complex校验的
     namespace ev = Scheduler::KTHREADS_EVENTS;
     namespace fr = ev::task_launch_results::FAIL_REASONS;
@@ -237,7 +252,7 @@ KURD_t task_launch(task *t, uint32_t pid)
     //     （尾段与 user_task_launch 共用，见 task_publish_ready）
     KURD_t state_fail = mkfail();
     state_fail.reason = fr::STATE_TRANSITION_FAIL;
-    return task_publish_ready(t, pid, state_fail);
+    return task_publish_ready(t, pid, kick_immediate, state_fail);
 }
 // 同任务就地落地（prev == to_run）时 next_task_with_routine() 会正常返回，
 // 由 ivec 继续 iretq；因此本函数不能标 [[noreturn]]。
@@ -813,6 +828,16 @@ uint64_t creat_kthread(kthread_creating_package *p,KURD_t*kurd)
         return INVALID_TID;
     }
 
+    // [launch] 策略位同样先校验：未定义位一律拒绝，不静默裁掉（拼错的策略位
+    // 若被忽略，调用方会以为"立刻启动"已生效，实际回到默认只入队）。
+    if (p->launch_flags & ~Scheduler::LAUNCH_PREEMPT) {
+        *kurd = KURD_t(result_code::FAIL, fr::LAUNCH_FLAGS_INVALID,
+                       module_code::SCHEDULER, Scheduler::KTHREADS,
+                       ev::EVENT_CODE_TASK_LAUNCH,
+                       level_code::ERROR, err_domain::CORE_MODULE);
+        return INVALID_TID;
+    }
+
     task* t=task::basic_constructor(p->name);
     uint64_t tid=t->get_tid();
     // [affinity] 创建期写入；必须早于 task_launch（后者把任务发布到 ready_queue 后，
@@ -824,7 +849,8 @@ uint64_t creat_kthread(kthread_creating_package *p,KURD_t*kurd)
     ckurd kp=kthread_init(t,p);
     *kurd=raw_analyze(kp);
     if(error_kurd(*kurd))return INVALID_TID;
-    *kurd=task_launch(t,p->launch_pid);
+    *kurd=task_launch(t,p->launch_pid,
+                      (p->launch_flags & Scheduler::LAUNCH_PREEMPT) != 0);
     return tid;
 }
 ckurd release_kthread(uint64_t tid)

@@ -55,6 +55,11 @@ struct user_process_creating_package {
     /* 任务名（可读前缀）。nullptr → 默认 "uproc:<path>"。
      * 仅借用指针：本函数在 task 构造时深拷贝。 */
     const char* name;
+
+    /* [launch] 启动策略位（Scheduler::LAUNCH_PREEMPT）。0 = 只入队，等目标核
+     * 下一个调度点认领。与 launch_pid 正交：只影响"入队后是否立刻踢目标核"，
+     * 不改变落点。 */
+    uint32_t launch_flags = 0;
 };
 
 /* 成功返回 tid（> 0），失败返回 INVALID_TID。
