@@ -344,7 +344,8 @@ PC_PASS
 | 6 | 一个线程无限等，主线程 exit_group | 进程整体退出，uexec 不超时、无泄漏 |
 | 7 | `clear_child_tid` join：子线程退出 | 内核写 0 + wake，等待方返回 0 |
 
-判据：`FS_CASE 1..7 PASS` + `FS_PASS` + `exit=0`。
+判据：`FS_CASE 1..9 PASS` + `FS_PASS` + `uexec` 收尸 `exit=7`
+（场景 6 的终态就是 `exit_group(7)`，不是 0）。
 
 ### 6.3 T2 — `upc_futex` 主验收
 
@@ -375,11 +376,13 @@ python3 Tools/kshell-ci/uexec_assert.py \
 ### 6.4 T3 — 重复与泄漏
 
 ```
-meminfo
-uexec /tests/upc_futex 8000000
-meminfo
-... 共 5 次
+run-script.sh --mode kvm --script /scripts/futex_pc_x5.txt --smp 8 \
+    --review NONE --work /tmp/futex-t4/x5
 ```
+
+`futex_pc_x5.txt` 已把 `meminfo` + 5 次 `uexec /tests/upc_futex` 串在一个
+boot 里（同一个 QEMU 实例），这样才分得清「每趟泄漏」与「首趟 HCB/每核堆
+一次性撑大」。
 
 判据：
 
@@ -443,3 +446,37 @@ meminfo
    `clear_child_tid` join（§2.4），另在 `ufutex_smoke` 加第 7 个场景。
 4. `uexec_assert.py` 放 **`Tools/kshell-ci/`**。
 5. 用户日志**全 ASCII**，不使用中文（§2.5）。
+
+---
+
+## 10. 实测状态（2026-12-10，TCG/KVM 8 核）
+
+| 级别 | 环境 | 结果 |
+|---|---|---|
+| T0 构建 | `scripts/build_image.sh` | 通过；两个新 ELF 过 `check_elf.sh` |
+| T1 原语冒烟 | TCG 8 核 | `FS_CASE 1..9` 全 PASS，`exit=7`，约 300 ms |
+| T1 原语冒烟 | KVM 8 核 | 同上，约 300 ms |
+| T2 PC 主验收 | TCG 8 核 | `PC_PASS`；produced=25 consumed=20 remaining=5；full_waits=1 empty_waits=10；约 3.07 s |
+| T2 PC 主验收 | KVM 8 核 | 同上；约 3.07 s |
+| T3 T4 重复/泄漏 | KVM 8 核，单 boot 5 趟 | 5 趟全 `PC_PASS`；uexec FPA delta = -2721 / -520 / -520 / 0 / 0；page-table pages live 17→18 后持平 |
+| T3 T4 重复/泄漏 | TCG 8 核，单 boot 5 趟 | 5 趟全 `PC_PASS`；uexec FPA delta = -640 / 0 / 0 / 0 / 0；page-table pages live 收敛后持平 |
+| T5 实机 ms 档 | KVM 8 核（预演） | `upc_futex_ms` `PC_PASS`；produced=72 consumed=67；约 1.03 s |
+| T5 实机 | LpVice | **待设计方监制执行**（产物已生成，见下） |
+
+T5 产物（real_mechain_test）：
+
+```
+scripts/build_sparrow_image.sh lpvice \
+  --set kshell.script.path=/scripts/futex_pc_ms.txt \
+  --set kshell.script.echo=SCREEN \
+  --set kshell.script.review=SCREEN \
+  --set kshell.script.finish=NONE
+# → work/lpvice/{PlayOSloader.efi,initramfs.img,init.elf,manifest.txt}
+# 镜像已确认包含 /tests/upc_futex_ms 与 /scripts/futex_pc_ms.txt
+
+scripts/deploy_sparrow_esp.sh lpvice          # 预演
+scripts/deploy_sparrow_esp.sh lpvice --apply  # 真推，需设计方在机旁监制
+```
+
+实机运行结果（串口/屏幕日志、机器事实）按宪法 §7.8 写
+`real_mechain_test` 仓，不回填本文件。
