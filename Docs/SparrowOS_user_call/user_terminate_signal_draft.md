@@ -35,6 +35,7 @@
 | C5 | 复用 kthread 的**观察模式**，不复用它的 **`set_zombie` 动作** | user 命中后必须走 `do_thread_exit` 全结算，不能裸 `set_zombie` |
 | C6 | 抢占不是交付点 | 恢复走 `sched()` 的 `atomic_load_from`→`iretq`，绕过 victim 自己的返回路径；需 resume 重定向 |
 | C7 | 发送层是**动词**：置位 + 唤醒 | 只置位叫不醒阻塞的兄弟（`kthread_kill_draft.md` §六.1） |
+| C8 | pending 位图**统一存 `task`**，不按 class 分两套（方案 A） | 共享存储与骨架，按 class 只分派**动作 / 交付点**；详见 §3.3 |
 
 ---
 
@@ -123,6 +124,41 @@ send_pending(target, kind, status):
 （`cli` 自旋 / 不可中断）照旧记为诚实的边界。
 
 > 发送层负责「让 victim 有机会到达交付点」，不负责让它立即死。
+
+### 3.3 存储位置：统一存 `task`，不按 class 分两套（方案 A，已定 2026-12-10）
+
+pending 位图有两种放法，本稿选 **A**、否 **B**：
+
+| | A（采用） | B（否决） |
+|---|---|---|
+| 存储 | 唯一一份，放 `task` | user → `u_ctx`、kernel → `priv_ctx` 两套，按 `task_class` 选 |
+| 语义范围 | 按 class 取子集 | 按 class 取子集 |
+| 动作 / 交付点 | 按 class 分派 | 按 class 分派 |
+
+**否 B 的两条理由：**
+
+1. **结构洞**：`kthread_kill_draft.md` §二 已确立「用户实体可借用内核执行上下文，
+   `uctx == nullptr`，身份仍是 `user`」。B 的 `task_class == user → 用 u_ctx 位图`
+   在这类实体上**没有承载物**；退化到 `priv_ctx` 则 B 的映射当场不成立。
+   A 把位图放 `task`，`uctx` 在不在都能读写，无此洞。
+2. **存储跟着身份走 = 轴混淆**：§二 的原则是「存储/路由轴（`uctx`）与身份轴
+   （`task_class`）正交」。B 让 `task_class` 决定去哪个结构取，正好把两轴重新
+   绑死；且两份 pending 要两套 set/get、两份字段同步，是双份 bug 源。
+
+**A 的边界（共享到哪、分派到哪）：**
+
+| 部分 | 处理 |
+|---|---|
+| pending 位图 + `status` + `kind` | 共享，唯一一份，放 `task` |
+| `send_pending`（置位 + 唤醒）、`pending_hit` | 共享，对 class 无感 |
+| `deliver_pending(t)` 骨架 | 共享，内部按 `task_class` 分派**动作** |
+| 交付点集合 | 按 class 分派：kthread = 阻塞入口 + `sched()` 候选；user = 返回用户态前 + 唤醒后 + resume 重定向 |
+| 动作 | 按 class 分派：kthread `set_zombie`；user `do_thread_exit` 全结算 |
+| 语义范围 | 按 class 取子集：kthread 仅 `TERMINATE` 一位，不背掩码 / handler / 排队 |
+| 跨类位 | 权限层挡死：kernel 目标只收 kernel 位；user 位落到 kernel 目标 = 断言 bug |
+
+一句话：**位图不用按 class 找，只有动作要按 class 选。** 共享存储与骨架，按 class
+分派动作与交付点——不是按 class 分存储。
 
 ---
 
@@ -369,8 +405,9 @@ c5 功能  ：uthread_kill + 能力谓词 + termination_kind::killed + 128+sig �
 ## 12. 待设计方拍板
 
 1. **抢占交付方案 A / B**：本稿推荐 A（resume 重定向）；B 是最小实现。
-2. **pending 字段形态**：位图 + `status/kind` 是否合并 `kill_pending`，还是
-   并存到信号系统正式化时再合。
+2. **pending 字段形态**：存储位置**已定 A**（统一存 `task`，见 §3.3）。**剩余**：
+   位图 + `status/kind` 是否现在就合并 `kill_pending`，还是并存到信号系统
+   正式化时再合（§3.1 建议合并）。
 3. **`uthread_kill` 是否给用户态开调用号**、何时冻结；v1 只做内核内部 terminate 也可。
 4. **`termination_kind_t::killed` 的 `exit_status` 口径**：`128 + 信号号` 还是独立编码。
 5. **能力句柄的落地时点**：v1 用「同进程」兜底，句柄表随进程表 / `wait4` 一起做？

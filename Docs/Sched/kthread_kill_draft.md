@@ -69,6 +69,13 @@ task_class_t task_class = task_class_t::unset;
 bool kill_pending = false;
 ```
 
+> **最终形态（跨到用户侧时）**：`kill_pending` 视为通用 pending 位图在
+> **kernel 目标**上的特化（`TERMINATE` 位 + `kind=killed`）。用户 terminate /
+> 信号骨架的存储与分派见 `Docs/SparrowOS_user_call/user_terminate_signal_draft.md`
+> §3（已定：位图统一存 `task`，按 `task_class` 只分派动作 / 交付点，不按 class
+> 分存储）。本文件 v1 保留 bool 实现，合并到 `pending_signals` 的时点由该草案
+> §10 c1 决定。
+
 ### 写入口（已定 2026-12-10）：不扩创建包，三个创建函数各自写死
 
 `kthread_creating_package` **不加** `task_class` 字段。身份由创建函数内部直接写，不要求每个调用点传参：
