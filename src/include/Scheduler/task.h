@@ -101,6 +101,12 @@ public:
     uint64_t pending_status  = 0;
     uint8_t  pending_kind    = 0;      // termination_kind_t 数值
 
+    // exit_group 自发起：do_exit_group 在 int-227 栈上只登记这里，落 priv
+    // shadow 后由 group_terminate_main 在 priv_stack（IF=1）上发起广播。
+    // 与 pending_*（兄弟方向）分开，避免「自己 pending 自己」的语义混淆。
+    uint64_t self_exit_status  = 0;
+    bool     self_exit_pending = false;
+
     // 位图查询（调用方必须已持有 task_lock，或确认无并发写者）。
     bool has_pending(uint32_t bit) const { return (pending_signals & bit) != 0; }
     // fault → 组终止的现场：异常入口填，priv 落地后 group_terminate_main 读。

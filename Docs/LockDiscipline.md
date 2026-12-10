@@ -85,7 +85,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 | 子系统 | 锁序 | 权威位置 |
 |--------|------|----------|
 | Scheduler（`block_if_equal`） | `locked_list::lock > task_lock > sched_lock`；单槽版（调用号 9）为「调用方锁 > task_lock」；`sched_commit_publish` 在 `prev->task_lock` 内完成「换登记 + 补投 wake_pending + 清 `leaving`」，三者不可拆开（2026-11-30 丢唤醒修复）。`leaving` / `running` / `in_sched` 的宿主自收归跳 1 起为每核结构体 `each_cpu_sched_cmplx` 的字段（原 `g_cpu_leaving[]` 等 .bss 数组）；`sched_lock` 的宿主自收归跳 2 起为 `each_cpu_at(pid).sched.sched_lock`（原 `global_schedulers[pid].sched_lock`）——锁类型、锁序、保护对象均未变 | `block_if_equal_pointer_draft.md` §二 / §七.10 / `per_processor_scheduler.cpp` 交接段注释 |
-| 组终止 / hres 唤醒 | `task_lock` 与每核 deadline 队列**不嵌套**：`send_pending` 在 `task_lock` 内只置 pending / 记 `sleep_hit`，出锁后才调 `ktime::timer_cancel_sync`（跨核 returnable IPI，等属主核摘节点 / 等回调跑完；等待段由 `enable_interrupt_guard` 提供 IF=1）；再取 `task_lock` 做 `set_ready`，最后取 `sched_lock` 入 ready。顺序：`task_lock →（出锁）→ deadline 队列/IPI →（出锁）→ task_lock → sched_lock` | `src/user/group_terminate.cpp` 头注 / `Docs/SparrowOS_user_call/user_terminate_signal_draft.md` §3.2 |
+| 组终止 / hres 唤醒 | `task_lock` 与每核 deadline 队列**不嵌套**：`send_pending` 在 `task_lock` 内只置 pending / 记 `sleep_hit`，出锁后才调 `ktime::timer_cancel_sync`（跨核 returnable IPI，等属主核摘节点 / 等回调跑完）；再取 `task_lock` 做 `set_ready`，最后取 `sched_lock` 入 ready。顺序：`task_lock →（出锁）→ deadline 队列/IPI →（出锁）→ task_lock → sched_lock`。前提：调用点必须在 priv shadow（IF=1、任务 priv_stack）上，绝不能在 int-227 每核 TSS 栈开中断（会触发 `kthread_common_save` OOR） | `src/user/group_terminate.cpp` 头注 / `Docs/SparrowOS_user_call/user_terminate_signal_draft.md` §3.2 |
 | NVMe | `cq_lock > sq_lock`（仅 IRQ 路径嵌套；提交/清理只拿 `sq_lock`）；等待位在 `sq_lock` 下，无独立队列锁 | `NVMe_surface.h` / `NVMe_interrupts.cpp` 头注释 |
 | 日志 | `DmesgRingBuffer_v2::lock`（`kernel_ring()->lock`）为**唯一写者锁 + 快照读锁**；叶锁，临界区内禁止 I/O / printk / 解析 / 分配。panic 旁路豁免（见 §四.5） | `kcirclebufflogMgr.h` |
 | r8169 TX | `tx.ring_lock` 独立；与 `tx_entry[].waitq.lock` **不嵌套**（ISR 锁内只收索引，出锁后才 pop/flush） | `r8169_kernel_tx.cpp` 头注释 |
@@ -212,9 +212,9 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 > ktime 的每核 `per_cpu_timer_base::q`（deadline 红黑树）同样是**无锁**结构：
 > 只由属主核在 `cli` / 时钟 ISR（IF=0）里读写，不存在跨核直写；跨核摘除只经
 > `timer_cancel_sync`（returnable IPI 由属主核执行）。因此它不占锁序层级，
-> 但**不得在持 `task_lock` 时调用 `timer_cancel_sync`**（见 §3.3）；调用点用
-> `enable_interrupt_guard` 提供 IF=1 的等待窗口（`int 227` 入口 IF=0，
-> returnable IPI 硬要求 IF=1，同 TLB shootdown 范式）。
+> 但**不得在持 `task_lock` 时调用 `timer_cancel_sync`**（见 §3.3）；调用点必须
+> 已在 IF=1 的 priv shadow（任务 priv_stack）上——`int 227` 直通的每核 TSS 栈
+> 一旦被抢占，内核帧 rsp 不在 priv_stack，会触发 `kthread_common_save` OOR。
 
 | 锁实体 | 类型 | 保护对象 | 归属 | 锁序层 | 状态 |
 |--------|------|----------|------|--------|------|

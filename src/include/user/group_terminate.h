@@ -11,21 +11,20 @@
 
 #include <stdint.h>
 
+#include "Scheduler/pending_signal.h"   // SIGNAL_TERMINATE（位图唯一定义）
+
 struct task;
 struct process;
 struct termination_record_t;
-
-/* pending 位图位：v1 只开 terminate。 */
-enum : uint32_t {
-    SIGNAL_TERMINATE = 1u << 0,
-};
 
 /* 「组终止」内部伪信号号（Linux 未占用 65）；兄弟线程 per-thread 码 = 128+65。 */
 constexpr uint64_t TERMINATE_CODE = 65;
 
 /* L1 发送：置 pending；target 阻塞在 hres 睡眠上时顺手摘 deadline 节点唤醒。
  * 写者在 target->task_lock 内置位；唤醒在锁外做（timer_cancel_sync 会跨核
- * IPI 等待，不得持 task_lock）。 */
+ * IPI 等待，不得持 task_lock）。
+ * 调用前提：IF=1 且运行在任务 priv_stack（priv shadow / kthread 上下文）。
+ * 禁止在 int-227 直通栈（每核 TSS.rsp0）上调用。 */
 bool send_pending(task* target, uint8_t kind, uint64_t status);
 
 /* 共享核心（noreturn）：权威锁进程终止码 → 快照线程 → 向兄弟发 pending →

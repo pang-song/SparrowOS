@@ -44,9 +44,12 @@ extern "C" char user_syscall_shadow_entry;      // priv shadow 落地 stub（asm
  * 调用**（属主核的时钟 ISR 回调 sched_timer_wake_task 也要取 task_lock，会
  * 互等）。故本函数只在 send_pending 释放 task_lock 之后进入。
  *
- * IF：int 227 入口 IF=0，而 returnable_ipi_send 硬性要求等待段 IF=1（否则与
- * 对端互等）。这里照 TLB shootdown 的既有范式用 enable_interrupt_guard 强制
- * 开中断、出作用域按原状还原；前提是本处不持任何 IF=0 自旋锁（已满足）。
+ * IF / 栈前提：本函数要求 **IF=1 且运行在任务自己的 priv_stack 上**
+ * （priv shadow / kthread 上下文）。绝不能在 int-227 直通栈（每核 TSS.rsp0）
+ * 上开中断调用：那里被抢占时保存的内核帧 rsp 不在 priv_stack，会触发
+ * kthread_common_save OOR（2026-12-10 TCG 间歇性 panic 的根因）。
+ * 因此 timer_cancel_sync 的 IF=1 断言保持开启，让违规调用当场炸而不是毁栈；
+ * exit_group 已改为落 priv shadow 后再广播。
  */
 static void wake_hres_sleeper(task* w)
 {
@@ -54,11 +57,8 @@ static void wake_hres_sleeper(task* w)
      * already_fired = 已到期（回调已把它 set_ready，或别的路径已唤醒）→ 无需动作；
      * failed        = 无法确认（IPI 超时，节点原样保留）→ 等它自然到点，
      *                 不在这里赌一把。 */
-    {
-        enable_interrupt_guard irq;
-        if (ktime::timer_cancel_sync(w->timer_node) != ktime::cancel_result::cancelled)
-            return;
-    }
+    if (ktime::timer_cancel_sync(w->timer_node) != ktime::cancel_result::cancelled)
+        return;
 
     bool enqueue = false;
     {
@@ -191,6 +191,15 @@ void user_prepare_group_terminate_redirect(task* t)
         const uint64_t st = t->pending_status;
         t->pending_signals &= ~SIGNAL_TERMINATE;
         user_thread_exit(t, p, st);
+    }
+
+    /* exit_group 自发起（do_exit_group 落影子前登记）：礼貌组终止。 */
+    if (t->self_exit_pending) {
+        t->self_exit_pending = false;
+        const uint64_t st = t->self_exit_status;
+        do_group_terminate(t, p, st, (uint8_t)termination_kind_t::exited,
+                           /*rec=*/nullptr,
+                           /*sibling_status=*/128ull + TERMINATE_CODE);
     }
 
     /* fault 发起者：按现场发起组终止。 */

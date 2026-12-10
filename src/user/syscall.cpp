@@ -1034,15 +1034,27 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
 /* exit_group — nr=231 / class=2：组终止（同组所有线程一起死）。
  *
  * 与 ring3 致命 fault 共用 do_group_terminate（见 user/group_terminate.h 与
- * user_terminate_signal_draft.md §7）：权威钉死进程码 = caller status、
- * kind=exited，向兄弟发 terminate pending，自己线程级结算。 */
+ * user_terminate_signal_draft.md §7），但**不在 int-227 直通栈上广播**：
+ * 本入口运行在每核 TSS.rsp0 共享栈、IF=0；广播要跨核摘兄弟的 deadline 节点
+ * （returnable IPI 要求 IF=1），而一旦在此栈上开中断被抢占，保存现场会因
+ * rsp 不在任务 priv_stack 而触发 kthread_common_save OOR（2026-12-10 TCG
+ * 间歇性 panic 的根因）。
+ *
+ * 因此这里只做「登记自发起状态 + 落 priv shadow」：与 fault 同一条跳板，
+ * 由 group_terminate_main 在 priv_stack（IF=1、可安全抢占）上发起广播。 */
 [[noreturn]] void do_exit_group(task* t, process* p, x64_standard_context_v2* frame,
                                 uint64_t status)
 {
     (void)frame;
-    do_group_terminate(t, p, status, (uint8_t)termination_kind_t::exited,
-                       /*rec=*/nullptr,
-                       /*sibling_status=*/128ull + TERMINATE_CODE);
+    (void)p;
+    t->self_exit_status  = status;
+    t->self_exit_pending = true;
+
+    user_prepare_group_terminate_redirect(t);
+    t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
+
+    panic_v2(frame, "exit_group shadow atomic_load returned (status=%llu)",
+             (unsigned long long)status);
 }
 
 /* 兼容包装：旧调用点仍写 do_exit，语义 = 线程退出。 */

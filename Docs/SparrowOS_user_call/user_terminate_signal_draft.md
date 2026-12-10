@@ -140,6 +140,14 @@ send_pending(target, kind, status):
 `cancelled` 才由发送层唤醒，`already_fired` 交给到点回调，`failed` 不赌。
 futex 尚未实现，`block_if_equal` 等队列等待不做取消，仍按 §7.5 边界处理。
 
+**栈前提（2026-12-10 踩坑后写死）：** 该唤醒只能在 **priv shadow**（IF=1、
+任务自己的 `priv_stack`）上执行。`int 227` 直通路径跑在每核 `TSS.rsp0` 共享栈、
+IF=0；若在那里开中断被抢占，保存的内核帧 rsp 不在 `priv_stack`，会被
+`kthread_common_save` 判 OOR 并 panic。因此 `exit_group` 也改为「先落 priv
+shadow（与 fault 同一条跳板），再由 `group_terminate_main` 广播」，
+`do_group_terminate` 不再从 syscall 直通栈调用。`timer_cancel_sync` 的 IF=1
+断言保持开启，用于把未来的违规调用当场炸出来。
+
 ### 3.3 存储位置：统一存 `task`，不按 class 分两套（方案 A，已定 2026-12-10）
 
 pending 位图有两种放法，本稿选 **A**、否 **B**：
