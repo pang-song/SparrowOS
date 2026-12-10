@@ -378,7 +378,7 @@ struct rx_event {
 struct rx_delivery {
     rx_event ring[64];
     volatile uint64_t publish_seq;
-    Ktemplats::locked_list<task*> waitq;
+    task_wait_queue waitq;
 };
 ```
 
@@ -440,7 +440,7 @@ for (;;) {
 struct tx_entry {
     volatile uint64_t block_token;   // FREE / BUSY（等待谓词字）
     tx_cookie*        owner;         // 在飞时指向调用方 cookie
-    Ktemplats::locked_list<task*> waitq;  // 本条描述符专用队列
+    task_wait_queue waitq;  // 本条描述符专用队列
 };
 
 struct tx_ring_state {
@@ -968,9 +968,9 @@ handler 的 `out`，进 kshell_log；不跨线程。
 |---|---|---|---|
 | `r8169_intr_mask_lock` | spinlock | shadow + `IntrMask` RMW | 独立；不与 waitq/token/log 嵌套 |
 | `tx_channel::ring_lock` | spinlock | `cur/dirty/描述符/token/free_bufs` | 独立；出锁后才 block |
-| `tx_channel::waitq.lock` | `locked_list` | TX 等待者 | 调度链：`locked_list > task_lock > sched_lock` |
-| `rx_waitq.lock` | `locked_list` | rx_worker 等待者 | 同上 |
-| `l2.waitq.lock` | `locked_list` | RX subscriber 等待者 | 同上 |
+| `tx_channel::waitq.lock` | `task_wait_queue` | TX 等待者 | 调度链：`task_wait_queue::lock > task_lock > sched_lock` |
+| `rx_waitq.lock` | `task_wait_queue` | rx_worker 等待者 | 同上 |
+| `l2.waitq.lock` | `task_wait_queue` | RX subscriber 等待者 | 同上 |
 | `l2.ring` | **无锁**（单生产者 + 槽 stamp） | 事件槽 / `published` | 不参与锁序；生产者在 release 后才唤醒 |
 | `rx_text_ring[i]` | **无锁**（SPSC） | 文本行 / `head-tail` | 不参与锁序；生产者在 release 后才可见 |
 | `board.log_lock` | spinlock | 日志环 | 最低；不得在其它 r8169 锁内获取 |
@@ -1137,7 +1137,7 @@ kernel 的复位、PHY、环启动顺序永远是同一份。
 
 ```sh
 # ① 共享核心不得 include 世界头
-grep -RInE '#include .*(Scheduler/|Interrupt_system/|util/lock\.h|locked_list|bq_system|ktime\.h|printk\.h|FreePagesAllocator|Kspace_|shell/|r8169/kernel/)' \
+grep -RInE '#include .*(Scheduler/|Interrupt_system/|util/lock\.h|task_wait_queue|bq_system|ktime\.h|printk\.h|FreePagesAllocator|Kspace_|shell/|r8169/kernel/)' \
      src/arch/x86_64/core_hardwares/r8169/*.cpp \
      src/include/arch/x86_64/core_hardwares/r8169/*.h && fail
 

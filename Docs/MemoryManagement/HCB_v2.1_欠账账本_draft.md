@@ -111,14 +111,15 @@
 
 ### D10 · 等待队列节点在 ISR 里走堆，而堆锁不关中断
 
-- **现状**：`Ktemplats::list_doubly<task*>` 的节点是 `new node()`；
-  `tx_reap_isr → bq_pop_all → free_node → delete → kfree`。
-  而 `kfree` 用 `spintrylock_spin_guard`（`lock()` 只自旋、**不动 IF**），
-  `kalloc` 用 `spintrylock_try_guard`（同样不关中断），二者共用 `hcb_lock`。
-- **影响**：同核「持锁（IF=1）→ 中断 → ISR 里同堆 kfree」会自旋等自己、
+- **现状（2026-12-10 已消除）**：ready 队列与等待队列都已改侵入式，`bq_pop_all`
+  只摘链、`sched()` 的 ready 出入队只做指针赋值，ISR 内不再有 `new/delete`，
+  `hcb_lock` 不再是中断内锁链的一环。
+  （历史形态：`Ktemplats::list_doubly<task*>` 的节点是 `new node()`；
+  `tx_reap_isr → bq_pop_all → free_node → delete → kfree`，而 `kfree`/`kalloc`
+  用不关中断的 spin guard 共用 `hcb_lock`。）
+- **影响（历史）**：同核「持锁（IF=1）→ 中断 → ISR 里同堆 kfree」会自旋等自己、
   IF=0 永不返回；异核则完全依赖这把锁本身正确。
-- **判据**：中断上下文禁止堆分配/释放（改用预分配/侵入式结构），
-  或在 `kpool` 入口加 `if (in_interrupt()) panic` 的调试断言。
+- **判据**：中断上下文禁止堆分配/释放（已通过侵入式改造达成）。
   本条与 `Docs/LockDiscipline.md` 联动，改锁必须同步。
 - **备注**：这是**纪律债**，不是本次 #GP 的成因（成因是 P1）。
 

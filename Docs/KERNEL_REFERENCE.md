@@ -177,7 +177,7 @@ kernel/
 | 目录 | 内容 |
 |------|------|
 | `include/debug/` | `kptrace.h`（内核符号表：地址→符号二分；RBP 栈回溯已于 2026-12-06 拆除，现场取证走 `Tools/postmortem`）、`wraith_probe.h`（首次爆机取证探针） |
-| `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard，锁纪律见 `Docs/LockDiscipline.md`）、`locked_list.h`（`list_doubly` + 自旋锁的组合体，指针版 `block_if_equal` 的 arg0；锁相关组合体**不进** `Ktemplats.h`，保住纯容器库的原子性）——叶子（无跨模块依赖） |
+| `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard，锁纪律见 `Docs/LockDiscipline.md`）——叶子（无跨模块依赖）；等待队列（侵入式 `task_wait_queue`）已上移到 `Scheduler/wait_queue.h`，util 不再依赖 task |
 | `include/console/` | `textConsole.h` GOP 文本控制台 |
 | `include/firmware/` | ACPI 表解析（APIC/MCFG/XSDT）、`gSTResloveAPIs.h`、UEFI RT 服务 |
 | `include/boot/` | 启动期资产表、boot 配置、执行环境准备、shutdown |

@@ -112,7 +112,7 @@ struct out_ring {
     uint64_t space_gen;                // 空间代际，唤醒 token（§6）
 
     spinlock_t lock;                   // 保护 head/tail/descs/数据；IF=0 临界区
-    Ktemplats::locked_list<task*>* waiters;  // 环满时阻塞的生产者
+    task_wait_queue* waiters;  // 环满时阻塞的生产者
 
     // 观测
     uint64_t stat_writes;              // write 次数（按 desc 计）
@@ -158,7 +158,7 @@ struct process {
 
 ### 3.3 构造纪律（`out_ring` 不是平凡类型）
 
-`out_ring` 内嵌 `spinlock_t` / `locked_list<task*>`，**不是**可清零即用的 POD：
+`out_ring` 内嵌 `spinlock_t` / `task_wait_queue`，**不是**可清零即用的 POD：
 
 - 环对象若来自 FPA 原始页，必须 placement `new (p) out_ring()`，不得
   `ksetmem_8` 后当已构造对象使用（宪法 §3.4.1，`-Werror=class-memaccess`）；
@@ -486,7 +486,7 @@ reap pid=3 out_pinned=4194304 (kernel_pinned, not anon)
 | R2 | 进程退出丢输出（printf 后立刻 exit） | §5.2 环留 PCB；§7.3 收尸前 drain |
 | R3 | 没有消费者时 `write` 永久阻塞 | §7.4 单进程前提：只有 `uexec` 启动进程，uexec 必然在消费 |
 | R4 | 持 ring 锁睡觉 | §6.2；入队前释放环锁 |
-| R5 | 唤醒丢事件（判谓词与入队不在同一锁） | §6.2；复用 `block_if_equal` 的 `locked_list` 纪律 |
+| R5 | 唤醒丢事件（判谓词与入队不在同一锁） | §6.2；复用 `block_if_equal` 的 `task_wait_queue` 纪律 |
 | R6 | 两环共用一把锁/一个消费者导致互相拖累 | §3 两环独立 `lock`；§7.2 分别 drain |
 | R7 | 消费者未及时 drain 导致写者阻塞 | §7.3 每轮轮询都 drain；`timeout_us` 给测试兜底 |
 | R8 | 时间戳用裸 TSC，TCG 多核乱跳 | 用 `ktime::get_microsecond_stamp()` |
@@ -552,7 +552,7 @@ TCG 必过（纯内存 + 阻塞调度，与硬件无关）；KVM 顺带。多进
   - `src/scheduler/kthread_interfaces.cpp`（`block_if_equal` / `kthread_sleep_hres`）
   - `src/include/log/exec_log_slice.h`（消费输出承载）
   - `src/include/ktime.h`（时间戳入口）
-  - `src/include/util/locked_list.h`（等待队列纪律）
+  - `src/include/Scheduler/wait_queue.h`（等待队列纪律）
   - `src/include/memory/memory_base.h`（`page_state_t::kernel_pinned`）
   - `src/include/memory/FreePagesAllocator.h`（2 MiB exact 预分配、pinned 记账）
 
@@ -656,7 +656,7 @@ TCG 必过（纯内存 + 阻塞调度，与硬件无关）；KVM 顺带。多进
 2. `Docs/Sched/priv_stack_layout.md` 的栈布局与 guard page 已实现并自检。
 
 本里程碑内容：
-- `out_ring` 增加 `waiters`（`locked_list<task*>`）与 `space_gen` 唤醒 token；
+- `out_ring` 增加 `waiters`（`task_wait_queue`）与 `space_gen` 唤醒 token；
 - 写者环满：`block_if_equal(waiters, &space_gen, token, wait_other)`，
   判谓词与入队必须在 `q->lock` 同一临界区；**不得持 `ring->lock` 睡觉**；
 - 消费者 `tail++` 后 `space_gen++` → `bq_pop_all` → 出锁 `bq_flush_pending`；

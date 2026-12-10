@@ -196,7 +196,7 @@ user_syscall_shadow_entry:
 
 ### 8.1 M3.2（2026-12-10）：环满阻塞
 
-- `out_ring` 内嵌 `Ktemplats::locked_list<task*> waiters`；`space_gen`
+- `out_ring` 内嵌 `task_wait_queue waiters`；`space_gen`
   作为唤醒 token。
 - 写者：环满且 `written==0` → 读 token、`stat_blocks++`、**释放 ring 锁**，
   再 `block_if_equal(&waiters, &space_gen, token, wait_io)`；醒来重试。

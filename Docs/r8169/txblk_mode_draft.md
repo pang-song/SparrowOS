@@ -244,7 +244,7 @@ struct txblk_slot {
     uint32_t          len;
     uint32_t          flags;
     uint32_t          reaped_by;     // 0=未收 1=ISR 2=兜底（诊断位）
-    Ktemplats::locked_list<task*> waitq;   // 本槽等待者
+    task_wait_queue waitq;   // 本槽等待者
 };
 ```
 
@@ -492,7 +492,7 @@ struct txblk_stats {
 | 锁实体 | 类型 | 保护对象 | 锁序 |
 |---|---|---|---|
 | `txblk.ring_lock` | spinlock | 描述符写入 + `cur/dirty` + `slot[].block_token/done/owner` | r8169 内层；**与 `slot[].waitq.lock` 不嵌套**（锁内只收索引，出锁 pop/flush） |
-| `txblk.slot[256].waitq.lock` | `locked_list` | 每槽等待者 | 调度链：`locked_list > task_lock > sched_lock` |
+| `txblk.slot[256].waitq.lock` | `task_wait_queue` | 每槽等待者 | 调度链：`task_wait_queue::lock > task_lock > sched_lock` |
 | `txblk` 计数器 / `reaped_by` / 三环 | **无锁**（原子自增 / 各单写者） | 统计与事件环 | 不参与锁序 |
 
 硬规则：锁内不睡眠、不 MMIO、不 `bq_flush_pending`、不 printk、不分配；

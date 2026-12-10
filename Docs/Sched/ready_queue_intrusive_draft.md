@@ -84,7 +84,7 @@ using task_ready_list_t = Ktemplats::ListIntrusive<task, task_ready_hooks>;
 
 ## 6. 锁纪律
 
-锁序不变（`sched_lock` 仍保护 `ready_queue`；`locked_list::lock > task_lock >
+锁序不变（`sched_lock` 仍保护 `ready_queue`；`task_wait_queue::lock > task_lock >
 sched_lock`）。本笔**不新增、不换、不移动任何锁**，`Docs/LockDiscipline.md`
 无需改动。
 
@@ -92,8 +92,8 @@ sched_lock`）。本笔**不新增、不换、不移动任何锁**，`Docs/LockD
 
 - 不碰 `Ktemplats::locked_list` / `bq_system` / `sleep_sync` / `out_ring` /
   `i8042` / NVMe surface 的等待队列；
-- 不删 `list_doubly` 的 `prepare_node` 系列 API（已无调用点，留作后续纯清理，
-  避免本笔混「换容器」与「删库 API」）。
+- `list_doubly` 的 `prepare_node` 系列 API 已在本跳之后的「历史清理」一笔删除
+  （本跳当时留作后续纯清理，避免混「换容器」与「删库 API」）。
 
 ## 8. 验收
 

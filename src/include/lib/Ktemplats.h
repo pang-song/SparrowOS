@@ -97,46 +97,6 @@ public:
         clear();
     }
 
-    /* ── 预分配节点（[FIX-H1 / 方案 C]）────────────────────────────────────
-     * 把「分配节点」与「链接节点」拆成两步，供必须把分配挪出受限上下文
-     * （例：调度交接的静态提交栈，只有 2 KB，栈上跑分配器会踩穿 iret 帧）
-     * 的调用点使用：
-     *     n = prepare_node(val);          // 分配并构造 value（走 allocate_node 钩子）
-     *     prepared_set_value(n, …);       // 需要时重设待链接值（不入队）
-     *     link_prepared_back(n);          // 只做尾部链接 + ++m_size，零分配
-     *     discard_prepared(n);            // 释放「未链接」节点（调用点必须已回到
-     *                                     // 可以正常分配的上下文）
-     * 不变量：node_handle 同一时刻只属于「未链接」或「已链接」之一；
-     *         link 成功后句柄归链表所有，调用方不得再持有/重复 link。
-     * 既有 push / pop 系列语义不变（仍各自完成分配/释放）。 */
-    using node_handle = node;
-
-    node_handle* prepare_node(const T& val) {
-        return allocate_node(val);
-    }
-
-    /* 仅覆盖 value；T 需可拷贝赋值（本项目实际用途为 task* 等指针）。 */
-    void prepared_set_value(node_handle* n, const T& val) {
-        if (n) n->value = val;
-    }
-
-    bool link_prepared_back(node_handle* n) {
-        if (!n) return false;
-        n->prev = m_tail;
-        n->next = nullptr;
-        if (m_tail)
-            m_tail->next = n;
-        else
-            m_head = n;
-        m_tail = n;
-        ++m_size;
-        return true;
-    }
-
-    void discard_prepared(node_handle* n) {
-        if (n) deallocate_node(n);
-    }
-
     size_t size() const {
         return m_size;
     }

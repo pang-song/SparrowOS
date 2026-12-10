@@ -9,7 +9,7 @@
 > `bq_id_t` / `bq_alloc` / `bq_free` / `block_queue`（`qlock` / `pop_timeouts` /
 > `enable_queue` …）/ `block_if_equal_byqid`（调用号 6）/ `bq_timeout_sweeper`。
 >
-> 现行原语是 `block_if_equal`（调用号 7）：arg0 = `Ktemplats::locked_list<task*>*`，
+> 现行原语是 `block_if_equal`（调用号 7）：arg0 = `task_wait_queue*`（2026-12-10 改侵入式），
 > 第 4 参 `wait_type`，**无超时兜底**；只保留 `bq_pop_all` / `bq_flush_pending` 两段式。
 > 现行契约看 `Docs/Sched/block_if_equal_pointer_draft.md` 与 `Docs/LockDiscipline.md`。
 >

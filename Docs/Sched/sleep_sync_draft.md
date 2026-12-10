@@ -12,7 +12,7 @@
 IRQ / IF=0 临界区仍只能用 `util/lock.h` 的 spinlock。
 
 与 2026-11-06 句柄系统退役同一条纪律：**等待谓词与等待队列必须同属一个结构、
-共用同一把锁**。每个原语自己持有 `Ktemplats::locked_list<task*>`，状态字段就在
+共用同一把锁**。每个原语自己持有 `task_wait_queue`，状态字段就在
 旁边，`block_if_equal_tagged` 在同一个 `q.lock` 临界区内完成「判谓词 + set_blocked
 + 入队」。
 

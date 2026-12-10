@@ -9,11 +9,11 @@
 ## 一、结论（当前最新）
 
 1. `block_if_equal` 的 arg0 从 `bq_id_t`（进全局容器查表）改成**等待队列本体指针**
-   `Ktemplats::locked_list<task*>*`。热路径不再吃 `container_lock` 读锁 + `rb_map::find`，
+   `task_wait_queue*`（2026-12-10 起节点内嵌 `task::wait_node`、零分配）。热路径不再吃 `container_lock` 读锁 + `rb_map::find`，
    顺带消灭两个既有坑：`bq_alloc` 失败返回 0 与「0 是合法 id」的哨兵冲突、
    `q==nullptr` 后仍无条件 `*q` 的空指针解引用。
 2. `Ktemplats.h` 保持**纯容器库的原子性**（设计方 2026-11-06 明确否决把锁掺进去）：
-   带锁组合体单独成头 `src/include/util/locked_list.h`（与 `lock.h` 同层）。
+   带锁组合体单独成头 `src/include/Scheduler/wait_queue.h`（util 层只留纯锁/容器，不依赖 task）。
 3. 新增第 4 参 `wait_type`（`task::event_type_t`，走 rcx）。汇编零改动：
    `KTREAD_CALL_TEMPLATE` 只置 `rax=调用号` 后 `int 226`，参数寄存器原样进帧；
    `vec_demux_common` 的 15 GPR 存帧序与 `x64_standard_context_v2` 布局一致。
@@ -27,11 +27,11 @@
    等待队列），谓词与守护锁不再跨结构借锁（今天是「SQ 的数据用 CQ 的锁护」）。
    **后续（2026-11-25）**：NVMe 再下放到「每 cid 一个 `task*` 单槽」，
    `sq_complex_t::wait_queue` 已不存在，见 `Docs/Drivers/NVMe/per_cid_waiter_draft.md`。
-   本节其余内容仍描述 i8042 / r8169 在用的 `locked_list` 指针版。
+   本节其余内容仍描述 i8042 在用的 `task_wait_queue` 指针版。
 6. 句柄系统整体退役（已完成，2026-11-06 第 4 跳）：`container` / `container_lock` /
    `bq_id_t` / `bq_alloc` / `bq_free` / `next_will_alloc_qid` / `block_queue` 全部删除，
    连 `block_if_equal_byqid`（调用号 6）与 `bq_timeout_sweeper` 一起走。
-   现存只剩：`locked_list<task*>` + `block_if_equal`（调用号 7）+
+   现存只剩：`task_wait_queue` + `block_if_equal`（调用号 7）+
    `bq_pop_all` / `bq_flush_pending` 两段式。
 
 ## 二、不变量（后续每一跳都必须守住）

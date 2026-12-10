@@ -133,7 +133,7 @@ for (uint32_t i = 0; i < n; ++i)
   **"明确不支持 CPU 热插拔"写进 struct 头注**，否则后人会以为是漏了释放；
 - `n` 沿用 `sched_handoff_init()` 的 fail-fast：`n==0 || n>MAX_PROCESSORS_COUNT → MAX`，
   `n > 64 → init_fatal::halt`（affinity u64 掩码限制，`per_processor_scheduler.cpp:238-239`）；
-- `per_processor_scheduler` 含 `spinlock_cpp_t` / `task idle` / `list_doubly`（非平凡）
+- `per_processor_scheduler` 含 `spinlock_cpp_t` / `task idle` / `ready_queue`（`ListIntrusive`，非平凡）
   ⇒ **必须 placement new**，禁止只 memset（宪法 §3.4.1）。
 
 ---

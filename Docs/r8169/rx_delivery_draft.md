@@ -110,7 +110,7 @@ RX 的"等"只发生在**消费者**（kshell 以太网前端、未来的协议�
 struct tx_entry {
     volatile uint64_t block_token;   // FREE / BUSY
     tx_cookie*        owner;         // 在飞时指向调用方的 cookie
-    locked_list<task*> waitq;        // 本条描述符的专用队列
+    task_wait_queue waitq;        // 本条描述符的专用队列
 };
 
 struct tx_ring {
