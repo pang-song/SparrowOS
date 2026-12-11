@@ -206,9 +206,9 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 
 | WP | 内容 | 验收 |
 |---|---|---|
-| 8.1 | 冻结期（冷却，观察 TCG/KVM 回归） | 连续稳定 |
-| 8.2 | 删除旧 flat bitmap 路径与 `kpool_sweeper` | 构建、测试全绿 |
-| 8.3 | 文档 `_draft.md` → `_spec.md`（编译+测试+冷却） | 三关齐 |
+| 8.1 | 冻结期（冷却，观察 TCG/KVM 回归） | 回归门禁已过；冷却观察继续 |
+| 8.2 | 删除旧 flat bitmap 路径与 `kpool_sweeper` | ✅ `67db800` / `f26372d`，构建/测试全绿 |
+| 8.3 | 文档 `_draft.md` → `_spec.md`（编译+测试+冷却） | ⬜ 待冷却，不提前升 spec |
 
 ---
 
@@ -274,7 +274,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | M1 用户态整单元集成测试 | ✅ | `ea7326a`；`m1-full` 8 线程 × 1e6 = 8,000,000 op，`corruption=0 unexpected=0 oom=0`，`slab=0 / slab_alloc=0 / ext_live=0`；ASan/UBSan、TSan 零报告 |
 | M2 内核替换 | ⬜ | 待开工 |
 | M3 KVM 系统测试 | ✅ | `e1e284f`；8 vCPU KVM，`uthreads_avx2_stress` 30.3s，8 线程全 zombie exit=60，无 PANIC/#PF/#GP/#UD；2x 诊断第二轮 used 仅 +5120B（+2.7%），FPA 增量与 heap 容量一致 |
-| M4 辞旧 | ⬜ | 待开工 |
+| M4 辞旧 | ✅（代码） | `67db800` + `f26372d`；旧 HCB/bitmap/测试删除，`kpoolmemmgr_t` 收缩为 facade；M1/TCG/kshell-ci/KVM M3 复跑绿。**spec 升级待冷却** |
 
 代码位置：核心 `src/memory/kemalloc/`、头文件 `src/include/memory/kemalloc/`、
 宿主移植层与测试 `src/tests/kemalloc/`。
@@ -323,6 +323,17 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 6. **`alloc_fail_after_sweep` 正常路径为 0**：只有 OOM 兜底触发 sweep 后仍
    失败才计数；M3 需用注入/压力场景验证非零路径。
 
+### 7.3.1 M4 辞旧记录（2026-12-12）
+
+- 删除 `kpoolmemmgr_HCBv2.cpp`、`test_kpoolmemmgr/`、`kpool_bitmap_test.cpp`；
+  `src/memory/CMakeLists.txt` / `src/tests/Makefile` 同步。
+- `kpoolmemmgr_t` 收缩为 facade：`kalloc/kfree/realloc/clear` → kemalloc；
+  `multi_heap_enable` → `kemalloc::enable`；`get_usage` → kemalloc snapshot。
+- 复跑：M1 三档、内核 flags、`build_image.sh`、TCG `##KSH_READY##`、
+  kshell-ci TCG、KVM 8 核 M3 30s 全部绿。
+- `Docs/LockDiscipline.md` 删除 `hcb_lock` 行并修正页表锁序；旧 HCB 文档
+  保留为历史，不再作为现行实现依据。
+
 ### 7.4 M3 剩余风险
 
 - `mem_access_proxy_t` RBTree 目前只有「不崩 + anon cur=0 + 前后稳定」判据，
@@ -331,7 +342,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
   多轮增量，不是单轮绝对值（已在 M3 记录中按 2x 判）。
 - 2x 脚本出现 `out_records evicted=2`（输出环满被淘汰），不影响 status；若将来
   需要完整日志，需扩大环或降低输出频率。
-- M4（辞旧）尚未做：旧 flat bitmap 路径与旧 `kpool_sweeper` 仍在树里（未使用）。
+- M4 代码辞旧已完成（`67db800`/`f26372d`）；`_draft.md` → `_spec.md` 仍需冷却期。
 
 ---
 

@@ -398,8 +398,8 @@ tcache/cache_bin **无锁**（thread-local）。
   以及「#NM 懒分配在高压力下不再杀任务」的回归。
 
 **Phase 5 — 拆旧与清理**
-- flat bitmap 扫描路径退役：先留 TEST_MODE 对照基线，待 kemalloc 在
-  编译+测试+冷却后完全顶替其全部工作，再单独一笔删除（辞旧，见 §4.13）；
+- flat bitmap 扫描路径已删除（2026-12-12，M4）：旧 `kpoolmemmgr_HCBv2.cpp`、
+  HCB 测试与位图测试一并移除，`kpoolmemmgr_t` 收缩为 facade；
 - 文档：`_draft.md` → 数据齐后升 `_spec.md`（三关：编译+测试+冷却）。
 
 ### 4.3 锁模型定案（**IRQ-safe + 自旋锁，2026-12-11 设计方拍板**）
@@ -816,9 +816,9 @@ jemalloc `ehooks`）：
 等价物是线程终生固定的 id（槽位数 = 测试线程数），这样线程被抢占/迁移不会
 破坏无锁假设（细节见 WBS §1.2）。
 
-**新旧交替（辞旧条件）**：老 `kpoolmemmgr_HCBv2.cpp`（flat bitmap）保留为
-对照/回退，直到 kemalloc 在编译+测试+冷却后**完全顶替**老路径的全部工作，
-再单独一笔 commit 删除（Phase 5）。
+**新旧交替（已辞旧）**：老 `kpoolmemmgr_HCBv2.cpp`（flat bitmap）已于
+2026-12-12（M4）删除，`kpoolmemmgr_t` 只保留 facade；`_draft.md` → `_spec.md`
+仍需冷却期（编译+测试+冷却三关）。
 
 ---
 

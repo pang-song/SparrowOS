@@ -34,7 +34,7 @@ kernel/
     ├── memory/                 内存管理实现（含 arch/ 子目录）
     ├── panic/                  panic.elf 源码（main / panic_printk / backend_serial / panic.ld）
     ├── scheduler/              调度器实现
-    ├── tests/                  测试（含 assets/、kthreads/、shims/、test_kpoolmemmgr/）
+    ├── tests/                  测试（含 assets/、kthreads/、shims/、kemalloc/）
     ├── utils/                  工具实现（含 arch/ 子目录）
     ├── virtualzition_about/    虚拟化相关
     ├── KImage_Introspection.cpp
@@ -266,7 +266,7 @@ INIT_HEAP_SIZE = 2M
 src/tests/
 ├── CMakeLists.txt / Makefile     测试构建入口
 ├── kthreads/                     内核线程测试
-├── test_kpoolmemmgr/             内存池测试
+├── kemalloc/                     kemalloc 用户态单测 / M1 集成测试
 ├── shims/                        宿主侧桩（替代内核符号）
 ├── assets/                       测试资产（字体/环缓冲 dump 等）
 └── *.cpp                         单点测试：BCB 底座/juvenile、init_mem_pipeline、
