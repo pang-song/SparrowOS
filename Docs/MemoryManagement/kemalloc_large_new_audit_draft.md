@@ -46,6 +46,66 @@
 
 ---
 
+## 1.5 启动时序与自举阶梯（**最先读，本审计的第一约束**）
+
+> 2026-12-11 审核修正：前一版按「尺寸」排风险，**漏了时间维度**，导致把
+> `asset_table` 等**早于 FPA 就绪**的分配误标成「显式 FPA」——那会制造
+> **依赖环**。本节是修正，先于一切尺寸结论。
+
+### 1.5.1 真实启动顺序（已按代码核实）
+
+kernel.elf 从入口到 `multi_heap_enable` 之间，**所有 `new` 都落在
+`first_linekd_heap`（BSS 静态 2 MiB）**，因为此时 per-CPU 堆、size-class、
+FPA 直通都还没上线。逐阶段：
+
+| 阶段 | 起点（file:line） | 可用后端 | 本阶段发生的堆分配 |
+|---|---|---|---|
+| **L0 静态首堆** | `kpoolmemmgr_t::Init()` `exec_env_prepare.cpp:54` | **仅 `first_linekd_heap`（2 MiB BSS）** | `phymem_segments[]`(:73)、`asset_table::create+pour`(:82-84，含 `asset_table_entry[]`、`data≤64KB`、`name[]`)、`page_frame_state_mgr::adopt` 的 `interval_t[]`(:124→`page_frame_state_mgr.cpp:46`)、`FreePagesAllocator::Init` 的 `interval_desc_t[]`(`page_frame_state_mgr.cpp:313`) 与 `BCB_plan_entry[]`(`FreePagesAllocator.cpp:244`) |
+| **L1 物理页账本** | `page_frame_state_mgr::adopt` 返回后 `exec_env_prepare.cpp:124` | 账本 + `early_alloc`（裸物理页） | FPA 用 `early_alloc` 取 BCB 位图页 |
+| **L2 物理页分配器** | `FreePagesAllocator::Init` 返回后 `mem_init.cpp:360` | FPA | —— |
+| **L3 完整 kemalloc** | `multi_heap_enable` 返回后 `mem_init.cpp:366` | size-class slab + per-CPU + FPA 直通 | 运行期一切 |
+
+**关键事实**：
+- L0 覆盖了**整个自举前半程**；此窗口内所有堆分配**共享同一个 2 MiB 预算**。
+- `phymem_segments[]`(:73) 与 `asset_table` 的 `pour`(:83) 发生在
+  `page_frame_state_mgr::adopt`(:124) **之前** → 它们**连 L1 `early_alloc` 都不能用**，只有 L0。
+- FPA 自身的元数据 `new`（`interval_desc_t[]` / `BCB_plan_entry[]`）发生在
+  `FreePagesAllocator::Init` 内部、`multi_heap_enable` 之前 → 也在 **L0**。
+
+### 1.5.2 若 kemalloc 早早把 >8K 直通 FPA，会出现的依赖环
+
+| 环 | 触发链 | 后果 |
+|---|---|---|
+| **A（FPA 自举环）** | `FreePagesAllocator::Init` → `new interval_desc_t[]`/`new BCB_plan_entry[]`（>8K）→ kemalloc 大对象直通 → `FPA::alloc`（此时 BCBS/锁**正在构造中**） | 递归/未定义 |
+| **B（资产 pour）** | `asset_table::pour` 的 `new uint8_t[dsz]`（≤64 KB，L0，**早于 adopt**）→ 大对象直通 → FPA 未初始化 | 无后端 → boot 停 |
+| **C（账本收养）** | `page_frame_state_mgr::adopt` 的 `new interval_t[]`（L0，早于 FPA）→ 同上 | 同上 |
+| **D（段表拷贝）** | `exec_env_prepare.cpp:73` `new phymem_segment[]`（L0，早于 adopt）→ 同上 | 同上（量小但同理） |
+
+结论：**「>8K 一律走 FPA」在 L0/L1 阶段根本不成立**——那时没有 FPA。
+kemalloc 的 FPA 直通只能在 **L3（`multi_heap_enable` 之后）** 才允许生效。
+
+### 1.5.3 由此得出的硬规则（先于任何大分配清理）
+
+1. **阶段 < L2 的任何分配，禁止走 kemalloc→FPA 直通**。kalloc 必须有
+   「当前自举阶段」判定：L0/L1 下 >8K 请求一律 **fail-closed**（boot_halt /
+   返回 KURD），而不是转 FPA。
+2. **FPA 自己的初始化元数据不碰 kemalloc**：`interval_desc_t[]` /
+   `BCB_plan_entry[]` 改用 **L1 `early_alloc` 直接取页**（与它取 BCB 位图页
+   同一路径），从根上掐断环 A。
+3. **`asset_table` 的大数据（L0、且早于 adopt）不能指望 FPA**。可选方向：
+   - (a) 保证全部资产 payload 总量 ≤ L0 预算（2 MiB，需实测）；
+   - (b) 把 `adopt` 提前到 `pour` 之前（重排启动顺序，需评估）；
+   - (c) **不再深拷贝大资产**：继承包里的大 blob 本就已在内存，改「保留
+     其物理页 + 注册物理描述符」，不走堆拷贝（推荐方向，顺带绕开预算）；
+   - (d) 给 L0 增大静态保留区（改 BSS 首堆尺寸）。
+4. **现实脆弱点先记下**：L0 只有 2 MiB，而单个资产 `data ≤64 KB`；几个大资产
+   就能顶爆 L0 预算 → 今天的启动链**本就脆弱**，新方案不得加重，最好借
+   (c) 一并缓解。
+
+> 这条「自举阶梯契约」应作为大分配清理的 **P0 前置 WP** 最先落地（见 §8）。
+
+---
+
 ## 2. 判定方法
 
 ```sh
@@ -66,22 +126,25 @@ grep -rn 'kalloc\s*(' src --include=*.cpp
 
 ---
 
-## 3. kernel.elf — 确认或很可能 >8K（按风险排序）
+## 3. kernel.elf — 确认或很可能 >8K（按尺寸风险排序）
+
+> **尺寸风险 ≠ 处置相同**：每行的「时机」列给出了启动阶段，处置必须结合
+> §1.5 的自举阶梯（L0/L1 阶段不能走 FPA）。
 
 > 这几个是「几乎必然」或「很容易」超过 8K 的点，是清理重点。
 
 | # | 位置 | 表达式 | 尺寸推算 | 时机 | 建议 |
 |---|---|---|---|---|---|
 | 1 | `src/utils/shell_screen.cpp:159` | `cell_matrix = new cell_t[n]` | `cell_t`=12 B；`n = cell_width×cell_height`。1920×1080、字体高 16 → `240×67≈16080` 格 ×12B ≈ **188 KB** | 运行期（kshell/panic 屏） | **必须处理**。显式 FPA 物理连续页；或改为静态上限/分段。panic 屏另有 `SHELL_SCREEN_CELL_BYTES_RESERVED` 预估，见第 7 节 |
-| 2 | `src/arch/x86_64/boot/asset_table.cpp:144` | `new uint8_t[dsz]` | `dsz ≤ 0xFFFF`（**≤64 KB**，见 `:132`） | boot（资产 pour） | 字体/logo 类资产必超 8K。显式 FPA 或单独大块区 |
+| 2 | `src/arch/x86_64/boot/asset_table.cpp:144` | `new uint8_t[dsz]` | `dsz ≤ 0xFFFF`（**≤64 KB**，见 `:132`） | **L0**（资产 pour，早于 adopt/FPA） | 字体/logo 类资产必超 8K。**不能走 FPA**（FPA 未就绪，见 §1.5 环 B）；走 §1.5.3 (c) 保留物理页不深拷贝，或保证 L0 预算 |
 | 3 | `src/arch/x86_64/core_hardwares/NVMe/NVMe_init_and_shutdown.cpp:551` | `new prp_root_t[slots]()` | `prp_root_t`=32 B；`slots = sq_count × 64`。sq_count=8 → 512×32 = **16 KB** | NVMe init | 显式 FPA（物理连续，本就要） |
 | 4 | `src/block/kblk_gendisk_split.cpp:66` | `new piece[n]` | `piece`=16 B；`n = ceil(count/max_blocks)`。大 bio + 小 max → 可数千片 | 运行期 I/O | 显式 FPA，或复用 `b.single_` 之外的分片池 |
 | 5 | `src/utils/bitmap.cpp:118` | `new uint64_t[u64_count]` | `u64_count = ceil(bit_count/64)`，即 **bit_count/8 字节**。大位图（如 4G 页 = 512 MB bit 级不可行，但 MB 级位图很常见）→ 易 >8K | 运行期 | 视调用方；大位图显式 FPA |
 | 6 | `src/scheduler/sched_kshell_commands.cpp:131` | `new task_pool_snapshot_t[total]` | `task_pool_snapshot_t`=48 B；`total`=任务数。**>171 个任务 → >8K** | 运行期 kshell | 分块输出 / 显式 FPA / 限流 |
-| 7 | `src/memory/page_frame_state_mgr.cpp:46` | `new interval_t[free_segs_count]` | `interval_t`=32 B × 空闲段数（常几十~几百） | boot（收养） | 若段数多则 >8K；boot 期需可用大路径 |
-| 8 | `src/memory/page_frame_state_mgr.cpp:313` | `new interval_desc_t[intervals_count]` | `interval_desc_t`=24 B × 区间数 | boot（FPA 收养） | 同上 |
-| 9 | `src/memory/FreePagesAllocator.cpp:244` | `new BCB_plan_entry[plan_count]` | `BCB_plan_entry`=16 B × 候选块数 | **FPA Init 期间** | **自举敏感**：此刻 kemalloc 可能尚无大对象能力，必须保证 ≤8K 或走专用早期路径（见 §8 注） |
-| 10 | `src/arch/x86_64/boot/asset_table.cpp:105` | `new asset_table_entry[n]` | `asset_table_entry`=24 B × 资产条数。**>341 条 → >8K** | boot | 同上，视资产条数 |
+| 7 | `src/memory/page_frame_state_mgr.cpp:46` | `new interval_t[free_segs_count]` | `interval_t`=32 B × 空闲段数（常几十~几百） | **L0**（adopt，早于 FPA） | 若段数多则 >8K；**不能走 FPA**（见 §1.5 环 C）。用 L0 预算或 L1 `early_alloc` |
+| 8 | `src/memory/page_frame_state_mgr.cpp:313` | `new interval_desc_t[intervals_count]` | `interval_desc_t`=24 B × 区间数 | **L0**（FPA Init 内部） | 同上；属 FPA 自举元数据，改走 L1 `early_alloc`（见 §1.5.3 第 2 条） |
+| 9 | `src/memory/FreePagesAllocator.cpp:244` | `new BCB_plan_entry[plan_count]` | `BCB_plan_entry`=16 B × 候选块数 | **L0**（FPA Init 内部） | **自举环 A**：此处若 >8K 且直通 FPA，就在 FPA 构造中递归。必须 ≤8K 或改走 L1 `early_alloc` |
+| 10 | `src/arch/x86_64/boot/asset_table.cpp:105` | `new asset_table_entry[n]` | `asset_table_entry`=24 B × 资产条数。**>341 条 → >8K** | **L0**（早于 adopt/FPA） | 同 #2：不能走 FPA，见 §1.5 环 B |
 | 11 | `src/arch/x86_64/core_hardwares/NVMe/NVMe_init_and_shutdown.cpp:384` | `new NVMe_gendisk[nn]` | `sizeof(NVMe_gendisk)` 待核（含 `kblk::gendisk` 基类）× namespace 数 | NVMe init | 先核 `sizeof`；namespace 多则 >8K |
 
 ---
@@ -170,12 +233,18 @@ grep -rn 'kalloc\s*(' src --include=*.cpp
 
 ## 8. 清理建议（按处置方式归类）
 
-**A. 迁显式 FPA（调用方知道 size，天然适配 FPA free）**
+**P0（先于 A/B/C/D，独立 WP）：落地「自举阶梯契约」（§1.5.3）**
+- 给 kalloc 加阶段判定：L0/L1 下 >8K **fail-closed**，禁止转 FPA。
+- FPA 自身初始化元数据改走 L1 `early_alloc`，掐断环 A。
+- 这是所有「大分配迁移」的前置条件；不做它，A 类迁移会在启动链上撞环。
+
+**A. 迁显式 FPA（调用方知道 size，天然适配 FPA free）** —— **仅限 L2/L3 之后才发生的分配**
 - `shell_screen` 的 `cell_matrix`（最大项）
 - NVMe `prp_table`（本就要物理连续）
 - `kblk` 的 `piece[n]`
-- asset 的 `data` blob（≤64 KB）
 - 大位图
+> 注意：asset `data` blob 虽 ≤64 KB，但发生在 **L0、早于 adopt**，**不能**列入本类，
+> 见 §1.5 环 B 与 §1.5.3 (c)。
 
 **B. 分块 / 限流（避免单次大分配）**
 - `task_pool_snapshot_t[total]`：按批输出，或栈上小块 + 逐批
@@ -191,12 +260,10 @@ grep -rn 'kalloc\s*(' src --include=*.cpp
 - 第 4 节的 ncpu 级数组（≤64）
 
 **关键自举约束（务必先处理）**
-- `FreePagesAllocator::Init` 期间（`FreePagesAllocator.cpp:244` 等）自己也要
-  `new`——此时 kemalloc 的大对象薄直通**可能尚未就绪**（FPA 还没初始化完，
-  kemalloc 的页供给依赖 FPA）。所以 FPA Init 路径上的分配**不能依赖
-  kemalloc→FPA 直通**。清理时必须把这几个点钉死在 ≤8K，或给 FPA Init
-  单独的早期分配通道（例如直接用 `page_frame_state_mgr::early_alloc`
-  自取物理页，和现有 BCB 位图的做法一致）。
+- 详见 §1.5：`FreePagesAllocator::Init` 期间自己也要 `new`
+  （`FreePagesAllocator.cpp:244`、`page_frame_state_mgr.cpp:313`）——此时
+  kemalloc 的大对象薄直通**尚未就绪**（FPA 还没初始化完）。所以 FPA Init 路径上
+  的分配**不能依赖 kemalloc→FPA 直通**，必须改走 L1 `early_alloc` 或钉死 ≤8K。
 
 ---
 
