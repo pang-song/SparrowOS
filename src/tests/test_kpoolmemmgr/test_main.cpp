@@ -501,9 +501,8 @@ static void run_multi_heap_test() {
     }
     printf("  multi_heap_enable OK\n");
 
-    printf("  logical_processor_count=%lu, heap_area.start=0x%lx, muli_enabled=%d\n",
-           logical_processor_count, kpoolmemmgr_t::heap_area.start,
-           kpoolmemmgr_t::is_muli_heap_enabled);
+    printf("  logical_processor_count=%lu, muli_enabled=%d\n",
+           logical_processor_count, kpoolmemmgr_t::is_muli_heap_enabled);
 
     int nthreads = 4;
     pthread_t threads[4];

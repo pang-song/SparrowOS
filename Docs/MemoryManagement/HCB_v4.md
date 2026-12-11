@@ -200,7 +200,8 @@ uint32_t hotspot_end   = hotspot_start + (1 << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN
 ### kfree 核心策略
 
 1. **地址反查 HCB**：`find_hcb_by_address()` 先检查 first_linekd_heap，
-   再在 `heap_area` 范围内计算线性索引。
+   再用 pbase→idx 平索引表反查（2026-12-11 直映射化后不再靠 `heap_area` 的
+   VA 连续性算线性下标；见 `kpool_phyacc_directmap_draft.md` §3.3）。
 2. **单 HCB 锁定**：只锁定指针所属的那个 HCB，不碰全局结构。
 3. **不做回收**：HCB 全空后不触发 `offline()`，只标记时间戳
    （见 HCB空闲回收线程设计草案.txt）。

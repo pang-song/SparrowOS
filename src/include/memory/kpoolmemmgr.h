@@ -158,7 +158,7 @@ private:
         spintrylock_cpp_t hcb_lock;
 
         // ── 生命周期 ──
-        KURD_t online(uint32_t size, vaddr_t data_va, vaddr_t bitmap_va);
+        KURD_t online(uint32_t size);
         KURD_t offline();
         void   linktime_init();
 
@@ -191,6 +191,7 @@ private:
 
         vaddr_t   vbase_     = 0;
         phyaddr_t data_pbase = 0;
+        bool      owns_phys  = false;   // true = data/bitmap 物理页由本堆持有，offline 负责归还
         uint32_t  total_size_ = 0;
         uint32_t  total_bits_ = 0;     // total_size_ / BYTES_PER_BIT
 
@@ -237,8 +238,16 @@ public:
     static KURD_t alloc_heap(uint32_t idx);
     static KURD_t free_heap(uint32_t idx);
     static HCB_v2* find_hcb_by_address(void* ptr);
-    static kernel_vm_desc heap_area;
-    static kernel_vm_desc heap_area_bitmaps;
+
+    // ── pbase→idx 平索引表（§3.3）──
+    //   index = data_pbase >> 21（堆恰为 2MB 且 2MB 对齐），value = idx + 1（0=空）。
+    //   本表一次性从 FPA 分配、kernel 生命周期、经 PHYACC_VA 访问；
+    //   查找零锁，插入/删除用 release/acquire 原子语义。
+    static uint16_t* heap_pbase_idx;
+    static uint64_t  heap_pbase_idx_entries;
+    static uint16_t  pbase_idx_lookup(phyaddr_t pbase);
+    static void      pbase_idx_insert(phyaddr_t pbase, uint32_t idx);
+    static void      pbase_idx_remove(phyaddr_t pbase);
 
 public:
     // ── 诊断快照（只读；不加 hcb_lock，多核并发下为近似值）──

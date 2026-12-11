@@ -12,6 +12,7 @@
 #endif
 #include "memory/AddresSpace.h"
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA（纯 RAM 走主窗口直映射）
+#include "arch/x86_64/mem_init.h"               // Kspace_phyaddr_access_window
 #include "firmware/ACPI_APIC.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -31,23 +32,56 @@
 bool    kpoolmemmgr_t::is_muli_heap_enabled = false;
 kpoolmemmgr_t::HCB_v2 kpoolmemmgr_t::first_linekd_heap;
 kpoolmemmgr_t::HCB_v2* kpoolmemmgr_t::HCB_ARRAY = nullptr;
-kernel_vm_desc kpoolmemmgr_t::heap_area_bitmaps = {};
-kernel_vm_desc kpoolmemmgr_t::heap_area = {};
+uint16_t* kpoolmemmgr_t::heap_pbase_idx = nullptr;
+uint64_t  kpoolmemmgr_t::heap_pbase_idx_entries = 0;
 
 kpoolmemmgr_t::HCB_v2* kpoolmemmgr_t::find_hcb_by_address(void* ptr)
 {
     if (first_linekd_heap.is_addr_belong(ptr))
         return &first_linekd_heap;
-    if (!HCB_ARRAY) return nullptr;
-    uint64_t uptr = (uint64_t)ptr;
-    vaddr_t heap_start = heap_area.core_map.vbase();
-    vaddr_t heap_end   = heap_start + heap_area.core_map.byte_cnt();
-    if (uptr < heap_start || uptr >= heap_end)
+    if (!HCB_ARRAY || heap_pbase_idx == nullptr || heap_pbase_idx_entries == 0)
         return nullptr;
-    uint64_t idx = (uptr - heap_start) / HCB_DEFAULT_SIZE;
-    HCB_v2* hcb = &HCB_ARRAY[idx];
-    if (!hcb->valid) return nullptr;
+
+    const uint64_t uptr = (uint64_t)ptr;
+    if (uptr < main_window_vbase)
+        return nullptr;
+
+    // 堆数据块恒为 2MB 对齐、2MB 大小：由窗口 VA 反推候选物理块基址，
+    // 再用 pbase→idx 平索引表取 HCB。
+    const uint64_t pbase = (uptr - main_window_vbase) & ~((uint64_t)HCB_DEFAULT_SIZE - 1);
+    const uint16_t v = pbase_idx_lookup(pbase);
+    if (v == 0)
+        return nullptr;
+
+    HCB_v2* hcb = &HCB_ARRAY[(uint32_t)(v - 1)];
+    if (!hcb->valid || !hcb->is_addr_belong(ptr))
+        return nullptr;
     return hcb;
+}
+
+// ── pbase→idx 平索引表 ────────────────────────────────────────────
+uint16_t kpoolmemmgr_t::pbase_idx_lookup(phyaddr_t pbase)
+{
+    const uint64_t ei = pbase >> 21;
+    if (ei >= heap_pbase_idx_entries)
+        return 0;
+    return __atomic_load_n(&heap_pbase_idx[ei], __ATOMIC_ACQUIRE);
+}
+
+void kpoolmemmgr_t::pbase_idx_insert(phyaddr_t pbase, uint32_t idx)
+{
+    const uint64_t ei = pbase >> 21;
+    if (ei >= heap_pbase_idx_entries)
+        return;
+    __atomic_store_n(&heap_pbase_idx[ei], (uint16_t)(idx + 1), __ATOMIC_RELEASE);
+}
+
+void kpoolmemmgr_t::pbase_idx_remove(phyaddr_t pbase)
+{
+    const uint64_t ei = pbase >> 21;
+    if (ei >= heap_pbase_idx_entries)
+        return;
+    __atomic_store_n(&heap_pbase_idx[ei], (uint16_t)0, __ATOMIC_RELEASE);
 }
 
 KURD_t kpoolmemmgr_t::default_kurd()
@@ -86,8 +120,11 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
         return fail;
     }
     uint64_t hcb_count = processor_count * (1 << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
-    uint64_t heap_area_size = HCB_DEFAULT_SIZE * hcb_count;
-    uint64_t bitmap_area_size = heap_area_size / 64;
+    // pbase→idx 表项为 uint16_t（idx+1，0=空）：65535 个堆是硬上限。
+    if (hcb_count >= 0xFFFFu) {
+        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_IDX_OUT_OF_RANGE;
+        return fail;
+    }
 
 #ifdef TEST_MODE
     HCB_ARRAY = (HCB_v2*)mmap(nullptr, sizeof(HCB_v2) * hcb_count,
@@ -97,23 +134,35 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
     for (uint64_t i = 0; i < hcb_count; ++i)
         new (&HCB_ARRAY[i]) HCB_v2();
 
-    void* heap_mem = mmap(nullptr, heap_area_size + bitmap_area_size,
-                           PROT_READ|PROT_WRITE,
-                           MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-    if (heap_mem == MAP_FAILED) { return fail; }
-    heap_area.core_map = {
-        .vpn    = (vaddr_t)heap_mem >> 12,
-        .ppn    = 0,
-        .npages = heap_area_size >> 12,
-        .access = pgaccess{},
-    };
-    heap_area_bitmaps.core_map = {
-        .vpn    = ((vaddr_t)heap_mem + heap_area_size) >> 12,
-        .ppn    = 0,
-        .npages = bitmap_area_size >> 12,
-        .access = pgaccess{},
-    };
+    // 宿主测试没有真主窗口/物理地址：给一张足够大的表避免越界，实际不参与寻址。
+    heap_pbase_idx_entries = 1u << 20;
+    heap_pbase_idx = (uint16_t*)mmap(nullptr,
+                                     heap_pbase_idx_entries * sizeof(uint16_t),
+                                     PROT_READ|PROT_WRITE,
+                                     MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (heap_pbase_idx == MAP_FAILED) { heap_pbase_idx = nullptr; return fail; }
 #else
+    // 反查表必须在任何 alloc_heap/kfree 之前就绪；顺序：表 → HCB_ARRAY。
+    // 容量 = 主窗口字节数 >> 21（PHYACC_VA 的合法域；窗口 pbase=0 归一化）。
+    if (main_window_vbase == 0 || Kspace_phyaddr_access_window.byte_cnt() == 0) {
+        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
+        return fail;
+    }
+    const uint64_t table_entries = Kspace_phyaddr_access_window.byte_cnt() >> 21;
+    const uint64_t table_bytes = table_entries * sizeof(uint16_t);
+    const uint64_t table_alloc = (table_bytes + 0xFFF) & ~0xFFFULL;
+    {
+        KURD_t kurd{};
+        phyaddr_t table_pbase = FreePagesAllocator::alloc(
+            table_alloc, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
+        if (table_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+            return kurd;
+        heap_pbase_idx = reinterpret_cast<uint16_t*>(PHYACC_VA(table_pbase));
+        heap_pbase_idx_entries = table_entries;
+        // 不依赖「FPA 给全零页」这条隐含契约。
+        __builtin_memset((void*)heap_pbase_idx, 0, table_bytes);
+    }
+
     {
         // HCB 数组是纯 RAM、内核生命周期、无越界访问风险 → FPA 精确页分配，
         // 直接走主窗口 PHYACC_VA；不再登记独立 VA 区间（vminfo 里不应再出现
@@ -127,8 +176,15 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
             BUDDY_ALLOC_EXACT,
             page_state_t::kernel_pinned,
             kurd);
-        if (hcb_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+        if (hcb_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd)) {
+            // 回滚已分配的反查表。
+            FreePagesAllocator::free(
+                (phyaddr_t)((uintptr_t)heap_pbase_idx - main_window_vbase),
+                table_alloc, true);
+            heap_pbase_idx = nullptr;
+            heap_pbase_idx_entries = 0;
             return kurd;
+        }
         HCB_ARRAY = reinterpret_cast<HCB_v2*>(PHYACC_VA(hcb_pbase));
     }
     /* FPA 只给「可读写的全零页」，不跑构造：HCB_v2 含
@@ -136,39 +192,6 @@ KURD_t kpoolmemmgr_t::multi_heap_enable()
      * 数值清零）。见 Ktemplats.h 头注「构造纪律」。 */
     for (uint64_t i = 0; i < hcb_count; ++i)
         new (&HCB_ARRAY[i]) HCB_v2();
-
-    vaddr_t heap_va = kspace_vm_table->alloc_available_space(heap_area_size, 0);
-    if (heap_va == 0) {
-        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
-        return fail;
-    }
-    heap_area.core_map = {
-        .vpn    = heap_va >> 12,
-        .ppn    = 0,
-        .npages = heap_area_size >> 12,
-        .access = pgaccess{},
-    };
-    // 只圈 VA、页框按需映射：palloc=false, committed=false。
-    if (!kspace_vm_table->insert(false, false, heap_area.core_map, "kheap_area")) {
-        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_VM_ADD_FAIL;
-        return fail;
-    }
-
-    vaddr_t bitmap_va = kspace_vm_table->alloc_available_space(bitmap_area_size, 0);
-    if (bitmap_va == 0) {
-        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
-        return fail;
-    }
-    heap_area_bitmaps.core_map = {
-        .vpn    = bitmap_va >> 12,
-        .ppn    = 0,
-        .npages = bitmap_area_size >> 12,
-        .access = pgaccess{},
-    };
-    if (!kspace_vm_table->insert(false, false, heap_area_bitmaps.core_map, "kheap_bitmaps")) {
-        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_VM_ADD_FAIL;
-        return fail;
-    }
 #endif
 
     is_muli_heap_enabled = true;
@@ -193,9 +216,10 @@ KURD_t kpoolmemmgr_t::alloc_heap(uint32_t idx)
         return fail;
     }
 
-    vaddr_t data_va   = heap_area.core_map.vbase() + HCB_DEFAULT_SIZE * idx;
-    vaddr_t bitmap_va = heap_area_bitmaps.core_map.vbase() + (HCB_DEFAULT_SIZE / 64) * idx;
-    return HCB_ARRAY[idx].online(HCB_DEFAULT_SIZE, data_va, bitmap_va);
+    KURD_t rc = HCB_ARRAY[idx].online(HCB_DEFAULT_SIZE);
+    if (success_all_kurd(rc))
+        pbase_idx_insert(HCB_ARRAY[idx].data_pbase, idx);
+    return rc;
 }
 
 KURD_t kpoolmemmgr_t::free_heap(uint32_t idx)
@@ -214,7 +238,11 @@ KURD_t kpoolmemmgr_t::free_heap(uint32_t idx)
         fail.reason = MEMMODULE_LOCATIONS::KPOOLMEMMGR_EVENTS::per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_HEAP_NOT_EXIST;
         return fail;
     }
-    return HCB_ARRAY[idx].offline();
+    const phyaddr_t pbase = HCB_ARRAY[idx].data_pbase;
+    KURD_t rc = HCB_ARRAY[idx].offline();
+    if (success_all_kurd(rc) && pbase != 0)
+        pbase_idx_remove(pbase);
+    return rc;
 }
 
 // ── 诊断快照 ──

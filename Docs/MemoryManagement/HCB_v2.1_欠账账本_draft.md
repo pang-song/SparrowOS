@@ -103,11 +103,13 @@
 
 ### D9 · canary 检查实际上没有生效
 
-- **现状**：`check_canary()` 是 `void`，即使发现 0xFF 被破坏也只是内部 `break`，
-  注释写着"返回后由调用方处理"——没有返回值可处理；
-  另外对 8 字节对齐的尺寸 `pad` 恒为 0，等于从不检查。
-- **判据**：`check_canary` 返回 bool 并由 `free` 处理（记账或 panic）；
-  用非 8 对齐尺寸的用例证明它真的会触发。
+- **现状（2026-12-11 已还代码）**：`check_canary()` 现在发现 0xFF 被破坏即
+  `panic_v2`（与 `kfree` 的 `METADATA_DESTROYED` 同口径，设计方拍板）；
+  `free()` 与 `realloc()`（同尺寸/收缩路径重填前）都会调用。
+  仍只覆盖「chunk 尾部 8B 取整余量」，抓不到「越进下一 chunk」——这一点两套
+  方案一致，见 `kpool_phyacc_directmap_draft.md` §4.4。
+- **剩余判据**：补一条宿主 death-test（非 8 对齐尺寸触发 canary → 断言进程退出）；
+  主体缺陷已闭合。
 
 ### D10 · 等待队列节点在 ISR 里走堆，而堆锁不关中断
 
@@ -144,9 +146,11 @@
 
 ### D13 · `HCB_ARENA` 静态划分与堆数量绑定 CPU 数
 
-- **现状**：`heap_area` 256 MB / `heap_area_bitmaps` 4 MB，堆数 =
-  `logical_processor_count * 16`；CPU 数变化会影响可在线堆数量与地址布局。
-- **判据**：写清上限（>N 核时怎么办、是否 fail-closed），并加一条"超限"用例。
+- **现状（2026-12-11 已销）**：`heap_area` / `heap_area_bitmaps` 两段 VA 占位已删除；
+  动态堆 data/bitmap 改为 FPA 物理块 + `PHYACC_VA` 直映射，不再有 256MB/4MB 静态
+  VA 划分。堆数量上限改为 `hcb_count < 65535`（uint16 反查表）fail-closed。
+  见 `kpool_phyacc_directmap_draft.md` §3.3。
+- **剩余判据**：补一条「核数超限 → `multi_heap_enable` 返回失败」的宿主用例。
 
 ---
 
@@ -174,11 +178,11 @@
 | D6 | `free` 校验元数据 | ⬜ | 构造坏 meta → 拒绝而非横扫 |
 | D7 | 位图越界夹紧 | 🟡（只加了 `count == 0`） | 越界调用必须报错 |
 | D8 | `kfree` 失败计数 | ⬜ | 分类统计可读 |
-| D9 | canary 真检查 | ⬜ | 非对齐尺寸用例能触发 |
+| D9 | canary 真检查 | 🟡 代码已还（2026-12-11，panic 口径） | 非对齐尺寸 death-test 待补 |
 | D10 | ISR 禁堆（锁纪律） | ⬜ | `LockDiscipline.md` 同步 + 断言 |
 | D11 | next-fit 语义成文 | ⬜ | 先 spec 再测试 |
 | D12 | 带对齐的 realloc | ⬜ | 三路径用例 |
-| D13 | 堆数量上限 | ⬜ | 超限用例 |
+| D13 | 堆数量上限 | 🟡 架构已销（2026-12-11，65535 fail-closed） | 超限用例待补 |
 | D14–D17 | 文档补齐 | ⬜ | 本目录 `HCB_v2.1_spec` 草案 |
 
 ---
