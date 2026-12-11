@@ -130,13 +130,12 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
         return fatal;
     };
 
-    // ── 数据源：page_frame_state_mgr 全量区间（零分配只读视图）──
-    // intervals_view 直接返回内部 interval 表（不 new、不拷贝），不按状态/光标过滤
-    // ——分桶在整区间上进行，BCB 构造函数会逐页查账本写 order-0 叶子位图（允许内部肮脏）。
-    uint64_t iv_count = 0;
-    const page_frame_state_mgr::interval_t* ivs =
-        page_frame_state_mgr::intervals_view(&iv_count);
-    if (!ivs || iv_count == 0) {
+    // ── 数据源：page_frame_state_mgr 全量区间（零分配、零拷贝）──
+    // interval_at() 每次从信息包内的 free_segs + phymem_segments 现解析，
+    // 不按状态/光标过滤——分桶在整区间上进行，BCB 构造函数会逐页查账本写
+    // order-0 叶子位图（允许内部肮脏）。
+    const uint64_t iv_count = page_frame_state_mgr::intervals_count_get();
+    if (iv_count == 0) {
         return fatal;
     }
 
@@ -145,7 +144,9 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
 
     init_printk("[FPA::Init] intervals (from page_frame_state_mgr): %lu", (unsigned long)iv_count);
     for (uint64_t i = 0; i < iv_count; ++i) {
-        const auto& iv = ivs[i];
+        page_frame_state_mgr::interval_view_t iv{};
+        if (!page_frame_state_mgr::interval_at(i, &iv))
+            return fatal;
         const phyaddr_t seg_base = iv.base;
         const uint64_t  seg_size = iv.numof4kbpgs << 12;
         init_printk("  iv[%lu] base=0x%lx size=0x%lx end=0x%lx",

@@ -17,8 +17,8 @@
 //                                        信息包一次校验 → 只读视图（不依赖堆）
 //   ② g_env = probe_env()               探针（KVM/TCG/裸机）
 //   ③ kpoolmemmgr_t::Init()             第一堆（供 phymem_segments / panic 槽等使用）
-//   ④ 一等字段复制到堆                   phymem_segments / free_segs
-//                                        （free_segs 索引式，adopt 内解析，无需中转）
+//   ④ 一等字段落账（零拷贝）          phymem_segments 直指包内表 / free_segs 索引式
+//                                        （adopt 只存只读指针，按需解析，不复制）
 //   ⑤ 资产读取                           asset_find（只读，指向常驻包页；无 deal）
 //   ⑥ 早期 panic 支撑                    "phyaddr_window mem" → Kspace_phyaddr_access_window
 //                                         （二级重链钥匙，后续 PhyAddrAccessor 也依赖）

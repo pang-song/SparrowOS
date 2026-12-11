@@ -112,7 +112,7 @@ logical_processor_count
 - kernel 侧 `page_frame_state_mgr::adopt(pages_arr_file, free_segs, count)` 一次性构建
   `intervals[]`（二分定位表）+ 冻结 `mem_map`，成为唯一权威账本：
   - `state_set / state_query / kind_check`（物理地址型）与 `idx_base_*`（索引型）
-  - `intervals_snapshot()` 供 FPA 全量区间重建拓扑
+  - `interval_at()` 供 FPA 全量区间重建拓扑（零拷贝，逐条解析）
   - `early_alloc / early_alloc_close`：FPA 就绪前的初期分配窗口
 
 **关键语义转变**：穿越的是"每页在做什么"的物理事实，不是"分配器怎么组织"的拓扑。
@@ -167,7 +167,7 @@ mem_map 状态数组 → phase_3b 登记 pages_arr 资产 → phase_4.5 翻 free
 - **幼年/成年态是中间 BCB 穿越设计的偶然复杂度**：草稿为「init 递交幼年位图、kernel 决断
   何时成年」构思了幼年态；状态数组穿越落地后运行时不再使用——`juvenile_alloc/free_order0`
   仅存于测试路径（`src/tests/BCB_juvenile_test.cpp`），属遗留。
-- **现实路径 = 收养 + 构造即成年**：FPA 初始化拿 `intervals_snapshot()` 全量区间 → 自行分桶
+- **现实路径 = 收养 + 构造即成年**：FPA 初始化经 `interval_at()` 逐条解析全量区间 → 自行分桶
   （`min_bcb_order` 碎片丢弃）→ BCB 3-arg 构造时**逐页查 `page_frame_state_mgr` 账本写实
   order-0 叶子位图**（允许脏叶子）→ 构造函数内 `inherit_init`（幼年态 + `free_count[0]`）+
   `fold_up_from_leaves()`（自底向上折叠，填内部节点 + 全 `free_count` 重算，`max_order >= 6`

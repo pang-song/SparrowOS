@@ -100,12 +100,13 @@ struct buddy_alloc_params {
 #### 3.1.1 获取空闲内存段
 
 ```cpp
-uint64_t iv_count = 0;
-const page_frame_state_mgr::interval_t* ivs =
-    page_frame_state_mgr::intervals_view(&iv_count);
+const uint64_t iv_count = page_frame_state_mgr::intervals_count_get();
+page_frame_state_mgr::interval_view_t iv{};
+page_frame_state_mgr::interval_at(i, &iv);   // 逐条解析
 ```
 
-- 直接返回 `page_frame_state_mgr` 内部 interval 表的只读指针（零分配、不拷贝）
+- 零拷贝：只保存信息包内 `free_segs_descriptors_table` 的只读指针，
+  `base` / `numof4kbpgs` 按需从 `phymem_segments` 解析，不 new、不复制
 - 调用方只读 `base` / `numof4kbpgs`，不按状态/光标过滤
 
 #### 3.1.2 生成候选计划

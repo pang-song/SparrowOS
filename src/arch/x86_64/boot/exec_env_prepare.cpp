@@ -75,11 +75,11 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     if (logical_processor_count == 0) boot_halt(SRC_LOC());
     if (!panic_slots_init(logical_processor_count)) boot_halt(SRC_LOC());
 
-    if (phymem_segments_count) {
-        phymem_segments = new phymem_segment[phymem_segments_count];
-        memmove(phymem_segments, pkg.phymem_segments(),
-                phymem_segments_count * sizeof(phymem_segment));
-    }
+    // 一等字段：phymem_segments 直接指向信息包内的表（transfer_package 页
+    // 终身有效），零拷贝、零分配。包页只读纪律：本指针在 kernel 侧只读。
+    phymem_segments = const_cast<phymem_segment*>(pkg.phymem_segments());
+    if (phymem_segments_count != 0 && phymem_segments == nullptr)
+        boot_halt(SRC_LOC());
 
     // 一等字段：free_segs_descriptors_table 由 page_frame_state_mgr::adopt 拷贝
     //           （索引式，无需堆中转；adopt 内部已解析进 intervals[]）
