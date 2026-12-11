@@ -147,24 +147,27 @@ kpoolmemmgr 的初始化贯穿内核启动的两个阶段：
 
 ### 阶段 1：单堆时代（BSS 预分配）
 
-在 mem_init.cpp 的 `bsp_init_kurd = kpoolmemmgr_t::multi_heap_enable()` 之前，
-内核只有 `first_linekd_heap` 一个 HCB 可用。它在 BSS 段预占了 2MB 虚拟空间
+在 `exec_env_prepare` 的 `multi_heap_enable()` 之前（更准确说：从
+`kpoolmemmgr_t::Init()` 起、到 `page_frame_state_mgr::adopt` 完成为止），
+内核只有 `first_linekd_heap` 一个 HCB 可用。它在 BSS 段预占了 2MB 空间
 （`DEFAULT_FIRST_HEAP_SIZE = 0x200000`，须与 `HCB_DEFAULT_SIZE` 一致）和对应的
 bitmap 空间（`DEFAULT_FIRST_BITMAP_SIZE = 2MB / 64 = 32KB`），通过 `linktime_init()`
 初始化底座。
 
-这是最小的引导堆，足够支持早期页分配器、KspacePageTable 等基础设施的初始化。
+这是最小的引导堆，足够支持资产消费、早期 panic 支撑与 `page_frame_state_mgr::adopt`。
 
 ### 阶段 2：多堆时代（per-processor 热点）
 
-`multi_heap_enable()` 在 mmu_init 阶段末尾被调用，完成：
+`multi_heap_enable()` 现在由 `exec_env_prepare` 在
+`page_frame_state_mgr::adopt` 之后、`FreePagesAllocator::Init` 完成之后调用
+（不再在 `mem_init` / mmu_init 阶段末尾），完成：
 
-1. 从 `kspace_vm_table` 分配连续的虚拟地址空间：
-   - data 区：`HCB_DEFAULT_SIZE × processor_count × 4`（每个处理器 4 个 HCB）
-   - bitmap 区：data 区的 1/128
-2. 分配物理页给 HCB_ARRAY（管理结构本身）
-3. 每核 4 个 HCB 的虚拟地址空间保留，物理页按需分配（`alloc_heap()` 时
-   才调 `online()`）
+1. 从 FPA 精确分配 HCB_ARRAY 存储与 `pbase→idx` 反查表，经 `PHYACC_VA` 访问
+   （2026-12-11 直映射化后不再向 `kspace_vm_table` 预留 VA）
+2. 每核 4 个 HCB 的物理堆在 `alloc_heap()` 时按需 `online()`，由 FPA 取 2MB
+   物理块 + bitmap，同样经主窗口直映射
+3. 此时 FPA 已 `early_alloc_close()`：KMMU 重建的页表页改由 FPA 分配（见
+   `pgtable_page_alloc`）
 
 ### 阶段 3：宏内核 kalloc（在以上基础之上运行）
 

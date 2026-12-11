@@ -92,7 +92,10 @@ struct buddy_alloc_params {
 
 ### 3.1 第一阶段：Init()
 
-`Init()` 是 FPA 的主初始化函数，在系统启动时调用一次。
+`Init()` 是 FPA 的主初始化函数，在系统启动时调用一次：由
+`exec_env_prepare` 在 `page_frame_state_mgr::adopt` 之后、`multi_heap_enable`
+之前调用（2026-12-11 起；此前在 `mem_init` 末尾）。函数尾部调用
+`page_frame_state_mgr::early_alloc_close()`，此后内核页表页等分配一律走 FPA。
 
 #### 3.1.1 获取空闲内存段
 

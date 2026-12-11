@@ -4,6 +4,7 @@
 #include "boot/asset_view.h"
 #include "memory/kpoolmemmgr.h"
 #include "memory/page_frame_state_mgr.h"
+#include "memory/FreePagesAllocator.h"
 #include "memory/phyaddr_accessor.h"
 #include "memory/main_phyaddr_access_window.h"   // main_window_vbase / PHYACC_VA
 #include "exec_env_detect.h"
@@ -124,6 +125,21 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
             boot_halt(SRC_LOC());
         init_printk("[exec_env_prepare] page_frame_state_mgr adopted: %lu free_segs descriptors",
                     (unsigned long)pkg.hdr->free_segs_count);
+    }
+
+    // ── 内存分配权杖交接：账本就绪 → FPA 接管物理页 → kpool 多堆上线 ──
+    // 顺序不可换：
+    //   1) FPA::Init 以 page_frame_state_mgr 账本为唯一真相，构造 BCB；
+    //      结尾 early_alloc_close() 冻结账本快照（BCB 位图与账本从此同步推进）。
+    //   2) multi_heap_enable 依赖 FPA 取 HCB 数组 / pbase→idx 表。
+    // 两者都只经 PHYACC_VA 访问主窗口，不依赖 KMMU 重建；因此可以先把
+    // 「完全内存分配之力」解锁，再让 mem_init 专心重建页表。
+    {
+        KURD_t mk = FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT);
+        if (error_kurd(mk)) boot_halt(SRC_LOC());
+        mk = kpoolmemmgr_t::multi_heap_enable();
+        if (error_kurd(mk)) boot_halt(SRC_LOC());
+        init_printk("[exec_env_prepare] FPA + per-processor heaps online");
     }
     self_introspection_init();
 }

@@ -245,17 +245,22 @@ exec_env_prepare(pkg)   ← 无 kout 摸黑阶段，失败裸停机
     info_pkg_validate + asset_view_init（只读，不依赖堆）→ kpoolmemmgr Init
     → phymem_segments 拷出 → 资产读取（asset_find，无 deal）
     → 早期 panic 支撑(phyaddr_window/ksymmanager/HPET) → 输出子系统(log_buffer/gop/gop_info)
-    → page_frame_state_mgr::adopt → self_introspection_init
+    → page_frame_state_mgr::adopt
+    → FreePagesAllocator::Init（构造 BCB；结尾 early_alloc_close）
+    → kpoolmemmgr::multi_heap_enable（per-processor 堆上线）
+    → self_introspection_init
 
-basic_init()            ← 内存主线
-    tsc_regist → GlobalKernelStatus → Panic::will_check → mem_init()
+basic_init()            ← 时间 + KMMU 主线
+    tsc_regist → GlobalKernelStatus → mem_init()
+    mem_init(): KspacePageTable::Init → assets_remap → AddressSpace/CR3
+                → bfs 回收旧页表（FPA-aware free）→ 补映射非内核段 → MM_READY
 
 kernel_start()          ← 调度器就绪前收尾
     ACPI(g_xsdt_base) → x2apic → 全局调度器数组 → AP 启动 → task_pool → 中断接管 → create_first_kthread
 ```
 
-三阶段各司其职：**信息包消费与认领**（exec_env_prepare）→ **内存体系建立**（basic_init）→
-**多核调度就绪**（kernel_start）。BSP 跳转栈由 `kernel_entry_stack` 改为 GS 复合体内嵌 rsp0，
+三阶段各司其职：**信息包消费与认领 + 内存分配接管**（exec_env_prepare）→ **KMMU 页表重建**（basic_init）
+→ **多核调度就绪**（kernel_start）。BSP 跳转栈由 `kernel_entry_stack` 改为 GS 复合体内嵌 rsp0，
 随 GS 复合体一起由 init 侧就绪。
 为什么如此设计，很明显初始化不同阶段的纪律是不同的，一个函数里面塞满，不如分函数分文件隔离更舒爽
 ---

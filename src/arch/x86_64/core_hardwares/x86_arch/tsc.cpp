@@ -2,6 +2,7 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "memory/page_frame_state_mgr.h"
+#include "memory/FreePagesAllocator.h"
 #include "memory/main_phyaddr_access_window.h"
 #include "console/textConsole.h"
 #include "exec_env_detect.h"
@@ -56,7 +57,21 @@ static void kvm_calc_tsc_fs_per_cycle(void)
     // KVM_FEATURE_CLOCKSOURCE2 = bit 3
     if (!(q.eax & (1 << 3)))
         tsc_panic_hlt();
-    phyaddr_t pvclock_pa=page_frame_state_mgr::early_alloc(1,12,page_state_t::kernel_pinned);
+    // pvclock 页：FPA 接管前走 page_frame_state_mgr 早期分配；接管后必须走 FPA
+    // （early_alloc 已在 FreePagesAllocator::Init 末尾关闭，再调会拿到 0）。
+    // 这块页是内核生命周期，不回收。
+    phyaddr_t pvclock_pa;
+    if (page_frame_state_mgr::early_alloc_open()) {
+        pvclock_pa = page_frame_state_mgr::early_alloc(1, 12, page_state_t::kernel_pinned);
+    } else {
+        KURD_t kurd;
+        pvclock_pa = FreePagesAllocator::alloc(4096, BUDDY_ALLOC_DEFAULT_FLAG,
+                                               page_state_t::kernel_pinned, kurd);
+        if (pvclock_pa == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+            tsc_panic_hlt();
+    }
+    if (pvclock_pa == 0)
+        tsc_panic_hlt();
 
     vaddr_t   pvclock_va = PHYACC_VA(pvclock_pa);
 
