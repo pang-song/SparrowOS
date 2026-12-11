@@ -1,4 +1,4 @@
-# jemalloc → kpoolmemmgr_t 移植调研草案
+# kemalloc 设计与实现草案（参考用户态 jemalloc 剪枝）
 
 > 最终版 — 2026-12-11
 > 工作树：`kernel_jemalloc/`（分支 `jemalloc-port-research`）
@@ -11,12 +11,18 @@
 
 > 「极大可能不能全部一字不改地移植，而是核心思想要采纳，剔除用户态依赖」
 
-本文按此前提工作：**不搬代码，搬思想**。每节回答三个问题：
+本文按此前提工作：**不搬代码，搬思想**。产出物定名 **kemalloc** ——
+它参考用户态 jemalloc、按内核场景做了大量剪枝（对外仍是
+`kpoolmemmgr_t` 的 `kalloc / kfree / realloc` 接口）。每节回答三个问题：
 jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
+
+> 本文即 kemalloc 的设计与实现草案；文件名随项目定名从
+> `jemalloc_port_research_draft.md` 改为 `kemalloc_design_draft.md`。
+> 文中「jemalloc」一律指只读的用户态参考实现，「kemalloc」指本仓实现。
 
 ---
 
-## 1. 内核侧现状（考古结论）
+## 1. kemalloc 前身现状（kpoolmemmgr_t 考古结论）
 
 ### 1.1 现有架构：HCB_v2.1 flat bitmap
 
@@ -51,7 +57,7 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
    内存压力回收闲置 HCB）与 jemalloc 的 extent/decay 思想天然同向。
 4. 每堆固定 2 MiB、每 CPU 16 堆硬上限 —— 无「按需扩展单堆」。
 
-### 1.3 不可变约束（移植必须服从）
+### 1.3 不可变约束（kemalloc 必须服从）
 
 | 约束 | 出处 |
 |------|------|
@@ -59,11 +65,11 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 | 内核函数返回 `KURD_t`，不自造错误码 | §3.2 |
 | 锁：先关中断再上锁，只用 RAII guard，锁改动同步 `LockDiscipline.md` | §3.3 |
 | 清零 ≠ 构造：非平凡类型必须 placement new | §3.4.1 |
-| FPU 纪律：内核热路径 GPR-only（移植代码不得引入 SIMD） | §3.4.2 |
+| FPU 纪律：内核热路径 GPR-only（kemalloc 代码不得引入 SIMD） | §3.4.2 |
 | 每 commit 可编译、目标过 TCG（`##KSH_READY##`） | §7.4 |
 | 仓库分工：本调研属 kernel 仓工程文档 | §7.8 |
 
-### 1.4 对接点（移植要调用的内核接口）
+### 1.4 对接点（kemalloc 要调用的内核接口）
 
 - **物理页**：`FreePagesAllocator::alloc(size, buddy_alloc_params, page_state_t, KURD_t&)`
   / `free(base, size, exact)`（`src/include/memory/FreePagesAllocator.h:268-274`）。
@@ -75,7 +81,7 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 - **锁**：`spintrylock_cpp_t` + `spintrylock_{try,spin}_interrupt_about_guard`。
 - **测试**：`src/tests/test_kpoolmemmgr/`（572 行 suite）、
   `src/tests/kpool_bitmap_test.cpp`，均 `-DTEST_MODE` 宿主编译，
-  同一份 TU（`kpoolmemmgr_HCBv2.cpp`）——移植时此基建直接复用。
+  同一份 TU（`kpoolmemmgr_HCBv2.cpp`）——kemalloc 落地时此基建直接复用。
 
 ### 1.5 调用方盘点（改接口的波及面）
 
@@ -95,7 +101,7 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 
 ## 2. jemalloc 侧架构（调研报告摘要）
 
-> 完整报告（含行号）见会话记录；此处只留移植决策需要的结论。
+> 完整报告（含行号）见会话记录；此处只留实现决策需要的结论。
 > 路径相对 `/home/PS/PS_git/jemalloc/`。
 
 ### 2.1 分层与调用链
@@ -269,7 +275,7 @@ tcache/cache_bin **无锁**（thread-local）。
 
 ---
 
-## 4. 移植方案草案
+## 4. kemalloc 实现方案草案
 
 ### 4.1 目标架构（思想映射）
 
@@ -309,7 +315,7 @@ tcache/cache_bin **无锁**（thread-local）。
   HCB_v3 的教训）+ TCG。
 
 **Phase 2 — per-CPU cache_bin 快路径**
-- 移植 `cache_bin_t`（纯结构，无 TLS 依赖）；per-CPU 存储用静态
+- 引入 `cache_bin_t`（纯结构，无 TLS 依赖）；per-CPU 存储用静态
   `[logical_processor_count][NBINS]` 数组（或 GS 挂载，拍板 §5.7）。
 - 批量 fill/flush 语义照 `arena_ptr_array_fill_small`：
   持 bin 锁批量取、锁外分配新 slab、回锁重试。
@@ -359,7 +365,7 @@ tcache/cache_bin **无锁**（thread-local）。
 3. **自旋锁临界区必须整体包在关中断临界区之内**（先 `cli` 再上锁）——
    否则同核中断会在持锁期间重入同一把锁，**自死锁**。
    这条是 `LockDiscipline.md`「先关中断，再上锁」的直接后果，
-   任何移植代码都不得违反。
+   任何 kemalloc 代码都不得违反。
 
 > 起因：jemalloc 用 pthread mutex，本仓用 spinlock + 关中断。
 > 是否放弃「IRQ 上下文堆分配」全面转 mutex？→ **否，定案不转。**
@@ -401,7 +407,7 @@ spinlock + cli。** 依据（均已在代码中核实）：
 ```
 
 → 两条红线：**① 任何慢路径不得引入 mutex；② 任何自旋锁获取必须已在
-关中断临界区内**。本次移植不改 `__wrapped_heap_alloc` 的
+关中断临界区内**。本次实现不改 `__wrapped_heap_alloc` 的
 `interrupt_guard` 约定、不改 `kalloc/kfree` 签名，只引入无锁快路径与
 批量补货。
 
@@ -616,8 +622,10 @@ FPA 预留。
 
 ### 4.11 命名与尺寸边界（2026-12-11 定案）
 
-**命名**：本项目（jemalloc 算法的内核裁剪版）定名 **kemalloc**；
-后续文档以 kemalloc 指代该分配器（`kpoolmemmgr_t` 是其前身/对接口）。
+**命名**：本项目（参考用户态 jemalloc、按内核场景剪枝的分配器）定名
+**kemalloc**；本仓的实现代码即 **kemalloc 实现**（用户态 jemalloc 只作只读参考，
+不是逐行移植），对外接口仍是 `kpoolmemmgr_t` 的
+`kalloc / kfree / realloc`（`kpoolmemmgr_t` 是它的前身/对接口）。
 
 **尺寸三分法**：
 
@@ -674,6 +682,7 @@ FPA 预留。
    「ptr 直接读 data_size」的便利 —— realloc 原地扩缩、canary、
    double-free 检测都要改走 slab 头反查。**Phase 1 保留、后续再议**
    是默认建议；若设计方倾向尽早去头，Phase 1 范围要扩大。
+   
 2. **小/大对象分界值**：jemalloc 是 16 KB（`4*PAGE`）。本仓当前
    已知分配多为小对象（FPU 画布 ≤2432 B、asset_table 等），
    但缺真实尺寸分布数据 —— 是否先在现有 `meminfo` 加 per-size-class
@@ -690,7 +699,7 @@ FPA 预留。
    还是全部重写 / 全部复制（带 license）？
 6. **与 evolution 文档的关系**：Phase 3 的动态堆与
    `kpoolmgr_evolution_v2.1.md` Phase 2/3（PDE 直管、压力回收）
-   高度重合 —— 是合并推进、还是本移植先行（用现有
+   高度重合 —— 是合并推进、还是 kemalloc 先行（用现有
    `enable_VMentry` 路径）后接 PDE 直管？
 7. **per-CPU cache 存储位置**：静态 `[ncpu][NBINS]` 数组（简单、
    但 ncpu 运行期才知道 → 需早期分配）vs 挂 GS slot（与
