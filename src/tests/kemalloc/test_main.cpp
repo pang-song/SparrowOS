@@ -22,6 +22,7 @@
 #include "memory/kemalloc/pagemap.h"
 #include "memory/kemalloc/port.h"
 #include "memory/kemalloc/sc.h"
+#include "memory/kemalloc/sweeper.h"
 
 using namespace kemalloc;
 
@@ -293,6 +294,57 @@ void test_invalid() {
     check_invariants(0);
 }
 
+// ── sweeper（真实时间阈值）──────────────────────────────────────────────
+void test_sweeper() {
+    // 冷判边界：活跃 cache 不回收，超过 idle 后回收。
+    sweeper::set_sweep_period_us(1000);
+    sweeper::set_low_watermark_bytes(1234);
+    CHECK(sweeper::low_watermark_bytes() == 1234);
+    sweeper::set_cold_idle_us(1000000);  // 1s，远大于测试时长
+    uint32_t cpu = os::cpu_id();
+    cache::cpu_cache_t* c = cache::get(cpu);
+    CHECK(c != nullptr);
+
+    // 制造缓存对象：分配一批再释放（free 压栈）。
+    void* warm[32];
+    for (uint32_t i = 0; i < 32; ++i) {
+        warm[i] = alloc(200);
+        CHECK(warm[i] != nullptr);
+    }
+    for (uint32_t i = 0; i < 32; ++i) {
+        CHECK_STATUS(kemalloc::free(warm[i]), status::ok);
+    }
+    uint64_t last = cache::last_use(c);
+    sweeper::step_result r1 = sweeper::sweep_step(last + 10);
+    CHECK(r1.reclaimed == 0);  // 仍热，不回收
+
+    // 阈值调小，喂一个超过 idle 的时间戳 -> 应回收。
+    sweeper::set_cold_idle_us(100);
+    uint64_t last2 = cache::last_use(c);
+    sweeper::step_result r2 = sweeper::sweep_step(last2 + 1000);
+    CHECK(r2.reclaimed > 0);
+
+    sweeper::stats_t st = sweeper::stats();
+    CHECK(st.reclaimed >= r2.reclaimed);
+    CHECK(st.reclaimed > 0);
+    // duration 在极快机器上可能为 0us；用三元和判定至少有一项非零。
+    CHECK(st.duration_total_us + st.lock_wait_total_us + st.reclaimed > 0);
+    CHECK(st.alloc_fail_after_sweep == 0);  // 正常路径不人为制造 OOM
+
+    // start/stop 可重复。
+    CHECK_STATUS(sweeper::start_background(), status::ok);
+    CHECK(sweeper::background_active());
+    CHECK_STATUS(sweeper::start_background(), status::ok);
+    CHECK_STATUS(sweeper::stop_background(), status::ok);
+    CHECK(!sweeper::background_active());
+    CHECK_STATUS(sweeper::stop_background(), status::ok);
+    CHECK_STATUS(sweeper::start_background(), status::ok);
+    CHECK_STATUS(sweeper::stop_background(), status::ok);
+
+    sweeper::set_cold_idle_us(50000);
+    check_invariants(0);
+}
+
 // ── extent ───────────────────────────────────────────────────────────────
 void test_extent() {
     size_t sizes[] = {g_small + 1, g_small + 4096, 16384, 65536, 1048576};
@@ -554,6 +606,8 @@ int main(int argc, char** argv) {
             g_small, max_cpus);
 
     set_small_max(g_small);
+    set_max(8u * 1024u * 1024u);  // 要求钳制到 extent 上限
+    CHECK(max_allocation() == KEMALLOC_EXTENT_MAX_BYTES);
     set_max(4u * 1024u * 1024u);
     set_max_cpus(max_cpus);
 
@@ -561,6 +615,8 @@ int main(int argc, char** argv) {
     CHECK_STATUS(enable(), status::ok);
     CHECK(is_enabled());
     CHECK_STATUS(enable(), status::already_enabled);
+    set_max(1024u * 1024u);
+    CHECK(max_allocation() == 4u * 1024u * 1024u);
     uint32_t slot = os::cpu_id();
     CHECK_STATUS(per_cpu_init(slot), status::ok);
 
@@ -571,6 +627,7 @@ int main(int argc, char** argv) {
     test_realloc();
     test_invalid();
     test_extent();
+    test_sweeper();
     test_pagemap_growth();
     test_concurrent(2);
     test_concurrent(4);

@@ -71,6 +71,49 @@ uint64_t now_us() {
            static_cast<uint64_t>(ts.tv_nsec) / 1000ull;
 }
 
+namespace {
+struct thread_boot {
+    thread_fn fn;
+    void* arg;
+};
+
+void* thread_trampoline(void* raw) {
+    auto* boot = static_cast<thread_boot*>(raw);
+    thread_fn fn = boot->fn;
+    void* arg = boot->arg;
+    ::free(boot);
+    fn(arg);
+    return nullptr;
+}
+}  // namespace
+
+bool thread_start(thread_fn fn, void* arg, const char* name) {
+    (void)name;
+    if (fn == nullptr) {
+        return false;
+    }
+    auto* boot = static_cast<thread_boot*>(::malloc(sizeof(thread_boot)));
+    if (boot == nullptr) {
+        return false;
+    }
+    boot->fn = fn;
+    boot->arg = arg;
+    pthread_t tid;
+    if (pthread_create(&tid, nullptr, thread_trampoline, boot) != 0) {
+        ::free(boot);
+        return false;
+    }
+    pthread_detach(tid);
+    return true;
+}
+
+void sleep_us(uint64_t us) {
+    struct timespec ts;
+    ts.tv_sec = static_cast<time_t>(us / 1000000ull);
+    ts.tv_nsec = static_cast<long>((us % 1000000ull) * 1000ull);
+    nanosleep(&ts, nullptr);
+}
+
 uint32_t cpu_id() {
     if (t_cpu_slot < 0) {
         t_cpu_slot = static_cast<int32_t>(__atomic_fetch_add(&g_next_cpu_slot, 1, __ATOMIC_RELAXED));
