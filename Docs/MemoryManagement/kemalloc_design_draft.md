@@ -26,15 +26,24 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 
 ### 1.1 现有架构：HCB_v2.1 flat bitmap
 
-- 代码：`src/memory/kpoolmemmgr.cpp`（facade，441 行）、
-  `src/memory/kpoolmemmgr_HCBv2.cpp`（HCB 实现，802 行）、
-  `src/include/memory/kpoolmemmgr.h`（280 行）。
+- 代码：`src/memory/kpoolmemmgr.cpp`（facade）、
+  `src/memory/kpoolmemmgr_HCBv2.cpp`（HCB 实现）、
+  `src/include/memory/kpoolmemmgr.h`（接口头）。
 - **粒度**：1 bitmap bit = 8 bytes（`BYTES_PER_BIT=8`），最小分配 16 B
   （8 B `data_meta` + 8 B 对齐余量）。
-- **堆模型**：
-  - `first_linekd_heap`：BSS 静态 2 MiB 堆，`Init()` 时 `linktime_init()`；
-  - `multi_heap_enable()` 后：每 CPU 16 个动态 HCB × 2 MiB，
-    `kalloc` Phase1 本 CPU 热点堆 → Phase2 全局扫描 → Phase3 first 堆兜底。
+- **堆模型（链接堆已退役）**：
+  - **无 BSS 静态首堆**：`first_linekd_heap` 已随 `f6de87a` 删除，`Init()`
+    不再有 `linktime_init()`。启动期在 `multi_heap_enable()` 之前的任何
+    `new`/`kalloc` 一律失败（`REASON_CODE_HEAP_NOT_ONLINE`；`operator new`
+    直接 panic），不再有「首堆兜底」。
+  - `multi_heap_enable()` 只建**控制面**：从 FPA 取 pbase→idx 反查表与
+    HCB 数组（`BUDDY_ALLOC_EXACT` + `kernel_pinned`，经 `PHYACC_VA` 直映射），
+    逐个 placement new `HCB_v2`；**不预上线任何堆**。
+  - 堆数据块在首次命中时由 `alloc_heap(i)` **惰性 online**（向 FPA 取
+    2 MiB 物理块 + 位图页）；之后 `kalloc` 走 Phase1 本 CPU 热点堆 →
+    Phase2 全局扫描（原 Phase3 首堆兜底已随链接堆删除）。
+  - 冷堆回收：`kthread_ymir` 起 `kpool_sweeper`（3 s 周期），把
+    「纯空闲且 5 s 无新分配」的堆 `offline()` 归还 FPA（`4bd27a4`）。
 - **元数据**：每分配 8 B `data_meta`（`data_size` / `alloc_flags` /
   `magic` / `align_pad_bits`），放在用户指针前。
 - **扫描**：next-fit（`last_success_idx` 游标）+ 64-bit word 级
@@ -45,7 +54,29 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 - **锁**：每 HCB 一把 `spintrylock_cpp_t`，先关中断再上锁
   （`LockDiscipline.md` 口径）；facade 层 `interrupt_guard`。
 - **realloc**：原地扩/缩（相邻 bit 空闲则原地），否则 alloc-copy-free。
-- **释放路径**：`find_hcb_by_address` 用地址区间算 idx（O(1)）。
+- **释放路径**：`find_hcb_by_address` 用 `ptr - main_window_vbase` 反推
+  2 MiB 对齐的 pbase，再查 pbase→idx 平索引表定位 HCB（O(1)、零锁读）。
+
+### 1.1.1 启动链：堆从哪一刻起可用（现状，2026-12-11 核实）
+
+`kernel.elf` 从入口到 `multi_heap_enable()` 返回之间**没有任何堆**——这是
+链接堆退役后的新常态，也是 kemalloc 落地必须服从的第一约束。
+
+| 阶段 | 起点 | 可用后端 | 本阶段的"分配" |
+|---|---|---|---|
+| S0 入口 | `exec_env_prepare` | 无堆（只有 BSS 定容槽） | 信息包/资产 = 只读视图，零拷贝；panic 槽 / HPET / ksym 走 BSS + placement new |
+| S1 账本 | `page_frame_state_mgr::adopt` 返回 | `early_alloc`（裸物理页） | —— |
+| S2 物理页 | `FreePagesAllocator::Init` 返回 | FPA | FPA 自身元数据走 `early_alloc` / 定容区，不再 `new` |
+| S3 堆上线 | `multi_heap_enable`（未来 `kemalloc::enable`）返回 | kemalloc（控制面 + 惰性 online） | 此后 `new/delete` 才合法 |
+| S4 回收 | `kthread_ymir` | kemalloc + `kpool_sweeper` | 冷堆整堆归还 FPA |
+
+硬规则（后续清理/迁移都按它判）：
+
+1. **S3 之前禁止 `operator new` / `kalloc`**——没有后端，失败即
+   `HEAP_NOT_ONLINE`；启动期新代码只能用 BSS 定容结构或 S1 的 `early_alloc`。
+2. **FPA 自身元数据不得走堆**（`abcbff2` 已落实）——否则 S2 内 `new` 会撞
+   「FPA 尚未构造完」的自举环。
+3. **kemalloc 的 `enable()` 本身也不得走堆**：元数据由 FPA 直取（§4.12）。
 
 ### 1.2 已知痛点（演进文档 `Docs/MemoryManagement/kpoolmgr_evolution_v2.1.md`）
 
@@ -53,9 +84,11 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
    说明**本仓已经历过一次「结构复杂化失败」**，新方案必须正视碎片率。
 2. flat bitmap 对**任意大小**分配走同一张位图 → 大小混布 →
    外部碎片由 next-fit 缓解但无 size 分档，这是 jemalloc 思想最直接的切入点。
-3. 规划中的 Phase 2-5（`install_hcb_pde` 绕过全局页表锁、
-   内存压力回收闲置 HCB）与 jemalloc 的 extent/decay 思想天然同向。
-4. 每堆固定 2 MiB、每 CPU 16 堆硬上限 —— 无「按需扩展单堆」。
+3. 规划中的 Phase 2-5（`install_hcb_pde` 绕过全局页表锁）与 jemalloc 的
+   extent/decay 思想同向；「压力回收闲置堆」已先行落了一版简化实现
+   （`kpool_sweeper`：3 s 周期 / 5 s 冷判据 / 整堆 offline），尚无 extent
+   级 split/merge 与按页回收。
+4. 每堆固定 2 MiB、每 CPU 16 个 HCB 槽位（按需 online）——无「按需扩展单堆」。
 
 ### 1.3 不可变约束（kemalloc 必须服从）
 
@@ -87,11 +120,13 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 
 - facade：`out_surfaces.cpp` 的 `__wrapped_heap_alloc/free/realloc`
   → `operator new/delete`（panic-on-fail）。
-- 直接调用：`asset_table.cpp`、`fpu_switch.cpp`（`align_require_log2=6`）、
-  `exec_env_prepare.cpp`（Init）、`mem_init.cpp`（multi_heap_enable）。
-- `alloc_flags_t` 实际被用到的位：
-  `align_require_log2`（3 处）、`force_first_linekd_heap`（1 处）；
+- 直接调用（现状，2026-12-11）：`fpu_switch.cpp`（`align_require_log2=6`）、
+  `rfs_platform_kernel.cpp`（运行期对齐）、`exec_env_prepare.cpp`
+  （`FreePagesAllocator::Init` → `multi_heap_enable` 的唯一调用点）。
+- `alloc_flags_t` 实际被用到的位：`align_require_log2`（3 处：
+  `fpu_switch` / `rfs_platform_kernel` / `AddresSpace` 默认 flag）；
   `is_when_realloc_force_new_addr` 无外部使用者。
+  `force_first_linekd_heap` 已随链接堆删除，不再存在。
   → **对齐需求必须保留**（FPU xsave 画布要 64 B 对齐）。
 - `kalloc` 的所有调用点都包在 `interrupt_guard`（关中断）里
   → per-CPU 快路径在本 CPU 上不会被中断重入打断，
@@ -237,13 +272,13 @@ tcache/cache_bin **无锁**（thread-local）。
 |---|---|---|---|
 | 1 | **size class 分档**（sc/sz + slab LCM 页数） | flat bitmap 大小混布 → 外部碎片；HCB_v3 教训是「没有分档的结构化」也失败 | ✅ **核心采纳** |
 | 2 | **per-CPU 无锁快路径**（cache_bin 栈 + 批量 fill/flush） | kalloc 现在 Phase1/2 逐堆抢锁扫描，热点堆失败还要全局扫 | ✅ **核心采纳**；TSD→per-CPU |
-| 3 | **extent 生命周期**（edata + split/merge/coalesce + ecache/eset） | 每堆固定 2 MiB、16 堆硬上限、无扩张收缩；evolution 文档 Phase 2/3 同向 | ✅ 采纳（**简化版**，见 3.3） |
+| 3 | **extent 生命周期**（edata + split/merge/coalesce + ecache/eset） | 每堆固定 2 MiB、每 CPU 16 个 HCB 槽位、无扩张收缩；仅有整堆级冷回收（`kpool_sweeper`）；evolution 文档 Phase 2/3 同向 | ✅ 采纳（**简化版**，见 3.3） |
 | 4 | **decay 平滑回收**（smoothstep + 几何 ticker） | 闲置堆无回收（evolution Phase 3 规划中） | ⚠️ **改造**：内核无 madvise，三态退化为「复用 / 归还 FPA」两态；优先水位线，时间 decay 后置 |
 | 5 | **emap/rtree 地址映射** | 现有 `find_hcb_by_address` 区间法 O(1) 已够用 | ⚠️ **简化**：slab 内按档位反推，见 3.3 |
 | 6 | **ehooks OS 边界** | FPA/页表接口已存在 | ✅ 采纳形态（薄接口） |
-| 7 | per-thread arena 绑定 | 已有每 CPU 16 堆 | ✅ 语义已在，形态待拍板 |
+| 7 | per-thread arena 绑定 | 已有每 CPU 16 个 HCB 槽位（按需 online） | ✅ 语义已在，形态待拍板 |
 | 8 | 无每分配头设计（edata 里存 szind） | 现有 8 B `data_meta` 承担 double-free/canary/realloc | ⚠️ **待拍板**（§5.1），第一阶段不动 |
-| 9 | background thread 驱动回收 | 内核 kthread 可用但增加复杂度 | ✅ **采纳（简化版）**：单个全局 sweeper kthread 作重回收唯一执行者，alloc 路径只发压力信号（见 §4.7） |
+| 9 | background thread 驱动回收 | 已有 `kpool_sweeper` 整堆冷回收雏形 | ✅ **采纳（简化版）**：沿用单个全局 sweeper kthread 作重回收唯一执行者，alloc 路径只发压力信号（见 §4.7） |
 | 10 | prof/ctl/stats/conf/fork/san/zone | — | ❌ 全部剔除；stats 保留现有 `meminfo` 并扩 per-size-class 计数 |
 
 ### 3.2 用户态依赖剔除结论
@@ -333,13 +368,15 @@ tcache/cache_bin **无锁**（thread-local）。
 - `kpool_os_hooks` 薄接口落地（对接 FPA + 页表；
   为 evolution 文档的 `KspacMapMgr::install_hcb_pde` 预留）。
 - 2 MiB 固定堆 → 「slab/large 都可向 hooks 要页」的动态形态；
-  `multi_heap_enable` 的 16 堆上限取消或放宽。
+  每 CPU 16 个 HCB 槽位的上限取消或放宽，统一由 `kemalloc::enable`
+  入口初始化（见 §4.12）。
 - 验收：TCG + 大小混合压测 + 空闲段合并率统计 + 与 evolution
   Phase 2/3 的衔接确认（该文档属规划，需设计方确认是否同批推进）。
 
 **Phase 4 — 回收（sweeper kthread + 水位线 + 闲置归还）**
 - **重回收交给单个全局 sweeper kthread 执行**（执行模型见 §4.7）：
-  `creat_kthread` 派生、`kthread_sleep_hres` 周期睡眠 + 水位线唤醒；
+  `enable` 只登记参数，由 `kemalloc::start_background()` 在 `kthread_ymir`
+  里 `creat_kthread` 派生、`kthread_sleep_hres` 周期睡眠 + 水位线唤醒；
   `sweep()` 三段式（持锁摘批 → 放锁 → 一次性 shootdown + `FreePagesAllocator::free`），
   批量摊销 TLB shootdown。
 - **alloc/free 热路径不做重回收**：压力下只置标志 + 唤醒 sweeper；
@@ -669,9 +706,57 @@ FPA 预留。
 - A 方案下所有 VA 都在同一 1GB 窗口，**无法靠地址区间判归属** → 靠 API 分离
   + tag，而不是靠区间。
 
-**另议（未写入本节）**：kemalloc 元数据自举方案
-（`kemalloc_base` bump + 描述符池 + slab 尾位图 + `first_linekd_heap` 打底）
-尚待设计方拍板。
+**另议（未写入本节）**：kemalloc 元数据的自举落位——链接堆已删除，
+不能再「`first_linekd_heap` 打底」；方向是「FPA 直取、`PHYACC_VA` 直映射、
+描述符池、slab 尾位图」，由 `kemalloc::enable` 统一建（见 §4.12），
+细节尚待设计方拍板。
+
+---
+
+### 4.12 初始化入口：`kemalloc::enable` 一步上线（2026-12-11 设计方提出）
+
+**决定**：把 `exec_env_prepare` 里的 `kpoolmemmgr_t::multi_heap_enable()`
+调用替换为 **`kemalloc::enable()`**——kemalloc 的初始化收口成一个入口，
+启动代码只认「FPA 就绪 → `kemalloc::enable()` → 分配可用」，不再感知内部的
+sc 表、per-CPU cache、extent 池、pbase→idx 表、软配额水位这些条目。
+
+**为什么独立入口而不是继续用 `multi_heap_enable`**：
+
+1. 名字已名实不符：`multi_heap_enable` 早就不只「多堆上线」，kemalloc 还要
+   建 size-class 表、per-CPU 桶、extent 元数据池、反查表；
+2. 调用点唯一（`exec_env_prepare.cpp`），收成一个原子门最省心：
+   一个 `KURD_t` 返回、一处 `boot_halt`、一个 `online` 门；
+3. bisect 友好：初始化条目增加时，调用点不变。
+
+**接口草案**：
+
+```cpp
+namespace kemalloc {
+    KURD_t enable();             // exec_env_prepare：FPA::Init 返回后调用
+    KURD_t start_background();   // kthread_ymir：调度器起来后再调用（sweeper）
+    bool   is_enabled();
+}
+```
+
+迁移期 `kpoolmemmgr_t::multi_heap_enable()` 保留为 `kemalloc::enable()` 的
+薄别名；`kalloc / kfree / realloc` 签名与 `KURD_t` 错误模型不变。
+
+**「一步到位」的边界（不能承诺什么）**：
+
+| 条目 | 归 `enable()` | 说明 |
+|---|---|---|
+| sc 表（`sc_boot` 一次算） | ✅ | 纯计算，无分配 |
+| HCB 控制面 / pbase→idx / extent 元数据池 | ✅ | 由 FPA 直取（`BUDDY_ALLOC_EXACT`），**不得走 `operator new`** |
+| BSP 的 per-CPU 快路径 | ✅ | 启动期就要能分配，BSP 首堆可预 online |
+| 软配额水位 / 回收阈值登记 | ✅ | 只写常量与全局量 |
+| AP 的 per-CPU cache | ❌ | AP 在 `APs_bringup` 才起，由 AP 侧 bring-up 钩子初始化 |
+| sweeper kthread | ❌ | `enable()` 时调度器未起，`creat_kthread` 不可用 → `start_background()` |
+
+**不变量（与 S0–S4 启动链对齐，见 §1.1.1）**：
+
+- `enable()` 之前 `kalloc` → `HEAP_NOT_ONLINE`（`operator new` panic）；
+- `enable()` 内部**禁止**任何 `operator new` / `kalloc`（自举环）；
+- 重复调用返回 `ALREADY_ENABLED`；失败 fail-closed，`boot_halt` 于调用点。
 
 ---
 
@@ -687,10 +772,11 @@ FPA 预留。
    已知分配多为小对象（FPU 画布 ≤2432 B、asset_table 等），
    但缺真实尺寸分布数据 —— 是否先在现有 `meminfo` 加 per-size-class
    计数跑一轮 TCG/真机再定？
-3. **arena/堆形态**：保留「first_linekd_heap + 每 CPU 16 堆」
+3. **arena/堆形态**：保留「每 CPU 16 个 HCB 槽位（按需 online）」
    作为 size class 的宿主，还是 Phase 3 直接改成 jemalloc 式
-   「全局 bins + per-CPU 缓存」并废弃 16 堆上限？（影响
-   `force_first_linekd_heap` flag 与 `find_hcb_by_address`）
+   「全局 bins + per-CPU 缓存」并废弃槽位上限？（影响
+   `find_hcb_by_address` 与 pbase→idx 反查表形态；
+   `force_first_linekd_heap` flag 已随链接堆删除，不再是约束）
 4. **sweeper 粒度已定，锁争用待证伪**：sweeper 采用**单个全局线程**
    （定案，见 §4.7），跨核锁争用暂不处理。剩余问题仅为「何时判定需要改
    per-CPU」——需要一个可观测判据（如 sweeper 单次 sweep 耗时 / 锁等待
