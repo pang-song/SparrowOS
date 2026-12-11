@@ -18,8 +18,11 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "memory/FreePagesAllocator.h"
 #include "util/OS_utils.h"
+#include "ktime.h"          // ktime::get_microsecond_stamp：冷堆回收时间戳
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include <cstring>
+
+static inline uint64_t kpool_now_us() { return ktime::get_microsecond_stamp(); }
 
 // ════════════════════════════════════════════════════════════════
 // kpoolmemmgr_t — HCB_v2.1 全局堆管理器 (flat bitmap)
@@ -206,8 +209,10 @@ KURD_t kpoolmemmgr_t::alloc_heap(uint32_t idx)
     }
 
     KURD_t rc = HCB_ARRAY[idx].online(HCB_DEFAULT_SIZE);
-    if (success_all_kurd(rc))
+    if (success_all_kurd(rc)) {
         pbase_idx_insert(HCB_ARRAY[idx].data_pbase, idx);
+        HCB_ARRAY[idx].last_alloc_us = kpool_now_us();
+    }
     return rc;
 }
 
@@ -232,6 +237,51 @@ KURD_t kpoolmemmgr_t::free_heap(uint32_t idx)
     if (success_all_kurd(rc) && pbase != 0)
         pbase_idx_remove(pbase);
     return rc;
+}
+
+// ── 冷堆回收 ──
+// 单线程（kthread_ymir 的 kpool_sweeper）遍历全部 HCB：
+//   valid && 无活跃分配（used_bytes==0 && entry_count==0 && 全空闲位图）
+//   && now - last_alloc_us >= idle_us  → offline，归还 FPA 物理页 + 摘反查表。
+// 逐堆 try_lock：抢不到就跳过（该堆正被 alloc/free 使用，下个 3s 周期再看）。
+uint32_t kpoolmemmgr_t::sweep_cold_heaps(uint64_t idle_us)
+{
+    if (!is_muli_heap_enabled || HCB_ARRAY == nullptr || idle_us == 0)
+        return 0;
+
+    const uint64_t hcb_count = (uint64_t)logical_processor_count
+                             * (1u << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
+    const uint64_t now = kpool_now_us();
+    uint32_t reclaimed = 0;
+
+    for (uint64_t i = 0; i < hcb_count; ++i) {
+        HCB_v2* hcb = &HCB_ARRAY[i];
+        spintrylock_try_interrupt_about_guard _g(&hcb->hcb_lock);
+        if (!_g.is_locked())
+            continue;
+        if (!hcb->valid)
+            continue;
+
+        // “纯空闲”：没有任何活跃分配，位图整段空闲。
+        if (hcb->cache_.entry_count != 0 || hcb->used_bytes() != 0 ||
+            hcb->cache_.free_bit_count != hcb->total_bits_)
+            continue;
+
+        // 刚 online 过、还没分配过的堆用 online 时间戳兜底。
+        if (hcb->last_alloc_us == 0 || now < hcb->last_alloc_us)
+            continue;
+        if (now - hcb->last_alloc_us < idle_us)
+            continue;
+
+        const phyaddr_t pbase = hcb->data_pbase;
+        KURD_t rc = hcb->offline();
+        if (!success_all_kurd(rc))
+            continue;
+        if (pbase != 0)
+            pbase_idx_remove(pbase);
+        ++reclaimed;
+    }
+    return reclaimed;
 }
 
 // ── 诊断快照 ──
@@ -334,6 +384,7 @@ void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags
             }
             contain = hcb->alloc(ptr, size, flags);
             if (success_all_kurd(contain)) {
+                hcb->last_alloc_us = kpool_now_us();
                 no_succes_report = contain;
                 return ptr;
             }
@@ -353,6 +404,7 @@ void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags
             }
             contain = hcb->alloc(ptr, size, flags);
             if (success_all_kurd(contain)) {
+                hcb->last_alloc_us = kpool_now_us();
                 no_succes_report = contain;
                 return ptr;
             }
@@ -400,6 +452,7 @@ void* kpoolmemmgr_t::realloc(void* ptr, KURD_t& no_succes_report, uint64_t size,
         no_succes_report = contain;
         return nullptr;
     }
+    hcb->last_alloc_us = kpool_now_us();
     no_succes_report = contain;
     return ptr;
 }

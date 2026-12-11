@@ -22,6 +22,7 @@
 #include "boot/memdump_boot.h"                               // TEST_MEMDUMP 启动期转储
 #include "Scheduler/sleep_sync_selftest.h"                   // TEST_SYNC 合成回归
 #include "arch/x86_64/mem_init.h"                            // logical_processor_count（panic 探针选核）
+#include "memory/kpoolmemmgr.h"                              // sweep_cold_heaps（冷堆回收）
 
 // ── 运行模式开关 ──────────────────────────────────────────────
 // 世界选择已上收为启动期 boot_cfg.ymir，见 boot/boot_cfg.h。
@@ -39,6 +40,22 @@ static void* panic_probe_thread(void*)
     kthread_sleep_hres(200000);                       // 200ms（该接口单位 µs）
     volatile uint64_t* p = (volatile uint64_t*)0;
     *p = 0xdeadbeef;                             // 写地址 0 → #PF，errcode 存在
+    return nullptr;
+}
+
+// ── kpool 冷堆 sweeper：3s 高精度周期，单线程扫全部 HCB ──
+//   “冷” = valid + 纯空闲（无活跃分配）+ 距上次成功分配 >= 5s。
+//   回收 = HCB_v2::offline：FPA 物理页归还 + pbase→idx 反查表摘除。
+static void* kpool_sweeper_thread(void*)
+{
+    constexpr uint64_t kSweepPeriodUs = 3000000;   // 3s
+    constexpr uint64_t kColdIdleUs    = 5000000;   // 5s
+    for (;;) {
+        kthread_sleep_hres(kSweepPeriodUs);
+        const uint32_t n = kpoolmemmgr_t::sweep_cold_heaps(kColdIdleUs);
+        if (n != 0)
+            pr_info("[kpool] sweeper reclaimed %u cold heap(s)\n", (unsigned)n);
+    }
     return nullptr;
 }
 
@@ -102,6 +119,21 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         nvme_parallel_init_all();
 
         spawn_kshell_frontend();
+
+        // kpool 冷堆回收：3s 周期，回收 5s 无新分配的纯空闲堆（单线程扫全部）
+        {
+            kthread_creating_package kp = {};
+            kp.func_raw   = (uint64_t)kpool_sweeper_thread;
+            kp.launch_pid = 0;
+            kp.name       = "kpool_sweeper";
+            KURD_t kp_k{};
+            uint64_t sweeper_tid = creat_kthread(&kp, &kp_k);
+            if (error_kurd(kp_k))
+                pr_warn("[kpool] sweeper spawn failed\n");
+            else
+                pr_info("[kpool] sweeper tid=%llu (3s period, 5s cold)\n",
+                        (unsigned long long)sweeper_tid);
+        }
 
         // ── panic 冒烟探针按场景 spawn（3=线程中 / 4=AP 线程中）──
         if (panic_mvp >= 3) {

@@ -402,6 +402,7 @@ KURD_t kpoolmemmgr_t::HCB_v2::offline()
     vbase_ = 0;
     bitmap_va_ = 0;
     total_size_ = 0;
+    last_alloc_us = 0;
     return success;
 }
 

@@ -195,6 +195,7 @@ private:
         bool      owns_phys  = false;   // true = data/bitmap 物理页由本堆持有，offline 负责归还
         uint32_t  total_size_ = 0;
         uint32_t  total_bits_ = 0;     // total_size_ / BYTES_PER_BIT
+        uint64_t  last_alloc_us = 0;   // 最近一次成功分配（或 online）的时间戳，冷堆回收判据
 
         vaddr_t   bitmap_va_ = 0;
         phyaddr_t bitmap_pbase = 0;
@@ -261,6 +262,12 @@ public:
                          uint64_t size, alloc_flags_t flags = default_flags);
     static void  clear(void* ptr);
     static KURD_t multi_heap_enable();
+
+    // ── 冷堆回收（kthread_ymir 的 kpool_sweeper 调用）──
+    // 单线程遍历全部 HCB：valid && 纯空闲（无活跃分配）&&
+    // now - last_alloc_us >= idle_us 的堆执行 offline（归还 FPA 物理页）。
+    // 返回回收的堆数量。锁：逐堆 try_lock，抢不到跳过（下一周期再看）。
+    static uint32_t sweep_cold_heaps(uint64_t idle_us);
     static void   kfree(void* ptr);
 
     kpoolmemmgr_t() = default;

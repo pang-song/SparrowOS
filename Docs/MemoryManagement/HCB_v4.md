@@ -181,6 +181,19 @@ Phase 2: 其他 CPU 的 HCB，try_lock，偷取
 （原 Phase 3 `first_linekd_heap` 自旋回退随链接堆删除；Phase 1/2 都失败时
 返回 `REASON_CODE_NO_AVALIABLE_MEM`。）
 
+### 冷堆回收（kpool_sweeper）
+
+- `kthread_ymir` NORMAL 分支 spawn `kpool_sweeper` 内核线程。
+- 周期 3s 高精度睡眠（`kthread_sleep_hres(3_000_000)`），单线程遍历全部 HCB。
+- “冷堆”判据（同时满足）：
+  - `valid`
+  - 纯空闲：`used_bytes()==0`、`cache_.entry_count==0`、`free_bit_count==total_bits_`
+  - `now - last_alloc_us >= 5s`
+- 回收动作：逐堆 `hcb_lock` try-lock（抢不到跳过，下周期再看）→
+  `HCB_v2::offline()` 归还 FPA 的 data/bitmap 物理页 → `pbase_idx_remove`。
+- `last_alloc_us` 在 `online` / `kalloc` / `realloc` 成功时刷新；
+  offline 时清零。后续 kalloc 命中无效 HCB 会按需重新 online。
+
 具体实现见 kpoolmemmgr.cpp `kpoolmemmgr_t::kalloc()`。
 
 ```cpp
