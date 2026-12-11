@@ -237,7 +237,7 @@ tcache/cache_bin **无锁**（thread-local）。
 | 6 | **ehooks OS 边界** | FPA/页表接口已存在 | ✅ 采纳形态（薄接口） |
 | 7 | per-thread arena 绑定 | 已有每 CPU 16 堆 | ✅ 语义已在，形态待拍板 |
 | 8 | 无每分配头设计（edata 里存 szind） | 现有 8 B `data_meta` 承担 double-free/canary/realloc | ⚠️ **待拍板**（§5.1），第一阶段不动 |
-| 9 | background thread 驱动回收 | 内核 kthread 可用但增加复杂度 | ❌ 第一版剔除，走 alloc/free 路径 deferred work |
+| 9 | background thread 驱动回收 | 内核 kthread 可用但增加复杂度 | ✅ **采纳（简化版）**：sweeper kthread 作重回收唯一执行者，alloc 路径只发压力信号（见 §4.7） |
 | 10 | prof/ctl/stats/conf/fork/san/zone | — | ❌ 全部剔除；stats 保留现有 `meminfo` 并扩 per-size-class 计数 |
 
 ### 3.2 用户态依赖剔除结论
@@ -264,7 +264,8 @@ tcache/cache_bin **无锁**（thread-local）。
    简单链表 + `fb` bitmap 找非空档，稳定后再上 ph。
 3. **decay → 水位线优先**：内核回收的目标是「归还 FPA 页给 buddy」，
    触发条件是内存压力/闲置，不是时间。smoothstep 算法保留为
-   后续可选（若出现「渐进缩堆」需求再引入）。
+   后续可选（若出现「渐进缩堆」需求再引入）。**重回收的执行者不在
+   alloc 热路径，而是线程上下文的 sweeper kthread（见 §4.7）。**
 
 ---
 
@@ -330,13 +331,18 @@ tcache/cache_bin **无锁**（thread-local）。
 - 验收：TCG + 大小混合压测 + 空闲段合并率统计 + 与 evolution
   Phase 2/3 的衔接确认（该文档属规划，需设计方确认是否同批推进）。
 
-**Phase 4 — 回收（水位线 + 闲置归还）**
-- 空闲 extent → 归还 FPA 的触发：水位线（FPA free bytes 低于阈值
-  时扫 free-list 归还）+ 闲置堆 offline（复用现有 `offline()` 路径）。
-- deferred work 挂在 alloc/free 慢路径（几何 ticker 摊薄，照
-  `arena_decay_tick` 思想），不引入 background kthread。
-- smoothstep/时间 decay 明确**后置为可选项**。
-- 验收：内存压力场景（大分配失败 → 回收 → 重试成功）TCG 脚本。
+**Phase 4 — 回收（sweeper kthread + 水位线 + 闲置归还）**
+- **重回收交给 sweeper kthread 执行**（执行模型见 §4.7）：
+  `creat_kthread` 派生，`kthread_sleep_hres` 周期睡眠 + 水位线唤醒；
+  `sweep()` 三段式（持锁摘批 → 放锁 → 一次性 shootdown + `FreePagesAllocator::free`），
+  批量摊销 TLB shootdown。
+- **alloc/free 热路径不做重回收**：压力下只置标志 + 唤醒 sweeper；
+  **仅线程上下文的分配**可在压力下同步调一次 `sweep()` 兜底；
+  中断/#NM 上下文绝不调 `sweep()`（见 §4.7 硬约束）。
+- 触发策略第一版从简：**水位线**（FPA free bytes 低于阈值）+ **简单老化**
+  （idle 超过 T 归还）；smoothstep/时间 decay 仍**后置为可选项**。
+- 验收：内存压力场景（大分配失败 → sweeper 回收 → 重试成功）TCG 脚本；
+  以及「#NM 懒分配在高压力下不再杀任务」的回归。
 
 **Phase 5 — 拆旧与清理**
 - flat bitmap 扫描路径退役（或留 TEST_MODE 对照基线）；
@@ -379,6 +385,12 @@ spinlock + cli。** 依据（均已在代码中核实）：
    批量 fill/flush 把加锁频率降到每 N 次；「锁外分配新 slab、锁内重试」
    把临界区压到 bitmap/list 级。剩余成本仅是短临界区内的中断延迟
    （微秒、有界），同 Linux SLUB。
+5. **重回收的上下文约束（2026-12-11 追加）**：`broadcast_invalidate_tlb`
+   （`out_surfaces.cpp:317`）内部强制 `enable_interrupt_guard`（把 IF 开回 1）
+   并阻塞等全核回报 —— 所以「拆映射 + TLB shootdown + 归还 FPA」这组
+   动作**既不能在持 IRQ-safe 锁时做**（会自开中断、破坏临界区），
+   **也不能在中断/#NM 上下文做**。这条硬约束直接推出：重回收必须由
+   线程上下文的 sweeper kthread 执行（见 §4.7）。
 
 **落地形态：**
 
@@ -433,6 +445,48 @@ jemalloc 为 **BSD-2-Clause**：直接复制源文件必须保留版权声明；
 | 回归 | `Tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL` 且 `REASON=MATCH` |
 | 多核 | KVM + `meminfo` 统计核对（Phase 2 后） |
 
+### 4.7 回收执行模型：sweeper kthread（2026-12-11 讨论定案）
+
+**结论**：重回收（拆映射 + TLB shootdown + 归还 FPA）交给一个
+sweeper kthread 执行；alloc/free 热路径只发压力信号，不自己做重回收。
+
+**为什么必须在线程上下文**（三条，均已在代码核实）：
+
+1. `broadcast_invalidate_tlb` 内部强制开中断并阻塞等全核回报 →
+   不能持 IRQ-safe 锁调用、不能在中断/#NM 上下文调用（§4.3 第 5 条）。
+2. #NM 懒分配失败即斩杀任务（`fpu_switch.cpp:176-182`，注释「#NM 侧走斩杀」），
+   没有「等回收再重试」的出口 → 必须**主动/提前**回收，而不能等分配
+   失败再抢救。
+3. 批量回收把多段 extent 攒进一个 seg 包、一次 shootdown 摊销
+   （`broadcast_invalidate_tlb` 本就支持分块），吞吐远好于每次分配
+   附带一次 IPI。
+
+**执行模型（`sweep()` 只写一份，两类调用者）：**
+
+```
+sweep(deadline):
+  1. 持 extent free-list 锁，摘下 ≤N 个 idle extent（detach 批）
+  2. 放锁（并断言处于线程上下文 / 可开中断）
+  3. 组装 seg 包 → 一次性 broadcast_invalidate_tlb
+                   → FreePagesAllocator::free 逐段归还
+```
+
+调用者：
+- **sweeper kthread**：周期 `kthread_sleep_hres` + 水位线唤醒（主路径）；
+- **线程上下文的分配**：压力下可同步调一次 `sweep()` 兜底；
+- **中断 / #NM 上下文：只置压力标志 + 唤醒 sweeper，绝不调 `sweep()`。**
+
+**策略（第一版从简）**：水位线（FPA free bytes 低于阈值）+ 简单老化
+（idle 超过 T 归还）；smoothstep/时间 decay 仍后置。
+
+**新增硬约束（落地时写入 `Docs/LockDiscipline.md`）**：任何上下文都不得
+在持 IRQ-safe 自旋锁期间调用 `broadcast_invalidate_tlb`（它自开 IF=1）；
+`detach → 放锁 → shootdown + free` 的顺序不可颠倒。
+
+**为什么这样反而更简单**：把「上下文二态 + ticker + 内联配额」这些
+每 N 次分配都要判的复杂度，换成「一条线程 + 一次性时序约束」；
+重回收逻辑只写一份、永远在线程上下文、可被测试同步触发。
+
 ---
 
 ## 5. 待设计方拍板的问题
@@ -450,9 +504,11 @@ jemalloc 为 **BSD-2-Clause**：直接复制源文件必须保留版权声明；
    作为 size class 的宿主，还是 Phase 3 直接改成 jemalloc 式
    「全局 bins + per-CPU 缓存」并废弃 16 堆上限？（影响
    `force_first_linekd_heap` flag 与 `find_hcb_by_address`）
-4. **回收触发**：水位线（内存压力）够不够？是否需要时间维度
-   （闲置 N 秒归还）？（决定 Phase 4 范围与是否引入时钟依赖）
-5. **代码来源**：§4.4 的「结构头复制 + 核心重写」方案，
+4. **sweeper 粒度与触发**：sweeper 用**单个全局 kthread**（简单，
+   但扫 per-CPU free-list 有跨核锁竞争）还是**每 CPU 一个**
+   （无跨核竞争，但 N 条线程）？触发用纯水位线，还是「水位线 + 闲置
+   老化」？重回收已定由线程上下文执行（§4.7），此处只定形态与策略。
+5. **代码来源**：§4.5 的「结构头复制 + 核心重写」方案，
    还是全部重写 / 全部复制（带 license）？
 6. **与 evolution 文档的关系**：Phase 3 的动态堆与
    `kpoolmgr_evolution_v2.1.md` Phase 2/3（PDE 直管、压力回收）
