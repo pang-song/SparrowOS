@@ -403,6 +403,34 @@ void test_extent() {
     check_invariants(0);
 }
 
+// ── extent 空闲老化 ───────────────────────────────────────────────────────
+void test_extent_aging() {
+    size_t size = g_small + 4096;  // 至少 2 页
+    void* e = alloc(size);
+    CHECK(e != nullptr);
+    CHECK_STATUS(kemalloc::free(e), status::ok);
+    extent::stats_t s0 = extent::stats();
+    CHECK(s0.free_count > 0);
+    CHECK(s0.free_pages > 0);
+
+    // 阈值未到：不动。
+    sweeper::set_extent_idle_us(1000000);
+    (void)sweeper::sweep_step(os::now_us());
+    extent::stats_t s1 = extent::stats();
+    CHECK(s1.free_count == s0.free_count);
+    CHECK(s1.free_pages == s0.free_pages);
+
+    // 喂超过阈值的时间戳：归还后 free_count/free_pages 下降。
+    sweeper::set_extent_idle_us(10);
+    uint64_t future = os::now_us() + 1000;
+    (void)sweeper::sweep_step(future);
+    extent::stats_t s2 = extent::stats();
+    CHECK(s2.free_count < s1.free_count);
+    CHECK(s2.free_pages < s1.free_pages);
+    sweeper::set_extent_idle_us(1000000);
+    check_invariants(0);
+}
+
 // ── pagemap 扩容 ─────────────────────────────────────────────────────────
 void test_pagemap_growth() {
     const uint32_t kCount = g_quick ? 600 : 1200;
@@ -628,6 +656,7 @@ int main(int argc, char** argv) {
     test_invalid();
     test_extent();
     test_sweeper();
+    test_extent_aging();
     test_pagemap_growth();
     test_concurrent(2);
     test_concurrent(4);

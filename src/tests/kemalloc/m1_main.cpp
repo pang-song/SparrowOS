@@ -318,8 +318,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[m1] enable failed\n");
         return 1;
     }
-    sweeper::set_sweep_period_us(2000);
     sweeper::set_cold_idle_us(3000);
+    sweeper::set_extent_idle_us(5000);  // M2b extent 老化（ms 级便于触发）
     if (sweeper::start_background() != status::ok) {
         fprintf(stderr, "[m1] sweeper start failed\n");
         return 1;
