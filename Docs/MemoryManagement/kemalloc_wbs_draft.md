@@ -259,4 +259,50 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 
 ---
 
+## 7. 实施进度（2026-12-12）
+
+### 7.1 里程碑
+
+| 里程碑 | 状态 | 证据 |
+|---|---|---|
+| M0 双态骨架 | ✅ | `bc0b380`；同一 TU 两套 flags 编译 |
+| M1 用户态整单元集成测试 | ✅ | `ea7326a`；`m1-full` 8 线程 × 1e6 = 8,000,000 op，`corruption=0 unexpected=0 oom=0`，`slab=0 / slab_alloc=0 / ext_live=0`；ASan/UBSan、TSan 零报告 |
+| M2 内核替换 | ⬜ | 待开工 |
+| M3 KVM 系统测试 | ⬜ | 待开工 |
+| M4 辞旧 | ⬜ | 待开工 |
+
+代码位置：核心 `src/memory/kemalloc/`、头文件 `src/include/memory/kemalloc/`、
+宿主移植层与测试 `src/tests/kemalloc/`。
+
+### 7.2 已落地能力
+
+- sc 表（4K 默认、8K 可配）、slab 分档、无 `data_meta` 反查；
+- 侧表元数据池 + page→span 哈希（`meta_pool` / `pagemap`）；
+- per-CPU cache、每 class bin 锁、批量补货/清空；
+- extent 大对象（页粒度、split/merge、按页数分档 free-list）；
+- `guard.h` 统一 RAII（无裸 `lock_guard`）；
+- sweeper：`sweep_step(now_us)` + `start/stop_background` + 四计数；
+- M1 集成测试：混合 alloc/free/realloc、跨线程 free、pattern 校验、
+  drain + validate + snapshot 零泄漏。
+
+### 7.3 与设计的偏差 / 待拍板
+
+1. **per-CPU cache 从无锁改为每 CPU 叶子锁**：sweeper 要 flush 别的 CPU 的
+   cache，当前用 `cache_lock` 保护指针数组。若坚持「快路径完全无锁」，需改
+   成 owner-driven flush（sweeper 只置标志、owner 自己 flush）。已登记
+   `Docs/LockDiscipline.md`，待设计方拍板。
+2. **extent 空闲链暂不回收**：`extent::free` 把 span 挂在按页数分档的
+   free-list 上；sweeper 目前只 flush cache，不解冻空闲 extent。M3 内存压力
+   前必须补「idle extent 老化 → 归还 FPA」。
+3. **extent 上限 4 MiB 定长分档**（`MAX_PAGES=1024`）；`set_max` 已钳制到
+   4 MiB 并在头文件注明。要支持更大需换分档结构。
+4. **跨 CPU double-free 延迟检测**：同一 cache 内立即报；跨线程到 flush 才由
+   位图检出，M1 不依赖即时报错。
+5. **sweeper 宿主线程 detached**：`stop_background` 轮询退出；M2 接内核时换成
+   可 join 的 kthread 句柄。
+6. **`alloc_fail_after_sweep` 正常路径为 0**：只有 OOM 兜底触发 sweep 后仍
+   失败才计数；M3 需用注入/压力场景验证非零路径。
+
+---
+
 *本文件为执行计划 draft：里程碑与验收口径由设计方拍板；决策依据在 commit message。*
