@@ -521,7 +521,7 @@ sweeper kthread** 执行；alloc/free 热路径只发压力信号，不自己做
 >
 > **与 §4.8 的衔接**：数据域定案 A（复用主窗口）后，数据路径不再有
 > 「拆映射 + shootdown」，sweep 收敛为 `detach → free FPA`；此处的
-> shootdown 仅调试档隔离区间（§4.9 L4）启用时才保留。
+> shootdown 仅将来启用隔离区间调试档时才保留。
 
 **为什么必须在线程上下文**（三条，均已在代码核实）：
 
@@ -548,6 +548,12 @@ sweep(deadline):
 - **全局 sweeper kthread**：周期 `kthread_sleep_hres` + 水位线唤醒（主路径）；
 - **线程上下文的分配**：压力下可同步调一次 `sweep()` 兜底；
 - **中断 / #NM 上下文：只置压力标志 + 唤醒 sweeper，绝不调 `sweep()`。**
+
+**实现位置（2026-12-11 定案）**：sweeper 的**逻辑与状态机在 TU 内**
+（`sweep_step()` / `start_background()` / 计数），线程创建与睡眠经移植层
+`os::thread_start` / `os::sleep_us`——内核接 `creat_kthread` +
+`kthread_sleep_hres`，宿主测试接 `pthread_create` + `nanosleep`。这样 sweeper
+与分配器同源，也能被宿主用假时钟确定性驱动。
 
 **可观测计数（2026-12-11 设计方要求，三个都计上，用于判断何时拆 per-CPU）**：
 
@@ -595,7 +601,7 @@ sweep(deadline):
 **对 §4.7 sweeper 的影响（重要）**：数据域在窗口里是**常驻映射**，
 回收 = 直接 `FreePagesAllocator::free`；sweep 的「拆映射 + shootdown」这一腿
 **对数据路径整段消失**（bitmap 等元数据帧同理）。sweep 收敛为
-`detach idle extent → free FPA`。仅当调试档启用隔离区间（§4.9 L4）时才恢复 shootdown。
+`detach idle extent → free FPA`。仅当将来启用隔离区间调试档时才恢复 shootdown。
 
 **连带结论**：`kpoolmgr_evolution_v2.1.md` 的 Phase 2
 （`install_hcb_pde` 绕过全局页表锁）**对堆数据映射不再需要**——
@@ -613,52 +619,17 @@ A 方案下堆根本不碰页表。该 Phase 只对「将来需要独立 VA 的�
 - `alloc_flags_t.force_first_linekd_heap` 已随链接堆删除，不再是约束。
 
 **明确接受的代价**：无 MMU #PF 兜底；use-after-free 在直接映射下不再 fault，
-而是静默读到已易主的数据。→ 由 §4.9 的软件/插桩层兜，**不以隔离性做选型依据**。
+而是静默读到已易主的数据。→ 生产不做 §4.9 护栏分层，检测责任下放测试期
+（ASan/TSan + 不变量巡检），**不以隔离性做选型依据**。
 
-### 4.9 安全护栏分层：放弃 #PF 作为架构依据（2026-12-11 定案）
+### 4.9 安全护栏分层（2026-12-11 决定：不做）
 
-**前提结论**：A / B **都杜绝不了静默损坏**，所以：
-① 不以「防不防静默损坏」做 A/B 选型（数据域已按 §4.8 选 A）；
-② 不把 #PF range tripwire 当架构驱动（命中面太窄：只有越过整段映射尾页才炸，
-堆内、越邻堆皆静默，且同帧在窗口仍有别名）。
+> 设计方 2026-12-11 决定：**本层不做**。生产路径不引入 canary / tail_magic /
+> `-Werror` 门禁 / KASAN-lite / span 类型等护栏分层；§4.8 直接映射下的
+> 静默损坏风险**明确接受**，不为它增加生产复杂度。
 
-安全性改由下列**分层**兜底，按成本/ROI 排：
-
-| 层 | 手段 | 能抓什么 | 何时 |
-|---|---|---|---|
-| **L0 生产·软件绊线** | 修 `check_canary`、Debug tail_magic、slab 元数据放尾 | 每分配级小越界（granular，只在 free/下次 alloc 时） | **现在做** |
-| **L1 编译期门禁** | `alloc_size/access/nonnull/warn_unused_result` 属性 + 逐类 `-Werror=` + `static_assert` | 静态对象越界、已知大小 memcpy、分配器不变量 | **现在做** |
-| **L2 静态分析 CI** | GCC `-fanalyzer`（只扫 `src/memory/` 与分配调用方） | 泄露 / double-free / UAF 模式、部分已知边界 | 中期 |
-| **L3 span 类型** | `kalloc` 返回带 size 的 `kpool_span<T>`，元素访问 debug 越界 panic | 把「大小」编码进类型，让静态/运行检查都够得着 | 中期 |
-| **L4 KASAN-lite** | 影子内存 + 红区 + quarantine（编译插桩、运行校验） | **运行期偏移堆越界 / UAF**——唯一能覆盖主流形态 | 单独 WP |
-| **L5 测试** | 宿主单测 + 随机/属性测试（复用 `-DTEST_MODE` 基建） | 分配器逻辑 bug（如 bitmap shift-64） | 持续 |
-
-**L0 落地（现在）**：
-
-- 删除每分配头后，canary / double-free 的判据全部来自 slab 元数据：
-  region 尾部 canary 由 slab 头（或尾位图）记录，free 时核对；
-  double-free 靠 region 的 alloc 位 + slab 状态判。
-- `check_canary` 当前是**空转**（检测到 0xFF 被改只 `break`，`free()` 忽略返回值）
-  —— 必须改成命中即 `FATAL`（Release 计数上报、Debug 可 panic）。
-- Debug 加 `tail_magic = imul(ptr, GOLDEN) ^ reg_size`（reg_size 由 slab 元数据取）。
-- Phase 1 把 **slab 元数据放每 slab 末尾**：region 越界过最后一个 region
-  就踩元数据 → 下次 alloc/free 立即炸（不需要 MMU）。
-- size class 分档后 padding 变大（最大到档差），canary 覆盖远好于现在的 ≤7 B。
-
-**L1 落地（现在，沿用宪法 §3.4.1 的「真实缺陷前兆 → 固定为 -Werror」套路）**：
-
-- `kalloc(size)` → `__attribute__((alloc_size(1), warn_unused_result))`；
-  `kcalloc_array(n,sz)` → `alloc_size(1,2)`；`mem*` 包装 → `access(...)`；`nonnull`。
-- 逐类开并清零后提 error：`-Warray-bounds`、`-Wstringop-overflow`、
-  `-Wstringop-overread`、`-Walloc-size-larger-than`、`-Wrestrict`、
-  `-Wshift-count-overflow`；先限 `src/memory/`，归零后再考虑全局。
-- **现实约束**：这些警告依赖优化，Debug(`-O0`) 基本不出，主要活在 Release/CI 门禁。
-- 分配器不变量 `static_assert`：sc 表宏/循环一致、slab LCM 页数整除、
-  bitmap 覆盖 = total_bits、类表单调递增（对标 jemalloc `sc.c:228`）。
-
-**边界（写死，防止过度承诺）**：编译期静态分析**堵不住**「`kalloc` 返回块 +
-运行期偏移」的越界——堆块大小是运行期事实，不可判定。L1/L2 提高下限与可回归性，
-真正的堆越界覆盖靠 L4；「杜绝静默损坏」在裸机 + 运行期大小的世界里做不到。
+越界 / UAF 的检测责任下放**测试期**：宿主侧 ASan / TSan / UBSan +
+分配器不变量巡检（见 `kemalloc_wbs_draft.md` 的 M1）。生产环境不加检测层。
 
 ---
 
@@ -824,13 +795,19 @@ jemalloc `ehooks`）：
 | 接口 | 内核实现 | 宿主测试实现 |
 |---|---|---|
 | `alloc_pages(size, align_log2)` / `free_pages(base, size)` | `FreePagesAllocator`（`BUDDY_ALLOC_EXACT`） | `mmap` / `free` |
-| `lock_t` acquire/release | `spintrylock_*` + 先关中断 | 互斥锁 / no-op |
+| `lock_t` acquire/release | `spintrylock_*` + 先关中断 | `pthread_mutex_t` |
+| `irq_save()` / `irq_restore(tok)` | `cli` / `sti`（保存 IF） | `pthread_sigmask` 屏蔽测试信号集 |
+| `cpu_id()` | `fast_get_processor_id()`（GS） | 线程终生固定的 slot（非 `sched_getcpu`） |
 | 单调时钟（decay/老化用） | `ktime::get_microsecond_stamp` | `clock_gettime` |
+| `thread_start()` / `sleep_us()`（sweeper 用） | `creat_kthread` / `kthread_sleep_hres` | `pthread_create` / `nanosleep` |
 | 失败返回 | `KURD_t` | 断言 / errno 风格 |
 
 **库内纪律**：库本体不 `#include` 内核私有头，只依赖移植层与 `abi/`
-公共定义；这样同一份 TU 能在 `kernel.elf` 与宿主测试（`src/tests/`
-的 `-DTEST_MODE` 基建）里编译运行。
+公共定义；不允许内联汇编 / 特权指令（CI grep 兜），平台差异只经 `os::`。
+这样同一份 TU 能在 `kernel.elf` 与宿主测试（`src/tests/` 的 `-DTEST_MODE`
+基建）里编译运行。**用户态没有真 `cli`**：`irq_save` 在宿主侧退化为
+`pthread_sigmask` 屏蔽异步信号；per-CPU 的等价物是线程终生固定的 id，
+这样线程被抢占/迁移不会破坏无锁假设（细节见 WBS §1.2）。
 
 **新旧交替（辞旧条件）**：老 `kpoolmemmgr_HCBv2.cpp`（flat bitmap）保留为
 对照/回退，直到 kemalloc 在编译+测试+冷却后**完全顶替**老路径的全部工作，
@@ -842,7 +819,7 @@ jemalloc `ehooks`）：
 
 1. **`data_meta` 8 B 头**【已定案·2026-12-11】彻底删除，全面对齐
    jemalloc：ptr 无前置头，size class 由 slab/edata 元数据反查，Phase 1
-   范围相应扩大（见 §4.2 Phase 1、§4.9 L0）。
+   范围相应扩大（见 §4.2 Phase 1）。
 2. **小/大对象分界值**【已定案·2026-12-11】BSS 可调、`enable()` 期生效：
    `boot_cfg` 可在 enable 前覆盖默认 4 KiB；enable 后不重算表。运行期可写
    的是策略参数（软配额/水位/冷判阈值）（见 §4.11）。
@@ -869,7 +846,7 @@ jemalloc `ehooks`）：
 临界区在关中断之下。不再列入待拍板。）
 
 （数据域落位 A/B 之争已定案，见 §4.8：复用主物理窗口、放弃 #PF 依据；
-安全护栏分层见 §4.9。不再列入待拍板。第 6 问「PDE 直管」对堆数据映射
+§4.9 安全护栏分层决定不做。不再列入待拍板。第 6 问「PDE 直管」对堆数据映射
 已失去对象（§4.8 下堆不碰页表），仅剩「其他子系统是否复用」的讨论。）
 
 （内存预算已定案，见 §4.10：只做软配额 + sweeper 压力；FPA 保持只认
