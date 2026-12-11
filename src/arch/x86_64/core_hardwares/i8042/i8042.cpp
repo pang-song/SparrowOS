@@ -633,10 +633,13 @@ static KURD_t i8042_bringup_once(){
     KURD_t vec_kurd;
     uint8_t vec = out_interrupt_vec_alloc_by_apicid(&token, target_apicid, &vec_kurd);
     if(vec == 0xff || error_kurd(vec_kurd)){
-        //panic
+        pr_warn("[i8042] irq vector alloc failed (apicid=%u); degraded\n",
+                (unsigned)target_apicid);
+        return i8042_fail();
     }
 
-    // 5) IOAPIC RTE（最后才解掩码；第 4 跳补错误检查）
+    // 5) IOAPIC RTE（最后才解掩码）。注册失败要回收向量再降级，
+    //    不能让「向量已分配、RTE 未挂」的半成品留在目标核 token 表里。
     ioapic_driver::compact_flag flag={
         .vec=vec,
         .trigger_mode=0,
@@ -644,7 +647,14 @@ static KURD_t i8042_bringup_once(){
     };
     flag.target_apicid=(uint8_t)target_apicid;
     KURD_t kurd=main_router->irq_regist(1,flag);
-    (void)kurd;
+    if(error_kurd(kurd)){
+        KURD_t free_kurd = out_interrupt_vec_free(vec, target_pid);
+        if(error_kurd(free_kurd)){
+            pr_warn("[i8042] vector free failed after RTE error\n");
+        }
+        pr_warn("[i8042] IOAPIC RTE registration failed; degraded\n");
+        return i8042_fail();
+    }
 
     i8042_irq_target_pid = target_pid;
     i8042_irq_target_apicid = target_apicid;
