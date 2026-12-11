@@ -179,6 +179,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 6.5 | 旧 `kalloc/kfree/realloc` 签名转接 kemalloc | 调用方零改动 |
 | 6.6 | TCG 冒烟 + `Tools/kshell-ci/run-script.sh` | `RESULT=KSHELL` 且 `REASON=MATCH`；CI 绿 |
 | 6.7 | 锁档案、设计文档、WBS 同步 | 文档随代码 |
+| 6.8 | **extent 空闲老化回收（强制）**：extent free-list 带 idle 时间戳，sweeper 摘 idle span → 解映射/归还 FPA；用真实内核 `get_free_bytes` 触发 | M3 前内存压力下页不滞留 |
 
 **M2 判据**：TCG 到 `##KSH_READY##`；kshell-ci `status=OK failed=0`；
 `meminfo` 计数可读；旧 `run_kpool_suite` 语义等价用例全绿。
@@ -287,13 +288,13 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 
 ### 7.3 与设计的偏差 / 待拍板
 
-1. **per-CPU cache 从无锁改为每 CPU 叶子锁**：sweeper 要 flush 别的 CPU 的
-   cache，当前用 `cache_lock` 保护指针数组。若坚持「快路径完全无锁」，需改
-   成 owner-driven flush（sweeper 只置标志、owner 自己 flush）。已登记
-   `Docs/LockDiscipline.md`，待设计方拍板。
-2. **extent 空闲链暂不回收**：`extent::free` 把 span 挂在按页数分档的
-   free-list 上；sweeper 目前只 flush cache，不解冻空闲 extent。M3 内存压力
-   前必须补「idle extent 老化 → 归还 FPA」。
+1. **per-CPU cache 使用每 CPU 叶子锁**【已拍板·2026-12-12】接受。
+   sweeper 要 flush 别的 CPU 的 cache，必须有并发安全边界；不为「完全无锁」
+   引入 owner-driven 协议。已登记 `Docs/LockDiscipline.md`。
+2. **extent 空闲链暂不回收**【已拍板·2026-12-12：接真内核必须实现】：
+   `extent::free` 把 span 挂在按页数分档的 free-list 上；sweeper 目前只
+   flush cache。M2 接内核时必须补「idle extent 老化 → 归还 FPA」，否则
+   M3 内存压力下页会被分配器扣住。已列为 WP6.8（强制）。
 3. **extent 上限 4 MiB 定长分档**（`MAX_PAGES=1024`）；`set_max` 已钳制到
    4 MiB 并在头文件注明。要支持更大需换分档结构。
 4. **跨 CPU double-free 延迟检测**：同一 cache 内立即报；跨线程到 flush 才由
