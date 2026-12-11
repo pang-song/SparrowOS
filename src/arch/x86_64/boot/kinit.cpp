@@ -14,13 +14,13 @@
 #include "boot/kthread_ymir.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 #include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler
+#include "Scheduler/kthread_abi.h"      // kthread_creating_package / creat_kthread
 #include "Scheduler/sched_handoff.h"   // [FIX-F3/F4/F5] 每核运行任务登记 / 调度门 初始化
 #include "Scheduler/each_cpu_sched_cmplx.h"   // 收归跳 1：每核调度域结构体（GS 槽 6）
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/core_hardwares/fpu_xstate.h"   // FPU 解禁 boot 地基（WP1）
 #include "arch/x86_64/core_hardwares/ioapic.h"
-#include "arch/x86_64/core_hardwares/i8042.h"
 #include "boot/boot_cfg.h"        // knob_int / knob_bool（硬性启动要求）
 #include "boot/boot_cfg_view.h"
 #include "boot/platform_facts.h"  // 固件平台事实（SMBIOS 快照）boot 期打印
@@ -315,21 +315,7 @@ extern "C" void kernel_start()
     //中断接管工作
     dmar::Init((dmar::acpi::DMAR_head*)gAcpiVaddrSapceMgr.get_acpi_table("DMAR"));
     main_router=new ioapic_driver(gAnalyzer->io_apic_list->front());
-    {
-        // i8042：完整控制器初始化（自检/CTR 稳定读写/强制 XLATE/flush）。
-        // 失败按 boot.cfg 的硬性要求决定：require.i8042 → boot fatal（收尸）；
-        // 否则降级继续（i8042_present=0，二级初始化整体跳过）。
-        KURD_t i8042_kurd = i8042_init();
-        if (error_kurd(i8042_kurd)) {
-            bool require_i8042 = false;
-            knob_bool(boot_cfg_view(), "require.i8042", &require_i8042);
-            if (require_i8042) {
-                init_printk("[i8042] required by boot.cfg but init failed — boot fatal");
-                init_fatal::halt(SRC_LOC());
-            }
-            init_printk("[i8042] absent/failed; not required — degraded");
-        }
-    }
+    // i8042 业务初始化已后移为 kthread，由 ymir 在调度器就绪后 spawn（见 kthread_ymir.cpp）。
     global_container=new ecams_container_t((MCFG_Table*)gAcpiVaddrSapceMgr.get_acpi_table("MCFG"));
     create_first_kthread();
 }

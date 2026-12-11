@@ -17,6 +17,10 @@ enum class kshell_v2_frontend_id_t : uint8_t
     SPDB_NET   = 2,   // 以太网 SpDB kshell 流（尚未落地）
     CI_MAGICBP = 3,   // 魔法断点 + gdb（宿主 CI；需补丁 QEMU）
     SCRIPT     = 4,   // initramfs 顺序脚本（无人值守；KVM/TCG 首选）
+
+    // 内部选择结果（不来自 boot.cfg，不进 0..4 值域）：实体机缺 i8042 且
+    // 前端本应落 SCREEN。调用方必须霸屏提示并停机，不得继续降级。
+    SCREEN_NO_KEYBOARD = 5,
 };
 
 // 解析出【生效】前端 id（已在内部套用能力门）。

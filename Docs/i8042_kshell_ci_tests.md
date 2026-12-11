@@ -41,7 +41,9 @@ QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/Tools/kshell-ci/run-ci.sh
 | **T2** 扫描码 Set1 兼容 | `kbdinject 0x1e` → `kbdmon`/`kbdchars` | 出现 0x1E(a)… / E0 扩展键 | 2026-11-06：`kbdinject 0x1e` → `key=0x1e MAKE` / `ch='a' src=0x1e` | ✅ PASS |
 | **T3** 管线健康 | `kbdstatus` | overflow=0 / parser_err=0 | 0 / 0 | ✅ PASS |
 | **T4** LED 硬件通路 | `kbdled caps/num/scroll on` | `set_leds -> OK`，计数增长 | 4/4 全 OK，ok=4 fail=0，current mask 跟随 | ✅ PASS |
-| **T5** 降级路径 | `require.i8042` 缺硬件 | boot fatal | 未测（需无键盘环境，见 §5） | ⏳ TODO |
+| **T6** IRQ1 轮转落点 | `kbdstatus`（`-smp 2+`） | `irq target cpu=1..n-1`（非 BSP） | 2026-12-11：`-smp 4` → `cpu=1 apicid=1 vec=33`；`kbdinject` 事件正常 | ✅ PASS |
+| **T7** 实体机缺 i8042 霸屏 | 无 i8042 + GOP + 本应落 SCREEN | 中英双语提示，停 AP + BSP hlt | 现有实机（LpVice / PSLaptop）键盘焊死 i8042，无法构造 | ⏳ 待可用机器 |
+| **T5** 降级路径 | 缺 i8042 | 降级启动、无 PANIC | 2026-12-11：bring-up 后移为 kthread；失败仅 `[i8042] bringup failed; degraded`，继续 spawn shell（实体机另有霸屏路径，见 post_sched_bringup 草案 §6.4） | 待无键盘环境实测 |
 
 T4 输出示例：
 ```
@@ -79,6 +81,8 @@ outb <byte> -> 0x60  # 该分支 kbd_queue -> ps2_queue -> ps2_raise_irq -> 真 
 ## 5. 后续
 
 1. T2（已解）：见 §4；真机仍建议用 `kbdmon` 复核物理键盘的 0x1E/0x4B。
-2. T5：构造缺 i8042 的场景（QEMU `-nodefaults` 去 PS/2），配 `require.i8042=1`，验证 boot fatal。
+2. T5：构造缺 i8042 的场景（QEMU `-nodefaults` 去 PS/2），验证**降级启动、无 PANIC**（`require.i8042` 已于 2026-12-11 退役，不再 boot fatal）。实体机缺 i8042 且本应落 SCREEN 时走霸屏提示，见 `Docs/i8042_post_sched_bringup_draft.md` §6.4。
 3. 修 §3.1 的运行期 CTR 读竞态。
 4. 真机 T2/T4 复测。
+5. T6：IRQ1 轮转落点已由 `kbdstatus` 的 `irq target` 行暴露；`-smp 1` 落 BSP，`-smp 2+` 落非 BSP（首轮 cpu=1）。
+6. T7：实体机缺 i8042 的霸屏路径是硬件边界。QEMU `-machine q35,i8042=off` 在改动前的基线也停在 kernel 启动阶段（非本改动引入），不能作为该路径的有效模拟；需一台无 i8042 的机器验证。

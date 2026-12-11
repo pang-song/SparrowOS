@@ -14,7 +14,8 @@
 #include "log/printk.h"                                      // printk / pr_*
 #include "shell/kshell_v2.h"                                 // kshell_v2 / main_loop
 #include "shell/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
-#include "arch/x86_64/core_hardwares/i8042.h"               // i8042_post_sched_init
+#include "shell/kshell_v2_screen.h"                          // 缺键盘霸屏停机
+#include "arch/x86_64/core_hardwares/i8042.h"               // i8042_spawn_bringup / i8042_wait_bringup
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep_hres
 #include "boot/boot_cfg.h"                                   // ymir_mode_t / knob_*
@@ -49,12 +50,16 @@ static void spawn_kshell_frontend()
 {
     //   SCREEN：工厂 kshell_v2_screen_frontend() 【自带一次性组装】
     //     （ShellScreen 构造于主 FB → head=5 → read_seq 对齐 publish → 静态前端填充），
-    //     本处只负责 spawn；顺序天然满足——i8042_post_sched_init / NVMe init 在此之前，
+    //     本处只负责 spawn；顺序天然满足——i8042 bring-up / NVMe init 在此之前，
     //     主 FB（UEFI_inherited_gop_fb）在 exec_env_prepare 即就绪。
     //     ⚠ SCREEN 生效时【不要经 kout 打日志】（kout 绕过去等架空；textConsole
     //       还活着会碾屏）——只在 spawn 失败（无 shell 可护）时才落 kout。
     //   ci_magicbp：能力门（补丁 QEMU）；不满足 / 前端未落地 → 无 shell（v1 已下线）。
     kshell_v2_frontend_id_t fid = kshell_v2_frontend_select();
+    // 实体机缺 i8042 且本应落 SCREEN：霸屏提示并停机，绝不继续走 CI_MAGICBP/NONE。
+    // （TCG/KVM 不会返回该 sentinel；无 GOP 时保持原降级链。）
+    if (fid == kshell_v2_frontend_id_t::SCREEN_NO_KEYBOARD)
+        kshell_v2_screen_no_keyboard_halt();   // [[noreturn]]
     const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
     if (fe) {
         kthread_creating_package kp = {};
@@ -97,10 +102,12 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
 
     if (mode == ymir_mode_t::NORMAL) {
         // ── 业务初始化 ──
-        i8042_post_sched_init();   // 二级启动：控制器成功才起订阅/LED worker（需调度器就绪）
-        //pcie_text_praser();
+        // i8042 业务初始化后移为一次性 kthread：与 NVMe 并行，zombie 后收尸再起 shell。
+        // 失败只降级（[i8042] bringup failed; degraded），不 fatal。
+        uint64_t i8042_tid = i8042_spawn_bringup();
         // 并行初始化所有 NVMe 控制器（每控制器一线程，共享 u64 汇报画板，≤5s 轮询提前退出）
         nvme_parallel_init_all();
+        i8042_wait_bringup(i8042_tid);
 
         // kemalloc sweeper：定案 A，事件阻塞（无周期、无超时）。
         // 调度器已起，os::thread_start 内部的 creat_kthread 可用。
@@ -134,8 +141,9 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         // 先让 NVMe 就绪（dump 需要块设备）；目标卷来自 boot.cfg 的
         // panic.dump.target_volume_uuid，与日志卷硬隔离（见 memdump_boot_test）。
         pr_info("[YMIR] mode=TEST_MEMDUMP (boot-time full-RAM dump)\n");
-        i8042_post_sched_init();
+        uint64_t i8042_tid = i8042_spawn_bringup();
         nvme_parallel_init_all();
+        i8042_wait_bringup(i8042_tid);
         memdump_boot_test();
         // 不 spawn shell：本模式的唯一目的是串口取证；跑完让 ymir 睡死，
         // 现场（卷已挂载、dump 文件已提交）留给 QEMU/gdb 或宿主 rfs_admin。
