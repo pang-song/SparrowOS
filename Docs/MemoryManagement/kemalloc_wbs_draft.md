@@ -90,11 +90,14 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
   `alloc_fail_after_sweep` / `sweep_reclaimed`）。
 - 线程创建与睡眠经移植层（`os::thread_start` / `os::sleep_us`）：内核接
   `creat_kthread` + `kthread_sleep_hres`，宿主接 `pthread_create` + `nanosleep`。
-- 宿主测试用**真实 `nanosleep` + 可配短阈值**（冷判 `idle_us`、周期）驱动；
+- 宿主测试用**真实条件变量**（`pthread_cond`）做信号等待 + 可配短阈值；
   边界条件（等号、刚过期、提前醒来）由 `sweep_step(now_us)` 纯函数入口直接
   喂时间戳覆盖，**不引入假时钟抽象**。
-  - 理由：阈值本就是运行期可写的策略参数，缩到 ms 级即可快跑；假时钟会增加
-    双态移植层表面积与漂移风险（同 TU 的核心风险）。
+  - 2026-12-12 定案 A：sweeper 阻塞等 `notify_pressure()`，无周期睡眠、
+    无超时；内核用 `block_if_equal_slot`，宿主用 `pthread_cond_wait`。
+  - 理由：阈值是运行期可写的策略参数；事件驱动避免空闲唤醒，且
+    `block_if_equal_slot` 无丢唤醒窗口（`kthread_sleep_hres` 不能被
+    `wakeup_thread` 提前唤醒，不能直接拼「signal+timeout」）。
 
 ---
 
@@ -151,8 +154,8 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 4.1 | `sweep_step` 状态机（摘批→放锁→free） | 确定性单测 |
 | 4.2 | 冷判/水位策略 + 配置（含 ms 级测试档阈值） | 阈值用例 |
 | 4.3 | 四个计数 + 导出接口（`meminfo` 可读） | 计数非零且守恒 |
-| 4.4 | `start_background()` + 移植层线程 | 内核/宿主均可起停 |
-| 4.5 | 接入点：内核 `kthread_ymir`；宿主真实 `nanosleep` 线程显式起停 | 两侧各跑通 |
+| 4.4 | `start_background()` + 移植层线程 + `notify_pressure()`/`wait_signal()` | 内核/宿主均可起停；信号可唤醒 |
+| 4.5 | 接入点：内核 `kthread_ymir`；宿主 cond 等待线程显式起停 | 两侧各跑通 |
 
 ### Phase 5 — 用户态整单元集成测试（**里程碑 M1**）
 
@@ -180,6 +183,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 6.6 | TCG 冒烟 + `Tools/kshell-ci/run-script.sh` | `RESULT=KSHELL` 且 `REASON=MATCH`；CI 绿 |
 | 6.7 | 锁档案、设计文档、WBS 同步 | 文档随代码 |
 | 6.8 | **extent 空闲老化回收（强制）**：extent free-list 带 idle 时间戳，sweeper 摘 idle span → 解映射/归还 FPA；用真实内核 `get_free_bytes` 触发 | M3 前内存压力下页不滞留 |
+| 6.9 | **sweeper 唤醒接线（A 案）**：内核 `block_if_equal_slot` + `notify_pressure()`（OOM/慢路径触发）；宿主 `pthread_cond`；KURD/错误路径与停止/回收句柄 | 内核侧无周期轮询；停止可 join |
 
 **M2 判据**：TCG 到 `##KSH_READY##`；kshell-ci `status=OK failed=0`；
 `meminfo` 计数可读；旧 `run_kpool_suite` 语义等价用例全绿。
@@ -299,8 +303,10 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
    4 MiB 并在头文件注明。要支持更大需换分档结构。
 4. **跨 CPU double-free 延迟检测**：同一 cache 内立即报；跨线程到 flush 才由
    位图检出，M1 不依赖即时报错。
-5. **sweeper 宿主线程 detached**：`stop_background` 轮询退出；M2 接内核时换成
-   可 join 的 kthread 句柄。
+5. **sweeper 唤醒模型**【已拍板·2026-12-12：A】sweeper 阻塞等
+   `notify_pressure()`，无周期睡眠、无超时；内核用 `block_if_equal_slot`，
+   宿主用 `pthread_cond`。宿主 detached 线程在 M2 换成可 join 的 kthread 句柄；
+   外部消费者（FPA/页表）的 notify 调用"到时候有必要再加"。
 6. **`alloc_fail_after_sweep` 正常路径为 0**：只有 OOM 兜底触发 sweep 后仍
    失败才计数；M3 需用注入/压力场景验证非零路径。
 

@@ -545,7 +545,11 @@ sweep(deadline):
 ```
 
 调用者：
-- **全局 sweeper kthread**：周期 `kthread_sleep_hres` + 水位线唤醒（主路径）；
+- **全局 sweeper kthread**：阻塞在 `block_if_equal_slot`（内核）/ `pthread_cond`
+  （宿主）上，由 `notify_pressure()` 唤醒；**无周期睡眠、无超时**
+  （2026-12-12 设计方定案 A）。OOM / 分配失败立即 notify；慢路径按老化条件
+  notify；系统完全空闲不唤醒（无人需要页）。等将来确有外部消费者要页，
+  再给 FPA/页表侧加 notify 调用。
 - **线程上下文的分配**：压力下可同步调一次 `sweep()` 兜底；
 - **中断 / #NM 上下文：只置压力标志 + 唤醒 sweeper，绝不调 `sweep()`。**
 
@@ -568,7 +572,8 @@ sweep(deadline):
 均进 `meminfo`（或 `meminfo -v`），与 §4.10 的软配额/水位观测量并列。
 
 **策略（第一版从简）**：水位线（FPA free bytes 低于阈值）+ 简单老化
-（idle 超过 T 归还）；smoothstep/时间 decay 仍后置。
+（idle 超过 T 归还）；老化条件在慢路径/notify 时检查，不靠定时器。
+smoothstep/时间 decay 仍后置。
 
 **新增硬约束（落地时写入 `Docs/LockDiscipline.md`）**：任何上下文都不得
 在持 IRQ-safe 自旋锁期间调用 `broadcast_invalidate_tlb`（它自开 IF=1）；
