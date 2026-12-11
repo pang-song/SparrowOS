@@ -253,6 +253,7 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `kemalloc::pagemap::g_lock` | spinlock | page→span 开放寻址哈希桶 / 扩容重建 | memory（kemalloc） | **kemalloc 中间层**：`pagemap.lock > bcb.lock`（扩容取页时下探 FPA）；与 `meta_pool.lock` **不嵌套**。**必须 irq-save** | **新增 2026-12-12**（544b1b8） |
 | `kemalloc::meta_pool::g_lock` | spinlock | 128 B slab/extent 元数据槽池 | memory（kemalloc） | **kemalloc 内层**：`meta_pool.lock > bcb.lock`（扩容取页时）；与 `pagemap.lock` **不嵌套**。**必须 irq-save** | **新增 2026-12-12**（544b1b8） |
 | kemalloc per-CPU cache 锁（`cache::cpu_cache_t` 内嵌） | spinlock | 该 CPU 的 cache_bin 计数 / 指针数组；owner 弹压与 sweeper 远程 drain 共用 | memory（kemalloc） | **叶子锁**：不嵌套 bin/extent/pagemap/meta_pool；锁内只搬运指针数组。**必须 irq-save** | **新增 2026-12-12**（c5b1c24）；宿主侧 per-thread 固定 slot。**2026-12-12 设计方拍板：保留此锁**——sweeper flush 别的 CPU 必须有并发安全边界，不追求回退无锁 |
+| `kemalloc::os::event_t::wake_lock`（内核 port，每 event 一把） | spinlock | `seq` + 单等待槽 `task* slot`（`block_if_equal_slot` 谓词） | memory（kemalloc） | **叶子锁**：`event_lock > task_lock`（`block_if_equal_slot` 内部）；唤醒侧取槽后**先出锁**再 `bq_flush_pending`，不在锁内取 `task_lock/sched_lock`。**必须 irq-save** | **新增 2026-12-12**（e921b04）；当前只有 sweeper 一个等待者 |
 | `AddressSpace::lock`（低半区映射） | rwlock | 进程虚拟地址空间 | memory | **叶锁**；`enable/disable_low_half_vm_interval` 内取；调用方不得在持 `vm.lock` / `proxy.lock` 时进入（v0.0.0 的 mmap/reap 均先出表锁再调 AS） | **2026-12-08 登记（v0.0.0）** |
 | `process_vm_table::lock` | rwlock | intervals 红黑树 / count / last_alloc_end | ummu（每进程） | **UMMU 外层**：`vm.lock > proxy.lock`。`alloc_available_space + insert_interval` 必须在同一写临界区；irq-save；临界区内允许 new/delete 节点（§3.4.1 受控例外）。0.0.2 起 `ummu_interval_split` / `ummu_interval_teardown_sweep` 也在 vm 写锁内调用；mprotect/munmap/brk 的 PTE 刷新/撤除必须先放 vm.lock 再进 AS 叶锁 | **新增 2026-12-08（v0.0.0）** |
 | `mem_access_proxy_t::lock` | spinlock | pages 红黑树 / rmap / window_size | ummu（全局 proxy 池槽） | **UMMU 内层**：在 `vm.lock` 之下；irq-save；pages 节点 insert/delete 在锁内（§3.4.1 受控例外）；反查两段式（锁内收集、锁外刷 TLB） | **新增 2026-12-08（v0.0.0）** |
@@ -292,6 +293,8 @@ bin_lock[class] / extent_lock   >   meta_pool.lock >   bcb.lock
 - per-CPU cache 现为**每 CPU 一把叶子锁**（`cache_lock`）：owner 快路径与 sweeper
   远程 drain 共用，锁内只搬运指针数组，不嵌套 bin/extent；`cache::install` 用
   `__atomic_exchange_n` 发布，不持任何 core 锁。
+- `event_t::wake_lock` 同为叶子锁，只保护 `seq/slot`；唤醒侧出锁后才
+  `bq_flush_pending`（两段式），不参与 bin/extent 链。
 - 2026-12-12 设计方拍板：**保留 cache 锁**。sweeper 会 flush 别的 CPU 的 cache，
   没有锁就没有并发安全边界；「快路径完全无锁」的收益不值得为它增加 owner-driven
   协议与延迟回收。
