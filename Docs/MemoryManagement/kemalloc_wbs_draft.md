@@ -273,11 +273,24 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | M0 双态骨架 | ✅ | `bc0b380`；同一 TU 两套 flags 编译 |
 | M1 用户态整单元集成测试 | ✅ | `ea7326a`；`m1-full` 8 线程 × 1e6 = 8,000,000 op，`corruption=0 unexpected=0 oom=0`，`slab=0 / slab_alloc=0 / ext_live=0`；ASan/UBSan、TSan 零报告 |
 | M2 内核替换 | ⬜ | 待开工 |
-| M3 KVM 系统测试 | ⬜ | 待开工 |
+| M3 KVM 系统测试 | ✅ | `e1e284f`；8 vCPU KVM，`uthreads_avx2_stress` 30.3s，8 线程全 zombie exit=60，无 PANIC/#PF/#GP/#UD；2x 诊断第二轮 used 仅 +5120B（+2.7%），FPA 增量与 heap 容量一致 |
 | M4 辞旧 | ⬜ | 待开工 |
 
 代码位置：核心 `src/memory/kemalloc/`、头文件 `src/include/memory/kemalloc/`、
 宿主移植层与测试 `src/tests/kemalloc/`。
+
+### 7.1.1 M3 验收记录（2026-12-12）
+
+- 程序：`userland/0.1/apps/uthreads_avx2_stress`（8 线程 AVX2 GEMM + 每轮
+  mmap/munmap churn，压 `mem_access_proxy_t` 页表 RBTree）。
+- 命令：`run-script.sh --mode kvm --smp 8 --script /scripts/m3_kemalloc.txt`
+  与 `m3_kemalloc_2x.txt`，均 `status=OK failed=0`。
+- 记录：`threads total=8 zombie=8`；`reaped exit=60 after_us≈30.3s`；
+  `obs anon cur=0`；无 PANIC/#PF/#GP/#UD。
+- meminfo（单轮）：before heap online=11/used=73600；after online=35/used=176000
+  —— 增量是 per-CPU cache 保留的 region/slab，不是对象泄漏。
+- meminfo（2x）：used 73600 → 192640 → 197760；第二轮 +5120B（+2.7%），
+  FPA used 第二轮增量 73728B 与 heap total 增量一致，无单调对象泄漏。
 
 ### 7.2 已落地能力
 
@@ -309,6 +322,16 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
    外部消费者（FPA/页表）的 notify 调用"到时候有必要再加"。
 6. **`alloc_fail_after_sweep` 正常路径为 0**：只有 OOM 兜底触发 sweep 后仍
    失败才计数；M3 需用注入/压力场景验证非零路径。
+
+### 7.4 M3 剩余风险
+
+- `mem_access_proxy_t` RBTree 目前只有「不崩 + anon cur=0 + 前后稳定」判据，
+  没有直接读取节点计数；若要硬证据，需在 meminfo 暴露 RBTree 节点数（未做）。
+- 单轮 after 的 heap used/total 会因 per-CPU cache 保留而高于空载；判泄漏应看
+  多轮增量，不是单轮绝对值（已在 M3 记录中按 2x 判）。
+- 2x 脚本出现 `out_records evicted=2`（输出环满被淘汰），不影响 status；若将来
+  需要完整日志，需扩大环或降低输出频率。
+- M4（辞旧）尚未做：旧 flat bitmap 路径与旧 `kpool_sweeper` 仍在树里（未使用）。
 
 ---
 
