@@ -157,15 +157,19 @@ int  knob_int (const char* key, int dflt, int lo, int hi);   // 越界/缺失 �
 bool knob_token(const char* key, const char* const* allowed, int n, int* out);
 ```
 
-### 4.4 热旋钮例外（不是中心化，是模块私有缓存）
+### 4.4 热旋钮的两种形态（都不是中心化）
 
-`init_printk` 的 `log.uart` / `log.gop` 是**每次 printk 都读**的。
-现场 `find_by_key` ≈ 5 次比较（25 键二分），比格式化便宜几个数量级，
-其实无所谓；但现有的「load 时解析一次推进模块私有 flag」
-（`init_printk_set_uart`）本来就是对的形状，**保留**。
+高频路径（每 printk / 每中断）读的旋钮，按「是否值得引入模块私有可变状态」二选一：
 
-判据：**每 printk / 每中断这类高频路径读的旋钮，模块自己缓存成 flag；
-其余一律现场查。**
+- **init 侧 `init_printk`**：保留 `init_printk_set_uart/gop` 的 push 形态——
+  在 `init_boot_cfg_load()` 里 `knob_bool` 一次、推进 printk 模块的私有 flag。
+  这是模块私有缓存（§4.4 原口径），不是中心化。
+- **kernel 侧 `init_printk`**：采用**每行现场查询** `log.uart` / `log.gop`。
+  单次 `find` ≈ 5 次比较，被 UART/GOP 的 I/O 淹没；换来的是**零共享可变状态**
+  ——无需缓存、无需发布协议、天然无锁，这正是去中心化要去掉的负担。
+
+判据：缓存与否看「省下的比较」是否值得「多一个共享可变状态」。I/O 密集的路径
+不值得，纯计算密集且调用极频繁的才考虑模块私有 flag。
 
 ---
 
@@ -251,6 +255,23 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
 - 顺手修正 stale 注释：init 不消费 `panic.dump.target_volume_uuid`。
 - 验证：编译零错误；TCG `RESULT=KSHELL REASON=MATCH`。本配置 `leave_with_log=0`，
   实测走的是「knob_bool 命中 0 → 早退」分支（键存在时取值链路已覆盖）。
+
+**③-2 kernel 世界**：全部消费点不再读 `g_boot_cfg`，改 `boot_cfg_view()` + `knob_*`。
+- `kshell_v2_script.cpp`：`kshell.script.*` 在工厂构造时一次性解析并固化进 `script_ctx`
+  （路径进模块私有静态缓冲 `s_path`、新增 `job_wait_ms` 字段）；运行期每行命令只读
+  ctx，不再查 blob。
+- `kshell_v2_frontends.cpp`：`kshell.frontend` 现场 `knob_int(0,4)`，默认 4。
+- `spdb_frontend.cpp`：三键互锁改现场取值；driver / MAC 用 `knob_text` 进本地缓冲；
+  handshake 的 retries / timeout 现场 `knob_int`。
+- `init_printk.cpp`（每次打印都读 log.uart/log.gop）：采用**每行现场查询**而非模块
+  私有缓存——单次二分查找被 UART/GOP 的 I/O 淹没，且避免重新引入共享可变状态
+  （这正是去中心化要去掉的东西；deviation 记于 §4.4）。
+- `pt_blackbox.cpp` / `local_processor_manage.cpp` / `kinit.cpp` / `kthread_ymir.cpp`：
+  一次性读点，现场 `knob_int` / `knob_bool`。
+- 验证：编译零错误（kernel/init/panic 全链）；TCG `RESULT=KSHELL REASON=MATCH`。
+  本配置 `kshell.frontend=1`（screen）、`ymir.mode=0`（NORMAL），实测覆盖
+  frontend 选择 / ymir 分支 / log 后端三条主链路。
+
 
 
 

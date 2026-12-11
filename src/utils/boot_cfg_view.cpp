@@ -69,3 +69,17 @@ bool knob_token(const blob_praser* cfg, const char* key,
     }
     return false;
 }
+
+bool knob_text(const blob_praser* cfg, const char* key, char* dst, uint32_t cap)
+{
+    if (cfg == nullptr || key == nullptr || dst == nullptr || cap == 0)
+        return false;
+
+    const char* v = nullptr;
+    uint32_t n = 0;
+    if (!cfg->find(key, &v, &n)) return false;
+    if (n >= cap) return false;          // 放不下（含 NUL）—— 不截断
+    for (uint32_t i = 0; i < n; ++i) dst[i] = v[i];
+    dst[n] = '\0';
+    return true;
+}

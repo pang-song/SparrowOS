@@ -20,7 +20,8 @@
 #include "arch/x86_64/core_hardwares/fpu_xstate.h"   // FPU 解禁 boot 地基（WP1）
 #include "arch/x86_64/core_hardwares/ioapic.h"
 #include "arch/x86_64/core_hardwares/i8042.h"
-#include "boot/boot_cfg.h"        // g_boot_cfg.require_i8042（硬性启动要求）
+#include "boot/boot_cfg.h"        // knob_int / knob_bool（硬性启动要求）
+#include "boot/boot_cfg_view.h"
 #include "boot/platform_facts.h"  // 固件平台事实（SMBIOS 快照）boot 期打印
 #include "boot/panic_v2.h"        // panic.elf MVP 冒烟触发
 #include "boot/panic_window_check.h"  // init 预铺物理窗口的 boot 期验收
@@ -264,7 +265,9 @@ extern "C" void kernel_start()
     //   boot.cfg panic.mvp=1 时直接跳 panic.elf（E5：当前 CR3 = kernel_table，
     //   蹦床已由 mem_init::load_low_half_segments 装好并映射）。默认 0 = 不触发。
     //   刻意用 ==1 而不是「非 0」：2/3/4 是别的场景的定点，不能被这里抢先消费。
-    if (g_boot_cfg.panic_mvp == 1) {
+    int panic_mvp = 0;
+    (void)knob_int(boot_cfg_view(), "panic.mvp", 0, 4, &panic_mvp);
+    if (panic_mvp == 1) {
         init_printk("[panic.mvp] triggering panic_v2 before APs_bringup");
         panic_v2(nullptr,
                  "panic.elf MVP smoke test: hello from kernel_start "
@@ -284,7 +287,9 @@ extern "C" void kernel_start()
     // ── BSP 自己的电源类 MSR 快照（boot.cfg: cpu.msr_report.bsp）──
     //   放在 AP bring-up 之前：日志顺序就是「BSP 先报自己的，再逐个 AP 报」，
     //   对照起来最直观。MSR 是 per-logical-processor，BSP 这一份只代表 BSP。
-    if (g_boot_cfg.cpu_msr_report_bsp) msr_report_emit("bsp");
+    bool msr_bsp = false;
+    knob_bool(boot_cfg_view(), "cpu.msr_report.bsp", &msr_bsp);
+    if (msr_bsp) msr_report_emit("bsp");
 
     // ── FPU 解禁 boot 地基：CPUID 门槛 + XCR0 剪枝 + 全局模板 ──────────
     //   必须在 ap_init_one_by_one 之前：AP 的 fpu::boot_load_ap() 直接读
@@ -300,7 +305,7 @@ extern "C" void kernel_start()
 
     // ── panic.mvp=2：AP 已全部落地（此刻 AP 全在 ap_final_work 的 sti;hlt 里），
     //    BSP 尚未置 SCHEDUL_READY、还没发启动调度的 IPI。这是「窗口三」的定点。
-    if (g_boot_cfg.panic_mvp == 2) {
+    if (panic_mvp == 2) {
         init_printk("[panic.mvp] triggering panic_v2 after APs landed, before SCHED_READY");
         panic_v2(nullptr, "panic.mvp=2: BSP panic after ALL APs landed, before SCHED_READY");
     }
@@ -315,7 +320,9 @@ extern "C" void kernel_start()
         // 否则降级继续（i8042_present=0，二级初始化整体跳过）。
         KURD_t i8042_kurd = i8042_init();
         if (error_kurd(i8042_kurd)) {
-            if (g_boot_cfg.require_i8042) {
+            bool require_i8042 = false;
+            knob_bool(boot_cfg_view(), "require.i8042", &require_i8042);
+            if (require_i8042) {
                 init_printk("[i8042] required by boot.cfg but init failed — boot fatal");
                 init_fatal::halt(SRC_LOC());
             }

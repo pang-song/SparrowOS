@@ -7,7 +7,8 @@
 #include "shell/kshell_v2_ci.h"                 // kshell_v2_ci_frontend()
 #include "shell/kshell_v2_screen.h"             // kshell_v2_screen_frontend()
 #include "shell/kshell_v2_script.h"             // kshell_v2_script_frontend()
-#include "boot/boot_cfg.h"                     // g_boot_cfg / BOOT_CFG_DEFAULT
+#include "boot/boot_cfg.h"                     // boot_cfg_view()
+#include "boot/boot_cfg_view.h"                // knob_int
 #include "arch/x86_64/abi/debug_cap.h"         // debug_cap_magicbp_supported()
 #include "exec_env_detect.h"                   // g_env（SPDB 失败时的降级分叉）
 #include "net/spdb/spdb_frontend.h"            // kshell_v2_spdb_frontend()
@@ -15,10 +16,11 @@
 
 kshell_v2_frontend_id_t kshell_v2_frontend_select()
 {
-    // ① boot_cfg 覆盖（apply_record 已校验范围；此处再兜一层，防内存被写坏）
-    uint8_t v = g_boot_cfg.kshell_frontend;
-    if (v > (uint8_t)kshell_v2_frontend_id_t::SCRIPT)
-        v = (uint8_t)BOOT_CFG_DEFAULT.kshell_frontend;   // 越界 → 编译期默认
+    // ① 配置就地取值：kshell.frontend 默认 4（script），knob_int 已限 0..4。
+    //    空脚本时下面的选择链会降级 SCREEN（见 ②b）。
+    int fe = 4;
+    (void)knob_int(boot_cfg_view(), "kshell.frontend", 0, 4, &fe);
+    uint8_t v = (uint8_t)fe;
 
     kshell_v2_frontend_id_t id = (kshell_v2_frontend_id_t)v;
     // ② 运行时能力门：ci_magicbp 需要补丁 QEMU；不满足 → 退 NONE（老 kshell 兜底）。

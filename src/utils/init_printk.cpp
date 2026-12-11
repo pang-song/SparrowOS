@@ -2,7 +2,7 @@
 // init_printk.cpp — kernel.elf 启动期日志面层（入口 → create_first_kthread）
 //
 // 与 init.elf 的 init_printk 同签名；环恒落，文本后端 UART / GOP 由启动期
-// boot_cfg（g_boot_cfg.log_uart / .log_gop）独立放行；无 "[INIT] " 前缀。
+// boot_cfg（log.uart / log.gop 现场取值）独立放行；无 "[INIT] " 前缀。
 //
 // 环 = 继承自 init.elf 的同一条 v2 环（DmesgRingBuffer_v2，转生凭证见 abi/kring_soul.h）：
 //   bringup 时经主窗口把物理凭证重链成内核 VA，重绑后 odometer / record_count 连续，
@@ -24,7 +24,8 @@
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
 #include "arch/x86_64/core_hardwares/PortDriver.h"  // polling_puts
 #include "console/textConsole.h"            // textconsole_GoP
-#include "boot/boot_cfg.h"               // g_boot_cfg（文本后端开关）
+#include "boot/boot_cfg.h"               // knob_bool / boot_cfg_view
+#include "boot/boot_cfg_view.h"
 #include "ktime.h"                       // ktime::get_microsecond_stamp
 #include "log/printk.h"                 // klog::LOG_LINE_MAX / vprintkv2
 
@@ -112,16 +113,25 @@ void init_printk(const char* fmt, ...)
     char     pfx[64];
     uint32_t pl = build_text_prefix(pfx, sizeof(pfx), ts, seq);
 
-    // 文本后端按启动期开关放行（环已在上方无条件落账）
+    // 文本后端按启动期开关放行（环已在上方无条件落账）。
+    // 配置就地取值：log.uart 默认开（TCG / 取证依赖串口），log.gop 默认关
+    // （GOP 滚屏慢）。每行查一次已校验的只读 blob，成本被 I/O 淹没，且不引入
+    // 任何共享可变状态（这正是去中心化的目的：无需模块私有缓存，也就无锁）。
+    const blob_praser* const cfg = boot_cfg_view();
+    bool ui_uart = true;
+    bool ui_gop  = false;
+    (void)knob_bool(cfg, "log.uart", &ui_uart);
+    (void)knob_bool(cfg, "log.gop", &ui_gop);
+
     // UART(COM1)
-    if (g_boot_cfg.log_uart) {
+    if (ui_uart) {
         polling_puts(pfx, (uint64_t)pl);
         polling_puts(buf, (uint64_t)n);
         polling_puts("\r\n", 2);
     }
 
     // GOP 文本控制台（滚屏慢，默认关）
-    if (g_boot_cfg.log_gop) {
+    if (ui_gop) {
         textconsole_GoP::PutString(pfx, (uint64_t)pl);
         textconsole_GoP::PutString(buf, (uint64_t)n);
         textconsole_GoP::PutChar('\n');

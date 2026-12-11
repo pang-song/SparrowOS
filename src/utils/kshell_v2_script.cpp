@@ -19,7 +19,8 @@
 
 #include "log/exec_log_slice.h"                       // exec_log_record / exec_log_slice
 #include "log/printk.h"                               // klog::level
-#include "boot/boot_cfg.h"                            // g_boot_cfg / kshell_script_* 枚举
+#include "boot/boot_cfg.h"                            // kshell_script_* 枚举 / BOOT_CFG_PATH_STR_MAX
+#include "boot/boot_cfg_view.h"                       // knob_text / knob_int / knob_token
 #include "exec_env_detect.h"                          // g_env（真机 NONE → RESET）
 #include "abi/asset_names.h"                          // asset_names::initramfs
 #include "abi/boot.h"                                 // movable_file_entry_t
@@ -335,6 +336,7 @@ struct script_ctx
     kshell_script_sink_t   review;
     kshell_script_finish_t finish;
     uint32_t               review_wait_ms;
+    uint32_t               job_wait_ms;      // 每行命令前等待后台作业的上限（ms）
     const kshell_v2_frontend* screen;   // 借用 SCREEN 的 emit_one_run（可为 nullptr）
 
     script_log_store store;
@@ -483,7 +485,7 @@ int script_get_line(void* in_ctx, char* buf, size_t cap)
 
         const char* job_name    = nullptr;
         bool        job_timeout = false;
-        (void)kshell_v2_jobs_wait(g_boot_cfg.kshell_script_job_wait_ms,
+        (void)kshell_v2_jobs_wait(g_ctx->job_wait_ms,
                                  &job_name, &job_timeout);
         if (job_timeout)
         {
@@ -492,7 +494,7 @@ int script_get_line(void* in_ctx, char* buf, size_t cap)
             tb_puts(t, "[script] job wait: name=");
             tb_puts(t, job_name != nullptr ? job_name : "?");
             tb_puts(t, " timeout ");
-            tb_dec(t, g_boot_cfg.kshell_script_job_wait_ms);
+            tb_dec(t, g_ctx->job_wait_ms);
             tb_puts(t, "ms (continue)");
             tb_finish(t);
             sink_puts_nl(kshell_script_sink_t::UART, t.b);
@@ -736,8 +738,19 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     if (state == 1) return &fe;
     if (state == 2) return nullptr;
 
-    // ① 配置：路径为空 = 该前端不可用。
-    const char* path = g_boot_cfg.kshell_script_path;
+    // ① 配置：路径为空 = 该前端不可用。默认 /scripts/boot.txt，有键则覆盖。
+    //    路径要活到本次 boot 结束（g_ctx->path 持有），因此放模块私有静态缓冲
+    //    （§4.4：模块私有缓存，不是中心化）。
+    static char s_path[BOOT_CFG_PATH_STR_MAX + 1];
+    {
+        const char k_default[] = "/scripts/boot.txt";
+        uint32_t i = 0;
+        for (; k_default[i] != '\0' && i < BOOT_CFG_PATH_STR_MAX; ++i)
+            s_path[i] = k_default[i];
+        s_path[i] = '\0';
+        knob_text(boot_cfg_view(), "kshell.script.path", s_path, sizeof(s_path));
+    }
+    const char* path = s_path;
     if (path[0] == '\0') { state = 2; return nullptr; }
 
     // ② initramfs 资产：read 与 deal 之间有效 → 自拷描述符；不 deal（别的消费方也要读）。
@@ -813,10 +826,29 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     g_ctx->line_len      = 0;
     g_ctx->snap_failed   = 0;
     g_ctx->snap_unknown  = 0;
-    g_ctx->echo          = g_boot_cfg.kshell_script_echo;
-    g_ctx->review        = g_boot_cfg.kshell_script_review;
-    g_ctx->finish        = g_boot_cfg.kshell_script_finish;
-    g_ctx->review_wait_ms = g_boot_cfg.kshell_script_review_wait_ms;
+    // 配置就地取值：默认 NONE/NONE/RESET，10 s 审查窗口，30 s 作业等待。
+    // 一次工厂构造解析完即固化进 g_ctx；运行期每行命令只读 g_ctx，不再查 blob。
+    {
+        const blob_praser* const cfg = boot_cfg_view();
+        static const char* const k_sinks[]  = { "NONE", "UART", "SCREEN", "DBGCON" };
+        static const char* const k_finish[] = { "RESET", "NONE" };
+        uint32_t sink = 0;       // 默认 NONE
+        uint32_t fin  = 0;       // 默认 RESET
+        int      rw   = 10000;   // 默认 10 s
+        int      jw   = 30000;   // 默认 30 s
+
+        (void)knob_token(cfg, "kshell.script.echo", k_sinks, 4, &sink);
+        g_ctx->echo = (kshell_script_sink_t)sink;
+        sink = 0;
+        (void)knob_token(cfg, "kshell.script.review", k_sinks, 4, &sink);
+        g_ctx->review = (kshell_script_sink_t)sink;
+        (void)knob_token(cfg, "kshell.script.finish", k_finish, 2, &fin);
+        g_ctx->finish = (kshell_script_finish_t)fin;
+        (void)knob_int(cfg, "kshell.script.review_wait_ms", 0, 600000, &rw);
+        g_ctx->review_wait_ms = (uint32_t)rw;
+        (void)knob_int(cfg, "kshell.script.job_wait_ms", 0, 600000, &jw);
+        g_ctx->job_wait_ms = (uint32_t)jw;
+    }
     g_ctx->screen        = nullptr;
 
     // ⑤ 需要屏幕的端口：借 SCREEN 工厂（幂等；能力不济 → 该端口降级为不打印）。

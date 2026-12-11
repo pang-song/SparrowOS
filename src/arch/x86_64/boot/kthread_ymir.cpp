@@ -17,7 +17,8 @@
 #include "arch/x86_64/core_hardwares/i8042.h"               // i8042_post_sched_init
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep_hres
-#include "boot/boot_cfg.h"                                   // g_boot_cfg（ymir 世界选择）
+#include "boot/boot_cfg.h"                                   // ymir_mode_t / knob_*
+#include "boot/boot_cfg_view.h"
 #include "boot/memdump_boot.h"                               // TEST_MEMDUMP 启动期转储
 #include "Scheduler/sleep_sync_selftest.h"                   // TEST_SYNC 合成回归
 #include "arch/x86_64/mem_init.h"                            // logical_processor_count（panic 探针选核）
@@ -86,7 +87,14 @@ static void spawn_kshell_frontend()
 void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"（出自进击的巨人）
     (void)null;
 
-    if (g_boot_cfg.ymir == ymir_mode_t::NORMAL) {
+    // 配置就地取值（读一次，非热路径）：ymir.mode 默认 NORMAL，panic.mvp 默认 0。
+    int ymir_i = 0;
+    (void)knob_int(boot_cfg_view(), "ymir.mode", 0, 4, &ymir_i);
+    const ymir_mode_t mode = (ymir_mode_t)ymir_i;
+    int panic_mvp = 0;
+    (void)knob_int(boot_cfg_view(), "panic.mvp", 0, 4, &panic_mvp);
+
+    if (mode == ymir_mode_t::NORMAL) {
         // ── 业务初始化 ──
         i8042_post_sched_init();   // 二级启动：控制器成功才起订阅/LED worker（需调度器就绪）
         //pcie_text_praser();
@@ -96,10 +104,10 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         spawn_kshell_frontend();
 
         // ── panic 冒烟探针按场景 spawn（3=线程中 / 4=AP 线程中）──
-        if (g_boot_cfg.panic_mvp >= 3) {
+        if (panic_mvp >= 3) {
             kthread_creating_package kp = {};
             kp.func_raw   = (uint64_t)panic_probe_thread;
-            kp.launch_pid = (g_boot_cfg.panic_mvp == 4 && logical_processor_count > 1) ? 1 : 0;
+            kp.launch_pid = (panic_mvp == 4 && logical_processor_count > 1) ? 1 : 0;
             kp.name       = "panic_probe";
             KURD_t kp_k{};
             uint64_t probe_tid = creat_kthread(&kp, &kp_k);
@@ -109,7 +117,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
                 pr_info("[panic.mvp] probe thread tid=%llu launch_pid=%u\n",
                         (unsigned long long)probe_tid, (unsigned)kp.launch_pid);
         }
-    } else if (g_boot_cfg.ymir == ymir_mode_t::TEST_MEMDUMP) {
+    } else if (mode == ymir_mode_t::TEST_MEMDUMP) {
         // ── TCG 启动期整卷转储 ──
         // 先让 NVMe 就绪（dump 需要块设备）；目标卷来自 boot.cfg 的
         // panic.dump.target_volume_uuid，与日志卷硬隔离（见 memdump_boot_test）。
@@ -119,7 +127,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         memdump_boot_test();
         // 不 spawn shell：本模式的唯一目的是串口取证；跑完让 ymir 睡死，
         // 现场（卷已挂载、dump 文件已提交）留给 QEMU/gdb 或宿主 rfs_admin。
-    } else if (g_boot_cfg.ymir == ymir_mode_t::TEST_SYNC) {
+    } else if (mode == ymir_mode_t::TEST_SYNC) {
         // ── 睡眠同步原语合成回归（kmutex / krwlock / ksemaphore）──
         // 只验原语：FIFO 交接 / try_lock / 读者批唤醒 / 计数守恒。
         // 串口标记：##SYNC_READY## / ##SYNC_PASS## / ##SYNC_FAIL:<reason>##。
@@ -130,7 +138,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         // 测试分支（TEST_MMU / TEST_WRAITH）：代码由 git 历史兜底（见 kthread_ymir.h），
         // 当前仅跳过业务初始化，作为后续测试场景的落点。
         pr_info("[YMIR] mode=%u (test branch reserved; business init skipped)\n",
-                (uint32_t)g_boot_cfg.ymir);
+                (uint32_t)mode);
     }
 
     while (true)
