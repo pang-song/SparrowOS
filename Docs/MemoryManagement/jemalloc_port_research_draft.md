@@ -237,7 +237,7 @@ tcache/cache_bin **无锁**（thread-local）。
 | 6 | **ehooks OS 边界** | FPA/页表接口已存在 | ✅ 采纳形态（薄接口） |
 | 7 | per-thread arena 绑定 | 已有每 CPU 16 堆 | ✅ 语义已在，形态待拍板 |
 | 8 | 无每分配头设计（edata 里存 szind） | 现有 8 B `data_meta` 承担 double-free/canary/realloc | ⚠️ **待拍板**（§5.1），第一阶段不动 |
-| 9 | background thread 驱动回收 | 内核 kthread 可用但增加复杂度 | ✅ **采纳（简化版）**：sweeper kthread 作重回收唯一执行者，alloc 路径只发压力信号（见 §4.7） |
+| 9 | background thread 驱动回收 | 内核 kthread 可用但增加复杂度 | ✅ **采纳（简化版）**：单个全局 sweeper kthread 作重回收唯一执行者，alloc 路径只发压力信号（见 §4.7） |
 | 10 | prof/ctl/stats/conf/fork/san/zone | — | ❌ 全部剔除；stats 保留现有 `meminfo` 并扩 per-size-class 计数 |
 
 ### 3.2 用户态依赖剔除结论
@@ -332,8 +332,8 @@ tcache/cache_bin **无锁**（thread-local）。
   Phase 2/3 的衔接确认（该文档属规划，需设计方确认是否同批推进）。
 
 **Phase 4 — 回收（sweeper kthread + 水位线 + 闲置归还）**
-- **重回收交给 sweeper kthread 执行**（执行模型见 §4.7）：
-  `creat_kthread` 派生，`kthread_sleep_hres` 周期睡眠 + 水位线唤醒；
+- **重回收交给单个全局 sweeper kthread 执行**（执行模型见 §4.7）：
+  `creat_kthread` 派生、`kthread_sleep_hres` 周期睡眠 + 水位线唤醒；
   `sweep()` 三段式（持锁摘批 → 放锁 → 一次性 shootdown + `FreePagesAllocator::free`），
   批量摊销 TLB shootdown。
 - **alloc/free 热路径不做重回收**：压力下只置标志 + 唤醒 sweeper；
@@ -447,8 +447,16 @@ jemalloc 为 **BSD-2-Clause**：直接复制源文件必须保留版权声明；
 
 ### 4.7 回收执行模型：sweeper kthread（2026-12-11 讨论定案）
 
-**结论**：重回收（拆映射 + TLB shootdown + 归还 FPA）交给一个
-sweeper kthread 执行；alloc/free 热路径只发压力信号，不自己做重回收。
+**结论**：重回收（拆映射 + TLB shootdown + 归还 FPA）交给 **单个全局
+sweeper kthread** 执行；alloc/free 热路径只发压力信号，不自己做重回收。
+
+> **粒度决策（设计方 2026-12-11）**：用**单个全局** sweeper，不用每 CPU 一个。
+> 跨核锁争用（扫 per-CPU free-list）是已知代价，但**暂不优化，除非实测证实
+> 为瓶颈**再改 per-CPU（affinity 绑定）形态；到那时 §5 #4 的唤醒策略问题才成立。
+>
+> **与 §4.8 的衔接**：数据域定案 A（复用主窗口）后，数据路径不再有
+> 「拆映射 + shootdown」，sweep 收敛为 `detach → free FPA`；此处的
+> shootdown 仅调试档隔离区间（§4.9 L4）启用时才保留。
 
 **为什么必须在线程上下文**（三条，均已在代码核实）：
 
@@ -472,7 +480,7 @@ sweep(deadline):
 ```
 
 调用者：
-- **sweeper kthread**：周期 `kthread_sleep_hres` + 水位线唤醒（主路径）；
+- **全局 sweeper kthread**：周期 `kthread_sleep_hres` + 水位线唤醒（主路径）；
 - **线程上下文的分配**：压力下可同步调一次 `sweep()` 兜底；
 - **中断 / #NM 上下文：只置压力标志 + 唤醒 sweeper，绝不调 `sweep()`。**
 
@@ -486,6 +494,92 @@ sweep(deadline):
 **为什么这样反而更简单**：把「上下文二态 + ticker + 内联配额」这些
 每 N 次分配都要判的复杂度，换成「一条线程 + 一次性时序约束」；
 重回收逻辑只写一份、永远在线程上下文、可被测试同步触发。
+
+---
+
+### 4.8 数据域落位：复用主物理窗口（2026-12-11 定案）
+
+**结论**：堆的**数据域与元数据都走主物理窗口**
+`Kspace_phyaddr_access_window`（1GB 大页直映射），不再从
+`kspace_vm_table` 圈独立 VA，也不再对每堆做
+`enable_VMentry / disable_VMentry`。即前一章讨论里的 **A 方案**。
+
+**依据（均已在代码核实）**：
+
+- `Kspace_phyaddr_access_window` = `[0, dram_top)` → 1GB 对齐高 VA，
+  1GB 大页（`init/phase_3b.cpp:281-300`，注释「整段能吃到 1GB 大页」），
+  属性 `KSPACE_RW_ACCESS`（WB、global）；`PHYACC_VA(a)=main_window_vbase+a`
+  纯加法零开销。
+- 元数据 `HCB_ARRAY` 本就经 `PHYACC_VA` 访问（非 TEST_MODE）——数据域并入窗口后
+  **元数据与数据同一套寻址**，不再有「数据在圈地、元数据在窗口」的分裂。
+- **TLB**：数据与窗口共享 1GB 项，边际≈0；对比 B 的
+  `ncpu×16 堆×2MB`（22 核 = 352 条 2MB TLB 项）。
+- **消除 MMU 税**：数据路径零页表安装/拆除、零 `broadcast_invalidate_tlb`。
+
+**对 §4.7 sweeper 的影响（重要）**：数据域在窗口里是**常驻映射**，
+回收 = 直接 `FreePagesAllocator::free`；sweep 的「拆映射 + shootdown」这一腿
+**对数据路径整段消失**（bitmap 等元数据帧同理）。sweep 收敛为
+`detach idle extent → free FPA`。仅当调试档启用隔离区间（§4.9 L4）时才恢复 shootdown。
+
+**连带结论**：`kpoolmgr_evolution_v2.1.md` 的 Phase 2
+（`install_hcb_pde` 绕过全局页表锁）**对堆数据映射不再需要**——
+A 方案下堆根本不碰页表。该 Phase 只对「将来需要独立 VA 的其他子系统」保留。
+
+**落地要点 / 前提**：
+
+- `vbase_ = PHYACC_VA(data_pbase)`；`main_window_vbase` 1GB 对齐 +
+  `data_pbase` 2MB 对齐（`align_log2=21`）⇒ 满足 `online()` 的 2MB 对齐断言。
+- `find_hcb_by_address` 改为「`phys = ptr − main_window_vbase` → 堆 phys 区间」，
+  不再用 VA 区间算 idx。
+- 缓存属性一致：窗口 WB 与现 `PG_RW` 的 WB 相同，单一 VA、无别名缓存问题。
+- `first_linekd_heap`（BSS 静态 2MB）保持原样：它是启动期兜底，地址随镜像固定，
+  不参与窗口搬迁。
+- `alloc_flags_t.force_first_linekd_heap` 语义不变。
+
+**明确接受的代价**：无 MMU #PF 兜底；use-after-free 在直接映射下不再 fault，
+而是静默读到已易主的数据。→ 由 §4.9 的软件/插桩层兜，**不以隔离性做选型依据**。
+
+### 4.9 安全护栏分层：放弃 #PF 作为架构依据（2026-12-11 定案）
+
+**前提结论**：A / B **都杜绝不了静默损坏**，所以：
+① 不以「防不防静默损坏」做 A/B 选型（数据域已按 §4.8 选 A）；
+② 不把 #PF range tripwire 当架构驱动（命中面太窄：只有越过整段映射尾页才炸，
+堆内、越邻堆皆静默，且同帧在窗口仍有别名）。
+
+安全性改由下列**分层**兜底，按成本/ROI 排：
+
+| 层 | 手段 | 能抓什么 | 何时 |
+|---|---|---|---|
+| **L0 生产·软件绊线** | 修 `check_canary`、Debug tail_magic、slab 元数据放尾 | 每分配级小越界（granular，只在 free/下次 alloc 时） | **现在做** |
+| **L1 编译期门禁** | `alloc_size/access/nonnull/warn_unused_result` 属性 + 逐类 `-Werror=` + `static_assert` | 静态对象越界、已知大小 memcpy、分配器不变量 | **现在做** |
+| **L2 静态分析 CI** | GCC `-fanalyzer`（只扫 `src/memory/` 与分配调用方） | 泄露 / double-free / UAF 模式、部分已知边界 | 中期 |
+| **L3 span 类型** | `kalloc` 返回带 size 的 `kpool_span<T>`，元素访问 debug 越界 panic | 把「大小」编码进类型，让静态/运行检查都够得着 | 中期 |
+| **L4 KASAN-lite** | 影子内存 + 红区 + quarantine（编译插桩、运行校验） | **运行期偏移堆越界 / UAF**——唯一能覆盖主流形态 | 单独 WP |
+| **L5 测试** | 宿主单测 + 随机/属性测试（复用 `-DTEST_MODE` 基建） | 分配器逻辑 bug（如 bitmap shift-64） | 持续 |
+
+**L0 落地（现在）**：
+
+- `check_canary` 当前是**空转**（检测到 0xFF 被改只 `break`，`free()` 忽略返回值）
+  —— 必须改成命中即 `FATAL`（Release 计数上报、Debug 可 panic）。
+- Debug 加 `tail_magic = imul(ptr, GOLDEN) ^ data_size`（v2.1 文档方案）。
+- Phase 1 后把 **slab 元数据放每 slab 末尾**：region 越界过最后一个 region
+  就踩元数据 → 下次 alloc/free 立即炸（不需要 MMU）。
+- size class 分档后 padding 变大（最大到档差），canary 覆盖远好于现在的 ≤7 B。
+
+**L1 落地（现在，沿用宪法 §3.4.1 的「真实缺陷前兆 → 固定为 -Werror」套路）**：
+
+- `kalloc(size)` → `__attribute__((alloc_size(1), warn_unused_result))`；
+  `kcalloc_array(n,sz)` → `alloc_size(1,2)`；`mem*` 包装 → `access(...)`；`nonnull`。
+- 逐类开并清零后提 error：`-Warray-bounds`、`-Wstringop-overflow`、
+  `-Wstringop-overread`、`-Walloc-size-larger-than`、`-Wrestrict`、
+  `-Wshift-count-overflow`；先限 `src/memory/`，归零后再考虑全局。
+- **现实约束**：这些警告依赖优化，Debug(`-O0`) 基本不出，主要活在 Release/CI 门禁。
+- 分配器不变量 `static_assert`：sc 表宏/循环一致、slab LCM 页数整除、
+  bitmap 覆盖 = total_bits、类表单调递增（对标 jemalloc `sc.c:228`）。
+
+**边界（写死，防止过度承诺）**：编译期静态分析**堵不住**「`kalloc` 返回块 +
+运行期偏移」的越界——堆块大小是运行期事实，不可判定。L1/L2 提高下限与可回归性，
+真正的堆越界覆盖靠 L4；「杜绝静默损坏」在裸机 + 运行期大小的世界里做不到。
 
 ---
 
@@ -504,10 +598,10 @@ sweep(deadline):
    作为 size class 的宿主，还是 Phase 3 直接改成 jemalloc 式
    「全局 bins + per-CPU 缓存」并废弃 16 堆上限？（影响
    `force_first_linekd_heap` flag 与 `find_hcb_by_address`）
-4. **sweeper 粒度与触发**：sweeper 用**单个全局 kthread**（简单，
-   但扫 per-CPU free-list 有跨核锁竞争）还是**每 CPU 一个**
-   （无跨核竞争，但 N 条线程）？触发用纯水位线，还是「水位线 + 闲置
-   老化」？重回收已定由线程上下文执行（§4.7），此处只定形态与策略。
+4. **sweeper 粒度已定，锁争用待证伪**：sweeper 采用**单个全局线程**
+   （定案，见 §4.7），跨核锁争用暂不处理。剩余问题仅为「何时判定需要改
+   per-CPU」——需要一个可观测判据（如 sweeper 单次 sweep 耗时 / 锁等待
+   占比 / FPA 回收滞后导致的分配失败次数），瓶颈显现再拆 per-CPU。
 5. **代码来源**：§4.5 的「结构头复制 + 核心重写」方案，
    还是全部重写 / 全部复制（带 license）？
 6. **与 evolution 文档的关系**：Phase 3 的动态堆与
@@ -523,6 +617,10 @@ sweep(deadline):
 
 （原第 9 问「锁模型」已定案，见 §4.3：堆分配 IRQ-safe、一律自旋锁、
 临界区在关中断之下。不再列入待拍板。）
+
+（数据域落位 A/B 之争已定案，见 §4.8：复用主物理窗口、放弃 #PF 依据；
+安全护栏分层见 §4.9。不再列入待拍板。第 6 问「PDE 直管」对堆数据映射
+已失去对象（§4.8 下堆不碰页表），仅剩「其他子系统是否复用」的讨论。）
 
 ---
 
