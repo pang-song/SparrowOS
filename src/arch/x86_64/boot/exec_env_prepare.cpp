@@ -64,14 +64,13 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
 
     g_env = probe_env();
     GlobalKernelStatus = kernel_state::EARLY_BOOT;
-    kpoolmemmgr_t::Init();
 
-    // 一等字段：phymem_segments 复制到堆（该字段归 FPA 使用，不属于资产视图）
     logical_processor_count = pkg.hdr->logical_processor_count;
     phymem_segments_count = pkg.hdr->phymem_segment_count;
 
-    // ── SMP panic 证据槽：堆 + 核数两件事一齐就绪的第一时刻 ──
-    // 早于 APs_bringup，早于任何走 panic_v2 的路径；分配失败 fail-closed。
+    // panic_slots_init 只写 BSS 定容槽（不依赖堆；链接堆已删除，
+    // multi_heap_enable 之前不允许 new）。
+    // 早于 APs_bringup，早于任何走 panic_v2 的路径；失败 fail-closed。
     if (logical_processor_count == 0) boot_halt(SRC_LOC());
     if (!panic_slots_init(logical_processor_count)) boot_halt(SRC_LOC());
 

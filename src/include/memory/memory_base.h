@@ -221,12 +221,10 @@ constexpr pgaccess KSPACE_RW_WC_ACCESS={
 
 // v2.1: 恢复 align_require_log2 (v3 砍掉的)
 struct alloc_flags_t{
-    uint8_t force_first_linekd_heap:1;    // 强制使用 first_linekd_heap
     uint8_t is_when_realloc_force_new_addr:1;// realloc 强制新分配
     uint8_t align_require_log2:6;         // 对齐要求 (2^n), 默认 3=8B
 };
 constexpr alloc_flags_t default_flags={
-    .force_first_linekd_heap=false,
     .is_when_realloc_force_new_addr=false,
     .align_require_log2=3,
 };
@@ -234,8 +232,7 @@ constexpr alloc_flags_t default_flags={
 /**
  * @brief 
  * 对于分配参数的设计优先看位域控制，遵循以下的依赖
- * 1.force_first_bcb为1时强制只使用first_BCB，其它参数统统无效
- * 2.当force_first_bcb为0时，no_up_limit_bit，try_lock_always_try，no_addr_constrain_bit
+ * 1.no_up_limit_bit，try_lock_always_try，no_addr_constrain_bit
  * 这三个位是三个独立的位
  * 2.1try_lock_always_try:为1只有确定所有所有BCB都不满足分配条件时才失败，在到达这个之前无限重试,为0时重试次数有上限
  * 2.2no_up_limit_bit:为0时等价于[0,up_phyaddr_limit)的地址限制

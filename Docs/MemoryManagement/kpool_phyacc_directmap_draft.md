@@ -85,8 +85,9 @@ online(size):
     // 不再 enable_VMentry
 ```
 
-- `first_linekd_heap` 留在 BSS（`vbase_ = first_heap`，不在窗口内），继续走
-  `find_hcb_by_address()` 的首个分支，行为不变。
+- ~~`first_linekd_heap` 留在 BSS（`vbase_ = first_heap`，不在窗口内），继续走
+  `find_hcb_by_address()` 的首个分支，行为不变。~~
+  **2026-12-11 后续**：链接堆整体删除，所有堆都由 FPA + `PHYACC_VA` 支撑。
 - `offline()` 只 `FPA.free(data_pbase, total_size_)` + `FPA.free(bitmap_pbase, bm_size)`，
   不再 `disable_VMentry` / `broadcast_invalidate_tlb`。
 
@@ -148,9 +149,8 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
 
 ### 3.4 所有权标志
 
-`first_linekd_heap` 不持有物理页。现在靠 `data_pbase != 0` 当哨兵（`offline()`
-里的 `if (data_pbase != 0)`）。建议显式加 `bool owns_phys`，别再让 0 兼任
-「无主」与「合法基址」。
+`first_linekd_heap` 不持有物理页（2026-12-11 后续已整体删除）。动态堆靠
+`owns_phys` 显式标注所有权，不再让 `data_pbase == 0` 兼任「无主」与「合法基址」。
 
 ### 3.5 TEST_MODE
 

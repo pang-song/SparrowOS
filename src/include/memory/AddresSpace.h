@@ -258,9 +258,8 @@ class kspace_vm_table_t:Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>
 {
 public:
     using Node = Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::Node;
-// v3: 精简 alloc_flags_t
+// v3: 精简 alloc_flags_t（链接堆已删除，不再有强制首堆的位）
 static constexpr alloc_flags_t specify_alloc_flag={
-    .force_first_linekd_heap=true,
     .is_when_realloc_force_new_addr=false,
     .align_require_log2=3
 };

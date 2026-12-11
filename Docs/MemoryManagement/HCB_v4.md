@@ -82,7 +82,7 @@ v4 修复后，不同 size 的 alloc 返回不同地址，`flush` 校验通过�
 ─ internal_split / free_page_without_merge  (~50 行, 删除)
 ─ scan_free_block                      (~15 行, 删除)
 
-linktime_init / test_init / online:
+test_init / online:
   bcb_bitmap.init_existing() / online() → fnd.init()  (替换, 各处均改)
 
 internal_alloc:
@@ -145,16 +145,16 @@ HCB_v4:
 
 kpoolmemmgr 的初始化贯穿内核启动的两个阶段：
 
-### 阶段 1：单堆时代（BSS 预分配）
+### 阶段 1：无堆启动期（链接堆已删除）
 
-在 `exec_env_prepare` 的 `multi_heap_enable()` 之前（更准确说：从
-`kpoolmemmgr_t::Init()` 起、到 `page_frame_state_mgr::adopt` 完成为止），
-内核只有 `first_linekd_heap` 一个 HCB 可用。它在 BSS 段预占了 2MB 空间
-（`DEFAULT_FIRST_HEAP_SIZE = 0x200000`，须与 `HCB_DEFAULT_SIZE` 一致）和对应的
-bitmap 空间（`DEFAULT_FIRST_BITMAP_SIZE = 2MB / 64 = 32KB`），通过 `linktime_init()`
-初始化底座。
+`multi_heap_enable()` 之前内核**没有堆可用**（链接堆 `first_linekd_heap` 与其
+2MB BSS 数据已删除）。这段窗口内：
 
-这是最小的引导堆，足够支持资产消费、早期 panic 支撑与 `page_frame_state_mgr::adopt`。
+- 一切对象存储走 BSS + placement new（RawFB / HPET_driver / panic 槽 / uart ring）
+- 信息包里的 `phymem_segments` / `free_segs_descriptors_table` 只存只读指针，
+  不做堆拷贝
+- 若有人误用 `new`：`kalloc` 返回 `REASON_CODE_HEAP_NOT_ONLINE`，
+  `operator new` 随即 panic，便于定位误用点
 
 ### 阶段 2：多堆时代（per-processor 热点）
 
@@ -171,13 +171,15 @@ bitmap 空间（`DEFAULT_FIRST_BITMAP_SIZE = 2MB / 64 = 32KB`），通过 `linkt
 
 ### 阶段 3：宏内核 kalloc（在以上基础之上运行）
 
-`multi_heap_enable()` 之后，`kalloc` 按 3 阶段搜索：
+`multi_heap_enable()` 之后，`kalloc` 按 2 阶段搜索：
 
 ```
 Phase 1: 本 CPU 热点堆（hotspot_start ~ hotspot_end），try_lock，优先
 Phase 2: 其他 CPU 的 HCB，try_lock，偷取
-Phase 3: first_linekd_heap fallback，spin_lock 等待
 ```
+
+（原 Phase 3 `first_linekd_heap` 自旋回退随链接堆删除；Phase 1/2 都失败时
+返回 `REASON_CODE_NO_AVALIABLE_MEM`。）
 
 具体实现见 kpoolmemmgr.cpp `kpoolmemmgr_t::kalloc()`。
 
@@ -202,9 +204,9 @@ uint32_t hotspot_end   = hotspot_start + (1 << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN
 
 ### kfree 核心策略
 
-1. **地址反查 HCB**：`find_hcb_by_address()` 先检查 first_linekd_heap，
-   再用 pbase→idx 平索引表反查（2026-12-11 直映射化后不再靠 `heap_area` 的
-   VA 连续性算线性下标；见 `kpool_phyacc_directmap_draft.md` §3.3）。
+1. **地址反查 HCB**：`find_hcb_by_address()` 用 pbase→idx 平索引表反查
+   （2026-12-11 直映射化后不再靠 `heap_area` 的 VA 连续性算线性下标；
+   链接堆删除后也不再检查首堆；见 `kpool_phyacc_directmap_draft.md` §3.3）。
 2. **单 HCB 锁定**：只锁定指针所属的那个 HCB，不碰全局结构。
 3. **不做回收**：HCB 全空后不触发 `offline()`，只标记时间戳
    （见 HCB空闲回收线程设计草案.txt）。

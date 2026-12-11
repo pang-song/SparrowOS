@@ -265,7 +265,7 @@ public:
     public:
     // 位图池与 BCB 存储都在 Init 内部经 page_frame_state_mgr::early_alloc
     // 自取物理页（kernel_persisit），再经主窗口 PHYACC_VA 访问；不再由
-    // init.elf 预分配池，也不再占用 first_linekd_heap。
+    // init.elf 预分配池，也不依赖任何内核堆（此时链接堆已删除）。
     static KURD_t Init(strategy_t strategy);
     static phyaddr_t alloc(uint64_t size, buddy_alloc_params params,page_state_t interval_type,KURD_t&kurd);//params只有在
     // exact = false（默认）：按整块 2^order 返还（free_buddy_way）；

@@ -24,6 +24,8 @@ namespace MEMMODULE_LOCATIONS {
         namespace alloc_results::FAIL_REASONS {
             constexpr uint16_t REASON_CODE_NO_AVALIABLE_MEM = 0x04;
             constexpr uint16_t REASON_CODE_SIZE_IS_ZERO     = 0x05;
+            // multi_heap_enable() 之前调用 kalloc：链接堆已删除，堆尚未上线。
+            constexpr uint16_t REASON_CODE_HEAP_NOT_ONLINE  = 0x06;
         }
         namespace realloc_results::FAIL_REASONS {
             constexpr uint16_t REASON_CODE_DEMAND_SIZE_IS_ZERO  = 0x04;
@@ -109,7 +111,7 @@ struct kpool_usage_t {
     uint64_t stat_oom;
 };
 
-/// 单个堆的明细（`meminfo -v` 用）。idx==0 表示 first_linekd_heap。
+/// 单个堆的明细（`meminfo -v` 用）。idx = HCB 数组下标。
 struct kpool_heap_info_t {
     uint32_t idx;
     uint64_t used_bytes;
@@ -160,7 +162,6 @@ private:
         // ── 生命周期 ──
         KURD_t online(uint32_t size);
         KURD_t offline();
-        void   linktime_init();
 
         // ── 分配器接口 ──
         KURD_t alloc(void*& addr, uint32_t size, alloc_flags_t flags);
@@ -230,7 +231,6 @@ private:
     static KURD_t default_fatal();
 
     static bool    is_muli_heap_enabled;
-    static HCB_v2  first_linekd_heap;
 #ifdef TEST_MODE
 public:
 #endif
@@ -252,7 +252,7 @@ public:
 public:
     // ── 诊断快照（只读；不加 hcb_lock，多核并发下为近似值）──
     static kpool_usage_t get_usage();
-    /// 把最多 cap 个在线堆写入 out，返回实际写入数。idx==0 为 first_linekd_heap。
+    /// 把最多 cap 个在线堆写入 out，返回实际写入数。idx = HCB 数组下标。
     static uint32_t      get_usage_detail(kpool_heap_info_t* out, uint32_t cap);
 
     static void* kalloc(uint64_t size, KURD_t& no_succes_report,
@@ -260,7 +260,6 @@ public:
     static void* realloc(void* ptr, KURD_t& no_succes_report,
                          uint64_t size, alloc_flags_t flags = default_flags);
     static void  clear(void* ptr);
-    static void Init();
     static KURD_t multi_heap_enable();
     static void   kfree(void* ptr);
 

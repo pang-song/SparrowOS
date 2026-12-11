@@ -5,7 +5,7 @@
 #include "panic.h"
 #include "boot/panic_v2.h"
 #include "memory/kpoolmemmgr.h"
-#include <new>          /* placement new：HCB 数组 / first_linekd_heap 就地构造 */
+#include <new>          /* placement new：HCB 数组就地构造 */
 #ifdef TEST_MODE
 #include <sys/mman.h>
 #include <cstring>
@@ -24,21 +24,18 @@
 // ════════════════════════════════════════════════════════════════
 // kpoolmemmgr_t — HCB_v2.1 全局堆管理器 (flat bitmap)
 //
-// first_linekd_heap 在 BSS 中, 内核入口尽早 linktime_init()
-// multi_heap_enable() 后启用 per-processor 堆.
+// 只有 multi_heap_enable() 之后才有堆可用（链接堆已删除）；任何更早的
+// new/delete 都会以 REASON_CODE_HEAP_NOT_ONLINE 失败（operator new → panic）。
 // ════════════════════════════════════════════════════════════════
 
 // 静态成员定义
 bool    kpoolmemmgr_t::is_muli_heap_enabled = false;
-kpoolmemmgr_t::HCB_v2 kpoolmemmgr_t::first_linekd_heap;
 kpoolmemmgr_t::HCB_v2* kpoolmemmgr_t::HCB_ARRAY = nullptr;
 uint16_t* kpoolmemmgr_t::heap_pbase_idx = nullptr;
 uint64_t  kpoolmemmgr_t::heap_pbase_idx_entries = 0;
 
 kpoolmemmgr_t::HCB_v2* kpoolmemmgr_t::find_hcb_by_address(void* ptr)
 {
-    if (first_linekd_heap.is_addr_belong(ptr))
-        return &first_linekd_heap;
     if (!HCB_ARRAY || heap_pbase_idx == nullptr || heap_pbase_idx_entries == 0)
         return nullptr;
 
@@ -91,14 +88,6 @@ KURD_t kpoolmemmgr_t::default_kurd()
 KURD_t kpoolmemmgr_t::default_success() { KURD_t k=default_kurd(); k.result=result_code::SUCCESS; k.level=level_code::INFO; return k; }
 KURD_t kpoolmemmgr_t::default_fail()   { KURD_t k=default_kurd(); k=set_result_fail_and_error_level(k); return k; }
 KURD_t kpoolmemmgr_t::default_fatal()  { KURD_t k=default_kurd(); k=set_fatal_result_level(k); return k; }
-
-void kpoolmemmgr_t::Init()
-{
-    /* first_linekd_heap 是 BSS 对象：零初始化不等于构造（成员带构造函数）。
-     * 显式构造后再灌初值，避免「BSS 全零」这条假设随类型演化而失效。 */
-    new (&first_linekd_heap) HCB_v2();
-    first_linekd_heap.linktime_init();
-}
 
 // ── multi_heap_enable ──
 KURD_t kpoolmemmgr_t::multi_heap_enable()
@@ -255,18 +244,6 @@ kpool_usage_t kpoolmemmgr_t::get_usage()
 {
     kpool_usage_t u{};
 
-    // first_linekd_heap 永远存在（Init 时 linktime_init 已置 valid）。
-    if (first_linekd_heap.valid) {
-        u.heap_capacity     = 1;
-        u.heap_online      += 1;
-        u.used_bytes       += first_linekd_heap.used_bytes();
-        u.total_bytes      += first_linekd_heap.total_size_;
-        u.stat_alloc       += first_linekd_heap.stat_alloc;
-        u.stat_free        += first_linekd_heap.stat_free;
-        u.stat_alloc_fail  += first_linekd_heap.stat_alloc_fail;
-        u.stat_oom         += first_linekd_heap.stat_oom;
-    }
-
     if (!is_muli_heap_enabled || HCB_ARRAY == nullptr)
         return u;
 
@@ -294,17 +271,6 @@ uint32_t kpoolmemmgr_t::get_usage_detail(kpool_heap_info_t* out, uint32_t cap)
         return 0;
 
     uint32_t n = 0;
-    if (first_linekd_heap.valid && n < cap) {
-        out[n].idx             = 0;
-        out[n].used_bytes      = first_linekd_heap.used_bytes();
-        out[n].total_bytes     = first_linekd_heap.total_size_;
-        out[n].stat_alloc      = first_linekd_heap.stat_alloc;
-        out[n].stat_free       = first_linekd_heap.stat_free;
-        out[n].stat_alloc_fail = first_linekd_heap.stat_alloc_fail;
-        out[n].stat_oom        = first_linekd_heap.stat_oom;
-        ++n;
-    }
-
     if (!is_muli_heap_enabled || HCB_ARRAY == nullptr)
         return n;
 
@@ -313,7 +279,7 @@ uint32_t kpoolmemmgr_t::get_usage_detail(kpool_heap_info_t* out, uint32_t cap)
     for (uint64_t i = 0; i < dynamic && n < cap; ++i) {
         if (!HCB_ARRAY[i].valid)
             continue;
-        out[n].idx             = (uint32_t)(i + 1);
+        out[n].idx             = (uint32_t)i;
         out[n].used_bytes      = HCB_ARRAY[i].used_bytes();
         out[n].total_bytes     = HCB_ARRAY[i].total_size_;
         out[n].stat_alloc      = HCB_ARRAY[i].stat_alloc;
@@ -339,10 +305,18 @@ void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags
         return nullptr;
     }
 
+    // 链接堆已删除：堆必须由 multi_heap_enable 上线。早于它的 new/delete
+    // 一律以明确原因失败（operator new 会 panic，便于定位误用点）。
+    if (!is_muli_heap_enabled || HCB_ARRAY == nullptr) {
+        fail.reason = MEMMODULE_LOCATIONS::KPOOLMEMMGR_EVENTS::alloc_results::FAIL_REASONS::REASON_CODE_HEAP_NOT_ONLINE;
+        no_succes_report = fail;
+        return nullptr;
+    }
+
     void* ptr = nullptr;
     KURD_t contain;
 
-    if (!flags.force_first_linekd_heap && is_muli_heap_enabled && HCB_ARRAY) {
+    {
         uint32_t id = fast_get_processor_id();
         uint64_t hcb_count = logical_processor_count * (1 << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
         uint32_t hotspot_start = id << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2;
@@ -384,15 +358,6 @@ void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags
             }
             }
         }
-    }
-
-    // Phase 3: first_linekd_heap fallback（自旋等待）
-    { spintrylock_spin_interrupt_about_guard _g(first_linekd_heap.hcb_lock);
-    contain = first_linekd_heap.alloc(ptr, size, flags);
-    if (success_all_kurd(contain)) {
-        no_succes_report = contain;
-        return ptr;
-    }
     }
 
     fail.reason = MEMMODULE_LOCATIONS::KPOOLMEMMGR_EVENTS::alloc_results::FAIL_REASONS::REASON_CODE_NO_AVALIABLE_MEM;

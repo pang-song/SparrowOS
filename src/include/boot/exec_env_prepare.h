@@ -9,32 +9,33 @@
 //   - 本函数运行于"无 kout / 无输出子系统"的摸黑阶段——一切失败只能裸停机
 //     （boot_halt），绝不依赖 bsp_kout / RawFB 之后的任何打印能力
 //   - 它是 kernel.elf 侧最早执行的业务函数：信息包校验 + 资产只读视图 →
-//     探针 → 第一堆 → 一等字段复制 → 三个必需资产初始化
+//     探针 → 一等字段落账 → 三个必需资产初始化 → 账本收养 + 堆上线
 //   - 约束只在此文件内生效，不污染 basic_init / truly_start
 //
 // 职责顺序：
 //   ① info_pkg_validate + asset_view_init
 //                                        信息包一次校验 → 只读视图（不依赖堆）
 //   ② g_env = probe_env()               探针（KVM/TCG/裸机）
-//   ③ kpoolmemmgr_t::Init()             第一堆（供 phymem_segments / panic 槽等使用）
-//   ④ 一等字段落账（零拷贝）          phymem_segments 直指包内表 / free_segs 索引式
+//   ③ 一等字段落账（零拷贝）            phymem_segments 直指包内表 / free_segs 索引式
 //                                        （adopt 只存只读指针，按需解析，不复制）
-//   ⑤ 资产读取                           asset_find（只读，指向常驻包页；无 deal）
-//   ⑥ 早期 panic 支撑                    "phyaddr_window mem" → Kspace_phyaddr_access_window
-//                                         （二级重链钥匙，后续 PhyAddrAccessor 也依赖）
+//   ④ 资产读取                           asset_find（只读，指向常驻包页；无 deal）
+//   ⑤ 早期 panic 支撑                    "phyaddr_window mem" → Kspace_phyaddr_access_window
+//                                        （二级重链钥匙，后续 PhyAddrAccessor 也依赖）
 //                                        + "ksymbols movable" 应急经窗口重链 → ksymmanager
 //                                        + "hpet_mmio mem" → HPET readonly_timer
 //                                        （保证第一条可能崩溃即可调符号表 + 时间戳）
-//   ⑦ 输出子系统链路 (init_output_subsystem)
+//   ⑥ 输出子系统链路 (init_output_subsystem)
 //                                        "ring_log blob" "gop_framebuffer mem"
 //                                        "gop_info blob" → DmesgRingBuffer / RawFB
 //                                        → textconsole_GoP::Init+Clear → serial_init_stage1
 //                                        → init_printk_bringup()（此后启动期日志可打印；
 //                                          kout 已下线，不存在 kout.Init 这一步）
-//   ⑧ page_frame_state_mgr 收养           adopt("pages_arr mem" 资产 +
+//   ⑦ page_frame_state_mgr 收养           adopt("pages_arr mem" 资产 +
 //                                         free_segs_descriptors_table)，接管 mem_map
-//                                         权威账本，供 early_alloc 早期分配；FPA 后续
-//                                         基于 intervals_view 只读视图自行分桶重建
+//                                         权威账本，供 early_alloc 早期分配
+//   ⑧ FPA + 多堆上线                      FreePagesAllocator::Init（结尾
+//                                         early_alloc_close）→ multi_heap_enable；
+//                                         此后才允许 new/delete（链接堆已删除）
 //
 // 调用方：_kernel_Init asm（kernel_entry.asm）在 basic_init 之前调用。
 // ════════════════════════════════════════════════════════════════

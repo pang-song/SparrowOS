@@ -19,22 +19,6 @@
 //   - next-fit scan+cache vs  per-order buddy cache + split/coalesce
 // ════════════════════════════════════════════════════════════════
 
-// first_linekd_heap 的静态 BSS 数据
-//
-// 必须与 kpoolmemmgr_t::HCB_DEFAULT_SIZE（2MB）一致：linktime_init() 用
-// HCB_DEFAULT_SIZE 写 total_size_ / total_bits_，数组若更大，多出来的尾部
-// 永远不会被 bitmap 覆盖，is_addr_belong() 也判不进去 —— 纯属白占 BSS。
-constexpr uint32_t DEFAULT_FIRST_HEAP_SIZE  = 0x200000;  // 2MB，与 HCB_DEFAULT_SIZE 一致
-constexpr uint32_t DEFAULT_FIRST_BITMAP_SIZE = DEFAULT_FIRST_HEAP_SIZE / 8 / 8;  // 2MB/64 = 32KB
-uint8_t first_heap[DEFAULT_FIRST_HEAP_SIZE];
-uint8_t first_heap_bitmap[DEFAULT_FIRST_BITMAP_SIZE];
-
-// HCB_DEFAULT_SIZE 在非 TEST_MODE 下是 private，无法直接引用，用数值断言锁住。
-static_assert(DEFAULT_FIRST_HEAP_SIZE == 0x200000,
-              "first_heap must match kpoolmemmgr_t::HCB_DEFAULT_SIZE");
-static_assert(DEFAULT_FIRST_BITMAP_SIZE == (0x200000 / 8 / 8),
-              "first_heap bitmap must cover 2MiB at 1bit/8B");
-
 // ═══ KURD 位置级模板 — <LOCATION_CODE_KPOOLMEMMGR_HCB> ═══
 
 KURD_t kpoolmemmgr_t::HCB_v2::kurd_default_success()
@@ -266,33 +250,6 @@ bool kpoolmemmgr_t::HCB_v2::bitmap_scan_from(uint64_t start, uint64_t needed,
     if (best_run > cache_.largest_free_hint)
         cache_.largest_free_hint = best_run;
     return false;
-}
-
-// ═══ first_linekd_heap: BSS static ═══
-
-void kpoolmemmgr_t::HCB_v2::linktime_init()
-{
-    vbase_       = (uint64_t)first_heap;
-    total_size_  = HCB_DEFAULT_SIZE;
-    total_bits_  = total_size_ / BYTES_PER_BIT;
-    data_pbase   = 0;
-    owns_phys    = false;   // BSS 静态区，没有物理页需要归还
-
-    bitmap_va_   = (uint64_t)first_heap_bitmap;
-    bitmap_pbase = 0;
-    bitmap_bytes_ = (total_bits_ + 7) / 8;  // round up to byte
-
-    // Clear bitmap
-    __builtin_memset((void*)bitmap_va_, 0, bitmap_bytes_);
-
-    // Init scan cache: entire heap is free
-    cache_ = {};
-    cache_.free_bit_count = total_bits_;
-    cache_.largest_free_hint = total_bits_;
-    valid = true;
-
-    stat_alloc = stat_free = stat_alloc_fail = stat_oom = 0;
-    stat_realloc_expand = stat_scan_fail = 0;
 }
 
 #ifdef TEST_MODE
@@ -595,9 +552,8 @@ KURD_t kpoolmemmgr_t::HCB_v2::alloc(void*& addr, uint32_t size, alloc_flags_t fl
     // Write metadata
     data_meta* meta = meta_from_ptr(addr);
     meta->data_size      = size;
-    meta->alloc_flags    = (uint8_t)(flags.force_first_linekd_heap |
-                                     (flags.is_when_realloc_force_new_addr << 1) |
-                                     (flags.align_require_log2 << 2));
+    meta->alloc_flags    = (uint8_t)(flags.is_when_realloc_force_new_addr |
+                                     (flags.align_require_log2 << 1));
     meta->magic          = 0;
     meta->align_pad_bits = align_pad;
 

@@ -286,7 +286,8 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
 
     // BCB 对象存储：同样由 Init 自取物理页（早分配先于构造，账本会把这批页
     // 标成非空闲；若落在某 BCB 管理区间内，构造函数逐页查账本自然写成 0 叶子）。
-    // 不走 first_linekd_heap：大内存机器 plan_count × sizeof(BCB) 可超 2MiB 静态堆。
+    // 不走 kpool：此处早于 multi_heap_enable，且大内存机器 plan_count ×
+    // sizeof(BCB) 也不适合塞进固定堆。
     {
         const uint64_t bcb_storage_bytes = plan_count * sizeof(BuddyControlBlock);
         const uint64_t bcb_storage_pages = ((bcb_storage_bytes + 0xFFF) & ~0xFFFULL) >> 12;

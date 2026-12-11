@@ -172,7 +172,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · FPA：总预算 / 空闲 / 已用（占比），以及 alloc/free/fail/lock_try_fail 计数；\n"
       "    -v 追加逐 BCB 的 free_bytes。\n"
       "  · HEAP：在线堆数/容量、used/total 与占比、alloc/free/fail/oom 计数；\n"
-      "    -v 追加逐堆明细（idx 0 = first_linekd_heap）。\n"
+      "    -v 追加逐堆明细（idx = HCB 数组下标）。\n"
       "  · MMU：gKernelSpace 已映射字节、VM 区间数与跨度、已落地物理区间字节，\n"
       "    以及 kernel.elf 侧页表页 live 数（自 pgtable_page_alloc 起算）。\n"
       "  · 口径：先采样后打印；FPA free 与堆 used 是无锁快照（输出带 '~'），\n"
