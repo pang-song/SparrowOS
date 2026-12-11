@@ -81,6 +81,8 @@ KURD_t cmd_kbdstatus(const line_t* line, exec_log_slice& out) {
     KURD_t ok = make_ok();
     out.print(klog::level::INFO, "=== Keyboard System Status ===\n");
     out.print(klog::level::INFO, "  present:         %d\n", (int)i8042_present);
+    out.print(klog::level::INFO, "  irq target:      cpu=%u apicid=%u vec=%u\n",
+              i8042_irq_target_pid, i8042_irq_target_apicid, i8042_irq_vec);
     out.print(klog::level::INFO, "  evt published:   %llu\n",
               (unsigned long long)i8042_event_publish_seq.load(atomic_memory_order::relaxed));
     out.print(klog::level::INFO, "  evt overflow:    %llu\n",

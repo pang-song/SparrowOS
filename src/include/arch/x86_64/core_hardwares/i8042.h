@@ -45,6 +45,10 @@ void i8042_wait_bringup(uint64_t tid);
 extern bool i8042_controller_ok;
 // 完整管线是否就绪（环、队列、IRQ 已注册）。供订阅者/前端空转判断。
 extern bool i8042_present;
+// IRQ1 落点（诊断用；0xFFFFFFFF = 未定）。确定性轮转选出的目标 CPU / x2APIC ID / 向量。
+extern uint32_t i8042_irq_target_pid;
+extern uint32_t i8042_irq_target_apicid;
+extern uint32_t i8042_irq_vec;
 // LED 直下发（0xED 序列，ACK 捕获）。返回键盘 ACK 校验是否通过。
 bool i8042_set_leds(uint8_t mask);
 // 请求一次 LED 更新（线程/IRQ 安全；实际下发由 LED worker 完成）。

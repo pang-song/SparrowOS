@@ -9,6 +9,8 @@
 #include <ktime.h>
 #include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
+#include <arch/x86_64/mem_init.h>                        // logical_processor_count
+#include <arch/x86_64/Interrupt_system/loacl_processor.h> // g_gs_by_apicid
 #include <panic.h>
 #include <global_controls.h>
 extern "C" char i8042_code_deal;
@@ -266,6 +268,9 @@ task_wait_queue* i8042_analyzed_buffer_subscriber_queue;
 led_status key_board_led;
 bool i8042_controller_ok = false; // 控制器自检/CTR 初始化成功（诊断用）
 bool i8042_present = false;       // 完整管线就绪：环、队列、IRQ 已注册（消费者/前端判据）
+uint32_t i8042_irq_target_pid = 0xFFFFFFFF;    // IRQ1 目标 processor_id（诊断）
+uint32_t i8042_irq_target_apicid = 0xFFFFFFFF; // IRQ1 目标 x2APIC ID（诊断）
+uint32_t i8042_irq_vec = 0xFF;                 // 分配到的向量（诊断）
 // LED 可观测计数（kshell 诊断用）
 u64ka i8042_led_ok_count;     // i8042_set_leds 成功次数（ACK 校验通过）
 u64ka i8042_led_fail_count;   // i8042_set_leds 失败次数
@@ -541,6 +546,35 @@ extern "C" void i8042_wait_event(uint64_t last_publish_seq)
                    task::event_type_t::wait_other);
 }
 
+// ── IRQ 目标选择：确定性轮转，优先非 BSP（1,2,...,n-1,0）──
+// IOAPIC RTE 的 destination 只有 8 bit；x2APIC ID > 255 的 CPU 无法直接投递。
+// tran_get_x2apic_id() 对未初始化 GS 槽会读出 0（伪装成 APIC 0），必须用
+// tran_get_processor_id(apicid) == p 反查确认。
+static bool i8042_pick_irq_target(uint32_t* out_pid, uint32_t* out_apicid){
+    const uint32_t n = logical_processor_count;
+    if(n == 0) return false;
+    const uint32_t turn =
+        __atomic_fetch_add(&legacy_rotate_interrupt_alloc_id, 1, __ATOMIC_RELAXED);
+    for(uint32_t i = 0; i < n; i++){
+        uint32_t p;
+        if(n == 1){
+            p = 0;
+        } else if(i == n - 1){
+            p = 0;                                    // BSP 兜底放最后
+        } else {
+            p = ((turn + i) % (n - 1)) + 1;           // 1..n-1 轮转
+        }
+        const uint32_t apicid = tran_get_x2apic_id(p);
+        if(apicid == 0xFFFFFFFFu || apicid > 0xFFu) continue;
+        if(tran_get_processor_id(apicid) != p) continue;
+        if(g_gs_by_apicid[apicid] == nullptr) continue;
+        *out_pid = p;
+        *out_apicid = apicid;
+        return true;
+    }
+    return false;
+}
+
 // ── 一次性业务初始化（第 2 跳：搬进 kthread，由 ymir spawn/观察）──
 // 顺序必须遵守：控制器 → 环 → 订阅队列 → 向量/RTE → i8042_present → 初始 LED → worker。
 // RTE 在环、队列、present 就绪前不得让中断进入；初始 LED 必须在 spawn worker 之前。
@@ -586,11 +620,18 @@ static KURD_t i8042_bringup_once(){
         i8042_analyzed_buffer_subscriber_queue = new task_wait_queue;
     }
 
-    // 4) 向量（第 2 跳仍落当前核；第 3 跳改为确定性轮转）
+    // 4) 选 IRQ 目标 CPU（确定性轮转，优先非 BSP）并分配向量到目标核 token 表。
+    //    bring-up 线程不 pin，不能用 fast_get_processor_id() 当作目标核。
+    uint32_t target_pid = 0;
+    uint32_t target_apicid = 0;
+    if(!i8042_pick_irq_target(&target_pid, &target_apicid)){
+        pr_warn("[i8042] no usable IRQ target CPU (x2APIC id must fit 8 bits); degraded\n");
+        return i8042_fail();
+    }
     interrupt_token_t token = { 0, 0, i8042_cpp_enter };
     // i8042 是单例设备, token_private 保持 0
     KURD_t vec_kurd;
-    uint8_t vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &vec_kurd);
+    uint8_t vec = out_interrupt_vec_alloc_by_apicid(&token, target_apicid, &vec_kurd);
     if(vec == 0xff || error_kurd(vec_kurd)){
         //panic
     }
@@ -601,9 +642,15 @@ static KURD_t i8042_bringup_once(){
         .trigger_mode=0,
         .polarity=0
     };
-    flag.target_apicid=query_x2apicid();
+    flag.target_apicid=(uint8_t)target_apicid;
     KURD_t kurd=main_router->irq_regist(1,flag);
     (void)kurd;
+
+    i8042_irq_target_pid = target_pid;
+    i8042_irq_target_apicid = target_apicid;
+    i8042_irq_vec = vec;
+    pr_info("[i8042] irq=1 vec=%u cpu=%u apicid=%u\n",
+            (unsigned)vec, (unsigned)target_pid, (unsigned)target_apicid);
 
     // 6) 完整管线就绪：消费者从现在起可认为键盘可用
     i8042_present = true;
