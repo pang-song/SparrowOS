@@ -34,7 +34,7 @@
 //   ⑧ page_frame_state_mgr 收养           adopt("pages_arr mem" 资产 +
 //                                         free_segs_descriptors_table)，接管 mem_map
 //                                         权威账本，供 early_alloc 早期分配；FPA 后续
-//                                         基于 intervals_snapshot 自行分桶重建
+//                                         基于 intervals_view 只读视图自行分桶重建
 //
 // 调用方：_kernel_Init asm（kernel_entry.asm）在 basic_init 之前调用。
 // ════════════════════════════════════════════════════════════════

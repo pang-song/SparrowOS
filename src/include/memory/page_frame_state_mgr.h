@@ -13,8 +13,8 @@
 //     既作 phyaddr → mem_map 索引二分定位表，也作可分配区域边界
 //   - early_alloc_closed：初始分配关闭控制位
 //
-// 空闲段（free runs）不持有：是 intervals + mem_map 的投影。FPA 收养直接拿
-// intervals_snapshot() 的全量 interval 副本（摘除 scan_base_idx 字段，无论状态），
+// 空闲段（free runs）不持有：是 intervals + mem_map 的投影。FPA 收养直接经
+// intervals_view() 拿到内部 interval 表只读视图（零分配、不拷贝，无论状态），
 // 由 FPA 新初始化自行分桶、从脏 order-0 向上折叠，无需预解析 run 表。
 //
 // 状态接口分两类：
@@ -37,18 +37,21 @@ public:
         entry_t* entries;
     };*/
     //不需要
+public:
+    // 有序区间数组（adopt 从 free_segs_descriptors + phymem_segments 解析构建）。
+    // 对外只读遍历请走 intervals_view()：零分配，返回内部表指针。
+    struct interval_t {
+        uint64_t base;               // 经全局 phymem_segments 解析（纯洁视图逐字拷贝）
+        uint64_t numof4kbpgs;
+        uint64_t baseidx_in_memmap;
+        uint64_t scan_base_idx;      // 内部光标字段；外部读者不应依赖
+    };
+
 private:
     static page*    pages_arr;             // mem_map 状态数组（权威账本）
     static uint64_t pages_arr_entry_count; // = pages_arr 字节数（sizeof(page)==1）
     static bool     early_alloc_closed;    // 初始分配关闭控制位
 
-    // 有序区间数组（adopt 从 free_segs_descriptors + phymem_segments 解析构建）
-    struct interval_t {
-        uint64_t base;               // 经全局 phymem_segments 解析（纯洁视图逐字拷贝）
-        uint64_t numof4kbpgs;
-        uint64_t baseidx_in_memmap;
-        uint64_t scan_base_idx;
-    };
     static interval_t* intervals;
     static uint64_t    intervals_count;
 
@@ -84,20 +87,14 @@ public:
     static loc_code_t page_idx_to_phyaddr(uint64_t idx, phyaddr_t* out_phyaddr);
 
     // ── 内部 interval 数组暴露（FPA 收养用）──
-    // 副本结构：摘除 scan_base_idx
-    struct interval_desc_t {
-        uint64_t base;               // 经全局 phymem_segments 解析的物理基址
-        uint64_t numof4kbpgs;
-        uint64_t baseidx_in_memmap;  // 对应区间起始页在 pages_arr 的条目下标
-    };
     static uint64_t intervals_count_get();   // 内部区间总数
-    // 堆上分配全部 interval 的副本（摘除 scan_base_idx 字段，不按状态/光标过滤——
-    //   FPA 新初始化自行分桶、从脏 order-0 向上折叠）；副本归调用方所有（delete[]）。
-    // 失败返回 nullptr 且 out_count 置 0。
-    static interval_desc_t* intervals_snapshot(uint64_t* out_count);
+    // 零分配只读视图：直接返回内部 interval 表指针（不拷贝、不 new）。
+    //   FPA::Init 只读 base / numof4kbpgs，按状态/光标过滤由调用方自行决定。
+    //   out_count 写入区间总数；账本未就绪返回 nullptr。
+    static const interval_t* intervals_view(uint64_t* out_count);
 
     // ── 单地址 → 所属区间描述（批量读账本的入口）──
-    // 与 intervals_snapshot 的差别：只要落在某个区间内的一个物理地址，就把该
+    // 与 intervals_view 的差别：只要落在某个区间内的一个物理地址，就把该
     // 区间的「物理基址 / 页数 / pages_arr 起始下标 / 该下标对应的 VA」一次性给出。
     // 调用方拿到 pages 指针后可直接线性读账本，不必逐页再做区间二分定位。
     // 约束：区间内页在 pages_arr 中连续，且 pages[i] 对应物理页 base + i*4096。

@@ -110,7 +110,7 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     // 页框状态管理器收养：接管 init 穿越的 pages_arr 账本（mem_map）+ free_segs
     // 描述符。收养后本模块即持有权威物理页账本（state_set / state_query /
     // kind_check / idx_base_* / early_alloc 可用）；FPA 后续重建基于它
-    // （intervals_snapshot 全量区间，自行分桶折叠），不再有 BCB 位图交接。
+    // （intervals_view 全量区间只读视图，自行分桶折叠），不再有 BCB 位图交接。
     {
         const asset_view_entry* e = asset_find("pages_arr movable");
         if (!e) boot_halt(SRC_LOC());

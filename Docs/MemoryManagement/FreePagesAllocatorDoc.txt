@@ -69,11 +69,14 @@ struct BCB_plan_entry {
 ```
 
 - **用途**：初始化时从空闲段生成的 BCB 构造计划
+- **存储**：`Init()` 内两个**栈上定容数组** `cand[256]` / `plan[256]`（`FPA_MAX_PLAN_ENTRIES`），
+  不再使用 `new` 或链表；超限即返回 FATAL
+  （`FREEPAGES_ALLOCATOR / EVENT_CODE_INIT / FAIL_PLAN_CAPACITY_EXCEEDED`）。
 - **生成过程**：
-  1. 从 `all_pages_arr::free_segs_get()` 获取空闲段
-  2. 将每个段按 2 的幂次切分
+  1. 经 `page_frame_state_mgr::intervals_view()` 零分配取全量 interval 只读视图
+  2. 将每个段按 2 的幂次切分，写入 `cand[]`
   3. 过滤出 order ≥ `min_bcb_order` 的候选
-  4. 根据策略进行合并/分裂调整
+  4. 根据策略把 `cand[]` 原地展开/复制到 `plan[]`，再在 `plan[]` 上原地插入排序
 
 ### 2.5 分配参数
 
@@ -94,10 +97,13 @@ struct buddy_alloc_params {
 #### 3.1.1 获取空闲内存段
 
 ```cpp
-all_pages_arr::free_segs_t* free_segs = all_pages_arr::free_segs_get();
+uint64_t iv_count = 0;
+const page_frame_state_mgr::interval_t* ivs =
+    page_frame_state_mgr::intervals_view(&iv_count);
 ```
 
-- 从底层物理内存管理模块获取所有空闲内存段
+- 直接返回 `page_frame_state_mgr` 内部 interval 表的只读指针（零分配、不拷贝）
+- 调用方只读 `base` / `numof4kbpgs`，不按状态/光标过滤
 
 #### 3.1.2 生成候选计划
 
@@ -122,8 +128,8 @@ all_pages_arr::free_segs_t* free_segs = all_pages_arr::free_segs_get();
 constexpr uint8_t min_bcb_order = 10;  // 4MB
 ```
 
-- order ≥ 10：进入候选列表，可能成为 BCB
-- order < 10：进入 `memory_crumbs` 碎片池
+- order ≥ 10：进入候选数组 `cand[]`，可能成为 BCB
+- order < 10：直接丢弃（`memory_crumbs` 碎片池设计已废弃）
 
 #### 3.1.4 策略处理
 
@@ -152,18 +158,17 @@ if (thread_fit_order < min_bcb_order) thread_fit_order = min_bcb_order
 
 #### 3.1.5 排序
 
-将构造计划按 `base` 地址**单调递增**排序，保证 BCBS 数组有序。
+将 `plan[]` 按 `base` 地址**单调递增**做原地插入排序，保证 BCBS 数组有序。
 
 #### 3.1.6 分配位图内存
 
 ```cpp
-const uint64_t bitmap_pool_base = VM_intervals_bcbs_bitmap->vbase;
-const uint64_t bitmap_pool_size = VM_intervals_bcbs_bitmap->size;
+const phyaddr_t bitmap_pool_pa = page_frame_state_mgr::early_alloc(
+    bitmap_pool_pages, 12, page_state_t::kernel_persisit);
 ```
 
-- 从预先保留的虚拟地址区间为每个 BCB 的位图分配内存
-- 位图大小 = `(plan.order >= 2) ? (1 << (plan.order - 2)) : 0` 字节
-- 按 8 字节对齐分配
+- 由 `Init()` 自取物理页，经 `PHYACC_VA` 访问（不再由 init.elf 预分配穿越 / 不占独立 VA）
+- 位图大小 = `((2 << plan.order) >> 3)` 字节，按 8 字节对齐分配
 - 若位图池不足，跳过该 BCB
 
 #### 3.1.7 构造 BCB
@@ -179,12 +184,14 @@ BCBS[constructed].corebcb_mixedbitmap_base_acclaim(alloc_base);
 #### 3.1.8 初始化 Per-CPU 数据
 
 ```cpp
-statistics_arr = new fpa_stats[processor_count];
-processors_preffered_bcb_idx = new uint64_t[processor_count];
-ksetmem_64(processors_preffered_bcb_idx, ~0ULL, ...);
+statistics_arr              = (fpa_stats*)PHYACC_VA(stats_pa);
+processors_preffered_bcb_idx = (uint64_t*)PHYACC_VA(pref_pa);
 ```
 
-- 偏好 BCB 索引初始化为 `~0ULL`（无效）
+- 两块纯数据结构均由 `page_frame_state_mgr::early_alloc` 分配持久物理页
+  （`kernel_persisit`），零 `new`
+- **必须在 BCB 构造循环之前分配**：BCB 构造按账本快照叶子位图，晚分配会被二次发出去
+- `statistics_arr` 清零，偏好 BCB 索引初始化为 `~0ULL`（无效）
 
 ```
 

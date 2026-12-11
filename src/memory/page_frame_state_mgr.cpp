@@ -294,33 +294,20 @@ void page_frame_state_mgr::early_alloc_close() { early_alloc_closed = true; }
 bool page_frame_state_mgr::early_alloc_open()  { return !early_alloc_closed; }
 
 // ================================================================
-// intervals_count_get / intervals_snapshot — 内部 interval 数组暴露
+// intervals_count_get / intervals_view — 内部 interval 数组暴露
 // ================================================================
 uint64_t page_frame_state_mgr::intervals_count_get()
 {
     return intervals_count;
 }
 
-// 堆上分配全部 interval 的副本（摘除 scan_base_idx 字段）：
-//   不按状态/光标过滤——FPA 新初始化拿到全量区间边界后自行分桶，
-//   从脏 order-0 页向上折叠；副本归调用方所有（delete[]）。
-page_frame_state_mgr::interval_desc_t* page_frame_state_mgr::intervals_snapshot(uint64_t* out_count)
+// 零分配只读视图：直接返回内部 interval 表指针。
+const page_frame_state_mgr::interval_t*
+page_frame_state_mgr::intervals_view(uint64_t* out_count)
 {
     if (!out_count) return nullptr;
-    *out_count = 0;
-    if (!intervals || intervals_count == 0) return nullptr;
-
-    interval_desc_t* snap = new interval_desc_t[intervals_count];
-    if (!snap) return nullptr;
-
-    for (uint64_t i = 0; i < intervals_count; i++) {
-        interval_desc_t& s = snap[i];
-        s.base              = intervals[i].base;
-        s.numof4kbpgs       = intervals[i].numof4kbpgs;
-        s.baseidx_in_memmap = intervals[i].baseidx_in_memmap;
-    }
     *out_count = intervals_count;
-    return snap;
+    return intervals;
 }
 
 // ================================================================

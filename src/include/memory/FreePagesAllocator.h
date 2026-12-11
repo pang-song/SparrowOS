@@ -34,6 +34,8 @@ namespace MEMMODULE_LOCATIONS{
         namespace init_results::FATAL_REASONS {
             constexpr uint16_t FAIL_NO_AVALIABLE_MEM          = 0x100;
             constexpr uint16_t FAIL_THREAD_COUNT_ZERO          = 0x101;
+            // 初始化期 plan/cand 定容数组（栈，256 项）被超出：fail-closed。
+            constexpr uint16_t FAIL_PLAN_CAPACITY_EXCEEDED     = 0x102;
         }
         namespace init_results::FAIL_REASONS {
             constexpr uint16_t FAIL_REASON_CODE_BAD_PARAM_MATCH_THREAD_BUT_BAD_ZERO_CONEFFICIENCY = 0x100;
