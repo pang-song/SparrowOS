@@ -627,6 +627,13 @@ FPA 预留。
 | 大对象路径 | `>4K 且 ≤KEMALLOC_MAX` | kemalloc 的 extent 路径，**内部调 FPA**，free 仍回 kemalloc（调用方无感） |
 | `KEMALLOC_MAX` | **4 MiB**（可配） | 超过 → `kalloc` 返回 `SIZE_TOO_LARGE`；调用方显式用 FPA API |
 
+**大对象路径保留（2026-12-11 设计方决定）**：曾有一版提案要「剪枝大对象、
+>8K 一律直通 FPA」，并据此产出 `kemalloc_large_new_audit_draft.md`（大 new 清单）。
+设计方对比后决定**保留**上表的大对象路径——`>4K` 仍由 kemalloc extent 内部
+调 FPA、free 回 kemalloc，调用方不必逐点改显式 FPA API。该清单的前提不成立，
+已随本次撤销；其「自举阶梯（L0/L1 无 FPA）」结论已由代码落地消解
+（FPA Init 去 new、link-time heap 退役、FPA+kpool 在 adopt 后即上线）。
+
 **为什么 `KEMALLOC_SMALL_MAX = 4 KiB`**：
 
 1. 4 KiB = 页大小，slab 恒为整页，`slab_size()` 的 LCM 退化为「region 整除页」，
