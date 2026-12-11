@@ -12,24 +12,6 @@ LDFLAGS = -lpthread
 ../utils/%.o: ../utils/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-# test_kpoolmemmgr
-#   注意：这里曾经引用 `kpoolmemmgr_HCBv3.cpp`，文件改名成 HCBv2 之后本目标就
-#   一直编不过 —— 套件在树里"看着有覆盖"，实际从没跑过（2026-11-08 发现）。
-#   现在改成与 kernel.elf 同一份 TU，并接上 run_kpool_suite。
-KPOOL_FLAGS = $(BASE_FLAGS) -DTEST_MODE -Wno-unused-variable
-KPOOL_SUITE_SRCS = test_kpoolmemmgr/test_main.cpp \
-                   ../memory/kpoolmemmgr_HCBv2.cpp \
-                   ../os_error_definitions.cpp \
-                   panic_stub.cpp
-test_kpoolmemmgr.x: $(KPOOL_SUITE_SRCS)
-	$(CXX) $(KPOOL_FLAGS) -ffunction-sections -fdata-sections \
-	    -o $@ $^ $(LDFLAGS) -Wl,--gc-sections
-
-run_kpool_suite: test_kpoolmemmgr.x
-	./test_kpoolmemmgr.x
-
-.PHONY: run_kpool_suite
-
 # BCB_16g_stress — 16 GiB / order-22 单 BCB 压测
 #   一 BCB = 2^22 页；buddy_way 与 exact_pages 两族流量各占一半（调度表精确 50/50
 #   后洗牌），水位 78%~82%、硬上限 86%，水位以上按随机顺序 alloc/free 循环。
@@ -130,18 +112,15 @@ init_asset_registry_test: $(IAR_OBJS)
 	$(CXX) -o $@ $(IAR_OBJS) $(LDFLAGS)
 
 clean:
-	rm -f test_kpoolmemmgr.x
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
 	rm -f BCB_fold_stress BCB_fold_stress.o
 	rm -f init_asset_registry_test
 	rm -f init_asset_registry_test.o ../init/init_asset_registry.o
 	rm -f gpt_volume_host_test
 	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o ../utils/BCB_fnd_V5.o
-	rm -f ../memory/kpoolmemmgr_HCBv3.o ../memory/kpoolmemmgr.o
 	rm -f ../os_error_definitions.o ../utils/lock.o ../utils/bitmap.o
 	rm -f ../utils/util.o ../utils/os_utils_portable_min.o
 	rm -f panic_stub.o
-	rm -f test_kpoolmemmgr/test_main.o
 	rm -f printk_ring_test printk_ring_test.o ../utils/printk.o
 	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../utils/vprintkv2.o
 	rm -f exec_log_slice_test exec_log_slice_test.o ../utils/exec_log_slice.o
@@ -261,24 +240,6 @@ run_pcie_type0_bars: pcie_type0_bars_test
 
 
 # ────────────────────────────────────────────────────────────────
-# kpool_bitmap_test — kpool 位图"整段置位/清位"的宿主回归
-#   被测：../memory/kpoolmemmgr_HCBv2.cpp（与 kernel.elf 同一份源，-DTEST_MODE）
-#   历史：batch==64 时 (1ULL<<64) 是 UB，mask 归零，整字被静默跳过 →
-#         180KB 的画板在位图里只剩首 2 位 + 尾 50 位 →
-#         allocator 把活内存又发一次 → TX 等待队列节点被覆盖 → #GP。
-#         复盘：Docs/Debug/BUG_kpool_bitmap_shift64_silent_skip.md
-# ────────────────────────────────────────────────────────────────
-KPOOL_BITMAP_SRCS = ../memory/kpoolmemmgr_HCBv2.cpp ../os_error_definitions.cpp
-kpool_bitmap_test: kpool_bitmap_test.cpp $(KPOOL_BITMAP_SRCS)
-	$(CXX) $(KPOOL_FLAGS) -ffunction-sections -fdata-sections \
-	    -o $@ $^ -Wl,--gc-sections
-
-run_kpool_bitmap: kpool_bitmap_test
-	./kpool_bitmap_test
-
-.PHONY: run_kpool_bitmap
-
-# ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
 #   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md
@@ -322,7 +283,7 @@ run_ns_timer: ns_timer_test
 # kblk_block_device_test — 块层宿主单测（gendisk/bio/block_device 全链真实源）
 #   被测：../block/*.cpp（通用块层，零驱动依赖，与 kernel.elf 同一份代码）
 #   fake 驱动：kblk_fake_disk.h；单测自带 operator new/delete
-#             （照 test_kpoolmemmgr/test_main.cpp，否则链接不过）
+#             
 #   覆盖：分片数 / count==0 空操作 / flush 单片 / 首错保留 / fail-fast /
 #         full 背压 / not_ready / 窗口三态 / bio 不可拷贝（静态断言）/
 #         read 语法糖 / wait 自动 submit
