@@ -553,7 +553,8 @@ sweep(deadline):
 （`sweep_step()` / `start_background()` / 计数），线程创建与睡眠经移植层
 `os::thread_start` / `os::sleep_us`——内核接 `creat_kthread` +
 `kthread_sleep_hres`，宿主测试接 `pthread_create` + `nanosleep`。这样 sweeper
-与分配器同源，也能被宿主用假时钟确定性驱动。
+与分配器同源；宿主侧用**真实 `nanosleep` + 可配短阈值**驱动，边界条件由
+`sweep_step(now_us)` 直接喂时间戳单测覆盖（不引入假时钟抽象）。
 
 **可观测计数（2026-12-11 设计方要求，三个都计上，用于判断何时拆 per-CPU）**：
 

@@ -89,7 +89,11 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
   `alloc_fail_after_sweep` / `sweep_reclaimed`）。
 - 线程创建与睡眠经移植层（`os::thread_start` / `os::sleep_us`）：内核接
   `creat_kthread` + `kthread_sleep_hres`，宿主接 `pthread_create` + `nanosleep`。
-- 宿主测试用**假时钟**确定性驱动 `sweep_step()`，不依赖真实线程时序。
+- 宿主测试用**真实 `nanosleep` + 可配短阈值**（冷判 `idle_us`、周期）驱动；
+  边界条件（等号、刚过期、提前醒来）由 `sweep_step(now_us)` 纯函数入口直接
+  喂时间戳覆盖，**不引入假时钟抽象**。
+  - 理由：阈值本就是运行期可写的策略参数，缩到 ms 级即可快跑；假时钟会增加
+    双态移植层表面积与漂移风险（同 TU 的核心风险）。
 
 ---
 
@@ -106,7 +110,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 0.3 | 内核移植层实现 | FPA/spinlock+cli/GS/ktime/kthread 映射 | 空壳库能在 kernel.elf 链接 |
 | 0.4 | 宿主移植层实现 | mmap/pthread/sigmask/thread_local/clock | 宿主 smoke 跑通 |
 | 0.5 | 双编译 CI + 纪律检查 | CI 同一 TU 两套 flags；grep 禁特权指令/内核私有头 | CI 绿 |
-| 0.6 | 测试基建 | 不变量检查器、poison/pattern、假时钟 | 单测可用 |
+| 0.6 | 测试基建 | 不变量检查器、poison/pattern、可喂时间戳的 `sweep_step(now_us)` 入口 | 单测可用 |
 
 ### Phase 1 — 主干与 sc/slab
 
@@ -144,10 +148,10 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | WP | 内容 | 验收 |
 |---|---|---|
 | 4.1 | `sweep_step` 状态机（摘批→放锁→free） | 确定性单测 |
-| 4.2 | 冷判/水位策略 + 配置 | 阈值用例 |
+| 4.2 | 冷判/水位策略 + 配置（含 ms 级测试档阈值） | 阈值用例 |
 | 4.3 | 四个计数 + 导出接口（`meminfo` 可读） | 计数非零且守恒 |
 | 4.4 | `start_background()` + 移植层线程 | 内核/宿主均可起停 |
-| 4.5 | 接入点：内核 `kthread_ymir`；宿主测试显式起停 | 两侧各跑通 |
+| 4.5 | 接入点：内核 `kthread_ymir`；宿主真实 `nanosleep` 线程显式起停 | 两侧各跑通 |
 
 ### Phase 5 — 用户态整单元集成测试（**里程碑 M1**）
 
