@@ -12,7 +12,7 @@
 #include "init/init_fatal.h"
 #include "abi/src_loc.h"
 #include "log/vprintkv2.h"
-#include "memory/kpoolmemmgr.h"       // operator new[]（槽数组分配）
+#include "arch/x86_64/abi/base.h"     // MAX_PROCESSORS_COUNT（panic 槽 BSS 定容）
 #include "arch/x86_64/intel_processor_trace.h"  // PT 黑匣子：panic 时冻结本核的环
 #include <cstdarg>
 
@@ -27,6 +27,10 @@ extern "C" bool rfs_log_panic_flush_best_effort(uint64_t* out_bytes);
 
 // 全局（常量初始化，无动态构造）
 panic_cpu_slot* g_panic_slots = nullptr;
+// 槽数组 BSS 定容：核数上限由 MAX_PROCESSORS_COUNT 约束，永不新分配。
+// panic 槽必须在 multi_heap_enable 之前就可用（第一条可能 panic 的路径），
+// 因此不能依赖堆。共 < 64 × sizeof(panic_cpu_slot) 的 BSS 预算。
+alignas(panic_cpu_slot) static panic_cpu_slot g_panic_slots_storage[MAX_PROCESSORS_COUNT];
 uint32_t        g_panic_ncpu  = 0;
 volatile uint32_t g_panic_owner = 0;
 // 「已经有一个停车者」的全局锁存（NMI 快捷停车用，见 header 说明）。
@@ -248,9 +252,10 @@ extern "C" [[noreturn]] void panic_nmi_park_fast()
 bool panic_slots_init(uint32_t ncpu)
 {
     if (g_panic_slots != nullptr) return true;
-    if (ncpu == 0) return false;
-    g_panic_slots = new panic_cpu_slot[ncpu]();   // 括号别省：flags / will 必须归零
-    if (g_panic_slots == nullptr) return false;
+    if (ncpu == 0 || ncpu > MAX_PROCESSORS_COUNT) return false;
+    // panic_cpu_slot 是纯 POD：用 BSS 定容数组 + 显式清零（等价于 new T[n]()）。
+    __builtin_memset(g_panic_slots_storage, 0, ncpu * sizeof(panic_cpu_slot));
+    g_panic_slots = g_panic_slots_storage;
     g_panic_ncpu = ncpu;
     return true;
 }

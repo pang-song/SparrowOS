@@ -49,7 +49,8 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2*ctx,const char* fm
 // ════════════════════════════════════════════════════════════════
 // SMP panic：per-CPU 证据槽
 //   索引 = processor_id（不是 x2apic id）。由 exec_env_prepare 在
-//   logical_processor_count 落账后的第一时刻分配（panic_slots_init）。
+//   logical_processor_count 落账后的第一时刻初始化（panic_slots_init）。
+//   槽数组是 BSS 定容（MAX_PROCESSORS_COUNT），不依赖堆，早于 multi_heap_enable。
 //   只依赖「堆 + 核数」两件事，不依赖调度器 / 中断 / 分配器之后的状态。
 // ════════════════════════════════════════════════════════════════
 struct panic_cpu_slot {

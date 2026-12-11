@@ -143,6 +143,12 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     }
     self_introspection_init();
 }
+// 早期 panic 支撑的对象存储：全局 C++ 构造被禁 → .bss + placement new。
+//   - HPET_driver：readonly_timer（multi_heap_enable 之前就要可用，不能 new）
+//   - RawFB：主 UEFI GOP framebuffer 包装
+alignas(HPET_driver) static uint8_t g_hpet_driver_storage[sizeof(HPET_driver)];
+alignas(RawFB_t) static uint8_t g_primary_rawfb_storage[sizeof(RawFB_t)];
+
 // 早期 panic 支撑：phyaddr_window / ksymmanager / HPET
 //   ① "phyaddr_window mem" → Kspace_phyaddr_access_window 全局落账（[0,dram_top)→高 VA
 //      窗口）。它是二级重链的钥匙：包外纯物理资产（movable 等）经它把 phys 重链成内核
@@ -193,7 +199,7 @@ static void init_panic_early_support(void)
         const asset_view_entry* e = asset_find("hpet_mmio mem");
         if (!e) boot_halt(SRC_LOC());
         vm_interval hpet_iv = *(const vm_interval*)e->data;
-        readonly_timer = new HPET_driver();
+        readonly_timer = new (g_hpet_driver_storage) HPET_driver();
         if (error_kurd(readonly_timer->Init(&hpet_iv)))
             boot_halt(SRC_LOC());
     }
@@ -205,8 +211,8 @@ static void init_panic_early_support(void)
 //   ② 输出链路：RawFB 就位 → textconsole → serial → kout
 // 本函数仍处摸黑阶段，失败一律 boot_halt 裸停机。
 
-// 主 RawFB 的对象存储：全局 C++ 构造被禁 → .bss + placement new 出生（见下）。
-alignas(RawFB_t) static uint8_t g_primary_rawfb_storage[sizeof(RawFB_t)];
+// 主 RawFB 的对象存储与 HPET_driver 存储已在上方（init_panic_early_support 之前）
+// 声明，确保早期 panic 路径先于 multi_heap_enable 可用。
 
 static void init_output_subsystem(void)
 {
