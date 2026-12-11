@@ -614,6 +614,52 @@ FPA 预留。
 
 ---
 
+### 4.11 命名与尺寸边界（2026-12-11 定案）
+
+**命名**：本项目（jemalloc 算法的内核裁剪版）定名 **kemalloc**；
+后续文档以 kemalloc 指代该分配器（`kpoolmemmgr_t` 是其前身/对接口）。
+
+**尺寸三分法**：
+
+| 概念 | 取值 | 行为 |
+|---|---|---|
+| `KEMALLOC_SMALL_MAX` | **4 KiB** | ≤ 此值 → size-class slab + 位图 + 缓存 |
+| 大对象路径 | `>4K 且 ≤KEMALLOC_MAX` | kemalloc 的 extent 路径，**内部调 FPA**，free 仍回 kemalloc（调用方无感） |
+| `KEMALLOC_MAX` | **4 MiB**（可配） | 超过 → `kalloc` 返回 `SIZE_TOO_LARGE`；调用方显式用 FPA API |
+
+**为什么 `KEMALLOC_SMALL_MAX = 4 KiB`**：
+
+1. 4 KiB = 页大小，slab 恒为整页，`slab_size()` 的 LCM 退化为「region 整除页」，
+   边界最干净、最好解释。
+2. >4K 时 slab 收益很薄（8K 类 = 2 页 / 1 region ≈ 带记账的页粒度 extent），
+   交给页粒度 extent 更直接、更省。
+3. 8K 的典型用户是 DMA ring / 大缓冲，要物理连续 + 对齐，天然属 FPA。
+4. FPU xsave 画布 ≤2432 B、常见结构体 <1K，全在 4K 内，slab 照常覆盖。
+
+（若实测 4–8K 的 alloc/free churn 很热，可把 `SMALL_MAX` 抬到 8K——
+这是配置项，不是架构锁。）
+
+**为什么 `KEMALLOC_MAX = 4 MiB`**：
+
+- 巨型 / 物理连续 / 特殊对齐分配（framebuffer、DMA）适合显式 FPA 控制，
+  kemalloc 记账不划算；4 MiB 覆盖常规单次大分配，再大请显式走 FPA API。
+- 另注：现有 `data_meta.data_size` / `total_size_` 是 `uint32_t`，
+  本身把单次/单堆限制在 4 GiB；4 MiB 是更实用的人为护栏。
+
+**指针归属纪律（A 方案下尤其重要）**：
+
+- 常规分配只用 `kalloc / kfree`，调用方不感知内部分档；
+- DMA / 巨型 / 特殊对齐用**显式命名**的 FPA API（如 `fpa_alloc_contig /
+  fpa_free`），**严禁**与 `kalloc / kfree` 交叉配对，Debug 档加 tag 校验；
+- A 方案下所有 VA 都在同一 1GB 窗口，**无法靠地址区间判归属** → 靠 API 分离
+  + tag，而不是靠区间。
+
+**另议（未写入本节）**：kemalloc 元数据自举方案
+（`kemalloc_base` bump + 描述符池 + slab 尾位图 + `first_linekd_heap` 打底）
+尚待设计方拍板。
+
+---
+
 ## 5. 待设计方拍板的问题
 
 1. **`data_meta` 8 B 头的去留**（§3.1 #8）：
