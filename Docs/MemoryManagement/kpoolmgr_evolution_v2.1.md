@@ -1,3 +1,7 @@
+> **历史记录（2026-12-12 M4 辞旧）**：本文描述的旧 kpool/ HCB 演进路线
+> 已随 flat bitmap 删除而终止；现行分配器为 `Docs/MemoryManagement/kemalloc_design_draft.md`
+> 描述的 kemalloc。
+
 1. HCB_v2 → HCB_v2.1 回滚与迭代                                                                                                                                                                                                                             
                                                                                                                                                                                                                                                             
 ### 动机                                                                                                                                                                                                                                                    

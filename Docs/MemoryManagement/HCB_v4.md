@@ -1,5 +1,8 @@
 # HCB_v4 — kpoolmemmgr_t::HCB_v3 升级记录
 
+> **历史记录（2026-12-12 M4 辞旧）**：HCB_v2 flat bitmap 已被删除，
+> `kpoolmemmgr_t` 只剩 kemalloc facade；本文仅作历史参考，不是现行实现依据。
+
 ## 变更概览
 
 从 HCB_v3 (独立的 mixed_bitmap_v2) 升级到 HCB_v4 (BuddyControlBlock_foundation)。
