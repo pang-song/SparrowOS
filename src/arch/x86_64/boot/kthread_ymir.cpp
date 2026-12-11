@@ -14,6 +14,7 @@
 #include "log/printk.h"                                      // printk / pr_*
 #include "shell/kshell_v2.h"                                 // kshell_v2 / main_loop
 #include "shell/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）
+#include "shell/kshell_v2_screen.h"                          // 缺键盘霸屏停机
 #include "arch/x86_64/core_hardwares/i8042.h"               // i8042_spawn_bringup / i8042_wait_bringup
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep_hres
@@ -71,6 +72,10 @@ static void spawn_kshell_frontend()
     //       还活着会碾屏）——只在 spawn 失败（无 shell 可护）时才落 kout。
     //   ci_magicbp：能力门（补丁 QEMU）；不满足 / 前端未落地 → 无 shell（v1 已下线）。
     kshell_v2_frontend_id_t fid = kshell_v2_frontend_select();
+    // 实体机缺 i8042 且本应落 SCREEN：霸屏提示并停机，绝不继续走 CI_MAGICBP/NONE。
+    // （TCG/KVM 不会返回该 sentinel；无 GOP 时保持原降级链。）
+    if (fid == kshell_v2_frontend_id_t::SCREEN_NO_KEYBOARD)
+        kshell_v2_screen_no_keyboard_halt();   // [[noreturn]]
     const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
     if (fe) {
         kthread_creating_package kp = {};

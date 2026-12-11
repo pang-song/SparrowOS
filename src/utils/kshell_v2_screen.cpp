@@ -19,8 +19,10 @@
 
 #include "shell/shell_screen.h"                            // ShellScreen（四层之三）
 #include "log/exec_log_slice.h"                            // exec_log_slice / exec_log_record
+#include "log/printk.h"                                    // pr_err（screen 构造失败兜底）
 #include "arch/x86_64/core_hardwares/primitive_gop.h"      // RawFB_t / UEFI_inherited_gop_fb
 #include "arch/x86_64/core_hardwares/i8042.h"              // 原始事件环（i8042.h 自带 OS_utils）
+#include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h" // broadcast_halt()
 #include "Scheduler/kthread_abi.h"                         // kthread_sleep_hres（µs）
 #include "unifont_embed.h"                                 // unifont_plane0/width（唯一嵌入点在 unifont_embed.cpp）
 
@@ -841,4 +843,60 @@ bool kshell_v2_screen_puts(const char* text, uint32_t len)
     g_ctx.body = g_screen->print(g_ctx.body, text, (size_t)len,
                                  screen_fe_cfg::FG, screen_fe_cfg::BG, true);
     return true;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 实体机缺 i8042：霸屏提示并停机（§6.4）
+//   · 不经过 kshell_v2_screen_frontend()：该工厂的 !i8042_present 门会直接失败，
+//     而这里要的正是「没有键盘也要把话说清楚」；
+//   · 直接组装 shell_screen_t（字体/几何与工厂同源），清屏后打中英双语；
+//   · 打印完释放局部 screen（像素已写进 FB），停其它 CPU，BSP cli; hlt。
+//   · 屏幕构造失败时退化为 pr_err 英文日志，仍然停机，不再继续降级。
+// ════════════════════════════════════════════════════════════════
+namespace {
+constexpr char NO_KEYBOARD_NOTICE[] =
+    "未检测到 i8042 键盘，kshell 无法启动。\n"
+    "请长按电源键关机，并在下次启动前准备好 PS/2 键盘。\n"
+    "\n"
+    "No i8042 keyboard detected. kshell cannot start.\n"
+    "Please hold the power button to power off, then connect a PS/2 keyboard\n"
+    "before the next boot.\n";
+}  // namespace
+
+[[noreturn]] void kshell_v2_screen_no_keyboard_halt(void)
+{
+    bool printed = false;
+    if (UEFI_inherited_gop_fb != nullptr)
+    {
+        unicode_codepoint_idx_bitmaps_font_t fnt = {};
+        fnt.height                    = UNIFONT_CELL_H;
+        fnt.plane_choose              = 0;
+        fnt.font_bitmaps              = (void*)unifont_plane0;
+        fnt.full_or_half_width_bitmap = (void*)unifont_width;
+
+        shell_screen_cfg_t scfg = {};
+        scfg.front_end    = UEFI_inherited_gop_fb;
+        scfg.plane0_fonts = fnt;
+
+        shell_screen_t* s = new shell_screen_t(scfg, screen_fe_cfg::FG, screen_fe_cfg::BG);
+        if (s != nullptr && s->get_cell_width() != 0 && s->get_cell_height() != 0)
+        {
+            s->clear_screen(screen_fe_cfg::BG);
+            Vec2i p{0, 0};
+            p = s->print(p, NO_KEYBOARD_NOTICE,
+                         strlen_in_kernel(NO_KEYBOARD_NOTICE),
+                         screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+            (void)p;
+            printed = true;
+        }
+        delete s;
+    }
+
+    if (!printed)
+        pr_err("[i8042] no keyboard; kshell cannot start (hold power to off)\n");
+
+    asm volatile("cli" ::: "memory");
+    broadcast_halt();
+    for (;;)
+        asm volatile("hlt" ::: "memory");
 }

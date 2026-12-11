@@ -70,8 +70,9 @@ kshell_log.target_uuid =
 cpu.msr_report.ap  = 0
 cpu.msr_report.bsp = 0
 
-# 本次启动的硬指标（B 段）：1 = 要求 i8042 初始化成功，否则 boot fatal。
-#   不写 = 不强制。注：i8042 本身由 init 初始化，判定在 kernel 首跳。
+# [已退役 2026-12-11] require.i8042：键名仍可解析，但不再驱动任何 halt/panic。
+#   缺 i8042 一律降级启动；实体机本应落 SCREEN 时改为霸屏提示（见
+#   Docs/i8042_post_sched_bringup_draft.md §6.4）。
 # require.i8042 = 0
 # panic 冒烟：0=关 1=kernel_start(BSP 独舞) 2=AP 已落地 3=线程中 4=AP 线程中
 panic.mvp = 0
