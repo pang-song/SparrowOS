@@ -19,6 +19,7 @@
 // ════════════════════════════════════════════════════════════════════════
 
 #include <stdint.h>
+#include "arch/x86_64/abi/base.h"   // MAX_PROCESSORS_COUNT（cpu_xcr0 槽数）
 
 // 前置声明：避免为了一个只读判据把整份 Scheduler/task.h 拖进 boot 头。
 // 实现侧（fpu_xstate.cpp）包含完整 task.h。
