@@ -1,0 +1,8 @@
+# m3_kemalloc_2x.txt —— M3 泄漏判据补充：同一次启动内连续跑两轮 30s 烤机。
+# 第一轮后 used/total 会因 per-CPU cache 保留而抬升；第二轮后应基本持平
+# （无单调增长）。主验收仍是 /scripts/m3_kemalloc.txt。
+meminfo
+uexec /tests/uthreads_avx2_stress 45000000
+meminfo
+uexec /tests/uthreads_avx2_stress 45000000
+meminfo

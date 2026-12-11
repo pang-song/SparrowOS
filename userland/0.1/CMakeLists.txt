@@ -168,6 +168,10 @@ ul01_app_avx512(ufpu_stress apps/ufpu_stress/ufpu_stress.cpp)
 #     这是对 0.1 公共 -mno-avx512f 的显式例外（理由见 target 头注与源文件头注）。
 ul01_app_avx512(uthreads_avx512 apps/uthreads_avx512/main.cpp)
 
+# M3：8 线程 AVX2 GEMM + mmap/munmap churn 30s 烤机（KVM 权威验收）。
+# 公共 0.1 flags 已是 -mavx2 -mno-avx512f -mprefer-vector-width=256。
+ul01_app(uthreads_avx2_stress apps/uthreads_avx2_stress/main.cpp)
+
 # M-7T 线程地基冒烟（TCG/KVM 可跑，不含 AVX-512）：
 #   leader + 2 worker 共享 AS；leader 先 exit；最后一个 worker 退出后进程才
 #   zombie。用于回归 1:N 创建 + exit 线程语义 + 收尸，不依赖 zmm。

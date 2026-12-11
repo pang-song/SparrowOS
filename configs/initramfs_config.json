@@ -363,6 +363,18 @@
     {
       "dest_path": "/scripts/futex_pc_ms.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/futex_pc_ms.txt"
+    },
+    {
+      "dest_path": "/tests/uthreads_avx2_stress",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx2_stress"
+    },
+    {
+      "dest_path": "/scripts/m3_kemalloc.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/m3_kemalloc.txt"
+    },
+    {
+      "dest_path": "/scripts/m3_kemalloc_2x.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/m3_kemalloc_2x.txt"
     }
   ]
 }

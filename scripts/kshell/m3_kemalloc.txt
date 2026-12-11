@@ -1,0 +1,8 @@
+# m3_kemalloc.txt —— M3 kemalloc 内核态系统测试（KVM 8 核权威）
+#
+# 流程：meminfo（before）-> uexec AVX2 8 线程 30s 烤机 -> meminfo（after）
+# 判据：进程 exit=60；before/after used/total/free 无单调泄漏；无 PANIC/#PF/#GP。
+# uexec 第二参数是等待上限（µs），给程序 30s + spawn/同步开销留余量。
+meminfo
+uexec /tests/uthreads_avx2_stress 45000000
+meminfo
