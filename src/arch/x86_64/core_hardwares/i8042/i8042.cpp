@@ -272,10 +272,12 @@ uint8_t i8042_led_current = 0; // 最近一次成功下发的 LED 掩码
 
 // ── LED/键盘命令通道：写 0x60 后键盘 ACK 会经 IRQ 回来，必须先“接管”该字节，
 //    否则会被中断入口当扫描码吞掉（学 Linux i8042_suppress_kbd_ack）。──
-static volatile bool    i8042_ack_capture_active = false;
-static volatile uint8_t i8042_ack_slot = 0;
-static volatile bool    i8042_ack_received = false;
-static volatile bool    i8042_led_busy = false;   // LED 下发并发护栏
+//   IRQ 目标核与命令方线程（kshell / LED worker）不在同一核：共享量必须原子化。
+//   release/acquire 配对保证「capture 置位」先于写端口、「slot 写入」先于 received。
+static u32ka          i8042_ack_capture_active;
+static u8ka           i8042_ack_slot;
+static u32ka          i8042_ack_received;
+static u32ka          i8042_led_busy;             // LED 下发并发护栏（cmpxchg 0→1）
 
 // ── LED 子系统：延迟请求 + worker 唤醒（IRQ 只置位，实际下发在线程做）──
 // 队列本体直挂：不入任何全局表、无句柄可传。
@@ -283,8 +285,8 @@ static volatile bool    i8042_led_busy = false;   // LED 下发并发护栏
 static task_wait_queue* i8042_led_subscriber_queue = nullptr;
 static u64ka         i8042_led_publish_seq;      // 请求计数（原子，与事件环同型）
 static volatile uint64_t i8042_led_seq_block_token = 0;
-static volatile uint8_t  i8042_led_pending_mask = 0;
-static volatile bool     i8042_led_dirty = false;
+static u8ka              i8042_led_pending_mask;
+static u32ka             i8042_led_dirty;
 static uint64_t          i8042_led_tid = INVALID_TID;
 static spinlock_cpp_t    i8042_led_init_lock;
 
@@ -369,12 +371,12 @@ static KURD_t i8042_fail(){
 // 向键盘发一个字节并等 ACK（0xFE=NAK 重发，最多 3 次）。ACK 由中断入口捕获到 slot。
 static bool i8042_kbd_send_wait_ack(uint8_t byte){
     for(int retry=0; retry<3; retry++){
-        i8042_ack_received = false;
+        i8042_ack_received.store(0, atomic_memory_order::relaxed);
         if(!i8042_wait_write()) return false;
         outb(byte, 0x60);
         for(uint32_t i=0;i<i8042_cmd::CTL_TIMEOUT;i++){
-            if(i8042_ack_received){
-                if(i8042_ack_slot == i8042_cmd::RET_ACK) return true;
+            if(i8042_ack_received.load(atomic_memory_order::acquire)){
+                if(i8042_ack_slot.load(atomic_memory_order::relaxed) == i8042_cmd::RET_ACK) return true;
                 break;                        // NAK/其它 → 重发当前字节
             }
             ktime::microsecond_polling(i8042_cmd::CTL_POLL_US);
@@ -385,20 +387,23 @@ static bool i8042_kbd_send_wait_ack(uint8_t byte){
 // LED 直下发：0xED + mask（全程 ACK 捕获，避免中断入口抢走 ACK）
 bool i8042_set_leds(uint8_t mask){
     if(!i8042_present) return false;
-    if(i8042_led_busy) return false;      // 非阻塞并发护栏（worker 与 kshell 可能并发）
-    i8042_led_busy = true;
-    i8042_ack_capture_active = true;
+    uint32_t expected = 0;
+    // 非阻塞并发护栏（worker 与 kshell 可能并发）：0→1 抢到才继续，忙则直接放弃。
+    if(!i8042_led_busy.cmpxchg_strong(expected, 1,
+                                      atomic_memory_order::acquire,
+                                      atomic_memory_order::relaxed)) return false;
+    i8042_ack_capture_active.store(1, atomic_memory_order::release);
     const bool ok = i8042_kbd_send_wait_ack(0xED) && i8042_kbd_send_wait_ack(mask);
-    i8042_ack_capture_active = false;
-    i8042_led_busy = false;
+    i8042_ack_capture_active.store(0, atomic_memory_order::release);
+    i8042_led_busy.store(0, atomic_memory_order::release);
     if(ok){ i8042_led_ok_count.add_ka(1, atomic_memory_order::relaxed); i8042_led_current = mask; }
     else  { i8042_led_fail_count.add_ka(1, atomic_memory_order::relaxed); }
     return ok;
 }
 // 请求一次 LED 更新（IRQ/线程安全）：只置位并唤醒 worker，实际下发在线程做
 void i8042_request_led(uint8_t mask){
-    i8042_led_pending_mask = mask;
-    i8042_led_dirty = true;
+    i8042_led_pending_mask.store(mask, atomic_memory_order::relaxed);
+    i8042_led_dirty.store(1, atomic_memory_order::release);
     const uint64_t old_seq = i8042_led_publish_seq.add_ka(1, atomic_memory_order::release);
     i8042_led_seq_block_token = old_seq + 1;
     if(GlobalKernelStatus >= SCHEDUL_READY && i8042_led_subscriber_queue){
@@ -414,7 +419,8 @@ void i8042_request_led(uint8_t mask){
 // LED worker：等待请求 → 下发（线程上下文，可阻塞等 ACK）
 static void* i8042_led_worker_main(void* not_use){
     (void)not_use;
-    uint64_t seen = i8042_led_publish_seq.load(atomic_memory_order::acquire);
+    // 入口 seen=0：worker 启动前（IRQ 已开）产生的第一次请求 seq 不会被跳过。
+    uint64_t seen = 0;
     while(true){
         const uint64_t cur = i8042_led_publish_seq.load(atomic_memory_order::acquire);
         if(seen == cur){
@@ -430,9 +436,9 @@ static void* i8042_led_worker_main(void* not_use){
             continue;
         }
         seen = cur;
-        if(i8042_led_dirty){
-            i8042_led_dirty = false;
-            key_board_led.raw = i8042_led_pending_mask;
+        if(i8042_led_dirty.load(atomic_memory_order::acquire)){
+            i8042_led_dirty.store(0, atomic_memory_order::relaxed);
+            key_board_led.raw = i8042_led_pending_mask.load(atomic_memory_order::relaxed);
             i8042_set_leds(key_board_led.raw);
         }
     }
@@ -478,9 +484,9 @@ extern "C" uint64_t i8042_cpp_enter(interrupt_token_t* token){
         i8042_parser_error_count.add_ka(1, atomic_memory_order::relaxed);
         return 0;
     }
-    if(i8042_ack_capture_active){
-        i8042_ack_slot = data;      // LED/键盘命令等待中的 ACK/NAK：交给命令方，不喂 parser
-        i8042_ack_received = true;
+    if(i8042_ack_capture_active.load(atomic_memory_order::acquire)){
+        i8042_ack_slot.store(data, atomic_memory_order::relaxed);   // 先写 slot
+        i8042_ack_received.store(1, atomic_memory_order::release);  // 再发 received
         return 0;
     }
     feed_scancode_byte(data);
