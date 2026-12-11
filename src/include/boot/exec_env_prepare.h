@@ -8,17 +8,18 @@
 // 特殊约束（为什么独立成文件）：
 //   - 本函数运行于"无 kout / 无输出子系统"的摸黑阶段——一切失败只能裸停机
 //     （boot_halt），绝不依赖 bsp_kout / RawFB 之后的任何打印能力
-//   - 它是 kernel.elf 侧最早执行的业务函数：探针 → 第一堆 → 信息包链接 →
-//     一等字段复制 → 资产表 pour → 三个必需资产初始化
+//   - 它是 kernel.elf 侧最早执行的业务函数：信息包校验 + 资产只读视图 →
+//     探针 → 第一堆 → 一等字段复制 → 三个必需资产初始化
 //   - 约束只在此文件内生效，不污染 basic_init / truly_start
 //
 // 职责顺序：
-//   ① g_env = probe_env()               探针（KVM/TCG/裸机）
-//   ② kpoolmemmgr_t::Init()             第一堆
-//   ③ link_init_to_kernel_header         信息包 偏移式 → 指针式 analyzed 视图
+//   ① info_pkg_validate + asset_view_init
+//                                        信息包一次校验 → 只读视图（不依赖堆）
+//   ② g_env = probe_env()               探针（KVM/TCG/裸机）
+//   ③ kpoolmemmgr_t::Init()             第一堆（供 phymem_segments / panic 槽等使用）
 //   ④ 一等字段复制到堆                   phymem_segments / free_segs
 //                                        （free_segs 索引式，adopt 内解析，无需中转）
-//   ⑤ asset_table_t::create() + pour    资产表全量深拷贝
+//   ⑤ 资产读取                           asset_find（只读，指向常驻包页；无 deal）
 //   ⑥ 早期 panic 支撑                    "phyaddr_window mem" → Kspace_phyaddr_access_window
 //                                         （二级重链钥匙，后续 PhyAddrAccessor 也依赖）
 //                                        + "ksymbols movable" 应急经窗口重链 → ksymmanager
@@ -42,7 +43,7 @@
 // 「补充：换乘参数 —— arg0 / arg1」）。E2 换表后低半只留 init 映像本体，
 // 包与窗口都得由 init 显式交付，入口不得自行推导：
 //   pkg_va       — arg0：信息包在 kernel 世界页表下的 VA（= 窗口基址 + pkt_pa），
-//                  落地即可解引用（magic 校验在 link_init_to_kernel_header 内）
+//                  落地即可解引用（magic / 包内偏移校验在 info_pkg_validate 内）
 //   window_vbase — arg1：kernel 世界 identical_window 的基址（pbase=0 的偏移保持
 //                  窗口），kernel 侧一切物理访问 = window_vbase + pa
 // 本函数第一件事即把 window_vbase 写进 main_window_vbase（PHYACC_VA 就绪），

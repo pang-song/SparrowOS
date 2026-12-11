@@ -25,7 +25,7 @@
 #include "abi/asset_names.h"                          // asset_names::initramfs
 #include "abi/boot.h"                                 // movable_file_entry_t
 #include "abi/os_error_definitions.h"                 // set_result_fail_and_error_level
-#include "boot/asset_table.h"                         // g_asset_table
+#include "boot/asset_view.h"                          // asset_view
 #include "init/initramfs_lookup.h"                    // initramfs_lookup
 #include "ktime.h"                                    // 时间戳
 #include "log/exec_log_slice.h"                       // exec_log_slice
@@ -193,13 +193,12 @@ bool load_fw(const token_t* addr_token, r8169_blob_desc* out,
                   "[r8169] fw: using caller initramfs pa=0x%lx\n",
                   static_cast<unsigned long>(hdr_pa));
     } else {
-        if (g_asset_table == nullptr) {
+        if (!asset_view_ready()) {
             log.print(klog::level::ERROR,
-                      "[r8169] fw: asset table unavailable; pass initramfs_pa\n");
+                      "[r8169] fw: asset view unavailable; pass initramfs_pa\n");
             return false;
         }
-        const asset_table_entry* e =
-            g_asset_table->read(asset_names::initramfs);
+        const asset_view_entry* e = asset_find(asset_names::initramfs);
         if (e == nullptr || e->data == nullptr ||
             e->desc_size != sizeof(movable_file_entry_t)) {
             log.print(klog::level::ERROR,

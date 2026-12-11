@@ -7,7 +7,7 @@
 #include "memory/phyaddr_accessor.h"
 #include "memory/page_frame_state_mgr.h"
 #include "memory/main_phyaddr_access_window.h"
-#include "boot/asset_table.h"
+#include "boot/asset_view.h"
 #include "abi/asset_names.h"
 #include "boot/panic_v2.h"     // g_kernel_space_root_pa（panic 跳蹦床前的 CR3 不变量）
 #include "arch/x86_64/mem_init.h"
@@ -206,7 +206,7 @@ static KURD_t load_low_half_segments()
         return f;
     };
 
-    const asset_table_entry* kimg = g_asset_table->read(asset_names::kimg);
+    const asset_view_entry* kimg = asset_find(asset_names::kimg);
     if (!kimg) return placeholder_fail();
     const movable_file_entry_t* kimg_file = (const movable_file_entry_t*)kimg->data;
 
@@ -266,11 +266,11 @@ static KURD_t load_low_half_segments()
 }
 
 KURD_t assets_remap(){
-    // arg1=mem 型的统一重映射：全部 entry 只 read 不 build 不 deal（后续阶段自领）。
-    // 已 deal 条目位图已清，read 自然跳过；非 mem 型（movable/scalar/gop...）归各自消费方。
+    // arg1=mem 型的统一重映射：只读视图，无 deal；非 mem 型（movable/scalar/
+    // blob...）归各自消费方。
     for (uint32_t i = 0; i < asset_names::all_count(); i++) {
         const char* name = asset_names::all[i];
-        const asset_table_entry* e = g_asset_table->read(name);
+        const asset_view_entry* e = asset_find(name);
         if (!e) continue;
 
         // 标量资产：非区间，匹配到即解析标量落账（目前仅 xsdt_pbase）
@@ -300,7 +300,7 @@ KURD_t assets_remap(){
             continue;
         }
         if(strcmp_in_kernel(e->name, asset_names::gs_complexes)==0){
-            conjucnt_GSs=*(vm_interval*)e->data;
+            conjucnt_GSs=*(const vm_interval*)e->data;
         }
 
         // 普通 mem 型：Kspace_phyaddr_direct_map 一站式（登记 kernel_vm_desc + 建页表）

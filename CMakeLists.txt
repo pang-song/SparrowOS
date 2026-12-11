@@ -160,7 +160,7 @@ add_executable(kernel.elf
     src/arch/x86_64/boot/basic_init.cpp
     src/arch/x86_64/boot/exec_env_prepare.cpp
     src/arch/x86_64/boot/info_pkg_link.cpp
-    src/arch/x86_64/boot/asset_table.cpp
+    src/arch/x86_64/boot/asset_view.cpp
     src/arch/x86_64/boot/platform_facts.cpp
     src/KImage_Introspection.cpp
     src/utils/kcirclebufflogMgr_v2.cpp

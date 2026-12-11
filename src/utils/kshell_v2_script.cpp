@@ -24,7 +24,7 @@
 #include "exec_env_detect.h"                          // g_env（真机 NONE → RESET）
 #include "abi/asset_names.h"                          // asset_names::initramfs
 #include "abi/boot.h"                                 // movable_file_entry_t
-#include "boot/asset_table.h"                         // g_asset_table
+#include "boot/asset_view.h"                          // asset_view
 #include "init/initramfs_lookup.h"                    // initramfs_lookup / initramfs_header
 #include "memory/main_phyaddr_access_window.h"        // PHYACC_VA
 #include "memory/FreePagesAllocator.h"                // FPA exact 分配（ctx 懒分配）
@@ -753,9 +753,9 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     const char* path = s_path;
     if (path[0] == '\0') { state = 2; return nullptr; }
 
-    // ② initramfs 资产：read 与 deal 之间有效 → 自拷描述符；不 deal（别的消费方也要读）。
-    if (g_asset_table == nullptr) { state = 2; return nullptr; }
-    const asset_table_entry* e = g_asset_table->read(asset_names::initramfs);
+    // ② initramfs 资产：只读视图 → 自拷描述符（视图本身无 deal 生命周期）。
+    if (!asset_view_ready()) { state = 2; return nullptr; }
+    const asset_view_entry* e = asset_find(asset_names::initramfs);
     if (e == nullptr || e->data == nullptr ||
         e->desc_size != sizeof(movable_file_entry_t))
     {

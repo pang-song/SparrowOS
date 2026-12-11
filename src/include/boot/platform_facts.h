@@ -8,13 +8,12 @@
  * 生产者：init.elf 在 Phase 1a 把 SMBIOS 解析成 24 条资产（见
  *         init/util/smbios_scan.h 与 abi/asset_names.h 的 machine_* / board_* /
  *         dram_* 段）。
- * 消费者：本模块。boot 期无条件执行一次，把 24 条资产拷进 kernel 自己的 .bss，
- *         然后 deal 掉条目（资产的 name/data 是堆拷贝，deal 只回收元数据）。
+ * 消费者：本模块。boot 期无条件执行一次，把 24 条资产拷进 kernel 自己的 .bss。
  *
- * 为什么先拷再 deal：
- *   资产表的语义是 consume-and-dispose——条目在读完后就必须认领销毁，否则
- *   pending 账永远清不掉。而 kernel 需要长期知道"这台机器是谁"，所以先拷进
- *   .bss 再放行条目。拷进来的内容此后与资产系统无关。
+ * 为什么还要拷一份：
+ *   资产视图本身指向常驻包页（只读、无 deal），但 kernel 需要长期知道
+ *   "这台机器是谁"。拷进 .bss 后消费方不必散落持有包内指针，也让内容在
+ *   逻辑上完全脱离资产系统；asset_view 不再提供 deal/pending 生命周期。
  *
  * 纪律：
  *   · 无 gate、不看 boot_cfg：这是机器身份的事实记录，不是可选功能；
@@ -43,7 +42,7 @@ const platform_facts_cache_t* platform_facts();
  * 本次启动的冻结盐（init 生成，随同一批资产在 boot 期认领进 kernel .bss）。
  * 未认领 / 结构不可用 → nullptr（调用方自行退回旧的时间盐）。
  *
- * 为什么挂在 platform_facts 的认领批次里：资产表是 consume-and-dispose，
- * kshell 起来时它早就拆了；所有 boot 期资产必须在这里一次性拷进 .bss。
+ * 为什么挂在 platform_facts 的认领批次里：boot 盐是启动期一次性事实，
+ * 与平台事实同一批拷进 .bss，后续消费方无需再碰资产视图。
  */
 const boot_salt_t* boot_salt_kernel();

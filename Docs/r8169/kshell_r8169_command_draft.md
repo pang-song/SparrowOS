@@ -335,14 +335,14 @@ I/O BAR、mask 全 0（设备不回报可写位）。这比在真机上猜 mask 
 侧用资产表取同一份 initramfs：
 
 ```
-g_asset_table->read("initramfs movable")   // asset_names::initramfs
+asset_find("initramfs movable")   // asset_names::initramfs
   → movable_file_entry_t → base_ppn << 12
   → (const initramfs_header*)PHYACC_VA(pa)
   → initramfs_lookup(hdr, "/firmware/rtl8168h-2.fw", &size)
 ```
 
 - `initramfs_lookup.cpp` 已经在 kernel.elf 的源码清单里，不需新搬一份。
-- 资产不存在 / `g_asset_table == nullptr` / 文件不存在 → 按 §11.3 直接 FAIL，
+- 资产不存在 / 资产视图未就绪 / 文件不存在 → 按 §11.3 直接 FAIL，
   不再走 init 的「缺失跳过」。
 - 固件数据在 RAM 里，经主窗口直接读；`run_phy_firmware` 不分配、不持有指针。
 

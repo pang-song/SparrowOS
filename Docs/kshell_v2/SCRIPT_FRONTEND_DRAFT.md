@@ -636,9 +636,9 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void);
 工厂步骤：
 
 1. `g_boot_cfg.kshell_script_path` 为空 → 返回 `nullptr`。
-2. `g_asset_table->read(asset_names::initramfs)`：
+2. `asset_find(asset_names::initramfs)`：
    - 校验 `desc_size == sizeof(movable_file_entry_t)`；
-   - **自拷**描述符（`read` 与 `deal` 之间才有效）；**不 deal**（其他消费方还要读）。
+   - **自拷**描述符（只读视图无 deal 生命周期；拷出值避免长期持有包内指针）。
 3. `PHYACC_VA(file.base_ppn << 12)` → `initramfs_header*` → `initramfs_lookup(hdr, path, &size)`。
 4. 查不到 / `size == 0` → 返回 `nullptr`。
 4b. **空脚本判定**：文件里没有"有效行"（去掉空白后非空且不以 `#` 开头）→ 打一行
@@ -800,8 +800,8 @@ kshell.script.finish=RESET        # 默认值，写出来只是自证
 
 - **initramfs 文件没有 NUL 终止**。任何字符串函数都会越界读到下一个文件。全程
   有界游标，长度只认 `initramfs_lookup` 返回的 `size`。
-- **资产表指针只在 `read` 与 `deal` 之间有效**。必须自拷 `movable_file_entry_t`；
-  且**不要 deal** `initramfs movable`（r8169 固件等消费方也在读）。
+- **资产视图是只读的**（`asset_find`，无 deal）。仍建议自拷 `movable_file_entry_t`，
+  避免消费方长期持有包内指针；包页本身常驻，读取期间不会失效。
 - **日志卷在 boot 就挂载并持租约**。KVM/TCG 下 `finish=NONE` 会钉住卷（§7.4）；
   真机由 `g_env == ENV_BARE_METAL` 强制改判 `RESET`，不会出现这个状态。
 - **`reset` 会重启机器**。CI 里 `finish=RESET` 会变成重启循环，除非宿主在

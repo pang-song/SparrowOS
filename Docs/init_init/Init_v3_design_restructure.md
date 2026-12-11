@@ -81,7 +81,7 @@ logical_processor_count
 - `arg0` = 本名（树键 / 认领锚点），`arg1` = 路由类型 → `asset_route.h` 路由表定 `asset_kind`
 - `asset_kind`：`mem`(vm_interval) / `movable`(movable_file_entry_t) / `blob` / `arch` / `scalar`
 - 双端各自持有容器：init 侧 `init_asset_registry_t`（红黑树，arg0 为键，纯 add/read/remove），
-  kernel 侧 `asset_table_t`（扁平数组 + 有效性位图，pour→read→deal→dispose 单向生命周期）
+  kernel 侧 `asset_view`（只读视图，一次校验后 name/data 直接指向常驻包页；无堆、无深拷贝、无 deal）
 - 全名单一来源：`asset_names.h` 常量表（生产方/消费方引用同一常量，杜绝散落字符串）
 
 **两级重链**：
@@ -242,7 +242,8 @@ very_early_init(transfer) → 焚包 → 输出子系统(GfxPrim/ksym/HPET/textc
 
 ```
 exec_env_prepare(pkg)   ← 无 kout 摸黑阶段，失败裸停机
-    kpoolmemmgr Init → link 信息包 → phymem_segments 拷出 → asset_table create+pour
+    info_pkg_validate + asset_view_init（只读，不依赖堆）→ kpoolmemmgr Init
+    → phymem_segments 拷出 → 资产读取（asset_find，无 deal）
     → 早期 panic 支撑(phyaddr_window/ksymmanager/HPET) → 输出子系统(log_buffer/gop/gop_info)
     → page_frame_state_mgr::adopt → self_introspection_init
 
@@ -265,7 +266,7 @@ kernel_start()          ← 调度器就绪前收尾
 |----|-----------|-----------|
 | 传递载体 | `init_to_kernel_header` 一等字段 + VM_ID | `init_to_kernel_header_v2` 骨架 + `asset_entry_t[]` 注册表 |
 | 资产身份 | 字段名 / VM_ID 编号约定 | 多arg 字符串锚点 + 路由表（asset_route.h）+ asset_names 单一来源 |
-| 生命周期 | 无（一次性字段拷贝） | pour→read→deal→dispose（kernel）；add/read/remove（init） |
+| 生命周期 | 无（一次性字段拷贝） | kernel：只读视图（包页 transfer_package 常驻）；init：add/read/remove |
 | 物理账本 | `all_pages_arr` mem_map 消毒重造（复活）+ kernel 侧 free_segs 派生 | `page_allocator_v2` mem_map 原样穿越 + `page_frame_state_mgr` 收养 |
 | 穿越契约 | 绝对区间字段 | 索引式 free_seg_descriptor（纯洁视图下标，无需重定位） |
 | 分配器 | basic_allocator → page_allocator（双光标） | basic_allocator → page_allocator_v2（单光标，mem_map 唯一写入口） |
@@ -295,7 +296,7 @@ kernel_start()          ← 调度器就绪前收尾
 - `page_allocator_v2`（mem_map 状态数组 + 单光标 + pages_set 唯一写入口）
 - `page_frame_state_mgr`（权威物理账本 + intervals + early_alloc）
 - 资产注册表体系：`asset_entry_t` / `asset_route.h` / `asset_names.h` /
-  init 侧 `init_asset_registry_t` / kernel 侧 `asset_table_t`
+  init 侧 `init_asset_registry_t` / kernel 侧 `asset_view`
 - BCB 收养 + 构造内 `fold_up_from_leaves` 成年（含 order-6 u64 字批量归并；幼年接口遗留测试）
 - `bfs_delete_old_pagetable`（老页表 BFS 回收）
 - `remap_hdstacks`（guard 页不映射的精细重映射）

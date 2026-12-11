@@ -20,7 +20,7 @@
 #include "abi/kring_soul.h"              // DmesgRing_handoff
 #include "abi/asset_names.h"             // asset_names::ring_log
 #include "abi/os_error_definitions.h"    // level_code
-#include "boot/asset_table.h"            // g_asset_table
+#include "boot/asset_view.h"             // asset_find
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
 #include "arch/x86_64/core_hardwares/PortDriver.h"  // polling_puts
 #include "console/textConsole.h"            // textconsole_GoP
@@ -66,19 +66,16 @@ void init_printk_bringup()
     if (g_online) return;
 
     // 认领继承的 ring_log blob（纯物理凭证，不做内容拷贝）
-    if (g_asset_table) {
-        const asset_table_entry* e = g_asset_table->read(asset_names::ring_log);   // arg0=ring_log
-        if (e) {
-            const DmesgRing_handoff h = *(const DmesgRing_handoff*)e->data;
-            g_asset_table->deal(asset_names::ring_log);   // full_name 全匹配
+    const asset_view_entry* e = asset_find(asset_names::ring_log);   // arg0=ring_log
+    if (e) {
+        const DmesgRing_handoff h = *(const DmesgRing_handoff*)e->data;
 
-            // init 的活体环对象（.bss，kernel_persisit 穿越）→ 经主窗口访问
-            DmesgRingBuffer_v2* obj   = (DmesgRingBuffer_v2*)PHYACC_VA(h.obj_pbase);
-            DmesgRingBuffer_soul soul = *obj->get_soul();          // 沿用 odometer / record_count
-            soul.buff = (void*)PHYACC_VA(h.buff_pbase);            // 缓冲重绑到本窗口 VA
-            obj->Reincarnate(&soul);
-            g_ring = obj;
-        }
+        // init 的活体环对象（.bss，kernel_persisit 穿越）→ 经主窗口访问
+        DmesgRingBuffer_v2* obj   = (DmesgRingBuffer_v2*)PHYACC_VA(h.obj_pbase);
+        DmesgRingBuffer_soul soul = *obj->get_soul();          // 沿用 odometer / record_count
+        soul.buff = (void*)PHYACC_VA(h.buff_pbase);            // 缓冲重绑到本窗口 VA
+        obj->Reincarnate(&soul);
+        g_ring = obj;
     }
     g_online = true;
 }

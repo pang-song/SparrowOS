@@ -162,10 +162,12 @@ init.elf
 kernel.elf
   · _kernel_Init：同样先把 rsi 存起来（现有代码也用 rsi 传 MSR 值）
   · exec_env_prepare(pkg_va, window_vbase)：第一句写 main_window_vbase；
-    link_init_to_kernel_header / asset_table::pour / page_frame_state_mgr::adopt
+    info_pkg_validate + asset_view_init / page_frame_state_mgr::adopt
     全部走 VA，不再对 PA 解引用（E2 之后包里没有任何 identity 可依靠）
-  · 包本身仍是 page_allocator_v2 的 8 页 transfer_package；消费完可以焚包
-    （当前 kernel 侧没有任何地方回收它，是既有泄漏，顺手修）
+  · 资产消费改为**只读视图**：info_pkg_validate 只校验不改写，asset_view 的
+    name/data 指针直接指向包内；不 pour、不深拷贝、无 deal/dispose。
+  · 包本身是 page_allocator_v2 的 8 页 transfer_package（非 free，FPA 永不再
+    分配），因此**有意常驻**而不是焚包——32KB 换取零堆依赖的资产读取。
 
 以上为已拍板项。D4（页表页账本 → DFS）、D6（MMIO → init 自映射）、A4（loader 快照
 字段）、dram_top（补字段）已结案；D1 已以“pbase=0 偏移保持窗口 + arg1 交付”落地。

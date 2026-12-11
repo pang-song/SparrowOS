@@ -1,6 +1,6 @@
 #include "KImage_Introspection.h"
 #include "abi/asset_names.h"
-#include "boot/asset_table.h"
+#include "boot/asset_view.h"
 #include "log/init_printk.h"
 
 vm_interval running_code;
@@ -11,10 +11,9 @@ vm_interval running_bss;
 // kernel 自身身份：init 在 Phase 3a 从 kimg（kernel.elf 完整文件映像）里抄出
 // NT_GNU_BUILD_ID + 四段源字节 FNV-1a，经资产树交接；这里拷进 .bss 长期持有。
 //
-// 为什么必须拷一份而不是"读的时候再去资产表拿"：
-//   · 资产表是 consume-and-dispose 语义（见 boot/asset_table.h 头注释）；
-//   · 更根本的是 panic 世界读不到 g_asset_table —— 它只认 bbs / 物理窗，
-//     而 .bss 随 kintervals[BSS] 一定在转储里。
+// 为什么必须拷一份而不是长期持有资产视图里的指针：
+//   · 资产视图指向信息包，包页虽常驻，但 panic 世界读不到它 —— panic 只认
+//     bbs / 物理窗；而 .bss 随 kintervals[BSS] 一定在转储里。
 // 于是"离线工具问这份 dump 是哪个 kernel.elf 跑出来的"有一条直读路径：
 // 符号名 g_kernel_identity。
 kernel_identity_t g_kernel_identity{};
@@ -43,23 +42,20 @@ void print_kernel_identity(const kernel_identity_t& id)
 
 void self_introspection_init()
 {
-    asset_table_entry*tmp;
-    tmp=(asset_table_entry*)g_asset_table->read(asset_names::kernel_code);
-    running_code=*(vm_interval*)tmp->data;
-    tmp=(asset_table_entry*)g_asset_table->read(asset_names::kernel_bss);
-    running_bss=*(vm_interval*)tmp->data;
-    tmp=(asset_table_entry*)g_asset_table->read(asset_names::kernel_data);
-    running_data=*(vm_interval*)tmp->data;
-    tmp=(asset_table_entry*)g_asset_table->read(asset_names::kernel_rodata);
-    running_rodata=*(vm_interval*)tmp->data;
+    const asset_view_entry* tmp;
+    tmp=asset_find(asset_names::kernel_code);
+    running_code=*(const vm_interval*)tmp->data;
+    tmp=asset_find(asset_names::kernel_bss);
+    running_bss=*(const vm_interval*)tmp->data;
+    tmp=asset_find(asset_names::kernel_data);
+    running_data=*(const vm_interval*)tmp->data;
+    tmp=asset_find(asset_names::kernel_rodata);
+    running_rodata=*(const vm_interval*)tmp->data;
 
     // ── kernel 身份认领 ──
-    // 故意不 deal：本表要留到运行期供 kshell/事后取证查阅（与
-    // r8169_kernel_fw.cpp 对 initramfs 资产的处理同一先例——dispose 的时机
-    // 归 basic_init，而 basic_init 目前并不调 dispose）。
-    // 若将来接线了 dispose，"漏认领"会以 boot_halt 报出来，那时再决定是
-    // deal 掉还是把这张表整个改成只读快照。
-    const asset_table_entry* id = g_asset_table->read(asset_names::kernel_build_id_struct);
+    // 资产视图只读、无 deal；这里仍把身份拷进 .bss（g_kernel_identity），
+    // 因为 panic 世界只认 bbs / 物理窗，读不到信息包。
+    const asset_view_entry* id = asset_find(asset_names::kernel_build_id_struct);
     if (id == nullptr || id->data == nullptr ||
         id->desc_size != sizeof(kernel_identity_t) ||
         !kernel_identity_is_usable(static_cast<const kernel_identity_t*>(id->data))) {

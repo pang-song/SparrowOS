@@ -22,7 +22,7 @@
 #include "arch/x86_64/core_hardwares/e1000e/device.hpp"       // 82574 家族 device id
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"    // e1000e_device_v1_t
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp" // r8169_device_v1_t
-#include "boot/asset_table.h"                                 // g_asset_table
+#include "boot/asset_view.h"                                  // asset_view
 #include "init/initramfs_lookup.h"                            // initramfs_lookup
 #include "log/printk.h"                                       // pr_info / pr_err
 #include "memory/kpoolmemmgr.h"                               // placement new
@@ -116,11 +116,11 @@ bool r8169_lookup_firmware(r8169_blob_desc* out)
     out->data = nullptr;
     out->bytes = 0;
 
-    if (g_asset_table == nullptr) {
-        pr_err("[netdev] r8169 fw: asset table unavailable\n");
+    if (!asset_view_ready()) {
+        pr_err("[netdev] r8169 fw: asset view unavailable\n");
         return false;
     }
-    const asset_table_entry* e = g_asset_table->read(asset_names::initramfs);
+    const asset_view_entry* e = asset_find(asset_names::initramfs);
     if (e == nullptr || e->data == nullptr ||
         e->desc_size != sizeof(movable_file_entry_t)) {
         pr_err("[netdev] r8169 fw: initramfs asset missing/invalid\n");

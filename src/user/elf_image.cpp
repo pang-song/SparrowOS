@@ -16,7 +16,7 @@
 #include "memory/FreePagesAllocator.h"
 #include "memory/main_phyaddr_access_window.h"
 
-#include "boot/asset_table.h"
+#include "boot/asset_view.h"
 #include "abi/asset_names.h"
 #include "abi/boot.h"                      // movable_file_entry_t
 #include "init/initramfs_lookup.h"
@@ -204,11 +204,11 @@ KURD_t elf_image_load(const char* path, elf_image* out)
     *out = elf_image{};
 
     /* ── 1. asset → initramfs_lookup ── */
-    if (g_asset_table == nullptr) {
-        pr_err("[uproc] asset table unavailable\n");
+    if (!asset_view_ready()) {
+        pr_err("[uproc] asset view unavailable\n");
         return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
     }
-    const asset_table_entry* e = g_asset_table->read(asset_names::initramfs);
+    const asset_view_entry* e = asset_find(asset_names::initramfs);
     if (e == nullptr || e->data == nullptr ||
         e->desc_size != sizeof(movable_file_entry_t)) {
         pr_err("[uproc] initramfs asset missing/invalid\n");
