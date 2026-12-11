@@ -1,0 +1,474 @@
+# jemalloc → kpoolmemmgr_t 移植调研草案
+
+> 最终版 — 2026-12-11
+> 工作树：`kernel_jemalloc/`（分支 `jemalloc-port-research`）
+> 参考实现：`/home/PS/PS_git/jemalloc/`（v5.3.1-144-ge36a0fa5，只读）
+> 状态：**draft，非契约** — 结论待设计方拍板，不承诺落地
+
+---
+
+## 0. 调研前提（设计方判断）
+
+> 「极大可能不能全部一字不改地移植，而是核心思想要采纳，剔除用户态依赖」
+
+本文按此前提工作：**不搬代码，搬思想**。每节回答三个问题：
+jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
+
+---
+
+## 1. 内核侧现状（考古结论）
+
+### 1.1 现有架构：HCB_v2.1 flat bitmap
+
+- 代码：`src/memory/kpoolmemmgr.cpp`（facade，441 行）、
+  `src/memory/kpoolmemmgr_HCBv2.cpp`（HCB 实现，802 行）、
+  `src/include/memory/kpoolmemmgr.h`（280 行）。
+- **粒度**：1 bitmap bit = 8 bytes（`BYTES_PER_BIT=8`），最小分配 16 B
+  （8 B `data_meta` + 8 B 对齐余量）。
+- **堆模型**：
+  - `first_linekd_heap`：BSS 静态 2 MiB 堆，`Init()` 时 `linktime_init()`；
+  - `multi_heap_enable()` 后：每 CPU 16 个动态 HCB × 2 MiB，
+    `kalloc` Phase1 本 CPU 热点堆 → Phase2 全局扫描 → Phase3 first 堆兜底。
+- **元数据**：每分配 8 B `data_meta`（`data_size` / `alloc_flags` /
+  `magic` / `align_pad_bits`），放在用户指针前。
+- **扫描**：next-fit（`last_success_idx` 游标）+ 64-bit word 级
+  `__builtin_ctzll` 扫描 + `ScanCache`（free_bit_count / largest_free_hint）。
+- **校验**：padding 填 0xFF canary；double-free 靠 `data_size==0` 判；
+  bitmap 与账本分叉靠 alloc 前的 run-free 断言兜底
+  （`BUG_kpool_bitmap_shift64_silent_skip.md`）。
+- **锁**：每 HCB 一把 `spintrylock_cpp_t`，先关中断再上锁
+  （`LockDiscipline.md` 口径）；facade 层 `interrupt_guard`。
+- **realloc**：原地扩/缩（相邻 bit 空闲则原地），否则 alloc-copy-free。
+- **释放路径**：`find_hcb_by_address` 用地址区间算 idx（O(1)）。
+
+### 1.2 已知痛点（演进文档 `Docs/MemoryManagement/kpoolmgr_evolution_v2.1.md`）
+
+1. HCB_v3 buddy 树利用率低（内部碎片 20~50%）已回滚到 flat bitmap ——
+   说明**本仓已经历过一次「结构复杂化失败」**，新方案必须正视碎片率。
+2. flat bitmap 对**任意大小**分配走同一张位图 → 大小混布 →
+   外部碎片由 next-fit 缓解但无 size 分档，这是 jemalloc 思想最直接的切入点。
+3. 规划中的 Phase 2-5（`install_hcb_pde` 绕过全局页表锁、
+   内存压力回收闲置 HCB）与 jemalloc 的 extent/decay 思想天然同向。
+4. 每堆固定 2 MiB、每 CPU 16 堆硬上限 —— 无「按需扩展单堆」。
+
+### 1.3 不可变约束（移植必须服从）
+
+| 约束 | 出处 |
+|------|------|
+| freestanding：无 libc/STL，禁 TLS/RTTI/异常/PIC/红区 | `CONSTITUTION.md` §3.1/§3.4 |
+| 内核函数返回 `KURD_t`，不自造错误码 | §3.2 |
+| 锁：先关中断再上锁，只用 RAII guard，锁改动同步 `LockDiscipline.md` | §3.3 |
+| 清零 ≠ 构造：非平凡类型必须 placement new | §3.4.1 |
+| FPU 纪律：内核热路径 GPR-only（移植代码不得引入 SIMD） | §3.4.2 |
+| 每 commit 可编译、目标过 TCG（`##KSH_READY##`） | §7.4 |
+| 仓库分工：本调研属 kernel 仓工程文档 | §7.8 |
+
+### 1.4 对接点（移植要调用的内核接口）
+
+- **物理页**：`FreePagesAllocator::alloc(size, buddy_alloc_params, page_state_t, KURD_t&)`
+  / `free(base, size, exact)`（`src/include/memory/FreePagesAllocator.h:268-274`）。
+  buddy 底座、支持 `align_log2` 与 exact 页分配。
+- **虚拟空间**：`kspace_vm_table->alloc_available_space` + `insert`；
+  映射 `KspacePageTable::enable_VMentry / disable_VMentry` + `broadcast_invalidate_tlb`。
+- **per-CPU**：`fast_get_processor_id()`（GS slot）；
+  未来 per-CPU cache 可挂 GS 或 per-CPU 数据区（`GS_Slots_index_definitions.h`）。
+- **锁**：`spintrylock_cpp_t` + `spintrylock_{try,spin}_interrupt_about_guard`。
+- **测试**：`src/tests/test_kpoolmemmgr/`（572 行 suite）、
+  `src/tests/kpool_bitmap_test.cpp`，均 `-DTEST_MODE` 宿主编译，
+  同一份 TU（`kpoolmemmgr_HCBv2.cpp`）——移植时此基建直接复用。
+
+### 1.5 调用方盘点（改接口的波及面）
+
+- facade：`out_surfaces.cpp` 的 `__wrapped_heap_alloc/free/realloc`
+  → `operator new/delete`（panic-on-fail）。
+- 直接调用：`asset_table.cpp`、`fpu_switch.cpp`（`align_require_log2=6`）、
+  `exec_env_prepare.cpp`（Init）、`mem_init.cpp`（multi_heap_enable）。
+- `alloc_flags_t` 实际被用到的位：
+  `align_require_log2`（3 处）、`force_first_linekd_heap`（1 处）；
+  `is_when_realloc_force_new_addr` 无外部使用者。
+  → **对齐需求必须保留**（FPU xsave 画布要 64 B 对齐）。
+- `kalloc` 的所有调用点都包在 `interrupt_guard`（关中断）里
+  → per-CPU 快路径在本 CPU 上不会被中断重入打断，
+  「per-CPU 无锁栈」的正确性前提成立。
+
+---
+
+## 2. jemalloc 侧架构（调研报告摘要）
+
+> 完整报告（含行号）见会话记录；此处只留移植决策需要的结论。
+> 路径相对 `/home/PS/PS_git/jemalloc/`。
+
+### 2.1 分层与调用链
+
+| 层 | 职责 | 关键文件 |
+|---|---|---|
+| L0 入口 | `malloc/free`、参数归一化、TSD | `src/jemalloc.c` |
+| L1 tcache | **per-thread 无锁 per-size-class 指针栈** | `src/tcache.c`、`cache_bin.h` |
+| L2 arena+bin/slab | 小对象按 size class 分 bin，slab 内 bitmap 切 region；大对象走 `large.c` | `src/arena.c`、`src/bin.c` |
+| L3 PA | 统一页分配入口（PAC 经典 / HPA 大页） | `src/pa.c`、`src/pac.c` |
+| L4 extent 生命周期 | dirty→muzzy→retained 三态、split/merge/coalesce、decay | `src/extent.c`、`src/ecache.c`、`src/decay.c` |
+| L5 元数据 | `edata_t` 对象池、地址→extent 映射（rtree/emap） | `src/base.c`、`src/emap.c`、`src/rtree.c` |
+| L6 OS 抽象 | **ehooks**（alloc/dalloc/commit/purge/split/merge）、mmap/madvise | `src/ehooks.c`、`src/pages.c` |
+
+**快路径**（≤4 KB、tcache 命中、全程无锁）：
+`size2index 查表 → cache_bin_alloc_easy 弹栈` —— 不碰任何锁。
+
+**慢路径**：tcache 空 → `arena_ptr_array_fill_small` **批量**从 bin 补货
+（持 bin 锁循环取 slabcur → nonfull → 锁外分配新 slab 再回锁重试）。
+free 对称：tcache 满 → 批量 flush 回 bin。
+
+### 2.2 size class 设计（`src/sc.c`、`include/.../sc.h`）
+
+- 分组算法：每组 4 类（`SC_LG_NGROUP=2`），覆盖 `(base, 2*base]`，
+  `lg_delta = lg_base - 2`；tiny 区从 8 B 到 quantum。
+- x86_64 常量：`LG_PAGE=12`（4 KB）、`LG_QUANTUM=4`（16 B 对齐）、
+  `SC_LG_TINY_MIN=3`（8 B 起步）。
+- **小对象分界**：`size < 4*PAGE = 16 KB` → slab（bin）；否则 large
+  （`sc.c:60`）。查表快路径上限 `SC_LOOKUP_MAXCLASS = 4 KB`。
+- `slab_size()`：**page 与 reg_size 的最小公倍数页数**，
+  保证 slab 内无尾部浪费（每档最多迭代 7 次收敛）。
+- size→index：≤4 KB 查 `uint8_t` 表，以上纯算术（`sz.h:165/206/220`）。
+- **表的生成**：`sc_boot()` 运行期算一次填 3 张查表；
+  同一套公式同时用宏（编译期）展开并 `assert` 两者相等（`sc.c:228-243`）。
+
+### 2.3 extent / 页管理
+
+- `edata_t`（128 B 对齐）：一段连续页的所有权+元数据载体，
+  位域打包 state/szind/slab/nfree 等；**无每分配头**。
+- 状态机：`active → dirty → muzzy → retained`（回收强度递增）。
+- emap/rtree：**任意地址 → `{edata*, szind, slab}`**，free 路径靠它判
+  small/large；读无锁（per-thread rtree 缓存 + atomic）。
+- split/merge/coalesce：`extent_split_impl:1342` /
+  `extent_merge_impl:1411` / `extent_try_coalesce_impl:923`
+  （前后向各试一次、循环到失败，`emap_try_acquire_edata_neighbor`
+  原子「先验邻居状态再拿锁」）。
+- 空闲容器：`ecache`（每 arena × 每状态一个）内含 `eset`
+  = **按页数分档的 pairing heap + `fb` bitmap 找非空档 + 全局 LRU**；
+  dirty ecache `delay_coalesce=true`（延迟合并、缩短锁持有）。
+
+### 2.4 tcache / per-CPU 缓存
+
+- `cache_bin_t`（`cache_bin.h:75-130`）：**向下增长的指针栈**，
+  只有 `stack_head` 是全指针，边界存 16 bit 低位（单栈 < 64 KB 保证正确）。
+  无锁，alloc/dalloc 都是弹栈/压栈。
+- `tcache_t`：`{ slow 数据; cache_bin_t bins[TCACHE_NBINS_MAX]; }`
+  快慢分离，hot 只有 bins。默认上限 32 KB。
+- 补货自适应：`nfill = ncached_max >> lg_div`（批量，非单个）。
+- **GC 防碎片**：每 10 ms 把「远端地址」（不属本 arena 的对象）洗出去。
+- arena 绑定：TSD 持有；`percpu_arena` 模式按 CPU 迁移
+  （`sched_getcpu`）→ **内核等价物就是 per-CPU 结构**。
+
+### 2.5 decay / 回收
+
+- `decay_t`：200 段 smoothstep 加权（`smoothstep.h` 定点表），
+  `npages_limit = Σ backlog[i] * h_steps[i] >> 24` ——
+  越久远的脏页权重越小 → 上限随时间自动收缩。
+- 驱动：alloc/free 路径上的**几何分布 ticker 摊薄**（不是每次查时钟）
+  + background thread（内核可改 kthread 或 deferred work）。
+- 三态 purge：dirty 直接复用 → `madvise(DONTFREE)`（muzzy）→ unmap（retained）。
+
+### 2.6 用户态依赖清单（必须剔除/替换）
+
+**整文件剔除**：`prof*.c`（~4.6k 行）、`ctl.c`（4562 行）、`stats.c`、
+`zone.c`、`jemalloc_fork.c`、`conf.c`（getenv/malloc.conf）、
+`background_thread.c`、`san*.c`、`buf_writer.c`、probe/dtrace 头。
+
+**保留抽象、换实现**：
+
+| jemalloc 侧 | 依赖 | 内核替代 |
+|---|---|---|
+| `pages.c` / `extent_mmap.c` | mmap/munmap/madvise | `FreePagesAllocator` + `KspacePageTable`（未来 `KspacMapMgr` PDE 直管） |
+| `extent_dss.c` | sbrk | 删除 |
+| `ehooks` | 上两者 | **保留抽象**（split/merge/commit/purge 关键接口） |
+| `os/posix/mutex.h` | pthread | `spintrylock_cpp_t` + 先 cli 再锁 |
+| `tsd_tls/generic.h` | TLS/pthread key | **per-CPU 结构**（最大改造点） |
+| `os/posix/cpu.h` | sched_getcpu | `fast_getprocessor_id()`（GS） |
+| `os/time.h`、`nstime.c` | clock_gettime | 内核单调时钟（decay 用） |
+| `malloc_io.c` | fd write | `kout`/`printk`（其自带 `vsnprintf:345` 反而可留） |
+| `jemalloc_init.c` | atexit/errno | 去掉，初始化并入 `kpoolmemmgr_t::Init` |
+
+配置：`jemalloc_internal_defs.h.in`（configure 生成）→ 手写常量头。
+
+### 2.7 纯算法可移植模块（拿来即用级）
+
+```
+sc/sz（分档与映射）     bitmap.h（slab region 位图）   fb.h（flat bitmap 索引）
+ph.h（pairing heap）    ql.h/qr.h/typed_list.h（链表） rb.h（红黑树）
+div.c（magic 除法）     bit_util.h / prng.h / ticker.h / lockedint.h
+edata_cache（per-CPU 快速对象池，:61-152）  decay.c + smoothstep.h
+eset/ecache（空闲 extent 集）               atomic（留 gcc_atomic 后端）
+```
+
+**锁模型**：`malloc_mutex_t` = pthread + 自旋；witness rank
+`ecache → edata_cache → rtree → base → bin(leaf)`；
+tcache/cache_bin **无锁**（thread-local）。
+→ 内核侧必须按 `LockDiscipline.md` 重新登记，且 jemalloc 锁没有
+关中断语义，照搬即违规。
+
+### 2.8 最小核心阅读清单（按学习顺序）
+
+1. `sc.h`（前 170 行算法文档）+ `sc.c` — 分档
+2. `sz.h` + `sz.c` — 三向映射与查表
+3. `bin_info.h` + `bin.c` — slab region 分配（`bitmap_sfu` + `div_compute`）
+4. `cache_bin.h` — 每 CPU 缓存载体
+5. `tcache.c` — replenish/flush/GC 策略
+6. `arena.c:715/745/876/1292` — 「锁外分配、锁内重试」模式
+7. `edata.h`/`emap.h`/`rtree.c` — extent 元数据与地址映射
+8. `extent.c:923/1342/1411` — split/merge/coalesce
+9. `eset.h`/`ecache.h` — 空闲集
+10. `decay.c` + `smoothstep.h` — 回收算法（可近乎原样搬）
+11. `pac.c`/`pa.c` — 页分配主流程
+12. `ehooks.h` — 唯一必须保留的 OS 边界
+13. `jemalloc_init.c:155-240` — 初始化顺序模板 → `Init()`
+
+---
+
+## 3. 差距分析：采纳 / 改造 / 剔除
+
+### 3.1 思想级对照
+
+| # | jemalloc 思想 | 对应内核痛点 | 裁决 |
+|---|---|---|---|
+| 1 | **size class 分档**（sc/sz + slab LCM 页数） | flat bitmap 大小混布 → 外部碎片；HCB_v3 教训是「没有分档的结构化」也失败 | ✅ **核心采纳** |
+| 2 | **per-CPU 无锁快路径**（cache_bin 栈 + 批量 fill/flush） | kalloc 现在 Phase1/2 逐堆抢锁扫描，热点堆失败还要全局扫 | ✅ **核心采纳**；TSD→per-CPU |
+| 3 | **extent 生命周期**（edata + split/merge/coalesce + ecache/eset） | 每堆固定 2 MiB、16 堆硬上限、无扩张收缩；evolution 文档 Phase 2/3 同向 | ✅ 采纳（**简化版**，见 3.3） |
+| 4 | **decay 平滑回收**（smoothstep + 几何 ticker） | 闲置堆无回收（evolution Phase 3 规划中） | ⚠️ **改造**：内核无 madvise，三态退化为「复用 / 归还 FPA」两态；优先水位线，时间 decay 后置 |
+| 5 | **emap/rtree 地址映射** | 现有 `find_hcb_by_address` 区间法 O(1) 已够用 | ⚠️ **简化**：slab 内按档位反推，见 3.3 |
+| 6 | **ehooks OS 边界** | FPA/页表接口已存在 | ✅ 采纳形态（薄接口） |
+| 7 | per-thread arena 绑定 | 已有每 CPU 16 堆 | ✅ 语义已在，形态待拍板 |
+| 8 | 无每分配头设计（edata 里存 szind） | 现有 8 B `data_meta` 承担 double-free/canary/realloc | ⚠️ **待拍板**（§5.1），第一阶段不动 |
+| 9 | background thread 驱动回收 | 内核 kthread 可用但增加复杂度 | ❌ 第一版剔除，走 alloc/free 路径 deferred work |
+| 10 | prof/ctl/stats/conf/fork/san/zone | — | ❌ 全部剔除；stats 保留现有 `meminfo` 并扩 per-size-class 计数 |
+
+### 3.2 用户态依赖剔除结论
+
+按 §2.6 清单执行：**不引入任何 `src/` 里的 OS 层文件**；
+`ehooks` 形态保留为内核自己的薄接口（`kpool_os_hooks`）；
+`tsd` 整个不搬（per-CPU 直接静态数组）；
+`configure` 体系不搬，写一个 `kpool_sc_config.h` 手写常量
+（`LG_PAGE=12 / LG_QUANTUM=4 / SC_LG_NGROUP=2`）。
+
+### 3.3 三个「简化而非照搬」的关键点
+
+1. **emap/rtree → 两级定位**：
+   - slab 小对象：地址落在某个 slab 区间内，slab 基址对齐 +
+     region 大小已知 → `(addr - slab_base) / reg_size` 反推，
+     **slab 元数据放 slab 头部一页内**（或侧表），
+     不需要全局 rtree；
+   - large 对象：保留现有 `find_hcb_by_address` 式区间/页索引即可。
+   - rtree 的 per-thread 缓存在内核里没有 TLS，硬搬反而要造 per-CPU
+     缓存层 —— 收益不成比例。
+2. **ecache/eset → 先单态**：jemalloc 三态（dirty/muzzy/retained）
+   服务于 madvise 分级；内核只有「复用」和「归还 FPA」，
+   第一版一个 free-list + 按页数分档即可，pairing heap 可先用
+   简单链表 + `fb` bitmap 找非空档，稳定后再上 ph。
+3. **decay → 水位线优先**：内核回收的目标是「归还 FPA 页给 buddy」，
+   触发条件是内存压力/闲置，不是时间。smoothstep 算法保留为
+   后续可选（若出现「渐进缩堆」需求再引入）。
+
+---
+
+## 4. 移植方案草案
+
+### 4.1 目标架构（思想映射）
+
+```
+调用方 (operator new / kalloc)
+   │
+   ├─ 快路径：per-CPU cache_bin[size_class] 弹栈（无锁，关中断下安全）
+   │
+   └─ 慢路径：按 size class 进 bin
+        ├─ 小对象 (< 分界值)：slab + region bitmap（1 bit = 1 region）
+        │     slab 由「堆/arena」供给；bin 锁 = 现 HCB 锁粒度演进
+        └─ 大对象：extent 路径（页对齐，FPA 直取/缓存复用）
+              └─ kpool_os_hooks{alloc_pages, dalloc_pages, map, unmap}
+                    └─ FreePagesAllocator + KspacePageTable
+```
+
+与现状的连续性：`kalloc/kfree/realloc/clear` 签名与 `KURD_t` 错误模型
+**不变**（§1.5 调用方零波及）；`alloc_flags_t.align_require_log2`
+由 size class 天然覆盖（档位即对齐），保留 flag 语义。
+
+### 4.2 分阶段路线（每阶段独立可编译、可过 TCG）
+
+> 顺序原则：先换「找空闲块的机制」（收益最大、波及最小），
+> 再上「快路径」，最后动「堆形态」（动锁与页表，风险最高）。
+
+**Phase 1 — size class 表 + slab 分档（替换小对象路径）**
+- 新增 `kpool_sc_config.h`（手写常量）+ `kpool_sc.cpp`（sc_boot 式
+  一次性计算 + 3 张查表 + 宏/循环一致性 assert，照 `sc.c:228` 模式）。
+- HCB 内部按 size class 分 bin：每档一个 slab 池
+  （LCM 页数算法照搬 `slab_size()`），slab 内 1 bit = 1 region 的
+  bitmap（**复用现有 bitmap_set/clear/scan 词级扫描与
+  `batch==64` 安全写法**）。
+- **第一阶段保留 8 B `data_meta`**：档位按 `payload+8` 归档，
+  double-free/canary/realloc/统计逻辑全部不动 → 测试基线可复用。
+- 验收：`test_kpoolmemmgr` 全绿 + 新增 sc 表一致性测试 +
+  **碎片率对比测试**（同负载跑 flat bitmap vs 分档，数据说话——
+  HCB_v3 的教训）+ TCG。
+
+**Phase 2 — per-CPU cache_bin 快路径**
+- 移植 `cache_bin_t`（纯结构，无 TLS 依赖）；per-CPU 存储用静态
+  `[logical_processor_count][NBINS]` 数组（或 GS 挂载，拍板 §5.7）。
+- 批量 fill/flush 语义照 `arena_ptr_array_fill_small`：
+  持 bin 锁批量取、锁外分配新 slab、回锁重试。
+- kalloc/kfree 走「快路径弹栈 → 慢路径 bin」，
+  **删除 Phase1/Phase2 全局扫描循环**（热点堆扫描被 tcache 取代）。
+- 锁变化：新增 per-CPU cache 无锁（关中断保证本 CPU 独占）；
+  bin 锁与现有 HCB 锁的关系需登记 `LockDiscipline.md`（§5 问题）。
+- 验收：现有 suite + cache_bin 单测 + 多核压测（TCG 单核先行，
+  KVM 多核补）+ 分配延迟对比（`stat_alloc` 路径计数）。
+
+**Phase 3 — extent 层（大对象 + 动态堆）**
+- `edata` 简化版（页对齐段 + state + szind，可 64 B 头或侧表）+
+  free-list 按页数分档 + `fb` bitmap；split/merge/coalesce 照
+  `extent.c` 语义（先邻居状态验证再拿锁的模式照搬）。
+- `kpool_os_hooks` 薄接口落地（对接 FPA + 页表；
+  为 evolution 文档的 `KspacMapMgr::install_hcb_pde` 预留）。
+- 2 MiB 固定堆 → 「slab/large 都可向 hooks 要页」的动态形态；
+  `multi_heap_enable` 的 16 堆上限取消或放宽。
+- 验收：TCG + 大小混合压测 + 空闲段合并率统计 + 与 evolution
+  Phase 2/3 的衔接确认（该文档属规划，需设计方确认是否同批推进）。
+
+**Phase 4 — 回收（水位线 + 闲置归还）**
+- 空闲 extent → 归还 FPA 的触发：水位线（FPA free bytes 低于阈值
+  时扫 free-list 归还）+ 闲置堆 offline（复用现有 `offline()` 路径）。
+- deferred work 挂在 alloc/free 慢路径（几何 ticker 摊薄，照
+  `arena_decay_tick` 思想），不引入 background kthread。
+- smoothstep/时间 decay 明确**后置为可选项**。
+- 验收：内存压力场景（大分配失败 → 回收 → 重试成功）TCG 脚本。
+
+**Phase 5 — 拆旧与清理**
+- flat bitmap 扫描路径退役（或留 TEST_MODE 对照基线）；
+- 文档：`_draft.md` → 数据齐后升 `_spec.md`（三关：编译+测试+冷却）。
+
+### 4.3 锁模型定案（**IRQ-safe + 自旋锁，2026-12-11 设计方拍板**）
+
+**定案：堆内存分配必须 IRQ-safe。** 由此三条硬约束不可协商：
+
+1. **堆分配必须可在关中断 / 中断上下文调用**（IRQ-safe）——
+   `#NM` 懒分配、同核中断里的 `kfree` 都依赖这一条。
+2. **因此只能用自旋锁，不得使用 mutex。** 会睡的锁在 `IF=0` 下睡
+   = 整核失联；在中断上下文里也不存在可阻塞的实体。
+3. **自旋锁临界区必须整体包在关中断临界区之内**（先 `cli` 再上锁）——
+   否则同核中断会在持锁期间重入同一把锁，**自死锁**。
+   这条是 `LockDiscipline.md`「先关中断，再上锁」的直接后果，
+   任何移植代码都不得违反。
+
+> 起因：jemalloc 用 pthread mutex，本仓用 spinlock + 关中断。
+> 是否放弃「IRQ 上下文堆分配」全面转 mutex？→ **否，定案不转。**
+
+**结构上仍采纳 jemalloc 的「无锁快路径 + 短临界区慢路径」，锁种类换成
+spinlock + cli。** 依据（均已在代码中核实）：
+
+1. **jemalloc 热路径本无锁**：`malloc` 快路径 = `cache_bin` 弹栈
+   （`cache_bin.h:431`），mutex 仅在 tcache 空时的慢路径补货。
+   所以「jemalloc 用互斥锁」对热路径不成立。
+2. **mutex 与「IF=0 临界区」物理互斥**：会睡的 mutex 在 `IF=0` 下睡
+   = 整核失联。而本仓每次 alloc 都包 `interrupt_guard`
+   （`out_surfaces.cpp:755` → save-IF→`cli`，`lock.cpp:176`），
+   mutex 根本进不了这条路径。
+3. **IRQ/异常上下文分配是承重契约**：
+   - `lock.cpp:235` 注释明写「中断里同样会走 kfree → 同一把锁」；
+   - `#NM` 懒分配：`device_not_available_cpp_enter` → `nm_restore` →
+     `kalloc`（`fpu_switch.cpp:171`），异常上下文、IF=0、必须返回重试，
+     不可睡。
+   要废除 IRQ 分配，必须先改 #NM 为「建任务时预分配 xsave 区」——
+   独立决策，与锁选型正交。
+4. **自旋锁成本被 jemalloc 结构摊平**：per-CPU 缓存让热路径不碰锁；
+   批量 fill/flush 把加锁频率降到每 N 次；「锁外分配新 slab、锁内重试」
+   把临界区压到 bitmap/list 级。剩余成本仅是短临界区内的中断延迟
+   （微秒、有界），同 Linux SLUB。
+
+**落地形态：**
+
+```
+分配入口
+ ├─ 快路径：per-CPU cache 弹栈（无锁；IF=0 / 单所有者，IRQ/异常安全）
+ └─ 慢路径补货：spinlock + cli（短临界区；先 cli 再上锁，现状语义不变）
+```
+
+→ 两条红线：**① 任何慢路径不得引入 mutex；② 任何自旋锁获取必须已在
+关中断临界区内**。本次移植不改 `__wrapped_heap_alloc` 的
+`interrupt_guard` 约定、不改 `kalloc/kfree` 签名，只引入无锁快路径与
+批量补货。
+
+**与现有锁档案的一致性**：`Docs/LockDiscipline.md` 已把 `hcb_lock`
+登记为「**必须 irq-save**」，并写明理由是「`kalloc/kfree` 持它时同核中断会
+重入（NVMe CQ ISR → `bq_pop_all` → `operator delete` → `kfree`）」
+（该档案 §锁登记表 `hcb_lock` 行）。本节定案与该条一致，不是新增例外。
+
+**落地义务**：Phase 1/2/3 引入新的 bin 锁 / extent 锁时，须在同一 commit 内
+在 `Docs/LockDiscipline.md` 锁登记表追加条目，且每条都必须注明
+「IRQ-safe、自旋锁、临界区在关中断之下」（宪法 §3.3 硬约束）。
+
+### 4.4 锁序（新增部分的预登记草案）
+
+```
+现有：container_lock > qlock > task_lock > sched_lock
+新增：bin 锁（每 size class，叶子级，互不嵌套）
+      extent/ecache 锁（页级操作，可嵌套调 bin？→ 否：slab 供给走
+        「锁外分配、锁内重试」，保证 bin 锁不嵌套 ecache 锁）
+映射 jemalloc witness：ecache > edata_cache > bin(leaf)
+```
+具体登记条目在 Phase 2/3 落地时同 commit 写入
+`Docs/LockDiscipline.md`（宪法 §3.3 硬约束）。
+
+### 4.5 版权与代码来源（需拍板，§5.5）
+
+jemalloc 为 **BSD-2-Clause**：直接复制源文件必须保留版权声明；
+「按算法重写」无此负担但有实现偏差风险。倾向：
+**纯数据结构头（ph/ql/fb/bitmap/div）复制并保留 license 头**，
+**核心路径（sc/bin/cache_bin/extent）读源后按内核风格重写**
+——后者本来就要改锁与错误模型，复制反而改不动。
+
+### 4.6 测试与验收总表
+
+| 层 | 手段 |
+|---|---|
+| sc 表 | 宏 vs 运行期一致性 assert + 宿主单测（jemalloc 同款） |
+| slab/bitmap | 扩展 `test_kpoolmemmgr` suite + `kpool_bitmap_test` 模式 |
+| cache_bin | 新宿主单测（弹栈/压栈/批量 fill/flush/GC 洗出） |
+| 碎片率 | 同负载 A/B：flat bitmap vs Phase1（**必须 ≥ 现状，目标优于**） |
+| 回归 | `Tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL` 且 `REASON=MATCH` |
+| 多核 | KVM + `meminfo` 统计核对（Phase 2 后） |
+
+---
+
+## 5. 待设计方拍板的问题
+
+1. **`data_meta` 8 B 头的去留**（§3.1 #8）：
+   jemalloc 无每分配头（szind 在 emap/slab 头），省内存但失去
+   「ptr 直接读 data_size」的便利 —— realloc 原地扩缩、canary、
+   double-free 检测都要改走 slab 头反查。**Phase 1 保留、后续再议**
+   是默认建议；若设计方倾向尽早去头，Phase 1 范围要扩大。
+2. **小/大对象分界值**：jemalloc 是 16 KB（`4*PAGE`）。本仓当前
+   已知分配多为小对象（FPU 画布 ≤2432 B、asset_table 等），
+   但缺真实尺寸分布数据 —— 是否先在现有 `meminfo` 加 per-size-class
+   计数跑一轮 TCG/真机再定？
+3. **arena/堆形态**：保留「first_linekd_heap + 每 CPU 16 堆」
+   作为 size class 的宿主，还是 Phase 3 直接改成 jemalloc 式
+   「全局 bins + per-CPU 缓存」并废弃 16 堆上限？（影响
+   `force_first_linekd_heap` flag 与 `find_hcb_by_address`）
+4. **回收触发**：水位线（内存压力）够不够？是否需要时间维度
+   （闲置 N 秒归还）？（决定 Phase 4 范围与是否引入时钟依赖）
+5. **代码来源**：§4.4 的「结构头复制 + 核心重写」方案，
+   还是全部重写 / 全部复制（带 license）？
+6. **与 evolution 文档的关系**：Phase 3 的动态堆与
+   `kpoolmgr_evolution_v2.1.md` Phase 2/3（PDE 直管、压力回收）
+   高度重合 —— 是合并推进、还是本移植先行（用现有
+   `enable_VMentry` 路径）后接 PDE 直管？
+7. **per-CPU cache 存储位置**：静态 `[ncpu][NBINS]` 数组（简单、
+   但 ncpu 运行期才知道 → 需早期分配）vs 挂 GS slot（与
+   `GS_Slots_index_definitions.h` 现有机制一致，slot 容量有限）。
+8. **落位与命名**：新文件（`src/memory/kpool_sc.cpp` /
+   `kpool_slab.cpp` / `kpool_tcache.cpp`…）还是继续堆在
+   `kpoolmemmgr_HCBv2.cpp`？旧 bitmap 路径何时删？
+
+（原第 9 问「锁模型」已定案，见 §4.3：堆分配 IRQ-safe、一律自旋锁、
+临界区在关中断之下。不再列入待拍板。）
+
+---
+
+*本文为 draft：结论未经编译+测试+冷却不升 spec；
+决策依据在 commit message，不在本文。*
