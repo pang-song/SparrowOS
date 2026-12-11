@@ -70,6 +70,10 @@ void* alloc(size_t bytes, const alloc_flags& flags = alloc_flags{});
 void* realloc(void* ptr, size_t bytes, const alloc_flags& flags = alloc_flags{});
 status free(void* ptr);  // free(nullptr) == ok
 
+// 已分配对象的可用字节数（slab = region_size，extent = pages*PAGE）。
+// 供 clear / meminfo / realloc 拷贝使用；ptr 非法时返回 invalid_pointer。
+status usable_size(void* ptr, size_t* out);
+
 // ── 巡检与统计（测试期使用）────────────────────────────────────────────────
 status validate();
 

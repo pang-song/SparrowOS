@@ -413,6 +413,26 @@ void* realloc(void* ptr, size_t bytes, const alloc_flags& flags) {
     return p;
 }
 
+status usable_size(void* ptr, size_t* out) {
+    if (ptr == nullptr || out == nullptr) {
+        return status::invalid_argument;
+    }
+    if (!g_enabled) {
+        return status::not_enabled;
+    }
+    span_ref span{};
+    status s = locate_span(ptr, span);
+    if (s != status::ok) {
+        return s;
+    }
+    if (span.type == span_ref::kind::slab) {
+        *out = span.slab->region_size;
+    } else {
+        *out = static_cast<size_t>(span.ext->pages) * 4096;
+    }
+    return status::ok;
+}
+
 status validate() {
     if (!g_enabled) {
         return status::not_enabled;

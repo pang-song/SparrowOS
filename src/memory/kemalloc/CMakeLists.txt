@@ -38,6 +38,7 @@ target_compile_options(
     -fno-stack-protector
     -DKERNEL_MODE
     -DPGLV_4
+    -DPRINT_OUT
     $<$<CONFIG:Debug>:-g -O0 -gdwarf-4>
     $<$<CONFIG:Release>:-O2>
 )

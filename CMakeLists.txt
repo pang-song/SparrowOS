@@ -205,6 +205,7 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:Interrupts_module>
     $<TARGET_OBJECTS:firmware_module>
     $<TARGET_OBJECTS:Mem_module>
+    $<TARGET_OBJECTS:kemalloc_module>
     $<TARGET_OBJECTS:Scheduler_module>
     $<TARGET_OBJECTS:Ummu_module>
     $<TARGET_OBJECTS:User_module>
