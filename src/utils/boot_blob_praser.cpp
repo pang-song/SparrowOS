@@ -5,10 +5,16 @@
 //
 // 纪律：
 //   · 零依赖：无 libc / STL / 堆 / 异常 / 输出；
-//   · 只读：不修改 blob，不依赖 NUL 结尾（全部用 file_bytes 定界）；
+//   · 只读：不修改 blob，不依赖 NUL 结尾（全部用 file_bytes 定界）。
+//     「只读」不是注释承诺而是编译期保证——构造与 validate 都吃 const 指针，
+//     类内只保存 const 指针，且不存在返回可写指针的接口（R1/R2，2026-12-11）。
+//   · 可并发：查询接口全 const，文件级无全局可变状态，类内无 mutable /
+//     static 可变状态 ⇒ 构造一次后多核共享只读是安全的，不需要锁。
+//     完整并发契约见头文件「并发契约」一节。
 //   · fail-safe：任何校验失败只返回错误码，绝不 halt；
 //   · 构造期故意把整段 file_bytes 读一遍：映射缺页就在这里 #PF，
-//     而不是等调用方读到一半才发现。
+//     而不是等调用方读到一半才发现。**因此构造必须落在单线程 boot 点**，
+//     不要在查询点懒构造（R4）。
 // ════════════════════════════════════════════════════════════════
 #include "boot_blob_praser.hpp"
 
@@ -63,16 +69,16 @@ constexpr uint32_t kChecksumEnd =
 
 }  // namespace
 
-blob_praser::blob_praser(boot_cfg_blob_header* fvbase, int* res)
-    : check_res(static_cast<int>(prase_status::err_argument)),
-      base(fvbase),
-      file(reinterpret_cast<uint8_t*>(fvbase)),
+blob_praser::blob_praser(const boot_cfg_blob_header* fvbase, int* res)
+    : base(fvbase),
+      file(reinterpret_cast<const uint8_t*>(fvbase)),
       file_bytes(0),
       key_count(0),
       table_off(0),
       table_bytes(0),
       text_off(0),
-      text_bytes(0)
+      text_bytes(0),
+      check_res(static_cast<int>(prase_status::err_argument))
 {
     int rc = static_cast<int>(prase_status::err_argument);
     if (fvbase != nullptr) {
@@ -92,7 +98,8 @@ blob_praser::blob_praser(boot_cfg_blob_header* fvbase, int* res)
     if (res != nullptr) *res = rc;
 }
 
-int blob_praser::validate(boot_cfg_blob_header* base, uint32_t* out_file_bytes)
+int blob_praser::validate(const boot_cfg_blob_header* base,
+                          uint32_t* out_file_bytes)
 {
     if (out_file_bytes != nullptr) *out_file_bytes = 0;
     if (base == nullptr) return static_cast<int>(prase_status::err_argument);
@@ -241,13 +248,6 @@ int blob_praser::validate_key_records(const uint8_t* file,
         return static_cast<int>(prase_status::err_value_syntax);
 
     return static_cast<int>(prase_status::ok);
-}
-
-char* blob_praser::find_by_key(char* key)
-{
-    return const_cast<char*>(
-        static_cast<const blob_praser*>(this)->find_by_key(
-            static_cast<const char*>(key)));
 }
 
 const char* blob_praser::find_by_key(const char* key) const

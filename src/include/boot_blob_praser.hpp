@@ -20,10 +20,10 @@
 // 使用方式：
 //
 //   int rc = 0;
-//   blob_praser cfg((boot_cfg_blob_header*)blob_va, &rc);
+//   blob_praser cfg((const boot_cfg_blob_header*)blob_va, &rc);
 //   if (!cfg.ok()) { ...按 rc 降级... }
 //
-//   char* v = cfg.find_by_key("panic.dump");
+//   const char* v = cfg.find_by_key("panic.dump");
 //   int mode = 0;
 //   if (v && blob_praser::get_int(cfg, "panic.dump", &mode)) { ... }
 //
@@ -35,6 +35,23 @@
 // 注意：blob 里的 value 以 '\n' 结束，**不是 NUL 结尾**。
 // find_by_key() 返回的是 value 首字节；静态转换函数按 '\n' 定界，
 // 因此调用方不需要（也不应该）假设 value 是 C 字符串。
+//
+// ── 并发契约（2026-12-11，Docs/boot_cfg_decentralize_draft.md §4.2）──
+// 本类设计为「构造一次、多核共享只读」。四条，缺一不可：
+//
+//   1. blob 字节在构造之后只读。唯一写者是 init 解包期的单线程 memmove
+//      （src/init/util/init_boot_cfg.cpp），发生在任何构造之前；页标
+//      panic_property，此后再无人写。
+//   2. 调用方发布实例时必须保证「构造完成 → 才发布」。推荐做法是构造落在
+//      单线程 boot 点、发布指针写在构造语句之后；不要在查询点懒构造
+//      （构造期故意趟雷 #PF，落进中断/AP 上下文才是真麻烦）。
+//      check_res 是最后一个成员：读者见到 ok 就一定见到了全部其它成员。
+//   3. find_by_key() 返回值指向窗内只读字节。映射由 panic_property 页 +
+//      全局 main_window_vbase（PHYACC_VA）保证恒在；不得跨窗口重映射缓存。
+//   4. 查询接口全 const、类内无 mutable / static 可变状态、文件级无全局
+//      可变状态 ⇒ 多核并发读同一个已构造实例是安全的，**不需要锁**。
+//
+// 本类只持有指向 blob 的 const 指针，连误写都做不到（R1/R2 整改）。
 // ════════════════════════════════════════════════════════════════
 
 /// RavenFS volume UUID 的二进制形态（16 字节，小端/网络序由使用方约定）。
@@ -61,13 +78,13 @@ public:
     };
 
     /// 校验并建立只读索引。失败时对象仍可安全构造，但 find_by_key 返回 nullptr。
-    blob_praser(boot_cfg_blob_header* fvbase, int* res);
+    /// 只读：实参不会被修改，类内也只保存 const 指针（见头注并发契约）。
+    blob_praser(const boot_cfg_blob_header* fvbase, int* res);
 
-    /// 二分查找 key，返回该 key 的 value 首字节（指向 fvbase 内部）。
+    /// 只读二分查找 key，返回该 key 的 value 首字节（指向 fvbase 内部）。
     /// 未找到 / 对象校验失败 / key 为空时返回 nullptr。
-    char* find_by_key(char* key);
-
-    /// 只读版本（供 static 便利函数与 const 调用方使用）。
+    /// 返回值是**只读**的：blob 页虽是可写 RAM，但共享实例下任何写入都是
+    /// 对全体读者的数据竞争，因此不提供非 const 重载（R1，旧重载零使用者）。
     const char* find_by_key(const char* key) const;
 
     /// 记录总数（构造校验失败时为 0）。
@@ -98,7 +115,9 @@ public:
 
 private:
     // ── 构造期校验 ────────────────────────────────────────────────
-    static int validate(boot_cfg_blob_header* base, uint32_t* out_file_bytes);
+    // 全部只读：实参 const 化，让「不改 blob」成为编译期保证（R2）。
+    static int validate(const boot_cfg_blob_header* base,
+                        uint32_t* out_file_bytes);
     static int validate_text(const uint8_t* file,
                              const boot_cfg_blob_header& h);
     static int validate_key_records(const uint8_t* file,
@@ -122,14 +141,20 @@ private:
                                  blob_uuid* out);
 
 private:
-    int check_res;                 ///< 构造校验结果（prase_status 原值）
-
-    boot_cfg_blob_header* base;    ///< 调用方给出的 blob 起点
-    uint8_t* file;                 ///< 同 base，按字节视图保存
+    // ── 只持有指向 blob 的 const 指针（R2）：连误写都做不到 ──────
+    const boot_cfg_blob_header* base;    ///< 调用方给出的 blob 起点
+    const uint8_t* file;                 ///< 同 base，按字节视图保存
     uint32_t file_bytes;           ///< header.file_bytes 校验后的值
     uint32_t key_count;            ///< header.key_count
     uint32_t table_off;            ///< header.key_off_table_off
     uint32_t table_bytes;          ///< header.key_off_table_bytes
     uint32_t text_off;             ///< header.text_off
     uint32_t text_bytes;           ///< file_bytes - text_off
+
+    // 必须是**最后一个**成员（R3）：构造函数体的最后一句才写它，所以读者
+    // 一旦见到 ok，就一定已经见到了上面全部成员。配合「构造在单线程 boot 点、
+    // 发布指针写在构造语句之后」，多核共享时的 happens-before 就成立了，
+    // 不需要原子操作、不需要锁。声明序变了，构造函数初始化列表要跟着变
+    // （否则 -Wreorder）。
+    int check_res;                 ///< 构造校验结果（prase_status 原值）
 };

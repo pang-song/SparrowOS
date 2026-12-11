@@ -275,7 +275,7 @@ uint32_t boot_cfg_apply_blob(const uint8_t* blob, uint32_t size,
     // 构造期已完成：整文件读一遍（趟雷 #PF）、两个 FNV-1a 64、
     // 偏移表对齐、逐条 `key=value\n` 语法与 key 升序。
     int rc = 0;
-    blob_praser cfg(const_cast<boot_cfg_blob_header*>(hdr), &rc);
+    blob_praser cfg(hdr, &rc);
     stat->status = static_cast<uint8_t>(rc);
     if (!cfg.ok()) return 0;                       // 整份坏 → 默认
 

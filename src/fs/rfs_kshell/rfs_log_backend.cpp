@@ -215,7 +215,7 @@ void load_config()
 
     int rc = 0;
     blob_praser cfg(
-        reinterpret_cast<boot_cfg_blob_header*>(PHYACC_VA(pa)), &rc);
+        reinterpret_cast<const boot_cfg_blob_header*>(PHYACC_VA(pa)), &rc);
     g_status.cfg.blob_status = rc;
     if (!cfg.ok()) return;                           // 键一律 absent
 
