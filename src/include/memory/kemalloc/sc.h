@@ -11,6 +11,9 @@
 //   * 保留 size->class / class->size / slab 页数 三张查表；
 //   * 生成后做一次独立重算 + 单调性自检（照 `sc.c:228` 的思路，失败返回
 //     status::internal_error 而不是 assert）。
+//
+// SMALL_MAX 可配置到 8 KiB：8 KiB 类 region 恰为 2 页 / 1 region，
+// slab 数据页仍是 LCM 结果，不再受「region <= PAGE」限制。
 
 #include <stddef.h>
 #include <stdint.h>
@@ -32,11 +35,11 @@ static constexpr uint32_t KEMALLOC_BITMAP_WORDS = KEMALLOC_MAX_REGIONS / 64u;
 static constexpr uint32_t KEMALLOC_MAX_CLASSES = 128u;
 
 struct class_info {
-    uint32_t region_size;    // 该类的 region 字节数（= 类的「尺寸」）
-    uint32_t slab_data_pages; // slab 中数据页数（LCM(region, PAGE)/PAGE）
-    uint32_t slab_total_bytes; // 数据页 + 1 页尾元数据
-    uint32_t slab_align_log2;  // alloc_pages 的对齐（ceil_log2(数据页+1)）
-    uint32_t nregions;         // slab_data_pages*PAGE / region_size
+    uint32_t region_size;      // 该类的 region 字节数（= 类的「尺寸」）
+    uint32_t slab_data_pages;  // slab 中数据页数（LCM(region, PAGE)/PAGE）
+    uint32_t slab_data_bytes;  // slab_data_pages * PAGE
+    uint32_t slab_align_log2;  // alloc_pages 的对齐（ceil_log2(数据页数)）
+    uint32_t nregions;         // slab_data_bytes / region_size
 };
 
 // 生成表；small_max 必须 ∈ [8, KEMALLOC_SMALL_MAX_LIMIT]。

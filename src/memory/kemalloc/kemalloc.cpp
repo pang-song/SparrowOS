@@ -1,11 +1,24 @@
-// kemalloc 主干：enable / alloc / free / realloc / validate。
+// kemalloc 主干：enable / alloc / free / realloc / per-CPU cache 合流。
 //
-// Phase 1 单线程等价物直接走全局 bins（每 class 一条 slab 链表）；per-CPU
-// cache 属 Phase 2，本文件的慢路径就是将来的补货路径。锁秩序：全局一把
-// 自旋锁（先关中断再上锁），页分配在锁外完成、回锁重试。
+// ── 锁序（代码即约定，PM 登记 LockDiscipline 时照此）───────────────────
+//   bin 锁（每 size class，互不嵌套）  -> pagemap -> meta_pool
+//   extent 锁（全局一把）              -> pagemap -> meta_pool
+//   per-CPU cache 无锁（本 CPU/线程独占）
+//   pagemap / meta_pool 是叶子锁，绝不回调 bins/extent。
+//   所有 core 锁获取前先 os::irq_save()，释放后 irq_restore()。
+//
+// ── 快路径 ────────────────────────────────────────────────────────────
+//   alloc：cache 命中直接弹栈；空则 bins::take_batch 批量补货。
+//   free ：cache 未满直接压栈（扫描重复指针防 double-free）；满则批量 flush。
+//   未 per_cpu_init 的 CPU 走慢路径，不阻塞。
 
 #include "memory/kemalloc/kemalloc.h"
 
+#include "memory/kemalloc/bins.h"
+#include "memory/kemalloc/cache.h"
+#include "memory/kemalloc/extent.h"
+#include "memory/kemalloc/meta_pool.h"
+#include "memory/kemalloc/pagemap.h"
 #include "memory/kemalloc/port.h"
 #include "memory/kemalloc/sc.h"
 #include "memory/kemalloc/slab.h"
@@ -16,60 +29,83 @@ namespace {
 
 constexpr uint32_t DEFAULT_SMALL_MAX = 4096;
 constexpr uint32_t DEFAULT_MAX = 4u * 1024u * 1024u;
-constexpr uint32_t PAGE_SIZE = 1u << 12;
+constexpr uint32_t DEFAULT_MAX_CPUS = 8;
+constexpr uint32_t EXTENT_MAX_BYTES = 4u * 1024u * 1024u;
 
-// BSS 边界参数：enable() 读取一次。
 uint32_t g_small_max = DEFAULT_SMALL_MAX;
 uint32_t g_max = DEFAULT_MAX;
-
+uint32_t g_max_cpus = DEFAULT_MAX_CPUS;
 bool g_enabled = false;
-bool g_lock_ready = false;
-os::lock_t g_lock;
 
-slab_meta_t* g_bins[sc::KEMALLOC_MAX_CLASSES];
-
-// 先关中断、再上锁（宪法 §3.3 / 设计 §4.3）。宿主侧 irq_save 为 no-op。
-struct irq_lock_guard {
-    os::lock_t& lock;
-    uint64_t token;
-    explicit irq_lock_guard(os::lock_t& l) : lock(l), token(os::irq_save()) {
-        os::lock_acquire(lock);
-    }
-    ~irq_lock_guard() {
-        os::lock_release(lock);
-        os::irq_restore(token);
-    }
-    irq_lock_guard(const irq_lock_guard&) = delete;
-    irq_lock_guard& operator=(const irq_lock_guard&) = delete;
+struct span_ref {
+    enum class kind : uint8_t { none, slab, extent } type;
+    slab_meta_t* slab;
+    extent_meta_t* ext;
+    uint32_t class_index;
 };
 
-// 地址 -> slab 元数据。ptr 必须落在 slab 数据区，且是 region 起点。
-status locate(void* ptr, slab_meta_t** out_meta, uint32_t* out_index) {
-    os::page_block blk{};
-    if (!os::locate_pages(ptr, blk) || blk.base == nullptr || blk.bytes < PAGE_SIZE) {
+status locate_span(void* ptr, span_ref& out) {
+    out.type = span_ref::kind::none;
+    out.slab = nullptr;
+    out.ext = nullptr;
+    out.class_index = 0;
+    void* raw = pagemap::lookup(ptr);
+    if (raw == nullptr) {
         return status::invalid_pointer;
     }
-    auto* meta = reinterpret_cast<slab_meta_t*>(
-        static_cast<unsigned char*>(blk.base) + blk.bytes - PAGE_SIZE);
-    if (meta->magic != KEMALLOC_SLAB_MAGIC) {
-        return status::invalid_pointer;
+    uint64_t magic = *static_cast<uint64_t*>(raw);
+    if (magic == KEMALLOC_SLAB_MAGIC) {
+        auto* meta = static_cast<slab_meta_t*>(raw);
+        uintptr_t base = reinterpret_cast<uintptr_t>(meta->base);
+        uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        if (p < base) {
+            return status::invalid_pointer;
+        }
+        uintptr_t off = p - base;
+        if (meta->region_size == 0 || off % meta->region_size != 0) {
+            return status::invalid_pointer;
+        }
+        if (off / meta->region_size >= meta->nregions) {
+            return status::invalid_pointer;
+        }
+        out.type = span_ref::kind::slab;
+        out.slab = meta;
+        out.class_index = meta->class_index;
+        return status::ok;
     }
-    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    uintptr_t base = reinterpret_cast<uintptr_t>(meta->base);
-    if (p < base) {
-        return status::invalid_pointer;
+    if (magic == KEMALLOC_EXTENT_MAGIC) {
+        auto* meta = static_cast<extent_meta_t*>(raw);
+        if (meta->base != ptr) {
+            return status::invalid_pointer;  // extent 只接受起点
+        }
+        out.type = span_ref::kind::extent;
+        out.ext = meta;
+        return status::ok;
     }
-    uintptr_t off = p - base;
-    if (meta->region_size == 0 || off % meta->region_size != 0) {
-        return status::invalid_pointer;
+    return status::invalid_pointer;
+}
+
+status check_common(size_t bytes) {
+    if (!g_enabled) {
+        return status::not_enabled;
     }
-    uint32_t index = static_cast<uint32_t>(off / meta->region_size);
-    if (index >= meta->nregions) {
-        return status::invalid_pointer;
+    if (bytes > g_max) {
+        return status::size_too_large;
     }
-    *out_meta = meta;
-    *out_index = index;
+    if (bytes > EXTENT_MAX_BYTES) {
+        return status::size_too_large;
+    }
     return status::ok;
+}
+
+void flush_bin(cache::cpu_cache_t* c, uint32_t ci) {
+    cache::bin_t& b = c->bins[ci];
+    if (b.count == 0) {
+        return;
+    }
+    bins::give_many(ci, b.stack, b.count);
+    b.count = 0;
+    cache::record_free_miss();
 }
 
 }  // namespace
@@ -95,82 +131,104 @@ void set_small_max(uint32_t bytes) { g_small_max = bytes; }
 uint32_t small_max() { return g_small_max; }
 void set_max(uint32_t bytes) { g_max = bytes; }
 uint32_t max_allocation() { return g_max; }
+void set_max_cpus(uint32_t cpus) { g_max_cpus = cpus; }
+uint32_t max_cpus() { return g_max_cpus; }
 
 status enable() {
     if (g_enabled) {
         return status::already_enabled;
     }
-    if (g_small_max > g_max) {
+    if (g_small_max > g_max || g_small_max < 8) {
         return status::invalid_config;
     }
     status s = sc::build(g_small_max);
     if (s != status::ok) {
         return s;
     }
-    if (!g_lock_ready) {
-        os::lock_init(g_lock);
-        g_lock_ready = true;
+    s = meta_pool::init();
+    if (s != status::ok) {
+        return s;
     }
-    __builtin_memset(g_bins, 0, sizeof(g_bins));
+    s = pagemap::init();
+    if (s != status::ok) {
+        return s;
+    }
+    s = bins::init();
+    if (s != status::ok) {
+        return s;
+    }
+    s = extent::init();
+    if (s != status::ok) {
+        return s;
+    }
+    s = cache::init(g_max_cpus);
+    if (s != status::ok) {
+        return s;
+    }
     g_enabled = true;
     return status::ok;
 }
 
 bool is_enabled() { return g_enabled; }
 
-// Phase 2 占位：per-CPU cache 尚未实现，enable() 之后慢路径即可用。
-// 返回 ok 表示「本 CPU 可以继续分配」，不改变任何状态。
 status per_cpu_init(uint32_t cpu) {
-    (void)cpu;
-    return g_enabled ? status::ok : status::not_enabled;
-}
-
-status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
-    if (out == nullptr) {
-        return status::invalid_argument;
-    }
-    if (bytes == 0) {
-        return status::invalid_argument;
-    }
     if (!g_enabled) {
         return status::not_enabled;
     }
-    if (bytes > g_max) {
-        return status::size_too_large;
+    if (cpu >= g_max_cpus) {
+        return status::invalid_argument;
+    }
+    cache::cpu_cache_t* c = cache::install(cpu);
+    return c != nullptr ? status::ok : status::out_of_memory;
+}
+
+status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
+    if (out == nullptr || bytes == 0) {
+        return status::invalid_argument;
+    }
+    status s = check_common(bytes);
+    if (s != status::ok) {
+        return s;
     }
     if (bytes > g_small_max) {
-        return status::unsupported;  // Phase 3 extent 路径
+        if (flags.align_log2 > 12) {
+            return status::invalid_argument;
+        }
+        void* p = extent::alloc(bytes, flags.align_log2);
+        if (p == nullptr) {
+            return status::out_of_memory;
+        }
+        *out = p;
+        return status::ok;
     }
     int ci = sc::lookup(bytes, flags.align_log2);
     if (ci < 0) {
         return status::invalid_argument;
     }
-
-    for (;;) {
-        {
-            irq_lock_guard g(g_lock);
-            for (slab_meta_t* m = g_bins[ci]; m != nullptr; m = m->next) {
-                if (m->free_count == 0) {
-                    continue;
-                }
-                void* p = slab_take(m);
-                if (p != nullptr) {
-                    *out = p;
-                    return status::ok;
-                }
-            }
+    uint32_t cpu = os::cpu_id();
+    cache::cpu_cache_t* c = cache::get(cpu);
+    if (c != nullptr) {
+        if (cache::try_pop(c, static_cast<uint32_t>(ci), out)) {
+            cache::record_alloc_hit();
+            return status::ok;
         }
-        // 锁外分配新 slab，再回锁挂链；本轮循环会重新扫描。
-        slab_meta_t* fresh = slab_new(static_cast<uint32_t>(ci));
-        if (fresh == nullptr) {
+        cache::record_alloc_miss();
+        uint32_t got = bins::take_batch(static_cast<uint32_t>(ci), c->bins[ci].stack,
+                                        cache::BIN_CAP);
+        if (got == 0) {
             return status::out_of_memory;
         }
-        {
-            irq_lock_guard g(g_lock);
-            fresh->next = g_bins[ci];
-            g_bins[ci] = fresh;
-        }
+        c->bins[ci].count = got;
+        --c->bins[ci].count;
+        *out = c->bins[ci].stack[c->bins[ci].count];
+        return status::ok;
     }
+    void* p = nullptr;
+    if (bins::take_batch(static_cast<uint32_t>(ci), &p, 1) != 1) {
+        return status::out_of_memory;
+    }
+    *out = p;
+    return status::ok;
 }
 
 void* alloc(size_t bytes, const alloc_flags& flags) {
@@ -186,14 +244,31 @@ status free(void* ptr) {
     if (!g_enabled) {
         return status::not_enabled;
     }
-    slab_meta_t* meta = nullptr;
-    uint32_t index = 0;
-    status s = locate(ptr, &meta, &index);
+    span_ref span{};
+    status s = locate_span(ptr, span);
     if (s != status::ok) {
         return s;
     }
-    irq_lock_guard g(g_lock);
-    switch (slab_give(meta, ptr)) {
+    if (span.type == span_ref::kind::extent) {
+        if (!extent::free(ptr)) {
+            return status::double_free;
+        }
+        return status::ok;
+    }
+    uint32_t cpu = os::cpu_id();
+    cache::cpu_cache_t* c = cache::get(cpu);
+    if (c != nullptr) {
+        uint32_t ci = span.class_index;
+        if (cache::contains(c, ci, ptr)) {
+            return status::double_free;
+        }
+        if (cache::try_push(c, ci, ptr)) {
+            cache::record_free_hit();
+            return status::ok;
+        }
+        flush_bin(c, ci);
+    }
+    switch (bins::give_one(span.class_index, ptr)) {
         case slab_give_result::ok:
             return status::ok;
         case slab_give_result::double_free:
@@ -203,6 +278,25 @@ status free(void* ptr) {
     }
     return status::internal_error;
 }
+
+namespace {
+bool slab_live(uint32_t ci, void* ptr) {
+    uint32_t cpu = os::cpu_id();
+    cache::cpu_cache_t* c = cache::get(cpu);
+    if (cache::contains(c, ci, ptr)) {
+        return false;
+    }
+    return bins::region_allocated(ci, ptr);
+}
+
+bool extent_live(void* ptr) {
+    void* raw = pagemap::lookup(ptr);
+    if (!extent::is_extent(raw)) {
+        return false;
+    }
+    return extent::is_live(ptr);
+}
+}  // namespace
 
 status realloc_impl(void* ptr, size_t bytes, const alloc_flags& flags, void** out) {
     if (out == nullptr) {
@@ -218,42 +312,56 @@ status realloc_impl(void* ptr, size_t bytes, const alloc_flags& flags, void** ou
         }
         return s;
     }
-    if (!g_enabled) {
-        return status::not_enabled;
-    }
-    if (bytes > g_max) {
-        return status::size_too_large;
-    }
-    if (bytes > g_small_max) {
-        return status::unsupported;
-    }
-    int new_ci = sc::lookup(bytes, flags.align_log2);
-    if (new_ci < 0) {
-        return status::invalid_argument;
-    }
-    slab_meta_t* old_meta = nullptr;
-    uint32_t old_index = 0;
-    status s = locate(ptr, &old_meta, &old_index);
+    status s = check_common(bytes);
     if (s != status::ok) {
         return s;
     }
-    if (static_cast<int>(old_meta->class_index) == new_ci) {
-        *out = ptr;  // 同一档：原地扩缩
-        return status::ok;
+    span_ref span{};
+    s = locate_span(ptr, span);
+    if (s != status::ok) {
+        return s;
     }
+    if (span.type == span_ref::kind::slab) {
+        if (!slab_live(span.class_index, ptr)) {
+            return status::double_free;
+        }
+        if (bytes <= g_small_max) {
+            int nci = sc::lookup(bytes, flags.align_log2);
+            if (nci < 0) {
+                return status::invalid_argument;
+            }
+            if (static_cast<uint32_t>(nci) == span.class_index) {
+                *out = ptr;  // 同档原地扩缩
+                return status::ok;
+            }
+        }
+    } else {
+        if (!extent_live(ptr)) {
+            return status::double_free;
+        }
+        if (bytes > g_small_max) {
+            uint32_t old_pages = span.ext->pages;
+            uint32_t need_pages = static_cast<uint32_t>((bytes + 4095) / 4096);
+            if (need_pages <= old_pages && flags.align_log2 <= 12) {
+                *out = ptr;  // 现有 extent 足够大，原地保留
+                return status::ok;
+            }
+        }
+    }
+
+    size_t old_size = (span.type == span_ref::kind::slab)
+                          ? span.slab->region_size
+                          : static_cast<size_t>(span.ext->pages) * 4096;
     void* np = nullptr;
     s = alloc_impl(bytes, flags, &np);
     if (s != status::ok) {
         return s;
     }
-    size_t copy = old_meta->region_size;
-    if (copy > bytes) {
-        copy = bytes;
-    }
+    size_t copy = old_size < bytes ? old_size : bytes;
     __builtin_memcpy(np, ptr, copy);
     s = free(ptr);
     if (s != status::ok) {
-        (void)free(np);  // 回滚，不泄漏新块
+        (void)free(np);
         return s;
     }
     *out = np;
@@ -270,40 +378,54 @@ status validate() {
     if (!g_enabled) {
         return status::not_enabled;
     }
-    irq_lock_guard g(g_lock);
-    for (uint32_t ci = 0; ci < sc::class_count(); ++ci) {
-        uint32_t hops = 0;
-        for (slab_meta_t* m = g_bins[ci]; m != nullptr; m = m->next) {
-            if (++hops > 1000000u) {
-                return status::internal_error;  // 链表成环
-            }
-            if (!slab_valid(m) || m->class_index != ci) {
-                return status::internal_error;
-            }
-        }
+    status s = bins::validate();
+    if (s != status::ok) {
+        return s;
     }
-    return status::ok;
+    return extent::validate();
 }
 
-status debug_stats(uint32_t* out_slabs, uint32_t* out_allocated) {
-    if (out_slabs == nullptr || out_allocated == nullptr) {
+status debug_snapshot(snapshot_t* out) {
+    if (out == nullptr) {
         return status::invalid_argument;
     }
     if (!g_enabled) {
         return status::not_enabled;
     }
-    irq_lock_guard g(g_lock);
-    uint32_t slabs = 0;
-    uint32_t allocated = 0;
-    for (uint32_t ci = 0; ci < sc::class_count(); ++ci) {
-        for (slab_meta_t* m = g_bins[ci]; m != nullptr; m = m->next) {
-            ++slabs;
-            allocated += slab_allocated(m);
+    out->slab_count = bins::slab_count();
+    out->slab_allocated = bins::allocated_regions();
+    extent::stats_t es = extent::stats();
+    out->extent_live = es.live_count;
+    out->extent_free = es.free_count;
+    out->extent_live_pages = es.live_pages;
+    out->extent_free_pages = es.free_pages;
+    meta_pool::stats_t ms = meta_pool::stats();
+    out->meta_slots_used = ms.in_use;
+    pagemap::stats_t ps = pagemap::stats();
+    out->pagemap_capacity = ps.capacity;
+    out->pagemap_used = ps.used;
+    return status::ok;
+}
+
+status debug_drain_caches() {
+    if (!g_enabled) {
+        return status::not_enabled;
+    }
+    for (uint32_t cpu = 0; cpu < g_max_cpus; ++cpu) {
+        cache::cpu_cache_t* c = cache::get(cpu);
+        if (c == nullptr) {
+            continue;
+        }
+        for (uint32_t ci = 0; ci < c->nclasses; ++ci) {
+            flush_bin(c, ci);
         }
     }
-    *out_slabs = slabs;
-    *out_allocated = allocated;
     return status::ok;
+}
+
+cache_stats_t debug_cache_stats() {
+    cache::stats_t s = cache::stats();
+    return cache_stats_t{s.alloc_hit, s.alloc_miss, s.free_hit, s.free_miss};
 }
 
 }  // namespace kemalloc

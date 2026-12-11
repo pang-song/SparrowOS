@@ -35,20 +35,11 @@ void lock_acquire(lock_t& lock);
 void lock_release(lock_t& lock);
 bool lock_try_acquire(lock_t& lock);
 
-// 一段由移植层拥有的连续物理页块（可能被对齐放大）。
-struct page_block {
-    void* base;
-    size_t bytes;
-};
-
 // 分配 `bytes` 字节、至少 `align_log2` 对齐的页块；失败返回 nullptr。
 // 成功返回的块必须原样传给 free_pages(base, bytes)。
+// 地址 -> slab/extent 的映射由核心 pagemap 维护，移植层不再做地址登记。
 void* alloc_pages(size_t bytes, uint8_t align_log2);
 void free_pages(void* base, size_t bytes);
-
-// 反查 `ptr` 所在的页块。核心用它把任意地址映射回 slab 基址与其长度。
-// 不属于任何由本移植层分配的页块时返回 false，并保持 out 不变。
-bool locate_pages(void* ptr, page_block& out);
 
 // 单调时钟（微秒）。Phase 1 未使用，预留给 sweeper/老化。
 uint64_t now_us();
@@ -56,9 +47,12 @@ uint64_t now_us();
 // 当前执行流的 cpu id。宿主侧是线程固定 slot（见 wbs §1.2）。
 uint32_t cpu_id();
 
-// 关中断并返回旧状态令牌；irq_restore 还原。宿主为 no-op。
+// 关中断并返回旧状态令牌；irq_restore 还原。宿主用线程本地假 IF 模拟
+// （只为单测可观测嵌套语义；不真正屏蔽信号，约定测试不发信号）。
 uint64_t irq_save();
 void irq_restore(uint64_t token);
+// 当前执行流的「关中断」状态（诊断/单测用）。
+bool irq_disabled();
 
 // 不可恢复错误：内核 panic_v2，宿主打印后 abort。
 [[noreturn]] void fatal(const char* msg);

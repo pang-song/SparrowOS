@@ -2,6 +2,8 @@
 
 #include "memory/kemalloc/slab.h"
 
+#include "memory/kemalloc/meta_pool.h"
+#include "memory/kemalloc/pagemap.h"
 #include "memory/kemalloc/port.h"
 
 namespace kemalloc {
@@ -26,13 +28,21 @@ slab_meta_t* slab_new(uint32_t class_index) {
         return nullptr;
     }
     const sc::class_info& ci = sc::info(class_index);
-    void* base = os::alloc_pages(ci.slab_total_bytes, static_cast<uint8_t>(ci.slab_align_log2));
+    void* base = os::alloc_pages(ci.slab_data_bytes, static_cast<uint8_t>(ci.slab_align_log2));
     if (base == nullptr) {
         return nullptr;
     }
-    // 尾元数据页：数据区之后紧邻的一页。
-    auto* meta = reinterpret_cast<slab_meta_t*>(
-        static_cast<unsigned char*>(base) + ci.slab_data_pages * PAGE_SIZE);
+    void* slot = meta_pool::alloc_slot();
+    if (slot == nullptr) {
+        os::free_pages(base, ci.slab_data_bytes);
+        return nullptr;
+    }
+    if (!pagemap::insert_range(base, ci.slab_data_bytes, slot)) {
+        meta_pool::free_slot(slot);
+        os::free_pages(base, ci.slab_data_bytes);
+        return nullptr;
+    }
+    auto* meta = static_cast<slab_meta_t*>(slot);
     __builtin_memset(meta, 0, sizeof(*meta));
     meta->magic = KEMALLOC_SLAB_MAGIC;
     meta->base = base;
@@ -43,6 +53,18 @@ slab_meta_t* slab_new(uint32_t class_index) {
     meta->data_pages = ci.slab_data_pages;
     meta->next = nullptr;
     return meta;
+}
+
+void slab_destroy(slab_meta_t* meta) {
+    if (meta == nullptr) {
+        return;
+    }
+    const sc::class_info& ci = sc::info(meta->class_index);
+    void* base = meta->base;
+    pagemap::remove_range(base, ci.slab_data_bytes);
+    os::free_pages(base, ci.slab_data_bytes);
+    meta->magic = 0;
+    meta_pool::free_slot(meta);
 }
 
 void* slab_take(slab_meta_t* meta) {
@@ -66,17 +88,27 @@ void* slab_take(slab_meta_t* meta) {
     return nullptr;
 }
 
+namespace {
+uint32_t region_index(const slab_meta_t* meta, void* region) {
+    uintptr_t off = reinterpret_cast<uintptr_t>(region) -
+                    reinterpret_cast<uintptr_t>(meta->base);
+    if (meta->region_size == 0 || off % meta->region_size != 0) {
+        return UINT32_MAX;
+    }
+    uint32_t index = static_cast<uint32_t>(off / meta->region_size);
+    if (index >= meta->nregions) {
+        return UINT32_MAX;
+    }
+    return index;
+}
+}  // namespace
+
 slab_give_result slab_give(slab_meta_t* meta, void* region) {
     if (meta == nullptr || region == nullptr || meta->magic != KEMALLOC_SLAB_MAGIC) {
         return slab_give_result::invalid_pointer;
     }
-    uintptr_t off = reinterpret_cast<uintptr_t>(region) -
-                    reinterpret_cast<uintptr_t>(meta->base);
-    if (meta->region_size == 0 || off % meta->region_size != 0) {
-        return slab_give_result::invalid_pointer;
-    }
-    uint32_t index = static_cast<uint32_t>(off / meta->region_size);
-    if (index >= meta->nregions) {
+    uint32_t index = region_index(meta, region);
+    if (index == UINT32_MAX) {
         return slab_give_result::invalid_pointer;
     }
     uint32_t w = index / 64;
@@ -93,6 +125,17 @@ uint32_t slab_allocated(const slab_meta_t* meta) {
     return meta->nregions - meta->free_count;
 }
 
+bool slab_region_allocated(const slab_meta_t* meta, void* region) {
+    if (meta == nullptr || region == nullptr || meta->magic != KEMALLOC_SLAB_MAGIC) {
+        return false;
+    }
+    uint32_t index = region_index(meta, region);
+    if (index == UINT32_MAX) {
+        return false;
+    }
+    return (meta->bitmap[index / 64] & (1ULL << (index % 64))) != 0;
+}
+
 bool slab_valid(const slab_meta_t* meta) {
     if (meta == nullptr || meta->magic != KEMALLOC_SLAB_MAGIC) {
         return false;
@@ -106,6 +149,9 @@ bool slab_valid(const slab_meta_t* meta) {
         return false;
     }
     if (meta->free_count > meta->nregions) {
+        return false;
+    }
+    if (pagemap::lookup(meta->base) != meta) {
         return false;
     }
     return popcount_free(meta) == meta->free_count;

@@ -141,9 +141,9 @@ status build(uint32_t small_max_bytes) {
         class_info& ci = g_info[i];
         ci.region_size = raw[i].size;
         ci.slab_data_pages = slab_pages_recompute(raw[i].size);
-        ci.nregions = (ci.slab_data_pages * PAGE_SIZE) / ci.region_size;
-        ci.slab_total_bytes = (ci.slab_data_pages + 1) * PAGE_SIZE;
-        ci.slab_align_log2 = lg_ceil_u32(ci.slab_data_pages + 1);
+        ci.slab_data_bytes = ci.slab_data_pages * PAGE_SIZE;
+        ci.nregions = ci.slab_data_bytes / ci.region_size;
+        ci.slab_align_log2 = lg_ceil_u32(ci.slab_data_pages);
     }
 
     // size -> class 查表：0 表示非法，其余存 class_index + 1（uint16 便于 0 哨兵）。
@@ -162,7 +162,7 @@ status build(uint32_t small_max_bytes) {
         if (i > 0 && g_info[i - 1].region_size >= c.region_size) {
             return status::internal_error;  // 必须严格递增
         }
-        if (c.region_size == 0 || c.region_size > PAGE_SIZE) {
+        if (c.region_size == 0) {
             return status::internal_error;
         }
         if (c.region_size % (1u << LG_TINY_MIN) != 0) {
@@ -175,11 +175,8 @@ status build(uint32_t small_max_bytes) {
         if (c.nregions == 0 || c.nregions > KEMALLOC_MAX_REGIONS) {
             return status::internal_error;
         }
-        if (c.slab_total_bytes != (c.slab_data_pages + 1) * PAGE_SIZE) {
+        if (c.slab_data_bytes != c.slab_data_pages * PAGE_SIZE) {
             return status::internal_error;
-        }
-        if (c.slab_align_log2 > 12) {
-            return status::internal_error;  // 本阶段页数 <= 8，不会超过 4K 对齐
         }
     }
     // 查表自洽：class(s) 是最小可容纳 s 的类。
