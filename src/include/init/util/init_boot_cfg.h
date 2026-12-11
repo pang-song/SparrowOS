@@ -40,3 +40,9 @@ extern uint32_t g_init_boot_cfg_size;
  * @return 实际生效的键数；0 = 无文件 / 损坏 / 丢弃 / 没有 init 关心的键。
  */
 uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va);
+
+// ── 去中心化只读视图（段②；见 Docs/boot_cfg_decentralize_draft.md）──
+// init_boot_cfg_load() 内构造并发布的已校验 blob_praser；未提供 / 越界 /
+// 尚未加载时返回 nullptr。构造后只读，多核并发安全（init 实际单线程）。
+class blob_praser;
+const blob_praser* init_boot_cfg_view();

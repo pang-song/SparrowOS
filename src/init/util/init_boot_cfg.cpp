@@ -20,13 +20,15 @@
 #include "init/util/init_boot_cfg.h"
 
 #include "abi/boot_cfg_blob.h"
-#include "boot_blob_praser.hpp"                 // prase_status（超大文件时记账）
+#include "boot_blob_praser.hpp"                 // prase_status / blob_praser（只读视图）
 #include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
 #include "init/kernel_mmu.h"                    // init 世界的 PHYACC_VA
 #include "init/page_allocator_v2.h"             // free_ram_explore / pages_set
 #include "init/util/printk.h"
 #include "util/OS_utils.h"                      // memmove / ksetmem_8 / align_up
+
+#include <new>                                  // placement new
 
 boot_cfg_t g_init_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
 uint64_t   g_init_boot_cfg_pa = 0;               // 解包区物理基址（0 = 未提供）
@@ -36,7 +38,17 @@ namespace {
 
 boot_cfg_stat  g_cfg_stat;
 
+// 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
+// 构造在单线程解包点、发布在构造之后——见 boot_blob_praser.hpp 并发契约。
+alignas(blob_praser) uint8_t g_cfg_store[sizeof(blob_praser)];
+const blob_praser*          g_cfg_view = nullptr;
+
 }  // namespace
+
+const blob_praser* init_boot_cfg_view()
+{
+    return g_cfg_view;
+}
 
 uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
 {
@@ -92,6 +104,18 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
     init_printk("boot.cfg: unpack pa=0x%lx size=%lu pages=%lu",
                 (unsigned long)frame, (unsigned long)cfg_sz,
                 (unsigned long)npg);
+
+    // 段②：构造常驻只读视图，供后续去中心化消费点现场查询。
+    // 构造落在这个单线程解包点，构造期「整文件趟雷 #PF」就在这里发生。
+    // 先做 file_bytes 越界检查，避免构造期越界读。
+    if (g_cfg_view == nullptr) {
+        const auto* hdr = reinterpret_cast<const boot_cfg_blob_header*>(dst);
+        if (hdr->file_bytes >= sizeof(boot_cfg_blob_header) &&
+            hdr->file_bytes <= g_init_boot_cfg_size) {
+            int rc = 0;
+            g_cfg_view = new (g_cfg_store) blob_praser(hdr, &rc);
+        }
+    }
 
     // 解析 + 按 schema 落地：与 kernel / panic 共用同一份实现。
     // 解析源就是解包区，不是 initramfs 原地。

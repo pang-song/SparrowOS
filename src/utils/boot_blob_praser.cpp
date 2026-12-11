@@ -280,6 +280,24 @@ const char* blob_praser::find_by_key(const char* key) const
     return nullptr;
 }
 
+bool blob_praser::find(const char* key, const char** value,
+                       uint32_t* value_len) const
+{
+    const char* const v = find_by_key(key);
+    if (v == nullptr) return false;
+
+    // 构造期已保证每条记录的 value 以 '\n' 结束；这里仍按 file_bytes 有界，
+    // 不依赖那个不变量之外的东西（防御性，且不读入非本记录字节）。
+    const char* const limit = reinterpret_cast<const char*>(file) + file_bytes;
+    const char* p = v;
+    while (p < limit && *p != '\n') ++p;
+    if (p >= limit) return false;
+
+    if (value != nullptr) *value = v;
+    if (value_len != nullptr) *value_len = static_cast<uint32_t>(p - v);
+    return true;
+}
+
 bool blob_praser::get_int(const blob_praser& self, const char* key, int* out)
 {
     if (!out) return false;

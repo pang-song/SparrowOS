@@ -168,6 +168,7 @@ add_executable(kernel.elf
     src/utils/printk.cpp
     src/utils/boot_cfg.cpp
     $<TARGET_OBJECTS:boot_cfg_core_module>
+    $<TARGET_OBJECTS:boot_cfg_view_module>
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
     src/utils/vprintkv2.cpp

@@ -47,3 +47,18 @@ target_include_directories(boot_cfg_core_module PRIVATE
 )
 
 target_link_libraries(boot_cfg_core_module PRIVATE freestanding_module_flags)
+
+# ── 去中心化旋钮访问助手（init / kernel / panic 三端同一批 .o）──
+# 只依赖 blob_praser 的只读查询（find / get_int），不碰 schema / boot_cfg_t。
+# 与 boot_cfg_core_module 分家：段④删 schema 链路时，本模块原样保留。
+set(boot_cfg_view_SOURCE
+    ${CMAKE_CURRENT_SOURCE_DIR}/boot_cfg_view.cpp
+)
+
+add_library(boot_cfg_view_module OBJECT ${boot_cfg_view_SOURCE})
+
+target_include_directories(boot_cfg_view_module PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/include
+)
+
+target_link_libraries(boot_cfg_view_module PRIVATE freestanding_module_flags)

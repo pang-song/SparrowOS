@@ -266,6 +266,13 @@ uint32_t boot_cfg_apply_blob(const uint8_t* blob, uint32_t size,
                              uint8_t owner_mask,
                              boot_cfg_t* out, boot_cfg_stat* stat);
 
+// ── 去中心化只读视图（段②引入；见 Docs/boot_cfg_decentralize_draft.md）──
+// 已校验的 blob_praser 实例在 boot_cfg_load() 内构造并发布；未提供 / 损坏 /
+// 越界时返回 nullptr（消费点各自回编译期默认）。构造后只读，多核并发安全。
+// 消费点用 boot/boot_cfg_view.h 的 knob_bool / knob_int / knob_token 取值。
+class blob_praser;
+const blob_praser* boot_cfg_view();
+
 extern boot_cfg_t     g_boot_cfg;
 extern boot_cfg_stat  g_boot_cfg_stat;
 

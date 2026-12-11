@@ -87,6 +87,13 @@ public:
     /// 对全体读者的数据竞争，因此不提供非 const 重载（R1，旧重载零使用者）。
     const char* find_by_key(const char* key) const;
 
+    /// 二分查找 key，返回 value 切片（首字节 + 长度；不含结尾 '\n'）。
+    /// 这是去中心化消费点的主入口：拿切片后由调用方自己解释类型 / 默认值 /
+    /// 范围。长度按 file_bytes 有界扫描，不依赖 NUL（blob 里的 value 不以
+    /// NUL 结束）。成功时写 value / value_len（各自可为 nullptr）；
+    /// 未找到 / 校验失败返回 false，输出参数不动。
+    bool find(const char* key, const char** value, uint32_t* value_len) const;
+
     /// 记录总数（构造校验失败时为 0）。
     uint32_t count() const;
 

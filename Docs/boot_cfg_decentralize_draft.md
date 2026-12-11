@@ -227,3 +227,20 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
 
 待填。
 
+### 段②（2026-12-11）
+
+- 新增 `blob_praser::find(key, &value, &len)`：有界返回 value 切片（不含 `'\n'`），
+  不依赖 NUL，是去中心化消费点的主入口。
+- 新增 `boot/boot_cfg_view.h` + `boot_cfg_view.cpp`（`boot_cfg_view_module`，
+  三端同链）：`knob_bool / knob_int(cfg,key,lo,hi,&out) / knob_token`。
+  失败一律返回 false 且不写 `*out`——默认值仍归消费点。
+- 三端各挂一份已校验只读视图（`.bss` + placement new，构造点 = 各自 load 入口）：
+  - kernel `boot_cfg_view()`（`src/utils/boot_cfg.cpp`）
+  - init `init_boot_cfg_view()`（`src/init/util/init_boot_cfg.cpp`）
+  - panic `panic_boot_cfg_view()`（`src/panic/panic_boot_cfg.cpp`）
+- 旧路径照跑：三端仍调 `boot_cfg_apply_blob()`（段②临时双解析，段④拆除）。
+  先做 `file_bytes` 越界检查再构造，避免构造期趟雷越界。
+- 验证：`cmake --build build-gcc` 零错误（`kernel.elf` / `init.elf` / `panic.elf`
+  全链成功）；`scripts/build_image.sh` 成功；TCG `RESULT=KSHELL REASON=MATCH`。
+
+

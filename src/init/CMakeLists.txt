@@ -98,6 +98,7 @@ add_executable(init.elf
     $<TARGET_OBJECTS:boot_mm_module>     # 堆 + 页表算法
     $<TARGET_OBJECTS:boot_util_module>   # CMOS/UUID/CRC32/fullmemdump/vm_interval/vprintkv2
     $<TARGET_OBJECTS:boot_cfg_core_module> # /boot.cfg 解析/落地（三端同一批 .o）
+    $<TARGET_OBJECTS:boot_cfg_view_module> # 去中心化旋钮访问助手（knob_*）
     $<TARGET_OBJECTS:serial_module>      # 三端共用轮询串口
 
     # ── init 私有子系统 ──

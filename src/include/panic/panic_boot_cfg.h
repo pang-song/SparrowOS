@@ -28,6 +28,12 @@ extern boot_cfg_t g_panic_boot_cfg;
  */
 uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase);
 
+// ── 去中心化只读视图（段②；见 Docs/boot_cfg_decentralize_draft.md）──
+// panic_boot_cfg_load() 内构造并发布的已校验 blob_praser；未提供 / 窗口不可用 /
+// 越界时返回 nullptr。构造后只读；panic.elf 是 BSP 独舞，多核并发本就不存在。
+class blob_praser;
+const blob_praser* panic_boot_cfg_view();
+
 /// 最近一次 load 的统计（未 load 时为零值 + status=empty）。
 const boot_cfg_stat* panic_boot_cfg_stat();
 

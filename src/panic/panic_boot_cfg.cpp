@@ -13,7 +13,10 @@
 #include "panic/panic_boot_cfg.h"
 
 #include "abi/boot_cfg_blob.h"   // BOOT_CFG_BLOB_MAX_BYTES
+#include "boot_blob_praser.hpp"  // blob_praser（去中心化只读视图）
 #include "util/uuid.h"
+
+#include <new>                   // placement new
 
 boot_cfg_t g_panic_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
 
@@ -21,7 +24,17 @@ namespace {
 
 boot_cfg_stat g_stat;
 
+// 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
+// 构造在单线程 boot 点、发布在构造之后——见 boot_blob_praser.hpp 并发契约。
+alignas(blob_praser) uint8_t g_cfg_store[sizeof(blob_praser)];
+const blob_praser*          g_cfg_view = nullptr;
+
 }  // namespace
+
+const blob_praser* panic_boot_cfg_view()
+{
+    return g_cfg_view;
+}
 
 uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
 {
@@ -45,9 +58,21 @@ uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
     const uint64_t end = pa + sz;
     if (end < pa || !win.paddr_belong(end - 1)) return 0;
 
+    const uint8_t* const blob = reinterpret_cast<const uint8_t*>(vbase + pa);
+
+    // 段②：构造常驻只读视图（构造在这个单线程 boot 点，趟雷 #PF 落在这里）。
+    // 先做 file_bytes 越界检查，避免构造期越界读。
+    if (g_cfg_view == nullptr) {
+        const auto* hdr = reinterpret_cast<const boot_cfg_blob_header*>(blob);
+        if (hdr->file_bytes >= sizeof(boot_cfg_blob_header) &&
+            hdr->file_bytes <= sz) {
+            int rc = 0;
+            g_cfg_view = new (g_cfg_store) blob_praser(hdr, &rc);
+        }
+    }
+
     return boot_cfg_apply_blob(
-        reinterpret_cast<const uint8_t*>(vbase + pa), sz,
-        BOOT_CFG_OWNER_PANIC, &g_panic_boot_cfg, &g_stat);
+        blob, sz, BOOT_CFG_OWNER_PANIC, &g_panic_boot_cfg, &g_stat);
 }
 
 const boot_cfg_stat* panic_boot_cfg_stat()
