@@ -41,8 +41,15 @@ bool lock_try_acquire(lock_t& lock);
 void* alloc_pages(size_t bytes, uint8_t align_log2);
 void free_pages(void* base, size_t bytes);
 
-// 单调时钟（微秒）。Phase 1 未使用，预留给 sweeper/老化。
+// 单调时钟（微秒）。
 uint64_t now_us();
+
+// 线程与睡眠（sweeper 用）。
+//   宿主：pthread_create(detached) / nanosleep。
+//   内核：本阶段仅返回 false（M2 接 creat_kthread + kthread_sleep_hres）。
+using thread_fn = void (*)(void*);
+bool thread_start(thread_fn fn, void* arg, const char* name);
+void sleep_us(uint64_t us);
 
 // 当前执行流的 cpu id。宿主侧是线程固定 slot（见 wbs §1.2）。
 uint32_t cpu_id();

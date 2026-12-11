@@ -1,7 +1,8 @@
-// per-CPU cache_bin 实现。
+// per-CPU cache_bin 实现（含 sweeper 协调的短临界区锁）。
 
 #include "memory/kemalloc/cache.h"
 
+#include "memory/kemalloc/guard.h"
 #include "memory/kemalloc/port.h"
 
 namespace kemalloc {
@@ -63,6 +64,8 @@ cpu_cache_t* install(uint32_t cpu) {
     __builtin_memset(c, 0, sizeof(cpu_cache_t));
     c->cpu = cpu;
     c->nclasses = nclasses;
+    c->last_use_us = 0;
+    os::lock_init(c->lock);
     void** tail = reinterpret_cast<void**>(static_cast<unsigned char*>(block) + header);
     for (uint32_t i = 0; i < nclasses; ++i) {
         c->bins[i].count = 0;
@@ -71,7 +74,6 @@ cpu_cache_t* install(uint32_t cpu) {
     }
     cpu_cache_t* prev = __atomic_exchange_n(&g_caches[cpu], c, __ATOMIC_ACQ_REL);
     if (prev != nullptr) {
-        // 已有别的线程先挂上了：保留先挂的，释放本块。
         os::free_pages(c, pages * PAGE_SIZE);
         return prev;
     }
@@ -96,6 +98,7 @@ bool try_pop(cpu_cache_t* c, uint32_t ci, void** out) {
     if (c == nullptr || ci >= c->nclasses) {
         return false;
     }
+    os::irq_lock_guard g(c->lock);
     bin_t& b = c->bins[ci];
     if (b.count == 0) {
         return false;
@@ -109,30 +112,61 @@ bool try_push(cpu_cache_t* c, uint32_t ci, void* ptr) {
     if (c == nullptr || ci >= c->nclasses) {
         return false;
     }
+    os::irq_lock_guard g(c->lock);
     bin_t& b = c->bins[ci];
     if (b.count >= b.cap) {
         return false;
     }
     for (uint32_t i = 0; i < b.count; ++i) {
         if (b.stack[i] == ptr) {
-            return false;  // 重复指针：按 double-free 处理
+            return false;  // 同一 cache 内重复：按 double-free 处理
         }
     }
     b.stack[b.count++] = ptr;
     return true;
 }
 
-uint32_t count(const cpu_cache_t* c, uint32_t ci) {
+uint32_t fill_bin(cpu_cache_t* c, uint32_t ci, void** items, uint32_t n) {
+    if (c == nullptr || ci >= c->nclasses || items == nullptr) {
+        return 0;
+    }
+    os::irq_lock_guard g(c->lock);
+    bin_t& b = c->bins[ci];
+    uint32_t room = b.cap - b.count;
+    uint32_t k = n < room ? n : room;
+    for (uint32_t i = 0; i < k; ++i) {
+        b.stack[b.count++] = items[i];
+    }
+    return k;
+}
+
+uint32_t drain_bin(cpu_cache_t* c, uint32_t ci, void** out, uint32_t max) {
+    if (c == nullptr || ci >= c->nclasses || out == nullptr || max == 0) {
+        return 0;
+    }
+    os::irq_lock_guard g(c->lock);
+    bin_t& b = c->bins[ci];
+    uint32_t k = b.count < max ? b.count : max;
+    for (uint32_t i = 0; i < k; ++i) {
+        out[i] = b.stack[b.count - 1 - i];
+    }
+    b.count -= k;
+    return k;
+}
+
+uint32_t count(cpu_cache_t* c, uint32_t ci) {
     if (c == nullptr || ci >= c->nclasses) {
         return 0;
     }
+    os::irq_lock_guard g(c->lock);
     return c->bins[ci].count;
 }
 
-bool contains(const cpu_cache_t* c, uint32_t ci, void* ptr) {
+bool contains(cpu_cache_t* c, uint32_t ci, void* ptr) {
     if (c == nullptr || ci >= c->nclasses) {
         return false;
     }
+    os::irq_lock_guard g(c->lock);
     const bin_t& b = c->bins[ci];
     for (uint32_t i = 0; i < b.count; ++i) {
         if (b.stack[i] == ptr) {
@@ -140,6 +174,20 @@ bool contains(const cpu_cache_t* c, uint32_t ci, void* ptr) {
         }
     }
     return false;
+}
+
+void touch(cpu_cache_t* c) {
+    if (c == nullptr) {
+        return;
+    }
+    __atomic_store_n(&c->last_use_us, os::now_us(), __ATOMIC_RELAXED);
+}
+
+uint64_t last_use(cpu_cache_t* c) {
+    if (c == nullptr) {
+        return 0;
+    }
+    return __atomic_load_n(&c->last_use_us, __ATOMIC_RELAXED);
 }
 
 stats_t stats() {

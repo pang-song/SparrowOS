@@ -12,6 +12,7 @@ set(KEMALLOC_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/bins.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/extent.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cache.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/sweeper.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kemalloc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/port_kernel.cpp
 )

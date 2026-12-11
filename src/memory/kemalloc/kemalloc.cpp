@@ -22,6 +22,7 @@
 #include "memory/kemalloc/port.h"
 #include "memory/kemalloc/sc.h"
 #include "memory/kemalloc/slab.h"
+#include "memory/kemalloc/sweeper.h"
 
 namespace kemalloc {
 
@@ -30,7 +31,7 @@ namespace {
 constexpr uint32_t DEFAULT_SMALL_MAX = 4096;
 constexpr uint32_t DEFAULT_MAX = 4u * 1024u * 1024u;
 constexpr uint32_t DEFAULT_MAX_CPUS = 8;
-constexpr uint32_t EXTENT_MAX_BYTES = 4u * 1024u * 1024u;
+constexpr uint32_t EXTENT_MAX_BYTES = KEMALLOC_EXTENT_MAX_BYTES;
 
 uint32_t g_small_max = DEFAULT_SMALL_MAX;
 uint32_t g_max = DEFAULT_MAX;
@@ -129,7 +130,13 @@ const char* status_name(status s) {
 
 void set_small_max(uint32_t bytes) { g_small_max = bytes; }
 uint32_t small_max() { return g_small_max; }
-void set_max(uint32_t bytes) { g_max = bytes; }
+
+void set_max(uint32_t bytes) {
+    if (g_enabled) {
+        return;  // enable 后不重算表/分档
+    }
+    g_max = (bytes > EXTENT_MAX_BYTES) ? EXTENT_MAX_BYTES : bytes;
+}
 uint32_t max_allocation() { return g_max; }
 void set_max_cpus(uint32_t cpus) { g_max_cpus = cpus; }
 uint32_t max_cpus() { return g_max_cpus; }
@@ -196,6 +203,14 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
         }
         void* p = extent::alloc(bytes, flags.align_log2);
         if (p == nullptr) {
+            if (sweeper::retry_after_alloc_failure()) {
+                p = extent::alloc(bytes, flags.align_log2);
+                if (p == nullptr) {
+                    sweeper::record_alloc_fail_after_sweep();
+                }
+            }
+        }
+        if (p == nullptr) {
             return status::out_of_memory;
         }
         *out = p;
@@ -208,23 +223,37 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
     uint32_t cpu = os::cpu_id();
     cache::cpu_cache_t* c = cache::get(cpu);
     if (c != nullptr) {
+        cache::touch(c);
         if (cache::try_pop(c, static_cast<uint32_t>(ci), out)) {
             cache::record_alloc_hit();
             return status::ok;
         }
         cache::record_alloc_miss();
-        uint32_t got = bins::take_batch(static_cast<uint32_t>(ci), c->bins[ci].stack,
-                                        cache::BIN_CAP);
+        void* batch[cache::BIN_CAP];
+        uint32_t got = bins::take_batch(static_cast<uint32_t>(ci), batch, cache::BIN_CAP);
+        if (got == 0 && sweeper::retry_after_alloc_failure()) {
+            got = bins::take_batch(static_cast<uint32_t>(ci), batch, cache::BIN_CAP);
+            if (got == 0) {
+                sweeper::record_alloc_fail_after_sweep();
+            }
+        }
         if (got == 0) {
             return status::out_of_memory;
         }
-        c->bins[ci].count = got;
-        --c->bins[ci].count;
-        *out = c->bins[ci].stack[c->bins[ci].count];
+        // 最后一个直接交出，其余回填 cache（不能把交出的指针同时留在 cache）。
+        cache::fill_bin(c, static_cast<uint32_t>(ci), batch, got - 1);
+        *out = batch[got - 1];
         return status::ok;
     }
     void* p = nullptr;
-    if (bins::take_batch(static_cast<uint32_t>(ci), &p, 1) != 1) {
+    uint32_t got = bins::take_batch(static_cast<uint32_t>(ci), &p, 1);
+    if (got == 0 && sweeper::retry_after_alloc_failure()) {
+        got = bins::take_batch(static_cast<uint32_t>(ci), &p, 1);
+        if (got == 0) {
+            sweeper::record_alloc_fail_after_sweep();
+        }
+    }
+    if (got == 0) {
         return status::out_of_memory;
     }
     *out = p;
@@ -259,6 +288,7 @@ status free(void* ptr) {
     cache::cpu_cache_t* c = cache::get(cpu);
     if (c != nullptr) {
         uint32_t ci = span.class_index;
+        cache::touch(c);
         if (cache::contains(c, ci, ptr)) {
             return status::double_free;
         }
@@ -266,7 +296,16 @@ status free(void* ptr) {
             cache::record_free_hit();
             return status::ok;
         }
-        flush_bin(c, ci);
+        // 满：批量清空（owner flush）再压入。
+        void* batch[cache::BIN_CAP];
+        uint32_t n = cache::drain_bin(c, ci, batch, cache::BIN_CAP);
+        if (n != 0) {
+            bins::give_many(ci, batch, n);
+        }
+        cache::record_free_miss();
+        if (cache::try_push(c, ci, ptr)) {
+            return status::ok;
+        }
     }
     switch (bins::give_one(span.class_index, ptr)) {
         case slab_give_result::ok:

@@ -79,6 +79,17 @@ void free_pages(void* base, size_t bytes) {
 
 uint64_t now_us() { return ktime::get_microsecond_stamp(); }
 
+// TODO(M2/Phase 6): 接 creat_kthread；睡眠接 kthread_sleep_hres。
+// 本阶段只保证内核 flags 语法编译通过，不实际起线程。
+bool thread_start(thread_fn fn, void* arg, const char* name) {
+    (void)fn;
+    (void)arg;
+    (void)name;
+    return false;
+}
+
+void sleep_us(uint64_t us) { (void)us; }
+
 uint32_t cpu_id() { return fast_get_processor_id(); }
 
 uint64_t irq_save() { return irq_save_impl(); }

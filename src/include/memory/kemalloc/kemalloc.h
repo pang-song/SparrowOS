@@ -10,6 +10,10 @@
 //   * (SMALL_MAX, KEMALLOC_MAX]（默认 4 MiB）：页粒度 extent；
 //   * > KEMALLOC_MAX：size_too_large。
 //
+// M1 实现上限：extent 的 free-list 按 1024 页（= 4 MiB）定长分档，因此
+// set_max() 会被钳制到 KEMALLOC_EXTENT_MAX_BYTES；max_allocation() 返回
+// 钳制后的值，且 enable() 之后再改不生效（表与分档已生成）。
+//
 // 无每分配头：尺寸由 pagemap（地址 -> slab/extent 元数据）反查。
 // 错误用 kemalloc::status，内核 shim（M2）负责映射 KURD。
 
@@ -37,6 +41,13 @@ const char* status_name(status s);
 struct alloc_flags {
     uint8_t align_log2 = 3;
 };
+
+// extent 实现上限（与 extent.cpp 的 free-list 页数上限一致）。
+static constexpr uint32_t KEMALLOC_EXTENT_MAX_BYTES = 4u * 1024u * 1024u;
+
+// 跨 CPU double-free 检测口径：同一 per-CPU cache 内压栈时立即扫描检出；
+// 跨 CPU/线程释放要等到该 cache flush 回 bin 时由位图检出，**不保证即时**。
+// 测试不得依赖跨线程 double-free 的即时报错。
 
 // ── 边界参数（BSS，enable() 读取一次）─────────────────────────────────────
 void set_small_max(uint32_t bytes);
