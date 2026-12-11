@@ -276,8 +276,8 @@ tcache/cache_bin **无锁**（thread-local）。
 | 4 | **decay 平滑回收**（smoothstep + 几何 ticker） | 闲置堆无回收（evolution Phase 3 规划中） | ⚠️ **改造**：内核无 madvise，三态退化为「复用 / 归还 FPA」两态；优先水位线，时间 decay 后置 |
 | 5 | **emap/rtree 地址映射** | 现有 `find_hcb_by_address` 区间法 O(1) 已够用 | ⚠️ **简化**：slab 内按档位反推，见 3.3 |
 | 6 | **ehooks OS 边界** | FPA/页表接口已存在 | ✅ 采纳形态（薄接口） |
-| 7 | per-thread arena 绑定 | 已有每 CPU 16 个 HCB 槽位（按需 online） | ✅ 语义已在，形态待拍板 |
-| 8 | 无每分配头设计（edata 里存 szind） | 现有 8 B `data_meta` 承担 double-free/canary/realloc | ⚠️ **待拍板**（§5.1），第一阶段不动 |
+| 7 | per-thread arena 绑定 | 已有每 CPU 16 个 HCB 槽位（按需 online） | ✅ **采纳 jemalloc 式**：全局 bins + per-CPU 缓存，废弃槽位上限 |
+| 8 | 无每分配头设计（edata 里存 szind） | 现有 8 B `data_meta` 承担 double-free/canary/realloc | ✅ **采纳**：kemalloc **彻底删除 `data_meta`**，全面对齐 jemalloc（ptr 无前置头，尺寸由 slab/edata 元数据反查） |
 | 9 | background thread 驱动回收 | 已有 `kpool_sweeper` 整堆冷回收雏形 | ✅ **采纳（简化版）**：沿用单个全局 sweeper kthread 作重回收唯一执行者，alloc 路径只发压力信号（见 §4.7） |
 | 10 | prof/ctl/stats/conf/fork/san/zone | — | ❌ 全部剔除；stats 保留现有 `meminfo` 并扩 per-size-class 计数 |
 
@@ -323,8 +323,8 @@ tcache/cache_bin **无锁**（thread-local）。
         ├─ 小对象 (< 分界值)：slab + region bitmap（1 bit = 1 region）
         │     slab 由「堆/arena」供给；bin 锁 = 现 HCB 锁粒度演进
         └─ 大对象：extent 路径（页对齐，FPA 直取/缓存复用）
-              └─ kpool_os_hooks{alloc_pages, dalloc_pages, map, unmap}
-                    └─ FreePagesAllocator + KspacePageTable
+              └─ kpool_os_hooks{alloc_pages, dalloc_pages}
+                    └─ FreePagesAllocator（§4.8 下不碰页表）
 ```
 
 与现状的连续性：`kalloc/kfree/realloc/clear` 签名与 `KURD_t` 错误模型
@@ -337,22 +337,25 @@ tcache/cache_bin **无锁**（thread-local）。
 > 再上「快路径」，最后动「堆形态」（动锁与页表，风险最高）。
 
 **Phase 1 — size class 表 + slab 分档（替换小对象路径）**
-- 新增 `kpool_sc_config.h`（手写常量）+ `kpool_sc.cpp`（sc_boot 式
-  一次性计算 + 3 张查表 + 宏/循环一致性 assert，照 `sc.c:228` 模式）。
+- 在 `src/memory/kemalloc/` 下新增 sc TU + 配置头（落位见 §4.13）：
+  `sc_boot` 式一次性计算 + 3 张查表 + 宏/循环一致性 assert（照
+  `sc.c:228` 模式）。
 - HCB 内部按 size class 分 bin：每档一个 slab 池
   （LCM 页数算法照搬 `slab_size()`），slab 内 1 bit = 1 region 的
   bitmap（**复用现有 bitmap_set/clear/scan 词级扫描与
   `batch==64` 安全写法**）。
-- **第一阶段保留 8 B `data_meta`**：档位按 `payload+8` 归档，
-  double-free/canary/realloc/统计逻辑全部不动 → 测试基线可复用。
+- **不保留 `data_meta`（8 B 每分配头彻底删除，全面对齐 jemalloc）**：
+  size class 由 slab 头/侧表记录（地址落 slab + region 反推），ptr 不前置头。
+  连带扩大 Phase 1 范围：尺寸反查、canary、double-free 判据、realloc 原地
+  扩缩、统计全部改走 slab 元数据，**没有过渡期**。
 - 验收：`test_kpoolmemmgr` 全绿 + 新增 sc 表一致性测试 +
   **碎片率对比测试**（同负载跑 flat bitmap vs 分档，数据说话——
   HCB_v3 的教训）+ TCG。
 
 **Phase 2 — per-CPU cache_bin 快路径**
-- 引入 `cache_bin_t`（纯结构，无 TLS 依赖）；per-CPU 存储用静态
-  `[logical_processor_count][NBINS]` 数组（或 GS 挂载，拍板 §5.7）；
-  挂载入口归 §4.12 的 `per_cpu_init(cpu)`，不进 `enable()`。
+- 引入 `cache_bin_t`（纯结构，无 TLS 依赖）；per-CPU 存储由
+  `per_cpu_init(cpu)` 在 FPA 就绪后以 `BUDDY_ALLOC_EXACT` 分配
+  （2026-12-11 定案），不用静态 `[ncpu][NBINS]` 数组、不占 GS slot。
 - 批量 fill/flush 语义照 `arena_ptr_array_fill_small`：
   持 bin 锁批量取、锁外分配新 slab、回锁重试。
 - kalloc/kfree 走「快路径弹栈 → 慢路径 bin」，
@@ -366,13 +369,16 @@ tcache/cache_bin **无锁**（thread-local）。
 - `edata` 简化版（页对齐段 + state + szind，可 64 B 头或侧表）+
   free-list 按页数分档 + `fb` bitmap；split/merge/coalesce 照
   `extent.c` 语义（先邻居状态验证再拿锁的模式照搬）。
-- `kpool_os_hooks` 薄接口落地（对接 FPA + 页表；
-  为 evolution 文档的 `KspacMapMgr::install_hcb_pde` 预留）。
+- `kpool_os_hooks` 薄接口落地（只对接 FPA；§4.8 下数据与元数据都走
+  主窗口直映射，不碰页表）。
 - 2 MiB 固定堆 → 「slab/large 都可向 hooks 要页」的动态形态；
-  每 CPU 16 个 HCB 槽位的上限取消或放宽，统一由 `kemalloc::enable`
-  入口初始化（见 §4.12）。
-- 验收：TCG + 大小混合压测 + 空闲段合并率统计 + 与 evolution
-  Phase 2/3 的衔接确认（该文档属规划，需设计方确认是否同批推进）。
+  **废弃每 CPU 16 槽位上限，改用 jemalloc 式「全局 bins + per-CPU 缓存」**
+  （2026-12-11 定案），`alloc_heap` / `HCB_ARRAY` / pbase→idx 的索引形态随之
+  替换；主干入口仍是 §4.12 的 `kemalloc::enable()`。
+- 验收：TCG + 大小混合压测 + 空闲段合并率统计。
+- **不并入 evolution 文档**（2026-12-11 定案）：kemalloc 只管自己的堆与
+  回收；`kpoolmgr_evolution_v2.1.md` 的 PDE 直管/压力回收是其他子系统的
+  话题（§4.8 已指出堆数据不碰页表）。
 
 **Phase 4 — 回收（sweeper kthread + 水位线 + 闲置归还）**
 - **重回收交给单个全局 sweeper kthread 执行**（执行模型见 §4.7）：
@@ -389,7 +395,8 @@ tcache/cache_bin **无锁**（thread-local）。
   以及「#NM 懒分配在高压力下不再杀任务」的回归。
 
 **Phase 5 — 拆旧与清理**
-- flat bitmap 扫描路径退役（或留 TEST_MODE 对照基线）；
+- flat bitmap 扫描路径退役：先留 TEST_MODE 对照基线，待 kemalloc 在
+  编译+测试+冷却后完全顶替其全部工作，再单独一笔删除（辞旧，见 §4.13）；
 - 文档：`_draft.md` → 数据齐后升 `_spec.md`（三关：编译+测试+冷却）。
 
 ### 4.3 锁模型定案（**IRQ-safe + 自旋锁，2026-12-11 设计方拍板**）
@@ -576,9 +583,9 @@ A 方案下堆根本不碰页表。该 Phase 只对「将来需要独立 VA 的�
 - `find_hcb_by_address` 改为「`phys = ptr − main_window_vbase` → 堆 phys 区间」，
   不再用 VA 区间算 idx。
 - 缓存属性一致：窗口 WB 与现 `PG_RW` 的 WB 相同，单一 VA、无别名缓存问题。
-- `first_linekd_heap`（BSS 静态 2MB）保持原样：它是启动期兜底，地址随镜像固定，
-  不参与窗口搬迁。
-- `alloc_flags_t.force_first_linekd_heap` 语义不变。
+- `first_linekd_heap` 已随链接堆退役（`f6de87a`），不存在「首堆随镜像
+  固定、不参与窗口搬迁」这条；所有堆都来自 FPA + 主窗口直映射。
+- `alloc_flags_t.force_first_linekd_heap` 已随链接堆删除，不再是约束。
 
 **明确接受的代价**：无 MMU #PF 兜底；use-after-free 在直接映射下不再 fault，
 而是静默读到已易主的数据。→ 由 §4.9 的软件/插桩层兜，**不以隔离性做选型依据**。
@@ -603,10 +610,13 @@ A 方案下堆根本不碰页表。该 Phase 只对「将来需要独立 VA 的�
 
 **L0 落地（现在）**：
 
+- 删除每分配头后，canary / double-free 的判据全部来自 slab 元数据：
+  region 尾部 canary 由 slab 头（或尾位图）记录，free 时核对；
+  double-free 靠 region 的 alloc 位 + slab 状态判。
 - `check_canary` 当前是**空转**（检测到 0xFF 被改只 `break`，`free()` 忽略返回值）
   —— 必须改成命中即 `FATAL`（Release 计数上报、Debug 可 panic）。
-- Debug 加 `tail_magic = imul(ptr, GOLDEN) ^ data_size`（v2.1 文档方案）。
-- Phase 1 后把 **slab 元数据放每 slab 末尾**：region 越界过最后一个 region
+- Debug 加 `tail_magic = imul(ptr, GOLDEN) ^ reg_size`（reg_size 由 slab 元数据取）。
+- Phase 1 把 **slab 元数据放每 slab 末尾**：region 越界过最后一个 region
   就踩元数据 → 下次 alloc/free 立即炸（不需要 MMU）。
 - size class 分档后 padding 变大（最大到档差），canary 覆盖远好于现在的 ≤7 B。
 
@@ -692,12 +702,19 @@ FPA 预留。
 （若实测 4–8K 的 alloc/free churn 很热，可把 `SMALL_MAX` 抬到 8K——
 这是配置项，不是架构锁。）
 
+**边界可调性（2026-12-11 定案）**：`KEMALLOC_SMALL_MAX` / `KEMALLOC_MAX`
+存为 **BSS 变量**，由 `enable()` 读取一次并据此生成 sc 表与查表结构；
+`boot_cfg` 可在 `enable()` 之前覆盖默认值。**`enable()` 之后不重算**——
+表是生成物，改边界要重建且要求无存活分配，不做这条路径。运行期真正可写的
+是**策略参数**（软配额、水位线、冷判阈值），它们不改变结构。
+
 **为什么 `KEMALLOC_MAX = 4 MiB`**：
 
 - 巨型 / 物理连续 / 特殊对齐分配（framebuffer、DMA）适合显式 FPA 控制，
   kemalloc 记账不划算；4 MiB 覆盖常规单次大分配，再大请显式走 FPA API。
-- 另注：现有 `data_meta.data_size` / `total_size_` 是 `uint32_t`，
-  本身把单次/单堆限制在 4 GiB；4 MiB 是更实用的人为护栏。
+- 另注：kemalloc 删除每分配头后，尺寸由 slab/edata 元数据提供；
+  4 MiB 仍是更实用的人为护栏（现有 `total_size_` 等 `uint32_t` 字段的
+  4 GiB 限制不再是参考点）。
 
 **指针归属纪律（A 方案下尤其重要）**：
 
@@ -728,7 +745,7 @@ FPA 预留。
 | 段 | 入口 | 调用点 | 内容 |
 |---|---|---|---|
 | **主干** | `enable()` | `exec_env_prepare`（FPA::Init 之后） | sc 表、全局元数据、反查表、配额/回收参数、online 门 |
-| **per-CPU** | `per_cpu_init(cpu)`（命名待定） | BSP：`enable()` 之后；AP：`APs_bringup` | 该 CPU 的 cache_bin / 热点槽绑定；未挂载前该 CPU 走慢路径 |
+| **per-CPU** | `per_cpu_init(cpu)`（命名待定） | BSP：`enable()` 之后；AP：`APs_bringup` | cache_bin 结构由 FPA exact 分配并挂到该 CPU；未挂载前走慢路径 |
 | **sweeper** | `start_background()` | `kthread_ymir`（调度器起来后） | `creat_kthread` + 周期/水位线策略 |
 
 **边界说明**：
@@ -768,39 +785,58 @@ namespace kemalloc {
 
 ---
 
+### 4.13 落位与库形态（2026-12-11 定案）
+
+**目录**：kemalloc 的全部实现放在 `src/memory/kemalloc/` 新目录，按职责拆
+TU（sc / slab / tcache / extent / hooks …）；头文件放
+`src/include/memory/kemalloc/`（遵循 `src/include/` 为包含根的纪律）。
+
+**构建**：新增 CMake 静态库（或 OBJECT 库）`kemalloc`，内核镜像与宿主
+测试**链接同一份 TU**；两者差异只在一个很薄的**移植层接口**（对标
+jemalloc `ehooks`）：
+
+| 接口 | 内核实现 | 宿主测试实现 |
+|---|---|---|
+| `alloc_pages(size, align_log2)` / `free_pages(base, size)` | `FreePagesAllocator`（`BUDDY_ALLOC_EXACT`） | `mmap` / `free` |
+| `lock_t` acquire/release | `spintrylock_*` + 先关中断 | 互斥锁 / no-op |
+| 单调时钟（decay/老化用） | `ktime::get_microsecond_stamp` | `clock_gettime` |
+| 失败返回 | `KURD_t` | 断言 / errno 风格 |
+
+**库内纪律**：库本体不 `#include` 内核私有头，只依赖移植层与 `abi/`
+公共定义；这样同一份 TU 能在 `kernel.elf` 与宿主测试（`src/tests/`
+的 `-DTEST_MODE` 基建）里编译运行。
+
+**新旧交替（辞旧条件）**：老 `kpoolmemmgr_HCBv2.cpp`（flat bitmap）保留为
+对照/回退，直到 kemalloc 在编译+测试+冷却后**完全顶替**老路径的全部工作，
+再单独一笔 commit 删除（Phase 5）。
+
+---
+
 ## 5. 待设计方拍板的问题
 
-1. **`data_meta` 8 B 头的去留**（§3.1 #8）：
-   jemalloc 无每分配头（szind 在 emap/slab 头），省内存但失去
-   「ptr 直接读 data_size」的便利 —— realloc 原地扩缩、canary、
-   double-free 检测都要改走 slab 头反查。**Phase 1 保留、后续再议**
-   是默认建议；若设计方倾向尽早去头，Phase 1 范围要扩大。
-   
-2. **小/大对象分界值**：jemalloc 是 16 KB（`4*PAGE`）。本仓当前
-   已知分配多为小对象（FPU 画布 ≤2432 B、asset_table 等），
-   但缺真实尺寸分布数据 —— 是否先在现有 `meminfo` 加 per-size-class
-   计数跑一轮 TCG/真机再定？
-3. **arena/堆形态**：保留「每 CPU 16 个 HCB 槽位（按需 online）」
-   作为 size class 的宿主，还是 Phase 3 直接改成 jemalloc 式
-   「全局 bins + per-CPU 缓存」并废弃槽位上限？（影响
-   `find_hcb_by_address` 与 pbase→idx 反查表形态；
-   `force_first_linekd_heap` flag 已随链接堆删除，不再是约束）
+1. **`data_meta` 8 B 头**【已定案·2026-12-11】彻底删除，全面对齐
+   jemalloc：ptr 无前置头，size class 由 slab/edata 元数据反查，Phase 1
+   范围相应扩大（见 §4.2 Phase 1、§4.9 L0）。
+2. **小/大对象分界值**【已定案·2026-12-11】BSS 可调、`enable()` 期生效：
+   `boot_cfg` 可在 enable 前覆盖默认 4 KiB；enable 后不重算表。运行期可写
+   的是策略参数（软配额/水位/冷判阈值）（见 §4.11）。
+3. **arena/堆形态**【已定案·2026-12-11】采用 jemalloc 式「全局 bins +
+   per-CPU 缓存」，废弃每 CPU 16 槽位上限；`find_hcb_by_address` 与
+   pbase→idx 形态随之替换（见 §4.2 Phase 3）。
 4. **sweeper 粒度已定，锁争用待证伪**：sweeper 采用**单个全局线程**
    （定案，见 §4.7），跨核锁争用暂不处理。剩余问题仅为「何时判定需要改
    per-CPU」——需要一个可观测判据（如 sweeper 单次 sweep 耗时 / 锁等待
    占比 / FPA 回收滞后导致的分配失败次数），瓶颈显现再拆 per-CPU。
 5. **代码来源**：§4.5 的「结构头复制 + 核心重写」方案，
    还是全部重写 / 全部复制（带 license）？
-6. **与 evolution 文档的关系**：Phase 3 的动态堆与
-   `kpoolmgr_evolution_v2.1.md` Phase 2/3（PDE 直管、压力回收）
-   高度重合 —— 是合并推进、还是 kemalloc 先行（用现有
-   `enable_VMentry` 路径）后接 PDE 直管？
-7. **per-CPU cache 存储位置**：静态 `[ncpu][NBINS]` 数组（简单、
-   但 ncpu 运行期才知道 → 需早期分配）vs 挂 GS slot（与
-   `GS_Slots_index_definitions.h` 现有机制一致，slot 容量有限）。
-8. **落位与命名**：新文件（`src/memory/kpool_sc.cpp` /
-   `kpool_slab.cpp` / `kpool_tcache.cpp`…）还是继续堆在
-   `kpoolmemmgr_HCBv2.cpp`？旧 bitmap 路径何时删？
+6. **与 evolution 文档的关系**【已定案·2026-12-11】只管 kemalloc 自己的
+   事：不合并 evolution 的 PDE 直管/压力回收；堆数据在 §4.8 下不碰页表。
+7. **per-CPU cache 存储位置**【已定案·2026-12-11】由 `per_cpu_init(cpu)`
+   用 `BUDDY_ALLOC_EXACT` 向 FPA 分配（此时 FPA 已就绪）；不用静态
+   `[ncpu][NBINS]` 数组，也不占 GS slot（见 §4.2 Phase 2、§4.12）。
+8. **落位与命名**【已定案·2026-12-11】`src/memory/kemalloc/` 新目录 +
+   CMake 静态库 + 薄移植层，内核与宿主测试共用同一份 TU；旧 bitmap 路径
+   保留到 kemalloc 完全顶替其全部工作后再辞旧（见 §4.13）。
 
 （原第 9 问「锁模型」已定案，见 §4.3：堆分配 IRQ-safe、一律自旋锁、
 临界区在关中断之下。不再列入待拍板。）
