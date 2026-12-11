@@ -797,7 +797,7 @@ jemalloc `ehooks`）：
 |---|---|---|
 | `alloc_pages(size, align_log2)` / `free_pages(base, size)` | `FreePagesAllocator`（`BUDDY_ALLOC_EXACT`） | `mmap` / `free` |
 | `lock_t` acquire/release | `spintrylock_*` + 先关中断 | `pthread_mutex_t` |
-| `irq_save()` / `irq_restore(tok)` | `cli` / `sti`（保存 IF） | `pthread_sigmask` 屏蔽测试信号集 |
+| `irq_save()` / `irq_restore(tok)` | `cli` / `sti`（保存 IF） | no-op（约定测试不发送信号） |
 | `cpu_id()` | `fast_get_processor_id()`（GS） | 线程终生固定的 slot（非 `sched_getcpu`） |
 | 单调时钟（decay/老化用） | `ktime::get_microsecond_stamp` | `clock_gettime` |
 | `thread_start()` / `sleep_us()`（sweeper 用） | `creat_kthread` / `kthread_sleep_hres` | `pthread_create` / `nanosleep` |
@@ -806,9 +806,10 @@ jemalloc `ehooks`）：
 **库内纪律**：库本体不 `#include` 内核私有头，只依赖移植层与 `abi/`
 公共定义；不允许内联汇编 / 特权指令（CI grep 兜），平台差异只经 `os::`。
 这样同一份 TU 能在 `kernel.elf` 与宿主测试（`src/tests/` 的 `-DTEST_MODE`
-基建）里编译运行。**用户态没有真 `cli`**：`irq_save` 在宿主侧退化为
-`pthread_sigmask` 屏蔽异步信号；per-CPU 的等价物是线程终生固定的 id，
-这样线程被抢占/迁移不会破坏无锁假设（细节见 WBS §1.2）。
+基建）里编译运行。**用户态没有真 `cli`**：`irq_save` 在宿主侧为 no-op
+（测试环境约定不发送 kill/信号），信号重入死锁由内核/KVM 覆盖；per-CPU 的
+等价物是线程终生固定的 id（槽位数 = 测试线程数），这样线程被抢占/迁移不会
+破坏无锁假设（细节见 WBS §1.2）。
 
 **新旧交替（辞旧条件）**：老 `kpoolmemmgr_HCBv2.cpp`（flat bitmap）保留为
 对照/回退，直到 kemalloc 在编译+测试+冷却后**完全顶替**老路径的全部工作，

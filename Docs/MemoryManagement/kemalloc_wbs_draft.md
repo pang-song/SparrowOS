@@ -39,8 +39,8 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 |---|---|---|
 | `alloc_pages(size, align_log2)` / `free_pages(base, size)` | FPA `BUDDY_ALLOC_EXACT` | `mmap` / `munmap`（对齐由 `align` 保证） |
 | `lock_t`（acquire/release/try） | `spintrylock_*` | `pthread_mutex_t` |
-| `irq_save()` / `irq_restore(tok)` | `cli` / `sti`（保存 IF） | `pthread_sigmask` 屏蔽异步信号 |
-| `cpu_id()` | `fast_get_processor_id()`（GS） | 线程创建时分配的固定 slot |
+| `irq_save()` / `irq_restore(tok)` | `cli` / `sti`（保存 IF） | no-op（约定测试不发送信号） |
+| `cpu_id()` | `fast_get_processor_id()`（GS） | 线程创建时分配的固定 slot（0..N-1，N = 测试线程数参数） |
 | `now_us()` | `ktime::get_microsecond_stamp` | `clock_gettime(CLOCK_MONOTONIC)` |
 | `thread_start(fn, arg, name)` / `sleep_us()` | `creat_kthread` / `kthread_sleep_hres` | `pthread_create` / `nanosleep` |
 | `fatal(msg)` | `panic_v2` | `abort()` + 打印 |
@@ -56,17 +56,18 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 1. 防**同核中断重入**同一把锁（自死锁）；
 2. 让 per-CPU 无锁 cache 的「本核独占」假设成立。
 
-宿主环境没有中断，但有三个等价威胁：**异步信号重入**、**线程抢占**、
-**其他线程并发**。对应处理：
+宿主环境没有中断。三类潜在威胁里，**异步信号重入按约定不模拟**（设计方
+保证测试期不发送 kill/信号），只处理**线程抢占**与**其他线程并发**：
 
 | 威胁 | 宿主对策 | 说明 |
 |---|---|---|
-| 异步信号重入（等价中断） | `irq_save` = `pthread_sigmask` 屏蔽测试信号集；`irq_restore` 还原 | 让「临界区不被打断」语义成立，也能复现「信号处理里 malloc」该类问题 |
+| 异步信号重入（等价中断） | **不模拟**：宿主 `irq_save` 为 no-op；测试环境约定不发送 kill/信号 | 该类重入死锁只能由内核侧 / KVM 覆盖 |
 | 线程抢占 | 锁用 `pthread_mutex`；per-thread cache 用**线程终生固定**的 slot | 被抢占不会让别的线程碰到本线程 cache |
 | 跨线程并发 | 慢路径 mutex 串行；快路径每线程独立 | 「真并行」只在快路径成立，慢路径串行是预期 |
 
 **关键点：per-CPU 的宿主等价物是 per-thread 固定 id，不是 `sched_getcpu()`。**
 若用当前核号，线程迁移会让两个线程共用同一 slot，破坏无锁假设。
+槽位数 = 测试线程数，由测试 TU 的参数指定（每个线程假扮一个 cpu_id）。
 
 **对用户态集成测试的影响（必须写进测试设计）**：
 
@@ -108,7 +109,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 0.1 | `src/memory/kemalloc/` 目录、CMake 静态库、头文件位 | 空 TU 双态编译通过 | kernel flags + host flags 均过 |
 | 0.2 | 定义移植层接口（§1.1 全表） | `kemalloc/port.h` | 接口评审通过 |
 | 0.3 | 内核移植层实现 | FPA/spinlock+cli/GS/ktime/kthread 映射 | 空壳库能在 kernel.elf 链接 |
-| 0.4 | 宿主移植层实现 | mmap/pthread/sigmask/thread_local/clock | 宿主 smoke 跑通 |
+| 0.4 | 宿主移植层实现 | mmap / pthread / thread_local / clock；`irq_save` 为 no-op | 宿主 smoke 跑通 |
 | 0.5 | 双编译 CI + 纪律检查 | CI 同一 TU 两套 flags；grep 禁特权指令/内核私有头 | CI 绿 |
 | 0.6 | 测试基建 | 不变量检查器、poison/pattern、可喂时间戳的 `sweep_step(now_us)` 入口 | 单测可用 |
 
@@ -128,7 +129,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | WP | 内容 | 验收 |
 |---|---|---|
 | 2.1 | `cache_bin_t` 结构 | 单测 |
-| 2.2 | per-thread slot（内核 FPA exact / 宿主 mmap）+ `per_cpu_init` | 槽位隔离 |
+| 2.2 | per-thread slot（内核 FPA exact / 宿主 mmap）+ `per_cpu_init`；槽位数取线程数参数 | 槽位隔离 |
 | 2.3 | 批量 fill/flush + 锁外补货、锁内重试 | 争用测试 |
 | 2.4 | 快慢路径合流，删除全局扫描 | 路径计数符合预期 |
 | 2.5 | 锁序登记 `Docs/LockDiscipline.md` | 档案同步 |
@@ -189,11 +190,12 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 7.1 | KVM 8 线程运行环境 | 稳定启动 |
 | 7.2 | `uexec` 多线程 AVX2 FPU 烤机：每线程独立 `mmap` 一块内存，FPU 矩阵乘法 30 s | 进程跑满 30 s 不崩 |
 | 7.3 | 观测：panic、sweeper 四计数、`alloc_fail_after_sweep`、泄漏 | 无 panic、无泄漏、计数合理 |
-| 7.4 | `mem_access_proxy_t` 页表 RBTree 一致性巡检（mmap/munmap 高频 churn 作为压测员） | RBTree 无损坏、无丢失区间 |
+| 7.4 | mmap/munmap 高频 churn 压测 **`mem_access_proxy_t` 页表 RBTree**；判据取前后 `meminfo` 对比（不做 kshell 巡检命令；时序复杂场景用 KVM 上的 SPDB 调试手段） | meminfo 前后无泄漏/异常增长 |
 | 7.5 | 内存压力 + `#NM` 懒分配回归 | 不杀任务、不 OOM 崩溃 |
 
 **M3 判据**：KVM 8 线程 30 s 烤机零 panic；sweeper 四计数可读；
-`mem_access_proxy_t` RBTree 巡检通过；内存压力下 `#NM` 懒分配不被杀。
+前后 `meminfo` 对比无泄漏/异常增长（RBTree 一致性由 churn 压测 + meminfo
+体现，不做专门巡检命令）；内存压力下 `#NM` 懒分配不被杀。
 
 ### Phase 8 — 辞旧（**里程碑 M4**）
 
@@ -212,7 +214,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | **M0** | 双态骨架 + 移植层 | 同一 TU 两套 flags 编译、宿主 smoke 过 |
 | **M1** | 用户态整单元集成测试 | 多线程真并行、0 损坏、ASan/TSan 干净 |
 | **M2** | 内核替换 | TCG `##KSH_READY##` + kshell-ci 绿 |
-| **M3** | KVM 系统测试 | 8 线程 FPU 烤机 30 s + RBTree 巡检 |
+| **M3** | KVM 系统测试 | 8 线程 FPU 烤机 30 s + 前后 meminfo 判据 |
 | **M4** | 辞旧 | 旧路径删除，三关齐 |
 
 ---
@@ -226,7 +228,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 宿主不变量 | bitmap/free-list/slab 账巡检 | 静默账目分叉 |
 | 宿主 san | ASan / TSan / UBSan | UAF、越界、竞争 |
 | TCG | `tcg-trace.sh` + kshell-ci | 启动链、运行时回归 |
-| KVM | 8 线程 AVX2 FPU + mmap churn | 真实并行、页表 RBTree、#NM |
+| KVM | 8 线程 AVX2 FPU + mmap churn | 真实并行、页表 RBTree、#NM（判据=meminfo 前后对比） |
 | 计量 | `meminfo` / sweeper 四计数 | 回收与配额行为 |
 
 ---
@@ -238,19 +240,22 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 同一 TU 出现内核/宿主条件编译漂移 | 只允许移植层有 `#ifdef`；CI 双编译 + 代码评审 |
 | 宿主 mutex 通过但内核自旋不通过 | M3 必须跑 KVM 真实多核；不以宿主结果替代 |
 | per-thread id 与线程迁移 | id 线程终生固定，不用 `sched_getcpu()` |
-| 信号重入未屏蔽导致假死锁 | `irq_save` 屏蔽测试信号集；临界区重入断言 |
+| 宿主不模拟信号重入 | 约定测试期不发信号；该类死锁由内核/KVM 覆盖；保留临界区重入断言 |
 | 4.9 不做 → 生产无护栏 | 明确接受；测试期 ASan/不变量巡检补位 |
 | sweeper 线程创建时机（内核调度器未起） | `enable` 不建线程；`start_background` 由 `kthread_ymir` 调 |
 | decommission 后回退困难 | 旧路径保留到 M4；冻结期后再删 |
 
 ---
 
-## 6. 待确认
+## 6. 已确认（2026-12-11）
 
-1. 宿主 `irq_save` 的屏蔽集范围（全部信号 vs 专用测试信号集）。
-2. `cpu_id` 槽位上限的配置方式（内核 ncpu / 宿主最大线程数）。
-3. KVM 测试是否需要把 `mem_access_proxy_t` RBTree 巡检做成 kshell 命令
-   （便于自动化判据）。
+1. 宿主 `irq_save` **不做信号屏蔽**：宿主侧为 no-op；测试环境约定不发送
+   kill/信号干扰（设计方保证）。代价：信号重入死锁不在宿主测试覆盖范围，
+   该类问题由内核侧 / KVM 覆盖。
+2. `cpu_id` 槽位：**每个测试线程假扮一个 cpu_id**，槽位数 = 测试线程数；
+   宿主测试 TU 通过参数指定线程数。内核侧槽位上限仍为 ncpu。
+3. KVM 的 RBTree 一致性：**不做 kshell 巡检命令**；用前后 `meminfo` 观测
+   对比。涉及时序控制的复杂场景，考虑 KVM 上用 SPDB 调试手段。
 
 ---
 
