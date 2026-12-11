@@ -248,6 +248,11 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `kspace_vm_table_t::lock` | spinlock | 内核 VA 区间红黑树（节点指针 / 旋转 / `last_alloc_end`） | memory | **层 4**：`modify_lock > 本锁 > hcb_lock`。**必须 irq-save**（2026-12-07 从裸 `lock()` 改为 `spinlock_interrupt_about_guard`）。临界区内允许 `new`/`delete` 节点（§3.4.1 受控例外）；锁内不做 I/O（`all_node_print` / `snapshot_after` 均为锁内拷贝、锁外输出） | **新增 2026-12-07** |
 | `KspacePageTable::GMlock` | spinlock | 内核页表结构（`kspaceUPpdpt` 及下层 PD/PT 写入） | memory | **层 2**：`table_lock > hcb_lock > GMlock > bcb.lock`；`modify_lock > GMlock`。**禁止持本锁分配**（见 §3.4.1 条件 4） | **新增 2026-12-07** |
 | `kspace_pagetable_modify_lock` | spinlock | 「内核 VA 区间树 + 页表结构」组合原子性（`Kspace_pinterval_alloc_and_map` / `Kspace_phyaddr_direct_unmap` / `mem_init` / 提交栈 territory） | memory | **层 5（最外）**：`modify_lock > table_lock`、`modify_lock > GMlock`；不得在其内取 `task_lock` / 睡眠锁 | **新增 2026-12-07** |
+| `kemalloc::bins::g_locks[class]` | spinlock | 每 size class 的 slab 链表 / region 位图 / 批量补货 | memory（kemalloc） | **kemalloc 外层**：`bin_lock > {pagemap.lock, meta_pool.lock}`；bin 之间互不嵌套。**必须 irq-save**（`os::irq_lock_guard`） | **新增 2026-12-12**（对应 544b1b8）；M2 前与旧 kpool 锁族不交叉 |
+| `kemalloc::extent::g_lock` | spinlock | 页粒度 extent free-list / 相邻合并 | memory（kemalloc） | **kemalloc 外层**：`extent_lock > {pagemap.lock, meta_pool.lock}`。**必须 irq-save** | **新增 2026-12-12**（544b1b8） |
+| `kemalloc::pagemap::g_lock` | spinlock | page→span 开放寻址哈希桶 / 扩容重建 | memory（kemalloc） | **kemalloc 中间层**：`pagemap.lock > bcb.lock`（扩容取页时下探 FPA）；与 `meta_pool.lock` **不嵌套**。**必须 irq-save** | **新增 2026-12-12**（544b1b8） |
+| `kemalloc::meta_pool::g_lock` | spinlock | 128 B slab/extent 元数据槽池 | memory（kemalloc） | **kemalloc 内层**：`meta_pool.lock > bcb.lock`（扩容取页时）；与 `pagemap.lock` **不嵌套**。**必须 irq-save** | **新增 2026-12-12**（544b1b8） |
+| kemalloc per-CPU cache（`cache::g_caches[]`） | **无锁** | 每 CPU 的 cache_bin 栈 | memory（kemalloc） | 不参与锁序；只由绑定线程访问（同 CPU 独占），跨线程不可见 | **新增 2026-12-12**；宿主侧 per-thread 固定 slot |
 | `AddressSpace::lock`（低半区映射） | rwlock | 进程虚拟地址空间 | memory | **叶锁**；`enable/disable_low_half_vm_interval` 内取；调用方不得在持 `vm.lock` / `proxy.lock` 时进入（v0.0.0 的 mmap/reap 均先出表锁再调 AS） | **2026-12-08 登记（v0.0.0）** |
 | `process_vm_table::lock` | rwlock | intervals 红黑树 / count / last_alloc_end | ummu（每进程） | **UMMU 外层**：`vm.lock > proxy.lock`。`alloc_available_space + insert_interval` 必须在同一写临界区；irq-save；临界区内允许 new/delete 节点（§3.4.1 受控例外）。0.0.2 起 `ummu_interval_split` / `ummu_interval_teardown_sweep` 也在 vm 写锁内调用；mprotect/munmap/brk 的 PTE 刷新/撤除必须先放 vm.lock 再进 AS 叶锁 | **新增 2026-12-08（v0.0.0）** |
 | `mem_access_proxy_t::lock` | spinlock | pages 红黑树 / rmap / window_size | ummu（全局 proxy 池槽） | **UMMU 内层**：在 `vm.lock` 之下；irq-save；pages 节点 insert/delete 在锁内（§3.4.1 受控例外）；反查两段式（锁内收集、锁外刷 TLB） | **新增 2026-12-08（v0.0.0）** |
@@ -273,6 +278,21 @@ kspace_pagetable_modify_lock  >  kspace_vm_table_t::lock  >  hcb_lock  >  GMlock
 - **反向一律禁止**：持 `GMlock` 时不得 `kalloc`；持 `hcb_lock` 时不得取 `table_lock`。
 - 层 3 / 层 1 用 try-lock 优先（失败换堆 / 换 BCB），所以即使将来出现顺序不一致，
   也不会立刻 ABBA 自旋；但这**不是**放宽锁序的理由。
+
+**kemalloc 锁族总序（2026-12-12 登记，与上面的旧 kpool 族不交叉）**：
+
+```
+bin_lock[class] / extent_lock   >   pagemap.lock   >   bcb.lock
+bin_lock[class] / extent_lock   >   meta_pool.lock >   bcb.lock
+```
+
+- `pagemap.lock` 与 `meta_pool.lock` **互不嵌套**；两者在扩容取页时会下探到
+  `BuddyControlBlock::lock`（FPA 页后端）。
+- bin / extent 之间互不嵌套（一次只操作一个 class / 一条 extent 链）。
+- per-CPU cache 无锁，不占锁序层级；`cache::install` 用 `__atomic_exchange_n` 发布，
+  不持任何 core 锁。
+- M2 之前旧 kpool 与 kemalloc **不同时承担分配**：旧路径仍服务 kernel.elf，
+  kemalloc 只在宿主测试运行；切换那一跳必须重新确认两族之间没有嵌套边。
 
 ---
 
