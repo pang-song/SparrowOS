@@ -25,8 +25,13 @@ uint32_t g_free_count = 0;
 uint32_t g_free_pages = 0;
 
 
+uint32_t bucket_of(uint32_t pages) {
+    return pages > MAX_PAGES ? MAX_PAGES : pages;  // merge 可能超过单次请求上限
+}
+
 void push_free_locked(extent_meta_t* m) {
-    uint32_t bucket = m->pages;
+    uint32_t bucket = bucket_of(m->pages);
+    m->freed_us = os::now_us();
     m->next = g_free[bucket];
     g_free[bucket] = m;
     ++g_free_count;
@@ -34,7 +39,7 @@ void push_free_locked(extent_meta_t* m) {
 }
 
 bool unlink_free_locked(extent_meta_t* target) {
-    uint32_t bucket = target->pages;
+    uint32_t bucket = bucket_of(target->pages);
     extent_meta_t** pp = &g_free[bucket];
     while (*pp != nullptr) {
         if (*pp == target) {
@@ -54,7 +59,7 @@ bool unlink_free_locked(extent_meta_t* target) {
 }
 
 extent_meta_t* find_fit_locked(uint32_t pages) {
-    for (uint32_t p = pages; p <= MAX_PAGES; ++p) {
+    for (uint32_t p = bucket_of(pages); p <= MAX_PAGES; ++p) {
         if (g_free[p] != nullptr) {
             extent_meta_t* m = g_free[p];
             g_free[p] = m->next;
@@ -78,6 +83,48 @@ bool is_extent(const void* meta) {
         return false;
     }
     return *static_cast<const uint64_t*>(meta) == KEMALLOC_EXTENT_MAGIC;
+}
+
+bool has_free() {
+    os::irq_lock_guard g(g_lock);
+    return g_free_count != 0;
+}
+
+void sweep_idle(uint64_t now_us, uint64_t idle_us, sweep_result& out) {
+    out.spans = 0;
+    out.pages = 0;
+    if (idle_us == 0) {
+        return;
+    }
+    os::irq_lock_guard g(g_lock);
+    for (uint32_t p = 1; p <= MAX_PAGES; ++p) {
+        extent_meta_t** pp = &g_free[p];
+        while (*pp != nullptr) {
+            extent_meta_t* m = *pp;
+            bool old = (m->freed_us != 0) && (now_us >= m->freed_us) &&
+                       (now_us - m->freed_us >= idle_us);
+            if (!old) {
+                pp = &m->next;
+                continue;
+            }
+            *pp = m->next;
+            if (g_free_count > 0) {
+                --g_free_count;
+            }
+            if (g_free_pages >= m->pages) {
+                g_free_pages -= m->pages;
+            }
+            void* base = m->base;
+            uint32_t pages = m->pages;
+            pagemap::remove_range(base, static_cast<size_t>(pages) * PAGE_SIZE);
+            m->magic = 0;
+            meta_pool::free_slot(m);
+            os::free_pages(base, static_cast<size_t>(pages) * PAGE_SIZE);
+            ++out.spans;
+            out.pages += pages;
+            // *pp 保持不变（已指向下一个）
+        }
+    }
 }
 
 bool is_live(void* ptr) {
@@ -268,7 +315,7 @@ status validate() {
             if (++hops > 1000000u) {
                 return status::internal_error;
             }
-            if (m->magic != KEMALLOC_EXTENT_MAGIC || m->pages != p || m->is_free == 0) {
+            if (m->magic != KEMALLOC_EXTENT_MAGIC || bucket_of(m->pages) != p || m->is_free == 0) {
                 return status::internal_error;
             }
             if (pagemap::lookup(m->base) != m) {

@@ -25,7 +25,9 @@ namespace kemalloc {
 namespace sweeper {
 
 struct step_result {
-    uint64_t reclaimed;
+    uint64_t reclaimed;        // flush 回 bin 的 region 数
+    uint64_t extent_spans;     // 老化归还的 extent 个数
+    uint64_t extent_pages;     // 老化归还的 extent 页数
     uint64_t duration_us;
     uint64_t lock_wait_us;
 };
@@ -38,9 +40,18 @@ bool background_active();
 void set_sweep_period_us(uint64_t us);
 void set_cold_idle_us(uint64_t us);
 void set_low_watermark_bytes(uint64_t bytes);
+void set_extent_idle_us(uint64_t us);
 uint64_t sweep_period_us();
 uint64_t cold_idle_us();
 uint64_t low_watermark_bytes();
+uint64_t extent_idle_us();
+
+// 压力信号：合并 pending 后唤醒 sweeper（无周期、无超时）。
+void notify_pressure();
+
+// 慢路径柔和水位：仅当存在空闲 extent 且距上次 notify 超过 extent_idle
+// 阈值时才 notify，避免每次 alloc 都 wake。
+void maybe_notify_slow_path();
 
 // 执行一次扫描；now_us 由调用方给（宿主测试直接喂）。
 step_result sweep_step(uint64_t now_us);
@@ -53,6 +64,7 @@ struct stats_t {
     uint64_t lock_wait_ratio_ppm;  // 百万分比，避免浮点
     uint64_t alloc_fail_after_sweep;
     uint64_t reclaimed;
+    uint64_t extent_reclaimed;
 };
 stats_t stats();
 

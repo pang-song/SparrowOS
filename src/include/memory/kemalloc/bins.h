@@ -34,6 +34,10 @@ uint32_t slab_count();
 uint32_t allocated_regions();
 uint32_t class_slab_count(uint32_t class_index);
 
+// slab 容量统计（字节）：total = 所有 slab 的 region 容量之和，
+// used = 已分配 region（含 per-CPU cache 暂存）容量之和。
+void byte_stats(uint64_t* total_bytes, uint64_t* used_bytes);
+
 status validate();
 
 }  // namespace bins

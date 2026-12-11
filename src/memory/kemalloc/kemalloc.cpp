@@ -37,6 +37,9 @@ uint32_t g_small_max = DEFAULT_SMALL_MAX;
 uint32_t g_max = DEFAULT_MAX;
 uint32_t g_max_cpus = DEFAULT_MAX_CPUS;
 bool g_enabled = false;
+uint64_t g_alloc_calls = 0;
+uint64_t g_free_calls = 0;
+uint64_t g_alloc_fail_calls = 0;
 
 struct span_ref {
     enum class kind : uint8_t { none, slab, extent } type;
@@ -193,6 +196,7 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
     if (out == nullptr || bytes == 0) {
         return status::invalid_argument;
     }
+    __atomic_fetch_add(&g_alloc_calls, 1, __ATOMIC_RELAXED);
     status s = check_common(bytes);
     if (s != status::ok) {
         return s;
@@ -211,8 +215,10 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
             }
         }
         if (p == nullptr) {
+            __atomic_fetch_add(&g_alloc_fail_calls, 1, __ATOMIC_RELAXED);
             return status::out_of_memory;
         }
+        sweeper::maybe_notify_slow_path();
         *out = p;
         return status::ok;
     }
@@ -229,6 +235,7 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
             return status::ok;
         }
         cache::record_alloc_miss();
+        sweeper::maybe_notify_slow_path();
         void* batch[cache::BIN_CAP];
         uint32_t got = bins::take_batch(static_cast<uint32_t>(ci), batch, cache::BIN_CAP);
         if (got == 0 && sweeper::retry_after_alloc_failure()) {
@@ -238,6 +245,7 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
             }
         }
         if (got == 0) {
+            __atomic_fetch_add(&g_alloc_fail_calls, 1, __ATOMIC_RELAXED);
             return status::out_of_memory;
         }
         // 最后一个直接交出，其余回填 cache（不能把交出的指针同时留在 cache）。
@@ -254,6 +262,7 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
         }
     }
     if (got == 0) {
+        __atomic_fetch_add(&g_alloc_fail_calls, 1, __ATOMIC_RELAXED);
         return status::out_of_memory;
     }
     *out = p;
@@ -282,6 +291,7 @@ status free(void* ptr) {
         if (!extent::free(ptr)) {
             return status::double_free;
         }
+        __atomic_fetch_add(&g_free_calls, 1, __ATOMIC_RELAXED);
         return status::ok;
     }
     uint32_t cpu = os::cpu_id();
@@ -309,6 +319,7 @@ status free(void* ptr) {
     }
     switch (bins::give_one(span.class_index, ptr)) {
         case slab_give_result::ok:
+            __atomic_fetch_add(&g_free_calls, 1, __ATOMIC_RELAXED);
             return status::ok;
         case slab_give_result::double_free:
             return status::double_free;
@@ -463,6 +474,18 @@ status debug_snapshot(snapshot_t* out) {
     pagemap::stats_t ps = pagemap::stats();
     out->pagemap_capacity = ps.capacity;
     out->pagemap_used = ps.used;
+
+    uint64_t slab_total = 0;
+    uint64_t slab_used = 0;
+    bins::byte_stats(&slab_total, &slab_used);
+    uint64_t ext_total = static_cast<uint64_t>(es.live_pages + es.free_pages) * 4096u;
+    uint64_t ext_used = static_cast<uint64_t>(es.live_pages) * 4096u;
+    out->used_bytes = slab_used + ext_used;
+    out->total_bytes = slab_total + ext_total;
+    out->free_bytes = out->total_bytes - out->used_bytes;
+    out->alloc_calls = __atomic_load_n(&g_alloc_calls, __ATOMIC_RELAXED);
+    out->free_calls = __atomic_load_n(&g_free_calls, __ATOMIC_RELAXED);
+    out->alloc_fail_calls = __atomic_load_n(&g_alloc_fail_calls, __ATOMIC_RELAXED);
     return status::ok;
 }
 

@@ -15,6 +15,7 @@
 #include <time.h>
 
 #include <cstdio>
+#include <new>
 
 namespace kemalloc {
 namespace os {
@@ -77,6 +78,14 @@ struct thread_boot {
     void* arg;
 };
 
+struct host_event_t {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint64_t seq;
+};
+static_assert(sizeof(host_event_t) <= sizeof(event_t), "event_t storage too small");
+
+
 void* thread_trampoline(void* raw) {
     auto* boot = static_cast<thread_boot*>(raw);
     thread_fn fn = boot->fn;
@@ -87,7 +96,7 @@ void* thread_trampoline(void* raw) {
 }
 }  // namespace
 
-bool thread_start(thread_fn fn, void* arg, const char* name) {
+bool thread_start(thread_fn fn, void* arg, const char* name, thread_handle* out) {
     (void)name;
     if (fn == nullptr) {
         return false;
@@ -103,8 +112,51 @@ bool thread_start(thread_fn fn, void* arg, const char* name) {
         ::free(boot);
         return false;
     }
-    pthread_detach(tid);
+    if (out != nullptr) {
+        *out = reinterpret_cast<thread_handle>(static_cast<uintptr_t>(tid));
+    } else {
+        pthread_detach(tid);
+    }
     return true;
+}
+
+void thread_join(thread_handle handle) {
+    if (handle == nullptr) {
+        return;
+    }
+    pthread_join(static_cast<pthread_t>(reinterpret_cast<uintptr_t>(handle)), nullptr);
+}
+
+void event_init(event_t& ev) {
+    auto* e = new (ev.storage) host_event_t();
+    pthread_mutex_init(&e->mu, nullptr);
+    pthread_cond_init(&e->cv, nullptr);
+    e->seq = 0;
+}
+
+uint64_t event_seq(event_t& ev) {
+    auto* e = reinterpret_cast<host_event_t*>(ev.storage);
+    pthread_mutex_lock(&e->mu);
+    uint64_t s = e->seq;
+    pthread_mutex_unlock(&e->mu);
+    return s;
+}
+
+void event_wait(event_t& ev, uint64_t seen) {
+    auto* e = reinterpret_cast<host_event_t*>(ev.storage);
+    pthread_mutex_lock(&e->mu);
+    while (e->seq == seen) {
+        pthread_cond_wait(&e->cv, &e->mu);
+    }
+    pthread_mutex_unlock(&e->mu);
+}
+
+void event_wake(event_t& ev) {
+    auto* e = reinterpret_cast<host_event_t*>(ev.storage);
+    pthread_mutex_lock(&e->mu);
+    ++e->seq;
+    pthread_cond_broadcast(&e->cv);
+    pthread_mutex_unlock(&e->mu);
 }
 
 void sleep_us(uint64_t us) {

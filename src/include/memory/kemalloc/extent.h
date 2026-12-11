@@ -26,6 +26,7 @@ struct extent_meta_t {
     uint32_t is_free;
     uint32_t reserved;
     uint32_t reserved2;
+    uint64_t freed_us;    // 进入 free-list 的时刻（老化判据）
     extent_meta_t* next;  // free-list 链接
 };
 
@@ -44,6 +45,18 @@ bool is_extent(const void* meta);
 
 // 是否为处于已分配状态的 extent 起点。
 bool is_live(void* ptr);
+
+// 是否存在空闲 extent（sweeper 慢路径柔和水位用）。
+bool has_free();
+
+struct sweep_result {
+    uint32_t spans;
+    uint32_t pages;
+};
+
+// 把 freed_us 距 now_us 超过 idle_us 的空闲 extent 归还页后端。
+// 锁序：extent -> pagemap/meta_pool -> bcb.lock。
+void sweep_idle(uint64_t now_us, uint64_t idle_us, sweep_result& out);
 
 struct stats_t {
     uint32_t live_count;

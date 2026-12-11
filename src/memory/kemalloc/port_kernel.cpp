@@ -23,6 +23,9 @@
 #include "memory/main_phyaddr_access_window.h"
 #include "memory/memory_base.h"
 #include "util/lock.h"
+#include "Scheduler/bq_system.h"
+#include "Scheduler/kthread_abi.h"
+#include "Scheduler/task.h"
 
 namespace kemalloc {
 namespace os {
@@ -79,16 +82,78 @@ void free_pages(void* base, size_t bytes) {
 
 uint64_t now_us() { return ktime::get_microsecond_stamp(); }
 
-// TODO(M2/Phase 6): 接 creat_kthread；睡眠接 kthread_sleep_hres。
-// 本阶段只保证内核 flags 语法编译通过，不实际起线程。
-bool thread_start(thread_fn fn, void* arg, const char* name) {
-    (void)fn;
-    (void)arg;
-    (void)name;
-    return false;
+// 内核线程入口：creat_kthread。内核侧不提供 join（常驻到系统结束）。
+bool thread_start(thread_fn fn, void* arg, const char* name, thread_handle* out) {
+    if (fn == nullptr) {
+        return false;
+    }
+    kthread_creating_package kp{};
+    kp.func_raw = reinterpret_cast<uint64_t>(fn);
+    kp.args[0] = reinterpret_cast<uint64_t>(arg);
+    kp.launch_pid = 0;
+    kp.name = name;
+    KURD_t kurd{};
+    (void)creat_kthread(&kp, &kurd);
+    if (out != nullptr) {
+        *out = nullptr;  // 内核线程不可 join；停线程见 M4/后续
+    }
+    return !error_kurd(kurd);
 }
 
+void thread_join(thread_handle handle) { (void)handle; }
+
 void sleep_us(uint64_t us) { (void)us; }
+
+namespace {
+
+// 单槽事件：spinlock + task* slot + seq。使用 block_if_equal_slot 的
+// 「判谓词 + 落槽」语义（调用方不预持锁，原语内部持 lk 完成）。
+struct kernel_event_t {
+    spinlock_cpp_t lock;
+    task* slot;
+    uint64_t seq;
+};
+static_assert(sizeof(kernel_event_t) <= sizeof(event_t), "event_t storage too small");
+
+}  // namespace
+
+void event_init(event_t& ev) {
+    auto* e = new (ev.storage) kernel_event_t();
+    e->slot = nullptr;
+    e->seq = 0;
+}
+
+uint64_t event_seq(event_t& ev) {
+    auto* e = reinterpret_cast<kernel_event_t*>(ev.storage);
+    return e->seq;
+}
+
+void event_wait(event_t& ev, uint64_t seen) {
+    auto* e = reinterpret_cast<kernel_event_t*>(ev.storage);
+    while (e->seq == seen) {
+        block_if_equal_slot(&e->lock, &e->slot, &e->seq, seen,
+                            task::event_type_t::wait_other);
+    }
+}
+
+void event_wake(event_t& ev) {
+    auto* e = reinterpret_cast<kernel_event_t*>(ev.storage);
+    blocked_tasks_clamps_t clamp;
+    clamp.batch_count = 0;
+    {
+        spinlock_interrupt_about_guard g(e->lock);
+        ++e->seq;
+        task* t = e->slot;
+        e->slot = nullptr;
+        if (t != nullptr) {
+            clamp.arr[0] = t;
+            clamp.batch_count = 1;
+        }
+    }
+    if (clamp.batch_count != 0) {
+        bq_flush_pending(&clamp);  // 出锁后再唤醒（两段式）
+    }
+}
 
 uint32_t cpu_id() { return fast_get_processor_id(); }
 

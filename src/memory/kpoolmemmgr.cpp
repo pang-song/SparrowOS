@@ -235,52 +235,31 @@ uint32_t kpoolmemmgr_t::sweep_cold_heaps(uint64_t idle_us)
 kpool_usage_t kpoolmemmgr_t::get_usage()
 {
     kpool_usage_t u{};
-
-    if (!is_muli_heap_enabled || HCB_ARRAY == nullptr)
+    if (!is_muli_heap_enabled) {
         return u;
-
-    const uint64_t dynamic = (uint64_t)logical_processor_count
-                           * (1u << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
-    u.heap_capacity += (uint32_t)dynamic;
-
-    for (uint64_t i = 0; i < dynamic; ++i) {
-        if (!HCB_ARRAY[i].valid)
-            continue;
-        u.heap_online      += 1;
-        u.used_bytes       += HCB_ARRAY[i].used_bytes();
-        u.total_bytes      += HCB_ARRAY[i].total_size_;
-        u.stat_alloc       += HCB_ARRAY[i].stat_alloc;
-        u.stat_free        += HCB_ARRAY[i].stat_free;
-        u.stat_alloc_fail  += HCB_ARRAY[i].stat_alloc_fail;
-        u.stat_oom         += HCB_ARRAY[i].stat_oom;
     }
+    kemalloc::snapshot_t snap{};
+    if (kemalloc::debug_snapshot(&snap) != kemalloc::status::ok) {
+        return u;
+    }
+    // 字段映射（M2b）：kemalloc 无旧 HCB 逐堆概念，用 slab/extent 聚合值。
+    u.heap_capacity   = snap.slab_count;
+    u.heap_online     = snap.slab_count;
+    u.used_bytes      = snap.used_bytes;
+    u.total_bytes     = snap.total_bytes;
+    u.stat_alloc      = snap.alloc_calls;
+    u.stat_free       = snap.free_calls;
+    u.stat_alloc_fail = snap.alloc_fail_calls;
+    u.stat_oom        = snap.alloc_fail_calls;
     return u;
 }
 
 uint32_t kpoolmemmgr_t::get_usage_detail(kpool_heap_info_t* out, uint32_t cap)
 {
-    if (out == nullptr || cap == 0)
-        return 0;
-
-    uint32_t n = 0;
-    if (!is_muli_heap_enabled || HCB_ARRAY == nullptr)
-        return n;
-
-    const uint64_t dynamic = (uint64_t)logical_processor_count
-                           * (1u << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
-    for (uint64_t i = 0; i < dynamic && n < cap; ++i) {
-        if (!HCB_ARRAY[i].valid)
-            continue;
-        out[n].idx             = (uint32_t)i;
-        out[n].used_bytes      = HCB_ARRAY[i].used_bytes();
-        out[n].total_bytes     = HCB_ARRAY[i].total_size_;
-        out[n].stat_alloc      = HCB_ARRAY[i].stat_alloc;
-        out[n].stat_free       = HCB_ARRAY[i].stat_free;
-        out[n].stat_alloc_fail = HCB_ARRAY[i].stat_alloc_fail;
-        out[n].stat_oom        = HCB_ARRAY[i].stat_oom;
-        ++n;
-    }
-    return n;
+    // kemalloc 没有旧 HCB 的逐堆视图；meminfo 主段由 get_usage() 提供。
+    (void)out;
+    (void)cap;
+    return 0;
 }
 
 // ── kalloc ──

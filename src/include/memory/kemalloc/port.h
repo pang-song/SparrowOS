@@ -44,11 +44,26 @@ void free_pages(void* base, size_t bytes);
 // 单调时钟（微秒）。
 uint64_t now_us();
 
-// 线程与睡眠（sweeper 用）。
-//   宿主：pthread_create(detached) / nanosleep。
-//   内核：本阶段仅返回 false（M2 接 creat_kthread + kthread_sleep_hres）。
+// 线程（sweeper 用）。
+//   宿主：pthread_create（out 非空时可 join，否则 detached）。
+//   内核：creat_kthread；out 置空（内核线程不提供 join，常驻到系统结束）。
 using thread_fn = void (*)(void*);
-bool thread_start(thread_fn fn, void* arg, const char* name);
+using thread_handle = void*;
+bool thread_start(thread_fn fn, void* arg, const char* name, thread_handle* out);
+void thread_join(thread_handle handle);
+
+// 单槽事件（sweeper 定案 A：阻塞等信号，无周期、无超时）。
+//   event_wake: ++seq，若有等待者则取槽并唤醒（内核走
+//   block_if_equal_slot 的单槽 + bq_flush_pending 两段式）。
+struct event_t {
+    alignas(8) unsigned char storage[128];
+};
+void event_init(event_t& ev);
+uint64_t event_seq(event_t& ev);
+void event_wait(event_t& ev, uint64_t seen);  // 阻塞直到 seq != seen
+void event_wake(event_t& ev);
+
+// 睡眠原语仅保留给宿主/测试辅助；sweeper 不再使用周期 sleep。
 void sleep_us(uint64_t us);
 
 // 当前执行流的 cpu id。宿主侧是线程固定 slot（见 wbs §1.2）。

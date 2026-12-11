@@ -201,6 +201,20 @@ uint32_t allocated_regions() {
     return total;
 }
 
+void byte_stats(uint64_t* total_bytes, uint64_t* used_bytes) {
+    uint64_t total = 0;
+    uint64_t used = 0;
+    for (uint32_t ci = 0; ci < sc::class_count(); ++ci) {
+        os::irq_lock_guard g(g_locks[ci]);
+        for (slab_meta_t* m = g_bins[ci]; m != nullptr; m = m->next) {
+            total += static_cast<uint64_t>(m->nregions) * m->region_size;
+            used += static_cast<uint64_t>(slab_allocated(m)) * m->region_size;
+        }
+    }
+    *total_bytes = total;
+    *used_bytes = used;
+}
+
 uint32_t class_slab_count(uint32_t class_index) {
     if (class_index >= sc::class_count()) {
         return 0;

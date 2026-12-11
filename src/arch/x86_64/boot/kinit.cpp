@@ -1,6 +1,7 @@
 #include "arch/x86_64/core_hardwares/PortDriver.h"
 #include "efi.h"                 // EFI_TIME（RTC 读取）
 #include "arch/x86_64/mem_init.h"
+#include "memory/kemalloc/kemalloc.h"
 #include "log/debug_tmp_ring_buff.h"   // interrupt_log_ring（IRQ-safe 断言/日志环）
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "memory/FreePagesAllocator.h"            // FreePagesAllocator::alloc（4MiB 环内存）
@@ -352,6 +353,14 @@ extern "C" void ap_init()
     gs_u64_write(EACH_CPU_SCHED_CMPLX_GS_INDEX,
                  (uint64_t)&each_cpu_at(fast_get_processor_id()));
     gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&each_cpu_self().sched);
+    // AP 的 per-CPU cache：GS/pid 已可用、FPA 已在线、未进调度器。
+    // 失败不影响正确性（未挂载 CPU 走慢路径），只记录。
+    {
+        kemalloc::status cs = kemalloc::per_cpu_init(fast_get_processor_id());
+        if (cs != kemalloc::status::ok)
+            init_printk("[kemalloc] AP per_cpu_init failed pid=%u (%s)",
+                        (unsigned)fast_get_processor_id(), kemalloc::status_name(cs));
+    }
     init_finish_checkpoint.success_word=~query_x2apicid();
     asm volatile("sfence");
     ap_final_work();

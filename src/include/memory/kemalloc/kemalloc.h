@@ -87,6 +87,12 @@ struct snapshot_t {
     uint32_t meta_slots_used;
     uint32_t pagemap_capacity;
     uint32_t pagemap_used;
+    uint64_t used_bytes;       // slab/extent 已用容量（region/extent 粒度）
+    uint64_t total_bytes;      // kemalloc 当前管理的容量
+    uint64_t free_bytes;       // total - used
+    uint64_t alloc_calls;
+    uint64_t free_calls;
+    uint64_t alloc_fail_calls;
 };
 
 status debug_snapshot(snapshot_t* out);
