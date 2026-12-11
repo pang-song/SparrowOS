@@ -351,7 +351,8 @@ tcache/cache_bin **无锁**（thread-local）。
 
 **Phase 2 — per-CPU cache_bin 快路径**
 - 引入 `cache_bin_t`（纯结构，无 TLS 依赖）；per-CPU 存储用静态
-  `[logical_processor_count][NBINS]` 数组（或 GS 挂载，拍板 §5.7）。
+  `[logical_processor_count][NBINS]` 数组（或 GS 挂载，拍板 §5.7）；
+  挂载入口归 §4.12 的 `per_cpu_init(cpu)`，不进 `enable()`。
 - 批量 fill/flush 语义照 `arena_ptr_array_fill_small`：
   持 bin 锁批量取、锁外分配新 slab、回锁重试。
 - kalloc/kfree 走「快路径弹栈 → 慢路径 bin」，
@@ -713,27 +714,38 @@ FPA 预留。
 
 ---
 
-### 4.12 初始化入口：`kemalloc::enable` 一步上线（2026-12-11 设计方提出）
+### 4.12 初始化入口：`kemalloc::enable` 主干初始化（2026-12-11 设计方修正）
 
 **决定**：把 `exec_env_prepare` 里的 `kpoolmemmgr_t::multi_heap_enable()`
-调用替换为 **`kemalloc::enable()`**——kemalloc 的初始化收口成一个入口，
-启动代码只认「FPA 就绪 → `kemalloc::enable()` → 分配可用」，不再感知内部的
-sc 表、per-CPU cache、extent 池、pbase→idx 表、软配额水位这些条目。
+调用替换为 **`kemalloc::enable()`**——它只完成 kemalloc 的**主干（trunk）
+初始化**：size-class 表、全局元数据（HCB 控制面 / pbase→idx / extent 池）、
+软配额与回收参数、online 门。启动代码只认「FPA 就绪 → `kemalloc::enable()`
+→ 可分配」，不再感知内部条目。
 
-**为什么独立入口而不是继续用 `multi_heap_enable`**：
+**表述修正（设计方）**：此前写成「一步到位完全初始化」不准确。kemalloc 的
+初始化天然分三段，时机与上下文都不同，`enable()` 只负责第一段：
 
-1. 名字已名实不符：`multi_heap_enable` 早就不只「多堆上线」，kemalloc 还要
-   建 size-class 表、per-CPU 桶、extent 元数据池、反查表；
-2. 调用点唯一（`exec_env_prepare.cpp`），收成一个原子门最省心：
-   一个 `KURD_t` 返回、一处 `boot_halt`、一个 `online` 门；
-3. bisect 友好：初始化条目增加时，调用点不变。
+| 段 | 入口 | 调用点 | 内容 |
+|---|---|---|---|
+| **主干** | `enable()` | `exec_env_prepare`（FPA::Init 之后） | sc 表、全局元数据、反查表、配额/回收参数、online 门 |
+| **per-CPU** | `per_cpu_init(cpu)`（命名待定） | BSP：`enable()` 之后；AP：`APs_bringup` | 该 CPU 的 cache_bin / 热点槽绑定；未挂载前该 CPU 走慢路径 |
+| **sweeper** | `start_background()` | `kthread_ymir`（调度器起来后） | `creat_kthread` + 周期/水位线策略 |
+
+**边界说明**：
+
+- `enable()` 之后即可分配——慢路径可用；per-CPU cache 只是加速层，
+  后挂不影响正确性（这也让 BSP 的 per-CPU 初始化可以从 `enable()` 里摘出）。
+- **当前 HCB 路径里「槽位是否预 online」属 kpool 现状实现细节，不进
+  `enable()` 契约**；kemalloc 自己的「初始堆」问题另议（见 §4.11 另议）。
+- sweeper 不能进 `enable()`：此时调度器未起，`creat_kthread` 不可用。
 
 **接口草案**：
 
 ```cpp
 namespace kemalloc {
-    KURD_t enable();             // exec_env_prepare：FPA::Init 返回后调用
-    KURD_t start_background();   // kthread_ymir：调度器起来后再调用（sweeper）
+    KURD_t enable();                   // 主干：exec_env_prepare
+    KURD_t per_cpu_init(uint32_t cpu); // per-CPU cache：BSP / AP bring-up
+    KURD_t start_background();         // sweeper：kthread_ymir
     bool   is_enabled();
 }
 ```
@@ -741,16 +753,12 @@ namespace kemalloc {
 迁移期 `kpoolmemmgr_t::multi_heap_enable()` 保留为 `kemalloc::enable()` 的
 薄别名；`kalloc / kfree / realloc` 签名与 `KURD_t` 错误模型不变。
 
-**「一步到位」的边界（不能承诺什么）**：
+**为什么独立入口而不是继续用 `multi_heap_enable`**：
 
-| 条目 | 归 `enable()` | 说明 |
-|---|---|---|
-| sc 表（`sc_boot` 一次算） | ✅ | 纯计算，无分配 |
-| HCB 控制面 / pbase→idx / extent 元数据池 | ✅ | 由 FPA 直取（`BUDDY_ALLOC_EXACT`），**不得走 `operator new`** |
-| BSP 的 per-CPU 快路径 | ✅ | 启动期就要能分配，BSP 首堆可预 online |
-| 软配额水位 / 回收阈值登记 | ✅ | 只写常量与全局量 |
-| AP 的 per-CPU cache | ❌ | AP 在 `APs_bringup` 才起，由 AP 侧 bring-up 钩子初始化 |
-| sweeper kthread | ❌ | `enable()` 时调度器未起，`creat_kthread` 不可用 → `start_background()` |
+1. 名字已名实不符：`multi_heap_enable` 早就不只「多堆上线」；
+2. 调用点唯一（`exec_env_prepare.cpp`），收成一个原子门最省心：
+   一个 `KURD_t` 返回、一处 `boot_halt`、一个 `online` 门；
+3. bisect 友好：初始化条目增加时，调用点不变。
 
 **不变量（与 S0–S4 启动链对齐，见 §1.1.1）**：
 
@@ -803,6 +811,10 @@ namespace kemalloc {
 
 （内存预算已定案，见 §4.10：只做软配额 + sweeper 压力；FPA 保持只认
 BCB 数组的简洁，不在其内做保留区/优先级。不再列入待拍板。）
+
+（kemalloc 的「初始堆」另议：第一个可承载 slab/extent 的堆如何取得、何时
+预置，与 §4.12 的 `enable()` 主干初始化分开讨论；当前 kpool 路径里 HCB
+槽位是否预 online 不构成 kemalloc 的契约。）
 
 ---
 
