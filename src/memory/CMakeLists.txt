@@ -17,6 +17,9 @@ set(MEMORY_SOURCE
 
 add_library(Mem_module OBJECT ${MEMORY_SOURCE})
 
+# kemalloc 主干（Phase 0/1）：仅登记编译目标，本阶段不注入 kernel.elf。
+add_subdirectory(kemalloc)
+
 # 设置私有包含目录，指定编译时需要的头文件搜索路径
 # 包括上层目录的include目录和当前目录下的includes目录
 target_include_directories(Mem_module PRIVATE
