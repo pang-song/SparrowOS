@@ -1,8 +1,11 @@
 // kemalloc 宿主移植层：posix_memalign 页后端 + pthread_mutex + clock。
 //
-// 这是 WBS §1.1 表格的宿主列。页块登记表用于 os::locate_pages（地址 -> slab
-// 反查）；本表只在页粒度上记录，不是每分配头。宿主侧 irq_save/restore 为
-// no-op：测试环境约定不发送 kill/信号（wbs §1.2）。
+// 地址 -> slab/extent 的映射由核心 pagemap 维护，这里不再保留页块登记表。
+// 宿主侧 irq_save/restore 为 no-op：测试环境约定不发送 kill/信号（wbs §1.2）。
+//
+// cpu_id：每个线程在首次调用时分配一个终生固定的 slot（0..N-1），
+// 由测试程序通过 kemalloc::set_max_cpus() 约束上限；不用 sched_getcpu()
+// （线程迁移会破坏 per-CPU cache 独占假设）。
 
 #include "memory/kemalloc/port.h"
 
@@ -12,29 +15,18 @@
 #include <time.h>
 
 #include <cstdio>
-#include <map>
-#include <mutex>
 
 namespace kemalloc {
 namespace os {
 
 namespace {
 
-struct registry_t {
-    std::mutex mutex;
-    std::map<uintptr_t, size_t> blocks;  // base -> bytes
-};
-
-registry_t& registry() {
-    static registry_t r;
-    return r;
-}
-
 pthread_mutex_t* mutex_of(lock_t& lock) {
     return *reinterpret_cast<pthread_mutex_t**>(lock.storage);
 }
 
-thread_local uint32_t t_cpu_id = 0;
+uint32_t g_next_cpu_slot = 0;
+thread_local int32_t t_cpu_slot = -1;
 
 }  // namespace
 
@@ -64,44 +56,12 @@ void* alloc_pages(size_t bytes, uint8_t align_log2) {
     if (posix_memalign(&p, align, bytes) != 0 || p == nullptr) {
         return nullptr;
     }
-    {
-        registry_t& r = registry();
-        std::lock_guard<std::mutex> g(r.mutex);
-        r.blocks.insert({reinterpret_cast<uintptr_t>(p), bytes});
-    }
     return p;
 }
 
 void free_pages(void* base, size_t bytes) {
-    if (base == nullptr) {
-        return;
-    }
-    {
-        registry_t& r = registry();
-        std::lock_guard<std::mutex> g(r.mutex);
-        r.blocks.erase(reinterpret_cast<uintptr_t>(base));
-    }
     (void)bytes;
     ::free(base);
-}
-
-bool locate_pages(void* ptr, page_block& out) {
-    registry_t& r = registry();
-    std::lock_guard<std::mutex> g(r.mutex);
-    auto it = r.blocks.upper_bound(reinterpret_cast<uintptr_t>(ptr));
-    if (it == r.blocks.begin()) {
-        return false;
-    }
-    --it;
-    uintptr_t base = it->first;
-    size_t bytes = it->second;
-    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    if (p < base || p >= base + bytes) {
-        return false;
-    }
-    out.base = reinterpret_cast<void*>(base);
-    out.bytes = bytes;
-    return true;
 }
 
 uint64_t now_us() {
@@ -111,10 +71,25 @@ uint64_t now_us() {
            static_cast<uint64_t>(ts.tv_nsec) / 1000ull;
 }
 
-uint32_t cpu_id() { return t_cpu_id; }
+uint32_t cpu_id() {
+    if (t_cpu_slot < 0) {
+        t_cpu_slot = static_cast<int32_t>(__atomic_fetch_add(&g_next_cpu_slot, 1, __ATOMIC_RELAXED));
+    }
+    return static_cast<uint32_t>(t_cpu_slot);
+}
 
-uint64_t irq_save() { return 0; }
-void irq_restore(uint64_t token) { (void)token; }
+// 假 IF：仅用于观测 guard 嵌套/失败回滚语义；不做信号屏蔽。
+thread_local bool t_irq_disabled = false;
+
+uint64_t irq_save() {
+    bool prev = t_irq_disabled;
+    t_irq_disabled = true;
+    return prev ? 1 : 0;
+}
+
+void irq_restore(uint64_t token) { t_irq_disabled = (token != 0); }
+
+bool irq_disabled() { return t_irq_disabled; }
 
 void fatal(const char* msg) {
     fprintf(stderr, "[kemalloc fatal] %s\n", msg ? msg : "(null)");

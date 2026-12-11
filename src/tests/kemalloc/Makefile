@@ -1,16 +1,15 @@
-# kemalloc 宿主验证入口（Phase 0 + Phase 1）
+# kemalloc 宿主验证入口（Phase 0/1/2/3）
 #
-#   make run                 单线程正确性 + 随机扰动 + 不变量巡检
+#   make run                 默认 4096 + 8192 两档 SMALL_MAX
 #   make asan                ASan + UBSan 同一套测试
+#   make tsan                TSan 并发冒烟（自定义原子用 GCC 内建）
 #   make compile-kernel-flags 核心 TU 用内核 flags 只编译（不链接）
-#
-# 核心 TU 与内核共用；宿主差异只在 host_port.cpp。
 
 CXX      ?= g++
 ROOT     := ../..
 INC      := $(ROOT)/include
 CORE_DIR := $(ROOT)/memory/kemalloc
-CORE     := sc slab kemalloc
+CORE     := sc slab meta_pool pagemap bins extent cache kemalloc
 CORE_SRC := $(addprefix $(CORE_DIR)/,$(addsuffix .cpp,$(CORE)))
 
 HOST_FLAGS := -std=c++23 -pthread -g -O2 -I$(INC) \
@@ -23,19 +22,28 @@ KERNEL_FLAGS := -std=c++23 -O2 -I$(INC) -Werror=class-memaccess \
                 -fno-rtti -fno-PIC -mgeneral-regs-only -mno-red-zone \
                 -fno-stack-protector -DKERNEL_MODE
 
-.PHONY: run asan compile-kernel-flags clean
+.PHONY: run asan tsan compile-kernel-flags clean
 
 run: test.x
-	./test.x
+	./test.x --small-max=4096
+	./test.x --small-max=8192
 
 test.x: test_main.cpp host_port.cpp $(CORE_SRC)
 	$(CXX) $(HOST_FLAGS) -o $@ $^
 
 asan: test_asan.x
-	./test_asan.x
+	./test_asan.x --small-max=4096
+	./test_asan.x --small-max=8192
 
 test_asan.x: test_main.cpp host_port.cpp $(CORE_SRC)
 	$(CXX) $(HOST_FLAGS) -O1 -fsanitize=address,undefined \
+	    -fno-omit-frame-pointer -o $@ $^
+
+tsan: test_tsan.x
+	./test_tsan.x --small-max=4096 --quick
+
+test_tsan.x: test_main.cpp host_port.cpp $(CORE_SRC)
+	$(CXX) $(HOST_FLAGS) -O1 -fsanitize=thread \
 	    -fno-omit-frame-pointer -o $@ $^
 
 compile-kernel-flags:
@@ -47,5 +55,5 @@ compile-kernel-flags:
 	@echo "kernel-flags compile OK"
 
 clean:
-	rm -f test.x test_asan.x
+	rm -f test.x test_asan.x test_tsan.x
 	rm -rf build-kflags
