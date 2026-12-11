@@ -7,15 +7,15 @@
 // ════════════════════════════════════════════════════════════════
 // page_frame_state_mgr — 页框状态管理器（原 all_pages_arr 重构）
 //
-// 持有数据（adopt 一次性构建，唯一权威结构）：
+// 持有数据（adopt 一次性落账，唯一权威结构）：
 //   - pages_arr（page[] 状态数组，1B/页）：init 穿越的 mem_map，收养即冻结不覆写
-//   - intervals[]（有序区间数组）：base + numof4kbpgs + baseidx_in_memmap，
-//     既作 phyaddr → mem_map 索引二分定位表，也作可分配区域边界
+//   - free_segs（信息包内 free_seg_descriptors_table 只读指针）+ phymem_segments：
+//     区间 base / 页数 / mem_map 下标按需解析，零拷贝、零分配
 //   - early_alloc_closed：初始分配关闭控制位
 //
-// 空闲段（free runs）不持有：是 intervals + mem_map 的投影。FPA 收养直接拿
-// intervals_snapshot() 的全量 interval 副本（摘除 scan_base_idx 字段，无论状态），
-// 由 FPA 新初始化自行分桶、从脏 order-0 向上折叠，无需预解析 run 表。
+// 空闲段（free runs）不持有：是区间 + mem_map 的投影。FPA 收养经
+// interval_at() 逐条解析（零分配、不拷贝，无论状态），由 FPA 新初始化
+// 自行分桶、从脏 order-0 向上折叠，无需预解析 run 表。
 //
 // 状态接口分两类：
 //   - 物理地址型（state_set / state_query / kind_check）：经 intervals 定位，
@@ -37,24 +37,32 @@ public:
         entry_t* entries;
     };*/
     //不需要
+public:
+    // 区间只读视图：每次按需从 free_segs_descriptors_table + phymem_segments
+    // 解析，不复制、不占内存。scan 游标已删除（early_alloc 只在 FPA 构造期用
+    // 个位数次，从区间头扫描足够）。
+    struct interval_view_t {
+        phyaddr_t base;               // 经全局 phymem_segments 解析的物理基址
+        uint64_t  numof4kbpgs;
+        uint64_t  baseidx_in_memmap;
+    };
+
 private:
     static page*    pages_arr;             // mem_map 状态数组（权威账本）
     static uint64_t pages_arr_entry_count; // = pages_arr 字节数（sizeof(page)==1）
     static bool     early_alloc_closed;    // 初始分配关闭控制位
 
-    // 有序区间数组（adopt 从 free_segs_descriptors + phymem_segments 解析构建）
-    struct interval_t {
-        uint64_t base;               // 经全局 phymem_segments 解析（纯洁视图逐字拷贝）
-        uint64_t numof4kbpgs;
-        uint64_t baseidx_in_memmap;
-        uint64_t scan_base_idx;
-    };
-    static interval_t* intervals;
-    static uint64_t    intervals_count;
+    // 信息包内 free_seg_descriptors_table 的只读指针（transfer_package，
+    // 终身有效）；区间随用随解析，不落副本。
+    static const free_seg_descriptor_t* free_segs;
+    static uint64_t                     intervals_count;
 
-    static interval_t* locate_interval(phyaddr_t base);   // 二分定位
+    // 二分定位：返回区间下标；未命中返回 intervals_count
+    static uint64_t locate_interval_idx(phyaddr_t base);
 
 public:
+    // 按索引解析区间（FPA 逐条遍历用）：非法下标 / 越界返回 false。
+    static bool interval_at(uint64_t idx, interval_view_t* out);
     // 收养（exec_env_prepare 早期，早于 FPA）：
     //   pages_arr_file — pages_arr movable 资产（纯物理描述符 base_ppn/size，无 KMMU
     //                     映射）。本模块经主窗口（PHYACC_VA）把物理基址重链成可访问
@@ -83,21 +91,14 @@ public:
     // 下标 → 物理基址；下标越界/无归属区间返回 SRC_LOC()
     static loc_code_t page_idx_to_phyaddr(uint64_t idx, phyaddr_t* out_phyaddr);
 
-    // ── 内部 interval 数组暴露（FPA 收养用）──
-    // 副本结构：摘除 scan_base_idx
-    struct interval_desc_t {
-        uint64_t base;               // 经全局 phymem_segments 解析的物理基址
-        uint64_t numof4kbpgs;
-        uint64_t baseidx_in_memmap;  // 对应区间起始页在 pages_arr 的条目下标
-    };
+    // ── 内部区间内存暴露（FPA 收养用，零拷贝）──
     static uint64_t intervals_count_get();   // 内部区间总数
-    // 堆上分配全部 interval 的副本（摘除 scan_base_idx 字段，不按状态/光标过滤——
-    //   FPA 新初始化自行分桶、从脏 order-0 向上折叠）；副本归调用方所有（delete[]）。
-    // 失败返回 nullptr 且 out_count 置 0。
-    static interval_desc_t* intervals_snapshot(uint64_t* out_count);
+    // 逐条解析：idx 越界或 free_seg 引用越界返回 false。
+    //   FPA::Init 只读 base / numof4kbpgs，按状态/光标过滤由调用方自行决定。
+    //   不复制、不分配；每次调用重新解析（区间数很小，boot 期一次遍历）。
 
     // ── 单地址 → 所属区间描述（批量读账本的入口）──
-    // 与 intervals_snapshot 的差别：只要落在某个区间内的一个物理地址，就把该
+    // 与 intervals_view 的差别：只要落在某个区间内的一个物理地址，就把该
     // 区间的「物理基址 / 页数 / pages_arr 起始下标 / 该下标对应的 VA」一次性给出。
     // 调用方拿到 pages 指针后可直接线性读账本，不必逐页再做区间二分定位。
     // 约束：区间内页在 pages_arr 中连续，且 pages[i] 对应物理页 base + i*4096。

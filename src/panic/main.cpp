@@ -201,20 +201,13 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
     panic_serial_backend_attach();
 
     // ── /boot.cfg.blob：bbs 交的解包区（v10）就在物理窗里，直接读同一份 blob ──
-    //   必须在 panic_rfs::probe() 之前：目标卷 UUID 现在由 panic 自己从 blob 解析。
-    //   校验/解析走三端共享 core；失败只回默认（不 halt）。
-    const uint32_t cfg_applied = panic_boot_cfg_load(bbs, g_pa_window_vbase);
-    {
-        const boot_cfg_stat* cs = panic_boot_cfg_stat();
-        panic_log::printk("boot.cfg: pa=0x%lx size=%u status=%s applied=%u "
-                          "foreign=%u unknown=%u invalid=%u dump=%u\n",
-                          (unsigned long)bbs->boot_cfg_pa,
-                          (unsigned)bbs->boot_cfg_size,
-                          boot_cfg_status_name(cs->status),
-                          (unsigned)cfg_applied, (unsigned)cs->foreign,
-                          (unsigned)cs->unknown, (unsigned)cs->invalid,
-                          (unsigned)panic_boot_cfg_dump_mode());
-    }
+    //   必须在 panic_rfs::probe() 之前：目标卷 UUID 由 panic 自己从 blob 现场解析。
+    //   校验/解析走三端共享的 blob_praser；失败只回默认（不 halt）。
+    panic_boot_cfg_load(bbs, g_pa_window_vbase);
+    panic_log::printk("boot.cfg: pa=0x%lx size=%u dump=%u\n",
+                      (unsigned long)bbs->boot_cfg_pa,
+                      (unsigned)bbs->boot_cfg_size,
+                      (unsigned)panic_boot_cfg_dump_mode());
 
     // ── 页框级 MM：在 init 交接的 mem_map 上重建账本 ──
     //   ledger 失败不影响跳转：屏幕/串口照旧，只是不能分配页。

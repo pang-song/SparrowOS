@@ -30,20 +30,20 @@ target_include_directories(boot_util_module PRIVATE
 # 宪法 §1.3 的标准 freestanding 选项组，见 cmake/interface-flags.cmake §6
 target_link_libraries(boot_util_module PRIVATE freestanding_module_flags)
 
-# ── /boot.cfg 的共享解析/落地核心（init / kernel / panic 三端同一批 .o）──
-# 收进来的是「文本 → schema → boot_cfg_t」这条链，不含任何平台依赖：
-#   · 三端必须看到完全相同的解析与落地行为，因此不能各自把源文件编一遍；
-#   · 新增键只改 boot_cfg_core.cpp 的 apply_entry，不再三端各写一份。
-set(boot_cfg_core_SOURCE
-    ${CMAKE_CURRENT_SOURCE_DIR}/boot_cfg_core.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/text_cfg.cpp
+# ── /boot.cfg 的共享只读解析 + 取值助手（init / kernel / panic 三端同一批 .o）──
+# 去中心化后（Docs/boot_cfg_decentralize_draft.md 段④）只剩两件东西：
+#   · boot_blob_praser.cpp：blob 线格式的只读解析器（三端必须逐字节一致）；
+#   · boot_cfg_view.cpp   ：knob_bool / knob_int / knob_token / knob_text 薄助手。
+# 集中式 boot_cfg_core.cpp（schema → boot_cfg_t）已拆除；新增键不再改任何中心表。
+set(boot_cfg_view_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/boot_blob_praser.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/boot_cfg_view.cpp
 )
 
-add_library(boot_cfg_core_module OBJECT ${boot_cfg_core_SOURCE})
+add_library(boot_cfg_view_module OBJECT ${boot_cfg_view_SOURCE})
 
-target_include_directories(boot_cfg_core_module PRIVATE
+target_include_directories(boot_cfg_view_module PRIVATE
     ${CMAKE_SOURCE_DIR}/src/include
 )
 
-target_link_libraries(boot_cfg_core_module PRIVATE freestanding_module_flags)
+target_link_libraries(boot_cfg_view_module PRIVATE freestanding_module_flags)

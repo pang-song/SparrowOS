@@ -164,7 +164,6 @@ bool nm_restore(task* t)
         // 且 vbase 是页对齐堆基址 ⇒ 用户指针天然 64 B 对齐。
         KURD_t kurd{};
         const alloc_flags_t flags = {
-            .force_first_linekd_heap          = false,
             .is_when_realloc_force_new_addr   = false,
             .align_require_log2               = 6,
         };

@@ -2,6 +2,10 @@
 #include "memory/all_pages_arr.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/AddresSpace.h"
+#ifndef TEST_MODE
+#include "memory/main_phyaddr_access_window.h"   // main_window_vbase / PHYACC_VA
+#include "arch/x86_64/mem_init.h"                // Kspace_phyaddr_access_window
+#endif
 #include "boot/panic_v2.h"
 #include "util/OS_utils.h"
 #include <cstring>
@@ -14,22 +18,6 @@
 //   - 8B data_meta        vs  16B buddy_meta
 //   - next-fit scan+cache vs  per-order buddy cache + split/coalesce
 // ════════════════════════════════════════════════════════════════
-
-// first_linekd_heap 的静态 BSS 数据
-//
-// 必须与 kpoolmemmgr_t::HCB_DEFAULT_SIZE（2MB）一致：linktime_init() 用
-// HCB_DEFAULT_SIZE 写 total_size_ / total_bits_，数组若更大，多出来的尾部
-// 永远不会被 bitmap 覆盖，is_addr_belong() 也判不进去 —— 纯属白占 BSS。
-constexpr uint32_t DEFAULT_FIRST_HEAP_SIZE  = 0x200000;  // 2MB，与 HCB_DEFAULT_SIZE 一致
-constexpr uint32_t DEFAULT_FIRST_BITMAP_SIZE = DEFAULT_FIRST_HEAP_SIZE / 8 / 8;  // 2MB/64 = 32KB
-uint8_t first_heap[DEFAULT_FIRST_HEAP_SIZE];
-uint8_t first_heap_bitmap[DEFAULT_FIRST_BITMAP_SIZE];
-
-// HCB_DEFAULT_SIZE 在非 TEST_MODE 下是 private，无法直接引用，用数值断言锁住。
-static_assert(DEFAULT_FIRST_HEAP_SIZE == 0x200000,
-              "first_heap must match kpoolmemmgr_t::HCB_DEFAULT_SIZE");
-static_assert(DEFAULT_FIRST_BITMAP_SIZE == (0x200000 / 8 / 8),
-              "first_heap bitmap must cover 2MiB at 1bit/8B");
 
 // ═══ KURD 位置级模板 — <LOCATION_CODE_KPOOLMEMMGR_HCB> ═══
 
@@ -101,14 +89,18 @@ void kpoolmemmgr_t::HCB_v2::check_canary(uint8_t* user_ptr, uint32_t user_size,
 {
     uint32_t total_bytes = (uint32_t)(total_bits_alloced * BYTES_PER_BIT);
     uint32_t canary_start = sizeof(data_meta) + user_size;
-    if (total_bytes > canary_start) {
-        uint32_t pad = total_bytes - canary_start;
-        for (uint32_t i = 0; i < pad; i++) {
-            if (user_ptr[user_size + i] != 0xFF) {
-                // 0xFF canary 被破坏 → 越界写
-                // 返回后由调用方处理
-                break;
-            }
+    if (total_bytes <= canary_start)
+        return;
+
+    uint32_t pad = total_bytes - canary_start;
+    for (uint32_t i = 0; i < pad; i++) {
+        if (user_ptr[user_size + i] != 0xFF) {
+            // 0xFF canary 被破坏 = 越界写。堆是程序自己算指针，飘向不可预判，
+            // 这里不能静默：按 METADATA_DESTROYED 同口径 panic（设计方 2026-12-11 拍板）。
+            // 复盘口径见 Docs/MemoryManagement/kpool_phyacc_directmap_draft.md §4.4。
+            panic_v2(nullptr,
+                     "kpool: canary corrupted (off=%u/%u size=%u)",
+                     (unsigned)i, (unsigned)pad, (unsigned)user_size);
         }
     }
 }
@@ -260,32 +252,6 @@ bool kpoolmemmgr_t::HCB_v2::bitmap_scan_from(uint64_t start, uint64_t needed,
     return false;
 }
 
-// ═══ first_linekd_heap: BSS static ═══
-
-void kpoolmemmgr_t::HCB_v2::linktime_init()
-{
-    vbase_       = (uint64_t)first_heap;
-    total_size_  = HCB_DEFAULT_SIZE;
-    total_bits_  = total_size_ / BYTES_PER_BIT;
-    data_pbase   = 0;
-
-    bitmap_va_   = (uint64_t)first_heap_bitmap;
-    bitmap_pbase = 0;
-    bitmap_bytes_ = (total_bits_ + 7) / 8;  // round up to byte
-
-    // Clear bitmap
-    __builtin_memset((void*)bitmap_va_, 0, bitmap_bytes_);
-
-    // Init scan cache: entire heap is free
-    cache_ = {};
-    cache_.free_bit_count = total_bits_;
-    cache_.largest_free_hint = total_bits_;
-    valid = true;
-
-    stat_alloc = stat_free = stat_alloc_fail = stat_oom = 0;
-    stat_realloc_expand = stat_scan_fail = 0;
-}
-
 #ifdef TEST_MODE
 void kpoolmemmgr_t::HCB_v2::test_init(vaddr_t data_va, vaddr_t bitmap_va, uint32_t size)
 {
@@ -293,6 +259,7 @@ void kpoolmemmgr_t::HCB_v2::test_init(vaddr_t data_va, vaddr_t bitmap_va, uint32
     total_size_  = size;
     total_bits_  = total_size_ / BYTES_PER_BIT;
     data_pbase   = 0;
+    owns_phys    = false;
 
     bitmap_va_   = bitmap_va;
     bitmap_pbase = 0;
@@ -310,9 +277,9 @@ void kpoolmemmgr_t::HCB_v2::test_init(vaddr_t data_va, vaddr_t bitmap_va, uint32
 }
 #endif
 
-// ═══ online — 动态 HCB 初始化（物理页分配 + 映射） ═══
+// ═══ online — 动态 HCB 初始化（物理页分配 + 主窗口直映射） ═══
 
-KURD_t kpoolmemmgr_t::HCB_v2::online(uint32_t size, vaddr_t data_va, vaddr_t bitmap_va)
+KURD_t kpoolmemmgr_t::HCB_v2::online(uint32_t size)
 {
     using namespace MEMMODULE_LOCATIONS::KPOOLMEMMGR_HCB_EVENTS;
     KURD_t success = kurd_default_success();
@@ -325,38 +292,43 @@ KURD_t kpoolmemmgr_t::HCB_v2::online(uint32_t size, vaddr_t data_va, vaddr_t bit
         return error;
     }
 
-    // data_va 必须 2MB 对齐
-    if (data_va & ((1ULL << 21) - 1)) {
+    // 反查表以 pbase>>21 为键，隐含「每个堆恰好 2MB 且 2MB 对齐」。
+    // 改堆尺寸必须同时换索引方案，不能只改常量。
+    if (size != HCB_DEFAULT_SIZE)
         return error;
-    }
 
-    vbase_      = data_va;
+#ifdef TEST_MODE
+    // 宿主单测没有真 FPA / 主窗口：动态堆请走 test_init()。
+    (void)size;
+    return error;
+#else
+    // 前置闸门：PHYACC_VA 是纯加法宏，窗口未就绪时会把 PA 当 VA 用。
+    if (main_window_vbase == 0 || Kspace_phyaddr_access_window.byte_cnt() == 0)
+        return error;
+
     total_size_ = size;
     total_bits_ = total_size_ / BYTES_PER_BIT;
 
-    // 分配 data 物理页 (2MB aligned)
+    // 分配 data 物理页 (2MB aligned)。物理块是唯一真相，VA 由窗口派生。
     {
         buddy_alloc_params params = BUDDY_ALLOC_ALWAYS_TRY;
         params.align_log2 = 21;
         KURD_t kurd;
         data_pbase = FreePagesAllocator::alloc(size, params, page_state_t::kernel_pinned, kurd);
-        if (!success_all_kurd(kurd)) return kurd;
-    }
-
-    // 映射 data 区域
-    vm_interval interval = {
-        .vpn = data_va >> 12,
-        .ppn = data_pbase >> 12,
-        .npages = size >> 12,
-        .access = KspacePageTable::PG_RW,
-    };
-    {
-        KURD_t kurd = KspacePageTable::enable_VMentry(interval);
         if (!success_all_kurd(kurd)) {
-            FreePagesAllocator::free(data_pbase, size);
             data_pbase = 0;
             return kurd;
         }
+    }
+
+    // 对齐 + 窗口上界自证（不靠「反正 pbase 对齐」的口头约定）。
+    vbase_ = PHYACC_VA(data_pbase);
+    if ((vbase_ & ((1ULL << 21) - 1)) ||
+        data_pbase + size > Kspace_phyaddr_access_window.byte_cnt()) {
+        FreePagesAllocator::free(data_pbase, size);
+        data_pbase = 0;
+        vbase_     = 0;
+        return error;
     }
 
     // 分配 bitmap 物理页
@@ -367,34 +339,27 @@ KURD_t kpoolmemmgr_t::HCB_v2::online(uint32_t size, vaddr_t data_va, vaddr_t bit
         bitmap_pbase = FreePagesAllocator::alloc(bm_alloc, BUDDY_ALLOC_ALWAYS_TRY,
                                                   page_state_t::kernel_pinned, kurd);
         if (!success_all_kurd(kurd)) {
-            KspacePageTable::disable_VMentry(interval, kurd);
+            bitmap_pbase = 0;
             FreePagesAllocator::free(data_pbase, size);
             data_pbase = 0;
+            vbase_     = 0;
             return kurd;
         }
     }
 
-    // 映射 bitmap
-    vm_interval bm_interval = {
-        .vpn = bitmap_va >> 12,
-        .ppn = bitmap_pbase >> 12,
-        .npages = bm_alloc >> 12,
-        .access = KspacePageTable::PG_RW,
-    };
-    {
-        KURD_t kurd = KspacePageTable::enable_VMentry(bm_interval);
-        if (!success_all_kurd(kurd)) {
-            FreePagesAllocator::free(bitmap_pbase, bm_alloc);
-            bitmap_pbase = 0;
-            KspacePageTable::disable_VMentry(interval, kurd);
-            FreePagesAllocator::free(data_pbase, size);
-            data_pbase = 0;
-            return kurd;
-        }
+    bitmap_va_ = PHYACC_VA(bitmap_pbase);
+    if (bitmap_va_ & 0x7) {
+        FreePagesAllocator::free(bitmap_pbase, bm_alloc);
+        bitmap_pbase = 0;
+        FreePagesAllocator::free(data_pbase, size);
+        data_pbase = 0;
+        vbase_     = 0;
+        return error;
     }
-    bitmap_va_=bm_interval.vbase();
+
     // 清 bitmap, 初始化为全空闲
     __builtin_memset((void*)bitmap_va_, 0, bitmap_bytes_);
+    owns_phys = true;
     cache_ = {};
     cache_.free_bit_count = total_bits_;
     cache_.largest_free_hint = total_bits_;
@@ -403,6 +368,7 @@ KURD_t kpoolmemmgr_t::HCB_v2::online(uint32_t size, vaddr_t data_va, vaddr_t bit
     stat_alloc = stat_free = stat_alloc_fail = stat_oom = 0;
     stat_realloc_expand = stat_scan_fail = 0;
     return success;
+#endif
 }
 
 // ═══ offline — 归还物理页 + 解映射 ═══
@@ -417,44 +383,26 @@ KURD_t kpoolmemmgr_t::HCB_v2::offline()
 
     if (!valid) return error;
 
-    // 归还 bitmap 物理页
-    if (bitmap_pbase != 0) {
+    // 主窗口直映射：不反映射、不做 TLB shootdown，只归还 FPA 物理页。
+    if (owns_phys && bitmap_pbase != 0) {
         uint64_t bm_size = (bitmap_bytes_ + 0xFFF) & ~0xFFFULL;
-        KURD_t kurd;
-        vm_interval bm_int = {
-            .vpn = bitmap_va_ >> 12,
-            .ppn = bitmap_pbase >> 12,
-            .npages = bm_size >> 12,
-            .access = KspacePageTable::PG_RW,
-        };
-        seg_to_pages_info_pakage_t pak = KspacePageTable::disable_VMentry(bm_int, kurd);
+        KURD_t kurd = FreePagesAllocator::free(bitmap_pbase, bm_size);
         if (error_kurd(kurd)) return kurd;
-        kurd = FreePagesAllocator::free(bitmap_pbase, bm_size);
-        if (error_kurd(kurd)) return kurd;
-        broadcast_invalidate_tlb(&pak);
         bitmap_pbase = 0;
     }
 
-    // 归还 data 物理页
-    if (data_pbase != 0) {
-        KURD_t kurd;
-        vm_interval intv = {
-            .vpn = vbase_ >> 12,
-            .ppn = data_pbase >> 12,
-            .npages = total_size_ >> 12,
-            .access = KspacePageTable::PG_RW,
-        };
-        seg_to_pages_info_pakage_t pak = KspacePageTable::disable_VMentry(intv, kurd);
+    if (owns_phys && data_pbase != 0) {
+        KURD_t kurd = FreePagesAllocator::free(data_pbase, total_size_);
         if (error_kurd(kurd)) return kurd;
-        kurd = FreePagesAllocator::free(data_pbase, total_size_);
-        if (error_kurd(kurd)) return kurd;
-        broadcast_invalidate_tlb(&pak);
         data_pbase = 0;
     }
 
+    owns_phys = false;
     valid = false;
     vbase_ = 0;
+    bitmap_va_ = 0;
     total_size_ = 0;
+    last_alloc_us = 0;
     return success;
 }
 
@@ -605,9 +553,8 @@ KURD_t kpoolmemmgr_t::HCB_v2::alloc(void*& addr, uint32_t size, alloc_flags_t fl
     // Write metadata
     data_meta* meta = meta_from_ptr(addr);
     meta->data_size      = size;
-    meta->alloc_flags    = (uint8_t)(flags.force_first_linekd_heap |
-                                     (flags.is_when_realloc_force_new_addr << 1) |
-                                     (flags.align_require_log2 << 2));
+    meta->alloc_flags    = (uint8_t)(flags.is_when_realloc_force_new_addr |
+                                     (flags.align_require_log2 << 1));
     meta->magic          = 0;
     meta->align_pad_bits = align_pad;
 
@@ -711,6 +658,9 @@ KURD_t kpoolmemmgr_t::HCB_v2::realloc(void*& ptr, uint32_t new_size, alloc_flags
     uint32_t old_size   = meta->data_size;
     uint32_t old_bits   = bits_needed(old_size);
     uint32_t new_bits   = bits_needed(new_size);
+
+    // 越界写被下一次 realloc 静默覆盖之前先抓住（失败即 panic，见 check_canary）。
+    check_canary((uint8_t*)ptr, old_size, old_bits);
 
     if (new_bits == old_bits) {
         // Same block size — just update data_size and canary

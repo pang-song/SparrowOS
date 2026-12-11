@@ -22,6 +22,7 @@
 #include "abi/src_loc.h"
 #include "arch/x86_64/core_hardwares/rtc.h"   // macro_tm_to_epoch_sec
 #include "boot/boot_cfg.h"
+#include "boot/boot_cfg_view.h"               // knob_int / knob_text（去中心化取值）
 #include "ktime.h"
 #include "log/exec_log_slice.h"
 #include "log/printk.h"
@@ -466,11 +467,15 @@ bool hexpect_matching(uint32_t nonce, uint64_t deadline_us)
 
 bool handshake()
 {
+    const blob_praser* const cfg = boot_cfg_view();
+    int retries    = 5;      // 默认 5 次
+    int timeout_ms = 1000;   // 默认 1000 ms
+    (void)knob_int(cfg, "spdb.handshake_retries", 0, 100, &retries);
+    (void)knob_int(cfg, "spdb.handshake_timeout_ms", 1, 60000, &timeout_ms);
+
     const uint32_t attempts =
-        g_boot_cfg.spdb_handshake_retries == 0 ? 1u
-                                               : g_boot_cfg.spdb_handshake_retries;
-    const uint64_t timeout_us =
-        static_cast<uint64_t>(g_boot_cfg.spdb_handshake_timeout_ms) * 1000ull;
+        retries == 0 ? 1u : static_cast<uint32_t>(retries);
+    const uint64_t timeout_us = static_cast<uint64_t>(timeout_ms) * 1000ull;
 
     g_ctx.nonce = rdtsc_low();
     for (uint32_t i = 0; i < attempts; ++i) {
@@ -715,20 +720,25 @@ void free_tx_pages()
 
 bool build_frontend()
 {
-    // ① 三键互锁。
-    if (g_boot_cfg.kshell_frontend != 2) {
-        pr_err("[spdb] frontend not selected (kshell.frontend=%u)\n",
-               static_cast<unsigned>(g_boot_cfg.kshell_frontend));
+    // ① 三键互锁。配置就地取值：frontend 默认 4（script），驱动/MAC 默认空。
+    const blob_praser* const cfg = boot_cfg_view();
+    int frontend = 4;
+    (void)knob_int(cfg, "kshell.frontend", 0, 4, &frontend);
+    if (frontend != 2) {
+        pr_err("[spdb] frontend not selected (kshell.frontend=%d)\n", frontend);
         return false;
     }
-    const char* driver = g_boot_cfg.spdb_nic_driver;
+    char driver[BOOT_CFG_TEXT_STR_MAX + 1] = { 0 };
+    (void)knob_text(cfg, "spdb.nic.driver", driver, sizeof(driver));
     if (!streq(driver, "e1000e") && !streq(driver, "r8169")) {
         pr_err("[spdb] invalid spdb.nic.driver '%s'\n", driver);
         return false;
     }
     uint8_t tester_mac[6] = {0};
-    if (!parse_mac(g_boot_cfg.spdb_tester_mac, tester_mac)) {
-        pr_err("[spdb] invalid spdb.tester.mac '%s'\n", g_boot_cfg.spdb_tester_mac);
+    char    mac_text[BOOT_CFG_TEXT_STR_MAX + 1] = { 0 };
+    (void)knob_text(cfg, "spdb.tester.mac", mac_text, sizeof(mac_text));
+    if (!parse_mac(mac_text, tester_mac)) {
+        pr_err("[spdb] invalid spdb.tester.mac '%s'\n", mac_text);
         return false;
     }
 

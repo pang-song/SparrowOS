@@ -8,7 +8,8 @@
 #include "memory/all_pages_arr.h"
 #include "memory/FreePagesAllocator.h" // get_total_budget_bytes / get_free_bytes
 #include "memory/AddresSpace.h"
-#include "boot/boot_cfg.h"            // g_boot_cfg.pt_ring_shift
+#include "boot/boot_cfg.h"            // knob_int / boot_cfg_view
+#include "boot/boot_cfg_view.h"
 #include "log/init_printk.h"          // 启动期日志（单 BSP 窗口）
 #include "init/init_fatal.h"          // boot 阶段收尸
 #include "abi/src_loc.h"              // SRC_LOC()
@@ -261,7 +262,10 @@ void pt_bringup_at_kernel_start()
         return;
     }
 
-    const uint8_t  shift      = g_boot_cfg.pt_ring_shift;
+    // pt.ring_shift：现场取值，默认 0（128 KiB/核），上限 16 防移位溢出。
+    int shift_i = 0;
+    (void)knob_int(boot_cfg_view(), "pt.ring_shift", 0, 16, &shift_i);
+    const uint8_t  shift      = (uint8_t)shift_i;
     const uint32_t ring_bytes = pt_ring_bytes_from_shift(shift);
     const uint32_t ncpu       = logical_processor_count;
     const uint64_t need       = (uint64_t)ring_bytes * ncpu;

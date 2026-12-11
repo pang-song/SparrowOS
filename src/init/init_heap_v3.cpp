@@ -278,9 +278,8 @@ void* init_heap::alloc(uint32_t size, alloc_flags_t flags)
 
     data_meta* meta = meta_from_ptr(addr);
     meta->data_size      = size;
-    meta->alloc_flags    = (uint8_t)(flags.force_first_linekd_heap |
-                                     (flags.is_when_realloc_force_new_addr << 1) |
-                                     (flags.align_require_log2 << 2));
+    meta->alloc_flags    = (uint8_t)(flags.is_when_realloc_force_new_addr |
+                                     (flags.align_require_log2 << 1));
     meta->magic          = 0;
     meta->align_pad_bits = align_pad;
 

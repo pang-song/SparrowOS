@@ -129,8 +129,8 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
    析构会把中断开回来，表锁还握着）；
 2. **分配路径不睡眠、不等事件**（不进 scheduler、不取 `kmutex` / `krwlock` /
    `ksemaphore`）；
-3. **不触发缺页**（kpool 的 data / bitmap 段必须在 online 时整段映射好，热路径
-   只碰已映射页；一旦改成按需映射，缺页路径会反取 `modify_lock` / 表锁 → 自死锁）；
+3. **不触发缺页**（kpool 的 data / bitmap 段在 boot 期主窗口恒映射，热路径
+   只碰已映射页；2026-12-11 直映射化后不再有按需建立的内核 VA 映射）；
 4. **不递归、不反向**（`hcb::alloc` 不得再调 `kalloc`；锁序必须是
    `table_lock > hcb_lock > GMlock > bcb.lock`，尤其**禁止持 `GMlock` 分配**，
    那会把 `hcb → GM` 反转成环）；
@@ -244,7 +244,7 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `interrupt_manage_lock` | spinlock | 中断信息通路（低频全局大锁） | arch | 待补 | 待登记 |
 | `FPA_modify` | spinlock | FPA 元数据 | memory | 待补 | 待登记 |
 | `BuddyControlBlock::lock` | trylock | BCB 空闲链表 / bitmap（`FreePagesAllocator::alloc` try-lock 失败即换下一个 BCB；`free` 用阻塞 spin） | memory | **最低（层 1）**：`… > GMlock > bcb.lock`；锁内不做 I/O / 分配 | **2026-12-07 登记** |
-| `hcb_lock` | trylock | heap 控制块 | memory | **层 3**：`table_lock > hcb_lock > GMlock > bcb.lock`。`kalloc` 的 Phase 1/2 是 try-lock 失败换堆，Phase 3 `first_linekd_heap` 才阻塞。**冷堆 online 时在 `hcb_lock` 内取 `GMlock`**（`HCB_v2::online` → `enable_VMentry`），这条边只允许这个方向。**必须 irq-save**：`kalloc/kfree` 持它时同核中断会重入（NVMe CQ ISR → `bq_pop_all` → `operator delete` → `kfree`）；已用 `spintrylock_*_interrupt_about_guard` | 2026-11-17 止血（KVM 自死锁）；2026-12-07 补锁序层与 `hcb > GM` 边 |
+| `hcb_lock` | trylock | heap 控制块 | memory | **层 3**：`table_lock > hcb_lock > bcb.lock`。`kalloc` 的 Phase 1/2 是 try-lock 失败换堆，Phase 3 `first_linekd_heap` 才阻塞。**冷堆 online 只在 `hcb_lock` 内取 `bcb.lock`（FPA alloc）**；2026-12-11 直映射化后不再取 `GMlock`。配套的 pbase→idx 反查表为**零锁**（acquire/release 原子读写，位于 `hcb_lock` 之外）。**必须 irq-save**：`kalloc/kfree` 持它时同核中断会重入（NVMe CQ ISR → `bq_pop_all` → `operator delete` → `kfree`）；已用 `spintrylock_*_interrupt_about_guard` | 2026-11-17 止血（KVM 自死锁）；2026-12-07 补锁序层；2026-12-11 删除 `hcb > GM` 边 |
 | `kspace_vm_table_t::lock` | spinlock | 内核 VA 区间红黑树（节点指针 / 旋转 / `last_alloc_end`） | memory | **层 4**：`modify_lock > 本锁 > hcb_lock`。**必须 irq-save**（2026-12-07 从裸 `lock()` 改为 `spinlock_interrupt_about_guard`）。临界区内允许 `new`/`delete` 节点（§3.4.1 受控例外）；锁内不做 I/O（`all_node_print` / `snapshot_after` 均为锁内拷贝、锁外输出） | **新增 2026-12-07** |
 | `KspacePageTable::GMlock` | spinlock | 内核页表结构（`kspaceUPpdpt` 及下层 PD/PT 写入） | memory | **层 2**：`table_lock > hcb_lock > GMlock > bcb.lock`；`modify_lock > GMlock`。**禁止持本锁分配**（见 §3.4.1 条件 4） | **新增 2026-12-07** |
 | `kspace_pagetable_modify_lock` | spinlock | 「内核 VA 区间树 + 页表结构」组合原子性（`Kspace_pinterval_alloc_and_map` / `Kspace_phyaddr_direct_unmap` / `mem_init` / 提交栈 territory） | memory | **层 5（最外）**：`modify_lock > table_lock`、`modify_lock > GMlock`；不得在其内取 `task_lock` / 睡眠锁 | **新增 2026-12-07** |
@@ -268,7 +268,8 @@ kspace_pagetable_modify_lock  >  kspace_vm_table_t::lock  >  hcb_lock  >  GMlock
 ```
 
 - `table_lock → hcb_lock`：`insert` / `remove` 在表锁内 `new` / `delete` 节点（§3.4.1 例外）。
-- `hcb_lock → GMlock`：`kalloc` 命中冷堆 → `HCB_v2::online` → `enable_VMentry`。
+- ~~`hcb_lock → GMlock`：`kalloc` 命中冷堆 → `HCB_v2::online` → `enable_VMentry`。~~
+  **2026-12-11 删除**：kpool 直映射化后 `online` 只走 FPA，不在 `hcb_lock` 内取 `GMlock`。
 - **反向一律禁止**：持 `GMlock` 时不得 `kalloc`；持 `hcb_lock` 时不得取 `table_lock`。
 - 层 3 / 层 1 用 try-lock 优先（失败换堆 / 换 BCB），所以即使将来出现顺序不一致，
   也不会立刻 ABBA 自旋；但这**不是**放宽锁序的理由。
@@ -370,6 +371,8 @@ kspace_pagetable_modify_lock  >  kspace_vm_table_t::lock  >  hcb_lock  >  GMlock
      双重解锁（§四.2）。
    附带登记：`table_lock > hcb_lock > GMlock > bcb.lock` 全序，以及
    `hcb_lock → GMlock`（冷堆 online）这条不显眼的边。
+   2026-12-11：kpool 直映射化（`kpool_phyacc_directmap_draft.md`）删除
+   `hcb_lock → GMlock` 边；`online` 只取 `bcb.lock`，反查表零锁。
    后续同批修复（不改变锁序，故不再单独改条文）：
    · `all_node_print` 改为锁内拷贝、锁外 `pr_info`（名字一并拷进栈上小批）；
    · `alloc_available_space` 空隙扫描的 `do/while(front_node != maxnode)`

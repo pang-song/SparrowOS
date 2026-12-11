@@ -24,6 +24,8 @@ namespace MEMMODULE_LOCATIONS {
         namespace alloc_results::FAIL_REASONS {
             constexpr uint16_t REASON_CODE_NO_AVALIABLE_MEM = 0x04;
             constexpr uint16_t REASON_CODE_SIZE_IS_ZERO     = 0x05;
+            // multi_heap_enable() 之前调用 kalloc：链接堆已删除，堆尚未上线。
+            constexpr uint16_t REASON_CODE_HEAP_NOT_ONLINE  = 0x06;
         }
         namespace realloc_results::FAIL_REASONS {
             constexpr uint16_t REASON_CODE_DEMAND_SIZE_IS_ZERO  = 0x04;
@@ -109,7 +111,7 @@ struct kpool_usage_t {
     uint64_t stat_oom;
 };
 
-/// 单个堆的明细（`meminfo -v` 用）。idx==0 表示 first_linekd_heap。
+/// 单个堆的明细（`meminfo -v` 用）。idx = HCB 数组下标。
 struct kpool_heap_info_t {
     uint32_t idx;
     uint64_t used_bytes;
@@ -158,9 +160,8 @@ private:
         spintrylock_cpp_t hcb_lock;
 
         // ── 生命周期 ──
-        KURD_t online(uint32_t size, vaddr_t data_va, vaddr_t bitmap_va);
+        KURD_t online(uint32_t size);
         KURD_t offline();
-        void   linktime_init();
 
         // ── 分配器接口 ──
         KURD_t alloc(void*& addr, uint32_t size, alloc_flags_t flags);
@@ -191,8 +192,10 @@ private:
 
         vaddr_t   vbase_     = 0;
         phyaddr_t data_pbase = 0;
+        bool      owns_phys  = false;   // true = data/bitmap 物理页由本堆持有，offline 负责归还
         uint32_t  total_size_ = 0;
         uint32_t  total_bits_ = 0;     // total_size_ / BYTES_PER_BIT
+        uint64_t  last_alloc_us = 0;   // 最近一次成功分配（或 online）的时间戳，冷堆回收判据
 
         vaddr_t   bitmap_va_ = 0;
         phyaddr_t bitmap_pbase = 0;
@@ -229,7 +232,6 @@ private:
     static KURD_t default_fatal();
 
     static bool    is_muli_heap_enabled;
-    static HCB_v2  first_linekd_heap;
 #ifdef TEST_MODE
 public:
 #endif
@@ -237,13 +239,21 @@ public:
     static KURD_t alloc_heap(uint32_t idx);
     static KURD_t free_heap(uint32_t idx);
     static HCB_v2* find_hcb_by_address(void* ptr);
-    static kernel_vm_desc heap_area;
-    static kernel_vm_desc heap_area_bitmaps;
+
+    // ── pbase→idx 平索引表（§3.3）──
+    //   index = data_pbase >> 21（堆恰为 2MB 且 2MB 对齐），value = idx + 1（0=空）。
+    //   本表一次性从 FPA 分配、kernel 生命周期、经 PHYACC_VA 访问；
+    //   查找零锁，插入/删除用 release/acquire 原子语义。
+    static uint16_t* heap_pbase_idx;
+    static uint64_t  heap_pbase_idx_entries;
+    static uint16_t  pbase_idx_lookup(phyaddr_t pbase);
+    static void      pbase_idx_insert(phyaddr_t pbase, uint32_t idx);
+    static void      pbase_idx_remove(phyaddr_t pbase);
 
 public:
     // ── 诊断快照（只读；不加 hcb_lock，多核并发下为近似值）──
     static kpool_usage_t get_usage();
-    /// 把最多 cap 个在线堆写入 out，返回实际写入数。idx==0 为 first_linekd_heap。
+    /// 把最多 cap 个在线堆写入 out，返回实际写入数。idx = HCB 数组下标。
     static uint32_t      get_usage_detail(kpool_heap_info_t* out, uint32_t cap);
 
     static void* kalloc(uint64_t size, KURD_t& no_succes_report,
@@ -251,8 +261,13 @@ public:
     static void* realloc(void* ptr, KURD_t& no_succes_report,
                          uint64_t size, alloc_flags_t flags = default_flags);
     static void  clear(void* ptr);
-    static void Init();
     static KURD_t multi_heap_enable();
+
+    // ── 冷堆回收（kthread_ymir 的 kpool_sweeper 调用）──
+    // 单线程遍历全部 HCB：valid && 纯空闲（无活跃分配）&&
+    // now - last_alloc_us >= idle_us 的堆执行 offline（归还 FPA 物理页）。
+    // 返回回收的堆数量。锁：逐堆 try_lock，抢不到跳过（下一周期再看）。
+    static uint32_t sweep_cold_heaps(uint64_t idle_us);
     static void   kfree(void* ptr);
 
     kpoolmemmgr_t() = default;

@@ -119,6 +119,10 @@ inline constexpr asset_route_entry_t asset_route_table[] = {
 
 ## 六、kernel 侧 CRUD 容器
 
+> **2026-12-11 状态更正**：kernel 侧最终没有采用本节的可变 CRUD 容器，而是
+> `boot/asset_view` 只读视图（一次校验 → const 索引 → 直接指向常驻包页；
+> 无堆、无 pour/deal/dispose，也不再焚包）。下文保留为历史方案记录。
+
 ```cpp
 class resource_registry_t {          // kernel 侧全局单例
 public:

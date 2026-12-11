@@ -124,9 +124,9 @@ add_subdirectory(src/firmware)
 add_subdirectory(src/scheduler)
 add_subdirectory(src/ummu)
 add_subdirectory(src/user)          # User_module: int 227 dispatcher + mmap/munmap/exit
-# 三端共用 util：boot_util_module（init/panic）+ boot_cfg_core_module
+# 三端共用 util：boot_util_module（init/panic）+ boot_cfg_view_module
 # （init/kernel/panic）。必须早于 kernel.elf，后者直接引用
-# $<TARGET_OBJECTS:boot_cfg_core_module>。
+# $<TARGET_OBJECTS:boot_cfg_view_module>。
 add_subdirectory(src/utils)
 
 # ksym 符号表生产者（宿主工具，格式见 src/include/abi/ksym_file.h）。
@@ -160,14 +160,14 @@ add_executable(kernel.elf
     src/arch/x86_64/boot/basic_init.cpp
     src/arch/x86_64/boot/exec_env_prepare.cpp
     src/arch/x86_64/boot/info_pkg_link.cpp
-    src/arch/x86_64/boot/asset_table.cpp
+    src/arch/x86_64/boot/asset_view.cpp
     src/arch/x86_64/boot/platform_facts.cpp
     src/KImage_Introspection.cpp
     src/utils/kcirclebufflogMgr_v2.cpp
     src/utils/init_printk.cpp
     src/utils/printk.cpp
     src/utils/boot_cfg.cpp
-    $<TARGET_OBJECTS:boot_cfg_core_module>
+    $<TARGET_OBJECTS:boot_cfg_view_module>
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
     src/utils/vprintkv2.cpp

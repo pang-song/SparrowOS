@@ -19,6 +19,7 @@
 // ════════════════════════════════════════════════════════════════════════
 
 #include <stdint.h>
+#include "arch/x86_64/abi/base.h"   // MAX_PROCESSORS_COUNT（cpu_xcr0 槽数）
 
 // 前置声明：避免为了一个只读判据把整份 Scheduler/task.h 拖进 boot 头。
 // 实现侧（fpu_xstate.cpp）包含完整 task.h。
@@ -58,10 +59,7 @@ struct global_t {
     // log.uart 开关」的取证入口：启动横幅可能不进串口，这里的快照让三组
     // 环境（TCG/KVM/SPDB）都能事后核对每核 XCR0 是否一致。
     //
-    // 64 = task.h 里 affinity 掩码的宽度（boot 期已断言
-    // logical_processor_count <= 64）。不用 MAX_PROCESSORS_COUNT（4096，
-    // 会平白多占 32 KiB .bss），也不为这一张表引入更多头依赖。
-    uint64_t cpu_xcr0[64];
+    uint64_t cpu_xcr0[MAX_PROCESSORS_COUNT];
 };
 
 extern global_t g_fpu;      // kernel .bss；不依赖 C++ 全局构造

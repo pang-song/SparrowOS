@@ -5,6 +5,7 @@
 #include "arch/x86_64/core_hardwares/fpu_xstate.h"   // AP xstate 加载（WP1）
 #include "arch/x86_64/msr_report.h"
 #include "boot/boot_cfg.h"
+#include "boot/boot_cfg_view.h"
 #include "log/printk.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 
@@ -84,8 +85,11 @@ extern "C" uint64_t ap_bootstrap_init()
      * 必须放在 GS_BASE 装好之后：msr_report_emit 要用 fast_get_processor_id /
      * fast_get_x2apic_id（都走 GS 槽）。也必须在 AP 自己的核上执行 —— MSR 作用域
      * 是 per-logical-processor，BSP 代读不到别的核的值（这正是这份报告的意义）。
-     * 默认关；开启后每个核往日志环里打「一条 MSR 一行」，崩溃时最后一行即证据。 */
-    if (g_boot_cfg.cpu_msr_report_ap) msr_report_emit("ap");
+     * 默认关；开启后每个核往日志环里打「一条 MSR 一行」，崩溃时最后一行即证据。
+     * 配置就地取值（每核 bring-up 读一次，非热路径）。 */
+    bool msr_ap = false;
+    knob_bool(boot_cfg_view(), "cpu.msr_report.ap", &msr_ap);
+    if (msr_ap) msr_report_emit("ap");
 
     /* ── 5c. FPU/xstate 加载（WP1）──────────────────────────────────────
      * 位置硬约束：必须在 GS/CPU 号可用之后（boot_load_ap 的日志用

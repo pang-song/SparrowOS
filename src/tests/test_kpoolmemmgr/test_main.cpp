@@ -491,8 +491,6 @@ static void run_multi_heap_test() {
     printf("  processors=%lu, HCBs=%lu (%lu each)\n",
            nproc, hcb_count, (1u << kpoolmemmgr_t::PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2));
 
-    kpoolmemmgr_t::Init();
-
     KURD_t k = kpoolmemmgr_t::multi_heap_enable();
     if (!success_all_kurd(k)) {
         printf("  multi_heap_enable FAILED! kurd=%d\n", k.result);
@@ -501,9 +499,8 @@ static void run_multi_heap_test() {
     }
     printf("  multi_heap_enable OK\n");
 
-    printf("  logical_processor_count=%lu, heap_area.start=0x%lx, muli_enabled=%d\n",
-           logical_processor_count, kpoolmemmgr_t::heap_area.start,
-           kpoolmemmgr_t::is_muli_heap_enabled);
+    printf("  logical_processor_count=%lu, muli_enabled=%d\n",
+           logical_processor_count, kpoolmemmgr_t::is_muli_heap_enabled);
 
     int nthreads = 4;
     pthread_t threads[4];

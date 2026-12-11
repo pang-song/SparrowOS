@@ -300,6 +300,11 @@ kernel.elf:
     multi_heap_enable 后: 补映射非内核地址段（TLS/ap_bootstrap）
 ```
 
+> **2026-12-11 起（当前实现）**：`FreePagesAllocator::Init` 与
+> `kpoolmemmgr::multi_heap_enable` 已前移到 `exec_env_prepare` 的
+> `page_frame_state_mgr::adopt` 之后；`mem_init` 只负责 KMMU 重建
+> （含 BFS 旧页表回收，改为 FPA-aware free）。以上 v2.1 时序保留为历史基线。
+
 ---
 
 ## 8. 关键文件变更清单

@@ -7,7 +7,7 @@
 #include "memory/phyaddr_accessor.h"
 #include "memory/page_frame_state_mgr.h"
 #include "memory/main_phyaddr_access_window.h"
-#include "boot/asset_table.h"
+#include "boot/asset_view.h"
 #include "abi/asset_names.h"
 #include "boot/panic_v2.h"     // g_kernel_space_root_pa（panic 跳蹦床前的 CR3 不变量）
 #include "arch/x86_64/mem_init.h"
@@ -34,8 +34,9 @@ phyaddr_t g_xsdt_base;
 //          （kernel 段 / gs / hdstacks / 窗口等是资产，数据页归 FPA 管）。
 // 走读方式 = 老页表页物理地址一律经主窗口 PHYACC_VA 读（新页表已含窗口映射，
 //           窗口 [0, dram_top) 覆盖所有物理页表页，无需 identity 残留）。
-// 回收动作 = page_frame_state_mgr::state_set(base,1,free)：页表页原由 init 侧
-//           page_allocator_v2 以 kernel_pinned 记账，这里翻回 free 归还账本。
+// 回收动作 = 优先 FreePagesAllocator::free(pa, 4096)：FPA 已在 exec_env_prepare
+//           接管，BCB 位图与账本必须同步回写；仅当该页不归属任何 BCB 时，
+//           回退 page_frame_state_mgr::state_set(base,1,free) 纯账本归还。
 //
 // BFS 队列：显式循环 + 逐层出队，深度不递归（页表 4 层，但页数可达数万，
 //           递归爆栈；BFS 用堆上队列）。队列容量动态翻倍。
@@ -77,6 +78,8 @@ static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
     };
 
     uint64_t freed_count = 0;
+    uint64_t fpa_freed = 0;
+    uint64_t ledger_only_freed = 0;
     bool     failed = false;
 
     if (!queue_push(old_root, 0)) failed = true;   // 根表（PML4）本身也是页表页
@@ -102,20 +105,36 @@ static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
         }
         if (failed) break;
 
-        // ---- 回收本级页表页本身：翻回 free 归还 page_frame_state_mgr ----
-        if (page_frame_state_mgr::state_set(pa, 1, page_state_t::free) != 0) {
-            init_printk("[bfs_delete_old_pagetable] state_set free fail pa=0x%lx",
-                        (unsigned long)pa);
-            failed = true;
-            break;
+        // ---- 回收本级页表页本身：FPA 已接管时必须同时回写 BCB 位图 ----
+        // FPA::Init 在 exec_env_prepare 里、BFS 之前完成：构造 BCB 时这些旧页表页
+        // 仍被账本标成占用，BCB 位图也记成占用。若这里只 state_set(free)，账本说
+        // free 而 FPA 永远发不出来（账实分叉）。故优先走 FreePagesAllocator::free
+        // （内部同步 BCB 位图 + 账本）；该页不归属任何 BCB 时才回退纯账本。
+        bool reclaimed = false;
+        if (!page_frame_state_mgr::early_alloc_open()) {
+            KURD_t fk = FreePagesAllocator::free(pa, 4096);
+            if (!error_kurd(fk))
+                reclaimed = true;
+        }
+        if (!reclaimed) {
+            if (page_frame_state_mgr::state_set(pa, 1, page_state_t::free) != 0) {
+                init_printk("[bfs_delete_old_pagetable] state_set free fail pa=0x%lx",
+                            (unsigned long)pa);
+                failed = true;
+                break;
+            }
+            ledger_only_freed++;
+        } else {
+            fpa_freed++;
         }
         freed_count++;
     }
 
     delete[] queue;
     if (failed) return SRC_LOC();
-    init_printk("[bfs_delete_old_pagetable] freed %lu page-table pages (old root 0x%lx)",
-                (unsigned long)freed_count, (unsigned long)old_root);
+    init_printk("[bfs_delete_old_pagetable] freed %lu page-table pages (fpa=%lu ledger_only=%lu old root 0x%lx)",
+                (unsigned long)freed_count, (unsigned long)fpa_freed,
+                (unsigned long)ledger_only_freed, (unsigned long)old_root);
     return 0;
 }
 // ================================================================
@@ -126,8 +145,8 @@ static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
 //
 // 两步走：
 //   1. kspace_vm_table 跑马圈地：把整段 VA 区间（nproc × stride + 尾 guard）登记为
-//      一块领地（仅台账，不建页表），杜绝后续 VA 分配器（如 multi_heap_enable 的
-//      alloc_available_space）在 guard 页位置再放任何映射——guard 必须永久缺页。
+//      一块领地（仅台账，不建页表），杜绝后续内核 VA 分配在 guard 页位置再放
+//      任何映射——guard 必须永久缺页。
 //   2. 内部精细映射：逐处理器逐栈（rsp0/ist1/ist2/ist3/idle_task）只对真实占用页
 //      enable_VMentry，各栈间的 guard 页保持 not-present——栈溢出立即 #PF。
 //      栈区间只有 32KB 且 4KB 对齐，enable_VMentry 内部按 4KB 粒度分块映射，
@@ -206,7 +225,7 @@ static KURD_t load_low_half_segments()
         return f;
     };
 
-    const asset_table_entry* kimg = g_asset_table->read(asset_names::kimg);
+    const asset_view_entry* kimg = asset_find(asset_names::kimg);
     if (!kimg) return placeholder_fail();
     const movable_file_entry_t* kimg_file = (const movable_file_entry_t*)kimg->data;
 
@@ -266,11 +285,11 @@ static KURD_t load_low_half_segments()
 }
 
 KURD_t assets_remap(){
-    // arg1=mem 型的统一重映射：全部 entry 只 read 不 build 不 deal（后续阶段自领）。
-    // 已 deal 条目位图已清，read 自然跳过；非 mem 型（movable/scalar/gop...）归各自消费方。
+    // arg1=mem 型的统一重映射：只读视图，无 deal；非 mem 型（movable/scalar/
+    // blob...）归各自消费方。
     for (uint32_t i = 0; i < asset_names::all_count(); i++) {
         const char* name = asset_names::all[i];
-        const asset_table_entry* e = g_asset_table->read(name);
+        const asset_view_entry* e = asset_find(name);
         if (!e) continue;
 
         // 标量资产：非区间，匹配到即解析标量落账（目前仅 xsdt_pbase）
@@ -300,7 +319,7 @@ KURD_t assets_remap(){
             continue;
         }
         if(strcmp_in_kernel(e->name, asset_names::gs_complexes)==0){
-            conjucnt_GSs=*(vm_interval*)e->data;
+            conjucnt_GSs=*(const vm_interval*)e->data;
         }
 
         // 普通 mem 型：Kspace_phyaddr_direct_map 一站式（登记 kernel_vm_desc + 建页表）
@@ -353,20 +372,8 @@ KURD_t mem_init(){
         fail.module_code = module_code::MEMORY;
         return fail;
     }
-    {
-    // 位图池与 BCB 存储由 FreePagesAllocator::Init 自行从 page_frame_state_mgr
-    // 领取（kernel_persisit），并经主窗口 PHYACC_VA 访问——不再需要 init.elf
-    // 预分配 fpa_bitmaps 池穿越。
-    bsp_init_kurd=FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT);
-    if(error_kurd(bsp_init_kurd)){
-        init_printk("FreePagesAllocator Init Failed");
-        return bsp_init_kurd;
-    }
-    }
-    bsp_init_kurd=kpoolmemmgr_t::multi_heap_enable();
-    if(error_kurd(bsp_init_kurd)){
-        init_printk("Kpoolmemmgr_t::multi_heap_enable Failed");
-    }
+    // 位图池 / BCB 存储 / Per-CPU 统计，以及 kpool 多堆，已在 exec_env_prepare
+    // （page_frame_state_mgr::adopt 之后）完成。mem_init 只负责 KMMU 重建。
     // 加载非内核地址空间的段（ap_bootstrap 等）到物理内存并映射进新 PML4
     bsp_init_kurd = load_low_half_segments();
     if (error_kurd(bsp_init_kurd)) {

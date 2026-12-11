@@ -11,22 +11,22 @@
 #include "boot/platform_facts.h"
 
 #include "abi/asset_names.h"
-#include "boot/asset_table.h"
+#include "boot/asset_view.h"
 #include "log/init_printk.h"   // init_printk（继承环 + 文本后端）
 
 namespace {
 
 platform_facts_cache_t g_cache;
 
-// boot 盐与平台事实同一批认领：资产表 boot 后即拆，必须在 .bss 留一份。
+// boot 盐与平台事实同一批认领：包页虽常驻，但语义上仍拷进 .bss 长期持有，
+// 避免消费方散落持有包内指针。
 boot_salt_t g_boot_salt;
 bool        g_boot_salt_ok = false;
 
-// ── 认领一条 blob：尺寸不符则放弃（保持零值），无论成败都 deal ──
+// ── 认领一条 blob：尺寸不符则放弃（保持零值）。资产视图只读，无 deal。 ──
 void take_blob(const char* name, void* dst, uint32_t bytes)
 {
-    if (g_asset_table == nullptr) return;
-    const asset_table_entry* e = g_asset_table->read(name);
+    const asset_view_entry* e = asset_find(name);
     if (e == nullptr) return;
 
     if (e->data != nullptr && e->desc_size == (uint16_t)bytes) {
@@ -34,18 +34,15 @@ void take_blob(const char* name, void* dst, uint32_t bytes)
         uint8_t*       d = reinterpret_cast<uint8_t*>(dst);
         for (uint32_t i = 0; i < bytes; ++i) d[i] = s[i];
     }
-    g_asset_table->deal(name);
 }
 
 void take_u64(const char* name, uint64_t* dst)
 {
-    if (g_asset_table == nullptr) return;
-    const asset_table_entry* e = g_asset_table->read(name);
+    const asset_view_entry* e = asset_find(name);
     if (e == nullptr) return;
 
     if (e->data != nullptr && e->desc_size == sizeof(uint64_t))
         *dst = *reinterpret_cast<const uint64_t*>(e->data);
-    g_asset_table->deal(name);
 }
 
 // ── 枚举名解码：唯一实现在 abi/platform_facts.h（init / kernel 共用一张表）──

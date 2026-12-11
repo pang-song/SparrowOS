@@ -1,9 +1,10 @@
 #include "boot/exec_env_prepare.h"
 #include "abi/asset_names.h"
 #include "boot/info_pkg_link.h"
-#include "boot/asset_table.h"
+#include "boot/asset_view.h"
 #include "memory/kpoolmemmgr.h"
 #include "memory/page_frame_state_mgr.h"
+#include "memory/FreePagesAllocator.h"
 #include "memory/phyaddr_accessor.h"
 #include "memory/main_phyaddr_access_window.h"   // main_window_vbase / PHYACC_VA
 #include "exec_env_detect.h"
@@ -49,92 +50,104 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     s_handoff_window_vbase_arg1 = window_vbase;
     main_window_vbase = window_vbase;
 
-    g_env = probe_env();
-    GlobalKernelStatus = kernel_state::EARLY_BOOT;
-    kpoolmemmgr_t::Init();
-
-    // 信息包链接：偏移式 → 指针式 analyzed 视图（原地链接，pkg 被改写为指针）
-    // 直接吃 arg0：它是包在本世界页表下的 VA，不再有任何「pkg 是 PA、靠恒等
-    // 映射摸过去」的假设（魔法校验/包内偏移校验都在链接函数里）。
-    init_to_kernel_header_analyzed* an = link_init_to_kernel_header(pkg_va);
-    if (!an)
+    // ── 信息包：一次校验 + 只读视图，不依赖第一堆 ──
+    // 与旧 link_init_to_kernel_header（原地把 offset 改写成指针）不同：
+    // 只校验、不改写包内容；资产视图直接指向包内。
+    // 包页状态是 page_state_t::transfer_package（不是 free），FPA 永不再
+    // 分配，因此 name/data 指针在整机生命周期内有效，无需深拷贝。
+    // 放在 kpoolmemmgr Init 之前：资产消费不再被"第一堆是否就绪"绑架。
+    info_pkg_view pkg{};
+    if (!info_pkg_validate(pkg_va, &pkg))
+        boot_halt(SRC_LOC());
+    if (!asset_view_init(&pkg))
         boot_halt(SRC_LOC());
 
-    // 一等字段：phymem_segments 复制到堆（焚包后仍有效）
-    logical_processor_count = an->logical_processor_count;
-    phymem_segments_count = an->phymem_segment_count;
+    g_env = probe_env();
+    GlobalKernelStatus = kernel_state::EARLY_BOOT;
 
-    // ── SMP panic 证据槽：堆 + 核数两件事一齐就绪的第一时刻 ──
-    // 早于 APs_bringup，早于任何走 panic_v2 的路径；分配失败 fail-closed。
+    logical_processor_count = pkg.hdr->logical_processor_count;
+    phymem_segments_count = pkg.hdr->phymem_segment_count;
+
+    // panic_slots_init 只写 BSS 定容槽（不依赖堆；链接堆已删除，
+    // multi_heap_enable 之前不允许 new）。
+    // 早于 APs_bringup，早于任何走 panic_v2 的路径；失败 fail-closed。
     if (logical_processor_count == 0) boot_halt(SRC_LOC());
     if (!panic_slots_init(logical_processor_count)) boot_halt(SRC_LOC());
 
-    if (phymem_segments_count) {
-        phymem_segments = new phymem_segment[phymem_segments_count];
-        memmove(phymem_segments, an->phymem_segments,
-                phymem_segments_count * sizeof(phymem_segment));
-    }
+    // 一等字段：phymem_segments 直接指向信息包内的表（transfer_package 页
+    // 终身有效），零拷贝、零分配。包页只读纪律：本指针在 kernel 侧只读。
+    phymem_segments = const_cast<phymem_segment*>(pkg.phymem_segments());
+    if (phymem_segments_count != 0 && phymem_segments == nullptr)
+        boot_halt(SRC_LOC());
 
     // 一等字段：free_segs_descriptors_table 由 page_frame_state_mgr::adopt 拷贝
     //           （索引式，无需堆中转；adopt 内部已解析进 intervals[]）
 
-    // 资产表：create + pour（全量深拷贝 properties，焚包后仍有效）
-    g_asset_table = asset_table_t::create();
-    if (!g_asset_table || g_asset_table->pour(an) != 0)
-        boot_halt(SRC_LOC());
-
     // UART 基址：认领 init 交接的 "uart_base scalar"（0 = 无串口）。
-    // 必须紧贴 pour：serial_init_stage1 / init_printk 的 UART 后端 / init_fatal
-    // 的裸写都读 g_uart_base_port，晚一步就可能对着错误端口轮询 LSR。
+    // 必须紧贴资产视图建立：serial_init_stage1 / init_printk 的 UART 后端 /
+    // init_fatal 的裸写都读 g_uart_base_port，晚一步就可能对着错误端口轮询 LSR。
     // 校验口径收口在串口模块（serial_set_base_port）：0 或 1..0xFFFF 合法，
     // 其余按"无串口"fail-safe。
     {
-        const asset_table_entry* e = g_asset_table->read(asset_names::uart_base);
+        const asset_view_entry* e = asset_find(asset_names::uart_base);
         if (!e || e->kind != ASSET_KIND_SCALAR || e->desc_size != sizeof(uint64_t))
             boot_halt(SRC_LOC());     // 交接清单不完整 = 生产者/消费者分叉
-        const uint32_t field = (uint32_t)*(const uint64_t*)e->data;
-        serial_set_base_port(field);
-        g_asset_table->deal(asset_names::uart_base);
+        serial_set_base_port((uint32_t)*(const uint64_t*)e->data);
     }
 
     // 早期 panic 支撑：phyaddr_window / ksymmanager / HPET（先于输出子系统就绪，
     // 保证第一条可能崩溃即可调符号表 + 时间戳）
     init_panic_early_support();
 
-    // 启动期 override 字典：解析 initramfs 内 /boot.cfg（fail-safe：缺失/损坏 → 编译期默认）。
-    // 时序：必须晚于 init_panic_early_support()（PhyAddrAccessor 主窗口就绪，
-    //       movable 资产方可重链成 VA）；早于 init_output_subsystem()（init_printk
-    //       文本后端按其取值）。解析本身静默（此时三后端尚未上线）。
+    // /boot.cfg.blob：构造并发布已校验只读视图（fail-safe：缺失/损坏 → 视图为空，
+    // 消费点回编译期默认）。时序：必须晚于 init_panic_early_support()
+    // （PhyAddrAccessor 主窗口就绪）；构造静默（此时输出后端尚未上线）。
     boot_cfg_load();
 
     // 输出子系统初始化（资产 read/deal + 输出链路），统一收敛到独立函数
     init_output_subsystem();
 
-    // boot.cfg 汇总：解析发生在输出就绪之前（静默），这里补打一行
-    // applied/foreign/unknown/invalid + 错误行号，方便核对"我改的键到底生效没有"。
-    boot_cfg_report();
-
     // 页框状态管理器收养：接管 init 穿越的 pages_arr 账本（mem_map）+ free_segs
     // 描述符。收养后本模块即持有权威物理页账本（state_set / state_query /
     // kind_check / idx_base_* / early_alloc 可用）；FPA 后续重建基于它
-    // （intervals_snapshot 全量区间，自行分桶折叠），不再有 BCB 位图交接。
+    // （intervals_view 全量区间只读视图，自行分桶折叠），不再有 BCB 位图交接。
     {
-        const asset_table_entry* e = g_asset_table->read("pages_arr movable");
+        const asset_view_entry* e = asset_find("pages_arr movable");
         if (!e) boot_halt(SRC_LOC());
-        movable_file_entry_t pages_arr_file = *(movable_file_entry_t*)e->data;
-        g_asset_table->deal("pages_arr movable");
+        movable_file_entry_t pages_arr_file = *(const movable_file_entry_t*)e->data;
         // pages_arr 已改纯物理描述符（phase_3b 不再 KMMU 映射）：本模块内部
         // （page_frame_state_mgr::adopt）经主窗口把物理基址重链成 mem_map VA。
         // PhyAddrAccessor::Init 已在 init_panic_early_support 完成，窗口就绪。
         if (page_frame_state_mgr::adopt(&pages_arr_file,
-                                        an->free_segs_descriptors_table,
-                                        an->free_segs_count) != 0)
+                                        pkg.free_segs(),
+                                        pkg.hdr->free_segs_count) != 0)
             boot_halt(SRC_LOC());
         init_printk("[exec_env_prepare] page_frame_state_mgr adopted: %lu free_segs descriptors",
-                    (unsigned long)an->free_segs_count);
+                    (unsigned long)pkg.hdr->free_segs_count);
+    }
+
+    // ── 内存分配权杖交接：账本就绪 → FPA 接管物理页 → kpool 多堆上线 ──
+    // 顺序不可换：
+    //   1) FPA::Init 以 page_frame_state_mgr 账本为唯一真相，构造 BCB；
+    //      结尾 early_alloc_close() 冻结账本快照（BCB 位图与账本从此同步推进）。
+    //   2) multi_heap_enable 依赖 FPA 取 HCB 数组 / pbase→idx 表。
+    // 两者都只经 PHYACC_VA 访问主窗口，不依赖 KMMU 重建；因此可以先把
+    // 「完全内存分配之力」解锁，再让 mem_init 专心重建页表。
+    {
+        KURD_t mk = FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT);
+        if (error_kurd(mk)) boot_halt(SRC_LOC());
+        mk = kpoolmemmgr_t::multi_heap_enable();
+        if (error_kurd(mk)) boot_halt(SRC_LOC());
+        init_printk("[exec_env_prepare] FPA + per-processor heaps online");
     }
     self_introspection_init();
 }
+// 早期 panic 支撑的对象存储：全局 C++ 构造被禁 → .bss + placement new。
+//   - HPET_driver：readonly_timer（multi_heap_enable 之前就要可用，不能 new）
+//   - RawFB：主 UEFI GOP framebuffer 包装
+alignas(HPET_driver) static uint8_t g_hpet_driver_storage[sizeof(HPET_driver)];
+alignas(RawFB_t) static uint8_t g_primary_rawfb_storage[sizeof(RawFB_t)];
+
 // 早期 panic 支撑：phyaddr_window / ksymmanager / HPET
 //   ① "phyaddr_window mem" → Kspace_phyaddr_access_window 全局落账（[0,dram_top)→高 VA
 //      窗口）。它是二级重链的钥匙：包外纯物理资产（movable 等）经它把 phys 重链成内核
@@ -147,9 +160,9 @@ static void init_panic_early_support(void)
 {
     // ① 二级重链基础：phyaddr_window 必须先于一切 phys→VA 换算落账
     {
-        const asset_table_entry* e = g_asset_table->read("phyaddr_window mem");
+        const asset_view_entry* e = asset_find("phyaddr_window mem");
         if (!e) boot_halt(SRC_LOC());
-        Kspace_phyaddr_access_window = *(vm_interval*)e->data;
+        Kspace_phyaddr_access_window = *(const vm_interval*)e->data;
         // 硬校验：资产算出的窗口基址必须等于换乘时交来的 arg1。
         // 为什么值得一条 boot_halt：arg1 是 kernel 侧一切「窗口 + PA」换算的
         // 唯一来源；若它与资产（init 实际建进高半的那个窗口）不一致，说明
@@ -165,10 +178,9 @@ static void init_panic_early_support(void)
     }
     // ② ksymmanager：ksymbols 应急经 phyaddr_window 重链访问
     {
-        const asset_table_entry* e = g_asset_table->read("ksymbols movable");
+        const asset_view_entry* e = asset_find("ksymbols movable");
         if (!e) boot_halt(SRC_LOC());
-        movable_file_entry_t sym = *(movable_file_entry_t*)e->data;
-        g_asset_table->deal("ksymbols movable");
+        movable_file_entry_t sym = *(const movable_file_entry_t*)e->data;
 
         phyaddr_t sym_pbase = sym.base_ppn << 12;
         uint64_t  sym_bytes = align_up(sym.size, 4096);
@@ -183,37 +195,36 @@ static void init_panic_early_support(void)
     }
     // ③ readonly_timer：HPET MMIO 已由 init.elf KMMU 映射（vm_interval 含真实 VA）
     {
-        const asset_table_entry* e = g_asset_table->read("hpet_mmio mem");
+        const asset_view_entry* e = asset_find("hpet_mmio mem");
         if (!e) boot_halt(SRC_LOC());
-        vm_interval hpet_iv = *(vm_interval*)e->data;
-        readonly_timer = new HPET_driver();
+        vm_interval hpet_iv = *(const vm_interval*)e->data;
+        readonly_timer = new (g_hpet_driver_storage) HPET_driver();
         if (error_kurd(readonly_timer->Init(&hpet_iv)))
             boot_halt(SRC_LOC());
     }
 }
 
 // 输出子系统初始化：
-//   ① read/deal 三个必需资产：ring_log / gop_framebuffer / gop_info
-//     模式：read 直读 → 调用方自拷 → deal 标记（deal 后 entry 悬垂）
+//   ① 读取三个必需资产：ring_log / gop_framebuffer / gop_info
+//     模式：asset_find 直读 → 调用方自拷（只读视图，无 deal 生命周期）
 //   ② 输出链路：RawFB 就位 → textconsole → serial → kout
 // 本函数仍处摸黑阶段，失败一律 boot_halt 裸停机。
 
-// 主 RawFB 的对象存储：全局 C++ 构造被禁 → .bss + placement new 出生（见下）。
-alignas(RawFB_t) static uint8_t g_primary_rawfb_storage[sizeof(RawFB_t)];
+// 主 RawFB 的对象存储与 HPET_driver 存储已在上方（init_panic_early_support 之前）
+// 声明，确保早期 panic 路径先于 multi_heap_enable 可用。
 
 static void init_output_subsystem(void)
 {
     // 环转生：认领继承自 init.elf 的 ring_log blob，以本窗口 VA 重绑同一条 v2 环。
     // 真正的认领/重绑在 init_printk_bringup()（三后端就绪后、函数尾调用）。
     {
-        const asset_table_entry* e = g_asset_table->read("gop_framebuffer mem");
+        const asset_view_entry* e = asset_find("gop_framebuffer mem");
         if (!e) boot_halt(SRC_LOC());
-        vm_interval gop_fb = *(vm_interval*)e->data;
+        vm_interval gop_fb = *(const vm_interval*)e->data;
         GlobalBasicGraphicInfoType gop_info = {};
-        e = g_asset_table->read(asset_names::gop_info);   // "gop_info blob 0x20"
+        e = asset_find(asset_names::gop_info);   // "gop_info blob 0x20"
         if (!e) boot_halt(SRC_LOC());
-        gop_info = *(GlobalBasicGraphicInfoType*)e->data;
-        g_asset_table->deal(asset_names::gop_info);
+        gop_info = *(const GlobalBasicGraphicInfoType*)e->data;
 
         // 把 UEFI 铺好的路接上：填 RawFB_t::Info → placement new 出主 FB。
         // 约束：此后任何 UEFI_inherited_gop_fb 使用者（textconsole 等）才可用。

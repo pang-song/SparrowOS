@@ -1,7 +1,7 @@
 #include <abi/boot.h>
 #include <abi/os_error_definitions.h>
 #include <boot/info_pkg_link.h>
-#include <boot/asset_table.h>
+#include <boot/asset_view.h>
 #include <boot/exec_env_prepare.h>
 #include <memory/kpoolmemmgr.h>
 #include <exec_env_detect.h>
