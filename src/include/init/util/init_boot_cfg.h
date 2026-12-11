@@ -6,23 +6,19 @@
  * boot/boot_cfg.h + abi/boot_cfg_blob.h：init.elf 只 include 它们，
  * 不复制任何键表或线格式定义。
  *
- * 与 kernel.elf 的 g_boot_cfg 关系：
- *   · 同一个 boot_cfg_t 类型，落在各自的 .bss（同名不同实例）；
- *   · 常量初始化（BOOT_CFG_DEFAULT），无全局构造；
+ * 与 kernel.elf 的关系：
+ *   · 同一份线格式 / 同一个 blob_praser；各自在 .bss 里持有已校验只读视图
+ *     （init_boot_cfg_view vs kernel boot_cfg_view，同名不同实例）；
  *   · init 只消费自己关心的键（leave_with_log + target uuid + dump_full_ram
- *     + row_hammer 总闸），
- *     其余键保持默认——kernel 的世界选择/日志开关不在这里生效。
+ *     + row_hammer 总闸 + init.uart / init.log.gop），各消费点现场取值。
  *
  * 载入时机：initramfs 原位锚定（Phase 2.5）之后、函数退出之前。
- * 载入失败一律 fail-safe：保持编译期默认，不 halt。
+ * 载入失败一律 fail-safe：视图为空 / 保持编译期默认，不 halt。
  */
 #include <stdint.h>
 #include "boot/boot_cfg.h"
 
 struct initramfs_header;
-
-/// init.elf 的 boot_cfg 活体（常量初始化；boot_cfg_load 前 == BOOT_CFG_DEFAULT）
-extern boot_cfg_t g_init_boot_cfg;
 
 /// Phase 2.5 解包出来的专属物理区（三端唯一事实源）；0 = 未提供。
 extern uint64_t g_init_boot_cfg_pa;

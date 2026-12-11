@@ -280,6 +280,28 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
   （本次不触发 panic，故 panic 运行期路径为「编译+链接」覆盖；两个访问器只是
   已由 init/kernel 实测过的 `knob_*` / `find` 语义的薄包装）。
 
+### 段④（2026-12-11，拆除）
+
+- 删除 `src/utils/boot_cfg_core.cpp`（`apply_entry` / schema 落地整条链）。
+- `boot/boot_cfg.h` 收敛为「枚举 + 文本上限常量 + `boot_cfg_view()` / `boot_cfg_load()`」；
+  删除 `BOOT_CFG_SCHEMA` / `boot_cfg_key_spec` / `BOOT_CFG_VAL_*` / `BOOT_CFG_OWNER_*` /
+  `boot_cfg_t` / `BOOT_CFG_DEFAULT` / `boot_cfg_stat` / `boot_cfg_apply_blob` /
+  `boot_cfg_status_name` / `boot_cfg_report`。
+- 三端 load 入口只保留「构造并发布视图」：`boot_cfg_load` / `init_boot_cfg_load` /
+  `panic_boot_cfg_load` 返回 1/0（视图就绪与否）。
+- `rfs_log_backend.cpp` 改为复用 `boot_cfg_view()`，不再各自 new 一份 blob_praser
+  （消灭最后一处重复解析）。
+- CMake：`boot_cfg_core_module` 与 `boot_cfg_view_module` 合并为后者
+  （`boot_blob_praser.cpp` + `boot_cfg_view.cpp`），三端各删一行 core_module。
+- `text_cfg.cpp` 退出三端镜像（宿主 `boot_cfg_blob_builder` 仍用它，不受影响）。
+- 验证：`cmake --build build-gcc` 零错误（kernel/init/panic 全链，kernel.elf 体积
+  从 ~17.48 MB 略降）；`scripts/build_image.sh` 成功；TCG `RESULT=KSHELL REASON=MATCH`；
+  `Tools/kshell-ci/run-script.sh --script /scripts/smoke.txt` → `status=OK cmds=7 failed=0`。
+
+**系列收束**：四段全部落地，`g_boot_cfg` / `boot_cfg_t` / schema / report 已不存在；
+旋钮访问 = 现场 `boot_cfg_view()` + `knob_*`，一行一个旋钮（键名 + 默认 + 范围）。
+
+
 
 
 

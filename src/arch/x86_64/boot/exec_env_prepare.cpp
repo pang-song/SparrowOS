@@ -101,18 +101,13 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     // 保证第一条可能崩溃即可调符号表 + 时间戳）
     init_panic_early_support();
 
-    // 启动期 override 字典：解析 initramfs 内 /boot.cfg（fail-safe：缺失/损坏 → 编译期默认）。
-    // 时序：必须晚于 init_panic_early_support()（PhyAddrAccessor 主窗口就绪，
-    //       movable 资产方可重链成 VA）；早于 init_output_subsystem()（init_printk
-    //       文本后端按其取值）。解析本身静默（此时三后端尚未上线）。
+    // /boot.cfg.blob：构造并发布已校验只读视图（fail-safe：缺失/损坏 → 视图为空，
+    // 消费点回编译期默认）。时序：必须晚于 init_panic_early_support()
+    // （PhyAddrAccessor 主窗口就绪）；构造静默（此时输出后端尚未上线）。
     boot_cfg_load();
 
     // 输出子系统初始化（资产 read/deal + 输出链路），统一收敛到独立函数
     init_output_subsystem();
-
-    // boot.cfg 汇总：解析发生在输出就绪之前（静默），这里补打一行
-    // applied/foreign/unknown/invalid + 错误行号，方便核对"我改的键到底生效没有"。
-    boot_cfg_report();
 
     // 页框状态管理器收养：接管 init 穿越的 pages_arr 账本（mem_map）+ free_segs
     // 描述符。收养后本模块即持有权威物理页账本（state_set / state_query /

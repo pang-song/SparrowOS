@@ -47,8 +47,7 @@ add_executable(panic.elf
     $<TARGET_OBJECTS:ravenfs_volume_module>
     $<TARGET_OBJECTS:boot_mm_module>
     $<TARGET_OBJECTS:boot_util_module>
-    $<TARGET_OBJECTS:boot_cfg_core_module>  # /boot.cfg 解析/落地（三端同一批 .o）
-    $<TARGET_OBJECTS:boot_cfg_view_module>  # 去中心化旋钮访问助手（knob_*）
+    $<TARGET_OBJECTS:boot_cfg_view_module>  # blob 只读解析 + knob_* 助手（三端同源）
     $<TARGET_OBJECTS:serial_module>
 )
 

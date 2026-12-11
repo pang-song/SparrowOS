@@ -4,7 +4,7 @@
 // ════════════════════════════════════════════════════════════════
 // kshell_v2_frontends —— shell 前端选择（boot_cfg ⊕ 能力门）
 //
-// boot_cfg 键 `kshell.frontend` 的值域即本枚举；编译期默认见 BOOT_CFG_DEFAULT。
+// boot_cfg 键 `kshell.frontend` 的值域即本枚举；默认值就地写在选择点（=4 script）。
 // 选择链：编译期默认 ⊕ /boot.cfg 覆盖（fail-safe）⊕ 【运行时能力门】。
 //   · 能力门：目标是 ci_magicbp 但当前环境无魔法断点能力（实体机 / 未打补丁 QEMU）
 //     → 降级回编译期默认，绝不把内核带进"等不到 host 的停机"。

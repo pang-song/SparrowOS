@@ -12,9 +12,9 @@
  *   · 策略 —— 本层决定"何时读配置、何时守卫、何时挂载、取租约、开日志文件、
  *     何时 drain"。
  *
- * 配置读取（D16）：新键 `kshell_log.target_uuid` 不登记 BOOT_CFG_SCHEMA，
- * 直接对 `/boot.cfg.blob` 调 `find_by_key()` / `get_uuid()`；守卫的三条 UUID
- * 全部按同一方式取值、按 16 字节比较（§2.7）。
+ * 配置读取（D16 / 去中心化）：`kshell_log.target_uuid` 不登记任何中心 schema，
+ * 直接对共享只读视图（boot_cfg_view()）调 `find_by_key()` / `get_uuid()`；
+ * 守卫的三条 UUID 全部按同一方式取值、按 16 字节比较（§2.7）。
  *
  * M2 → M3 → M4 的分界：
  *   · M2（已落地）：状态机、卷租约、`log status` / `log mount`。

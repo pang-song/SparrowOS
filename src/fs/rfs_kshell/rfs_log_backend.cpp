@@ -30,9 +30,7 @@
 
 #include <stdarg.h>
 
-#include "abi/boot_cfg_blob.h"                  // BOOT_CFG_BLOB_MAX_BYTES
-#include "abi/panic_v2.h"                       // panic_bbs_t
-#include "boot/panic_v2.h"                      // panic_v2_bbs()
+#include "boot/boot_cfg.h"                      // boot_cfg_view()（共享只读视图）
 #include "boot_blob_praser.hpp"                 // find_by_key / get_uuid
 #include "init/ravenfs/rfs_platform.h"          // platform_time_now（salt 用墙钟）
 #include "init/util/leave_with_log.h"           // leave_with_log_header（kglog 88B 头）
@@ -176,7 +174,7 @@ void reset_runtime()
 
 /// 一个键：absent 看 find_by_key，invalid 看 get_uuid（§2.7 第 2 条）。
 /// 成功时把 16 字节写进 out，文本（规范大小写）写进 text_out（可空）。
-cfg_key read_uuid_key(blob_praser& cfg, const char* key,
+cfg_key read_uuid_key(const blob_praser& cfg, const char* key,
                       uint8_t out[16], char* text_out, uint32_t text_cap)
 {
     if (text_out != nullptr && text_cap != 0) text_out[0] = '\0';
@@ -195,7 +193,9 @@ cfg_key read_uuid_key(blob_praser& cfg, const char* key,
     return cfg_key::ok;
 }
 
-/// 读 `/boot.cfg.blob`（与 boot_cfg_load 同一段 PA，不复制字节）。
+/// 读 /boot.cfg.blob：直接复用 kernel 世界已构造的只读视图（boot_cfg_load 在
+/// exec_env_prepare 早已构造）。不再各自 new 一份 blob_praser —— 那是本系列
+/// 要消灭的重复解析（去中心化段①②）。
 void load_config()
 {
     if (g_cfg_loaded) return;
@@ -204,28 +204,18 @@ void load_config()
     g_status.cfg = config_view{};
     g_status.cfg.blob_status = (int)blob_praser::prase_status::err_argument;
 
-    const panic_bbs_t* bbs = panic_v2_bbs();
-    if (bbs == nullptr) return;
-
-    const uint64_t pa = bbs->boot_cfg_pa;
-    const uint32_t sz = bbs->boot_cfg_size;
-    if (pa == 0 || sz == 0 || sz > BOOT_CFG_BLOB_MAX_BYTES) return;
-    const uint64_t end = pa + sz;
-    if (end < pa || end > bbs->dram_top) return;   // 不在本世界物理窗口内
-
-    int rc = 0;
-    blob_praser cfg(
-        reinterpret_cast<const boot_cfg_blob_header*>(PHYACC_VA(pa)), &rc);
-    g_status.cfg.blob_status = rc;
-    if (!cfg.ok()) return;                           // 键一律 absent
+    const blob_praser* const cfg = boot_cfg_view();
+    if (cfg == nullptr) return;                      // 未提供 / 越界
+    g_status.cfg.blob_status = cfg->result();
+    if (!cfg->ok()) return;                          // 键一律 absent
 
     g_status.cfg.target = read_uuid_key(
-        cfg, kTargetKey, g_target_uuid,
+        *cfg, kTargetKey, g_target_uuid,
         g_status.cfg.target_text, sizeof(g_status.cfg.target_text));
     g_status.cfg.init = read_uuid_key(
-        cfg, kInitKey, g_init_uuid, nullptr, 0);
+        *cfg, kInitKey, g_init_uuid, nullptr, 0);
     g_status.cfg.panic = read_uuid_key(
-        cfg, kPanicKey, g_panic_uuid, nullptr, 0);
+        *cfg, kPanicKey, g_panic_uuid, nullptr, 0);
 }
 
 /// 守卫：目标 UUID 与 init / panic 逐一比较（16 字节，不看开关，§2.7 第 3 条）。

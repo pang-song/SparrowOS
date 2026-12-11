@@ -1,13 +1,12 @@
 // ════════════════════════════════════════════════════════════════
-// panic_boot_cfg.cpp — panic.elf 的 /boot.cfg.blob 读取入口
+// panic_boot_cfg.cpp — panic.elf 的 /boot.cfg.blob 视图入口
 //
-// bbs v10 只交「解包区 PA + 实际字节数」；校验/解析/落地全部走
-// boot_blob_praser.cpp + src/utils/boot_cfg_core.cpp（与 init / kernel 同一份）。
-// 本文件只做四件事：
-//   ① 校验 bbs 里的 PA/size 是否落在 panic 物理访问窗内；
-//   ② 调 boot_cfg_apply_blob(owner = PANIC)；
-//   ③ 把 `panic.dump.target_volume_uuid` 文本交给 util/uuid 解析；
-//   ④ 暴露 `panic.dump` 转储档位（0 = 不转储 / 1 = 全量），供 panic_dump 闸门。
+// bbs v10 只交「解包区 PA + 实际字节数」；校验/解析走 boot_blob_praser.cpp
+// （与 init / kernel 同一份）。去中心化后（见 Docs/boot_cfg_decentralize_draft.md）
+// 本文件只做两件事：
+//   ① 校验 bbs 里的 PA/size 是否落在 panic 物理访问窗内 → 构造并发布只读视图；
+//   ② 暴露两个访问器：目标卷 UUID 与 `panic.dump` 档位（现场从视图取）。
+// 具体旋钮由访问器现场取；不再有统一落地结构。
 // 全程无堆、无输出、无异常；失败只回默认，不 halt。
 // ════════════════════════════════════════════════════════════════
 #include "panic/panic_boot_cfg.h"
@@ -19,11 +18,7 @@
 
 #include <new>                   // placement new
 
-boot_cfg_t g_panic_boot_cfg = BOOT_CFG_DEFAULT;   // 常量初始化，无动态构造
-
 namespace {
-
-boot_cfg_stat g_stat;
 
 // 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
 // 构造在单线程 boot 点、发布在构造之后——见 boot_blob_praser.hpp 并发契约。
@@ -39,10 +34,6 @@ const blob_praser* panic_boot_cfg_view()
 
 uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
 {
-    g_panic_boot_cfg = BOOT_CFG_DEFAULT;
-    g_stat = {};
-    g_stat.status = 0;   // blob_praser::prase_status::ok
-
     if (bbs == nullptr) return 0;
 
     // 窗没铺好 / 没交接 = 不可读；按未配置处理。
@@ -61,7 +52,7 @@ uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
 
     const uint8_t* const blob = reinterpret_cast<const uint8_t*>(vbase + pa);
 
-    // 段②：构造常驻只读视图（构造在这个单线程 boot 点，趟雷 #PF 落在这里）。
+    // 构造常驻只读视图（构造在这个单线程 boot 点，趟雷 #PF 落在这里）。
     // 先做 file_bytes 越界检查，避免构造期越界读。
     if (g_cfg_view == nullptr) {
         const auto* hdr = reinterpret_cast<const boot_cfg_blob_header*>(blob);
@@ -72,13 +63,7 @@ uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
         }
     }
 
-    return boot_cfg_apply_blob(
-        blob, sz, BOOT_CFG_OWNER_PANIC, &g_panic_boot_cfg, &g_stat);
-}
-
-const boot_cfg_stat* panic_boot_cfg_stat()
-{
-    return &g_stat;
+    return (g_cfg_view != nullptr && g_cfg_view->ok()) ? 1u : 0u;
 }
 
 bool panic_boot_cfg_target_uuid(uint8_t out[16])

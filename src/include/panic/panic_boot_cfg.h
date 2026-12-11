@@ -9,22 +9,22 @@
 //
 // v10 起 bbs 只交 boot_cfg_pa + boot_cfg_size（init Phase 2.5 按实际大小
 // 解包出来的 boot_cfg_blob v1）；panic 不再接收任何预解析结果
-// （如二进制卷 UUID）。校验/解析与落地走 boot_blob_praser +
-// src/utils/boot_cfg_core.cpp（init / kernel / panic 同一份）。
+// （如二进制卷 UUID）。校验/解析走 boot_blob_praser.cpp（init / kernel /
+// panic 同一份）；具体旋钮由两个访问器现场从视图取（已去中心化）。
 //
 // 时序：bbs 自指校验 + vbase 定格之后、panic_rfs::probe() 之前。
-// 失败一律 fail-safe：g_panic_boot_cfg == BOOT_CFG_DEFAULT，不 halt。
+// 失败一律 fail-safe：视图为空 / 访问器回默认，不 halt。
 // ════════════════════════════════════════════════════════════════════
 
-/// 解析结果（常量初始化；load 前 == BOOT_CFG_DEFAULT）。
-extern boot_cfg_t g_panic_boot_cfg;
+/// 解析结果已不再集中落地：具体旋钮由下面两个访问器现场从视图取。
+/// （去中心化，见 Docs/boot_cfg_decentralize_draft.md）
 
 /**
- * 从 bbs 的 boot_cfg_pa/size 读 blob 并解析（owner = PANIC）。
+ * 从 bbs 的 boot_cfg_pa/size 读 blob 并构造已校验只读视图。
  *
  * @param bbs   已完成自指校验的 bbs
  * @param vbase panic 物理访问窗基址（pa_to_va(pa) = vbase + pa）
- * @return 实际生效键数；0 = 未配置 / 窗口不可用 / 解析失败。
+ * @return 1 = 视图已就绪（ok）；0 = 未配置 / 窗口不可用 / 解析失败。
  */
 uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase);
 
@@ -33,9 +33,6 @@ uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase);
 // 越界时返回 nullptr。构造后只读；panic.elf 是 BSP 独舞，多核并发本就不存在。
 class blob_praser;
 const blob_praser* panic_boot_cfg_view();
-
-/// 最近一次 load 的统计（未 load 时为零值 + status=empty）。
-const boot_cfg_stat* panic_boot_cfg_stat();
 
 /**
  * 把 `panic.dump.target_volume_uuid` 文本解析成 16 字节二进制。
