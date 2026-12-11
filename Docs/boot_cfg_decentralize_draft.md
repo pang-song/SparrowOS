@@ -280,6 +280,23 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
   （本次不触发 panic，故 panic 运行期路径为「编译+链接」覆盖；两个访问器只是
   已由 init/kernel 实测过的 `knob_*` / `find` 语义的薄包装）。
 
+**panic 运行期实证（2026-12-11，空指针注入）**：用 SCRIPT 前端跑
+`kvread 0 8` 触发 kernel #PF → `panic_v2` → panic.elf，串口实测：
+
+```
+boot.cfg: pa=0x303000 size=796 dump=0
+rfs: finding 5fadc092-6eec-4020-a955-d4a00711776c among 5 raw namespace(s)
+rfs: nvme2n1: bs=4096 magic=1 version=0 uuid_match=1 ... mounted
+panic_dump: off (panic.dump=0)
+panic_rfs: unmounted (dma pages returned=259)
+```
+
+即 `panic_boot_cfg_target_uuid()`（`find` 36 字符 UUID → 本地缓冲 → `uuid::parse_text`）
+与 `panic_boot_cfg_dump_mode()`（`knob_int`）均在真实 panic 世界跑通；UUID 命中真实
+RavenFS 卷。测试用临时把 `panic.dump` patch 成 0（否则会触发全量 8 GiB 转储），
+脚本与 initramfs 改动均未入库，验证后已还原。
+
+
 ### 段④（2026-12-11，拆除）
 
 - 删除 `src/utils/boot_cfg_core.cpp`（`apply_entry` / schema 落地整条链）。
