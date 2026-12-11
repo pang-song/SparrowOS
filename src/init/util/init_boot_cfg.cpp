@@ -12,7 +12,8 @@
  *       init.leave_with_log.row_hammer_attackt_reasearch → bool（行锤实验总闸）
  *       init.uart                            → bool（init_printk 的 UART 后端）
  *       init.log.gop                         → bool（init_printk 的 GOP 后端）
- *       panic.dump.target_volume_uuid        → 36 字符（Phase 4 写进 bbs）
+ *     panic.dump.target_volume_uuid 不归 init：init 只把解包区 PA/size 交给
+ *     bbs，panic.elf 自己从同一段 blob 读（见 panic/panic_boot_cfg.cpp）。
  *     kernel 世界的键保持默认、只计 foreign，不算错误。
  *   · 任何损坏（校验和 / 语法 / 类型）都只丢弃该键或整体回默认，
  *     绝不 init_fatal —— 日志功能坏了不能拖垮启动。
@@ -20,6 +21,7 @@
 #include "init/util/init_boot_cfg.h"
 
 #include "abi/boot_cfg_blob.h"
+#include "boot/boot_cfg_view.h"                 // knob_bool（去中心化取值助手）
 #include "boot_blob_praser.hpp"                 // prase_status / blob_praser（只读视图）
 #include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
@@ -123,10 +125,17 @@ uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
                         g_init_boot_cfg_size, BOOT_CFG_OWNER_INIT,
                         &g_init_boot_cfg, &g_cfg_stat);
 
-    // init_printk 的 UART / GOP 后端都是【运行期】开关：配置文件缺省时保持编译期默认，
-    // 有键则按值覆盖（init.uart=0 → 不上串口，日志仍落环）。
-    init_printk_set_uart(g_init_boot_cfg.init_log_uart);
-    init_printk_set_gop(g_init_boot_cfg.init_log_gop);
+    // init_printk 的 UART / GOP 后端都是【运行期】开关：有键则按值覆盖，
+    // 无键则保持 printk 模块自己的编译期初值（INIT_LOG_UART / INIT_LOG_GOP）。
+    // 因此只在 knob_bool 命中时才 set，不能用"先读默认再无条件 set"——
+    // 那样会把编译期初值冲掉（旧 g_init_boot_cfg.init_log_uart 的 baked 默认
+    // 恒为 true，与 INIT_LOG_UART 可能不一致）。
+    bool uart_on = false;
+    if (knob_bool(g_cfg_view, "init.uart", &uart_on))
+        init_printk_set_uart(uart_on);
+    bool gop_on = false;
+    if (knob_bool(g_cfg_view, "init.log.gop", &gop_on))
+        init_printk_set_gop(gop_on);
     init_printk("boot.cfg(init): status=%s applied=%u foreign=%u unknown=%u "
                 "invalid=%u | uart=%u log.gop=%u row_hammer=%u",
                 boot_cfg_status_name(g_cfg_stat.status),

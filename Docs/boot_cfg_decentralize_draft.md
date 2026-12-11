@@ -223,10 +223,6 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
 - 另修一跳：`fpu_xstate.h` 缺 `arch/x86_64/abi/base.h` include（2907cdc 遗漏），
   单独一笔修复（见 git log），与本系列解耦。
 
-### 段② / ③ / ④
-
-待填。
-
 ### 段②（2026-12-11）
 
 - 新增 `blob_praser::find(key, &value, &len)`：有界返回 value 切片（不含 `'\n'`），
@@ -242,5 +238,19 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
   先做 `file_bytes` 越界检查再构造，避免构造期趟雷越界。
 - 验证：`cmake --build build-gcc` 零错误（`kernel.elf` / `init.elf` / `panic.elf`
   全链成功）；`scripts/build_image.sh` 成功；TCG `RESULT=KSHELL REASON=MATCH`。
+
+### 段③（2026-12-11，逐世界迁移消费点）
+
+**③-1 init 世界**：`leave_with_log.cpp` / `init_boot_cfg.cpp` 不再读
+`g_init_boot_cfg`，改 `init_boot_cfg_view()` + `knob_bool` / `find()`。
+- `init.leave_with_log` / `.dump_full_ram` / `.row_hammer_attackt_reasearch`
+  现场 `knob_bool`（默认 false）；`.target_partition_uuid` 现场 `find()` 取切片、
+  按 36 字符上限拷贝（不再假设 NUL）。
+- `init.uart` / `init.log.gop` 改为「有键才覆盖」：无键保持 printk 模块的编译期
+  初值 `INIT_LOG_UART` / `INIT_LOG_GOP`（旧 baked 默认恒 true 会冲掉它）。
+- 顺手修正 stale 注释：init 不消费 `panic.dump.target_volume_uuid`。
+- 验证：编译零错误；TCG `RESULT=KSHELL REASON=MATCH`。本配置 `leave_with_log=0`，
+  实测走的是「knob_bool 命中 0 → 早退」分支（键存在时取值链路已覆盖）。
+
 
 

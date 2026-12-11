@@ -8,6 +8,8 @@
  */
 #include "init/util/leave_with_log.h"
 
+#include "boot/boot_cfg_view.h"          /* knob_bool：去中心化现场取值 */
+#include "boot_blob_praser.hpp"          /* blob_praser：已校验只读视图 */
 #include "init/util/init_boot_cfg.h"
 #include "init/util/ring_log.h"
 #include "init/util/printk.h"
@@ -32,15 +34,30 @@ const rfs_env_t* env();
 bool init_leave_with_log(mmu_partition& mmio_partition,
                          uint32_t logical_processor_count)
 {
-    if (!g_init_boot_cfg.leave_with_log) {
+    const blob_praser* const cfg = init_boot_cfg_view();
+
+    bool enabled = false;
+    if (!knob_bool(cfg, "init.leave_with_log", &enabled) || !enabled) {
         return false;
     }
 
-    const char* uuid = g_init_boot_cfg.leave_with_log_target_uuid;
-    if (uuid[0] == '\0') {
+    // target uuid 是 TEXT：现场取切片，自己按 36 字符上限拷贝（不做 NUL 假设）。
+    const char* uuid_src = nullptr;
+    uint32_t    uuid_len = 0;
+    if (cfg == nullptr ||
+        !cfg->find("init.leave_with_log.target_partition_uuid",
+                   &uuid_src, &uuid_len) ||
+        uuid_len == 0) {
         init_printk("leave_with_log: 已启用但 target uuid 为空，跳过");
         return false;
     }
+
+    // 两个可选开关就地取值，默认 false（键缺失 / 非法 = 关）。
+    bool dump_full_ram = false;
+    knob_bool(cfg, "init.leave_with_log.dump_full_ram", &dump_full_ram);
+    bool row_hammer = false;
+    knob_bool(cfg, "init.leave_with_log.row_hammer_attackt_reasearch",
+              &row_hammer);
 
     const DmesgRingBuffer_soul* soul = ring_log.get_soul();
     if (soul == nullptr || soul->buff == nullptr || soul->buffSize == 0) {
@@ -59,8 +76,8 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     h.buff_size      = soul->buffSize;
 
     uint32_t n = 0;
-    while (n < BOOT_CFG_UUID_STR_MAX && uuid[n] != '\0') {
-        h.target_uuid[n] = uuid[n];
+    while (n < BOOT_CFG_UUID_STR_MAX && n < uuid_len) {
+        h.target_uuid[n] = uuid_src[n];
         ++n;
     }
     h.target_uuid[n] = '\0';
@@ -69,7 +86,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
                 h.target_uuid,
                 (unsigned long)h.payload_bytes,
                 (unsigned long)h.record_count,
-                (unsigned)(g_init_boot_cfg.leave_with_log_dump_full_ram ? 1u : 0u));
+                (unsigned)(dump_full_ram ? 1u : 0u));
 
     // 真正的大显身手：关 DMAR → PCIe 找全部 NVMe → 初始化 → 逐 NS 首块比对
     // RavenFS v2.0 superblock + UUID。env 析构时关闭全部控制器。
@@ -105,7 +122,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     //   总闸由 /boot.cfg 的 init.leave_with_log.row_hammer_attackt_reasearch 控制：
     //   1 = 跑整套 R1..R5；0（或键缺失） = 整个业务跳过 —— 不分配工作集、
     //   不写 MCHBAR、不产生任何实验行。默认 0：配置坏了也不该让机器白跑 80 秒。
-    if (g_init_boot_cfg.leave_with_log_row_hammer) {
+    if (row_hammer) {
         rowhammer_attack(mmio_partition);
     } else {
         init_printk("rowhammer: 总闸关闭"
@@ -119,7 +136,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
      * 顺序放在 sink 之前：这样转储过程自己产生的记录也能进这次落盘的 ring
      * （header 快照已随之移到 sink 之前刷新，见下方）。 */
     bool dump_ok = true;
-    if (g_init_boot_cfg.leave_with_log_dump_full_ram) {
+    if (dump_full_ram) {
         uint64_t segcnt = 0;
         phymem_segment* view = basic_allocator::get_pure_memory_view(&segcnt);
         if (view == nullptr || segcnt == 0) {
