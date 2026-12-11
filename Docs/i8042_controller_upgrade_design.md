@@ -207,6 +207,13 @@ AUX/mouse 口、MUX、Set3、nontranslated、PnP/ACPI 探测(`i8042-acpipnpio.h`
 > 编号与 `apply_record` 形状**已作废**；键名 `require.i8042`、A/B 两类的
 > 失败语义、`init_fatal` 出口仍然有效。新的注册表是
 > `boot_cfg.h` 的 `BOOT_CFG_SCHEMA{name,type,owner}`。
+>
+> **2026-12-11 更新（覆盖 §12.4 / §12.6 / §12.8 的失败语义）**：i8042 业务初始化
+> 已后移为调度器就绪后的一次性 kthread（见 `Docs/i8042_post_sched_bringup_draft.md`）。
+> 失败一律**降级**，不再 `init_fatal` / `panic_v2`；`require.i8042` **彻底退役**
+> （键名仍可解析，但无任何 halt/panic 副作用）。实体机缺 i8042 且前端本应落
+> SCREEN 时改为霸屏提示并停机（见新草案 §6.4）。下面 §12.4/§12.6 的决策树
+> 仅作为历史记录保留。
 
 ### 12.1 两类键（用户明确区分）
 
@@ -306,6 +313,9 @@ if (error_kurd(r)) {
 
 ### 12.8 已确认（已落地）
 
-1. **键名** = `require.i8042`（英语句点，与现有一致）。
-2. **失败出口** = `init_fatal`（不新造 `boot_fault`）。
+1. **键名** = `require.i8042`（英语句点，与现有一致）。**2026-12-11 起退役**：
+   仍可解析，但不再驱动任何失败出口。
+2. **失败出口** = ~~`init_fatal`（不新造 `boot_fault`）~~ → **2026-12-11 改为降级**：
+   只记录 `[i8042] bringup failed; degraded`，继续启动。
 3. **降级落点** = `CI_MAGICBP`；`BOOT_CFG_DEFAULT.kshell_frontend` 已改为 `3`。
+   （当前默认已是 SCRIPT；实体机缺 i8042 的霸屏路径见新草案 §6.4。）

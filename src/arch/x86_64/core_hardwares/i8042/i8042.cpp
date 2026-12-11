@@ -264,7 +264,8 @@ union led_status {
 // （同批的 scancode 队列是从未使用的死代码，2026-11-06 第 4 跳随句柄系统删除。）
 task_wait_queue* i8042_analyzed_buffer_subscriber_queue;
 led_status key_board_led;
-bool i8042_present = false;   // 控制器探测/初始化是否成功（订阅者空转判断）
+bool i8042_controller_ok = false; // 控制器自检/CTR 初始化成功（诊断用）
+bool i8042_present = false;       // 完整管线就绪：环、队列、IRQ 已注册（消费者/前端判据）
 // LED 可观测计数（kshell 诊断用）
 u64ka i8042_led_ok_count;     // i8042_set_leds 成功次数（ACK 校验通过）
 u64ka i8042_led_fail_count;   // i8042_set_leds 失败次数
@@ -444,15 +445,6 @@ static void* i8042_led_worker_main(void* not_use){
     }
     return nullptr;
 }
-// 二级启动（需 SCHEDUL_READY 之后）：控制器先探测/初始化成功（i8042_present），才起二级线程。
-// 失败则整体降级——不起 char 订阅者、不起 LED worker（避免挂在永不推进的环上）。
-void i8042_post_sched_init(){
-    if(!i8042_present){
-        return;
-    }
-    i8042_led_worker_init();
-}
-
 void i8042_led_worker_init(){
     if(!i8042_present) return;
     spinlock_interrupt_about_guard init_guard(i8042_led_init_lock);
@@ -549,14 +541,17 @@ extern "C" void i8042_wait_event(uint64_t last_publish_seq)
                    task::event_type_t::wait_other);
 }
 
-KURD_t i8042_init(){
-    // ── L2/L3：完整控制器初始化时序（替代原先“蹭固件状态”的读改写）──
+// ── 一次性业务初始化（第 2 跳：搬进 kthread，由 ymir spawn/观察）──
+// 顺序必须遵守：控制器 → 环 → 订阅队列 → 向量/RTE → i8042_present → 初始 LED → worker。
+// RTE 在环、队列、present 就绪前不得让中断进入；初始 LED 必须在 spawn worker 之前。
+static KURD_t i8042_bringup_once(){
+    // 1) 完整控制器初始化时序（自检 / CTR 稳定读写 / 强制 XLATE / flush）
     if(!i8042_flush() || !i8042_controller_selftest() || !i8042_controller_init()){
         return i8042_fail();
     }
-    i8042_present = true;
+    i8042_controller_ok = true;
 
-    // 事件环：FPA 分配一页（物理基址由分配器直接给出，省去对 .bss 符号做 v→p 反查）
+    // 2) 事件环：FPA 分配一页（物理基址由分配器直接给出，省去对 .bss 符号做 v→p 反查）
     //   · 内核可写视图：内核直映射窗口（PHYACC_VA）
     //   · 订阅者只读别名：Kspace_pinterval_alloc_and_map（PG_R）重映射同一物理页
     KURD_t ring_alloc_kurd;
@@ -585,50 +580,89 @@ KURD_t i8042_init(){
             ? (const ps_2_keyboard_event*)ro_vbase
             : i8042_event_ring;
 
+    // 3) analyzed 订阅队列：必须在 RTE 解掩码之前建好，中断进来才有唤醒目标。
+    //    队列本体直挂：不入全局容器、不需要句柄（第 2 跳起）。
+    if(i8042_analyzed_buffer_subscriber_queue == nullptr){
+        i8042_analyzed_buffer_subscriber_queue = new task_wait_queue;
+    }
+
+    // 4) 向量（第 2 跳仍落当前核；第 3 跳改为确定性轮转）
     interrupt_token_t token = { 0, 0, i8042_cpp_enter };
     // i8042 是单例设备, token_private 保持 0
     KURD_t vec_kurd;
-    uint8_t vec= out_interrupt_vec_alloc(&token, fast_get_processor_id(), &vec_kurd);
-    if(vec==0xff||error_kurd(vec_kurd)){
+    uint8_t vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &vec_kurd);
+    if(vec == 0xff || error_kurd(vec_kurd)){
         //panic
     }
-    KURD_t kurd;
-    uint32_t target_apicid = query_x2apicid();
-    /*if(is_iremap_try)
-    {
-        pcie_location ioapic_ioapic_location=dmar::special_locations[dmar::ioapic_idx].location;
-        dmar::regist_remmap_struct arg={
-            .location=ioapic_ioapic_location,
-            .vec=vec,
-            .delivery_mode=dmar::interrupt_mode_type_t::fixed,
-            .destination=target_apicid,
-            .destination_mode=0,
-            .trigger_mode=0,
-            .redirection_hint=0
-        };
-        uint16_t remap_table_idx;
-        uint32_t dmar_id;
-        kurd=dmar::regist_interrupt_simp(arg,remap_table_idx,dmar_id);
-        if(error_kurd(kurd)){
-            
-        }
-        kurd=main_router->irq_regist(1,remap_table_idx,false);
-        if(error_kurd(kurd)){
-            
-        }
-    }else{*/
-        ioapic_driver::compact_flag flag={
-            .vec=vec,
-            .trigger_mode=0,
-            .polarity=0  
-        };
-        flag.target_apicid=query_x2apicid();
-        kurd=main_router->irq_regist(1,flag);
-    //}
-    key_board_led.raw=0;
-    i8042_set_leds(key_board_led.raw);   // 开机 LED 全灭（boot 期直接下发，IRQ 已注册）
 
-    // 订阅队列本体直挂：不入全局容器、不需要句柄（第 2 跳起）
-    i8042_analyzed_buffer_subscriber_queue = new task_wait_queue;
+    // 5) IOAPIC RTE（最后才解掩码；第 4 跳补错误检查）
+    ioapic_driver::compact_flag flag={
+        .vec=vec,
+        .trigger_mode=0,
+        .polarity=0
+    };
+    flag.target_apicid=query_x2apicid();
+    KURD_t kurd=main_router->irq_regist(1,flag);
+    (void)kurd;
+
+    // 6) 完整管线就绪：消费者从现在起可认为键盘可用
+    i8042_present = true;
+
+    // 7) 开机 LED 全灭（best-effort；失败只记日志，不回滚 present）
+    key_board_led.raw=0;
+    i8042_set_leds(key_board_led.raw);
+
+    // 8) 常驻 LED worker（不 pin；入口 seen=0）
+    i8042_led_worker_init();
     return KURD_t();
+}
+
+static void* i8042_bringup_main(void* not_use){
+    (void)not_use;
+    KURD_t kurd = i8042_bringup_once();
+    return (void*)kurd_get_raw(kurd);   // 由 allkthread_true_enter 存入 priv_ctx.rdi，供 zombie_observe 读取
+}
+
+uint64_t i8042_spawn_bringup(){
+    kthread_creating_package pkg = {};
+    pkg.func_raw   = (uint64_t)i8042_bringup_main;
+    pkg.args[0]    = (uint64_t)nullptr;
+    pkg.launch_pid = 0;     // 仅初始落点（BSP），不代表 pin
+    pkg.affinity   = 0;     // 允许迁移：bring-up 与 LED worker 都不 pin
+    pkg.name       = "i8042_bringup";
+    KURD_t kurd{};
+    uint64_t tid = creat_kthread(&pkg, &kurd);
+    if(error_kurd(kurd) || tid == INVALID_TID){
+        return INVALID_TID;
+    }
+    return tid;
+}
+
+void i8042_wait_bringup(uint64_t tid){
+    if(tid == INVALID_TID){
+        pr_warn("[i8042] bringup spawn failed; degraded\n");
+        return;
+    }
+    zombie_observe_results_t zr;
+    uint64_t raw;
+    do {
+        raw = zombie_observe(tid, &zr);
+    } while(zr == ZOMBIE_ALIVE);
+
+    if(zr == ZOMBIE_TID_NOT_FOUND){
+        pr_warn("[i8042] bringup task vanished; degraded\n");
+        return;
+    }
+
+    if(error_kurd(raw_analyze(raw))){
+        pr_warn("[i8042] bringup failed; degraded\n");
+    } else {
+        pr_info("[i8042] bringup done (controller_ok=%u ready=%u)\n",
+                (unsigned)i8042_controller_ok, (unsigned)i8042_present);
+    }
+
+    ckurd rel = release_kthread(tid);
+    if(error_kurd(raw_analyze(rel))){
+        pr_warn("[i8042] release_kthread(%llu) failed\n", (unsigned long long)tid);
+    }
 }

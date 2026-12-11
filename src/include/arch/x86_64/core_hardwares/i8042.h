@@ -34,25 +34,28 @@ namespace i8042_cmd{
     constexpr uint32_t CTL_POLL_US    = 50;       // 每次轮询间隔微秒
     constexpr uint8_t  FLUSH_MAX      = 16;       // flush 上限字节（Linux I8042_BUFFER_SIZE）
 }
-// i8042 控制器探测/初始化（含完整时序）。成功返回默认 KURD；失败返回 error KURD。
-// 是否因失败 boot fatal，由调用点按 boot.cfg 的 require.i8042 决定（见 boot/boot_cfg.h）。
-KURD_t i8042_init();
-// 控制器是否探测/初始化成功（供订阅者空转判断）。
+// i8042 业务初始化（控制器、事件环、订阅队列、IRQ、初始 LED、LED worker）
+// 已后移为一个一次性 kthread，由 ymir 在调度器就绪后 spawn 并观察 zombie。
+// 失败一律降级（i8042_present 保持 false），不再由 boot.cfg 的 require.i8042 触发 fatal。
+// 返回 bring-up 线程 tid；spawn 失败返回 INVALID_TID。
+uint64_t i8042_spawn_bringup();
+// 等待 bring-up 线程变 zombie、判成败、收尸。失败只打日志，不 fatal。
+void i8042_wait_bringup(uint64_t tid);
+// 控制器自检/CTR 初始化是否成功（诊断用；i8042_present 表示完整管线就绪）。
+extern bool i8042_controller_ok;
+// 完整管线是否就绪（环、队列、IRQ 已注册）。供订阅者/前端空转判断。
 extern bool i8042_present;
 // LED 直下发（0xED 序列，ACK 捕获）。返回键盘 ACK 校验是否通过。
 bool i8042_set_leds(uint8_t mask);
 // 请求一次 LED 更新（线程/IRQ 安全；实际下发由 LED worker 完成）。
 void i8042_request_led(uint8_t mask);
-// 启动 LED worker（需 SCHEDUL_READY 之后调用，见 kthread_ymir）。
+// 启动 LED worker（内部由 bring-up 线程在完整管线就绪后调用）。
 void i8042_led_worker_init();
 // LED 可观测计数 / 当前掩码（kshell 诊断用）
 extern u64ka i8042_led_ok_count;
 extern u64ka i8042_led_fail_count;
 extern uint8_t i8042_led_current;
-// 二级启动：控制器探测/初始化成功后才起 LED 服务线程（需 SCHEDUL_READY 之后）。
-// 内部以 i8042_present 为门：失败则整体降级，不起二级线程。
 // （char / text_input 两条订阅管线已删除：键盘输入由 kshell 前端直接消费 ps/2 原始环。）
-void i8042_post_sched_init();
 
 enum class ps2_key_action : uint8_t {
     make = 1,
