@@ -230,7 +230,10 @@ free 对称：tcache 满 → 批量 flush 回 bin。
 
 配置：`jemalloc_internal_defs.h.in`（configure 生成）→ 手写常量头。
 
-### 2.7 纯算法可移植模块（拿来即用级）
+### 2.7 纯算法可移植模块（算法参考清单，默认重写）
+
+> 2026-12-11 口径：以下只是「算法参考清单」，按 §4.5 默认重写；
+> 仅确认零改动（不需要任何修改）的项才复制并保留 license 头。
 
 ```
 sc/sz（分档与映射）     bitmap.h（slab region 位图）   fb.h（flat bitmap 索引）
@@ -477,13 +480,24 @@ spinlock + cli。** 依据（均已在代码中核实）：
 具体登记条目在 Phase 2/3 落地时同 commit 写入
 `Docs/LockDiscipline.md`（宪法 §3.3 硬约束）。
 
-### 4.5 版权与代码来源（需拍板，§5.5）
+### 4.5 版权与代码来源（2026-12-11 定案：功能翻译流派）
 
-jemalloc 为 **BSD-2-Clause**：直接复制源文件必须保留版权声明；
-「按算法重写」无此负担但有实现偏差风险。倾向：
-**纯数据结构头（ph/ql/fb/bitmap/div）复制并保留 license 头**，
-**核心路径（sc/bin/cache_bin/extent）读源后按内核风格重写**
-——后者本来就要改锁与错误模型，复制反而改不动。
+**定案：默认重写，不做无脑复制。** jemalloc 是 C，本仓是 C++23 + freestanding
+（无 STL/异常/RTTI）；绝大多数文件必然要改锁、错误模型、分配接口，复制反而
+改不动。**只有确认「一行都不用改」的纯算法/数据结构才考虑复制并保留
+BSD-2-Clause 头**——判据是「复制后不需要任何修改」，不是「改动小」。
+
+实践口径：
+
+1. 先读源理清算法与不变量，再按内核风格重写（命名、KURD、锁、构造纪律）；
+2. 重写产物在文件头注明「算法参考 jemalloc v5.3.1 `src/xxx.c`，按本仓
+   场景重写」；
+3. 纯头文件（如 `div.c` 的 magic 除法表生成、`smoothstep.h` 定点表）若确认
+   零改动，才复制并保留 license 头 + 标注来源；
+4. 「翻译」不是逐行直译：C 的指针/宏习惯落成 C++ 类型与 RAII guard，但保留
+   原算法的说明性注释，便于对照上游。
+
+jemalloc 为 **BSD-2-Clause**：任何复制都要保留版权声明。
 
 ### 4.6 测试与验收总表
 
@@ -534,6 +548,17 @@ sweep(deadline):
 - **全局 sweeper kthread**：周期 `kthread_sleep_hres` + 水位线唤醒（主路径）；
 - **线程上下文的分配**：压力下可同步调一次 `sweep()` 兜底；
 - **中断 / #NM 上下文：只置压力标志 + 唤醒 sweeper，绝不调 `sweep()`。**
+
+**可观测计数（2026-12-11 设计方要求，三个都计上，用于判断何时拆 per-CPU）**：
+
+| 计数 | 含义 | 用途 |
+|---|---|---|
+| `sweep_duration_us` | 单次 `sweep()` 起止差（累计 / 最大 / 最近） | 全局线程是否跟得上回收节奏 |
+| `sweep_lock_wait_ratio` | sweep 内抢 extent/bin 锁等待时间 ÷ sweep 总时间 | 跨核锁争用是否已成瓶颈 |
+| `alloc_fail_after_sweep` | sweeper 回收后仍分配失败（FPA 回收滞后）次数 | 回收是否来不及 |
+| 附带 `sweep_reclaimed` | 每次归还的 extent/slab 数 | 回收有效性与阈值调参 |
+
+均进 `meminfo`（或 `meminfo -v`），与 §4.10 的软配额/水位观测量并列。
 
 **策略（第一版从简）**：水位线（FPA free bytes 低于阈值）+ 简单老化
 （idle 超过 T 归还）；smoothstep/时间 decay 仍后置。
@@ -662,9 +687,10 @@ A 方案下堆根本不碰页表。该 Phase 只对「将来需要独立 VA 的�
 再拒绝**」，把物理页让回给 FPA 的其它消费者（页表、用户页、DMA），而不是靠
 FPA 预留。
 
-**可观测判据**（接 §5 #4 的「何时调形态」）：sweep 单次耗时、锁等待占比、
-`get_free_bytes()` 长期低于水位的时长、kemalloc 拒绝增长的次数——用它们判断
-软配额/水位是否需要调整。
+**可观测判据**（接 §5 #4 的「何时调形态」）：§4.7 的三个计数
+（`sweep_duration_us` / `sweep_lock_wait_ratio` / `alloc_fail_after_sweep`）
+加上 `get_free_bytes()` 长期低于水位的时长、kemalloc 拒绝增长的次数——用它们
+判断软配额/水位是否需要调整，以及 sweeper 是否该拆 per-CPU。
 
 ---
 
@@ -824,11 +850,12 @@ jemalloc `ehooks`）：
    per-CPU 缓存」，废弃每 CPU 16 槽位上限；`find_hcb_by_address` 与
    pbase→idx 形态随之替换（见 §4.2 Phase 3）。
 4. **sweeper 粒度已定，锁争用待证伪**：sweeper 采用**单个全局线程**
-   （定案，见 §4.7），跨核锁争用暂不处理。剩余问题仅为「何时判定需要改
-   per-CPU」——需要一个可观测判据（如 sweeper 单次 sweep 耗时 / 锁等待
-   占比 / FPA 回收滞后导致的分配失败次数），瓶颈显现再拆 per-CPU。
-5. **代码来源**：§4.5 的「结构头复制 + 核心重写」方案，
-   还是全部重写 / 全部复制（带 license）？
+   （定案，见 §4.7），跨核锁争用暂不处理。判据计数已定并全部计上
+   （`sweep_duration_us` / `sweep_lock_wait_ratio` / `alloc_fail_after_sweep`，
+   见 §4.7）；瓶颈显现再拆 per-CPU。
+5. **代码来源**【已定案·2026-12-11】功能翻译流派：默认重写，不无脑复制；
+   仅确认「一行都不用改」的纯算法/数据头才复制并保留 BSD-2-Clause 头
+   （C 源 → C++ 场景必然要改锁/错误模型/接口，见 §4.5）。
 6. **与 evolution 文档的关系**【已定案·2026-12-11】只管 kemalloc 自己的
    事：不合并 evolution 的 PDE 直管/压力回收；堆数据在 §4.8 下不碰页表。
 7. **per-CPU cache 存储位置**【已定案·2026-12-11】由 `per_cpu_init(cpu)`
