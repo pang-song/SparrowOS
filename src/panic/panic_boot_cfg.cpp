@@ -13,6 +13,7 @@
 #include "panic/panic_boot_cfg.h"
 
 #include "abi/boot_cfg_blob.h"   // BOOT_CFG_BLOB_MAX_BYTES
+#include "boot/boot_cfg_view.h"  // knob_int（去中心化取值）
 #include "boot_blob_praser.hpp"  // blob_praser（去中心化只读视图）
 #include "util/uuid.h"
 
@@ -83,11 +84,27 @@ const boot_cfg_stat* panic_boot_cfg_stat()
 bool panic_boot_cfg_target_uuid(uint8_t out[16])
 {
     if (out == nullptr) return false;
-    if (g_panic_boot_cfg.panic_dump_target_uuid[0] == '\0') return false;
-    return uuid::parse_text(g_panic_boot_cfg.panic_dump_target_uuid, out);
+
+    // 现场取 panic.dump.target_volume_uuid（TEXT，36 字符）→ 有界拷进本地缓冲，
+    // 再交给 uuid::parse_text（它要 NUL 串，blob 里的 value 不是 NUL 结尾）。
+    const blob_praser* const cfg = panic_boot_cfg_view();
+    const char* v = nullptr;
+    uint32_t    n = 0;
+    if (cfg == nullptr ||
+        !cfg->find("panic.dump.target_volume_uuid", &v, &n) || n == 0)
+        return false;
+    if (n > BOOT_CFG_UUID_STR_MAX) return false;
+
+    char text[BOOT_CFG_UUID_STR_MAX + 1];
+    for (uint32_t i = 0; i < n; ++i) text[i] = v[i];
+    text[n] = '\0';
+    return uuid::parse_text(text, out);
 }
 
 uint8_t panic_boot_cfg_dump_mode()
 {
-    return g_panic_boot_cfg.panic_dump_mode;
+    // 现场取 panic.dump：0 = 不转储（默认），1 = 全量；>1 视为非法、保持默认。
+    int mode = 0;
+    (void)knob_int(panic_boot_cfg_view(), "panic.dump", 0, 1, &mode);
+    return (uint8_t)mode;
 }

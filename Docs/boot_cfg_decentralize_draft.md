@@ -272,6 +272,15 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
   本配置 `kshell.frontend=1`（screen）、`ymir.mode=0`（NORMAL），实测覆盖
   frontend 选择 / ymir 分支 / log 后端三条主链路。
 
+**③-3 panic 世界**：`panic_boot_cfg.cpp` 的两个访问器改为现场查询。
+- `panic_boot_cfg_target_uuid()`：现场 `find("panic.dump.target_volume_uuid")`
+  取切片 → 有界拷进本地缓冲 → `uuid::parse_text`（blob 的 value 非 NUL 结尾）。
+- `panic_boot_cfg_dump_mode()`：现场 `knob_int("panic.dump",0,1)`，默认 0。
+- 验证：编译零错误、`panic.elf` 链接成功；TCG `RESULT=KSHELL REASON=MATCH`
+  （本次不触发 panic，故 panic 运行期路径为「编译+链接」覆盖；两个访问器只是
+  已由 init/kernel 实测过的 `knob_*` / `find` 语义的薄包装）。
+
+
 
 
 
