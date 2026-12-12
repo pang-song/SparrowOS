@@ -19,7 +19,6 @@
  *   chunk.h              chunk / ummu_chunk_state_t
  *   fault.h              #PF upcall 契约（ummu_fault_ctx_t / noreturn handler）
  *   proxy.h              proxy_node_t（绑定）+ mem_access_proxy_t（映射对象）
- *   proxy_pool.h         proxy 全局固定槽池
  *   interval.h           ummu_interval_t（VMA）
  *   process_vm_table.h   每进程 VMA 表 + vaddr 查找
  *   ummu.h（本文件）      伞头 + 架构/纪律说明
@@ -43,10 +42,9 @@
  *                可拷贝（其 bindings 是不可拷贝的侵入链表）。
  *   · bindings / rmap —— 侵入式 ListIntrusive：proxy_node_t 在锁外分配好后，
  *                锁内只做 link/unlink。
- *   · proxy —— 全局**固定槽池**（proxy_pool_t：位图 + 空闲链 + generation +
- *                used-list）。共享性高、kswapd 需要全局遍历，所以不做逐个 new，
- *                也不在运行时 realloc 搬移。容量先固定上限
- *                （UMMU_PROXY_POOL_CAPACITY），FPA exact 一次性分配。
+ *   · proxy —— 堆分配（全局 operator new = kemalloc，`new mem_access_proxy_t{}`）：
+ *                创建时构造、refcount 归零即 delete；refcount 增减在 `host.lock`
+ *                临界区内完成。容量由通用分配器接管，不再有固定上限 / 池耗尽。
  *   · interval —— 堆分配（kpoolmemmgr）：per-process、无共享、无全局遍历；
  *                插入 process_vm_table 前 placement new，释放前先从 intervals
  *                树摘除并清空 bindings。
@@ -77,7 +75,6 @@
 #include "ummu/chunk.h"
 #include "ummu/fault.h"
 #include "ummu/proxy.h"
-#include "ummu/proxy_pool.h"
 #include "ummu/interval.h"
 #include "ummu/process_vm_table.h"
 
@@ -90,7 +87,6 @@
  * 所有 `KURD_t&` 输出参数在失败时返回 error_kurd()==true 的 KURD。
  * ════════════════════════════════════════════════════════════════════════ */
 KURD_t ummu_init(KURD_t& kurd);
-proxy_pool_t* ummu_pool();
 
 /* H1-b：全局 content_tree 存活链注册表的 live 计数（自检 / 将来 kswapd 遍历入口）。 */
 uint32_t ummu_tree_registry_count();
@@ -99,21 +95,6 @@ ummu_interval_t* ummu_interval_create(uint64_t vbase, uint64_t npages,
                                       pgaccess prot, KURD_t& kurd);
 KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
 
-mem_access_proxy_t* ummu_proxy_blob_create(phyaddr_t blob_pbase, uint64_t bytes,
-                                           KURD_t& kurd);
-mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd);
-
-/* 懒分配版 anon proxy：只占窗口（window_size = npages<<12），**不**分配物理页、
- * 不插 chunk；pages 保持空，物理页由 ummu_proxy_fetch_page 在缺页路径按需补。 */
-mem_access_proxy_t* ummu_proxy_anon_create_lazy(uint64_t npages, KURD_t& kurd);
-
-/* 放弃一个「非绑定」引用（创建引用 / 快照引用）。refcount 归零时按 §10 顺序
- * 释放：anon 物理页逐页 exact free → pages.clear() → 池槽归还。
- * 这是公开的唯一释放入口；ummu_proxy_destroy 退化为它的别名（旧调用点语义
- * 仍是「放弃一个创建引用」，不是「强制销毁」）。 */
-KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd);
-KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd);
-
 /* ── H1-c：content_host 版创建 / 释放（装载模型用）──
  *
  * 每个 PT_LOAD 最多构造两个 host：
@@ -121,7 +102,7 @@ KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd);
  *   · seed ：文件后剩余部分，窗口 [0, bytes)，开头 seed_bytes 从 seed_pbase 拷来
  *            （只在 off==0 拷），其余为零页（anon 懒分配）；
  *   · zero ：纯零页（BSS / 栈），anon 懒分配。
- * 三者都经固定槽池取槽（H1-c 保持池存储；改 kemalloc 属 H1-d）。
+ * 三者都走 `new mem_access_proxy_t{}`（全局 operator new = kemalloc）。
  * 返回的是 proxy 内嵌的 host；放弃创建引用用 ummu_host_put。 */
 content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
                                        KURD_t& kurd);
@@ -129,25 +110,6 @@ content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
                                       uint64_t seed_bytes, KURD_t& kurd);
 content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd);
 KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd);
-
-/* ── 取页帮助函数（普通函数，不是回调）──
- *
- * 语义：给出 proxy 窗口内 in_window_off 这一 4K 页的物理地址与默认 cache 策略。
- *   · anon：命中 pages 直接返回；未命中则 FPA 单页 exact 分配 + 清零 + 插 chunk。
- *     真正的「挂 PTE」仍由调用方（#PF handler）经 AddressSpace 完成。
- *   · blob（FILE 且 blob_pbase != 0）：paddr = blob_pbase + in_window_off，不分配。
- *   · 其余（source_inode 非空或无背衬）：返回 NOT_SUPPORT 类 KURD（VFS 未落地）。
- *
- * 锁纪律：FPA 分配 / 清零 / inode I/O 一律不在 proxy->host.lock 内；只有 pages 树的
- *         find / insert 在 spinlock_interrupt_about_guard 临界区里。
- *
- * out_cache 只是「默认提示」（当前恒 WB），最终 PTE 的 cache 属性由
- * interval->prot 决定。
- *
- * write 目前对 anon 不参与逻辑（v0 无 COW / 无文件回写），保留给后续语义。 */
-KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
-                             bool write, uint64_t* out_paddr,
-                             cache_strategy_t* out_cache);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) ⊆ [0, host->window_size)。

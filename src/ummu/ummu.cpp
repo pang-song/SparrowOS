@@ -6,8 +6,8 @@
  *       第二套页表。
  *
  * 构造纪律（宪法 §3.4 / §3.4.1）：
- *   · proxy 全局池对象（proxy_pool_t）落在静态对齐存储上，bring-up 时
- *     placement new；其槽背衬由 FPA exact 一次性分配，经 PHYACC_VA 访问。
+ *   · proxy 走 `new mem_access_proxy_t{}`（全局 operator new = kemalloc），真构造；
+ *     refcount 归零后 `delete` 归还。
  *   · interval / proxy_node_t 都是非平凡或含侵入节点的类型，一律用
  *     `new T{}`（真构造），绝不用 ksetmem/memset 覆盖构造结果。
  *   · 结构体式 POD（chunk）清零用 __builtin_memset。
@@ -18,9 +18,10 @@
  * 所有权 / 释放规则（详见每个函数头注释与交付报告）：
  *   · interval      —— 堆对象，ummu_interval_create 产、ummu_interval_destroy 消；
  *                      销毁前必须 bindings 为空（先 ummu_unbind_all）。
- *   · proxy         —— 全局池槽，ummu_proxy_*_create 产（refcount=1，创建方持有）、
- *                      ummu_proxy_put 放弃一个非绑定引用；归零才 pages 释放 + 还槽。
- *                      绑定引用由 ummu_bind / ummu_unbind_node 维护。
+ *   · proxy         —— 堆对象（kemalloc），ummu_host_*_create 产（refcount=1，
+ *                      创建方持有）、ummu_host_put 放弃一个非绑定引用；
+ *                      归零才 pages 释放 + delete。绑定引用由 ummu_bind /
+ *                      ummu_unbind_node 维护。
  *   · anon proxy    —— 拥有 FPA exact 物理页；释放路径逐页 exact free。
  *   · blob proxy    —— 不拥有 blob 背衬；释放不释放 blob_pbase。
  *   · proxy_node_t  —— ummu_bind 逐个 new；ummu_unbind_node / unbind_all 从两条链
@@ -56,7 +57,7 @@ namespace UMMU_ERR {
         constexpr uint8_t PROXY_DESTROY    = 4;
         constexpr uint8_t BIND             = 5;
         constexpr uint8_t UNBIND           = 6;
-        constexpr uint8_t FETCH_PAGE       = 7;   /* ummu_proxy_fetch_page */
+        constexpr uint8_t FETCH_PAGE       = 7;   /* pure_mem_fault */
     }
 
     namespace REASONS {
@@ -105,21 +106,52 @@ KURD_t ummu_error(uint8_t evt, uint16_t reason)
     return k;
 }
 
-/* ── proxy 全局池：静态对齐存储 + FPA exact 槽背衬 ──
- * 池对象本身寿命 = 内核寿命，从不在运行时释放；槽背衬同理（整体一次性）。 */
-alignas(proxy_pool_t) unsigned char g_pool_storage[sizeof(proxy_pool_t)];
-proxy_pool_t* g_pool        = nullptr;
-phyaddr_t     g_pool_pbase  = 0;
-bool          g_pool_ready  = false;
+/* ── UMMU 初始化状态：POD 标志，不分配任何池 ── */
+bool g_ummu_ready = false;
 
 inline bool kurd_failed(const KURD_t& k) { return error_kurd(k); }
 
 /* 前向声明：定义在本匿名命名空间靠后（registry helper 段）。 */
 void tree_registry_remove(content_tree* t);
 
+/* ── H1-d：host 分配 / 引用计数（refcount 收进 host.lock）──
+ *
+ * host_alloc_raw：`new` 真构造（全局 operator new = kemalloc），返回前把
+ * tree / proxy 双向反指接好、refcount 置 1（创建引用）。
+ * host_ref / host_unref：只取 h->lock 一把锁，不做任何树 / 链操作；
+ * 调用方不得已持同一把锁（避免递归加锁）。
+ */
+mem_access_proxy_t* host_alloc_raw()
+{
+    mem_access_proxy_t* p = new mem_access_proxy_t{};
+    if (p == nullptr) return nullptr;
+    p->host.refcount = 1;
+    p->host.tree     = &p->tree;
+    p->host.proxy    = p;
+    p->tree.host     = &p->host;
+    return p;
+}
+
+bool host_ref(content_host_t* h)
+{
+    spinlock_interrupt_about_guard g(h->lock);
+    if (h->refcount == UINT64_MAX) return false;
+    ++h->refcount;
+    return true;
+}
+
+bool host_unref(content_host_t* h)
+{
+    spinlock_interrupt_about_guard g(h->lock);
+    if (h->refcount == 0) return false;
+    --h->refcount;
+    return true;
+}
+
 /* ── refcount 归零后的真正释放（内部 helper，调用前 refcount 必须已是 0）──
  *
- * 顺序（草案 §10）：anon 物理页逐页 exact free → pages.clear() → 池槽归还。
+ * 顺序（草案 §10）：anon 物理页逐页 exact free → pages.clear() → 出注册表 →
+ * delete（归还 kemalloc）。
  * rmap 必须已空（refcount==0 正常意味着没有 binding；这里仍显式复核，
  * 不静默吞掉悬空反查链）。
  * 页释放沿用既有 destroy 风格：在 proxy->host.lock 的 IF=0 临界区内做
@@ -132,7 +164,7 @@ KURD_t ummu_release_proxy_impl(mem_access_proxy_t* proxy, KURD_t& kurd)
                           UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
-    if (!g_pool_ready) {
+    if (!g_ummu_ready) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
                           UMMU_ERR::REASONS::NOT_INITIALISED);
         return kurd;
@@ -143,6 +175,11 @@ KURD_t ummu_release_proxy_impl(mem_access_proxy_t* proxy, KURD_t& kurd)
 
     {
         spinlock_interrupt_about_guard g(proxy->host.lock);
+        if (proxy->host.refcount != 0) {
+            kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
+                              UMMU_ERR::REASONS::REFCOUNT_NOT_ZERO);
+            return kurd;
+        }
         if (!proxy->host.rmap.empty()) {
             kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
                               UMMU_ERR::REASONS::RMAP_NOT_EMPTY);
@@ -163,18 +200,14 @@ KURD_t ummu_release_proxy_impl(mem_access_proxy_t* proxy, KURD_t& kurd)
         proxy->tree.pages.clear();
     }
 
-    /* 出注册表必须在归还池槽之前；此处已放掉 host.lock，与注册表锁不嵌套。 */
+    /* 出注册表必须在 delete 之前；此处已放掉 host.lock，与注册表锁不嵌套。 */
     tree_registry_remove(&proxy->tree);
 
     /* 观测回扣：teardown 在会话 kthread 里跑（取不到用户 process）→ 不回扣，
      * 正好符合「reap 打印在 release 之前」的口径。 */
     obs_anon_free(obs_current_process(), freed_pages);
 
-    if (!g_pool->free(proxy)) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::REFCOUNT_NOT_ZERO);
-        return kurd;
-    }
+    delete proxy;
 
     kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
     return kurd;
@@ -401,9 +434,10 @@ uint32_t ummu_tree_registry_count()
 /* ════════════════════════════════════════════════════════════════════════
  * H1-c：content_host 版创建 / 释放（装载模型）
  *
- *   image / seed / zero 都从固定槽池取槽（保持池存储，H1-d 才换 kemalloc），
- *   返回 proxy 内嵌的 host（refcount=1 的创建引用）。装载方 bind 成功后再
- *   ummu_host_put 放弃创建引用；归零由池引用计数驱动。
+ *   image / seed / zero 都走 host_alloc_raw（`new mem_access_proxy_t{}`，
+ *   全局 operator new = kemalloc），返回 proxy 内嵌的 host（refcount=1 的创建
+ *   引用）。装载方 bind 成功后再 ummu_host_put 放弃创建引用；归零由
+ *   host.lock 保护的 refcount 驱动，delete 归还。
  *
  *   · image：FILE 背衬，blob_pbase = raw_pbase，窗口 [0, bytes)，不建 chunk；
  *   · seed ：ANON，窗口 [0, bytes)，copy_pbase/copy_bytes 描述窗口首页前缀；
@@ -412,7 +446,7 @@ uint32_t ummu_tree_registry_count()
 content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
                                        KURD_t& kurd)
 {
-    if (!g_pool_ready) {
+    if (!g_ummu_ready) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
                           UMMU_ERR::REASONS::NOT_INITIALISED);
         return nullptr;
@@ -423,16 +457,18 @@ content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
         return nullptr;
     }
 
-    mem_access_proxy_t* p = g_pool->alloc(UMMU_PROXY_FILE, bytes, nullptr, 0);
+    mem_access_proxy_t* p = host_alloc_raw();
     if (p == nullptr) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::POOL_EXHAUSTED);
+                          UMMU_ERR::REASONS::NO_MEMORY);
         return nullptr;
     }
 
     /* 未发布前单写者，无需持 host.lock。 */
-    p->blob_pbase = raw_pbase;
-    p->host.ops   = &g_pure_mem_ops;
+    p->flags             = UMMU_PROXY_FILE;
+    p->host.window_size  = bytes;
+    p->blob_pbase        = raw_pbase;
+    p->host.ops          = &g_pure_mem_ops;
     tree_registry_add(&p->tree);
 
     kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
@@ -442,7 +478,7 @@ content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
 content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
                                       uint64_t seed_bytes, KURD_t& kurd)
 {
-    if (!g_pool_ready) {
+    if (!g_ummu_ready) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
                           UMMU_ERR::REASONS::NOT_INITIALISED);
         return nullptr;
@@ -453,16 +489,18 @@ content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
         return nullptr;
     }
 
-    mem_access_proxy_t* p = g_pool->alloc(UMMU_PROXY_ANON, bytes, nullptr, 0);
+    mem_access_proxy_t* p = host_alloc_raw();
     if (p == nullptr) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::POOL_EXHAUSTED);
+                          UMMU_ERR::REASONS::NO_MEMORY);
         return nullptr;
     }
 
-    p->copy_pbase = seed_pbase;
-    p->copy_bytes = seed_bytes;
-    p->host.ops   = &g_pure_mem_ops;
+    p->flags             = UMMU_PROXY_ANON;
+    p->host.window_size  = bytes;
+    p->copy_pbase        = seed_pbase;
+    p->copy_bytes        = seed_bytes;
+    p->host.ops          = &g_pure_mem_ops;
     tree_registry_add(&p->tree);
 
     kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
@@ -471,7 +509,7 @@ content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
 
 content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd)
 {
-    if (!g_pool_ready) {
+    if (!g_ummu_ready) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
                           UMMU_ERR::REASONS::NOT_INITIALISED);
         return nullptr;
@@ -482,14 +520,16 @@ content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd)
         return nullptr;
     }
 
-    mem_access_proxy_t* p = g_pool->alloc(UMMU_PROXY_ANON, bytes, nullptr, 0);
+    mem_access_proxy_t* p = host_alloc_raw();
     if (p == nullptr) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::POOL_EXHAUSTED);
+                          UMMU_ERR::REASONS::NO_MEMORY);
         return nullptr;
     }
 
-    p->host.ops = &g_pure_mem_ops;
+    p->flags             = UMMU_PROXY_ANON;
+    p->host.window_size  = bytes;
+    p->host.ops          = &g_pure_mem_ops;
     tree_registry_add(&p->tree);
 
     kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
@@ -503,14 +543,14 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
                           UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
-    if (!g_pool_ready) {
+    if (!g_ummu_ready) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
                           UMMU_ERR::REASONS::NOT_INITIALISED);
         return kurd;
     }
 
     mem_access_proxy_t* p = host->proxy;
-    if (!g_pool->unref(p)) {
+    if (!host_unref(host)) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
                           UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
@@ -525,50 +565,17 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
 /* ════════════════════════════════════════════════════════════════════════
  * ummu_init — 幂等初始化
  *
- *   · 首次：placement new 池对象 → FPA exact 分配槽背衬 → pool->init。
- *   · 再次：直接返回成功（不重复分配；多一次调用不泄漏）。
- *   · 单线程 bring-up 上下文调用；不做并发保护（v0.0.0 约定）。
+ *   H1-d 起不再分配任何固定槽池：proxy 走 kemalloc（`new`）。本函数只剩
+ *   「置就绪标志」，首次成功后再次调用直接返回成功。
+ *   单线程 bring-up 上下文调用；不做并发保护（v0.0.0 约定）。
  * ════════════════════════════════════════════════════════════════════════ */
 KURD_t ummu_init(KURD_t& kurd)
 {
-    if (g_pool_ready) {
-        kurd = ummu_success(UMMU_ERR::EVENTS::INIT);
-        return kurd;
-    }
-
-    if (g_pool == nullptr) {
-        g_pool = new (g_pool_storage) proxy_pool_t();
-    }
-
-    const uint64_t bytes = static_cast<uint64_t>(UMMU_PROXY_POOL_CAPACITY)
-                           * sizeof(proxy_slot_t);
-
-    KURD_t alloc_kurd{};
-    const phyaddr_t pbase = FreePagesAllocator::alloc(
-        bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, alloc_kurd);
-    if (pbase == 0 || pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        kurd_failed(alloc_kurd)) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INIT, UMMU_ERR::REASONS::NO_MEMORY);
-        return kurd;
-    }
-
-    void* backing = reinterpret_cast<void*>(PHYACC_VA(pbase));
-    if (!g_pool->init(reinterpret_cast<proxy_slot_t*>(backing))) {
-        (void)FreePagesAllocator::free(pbase, bytes, /*exact=*/true);
-        kurd = ummu_error(UMMU_ERR::EVENTS::INIT, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-
-    g_pool_pbase = pbase;
-    g_pool_ready = true;
+    g_ummu_ready = true;
     kurd = ummu_success(UMMU_ERR::EVENTS::INIT);
     return kurd;
 }
 
-proxy_pool_t* ummu_pool()
-{
-    return g_pool_ready ? g_pool : nullptr;
-}
 
 /* ════════════════════════════════════════════════════════════════════════
  * interval
@@ -627,214 +634,18 @@ KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd)
     return kurd;
 }
 
-/* ════════════════════════════════════════════════════════════════════════
- * proxy: blob（文件/镜像）
- *
- *   blob_pbase 只记录、不拥有：destroy 绝不释放它；0 = 纯匿名无背衬。
- *   pages 由后续文件 map 流程按需填充（v0.0.0 先空）。
- * ════════════════════════════════════════════════════════════════════════ */
-mem_access_proxy_t* ummu_proxy_blob_create(phyaddr_t blob_pbase, uint64_t bytes,
-                                           KURD_t& kurd)
-{
-    if (!g_pool_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return nullptr;
-    }
-    if (bytes == 0) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
-
-    mem_access_proxy_t* p = g_pool->alloc(UMMU_PROXY_FILE, bytes, nullptr, 0);
-    if (p == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::POOL_EXHAUSTED);
-        return nullptr;
-    }
-
-    /* 未发布前单写者，无需持 host.lock。 */
-    p->blob_pbase = blob_pbase;
-    p->host.ops   = &g_pure_mem_ops;
-    tree_registry_add(&p->tree);
-
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
-    return p;
-}
-
-/* ════════════════════════════════════════════════════════════════════════
- * proxy: anon（匿名页）
- *
- *   FPA exact 分配 npages（user_anonymous）→ PHYACC_VA 清零 → 每页往
- *   proxy.tree.pages 插一条 chunk{off=i*4K, real_address=pbase+i*4K}。
- *   页树插入必须在 proxy.lock 的 IF=0 临界区内（节点分配是受控例外）。
- *   任何一步失败：回滚已建 chunk、释放物理页、归还池槽。
- * ════════════════════════════════════════════════════════════════════════ */
-mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd)
-{
-    if (!g_pool_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return nullptr;
-    }
-    if (npages == 0 || npages > (UINT64_MAX >> 12)) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
-
-    const uint64_t bytes = npages << 12;
-
-    KURD_t alloc_kurd{};
-    const phyaddr_t pbase = FreePagesAllocator::alloc(
-        bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_kurd);
-    if (pbase == 0 || pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        kurd_failed(alloc_kurd)) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
-
-    /* 原始页区清零（字节区，允许 __builtin_memset）。 */
-    __builtin_memset(reinterpret_cast<void*>(PHYACC_VA(pbase)), 0, bytes);
-
-    mem_access_proxy_t* p = g_pool->alloc(UMMU_PROXY_ANON, bytes, nullptr, 0);
-    if (p == nullptr) {
-        (void)FreePagesAllocator::free(pbase, bytes, /*exact=*/true);
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::POOL_EXHAUSTED);
-        return nullptr;
-    }
-
-    p->host.ops = &g_pure_mem_ops;
-
-    bool inserted = true;
-    {
-        spinlock_interrupt_about_guard g(p->host.lock);
-        for (uint64_t i = 0; i < npages; ++i) {
-            /* chunk 带默认成员初始化器，属「非平凡清零」范畴：
-             * 用值初始化而非 __builtin_memset，规避 -Werror=class-memaccess。 */
-            chunk c{};
-            c.in_window_off = i << 12;
-            c.real_address  = pbase + (i << 12);
-            c.order         = 0;
-            c.state         = UMMU_CHUNK_RESIDENT;
-            c.map_count     = 0;
-            c.pin_count     = 0;
-            if (!p->tree.pages.insert(c)) {   /* 等键/池空：回滚 */
-                inserted = false;
-                break;
-            }
-        }
-        if (!inserted) p->tree.pages.clear();
-    }
-
-    if (!inserted) {
-        (void)FreePagesAllocator::free(pbase, bytes, /*exact=*/true);
-        (void)g_pool->unref(p);       /* 丢弃创建引用 */
-        (void)g_pool->free(p);
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
-
-    obs_anon_alloc(obs_current_process(), npages);
-    tree_registry_add(&p->tree);
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
-    return p;
-}
-
-/* ════════════════════════════════════════════════════════════════════════
- * proxy: 懒 anon（窗口占位，物理页按需补）
- *
- *   eager 版（ummu_proxy_anon_create）一次性 FPA 整窗分配 + 清零 + 逐页插
- *   chunk；懒版只向池取槽、写 window_size，pages 保持空。物理页由
- *   ummu_proxy_fetch_page 在真正 #PF 时单页补，形成「先有虚拟窗口、后有物理
- *   背衬」的语义。
- *
- *   代价/边界：destroy 仍按 pages 里实际存在的 chunk 逐页 exact free，所以
- *   懒版与 eager 共用同一套回收路径；未被 fetch 过的页天然不占物理内存。
- * ════════════════════════════════════════════════════════════════════════ */
-mem_access_proxy_t* ummu_proxy_anon_create_lazy(uint64_t npages, KURD_t& kurd)
-{
-    if (!g_pool_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return nullptr;
-    }
-    if (npages == 0 || npages > (UINT64_MAX >> 12)) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
-
-    /* window_size 先占位：窗口 = [0, npages*4K)，页记录由 fetch_page 补。 */
-    const uint64_t bytes = npages << 12;
-
-    mem_access_proxy_t* p = g_pool->alloc(UMMU_PROXY_ANON, bytes, nullptr, 0);
-    if (p == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::POOL_EXHAUSTED);
-        return nullptr;
-    }
-
-    /* 未发布前单写者，无需持 host.lock；pages 保持空即「全部未背衬」。 */
-    p->host.ops = &g_pure_mem_ops;
-    tree_registry_add(&p->tree);
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
-    return p;
-}
-
-/* ════════════════════════════════════════════════════════════════════════
- * ummu_proxy_fetch_page — 缺页路径的取页帮助函数
- *
- *   调用时序（handler 内）：
- *     ① 锁内 find 命中 → 拷 paddr 出来，放锁返回（热路径，不分配）。
- *     ② 未命中 → 放锁分配单页 + 清零 → 再锁内 find：
- *        - 别人已插入 → free 自己这页，返回已存在页（并发同页只赢一个）；
- *        - 仍未命中 → 插 chunk{off, paddr, RESIDENT}，失败则 free 页报错。
- *
- *   锁纪律（宪法 §3.3）：FPA 分配/清零、将来的 inode I/O 都在锁外；
- *   proxy->host.lock 只用 spinlock_interrupt_about_guard（先关中断再上锁），
- *   因为 pages.insert 会在临界区内 new 红黑树节点（LockDiscipline §3.4.1
- *   受控例外，要求入口 IF=0）。
- *
- *   window_size 在 create 后不再变化，读它不必持锁（只有 pages/rmap 需要）。
- * ════════════════════════════════════════════════════════════════════════ */
-KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
-                             bool write, uint64_t* out_paddr,
-                             cache_strategy_t* out_cache)
-{
-    /* v0 无 COW / 无文件回写：write 暂不参与决策，保留给后续语义。 */
-    (void)write;
-
-    if (proxy == nullptr || out_paddr == nullptr) {
-        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-    }
-
-    /* 兼容包装：取页逻辑已搬进 host.ops->fault（H1-b），这里只做 paddr 提取。 */
-    chunk c{};
-    KURD_t k = pure_mem_fault(&proxy->host, in_window_off, &c);
-    if (error_kurd(k)) return k;
-
-    *out_paddr = c.real_address;
-    *out_cache = WB;   /* 默认提示；最终由 interval->prot 决定 */
-    return k;
-}
 
 /* ════════════════════════════════════════════════════════════════════════
  * bind / unbind / interval split
  *
  *   bind：逐节点 new（kpool 堆，绝不可放进可扩容数组——双侵入链会悬空）；
- *         先按 vbase 升序插入 interval->bindings，再 ref++（池锁），
+ *         先按 vbase 升序插入 interval->bindings，再 host_ref（host.lock），
  *         最后持 proxy.host.lock 把同一节点链进 proxy->host.rmap。失败逆序回滚。
  *
- *   【锁序 / 不嵌套】process_vm_table.lock > mem_access_proxy_t.lock，
- *   池锁（proxy_pool_t::lock_）与 proxy.lock **不嵌套**：本函数对 interval 链
- *   的修改不需要任何 proxy 锁；ref++ 走池锁、出一层作用域后释放，再单独拿
- *   proxy.lock 推 rmap。这样池锁临界区里永不出现 proxy.lock。
+ *   【锁序 / 不嵌套】process_vm_table.lock > mem_access_proxy_t.lock。
+ *   host_ref/host_unref 内部只取 host.lock，调用时不得已持同一把锁：
+ *   bind 里先 ref（独立临界区）再单独进 rmap 锁块；unbind 里先出 rmap 锁块
+ *   再 unref。refcount 增减与 rmap 修改同锁，但不递归取锁。
  *
  *   unbind：从两条链摘除并 delete 节点，再放弃绑定引用（ref--）；归零则
  *   走 ummu_release_proxy_impl 释放物理页 + 池槽。
@@ -864,7 +675,7 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
         return kurd;
     }
-    if (!g_pool_ready) {
+    if (!g_ummu_ready) {
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::NOT_INITIALISED);
         return kurd;
     }
@@ -893,8 +704,8 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
         return kurd;
     }
 
-    /* 绑定引用 +1（池锁；与 proxy.lock 不嵌套）。 */
-    if (!g_pool->ref(proxy)) {
+    /* 绑定引用 +1（host.lock；与后续 rmap 锁块分开，不递归取锁）。 */
+    if (!host_ref(host)) {
         (void)iv->bindings.erase(*node);
         delete node;
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
@@ -908,7 +719,7 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
     }
     if (!linked) {
         (void)iv->bindings.erase(*node);
-        (void)g_pool->unref(proxy);      /* 回滚绑定引用 */
+        (void)host_unref(host);      /* 回滚绑定引用 */
         delete node;
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
@@ -945,17 +756,17 @@ KURD_t ummu_unbind_node(proxy_node_t* node, KURD_t& kurd)
         return kurd;
     }
 
-    /* 放弃一个绑定引用。池锁内只做计数，释放物理页在锁外（下面 impl 自己
-     * 按既有 destroy 风格在 proxy.lock 内做）。 */
-    if (!g_pool->unref(p)) {
+    /* 放弃一个绑定引用。host_unref 独立取 host.lock（上面 rmap 锁块已退出）；
+     * 释放物理页在锁外（impl 自己按既有 destroy 风格在 host.lock 内做）。 */
+    if (!host_unref(h)) {
         /* 未持有的引用：refcount==0 还来 unbind，属内部账目错。
          * KURD 细分（PROXY_REF_UNDERFLOW）待设计方编排，这里先复用现有 reason。 */
         kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
     /* 单用户线程 0.0.x：这里读 refcount 与上面的 unref 之间无并发写者；
-     * 0.3 多线程共享 AS 时需把「归零判定」并入池锁原子操作（见草案 §9/§13）。 */
-    if (p->host.refcount != 0) {
+     * 0.3 多线程共享 AS 时需把「归零判定」并入 host.lock 原子操作（见草案 §9/§13）。 */
+    if (h->refcount != 0) {
         kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
         return kurd;
     }
@@ -1076,20 +887,20 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         rn->host           = cross->host;
         rn->owner_interval = right;
 
-        /* 先链 interval（右半），再 ref++（池锁），再 host.lock 推 rmap；
-         * 与 ummu_bind 同序，失败逆序回滚。 */
-        if (!g_pool->ref(cross->host->proxy)) {
+        /* 先链 interval（右半），再 host_ref（host.lock 独立临界区），
+         * 再 host.lock 推 rmap；与 ummu_bind 同序，失败逆序回滚。 */
+        if (!host_ref(cross->host)) {
             delete rn;
             rollback();
             kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                              UMMU_ERR::REASONS::POOL_EXHAUSTED);
+                              UMMU_ERR::REASONS::NO_MEMORY);
             return nullptr;
         }
         cross->bytes = left_bytes;
 
         if (!right->bindings.insert_sorted<proxy_node_vbase_cmp>(*rn)) {
             cross->bytes += rn->bytes;
-            (void)g_pool->unref(cross->host->proxy);
+            (void)host_unref(cross->host);
             delete rn;
             rollback();
             kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
@@ -1105,7 +916,7 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         if (!linked) {
             (void)right->bindings.erase(*rn);
             cross->bytes += rn->bytes;
-            (void)g_pool->unref(cross->host->proxy);
+            (void)host_unref(cross->host);
             delete rn;
             rollback();
             kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
@@ -1194,41 +1005,8 @@ KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * proxy 引用：put / destroy / 空洞清扫
+ * 空洞清扫
  * ════════════════════════════════════════════════════════════════════════ */
-
-/* 放弃一个非绑定引用（创建 / 快照）；归零才释放。
- * 旧名 ummu_proxy_destroy 保留为别名：语义从「强制销毁」收窄为「放弃一个
- * 创建引用」，与草案 §11 一致。 */
-KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd)
-{
-    if (proxy == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (!g_pool_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return kurd;
-    }
-    if (!g_pool->unref(proxy)) {
-        /* refcount==0 还来 put：账目错。细分 reason 待设计方编排。 */
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (proxy->host.refcount != 0) {
-        kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
-        return kurd;
-    }
-    return ummu_release_proxy_impl(proxy, kurd);
-}
-
-KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd)
-{
-    return ummu_proxy_put(proxy, kurd);
-}
 
 /* ── 空洞清扫（草案 §7.4）──
  *

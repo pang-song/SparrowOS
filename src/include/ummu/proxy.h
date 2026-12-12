@@ -24,8 +24,6 @@ struct ummu_interval_t;     /* interval.h */
 struct mem_access_proxy_t;
 struct Inode_t;             /* 占位：VFS 落地时接真身 */
 
-inline constexpr uint32_t UMMU_PROXY_SLOT_NONE = 0xFFFFFFFFu;
-
 /* ── 绑定节点 ──
  * 必须逐个分配（kpoolmemmgr），**绝不能放进可扩容数组**——扩容搬移会让两条
  * 侵入链的指针全部悬空。 */
@@ -102,7 +100,6 @@ struct mem_access_proxy_t {
     uint64_t flags = 0;            /* ummu_proxy_flag_t */
     Inode_t* source_inode = nullptr;   /* 匿名 = nullptr */
     uint64_t in_inode_base = 0;    /* 文件窗口在 inode 内的字节偏移 */
-    uint32_t slot_index = UMMU_PROXY_SLOT_NONE;  /* 所属全局槽池下标 */
 
     /* 文件/镜像 proxy 的物理背衬基址（FPA exact，PCB.image_pbase 同源）。
      * 0 = 纯匿名 / 无外部背衬；本结构**不拥有**它——销毁 proxy 时不得释放，
@@ -121,7 +118,7 @@ struct mem_access_proxy_t {
      * tree.pages 节点在 host.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
     content_tree  tree;
     /* H1-b：窗口 / rmap / refcount / klass / ops / lock 全部收进内嵌 host。
-     * host.tree 由池在 alloc 时指向本对象的 tree（恒非空）。 */
+     * host.tree 在创建（host_alloc_raw）时指向本对象的 tree（恒非空）。 */
     content_host_t host;
 
     mem_access_proxy_t() = default;
