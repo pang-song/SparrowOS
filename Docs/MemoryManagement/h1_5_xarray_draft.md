@@ -1,6 +1,6 @@
 # H1.5 content_tree 基数树基座换血 — 调研与设计报告（draft）
 
-> 状态：**草案，待设计方拍板**；本文只做调研、方案权衡与迁移设计，不含代码改动。
+> 状态：**草案；H1.5-a..d 已落地，e 文档收尾（2026-12-12）**；本文做调研、方案权衡与迁移设计，落地记录见 §6.5。
 > 日期：2026-12-12
 > 参考实现：`/mnt/huge_data/custom-kernel/linux-vfio/src/linux-7.3.5/`
 > - `lib/xarray.c`
@@ -533,29 +533,61 @@ struct content_tree {
   混在一起失败时无法判断是接口语义还是树实现。
 - chunk 改指针所有权（c）也会改变遍历与释放路径，先独立一跳验证，再换后端。
 
+### 6.5 落地记录（2026-12-12）
+
+H1.5-a..d 已按 §6.3 的拆跳落到本地 master（未 push），e 跳只做文档收尾：
+
+| 跳 | commit | 内容 |
+|---|---|---|
+| **H1.5-a** | `54e974a` | 新增 `Ktemplats::XArray`（多 order + sibling + 剪枝）；无内核消费者，先上宿主单测 |
+| **H1.5-b** | `255358e` | 新增 `page_index_t` 适配层，后端仍 RBTree；所有调用点改走适配层 |
+| **H1.5-c1** | `ccfc7dd` | chunk 改 `chunk*` 独立分配（RB 后端）；分配点、find/insert、遍历/批量读全部指针化 |
+| **H1.5-c2** | `0a1c8cd` | `retire_chunk()` 统一回收路径；统一「物理页回收 → chunk delete → tree clear」顺序 |
+| **H1.5-d** | `4b4f9b3` | `page_index` 后端切换 `XArray<chunk, chunk_key>`；XArray walk 支持提前停止；节点释放走 `retire_node()`（无 RCU 字段） |
+
+**验证证据：**
+
+- **宿主单测**：`src/tests/xarray_test.cpp`，g++ + ASAN/UBSAN；seeds `12345` / `1` 的 100 万次混沌全 PASS。
+- **KVM**：b / c1 / c2 / d 每跳 KVM 27/27。c2 首次跑出现 `user_0_0_4` 失败，定位为 harness 的
+  `##SCRIPT_DONE` 截断竞态（非树实现问题），单条重跑 OK。
+- **TCG**：d 跳 `user_0_0_0..7` 短用例 8/8 `RESULT=OK`。
+- **d 跳**：XArray walk 支持提前停止（供 `proxy_read_chunks` / `unmap_interval_ptes` 等中途退出），
+  节点释放集中到 `retire_node()`，未加 `rcu_head`。
+
+**实际实现与计划的偏差（记录用，不改设计结论）：**
+
+1. `retire_node()` 的抽象最终在 **d 跳**才落到 XArray 内部（统一节点释放单入口）；
+   **c2 只做了 `retire_chunk()`**，即 chunk 级回收单一化，不涉及树节点。
+2. `page_index_t` 在 **c1 就已存 `chunk*`**（指针化），d 跳只换后端实现，不再动所有权与调用点。
+3. 上述偏差都是「把节点生命周期与 chunk 生命周期分开落地」的自然结果，不改变 §8.2 的决策。
+
 ---
 
-## 7. 验收判据
+## 7. 验收判据（已达成 / 记录项）
 
-### 7.1 功能
+> H1.5-a..d 已落地（2026-12-12）；本节按「已达成 / 记录项」归档，e 跳只补文档。
 
-- 0.0/0.1 用户测试（AVX-512 除外）与 H1 基线逐项一致，27/27 KVM `RESULT=OK`。
-- `user_0_0_0..7` TCG 短用例全 OK（至少 d 跳跑一次）。
+### 7.1 功能（已达成）
+
+- 0.0/0.1 用户测试（AVX-512 除外）与 H1 基线逐项一致：b / c1 / c2 / d 每跳 KVM 27/27 `RESULT=OK`
+  （c2 的 `user_0_0_4` 为 harness `##SCRIPT_DONE` 截断竞态，单条重跑 OK）。
 - `ummu_kill` / `u4_terminate` / `uthreads_smoke*` / `m3_kemalloc*` 无回归。
 - 进程退出后：chunk 全释放、`pages.nr_entries()==0`、注册表 live 归零。
+- d 跳 `user_0_0_0..7` TCG 短用例 8/8 `RESULT=OK`；KVM 27/27 仍为权威判据。
 
-### 7.2 容器
+### 7.2 容器（已达成）
 
-- 宿主单测边界 + 混沌 1M + ASAN/UBSAN 零报告。
+- 宿主单测边界 + 混沌 100 万次（a 跳 seeds 1..5；最终轮 seeds `12345` / `1`）+ ASAN/UBSAN 零报告。
 - 剪枝后 `height()` 回落；空树无节点；`clear()` 后无泄漏。
 - 同一 entry 在范围内任意索引只返回一次；迭代顺序与 `std::map` 一致。
 
-### 7.3 性能/内存（记录，不设硬门槛）
+### 7.3 性能/内存（记录项）
 
 - 对比 H1 基线：`/proc` 若有统计则记录；否则用内核计数器记录
   resident chunk 数、树节点数、`sizeof(Node)`、峰值。
-- 稀疏大窗口（1 TiB 只碰 1000 页）单独记录节点数/内存；这是基数树的已知弱项，
-  若明显差于 RBTree，在 H1.5-e 报告里留数据，不阻塞功能。
+- 稀疏大窗口（1 TiB 只碰 1000 页）**仍按计划只记录节点数/内存/树高**，
+  H1.5 未加任何压缩；这是基数树的已知弱项，若明显差于 RBTree，留作 H2 评估
+  lazy expansion 的依据（§9），不阻塞功能。
 
 ---
 
@@ -587,7 +619,7 @@ struct content_tree {
 | 5 | order 上限 / 测试范围 | 覆盖 **0/3/5/6/9/11/12/18** 足够；**order 18 = 1 GiB hugepage** 是实际能遇到的最大值，不再放大。 |
 | 6 | 稀疏窗口压缩 | H1.5 **只做剪枝 / 根收缩**，不做前缀压缩；**记录节点数/内存/树高**。若实测明显差于 RBTree，**H2 再评估 lazy expansion**，不在 H1.5 内加压缩。 |
 | 7 | 文档修订 | **必然改**：`content_tree_draft.md` §3.1 的阶段 B 提前到 H1.5，§10/§11/§14 同步。 |
-| 8 | RCU 预留 | **不提前预留任何 RCU 字段**（不加 `rcu_head`）；但战略上为 RCU 保持实现简单：`shift` 发布后不可变、结构变化走单指针发布、释放集中到 `retire_node()`。 |
+| 8 | RCU 预留 | **不提前预留任何 RCU 字段**（不加 `rcu_head`）；但战略上为 RCU 保持实现简单：`shift` 发布后不可变、结构变化走单指针发布、释放集中到 `retire_node()`。**实际落地：XArray 私有 `retire_node()` 即时 delete，未加 `rcu_head`。** |
 
 ### 8.3 由决策导出的硬约束
 

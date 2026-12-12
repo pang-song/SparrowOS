@@ -22,8 +22,8 @@
 > 8. **uelf 装载**：只读段 node 直连 inode；RW 文件背衬段指向一个**独立的 host 类型**
 >    `private_file_t`（有 inode 背衬，class=`PRIVATE_FILE`），装载期**单次读**播种（不填源
 >    inode 页缓存）；只有纯 BSS 才走 `pure_mem_t`（无文件背衬）。
-> 9. **页索引结构 = 基数树**；但分两阶段：content_tree 先用现有红黑树把 host / 池 / class /
->    统一遍历 / rmap 语义跑对，**vfs `0.2.2` 稳定后**再把 `pages` 内部换成基数树
+> 9. **页索引结构 = 基数树**；分两阶段：content_tree 先用现有红黑树把 host / 池 / class /
+>    统一遍历 / rmap 语义跑对，**H1.5 已提前把 `pages` 内部换成基数树（`Ktemplats::XArray`）**
 >    （host / kswapd / 接口不变，见 §3.1）。
 > 10. **命名（2026-12-12）**：背衬持有者的概念族统一用 **host**（`content_host_t` /
 >    `content_host_ops`），避免与「文件属主（uid owner）」撞名；页记录统一叫 **`chunk`**。
@@ -152,7 +152,7 @@ struct content_tree {
     uint8_t         _pad[7];
     content_host_t* host = nullptr;   // 非拥有反指：kswapd 据此取 ops（§5 C3）
     // 页索引：object_offset → chunk，**藏在 page_index 接口后面**（§3.1）。
-    // H1 实现 = RBTree；H1.5 换 Ktemplats::XArray，host / kswapd 只依赖接口。
+    // H1 阶段 = RBTree；H1.5 已换 Ktemplats::XArray，host / kswapd 只依赖接口。
     page_index_t    pages;
     // 回收候选链 / 每树游标（形态待拍板，§9）。
     spinlock_cpp_t  lock;       // 保护 pages / 候选链 / nr_chunks
@@ -192,6 +192,7 @@ struct content_host_t {
 **落地时机（2026-12-12 H1.5 修订）：提前到 H1.5，不再等 vfs 0.2.2。**
 H1 已用 RBTree 过渡；H1.5 把 `pages` 换成 `Ktemplats::XArray`
 （Linux 式多 order 槽 + sibling，空节点剪枝 + 根收缩；不做前缀路径压缩）。
+H1.5-a..d 已完成：page_index_t 后端 = Ktemplats::XArray<chunk, chunk_key>；RBTree 仅作为 H1 历史阶段。
 
 | 阶段 | 时机 | 页索引实现 | 目的 |
 |---|---|---|---|
@@ -422,6 +423,7 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
    swap 按 ops 分派。
 4. **（H1.5）页索引换基数树**：只换 `page_index_t` 内部实现（§3.1），
    host / kswapd / 接口不变；以 §3.1 的准入作判据（详见 `h1_5_xarray_draft.md`）。
+   已于 H1.5 完成（commits `54e974a`/`255358e`/`ccfc7dd`/`0a1c8cd`/`4b4f9b3`）。
 5. （0.4）CoW 懒共享 / 两级反查。
 
 ---
@@ -480,8 +482,8 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 | 4 | 分配器 | content_tree 描述符与 chunk 都走 **kemalloc**（size-class slab / extent，按需增长）；不再讨论「每树 slab vs 全局池」，也没有定容池耗尽问题 |
 | 5 | 耗尽语义 | kemalloc 返回 `status::out_of_memory` → 内核 shim 映射 KURD；缺页分配失败 → `-ENOMEM` |
 | 6 | 多页 chunk 计数 | `map_count` = 覆盖 chunk 的 PTE 总数（按页累计，共享下无上限）；`pin_count` 按 chunk 计；v1 chunk 不拆分、truncate 按整块 |
-| 7 | 页索引切换时机 | **提前到 H1.5**（`h1_5_xarray_draft.md`）；原「vfs 0.2.2 稳定后」作废 |
-| 8 | 基数树大 order | **Linux 式多槽 + sibling**；首槽真指针，其余 sibling；不做「只占头部」 |
+| 7 | 页索引切换时机 | **提前到 H1.5**（`h1_5_xarray_draft.md`）；原「vfs 0.2.2 稳定后」作废。**H1.5 已落地（a..d，2026-12-12）。** |
+| 8 | 基数树大 order | **Linux 式多槽 + sibling**；首槽真指针，其余 sibling；不做「只占头部」。**H1.5 已落地（d 跳）。** |
 | 9 | 基数树轮子 | `Ktemplats::XArray`，独立 `src/include/lib/xarray.h`，**存非拥有 `T*`** |
 | 10 | 路径压缩 | H1.5 **只做空节点剪枝 / 根收缩**，不做前缀压缩；稀疏窗口实测记录，H2 再评估 lazy expansion |
 | 11 | RCU 预留 | H1.5 **不加任何 RCU 字段**；节点 `shift` 发布后不可变、结构变化单指针发布、释放集中到 `retire_node()` |

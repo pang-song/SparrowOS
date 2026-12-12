@@ -225,7 +225,7 @@ free → allocated → (resident) → dirty → writeback → clean
 > 已定：**以 `Docs/MemoryManagement/content_tree_draft.md` 为准**，本节只做摘要，不重复定义。
 
 - 页元数据真值 = **content_tree**（host 持有、池化）；物理帧账本仍在 `page_frame_state_mgr`。
-- 页索引：vfs 0.2 期间先用**红黑树**，`0.2.2` 稳定后换**基数树**（content_tree_draft §3.1）。
+- 页索引：H1.5 已把 content_tree 页索引换成 `Ktemplats::XArray`（2026-12-12），vfs 0.2 直接使用 XArray，不再等 0.2.2（content_tree_draft §3.1）。
 - 索引键以 **4K** 为最小叶子；抓取/回写可用 **32K** 聚合（双桶），但不改索引键。
 - 回收候选链挂在 content_tree 上，kswapd 遍历池中 host，再扫候选链（content_tree_draft §9）。
 - 旧稿「每对象红黑树 + 固定帧数组两套并存」的待拍板**作废**：统一到 content_tree。
@@ -593,8 +593,8 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 >
 > **页索引结构的前置与替换**：content_tree 作为 vfs 0.2 的地基（见
 > `Docs/MemoryManagement/content_tree_draft.md`），第一版页索引先用红黑树把对象页 / rmap
-> 语义跑对；**待本表 0.2.2 稳定之后**，再把 content_tree 的页索引内部换成基数树（纯性能替换，
-> host / kswapd / 接口不变，准入指标见该草案 §3.1）。
+> 语义跑对；**已在 H1.5 完成**从红黑树到 `Ktemplats::XArray` 的替换（不再等本表 0.2.2），
+> 纯性能替换，host / kswapd / 接口不变，准入指标见该草案 §3.1。
 >
 > **0.2.0 之前的地基重构 `H1`（解 proxy）**：抽离 `mem_access_proxy_t`，binding 直连
 > `content_host_t`，页元数据进 `content_tree`，只落 `pure_mem_t` 后端；用户可见行为零变化，

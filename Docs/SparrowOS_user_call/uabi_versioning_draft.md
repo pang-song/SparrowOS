@@ -132,6 +132,8 @@ major . minor . patch
   binding 直连 `content_host_t`，页元数据进 `content_tree`，只落 `pure_mem_t` 后端，
   用户可见行为零变化。施工与验收见 `Docs/MemoryManagement/h1_de_proxy_draft.md`；
   它不占版本号（§0 / §9）。
+- **H1.5（content_tree 页索引 RBTree -> XArray）同样是不改 UABI 的内部基座跳，不升 major/minor。**
+  施工与验收见 `Docs/MemoryManagement/h1_5_xarray_draft.md`；用户可见行为零变化。
 
 ---
 
