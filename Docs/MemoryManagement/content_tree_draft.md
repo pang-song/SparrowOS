@@ -152,7 +152,7 @@ struct content_tree {
     uint8_t         _pad[7];
     content_host_t* host = nullptr;   // 非拥有反指：kswapd 据此取 ops（§5 C3）
     // 页索引：object_offset → chunk，**藏在 page_index 接口后面**（§3.1）。
-    // 当前实现 = RBTree；vfs 0.2.2 稳定后换基数树，host / kswapd 只依赖接口。
+    // H1 实现 = RBTree；H1.5 换 Ktemplats::XArray，host / kswapd 只依赖接口。
     page_index_t    pages;
     // 回收候选链 / 每树游标（形态待拍板，§9）。
     spinlock_cpp_t  lock;       // 保护 pages / 候选链 / nr_chunks
@@ -183,21 +183,26 @@ struct content_host_t {
     class = `PRIVATE_FILE`。
   - 将来若出现别的背衬（如显存窗口），继续加 host 类型，不硬塞进上面几种。
 
-### 3.1 页索引结构选型（已定：基数树，分阶段）
+### 3.1 页索引结构选型（已定：基数树，H1.5 落地）
 
 **决策（2026-12-12）**：content_tree 的页索引最终形态用**基数树（radix / xarray 式）**。
 理由：键是**密集 4K 页偏移整数**，基数树 O(键位宽) 查找、无重平衡、随机删 = 清槽 O(1)，
 比红黑树更贴「页缓存 + 随机回收」的语义，也比 B+ 更适合随机换出（B+ 删要 memmove 叶子）。
 
-**但分两阶段落地，不在第一版就上基数树：**
+**落地时机（2026-12-12 H1.5 修订）：提前到 H1.5，不再等 vfs 0.2.2。**
+H1 已用 RBTree 过渡；H1.5 把 `pages` 换成 `Ktemplats::XArray`
+（Linux 式多 order 槽 + sibling，空节点剪枝 + 根收缩；不做前缀路径压缩）。
 
 | 阶段 | 时机 | 页索引实现 | 目的 |
 |---|---|---|---|
-| A | content_tree 落地 → **vfs 0.2.2 稳定** | 现有 `RBTree`（或 `RBTreeIntrusive`） | 先把 host 唯一 / 池 / class / 统一遍历 / rmap 语义跑对 |
-| B | **vfs 0.2.2 稳定之后** | 换成基数树 | 在语义冻结后做纯性能替换 |
+| A | H1（已完成） | 现有 `RBTree` | 先把 host 唯一 / 池 / class / 统一遍历 / rmap 语义跑对 |
+| B | **H1.5** | `Ktemplats::XArray` | H1 底层换血后直接替换，避免 H2 再返工 |
+
+> 原「阶段 B 排到 vfs 0.2.2 稳定之后」作废。提前的理由与风险见
+> `Docs/MemoryManagement/h1_5_xarray_draft.md`。
 
 **关键：`pages` 必须藏在页索引接口后面**，host / kswapd 只依赖接口、不依赖树的内部形状，
-否则阶段 B 会牵动全身。最小接口：
+否则 H1.5 换后端会牵动全身。最小接口：
 
 ```cpp
 struct page_index_ops {
@@ -212,11 +217,11 @@ struct page_index_ops {
 };
 ```
 
-阶段 B 的准入（达不到就不换，或回退）：
-- 元数据预算：resident 页的索引开销 ≤ 目标值（RB 实测基线 vs 基数树）；
-- 随机 erase 吞吐（回收风暴）；
-- 顺序遍历吞吐；
-- 稀疏大窗口（1TiB 只碰 1000 页）的深度与内存。
+H1.5 的准入（达不到就不合入，或回退）：
+- 宿主单测：边界 + 多 order 语义 + 冲突 + 剪枝 + 100 万次随机混沌，ASAN/UBSAN 零报告；
+- KVM：0.0/0.1 回归 27/27 `RESULT=OK`，与 H1 基线逐项一致；
+- 稀疏大窗口（1 TiB 只碰 1000 页）的节点数 / 内存 / 树高**记录实测**；
+  不作为硬门槛，若明显差于 RBTree，留到 H2 评估 lazy expansion（`h1_5_xarray_draft.md` §9）。
 指标口径见 `对象化回收_draft.md` §11。
 
 ### 3.2 chunk 粒度与 `order`（刻意对抗「页固定 4K」的刻板印象）
@@ -415,8 +420,8 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 2. **池化 + class + 统一遍历**：content_tree 进全局池，host 反指 + ops，kswapd 遍历池。
 3. **uelf 播种 + swap 分派**：`seed_private_file` + `private_file_t`（PRIVATE_FILE），
    swap 按 ops 分派。
-4. **（vfs 0.2.2 稳定后）页索引换基数树**：只换 `page_index_t` 内部实现（§3.1），
-   host / kswapd / 接口不变；以 §3.1 的指标作准入。
+4. **（H1.5）页索引换基数树**：只换 `page_index_t` 内部实现（§3.1），
+   host / kswapd / 接口不变；以 §3.1 的准入作判据（详见 `h1_5_xarray_draft.md`）。
 5. （0.4）CoW 懒共享 / 两级反查。
 
 ---
@@ -427,7 +432,8 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
   页缓存 / swap / 对象回收都建在 content_tree + host 上。
 - 因此它**不写进 `vfs_0_2_draft.md`**，而作为独立前置；vfs 0.2 §5 只留指针。
 - 建议定位为「host/content_tree 重构阶段」（编号待设计方定），在 vfs 0.2 页缓存切片之前完成
-  迁移第 1–3 步；**第 4 步（换基数树）排在 vfs 0.2.2 稳定之后**，作为独立性能替换跳。
+  迁移第 1–3 步；**第 4 步（换基数树）已提前到 H1.5**，作为独立基座替换跳，
+  不再等 vfs 0.2.2。
 
 ---
 
@@ -474,6 +480,11 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 | 4 | 分配器 | content_tree 描述符与 chunk 都走 **kemalloc**（size-class slab / extent，按需增长）；不再讨论「每树 slab vs 全局池」，也没有定容池耗尽问题 |
 | 5 | 耗尽语义 | kemalloc 返回 `status::out_of_memory` → 内核 shim 映射 KURD；缺页分配失败 → `-ENOMEM` |
 | 6 | 多页 chunk 计数 | `map_count` = 覆盖 chunk 的 PTE 总数（按页累计，共享下无上限）；`pin_count` 按 chunk 计；v1 chunk 不拆分、truncate 按整块 |
+| 7 | 页索引切换时机 | **提前到 H1.5**（`h1_5_xarray_draft.md`）；原「vfs 0.2.2 稳定后」作废 |
+| 8 | 基数树大 order | **Linux 式多槽 + sibling**；首槽真指针，其余 sibling；不做「只占头部」 |
+| 9 | 基数树轮子 | `Ktemplats::XArray`，独立 `src/include/lib/xarray.h`，**存非拥有 `T*`** |
+| 10 | 路径压缩 | H1.5 **只做空节点剪枝 / 根收缩**，不做前缀压缩；稀疏窗口实测记录，H2 再评估 lazy expansion |
+| 11 | RCU 预留 | H1.5 **不加任何 RCU 字段**；节点 `shift` 发布后不可变、结构变化单指针发布、释放集中到 `retire_node()` |
 
 ### 14.2 待拍板
 
@@ -482,8 +493,9 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 3. **迁移顺序**：是否按 §10 的第 1–5 步拆跳？阶段编号怎么定？
 4. **tmpfs inode 的 evict**：`INODE` + ops 走 swap，还是给 tmpfs 单独 class 以示与 RavenFS 不同？
    （本文件倾向：同 class、靠 ops 区分。）
-5. **基数树阶段 B 的准入阈值**（§3.1）：元数据 ≤ ? B/resident 页、随机 erase 吞吐、顺序遍历吞吐
-   三者的具体数字，等到 vfs 0.2.2 实测 RB 基线后再定。
+5. **基数树 H1.5 的量化记录口径**（§3.1）：宿主混沌与 KVM 27/27 已是硬判据；
+   稀疏窗口的节点数 / 内存 / 树高只记录、不设硬门槛，H2 再决定是否上 lazy expansion。
+   （2026-12-12 设计方拍板：H1.5 不引入前缀压缩。）
 
 ---
 
