@@ -11,6 +11,7 @@ struct content_tree {
     uint8_t  klass     = 0;          // 占位；H1-b 起用
     uint8_t  _pad[7]   = {};
     content_host_t* host = nullptr;  // 非拥有反指；H1-b 起用
+    content_tree* reg_next = nullptr;  // 全局存活链注册表侵入指针（H1-b）
     Ktemplats::RBTree<chunk, chunk_cmp> pages;   // 拥有式：节点堆分配
     content_tree() = default;
     content_tree(const content_tree&) = delete;

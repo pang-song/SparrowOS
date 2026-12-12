@@ -92,6 +92,9 @@
 KURD_t ummu_init(KURD_t& kurd);
 proxy_pool_t* ummu_pool();
 
+/* H1-b：全局 content_tree 存活链注册表的 live 计数（自检 / 将来 kswapd 遍历入口）。 */
+uint32_t ummu_tree_registry_count();
+
 ummu_interval_t* ummu_interval_create(uint64_t vbase, uint64_t npages,
                                       pgaccess prot, KURD_t& kurd);
 KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
@@ -119,7 +122,7 @@ KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd);
  *   · blob（FILE 且 blob_pbase != 0）：paddr = blob_pbase + in_window_off，不分配。
  *   · 其余（source_inode 非空或无背衬）：返回 NOT_SUPPORT 类 KURD（VFS 未落地）。
  *
- * 锁纪律：FPA 分配 / 清零 / inode I/O 一律不在 proxy->lock 内；只有 pages 树的
+ * 锁纪律：FPA 分配 / 清零 / inode I/O 一律不在 proxy->host.lock 内；只有 pages 树的
  *         find / insert 在 spinlock_interrupt_about_guard 临界区里。
  *
  * out_cache 只是「默认提示」（当前恒 WB），最终 PTE 的 cache 属性由

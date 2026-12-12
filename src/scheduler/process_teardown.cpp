@@ -59,7 +59,7 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
 
         /* chunk 迭代期间不改树，持 proxy.lock 只为读取稳定的页记录。
          * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
-        spinlock_interrupt_about_guard g(px->lock);
+        spinlock_interrupt_about_guard g(px->host.lock);
         for (auto cit = px->tree.pages.begin(); cit != px->tree.pages.end(); ++cit) {
             const chunk& c = *cit;
             if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) continue;

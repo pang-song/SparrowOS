@@ -140,6 +140,10 @@ inline bool proxy_pool_t::init(proxy_slot_t* backing)
     for (uint32_t i = 0; i < CAPACITY; ++i) {
         new (&slots_[i]) proxy_slot_t{};      /* 原始内存 → 真对象（宪法 §3.4） */
         slots_[i].proxy.slot_index = UMMU_PROXY_SLOT_NONE;
+        /* H1-b：host 恒持树反指（槽地址固定，alloc 时仍会重设，双保险）。 */
+        slots_[i].proxy.host.tree  = &slots_[i].proxy.tree;
+        slots_[i].proxy.host.proxy = &slots_[i].proxy;
+        slots_[i].proxy.tree.host  = &slots_[i].proxy.host;
         slots_[i].generation = 0;
         slots_[i].state = PROXY_SLOT_FREE;
         free_push(&slots_[i]);
@@ -163,8 +167,8 @@ inline mem_access_proxy_t* proxy_pool_t::alloc(uint64_t flags, uint64_t window_s
     mem_access_proxy_t& p = s->proxy;
     /* 槽在 init 时已构造；这里只做数值复位，不 memset / 不重构造。 */
     p.flags = flags;
-    p.refcount = 1;
-    p.window_size = window_size;
+    p.host.refcount = 1;
+    p.host.window_size = window_size;
     p.source_inode = inode;
     p.in_inode_base = in_inode_base;
     p.slot_index = idx;
@@ -172,8 +176,14 @@ inline mem_access_proxy_t* proxy_pool_t::alloc(uint64_t flags, uint64_t window_s
     p.blob_pbase = 0;
     p.copy_pbase = 0;
     p.copy_bytes = 0;
+    /* H1-b：host 的树反指 / klass / ops 每次取槽都复位（ops 由 create 填）。 */
+    p.host.tree  = &p.tree;
+    p.host.proxy = &p;
+    p.tree.host  = &p.host;
+    p.host.klass = 0;
+    p.host.ops   = nullptr;
     p.tree.pages.clear(); /* 应为空；双保险（clear 遍历空根，零分配） */
-    p.rmap.clear();
+    p.host.rmap.clear();
 
     s->state = PROXY_SLOT_LIVE;
     bit_set(live_bitmap_, idx);
@@ -189,8 +199,8 @@ inline bool proxy_pool_t::free(mem_access_proxy_t* p)
     if (p->slot_index == UMMU_PROXY_SLOT_NONE || p->slot_index >= CAPACITY) return false;
     proxy_slot_t& s = slots_[p->slot_index];
     if (s.state != PROXY_SLOT_LIVE || &s.proxy != p) return false;
-    if (p->refcount != 0) return false;
-    if (!p->rmap.empty()) return false;
+    if (p->host.refcount != 0) return false;
+    if (!p->host.rmap.empty()) return false;
     if (!p->tree.pages.empty()) return false;   /* 调用方必须先 tree.pages.clear() */
 
     used_erase(&s);
@@ -222,7 +232,7 @@ inline bool proxy_pool_t::lookup_ref(uint32_t slot_index, uint32_t generation,
     if (!slots_ || slot_index >= CAPACITY) return false;
     proxy_slot_t& s = slots_[slot_index];
     if (s.state != PROXY_SLOT_LIVE || s.generation != generation) return false;
-    ++s.proxy.refcount;
+    ++s.proxy.host.refcount;
     *out = &s.proxy;
     return true;
 }
@@ -234,16 +244,16 @@ inline bool proxy_pool_t::ref(mem_access_proxy_t* p)
     if (p->slot_index == UMMU_PROXY_SLOT_NONE || p->slot_index >= CAPACITY) return false;
     proxy_slot_t& s = slots_[p->slot_index];
     if (s.state != PROXY_SLOT_LIVE || &s.proxy != p) return false;
-    if (p->refcount == UINT64_MAX) return false;
-    ++p->refcount;
+    if (p->host.refcount == UINT64_MAX) return false;
+    ++p->host.refcount;
     return true;
 }
 
 inline bool proxy_pool_t::unref(mem_access_proxy_t* p)
 {
     spinlock_interrupt_about_guard g(lock_);
-    if (!p || p->refcount == 0) return false;
-    --p->refcount;
+    if (!p || p->host.refcount == 0) return false;
+    --p->host.refcount;
     return true;
 }
 

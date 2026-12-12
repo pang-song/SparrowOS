@@ -99,7 +99,7 @@ uint32_t proxy_read_chunks(mem_access_proxy_t* proxy, uint64_t start_idx,
 
     uint32_t n = 0;
     uint64_t idx = 0;
-    spinlock_interrupt_about_guard g(proxy->lock);
+    spinlock_interrupt_about_guard g(proxy->host.lock);
     for (auto it = proxy->tree.pages.begin(); it != proxy->tree.pages.end(); ++it) {
         if (idx++ < start_idx) continue;
         out[n++] = *it;
@@ -780,8 +780,8 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
                 proxy_node_t* b = top->find_binding(old_vend - 1);
                 if (b != nullptr && b->proxy != nullptr) {
                     const uint64_t newbytes = need_vend - b->vbase;
-                    if (b->proxy_off <= b->proxy->window_size &&
-                        newbytes <= b->proxy->window_size - b->proxy_off) {
+                    if (b->proxy_off <= b->proxy->host.window_size &&
+                        newbytes <= b->proxy->host.window_size - b->proxy_off) {
                         top->vend = need_vend;      /* H2 */
                         b->bytes  = newbytes;       /* H3 */
                         extended  = true;

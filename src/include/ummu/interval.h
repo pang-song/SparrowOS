@@ -61,7 +61,7 @@ inline proxy_node_t* ummu_interval_t::find_binding(uint64_t vaddr)
 
     const uint64_t off = vaddr - best->vbase;
     if (off >= best->bytes) return nullptr;
-    if (best->proxy_off > best->proxy->window_size) return nullptr;
-    if (off >= best->proxy->window_size - best->proxy_off) return nullptr;
+    if (best->proxy_off > best->proxy->host.window_size) return nullptr;
+    if (off >= best->proxy->host.window_size - best->proxy_off) return nullptr;
     return best;
 }
