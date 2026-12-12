@@ -113,8 +113,9 @@ struct pure_mem_t {
     phyaddr_t copy_pbase = 0;
     uint64_t  copy_bytes = 0;
 
-    /* 页元数据容器（H1-a 从 proxy 抽出）；注意：页索引无析构函数，proxy 回收前
-     * 必须显式 tree.pages.clear()，否则节点泄漏。
+    /* 页元数据容器（H1-a 从 proxy 抽出）；H1.5-c1 起 page_index 只存 chunk*，
+     * chunk 独立 new/delete，**不归树所有**。释放顺序：遍历回收物理页 →
+     * delete chunk → pages.clear()；proxy 回收前必须显式 clear()，否则节点泄漏。
      * tree.pages 节点在 host.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
     content_tree  tree;
     /* H1-b：窗口 / rmap / refcount / klass / ops / lock 全部收进内嵌 host。

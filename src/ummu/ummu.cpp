@@ -150,8 +150,10 @@ bool host_unref(content_host_t* h)
 
 /* ── refcount 归零后的真正释放（内部 helper，调用前 refcount 必须已是 0）──
  *
- * 顺序（草案 §10）：anon 物理页逐页 exact free → pages.clear() → 出注册表 →
+ * 顺序（草案 §10）：逐 chunk 回收 → 删 chunk 记录 → pages.clear() → 出注册表 →
  * delete（归还 kemalloc）。
+ *   · anon：释放物理页；
+ *   · file host：real_address 是 image 背衬（本 proxy 不拥有），只删 chunk 记录。
  * rmap 必须已空（refcount==0 正常意味着没有 binding；这里仍显式复核，
  * 不静默吞掉悬空反查链）。
  * 页释放沿用既有 destroy 风格：在 proxy->host.lock 的 IF=0 临界区内做
@@ -186,16 +188,23 @@ KURD_t ummu_release_proxy_impl(pure_mem_t* proxy, KURD_t& kurd)
             return kurd;
         }
 
-        if (is_anon) {
-            proxy->tree.pages.for_each([&](const chunk& c) {
-                if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
-                    (void)FreePagesAllocator::free(c.real_address, 4096,
-                                                   /*exact=*/true);
-                    ++freed_pages;
-                }
-                return true;
-            });
-        }
+        /* H1.5-c1：chunk 独立分配，page_index 只存 chunk*。始终遍历一次：
+         * file host 也要回收 chunk 记录（只是不 free real_address——那是
+         * image 背衬，本 proxy 不拥有）。
+         * for_each 只走 RB 节点；delete chunk 不破坏迭代器（节点里存的只是
+         * 指针值，迭代推进靠 RB 节点自身的 left/right/parent）。
+         * c2 会把「物理页回收 → delete chunk → clear」抽成 retire_chunk()，
+         * 本次先就地写最小 delete。 */
+        proxy->tree.pages.for_each([&](chunk& c) {
+            if (is_anon && c.state == UMMU_CHUNK_RESIDENT &&
+                c.real_address != 0) {
+                (void)FreePagesAllocator::free(c.real_address, 4096,
+                                               /*exact=*/true);
+                ++freed_pages;
+            }
+            delete &c;   /* chunk 独立分配；file host 只删记录、不动背衬 */
+            return true;
+        });
         /* 页索引无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
         proxy->tree.pages.clear();
     }
@@ -347,16 +356,19 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk* out)
                             hit->real_address != 0);
                 if (resident) existing = *hit;
             } else {
-                /* chunk 带默认成员初始化器 → 值初始化，
-                 * 不用 __builtin_memset（规避 -Werror=class-memaccess）。 */
-                chunk c{};
-                c.in_window_off = off;
-                c.real_address  = page;
-                c.order         = 0;
-                c.state         = UMMU_CHUNK_RESIDENT;
-                c.map_count     = 0;
-                c.pin_count     = 0;
+                /* H1.5-c1：chunk 记录独立分配，page_index 只存 chunk*。
+                 * chunk 是 POD，new chunk{} 即真构造（值初始化），
+                 * 不用 __builtin_memset。insert 失败（重复键/节点分配失败）
+                 * 时删掉本次分配，树一位不动。 */
+                chunk* c = new chunk{};
+                c->in_window_off = off;
+                c->real_address  = page;
+                c->order         = 0;
+                c->state         = UMMU_CHUNK_RESIDENT;
+                c->map_count     = 0;
+                c->pin_count     = 0;
                 inserted = p->tree.pages.insert(c);
+                if (!inserted) delete c;
             }
         }
 
@@ -1008,7 +1020,8 @@ KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd)
 /* ── 空洞清扫（草案 §7.4）──
  *
  * C = ∪ [n.host_off, n.host_off+n.bytes)，H = [0,window_size) \ C。
- * 收集落在 H 里的 chunk，从 pages 擦除：anon 释放物理页，file 只丢记录。
+ * 收集落在 H 里的 chunk，从 pages 擦除：anon 释放物理页，file 只丢记录；
+ * 两者都 delete 掉被摘下的 chunk 记录（H1.5-c1 独立分配）。
  *
  * 复杂度：每批扫一遍 pages × 每条 rmap（O(|pages|·|rmap|)）后擦除至多
  * kBatch 个，直到没有新的孤儿；页数很小，接受这种简单实现（RBTree 不能
@@ -1034,9 +1047,12 @@ void ummu_proxy_sweep_holes(content_host_t* host)
             });
             if (n == 0) break;
 
-            /* 收集完再擦：不能边遍历边 erase。 */
+            /* 收集完再擦：不能边遍历边 erase。
+             * H1.5-c1：erase 返回被摘下的 chunk*，由本处 delete（victims 是
+             * 值拷贝，后续物理页释放继续用 victims，不受 delete 影响）。 */
             for (uint32_t i = 0; i < n; ++i) {
-                (void)host->tree->pages.erase(victims[i].in_window_off);
+                chunk* old = host->tree->pages.erase(victims[i].in_window_off);
+                delete old;
             }
         }
 

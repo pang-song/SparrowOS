@@ -29,8 +29,9 @@
  *   依附结论：rmap 的虚拟侧 = 遍历 proxy.rmap；无需全局 mem_map。
  *
  * 【容器选择】
- *   · pages  —— page_index_t 适配层（H1.5-b 后端 RBTree，H1.5-d 换 XArray）：
- *                接口只暴露 find/insert/erase/for_each，host 不摸树节点形状。
+ *   · pages  —— page_index_t 适配层（H1.5-c1 后端 RBTree 存 chunk*，
+ *                H1.5-d 换 XArray）：接口只暴露 find/insert/erase/for_each，
+ *                host 不摸树节点形状。chunk 独立 new/delete，page_index 只挂指针。
  *                节点由树在 proxy.lock 临界区内 new/delete。
  *                依据 Docs/LockDiscipline.md §3.4.1「受控例外」：容器 insert
  *                的节点分配必须与链接原子，允许在**已关中断**的自旋锁临界区内

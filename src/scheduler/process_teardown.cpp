@@ -40,9 +40,10 @@ void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
 
 /* 撤掉一段 interval 对应的所有已驻留页的 PTE。
  *
- * 页的物理记录在 proxy.tree.pages（page_index_t 适配层）里：
+ * 页的物理记录在 proxy.tree.pages（page_index_t 适配层，H1.5-c1 存 chunk*）里：
  *   · anon proxy：chunk.real_address 是匿名物理页；
  *   · blob proxy：chunk.real_address 指向 PCB.image_pbase 的镜像页（由 loader 填）。
+ * 本函数只**只读**遍历（chunk& 由 page_index 交出，不 delete、不改树）。
  * 两者都必须先撤 PTE 才能释放背衬/页表；blob 背衬本身归 PCB，destroy 不碰。
  *
  * 返回首个失败 KURD；成功返回的 KURD error_kurd()==false。 */
