@@ -210,8 +210,8 @@ KURD_t ummu_release_proxy_impl(pure_mem_t* proxy, KURD_t& kurd)
         /* H1.5-c1：chunk 独立分配，page_index 只存 chunk*。始终遍历一次：
          * file host 也要回收 chunk 记录（只是不 free real_address——那是
          * image 背衬，本 proxy 不拥有）。
-         * for_each 只走 RB 节点；delete chunk 不破坏迭代器（节点里存的只是
-         * 指针值，迭代推进靠 RB 节点自身的 left/right/parent）。
+         * for_each 由 XArray 的 walk 推进；槽位里只存 chunk*，
+         * 回调 delete chunk 后 walk 只继续推进 slot 下标，不再解引用 entry。
          * H1.5-c2：release 统一走 retire_chunk（anon 释放物理页 + delete 记录；
          * file 只 delete，不动背衬）。 */
         proxy->tree.pages.for_each([&](chunk& c) {
@@ -311,7 +311,7 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk* out)
     }
 
     /* host 是 pure_mem_t 的内嵌成员：用显式非拥有反指反推具体类型。
-     * 不用 offsetof：RBTree 带虚函数，pure_mem_t 非 standard-layout。
+     * 不用 offsetof：容器内部布局不作为契约，保持显式反指。
      * 也不用 RTTI / 虚函数。 */
     pure_mem_t* p = h->proxy;
     if (p == nullptr) {
@@ -1040,7 +1040,7 @@ KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd)
  * anon 释放物理页 + delete 记录，file 只 delete 记录（背衬不归 proxy）。
  *
  * 复杂度：每批扫一遍 pages × 每条 rmap（O(|pages|·|rmap|)）后擦除至多
- * kBatch 个，直到没有新的孤儿；页数很小，接受这种简单实现（RBTree 不能
+ * kBatch 个，直到没有新的孤儿；页数很小，接受这种简单实现（XArray 也不能
  * 边遍历边 erase，所以必须先收集副本、再按 key 擦除）。
  */
 void ummu_proxy_sweep_holes(content_host_t* host)
@@ -1056,7 +1056,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         uint32_t n = 0;
         {
             /* 锁内只摘链：先收集孤儿指针，再按 key 擦除。
-             * 不能边 for_each 边 erase（RB 迭代器会失效），所以先收集副本、
+             * 不能边 for_each 边 erase（XArray 遍历游标会失效），所以先收集副本、
              * 再逐个 erase；erase 返回被摘下的 chunk*，即锁外要 retire 的对象。 */
             spinlock_interrupt_about_guard g(host->lock);
             chunk* victims[kBatch];

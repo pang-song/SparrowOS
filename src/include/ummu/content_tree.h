@@ -11,7 +11,7 @@ struct content_tree {
     uint8_t  _pad[7]   = {};
     content_host_t* host = nullptr;  // 非拥有反指；H1-b 起用
     content_tree* reg_next = nullptr;  // 全局存活链注册表侵入指针（H1-b）
-    page_index_t pages;   // H1.5-c1：接口固定，后端 RBTree 存 chunk*（entry 独立分配）
+    page_index_t pages;   // H1.5-d：接口固定，后端 XArray 存 chunk*（entry 独立分配）
     content_tree() = default;
     content_tree(const content_tree&) = delete;
     content_tree& operator=(const content_tree&) = delete;

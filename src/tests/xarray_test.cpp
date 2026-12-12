@@ -86,7 +86,7 @@ static bool oracle_conflict(const Oracle& o, uint64_t start, unsigned order)
 static void collect_all(XA& xa, std::vector<rec*>& out)
 {
     out.clear();
-    xa.for_each([&](rec& r) { out.push_back(&r); });
+    xa.for_each([&](rec& r) { out.push_back(&r); return true; });
 }
 
 static void check_all_order(XA& xa, const Oracle& o)
@@ -105,7 +105,7 @@ static void check_all_order(XA& xa, const Oracle& o)
 static void check_range(XA& xa, const Oracle& o, uint64_t start, uint64_t len)
 {
     std::vector<rec*> got;
-    xa.for_each_range(start, len, [&](rec& r) { got.push_back(&r); });
+    xa.for_each_range(start, len, [&](rec& r) { got.push_back(&r); return true; });
 
     std::vector<rec*> exp;
     const uint64_t end = (len == 0) ? start : start + len - 1;
@@ -142,6 +142,11 @@ static void unit_tests()
     CHECK(xa.insert(&e, 0));
     CHECK(xa.insert(&f, 0));
     CHECK(xa.nr_entries() == 6);
+
+    /* 提前停止：回调返回 false 后不得再访问后续 entry。 */
+    size_t seen = 0;
+    xa.for_each([&](rec&) { ++seen; return false; });
+    CHECK(seen == 1);
 
     CHECK(xa.find(0) == &a);
     CHECK(xa.find(1) == nullptr);

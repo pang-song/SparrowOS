@@ -13,7 +13,11 @@
  * 并发：
  *   · 本容器**不自带锁**；调用方负责所有读写互斥
  *   · 节点 shift 发布后不可变；结构变化只通过父槽单指针发布
- *   · 无 RCU；节点即时 new/delete（H1.5 口径）
+ *   · 无 RCU；节点即时 new/delete，释放统一走 retire_node()（H1.5-d 单入口）
+ *
+ * 遍历：
+ *   · for_each / for_each_range 的回调返回 bool：false = 提前停止
+ *   · 回调内可 delete entry（容器不拥有）；返回后 walk 不再解引用该 entry
  *
  * 所有权：
  *   · 槽位存 T*，容器**不拥有** entry；erase/clear 只摘链，不 delete T
@@ -216,14 +220,16 @@ public:
         return static_cast<unsigned>(root_->shift / kChunkShift) + 1;
     }
 
-    /* 按索引升序访问每条 entry（多 index entry 只访问一次）。 */
+    /* 按索引升序访问每条 entry（多 index entry 只访问一次）。
+     * 回调返回 bool：false = 提前停止，true = 继续。 */
     template <typename Fn>
     void for_each(Fn fn) const
     {
         walk(root_, 0, 0, UINT64_MAX, fn);
     }
 
-    /* 访问与 [start, start+len) 相交的 entry；len==0 不访问。 */
+    /* 访问与 [start, start+len) 相交的 entry；len==0 不访问。
+     * 回调返回 bool：false = 提前停止，true = 继续。 */
     template <typename Fn>
     void for_each_range(uint64_t start, uint64_t len, Fn fn) const
     {
@@ -347,6 +353,11 @@ private:
         return true;
     }
 
+    /* H1.5-d 起节点释放的唯一入口：未来 RCU 化只改这里
+     * （加 rcu_head / retired 链接），不引入任何 RCU 字段；
+     * H1.5 内部仍是即时 delete。 */
+    void retire_node(Node* n) { delete n; }
+
     /* count == 0 的节点摘除并上溯；调用方保证 node 已从 entry 清空。 */
     void prune_from(Node* n)
     {
@@ -354,13 +365,13 @@ private:
             Node* parent = n->parent;
             if (parent == nullptr) {
                 root_ = nullptr;
-                delete n;
+                retire_node(n);
                 return;
             }
             const uint8_t off = n->offset;
             parent->slots[off] = nullptr;
             if (parent->count > 0) --parent->count;
-            delete n;
+            retire_node(n);
             n = parent;
         }
     }
@@ -373,7 +384,7 @@ private:
             Node* child = to_node(root_->slots[0]);
             child->parent = nullptr;
             child->offset = 0;
-            delete root_;
+            retire_node(root_);
             root_ = child;
         }
     }
@@ -385,15 +396,16 @@ private:
             void* e = n->slots[i];
             if (is_node(e)) free_subtree(to_node(e));
         }
-        delete n;
+        retire_node(n);
     }
 
-    /* base = 本节点 slot 0 覆盖的起始索引。 */
+    /* base = 本节点 slot 0 覆盖的起始索引。
+     * 返回 false = 回调要求提前停止；空子树视为继续。 */
     template <typename Fn>
-    void walk(const Node* n, uint64_t base, uint64_t range_start,
+    bool walk(const Node* n, uint64_t base, uint64_t range_start,
               uint64_t range_end, Fn& fn) const
     {
-        if (n == nullptr) return;
+        if (n == nullptr) return true;
 
         for (unsigned i = 0; i < kChunkSize; ++i) {
             void* e = n->slots[i];
@@ -402,7 +414,9 @@ private:
             if (is_node(e)) {
                 const uint64_t child_base =
                     base + (static_cast<uint64_t>(i) << n->shift);
-                walk(to_node(e), child_base, range_start, range_end, fn);
+                if (!walk(to_node(e), child_base, range_start, range_end, fn)) {
+                    return false;
+                }
                 continue;
             }
             if (is_sibling(e)) continue;   /* 首槽已经访问过 */
@@ -420,9 +434,12 @@ private:
                 add_sat(entry_start, (slots << n->shift) - 1);
 
             if (entry_end >= range_start && entry_start <= range_end) {
-                fn(*static_cast<T*>(e));
+                /* 回调可能在内部 delete entry（release 路径调用 retire_chunk）；
+                 * 返回后只推进 slot 下标，不再解引用 entry。 */
+                if (!fn(*static_cast<T*>(e))) return false;
             }
         }
+        return true;
     }
 
     static uint64_t add_sat(uint64_t a, uint64_t b)

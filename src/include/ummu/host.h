@@ -78,8 +78,7 @@ struct content_host_ops {
 struct content_host_t {
     content_tree*          tree = nullptr;   /* 非拥有反指；指向所属 proxy 内嵌的 tree */
     /* 非拥有反指：ops->fault 从 host 反推具体 host 类型。
-     * 不用 offsetof —— pure_mem_t 内嵌的 RBTree 带虚函数，整体非
-     * standard-layout，offsetof 属条件支持并与 -Winvalid-offsetof 冲突。 */
+     * 不用 offsetof —— 容器内部布局不作为契约，保持显式反指。 */
     pure_mem_t*    proxy = nullptr;
     uint64_t               window_size = 0;
     ummu_rmap_list_t      rmap;
@@ -117,7 +116,7 @@ struct pure_mem_t {
      * chunk 独立分配，**不归树所有**。H1.5-c2 起 chunk 回收统一走
      * ummu.cpp 的 retire_chunk（疑似 anon 物理页 free + delete 记录）；
      * 摘链（erase/clear）后由调用方 retire，proxy 回收前必须显式 clear()，
-     * 否则树节点泄漏。H1.5-d 换 XArray 后再为树节点引入 retire_node。
+     * 否则树节点泄漏。H1.5-d 起树节点释放统一走 XArray::retire_node。
      * tree.pages 节点在 host.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
     content_tree  tree;
     /* H1-b：窗口 / rmap / refcount / klass / ops / lock 全部收进内嵌 host。
