@@ -197,7 +197,7 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
 
 | `proxy->flags` | 取页机制 |
 |---|---|
-| `UMMU_PROXY_ANON` | 查 `pages` 树；缺页则 FPA exact 分 1 页、`in_window_chunk` 插树（`proxy.lock`，irq-save），返回 paddr |
+| `UMMU_PROXY_ANON` | 查 `pages` 树；缺页则 FPA exact 分 1 页、`chunk` 插树（`proxy.lock`，irq-save），返回 paddr |
 | `UMMU_PROXY_FILE` + `blob_pbase` | `paddr = blob_pbase + in_window_off`（ELF 镜像背衬，不分配；背衬生命周期归 loader / PCB） |
 | `UMMU_PROXY_FILE` + `source_inode` | `inode_off = in_inode_base + in_window_off`，调 inode / VFS 的 readpage 或换入回调（VFS 落地后实现） |
 
@@ -207,7 +207,7 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
   映射 PTE 与 inode I/O 一律不在锁内（锁序见 `ummu.h`：
   `process_vm_table.lock > proxy.lock`）。
 - 同一 proxy 被多个 interval 绑定时（将来 `MAP_SHARED` / fork），两核同时缺同一页
-  靠 `pages` 树插入的原子性去重；`in_window_chunk::state=FAULTING` 的等待语义保留。
+  靠 `pages` 树插入的原子性去重；`chunk::state=FAULTING` 的等待语义保留。
 - **cache 不由它决定**：`out_cache` 只是数据侧默认提示，最终映射用 interval 的
   策略（见 §8 第 2 条）。
 - inode 的 readpage 回调只出现在这个帮助函数里；handler 完全不需要知道 VFS。
@@ -503,7 +503,7 @@ termination 记录（见 §7.2）。
 | raw #PF body | 用户：每 CPU `TSS.rsp0`；内核：当前 rsp | 0 | ❌ | fault 处理体（只保存+切换） |
 | priv shadow handler | task `priv_stack` | 1 | ✅ | 线程上下文（建 chunk / 抓页 / I/O） |
 
-分界线 = 一条 `iretq`。所以 `in_window_chunk` 的 `new` 发生在 priv shadow 的
+分界线 = 一条 `iretq`。所以 `chunk` 的 `new` 发生在 priv shadow 的
 `ummu_proxy_fetch_page` 里，**不在** raw body 里——合规。
 
 ---

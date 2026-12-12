@@ -198,7 +198,7 @@ for each PT_LOAD ph:
   **同一写临界区**里插入栈 interval。`stack_vbase` 必须打进加载日志（可复现）。
 - **一个 interval 背后一个 anon proxy**，是 v0.0.0 的有意简化：整段栈就是「一块连续
   匿名内存」，不切文件/匿名混合 proxy，也不跨 proxy 拼接。
-- 4 页物理页的 paddr 记在该 proxy 的 `in_window_chunk` 里；回收时逐页归还。
+- 4 页物理页的 paddr 记在该 proxy 的 `chunk` 里；回收时逐页归还。
 
 入口状态：
 
@@ -228,7 +228,7 @@ v0.0.0 不接 VFS，因此文件 proxy 是「**blob proxy**」：
 - 背衬 = 解包镜像的一段 `[image_pbase + p_offset, +p_filesz)`（物理地址）；
 - 不经过 inode/page cache；`source_inode = nullptr`；
 - 需要一个 raw 物理基址（`image_pbase`）与 `in_inode_base = p_offset`；
-- `in_window_chunk.real_address` 直接记对应物理页 paddr；
+- `chunk.real_address` 直接记对应物理页 paddr；
 - 进程回收时整段 FPA exact 释放。
 
 > `ummu_draft.h` 的 `mem_access_proxy_t` 目前只有 `source_inode` 占位；v0.0.0 落地时

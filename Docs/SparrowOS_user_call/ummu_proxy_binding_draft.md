@@ -47,7 +47,7 @@ process_vm_table（每进程 VMA 表）
 | `ummu_interval_t` | `vbase/vend/prot/bindings/fault/owner_slot` | VMA；**权限唯一来源** |
 | `proxy_node_t` | `vbase/bytes/proxy_off/proxy/owner_interval/by_vma/by_proxy` | 一次子窗口映射；双侵入链（interval 有序链 + proxy 反查链） |
 | `mem_access_proxy_t` | `flags/refcount/window_size/source_inode/in_inode_base/slot_index/blob_pbase/copy_pbase/copy_bytes/pages/rmap/lock` | 背衬对象；无虚拟地址、**无权限** |
-| `in_window_chunk` | `in_window_off/real_address/order/state/map_count/pin_count` | 窗口内页记录（驻留 / 换出 / FAULTING） |
+| `chunk` | `in_window_off/real_address/order/state/map_count/pin_count` | 窗口内页记录（驻留 / 换出 / FAULTING） |
 
 ### 1.1 现状对照（哪些已经设计好、哪些还没接线）
 
@@ -56,7 +56,7 @@ process_vm_table（每进程 VMA 表）
 | `proxy_node_t.proxy_off` | 存在，但 `ummu_bind` 恒写 0 | 正式启用：binding 可以是 proxy 的任意子窗口 |
 | `mem_access_proxy_t.refcount` | 仅 `create` 置 1、`destroy` 减 1；`bind` 不增减 | bind/unbind 各增减一个「绑定引用」；归零释放 |
 | `mem_access_proxy_t.rmap` | 已存在，`bind` 插入 / `unbind` 摘除 | 作为「覆盖集合」的**唯一权威**，用于空洞判定 |
-| `in_window_chunk.map_count` | 字段存在，从未 ++ | #PF 建 PTE 时 ++，撤 PTE 时 --；供 reclaim 判定「当前是否映射」 |
+| `chunk.map_count` | 字段存在，从未 ++ | #PF 建 PTE 时 ++，撤 PTE 时 --；供 reclaim 判定「当前是否映射」 |
 | `AddressSpace::protect_low_half_range` | **不存在** | 新增：按范围改 present PTE 的 access 位（保留 ppn） |
 | `ummu_interval_teardown` | 按 interval 收集 proxy 并 destroy | 改为只 unbind；proxy 在最后一个引用归零时回收 |
 | `ummu_bind` | 不校验 `proxy_off + bytes`、不增 ref | 增加 `proxy_off` 参数 + 范围校验 + ref++ |
@@ -77,7 +77,7 @@ process_vm_table（每进程 VMA 表）
   才允许 `pages.clear()` + 归还池槽。
 - **I6 无孤儿页**：任一时刻，proxy 的驻留 chunk 集合必须 ⊆ rmap 窗口并集
   （记作 `C`）。即 `[0, window_size) \ C`（记作 `H`，绝对空隙）内不得有 chunk。
-- **I7 页身份**：一个 chunk 对应 proxy 窗口内的一个 4K 偏移；v0 一页一 owner。
+- **I7 页身份**：一个 chunk 对应 proxy 窗口内的一个 4K 偏移；v0 一页一 host。
   共享靠「同一 proxy 被多次绑定」，不靠多个 chunk 指向同一 paddr。
 - **I8 VMA 内 binding 有序不重叠**：`bindings` 按 `vbase` 升序；同 interval 内
   相邻 binding 不重叠（切分负责保持）。
@@ -436,8 +436,9 @@ KURD 事件 / reason 编号（新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`�
 
 ## 14. 与后续代际的关系
 
-- **0.0.3 页缓存骨架 / 0.2 VFS**：`proxy` 就是 `vm_object` 的雏形；file chunk
-  记账落在这里，`source_inode + in_inode_base + proxy_off` 已经够表达文件窗口。
+- **0.0.3 页缓存骨架 / 0.2 VFS**：`proxy` 已删除，其 role（背衬 + 共享 + 反查）
+  由 `Docs/MemoryManagement/content_tree_draft.md` 的 **host + content_tree** 承接；
+  `vm_object` 命名随之退役。file chunk 记账落在 host 的 content_tree 里。
 - **fork / COW（0.4）**：页粒度 clone-proxy 或共享页身份，binding/refcount/
   `map_count` / `pin_count` 复用；孤儿规则不变。
 - **swap（0.2+）**：reclaim 只处理 `off ∈ C` 的页；`H` 内页由 sweep 负责，

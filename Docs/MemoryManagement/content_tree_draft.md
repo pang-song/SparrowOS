@@ -1,0 +1,505 @@
+# content_tree / content_host：匿名内存与页缓存的统一页元数据真值 — 设计草案
+
+> 草案 — 2026-12-12（host-centric 修订：原 owner-centric 版更名）。**这是 draft，不是契约。**
+> 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。决策上下文进 git log；
+> 本文件只写「content_tree 与 content host 是什么、守哪些不变量、怎么和现有对象咬合」。
+>
+> 决策来源（2026-12-12 设计方，按提出顺序累加）：
+> 1. `mem_access_proxy_t.pages`（`Ktemplats::RBTree<chunk,...>`）才是真正的页持有者，
+>    且同时装匿名内存与页缓存——升格为**唯一**页元数据真值 `content_tree`。
+> 2. `content_tree` 用**全局存活链注册**，kswapd **只遍历注册表里所有活树**；每棵树带 class。
+>    描述符与 chunk 的内存**走 kemalloc 按需分配**（不再定容预分配大数组，见决策 11）。
+> 3. 核心不变量：任意时刻任意两个 `content_tree` 之间任意 `chunk` **互斥**
+>    （一个物理页全局只属于一棵树）。
+> 4. `content_tree` 由**控制位 + host 反指**提示 kswapd「换出还是写回」；host 是背衬对象，
+>    **以 `Inode` 为主，不排除其它类型**（如无文件背衬的纯匿名 `pure_mem_t`、有 inode 背衬的
+>    私有 `private_file_t`）。
+> 5. **删除 `mem_access_proxy_t`**：`ummu_interval_t` 的 binding **直连 host**（以 Inode 为主，
+>    不排除其它背衬类型）。共享层与反查层由 host 负责——host 用侵入链反查挂在其上的
+>    `ummu_interval_t`。
+> 6. **一个 content_tree 只有一个 host**：不同 host 绑不同业务，共享/反查由 host 承担。
+> 7. **CoW / fork = 0.4 研究项**；当前世代 C1 严格，fork 用**整段 eager 复制**，不做影子。
+> 8. **uelf 装载**：只读段 node 直连 inode；RW 文件背衬段指向一个**独立的 host 类型**
+>    `private_file_t`（有 inode 背衬，class=`PRIVATE_FILE`），装载期**单次读**播种（不填源
+>    inode 页缓存）；只有纯 BSS 才走 `pure_mem_t`（无文件背衬）。
+> 9. **页索引结构 = 基数树**；但分两阶段：content_tree 先用现有红黑树把 host / 池 / class /
+>    统一遍历 / rmap 语义跑对，**vfs `0.2.2` 稳定后**再把 `pages` 内部换成基数树
+>    （host / kswapd / 接口不变，见 §3.1）。
+> 10. **命名（2026-12-12）**：背衬持有者的概念族统一用 **host**（`content_host_t` /
+>    `content_host_ops`），避免与「文件属主（uid owner）」撞名；页记录统一叫 **`chunk`**。
+> 11. **分配走 kemalloc（2026-12-12）**：content_tree 描述符与 chunk 都由
+>    `kemalloc`（jemalloc 剪枝移植）分配——小对象走 size-class slab、大对象走页粒度
+>    extent、按需增长，**没有定容池、没有「池耗尽」这个独立问题**（耗尽 = kemalloc
+>    `out_of_memory` → KURD）。kemalloc 正是为此前「大租户 chunk」需求移植的。
+>
+> 关联：
+> - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`（host / handle / rmap /
+>   kswapd 的母本；本文件是它的 host 化 + 池化收敛。**该文的 `vm_object` 命名已退役**，
+>   统一改称 host + content_tree / `content_host_ops`）
+> - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`（`proxy.pages` / `rmap` / 孤儿 sweep
+>   是前身；本文件删除 proxy）
+> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md`（VFS 只持 content_tree 引用；§5 页缓存形态
+>   以本文件为准）
+> - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`、
+>   `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`（uelf 装载语义）
+> - `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`（4K 叶子 / 32K 聚合）
+> - `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（历史）
+> - `Docs/LockDiscipline.md`（锁序 / 锁分法，改动必须同步）
+
+---
+
+## 0. 一句话
+
+> **content host（背衬宿主，以 Inode 为主，不排除其它类型）是「背衬 + 共享 + 反查」的持有者，
+> 独占一棵 content_tree；content_tree 是页元数据的唯一真值，装「对象内偏移 → chunk」，
+> 匿名与文件共用、只靠 class 区分；kswapd 遍历注册表里所有活树，按 host 的 ops 决定换出还是写回；
+> 一个物理页全局只属于一棵树；VMA 的 binding 直连 host，不再经过 proxy。**
+
+它顶替 Linux `address_space` + `struct page` 中心模型的「对象侧」那一半；
+物理页的规范身份与分配状态仍归 `page_frame_state_mgr` / 物理分配器，不由 content_tree 冒充。
+
+---
+
+## 1. 术语与定位
+
+| 术语 | 本文含义 |
+|---|---|
+| **content host** | 背衬宿主，**以 `Inode` 为主，不排除其它类型**（`pure_mem_t` 无文件背衬的纯匿名、`private_file_t` 有 inode 背衬的私有）；独占一棵 content_tree，持共享/反查/策略 |
+| **content_tree** | 页元数据树：`object_offset(4K) → chunk`，带 class + host 反指 |
+| **class** | host 种类：`ANON / PRIVATE_FILE / INODE / BLOCK`（§8）；**回收策略看 ops，不看 class** |
+| **chunk** | 一「块」页记录（可 1 页或多页，见 §3.2）：偏移、物理地址/swap 槽、`order`、state、map_count、pin_count |
+| **binding** | `ummu_interval_t` ↔ host 的一次窗口映射（带 host 内偏移），双侵入链 |
+| **池（注册表）** | content_tree 的全局**存活链注册表**（供 kswapd 遍历）；描述符与 chunk 的内存本身走 **kemalloc** 按需分配（§4） |
+| **原型 / 影子** | CoW 关系，**只存在于池外的 host 侧**；池里的树不记录（0.4 才用） |
+| **文件属主（uid）** | 权限语义的 owner；**与 host 无关**，文档里不写裸词 “owner” |
+
+对照 Linux（只取行为，不抄内部形状）：
+
+| Linux | 本模型 |
+|---|---|
+| `address_space` / `inode->i_mapping` | class=INODE 的 content_tree（host = Inode） |
+| 匿名页的 `anon_vma` + 页索引 | class=ANON 的 content_tree（host = pure_mem_t） |
+| `vm_area_struct->vm_file` / anon 映射 | binding 直连 host（无 proxy 中间层） |
+| `i_mmap` / `anon_vma_chain`（rmap） | host 上的侵入反查链 |
+| `address_space->a_ops`（readpage/writepage/…） | `content_host_ops`（§3） |
+| `struct page` 的「对象侧」（映射/回收状态） | `chunk` |
+| `struct page` 的「物理侧」（分配/引用） | `page_frame_state_mgr`，**不在本结构** |
+| LRU 链 + kswapd 扫 `struct page` | kswapd 遍历池中 content_tree 的候选链 |
+
+### 1.1 命名纪律与别名
+
+- **host 概念族**：`content_host_t` / `content_host_ops` / `host->ops` / `binding.host` /
+  `binding.host_off`。文中一律写「content host / 背衬宿主」，**不写裸词 “owner”**；
+  权限语义写「文件属主（uid）」。
+- **`vm_object` 命名退役**：历史占位概念，语义被反复稀释。替代关系：
+
+  | 旧 | 新 |
+  |---|---|
+  | `vm_object`（泛指背衬对象） | **content host** |
+  | `vm_object` 的页索引 | **content_tree** |
+  | `vm_object_ops` | **content_host_ops** |
+  | `struct page`（对象侧） | **chunk** |
+
+- **`chunk` 统一命名**：`in_window_chunk` 与 `page_node` **都是旧名，统一为 `chunk`**
+  （别名表：`in_window_chunk ≡ page_node ≡ chunk`）。不再分叉。
+- 历史文档（如 `page_v2设计演进记录.md`）里的 `struct page` 仅作 Linux 对照/历史记录保留，
+  不算泄露。
+
+---
+
+## 2. 四层职责（别混）
+
+| 层 | 归属 | 负责 | 不负责 |
+|---|---|---|---|
+| VMA | `ummu_interval_t` | 权限 `prot`、绑定窗口、缺页入口 | 背衬、页状态 |
+| **host** | `Inode` 为主，`pure_mem_t` / `private_file_t` 等 | 背衬身份、**共享**（多 binding）、**反查**（rmap 链）、策略 ops、refcount | 具体页记录 |
+| **页元数据真值** | **content_tree（池化）** | `object_offset → chunk`、state、map/pin、class、回收候选链 | 物理帧分配、共享/反查 |
+| 物理账本 | `page_frame_state_mgr` | 每 4K 帧的类型（free/kernel/user）与分配状态 | 「这页属于哪个 host」 |
+
+**硬规则**：`page_frame_state_mgr` 不得承担归属语义；**归属的唯一真值是 content_tree**。
+host 不直接摸页记录，只通过自己的 content_tree；VMA 不直接摸背衬，只通过 binding→host。
+
+---
+
+## 3. host 与 content_tree（草案）
+
+```cpp
+enum content_class_t : uint8_t {
+    CONTENT_ANON         = 0,  // 纯匿名：无任何文件背衬，只懒分配（host = pure_mem_t）
+    CONTENT_PRIVATE_FILE = 1,  // 私有文件背衬：uelf RW 写段，有 inode 背衬（host = private_file_t）
+    CONTENT_INODE        = 2,  // 文件页缓存（tmpfs / RavenFS 的 Inode）
+    CONTENT_BLOCK        = 3,  // 块设备 inode 窗口
+};
+
+// 读/换出/写回策略：函数指针表，不用 RTTI / 不做动态分派形状。
+// 命名 = content_host_ops（**不沿用 vm_object_ops**，见 §1.1）。
+struct content_host_ops {
+    // 产出/取回 off 所在的 chunk：必要时从背衬读入并填 chunk。
+    // **只负责 chunk**——装 PTE、map_count++、登记 rmap 是 MMU/#PF 的事（§5 C11）。
+    KURD_t (*fault)(content_host_t* h, uint64_t off, chunk* out);
+    // 回收：anon→换出到 swap；file clean→直接丢；脏页交 sync。返回是否已处理。
+    KURD_t (*evict)(content_host_t* h, chunk* c);
+    // 写回：file 脏页落盘（RavenFS）；tmpfs 无 writeback（走 evict→swap）。
+    KURD_t (*sync)(content_host_t* h, chunk* c);
+    KURD_t (*truncate)(content_host_t* h, uint64_t start, uint64_t len);
+};
+
+// 描述符：根 + 计数 + class + host 反指。真正重量在 chunk（§4）。
+struct content_tree {
+    uint64_t        refcount = 0;   // host 持有数（当前恒为 1：host 唯一）
+    uint64_t        nr_chunks = 0;
+    uint8_t         klass    = CONTENT_ANON;
+    uint8_t         _pad[7];
+    content_host_t* host = nullptr;   // 非拥有反指：kswapd 据此取 ops（§5 C3）
+    // 页索引：object_offset → chunk，**藏在 page_index 接口后面**（§3.1）。
+    // 当前实现 = RBTree；vfs 0.2.2 稳定后换基数树，host / kswapd 只依赖接口。
+    page_index_t    pages;
+    // 回收候选链 / 每树游标（形态待拍板，§9）。
+    spinlock_cpp_t  lock;       // 保护 pages / 候选链 / nr_chunks
+};
+
+// host 基类：Inode 为主，pure_mem_t / private_file_t 等其它背衬也内嵌它（或继承它）。
+// **持有**自己的 content_tree；非页背衬 host 的 tree == nullptr（§5 C8）。
+struct content_host_t {
+    content_tree*          tree = nullptr;   // 拥有；host 唯一持有；可为 null（BAR/GOP）
+    uint64_t               window_size = 0;
+    proxy_rmap_list_t      rmap;             // 反查：谁映射了我（侵入链，by_proxy hooks；不是 by_vma）
+    uint64_t               refcount = 0;     // binding 持有数
+    uint8_t                klass = CONTENT_ANON;
+    const content_host_ops* ops = nullptr;
+    spinlock_cpp_t         lock;             // 保护 tree 引用 / rmap / window_size
+};
+```
+
+- `chunk` 是页记录（旧 `in_window_chunk` / `page_node` 统一改名）。**class 不进 chunk**。
+- host 是「背衬对象」的总称，**以 `Inode` 为主，不排除其它类型**。各类型内嵌 `content_host_t`
+  再加自己的业务字段：
+  - **`Inode`（主）**：文件页缓存。磁盘 inode 号、RavenFS 256B packed inode / tmpfs 内存 inode、
+    权限语义（D-17，注意是**文件属主 uid**，不是 host）；class = `INODE`（块设备 inode 为 `BLOCK`）。
+  - **`pure_mem_t`**：**无任何文件背衬**的纯匿名（mmap anon / 栈 / brk / BSS）。**只做懒分配**，
+    没有源 inode、没有 copy 语义；class = `ANON`。
+  - **`private_file_t`**：**有 inode 背衬**的私有写段（uelf RW）。持源 inode 引用，装载期播种；
+    播种后 chunk 为私有 `RESIDENT`，源 inode 仅用于回填 / 0.4 升级 / 诊断，当前不参与共享反查；
+    class = `PRIVATE_FILE`。
+  - 将来若出现别的背衬（如显存窗口），继续加 host 类型，不硬塞进上面几种。
+
+### 3.1 页索引结构选型（已定：基数树，分阶段）
+
+**决策（2026-12-12）**：content_tree 的页索引最终形态用**基数树（radix / xarray 式）**。
+理由：键是**密集 4K 页偏移整数**，基数树 O(键位宽) 查找、无重平衡、随机删 = 清槽 O(1)，
+比红黑树更贴「页缓存 + 随机回收」的语义，也比 B+ 更适合随机换出（B+ 删要 memmove 叶子）。
+
+**但分两阶段落地，不在第一版就上基数树：**
+
+| 阶段 | 时机 | 页索引实现 | 目的 |
+|---|---|---|---|
+| A | content_tree 落地 → **vfs 0.2.2 稳定** | 现有 `RBTree`（或 `RBTreeIntrusive`） | 先把 host 唯一 / 池 / class / 统一遍历 / rmap 语义跑对 |
+| B | **vfs 0.2.2 稳定之后** | 换成基数树 | 在语义冻结后做纯性能替换 |
+
+**关键：`pages` 必须藏在页索引接口后面**，host / kswapd 只依赖接口、不依赖树的内部形状，
+否则阶段 B 会牵动全身。最小接口：
+
+```cpp
+struct page_index_ops {
+    chunk* find(uint64_t off);              // 返回覆盖 off 的 chunk（含多页 chunk，§3.2）
+    chunk* insert_or_get(uint64_t off);     // 缺页/播种建记录
+    bool   erase(uint64_t off);             // 回收/truncate（按覆盖 chunk 的起始偏移）
+    // 顺序/范围遍历：writeback / truncate / punch / readahead / msync / 孤儿 sweep。
+    // 语义 = 遍历快照/游标：**回调期间不得 erase/insert**；要删先 collect 到临时表再删
+    // （参照 proxy sweep 栽过的「边遍历边 erase」）。erase-during-walk = 未定义。
+    void   for_each_range(uint64_t start, uint64_t len,
+                          void (*fn)(chunk*, void*), void* ctx);
+};
+```
+
+阶段 B 的准入（达不到就不换，或回退）：
+- 元数据预算：resident 页的索引开销 ≤ 目标值（RB 实测基线 vs 基数树）；
+- 随机 erase 吞吐（回收风暴）；
+- 顺序遍历吞吐；
+- 稀疏大窗口（1TiB 只碰 1000 页）的深度与内存。
+指标口径见 `对象化回收_draft.md` §11。
+
+### 3.2 chunk 粒度与 `order`（刻意对抗「页固定 4K」的刻板印象）
+
+`chunk` **不是**「一页 = 一条」的硬绑定。`chunk.order` 表示它覆盖 `2^order` 个连续 4K 页
+（即 `order=0` 一页、`order=3` 八页 = 32 KiB）。索引键 = **chunk 起始偏移**，`find(off)`
+返回**覆盖 off 的那个 chunk**。
+
+- **当前 0.2**：allocator 尚只会单页，默认 `order=0`（一页一 chunk）。
+- **将来 uelf 匿名内存**：默认按 **`order=3`（32 KiB）** 粒度分配，并**自适应下降**——
+  尾部不足一整块、邻接已加载 chunk 更细、或周边粒度更小时，自动降 order（最小 0），
+  避免碎片与尾浪费。
+- 为什么保留 `order`：**页大小固定是 Linux 的刻板印象**；SparrowOS 想让分配粒度随
+  「尾部余量 / 周边已加载粒度」弹性自适应，chunk 是承载这一弹性的记录。
+- **map_count = 覆盖该 chunk 范围内所有 PTE 的总数**（按页累计）：某页装上一个 PTE 就 +1，
+  撤一个就 −1；共享（多 VA / 多进程）下**无固定上限**（可 > 2^order）。它是「要不要 unmap」
+  的快路径，**定位 PTE 靠 rmap，不靠 map_count**。
+- **pin_count = 按 chunk 计**：pin 是对整段物理连续区的一次占用；`pin_count > 0` 时整个 chunk
+  不得迁移 / 换出 / 释放（DMA 要的正是这段连续）。
+- **chunk 生命周期内不拆分**（v1）：truncate / punch 以 chunk 为整块释放；需要细粒度截断的区域
+  应分配 `order=0`。这样 map_count / pin_count 不必在生命周期中被拆分重分配。
+  （将来若确需拆分，单独立项，见 R10。）
+
+---
+
+## 4. 分配与遍历（走 kemalloc）
+
+- **内存来源 = kemalloc**（`src/include/memory/kemalloc/kemalloc.h`）：
+  - `content_tree` 描述符、`chunk` 都是小对象 → **size-class slab**（`alloc`）；
+  - 大块（未来多页 chunk 的成组元数据等）→ **页粒度 extent**；
+  - 按需增长，**没有定容池、也没有「池耗尽」这个独立问题**：kemalloc 返回
+    `status::out_of_memory`，内核 shim 映射成 KURD。
+  这正是当初移植 kemalloc（jemalloc 剪枝）要解决的「大租户 chunk」需求。
+- **注册表而非定容数组**：`content_tree` 进一条**全局侵入式存活链**（由注册表锁保护），
+  供 kswapd「遍历所有活树」。描述符地址不稳定也没关系——kswapd 只走链，不按下标。
+- **chunk 与描述符分开分配**：chunk 是重度项（每 resident 块一个），独立走 kemalloc slab；
+  不塞进任何定容数组。
+- **分配不得在 content_tree 锁内做**（沿用宪法「禁止 IF=0 进堆」）：先在锁外
+  `kemalloc::alloc` 出 chunk，再进树锁插入；失败（`out_of_memory`）→ 缺页返回 `-ENOMEM`。
+- **遍历预算**：kswapd 遍历 = O(活树数) 起跳；必须有「每树游标 + 全局每轮上限 + 让出」三件套
+  （对象化草案 R1/R9）。注册表只统一入口，不免费。
+
+---
+
+## 5. 核心不变量
+
+违反任意一条 = 该 commit 未完成。
+
+- **C1 单宿主互斥**：任一时刻，一个物理页（paddr）在所有 content_tree 的 chunk 里最多出现
+  一次；换出后一个 swap 槽全局只被一个 chunk 记。**当前世代严格**，CoW 的例外留到 0.4（§7）。
+- **C2 host 唯一**：一棵 content_tree 恰好一个 host；一个 host 恰好一棵 content_tree
+  （非页背衬 host 例外：`tree == nullptr`，见 C8）。
+- **C3 host 反指允许 / CoW 血统禁止**：
+  - content_tree → host 的**非拥有反指**是允许且必需的（kswapd 取 ops）；
+  - **原型 / 影子 / CoW 血统**一律不进池：池的遍历与回收不得依赖父子关系。
+- **C4 共享与反查在 host**：谁把本树页映射进 PTE，谁就登记在**本 host 的 rmap**；
+  换出 / unmap 靠它改到所有 PTE。影子（0.4）对共享页的登记挂在**原型 host**。
+- **C5 生命周期链 binding → host → tree**：
+  - binding 持 host 引用（`host.refcount++`）；host 持 tree 引用；
+  - tree → host 是非拥有反指，仅 `host` 存活期间有效；
+  - host refcount 归零 → 释放 tree（清 chunks、按 state 释放物理页/swap 槽）→ host 回收。
+- **C6 描述符与 chunk 分离**：注册表（+ kemalloc）管「有几棵树」，chunk 存储管「有几块」。
+- **C7 class 稳定**：class 表示 host 种类，一次设定不因换出/换入改变（ANON 换出再换入仍 ANON）；
+  跨类迁移（如 anon 转 file）视为新树，不做原地改类。**回收策略看 ops，不看 class**。
+- **C8 非页背衬 host**：BAR / GOP / 纯设备 fops **不建 content_tree（`tree == nullptr`）**，
+  但仍**必须有 `rmap` + binding**——它们同样要被 unmap（teardown 靠 rmap 找 PTE），
+  只是没有页记录。**`tree` 可空、`rmap` 不可空**。
+- **C9 播种不填源缓存**：`PRIVATE_FILE` 播种单次读、不回填源 inode 页缓存（§7.2，策略）。
+- **C10 class 与 ops 一致性**：class 与 ops 必须由 host 在**同一处**一起设置且互相自洽——
+  `INODE` 必须有 `sync`（写回）；`ANON / PRIVATE_FILE` 的 `sync` 可为空但 `evict` 必须换出；
+  `BLOCK` 首轮可不回收。出现「class=INODE 但 ops->evict 走 swap / ops->sync 为空」即违约。
+- **C11 fault 只产 chunk，不碰 MMU**：`host->ops->fault(off, out)` 只负责**产出/取回**覆盖 off 的
+  chunk（可能阻塞做块 I/O 或换入）；**装 PTE、`map_count++`、登记 rmap、TLB** 全部由
+  UMMU/#PF 做。host 不反向耦合页表。
+
+> C1 是结构性简单的来源：一页只属一棵树，回收/换出/写回都不必处理「同页挂多对象」的歧义。
+> 代价是 fork/COW 靠「host 多引用同一棵树」或「eager 复制」表达，见 §7。
+
+---
+
+## 6. 共享、绑定与生命周期
+
+- **共享 = 多个 `ummu_interval_t` 的 binding 指向同一 host**。C1 仍成立：同一棵树，不是两树争页。
+- `proxy_node_t` 演化为 **binding 节点**（名字可保留以减少改动）：把 `proxy*` 换成
+  `content_host_t* host`，`proxy_off` → `host_off`；两条侵入链不变：
+  - `by_vma`：挂在 interval 的 `bindings`（按 vbase 升序）；
+  - `by_host`：挂在 host 的 `rmap`（反查）。
+- `find_binding(vaddr)`：找 binding → `host + host_off` → `host->tree->pages.find(host_off)` 查 chunk。
+  `window_size` 校验改读 `host->window_size`。
+- **refcount**：`ummu_bind` 增 host 引用、`unbind` 减；host 归零释放 tree，tree 清空后还池。
+  非页背衬 host（C8）归零只需清 rmap。
+- **`Inode` 生命周期**：binding 持 host 引用，防止 inode 被回收而 VMA 还挂着；inode 自身的
+  VFS 引用（打开、页缓存）与 binding 引用并存，二者都不为零时 inode 不销毁。
+
+---
+
+## 7. CoW / fork 与 uelf 装载
+
+### 7.1 CoW / fork（0.4 研究项，当前不做）
+
+- **当前世代 C1 严格**：fork 用**整段 eager 复制**——子侧新建 host + 空树，把父侧每个
+  resident chunk（按 order 整块）复制成新的物理页、在子树建 chunk（C1：新页只属子树）。
+  正确、简单、昂贵。
+- **0.4 再研究**懒 COW：影子树读穿透原型、写分配私有 chunk；换出原型共享页时靠
+  「原型 host 的 rmap 登记共享者 host」做**两级反查**。届时需明确 C1 的放松方式。
+- 现在**不**为 0.4 预留「影子/血统」字段（C3），但 **chunk.state 预留扩展位**：现有
+  `RESIDENT / SWAPPED / FAULTING`，0.4 可加 shared/read-only 状态，不把编码钉死（R8）。
+- 只保证 `private_file_t` 的播种式装载能原地升级为懒 COW。
+
+### 7.2 uelf 装载模型（正式 VFS 世代，tmpfs / RavenFS 通用）
+
+| PT_LOAD 段 | 映射到 | 机制 |
+|---|---|---|
+| R-X / R-- 纯读 | **inode**（host，class=INODE） | binding 直连 inode，只读共享其 content_tree |
+| RW 文件背衬（p_filesz > 0） | **private_file_t（class=PRIVATE_FILE，有 inode 背衬）** | 装载期单次读播种，见下 |
+| 纯 BSS（p_filesz = 0） | **pure_mem_t（class=ANON，无文件背衬）** | 零页，懒分配（future order=3 自适应，§3.2） |
+
+**写段播种（`seed_private_file`，装载期函数；host = private_file_t）**：
+1. 新建 `private_file_t`（class=PRIVATE_FILE），记录**源 inode 引用**，`window_size = align_up(p_memsz)`；
+2. 对 `[0, p_filesz)` 逐块（future 按 order 自适应）：调 `src_inode->host.ops->fault(off)` 取源
+   chunk → memcpy 进新物理页 → 在本树建 `RESIDENT` chunk；源 chunk**不**回填/不 pin（C9 单次读）；
+3. `[p_filesz, p_memsz)` 补零页（BSS）；
+4. 播种后 chunk 均为私有；源 inode 引用保留用于回填 / 0.4 懒 COW 升级 / 诊断，**当前不参与
+   共享反查**（共享/反查仍只走本 host 的 rmap）。
+
+**为什么通用**：播种只调 `src_inode->host.ops->fault(off)`。tmpfs inode 命中是 shmem memcpy、
+miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存。播种方不认 FS 细节。
+**前提**：`fault` 必须是 `content_host_ops` 的一行，tmpfs / RavenFS 都实现（§12 契约矩阵）。
+
+**代价与约束**：
+- eager 播种 = exec 时立刻吃下 `p_memsz` 的 RAM；`private_file_t` 必须有 size 上限与 `ENOSPC`
+  语义，否则 exec 大程序即 OOM。
+- RavenFS 源块 miss 触发块 I/O（甚至换入）；装载期不在 swap 路径，安全，但指标要区分「exec 期
+  块 I/O」与「缺页尖峰」。
+- 只读段**绝不**播种复制：直连 inode，省内存、保共享。
+- 源 inode 生命周期：0.2 仅在「可执行文件未删除」前提下成立；unlink-but-mapped 需要 VFS 支持
+  「无 dentry 存活 inode」，留到后续（R9）。
+
+---
+
+## 8. class 字段（host 种类）
+
+| class | host | 背衬 | 回收路径（由 ops 决定） |
+|---|---|---|---|
+| `ANON` | pure_mem_t | 无任何文件背衬（纯匿名） | evict → 换出到 swap |
+| `PRIVATE_FILE` | private_file_t | 有 inode 背衬的私有写段（uelf RW），播种后 chunk 为私有 | evict → 换出到 swap |
+| `INODE` | Inode | tmpfs 内存 / RavenFS 磁盘 | tmpfs：evict→swap；RavenFS：clean 丢 / dirty sync 回写 |
+| `BLOCK` | Inode | 块设备窗口 | 一般不回收（首轮） |
+
+- class 定 host 种类；**换出 vs 写回由 `host->ops` 决定**（tmpfs 与 RavenFS 同为 INODE，
+  ops 不同即策略不同——这正是要 host 的原因）。C10 强制 class/ops 自洽。
+- `PRIVATE_FILE` 单独成 host 类型 + class：它**有 inode 背衬**（源 inode），与无背衬的
+  `pure_mem_t` 是两种 host；分开也让 `/proc/meminfo` 能把「私有文件背衬写段」与「纯匿名」
+  分开统计，便于验收 eager 播种的代价。
+- 反模式：**不允许**用 class 反推权限或映射关系（权限只在 VMA；映射只在 rmap）。
+
+---
+
+## 9. kswapd 统一遍历
+
+```
+for tree in 池.存活链(每轮带游标、受总预算约束):
+    host = tree->host
+    候选 = tree 的回收链（按 map_count / pin_count / state 过滤）
+    选 victim → host->ops->evict(host, c):
+        ANON / PRIVATE_FILE / INODE(tmpfs)  → 换出到 swap
+        INODE(RavenFS) clean → 丢弃；dirty → ops->sync 写回
+        BLOCK → 首轮不回收
+    → 改 rmap 里所有 PTE → 更新 chunk.state
+```
+
+- 选候选**不按物理地址线性扫**（那是 `struct page` 的做法），按每树候选链 + host ops 分派。
+- 水位、预算、单/多 kswapd 沿用对象化草案 §6/§13（E1 单 kswapd）。
+
+---
+
+## 10. 与现有模块的衔接 / 迁移
+
+| 现有 | 新角色 |
+|---|---|
+| `mem_access_proxy_t` | **删除**；其 role 拆给 host（Inode 为主，pure_mem_t / private_file_t…） |
+| `mem_access_proxy_t.pages`（RBTree<chunk>） | 迁入 host 独占的 `content_tree.pages` |
+| `mem_access_proxy_t.rmap` | 迁为 host 的 `rmap`（C4） |
+| `proxy_pool_t` / `slot_index` | 删除；稳定 handle 仅用于**打开文件/inode**（fd→handle→file），匿名无 fd |
+| `ummu_interval_t.bindings` + `proxy_node_t` | binding 直连 host（`host*` + `host_off`） |
+| `ummu/chunk.h` 的 `in_window_chunk` | 改名 `chunk`，作为 content_tree 页记录（保留 `order`） |
+| `page_frame_state_mgr` | 保持物理账本；归属交给 content_tree |
+| `对象化回收_draft.md` 的 object/handle/rmap | 沿用；「对象页索引」由 content_tree 承接 |
+| `vfs_0_2_draft.md` §5 | 页缓存形态以本文件为准；`inode->content_tree` 即文件页缓存 |
+| swap（原盘 / swapfile） | `SWAPPED` chunk 槽编码 + `swap_slot_table` 反查沿用对象化草案 §7 |
+
+迁移分步（**大改，独立阶段，不塞进 vfs 0.2 的切片**，每步可编译 + 过 TCG，宪法 §7.4）：
+1. **搬家（H1，详见 `Docs/MemoryManagement/h1_de_proxy_draft.md`）**：binding 直连 host；
+   `pages`/`rmap` 从 proxy 搬到各 host 类型（Inode 为主，pure_mem_t / private_file_t…）；
+   删除 `proxy_pool_t`。行为不变，分 H1-a/b/c 三小跳落地。
+2. **池化 + class + 统一遍历**：content_tree 进全局池，host 反指 + ops，kswapd 遍历池。
+3. **uelf 播种 + swap 分派**：`seed_private_file` + `private_file_t`（PRIVATE_FILE），
+   swap 按 ops 分派。
+4. **（vfs 0.2.2 稳定后）页索引换基数树**：只换 `page_index_t` 内部实现（§3.1），
+   host / kswapd / 接口不变；以 §3.1 的指标作准入。
+5. （0.4）CoW 懒共享 / 两级反查。
+
+---
+
+## 11. 与 0.0.x / 0.2 的关系
+
+- 这是**地基**改动：0.0.x 已落地的 `proxy.pages + rmap + sweep` 是前身；落地后 vfs 0.2 的
+  页缓存 / swap / 对象回收都建在 content_tree + host 上。
+- 因此它**不写进 `vfs_0_2_draft.md`**，而作为独立前置；vfs 0.2 §5 只留指针。
+- 建议定位为「host/content_tree 重构阶段」（编号待设计方定），在 vfs 0.2 页缓存切片之前完成
+  迁移第 1–3 步；**第 4 步（换基数树）排在 vfs 0.2.2 稳定之后**，作为独立性能替换跳。
+
+---
+
+## 12. 契约矩阵增行（多样性纪律）
+
+| 操作 | RavenFS inode | tmpfs inode | pure_mem_t | private_file_t |
+|---|---|---|---|---|
+| `fault(off)` 取/造 chunk | extent→块 I/O→页缓存 | shmem 命中/生成 | 零页（懒分配） | 未播种块从源 inode 取；已播种返回自有 chunk |
+| `evict` 回收 | clean 丢 / dirty sync | 换出到 swap | 换出到 swap | 换出到 swap |
+| `sync` 写回 | ✅ | 无（返回 0/`-EINVAL`） | 无 | 无（写段是私有副本） |
+| `truncate` | 释放 extent | 释放 chunk | 释放 chunk | 释放 chunk |
+
+**只读段直连 inode、写段播种**都只用 `fault` 一行，因此 tmpfs / RavenFS 通用；
+任何一格只对一种后端成立，合并前重新讨论。
+
+---
+
+## 13. 风险与反证
+
+| # | 风险 | 止损 |
+|---|---|---|
+| R1 | eager 播种把 exec 变成大内存占用 | `private_file_t` size 上限 + ENOSPC；实测 exec 峰值超预算 → 0.4 提前上懒 COW |
+| R2 | 注册表遍历让 kswapd 全树扫描，成本随树数线性恶化 | 每树游标 + 存活链 + 全局预算；扫描/回收比恶化 → 加候选链 |
+| R3 | 删除 proxy 时遗漏某条绑定/反查路径 | 以 `ummu_proxy_binding_draft.md` §16 已落地项为清单逐条迁移 |
+| R4 | host 反指与 CoW 血统混淆 | C3 明确：反指允许、血统禁止；出现「池按父子回收」→ 停 |
+| R5 | class 被用来反推权限/映射 | 出现「按 class 判 prot」→ 停，权限只在 VMA |
+| R6 | 搬掉 proxy 时破坏 handle / 打开文件语义 | handle 只管打开文件/inode，匿名无 handle；迁移前定死 §14.2 第 1 条 |
+| R7 | 又变成第二种「全局 paddr→host 表」 | 不做 paddr 索引；C1 靠结构性单宿主，不靠全局反查表 |
+| R8 | chunk.state 被 0.4 的共享/只读需求撑爆 | state 预留扩展位，不把编码钉死；0.4 加 shared/read-only 状态 |
+| R9 | `private_file_t` 的源 inode 在 unlink-but-mapped 时悬空 | 0.2 仅「文件未删除」前提成立；无 dentry 存活 inode 留 VFS 后续 |
+| R10 | 多页 chunk 被迫拆分（细粒度 truncate/punch）时 map_count / pin_count 需重分配 | v1 chunk 不拆分、truncate 按整块；出现拆需求 → 该区域改 order=0 或单独立项 |
+
+---
+
+## 14. 待拍板与已定
+
+### 14.1 已定（2026-12-12）
+
+| # | 项 | 决策 |
+|---|---|---|
+| 1 | ops 形态 | **函数指针表**（不用虚函数）；命名 **`content_host_ops`**，**不沿用 `vm_object_ops`** |
+| 2 | host 抽象 | `content_host_t` **内嵌**进 `Inode` / `pure_mem_t` / `private_file_t`（不继承） |
+| 3 | 命名 | 背衬持有者概念族 = **host**；页记录 = **chunk**；不再用裸词 owner / `in_window_chunk` / `page_node` |
+| 4 | 分配器 | content_tree 描述符与 chunk 都走 **kemalloc**（size-class slab / extent，按需增长）；不再讨论「每树 slab vs 全局池」，也没有定容池耗尽问题 |
+| 5 | 耗尽语义 | kemalloc 返回 `status::out_of_memory` → 内核 shim 映射 KURD；缺页分配失败 → `-ENOMEM` |
+| 6 | 多页 chunk 计数 | `map_count` = 覆盖 chunk 的 PTE 总数（按页累计，共享下无上限）；`pin_count` 按 chunk 计；v1 chunk 不拆分、truncate 按整块 |
+
+### 14.2 待拍板
+
+1. **handle 来源**：删除 proxy 后，`fd→handle` 仅绑定打开文件/inode（匿名无 fd），确认？
+2. **候选链形态**：每树 CLOCK（建议）还是 LRU？`referenced` 位软件近似还是抽检硬件 A 位？
+3. **迁移顺序**：是否按 §10 的第 1–5 步拆跳？阶段编号怎么定？
+4. **tmpfs inode 的 evict**：`INODE` + ops 走 swap，还是给 tmpfs 单独 class 以示与 RavenFS 不同？
+   （本文件倾向：同 class、靠 ops 区分。）
+5. **基数树阶段 B 的准入阈值**（§3.1）：元数据 ≤ ? B/resident 页、随机 erase 吞吐、顺序遍历吞吐
+   三者的具体数字，等到 vfs 0.2.2 实测 RB 基线后再定。
+
+---
+
+## 15. 参考
+
+- `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`
+- `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`
+- `Docs/SparrowOS_user_call/vfs_0_2_draft.md`
+- `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`、
+  `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`
+- `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`
+- `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（历史）
+- 分配器：`Docs/MemoryManagement/kemalloc_design_draft.md`、
+  `Docs/MemoryManagement/kemalloc_wbs_draft.md`、`src/include/memory/kemalloc/kemalloc.h`
+  （chunk / 描述符的分配来源）
+- 代码前身：`src/include/ummu/proxy.h`（`mem_access_proxy_t.pages`/`rmap`）、
+  `src/include/ummu/chunk.h`（`in_window_chunk` → 改名 `chunk`）、`src/include/ummu/interval.h`
+  （`bindings` / `find_binding`）、`src/include/ummu/proxy_pool.h`（将被删除）
+- `Docs/LockDiscipline.md`（content_tree / host 锁纳入锁序，必须同步）

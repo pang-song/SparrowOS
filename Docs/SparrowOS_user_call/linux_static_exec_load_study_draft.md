@@ -539,13 +539,15 @@ vm_mmap(file, addr, size, prot, MAP_PRIVATE, off);
 | 方案 | 装载方式 | 内存性质 | 代价 |
 |---|---|---|---|
 | **M0 load-copy** | 从 initramfs blob 读进匿名页 | **全匿名**，不是文件缓存 | 简单；但 text 不能跨进程共享，不能靠 page cache 回收 |
-| **M4 file-backed** | 普通 file `vm_object` + 匿名 bss | 文件页缓存 + anon bss + COW | 需要 VFS/页缓存 + rmap + COW；Linux 同构 |
+| **M4 file-backed** | 普通 file host（Inode）+ 私有写段/匿名 bss | 文件页缓存（只读段）+ `private_file_t` 私有副本（RW，0.2 eager 播种；COW 0.4）+ anon bss | 需要 VFS/页缓存 + rmap；COW 留到 0.4 |
 
-对象模型不需要「ELF 特殊对象」：
+对象模型不需要「ELF 特殊对象」，只靠 host 类型区分（见
+`Docs/MemoryManagement/content_tree_draft.md` §7.2）：
 
 ```
-VMA(file) = { vm_object=inode 的 file object, obj_offset=off/4K, prot, MAP_PRIVATE }
-VMA(bss)  = { vm_object=anon object,        obj_offset=0,     prot }
+VMA(只读段) = { host=Inode,                                  obj_offset=off/4K, prot, 只读共享 }
+VMA(RW 文件) = { host=private_file_t（持源 inode）,          obj_offset=off/4K, prot }  // 0.2 单次读播种
+VMA(bss)    = { host=pure_mem_t（无文件背衬）,               obj_offset=0,     prot }
 ```
 
 - `obj_offset` 与文件页索引一一对应（都页对齐）；
@@ -648,7 +650,7 @@ Linux 是**惰性 COW**：边界页先映射文件，`padzero` 写时才 COW。
 - 页 1：**anon**，拷 `[4K,6K)`，清零 `[6K,8K)`；
 - 页 2：**anon**，清零 `[8K,12K)`。
 
-这样没有「半文件半匿名」的页，`page_node` 状态机简单，驱逐/换出也简单。
+这样没有「半文件半匿名」的页，`chunk` 状态机简单，驱逐/换出也简单。
 代价是边界页少共享 4K；对一个段最多两页（首、尾），可以接受。
 
 **M0 load-copy 更简单**：整个段的所有页都做 anon，
@@ -755,7 +757,7 @@ Linux 是**惰性 COW**：边界页先映射文件，`padzero` 写时才 COW。
   - `p_filesz` 边界页的 `padzero` 同样 COW。
 - **不要**为了省事把 ELF 段映射成 `MAP_SHARED`：那会让程序写 text/data 时
   直接改 page cache，并触发回写，既破坏共享也破坏文件。
-- 对象模型上：同一个 VMA 的 `page_node` 允许从「file 页」在写缺页时**升级/替换**为
+- 对象模型上：同一个 VMA 的 `chunk` 允许从「file 页」在写缺页时**升级/替换**为
   「anon 页」；`mapcount` 与 rmap 必须同时处理 file→anon 的转换。
 
 ---
