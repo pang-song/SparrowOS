@@ -92,15 +92,15 @@ pgaccess prot_to_pgaccess(uint64_t prot)
  * 为什么可以释放锁后继续用拷贝：v0.0.0 的 proxy 刚在本次 syscall 里创建，
  * 只有本执行流持有它；pages 不会在两次批量之间变化。即使将来多线程，批量
  * 之间「索引可能错位」也只会导致本次 mmap 失败回滚，不会踩野指针。 */
-uint32_t proxy_read_chunks(mem_access_proxy_t* proxy, uint64_t start_idx,
+uint32_t proxy_read_chunks(content_host_t* host, uint64_t start_idx,
                            uint32_t max_count, chunk* out)
 {
-    if (proxy == nullptr || max_count == 0) return 0;
+    if (host == nullptr || host->proxy == nullptr || max_count == 0) return 0;
 
     uint32_t n = 0;
     uint64_t idx = 0;
-    spinlock_interrupt_about_guard g(proxy->host.lock);
-    for (auto it = proxy->tree.pages.begin(); it != proxy->tree.pages.end(); ++it) {
+    spinlock_interrupt_about_guard g(host->lock);
+    for (auto it = host->tree->pages.begin(); it != host->tree->pages.end(); ++it) {
         if (idx++ < start_idx) continue;
         out[n++] = *it;
         if (n == max_count) break;
@@ -138,14 +138,14 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
     if (as == nullptr || iv == nullptr) return;
 
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-        mem_access_proxy_t* proxy = it->proxy;
-        if (proxy == nullptr) continue;
-        if ((proxy->flags & UMMU_PROXY_ANON) == 0) continue;   /* file 背衬不走本路径 */
+        content_host_t* host = it->host;
+        if (host == nullptr || host->proxy == nullptr) continue;
+        if ((host->proxy->flags & UMMU_PROXY_ANON) == 0) continue;   /* file 背衬不走本路径 */
 
         uint64_t done_idx = 0;
         for (;;) {
             chunk batch[CHUNK_BATCH];
-            const uint32_t n = proxy_read_chunks(proxy, done_idx, CHUNK_BATCH, batch);
+            const uint32_t n = proxy_read_chunks(host, done_idx, CHUNK_BATCH, batch);
             if (n == 0) break;
 
             for (uint32_t i = 0; i < n; ++i) {
@@ -345,26 +345,26 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
         destroy_mmap_interval(p, iv);
         return -ENOMEM_V;
     }
-    mem_access_proxy_t* proxy = ummu_proxy_anon_create_lazy(plan.npages, k);
-    if (proxy == nullptr) {
-        pr_warn("[usys] mmap: anon proxy alloc failed (%llu pages) -> ENOMEM\n",
+    content_host_t* hz = ummu_host_zero_create(plan.bytes, k);
+    if (hz == nullptr) {
+        pr_warn("[usys] mmap: zero host alloc failed (%llu pages) -> ENOMEM\n",
                 (unsigned long long)plan.npages);
         destroy_mmap_interval(p, iv);
         return -ENOMEM_V;
     }
 
-    k = ummu_bind(iv, proxy, vbase, plan.bytes, 0, k);
+    k = ummu_bind(iv, hz, vbase, plan.bytes, 0, k);
     if (error_kurd(k)) {
         pr_err("[usys] mmap: bind failed -> ENOMEM\n");
         destroy_mmap_interval(p, iv);   // 无绑定，teardown 只销 interval
         KURD_t dk{};
-        (void)ummu_proxy_put(proxy, dk);   // 放弃创建引用（proxy 未被 teardown 看到）
+        (void)ummu_host_put(hz, dk);   // 放弃创建引用（host 未被 teardown 看到）
         return -ENOMEM_V;
     }
     /* bind 成功：绑定引用已 +1，放弃创建引用；归零释放交给 unbind。 */
     {
         KURD_t dk{};
-        (void)ummu_proxy_put(proxy, dk);
+        (void)ummu_host_put(hz, dk);
     }
 
     /* 首触由默认 handler 按页补页 + 建 PTE。 */
@@ -483,8 +483,8 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= mend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                if (it->proxy != nullptr &&
-                    (it->proxy->flags & UMMU_PROXY_FILE) != 0) {
+                if (it->host != nullptr && it->host->proxy != nullptr &&
+                    (it->host->proxy->flags & UMMU_PROXY_FILE) != 0) {
                     pr_warn("[usys] mprotect: file-backed range at 0x%llx -> EINVAL\n",
                             (unsigned long long)cur);
                     return -EINVAL_V;
@@ -631,8 +631,8 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= dend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                if (it->proxy != nullptr &&
-                    (it->proxy->flags & UMMU_PROXY_FILE) != 0) {
+                if (it->host != nullptr && it->host->proxy != nullptr &&
+                    (it->host->proxy->flags & UMMU_PROXY_FILE) != 0) {
                     pr_warn("[usys] munmap: file-backed range at 0x%llx -> EINVAL\n",
                             (unsigned long long)cur);
                     return -EINVAL_V;
@@ -778,10 +778,10 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
                                  (top->prot.is_executable == 0);
             if (heap_rw) {
                 proxy_node_t* b = top->find_binding(old_vend - 1);
-                if (b != nullptr && b->proxy != nullptr) {
+                if (b != nullptr && b->host != nullptr) {
                     const uint64_t newbytes = need_vend - b->vbase;
-                    if (b->proxy_off <= b->proxy->host.window_size &&
-                        newbytes <= b->proxy->host.window_size - b->proxy_off) {
+                    if (b->proxy_off <= b->host->window_size &&
+                        newbytes <= b->host->window_size - b->proxy_off) {
                         top->vend = need_vend;      /* H2 */
                         b->bytes  = newbytes;       /* H3 */
                         extended  = true;
@@ -810,18 +810,17 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
             }
 
             const uint64_t win = USER_VA_ARENA_TOP - old_vend;
-            mem_access_proxy_t* proxy =
-                ummu_proxy_anon_create_lazy(win >> 12, k);
-            if (proxy == nullptr) {
+            content_host_t* hz = ummu_host_zero_create(win, k);
+            if (hz == nullptr) {
                 (void)p->vm->erase_interval(*niv);
                 KURD_t dk{};
                 (void)ummu_interval_destroy(niv, dk);
-                pr_err("[usys] brk: anon proxy create failed -> ENOMEM\n");
+                pr_err("[usys] brk: zero host create failed -> ENOMEM\n");
                 return -ENOMEM_V;
             }
-            if (error_kurd(ummu_bind(niv, proxy, old_vend, span, 0, k))) {
+            if (error_kurd(ummu_bind(niv, hz, old_vend, span, 0, k))) {
                 KURD_t dk{};
-                (void)ummu_proxy_put(proxy, dk);
+                (void)ummu_host_put(hz, dk);
                 (void)p->vm->erase_interval(*niv);
                 (void)ummu_interval_destroy(niv, dk);
                 pr_err("[usys] brk: bind failed -> ENOMEM\n");
@@ -830,7 +829,7 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
             /* bind 成功：绑定引用已在 ummu_bind 内 +1，放弃创建引用。 */
             {
                 KURD_t dk{};
-                (void)ummu_proxy_put(proxy, dk);
+                (void)ummu_host_put(hz, dk);
             }
             niv->fault = ummu_fault_default;
         }

@@ -88,7 +88,7 @@ int32_t ummu_fault_inject_get()
      * anon 未命中的 4K 页由 fault 内部 FPA exact 分配 + 挂 chunk；
      * 文件尾私有页的 copy 前缀也已搬进 fault（语义不变）。 */
     chunk c{};
-    KURD_t k = b->proxy->host.ops->fault(&b->proxy->host, off, &c);
+    KURD_t k = b->host->ops->fault(b->host, off, &c);
     if (error_kurd(k)) {
         ummu_fault_kill_current(ctx, k);
     }

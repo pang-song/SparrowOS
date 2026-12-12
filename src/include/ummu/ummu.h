@@ -114,6 +114,22 @@ mem_access_proxy_t* ummu_proxy_anon_create_lazy(uint64_t npages, KURD_t& kurd);
 KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd);
 KURD_t ummu_proxy_destroy(mem_access_proxy_t* proxy, KURD_t& kurd);
 
+/* ── H1-c：content_host 版创建 / 释放（装载模型用）──
+ *
+ * 每个 PT_LOAD 最多构造两个 host：
+ *   · image：整页文件部分，窗口 [0, bytes)，PA = raw_pbase + off，不建 chunk；
+ *   · seed ：文件后剩余部分，窗口 [0, bytes)，开头 seed_bytes 从 seed_pbase 拷来
+ *            （只在 off==0 拷），其余为零页（anon 懒分配）；
+ *   · zero ：纯零页（BSS / 栈），anon 懒分配。
+ * 三者都经固定槽池取槽（H1-c 保持池存储；改 kemalloc 属 H1-d）。
+ * 返回的是 proxy 内嵌的 host；放弃创建引用用 ummu_host_put。 */
+content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
+                                       KURD_t& kurd);
+content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
+                                      uint64_t seed_bytes, KURD_t& kurd);
+content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd);
+KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd);
+
 /* ── 取页帮助函数（普通函数，不是回调）──
  *
  * 语义：给出 proxy 窗口内 in_window_off 这一 4K 页的物理地址与默认 cache 策略。
@@ -134,10 +150,10 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
                              cache_strategy_t* out_cache);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
- * 对应 proxy 窗口 [proxy_off, proxy_off+bytes) ⊆ [0, window_size)。
- * 调用方持 process_vm_table 写锁。成功时对 proxy 增一个「绑定引用」（池锁）。 */
-KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
-                 uint64_t vbase, uint64_t bytes, uint64_t proxy_off,
+ * 对应 host 窗口 [host_off, host_off+bytes) ⊆ [0, host->window_size)。
+ * 调用方持 process_vm_table 写锁。成功时对 host->proxy 增一个「绑定引用」（池锁）。 */
+KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
+                 uint64_t vbase, uint64_t bytes, uint64_t host_off,
                  KURD_t& kurd);
 
 /* 摘除单个 binding：interval 链 → proxy rmap → delete node → ref--；
@@ -155,10 +171,10 @@ KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);
 ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
                                      KURD_t& kurd);
 
-/* 空洞清扫：按 proxy.rmap 的窗口并集求 [0, window_size) 的补集，
+/* 空洞清扫：按 host.rmap 的窗口并集求 [0, window_size) 的补集，
  * 把落在补集里（孤儿）的 chunk 从 pages 擦除并释放 anon 物理页。
  * 文件 chunk 只丢记录、不释放背衬。 */
-void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy);
+void ummu_proxy_sweep_holes(content_host_t* host);
 
 /* 拆一段 interval：ummu_unbind_all（各绑定 ref--，归零者释放）+ destroy interval。
  * 调用方必须先撤掉该 interval 的 PTE；本函数不碰页表。 */

@@ -54,12 +54,10 @@ pgaccess prot_from_flags(uint32_t flags)
  *   span_file  = delta + filesz                  （filesz==0 时视为 0）
  *   full_file  = span_file & ~0xFFF              整页文件部分（字节数）
  *   partial    = span_file - full_file           文件尾不足一页（0..4095）
- *   anon_start = full_file + (partial ? 4K : 0)  文件后零页起点（窗口内偏移）
  *   pages      = ceil((delta + memsz) / 4K)      区间总页数
  *
- *   [map_start,        +full_file)         blob  : PA = image_pbase+map_off+i*4K
- *   [..,               +full_file+4K)      anon 1 页 + copy 前缀（partial 字节）
- *   [..,               +pages*4K)          anon N 页（BSS/尾巴零页）
+ *   [map_start,        +full_file)         IMAGE : PA = image_pbase+map_off+i*4K
+ *   [..,               +pages*4K)          back  : SEED（首页 copy partial 字节）或 ZERO
  *
  * 关键点：congruence 让「文件页 → 虚拟页」是整页对整页的平移，文件字节永远
  * 从页偏移 0 开始（delta 已被 map_off 吸收）。所以文件尾的 partial 字节
@@ -75,7 +73,6 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
     const uint64_t span_file  = (s.filesz == 0) ? 0 : delta + s.filesz;
     const uint64_t full_file  = span_file & ~PAGE_MASK_4K;
     const uint64_t partial    = span_file - full_file;
-    const uint64_t anon_start = (partial != 0) ? full_file + PAGE_SIZE_4K : full_file;
     const uint64_t pages      = (delta + s.memsz + PAGE_MASK_4K) >> 12;
     const uint64_t seg_bytes  = pages * PAGE_SIZE_4K;
     const pgaccess prot = prot_from_flags(s.flags);
@@ -112,19 +109,23 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
         }
     }
 
-    /* ── 段 1：整页文件部分 → blob（PA = image_pbase + map_off + i*4K）── */
+    /* ── H1-c 装载模型：每段最多两个 host ──
+     *   front = IMAGE : 整页文件部分 [map_start, +full_file)，PA = image_pbase+map_off
+     *   back  = SEED/ZERO : 文件后剩余部分 [.., +seg_bytes)
+     * SEED host 的窗口覆盖整段 back，copy 前缀（文件尾 partial 字节）只在
+     * off==0 拷，其余页是纯零页；fault 的 off==0 门控保证不会每页都拷 seed。 */
     if (full_file > 0) {
-        const phyaddr_t blob_pbase = image_pbase + map_off;
-        mem_access_proxy_t* blob = ummu_proxy_blob_create(blob_pbase, full_file, k);
-        if (blob == nullptr) {
-            pr_err("[uproc] blob proxy create failed bytes=0x%llx\n",
+        content_host_t* hf = ummu_host_image_create(image_pbase + map_off,
+                                                    full_file, k);
+        if (hf == nullptr) {
+            pr_err("[uproc] image host create failed bytes=0x%llx\n",
                    static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, blob, map_start, full_file, 0, k))) {
+        if (error_kurd(ummu_bind(iv, hf, map_start, full_file, 0, k))) {
             KURD_t dk{};
-            (void)ummu_proxy_put(blob, dk);   /* 放弃创建引用 */
-            pr_err("[uproc] blob bind failed vbase=0x%llx bytes=0x%llx\n",
+            (void)ummu_host_put(hf, dk);   /* 放弃创建引用 */
+            pr_err("[uproc] image bind failed vbase=0x%llx bytes=0x%llx\n",
                    static_cast<unsigned long long>(map_start),
                    static_cast<unsigned long long>(full_file));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
@@ -133,73 +134,49 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
          * 归零释放交给 teardown 的 unbind。 */
         {
             KURD_t dk{};
-            (void)ummu_proxy_put(blob, dk);
+            (void)ummu_host_put(hf, dk);
         }
-        pr_info("[uproc]   file  blob pbase=0x%llx vbase=0x%llx bytes=0x%llx pages=%llu\n",
-                static_cast<unsigned long long>(blob_pbase),
+        pr_info("[uproc]   file  image pbase=0x%llx vbase=0x%llx bytes=0x%llx pages=%llu\n",
+                static_cast<unsigned long long>(image_pbase + map_off),
                 static_cast<unsigned long long>(map_start),
                 static_cast<unsigned long long>(full_file),
                 static_cast<unsigned long long>(full_file >> 12));
     }
 
-    /* ── 段 2：文件尾不足一页 → 私有 anon 页 + 页首前缀拷贝 ──
-     * 边界页的文件字节从页偏移 0 开始（delta 已被 map_off 吸收），
-     * 首次 #PF fetch 给零页后，handler 从 copy_pbase 拷 partial 字节。 */
-    if (partial > 0) {
-        mem_access_proxy_t* one = ummu_proxy_anon_create_lazy(1, k);
-        if (one == nullptr) {
-            pr_err("[uproc] partial anon proxy create failed bytes=0x%llx\n",
-                   static_cast<unsigned long long>(partial));
+    if (full_file < seg_bytes) {
+        const uint64_t back_bytes = seg_bytes - full_file;
+        content_host_t* hb = nullptr;
+        if (partial > 0) {
+            hb = ummu_host_seed_create(back_bytes,
+                                      image_pbase + map_off + full_file,
+                                      partial, k);
+        } else {
+            hb = ummu_host_zero_create(back_bytes, k);
+        }
+        if (hb == nullptr) {
+            pr_err("[uproc] back host create failed bytes=0x%llx\n",
+                   static_cast<unsigned long long>(back_bytes));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        one->copy_pbase = image_pbase + map_off + full_file;
-        one->copy_bytes = partial;
-        if (error_kurd(ummu_bind(iv, one, map_start + full_file,
-                                  PAGE_SIZE_4K, 0, k))) {
+        if (error_kurd(ummu_bind(iv, hb, map_start + full_file,
+                                 back_bytes, 0, k))) {
             KURD_t dk{};
-            (void)ummu_proxy_put(one, dk);    /* 放弃创建引用 */
-            pr_err("[uproc] partial bind failed vbase=0x%llx bytes=0x%llx\n",
+            (void)ummu_host_put(hb, dk);   /* 放弃创建引用 */
+            pr_err("[uproc] back bind failed vbase=0x%llx bytes=0x%llx\n",
                    static_cast<unsigned long long>(map_start + full_file),
-                   static_cast<unsigned long long>(partial));
+                   static_cast<unsigned long long>(back_bytes));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
         {
             KURD_t dk{};
-            (void)ummu_proxy_put(one, dk);    /* bind 成功：放弃创建引用 */
+            (void)ummu_host_put(hb, dk);   /* bind 成功：放弃创建引用 */
         }
-        pr_info("[uproc]   file  tail vbase=0x%llx copy_bytes=0x%llx "
-                "from=0x%llx pages=1\n",
+        pr_info("[uproc]   %s vbase=0x%llx bytes=0x%llx copy_bytes=0x%llx pages=%llu\n",
+                (partial > 0) ? "seed " : "zero ",
                 static_cast<unsigned long long>(map_start + full_file),
+                static_cast<unsigned long long>(back_bytes),
                 static_cast<unsigned long long>(partial),
-                static_cast<unsigned long long>(one->copy_pbase));
-    }
-
-    /* ── 段 3：文件之后的 BSS/尾巴 → 普通懒 anon 零页 ── */
-    if (anon_start < seg_bytes) {
-        const uint64_t anon_bytes = seg_bytes - anon_start;
-        mem_access_proxy_t* anon = ummu_proxy_anon_create_lazy(anon_bytes >> 12, k);
-        if (anon == nullptr) {
-            pr_err("[uproc] anon proxy create failed pages=%llu\n",
-                   static_cast<unsigned long long>(anon_bytes >> 12));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-        }
-        if (error_kurd(ummu_bind(iv, anon, map_start + anon_start,
-                                 anon_bytes, 0, k))) {
-            KURD_t dk{};
-            (void)ummu_proxy_put(anon, dk);   /* 放弃创建引用 */
-            pr_err("[uproc] anon bind failed vbase=0x%llx bytes=0x%llx\n",
-                   static_cast<unsigned long long>(map_start + anon_start),
-                   static_cast<unsigned long long>(anon_bytes));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-        }
-        {
-            KURD_t dk{};
-            (void)ummu_proxy_put(anon, dk);   /* bind 成功：放弃创建引用 */
-        }
-        pr_info("[uproc]   anon  zero  vbase=0x%llx bytes=0x%llx pages=%llu\n",
-                static_cast<unsigned long long>(map_start + anon_start),
-                static_cast<unsigned long long>(anon_bytes),
-                static_cast<unsigned long long>(anon_bytes >> 12));
+                static_cast<unsigned long long>(back_bytes >> 12));
     }
 
     /* 全部绑定成功后才挂 handler：半成品 interval 不带可执行策略。 */
@@ -297,23 +274,23 @@ KURD_t process_map_stack(process* p, uint64_t* stack_top)
     p->stack_vbase = vbase;
     p->stack_pages = USER_STACK_PGS;   // 区间上限页数，不是已驻留页数
 
-    /* 懒分配：proxy 只登记窗口（window_size = 8 MiB），不建 chunk、不占物理页；
-     * 物理页在 #PF 路径由 ummu_proxy_fetch_page 按需补。 */
-    mem_access_proxy_t* anon = ummu_proxy_anon_create_lazy(USER_STACK_PGS, k);
-    if (anon == nullptr) {
-        pr_err("[uproc] stack: anon proxy create failed\n");
+    /* 懒分配：host 只登记窗口（window_size = 8 MiB），不建 chunk、不占物理页；
+     * 物理页在 #PF 路径由 host.ops->fault 按需补。 */
+    content_host_t* hz = ummu_host_zero_create(USER_STACK_SZ, k);
+    if (hz == nullptr) {
+        pr_err("[uproc] stack: zero host create failed\n");
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
     }
-    if (error_kurd(ummu_bind(iv, anon, vbase, USER_STACK_SZ, 0, k))) {
+    if (error_kurd(ummu_bind(iv, hz, vbase, USER_STACK_SZ, 0, k))) {
         KURD_t dk{};
-        (void)ummu_proxy_put(anon, dk);       /* 放弃创建引用 */
+        (void)ummu_host_put(hz, dk);          /* 放弃创建引用 */
         pr_err("[uproc] stack: bind failed vbase=0x%llx\n",
                static_cast<unsigned long long>(vbase));
         return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
     }
     {
         KURD_t dk{};
-        (void)ummu_proxy_put(anon, dk);       /* bind 成功：放弃创建引用 */
+        (void)ummu_host_put(hz, dk);          /* bind 成功：放弃创建引用 */
     }
 
     /* 8 MiB VMA 从创建时即存在，页按 #PF 懒补；stack_vbase 是硬下限——
