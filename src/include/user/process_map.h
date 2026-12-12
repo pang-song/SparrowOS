@@ -8,7 +8,7 @@
  * 输出是 process::vm / process::as 上的 interval + proxy + 逐页 PTE。
  *
  * 本层不创建 PCB / task，不启动任务；失败时由调用方走统一 teardown。
- * 锁序：process_vm_table.lock > mem_access_proxy_t.lock。
+ * 锁序：process_vm_table.lock > pure_mem_t.lock。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include <stdint.h>

@@ -15,7 +15,7 @@
  *     就返回 TASK_STILL_ON_CPU，本轮不释放；
  *   · 部分失败不静默：记录首个失败原因，继续归还剩余资源，最后返回失败 KURD。
  *
- * 锁序：process_vm_table.lock > mem_access_proxy_t.lock（Docs/LockDiscipline.md）。
+ * 锁序：process_vm_table.lock > pure_mem_t.lock（Docs/LockDiscipline.md）。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "Scheduler/kthread_abi.h"

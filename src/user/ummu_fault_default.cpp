@@ -65,7 +65,7 @@ int32_t ummu_fault_inject_get()
 [[noreturn]] void ummu_fault_default(const ummu_fault_ctx_t* ctx)
 {
     /* ── 1. 找本次故障地址命中的绑定；没有绑定 = 该 VMA 不可缺页 → EFAULT ── */
-    proxy_node_t* b = ctx->interval->find_binding(ctx->vaddr);
+    binding_t* b = ctx->interval->find_binding(ctx->vaddr);
     if (b == nullptr) {
         ummu_fault_kill_current(ctx, fault_efault_kurd());
     }
@@ -82,7 +82,7 @@ int32_t ummu_fault_inject_get()
      * CR2 是页内任意字节地址，不是页基址；fetch_page 的契约要求 4K 对齐，
      * 这里必须 & ~0xFFF。vpn 映射本来就用 vaddr>>12，所以两者一致。 */
     const uint64_t off =
-        (ctx->vaddr - b->vbase + b->proxy_off) & ~0xFFFull;
+        (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
 
     /* ── 3. 按需取页：走 host.ops->fault 产出 chunk（H1-b）。
      * anon 未命中的 4K 页由 fault 内部 FPA exact 分配 + 挂 chunk；

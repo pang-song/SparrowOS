@@ -2,7 +2,7 @@
  * scheduler/process_teardown.cpp — 用户进程资源拆除（单一实现）
  *
  * 拆分来源：release_user_process 与 process_create 的 rollback 合并。
- * 锁序：process_vm_table.lock > mem_access_proxy_t.lock。
+ * 锁序：process_vm_table.lock > pure_mem_t.lock。
  *       撤 PTE 只操作页表（无 AS 级锁），不引入 vm.lock → proxy.lock 的逆序。
  * ════════════════════════════════════════════════════════════════════════ */
 
@@ -53,7 +53,7 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
     if (as == nullptr) return first_fail;
 
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-        proxy_node_t* node = &*it;
+        binding_t* node = &*it;
         content_host_t* h = node->host;
         if (h == nullptr) continue;
 
@@ -64,12 +64,12 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
             const chunk& c = *cit;
             if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) continue;
 
-            /* binding 是 proxy 的子窗口 [proxy_off, proxy_off+bytes)；
-             * 只处理落在本窗口内的 chunk，且 VA = vbase + (off - proxy_off)。
-             * （旧公式把 proxy_off 加到 vbase 上，proxy_off 非零的 split
+            /* binding 是 proxy 的子窗口 [host_off, host_off+bytes)；
+             * 只处理落在本窗口内的 chunk，且 VA = vbase + (off - host_off)。
+             * （旧公式把 host_off 加到 vbase 上，host_off 非零的 split
              *  interval 会算错 VPN，导致 disable 失败。见 bind 子窗口 §4.3。） */
-            if (c.in_window_off < node->proxy_off) continue;
-            const uint64_t rel = c.in_window_off - node->proxy_off;
+            if (c.in_window_off < node->host_off) continue;
+            const uint64_t rel = c.in_window_off - node->host_off;
             if (rel >= node->bytes) continue;
 
             vm_interval di{};

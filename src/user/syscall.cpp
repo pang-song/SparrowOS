@@ -126,9 +126,9 @@ pgaccess user_rw_pgaccess()
  * anon proxy 改为懒分配后，未触碰的页没有 chunk、也没建 PTE，按 resident chunk
  * 遍历即覆盖全部已建立映射。
  *
- * 关键点：binding 可能有非零 proxy_off（split 把子窗口切出来，见草案 §4.3），
+ * 关键点：binding 可能有非零 host_off（split 把子窗口切出来，见草案 §4.3），
  * 所以 VA 不能直接拿 binding.vbase + chunk.in_window_off 算，必须先把窗口偏移
- * 减去 proxy_off，再叠到 binding 的虚拟基址上。
+ * 减去 host_off，再叠到 binding 的虚拟基址上。
  *
  * 失败只告警、继续：不能因为一页清表失败而把整个 interval 的元数据留在半拆
  * 状态（teardown 仍会释放物理页与 interval）。 */
@@ -154,8 +154,8 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
                     continue;
                 }
                 const uint64_t off = batch[i].in_window_off;
-                if (off < it->proxy_off) continue;         /* 属于别的子窗口 */
-                const uint64_t rel = off - it->proxy_off;
+                if (off < it->host_off) continue;         /* 属于别的子窗口 */
+                const uint64_t rel = off - it->host_off;
                 if (rel >= it->bytes) continue;
 
                 const vaddr_t va = static_cast<vaddr_t>(it->vbase + rel);
@@ -777,11 +777,11 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
                                  (top->prot.is_readable != 0) &&
                                  (top->prot.is_executable == 0);
             if (heap_rw) {
-                proxy_node_t* b = top->find_binding(old_vend - 1);
+                binding_t* b = top->find_binding(old_vend - 1);
                 if (b != nullptr && b->host != nullptr) {
                     const uint64_t newbytes = need_vend - b->vbase;
-                    if (b->proxy_off <= b->host->window_size &&
-                        newbytes <= b->host->window_size - b->proxy_off) {
+                    if (b->host_off <= b->host->window_size &&
+                        newbytes <= b->host->window_size - b->host_off) {
                         top->vend = need_vend;      /* H2 */
                         b->bytes  = newbytes;       /* H3 */
                         extended  = true;
@@ -793,7 +793,7 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
         if (!extended) {
             /* 堆空 / 顶段非 RW：新建一段 RW，并给它一个新的懒 anon proxy。
              * 不复用旧 proxy 的窗口（任务口径：window_size = TOP - old_vend，
-             * proxy_off = 0），旧窗口留给旧段继续持有。 */
+             * host_off = 0），旧窗口留给旧段继续持有。 */
             const uint64_t span = need_vend - old_vend;
             ummu_interval_t* niv = ummu_interval_create(
                 old_vend, span >> 12, user_rw_pgaccess(), k);

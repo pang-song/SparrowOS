@@ -19,7 +19,7 @@
 
 #include "memory/memory_base.h"    /* pgaccess */
 #include "ummu/fault.h"            /* ummu_fault_fn / ummu_fault_ctx_t */
-#include "ummu/proxy.h"
+#include "ummu/host.h"
 
 class process_vm_table;   /* process_vm_table.h */
 
@@ -29,7 +29,7 @@ struct ummu_interval_t {
     /* 该 VMA 的页权限模板（PTE 权限来源）。UMMU 只存元数据，真正写 PTE 由
      * AddressSpace 按此 pgaccess 生成；v0.0.0 一个 interval 权限统一。 */
     pgaccess prot{};
-    proxy_binding_list_t bindings;    /* 按 vbase 升序（insert_sorted） */
+    ummu_binding_list_t bindings;    /* 按 vbase 升序（insert_sorted） */
     process_vm_table* owner_slot = nullptr;   /* 回指进程 VMA 表 */
 
     /* 唯一缺页回调（ummu/fault.h）。nullptr = 本 VMA 不可缺页：命中即拒绝。
@@ -41,18 +41,18 @@ struct ummu_interval_t {
      * 绑定链按 vbase 升序，线性扫最后一个 vbase <= vaddr 的节点，
      * 再校验落在该次绑定的 [vbase, vbase+bytes) 窗口内。
      * 只读、无锁：调用方须保证本 interval 的 bindings 不在并发增删。 */
-    proxy_node_t* find_binding(uint64_t vaddr);
+    binding_t* find_binding(uint64_t vaddr);
 
     ummu_interval_t() = default;
     ummu_interval_t(const ummu_interval_t&) = delete;
     ummu_interval_t& operator=(const ummu_interval_t&) = delete;
 };
 
-inline proxy_node_t* ummu_interval_t::find_binding(uint64_t vaddr)
+inline binding_t* ummu_interval_t::find_binding(uint64_t vaddr)
 {
     if (vaddr < vbase || vaddr >= vend) return nullptr;
 
-    proxy_node_t* best = nullptr;
+    binding_t* best = nullptr;
     for (auto it = bindings.begin(); it != bindings.end(); ++it) {
         if (it->vbase > vaddr) break;
         best = &*it;
@@ -61,7 +61,7 @@ inline proxy_node_t* ummu_interval_t::find_binding(uint64_t vaddr)
 
     const uint64_t off = vaddr - best->vbase;
     if (off >= best->bytes) return nullptr;
-    if (best->proxy_off > best->host->window_size) return nullptr;
-    if (off >= best->host->window_size - best->proxy_off) return nullptr;
+    if (best->host_off > best->host->window_size) return nullptr;
+    if (off >= best->host->window_size - best->host_off) return nullptr;
     return best;
 }

@@ -10,22 +10,22 @@
  * 三层对象：
  *   process_vm_table    每进程 VMA 表（等价于 mmap_lock 的粒度）
  *     └ ummu_interval_t 一段连续虚拟区间 [vbase, vend)
- *          └ proxy_node_t  绑定：虚拟子窗 → mem_access_proxy_t
- *   mem_access_proxy_t  映射对象（≈ vm_object / address_space）
+ *          └ binding_t  绑定：虚拟子窗 → pure_mem_t
+ *   pure_mem_t  映射对象（≈ vm_object / address_space）
  *     ├ pages           窗口内页记录（chunk，按 in_window_off）
- *     └ rmap            反查：谁绑定了我（proxy_node_t 反向链）
+ *     └ rmap            反查：谁绑定了我（binding_t 反向链）
  *
  * 文件划分（按语义）：
  *   chunk.h              chunk / ummu_chunk_state_t
  *   fault.h              #PF upcall 契约（ummu_fault_ctx_t / noreturn handler）
- *   proxy.h              proxy_node_t（绑定）+ mem_access_proxy_t（映射对象）
+ *   proxy.h              binding_t（绑定）+ pure_mem_t（映射对象）
  *   interval.h           ummu_interval_t（VMA）
  *   process_vm_table.h   每进程 VMA 表 + vaddr 查找
  *   ummu.h（本文件）      伞头 + 架构/纪律说明
  *
  * 【不变量】(proxy 中心模型的根)
  *   稳定时刻，一张物理页只被一个 chunk 拥有；
- *   共享 = 多个 proxy_node_t 绑定同一个 proxy，而不是多个 chunk 指向同一 paddr。
+ *   共享 = 多个 binding_t 绑定同一个 proxy，而不是多个 chunk 指向同一 paddr。
  *   依附结论：rmap 的虚拟侧 = 遍历 proxy.rmap；无需全局 mem_map。
  *
  * 【容器选择】
@@ -40,9 +40,9 @@
  *                分配）；树只存 interval 指针，interval 对象本身堆分配
  *                （kpoolmemmgr）。所以 ummu_interval_t 不内嵌树节点，也不要求
  *                可拷贝（其 bindings 是不可拷贝的侵入链表）。
- *   · bindings / rmap —— 侵入式 ListIntrusive：proxy_node_t 在锁外分配好后，
+ *   · bindings / rmap —— 侵入式 ListIntrusive：binding_t 在锁外分配好后，
  *                锁内只做 link/unlink。
- *   · proxy —— 堆分配（全局 operator new = kemalloc，`new mem_access_proxy_t{}`）：
+ *   · proxy —— 堆分配（全局 operator new = kemalloc，`new pure_mem_t{}`）：
  *                创建时构造、refcount 归零即 delete；refcount 增减在 `host.lock`
  *                临界区内完成。容量由通用分配器接管，不再有固定上限 / 池耗尽。
  *   · interval —— 堆分配（kpoolmemmgr）：per-process、无共享、无全局遍历；
@@ -60,21 +60,21 @@
  *   栈上直接 new。
  *
  * 【锁序】（宪法 §3.3 + LockDiscipline §3.4.1；落地时同步 Docs/LockDiscipline.md）
- *   process_vm_table.lock  >  mem_access_proxy_t.lock
+ *   process_vm_table.lock  >  pure_mem_t.lock
  *   取 proxy.lock 必须用 spinlock_interrupt_about_guard（先关中断再上锁）——
  *   pages.insert 会在临界区内 new，必须满足 §3.4.1 条件 1「入口 IF 已为 0」。
  *   反查必须两段式：
  *     持 proxy.lock 收集 (AddressSpace*, vaddr) → 放锁 → 逐 AS 持锁刷 TLB。
  *   禁止在持 proxy.lock 时去拿 AS.lock（逆序死锁）。
  *
- * 【构造纪律】宪法 §3.4：mem_access_proxy_t / process_vm_table / ummu_interval_t
+ * 【构造纪律】宪法 §3.4：pure_mem_t / process_vm_table / ummu_interval_t
  *   都含非平凡成员（RBTreeIntrusive / ListIntrusive）。落在 FPA 页、BSS、原始内存
  *   上时必须 placement new（`new (p) T()`），禁止 ksetmem/memset 清零。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "ummu/chunk.h"
 #include "ummu/fault.h"
-#include "ummu/proxy.h"
+#include "ummu/host.h"
 #include "ummu/interval.h"
 #include "ummu/process_vm_table.h"
 
@@ -102,7 +102,7 @@ KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
  *   · seed ：文件后剩余部分，窗口 [0, bytes)，开头 seed_bytes 从 seed_pbase 拷来
  *            （只在 off==0 拷），其余为零页（anon 懒分配）；
  *   · zero ：纯零页（BSS / 栈），anon 懒分配。
- * 三者都走 `new mem_access_proxy_t{}`（全局 operator new = kemalloc）。
+ * 三者都走 `new pure_mem_t{}`（全局 operator new = kemalloc）。
  * 返回的是 proxy 内嵌的 host；放弃创建引用用 ummu_host_put。 */
 content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
                                        KURD_t& kurd);
@@ -120,7 +120,7 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
 
 /* 摘除单个 binding：interval 链 → proxy rmap → delete node → ref--；
  * ref 归零则释放 proxy。调用方持 process_vm_table 写锁。 */
-KURD_t ummu_unbind_node(proxy_node_t* node, KURD_t& kurd);
+KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd);
 
 /* 摘除 interval 的全部 binding（逐个走 ummu_unbind_node），不再在 interval 内
  * 收集 proxy 去 destroy——释放只由 refcount 归零触发。 */

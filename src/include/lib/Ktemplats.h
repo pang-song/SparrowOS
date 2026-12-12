@@ -241,7 +241,7 @@ public:
  *                      成池分配，push 自动建节点、clear 自动释放；
  *   · ListIntrusive —— 节点**嵌在调用方元素里**，轮子不分配、不释放、也没有任何
  *                      分配接口。同一元素可嵌多个 ListIntrusiveNode → 同时挂多
- *                      条链（UMMU 的 proxy_node_t 就同时挂「interval 有序链」和
+ *                      条链（UMMU 的 binding_t 就同时挂「interval 有序链」和
  *                      「proxy 反查链」）。
  *
  * 成员判定：

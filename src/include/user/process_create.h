@@ -29,7 +29,7 @@
  *
  * 纪律：
  *   · 零 STL / 零全局构造；非平凡对象 new T{}，POD 值初始化。
- *   · 锁序：process_vm_table.lock > mem_access_proxy_t.lock；proxy.pages 的
+ *   · 锁序：process_vm_table.lock > pure_mem_t.lock；proxy.pages 的
  *     insert/clear 一律在 spinlock_interrupt_about_guard 内。
  *   · 失败路径只在「任务尚未成功 launch」时使用 rollback_user_process；
  *     launch 成功后所有权归 PCB，由 release_user_process 单点释放。
