@@ -187,16 +187,16 @@ KURD_t ummu_release_proxy_impl(pure_mem_t* proxy, KURD_t& kurd)
         }
 
         if (is_anon) {
-            for (auto it = proxy->tree.pages.begin(); it != proxy->tree.pages.end(); ++it) {
-                const chunk& c = *it;
+            proxy->tree.pages.for_each([&](const chunk& c) {
                 if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
                     (void)FreePagesAllocator::free(c.real_address, 4096,
                                                    /*exact=*/true);
                     ++freed_pages;
                 }
-            }
+                return true;
+            });
         }
-        /* RBTree 无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
+        /* 页索引无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
         proxy->tree.pages.clear();
     }
 
@@ -301,14 +301,11 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk* out)
 
     /* ── anon：命中即返回，未命中补一页 ── */
     if ((flags & UMMU_PROXY_ANON) != 0) {
-        chunk probe{};
-        probe.in_window_off = off;
-
         chunk hit_chunk{};
         bool have_hit = false;
         {
             spinlock_interrupt_about_guard g(p->host.lock);
-            chunk* hit = p->tree.pages.find(probe);
+            chunk* hit = p->tree.pages.find(off);
             if (hit != nullptr) {
                 if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
                     hit_chunk = *hit;
@@ -344,7 +341,7 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk* out)
         chunk existing{};
         {
             spinlock_interrupt_about_guard g(p->host.lock);
-            chunk* hit = p->tree.pages.find(probe);
+            chunk* hit = p->tree.pages.find(off);
             if (hit != nullptr) {
                 resident = (hit->state == UMMU_CHUNK_RESIDENT &&
                             hit->real_address != 0);
@@ -1030,19 +1027,16 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         uint32_t n = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
-            for (auto it = host->tree->pages.begin();
-                 it != host->tree->pages.end() && n < kBatch; ++it) {
-                const chunk& c = *it;
-                if (proxy_rmap_covers(host, c.in_window_off)) continue;
+            host->tree->pages.for_each([&](const chunk& c) {
+                if (proxy_rmap_covers(host, c.in_window_off)) return true;
                 victims[n++] = c;
-            }
+                return n < kBatch;
+            });
             if (n == 0) break;
 
-            /* 收集完再擦：erase 会让当前迭代器失效。 */
+            /* 收集完再擦：不能边遍历边 erase。 */
             for (uint32_t i = 0; i < n; ++i) {
-                chunk key{};
-                key.in_window_off = victims[i].in_window_off;
-                (void)host->tree->pages.erase(key);
+                (void)host->tree->pages.erase(victims[i].in_window_off);
             }
         }
 

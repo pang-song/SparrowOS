@@ -40,7 +40,7 @@ void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
 
 /* 撤掉一段 interval 对应的所有已驻留页的 PTE。
  *
- * 页的物理记录在 proxy.tree.pages（RBTree<chunk>）里：
+ * 页的物理记录在 proxy.tree.pages（page_index_t 适配层）里：
  *   · anon proxy：chunk.real_address 是匿名物理页；
  *   · blob proxy：chunk.real_address 指向 PCB.image_pbase 的镜像页（由 loader 填）。
  * 两者都必须先撤 PTE 才能释放背衬/页表；blob 背衬本身归 PCB，destroy 不碰。
@@ -60,17 +60,16 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
         /* chunk 迭代期间不改树，持 host.lock 只为读取稳定的页记录。
          * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
         spinlock_interrupt_about_guard g(h->lock);
-        for (auto cit = h->tree->pages.begin(); cit != h->tree->pages.end(); ++cit) {
-            const chunk& c = *cit;
-            if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) continue;
+        h->tree->pages.for_each([&](const chunk& c) {
+            if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) return true;
 
             /* binding 是 proxy 的子窗口 [host_off, host_off+bytes)；
              * 只处理落在本窗口内的 chunk，且 VA = vbase + (off - host_off)。
              * （旧公式把 host_off 加到 vbase 上，host_off 非零的 split
-             *  interval 会算错 VPN，导致 disable 失败。见 bind 子窗口 §4.3。） */
-            if (c.in_window_off < node->host_off) continue;
+             * interval 会算错 VPN，导致 disable 失败。见 bind 子窗口 §4.3。） */
+            if (c.in_window_off < node->host_off) return true;
             const uint64_t rel = c.in_window_off - node->host_off;
-            if (rel >= node->bytes) continue;
+            if (rel >= node->bytes) return true;
 
             vm_interval di{};
             di.vpn    = (node->vbase + rel) >> 12;
@@ -85,7 +84,8 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
                     failed = true;
                 }
             }
-        }
+            return true;
+        });
     }
     return first_fail;
 }

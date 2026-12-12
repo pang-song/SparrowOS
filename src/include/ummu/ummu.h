@@ -29,10 +29,11 @@
  *   依附结论：rmap 的虚拟侧 = 遍历 proxy.rmap；无需全局 mem_map。
  *
  * 【容器选择】
- *   · pages  —— 拥有式 RBTree<chunk>：节点由树在 proxy.lock 临界区内
- *                new/delete，chunk 是**堆对象**（不是嵌在别处的 POD）。
- *                依据 Docs/LockDiscipline.md §3.4.1「受控例外」：红黑树 insert
- *                的旋转与节点分配必须原子，允许在**已关中断**的自旋锁临界区内
+ *   · pages  —— page_index_t 适配层（H1.5-b 后端 RBTree，H1.5-d 换 XArray）：
+ *                接口只暴露 find/insert/erase/for_each，host 不摸树节点形状。
+ *                节点由树在 proxy.lock 临界区内 new/delete。
+ *                依据 Docs/LockDiscipline.md §3.4.1「受控例外」：容器 insert
+ *                的节点分配必须与链接原子，允许在**已关中断**的自旋锁临界区内
  *                operator new / kalloc，但取锁必须用 irq-save guard（先关中断
  *                再上锁），否则 __wrapped_heap_alloc 的 interrupt_guard 会把中断
  *                开回来、表锁还握着。
@@ -62,7 +63,7 @@
  * 【锁序】（宪法 §3.3 + LockDiscipline §3.4.1；落地时同步 Docs/LockDiscipline.md）
  *   process_vm_table.lock  >  pure_mem_t.lock
  *   取 proxy.lock 必须用 spinlock_interrupt_about_guard（先关中断再上锁）——
- *   pages.insert 会在临界区内 new，必须满足 §3.4.1 条件 1「入口 IF 已为 0」。
+ *   pages.insert 会在临界区内分配节点，必须满足 §3.4.1 条件 1「入口 IF 已为 0」。
  *   反查必须两段式：
  *     持 proxy.lock 收集 (AddressSpace*, vaddr) → 放锁 → 逐 AS 持锁刷 TLB。
  *   禁止在持 proxy.lock 时去拿 AS.lock（逆序死锁）。

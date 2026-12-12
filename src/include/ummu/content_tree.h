@@ -1,8 +1,7 @@
 #pragma once
 // content_tree —— 页元数据容器（H1-a：先从 proxy 抽出 pages；host/class 为后续占位）
 #include <stdint.h>
-#include <lib/Ktemplats.h>
-#include "ummu/chunk.h"
+#include "ummu/page_index.h"
 
 struct content_host_t;   // 前向声明，H1-b 才定义
 
@@ -12,7 +11,7 @@ struct content_tree {
     uint8_t  _pad[7]   = {};
     content_host_t* host = nullptr;  // 非拥有反指；H1-b 起用
     content_tree* reg_next = nullptr;  // 全局存活链注册表侵入指针（H1-b）
-    Ktemplats::RBTree<chunk, chunk_cmp> pages;   // 拥有式：节点堆分配
+    page_index_t pages;   // H1.5-b：接口固定，后端暂为 RBTree
     content_tree() = default;
     content_tree(const content_tree&) = delete;
     content_tree& operator=(const content_tree&) = delete;

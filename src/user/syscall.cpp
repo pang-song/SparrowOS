@@ -100,11 +100,11 @@ uint32_t proxy_read_chunks(content_host_t* host, uint64_t start_idx,
     uint32_t n = 0;
     uint64_t idx = 0;
     spinlock_interrupt_about_guard g(host->lock);
-    for (auto it = host->tree->pages.begin(); it != host->tree->pages.end(); ++it) {
-        if (idx++ < start_idx) continue;
-        out[n++] = *it;
-        if (n == max_count) break;
-    }
+    host->tree->pages.for_each([&](const chunk& c) {
+        if (idx++ < start_idx) return true;
+        out[n++] = c;
+        return n < max_count;
+    });
     return n;
 }
 
