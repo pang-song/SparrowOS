@@ -172,7 +172,7 @@ inline mem_access_proxy_t* proxy_pool_t::alloc(uint64_t flags, uint64_t window_s
     p.blob_pbase = 0;
     p.copy_pbase = 0;
     p.copy_bytes = 0;
-    p.pages.clear();      /* 应为空；双保险（clear 遍历空根，零分配） */
+    p.tree.pages.clear(); /* 应为空；双保险（clear 遍历空根，零分配） */
     p.rmap.clear();
 
     s->state = PROXY_SLOT_LIVE;
@@ -191,7 +191,7 @@ inline bool proxy_pool_t::free(mem_access_proxy_t* p)
     if (s.state != PROXY_SLOT_LIVE || &s.proxy != p) return false;
     if (p->refcount != 0) return false;
     if (!p->rmap.empty()) return false;
-    if (!p->pages.empty()) return false;   /* 调用方必须先 pages.clear() */
+    if (!p->tree.pages.empty()) return false;   /* 调用方必须先 tree.pages.clear() */
 
     used_erase(&s);
     s.state = PROXY_SLOT_FREE;

@@ -17,7 +17,7 @@ enum ummu_chunk_state_t : uint8_t {
     UMMU_CHUNK_FAULTING = 2,   /* 正在抓取；等待者阻塞在 state 上 */
 };
 
-struct in_window_chunk {
+struct chunk {
     uint64_t in_window_off = 0;   /* 窗口内 4K 偏移；pages 树键 */
     uint64_t real_address  = 0;   /* RESIDENT=paddr；SWAPPED=编码槽位（编码待定） */
     uint8_t  order         = 0;   /* 伙伴 order；v0 恒 0（一页一记录） */
@@ -27,7 +27,7 @@ struct in_window_chunk {
     uint32_t pin_count     = 0;   /* DMA pin 数；>0 时不得迁移/回收/换出（见 pin 语义） */
 };
 
-inline int in_window_chunk_cmp(const in_window_chunk& a, const in_window_chunk& b)
+inline int chunk_cmp(const chunk& a, const chunk& b)
 {
     if (a.in_window_off < b.in_window_off) return -1;
     if (a.in_window_off > b.in_window_off) return 1;

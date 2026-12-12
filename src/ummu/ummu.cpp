@@ -10,8 +10,8 @@
  *     placement new；其槽背衬由 FPA exact 一次性分配，经 PHYACC_VA 访问。
  *   · interval / proxy_node_t 都是非平凡或含侵入节点的类型，一律用
  *     `new T{}`（真构造），绝不用 ksetmem/memset 覆盖构造结果。
- *   · 结构体式 POD（in_window_chunk）清零用 __builtin_memset。
- *   · proxy->pages / proxy->rmap 的节点分配/删除必须在 proxy->lock 的
+ *   · 结构体式 POD（chunk）清零用 __builtin_memset。
+ *   · proxy->tree.pages / proxy->rmap 的节点分配/删除必须在 proxy->lock 的
  *     IF=0 临界区内完成，取锁一律 spinlock_interrupt_about_guard
  *     （LockDiscipline §3.4.1 受控例外）。
  *
@@ -147,8 +147,8 @@ KURD_t ummu_release_proxy_impl(mem_access_proxy_t* proxy, KURD_t& kurd)
         }
 
         if (is_anon) {
-            for (auto it = proxy->pages.begin(); it != proxy->pages.end(); ++it) {
-                const in_window_chunk& c = *it;
+            for (auto it = proxy->tree.pages.begin(); it != proxy->tree.pages.end(); ++it) {
+                const chunk& c = *it;
                 if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
                     (void)FreePagesAllocator::free(c.real_address, 4096,
                                                    /*exact=*/true);
@@ -157,7 +157,7 @@ KURD_t ummu_release_proxy_impl(mem_access_proxy_t* proxy, KURD_t& kurd)
             }
         }
         /* RBTree 无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
-        proxy->pages.clear();
+        proxy->tree.pages.clear();
     }
 
     /* 观测回扣：teardown 在会话 kthread 里跑（取不到用户 process）→ 不回扣，
@@ -330,7 +330,7 @@ mem_access_proxy_t* ummu_proxy_blob_create(phyaddr_t blob_pbase, uint64_t bytes,
  * proxy: anon（匿名页）
  *
  *   FPA exact 分配 npages（user_anonymous）→ PHYACC_VA 清零 → 每页往
- *   proxy.pages 插一条 in_window_chunk{off=i*4K, real_address=pbase+i*4K}。
+ *   proxy.tree.pages 插一条 chunk{off=i*4K, real_address=pbase+i*4K}。
  *   页树插入必须在 proxy.lock 的 IF=0 临界区内（节点分配是受控例外）。
  *   任何一步失败：回滚已建 chunk、释放物理页、归还池槽。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -374,21 +374,21 @@ mem_access_proxy_t* ummu_proxy_anon_create(uint64_t npages, KURD_t& kurd)
     {
         spinlock_interrupt_about_guard g(p->lock);
         for (uint64_t i = 0; i < npages; ++i) {
-            /* in_window_chunk 带默认成员初始化器，属「非平凡清零」范畴：
+            /* chunk 带默认成员初始化器，属「非平凡清零」范畴：
              * 用值初始化而非 __builtin_memset，规避 -Werror=class-memaccess。 */
-            in_window_chunk c{};
+            chunk c{};
             c.in_window_off = i << 12;
             c.real_address  = pbase + (i << 12);
             c.order         = 0;
             c.state         = UMMU_CHUNK_RESIDENT;
             c.map_count     = 0;
             c.pin_count     = 0;
-            if (!p->pages.insert(c)) {   /* 等键/池空：回滚 */
+            if (!p->tree.pages.insert(c)) {   /* 等键/池空：回滚 */
                 inserted = false;
                 break;
             }
         }
-        if (!inserted) p->pages.clear();
+        if (!inserted) p->tree.pages.clear();
     }
 
     if (!inserted) {
@@ -482,13 +482,13 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
     /* ── anon：命中即返回，未命中补一页 ── */
     if ((flags & UMMU_PROXY_ANON) != 0) {
         /* 探针只带键（in_window_off），比较函数只看该字段。 */
-        in_window_chunk probe{};
+        chunk probe{};
         probe.in_window_off = in_window_off;
 
         uint64_t hit_pa = 0;
         {
             spinlock_interrupt_about_guard g(proxy->lock);
-            in_window_chunk* hit = proxy->pages.find(probe);
+            chunk* hit = proxy->tree.pages.find(probe);
             if (hit != nullptr) {
                 if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
                     hit_pa = hit->real_address;
@@ -523,22 +523,22 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy, uint64_t in_window_off,
         uint64_t existing_pa = 0;
         {
             spinlock_interrupt_about_guard g(proxy->lock);
-            in_window_chunk* hit = proxy->pages.find(probe);
+            chunk* hit = proxy->tree.pages.find(probe);
             if (hit != nullptr) {
                 resident = (hit->state == UMMU_CHUNK_RESIDENT &&
                             hit->real_address != 0);
                 if (resident) existing_pa = hit->real_address;
             } else {
-                /* in_window_chunk 带默认成员初始化器 → 值初始化，
+                /* chunk 带默认成员初始化器 → 值初始化，
                  * 不用 __builtin_memset（规避 -Werror=class-memaccess）。 */
-                in_window_chunk c{};
+                chunk c{};
                 c.in_window_off = in_window_off;
                 c.real_address  = page;
                 c.order         = 0;
                 c.state         = UMMU_CHUNK_RESIDENT;
                 c.map_count     = 0;
                 c.pin_count     = 0;
-                inserted = proxy->pages.insert(c);
+                inserted = proxy->tree.pages.insert(c);
             }
         }
 
@@ -999,13 +999,13 @@ void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy)
     constexpr uint32_t kBatch = 32;
 
     for (;;) {
-        in_window_chunk victims[kBatch];
+        chunk victims[kBatch];
         uint32_t n = 0;
         {
             spinlock_interrupt_about_guard g(proxy->lock);
-            for (auto it = proxy->pages.begin();
-                 it != proxy->pages.end() && n < kBatch; ++it) {
-                const in_window_chunk& c = *it;
+            for (auto it = proxy->tree.pages.begin();
+                 it != proxy->tree.pages.end() && n < kBatch; ++it) {
+                const chunk& c = *it;
                 if (proxy_rmap_covers(proxy, c.in_window_off)) continue;
                 victims[n++] = c;
             }
@@ -1013,9 +1013,9 @@ void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy)
 
             /* 收集完再擦：erase 会让当前迭代器失效。 */
             for (uint32_t i = 0; i < n; ++i) {
-                in_window_chunk key{};
+                chunk key{};
                 key.in_window_off = victims[i].in_window_off;
-                (void)proxy->pages.erase(key);
+                (void)proxy->tree.pages.erase(key);
             }
         }
 

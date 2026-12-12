@@ -58,8 +58,8 @@ namespace {
 
 constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
 constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
-/* proxy.pages 的批量拷出大小：持 proxy.lock 只拷 POD，映射/页表写放到锁外。
- * 32 条 × sizeof(in_window_chunk)=32B ≈ 1 KiB 栈上缓冲，无堆分配。 */
+/* proxy.tree.pages 的批量拷出大小：持 proxy.lock 只拷 POD，映射/页表写放到锁外。
+ * 32 条 × sizeof(chunk)=32B ≈ 1 KiB 栈上缓冲，无堆分配。 */
 constexpr uint32_t CHUNK_BATCH    = 32;
 
 /* ── 用户页 TLB 失效（v0.0.0 单核 / 当前 CR3 就是本进程 AS）──
@@ -86,21 +86,21 @@ pgaccess prot_to_pgaccess(uint64_t prot)
     return a;
 }
 
-/* 从 proxy.pages 拷出 [start_idx, start_idx+max_count) 的 chunk（按 in_window_off
+/* 从 proxy.tree.pages 拷出 [start_idx, start_idx+max_count) 的 chunk（按 in_window_off
  * 升序；anon proxy 的 off = i*4K）。持 proxy.lock 只做 POD 拷贝，锁外再映射。
  *
  * 为什么可以释放锁后继续用拷贝：v0.0.0 的 proxy 刚在本次 syscall 里创建，
  * 只有本执行流持有它；pages 不会在两次批量之间变化。即使将来多线程，批量
  * 之间「索引可能错位」也只会导致本次 mmap 失败回滚，不会踩野指针。 */
 uint32_t proxy_read_chunks(mem_access_proxy_t* proxy, uint64_t start_idx,
-                           uint32_t max_count, in_window_chunk* out)
+                           uint32_t max_count, chunk* out)
 {
     if (proxy == nullptr || max_count == 0) return 0;
 
     uint32_t n = 0;
     uint64_t idx = 0;
     spinlock_interrupt_about_guard g(proxy->lock);
-    for (auto it = proxy->pages.begin(); it != proxy->pages.end(); ++it) {
+    for (auto it = proxy->tree.pages.begin(); it != proxy->tree.pages.end(); ++it) {
         if (idx++ < start_idx) continue;
         out[n++] = *it;
         if (n == max_count) break;
@@ -144,7 +144,7 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
 
         uint64_t done_idx = 0;
         for (;;) {
-            in_window_chunk batch[CHUNK_BATCH];
+            chunk batch[CHUNK_BATCH];
             const uint32_t n = proxy_read_chunks(proxy, done_idx, CHUNK_BATCH, batch);
             if (n == 0) break;
 

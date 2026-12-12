@@ -12,11 +12,11 @@
  *     └ ummu_interval_t 一段连续虚拟区间 [vbase, vend)
  *          └ proxy_node_t  绑定：虚拟子窗 → mem_access_proxy_t
  *   mem_access_proxy_t  映射对象（≈ vm_object / address_space）
- *     ├ pages           窗口内页记录（in_window_chunk，按 in_window_off）
+ *     ├ pages           窗口内页记录（chunk，按 in_window_off）
  *     └ rmap            反查：谁绑定了我（proxy_node_t 反向链）
  *
  * 文件划分（按语义）：
- *   chunk.h              in_window_chunk / ummu_chunk_state_t
+ *   chunk.h              chunk / ummu_chunk_state_t
  *   fault.h              #PF upcall 契约（ummu_fault_ctx_t / noreturn handler）
  *   proxy.h              proxy_node_t（绑定）+ mem_access_proxy_t（映射对象）
  *   proxy_pool.h         proxy 全局固定槽池
@@ -25,12 +25,12 @@
  *   ummu.h（本文件）      伞头 + 架构/纪律说明
  *
  * 【不变量】(proxy 中心模型的根)
- *   稳定时刻，一张物理页只被一个 in_window_chunk 拥有；
+ *   稳定时刻，一张物理页只被一个 chunk 拥有；
  *   共享 = 多个 proxy_node_t 绑定同一个 proxy，而不是多个 chunk 指向同一 paddr。
  *   依附结论：rmap 的虚拟侧 = 遍历 proxy.rmap；无需全局 mem_map。
  *
  * 【容器选择】
- *   · pages  —— 拥有式 RBTree<in_window_chunk>：节点由树在 proxy.lock 临界区内
+ *   · pages  —— 拥有式 RBTree<chunk>：节点由树在 proxy.lock 临界区内
  *                new/delete，chunk 是**堆对象**（不是嵌在别处的 POD）。
  *                依据 Docs/LockDiscipline.md §3.4.1「受控例外」：红黑树 insert
  *                的旋转与节点分配必须原子，允许在**已关中断**的自旋锁临界区内

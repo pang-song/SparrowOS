@@ -17,6 +17,7 @@
 
 #include "memory/memory_base.h"    /* phyaddr_t */
 #include "ummu/chunk.h"
+#include "ummu/content_tree.h"
 
 struct ummu_interval_t;     /* interval.h */
 struct mem_access_proxy_t;
@@ -89,12 +90,13 @@ struct mem_access_proxy_t {
     phyaddr_t copy_pbase = 0;
     uint64_t  copy_bytes = 0;
 
-    /* 注意：RBTree 无析构函数，proxy 回收前必须显式 pages.clear()，否则节点泄漏。
-     * pages 节点在 proxy.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
-    Ktemplats::RBTree<in_window_chunk, in_window_chunk_cmp> pages;  /* 拥有式：节点堆分配 */
+    /* 页元数据容器（H1-a 从 proxy 抽出）；注意：RBTree 无析构函数，proxy 回收前
+     * 必须显式 tree.pages.clear()，否则节点泄漏。
+     * tree.pages 节点在 proxy.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
+    content_tree tree;
     proxy_rmap_list_t rmap;    /* 反查链：谁绑定了我 */
 
-    spinlock_cpp_t lock;   /* 保护 pages / rmap / window_size（util/lock.h，全局命名空间） */
+    spinlock_cpp_t lock;   /* 保护 tree.pages / rmap / window_size（util/lock.h，全局命名空间） */
 
     mem_access_proxy_t() = default;
     mem_access_proxy_t(const mem_access_proxy_t&) = delete;

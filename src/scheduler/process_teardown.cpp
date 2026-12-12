@@ -40,7 +40,7 @@ void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
 
 /* 撤掉一段 interval 对应的所有已驻留页的 PTE。
  *
- * 页的物理记录在 proxy.pages（RBTree<in_window_chunk>）里：
+ * 页的物理记录在 proxy.tree.pages（RBTree<chunk>）里：
  *   · anon proxy：chunk.real_address 是匿名物理页；
  *   · blob proxy：chunk.real_address 指向 PCB.image_pbase 的镜像页（由 loader 填）。
  * 两者都必须先撤 PTE 才能释放背衬/页表；blob 背衬本身归 PCB，destroy 不碰。
@@ -60,8 +60,8 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
         /* chunk 迭代期间不改树，持 proxy.lock 只为读取稳定的页记录。
          * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
         spinlock_interrupt_about_guard g(px->lock);
-        for (auto cit = px->pages.begin(); cit != px->pages.end(); ++cit) {
-            const in_window_chunk& c = *cit;
+        for (auto cit = px->tree.pages.begin(); cit != px->tree.pages.end(); ++cit) {
+            const chunk& c = *cit;
             if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) continue;
 
             /* binding 是 proxy 的子窗口 [proxy_off, proxy_off+bytes)；
