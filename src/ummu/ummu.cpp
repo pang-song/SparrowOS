@@ -148,6 +148,25 @@ bool host_unref(content_host_t* h)
     return true;
 }
 
+/* 回收一个已从页索引摘下的 chunk：可选释放 anon 物理页，然后 delete 记录。
+ * 返回释放的物理页数（0 或 1），供 obs 账本累加。
+ * 注意：file/blob host 的 real_address 是 image 背衬，不归本 proxy，
+ *       free_physical=false。
+ * H1.5-c2 起「chunk 记录回收」统一走本函数；H1.5-d 换 XArray 后再为树节点
+ * 引入 retire_node。 */
+uint64_t retire_chunk(chunk* c, bool free_physical)
+{
+    if (c == nullptr) return 0;
+    uint64_t freed = 0;
+    if (free_physical && c->state == UMMU_CHUNK_RESIDENT &&
+        c->real_address != 0) {
+        (void)FreePagesAllocator::free(c->real_address, 4096, /*exact=*/true);
+        freed = 1;
+    }
+    delete c;
+    return freed;
+}
+
 /* ── refcount 归零后的真正释放（内部 helper，调用前 refcount 必须已是 0）──
  *
  * 顺序（草案 §10）：逐 chunk 回收 → 删 chunk 记录 → pages.clear() → 出注册表 →
@@ -193,16 +212,10 @@ KURD_t ummu_release_proxy_impl(pure_mem_t* proxy, KURD_t& kurd)
          * image 背衬，本 proxy 不拥有）。
          * for_each 只走 RB 节点；delete chunk 不破坏迭代器（节点里存的只是
          * 指针值，迭代推进靠 RB 节点自身的 left/right/parent）。
-         * c2 会把「物理页回收 → delete chunk → clear」抽成 retire_chunk()，
-         * 本次先就地写最小 delete。 */
+         * H1.5-c2：release 统一走 retire_chunk（anon 释放物理页 + delete 记录；
+         * file 只 delete，不动背衬）。 */
         proxy->tree.pages.for_each([&](chunk& c) {
-            if (is_anon && c.state == UMMU_CHUNK_RESIDENT &&
-                c.real_address != 0) {
-                (void)FreePagesAllocator::free(c.real_address, 4096,
-                                               /*exact=*/true);
-                ++freed_pages;
-            }
-            delete &c;   /* chunk 独立分配；file host 只删记录、不动背衬 */
+            freed_pages += retire_chunk(&c, is_anon);
             return true;
         });
         /* 页索引无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
@@ -368,7 +381,10 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk* out)
                 c->map_count     = 0;
                 c->pin_count     = 0;
                 inserted = p->tree.pages.insert(c);
-                if (!inserted) delete c;
+                /* 此刻 page 尚未归 chunk 所有（c->real_address 已填，但页仍由
+                 * 下面的 !inserted 分支负责归还），故 free_physical 必须 false，
+                 * 否则 double free。 */
+                if (!inserted) (void)retire_chunk(c, /*free_physical=*/false);
             }
         }
 
@@ -1020,8 +1036,8 @@ KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd)
 /* ── 空洞清扫（草案 §7.4）──
  *
  * C = ∪ [n.host_off, n.host_off+n.bytes)，H = [0,window_size) \ C。
- * 收集落在 H 里的 chunk，从 pages 擦除：anon 释放物理页，file 只丢记录；
- * 两者都 delete 掉被摘下的 chunk 记录（H1.5-c1 独立分配）。
+ * 收集落在 H 里的 chunk，锁内从 pages 摘链，锁外交给 retire_chunk：
+ * anon 释放物理页 + delete 记录，file 只 delete 记录（背衬不归 proxy）。
  *
  * 复杂度：每批扫一遍 pages × 每条 rmap（O(|pages|·|rmap|)）后擦除至多
  * kBatch 个，直到没有新的孤儿；页数很小，接受这种简单实现（RBTree 不能
@@ -1036,35 +1052,35 @@ void ummu_proxy_sweep_holes(content_host_t* host)
     constexpr uint32_t kBatch = 32;
 
     for (;;) {
-        chunk victims[kBatch];
+        chunk* retired[kBatch];
         uint32_t n = 0;
         {
+            /* 锁内只摘链：先收集孤儿指针，再按 key 擦除。
+             * 不能边 for_each 边 erase（RB 迭代器会失效），所以先收集副本、
+             * 再逐个 erase；erase 返回被摘下的 chunk*，即锁外要 retire 的对象。 */
             spinlock_interrupt_about_guard g(host->lock);
-            host->tree->pages.for_each([&](const chunk& c) {
+            chunk* victims[kBatch];
+            uint32_t vn = 0;
+            host->tree->pages.for_each([&](chunk& c) {
                 if (proxy_rmap_covers(host, c.in_window_off)) return true;
-                victims[n++] = c;
-                return n < kBatch;
+                victims[vn++] = &c;
+                return vn < kBatch;
             });
-            if (n == 0) break;
+            if (vn == 0) break;
 
-            /* 收集完再擦：不能边遍历边 erase。
-             * H1.5-c1：erase 返回被摘下的 chunk*，由本处 delete（victims 是
-             * 值拷贝，后续物理页释放继续用 victims，不受 delete 影响）。 */
-            for (uint32_t i = 0; i < n; ++i) {
-                chunk* old = host->tree->pages.erase(victims[i].in_window_off);
-                delete old;
+            for (uint32_t i = 0; i < vn; ++i) {
+                /* victims[i] 在 erase 前有效；erase 后旧指针作废，用返回的 old。
+                 * erase 返回 null 理论上不可达（刚在锁内看到过），跳过不碰野指针。 */
+                chunk* old = host->tree->pages.erase(victims[i]->in_window_off);
+                if (old != nullptr) retired[n++] = old;
             }
         }
 
+        /* 锁外做重活：物理页 free + delete 记录，与「锁内只摘链、锁外重活」
+         * 的既有模式一致（FreePagesAllocator 不睡眠，但这里避免长临界区）。 */
         uint64_t freed = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            if (!is_anon) continue;   /* 文件 chunk：只丢记录，背衬不动 */
-            if (victims[i].state == UMMU_CHUNK_RESIDENT &&
-                victims[i].real_address != 0) {
-                (void)FreePagesAllocator::free(victims[i].real_address, 4096,
-                                               /*exact=*/true);
-                ++freed;
-            }
+            freed += retire_chunk(retired[i], is_anon);
         }
         obs_anon_free(obs_current_process(), freed);
     }

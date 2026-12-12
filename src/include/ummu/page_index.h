@@ -9,7 +9,9 @@
  * H1.5-c1：后端仍是 RBTree，但节点里存的是 **chunk***（不是 chunk 值）。
  *          chunk 记录由调用方独立 new 出来，page_index **不拥有** entry：
  *          erase 只摘指针并把 chunk* 交回调用方，clear 只清树、不 delete。
- * H1.5-d ：后端 = Ktemplats::XArray<chunk>（存 chunk*，所有权语义不变）。
+ * H1.5-c2：摘下的 chunk 统一交给 ummu.cpp 的 retire_chunk 回收（物理页 + 记录）。
+ * H1.5-d ：后端 = Ktemplats::XArray<chunk>（存 chunk*，所有权语义不变）；
+ *          届时树节点本身改由 retire_node 回收（本层仍不拥有 entry）。
  *
  * 锁：本层不自带锁；调用方必须持 content_host_t::lock。
  * 遍历：回调参数是 chunk&；返回 bool，false = 提前停止。

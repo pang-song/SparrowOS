@@ -114,8 +114,10 @@ struct pure_mem_t {
     uint64_t  copy_bytes = 0;
 
     /* 页元数据容器（H1-a 从 proxy 抽出）；H1.5-c1 起 page_index 只存 chunk*，
-     * chunk 独立 new/delete，**不归树所有**。释放顺序：遍历回收物理页 →
-     * delete chunk → pages.clear()；proxy 回收前必须显式 clear()，否则节点泄漏。
+     * chunk 独立分配，**不归树所有**。H1.5-c2 起 chunk 回收统一走
+     * ummu.cpp 的 retire_chunk（疑似 anon 物理页 free + delete 记录）；
+     * 摘链（erase/clear）后由调用方 retire，proxy 回收前必须显式 clear()，
+     * 否则树节点泄漏。H1.5-d 换 XArray 后再为树节点引入 retire_node。
      * tree.pages 节点在 host.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
     content_tree  tree;
     /* H1-b：窗口 / rmap / refcount / klass / ops / lock 全部收进内嵌 host。
