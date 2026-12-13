@@ -329,8 +329,10 @@ struct superblock_t;
 struct inode_t {
     // ⚠️ 偏移 0：宿主纪律（ummu/host.h）。所有「页背衬宿主」必须把
     // content_host_t 放在首成员，ops 回调才能回投到具体类型。
-    content_host_t        host;        // [冻] klass = INODE
-    content_tree*         tree;        // [冻] 文件页真相；目录型以及特殊设备文件 inode 恒空
+    content_host_t        host;        // [冻] klass = INODE；偏移 0
+    content_tree          tree;        // [冻] 文件页真相；**内联**（宿主自己持有，
+                                       //       见 ummu/content_tree.h 所有权注释）；
+                                       //       目录型以及特殊设备文件 inode 恒空
 
     uint64_t              i_ino;       // [冻] 与 sb 组成身份键
     superblock_t*         i_sb;        // [冻]
