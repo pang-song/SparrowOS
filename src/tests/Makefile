@@ -132,6 +132,7 @@ clean:
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
+	rm -f vfs_host_test vfs_host_test.o ../vfs/object.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -280,6 +281,20 @@ run_abi_layout: abi_layout_test
 	./abi_layout_test
 
 .PHONY: run_abi_layout
+
+# ────────────────────────────────────────────────────────────────
+# vfs_host_test — VFS 对象骨架（M1-1）宿主验收
+#   被测：../vfs/object.cpp + ../include/vfs/*.h —— 与 kernel.elf 同一份源。
+#   覆盖：inode 宿主偏移 / inode 销毁条件 / dentry 名字+父引用 / file 引用。
+#   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dentry d_lock 要用）。
+# ────────────────────────────────────────────────────────────────
+vfs_host_test: vfs_host_test.cpp ../vfs/object.cpp ../include/vfs/vfs.h ../utils/lock.o
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -o $@ $^
+
+run_vfs_host: vfs_host_test
+	./vfs_host_test
+
+.PHONY: run_vfs_host
 
 # ────────────────────────────────────────────────────────────────
 # ns_timer_test — 微观事件计时器（三端共用头 ../include/util/ns_timer.h）

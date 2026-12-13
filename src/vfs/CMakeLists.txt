@@ -4,6 +4,7 @@
 # 一条命令 + help 文本；子命令在 M2 才实现）。VFS core 对象与 tmpfs 后端
 # 分别在 M1 / M2 追加进本模块。
 set(Vfs_SOURCE
+    ${CMAKE_CURRENT_SOURCE_DIR}/object.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/tmpfs_test.cpp
 )
 

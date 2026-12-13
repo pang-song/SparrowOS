@@ -1,0 +1,21 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * vfs/vfs.h — VFS 公共头（umbrella）
+ *
+ * 包含顺序即依赖顺序（由底向上，无循环）：
+ *   vfs_types（前向声明 / 常量 / ops 签名）
+ *     → dentry（仅依赖 types）
+ *     → inode（依赖 types + dentry 的 alias hooks + ummu host/tree）
+ *     → superblock（依赖 types + dentry + inode）
+ *     → file（依赖 types + inode）
+ *
+ * M1-1 只交付对象存储与引用计数；dcache 哈希表、inode_hash、view/mount、
+ * 路径解析、tmpfs 后端在 M1-2 / M1-3 / M2 追加。
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include "vfs/vfs_types.h"
+#include "vfs/dentry.h"
+#include "vfs/inode.h"
+#include "vfs/superblock.h"
+#include "vfs/file.h"

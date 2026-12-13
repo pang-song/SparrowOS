@@ -1,0 +1,111 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * vfs/vfs_types.h — VFS 公共前向声明 / 常量 / 后端能力表签名（0.2.0）
+ *
+ * 位置：本文件是 VFS 头文件的**最底层**，只放
+ *   1) 结构体前向声明（让 dentry/inode/superblock/file 之间不互相 include）；
+ *   2) 状态位与宿主 klass 常量；
+ *   3) super_ops / inode_ops / file_ops 三个后端能力表的**签名**。
+ *
+ * 能力表这里只有声明，没有实现：0.2.0 的 M1 只交付对象存储与引用计数，
+ * 具体后端（tmpfs）在 M2 填函数体。字段为 nullptr = 该操作不支持，
+ * VFS 统一翻成 -EOPNOTSUPP（不额外加 capability bits）。
+ *
+ * 契约来源：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md
+ *   §3.2（superblock）/ §3.3（inode）/ §3.5（dentry）/ §3.6（file）/ §3.8（ops）
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include <stdint.h>
+#include <stddef.h>
+
+struct superblock_t;
+struct inode_t;
+struct dentry_t;
+struct file_t;
+
+struct kstat;
+struct kstatfs;
+struct tmpfs_sb_info;
+
+/* ── inode 状态位（i_flags）── */
+static constexpr uint32_t I_NEW     = 1u << 0;   /* 刚分配、尚未完整初始化/入哈希 */
+static constexpr uint32_t I_ORPHAN  = 1u << 1;   /* nlink==0 但仍有引用（已 unlink） */
+static constexpr uint32_t I_FREEING = 1u << 2;   /* 正在销毁，防止重复进入 */
+
+/* ── dentry 状态位（d_flags）── */
+static constexpr uint32_t DCACHE_NEW      = 1u << 0;   /* 刚 d_alloc，未入哈希/父链 */
+static constexpr uint32_t DCACHE_NEGATIVE = 1u << 1;   /* 负项：d_inode == nullptr */
+
+/* ── content_host_t::klass（ummu/host.h）──
+ * inode 作为页宿主时的 klass 取值。0.2.0 **不 publish** inode 树：不挂全局
+ * 存活链，避免 host_as_pure_mem() 的既有调用点把 inode 当 pure_mem_t。
+ * 0.2.2 加 klass 分派 + 发布，同一跳补所有 cast 点。 */
+static constexpr uint8_t VFS_HOST_KLASS_INODE = 1;
+
+/* ── 名字哈希 ──
+ * dcache 桶选择用 VFS 自己的 FNV-1a（不得复用 RavenFS 盘上 XXH64；
+ * 哈希只用于选桶，正确性靠名字长度 + memcmp）。实现落在 M1-2 的 dcache，
+ * 本包不提供该函数。 */
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 后端能力表（非虚函数；禁 RTTI）
+ *
+ * 参数约定（§3.8）：dir 一律是**父目录 inode**；candidate/new_dentry 是本次
+ * 解析/创建的名字载体，由 VFS 分配并持有，后端只读其 d_name，不拥有、不链接、
+ * 不释放 dentry。目标 inode 的所有权经 out_inode 转交 VFS。
+ * ════════════════════════════════════════════════════════════════════════ */
+struct super_ops {
+    inode_t* (*alloc_inode)(superblock_t* sb);   /* 后端决定真实尺寸 */
+    void     (*destroy_inode)(inode_t* ino);     /* 先析构，再释放存储 */
+    int      (*statfs)(superblock_t* sb, struct kstatfs* out); /* 只读汇总 */
+};
+
+struct inode_ops {
+    /* ── lookup ──
+     * candidate：VFS 私有候选 dentry（已填 parent/name/sb，d_inode=null，
+     *            未入哈希/父链/LRU）。后端只读 name。
+     * out_inode：命中 → 目标 inode（带一个引用，所有权转交 VFS）；
+     *            未命中 → nullptr（负项）；出错 → 返回 -errno 且不写 *out_inode。 */
+    int (*lookup)(inode_t* dir, dentry_t* candidate, inode_t** out_inode);
+
+    /* ── 创建族 ──
+     * new_dentry 可能是前一次 lookup 留下的 NEGATIVE，也可能是 NEW；
+     * 后端只读 name；成功时 *out_inode = 新 inode（带引用）。 */
+    int (*create)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+                  inode_t** out_inode);
+    int (*mkdir)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+                 inode_t** out_inode);
+    int (*mknod)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+                 uint32_t rdev, inode_t** out_inode);
+    int (*symlink)(inode_t* dir, dentry_t* new_dentry, const char* target,
+                   inode_t** out_inode);
+
+    /* ── 删除 / 改名 ──
+     * 传入已解析的正项 dentry；后端只改目录真相，不改 dentry；
+     * 成功后 VFS 自己做 d_drop / d_move。 */
+    int (*unlink)(inode_t* dir, dentry_t* dentry);
+    int (*rmdir)(inode_t* dir, dentry_t* dentry);
+    int (*rename)(inode_t* old_dir, dentry_t* old_dentry,
+                  inode_t* new_dir, dentry_t* new_dentry, uint32_t flags);
+
+    /* ── 硬链接 ──
+     * old_dentry 正项，new_dentry 负项；后端插目录条目 + nlink++，
+     * VFS 用 old_dentry->d_inode 实例化 new_dentry（不返回新 inode）。 */
+    int (*link)(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry);
+
+    /* ── 其余 ── */
+    int (*readlink)(dentry_t* dentry, char* buf, uint32_t bufsiz);
+    int (*truncate)(inode_t* ino, uint64_t new_size);
+    int (*fallocate)(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
+    int (*getdents)(inode_t* dir, file_t* file, void* kbuf, uint32_t cap);
+    int (*stat)(inode_t* ino, struct kstat* out);
+};
+
+struct file_ops {
+    /* kbuf 是内核 staging 块；fops 不碰用户指针，不推进 f_pos。 */
+    int64_t (*read)(file_t* file, void* kbuf, uint64_t len);
+    int64_t (*write)(file_t* file, const void* kbuf, uint64_t len);
+    int64_t (*lseek)(file_t* file, int64_t off, int whence);
+    int     (*fsync)(file_t* file);
+};
