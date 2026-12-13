@@ -25,6 +25,14 @@ inline constexpr uint64_t UABI_SYS_WRITE  = SPARROW_RAX_WRITE;
 inline constexpr uint64_t UABI_SYS_EXIT   = SPARROW_RAX_EXIT;
 inline constexpr uint64_t UABI_SYS_EXIT_GROUP = SPARROW_RAX_EXIT_GROUP;
 
+/* 0.2.0.1 VFS 六个最小调用（全部 class 1 SHADOW；契约见
+ * Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3）。 */
+inline constexpr uint64_t UABI_SYS_READ   = SPARROW_RAX_READ;
+inline constexpr uint64_t UABI_SYS_CLOSE  = SPARROW_RAX_CLOSE;
+inline constexpr uint64_t UABI_SYS_FSTAT  = SPARROW_RAX_FSTAT;
+inline constexpr uint64_t UABI_SYS_LSEEK  = SPARROW_RAX_LSEEK;
+inline constexpr uint64_t UABI_SYS_OPENAT = SPARROW_RAX_OPENAT;
+
 inline constexpr uint64_t UABI_PROT_NONE  = USER_PROT_NONE;
 inline constexpr uint64_t UABI_PROT_READ  = USER_PROT_READ;
 inline constexpr uint64_t UABI_PROT_WRITE = USER_PROT_WRITE;
@@ -76,5 +84,18 @@ long user_write(int fd, const void* buf, unsigned long n);
 
 /* 永不返回：exit_group(231)，单进程模型下与 user_exit 同义（复用 do_exit）。 */
 [[noreturn]] void user_exit_group(int status);
+
+/* ── 0.2.0.1 VFS shim（全部成功非负、失败 -errno）─────────────────
+ * openat：dirfd 只认 AT_FDCWD（=-100）；path 必须是绝对路径（内核无 cwd）；
+ *         成功返回 fd>=3，失败 -errno。mode 只在 O_CREAT 时有意义。
+ * read  ：fd>=3 走 VFS；fd 0/1/2（无 stdin）→ -EBADF。
+ * write ：fd 1/2 仍走 console 环（见上面的 user_write）；fd>=3 走 VFS。
+ * close / lseek / fstat：fd>=3 有效；fstat 结构体是 sparrow_stat
+ *         （来自 abi/usercall_abi.h，144 B 冻结布局）。 */
+long user_openat(int dirfd, const char* path, unsigned long flags, unsigned long mode);
+long user_read(int fd, void* buf, unsigned long n);
+long user_close(int fd);
+long user_lseek(int fd, long off, int whence);
+long user_fstat(int fd, struct sparrow_stat* st);
 
 }  /* extern "C" */

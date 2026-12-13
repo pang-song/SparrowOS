@@ -199,3 +199,12 @@ ul01_app(upc_futex apps/upc_futex/main.cpp)
 # 供 LpVice / KVM 的 ms 级表演；TCG 默认档仍是 upc_futex（100/150/3000）。
 ul01_app(upc_futex_ms apps/upc_futex/main.cpp)
 target_compile_definitions(ul_0_1_upc_futex_ms PRIVATE PC_PROFILE_MS)
+
+# 0.2.0.1 VFS 用户态闭环（Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §5）：
+#   uvfs       —— 程序 A：openat("/u.txt", O_CREAT|O_RDWR|O_TRUNC) → 写 hello
+#                 → lseek → read 回 → fstat size=5 → close → UVFS_OK；
+#   uvfs_check —— 程序 B：**另一个进程**只读 openat("/u.txt") → read 5 字节
+#                 → fstat size=5 → close → UVFS_PERSIST_OK。
+# 内核六个 syscall 未落地时 openat 返回 -ENOSYS，程序按 exit(3) 收场；构建不受影响。
+ul01_app(uvfs apps/uvfs/main.cpp)
+ul01_app(uvfs_check apps/uvfs_check/main.cpp)

@@ -163,6 +163,43 @@ extern "C" [[noreturn]] void user_exit_group(int status)
 }
 
 /* ------------------------------------------------------------------ */
+/* 2b. VFS shim（0.2.0.1，class 1 SHADOW，第六参恒 0）                  */
+/* ------------------------------------------------------------------ */
+
+/* openat(257)：rdi=dirfd rsi=path rdx=flags rcx=mode。
+ * dirfd 按有符号 int 收（AT_FDCWD = -100），送内核前转 (u64)(long)，
+ * 保持位型而不是把负数变成巨大的无符号值差一。 */
+extern "C" long user_openat(int dirfd, const char* path,
+                            unsigned long flags, unsigned long mode)
+{
+    return syscall6(UABI_SYS_OPENAT, (u64)(long)dirfd, (u64)path,
+                    (u64)flags, (u64)mode, 0, 0);
+}
+
+extern "C" long user_read(int fd, void* buf, unsigned long n)
+{
+    return syscall6(UABI_SYS_READ, (u64)(long)fd, (u64)buf, (u64)n, 0, 0, 0);
+}
+
+extern "C" long user_close(int fd)
+{
+    return syscall6(UABI_SYS_CLOSE, (u64)(long)fd, 0, 0, 0, 0, 0);
+}
+
+/* lseek(8)：rdi=fd rsi=off(int64 有符号) rdx=whence。 */
+extern "C" long user_lseek(int fd, long off, int whence)
+{
+    return syscall6(UABI_SYS_LSEEK, (u64)(long)fd, (u64)off,
+                    (u64)(long)whence, 0, 0, 0);
+}
+
+/* fstat(5)：rdi=fd rsi=用户 sparrow_stat*。内核按 144 B 契约布局拷出。 */
+extern "C" long user_fstat(int fd, struct sparrow_stat* st)
+{
+    return syscall6(UABI_SYS_FSTAT, (u64)(long)fd, (u64)st, 0, 0, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
 /* ------------------------------------------------------------------ */
 extern "C" void (*__init_array_start[])();

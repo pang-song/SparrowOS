@@ -1,0 +1,17 @@
+# vfs_smoke.txt —— 0.2.0.1 VFS 用户态闭环（TCG/KVM 可跑）
+#
+# 被测程序（userland/0.1/apps/uvfs 与 uvfs_check）：
+#   · 程序 A /tests/uvfs：openat("/u.txt", O_CREAT|O_RDWR|O_TRUNC) → 写 hello
+#     → lseek(0, SEEK_SET) → read 回 hello → fstat st_size=5 → close
+#     → 打印 UVFS_OK 并 exit(0)；
+#   · 程序 B /tests/uvfs_check：**另起进程**只读 openat("/u.txt") → read 5 字节
+#     → fstat st_size=5 → close → 打印 UVFS_PERSIST_OK 并 exit(0)。
+#
+# 判绿：串口出现 UVFS_OK + UVFS_PERSIST_OK，两次 uexec 的进程 exit 都是 0，
+#       无 PANIC；TCG 侧 RESULT=KSHELL + REASON=MATCH。
+#       核心证据是 B 能读到 A 留下的字节——kshell_view 的根跨进程存活。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释；
+# 不支持变量/分支/引号/续行/行尾注释。
+uexec /tests/uvfs 200000
+uexec /tests/uvfs_check 200000

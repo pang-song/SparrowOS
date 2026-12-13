@@ -391,6 +391,18 @@
     {
       "dest_path": "/scripts/m3_kemalloc_2x.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/m3_kemalloc_2x.txt"
+    },
+    {
+      "dest_path": "/tests/uvfs",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs"
+    },
+    {
+      "dest_path": "/tests/uvfs_check",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_check"
+    },
+    {
+      "dest_path": "/scripts/vfs_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_smoke.txt"
     }
   ]
 }
