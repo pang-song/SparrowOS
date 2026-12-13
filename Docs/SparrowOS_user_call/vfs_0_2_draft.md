@@ -105,7 +105,10 @@ initramfs」，把 swap 拆成「原盘块设备换出」与「文件系统上 s
   正是 dcache 失效语义的试金石，越晚做越贵。
 - 信号投递；
 - 日志型文件系统事务（RavenFS 自身有审计/fsck，VFS 不另造日志）；
-- TPM 密封文件系统（`tpmfs` 已确认为 tmpfs，非 TPM）。
+- TPM 密封文件系统（`tpmfs` 已确认为 tmpfs，非 TPM）；
+- **xattr 整族砍掉（2026-12-13 拍板）**：`setxattr/getxattr/listxattr/removexattr` 不在 0.2
+  范围，调用一律 `-ENOSYS`；契约矩阵不设 xattr 行，后端也不预留字段。将来要加按 UABI
+  新调用追加，不复用编号。
 
 ### 1.3 协作风格：长期硬仗，不赶进度
 
@@ -193,13 +196,18 @@ tmpfs 需要什么、RavenFS 的 256B packed inode / extent / dentry 树需要�
 
 | 操作 | 走谁 | 例子 |
 |---|---|---|
-| `read/write/lseek/fsync/mmap` | `file->f_op` | 普通文件、设备、/proc |
+| `read/write/lseek/fsync/mmap/fallocate` | `file->f_op` | 普通文件、设备、/proc |
+| `statfs` | `superblock->s_op` | 各后端（只读汇总） |
 | `lookup/create/truncate/stat/getdents` | `inode->i_op` | RavenFS、tmpfs |
 | `unlink/rmdir/rename/link/symlink/readlink/mkdir/mknod` | `inode->i_op` | RavenFS、tmpfs（0.2.0 必选） |
 | 路径解析（含 `.`/`..`/符号链接） | VFS 核心 + dcache | 绝对/相对路径 |
 
 **设备与 /proc 只实现 fops，不实现页缓存**：`read/write` 在 syscall 层不分支，
 由 `f_op` 决定「拷贝用户缓冲」还是「抓页」。
+
+**`O_TMPFILE` 走 `i_op->create` 的匿名变体**：分配 inode 但**不建 dentry**；未链接 inode
+在最后一个 fd 关闭时销毁（`linkat(AT_EMPTY_PATH)` 可把它挂进目录，0.2 是否支持见 §14）。
+匿名 inode 必须有独立的「未链接」生命周期，不能靠 dcache 负项冒充。
 
 ### 3.3 路径解析（0.2.0 完整面：dcache + `.`/`..` + 符号链接）
 
@@ -241,6 +249,9 @@ VFS 存在的意义是**多样性**；而保证多样性的唯一工程手段，
 | `write` | extent 分配 + 页缓存脏页 | 内存页 | null/zero 丢弃；console 接输出环 | 只读（`-EACCES`/`-EROFS`） |
 | `mmap` | file-backed，经页缓存 | file-backed，经页缓存 | 0.2 先 `-ENODEV`（待拍板） | `-ENODEV` |
 | `truncate` | 释放 extent / 洞 | 释放页 | `-EINVAL` | `-EINVAL` |
+| `fallocate` | extent 预分配 / 打洞 | 预留页或 no-op 返回 0 | `-EOPNOTSUPP` | `-EOPNOTSUPP` |
+| `O_TMPFILE` | 匿名 inode（不建 dentry） | 内存匿名 inode | `-EOPNOTSUPP` | `-EOPNOTSUPP` |
+| `statfs` | SB 计数（块 / 可用 / inode） | 内存计数 | 固定表 | 生成 |
 | `fsync` | 元数据 + 数据落盘 | 无操作返回 0（或 `-EINVAL`） | 无操作 | 无操作 |
 | `stat` | 256B packed inode | 内存 inode | 固定 mode | 生成字段 |
 | `getdents64` | 目录树遍历 | 内存 dentry | 固定表 | 固定表 |
@@ -678,7 +689,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 
 | 切片 | 内容 | 前置 | 判绿 |
 |---|---|---|---|
-| **0.2.0** | VFS core + **tmpfs 完全体**（零载荷）+ **全局 dcache** + fd→handle→object + `process::out[2]` 泛化 fd 表；syscall 面：`openat/read/write/close/lseek/fstat/mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/chdir/getcwd/truncate`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；目录建/删/移/链全语义；rename 跨目录 + dcache 失效正确；符号链接解析与环检测；fd 复用无泄漏；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
+| **0.2.0** | VFS core + **tmpfs 完全体**（零载荷）+ **全局 dcache** + fd→handle→object + `process::out[2]` 泛化 fd 表；syscall 面：`openat（含 O_TMPFILE）/read/write/close/lseek/fstat/mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/chdir/getcwd/truncate/fallocate/statfs`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；目录建/删/移/链全语义；rename 跨目录 + dcache 失效正确；符号链接解析与环检测；`O_TMPFILE` 匿名 inode 生命周期正确；`fallocate` 预留/打洞语义；`statfs` 计数与后端一致；fd 复用无泄漏；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
 | **0.2.1** | tmpfs 溶解 initramfs 为根；运行期查表走 VFS | 0.2.0 | kshell 经 VFS 读 `/tests`、`/scripts`；运行期 `initramfs_lookup` 只剩 boot/init 消费者 |
 | **0.2.2** | 对象页模型 + rmap + tmpfs file-backed `mmap` + `msync` | 0.2.1 | mmap 与 read 同数据；多映射 unmap 正确；单地址空间 rmap 验证 |
 | **0.2.2.5** | **块设备 inode + bdev address_space（`fault/dirty/sync/evict/msync/fsync`）+ 读写 `mmap` + 移植 audit 探针；只建机制，脏页仅在 msync/close 回写、不主动驱逐** | 0.2.2 | audit 在好盘上 `pass`、变异盘上命中 BAD，且与 host audit 报告逐项一致；页框按 audit 实际触页懒加载（非整盘）；`mmap` 写 → `msync` → 重读一致 |
@@ -732,9 +743,17 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 ## 12. ABI 面
 
 调用清单与 class 归属见 `uabi_versioning_draft.md` §5.2 / §10（建议，待拍板）。
-本文件只补四条实现约束：
+本文件只补实现约束：
 
 - `fsync/msync`、bdev 脏页写回会等块 I/O → **class 2 BLOCK**（可睡眠），不能进 SHADOW 影子栈；
+- **0.2.0 新增调用（2026-12-13 拍板）**：`fallocate` / `statfs` / `O_TMPFILE` 必选；
+  `mkdir/rmdir/unlink/rename/link/symlink/truncate/mknod/fallocate` 会改元数据、在 RavenFS
+  上可能等块 I/O → **建议 class 2 BLOCK**；`readlink/getdents64/chdir/getcwd/statfs` 只在
+  内存面 → SHADOW（最终归属由 `uabi` §5.2 拍板）；
+- **`O_TMPFILE` 与 `openat` 的 class 冲突**：`openat` 现为 SHADOW，而 `O_TMPFILE` 要分配
+  inode、必要时落盘；**同一 nr 只能有一个 class**。取舍见 §14 待拍板（候选：`openat` 整体升
+  BLOCK；或 `O_TMPFILE` 先只在 tmpfs 支持、分配走预留池）；
+- **xattr 整族不在 0.2**：`-ENOSYS`，不占 UABI 编号，后端不预留字段；
 - 设备与 /proc 的 `read/write` 与普通文件**同一 syscall 面**，由 fops 分派；
 - syscall 边界保持 Linux 形态（flag/errno/短读写/`struct stat` 布局），内核内部自造；
 - 块设备 inode 的读写 `mmap` 走与普通文件**同一套 fault/回写路径**（只是背衬换成 kblk），
@@ -769,6 +788,8 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 | R19 | dcache 与后端真相脱钩：`rename/unlink` 后缓存未失效 → 读到陈旧对象 / 幽灵路径 | 失效与后端变更同事务；正项/负项迁移、跨目录 rename、`link` 后双路径解析各有专项测试；出现第二条查找路径即停 |
 | R20 | 为「先跑起来」把 `rename/link/dcache` 降级成 TODO | 0.2.0 验收清单硬性包含它们；缺一项不判绿；不许用切片表外挂「后续补」（§1.3 第 4 条） |
 | R21 | tmpfs「完全体」被做成缩水版（只实现 VFS 顺手的那几行） | 以 §4 矩阵反向要求：tmpfs 每个操作都要能被 RavenFS 对应项反证；缺格标「待观察」不许进契约 |
+| R22 | `O_TMPFILE` 借 `openat` 的 SHADOW class 偷做分配/落盘，破坏「SHADOW 不睡眠」 | 拍板前不许实现；落地时按 §14 二选一，且 class 改动按 UABI 破坏性变更流程走 |
+| R23 | 「顺便加个 xattr」把砍掉的范围又拖回来 | 0.2 一律 `-ENOSYS`；出现 xattr 字段/调用即视为范围溢出，先回草案 |
 
 ---
 
@@ -795,6 +816,8 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
   symlink/readlink` 与**全局 dcache** 均为 0.2.0 必选，不后置、不降级为 TODO。
 - **协作纪律入文（2026-12-13）**：0.2 是长期硬仗，不赶进度；每个数据结构/算法先 draft 后
   代码，允许单切片多轮交互，完成判据是「理顺 + 测试绿 + 冷却」而非时间（§1.3）。
+- **tmpfs「完全体」边界（2026-12-13）**：`fallocate` / `statfs` / `O_TMPFILE` 算 **0.2.0
+  必选**；`xattr` 整族**砍掉、不在 0.2**（`-ENOSYS`，不占编号、不留字段）。
 
 **仍待拍板**
 
@@ -820,9 +843,11 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
     粗粒度），还是别的粒度？`FAULTING / SWAP_IN / SWAPOUT` 的等待者都睡这里。
 15. **`chunk.flags` / 新 state 落地**：按 §10.4 草案改 `src/include/ummu/chunk.h` +
     `content_tree.h`（加 wait 字段），还是先在 draft 冻结一轮？
-16. **tmpfs「完全体」的边界**：本轮按 `mkdir/rmdir/unlink/rename/link/symlink/readlink/
-    getdents64/chdir/getcwd/truncate/mknod` 定义；`xattr` / `fallocate` / `statfs` /
-    `O_TMPFILE` 是否也算 0.2.0 必选？拍板前不自行扩大（§1.3 第 7 条）。
+16. **`O_TMPFILE` 的 class 归属**：`openat` 现为 SHADOW，而 `O_TMPFILE` 要分配 inode、
+    必要时落盘。是让 `openat` 整体升 BLOCK（UABI 破坏性变更），还是 `O_TMPFILE` 先只在
+    tmpfs 支持、分配走预留池？拍板前不实现（§13 R22）。
+17. **`linkat(AT_EMPTY_PATH)`**：是否允许把 `O_TMPFILE` 的匿名 inode 挂进目录？还是 0.2
+    只支持「最后一个 fd 关闭即销毁」？
 
 ---
 
