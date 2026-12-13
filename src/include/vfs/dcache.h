@@ -77,3 +77,21 @@ void dput(dentry_t* d);
 /* 摘掉本 sb 全部 dentry（先收集再摘，锁外 free），返回实际摘掉条数。
  * 要求此时无活动引用（d_count == 0）；有引用的跳过并继续。 */
 int dcache_drain_sb(superblock_t* sb);
+
+/* ── rename 的缓存迁移（M4-3）──
+ * 把**已入哈希的正项** dentry 迁到新父 / 新名字：摘旧桶 → 摘 LRU / 旧父
+ * d_subdirs → 换 name/parent → 重算 `(d_sb, 新父 ino, 新名)` 哈希 → 重插桶
+ * 与新父 d_subdirs。`nr_entries` 先减后加，保持不变。
+ *
+ * 前置：d 已入哈希、`d->d_parent != nullptr`、`new_parent->d_inode != nullptr`；
+ * dcache 已初始化。不满足 → -EINVAL（仍不改任何链）。
+ *
+ * `new_name` 必须是调用者 `new char[len+1]` 分配、NUL 结尾；**成功时本函数
+ * 接管所有权**（成为 d->d_name，旧名字在锁外 delete[]）。失败时不接管、
+ * 不释放——调用者自行 `delete[]`。
+ *
+ * 锁序：只在 `g_dcache.lock` 内改桶 / LRU / 父链 / d_hash / d_parent / d_name；
+ * 不嵌套 `d_lock`。旧父 → 新父的引用转移：进锁前 `vfs_dentry_get(new_parent)`，
+ * 出锁后 `dput(old_parent)`（同父也成对，净变化为 0）。
+ * 不分配、不释放 dentry / inode。 */
+int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len);

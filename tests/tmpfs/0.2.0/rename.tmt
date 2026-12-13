@@ -1,0 +1,134 @@
+# rename.tmt — 0.2.0 rename 语义（M4-3）
+#
+# 语法同 basic.tmt / tmpfs_test_cmd_draft.md §6.4：
+#   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
+#   · `-> name` 捕获本行 marker 主值（open→fd，readhex→hex 字节）；
+#   · `expect <var> == <value>` / `hex:` 前缀按十六进制字节串比；
+#   · `expect_err <n>` / `expect_leak_zero` 作用于**下一行**命令；
+#   · errno 用正数 Linux 编号：2=ENOENT、16=EBUSY、17=EEXIST、18=EXDEV、
+#     20=ENOTDIR、21=EISDIR、22=EINVAL、39=ENOTEMPTY、95=EOPNOTSUPP。
+#
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 1024 256
+
+# ── 1. 同目录改名：数据与 inode 保留，旧名 -ENOENT，新名读回一致 ──
+open /a 0x242 0644 -> f
+writehex $f 68656c6c6f
+close $f
+rename /a /b
+expect_err 2 open /a 0
+open /b 0 -> g
+readhex $g 5 -> d1
+expect d1 == 68656c6c6f
+fstat $g
+close $g
+
+# ── 2. 跨目录移动：文件与目录（目录两侧父 nlink 由 host 单测逐值核对）──
+mkdir /d1 0755
+mkdir /d2 0755
+open /d1/f 0x242 0644 -> mf
+writehex $mf 6d6f766564
+close $mf
+rename /d1/f /d2/f
+expect_err 2 open /d1/f 0
+open /d2/f 0 -> mg
+readhex $mg 5 -> d2
+expect d2 == 6d6f766564
+fstat $mg
+close $mg
+mkdir /d1/sub 0755
+rename /d1/sub /d2/sub
+expect_err 17 mkdir /d2/sub 0755
+
+# ── 3. 替换文件：旧 fd 仍读旧内容（nlink=0 / I_ORPHAN），新名读到源内容 ──
+open /d2/src 0x242 0644 -> s
+writehex $s 737263
+close $s
+open /d2/dst 0x242 0644 -> old
+writehex $old 647374
+rename /d2/src /d2/dst
+fstat $old
+lseek $old 0 0
+readhex $old 3 -> olddata
+expect olddata == 647374
+open /d2/dst 0 -> new
+readhex $new 3 -> newdata
+expect newdata == 737263
+close $old
+close $new
+
+# ── 4. flags / 名字错误：NOREPLACE(17) / EXCHANGE(95) / 源不存在(2) / "."(22) ──
+open /d2/nr 0x242 0644 -> nr
+close $nr
+open /d2/ex 0x242 0644 -> ex
+close $ex
+expect_err 17 rename /d2/nr /d2/ex 1
+expect_err 95 rename /d2/nr /d2/ex 2
+expect_err 2 rename /nope /d2/z 0
+expect_err 22 rename /d1/. /d2/z 0
+expect_err 22 rename /d2/nr /d2/.. 0
+
+# ── 5. 后代检查：rename /d /d/sub → -EINVAL；同路径 rename 成功 ──
+mkdir /d 0755
+mkdir /d/sub 0755
+expect_err 22 rename /d /d/sub 0
+rename /d /d
+
+# ── 6. 跨 sb：根 → 子挂载、子挂载 → 根都 -EXDEV(18) ──
+mkdir /m 0755
+mount /m 64 16
+open /x 0x242 0644 -> x
+close $x
+expect_err 18 rename /x /m/x 0
+open /m/x 0x242 0644 -> mx
+close $mx
+expect_err 18 rename /m/x /x 0
+unlink /m/x
+umount /m
+rmdir /m
+
+# ── 7. 挂载点保护：rename /xdir /mp → -EBUSY(16)；umount 后可改名 ──
+mkdir /mp 0755
+mount /mp 64 16
+mkdir /xdir 0755
+expect_err 16 rename /xdir /mp 0
+umount /mp
+rename /xdir /mp
+rmdir /mp
+
+# ── 8. 类型错配：文件→目录(21)、目录→文件(20)、目录→非空目录(39) ──
+open /file 0x242 0644 -> file
+close $file
+mkdir /dir 0755
+mkdir /nonempty 0755
+open /nonempty/f 0x242 0644 -> nf
+close $nf
+expect_err 21 rename /file /dir 0
+expect_err 20 rename /dir /file 0
+mkdir /src 0755
+expect_err 39 rename /src /nonempty 0
+
+# ── 9. 清理所有名字，reset 后 leakcheck 必须回到基线 ──
+unlink /b
+unlink /d2/f
+unlink /d2/dst
+unlink /d2/nr
+unlink /d2/ex
+rmdir /d2/sub
+rmdir /d2
+rmdir /d1
+rmdir /d/sub
+rmdir /d
+unlink /x
+unlink /file
+rmdir /dir
+unlink /nonempty/f
+rmdir /nonempty
+rmdir /src
+
+leakcheck
+reset
+expect_leak_zero
+leakcheck

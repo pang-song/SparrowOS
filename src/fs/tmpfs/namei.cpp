@@ -237,3 +237,177 @@ int tmpfs_rmdir(inode_t* dir, dentry_t* dentry)
     vfs_inode_put(target);
     return 0;
 }
+
+/* ════════════════════════════════ rename ═════════════════════════════ */
+
+/* 目标目录必须是空的（替换空目录才允许）。只认真相 nr_entries。 */
+static bool tmpfs_dir_is_empty(inode_t* dir)
+{
+    return tmpfs_i(dir)->u.dir.nr_entries == 0;
+}
+
+/* 删掉目标条目并维护目标 inode 的 nlink / orphan（文件与目录两种口径）。 */
+namespace {
+
+void tmpfs_drop_replaced(inode_t* target)
+{
+    if (!target) return;
+
+    if (SPARROW_S_ISDIR(target->i_mode)) {
+        /* 目录替换：目标目录失去唯一名字；它原本是 new_dir 的子目录，
+         * 父 nlink 由调用方扣减（这里只改目标自身）。 */
+        spinlock_interrupt_about_guard g(target->i_lock);
+        target->i_nlink = 0;
+        target->i_flags |= I_ORPHAN;
+    } else {
+        spinlock_interrupt_about_guard g(target->i_lock);
+        if (target->i_nlink > 0) --target->i_nlink;
+        if (target->i_nlink == 0) target->i_flags |= I_ORPHAN;
+    }
+}
+
+void tmpfs_dir_child_dropped(inode_t* dir)
+{
+    spinlock_interrupt_about_guard g(dir->i_lock);
+    if (dir->i_nlink > 0) --dir->i_nlink;
+}
+
+void tmpfs_reparent_dir(inode_t* old_dir, inode_t* new_dir)
+{
+    {
+        spinlock_interrupt_about_guard g(old_dir->i_lock);
+        if (old_dir->i_nlink > 0) --old_dir->i_nlink;
+    }
+    {
+        spinlock_interrupt_about_guard g(new_dir->i_lock);
+        ++new_dir->i_nlink;
+    }
+}
+
+} // namespace
+
+int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
+                 inode_t* new_dir, dentry_t* new_dentry, uint32_t flags)
+{
+    if (!old_dir || !old_dentry || !new_dir || !new_dentry) {
+        return -static_cast<int>(EINVAL_V);
+    }
+    if (!tmpfs_is_dir(old_dir) || !tmpfs_is_dir(new_dir)) {
+        return -static_cast<int>(ENOTDIR_V);
+    }
+    (void)flags;   /* flags 由 VFS 语义层解释；后端只做目录真相迁移。 */
+
+    const char*    old_name = old_dentry->d_name;
+    const uint16_t old_len  = old_dentry->d_name_len;
+    const char*    new_name = new_dentry->d_name;
+    const uint16_t new_len  = new_dentry->d_name_len;
+
+    int ret = tmpfs_name_check(old_dir, old_name, old_len);
+    if (ret != 0) return ret;
+    ret = tmpfs_name_check(new_dir, new_name, new_len);
+    if (ret != 0) return ret;
+
+    tmpfs_dirent_t* src = tmpfs_dir_find(old_dir, old_name, old_len);
+    if (!src || !src->target) return -static_cast<int>(ENOENT_V);
+    inode_t* moving = src->target;
+
+    tmpfs_dirent_t* dst = tmpfs_dir_find(new_dir, new_name, new_len);
+    if (dst == src) return 0;   /* 同目录同名：无副作用 */
+
+    const bool moving_is_dir = SPARROW_S_ISDIR(moving->i_mode);
+
+    /* 两个名字指向同一 inode（硬链接）：rename 成功但不产生任何变化。
+     * 目录不会有硬链接，故只对非目录这样处理。 */
+    if (dst && dst->target == moving && !moving_is_dir) return 0;
+
+    /* 目标类型 / 空目录检查（真相侧，不靠 dcache）。 */
+    if (dst && dst->target) {
+        inode_t* target = dst->target;
+        if (moving_is_dir) {
+            if (!SPARROW_S_ISDIR(target->i_mode)) {
+                return -static_cast<int>(ENOTDIR_V);
+            }
+            if (!tmpfs_dir_is_empty(target)) {
+                return -static_cast<int>(ENOTEMPTY_V);
+            }
+        } else if (SPARROW_S_ISDIR(target->i_mode)) {
+            return -static_cast<int>(EISDIR_V);
+        }
+    }
+
+    /* 后端侧的廉价后代保护：`rename /a /a/x` 的 new_dir 就是 moving。
+     * 更深的「目标父在 moving 子树里」由 VFS 沿 d_parent 链拒绝（§5.2）。 */
+    if (moving_is_dir && new_dir == moving) return -static_cast<int>(EINVAL_V);
+
+    /* ── 同目录：原位改键（保 d_off / by_off 位置）──
+     * 名字副本必须在删目标之前分配好：改名本身不分配。 */
+    if (old_dir == new_dir) {
+        char* rename_buf = new char[static_cast<size_t>(new_len) + 1u];
+        if (!rename_buf) return -static_cast<int>(ENOMEM_V);
+        for (uint16_t i = 0; i < new_len; ++i) rename_buf[i] = new_name[i];
+        rename_buf[new_len] = '\0';
+
+        if (dst) {
+            inode_t* target = dst->target;
+            const bool target_is_dir = SPARROW_S_ISDIR(target->i_mode);
+            vfs_inode_get(target);         /* 临时引用：del 会放掉条目引用 */
+
+            ret = tmpfs_dir_del(new_dir, dst);
+            if (ret != 0) {
+                vfs_inode_put(target);
+                delete[] rename_buf;
+                return ret;
+            }
+
+            tmpfs_drop_replaced(target);
+            if (target_is_dir) tmpfs_dir_child_dropped(new_dir);
+            vfs_inode_put(target);         /* nlink=0 + 最后引用 → 销毁 */
+        }
+
+        ret = tmpfs_dir_rename_take(new_dir, src, rename_buf, new_len);
+        if (ret != 0) {
+            /* 名字已查重，理论上不可达；失败时 new_name 仍归调用者。 */
+            delete[] rename_buf;
+            return ret;
+        }
+        return 0;
+    }
+
+    /* ── 跨目录：先 prepare（可能 -ENOMEM，此时真相未动）→ 删目标 →
+     *    commit → 删旧条目。── */
+    tmpfs_dirent_t* prepared = nullptr;
+    ret = tmpfs_dir_prepare(moving, new_name, new_len, &prepared);
+    if (ret != 0) return ret;
+
+    if (dst) {
+        inode_t* target = dst->target;
+        const bool target_is_dir = SPARROW_S_ISDIR(target->i_mode);
+        vfs_inode_get(target);
+
+        ret = tmpfs_dir_del(new_dir, dst);
+        if (ret != 0) {
+            vfs_inode_put(target);
+            tmpfs_dir_discard(prepared);
+            return ret;
+        }
+
+        tmpfs_drop_replaced(target);
+        if (target_is_dir) tmpfs_dir_child_dropped(new_dir);
+        vfs_inode_put(target);
+    }
+
+    ret = tmpfs_dir_commit(new_dir, prepared);
+    if (ret != 0) {
+        /* 名字已查重且目标已删，commit 不应失败（除逻辑错误）。 */
+        tmpfs_dir_discard(prepared);
+        return ret;
+    }
+    prepared = nullptr;   /* 所有权已转进 new_dir 索引 */
+
+    ret = tmpfs_dir_del(old_dir, src);
+    if (ret != 0) return ret;   /* 源条目必然在树里；逻辑错误才可能到这里 */
+
+    /* 目录跨父：old_dir 少一个子目录、new_dir 多一个。同目录改名不在此路径。 */
+    if (moving_is_dir) tmpfs_reparent_dir(old_dir, new_dir);
+    return 0;
+}

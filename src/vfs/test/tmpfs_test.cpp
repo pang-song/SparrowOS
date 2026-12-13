@@ -34,6 +34,7 @@
 #include "log/exec_log_slice.h"
 
 #include "vfs/vfs.h"
+#include "vfs/namespace.h"
 #include "fs/tmpfs/tmpfs.h"
 #include "abi/usercall_abi.h"   /* ENOMEM_V（与 VFS 内部同一个 errno 口径） */
 
@@ -239,6 +240,7 @@ void print_usage(exec_log_slice& out)
               "  fsync <fd>                              flush (tmpfs: no-op)\n"
               "  mkdir <path> <mode>                     mkdir (mode octal)\n"
               "  rmdir <path> / unlink <path>            remove dir / file\n"
+              "  rename <old> <new> [flags]              rename / move (flags 0|1)\n"
               "  truncate <path> <size>                  truncate REG by path\n");
 }
 
@@ -940,6 +942,47 @@ KURD_t cmd_unlink(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：rename（M4-3）
+//   · 语法 rename <old> <new> [flags]；flags 十进制 / 0x 均可；
+//   · 预期错误（ENOENT/EEXIST/EXDEV/EBUSY/ENOTDIR/EISDIR/EINVAL/
+//     EOPNOTSUPP/ENOTEMPTY）→ TMPFS_TEST_ERR 正数 + 成功返回；
+//   · 参数写错才是 harness 错误。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_rename(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4 && line->token_count != 5) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char old_path[TMPFS_TEST_PATH_MAX];
+    char new_path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], old_path, sizeof(old_path)) ||
+        !token_to_cstr(line->tokens[3], new_path, sizeof(new_path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    uint64_t flags64 = 0;
+    if (line->token_count == 5 &&
+        (!token_to_u64(line->tokens[4], &flags64) || flags64 > UINT32_MAX)) {
+        return harness_err(out, "bad-flags", LOC_FILE);
+    }
+
+    const int rc = vfs_rename(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                              old_path, &g_tmpfs_test_ctx.cwd, new_path,
+                              static_cast<uint32_t>(flags64));
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
 KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
@@ -1007,6 +1050,7 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "mkdir"))    return cmd_mkdir(line, out);
     if (token_is_literal(sub, "rmdir"))    return cmd_rmdir(line, out);
     if (token_is_literal(sub, "unlink"))   return cmd_unlink(line, out);
+    if (token_is_literal(sub, "rename"))   return cmd_rename(line, out);
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);

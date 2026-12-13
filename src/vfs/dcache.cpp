@@ -18,6 +18,7 @@
 #include <new>   /* ::operator new[] 声明（内核由 out_surfaces 提供） */
 
 #include "vfs/vfs.h"
+#include "abi/usercall_abi.h"   /* EINVAL_V */
 
 /* wheels.asm 提供的 GPR-only memcmp（宿主测试链接到 libc 同名符号）。 */
 extern "C" int memcmp(const void* a, const void* b, size_t n);
@@ -279,6 +280,63 @@ void dput(dentry_t* d)
 
     if (ino) vfs_inode_put(ino);
     vfs_dentry_free(d);   /* 父引用在 free 内走 dput(parent) */
+}
+
+/* ════════════════════════════════ d_move ══════════════════════════════ */
+
+int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
+{
+    if (!d || !new_parent || !new_name || new_len == 0) return -static_cast<int>(EINVAL_V);
+    if (d == new_parent) return -static_cast<int>(EINVAL_V);
+
+    /* 前置检查放在进锁前：失败路径不改任何链，名字仍归调用者。 */
+    if (g_dcache.bucket_count == 0) return -static_cast<int>(EINVAL_V);
+    if (!d->d_sb || !d->d_hash_node.linked || d->d_parent == nullptr) return -static_cast<int>(EINVAL_V);
+    if (new_parent->d_inode == nullptr) return -static_cast<int>(EINVAL_V);
+
+    dentry_t* old_parent = d->d_parent;
+
+    /* 父引用转移：先取新父（同父也成对，出锁后再放旧父）。 */
+    vfs_dentry_get(new_parent);
+
+    char*  old_name = nullptr;
+    {
+        spinlock_interrupt_about_guard g(g_dcache.lock);
+
+        /* 1) 摘旧桶与 LRU。 */
+        const uint32_t old_idx = static_cast<uint32_t>(d->d_hash % g_dcache.bucket_count);
+        if (d->d_hash_node.linked && g_dcache.buckets[old_idx].erase(*d)) {
+            if (g_dcache.nr_entries > 0) --g_dcache.nr_entries;
+        }
+        if (d->d_lru_node.linked) g_dcache.lru.erase(*d);
+
+        /* 2) 摘旧父 d_subdirs（弱链；不摘的话新父下会同时出现两条边）。 */
+        if (d->d_child_node.linked && old_parent) {
+            old_parent->d_subdirs.erase(*d);
+        }
+
+        /* 3) 换名字 / 父并重算哈希。名字旧副本在锁外释放。 */
+        old_name      = d->d_name;
+        d->d_name     = new_name;
+        d->d_name_len = new_len;
+        d->d_parent   = new_parent;
+
+        const uint64_t hash = dcache_key_hash(
+            d->d_sb, new_parent->d_inode->i_ino, new_name, new_len);
+        d->d_hash = hash;
+
+        /* 4) 重插桶与新父 d_subdirs。哈希键在 VFS 语义层已保证唯一
+         *（目标 dentry 先 d_drop），这里 push_back 只做链操作。 */
+        const uint32_t new_idx = static_cast<uint32_t>(hash % g_dcache.bucket_count);
+        if (g_dcache.buckets[new_idx].push_back(*d)) ++g_dcache.nr_entries;
+        /* s_dentries 仍归同一个 sb（rename 已过 EXDEV 检查），不动；只迁移
+         * 父链 d_subdirs。 */
+        new_parent->d_subdirs.push_back(*d);
+    }
+
+    delete[] old_name;
+    dput(old_parent);   /* 与进锁前的 vfs_dentry_get(new_parent) 成对 */
+    return 0;
 }
 
 /* ═══════════════════════════ dcache_drain_sb ════════════════════════ */

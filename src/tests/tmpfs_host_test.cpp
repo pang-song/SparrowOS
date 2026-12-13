@@ -19,6 +19,7 @@
 #include "fs/tmpfs/tmpfs_dir.h"
 #include "fs/tmpfs/tmpfs_pages.h"
 #include "vfs/vfs.h"
+#include "vfs/namespace.h"
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
@@ -1122,6 +1123,410 @@ static void test_unlink()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M4-3：rename 语义（同目录原位改键 / 跨目录迁移 / 替换 / dcache 迁移）
+ *
+ * 覆盖 §5.2「rename」：
+ *   1) 同目录改名：dentry 对象不变、数据与 inode 保留、旧名不可达；
+ *   2) 跨目录移动：文件 nlink 不变；目录移动后两端父 nlink 按「2+子目录数」；
+ *   3) 替换文件：目标 inode orphan（有 fd 时延后销毁、无 fd 时立即销毁），
+ *      新路径内容来自源文件；
+ *   4) RENAME_NOREPLACE → -EEXIST；RENAME_EXCHANGE → -EOPNOTSUPP；不存在源
+ *      → -ENOENT；"." / ".." → -EINVAL；
+ *   5) 目录后代：rename /d /d/sub → -EINVAL；rename /d /d → 0；
+ *   6) 跨 sb → -EXDEV（两个方向）；
+ *   7) 挂载点 → -EBUSY，umount 后可 rename；
+ *   8) 类型错配：文件→目录 -EISDIR、目录→文件 -ENOTDIR、目录→非空目录
+ *      -ENOTEMPTY；
+ *   9) dcache：旧名查不到正项、新名命中同一个 dentry、目标负项被清掉。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static inode_t* rename_walk_inode(vfs_view_t* view, const char* path)
+{
+    path_t p{};
+    if (vfs_path_walk(view, nullptr, path, 0, &p) != 0) return nullptr;
+    inode_t* ino = p.dentry->d_inode;
+    path_put(p);
+    return ino;   /* 名字仍挂着，inode 在本用例内保持存活 */
+}
+
+static void test_rename()
+{
+    const int E_INVAL    = e(EINVAL_V);
+    const int E_NOENT    = e(ENOENT_V);
+    const int E_EXIST    = e(EEXIST_V);
+    const int E_ISDIR    = e(EISDIR_V);
+    const int E_NOTDIR   = e(ENOTDIR_V);
+    const int E_NOTEMPTY = e(ENOTEMPTY_V);
+    const int E_BUSY     = e(EBUSY_V);
+    const int E_XDEV     = e(EXDEV_V);
+    const int E_NOTSUPP  = e(EOPNOTSUPP_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "rename: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 2048, 512 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "rename: mount /");
+    if (!root) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    dentry_t*        root_d = sb->s_root;
+
+    // ── 1. 同目录改名：dentry 对象不变、数据与 inode 保留 ──
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/a", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "rename: create /a");
+        if (!f) { vfs_view_put(view); return; }
+        check(vfs_write(f, "hello", 5) == 5, "rename: write /a");
+        const uint64_t ino_a = f->f_inode->i_ino;
+        vfs_file_put(f);
+
+        dentry_t* d_old = d_lookup(sb, root_d, "a", 1);
+        check(d_old != nullptr, "rename: /a cached before rename");
+
+        check(vfs_rename(view, nullptr, "/a", nullptr, "/b", 0) == 0,
+              "rename: same-dir /a -> /b -> 0");
+        check(rename_walk_inode(view, "/a") == nullptr,
+              "rename: old path /a is gone");
+
+        file_t* g = nullptr;
+        check(vfs_open(view, nullptr, "/b", O_RDONLY, 0, &g) == 0,
+              "rename: open /b");
+        if (g) {
+            sparrow_stat st{};
+            check(vfs_fstat(g, &st) == 0, "rename: fstat /b");
+            check_u64(st.st_size, 5, "rename: data preserved (size 5)");
+            check_u64(st.st_ino, ino_a, "rename: same inode after rename");
+            check_u64(st.st_nlink, 1, "rename: nlink stays 1");
+            char buf[8] = {};
+            check(vfs_read(g, buf, 5) == 5, "rename: read /b");
+            check(std::memcmp(buf, "hello", 5) == 0,
+                  "rename: content preserved");
+            vfs_file_put(g);
+        }
+
+        dentry_t* d_new = d_lookup(sb, root_d, "b", 1);
+        check(d_new == d_old, "rename: d_move keeps the same dentry object");
+        if (d_new) dput(d_new);
+        if (d_old) dput(d_old);
+
+        dentry_t* d_gone = d_lookup(sb, root_d, "a", 1);
+        check(d_gone == nullptr || d_gone->d_inode == nullptr,
+              "rename: old name absent/negative in dcache");
+        if (d_gone) dput(d_gone);
+    }
+
+    // ── 2. 跨目录：文件 nlink 不变；目录移动改两端父 nlink ──
+    {
+        check(vfs_mkdir(view, nullptr, "/d1", 0755) == 0, "rename: mkdir /d1");
+        check(vfs_mkdir(view, nullptr, "/d2", 0755) == 0, "rename: mkdir /d2");
+
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/d1/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "rename: create /d1/f");
+        if (f) { check(vfs_write(f, "moved", 5) == 5, "rename: write /d1/f");
+                 vfs_file_put(f); }
+
+        check(vfs_rename(view, nullptr, "/d1/f", nullptr, "/d2/f", 0) == 0,
+              "rename: cross-dir file move -> 0");
+        check(rename_walk_inode(view, "/d1/f") == nullptr,
+              "rename: /d1/f gone after move");
+
+        file_t* g = nullptr;
+        check(vfs_open(view, nullptr, "/d2/f", O_RDONLY, 0, &g) == 0,
+              "rename: open moved /d2/f");
+        if (g) {
+            sparrow_stat st{};
+            check(vfs_fstat(g, &st) == 0, "rename: fstat moved file");
+            check_u64(st.st_nlink, 1, "rename: moved file nlink == 1");
+            char buf[8] = {};
+            check(vfs_read(g, buf, 5) == 5, "rename: read moved file");
+            check(std::memcmp(buf, "moved", 5) == 0,
+                  "rename: moved file content");
+            vfs_file_put(g);
+        }
+
+        check(vfs_mkdir(view, nullptr, "/d1/sub", 0755) == 0,
+              "rename: mkdir /d1/sub");
+        inode_t* d1 = rename_walk_inode(view, "/d1");
+        inode_t* d2 = rename_walk_inode(view, "/d2");
+        check(d1 && d1->i_nlink == 3, "rename: /d1 nlink == 3 with subdir");
+        check(d2 && d2->i_nlink == 2, "rename: /d2 nlink == 2 before move");
+
+        check(vfs_rename(view, nullptr, "/d1/sub", nullptr, "/d2/sub", 0) == 0,
+              "rename: cross-dir dir move -> 0");
+        d1 = rename_walk_inode(view, "/d1");
+        d2 = rename_walk_inode(view, "/d2");
+        check(d1 && d1->i_nlink == 2, "rename: /d1 nlink back to 2");
+        check(d2 && d2->i_nlink == 3, "rename: /d2 nlink == 3 after move");
+    }
+
+    // ── 3. 替换文件：orphan 时序 + 源内容成为目标内容 ──
+    {
+        file_t* s = nullptr;
+        check(vfs_open(view, nullptr, "/d1/src", O_CREAT | O_RDWR, 0644, &s) == 0,
+              "rename: create /d1/src");
+        const uint64_t ino_src = s ? s->f_inode->i_ino : 0;
+        if (s) { check(vfs_write(s, "src", 3) == 3, "rename: write src");
+                 vfs_file_put(s); }
+
+        file_t* d = nullptr;
+        check(vfs_open(view, nullptr, "/d1/dst", O_CREAT | O_RDWR, 0644, &d) == 0,
+              "rename: create /d1/dst");
+        if (!d) { vfs_view_put(view); return; }
+        const uint64_t ino_dst = d->f_inode->i_ino;
+        check(vfs_write(d, "dst", 3) == 3, "rename: write dst");
+
+        const uint32_t nr_before = info->nr_inodes;
+        check(vfs_rename(view, nullptr, "/d1/src", nullptr, "/d1/dst", 0) == 0,
+              "rename: replace file -> 0");
+
+        /* 目标旧 inode 仍被打开 fd 钉住：nlink=0 但不销毁。 */
+        check_u64(info->nr_inodes, nr_before,
+                  "rename: open target fd keeps orphan inode");
+        sparrow_stat st{};
+        check(vfs_fstat(d, &st) == 0, "rename: fstat replaced target fd");
+        check_u64(st.st_nlink, 0, "rename: replaced target nlink == 0");
+        check_u64(st.st_ino, ino_dst, "rename: target fd still old inode");
+        check(vfs_lseek(d, 0, SEEK_SET) == 0, "rename: target fd lseek 0");
+        char oldb[4] = {};
+        check(vfs_read(d, oldb, 3) == 3, "rename: target fd reads old bytes");
+        check(std::memcmp(oldb, "dst", 3) == 0,
+              "rename: replaced inode keeps old content");
+
+        file_t* r = nullptr;
+        check(vfs_open(view, nullptr, "/d1/dst", O_RDONLY, 0, &r) == 0,
+              "rename: open new /d1/dst");
+        if (r) {
+            sparrow_stat nst{};
+            check(vfs_fstat(r, &nst) == 0, "rename: fstat new target");
+            check_u64(nst.st_ino, ino_src, "rename: new name points at src inode");
+            check_u64(nst.st_nlink, 1, "rename: new name nlink == 1");
+            char newb[4] = {};
+            check(vfs_read(r, newb, 3) == 3, "rename: read new target");
+            check(std::memcmp(newb, "src", 3) == 0,
+                  "rename: source content becomes target content");
+            vfs_file_put(r);
+        }
+
+        vfs_file_put(d);
+        check_u64(info->nr_inodes, nr_before - 1,
+                  "rename: closing orphan destroys replaced inode");
+
+        /* 无打开 fd 的替换：目标 inode 立即销毁。 */
+        file_t* p = nullptr;
+        check(vfs_open(view, nullptr, "/d2/p", O_CREAT | O_RDWR, 0644, &p) == 0,
+              "rename: create /d2/p");
+        if (p) { check(vfs_write(p, "p", 1) == 1, "rename: write p");
+                 vfs_file_put(p); }
+        file_t* q = nullptr;
+        check(vfs_open(view, nullptr, "/d2/q", O_CREAT | O_RDWR, 0644, &q) == 0,
+              "rename: create /d2/q");
+        if (q) { check(vfs_write(q, "q", 1) == 1, "rename: write q");
+                 vfs_file_put(q); }
+
+        const uint32_t nr2 = info->nr_inodes;
+        check(vfs_rename(view, nullptr, "/d2/p", nullptr, "/d2/q", 0) == 0,
+              "rename: replace unopened file -> 0");
+        check_u64(info->nr_inodes, nr2 - 1,
+                  "rename: replaced inode destroyed immediately");
+    }
+
+    // ── 4. flags / 名字错误 ──
+    {
+        file_t* a = nullptr;
+        check(vfs_open(view, nullptr, "/d1/nr", O_CREAT | O_RDWR, 0644, &a) == 0,
+              "rename: create /d1/nr");
+        if (a) vfs_file_put(a);
+        file_t* b = nullptr;
+        check(vfs_open(view, nullptr, "/d1/exists", O_CREAT | O_RDWR, 0644, &b) == 0,
+              "rename: create /d1/exists");
+        if (b) vfs_file_put(b);
+
+        check(vfs_rename(view, nullptr, "/d1/nr", nullptr, "/d1/exists",
+                         RENAME_NOREPLACE) == E_EXIST,
+              "rename: RENAME_NOREPLACE -> -EEXIST");
+        check(rename_walk_inode(view, "/d1/nr") != nullptr,
+              "rename: NOREPLACE keeps source");
+
+        check(vfs_rename(view, nullptr, "/d1/nr", nullptr, "/d1/exists",
+                         RENAME_EXCHANGE) == E_NOTSUPP,
+              "rename: RENAME_EXCHANGE -> -EOPNOTSUPP");
+        check(vfs_rename(view, nullptr, "/d1/missing", nullptr, "/d1/x", 0)
+                  == E_NOENT,
+              "rename: missing source -> -ENOENT");
+        check(vfs_rename(view, nullptr, "/d1/.", nullptr, "/d1/x", 0) == E_INVAL,
+              "rename: source \".\" -> -EINVAL");
+        check(vfs_rename(view, nullptr, "/d1/nr", nullptr, "/d1/..", 0) == E_INVAL,
+              "rename: target \"..\" -> -EINVAL");
+    }
+
+    // ── 5. 目录后代检查 + 同路径 rename ──
+    {
+        check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "rename: mkdir /d");
+        check(vfs_mkdir(view, nullptr, "/d/sub", 0755) == 0, "rename: mkdir /d/sub");
+        check(vfs_rename(view, nullptr, "/d", nullptr, "/d/sub", 0) == E_INVAL,
+              "rename: dir into own descendant -> -EINVAL");
+        check(vfs_rename(view, nullptr, "/d", nullptr, "/d", 0) == 0,
+              "rename: same path -> 0");
+        inode_t* d = rename_walk_inode(view, "/d");
+        check(d && SPARROW_S_ISDIR(d->i_mode), "rename: /d still a directory");
+    }
+
+    // ── 6. 跨 sb → -EXDEV（两个方向）──
+    {
+        check(vfs_mkdir(view, nullptr, "/m", 0755) == 0, "rename: mkdir /m");
+        vfsmount_t* sub = nullptr;
+        tmpfs_mount_opts_t sopts{ 64, 16 };
+        check(vfs_mount_tmpfs(view, "/m", &sopts, &sub) == 0,
+              "rename: mount /m -> 0");
+        if (sub) {
+            file_t* x = nullptr;
+            check(vfs_open(view, nullptr, "/x", O_CREAT | O_RDWR, 0644, &x) == 0,
+                  "rename: create /x");
+            if (x) vfs_file_put(x);
+
+            check(vfs_rename(view, nullptr, "/x", nullptr, "/m/x", 0) == E_XDEV,
+                  "rename: root -> submount sb -> -EXDEV");
+
+            file_t* mx = nullptr;
+            check(vfs_open(view, nullptr, "/m/x", O_CREAT | O_RDWR, 0644, &mx) == 0,
+                  "rename: create /m/x");
+            if (mx) vfs_file_put(mx);
+            check(vfs_rename(view, nullptr, "/m/x", nullptr, "/x", 0) == E_XDEV,
+                  "rename: submount sb -> root -> -EXDEV");
+            check(vfs_unlink(view, nullptr, "/m/x") == 0, "rename: unlink /m/x");
+
+            sub->mnt_sb->s_root->d_inode->i_nlink = 0;
+            check(vfs_umount(view, sub) == 0, "rename: umount /m -> 0");
+        }
+    }
+
+    // ── 7. 挂载点 → -EBUSY；umount 后可 rename ──
+    {
+        check(vfs_mkdir(view, nullptr, "/mp", 0755) == 0, "rename: mkdir /mp");
+        vfsmount_t* sub = nullptr;
+        tmpfs_mount_opts_t sopts{ 64, 16 };
+        check(vfs_mount_tmpfs(view, "/mp", &sopts, &sub) == 0,
+              "rename: mount /mp -> 0");
+        check(vfs_mkdir(view, nullptr, "/xdir", 0755) == 0,
+              "rename: mkdir /xdir");
+        if (sub) {
+            check(vfs_rename(view, nullptr, "/xdir", nullptr, "/mp", 0) == E_BUSY,
+                  "rename: target mountpoint -> -EBUSY");
+            check(vfs_rename(view, nullptr, "/mp", nullptr, "/mp2", 0) == E_BUSY,
+                  "rename: source mountpoint -> -EBUSY");
+
+            sub->mnt_sb->s_root->d_inode->i_nlink = 0;
+            check(vfs_umount(view, sub) == 0, "rename: umount /mp -> 0");
+            check(vfs_rename(view, nullptr, "/xdir", nullptr, "/mp", 0) == 0,
+                  "rename: mountpoint name usable after umount");
+        }
+    }
+
+    // ── 8. 类型错配 ──
+    {
+        file_t* file = nullptr;
+        check(vfs_open(view, nullptr, "/file", O_CREAT | O_RDWR, 0644, &file) == 0,
+              "rename: create /file");
+        if (file) vfs_file_put(file);
+        check(vfs_mkdir(view, nullptr, "/dir", 0755) == 0, "rename: mkdir /dir");
+        check(vfs_mkdir(view, nullptr, "/nonempty", 0755) == 0,
+              "rename: mkdir /nonempty");
+        file_t* nf = nullptr;
+        check(vfs_open(view, nullptr, "/nonempty/f", O_CREAT | O_RDWR, 0644, &nf)
+                  == 0,
+              "rename: create /nonempty/f");
+        if (nf) vfs_file_put(nf);
+        check(vfs_mkdir(view, nullptr, "/src", 0755) == 0, "rename: mkdir /src");
+
+        check(vfs_rename(view, nullptr, "/file", nullptr, "/dir", 0) == E_ISDIR,
+              "rename: file over dir -> -EISDIR");
+        check(vfs_rename(view, nullptr, "/dir", nullptr, "/file", 0) == E_NOTDIR,
+              "rename: dir over file -> -ENOTDIR");
+        check(vfs_rename(view, nullptr, "/src", nullptr, "/nonempty", 0)
+                  == E_NOTEMPTY,
+              "rename: dir over non-empty dir -> -ENOTEMPTY");
+    }
+
+    // ── 9. dcache：目标负项被清掉、新名命中源 dentry ──
+    {
+        file_t* miss = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/d1/tgt", O_RDONLY, 0, &miss) == E_NOENT,
+              "rename: first open /d1/tgt -> -ENOENT (negative cached)");
+        check(miss == nullptr, "rename: ENOENT clears *out");
+
+        path_t pd1{};
+        check(vfs_path_walk(view, nullptr, "/d1", VFS_WALK_DIRECTORY, &pd1) == 0,
+              "rename: walk /d1");
+        dentry_t* neg = d_lookup(sb, pd1.dentry, "tgt", 3);
+        check(neg != nullptr && neg->d_inode == nullptr,
+              "rename: /d1/tgt negative dentry present");
+
+        file_t* from = nullptr;
+        check(vfs_open(view, nullptr, "/d1/from", O_CREAT | O_RDWR, 0644, &from)
+                  == 0,
+              "rename: create /d1/from");
+        if (from) { check(vfs_write(from, "cc", 2) == 2, "rename: write from");
+                    vfs_file_put(from); }
+
+        check(vfs_rename(view, nullptr, "/d1/from", nullptr, "/d1/tgt", 0) == 0,
+              "rename: onto cached negative -> 0");
+
+        dentry_t* pos = d_lookup(sb, pd1.dentry, "tgt", 3);
+        check(pos != nullptr && pos->d_inode != nullptr,
+              "rename: target name now positive in dcache");
+        if (pos) dput(pos);
+
+        dentry_t* oldn = d_lookup(sb, pd1.dentry, "from", 4);
+        check(oldn == nullptr || oldn->d_inode == nullptr,
+              "rename: source name absent/negative in dcache");
+        if (oldn) dput(oldn);
+        if (neg) dput(neg);
+        path_put(pd1);
+    }
+
+    // ── 收尾：清空所有名字，计数归零 ──
+    check(vfs_unlink(view, nullptr, "/b") == 0, "rename: cleanup /b");
+    check(vfs_unlink(view, nullptr, "/d1/dst") == 0, "rename: cleanup /d1/dst");
+    check(vfs_unlink(view, nullptr, "/d1/nr") == 0, "rename: cleanup /d1/nr");
+    check(vfs_unlink(view, nullptr, "/d1/exists") == 0,
+          "rename: cleanup /d1/exists");
+    check(vfs_unlink(view, nullptr, "/d1/tgt") == 0, "rename: cleanup /d1/tgt");
+    check(vfs_rmdir(view, nullptr, "/d1") == 0, "rename: cleanup rmdir /d1");
+    check(vfs_unlink(view, nullptr, "/d2/f") == 0, "rename: cleanup /d2/f");
+    check(vfs_unlink(view, nullptr, "/d2/q") == 0, "rename: cleanup /d2/q");
+    check(vfs_rmdir(view, nullptr, "/d2/sub") == 0, "rename: cleanup /d2/sub");
+    check(vfs_rmdir(view, nullptr, "/d2") == 0, "rename: cleanup rmdir /d2");
+    check(vfs_rmdir(view, nullptr, "/d/sub") == 0, "rename: cleanup /d/sub");
+    check(vfs_rmdir(view, nullptr, "/d") == 0, "rename: cleanup rmdir /d");
+    check(vfs_unlink(view, nullptr, "/x") == 0, "rename: cleanup /x");
+    check(vfs_rmdir(view, nullptr, "/m") == 0, "rename: cleanup rmdir /m");
+    check(vfs_rmdir(view, nullptr, "/mp") == 0, "rename: cleanup rmdir /mp");
+    check(vfs_unlink(view, nullptr, "/file") == 0, "rename: cleanup /file");
+    check(vfs_rmdir(view, nullptr, "/dir") == 0, "rename: cleanup rmdir /dir");
+    check(vfs_unlink(view, nullptr, "/nonempty/f") == 0,
+          "rename: cleanup /nonempty/f");
+    check(vfs_rmdir(view, nullptr, "/nonempty") == 0,
+          "rename: cleanup rmdir /nonempty");
+    check(vfs_rmdir(view, nullptr, "/src") == 0, "rename: cleanup rmdir /src");
+
+    check_u64(info->nr_inodes, 1, "rename: only root inode left");
+    check_u64(info->nr_pages, 0, "rename: no pages left");
+    check(g_frames_outstanding == 0, "rename: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "rename: umount / -> 0");
+    check(view->root == nullptr, "rename: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "rename: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "rename: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -1308,10 +1713,12 @@ int main()
               iop->rmdir != nullptr,
           "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
     check(iop->mknod == nullptr && iop->symlink == nullptr &&
-              iop->rename == nullptr && iop->link == nullptr &&
+              iop->link == nullptr &&
               iop->readlink == nullptr && iop->fallocate == nullptr &&
               iop->getdents == nullptr && iop->stat == nullptr,
-          "inode_ops: M4/M5/M6 members still null");
+          "inode_ops: M4-4/M5/M6 members still null");
+    check(iop->rename != nullptr,
+          "inode_ops.rename filled (M4-3)");
     check(tmpfs_file_ops()->read != nullptr && tmpfs_file_ops()->write != nullptr,
           "file_ops: read/write filled (M2-2b)");
     check(iop->truncate == tmpfs_truncate,
@@ -1667,6 +2074,9 @@ int main()
 
     // ── 14f. M4-2：unlink（orphan 时序 / 负项失效）──
     test_unlink();
+
+    // ── 14g. M4-3：rename（同目录 / 跨目录 / 替换 / EXDEV / EBUSY / 后代）──
+    test_rename();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

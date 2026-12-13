@@ -78,6 +78,30 @@ int tmpfs_dir_add(inode_t* dir, inode_t* target, const char* name,
                   uint16_t name_len, tmpfs_dirent_t** out);
 int tmpfs_dir_del(inode_t* dir, tmpfs_dirent_t* de);
 
+/* ── rename 用的三段式（M4-3）──
+ *
+ * 跨目录改名必须「先分配、后改真相」：prepare 可能 -ENOMEM，此时任何目录
+ * 条目都还没动；commit 在名字已检查后只做链操作，不分配。
+ *
+ * tmpfs_dir_prepare：预分配一条目录条目（名字副本 + target 引用），不插入
+ *   任何索引。成功 *out 带名字所有权与 target 的一个引用；失败 *out=nullptr。
+ *
+ * tmpfs_dir_commit：把 prepare 的条目插入 dir 的 by_name / by_off；成功
+ *   d_off = next_off++、nr_entries++、dir->i_size 更新。失败（名字已存在 /
+ *   非法 / 条目已在索引里）不插入，调用者随后 discard。
+ *
+ * tmpfs_dir_discard：释放 prepare 的条目（放 target 引用、释放名字与条目）。
+ *
+ * tmpfs_dir_rename_take：同目录原位改名。erase by_name → 换名字（**接管**
+ *   new_name 所有权）→ insert；d_off / by_off 位置保持不动。失败（新名字已
+ *   存在 / 节点不在树里）不改变树，new_name 仍归调用者。 */
+int  tmpfs_dir_prepare(inode_t* target, const char* name, uint16_t name_len,
+                       tmpfs_dirent_t** out);
+int  tmpfs_dir_commit(inode_t* dir, tmpfs_dirent_t* de);
+void tmpfs_dir_discard(tmpfs_dirent_t* de);
+int  tmpfs_dir_rename_take(inode_t* dir, tmpfs_dirent_t* de,
+                           char* new_name, uint16_t new_len);
+
 /* 销毁目录 inode 前清空条目：逐条摘两链、放目标 inode 引用、释放名字与节点。
  * 删除单个条目有 unlink/rmdir 路径；这里只用于「目录 inode 本身要销毁」的
  * 收尾（umount / 整目录回收），保证 tmpfs_dirent 不随 inode 一起泄漏。 */

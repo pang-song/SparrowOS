@@ -34,6 +34,8 @@ int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
                 inode_t** out_inode);
 int tmpfs_unlink(inode_t* dir, dentry_t* dentry);
 int tmpfs_rmdir(inode_t* dir, dentry_t* dentry);
+int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
+                 inode_t* new_dir, dentry_t* new_dentry, uint32_t flags);
 
 /* ══════════════════════════ 容器构造 / 析构 ══════════════════════════ */
 
@@ -204,7 +206,7 @@ static const inode_ops g_tmpfs_inode_ops = {
     .symlink   = nullptr,
     .unlink    = tmpfs_unlink,
     .rmdir     = tmpfs_rmdir,
-    .rename    = nullptr,
+    .rename    = tmpfs_rename,
     .link      = nullptr,
     .readlink  = nullptr,
     .truncate  = tmpfs_truncate,
