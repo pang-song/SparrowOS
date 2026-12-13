@@ -257,7 +257,8 @@ void print_usage(exec_log_slice& out)
               "  getcwd [size]                           print cwd path hex (no NUL)\n"
               "  truncate <path> <size>                  truncate REG by path\n"
               "  fallocate <path> <mode> <off> <len>     preallocate / punch hole (M6-1)\n"
-              "  statfs [path]                          print statfs (default /)\n");
+              "  statfs [path]                          print statfs (default /)\n"
+              "  prune [nr]                             reclaim unused dentries (all if no nr)\n");
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1489,6 +1490,35 @@ KURD_t cmd_statfs(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：prune（M7-1 dcache 回收）
+//   · prune [nr]（tokens 2/3）：无参 → dcache_prune_all()；
+//     带 nr → dcache_prune_unused(nr)，nr 超出 uint32 → harness bad-args；
+//   · dcache 是全局表、reset 后仍可 prune，故不 require_root；
+//   · 成功打 TMPFS_TEST_VAL <removed> + TMPFS_TEST_OK。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_prune(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 2 && line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    int removed = 0;
+    if (line->token_count == 2) {
+        removed = dcache_prune_all();
+    } else {
+        uint64_t nr = 0;
+        if (!token_to_u64(line->tokens[2], &nr) || nr > UINT32_MAX) {
+            return harness_err(out, "bad-args", LOC_FILE);
+        }
+        removed = dcache_prune_unused(static_cast<uint32_t>(nr));
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_VAL %d\n", removed);
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
 // ── tmpfs_test —— 夹具入口 ───────────────────────────────────
 // token_count < 2（无子命令）或 `help` → 打印用法 + TMPFS_TEST_OK；
 // 其余按 tokens[1] 分派。
@@ -1538,6 +1568,7 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
     if (token_is_literal(sub, "fallocate")) return cmd_fallocate(line, out);
     if (token_is_literal(sub, "statfs"))   return cmd_statfs(line, out);
+    if (token_is_literal(sub, "prune"))    return cmd_prune(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);
 }

@@ -3422,6 +3422,234 @@ static void test_mknod()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M7-1：dcache 回收（dcache_prune_unused / dcache_prune_all）
+ *
+ * 覆盖：
+ *   1) 建 /a、/a/f1、/a/f2、/a/sub、/b 后 dput 全部路径引用 → LRU 有条目；
+ *      prune_all 后 nr_entries 只剩被钉住的（本用例里为 0），LRU 清空，
+ *      g_inode_hash.nr_inodes 不变（目录条目仍持有 inode 引用）；
+ *   2) prune 后 reopen /a/f1 内容一致；getdents /a 与 prune 前逐字段相同；
+ *      path_walk / fstat 正常（证明 dcache 只是缓存）；
+ *   3) prune_unused(1) 只摘 1 条；nr==0 返回 0 且不动链；
+ *   4) path_get 钉住的 dentry 与子挂载挂载点不会被摘（仍在哈希里）；
+ *   5) prune 后再 umount → dcache / inode_hash 归零；
+ *   6) 收尾：inode 计数 / 页帧 / 两张全局表归零。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static bool prune_dirents_equal(const dirent_list& a, const dirent_list& b)
+{
+    if (a.count != b.count || a.bytes != b.bytes) return false;
+    for (int i = 0; i < a.count; ++i) {
+        if (a.e[i].ino != b.e[i].ino) return false;
+        if (a.e[i].off != b.e[i].off) return false;
+        if (a.e[i].type != b.e[i].type) return false;
+        if (std::strcmp(a.e[i].name, b.e[i].name) != 0) return false;
+    }
+    return true;
+}
+
+static void prune_make_file(vfs_view_t* view, const char* path, const char* text)
+{
+    file_t* f = nullptr;
+    char label[128];
+    std::snprintf(label, sizeof label, "prune: create %s", path);
+    check(vfs_open(view, nullptr, path, O_CREAT | O_RDWR, 0644, &f) == 0, label);
+    if (!f) return;
+
+    const int64_t n = vfs_write(f, text, std::strlen(text));
+    std::snprintf(label, sizeof label, "prune: write %s", path);
+    check(n == static_cast<int64_t>(std::strlen(text)), label);
+    vfs_file_put(f);
+}
+
+static void test_prune()
+{
+    const int E_NOENT = e(ENOENT_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "prune: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "prune: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = mnt->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+
+    /* ── 1. 建树：所有路径操作自己 path_put，dentry 全部进 LRU ── */
+    check(vfs_mkdir(view, nullptr, "/a", 0755) == 0, "prune: mkdir /a");
+    check(vfs_mkdir(view, nullptr, "/b", 0755) == 0, "prune: mkdir /b");
+    check(vfs_mkdir(view, nullptr, "/a/sub", 0755) == 0, "prune: mkdir /a/sub");
+    prune_make_file(view, "/a/f1", "aaa");
+    prune_make_file(view, "/a/f2", "bbb");
+
+    const uint32_t entries_full = g_dcache.nr_entries;
+    const uint32_t inodes_full  = g_inode_hash.nr_inodes;
+    check_u64(entries_full, 5, "prune: 5 hashed dentries (a, b, a/sub, a/f1, a/f2)");
+    check_u64(inodes_full, 6, "prune: 6 inodes (root + 5)");
+    check(g_dcache.lru.size() >= 3,
+          "prune: LRU holds the unreferenced dentries (parent may be busy)");
+
+    const uint64_t f1_ino_before = ino_of(view, "/a/f1", false);
+    check(f1_ino_before != 0, "prune: /a/f1 ino before prune");
+
+    /* prune 前抓 /a 的目录串做基准（fd 只钉 inode，不钉 dentry）。 */
+    dirent_list before{};
+    {
+        file_t* dfd = getdents_open_dir(view, "/a");
+        check(dfd != nullptr, "prune: open /a before prune");
+        if (!dfd) { vfs_view_put(view); return; }
+        check(read_dirents(dfd, 4096, &before) > 0, "prune: getdents /a before");
+        vfs_file_put(dfd);
+    }
+
+    /* ── 3a. nr == 0：返回 0，链不动 ── */
+    const uint32_t lru_before_zero = static_cast<uint32_t>(g_dcache.lru.size());
+    check(dcache_prune_unused(0) == 0, "prune: unused(0) -> 0");
+    check_u64(g_dcache.nr_entries, entries_full, "prune: unused(0) keeps entries");
+    check_u64(g_dcache.lru.size(), lru_before_zero, "prune: unused(0) keeps LRU");
+
+    /* ── 3b. nr == 1：只摘 1 条（LRU 头的 /a 可能因持有子引用被跳过）── */
+    check(dcache_prune_unused(1) == 1, "prune: unused(1) removes exactly 1");
+    check_u64(g_dcache.nr_entries, entries_full - 1,
+              "prune: nr_entries down by exactly 1");
+
+    /* ── 1/2. prune_all：全部未引用条目被摘，inode 表不变 ── */
+    const int removed = dcache_prune_all();
+    check(removed == static_cast<int>(entries_full) - 1,
+          "prune: prune_all removes the rest (children then parents)");
+    check_u64(g_dcache.nr_entries, 0, "prune: all hashed dentries reclaimed");
+    check_u64(g_dcache.lru.size(), 0, "prune: LRU emptied");
+    check_u64(g_inode_hash.nr_inodes, inodes_full,
+              "prune: inode hash unchanged (backend entries still own inodes)");
+
+    /* ── 2. dcache 只是缓存：reopen / getdents / walk / fstat 全部照旧 ── */
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/a/f1", O_RDONLY, 0, &f) == 0,
+              "prune: reopen /a/f1 after prune");
+        if (f) {
+            char buf[4] = {};
+            check(vfs_read(f, buf, 3) == 3, "prune: read /a/f1 after prune");
+            check(buf[0] == 'a' && buf[1] == 'a' && buf[2] == 'a',
+                  "prune: /a/f1 content survives prune");
+
+            sparrow_stat st{};
+            check(vfs_fstat(f, &st) == 0, "prune: fstat /a/f1 after prune");
+            check_u64(st.st_ino, f1_ino_before,
+                      "prune: reopened fd sees the same inode");
+            vfs_file_put(f);
+        }
+    }
+    {
+        file_t* dfd = getdents_open_dir(view, "/a");
+        check(dfd != nullptr, "prune: reopen /a after prune");
+        if (dfd) {
+            dirent_list after{};
+            check(read_dirents(dfd, 4096, &after) > 0,
+                  "prune: getdents /a after prune");
+            check(prune_dirents_equal(before, after),
+                  "prune: getdents /a identical before/after prune");
+            vfs_file_put(dfd);
+        }
+    }
+    {
+        path_t p{};
+        check(vfs_path_walk(view, nullptr, "/a/f2", 0, &p) == 0,
+              "prune: path_walk /a/f2 after prune");
+        check(p.dentry != nullptr && p.dentry->d_inode != nullptr,
+              "prune: walk repopulates the dentry");
+        if (p.dentry && p.dentry->d_inode) {
+            check_u64(p.dentry->d_inode->i_ino, ino_of(view, "/a/f2", false),
+                      "prune: walk inode matches backend identity");
+        }
+        path_put(p);
+    }
+    {
+        file_t* f = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/nope", O_RDONLY, 0, &f) == E_NOENT,
+              "prune: prune does not resurrect removed names");
+        check(f == nullptr, "prune: failed open clears *out");
+    }
+
+    /* 清掉这一轮新建的 dentry/负项，回到空缓存再测钉住语义。 */
+    check(dcache_prune_all() > 0, "prune: reopened cache reclaimed again");
+    check_u64(g_dcache.nr_entries, 0, "prune: cache empty before pin test");
+
+    /* ── 4a. path_get 钉住的 dentry 不被摘；其子项照摘 ── */
+    check(vfs_mkdir(view, nullptr, "/p", 0755) == 0, "prune: mkdir /p");
+    path_t pin{};
+    check(vfs_path_walk(view, nullptr, "/p", 0, &pin) == 0, "prune: pin /p");
+    prune_make_file(view, "/p/x", "px");
+    check_u64(g_dcache.nr_entries, 2, "prune: /p + /p/x hashed");
+
+    check(dcache_prune_all() == 1, "prune: pinned /p survives, /p/x removed");
+    check_u64(g_dcache.nr_entries, 1, "prune: only the pinned dentry stays");
+    {
+        dentry_t* hit = d_lookup(sb, sb->s_root, "p", 1);
+        check(hit == pin.dentry, "prune: pinned /p still in the hash");
+        if (hit) dput(hit);
+
+        check(g_dcache.lru.is_linked(*pin.dentry) == false,
+              "prune: pinned /p is not on the LRU");
+    }
+    path_put(pin);
+    check(dcache_prune_all() == 1, "prune: unpinned /p reclaimed next round");
+    check_u64(g_dcache.nr_entries, 0, "prune: cache empty after unpin");
+    check(vfs_unlink(view, nullptr, "/p/x") == 0, "prune: unlink /p/x");
+    check(vfs_rmdir(view, nullptr, "/p") == 0, "prune: rmdir /p");
+
+    /* ── 4b. 子挂载挂载点不被摘（d_count / d_mount_count 钉住）── */
+    check(vfs_mkdir(view, nullptr, "/m", 0755) == 0, "prune: mkdir /m");
+    vfsmount_t* sub = nullptr;
+    tmpfs_mount_opts_t sopts{ 16, 16 };
+    check(vfs_mount_tmpfs(view, "/m", &sopts, &sub) == 0,
+          "prune: mount sub tmpfs on /m");
+    prune_make_file(view, "/m/x", "mx");
+    check_u64(g_dcache.nr_entries, 2, "prune: mountpoint /m + /m/x hashed");
+
+    check(dcache_prune_all() == 1, "prune: mountpoint /m survives, /m/x removed");
+    check_u64(g_dcache.nr_entries, 1, "prune: only the mountpoint stays");
+    {
+        dentry_t* hit = d_lookup(sb, sb->s_root, "m", 1);
+        check(hit != nullptr, "prune: mountpoint /m still in the hash");
+        if (hit) {
+            check_u64(hit->d_mount_count, 1, "prune: /m still has a mount");
+            dput(hit);
+        }
+    }
+
+    check(vfs_unlink(view, nullptr, "/m/x") == 0, "prune: unlink /m/x");
+    check(vfs_umount(view, sub) == 0, "prune: umount /m");
+    check(dcache_prune_all() == 1, "prune: /m reclaimed after umount");
+    check_u64(g_dcache.nr_entries, 0, "prune: cache empty after sub umount");
+    check(vfs_rmdir(view, nullptr, "/m") == 0, "prune: rmdir /m");
+
+    /* ── 5. 清理后端条目 → prune → umount → 两张全局表归零 ── */
+    check(vfs_unlink(view, nullptr, "/a/f1") == 0, "prune: unlink /a/f1");
+    check(vfs_unlink(view, nullptr, "/a/f2") == 0, "prune: unlink /a/f2");
+    check(vfs_rmdir(view, nullptr, "/a/sub") == 0, "prune: rmdir /a/sub");
+    check(vfs_rmdir(view, nullptr, "/a") == 0, "prune: rmdir /a");
+    check(vfs_rmdir(view, nullptr, "/b") == 0, "prune: rmdir /b");
+
+    (void)dcache_prune_all();
+    check_u64(g_dcache.nr_entries, 0, "prune: pre-umount dcache empty");
+
+    check_u64(info->nr_pages, 0, "prune: no pages allocated");
+    check(g_frames_outstanding == 0, "prune: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "prune: umount / -> 0");
+    check(view->root == nullptr, "prune: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "prune: g_dcache.nr_entries == 0");
+    check_u64(g_dcache.lru.size(), 0, "prune: g_dcache.lru empty");
+    check_u64(g_inode_hash.nr_inodes, 0, "prune: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -3997,6 +4225,9 @@ int main()
 
     // ── 14n. M6-3：mknod 空桩 + fsync + ioctl 错误面 ──
     test_mknod();
+
+    // ── 14o. M7-1：dcache 回收（prune 前后用户可见事实不变）──
+    test_prune();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

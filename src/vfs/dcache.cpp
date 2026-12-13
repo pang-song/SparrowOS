@@ -386,3 +386,71 @@ int dcache_drain_sb(superblock_t* sb)
 
     return drained;
 }
+
+/* ════════════════════════════ dcache prune（M7-1）════════════════════ */
+
+int dcache_prune_unused(uint32_t nr)
+{
+    if (nr == 0) return 0;
+
+    int removed = 0;
+
+    /* 循环「锁内取 LRU 头 → 复核引用 → 摘链」，释放留在锁外。
+     * 每轮只摘一条：vfs_dentry_free 会 dput(parent)，父可能因此进 LRU，
+     * 必须等下一轮再取——不能在持锁时 free，也不能一次抓一批的裸指针。 */
+    for (;;) {
+        if (static_cast<uint32_t>(removed) >= nr) break;
+
+        dentry_t* d       = nullptr;
+        inode_t*  ino     = nullptr;
+        bool      skip    = false;
+
+        {
+            spinlock_interrupt_about_guard g(g_dcache.lock);
+
+            d = g_dcache.lru.front();
+            if (d == nullptr) break;   /* LRU 空 */
+
+            /* 复核：d_count 归 d_lock 保护；进 LRU 时已归零，但 dget /
+             * d_lookup 可能把它重新取走。 */
+            {
+                spinlock_interrupt_about_guard dg(d->d_lock);
+                if (d->d_count != 0) skip = true;
+            }
+
+            if (skip) {
+                /* 理论不该出现（非零引用不进 LRU）。为防死循环：从 LRU 摘掉
+                 * 后跳过，不释放、不计数；它将来归零时 dput 会重新入 LRU。 */
+                g_dcache.lru.erase(*d);
+            } else {
+                /* 摘桶 / s_dentries / 父链 / 别名链 / LRU，并清 d_inode。 */
+                ino = dcache_unlink_all_locked(d);
+            }
+        }
+
+        if (skip) continue;
+
+        /* 锁外：先丢 inode 引用（可能触发 destroy_inode），再释放 dentry
+         * （free 内 dput(parent) 可能把父推入 LRU，留给下一轮）。 */
+        if (ino) vfs_inode_put(ino);
+        vfs_dentry_free(d);
+        ++removed;
+    }
+
+    return removed;
+}
+
+int dcache_prune_all(void)
+{
+    int total = 0;
+
+    /* 分批收敛「先子后父」：每轮最多 32 条，free 出的父引用下一轮才可见。
+     * 某轮摘 0 条 = LRU 空或剩余全被引用，立即停（不会无限循环）。 */
+    for (;;) {
+        const int n = dcache_prune_unused(32);
+        if (n == 0) break;
+        total += n;
+    }
+
+    return total;
+}

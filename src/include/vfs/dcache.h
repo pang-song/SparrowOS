@@ -78,6 +78,20 @@ void dput(dentry_t* d);
  * 要求此时无活动引用（d_count == 0）；有引用的跳过并继续。 */
 int dcache_drain_sb(superblock_t* sb);
 
+/* ── 缓存回收（M7-1）──
+ * 从 LRU 摘最多 nr 个 d_count==0 的 dentry：摘哈希桶 / s_dentries / 父
+ * d_subdirs / inode 别名 / LRU，锁外 vfs_inode_put + vfs_dentry_free。
+ * 返回实际摘掉条数。根 dentry（无父、被 sb 钉住）不会进 LRU，天然不摘。
+ * 调用者不持 g_dcache.lock。
+ *
+ * 父链「先子后父」：free 子会 dput(parent)，父归零后进 LRU，由下一轮处理；
+ * 因此单次调用可能看不到刚进 LRU 的父，重复调用 / prune_all 才会收敛。 */
+int dcache_prune_unused(uint32_t nr);
+
+/* 反复调用 dcache_prune_unused，直到某一轮摘掉 0 条（LRU 空或剩余全被引用）。
+ * 返回累计摘掉条数；每轮 0 即停，不会无限循环。 */
+int dcache_prune_all(void);
+
 /* ── rename 的缓存迁移（M4-3）──
  * 把**已入哈希的正项** dentry 迁到新父 / 新名字：摘旧桶 → 摘 LRU / 旧父
  * d_subdirs → 换 name/parent → 重算 `(d_sb, 新父 ino, 新名)` 哈希 → 重插桶
