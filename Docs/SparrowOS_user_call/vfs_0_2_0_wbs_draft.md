@@ -67,7 +67,7 @@ WBS 必须先把 ABI 与对象骨架冻结，再让 tmpfs 和测试夹具并行�
 |---|---|---|---|
 | **M0** | 地基：ABI + 锁档案 + 模块骨架 + 咬合复核 | `struct stat/statfs/linux_dirent64` 布局 `static_assert` 过；锁档案登记 VFS 锁族；`Vfs_module` 进构建；`scripts/build_image.sh` 绿；TCG `RESULT=KSHELL` 且 `REASON=MATCH` | — |
 | **M1** | VFS 对象骨架：view/mount/sb/inode/dentry/hash | 宿主单测（身份唯一、引用计数、mount/umount 摘链）全绿；构建绿；TCG KSHELL 无回归 | M0 |
-| **M2** | tmpfs 最小闭环 + `tmpfs_test` + SPDB runner（**本轮执行终点**） | 私有 view 显式 `mount / 1024 256` 后建文件、写、读回一致；`leakcheck` 全 0；`basic.tmt` SPDB 全绿；构建/TCG 绿 | M1 |
+| **M2** | tmpfs 最小闭环 + `tmpfs_test` + SPDB runner（**本轮执行终点，2026-12-13 已判绿**） | 私有 view 显式 `mount / 1024 256` 后建文件、写、读回一致；`leakcheck` 全 0；`basic.tmt` SPDB 全绿；构建/TCG 绿 | M1 |
 | **M3** | 生产面：fd→handle→file、`process->fds`、`process->view`、console 泛化、读写 syscall — **推迟到 0.2.0.1，M2 后重新规划** | 0.2.0.1 重排时确定；M2 之前不做 | M2 |
 | **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效 | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
 | **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd` | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
@@ -342,3 +342,41 @@ WP: <编号>
 - `Docs/LockDiscipline.md`（锁分法与锁序唯一总表）
 - `Docs/CONSTITUTION.md` §1.3（构建）、§3.3（锁）、§7（史官纪律）
 - `Tools/spdb/README.md`、`Tools/kshell-ci/run-script.sh`
+
+---
+
+## 11. M2 收口记录（2026-12-13）
+
+**判绿证据（全部实跑）**
+
+| 门禁 | 结果 |
+|---|---|
+| `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=232 |
+| `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=373 |
+| `scripts/build_image.sh` | EXIT=0，零编译警告 |
+| `Tools/tcg-trace --stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
+| SCRIPT `tmpfs_smoke.txt` | `RESULT=OK failed=0`；末次 `LEAK 0/0/0` |
+| SPDB `basic.tmt`（`tmpfs_test_e2e.sh --accel tcg`） | `RESULT=PASS passed=23 failed=0`，含 `expect_leak_zero` |
+
+**本阶段交付的代码面**
+
+- VFS core：对象/引用计数、全局 dcache + inode_hash、view/mount/path、
+  路径解析、open/mkdir/unlink/rmdir、read/write/lseek/fstat/truncate/fsync。
+- tmpfs：sb/inode 容器、目录真相（树+创建序链）、名字操作、页数据面、
+  ENOSPC/页释放、根挂载与子挂载、显式 mount 参数。
+- `tmpfs_test`：持久 ctx + 私有 view + `file_t*[256]` + 管理命令 + 文件命令。
+- CI：`Tools/kshell-ci/tmpfs_test_spdb.py`、`tmpfs_test_e2e.sh`、
+  `tests/tmpfs/0.2.0/basic.tmt`。
+
+**遗留到后续切片的口径（不在 M2 拍）**
+
+1. `pin_count` 是否参与 truncate/release 跳过判断 → **0.2.3**（shrinkable 路径必须看）。
+2. write 中途 `-ENOMEM` 的整笔回滚 vs 保留前缀 → **0.2.0.1**（syscall 面定短写语义）。
+3. 跨 sb 路径事务的两级 `s_vfs_lock` → **M4 rename/link**（并同 commit 更新 `LockDiscipline.md`）。
+4. `tests/` 被 `.gitignore` 整目录忽略；`.tmt` 用 `git add -f` 收录。
+   若将来测试源码变多，再单独开一笔改成「忽略二进制、放行 `tests/**/*.tmt`」。
+5. `krwlock` 宿主桩目前在 `vfs_host_test.cpp` / `tmpfs_host_test.cpp` 各一份；
+   第三个宿主测试出现时抽公共 shim。
+
+**下一步**：按 §0.5 暂停，与设计方重排 M3（0.2.0.1 syscall 面）与
+M4–M7（tmpfs 完全体剩余）的顺序。
