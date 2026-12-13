@@ -30,6 +30,8 @@
 int tmpfs_lookup(inode_t* dir, dentry_t* candidate, inode_t** out_inode);
 int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
                  inode_t** out_inode);
+int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+                uint32_t rdev, inode_t** out_inode);
 int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
                 inode_t** out_inode);
 int tmpfs_unlink(inode_t* dir, dentry_t* dentry);
@@ -203,13 +205,13 @@ static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
 }
 
 /* M2-2a 填名字操作五槽；M4-4 补 link；M5-1 补 symlink / readlink；M5-2 补
- * getdents；M6-1 补 fallocate；mknod/stat 仍为空（空 = 不支持，VFS 翻
- * -EOPNOTSUPP），归 M6-3；truncate 归 M2-2b。表指针恒非空。 */
+ * getdents；M6-1 补 fallocate；M6-3 补 mknod（0.2.0 空桩，只建 inode）；
+ * stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP）。truncate 归 M2-2b。表指针恒非空。 */
 static const inode_ops g_tmpfs_inode_ops = {
     .lookup    = tmpfs_lookup,
     .create    = tmpfs_create,
     .mkdir     = tmpfs_mkdir,
-    .mknod     = nullptr,
+    .mknod     = tmpfs_mknod,
     .symlink   = tmpfs_symlink,
     .unlink    = tmpfs_unlink,
     .rmdir     = tmpfs_rmdir,

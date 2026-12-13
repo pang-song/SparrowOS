@@ -9,8 +9,8 @@
  *   · 目标 inode 的所有权经 `out_inode` 转交 VFS（命中/新建都带一个引用）。
  *
  * 名字比较与目录条目操作只走 `tmpfs_dir_*`（名字真相唯一入口），不另开第二套
- * 索引。正向能力：create=REG、mkdir=DIR、link=REG/LNK 再挂一个名字；
- * mknod/symlink 等归 M5/M6。
+ * 索引。正向能力：create=REG、mkdir=DIR、link=REG/LNK 再挂一个名字、
+ * mknod=REG/CHR/BLK（0.2.0 空桩，只建 inode）。
  *
  * 引用纪律（每条失败路径成对）：
  *   · `tmpfs_inode_new` 成功 → 调用者持 1 个引用；
@@ -29,7 +29,8 @@
 
 #include "vfs/vfs.h"            /* inode_t / dentry_t / vfs_inode_get */
 #include "abi/usercall_abi.h"   /* EINVAL_V / ENOTDIR_V / ENOENT_V / EEXIST_V /
-                                 * EISDIR_V / ENOTEMPTY_V / ENAMETOOLONG_V */
+                                 * EISDIR_V / ENOTEMPTY_V / ENAMETOOLONG_V /
+                                 * EOPNOTSUPP_V */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（i_lock） */
 
 namespace {
@@ -112,6 +113,57 @@ int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
     }
 
     *out_inode = ino;           /* 所有权转交 VFS（仍是分配时的那个引用） */
+    return 0;
+}
+
+/* ════════════════════════════════ mknod ══════════════════════════════ */
+
+/* 0.2.0 空桩（§5.2）：只建 inode，不做设备接线。类型白名单与 VFS 同口径；
+ * FIFO/SOCK（无 pipe/socket 子系统）与目录（走 mkdir）→ -EOPNOTSUPP。
+ * `i_fop` 仍是 tmpfs file_ops——打开会被 VFS 的 ENODEV 拦住，后端不另造 fops。 */
+int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+                uint32_t rdev, inode_t** out_inode)
+{
+    if (out_inode) *out_inode = nullptr;
+    if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL_V);
+
+    const uint32_t type = mode & static_cast<uint32_t>(S_IFMT);
+    if (type != static_cast<uint32_t>(S_IFREG) &&
+        type != static_cast<uint32_t>(S_IFCHR) &&
+        type != static_cast<uint32_t>(S_IFBLK)) {
+        return -static_cast<int>(EOPNOTSUPP_V);
+    }
+
+    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR_V);
+
+    const char*    name     = new_dentry->d_name;
+    const uint16_t name_len = new_dentry->d_name_len;
+
+    int ret = tmpfs_name_check(dir, name, name_len);
+    if (ret != 0) return ret;
+
+    /* 判重在分配之前：命中就不消耗 ino 号、不建条目。 */
+    if (tmpfs_dir_find(dir, name, name_len) != nullptr) {
+        return -static_cast<int>(EEXIST_V);
+    }
+
+    inode_t* ino = nullptr;
+    ret = tmpfs_inode_new(dir->i_sb, type | (mode & 07777u), &ino);
+    if (ret != 0) return ret;   /* *out_inode 保持 nullptr */
+
+    /* 设备号：新建 inode 尚未发布（无 dentry / 无目录条目），单写者，
+     * 不需要 i_lock。非设备节点按调用方给的 rdev 原样落值（通常为 0）。 */
+    ino->i_rdev = rdev;
+
+    /* 目录条目接管 target 的一个引用；失败则回滚刚建的 inode。 */
+    ret = tmpfs_dir_add(dir, ino, name, name_len, nullptr);
+    if (ret != 0) {
+        ino->i_nlink = 0;        /* 尚无名字挂着：置 0 后 put 触发销毁 */
+        vfs_inode_put(ino);
+        return ret;
+    }
+
+    *out_inode = ino;           /* 所有权转交 VFS */
     return 0;
 }
 

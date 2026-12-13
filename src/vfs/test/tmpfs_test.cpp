@@ -244,7 +244,9 @@ void print_usage(exec_log_slice& out)
               "  lseek <fd> <off> <whence>               seek; prints new offset\n"
               "  fstat <fd>                              print stat fields\n"
               "  fsync <fd>                              flush (tmpfs: no-op)\n"
+              "  ioctl <fd>                              ioctl probe (tmpfs: ENOTTY)\n"
               "  mkdir <path> <mode>                     mkdir (mode octal)\n"
+              "  mknod <path> <mode> <rdev>              create REG/CHR/BLK node (mode octal)\n"
               "  rmdir <path> / unlink <path>            remove dir / file\n"
               "  rename <old> <new> [flags]              rename / move (flags 0|1)\n"
               "  link <old> <new>                        hard link (non-dir source)\n"
@@ -876,6 +878,36 @@ KURD_t cmd_fsync(const line_t* line, exec_log_slice& out)
 }
 
 // ══════════════════════════════════════════════════════════════
+// 子命令：ioctl（M6-3 空桩）
+//   · ioctl <fd>（tokens 3）：cmd / arg 固定传 0；
+//   · 合法 file 一律 -ENOTTY（25），按预期错误打 TMPFS_TEST_ERR 25；
+//   · 坏 fd 由 fd_slot 打 EBADF（9）。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_ioctl(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    const int rc = vfs_ioctl(f, 0, 0);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    /* 0.2.0 不会成功；保留成功分支只为与其它命令同形。 */
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
 // 子命令：mkdir / rmdir / unlink / truncate
 // ══════════════════════════════════════════════════════════════
 KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
@@ -899,6 +931,50 @@ KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
 
     const int rc = vfs_mkdir(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
                              path, mode);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：mknod（M6-3）
+//   · mknod <path> <mode> <rdev>（tokens 5）；mode 按八进制原始字节解析
+//     （`020644` / `20644` 都行），rdev 十进制 / 0x；
+//   · 0.2.0 空桩：只建 REG/CHR/BLK inode（stat / rdev 可见），打开 -ENODEV；
+//   · 预期错误（EEXIST 17 / ENOENT 2 / EINVAL 22 / EOPNOTSUPP 95 /
+//     ENOSPC 28）→ TMPFS_TEST_ERR 正数 + 成功返回；
+//   · 参数写错才是 harness 错误。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_mknod(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 5) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    uint32_t mode = 0;
+    if (!token_to_mode(line->tokens[3], &mode)) {
+        return harness_err(out, "bad-mode", LOC_FILE);
+    }
+
+    uint64_t rdev64 = 0;
+    if (!token_to_u64(line->tokens[4], &rdev64) || rdev64 > UINT32_MAX) {
+        return harness_err(out, "bad-rdev", LOC_FILE);
+    }
+
+    const int rc = vfs_mknod(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                             path, mode, static_cast<uint32_t>(rdev64));
     if (rc != 0) {
         print_errno(out, rc);
         return KURD_t{};
@@ -1447,7 +1523,9 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "lseek"))    return cmd_lseek(line, out);
     if (token_is_literal(sub, "fstat"))    return cmd_fstat(line, out);
     if (token_is_literal(sub, "fsync"))    return cmd_fsync(line, out);
+    if (token_is_literal(sub, "ioctl"))    return cmd_ioctl(line, out);
     if (token_is_literal(sub, "mkdir"))    return cmd_mkdir(line, out);
+    if (token_is_literal(sub, "mknod"))    return cmd_mknod(line, out);
     if (token_is_literal(sub, "rmdir"))    return cmd_rmdir(line, out);
     if (token_is_literal(sub, "unlink"))   return cmd_unlink(line, out);
     if (token_is_literal(sub, "rename"))   return cmd_rename(line, out);

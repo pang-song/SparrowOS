@@ -154,6 +154,37 @@ unlink /i/f
 umount /i
 rmdir /i
 
+# ── 6c. M6-3：mknod 空桩 + fsync + ioctl 错误面 ──
+#   · CHR/BLK 节点只建 inode：stat/rdev 可见性由宿主测试硬断言；0.2.0 设备
+#     fd 打不开（-ENODEV），所以在 tmt 里只能验 open 拒绝；
+#   · REG 节点走普通文件路径：open 写读回 + fstat（打印，无捕获）；
+#   · fsync 普通 fd / 目录 fd 都是 0；ioctl 合法 fd → 25、坏 fd → 9。
+mknod /c 020644 4660
+expect_err 19 open /c 0
+expect_err 19 open /c 2
+mknod /b 060600 4660
+expect_err 19 open /b 0
+mknod /r 0100644 0
+open /r 0x242 -> mr
+write $mr hello
+lseek $mr 0 0
+readhex $mr 5 -> m6r
+expect m6r == 68656c6c6f
+fstat $mr
+fsync $mr
+open / 0 -> md
+fsync $md
+expect_err 25 ioctl $mr
+expect_err 25 ioctl $md
+expect_err 9 ioctl 200
+expect_err 95 mknod /bad 010644 0
+expect_err 17 mknod /r 0100644 0
+close $md
+close $mr
+unlink /c
+unlink /b
+unlink /r
+
 # ── 7. 清理 + 泄漏判据 ──
 leakcheck
 reset

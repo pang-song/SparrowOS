@@ -171,6 +171,14 @@ int open_locked(vfs_view_t* view, const path_t* base, const char* path,
 
     if (want_dir) { path_put(p); return vfs_err(ENOTDIR_V); }
 
+    /* 设备 / FIFO / SOCK 节点（M6-3 空桩）：0.2.0 没有设备打开语义 →
+     * -ENODEV。LNK 不在此列：不开 O_NOFOLLOW 时 walk 已跟随目标展开，
+     * 带 O_NOFOLLOW 时上面的 ELOOP 先回；这里留 LNK 判断只为防御。 */
+    if (!SPARROW_S_ISREG(ino->i_mode) && !SPARROW_S_ISLNK(ino->i_mode)) {
+        path_put(p);
+        return vfs_err(ENODEV_V);
+    }
+
     /* O_TRUNC：只对可写的 REG 生效。O_RDONLY|O_TRUNC 按 §5.2 的建议给 -EINVAL
      * （Linux 在这里是「未定义」；草案把它定成显式错误，便于测试打）。 */
     if (flags & O_TRUNC) {
@@ -358,6 +366,70 @@ int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
 
     /* 发布：d_add 接管 ino 引用（负项走同一条，nullptr 不入别名链）。 */
     d_add(cand, ino);
+    dput(cand);                 /* 归零 → 进 LRU；缓存继续持有对象 */
+    path_put(par);
+    return 0;
+}
+
+/* ═══════════════════════════════════ mknod ═══════════════════════════════ */
+
+/* 0.2.0 空桩：只建 inode（stat / rdev 可见），打开一律 -ENODEV。
+ * 事务形状与 vfs_mkdir 完全一致：锁前只判类型（不必进临界区），锁内做
+ * path_parent / 名字检查 / 已存在检查 / 后端 mknod / dcache 实例化。 */
+int vfs_mknod(vfs_view_t* view, const path_t* base, const char* path,
+              uint32_t mode, uint32_t rdev)
+{
+    if (!view || !path) return vfs_err(EINVAL_V);
+
+    /* 类型白名单：REG / CHR / BLK。FIFO/SOCK（无 pipe/socket 子系统）与
+     * 目录（走 mkdir）都拒绝，与 §5.2「mknod（0.2.0 进，空桩）」一致。 */
+    const uint32_t type = mode & S_IFMT;
+    if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK) {
+        return vfs_err(EOPNOTSUPP_V);
+    }
+
+    superblock_t* sb = open_target_sb(view, base, path);
+    if (!sb) return vfs_err(ENOENT_V);
+
+    krwlock_unique_guard g(sb->s_vfs_lock);
+
+    path_t par{};
+    const char* name = nullptr;
+    uint16_t    nlen = 0;
+    int ret = vfs_path_parent(view, base, path, &par, &name, &nlen);
+    if (ret != 0) return ret;
+
+    if (name_is_dot_or_dotdot(name, nlen)) {
+        path_put(par);
+        return vfs_err(EINVAL_V);
+    }
+
+    inode_t* pin = par.dentry->d_inode;
+    const inode_ops* iop = pin ? pin->i_op : nullptr;
+    if (!iop || !iop->mknod) { path_put(par); return vfs_err(EOPNOTSUPP_V); }
+
+    /* 已存在：缓存正项直接 EEXIST；负项不可信（同 mkdir，照旧问后端）。 */
+    {
+        dentry_t* hit = d_lookup(par.dentry->d_sb, par.dentry, name, nlen);
+        if (hit) {
+            const bool positive = (hit->d_inode != nullptr);
+            dput(hit);
+            if (positive) { path_put(par); return vfs_err(EEXIST_V); }
+        }
+    }
+
+    dentry_t* cand = vfs_dentry_alloc(par.dentry->d_sb, par.dentry, name, nlen);
+    if (!cand) { path_put(par); return vfs_err(ENOMEM_V); }
+
+    inode_t* ino = nullptr;
+    ret = iop->mknod(pin, cand, mode, rdev, &ino);
+    if (ret != 0) {
+        dput(cand);             /* 未入链：dput 到 0 直接释放 */
+        path_put(par);
+        return ret;
+    }
+
+    d_add(cand, ino);           /* 接管 ino 引用 */
     dput(cand);                 /* 归零 → 进 LRU；缓存继续持有对象 */
     path_put(par);
     return 0;
@@ -658,4 +730,16 @@ int vfs_fsync(file_t* f)
     /* 没有 fsync 后端 = 无脏数据需要落盘（tmpfs 常态）。 */
     if (!f->f_op || !f->f_op->fsync) return 0;
     return f->f_op->fsync(f);
+}
+
+/* ═══════════════════════════════════ ioctl ═══════════════════════════════ */
+
+/* 0.2.0 空桩：tmpfs 没有任何 ioctl 命令，合法 file 一律 -ENOTTY
+ * （Linux 对「设备不支持该命令」的口径）。cmd / arg 不解释。 */
+int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg)
+{
+    (void)cmd;
+    (void)arg;
+    if (!f) return vfs_err(EINVAL_V);
+    return vfs_err(ENOTTY_V);
 }

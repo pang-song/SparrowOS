@@ -3247,6 +3247,181 @@ static void test_statfs()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M6-3：mknod 空桩 + fsync + ioctl 错误面
+ *
+ * 覆盖 §5.2「mknod（0.2.0 进，空桩）」：
+ *   1) CHR / BLK：建 inode、stat / rdev 可见；open → -ENODEV（RDONLY / RDWR）；
+ *   2) REG：mknod 建普通文件，open / 写 / 读正常；
+ *   3) 错误面：FIFO / SOCK / DIR → -EOPNOTSUPP；已存在 → -EEXIST；
+ *      父不存在 → -ENOENT；"." / ".." → -EINVAL；
+ *   4) fsync：普通 fd 与目录 fd 都是 0；ioctl：合法 file → -ENOTTY、null → -EINVAL；
+ *   5) 收尾计数归零。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_mknod()
+{
+    const int E_INVAL      = e(EINVAL_V);
+    const int E_NOENT      = e(ENOENT_V);
+    const int E_EXIST      = e(EEXIST_V);
+    const int E_OPNOTSUPP  = e(EOPNOTSUPP_V);
+    const int E_NODEV      = e(ENODEV_V);
+    const int E_NOTTY      = e(ENOTTY_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "mknod: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 64, 16 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "mknod: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = mnt->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+
+    /* ── 1. CHR：建 → 路径 walk 读 mode/rdev → open ENODEV ── */
+    check(vfs_mknod(view, nullptr, "/c",
+                    static_cast<uint32_t>(S_IFCHR) | 0644u, 0x1234u) == 0,
+          "mknod: create CHR /c");
+    {
+        path_t p{};
+        check(vfs_path_walk(view, nullptr, "/c", 0, &p) == 0,
+              "mknod: walk /c");
+        inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
+        check(ino != nullptr, "mknod: /c inode present");
+        if (ino) {
+            check((ino->i_mode & S_IFMT) == S_IFCHR,
+                  "mknod: /c mode is CHR");
+            check((ino->i_mode & 07777u) == 0644u,
+                  "mknod: /c perms 0644");
+            check_u64(ino->i_rdev, 0x1234u, "mknod: /c i_rdev == 0x1234");
+            check_u64(ino->i_nlink, 1, "mknod: /c i_nlink == 1");
+            check(ino->i_fop == tmpfs_file_ops(),
+                  "mknod: /c i_fop is tmpfs file_ops");
+        }
+        path_put(p);
+    }
+    {
+        file_t* f = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/c", O_RDONLY, 0, &f) == E_NODEV,
+              "mknod: open /c RDONLY -> -ENODEV");
+        check(f == nullptr, "mknod: failed device open clears *out");
+        check(vfs_open(view, nullptr, "/c", O_RDWR, 0, &f) == E_NODEV,
+              "mknod: open /c RDWR -> -ENODEV");
+        check(f == nullptr, "mknod: failed device open clears *out (RDWR)");
+    }
+
+    /* ── 2. BLK：同样可建、open ENODEV、path walk 可见 rdev ── */
+    check(vfs_mknod(view, nullptr, "/b",
+                    static_cast<uint32_t>(S_IFBLK) | 0600u, 0x5678u) == 0,
+          "mknod: create BLK /b");
+    {
+        path_t p{};
+        check(vfs_path_walk(view, nullptr, "/b", 0, &p) == 0,
+              "mknod: walk /b");
+        inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
+        if (ino) {
+            check((ino->i_mode & S_IFMT) == S_IFBLK,
+                  "mknod: /b mode is BLK");
+            check((ino->i_mode & 07777u) == 0600u,
+                  "mknod: /b perms 0600");
+            check_u64(ino->i_rdev, 0x5678u, "mknod: /b i_rdev == 0x5678");
+        } else {
+            check(false, "mknod: /b inode present");
+        }
+        path_put(p);
+    }
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/b", O_RDONLY, 0, &f) == E_NODEV,
+              "mknod: open /b RDONLY -> -ENODEV");
+        check(f == nullptr, "mknod: failed BLK open clears *out");
+    }
+
+    /* ── 3. REG：mknod 建普通文件，open / 写 / 读正常 ── */
+    check(vfs_mknod(view, nullptr, "/r",
+                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == 0,
+          "mknod: create REG /r");
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/r", O_RDWR, 0, &f) == 0,
+              "mknod: open /r RDWR");
+        if (f) {
+            check(vfs_write(f, "hi", 2) == 2, "mknod: write /r");
+            check(vfs_lseek(f, 0, SEEK_SET) == 0, "mknod: rewind /r");
+            char rb[4] = {};
+            check(vfs_read(f, rb, 2) == 2, "mknod: read /r");
+            check(rb[0] == 'h' && rb[1] == 'i', "mknod: /r content 'hi'");
+
+            sparrow_stat st{};
+            check(vfs_fstat(f, &st) == 0, "mknod: fstat /r");
+            check((st.st_mode & S_IFMT) == S_IFREG, "mknod: /r st_mode REG");
+            check_u64(st.st_rdev, 0, "mknod: /r st_rdev == 0");
+
+            /* fsync：普通 fd 返回 0（tmpfs 无写回）。 */
+            check(vfs_fsync(f) == 0, "mknod: fsync(REG fd) -> 0");
+            /* ioctl：合法 file 一律 -ENOTTY。 */
+            check(vfs_ioctl(f, 0, 0) == E_NOTTY,
+                  "mknod: ioctl(file) -> -ENOTTY");
+            vfs_file_put(f);
+        }
+    }
+
+    /* 目录 fd：fsync → 0；ioctl → -ENOTTY。 */
+    {
+        file_t* dfd = nullptr;
+        check(vfs_open(view, nullptr, "/", O_RDONLY, 0, &dfd) == 0,
+              "mknod: open / as dir fd");
+        if (dfd) {
+            check(vfs_fsync(dfd) == 0, "mknod: fsync(dir fd) -> 0");
+            check(vfs_ioctl(dfd, 0, 0) == E_NOTTY,
+                  "mknod: ioctl(dir fd) -> -ENOTTY");
+            vfs_file_put(dfd);
+        }
+    }
+    check(vfs_ioctl(nullptr, 0, 0) == E_INVAL,
+          "mknod: ioctl(nullptr) -> -EINVAL");
+
+    /* ── 4. 错误面 ── */
+    check(vfs_mknod(view, nullptr, "/fifo",
+                    static_cast<uint32_t>(S_IFIFO) | 0644u, 0) == E_OPNOTSUPP,
+          "mknod: FIFO -> -EOPNOTSUPP");
+    check(vfs_mknod(view, nullptr, "/sock",
+                    static_cast<uint32_t>(S_IFSOCK) | 0644u, 0) == E_OPNOTSUPP,
+          "mknod: SOCK -> -EOPNOTSUPP");
+    check(vfs_mknod(view, nullptr, "/dir",
+                    static_cast<uint32_t>(S_IFDIR) | 0755u, 0) == E_OPNOTSUPP,
+          "mknod: DIR -> -EOPNOTSUPP (mknod 不建目录)");
+    check(vfs_mknod(view, nullptr, "/c",
+                    static_cast<uint32_t>(S_IFCHR) | 0644u, 0) == E_EXIST,
+          "mknod: existing /c -> -EEXIST");
+    check(vfs_mknod(view, nullptr, "/nope/x",
+                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_NOENT,
+          "mknod: missing parent -> -ENOENT");
+    check(vfs_mknod(view, nullptr, ".",
+                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_INVAL,
+          "mknod: \".\" -> -EINVAL");
+    check(vfs_mknod(view, nullptr, "..",
+                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_INVAL,
+          "mknod: \"..\" -> -EINVAL");
+
+    /* ── 5. 收尾：删节点、计数归零 ── */
+    check(vfs_unlink(view, nullptr, "/c") == 0, "mknod: unlink /c");
+    check(vfs_unlink(view, nullptr, "/b") == 0, "mknod: unlink /b");
+    check(vfs_unlink(view, nullptr, "/r") == 0, "mknod: unlink /r");
+    check_u64(info->nr_inodes, 1, "mknod: only root inode left");
+    check_u64(info->nr_pages, 0, "mknod: no pages allocated");
+    check(g_frames_outstanding == 0, "mknod: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "mknod: umount / -> 0");
+    check(view->root == nullptr, "mknod: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "mknod: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "mknod: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -3432,8 +3607,8 @@ int main()
               iop->mkdir != nullptr && iop->unlink != nullptr &&
               iop->rmdir != nullptr,
           "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
-    check(iop->mknod == nullptr && iop->stat == nullptr,
-          "inode_ops: M6-3 members still null (mknod/stat)");
+    check(iop->mknod != nullptr, "inode_ops: mknod filled (M6-3)");
+    check(iop->stat == nullptr, "inode_ops: stat still null (M6-3 not in scope)");
     check(iop->fallocate != nullptr, "inode_ops: M6-1 fallocate filled");
     check(iop->getdents == tmpfs_getdents,
           "inode_ops: getdents filled (M5-2)");
@@ -3819,6 +3994,9 @@ int main()
 
     // ── 14m. M6-2：statfs + 限额 / ENOSPC 对账 ──
     test_statfs();
+
+    // ── 14n. M6-3：mknod 空桩 + fsync + ioctl 错误面 ──
+    test_mknod();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

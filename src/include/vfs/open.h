@@ -46,6 +46,14 @@ int vfs_open(vfs_view_t* view, const path_t* base, const char* path,
 int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
               uint32_t mode);
 
+/* ── 建设备 / 普通文件节点（M6-3，0.2.0 空桩）──
+ * 类型白名单：S_IFREG / S_IFCHR / S_IFBLK；FIFO / SOCK / 目录 / 其他
+ * → -EOPNOTSUPP。名字语义同 vfs_mkdir（"." / ".." → -EINVAL、已存在 →
+ * -EEXIST、父不存在 → -ENOENT）。rdev 原样落进 inode->i_rdev。
+ * 成功 0，失败 -errno。设备节点只建 inode；打开由 open 层拒绝（-ENODEV）。 */
+int vfs_mknod(vfs_view_t* view, const path_t* base, const char* path,
+              uint32_t mode, uint32_t rdev);
+
 /* ── 删名字 ──
  * unlink 对目录 → 后端 -EISDIR；rmdir 对非目录 → -ENOTDIR、非空 → -ENOTEMPTY。
  * 名字为 "." / ".." → -EINVAL。成功后 dentry 立刻 `d_drop`（负项/摘链在本
@@ -101,3 +109,8 @@ int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
  * `f_op->fsync` 为空（tmpfs 常态）→ 0；否则透传后端返回值。
  * f 为空 → -EINVAL。 */
 int vfs_fsync(file_t* f);
+
+/* ── ioctl（M6-3，0.2.0 空桩）──
+ * 0.2.0 tmpfs 没有任何 ioctl：f 为空 → -EINVAL；合法 file → -ENOTTY。
+ * cmd / arg 不解释（留给 0.2.2.5 再接线）。 */
+int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg);
