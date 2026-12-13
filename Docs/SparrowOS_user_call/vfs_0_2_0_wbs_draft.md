@@ -48,11 +48,17 @@ WBS 必须先把 ABI 与对象骨架冻结，再让 tmpfs 和测试夹具并行�
 | D6 | 宿主单测只测纯逻辑，分配器用 fake | 不变 |
 | D7 | **syscall 面（接线 + 用户 smoke）不在 0.2.0.0**；0.2.0.0 不接新 syscall | **M3 整包推迟到 0.2.0.1** |
 | D8 | `super_ops` 加 `put_super` 释放后端 `s_fs_info`（实现期发现的生命周期缺口） | 结构草案 §3.8 已同步为 Q18；内部 vtable，非 UABI |
+| D9 | **0.2.0.x 不溶解 initramfs.img**；用户程序仍由现有 initramfs 查表加载 | 不碰 `src/init/`；根挂载留到 0.2.1 |
+| D10 | **不立 kshell 级 view**；`uexec` 的用户进程共享 `tmpfs_test` 私有 view（`vfs_view_get`），前置必须先 `tmpfs_test mount /` | 新增 0.2.0.x 应急桥 `vfs_tmpfs_test_view_acquire()`；详见 `vfs_0.2.0.1_vfs_usercall.md` §1/§4 |
+| D11 | **fd 表正规化**：每 `process` 一棵 `{fd, file_t*}` 红黑树，节点存 `file_t*` 以便共享；本版**不建 handle 表**（`file_t::f_handle` 恒 0） | `process::fds` + `fd_lock`（`kmutex`）；见 `vfs_0.2.0.1_vfs_usercall.md` §2 |
+| D12 | fd **0/1/2 不进红黑树**，继续走 `process::out[2]` 环；`read(0)`/`close(1|2)` → `-EBADF` | `do_write` 原分支保留，fd≥3 才查表 |
 
-### 本轮执行边界（重要）
+### 执行边界（2026-12-13 修订）
 
-**本轮只推 M0 → M1 → M2，M2 判绿后暂停**，由设计方与 PM 一起重新规划 M3
-（含 0.2.0.0 剩余 tmpfs 完全体 M4–M7 与 0.2.0.1 syscall 面的先后顺序）。
+~~本轮只推 M0 → M1 → M2，M2 判绿后暂停~~ 该边界已在同日解除：
+M2 判绿后设计方拍板 D9–D12，**下一段先做 M3（0.2.0.1），再做 M4–M7**。
+M3 的 syscall 接线现在合法；`src/user/syscall.cpp` 只按
+`vfs_0.2.0.1_vfs_usercall.md` §3 的六个调用接线，不顺手扩面。
 
 - 0.2.0.0 的「内核层」目标不因暂停而缩水：M4–M7 仍然是 0.2.0.0 的 tmpfs 完全体内容，
   只是**排序待定**；
@@ -68,15 +74,15 @@ WBS 必须先把 ABI 与对象骨架冻结，再让 tmpfs 和测试夹具并行�
 | **M0** | 地基：ABI + 锁档案 + 模块骨架 + 咬合复核 | `struct stat/statfs/linux_dirent64` 布局 `static_assert` 过；锁档案登记 VFS 锁族；`Vfs_module` 进构建；`scripts/build_image.sh` 绿；TCG `RESULT=KSHELL` 且 `REASON=MATCH` | — |
 | **M1** | VFS 对象骨架：view/mount/sb/inode/dentry/hash | 宿主单测（身份唯一、引用计数、mount/umount 摘链）全绿；构建绿；TCG KSHELL 无回归 | M0 |
 | **M2** | tmpfs 最小闭环 + `tmpfs_test` + SPDB runner（**本轮执行终点，2026-12-13 已判绿**） | 私有 view 显式 `mount / 1024 256` 后建文件、写、读回一致；`leakcheck` 全 0；`basic.tmt` SPDB 全绿；构建/TCG 绿 | M1 |
-| **M3** | 生产面：fd→handle→file、`process->fds`、`process->view`、console 泛化、读写 syscall — **推迟到 0.2.0.1，M2 后重新规划** | 0.2.0.1 重排时确定；M2 之前不做 | M2 |
+| **M3** | 生产面（0.2.0.1）：fd 红黑树、`process->view`、`uexec` 共享 tmpfs_test view、`openat/read/write/close/lseek/fstat` 接线 + 用户 smoke | 用户程序建 `/u.txt` 写 `hello`，`tmpfs_test` 同一 view 读回 `68656c6c6f`；未 mount 时 uexec 明确失败；旧 `uhello/uwrite*` 回归；构建/TCG 绿 | M2（已判绿） |
 | **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效 | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
 | **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd` | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
 | **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
 | **M7** | 回收与验收：dcache prune、泄漏、全矩阵 | 全 `.tmt` 回归绿 + SCRIPT smoke 绿 + 契约矩阵 tmpfs 列逐行填表 + `leakcheck` 全 0 + 文档收尾 | M6（顺序待重排） |
 
 **0.2.0 判绿 = M7 过**；M7 的判据直接抄主文档 §11 的 0.2.0 行，不另立标准。
-M3 推迟后，M4–M7 不再以 M3 为硬前置（它们只走内核 API + `tmpfs_test`），
-但**顺序与是否先补完全体再上 syscall**，等 M2 判绿后一并重排。
+M4–M7 不以 M3 为硬前置（它们只走内核 API + `tmpfs_test`）；2026-12-13
+拍板顺序为 **M3 先、M4–M7 后**，见 §0.5 D9–D12。
 
 ---
 
@@ -126,17 +132,26 @@ M3 推迟后，M4–M7 不再以 M3 为硬前置（它们只走内核 API + `tmp
 **M2 门禁**：`basic.tmt` 全绿 + `leakcheck` 全 0 + 构建/TCG 绿。
 这是 0.2.0 第一个「用户看得见」的里程碑：私有 view 里能建目录、写文件、读回、卸干净。
 
-### M3 生产面 fd / console / syscall（0.2.0.1，M2 后重排）
+### M3 生产面：fd 树 + view 共享 + syscall（0.2.0.1）
+
+> 设计正本：`Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md`。
+> 与旧 M3 的差异（D9–D12）：**不做 handle 表、不做 console 泛化、不溶解 initramfs**；
+> fd 直接映射 `file_t*`；用户进程共享 `tmpfs_test` 的私有 view。
 
 | # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
 |---|---|---|---|---|---|
-| M3-1 | handle + file + 生产 fd 表 | 全局 `handle_table_t`（handle 永不复用）、`fd_table_t`（fd→handle）、`process::fds` 初始化/回收、进程退出遍历关闭 | `src/include/vfs/handle.h`、`fd_table.h`、`src/vfs/handle.cpp`、`src/include/Scheduler/process.h`、`src/scheduler/process_teardown.cpp` | 宿主单测：fd 复用不复用 handle；退出后 file 引用归零 | L |
-| M3-2 | console 泛化（Q3） | fd 1/2 → 标准 `file_t` + 内置 `S_IFCHR` inode（rdev 5:1）；`file_ops.write` 接 `out_ring`；`f_private` 归 process；禁止 `f_inode==nullptr` | `src/vfs/console.cpp`、`src/user/syscall.cpp`（`do_write`）、`src/include/Scheduler/process.h` | `uhello` / `uwrite` 回归绿；写入内容与 0.1 逐字节一致 | L |
-| M3-3 | syscall 入口（读写面） | `openat/read/write/close/lseek/fstat` 接线；`copy_from_user` / `EFAULT`；class 表登记；未知 nr 仍 `-ENOSYS` | `src/user/syscall.cpp`、`src/include/abi/usercall_abi.h` | 编译 + 旧回归；按 D3 决定是否加最小用户 smoke | L |
-| M3-4 | `process->view` | 新进程持 view 引用；`uexec` 传递（可选项）；无 view → `-ENOENT`；reap 时 `vfs_view_put` | `src/include/Scheduler/process.h`、`src/user/uexec.cpp`、`src/scheduler/process_teardown.cpp` | 宿主/内核单测：进程退出后 view 计数归零；无 view 进程 open → `-ENOENT` | M |
-| M3-5 | fd 1/2 回归专项 | `uhello`/`uwrite` 跑一遍；`do_write` 的 short write / 环满阻塞语义不变 | 无代码或仅测试脚本 | TCG 用户态回归绿 | S |
+| M3-1 | fd 树 + 进程字段 | `process::fds`（`rb_map<uint32_t, file_t*>`，fd≥3）+ `fd_lock`（`kmutex`）；`vfs_fd_alloc/get/close/close_all`；`process` 创建/收尸接入；`LockDiscipline.md` 登记 `process::fd_lock` 替代 `fd_table::lock` | `src/include/Scheduler/process.h`、`src/include/vfs/fd_table.h`（新）、`src/vfs/fd_table.cpp`（新）、`src/vfs/CMakeLists.txt`、`src/scheduler/process_teardown.cpp`、`Docs/LockDiscipline.md`、`src/tests/vfs_host_test.cpp` | 宿主单测：最小空位分配、fd 复用、满 256 → `-EMFILE`、close 后 file 引用归零、两表项共享同一 `file_t` 时 refcount=2；构建/TCG 绿 | M |
+| M3-2 | `process->view` + uexec 共享 view | `process::view`；`vfs_tmpfs_test_view_acquire()`（无 view / 无 root → nullptr）；`creat_user_process` pkg.view（借入 + 进程 get）；uexec 取 view/失败提示；收尸 `vfs_view_put` | `src/include/Scheduler/process.h`、`src/include/vfs/tmpfs_test_bridge.h`（新）、`src/vfs/test/tmpfs_test.cpp`、`src/include/user/process_create.h`、`src/user/process_create.cpp`、`src/user/uexec.cpp`、`src/scheduler/process_teardown.cpp` | TCG：未 mount 时 uexec 失败且串口有明确提示；mount 后 uexec 成功；进程退出后 view refcount 回 1（tmpfs_test status/leakcheck 不变） | M |
+| M3-3 | syscall 入口（六个） | `openat/read/write/close/lseek/fstat`；`AT_FDCWD` + 绝对路径；fd 1/2 写环路径逐字节不变；fd≥3 走 VFS；`user_mem::write_span`（kernel→user 跨页）；class 表 + 未知 nr `-ENOSYS` | `src/user/syscall.cpp`、`src/include/abi/usercall_abi.h`、`src/include/user/user_mem.h`、`src/user/user_mem.cpp` | 旧回归 `uhello/uwrite/uwrite_seq` 不变；无 view → `-ENOENT`；`close(1)`/`read(0)` → `-EBADF` | L |
+| M3-4 | 用户程序 `uvfs` + 端到端 | `uvfs`：openat("/u.txt",O_CREAT|O_RDWR) → write "hello" → lseek → read → fstat → close → `UVFS_OK`；runtime 补六个 shim；initramfs 打包；SCRIPT 序列 + 串口断言 | `userland/0.1/apps/uvfs/main.cpp`（新）、`userland/0.1/CMakeLists.txt`、`userland/0.0/runtime/runtime.cpp`、`userland/0.0/include/user_runtime.h`、`configs/initramfs_config.json`、`scripts/kshell/vfs_smoke.txt`（新） | SCRIPT：`mount /` → `uexec /tests/uvfs` → `tmpfs_test open /u.txt` + `readhex` → `DATA 68656c6c6f`；`reset` 后 leak 全 0；TCG 绿 | L |
+| M3-5 | 回归与收口 | 跑 `uhello`/`uwrite`/`uwrite_seq` + 全部 `.tmt` + 宿主单测；记录 0.2.0.1 判绿证据 | 无代码或仅测试脚本 | 全绿；报告写进 WBS §12 | S |
 
-**M3 门禁**：旧用户态回归绿 + 构建/TCG 绿；syscall 面按 D3 的拍板决定验证深度。
+**M3 门禁**：`vfs_smoke.txt` 端到端绿（用户程序写的文件被 `tmpfs_test` 读回）+
+旧用户态回归绿 + 宿主单测 + 构建/TCG 绿。
+
+**顺序决定（2026-12-13）**：M3 先做，M4–M7 随后。理由：M3 只依赖 M2 已有的
+open/read/write 语义；M4–M7 是纯内核层补全，不阻塞 syscall 接线，后续按同一套
+接线方式追加 `mkdir/rename/...` 的调用号即可。
 
 ### M4 命名空间
 
@@ -191,9 +206,9 @@ M3 推迟后，M4–M7 不再以 M3 为硬前置（它们只走内核 API + `tmp
 | B4 | M1-4 → M2-1 | B3 | 单测先立，再开发后端 |
 | B5 | M2-2 → M2-3；M2-4 ∥ M2-6 | M2-1 | `tmpfs_test` 骨架与 Python runner 可并行（marker 协议已冻结） |
 | B6 | M2-5 | B5 | **本轮终点**：M2-5 判绿后暂停 |
-| — | **暂停，重新规划 M3 / 0.2.0.1 与 M4–M7 的顺序** | B6 | 0.2.0.0 不接新 syscall，见 §0.5 |
-| B7 | M3-*（0.2.0.1） | 重排后 | console 泛化会碰 `do_write`，不能与 syscall 接线并行 |
-| B8 | M4-1 → M4-2 → M4-3 → M4-4 | 重排后 | 同一文件 `namespace.cpp`，必须串行 |
+| — | ~~暂停，重新规划 M3 / 0.2.0.1 与 M4–M7 的顺序~~ **2026-12-13 已拍板：M3 先做，M4–M7 随后** | B6 | 见 §0.5 D9–D12 与 `vfs_0.2.0.1_vfs_usercall.md` |
+| B7 | M3-1 → M3-2 → M3-3 → M3-4 → M3-5（0.2.0.1） | M2 | 都碰 `process.h` / `syscall.cpp` / `uexec.cpp`，必须串行；M3-4 依赖前两包的产物 |
+| B8 | M4-1 → M4-2 → M4-3 → M4-4 | B7 | 同一文件 `namespace.cpp`，必须串行 |
 | B9 | M5-1 → M5-2 → M5-3 | B8 | 路径解析同一文件，串行 |
 | B10 | M6-1 ∥ M6-2 | B9 | `page.cpp` 与 `super.cpp` 分离 |
 | B11 | M6-3 → M6-4 → M7-1 → M7-2 → M7-3 → M7-4 | B10 | 收尾必须串行，验收不能并行拼凑 |
