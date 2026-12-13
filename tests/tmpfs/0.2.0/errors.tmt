@@ -1,0 +1,386 @@
+# errors.tmt — 0.2.0 错误矩阵回归（M6-4）
+#
+# 覆盖 §5.2 的主要负向码，逐条钉住 errno（Linux 正数编号）：
+#   EEXIST=17 / ENOTDIR=20 / EISDIR=21 / ENOTEMPTY=39 / ELOOP=40 /
+#   ENOSPC=28 / EMFILE=24 / EBADF=9 / EINVAL=22 / ENOENT=2 /
+#   ENODEV=19 / ENOTTY=25。
+#
+# 语法同 basic.tmt / tmpfs_test_cmd_draft.md §6.4：
+#   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
+#   · `expect_err <n>` / `expect_ok` / `expect_leak_zero` 作用于**下一行**命令；
+#   · `-> name` 捕获本行 marker 主值（open→fd）；
+#   · open flags：0=O_RDONLY、0x242=O_CREAT|O_RDWR|O_TRUNC、
+#     0x2c2=O_CREAT|O_EXCL|O_RDWR|O_TRUNC、0x20000=O_NOFOLLOW、
+#     0x10000=O_DIRECTORY。
+#
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 1024 256
+
+# ── 1. EEXIST(17)：mkdir / open(O_EXCL) / link / symlink 各自撞名 ──
+mkdir /d 0755
+expect_err 17
+mkdir /d 0755
+open /f 0x242 0644 -> f
+expect_err 17
+open /f 0x2c2
+link /f /g
+expect_err 17
+link /f /g
+symlink /f /l
+expect_err 17
+symlink /f /l
+
+# ── 2. ENOTDIR(20)：普通文件/符号链接当目录用 ──
+expect_err 20 open /f/x 0
+expect_err 20 mkdir /f/x 0755
+expect_err 20 unlink /f/x
+expect_err 20 rmdir /f
+expect_err 20 chdir /f
+expect_err 20 rmdir /l
+
+# ── 3. EISDIR(21)：目录不能 unlink / 不能以写方式打开 / 不能 fallocate ──
+expect_err 21 unlink /d
+expect_err 21 open /d 0x242
+expect_err 21 open /d 0x200
+expect_err 21 fallocate /d 0 0 4096
+
+# ── 4. ENOTEMPTY(39)：非空目录 rmdir 拒绝；清空后成功 ──
+mkdir /d/sub 0755
+expect_err 39 rmdir /d
+rmdir /d/sub
+expect_ok rmdir /d
+
+# ── 5. ELOOP(40)：符号链接环 / O_NOFOLLOW 命中最终链接 ──
+symlink /b /a
+symlink /a /b
+expect_err 40 open /a 0
+expect_err 40 open /l 0x20000
+
+# ── 6. ENOSPC(28)：页配额 1 页要 2 页；inode 配额 1 个再建文件 ──
+mkdir /s 0755
+mount /s 1 8
+open /s/f 0x242 0644 -> sf
+expect_err 28 fallocate /s/f 0 0 8192
+close $sf
+unlink /s/f
+umount /s
+rmdir /s
+mkdir /i 0755
+mount /i 8 1
+expect_err 28 open /i/x 0x242 0644
+umount /i
+rmdir /i
+
+# ── 7. EMFILE(24)：填满 256 槽后再开一个 ──
+# 先把 /f 的 fd 关掉，保证 0..255 全空；再准备 /e。
+close $f
+open /e 0x242 0644 -> efd
+close $efd
+# 生成段：256 次 open 填满 fd 表（槽位按 0..255 依次填满）。
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+open /e 0
+expect_err 24 open /e 0
+# 阶段收尾：reset 关闭全部 fd + 卸根；先确认到本阶段为止无泄漏。
+reset
+expect_leak_zero
+leakcheck
+# 后续组需要干净根：重新挂载。
+mount / 1024 256
+
+# ── 8. EBADF(9)：坏 fd 对 read/write/close/fstat/lseek/getdents/ioctl 一致 ──
+expect_err 9 read 200 1
+expect_err 9 write 200 78
+expect_err 9 close 200
+expect_err 9 fstat 200
+expect_err 9 lseek 200 0 0
+expect_err 9 getdents 200
+expect_err 9 ioctl 200
+
+# ── 9. EINVAL(22)：名字/参数/类型不合法的路径操作 ──
+mkdir /d 0755
+expect_err 22 mkdir /d/. 0755
+expect_err 22 unlink /d/.
+mkdir /d/sub 0755
+expect_err 22 rename /d /d/sub 0
+open /f 0x242 0644 -> ff
+expect_err 22 fallocate /f 0 0 0
+expect_err 22 readlink /f
+expect_err 22 lseek $ff -1 0
+close $ff
+unlink /f
+rmdir /d/sub
+rmdir /d
+
+# ── 10. ENOENT(2) / ENODEV(19) / ENOTTY(25) ──
+expect_err 2 open /nope 0
+expect_err 2 rmdir /nope
+expect_err 2 unlink /nope
+mknod /c 020644 4660
+expect_err 19 open /c 0
+open /r 0x242 0644 -> rf
+expect_err 25 ioctl $rf
+close $rf
+unlink /c
+unlink /r
+
+# ── 11. 收尾：清理 + 泄漏判据（reset 幂等，leakcheck 全 0）──
+leakcheck
+reset
+expect_leak_zero
+leakcheck
