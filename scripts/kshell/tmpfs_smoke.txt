@@ -1,8 +1,14 @@
-# tmpfs_test 最小冒烟（M2-4b：仅管理面）
-# 文件/目录命令（mkdir/open/...）在 M2-5 追加，这里不出现。
+# tmpfs_test 最小冒烟（M2-5：管理面 + 文件闭环）
 tmpfs_test mount / 1024 256
-tmpfs_test status
+tmpfs_test mkdir /a 0755
+tmpfs_test open /a/f 0x242 0644
+tmpfs_test write 0 hello
+tmpfs_test lseek 0 0 0
+tmpfs_test readhex 0 5
+tmpfs_test fstat 0
+tmpfs_test close 0
+tmpfs_test unlink /a/f
+tmpfs_test rmdir /a
 tmpfs_test leakcheck
-tmpfs_test fds
 tmpfs_test reset
 tmpfs_test leakcheck

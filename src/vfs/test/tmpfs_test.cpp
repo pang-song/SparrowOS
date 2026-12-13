@@ -10,9 +10,10 @@
 // 【0.2.0 只做内核层】syscall 接线与用户态 `vfstest` 推到 0.2.0.1 / 0.2.1，
 //   本命令只证明 VFS + file_ops + tmpfs 后端 + view 隔离的机制正确性。
 //
-// 【本包 = M2-4b：持久上下文 + 私有 view + 管理命令】
-//   mount / umount / reset / status / fds / leakcheck / help。
-//   文件与目录命令（mkdir/open/read/write/...）在 M2-5 追加，本包不注册。
+// 【本包 = M2-4b + M2-5：持久上下文 + 私有 view + 管理命令 + 文件/目录命令】
+//   M2-4b：mount / umount / reset / status / fds / leakcheck / help。
+//   M2-5：open / close / read / readhex / write / writehex / lseek / fstat /
+//          fsync / mkdir / rmdir / unlink / truncate。
 //
 // 【上下文生命周期（tmpfs_test_cmd_draft.md §3.1 / §4.1 / §7）】
 //   · `g_tmpfs_test_ctx` 是命名空间作用域的 POD，零初始化、无全局构造函数
@@ -49,6 +50,7 @@ inline constexpr uint8_t LOC_ENTRY  = 1;
 inline constexpr uint8_t LOC_MOUNT  = 2;
 inline constexpr uint8_t LOC_UMOUNT = 3;
 inline constexpr uint8_t LOC_RESET  = 4;
+inline constexpr uint8_t LOC_FILE   = 5;   /* 文件/目录命令（M2-5） */
 
 // ── 持久测试上下文（POD，零初始化；不放全局构造函数）──────────────
 // 字段与 tmpfs_test_cmd_draft.md §4.1 对齐（本包不需要 root_mnt / cmd_seq：
@@ -100,6 +102,70 @@ bool token_to_u64(const token_t& t, uint64_t* out)
 bool path_is_root(const char* path)
 {
     return path != nullptr && path[0] == '/' && path[1] == '\0';
+}
+
+// 带符号数字参数（lseek 的 off 允许负值）；只认十进制 / 0x 十六进制。
+bool token_to_i64(const token_t& t, int64_t* out)
+{
+    if (out == nullptr) return false;
+    if (t.type != TOKEN_TYPE_NUM_DEC && t.type != TOKEN_TYPE_NUM_HEX) return false;
+    *out = t.num_value;
+    return true;
+}
+
+// mode：八进制。`0755` 与 `755` 都接受（词法层会把 `0755` 当十进制 755，
+// 所以这里按**原始字节**重新解析，不信 num_value）。
+// 只收八进制数字（拒绝 8/9），长度 ≤ 7（避免 uint32 溢出）。
+bool token_to_mode(const token_t& t, uint32_t* out)
+{
+    if (t.str == nullptr || t.len == 0 || t.len > 7) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < t.len; ++i) {
+        const char c = t.str[i];
+        if (c < '0' || c > '7') return false;
+        v = (v << 3) | static_cast<uint32_t>(c - '0');
+    }
+    *out = v;
+    return true;
+}
+
+// fd 参数必须是十进制 uint32 且落在 [0, TMPFS_TEST_MAX_FDS)。
+bool token_to_fd(const token_t& t, uint32_t* out)
+{
+    if (out == nullptr) return false;
+    if (t.type != TOKEN_TYPE_NUM_DEC || t.num_value < 0) return false;
+    const uint64_t v = static_cast<uint64_t>(t.num_value);
+    if (v >= TMPFS_TEST_MAX_FDS) return false;
+    *out = static_cast<uint32_t>(v);
+    return true;
+}
+
+int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// 预期内的 syscall 错误：打正数 errno，返回成功（让 runner 继续负向测试）。
+void print_errno(exec_log_slice& out, int64_t neg_errno)
+{
+    out.print(klog::level::INFO, "TMPFS_TEST_ERR %d\n",
+              static_cast<int>(-neg_errno));
+}
+
+// 取 fd 槽；参数非法 / 槽空统一按 EBADF（不是 harness 错误）。
+file_t* fd_slot(exec_log_slice& out, const token_t& t, uint32_t* fd_out)
+{
+    uint32_t fd = 0;
+    if (!token_to_fd(t, &fd) || g_tmpfs_test_ctx.files[fd] == nullptr) {
+        out.print(klog::level::INFO, "TMPFS_TEST_ERR %d\n",
+                  static_cast<int>(EBADF_V));
+        return nullptr;
+    }
+    *fd_out = fd;
+    return g_tmpfs_test_ctx.files[fd];
 }
 
 // ── KURD 出口 ─────────────────────────────────────────────────
@@ -156,7 +222,18 @@ void print_usage(exec_log_slice& out)
               "  reset                                   close test fds + unmount + drop view\n"
               "  status                                  print harness state\n"
               "  fds                                     list non-empty test fd slots\n"
-              "  leakcheck                               dcache / inode / nr_open counters\n");
+              "  leakcheck                               dcache / inode / nr_open counters\n"
+              "  open <path> <flags> [mode]              open; prints TMPFS_TEST_FD <fd>\n"
+              "  close <fd>                              close fd\n"
+              "  read <fd> <len> / readhex <fd> <len>    read and print hex data\n"
+              "  write <fd> <text>                       write literal token bytes\n"
+              "  writehex <fd> <hex>                     write decoded hex bytes\n"
+              "  lseek <fd> <off> <whence>               seek; prints new offset\n"
+              "  fstat <fd>                              print stat fields\n"
+              "  fsync <fd>                              flush (tmpfs: no-op)\n"
+              "  mkdir <path> <mode>                     mkdir (mode octal)\n"
+              "  rmdir <path> / unlink <path>            remove dir / file\n"
+              "  truncate <path> <size>                  truncate REG by path\n");
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -410,6 +487,437 @@ KURD_t cmd_leakcheck(const line_t* /*line*/, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：open / close（M2-5）
+//   · fd = files[] 的最小空槽（0..255）；槽满 → TMPFS_TEST_ERR EMFILE；
+//   · 成功打 TMPFS_TEST_FD <fd>；预期 VFS 错误打 _ERR 后返回成功；
+//   · 参数写错（flags/mode 解析失败）才是 harness 错误。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_open(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4 && line->token_count != 5) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    uint64_t flags64 = 0;
+    if (!token_to_u64(line->tokens[3], &flags64) || flags64 > UINT32_MAX) {
+        return harness_err(out, "bad-flags", LOC_FILE);
+    }
+
+    // mode 只在带 O_CREAT 时被 VFS 使用；缺省 0644（draft §5.3 的调用口径）。
+    uint32_t mode = 0644;
+    if (line->token_count == 5 && !token_to_mode(line->tokens[4], &mode)) {
+        return harness_err(out, "bad-mode", LOC_FILE);
+    }
+
+    file_t* f = nullptr;
+    const int rc = vfs_open(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd, path,
+                            static_cast<uint32_t>(flags64), mode, &f);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    uint32_t fd = TMPFS_TEST_MAX_FDS;
+    for (uint32_t i = 0; i < TMPFS_TEST_MAX_FDS; ++i) {
+        if (g_tmpfs_test_ctx.files[i] == nullptr) { fd = i; break; }
+    }
+    if (fd == TMPFS_TEST_MAX_FDS) {
+        vfs_file_put(f);
+        out.print(klog::level::INFO, "TMPFS_TEST_ERR %d\n",
+                  static_cast<int>(EMFILE_V));
+        return KURD_t{};
+    }
+
+    g_tmpfs_test_ctx.files[fd] = f;
+    ++g_tmpfs_test_ctx.nr_open;
+    out.print(klog::level::INFO, "TMPFS_TEST_FD %u\n", fd);
+    return KURD_t{};
+}
+
+KURD_t cmd_close(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    vfs_file_put(f);
+    g_tmpfs_test_ctx.files[fd] = nullptr;
+    if (g_tmpfs_test_ctx.nr_open > 0) --g_tmpfs_test_ctx.nr_open;
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：read / readhex（都输出 VAL + DATA hex；runner 只认 DATA）
+//   len 上限 4096（超限是 harness bad-args，不是 syscall 错误）。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_read(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    uint64_t len = 0;
+    if (!token_to_u64(line->tokens[3], &len) || len > 4096) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    if (len == 0) {
+        out.print(klog::level::INFO, "TMPFS_TEST_VAL 0\n");
+        out.print(klog::level::INFO, "TMPFS_TEST_DATA \n");
+        return KURD_t{};
+    }
+
+    uint8_t* buf = new uint8_t[len];
+    if (buf == nullptr) {
+        return harness_err(out, "enomem", LOC_FILE);
+    }
+
+    const int64_t n = vfs_read(f, buf, len);
+    if (n < 0) {
+        delete[] buf;
+        print_errno(out, n);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_VAL %llu\n",
+              static_cast<unsigned long long>(n));
+
+    const size_t nbytes = static_cast<size_t>(n);
+    char* hex = new char[nbytes * 2 + 1];
+    if (hex == nullptr) {
+        delete[] buf;
+        return harness_err(out, "enomem", LOC_FILE);
+    }
+    static const char kHexDigits[] = "0123456789abcdef";
+    for (size_t i = 0; i < nbytes; ++i) {
+        hex[i * 2]     = kHexDigits[buf[i] >> 4];
+        hex[i * 2 + 1] = kHexDigits[buf[i] & 0x0Fu];
+    }
+    hex[nbytes * 2] = '\0';
+
+    out.print(klog::level::INFO, "TMPFS_TEST_DATA %s\n", hex);
+
+    delete[] hex;
+    delete[] buf;
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：write（token 字面字节，不解析引号）
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_write(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    const token_t& text = line->tokens[3];
+    if (text.str == nullptr || text.len == 0) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    const int64_t n = vfs_write(f, text.str, text.len);
+    if (n < 0) {
+        print_errno(out, n);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_VAL %llu\n",
+              static_cast<unsigned long long>(n));
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：writehex（六进制解码；奇数长度 / 非法字符 → harness bad-hex）
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_writehex(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    const token_t& hex = line->tokens[3];
+    if (hex.str == nullptr || hex.len == 0 || (hex.len & 1u) != 0) {
+        return harness_err(out, "bad-hex", LOC_FILE);
+    }
+
+    const size_t nbytes = hex.len / 2;
+    if (nbytes > 4096) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    uint8_t* buf = new uint8_t[nbytes];
+    if (buf == nullptr) {
+        return harness_err(out, "enomem", LOC_FILE);
+    }
+
+    for (size_t i = 0; i < nbytes; ++i) {
+        const int hi = hex_nibble(hex.str[i * 2]);
+        const int lo = hex_nibble(hex.str[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            delete[] buf;
+            return harness_err(out, "bad-hex", LOC_FILE);
+        }
+        buf[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+
+    const int64_t n = vfs_write(f, buf, nbytes);
+    delete[] buf;
+    if (n < 0) {
+        print_errno(out, n);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_VAL %llu\n",
+              static_cast<unsigned long long>(n));
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：lseek（off 允许负值；whence 0/1/2）
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_lseek(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 5) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    int64_t off = 0;
+    uint64_t whence64 = 0;
+    if (!token_to_i64(line->tokens[3], &off) ||
+        !token_to_u64(line->tokens[4], &whence64) ||
+        whence64 > INT32_MAX) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    const int64_t npos = vfs_lseek(f, off, static_cast<int>(whence64));
+    if (npos < 0) {
+        print_errno(out, npos);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_VAL %lld\n",
+              static_cast<long long>(npos));
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：fstat / fsync
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_fstat(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    sparrow_stat st{};
+    const int rc = vfs_fstat(f, &st);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO,
+              "TMPFS_TEST_STAT ino=%llu mode=%o nlink=%llu size=%lld "
+              "blocks=%lld dev=%llu rdev=%llu\n",
+              static_cast<unsigned long long>(st.st_ino),
+              static_cast<unsigned>(st.st_mode),
+              static_cast<unsigned long long>(st.st_nlink),
+              static_cast<long long>(st.st_size),
+              static_cast<long long>(st.st_blocks),
+              static_cast<unsigned long long>(st.st_dev),
+              static_cast<unsigned long long>(st.st_rdev));
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+KURD_t cmd_fsync(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    const int rc = vfs_fsync(f);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：mkdir / rmdir / unlink / truncate
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    uint32_t mode = 0;
+    if (!token_to_mode(line->tokens[3], &mode)) {
+        return harness_err(out, "bad-mode", LOC_FILE);
+    }
+
+    const int rc = vfs_mkdir(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                             path, mode);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+KURD_t cmd_rmdir(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    const int rc = vfs_rmdir(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd, path);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+KURD_t cmd_unlink(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    const int rc = vfs_unlink(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd, path);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    uint64_t size = 0;
+    if (!token_to_u64(line->tokens[3], &size)) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    const int rc = vfs_truncate(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                                path, size);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
 // ── tmpfs_test —— 夹具入口 ───────────────────────────────────
 // token_count < 2（无子命令）或 `help` → 打印用法 + TMPFS_TEST_OK；
 // 其余按 tokens[1] 分派。
@@ -434,6 +942,20 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "status"))   return cmd_status(line, out);
     if (token_is_literal(sub, "fds"))      return cmd_fds(line, out);
     if (token_is_literal(sub, "leakcheck")) return cmd_leakcheck(line, out);
+
+    if (token_is_literal(sub, "open"))     return cmd_open(line, out);
+    if (token_is_literal(sub, "close"))    return cmd_close(line, out);
+    if (token_is_literal(sub, "read"))     return cmd_read(line, out);
+    if (token_is_literal(sub, "readhex"))  return cmd_read(line, out);
+    if (token_is_literal(sub, "write"))    return cmd_write(line, out);
+    if (token_is_literal(sub, "writehex")) return cmd_writehex(line, out);
+    if (token_is_literal(sub, "lseek"))    return cmd_lseek(line, out);
+    if (token_is_literal(sub, "fstat"))    return cmd_fstat(line, out);
+    if (token_is_literal(sub, "fsync"))    return cmd_fsync(line, out);
+    if (token_is_literal(sub, "mkdir"))    return cmd_mkdir(line, out);
+    if (token_is_literal(sub, "rmdir"))    return cmd_rmdir(line, out);
+    if (token_is_literal(sub, "unlink"))   return cmd_unlink(line, out);
+    if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);
 }

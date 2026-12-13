@@ -68,3 +68,15 @@ int64_t vfs_lseek(file_t* f, int64_t off, int whence);
  * 只从 inode 组 `sparrow_stat`（布局是 ABI，见 abi/usercall_abi.h）；
  * 一次 i_lock 内拷快照，不睡眠、不分配。st_blocks 按 4K 页计（页数 * 8）。 */
 int vfs_fstat(file_t* f, sparrow_stat* out);
+
+/* ── 按路径截断（M2-5）──
+ * 内部 `vfs_path_walk` 跟随最终对象 → REG 校验 → `i_rwsem`(write) → `i_op->truncate`。
+ * 目录 → -EISDIR；非 REG（且非目录）→ -EINVAL；后端无 truncate → -EOPNOTSUPP。
+ * 成功 0，失败 -errno。 */
+int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
+                 uint64_t size);
+
+/* ── fsync（M2-5）──
+ * `f_op->fsync` 为空（tmpfs 常态）→ 0；否则透传后端返回值。
+ * f 为空 → -EINVAL。 */
+int vfs_fsync(file_t* f);

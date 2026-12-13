@@ -492,3 +492,45 @@ int vfs_fstat(file_t* f, sparrow_stat* out)
     out->st_ctim.tv_sec  = ctime_s;  out->st_ctim.tv_nsec  = ctime_ns;
     return 0;
 }
+
+/* ═══════════════════════════════ truncate（按路径）═══════════════════════ */
+
+/* 命名空间侧只 walk + 判类型（不改名字），数据面进 i_rwsem(write) 后调后端。
+ * s_vfs_lock 不取：truncate 不改目录真相，与 open 的 O_TRUNC 分支同一口径
+ * （那里也在 s_vfs_lock 内，但本层独立的 path truncate 只需对象引用）。 */
+int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
+                 uint64_t size)
+{
+    if (!view || !path) return vfs_err(EINVAL_V);
+
+    superblock_t* sb = open_target_sb(view, base, path);
+    if (!sb) return vfs_err(ENOENT_V);
+
+    path_t p{};
+    int ret = vfs_path_walk(view, base, path, 0, &p);
+    if (ret != 0) return ret;
+
+    inode_t* ino = p.dentry->d_inode;
+    if (ino == nullptr) { path_put(p); return vfs_err(ENOENT_V); }
+    if (SPARROW_S_ISDIR(ino->i_mode)) { path_put(p); return vfs_err(EISDIR_V); }
+    if (!SPARROW_S_ISREG(ino->i_mode)) { path_put(p); return vfs_err(EINVAL_V); }
+
+    const inode_ops* iop = ino->i_op;
+    if (!iop || !iop->truncate) { path_put(p); return vfs_err(EOPNOTSUPP_V); }
+
+    krwlock_unique_guard wg(ino->i_rwsem);
+    ret = iop->truncate(ino, size);
+
+    path_put(p);
+    return ret;
+}
+
+/* ═══════════════════════════════ fsync ═══════════════════════════════════ */
+
+int vfs_fsync(file_t* f)
+{
+    if (!f) return vfs_err(EINVAL_V);
+    /* 没有 fsync 后端 = 无脏数据需要落盘（tmpfs 常态）。 */
+    if (!f->f_op || !f->f_op->fsync) return 0;
+    return f->f_op->fsync(f);
+}
