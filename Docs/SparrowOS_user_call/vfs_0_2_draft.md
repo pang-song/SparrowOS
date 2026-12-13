@@ -23,6 +23,10 @@
 > - 外部教材：`../ravenfs/Docs/linux/ravenfs-linux-ko-defects.md`（D-1～D-18）
 > - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`（proxy/binding）
 > - `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`（字段/算法稳定性台账：会过期的判断 + 复核触发；**非契约**，见本文件 §17）
+> - `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（0.2.0 完全体 tmpfs 的
+>   sb / inode / dcache / fd 形状与功能矩阵；本文件决定切片，该文件决定形状）
+> - `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`（0.2.0 的 `tmpfs_test`
+>   隔离测试命令：私有 view、持久上下文、预分配测试 fd 表；测试夹具，非契约）
 > - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`（M2–M7）
 
 ---
@@ -98,7 +102,11 @@ initramfs」，把 swap 拆成「原盘块设备换出」与「文件系统上 s
 - **OOM-killer**（依赖多进程与 RSS 记账，0.4）；0.2.3 只验压力下回收正确，不验杀伤；
 - 动态链接 / libc（1.0）；
 - 网络文件系统 / socket（0.5）；
-- **挂载命名空间**（`clone`/`unshare` 的 per-process mount ns）：0.2 只做全局单挂载表；
+- **完整挂载命名空间**（`clone`/`unshare` 的 per-process mount ns、mount propagation）：
+  0.2 不做；但 **0.2.0 起 mount 表归属 `vfs_view_t`**（view = 命名空间对象的雏形）：
+  `tmpfs_test` 用私有 view 挂新 tmpfs 作自己的 `/`；0.2.1 起 `kshell` 持
+  `kshell_view`，`uexec` 把调用者/kshell 的 view 引用传给用户进程。0.4 再补
+  clone/unshare/传播；0.2 不暴露用户可创建的 ns。
 - ~~完整 dentry 缓存 / 符号链接~~ → **已修正为 0.2.0 必选（2026-12-13）**：全局 dcache
   （正项/负项、引用计数、失效与回收）、符号链接、硬链接、`. `/`..` 都不后置，见 §1.3 与 §11。
   理由：RavenFS 既然按「完全体」验收，tmpfs 必须以同等能力交付；命名空间操作（rename/link）
@@ -189,7 +197,9 @@ file（一次 open：fd 指向它；offset + flags + fops + refcount）
   `rename / unlink / rmdir / link` 必须做 dcache 的失效与键迁移；`. `/`..`、符号链接
   在 0.2.0 一并落地（§1.3）。
 - **file**：`f_pos`、`f_flags`、`f_op`、引用计数；`read/write/lseek` 只改 `file`，不改进程全局。
-- **mount**：根挂载点 + 挂载表；0.2 只允许单根 + 若干固定挂载点。
+- **mount**：每个 `vfs_view_t` 一张挂载表 + 一个根挂载；0.2.0 的 `tmpfs_test` 用
+  私有 view 挂一个全新 tmpfs 作 `/`，不碰系统/其他命令；0.2.1 起 `kshell_view`
+  挂 initramfs 溶解根，`uexec` 传 view 给用户进程。0.2 不做 `unshare`/传播。
 
 **接口来源（2026-12-12 定）**：inode / dentry 的字段与 iops 语义**由宿主后端驱动**——
 tmpfs 需要什么、RavenFS 的 256B packed inode / extent / dentry 树需要什么、/dev 与 /proc
@@ -460,8 +470,10 @@ kswapd_shrink(nr):
 ### 7.1 目标
 
 现状：init.elf 交付一段连续物理区间 + `file_entry` 表，内核用私有 `initramfs_lookup`。
-目标：内核把这段区间解析成 **tmpfs**，挂到 `/`；`uexec` 与用户 `openat` 走同一条 VFS。
+目标：内核把这段区间解析成 **tmpfs**，挂成 **`kshell_view` 的根 `/`**；`uexec` 把
+调用者/kshell 的 `vfs_view_t` 引用传给新进程，用户 `openat` 与 kshell 走同一个根视图。
 **运行期** `initramfs_lookup` 退役（boot/init 消费者保留，见 §7.2）。
+`tmpfs_test` 仍可另建私有 view 做隔离回归。
 
 ### 7.2 过渡策略
 
@@ -693,15 +705,19 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 
 | 切片 | 内容 | 前置 | 判绿 |
 |---|---|---|---|
-| **0.2.0** | VFS core + **tmpfs 完全体**（零载荷）+ **全局 dcache** + fd→handle→object + `process::out[2]` 泛化 fd 表；syscall 面：`openat/read/write/close/lseek/fstat/mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/chdir/getcwd/truncate/fallocate/statfs`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；目录建/删/移/链全语义；rename 跨目录 + dcache 失效正确；符号链接解析与环检测；`fallocate` 预留/打洞语义；`statfs` 计数与后端一致；fd 复用无泄漏；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
-| **0.2.1** | tmpfs 溶解 initramfs 为根；运行期查表走 VFS | 0.2.0 | kshell 经 VFS 读 `/tests`、`/scripts`；运行期 `initramfs_lookup` 只剩 boot/init 消费者 |
+| **0.2.0** | VFS core + **tmpfs 完全体**（零载荷）+ **全局 dcache** + fd→handle→object + `process::out[2]` 泛化 fd 表 + **`vfs_view_t` 隔离**（`tmpfs_test` 私有 view、显式 `mount /` 挂新 tmpfs；命令内预分配 `file_t*[256]` 测试 fd 表、SPDB 逐条驱动，见独立文档）；syscall 面：`openat/read/write/close/lseek/fstat/mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/chdir/getcwd/truncate/fallocate/statfs/mknod(空桩)`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；目录建/删/移/链全语义；rename 跨目录 + dcache 失效正确；符号链接解析与环检测；`fallocate` 预留/打洞语义；`statfs` 计数与后端一致；fd 复用无泄漏；`tmpfs_test` 挂/卸后 view 计数归零；SPDB 驱动的 `tmpfs_test` 序列全绿；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
+| **0.2.1** | tmpfs 溶解 initramfs 为根；`kshell_view` 持有该根；`uexec` 把 view 传给用户进程；运行期查表走 VFS | 0.2.0 | kshell 经 VFS 读 `/tests`、`/scripts`；用户进程与 kshell 同根；运行期 `initramfs_lookup` 只剩 boot/init 消费者 |
 | **0.2.2** | 对象页模型 + rmap + tmpfs file-backed `mmap` + `msync` | 0.2.1 | mmap 与 read 同数据；多映射 unmap 正确；单地址空间 rmap 验证 |
-| **0.2.2.5** | **块设备 inode + bdev address_space（`fault/dirty/sync/evict/msync/fsync`）+ 读写 `mmap` + 移植 audit 探针；只建机制，脏页仅在 msync/close 回写、不主动驱逐** | 0.2.2 | audit 在好盘上 `pass`、变异盘上命中 BAD，且与 host audit 报告逐项一致；页框按 audit 实际触页懒加载（非整盘）；`mmap` 写 → `msync` → 重读一致 |
+| **0.2.2.5** | **块设备 inode + bdev address_space（`fault/dirty/sync/evict/msync/fsync`）+ 读写 `mmap` + 移植 audit 探针；只建机制，脏页仅在 msync/close 回写、不主动驱逐；mknod 设备节点接线（0.2.0 空桩在此转真）** | 0.2.2 | audit 在好盘上 `pass`、变异盘上命中 BAD，且与 host audit 报告逐项一致；页框按 audit 实际触页懒加载（非整盘）；`mmap` 写 → `msync` → 重读一致 |
 | **0.2.3** | **内存压力与回收**：kswapd + 水位 + 原盘 swap 后端 + anon 换出（tmpfs/`pure_mem_t`）+ bdev 干净页丢弃/脏页写回；三类页同一个 shrinker | 0.2.2.5 | §10.9：真压力下三类页政策正确、校验和一致、零分配、无递归；**不触发 OOM**（OOM 0.4） |
 | **0.2.4** | RavenFS 2.0「再征服」只读挂载：superblock / 根 inode / `lookup` / `read` | 0.2.3 | 能列根目录、读文件；`st_ino = idx+1` |
 | **0.2.5** | RavenFS 2.0 完全体：write/truncate/punch/fsync + D-5/D-6/D-16 对照 | 0.2.4 | 卸载重挂读回一致；fsck-lite 过；契约四项过 |
 | **0.2.6** | swap 硬化：swapfile over RavenFS（extent 预解析、零分配、pin、无递归） | 0.2.3 + 0.2.5 | §10.9 二刀全过（含多 extent、无递归） |
 | **0.2.7** | 多样性：`/dev` 字符/块设备 + `/proc` 计数器 | 0.2.0 | `/dev/*` 语义正确；`/proc/meminfo` 与 kshell 同源；契约矩阵「/dev、/proc 列」全绿 |
+
+> **0.2.0.x 超小补课（2026-12-13 拍板）**：`ftruncate` / `newfstatat` / `pread/pwrite`
+> 不在 0.2.0 主切片，放到 0.2.0.x 补；权限检查同样 0.2.0.x 补（前提是凭据来源就绪）。
+> `mknod` 在 0.2.0 是空桩，**0.2.2.5 必须接线实现**（底座已有 NVMe 驱动）。
 
 > **为什么 0.2.0 就要 tmpfs 完全体 + 全局 dcache（2026-12-13 目标修正）**：RavenFS 按「完全体」
 > 验收，tmpfs 若只做 VFS 方便的子集，契约矩阵就成了「RavenFS 单证人」，直接违反 §4 规则 3。
