@@ -1,0 +1,41 @@
+# basic.tmt — 0.2.0 tmpfs 基本读写 / 负向 / 泄漏回归（M2-6）
+#
+# 语法（Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md §6.4）：
+#   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
+#   · `-> name` 捕获本行 marker 主值（open→fd，lseek→数值，readhex→hex 字节）；
+#   · `expect <var> == <value>` 断言变量；`hex:` 前缀按十六进制字节串比；
+#   · `expect_err <n>` / `expect_ok` 作用于**下一行**命令，本身不发给 SUT；
+#   · `expect_leak_zero` 作用于**下一行** `leakcheck`：要求 LEAK 的
+#     dcache/inodes/nr_open 等 key=value 全部为 0；
+#   · errno 用正数 Linux 编号（2=ENOENT、21=EISDIR、9=EBADF）。
+#
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 1024 256
+mkdir /a 0755
+open /a/f 0x242 0644 -> fd
+writehex $fd 68656c6c6f
+lseek $fd 0 0 -> pos
+readhex $fd 5 -> data
+expect pos == 0
+expect data == 68656c6c6f
+fstat $fd
+close $fd
+open /a/f 0 -> rd
+readhex $rd 5 -> data2
+expect data2 == 68656c6c6f
+close $rd
+
+# 负向：不存在的路径 / 目录不能 unlink / 空槽 close
+expect_err 2 open /nope 0
+expect_err 21 unlink /a
+expect_err 9 close 7
+
+# 清理 + 泄漏判据：reset 幂等，随后 leakcheck 应看到全局计数归零
+unlink /a/f
+rmdir /a
+leakcheck
+reset
+expect_leak_zero
+leakcheck
