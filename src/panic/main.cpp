@@ -11,6 +11,7 @@
 #include "panic/panic_stack.h"                        // 两段栈：起始小栈 + 大业务栈
 #include "panic/panic_printk.h"                       // panic_log::printk（vprintkv2 驱动）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（后端的介质）
+#include "arch/x86_64/core_hardwares/shutdown_x86.h" // panic.finish=RESET 的 x86 复位
 
 // 中断/描述符表的核心数据结构一律复用 kernel/init 的既有件，不在 panic 世界
 // 另起一套（自造轮子的字段顺序/位域迟早和内核那份分叉）：
@@ -447,6 +448,13 @@ extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
                           (unsigned long)panic_stack_high_water(),
                           (unsigned long)bs->span_lo,
                           (unsigned long)bs->span_hi);
+    }
+    // ── 终局选择：配置决定「停机」还是「复位」──
+    //   与 dump 成败解耦：dump 失败、panic.dump=0、shutdown 失败都走到这里，
+    //   由同一个开关决定离开方式（无人在场的真机实验要能自动回到 Linux）。
+    if (panic_boot_cfg_finish() == panic_finish_t::RESET) {
+        panic_log::printk("panic.finish=RESET -> x86 reset\n");
+        shutdown_x86_reset();   // 永不返回
     }
     panic_log::printk("================ PANIC.ELF halted (MVP) =================\n");
 

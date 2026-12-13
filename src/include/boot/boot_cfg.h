@@ -41,6 +41,12 @@ enum class kshell_script_finish_t : uint8_t {
     NONE  = 1,   // flush 之后退出 kshell 线程（不释放卷租约；仅 VM/CI）
 };
 
+// panic.finish：panic.elf dump/卸载完成后的终局。
+enum class panic_finish_t : uint8_t {
+    HALT  = 0,   // 永久 cli/hlt（默认，保持现有语义）
+    RESET = 1,   // 走 shutdown_x86_reset()，自动回到固件/OS
+};
+
 // 文本值上限（消费点做有界拷贝时用）。
 // RavenFS volume UUID 的规范文本形态：8-4-4-4-12 = 36 字符（+ NUL）。
 // 普通有界文本键（驱动名 / MAC）复用同一宽度：36 字符足够装下两者。

@@ -5,7 +5,8 @@
 // （与 init / kernel 同一份）。去中心化后（见 Docs/boot_cfg_decentralize_draft.md）
 // 本文件只做两件事：
 //   ① 校验 bbs 里的 PA/size 是否落在 panic 物理访问窗内 → 构造并发布只读视图；
-//   ② 暴露两个访问器：目标卷 UUID 与 `panic.dump` 档位（现场从视图取）。
+//   ② 暴露访问器：目标卷 UUID、`panic.dump` 档位、`panic.finish` 终局
+//      （现场从视图取）。
 // 具体旋钮由访问器现场取；不再有统一落地结构。
 // 全程无堆、无输出、无异常；失败只回默认，不 halt。
 // ════════════════════════════════════════════════════════════════
@@ -92,4 +93,15 @@ uint8_t panic_boot_cfg_dump_mode()
     int mode = 0;
     (void)knob_int(panic_boot_cfg_view(), "panic.dump", 0, 1, &mode);
     return (uint8_t)mode;
+}
+
+panic_finish_t panic_boot_cfg_finish()
+{
+    // 现场取 panic.finish（HALT / RESET，ASCII 大小写不敏感由 knob_token 负责）。
+    // 未命中 / 非法 / 视图不可用 → 保持 HALT（与旧版「dump 完永久停机」一致）。
+    static const char* const allowed[] = { "HALT", "RESET" };
+    uint32_t idx = 0;
+    if (!knob_token(panic_boot_cfg_view(), "panic.finish", allowed, 2, &idx))
+        return panic_finish_t::HALT;
+    return (panic_finish_t)(uint8_t)idx;
 }

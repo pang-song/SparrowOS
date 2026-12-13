@@ -117,3 +117,5 @@ init.log.gop = 0
 panic.dump = 1
 # 目标卷（RavenFS volume UUID，36 字符文本）；panic.elf 从同一份文本解析。
 panic.dump.target_volume_uuid = 5c9c74b8-ee5b-4c6a-a14c-fcf07cd255fd
+# panic 终局：HALT（默认，永久停机）/ RESET（dump 后自动 x86 复位）
+panic.finish = HALT

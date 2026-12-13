@@ -42,3 +42,6 @@ bool panic_boot_cfg_target_uuid(uint8_t out[16]);
 
 /// `panic.dump` 的转储档位（0 = 不转储；1 = 全量转储；>1 预留，当前不可能出现）。
 uint8_t panic_boot_cfg_dump_mode();
+
+/// `panic.finish` 的终局（缺省/非法/视图不可用 → HALT）。
+panic_finish_t panic_boot_cfg_finish();

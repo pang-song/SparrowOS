@@ -38,6 +38,8 @@ add_executable(panic.elf
     # 文本落地（与 kernel 同一份源码）
     ${CMAKE_SOURCE_DIR}/src/utils/shell_screen.cpp      # UTF-8/全半角/滚动
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/shutdown_x86.cpp
+    ${CMAKE_SOURCE_DIR}/src/utils/unifont_embed.cpp      # shutdown_x86 的 banner 字体
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/wheels.asm      # ksetmem_* / memmove
 
     # ── 平台中立模块（与 init.elf 同一批 .o）──
@@ -56,6 +58,11 @@ target_link_libraries(panic.elf PRIVATE
     gcc            # libgcc：必须在对象之后（见 cmake/link-options.cmake 注释）
 )
 target_link_options(panic.elf PRIVATE ${PANIC_LINK_OPTS})
+
+# unifont_embed.cpp 用 .incbin 绝对路径（与 kernel.elf 同一份定义）。
+target_compile_definitions(panic.elf PRIVATE
+    UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/tests/assets"
+)
 
 # ── 产物落点：回到拆分前的路径 ───────────────────────
 # initramfs 配置用 `${PROJECT_ROOT}/build-gcc/panic.elf` 打包。
