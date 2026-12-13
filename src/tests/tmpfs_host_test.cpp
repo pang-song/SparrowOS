@@ -25,6 +25,40 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+
+/* ── M2-3b：krwlock 的宿主实现 ──
+ * open.cpp 要取 `sb->s_vfs_lock` 与 `ino->i_rwsem`（krwlock），而宿主编译
+ * 不链 scheduler/sleep_sync.cpp（它依赖 task/wait_queue/panic 世界）。
+ * 这里按「宿主桩」惯例给 krwlock 的四个入口配 std::shared_mutex 语义：
+ * krwlock 对象本身不带状态（成员都是按值的小字段），所以用 `this` 作键的
+ * 旁表存锁体；对象销毁时旁表条目留着（测试进程生命周期内总量有界）。
+ * 与 rfs_lock_host.cpp 的定位一致：宿主单测跑的就是真实读写锁语义。 */
+namespace {
+
+std::mutex g_rw_registry_lock;
+std::unordered_map<const krwlock*, std::shared_mutex*> g_rw_registry;
+
+std::shared_mutex& rw_of(const krwlock* k)
+{
+    std::lock_guard<std::mutex> g(g_rw_registry_lock);
+    auto it = g_rw_registry.find(k);
+    if (it != g_rw_registry.end()) return *it->second;
+    auto* m = new std::shared_mutex();
+    g_rw_registry.emplace(k, m);
+    return *m;
+}
+
+} // namespace
+
+void krwlock::lock_shared()  { rw_of(this).lock_shared(); }
+void krwlock::unlock_shared(){ rw_of(this).unlock_shared(); }
+void krwlock::lock()         { rw_of(this).lock(); }
+void krwlock::unlock()       { rw_of(this).unlock(); }
+uint32_t krwlock::waiter_count() { return 0; }
+
 /* ── M2-2b：页数据面的 4 个 OS 钩子（宿主桩）──
  * pages.cpp 只依赖这 4 个符号；宿主不链 pages_kernel.cpp。
  * 帧 = malloc(4096)，paddr 就是指针值；g_frames_outstanding 用于泄漏断言。 */
@@ -336,6 +370,215 @@ static void test_path_walk()
     check(view->mounts.empty(), "walk: umount empties view.mounts");
     check_u64(g_dcache.nr_entries, 0, "walk: g_dcache.nr_entries == 0");
     check_u64(g_inode_hash.nr_inodes, 0, "walk: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * M2-3b：open / mkdir / unlink / rmdir + 读写助手（vfs_open / vfs_read /
+ * vfs_write / vfs_lseek / vfs_fstat）
+ *
+ * 用真实 tmpfs 后端 + 私有 view（不碰主 view 的根）：mount → mkdir /a →
+ * 逐条打 flags 状态机、O_TRUNC / O_APPEND 语义、fstat 字段、负项与删除。
+ * 全部经 VFS 公共入口，不直接调后端 ops（那归 M2-2a 的用例）。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_open_ops()
+{
+    const int E_INVAL    = e(EINVAL_V);
+    const int E_NOENT    = e(ENOENT_V);
+    const int E_EXIST    = e(EEXIST_V);
+    const int E_ISDIR    = e(EISDIR_V);
+    const int E_NOTDIR   = e(ENOTDIR_V);
+    const int E_NOTSUPP  = e(EOPNOTSUPP_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "open: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "open: mount /");
+    if (!mnt) {
+        vfs_view_put(view);
+        return;
+    }
+
+    superblock_t*     sb   = mnt->mnt_sb;
+    tmpfs_sb_info_t*  info = sb->s_fs_info;
+
+    // ── 1. O_CREAT 建 /a/f，写 / seek / 读回 / fstat ──
+    check(vfs_mkdir(view, nullptr, "/a", 0755) == 0, "open: mkdir /a");
+    check(vfs_mkdir(view, nullptr, "/a", 0755) == E_EXIST,
+          "open: mkdir /a again -> -EEXIST");
+
+    file_t* f = nullptr;
+    check(vfs_open(view, nullptr, "/a/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+          "open: O_CREAT|O_RDWR /a/f -> 0");
+    check(f != nullptr, "open: returns file");
+    if (!f) {
+        std::printf("##TMPFS_UNIT_FAIL## open: create /a/f returned null\n");
+        vfs_view_put(view);
+        return;
+    }
+    check(SPARROW_S_ISREG(f->f_inode->i_mode), "open: /a/f is REG");
+    check_u64(f->f_pos, 0, "open: fresh file f_pos == 0");
+
+    check(vfs_write(f, "hello", 5) == 5, "open: write 5 -> 5");
+    check(vfs_lseek(f, 0, SEEK_SET) == 0, "open: lseek SET 0 -> 0");
+
+    char buf[8] = {};
+    check(vfs_read(f, buf, 5) == 5, "open: read 5 -> 5");
+    check(std::memcmp(buf, "hello", 5) == 0, "open: read back \"hello\"");
+    check_u64(f->f_pos, 5, "open: read advanced f_pos to 5");
+
+    sparrow_stat st{};
+    check(vfs_fstat(f, &st) == 0, "open: fstat -> 0");
+    check_u64(st.st_size, 5, "open: fstat size == 5");
+    check(SPARROW_S_ISREG(st.st_mode), "open: fstat S_ISREG");
+    check_u64(st.st_blocks, 8, "open: fstat blocks == 8 (one 4K page)");
+    check_u64(st.st_blksize, 4096, "open: fstat blksize == 4096");
+    check_u64(st.st_ino, f->f_inode->i_ino, "open: fstat st_ino == inode");
+    check_u64(st.st_dev, sb->s_dev, "open: fstat st_dev == sb->s_dev");
+    check_u64(st.st_nlink, 1, "open: fstat nlink == 1");
+
+    // ── 2. 再打开同一路径：无 CREATE 成功；O_EXCL|O_CREAT -> -EEXIST ──
+    file_t* f2 = nullptr;
+    check(vfs_open(view, nullptr, "/a/f", O_RDWR, 0, &f2) == 0,
+          "open: reopen O_RDWR -> 0");
+    if (f2) vfs_file_put(f2);
+
+    file_t* fex = reinterpret_cast<file_t*>(0x1);
+    check(vfs_open(view, nullptr, "/a/f", O_CREAT | O_EXCL | O_RDWR, 0644, &fex)
+              == E_EXIST,
+          "open: O_CREAT|O_EXCL existing -> -EEXIST");
+    check(fex == nullptr, "open: EEXIST clears *out");
+
+    // ── 3. 类型错配：O_DIRECTORY 打文件 / O_RDWR 打目录 / 目录 O_RDONLY ──
+    {
+        file_t* t = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/a/f", O_RDONLY | O_DIRECTORY, 0, &t)
+                  == E_NOTDIR,
+              "open: O_DIRECTORY on file -> -ENOTDIR");
+        check(t == nullptr, "open: ENOTDIR clears *out");
+
+        check(vfs_open(view, nullptr, "/a", O_RDWR, 0, &t) == E_ISDIR,
+              "open: dir with O_RDWR -> -EISDIR");
+        check(vfs_open(view, nullptr, "/a", O_RDONLY | O_TRUNC, 0, &t) == E_ISDIR,
+              "open: dir with O_TRUNC -> -EISDIR");
+
+        file_t* dirf = nullptr;
+        check(vfs_open(view, nullptr, "/a", O_RDONLY | O_DIRECTORY, 0, &dirf) == 0,
+              "open: dir O_RDONLY|O_DIRECTORY -> 0");
+        if (dirf) {
+            check(SPARROW_S_ISDIR(dirf->f_inode->i_mode), "open: dir file inode is DIR");
+            check(vfs_read(dirf, buf, 8) == E_ISDIR, "open: read dir -> -EISDIR");
+            vfs_file_put(dirf);
+        }
+    }
+
+    // ── 4. O_TRUNC：size 归 0，读回 0 ──
+    file_t* ftr = nullptr;
+    check(vfs_open(view, nullptr, "/a/f", O_RDWR | O_TRUNC, 0, &ftr) == 0,
+          "open: O_TRUNC -> 0");
+    if (ftr) {
+        sparrow_stat st2{};
+        check(vfs_fstat(ftr, &st2) == 0, "open: fstat after trunc -> 0");
+        check_u64(st2.st_size, 0, "open: O_TRUNC size == 0");
+        check(vfs_read(ftr, buf, 8) == 0, "open: read after trunc -> 0 (EOF)");
+        vfs_file_put(ftr);
+    }
+    check(vfs_open(view, nullptr, "/a/f", O_RDONLY | O_TRUNC, 0, &ftr) == E_INVAL,
+          "open: O_RDONLY|O_TRUNC -> -EINVAL");
+
+    // ── 5. O_APPEND：两次写都落在末尾 ──
+    {
+        file_t* fa = nullptr;
+        check(vfs_open(view, nullptr, "/a/f", O_WRONLY | O_APPEND, 0, &fa) == 0,
+              "open: O_WRONLY|O_APPEND -> 0");
+        if (fa) {
+            check(vfs_write(fa, "ab", 2) == 2, "open: append write 1 -> 2");
+            check(vfs_write(fa, "cd", 2) == 2, "open: append write 2 -> 2");
+            check_u64(fa->f_pos, 4, "open: append leaves f_pos at end");
+            vfs_file_put(fa);
+        }
+        // 用第一个 fd 读回拼接结果
+        check(vfs_lseek(f, 0, SEEK_SET) == 0, "open: append readback lseek 0");
+        char ab[8] = {};
+        check(vfs_read(f, ab, 8) == 4, "open: append readback -> 4");
+        check(std::memcmp(ab, "abcd", 4) == 0, "open: append bytes \"abcd\"");
+    }
+
+    // ── 6. 非法 flags -> -EOPNOTSUPP ──
+    {
+        file_t* t = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/a/f", O_TMPFILE, 0, &t) == E_NOTSUPP,
+              "open: O_TMPFILE -> -EOPNOTSUPP");
+        check(vfs_open(view, nullptr, "/a/f", O_RDONLY | O_DIRECT, 0, &t) == E_NOTSUPP,
+              "open: O_DIRECT -> -EOPNOTSUPP");
+        check(vfs_open(view, nullptr, "/a/f", O_PATH, 0, &t) == E_NOTSUPP,
+              "open: O_PATH -> -EOPNOTSUPP");
+        check(t == nullptr, "open: bad flags leave *out null");
+    }
+
+    // ── 7. mkdir / rmdir / unlink 的类型与名字规则 ──
+    check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "open: mkdir /d");
+    check(vfs_mkdir(view, nullptr, "/d", 0755) == E_EXIST,
+          "open: mkdir /d again -> -EEXIST");
+    check(vfs_mkdir(view, nullptr, "/d/.", 0755) == E_INVAL,
+          "open: mkdir \"d/.\" -> -EINVAL");
+    check(vfs_mkdir(view, nullptr, "/d/..", 0755) == E_INVAL,
+          "open: mkdir \"d/..\" -> -EINVAL");
+    check(vfs_unlink(view, nullptr, "/d") == E_ISDIR, "open: unlink dir -> -EISDIR");
+    check(vfs_rmdir(view, nullptr, "/a/f") == E_NOTDIR, "open: rmdir file -> -ENOTDIR");
+    check(vfs_rmdir(view, nullptr, "/d") == 0, "open: rmdir /d -> 0");
+    check(vfs_rmdir(view, nullptr, "/d") == E_NOENT, "open: rmdir gone -> -ENOENT");
+
+    // ── 8. unlink → 打开失败；负项留在 dcache ──
+    {
+        check(vfs_unlink(view, nullptr, "/a/f") == 0, "open: unlink /a/f -> 0");
+
+        file_t* g = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/a/f", O_RDWR, 0, &g) == E_NOENT,
+              "open: open after unlink -> -ENOENT");
+        check(g == nullptr, "open: ENOENT clears *out");
+
+        path_t pa{};
+        check(vfs_path_walk(view, nullptr, "/a", 0, &pa) == 0, "open: walk /a");
+        if (pa.dentry) {
+            dentry_t* neg = d_lookup(sb, pa.dentry, "f", 1);
+            check(neg != nullptr, "open: negative dentry stays in dcache");
+            check(neg && neg->d_inode == nullptr && (neg->d_flags & DCACHE_NEGATIVE),
+                  "open: cached dentry is negative");
+            if (neg) dput(neg);
+        }
+        path_put(pa);
+    }
+
+    // ── 9. EOF / lseek 边界 ──
+    {
+        check(vfs_lseek(f, 0, SEEK_END) == 4, "open: lseek END -> 4");
+        check(vfs_read(f, buf, 8) == 0, "open: read at EOF -> 0");
+        check(vfs_lseek(f, -1, SEEK_SET) == E_INVAL, "open: lseek NEG -> -EINVAL");
+        check(vfs_lseek(f, -10, SEEK_CUR) == E_INVAL, "open: lseek below 0 -> -EINVAL");
+        check(vfs_lseek(f, 0, 99) == E_INVAL, "open: bad whence -> -EINVAL");
+        check(vfs_lseek(f, -2, SEEK_END) == 2, "open: lseek END-2 -> 2");
+        check(vfs_lseek(f, 1000000, SEEK_SET) == 1000000,
+              "open: lseek past EOF allowed");
+    }
+
+    // ── 10. 收尾：删空目录、放 fd、umount、计数归零 ──
+    vfs_file_put(f);
+    check(vfs_rmdir(view, nullptr, "/a") == 0, "open: rmdir /a -> 0");
+
+    check_u64(info->nr_inodes, 1, "open: only root inode left");
+    check_u64(info->nr_pages, 0, "open: all pages released");
+    check(g_frames_outstanding == 0, "open: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "open: umount -> 0");
+    check(view->root == nullptr, "open: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "open: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "open: g_inode_hash.nr_inodes == 0");
     vfs_view_put(view);
 }
 
@@ -872,6 +1115,9 @@ int main()
 
     // ── 14b. M2-3a：路径解析（自带私有 view，与上面互不共享）──
     test_path_walk();
+
+    // ── 14c. M2-3b：open / mkdir / unlink / rmdir + 读写助手──
+    test_open_ops();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

@@ -52,6 +52,17 @@ dentry_t* d_lookup(superblock_t* sb, dentry_t* parent,
  * 已挂（d_hash_node / d_sb_node 任一 linked）→ 直接返回，不重复挂。 */
 void d_add(dentry_t* d, inode_t* ino);
 
+/* 负项 / NEW → 正项（M2-3b）：置 d_inode=ino，清 DCACHE_NEGATIVE|DCACHE_NEW，
+ * 未挂别名链时补挂 ino->i_dentry_aliases。**接管 ino 的那一个引用**（与
+ * d_add 同口径：不再额外 vfs_inode_get，d_drop / dput 时释放）。
+ *
+ * 只做「状态 + 别名」，不动哈希桶与父链：
+ *   · 「已入哈希的负项」原地变正项，身份键不变（这是 O_CREAT 命中负项的路径，
+ *     入桶由 walk 里那次 d_add(cand, nullptr) 完成）；
+ *   · 「NEW 候选」只差一条别名边——调用者若要发布，仍须自己 d_add 一次
+ *     （d_add 的别名 push 对已 linked 的节点返回 false，不会双挂）。 */
+void d_instantiate(dentry_t* d, inode_t* ino);
+
 /* 从全局表摘干净（桶 / s_dentries / 父 d_subdirs / inode 别名链 / LRU），
  * 丢 d_inode 引用，置 DCACHE_NEW；对象本身不释放。 */
 void d_drop(dentry_t* d);

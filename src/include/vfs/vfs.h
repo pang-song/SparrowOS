@@ -18,7 +18,8 @@
  *
  * M1-1 交付对象存储与引用计数；M1-2 追加 dcache / inode_hash；
  * M1-3 追加 view / mount / path（根挂载 + 内部 mount/umount API）；
- * M2-3a 追加 namei 路径解析（vfs_path_walk / vfs_path_parent）。
+ * M2-3a 追加 namei 路径解析（vfs_path_walk / vfs_path_parent）；
+ * M2-3b 追加 open（open / mkdir / unlink / rmdir / read / write / lseek / fstat）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include "vfs/vfs_types.h"
@@ -32,3 +33,4 @@
 #include "vfs/view.h"
 #include "vfs/path.h"
 #include "vfs/namei.h"
+#include "vfs/open.h"

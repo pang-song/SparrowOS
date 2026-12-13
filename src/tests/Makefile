@@ -327,7 +327,7 @@ run_vfs_host: vfs_host_test
 # ────────────────────────────────────────────────────────────────
 TMPFS_OBJS = tmpfs_host_test.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
              ../fs/tmpfs/dir.o ../fs/tmpfs/namei.o ../fs/tmpfs/pages.o \
-             ../vfs/object.o ../vfs/dcache.o ../vfs/namei.o \
+             ../vfs/object.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
              ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o ../utils/lock.o
 
 ../fs/tmpfs/%.o: ../fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)

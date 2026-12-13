@@ -200,6 +200,30 @@ void d_add(dentry_t* d, inode_t* ino)
     if (ino) ino->i_dentry_aliases.push_back(*d);
 }
 
+/* ════════════════════════════ d_instantiate ══════════════════════════ */
+
+void d_instantiate(dentry_t* d, inode_t* ino)
+{
+    if (!d || !ino) return;
+
+    /* 状态位与 d_inode 同一次 d_lock 内改：并发 lookup 只会看到「负项」或
+     * 「正项」，不会看到 d_inode 已写而 NEGATIVE 还在的中间态。 */
+    {
+        spinlock_interrupt_about_guard g(d->d_lock);
+        d->d_inode = ino;
+        d->d_flags = static_cast<uint16_t>(
+            d->d_flags & static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+    }
+
+    /* 别名边：d_add(负项) 不挂（ino == nullptr），这里补一次。
+     * push_back 对已 linked 的节点返回 false（不改链），所以本函数可重入；
+     * 挂链在 g_dcache.lock 下做（与 d_add / d_drop 的别名操作同一把锁）。 */
+    if (!d->d_alias_node.linked) {
+        spinlock_interrupt_about_guard g(g_dcache.lock);
+        if (!d->d_alias_node.linked) ino->i_dentry_aliases.push_back(*d);
+    }
+}
+
 /* ═════════════════════════════════ d_drop ═══════════════════════════ */
 
 void d_drop(dentry_t* d)

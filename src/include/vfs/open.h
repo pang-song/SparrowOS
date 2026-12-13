@@ -1,0 +1,70 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * vfs/open.h — 打开 / 建目录 / 删除 / 文件读写助手（0.2.0，M2-3b）
+ *
+ * 这一层是「VFS 语义层」：负责路径 → 对象 → file 的事务编排、flags 解释、
+ * 锁的取放（`s_vfs_lock` 命名空间锁、`i_rwsem` 数据面锁）与 f_pos 推进。
+ * 后端（tmpfs）只做目录真相与页数据，不解释 flags、不推进 f_pos（§3.9）。
+ *
+ * 契约：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md
+ *   §5.2 openat（flags 白名单 / O_EXCL / O_TRUNC / O_DIRECTORY / 尾斜杠 /
+ *        目录打开）/ mkdir / unlink / rmdir 语义；
+ *   §3.9 读写分层（VFS 取 i_rwsem，fops 不推进 f_pos，f_lock 只做快照/推进）；
+ *   §6.2 锁序（s_vfs_lock > i_rwsem > … > dcache）。
+ *
+ * 边界（0.2.0）：
+ *   · **无符号链接**（M5）：`O_NOFOLLOW` 只收进白名单，本层无额外行为；
+ *   · **无 rename / link / symlink / getdents**（M4/M5）；
+ *   · 只有 `AT_FDCWD` 语义：调用者把 base（cwd 或根）给进来，本层不查进程；
+ *   · 不碰用户指针：kbuf 是内核 staging 块，用户拷贝归 syscall 层。
+ *
+ * 错误码口径：`0 / -errno`（int 或 int64_t），不包 KURD。
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include <stdint.h>
+
+#include "vfs/path.h"
+
+struct vfs_view_t;
+struct file_t;
+struct sparrow_stat;
+
+/* ── 打开 ──
+ * `path` 相对 `base`；base == nullptr 按 view 根（0.2.0 无 cwd）。
+ * `mode` 只在带 O_CREAT 时使用（其余情况忽略，不校验）。
+ * 成功：`*out` 是一个带 1 个引用的 file（调用者负责 `vfs_file_put`）。
+ * 失败：`*out = nullptr`，返回 -errno。
+ * O_APPEND 只记进 file->f_flags；f_pos 保持 0，append 语义在 `vfs_write` 里兑现。 */
+int vfs_open(vfs_view_t* view, const path_t* base, const char* path,
+             uint32_t flags, uint32_t mode, file_t** out);
+
+/* ── 建目录 ──
+ * 父目录必须存在且是目录；名字为 "." / ".." → -EINVAL；已存在 → -EEXIST。
+ * 成功 0，失败 -errno。（0.2.0 无权限检查：mode 只落在 inode 的权限位里。） */
+int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
+              uint32_t mode);
+
+/* ── 删名字 ──
+ * unlink 对目录 → 后端 -EISDIR；rmdir 对非目录 → -ENOTDIR、非空 → -ENOTEMPTY。
+ * 名字为 "." / ".." → -EINVAL。成功后 dentry 立刻 `d_drop`（负项/摘链在本
+ * 同一把 s_vfs_lock(write) 内生效，lookup 看不到「指向已删 inode 的幽灵」）。 */
+int vfs_unlink(vfs_view_t* view, const path_t* base, const char* path);
+int vfs_rmdir (vfs_view_t* view, const path_t* base, const char* path);
+
+/* ── 数据面 ──
+ * 语义：REG 的 read 取 `i_rwsem` 共享、write 取独占（跨整次调用）；
+ * 非 REG（console 等）跳过 i_rwsem，由 fops 自己串行。
+ * f_pos 只在本层推进（fops 只读快照），返回短读写字节数 / -errno。 */
+int64_t vfs_read (file_t* f, void* kbuf, uint64_t len);
+int64_t vfs_write(file_t* f, const void* kbuf, uint64_t len);
+
+/* ── 定位 ──
+ * whence ∈ {SET, CUR, END}；结果 < 0 → -EINVAL；允许越过 EOF（稀疏洞）。
+ * 目录也允许 lseek（Linux 行为；0.2.0 的目录 f_pos 只给 getdents 用）。 */
+int64_t vfs_lseek(file_t* f, int64_t off, int whence);
+
+/* ── 元数据 ──
+ * 只从 inode 组 `sparrow_stat`（布局是 ABI，见 abi/usercall_abi.h）；
+ * 一次 i_lock 内拷快照，不睡眠、不分配。st_blocks 按 4K 页计（页数 * 8）。 */
+int vfs_fstat(file_t* f, sparrow_stat* out);
