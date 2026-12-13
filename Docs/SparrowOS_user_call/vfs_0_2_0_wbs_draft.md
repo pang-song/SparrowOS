@@ -74,7 +74,7 @@ M3 的 syscall 接线现在合法；`src/user/syscall.cpp` 只按
 | **M0** | 地基：ABI + 锁档案 + 模块骨架 + 咬合复核 | `struct stat/statfs/linux_dirent64` 布局 `static_assert` 过；锁档案登记 VFS 锁族；`Vfs_module` 进构建；`scripts/build_image.sh` 绿；TCG `RESULT=KSHELL` 且 `REASON=MATCH` | — |
 | **M1** | VFS 对象骨架：view/mount/sb/inode/dentry/hash | 宿主单测（身份唯一、引用计数、mount/umount 摘链）全绿；构建绿；TCG KSHELL 无回归 | M0 |
 | **M2** | tmpfs 最小闭环 + `tmpfs_test` + SPDB runner（**本轮执行终点，2026-12-13 已判绿**） | 私有 view 显式 `mount / 1024 256` 后建文件、写、读回一致；`leakcheck` 全 0；`basic.tmt` SPDB 全绿；构建/TCG 绿 | M1 |
-| **M3** | 生产面（0.2.0.1）：fd 红黑树、`process->view`、`kshell_view` 自动挂载根、`uexec` 按引用传 view、`openat/read/write/close/lseek/fstat` 接线 + 用户 smoke | 程序 A 在 `/u.txt` 写 `hello` 并读回（`UVFS_OK`），程序 B 另起进程读回同一文件（`UVFS_PERSIST_OK`）；`tmpfs_test basic.tmt` 仍全绿；旧 `uhello/uwrite*` 回归；构建/TCG 绿 | M2（已判绿） |
+| **M3** | 生产面（0.2.0.1）：fd 红黑树、`process->view`、`kshell_view` 自动挂载根、`uexec` 按引用传 view、`openat/read/write/close/lseek/fstat` 接线 + 用户 smoke（**2026-12-14 已判绿**） | 程序 A 在 `/u.txt` 写 `hello` 并读回（`UVFS_OK`），程序 B 另起进程读回同一文件（`UVFS_PERSIST_OK`）；`tmpfs_test basic.tmt` 仍全绿；旧 `uhello/uwrite*` 回归；构建/TCG 绿 | M2（已判绿） |
 | **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效 | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
 | **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd` | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
 | **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
@@ -395,3 +395,50 @@ WP: <编号>
 
 **下一步**：按 §0.5 暂停，与设计方重排 M3（0.2.0.1 syscall 面）与
 M4–M7（tmpfs 完全体剩余）的顺序。
+
+---
+
+## 12. M3（0.2.0.1）收口记录（2026-12-14）
+
+**判绿证据（全部实跑）**
+
+| 门禁 | 结果 |
+|---|---|
+| `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=300 |
+| `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=373 |
+| `scripts/build_image.sh` | EXIT=0，零新警告 |
+| `Tools/tcg-trace --stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
+| SCRIPT `vfs_smoke.txt` | `RESULT=OK failed=0`；串口 `UVFS_OK` + `UVFS_PERSIST_OK`；两次 uexec exit=0 |
+| SCRIPT `tmpfs_smoke.txt` | `RESULT=OK failed=0`；末次 `LEAK dcache=0 inodes=0 nr_open=0`（GLOBAL inodes=1 = kshell 常驻根） |
+| SCRIPT `console_ring_0_1.txt` | `RESULT=OK failed=0`；`stdout writes=1 bytes=6` 与 0.1 口径一致 |
+| SCRIPT `user_0_0_0.txt` | `RESULT=OK failed=0`；`uhello exit=7` |
+| SPDB `basic.tmt` | `RESULT=PASS passed=23 failed=0`（含 `expect_leak_zero`） |
+
+**本阶段交付的代码面**
+
+- fd：`process.fds` 红黑树（fd≥3 → `file_t*`，可共享）+ `kmutex fd_lock`；
+  `vfs_fd_alloc/get/close/close_all`；收尸排空。
+- namespace：`kshell_view` 启动时自动挂空 tmpfs 根；`process->view` 持引用；
+  `uexec` 传引用、收尸归还；`tmpfs_test` 私有 view 仍隔离。
+- syscall：`openat(257)/read(0)/close(3)/fstat(5)/lseek(8)`，全 class 1 SHADOW；
+  `write` 的 fd 1/2 环路径不变，fd≥3 走 VFS；`user_mem::write_span`。
+- userland：runtime 五个 shim；`uvfs` / `uvfs_check` 跨进程闭环。
+
+**遗留口径（0.2.0.1 明确不做的）**
+
+1. **无 handle 表**（D11）：`file_t::f_handle` 恒 0；`dup/fcntl/SCM_RIGHTS` 留给真正需要
+   全局不可复用号的切片。
+2. **只支持绝对路径 + `AT_FDCWD`**：没有 `process->cwd`，`chdir/getcwd` 未接；
+   相对路径 `-EINVAL`。
+3. **fd 0/1/2 仍是特例**（D12）：1/2 走 `out[2]` 环，`read(0)`/`close(1|2)` → `-EBADF`；
+   console 泛化未做。
+4. **`kshell_view` 根参数写死**（4096 页 / 512 inode）：尚未接 boot.cfg。
+5. **泄漏判据改增量**：`tmpfs_test leakcheck` 从 0.2.0.1 起报「相对根 mount 前基线」的
+   增量；全局原值见 `TMPFS_TEST_GLOBAL`。
+6. **用户输出缓冲必须先驻留**：`user_mem::read/write_span` 只拷已驻留页，不代触发缺页；
+   用户程序把缓冲交给 `read/fstat` 前要自己写一次。后续 libc 封装应把这条写进约定。
+7. **VFS 五个调用只走影子**：`user_syscall_dispatch` 不为它们加 IF=0 直通；
+   没有 priv_stack 的上下文会落 `-ENOSYS`。
+
+**下一步**：M4–M7（tmpfs 完全体：namespace / symlink+getdents / truncate+statfs / 回收），
+之后 0.2.2（file-backed mmap）、0.2.3（swap/回收压力）、0.2.4/0.2.5（RavenFS）。
