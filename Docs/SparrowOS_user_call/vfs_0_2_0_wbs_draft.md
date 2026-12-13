@@ -52,6 +52,13 @@ WBS 必须先把 ABI 与对象骨架冻结，再让 tmpfs 和测试夹具并行�
 | D10 | **立 kshell 级 view**：`kshell_view` 在 kshell 启动时创建，根**自动挂载**空 tmpfs；`uexec` 把它按引用传给用户进程（不深拷贝）；`tmpfs_test` 私有 view 保持隔离 | 新增 `src/vfs/kshell_view.cpp` + `vfs_kshell_view_init/acquire`，kshell init 调用；详见 `vfs_0.2.0.1_vfs_usercall.md` §1/§4（第一版“共享 tmpfs_test view”已被 2026-12-13 修订推翻） |
 | D11 | **fd 表正规化**：每 `process` 一棵 `{fd, file_t*}` 红黑树，节点存 `file_t*` 以便共享；本版**不建 handle 表**（`file_t::f_handle` 恒 0） | `process::fds` + `fd_lock`（`kmutex`）；见 `vfs_0.2.0.1_vfs_usercall.md` §2 |
 | D12 | fd **0/1/2 不进红黑树**，继续走 `process::out[2]` 环；`read(0)`/`close(1|2)` → `-EBADF` | `do_write` 原分支保留，fd≥3 才查表 |
+| D13 | **确认不用 handle 表**：采用 Linux 式引用计数（`file_t::f_count`），`f_handle` 不再承担转发职责 | 0.2.0.1 已是 `fd → file_t*`；后续不引入全局 handle 号（`dup` 也走 refcount） |
+| D14 | **进程 cwd**：`process->cwd`（`path_t`，持 mnt+dentry 引用），**初始值 = `/`**；相对路径从 cwd 解析；新增 `chdir(80)` / `getcwd(79)`（SHADOW） | `process.h` + `process_create`（初始化）+ 收尸 `path_put` + `syscall.cpp` + 新 VFS 助手 |
+| D15 | **fd 0/1/2 正规化**：kshell_view 初始化时建 `/stdin.txt`（空）、`/stdout.txt`、`/stderr.txt`；每个新进程装上 fd0（只读）/fd1/fd2（写，spawn 前 truncate）；`uexec` 收尸后把文件内容 dump 到 kshell slice | 取代 `out_ring` 的用户 fd1/2 路径；旧 console_ring 测试退役（环代码清理另开一跳） |
+| D16 | `kshell_view` 根参数接 **boot.cfg**：`vfs.kshell.max_pages` / `vfs.kshell.max_inodes`，缺失回退 4096/512 | `kshell_view.cpp` + `configs/boot.cfg.default` |
+| D17 | **VFS 调用只考虑 priv_stack 影子上下文**（读盘可能阻塞）；不提供 IF=0 直通，性能调优阶段再议 | `user_syscall_shadow_try` 门 + `dispatch` 默认 `-ENOSYS` |
+| D18 | **用户输出缓冲必须先驻留**：`read/write_span` 只拷已驻留页，不代触发缺页；这条写进 0.2.x 用户态约定 | `user_mem` 注释 + 用户态约定文档 |
+
 
 ### 执行边界（2026-12-13 修订）
 
@@ -442,3 +449,19 @@ M4–M7（tmpfs 完全体剩余）的顺序。
 
 **下一步**：M4–M7（tmpfs 完全体：namespace / symlink+getdents / truncate+statfs / 回收），
 之后 0.2.2（file-backed mmap）、0.2.3（swap/回收压力）、0.2.4/0.2.5（RavenFS）。
+
+---
+
+## 13. 0.2.0.x 补票（2026-12-14 设计方拍板）
+
+M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18）。
+**不着急**：每票仍是独立可编译/可回归的一跳，按下面顺序串行。
+
+| # | 补票 | 内容 | 判绿 |
+|---|---|---|---|
+| D-1 | cwd + `chdir/getcwd` | `process->cwd` 初始 `/`；相对路径从 cwd 解析；`chdir(80)` / `getcwd(79)` SHADOW；收尸 `path_put(cwd)` 在 `vfs_view_put` 之前 | 用户程序 `chdir("/a")` → `getcwd` 得 `/a`；相对 `openat("f")` 命中 `/a/f`；跨子挂载 `..` 与 getcwd 正确；旧回归绿 |
+| D-2 | kshell_view 参数接 boot.cfg | `vfs.kshell.max_pages` / `vfs.kshell.max_inodes`，缺失回退 4096/512；非法值回退并打 WARNING | 改 boot.cfg 后 `tmpfs_test status`/`statfs` 可见新上限；默认值路径不变 |
+| D-3 | fd0/1/2 正规化 | 见 D15；`uexec` 收尸后 dump `/stdout.txt`、`/stderr.txt`；`read(0)` 读到 EOF；`close(1)` 合法 | `uvfs`/`uvfs_check` 的 marker 经 dump 仍上串口；`write(1)` 落 `/stdout.txt` 可被 VFS 复核；旧 `console_ring_0_1*` 标记退役 |
+| D-4 | 文档/契约清扫 | D13 引用计数口径、D17 影子策略、D18 缓冲驻留；删除 `f_handle` 的过期注释 | 文档与代码一致；无「未验证却标绿」表述 |
+
+顺序：**D-1 → D-2 → D-3 → D-4**。D-3 会改变用户输出通道，放在最后并单独回归。
