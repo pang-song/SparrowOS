@@ -337,6 +337,8 @@ void kshell_v2::register_builtin_commands()
     extern void register_rfs_log_kshell_v2_commands();
     // 调度器诊断（src/scheduler/sched_kshell_commands.cpp）
     extern void register_sched_kshell_v2_commands();
+    // VFS 测试夹具（src/vfs/test/tmpfs_test.cpp）
+    extern void register_vfs_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
@@ -351,6 +353,7 @@ void kshell_v2::register_builtin_commands()
     register_rfs_trimmed_kshell_v2_commands();
     register_rfs_log_kshell_v2_commands();
     register_sched_kshell_v2_commands();
+    register_vfs_kshell_v2_commands();
 }
 
 // ════════════════════════════════════════════════════════════════
