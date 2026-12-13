@@ -5,7 +5,9 @@
  *   1) 校验显式 mount 参数（max_pages / max_inodes 必须非 0，无隐式默认）；
  *   2) 建 tmpfs_sb_info_t + superblock_t（s_fs_info 挂上，owner = tmpfs_put_super）；
  *   3) 造根 inode（ino=1, DIR|0755, nlink=2）与根 dentry（"/"，作 sb 钉引用）；
- *   4) 交 vfs_mount 挂成 view 的根（M1-3 的根挂载 API，非根路径它回 -EOPNOTSUPP）。
+ *   4) 交 vfs_mount 挂载：`mountpoint` 原样透传——`nullptr` / "/" 挂成 view
+ *      根，其它绝对路径挂成子挂载（挂载点解析与 EBUSY 判定全在 vfs_mount
+ *      内部，本文件不自行拒绝非根路径）。
  *
  * 失败回滚按「与构造相反的顺序」：根 dentry → 根 inode → inode 身份表 → sb
  * （vfs_sb_free 会经 put_super 释放 s_fs_info，tmpfs 不单独 delete info）。

@@ -20,6 +20,36 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+
+/* ── krwlock 宿主实现 ──
+ * mount.cpp 的子挂载路径要取 sb->s_vfs_lock（krwlock），宿主编译不链
+ * scheduler/sleep_sync.cpp；用 std::shared_mutex 旁表提供同语义实现
+ * （与 tmpfs_host_test.cpp 同款桩：锁体按 krwlock* 惰性创建）。 */
+namespace {
+
+std::mutex g_rw_registry_lock;
+std::unordered_map<const krwlock*, std::shared_mutex*> g_rw_registry;
+
+std::shared_mutex& rw_of(const krwlock* k)
+{
+    std::lock_guard<std::mutex> g(g_rw_registry_lock);
+    auto it = g_rw_registry.find(k);
+    if (it != g_rw_registry.end()) return *it->second;
+    auto* m = new std::shared_mutex();
+    g_rw_registry.emplace(k, m);
+    return *m;
+}
+
+} // namespace
+
+void krwlock::lock_shared()  { rw_of(this).lock_shared(); }
+void krwlock::unlock_shared(){ rw_of(this).unlock_shared(); }
+void krwlock::lock()         { rw_of(this).lock(); }
+void krwlock::unlock()       { rw_of(this).unlock(); }
+uint32_t krwlock::waiter_count() { return 0; }
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -665,8 +695,10 @@ static void test_view_mount()
     check(vfs_mount(view2, "/", sb_noroot, &bad) == E_INVAL,
           "mount sb without s_root -> EINVAL");
     vfs_sb_free(sb_noroot);
-    check(vfs_mount(view2, "/sub", sb, &bad) == E_NOSUP,
-          "mount non-root path -> EOPNOTSUPP (M2)");
+    /* view2 没有根：非根路径挂载先按 no-root 返回 ENOENT（M2-4a 起子挂载
+     * 需要先有 view 根；EOPNOTSUPP 已是旧口径）。 */
+    check(vfs_mount(view2, "/sub", sb, &bad) == -static_cast<int>(ENOENT_V),
+          "mount non-root path without view root -> ENOENT");
     check(sb->s_mount_count == 0, "rejected mounts do not take sb ref");
 
     // ── 3. 根挂载成功 ──

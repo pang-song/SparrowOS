@@ -582,6 +582,245 @@ static void test_open_ops()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M2-4a：子挂载 / umount 子挂载（vfs_mount 非根路径 + 跨挂载解析）
+ *
+ * 用两个「手工造的裸 sb」验证 mount 关系的建立与拆除：sb2 挂 /m、跨挂载
+ * 解析命中 m2、在已挂载点上再挂 → -EBUSY、/m/f 经子挂载读写、umount 后 /m
+ * 恢复普通目录；最后卸根挂载，两张全局表归零。
+ *
+ * 不直接调 vfs_mount_tmpfs 造 sb2：那条路径是「建 sb + vfs_mount」的封装，
+ * 这里要单测 vfs_mount 的子挂载分支，所以复用 super.cpp 同款构造步骤
+ * （vfs_sb_alloc + 根 inode/dentry + s_root）把 sb 先摆好。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+/* 造一个「已就绪、尚未挂进任何 view」的 tmpfs sb（与 fs/tmpfs/super.cpp 同款）。 */
+static superblock_t* make_bare_tmpfs_sb(uint64_t max_pages, uint64_t max_inodes)
+{
+    tmpfs_sb_info_t* info = new tmpfs_sb_info_t{};
+    if (!info) return nullptr;
+    info->ino_next   = 2;
+    info->max_pages  = max_pages;
+    info->max_inodes = max_inodes;
+
+    superblock_t* sb =
+        vfs_sb_alloc(tmpfs_super_ops(), TMPFS_MAGIC, TMPFS_MAX_NAME_LEN);
+    if (!sb) {
+        delete info;
+        return nullptr;
+    }
+    sb->s_fs_info = info;          /* 释放归 tmpfs_put_super（vfs_sb_free 调用） */
+
+    inode_t* root_ino = vfs_inode_alloc(sb);
+    if (!root_ino) {
+        vfs_sb_free(sb);
+        return nullptr;
+    }
+    root_ino->i_ino   = 1;
+    root_ino->i_mode  = static_cast<uint32_t>(S_IFDIR) | 0755u;
+    root_ino->i_nlink = 2;
+    root_ino->i_op    = tmpfs_inode_ops();
+    root_ino->i_fop   = tmpfs_file_ops();
+    if (tmpfs_inode_init_dir(root_ino) != 0) {
+        root_ino->i_nlink = 0;
+        vfs_inode_put(root_ino);
+        vfs_sb_free(sb);
+        return nullptr;
+    }
+    inode_hash_add(root_ino);
+    info->nr_inodes = 1;
+
+    dentry_t* root = vfs_dentry_alloc(sb, nullptr, "/", 1);
+    if (!root) {
+        root_ino->i_nlink = 0;
+        vfs_inode_put(root_ino);
+        vfs_sb_free(sb);
+        return nullptr;
+    }
+    d_add(root, root_ino);         /* inode 引用所有权转交 dentry */
+    sb->s_root = root;             /* sb 的钉引用 */
+    return sb;
+}
+
+/* 放弃一个没挂上的裸 sb：与 super.cpp 失败回滚同序（根 dentry → 身份表 → sb）。 */
+static void discard_bare_tmpfs_sb(superblock_t* sb)
+{
+    if (!sb) return;
+    dentry_t* root = sb->s_root;
+    sb->s_root = nullptr;
+    inode_t* root_ino = root ? root->d_inode : nullptr;
+    if (root_ino) root_ino->i_nlink = 0;
+    if (root) dput(root);          /* count 1→0：摘链、vfs_inode_put、free */
+    inode_hash_drain_sb(sb);
+    vfs_sb_free(sb);
+}
+
+static void test_submount()
+{
+    const int E_INVAL  = e(EINVAL_V);
+    const int E_NOTDIR = e(ENOTDIR_V);
+    const int E_BUSY   = e(EBUSY_V);
+    const int E_NOENT  = e(ENOENT_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "sub: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "sub: mount /");
+    if (!root) {
+        vfs_view_put(view);
+        return;
+    }
+
+    // ── 1. /m 普通目录，记下它的 ino 供后面比对 ──
+    check(vfs_mkdir(view, nullptr, "/m", 0755) == 0, "sub: mkdir /m");
+    uint64_t m_ino = 0;
+    {
+        path_t pm{};
+        check(vfs_path_walk(view, nullptr, "/m", VFS_WALK_DIRECTORY, &pm) == 0,
+              "sub: walk /m before mount");
+        m_ino = (pm.dentry && pm.dentry->d_inode) ? pm.dentry->d_inode->i_ino : 0;
+        check_u64(m_ino, 2, "sub: /m ino == 2");
+        path_put(pm);
+    }
+
+    // ── 2. 子挂载：mnt_parent / mnt_mountpoint / 三个计数 ──
+    superblock_t* sb2 = make_bare_tmpfs_sb(1024, 256);
+    check(sb2 != nullptr, "sub: bare sb2");
+    if (!sb2) {
+        vfs_rmdir(view, nullptr, "/m");
+        root->mnt_sb->s_root->d_inode->i_nlink = 0;
+        vfs_umount(view, root);
+        vfs_view_put(view);
+        return;
+    }
+
+    vfsmount_t* m2 = nullptr;
+    check(vfs_mount(view, "/m", sb2, &m2) == 0, "sub: mount /m -> 0");
+    if (!m2) {
+        discard_bare_tmpfs_sb(sb2);
+        vfs_view_put(view);
+        return;
+    }
+    check(m2->mnt_parent == root, "sub: m2.mnt_parent == view root mount");
+    check(m2->mnt_mountpoint != nullptr, "sub: m2 has mountpoint dentry");
+    check_u64(m2->mnt_mountpoint ? m2->mnt_mountpoint->d_inode->i_ino : 0, m_ino,
+              "sub: m2.mnt_mountpoint ino == /m ino");
+    check_u64(m2->mnt_mountpoint->d_mount_count, 1, "sub: d_mount_count == 1");
+    check_u64(sb2->s_mount_count, 1, "sub: sb2.s_mount_count == 1");
+    check_u64(view->mounts.size(), 2, "sub: view.mounts.size() == 2");
+    check(view->root == root, "sub: subtree mount leaves view.root alone");
+
+    // ── 3. 跨挂载解析：/m 落在 m2 的根上 ──
+    {
+        path_t p{};
+        check(vfs_path_walk(view, nullptr, "/m", VFS_WALK_DIRECTORY, &p) == 0,
+              "sub: walk /m crosses mount");
+        check(p.mnt == m2, "sub: /m resolves into m2");
+        check(p.dentry == m2->mnt_root, "sub: /m dentry == m2.mnt_root");
+        path_put(p);
+    }
+
+    // ── 4. 已挂载点上再挂 → -EBUSY（不消费 sb3 引用）──
+    {
+        superblock_t* sb3 = make_bare_tmpfs_sb(64, 16);
+        check(sb3 != nullptr, "sub: bare sb3");
+        if (sb3) {
+            vfsmount_t* bad = reinterpret_cast<vfsmount_t*>(0x1);
+            check(vfs_mount(view, "/m", sb3, &bad) == E_BUSY,
+                  "sub: remount /m -> -EBUSY");
+            check(bad == nullptr, "sub: EBUSY clears *out");
+            check_u64(sb3->s_mount_count, 0, "sub: EBUSY takes no sb ref");
+            discard_bare_tmpfs_sb(sb3);
+        }
+        check_u64(view->mounts.size(), 2, "sub: EBUSY keeps mounts.size() == 2");
+    }
+
+    // ── 5. 子挂载内建文件：/m/f 写后读回（跨挂载 lookup 正常）──
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/m/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "sub: create /m/f via submount");
+        if (f) {
+            check(vfs_write(f, "sub", 3) == 3, "sub: write /m/f");
+            check(f->f_inode->i_sb == sb2, "sub: /m/f belongs to sb2");
+            vfs_file_put(f);
+
+            file_t* rf = nullptr;
+            check(vfs_open(view, nullptr, "/m/f", O_RDONLY, 0, &rf) == 0,
+                  "sub: reopen /m/f");
+            if (rf) {
+                char buf[4] = {};
+                check(vfs_read(rf, buf, 3) == 3, "sub: read /m/f");
+                check(std::memcmp(buf, "sub", 3) == 0, "sub: /m/f content matches");
+                vfs_file_put(rf);
+            }
+            check(vfs_unlink(view, nullptr, "/m/f") == 0, "sub: unlink /m/f");
+        }
+    }
+
+    // ── 6. umount 子挂载：/m 恢复普通目录 ──
+    sb2->s_root->d_inode->i_nlink = 0;     /* 子 sb 的根 inode 走销毁路径 */
+    check(vfs_umount(view, m2) == 0, "sub: umount /m -> 0");
+    check_u64(view->mounts.size(), 1, "sub: umount leaves mounts.size() == 1");
+    check(view->root == root, "sub: umount leaves view.root");
+    {
+        path_t p{};
+        check(vfs_path_walk(view, nullptr, "/m", VFS_WALK_DIRECTORY, &p) == 0,
+              "sub: walk /m after umount");
+        check(p.mnt == view->root, "sub: /m resolves in root mount again");
+        check_u64(p.dentry ? p.dentry->d_mount_count : 1, 0,
+                  "sub: /m d_mount_count back to 0");
+        path_put(p);
+    }
+
+    // ── 7. 错误码：非绝对路径 / 挂到普通文件 / 不存在的挂载点 ──
+    {
+        superblock_t* sb4 = make_bare_tmpfs_sb(64, 16);
+        check(sb4 != nullptr, "sub: bare sb4");
+        if (sb4) {
+            vfsmount_t* bad = nullptr;
+            check(vfs_mount(view, "m", sb4, &bad) == E_INVAL,
+                  "sub: relative mountpoint -> -EINVAL");
+            check(bad == nullptr, "sub: relative path clears *out");
+
+            file_t* nf = nullptr;
+            check(vfs_open(view, nullptr, "/plain", O_CREAT | O_RDWR, 0644, &nf)
+                      == 0,
+                  "sub: create /plain");
+            if (nf) vfs_file_put(nf);
+            bad = reinterpret_cast<vfsmount_t*>(0x1);
+            check(vfs_mount(view, "/plain", sb4, &bad) == E_NOTDIR,
+                  "sub: mount on regular file -> -ENOTDIR");
+            check(bad == nullptr, "sub: ENOTDIR clears *out");
+
+            bad = reinterpret_cast<vfsmount_t*>(0x1);
+            check(vfs_mount(view, "/nope", sb4, &bad) == E_NOENT,
+                  "sub: missing mountpoint -> -ENOENT");
+            check(bad == nullptr, "sub: ENOENT clears *out");
+            check_u64(sb4->s_mount_count, 0,
+                      "sub: rejected sub mounts take no sb ref");
+
+            check(vfs_unlink(view, nullptr, "/plain") == 0, "sub: unlink /plain");
+            discard_bare_tmpfs_sb(sb4);
+        }
+    }
+
+    // ── 8. 卸根挂载：两表归零 ──
+    check(vfs_rmdir(view, nullptr, "/m") == 0, "sub: rmdir /m");
+    root->mnt_sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "sub: umount / -> 0");
+    check(view->root == nullptr, "sub: umount / clears view.root");
+    check(view->mounts.empty(), "sub: umount / empties view.mounts");
+    check_u64(g_dcache.nr_entries, 0, "sub: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "sub: g_inode_hash.nr_inodes == 0");
+    check(g_frames_outstanding == 0, "sub: no frame leak");
+
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -1118,6 +1357,9 @@ int main()
 
     // ── 14c. M2-3b：open / mkdir / unlink / rmdir + 读写助手──
     test_open_ops();
+
+    // ── 14d. M2-4a：子挂载 / umount 子挂载 + 跨挂载解析 ──
+    test_submount();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);
