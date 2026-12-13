@@ -821,6 +821,127 @@ static void test_submount()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M4-1：mkdir / rmdir 语义（命名空间，含负向与挂载点保护）
+ *
+ * 覆盖 §5.2「mkdir / rmdir」：
+ *   · 建/删往返；重复 mkdir → -EEXIST；名字 "." / ".." → -EINVAL；
+ *   · 父不是目录（普通文件下 mkdir）→ -ENOTDIR；文件 rmdir → -ENOTDIR；
+ *   · 非空目录 rmdir → -ENOTEMPTY；目录 i_nlink = 2 + 直属子目录数；
+ *   · 挂载点上 rmdir → -EBUSY；umount 后同一路径 rmdir 成功；
+ *   · 不存在 → -ENOENT（删两次）。
+ *
+ * 挂载点 EBUSY 是 M4-1 之前缺的那一块：VFS 的 remove_locked 必须从**父目录
+ * 一侧**取挂载点 dentry 的 d_mount_count（终局 walk 会跨进子挂载）。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_mkdir_rmdir()
+{
+    const int E_INVAL    = e(EINVAL_V);
+    const int E_NOENT    = e(ENOENT_V);
+    const int E_EXIST    = e(EEXIST_V);
+    const int E_NOTDIR   = e(ENOTDIR_V);
+    const int E_NOTEMPTY = e(ENOTEMPTY_V);
+    const int E_BUSY     = e(EBUSY_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "mkrmdir: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "mkrmdir: mount /");
+    if (!root) {
+        vfs_view_put(view);
+        return;
+    }
+    superblock_t*    sb   = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+
+    // ── 1. 建目录；重复 / 名字规则 / 父类型 ──
+    check(vfs_mkdir(view, nullptr, "/a", 0755) == 0, "mkrmdir: mkdir /a");
+    check(vfs_mkdir(view, nullptr, "/a", 0755) == E_EXIST,
+          "mkrmdir: mkdir /a again -> -EEXIST");
+    check(vfs_mkdir(view, nullptr, "/a/.", 0755) == E_INVAL,
+          "mkrmdir: mkdir \"/a/.\" -> -EINVAL");
+    check(vfs_mkdir(view, nullptr, "/a/..", 0755) == E_INVAL,
+          "mkrmdir: mkdir \"/a/..\" -> -EINVAL");
+
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "mkrmdir: create /f");
+        if (f) vfs_file_put(f);
+        check(vfs_mkdir(view, nullptr, "/f/sub", 0755) == E_NOTDIR,
+              "mkrmdir: mkdir under regular file -> -ENOTDIR");
+        check(vfs_rmdir(view, nullptr, "/f") == E_NOTDIR,
+              "mkrmdir: rmdir regular file -> -ENOTDIR");
+    }
+
+    // ── 2. 非空目录 → -ENOTEMPTY；nlink = 2 + 子目录数 ──
+    check(vfs_mkdir(view, nullptr, "/a/sub", 0755) == 0,
+          "mkrmdir: mkdir /a/sub");
+    {
+        uint32_t nlink = 0;
+        path_t   p{};
+        check(vfs_path_walk(view, nullptr, "/a", VFS_WALK_DIRECTORY, &p) == 0,
+              "mkrmdir: walk /a");
+        if (p.dentry && p.dentry->d_inode) nlink = p.dentry->d_inode->i_nlink;
+        path_put(p);
+        check_u64(nlink, 3, "mkrmdir: /a nlink == 3 (2 + one subdir)");
+    }
+    check(vfs_rmdir(view, nullptr, "/a") == E_NOTEMPTY,
+          "mkrmdir: rmdir non-empty -> -ENOTEMPTY");
+
+    // ── 3. 删空子目录 → 父 nlink 回落；连删两次 → -ENOENT ──
+    check(vfs_rmdir(view, nullptr, "/a/sub") == 0, "mkrmdir: rmdir /a/sub");
+    check(vfs_rmdir(view, nullptr, "/a/sub") == E_NOENT,
+          "mkrmdir: rmdir gone /a/sub -> -ENOENT");
+    {
+        uint32_t nlink = 0;
+        path_t   p{};
+        check(vfs_path_walk(view, nullptr, "/a", VFS_WALK_DIRECTORY, &p) == 0,
+              "mkrmdir: walk /a after sub rmdir");
+        if (p.dentry && p.dentry->d_inode) nlink = p.dentry->d_inode->i_nlink;
+        path_put(p);
+        check_u64(nlink, 2, "mkrmdir: /a nlink back to 2");
+    }
+    check(vfs_rmdir(view, nullptr, "/a") == 0, "mkrmdir: rmdir /a");
+    check(vfs_rmdir(view, nullptr, "/a") == E_NOENT,
+          "mkrmdir: rmdir gone /a -> -ENOENT");
+
+    // ── 4. 挂载点保护：rmdir → -EBUSY；umount 后同一路径可删 ──
+    check(vfs_mkdir(view, nullptr, "/m", 0755) == 0, "mkrmdir: mkdir /m");
+    {
+        vfsmount_t* sub = nullptr;
+        tmpfs_mount_opts_t sopts{ 64, 16 };
+        check(vfs_mount_tmpfs(view, "/m", &sopts, &sub) == 0,
+              "mkrmdir: mount /m -> 0");
+        if (sub) {
+            check(vfs_rmdir(view, nullptr, "/m") == E_BUSY,
+                  "mkrmdir: rmdir mountpoint -> -EBUSY");
+
+            sub->mnt_sb->s_root->d_inode->i_nlink = 0;
+            check(vfs_umount(view, sub) == 0, "mkrmdir: umount /m -> 0");
+            check(vfs_rmdir(view, nullptr, "/m") == 0,
+                  "mkrmdir: rmdir /m after umount -> 0");
+        }
+    }
+
+    // ── 5. 收尾：文件删掉、计数归零 ──
+    check(vfs_unlink(view, nullptr, "/f") == 0, "mkrmdir: unlink /f");
+    check_u64(info->nr_inodes, 1, "mkrmdir: only root inode left");
+    check_u64(info->nr_pages, 0, "mkrmdir: no pages allocated");
+    check(g_frames_outstanding == 0, "mkrmdir: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "mkrmdir: umount / -> 0");
+    check(view->root == nullptr, "mkrmdir: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "mkrmdir: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "mkrmdir: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -1360,6 +1481,9 @@ int main()
 
     // ── 14d. M2-4a：子挂载 / umount 子挂载 + 跨挂载解析 ──
     test_submount();
+
+    // ── 14e. M4-1：mkdir / rmdir（含挂载点 -EBUSY）──
+    test_mkdir_rmdir();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

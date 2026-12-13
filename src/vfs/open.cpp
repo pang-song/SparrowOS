@@ -186,19 +186,43 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
 {
     /* 名字检查必须在 walk 之前做：walk 会把 "." / ".." 规范化掉，
      * 走到终局时已看不出原始最后一段是什么（"/d/." 与 "/d" 同形）。 */
-    {
-        path_t par{};
-        const char* name = nullptr;
-        uint16_t    nlen = 0;
-        int ret = vfs_path_parent(view, base, path, &par, &name, &nlen);
-        if (ret != 0) return ret;
-        const bool bad = name_is_dot_or_dotdot(name, nlen);
-        path_put(par);
-        if (bad) return vfs_err(EINVAL_V);
+    path_t par{};
+    const char* name = nullptr;
+    uint16_t    nlen = 0;
+    int ret = vfs_path_parent(view, base, path, &par, &name, &nlen);
+    if (ret != 0) return ret;
+    const bool bad = name_is_dot_or_dotdot(name, nlen);
+    if (bad) { path_put(par); return vfs_err(EINVAL_V); }
+
+    /* 挂载点保护（rmdir → -EBUSY，§5.2 / §3.5 规则 6）。
+     *
+     * 必须从**父目录一侧**取挂载点 dentry 的计数：终局 walk 会跨进子挂载，
+     * 拿到的是子 sb 的根 dentry（那个根的 d_mount_count 恒为 0，父挂载里的
+     * 挂载点 dentry 才有计数）。vfs_path_parent 停在最后一段之前、不跨挂载，
+     * 正好给出父目录；再按名字取条目即可。
+     *
+     * 计数在 d_lock 内取快照；dput 放锁外（dput 自己会拿 d_lock），且只认
+     * 「本 sb 内该名字的 dentry」——负项/未入缓存天然没有挂载计数。
+     * unlink 不走这条：目录 unlink 由后端返回 -EISDIR。 */
+    if (is_rmdir) {
+        dentry_t* mp = d_lookup(par.dentry->d_sb, par.dentry, name, nlen);
+        uint32_t  mount_count = 0;
+        if (mp) {
+            {
+                spinlock_interrupt_about_guard g(mp->d_lock);
+                mount_count = mp->d_mount_count;
+            }
+            dput(mp);
+        }
+        if (mount_count > 0) {
+            path_put(par);
+            return vfs_err(EBUSY_V);
+        }
     }
+    path_put(par);
 
     path_t p{};
-    int ret = vfs_path_walk(view, base, path, 0, &p);
+    ret = vfs_path_walk(view, base, path, 0, &p);
     if (ret != 0) return ret;
 
     dentry_t* d = p.dentry;
