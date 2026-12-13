@@ -6,13 +6,16 @@
 //         superblock 初值、inode 分配/引用计数/destroy_inode 触发条件、
 //         dentry 名字副本与父强引用、file 对 inode 的强引用与原子计数；
 //         M1-2：dcache_init/inode_hash_init 幂等、d_lookup（正项/负项/跨 sb）、
-//         d_add/d_drop、dput 归零进 LRU、inode_hash 增删查与两张表的 drain_sb。
+//         d_add/d_drop、dput 归零进 LRU、inode_hash 增删查与两张表的 drain_sb；
+//         M1-3：vfs_view_create/get/put、根挂载 vfs_mount、vfs_umount 的
+//         BUSY/释放顺序、vfs_view_find_mount、path_get/path_put 计数。
 //
 // 只 include vfs/vfs.h + 三个标准头；假 super_ops 由本 TU 提供，
 // 不需要任何后端实现（与 M2 的 tmpfs 解耦）。
 //
 // 失败打 `##VFS_UNIT_FAIL## <label>`；全过打 `##VFS_UNIT_PASS##` 并退出 0。
 #include "vfs/vfs.h"
+#include "abi/usercall_abi.h"   /* VFS errno 数值（EINVAL_V/EBUSY_V/...） */
 
 #include <cstddef>
 #include <cstdio>
@@ -594,6 +597,204 @@ static void test_drain_both_tables()
     vfs_sb_free(sb);
 }
 
+// ═══════════════════ M1-3 追加：vfs_view / vfsmount / path ═══════════════
+//
+// 覆盖：view_create 初值 + 全局表 init 幂等 + view_id 单调；
+//       根挂载成功（dev 分配 / sb 引用 / mnt_root 额引用）；
+//       重复挂载 EBUSY、非根路径 EOPNOTSUPP、非法入参 EINVAL；
+//       path_get/path_put 双向计数；find_mount 对根挂载按 dentry 查为 null；
+//       umount 的 BUSY / 释放顺序（根 dentry 引用先放、drain 才摘得掉）；
+//       double umount EINVAL；view 的 get/put 往返与「mounts 非空则保留」。
+//
+// 引用账（本测试刻意与 brief 对齐）：
+//   · sb->s_root 的钉引用与 mount 的 mnt_root 引用是两个；
+//   · 根 dentry 分配时 d_count=1（测试持有）→ dget 作 sb 钉引用（2）→
+//     dput 放掉测试那份（1）→ mount 再 dget（2）；
+//   · umount 各放一次，最后 drain 时根 dentry 引用已是 0。
+static void test_view_mount()
+{
+    const int E_INVAL = -static_cast<int>(EINVAL_V);
+    const int E_BUSY  = -static_cast<int>(EBUSY_V);
+    const int E_NOSUP = -static_cast<int>(EOPNOTSUPP_V);
+
+    // ── 1. view_create 初值 ──
+    // dcache/inode_hash 在前面的用例里已 init(16)；create 再调 init(256) 必须幂等。
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "view_create non-null");
+    if (!view) return;
+    check(view->root == nullptr, "view.root == nullptr");
+    check(view->mounts.empty(), "view.mounts empty");
+    check_u64(view->refcount, 1, "view.refcount == 1");
+    check_u64(view->flags, 0, "view.flags == 0");
+    check_u64(g_dcache.bucket_count, 16, "view_create dcache_init idempotent");
+    check_u64(g_inode_hash.bucket_count, 16, "view_create inode_hash_init idempotent");
+
+    vfs_view_t* view2 = vfs_view_create();
+    check(view2 != nullptr, "second view_create non-null");
+    if (view2) {
+        check(view2->view_id != view->view_id, "view_id distinct across views");
+        check(view2->view_id > view->view_id, "view_id globally monotonic");
+    }
+
+    // ── 2. fake sb + 根 dentry（= brief 的 step 2）──
+    superblock_t* sb = vfs_sb_alloc(&g_fake_ops, 0x74706d66ull, 255);
+    check(sb != nullptr, "mount test sb alloc");
+    if (!sb) { vfs_view_put(view); if (view2) vfs_view_put(view2); return; }
+
+    inode_t* root_ino = nullptr;
+    dentry_t* root = make_root(sb, &root_ino);   // i_ino=1, i_nlink=1, d_add
+    check(root != nullptr && root_ino != nullptr, "mount test root dentry");
+    if (!root || !root_ino) {
+        vfs_sb_free(sb);
+        vfs_view_put(view);
+        if (view2) vfs_view_put(view2);
+        return;
+    }
+
+    sb->s_root = root;
+    dget(root);      // sb 的钉引用（+1）
+    dput(root);      // 放掉测试自己那一份（-1）；此后 root 由 sb 钉住
+    check_u64(root->d_count, 1, "root pinned by sb only before mount");
+
+    // ── 非法入参（在成功挂载之前，view2 还是空 view）──
+    vfsmount_t* bad = reinterpret_cast<vfsmount_t*>(0x1);
+    check(vfs_mount(nullptr, "/", sb, &bad) == E_INVAL, "mount null view -> EINVAL");
+    check(bad == nullptr, "mount failure clears *out");
+    check(vfs_mount(view2, "/", nullptr, &bad) == E_INVAL, "mount null sb -> EINVAL");
+    superblock_t* sb_noroot = vfs_sb_alloc(&g_fake_ops, 0x746e726full, 255);
+    check(vfs_mount(view2, "/", sb_noroot, &bad) == E_INVAL,
+          "mount sb without s_root -> EINVAL");
+    vfs_sb_free(sb_noroot);
+    check(vfs_mount(view2, "/sub", sb, &bad) == E_NOSUP,
+          "mount non-root path -> EOPNOTSUPP (M2)");
+    check(sb->s_mount_count == 0, "rejected mounts do not take sb ref");
+
+    // ── 3. 根挂载成功 ──
+    vfsmount_t* mnt = nullptr;
+    check(vfs_mount(view, "/", sb, &mnt) == 0, "vfs_mount / -> 0");
+    check(mnt != nullptr, "mount returns vfsmount");
+    if (!mnt) {
+        root_ino->i_nlink = 0;
+        dput(sb->s_root);
+        dcache_drain_sb(sb);
+        vfs_sb_free(sb);
+        vfs_view_put(view);
+        if (view2) vfs_view_put(view2);
+        return;
+    }
+    check(view->root == mnt, "view.root == mount");
+    check_u64(view->mounts.size(), 1, "view.mounts.size() == 1");
+    check(mnt->mnt_view_node.linked, "mount node linked into view->mounts");
+    check(mnt->mnt_root == sb->s_root, "mnt_root == sb->s_root");
+    check(mnt->mnt_sb == sb, "mnt_sb == sb");
+    check(mnt->mnt_view == view, "mnt_view == view");
+    check(mnt->mnt_parent == nullptr, "root mount has no parent");
+    check(mnt->mnt_mountpoint == nullptr, "root mount has no mountpoint dentry");
+    check_u64(mnt->mnt_count, 1, "root mount mnt_count == 1 (view)");
+    check_u64(mnt->mnt_flags, 0, "root mount mnt_flags == 0");
+    check(sb->s_dev != 0, "sb.s_dev allocated at mount");
+    check_u64(sb->s_mount_count, 1, "sb.s_mount_count == 1");
+    check_u64(root->d_count, 2, "root dentry: sb pin + mount ref");
+
+    // ── 4. 同一 view 再挂 → EBUSY，且不消费 sb 引用 ──
+    vfsmount_t* mnt2 = reinterpret_cast<vfsmount_t*>(0x1);
+    check(vfs_mount(view, nullptr, sb, &mnt2) == E_BUSY, "second mount -> EBUSY");
+    check(mnt2 == nullptr, "EBUSY mount clears *out");
+    check_u64(sb->s_mount_count, 1, "EBUSY mount does not take sb ref");
+    check_u64(view->mounts.size(), 1, "EBUSY mount does not link");
+
+    // ── 5. path_get / path_put 计数 ──
+    path_t p{ mnt, sb->s_root };
+    path_get(p);
+    check_u64(mnt->mnt_count, 2, "path_get: mnt_count == 2");
+    check_u64(sb->s_root->d_count, 3, "path_get: root d_count +1");
+    path_put(p);
+    check_u64(mnt->mnt_count, 1, "path_put: mnt_count back to 1");
+    check_u64(sb->s_root->d_count, 2, "path_put: root d_count back to 2");
+    check(p.mnt == nullptr && p.dentry == nullptr, "path_put clears the handle");
+
+    // ── 6. find_mount：根挂载的 mnt_mountpoint 为 null ──
+    check(vfs_view_find_mount(view, sb->s_root) == nullptr,
+          "find_mount(root dentry) == nullptr (root mount has null mountpoint)");
+    check(vfs_view_find_mount(view2, sb->s_root) == nullptr,
+          "find_mount on empty view -> nullptr");
+    check(vfs_view_find_mount(nullptr, sb->s_root) == nullptr,
+          "find_mount(null view) -> nullptr");
+
+    // 外来 view 不能 umount 本 view 的 mount
+    if (view2) {
+        check(vfs_umount(view2, mnt) == E_INVAL, "umount foreign view -> EINVAL");
+    }
+
+    // ── 7. path 引用未放 → umount EBUSY；放掉后成功 ──
+    path_t q{ mnt, sb->s_root };
+    path_get(q);
+    check(vfs_umount(view, mnt) == E_BUSY, "umount with path ref -> EBUSY");
+    check(view->root == mnt, "EBUSY umount leaves root intact");
+    path_put(q);
+
+    // 根 inode 的 nlink 归零：umount 放掉最后一份 dentry 引用时真正销毁，
+    // 宿主用例里不留下「nlink!=0 所以只归零不销毁」的泄漏。
+    root_ino->i_nlink = 0;
+    const int destroyed_before = g_destroyed;
+
+    check(vfs_umount(view, mnt) == 0, "umount -> 0");
+    check(view->root == nullptr, "umount clears view.root");
+    check(view->mounts.empty(), "umount empties view.mounts");
+    check_u64(g_dcache.nr_entries, 0, "umount drains dcache (nr_entries == 0)");
+    check_u64(g_inode_hash.nr_inodes, 0, "umount drains inode_hash (nr_inodes == 0)");
+    check_u64((uint64_t)g_destroyed, (uint64_t)(destroyed_before + 1),
+              "root inode destroyed by umount (fake destroy_inode)");
+    // sb 已被 vfs_sb_free 释放：此后不得再解引用 sb / root。
+
+    // ── 8. 参数防御（不再对已释放的 mnt 做二次 umount）──
+    // 成功 umount 后 mnt 已被 delete，复用该裸指针是调用方 UB，不作为契约测试。
+    // 这里只测「空指针」这一可判定的入口防御。
+    check(vfs_umount(view, nullptr) == E_INVAL, "umount null mnt -> EINVAL");
+    check(vfs_umount(nullptr, nullptr) == E_INVAL, "umount null view -> EINVAL");
+
+    // ── 9. view 释放 + refcount 往返 ──
+    vfs_view_put(view);   // mounts 空 → delete
+
+    vfs_view_t* v3 = vfs_view_create();
+    check(v3 != nullptr, "empty view re-create");
+    if (v3) {
+        vfs_view_get(v3);
+        check_u64(v3->refcount, 2, "view refcount 1 -> 2 after get");
+        vfs_view_put(v3);
+        check_u64(v3->refcount, 1, "view refcount 2 -> 1 after put");
+        vfs_view_put(v3);   // 归零且 mounts 空 → delete
+    }
+
+    // ── 10. 违约路径：mounts 非空时 view_put 不 delete（对象保留）──
+    // 用另一个 sb 造一次根挂载，put 掉 view 的最后引用后仍要能 umount。
+    vfs_view_t* v4 = vfs_view_create();
+    superblock_t* sb4 = vfs_sb_alloc(&g_fake_ops, 0x76346d6eull, 255);
+    inode_t* root4_ino = nullptr;
+    dentry_t* root4 = sb4 ? make_root(sb4, &root4_ino) : nullptr;
+    if (v4 && sb4 && root4 && root4_ino) {
+        sb4->s_root = root4;
+        dget(root4);
+        dput(root4);
+
+        vfsmount_t* m4 = nullptr;
+        check(vfs_mount(v4, "/", sb4, &m4) == 0, "violation case: mount ok");
+        if (m4) {
+            vfs_view_put(v4);   // refcount 0，但 mounts 非空 → 保留
+            check_u64(v4->refcount, 0, "violation: view refcount == 0");
+            check_u64(v4->mounts.size(), 1, "violation: view kept alive with mounts");
+            root4_ino->i_nlink = 0;
+            check(vfs_umount(v4, m4) == 0, "violation: mount still umountable");
+            // v4 到此仍泄漏（refcount 已 0，无入口再 put）；只验证语义不崩。
+        }
+    } else {
+        check(false, "violation case: fixture build");
+        if (sb4) vfs_sb_free(sb4);
+    }
+
+    if (view2) vfs_view_put(view2);
+}
+
 int main()
 {
     test_layout();
@@ -608,6 +809,7 @@ int main()
     test_dput_zero();
     test_inode_hash();
     test_drain_both_tables();
+    test_view_mount();
 
     std::printf("pass=%d fail=%d\n", g_pass, g_fail);
     if (g_fail == 0) {

@@ -1,0 +1,29 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * vfs/path.h — path_t：栈上临时路径值（0.2.0，M1-3）
+ *
+ * `(mount, dentry)` 的组合，不额外存 view：`mnt->mnt_view` 就是它所属的
+ * view（调用者保证 view 在自己的生命周期内不被销毁）。
+ *
+ * 持有时必须对 `mnt` 与 `dentry` **各持一个引用**：`path_get` / `path_put`
+ * 成对出现，每个出口都要 put。`path_put` 把句柄清空（mnt/dentry 置 null），
+ * 防止同一个 path_t 被重复 put 造成计数错乱。
+ *
+ * 引用释放细节：
+ *   · dentry —— 走 `dput`（归零后按 dcache 规则进 LRU 或释放）；
+ *   · mount  —— 只减 `mnt_count`，**归零不释放 mount**：mount 的生命期归
+ *     `vfs_umount`，path 永远不是 mount 的最后一个拥有者（view 才是）。
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include "vfs/mount.h"
+
+struct path_t {
+    struct vfsmount_t* mnt;    /* [冻] */
+    struct dentry_t*   dentry; /* [冻] */
+};
+
+/* path_get：mnt_count++（view->lock 内）与 d_count++（d_lock 内）各一次，
+ * 两把锁先后取、不嵌套。path_put：各 -1（dentry 走 dput）。 */
+void path_get(const path_t& p);
+void path_put(path_t& p);

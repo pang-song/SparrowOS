@@ -104,7 +104,7 @@ M3 推迟后，M4–M7 不再以 M3 为硬前置（它们只走内核 API + `tmp
 |---|---|---|---|---|---|
 | M1-1 | 对象与分配器 | `superblock_t` / `inode_t`（`content_host_t` 偏移 0 + 内联 `content_tree`）/ `dentry_t` / `file_t` 的构造、析构、引用计数、kpoolmemmgr 分配包装 | `src/include/vfs/*.h`、`src/vfs/object.cpp` | 宿主单测：构造/析构/refcount 不泄漏；`offsetof(inode_t, host)==0` 静态断言 | M |
 | M1-2 | 全局 hash（Q11） | `dcache_t` / `inode_hash_t` 全局单例；桶数组 + 链；键含 sb；`s_dentries` / `s_inodes` 拥有链；LRU 骨架；计数 | `src/include/vfs/dcache.h`、`inode_hash.h`、`src/vfs/dcache.cpp`、`inode_hash.cpp` | 宿主单测：同键同对象；插入/查找/摘除/遍历；umount 能按拥有链清空 | L |
-| M1-3 | view / mount / path | `vfs_view_t` / `vfsmount_t` / `path_t`；`vfs_view_create/put`、`vfs_mount_tmpfs`、`vfs_umount`；无 view → `-ENOENT` 的入口守卫 | `src/include/vfs/view.h`、`mount.h`、`src/vfs/view.cpp`、`mount.cpp` | 宿主单测：创建 view → 挂空 sb → 卸 → 引用归零；重复卸 `-EINVAL` | M |
+| M1-3 | view / mount / path | `vfs_view_t` / `vfsmount_t` / `path_t`；`vfs_view_create/put`、`vfs_mount`（M1 只根挂载）、`vfs_umount`；无 view → `-ENOENT` 的入口守卫（M2） | `src/include/vfs/view.h`、`mount.h`、`path.h`、`src/vfs/view.cpp`、`mount.cpp` | 宿主单测：创建 view → 挂空 sb → 卸 → 计数归零；空/外来 mnt `-EINVAL`；成功 umount 后指针失效（UB，不测二次卸） | M |
 | M1-4 | 宿主单测骨架 | 一个 `src/tests/vfs_host_test.cpp` + Makefile 目标；fake 分配器（不依赖真实物理页） | `src/tests/vfs_host_test.cpp`、`src/tests/Makefile` | ASAN+UBSAN 通过；`##VFS_UNIT_PASS##` 标记 | M |
 
 **M1 门禁**：宿主单测全绿 + `build_image.sh` 绿 + TCG KSHELL（本跳没有用户可见路径，TCG 只证不回归）。

@@ -133,6 +133,7 @@ clean:
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f vfs_host_test vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o
+	rm -f ../vfs/view.o ../vfs/mount.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -288,11 +289,12 @@ run_abi_layout: abi_layout_test
 #         —— 与 kernel.elf 同一份源。
 #   覆盖：inode 宿主偏移 / inode 销毁条件 / dentry 名字+父引用 / file 引用；
 #         dcache 桶查找（正项/负项/跨 sb）/ d_drop / dput 归零进 LRU /
-#         drain_sb 收尾；inode_hash 增删查与 drain_sb。
+#         drain_sb 收尾；inode_hash 增删查与 drain_sb；
+#         M1-3：view 初值/refcount、根挂载、umount 释放顺序、path 计数。
 #   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dcache/d_lock 要用）。
 # ────────────────────────────────────────────────────────────────
 VFS_OBJS = vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o \
-           ../utils/lock.o
+           ../vfs/view.o ../vfs/mount.o ../utils/lock.o
 
 ../vfs/%.o: ../vfs/%.cpp ../include/vfs/vfs.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
