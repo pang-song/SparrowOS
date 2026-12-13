@@ -567,8 +567,8 @@ SPDB_SOCKET=... tmpfs_test_spdb.py tests/tmpfs/0.2.0/rename.tmt
 
 reset
   → 遍历 files[0..255]：非空 → file_put
+  → path_put(cwd)                     // 先放 cwd：它持 mnt_count，否则根 mount 卸不掉
   → 卸载 view 内所有 mount（先子后根）
-  → path_put(cwd)
   → vfs_view_put(view)
   → 清零 ctx
 ```
@@ -577,8 +577,9 @@ reset
 
 1. `reset` 必须幂等；未初始化时调用也返回 OK。
 2. `reset` 后 `nr_open == 0`，所有 `files[] == nullptr`，`view == nullptr`。
-3. `reset` 顺序：先关 fd（丢 file/inode 引用），再卸 mount（否则挂载点 busy）；
-   最后 `vfs_view_put`。
+3. `reset` 顺序：先关 fd（丢 file/inode 引用）→ 放 cwd 的 path 引用 →
+   卸 mount（先子后根）→ `vfs_view_put`。**cwd 必须在 umount 之前放**：
+   `path_t` 持 `mnt_count`，而 `vfs_umount` 要求 `mnt_count == 1`。
 4. 若 `umount` 失败，打印错误并保留 ctx；不强行释放，避免 double free。
 5. 命令上下文是 POD，不能用带构造函数的全局对象；所有初始化/清理显式做。
 6. `tmpfs_test` 不持有 `kshell_view` 的引用，也不修改它。
