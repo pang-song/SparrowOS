@@ -331,7 +331,7 @@ TMPFS_OBJS = tmpfs_host_test.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
              ../fs/tmpfs/pages.o \
              ../vfs/object.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
              ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-             ../vfs/readdir.o ../utils/lock.o
+             ../vfs/readdir.o ../vfs/cwd.o ../utils/lock.o
 
 ../fs/tmpfs/%.o: ../fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<

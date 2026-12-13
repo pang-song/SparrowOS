@@ -17,6 +17,7 @@
 //   M4-4：rename / link。
 //   M5-1：symlink / readlink。
 //   M5-2：getdents（DIRENT marker）。
+//   M5-3：chdir / getcwd（cwd 替换 + 路径 hex 输出）。
 //
 // 【上下文生命周期（tmpfs_test_cmd_draft.md §3.1 / §4.1 / §7）】
 //   · `g_tmpfs_test_ctx` 是命名空间作用域的 POD，零初始化、无全局构造函数
@@ -39,6 +40,7 @@
 #include "vfs/vfs.h"
 #include "vfs/namespace.h"
 #include "vfs/readdir.h"
+#include "vfs/cwd.h"
 #include "fs/tmpfs/tmpfs.h"
 #include "abi/usercall_abi.h"   /* ENOMEM_V（与 VFS 内部同一个 errno 口径） */
 
@@ -249,6 +251,8 @@ void print_usage(exec_log_slice& out)
               "  symlink <target> <linkpath>             create symbolic link\n"
               "  readlink <path>                         read link target hex (no follow)\n"
               "  getdents <fd> [count]                   read dir entries (default 4096)\n"
+              "  chdir <path>                            change cwd (must be a directory)\n"
+              "  getcwd [size]                           print cwd path hex (no NUL)\n"
               "  truncate <path> <size>                  truncate REG by path\n");
 }
 
@@ -1185,6 +1189,105 @@ KURD_t cmd_getdents(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：chdir / getcwd（M5-3）
+//   · chdir <path>（tokens 3）：相对路径以 ctx.cwd 为 base；成功后先把旧 cwd
+//     path_put 掉，再把新 path 的引用转移进 ctx.cwd（与 process::cwd 同一口径）。
+//     终局非目录 → ENOTDIR、不存在 → ENOENT，均走 TMPFS_TEST_ERR；
+//   · getcwd [size]（tokens 2/3）：size 缺省 4096、上限 8192。成功先打
+//     TMPFS_TEST_DATA <hex>（**去掉结尾 NUL** 的路径字节，"/" → `2f`），
+//     再打 TMPFS_TEST_VAL <len>（含 NUL 的字节数，便于诊断）；
+//   · 缓冲不足 → vfs_getcwd 回 -ERANGE（runner 用 expect_err 34 认领）。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_chdir(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    path_t newcwd{};
+    const int rc = vfs_chdir(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd, path,
+                             &newcwd);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    /* 引用转移：先放旧的，再接管新的（ctx.cwd 与 process::cwd 同一纪律）。 */
+    path_put(g_tmpfs_test_ctx.cwd);
+    g_tmpfs_test_ctx.cwd = newcwd;
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+KURD_t cmd_getcwd(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 2 && line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint64_t size = 4096;
+    if (line->token_count == 3 &&
+        (!token_to_u64(line->tokens[2], &size) || size > 8192)) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    char* buf = new char[static_cast<size_t>(size)];
+    if (buf == nullptr) {
+        return harness_err(out, "enomem", LOC_FILE);
+    }
+
+    uint64_t len = 0;
+    const int rc = vfs_getcwd(g_tmpfs_test_ctx.view, g_tmpfs_test_ctx.cwd, buf, size,
+                              &len);
+    if (rc != 0) {
+        delete[] buf;
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    /* vfs_getcwd 成功时 *out_len 含结尾 NUL；DATA 只输出路径字节。
+     * 顺手校验不变量：len 必须 ≤ size 且 buf[len-1] 真是 NUL。 */
+    if (len == 0 || len > size || buf[len - 1] != '\0') {
+        delete[] buf;
+        return harness_err(out, "getcwd-invariant", LOC_FILE);
+    }
+    const size_t nbytes = static_cast<size_t>(len - 1);
+
+    char* hex = new char[nbytes * 2u + 1u];
+    if (hex == nullptr) {
+        delete[] buf;
+        return harness_err(out, "enomem", LOC_FILE);
+    }
+    static const char kCwdHexDigits[] = "0123456789abcdef";
+    for (size_t i = 0; i < nbytes; ++i) {
+        const uint8_t b = static_cast<uint8_t>(buf[i]);
+        hex[i * 2]     = kCwdHexDigits[b >> 4];
+        hex[i * 2 + 1] = kCwdHexDigits[b & 0x0Fu];
+    }
+    hex[nbytes * 2] = '\0';
+
+    out.print(klog::level::INFO, "TMPFS_TEST_DATA %s\n", hex);
+    /* VAL 是含 NUL 的长度：便于人工核对 erange 边界，不参与 DATA 比对。 */
+    out.print(klog::level::INFO, "TMPFS_TEST_VAL %llu\n",
+              static_cast<unsigned long long>(len));
+    delete[] hex;
+    delete[] buf;
+    return KURD_t{};
+}
+
 KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
@@ -1257,6 +1360,8 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "symlink"))  return cmd_symlink(line, out);
     if (token_is_literal(sub, "readlink")) return cmd_readlink(line, out);
     if (token_is_literal(sub, "getdents")) return cmd_getdents(line, out);
+    if (token_is_literal(sub, "chdir"))    return cmd_chdir(line, out);
+    if (token_is_literal(sub, "getcwd"))   return cmd_getcwd(line, out);
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);

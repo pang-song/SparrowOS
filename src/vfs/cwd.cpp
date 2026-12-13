@@ -46,8 +46,12 @@ bool cursor_next(cwd_cursor& c)
     for (uint32_t i = 0; i < kMaxSteps; ++i) {
         if (c.dentry == c.mnt->mnt_root) {
             if (c.mnt->mnt_parent != nullptr && c.mnt->mnt_mountpoint != nullptr) {
-                c.mnt    = c.mnt->mnt_parent;
-                c.dentry = c.mnt->mnt_mountpoint;
+                /* 先取出子挂载的 mnt_mountpoint，再改 c.mnt：顺序反了就会读到
+                 * 父挂载自己的 mnt_mountpoint（根挂载为 null），把游标清空。 */
+                vfsmount_t* parent = c.mnt->mnt_parent;
+                dentry_t*   mp     = c.mnt->mnt_mountpoint;
+                c.mnt    = parent;
+                c.dentry = mp;
                 continue;
             }
             return false;            /* view 根：不输出分量 */

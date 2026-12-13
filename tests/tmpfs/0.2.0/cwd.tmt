@@ -1,0 +1,90 @@
+# cwd.tmt — 0.2.0 chdir / getcwd：相对路径、重命名 cwd、跨挂载 `..`、ERANGE（M5-3）
+#
+# 覆盖：
+#   · 根 cwd → getcwd DATA == 2f（"/" 去掉结尾 NUL 的路径字节）；
+#   · chdir /a 后 getcwd == 2f61；相对 open / write / close；
+#   · `chdir ..` 回根，`open a/f` 读回 616263；
+#   · 重命名 cwd：cwd 在 /a 时 rename /a → /b，getcwd == 2f62，相对 f 仍可读；
+#   · chdir 错误面：普通文件 → ENOTDIR(20)、不存在 → ENOENT(2)；
+#   · 跨挂载 `..`：/m 上挂子 tmpfs，chdir /m → 2f6d；`..` 停在挂载点仍 2f6d；
+#     再 `..` 回根 2f；umount 前 cwd 已离开子挂载（否则 EBUSY）；
+#   · getcwd 缓冲不足 → ERANGE(34)；
+#   · 清理后 leakcheck 全 0。
+#
+# 语法同 basic.tmt / tmpfs_test_cmd_draft.md §6.4：
+#   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
+#   · `-> name` 捕获本行 marker 主值（getcwd 行的主值是 DATA，即路径字节 hex）；
+#   · `expect <var> == <value>` / `expect_err <n>` / `expect_leak_zero`
+#     作用于**下一行**命令（expect* 本身不发 SUT）；
+#   · errno 用正数 Linux 编号：2=ENOENT、20=ENOTDIR、34=ERANGE；
+#   · open flags：0x242 = O_CREAT|O_RDWR，0 = O_RDONLY。
+#
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 1024 256
+
+# ── 根 cwd："/" 的路径字节是 2f ──
+getcwd -> c0
+expect c0 == 2f
+
+# ── chdir /a：绝对路径 + 相对打开 ──
+mkdir /a 0755
+chdir /a
+getcwd -> c1
+expect c1 == 2f61
+open f 0x242 0644 -> f
+writehex $f 616263
+close $f
+
+# ── chdir .. 回根；相对根路径 a/f 读回 ──
+chdir ..
+getcwd -> c2
+expect c2 == 2f
+open a/f 0 -> r
+readhex $r 3 -> d
+expect d == 616263
+close $r
+
+# ── 重命名 cwd：/a → /b，cwd 的 getcwd 跟到 /b ──
+chdir /a
+rename /a /b
+getcwd -> c3
+expect c3 == 2f62
+open f 0 -> r2
+readhex $r2 3 -> d2
+expect d2 == 616263
+close $r2
+
+# ── chdir 错误面：普通文件 / 不存在 ──
+open /file 0x242 0644
+expect_err 20 chdir /file
+expect_err 2 chdir /nope
+
+# ── 跨挂载 `..`：在 /m 挂子 tmpfs，`..` 停在挂载点 ──
+chdir /
+mkdir /m 0755
+mount /m 64 16
+chdir /m
+getcwd -> c4
+expect c4 == 2f6d
+chdir ..
+getcwd -> c5
+expect c5 == 2f6d
+chdir ..
+getcwd -> c6
+expect c6 == 2f
+umount /m
+rmdir /m
+
+# ── getcwd 缓冲不足：根需 2 字节（"/" + NUL），给 1 字节 → ERANGE ──
+expect_err 34 getcwd 1
+
+# ── 清理 + 泄漏判据 ──
+unlink /b/f
+rmdir /b
+unlink /file
+leakcheck
+reset
+expect_leak_zero
+leakcheck

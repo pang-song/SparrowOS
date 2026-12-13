@@ -21,6 +21,7 @@
 #include "vfs/vfs.h"
 #include "vfs/namespace.h"
 #include "vfs/readdir.h"
+#include "vfs/cwd.h"
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
@@ -2203,6 +2204,15 @@ uint64_t ino_nofollow(vfs_view_t* view, const char* path)
     return ino;
 }
 
+/* getcwd 的字符串比较助手：字符串与 out_len 分开判，失败时能看出是哪一个坏了。
+ * 返回 0 成功（*out_len 写所需字节数；成功时含 NUL）；否则返回 -errno。 */
+int cwd_read(vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
+             uint64_t* out_len)
+{
+    *out_len = 0;
+    return vfs_getcwd(view, cwd, buf, size, out_len);
+}
+
 } // namespace
 
 static void test_getdents()
@@ -2430,6 +2440,249 @@ static void test_getdents()
     check(view->root == nullptr, "dir: umount clears view.root");
     check_u64(g_dcache.nr_entries, 0, "dir: g_dcache.nr_entries == 0");
     check_u64(g_inode_hash.nr_inodes, 0, "dir: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * M5-3：chdir / getcwd（vfs_chdir / vfs_getcwd）
+ *
+ * 覆盖：
+ *   1) 根 cwd：getcwd 得 "/"，out_len == 2；
+ *   2) 绝对 chdir("/a") 后再以 /a 为 base 相对 chdir("sub")；相对 open 命中
+ *      /a/sub/f；getcwd 得 "/a/sub"；
+ *   3) 重命名 cwd：cwd 在 /a/sub 时 rename("/a" → "/b")，getcwd 得 "/b/sub"
+ *      （dentry 对象被 d_move，名字/父链更新）；
+ *   4) 跨挂载 `..`：chdir("/m") → "/m"；以 cwd 为 base `..` 后仍 "/m"
+ *      （停在父挂载的挂载点）；再 `..` → "/"；
+ *   5) getcwd 缓冲边界：size == out_len 成功；小 1 字节 → -ERANGE 且
+ *      out_len 报所需值；根同规则；
+ *   6) chdir 错误面：普通文件 → -ENOTDIR；不存在 → -ENOENT；空串 → -ENOENT；
+ *      相对路径 base 属于别的 view → -ENOENT；
+ *   7) 收尾计数归零（inode / pages / frames / dcache / inode_hash）。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_cwd()
+{
+    const int E_NOENT  = e(ENOENT_V);
+    const int E_NOTDIR = e(ENOTDIR_V);
+    const int E_RANGE  = e(ERANGE_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "cwd: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "cwd: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t* sb       = mnt->mnt_sb;
+    tmpfs_sb_info_t* info  = sb->s_fs_info;
+    inode_t* root_inode    = sb->s_root->d_inode;
+
+    /* ctx.cwd 的起点：根 path，持引用（与 tmpfs_test 的 mount / 一致）。 */
+    path_t cwd{ view->root, view->root->mnt_root };
+    path_get(cwd);
+
+    char buf[256];
+    uint64_t len = 0;
+
+    /* ── 1. 根 cwd："/" 含 NUL 共 2 字节 ── */
+    check(cwd_read(view, cwd, buf, sizeof(buf), &len) == 0,
+          "cwd: getcwd(/) -> 0");
+    check(std::strcmp(buf, "/") == 0, "cwd: getcwd(/) == \"/\"");
+    check_u64(len, 2, "cwd: getcwd(/) out_len == 2");
+
+    /* ── 2. 绝对 + 相对 chdir；相对路径命中 ── */
+    check(vfs_mkdir(view, nullptr, "/a", 0755) == 0, "cwd: mkdir /a");
+    check(vfs_mkdir(view, nullptr, "/a/sub", 0755) == 0, "cwd: mkdir /a/sub");
+
+    path_t a{};
+    check(vfs_chdir(view, &cwd, "/a", &a) == 0, "cwd: chdir /a (absolute)");
+    check(a.mnt != nullptr && a.dentry != nullptr, "cwd: /a path filled");
+    path_put(cwd);            /* 旧引用先放，再转移新引用 */
+    cwd = a;
+
+    path_t sub{};
+    check(vfs_chdir(view, &cwd, "sub", &sub) == 0,
+          "cwd: chdir sub (relative to /a)");
+    path_put(cwd);
+    cwd = sub;
+
+    check(cwd_read(view, cwd, buf, sizeof(buf), &len) == 0,
+          "cwd: getcwd(/a/sub) -> 0");
+    check(std::strcmp(buf, "/a/sub") == 0, "cwd: getcwd == \"/a/sub\"");
+    check_u64(len, 7, "cwd: /a/sub out_len == 7");
+
+    /* 相对 open / 相对 walk 都以 cwd 为 base；文件真落到 /a/sub/f。 */
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, &cwd, "f", O_RDWR | O_CREAT, 0644, &f) == 0,
+              "cwd: open f relative to cwd");
+        if (f) {
+            check(vfs_write(f, "abc", 3) == 3, "cwd: write via relative fd");
+            check((int64_t)vfs_lseek(f, 0, SEEK_SET) == 0, "cwd: lseek 0");
+            char rb[8] = {};
+            check(vfs_read(f, rb, sizeof(rb)) == 3, "cwd: read back 3");
+            check(std::memcmp(rb, "abc", 3) == 0, "cwd: read back abc");
+            vfs_file_put(f);
+        }
+
+        path_t hit{};
+        check(vfs_path_walk(view, &cwd, "f", 0, &hit) == 0,
+              "cwd: relative walk hits cwd/f");
+        if (hit.dentry != nullptr && hit.dentry->d_parent != nullptr) {
+            check(hit.dentry->d_parent->d_inode == cwd.dentry->d_inode,
+                  "cwd: cwd/f parent is the cwd dentry");
+        }
+        path_put(hit);
+    }
+
+    /* ── 3. 重命名 cwd：/a → /b，cwd 的父链跟着 d_move ── */
+    check(vfs_rename(view, &cwd, "/a", &cwd, "/b", 0) == 0,
+          "cwd: rename /a -> /b");
+    check(cwd_read(view, cwd, buf, sizeof(buf), &len) == 0,
+          "cwd: getcwd after rename -> 0");
+    check(std::strcmp(buf, "/b/sub") == 0, "cwd: getcwd == \"/b/sub\"");
+    check_u64(len, 7, "cwd: /b/sub out_len == 7");
+
+    /* 相对名在新父链下仍可达（不是只改了字符串）。 */
+    {
+        path_t moved{};
+        check(vfs_path_walk(view, &cwd, "f", 0, &moved) == 0,
+              "cwd: /b/sub/f reachable after rename");
+        path_put(moved);
+    }
+
+    /* ── 5. 缓冲边界：size == out_len 成功；小 1 → -ERANGE + 所需长度 ── */
+    check(cwd_read(view, cwd, buf, len, &len) == 0,
+          "cwd: getcwd size == out_len -> 0");
+    check(std::strcmp(buf, "/b/sub") == 0, "cwd: exact-size buffer content");
+
+    len = 0;
+    check(cwd_read(view, cwd, buf, 6, &len) == E_RANGE,
+          "cwd: getcwd size-1 -> -ERANGE");
+    check_u64(len, 7, "cwd: ERANGE reports required 7 bytes");
+
+    /* 同样规则对根成立（"/" 需 2 字节）。 */
+    {
+        path_t root_path{ view->root, view->root->mnt_root };
+        path_get(root_path);
+
+        len = 0;
+        check(cwd_read(view, root_path, buf, 2, &len) == 0,
+              "cwd: root getcwd size 2 -> 0");
+        check(std::strcmp(buf, "/") == 0, "cwd: root exact-size content");
+
+        len = 0;
+        check(cwd_read(view, root_path, buf, 1, &len) == E_RANGE,
+              "cwd: root size 1 -> -ERANGE");
+        check_u64(len, 2, "cwd: root ERANGE reports required 2 bytes");
+
+        path_put(root_path);
+    }
+
+    /* ── 4. 跨挂载 `..`：停在父挂载的挂载点 ── */
+    check(vfs_mkdir(view, nullptr, "/m", 0755) == 0, "cwd: mkdir /m");
+    {
+        tmpfs_mount_opts_t sopts{ 64, 16 };
+        vfsmount_t* submnt = nullptr;
+        check(vfs_mount_tmpfs(view, "/m", &sopts, &submnt) == 0,
+              "cwd: mount sub tmpfs on /m");
+        check(submnt != nullptr, "cwd: sub mount returned");
+
+        path_t m{};
+        check(vfs_chdir(view, &cwd, "/m", &m) == 0, "cwd: chdir /m");
+        path_put(cwd);
+        cwd = m;
+
+        check(cwd_read(view, cwd, buf, sizeof(buf), &len) == 0,
+              "cwd: getcwd(/m) -> 0");
+        check(std::strcmp(buf, "/m") == 0, "cwd: getcwd == \"/m\"");
+
+        /* 子挂载根上的 `..` → 父挂载的挂载点（仍是 "/m"）。 */
+        path_t up1{};
+        check(vfs_chdir(view, &cwd, "..", &up1) == 0,
+              "cwd: chdir .. from submount root");
+        path_put(cwd);
+        cwd = up1;
+
+        check(cwd_read(view, cwd, buf, sizeof(buf), &len) == 0,
+              "cwd: getcwd after cross-mount .. -> 0");
+        check(std::strcmp(buf, "/m") == 0,
+              "cwd: cross-mount .. stops at the mountpoint");
+        check_u64(len, 3, "cwd: /m out_len == 3");
+
+        /* 再 `..`：回到根挂载的 "/"。 */
+        path_t up2{};
+        check(vfs_chdir(view, &cwd, "..", &up2) == 0, "cwd: second chdir ..");
+        path_put(cwd);
+        cwd = up2;
+
+        check(cwd_read(view, cwd, buf, sizeof(buf), &len) == 0,
+              "cwd: getcwd after second .. -> 0");
+        check(std::strcmp(buf, "/") == 0, "cwd: second .. returns to root");
+
+        /* cwd 已不在子挂载里，umount 才不 EBUSY。 */
+        check(vfs_umount(view, submnt) == 0, "cwd: umount /m -> 0");
+        check(vfs_rmdir(view, nullptr, "/m") == 0, "cwd: rmdir /m");
+    }
+
+    /* ── 6. chdir 错误面 ── */
+    {
+        path_t bad{};
+
+        check(vfs_chdir(view, &cwd, "/b/sub/f", &bad) == E_NOTDIR,
+              "cwd: chdir regular file -> -ENOTDIR");
+        check(bad.mnt == nullptr && bad.dentry == nullptr,
+              "cwd: failed chdir leaves out empty");
+
+        check(vfs_chdir(view, &cwd, "/nope", &bad) == E_NOENT,
+              "cwd: chdir nonexistent -> -ENOENT");
+        check(vfs_chdir(view, &cwd, "", &bad) == E_NOENT,
+              "cwd: chdir empty string -> -ENOENT");
+
+        /* 相对路径的 base 属于别的 view：不许跨 view 走。 */
+        vfs_view_t* other = vfs_view_create();
+        check(other != nullptr, "cwd: second view_create");
+        if (other) {
+            vfsmount_t* omnt = nullptr;
+            check(vfs_mount_tmpfs(other, "/", &opts, &omnt) == 0,
+                  "cwd: mount second view root");
+            if (omnt) {
+                path_t obase{ other->root, other->root->mnt_root };
+                path_get(obase);
+                check(vfs_chdir(view, &obase, "sub", &bad) == E_NOENT,
+                      "cwd: relative base of another view -> -ENOENT");
+                path_put(obase);
+
+                omnt->mnt_sb->s_root->d_inode->i_nlink = 0;
+                check(vfs_umount(other, omnt) == 0,
+                      "cwd: umount second view root");
+            }
+            vfs_view_put(other);
+        }
+    }
+
+    /* ── 7. 收尾：删干净 → umount → 计数归零 ── */
+    check(vfs_unlink(view, nullptr, "/b/sub/f") == 0, "cwd: unlink /b/sub/f");
+    check(vfs_rmdir(view, nullptr, "/b/sub") == 0, "cwd: rmdir /b/sub");
+    check(vfs_rmdir(view, nullptr, "/b") == 0, "cwd: rmdir /b");
+
+    /* cwd 仍持根 path：必须在 umount 前放掉。 */
+    path_put(cwd);
+    check(cwd.mnt == nullptr && cwd.dentry == nullptr,
+          "cwd: path_put clears cwd handle");
+
+    check_u64(info->nr_inodes, 1, "cwd: only root inode left");
+    check_u64(info->nr_pages, 0, "cwd: no pages allocated");
+    check(g_frames_outstanding == 0, "cwd: no frame leak");
+
+    root_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "cwd: umount / -> 0");
+    check(view->root == nullptr, "cwd: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "cwd: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "cwd: g_inode_hash.nr_inodes == 0");
     vfs_view_put(view);
 }
 
@@ -2996,6 +3249,9 @@ int main()
 
     // ── 14j. M5-2：getdents64（. / .. / 创建序 / 分块续读 / parent_ino）──
     test_getdents();
+
+    // ── 14k. M5-3：chdir / getcwd（根 / 相对 / 重命名 / 跨挂载 .. / ERANGE）──
+    test_cwd();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);
