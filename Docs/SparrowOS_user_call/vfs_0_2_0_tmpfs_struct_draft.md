@@ -642,9 +642,10 @@ struct super_ops {
                                                  // vfs_sb_free 里、delete sb 之前调用（可空）
 };
 
-// put_super 是内部 vtable 的补口：s_fs_info 由后端在 mount 时分配，VFS 只保存
-// 指针、不解释其内容，因此释放也归后端（vfs_sb_free 在 delete sb 前调用，
-// 成员为空 = 后端没有私有状态）。
+// put_super 是内部 vtable 的必备补口（2026-12-13 设计方确认，Q18）：
+// s_fs_info 由后端在 mount 时分配，VFS 只保存指针、不解释其内容，因此释放也归
+// 后端（vfs_sb_free 在 delete sb 之前调用；成员为空 = 后端没有私有状态）。
+// 少了它，每次 mount/umount 会漏一个后端私有信息块。
 
 struct inode_ops {
     // ── lookup ──
@@ -1646,6 +1647,7 @@ dcache_prune_unused(nr):
 | Q14 | `RENAME_NOREPLACE` 以外的 rename flags 错误码 | **`-EOPNOTSUPP`** | 与 `O_DIRECT`/xattr 的显式拒绝口径一致 |
 | Q16 | 没有 `view` 的进程调 VFS 返回什么？ | **`-ENOENT`**；不偷偷落 default view | 避免 0.2.0 早期进程误用未挂载的全局根 |
 | Q17 | 0.2.0 的 view 共享策略 | 0.2.0 **只做「持有/传递引用」**，不做 `unshare`/复制；**view 共享/切换放 0.4** | 真实客户需要从内存根（initramfs tmpfs）切换到 fs 根（RavenFS）；0.4 必须有 pivot/switch root 能力 |
+| Q18 | `super_ops` 是否加 `put_super` 释放 `s_fs_info` | **加**；VFS 在 `vfs_sb_free` 里、`delete sb` 前调用（成员可空） | 原 vtable 没有释放后端私有信息的钩子，mount/umount 会漏 `tmpfs_sb_info`；内部 vtable，不是 UABI |
 
 > `tmpfs_test` 的命令格式、持久上下文、预分配 `file_t*[256]` 测试 fd 表、
 > SPDB 逐条驱动等细节**不在本文**，见

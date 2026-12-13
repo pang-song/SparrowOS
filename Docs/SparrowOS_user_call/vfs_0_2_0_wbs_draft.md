@@ -47,6 +47,7 @@ WBS 必须先把 ABI 与对象骨架冻结，再让 tmpfs 和测试夹具并行�
 | D5 | `s_vfs_lock`/`i_rwsem` 用 `krwlock`；其余现有自旋锁 | M0-1 按此登记 |
 | D6 | 宿主单测只测纯逻辑，分配器用 fake | 不变 |
 | D7 | **syscall 面（接线 + 用户 smoke）不在 0.2.0.0**；0.2.0.0 不接新 syscall | **M3 整包推迟到 0.2.0.1** |
+| D8 | `super_ops` 加 `put_super` 释放后端 `s_fs_info`（实现期发现的生命周期缺口） | 结构草案 §3.8 已同步为 Q18；内部 vtable，非 UABI |
 
 ### 本轮执行边界（重要）
 
