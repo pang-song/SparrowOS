@@ -467,11 +467,17 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
         return ck;
     }
 
-    /* 可检索的 namespace 证据（走 kshell 切片，不靠 dmesg 环）。 */
+    /* 可检索的 namespace 证据（走 kshell 切片，不靠 dmesg 环）。
+     * 顺带打印根 tmpfs 上限（D16：boot.cfg vfs.kshell.* 的可观测面）。 */
+    uint64_t root_pages = 0;
+    uint64_t root_inodes = 0;
+    (void)vfs_kshell_view_limits(&root_pages, &root_inodes);
     out.print(klog::level::NOTICE,
-              "[uexec] view id=%u root_dev=%llu\n",
+              "[uexec] view id=%u root_dev=%llu root_pages=%llu root_inodes=%llu\n",
               static_cast<unsigned>(view_id),
-              static_cast<unsigned long long>(root_dev));
+              static_cast<unsigned long long>(root_dev),
+              static_cast<unsigned long long>(root_pages),
+              static_cast<unsigned long long>(root_inodes));
 
     out.print(klog::level::NOTICE,
               "[uexec] launched tid=%llu cpu=%u\n",

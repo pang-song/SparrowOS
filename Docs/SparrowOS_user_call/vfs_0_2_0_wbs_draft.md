@@ -460,7 +460,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | # | 补票 | 内容 | 判绿 |
 |---|---|---|---|
 | D-1 | cwd + `chdir/getcwd` | `process->cwd` 初始 `/`；相对路径从 cwd 解析；`chdir(80)` / `getcwd(79)` SHADOW；收尸 `path_put(cwd)` 在 `vfs_view_put` 之前 | 用户程序 `chdir("/a")` → `getcwd` 得 `/a`；相对 `openat("f")` 命中 `/a/f`；跨子挂载 `..` 与 getcwd 正确；旧回归绿 |
-| D-2 | kshell_view 参数接 boot.cfg | `vfs.kshell.max_pages` / `vfs.kshell.max_inodes`，缺失回退 4096/512；非法值回退并打 WARNING | 改 boot.cfg 后 `tmpfs_test status`/`statfs` 可见新上限；默认值路径不变 |
+| D-2 | kshell_view 参数接 boot.cfg | `vfs.kshell.max_pages` / `vfs.kshell.max_inodes`，缺失回退 4096/512；非法值回退（warning 入 dmesg 环） | **已落地 2026-12-14**：`[uexec] view ... root_pages=<n> root_inodes=<n>` 可见；自定义 1234/77 生效，0/超大值回退 4096/512 |
 | D-3 | fd0/1/2 正规化 | 见 D15；`uexec` 收尸后 dump `/stdout.txt`、`/stderr.txt`；`read(0)` 读到 EOF；`close(1)` 合法 | `uvfs`/`uvfs_check` 的 marker 经 dump 仍上串口；`write(1)` 落 `/stdout.txt` 可被 VFS 复核；旧 `console_ring_0_1*` 标记退役 |
 | D-4 | 文档/契约清扫 | D13 引用计数口径、D17 影子策略、D18 缓冲驻留；删除 `f_handle` 的过期注释 | 文档与代码一致；无「未验证却标绿」表述 |
 

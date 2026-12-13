@@ -32,3 +32,7 @@ vfs_view_t* vfs_kshell_view_acquire();
 
 /* 调试用，不加引用；未初始化 → nullptr。 */
 vfs_view_t* vfs_kshell_view_borrow();
+
+/* 当前 kshell_view 根的上限（来自 boot.cfg 或编译期默认）。
+ * 未初始化 / out 为 null → false。 */
+bool vfs_kshell_view_limits(uint64_t* max_pages, uint64_t* max_inodes);

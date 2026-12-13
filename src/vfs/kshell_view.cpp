@@ -18,13 +18,38 @@
 #include "vfs/superblock.h"      /* superblock_t->s_dev */
 #include "fs/tmpfs/tmpfs.h"     /* vfs_mount_tmpfs / tmpfs_mount_opts_t */
 #include "abi/usercall_abi.h"    /* ENOMEM_V */
+#include "boot/boot_cfg.h"        /* boot_cfg_view（kernel 侧只读视图） */
+#include "boot/boot_cfg_view.h"   /* knob_int（去中心化取值） */
 
-#include "log/printk.h"          /* pr_err */
+#include "log/printk.h"          /* pr_err / pr_warn / pr_notice */
 
 namespace {
 
 /* kshell 自己的引用：init 成功后恒定 1，内核运行期永不释放。 */
 vfs_view_t* g_kshell_view = nullptr;
+
+/* 初始化时解析出的根上限，供 uexec 打印可检索证据（避免 uexec 反查
+ * tmpfs 私有 s_fs_info）。 */
+uint64_t g_root_max_pages  = VFS_KSHELL_ROOT_MAX_PAGES;
+uint64_t g_root_max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
+
+/* 从 boot.cfg 读一个整数旋钮，缺失或非法都回退编译期默认。
+ * 非法（键存在但值越界/语法错）额外打一行 WARNING，便于现场定位；
+ * 键缺失保持静默（去中心化语义：默认值属于消费点）。 */
+uint64_t read_knob(const char* key, uint64_t def, int lo, int hi)
+{
+    const blob_praser* cfg = boot_cfg_view();
+    int v = 0;
+    if (knob_int(cfg, key, lo, hi, &v)) return static_cast<uint64_t>(v);
+
+    const char* val = nullptr;
+    uint32_t len = 0;
+    if (cfg != nullptr && cfg->find(key, &val, &len)) {
+        pr_warn("[vfs] kshell_view: %s invalid -> fallback %llu\n",
+                key, static_cast<unsigned long long>(def));
+    }
+    return def;
+}
 
 }  // namespace
 
@@ -41,10 +66,15 @@ int vfs_kshell_view_init()
         return -static_cast<int>(ENOMEM_V);
     }
 
-    /* 挂载参数值初始化；0 会被 vfs_mount_tmpfs 当 -EINVAL，这里给固定默认。 */
+    /* 上限来自 boot.cfg（D16）：vfs.kshell.max_pages / max_inodes。
+     * 缺失或非法都回退 kshell_view.h 的编译期默认；范围 [1, 1<<20]
+     * （页 = 4 KiB，1<<20 页 = 4 GiB，足够 0.2.x；超出按非法处理）。 */
+    constexpr int KNOB_HI = 1 << 20;
     tmpfs_mount_opts_t opts{};
-    opts.max_pages  = VFS_KSHELL_ROOT_MAX_PAGES;
-    opts.max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
+    opts.max_pages  = read_knob("vfs.kshell.max_pages",
+                                VFS_KSHELL_ROOT_MAX_PAGES, 1, KNOB_HI);
+    opts.max_inodes = read_knob("vfs.kshell.max_inodes",
+                                VFS_KSHELL_ROOT_MAX_INODES, 1, KNOB_HI);
 
     vfsmount_t* root = nullptr;
     const int rc = vfs_mount_tmpfs(view, "/", &opts, &root);
@@ -56,9 +86,13 @@ int vfs_kshell_view_init()
     }
 
     g_kshell_view = view;
-    pr_notice("[vfs] kshell_view ready id=%u dev=%llu\n",
+    g_root_max_pages  = opts.max_pages;
+    g_root_max_inodes = opts.max_inodes;
+    pr_notice("[vfs] kshell_view ready id=%u dev=%llu pages=%llu inodes=%llu\n",
               static_cast<unsigned>(view->view_id),
-              static_cast<unsigned long long>(view->root->mnt_sb->s_dev));
+              static_cast<unsigned long long>(view->root->mnt_sb->s_dev),
+              static_cast<unsigned long long>(opts.max_pages),
+              static_cast<unsigned long long>(opts.max_inodes));
     return 0;
 }
 
@@ -78,4 +112,13 @@ vfs_view_t* vfs_kshell_view_acquire()
 vfs_view_t* vfs_kshell_view_borrow()
 {
     return g_kshell_view;
+}
+
+bool vfs_kshell_view_limits(uint64_t* max_pages, uint64_t* max_inodes)
+{
+    if (g_kshell_view == nullptr || max_pages == nullptr || max_inodes == nullptr)
+        return false;
+    *max_pages  = g_root_max_pages;
+    *max_inodes = g_root_max_inodes;
+    return true;
 }

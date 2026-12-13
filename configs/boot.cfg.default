@@ -22,6 +22,11 @@ ymir.mode = 0
 #   于是选择链落到 SCREEN。CI 路径不靠这里，而是对镜像副本后补
 #   kshell.frontend=3（magic-bp）或 4 + 真脚本（脚本前端）。
 kshell.frontend = 4
+# ── kshell_view（0.2.0.x）：kshell 会话级 view 的根 tmpfs 上限 ──
+# 缺失 / 非法 → 回退编译期默认 4096 页（16 MiB）/ 512 inode；范围 [1, 1048576]。
+vfs.kshell.max_pages = 4096
+vfs.kshell.max_inodes = 512
+
 # ── kshell_v2 SCRIPT 前端（initramfs 顺序脚本；见 Docs/kshell_v2/）──────
 # 只有 kshell.frontend = 4 才生效。端口键是显式字符串 token、**单选**；
 # 未知 token 保持默认（echo/review → NONE，finish → RESET）并在启动横幅计入 invalid。
