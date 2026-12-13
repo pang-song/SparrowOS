@@ -85,7 +85,7 @@ M3 的 syscall 接线现在合法；`src/user/syscall.cpp` 只按
 | **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效（**2026-12-14 已判绿**） | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
 | **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd`（**2026-12-14 已判绿**） | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
 | **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC（**2026-12-14 已判绿**） | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
-| **M7** | 回收与验收：dcache prune、泄漏、全矩阵 | 全 `.tmt` 回归绿 + SCRIPT smoke 绿 + 契约矩阵 tmpfs 列逐行填表 + `leakcheck` 全 0 + 文档收尾 | M6（顺序待重排） |
+| **M7** | 回收与验收：dcache prune、泄漏、全矩阵（**2026-12-14 已判绿；0.2.0 完成**） | 全 `.tmt` 回归绿 + SCRIPT smoke 绿 + 契约矩阵 tmpfs 列逐行填表 + `leakcheck` 全 0 + 文档收尾 | M6（顺序待重排） |
 
 **0.2.0 判绿 = M7 过**；M7 的判据直接抄主文档 §11 的 0.2.0 行，不另立标准。
 M4–M7 不以 M3 为硬前置（它们只走内核 API + `tmpfs_test`）；2026-12-13
