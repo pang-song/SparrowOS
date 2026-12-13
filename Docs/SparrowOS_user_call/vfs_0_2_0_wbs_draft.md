@@ -654,7 +654,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | M7-1 | `87d84470` | `dcache_prune_unused/all` + `tmpfs_test prune`；prune 前后用户可见结果不变 |
 | M7-2 | `0bada406` | `leakcheck pages=` 增量；`churn.tmt` 32 轮 / 宿主 64 轮全零 |
 | M7-3 | 本笔 | 全矩阵取证 + 契约矩阵/台账/结构草案收口 |
-| M7-4 | 见 `real_mechain_test` | 真机最小冒烟（另仓记录机器事实与日志） |
+| M7-4 | 见 `real_mechain_test` | **2026-12-14 已跑通**：实机 `vfs_smoke` → `UVFS_OK` + `UVFS_PERSIST_OK`，两次 uexec exit=0，无 PANIC，34s 后自动回 Linux；机器事实/日志在同仓 `logs/20261214-014310_lpvice_run.md`（commit `1d9fa13`） |
 
 **代码面与口径**
 
