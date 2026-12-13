@@ -23,6 +23,8 @@
 
 #include "log/printk.h"
 
+#include "vfs/fd_table.h"   /* M3-1：收尸时排空 process::fds */
+
 namespace {
 
 constexpr uint64_t PAGE_SIZE_4K = 0x1000ull;
@@ -250,6 +252,12 @@ void process_release_resources(process* p, process_release_report* report)
 
     /* ── 6) 用户输出环（uexec 已 drain 完；与失败回滚同一条路径）── */
     out_ring_destroy_all(p);
+
+    /* ── 6.5) fd 表：排空 process::fds，放掉每个表项的 file 引用 ──
+     * 必须在 out_ring 之后、delete p 之前：close_all 内部要拿 p->fd_lock
+     * 并从树里摘节点（RBTree 无析构函数，残留节点会泄漏）。
+     * 失败回滚路径同样走这里，天然覆盖「进程创建到一半」的 fd 表。 */
+    (void)vfs_fd_close_all(p);
 
     /* ── 7) PCB 最后释放（所有指向它的资源已归还）── */
     delete p;

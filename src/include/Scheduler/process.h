@@ -5,11 +5,14 @@
 #include "memory/memory_base.h"   // vaddr_t / phyaddr_t
 #include "Scheduler/obs.h"        // mem_obs：匿名页账本
 #include "util/lock.h"            // spinlock_cpp_t（线程集合锁）
+#include "lib/rb_map.h"           // rb_map<uint32_t, file_t*>（fd 表）
+#include "Scheduler/sleep_sync.h" // kmutex（fd_lock：可睡眠叶锁）
 
 class AddressSpace;
 class process_vm_table;
 class task;
 struct out_ring;
+struct file_t;
 
 /* ────────────────────────────────────────────────────────────────────────
  * Scheduler/process.h — 用户进程 PCB（数据优先）
@@ -91,6 +94,14 @@ struct process {
     // ── 用户输出环（0.1）：per-process，创建时预分配，reap 时统一释放 ──
     //   [0] = stdout(fd1)，[1] = stderr(fd2)；生命周期见 Scheduler/out_ring.h。
     out_ring* out[2] = {nullptr, nullptr};
+
+    /* ── fd 表（0.2.0.1，D11/D12）：fd(>=3) → file_t* ──
+     * 节点里存 file_t*（不是内嵌 file_t），两个表项可共享同一个 file_t；
+     * 每个表项各持 1 个 f_count。fd 0/1/2 不在此表，仍走 out[2] 环。
+     * fd_lock 是 kmutex（可睡眠）：锁内允许分配 rb 节点，只做树操作 + vfs_file_get。
+     * 见 src/include/vfs/fd_table.h。 */
+    rb_map<uint32_t, file_t*> fds;
+    kmutex                    fd_lock;
 
     // ── 观测账本（anon 页；reap 打印在 release 之前）──
     mem_obs mem = {};

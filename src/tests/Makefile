@@ -133,7 +133,7 @@ clean:
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f vfs_host_test vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o
-	rm -f ../vfs/view.o ../vfs/mount.o
+	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -294,7 +294,8 @@ run_abi_layout: abi_layout_test
 #   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dcache/d_lock 要用）。
 # ────────────────────────────────────────────────────────────────
 VFS_OBJS = vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o \
-           ../vfs/view.o ../vfs/mount.o ../vfs/namei.o ../utils/lock.o
+           ../vfs/view.o ../vfs/mount.o ../vfs/namei.o ../vfs/fd_table.o \
+           ../utils/lock.o
 
 # 头文件依赖用 wildcard：改 super_ops 之类的结构宽度时，旧 .o 必须重编
 # （2026-12-13 踩过：只依赖 vfs.h 时 object.o 变宽而 vfs_host_test.o 不重编，
