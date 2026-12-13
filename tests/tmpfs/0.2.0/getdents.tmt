@@ -1,0 +1,72 @@
+# getdents.tmt — 0.2.0 getdents64：`.` / `..` / cookie / 分块续读（M5-2）
+#
+# 覆盖：
+#   · 空目录只有 `.` / `..`（d_ino 本目录 / 父，off 1/2，DT_DIR）；
+#   · 建 f1/f2/link 后按创建序返回，d_off 从 3 递增、type 8/8/10；
+#   · 分块续读：先只够 `.`/`..` 的缓冲，再续读出真实条目；
+#   · 删一个未读条目 + 建新条目后续读：旧 cookie 不错位、新条目出现；
+#   · 错误面：非目录 → ENOTDIR(20)、缓冲不足一条 → EINVAL(22)、空槽 → EBADF(9)。
+#
+# 语法同 basic.tmt / tmpfs_test_cmd_draft.md §6.4：
+#   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
+#   · `-> name` 捕获本行 marker 主值：getdents 行是条目串
+#     `namehex:ino:off:type`，条目之间 `;`，无 `..` 中缀（DIRENT 归并口径）；
+#   · `expect <var> == <value>` / `expect_err <n>` / `expect_leak_zero`
+#     作用于**下一行**命令（expect* 本身不发 SUT）；
+#   · errno 用正数 Linux 编号：9=EBADF、20=ENOTDIR、22=EINVAL。
+#
+# 打开目录用 O_RDONLY|O_DIRECTORY = 0x10000；建文件用 O_RDWR|O_CREAT|O_TRUNC
+# = 0x242。ino 从挂载起单调：root=1，第一个 mkdir=2，随后按创建序 3、4、5…
+#
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 1024 256
+
+# ── 空目录：只有 `.` / `..` ──
+mkdir /a 0755
+open /a 0x10000 -> dfd
+getdents $dfd -> d0
+expect d0 == 2e:2:1:4;2e2e:1:2:4
+
+# ── 建 f1 / f2 / link：创建序 + d_off 从 3 起 + 类型 8/8/10 ──
+open /a/f1 0x242 0644
+open /a/f2 0x242 0644
+symlink /a/f1 /a/link
+lseek $dfd 0 0
+getdents $dfd -> d1
+expect d1 == 2e:2:1:4;2e2e:1:2:4;6631:3:3:8;6632:4:4:8;6c696e6b:5:5:10
+
+# ── 分块续读：64 B 只够 `.` / `..`（各 24 B），下一段继续真实条目 ──
+lseek $dfd 0 0
+getdents $dfd 64 -> d2
+expect d2 == 2e:2:1:4;2e2e:1:2:4
+getdents $dfd -> d3
+expect d3 == 6631:3:3:8;6632:4:4:8;6c696e6b:5:5:10
+
+# ── 读一半删未读 + 建新：旧 cookie 之后继续，e1 不再出现、f3 出现 ──
+lseek $dfd 0 0
+getdents $dfd 64 -> d4
+expect d4 == 2e:2:1:4;2e2e:1:2:4
+unlink /a/f1
+open /a/f3 0x242 0644
+getdents $dfd -> d5
+expect d5 == 6632:4:4:8;6c696e6b:5:5:10;6633:6:6:8
+
+# ── 错误面 ──
+open /f 0x242 0644 -> ff
+expect_err 20 getdents $ff
+expect_err 9 getdents 200
+lseek $dfd 0 0
+expect_err 22 getdents $dfd 8
+
+# ── 清理 + 泄漏判据 ──
+unlink /a/f2
+unlink /a/link
+unlink /a/f3
+unlink /f
+rmdir /a
+leakcheck
+reset
+expect_leak_zero
+leakcheck

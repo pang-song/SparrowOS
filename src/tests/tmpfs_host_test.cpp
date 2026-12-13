@@ -20,6 +20,7 @@
 #include "fs/tmpfs/tmpfs_pages.h"
 #include "vfs/vfs.h"
 #include "vfs/namespace.h"
+#include "vfs/readdir.h"
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
@@ -2046,6 +2047,392 @@ static void test_symlink()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M5-2：getdents64（vfs_getdents + tmpfs 后端）
+ *
+ * 覆盖：
+ *   1) 空目录只有 . / ..（d_ino 本目录 / 父，off 1/2，DT_DIR），EOF → 0；
+ *   2) 建 f1/f2/link 后按创建序返回，d_off 从 3 递增，type 8/8/10；
+ *   3) 分块续读：只够 2 条 → 删未读条目 → 建新条目 → 续读不重复不错位；
+ *   4) lseek(fd,0) 后重读与首轮完全一致；
+ *   5) 根 `..` == 根 ino；子目录 `..` == 父 ino；跨父 rename 后 `..` 跟随新父；
+ *   6) 错误面：非目录 fd → ENOTDIR；cap 连一条都放不下 → EINVAL；EOF → 0；
+ *      f_pos 由 vfs 推进（lseek CUR 可验证），后端不直接写；
+ *   7) d_reclen 8 字节对齐 / 名字带 NUL / 记录链长度自洽。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+namespace {
+
+struct got_dirent {
+    uint64_t ino;
+    int64_t  off;
+    uint8_t  type;
+    uint32_t name_len;
+    char     name[128];
+};
+
+struct dirent_list {
+    int  count;
+    int  bytes;
+    bool aligned;    /* 每条 d_reclen 与记录起点都 8 字节对齐 */
+    bool reclen;     /* d_reclen ≥ 头+名字+NUL，且记录链正好铺满 n 字节 */
+    bool nul;        /* 名字区在 d_reclen 内确实有 NUL */
+    got_dirent e[32];
+};
+
+/* 把 staging 里的记录逐条拆成 got_dirent；任何结构性异常记进标志位。 */
+bool collect_dirents(const void* kbuf, int n, dirent_list* out)
+{
+    out->count   = 0;
+    out->bytes   = n;
+    out->aligned = true;
+    out->reclen  = true;
+    out->nul     = true;
+
+    const uint32_t hdr =
+        static_cast<uint32_t>(offsetof(sparrow_linux_dirent64, d_name));
+    const uint8_t* base = static_cast<const uint8_t*>(kbuf);
+
+    int off = 0;
+    while (off + static_cast<int>(hdr) <= n) {
+        if (out->count >= static_cast<int>(sizeof(out->e) / sizeof(out->e[0]))) {
+            out->reclen = false;
+            return false;
+        }
+        const sparrow_linux_dirent64* de =
+            reinterpret_cast<const sparrow_linux_dirent64*>(base + off);
+        const uint32_t reclen = de->d_reclen;
+        if (reclen == 0 || off + static_cast<int>(reclen) > n) {
+            out->reclen = false;
+            return false;
+        }
+        if ((reclen & 7u) != 0 || (off & 7) != 0) out->aligned = false;
+
+        got_dirent& g = out->e[out->count];
+        g.ino  = de->d_ino;
+        g.off  = de->d_off;
+        g.type = de->d_type;
+
+        const uint32_t maxlen = reclen - hdr;
+        uint32_t nl = 0;
+        while (nl < maxlen && de->d_name[nl] != '\0') ++nl;
+        if (nl >= maxlen) out->nul = false;          /* 记录内没有 NUL */
+        if (nl >= sizeof(g.name)) { out->reclen = false; return false; }
+
+        std::memcpy(g.name, de->d_name, nl);
+        g.name[nl]   = '\0';
+        g.name_len   = nl;
+        if (reclen < hdr + nl + 1u) out->reclen = false;
+
+        ++out->count;
+        off += static_cast<int>(reclen);
+    }
+    if (off != n) out->reclen = false;
+    return true;
+}
+
+/* 一次 vfs_getdents + 解析；返回 vfs 的 n（可为负）。 */
+int read_dirents(file_t* f, uint32_t cap, dirent_list* out)
+{
+    char* buf = new char[cap];
+    const int n = vfs_getdents(f, buf, cap);
+    if (n >= 0) collect_dirents(buf, n, out);
+    delete[] buf;
+    return n;
+}
+
+void check_one(const dirent_list& l, int idx, const char* name,
+               uint64_t ino, int64_t off, uint8_t type, const char* tag)
+{
+    char label[128];
+
+    std::snprintf(label, sizeof label, "%s [%d] name", tag, idx);
+    check(idx < l.count && std::strcmp(l.e[idx].name, name) == 0, label);
+
+    std::snprintf(label, sizeof label, "%s [%d] ino", tag, idx);
+    check_u64(idx < l.count ? l.e[idx].ino : 0, ino, label);
+
+    std::snprintf(label, sizeof label, "%s [%d] off", tag, idx);
+    check_u64(idx < l.count ? static_cast<uint64_t>(l.e[idx].off) : 0,
+              static_cast<uint64_t>(off), label);
+
+    std::snprintf(label, sizeof label, "%s [%d] type", tag, idx);
+    check_u64(idx < l.count ? l.e[idx].type : 0, type, label);
+}
+
+file_t* getdents_open_dir(vfs_view_t* view, const char* path)
+{
+    file_t* f = nullptr;
+    if (vfs_open(view, nullptr, path, O_RDONLY | O_DIRECTORY, 0, &f) != 0) {
+        return nullptr;
+    }
+    return f;
+}
+
+bool getdents_make_file(vfs_view_t* view, const char* path)
+{
+    file_t* f = nullptr;
+    if (vfs_open(view, nullptr, path, O_CREAT | O_RDWR, 0644, &f) != 0) {
+        return false;
+    }
+    vfs_file_put(f);
+    return true;
+}
+
+uint64_t ino_of(vfs_view_t* view, const char* path, bool dir)
+{
+    file_t* f = nullptr;
+    const uint32_t flags = dir ? (O_RDONLY | O_DIRECTORY) : O_RDONLY;
+    if (vfs_open(view, nullptr, path, flags, 0, &f) != 0) return 0;
+
+    sparrow_stat st{};
+    uint64_t ino = 0;
+    if (vfs_fstat(f, &st) == 0) ino = st.st_ino;
+    vfs_file_put(f);
+    return ino;
+}
+
+/* 不跟随最终符号链接的 ino（getdents 条目里的 d_ino 就是链接自己的）。 */
+uint64_t ino_nofollow(vfs_view_t* view, const char* path)
+{
+    path_t p{};
+    if (vfs_path_walk(view, nullptr, path, VFS_WALK_NOFOLLOW, &p) != 0) return 0;
+    uint64_t ino = (p.dentry && p.dentry->d_inode)
+                       ? p.dentry->d_inode->i_ino : 0;
+    path_put(p);
+    return ino;
+}
+
+} // namespace
+
+static void test_getdents()
+{
+    const int E_INVAL  = e(EINVAL_V);
+    const int E_NOTDIR = e(ENOTDIR_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "dir: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "dir: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t* sb   = mnt->mnt_sb;
+    inode_t*      root = sb->s_root->d_inode;
+
+    /* ── 1. 空目录：只有 . / ..，d_ino 分别本目录 / 父，off 1/2，DT_DIR ── */
+    {
+        file_t* f = getdents_open_dir(view, "/");
+        check(f != nullptr, "dir: open / as dir");
+        if (!f) { vfs_view_put(view); return; }
+
+        dirent_list dl{};
+        const int n = read_dirents(f, 4096, &dl);
+        check(n == 48, "dir: empty dir getdents returns 48 bytes");
+        check_u64(static_cast<uint64_t>(dl.count), 2, "dir: empty dir has 2 entries");
+        check_one(dl, 0, ".",  root->i_ino, 1, DT_DIR, "dir: empty");
+        check_one(dl, 1, "..", root->i_ino, 2, DT_DIR, "dir: empty");
+        check(dl.aligned && dl.reclen && dl.nul, "dir: empty records well formed");
+        check((int64_t)vfs_lseek(f, 0, SEEK_CUR) == 2,
+              "dir: vfs advances f_pos to last d_off (2)");
+
+        dirent_list eof{};
+        check(read_dirents(f, 4096, &eof) == 0, "dir: EOF returns 0");
+        check_u64(static_cast<uint64_t>(eof.count), 0, "dir: EOF has no entries");
+        check((int64_t)vfs_lseek(f, 0, SEEK_CUR) == 2,
+              "dir: EOF does not move f_pos");
+
+        vfs_file_put(f);
+    }
+
+    /* ── 2. 建 f1/f2/link：创建序 + 类型 + d_off 连续 ── */
+    check(getdents_make_file(view, "/f1"), "dir: create /f1");
+    check(getdents_make_file(view, "/f2"), "dir: create /f2");
+    check(vfs_symlink(view, nullptr, "/link", "/f1") == 0, "dir: symlink /link");
+
+    const uint64_t f1_ino   = ino_of(view, "/f1", false);
+    const uint64_t f2_ino   = ino_of(view, "/f2", false);
+    /* 链接条目持有链接 inode 自己（getdents 不跟随）。 */
+    const uint64_t link_ino = ino_nofollow(view, "/link");
+    check(link_ino != 0 && link_ino != f1_ino,
+          "dir: /link inode differs from its target");
+
+    dirent_list full1{};
+    {
+        file_t* f = getdents_open_dir(view, "/");
+        check(f != nullptr, "dir: reopen /");
+        if (!f) { vfs_view_put(view); return; }
+
+        const int n = read_dirents(f, 4096, &full1);
+        check(n > 0, "dir: populated getdents returns bytes");
+        check_u64(static_cast<uint64_t>(full1.count), 5,
+                  "dir: populated root has 5 entries");
+        check_one(full1, 0, ".",  root->i_ino, 1, DT_DIR, "dir: seq");
+        check_one(full1, 1, "..", root->i_ino, 2, DT_DIR, "dir: seq");
+        check_one(full1, 2, "f1", f1_ino, 3, DT_REG, "dir: seq");
+        check_one(full1, 3, "f2", f2_ino, 4, DT_REG, "dir: seq");
+        check_one(full1, 4, "link", link_ino, 5, DT_LNK, "dir: seq");
+        check(full1.e[4].ino != f1_ino,
+              "dir: /link entry carries the symlink inode (no follow)");
+        check(full1.aligned && full1.reclen && full1.nul,
+              "dir: populated records well formed");
+        check((int64_t)vfs_lseek(f, 0, SEEK_CUR) == 5,
+              "dir: f_pos == last real d_off (5)");
+
+        /* ── 4. lseek(0) 重读与首轮完全一致 ── */
+        check(vfs_lseek(f, 0, SEEK_SET) == 0, "dir: lseek 0");
+        dirent_list again{};
+        check(read_dirents(f, 4096, &again) > 0, "dir: reread returns bytes");
+        bool same = (again.count == full1.count);
+        for (int i = 0; same && i < full1.count; ++i) {
+            same = (again.e[i].ino == full1.e[i].ino) &&
+                   (again.e[i].off == full1.e[i].off) &&
+                   (again.e[i].type == full1.e[i].type) &&
+                   (std::strcmp(again.e[i].name, full1.e[i].name) == 0);
+        }
+        check(same, "dir: reread after lseek(0) is identical");
+
+        vfs_file_put(f);
+    }
+
+    /* ── 3. 分块续读：先只读 2 条，删未读条目 + 建新条目，再续读 ── */
+    check(vfs_mkdir(view, nullptr, "/a", 0755) == 0, "dir: mkdir /a");
+    check(getdents_make_file(view, "/a/e1"), "dir: create /a/e1");
+    check(getdents_make_file(view, "/a/e2"), "dir: create /a/e2");
+    check(getdents_make_file(view, "/a/e3"), "dir: create /a/e3");
+    check(getdents_make_file(view, "/a/e4"), "dir: create /a/e4");
+    const uint64_t a_ino = ino_of(view, "/a", true);
+    check(a_ino != 0, "dir: /a ino");
+    const uint64_t e1_ino = ino_of(view, "/a/e1", false);
+    const uint64_t e2_ino = ino_of(view, "/a/e2", false);
+    const uint64_t e4_ino = ino_of(view, "/a/e4", false);
+    check(e1_ino != 0 && e2_ino != 0 && e4_ino != 0, "dir: /a entry inos");
+    {
+        file_t* f = getdents_open_dir(view, "/a");
+        check(f != nullptr, "dir: open /a as dir");
+        if (!f) { vfs_view_put(view); return; }
+
+        /* 两条记录的字节数 = 24 + 24（"." / ".."）。 */
+        dirent_list first{};
+        const int n1 = read_dirents(f, 48, &first);
+        check(n1 == 48, "dir: chunk1 returns exactly 2 records");
+        check_u64(static_cast<uint64_t>(first.count), 2, "dir: chunk1 count");
+        check_one(first, 0, ".",  a_ino, 1, DT_DIR, "dir: chunk1");
+        check_one(first, 1, "..", root->i_ino, 2, DT_DIR, "dir: chunk1");
+
+        /* 删一个**未读**条目（e3）并建新条目（e5）：旧 cookie 之后继续。 */
+        check(vfs_unlink(view, nullptr, "/a/e3") == 0, "dir: unlink unread /a/e3");
+        check(getdents_make_file(view, "/a/e5"), "dir: create /a/e5");
+
+        dirent_list second{};
+        check(read_dirents(f, 4096, &second) > 0, "dir: chunk2 returns bytes");
+        check_u64(static_cast<uint64_t>(second.count), 4, "dir: chunk2 count");
+        check_one(second, 0, "e1", e1_ino, 3, DT_REG, "dir: chunk2");
+        check_one(second, 1, "e2", e2_ino, 4, DT_REG, "dir: chunk2");
+        check_one(second, 2, "e4", e4_ino, 6, DT_REG, "dir: chunk2");
+        /* e5 是本轮新建：只断言 off=7（cookie 不复用）与类型/名字。 */
+        check_one(second, 3, "e5", second.e[3].ino, 7, DT_REG, "dir: chunk2");
+        check(second.e[3].ino != 0, "dir: e5 carries a real ino");
+
+        /* 不重复：两段名字集合不相交，且 e3 不再出现、e5 只出现一次。 */
+        bool dup = false;
+        for (int i = 0; i < first.count; ++i) {
+            for (int j = 0; j < second.count; ++j) {
+                if (std::strcmp(first.e[i].name, second.e[j].name) == 0) {
+                    dup = true;
+                }
+            }
+        }
+        check(!dup, "dir: chunk1/chunk2 have no duplicate names");
+        check(first.e[0].ino == a_ino, "dir: /a \".\" d_ino is /a itself");
+
+        vfs_file_put(f);
+    }
+    {
+        /* 清掉 /a 里的文件（e1/e2/e4/e5），准备后面的 parent 用例。 */
+        check(vfs_unlink(view, nullptr, "/a/e1") == 0, "dir: unlink /a/e1");
+        check(vfs_unlink(view, nullptr, "/a/e2") == 0, "dir: unlink /a/e2");
+        check(vfs_unlink(view, nullptr, "/a/e4") == 0, "dir: unlink /a/e4");
+        check(vfs_unlink(view, nullptr, "/a/e5") == 0, "dir: unlink /a/e5");
+    }
+
+    /* ── 5. `..` 的 d_ino：根 == 自己；子目录 == 父；跨父 rename 跟随新父 ── */
+    {
+        file_t* f = getdents_open_dir(view, "/a");
+        check(f != nullptr && a_ino != 0, "dir: open /a for parent test");
+        if (f && a_ino != 0) {
+            dirent_list dl{};
+            check(read_dirents(f, 4096, &dl) > 0, "dir: /a getdents");
+            check_one(dl, 0, ".",  a_ino,    1, DT_DIR, "dir: /a dot");
+            check_one(dl, 1, "..", root->i_ino, 2, DT_DIR, "dir: /a dotdot == root");
+            vfs_file_put(f);
+        }
+
+        check(vfs_mkdir(view, nullptr, "/x", 0755) == 0, "dir: mkdir /x");
+        const uint64_t x_ino = ino_of(view, "/x", true);
+        check(x_ino != 0, "dir: /x ino");
+
+        /* 跨父移动目录：/a -> /x/a，`..` 必须跟到 /x。 */
+        check(vfs_rename(view, nullptr, "/a", nullptr, "/x/a", 0) == 0,
+              "dir: rename /a -> /x/a");
+
+        file_t* m = getdents_open_dir(view, "/x/a");
+        check(m != nullptr, "dir: open /x/a after rename");
+        if (m) {
+            dirent_list dl{};
+            check(read_dirents(m, 4096, &dl) > 0, "dir: /x/a getdents");
+            check_one(dl, 0, ".",  a_ino, 1, DT_DIR, "dir: moved dot");
+            check_one(dl, 1, "..", x_ino, 2, DT_DIR,
+                      "dir: moved dotdot follows new parent");
+            vfs_file_put(m);
+        }
+    }
+
+    /* ── 6. 错误面：非目录 → ENOTDIR；cap 连一条都放不下 → EINVAL ── */
+    {
+        file_t* reg = nullptr;
+        check(vfs_open(view, nullptr, "/f1", O_RDONLY, 0, &reg) == 0,
+              "dir: open /f1 regular");
+        if (reg) {
+            char small[64];
+            check(vfs_getdents(reg, small, sizeof(small)) == E_NOTDIR,
+                  "dir: getdents on regular -> -ENOTDIR");
+            vfs_file_put(reg);
+        }
+
+        file_t* d = getdents_open_dir(view, "/");
+        check(d != nullptr, "dir: open / for small-cap test");
+        if (d) {
+            char tiny[8];
+            check(vfs_getdents(d, tiny, sizeof(tiny)) == E_INVAL,
+                  "dir: cap < one record -> -EINVAL");
+            check((int64_t)vfs_lseek(d, 0, SEEK_CUR) == 0,
+                  "dir: failed small-cap call leaves f_pos untouched");
+            /* 同一条 fd 用足够 cap 继续正常工作（证明没有半写状态）。 */
+            dirent_list dl{};
+            check(read_dirents(d, 4096, &dl) > 0, "dir: retry after EINVAL");
+            check_u64(static_cast<uint64_t>(dl.count), 6, "dir: retry count 6");
+            vfs_file_put(d);
+        }
+    }
+
+    /* ── 7. 收尾：删干净 → umount → 两表归零 ── */
+    check(vfs_unlink(view, nullptr, "/f1") == 0, "dir: unlink /f1");
+    check(vfs_unlink(view, nullptr, "/f2") == 0, "dir: unlink /f2");
+    check(vfs_unlink(view, nullptr, "/link") == 0, "dir: unlink /link");
+    check(vfs_rmdir(view, nullptr, "/x/a") == 0, "dir: rmdir /x/a");
+    check(vfs_rmdir(view, nullptr, "/x") == 0, "dir: rmdir /x");
+
+    root->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "dir: umount / -> 0");
+    check(view->root == nullptr, "dir: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "dir: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "dir: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -2232,8 +2619,10 @@ int main()
               iop->rmdir != nullptr,
           "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
     check(iop->mknod == nullptr && iop->fallocate == nullptr &&
-              iop->getdents == nullptr && iop->stat == nullptr,
-          "inode_ops: M6/M5-2 members still null");
+              iop->stat == nullptr,
+          "inode_ops: M6 members still null");
+    check(iop->getdents == tmpfs_getdents,
+          "inode_ops: getdents filled (M5-2)");
     check(iop->symlink != nullptr && iop->readlink != nullptr,
           "inode_ops: symlink/readlink filled (M5-1)");
     check(iop->rename != nullptr,
@@ -2604,6 +2993,9 @@ int main()
 
     // ── 14i. M5-1：symlink / readlink / 路径解析跟随（环 / NOFOLLOW / 尾斜杠）──
     test_symlink();
+
+    // ── 14j. M5-2：getdents64（. / .. / 创建序 / 分块续读 / parent_ino）──
+    test_getdents();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

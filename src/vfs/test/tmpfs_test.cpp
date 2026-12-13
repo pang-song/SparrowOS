@@ -16,6 +16,7 @@
 //          fsync / mkdir / rmdir / unlink / truncate。
 //   M4-4：rename / link。
 //   M5-1：symlink / readlink。
+//   M5-2：getdents（DIRENT marker）。
 //
 // 【上下文生命周期（tmpfs_test_cmd_draft.md §3.1 / §4.1 / §7）】
 //   · `g_tmpfs_test_ctx` 是命名空间作用域的 POD，零初始化、无全局构造函数
@@ -37,6 +38,7 @@
 
 #include "vfs/vfs.h"
 #include "vfs/namespace.h"
+#include "vfs/readdir.h"
 #include "fs/tmpfs/tmpfs.h"
 #include "abi/usercall_abi.h"   /* ENOMEM_V（与 VFS 内部同一个 errno 口径） */
 
@@ -246,6 +248,7 @@ void print_usage(exec_log_slice& out)
               "  link <old> <new>                        hard link (non-dir source)\n"
               "  symlink <target> <linkpath>             create symbolic link\n"
               "  readlink <path>                         read link target hex (no follow)\n"
+              "  getdents <fd> [count]                   read dir entries (default 4096)\n"
               "  truncate <path> <size>                  truncate REG by path\n");
 }
 
@@ -1100,6 +1103,88 @@ KURD_t cmd_readlink(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：getdents（M5-2）
+//   · 语法 getdents <fd> [count]；count 是内核 staging 字节数，
+//     缺省 4096、上限 8192（超过按 harness bad-args 处理）；
+//   · 只有目录 fd 能调；错误 → TMPFS_TEST_ERR 正数 + 成功返回；
+//   · 每条目打 TMPFS_TEST_DIRENT <name_hex> <ino> <off> <type>
+//     （name_hex 不含 NUL；type 是十进制 DT 值）；
+//   · 最后打 TMPFS_TEST_VAL <bytes>（本轮写入 staging 的字节数）。
+//     runner 用 DIRENT 序列当主值（`dirent > data > fd > val`）。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_getdents(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3 && line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    uint32_t fd = 0;
+    file_t* f = fd_slot(out, line->tokens[2], &fd);
+    if (f == nullptr) return KURD_t{};
+
+    uint64_t count = 4096;
+    if (line->token_count == 4 &&
+        (!token_to_u64(line->tokens[3], &count) || count > 8192)) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    char* buf = new char[static_cast<size_t>(count)];
+    if (buf == nullptr) {
+        return harness_err(out, "enomem", LOC_FILE);
+    }
+
+    const int n = vfs_getdents(f, buf, static_cast<uint32_t>(count));
+    if (n < 0) {
+        delete[] buf;
+        print_errno(out, n);
+        return KURD_t{};
+    }
+
+    /* 逐条解析：记录按 d_reclen 连续排布；名字写到第一个 NUL 为止。 */
+    const uint32_t hdr = SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name);
+    int off = 0;
+    while (off + static_cast<int>(hdr) <= n) {
+        const sparrow_linux_dirent64* de =
+            reinterpret_cast<const sparrow_linux_dirent64*>(buf + off);
+        const uint32_t reclen = de->d_reclen;
+        if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
+
+        const uint32_t maxlen = reclen - hdr;
+        uint32_t nlen = 0;
+        while (nlen < maxlen && de->d_name[nlen] != '\0') ++nlen;
+
+        char* hex = new char[static_cast<size_t>(nlen) * 2u + 1u];
+        if (hex == nullptr) {
+            delete[] buf;
+            return harness_err(out, "enomem", LOC_FILE);
+        }
+        static const char kDirHexDigits[] = "0123456789abcdef";
+        for (uint32_t i = 0; i < nlen; ++i) {
+            const uint8_t b = static_cast<uint8_t>(de->d_name[i]);
+            hex[i * 2]     = kDirHexDigits[b >> 4];
+            hex[i * 2 + 1] = kDirHexDigits[b & 0x0Fu];
+        }
+        hex[nlen * 2] = '\0';
+
+        out.print(klog::level::INFO, "TMPFS_TEST_DIRENT %s %llu %lld %u\n",
+                  hex,
+                  static_cast<unsigned long long>(de->d_ino),
+                  static_cast<long long>(de->d_off),
+                  static_cast<unsigned>(de->d_type));
+        delete[] hex;
+
+        off += static_cast<int>(reclen);
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_VAL %d\n", n);
+    delete[] buf;
+    return KURD_t{};
+}
+
 KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
@@ -1171,6 +1256,7 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "link"))     return cmd_link(line, out);
     if (token_is_literal(sub, "symlink"))  return cmd_symlink(line, out);
     if (token_is_literal(sub, "readlink")) return cmd_readlink(line, out);
+    if (token_is_literal(sub, "getdents")) return cmd_getdents(line, out);
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);

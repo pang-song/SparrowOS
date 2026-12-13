@@ -12,6 +12,9 @@
  *
  * M2-1 不处理 "." / ".."（M5 的 getdents 按 d_off=1/2 合成），
  * 不打印、不睡眠、不取 s_vfs_lock（M2-3 再加）。
+ *
+ * M5-2 追加 `tmpfs_getdents`：只填内核 staging，不推进 f_pos（归 vfs_getdents），
+ * `.` / `..` 按 parent_ino 合成，真实条目沿 by_off 从 `d_off > f_pos` 起。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <new>   /* ::operator new / new[] 声明（内核由 out_surfaces 提供） */
@@ -20,8 +23,10 @@
 #include "fs/tmpfs/tmpfs_inode.h"
 
 #include "vfs/superblock.h"     /* sb->s_max_name_len（名字上限是后端能力） */
+#include "vfs/file.h"           /* file_t::f_pos / f_lock（getdents 快照） */
 #include "abi/usercall_abi.h"   /* EINVAL_V / ENOTDIR_V / ENOENT_V / EEXIST_V /
-                                 * ENAMETOOLONG_V / ENOMEM_V */
+                                 * ENAMETOOLONG_V / ENOMEM_V / DT_DIR /
+                                 * sparrow_linux_dirent64 */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（i_lock） */
 
 /* wheels.asm 提供的 GPR-only memcpy/memcmp（宿主测试链接到 libc 同名符号）。 */
@@ -281,4 +286,97 @@ void tmpfs_dir_destroy_all(inode_t* dir)
 
     t->u.dir.nr_entries = 0;
     dir->i_size = 0;   /* 调用点是 inode 销毁前，无并发读者，不再取 i_lock */
+}
+
+/* ═══════════════════════════ getdents64 ══════════════════════════════ */
+
+namespace {
+
+/* 写一条 linux_dirent64 到 staging：
+ *   · 头 19 B（d_ino/d_off/d_reclen/d_type）+ 名字 + NUL，按 8 字节对齐；
+ *   · 名字上限不假设 255（name_len 由条目真相给，uint16_t）；
+ *   · 放不下返回 false，**不写半个条目**（written 不变）。 */
+bool put_dirent(void* kbuf, uint32_t cap, uint32_t& written,
+                uint64_t ino, int64_t off, uint8_t type,
+                const char* name, uint16_t name_len)
+{
+    const uint32_t hdr  = static_cast<uint32_t>(
+        offsetof(sparrow_linux_dirent64, d_name));          /* 19 */
+    const uint32_t need = hdr + static_cast<uint32_t>(name_len) + 1u;
+    const uint32_t reclen = (need + 7u) & ~7u;               /* 8 字节对齐 */
+
+    if (reclen > cap - written) return false;   /* written <= cap 恒成立 */
+
+    uint8_t* base = static_cast<uint8_t*>(kbuf) + written;
+    sparrow_linux_dirent64* de =
+        reinterpret_cast<sparrow_linux_dirent64*>(base);
+    de->d_ino    = ino;
+    de->d_off    = off;
+    de->d_reclen = static_cast<uint16_t>(reclen);
+    de->d_type   = type;
+
+    char* dst = reinterpret_cast<char*>(base + hdr);
+    memcpy(dst, name, name_len);
+    dst[name_len] = '\0';
+    /* 尾部 padding 归零：用户按 d_reclen 读，残留栈/堆数据不可见。 */
+    __builtin_memset(dst + name_len + 1, 0,
+                     static_cast<size_t>(reclen - need));
+
+    written += reclen;
+    return true;
+}
+
+} // namespace
+
+int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
+{
+    if (!dir || !file || !kbuf) return -static_cast<int>(EINVAL_V);
+    if (!dir->i_sb) return -static_cast<int>(EINVAL_V);
+
+    tmpfs_inode_t* t = tmpfs_i(dir);
+    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR_V);
+
+    /* f_pos 只取快照：推进归 vfs_getdents（§3.9 的 f_pos 唯一推进点）。 */
+    uint64_t pos = 0;
+    {
+        spinlock_interrupt_about_guard g(file->f_lock);
+        pos = file->f_pos;
+    }
+
+    uint32_t written = 0;
+
+    /* `.` 与 `..`：cookie 固定 1 / 2，d_ino 分本目录 / parent_ino。 */
+    if (pos < 1u) {
+        if (!put_dirent(kbuf, cap, written, dir->i_ino, 1,
+                        DT_DIR, ".", 1)) {
+            return -static_cast<int>(EINVAL_V);
+        }
+    }
+    if (pos < 2u) {
+        if (!put_dirent(kbuf, cap, written, t->u.dir.parent_ino, 2,
+                        DT_DIR, "..", 2)) {
+            /* `.` 已放进去：按「已写部分后放不下 → 返回已写字节」口径。 */
+            return written > 0 ? static_cast<int>(written)
+                               : -static_cast<int>(EINVAL_V);
+        }
+    }
+
+    /* 真实条目：按创建序链，从第一个 d_off > pos 起。pos >= 3 时跳过前缀。 */
+    for (tmpfs_dirent_t& de : t->u.dir.by_off) {
+        if (de.d_off <= pos) continue;
+
+        inode_t* target = de.target;
+        if (!target) continue;   /* 逻辑错误防御：脏条目不该出现 */
+
+        const uint8_t dtype =
+            static_cast<uint8_t>((target->i_mode & S_IFMT) >> 12);
+        if (!put_dirent(kbuf, cap, written, target->i_ino,
+                        static_cast<int64_t>(de.d_off), dtype,
+                        de.name, de.name_len)) {
+            if (written > 0) return static_cast<int>(written);
+            return -static_cast<int>(EINVAL_V);   /* 一条都放不下 */
+        }
+    }
+
+    return static_cast<int>(written);
 }

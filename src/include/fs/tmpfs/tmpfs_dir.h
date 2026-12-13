@@ -11,7 +11,8 @@
  * 名字上限由 `sb->s_max_name_len` 决定（tmpfs 255 / RavenFS 552），本结构只
  * 用 `uint16_t` 承载长度，不写死 255。
  *
- * M2-1 不处理 `.` / `..`：它们在 M5 的 getdents 里按 d_off=1/2 合成。
+ * `.` / `..` 不在目录真相里存条目：它们在 M5-2 的 getdents 里按 d_off=1/2
+ * 合成（`.` 取本 inode，`..` 取 `parent_ino`）。
  *
  * 锁：M2-1 无锁（单线程 bring-up）；M2-3 起由 `sb->s_vfs_lock` 串行化。
  * ──────────────────────────────────────────────────────────────────────── */
@@ -60,6 +61,11 @@ struct tmpfs_dir_t {
     Ktemplats::ListIntrusive<tmpfs_dirent_t, tmpfs_dirent_off_hooks> by_off;
     uint64_t  next_off;      /* [软] 下一个 d_off；从 3 起 */
     uint32_t  nr_entries;    /* [软] 当前条目数（= dir inode 的 i_size） */
+
+    /* `..` 的 d_ino（M5-2 getdents 合成用）。根目录 = 自己。
+     * 维护点只有三处：init_dir（= i_ino）、mkdir（= 父 i_ino）、
+     * rename 跨父移动目录（= 新父 i_ino）；同目录改名 / 替换目标 / 删除不动。 */
+    uint64_t  parent_ino;
 };
 
 /* ── 目录操作（dir 必须是 DIR inode；错误返回 0 / -errno）──
@@ -106,3 +112,18 @@ int  tmpfs_dir_rename_take(inode_t* dir, tmpfs_dirent_t* de,
  * 删除单个条目有 unlink/rmdir 路径；这里只用于「目录 inode 本身要销毁」的
  * 收尾（umount / 整目录回收），保证 tmpfs_dirent 不随 inode 一起泄漏。 */
 void tmpfs_dir_destroy_all(inode_t* dir);
+
+/* ── getdents64 后端（M5-2）──
+ *
+ * 把 `file->f_pos` 之后（不含）的目录条目填进内核 staging 块 `kbuf`：
+ *   · 合成 `.`（d_off=1, d_ino=dir->i_ino, DT_DIR）与 `..`（d_off=2,
+ *     d_ino=dir 的 parent_ino, DT_DIR）；
+ *   · 真实条目按 `by_off` 创建序，取第一个 `d_off > f_pos` 起逐条填；
+ *   · d_type = target->i_mode >> 12，d_name 带 NUL，d_reclen 8 字节对齐。
+ *
+ * 返回写入字节数（≥ 0）/ -errno：
+ *   · 非 DIR → -ENOTDIR；kbuf 空 → -EINVAL；
+ *   · 一条都放不下 → -EINVAL；已写部分后下一项放不下 → 返回已写字节。
+ *
+ * 不推进 `f_pos`（归 `vfs_getdents`）；不打印、不取 s_vfs_lock（VFS 事务层持有）。 */
+int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap);

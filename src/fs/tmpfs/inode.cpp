@@ -66,8 +66,10 @@ int tmpfs_inode_init_dir(inode_t* ino)
 
     /* placement new 真构造：树/链的构造函数必须跑；随后显式置初值。 */
     new (&t->u.dir) tmpfs_dir_t();
-    t->u.dir.next_off   = 3;   /* 1 / 2 留给 . 和 ..（M5 getdents 合成） */
+    t->u.dir.next_off   = 3;   /* 1 / 2 留给 . 和 ..（M5-2 getdents 合成） */
     t->u.dir.nr_entries = 0;
+    /* `..` 的 d_ino 初值：根目录就是自己；子目录由 mkdir / rename 覆盖。 */
+    t->u.dir.parent_ino = ino->i_ino;
     t->k = tmpfs_inode_t::kind::dir;
     return 0;
 }
@@ -200,9 +202,9 @@ static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
     return tmpfs_pages_write(file->f_inode, off, kbuf, len);
 }
 
-/* M2-2a 填名字操作五槽；M4-4 补 link；M5-1 补 symlink / readlink；mknod/
- * fallocate/getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），分别归
- * M6 / M5-2；truncate 归 M2-2b。表指针恒非空。 */
+/* M2-2a 填名字操作五槽；M4-4 补 link；M5-1 补 symlink / readlink；M5-2 补
+ * getdents；mknod/fallocate/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），
+ * 归 M6；truncate 归 M2-2b。表指针恒非空。 */
 static const inode_ops g_tmpfs_inode_ops = {
     .lookup    = tmpfs_lookup,
     .create    = tmpfs_create,
@@ -216,7 +218,7 @@ static const inode_ops g_tmpfs_inode_ops = {
     .readlink  = tmpfs_readlink,
     .truncate  = tmpfs_truncate,
     .fallocate = nullptr,
-    .getdents  = nullptr,
+    .getdents  = tmpfs_getdents,
     .stat      = nullptr,
 };
 

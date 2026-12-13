@@ -14,8 +14,13 @@
 #
 # marker 协议（tmpfs_test_cmd_draft.md §5.6）：
 #   TMPFS_TEST_OK / _FD <n> / _VAL <n> / _DATA <hex> / _STAT ... / _LEAK ...
+#   TMPFS_TEST_DIRENT <name_hex> <ino> <off> <type>   getdents 的逐条记录
 #   TMPFS_TEST_ERR <正数 errno>            预期内的 syscall 错误（spdb-run 仍退出 0）
 #   TMPFS_TEST_HARNESS_ERR <code> [n]      命令/夹具本身失败 → 立即失败
+#
+# DIRENT 归并：本条命令的所有 DIRENT 按出现顺序拼成 `namehex:ino:off:type`，
+#   用 `;` 连接，存进变量（`dirent`）；`-> var` 的主值优先级
+#   dirent > data > fd > val（getdents 行捕获的是条目串）。
 #
 # 退出码：0 全过 / 1 断言或命令失败 / 2 环境或参数错误（含 daemon 不可用）。
 # 输出：每条命令一行 `PASS|FAIL <line_no> <cmd>`，末尾 `RESULT=...`。
@@ -122,13 +127,18 @@ def substitute(line, variables):
 def marker_values(markers):
     """把本行 marker 归并成 capture 可用的值。
 
-    主值优先级：DATA（读出的字节）> FD（open 的 fd）> VAL（数值）。
-    这与 `.tmt` 的用法一致：`readhex -> data` 要的是字节，`lseek -> pos`
-    要的是数值，`open -> fd` 要的是 fd。
+    主值优先级：DIRENT（目录条目串）> DATA（读出的字节）> FD（open 的 fd）
+    > VAL（数值）。这与 `.tmt` 的用法一致：`getdents -> de` 要的是条目串，
+    `readhex -> data` 要的是字节，`lseek -> pos` 要的是数值，
+    `open -> fd` 要的是 fd。
+
+    DIRENT 的每条参数是 `<name_hex> <ino> <off> <type>`（空格分隔），
+    这里按出现顺序转成 `namehex:ino:off:type` 并用 `;` 连接。
     """
     fd = None
     val = None
     data = None
+    dirent = None
     err = None
     harness = None
     leak = None
@@ -141,6 +151,9 @@ def marker_values(markers):
             val = arg
         elif name == 'TMPFS_TEST_DATA':
             data = arg if data is None else data + arg
+        elif name == 'TMPFS_TEST_DIRENT':
+            ent = ':'.join(arg.split())
+            dirent = ent if dirent is None else dirent + ';' + ent
         elif name == 'TMPFS_TEST_ERR':
             err = arg
         elif name == 'TMPFS_TEST_HARNESS_ERR':
@@ -149,9 +162,11 @@ def marker_values(markers):
             leak = arg if leak is None else f'{leak} {arg}'
         elif name == 'TMPFS_TEST_OK':
             ok = True
-    primary = data if data is not None else (fd if fd is not None else val)
+    primary = (dirent if dirent is not None
+               else (data if data is not None
+                     else (fd if fd is not None else val)))
     return {
-        'fd': fd, 'val': val, 'data': data,
+        'fd': fd, 'val': val, 'data': data, 'dirent': dirent,
         'err': err, 'harness': harness, 'leak': leak, 'ok': ok,
         'primary': primary,
     }
@@ -434,7 +449,8 @@ def run_tmt(state, path):
             value = vals['primary']
             if value is None:
                 print(f'FAIL {idx} {command}')
-                eprint(f'  reason: no capture marker (FD/VAL/DATA) for -> {capture}')
+                eprint(f'  reason: no capture marker '
+                       f'(DIRENT/DATA/FD/VAL) for -> {capture}')
                 state['failed'] += 1
                 return False
             state['vars'][capture] = value

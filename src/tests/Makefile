@@ -295,7 +295,7 @@ run_abi_layout: abi_layout_test
 # ────────────────────────────────────────────────────────────────
 VFS_OBJS = vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o \
            ../vfs/view.o ../vfs/mount.o ../vfs/namei.o ../vfs/fd_table.o \
-           ../vfs/namespace.o ../utils/lock.o
+           ../vfs/namespace.o ../vfs/readdir.o ../utils/lock.o
 
 # 头文件依赖用 wildcard：改 super_ops 之类的结构宽度时，旧 .o 必须重编
 # （2026-12-13 踩过：只依赖 vfs.h 时 object.o 变宽而 vfs_host_test.o 不重编，
@@ -331,7 +331,7 @@ TMPFS_OBJS = tmpfs_host_test.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
              ../fs/tmpfs/pages.o \
              ../vfs/object.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
              ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-             ../utils/lock.o
+             ../vfs/readdir.o ../utils/lock.o
 
 ../fs/tmpfs/%.o: ../fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<

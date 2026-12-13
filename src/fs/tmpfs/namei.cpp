@@ -154,6 +154,9 @@ int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
         ++dir->i_nlink;
     }
 
+    /* `..` 指向父目录（getdents 合成用）。init_dir 里先填的是自己。 */
+    tmpfs_i(ino)->u.dir.parent_ino = dir->i_ino;
+
     *out_inode = ino;
     return 0;
 }
@@ -462,7 +465,11 @@ int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
     ret = tmpfs_dir_del(old_dir, src);
     if (ret != 0) return ret;   /* 源条目必然在树里；逻辑错误才可能到这里 */
 
-    /* 目录跨父：old_dir 少一个子目录、new_dir 多一个。同目录改名不在此路径。 */
-    if (moving_is_dir) tmpfs_reparent_dir(old_dir, new_dir);
+    /* 目录跨父：old_dir 少一个子目录、new_dir 多一个；`..` 跟随新父。
+     * 同目录改名不在此路径（`..` 本来就不变）。 */
+    if (moving_is_dir) {
+        tmpfs_reparent_dir(old_dir, new_dir);
+        tmpfs_i(moving)->u.dir.parent_ino = new_dir->i_ino;
+    }
     return 0;
 }
