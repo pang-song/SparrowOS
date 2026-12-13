@@ -301,6 +301,7 @@ tmpfs_test <command> [args...]
 | `fallocate` | `<path> <mode> <off> <len>` | `i_op->fallocate` | mode 数值 |
 | `statfs` | `[path]` | `super_ops->statfs` | 默认 `/` |
 | `mknod` | `<path> <mode> <rdev>` | `i_op->mknod` | 0.2.0 空桩；打开设备 `-ENODEV` |
+| `ioctl` | `<fd>` | `vfs_ioctl` | 0.2.0 恒 `-ENOTTY` |
 | `mount` | `<path> <max_pages> <max_inodes>` | `vfs_mount_tmpfs` | 根 `/` 或子挂载；参数必传 |
 | `umount` | `<path>` | `vfs_umount` | 子挂载 |
 
@@ -329,7 +330,7 @@ tmpfs_test <command> [args...]
   - 若本轮数值未冻结，以 `usercall_abi.h` 最终值为准，本文不复制第二份。
 - mode：八进制（如 `0755`）；`mknod` 的 `rdev` 用 `new_encode_dev` 数值。
 - whence：`0=SEEK_SET`、`1=SEEK_CUR`、`2=SEEK_END`。
-- fallocate mode：`0`、`1=KEEP_SIZE`、`2=PUNCH_HOLE`（按最终 ABI 常量）。
+- fallocate mode：`0`、`1=KEEP_SIZE`、`3=PUNCH_HOLE|KEEP_SIZE`（PUNCH 必须带 KEEP_SIZE）。
 
 ### 5.6 输出约定（SPDB 机器可解析）
 

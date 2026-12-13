@@ -84,7 +84,7 @@ M3 的 syscall 接线现在合法；`src/user/syscall.cpp` 只按
 | **M3** | 生产面（0.2.0.1）：fd 红黑树、`process->view`、`kshell_view` 自动挂载根、`uexec` 按引用传 view、`openat/read/write/close/lseek/fstat` 接线 + 用户 smoke（**2026-12-14 已判绿**） | 程序 A 在 `/u.txt` 写 `hello` 并读回（`UVFS_OK`），程序 B 另起进程读回同一文件（`UVFS_PERSIST_OK`）；`tmpfs_test basic.tmt` 仍全绿；旧 `uhello/uwrite*` 回归；构建/TCG 绿 | M2（已判绿） |
 | **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效（**2026-12-14 已判绿**） | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
 | **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd`（**2026-12-14 已判绿**） | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
-| **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
+| **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC（**2026-12-14 已判绿**） | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
 | **M7** | 回收与验收：dcache prune、泄漏、全矩阵 | 全 `.tmt` 回归绿 + SCRIPT smoke 绿 + 契约矩阵 tmpfs 列逐行填表 + `leakcheck` 全 0 + 文档收尾 | M6（顺序待重排） |
 
 **0.2.0 判绿 = M7 过**；M7 的判据直接抄主文档 §11 的 0.2.0 行，不另立标准。
@@ -581,4 +581,46 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
   `/m → ..` 仍为 `/m`、再 `..` 回 `/`。
 - **M5 只做内核 API + `tmpfs_test`**：`symlink/readlink/getdents64` 的用户 syscall
   尚未接线；`chdir/getcwd` 在 D-1 已接（syscall 79/80）。
+- **`.tmt` 仍由 SPDB runner 驱动**；SCRIPT 前端收编待设计方拍板（同 §15 遗留 2）。
+
+---
+
+## 17. M6 数据面与限额收口记录（2026-12-14）
+
+**判绿证据（全部实跑）**
+
+| 门禁 | 结果 |
+|---|---|
+| `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299 |
+| `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=1285 |
+| `scripts/build_image.sh` | EXIT=0 |
+| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| SPDB `data.tmt` | `RESULT=PASS passed=139 failed=0` |
+| SPDB `errors.tmt` | `RESULT=PASS passed=337 failed=0` |
+| SPDB 回归 | `cwd` 50/50、`getdents` 37/37、`path` 50/50、`basic` 23/23 |
+
+**提交链**
+
+| WP | 提交 | 内容 |
+|---|---|---|
+| M6-1 | `cd81919a` | `vfs_fallocate` / `tmpfs_fallocate`（mode 0、KEEP_SIZE、PUNCH_HOLE|KEEP_SIZE；ENOSPC 预判） |
+| M6-2 | `3ba86223` | `vfs_statfs` / `tmpfs_statfs`；`stat_<key>` runner 变量；限额对账 |
+| M6-3 | `c171cc17` | `vfs_mknod` / `tmpfs_mknod` 空桩；设备 open `-ENODEV`；`vfs_ioctl` `-ENOTTY` |
+| M6-4 | `66a38c0f` | `errors.tmt` 全负向矩阵（含 256 次 open 的 EMFILE 段） |
+
+**代码面与口径**
+
+- `truncate`：缩小释放整页并零化尾页；扩大为稀疏洞；页内 `[new_size,page_end)` 零化。
+- `fallocate`：mode 0 只补缺失页（已有页内容不动）并扩展 `i_size`；KEEP_SIZE 不改 size；
+  PUNCH_HOLE|KEEP_SIZE 释放整页 + 零化边缘；PUNCH 单独 / ZERO_RANGE / COLLAPSE /
+  INSERT → `-EOPNOTSUPP`；ENOSPC 在分配前按缺失页数一次判定。
+- `statfs`：`f_type=s_magic`、`bsize=frsize=4096`、`blocks=max_pages`、
+  `bfree=bavail=max_pages-nr_pages`、`files=max_inodes`、`ffree=max_inodes-nr_inodes`；
+  四个计数在 `s_lock` 内一次快照。SPDB runner 把 `TMPFS_TEST_STAT` 的数值键
+  暴露成 `stat_<key>`。
+- `mknod`：只建 REG/CHR/BLK inode（`i_rdev` 可见），FIFO/SOCK/目录拒绝；
+  设备节点 open 在 VFS 正项入口统一 `-ENODEV`。`vfs_ioctl` 对合法 file 一律
+  `-ENOTTY`；`vfs_fsync` 空后端返回 0。
+- **M6 只做内核 API + `tmpfs_test`**：`fallocate/statfs/mknod/ioctl` 的用户 syscall
+  尚未接线；`truncate` 仅有按路径版本，`ftruncate` 仍属 0.2.0.x。
 - **`.tmt` 仍由 SPDB runner 驱动**；SCRIPT 前端收编待设计方拍板（同 §15 遗留 2）。
