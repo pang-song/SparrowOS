@@ -1,0 +1,590 @@
+# churn.tmt — 0.2.0 泄漏与计数：反复建/删/改名/链接/打洞（M7-2）
+#
+# 目的：同一个私有 view 上重复 32 轮完整的「建目录 → 建文件 → 写 → 预分配 →
+#   打洞 → 读回 → 改名 → 硬链接 → 双删 → 关 fd → 删目录 → prune」，
+#   证明每一轮的对象（dentry / inode / page / file）都真正回收：
+#     · 每轮结束目录里不留任何名字（rmdir /c 成功即证明目录空）；
+#     · 32 轮后 statfs / 回到初始配额：bfree=32（页全放）、ffree=63（只剩根 inode）；
+#     · reset 后 leakcheck 全 0 —— leakcheck 现报 dcache / inodes / nr_open / pages
+#       四项相对「根 mount 前基线」的增量，pages 是 chunk/页泄漏判据。
+#
+# 关于打洞：写 61626364 后 fallocate mode 0 把文件扩到 4096，
+#   再 fallocate mode 3（PUNCH_HOLE|KEEP_SIZE）打掉 [0,2) 两个字节，
+#   因此读回前 4 字节是 00006364（前两字节被零化，后两字节原样保留）。
+#   这一步同时确认打洞不会顺手抹掉同页的其它字节。
+#
+# 语法（tmpfs_test_cmd_draft.md §6.4）：
+#   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
+#   · `-> name` 捕获本行 marker 主值；`expect <var> == <value>` 断言变量；
+#   · `expect_leak_zero` 作用于下一行 leakcheck（LEAK 的每个 key 都必须为 0）；
+#   · errno 用正数 Linux 编号（2=ENOENT、21=EISDIR、9=EBADF）。
+#
+# 打开/建文件 flags：O_RDWR|O_CREAT|O_TRUNC = 0x242；mkdir mode 用八进制 0755。
+# 文件较长是预期：生成段 = 32 轮 × 18 行，便于逐轮定位失败。
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 32 64
+
+# ══════════════════════════════════════════════════════════════
+# 生成段：32 轮 churn（每轮 18 行，注释行例外）
+# ══════════════════════════════════════════════════════════════
+# ── round 01 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 02 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 03 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 04 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 05 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 06 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 07 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 08 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 09 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 10 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 11 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 12 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 13 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 14 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 15 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 16 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 17 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 18 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 19 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 20 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 21 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 22 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 23 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 24 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 25 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 26 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 27 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 28 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 29 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 30 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 31 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ── round 32 ──
+mkdir /c 0755
+open /c/f 0x242 0644 -> fd
+writehex $fd 61626364
+fallocate /c/f 0 0 4096
+fallocate /c/f 3 0 2
+lseek $fd 0 0
+readhex $fd 4 -> d
+expect d == 00006364
+rename /c/f /c/g
+link /c/g /c/h
+unlink /c/g
+unlink /c/h
+close $fd
+rmdir /c
+prune
+
+# ══════════════════════════════════════════════════════════════
+# 32 轮后：配额与计数回到初始值
+#   bfree = max_pages - nr_pages = 32 - 0 = 32
+#   ffree = max_inodes - nr_inodes = 64 - 1 = 63（只剩根）
+# ══════════════════════════════════════════════════════════════
+statfs /
+expect stat_bfree == 32
+expect stat_ffree == 63
+
+# 未 reset 时先看一眼增量（只打印，不断言）；
+# reset 卸掉根 mount / view 后，增量必须全 0。
+leakcheck
+reset
+expect_leak_zero
+leakcheck

@@ -42,6 +42,7 @@
 #include "vfs/readdir.h"
 #include "vfs/cwd.h"
 #include "fs/tmpfs/tmpfs.h"
+#include "fs/tmpfs/tmpfs_inode.h"   /* tmpfs_sb_info（leakcheck 读 nr_pages） */
 #include "abi/usercall_abi.h"   /* ENOMEM_V（与 VFS 内部同一个 errno 口径） */
 
 namespace {
@@ -71,8 +72,10 @@ struct tmpfs_test_ctx {
     // 泄漏判据基线：最近一次显式 mount **之前**的全局计数快照。
     // kshell_view 的根 inode/dentry 常驻全局 dcache/inode_hash，必须从
     // tmpfs_test 的泄漏判据里扣掉；reset 后仍保留基线，供 post-reset leakcheck。
+    // pages 基线是「根 sb 挂载完成时的 nr_pages」（通常 0），见 cmd_mount。
     uint32_t    leak_base_dcache;
     uint32_t    leak_base_inodes;
+    uint32_t    leak_base_pages;
     bool        leak_base_valid;
 };
 
@@ -235,7 +238,7 @@ void print_usage(exec_log_slice& out)
               "  reset                                   close test fds + unmount + drop view\n"
               "  status                                  print harness state\n"
               "  fds                                     list non-empty test fd slots\n"
-              "  leakcheck                               dcache / inode / nr_open counters\n"
+              "  leakcheck                               dcache / inode / page / nr_open counters\n"
               "  open <path> <flags> [mode]              open; prints TMPFS_TEST_FD <fd>\n"
               "  close <fd>                              close fd\n"
               "  read <fd> <len> / readhex <fd> <len>    read and print hex data\n"
@@ -329,9 +332,18 @@ KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
         g_tmpfs_test_ctx.initialized = true;
 
         /* 只有根挂载开启新会话时才刷新基线；子挂载不洗掉根会话的基线
-         * （否则 reset 后根对象的释放会把 delta 压成 0，掩盖根泄漏）。 */
+         * （否则 reset 后根对象的释放会把 delta 压成 0，掩盖根泄漏）。
+         * pages 基线取「根 sb 刚挂好时的 nr_pages」：正常是 0（根目录不占数据页），
+         * 但读实值而不是写死 0，后端将来给根预置页时判据自动跟着走。 */
+        uint32_t base_pages = 0;
+        {
+            superblock_t* sb = g_tmpfs_test_ctx.view->root->mnt_sb;
+            spinlock_interrupt_about_guard g(sb->s_lock);
+            base_pages = static_cast<uint32_t>(sb->s_fs_info->nr_pages);
+        }
         g_tmpfs_test_ctx.leak_base_dcache = base_dcache;
         g_tmpfs_test_ctx.leak_base_inodes = base_inodes;
+        g_tmpfs_test_ctx.leak_base_pages  = base_pages;
         g_tmpfs_test_ctx.leak_base_valid  = true;
     }
 
@@ -454,10 +466,12 @@ KURD_t cmd_reset(exec_log_slice& out)
     //    POD 允许 __builtin_memset（宪法 §3.4.1）。
     const uint32_t base_dcache = g_tmpfs_test_ctx.leak_base_dcache;
     const uint32_t base_inodes = g_tmpfs_test_ctx.leak_base_inodes;
+    const uint32_t base_pages  = g_tmpfs_test_ctx.leak_base_pages;
     const bool     base_valid  = g_tmpfs_test_ctx.leak_base_valid;
     __builtin_memset(&g_tmpfs_test_ctx, 0, sizeof g_tmpfs_test_ctx);
     g_tmpfs_test_ctx.leak_base_dcache = base_dcache;
     g_tmpfs_test_ctx.leak_base_inodes = base_inodes;
+    g_tmpfs_test_ctx.leak_base_pages  = base_pages;
     g_tmpfs_test_ctx.leak_base_valid  = base_valid;
 
     out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
@@ -532,28 +546,43 @@ KURD_t cmd_leakcheck(const line_t* /*line*/, exec_log_slice& out)
         inode_entries = g_inode_hash.nr_inodes;
     }
 
+    /* 页计数来自当前根 sb（chunk/页泄漏）；没挂根时按 0 计（reset 后正是这样）。 */
+    uint32_t pages_current = 0;
+    if (g_tmpfs_test_ctx.view != nullptr && g_tmpfs_test_ctx.view->root != nullptr) {
+        superblock_t* sb = g_tmpfs_test_ctx.view->root->mnt_sb;
+        spinlock_interrupt_about_guard g(sb->s_lock);
+        pages_current = static_cast<uint32_t>(sb->s_fs_info->nr_pages);
+    }
+
     /* 判据 = 相对「最近一次 mount 之前」的增量；kshell_view 的常驻根
      * inode/dentry 已在基线里扣掉。从未 mount 过则退回全局计数（构造性用法）。
      * 全局原值另打 TMPFS_TEST_GLOBAL，便于人工核对，不参与 expect_leak_zero。 */
     uint32_t dcache_delta = dcache_entries;
     uint32_t inode_delta  = inode_entries;
+    uint32_t pages_delta  = pages_current;
     uint32_t base_dcache  = 0;
     uint32_t base_inodes  = 0;
+    uint32_t base_pages   = 0;
     if (g_tmpfs_test_ctx.leak_base_valid) {
         base_dcache = g_tmpfs_test_ctx.leak_base_dcache;
         base_inodes = g_tmpfs_test_ctx.leak_base_inodes;
+        base_pages  = g_tmpfs_test_ctx.leak_base_pages;
         dcache_delta = (dcache_entries >= base_dcache)
                            ? dcache_entries - base_dcache : 0;
         inode_delta  = (inode_entries >= base_inodes)
                            ? inode_entries - base_inodes : 0;
+        pages_delta  = (pages_current >= base_pages)
+                           ? pages_current - base_pages : 0;
     }
 
     out.print(klog::level::INFO,
-              "TMPFS_TEST_LEAK dcache=%u inodes=%u nr_open=%u\n",
-              dcache_delta, inode_delta, g_tmpfs_test_ctx.nr_open);
+              "TMPFS_TEST_LEAK dcache=%u inodes=%u nr_open=%u pages=%u\n",
+              dcache_delta, inode_delta, g_tmpfs_test_ctx.nr_open, pages_delta);
     out.print(klog::level::INFO,
-              "TMPFS_TEST_GLOBAL dcache=%u inodes=%u base_dcache=%u base_inodes=%u\n",
-              dcache_entries, inode_entries, base_dcache, base_inodes);
+              "TMPFS_TEST_GLOBAL dcache=%u inodes=%u base_dcache=%u base_inodes=%u "
+              "pages=%u base_pages=%u\n",
+              dcache_entries, inode_entries, base_dcache, base_inodes,
+              pages_current, base_pages);
     out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
     return KURD_t{};
 }

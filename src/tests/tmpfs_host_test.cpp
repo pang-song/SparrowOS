@@ -3650,6 +3650,97 @@ static void test_prune()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M7-2：泄漏与计数（churn + 强制 umount）
+ *
+ * 私有 view 用最小配额（32 页 / 64 inode），循环 64 轮：
+ *   mkdir /c → create /c/f → 写 4B → fallocate 1 页 → punch 头 2B →
+ *   rename /c/f → /c/g → link /c/g → /c/h → unlink g/h → close → rmdir /c →
+ *   dcache_prune_all()
+ * 每轮后断言 sb 计数回到「只剩根」：nr_inodes == 1、nr_pages == 0。
+ * 循环结束：dcache 已空（umount 前）、无残留 frame；umount 后两张全局表归零。
+ *
+ * 打洞断言不是为了测 fallocate 本身（data.tmt 已覆盖），而是每轮都确认
+ * 「页确实分配过、也确实释放过」——否则 nr_pages 归零可能是根本没分配。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_churn()
+{
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "churn: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 32, 64 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "churn: mount / 32 64");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = mnt->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    check_u64(info->nr_inodes, 1, "churn: one root inode at start");
+    check_u64(info->nr_pages, 0, "churn: no pages at start");
+
+    constexpr int kRounds = 64;
+    for (int i = 0; i < kRounds; ++i) {
+        check(vfs_mkdir(view, nullptr, "/c", 0755) == 0, "churn: mkdir /c");
+        check_u64(info->nr_inodes, 2, "churn: mkdir adds one inode");
+        check_u64(info->nr_pages, 0, "churn: empty dir holds no page");
+
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/c/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "churn: create /c/f");
+        if (!f) { vfs_view_put(view); return; }
+
+        check(vfs_write(f, "abcd", 4) == 4, "churn: write 4 bytes");
+        check_u64(info->nr_pages, 1, "churn: write allocates one page");
+
+        check(vfs_fallocate(view, nullptr, "/c/f", 0, 0, 4096) == 0,
+              "churn: fallocate one page");
+        check(vfs_fallocate(view, nullptr, "/c/f",
+                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 2) == 0,
+              "churn: punch head 2 bytes");
+
+        check(vfs_lseek(f, 0, SEEK_SET) == 0, "churn: lseek 0");
+        char buf[4] = {};
+        check(vfs_read(f, buf, 4) == 4, "churn: read 4 bytes");
+        check(buf[0] == '\0' && buf[1] == '\0' && buf[2] == 'c' && buf[3] == 'd',
+              "churn: punched head is zero, tail survives");
+
+        check(vfs_rename(view, nullptr, "/c/f", nullptr, "/c/g", 0) == 0,
+              "churn: rename /c/f -> /c/g");
+        check(vfs_link(view, nullptr, "/c/g", nullptr, "/c/h") == 0,
+              "churn: link /c/g -> /c/h");
+        check(vfs_unlink(view, nullptr, "/c/g") == 0, "churn: unlink /c/g");
+        check(vfs_unlink(view, nullptr, "/c/h") == 0, "churn: unlink /c/h");
+
+        vfs_file_put(f);   /* 最后一个引用 → orphan inode + 页此刻释放 */
+        f = nullptr;
+
+        check(vfs_rmdir(view, nullptr, "/c") == 0, "churn: rmdir /c");
+        (void)dcache_prune_all();
+
+        /* 每轮不变量：后端只剩根 inode、没有计费页。 */
+        check_u64(info->nr_inodes, 1, "churn: nr_inodes back to 1");
+        check_u64(info->nr_pages, 0, "churn: nr_pages back to 0");
+    }
+
+    /* 收尾：缓存/帧/全局表全部归零（umount 前后各看一次）。 */
+    check_u64(g_dcache.nr_entries, 0, "churn: dcache empty before umount");
+    check_u64(g_dcache.lru.size(), 0, "churn: LRU empty before umount");
+    check(g_frames_outstanding == 0, "churn: no frame leak");
+    check_u64(info->nr_inodes, 1, "churn: only root inode left");
+    check_u64(info->nr_pages, 0, "churn: no pages left");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "churn: umount / -> 0");
+    check(view->root == nullptr, "churn: umount clears view.root");
+    check(view->mounts.empty(), "churn: umount empties view.mounts");
+    check_u64(g_dcache.nr_entries, 0, "churn: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "churn: g_inode_hash.nr_inodes == 0");
+    check(g_frames_outstanding == 0, "churn: no frame leak after umount");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -4228,6 +4319,9 @@ int main()
 
     // ── 14o. M7-1：dcache 回收（prune 前后用户可见事实不变）──
     test_prune();
+
+    // ── 14p. M7-2：泄漏与计数（64 轮 churn，每轮 sb 计数回到只剩根）──
+    test_churn();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);
