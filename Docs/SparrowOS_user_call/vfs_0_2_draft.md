@@ -3,6 +3,8 @@
 > 草案 — 2026-12-11 初稿 / 2026-12-12 修订（切片重排 + 接口宿主驱动原则） /
 > **2026-12-13 修订（bdev 页缓存前移到 0.2.2.5 + 0.2.3 真压力回收；OOM-killer 移出 0.2，放 0.4）**。
 > **2026-12-13 二次修订（回归分两层：机制不变量永绿 / 政策项可退役；字段与算法稳定性预言外置为独立台账）**。
+> **2026-12-13 三次修订（目标修正：tmpfs 按完全体交付，`rename/unlink/rmdir/link/symlink/readlink`
+> 与全局 dcache 均为 0.2.0 必选；新增 §1.3 人机协作与「不赶进度」纪律）**。
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
 > 决策上下文进 git log；本文件只写「0.2 要做什么、怎么分层、按什么顺序」。
 >
@@ -96,10 +98,37 @@ initramfs」，把 swap 拆成「原盘块设备换出」与「文件系统上 s
 - **OOM-killer**（依赖多进程与 RSS 记账，0.4）；0.2.3 只验压力下回收正确，不验杀伤；
 - 动态链接 / libc（1.0）；
 - 网络文件系统 / socket（0.5）；
-- 完整 dentry 缓存 / 符号链接 / 挂载命名空间；
+- **挂载命名空间**（`clone`/`unshare` 的 per-process mount ns）：0.2 只做全局单挂载表；
+- ~~完整 dentry 缓存 / 符号链接~~ → **已修正为 0.2.0 必选（2026-12-13）**：全局 dcache
+  （正项/负项、引用计数、失效与回收）、符号链接、硬链接、`. `/`..` 都不后置，见 §1.3 与 §11。
+  理由：RavenFS 既然按「完全体」验收，tmpfs 必须以同等能力交付；命名空间操作（rename/link）
+  正是 dcache 失效语义的试金石，越晚做越贵。
 - 信号投递；
 - 日志型文件系统事务（RavenFS 自身有审计/fsck，VFS 不另造日志）；
 - TPM 密封文件系统（`tpmfs` 已确认为 tmpfs，非 TPM）。
+
+### 1.3 协作风格：长期硬仗，不赶进度
+
+**0.2 的期望不是「多快跑完切片」，而是人机协作把每个数据结构、每个算法的思路都理顺。**
+因此进度纪律反过来约束「快」：
+
+1. **每跳可编译是底线，不是目标。** 目标是一个切片结束时，设计方能不看代码就复述出它的
+   形状、不变量、失败路径；做不到就等于没做完。
+2. **数据结构 / 算法先 draft 后代码。** 先写清：键与身份、生命周期、并发与锁、失败与回滚、
+   与既有无冲突的证明；设计方审核通过再落代码。禁止「先跑起来，文档后补」。
+3. **一个切片允许停留多轮交互。** 切片完成判据 = 数据结构理顺 + 机制测试绿 + 冷却，
+   **不是时间、不是 commit 数**。不做「今天必须交几刀」的配额。
+4. **不把困难项降级成 TODO。** `rename`/`unlink`/`link`/dcache 失效这类难点，正面设计、
+   正面测试；不许用「先上线后补」换进度（见 §13 R20）。
+5. **一次交互一个逻辑变更**（宪法 §7.1/§7.2 照旧）：拆改分离，重构不掺功能。
+6. **否决即记录**：设计方否决的方案，理由进 commit；AI 不争论、不偷偷绕回。
+7. **遇到未拍板项先问，不自行扩/缩范围。** 主张「先拆小」时须给出理由，由设计方裁决。
+8. **回归按 §16 两层执行**：机制不变量永绿，政策项做取舍记录；不为「绿」牺牲正确性，
+   也不为「新增」悄悄退役测试。
+9. **复核台账随切片走**：每切片开始扫 `vfs_stability_ledger_draft.md` 的复核触发列（§17）。
+
+> 一句话：**慢是可以的，含糊是不行的。** 宁可一个切片多聊两轮，也不留一个「先这样」的
+> 数据结构等以后重写。
 
 ---
 
@@ -147,8 +176,11 @@ file（一次 open：fd 指向它；offset + flags + fops + refcount）
 
 - **inode**：类型（普通/目录/设备/合成）、大小、权限、时间、`content_tree`（页缓存真值，
   见 `content_tree_draft.md`；inode 即 host，`INODE` class）、`iops`（lookup/create/unlink/truncate/...）。
-- **dentry**：0.2 先只做「父目录 + 名字 → inode」的即时查找，不做全局 dentry 哈希缓存；
-  `.`/`..` 在 0.2.7 补。
+- **dentry / dcache**：0.2.0 即做**全局 dentry 哈希缓存**——键 `(parent inode, name)`，
+  含正项 / 负项、引用计数、父链、挂载点标记与回收。dcache 是后端 `lookup` 之上的**缓存**，
+  **不是真相源**（RavenFS 的 dentry B+ 树、tmpfs 的内存目录树仍是各自真相）。
+  `rename / unlink / rmdir / link` 必须做 dcache 的失效与键迁移；`. `/`..`、符号链接
+  在 0.2.0 一并落地（§1.3）。
 - **file**：`f_pos`、`f_flags`、`f_op`、引用计数；`read/write/lseek` 只改 `file`，不改进程全局。
 - **mount**：根挂载点 + 挂载表；0.2 只允许单根 + 若干固定挂载点。
 
@@ -162,18 +194,22 @@ tmpfs 需要什么、RavenFS 的 256B packed inode / extent / dentry 树需要�
 | 操作 | 走谁 | 例子 |
 |---|---|---|
 | `read/write/lseek/fsync/mmap` | `file->f_op` | 普通文件、设备、/proc |
-| `lookup/create/unlink/truncate/stat` | `inode->i_op` | RavenFS、tmpfs |
-| 路径解析 | VFS 核心 | 绝对路径先行 |
+| `lookup/create/truncate/stat/getdents` | `inode->i_op` | RavenFS、tmpfs |
+| `unlink/rmdir/rename/link/symlink/readlink/mkdir/mknod` | `inode->i_op` | RavenFS、tmpfs（0.2.0 必选） |
+| 路径解析（含 `.`/`..`/符号链接） | VFS 核心 + dcache | 绝对/相对路径 |
 
 **设备与 /proc 只实现 fops，不实现页缓存**：`read/write` 在 syscall 层不分支，
 由 `f_op` 决定「拷贝用户缓冲」还是「抓页」。
 
-### 3.3 路径解析（0.2 最小面）
+### 3.3 路径解析（0.2.0 完整面：dcache + `.`/`..` + 符号链接）
 
-- 绝对路径 `"/a/b"`；相对路径依赖 `AT_FDCWD` + 当前目录（0.2.7 补 `chdir/getcwd`）；
-- 逐段 `lookup`；`.`/`..` 先拒绝或按字面处理，0.2.7 补；
-- 符号链接：0.2 不解析（返回 `-ENOSYS` 或 `-EINVAL`），留给后续；
-- 不追求 dentry 缓存性能；先保证正确性与单一代码路径。
+- 绝对路径 `"/a/b"` + 相对路径（`AT_FDCWD` + cwd；`chdir/getcwd` 0.2.0 一并落地）；
+- 逐段 `lookup`：每段**先查 dcache（含负项）**，未命中再调后端 `i_op->lookup` 并回填；
+- `. `/`..` 按目录语义解析：`..` 以 dentry 父链为准，跨挂载点回到挂载根；
+- 符号链接按 `MAXSYMLINKS` 上限解析，支持绝对/相对目标；`O_NOFOLLOW` /
+  `AT_SYMLINK_NOFOLLOW` 生效；环检测返回 `-ELOOP`；
+- **唯一可观测语义**：dcache 命中与否不得改变结果。失效点必须与后端真相同事务
+  （见 §13 R19）；负项只是缓存，不得当作「不存在」的证明。
 
 ---
 
@@ -199,6 +235,8 @@ VFS 存在的意义是**多样性**；而保证多样性的唯一工程手段，
 |---|---|---|---|---|
 | `mount` | 读 superblock / 根 inode | 创建空根 | 挂 devtmpfs 式内存树 | 挂 procfs |
 | `lookup` | 目录 B+ 树 / dentry 树 | 内存 dentry | 固定表 | 固定表（按名生成） |
+| `rename/link/symlink` | 目录项迁移 + name data plane 更新 | 内存 dentry 移动 / 新建 | `-EROFS` | `-EROFS` |
+| `unlink/rmdir` | B+ 树删除 + inode 引用减 | dentry 释放 + inode 引用减 | `-EROFS` | `-EROFS` |
 | `read` | extent / inline / direct 经页缓存 | 内存页 | fops 直接拷贝 | fops 生成文本 |
 | `write` | extent 分配 + 页缓存脏页 | 内存页 | null/zero 丢弃；console 接输出环 | 只读（`-EACCES`/`-EROFS`） |
 | `mmap` | file-backed，经页缓存 | file-backed，经页缓存 | 0.2 先 `-ENODEV`（待拍板） | `-ENODEV` |
@@ -337,7 +375,7 @@ kswapd_shrink(nr):
 |---|---|---|
 | 256B packed inode（REG/LNK/CHR/BLK/FIFO/SOCK） | VFS inode 类型 | 设备节点是**磁盘格式原生支持**，不是外挂；mode 直接映射 |
 | 根 inode 索引 ≡ 0 / `st_ino = idx+1` | `i_ino` / `st_ino` | **ABI，不可漂移**（D-10 的教训；v2.0 §8.7 已定） |
-| 目录 B+ 树 + dentry 树 + name data plane | `lookup` / `getdents64` | VFS 不强制全局 dentry 哈希；名字解析用 RavenFS 自己的树 |
+| 目录 B+ 树 + dentry 树 + name data plane | `lookup` / `getdents64` | dcache 是 RavenFS 目录树**之上**的缓存：命中不落地，miss 才落 B+ 树；rename/unlink 同步失效 |
 | inline / direct / extent 三形态 | `read/write` / `truncate` | 不让 Linux `iomap` 形状反过来规定 RavenFS 的 extent |
 | inode data plane / 分配器 | 环境移植 | 分配器水位、fr 快照、锁序按 SparrowOS 的 `sleep_sync` 重接 |
 | mount options | VFS mount | 读写同构（D-9 教训）：能接受的参数必须能回读 |
@@ -346,7 +384,7 @@ kswapd_shrink(nr):
 
 | 抄 | 不抄 |
 |---|---|
-| 外部契约：syscall ABI、`struct stat` 布局、`st_nlink` POSIX 语义、owner 语义、`O_*` flags | Linux 内部形状：全局 dentry hash、inode hash、superblock ops 的层层回调 |
+| 外部契约：syscall ABI、`struct stat` 布局、`st_nlink` POSIX 语义、owner 语义、`O_*` flags | Linux 内部形状：superblock ops 的层层回调、`address_space_operations` 巨型回调表、`struct page` 全局数组 |
 | 缺陷台账里的**语义教训**（D-10/D-12/D-17/D-4） | 为了「像 Linux」而保留的偶然复杂度 |
 | RavenFS 自己的磁盘结构（v2.0 真值） | 把 RavenFS 结构复制进 VFS 头文件 |
 
@@ -640,7 +678,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 
 | 切片 | 内容 | 前置 | 判绿 |
 |---|---|---|---|
-| **0.2.0** | VFS core + tmpfs（零载荷）+ fd→handle→object + `process::out[2]` 泛化 fd 表 + `openat/read/write/close/lseek/fstat`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；fd 复用；无泄漏；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
+| **0.2.0** | VFS core + **tmpfs 完全体**（零载荷）+ **全局 dcache** + fd→handle→object + `process::out[2]` 泛化 fd 表；syscall 面：`openat/read/write/close/lseek/fstat/mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/chdir/getcwd/truncate`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；目录建/删/移/链全语义；rename 跨目录 + dcache 失效正确；符号链接解析与环检测；fd 复用无泄漏；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
 | **0.2.1** | tmpfs 溶解 initramfs 为根；运行期查表走 VFS | 0.2.0 | kshell 经 VFS 读 `/tests`、`/scripts`；运行期 `initramfs_lookup` 只剩 boot/init 消费者 |
 | **0.2.2** | 对象页模型 + rmap + tmpfs file-backed `mmap` + `msync` | 0.2.1 | mmap 与 read 同数据；多映射 unmap 正确；单地址空间 rmap 验证 |
 | **0.2.2.5** | **块设备 inode + bdev address_space（`fault/dirty/sync/evict/msync/fsync`）+ 读写 `mmap` + 移植 audit 探针；只建机制，脏页仅在 msync/close 回写、不主动驱逐** | 0.2.2 | audit 在好盘上 `pass`、变异盘上命中 BAD，且与 host audit 报告逐项一致；页框按 audit 实际触页懒加载（非整盘）；`mmap` 写 → `msync` → 重读一致 |
@@ -648,8 +686,14 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 | **0.2.4** | RavenFS 2.0「再征服」只读挂载：superblock / 根 inode / `lookup` / `read` | 0.2.3 | 能列根目录、读文件；`st_ino = idx+1` |
 | **0.2.5** | RavenFS 2.0 完全体：write/truncate/punch/fsync + D-5/D-6/D-16 对照 | 0.2.4 | 卸载重挂读回一致；fsck-lite 过；契约四项过 |
 | **0.2.6** | swap 硬化：swapfile over RavenFS（extent 预解析、零分配、pin、无递归） | 0.2.3 + 0.2.5 | §10.9 二刀全过（含多 extent、无递归） |
-| **0.2.7** | 多样性：`/dev` 字符/块设备 + `/proc` 计数器 + `getdents64` / `.`/`..` | 0.2.0 | `/dev/*` 语义正确；`/proc/meminfo` 与 kshell 同源；契约矩阵「/dev、/proc 列」全绿 |
+| **0.2.7** | 多样性：`/dev` 字符/块设备 + `/proc` 计数器 | 0.2.0 | `/dev/*` 语义正确；`/proc/meminfo` 与 kshell 同源；契约矩阵「/dev、/proc 列」全绿 |
 
+> **为什么 0.2.0 就要 tmpfs 完全体 + 全局 dcache（2026-12-13 目标修正）**：RavenFS 按「完全体」
+> 验收，tmpfs 若只做 VFS 方便的子集，契约矩阵就成了「RavenFS 单证人」，直接违反 §4 规则 3。
+> 而 `rename/unlink/link` 是 dcache 失效语义的试金石：先做「最简单的后端 + 最难的命名空间
+> 操作」，能把「缓存与后端真相如何同步」在零块 I/O、零 extent 的条件下彻底谈清楚；晚做只会
+> 让 dst 分支长进每个调用点。代价是 0.2.0 变大——这是**有意为之**，见 §1.3「不赶进度」。
+>
 > **为什么 tmpfs 紧跟 VFS 骨架、且先溶解 initramfs**：tmpfs 的第一个真实交付物就是
 > 把 initramfs 溶解成根、替掉运行期 `initramfs_lookup`；它同时是最便宜的后端，能把
 > VFS 每一行契约在没有块 I/O、没有 extent、没有锁竞争的情况下跑一遍。
@@ -722,6 +766,9 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 | R16 | bdev 写回与原盘 swap 同盘 alias / 锁序倒置 | 两个 kblk 窗口地址不重叠；`swap_area.lock / host.lock / 块层` 锁序先写进 `LockDiscipline.md` 再落代码 |
 | R17 | 移植 audit 时把 std 容器/libc 完整带进来，等于偷偷上 1.0 | 只许 audit-rt（极小 string/vector/sort/hash/printf + arena）与本文件 8 个 syscall；不链 libc/libc++ |
 | R18 | 0.2.2.5 的「建机制」被顺手做成「主动驱逐」，与 0.2.3 施压混跳 | 0.2.2.5 脏页只在 `msync/close` 回写、不启 kswapd；压力路径整体留 0.2.3 |
+| R19 | dcache 与后端真相脱钩：`rename/unlink` 后缓存未失效 → 读到陈旧对象 / 幽灵路径 | 失效与后端变更同事务；正项/负项迁移、跨目录 rename、`link` 后双路径解析各有专项测试；出现第二条查找路径即停 |
+| R20 | 为「先跑起来」把 `rename/link/dcache` 降级成 TODO | 0.2.0 验收清单硬性包含它们；缺一项不判绿；不许用切片表外挂「后续补」（§1.3 第 4 条） |
+| R21 | tmpfs「完全体」被做成缩水版（只实现 VFS 顺手的那几行） | 以 §4 矩阵反向要求：tmpfs 每个操作都要能被 RavenFS 对应项反证；缺格标「待观察」不许进契约 |
 
 ---
 
@@ -744,6 +791,10 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
   交互项与互斥项必须显式决策后再回归（见 §16 附录 A）。
 - **字段/算法稳定性预言外置**：独立的 `vfs_stability_ledger_draft.md` 记「哪些稳、哪些短命、
   到期谁复核」；性质是会过期的 draft，不是契约（见 §17 附录 B）。
+- **0.2.0 目标修正（2026-12-13）**：tmpfs 按**完全体**交付，`rename/unlink/rmdir/link/
+  symlink/readlink` 与**全局 dcache** 均为 0.2.0 必选，不后置、不降级为 TODO。
+- **协作纪律入文（2026-12-13）**：0.2 是长期硬仗，不赶进度；每个数据结构/算法先 draft 后
+  代码，允许单切片多轮交互，完成判据是「理顺 + 测试绿 + 冷却」而非时间（§1.3）。
 
 **仍待拍板**
 
@@ -757,7 +808,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 8. **swap 槽分配结构**：`slot_bitmap` + 连续段扫描（建议，够 0.2 用），还是
    类 RavenFS 的 free-runs 树（大 swapfile / 大量多页 chunk 再上）？
 9. **RavenFS 只读挂载的验收边界**：0.2.4 是否只要求「根目录 + 普通文件读」，
-   目录项/多级路径留到 0.2.7？
+   多级路径 / 符号链接 / `getdents64` 是否也在 0.2.4 一次验通（dcache 已在 0.2.0 落地）？
 10. **逻辑块大小出口**：`fstat.st_blksize`（建议，省一个 ioctl）还是实现
     `ioctl(BLKSSZGET)`？audit 引导门 F1（`world_base_lba × lba == 4096`）依赖它。
 11. **audit 移植的运行时形态**：保留 `std::string/vector/sort` 只补运行时，还是换成
@@ -769,6 +820,9 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
     粗粒度），还是别的粒度？`FAULTING / SWAP_IN / SWAPOUT` 的等待者都睡这里。
 15. **`chunk.flags` / 新 state 落地**：按 §10.4 草案改 `src/include/ummu/chunk.h` +
     `content_tree.h`（加 wait 字段），还是先在 draft 冻结一轮？
+16. **tmpfs「完全体」的边界**：本轮按 `mkdir/rmdir/unlink/rename/link/symlink/readlink/
+    getdents64/chdir/getcwd/truncate/mknod` 定义；`xattr` / `fallocate` / `statfs` /
+    `O_TMPFILE` 是否也算 0.2.0 必选？拍板前不自行扩大（§1.3 第 7 条）。
 
 ---
 
@@ -807,7 +861,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 
 | 层 | 内容 | 纪律 |
 |---|---|---|
-| **机制不变量** | 回收路径零分配、不持页锁跨 I/O、`pin_count>0` 不可回收、对象页状态转移合法、身份键全局唯一 | **永远必须绿**；改红即返工 |
+| **机制不变量** | 回收路径零分配、不持页锁跨 I/O、`pin_count>0` 不可回收、对象页状态转移合法、身份键全局唯一、**dcache 失效与后端真相一致 / rename 键迁移原子** | **永远必须绿**；改红即返工 |
 | **政策取舍** | 干净页丢弃 vs 换出、压力下先回收哪类页、`msync/close` 的回写时机、swap 槽粒度 | **可被新功能替代**；替代必须显式决策并记录 |
 
 **三类老功能**
