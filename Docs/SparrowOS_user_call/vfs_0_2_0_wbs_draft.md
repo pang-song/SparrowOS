@@ -82,7 +82,7 @@ M3 的 syscall 接线现在合法；`src/user/syscall.cpp` 只按
 | **M1** | VFS 对象骨架：view/mount/sb/inode/dentry/hash | 宿主单测（身份唯一、引用计数、mount/umount 摘链）全绿；构建绿；TCG KSHELL 无回归 | M0 |
 | **M2** | tmpfs 最小闭环 + `tmpfs_test` + SPDB runner（**本轮执行终点，2026-12-13 已判绿**） | 私有 view 显式 `mount / 1024 256` 后建文件、写、读回一致；`leakcheck` 全 0；`basic.tmt` SPDB 全绿；构建/TCG 绿 | M1 |
 | **M3** | 生产面（0.2.0.1）：fd 红黑树、`process->view`、`kshell_view` 自动挂载根、`uexec` 按引用传 view、`openat/read/write/close/lseek/fstat` 接线 + 用户 smoke（**2026-12-14 已判绿**） | 程序 A 在 `/u.txt` 写 `hello` 并读回（`UVFS_OK`），程序 B 另起进程读回同一文件（`UVFS_PERSIST_OK`）；`tmpfs_test basic.tmt` 仍全绿；旧 `uhello/uwrite*` 回归；构建/TCG 绿 | M2（已判绿） |
-| **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效 | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
+| **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效（**2026-12-14 已判绿**） | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
 | **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd` | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
 | **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
 | **M7** | 回收与验收：dcache prune、泄漏、全矩阵 | 全 `.tmt` 回归绿 + SCRIPT smoke 绿 + 契约矩阵 tmpfs 列逐行填表 + `leakcheck` 全 0 + 文档收尾 | M6（顺序待重排） |
@@ -494,3 +494,51 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 - `console_ring_0_1*` 脚本的「环字节统计」退役；只保留 `RESULT=OK failed=0`。
   用户输出改由 `[uexec] stdout:` / `[uexec] stderr:` dump 呈现。
 - `TMPFS_TEST_FD_INFO` 的第 2 列由 handle 改为 `f_count`（无 handle 层）。
+
+---
+
+## 15. M4 命名空间收口记录（2026-12-14）
+
+**判绿证据（全部实跑）**
+
+| 门禁 | 结果 |
+|---|---|
+| `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299（见下方说明） |
+| `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=671 |
+| `scripts/build_image.sh` | EXIT=0 |
+| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| SPDB `namespace.tmt` | `RESULT=PASS passed=69 failed=0`（M4-1/2/4 段） |
+| SPDB `rename.tmt` | `RESULT=PASS passed=102 failed=0`（6 类 rename） |
+| SPDB `basic.tmt` | `RESULT=PASS passed=23 failed=0`（回归） |
+
+**提交链**
+
+| WP | 提交 | 内容 |
+|---|---|---|
+| M4-1 | `dc42d4e4` | rmdir 挂载点 `-EBUSY`（父侧 `d_mount_count`）；`namespace.tmt` 建/删段 |
+| M4-2 | `95eafe92` | unlink 用例：打开-删-关闭时序、orphan、负项失效、同名重建（实现未改） |
+| M4-3 | `fc08b771` | `vfs_rename` + dcache `d_move` + tmpfs 目录三段式（`prepare/commit/discard/rename_take`）；`rename.tmt` |
+| M4-4 | `be60a442` | `vfs_link` / `tmpfs_link`；`link` 命令；`namespace.tmt` M4-4 段 |
+
+**代码面**
+
+- 命名空间：`mkdir/rmdir/unlink/rename/link` 的 VFS 语义层与 tmpfs 后端闭环；
+  `rename` 支持同目录原位改键、跨目录迁移、替换、`RENAME_NOREPLACE`、
+  目录后代检查、`EXDEV`、挂载点 `EBUSY`；`RENAME_EXCHANGE` → `-EOPNOTSUPP`。
+- dcache：`d_move` 是后端 rename 成功后唯一的缓存迁移点；名字副本在调用后端前
+  分配，失败路径 dentry 不变。
+- 测试命令：`tmpfs_test` 已具备 `mkdir/rmdir/unlink/rename/link/truncate` 等
+  命名空间子命令。
+
+**口径与遗留**
+
+1. **M4 只做内核 API + `tmpfs_test`**：`mkdir/rmdir/unlink/rename/link` 的
+   syscall 接线尚未做，等 M5/M6 语义稳定后按 0.2.0.1 的同一套影子策略追加。
+2. **`.tmt` 仍由 SPDB runner（`Tools/kshell-ci/tmpfs_test_spdb.py`）驱动**：
+   SCRIPT 前端当前只有 `tmpfs_smoke.txt` 极简顺序 smoke，不含 `expect_*` 断言。
+   是否把 `.tmt` 收编进 SCRIPT 前端（in-guest runner 或前端期望指令）待设计方拍板。
+3. **`vfs_host` 299 与 §12 的 300**：D-4 删除了 `file.f_handle` 那一条宿主断言，
+   `fail=0`；§12 记录的是删除前的数值，不回改历史，以本节 299 为准。
+4. **`.` / `..` 名字的错误码按父路径先解析**：根/目录下的名字 → `-EINVAL`；
+   普通文件下的 `.` → `-ENOTDIR`（与 `unlink/rename` 同口径，`namespace.tmt`
+   两种情况都覆盖）。
