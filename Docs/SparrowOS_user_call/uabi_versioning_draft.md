@@ -207,13 +207,13 @@ rsp 16 对齐；[rsp] = argc；argv[] + NULL；envp[] + NULL；auxv[] 以 {AT_NU
 | `mknod` | 133 | BLOCK | 设备节点 |
 | `fallocate` | 285 | BLOCK | 预分配 / 打洞 |
 | `statfs` | 137 | SHADOW | 只读汇总 |
-| `openat + O_TMPFILE` | 257（复用） | 与 `openat` 同 class（待拍板） | 匿名 inode；class 冲突见 `vfs_0_2_draft.md` §14 |
 | `fsync` | 74 | BLOCK | 真落盘，可睡眠 |
 | `msync` | 26 | BLOCK | file-backed `mmap` 回写 |
 | file-backed `mmap` | 9（复用） | SHADOW | `MAP_SHARED/MAP_PRIVATE`，`MAP_ANONYMOUS` 保持不变 |
 
 > `write` 的 class 已经是 SHADOW；`fsync/msync` 会等块 I/O，必须走 BLOCK（可睡眠），
-> 不能塞进 SHADOW 的影子栈。xattr 整族不在 0.2（`-ENOSYS`，不占编号）。
+> 不能塞进 SHADOW 的影子栈。xattr 整族不在 0.2（`-ENOSYS`）；`O_TMPFILE` 拍板不做
+> （`openat` 带该标志返回 `-EOPNOTSUPP`）。二者都不占编号。
 
 ### 5.3 子系统范围
 
@@ -414,7 +414,7 @@ rsp 16 对齐；[rsp] = argc；argv[] + NULL；envp[] + NULL；auxv[] 以 {AT_NU
 | `thread_spawn` / `futex_wait` / `futex_wake` | 0.1 |
 | `openat` / `read` / `close` / `lseek` / `fstat` / `getdents64` / `fsync` | 0.2 |
 | `mkdir` / `rmdir` / `unlink` / `rename` / `link` / `symlink` / `readlink` / `chdir` / `getcwd` / `truncate` / `mknod` | 0.2 |
-| `fallocate` / `statfs` / `O_TMPFILE`（复用 `openat`） | 0.2 |
+| `fallocate` / `statfs` | 0.2 |
 | file-backed `mmap` / `msync` | 0.2 |
 | `clone` / `execve` / `process_spawn` / `wait4` / `pipe2` | 0.4 |
 | `socket` / `bind` / `connect` / `sendto` / `recvfrom` / `poll` | 0.5（若拍板） |
