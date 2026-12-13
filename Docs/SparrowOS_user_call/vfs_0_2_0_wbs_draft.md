@@ -1,0 +1,343 @@
+# 0.2.0 VFS + tmpfs 完全体 — WBS 与里程碑草案
+
+> 草案 — 2026-12-13。**给设计方审核用，不是契约。**
+> 目标文档（本文不改它们，只引用）：
+> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md`（切片、契约矩阵、验收口径）
+> - `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（形状、功能矩阵、施工顺序 §8）
+> - `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`（测试夹具、SPDB 驱动）
+> - `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`（稳定性台账）
+>
+> 本文只回答一件事：**把 0.2.0 拆成可派给子代理、可逐跳判绿的工作包，并规定怎么指挥。**
+
+---
+
+## 0. 现状核查（2026-12-13，动手前的事实）
+
+不是设计推断，是仓库里的实际状态：
+
+| 事实 | 证据 | 对 WBS 的影响 |
+|---|---|---|
+| VFS 代码为零 | `src/vfs/` 不存在；`src/include/` 无 vfs 头 | 0.2.0 是**新建子系统**，不是改造 |
+| UABI 无 `struct stat` / `statfs` / `linux_dirent64` | `grep -rn "struct stat" src/include` 无命中 | 必须先冻结 ABI（步 0） |
+| fd 1/2 不是 `file_t` | `src/user/syscall.cpp:1156+` 的 `do_write` 直接按 `fd-1` 取 `process::out[]` | 泛化是**行为迁移**，会碰 0.1 回归 |
+| `process` 无 `fds` / `cwd` / `view` | `src/include/Scheduler/process.h:45+` | 生产 fd 表要新增字段并接 teardown |
+| 可睡眠锁已有 | `src/include/Scheduler/sleep_sync.h`（`kmutex` / `krwlock` / `ksemaphore`） | `s_vfs_lock` / `i_rwsem` 不需要新造锁 |
+| 自旋锁 + guard 齐全 | `src/include/util/lock.h` | dcache/inode_hash/d_lock/i_lock 直接复用 |
+| 侵入链 / 树 / XArray 已有 | `src/include/lib/Ktemplats.h`、`src/include/lib/xarray.h` | 目录树、dcache 桶、页索引不重新发明 |
+| inode-as-host 的宿主基类已定 | `src/include/ummu/host.h`（`content_host_t` 必须在偏移 0，`content_tree` 由宿主内联） | `inode_t` 布局从第一天就按这个约束写 |
+| 页索引接口够用 | `src/include/ummu/page_index.h`（`find/insert/erase/has_conflict/for_each_range`） | `truncate`/`fallocate` 打洞有承载 |
+| kshell 命令注册表成体系 | `src/include/shell/kshell_v2.h` + 各 `register_*_kshell_v2_commands()` | `tmpfs_test` 走同一注册协议 |
+| SPDB / SCRIPT 两条 CI 面都在 | `Tools/spdb/`、`Tools/kshell-ci/run-script.sh` | 数据依赖测试用 SPDB；smoke 用 SCRIPT |
+| 宿主单测面可用 | `src/tests/Makefile` + 单文件 g++（如 `xarray_test.cpp` 的 ASAN 判据） | 纯逻辑可以先在宿主证伪，省 TCG 回合 |
+| 基线构建可用 | `build-gcc/kernel.elf`、`out/human/{init.elf,initramfs.img,PlayOSloader.efi}`（12 月 13 日 12:55/12:56） | 起跑点干净，可立刻建门禁 |
+
+结论：**0.2.0 的工作量集中在「新建 + 迁移」两件事**，不是补丁。
+WBS 必须先把 ABI 与对象骨架冻结，再让 tmpfs 和测试夹具并行，最后才接 syscall 面。
+
+---
+
+## 0.5 设计方拍板（2026-12-13）
+
+| # | 拍板结果 | 对本文的改动 |
+|---|---|---|
+| D1 | 目录布局：`src/vfs/`（core）、**`src/fs/tmpfs/`**（不是 `src/vfs/tmpfs/`）、`src/vfs/test/`（`tmpfs_test`）；头文件 `src/include/vfs/` + **`src/include/fs/tmpfs/`**；后续 RavenFS 走 `src/fs/ravenfs/` + `src/include/fs/ravenfs/` | 全文路径已替换；M2/M6 的 tmpfs 后端文件全部落 `src/fs/tmpfs/` |
+| D2 | 子代理只写代码、跑验收；PM review 后统一 commit | 不变（§4.2 第 6 条） |
+| D3 | 最小用户 smoke **不在 0.2.0.0**；最早 0.2.0.1 | M3-3 的用户态验证移出 0.2.0.0 |
+| D4 | SPDB 门禁：M2/M4/M5/M6/M7 必跑；M0/M1/M3 用构建+宿主单测+TCG | 不变 |
+| D5 | `s_vfs_lock`/`i_rwsem` 用 `krwlock`；其余现有自旋锁 | M0-1 按此登记 |
+| D6 | 宿主单测只测纯逻辑，分配器用 fake | 不变 |
+| D7 | **syscall 面（接线 + 用户 smoke）不在 0.2.0.0**；0.2.0.0 不接新 syscall | **M3 整包推迟到 0.2.0.1** |
+
+### 本轮执行边界（重要）
+
+**本轮只推 M0 → M1 → M2，M2 判绿后暂停**，由设计方与 PM 一起重新规划 M3
+（含 0.2.0.0 剩余 tmpfs 完全体 M4–M7 与 0.2.0.1 syscall 面的先后顺序）。
+
+- 0.2.0.0 的「内核层」目标不因暂停而缩水：M4–M7 仍然是 0.2.0.0 的 tmpfs 完全体内容，
+  只是**排序待定**；
+- 暂停点之前不写任何 syscall 接线、不碰 `src/user/syscall.cpp` 的调用分派；
+- `tmpfs_test` 是本轮唯一验收面，所有工作包都必须能被它或宿主单测判绿。
+
+---
+
+## 1. 里程碑（M0–M7，对齐结构草案 §8 的 0–7 步）
+
+| 里程碑 | 主题 | 判绿（全部满足才算过） | 依赖 |
+|---|---|---|---|
+| **M0** | 地基：ABI + 锁档案 + 模块骨架 + 咬合复核 | `struct stat/statfs/linux_dirent64` 布局 `static_assert` 过；锁档案登记 VFS 锁族；`Vfs_module` 进构建；`scripts/build_image.sh` 绿；TCG `RESULT=KSHELL` 且 `REASON=MATCH` | — |
+| **M1** | VFS 对象骨架：view/mount/sb/inode/dentry/hash | 宿主单测（身份唯一、引用计数、mount/umount 摘链）全绿；构建绿；TCG KSHELL 无回归 | M0 |
+| **M2** | tmpfs 最小闭环 + `tmpfs_test` + SPDB runner（**本轮执行终点**） | 私有 view 显式 `mount / 1024 256` 后建文件、写、读回一致；`leakcheck` 全 0；`basic.tmt` SPDB 全绿；构建/TCG 绿 | M1 |
+| **M3** | 生产面：fd→handle→file、`process->fds`、`process->view`、console 泛化、读写 syscall — **推迟到 0.2.0.1，M2 后重新规划** | 0.2.0.1 重排时确定；M2 之前不做 | M2 |
+| **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效 | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
+| **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd` | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
+| **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
+| **M7** | 回收与验收：dcache prune、泄漏、全矩阵 | 全 `.tmt` 回归绿 + SCRIPT smoke 绿 + 契约矩阵 tmpfs 列逐行填表 + `leakcheck` 全 0 + 文档收尾 | M6（顺序待重排） |
+
+**0.2.0 判绿 = M7 过**；M7 的判据直接抄主文档 §11 的 0.2.0 行，不另立标准。
+M3 推迟后，M4–M7 不再以 M3 为硬前置（它们只走内核 API + `tmpfs_test`），
+但**顺序与是否先补完全体再上 syscall**，等 M2 判绿后一并重排。
+
+---
+
+## 2. WBS 工作包
+
+字段说明：
+- **规模**：S（一次交互内）/ M（一到两轮交互）/ L（需要拆成多个子包或多次 review）。
+- **文件范围**：子代理的**允许改动清单**；越界即返工。
+- **接口冻结**：本包开始前必须由 PM 冻结并写进头文件的签名/字段；子代理不得自创。
+- **验收**：必须实际跑的命令/判据，不是「看起来对」。
+
+### M0 地基
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M0-1 | VFS 锁族登记 | 把 `s_vfs_lock` / `vfs_view->lock` / `dcache->lock` / `inode_hash->lock` / `d_lock` / `i_lock` / `host.lock` / `i_rwsem` / `f_lock` / `cwd_lock` / `fd_table->lock` / handle 桶锁写进总表：类型、保护对象、能否睡眠、锁序位置 | `Docs/LockDiscipline.md` | 表格条目与结构草案 §6.2 一一对应；锁序图与总表不矛盾 | S |
+| M0-2 | UABI 冻结（步 0） | `struct stat` / `statfs` / `linux_dirent64`、`S_IF*`、`AT_*`、`RENAME_*`、`O_*` 补齐、errno 复用清单；只追加不改既有调用号 | `src/include/abi/usercall_abi.h`、`src/tests/abi_layout_test.cpp`（新） | 宿主单测 `static_assert` 全部过；构建绿 | M |
+| M0-3 | 模块骨架 | `Vfs_module` OBJECT 库、`add_subdirectory`、头文件根、空实现通过链接；`tmpfs_test` 的注册函数骨架（只注册空命令，不实现） | `src/vfs/CMakeLists.txt`、`CMakeLists.txt`、`src/include/vfs/*.h`、`src/vfs/*.cpp` | `scripts/build_image.sh` 绿；`help` 能看到 `tmpfs_test`；TCG KSHELL | S |
+| M0-4 | 咬合复核（设计门，无代码） | 用 `trimmed_ravenfs_driver.hpp` 语义把主文档 §4 矩阵逐行过一遍，标出「只有 tmpfs 能实现」的格子；有冲突就回到结构草案补字段/标待观察 | `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（§4.3 追加结论） | 矩阵无待观察格；设计方签字 | S |
+
+**M0 门禁**：`scripts/build_image.sh` + TCG `--stop-on '##KSH_READY##'`，结果必须 `RESULT=KSHELL` 且 `REASON=MATCH`（`REASON=TIMEOUT` 按未到运行时处理）。
+
+### M1 对象骨架
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M1-1 | 对象与分配器 | `superblock_t` / `inode_t`（`content_host_t` 偏移 0 + 内联 `content_tree`）/ `dentry_t` / `file_t` 的构造、析构、引用计数、kpoolmemmgr 分配包装 | `src/include/vfs/*.h`、`src/vfs/object.cpp` | 宿主单测：构造/析构/refcount 不泄漏；`offsetof(inode_t, host)==0` 静态断言 | M |
+| M1-2 | 全局 hash（Q11） | `dcache_t` / `inode_hash_t` 全局单例；桶数组 + 链；键含 sb；`s_dentries` / `s_inodes` 拥有链；LRU 骨架；计数 | `src/include/vfs/dcache.h`、`inode_hash.h`、`src/vfs/dcache.cpp`、`inode_hash.cpp` | 宿主单测：同键同对象；插入/查找/摘除/遍历；umount 能按拥有链清空 | L |
+| M1-3 | view / mount / path | `vfs_view_t` / `vfsmount_t` / `path_t`；`vfs_view_create/put`、`vfs_mount_tmpfs`、`vfs_umount`；无 view → `-ENOENT` 的入口守卫 | `src/include/vfs/view.h`、`mount.h`、`src/vfs/view.cpp`、`mount.cpp` | 宿主单测：创建 view → 挂空 sb → 卸 → 引用归零；重复卸 `-EINVAL` | M |
+| M1-4 | 宿主单测骨架 | 一个 `src/tests/vfs_host_test.cpp` + Makefile 目标；fake 分配器（不依赖真实物理页） | `src/tests/vfs_host_test.cpp`、`src/tests/Makefile` | ASAN+UBSAN 通过；`##VFS_UNIT_PASS##` 标记 | M |
+
+**M1 门禁**：宿主单测全绿 + `build_image.sh` 绿 + TCG KSHELL（本跳没有用户可见路径，TCG 只证不回归）。
+
+**风险止损**：M1-1 若 `inode_t` 与 `host_as_pure_mem` 的既有 cast 点冲突 → 停，先做 §9-R3 的 cast 审计，不把冲突带进 M2。
+
+### M2 tmpfs 最小闭环 + 测试夹具
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M2-1 | tmpfs sb + inode 容器 | `tmpfs_sb_info_t`（显式 `max_pages/max_inodes`）、`tmpfs_inode_t` union、`tmpfs_dir_t`/`tmpfs_dirent_t`（`by_name` + `by_off`，`.`/`..` 固定 cookie） | `src/include/fs/tmpfs/*.h`、`src/fs/tmpfs/super.cpp`、`dir.cpp` | 宿主单测：插入/删除/改名/按偏移遍历；`d_off` 单调不复用 | L |
+| M2-2 | tmpfs 文件面 | `lookup` / `create` / `read` / `write` / `lseek`（f_pos 由上层）/ `fstat` / `truncate(0)`；页树 `find/insert/erase`，洞读零 | `src/fs/tmpfs/file.cpp`、`inode.cpp`、`page.cpp` | 宿主单测：写-读一致、跨页、洞读零、超 `max_pages` → `-ENOSPC` | L |
+| M2-3 | dcache 接入路径解析 | `lookup` 填充正/负项、引用计数、父链；未命中回后端再 double-check | `src/vfs/dcache.cpp`、`src/vfs/path.cpp` | 宿主单测：命中/未命中/负项失效；两次 lookup 返回同一 dentry | M |
+| M2-4 | `tmpfs_test` 骨架 | 静态 POD ctx、私有 view、`file_t*[256]`、命令解析、`TMPFS_TEST_*` marker、`mount/reset/status/fds/help/leakcheck` | `src/vfs/test/tmpfs_test.cpp`、`src/vfs/test/tmpfs_test_cmds.cpp` | `help` 列出全部命令；未挂根返回 `no-root`；构建/TCG | M |
+| M2-5 | `tmpfs_test` 文件命令子集 | `mkdir` / `open` / `close` / `read` / `readhex` / `write` / `writehex` / `lseek` / `fstat` / `truncate` / `unlink` | 同上 | 串口手测：open→write→lseek→readhex 回读一致；`reset` 后 `fds` 空、`leakcheck` 全 0 | M |
+| M2-6 | SPDB runner + `.tmt` | `Tools/kshell-ci/tmpfs_test_spdb.py`：解析 marker、`$fd` 替换、`expect_*`、退出码 6/7 中止；`tests/tmpfs/0.2.0/basic.tmt`；SCRIPT 最小 smoke 脚本 + initramfs 打包条目 | `Tools/kshell-ci/tmpfs_test_spdb.py`（新）、`tests/tmpfs/0.2.0/*.tmt`（新）、`scripts/kshell/tmpfs_smoke.txt`（新）、`configs/initramfs_config.json` | `basic.tmt` 在 TCG 上全绿；`run-script.sh --script /scripts/tmpfs_smoke.txt` 返回 0 | M |
+
+**M2 门禁**：`basic.tmt` 全绿 + `leakcheck` 全 0 + 构建/TCG 绿。
+这是 0.2.0 第一个「用户看得见」的里程碑：私有 view 里能建目录、写文件、读回、卸干净。
+
+### M3 生产面 fd / console / syscall（0.2.0.1，M2 后重排）
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M3-1 | handle + file + 生产 fd 表 | 全局 `handle_table_t`（handle 永不复用）、`fd_table_t`（fd→handle）、`process::fds` 初始化/回收、进程退出遍历关闭 | `src/include/vfs/handle.h`、`fd_table.h`、`src/vfs/handle.cpp`、`src/include/Scheduler/process.h`、`src/scheduler/process_teardown.cpp` | 宿主单测：fd 复用不复用 handle；退出后 file 引用归零 | L |
+| M3-2 | console 泛化（Q3） | fd 1/2 → 标准 `file_t` + 内置 `S_IFCHR` inode（rdev 5:1）；`file_ops.write` 接 `out_ring`；`f_private` 归 process；禁止 `f_inode==nullptr` | `src/vfs/console.cpp`、`src/user/syscall.cpp`（`do_write`）、`src/include/Scheduler/process.h` | `uhello` / `uwrite` 回归绿；写入内容与 0.1 逐字节一致 | L |
+| M3-3 | syscall 入口（读写面） | `openat/read/write/close/lseek/fstat` 接线；`copy_from_user` / `EFAULT`；class 表登记；未知 nr 仍 `-ENOSYS` | `src/user/syscall.cpp`、`src/include/abi/usercall_abi.h` | 编译 + 旧回归；按 D3 决定是否加最小用户 smoke | L |
+| M3-4 | `process->view` | 新进程持 view 引用；`uexec` 传递（可选项）；无 view → `-ENOENT`；reap 时 `vfs_view_put` | `src/include/Scheduler/process.h`、`src/user/uexec.cpp`、`src/scheduler/process_teardown.cpp` | 宿主/内核单测：进程退出后 view 计数归零；无 view 进程 open → `-ENOENT` | M |
+| M3-5 | fd 1/2 回归专项 | `uhello`/`uwrite` 跑一遍；`do_write` 的 short write / 环满阻塞语义不变 | 无代码或仅测试脚本 | TCG 用户态回归绿 | S |
+
+**M3 门禁**：旧用户态回归绿 + 构建/TCG 绿；syscall 面按 D3 的拍板决定验证深度。
+
+### M4 命名空间
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M4-1 | `mkdir` / `rmdir` | 父目录校验、分配 DIR inode、条目插入、`i_nlink` 维护、空目录检查、挂载点 `-EBUSY` | `src/fs/tmpfs/dir.cpp`、`src/vfs/namespace.cpp` | `namespace.tmt`：建/删；非空 `-ENOTEMPTY`；挂载点上 `-EBUSY` | M |
+| M4-2 | `unlink` | 非目录检查、条目删除、`i_nlink--`、orphan 标记、dcache 失效 | 同上 | 打开-删-关闭后 inode 才销毁；负项生成 | M |
+| M4-3 | `rename` | 同目录改名（原位键）、跨目录迁移、替换目标、`RENAME_NOREPLACE`、后代检查、`EXDEV`、dcache 迁移 | `src/vfs/namespace.cpp`、`src/vfs/dcache.cpp` | `rename.tmt`：6 类用例全绿；`RENAME_EXCHANGE` → `-EOPNOTSUPP` | L |
+| M4-4 | `link` + 命令补齐 | 非目录检查、`i_nlink++`、`EMLINK`；`tmpfs_test` 补 `rename/link/rmdir` | `src/vfs/namespace.cpp`、`src/vfs/test/tmpfs_test_cmds.cpp` | `namespace.tmt` 全绿 | M |
+
+**M4 门禁**：`namespace.tmt` 全绿（含负向），构建/TCG 绿。
+
+### M5 路径语义
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M5-1 | `symlink` / `readlink` / 解析 | 目标存页树（Q9）、绝对/相对目标、`MAXSYMLINKS` 环检测、`O_NOFOLLOW`、尾斜杠 | `src/fs/tmpfs/symlink.cpp`、`src/vfs/path.cpp` | `path.tmt`：环 → `-ELOOP`；`O_NOFOLLOW` → `-ELOOP`；目标字节完全一致 | L |
+| M5-2 | `getdents64` | `.`/`..`、`by_off` 遍历、cookie 单调、分块与续读、用户缓冲校验 | `src/fs/tmpfs/dir.cpp`、`src/vfs/readdir.cpp` | `getdents.tmt`：读一半删/建再续读不错位 | M |
+| M5-3 | `chdir` / `getcwd` | cwd 持 (mount, dentry)、`..` 跨挂载、被重命名目录的 getcwd | `src/vfs/path.cpp`、`src/include/Scheduler/process.h` | `cwd.tmt`：重命名 cwd 后 getcwd 正确；跨挂载 `..` 停在挂载点 | M |
+
+**M5 门禁**：`path.tmt` + `getdents.tmt` + `cwd.tmt` 全绿。
+
+### M6 数据面与限额
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M6-1 | `truncate` / `fallocate` | 缩短释放页、页内 `[new_size, page_end)` 清零（I9）、增长留洞、`FALLOC_FL_KEEP_SIZE/ZERO_RANGE/PUNCH_HOLE` | `src/fs/tmpfs/page.cpp`、`src/fs/tmpfs/file.cpp` | `data.tmt`：稀疏读零、打洞后读零、截短再增长不暴露旧数据 | L |
+| M6-2 | `statfs` + 限额 | 计数器与 sb 对账、`max_pages/max_inodes` 边界、`ENOSPC`、`f_bfree/f_ffree` | `src/fs/tmpfs/super.cpp` | `statfs` 与 `nr_*` 一致；写满 `max_pages` → `-ENOSPC`；删后计数回落 | M |
+| M6-3 | `mknod` 空桩 + `fsync` + 错误面 | `mknod` 建 inode（stat/rdev 可见，open `-ENODEV`）；`fsync` 返回 0；`ioctl` `-ENOTTY`；`xattr/O_TMPFILE/O_DIRECT` 显式错误 | `src/vfs/namespace.cpp`、`src/vfs/file.cpp` | `mknod/fsync` 用例绿；错误码与 §5.1 一致 | M |
+| M6-4 | 错误矩阵回归 | 负向用例逐条：`EEXIST/ENOTDIR/EISDIR/ENOTEMPTY/ELOOP/ENOSPC/EMFILE/EBADF/EINVAL` | `tests/tmpfs/0.2.0/errors.tmt` | 全绿；预期错误 `TMPFS_TEST_ERR <errno>` + runner 退出 0 | M |
+
+### M7 回收与验收
+
+| # | 工作包 | 内容 | 文件范围 | 验收 | 规模 |
+|---|---|---|---|---|---|
+| M7-1 | dcache 回收 | `dcache_prune_unused` / `prune_all`、LRU、计数上限、`d_mount_count` 保护；`tmpfs_test prune` | `src/vfs/dcache.cpp`、`src/vfs/test/tmpfs_test_cmds.cpp` | prune 前后 `getdents/stat/open` 结果完全一致（证明 dcache 只是缓存） | M |
+| M7-2 | 泄漏与计数 | churn（反复建/删/改名）+ 强制 umount；断言 sb/dentry/inode/file/chunk 全归零 | `src/vfs/test/tmpfs_test_cmds.cpp`、`tests/tmpfs/0.2.0/churn.tmt` | `leakcheck` 全 0；`status` 未初始化 | M |
+| M7-3 | 全矩阵 + 文档收尾 | 跑全部 `.tmt` + SCRIPT smoke；契约矩阵 tmpfs 列逐行填结果；结构草案/台账同步；`vfs_0_2_draft` 的 0.2.0 行改「已过」 | `Docs/SparrowOS_user_call/*`、`Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md` | 文档与实测一致；没有「未验证却标绿」的行 | M |
+| M7-4 | 验收证据归档 | TCG/SPDB 输出、`RESULT/REASON`、`.tmt` 结果摘要入 `../real_mechain_test/`（机器事实与日志路径不进 kernel 仓） | `../real_mechain_test/docs/` | 报告可复现；kernel 仓只留机制结论 | S |
+
+---
+
+## 3. 并行计划（子代理批次）
+
+原则：**接口先冻结，再并行；文件范围重叠就不并行。**
+
+| 批次 | 并行工作包 | 串行前置 | 说明 |
+|---|---|---|---|
+| B1 | M0-1（锁档案） ∥ M0-2（UABI） ∥ M0-4（咬合复核） | — | 三者文件不重叠；M0-4 是设计动作，可与代码并行 |
+| B2 | M0-3 → M1-1 | B1 | 模块骨架与对象定义串行，避免头文件打架 |
+| B3 | M1-2 ∥ M1-3 | M1-1 | hash 与 view/mount 文件分离；接口由 M1-1 冻结 |
+| B4 | M1-4 → M2-1 | B3 | 单测先立，再开发后端 |
+| B5 | M2-2 → M2-3；M2-4 ∥ M2-6 | M2-1 | `tmpfs_test` 骨架与 Python runner 可并行（marker 协议已冻结） |
+| B6 | M2-5 | B5 | **本轮终点**：M2-5 判绿后暂停 |
+| — | **暂停，重新规划 M3 / 0.2.0.1 与 M4–M7 的顺序** | B6 | 0.2.0.0 不接新 syscall，见 §0.5 |
+| B7 | M3-*（0.2.0.1） | 重排后 | console 泛化会碰 `do_write`，不能与 syscall 接线并行 |
+| B8 | M4-1 → M4-2 → M4-3 → M4-4 | 重排后 | 同一文件 `namespace.cpp`，必须串行 |
+| B9 | M5-1 → M5-2 → M5-3 | B8 | 路径解析同一文件，串行 |
+| B10 | M6-1 ∥ M6-2 | B9 | `page.cpp` 与 `super.cpp` 分离 |
+| B11 | M6-3 → M6-4 → M7-1 → M7-2 → M7-3 → M7-4 | B10 | 收尾必须串行，验收不能并行拼凑 |
+
+**最大并行度**：2 个实现子代理。再多就是文件冲突和 review 带宽耗尽，不是加速。
+
+---
+
+## 4. 子代理指挥协议（每个工作包一次）
+
+### 4.1 PM（我）在每个 WP 前做的事
+
+1. 冻结接口：把头文件里的签名、字段、错误码写死，并指明**不能改**的部分；
+2. 写 WP brief：编号、目标、允许文件清单、验收命令、已知陷阱（引用结构草案 §6/§7 条款）；
+3. 指定验证层级：宿主单测 / `tmpfs_test` / SPDB / TCG，四选一并说明理由；
+4. 不把「顺便重构」写进 brief。
+
+### 4.2 子代理的硬约束（写进每次 prompt）
+
+```
+1. 只改 allowlist 里的文件；需要改别的文件 → 停下报告，不许顺手改。
+2. 不许新增/修改 ABI：调用号、class、errno、结构体布局一律以已冻结头文件为准。
+3. 不许新增锁：需要新锁 → 停下报告；锁序以 Docs/LockDiscipline.md 为准。
+4. 构建入口只有 scripts/build_image.sh；不许用 build/（clang++）。
+5. 必须实际运行验收命令，并把输出尾部贴回；没跑就说没跑，不许写「应该能过」。
+6. 不要 git commit / git add；提交由 PM 做。
+7. 不实现「以后可能用」的字段/分支；0.2.0 用不到的就不写。
+8. 每个失败/取巧点必须在报告里列出，不许隐藏。
+```
+
+### 4.3 子代理交付格式
+
+```
+WP: <编号>
+改动文件: <列表，含行数变化>
+接口实现: <对照 brief 的签名逐条说明>
+验收输出: <命令 + 关键输出尾部>
+偏离 brief: <无 / 具体项 + 理由>
+未决问题: <需要设计方或 PM 拍板的点；没有就写「无」>
+```
+
+### 4.4 PM 的 review 清单（每 WP）
+
+- [ ] 改动是否只在 allowlist 内
+- [ ] 是否偷偷加了字段/错误码/锁
+- [ ] 锁序是否与档案一致（尤其 `d_lock → dcache->lock` 不能反）
+- [ ] 「清零 ≠ 构造」：非平凡类型是否 `placement new` / 显式构造
+- [ ] 是否引入 `%xmm`/向量指令（FPU 纪律）
+- [ ] 错误码是否与 §5.1/§5.2 一致
+- [ ] 验收命令是否真的跑过、判据是否真的满足
+- [ ] commit 粒度：一个逻辑变更；message 写 what/why/ref + 设计方反馈
+
+---
+
+## 5. 每跳门禁（Definition of Done）
+
+任何 WP 的 commit 必须满足：
+
+1. **构建**：`scripts/build_image.sh` 零错误（g++ / `build-gcc/`）；
+2. **运行时**：能跑到 `RESULT=KSHELL` 且 `REASON=MATCH`；本跳确实跑不了 TCG → commit message 写明原因；
+3. **测试**：本 WP 的验收项全绿；负向用例也要跑；
+4. **文档**：形状/接口变化同步结构草案；锁变化同步 `LockDiscipline.md`；稳定性判断变化同步台账；
+5. **历史**：commit message 记录设计方反馈原文（若有否决/修正）与修正理由。
+
+里程碑门禁额外要求：
+
+- M0/M1：宿主单测 + 构建 + TCG；
+- M2–M7：对应的 `.tmt` 全绿 + `leakcheck` 全 0 + 构建 + TCG；
+- M7：再加 SCRIPT smoke + 契约矩阵填表 + 文档收尾。
+
+---
+
+## 6. 风险 → 工作包映射（沿用结构草案 §9）
+
+| 风险 | 落在哪个 WP | 止损动作 |
+|---|---|---|
+| R1 目录真相与 dcache 双份名字分叉 | M2-1 / M4-* | 所有命名空间变更只走 §7.3 事务；出现第二条改名路径即停 |
+| R2 `s_vfs_lock` 粗粒度 | M0-1 / M7-3 | 0.2.0 接受；0.2.4 前复核，数据说话再拆 |
+| R3 inode 当 `pure_mem_t` 的旧 cast | M1-1 / M3-4 | 0.2.0 不 publish inode 树；M1-1 前先做 cast 审计 |
+| R4 dcache 无界增长 | M7-1 | 计数上限 + prune；0.2.3 接 shrinker |
+| R5 锁内缺页/睡眠 | M2-2 / M6-1 | 先拷内核 staging；chunk pin 后放锁拷贝 |
+| R6 rename 替换打开文件 | M4-3 | 专项：打开-rename-覆盖-unlink-close |
+| R7 getdents cookie 错位 | M5-2 | 单调 `d_off` + 「读一半删/建再续读」 |
+| R8 无凭据导致权限矩阵不可验收 | M6-3 / M7-3 | 只存 uid/gid；矩阵标「0.2.0.x 补课前不验」，不假绿 |
+| R13 挂载点做成全局 dentry 标志 | M1-3 / M2-4 | mountpoint 只在 `view->mounts` 解析；两 view 同 dentry 不同挂载专项 |
+| R14 `tmpfs_test` 卸不干净 | M2-4 / M7-2 | 末尾强制 umount + `vfs_view_put`；计数归零断言 |
+| R15 `uexec` 传 view 提前释放 | M3-4 | process 持引用；线程组最后一个退出才放 |
+
+---
+
+## 7. 已拍板（2026-12-13）
+
+见 §0.5。这里只留**执行口径**，不再列问题：
+
+- 目录：`src/vfs/`（core）、`src/fs/tmpfs/`、`src/vfs/test/`；头文件
+  `src/include/vfs/`、`src/include/fs/tmpfs/`（后续 `src/fs/ravenfs/` + `src/include/fs/ravenfs/`）。
+- 提交权：PM。
+- 0.2.0.0 不接新 syscall；M3 整包推迟到 0.2.0.1。
+- 本轮止于 M2 判绿，随后暂停重排。
+- SPDB 门禁频率、锁类型、宿主单测范围按 §0.5 执行。
+
+---
+
+## 8. 追溯表：WBS → 功能矩阵（结构草案 §5.1）
+
+| 功能行 | 工作包 |
+|---|---|
+| `openat` | M2-2（后端）、M4-*（名字操作）；syscall 接线 → 0.2.0.1（M3-3） |
+| `read/write` | M2-2（页/洞）；console 泛化与 syscall → 0.2.0.1（M3-2/M3-3） |
+| `close` | 0.2.0.1（M3-1）；`tmpfs_test close` 在 M2-5 |
+| `lseek` | M2-2（f_pos 由上层）；syscall → 0.2.0.1 |
+| `fstat` | M2-2；syscall → 0.2.0.1 |
+| `mkdir/rmdir` | M4-1 |
+| `unlink` | M4-2 |
+| `rename` | M4-3 |
+| `link` | M4-4 |
+| `symlink/readlink` | M5-1 |
+| `getdents64` | M5-2 |
+| `chdir/getcwd` | M5-3 |
+| `truncate/fallocate` | M6-1 |
+| `statfs` | M6-2 |
+| `mknod`（空桩） | M6-3 |
+| `fsync` | M6-3 |
+| `mmap/msync` | 0.2.2，不在本 WBS |
+| `ftruncate/newfstatat/pread/pwrite` | 0.2.0.x，不在本 WBS |
+| dcache 回收 / 泄漏 | M7-1 / M7-2 |
+| view 隔离 | M1-3 / M2-4 / M7-2 |
+
+---
+
+## 9. 提交节奏（预计 commit 形态）
+
+- 每个 WP：1–3 个 commit（基础设施 / 功能 / 测试+文档）；
+- 里程碑收口：1 个「验收 + 文档同步」commit（不带新功能）；
+- M0-4、M7-3 这类纯设计/纯文档的 commit 允许不跑 TCG，但 message 必须写明；
+- 不把「重构 + 功能」塞进同一个 commit（宪法 §7.2）。
+
+---
+
+## 10. 参考
+
+- `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §11（切片与判绿）、§4（契约矩阵）
+- `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` §5（功能矩阵）、§6（不变量/锁）、
+  §7（关键算法）、§8（施工顺序）、§9（风险）
+- `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md` §5（命令）、§6（SPDB）、§10（验收）
+- `Docs/LockDiscipline.md`（锁分法与锁序唯一总表）
+- `Docs/CONSTITUTION.md` §1.3（构建）、§3.3（锁）、§7（史官纪律）
+- `Tools/spdb/README.md`、`Tools/kshell-ci/run-script.sh`
