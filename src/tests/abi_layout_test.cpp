@@ -1,0 +1,326 @@
+// abi_layout_test.cpp — VFS UABI（结构体布局 + 常量值）宿主验收
+//
+// 被测：../include/abi/usercall_abi.h —— 内核与用户空间之间唯一的 ABI 契约头。
+//   · 结构体字节布局按 Linux x86_64 锚定（struct stat / statfs / linux_dirent64）；
+//   · O_* / AT_* / S_IF* / DT_* / errno 取值；
+//   · syscall rax 编码（class + nr）往返。
+//
+// 头文件里已经有 static_assert 把同一组数字钉死在编译期；本文件在**运行时**
+// 再打印并复核一遍，理由有两个：
+//   1) 编译期断言失败只有一句 "static assertion failed"，看不出实际偏移是多少；
+//      这里的失败行会把实测值打出来，便于定位是哪台工具链/哪个字段漂移；
+//   2) 用户态 runtime 与内核共用这个头，宿主侧跑一遍是最便宜的三端同源检查。
+//
+// 只依赖 abi/usercall_abi.h + <cstdio> + <cstddef>：不链任何内核目标代码。
+#include "abi/usercall_abi.h"
+
+#include <cstddef>
+#include <cstdio>
+
+static int g_fail = 0;
+static int g_pass = 0;
+
+static void check(bool ok, const char* what)
+{
+    if (ok) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::printf("##ABI_LAYOUT_FAIL## %s\n", what);
+    }
+}
+
+// 数值项复核：通过时静默，失败时连实测值一起打出来。
+static void check_u64(uint64_t got, uint64_t want, const char* what)
+{
+    if (got == want) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::printf("##ABI_LAYOUT_FAIL## %s: got=%llu want=%llu\n", what,
+                    (unsigned long long)got, (unsigned long long)want);
+    }
+}
+
+static void check_i64(int64_t got, int64_t want, const char* what)
+{
+    if (got == want) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::printf("##ABI_LAYOUT_FAIL## %s: got=%lld want=%lld\n", what,
+                    (long long)got, (long long)want);
+    }
+}
+
+// ── 结构体布局 ──
+static void test_stat_layout()
+{
+    std::printf("sizeof(sparrow_timespec)        = %zu\n", sizeof(sparrow_timespec));
+    std::printf("sizeof(sparrow_stat)            = %zu\n", sizeof(sparrow_stat));
+    std::printf("  st_dev     %2zu  st_ino     %2zu  st_nlink  %2zu\n",
+                offsetof(sparrow_stat, st_dev), offsetof(sparrow_stat, st_ino),
+                offsetof(sparrow_stat, st_nlink));
+    std::printf("  st_mode    %2zu  st_uid     %2zu  st_gid    %2zu\n",
+                offsetof(sparrow_stat, st_mode), offsetof(sparrow_stat, st_uid),
+                offsetof(sparrow_stat, st_gid));
+    std::printf("  st_rdev    %2zu  st_size    %2zu  st_blksize %2zu\n",
+                offsetof(sparrow_stat, st_rdev), offsetof(sparrow_stat, st_size),
+                offsetof(sparrow_stat, st_blksize));
+    std::printf("  st_blocks  %2zu  st_atim    %2zu  st_mtim   %2zu  st_ctim %2zu\n",
+                offsetof(sparrow_stat, st_blocks), offsetof(sparrow_stat, st_atim),
+                offsetof(sparrow_stat, st_mtim), offsetof(sparrow_stat, st_ctim));
+
+    check_u64(sizeof(sparrow_timespec), 16, "sizeof(sparrow_timespec)");
+    check_u64(offsetof(sparrow_timespec, tv_sec), 0, "offsetof(timespec, tv_sec)");
+    check_u64(offsetof(sparrow_timespec, tv_nsec), 8, "offsetof(timespec, tv_nsec)");
+
+    check_u64(sizeof(sparrow_stat), 144, "sizeof(sparrow_stat)");
+    check_u64(offsetof(sparrow_stat, st_dev),     0,   "offsetof(stat, st_dev)");
+    check_u64(offsetof(sparrow_stat, st_ino),     8,   "offsetof(stat, st_ino)");
+    check_u64(offsetof(sparrow_stat, st_nlink),   16,  "offsetof(stat, st_nlink)");
+    check_u64(offsetof(sparrow_stat, st_mode),    24,  "offsetof(stat, st_mode)");
+    check_u64(offsetof(sparrow_stat, st_uid),     28,  "offsetof(stat, st_uid)");
+    check_u64(offsetof(sparrow_stat, st_gid),     32,  "offsetof(stat, st_gid)");
+    check_u64(offsetof(sparrow_stat, __pad0),     36,  "offsetof(stat, __pad0)");
+    check_u64(offsetof(sparrow_stat, st_rdev),    40,  "offsetof(stat, st_rdev)");
+    check_u64(offsetof(sparrow_stat, st_size),    48,  "offsetof(stat, st_size)");
+    check_u64(offsetof(sparrow_stat, st_blksize), 56,  "offsetof(stat, st_blksize)");
+    check_u64(offsetof(sparrow_stat, st_blocks),  64,  "offsetof(stat, st_blocks)");
+    check_u64(offsetof(sparrow_stat, st_atim),    72,  "offsetof(stat, st_atim)");
+    check_u64(offsetof(sparrow_stat, st_mtim),    88,  "offsetof(stat, st_mtim)");
+    check_u64(offsetof(sparrow_stat, st_ctim),    104, "offsetof(stat, st_ctim)");
+    check_u64(offsetof(sparrow_stat, __unused),   120, "offsetof(stat, __unused)");
+}
+
+static void test_statfs_layout()
+{
+    std::printf("sizeof(sparrow_statfs)          = %zu\n", sizeof(sparrow_statfs));
+    std::printf("  f_type   %2zu  f_bsize  %2zu  f_blocks %2zu  f_bfree  %2zu\n",
+                offsetof(sparrow_statfs, f_type), offsetof(sparrow_statfs, f_bsize),
+                offsetof(sparrow_statfs, f_blocks), offsetof(sparrow_statfs, f_bfree));
+    std::printf("  f_bavail %2zu  f_files  %2zu  f_ffree  %2zu  f_fsid   %2zu\n",
+                offsetof(sparrow_statfs, f_bavail), offsetof(sparrow_statfs, f_files),
+                offsetof(sparrow_statfs, f_ffree), offsetof(sparrow_statfs, f_fsid));
+    std::printf("  f_namelen %2zu f_frsize %2zu f_flags  %2zu  f_spare  %2zu\n",
+                offsetof(sparrow_statfs, f_namelen), offsetof(sparrow_statfs, f_frsize),
+                offsetof(sparrow_statfs, f_flags), offsetof(sparrow_statfs, f_spare));
+
+    check_u64(sizeof(sparrow_statfs), 120, "sizeof(sparrow_statfs)");
+    check_u64(offsetof(sparrow_statfs, f_type),    0,  "offsetof(statfs, f_type)");
+    check_u64(offsetof(sparrow_statfs, f_bsize),   8,  "offsetof(statfs, f_bsize)");
+    check_u64(offsetof(sparrow_statfs, f_blocks),  16, "offsetof(statfs, f_blocks)");
+    check_u64(offsetof(sparrow_statfs, f_bfree),   24, "offsetof(statfs, f_bfree)");
+    check_u64(offsetof(sparrow_statfs, f_bavail),  32, "offsetof(statfs, f_bavail)");
+    check_u64(offsetof(sparrow_statfs, f_files),   40, "offsetof(statfs, f_files)");
+    check_u64(offsetof(sparrow_statfs, f_ffree),   48, "offsetof(statfs, f_ffree)");
+    check_u64(offsetof(sparrow_statfs, f_fsid),    56, "offsetof(statfs, f_fsid)");
+    check_u64(offsetof(sparrow_statfs, f_namelen), 64, "offsetof(statfs, f_namelen)");
+    check_u64(offsetof(sparrow_statfs, f_frsize),  72, "offsetof(statfs, f_frsize)");
+    check_u64(offsetof(sparrow_statfs, f_flags),   80, "offsetof(statfs, f_flags)");
+    check_u64(offsetof(sparrow_statfs, f_spare),   88, "offsetof(statfs, f_spare)");
+    // f_fsid 是两个 int32，不是 int64
+    check_u64(sizeof(sparrow_statfs{}.f_fsid), 8, "sizeof(statfs.f_fsid)");
+    check_u64(sizeof(sparrow_statfs{}.f_fsid.val[0]), 4, "sizeof(statfs.f_fsid.val[0])");
+}
+
+static void test_dirent_layout()
+{
+    std::printf("sizeof(sparrow_linux_dirent64)  = %zu (d_name 偏移 %zu)\n",
+                sizeof(sparrow_linux_dirent64),
+                offsetof(sparrow_linux_dirent64, d_name));
+
+    check_u64(offsetof(sparrow_linux_dirent64, d_ino),    0,  "offsetof(dirent64, d_ino)");
+    check_u64(offsetof(sparrow_linux_dirent64, d_off),    8,  "offsetof(dirent64, d_off)");
+    check_u64(offsetof(sparrow_linux_dirent64, d_reclen), 16, "offsetof(dirent64, d_reclen)");
+    check_u64(offsetof(sparrow_linux_dirent64, d_type),   18, "offsetof(dirent64, d_type)");
+    check_u64(offsetof(sparrow_linux_dirent64, d_name),   19, "offsetof(dirent64, d_name)");
+    // 柔性尾数组只占位 1 字节，结构体按 8 字节对齐收到 24
+    check_u64(sizeof(sparrow_linux_dirent64), 24, "sizeof(dirent64)");
+}
+
+// ── 常量取值（抽查 + 全量关键项）──
+static void test_constants()
+{
+    // S_IF*：0o170000 家族
+    check_u64(S_IFMT,   0040000u + 0130000u, "S_IFMT");
+    check_u64(S_IFDIR,  0040000u, "S_IFDIR");
+    check_u64(S_IFREG,  0100000u, "S_IFREG");
+    check_u64(S_IFLNK,  0120000u, "S_IFLNK");
+    check_u64(S_IFCHR,  0020000u, "S_IFCHR");
+    check_u64(S_IFBLK,  0060000u, "S_IFBLK");
+    check_u64(S_IFIFO,  0010000u, "S_IFIFO");
+    check_u64(S_IFSOCK, 0140000u, "S_IFSOCK");
+
+    // 权限位
+    check_u64(S_ISUID, 0004000u, "S_ISUID");
+    check_u64(S_ISGID, 0002000u, "S_ISGID");
+    check_u64(S_ISVTX, 0001000u, "S_ISVTX");
+    check_u64(S_IRWXU, 00700u, "S_IRWXU");
+    check_u64(S_IRUSR, 00400u, "S_IRUSR");
+    check_u64(S_IWUSR, 00200u, "S_IWUSR");
+    check_u64(S_IXUSR, 00100u, "S_IXUSR");
+    check_u64(S_IRWXG, 00070u, "S_IRWXG");
+    check_u64(S_IRGRP, 00040u, "S_IRGRP");
+    check_u64(S_IWGRP, 00020u, "S_IWGRP");
+    check_u64(S_IXGRP, 00010u, "S_IXGRP");
+    check_u64(S_IRWXO, 00007u, "S_IRWXO");
+    check_u64(S_IROTH, 00004u, "S_IROTH");
+    check_u64(S_IWOTH, 00002u, "S_IWOTH");
+    check_u64(S_IXOTH, 00001u, "S_IXOTH");
+
+    // 类型判据（inline 谓词）
+    check(SPARROW_S_ISDIR(S_IFDIR | 0755), "SPARROW_S_ISDIR(dir|0755)");
+    check(!SPARROW_S_ISDIR(S_IFREG | 0644), "!SPARROW_S_ISDIR(reg|0644)");
+    check(SPARROW_S_ISREG(S_IFREG | 0644), "SPARROW_S_ISREG(reg|0644)");
+    check(!SPARROW_S_ISREG(S_IFDIR), "!SPARROW_S_ISREG(dir)");
+    check(SPARROW_S_ISLNK(S_IFLNK | 0777), "SPARROW_S_ISLNK(lnk|0777)");
+    check(!SPARROW_S_ISLNK(S_IFREG), "!SPARROW_S_ISLNK(reg)");
+
+    // open flags（x86_64）
+    check_u64(O_ACCMODE,   0x3,     "O_ACCMODE");
+    check_u64(O_RDONLY,    0x0,     "O_RDONLY");
+    check_u64(O_WRONLY,    0x1,     "O_WRONLY");
+    check_u64(O_RDWR,      0x2,     "O_RDWR");
+    check_u64(O_CREAT,     0x40,    "O_CREAT");
+    check_u64(O_EXCL,      0x80,    "O_EXCL");
+    check_u64(O_NOCTTY,    0x100,   "O_NOCTTY");
+    check_u64(O_TRUNC,     0x200,   "O_TRUNC");
+    check_u64(O_APPEND,    0x400,   "O_APPEND");
+    check_u64(O_NONBLOCK,  0x800,   "O_NONBLOCK");
+    check_u64(O_DIRECT,    0x4000,  "O_DIRECT");
+    check_u64(O_DIRECTORY, 0x10000, "O_DIRECTORY");
+    check_u64(O_NOFOLLOW,  0x20000, "O_NOFOLLOW");
+    check_u64(O_CLOEXEC,   0x80000, "O_CLOEXEC");
+    check_u64(O_PATH,      0x200000, "O_PATH");
+    // O_TMPFILE == __O_TMPFILE(0x400000) | O_DIRECTORY
+    check_u64(O_TMPFILE,   0x400000 | O_DIRECTORY, "O_TMPFILE");
+
+    // AT_*
+    check_i64(AT_FDCWD, -100, "AT_FDCWD");
+    check_u64(AT_SYMLINK_NOFOLLOW, 0x100,  "AT_SYMLINK_NOFOLLOW");
+    check_u64(AT_REMOVEDIR,        0x200,  "AT_REMOVEDIR");
+    check_u64(AT_NO_AUTOMOUNT,     0x800,  "AT_NO_AUTOMOUNT");
+    check_u64(AT_EMPTY_PATH,       0x1000, "AT_EMPTY_PATH");
+
+    // rename / fallocate / seek
+    check_u64(RENAME_NOREPLACE, 1, "RENAME_NOREPLACE");
+    check_u64(RENAME_EXCHANGE,  2, "RENAME_EXCHANGE");
+    check_u64(RENAME_WHITEOUT,  4, "RENAME_WHITEOUT");
+    check_u64(FALLOC_FL_KEEP_SIZE,      1,    "FALLOC_FL_KEEP_SIZE");
+    check_u64(FALLOC_FL_PUNCH_HOLE,     2,    "FALLOC_FL_PUNCH_HOLE");
+    check_u64(FALLOC_FL_COLLAPSE_RANGE, 8,    "FALLOC_FL_COLLAPSE_RANGE");
+    check_u64(FALLOC_FL_ZERO_RANGE,     0x10, "FALLOC_FL_ZERO_RANGE");
+    check_u64(FALLOC_FL_INSERT_RANGE,   0x20, "FALLOC_FL_INSERT_RANGE");
+    check_i64(SEEK_SET, 0, "SEEK_SET");
+    check_i64(SEEK_CUR, 1, "SEEK_CUR");
+    check_i64(SEEK_END, 2, "SEEK_END");
+
+    // d_type
+    check_u64(DT_UNKNOWN, 0,  "DT_UNKNOWN");
+    check_u64(DT_FIFO,    1,  "DT_FIFO");
+    check_u64(DT_CHR,     2,  "DT_CHR");
+    check_u64(DT_DIR,     4,  "DT_DIR");
+    check_u64(DT_BLK,     6,  "DT_BLK");
+    check_u64(DT_REG,     8,  "DT_REG");
+    check_u64(DT_LNK,     10, "DT_LNK");
+    check_u64(DT_SOCK,    12, "DT_SOCK");
+
+    // VFS errno（与 asm-generic/errno*.h 对表）
+    check_i64(EPERM_V,        1,  "EPERM_V");
+    check_i64(ENOENT_V,       2,  "ENOENT_V");
+    check_i64(EINTR_V,        4,  "EINTR_V");
+    check_i64(EIO_V,          5,  "EIO_V");
+    check_i64(ENXIO_V,        6,  "ENXIO_V");
+    check_i64(ENOEXEC_V,      8,  "ENOEXEC_V");
+    check_i64(EACCES_V,       13, "EACCES_V");
+    check_i64(EBUSY_V,        16, "EBUSY_V");
+    check_i64(EEXIST_V,       17, "EEXIST_V");
+    check_i64(EXDEV_V,        18, "EXDEV_V");
+    check_i64(ENODEV_V,       19, "ENODEV_V");
+    check_i64(ENOTDIR_V,      20, "ENOTDIR_V");
+    check_i64(EISDIR_V,       21, "EISDIR_V");
+    check_i64(ENFILE_V,       23, "ENFILE_V");
+    check_i64(EMFILE_V,       24, "EMFILE_V");
+    check_i64(ENOTTY_V,       25, "ENOTTY_V");
+    check_i64(EFBIG_V,        27, "EFBIG_V");
+    check_i64(ENOSPC_V,       28, "ENOSPC_V");
+    check_i64(EROFS_V,        30, "EROFS_V");
+    check_i64(EMLINK_V,       31, "EMLINK_V");
+    check_i64(EPIPE_V,        32, "EPIPE_V");
+    check_i64(ERANGE_V,       34, "ERANGE_V");
+    check_i64(ENAMETOOLONG_V, 36, "ENAMETOOLONG_V");
+    check_i64(ENOTEMPTY_V,    39, "ENOTEMPTY_V");
+    check_i64(ELOOP_V,        40, "ELOOP_V");
+    check_i64(EOVERFLOW_V,    75, "EOVERFLOW_V");
+
+    // 既有 errno 不得被覆盖（回归锚点）
+    check_i64(EBADF_V,      9,   "EBADF_V");
+    check_i64(EAGAIN_V,     11,  "EAGAIN_V");
+    check_i64(ENOMEM_V,     12,  "ENOMEM_V");
+    check_i64(EFAULT_V,     14,  "EFAULT_V");
+    check_i64(EINVAL_V,     22,  "EINVAL_V");
+    check_i64(ENOSYS_V,     38,  "ENOSYS_V");
+    check_i64(EOPNOTSUPP_V, 95,  "EOPNOTSUPP_V");
+    check_i64(ETIMEDOUT_V,  110, "ETIMEDOUT_V");
+}
+
+// ── rax 编码往返（既有函数，本次改头不得影响）──
+static void test_syscall_encoding()
+{
+    std::printf("SPARROW_RAX_WRITE = 0x%llx (class=%llu nr=%llu)\n",
+                (unsigned long long)SPARROW_RAX_WRITE,
+                (unsigned long long)sparrow_syscall_class(SPARROW_RAX_WRITE),
+                (unsigned long long)sparrow_syscall_nr(SPARROW_RAX_WRITE));
+
+    struct {
+        uint64_t cls;
+        uint64_t nr;
+        const char* name;
+    } const cases[] = {
+        { SPARROW_SC_FAST,   0,         "enc(FAST,0)" },
+        { SPARROW_SC_FAST,   158,       "enc(FAST,158)" },
+        { SPARROW_SC_SHADOW, 1,         "enc(SHADOW,1)" },
+        { SPARROW_SC_BLOCK,  60,        "enc(BLOCK,60)" },
+        { SPARROW_SC_BLOCK,  0x1002,    "enc(BLOCK,0x1002)" },
+        { SPARROW_SC_SHADOW, 0x1020,    "enc(SHADOW,0x1020)" },
+        { SPARROW_SC_RSVD,   SPARROW_SYSCALL_NR_MASK, "enc(RSVD,nr_mask)" },
+    };
+
+    for (const auto& c : cases) {
+        const uint64_t rax = sparrow_syscall_enc(c.cls, c.nr);
+        check_u64(sparrow_syscall_class(rax), c.cls, c.name);
+        check_u64(sparrow_syscall_nr(rax), c.nr, c.name);
+    }
+
+    // 既有编码常量与公式一致
+    check_u64(SPARROW_RAX_WRITE, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_WRITE),
+              "SPARROW_RAX_WRITE == enc(SHADOW, 1)");
+    check_u64(SPARROW_RAX_EXIT, sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_EXIT),
+              "SPARROW_RAX_EXIT == enc(BLOCK, 60)");
+    check_u64(SPARROW_RAX_ARCH_PRCTL,
+              sparrow_syscall_enc(SPARROW_SC_FAST, SPARROW_NR_ARCH_PRCTL),
+              "SPARROW_RAX_ARCH_PRCTL == enc(FAST, 158)");
+    // class 只占高 2 位：nr 掩码不得吞掉更高位以下的任何位
+    check_u64(SPARROW_SYSCALL_CLASS_SHIFT, 62, "SPARROW_SYSCALL_CLASS_SHIFT");
+    check_u64(SPARROW_SYSCALL_NR_MASK, 0x3FFFFFFFFFFFFFFFull, "SPARROW_SYSCALL_NR_MASK");
+}
+
+int main()
+{
+    test_stat_layout();
+    test_statfs_layout();
+    test_dirent_layout();
+    test_constants();
+    test_syscall_encoding();
+
+    if (g_fail == 0) {
+        std::printf("abi_layout_test: pass=%d fail=0\n", g_pass);
+        std::printf("##ABI_LAYOUT_PASS##\n");
+        return 0;
+    }
+
+    std::printf("abi_layout_test: pass=%d fail=%d\n", g_pass, g_fail);
+    std::printf("##ABI_LAYOUT_FAIL## %d check(s) failed\n", g_fail);
+    return 1;
+}

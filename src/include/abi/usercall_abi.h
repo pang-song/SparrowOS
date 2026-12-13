@@ -11,6 +11,12 @@
  * 任何调用号 / class / errno / mmap 常量 / 结构体布局的变化，都先改本文件，
  * 再同步两端；版本语义见 Docs/SparrowOS_user_call/uabi_versioning_draft.md。
  *
+ * 0.2.0 起本文件同时承载 **VFS UABI**：sparrow_stat / sparrow_statfs /
+ * sparrow_linux_dirent64 三个字节布局契约，外加 O_* / AT_* / S_IF* / DT_* 常量，
+ * 布局与取值一律按 Linux x86_64 锚定（vfs_0_2_0_tmpfs_struct_draft.md §5.2）。
+ * **syscall 调用号在 0.2.0.1 才追加**（vfs_0_2_0_wbs_draft.md §0.5 D7）；
+ * 本版本只冻结结构体与常量，不登记任何新 nr。
+ *
  * rax 编码（int 227 入口）：
  *     bits[63:62] = class
  *     bits[61:0]  = nr
@@ -151,6 +157,37 @@ inline constexpr int64_t EOPNOTSUPP_V  = 95;
 inline constexpr int64_t ENOSYS_V      = 38;
 inline constexpr int64_t ETIMEDOUT_V   = 110;
 
+/* ── VFS errno（0.2.0 冻结，见 vfs_0_2_0_tmpfs_struct_draft.md §5.1/§5.2）
+ *
+ * 数值 = Linux x86_64 原值；进程返回值仍是「负数 = -errno」，
+ * 用户侧按 -ret 取本表比对。新增调用只允许在末尾追加，不复用已有数值。 */
+inline constexpr int64_t EPERM_V        = 1;
+inline constexpr int64_t ENOENT_V       = 2;
+inline constexpr int64_t EINTR_V        = 4;
+inline constexpr int64_t EIO_V          = 5;
+inline constexpr int64_t ENXIO_V        = 6;
+inline constexpr int64_t ENOEXEC_V      = 8;
+inline constexpr int64_t EACCES_V       = 13;
+inline constexpr int64_t EBUSY_V        = 16;
+inline constexpr int64_t EEXIST_V       = 17;
+inline constexpr int64_t EXDEV_V        = 18;
+inline constexpr int64_t ENODEV_V       = 19;
+inline constexpr int64_t ENOTDIR_V      = 20;
+inline constexpr int64_t EISDIR_V       = 21;
+inline constexpr int64_t ENFILE_V       = 23;
+inline constexpr int64_t EMFILE_V       = 24;
+inline constexpr int64_t ENOTTY_V       = 25;
+inline constexpr int64_t EFBIG_V        = 27;
+inline constexpr int64_t ENOSPC_V       = 28;
+inline constexpr int64_t EROFS_V        = 30;
+inline constexpr int64_t EMLINK_V       = 31;
+inline constexpr int64_t EPIPE_V        = 32;
+inline constexpr int64_t ERANGE_V       = 34;
+inline constexpr int64_t ENAMETOOLONG_V = 36;
+inline constexpr int64_t ENOTEMPTY_V    = 39;
+inline constexpr int64_t ELOOP_V        = 40;
+inline constexpr int64_t EOVERFLOW_V    = 75;
+
 /* ── mmap 用户态常量（Linux 值）── */
 inline constexpr uint64_t USER_PROT_NONE  = 0x0;
 inline constexpr uint64_t USER_PROT_READ  = 0x1;
@@ -185,3 +222,205 @@ inline constexpr uint64_t SPARROW_RAX_EXIT_GROUP =
     sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_EXIT_GROUP);
 inline constexpr uint64_t SPARROW_RAX_ARCH_PRCTL =
     sparrow_syscall_enc(SPARROW_SC_FAST, SPARROW_NR_ARCH_PRCTL);
+
+/* ════════════════════════════════════════════════════════════════════════
+ * VFS UABI（0.2.0 冻结）：三个结构体 + 常量表
+ *
+ * 冻结依据：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md §5.2
+ *   「布局在 abi/usercall_abi.h 冻结（struct stat 按 Linux x86_64 字节布局）」。
+ * 版本语义：Docs/SparrowOS_user_call/uabi_versioning_draft.md §1 ——
+ *   结构体字节布局、flag 取值、errno 数值都是**用户可见契约**；改动其中之一
+ *   即破坏性变更（要么换 major，要么新开调用号）。本段只冻结「长什么样」。
+ * 本段**不含任何 syscall 调用号**：0.2.0.0 不接新 syscall（wbs §0.5 D7），
+ *   nr 在 0.2.0.1 另行追加。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+/* offsetof 走编译器内建，好让本头只依赖 <stdint.h>（引 <stddef.h> 同样合法，
+ * 但契约头保持最小依赖：GCC / clang 都认 __builtin_offsetof）。 */
+#define SPARROW_ABI_OFFSETOF(type, member) __builtin_offsetof(type, member)
+
+/* ── 时间戳：与 Linux x86_64 struct timespec 同布局（两个有符号 64 位）──
+ * 只在 st_atim/st_mtim/st_ctim 里出现；秒/纳秒都按用户可见字节布局冻结。 */
+struct sparrow_timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+static_assert(sizeof(sparrow_timespec) == 16, "sparrow_timespec layout is ABI");
+
+/* ── fstat 的 struct stat：Linux x86_64 字节布局 ──
+ * 这是 UABI 契约，不是内核内部结构：内核只负责按此布局往用户缓冲写。
+ * 字段顺序/宽度/__pad0/__unused 全部与 glibc x86_64 对齐，
+ * 布局改动按 uabi_versioning_draft.md §1 属破坏性变更。 */
+struct sparrow_stat {
+    uint64_t          st_dev;
+    uint64_t          st_ino;
+    uint64_t          st_nlink;
+    uint32_t          st_mode;
+    uint32_t          st_uid;
+    uint32_t          st_gid;
+    uint32_t          __pad0;
+    uint64_t          st_rdev;
+    int64_t           st_size;
+    int64_t           st_blksize;
+    int64_t           st_blocks;
+    sparrow_timespec  st_atim;
+    sparrow_timespec  st_mtim;
+    sparrow_timespec  st_ctim;
+    int64_t           __unused[3];
+};
+static_assert(sizeof(sparrow_stat) == 144, "sparrow_stat layout is ABI");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_dev)     == 0,   "st_dev 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_ino)     == 8,   "st_ino 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_nlink)   == 16,  "st_nlink 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_mode)    == 24,  "st_mode 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_uid)     == 28,  "st_uid 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_gid)     == 32,  "st_gid 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_rdev)    == 40,  "st_rdev 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_size)    == 48,  "st_size 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_blksize) == 56,  "st_blksize 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_blocks)  == 64,  "st_blocks 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_atim)    == 72,  "st_atim 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_mtim)    == 88,  "st_mtim 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_ctim)    == 104, "st_ctim 偏移漂移");
+
+/* ── statfs 的 struct statfs：Linux x86_64 字节布局 ──
+ * f_fsid 是两个 int32（__fsid_t），不是单个 64 位值——即使内核把 s_dev
+ * 直接塞进去，用户侧仍按两个 int32 读，布局不得改成 int64。 */
+struct sparrow_statfs {
+    int64_t  f_type;
+    int64_t  f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    struct {
+        int32_t val[2];
+    }        f_fsid;
+    int64_t  f_namelen;
+    int64_t  f_frsize;
+    int64_t  f_flags;
+    int64_t  f_spare[4];
+};
+static_assert(sizeof(sparrow_statfs) == 120, "sparrow_statfs layout is ABI");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_type)    == 0,  "f_type 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_bsize)   == 8,  "f_bsize 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_blocks)  == 16, "f_blocks 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_bfree)   == 24, "f_bfree 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_bavail)  == 32, "f_bavail 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_files)   == 40, "f_files 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_ffree)   == 48, "f_ffree 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_fsid)    == 56, "f_fsid 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_namelen) == 64, "f_namelen 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_frsize)  == 72, "f_frsize 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_flags)   == 80, "f_flags 偏移漂移");
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_spare)   == 88, "f_spare 偏移漂移");
+
+/* ── getdents64 的条目头：Linux x86_64 struct linux_dirent64 ──
+ * d_name 是**柔性尾数组**，不是定长 1 字节：真实条目长度 = d_reclen，
+ * 名字区实际可用 d_reclen - offsetof(d_name)。拷贝条目时按 d_reclen 走，
+ * 绝不按 sizeof(sparrow_linux_dirent64) 只搬 24 字节。
+ * 名字不保证 NUL 结尾，读名字请用 d_reclen 算长度。 */
+struct sparrow_linux_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[1];
+};
+static_assert(SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name) == 19,
+              "d_name 偏移漂移");
+static_assert(sizeof(sparrow_linux_dirent64) == 24,
+              "sparrow_linux_dirent64 头 19 B + 对齐到 24 B（软尾数组只占位）");
+
+/* ── 文件类型 / 权限位（Linux x86_64 原值）── */
+inline constexpr uint32_t S_IFMT   = 0170000;
+inline constexpr uint32_t S_IFSOCK = 0140000;
+inline constexpr uint32_t S_IFLNK  = 0120000;
+inline constexpr uint32_t S_IFREG  = 0100000;
+inline constexpr uint32_t S_IFBLK  = 0060000;
+inline constexpr uint32_t S_IFDIR  = 0040000;
+inline constexpr uint32_t S_IFCHR  = 0020000;
+inline constexpr uint32_t S_IFIFO  = 0010000;
+
+inline constexpr uint32_t S_ISUID = 0004000;
+inline constexpr uint32_t S_ISGID = 0002000;
+inline constexpr uint32_t S_ISVTX = 0001000;
+
+inline constexpr uint32_t S_IRWXU = 00700;
+inline constexpr uint32_t S_IRUSR = 00400;
+inline constexpr uint32_t S_IWUSR = 00200;
+inline constexpr uint32_t S_IXUSR = 00100;
+
+inline constexpr uint32_t S_IRWXG = 00070;
+inline constexpr uint32_t S_IRGRP = 00040;
+inline constexpr uint32_t S_IWGRP = 00020;
+inline constexpr uint32_t S_IXGRP = 00010;
+
+inline constexpr uint32_t S_IRWXO = 00007;
+inline constexpr uint32_t S_IROTH = 00004;
+inline constexpr uint32_t S_IWOTH = 00002;
+inline constexpr uint32_t S_IXOTH = 00001;
+
+/* 类型判据只加 VFS 真会用到的三个（0.2.0 的 openat/getdents64/link 判定）；
+ * 不做 S_ISCHR/S_ISBLK 这类「矩阵里没有调用」的接口投资。 */
+inline constexpr bool SPARROW_S_ISDIR(uint32_t mode) { return (mode & S_IFMT) == S_IFDIR; }
+inline constexpr bool SPARROW_S_ISREG(uint32_t mode) { return (mode & S_IFMT) == S_IFREG; }
+inline constexpr bool SPARROW_S_ISLNK(uint32_t mode) { return (mode & S_IFMT) == S_IFLNK; }
+
+/* ── openat flags（Linux x86_64 原值；白名单见 struct 草案 §5.2）──
+ * 0.2.0 支持 O_RDONLY/O_WRONLY/O_RDWR/O_CREAT/O_EXCL/O_TRUNC/O_APPEND/
+ * O_DIRECTORY/O_NOFOLLOW/O_CLOEXEC；其余（O_TMPFILE/O_DIRECT/O_PATH）要能
+ * **认得出来并给 -EOPNOTSUPP**，所以值也必须稳在 ABI 里。 */
+inline constexpr uint32_t O_ACCMODE   = 0003;      /* 0x3 */
+inline constexpr uint32_t O_RDONLY    = 0000;      /* 0x0 */
+inline constexpr uint32_t O_WRONLY    = 0001;      /* 0x1 */
+inline constexpr uint32_t O_RDWR      = 0002;      /* 0x2 */
+inline constexpr uint32_t O_CREAT     = 00100;     /* 0x40 */
+inline constexpr uint32_t O_EXCL      = 00200;     /* 0x80 */
+inline constexpr uint32_t O_NOCTTY    = 00400;     /* 0x100 */
+inline constexpr uint32_t O_TRUNC     = 01000;     /* 0x200 */
+inline constexpr uint32_t O_APPEND    = 02000;     /* 0x400 */
+inline constexpr uint32_t O_NONBLOCK  = 04000;     /* 0x800 */
+inline constexpr uint32_t O_DIRECT    = 040000;    /* 0x4000（0.2.0 不实现）*/
+inline constexpr uint32_t O_DIRECTORY = 0200000;   /* 0x10000 */
+inline constexpr uint32_t O_NOFOLLOW  = 0400000;   /* 0x20000 */
+inline constexpr uint32_t O_CLOEXEC   = 02000000;  /* 0x80000 */
+inline constexpr uint32_t O_PATH      = 010000000; /* 0x200000（0.2.0 不实现）*/
+/* __O_TMPFILE = 0x400000；O_TMPFILE = __O_TMPFILE | O_DIRECTORY */
+inline constexpr uint32_t O_TMPFILE   = 020200000; /* 0x410000（0.2.0 不实现）*/
+
+/* ── *at 家族（openat / newfstatat / unlinkat 等）── */
+inline constexpr int64_t  AT_FDCWD            = -100;   /* 相对 cwd 的哨兵 */
+inline constexpr uint32_t AT_SYMLINK_NOFOLLOW = 0x100;
+inline constexpr uint32_t AT_REMOVEDIR        = 0x200;
+inline constexpr uint32_t AT_NO_AUTOMOUNT     = 0x800;
+inline constexpr uint32_t AT_EMPTY_PATH       = 0x1000;
+
+/* ── rename 的 flags：0.2.0 只支持 0 与 RENAME_NOREPLACE ── */
+inline constexpr uint32_t RENAME_NOREPLACE = 1;
+inline constexpr uint32_t RENAME_EXCHANGE  = 2;
+inline constexpr uint32_t RENAME_WHITEOUT  = 4;
+
+/* ── fallocate 的 mode：0.2.0 只支持 0 / KEEP_SIZE / PUNCH_HOLE|KEEP_SIZE ── */
+inline constexpr uint32_t FALLOC_FL_KEEP_SIZE      = 1;
+inline constexpr uint32_t FALLOC_FL_PUNCH_HOLE     = 2;
+inline constexpr uint32_t FALLOC_FL_COLLAPSE_RANGE = 8;
+inline constexpr uint32_t FALLOC_FL_ZERO_RANGE     = 0x10;
+inline constexpr uint32_t FALLOC_FL_INSERT_RANGE   = 0x20;
+
+/* ── lseek 的 whence ── */
+inline constexpr int32_t SEEK_SET = 0;
+inline constexpr int32_t SEEK_CUR = 1;
+inline constexpr int32_t SEEK_END = 2;
+
+/* ── getdents64 的 d_type（= i_mode >> 12；未识别类型给 DT_UNKNOWN）──
+ * 注意 DT_* 与 S_IF* 数值不同：DT_* 是「去掉 0 高位的类型号」。 */
+inline constexpr uint8_t DT_UNKNOWN = 0;
+inline constexpr uint8_t DT_FIFO    = 1;
+inline constexpr uint8_t DT_CHR     = 2;
+inline constexpr uint8_t DT_DIR     = 4;
+inline constexpr uint8_t DT_BLK     = 6;
+inline constexpr uint8_t DT_REG     = 8;
+inline constexpr uint8_t DT_LNK     = 10;
+inline constexpr uint8_t DT_SOCK    = 12;

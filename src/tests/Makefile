@@ -131,6 +131,7 @@ clean:
 	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../init/pages_alloc.o
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
+	rm -f abi_layout_test abi_layout_test.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -265,6 +266,20 @@ run_text_cfg_asan: text_cfg_test_asan
 	./text_cfg_test_asan
 
 .PHONY: run_text_cfg run_text_cfg_asan
+
+# ────────────────────────────────────────────────────────────────
+# abi_layout_test — VFS UABI 布局 / 常量宿主验收（0.2.0 冻结）
+#   被测：../include/abi/usercall_abi.h —— 内核与用户空间唯一的契约头。
+#   头里 static_assert 管编译期；本测试在运行时把大小/偏移/常量再打印复核，
+#   并检 rax 编码往返。纯头文件测试，不链任何内核目标代码。
+# ────────────────────────────────────────────────────────────────
+abi_layout_test: abi_layout_test.cpp ../include/abi/usercall_abi.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -o $@ $<
+
+run_abi_layout: abi_layout_test
+	./abi_layout_test
+
+.PHONY: run_abi_layout
 
 # ────────────────────────────────────────────────────────────────
 # ns_timer_test — 微观事件计时器（三端共用头 ../include/util/ns_timer.h）
