@@ -17,10 +17,43 @@
 #include "fs/tmpfs/tmpfs.h"
 #include "fs/tmpfs/tmpfs_inode.h"
 #include "fs/tmpfs/tmpfs_dir.h"
+#include "fs/tmpfs/tmpfs_pages.h"
 #include "vfs/vfs.h"
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+/* ── M2-2b：页数据面的 4 个 OS 钩子（宿主桩）──
+ * pages.cpp 只依赖这 4 个符号；宿主不链 pages_kernel.cpp。
+ * 帧 = malloc(4096)，paddr 就是指针值；g_frames_outstanding 用于泄漏断言。 */
+static int g_frames_outstanding = 0;
+
+extern "C" uint64_t tmpfs_frame_alloc()
+{
+    void* p = std::malloc(4096);
+    if (!p) return 0;
+    ++g_frames_outstanding;
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+extern "C" void tmpfs_frame_free(uint64_t paddr)
+{
+    if (paddr == 0) return;
+    std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(paddr)));
+    --g_frames_outstanding;
+}
+
+extern "C" void* tmpfs_frame_map(uint64_t paddr)
+{
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(paddr));
+}
+
+extern "C" uint64_t tmpfs_time_us()
+{
+    return 1234567;   /* 固定时基：1.234567 s，便于断言秒字段 == 1 */
+}
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -235,11 +268,13 @@ int main()
           "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
     check(iop->mknod == nullptr && iop->symlink == nullptr &&
               iop->rename == nullptr && iop->link == nullptr &&
-              iop->readlink == nullptr && iop->truncate == nullptr &&
-              iop->fallocate == nullptr && iop->getdents == nullptr &&
-              iop->stat == nullptr,
+              iop->readlink == nullptr && iop->fallocate == nullptr &&
+              iop->getdents == nullptr && iop->stat == nullptr,
           "inode_ops: M4/M5/M6 members still null");
-    check(tmpfs_file_ops()->read == nullptr, "file_ops still empty (M2-2b)");
+    check(tmpfs_file_ops()->read != nullptr && tmpfs_file_ops()->write != nullptr,
+          "file_ops: read/write filled (M2-2b)");
+    check(iop->truncate == tmpfs_truncate,
+          "inode_ops.truncate == tmpfs_truncate (M2-2b)");
 
     // ── 7. lookup 未命中：0 + nullptr（负项归 VFS 决定）──
     {
@@ -426,6 +461,140 @@ int main()
             std::printf("##TMPFS_UNIT_FAIL## view2 mount missing\n");
         }
         vfs_view_put(view2);
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // M2-2b：页数据面（read / write / truncate / ENOSPC / 释放）
+    //   全部走 inode_ops / file_ops 的真实函数指针（模拟 VFS 的消费方式）；
+    //   偏移一律经 file->f_pos 快照，fops 不推进 f_pos。
+    // ══════════════════════════════════════════════════════════════════
+    {
+        const uint64_t pages0 = info->nr_pages;
+
+        dentry_t* d_p = vfs_dentry_alloc(sb, root_d, "p", 1);
+        inode_t* p_ino = nullptr;
+        check(iop->create(root, d_p, 0644, &p_ino) == 0, "M2-2b: create p (REG) -> 0");
+        check(p_ino != nullptr, "M2-2b: create p returns inode");
+        if (!p_ino) {
+            std::printf("##TMPFS_UNIT_FAIL## M2-2b create p failed\n");
+            return 1;
+        }
+
+        file_t* pf = vfs_file_alloc(p_ino, 0, tmpfs_file_ops());
+        check(pf != nullptr, "M2-2b: file_alloc p");
+
+        // ── 1) 3 字节写 + 读回 + 时间戳 ──
+        check(pf->f_op->write(pf, "abc", 3) == 3, "M2-2b: write 3 bytes -> 3");
+        check_u64(p_ino->i_size, 3, "M2-2b: write i_size == 3");
+        check_u64(info->nr_pages, pages0 + 1, "M2-2b: write nr_pages == 1");
+        check_u64(pf->f_pos, 0, "M2-2b: fops write does not advance f_pos");
+        check(p_ino->i_mtime_s == 1, "M2-2b: write i_mtime_s == 1 (1234567us)");
+        check(p_ino->i_mtime_ns == 234567000u, "M2-2b: write i_mtime_ns");
+
+        char rb[8] = {};
+        pf->f_pos = 0;
+        check(pf->f_op->read(pf, rb, 3) == 3, "M2-2b: read 3 bytes -> 3");
+        check(rb[0] == 'a' && rb[1] == 'b' && rb[2] == 'c',
+              "M2-2b: read back 'abc'");
+        check(p_ino->i_atime_s == 1, "M2-2b: read i_atime_s == 1");
+
+        // ── 2) 跨页写：off=4090, len=20 ──
+        uint8_t pat[20];
+        for (int i = 0; i < 20; ++i) pat[i] = static_cast<uint8_t>(0x40 + i);
+        pf->f_pos = 4090;
+        check(pf->f_op->write(pf, pat, 20) == 20, "M2-2b: cross-page write -> 20");
+        check_u64(p_ino->i_size, 4110, "M2-2b: cross-page i_size == 4110");
+        check_u64(info->nr_pages, pages0 + 2, "M2-2b: cross-page nr_pages == 2");
+
+        pf->f_pos = 4000;
+        uint8_t cb[110];
+        std::memset(cb, 0xCC, sizeof cb);
+        check(pf->f_op->read(pf, cb, 110) == 110,
+              "M2-2b: read [4000,4110) -> 110");
+        bool cross_ok = true;
+        for (int i = 0; i < 90; ++i) if (cb[i] != 0) cross_ok = false;
+        for (int i = 0; i < 20; ++i) if (cb[90 + i] != pat[i]) cross_ok = false;
+        check(cross_ok, "M2-2b: cross-page holes zero + pattern matches");
+
+        // ── 3) 洞读：truncate(20000) 后 read(10000,10) 全 0、不分配 ──
+        check(iop->truncate(p_ino, 20000) == 0, "M2-2b: truncate(20000) -> 0");
+        check_u64(p_ino->i_size, 20000, "M2-2b: grow i_size == 20000");
+        const uint64_t pages_at_grow = info->nr_pages;
+        pf->f_pos = 10000;
+        uint8_t hb[10];
+        std::memset(hb, 0xCC, sizeof hb);
+        check(pf->f_op->read(pf, hb, 10) == 10, "M2-2b: hole read -> 10");
+        bool hole_zero = true;
+        for (int i = 0; i < 10; ++i) if (hb[i] != 0) hole_zero = false;
+        check(hole_zero, "M2-2b: hole read returns zeros");
+        check_u64(info->nr_pages, pages_at_grow, "M2-2b: hole read allocates nothing");
+
+        // ── 4) 截断缩小：4095 → 4096 页释放；尾页零化（I9）──
+        check(iop->truncate(p_ino, 4095) == 0, "M2-2b: truncate(4095) -> 0");
+        check_u64(p_ino->i_size, 4095, "M2-2b: shrink i_size == 4095");
+        check_u64(info->nr_pages, pages0 + 1, "M2-2b: shrink releases page 4096");
+
+        check(iop->truncate(p_ino, 4110) == 0, "M2-2b: regrow to 4110 -> 0");
+        pf->f_pos = 4090;
+        uint8_t tb[20];
+        std::memset(tb, 0xCC, sizeof tb);
+        check(pf->f_op->read(pf, tb, 20) == 20, "M2-2b: read [4090,4110) -> 20");
+        bool tail_ok = true;
+        for (int i = 0; i < 5; ++i) if (tb[i] != pat[i]) tail_ok = false;
+        for (int i = 5; i < 20; ++i) if (tb[i] != 0) tail_ok = false;
+        check(tail_ok, "M2-2b: I9 tail zeroed, page 4096 stays a hole");
+        check_u64(info->nr_pages, pages0 + 1, "M2-2b: regrow allocates nothing");
+
+        // ── 5) ENOSPC：max_pages=1 时第二页写失败且计数不涨 ──
+        vfs_view_t* view3 = vfs_view_create();
+        check(view3 != nullptr, "M2-2b: view3_create");
+        vfsmount_t* mnt3 = nullptr;
+        tmpfs_mount_opts_t opts3{ 1, 8 };
+        check(vfs_mount_tmpfs(view3, "/", &opts3, &mnt3) == 0,
+              "M2-2b: view3 mount (max_pages=1)");
+        if (mnt3) {
+            superblock_t* sb3 = mnt3->mnt_sb;
+            tmpfs_sb_info_t* info3 = sb3->s_fs_info;
+
+            dentry_t* d_q = vfs_dentry_alloc(sb3, sb3->s_root, "q", 1);
+            inode_t* q = nullptr;
+            check(iop->create(sb3->s_root->d_inode, d_q, 0644, &q) == 0,
+                  "M2-2b: view3 create q -> 0");
+
+            file_t* qf = vfs_file_alloc(q, 0, tmpfs_file_ops());
+            uint8_t pg[4096];
+            std::memset(pg, 0x5A, sizeof pg);
+
+            qf->f_pos = 0;
+            check(qf->f_op->write(qf, pg, 4096) == 4096,
+                  "M2-2b: view3 first page write -> 4096");
+            check_u64(info3->nr_pages, 1, "M2-2b: view3 nr_pages == 1");
+
+            qf->f_pos = 4096;
+            check(qf->f_op->write(qf, pg, 1) == E_NOSPC,
+                  "M2-2b: view3 second page -> -ENOSPC");
+            check_u64(info3->nr_pages, 1, "M2-2b: ENOSPC keeps nr_pages == 1");
+
+            vfs_file_put(qf);
+            check(iop->unlink(sb3->s_root->d_inode, d_q) == 0,
+                  "M2-2b: view3 unlink q -> 0");
+            vfs_inode_put(q);
+            dput(d_q);
+
+            sb3->s_root->d_inode->i_nlink = 0;
+            check(vfs_umount(view3, mnt3) == 0, "M2-2b: view3 umount -> 0");
+        } else {
+            std::printf("##TMPFS_UNIT_FAIL## M2-2b view3 mount missing\n");
+        }
+        vfs_view_put(view3);
+
+        // ── 6) inode 销毁释放全部帧（tmpfs_pages_release_all）──
+        vfs_file_put(pf);
+        check(iop->unlink(root, d_p) == 0, "M2-2b: unlink p -> 0");
+        vfs_inode_put(p_ino);   /* nlink==0 + 最后一个引用 → destroy_inode */
+        dput(d_p);
+        check_u64(info->nr_pages, 0, "M2-2b: destroy released all pages");
+        check(g_frames_outstanding == 0, "M2-2b: all frames returned (no leak)");
     }
 
     // ── 14. umount：先放 nlink，再卸 ──

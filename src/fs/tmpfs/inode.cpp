@@ -6,7 +6,8 @@
  *   2) s_op->alloc_inode / destroy_inode 的真实尺寸分配；
  *   3) tmpfs_inode_new —— 带 ino 号 / 身份表 / 计数的 inode 工厂（M2-2a）；
  *   4) tmpfs_inode_ops / tmpfs_file_ops 两张 vtable（M2-2a 填名字操作五槽，
- *      file_ops 的 read / write / lseek / fsync 归 M2-2b）。
+ *      M2-2b 填 file_ops.read/write + inode_ops.truncate；lseek/fsync 归 M2-3）。
+ *   5) destroy_inode 对非目录 inode 先跑 tmpfs_pages_release_all（M2-2b）。
  *
  * 计数的成对关系：`tmpfs_inode_new` 在 `s_lock` 内取号并 `nr_inodes++`；
  * `destroy_inode` 在销毁时 `nr_inodes--`。中间任何失败路径都走
@@ -19,6 +20,7 @@
 #include <new>   /* placement new（u.dir 的显式构造） */
 
 #include "fs/tmpfs/tmpfs_inode.h"
+#include "fs/tmpfs/tmpfs_pages.h"   /* M2-2b：页数据面 + tmpfs_truncate */
 
 #include "vfs/vfs.h"            /* inode_hash_add / superblock_t::s_lock */
 #include "abi/usercall_abi.h"   /* EINVAL_V / ENOSPC_V / S_IFDIR */
@@ -80,9 +82,15 @@ void tmpfs_destroy_inode(inode_t* ino)
     if (!ino) return;
 
     /* 目录型 inode 必须先把条目清空：tmpfs_dirent 是后端独立分配的对象，
-     * 不随 u.dir 的析构自动释放（析构只清树/链头）。 */
+     * 不随 u.dir 的析构自动释放（析构只清树/链头）。
+     * 非目录（REG / LNK）先释放页数据面：chunk 记录与 4K 帧都不随
+     * content_tree 析构自动归还（帧归 FPA、记录独立 new、nr_pages 要回落）。 */
     tmpfs_inode_t* t = tmpfs_i(ino);
-    if (t->k == tmpfs_inode_t::kind::dir) tmpfs_dir_destroy_all(ino);
+    if (t->k == tmpfs_inode_t::kind::dir) {
+        tmpfs_dir_destroy_all(ino);
+    } else {
+        tmpfs_pages_release_all(ino);
+    }
 
     /* 计数配对：tmpfs_inode_new 在 s_lock 内 nr_inodes++，这里销毁时回落。
      * 取锁只改计数；s_fs_info 在 vfs_sb_free 之前仍然有效（umount 顺序）。 */
@@ -156,9 +164,38 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
 
 /* ══════════════════════════════ 能力表 ═══════════════════════════════ */
 
-/* M2-2a 只填名字操作五槽；mknod/symlink/rename/link/readlink/truncate/
- * fallocate/getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），
- * 分别归 M4 / M5 / M6。表指针恒非空。 */
+/* ── file_ops 的 read / write（M2-2b）──
+ * 签名逐字按 vfs_types.h：只收内核 staging 块，不碰用户指针、不推进 f_pos
+ * （f_pos 只由 syscall 层推进，M2-3）。偏移取 f_pos 的**快照**：f_lock 取完
+ * 即放，不与 host.lock 嵌套（§3.9「读写分层与锁持有」）。
+ * 页查找/分配/pin/拷页全部下沉到 tmpfs_pages_*。 */
+static int64_t tmpfs_fop_read(file_t* file, void* kbuf, uint64_t len)
+{
+    if (!file || !file->f_inode) return -EINVAL_V;
+
+    uint64_t off;
+    {
+        spinlock_interrupt_about_guard g(file->f_lock);
+        off = file->f_pos;
+    }
+    return tmpfs_pages_read(file->f_inode, off, kbuf, len);
+}
+
+static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
+{
+    if (!file || !file->f_inode) return -EINVAL_V;
+
+    uint64_t off;
+    {
+        spinlock_interrupt_about_guard g(file->f_lock);
+        off = file->f_pos;
+    }
+    return tmpfs_pages_write(file->f_inode, off, kbuf, len);
+}
+
+/* M2-2a 填名字操作五槽；mknod/symlink/rename/link/readlink/fallocate/
+ * getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），分别归 M4/M5/M6；
+ * truncate 归 M2-2b。表指针恒非空。 */
 static const inode_ops g_tmpfs_inode_ops = {
     .lookup    = tmpfs_lookup,
     .create    = tmpfs_create,
@@ -170,14 +207,19 @@ static const inode_ops g_tmpfs_inode_ops = {
     .rename    = nullptr,
     .link      = nullptr,
     .readlink  = nullptr,
-    .truncate  = nullptr,
+    .truncate  = tmpfs_truncate,
     .fallocate = nullptr,
     .getdents  = nullptr,
     .stat      = nullptr,
 };
 
-/* M2-2b 填 read / write / lseek / fsync。 */
-static const file_ops g_tmpfs_file_ops{};
+/* M2-2b 填 read / write；lseek / fsync 归 M2-3（syscall 层）。 */
+static const file_ops g_tmpfs_file_ops = {
+    .read  = tmpfs_fop_read,
+    .write = tmpfs_fop_write,
+    .lseek = nullptr,
+    .fsync = nullptr,
+};
 
 const inode_ops* tmpfs_inode_ops()
 {

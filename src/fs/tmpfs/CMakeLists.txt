@@ -10,6 +10,11 @@
 #   · dir.cpp     tmpfs_dir_t / tmpfs_dirent_t（名字树 + 创建序链）的 find/add/del；
 #   · namei.cpp   名字操作五回调：lookup / create / mkdir / unlink / rmdir。
 #
+# M2-2b 追加：
+#   · pages.cpp        通用页数据面（read / write / truncate / release_all），
+#                      只依赖 4 个 extern "C" 钩子，宿主单测可直接链接；
+#   · pages_kernel.cpp 4 个钩子的 kernel 实现（FPA / PHYACC_VA / ktime）。
+#
 # 目录真相独立于 dcache（vfs_0_2_0_tmpfs_struct_draft.md §2 / §3.4）。
 # =====================================================
 
@@ -18,6 +23,8 @@ set(Tmpfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/inode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/namei.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/pages.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/pages_kernel.cpp
 )
 
 add_library(Tmpfs_module OBJECT ${Tmpfs_SOURCE})
