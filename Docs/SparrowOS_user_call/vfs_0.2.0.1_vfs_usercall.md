@@ -6,11 +6,14 @@
 > `vfs_0_2_0_wbs_draft.md` §1/§2。
 >
 > 本文只回答一件事：**0.2.0.1 用最小的机制让 ring-3 程序真正摸到 VFS**。
-> 它不完成 0.2.1 的「initramfs 溶解成根」，也不立 kshell 级 view。
+> 它不完成 0.2.1 的「initramfs 溶解成根」；但 **0.2.0.1 就有 kshell 级 view**
+> （`kshell_view`），其根在 kshell 启动时自动挂载成一个空 tmpfs。
 
 ---
 
-## 0. 设计方决议（原话，2026-12-13）
+## 0. 设计方决议（2026-12-13）
+
+### 0.1 第一版原话（已修订，保留作历史）
 
 > 决议里面已经提到了0.2.0.1要接线用户态最简单的几个，但是0.2.0世代不消费
 > initramfs.img，不搞kshell级别的view,并且由于tmpfs_test的view隔离制度，我
@@ -20,35 +23,49 @@
 > file_t，0/1/2的三个特殊文件暂时不考虑纳入这个树，还是继续消费环。但是必须
 > 要有kshell命令mount 在先uexec才能open/close/read/write/lseek
 
+### 0.2 修订（设计方 2026-12-13，最终口径）
+
+> 不，我认为还是直接上kshell_view以及自动挂载为好，实际上比复制tmpfs_test的
+> view更好，kshell_view的根直接自动挂载。这个必须先改那个文档，然后M3继续，
+> 我最终决策还是同意不搞深拷贝。
+
+修订点：**放弃“共享 tmpfs_test view”**，改为 `kshell_view` + **根自动挂载**；
+**仍然不做深拷贝**（view 在进程间按引用传递）。原「必须先 mount 再 uexec」
+的前置随自动挂载取消；`tmpfs_test` 的私有 view 隔离保持不变，二者互不影响。
+
 拆成可执行条款：
 
 | # | 决议 | 落地 |
 |---|---|---|
-| D9 | 0.2.0.x **不溶解 initramfs.img**；用户程序仍由现有 initramfs 私有查表加载（`creat_user_process` 不变） | 不碰 `src/init/`、不改根挂载 |
-| D10 | **不立 kshell 级 view**；用户进程的 namespace 来源是 `tmpfs_test` 的私有 view | 新增 0.2.0.x 应急桥 `vfs_tmpfs_test_view_acquire()` |
+| D9 | 0.2.0.x **不溶解 initramfs.img**；用户程序仍由现有 initramfs 私有查表加载（`creat_user_process` 的 ELF 来源不变） | 不碰 `src/init/` 的 initramfs 查表 |
+| D10 | **立 kshell 级 view**：`kshell_view` 在 kshell 启动时创建，**根自动挂载一个空 tmpfs**；`uexec` 把它的引用传给用户进程 | 新增 `src/vfs/kshell_view.cpp` + `vfs_kshell_view_init/acquire`；kshell init 调用 |
 | D11 | fd 表正规化：每个 `process` 一棵 `{fd, file_t*}` 红黑树；节点存 `file_t*`（不是内嵌 `file_t`），**同一 `file_t` 可被多个表项共享**（refcount 各自 +1） | `process::fds` + `fd_lock`；本版**不建 handle 表**，`file_t::f_handle` 恒 0 |
 | D12 | fd 0/1/2 暂不纳入红黑树，继续沿用 `process::out[2]` 环 | `do_write` 的 fd 1/2 分支保留；fd≥3 才查树 |
 
-**前置（D10 的推论）**：kshell 上必须先执行
-`tmpfs_test mount / <max_pages> <max_inodes>`（即本文所说的“kshell 命令 mount”），
-再 `uexec ...`；否则用户进程拿不到 view，open 类调用返回 `-ENOENT`。
-
 ---
 
-## 1. 「复制 view」的口径 = `vfs_view_get` 共享，不是深拷贝
+## 1. kshell_view：自动挂载的空 tmpfs 根
 
-设计方原话是“复制 tmpfs_test 的 view”。本草案把它落成**引用共享**，理由：
+为什么不是“共享 tmpfs_test 的 view”：
 
-1. `mount` 对象属于**恰好一个** view（`mnt_view`），深拷贝挂载表需要 bind mount
-   语义（Linux `MS_BIND`），0.2.0 没有，也不该为应急措施引入。
-2. 共享 view 恰好满足需求：用户程序与 `tmpfs_test` 看到同一个 `/`、同一批
-   文件；用户进程写下的 `/u.txt`，`tmpfs_test fstat/readhex` 能直接读回，
-   这就是端到端验收的核心证据。
-3. 生命周期可控：`process->view` 持一个引用；`uexec` 同步跑完并收尸，
-   进程退出时 `vfs_view_put`，view 回到 `tmpfs_test` 手里。
+1. `tmpfs_test` 的价值是 **view 隔离回归**（私有挂载表、reset 后计数归零），
+   让生产用户进程挂到它的 view 上会把测试夹具和生产路径缠在一起；
+2. kshell 本来就该有“自己的 namespace”，0.2.1 把根换成 initramfs 内容时，
+   传递机制（`process->view`）不需要重做；
+3. 与深拷贝无关：**view 仍然是引用共享**（`vfs_view_get`），挂载表只有一份。
 
-若设计方要的是“独立挂载表但共享底层文件”，那属于 0.2.1 之后的 bind mount，
-本版明确不做。
+形状：
+
+- `kshell_view` 是 kshell 会话级对象，**内核启动后到关机前一直存活**；
+  初始 `refcount = 1`（kshell 自己持有），不随某条命令释放。
+- 启动时自动 `vfs_mount_tmpfs(view, "/", opts)`；`opts` 用固定默认值
+  （本草案建议 `max_pages = 4096`（16 MiB）、`max_inodes = 512`，可在
+  `kshell_view.h` 里改成 boot.cfg 项，但 0.2.0.1 先写死）。
+- 自动挂载失败（OOM / 参数错）→ `kshell_view == nullptr`，kshell 启动打印
+  一行 ERROR，但**不阻止 kshell 起来**；此时 `uexec` 拿不到 view，用户程序
+  open 类调用返回 `-ENOENT`。
+- `tmpfs_test` 继续 `vfs_view_create()` 自建私有 view；它与 `kshell_view`
+  共享全局 dcache/inode_hash（键含 sb），但挂载表互不可见。
 
 ---
 
@@ -109,9 +126,14 @@ struct process {
 ## 4. 进程侧生命周期
 
 ```
-kshell: tmpfs_test mount / 1024 256        // 建私有 view + 根挂载
+kshell 启动
+  → vfs_kshell_view_init()
+      vfs_view_create()                    // refcount = 1（kshell 持有）
+      vfs_mount_tmpfs(view, "/", defaults) // 根自动挂载（空 tmpfs）
+  → 失败：kshell_view = nullptr + 一行 ERROR，不阻止 kshell 启动
+
 kshell: uexec /tests/uvfs 200000
-  → uexec: vfs_tmpfs_test_view_acquire()   // view->refcount++
+  → uexec: vfs_kshell_view_acquire()       // view->refcount++
   → creat_user_process(pkg.view = view)    // 进程再 get 一次，持自己的引用
   → uexec 放掉自己的引用                    // 只剩 process 的引用
   → 用户程序 openat/read/write/...          // 路径从 process->view->root 起
@@ -123,9 +145,10 @@ kshell: uexec /tests/uvfs 200000
   创建失败不消费它，成功时进程 `vfs_view_get`。
 - `release_user_process` 失败路径（`TASK_STILL_ON_CPU` 等）不释放 PCB，
   因此也不 `vfs_view_put`；等下一次收尸成功再放。
-- `tmpfs_test reset` 在用户进程还活着时执行：view refcount > 1，
-  `vfs_view_put` 不会 delete（`mounts` 此时已卸空），view 对象留下等进程退出；
-  这是应急口径的已知毛边，正常用法（uexec 同步、返回后再 reset）不会碰到。
+- `kshell_view` 的 kshell 引用**永不释放**（内核不退场）；用户进程的引用在
+  收尸时归还，refcount 回到 1。
+- `tmpfs_test` 的私有 view 与 `kshell_view` 完全独立：`tmpfs_test reset`
+  不会碰 `kshell_view`，反之亦然。
 
 ---
 
@@ -133,32 +156,35 @@ kshell: uexec /tests/uvfs 200000
 
 **负向**
 
-1. 未 `tmpfs_test mount` 就 `uexec /tests/uvfs` → `uexec` 明确失败，串口有
-   `no view; run tmpfs_test mount / first`（或等价 marker）；不许 panic。
+1. `kshell_view` 初始化失败时（正常构建不会发生，可用调试开关模拟一次）→
+   `uexec` 明确失败、不 panic；用户程序 open 类调用 → `-ENOENT`。
 2. 用户程序 `openat("/nope", O_RDONLY)` → `-ENOENT`，程序按错误码退出。
 
-**正向（核心证据）**
+**正向（核心证据：根跨进程存活）**
 
 ```
-tmpfs_test mount / 1024 256
-uexec /tests/uvfs 200000          # 程序建 /u.txt → 写 hello → 读回 → fstat → close
-tmpfs_test open /u.txt 0          # 同一个 view，能看见用户程序建的文件
-tmpfs_test readhex <fd> 5         # DATA 68656c6c6f
-tmpfs_test close <fd>
-tmpfs_test reset
+uexec /tests/uvfs 200000          # 程序 A：openat("/u.txt",O_CREAT|O_RDWR) → 写 hello
+                                  #         → lseek → read 回 hello → fstat size=5
+                                  #         → close → 打印 UVFS_OK
+uexec /tests/uvfs_check 200000    # 程序 B：openat("/u.txt",O_RDONLY) → read 5 字节
+                                  #         → 打印 UVFS_PERSIST_OK 后 exit 0
 ```
 
-判据：`UVFS_OK` 出现在串口；`TMPFS_TEST_DATA 68656c6c6f`；
-`TMPFS_TEST_LEAK` 在 reset 后全 0。
+判据：
 
-**回归**：`uhello` / `uwrite` / `uwrite_seq` 逐字节行为不变；`run_vfs_host` /
-`run_tmpfs_host` 全绿；TCG `RESULT=KSHELL` + `REASON=MATCH`。
+- 串口出现 `UVFS_OK` 与 `UVFS_PERSIST_OK`，两次 `uexec` 的 exit 都是 0；
+- 程序 B 读到的字节是 `hello`（`UVFS_PERSIST_OK <hex>` 或等价 marker）；
+- 没有 `PANIC`。
+
+**回归**：`uhello` / `uwrite` / `uwrite_seq` 逐字节行为不变；`tmpfs_test` 的
+`basic.tmt`（SPDB）仍然全绿（证明私有 view 隔离没被 `kshell_view` 破坏）；
+`run_vfs_host` / `run_tmpfs_host` 全绿；TCG `RESULT=KSHELL` + `REASON=MATCH`。
 
 ---
 
 ## 6. 明确不做（防范围溢出）
 
-- initramfs 溶解、`kshell_view`、全局默认根（0.2.1）；
+- initramfs 溶解（0.2.1：把 `kshell_view` 的根从空 tmpfs 换成 initramfs 内容）；
 - handle 表 / `dup` / `dup2` / `fcntl` / `O_CLOEXEC` / `/proc/self/fd`；
 - 相对路径与 `chdir/getcwd`（0.2.0.1 只收绝对路径；`process->cwd` 仍不存在）；
 - `mkdir/rmdir/unlink/rename/...` 的 syscall 面（等 M4/M5 的内核语义稳定后
