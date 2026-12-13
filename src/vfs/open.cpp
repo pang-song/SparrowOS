@@ -611,6 +611,45 @@ int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
     return ret;
 }
 
+/* ═══════════════════════════════ statfs（按路径）═════════════════════════ */
+
+/* 路径解析跟随最终符号链接（Linux statfs 同 truncate）；跨挂载时 p.mnt 已是
+ * 目标 mount，直接取它的 sb。statfs 只读 sb 计数，不碰目录真相，故不取
+ * s_vfs_lock；后端自己用 s_lock 做一次计数快照（§5.2）。 */
+int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
+               sparrow_statfs* out)
+{
+    if (!view || !out) return vfs_err(EINVAL_V);
+
+    /* 空路径 = view 根（与 base 无关）；vfs_path_walk 本身把空串当 ENOENT。 */
+    const char*  eff_path = path;
+    const path_t* eff_base = base;
+    if (eff_path == nullptr || eff_path[0] == '\0') {
+        eff_path = "/";
+        eff_base = nullptr;
+    }
+
+    path_t p{};
+    int ret = vfs_path_walk(view, eff_base, eff_path, 0, &p);
+    if (ret != 0) return ret;
+
+    superblock_t* sb = p.mnt ? p.mnt->mnt_sb : nullptr;
+    if (sb == nullptr) {
+        path_put(p);
+        return vfs_err(ENOENT_V);
+    }
+
+    const super_ops* sop = sb->s_op;
+    if (!sop || !sop->statfs) {
+        path_put(p);
+        return vfs_err(EOPNOTSUPP_V);
+    }
+
+    ret = sop->statfs(sb, out);
+    path_put(p);
+    return ret;
+}
+
 /* ═══════════════════════════════ fsync ═══════════════════════════════════ */
 
 int vfs_fsync(file_t* f)

@@ -29,6 +29,7 @@
 struct vfs_view_t;
 struct file_t;
 struct sparrow_stat;
+struct sparrow_statfs;
 
 /* ── 打开 ──
  * `path` 相对 `base`；base == nullptr 按 view 根（0.2.0 无 cwd）。
@@ -86,6 +87,15 @@ int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
  *   · 取 inode 的 i_rwsem(write) 后调 i_op->fallocate；成功 0 / -errno。 */
 int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
                   uint32_t mode, uint64_t off, uint64_t len);
+
+/* ── 按路径 statfs（M6-2）──
+ * 路径解析**跟随最终符号链接**；空路径（nullptr 或 ""）按 view 根，忽略 base。
+ * 跨挂载时取路径最终所在 mount 的 `mnt_sb`；后端无 statfs → -EOPNOTSUPP；
+ * 无 view / 无根 / 路径不存在 → -ENOENT；out 为空 → -EINVAL。
+ * 成功返回 0，`*out` 由后端填满（sparrow_statfs 是 ABI 布局）。
+ * 后续 syscall 用 path 包一层即可。 */
+int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
+               sparrow_statfs* out);
 
 /* ── fsync（M2-5）──
  * `f_op->fsync` 为空（tmpfs 常态）→ 0；否则透传后端返回值。

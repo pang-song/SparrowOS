@@ -3025,6 +3025,228 @@ static void test_fallocate()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M6-2：statfs + 限额 / ENOSPC 对账
+ *
+ * 口径（结构草案 §5.2）：f_type=s_magic；f_bsize=f_frsize=4096；
+ * f_blocks=max_pages；f_bfree=f_bavail=max_pages-nr_pages；f_files=max_inodes；
+ * f_ffree=max_inodes-nr_inodes；f_namelen=s_max_name_len；f_flags=s_flags；
+ * f_fsid 是按 ABI 拆成两个 int32 的 s_dev。
+ *
+ * 另证：计数随写页/建 inode 下降、truncate/unlink 回升；max_pages 写满后
+ * 第 17 页 -ENOSPC；max_inodes 写满后 mkdir/create -ENOSPC；空 view / 不存在
+ * 路径 / 后端 statfs 为空三条错误面；收尾计数归零。
+ * ══════════════════════════════════════════════════════════════════════════ */
+static void test_statfs()
+{
+    const int E_INVAL      = e(EINVAL_V);
+    const int E_NOENT      = e(ENOENT_V);
+    const int E_NOSPC      = e(ENOSPC_V);
+    const int E_OPNOTSUPP  = e(EOPNOTSUPP_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "statfs: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 16, 8 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "statfs: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = mnt->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    inode_t*         root_inode = sb->s_root->d_inode;
+
+    /* ── 1. 新挂载的全量字段 ── */
+    sparrow_statfs st{};
+    check(vfs_statfs(view, nullptr, "/", &st) == 0, "statfs: root statfs");
+    check_u64(static_cast<uint64_t>(st.f_type), TMPFS_MAGIC,
+              "statfs: type == TMPFS_MAGIC");
+    check_u64(static_cast<uint64_t>(st.f_bsize), 4096, "statfs: bsize 4096");
+    check_u64(static_cast<uint64_t>(st.f_frsize), 4096, "statfs: frsize 4096");
+    check_u64(st.f_blocks, 16, "statfs: blocks 16");
+    check_u64(st.f_bfree, 16, "statfs: bfree 16");
+    check_u64(st.f_bavail, 16, "statfs: bavail 16");
+    check_u64(st.f_files, 8, "statfs: files 8");
+    check_u64(st.f_ffree, 7, "statfs: ffree 7 (root occupies one)");
+    check_u64(static_cast<uint64_t>(st.f_namelen), 255, "statfs: namelen 255");
+
+    /* f_flags 只反映 s_flags（0.2.0 恒 0），不是 f_flag 能力位。 */
+    check(sb->s_flags == 0 && st.f_flags == 0,
+          "statfs: f_flags == s_flags == 0");
+    check(st.f_fsid.val[0] ==
+              static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev)),
+          "statfs: fsid low half == s_dev low");
+    check(st.f_fsid.val[1] ==
+              static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev >> 32)),
+          "statfs: fsid high half == s_dev high");
+    check(st.f_spare[0] == 0 && st.f_spare[1] == 0 &&
+              st.f_spare[2] == 0 && st.f_spare[3] == 0,
+          "statfs: f_spare all zero");
+
+    /* 空路径 = view 根。 */
+    sparrow_statfs st_root{};
+    check(vfs_statfs(view, nullptr, "", &st_root) == 0 &&
+              st_root.f_blocks == 16,
+          "statfs: empty path resolves to view root");
+
+    /* ── 2. 写一页 + 建文件 → bfree / ffree 下降；truncate / unlink 回升 ── */
+    uint8_t pg[4096];
+    std::memset(pg, 0xAB, sizeof pg);
+
+    file_t* a = nullptr;
+    check(vfs_open(view, nullptr, "/a", O_RDWR | O_CREAT, 0644, &a) == 0,
+          "statfs: open /a");
+    if (a) {
+        check(vfs_write(a, pg, 4096) == 4096, "statfs: write one page to /a");
+    }
+    file_t* b = nullptr;
+    check(vfs_open(view, nullptr, "/b", O_RDWR | O_CREAT, 0644, &b) == 0,
+          "statfs: open /b");
+    if (b) vfs_file_put(b);
+
+    check(vfs_statfs(view, nullptr, "/", &st) == 0, "statfs: after /a + /b");
+    check_u64(info->nr_pages, 1, "statfs: nr_pages 1");
+    check_u64(info->nr_inodes, 3, "statfs: nr_inodes 3 (root,/a,/b)");
+    check_u64(st.f_bfree, 15, "statfs: bfree 15 after one page");
+    check_u64(st.f_ffree, 5, "statfs: ffree 5 after two inodes");
+
+    check(vfs_unlink(view, nullptr, "/b") == 0, "statfs: unlink /b");
+    check(vfs_statfs(view, nullptr, "/", &st) == 0, "statfs: after unlink /b");
+    check_u64(st.f_ffree, 6, "statfs: ffree back to 6");
+
+    check(vfs_truncate(view, nullptr, "/a", 0) == 0, "statfs: truncate /a to 0");
+    if (a) vfs_file_put(a);
+    check(vfs_statfs(view, nullptr, "/", &st) == 0, "statfs: after truncate /a");
+    check_u64(st.f_bfree, 16, "statfs: bfree back to 16");
+    check(vfs_unlink(view, nullptr, "/a") == 0, "statfs: unlink /a");
+    check(vfs_statfs(view, nullptr, "/", &st) == 0, "statfs: after unlink /a");
+    check_u64(st.f_ffree, 7, "statfs: ffree back to 7");
+
+    /* ── 3. max_pages 写满：第 16 页成功、第 17 页 -ENOSPC；删一页后再写 ── */
+    file_t* full = nullptr;
+    check(vfs_open(view, nullptr, "/full", O_RDWR | O_CREAT, 0644, &full) == 0,
+          "statfs: open /full");
+    if (full) {
+        bool wrote = true;
+        for (int i = 0; i < 16; ++i) {
+            if (vfs_write(full, pg, 4096) != 4096) wrote = false;
+        }
+        check(wrote, "statfs: 16 pages written");
+
+        check(vfs_statfs(view, nullptr, "/", &st) == 0,
+              "statfs: after 16 pages");
+        check_u64(info->nr_pages, 16, "statfs: nr_pages 16 (full)");
+        check_u64(st.f_bfree, 0, "statfs: bfree 0 when full");
+        check_u64(st.f_bavail, 0, "statfs: bavail 0 when full");
+
+        check(vfs_write(full, pg, 4096) == E_NOSPC,
+              "statfs: 17th page -> -ENOSPC");
+        check_u64(info->nr_pages, 16, "statfs: ENOSPC left nr_pages 16");
+
+        /* 截掉末页 → 释放 1 页；再在下一页写回 → 分配成功、bfree 再归 0。 */
+        check(vfs_truncate(view, nullptr, "/full", 15 * 4096) == 0,
+              "statfs: truncate /full to 15 pages");
+        check(vfs_statfs(view, nullptr, "/", &st) == 0,
+              "statfs: after truncate one page");
+        check_u64(st.f_bfree, 1, "statfs: bfree 1 after freeing one page");
+
+        check(vfs_lseek(full, 16 * 4096, SEEK_SET) == 16 * 4096,
+              "statfs: seek beyond EOF");
+        check(vfs_write(full, pg, 4096) == 4096,
+              "statfs: write succeeds after freeing a page");
+        check(vfs_statfs(view, nullptr, "/", &st) == 0,
+              "statfs: after refill");
+        check_u64(st.f_bfree, 0, "statfs: bfree 0 after refill");
+
+        check(vfs_truncate(view, nullptr, "/full", 0) == 0,
+              "statfs: truncate /full to 0");
+        vfs_file_put(full);
+        check(vfs_unlink(view, nullptr, "/full") == 0, "statfs: unlink /full");
+    }
+
+    /* ── 4. max_inodes 写满：8 个 inode（含根）用完后 mkdir/create -ENOSPC ── */
+    file_t* many[7] = {};
+    for (int i = 0; i < 7; ++i) {
+        char p[16];
+        std::snprintf(p, sizeof p, "/i%d", i);
+        check(vfs_open(view, nullptr, p, O_RDWR | O_CREAT, 0644, &many[i]) == 0,
+              "statfs: create inode file");
+    }
+    for (int i = 0; i < 7; ++i) {
+        if (many[i]) vfs_file_put(many[i]);
+    }
+    check(vfs_statfs(view, nullptr, "/", &st) == 0,
+          "statfs: after 7 inode files");
+    check_u64(info->nr_inodes, 8, "statfs: nr_inodes 8 (root + 7)");
+    check_u64(st.f_ffree, 0, "statfs: ffree 0 when inodes full");
+
+    check(vfs_mkdir(view, nullptr, "/xd", 0755) == E_NOSPC,
+          "statfs: mkdir at inode limit -> -ENOSPC");
+    {
+        file_t* xf = nullptr;
+        check(vfs_open(view, nullptr, "/xf", O_RDWR | O_CREAT, 0644, &xf)
+                  == E_NOSPC,
+              "statfs: create at inode limit -> -ENOSPC");
+        check(xf == nullptr, "statfs: failed create clears *out");
+    }
+
+    check(vfs_unlink(view, nullptr, "/i0") == 0, "statfs: unlink /i0");
+    check(vfs_statfs(view, nullptr, "/", &st) == 0,
+          "statfs: after freeing one inode");
+    check_u64(st.f_ffree, 1, "statfs: ffree 1 after unlink");
+    check(vfs_mkdir(view, nullptr, "/xd", 0755) == 0,
+          "statfs: mkdir succeeds after freeing an inode");
+
+    for (int i = 1; i < 7; ++i) {
+        char p[16];
+        std::snprintf(p, sizeof p, "/i%d", i);
+        check(vfs_unlink(view, nullptr, p) == 0, "statfs: unlink inode file");
+    }
+    check(vfs_rmdir(view, nullptr, "/xd") == 0, "statfs: rmdir /xd");
+
+    check_u64(info->nr_inodes, 1, "statfs: only root inode left");
+    check_u64(info->nr_pages, 0, "statfs: no pages left");
+    check(g_frames_outstanding == 0, "statfs: no frame leak");
+
+    /* ── 5. 错误面 ── */
+    sparrow_statfs est{};
+    vfs_view_t* empty_view = vfs_view_create();
+    check(empty_view != nullptr, "statfs: empty view_create");
+    if (empty_view) {
+        check(vfs_statfs(empty_view, nullptr, "/", &est) == E_NOENT,
+              "statfs: view without root -> -ENOENT");
+        vfs_view_put(empty_view);
+    }
+    check(vfs_statfs(view, nullptr, "/nope", &est) == E_NOENT,
+          "statfs: missing path -> -ENOENT");
+    check(vfs_statfs(view, nullptr, "/", nullptr) == E_INVAL,
+          "statfs: null out -> -EINVAL");
+
+    /* 后端 statfs 为空 → VFS 翻 -EOPNOTSUPP（不调后端）。 */
+    {
+        super_ops no_statfs{ sb->s_op->alloc_inode, sb->s_op->destroy_inode,
+                             nullptr, sb->s_op->put_super };
+        const super_ops* saved = sb->s_op;
+        sb->s_op = &no_statfs;
+        check(vfs_statfs(view, nullptr, "/", &est) == E_OPNOTSUPP,
+              "statfs: backend without statfs -> -EOPNOTSUPP");
+        sb->s_op = saved;
+    }
+
+    /* ── 6. 收尾：计数归零 ── */
+    check(vfs_statfs(view, nullptr, "/", &st) == 0, "statfs: final statfs");
+    check_u64(st.f_bfree, 16, "statfs: final bfree 16");
+    check_u64(st.f_ffree, 7, "statfs: final ffree 7");
+
+    root_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "statfs: umount / -> 0");
+    check(view->root == nullptr, "statfs: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "statfs: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "statfs: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -3594,6 +3816,9 @@ int main()
 
     // ── 14l. M6-1：truncate / fallocate（mode 0 / KEEP_SIZE / PUNCH_HOLE）──
     test_fallocate();
+
+    // ── 14m. M6-2：statfs + 限额 / ENOSPC 对账 ──
+    test_statfs();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

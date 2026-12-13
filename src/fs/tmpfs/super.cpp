@@ -21,7 +21,8 @@
 #include "fs/tmpfs/tmpfs_inode.h"
 
 #include "vfs/vfs.h"
-#include "abi/usercall_abi.h"   /* EINVAL_V / ENOMEM_V */
+#include "abi/usercall_abi.h"   /* EINVAL_V / ENOMEM_V / sparrow_statfs */
+#include "util/lock.h"          /* spinlock_interrupt_about_guard（s_lock） */
 
 /* 本模块另外两个 TU 提供的后端回调（inode.cpp）。VFS 只经 s_op 看到它们。 */
 inode_t* tmpfs_alloc_inode(superblock_t* sb);
@@ -38,11 +39,55 @@ void tmpfs_put_super(superblock_t* sb)
     sb->s_fs_info = nullptr;
 }
 
-/* statfs 归 M6：现在留空（VFS 翻 -EOPNOTSUPP）。 */
+/* ── statfs（M6-2，§5.2）──
+ *
+ * 计数（nr_pages / nr_inodes）与 max_* 一次在 `sb->s_lock` 内快照，避免
+ * 「blocks 和 bfree 来自不同时刻」的对账偏差；max_* 挂载后不变，锁外读也
+ * 安全，但一并放进临界区让快照语义只依赖一把锁。
+ *
+ * 负数保护：计数如果曾越界（不应发生），差值为负时钳到 0，绝不回绕成
+ * 天文数字——statfs 是只读汇总，不在这里断言内部不变量。 */
+int tmpfs_statfs(superblock_t* sb, sparrow_statfs* out)
+{
+    if (!sb || !out || !sb->s_fs_info) return -static_cast<int>(EINVAL_V);
+
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+
+    uint64_t max_pages  = 0;
+    uint64_t max_inodes = 0;
+    uint64_t nr_pages   = 0;
+    uint64_t nr_inodes  = 0;
+    {
+        spinlock_interrupt_about_guard g(sb->s_lock);
+        max_pages  = info->max_pages;
+        max_inodes = info->max_inodes;
+        nr_pages   = info->nr_pages;
+        nr_inodes  = info->nr_inodes;
+    }
+
+    __builtin_memset(out, 0, sizeof *out);   /* f_spare 全 0 */
+
+    out->f_type    = static_cast<int64_t>(sb->s_magic);
+    out->f_bsize   = static_cast<int64_t>(TMPFS_PAGE_SIZE);
+    out->f_frsize  = static_cast<int64_t>(TMPFS_PAGE_SIZE);
+    out->f_blocks  = max_pages;
+    out->f_bfree   = max_pages > nr_pages ? max_pages - nr_pages : 0;
+    out->f_bavail  = out->f_bfree;
+    out->f_files   = max_inodes;
+    out->f_ffree   = max_inodes > nr_inodes ? max_inodes - nr_inodes : 0;
+    out->f_namelen = static_cast<int64_t>(sb->s_max_name_len);
+    out->f_flags   = static_cast<int64_t>(sb->s_flags);
+    /* f_fsid 是两个 int32：按 ABI 布局低/高 32 位各一半（§5.2 / abi 头）。 */
+    out->f_fsid.val[0] = static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev));
+    out->f_fsid.val[1] =
+        static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev >> 32));
+    return 0;
+}
+
 const super_ops g_tmpfs_super_ops = {
     tmpfs_alloc_inode,
     tmpfs_destroy_inode,
-    nullptr,
+    tmpfs_statfs,
     tmpfs_put_super,
 };
 

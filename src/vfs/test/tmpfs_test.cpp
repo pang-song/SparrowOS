@@ -254,7 +254,8 @@ void print_usage(exec_log_slice& out)
               "  chdir <path>                            change cwd (must be a directory)\n"
               "  getcwd [size]                           print cwd path hex (no NUL)\n"
               "  truncate <path> <size>                  truncate REG by path\n"
-              "  fallocate <path> <mode> <off> <len>     preallocate / punch hole (M6-1)\n");
+              "  fallocate <path> <mode> <off> <len>     preallocate / punch hole (M6-1)\n"
+              "  statfs [path]                          print statfs (default /)\n");
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1362,6 +1363,56 @@ KURD_t cmd_fallocate(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：statfs（M6-2）
+//   · statfs [path]（tokens 2/3；缺省 path="/"）；
+//   · 成功打印类型/容量/文件数/名字上限/标志，供 SPDB 解析成 stat_* 变量；
+//   · 预期错误（ENOENT 2 / EOPNOTSUPP 95）→ TMPFS_TEST_ERR 正数 + 成功返回。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_statfs(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 2 && line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    const char* path = "/";
+    char path_buf[TMPFS_TEST_PATH_MAX];
+    if (line->token_count == 3) {
+        if (!token_to_cstr(line->tokens[2], path_buf, sizeof(path_buf))) {
+            return harness_err(out, "bad-path", LOC_FILE);
+        }
+        path = path_buf;
+    }
+
+    sparrow_statfs st{};
+    const int rc = vfs_statfs(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                              path, &st);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO,
+              "TMPFS_TEST_STAT type=%lld bsize=%lld blocks=%llu bfree=%llu "
+              "bavail=%llu files=%llu ffree=%llu namelen=%lld frsize=%lld "
+              "flags=%lld\n",
+              static_cast<long long>(st.f_type),
+              static_cast<long long>(st.f_bsize),
+              static_cast<unsigned long long>(st.f_blocks),
+              static_cast<unsigned long long>(st.f_bfree),
+              static_cast<unsigned long long>(st.f_bavail),
+              static_cast<unsigned long long>(st.f_files),
+              static_cast<unsigned long long>(st.f_ffree),
+              static_cast<long long>(st.f_namelen),
+              static_cast<long long>(st.f_frsize),
+              static_cast<long long>(st.f_flags));
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
 // ── tmpfs_test —— 夹具入口 ───────────────────────────────────
 // token_count < 2（无子命令）或 `help` → 打印用法 + TMPFS_TEST_OK；
 // 其余按 tokens[1] 分派。
@@ -1408,6 +1459,7 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "getcwd"))   return cmd_getcwd(line, out);
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
     if (token_is_literal(sub, "fallocate")) return cmd_fallocate(line, out);
+    if (token_is_literal(sub, "statfs"))   return cmd_statfs(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);
 }

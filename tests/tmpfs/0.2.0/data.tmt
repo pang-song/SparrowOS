@@ -100,6 +100,60 @@ unlink /s/f
 umount /s
 rmdir /s
 
+# ── 6b. M6-2：statfs + 限额 / ENOSPC 对账 ──
+#   · 根盘 16 页 / 64 inode：初始 bfree=16、ffree=63（根占 1）；
+#   · fallocate 一页 → bfree 15；unlink 后回 16；
+#   · 小盘 /s 2 页：写满后 bfree=0；第 3 页 fallocate → 28；打洞一页后 bfree=1；
+#   · 小盘 /i 2 inode：建 1 文件后 ffree=0；再建 → 28。
+statfs /
+expect stat_blocks == 16
+expect stat_bfree == 16
+expect stat_files == 64
+expect stat_ffree == 63
+expect stat_bsize == 4096
+expect stat_frsize == 4096
+expect stat_namelen == 255
+open /sf 0x242 0644 -> sf0
+fallocate /sf 0 0 4096
+close $sf0
+statfs /
+expect stat_bfree == 15
+unlink /sf
+statfs /
+expect stat_bfree == 16
+
+mkdir /s 0755
+mount /s 2 16
+open /s/f 0x242 0644 -> sf
+fallocate /s/f 0 0 8192
+statfs /s
+expect stat_blocks == 2
+expect stat_bfree == 0
+expect stat_files == 16
+expect stat_ffree == 14
+expect_err 28 fallocate /s/f 0 8192 4096
+statfs /s
+expect stat_bfree == 0
+fallocate /s/f 3 0 4096
+statfs /s
+expect stat_bfree == 1
+close $sf
+unlink /s/f
+umount /s
+rmdir /s
+
+mkdir /i 0755
+mount /i 16 2
+open /i/f 0x242 0644 -> ifd
+statfs /i
+expect stat_files == 2
+expect stat_ffree == 0
+expect_err 28 open /i/g 0x242 0644
+close $ifd
+unlink /i/f
+umount /i
+rmdir /i
+
 # ── 7. 清理 + 泄漏判据 ──
 leakcheck
 reset

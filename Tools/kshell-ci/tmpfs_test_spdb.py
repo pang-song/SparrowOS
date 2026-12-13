@@ -15,6 +15,9 @@
 # marker 协议（tmpfs_test_cmd_draft.md §5.6）：
 #   TMPFS_TEST_OK / _FD <n> / _VAL <n> / _DATA <hex> / _STAT ... / _LEAK ...
 #   TMPFS_TEST_DIRENT <name_hex> <ino> <off> <type>   getdents 的逐条记录
+#   TMPFS_TEST_STAT key=value key=value ...  statfs 汇总；每个数值键另存为
+#       runner 变量 `stat_<key>`（如 stat_blocks / stat_bfree），供紧跟的
+#       `expect stat_bfree == N` 使用。非数值/坏格式字段静默忽略（日志行不判失败）。
 #   TMPFS_TEST_ERR <正数 errno>            预期内的 syscall 错误（spdb-run 仍退出 0）
 #   TMPFS_TEST_HARNESS_ERR <code> [n]      命令/夹具本身失败 → 立即失败
 #
@@ -253,6 +256,19 @@ def execute_command(state, command, pending):
     rc, stdout, stderr, markers = run_spdb(state, command)
 
     vals = marker_values(markers)
+
+    # statfs 汇总：把所有数值键暴露成 `stat_<key>` 变量（STAT 不参与主值优先级）。
+    # 解析失败/非数值一律跳过，不让日志行把整条命令判失败。
+    for name, arg in markers:
+        if name != 'TMPFS_TEST_STAT':
+            continue
+        for tok in arg.split():
+            if '=' not in tok:
+                continue
+            key, value = tok.split('=', 1)
+            if not re.fullmatch(r'-?[0-9]+', value):
+                continue
+            state['vars'][f'stat_{key}'] = value
 
     # 1) 链路级事件：缺口 / 复位 → 立即失败，不能当 TMPFS_TEST_ERR。
     if rc == RC_GAP:
