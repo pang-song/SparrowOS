@@ -146,4 +146,33 @@ KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
     return uproc::ok(uproc::ev::COPY);
 }
 
+KURD_t write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
+{
+    if (p == nullptr || ksrc == nullptr)
+        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+    if (!user_range_ok(user_va, n))
+        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(ksrc);
+    uint64_t done = 0;
+    while (done < n) {
+        const uint64_t va = user_va + done;
+        leaf_pte pte;
+        if (!walk_user_pte(p->as, va, pte))
+            return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        /* 写方向比读多一条 RW：只读页 / CoW 未落地的页一律 EFAULT，
+         * 由用户态先把它写成可写（与 §3.4 的「不代替用户补页」一致）。 */
+        if ((pte.raw & PTE_US) == 0 || (pte.raw & PTE_RW) == 0)
+            return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+
+        uint64_t chunk = 0x1000ull - pte.page_off;
+        if (chunk > n - done) chunk = n - done;
+        void* dst = reinterpret_cast<void*>(
+            PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
+        for (uint64_t i = 0; i < chunk; ++i) ((uint8_t*)dst)[i] = src[done + i];
+        done += chunk;
+    }
+    return uproc::ok(uproc::ev::COPY);
+}
+
 }  // namespace user_mem

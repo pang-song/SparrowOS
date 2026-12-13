@@ -39,4 +39,9 @@ KURD_t read_u64(process* p, uint64_t user_va, uint64_t* kdst);
 /* 从用户 VA 连续拷 n 字节到内核缓冲 kdst（逐页校验 present + user）。 */
 KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
 
+/* 从内核缓冲 ksrc 连续写 n 字节到用户 VA（逐页校验 present + US + RW）。
+ * 镜像 read_span：整块 n 一次调用，内部按 4 KiB 页拆；`n == 0` 也返回
+ * EFAULT（与 read_span 同口径 —— 空长度不是「写成功」，调用方自己短路）。 */
+KURD_t write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n);
+
 }  // namespace user_mem

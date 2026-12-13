@@ -14,8 +14,9 @@
  * 0.2.0 起本文件同时承载 **VFS UABI**：sparrow_stat / sparrow_statfs /
  * sparrow_linux_dirent64 三个字节布局契约，外加 O_* / AT_* / S_IF* / DT_* 常量，
  * 布局与取值一律按 Linux x86_64 锚定（vfs_0_2_0_tmpfs_struct_draft.md §5.2）。
- * **syscall 调用号在 0.2.0.1 才追加**（vfs_0_2_0_wbs_draft.md §0.5 D7）；
- * 本版本只冻结结构体与常量，不登记任何新 nr。
+ * 0.2.0.0 只冻结结构体与常量；**调用号在 0.2.0.1 追加**
+ * （vfs_0_2_0_wbs_draft.md §0.5 D7 → vfs_0.2.0.1_vfs_usercall.md §3，
+ * 六个 nr 见本文件末尾「0.2.0.1 VFS syscall 号」段）。
  *
  * rax 编码（int 227 入口）：
  *     bits[63:62] = class
@@ -424,3 +425,39 @@ inline constexpr uint8_t DT_BLK     = 6;
 inline constexpr uint8_t DT_REG     = 8;
 inline constexpr uint8_t DT_LNK     = 10;
 inline constexpr uint8_t DT_SOCK    = 12;
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 0.2.0.1 VFS syscall 号（六个最小接线；全部 class 1 SHADOW）
+ *
+ * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3。
+ * 编号沿用 Linux x86_64（write 已在上面登记）；**只追加、不复用**。
+ *
+ * 参数一律走本项目 SysV 六寄存器 rdi/rsi/rdx/rcx/r8/r9 —— 不是 Linux 的
+ * r10 第四参。每个调用的寄存器含义见各自注释。
+ *
+ * 为什么全 class 1：VFS 路径会拿 `kmutex` / `krwlock` / `i_rwsem`，
+ * 必须跑在 priv_stack 影子体（IF=1）里，不能在 int 227 的 IF=0 直通段执行。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+/* read(fd, buf, len)：rdi=fd(>=3), rsi=用户 buf VA, rdx=len。 */
+inline constexpr uint64_t SPARROW_NR_READ   = 0;    // class 1 SHADOW
+/* close(fd)：rdi=fd(>=3)。 */
+inline constexpr uint64_t SPARROW_NR_CLOSE  = 3;    // class 1 SHADOW
+/* fstat(fd, statbuf)：rdi=fd(>=3), rsi=用户 sparrow_stat*。 */
+inline constexpr uint64_t SPARROW_NR_FSTAT  = 5;    // class 1 SHADOW
+/* lseek(fd, off, whence)：rdi=fd(>=3), rsi=off(int64 有符号), rdx=whence。 */
+inline constexpr uint64_t SPARROW_NR_LSEEK  = 8;    // class 1 SHADOW
+/* openat(dirfd, path, flags, mode)：rdi=dirfd(只认 AT_FDCWD),
+ * rsi=用户路径 VA（绝对路径）, rdx=flags, rcx=mode。 */
+inline constexpr uint64_t SPARROW_NR_OPENAT = 257;  // class 1 SHADOW
+
+inline constexpr uint64_t SPARROW_RAX_READ =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_READ);
+inline constexpr uint64_t SPARROW_RAX_CLOSE =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_CLOSE);
+inline constexpr uint64_t SPARROW_RAX_FSTAT =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FSTAT);
+inline constexpr uint64_t SPARROW_RAX_LSEEK =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_LSEEK);
+inline constexpr uint64_t SPARROW_RAX_OPENAT =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_OPENAT);

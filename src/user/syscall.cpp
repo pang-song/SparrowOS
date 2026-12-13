@@ -43,6 +43,9 @@
 #include "ktime.h"                            // 睡眠日志时间戳（只读）
 #include "user/user_obs.h"                    // 每任务 syscall 观测账本
 #include "user/user_mem.h"                    // ARCH_GET_* 写用户指针（0.1）
+#include "vfs/fd_table.h"                     // 每进程 fd 红黑树（0.2.0.1，M3-1）
+#include "vfs/file.h"                         // vfs_file_get / vfs_file_put
+#include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat
 #include "memory/all_pages_arr.h"             // stack_alloc（每线程内核栈）
 #include "arch/x86_64/abi/msr_offsets_definitions.h"  // IA32_FS_BASE / KERNEL_GS_BASE
 #include "arch/x86_64/cpuid_intel.h"          // rdmsr / wrmsr_func
@@ -1153,6 +1156,294 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
+ * 0.2.0.1 VFS 接线（M3-3）：openat / read / close / lseek / fstat
+ *                          + write 的 fd≥3 分支
+ *
+ * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3（语义与错误码）、
+ *       §2（fd 表）、§6（明确不做）；WBS M3-3。
+ *
+ * 三条共同边界：
+ *   · **只有 fd≥3 才有 VFS 语义**。0/1/2 不进 `process::fds`（D12），
+ *     read(0) / close(1|2) 一律 -EBADF；write(1|2) 仍走环（见 do_write）。
+ *   · **没有 view 就没有路径**：`p->view == nullptr` 时 openat → -ENOENT，
+ *     不偷偷落到某个 default view（Q16 口径）。
+ *   · **用户指针只经 user_mem**：坏页 / 非驻留 / 不可写 → -EFAULT，绝不在
+ *     内核里替用户触发缺页（内核态 #PF 会 panic）。
+ *
+ * 为什么这些调用必须是 class 1 SHADOW（不能像 mmap 那样走 IF=0 直通）：
+ * VFS 路径会拿 `kmutex`（fd_lock）、`krwlock`、`i_rwsem`，IF=0 下睡眠非法。
+ * 它们只在 `user_syscall_shadow_main`（priv_stack、IF=1）里执行；
+ * `user_syscall_dispatch` **不为**这五个 nr 加分支，落在那里按默认 -ENOSYS。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+/* 用户可见路径上限（含结尾 NUL）：openat 的 path 超过 1024 B 无 NUL →
+ * -ENAMETOOLONG。 */
+constexpr uint64_t USYS_PATH_MAX  = 1024;
+/* read / write 每次搬进/搬出内核缓冲的块大小（栈上，无堆分配）。 */
+constexpr uint64_t USYS_VFS_CHUNK = 1024;
+
+/* fd 参数是否落在用户可见的 VFS 区间 [VFS_FD_FIRST, VFS_FD_MAX)。
+ * 先在这里挡一次：uint64 → int 的窄化转换对巨值会截断成「像 3 的 fd」，
+ * 不能把截断后的值交给 vfs_fd_get 判。 */
+inline bool vfs_fd_arg_ok(uint64_t fd)
+{
+    return fd >= (uint64_t)VFS_FD_FIRST && fd < (uint64_t)VFS_FD_MAX;
+}
+
+/* 从用户 VA 拷 NUL 结尾路径到内核 dst（cap 字节，含 NUL）。
+ *
+ * 为什么按**页边界**分块而不是一次 `read_span(uva, cap)`：
+ * 短路径常落在页尾（如 "/a" 后紧跟未映射页），一次性读满 cap 会把
+ * 「NUL 之后的字节」也当必须可读，从而误报 -EFAULT。这里只读到
+ * 「本页末尾」或「NUL」为止，两者取先到者。
+ *
+ * 返回：0 = 已拷入且 NUL 结尾；-EFAULT = 坏指针/坏页；-ENAMETOOLONG = cap 内无 NUL。 */
+int copy_cstr_from_user(process* p, uint64_t uva, char* dst, uint64_t cap)
+{
+    if (p == nullptr || dst == nullptr || cap == 0) return -EFAULT_V;
+
+    uint64_t done = 0;
+    while (done < cap) {
+        uint64_t chunk = 0x1000ull - ((uva + done) & PAGE_MASK_4K);
+        if (chunk > cap - done) chunk = cap - done;
+
+        KURD_t k = user_mem::read_span(p, uva + done, dst + done, chunk);
+        if (error_kurd(k)) return -EFAULT_V;
+
+        for (uint64_t i = 0; i < chunk; ++i) {
+            if (dst[done + i] == '\0') return 0;
+        }
+        done += chunk;
+    }
+    return -ENAMETOOLONG_V;
+}
+
+/* ── openat(2)：rdi=dirfd, rsi=用户路径, rdx=flags, rcx=mode ──
+ * 0.2.0.1 只认 AT_FDCWD + 绝对路径（没有 cwd，也没有 dirfd 语义）。
+ * 成功返回 fd（≥3）；失败 -errno。 */
+int64_t do_openat(process* p, x64_standard_context_v2* frame)
+{
+    const int64_t  dirfd    = (int64_t)frame->rdi;
+    const uint64_t path_uva = frame->rsi;
+    const uint32_t flags    = (uint32_t)frame->rdx;
+    const uint32_t mode     = (uint32_t)frame->rcx;
+
+    if (dirfd != AT_FDCWD) {
+        pr_warn("[usys] openat: dirfd=%lld (only AT_FDCWD) -> EINVAL\n",
+                (long long)dirfd);
+        return -EINVAL_V;
+    }
+
+    char path[USYS_PATH_MAX];
+    const int ck = copy_cstr_from_user(p, path_uva, path, sizeof path);
+    if (ck < 0) {
+        pr_warn("[usys] openat: bad path ptr 0x%llx -> %s\n",
+                (unsigned long long)path_uva,
+                (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+        return ck;
+    }
+    if (path[0] != '/') {
+        /* 0.2.0.1 无 cwd：相对路径没有解析基准，直接拒。 */
+        pr_warn("[usys] openat: non-absolute path -> EINVAL\n");
+        return -EINVAL_V;
+    }
+
+    if (p->view == nullptr) {
+        pr_warn("[usys] openat: process has no view -> ENOENT\n");
+        return -ENOENT_V;
+    }
+
+    file_t* f = nullptr;
+    const int oret = vfs_open(p->view, nullptr, path, flags, mode, &f);
+    if (oret < 0) return oret;
+
+    /* vfs_open 给的这 1 个引用在 alloc 成功时由表项接管；
+     * alloc 失败则必须由我们放掉，否则 file/inode 泄漏。 */
+    int fd = -1;
+    const int aret = vfs_fd_alloc(p, f, &fd);
+    if (aret < 0) {
+        pr_warn("[usys] openat: fd alloc failed (%d) -> release file\n", aret);
+        vfs_file_put(f);
+        return aret;
+    }
+    return fd;
+}
+
+/* ── read(2)：rdi=fd, rsi=用户 buf, rdx=len ──
+ * 1 KiB 内核块循环「vfs_read → write_span」；返回累计字节数。
+ * 任何一步失败：已读 >0 按 short read 返回已读；否则返回该步的 -errno。
+ * 0 = EOF（不是错误）。 */
+int64_t do_read(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd  = frame->rdi;
+    const uint64_t uva = frame->rsi;
+    const uint64_t len = frame->rdx;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] read: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    int64_t total = 0;
+    if (len == 0) {                       /* read(fd, buf, 0) → 0，不碰用户指针 */
+        vfs_file_put(f);
+        return 0;
+    }
+
+    uint8_t kbuf[USYS_VFS_CHUNK];
+    while ((uint64_t)total < len) {
+        uint64_t want = len - (uint64_t)total;
+        if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
+
+        const int64_t got = vfs_read(f, kbuf, want);
+        if (got < 0) {
+            if (total > 0) break;         /* short read：已交付的字节优先 */
+            total = got;
+            break;
+        }
+        if (got == 0) break;              /* EOF */
+
+        KURD_t k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
+                                        (uint64_t)got);
+        if (error_kurd(k)) {
+            if (total > 0) break;         /* 已拷出的字节保留 */
+            pr_warn("[usys] read: bad user buf 0x%llx len=%lld -> EFAULT\n",
+                    (unsigned long long)(uva + (uint64_t)total), (long long)got);
+            total = -EFAULT_V;
+            break;
+        }
+
+        total += got;
+        if ((uint64_t)got < want) break;  /* 后端短读：EOF 或页洞边界 */
+    }
+
+    vfs_file_put(f);
+    return total;
+}
+
+/* ── write(2) 的 fd≥3 分支：rdi=fd, rsi=用户 buf, rdx=len ──
+ * 与环路径同形（分块 + 已写优先的 short write），但两侧都是 VFS。 */
+int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
+{
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] write: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    int64_t total = 0;
+    if (len == 0) {
+        vfs_file_put(f);
+        return 0;
+    }
+
+    uint8_t kbuf[USYS_VFS_CHUNK];
+    while ((uint64_t)total < len) {
+        uint64_t want = len - (uint64_t)total;
+        if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
+
+        KURD_t k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
+        if (error_kurd(k)) {
+            if (total > 0) break;
+            pr_warn("[usys] write: bad user buf 0x%llx len=%llu -> EFAULT\n",
+                    (unsigned long long)(uva + (uint64_t)total),
+                    (unsigned long long)want);
+            total = -EFAULT_V;
+            break;
+        }
+
+        const int64_t put = vfs_write(f, kbuf, want);
+        if (put < 0) {
+            if (total > 0) break;
+            total = put;
+            break;
+        }
+        total += put;
+        if ((uint64_t)put < want) break;  /* 后端短写：ENOSPC 等，返回已写部分 */
+    }
+
+    vfs_file_put(f);
+    return total;
+}
+
+/* ── close(2)：rdi=fd ── */
+int64_t do_close(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd = frame->rdi;
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] close: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+    return vfs_fd_close(p, (int)fd);
+}
+
+/* ── lseek(2)：rdi=fd, rsi=off（有符号）, rdx=whence ── */
+int64_t do_lseek(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd     = frame->rdi;
+    const int64_t  off    = (int64_t)frame->rsi;
+    const int      whence = (int)frame->rdx;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] lseek: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    const int64_t ret = vfs_lseek(f, off, whence);
+    vfs_file_put(f);
+    return ret;
+}
+
+/* ── fstat(2)：rdi=fd, rsi=用户 sparrow_stat* ──
+ * 结构体在内核栈上组好（144 B，ABI 冻结布局），一次 write_span 拷出。 */
+int64_t do_fstat(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd  = frame->rdi;
+    const uint64_t uva = frame->rsi;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] fstat: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    sparrow_stat st;
+    const int sret = vfs_fstat(f, &st);
+    if (sret < 0) {
+        vfs_file_put(f);
+        return sret;
+    }
+
+    KURD_t k = user_mem::write_span(p, uva, &st, sizeof st);
+    vfs_file_put(f);
+    if (error_kurd(k)) {
+        pr_warn("[usys] fstat: bad user ptr 0x%llx -> EFAULT\n",
+                (unsigned long long)uva);
+        return -EFAULT_V;
+    }
+    return 0;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
  * write — nr=1 / class=1（0.1 stdout/stderr 环）
  *
  * 参数：rdi=fd（1=stdout、2=stderr）、rsi=用户 buf VA、rdx=len。
@@ -1175,6 +1466,16 @@ int64_t do_write(process* p, x64_standard_context_v2* frame)
     const uint64_t fd  = frame->rdi;
     const uint64_t uva = frame->rsi;
     const uint64_t len = frame->rdx;
+
+    /* M3-3 分流：fd≥3 走 VFS（D12 —— 0/1/2 不进 fd 树，仍走下面的环）。
+     * 这一段是**新增**的，环路径（1/2 的逐字节/逐块语义、日志、阻塞点）
+     * 一字未动。 */
+    if (fd >= (uint64_t)VFS_FD_FIRST) {
+        if (fd < (uint64_t)VFS_FD_MAX) return do_write_vfs(p, fd, uva, len);
+        pr_warn("[usys] write: fd=%llu beyond fd table -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
 
     if (fd != OUT_FD_STDOUT && fd != OUT_FD_STDERR) {
         pr_warn("[usys] write: bad fd=%llu -> EBADF\n",
@@ -1460,8 +1761,8 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
  * 用户现场唯一副本在 t->uctx->xtd_ctx（try 入口已在 IF=0 临界区存好），
  * 这里只读它、最后写回 rax，绝不重新保存内核影子帧。
  *
- * M3.0 只接管 write（见 user_syscall_shadow_try 的门）；
- * M3.1 会把全部 class 1 路由到这里。
+ * M3.0 只接管 write；M3.1 放开全部 class 1；M3-3 起再加 VFS 五个
+ * （read / close / lseek / fstat / openat）+ write 的 fd≥3 分支。
  * ════════════════════════════════════════════════════════════════════════ */
 [[noreturn]] void user_syscall_shadow_main(task* t)
 {
@@ -1481,11 +1782,21 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
 
     int64_t ret;
     if (nr == SPARROW_NR_WRITE) {
-        ret = do_write(p, uf);            // 读 uf->rdi/rsi/rdx
+        ret = do_write(p, uf);            // 读 uf->rdi/rsi/rdx（1/2 环，≥3 VFS）
     } else if (nr == SPARROW_NR_FUTEX_WAKE) {
         ret = do_futex_wake(t, p, uf->rdi, uf->rsi);
+    } else if (nr == SPARROW_NR_READ) {
+        ret = do_read(p, uf);
+    } else if (nr == SPARROW_NR_CLOSE) {
+        ret = do_close(p, uf);
+    } else if (nr == SPARROW_NR_LSEEK) {
+        ret = do_lseek(p, uf);
+    } else if (nr == SPARROW_NR_FSTAT) {
+        ret = do_fstat(p, uf);
+    } else if (nr == SPARROW_NR_OPENAT) {
+        ret = do_openat(p, uf);
     } else {
-        /* 不应到达：门只放 write 进来。到达即说明入口门漏了，属内核 bug 线索。 */
+        /* 不应到达：门只放上面这些 nr 进来。到达即说明入口门漏了，属内核 bug 线索。 */
         pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
                 (unsigned long long)nr, (unsigned long long)t->get_tid());
         ret = -ENOSYS_V;
@@ -1515,8 +1826,10 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
  * 返回 true  = 已接管，**永不返回**（critical section 内配置 priv_ctx 后
  *             atomic_load() 切到 priv_stack）。
  *
- * M3.0 gate：只有 class 1 SHADOW + SPARROW_NR_WRITE。class 0/2 与 class 1
- * 的其他 nr（mmap/mprotect/munmap/brk）保持旧路径；M3.1 会放开全部 class 1。
+ * M3.0 gate：write + futex_wake；**M3-3 起再加 read / close / lseek /
+ * fstat / openat**（VFS 会睡眠拿锁，必须走影子）。class 0/2 与 class 1 的
+ * 其他 nr（mmap/mprotect/munmap/brk/thread_spawn）保持旧直通路径；
+ * 这五个 VFS nr **不会**在 user_syscall_dispatch 里得到 IF=0 直通。
  * ════════════════════════════════════════════════════════════════════════ */
 extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
 {
@@ -1525,7 +1838,14 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     const uint64_t entry_rax = frame->rax;
     if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
     const uint64_t nr = sparrow_syscall_nr(entry_rax);
-    if (nr != SPARROW_NR_WRITE && nr != SPARROW_NR_FUTEX_WAKE) return false;
+    /* 门：write（1/2 环 + ≥3 VFS）、futex_wake、以及 0.2.0.1 的 VFS 五个。
+     * 其余 class 1（mmap/mprotect/munmap/brk/thread_spawn）仍走旧直通。 */
+    if (nr != SPARROW_NR_WRITE && nr != SPARROW_NR_FUTEX_WAKE &&
+        nr != SPARROW_NR_READ && nr != SPARROW_NR_CLOSE &&
+        nr != SPARROW_NR_LSEEK && nr != SPARROW_NR_FSTAT &&
+        nr != SPARROW_NR_OPENAT) {
+        return false;
+    }
 
     /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。
      * 交回旧路径，由它统一报错。 */
@@ -1707,6 +2027,15 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] write wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        /* 影子门未接管（缺 priv_stack 等异常路径）时，fd≥3 会在这里以 IF=0
+         * 走到 VFS —— 那里要拿 kmutex / i_rwsem，IF=0 睡眠非法。宁可拒，
+         * 也不在直通路径碰 VFS；fd 1/2 的环路径不睡眠，照旧直通。 */
+        if (frame->rdi >= (uint64_t)VFS_FD_FIRST) {
+            pr_warn("[usys] write: fd=%llu >=3 without shadow -> EINVAL\n",
+                    (unsigned long long)frame->rdi);
             ret = -EINVAL_V;
             break;
         }
