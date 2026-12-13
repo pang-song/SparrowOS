@@ -1,6 +1,7 @@
 # 0.2 世代：VFS 与「RavenFS 2.0 再征服再咬合运动」— 设计草案
 
-> 草案 — 2026-12-11 初稿 / **2026-12-12 修订（切片重排 + 接口宿主驱动原则）**。
+> 草案 — 2026-12-11 初稿 / 2026-12-12 修订（切片重排 + 接口宿主驱动原则） /
+> **2026-12-13 修订（bdev 页缓存前移到 0.2.2.5 + 0.2.3 真压力回收；OOM-killer 移出 0.2，放 0.4）**。
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
 > 决策上下文进 git log；本文件只写「0.2 要做什么、怎么分层、按什么顺序」。
 >
@@ -10,7 +11,10 @@
 > - `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`（页缓存粒度与元数据形态）
 > - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`（对象化回收 / rmap / swap 反查）
 > - `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（旧 swap 草案，历史保留）
+> - `Docs/MemoryManagement/content_tree_draft.md`（页元数据唯一真值；ops 钩子见本仓 `ummu/host.h`）
 > - `Docs/ravenfs/README.md`（RavenFS 真值在外部仓）
+> - 外部 audit 探针真值：`../ravenfs/audit/`（只读独立校验器，8 个系统调用，可裁剪移植）
+> - 外部挂载模式契约：`../ravenfs/Docs/runtime_tech/01_mount_mode_contract.md`（mmap 后端 = 内核页缓存 offload）
 > - `Docs/ravenfs/porting_decisions.md`、`Docs/ravenfs/allocator_port_wheels_draft.md`
 > - 外部真值：`../ravenfs/Docs/disk_layout_v2.0.md`、`../ravenfs/include/disk_struct_v2.0.h`
 > - 外部教材：`../ravenfs/Docs/linux/ravenfs-linux-ko-defects.md`（D-1～D-18）
@@ -29,24 +33,37 @@ initramfs」，把 swap 拆成「原盘块设备换出」与「文件系统上 s
 顺序不是按「哪个最酷」，而是按「哪个最便宜地把接口证伪、且不把未定项混进同一跳」：
 
 ```
-0.2.0  VFS core + tmpfs（零载荷，kshell 驱动）+ 契约矩阵前置
-0.2.1  tmpfs 溶解 initramfs 为根（退役运行期 initramfs_lookup）
-0.2.2  对象页模型 + rmap + tmpfs file-backed mmap
-0.2.3  block 原盘 swap（kblk 窗口后端）+ kswapd + slot
-0.2.4  文件页缓存（块 I/O 背衬）+ 块设备文件
-0.2.5  RavenFS 2.0「再征服」只读挂载
-0.2.6  RavenFS 2.0 完全体（再征服再咬合主战场）
-0.2.7  swap 硬化：swapfile over RavenFS
-0.2.8  /dev + /proc 多样性
+0.2.0   VFS core + tmpfs（零载荷，kshell 驱动）+ 契约矩阵前置
+0.2.1   tmpfs 溶解 initramfs 为根（退役运行期 initramfs_lookup）
+0.2.2   对象页模型 + rmap + tmpfs file-backed mmap + msync
+0.2.2.5 块设备 inode + bdev address_space（fault/dirty/sync/evict/msync/fsync）
+        + 读写 mmap + 移植 audit 探针（只建机制，不施压）
+0.2.3   内存压力与回收：kswapd + 水位 + 原盘 swap 后端 + anon 换出
+        + bdev 干净页丢弃/脏页写回 + 真压力测试（只施压，不造机制）
+0.2.4   RavenFS 2.0「再征服」只读挂载
+0.2.5   RavenFS 2.0 完全体（再征服再咬合主战场）
+0.2.6   swap 硬化：swapfile over RavenFS
+0.2.7   /dev + /proc 多样性
 ```
 
-两条关键重排理由：
+四条关键重排理由：
 
 - **tmpfs 不是消耗品，是第一个真实的交付物**：它一落地就要把 initramfs 溶解成根、替掉
   运行期 `initramfs_lookup`，所以紧跟 VFS 骨架（0.2.1），不是收尾。
+- **bdev 页缓存前移到 0.2.2.5，且读写 mmap 一步到位**：块设备是「文件页缓存」最便宜的真
+  后端——只考 `fault → 块 I/O → 页框` 一条链，没有 inode/extent/dentry 的千层套路。把
+  读写 mmap 与 `sync/evict` 钩子一起落地，就能立刻拿 RavenFS 仓里成熟、只读、系统调用面
+  极小的 `audit`（`../ravenfs/audit/`）当 guest 载荷，跑出报告，把「inode 的 mmap 能力 +
+  address_space 的页框加载」一次证伪。这一步把旧的「0.2.4 文件页缓存」整块吸收，故旧
+  0.2.4 消解。
+- **0.2.3 只做「施压」这一件事**：页缓存的读写/回写机制已在 0.2.2.5 建好，0.2.3 只加
+  kswapd + 水位 + 原盘 swap 后端 + 压力场景，把三类页（tmpfs/`pure_mem_t` anon、bdev 干净、
+  bdev 脏）在同一个 shrinker 下各自走对政策。**OOM-killer 移出 0.2、放 0.4**（依赖多进程
+  与 RSS 记账，见 `uabi_versioning_draft.md` 多进程世代）；0.2.3 的测试止于 swap 容量内，
+  只证「压力下回收正确」，不证「杀伤」。
 - **swap 的「必须最后」只来自 RavenFS extent 依赖**（旧稿 §10.1 的 swapfile-over-VFS）。
   第一刀换成 kblk 原盘窗口作后端后，这个依赖消失；原盘 swap 只依赖对象页 + rmap + 块层，
-  比 RavenFS 便宜，理应前移。extent / 零分配 / 无递归那些硬约束留给 0.2.7 第二刀。
+  比 RavenFS 便宜，理应前移。extent / 零分配 / 无递归那些硬约束留给 0.2.6 第二刀。
 
 ---
 
@@ -65,6 +82,8 @@ initramfs」，把 swap 拆成「原盘块设备换出」与「文件系统上 s
 | **特殊设备** | `/dev/null`、`/dev/zero`、`/dev/console` 等无页背衬 inode |
 | **/proc** | 合成文件系统：读取时生成内容，不落盘、不占页 |
 | **swapfile** | 普通大文件作为 swap 后端；槽 → 文件偏移，经 extent map 解析 |
+| **bdev 页缓存** | 块设备 inode 的 address_space；读页从 kblk 抓、脏页写回、干净页可丢弃；读写 mmap 的背衬 |
+| **audit 探针** | 从 `../ravenfs/audit/` 裁剪移植进 guest 的只读校验器；是验证载荷，不是 VFS 契约 |
 
 > 机器事实（swapfile 的具体路径、容量、所在文件系统类型与 magic、实测数据）
 > 记在 `real_mechain_test`，**本仓不嵌**（宪法 §7.8）。本文件只写机制与判据。
@@ -72,6 +91,7 @@ initramfs」，把 swap 拆成「原盘块设备换出」与「文件系统上 s
 ### 1.2 明确不做（0.2）
 
 - 多进程 / `fork` / `clone` / `execve`（0.4）；
+- **OOM-killer**（依赖多进程与 RSS 记账，0.4）；0.2.3 只验压力下回收正确，不验杀伤；
 - 动态链接 / libc（1.0）；
 - 网络文件系统 / socket（0.5）；
 - 完整 dentry 缓存 / 符号链接 / 挂载命名空间；
@@ -126,7 +146,7 @@ file（一次 open：fd 指向它；offset + flags + fops + refcount）
 - **inode**：类型（普通/目录/设备/合成）、大小、权限、时间、`content_tree`（页缓存真值，
   见 `content_tree_draft.md`；inode 即 host，`INODE` class）、`iops`（lookup/create/unlink/truncate/...）。
 - **dentry**：0.2 先只做「父目录 + 名字 → inode」的即时查找，不做全局 dentry 哈希缓存；
-  `.`/`..` 在 0.2.8 补。
+  `.`/`..` 在 0.2.7 补。
 - **file**：`f_pos`、`f_flags`、`f_op`、引用计数；`read/write/lseek` 只改 `file`，不改进程全局。
 - **mount**：根挂载点 + 挂载表；0.2 只允许单根 + 若干固定挂载点。
 
@@ -148,8 +168,8 @@ tmpfs 需要什么、RavenFS 的 256B packed inode / extent / dentry 树需要�
 
 ### 3.3 路径解析（0.2 最小面）
 
-- 绝对路径 `"/a/b"`；相对路径依赖 `AT_FDCWD` + 当前目录（0.2.8 补 `chdir/getcwd`）；
-- 逐段 `lookup`；`.`/`..` 先拒绝或按字面处理，0.2.8 补；
+- 绝对路径 `"/a/b"`；相对路径依赖 `AT_FDCWD` + 当前目录（0.2.7 补 `chdir/getcwd`）；
+- 逐段 `lookup`；`.`/`..` 先拒绝或按字面处理，0.2.7 补；
 - 符号链接：0.2 不解析（返回 `-ENOSYS` 或 `-EINVAL`），留给后续；
 - 不追求 dentry 缓存性能；先保证正确性与单一代码路径。
 
@@ -167,7 +187,7 @@ VFS 存在的意义是**多样性**；而保证多样性的唯一工程手段，
    错误码，由后端（tmpfs / RavenFS / dev / proc）的真实能力共同定义；VFS 只做中立容器与
    路径解析，不先造一套「通用形状」再让后端适配。后端能做的，接口必须留出位置；后端做
    不到的，不假装有。
-5. **形状输入必须最先，实现可以最后**：RavenFS 驱动最后落地（0.2.5/0.2.6），但它的磁盘
+5. **形状输入必须最先，实现可以最后**：RavenFS 驱动最后落地（0.2.4/0.2.5），但它的磁盘
    形状（256B packed inode、`st_ino = idx+1`、四形态 extent、dentry B+ 树）必须在 0.2.0
    冻结 VFS core 之前，作为**设计输入**逐行过一遍本矩阵。真值现成：
    `src/include/init/trimmed_ravenfs_driver.hpp`（可 mount/read/write/truncate 的裁剪版驱动
@@ -186,9 +206,15 @@ VFS 存在的意义是**多样性**；而保证多样性的唯一工程手段，
 | `getdents64` | 目录树遍历 | 内存 dentry | 固定表 | 固定表 |
 | `ioctl` | `-ENOTTY` 起步，按需 | `-ENOTTY` | 设备私有 | `-ENOTTY` |
 
-**落地要求**：0.2.0 先用 tmpfs 把「行」跑通；0.2.5/0.2.6 用 RavenFS 把同一批行跑通；
-0.2.8 用 /dev、/proc 把「怪后端」也跑通。任何一行的语义只对 RavenFS 成立，
-都要在合并前重新讨论。
+**落地要求**：0.2.0 先用 tmpfs 把「行」跑通；0.2.2.5 用 bdev 页缓存补「文件页/读写 mmap」
+这一行并让 audit 当证人；0.2.4/0.2.5 用 RavenFS 把同一批行跑通；0.2.7 用 /dev、/proc 把
+「怪后端」也跑通。任何一行的语义只对 RavenFS 成立，都要在合并前重新讨论。
+
+**bdev 是第三个真后端（0.2.2.5）**：块设备 inode 自带 address_space，`fault` 从 kblk 读页、
+`sync` 回写脏页、`evict` 丢弃干净页、支持读写 `mmap`。它比 tmpfs 更接近文件页缓存的真实
+形态（背衬在盘上），又比 RavenFS 便宜（无 extent/dentry）；同时给 `read`/`mmap` 两行补上
+「tmpfs 之外」的第二个证人。它跑通后，RavenFS 只需替换「offset → 物理块」的寻址层即可
+复用同一条 fault/回写路径。
 
 ---
 
@@ -237,6 +263,43 @@ free → allocated → (resident) → dirty → writeback → clean
   QD1 固定成本 ~60µs，数据边际 ~0.198µs/KiB，「少发命令」是主要收益）；
 - 双桶转换用「驱逐 + 缩边」，不搬数据；
 - **v1 必须埋 live 率指标**，否则无法判断 32K 桶是否值得。
+
+### 5.5 回收钩子与内存压力（0.2.2.5 建机制 / 0.2.3 施压）
+
+页元数据真值仍以 `content_tree_draft.md` 为准；本节只定 VFS 侧「谁调谁」。
+
+**钩子已在宿主接口里，不是新造**：`content_host_ops`（`src/include/ummu/host.h`）已有
+`fault / evict / sync / truncate`；`chunk`（`src/include/ummu/chunk.h`）已有
+`RESIDENT / SWAPPED / FAULTING` 状态与 `map_count / pin_count`；`content_tree` 有全局
+存活链 `reg_next`（`ummu.cpp` 注释里的 kswapd 遍历口径）。0.2.2.5 的工作是把
+`evict/sync` 从空桩（`ummu.cpp` "H1 单一后端"）定契约并接上实现。
+
+回收政策按**背衬类型**分，不按 file/anon 名义：
+
+| 页类 | 背衬 | `evict` | `sync` |
+|---|---|---|---|
+| tmpfs（shmem）页、`pure_mem_t` anon 页 | RAM | 换出到 swap | 不适用 |
+| bdev 页缓存 | kblk | 干净→丢弃；脏→先 `sync` 再丢 | 脏页写回 kblk |
+
+kswapd 的收缩入口只做「挑 victim + 调 `evict`」，不关心底层是 swap 还是磁盘：
+
+```
+kswapd_shrink(nr):
+  遍历 content_tree 存活链（reg_next）
+  → 每 host 取候选链游标，挑 victim chunk
+  → 跳过 SWAPPED / FAULTING / pin_count>0 / writeback 中
+  → host->ops->evict(h, c)
+```
+
+**硬约束（违反即停）**：
+
+1. **回收路径零分配**：swap slot 与写回 bio buffer 在 swapon/挂载时预分配并 pin，回收途中
+   不得进堆、不得触发分配（沿用 §10.6 的零分配口径）。
+2. **不持页锁跨 I/O**：命中脏页先置 `writeback` 态、放锁、发 I/O，完成再清位；kswapd
+   跳过 writeback 中的页（§5.2）。
+3. **`pin_count>0` 不可回收**（`fault` 的 get-or-fill + pin 语义，`host.h`）。
+4. 锁序先成文再写代码（宪法 §3.3）：`swap_area.lock / host.lock / 块层` 的先后顺序进
+   `Docs/LockDiscipline.md`。
 
 ---
 
@@ -421,27 +484,41 @@ BAR/GOP 是**非页背衬 host**（不建 content_tree，见 `content_tree_draft
   否则测试无法比对；
 - 现有 kshell `meminfo` 与 `/proc/meminfo` 必须共用同一数据源，不允许两套统计；
 - 这同时吸收 D-1/D-11 的教训：**可观测性从第一天就在 kshell 有出口**（swap 第一刀即靠它
-  核对），`/proc` 只是把同一数据源搬到公开 ABI 面（0.2.8）。
+  核对），`/proc` 只是把同一数据源搬到公开 ABI 面（0.2.7）。
 
 ---
 
-## 10. swap（拆成两刀：原盘块设备 → 文件系统上 swapfile）
+## 10. 页回收、内存压力与 swap（0.2.3 主战场；拆两刀）
 
-> 2026-12-12 重排：旧稿把 swap 整体放在 0.2 末尾，理由是「swapfile over VFS 依赖
+> 2026-12-13 重排：0.2.3 从「单纯原盘 swap」升级为「真内存压力回收」。它不只换出 anon 页，
+> 还要在同一 shrinker 下处理 **bdev 页缓存**：干净页丢弃、脏页写回。三条路径共用一个对象页
+> 状态机与 rmap（R13），差异只在「槽 → LBA / extent / kblk 页」的寻址层。
+>
+> 2026-12-12 背景：旧稿把 swap 整体放在 0.2 末尾，理由是「swapfile over VFS 依赖
 > RavenFS extent」。第一刀把后端换成 **kblk 原盘窗口**，这个依赖消失——原盘 swap 只依赖
-> 对象页 + rmap + 块层，可以紧随 tmpfs 落地并在 kshell 里压测干净。文件系统上 swapfile
+> 对象页 + rmap + 块层，可以紧随页缓存落地并在 kshell 里压测干净。文件系统上 swapfile
 > 的 extent / 零分配 / 无递归硬约束，才留给 RavenFS 之后的第二刀。
+>
+> **OOM-killer 不在本刀**：它依赖多进程与 RSS 记账，放 0.4；0.2.3 的压力测试止于 swap
+> 容量内，只验「回收正确」，不验「杀伤」。
+>
+> **swap 机制细节独立成 `Docs/MemoryManagement/swap_design_draft.md`**（chunk 内槽编码、
+> 状态机、无反查表、passive-first）；本节只写切片、验收与不可协商的约束。
 
 ### 10.0 两刀划分
 
 | 刀 | 切片 | 后端 | 关键约束 | 依赖 |
 |---|---|---|---|---|
 | 第一刀：原盘 swap | 0.2.3 | `kblk::block_device` 窗口（整盘或分区窗口） | 无 FS、无 extent、无递归 | 对象页 + rmap + 块层 |
-| 第二刀：swapfile over RavenFS | 0.2.7 | 普通大文件，经 extent map 落到块层 | extent 预解析、零分配、pin、无递归 | 第一刀 + RavenFS 完全体 |
+| 第二刀：swapfile over RavenFS | 0.2.6 | 普通大文件，经 extent map 落到块层 | extent 预解析、零分配、pin、无递归 | 第一刀 + RavenFS 完全体 |
 
 第一刀的价值：用最便宜的换出对象（tmpfs 匿名页）+ 最便宜的换出地（原盘窗口）把
 swap-out/in、slot、kswapd、rmap、TLB shootdown 全部验干净，**不让 extent 与 FS 锁参与**；
 第二刀只补「文件 → extent → 块层」的映射与递归/pin 纪律。
+
+**0.2.3 除了 anon 换出，还负责 bdev 页缓存回收**（矩阵见 §5.5）：干净页直接丢弃，
+脏页先 `sync` 回写 kblk 再丢。swap 只处理 RAM 背衬页；块背衬页走丢弃/写回，二者共用同一
+对象页状态机与 rmap。
 
 ### 10.1 第二刀的目标形态：swapfile over VFS
 
@@ -466,39 +543,24 @@ swap-out/in、slot、kswapd、rmap、TLB shootdown 全部验干净，**不让 ex
 **建议**：先 **4K 保正确性**，32K 聚合作为 patch（与页缓存双桶同源）。
 （待拍板；若沿用 32K，需写明「4K 物理页如何映射进 32K 槽」。）
 
-### 10.3 关键结构
+### 10.3 关键结构（摘要）
 
-```
-swap_area（一次 swapon 的实例）
-  ├── 后端
-  │   ├── 第一刀：kblk::block_device 窗口（直接 LBA 寻址，无 extent 表）
-  │   └── 第二刀：file* / inode* + extent 表（文件偏移 → 块设备 + LBA，零分配）
-  ├── slot_bitmap            // 内存驻留（swapon 分配，swapoff 释放）
-  ├── lock
-  └── 统计（total/free/in/out）
+> 机制细节独立成 **`Docs/MemoryManagement/swap_design_draft.md`**；本节只留与切片相关的结论。
 
-swap_slot_table              // slot → (object handle, object_offset)
-                             // 换出登记、换入/释放清除；按 slot 分片
-```
+- **不建全局 `swap_slot_table`**：换出位置编码进 `chunk.real_address`，换入沿
+  `VA → binding → pages.find(off)` 找回 chunk，I/O cookie 带 `chunk*`。全局只留
+  swap 空间分配器（**`swap_space` 外部包装 `BCB_fnd_V5`**，2 bit/4K）做分配 + 对账，
+  不是反查表。
+- `swap_area`（0.2.3 单 area）= 后端窗口 + `area_id` + `slot_shift` + `swap_space`
+  （`BCB_fnd_V5` 管槽）+ lock + 统计。
+- 槽 4K；多页 chunk（`2^order`）占连续槽，一次 kblk I/O；要不到连续段就降级。
 
-- `slot_bitmap` **不入盘**：swap 是内存延伸，断电即废（旧结论保留）；
-- `swap_slot_table` 是对象化也逃不掉的全局结构（对象化草案 §7）；
-- 匿名页 node 同时记 `swap_slot`，与表互为校验。
+### 10.4 chunk 状态机（摘要）
 
-### 10.4 swap-out / swap-in
-
-```
-swap-out（kswapd）:
-  选候选页 → 加锁 → 分配 slot → 写 swap 后端（原盘窗口或文件，直接块 I/O）
-  → 若 dirty：先回写（文件页）或直接写（匿名页）
-  → rmap 改写所有 PTE 为 swap entry + TLB shootdown
-  → 释放物理帧 → 登记 swap_slot_table
-
-swap-in（#PF）:
-  看见 PTE = swap entry → swap_slot_table 查对象/偏移
-  → 读 swap 后端（可睡眠）→ 分配帧 → 恢复 PTE + shootdown
-  → 清 swap_slot_table / 释放 slot
-```
+- 状态：`RESIDENT / SWAPPED / FAULTING / SWAP_IN`；**`SWAP_OUT` 用 flag**（页仍 resident 可读）。
+- 换入只有**被动**热路径（#PF 发现 SWAPPED 才换回）；没有主动批量找回的热路径需求。
+- 等待点：`content_tree` 增加一个 per-tree 页等待队列；不在 `host.lock` 里睡眠。
+- `retire_chunk` 按 state 分身（RESIDENT 还帧 / SWAPPED 还槽）；`swapoff` 可选、0.2 不做。
 
 ### 10.5 rmap 是硬前置
 
@@ -516,7 +578,7 @@ swap-in（#PF）:
 1. **swap 路径零分配**：extent 表在 `swapon` 时解析完；换出/换入不得再走
    inode 查找、B+ 树遍历、页缓存分配。否则「为了换出一页而分配一页」。
 2. **不递归进页缓存**：swap 文件的页不得占用页缓存；swap 元数据（extent 表、
-   slot_bitmap、swap_slot_table）必须 pin，绝不能被换出。
+   slot_bitmap）必须 pin，绝不能被换出。
 3. **锁序成文**：`swap_area->lock` 与 VFS/inode/块层锁序写进 `Docs/LockDiscipline.md`；
    禁止在持有 swap 锁时调用可能睡眠的 FS 路径。
 4. **swapfile 不可变**：`swapon` 期间文件不得 truncate / 重分配 / 改元数据；
@@ -524,7 +586,7 @@ swap-in（#PF）:
 
 > 若 RavenFS 自身需要的元数据页被换出，会形成「换入需要先换入」的死锁。
 > 因此 RavenFS 的元数据（inode/B+ 树节点/日志）必须 pin，或 swap 只允许换出
-> 数据页。这一条要在 **0.2.6 完全体落地时就定**，不能等 0.2.7 swapfile 接上再补。
+> 数据页。这一条要在 **0.2.5 完全体落地时就定**，不能等 0.2.6 swapfile 接上再补。
 
 ### 10.7 swap 准入 / pin 规则
 
@@ -538,21 +600,31 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 - 扫描预算：每轮回收有上限；超过预算让出，不长时间占 CPU；
 - 唤醒：低水位触发 kswapd；高水位停止；水位口径与 `/proc/meminfo` 一致。
 
-### 10.9 验收（不通过就停）
+### 10.9 验收（0.2.3 = 真压力回收，不通过就停）
 
-第一刀（0.2.3）验 1/2/4/6（6 暂用 kshell `meminfo`，见 §9.3）与 7；标「二刀」的项随
-0.2.7 补验。
+0.2.3 是「内存压力」这一刀，验收必须同时覆盖三类页在同一个 shrinker 下的回收政策
+（矩阵见 §5.5）。标「二刀」的项随 0.2.6 补验。**OOM 不在本刀验**（0.4）。
 
-1. **正确性**：主动制造内存压力 → 匿名页（含 tmpfs 页）换出 → 再访问正确换入；校验和一致。
-2. **slot 复核**：`swap_slot_table` 与页 node 的 `swap_slot` 双向一致；swapoff 后全部释放。
-3. **swapfile on RavenFS（二刀）**：文件不连续（多 extent）时仍正确；extent 解析走 `swapon` 一次。
-4. **无递归/无死锁**：swap 压力下同时读文件，不出现「换入需换入」；原盘 swap 天然无递归，
+1. **anon 换出（tmpfs + `pure_mem_t`）**：把两类冷页吃到超过物理内存 → 换出到原盘窗口 →
+   再访问校验和一致；chunk 的槽编码与 `slot_bitmap` 双向一致，swapoff 后全部归还。
+2. **bdev 干净页丢弃**：只读 bdev 页缓存吃到超内存 → kswapd 丢弃干净页 → 再 fault 从 kblk
+   重读，内容一致（证明「丢弃」不是「换出」）。
+3. **bdev 脏页写回**：读写 mmap 写脏超过内存 → kswapd `sync` 写回 kblk → drop → 重读校验和
+   一致；`Dirty/Writeback` 计数正确回落。
+4. **混合压力**：anon + tmpfs + bdev-dirty 同时存在，三类页分别走对政策；无「换入需换入」
+   递归；kswapd 回收途中零分配（§5.5 硬约束 1）。
+5. **无递归/无死锁**：swap 压力下同时读文件，不出现换入递归；原盘 swap 天然无递归，
    二刀在 RavenFS 上重验。
-5. **页缓存不被 swap 页污染（二刀）**：`Cached` 不因 swap I/O 增长（第一刀 swap 页不进页缓存，
-   本条在文件页缓存落地到 0.2.4 后才有意义）。
-6. **计数器口径**：`SwapTotal/SwapFree/SwapCached` 与实际一致；`vmstat` 有 `pswpin/pswpout`。
-   第一刀用 kshell `meminfo` 核对，0.2.8 再收口到 `/proc`。
-7. **回归**：0.0/0.1/0.2 前序切片全绿；TCG `##KSH_READY##`；无 PANIC。
+6. **计数器口径**：`SwapTotal/SwapFree/SwapCached`、`Cached/Dirty/Writeback` 与实际一致；
+   `vmstat` 有 `pswpin/pswpout`。第一刀用 kshell `meminfo` 核对，0.2.7 再收口到 `/proc`。
+7. **边界**：压力测试**止于 swap 容量内，不触发 OOM**（OOM 0.4）；OOM 相关项不在本刀。
+8. **回归**：0.0/0.1/0.2 前序切片全绿；TCG `##KSH_READY##`；无 PANIC。
+
+**二刀（0.2.6）补验**：
+
+- swapfile 多 extent（不连续）时仍正确；extent 在 `swapon` 一次解析完；
+- `Cached` 不因 swap I/O 增长（swap 页不进页缓存；0.2.2.5 页缓存落地后才可判）；
+- RavenFS 上重验无递归/无死锁。
 
 ### 10.10 机器事实边界
 
@@ -562,30 +634,38 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 
 ---
 
-## 11. 0.2 切片（2026-12-12 重排）
+## 11. 0.2 切片（2026-12-13 重排）
 
 | 切片 | 内容 | 前置 | 判绿 |
 |---|---|---|---|
 | **0.2.0** | VFS core + tmpfs（零载荷）+ fd→handle→object + `process::out[2]` 泛化 fd 表 + `openat/read/write/close/lseek/fstat`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；fd 复用；无泄漏；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
 | **0.2.1** | tmpfs 溶解 initramfs 为根；运行期查表走 VFS | 0.2.0 | kshell 经 VFS 读 `/tests`、`/scripts`；运行期 `initramfs_lookup` 只剩 boot/init 消费者 |
 | **0.2.2** | 对象页模型 + rmap + tmpfs file-backed `mmap` + `msync` | 0.2.1 | mmap 与 read 同数据；多映射 unmap 正确；单地址空间 rmap 验证 |
-| **0.2.3** | **block 原盘 swap**：`kblk` 窗口后端、slot 分配、swap-out/in、kswapd、rmap | 0.2.2 | 压力换出/换入校验和一致；后端不经 FS 无递归；kshell `meminfo` 口径对 |
-| **0.2.4** | 文件页缓存（块 I/O 背衬）+ 块设备文件 | 0.2.3 | 读命中不发第二笔 I/O；块设备可读 |
-| **0.2.5** | RavenFS 2.0「再征服」只读挂载：superblock / 根 inode / `lookup` / `read` | 0.2.4 | 能列根目录、读文件；`st_ino = idx+1` |
-| **0.2.6** | RavenFS 2.0 完全体：write/truncate/punch/fsync + D-5/D-6/D-16 对照 | 0.2.5 | 卸载重挂读回一致；fsck-lite 过；契约四项过 |
-| **0.2.7** | swap 硬化：swapfile over RavenFS（extent 预解析、零分配、pin、无递归） | 0.2.3 + 0.2.6 | §10.9 全过（含多 extent、无递归） |
-| **0.2.8** | 多样性：`/dev` 字符/块设备 + `/proc` 计数器 + `getdents64` / `.`/`..` | 0.2.0 | `/dev/*` 语义正确；`/proc/meminfo` 与 kshell 同源；契约矩阵「/dev、/proc 列」全绿 |
+| **0.2.2.5** | **块设备 inode + bdev address_space（`fault/dirty/sync/evict/msync/fsync`）+ 读写 `mmap` + 移植 audit 探针；只建机制，脏页仅在 msync/close 回写、不主动驱逐** | 0.2.2 | audit 在好盘上 `pass`、变异盘上命中 BAD，且与 host audit 报告逐项一致；页框按 audit 实际触页懒加载（非整盘）；`mmap` 写 → `msync` → 重读一致 |
+| **0.2.3** | **内存压力与回收**：kswapd + 水位 + 原盘 swap 后端 + anon 换出（tmpfs/`pure_mem_t`）+ bdev 干净页丢弃/脏页写回；三类页同一个 shrinker | 0.2.2.5 | §10.9：真压力下三类页政策正确、校验和一致、零分配、无递归；**不触发 OOM**（OOM 0.4） |
+| **0.2.4** | RavenFS 2.0「再征服」只读挂载：superblock / 根 inode / `lookup` / `read` | 0.2.3 | 能列根目录、读文件；`st_ino = idx+1` |
+| **0.2.5** | RavenFS 2.0 完全体：write/truncate/punch/fsync + D-5/D-6/D-16 对照 | 0.2.4 | 卸载重挂读回一致；fsck-lite 过；契约四项过 |
+| **0.2.6** | swap 硬化：swapfile over RavenFS（extent 预解析、零分配、pin、无递归） | 0.2.3 + 0.2.5 | §10.9 二刀全过（含多 extent、无递归） |
+| **0.2.7** | 多样性：`/dev` 字符/块设备 + `/proc` 计数器 + `getdents64` / `.`/`..` | 0.2.0 | `/dev/*` 语义正确；`/proc/meminfo` 与 kshell 同源；契约矩阵「/dev、/proc 列」全绿 |
 
 > **为什么 tmpfs 紧跟 VFS 骨架、且先溶解 initramfs**：tmpfs 的第一个真实交付物就是
 > 把 initramfs 溶解成根、替掉运行期 `initramfs_lookup`；它同时是最便宜的后端，能把
 > VFS 每一行契约在没有块 I/O、没有 extent、没有锁竞争的情况下跑一遍。
 >
-> **为什么 swap 提前、拆两刀**：原盘 swap 只依赖对象页 + rmap + 块层，比 RavenFS 便宜；
-> 第一刀在 kshell + 内存压力下把换出/换入/rmap 验干净，第二刀（0.2.7）才面对 extent
-> 解析、零分配、无递归——不再把四个未定项混进同一跳。
+> **为什么 bdev 页缓存前移到 0.2.2.5、且读写 mmap 一步到位**：块设备是「文件页缓存」最
+> 便宜的真后端——只考 `fault → 块 I/O → 页框` 一条链，没有 extent/dentry。读写 mmap +
+> `sync/evict` 钩子一起落地后，就能把 RavenFS 仓里成熟、只读、系统调用面极小的 `audit`
+> （`../ravenfs/audit/`）裁成 guest 载荷，直接拿报告验证「inode 的 mmap + address_space
+> 的页框加载」。旧的「0.2.4 文件页缓存」被本切片整块吸收，故旧 0.2.4 消解。
 >
-> **为什么 RavenFS 排在机制之后**：机制（tmpfs / swap）先证伪 VFS 的中立面，RavenFS 最后
-> 上场接受契约；它的形状已在 0.2.0 前作为**设计输入**过矩阵（§4 规则 5），实现可以最后。
+> **为什么 0.2.3 只施压、不造机制**：机制（fault/dirty/sync/evict/msync）已在 0.2.2.5
+> 建好；0.2.3 只加 kswapd + 水位 + 原盘 swap 后端 + 压力场景，把三类页在同一个 shrinker
+> 下齐验。**OOM-killer 移出 0.2（放 0.4）**：它依赖多进程与 RSS 记账（`uabi` 多进程世代），
+> 0.2.3 只保证压力下回收正确、测试止于 swap 容量内不触发 OOM。
+>
+> **为什么 RavenFS 排在机制之后**：机制（tmpfs / bdev 页缓存 / swap）先证伪 VFS 的中立面，
+> RavenFS 最后上场接受契约；它的形状已在 0.2.0 前作为**设计输入**过矩阵（§4 规则 5），
+> 实现可以最后。
 >
 > **为什么 /dev、/proc 收尾**：它们是多样性验证，依赖的核心面此时已稳定；唯一被提前需要
 > 的是计数器，直接用已存在的 kshell `meminfo`（与 `/proc/meminfo` 同源，§9.3），`/proc`
@@ -606,11 +686,15 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 ## 12. ABI 面
 
 调用清单与 class 归属见 `uabi_versioning_draft.md` §5.2 / §10（建议，待拍板）。
-本文件只补两条实现约束：
+本文件只补四条实现约束：
 
-- `fsync/msync` 会等块 I/O → **class 2 BLOCK**（可睡眠），不能进 SHADOW 影子栈；
+- `fsync/msync`、bdev 脏页写回会等块 I/O → **class 2 BLOCK**（可睡眠），不能进 SHADOW 影子栈；
 - 设备与 /proc 的 `read/write` 与普通文件**同一 syscall 面**，由 fops 分派；
-- syscall 边界保持 Linux 形态（flag/errno/短读写/`struct stat` 布局），内核内部自造。
+- syscall 边界保持 Linux 形态（flag/errno/短读写/`struct stat` 布局），内核内部自造；
+- 块设备 inode 的读写 `mmap` 走与普通文件**同一套 fault/回写路径**（只是背衬换成 kblk），
+  不另开抓页分支。audit 探针需要的 syscall 面 = `open / fstat / lseek / read(gap) /
+  mmap / munmap / close / write`；逻辑块大小出口建议走 `fstat.st_blksize`（省
+  `ioctl(BLKSSZGET)`，见 §14）。
 
 ---
 
@@ -630,23 +714,55 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 | R10 | 再征服丢能力（D-5/D-6/D-16 重演） | 缺陷对照表逐条有测试，缺一条不判绿 |
 | R11 | VFS 被 tmpfs 形状绑架，RavenFS 来了只能硬塞 | 冻结 core 前用 trimmed driver 过 §4 矩阵；出现「只因为 tmpfs 方便」的字段 → 停 |
 | R12 | 把 boot/init 消费者也强行改 VFS | `initramfs_lookup` 退役只针对运行期；boot 期取 kernel.elf/panic.elf/ksym/boot.cfg 必须留 raw |
-| R13 | 原盘 swap 与文件页缓存两套换出路径不一致 | 共用同一对象页状态机与 rmap；差异只在「槽 → LBA / extent」的寻址层 |
+| R13 | 原盘 swap 与文件页缓存两套换出路径不一致 | 共用同一对象页状态机与 rmap；差异只在「槽 → LBA / extent / kblk 页」的寻址层 |
+| R14 | 大范围 mmap（audit 整盘映射）触发整盘页框/页表预分配 | 文件 mmap 必须 **稀疏 VMA + 缺页按需**；`mmap` 只登记区间，不得预填帧或整段建页表；验收看「触页数 ≪ 设备页数」 |
+| R15 | kswapd 回收途中自己分配 / 递归进被回收对象 | 回收路径零分配（slot/bio buffer 预分配 pin）+ 不持页锁跨 I/O + 跳过 pin/writeback；违反即停 |
+| R16 | bdev 写回与原盘 swap 同盘 alias / 锁序倒置 | 两个 kblk 窗口地址不重叠；`swap_area.lock / host.lock / 块层` 锁序先写进 `LockDiscipline.md` 再落代码 |
+| R17 | 移植 audit 时把 std 容器/libc 完整带进来，等于偷偷上 1.0 | 只许 audit-rt（极小 string/vector/sort/hash/printf + arena）与本文件 8 个 syscall；不链 libc/libc++ |
+| R18 | 0.2.2.5 的「建机制」被顺手做成「主动驱逐」，与 0.2.3 施压混跳 | 0.2.2.5 脏页只在 `msync/close` 回写、不启 kswapd；压力路径整体留 0.2.3 |
 
 ---
 
 ## 14. 待拍板
 
+**已定（2026-12-13）**
+
+- **OOM-killer 移出 0.2，放 0.4**：依赖多进程 + RSS 记账；0.2.3 只验「压力下回收正确」，
+  测试止于 swap 容量内。
+- **bdev 页缓存与读写 mmap 进 0.2.2.5**：只建机制（fault/dirty/sync/evict/msync/fsync），
+  不主动驱逐；压力回收留 0.2.3。旧 0.2.4 文件页缓存消解。
+- **swap 第一刀（0.2.3）就以 tmpfs / `pure_mem_t` anon 页为换出对象**；第二刀（0.2.6）
+  才面对 RavenFS extent。
+- ~~特殊设备可 mmap 吗~~ → **块设备（bdev）允许读写 mmap**；`/dev/zero` 等字符设备仍需
+  下面第 4 条单独拍。
+- **不建全局 `swap_slot_table`**：换出位置编码进 `chunk.real_address`，换入沿
+  `VA → binding → pages.find` 找回 chunk，I/O cookie 带 `chunk*`；全局只留 `slot_bitmap`
+  （见 §10.3）。
+
+**仍待拍板**
+
 1. **页缓存元数据形态**：固定 4K 数组 + 对象树（建议），还是纯对象树？
 2. **swap 槽粒度**：先 4K（建议）还是沿用旧 32K？
 3. **`/dev/random`** 是否进 0.2？熵源用 RDRAND/TSC 混合？
-4. **特殊设备可 mmap 吗**：`/dev/zero` 允许 `MAP_PRIVATE` 匿名式映射，还是统一 `-ENODEV`？
-5. ~~swap 是否允许换出 tmpfs 页~~ → **已定（2026-12-12）：第一刀就以 tmpfs 页为换出对象**（0.2.3），否则原盘 swap 无从验证。
-6. **RavenFS 元数据 pin 策略**：全部 pin，还是只 pin B+ 树/日志、数据页可换？
-7. **/proc 最小文件集**：§9.2 是否照此冻结？
-8. **kswapd 水位**：低/高水位按物理内存百分比还是固定值？
-9. **swapfile 槽表内存**：`swap_slot_table` 用数组还是分片哈希（稀疏大 swapfile）？
-10. **RavenFS 只读挂载的验收边界**：0.2.5 是否只要求「根目录 + 普通文件读」，
-    目录项/多级路径留到 0.2.8？
+4. **字符设备可 mmap 吗**：`/dev/zero` 允许 `MAP_PRIVATE` 匿名式映射，还是统一 `-ENODEV`？
+5. **RavenFS 元数据 pin 策略**：全部 pin，还是只 pin B+ 树/日志、数据页可换？
+6. **/proc 最小文件集**：§9.2 是否照此冻结？
+7. **kswapd 水位**：低/高水位按物理内存百分比还是固定值？
+8. **swap 槽分配结构**：`slot_bitmap` + 连续段扫描（建议，够 0.2 用），还是
+   类 RavenFS 的 free-runs 树（大 swapfile / 大量多页 chunk 再上）？
+9. **RavenFS 只读挂载的验收边界**：0.2.4 是否只要求「根目录 + 普通文件读」，
+   目录项/多级路径留到 0.2.7？
+10. **逻辑块大小出口**：`fstat.st_blksize`（建议，省一个 ioctl）还是实现
+    `ioctl(BLKSSZGET)`？audit 引导门 F1（`world_base_lba × lba == 4096`）依赖它。
+11. **audit 移植的运行时形态**：保留 `std::string/vector/sort` 只补运行时，还是换成
+    `audit-rt` 自有容器（更彻底去 std，但多改一层）？
+12. **`pread`**：内核现在补，还是 audit 侧用 `lseek + read` 垫？
+13. **audit 报告回传**：只走串口，还是落文件供 host 与现有 `audit` 报告逐项 diff
+    （建议后者，交叉验证更硬）？
+14. **页等待队列的落点**：在 `content_tree` 加一个 `bq`/wait_queue 字段（建议，per-tree
+    粗粒度），还是别的粒度？`FAULTING / SWAP_IN / SWAPOUT` 的等待者都睡这里。
+15. **`chunk.flags` / 新 state 落地**：按 §10.4 草案改 `src/include/ummu/chunk.h` +
+    `content_tree.h`（加 wait 字段），还是先在 draft 冻结一轮？
 
 ---
 
@@ -655,13 +771,20 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`
 - `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`
 - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`
+- `Docs/MemoryManagement/content_tree_draft.md`（页元数据真值；回收候选链 / kswapd 口径）
+- `Docs/MemoryManagement/swap_design_draft.md`（swap 机制独立草案：chunk 内槽编码 / 状态机 / 无反查表）
 - `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（历史）
 - `Docs/ravenfs/README.md`、`porting_decisions.md`、`allocator_port_wheels_draft.md`
 - 外部：`../ravenfs/Docs/disk_layout_v2.0.md`、`../ravenfs/include/disk_struct_v2.0.h`
+- 外部 audit 探针：`../ravenfs/audit/`（只读独立校验器，8 系统调用，可裁剪移植）
+- 外部挂载模式契约：`../ravenfs/Docs/runtime_tech/01_mount_mode_contract.md`
+  （mmap 后端 = 内核页缓存 offload；god 类 offload 模式的依据）
 - 外部教材：`../ravenfs/Docs/linux/ravenfs-linux-ko-defects.md`
 - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`
 - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`
-- `Docs/LockDiscipline.md`（锁序必须同步）
+- `Docs/LockDiscipline.md`（锁序必须同步：swap / host / 块层）
 - 代码真值（形状输入 / 复用基建）：`src/include/init/trimmed_ravenfs_driver.hpp`
   （裁剪版 RavenFS 驱动语义）、`src/include/block_device.hpp` + `src/block/`（kblk 块层，
-  原盘 swap 后端）、`src/include/init/initramfs_lookup.h`（退役范围判定）
+  原盘 swap 与 bdev 页缓存后端）、`src/include/ummu/host.h`（`content_host_ops` 的
+  `fault/evict/sync/truncate` 钩子）、`src/include/ummu/chunk.h`（chunk 状态 /
+  `map_count` / `pin_count`）、`src/include/init/initramfs_lookup.h`（退役范围判定）
