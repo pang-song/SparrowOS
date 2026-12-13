@@ -1,10 +1,12 @@
 # VFS 子系统模块（0.2.0 内核层）
 #
-# 当前只有测试夹具 test/tmpfs_test.cpp（M0-3 空壳：只注册 `tmpfs_test`
-# 一条命令 + help 文本；子命令在 M2 才实现）。VFS core 对象与 tmpfs 后端
-# 分别在 M1 / M2 追加进本模块。
+# 当前有测试夹具 test/tmpfs_test.cpp（M0-3 空壳：只注册 `tmpfs_test`
+# 一条命令 + help 文本；子命令在 M2 才实现）、core 对象（M1-1 object.cpp）
+# 与全局 dcache / inode_hash（M1-2）。view/mount 与 tmpfs 后端在 M1-3 / M2 追加。
 set(Vfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/object.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dcache.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/inode_hash.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/tmpfs_test.cpp
 )
 

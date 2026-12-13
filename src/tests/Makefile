@@ -132,7 +132,7 @@ clean:
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
-	rm -f vfs_host_test vfs_host_test.o ../vfs/object.o
+	rm -f vfs_host_test vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -283,13 +283,25 @@ run_abi_layout: abi_layout_test
 .PHONY: run_abi_layout
 
 # ────────────────────────────────────────────────────────────────
-# vfs_host_test — VFS 对象骨架（M1-1）宿主验收
-#   被测：../vfs/object.cpp + ../include/vfs/*.h —— 与 kernel.elf 同一份源。
-#   覆盖：inode 宿主偏移 / inode 销毁条件 / dentry 名字+父引用 / file 引用。
-#   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dentry d_lock 要用）。
+# vfs_host_test — VFS 对象骨架 + 全局 dcache / inode_hash 宿主验收
+#   被测：../vfs/{object,dcache,inode_hash}.cpp + ../include/vfs/*.h
+#         —— 与 kernel.elf 同一份源。
+#   覆盖：inode 宿主偏移 / inode 销毁条件 / dentry 名字+父引用 / file 引用；
+#         dcache 桶查找（正项/负项/跨 sb）/ d_drop / dput 归零进 LRU /
+#         drain_sb 收尾；inode_hash 增删查与 drain_sb。
+#   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dcache/d_lock 要用）。
 # ────────────────────────────────────────────────────────────────
-vfs_host_test: vfs_host_test.cpp ../vfs/object.cpp ../include/vfs/vfs.h ../utils/lock.o
-	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -o $@ $^
+VFS_OBJS = vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o \
+           ../utils/lock.o
+
+../vfs/%.o: ../vfs/%.cpp ../include/vfs/vfs.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+vfs_host_test.o: vfs_host_test.cpp ../include/vfs/vfs.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+vfs_host_test: $(VFS_OBJS)
+	$(CXX) -o $@ $(VFS_OBJS)
 
 run_vfs_host: vfs_host_test
 	./vfs_host_test

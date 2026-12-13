@@ -22,24 +22,6 @@
 /* wheels.asm 提供的 GPR-only memcpy（宿主测试链接到 libc 同名符号）。 */
 extern "C" void* memcpy(void* dst, const void* src, size_t n);
 
-namespace {
-
-/* 父引用递减：vfs_dentry_get 的逆操作。
- * 只减计数，**不递归释放**父——父归零后应先进 LRU，由 M1-2 的 dput /
- * 回收路径决定何时释放（回收顺序必须「先子后父」）。这里刻意不越界。 */
-void dentry_put_parent(dentry_t* d)
-{
-    dentry_t* parent = d->d_parent;
-    if (!parent) return;
-    {
-        spinlock_interrupt_about_guard g(parent->d_lock);
-        if (parent->d_count > 0) --parent->d_count;
-    }
-    /* 父计数到 0：留给 M1-2 dput 处理（见函数头注释）。 */
-}
-
-} // namespace
-
 /* ════════════════════════════ superblock ════════════════════════════ */
 
 superblock_t* vfs_sb_alloc(const super_ops* op, uint64_t magic, uint32_t max_name_len)
@@ -95,6 +77,10 @@ void vfs_inode_put(inode_t* ino)
     /* 仍有名字挂着：inode 不销毁（orphan 状态的清理由 unlink 路径驱动）。 */
     if (ino->i_nlink != 0) return;
 
+    /* 销毁前先摘全局身份表（未挂也安全）：避免 destroy_inode 释放后仍留在
+     * 桶链上，被 inode_hash_find 捞成悬垂指针。 */
+    inode_hash_remove(ino);
+
     superblock_t* sb = ino->i_sb;
     if (sb && sb->s_op && sb->s_op->destroy_inode) {
         sb->s_op->destroy_inode(ino);   /* 后端：先析构，再释放存储 */
@@ -138,15 +124,20 @@ void vfs_dentry_get(dentry_t* d)
 void vfs_dentry_free(dentry_t* d)
 {
     /* 前置：d_count == 0，且已从哈希 / LRU / sb / 父 d_subdirs / inode 别名链
-     * 全部摘下（摘链归 M1-2 的 d_drop/dput）。这里只释放名字与对象存储。 */
+     * 全部摘下（摘链归 dcache.cpp 的 d_drop / dput / dcache_drain_sb）。
+     * 这里只释放名字与对象存储，父引用统一走 dput——归零后由 dput 决定进 LRU
+     * 还是释放，禁止在这里裸减 d_count（那会把「进 LRU」的规矩拆成两套）。 */
     if (!d) return;
+
+    dentry_t* parent = d->d_parent;
+    d->d_parent = nullptr;        /* 先摘父，避免 free 后仍有回溯路径 */
 
     delete[] d->d_name;
     d->d_name = nullptr;
 
-    dentry_put_parent(d);
-
     delete d;
+
+    if (parent) dput(parent);
 }
 
 /* ══════════════════════════════════ file ═══════════════════════════ */
