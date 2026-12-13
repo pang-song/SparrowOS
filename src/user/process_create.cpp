@@ -39,6 +39,8 @@
 #include "user/process_map.h"
 #include "user/uproc.h"
 
+#include "vfs/view.h"                      // vfs_view_get（pkg->view 取引用）
+
 namespace {
 
 /* 默认 task 名 "uproc:<path 截断>"（最多 63 字符 + NUL）。 */
@@ -54,8 +56,10 @@ void build_task_name(const char* path, char* out, uint32_t cap)
 }
 
 /* ── PCB / task / AddressSpace / vm：镜像所有权在这里转移给 PCB ──
- * 成功返回 PCB；失败返回 nullptr，且镜像与部分对象已释放（零残留）。 */
-process* create_process_objects(elf_image& img, const char* task_name)
+ * 成功返回 PCB；失败返回 nullptr，且镜像与部分对象已释放（零残留）。
+ * view 借用：成功时进程取 1 个引用（收尸时 process_release_resources put）。 */
+process* create_process_objects(elf_image& img, const char* task_name,
+                                vfs_view_t* view)
 {
     process* p = new process{};
     if (p == nullptr) {
@@ -63,6 +67,11 @@ process* create_process_objects(elf_image& img, const char* task_name)
         elf_image_release(&img);          // 尚未转移，自己还
         return nullptr;
     }
+
+    /* 进程 namespace：借入 pkg->view，进程持自己的引用。
+     * 失败路径统一走 process_release_resources（由它 put），不写第二份回滚。 */
+    p->view = view;
+    if (view != nullptr) vfs_view_get(view);
 
     /* 镜像所有权：PCB 从此刻起负责归还。 */
     p->image_pbase = img.pbase;
@@ -186,7 +195,7 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
         task_name = default_name;
     }
 
-    process* p = create_process_objects(img, task_name);
+    process* p = create_process_objects(img, task_name, pkg->view);
     if (p == nullptr) {
         /* create_process_objects 已把镜像释放（或转移后由 teardown 释放）。 */
         return fail(uproc::fail(uproc::ENOMEM, uproc::ev::PROCESS));

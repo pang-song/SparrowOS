@@ -48,10 +48,16 @@
 #include "user/process_create.h"                     // creat_user_process
 #include "user/user_obs.h"                           // 观测账本打印
 
+#include "vfs/kshell_view.h"                         // vfs_kshell_view_acquire
+#include "vfs/view.h"                                // vfs_view_t / vfs_view_put
+#include "vfs/mount.h"                               // vfsmount_t（view->root）
+#include "vfs/superblock.h"                          // superblock_t->s_dev
+
 namespace {
 
 constexpr uint16_t UEXEC_ESRCH   = 3;
 constexpr uint16_t UEXEC_EIO     = 5;
+constexpr uint16_t UEXEC_ENOENT  = 2;
 constexpr uint16_t UEXEC_ENOMEM  = 12;
 constexpr uint16_t UEXEC_EINVAL  = 22;
 constexpr uint16_t UEXEC_EBUSY   = 16;
@@ -425,14 +431,32 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
 
     const uint64_t fpa_pages_before = FreePagesAllocator::get_free_bytes() >> 12;
 
+    /* ── namespace：取 kshell_view 的一个引用交给进程 ──
+     * 0.2.0.1 的根是 kshell 启动时自动挂载的空 tmpfs（见 vfs/kshell_view.cpp）。
+     * 拿不到 view（初始化失败）→ 明确失败，用户程序后续 open 类调用返回 -ENOENT。 */
+    vfs_view_t* view = vfs_kshell_view_acquire();
+    if (view == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[uexec] no kshell view (vfs_kshell_view_init failed?)\n");
+        return uexec_fail(UEXEC_ENOENT, uexec_ev::LOOKUP);
+    }
+
     user_process_creating_package pkg{};
     pkg.path       = path;
     pkg.launch_pid = fast_get_processor_id();
     pkg.affinity   = 0;
     pkg.name       = nullptr;
+    pkg.view       = view;   /* 借入：创建成功时进程自取一份，失败不消费 */
 
     KURD_t ck{};
     const uint64_t tid = creat_user_process(&pkg, &ck);
+
+    /* 归还 uexec 自己这份引用：成功时进程已持自己的引用，失败时进程未消费。
+     * 读 view_id / root_dev 在 put 之前——此刻 view 至少还被我们引用着。 */
+    const uint32_t view_id   = view->view_id;
+    const uint64_t root_dev  = view->root->mnt_sb->s_dev;
+    vfs_view_put(view);      /* 只剩 kshell 的引用（+ 进程成功时的引用） */
+
     if (tid == INVALID_TID) {
         out.print(klog::level::ERROR,
                   "[uexec] create %s failed reason=%u(%s) raw=0x%llx\n",
@@ -442,6 +466,12 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
                   static_cast<unsigned long long>(kurd_get_raw(ck)));
         return ck;
     }
+
+    /* 可检索的 namespace 证据（走 kshell 切片，不靠 dmesg 环）。 */
+    out.print(klog::level::NOTICE,
+              "[uexec] view id=%u root_dev=%llu\n",
+              static_cast<unsigned>(view_id),
+              static_cast<unsigned long long>(root_dev));
 
     out.print(klog::level::NOTICE,
               "[uexec] launched tid=%llu cpu=%u\n",

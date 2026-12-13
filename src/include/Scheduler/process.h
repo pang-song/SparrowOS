@@ -13,6 +13,7 @@ class process_vm_table;
 class task;
 struct out_ring;
 struct file_t;
+struct vfs_view_t;
 
 /* ────────────────────────────────────────────────────────────────────────
  * Scheduler/process.h — 用户进程 PCB（数据优先）
@@ -102,6 +103,10 @@ struct process {
      * 见 src/include/vfs/fd_table.h。 */
     rb_map<uint32_t, file_t*> fds;
     kmutex                    fd_lock;
+
+    /* 0.2.0.1：进程的 namespace（0.2.0.1 来自 kshell_view；0.2.1 起换成
+     * initramfs 根）。持 1 个引用，收尸时 vfs_view_put。nullptr = 无 view。 */
+    vfs_view_t* view = nullptr;
 
     // ── 观测账本（anon 页；reap 打印在 release 之前）──
     mem_obs mem = {};

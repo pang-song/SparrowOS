@@ -18,6 +18,7 @@
 #include "Scheduler/kthread_abi.h" // kthread_sleep_hres（作业有界等待的 10 ms 步长）
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
 #include "log/printk.h"          // now_ts_us()（commit 时对 ts=0 记录的兜底采样）
+#include "vfs/kshell_view.h"     // vfs_kshell_view_init（0.2.0.1：kshell 根自动挂载）
 
 #ifdef KERNEL_MODE
 #  include "arch/x86_64/core_hardwares/PortDriver.h"   // polling_puts（启动探针直写串口）
@@ -354,6 +355,11 @@ void kshell_v2::register_builtin_commands()
     register_rfs_log_kshell_v2_commands();
     register_sched_kshell_v2_commands();
     register_vfs_kshell_v2_commands();
+
+    // 0.2.0.1：kshell 会话级 view（空 tmpfs 根），自动挂载。
+    // 失败只打一次 ERROR（由 vfs_kshell_view_init 内 pr_err 负责），不阻止
+    // 后续命令可用；uexec 到时拿不到 view 会明确失败。
+    (void)vfs_kshell_view_init();
 }
 
 // ════════════════════════════════════════════════════════════════

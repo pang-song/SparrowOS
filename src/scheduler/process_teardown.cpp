@@ -24,6 +24,7 @@
 #include "log/printk.h"
 
 #include "vfs/fd_table.h"   /* M3-1：收尸时排空 process::fds */
+#include "vfs/view.h"       /* 0.2.0.1：收尸时归还 process::view 的引用 */
 
 namespace {
 
@@ -258,6 +259,14 @@ void process_release_resources(process* p, process_release_report* report)
      * 并从树里摘节点（RBTree 无析构函数，残留节点会泄漏）。
      * 失败回滚路径同样走这里，天然覆盖「进程创建到一半」的 fd 表。 */
     (void)vfs_fd_close_all(p);
+
+    /* ── 6.6) namespace 引用：先关 fd（放 inode 引用），再放 view
+     * （view 的 mount 还托着 sb）。顺序不能反。失败回滚路径同样走这里，
+     * 天然覆盖「进程创建到一半」。 */
+    if (p->view != nullptr) {
+        vfs_view_put(p->view);
+        p->view = nullptr;
+    }
 
     /* ── 7) PCB 最后释放（所有指向它的资源已归还）── */
     delete p;

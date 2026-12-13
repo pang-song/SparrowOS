@@ -39,6 +39,8 @@
 
 #include "abi/os_error_definitions.h"   // KURD_t
 
+struct vfs_view_t;
+
 struct user_process_creating_package {
     /* 必填：initramfs 扁平绝对路径（'/' 开头）。 */
     const char* path;
@@ -60,6 +62,10 @@ struct user_process_creating_package {
      * 下一个调度点认领。与 launch_pid 正交：只影响"入队后是否立刻踢目标核"，
      * 不改变落点。 */
     uint32_t launch_flags = 0;
+
+    /* 进程的 namespace（借入）。nullptr = 无 view（VFS 调用后续返回 -ENOENT）。
+     * 本函数成功时对 view 取 1 个引用；失败不消费。 */
+    struct vfs_view_t* view = nullptr;
 };
 
 /* 成功返回 tid（> 0），失败返回 INVALID_TID。

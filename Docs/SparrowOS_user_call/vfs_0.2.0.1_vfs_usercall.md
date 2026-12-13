@@ -66,6 +66,10 @@
   open 类调用返回 `-ENOENT`。
 - `tmpfs_test` 继续 `vfs_view_create()` 自建私有 view；它与 `kshell_view`
   共享全局 dcache/inode_hash（键含 sb），但挂载表互不可见。
+- **泄漏判据的副作用**：`kshell_view` 的根 inode/dentry 常驻全局表，所以
+  `tmpfs_test leakcheck` 从 0.2.0.1 起改用「相对最近一次根 mount 之前基线」
+  的增量；全局原值另打 `TMPFS_TEST_GLOBAL`（含常驻根，不为 0 是正常的）。
+  `expect_leak_zero` 仍断增量。详见 `tmpfs_test_cmd_draft.md` §5.4/§5.6。
 
 ---
 
