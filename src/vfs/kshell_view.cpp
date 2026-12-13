@@ -3,6 +3,7 @@
  *
  * 只做三件事：
  *   · vfs_kshell_view_init：vfs_view_create() + vfs_mount_tmpfs(view, "/")；
+ *     随后幂等建三个标准文件（/stdin.txt /stdout.txt /stderr.txt，D-3）；
  *     refcount=1 归 kshell，永不释放；失败保留 nullptr，不阻止 kshell 启动；
  *   · vfs_kshell_view_acquire：取一个引用交给调用者（uexec / process）；
  *   · vfs_kshell_view_borrow：调试借用，不加引用。
@@ -16,8 +17,10 @@
 #include "vfs/view.h"            /* vfs_view_t / vfs_view_create / get / put */
 #include "vfs/mount.h"           /* vfsmount_t（view->root 的类型） */
 #include "vfs/superblock.h"      /* superblock_t->s_dev */
+#include "vfs/open.h"            /* vfs_open（标准文件创建） */
+#include "vfs/file.h"            /* file_t / vfs_file_put */
 #include "fs/tmpfs/tmpfs.h"     /* vfs_mount_tmpfs / tmpfs_mount_opts_t */
-#include "abi/usercall_abi.h"    /* ENOMEM_V */
+#include "abi/usercall_abi.h"    /* ENOMEM_V / O_* */
 #include "boot/boot_cfg.h"        /* boot_cfg_view（kernel 侧只读视图） */
 #include "boot/boot_cfg_view.h"   /* knob_int（去中心化取值） */
 
@@ -32,6 +35,25 @@ vfs_view_t* g_kshell_view = nullptr;
  * tmpfs 私有 s_fs_info）。 */
 uint64_t g_root_max_pages  = VFS_KSHELL_ROOT_MAX_PAGES;
 uint64_t g_root_max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
+
+/* 0.2.0.x D-3：三个标准文件（/stdin.txt /stdout.txt /stderr.txt）是否全部
+ * 建好。false 时 uexec 不做输出 dump（避免每跳都刷一行 ENOENT）。 */
+bool g_stdio_ready = false;
+
+/* 建一个标准文件（幂等：O_CREAT 不带 O_TRUNC，已存在直接打开）。
+ * 成功 0，并把 vfs_open 给的引用立刻放掉（这里只关心名字存在）；
+ * 失败返回 -errno 并打一行 WARNING。 */
+int ensure_std_file(vfs_view_t* view, const char* path, uint32_t flags)
+{
+    file_t* f = nullptr;
+    const int rc = vfs_open(view, nullptr, path, flags, 0644, &f);
+    if (rc != 0) {
+        pr_warn("[vfs] kshell_view: create %s failed rc=%d\n", path, rc);
+        return rc;
+    }
+    vfs_file_put(f);
+    return 0;
+}
 
 /* 从 boot.cfg 读一个整数旋钮，缺失或非法都回退编译期默认。
  * 非法（键存在但值越界/语法错）额外打一行 WARNING，便于现场定位；
@@ -93,6 +115,19 @@ int vfs_kshell_view_init()
               static_cast<unsigned long long>(view->root->mnt_sb->s_dev),
               static_cast<unsigned long long>(opts.max_pages),
               static_cast<unsigned long long>(opts.max_inodes));
+
+    /* ── 标准文件（D-3 / D15）：fd 0/1/2 的落点 ──
+     * 幂等建法（O_CREAT 不带 O_TRUNC）：已存在就只打开再放掉，不抹内容。
+     * 任一个失败 → g_stdio_ready=false（uexec 的 dump 跳过、process_create
+     * 的 fd 安装会失败），但**不阻止 kshell 启动**——VFS 不可用不该连 shell
+     * 一起死掉，错误通过 WARNING + stdio_ready=false 暴露。 */
+    int sret = ensure_std_file(view, "/stdin.txt", O_RDONLY | O_CREAT);
+    if (sret == 0) sret = ensure_std_file(view, "/stdout.txt", O_WRONLY | O_CREAT);
+    if (sret == 0) sret = ensure_std_file(view, "/stderr.txt", O_WRONLY | O_CREAT);
+    g_stdio_ready = (sret == 0);
+
+    pr_notice("[vfs] kshell_view stdio %s (stdin.txt/stdout.txt/stderr.txt)\n",
+              g_stdio_ready ? "ready" : "UNAVAILABLE");
     return 0;
 }
 
@@ -112,6 +147,11 @@ vfs_view_t* vfs_kshell_view_acquire()
 vfs_view_t* vfs_kshell_view_borrow()
 {
     return g_kshell_view;
+}
+
+bool vfs_kshell_view_stdio_ready()
+{
+    return g_kshell_view != nullptr && g_stdio_ready;
 }
 
 bool vfs_kshell_view_limits(uint64_t* max_pages, uint64_t* max_inodes)

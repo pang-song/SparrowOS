@@ -858,7 +858,7 @@ static void test_view_mount()
 
 // ═══════════════════ M3-1 追加：每进程 fd 树（vfs/fd_table）═══════════════
 //
-// 形状：process::fds = rb_map<uint32_t, file_t*>，键 = fd（>=3），值 = file_t*。
+// 形状：process::fds = rb_map<uint32_t, file_t*>，键 = fd（0..255），值 = file_t*。
 // 引用账（D11）：
 //   · alloc 成功 → 表项**接管**调用方手里的 1 个引用（不额外 get）；
 //   · get 成功   → 额外取 1 个临时引用，由调用方 vfs_file_put；
@@ -916,10 +916,11 @@ static void test_fd_table_empty()
     check(got == reinterpret_cast<file_t*>(0x1), "fd_get failure leaves *out untouched");
     check(vfs_fd_close(p, 3) == E_BADF, "fd_close(empty, 3) -> EBADF");
 
-    // fd 0/1/2 不在这张表里（D12）
-    check(vfs_fd_get(p, 0, &got) == E_BADF, "fd_get(0) -> EBADF");
-    check(vfs_fd_get(p, 2, &got) == E_BADF, "fd_get(2) -> EBADF");
-    check(vfs_fd_close(p, 1) == E_BADF, "fd_close(1) -> EBADF");
+    // D-3 起 0/1/2 也是普通表项：空表上它们「不存在」，所以仍是 EBADF，
+    // 但语义是「表项缺失」而不是「保留给 console」。
+    check(vfs_fd_get(p, 0, &got) == E_BADF, "fd_get(empty, 0) -> EBADF");
+    check(vfs_fd_get(p, 2, &got) == E_BADF, "fd_get(empty, 2) -> EBADF");
+    check(vfs_fd_close(p, 1) == E_BADF, "fd_close(empty, 1) -> EBADF");
 
     int fd = -1;
     check(vfs_fd_alloc(nullptr, nullptr, &fd) == E_INVAL, "fd_alloc(null process) -> EINVAL");
@@ -953,20 +954,20 @@ static void test_fd_table_alloc()
 
     int fda = -1, fdb = -1, fdc = -1, fdd = -1;
     check(vfs_fd_alloc(p, a.f, &fda) == 0, "fd alloc first -> 0");
-    check(fda == 3, "fd alloc first -> fd 3");
+    check(fda == 0, "fd alloc first -> fd 0");
     check_u64(a.f->f_count, 1, "alloc takes over the caller's reference (no extra get)");
-    check(vfs_fd_alloc(p, b.f, &fdb) == 0 && fdb == 4, "fd alloc second -> fd 4");
-    check(vfs_fd_alloc(p, c.f, &fdc) == 0 && fdc == 5, "fd alloc third -> fd 5");
+    check(vfs_fd_alloc(p, b.f, &fdb) == 0 && fdb == 1, "fd alloc second -> fd 1");
+    check(vfs_fd_alloc(p, c.f, &fdc) == 0 && fdc == 2, "fd alloc third -> fd 2");
     check_u64(p->fds.size(), 3, "fd alloc: table holds 3 entries");
-    check(p->fds.contains(3) && p->fds.contains(4) && p->fds.contains(5),
-          "fd alloc: keys 3/4/5 present");
+    check(p->fds.contains(0) && p->fds.contains(1) && p->fds.contains(2),
+          "fd alloc: keys 0/1/2 present");
 
-    check(vfs_fd_close(p, 4) == 0, "fd close(4) -> 0");
+    check(vfs_fd_close(p, 1) == 0, "fd close(1) -> 0");
     check_u64(p->fds.size(), 2, "fd close: table holds 2 entries");
-    check(!p->fds.contains(4), "fd close: key 4 removed");
+    check(!p->fds.contains(1), "fd close: key 1 removed");
 
     check(vfs_fd_alloc(p, d.f, &fdd) == 0, "fd alloc after close -> 0");
-    check(fdd == 4, "fd alloc reuses the smallest free fd (4)");
+    check(fdd == 1, "fd alloc reuses the smallest free fd (1)");
     check_u64(p->fds.size(), 3, "fd alloc reuse: table holds 3 entries");
 
     check_u64(vfs_fd_close_all(p), 3, "fd close_all -> 3");
@@ -979,15 +980,15 @@ static void test_fd_table_alloc()
     delete p;
 }
 
-// ── 15. 填满 [3, 256)：第 254 个 -> -EMFILE；close_all 全部排空 ──
+// ── 15. 填满 [0, 256)：第 257 个 -> -EMFILE；close_all 全部排空 ──
 static void test_fd_table_full()
 {
     const int E_MFILE = -static_cast<int>(EMFILE_V);
-    const uint32_t want = VFS_FD_MAX - VFS_FD_FIRST;      // 253
+    const uint32_t want = VFS_FD_MAX - VFS_FD_FIRST;      // 256
 
     process* p = new process{};
 
-    // 253 个表项共享同一个 inode（file 仍是 253 个独立对象）。
+    // 256 个表项共享同一个 inode（file 仍是 256 个独立对象）。
     superblock_t* sb = make_sb(0x66660006ull);
     inode_t* ino = sb ? vfs_inode_alloc(sb) : nullptr;
     check(sb != nullptr && ino != nullptr, "fd full: shared inode fixture");
@@ -1013,9 +1014,9 @@ static void test_fd_table_full()
         last_fd = fd;
     }
 
-    check(alloc_fail == 0, "fd full: 253 sequential allocs succeed");
+    check(alloc_fail == 0, "fd full: 256 sequential allocs succeed");
     check(last_fd == static_cast<int>(VFS_FD_MAX - 1), "fd full: last fd == 255");
-    check_u64(p->fds.size(), want, "fd full: table holds 253 entries");
+    check_u64(p->fds.size(), want, "fd full: table holds 256 entries");
 
     const int E_INVAL = -static_cast<int>(EINVAL_V);
     (void)E_INVAL;
@@ -1025,7 +1026,7 @@ static void test_fd_table_full()
     check(overflow_fd == -1, "fd full: EMFILE leaves *out untouched");
     check_u64(p->fds.size(), want, "fd full: EMFILE does not change the table");
 
-    check_u64(vfs_fd_close_all(p), want, "fd full: close_all closes all 253");
+    check_u64(vfs_fd_close_all(p), want, "fd full: close_all closes all 256");
     check(p->fds.empty(), "fd full: close_all empties the tree");
     check_u64(p->fds.size(), 0, "fd full: size() == 0 after close_all");
 
@@ -1057,25 +1058,25 @@ static void test_fd_table_share()
 
     vfs_file_get(x.f);                       // 测试自留观察引用 -> 2
     int fd1 = -1, fd2 = -1;
-    check(vfs_fd_alloc(p, x.f, &fd1) == 0 && fd1 == 3,
-          "fd share: first entry -> fd 3 (takes over one ref)");
+    check(vfs_fd_alloc(p, x.f, &fd1) == 0 && fd1 == 0,
+          "fd share: first entry -> fd 0 (takes over one ref)");
     check_u64(x.f->f_count, 2, "fd share: count == 2 (table 1 + test observer)");
 
     vfs_file_get(x.f);                       // 再借一份交给第二个表项
-    check(vfs_fd_alloc(p, x.f, &fd2) == 0 && fd2 == 4,
-          "fd share: second entry -> fd 4 (same file_t)");
+    check(vfs_fd_alloc(p, x.f, &fd2) == 0 && fd2 == 1,
+          "fd share: second entry -> fd 1 (same file_t)");
     check_u64(x.f->f_count, 3, "fd share: count == 3 (two entries + observer)");
 
-    file_t** slot3 = p->fds.find(3);
-    file_t** slot4 = p->fds.find(4);
+    file_t** slot3 = p->fds.find(0);
+    file_t** slot4 = p->fds.find(1);
     check(slot3 != nullptr && slot4 != nullptr && *slot3 == *slot4,
           "fd share: both entries point at the same file_t");
 
-    check(vfs_fd_close(p, 3) == 0, "fd share: close(3) -> 0");
+    check(vfs_fd_close(p, 0) == 0, "fd share: close(0) -> 0");
     check_u64(x.f->f_count, 2, "fd share: close one only drops 1 ref");
     check_u64(p->fds.size(), 1, "fd share: one entry left");
 
-    check(vfs_fd_close(p, 4) == 0, "fd share: close(4) -> 0");
+    check(vfs_fd_close(p, 1) == 0, "fd share: close(1) -> 0");
     check_u64(x.f->f_count, 1, "fd share: second close leaves only the observer");
     check(p->fds.empty(), "fd share: table empty");
 
@@ -1095,7 +1096,7 @@ static void test_fd_table_get()
     if (!x.f) { drop_fd_fixture(x); delete p; return; }
 
     int fd = -1;
-    check(vfs_fd_alloc(p, x.f, &fd) == 0 && fd == 3, "fd get: alloc -> fd 3");
+    check(vfs_fd_alloc(p, x.f, &fd) == 0 && fd == 0, "fd get: alloc -> fd 0");
     check_u64(x.f->f_count, 1, "fd get: count == 1 before get");
 
     file_t* got = nullptr;

@@ -22,9 +22,16 @@ inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_PAGES  = 4096;  // 16 MiB
 inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_INODES = 512;
 
 /* 幂等：已初始化直接 0。
- * 创建 view（refcount=1，kshell 持有）+ vfs_mount_tmpfs(view, "/", opts)。
+ * 创建 view（refcount=1，kshell 持有）+ vfs_mount_tmpfs(view, "/", opts)，
+ * 随后幂等创建 `/stdin.txt`（空、只读）、`/stdout.txt`、`/stderr.txt`（写）。
  * 失败返回 -errno，且全局保持 nullptr（不阻止 kshell 启动）。 */
 int vfs_kshell_view_init();
+
+/* 0.2.0.x D-3：三个标准文件是否全部就绪（`/stdin.txt` / `/stdout.txt` /
+ * `/stderr.txt` 都建成功）。未初始化 / 任一建失败 → false。
+ * uexec 用它决定「收尸后 dump 输出文件」是否值得尝试；process_create
+ * 用它区分「view 有但 stdio 缺」的内部错误。 */
+bool vfs_kshell_view_stdio_ready();
 
 /* 成功返回带 1 个引用的 view（调用者负责 vfs_view_put）；
  * 未初始化或 view->root == nullptr → nullptr。 */

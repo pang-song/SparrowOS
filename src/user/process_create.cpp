@@ -40,6 +40,10 @@
 #include "user/uproc.h"
 
 #include "vfs/view.h"                      // vfs_view_get（pkg->view 取引用）
+#include "vfs/open.h"                      // vfs_open（fd 0/1/2 标准文件）
+#include "vfs/file.h"                      // file_t / vfs_file_put
+#include "vfs/fd_table.h"                  // vfs_fd_alloc
+#include "abi/usercall_abi.h"              // O_RDONLY / O_WRONLY / O_TRUNC
 
 namespace {
 
@@ -53,6 +57,57 @@ void build_task_name(const char* path, char* out, uint32_t cap)
         for (uint32_t i = 0; path[i] != '\0' && n + 1 < cap; ++i) out[n++] = path[i];
     }
     out[n] = '\0';
+}
+
+/* ── fd 0/1/2：标准文件安装（0.2.0.x D-3 / D15）──
+ * 依次打开 `/stdin.txt`（只读）、`/stdout.txt`（写 + truncate）、
+ * `/stderr.txt`（写 + truncate），并装成 fd 0/1/2。
+ *
+ * 为什么断言 fd 顺序：PCB 刚 new，fd 表必然为空，第一个 alloc 只能是 0。
+ * 不是 0/1/2 = 表被别处污染（内部错误），宁可回滚也不让进程带着错位的
+ * 标准 fd 跑起来。注意 alloc 成功时表项**已接管** file 引用，所以这里不能
+ * 再 put（否则 close_all 会二次释放）；回滚交给 process_release_resources。
+ *
+ * 成功 0；失败 -errno。调用方必须走 process_release_resources（排空 fd 表）。 */
+int install_stdio_fds(process* p, vfs_view_t* view)
+{
+    struct std_file {
+        const char* path;
+        uint32_t    flags;
+    };
+    /* 数组顺序即 fd 号。O_TRUNC 让每次 spawn 清空上一次的输出；uexec 在
+     * 下一次 spawn 之前就同步收尸 + dump，所以本次输出不会被下一次清掉。 */
+    static const std_file kFiles[3] = {
+        {"/stdin.txt",  O_RDONLY},
+        {"/stdout.txt", O_WRONLY | O_TRUNC},
+        {"/stderr.txt", O_WRONLY | O_TRUNC},
+    };
+
+    for (uint32_t want = 0; want < 3; ++want) {
+        file_t* f = nullptr;
+        const int oret = vfs_open(view, nullptr, kFiles[want].path,
+                                  kFiles[want].flags, 0644, &f);
+        if (oret < 0) {
+            pr_err("[uproc] stdio open %s (fd %u) failed rc=%d\n",
+                   kFiles[want].path, (unsigned)want, oret);
+            return oret;
+        }
+
+        int fd = -1;
+        const int aret = vfs_fd_alloc(p, f, &fd);
+        if (aret < 0) {
+            pr_err("[uproc] stdio fd alloc %s failed rc=%d\n",
+                   kFiles[want].path, aret);
+            vfs_file_put(f);          /* alloc 失败不消费引用 */
+            return aret;
+        }
+        if (fd != static_cast<int>(want)) {
+            pr_err("[uproc] stdio fd out of order: want=%u got=%d\n",
+                   (unsigned)want, fd);
+            return -static_cast<int>(EINVAL_V);   /* 表项已接管引用，回滚统一 close */
+        }
+    }
+    return 0;
 }
 
 /* ── PCB / task / AddressSpace / vm：镜像所有权在这里转移给 PCB ──
@@ -81,6 +136,19 @@ process* create_process_objects(elf_image& img, const char* task_name,
         path_get(p->cwd);
     }
 
+    /* ── fd 0/1/2：标准文件（D-3 / D15）──
+     * 有 view + 根才装；view == nullptr 时跳过（进程无 VFS，uexec 本来就会
+     * 先失败）。标准文件缺一个就整体失败：宁可 spawn 报 -ENOMEM/-ENOENT，
+     * 也不给进程一个「以为 stdout 是文件、其实是 EBADF」的半吊子起点。 */
+    if (view != nullptr && view->root != nullptr) {
+        const int sret = install_stdio_fds(p, view);
+        if (sret < 0) {
+            pr_err("[uproc] install stdio fds failed rc=%d -> rollback\n", sret);
+            process_release_resources(p, nullptr);   /* 排空 fd 表 + 放 view */
+            elf_image_release(&img);                 /* 镜像尚未转移 */
+            return nullptr;
+        }
+    }
     /* 镜像所有权：PCB 从此刻起负责归还。 */
     p->image_pbase = img.pbase;
     p->image_size  = img.size;

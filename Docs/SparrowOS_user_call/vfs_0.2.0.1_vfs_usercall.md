@@ -89,8 +89,9 @@ struct process {
   0.2.0.1 还没有 `dup`，但结构从一开始就允许共享，避免“表项内嵌 file_t”
   以后改不动。
 - **fd 分配**：从 3 起找最小空位；`>= SPARROW_FD_MAX (256)` → `-EMFILE`。
-- **fd 0/1/2**：不在树里；1/2 仍走 `process::out[]` 环。`read(0)` / `close(1)` /
-  `close(2)` 本版返回 `-EBADF`（没有 stdin，标准输出也不允许关闭）。
+- **fd 0/1/2**：0.2.0.1 时不在树里；**0.2.0.x D-3 已废止该特例**——0/1/2 是普通
+  表项，装 `/stdin.txt`（空、只读）、`/stdout.txt`、`/stderr.txt`；`read(0)` 读到
+  EOF，`close(1)` 合法，用户输出由 `uexec` 收尸后 dump。
 - **没有 handle 层**：0.2.0.1 的 `file_t::f_handle` 恒 0；`fd → file_t*` 直接
   映射。handle 表（全局不可复用号）推迟到真正需要跨进程/`SCM_RIGHTS`/`dup`
   的切片，WBS 里注明欠账。

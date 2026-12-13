@@ -437,8 +437,8 @@ M4–M7（tmpfs 完全体剩余）的顺序。
    全局不可复用号的切片。
 2. **只支持绝对路径 + `AT_FDCWD`**：没有 `process->cwd`，`chdir/getcwd` 未接；
    相对路径 `-EINVAL`。
-3. **fd 0/1/2 仍是特例**（D12）：1/2 走 `out[2]` 环，`read(0)`/`close(1|2)` → `-EBADF`；
-   console 泛化未做。
+3. ~~fd 0/1/2 仍是特例（D12）~~ **已由 D-3 解决**：0/1/2 是普通表项，
+   分别装 `/stdin.txt`、`/stdout.txt`、`/stderr.txt`；`out_ring` 仅剩兼容代码，D-4 清。
 4. **`kshell_view` 根参数写死**（4096 页 / 512 inode）：尚未接 boot.cfg。
 5. **泄漏判据改增量**：`tmpfs_test leakcheck` 从 0.2.0.1 起报「相对根 mount 前基线」的
    增量；全局原值见 `TMPFS_TEST_GLOBAL`。
@@ -461,7 +461,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 |---|---|---|---|
 | D-1 | cwd + `chdir/getcwd` | `process->cwd` 初始 `/`；相对路径从 cwd 解析；`chdir(80)` / `getcwd(79)` SHADOW；收尸 `path_put(cwd)` 在 `vfs_view_put` 之前 | 用户程序 `chdir("/a")` → `getcwd` 得 `/a`；相对 `openat("f")` 命中 `/a/f`；跨子挂载 `..` 与 getcwd 正确；旧回归绿 |
 | D-2 | kshell_view 参数接 boot.cfg | `vfs.kshell.max_pages` / `vfs.kshell.max_inodes`，缺失回退 4096/512；非法值回退（warning 入 dmesg 环） | **已落地 2026-12-14**：`[uexec] view ... root_pages=<n> root_inodes=<n>` 可见；自定义 1234/77 生效，0/超大值回退 4096/512 |
-| D-3 | fd0/1/2 正规化 | 见 D15；`uexec` 收尸后 dump `/stdout.txt`、`/stderr.txt`；`read(0)` 读到 EOF；`close(1)` 合法 | `uvfs`/`uvfs_check` 的 marker 经 dump 仍上串口；`write(1)` 落 `/stdout.txt` 可被 VFS 复核；旧 `console_ring_0_1*` 标记退役 |
+| D-3 | fd0/1/2 正规化 | 见 D15；`uexec` 收尸后 dump `/stdout.txt`、`/stderr.txt`；`read(0)` 读到 EOF；`close(1)` 合法 | **已落地 2026-12-14**：fd 空间 0..255；`uvfs` 断言 `fstat(1).st_size=8`、`fstat(0).st_size=0`；marker 经 dump 上串口；旧 `console_ring_0_1*` 的字节统计退役 |
 | D-4 | 文档/契约清扫 | D13 引用计数口径、D17 影子策略、D18 缓冲驻留；删除 `f_handle` 的过期注释 | 文档与代码一致；无「未验证却标绿」表述 |
 
 顺序：**D-1 → D-2 → D-3 → D-4**。D-3 会改变用户输出通道，放在最后并单独回归。

@@ -14,7 +14,9 @@
  *   6. close(fd) == 0；
  *   7. chdir("/") == 0 且 getcwd(buf,64) == 2、buf == "/"（初始 cwd）；
  *   8. 相对路径 openat("rel.txt", O_RDWR|O_CREAT|O_TRUNC) → 写 "cwd" → close；
- *   9. 打印 UVFS_OK + exit(0)。
+ *   9. 打印 UVFS_OK；
+ *  10. fd 证据（D-3）：fstat(1).st_size == 8（刚写的 "UVFS_OK\n"）、
+ *      fstat(0).st_size == 0（空 stdin），再 exit(0)。
  *
  * 失败码：exit(3) = openat 拿不到 fd；exit(5) = 后续任一步断言失败。
  * 无 libc / 无 STL：输出一律单次 user_write(1, ...)。
@@ -133,5 +135,17 @@ void user_main()
 
     /* 9. 全过 -------------------------------------------------------- */
     (void)emit("UVFS_OK\n", sizeof("UVFS_OK\n") - 1);
+
+    /* 10. fd 证据（0.2.0.x D-3）--------------------------------------
+     * fd1 现在是普通 tmpfs 文件 `/stdout.txt`，刚写的 8 字节必须从 VFS 查得到
+     * （证明 write 不再走 console 环）；fd0 = `/stdin.txt` 可查且为空。
+     * 两条都先 pre_touch：内核 fstat 只写已驻留页。 */
+    pre_touch(&g_st);
+    if (user_fstat(1, &g_st) != 0 || g_st.st_size != 8)
+        FAIL_STAGE("fdstat");
+    pre_touch(&g_st);
+    if (user_fstat(0, &g_st) != 0 || g_st.st_size != 0)
+        FAIL_STAGE("fdstat");
+
     user_exit(0);
 }

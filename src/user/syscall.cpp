@@ -36,7 +36,6 @@
 #include "Scheduler/kthread_abi.h"            // user_task_sleep_hres（class-2 睡眠）
 #include "Scheduler/futex.h"                  // futex_wait / futex_wake
 #include "Scheduler/process.h"                // process PCB
-#include "Scheduler/out_ring.h"               // 每进程 stdout/stderr 环（write）
 #include "Scheduler/per_processor_scheduler.h" // next_task_with_routine
 #include "memory/AddresSpace.h"               // AddressSpace + gKernelSpace
 #include "ummu/ummu.h"                        // interval / proxy / bind
@@ -1158,14 +1157,15 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
 
 /* ════════════════════════════════════════════════════════════════════════
  * 0.2.0.1 VFS 接线（M3-3）：openat / read / close / lseek / fstat
- *                          + write 的 fd≥3 分支
+ *                          + write 全 fd 走 VFS（0.2.0.x D-3 起）
  *
  * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3（语义与错误码）、
- *       §2（fd 表）、§6（明确不做）；WBS M3-3。
+ *       §2（fd 表）、§6（明确不做）；WBS M3-3 / §13 D-3。
  *
  * 三条共同边界：
- *   · **只有 fd≥3 才有 VFS 语义**。0/1/2 不进 `process::fds`（D12），
- *     read(0) / close(1|2) 一律 -EBADF；write(1|2) 仍走环（见 do_write）。
+ *   · **fd 0..255 全走 VFS 表**（D-3 起 D12 废止）：0/1/2 是进程创建时装上的
+ *     普通 tmpfs 文件，`read(0)` 读到 EOF 返回 0、`close(1)` 合法，越界或
+ *     不存在 → -EBADF。
  *   · **没有 view 就没有路径**：`p->view == nullptr` 时 openat → -ENOENT，
  *     不偷偷落到某个 default view（Q16 口径）。
  *   · **用户指针只经 user_mem**：坏页 / 非驻留 / 不可写 → -EFAULT，绝不在
@@ -1174,7 +1174,7 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
  * 为什么这些调用必须是 class 1 SHADOW（不能像 mmap 那样走 IF=0 直通）：
  * VFS 路径会拿 `kmutex`（fd_lock）、`krwlock`、`i_rwsem`，IF=0 下睡眠非法。
  * 它们只在 `user_syscall_shadow_main`（priv_stack、IF=1）里执行；
- * `user_syscall_dispatch` **不为**这五个 nr 加分支，落在那里按默认 -ENOSYS。
+ * `user_syscall_dispatch` **不为**这些 nr 加直通分支，落在那里按 -ENOSYS。
  * ════════════════════════════════════════════════════════════════════════ */
 
 /* 用户可见路径上限（含结尾 NUL）：openat 的 path 超过 1024 B 无 NUL →
@@ -1183,12 +1183,12 @@ constexpr uint64_t USYS_PATH_MAX  = 1024;
 /* read / write 每次搬进/搬出内核缓冲的块大小（栈上，无堆分配）。 */
 constexpr uint64_t USYS_VFS_CHUNK = 1024;
 
-/* fd 参数是否落在用户可见的 VFS 区间 [VFS_FD_FIRST, VFS_FD_MAX)。
+/* fd 参数是否落在用户可见的 VFS 区间 [0, VFS_FD_MAX)。
  * 先在这里挡一次：uint64 → int 的窄化转换对巨值会截断成「像 3 的 fd」，
- * 不能把截断后的值交给 vfs_fd_get 判。 */
+ * 不能把截断后的值交给 vfs_fd_get 判。D-3 起下界是 0（0/1/2 是普通表项）。 */
 inline bool vfs_fd_arg_ok(uint64_t fd)
 {
-    return fd >= (uint64_t)VFS_FD_FIRST && fd < (uint64_t)VFS_FD_MAX;
+    return fd < (uint64_t)VFS_FD_MAX;
 }
 
 /* 从用户 VA 拷 NUL 结尾路径到内核 dst（cap 字节，含 NUL）。
@@ -1401,7 +1401,7 @@ int64_t do_read(process* p, x64_standard_context_v2* frame)
     const uint64_t len = frame->rdx;
 
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] read: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+        pr_warn("[usys] read: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1447,12 +1447,13 @@ int64_t do_read(process* p, x64_standard_context_v2* frame)
     return total;
 }
 
-/* ── write(2) 的 fd≥3 分支：rdi=fd, rsi=用户 buf, rdx=len ──
- * 与环路径同形（分块 + 已写优先的 short write），但两侧都是 VFS。 */
+/* ── write(2)：rdi=fd, rsi=用户 buf, rdx=len ──
+ * 与读路径同形（分块 + 已写优先的 short write），两侧都是 VFS；
+ * D-3 起 0/1/2 也是普通文件，所以这里不再有「console 环」分支。 */
 int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
 {
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] write: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+        pr_warn("[usys] write: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1501,7 +1502,7 @@ int64_t do_close(process* p, x64_standard_context_v2* frame)
 {
     const uint64_t fd = frame->rdi;
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] close: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+        pr_warn("[usys] close: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1516,7 +1517,7 @@ int64_t do_lseek(process* p, x64_standard_context_v2* frame)
     const int      whence = (int)frame->rdx;
 
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] lseek: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+        pr_warn("[usys] lseek: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1538,7 +1539,7 @@ int64_t do_fstat(process* p, x64_standard_context_v2* frame)
     const uint64_t uva = frame->rsi;
 
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] fstat: bad fd=%llu (vfs fd>=3) -> EBADF\n",
+        pr_warn("[usys] fstat: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1565,22 +1566,19 @@ int64_t do_fstat(process* p, x64_standard_context_v2* frame)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * write — nr=1 / class=1（0.1 stdout/stderr 环）
+ * write — nr=1 / class=1（0.2.0.x D-3：全 fd 走 VFS）
  *
- * 参数：rdi=fd（1=stdout、2=stderr）、rsi=用户 buf VA、rdx=len。
- * 返回：实际接受的字节数（可能 short write）；fd 非 1/2 → -EBADF；
- *       buf==0 / 环缺失 / 读用户页失败 → -EFAULT。
+ * 参数：rdi=fd、rsi=用户 buf VA、rdx=len。
+ * 返回：实际写入的字节数（可能 short write）；fd 越界或不存在 → -EBADF；
+ *       buf 坏页 / 不可读 → -EFAULT。
  *
- * 语义（console_ring_0_1_draft.md §4 / §4.1 / §6.1）：
- *   · 按 OUT_DESC_DATA_MAX（8 KiB）切块，每块一条 desc —— 大写入不丢、不拆内容；
- *   · 用户字节经 user_mem::read_span **直接读进槽**，无内核暂存二次拷贝；
- *   · 持 ring->lock（IF=0）跨 read_span 是有意为之：read_span 只走页表
- *     校验 + GPR memcpy，不分配、不睡眠；
- *   · 环满：已写 >0 → short write；一个字节都没写 → 释放环锁后
- *     block_if_equal 睡在 waiters 上，drain 让出槽后被唤醒重试。
+ * **0.2.0.x D-3 起 fd1/2 是普通 tmpfs 文件**：进程创建时装上的
+ * `/stdout.txt` / `/stderr.txt`（O_WRONLY|O_TRUNC），因此 write 不再有
+ * 「1/2 写 out_ring」这条岔路——环不再服务用户输出。用户可见输出由 uexec
+ * 收尸后从这两个文件 dump 到 kshell 切片（见 user/uexec.cpp）。
  *
- * **M3.2 起阻塞是真阻塞**：write 跑在 class 1 SHADOW 的 priv_stack 上（IF=1），
- * 可以合法调用内核线程阻塞原语；-EAGAIN 不再是环满的结果。
+ * out_ring 的代码本跳**不删**（D-4 清理）：环仍由进程创建/收尸路径初始化与
+ * 销毁，只是没有用户 fd 再往里写，`[uexec] stat` 会稳定显示 0 字节。
  * ════════════════════════════════════════════════════════════════════════ */
 int64_t do_write(process* p, x64_standard_context_v2* frame)
 {
@@ -1588,83 +1586,7 @@ int64_t do_write(process* p, x64_standard_context_v2* frame)
     const uint64_t uva = frame->rsi;
     const uint64_t len = frame->rdx;
 
-    /* M3-3 分流：fd≥3 走 VFS（D12 —— 0/1/2 不进 fd 树，仍走下面的环）。
-     * 这一段是**新增**的，环路径（1/2 的逐字节/逐块语义、日志、阻塞点）
-     * 一字未动。 */
-    if (fd >= (uint64_t)VFS_FD_FIRST) {
-        if (fd < (uint64_t)VFS_FD_MAX) return do_write_vfs(p, fd, uva, len);
-        pr_warn("[usys] write: fd=%llu beyond fd table -> EBADF\n",
-                (unsigned long long)fd);
-        return -EBADF_V;
-    }
-
-    if (fd != OUT_FD_STDOUT && fd != OUT_FD_STDERR) {
-        pr_warn("[usys] write: bad fd=%llu -> EBADF\n",
-                (unsigned long long)fd);
-        return -EBADF_V;
-    }
-    if (len == 0) return 0;                  /* 空写：不碰环，直接成功 */
-    if (uva == 0) {
-        pr_warn("[usys] write: null buf len=%llu -> EFAULT\n",
-                (unsigned long long)len);
-        return -EFAULT_V;
-    }
-
-    out_ring* ring = p->out[fd - 1];         /* fd1→out[0] / fd2→out[1] */
-    if (ring == nullptr) {
-        pr_err("[usys] write: fd=%llu has no ring -> EFAULT\n",
-               (unsigned long long)fd);
-        return -EFAULT_V;
-    }
-
-    uint64_t written = 0;
-    while (written < len) {
-        const uint64_t remain = len - written;
-        const uint32_t chunk = (remain < OUT_DESC_DATA_MAX)
-                                   ? (uint32_t)remain
-                                   : OUT_DESC_DATA_MAX;
-
-        /* 环满且尚未写入任何字节 → 需要阻塞等消费者让出槽。
-         * 环锁必须在调用 block_if_equal 之前释放（持自旋锁睡眠 = 自死锁）。 */
-        bool must_block = false;
-        uint64_t token = 0;
-
-        {
-            spinlock_interrupt_about_guard g(ring->lock);
-
-            uint8_t* dst = out_ring_free_slot(ring);
-            if (dst == nullptr) {
-                /* 环满：与 POSIX short write 兼容——已经写出去的部分原样返回；
-                 * 一个字节都没写才阻塞（draft §6.1 第 2 条）。 */
-                if (written > 0) return (int64_t)written;
-                token = ring->space_gen;
-                ++ring->stat_blocks;
-                must_block = true;
-            } else {
-                KURD_t k = user_mem::read_span(p, uva + written, dst, chunk);
-                if (error_kurd(k)) {
-                    /* 已提交的块保留（用户可据返回值重试剩余部分）。 */
-                    if (written > 0) return (int64_t)written;
-                    pr_warn("[usys] write: read user buf 0x%llx len=%u -> EFAULT\n",
-                            (unsigned long long)(uva + written), (unsigned)chunk);
-                    return -EFAULT_V;
-                }
-                out_ring_commit_slot(ring, chunk);
-                written += chunk;
-                continue;
-            }
-        }
-
-        if (must_block) {
-            /* 谓词 = space_gen，与入队在 waiters.lock 内原子判入；返回 0 =
-             * 谓词已翻（消费者在释放环锁后已让出槽），1 = 阻塞后被唤醒。
-             * 两条路都回到循环重试，槽位由 ring->lock 重新判定。 */
-            (void)block_if_equal(&ring->waiters, &ring->space_gen, token,
-                                 task::event_type_t::wait_io);
-        }
-    }
-
-    return (int64_t)written;
+    return do_write_vfs(p, fd, uva, len);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1883,7 +1805,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
  * 这里只读它、最后写回 rax，绝不重新保存内核影子帧。
  *
  * M3.0 只接管 write；M3.1 放开全部 class 1；M3-3 起再加 VFS 五个
- * （read / close / lseek / fstat / openat）+ write 的 fd≥3 分支。
+ * （read / close / lseek / fstat / openat）；D-3 起 write 全 fd 走 VFS。
  * ════════════════════════════════════════════════════════════════════════ */
 [[noreturn]] void user_syscall_shadow_main(task* t)
 {
@@ -1903,7 +1825,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
 
     int64_t ret;
     if (nr == SPARROW_NR_WRITE) {
-        ret = do_write(p, uf);            // 读 uf->rdi/rsi/rdx（1/2 环，≥3 VFS）
+        ret = do_write(p, uf);            // 读 uf->rdi/rsi/rdx（全 fd 走 VFS，D-3）
     } else if (nr == SPARROW_NR_FUTEX_WAKE) {
         ret = do_futex_wake(t, p, uf->rdi, uf->rsi);
     } else if (nr == SPARROW_NR_READ) {
@@ -1963,7 +1885,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     const uint64_t entry_rax = frame->rax;
     if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
     const uint64_t nr = sparrow_syscall_nr(entry_rax);
-    /* 门：write（1/2 环 + ≥3 VFS）、futex_wake、以及 0.2.0.1 的 VFS 五个。
+    /* 门：write（全 fd 走 VFS，D-3）、futex_wake、以及 0.2.0.1 的 VFS 五个。
      * 其余 class 1（mmap/mprotect/munmap/brk/thread_spawn）仍走旧直通。 */
     if (nr != SPARROW_NR_WRITE && nr != SPARROW_NR_FUTEX_WAKE &&
         nr != SPARROW_NR_READ && nr != SPARROW_NR_CLOSE &&
@@ -2156,16 +2078,13 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             ret = -EINVAL_V;
             break;
         }
-        /* 影子门未接管（缺 priv_stack 等异常路径）时，fd≥3 会在这里以 IF=0
-         * 走到 VFS —— 那里要拿 kmutex / i_rwsem，IF=0 睡眠非法。宁可拒，
-         * 也不在直通路径碰 VFS；fd 1/2 的环路径不睡眠，照旧直通。 */
-        if (frame->rdi >= (uint64_t)VFS_FD_FIRST) {
-            pr_warn("[usys] write: fd=%llu >=3 without shadow -> EINVAL\n",
-                    (unsigned long long)frame->rdi);
-            ret = -EINVAL_V;
-            break;
-        }
-        ret = do_write(p, frame);
+        /* 0.2.0.x D-3：write 全 fd 走 VFS（0/1/2 也是普通 tmpfs 文件），
+         * 这里若拿不到影子态就只能拒——VFS 要拿 kmutex / i_rwsem，IF=0
+         * 下睡眠非法。与 read/close/lseek/fstat/openat 同口径。 */
+        pr_warn("[usys] write: no shadow context (t=%llu fd=%llu) -> ENOSYS\n",
+                (unsigned long long)(t != nullptr ? t->get_tid() : 0),
+                (unsigned long long)frame->rdi);
+        ret = -ENOSYS_V;
         break;
 
     case SPARROW_NR_MMAP:

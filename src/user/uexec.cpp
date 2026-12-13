@@ -52,6 +52,9 @@
 #include "vfs/view.h"                                // vfs_view_t / vfs_view_put
 #include "vfs/mount.h"                               // vfsmount_t（view->root）
 #include "vfs/superblock.h"                          // superblock_t->s_dev
+#include "vfs/open.h"                                // vfs_open / vfs_read（D-3 dump）
+#include "vfs/file.h"                                // file_t / vfs_file_put
+#include "abi/usercall_abi.h"                        // O_RDONLY
 
 namespace {
 
@@ -233,13 +236,54 @@ void drain_ring(exec_log_slice& out, out_ring* r)
     }
 }
 
-/* 一轮消费：顺序固定——先 stderr(fd2, out[1])，再 stdout(fd1, out[0])。
- * （设计方 2026-12-09 定，便于复现。）p 可能因竞态为空，安全跳过。 */
+/* 一轮消费（**D-3 起仅为兼容保留，D-4 删除**）：顺序固定——先 stderr(fd2, out[1])，
+ * 再 stdout(fd1, out[0])。D-3 起用户 fd1/2 写 `/stdout.txt` / `/stderr.txt`，
+ * 环里不再有用户字节，drain 恒空、`[uexec] stat` 会稳定显示 0。p 可能因竞态
+ * 为空，安全跳过。 */
 void drain_process_output(exec_log_slice& out, process* p)
 {
     if (p == nullptr) return;
     drain_ring(out, p->out[1]);
     drain_ring(out, p->out[0]);
+}
+
+/* ── 0.2.0.x D-3：收尸后 dump 标准输出文件 ──
+ * 用户 fd1/2 现在是 `/stdout.txt` / `/stderr.txt`（进程创建时装上、
+ * spawn 前 truncate）。收尸完成（进程的 fd 已关、inode 只剩 view 根里的
+ * 名字引用）后，kshell 线程在这里把内容重放到会话切片——这就是用户程序
+ * 的可见输出通道，取代 0.1 的 out_ring drain。
+ *
+ * 两个细节：
+ *   · **空文件不打印头**：避免每次 spawn 都留一行空的 `[uexec] stdout:`；
+ *   · 读循环直到 `vfs_read` 返回 0/负值，不假定「块短读 = EOF」——tmpfs 可能
+ *     在页边界短读，按短读收尾会截掉后续页。
+ * 读的是本 view 根下的普通文件，走 vfs_read 的 i_rwsem 共享路径；本函数在
+ * kshell 线程（IF=1）调用，可以睡眠。 */
+void dump_std_file(exec_log_slice& out, vfs_view_t* view, const char* label,
+                   const char* path)
+{
+    file_t* f = nullptr;
+    const int oret = vfs_open(view, nullptr, path, O_RDONLY, 0, &f);
+    if (oret != 0) {
+        out.print(klog::level::WARNING, "[uexec] dump %s: open %s failed rc=%d\n",
+                  label, path, oret);
+        return;
+    }
+
+    char   buf[512];
+    bool   header = false;
+    for (;;) {
+        const int64_t n = vfs_read(f, buf, sizeof(buf) - 1);
+        if (n <= 0) break;
+        buf[n] = '\0';
+        if (!header) {
+            header = true;
+            out.print(klog::level::NOTICE, "[uexec] %s:\n", label);
+        }
+        out.print(klog::level::NOTICE, "%s", buf);
+    }
+
+    vfs_file_put(f);
 }
 
 /* PCB 的终止原因：exit 正常退出 vs ring3 异常斩杀（含向量/错误码/现场）。
@@ -508,7 +552,9 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
 
     if (zr == ZOMBIE_DEAD) {
         /* 退出前最后一段输出可能刚写进环还没被上一轮捞到：先补 drain，
-         * 再打 stat 汇总行（draft §9）；两者都必须在 reap 之前。 */
+         * 再打 stat 汇总行（draft §9）；两者都必须在 reap 之前。
+         * **D-3 起这套环统计仅为兼容保留，D-4 删除**：用户 fd1/2 已改走
+         * /stdout.txt、/stderr.txt，stat 会稳定是 0。 */
         process* p = find_process(tid);
         drain_process_output(out, p);
         if (p != nullptr) {
@@ -566,6 +612,22 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
                   static_cast<unsigned long long>(fpa_pages_after),
                   static_cast<long long>(fpa_pages_after) -
                       static_cast<long long>(fpa_pages_before));
+
+        /* ── D-3：用户输出从 /stdout.txt、/stderr.txt 重放 ──
+         * 必须在收尸完成之后：此时进程 fd 已全部关闭，文件只剩 view 根里的
+         * 名字引用；下一次 spawn 的 O_TRUNC 也在本函数返回之后才发生。
+         * 拿不到 view（初始化失败）或标准文件没建好 → 跳过 dump，不报错：
+         * 进程本身已经成功收尸，输出通道的缺失已由 kshell_view 的 WARNING
+         * + stdio UNAVAILABLE 行暴露过。 */
+        if (vfs_kshell_view_stdio_ready()) {
+            vfs_view_t* dv = vfs_kshell_view_acquire();
+            if (dv != nullptr) {
+                dump_std_file(out, dv, "stdout", "/stdout.txt");
+                dump_std_file(out, dv, "stderr", "/stderr.txt");
+                vfs_view_put(dv);
+            }
+        }
+
         return uexec_ok(uexec_ev::RUN);
     }
 

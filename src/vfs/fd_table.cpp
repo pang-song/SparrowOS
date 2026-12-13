@@ -1,5 +1,5 @@
 /* ────────────────────────────────────────────────────────────────────────
- * vfs/fd_table.cpp — 每进程 fd 红黑树（0.2.0.1，M3-1，D11/D12）
+ * vfs/fd_table.cpp — 每进程 fd 红黑树（0.2.0.1，M3-1；0.2.0.x D-3 正规化）
  *
  * 表形与语义见 src/include/vfs/fd_table.h；这里只记录实现侧的三条边界：
  *
@@ -27,7 +27,8 @@ namespace {
 
 inline int fd_errno(int64_t e) { return -static_cast<int>(e); }
 
-/* fd 是否落在用户可见的合法范围 [VFS_FD_FIRST, VFS_FD_MAX)。 */
+/* fd 是否落在用户可见的合法范围 [VFS_FD_FIRST, VFS_FD_MAX)。
+ * D-3 起 FIRST = 0，所以这里只挡负值与 >= 256 的巨值。 */
 inline bool fd_in_range(int fd)
 {
     return fd >= static_cast<int>(VFS_FD_FIRST) &&
