@@ -83,7 +83,7 @@ M3 的 syscall 接线现在合法；`src/user/syscall.cpp` 只按
 | **M2** | tmpfs 最小闭环 + `tmpfs_test` + SPDB runner（**本轮执行终点，2026-12-13 已判绿**） | 私有 view 显式 `mount / 1024 256` 后建文件、写、读回一致；`leakcheck` 全 0；`basic.tmt` SPDB 全绿；构建/TCG 绿 | M1 |
 | **M3** | 生产面（0.2.0.1）：fd 红黑树、`process->view`、`kshell_view` 自动挂载根、`uexec` 按引用传 view、`openat/read/write/close/lseek/fstat` 接线 + 用户 smoke（**2026-12-14 已判绿**） | 程序 A 在 `/u.txt` 写 `hello` 并读回（`UVFS_OK`），程序 B 另起进程读回同一文件（`UVFS_PERSIST_OK`）；`tmpfs_test basic.tmt` 仍全绿；旧 `uhello/uwrite*` 回归；构建/TCG 绿 | M2（已判绿） |
 | **M4** | 命名空间：`mkdir/rmdir/unlink/rename/link` + dcache 失效（**2026-12-14 已判绿**） | `namespace.tmt` 全绿（跨目录 rename、替换、负项失效、nlink、EBUSY 挂载点）；构建/TCG 绿 | M2（内核层，不依赖 M3；顺序待重排） |
-| **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd` | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
+| **M5** | 路径语义：`symlink/readlink/getdents64/chdir/getcwd`（**2026-12-14 已判绿**） | `path.tmt` 全绿（环检测、`..` 跨挂载、getdents cookie、cwd 重命名）；构建/TCG 绿 | M4（顺序待重排） |
 | **M6** | 数据面与限额：`truncate/fallocate/statfs/mknod/fsync` + ENOSPC | `data.tmt` 全绿（稀疏读零、页内零化、打洞、ENOSPC、statfs 对账）；构建/TCG 绿 | M5（顺序待重排） |
 | **M7** | 回收与验收：dcache prune、泄漏、全矩阵 | 全 `.tmt` 回归绿 + SCRIPT smoke 绿 + 契约矩阵 tmpfs 列逐行填表 + `leakcheck` 全 0 + 文档收尾 | M6（顺序待重排） |
 
@@ -542,3 +542,43 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 4. **`.` / `..` 名字的错误码按父路径先解析**：根/目录下的名字 → `-EINVAL`；
    普通文件下的 `.` → `-ENOTDIR`（与 `unlink/rename` 同口径，`namespace.tmt`
    两种情况都覆盖）。
+
+---
+
+## 16. M5 路径语义收口记录（2026-12-14）
+
+**判绿证据（全部实跑）**
+
+| 门禁 | 结果 |
+|---|---|
+| `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299 |
+| `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=1046 |
+| `scripts/build_image.sh` | EXIT=0 |
+| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| SPDB `path.tmt` | `RESULT=PASS passed=50 failed=0` |
+| SPDB `getdents.tmt` | `RESULT=PASS passed=37 failed=0` |
+| SPDB `cwd.tmt` | `RESULT=PASS passed=50 failed=0` |
+| SPDB 回归 | `namespace` 69/69、`rename` 102/102、`basic` 23/23 |
+
+**提交链**
+
+| WP | 提交 | 内容 |
+|---|---|---|
+| M5-1 | `661c1e03` | `symlink/readlink` + 路径解析跟随（`VFS_PATH_MAX=4096`、`VFS_MAXSYMLINKS=40`、`VFS_WALK_NOFOLLOW`） |
+| M5-2 | `fe8a6140` | `getdents64`（`readdir.cpp`、`tmpfs_dir_t.parent_ino`、`TMPFS_TEST_DIRENT`） |
+| M5-3 | `0ef30872` | `chdir/getcwd` 命令与 `cwd.tmt`；修 `cursor_next` 跨挂载赋值顺序缺陷 |
+
+**代码面与口径**
+
+- 路径解析：中间段符号链接一律展开；最终段由 `VFS_WALK_NOFOLLOW` 决定是否保留
+  LNK 正项。`vfs_open` 把 `O_NOFOLLOW + LNK` 翻成 `-ELOOP`；`unlink/rmdir/rename/link`
+  的最终段不跟随（删/搬的是名字本身）。
+- 相对 target 以链接所在目录为基准，绝对 target 从当前 view 根重启；展开递归
+  次数上限 40，拼接路径上限 4096。
+- `getdents`：`. / ..` 由 `tmpfs_dir_t.parent_ino` 合成；真实条目沿 `by_off`；
+  `d_reclen` 8 字节对齐；`f_pos` 由 VFS 层推进到最后一条 `d_off`，后端不写。
+- `getcwd`：跨挂载经 `mnt_parent/mnt_mountpoint` 拼出挂载点路径；`cwd.tmt` 的
+  `/m → ..` 仍为 `/m`、再 `..` 回 `/`。
+- **M5 只做内核 API + `tmpfs_test`**：`symlink/readlink/getdents64` 的用户 syscall
+  尚未接线；`chdir/getcwd` 在 D-1 已接（syscall 79/80）。
+- **`.tmt` 仍由 SPDB runner 驱动**；SCRIPT 前端收编待设计方拍板（同 §15 遗留 2）。

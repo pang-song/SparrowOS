@@ -295,7 +295,7 @@ tmpfs_test <command> [args...]
 | `readlink` | `<path>` | `i_op->readlink` | `TMPFS_TEST_DATA <hex>` |
 | `getdents` | `<fd> [count]` | `i_op->getdents` | `TMPFS_TEST_DIRENT ...` |
 | `chdir` | `<path>` | `vfs_chdir` | 改 `ctx.cwd` |
-| `getcwd` | — | `vfs_getcwd` | `TMPFS_TEST_DATA <hex>` |
+| `getcwd` | `[size]` | `vfs_getcwd` | `TMPFS_TEST_DATA <hex>`（去结尾 NUL）+ `_VAL <含 NUL 长度>` |
 | `stat` | `<path>` | `vfs_stat` | **0.2.0.x 再补**（newfstatat）；0.2.0 用 `fstat` |
 | `truncate` | `<path> <size>` | `i_op->truncate` | 跟随最终符号链接 |
 | `fallocate` | `<path> <mode> <off> <len>` | `i_op->fallocate` | mode 数值 |
@@ -343,7 +343,7 @@ tmpfs_test <command> [args...]
 | `lseek/read` 返回数值 | `TMPFS_TEST_VAL <n>` | 0 |
 | 读到的字节（机器用） | `TMPFS_TEST_DATA <hex>` | 0 |
 | `readlink/getcwd` 的字符串 | `TMPFS_TEST_DATA <hex>` | 0 |
-| 目录项 | `TMPFS_TEST_DIRENT <ino> <off> <type> <hexname>` | 0 |
+| 目录项 | `TMPFS_TEST_DIRENT <hexname> <ino> <off> <type>` | 0 |
 | `fstat/statfs` | `TMPFS_TEST_STAT <key=value ...>` | 0 |
 | 泄漏判据（增量） | `TMPFS_TEST_LEAK dcache=<n> inodes=<n> nr_open=<n>` | 0 |
 | 全局计数（参考，不断言） | `TMPFS_TEST_GLOBAL dcache=<n> inodes=<n> base_dcache=<n> base_inodes=<n>` | 0 |
@@ -359,8 +359,11 @@ tmpfs_test <command> [args...]
 2. marker 必须是**单行纯 ASCII**；前面可以有 `#` 注释行，runner 只抓 marker。
 3. `read`/`readhex` 用 `TMPFS_TEST_DATA <hex>`，避免 SPDB 对正文的 `\n`/`\t` 转义
    干扰解析；人看的文本可另打一行 `# text=...`，runner 忽略。
-4. `getdents` 每条目录项一行 `TMPFS_TEST_DIRENT`，结束打 `TMPFS_TEST_OK`；
-   名字用 hex，避免空格/不可打印字符。
+4. `getdents` 每条目录项一行 `TMPFS_TEST_DIRENT <hexname> <ino> <off> <type>`，
+   名称用 hex（不含 NUL），避免空格/不可打印字符；整轮结束打
+   `TMPFS_TEST_VAL <bytes>`。SPDB runner 按出现顺序拼成
+   `namehex:ino:off:type;...` 存进 `dirent` 变量，`-> var` 主值优先级为
+   `dirent > data > fd > val`。
 5. `fstat/statfs` 用 `key=value` 单行，键固定（`ino`/`mode`/`nlink`/`size`/
    `blocks`/`bfree`/...），方便 runner 断言。
 6. 输出总量控制在几 KiB；大文件读用短读 + 多次 `TMPFS_TEST_DATA`，每条 ≤ 1 KiB。

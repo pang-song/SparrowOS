@@ -451,6 +451,7 @@ struct tmpfs_dir_t {
     Ktemplats::ListIntrusive<tmpfs_dirent_t, tmpfs_dirent_off_hooks> by_off; // 创建序
     uint64_t  next_off;     // [软] 下一个 d_off；从 3 起（1/2 留给 . 和 ..）
     uint32_t  nr_entries;   // [软] 当前条目数（= inode.i_size）
+    uint64_t  parent_ino;   // [软] `..` 的 d_ino（M5-2）；根目录 = 自己
 };
 ```
 
@@ -469,6 +470,9 @@ struct tmpfs_dir_t {
 - **`d_off` 语义**：目录内单调、不复用；`.` 固定 1、`..` 固定 2，真实条目从 3 起。
   `getdents64` 从「第一个 `d_off > file->f_pos` 的真实条目」开始；`.`/`..` 按 1/2
   合成。cookie 对用户是 opaque；不承诺与 Linux 的「下一项偏移」完全同构（见 §7.4）。
+- **`parent_ino`（M5-2 追加，后端私有）**：`..` 的 `d_ino` 来源。根目录初始化成
+  自己；`mkdir` 置父 `i_ino`；目录跨父 `rename` 置新父 `i_ino`。不进 VFS 结构、
+  不改 `inode_ops.getdents` 签名。
 - **名字哈希**：dcache 桶选择用 VFS 自己的 FNV-1a 或等价算法；tmpfs 目录树第一版
   直接按 `memcmp` 比较、不缓存哈希（有性能数据再加）。**不得**复用 RavenFS 的 XXH64
   作为 dcache/目录树身份（台账明确「勿与 RavenFS 盘上 XXH64 绑定」）。哈希只用于
@@ -947,6 +951,7 @@ fops（tmpfs）     只接收内核 staging 块；做页查找/分配/pin/拷页
 | `d_subdirs` / `d_sb_node` | 回收顺序、umount 时从全局表摘除、调试 | 有主 |
 | `tmpfs_dirent.d_off` | getdents cookie | 有主 |
 | `tmpfs_dir.by_off` | getdents 稳定顺序 | 有主 |
+| `tmpfs_dir.parent_ino` | `..` 的 d_ino（M5-2） | 有主（mkdir / 跨父 rename） |
 | `file.f_pos` | read/write/lseek | 有主 |
 | `file.f_flags` | O_APPEND/O_TRUNC 等 | 有主 |
 | `file.f_private` | console 环 | 有主（仅 console） |
@@ -968,7 +973,7 @@ fops（tmpfs）     只接收内核 staging 块；做页查找/分配/pin/拷页
 | `write` | `f_pos/f_flags`、`i_size`、`tree` | 分配/写 chunk、`i_size`、`f_pos`、mtime/ctime | `i_rwsem(write)` → `i_lock` / `host.lock` |
 | `truncate` | `i_size`、`tree` | 释放/零化 chunk、`i_size`、mtime/ctime | `i_rwsem(write)` → `i_lock` → `host.lock` |
 | `fallocate` | `i_size`、`tree` | 预分配/清零/打洞、可能 `i_size` | 同上 |
-| `getdents` | `tmpfs_dir.by_off`、`f_pos` | `f_pos` | `s_vfs_lock(read)` → `f_lock`（缓冲后拷用户） |
+| `getdents` | `tmpfs_dir.by_off`、`parent_ino`、`f_pos` | `f_pos`（VFS 层推进到最后一个 `d_off`） | `s_vfs_lock(read)` → `f_lock`（缓冲后拷用户） |
 | `chdir` | 路径解析 | `process.cwd` | `s_vfs_lock(read)` → `cwd_lock` |
 | `getcwd` | `d_parent` 链 | 内核缓冲 | `s_vfs_lock(read)` |
 | `fstat` | `inode` 元数据 | 无 | `i_lock` |
