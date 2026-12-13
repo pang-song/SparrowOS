@@ -1,12 +1,12 @@
 # namespace.tmt — 0.2.0 命名空间语义（M4）
 #
-# 本文件当前覆盖 **M4-1：mkdir / rmdir** 与 **M4-2：unlink**（rename/link 随
-# M4-3/4 后续追加）。语法同 basic.tmt / tmpfs_test_cmd_draft.md §6.4：
+# 本文件当前覆盖 **M4-1：mkdir / rmdir**、**M4-2：unlink**、**M4-3：rename**
+# 与 **M4-4：link**。语法同 basic.tmt / tmpfs_test_cmd_draft.md §6.4：
 #   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
 #   · `-> name` 捕获本行 marker 主值（open→fd）；
 #   · `expect_err <n>` / `expect_leak_zero` 作用于**下一行**命令；
-#   · errno 用正数 Linux 编号：2=ENOENT、16=EBUSY、17=EEXIST、20=ENOTDIR、
-#     21=EISDIR、22=EINVAL、39=ENOTEMPTY。
+#   · errno 用正数 Linux 编号：1=EPERM、2=ENOENT、16=EBUSY、17=EEXIST、
+#     18=EXDEV、20=ENOTDIR、21=EISDIR、22=EINVAL、39=ENOTEMPTY。
 #
 # 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
@@ -73,6 +73,45 @@ expect_err 22 unlink /dir/.
 
 # 清理：/u 已在上面删掉，只剩空目录
 rmdir /dir
+
+# ── M4-4：link（同 inode 两名 / 删除其一后仍可读 / 错误面 / 跨 sb）──
+#
+# /lf 写 "link"，hard link 出 /lg：两个名字读回同一内容，nlink 由 host 单测
+# 逐值核对（这里看 fstat marker）。删掉 /lf 后 /lg 仍可打开且内容不变。
+open /lf 0x242 0644 -> lfd
+writehex $lfd 6c696e6b
+close $lfd
+link /lf /lg
+open /lg 0 -> g
+readhex $g 4 -> d
+expect d == 6c696e6b
+fstat $g
+close $g
+unlink /lf
+open /lg 0 -> g2
+readhex $g2 4 -> d2
+expect d2 == 6c696e6b
+fstat $g2
+close $g2
+
+# 错误面：同名 -EEXIST(17)、目录 -EPERM(1)、源不存在 -ENOENT(2)、"." -EINVAL(22)
+expect_err 17 link /lg /lg
+mkdir /ld 0755
+expect_err 1 link /ld /ld2
+# "." 作为名字：父是目录 → -EINVAL；父是普通文件 → -ENOTDIR（与 unlink/rename 同口径）
+expect_err 22 link /ld/. /ld2
+rmdir /ld
+expect_err 2 link /nope /n2
+expect_err 20 link /lg/. /n2
+
+# 跨 sb：子 tmpfs 挂 /m 时 link → -EXDEV(18)；umount 后可清目录
+mkdir /m 0755
+mount /m 64 16
+expect_err 18 link /lg /m/lg
+umount /m
+rmdir /m
+
+unlink /lg
 
 # ── 收尾：reset 幂等，随后 leakcheck 必须回到基线（全 0 增量）──
 leakcheck

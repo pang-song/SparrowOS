@@ -190,6 +190,106 @@ out:
     return ret;
 }
 
+/* ══════════════════════════════ link（M4-4）═════════════════════════════
+ *
+ * 事务顺序（§5.2「link」）：
+ *   1) 锁内重新解析两个父目录（名字检查与 EXDEV 复检在这里做）；
+ *   2) 源全路径必须是正项；目录 → -EPERM；nlink 满 → -EMLINK；
+ *   3) 目标全路径允许负项；`d_inode != nullptr` → -EEXIST；
+ *   4) 后端 `i_op->link` 只插目录条目 + `i_nlink++`；
+ *   5) 后端成功才给源 inode 一个**额外**引用并实例化目标 dentry：
+ *      已入哈希的负项 → `d_instantiate` 原地转正；未入哈希的新候选 →
+ *      `d_add` 入哈希 + 别名链。失败路径不动 dentry。
+ */
+
+int link_locked(vfs_view_t* view, const path_t* old_base, const char* old_path,
+                const path_t* new_base, const char* new_path)
+{
+    path_t opar{};
+    path_t npar{};
+    path_t old_p{};
+    path_t new_p{};
+    int    ret = 0;
+
+    const char*  old_name = nullptr;
+    const char*  new_name = nullptr;
+    uint16_t     old_len  = 0;
+    uint16_t     new_len  = 0;
+    superblock_t* old_sb  = nullptr;
+    superblock_t* new_sb  = nullptr;
+
+    dentry_t* old_d = nullptr;
+    dentry_t* new_d = nullptr;
+    inode_t*  src   = nullptr;
+
+    /* ── 1. 锁内重新解析父目录 + 名字检查 + EXDEV 复检 ── */
+    ret = resolve_parent_sb(view, old_base, old_path, &opar, &old_name,
+                            &old_len, &old_sb);
+    if (ret != 0) goto out;
+
+    ret = resolve_parent_sb(view, new_base, new_path, &npar, &new_name,
+                            &new_len, &new_sb);
+    if (ret != 0) goto out;
+
+    if (old_sb != new_sb) { ret = vfs_err(EXDEV_V); goto out; }
+
+    /* ── 2. 源：正项、非目录、nlink 未满 ── */
+    ret = vfs_path_walk(view, old_base, old_path, 0, &old_p);
+    if (ret != 0) goto out;
+
+    old_d = old_p.dentry;
+    src   = old_d->d_inode;
+    if (src == nullptr) { ret = vfs_err(ENOENT_V); goto out; }
+    if (SPARROW_S_ISDIR(src->i_mode)) { ret = vfs_err(EPERM_V); goto out; }
+
+    {
+        uint32_t nlink = 0;
+        {
+            spinlock_interrupt_about_guard g(src->i_lock);
+            nlink = src->i_nlink;
+        }
+        if (nlink == static_cast<uint32_t>(UINT32_MAX)) {
+            ret = vfs_err(EMLINK_V); goto out;
+        }
+    }
+
+    /* ── 3. 目标：必须不存在（负项或新候选）；同名 dentry 也算已存在 ── */
+    ret = vfs_path_walk(view, new_base, new_path, VFS_WALK_ALLOW_NEGATIVE,
+                        &new_p);
+    if (ret != 0) goto out;
+
+    new_d = new_p.dentry;
+    if (new_d->d_inode != nullptr) { ret = vfs_err(EEXIST_V); goto out; }
+
+    /* ── 4. 后端：插入目录条目 + nlink++（失败时目录真相与 dentry 都不变）── */
+    {
+        inode_t* old_dir = opar.dentry->d_inode;
+        inode_t* new_dir = npar.dentry->d_inode;
+        const inode_ops* iop = old_dir ? old_dir->i_op : nullptr;
+        if (!iop || !iop->link) { ret = vfs_err(EOPNOTSUPP_V); goto out; }
+
+        ret = iop->link(old_d, new_dir, new_d);
+        if (ret != 0) goto out;   /* 负项保持原样 */
+    }
+
+    /* ── 5. 后端成功：目标 dentry 接管源 inode 的一个额外引用 ── */
+    vfs_inode_get(src);
+    if (new_d->d_hash_node.linked) {
+        /* 已缓存的负项：原地转正（身份键不变，补一条别名边）。 */
+        d_instantiate(new_d, src);
+    } else {
+        /* 新候选：入哈希 + 父链 + 别名链，并置正项状态。 */
+        d_add(new_d, src);
+    }
+
+out:
+    path_put(new_p);
+    path_put(old_p);
+    path_put(npar);
+    path_put(opar);
+    return ret;
+}
+
 } // namespace
 
 /* ════════════════════════════════ vfs_rename ════════════════════════════ */
@@ -229,5 +329,40 @@ int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
 
         krwlock_unique_guard g(old_sb->s_vfs_lock);
         return rename_locked(view, old_base, old_path, new_base, new_path, flags);
+    }
+}
+
+/* ════════════════════════════════ vfs_link ══════════════════════════════ */
+
+int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
+             const path_t* new_base, const char* new_path)
+{
+    if (!view || !old_path || !new_path) return vfs_err(EINVAL_V);
+
+    /* 不持锁预检：父目录 + 名字检查，并挑出命名空间锁所属的 sb。
+     * EXDEV 必须在取锁前就判（两个父目录分属不同文件系统）。 */
+    {
+        path_t opar{};
+        path_t npar{};
+        const char* name = nullptr;
+        uint16_t    len  = 0;
+        superblock_t* old_sb = nullptr;
+        superblock_t* new_sb = nullptr;
+
+        int ret = resolve_parent_sb(view, old_base, old_path, &opar, &name,
+                                    &len, &old_sb);
+        if (ret != 0) return ret;
+        path_put(opar);
+
+        ret = resolve_parent_sb(view, new_base, new_path, &npar, &name,
+                                &len, &new_sb);
+        if (ret != 0) return ret;
+        path_put(npar);
+
+        if (old_sb != new_sb) return vfs_err(EXDEV_V);
+        if (old_sb == nullptr) return vfs_err(ENOENT_V);
+
+        krwlock_unique_guard g(old_sb->s_vfs_lock);
+        return link_locked(view, old_base, old_path, new_base, new_path);
     }
 }

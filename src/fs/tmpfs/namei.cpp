@@ -1,6 +1,6 @@
 /* ────────────────────────────────────────────────────────────────────────
  * fs/tmpfs/namei.cpp — tmpfs 名字操作：lookup / create / mkdir / unlink / rmdir
- *                     （0.2.0，M2-2a）
+ *                     / link（0.2.0，M2-2a / M4-4）
  *
  * 这五个函数是 `inode_ops` 的回调（签名逐字按 vfs_types.h / §3.8）：
  *   · `dir`          一律是**父目录 inode**；
@@ -9,7 +9,8 @@
  *   · 目标 inode 的所有权经 `out_inode` 转交 VFS（命中/新建都带一个引用）。
  *
  * 名字比较与目录条目操作只走 `tmpfs_dir_*`（名字真相唯一入口），不另开第二套
- * 索引。正向能力：create=REG、mkdir=DIR；mknod/symlink 等归 M4/M6。
+ * 索引。正向能力：create=REG、mkdir=DIR、link=REG/LNK 再挂一个名字；
+ * mknod/symlink 等归 M5/M6。
  *
  * 引用纪律（每条失败路径成对）：
  *   · `tmpfs_inode_new` 成功 → 调用者持 1 个引用；
@@ -235,6 +236,60 @@ int tmpfs_rmdir(inode_t* dir, dentry_t* dentry)
     }
 
     vfs_inode_put(target);
+    return 0;
+}
+
+/* ════════════════════════════════ link ════════════════════════════════ */
+
+/* 硬链接（M4-4）：只在 `new_dir` 里插一条指向 `old_dentry->d_inode` 的目录
+ * 条目，并给该 inode `i_nlink++`。目录条目在 `tmpfs_dir_add` 里自持一个
+ * inode 引用；VFS 另外给目标 dentry 一个引用（§3.8 第 3 条），本函数不管。
+ *
+ * 失败路径：判重 / 名字检查 / nlink 上限都在 `tmpfs_dir_add` 之前，失败时
+ * 目录真相与 nlink 都没动（`tmpfs_dir_add` 自身失败也不改 nr_entries）。 */
+int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry)
+{
+    if (!old_dentry || !new_dir || !new_dentry) {
+        return -static_cast<int>(EINVAL_V);
+    }
+
+    inode_t* target = old_dentry->d_inode;
+    if (!target) return -static_cast<int>(EINVAL_V);      /* 源不是正项 */
+    if (SPARROW_S_ISDIR(target->i_mode)) {                /* 目录不能硬链接 */
+        return -static_cast<int>(EPERM_V);
+    }
+
+    if (!tmpfs_is_dir(new_dir)) return -static_cast<int>(ENOTDIR_V);
+
+    const char*    name = new_dentry->d_name;
+    const uint16_t name_len = new_dentry->d_name_len;
+
+    int ret = tmpfs_name_check(new_dir, name, name_len);
+    if (ret != 0) return ret;
+
+    /* 名字已存在（含与源同名）：EEXIST 在前，不消耗 nr_entries。 */
+    if (tmpfs_dir_find(new_dir, name, name_len) != nullptr) {
+        return -static_cast<int>(EEXIST_V);
+    }
+
+    /* nlink 满：POSIX 的 EMLINK（UINT32_MAX 是冻结布局的上限）。 */
+    {
+        bool full = false;
+        {
+            spinlock_interrupt_about_guard g(target->i_lock);
+            full = (target->i_nlink == static_cast<uint32_t>(UINT32_MAX));
+        }
+        if (full) return -static_cast<int>(EMLINK_V);
+    }
+
+    /* 目录条目接管 target 的一个引用（M2-1 契约）。 */
+    ret = tmpfs_dir_add(new_dir, target, name, name_len, nullptr);
+    if (ret != 0) return ret;
+
+    {
+        spinlock_interrupt_about_guard g(target->i_lock);
+        ++target->i_nlink;
+    }
     return 0;
 }
 

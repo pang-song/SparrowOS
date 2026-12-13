@@ -14,6 +14,7 @@
 //   M2-4b：mount / umount / reset / status / fds / leakcheck / help。
 //   M2-5：open / close / read / readhex / write / writehex / lseek / fstat /
 //          fsync / mkdir / rmdir / unlink / truncate。
+//   M4-4：rename / link。
 //
 // 【上下文生命周期（tmpfs_test_cmd_draft.md §3.1 / §4.1 / §7）】
 //   · `g_tmpfs_test_ctx` 是命名空间作用域的 POD，零初始化、无全局构造函数
@@ -241,6 +242,7 @@ void print_usage(exec_log_slice& out)
               "  mkdir <path> <mode>                     mkdir (mode octal)\n"
               "  rmdir <path> / unlink <path>            remove dir / file\n"
               "  rename <old> <new> [flags]              rename / move (flags 0|1)\n"
+              "  link <old> <new>                        hard link (non-dir source)\n"
               "  truncate <path> <size>                  truncate REG by path\n");
 }
 
@@ -983,6 +985,40 @@ KURD_t cmd_rename(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：link（M4-4）
+//   · 语法 link <old> <new>（tokens 3），两边相对 ctx.cwd；
+//   · 预期错误（EEXIST/EPERM/ENOENT/EMLINK/EXDEV/EINVAL/ENOMEM）
+//     → TMPFS_TEST_ERR 正数 + 成功返回；
+//   · 参数写错才是 harness 错误。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_link(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char old_path[TMPFS_TEST_PATH_MAX];
+    char new_path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], old_path, sizeof(old_path)) ||
+        !token_to_cstr(line->tokens[3], new_path, sizeof(new_path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    const int rc = vfs_link(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                            old_path, &g_tmpfs_test_ctx.cwd, new_path);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
 KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
@@ -1051,6 +1087,7 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "rmdir"))    return cmd_rmdir(line, out);
     if (token_is_literal(sub, "unlink"))   return cmd_unlink(line, out);
     if (token_is_literal(sub, "rename"))   return cmd_rename(line, out);
+    if (token_is_literal(sub, "link"))     return cmd_link(line, out);
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);

@@ -1,7 +1,7 @@
 #pragma once
 
 /* ────────────────────────────────────────────────────────────────────────
- * vfs/namespace.h — 命名空间语义层：rename（0.2.0，M4-3）
+ * vfs/namespace.h — 命名空间语义层：rename / link（0.2.0，M4-3/M4-4）
  *
  * 本层负责把「两个路径」变成「两个目录 + 两个名字」，在同一把
  * `sb->s_vfs_lock(write)` 内完成校验、后端改名与 dcache 迁移。后端只改
@@ -37,3 +37,19 @@ struct vfs_view_t;
  * 成功 0；失败 -errno。 */
 int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
                const path_t* new_base, const char* new_path, uint32_t flags);
+
+/* ── 硬链接（M4-4）──
+ * old_path 必须是已存在的**非目录正项**；new_path 的最后一段必须不存在。
+ * 成功 0；失败 -errno（ENOENT/EEXIST/EPERM/EMLINK/EXDEV/EINVAL/ENOMEM）。
+ *
+ * 语义（0.2.0）：
+ *   · 最后一段为 "." / ".." → -EINVAL；
+ *   · 两个名字的父目录跨 sb → -EXDEV（不产生跨文件系统链接）；
+ *   · 源不存在 / 路径中间段缺失 → -ENOENT；源是目录 → -EPERM；
+ *   · 源的 `i_nlink == UINT32_MAX` → -EMLINK（不占用再一个名字）；
+ *   · 目标已存在（含同一 dentry，即 link /f /f）→ -EEXIST；
+ *   · 后端成功后才实例化目标 dentry：它接管源 inode 的一个**额外引用**
+ *     （目录条目自己那份引用仍由后端持有）；后端失败时负项保持原样。
+ * 错误码口径：0 / -errno，不包 KURD。 */
+int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
+             const path_t* new_base, const char* new_path);

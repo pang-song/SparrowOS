@@ -1527,6 +1527,216 @@ static void test_rename()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M4-4：link 语义（同 inode 两个名字 / nlink++ / 错误面 / dcache 负项转正）
+ *
+ * 覆盖 §5.2「link」：
+ *   1) link 后两个名字 fstat 同 ino、nlink==2，读回同一内容；
+ *   2) unlink 一个名字后另一个仍可打开、nlink==1、内容不变；再删第二个后
+ *      inode 才销毁，计数回落；
+ *   3) 错误面：目录 → -EPERM；目标已存在 → -EEXIST；源不存在 → -ENOENT；
+ *      新父不存在 → -ENOENT；"." / ".." → -EINVAL；nlink 满 → -EMLINK；
+ *      跨 sb → -EXDEV；
+ *   4) dcache：目标名原本是负项，link 成功后原地变正项，指向源 inode。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_link()
+{
+    const int E_INVAL = e(EINVAL_V);
+    const int E_NOENT = e(ENOENT_V);
+    const int E_EXIST = e(EEXIST_V);
+    const int E_PERM  = e(EPERM_V);
+    const int E_MLINK = e(EMLINK_V);
+    const int E_XDEV  = e(EXDEV_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "link: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "link: mount /");
+    if (!root) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+
+    check(vfs_mkdir(view, nullptr, "/l", 0755) == 0, "link: mkdir /l");
+
+    // ── 1. 建 /l/f 写 "link"；目标名先留一个负项 ──
+    file_t* f = nullptr;
+    check(vfs_open(view, nullptr, "/l/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+          "link: create /l/f");
+    if (!f) { vfs_view_put(view); return; }
+    const uint64_t ino_f = f->f_inode->i_ino;
+    check(vfs_write(f, "link", 4) == 4, "link: write /l/f");
+    vfs_file_put(f);
+    check_u64(info->nr_inodes, 3, "link: nr_inodes == 3 (root + /l + /l/f)");
+
+    {
+        file_t* miss = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/l/g", O_RDONLY, 0, &miss) == E_NOENT,
+              "link: first open /l/g -> -ENOENT (negative cached)");
+        check(miss == nullptr, "link: ENOENT clears *out");
+    }
+
+    path_t pl{};
+    check(vfs_path_walk(view, nullptr, "/l", VFS_WALK_DIRECTORY, &pl) == 0,
+          "link: walk /l");
+    dentry_t* neg = d_lookup(sb, pl.dentry, "g", 1);
+    check(neg != nullptr && neg->d_inode == nullptr,
+          "link: /l/g has a negative dentry before link");
+
+    // ── 2. link：不分配 inode，目标名原地转正 ──
+    check(vfs_link(view, nullptr, "/l/f", nullptr, "/l/g") == 0,
+          "link: /l/f -> /l/g -> 0");
+    check_u64(info->nr_inodes, 3, "link: link allocates no inode");
+
+    {
+        dentry_t* pos = d_lookup(sb, pl.dentry, "g", 1);
+        check(pos != nullptr, "link: /l/g cached after link");
+        check(pos == neg, "link: cached negative instantiated in place");
+        check(pos && pos->d_inode != nullptr && !(pos->d_flags & DCACHE_NEGATIVE),
+              "link: /l/g dentry is positive");
+        check_u64(pos && pos->d_inode ? pos->d_inode->i_ino : 0, ino_f,
+                  "link: /l/g points at source inode");
+        if (pos) dput(pos);
+    }
+    if (neg) dput(neg);
+    path_put(pl);
+
+    // 两个名字同 ino、nlink==2，两边读回同一内容
+    {
+        file_t* a = nullptr;
+        file_t* b = nullptr;
+        check(vfs_open(view, nullptr, "/l/f", O_RDONLY, 0, &a) == 0,
+              "link: open /l/f after link");
+        check(vfs_open(view, nullptr, "/l/g", O_RDONLY, 0, &b) == 0,
+              "link: open /l/g after link");
+        if (a && b) {
+            sparrow_stat sa{};
+            sparrow_stat sb_st{};
+            check(vfs_fstat(a, &sa) == 0, "link: fstat /l/f");
+            check(vfs_fstat(b, &sb_st) == 0, "link: fstat /l/g");
+            check_u64(sa.st_ino, ino_f, "link: /l/f keeps source ino");
+            check_u64(sb_st.st_ino, ino_f, "link: /l/g has same ino");
+            check_u64(sa.st_nlink, 2, "link: /l/f nlink == 2");
+            check_u64(sb_st.st_nlink, 2, "link: /l/g nlink == 2");
+            check_u64(sa.st_size, 4, "link: /l/f size 4");
+            check_u64(sb_st.st_size, 4, "link: /l/g size 4");
+
+            check(vfs_lseek(a, 0, SEEK_SET) == 0, "link: lseek /l/f");
+            char ba[8] = {};
+            check(vfs_read(a, ba, 4) == 4, "link: read /l/f");
+            check(std::memcmp(ba, "link", 4) == 0, "link: /l/f content");
+            check(vfs_lseek(b, 0, SEEK_SET) == 0, "link: lseek /l/g");
+            char bb[8] = {};
+            check(vfs_read(b, bb, 4) == 4, "link: read /l/g");
+            check(std::memcmp(bb, "link", 4) == 0, "link: /l/g same content");
+        }
+        if (a) vfs_file_put(a);
+        if (b) vfs_file_put(b);
+    }
+
+    // ── 3. 删一个名字：另一个仍有效；再删第二个才销毁 inode ──
+    check(vfs_unlink(view, nullptr, "/l/f") == 0, "link: unlink /l/f");
+    check_u64(info->nr_inodes, 3, "link: /l/g keeps inode alive");
+    {
+        file_t* g = nullptr;
+        check(vfs_open(view, nullptr, "/l/g", O_RDONLY, 0, &g) == 0,
+              "link: /l/g still opens after /l/f unlink");
+        if (g) {
+            sparrow_stat st{};
+            check(vfs_fstat(g, &st) == 0, "link: fstat /l/g after first unlink");
+            check_u64(st.st_nlink, 1, "link: nlink back to 1");
+            check_u64(st.st_ino, ino_f, "link: /l/g keeps ino");
+            char buf[8] = {};
+            check(vfs_read(g, buf, 4) == 4, "link: read /l/g after first unlink");
+            check(std::memcmp(buf, "link", 4) == 0,
+                  "link: content survives first unlink");
+            vfs_file_put(g);
+        }
+    }
+    check(vfs_unlink(view, nullptr, "/l/g") == 0, "link: unlink /l/g");
+    check_u64(info->nr_inodes, 2, "link: last name gone -> inode destroyed");
+    check_u64(info->nr_pages, 0, "link: data page released with inode");
+    check(g_frames_outstanding == 0, "link: no frame leak after unlink");
+
+    // ── 4. 错误面 ──
+    {
+        file_t* a = nullptr;
+        file_t* b = nullptr;
+        check(vfs_open(view, nullptr, "/l/a", O_CREAT | O_RDWR, 0644, &a) == 0,
+              "link: create /l/a");
+        if (a) vfs_file_put(a);
+        check(vfs_open(view, nullptr, "/l/b", O_CREAT | O_RDWR, 0644, &b) == 0,
+              "link: create /l/b");
+        if (b) vfs_file_put(b);
+
+        check(vfs_mkdir(view, nullptr, "/ld", 0755) == 0, "link: mkdir /ld");
+        check(vfs_link(view, nullptr, "/ld", nullptr, "/ld2") == E_PERM,
+              "link: directory source -> -EPERM");
+        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/b") == E_EXIST,
+              "link: existing target -> -EEXIST");
+        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/a") == E_EXIST,
+              "link: same name -> -EEXIST");
+        check(vfs_link(view, nullptr, "/l/nope", nullptr, "/l/x") == E_NOENT,
+              "link: missing source -> -ENOENT");
+        check(vfs_link(view, nullptr, "/l/a", nullptr, "/nodir/x") == E_NOENT,
+              "link: missing new parent -> -ENOENT");
+        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/.") == E_INVAL,
+              "link: target \".\" -> -EINVAL");
+        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/..") == E_INVAL,
+              "link: target \"..\" -> -EINVAL");
+        check(vfs_link(view, nullptr, "/l/.", nullptr, "/l/x") == E_INVAL,
+              "link: source \".\" -> -EINVAL");
+
+        // nlink 满：手工把计数顶到上限（宿主可直接改），失败后恢复
+        inode_t* ia = rename_walk_inode(view, "/l/a");
+        check(ia != nullptr, "link: walk /l/a inode");
+        if (ia) {
+            const uint32_t saved = ia->i_nlink;
+            ia->i_nlink = static_cast<uint32_t>(UINT32_MAX);
+            check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/full") == E_MLINK,
+                  "link: nlink == UINT32_MAX -> -EMLINK");
+            ia->i_nlink = saved;
+        }
+        check(rename_walk_inode(view, "/l/full") == nullptr,
+              "link: EMLINK leaves target absent");
+
+        // 跨 sb → -EXDEV（old 根 → 子挂载）
+        check(vfs_mkdir(view, nullptr, "/m", 0755) == 0, "link: mkdir /m");
+        vfsmount_t* sub = nullptr;
+        tmpfs_mount_opts_t sopts{ 64, 16 };
+        check(vfs_mount_tmpfs(view, "/m", &sopts, &sub) == 0,
+              "link: mount /m -> 0");
+        if (sub) {
+            check(vfs_link(view, nullptr, "/l/a", nullptr, "/m/a") == E_XDEV,
+                  "link: root file -> submount sb -> -EXDEV");
+            sub->mnt_sb->s_root->d_inode->i_nlink = 0;
+            check(vfs_umount(view, sub) == 0, "link: umount /m -> 0");
+        }
+    }
+
+    // ── 5. 收尾：名字清空、计数归零 ──
+    check(vfs_unlink(view, nullptr, "/l/a") == 0, "link: cleanup /l/a");
+    check(vfs_unlink(view, nullptr, "/l/b") == 0, "link: cleanup /l/b");
+    check(vfs_rmdir(view, nullptr, "/ld") == 0, "link: cleanup rmdir /ld");
+    check(vfs_rmdir(view, nullptr, "/m") == 0, "link: cleanup rmdir /m");
+    check(vfs_rmdir(view, nullptr, "/l") == 0, "link: cleanup rmdir /l");
+
+    check_u64(info->nr_inodes, 1, "link: only root inode left");
+    check_u64(info->nr_pages, 0, "link: no pages left");
+    check(g_frames_outstanding == 0, "link: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "link: umount / -> 0");
+    check(view->root == nullptr, "link: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "link: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "link: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -1713,12 +1923,13 @@ int main()
               iop->rmdir != nullptr,
           "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
     check(iop->mknod == nullptr && iop->symlink == nullptr &&
-              iop->link == nullptr &&
               iop->readlink == nullptr && iop->fallocate == nullptr &&
               iop->getdents == nullptr && iop->stat == nullptr,
-          "inode_ops: M4-4/M5/M6 members still null");
+          "inode_ops: M5/M6 members still null");
     check(iop->rename != nullptr,
           "inode_ops.rename filled (M4-3)");
+    check(iop->link != nullptr,
+          "inode_ops.link filled (M4-4)");
     check(tmpfs_file_ops()->read != nullptr && tmpfs_file_ops()->write != nullptr,
           "file_ops: read/write filled (M2-2b)");
     check(iop->truncate == tmpfs_truncate,
@@ -2077,6 +2288,9 @@ int main()
 
     // ── 14g. M4-3：rename（同目录 / 跨目录 / 替换 / EXDEV / EBUSY / 后代）──
     test_rename();
+
+    // ── 14h. M4-4：link（同 inode 两名 / nlink / EMLINK / EXDEV / dcache）──
+    test_link();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

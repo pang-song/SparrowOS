@@ -36,6 +36,7 @@ int tmpfs_unlink(inode_t* dir, dentry_t* dentry);
 int tmpfs_rmdir(inode_t* dir, dentry_t* dentry);
 int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
                  inode_t* new_dir, dentry_t* new_dentry, uint32_t flags);
+int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry);
 
 /* ══════════════════════════ 容器构造 / 析构 ══════════════════════════ */
 
@@ -195,8 +196,8 @@ static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
     return tmpfs_pages_write(file->f_inode, off, kbuf, len);
 }
 
-/* M2-2a 填名字操作五槽；mknod/symlink/rename/link/readlink/fallocate/
- * getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），分别归 M4/M5/M6；
+/* M2-2a 填名字操作五槽；M4-4 补 link；mknod/symlink/readlink/fallocate/
+ * getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），分别归 M5/M6；
  * truncate 归 M2-2b。表指针恒非空。 */
 static const inode_ops g_tmpfs_inode_ops = {
     .lookup    = tmpfs_lookup,
@@ -207,7 +208,7 @@ static const inode_ops g_tmpfs_inode_ops = {
     .unlink    = tmpfs_unlink,
     .rmdir     = tmpfs_rmdir,
     .rename    = tmpfs_rename,
-    .link      = nullptr,
+    .link      = tmpfs_link,
     .readlink  = nullptr,
     .truncate  = tmpfs_truncate,
     .fallocate = nullptr,
