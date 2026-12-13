@@ -10,27 +10,61 @@
 // 【0.2.0 只做内核层】syscall 接线与用户态 `vfstest` 推到 0.2.0.1 / 0.2.1，
 //   本命令只证明 VFS + file_ops + tmpfs 后端 + view 隔离的机制正确性。
 //
-// 【当前状态 = M0-3 空壳】
-//   只注册命令名与 help 文本；除 `help`（及无参数）外的任何子命令都输出
-//   `TMPFS_TEST_HARNESS_ERR not-implemented`。真实子命令（mount/reset/status/
-//   fds/leakcheck 与 open/close/read/write/lseek/fstat）在 M2 实现。
+// 【本包 = M2-4b：持久上下文 + 私有 view + 管理命令】
+//   mount / umount / reset / status / fds / leakcheck / help。
+//   文件与目录命令（mkdir/open/read/write/...）在 M2-5 追加，本包不注册。
+//
+// 【上下文生命周期（tmpfs_test_cmd_draft.md §3.1 / §4.1 / §7）】
+//   · `g_tmpfs_test_ctx` 是命名空间作用域的 POD，零初始化、无全局构造函数
+//     （宪法 §3.4）；kshell 串行执行，上下文跨多次 `tmpfs_test ...` 持久；
+//   · 私有 view 与上下文同生共死：`mount <path>` 首次建 view，`reset`
+//     关 fd → 放 cwd → 先卸子挂载再卸根 → `vfs_view_put` → 清零 ctx；
+//   · `/` 不自动挂载（§3.1）：第一条命令必须 `mount / <max_pages> <max_inodes>`。
 //
 // 【输出纪律（tmpfs_test_cmd_draft.md §5.6）】
-//   marker 是 SPDB runner 的唯一接口，单行纯 ASCII：
-//     TMPFS_TEST_OK / _FD <n> / _VAL <n> / _DATA <hex> / _DIRENT ... /
-//     TMPFS_TEST_STAT <key=value ...> / TMPFS_TEST_ERR <errno>  → 退出码 0
-//     TMPFS_TEST_HARNESS_ERR <code> <msg>                      → 非 0
-//   本空壳阶段故意让 not-implemented 走 marker 文本 + `KURD_t{}` 成功：
-//   这是**夹具未实现**而不是 kshell 命令失败，若返回失败会把 kshell 的
-//   failed= 统计污染成噪声，也让脚本前端把「还没做」误判成「做坏了」。
+//   marker 是 SPDB / SCRIPT runner 的唯一接口，单行纯 ASCII：
+//     TMPFS_TEST_OK / _STATUS ... / _FDS <n> / _FD_INFO ... / _LEAK ...  → 退出码 0
+//     TMPFS_TEST_ERR <正数 errno>           预期内的 VFS 错误 → 退出码 0
+//     TMPFS_TEST_HARNESS_ERR <code> [n]     命令/夹具本身失败 → 返回失败 KURD
+//   预期错误（EBUSY/ENOENT/...）不污染 kshell 的 failed= 统计；
+//   只有参数写错、view 建不出来、reset 卸不干净才返回失败。
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 
+#include "vfs/vfs.h"
+#include "fs/tmpfs/tmpfs.h"
+#include "abi/usercall_abi.h"   /* ENOMEM_V（与 VFS 内部同一个 errno 口径） */
+
 namespace {
 
-// token 与字面量比较：token 不保证 NUL 结尾（指向 raw_buffer 内片段），
-// 故按长度 + 逐字节比，不引入字符串库。
+// ── 测试 fd 表上限（实验值，见 tmpfs_test_cmd_draft.md §4.3）──────────
+inline constexpr uint32_t TMPFS_TEST_MAX_FDS = 256;
+
+// 路径缓冲：kshell 单行上限 4096，路径不会比整行更长。
+inline constexpr uint32_t TMPFS_TEST_PATH_MAX = 4096;
+
+// harness 失败时写进 KURD 的 in_module_location，仅用于区分出口。
+inline constexpr uint8_t LOC_ENTRY  = 1;
+inline constexpr uint8_t LOC_MOUNT  = 2;
+inline constexpr uint8_t LOC_UMOUNT = 3;
+inline constexpr uint8_t LOC_RESET  = 4;
+
+// ── 持久测试上下文（POD，零初始化；不放全局构造函数）──────────────
+// 字段与 tmpfs_test_cmd_draft.md §4.1 对齐（本包不需要 root_mnt / cmd_seq：
+// 根挂载就是 view->root，命令序号尚未被任何消费者使用，故不引入）。
+struct tmpfs_test_ctx {
+    vfs_view_t* view;          // 私有 view；nullptr = 未初始化
+    path_t      cwd;           // 根 path（持引用）；mount / 时设为根
+    file_t*     files[TMPFS_TEST_MAX_FDS]; // 测试 fd 表；下标即 fd；null = 空槽
+    uint32_t    nr_open;       // 已占用槽数
+    bool        initialized;   // 根是否已显式 mount
+};
+
+static tmpfs_test_ctx g_tmpfs_test_ctx{};   // POD 零初始化，不用全局构造函数
+
+// ── token 工具（token 不保证 NUL 结尾，全部按长度处理）────────────
+
 bool token_is_literal(const token_t& t, const char* s)
 {
     size_t n = 0;
@@ -42,31 +76,366 @@ bool token_is_literal(const token_t& t, const char* s)
     return true;
 }
 
+// 把 token 拷成 NUL 结尾的内核字符串（VFS 入口需要 '\0'）。
+// 空 token / 超长 → false（路径最长 TMPFS_TEST_PATH_MAX - 1）。
+bool token_to_cstr(const token_t& t, char* buf, size_t cap)
+{
+    if (t.str == nullptr || t.len == 0 || t.len >= cap) return false;
+    for (size_t i = 0; i < t.len; ++i) buf[i] = t.str[i];
+    buf[t.len] = '\0';
+    return true;
+}
+
+// 数字参数：十进制 / 0x 十六进制（分词阶段已判定类型）。
+// 负号（num_value < 0）与串型 token 一律拒绝——负数转 uint64 会变成天文数字，
+// 那属于「溢出」而不是合法输入。
+bool token_to_u64(const token_t& t, uint64_t* out)
+{
+    if (out == nullptr) return false;
+    if (t.type != TOKEN_TYPE_NUM_DEC && t.type != TOKEN_TYPE_NUM_HEX) return false;
+    if (t.num_value < 0) return false;
+    return token_to_uint64(t, out);
+}
+
+bool path_is_root(const char* path)
+{
+    return path != nullptr && path[0] == '/' && path[1] == '\0';
+}
+
+// ── KURD 出口 ─────────────────────────────────────────────────
+
+// harness 失败：命令没跑起来 / 参数错 / 内部错误。返回失败 KURD 会让 kshell
+// 把它计入 commands_failed（这正是 HARNESS_ERR 该有的可见度）。
+KURD_t kurd_harness_fail(uint8_t loc)
+{
+    return KURD_t(result_code::FAIL, OS_INVALID_PARAMETER, module_code::VFS,
+                  loc, 0, level_code::ERROR, err_domain::FILE_SYSTEM);
+}
+
+KURD_t harness_err(exec_log_slice& out, const char* code, uint8_t loc)
+{
+    out.print(klog::level::INFO, "TMPFS_TEST_HARNESS_ERR %s\n", code);
+    return kurd_harness_fail(loc);
+}
+
+// 后续 M2-5 的路径类命令统一走这个守卫：私有 view 或根挂载缺席 → no-root。
+bool require_root(exec_log_slice& out)
+{
+    vfs_view_t* view = g_tmpfs_test_ctx.view;
+    if (view != nullptr && view->root != nullptr) return true;
+    out.print(klog::level::INFO, "TMPFS_TEST_HARNESS_ERR no-root\n");
+    return false;
+}
+
+// ── status 的 cwd 字节数 ──────────────────────────────────────
+// 从 cwd dentry 沿 d_parent 回溯到根（根 dentry 的 d_parent 为 null）。
+// 这是**调试字段**，不做跨挂载拼接（M5 的 getcwd 才负责 mnt_mountpoint）；
+// 目录内路径 = Σ(name_len + 1)，根自身 = 1（"/"）。
+uint32_t cwd_path_bytes()
+{
+    dentry_t* d = g_tmpfs_test_ctx.cwd.dentry;
+    if (d == nullptr) return 0;
+
+    uint32_t bytes = 0;
+    uint32_t comps = 0;
+    while (d->d_parent != nullptr) {
+        bytes += static_cast<uint32_t>(d->d_name_len) + 1u;
+        ++comps;
+        if (bytes >= TMPFS_TEST_PATH_MAX) return TMPFS_TEST_PATH_MAX;
+        d = d->d_parent;
+    }
+    return comps == 0 ? 1u : bytes;
+}
+
 void print_usage(exec_log_slice& out)
 {
     out.print(klog::level::INFO,
               "usage: tmpfs_test <command> [args...]\n"
-              "  mount / <max_pages> <max_inodes>   mount a private tmpfs root\n"
-              "  reset | status | fds | leakcheck   harness state\n"
-              "  open/close/read/write/lseek/fstat  file ops (0.2.0 M2)\n");
+              "  mount <path> <max_pages> <max_inodes>   mount tmpfs (first: mount / ...)\n"
+              "  umount <path>                           unmount the mount owning <path>\n"
+              "  reset                                   close test fds + unmount + drop view\n"
+              "  status                                  print harness state\n"
+              "  fds                                     list non-empty test fd slots\n"
+              "  leakcheck                               dcache / inode / nr_open counters\n");
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：mount
+//   · view == nullptr 时先建私有 view；
+//   · vfs_mount_tmpfs(view, path, opts, &mnt)；
+//   · path == "/" 成功后 cwd = {view->root, view->root->mnt_root}；
+//   · 预期错误（EBUSY/ENOENT/EINVAL/...）→ TMPFS_TEST_ERR + 成功返回；
+//   · 内部错误（-ENOMEM）→ HARNESS_ERR + 失败返回。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 5) {
+        return harness_err(out, "bad-args", LOC_MOUNT);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_MOUNT);
+    }
+
+    uint64_t max_pages = 0;
+    uint64_t max_inodes = 0;
+    if (!token_to_u64(line->tokens[3], &max_pages) ||
+        !token_to_u64(line->tokens[4], &max_inodes) ||
+        max_pages == 0 || max_inodes == 0) {
+        return harness_err(out, "bad-args", LOC_MOUNT);
+    }
+
+    if (g_tmpfs_test_ctx.view == nullptr) {
+        vfs_view_t* view = vfs_view_create();
+        if (view == nullptr) {
+            return harness_err(out, "view-create", LOC_MOUNT);
+        }
+        g_tmpfs_test_ctx.view = view;
+    }
+
+    tmpfs_mount_opts_t opts{max_pages, max_inodes};
+    vfsmount_t* mnt = nullptr;
+    const int rc = vfs_mount_tmpfs(g_tmpfs_test_ctx.view, path, &opts, &mnt);
+    if (rc != 0) {
+        if (rc == -static_cast<int>(ENOMEM_V)) {
+            return harness_err(out, "mount-enomem", LOC_MOUNT);
+        }
+        out.print(klog::level::INFO, "TMPFS_TEST_ERR %d\n", -rc);
+        return KURD_t{};
+    }
+
+    if (path_is_root(path)) {
+        // 根挂载：cwd 钉在根上（持 mnt + dentry 各一个引用）。
+        // reset 必须先 path_put(cwd) 再卸载根，否则 mnt_count 让 umount 报 EBUSY。
+        g_tmpfs_test_ctx.cwd.mnt    = g_tmpfs_test_ctx.view->root;
+        g_tmpfs_test_ctx.cwd.dentry = g_tmpfs_test_ctx.view->root->mnt_root;
+        path_get(g_tmpfs_test_ctx.cwd);
+        g_tmpfs_test_ctx.initialized = true;
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：umount
+//   · 路径解析到 mount（跨已有子挂载后 p.mnt 即目标 mount）；
+//   · 根挂载还有子挂载 / cwd 仍持引用时 vfs_umount 回 -EBUSY，原样上抛。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_umount(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_UMOUNT);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_UMOUNT);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_UMOUNT);
+    }
+
+    path_t p{nullptr, nullptr};
+    const int walk_rc = vfs_path_walk(g_tmpfs_test_ctx.view, nullptr, path,
+                                      VFS_WALK_DIRECTORY, &p);
+    if (walk_rc != 0) {
+        out.print(klog::level::INFO, "TMPFS_TEST_ERR %d\n", -walk_rc);
+        return KURD_t{};
+    }
+
+    // path_put 只减 mnt_count / dput；mount 的生命期归 vfs_umount，
+    // 所以先记下裸指针、放掉临时 path，再卸载（避免自己把 mnt_count 留在 2）。
+    vfsmount_t* target = p.mnt;
+    path_put(p);
+
+    const int rc = vfs_umount(g_tmpfs_test_ctx.view, target);
+    if (rc != 0) {
+        out.print(klog::level::INFO, "TMPFS_TEST_ERR %d\n", -rc);
+        return KURD_t{};
+    }
+
+    // 理论上根挂载因 cwd 引用不会卸成功；这里只做状态自洽兜底。
+    if (g_tmpfs_test_ctx.view->root == nullptr) {
+        g_tmpfs_test_ctx.initialized = false;
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：reset（顺序是硬约束，tmpfs_test_cmd_draft.md §7）
+//   1) 遍历 files[0..255]：非空 → vfs_file_put，清槽；nr_open = 0；
+//   2) path_put(cwd)   —— 必须在卸载根之前（cwd 持 mnt 引用会让根 EBUSY）；
+//   3) view != nullptr：循环先卸所有子挂载（mnt_mountpoint != nullptr），
+//      再卸根；任一次失败 → reset-umount <errno> + 保留 ctx（不强行释放）；
+//   4) 全部成功 → vfs_view_put(view) → 清零 ctx。
+//   reset 幂等：未初始化（连 view 都没有）直接 OK。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_reset(exec_log_slice& out)
+{
+    // 1) 测试 fd 表：先丢 file 引用，再谈卸挂载（否则打开文件钉着 inode）。
+    for (uint32_t i = 0; i < TMPFS_TEST_MAX_FDS; ++i) {
+        if (g_tmpfs_test_ctx.files[i] != nullptr) {
+            vfs_file_put(g_tmpfs_test_ctx.files[i]);
+            g_tmpfs_test_ctx.files[i] = nullptr;
+        }
+    }
+    g_tmpfs_test_ctx.nr_open = 0;
+
+    // 2) cwd：根 path 的 mnt 引用必须先放。
+    path_put(g_tmpfs_test_ctx.cwd);
+
+    // 3) 卸挂载：先子后根。
+    vfs_view_t* view = g_tmpfs_test_ctx.view;
+    if (view != nullptr) {
+        // 子挂载数量有上界（view 内 mount 数），循环加一个保守上限防死循环。
+        uint32_t guard = 0;
+        for (;;) {
+            vfsmount_t* child = nullptr;
+            {
+                spinlock_interrupt_about_guard g(view->lock);
+                for (vfsmount_t& m : view->mounts) {
+                    if (m.mnt_mountpoint != nullptr) { child = &m; break; }
+                }
+            }
+            if (child == nullptr) break;
+
+            const int rc = vfs_umount(view, child);
+            if (rc != 0) {
+                out.print(klog::level::INFO,
+                          "TMPFS_TEST_HARNESS_ERR reset-umount %d\n", -rc);
+                return kurd_harness_fail(LOC_RESET);
+            }
+            if (++guard > TMPFS_TEST_MAX_FDS) {
+                return harness_err(out, "reset-umount-loop", LOC_RESET);
+            }
+        }
+
+        vfsmount_t* root = view->root;
+        if (root != nullptr) {
+            const int rc = vfs_umount(view, root);
+            if (rc != 0) {
+                out.print(klog::level::INFO,
+                          "TMPFS_TEST_HARNESS_ERR reset-umount %d\n", -rc);
+                return kurd_harness_fail(LOC_RESET);
+            }
+        }
+
+        // 全部 mount 已摘链（vfs_view_put 的前置条件），现在才允许销毁 view。
+        vfs_view_put(view);
+    }
+
+    // 4) 清空上下文。POD 允许 __builtin_memset（宪法 §3.4.1）。
+    __builtin_memset(&g_tmpfs_test_ctx, 0, sizeof g_tmpfs_test_ctx);
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：status（未初始化也成功：initialized=0）
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_status(const line_t* /*line*/, exec_log_slice& out)
+{
+    const uint32_t view_id =
+        g_tmpfs_test_ctx.view != nullptr ? g_tmpfs_test_ctx.view->view_id : 0;
+    out.print(klog::level::INFO,
+              "TMPFS_TEST_STATUS initialized=%d view=%u nr_open=%u cwd=%u\n",
+              g_tmpfs_test_ctx.initialized ? 1 : 0,
+              view_id,
+              g_tmpfs_test_ctx.nr_open,
+              cwd_path_bytes());
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：fds（未初始化 → TMPFS_TEST_FDS 0 + OK）
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_fds(const line_t* /*line*/, exec_log_slice& out)
+{
+    if (g_tmpfs_test_ctx.view == nullptr) {
+        out.print(klog::level::INFO, "TMPFS_TEST_FDS 0\n");
+        out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_FDS %u\n", g_tmpfs_test_ctx.nr_open);
+    for (uint32_t fd = 0; fd < TMPFS_TEST_MAX_FDS; ++fd) {
+        file_t* f = g_tmpfs_test_ctx.files[fd];
+        if (f == nullptr) continue;
+
+        // f_pos 归 f_lock；单线程 harness 仍按锁口径取快照，打印放在锁外。
+        uint64_t pos = 0;
+        {
+            spinlock_interrupt_about_guard g(f->f_lock);
+            pos = f->f_pos;
+        }
+        const uint64_t ino = f->f_inode != nullptr ? f->f_inode->i_ino : 0;
+        out.print(klog::level::INFO,
+                  "TMPFS_TEST_FD_INFO %u %llu %llu %u %llu\n",
+                  fd,
+                  static_cast<unsigned long long>(f->f_handle),
+                  static_cast<unsigned long long>(pos),
+                  f->f_flags,
+                  static_cast<unsigned long long>(ino));
+    }
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+// ══════════════════════════════════════════════════════════════
+// 子命令：leakcheck（不要求已挂根：reset 后正是用全局计数判泄漏）
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_leakcheck(const line_t* /*line*/, exec_log_slice& out)
+{
+    uint32_t dcache_entries = 0;
+    uint32_t inode_entries = 0;
+    {
+        spinlock_interrupt_about_guard g(g_dcache.lock);
+        dcache_entries = g_dcache.nr_entries;
+    }
+    {
+        spinlock_interrupt_about_guard g(g_inode_hash.lock);
+        inode_entries = g_inode_hash.nr_inodes;
+    }
+
+    out.print(klog::level::INFO,
+              "TMPFS_TEST_LEAK dcache=%u inodes=%u nr_open=%u\n",
+              dcache_entries, inode_entries, g_tmpfs_test_ctx.nr_open);
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
 }
 
 // ── tmpfs_test —— 夹具入口 ───────────────────────────────────
-// 当前只认 `help`（或无参数 = 打印用法）；其余子命令一律 not-implemented。
+// token_count < 2（无子命令）或 `help` → 打印用法 + TMPFS_TEST_OK；
+// 其余按 tokens[1] 分派。
 KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         print_usage(out);
-        return KURD_t{};
-    }
-    if (token_is_literal(line->tokens[1], "help")) {
-        print_usage(out);
+        out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
         return KURD_t{};
     }
 
-    // M2 之前所有子命令都还没落地：用 marker 文本报告，交给 runner 判定。
-    out.print(klog::level::INFO, "TMPFS_TEST_HARNESS_ERR not-implemented\n");
-    return KURD_t{};
+    const token_t& sub = line->tokens[1];
+
+    if (token_is_literal(sub, "help")) {
+        print_usage(out);
+        out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+        return KURD_t{};
+    }
+    if (token_is_literal(sub, "mount"))    return cmd_mount(line, out);
+    if (token_is_literal(sub, "umount"))   return cmd_umount(line, out);
+    if (token_is_literal(sub, "reset"))    return cmd_reset(out);
+    if (token_is_literal(sub, "status"))   return cmd_status(line, out);
+    if (token_is_literal(sub, "fds"))      return cmd_fds(line, out);
+    if (token_is_literal(sub, "leakcheck")) return cmd_leakcheck(line, out);
+
+    return harness_err(out, "unknown-cmd", LOC_ENTRY);
 }
 
 } // namespace

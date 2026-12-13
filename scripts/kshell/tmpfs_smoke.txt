@@ -1,0 +1,8 @@
+# tmpfs_test 最小冒烟（M2-4b：仅管理面）
+# 文件/目录命令（mkdir/open/...）在 M2-5 追加，这里不出现。
+tmpfs_test mount / 1024 256
+tmpfs_test status
+tmpfs_test leakcheck
+tmpfs_test fds
+tmpfs_test reset
+tmpfs_test leakcheck
