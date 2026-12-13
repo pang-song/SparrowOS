@@ -133,15 +133,53 @@ content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
 content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd);
 KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd);
 
-/* ── H1.5-e：fault 的 pin 配对释放 ──
+/* ── H1.5-e：fault 的 pin 配对释放 / 映射提交 ──
  *
- * host.ops->fault 成功时返回**已 pin** 的 chunk*（page 索引里的真身，不是
- * 值拷贝），调用方在页表写完之后调本函数：
- *   · map_count += pte_new（pte_new 取 AddressSpace 的「新旧值不同」口径）；
+ * host.ops->chunk_load_or_found 成功时返回**已 pin** 的 chunk*（page 索引里的
+ * 真身，不是值拷贝），调用方必须经下面两个入口之一消费这一次 pin：
+ *
+ *   · ummu_chunk_map(...)  —— 页表 + 记账 + unpin 一次做完（#PF 主路径用这个）；
+ *   · ummu_chunk_put(...)  —— 只记账 + unpin，供映射前置检查失败时归还 pin。
+ *
+ * ummu_chunk_put 语义：
+ *   · map_count += pte_new（pte_new 取 AddressSpace 的「新覆盖 4K 页数」口径）；
  *   · pin_count--（钉住解除，chunk 自此可被未来的换出/回收路径处理）。
  * 必须在 PTE 写入之后调用；失败路径（enable 返回错误）同样要调，因为
  * enable 可能已经写入了部分页表，pte_new 就是那部分实际新增。 */
 void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new);
+
+/* ── #PF 的主提交入口：把已 pin 的 chunk 映射进 AddressSpace ──
+ *
+ * 一次调用完成「写页表 → 实际新增页数记账 → 解除 pin」，调用方不再自己拼
+ * vm_interval / 累加 stats / 记得 put。参数压成两个结构体指针：
+ *
+ *   req —— 输入；几何裁剪（binding / VMA / chunk 边界、PD 分段由
+ *          AddressSpace 内部处理）仍归调用方，本函数只接收最终窗口。
+ *   res —— 输出，可为 nullptr；成败都有效（失败时 pages_new = 已写进页表的
+ *          部分页数）。
+ *
+ * 契约：
+ *   · req / req->as / req->host / req->c 非空，npages > 0，vbase 与 phys_base
+ *     4K 对齐；参数非法返回错误且**不消费 pin**（调用方仍需自行 put）。
+ *   · 进入映射阶段后，**无论成败都恰好消费一次 pin**；调用方之后不得再 put。
+ *   · 返回的 KURD 与"实际映射结果"同义：partial 失败也返回错误，但 res 里
+ *     的 pages_new 已反映真写的页数。 */
+struct ummu_chunk_map_req {
+    AddressSpace*   as        = nullptr;
+    content_host_t* host      = nullptr;   /* pin 的宿主，用于记账/解锁 */
+    chunk*          c         = nullptr;   /* chunk_load_or_found 交出的真身 */
+    uint64_t        vbase     = 0;         /* 目标虚拟基址（4K 对齐） */
+    uint64_t        phys_base = 0;         /* vbase 对应的物理基址（4K 对齐） */
+    uint64_t        npages    = 0;         /* 4K 页数 */
+    pgaccess        prot{};                /* 本次映射权限（interval->prot） */
+};
+
+struct ummu_chunk_map_result {
+    uint64_t pages_new = 0;   /* 实际新覆盖的 4K 页数（值变化口径） */
+};
+
+KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
+                      ummu_chunk_map_result* res = nullptr);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) ⊆ [0, host->window_size)。

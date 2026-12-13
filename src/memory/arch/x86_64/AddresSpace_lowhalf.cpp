@@ -235,7 +235,12 @@ struct lowhalf_enable_ctx {
             pde_entry.pde2MB.EXECUTE_DENY = !access.is_executable;
             pde_entry.pde2MB.global = access.is_global;
 
+            const uint64_t old_raw = pde_arr[pde_index + i].raw;
             pde_arr[pde_index + i].raw = pde_entry.raw;
+            /* 一条 2 MiB 项覆盖 512 个 4K 页：统计口径与 4K 路径保持一致。 */
+            if (stats != nullptr && old_raw != pde_entry.raw) {
+                stats->pte_new += 512;
+            }
         }
         return 0;
     }
@@ -286,7 +291,12 @@ struct lowhalf_enable_ctx {
             pdpte_entry.pdpte1GB.EXECUTE_DENY = !access.is_executable;
             pdpte_entry.pdpte1GB.global = access.is_global;
 
+            const uint64_t old_raw = pdpte_arr[pdpte_index + i].raw;
             pdpte_arr[pdpte_index + i].raw = pdpte_entry.raw;
+            /* 一条 1 GiB 项覆盖 512*512 个 4K 页。 */
+            if (stats != nullptr && old_raw != pdpte_entry.raw) {
+                stats->pte_new += 512ull * 512ull;
+            }
         }
         return 0;
     }
@@ -666,7 +676,10 @@ bad_vmentry_unlock:
 sub_step_invalid:
     fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_TRY_TO_GET_SUB_PAGE_IN_ATOM_PAGE;
 pages_runout_chech:
-    return KURD_t();
+    /* 页表页分配失败：不能返回 KURD_t()——它的 result==SUCCESS，#PF 会把
+     * 「一页都没映射」当成功 resume，随后无限重复缺页。 */
+    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_PAGES_SET_FALT;
+    return fatal;
 }
 
 KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval)

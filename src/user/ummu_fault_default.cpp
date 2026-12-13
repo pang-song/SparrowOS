@@ -3,7 +3,8 @@
  *
  * 定位：interval->fault 的缺省实现。raw #PF body 已完成现场归档
  * （vaddr / errcode / 归属链进 ummu_fault_ctx_t），本文件只做一件事：
- *   find_binding → host.ops->fault（产 chunk） → 单页 enable → resume / kill。
+ *   find_binding → chunk_load_or_found（产 pin 的 chunk）
+ *                → ummu_chunk_map（写页表 + 记账 + 解 pin）→ resume / kill。
  *
  * 契约（ummu/fault.h）：本函数 [[noreturn]]，没有返回帧；成功与失败都靠
  * terminal helper 表达：
@@ -12,15 +13,15 @@
  *
  * 纪律：
  *   · 只在「命中绑定」的那一页上按需补页；不整窗预取。
- *   · fault 只产 chunk，不装 PTE；PTE 的 cache 属性最终由 interval->prot
- *     决定 —— 映射时用 ctx->interval->prot。
+ *   · chunk_load_or_found 只产 chunk，不装 PTE；PTE 的 cache 属性由
+ *     interval->prot 决定 —— 映射时用 ctx->interval->prot。
  *   · 不碰 uctx 的 RIP：映射只让故障指令重试，不搬指令流。
- *   · fault 是 **get-or-fill + pin**：pages 里已有 RESIDENT chunk 时对真身
- *     pin_count++ 后返回指针（不拷贝、不重复分配）；本函数在页表写完后必须
- *     ummu_chunk_put 补 map_count 并解除 pin（成功/失败路径都要）。
+ *   · 取页是 **get-or-fill + pin**：已有 RESIDENT chunk 时对真身 pin_count++
+ *     后返回指针（不拷贝、不重复分配）。pin 的消费统一走 ummu_chunk_map；
+ *     只有映射前置检查失败（还没写页表）才手工 ummu_chunk_put(..., 0)。
  *   · 映射粒度跟随 chunk->order：2^order 页。从 chunk 基址起算，按 binding
- *     子窗口裁剪，且不跨 PTE 页（PD 边界），剩余页等下一次缺页再补。
- *     当前 fault 恒 order=0，等价于原来的单页映射。
+ *     与 interval->vend 裁剪后整块提交；PD/512 项分段由 AddressSpace 内部
+ *     处理，不在本文件手写循环。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "ummu/fault.h"
@@ -84,19 +85,18 @@ int32_t ummu_fault_inject_get()
     }
 
     /* ── 2. 故障地址 → proxy 窗口内偏移（按页下取整）──
-     * CR2 是页内任意字节地址，不是页基址；fetch_page 的契约要求 4K 对齐，
-     * 这里必须 & ~0xFFF。vpn 映射本来就用 vaddr>>12，所以两者一致。 */
+     * CR2 是页内任意字节地址，不是页基址；chunk_load_or_found 的契约要求
+     * 4K 对齐，这里必须 & ~0xFFF。vpn 映射本来就用 vaddr>>12，所以两者一致。 */
     const uint64_t off =
         (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
 
-    /* ── 3. 按需取页：走 host.ops->fault 产出 chunk（H1-b）。
-     * fault 是 get-or-fill + pin：命中已有 RESIDENT chunk 时直接对真身
-     * pin_count +1 返回指针（不拷贝、不分配）；未命中的 anon 4K 页由 fault
-     * 内部 FPA exact 分配 + 挂 chunk；文件尾私有页的 copy 前缀也已搬进 fault。
-     * 拿到 pin 之后就与 host.lock 无关，可以安全地锁外写页表。 */
+    /* ── 3. 按需取页：走 host.ops->chunk_load_or_found 产出 chunk（H1-b）。
+     * 语义是 get-or-fill + pin：成功返回已 pin 的真身，失败返回 nullptr 并
+     * 在 k 里给出 KURD；命中已有 RESIDENT chunk 时不拷贝、不重复分配。 */
     chunk* c = nullptr;
-    KURD_t k = b->host->ops->fault(b->host, off, &c);
-    if (error_kurd(k)) {
+    KURD_t k{};
+    c = b->host->ops->chunk_load_or_found(b->host, off, &k);
+    if (c == nullptr) {
         ummu_fault_kill_current(ctx, k);
     }
 
@@ -138,37 +138,24 @@ int32_t ummu_fault_inject_get()
     }
     uint64_t ppn = (cphys + (lo - coff)) >> 12;
 
-    /* 整块按 PD 边界分段映完：pte_4kb 单次最多 512 项且不得跨 2 MiB PD。
-     * 分段后故障页一定落在其中（lo <= off < hi），块内其余页顺带预取；
-     * 也避免「从 chunk 基址起只映到边界」导致下一轮重复同一段、漏掉故障页。 */
-    vm_map_stats_t st{};
-    KURD_t mk{};
-    for (uint64_t done = 0; done < hi - lo; ) {
-        const uint64_t cur_virt = cvirt + done;
-        uint64_t seg_pages = (hi - lo - done) >> 12;
-        const uint64_t pd_left = 512 - ((cur_virt >> 12) & 511);
-        if (seg_pages > pd_left) seg_pages = pd_left;
+    /* 整块一次提交：AddressSpace 内部按 4K/2M/1G 与 512 项边界自行分段，
+     * ummu_chunk_map 在同一次调用里完成「写页表 → 记账 → 解除 pin」。
+     * 失败也可能已经写入部分页表，所以之后不能再 put。 */
+    ummu_chunk_map_req req{};
+    req.as        = ctx->as;
+    req.host      = b->host;
+    req.c         = c;
+    req.vbase     = cvirt;
+    req.phys_base = ppn << 12;
+    req.npages    = (hi - lo) >> 12;
+    req.prot      = ctx->interval->prot;
 
-        vm_interval mi{};
-        mi.vpn    = cur_virt >> 12;
-        mi.ppn    = ppn + (done >> 12);
-        mi.npages = seg_pages;
-        mi.access = ctx->interval->prot;
-
-        /* 每次 enable 自己清空 stats，这里手工累加「值变化」的 PTE 数。 */
-        vm_map_stats_t one{};
-        mk = ctx->as->enable_low_half_vm_interval(mi, &one);
-        st.pte_new += one.pte_new;
-        if (error_kurd(mk)) break;
-        done += seg_pages << 12;
-    }
-
-    /* ── 5. 记账 + 解除 pin（无论成功失败：失败也可能已写入部分 PTE）── */
-    ummu_chunk_put(b->host, c, st.pte_new);
+    ummu_chunk_map_result res{};
+    KURD_t mk = ummu_chunk_map(&req, &res);
     if (error_kurd(mk)) {
         ummu_fault_kill_current(ctx, mk);
     }
 
-    /* ── 6. 映射已建立：回用户态重试故障指令（不返回）── */
+    /* ── 5. 映射已建立：回用户态重试故障指令（不返回）── */
     ummu_fault_resume_user(ctx);
 }

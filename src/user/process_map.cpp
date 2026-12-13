@@ -275,7 +275,7 @@ KURD_t process_map_stack(process* p, uint64_t* stack_top)
     p->stack_pages = USER_STACK_PGS;   // 区间上限页数，不是已驻留页数
 
     /* 懒分配：host 只登记窗口（window_size = 8 MiB），不建 chunk、不占物理页；
-     * 物理页在 #PF 路径由 host.ops->fault 按需补。 */
+     * 物理页在 #PF 路径由 host.ops->chunk_load_or_found 按需补。 */
     content_host_t* hz = ummu_host_zero_create(USER_STACK_SZ, k);
     if (hz == nullptr) {
         pr_err("[uproc] stack: zero host create failed\n");

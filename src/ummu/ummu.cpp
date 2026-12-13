@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include "memory/FreePagesAllocator.h"
+#include "memory/AddresSpace.h"
 #include "memory/main_phyaddr_access_window.h"
 
 #include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
@@ -420,17 +421,25 @@ uint8_t g_anon_max_order = 3;
  *   · anon：命中即 pin 返回；未命中按 order 3→0 试探补一块（见慢路径注释）；
  *   · blob：只算偏移，不分配物理页，但建 record-only chunk 以便统一 pin；
  *   · 其余：纯匿名宿主没有 inode 分支，返回 PAGE_NOT_BACKED。
- * 装 PTE / rmap 登记不在这里（C11）。 */
-KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk** out)
+ * 装 PTE / rmap 登记不在这里（C11）。
+ *
+ * 返回值契约（host.h）：成功返回已 pin 的 chunk，失败返回 nullptr 并写
+ * *out_kurd；两条路径都必须写 KURD，成功也写（KURD_t() 的 result==SUCCESS，
+ * 留默认值会让失败看起来像成功）。 */
+chunk* pure_mem_fault(content_host_t* h, uint64_t off, KURD_t* out_kurd)
 {
-    if (h == nullptr || out == nullptr) {
-        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
+    if (out_kurd == nullptr) return nullptr;
+    if (h == nullptr) {
+        *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                               UMMU_ERR::REASONS::INVALID_PARAM);
+        return nullptr;
     }
-    *out = nullptr;
+    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                           UMMU_ERR::REASONS::INVALID_PARAM);
     if ((off & 0xFFFull) != 0 || off >= h->window_size) {
-        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                          UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
+        *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                               UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
+        return nullptr;
     }
 
     /* host 是 pure_mem_t 的首成员（偏移 0）：直接回投，不再有 proxy 反指。 */
@@ -449,16 +458,17 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk** out)
                     hit_chunk = hit;
                 } else {
                     /* FAULTING / SWAPPED：等待者阻塞与换入均未落地（v0）。 */
-                    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                      UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                    return nullptr;
                 }
             }
         }
 
         if (hit_chunk != nullptr) {
-            *out = hit_chunk;
             copy_prefix_bytes(p, hit_chunk->in_window_off, hit_chunk->real_address);
-            return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+            *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+            return hit_chunk;
         }
 
         /* 慢路径：order 从大到小试探（默认 3 = 32 KiB）。
@@ -533,8 +543,9 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk** out)
             if (winner == nullptr) {
                 (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
                 if (saw_nonresident) {
-                    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                      UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                    return nullptr;
                 }
                 continue;   /* 出现相交邻块 → 降一档重试 */
             }
@@ -544,14 +555,15 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk** out)
             } else {
                 obs_anon_alloc(obs_current_process(), 1ull << o);
             }
-            *out = winner;
             /* seed 前缀按 **chunk 基址** 判断：只有覆盖窗口首页的块才拷。 */
             copy_prefix_bytes(p, winner->in_window_off, winner->real_address);
-            return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+            *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+            return winner;
         }
 
-        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                          UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
+        *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                               UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
+        return nullptr;
     }
 
     /* ── blob（文件/镜像背衬）：算偏移，不分配物理页。
@@ -560,8 +572,9 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk** out)
      * 这与 sweep / release 的既有 file-chunk 口径一致（只删记录、不动背衬）。 */
     if ((flags & UMMU_PROXY_FILE) != 0 && p->blob_pbase != 0) {
         if (p->blob_pbase > UINT64_MAX - off) {
-            return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                              UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
+            *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                                   UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
+            return nullptr;
         }
         const uint64_t pa = p->blob_pbase + off;
 
@@ -575,8 +588,9 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk** out)
                     ++hit->pin_count;
                     winner = hit;
                 } else {
-                    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                      UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                    return nullptr;
                 }
             }
         }
@@ -612,28 +626,27 @@ KURD_t pure_mem_fault(content_host_t* h, uint64_t off, chunk** out)
             }
             if (winner == nullptr) {
                 if (!inserted) (void)retire_chunk(c, /*free_physical=*/false);
-                return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                  UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                                       UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                return nullptr;
             }
         }
 
-        *out = winner;
         copy_prefix_bytes(p, off, winner->real_address);
-        return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+        *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+        return winner;
     }
 
     /* ── 其余：完全无背衬（pure_mem_t 是纯匿名宿主，没有 inode 分支；
      * private_file_t / Inode 宿主落地后各自实现自己的 ops）── */
-    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                      UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+    return nullptr;
 }
 
-/* H1 单一后端：evict / sync / truncate 为空桩（无 swap / 无回写）。 */
+/* H1 单一后端：只有 fault（换出/回写/截断未落地，不保留空桩）。 */
 const content_host_ops g_pure_mem_ops = {
     pure_mem_fault,
-    nullptr,
-    nullptr,
-    nullptr,
 };
 
 } // namespace
@@ -707,8 +720,9 @@ uint32_t ummu_tree_registry_shards()
 
 /* ── 释放 fault 交出的 chunk pin，并把「本次实际新增的 PTE 数」记进 map_count ──
  *
- * 调用时序（ummu_fault_default）：ops->fault 返回已 pin 的 chunk* →
- * 锁外写页表（enable_low_half_vm_interval 的 stats.pte_new）→ 本函数补账。
+ * 调用时序：ops->chunk_load_or_found 返回已 pin 的 chunk* → 写页表 →
+ * 本函数补账。正常路径请优先用 ummu_chunk_map，它把两步包成一次调用；
+ * 本函数保留给映射前置检查失败（还没写页表）时归还 pin，pte_new 传 0。
  *
  * 为什么记账要与 unpin 同一临界区：pin 撤销后 chunk 可能被回收，map_count
  * 必须在此之前落到对象上。pte_new 取「新写值 != 旧值」的口径，所以同一 chunk
@@ -721,6 +735,42 @@ void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
     spinlock_interrupt_about_guard g(host->lock);
     c->map_count = static_cast<uint32_t>(c->map_count + pte_new);
     if (c->pin_count > 0) --c->pin_count;
+}
+
+/* ── #PF 主提交：写页表 + 记账 + 解除 pin，一次完成 ──
+ *
+ * 锁序：AddressSpace::lock（enable 内部持写锁）先于 content_host_t::lock
+ * （ummu_chunk_put 内部持）。反向（host.lock 里拿 AS.lock）禁止。
+ * 嵌套的 IF=0 guard 是安全的：外层已关中断，内层保存/还原的都是 IF=0。
+ *
+ * 失败语义：enable 可能已经写入部分 PTE，所以无论返回什么都要 put，
+ * pages_new 就是已经落进页表的页面数。 */
+KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
+                      ummu_chunk_map_result* res)
+{
+    if (res != nullptr) res->pages_new = 0;
+
+    if (req == nullptr || req->as == nullptr || req->host == nullptr ||
+        req->c == nullptr || req->npages == 0 ||
+        (req->vbase & 0xFFFull) != 0 || (req->phys_base & 0xFFFull) != 0) {
+        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+    }
+
+    vm_interval mi{};
+    mi.vpn    = req->vbase >> 12;
+    mi.ppn    = req->phys_base >> 12;
+    mi.npages = req->npages;
+    mi.access = req->prot;
+
+    /* AddressSpace 自己按 4K/2M/1G 与 512 项边界分段，调用方不用再手工切。 */
+    vm_map_stats_t st{};
+    KURD_t k = req->as->enable_low_half_vm_interval(mi, &st);
+
+    /* 成败都消费 pin：失败也可能已经写入部分页表。 */
+    ummu_chunk_put(req->host, req->c, st.pte_new);
+    if (res != nullptr) res->pages_new = st.pte_new;
+    return k;
 }
 
 /* ════════════════════════════════════════════════════════════════════════

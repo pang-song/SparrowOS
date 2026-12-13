@@ -64,21 +64,24 @@ using ummu_rmap_list_t    = Ktemplats::ListIntrusive<binding_t, binding_rmap_hoo
 
 /* ── content host（H1-b：从 proxy 里抽出的背衬/共享/反查层）──
  *
- * ops 是函数指针表（非虚函数，禁 RTTI）。H1 只实现 fault，其余空桩。
+ * ops 是函数指针表（非虚函数，禁 RTTI）。当前只保留 fault（换出/回写未落地，
+ * evict / sync / truncate 已删除，不保留空桩）。
  *
- * fault 语义（2026-12-12 起）：**get-or-fill + pin**。
- *   · 成功时 `*out` 指向页索引里的 chunk 记录，并已对 chunk->pin_count +1；
- *   · 调用方在 PTE 写好、把实际新增页数记进 map_count 之后，必须调
- *     ummu_chunk_put(host, c, pte_new) 释放 pin（同时补 map_count）。
+ * chunk_load_or_found 语义（2026-12-13 起）：**get-or-fill + pin**。
+ *   · 成功：返回页索引里的 chunk 记录，并已对 chunk->pin_count +1；
+ *     *out_kurd 必须写成 success（不许留默认值）。
+ *   · 失败：返回 nullptr，*out_kurd 写成错误；**不产生 pin**，调用方无需消费。
+ *   · nullptr 是唯一失败信号；不存在「成功但 chunk 为空」。
+ *   · out_kurd 不得为 nullptr；off 必须 4K 对齐。
+ *   · 成功返回的 pin 必须由调用方在 PTE 写好之后经 ummu_chunk_map /
+ *     ummu_chunk_put 消费一次（同时补 map_count），失败路径同样要消费。
  *   · pin 的目标是「映射窗口内不许换出/回收」，所以调用方可以**不持
  *     host.lock** 去写页表（避免 host.lock → AddressSpace::lock 的新锁序）。
  *   · 装 PTE / map_count 记账仍归 UMMU / #PF（content_tree_draft.md C11）。
  */
 struct content_host_ops {
-    KURD_t (*fault)(content_host_t* h, uint64_t off, chunk** out);
-    KURD_t (*evict)(content_host_t* h, chunk* c);
-    KURD_t (*sync)(content_host_t* h, chunk* c);
-    KURD_t (*truncate)(content_host_t* h, uint64_t start, uint64_t len);
+    chunk* (*chunk_load_or_found)(content_host_t* h, uint64_t off,
+                                  KURD_t* out_kurd);
 };
 
 struct content_host_t {
