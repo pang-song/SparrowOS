@@ -93,6 +93,7 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 | e1000e RX（正式） | `rx_sink_lock`、`spdb_rx_ring_t::lock`、`rx_mask_lock` **三者互不嵌套**：ISR 在 sink 表锁内直接 `deliver`（sink 再取自己的槽环锁，出锁后才 `bq_flush_pending`），sink 锁**不跨到** `rx_mask_lock`；ISR 出口再取 `rx_mask_lock`。锁序 `rx_sink_lock > spdb ring lock > task_lock`；`rx_stop` 按「掩码段 → 有界等待 → 10 ms → quiesce（sink 锁，出锁才 flush）→ 拆环」顺序，不重叠 | `Docs/NIC_I219/e1000e_rx_formal_draft.md` §2/§3；`spdb_rx.cpp` 头注释 |
 | 内存 | **未登记**（见 §八） | — |
 | UMMU（v0.0.0 / H1 / H1.5） | `process_vm_table::lock > content_host_t::lock`（即 `pure_mem_t::host.lock`，H1 单锁保护 `page_index_t（XArray）` + `rmap` + `window_size` + `refcount`）；`host.lock > kemalloc bin/extent`（XArray 节点分配/释放在 host.lock 内，沿用 §3.4.1 受控例外）；`content_tree` 存活链**每桶一把 `g_tree_registry[b].lock`**，均为**叶锁**，与 `host.lock` **不嵌套**（插入随机选桶 / try_lock 退让，删除按 `reg_bucket` 定位）；`g_registry_init_lock > kemalloc bin/extent`（仅首次建桶数组）；`AddressSpace::lock` 也是叶锁，调用方必须先放掉 `vm.lock` 再调 `enable/disable_low_half_vm_interval` | `src/include/ummu/ummu.h` 头注释、`src/ummu/ummu.cpp` 注册表段、`src/user/syscall.cpp`、`src/scheduler/user_process.cpp` |
+| VFS（0.2.0 设计登记，代码未落地） | `sb->s_vfs_lock`（`krwlock`，可睡眠）> `inode->i_rwsem`（`krwlock`，可睡眠）> `process->cwd_lock` / `fd_table->lock` / `handle_table->bucket_lock`（spinlock）> `dcache->lock` / `inode_hash->lock`（spinlock，全局单表）> `dentry->d_lock` > `inode->i_lock` > `inode->host.lock`（= UMMU 的 `content_host_t::lock`，同一把 `content_tree` 单锁）。**`vfs_view->lock`** 是短持有自旋锁，只在 `s_vfs_lock` 之下查/改 `mounts`；mount/umount 顺序 `s_vfs_lock(write) → view->lock`，拿完只做链操作、不睡眠。**`file->f_lock`** 是叶锁：只做 `f_pos` 快照/更新，取完即放，不与任何锁嵌套 | `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` §6.2 |
 
 > `task_wait_queue::lock` 是**实体名**（`src/include/Scheduler/wait_queue.h`），不是别名。
 > 三个已消亡的别名：~~`bq_lock`~~（= 旧 `container_lock`）、~~`cq_wq_lock`~~（= 旧
@@ -109,6 +110,8 @@ cq_lock  >  sq_lock            （等待位就挂在 sq_lock 下，之后接 tas
 ❌ task_lock 内调 timer_cancel_sync      // 跨核 IPI 等待；属主核时钟 ISR 回调也要 task_lock → 互等
 ❌ 调用点自持私锁写 kernel_ring           // 旧 g_printk_lock：同一资源两把锁，裸写者绕过
 ❌ 在 ring->lock 临界区内做 I/O / printk  // 环锁是叶锁，重活出锁做
+❌ d_lock            → dcache->lock      // VFS：dput 归零后必须先放 d_lock，再拿 dcache->lock 入 LRU/摘链
+❌ file->f_lock      → host.lock         // VFS：f_pos 快照后先放 f_lock，再进页操作
 ```
 
 ### 3.4 出锁后重活
@@ -186,6 +189,28 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
   `lock` / `wait` / `lock_shared` 一律线程态（`sleep_sync.cpp` 有 `local_irq_enabled` 断言）。
 - 睡眠锁不支持递归、不支持读锁升级写锁、无优先级继承（`owner` 字段留给以后）。
 
+**VFS（0.2.0 设计登记，代码未落地 — 待接线，先登记预期序）：**
+
+```
+VFS 预期睡眠锁序（外 → 内）：
+    sb->s_vfs_lock（write / read）  >  inode->i_rwsem（write / read）
+        >  kemalloc bin / extent（VFS 在睡眠锁内分配 dentry / inode / file / 名字副本时，堆锁在底层）
+    同级睡眠锁之间不嵌套：不同 sb 的 s_vfs_lock、不同 inode 的 i_rwsem 无固定顺序 → 禁止同时持有（ABBA）
+    s_vfs_lock / i_rwsem 各自的 task_wait_queue::lock 由原语内部持有，不进自旋锁层级（§五第 2 行）
+```
+
+- `krwlock` 是 `Scheduler/sleep_sync.h` 的可睡眠读写原语（配 `krwlock_shared_guard` /
+  `krwlock_unique_guard`），**只有线程态（IF=1）才可拿**；IRQ / fault raw body 一律禁止
+  （`sleep_sync.cpp` 有 `local_irq_enabled` 断言）。`s_vfs_lock` / `i_rwsem` 用 `krwlock`
+  由 WBS D5 拍板（`vfs_0_2_0_wbs_draft.md` §0.5）。
+- 睡眠锁在上、自旋锁在下：持 `s_vfs_lock` / `i_rwsem` 时允许取短自旋锁
+  （`dcache->lock` / `d_lock` / `i_lock` / `host.lock`），拿到后立刻完成、放锁，再做可能
+  睡眠的事（结构草案 §6.2 纪律 1）；反向「持 IF=0 自旋锁 → 取睡眠锁」一律禁止。
+- 睡眠锁内的分配：VFS 在 `s_vfs_lock` / `i_rwsem` 内 `kalloc` 对象（dentry / inode / file /
+  名字副本）时，kemalloc 的 bin / extent 锁位于最底层（`i_rwsem > kemalloc bin/extent`），
+  因而堆锁永远不出现在睡眠锁之上；具体某条分配路径是否需要先出锁，按结构草案
+  §6.2 纪律 2（`dcache->lock` 不持锁分配）逐点决定。
+
 ---
 
 ## 四、临界区纪律（硬规则）
@@ -255,9 +280,21 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `kemalloc::os::event_t::wake_lock`（内核 port，每 event 一把） | spinlock | `seq` + 单等待槽 `task* slot`（`block_if_equal_slot` 谓词） | memory（kemalloc） | **叶子锁**：`event_lock > task_lock`（`block_if_equal_slot` 内部）；唤醒侧取槽后**先出锁**再 `bq_flush_pending`，不在锁内取 `task_lock/sched_lock`。**必须 irq-save** | **新增 2026-12-12**（e921b04）；当前只有 sweeper 一个等待者 |
 | `AddressSpace::lock`（低半区映射） | rwlock | 进程虚拟地址空间 | memory | **叶锁**；`enable/disable_low_half_vm_interval` 内取；调用方不得在持 `vm.lock` / `host.lock` 时进入（v0.0.0 的 mmap/reap 均先出表锁再调 AS） | **2026-12-08 登记（v0.0.0）** |
 | `process_vm_table::lock` | rwlock | intervals 红黑树 / count / last_alloc_end | ummu（每进程） | **UMMU 外层**：`vm.lock > host.lock`。`alloc_available_space + insert_interval` 必须在同一写临界区；irq-save；临界区内允许 new/delete 节点（§3.4.1 受控例外）。0.0.2 起 `ummu_interval_split` / `ummu_interval_teardown_sweep` 也在 vm 写锁内调用；mprotect/munmap/brk 的 PTE 刷新/撤除必须先放 vm.lock 再进 AS 叶锁 | **新增 2026-12-08（v0.0.0）** |
-| `content_host_t::lock`（`pure_mem_t::host.lock`） | spinlock | 宿主内联树的 `page_index_t（XArray）` / `rmap` / `window_size` / `refcount` | ummu（堆分配 host，树为宿主成员） | **UMMU 内层**：在 `vm.lock` 之下；irq-save；XArray 节点 insert/delete 与 `retire_node()` 即时 delete 均在锁内（§3.4.1 受控例外）；walk 遍历期间不得 insert/erase（要删先收集，沿用 `proxy_read_chunks` 模式）；反查两段式不变（锁内收集、锁外刷 TLB）。H1 起单锁同时护页索引 / `rmap` / `refcount`（`content_tree` 自带锁延后到 H2） | **H1-b/c/d 2026-12-12 归位**；**H1.5-d 2026-12-12 换 XArray**；**2026-12-13 树改为宿主内联（base 不再存 tree 指针）** |
+| `content_host_t::lock`（`pure_mem_t::host.lock`） | spinlock | 宿主内联树的 `page_index_t（XArray）` / `rmap` / `window_size` / `refcount`；**inode 作为 host 时也由本锁保护 `tree.pages / rmap / window_size`**（VFS 的 `inode->host.lock` 就是本行，不另立条目） | ummu（堆分配 host，树为宿主成员） | **UMMU 内层**：在 `vm.lock` 之下；irq-save；XArray 节点 insert/delete 与 `retire_node()` 即时 delete 均在锁内（§3.4.1 受控例外）；walk 遍历期间不得 insert/erase（要删先收集，沿用 `proxy_read_chunks` 模式）；反查两段式不变（锁内收集、锁外刷 TLB）。H1 起单锁同时护页索引 / `rmap` / `refcount`（`content_tree` 自带锁延后到 H2） | **H1-b/c/d 2026-12-12 归位**；**H1.5-d 2026-12-12 换 XArray**；**2026-12-13 树改为宿主内联（base 不再存 tree 指针）**；**2026-12-13 保护对象补 inode-host（VFS 0.2.0 设计登记，代码未落地）** |
 | `content_tree` 存活链分桶锁 `g_tree_registry[b].lock`（`src/ummu/ummu.cpp`，每桶一把 `spintrylock_cpp_t`） | spinlock（irq-save / try） | 该桶的 `head` 链与 `content_tree::reg_next` / `reg_bucket` | ummu（全局） | **叶锁**；插入随机选桶 + try_lock 失败退让到相邻桶（有限次后退回阻塞锁），删除按 `reg_bucket` 精确定位；**与 `host.lock` / `vm.lock` 不嵌套**（先出 host 锁再进出注册表）；`ummu_tree_registry_count()` 逐桶持锁扫一遍，不把全部桶锁一起拿 | **H1-b 2026-12-12 新增（单链）→ 2026-12-13 提前分桶（boot.cfg `ummu.tree.shards`）** |
 | `g_registry_init_lock`（`src/ummu/ummu.cpp`） | spinlock | 首次建立桶数组（`g_tree_registry` 发布指针 / shards / mask / PRNG 种子） | ummu（全局） | **一次性叶锁**：`kernel_start` 单线程调用；锁内 `new[]` 桶数组（§3.4.1 受控例外），顺序固定 `init_lock > kemalloc bin/extent`；建好后不再参与热路径 | **2026-12-13 新增（存活链提前分桶）** |
+| `superblock::s_vfs_lock` | `krwlock`（`Scheduler/sleep_sync.h`，可睡眠） | 命名空间：路径解析 vs create/unlink/rename（per-sb） | VFS（per-sb） | **睡眠锁外层**（见 §3.5 VFS 块）；之下可嵌 `i_rwsem` 与全部 VFS 自旋锁 | **0.2.0 设计登记（代码未落地）2026-12-13** |
+| `inode::i_rwsem` | `krwlock`（可睡眠） | 文件数据：read 共享 vs write/truncate/fallocate 独占；O_APPEND 的「读 size + 写」在同一独占区 | VFS（per-inode） | **睡眠锁内层**：`s_vfs_lock > i_rwsem`；`i_rwsem > kemalloc bin/extent` | 同上（2026-12-13） |
+| `vfs_view::lock` | spinlock | 本 view 的 `mounts` 链 + `root` | VFS（per-view） | **短持有**，仅在 `s_vfs_lock` 之下（`s_vfs_lock(write) → view->lock`）；拿到只做链操作、不睡眠；不与 `i_rwsem` 及更内层锁嵌套 | 同上（2026-12-13） |
+| `dcache::lock` | spinlock | 全局 dcache 桶链 + LRU + `nr_entries`（全局单表，不随 sb） | VFS 全局 | 自旋层级（见 §3.2 VFS 行）；`i_rwsem > dcache->lock`；**持锁不分配**（miss 先出锁分配候选再 double-check） | 同上（2026-12-13） |
+| `inode_hash::lock` | spinlock | 全局 inode 身份桶链（键 `(i_sb, i_ino)`，全局单表） | VFS 全局 | 同上（`dcache::lock` 同级，两者不嵌套） | 同上（2026-12-13） |
+| `dentry::d_lock` | spinlock | `d_count / d_mount_count / d_flags / d_inode` | VFS | 内层：`dcache::lock > d_lock`；**禁止 `d_lock → dcache->lock`**（§3.3） | 同上（2026-12-13） |
+| `inode::i_lock` | spinlock | `i_size / i_nlink / i_flags / 时间戳` | VFS | 内层：`d_lock > i_lock`；锁内不拷用户 | 同上（2026-12-13） |
+| `file::f_lock` | spinlock | `f_pos` | VFS | **叶锁，不嵌套**：快照/更新完即放，再进 `host.lock` 等页操作（§3.3） | 同上（2026-12-13） |
+| `process::cwd_lock` | spinlock | `process.cwd`（mnt+dentry 引用）替换；线程组共享 | VFS / scheduler（per-process） | 见 §3.2 VFS 行：在睡眠锁之下、`dcache::lock` 之上 | 同上（2026-12-13） |
+| `fd_table::lock` | spinlock | fd 槽位分配/释放（槽内只存 handle，不存裸指针） | VFS（per-process） | 见 §3.2 VFS 行；与 `handle_table::bucket_lock` 同级不嵌套 | 同上（2026-12-13） |
+| `handle_table::bucket_lock` | spinlock | handle → `file_t` 桶链（handle 永不复用） | VFS 全局 | 见 §3.2 VFS 行；持锁只做链操作，`file_t` 释放出锁 | 同上（2026-12-13） |
+| `tmpfs_sb_info` 计数 | 原子（实现前定；先按原子登记，候选备选 `sb->s_lock`） | `nr_inodes / nr_pages` 计费与 ENOSPC 判据 | tmpfs 后端 | **不参与嵌套**；单写者类的加减用原子，不套任何锁 | 同上（2026-12-13） |
 | `out_ring::lock`（每进程 stdout/stderr 各一把，共 2 条独立环） | spinlock | 环内 `descs[]` / `head,tail` / 槽数据 / `space_gen` / `stat_*`；`out_ring_write` 的「拷数据 + 发布 desc + 推进 head」原子性；write 的「取槽 → 读用户页 → 提交」与 drain 的「拷贝 desc → `tail++` → `space_gen++`」 | scheduler（每进程，`process::out[2]`） | **叶锁**；锁内只 `memcpy` + 读时钟，不分配、不 I/O、不睡眠；**绝不与 `out_ring::waiters.lock` 嵌套**——写者必须先释放本锁再 `block_if_equal`，消费者必须先释放本锁再 pop waiters | **新增 2026-12-09（0.1 输出环）**；2026-12-10（M3.2）起保护对象补 `space_gen` 消费者自增，环满不再返回 0 而是走 `waiters` 阻塞 |
 | `out_ring::waiters.lock`（每进程 stdout/stderr 各一把） | spinlock | `task_wait_queue::inner`（环满阻塞的写者）；「读 `space_gen` → set_blocked → 入队」在 `block_if_equal` 内同一临界区 | scheduler（每进程，`process::out[2]`） | 叶等待队列锁；写者侧 `waiters.lock > task_lock`（`block_if_equal` 内部）；消费者侧只在**释放 `out_ring::lock` 之后**单独取本锁，锁内 `bq_pop_all`、出锁 `bq_flush_pending`；**消费者不嵌套 `out_ring::lock`** | **新增 2026-12-10（M3.2 环满阻塞）**；唤醒侧 `uexec::drain_ring` |
 | `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
@@ -265,6 +302,14 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 | `PortDriver::lock` | trylock | 串口寄存器访问 | driver | 待补 | 待登记 |
 
 > 「待登记」= 锁实体存在、但**没有成文锁序**。加锁路径若跨子系统，必须先补锁序再改代码。
+>
+> **VFS（0.2.0）为预先登记**：上表 `s_vfs_lock` / `i_rwsem` / `vfs_view::lock` /
+> `dcache::lock` / `inode_hash::lock` / `d_lock` / `i_lock` / `f_lock` / `cwd_lock` /
+> `fd_table::lock` / `handle_table::bucket_lock` / `tmpfs_sb_info` 计数共 12 行，**代码
+> 尚未落地**（状态列统一写「0.2.0 设计登记（代码未落地）」）。锁序以
+> `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` §6.2 为权威；落代码的那一跳
+> 必须按 §六 流程复核（尤其睡眠锁 → 自旋锁的每条边），并在同一 commit 内更新状态列。
+> `inode->host.lock` 不另立条目——它就是上面 UMMU 的 `content_host_t::lock`。
 
 **memory 子系统自旋锁总序（2026-12-07 登记）**：
 
@@ -411,6 +456,11 @@ bin_lock[class] / extent_lock   >   meta_pool.lock >   bcb.lock
 
 ## 八、待办（未成文锁序）
 
+- **VFS 已登记预期序（0.2.0 设计，代码未落地）**：`s_vfs_lock > i_rwsem > {cwd/fd/handle
+  bucket} > dcache/inode_hash > d_lock > i_lock > host.lock` 见 §3.2 VFS 行与 §3.5 的 VFS
+  睡眠锁块，12 个锁实体已进 §五。**不要当成「已接线」**——落代码那一跳按 §六 复核并更新
+  状态列；睡眠锁内的分配边（`i_rwsem > kemalloc bin/extent`）在首次落代码时确认堆锁名与
+  实际层级。
 - 内存子系统整体缺锁序表：`FPA_modify` / `BCB::lock` / `AddresSpace` 三把 /
   `kspace_pagetable_modify_lock` 之间的层级未记录，跨模块加锁路径无法校验。
   （`hcb_lock` 已随 2026-12-12 M4 辞旧删除；kemalloc 锁族已在 §五 单独登记。）
