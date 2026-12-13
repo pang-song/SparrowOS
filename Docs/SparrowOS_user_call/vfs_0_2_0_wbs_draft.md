@@ -438,7 +438,7 @@ M4–M7（tmpfs 完全体剩余）的顺序。
 2. **只支持绝对路径 + `AT_FDCWD`**：没有 `process->cwd`，`chdir/getcwd` 未接；
    相对路径 `-EINVAL`。
 3. ~~fd 0/1/2 仍是特例（D12）~~ **已由 D-3 解决**：0/1/2 是普通表项，
-   分别装 `/stdin.txt`、`/stdout.txt`、`/stderr.txt`；`out_ring` 仅剩兼容代码，D-4 清。
+   分别装 `/stdin.txt`、`/stdout.txt`、`/stderr.txt`；`out_ring` 已整体删除（D-5）。
 4. **`kshell_view` 根参数写死**（4096 页 / 512 inode）：尚未接 boot.cfg。
 5. **泄漏判据改增量**：`tmpfs_test leakcheck` 从 0.2.0.1 起报「相对根 mount 前基线」的
    增量；全局原值见 `TMPFS_TEST_GLOBAL`。
@@ -462,7 +462,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | D-1 | cwd + `chdir/getcwd` | `process->cwd` 初始 `/`；相对路径从 cwd 解析；`chdir(80)` / `getcwd(79)` SHADOW；收尸 `path_put(cwd)` 在 `vfs_view_put` 之前 | 用户程序 `chdir("/a")` → `getcwd` 得 `/a`；相对 `openat("f")` 命中 `/a/f`；跨子挂载 `..` 与 getcwd 正确；旧回归绿 |
 | D-2 | kshell_view 参数接 boot.cfg | `vfs.kshell.max_pages` / `vfs.kshell.max_inodes`，缺失回退 4096/512；非法值回退（warning 入 dmesg 环） | **已落地 2026-12-14**：`[uexec] view ... root_pages=<n> root_inodes=<n>` 可见；自定义 1234/77 生效，0/超大值回退 4096/512 |
 | D-3 | fd0/1/2 正规化 | 见 D15；`uexec` 收尸后 dump `/stdout.txt`、`/stderr.txt`；`read(0)` 读到 EOF；`close(1)` 合法 | **已落地 2026-12-14**：fd 空间 0..255；`uvfs` 断言 `fstat(1).st_size=8`、`fstat(0).st_size=0`；marker 经 dump 上串口；旧 `console_ring_0_1*` 的字节统计退役 |
-| D-4 | 文档/契约清扫 | D13 引用计数口径、D17 影子策略、D18 缓冲驻留；删除 `f_handle` 字段与过期注释；`out_ring` 标记退役（代码清理另跳） | **已落地 2026-12-14**：`file_t` 去掉 `f_handle`；`FD_INFO` 改打 f_count；user_runtime 写明缓冲驻留义务 |
+| D-4 | 文档/契约清扫 | D13 引用计数口径、D17 影子策略、D18 缓冲驻留；删除 `f_handle` 字段与过期注释；`out_ring` 标记退役（D-5 删除） | **已落地 2026-12-14**：`file_t` 去掉 `f_handle`；`FD_INFO` 改打 f_count；user_runtime 写明缓冲驻留义务 |
 
 顺序：**D-1 → D-2 → D-3 → D-4**。D-3 会改变用户输出通道，放在最后并单独回归。
 
@@ -475,7 +475,8 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | D-1 cwd | `process->cwd` 初始 `/`；`chdir(80)`/`getcwd(79)`；相对路径 | `d159d65` |
 | D-2 boot.cfg | `vfs.kshell.max_pages` / `max_inodes`；`[uexec] view ... root_pages=` 可见 | `8947538` |
 | D-3 fd0/1/2 | 0..255 普通表项；`/stdin.txt`、`/stdout.txt`、`/stderr.txt`；uexec dump | `8e27e7f` |
-| D-4 清扫 | 去 `f_handle`；`out_ring` 用户输出退役（代码待清）；影子/缓冲约定入档 | 本笔 |
+| D-4 清扫 | 去 `f_handle`；影子/缓冲约定入档 | `e49f5d6` |
+| D-5 | 删除 `out_ring` | `out_ring.h/.cpp`、`process::out[2]`、uexec drain/stat 全部移除；用户输出只剩 `/stdout.txt`、`/stderr.txt` dump | 本笔 |
 
 **口径（已生效）**
 
@@ -485,8 +486,8 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
   只在 priv_stack（IF=1）执行；`dispatch` 落到这些 nr 一律 `-ENOSYS`。
 - **用户缓冲必须先驻留（D18）**：`user_mem::read_span/write_span` 只拷已驻留页；
   用户程序把缓冲交给 `read/fstat/getcwd` 前要自己写一次（见 `user_runtime.h`）。
-- **out_ring**：用户 fd1/2 已改走普通文件；环仅剩进程创建/收尸的兼容代码，
-  `[uexec] stat` 恒 0。**代码删除单开一跳**，不与本批混。
+- **out_ring**：已整体删除（D-5）。`process::out[2]`、`out_ring.h/.cpp`、
+  uexec 的 drain/stat 全部移除；用户输出只由 `/stdout.txt`、`/stderr.txt` dump。
 
 **测试口径变更**
 

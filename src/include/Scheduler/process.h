@@ -12,7 +12,6 @@
 class AddressSpace;
 class process_vm_table;
 class task;
-struct out_ring;
 struct file_t;
 struct vfs_view_t;
 
@@ -23,7 +22,7 @@ struct vfs_view_t;
  * 执行流 / 调度 / 内核栈 / 用户 uctx 属于 task（TCB），这里不复制。
  *
  * 0.1 = 1 process : N task（leader 是线程组首线程，其余线程经 threads 侵入式
- * 单链表挂接，next_thread 字段在 task 上）。线程共享 as / vm / image / out_ring。
+ * 单链表挂接，next_thread 字段在 task 上）。线程共享 as / vm / image / fds / cwd。
  *
  * 所有权：as / vm / image_pbase / leader（及其线程链上的每个 task）都由 reaper
  * （release_user_process）单点释放；本结构体禁止按值拷贝（拷贝 = 双释放）。
@@ -93,13 +92,9 @@ struct process {
     uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
     termination_record_t termination; // 权威原因：exited / fault + 现场
 
-    // ── 用户输出环（0.1）：per-process，创建时预分配，reap 时统一释放 ──
-    //   [0] = stdout(fd1)，[1] = stderr(fd2)；生命周期见 Scheduler/out_ring.h。
-    out_ring* out[2] = {nullptr, nullptr};
-
     /* ── fd 表（0.2.0.1，D11/D12）：fd(>=3) → file_t* ──
      * 节点里存 file_t*（不是内嵌 file_t），两个表项可共享同一个 file_t；
-     * 每个表项各持 1 个 f_count。fd 0/1/2 不在此表，仍走 out[2] 环。
+     * 每个表项各持 1 个 f_count；0/1/2 是普通表项（stdin/stdout/stderr 文件）。
      * fd_lock 是 kmutex（可睡眠）：锁内允许分配 rb 节点，只做树操作 + vfs_file_get。
      * 见 src/include/vfs/fd_table.h。 */
     rb_map<uint32_t, file_t*> fds;

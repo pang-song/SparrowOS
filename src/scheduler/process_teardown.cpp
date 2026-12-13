@@ -11,7 +11,6 @@
 #include "Scheduler/task.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/process.h"
-#include "Scheduler/out_ring.h"
 #include "Scheduler/scheduler_types.h"
 #include "Scheduler/fpu_switch.h"   // WP2：退出前回收每任务 xstate 区
 
@@ -251,16 +250,13 @@ void process_release_resources(process* p, process_release_report* report)
         p->thread_count = 0;
     }
 
-    /* ── 6) 用户输出环（uexec 已 drain 完；与失败回滚同一条路径）── */
-    out_ring_destroy_all(p);
-
-    /* ── 6.5) fd 表：排空 process::fds，放掉每个表项的 file 引用 ──
-     * 必须在 out_ring 之后、delete p 之前：close_all 内部要拿 p->fd_lock
-     * 并从树里摘节点（RBTree 无析构函数，残留节点会泄漏）。
+    /* ── 6) fd 表：排空 process::fds，放掉每个表项的 file 引用 ──
+     * 必须在 delete p 之前：close_all 内部要拿 p->fd_lock 并从树里摘节点
+     * （RBTree 无析构函数，残留节点会泄漏）。
      * 失败回滚路径同样走这里，天然覆盖「进程创建到一半」的 fd 表。 */
     (void)vfs_fd_close_all(p);
 
-    /* ── 6.55) cwd 路径引用：与 view 同序（先放路径引用、再放 view 引用）。
+    /* ── 6.5) cwd 路径引用：与 view 同序（先放路径引用、再放 view 引用）。
      * cwd 的 mnt 引用归 view->lock，dentry 引用走 dput；都在锁外。 */
     path_put(p->cwd);
 

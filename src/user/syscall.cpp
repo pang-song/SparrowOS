@@ -1573,12 +1573,9 @@ int64_t do_fstat(process* p, x64_standard_context_v2* frame)
  *       buf 坏页 / 不可读 → -EFAULT。
  *
  * **0.2.0.x D-3 起 fd1/2 是普通 tmpfs 文件**：进程创建时装上的
- * `/stdout.txt` / `/stderr.txt`（O_WRONLY|O_TRUNC），因此 write 不再有
- * 「1/2 写 out_ring」这条岔路——环不再服务用户输出。用户可见输出由 uexec
- * 收尸后从这两个文件 dump 到 kshell 切片（见 user/uexec.cpp）。
- *
- * out_ring 的代码本跳**不删**（D-4 清理）：环仍由进程创建/收尸路径初始化与
- * 销毁，只是没有用户 fd 再往里写，`[uexec] stat` 会稳定显示 0 字节。
+ * `/stdout.txt` / `/stderr.txt`（O_WRONLY|O_TRUNC）。用户可见输出由
+ * uexec 收尸后从这两个文件 dump 到 kshell 切片（见 user/uexec.cpp）；
+ * 0.1 的 out_ring 已随 0.2.0.x 补票整体删除。
  * ════════════════════════════════════════════════════════════════════════ */
 int64_t do_write(process* p, x64_standard_context_v2* frame)
 {
