@@ -1,0 +1,8 @@
+# /scripts/ummu_pf_order_a.txt —— A 臂：关闭 anon 多页预取（逐页补页）
+#
+# 判读：最后一条 excstat 里 "[14] Page Fault ... user=N" 的总和
+#       （多核求和；uexec 启动/栈触碰的少量噪声两臂相同）。
+ummu_order_max 0
+excstat reset
+uexec /tests/upf_order 600000
+excstat

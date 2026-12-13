@@ -112,3 +112,6 @@ ul00_app(umem apps/umem/umem.cpp)
 # 0.0.2 保护 / 空洞负例：两个独立进程，各自被 #PF 斩杀（vec14），不 exit(7)。
 ul00_app(ufault_prot apps/ufault_prot/ufault_prot.cpp)
 ul00_app(ufault_hole apps/ufault_hole/ufault_hole.cpp)
+
+# anon 预取 order 的 #PF A/B 探路：每页只碰一次首字节（见 apps/upf_order 头注）。
+ul00_app(upf_order apps/upf_order/upf_order.cpp)

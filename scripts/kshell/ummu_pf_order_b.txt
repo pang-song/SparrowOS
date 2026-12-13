@@ -1,0 +1,7 @@
+# /scripts/ummu_pf_order_b.txt —— B 臂：anon 预取 order=3（32 KiB/次）
+#
+# 同一份 /tests/upf_order，只改内核侧 order 上限；与 A 臂比较 vec14 user 计数。
+ummu_order_max 3
+excstat reset
+uexec /tests/upf_order 600000
+excstat

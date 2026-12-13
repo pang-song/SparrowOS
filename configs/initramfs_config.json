@@ -193,6 +193,18 @@
       "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_hole"
     },
     {
+      "dest_path": "/tests/upf_order",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/upf_order"
+    },
+    {
+      "dest_path": "/scripts/ummu_pf_order_a.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_pf_order_a.txt"
+    },
+    {
+      "dest_path": "/scripts/ummu_pf_order_b.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_pf_order_b.txt"
+    },
+    {
       "dest_path": "/scripts/user_0_0_6.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_6.txt"
     },
