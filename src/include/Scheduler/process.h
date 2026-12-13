@@ -7,6 +7,7 @@
 #include "util/lock.h"            // spinlock_cpp_t（线程集合锁）
 #include "lib/rb_map.h"           // rb_map<uint32_t, file_t*>（fd 表）
 #include "Scheduler/sleep_sync.h" // kmutex（fd_lock：可睡眠叶锁）
+#include "vfs/path.h"             // path_t（cwd：mnt + dentry 引用）
 
 class AddressSpace;
 class process_vm_table;
@@ -107,6 +108,12 @@ struct process {
     /* 0.2.0.1：进程的 namespace（0.2.0.1 来自 kshell_view；0.2.1 起换成
      * initramfs 根）。持 1 个引用，收尸时 vfs_view_put。nullptr = 无 view。 */
     vfs_view_t* view = nullptr;
+
+    /* cwd：0.2.0.x 起真实工作目录，初始 = 进程 view 的根 `/`。
+     * cwd_lock（已在 LockDiscipline 登记）保护替换；walk 时必须先 path_get 快照。
+     * 锁内只做 `old = cwd; cwd = new;`；walk / path_get / path_put 全在锁外。 */
+    path_t        cwd;
+    spinlock_cpp_t cwd_lock;   // 保护 cwd 的替换；短持有，锁内只做结构体换出
 
     // ── 观测账本（anon 页；reap 打印在 release 之前）──
     mem_obs mem = {};

@@ -461,3 +461,14 @@ inline constexpr uint64_t SPARROW_RAX_LSEEK =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_LSEEK);
 inline constexpr uint64_t SPARROW_RAX_OPENAT =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_OPENAT);
+
+/* ── 0.2.0.x D-1：进程 cwd（class 1 SHADOW；只追加、不复用）──
+ * chdir(path)  ：rdi=用户路径 VA（绝对或相对 cwd）。
+ * getcwd(buf, size)：rdi=用户 buf VA, rsi=size；成功返回含 NUL 的字节数。 */
+inline constexpr uint64_t SPARROW_NR_CHDIR  = 80;   // class 1 SHADOW
+inline constexpr uint64_t SPARROW_NR_GETCWD = 79;   // class 1 SHADOW
+
+inline constexpr uint64_t SPARROW_RAX_CHDIR =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_CHDIR);
+inline constexpr uint64_t SPARROW_RAX_GETCWD =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_GETCWD);

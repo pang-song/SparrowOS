@@ -1,0 +1,149 @@
+/* ────────────────────────────────────────────────────────────────────────
+ * vfs/cwd.cpp — 进程工作目录助手（0.2.0.x，D-1）
+ *
+ * vfs_chdir = 带「必须是目录」约束的 vfs_path_walk。相对路径的 base 由调用方
+ * 传（syscall 层传 `&process::cwd` 的 path_get 快照；nullptr = view 根）。
+ *
+ * vfs_getcwd = 从 (mnt, dentry) 反向走到 view 根，按「从尾向前」写缓冲：
+ *   1) 先量长度（count 个分量 + 每个名字 + 分隔符 + 根 '/' + NUL）；
+ *   2) size 不足 → -ERANGE，*out_len 写所需字节数（含 NUL）；
+ *   3) 再从尾向前填名字与 '/'，天然得到正向顺序。
+ *
+ * 跨子挂载：dentry 走到 `mnt->mnt_root` 时，若 `mnt_parent` / `mnt_mountpoint`
+ * 都在，就切到父挂载的挂载点继续——挂载点名字在下一轮作为普通分量写入，与
+ * namei 的 `..` 语义一致（§3.2）。
+ *
+ * 并发：本层只读 (mnt, dentry) 与 dentry 名字；调用方必须先 path_get 快照，
+ * 保证走链期间引用不归零。本层不取 `cwd_lock`、不取 `s_vfs_lock`。
+ *
+ * 错误码：`0 / -errno`；本文件无 klog 输出。
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include "vfs/vfs.h"
+#include "vfs/cwd.h"
+#include "abi/usercall_abi.h"
+
+/* wheels.asm 提供的 GPR 版 memcpy（同 object.cpp；不链 libc）。 */
+extern "C" void* memcpy(void* dst, const void* src, size_t n);
+
+namespace {
+
+inline int vfs_err(int64_t code) { return -static_cast<int>(code); }
+
+/* 防御性上界：正常路径不可能这么深；超过即视为父链成环（损坏）。 */
+constexpr uint32_t kMaxSteps = 4096;
+
+struct cwd_cursor {
+    vfsmount_t* mnt;
+    dentry_t*   dentry;
+};
+
+/* 把游标推进到「下一个待输出的分量」或根。
+ * 返回 true = 当前 dentry 是一个待输出分量；false = 已到 view 根。
+ * 跨挂载（dentry == mnt_root 且 mountpoint 非空）只移动游标，不输出分量。 */
+bool cursor_next(cwd_cursor& c)
+{
+    for (uint32_t i = 0; i < kMaxSteps; ++i) {
+        if (c.dentry == c.mnt->mnt_root) {
+            if (c.mnt->mnt_parent != nullptr && c.mnt->mnt_mountpoint != nullptr) {
+                c.mnt    = c.mnt->mnt_parent;
+                c.dentry = c.mnt->mnt_mountpoint;
+                continue;
+            }
+            return false;            /* view 根：不输出分量 */
+        }
+        return true;
+    }
+    return false;                    /* 上界到达：当作根，长度由调用方另判 */
+}
+
+} // namespace
+
+/* ═══════════════════════════════════ chdir ══════════════════════════════ */
+
+int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* out)
+{
+    if (out) {
+        out->mnt    = nullptr;
+        out->dentry = nullptr;
+    }
+    if (!view || !path || !out) return vfs_err(EINVAL_V);
+
+    /* 相对路径的 base 必须属于本 view；否则 cwd 是别的命名空间的东西
+     * （进程 view 被换掉 / 调用方传错），按「不存在」处理，防跨 view 走。 */
+    if (path[0] != '/' && base != nullptr) {
+        if (base->mnt == nullptr || base->dentry == nullptr) return vfs_err(ENOENT_V);
+        if (base->mnt->mnt_view != view) return vfs_err(ENOENT_V);
+    }
+
+    /* VFS_WALK_DIRECTORY：终局非目录 → -ENOTDIR；空路径 → -ENOENT；
+     * 成功时 *out 已带引用，所有权转交调用者。 */
+    return vfs_path_walk(view, base, path, VFS_WALK_DIRECTORY, out);
+}
+
+/* ══════════════════════════════════ getcwd ══════════════════════════════ */
+
+int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
+               uint64_t* out_len)
+{
+    if (out_len) *out_len = 0;
+
+    if (!view || !buf) return vfs_err(EINVAL_V);
+    if (cwd.mnt == nullptr || cwd.dentry == nullptr) return vfs_err(ENOENT_V);
+    if (cwd.mnt->mnt_view != view) return vfs_err(ENOENT_V);
+
+    /* ── 第一遍：量长度 ──
+     * 绝对路径 = "/" + 分量用 '/' 连接。n 个分量时长度 = Σlen + max(n,1)；
+     * 加 NUL 即 bytes_needed。 */
+    cwd_cursor c{cwd.mnt, cwd.dentry};
+    uint64_t total = 0;
+    uint64_t count = 0;
+
+    for (;;) {
+        if (!cursor_next(c)) break;
+        if (c.dentry->d_name == nullptr || c.dentry->d_name_len == 0) {
+            return vfs_err(EINVAL_V);
+        }
+        total += c.dentry->d_name_len;
+        ++count;
+
+        c.dentry = c.dentry->d_parent;
+        if (c.dentry == nullptr) return vfs_err(ELOOP_V);
+    }
+
+    total += (count == 0) ? 1 : count;
+    const uint64_t bytes_needed = total + 1;   /* 含结尾 NUL */
+
+    if (out_len) *out_len = bytes_needed;
+    if (size < bytes_needed) return vfs_err(ERANGE_V);
+
+    /* ── 第二遍：从尾向前填 ──
+     * 游标从 cwd 向上走，正好是路径的逆序；把每个名字写进 pos 之前，再补
+     * 一个 '/'。走完 pos 必须归 0（根 '/' 已由最后一个分量补上）。 */
+    c.mnt    = cwd.mnt;
+    c.dentry = cwd.dentry;
+    uint64_t pos = total;
+    buf[pos] = '\0';
+
+    for (;;) {
+        if (!cursor_next(c)) break;
+
+        const uint64_t len = c.dentry->d_name_len;
+        pos -= len;
+        memcpy(buf + pos, c.dentry->d_name, len);
+        pos -= 1;
+        buf[pos] = '/';
+
+        c.dentry = c.dentry->d_parent;
+    }
+
+    /* 无分量 = view 根："/" + NUL（pos 仍是 1）。 */
+    if (count == 0) {
+        buf[0] = '/';
+        buf[1] = '\0';
+        pos = 0;
+    }
+
+    if (pos != 0) return vfs_err(EINVAL_V);   /* 内部不变量破裂：不是合法路径 */
+    return 0;
+}

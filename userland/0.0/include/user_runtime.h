@@ -32,6 +32,8 @@ inline constexpr uint64_t UABI_SYS_CLOSE  = SPARROW_RAX_CLOSE;
 inline constexpr uint64_t UABI_SYS_FSTAT  = SPARROW_RAX_FSTAT;
 inline constexpr uint64_t UABI_SYS_LSEEK  = SPARROW_RAX_LSEEK;
 inline constexpr uint64_t UABI_SYS_OPENAT = SPARROW_RAX_OPENAT;
+inline constexpr uint64_t UABI_SYS_CHDIR  = SPARROW_RAX_CHDIR;
+inline constexpr uint64_t UABI_SYS_GETCWD = SPARROW_RAX_GETCWD;
 
 inline constexpr uint64_t UABI_PROT_NONE  = USER_PROT_NONE;
 inline constexpr uint64_t UABI_PROT_READ  = USER_PROT_READ;
@@ -86,7 +88,7 @@ long user_write(int fd, const void* buf, unsigned long n);
 [[noreturn]] void user_exit_group(int status);
 
 /* ── 0.2.0.1 VFS shim（全部成功非负、失败 -errno）─────────────────
- * openat：dirfd 只认 AT_FDCWD（=-100）；path 必须是绝对路径（内核无 cwd）；
+ * openat：dirfd 只认 AT_FDCWD（=-100）；path 为绝对路径或相对进程 cwd；
  *         成功返回 fd>=3，失败 -errno。mode 只在 O_CREAT 时有意义。
  * read  ：fd>=3 走 VFS；fd 0/1/2（无 stdin）→ -EBADF。
  * write ：fd 1/2 仍走 console 环（见上面的 user_write）；fd>=3 走 VFS。
@@ -97,5 +99,11 @@ long user_read(int fd, void* buf, unsigned long n);
 long user_close(int fd);
 long user_lseek(int fd, long off, int whence);
 long user_fstat(int fd, struct sparrow_stat* st);
+
+/* ── 0.2.0.x D-1：cwd ──
+ * chdir：path 绝对或相对当前 cwd；成功 0，失败 -errno。
+ * getcwd：成功返回含结尾 NUL 的字节数（Linux 口径），失败 -errno。 */
+long user_chdir(const char* path);
+long user_getcwd(char* buf, unsigned long size);
 
 }  /* extern "C" */

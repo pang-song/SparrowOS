@@ -13,6 +13,7 @@ set(Vfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/view.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mount.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/namei.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cwd.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/open.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/fd_table.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kshell_view.cpp

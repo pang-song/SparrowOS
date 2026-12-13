@@ -199,6 +199,18 @@ extern "C" long user_fstat(int fd, struct sparrow_stat* st)
     return syscall6(UABI_SYS_FSTAT, (u64)(long)fd, (u64)st, 0, 0, 0, 0);
 }
 
+/* chdir(80)：rdi=path。成功 0；失败 -errno。 */
+extern "C" long user_chdir(const char* path)
+{
+    return syscall6(UABI_SYS_CHDIR, (u64)path, 0, 0, 0, 0, 0);
+}
+
+/* getcwd(79)：rdi=buf rsi=size。成功返回含 NUL 的字节数。 */
+extern "C" long user_getcwd(char* buf, unsigned long size)
+{
+    return syscall6(UABI_SYS_GETCWD, (u64)buf, (u64)size, 0, 0, 0, 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
 /* ------------------------------------------------------------------ */

@@ -46,6 +46,7 @@
 #include "vfs/fd_table.h"                     // 每进程 fd 红黑树（0.2.0.1，M3-1）
 #include "vfs/file.h"                         // vfs_file_get / vfs_file_put
 #include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat
+#include "vfs/cwd.h"                          // vfs_chdir / vfs_getcwd（D-1）
 #include "memory/all_pages_arr.h"             // stack_alloc（每线程内核栈）
 #include "arch/x86_64/abi/msr_offsets_definitions.h"  // IA32_FS_BASE / KERNEL_GS_BASE
 #include "arch/x86_64/cpuid_intel.h"          // rdmsr / wrmsr_func
@@ -1243,9 +1244,12 @@ int64_t do_openat(process* p, x64_standard_context_v2* frame)
         return ck;
     }
     if (path[0] != '/') {
-        /* 0.2.0.1 无 cwd：相对路径没有解析基准，直接拒。 */
-        pr_warn("[usys] openat: non-absolute path -> EINVAL\n");
-        return -EINVAL_V;
+        /* 0.2.0.x：相对路径从进程 cwd 解析（D14）。cwd 为空（进程 view 无根）
+         * → -ENOENT；base 引用由 process 持有，vfs_open 的 walk 会自行 path_get。 */
+        if (p->cwd.dentry == nullptr) {
+            pr_warn("[usys] openat: relative path without cwd -> ENOENT\n");
+            return -ENOENT_V;
+        }
     }
 
     if (p->view == nullptr) {
@@ -1253,8 +1257,28 @@ int64_t do_openat(process* p, x64_standard_context_v2* frame)
         return -ENOENT_V;
     }
 
+    /* 相对路径必须拿 cwd 的快照：另一个线程 chdir 会把旧 cwd 的引用放掉，
+     * 直接传 &p->cwd 会与替换竞争（walk 中途 dentry 归零）。锁内只 path_get，
+     * walk 在锁外，出锁后 path_put 快照。 */
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    if (path[0] != '/') {
+        {
+            spinlock_interrupt_about_guard g(p->cwd_lock);
+            if (p->cwd.dentry != nullptr) {
+                cwd_snap = p->cwd;
+                path_get(cwd_snap);
+                have_snap = true;
+            }
+        }
+        if (!have_snap) return -ENOENT_V;
+        base = &cwd_snap;
+    }
+
     file_t* f = nullptr;
-    const int oret = vfs_open(p->view, nullptr, path, flags, mode, &f);
+    const int oret = vfs_open(p->view, base, path, flags, mode, &f);
+    if (have_snap) path_put(cwd_snap);
     if (oret < 0) return oret;
 
     /* vfs_open 给的这 1 个引用在 alloc 成功时由表项接管；
@@ -1267,6 +1291,103 @@ int64_t do_openat(process* p, x64_standard_context_v2* frame)
         return aret;
     }
     return fd;
+}
+
+/* ── chdir(80)：rdi=用户路径 VA（绝对或相对 cwd）──
+ * 语义：walk（相对 base = p->cwd）且必须是目录；成功后 cwd_lock 内换出旧
+ * cwd，出锁 path_put(旧)。walk / path_get / path_put 全在锁外。 */
+int64_t do_chdir(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+
+    if (p->view == nullptr) {
+        pr_warn("[usys] chdir: process has no view -> ENOENT\n");
+        return -ENOENT_V;
+    }
+
+    char path[USYS_PATH_MAX];
+    const int ck = copy_cstr_from_user(p, path_uva, path, sizeof path);
+    if (ck < 0) {
+        pr_warn("[usys] chdir: bad path ptr 0x%llx -> %s\n",
+                (unsigned long long)path_uva,
+                (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+        return ck;
+    }
+
+    /* 相对路径的 base 用快照（chdir 可能与另一个线程的 chdir 竞争）。
+     * 绝对路径不需要 base，也就不碰 cwd（cwd 可能为空）。 */
+    path_t base_snap{};
+    const path_t* base = nullptr;
+    if (path[0] != '/') {
+        {
+            spinlock_interrupt_about_guard g(p->cwd_lock);
+            if (p->cwd.dentry != nullptr) {
+                base_snap = p->cwd;
+                path_get(base_snap);
+            }
+        }
+        if (base_snap.dentry == nullptr) return -ENOENT_V;
+        base = &base_snap;
+    }
+
+    path_t newcwd{};
+    const int cret = vfs_chdir(p->view, base, path, &newcwd);
+    if (base != nullptr) path_put(base_snap);
+    if (cret < 0) return cret;
+
+    /* 锁内只做结构体换出；newcwd 已经带好引用，直接转移给 process::cwd。 */
+    path_t old{};
+    {
+        spinlock_interrupt_about_guard g(p->cwd_lock);
+        old    = p->cwd;
+        p->cwd = newcwd;
+    }
+    path_put(old);
+    return 0;
+}
+
+/* ── getcwd(79)：rdi=用户 buf VA, rsi=size ──
+ * 锁内只 path_get 快照；拼路径在锁外（vfs_getcwd），拷出后 path_put 快照。
+ * 成功返回含结尾 NUL 的字节数（Linux getcwd 口径）。 */
+int64_t do_getcwd(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t uva  = frame->rdi;
+    const uint64_t size = frame->rsi;
+
+    if (p->view == nullptr) {
+        pr_warn("[usys] getcwd: process has no view -> ENOENT\n");
+        return -ENOENT_V;
+    }
+    if (size == 0) return -ERANGE_V;
+
+    path_t snap{};
+    {
+        spinlock_interrupt_about_guard g(p->cwd_lock);
+        if (p->cwd.dentry != nullptr) {
+            snap = p->cwd;
+            path_get(snap);
+        }
+    }
+    if (snap.dentry == nullptr) return -ENOENT_V;
+
+    char kbuf[1024];
+    const uint64_t cap = (size < sizeof kbuf) ? size : sizeof kbuf;
+    uint64_t len = 0;
+    const int gret = vfs_getcwd(p->view, snap, kbuf, cap, &len);
+    path_put(snap);
+    if (gret < 0) {
+        pr_warn("[usys] getcwd: build path failed (%d) size=%llu\n",
+                gret, (unsigned long long)size);
+        return gret;
+    }
+
+    KURD_t k = user_mem::write_span(p, uva, kbuf, len);
+    if (error_kurd(k)) {
+        pr_warn("[usys] getcwd: bad user buf 0x%llx len=%llu -> EFAULT\n",
+                (unsigned long long)uva, (unsigned long long)len);
+        return -EFAULT_V;
+    }
+    return (int64_t)len;
 }
 
 /* ── read(2)：rdi=fd, rsi=用户 buf, rdx=len ──
@@ -1795,6 +1916,10 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         ret = do_fstat(p, uf);
     } else if (nr == SPARROW_NR_OPENAT) {
         ret = do_openat(p, uf);
+    } else if (nr == SPARROW_NR_CHDIR) {
+        ret = do_chdir(p, uf);
+    } else if (nr == SPARROW_NR_GETCWD) {
+        ret = do_getcwd(p, uf);
     } else {
         /* 不应到达：门只放上面这些 nr 进来。到达即说明入口门漏了，属内核 bug 线索。 */
         pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
@@ -1843,7 +1968,8 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     if (nr != SPARROW_NR_WRITE && nr != SPARROW_NR_FUTEX_WAKE &&
         nr != SPARROW_NR_READ && nr != SPARROW_NR_CLOSE &&
         nr != SPARROW_NR_LSEEK && nr != SPARROW_NR_FSTAT &&
-        nr != SPARROW_NR_OPENAT) {
+        nr != SPARROW_NR_OPENAT && nr != SPARROW_NR_CHDIR &&
+        nr != SPARROW_NR_GETCWD) {
         return false;
     }
 

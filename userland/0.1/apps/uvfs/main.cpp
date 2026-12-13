@@ -12,7 +12,9 @@
  *   4. read(fd, buf, 5) == 5 且内容 "hello"；
  *   5. fstat(fd, &st) == 0 且 st.st_size == 5；
  *   6. close(fd) == 0；
- *   7. 打印 UVFS_OK + exit(0)。
+ *   7. chdir("/") == 0 且 getcwd(buf,64) == 2、buf == "/"（初始 cwd）；
+ *   8. 相对路径 openat("rel.txt", O_RDWR|O_CREAT|O_TRUNC) → 写 "cwd" → close；
+ *   9. 打印 UVFS_OK + exit(0)。
  *
  * 失败码：exit(3) = openat 拿不到 fd；exit(5) = 后续任一步断言失败。
  * 无 libc / 无 STL：输出一律单次 user_write(1, ...)。
@@ -67,6 +69,10 @@ bool same_bytes(const char* a, const char* b, unsigned long n)
 char          g_buf[8];
 sparrow_stat  g_st;
 
+/* 0.2.0.x D-1：getcwd 的输出缓冲（同样要先 pre_touch）。
+ * 64 B 足够覆盖预期 "/" + NUL 的 2 字节。 */
+char          g_cwdbuf[64];
+
 /* 预驻留：内核对用户输出缓冲只做「已驻留页」拷贝，所以把 g_buf/g_st 交给
  * read/fstat 之前必须先自己写一下。用 volatile 写，保证不被优化掉。 */
 void pre_touch(void* p) { *static_cast<volatile char*>(p) = 0; }
@@ -106,7 +112,26 @@ void user_main()
     if (user_close((int)fd) != 0)
         FAIL_STAGE("close");
 
-    /* 7. 全过 -------------------------------------------------------- */
+    /* 7. cwd：初始为 `/` --------------------------------------------- */
+    if (user_chdir("/") != 0)
+        FAIL_STAGE("chdir_root");
+    pre_touch(g_cwdbuf);   /* 同 g_buf：内核只拷已驻留页 */
+    const long cw = user_getcwd(g_cwdbuf, sizeof g_cwdbuf);
+    if (cw != 2 || g_cwdbuf[0] != '/' || g_cwdbuf[1] != '\0')
+        FAIL_STAGE("getcwd_root");
+
+    /* 8. 相对路径：无前导 '/'，从 cwd (`/`) 解析 --------------------- */
+    const long rfd = user_openat(AT_FDCWD, "rel.txt", FLAGS, MODE);
+    if (rfd < 3)
+        FAIL_STAGE("open_rel");
+    const char kCwdPayload[] = "cwd";
+    constexpr unsigned long kCwdPayloadLen = sizeof(kCwdPayload) - 1;  /* 3 */
+    if (user_write((int)rfd, kCwdPayload, kCwdPayloadLen) != (long)kCwdPayloadLen)
+        FAIL_STAGE("write_rel");
+    if (user_close((int)rfd) != 0)
+        FAIL_STAGE("close_rel");
+
+    /* 9. 全过 -------------------------------------------------------- */
     (void)emit("UVFS_OK\n", sizeof("UVFS_OK\n") - 1);
     user_exit(0);
 }

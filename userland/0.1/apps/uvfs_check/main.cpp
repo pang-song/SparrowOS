@@ -11,7 +11,8 @@
  *   2. read(fd, buf, 5) == 5 且内容 "hello"；
  *   3. fstat(fd, &st) == 0 且 st.st_size == 5；
  *   4. close(fd) == 0；
- *   5. 打印 UVFS_PERSIST_OK + exit(0)。
+ *   5. 相对路径 openat("rel.txt") 读回 "cwd"（初始 cwd `/`）并 close；
+ *   6. 打印 UVFS_PERSIST_OK + exit(0)。
  *
  * 无 libc / 无 STL：输出一律单次 user_write(1, ...)。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -52,6 +53,9 @@ bool same_bytes(const char* a, const char* b, unsigned long n)
 char         g_buf[8];
 sparrow_stat g_st;
 
+/* 0.2.0.x D-1：相对路径读回的缓冲（同样要先 pre_touch）。 */
+char         g_relbuf[8];
+
 /* 预驻留：内核对用户输出缓冲只做「已驻留页」拷贝（user_mem 边界），
  * 交给 read/fstat 前先自己写一下；volatile 写保证不被优化掉。 */
 void pre_touch(void* p) { *static_cast<volatile char*>(p) = 0; }
@@ -83,7 +87,21 @@ void user_main()
     if (user_close((int)fd) != 0)
         FAIL_STAGE("close");
 
-    /* 5. 全过：16 字符 + '\n' = 17 ---------------------------------- */
+    /* 5. 相对路径（cwd 初始 `/`）：读回程序 A 留下的 rel.txt --------- */
+    const long rfd = user_openat(AT_FDCWD, "rel.txt", O_RDONLY, 0);
+    if (rfd < 3)
+        FAIL_STAGE("open_rel");
+    pre_touch(g_relbuf);
+    const char kCwdPayload[] = "cwd";
+    constexpr unsigned long kCwdPayloadLen = sizeof(kCwdPayload) - 1;  /* 3 */
+    if (user_read((int)rfd, g_relbuf, kCwdPayloadLen) != (long)kCwdPayloadLen)
+        FAIL_STAGE("read_rel");
+    if (!same_bytes(g_relbuf, kCwdPayload, kCwdPayloadLen))
+        FAIL_STAGE("data_rel");
+    if (user_close((int)rfd) != 0)
+        FAIL_STAGE("close_rel");
+
+    /* 6. 全过：16 字符 + '\n' = 17 ---------------------------------- */
     (void)emit("UVFS_PERSIST_OK\n", sizeof("UVFS_PERSIST_OK\n") - 1);
     user_exit(0);
 }

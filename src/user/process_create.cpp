@@ -73,6 +73,14 @@ process* create_process_objects(elf_image& img, const char* task_name,
     p->view = view;
     if (view != nullptr) vfs_view_get(view);
 
+    /* cwd 初始 = 进程 view 的根 `/`（D14）：持 mnt + dentry 各一个引用。
+     * view 没有根（自动挂载失败）时 cwd 保持空，VFS 调用按 -ENOENT 处理。 */
+    if (view != nullptr && view->root != nullptr) {
+        p->cwd.mnt    = view->root;
+        p->cwd.dentry = view->root->mnt_root;
+        path_get(p->cwd);
+    }
+
     /* 镜像所有权：PCB 从此刻起负责归还。 */
     p->image_pbase = img.pbase;
     p->image_size  = img.size;

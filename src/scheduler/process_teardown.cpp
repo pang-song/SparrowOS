@@ -260,6 +260,10 @@ void process_release_resources(process* p, process_release_report* report)
      * 失败回滚路径同样走这里，天然覆盖「进程创建到一半」的 fd 表。 */
     (void)vfs_fd_close_all(p);
 
+    /* ── 6.55) cwd 路径引用：与 view 同序（先放路径引用、再放 view 引用）。
+     * cwd 的 mnt 引用归 view->lock，dentry 引用走 dput；都在锁外。 */
+    path_put(p->cwd);
+
     /* ── 6.6) namespace 引用：先关 fd（放 inode 引用），再放 view
      * （view 的 mount 还托着 sb）。顺序不能反。失败回滚路径同样走这里，
      * 天然覆盖「进程创建到一半」。 */
