@@ -271,6 +271,21 @@ VFS 存在的意义是**多样性**；而保证多样性的唯一工程手段，
 
 **`O_TMPFILE` 不进矩阵**：统一 `-EOPNOTSUPP`（2026-12-13 拍板不做，见 §1.2）。
 
+**tmpfs 列的 0.2.0 运行时证人（2026-12-14）**
+
+| 操作 | 证人（`.tmt` / 宿主） |
+|---|---|
+| `mount` / `statfs` | `data.tmt`（限额/ENOSPC/计数回落）、`tmpfs_host_test` |
+| `lookup` / `getdents64` | `getdents.tmt`、`namespace.tmt`、`path.tmt` |
+| `rename/link/symlink` | `rename.tmt`、`namespace.tmt`、`path.tmt` |
+| `unlink/rmdir` | `namespace.tmt`、`errors.tmt` |
+| `read/write` | `basic.tmt`、`data.tmt`、`path.tmt` |
+| `truncate` / `fallocate` | `data.tmt` |
+| `fsync` / `ioctl` | `data.tmt` |
+| `stat` | `data.tmt` / `namespace.tmt` 的 `fstat`；路径 `stat` 属 0.2.0.x（`newfstatat`） |
+| `mknod`（空桩） | `data.tmt`（设备节点 open `-ENODEV`） |
+| `mmap` | **无 0.2.0 运行时证人**，按切片表归 0.2.2；本行在 tmpfs 列标「待观察（0.2.2 取证）」 |
+
 **落地要求**：0.2.0 先用 tmpfs 把「行」跑通；0.2.2.5 用 bdev 页缓存补「文件页/读写 mmap」
 这一行并让 audit 当证人；0.2.4/0.2.5 用 RavenFS 把同一批行跑通；0.2.7 用 /dev、/proc 把
 「怪后端」也跑通。任何一行的语义只对 RavenFS 成立，都要在合并前重新讨论。
@@ -705,7 +720,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 
 | 切片 | 内容 | 前置 | 判绿 |
 |---|---|---|---|
-| **0.2.0** | VFS core + **tmpfs 完全体**（零载荷）+ **全局 dcache** + fd→handle→object + `process::out[2]` 泛化 fd 表 + **`vfs_view_t` 隔离**（`tmpfs_test` 私有 view、显式 `mount /` 挂新 tmpfs；命令内预分配 `file_t*[256]` 测试 fd 表、SPDB 逐条驱动，见独立文档）；syscall 面：`openat/read/write/close/lseek/fstat/mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/chdir/getcwd/truncate/fallocate/statfs/mknod(空桩)`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | 读写 RAM 文件；目录建/删/移/链全语义；rename 跨目录 + dcache 失效正确；符号链接解析与环检测；`fallocate` 预留/打洞语义；`statfs` 计数与后端一致；fd 复用无泄漏；`tmpfs_test` 挂/卸后 view 计数归零；SPDB 驱动的 `tmpfs_test` 序列全绿；契约矩阵「tmpfs 列」全绿；矩阵已按 RavenFS 形状过一遍 |
+| **0.2.0** | VFS core + **tmpfs 完全体**（零载荷）+ **全局 dcache** + **fd→`file_t*` 引用计数**（D13，无 handle 层）+ 0..255 普通 fd 表（0/1/2 分别装 `/stdin.txt`、`/stdout.txt`、`/stderr.txt`，D-3）+ **`vfs_view_t` 隔离**（`tmpfs_test` 私有 view、显式 `mount /` 挂新 tmpfs；命令内预分配 `file_t*[256]` 测试 fd 表、SPDB 逐条驱动，见独立文档）；内核 API 面：`open/read/write/close/lseek/fstat/mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/chdir/getcwd/truncate/fallocate/statfs/mknod(空桩)`；**准入前置：用 trimmed driver 语义过 §4 矩阵** | 0.1 | **2026-12-14 已过（内核 API + `tmpfs_test`）**：读写 RAM 文件；目录建/删/移/链全语义；rename 跨目录 + dcache 失效正确；符号链接解析与环检测；`fallocate` 预留/打洞语义；`statfs` 计数与后端一致；fd 复用无泄漏；`tmpfs_test` 挂/卸后 view 计数归零；10 套 `.tmt` 全绿；SCRIPT `tmpfs_smoke`/`vfs_smoke` 全绿；契约矩阵 tmpfs 列除 `mmap`（0.2.2）外均有运行时证人；矩阵已按 RavenFS 形状过一遍。**syscall 边界**：用户 syscall 目前只接 `openat/read/write/close/lseek/fstat/chdir/getcwd`；`mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents64/truncate/fallocate/statfs/mknod` 仍是内核 API，0.2.0.x 再接 |
 | **0.2.1** | tmpfs 溶解 initramfs 为根；`kshell_view` 持有该根；`uexec` 把 view 传给用户进程；运行期查表走 VFS | 0.2.0 | kshell 经 VFS 读 `/tests`、`/scripts`；用户进程与 kshell 同根；运行期 `initramfs_lookup` 只剩 boot/init 消费者 |
 | **0.2.2** | 对象页模型 + rmap + tmpfs file-backed `mmap` + `msync` | 0.2.1 | mmap 与 read 同数据；多映射 unmap 正确；单地址空间 rmap 验证 |
 | **0.2.2.5** | **块设备 inode + bdev address_space（`fault/dirty/sync/evict/msync/fsync`）+ 读写 `mmap` + 移植 audit 探针；只建机制，脏页仅在 msync/close 回写、不主动驱逐；mknod 设备节点接线（0.2.0 空桩在此转真）** | 0.2.2 | audit 在好盘上 `pass`、变异盘上命中 BAD，且与 host audit 报告逐项一致；页框按 audit 实际触页懒加载（非整盘）；`mmap` 写 → `msync` → 重读一致 |

@@ -1,7 +1,7 @@
 # 0.2.0 完全体 tmpfs — 数据结构与功能矩阵设计草案
 
-> 草案 — 2026-12-13 初稿。
-> **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
+> 草案 — 2026-12-13 初稿；2026-12-14 0.2.0 全矩阵判绿（draft 仍非契约）。
+> **这是 draft，不是契约。** 编译/测试已过，冷却未满，设计方一句话即可覆盖。
 > 主文档：`Docs/SparrowOS_user_call/vfs_0_2_draft.md`（切片 / 契约矩阵 / 验收口径以主文档为准）。
 > 稳定性台账：`Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`。
 > 测试命令（独立成册）：`Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`

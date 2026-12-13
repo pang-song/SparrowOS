@@ -50,22 +50,22 @@
 | 同一键 → 同一活对象（全系统唯一） | 冻 | 两个同键对象 = 双重真相 | 永不复核 | 身份唯一性 |
 | dcache 语义：**缓存非真相** / 负项 / 失效规则 | 冻 | 后端（如 RavenFS B+ 树）才是真相 | 永不复核 | dcache 语义 |
 | 路径解析 VFS route walk（逐段 `lookup`） | 冻 | 单一代码路径 | 永不复核 | 路径解析 |
-| `fd → handle（不可复用）→ object` | 冻 | 句柄契约（对象化回收草案） | 永不复核 | fd 生命周期 |
+| `fd → file_t*`（每表项 1 个 `f_count`；**D13 确认无 handle 层**） | 冻 | Linux 式引用计数；`dup` 只需多一个表项共享同一 `file_t` | 多进程 `SCM_RIGHTS`/需要全局不可复用号时再评估 handle 层 | fd 生命周期 |
 | VFS inode **不字节拷贝**后端 packed inode（container 模式） | 冻 | 防止磁盘格式冻结 VFS 结构体布局 | 永不复核 | 结构纪律 |
 | `content_tree` = 页元数据唯一真值；`page_frame_state_mgr` 只做物理账本 | 冻 | 见 `content_tree_draft.md` | 永不复核 | 页元数据 |
 | 机制不变量：回收零分配 / 不持页锁跨 I/O / `pin_count>0` 不可回收 | 冻 | 回收正确性（主文档 §5.5） | 永不复核 | 机制测试 |
 | 特殊设备 = inode + fops，不做 `if (path)` 分支 | 冻 | 主文档 R7 | 永不复核 | /dev 语义 |
 | `st_ino = idx+1`（RavenFS） | 冻 | 外部 ABI（D-10） | 永不复核 | RavenFS 契约 |
-| `file_t.f_inode` 永远非空（fd1/2 console 用标准 `file_t` + 内置 `S_IFCHR` inode） | 冻 | 禁止空 inode 特例；`file_ops` 永远有真实 inode | 永不复核 | /dev 语义 / fd 1/2 |
-| mount 必须显式传 `max_pages/max_inodes`，不设隐式默认 | 软 | statfs/ENOSPC 可复现 | mount options 变更时 | 契约矩阵 mount 行 |
-| 目录 `i_size = 条目数` | 软 | 与 RavenFS 对齐 | 新后端 / stat 语义争议 | 契约矩阵 stat 行 |
-| `tmpfs_test` 持久上下文 + `file_t*[256]` 测试 fd 表 | 实验 | 测试夹具，非契约；绕过 handle 表 | 0.2.0 验收后决定保留/退役 | 0.2.0 tmpfs 回归 |
+| `file_t.f_inode` 永远非空（0/1/2 也是普通 `file_t`：`/stdin.txt`、`/stdout.txt`、`/stderr.txt`，D-3） | 冻 | 禁止空 inode / 环特例；`file_ops` 永远有真实 inode | 永不复核 | /dev 语义 / fd 0/1/2 |
+| mount 必须显式传 `max_pages/max_inodes`，不设隐式默认 | 软（**0.2.0 已验：data.tmt**） | statfs/ENOSPC 可复现 | mount options 变更时 | 契约矩阵 mount 行 |
+| 目录 `i_size = 条目数` | 软（**0.2.0 已验：namespace/getdents**） | 与 RavenFS 对齐 | 新后端 / stat 语义争议 | 契约矩阵 stat 行 |
+| `tmpfs_test` 持久上下文 + `file_t*[256]` 测试 fd 表 | 软（**2026-12-14 转正：0.2.0 全矩阵证人**） | 测试夹具，非契约；已证明可驱动全部错误面 | 接口大改 / 退役决定 | 0.2.0 tmpfs 回归 |
 | uid/gid 在 0.2.0 只存不验 | 实验 | 0.2.0 无凭据 | 0.2.0.x 权限补课 | D-17 |
 | 分桶 hash 数组的物理形态（桶数 / 冲突链；**全局单表已定**） | 软 | 纯索引实现，不承载语义；2026-12-13 拍板全局单表 | 换索引结构 / 多核分片时 | 身份唯一性（只测语义，不测形态） |
 | VFS dcache hash 算法 | 软 | 纯内存索引；**勿与 RavenFS 盘上 XXH64 绑定** | 换索引结构时 | dcache 语义 |
 | 全局单表 vs per-sb 分表 | 软（**2026-12-13 拍板：全局单表，键含 sb**） | dcache 是全局缓存；umount 用 `s_dentries`/`s_inodes` 拥有链清理 | 多核分片 / 大 sb 数量 / 锁竞争数据 | 同上 |
-| `iops / fops` 成员集合与签名 | **实验（重灾区）** | 能力面随后端长；靠能力位 + 小 vtable 追加 | **每加一个后端** | 契约矩阵全行 |
-| `inode / dentry / superblock` 结构体字段 | 软 | 由后端能力驱动（主文档 §4 规则 4） | 每加后端 / 每切片 | 契约矩阵 |
+| `iops / fops` 成员集合与签名 | **实验（重灾区）** | 能力面随后端长；靠能力位 + 小 vtable 追加 | **每加一个后端（bdev / RavenFS 加入时复核）** | 契约矩阵全行 |
+| `inode / dentry / superblock` 结构体字段 | 软 | 由后端能力驱动（主文档 §4 规则 4）；0.2.0 仅 tmpfs 单后端定型 | bdev / RavenFS 加入时复核 | 契约矩阵 |
 | 页索引结构（RB → XArray 之类） | 实验 | 纯性能替换 | live 率 / 性能指标出来 | content_tree §3.1 |
 | 32K 聚合 / 4K 叶子粒度 | 实验 | 双桶收益未证 | live 率指标落地 | 主文档 §5.4 |
 | swap 政策（丢弃 / 换出 / 写回的取舍） | 软 | 同一对象页状态机上的政策，不是并列功能 | 每次 swap 加刀 | 政策取舍 |

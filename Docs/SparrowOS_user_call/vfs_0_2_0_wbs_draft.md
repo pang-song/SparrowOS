@@ -624,3 +624,45 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 - **M6 只做内核 API + `tmpfs_test`**：`fallocate/statfs/mknod/ioctl` 的用户 syscall
   尚未接线；`truncate` 仅有按路径版本，`ftruncate` 仍属 0.2.0.x。
 - **`.tmt` 仍由 SPDB runner 驱动**；SCRIPT 前端收编待设计方拍板（同 §15 遗留 2）。
+
+---
+
+## 18. M7 回收与验收收口记录（2026-12-14）
+
+**判绿证据（全部实跑）**
+
+| 门禁 | 结果 |
+|---|---|
+| `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299 |
+| `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=2531 |
+| `scripts/build_image.sh` | EXIT=0 |
+| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| `.tmt` 全矩阵（10 套） | `basic 23`、`namespace 69`、`rename 102`、`path 50`、`getdents 37`、`cwd 50`、`data 139`、`errors 337`、`prune 44`、`churn 488`；全部 `RESULT=PASS failed=0` |
+| SCRIPT `tmpfs_smoke.txt` | `##SCRIPT_DONE## status=OK failed=0`；`LEAK pages=0` |
+| SCRIPT `vfs_smoke.txt` | `UVFS_OK` + `UVFS_PERSIST_OK`，两次 uexec exit=0 |
+| SCRIPT `user_0_0_0.txt` | `uhello exit=7` |
+| SCRIPT `console_ring_0_1.txt` | `hello` / `oops` 经 uexec dump |
+
+> SCRIPT smoke 取证时必须用**入库基线** `configs/initramfs_config.json` 重新打包
+> initramfs；本机 `var/initramfs_config.json` 是 22 文件的覆盖集，不含这些脚本，
+> 直接跑会静默降级 SCREEN（表现 `##KSH_READY##` 后 TIMEOUT，不是内核缺陷）。
+
+**提交链**
+
+| WP | 提交 | 内容 |
+|---|---|---|
+| M7-1 | `87d84470` | `dcache_prune_unused/all` + `tmpfs_test prune`；prune 前后用户可见结果不变 |
+| M7-2 | `0bada406` | `leakcheck pages=` 增量；`churn.tmt` 32 轮 / 宿主 64 轮全零 |
+| M7-3 | 本笔 | 全矩阵取证 + 契约矩阵/台账/结构草案收口 |
+| M7-4 | 见 `real_mechain_test` | 真机最小冒烟（另仓记录机器事实与日志） |
+
+**代码面与口径**
+
+- dcache：LRU 逐条摘链、锁外 `vfs_inode_put` + `vfs_dentry_free`；先子后父，
+  `prune_all` 收敛；根/挂载点/cwd 持引用的 dentry 不摘。
+- 泄漏判据：`TMPFS_TEST_LEAK dcache/inodes/nr_open/pages` 四项均为相对根 mount
+  前基线的增量；`reset` 保留基线。
+- 契约矩阵：tmpfs 列除 `mmap`（0.2.2 才见真章，标「待观察」）外均有运行时证人；
+  `syscall 边界`仍成立（0.2.0 只接 8 个调用，其余是内核 API）。
+- **0.2.0 判绿 = M7 过**；0.2.0.x 的 syscall 面与 `newfstatat/ftruncate/pread/pwrite`
+  仍按原计划后补，不改变本切片“tmpfs 完全体 + 全局 dcache”的验收结论。
