@@ -486,9 +486,9 @@ KURD_t cmd_fds(const line_t* /*line*/, exec_log_slice& out)
         }
         const uint64_t ino = f->f_inode != nullptr ? f->f_inode->i_ino : 0;
         out.print(klog::level::INFO,
-                  "TMPFS_TEST_FD_INFO %u %llu %llu %u %llu\n",
+                  "TMPFS_TEST_FD_INFO %u %u %llu %u %llu\n",
                   fd,
-                  static_cast<unsigned long long>(f->f_handle),
+                  static_cast<unsigned>(f->f_count),
                   static_cast<unsigned long long>(pos),
                   f->f_flags,
                   static_cast<unsigned long long>(ino));

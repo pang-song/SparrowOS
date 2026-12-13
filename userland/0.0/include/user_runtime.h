@@ -90,8 +90,8 @@ long user_write(int fd, const void* buf, unsigned long n);
 /* ── 0.2.0.1 VFS shim（全部成功非负、失败 -errno）─────────────────
  * openat：dirfd 只认 AT_FDCWD（=-100）；path 为绝对路径或相对进程 cwd；
  *         成功返回 fd>=3，失败 -errno。mode 只在 O_CREAT 时有意义。
- * read  ：fd>=3 走 VFS；fd 0/1/2（无 stdin）→ -EBADF。
- * write ：fd 1/2 仍走 console 环（见上面的 user_write）；fd>=3 走 VFS。
+ * read  ：全 fd 走 VFS；fd0 = 空 /stdin.txt（读到 EOF=0）；坏 fd → -EBADF。
+ * write ：全 fd 走 VFS；进程启动时 fd1/fd2 已装 /stdout.txt、/stderr.txt。
  * close / lseek / fstat：fd>=3 有效；fstat 结构体是 sparrow_stat
  *         （来自 abi/usercall_abi.h，144 B 冻结布局）。 */
 long user_openat(int dirfd, const char* path, unsigned long flags, unsigned long mode);

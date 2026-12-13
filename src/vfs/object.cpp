@@ -152,7 +152,6 @@ file_t* vfs_file_alloc(inode_t* inode, uint32_t flags, const file_ops* fop)
     if (!inode) return nullptr;   /* f_inode 禁止 null（§3.6） */
 
     file_t* f = new file_t{};
-    f->f_handle  = 0;             /* handle 由 M3 的 handle 表分配 */
     f->f_count   = 1;
     f->f_flags   = flags;
     f->f_pos     = 0;

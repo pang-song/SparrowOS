@@ -39,7 +39,7 @@
 |---|---|---|
 | D9 | 0.2.0.x **不溶解 initramfs.img**；用户程序仍由现有 initramfs 私有查表加载（`creat_user_process` 的 ELF 来源不变） | 不碰 `src/init/` 的 initramfs 查表 |
 | D10 | **立 kshell 级 view**：`kshell_view` 在 kshell 启动时创建，**根自动挂载一个空 tmpfs**；`uexec` 把它的引用传给用户进程 | 新增 `src/vfs/kshell_view.cpp` + `vfs_kshell_view_init/acquire`；kshell init 调用 |
-| D11 | fd 表正规化：每个 `process` 一棵 `{fd, file_t*}` 红黑树；节点存 `file_t*`（不是内嵌 `file_t`），**同一 `file_t` 可被多个表项共享**（refcount 各自 +1） | `process::fds` + `fd_lock`；本版**不建 handle 表**，`file_t::f_handle` 恒 0 |
+| D11 | fd 表正规化：每个 `process` 一棵 `{fd, file_t*}` 红黑树；节点存 `file_t*`（不是内嵌 `file_t`），**同一 `file_t` 可被多个表项共享**（refcount 各自 +1） | `process::fds` + `fd_lock`；**不建 handle 表**（D13 确认），`file_t` 无 handle 字段 |
 | D12 | fd 0/1/2 暂不纳入红黑树，继续沿用 `process::out[2]` 环 | `do_write` 的 fd 1/2 分支保留；fd≥3 才查树 |
 
 ---
@@ -92,9 +92,9 @@ struct process {
 - **fd 0/1/2**：0.2.0.1 时不在树里；**0.2.0.x D-3 已废止该特例**——0/1/2 是普通
   表项，装 `/stdin.txt`（空、只读）、`/stdout.txt`、`/stderr.txt`；`read(0)` 读到
   EOF，`close(1)` 合法，用户输出由 `uexec` 收尸后 dump。
-- **没有 handle 层**：0.2.0.1 的 `file_t::f_handle` 恒 0；`fd → file_t*` 直接
-  映射。handle 表（全局不可复用号）推迟到真正需要跨进程/`SCM_RIGHTS`/`dup`
-  的切片，WBS 里注明欠账。
+- **没有 handle 层（D13 确认）**：`fd → file_t*` 直接映射，采用 Linux 式引用计数；
+  `file_t` 已去掉 `f_handle` 字段。`dup` 将来只需多一个表项共享同一 `file_t`，
+  不需要全局不可复用号。
 - **锁**：`fd_lock` 用 `kmutex`（可睡眠）。原因：`rb_map::insert` 内部 `new`
   节点，不能放在 IF=0 的自旋锁里；fd 表只在进程上下文（syscall / 收尸）
   操作，睡眠合法。锁序是叶锁——**持 `fd_lock` 时只做树操作 + `vfs_file_get`，

@@ -264,7 +264,6 @@ static void test_file()
 
     check(f->f_inode == ino, "file.f_inode");
     check_u64(f->f_count, 1, "file.f_count == 1");
-    check_u64(f->f_handle, 0, "file.f_handle == 0 (M3 分配)");
     check_u64(f->f_pos, 0, "file.f_pos == 0");
     check_u64(f->f_flags, 0x2u, "file.f_flags");
     check(f->f_private == nullptr, "file.f_private == nullptr");
