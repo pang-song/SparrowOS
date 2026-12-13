@@ -68,3 +68,12 @@ inline tmpfs_inode_t* tmpfs_i(inode_t* ino)
 /* placement-new u.dir 并把 k 置 dir；已初始化过 → -EINVAL。
  * next_off / nr_entries 在此显式置初值（不 memset 非平凡对象）。 */
 int tmpfs_inode_init_dir(inode_t* ino);
+
+/* 分配一个已入 inode_hash 的新 inode；mode = S_IF*|perm（不含类型推导）。
+ * 成功：*out 带 1 个引用（所有权转交调用者），返回 0；
+ * 失败：*out=nullptr，返回 -ENOSPC（超 max_inodes）/ -ENOMEM / -EINVAL。
+ *
+ * 号源（`ino_next`）与 `nr_inodes` 在 `sb->s_lock` 内改写；销毁路径由
+ * `destroy_inode` 回落 `nr_inodes`，两边配平。执行模型见
+ * `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` §3.2 / §3.3。 */
+int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out);

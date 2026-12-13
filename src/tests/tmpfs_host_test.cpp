@@ -53,6 +53,11 @@ int main()
     const int E_INVAL = e(EINVAL_V);
     const int E_EXIST = e(EEXIST_V);
     const int E_NTOOLONG = e(ENAMETOOLONG_V);
+    const int E_NOTDIR = e(ENOTDIR_V);
+    const int E_ISDIR = e(EISDIR_V);
+    const int E_NOENT = e(ENOENT_V);
+    const int E_NOSPC = e(ENOSPC_V);
+    const int E_NOTEMPTY = e(ENOTEMPTY_V);
 
     vfs_view_t* view = vfs_view_create();
     check(view != nullptr, "view_create");
@@ -218,10 +223,219 @@ int main()
     check_u64(root->i_size, 0, "del all -> root i_size == 0");
     check_u64(a->i_count, 1, "del drops target inode ref (a)");
 
-    // ── 7. umount：先放 nlink，再卸 ──
+    // ══════════════════════════════════════════════════════════════════
+    // M2-2a：namei 五回调（lookup / create / mkdir / unlink / rmdir）
+    //   调用都走 inode_ops 函数指针，模拟 VFS 的真实消费方式；
+    //   dentry 只是名字载体：vfs_dentry_alloc 造、不入哈希、用完 dput。
+    // ══════════════════════════════════════════════════════════════════
+    const inode_ops* iop = tmpfs_inode_ops();
+    check(iop->lookup != nullptr && iop->create != nullptr &&
+              iop->mkdir != nullptr && iop->unlink != nullptr &&
+              iop->rmdir != nullptr,
+          "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
+    check(iop->mknod == nullptr && iop->symlink == nullptr &&
+              iop->rename == nullptr && iop->link == nullptr &&
+              iop->readlink == nullptr && iop->truncate == nullptr &&
+              iop->fallocate == nullptr && iop->getdents == nullptr &&
+              iop->stat == nullptr,
+          "inode_ops: M4/M5/M6 members still null");
+    check(tmpfs_file_ops()->read == nullptr, "file_ops still empty (M2-2b)");
+
+    // ── 7. lookup 未命中：0 + nullptr（负项归 VFS 决定）──
+    {
+        dentry_t* d_nope = vfs_dentry_alloc(sb, root_d, "nope", 4);
+        check(d_nope != nullptr, "dentry carrier nope");
+        inode_t* out = reinterpret_cast<inode_t*>(0x1);
+        check(iop->lookup(root, d_nope, &out) == 0, "lookup miss -> 0");
+        check(out == nullptr, "lookup miss -> *out == nullptr");
+        dput(d_nope);
+    }
+
+    // ── 8. create：REG / ino=2 / nlink=1 / 计数与父 i_size ──
+    dentry_t* d_a = vfs_dentry_alloc(sb, root_d, "a", 1);
+    check(d_a != nullptr, "dentry carrier a");
+    inode_t* a_new = nullptr;
+    check(iop->create(root, d_a, 0644, &a_new) == 0, "create a -> 0");
+    check(a_new != nullptr, "create a returns inode");
+    if (!a_new) {
+        std::printf("##TMPFS_UNIT_FAIL## create a returned null\n");
+        return 1;
+    }
+    check_u64(a_new->i_ino, 2, "create a i_ino == 2");
+    check_u64(a_new->i_nlink, 1, "create a i_nlink == 1");
+    check(SPARROW_S_ISREG(a_new->i_mode), "create a i_mode is REG");
+    check((a_new->i_mode & 07777u) == 0644u, "create a perms 0644");
+    check(a_new->i_op == tmpfs_inode_ops(), "create a i_op");
+    check_u64(info->nr_inodes, 2, "create a: nr_inodes == 2");
+    check_u64(root->i_size, 1, "create a: root i_size == 1");
+    check(tmpfs_dir_find(root, "a", 1) != nullptr, "create a: dir truth has a");
+
+    // ── lookup 命中：同一指针 + 额外引用（put 回去）──
+    {
+        dentry_t* d_a2 = vfs_dentry_alloc(sb, root_d, "a", 1);
+        inode_t* hit = nullptr;
+        const uint32_t before = a_new->i_count;
+        check(iop->lookup(root, d_a2, &hit) == 0, "lookup a -> 0");
+        check(hit == a_new, "lookup a returns same inode");
+        check_u64(a_new->i_count, before + 1u, "lookup a takes one ref");
+        vfs_inode_put(hit);
+        dput(d_a2);
+        check_u64(a_new->i_count, before, "lookup ref released");
+    }
+
+    // ── 重复 create → -EEXIST，且不消耗 ino / 不建条目 ──
+    {
+        inode_t* dup = reinterpret_cast<inode_t*>(0x1);
+        check(iop->create(root, d_a, 0644, &dup) == E_EXIST,
+              "duplicate create -> -EEXIST");
+        check(dup == nullptr, "EEXIST clears *out_inode");
+        check_u64(info->nr_inodes, 2, "EEXIST does not grow nr_inodes");
+        check_u64(info->ino_next, 3, "EEXIST does not consume ino");
+        check_u64(root->i_size, 1, "EEXIST leaves root i_size");
+    }
+
+    // ── 9. mkdir：DIR / ino=3 / nlink=2 / 父 nlink=3 ──
+    dentry_t* d_d = vfs_dentry_alloc(sb, root_d, "d", 1);
+    check(d_d != nullptr, "dentry carrier d");
+    inode_t* d_ino = nullptr;
+    check(iop->mkdir(root, d_d, 0755, &d_ino) == 0, "mkdir d -> 0");
+    check(d_ino != nullptr, "mkdir d returns inode");
+    if (!d_ino) {
+        std::printf("##TMPFS_UNIT_FAIL## mkdir d returned null\n");
+        return 1;
+    }
+    check_u64(d_ino->i_ino, 3, "mkdir d i_ino == 3");
+    check(SPARROW_S_ISDIR(d_ino->i_mode), "mkdir d i_mode is DIR");
+    check((d_ino->i_mode & 07777u) == 0755u, "mkdir d perms 0755");
+    check_u64(d_ino->i_nlink, 2, "mkdir d i_nlink == 2");
+    check(tmpfs_i(d_ino)->k == tmpfs_inode_t::kind::dir,
+          "mkdir d: u.dir initialized");
+    check_u64(root->i_nlink, 3, "mkdir d: root i_nlink == 3");
+    check_u64(root->i_size, 2, "mkdir d: root i_size == 2");
+    check_u64(info->nr_inodes, 3, "mkdir d: nr_inodes == 3");
+
+    // ── 10. unlink("a")：nlink 归 0 + I_ORPHAN；引用归零后 destroy ──
+    check(iop->unlink(root, d_a) == 0, "unlink a -> 0");
+    check_u64(root->i_size, 1, "unlink a: root i_size == 1");
+    check(tmpfs_dir_find(root, "a", 1) == nullptr, "unlink a: dir truth empty");
+    check_u64(a_new->i_nlink, 0, "unlink a: i_nlink == 0");
+    check((a_new->i_flags & I_ORPHAN) != 0, "unlink a: I_ORPHAN set");
+    check_u64(info->nr_inodes, 3, "unlink a: still counted while ref held");
+    vfs_inode_put(a_new);            // create 返回的引用（dir 内部引用已由 del 放掉）
+    a_new = nullptr;
+    check_u64(info->nr_inodes, 2, "unlink a: destroyed -> nr_inodes == 2");
+    dput(d_a);
+    d_a = nullptr;
+
+    // ── 11. unlink(dir) -> -EISDIR；rmdir 删空目录 ──
+    check(iop->unlink(root, d_d) == E_ISDIR, "unlink dir -> -EISDIR");
+    check_u64(root->i_size, 1, "EISDIR leaves entry");
+    check(iop->rmdir(root, d_d) == 0, "rmdir d -> 0");
+    check_u64(root->i_nlink, 2, "rmdir d: root i_nlink back to 2");
+    check_u64(root->i_size, 0, "rmdir d: root i_size == 0");
+    check_u64(d_ino->i_nlink, 0, "rmdir d: i_nlink == 0");
+    check((d_ino->i_flags & I_ORPHAN) != 0, "rmdir d: I_ORPHAN set");
+    vfs_inode_put(d_ino);
+    d_ino = nullptr;
+    check_u64(info->nr_inodes, 1, "rmdir d: destroyed -> nr_inodes == 1");
+    dput(d_d);
+    d_d = nullptr;
+
+    // ── 12. 错误码：未命中 / 非目录父 / 非空 rmdir ──
+    {
+        dentry_t* d_z = vfs_dentry_alloc(sb, root_d, "z", 1);
+        check(iop->unlink(root, d_z) == E_NOENT, "unlink miss -> -ENOENT");
+        check(iop->rmdir(root, d_z) == E_NOENT, "rmdir miss -> -ENOENT");
+
+        // 非空目录：mkdir d2 + create d2/x，rmdir d2 -> -ENOTEMPTY
+        inode_t* d2 = nullptr;
+        check(iop->mkdir(root, d_z, 0700, &d2) == 0, "mkdir z -> 0");
+        dentry_t* d_zx = vfs_dentry_alloc(sb, root_d, "x", 1);
+        inode_t* x = nullptr;
+        check(iop->create(d2, d_zx, 0600, &x) == 0, "create z/x -> 0");
+        check(iop->rmdir(root, d_z) == E_NOTEMPTY,
+              "rmdir non-empty -> -ENOTEMPTY");
+        check(iop->unlink(d2, d_zx) == 0, "unlink z/x -> 0");
+        vfs_inode_put(x);
+        x = nullptr;
+        check(iop->rmdir(root, d_z) == 0, "rmdir z (now empty) -> 0");
+        vfs_inode_put(d2);
+        d2 = nullptr;
+
+        // 父不是目录：在 root 下 create 一个 REG，再用它当 dir
+        dentry_t* d_r = vfs_dentry_alloc(sb, root_d, "r", 1);
+        inode_t* r_ino = nullptr;
+        check(iop->create(root, d_r, 0644, &r_ino) == 0, "create r (REG) -> 0");
+        if (r_ino) {
+            inode_t* o = nullptr;
+            check(iop->lookup(r_ino, d_z, &o) == E_NOTDIR,
+                  "lookup on REG -> -ENOTDIR");
+            check(iop->create(r_ino, d_z, 0644, &o) == E_NOTDIR,
+                  "create on REG -> -ENOTDIR");
+            check(iop->unlink(root, d_r) == 0, "unlink r -> 0");
+            vfs_inode_put(r_ino);
+        }
+        dput(d_r);
+        dput(d_zx);
+        dput(d_z);
+    }
+
+    // ── 13. max_inodes 边界：max_inodes=2，root 占 1 个名额 ──
+    {
+        vfs_view_t* view2 = vfs_view_create();
+        check(view2 != nullptr, "view2_create");
+        vfsmount_t* mnt2 = nullptr;
+        tmpfs_mount_opts_t opts2{ 1024, 2 };
+        check(vfs_mount_tmpfs(view2, "/", &opts2, &mnt2) == 0,
+              "mount view2 with max_inodes=2");
+        check(mnt2 != nullptr, "view2 mount returned");
+        if (mnt2) {
+            superblock_t* sb2 = mnt2->mnt_sb;
+            tmpfs_sb_info_t* info2 = sb2->s_fs_info;
+            inode_t* root2 = sb2->s_root->d_inode;
+            check_u64(info2->nr_inodes, 1, "view2: root occupies 1 of 2");
+
+            // 边界内：第 2 个 inode 允许
+            dentry_t* d_e = vfs_dentry_alloc(sb2, sb2->s_root, "e", 1);
+            inode_t* e2 = nullptr;
+            check(iop->create(root2, d_e, 0644, &e2) == 0,
+                  "view2: create up to max_inodes -> 0");
+            check_u64(info2->nr_inodes, 2, "view2: nr_inodes == max_inodes");
+
+            // 越界：再来一个 -> -ENOSPC
+            dentry_t* d_f = vfs_dentry_alloc(sb2, sb2->s_root, "f", 1);
+            inode_t* f2 = reinterpret_cast<inode_t*>(0x1);
+            check(iop->create(root2, d_f, 0644, &f2) == E_NOSPC,
+                  "view2: over max_inodes -> -ENOSPC");
+            check(f2 == nullptr, "view2: ENOSPC clears *out_inode");
+            check_u64(info2->nr_inodes, 2, "view2: ENOSPC does not grow count");
+
+            dput(d_f);
+            // 收尾：unlink e（放条目引用）→ put e（销毁）→ 根 nlink 0 → umount
+            check(iop->unlink(root2, d_e) == 0, "view2: unlink e -> 0");
+            vfs_inode_put(e2);
+            check_u64(info2->nr_inodes, 1, "view2: e destroyed -> nr_inodes 1");
+            dput(d_e);
+
+            root2->i_nlink = 0;
+            check(vfs_umount(view2, mnt2) == 0, "view2: umount -> 0");
+            // 全局两表此时还有主 view 的根在：只断言 view2 自身摘干净。
+            check(view2->root == nullptr, "view2 umount clears view2.root");
+            check(view2->mounts.empty(), "view2 umount empties view2.mounts");
+        } else {
+            std::printf("##TMPFS_UNIT_FAIL## view2 mount missing\n");
+        }
+        vfs_view_put(view2);
+    }
+
+    // ── 14. umount：先放 nlink，再卸 ──
     root->i_nlink = 0;
+    // a/b 是 M2-1 用例手工造的 inode（从未入身份表）：在 sb 还活着时销毁，
+    // 避免 destroy_inode 在 umount 后读已释放的 s_fs_info。
     a->i_nlink = 0;
     b->i_nlink = 0;
+    vfs_inode_put(a);
+    vfs_inode_put(b);
 
     check(vfs_umount(view, mnt) == 0, "umount -> 0");
     check(view->root == nullptr, "umount clears view.root");
@@ -229,11 +443,7 @@ int main()
     check_u64(g_dcache.nr_entries, 0, "umount: g_dcache.nr_entries == 0");
     check_u64(g_inode_hash.nr_inodes, 0, "umount: g_inode_hash.nr_inodes == 0");
 
-    // 根 inode 随 dentry 释放；a/b 由本测试持有的最后一个引用释放。
-    vfs_inode_put(a);
-    vfs_inode_put(b);
-
-    // ── 8. view 收尾 ──
+    // ── 15. view 收尾 ──
     vfs_view_put(view);
 
     std::printf("pass=%d fail=%d\n", g_pass, g_fail);

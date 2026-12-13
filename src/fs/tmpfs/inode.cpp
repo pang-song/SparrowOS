@@ -1,11 +1,16 @@
 /* ────────────────────────────────────────────────────────────────────────
  * fs/tmpfs/inode.cpp — tmpfs inode 容器与后端能力表（M2-1 / 0.2.0）
  *
- * 只做三件事：
+ * 只做四件事：
  *   1) tmpfs_inode_t 的构造 / 析构（union 按 kind 真构造、真析构）；
  *   2) s_op->alloc_inode / destroy_inode 的真实尺寸分配；
- *   3) tmpfs_inode_ops / tmpfs_file_ops 两张 vtable（M2-1 全成员为空，
- *      lookup / create / read / write 等在 M2-2 填）。
+ *   3) tmpfs_inode_new —— 带 ino 号 / 身份表 / 计数的 inode 工厂（M2-2a）；
+ *   4) tmpfs_inode_ops / tmpfs_file_ops 两张 vtable（M2-2a 填名字操作五槽，
+ *      file_ops 的 read / write / lseek / fsync 归 M2-2b）。
+ *
+ * 计数的成对关系：`tmpfs_inode_new` 在 `s_lock` 内取号并 `nr_inodes++`；
+ * `destroy_inode` 在销毁时 `nr_inodes--`。中间任何失败路径都走
+ * `nlink=0 + vfs_inode_put` → destroy_inode，所以两边永远配平。
  *
  * 不打印、不睡眠、不取 sb->s_vfs_lock（M2-3 再加）。
  * 分配器走全局 operator new（内核 = kemalloc / 宿主 = libstdc++）。
@@ -15,7 +20,18 @@
 
 #include "fs/tmpfs/tmpfs_inode.h"
 
-#include "abi/usercall_abi.h"   /* EINVAL_V */
+#include "vfs/vfs.h"            /* inode_hash_add / superblock_t::s_lock */
+#include "abi/usercall_abi.h"   /* EINVAL_V / ENOSPC_V / S_IFDIR */
+#include "util/lock.h"          /* spinlock_interrupt_about_guard（s_lock / i_lock） */
+
+/* namei.cpp 提供的 inode_ops 回调（本 TU 只登记函数指针，不实现）。 */
+int tmpfs_lookup(inode_t* dir, dentry_t* candidate, inode_t** out_inode);
+int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+                 inode_t** out_inode);
+int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+                inode_t** out_inode);
+int tmpfs_unlink(inode_t* dir, dentry_t* dentry);
+int tmpfs_rmdir(inode_t* dir, dentry_t* dentry);
 
 /* ══════════════════════════ 容器构造 / 析构 ══════════════════════════ */
 
@@ -68,17 +84,99 @@ void tmpfs_destroy_inode(inode_t* ino)
     tmpfs_inode_t* t = tmpfs_i(ino);
     if (t->k == tmpfs_inode_t::kind::dir) tmpfs_dir_destroy_all(ino);
 
+    /* 计数配对：tmpfs_inode_new 在 s_lock 内 nr_inodes++，这里销毁时回落。
+     * 取锁只改计数；s_fs_info 在 vfs_sb_free 之前仍然有效（umount 顺序）。 */
+    if (ino->i_sb && ino->i_sb->s_fs_info) {
+        tmpfs_sb_info_t* info = ino->i_sb->s_fs_info;
+        spinlock_interrupt_about_guard g(ino->i_sb->s_lock);
+        if (info->nr_inodes > 0) --info->nr_inodes;
+    }
+
     delete t;   /* ~tmpfs_inode_t 负责 union，operator delete 归还存储 */
+}
+
+/* ═════════════════════════════ inode 工厂 ════════════════════════════ */
+
+/* 分配一个已入 inode_hash 的新 inode；mode = S_IF*|perm（不含类型推导）。
+ * 成功：*out 带 1 个引用（所有权转交调用者），返回 0；
+ * 失败：*out=nullptr，返回 -ENOSPC（超 max_inodes）/ -ENOMEM / -EINVAL。
+ *
+ * 号源与计数都在 `sb->s_lock` 内改写（单写者、不睡眠）；分配本身在锁外，
+ * 避免持自旋锁调 operator new。取号失败不回卷（§3.2：ino 单调不复用）。 */
+int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
+{
+    if (out) *out = nullptr;
+    if (!sb || !sb->s_fs_info || !out) return -static_cast<int>(EINVAL_V);
+
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+
+    uint64_t ino_no = 0;
+    {
+        spinlock_interrupt_about_guard g(sb->s_lock);
+        if (info->nr_inodes >= info->max_inodes) {
+            return -static_cast<int>(ENOSPC_V);
+        }
+        ino_no = info->ino_next++;   /* 取出即前进，之后失败也不复用 */
+    }
+
+    inode_t* ino = vfs_inode_alloc(sb);
+    if (!ino) return -static_cast<int>(ENOMEM_V);
+
+    const bool is_dir = SPARROW_S_ISDIR(mode);
+
+    ino->i_ino   = ino_no;
+    ino->i_mode  = mode;
+    ino->i_nlink = is_dir ? 2u : 1u;   /* DIR=2+子目录数；REG/LNK=名字数 */
+    ino->i_size  = 0;
+    ino->i_op    = tmpfs_inode_ops();
+    ino->i_fop   = tmpfs_file_ops();
+    ino->i_flags = 0;
+    /* 时间戳：M2 不取时钟，显式清零（vfs_inode_alloc 已值初始化，这里写死口径）。 */
+    ino->i_atime_s = 0; ino->i_atime_ns = 0;
+    ino->i_mtime_s = 0; ino->i_mtime_ns = 0;
+    ino->i_ctime_s = 0; ino->i_ctime_ns = 0;
+
+    /* 目录：placement-new u.dir（next_off=3 / nr_entries=0）。 */
+    if (is_dir && tmpfs_inode_init_dir(ino) != 0) {
+        ino->i_nlink = 0;
+        vfs_inode_put(ino);
+        return -static_cast<int>(EINVAL_V);
+    }
+
+    inode_hash_add(ino);   /* 只登记身份，不取引用 */
+
+    {
+        spinlock_interrupt_about_guard g(sb->s_lock);
+        ++info->nr_inodes;
+    }
+
+    *out = ino;
+    return 0;
 }
 
 /* ══════════════════════════════ 能力表 ═══════════════════════════════ */
 
-/* M2-1 只交付对象与目录真相：所有成员留空（空 = 不支持，VFS 翻 -EOPNOTSUPP）。
- * lookup / create / mkdir / unlink / rmdir / rename / link / getdents / stat
- * 在 M2-2 填；表指针恒非空。 */
-static const inode_ops g_tmpfs_inode_ops{};
+/* M2-2a 只填名字操作五槽；mknod/symlink/rename/link/readlink/truncate/
+ * fallocate/getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），
+ * 分别归 M4 / M5 / M6。表指针恒非空。 */
+static const inode_ops g_tmpfs_inode_ops = {
+    .lookup    = tmpfs_lookup,
+    .create    = tmpfs_create,
+    .mkdir     = tmpfs_mkdir,
+    .mknod     = nullptr,
+    .symlink   = nullptr,
+    .unlink    = tmpfs_unlink,
+    .rmdir     = tmpfs_rmdir,
+    .rename    = nullptr,
+    .link      = nullptr,
+    .readlink  = nullptr,
+    .truncate  = nullptr,
+    .fallocate = nullptr,
+    .getdents  = nullptr,
+    .stat      = nullptr,
+};
 
-/* M2-2 填 read / write / lseek / fsync。 */
+/* M2-2b 填 read / write / lseek / fsync。 */
 static const file_ops g_tmpfs_file_ops{};
 
 const inode_ops* tmpfs_inode_ops()
