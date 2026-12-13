@@ -2,14 +2,16 @@
 #
 # 当前有测试夹具 test/tmpfs_test.cpp（M0-3 空壳：只注册 `tmpfs_test`
 # 一条命令 + help 文本；子命令在 M2 才实现）、core 对象（M1-1 object.cpp）、
-# 全局 dcache / inode_hash（M1-2）与 view/mount/path（M1-3）。
-# 路径解析、子挂载与 tmpfs 后端在 M2 追加。
+# 全局 dcache / inode_hash（M1-2）、view/mount/path（M1-3）与路径解析
+# （M2-3a namei.cpp）。
+# 子挂载与 tmpfs 后端在 M2 追加。
 set(Vfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/object.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dcache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/inode_hash.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/view.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mount.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/namei.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/tmpfs_test.cpp
 )
 

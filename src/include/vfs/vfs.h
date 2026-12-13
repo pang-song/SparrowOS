@@ -14,10 +14,11 @@
  *     → mount（vfsmount：依赖 types + 侵入链）
  *     → view（vfs_view：依赖 mount 的 hooks + 挂载链）
  *     → path（(mount, dentry) 临时值）
+ *     → namei（路径解析：依赖 path + view + dcache + inode_ops）
  *
  * M1-1 交付对象存储与引用计数；M1-2 追加 dcache / inode_hash；
  * M1-3 追加 view / mount / path（根挂载 + 内部 mount/umount API）；
- * 路径解析、子挂载、tmpfs 后端在 M2 追加。
+ * M2-3a 追加 namei 路径解析（vfs_path_walk / vfs_path_parent）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include "vfs/vfs_types.h"
@@ -30,3 +31,4 @@
 #include "vfs/mount.h"
 #include "vfs/view.h"
 #include "vfs/path.h"
+#include "vfs/namei.h"
