@@ -942,6 +942,186 @@ static void test_mkdir_rmdir()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M4-2：unlink 语义（非目录检查 / nlink-- / orphan / dcache 负项失效）
+ *
+ * 覆盖 §5.2「unlink」与 POSIX 的打开-删-关闭时序：
+ *   1) fd 仍打开时 unlink：目录条目消失，但 inode 不销毁（nr_inodes 不变、
+ *      页不释放）；最后一个 file 引用释放后才销毁（nr_inodes / nr_pages 回落）；
+ *   2) 删除后路径立刻 -ENOENT，并在 dcache 里生成负项（d_inode==null +
+ *      DCACHE_NEGATIVE）；
+ *   3) 旧 fd 在 unlink 后仍读回原内容；同名重建是**新 inode**，旧 fd 读旧内容、
+ *      新 fd 读新内容；
+ *   4) 目录 → -EISDIR；不存在 → -ENOENT；名字 "." / ".." → -EINVAL（含 /dir/.）；
+ *   5) 旧 fd 的 fstat 看到 st_nlink == 0（I_ORPHAN 语义）；
+ *   6) 负项失效：unlink → 失败 open 留下负项 → 同名 O_CREAT 重建后，dcache
+ *      命中必须是新正项，不是旧负项。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_unlink()
+{
+    const int E_INVAL  = e(EINVAL_V);
+    const int E_NOENT  = e(ENOENT_V);
+    const int E_ISDIR  = e(EISDIR_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "unlink: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "unlink: mount /");
+    if (!root) {
+        vfs_view_put(view);
+        return;
+    }
+    superblock_t*    sb   = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    dentry_t*        root_d = sb->s_root;
+
+    // ── 1. 建 /u 写 "abc"：root + /u == 2 个 inode ──
+    file_t* fd = nullptr;
+    check(vfs_open(view, nullptr, "/u", O_CREAT | O_RDWR, 0644, &fd) == 0,
+          "unlink: create /u");
+    if (!fd) {
+        vfs_view_put(view);
+        return;
+    }
+    const uint32_t ino_old = fd->f_inode->i_ino;
+    check(vfs_write(fd, "abc", 3) == 3, "unlink: write \"abc\" -> 3");
+    check_u64(info->nr_inodes, 2, "unlink: nr_inodes == 2 (root + /u)");
+    check_u64(info->nr_pages, 1, "unlink: /u holds one data page");
+
+    // ── 2. fd 仍打开时 unlink：inode 不销毁（POSIX orphan 语义）──
+    check(vfs_unlink(view, nullptr, "/u") == 0, "unlink: unlink /u -> 0");
+    check_u64(info->nr_inodes, 2, "unlink: open fd keeps orphan inode alive");
+    check_u64(info->nr_pages, 1, "unlink: orphan keeps its data page");
+    check((fd->f_inode->i_flags & I_ORPHAN) != 0, "unlink: inode marked I_ORPHAN");
+
+    // ── 3. 旧 fd 读回原内容；fstat 看到 nlink == 0 ──
+    {
+        sparrow_stat st{};
+        check(vfs_fstat(fd, &st) == 0, "unlink: fstat orphan -> 0");
+        check_u64(st.st_nlink, 0, "unlink: fstat nlink == 0 after unlink");
+        check_u64(st.st_size, 3, "unlink: fstat size still 3");
+
+        check(vfs_lseek(fd, 0, SEEK_SET) == 0, "unlink: orphan lseek 0");
+        char got[4] = {};
+        check(vfs_read(fd, got, 3) == 3, "unlink: orphan read 3 -> 3");
+        check(std::memcmp(got, "abc", 3) == 0, "unlink: orphan reads old \"abc\"");
+    }
+
+    // ── 4. 路径立刻不可再打开（-ENOENT）；lookup 留下负项 ──
+    {
+        file_t* g = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/u", O_RDWR, 0, &g) == E_NOENT,
+              "unlink: reopen after unlink -> -ENOENT");
+        check(g == nullptr, "unlink: ENOENT clears *out");
+
+        dentry_t* neg = d_lookup(sb, root_d, "u", 1);
+        check(neg != nullptr, "unlink: failed open caches a dentry");
+        check(neg && neg->d_inode == nullptr && (neg->d_flags & DCACHE_NEGATIVE),
+              "unlink: cached dentry is negative (d_inode==null)");
+        // 负项还把「不存在」钉在缓存里：再打开仍然 -ENOENT
+        if (neg) dput(neg);
+        file_t* g2 = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/u", O_RDWR, 0, &g2) == E_NOENT,
+              "unlink: negative dentry still -> -ENOENT");
+    }
+
+    // ── 5. 同名重建 → 新 inode；负项被正项替换（不拿旧负项）──
+    file_t* nfd = nullptr;
+    check(vfs_open(view, nullptr, "/u", O_CREAT | O_RDWR, 0644, &nfd) == 0,
+          "unlink: recreate /u -> 0");
+    if (!nfd) {
+        vfs_file_put(fd);
+        vfs_view_put(view);
+        return;
+    }
+    const uint32_t ino_new = nfd->f_inode->i_ino;
+    check(ino_new != ino_old, "unlink: recreated file has a new inode");
+    check(vfs_write(nfd, "xyz", 3) == 3, "unlink: new file write xyz");
+    check_u64(info->nr_inodes, 3, "unlink: orphan + new inode coexist");
+
+    {
+        dentry_t* pos = d_lookup(sb, root_d, "u", 1);
+        check(pos != nullptr, "unlink: dcache positive after recreate");
+        check(pos && pos->d_inode != nullptr, "unlink: dcache entry is positive");
+        check(pos && !(pos->d_flags & DCACHE_NEGATIVE),
+              "unlink: negative flag cleared on recreate");
+        check_u64(pos && pos->d_inode ? pos->d_inode->i_ino : 0, ino_new,
+                  "unlink: dcache points at the new inode");
+        if (pos) dput(pos);
+    }
+
+    // 旧 fd 仍是旧内容；新 fd 是全新内容（互不串页）
+    {
+        check(vfs_lseek(fd, 0, SEEK_SET) == 0, "unlink: old fd lseek 0");
+        char oldb[4] = {};
+        check(vfs_read(fd, oldb, 3) == 3, "unlink: old fd read 3");
+        check(std::memcmp(oldb, "abc", 3) == 0, "unlink: old fd still reads \"abc\"");
+
+        check(vfs_lseek(nfd, 0, SEEK_SET) == 0, "unlink: new fd lseek 0");
+        char newb[4] = {};
+        check(vfs_read(nfd, newb, 3) == 3, "unlink: new fd read 3");
+        check(std::memcmp(newb, "xyz", 3) == 0, "unlink: new fd reads \"xyz\"");
+    }
+
+    // ── 6. 关掉旧 fd：orphan 此刻才销毁（inode / 页一起回落）──
+    vfs_file_put(fd);
+    fd = nullptr;
+    check_u64(info->nr_inodes, 2, "unlink: close orphan frees its inode");
+    check_u64(info->nr_pages, 1, "unlink: close orphan frees its page");
+
+    // 新 fd 关掉后数据页仍归 inode（名字还挂着，inode 不销毁）
+    vfs_file_put(nfd);
+    nfd = nullptr;
+    check_u64(info->nr_inodes, 2, "unlink: named inode stays after close");
+    check_u64(info->nr_pages, 1, "unlink: named inode keeps its page after close");
+    {
+        sparrow_stat st{};
+        file_t* rd = nullptr;
+        check(vfs_open(view, nullptr, "/u", O_RDONLY, 0, &rd) == 0,
+              "unlink: reopen named /u after fd close -> 0");
+        if (rd) {
+            check(vfs_fstat(rd, &st) == 0, "unlink: fstat rebuilt file -> 0");
+            check_u64(st.st_nlink, 1, "unlink: rebuilt file nlink == 1");
+            check_u64(st.st_ino, ino_new, "unlink: rebuilt file keeps new ino");
+            vfs_file_put(rd);
+        }
+    }
+
+    // ── 7. 错误面：目录 / 不存在 / "." ".." ──
+    check(vfs_mkdir(view, nullptr, "/dir", 0755) == 0, "unlink: mkdir /dir");
+    check(vfs_unlink(view, nullptr, "/dir") == E_ISDIR,
+          "unlink: directory -> -EISDIR");
+    check(vfs_unlink(view, nullptr, "/nope") == E_NOENT,
+          "unlink: missing path -> -ENOENT");
+    check(vfs_unlink(view, nullptr, "/dir/.") == E_INVAL,
+          "unlink: \"/dir/.\" -> -EINVAL");
+    check(vfs_unlink(view, nullptr, "/dir/..") == E_INVAL,
+          "unlink: \"/dir/..\" -> -EINVAL");
+    check(vfs_unlink(view, nullptr, "/.") == E_INVAL, "unlink: \"/.\" -> -EINVAL");
+    check(vfs_unlink(view, nullptr, "/") == E_INVAL, "unlink: \"/\" -> -EINVAL");
+
+    // ── 8. 收尾：删 /u、/dir；计数归零 ──
+    check(vfs_unlink(view, nullptr, "/u") == 0, "unlink: unlink /u at cleanup");
+    check(vfs_unlink(view, nullptr, "/u") == E_NOENT,
+          "unlink: unlink twice -> -ENOENT");
+    check(vfs_rmdir(view, nullptr, "/dir") == 0, "unlink: rmdir /dir");
+
+    check_u64(info->nr_inodes, 1, "unlink: only root inode left");
+    check_u64(info->nr_pages, 0, "unlink: no pages left");
+    check(g_frames_outstanding == 0, "unlink: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "unlink: umount / -> 0");
+    check(view->root == nullptr, "unlink: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "unlink: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "unlink: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -1484,6 +1664,9 @@ int main()
 
     // ── 14e. M4-1：mkdir / rmdir（含挂载点 -EBUSY）──
     test_mkdir_rmdir();
+
+    // ── 14f. M4-2：unlink（orphan 时序 / 负项失效）──
+    test_unlink();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);
