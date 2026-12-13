@@ -61,6 +61,12 @@ struct tmpfs_test_ctx {
     file_t*     files[TMPFS_TEST_MAX_FDS]; // 测试 fd 表；下标即 fd；null = 空槽
     uint32_t    nr_open;       // 已占用槽数
     bool        initialized;   // 根是否已显式 mount
+    // 泄漏判据基线：最近一次显式 mount **之前**的全局计数快照。
+    // kshell_view 的根 inode/dentry 常驻全局 dcache/inode_hash，必须从
+    // tmpfs_test 的泄漏判据里扣掉；reset 后仍保留基线，供 post-reset leakcheck。
+    uint32_t    leak_base_dcache;
+    uint32_t    leak_base_inodes;
+    bool        leak_base_valid;
 };
 
 static tmpfs_test_ctx g_tmpfs_test_ctx{};   // POD 零初始化，不用全局构造函数
@@ -263,6 +269,19 @@ KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
         return harness_err(out, "bad-args", LOC_MOUNT);
     }
 
+    /* 泄漏基线：必须在 mount（分配根 inode/dentry）之前取全局快照。
+     * 这样 mount/unmount 自己的一进一出也必须回到基线，才允许 leakcheck 判 0。 */
+    uint32_t base_dcache = 0;
+    uint32_t base_inodes = 0;
+    {
+        spinlock_interrupt_about_guard g(g_dcache.lock);
+        base_dcache = g_dcache.nr_entries;
+    }
+    {
+        spinlock_interrupt_about_guard g(g_inode_hash.lock);
+        base_inodes = g_inode_hash.nr_inodes;
+    }
+
     if (g_tmpfs_test_ctx.view == nullptr) {
         vfs_view_t* view = vfs_view_create();
         if (view == nullptr) {
@@ -289,6 +308,12 @@ KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
         g_tmpfs_test_ctx.cwd.dentry = g_tmpfs_test_ctx.view->root->mnt_root;
         path_get(g_tmpfs_test_ctx.cwd);
         g_tmpfs_test_ctx.initialized = true;
+
+        /* 只有根挂载开启新会话时才刷新基线；子挂载不洗掉根会话的基线
+         * （否则 reset 后根对象的释放会把 delta 压成 0，掩盖根泄漏）。 */
+        g_tmpfs_test_ctx.leak_base_dcache = base_dcache;
+        g_tmpfs_test_ctx.leak_base_inodes = base_inodes;
+        g_tmpfs_test_ctx.leak_base_valid  = true;
     }
 
     out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
@@ -405,8 +430,16 @@ KURD_t cmd_reset(exec_log_slice& out)
         vfs_view_put(view);
     }
 
-    // 4) 清空上下文。POD 允许 __builtin_memset（宪法 §3.4.1）。
+    // 4) 清空上下文（保留泄漏基线：post-reset leakcheck 要用 mount 前的快照
+    //    判「一进一出是否回到基线」，基线本身不能被 reset 洗掉）。
+    //    POD 允许 __builtin_memset（宪法 §3.4.1）。
+    const uint32_t base_dcache = g_tmpfs_test_ctx.leak_base_dcache;
+    const uint32_t base_inodes = g_tmpfs_test_ctx.leak_base_inodes;
+    const bool     base_valid  = g_tmpfs_test_ctx.leak_base_valid;
     __builtin_memset(&g_tmpfs_test_ctx, 0, sizeof g_tmpfs_test_ctx);
+    g_tmpfs_test_ctx.leak_base_dcache = base_dcache;
+    g_tmpfs_test_ctx.leak_base_inodes = base_inodes;
+    g_tmpfs_test_ctx.leak_base_valid  = base_valid;
 
     out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
     return KURD_t{};
@@ -480,9 +513,28 @@ KURD_t cmd_leakcheck(const line_t* /*line*/, exec_log_slice& out)
         inode_entries = g_inode_hash.nr_inodes;
     }
 
+    /* 判据 = 相对「最近一次 mount 之前」的增量；kshell_view 的常驻根
+     * inode/dentry 已在基线里扣掉。从未 mount 过则退回全局计数（构造性用法）。
+     * 全局原值另打 TMPFS_TEST_GLOBAL，便于人工核对，不参与 expect_leak_zero。 */
+    uint32_t dcache_delta = dcache_entries;
+    uint32_t inode_delta  = inode_entries;
+    uint32_t base_dcache  = 0;
+    uint32_t base_inodes  = 0;
+    if (g_tmpfs_test_ctx.leak_base_valid) {
+        base_dcache = g_tmpfs_test_ctx.leak_base_dcache;
+        base_inodes = g_tmpfs_test_ctx.leak_base_inodes;
+        dcache_delta = (dcache_entries >= base_dcache)
+                           ? dcache_entries - base_dcache : 0;
+        inode_delta  = (inode_entries >= base_inodes)
+                           ? inode_entries - base_inodes : 0;
+    }
+
     out.print(klog::level::INFO,
               "TMPFS_TEST_LEAK dcache=%u inodes=%u nr_open=%u\n",
-              dcache_entries, inode_entries, g_tmpfs_test_ctx.nr_open);
+              dcache_delta, inode_delta, g_tmpfs_test_ctx.nr_open);
+    out.print(klog::level::INFO,
+              "TMPFS_TEST_GLOBAL dcache=%u inodes=%u base_dcache=%u base_inodes=%u\n",
+              dcache_entries, inode_entries, base_dcache, base_inodes);
     out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
     return KURD_t{};
 }

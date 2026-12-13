@@ -309,13 +309,16 @@ tmpfs_test <command> [args...]
 | 命令 | 作用 |
 |---|---|
 | `prune` | 调 `dcache_prune_all()`，用于验证「丢掉未引用 dentry 后目录内容不变」 |
-| `leakcheck` | 打印 view/sb/inode/page/dentry/file 计数；`reset` 后应全为 0 |
+| `leakcheck` | 打印**相对最近一次根 `mount` 之前基线**的 dcache/inode 增量 + `nr_open`；`reset` 后增量应为 0（全局原值另打 `TMPFS_TEST_GLOBAL`） |
 
 - **不做 `selftest` 大序列**：kshell 有单次输入/输出上限，把整张矩阵塞进一条命令
   既容易撞上限，也难定位失败。完整矩阵由 SPDB 逐条驱动（§6）。
 - 需要「一条命令冒烟」时，只做极小的 `smoke`（mount / + 一个 open/write/read/close），
   不把它当 0.2.0 验收主路径。
-- `prune` 需要已挂根；`leakcheck` 不要求已挂根（无 view 时看全局计数）。
+- `prune` 需要已挂根；`leakcheck` 不要求已挂根（没有基线时退回全局计数）。
+  **0.2.0.1 起**：`kshell_view` 的根 inode/dentry 常驻全局表，因此泄漏判据必须
+  用「相对基线增量」，不能用全局绝对值；基线在每次根 `mount` 之前取快照，
+  `reset` 不洗掉它（post-reset leakcheck 要靠它判一进一出是否回基线）。
 
 ### 5.5 flags / mode 约定（测试专用）
 
@@ -342,6 +345,8 @@ tmpfs_test <command> [args...]
 | `readlink/getcwd` 的字符串 | `TMPFS_TEST_DATA <hex>` | 0 |
 | 目录项 | `TMPFS_TEST_DIRENT <ino> <off> <type> <hexname>` | 0 |
 | `fstat/statfs` | `TMPFS_TEST_STAT <key=value ...>` | 0 |
+| 泄漏判据（增量） | `TMPFS_TEST_LEAK dcache=<n> inodes=<n> nr_open=<n>` | 0 |
+| 全局计数（参考，不断言） | `TMPFS_TEST_GLOBAL dcache=<n> inodes=<n> base_dcache=<n> base_inodes=<n>` | 0 |
 | 预期内的 syscall 错误 | `TMPFS_TEST_ERR <errno>` | 0 |
 | 命令本身参数错误 / 内部错误 | `TMPFS_TEST_HARNESS_ERR <code> <msg>` | 非 0 |
 
@@ -519,7 +524,8 @@ spdb-run --strict "tmpfs_test reset"
 - 每个 `.tmt` 文件建议以 `reset` 开头、`reset` + `leakcheck` 结尾；
   `reset` 幂等，未初始化时也成功。
 - 失败时不要强行 `reset` 两次；best-effort 一次即可，避免掩盖现场。
-- `leakcheck` 在 `reset` 后看全局计数（无 view），应为 0。
+- `leakcheck` 在 `reset` 后看**相对基线增量**，应为 0；全局原值见
+  `TMPFS_TEST_GLOBAL`（含 `kshell_view` 常驻根，不为 0 是正常的）。
 
 ### 6.7 为什么不用「一个大 `tmpfs_test script`」代替 SPDB
 
