@@ -18,6 +18,17 @@
 
 #include "vfs/mount.h"
 
+/* ── 路径长度上限（[冻]，M5-1）──
+ *
+ * `VFS_PATH_MAX` 是**路径 / 符号链接目标**的最大字节数（不含结尾 NUL）。
+ * syscall 层拷用户路径、symlink 目标、readlink 缓冲都按它设界；
+ * 解析过程中「链接目标 + 剩余路径」拼接后的总长也受同一上限约束。
+ *
+ * `VFS_MAXSYMLINKS` 是一次路径解析允许展开的符号链接数上限（Linux = 40）：
+ * 展开次数达到上限还要再展开 → `-ELOOP`。 */
+inline constexpr uint32_t VFS_PATH_MAX    = 4096;
+inline constexpr uint32_t VFS_MAXSYMLINKS = 40;
+
 struct path_t {
     struct vfsmount_t* mnt;    /* [冻] */
     struct dentry_t*   dentry; /* [冻] */

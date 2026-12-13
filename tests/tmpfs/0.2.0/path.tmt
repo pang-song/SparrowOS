@@ -1,0 +1,102 @@
+# path.tmt — 0.2.0 路径语义：符号链接（M5-1）
+#
+# 覆盖 `symlink / readlink / 路径解析跟随`：
+#   · 绝对目标、相对目标（以链接所在目录为基准）、悬空链接；
+#   · 环检测 -ELOOP、O_NOFOLLOW、尾斜杠按目录跟随；
+#   · readlink 原始字节（不追加 NUL）与错误面；
+#   · symlink 错误面与收尾泄漏判据。
+#
+# 语法同 basic.tmt / tmpfs_test_cmd_draft.md §6.4：
+#   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
+#   · `-> name` 捕获本行 marker 主值（open→fd，readhex/readlink→hex 字节）；
+#   · `expect <var> == <value>` / `expect_err <n>` / `expect_leak_zero`
+#     作用于**下一行**命令（expect_err / expect_leak_zero 本身不发 SUT）；
+#   · errno 用正数 Linux 编号：2=ENOENT、17=EEXIST、20=ENOTDIR、
+#     22=EINVAL、36=ENAMETOOLONG、40=ELOOP。
+#
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 1024 256
+
+# ── 绝对目标：/f 写 "abc"；/link -> "/f" ──
+# readlink 读回原始字节 "/f" = 2f66；经链接 open 读回 /f 的内容。
+open /f 0x242 0644 -> f
+writehex $f 616263
+close $f
+symlink /f /link
+readlink /link -> t1
+expect t1 == 2f66
+open /link 0 -> l
+readhex $l 3 -> d1
+expect d1 == 616263
+close $l
+
+# ── 相对目标：/d/r -> "../f"（以 /d 为基准）──
+mkdir /d 0755
+symlink ../f /d/r
+readlink /d/r -> t2
+expect t2 == 2e2e2f66
+open /d/r 0 -> r
+readhex $r 3 -> d2
+expect d2 == 616263
+close $r
+
+# ── 悬空链接：open -ENOENT；链接本身仍可 readlink ──
+symlink /nope /dang
+expect_err 2
+open /dang 0
+readlink /dang -> t3
+expect t3 == 2f6e6f7065
+
+# ── 环检测：/a <-> /b → -ELOOP(40) ──
+symlink /b /a
+symlink /a /b
+expect_err 40
+open /a 0
+
+# ── O_NOFOLLOW(0x20000)：最终链接不展开 → -ELOOP(40) ──
+expect_err 40
+open /link 0x20000
+
+# ── 尾斜杠：链接到目录按目录跟随；链接到文件 + 尾斜杠 → -ENOTDIR(20) ──
+mkdir /sd 0755
+symlink /sd /sdl
+open /sdl/ 0x10000 -> s
+close $s
+expect_err 20
+open /link/ 0
+
+# ── readlink 非链接 → -EINVAL(22) ──
+expect_err 22
+readlink /f
+
+# ── symlink 错误面 ──
+# 已存在 -EEXIST(17)；父不存在 -ENOENT(2)；
+# "." 作为名字（父是目录）-EINVAL(22)；父是普通文件 -ENOTDIR(20)，
+# 与 link/unlink 同一口径（vfs_path_parent 先判父目录类型）。
+expect_err 17
+symlink /f /link
+expect_err 2
+symlink /f /nodir/l
+expect_err 22
+symlink /f /d/.
+expect_err 20
+symlink /f /f/.
+
+# ── 清理：先删链接再删目标与目录 ──
+unlink /a
+unlink /b
+unlink /dang
+unlink /sdl
+unlink /link
+unlink /d/r
+rmdir /d
+rmdir /sd
+unlink /f
+
+# ── 收尾：reset 幂等，随后 leakcheck 必须回到基线（全 0 增量）──
+leakcheck
+reset
+expect_leak_zero
+leakcheck

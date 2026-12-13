@@ -15,6 +15,7 @@
 //   M2-5：open / close / read / readhex / write / writehex / lseek / fstat /
 //          fsync / mkdir / rmdir / unlink / truncate。
 //   M4-4：rename / link。
+//   M5-1：symlink / readlink。
 //
 // 【上下文生命周期（tmpfs_test_cmd_draft.md §3.1 / §4.1 / §7）】
 //   · `g_tmpfs_test_ctx` 是命名空间作用域的 POD，零初始化、无全局构造函数
@@ -243,6 +244,8 @@ void print_usage(exec_log_slice& out)
               "  rmdir <path> / unlink <path>            remove dir / file\n"
               "  rename <old> <new> [flags]              rename / move (flags 0|1)\n"
               "  link <old> <new>                        hard link (non-dir source)\n"
+              "  symlink <target> <linkpath>             create symbolic link\n"
+              "  readlink <path>                         read link target hex (no follow)\n"
               "  truncate <path> <size>                  truncate REG by path\n");
 }
 
@@ -1019,6 +1022,84 @@ KURD_t cmd_link(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：symlink / readlink（M5-1）
+//   · symlink <target> <linkpath>（tokens 4）：target 是字面 token，
+//     不解析转义、不含空格；linkpath 相对 ctx.cwd；
+//   · readlink <path>（tokens 3）：不跟随最终符号链接；成功打
+//     TMPFS_TEST_DATA <hex>（复用 read/readhex 的 hex 口径），错误打
+//     TMPFS_TEST_ERR 正数；
+//   · 预期错误（EEXIST/ENOENT/EINVAL/ENAMETOOLONG/EOPNOTSUPP）
+//     → TMPFS_TEST_ERR 正数 + 成功返回；参数写错才是 harness 错误。
+// ══════════════════════════════════════════════════════════════
+KURD_t cmd_symlink(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 4) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char target[TMPFS_TEST_PATH_MAX];
+    char linkpath[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], target, sizeof(target)) ||
+        !token_to_cstr(line->tokens[3], linkpath, sizeof(linkpath))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    const int rc = vfs_symlink(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                               linkpath, target);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+KURD_t cmd_readlink(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 3) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    char buf[TMPFS_TEST_PATH_MAX];
+    const int n = vfs_readlink(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                               path, buf, sizeof(buf));
+    if (n < 0) {
+        print_errno(out, n);
+        return KURD_t{};
+    }
+
+    /* 与 read/readhex 同一 DATA 口径：小写 hex、无分隔、不加 NUL。 */
+    const size_t nbytes = static_cast<size_t>(n);
+    char* hex = new char[nbytes * 2 + 1];
+    if (hex == nullptr) {
+        return harness_err(out, "enomem", LOC_FILE);
+    }
+    static const char kSymHexDigits[] = "0123456789abcdef";
+    for (size_t i = 0; i < nbytes; ++i) {
+        const uint8_t b = static_cast<uint8_t>(buf[i]);
+        hex[i * 2]     = kSymHexDigits[b >> 4];
+        hex[i * 2 + 1] = kSymHexDigits[b & 0x0Fu];
+    }
+    hex[nbytes * 2] = '\0';
+
+    out.print(klog::level::INFO, "TMPFS_TEST_DATA %s\n", hex);
+    delete[] hex;
+    return KURD_t{};
+}
+
 KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
@@ -1088,6 +1169,8 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "unlink"))   return cmd_unlink(line, out);
     if (token_is_literal(sub, "rename"))   return cmd_rename(line, out);
     if (token_is_literal(sub, "link"))     return cmd_link(line, out);
+    if (token_is_literal(sub, "symlink"))  return cmd_symlink(line, out);
+    if (token_is_literal(sub, "readlink")) return cmd_readlink(line, out);
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);

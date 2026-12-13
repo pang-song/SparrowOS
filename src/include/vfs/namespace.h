@@ -53,3 +53,29 @@ int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
  * 错误码口径：0 / -errno，不包 KURD。 */
 int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
              const path_t* new_base, const char* new_path);
+
+/* ── 符号链接（M5-1）──
+ * 契约来源：结构草案 §5.2「symlink / readlink」、§3.4（目标存页树，Q9）。 */
+
+/* 创建符号链接（path 的最后一段；target 是已拷进内核的 NUL 结尾串）。
+ *
+ * 语义：
+ *   · 目标长度 0 → -ENOENT（Linux 行为）；`> VFS_PATH_MAX - 1` → -ENAMETOOLONG；
+ *   · 目标不要求存在（悬空符号链接合法），不做目标可达性校验；
+ *   · 名字为 "." / ".." 或路径带尾斜杠 → -EINVAL（同 mkdir）；
+ *   · 父必须是已存在的目录；名字已存在 → -EEXIST；
+ *   · 后端分配 LNK inode，目标字节写进 `inode.tree`（与普通文件同一页真相，
+ *     `i_size` = 目标长度），成功后由 VFS `d_add` 实例化 dentry。
+ * 成功 0；失败 -errno（不包 KURD）。 */
+int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
+                const char* target);
+
+/* 读符号链接目标（不跟随最终符号链接）。
+ *
+ * 语义：
+ *   · 最终不是 LNK（含不存在 / 目录 / 普通文件）→ -EINVAL；
+ *   · `bufsiz == 0` → -EINVAL；
+ *   · 拷贝 `min(i_size, bufsiz)` 字节，**不追加 NUL**；
+ *   · 成功返回拷贝字节数（≥ 0），失败 -errno（ENOENT/EINVAL/EOPNOTSUPP）。 */
+int vfs_readlink(vfs_view_t* view, const path_t* base, const char* path,
+                 char* buf, uint32_t bufsiz);

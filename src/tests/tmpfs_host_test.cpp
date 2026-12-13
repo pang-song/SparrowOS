@@ -1737,6 +1737,315 @@ static void test_link()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M5-1：符号链接（symlink / readlink / 路径解析跟随）
+ *
+ * 覆盖 §5.2「symlink / readlink」与 §7.1 的展开规则：
+ *   1) 绝对目标 + readlink 原始字节 + 经链接 open 读回目标文件；
+ *   2) 相对目标以「链接所在目录」为基准；绝对目标从 view 根解析（子挂载验证）；
+ *   3) 悬空链接：open → -ENOENT，readlink 仍可读；
+ *   4) 环 → -ELOOP；40 段链成功 / 41 段 → -ELOOP；
+ *   5) O_NOFOLLOW 命中最终链接 → -ELOOP，非链接不受影响，尾斜杠按目录跟随；
+ *   6) readlink 错误面（非 LNK / bufsiz 0 / 短缓冲只拷前缀）；
+ *   7) symlink 错误面（EEXIST/ENOENT/EINVAL/ENAMETOOLONG）；
+ *   8) 目标页随 inode 销毁释放；umount 后计数归零。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static void test_symlink()
+{
+    const int E_INVAL  = e(EINVAL_V);
+    const int E_NOENT  = e(ENOENT_V);
+    const int E_EXIST  = e(EEXIST_V);
+    const int E_NOTDIR = e(ENOTDIR_V);
+    const int E_LOOP   = e(ELOOP_V);
+    const int E_NTOOL  = e(ENAMETOOLONG_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "sym: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "sym: mount /");
+    if (!root) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+
+    // ── 1. /f 写 "abc"；/link -> "/f"；readlink 原始字节；open 读回 ──
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "sym: create /f");
+        if (!f) { vfs_view_put(view); return; }
+        check(vfs_write(f, "abc", 3) == 3, "sym: write /f");
+        vfs_file_put(f);
+    }
+
+    check(vfs_symlink(view, nullptr, "/link", "/f") == 0,
+          "sym: symlink /f -> /link");
+    {
+        char buf[64] = {};
+        const int n = vfs_readlink(view, nullptr, "/link", buf, sizeof(buf));
+        check(n == 2, "sym: readlink /link returns 2 bytes");
+        check(n == 2 && std::memcmp(buf, "/f", 2) == 0,
+              "sym: readlink /link == \"/f\" (no NUL appended)");
+    }
+    {
+        file_t* lf = nullptr;
+        check(vfs_open(view, nullptr, "/link", O_RDONLY, 0, &lf) == 0,
+              "sym: open /link follows to /f");
+        if (lf) {
+            check(!SPARROW_S_ISLNK(lf->f_inode->i_mode),
+                  "sym: open /link yields the target inode");
+            char buf[8] = {};
+            check(vfs_read(lf, buf, 3) == 3, "sym: read through /link");
+            check(std::memcmp(buf, "abc", 3) == 0, "sym: /link content == /f");
+            vfs_file_put(lf);
+        }
+    }
+
+    // ── 2. 相对目标：/d/r -> "../f"；绝对目标从 view 根解析（含子挂载）──
+    check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "sym: mkdir /d");
+    check(vfs_symlink(view, nullptr, "/d/r", "../f") == 0,
+          "sym: symlink ../f -> /d/r");
+    {
+        char buf[64] = {};
+        const int n = vfs_readlink(view, nullptr, "/d/r", buf, sizeof(buf));
+        check(n == 4 && std::memcmp(buf, "../f", 4) == 0,
+              "sym: readlink /d/r == \"../f\"");
+
+        file_t* rf = nullptr;
+        check(vfs_open(view, nullptr, "/d/r", O_RDONLY, 0, &rf) == 0,
+              "sym: open /d/r (relative target)");
+        if (rf) {
+            char rb[8] = {};
+            check(vfs_read(rf, rb, 3) == 3, "sym: read /d/r");
+            check(std::memcmp(rb, "abc", 3) == 0, "sym: /d/r reaches /f");
+            vfs_file_put(rf);
+        }
+        /* 中间段链接：/mnt 是 /d 的链接时 /d 段被展开 */
+        check(vfs_symlink(view, nullptr, "/dl", "/d") == 0,
+              "sym: symlink /d -> /dl");
+        file_t* mf = nullptr;
+        check(vfs_open(view, nullptr, "/dl/r", O_RDONLY, 0, &mf) == 0,
+              "sym: open /dl/r (mid-path + final link)");
+        if (mf) {
+            char mb[8] = {};
+            check(vfs_read(mf, mb, 3) == 3, "sym: read /dl/r");
+            check(std::memcmp(mb, "abc", 3) == 0, "sym: /dl/r reaches /f");
+            vfs_file_put(mf);
+        }
+    }
+    {
+        /* 绝对目标 "/f" 从 view 根解析：链接放在子挂载里，目标仍在根 sb。 */
+        check(vfs_mkdir(view, nullptr, "/m", 0755) == 0, "sym: mkdir /m");
+        vfsmount_t* sub = nullptr;
+        tmpfs_mount_opts_t sopts{ 64, 16 };
+        check(vfs_mount_tmpfs(view, "/m", &sopts, &sub) == 0,
+              "sym: mount /m -> 0");
+        if (sub) {
+            check(vfs_symlink(view, nullptr, "/m/sl", "/f") == 0,
+                  "sym: symlink /f -> /m/sl (inside submount)");
+            file_t* af = nullptr;
+            check(vfs_open(view, nullptr, "/m/sl", O_RDONLY, 0, &af) == 0,
+                  "sym: open /m/sl resolves absolute target at view root");
+            if (af) {
+                check(af->f_inode->i_sb == sb,
+                      "sym: absolute target lands in root sb, not submount");
+                char ab[8] = {};
+                check(vfs_read(af, ab, 3) == 3, "sym: read /m/sl");
+                check(std::memcmp(ab, "abc", 3) == 0, "sym: /m/sl content");
+                vfs_file_put(af);
+            }
+            check(vfs_unlink(view, nullptr, "/m/sl") == 0, "sym: unlink /m/sl");
+            sub->mnt_sb->s_root->d_inode->i_nlink = 0;
+            check(vfs_umount(view, sub) == 0, "sym: umount /m -> 0");
+        }
+        check(vfs_rmdir(view, nullptr, "/m") == 0, "sym: rmdir /m");
+    }
+
+    // ── 3. 悬空链接：open → -ENOENT；链接本身可 readlink ──
+    check(vfs_symlink(view, nullptr, "/dang", "/nope") == 0,
+          "sym: symlink /nope -> /dang (dangling)");
+    {
+        file_t* df = reinterpret_cast<file_t*>(0x1);
+        check(vfs_open(view, nullptr, "/dang", O_RDONLY, 0, &df) == E_NOENT,
+              "sym: open dangling link -> -ENOENT");
+        check(df == nullptr, "sym: dangling open clears *out");
+
+        char buf[64] = {};
+        const int n = vfs_readlink(view, nullptr, "/dang", buf, sizeof(buf));
+        check(n == 5 && std::memcmp(buf, "/nope", 5) == 0,
+              "sym: dangling link still readable");
+    }
+
+    // ── 4. 环：/a <-> /b → -ELOOP；40 段链成功 / 41 段 → -ELOOP ──
+    check(vfs_symlink(view, nullptr, "/a", "/b") == 0, "sym: symlink /b -> /a");
+    check(vfs_symlink(view, nullptr, "/b", "/a") == 0, "sym: symlink /a -> /b");
+    {
+        file_t* cf = nullptr;
+        check(vfs_open(view, nullptr, "/a", O_RDONLY, 0, &cf) == E_LOOP,
+              "sym: two-link cycle -> -ELOOP");
+        check(cf == nullptr, "sym: ELOOP clears *out");
+    }
+    check(vfs_unlink(view, nullptr, "/a") == 0, "sym: cleanup /a");
+    check(vfs_unlink(view, nullptr, "/b") == 0, "sym: cleanup /b");
+
+    {
+        /* /chain_target + /c0../c39 共 40 段链接：末段 -> /chain_target。 */
+        file_t* tf = nullptr;
+        check(vfs_open(view, nullptr, "/chain_target", O_CREAT | O_RDWR, 0644,
+                       &tf) == 0, "sym: create /chain_target");
+        if (tf) {
+            check(vfs_write(tf, "deep", 4) == 4, "sym: write /chain_target");
+            vfs_file_put(tf);
+        }
+
+        char target[32];
+        char name[32];
+        for (int i = 0; i < 40; ++i) {
+            std::snprintf(name, sizeof(name), "/c%d", i);
+            if (i == 39) {
+                std::snprintf(target, sizeof(target), "/chain_target");
+            } else {
+                std::snprintf(target, sizeof(target), "/c%d", i + 1);
+            }
+            check(vfs_symlink(view, nullptr, name, target) == 0,
+                  "sym: build 40-link chain");
+        }
+        file_t* chain = nullptr;
+        check(vfs_open(view, nullptr, "/c0", O_RDONLY, 0, &chain) == 0,
+              "sym: 40-link chain resolves");
+        if (chain) {
+            char cb[8] = {};
+            check(vfs_read(chain, cb, 4) == 4, "sym: read through 40-link chain");
+            check(std::memcmp(cb, "deep", 4) == 0, "sym: 40-link target content");
+            vfs_file_put(chain);
+        }
+
+        /* 再加一段成为 41 段 → -ELOOP。 */
+        check(vfs_symlink(view, nullptr, "/d0", "/c0") == 0,
+              "sym: symlink /c0 -> /d0");
+        file_t* over = nullptr;
+        check(vfs_open(view, nullptr, "/d0", O_RDONLY, 0, &over) == E_LOOP,
+              "sym: 41-link chain -> -ELOOP");
+        check(over == nullptr, "sym: 41-link ELOOP clears *out");
+
+        check(vfs_unlink(view, nullptr, "/d0") == 0, "sym: cleanup /d0");
+        for (int i = 0; i < 40; ++i) {
+            std::snprintf(name, sizeof(name), "/c%d", i);
+            check(vfs_unlink(view, nullptr, name) == 0, "sym: cleanup chain link");
+        }
+        check(vfs_unlink(view, nullptr, "/chain_target") == 0,
+              "sym: cleanup /chain_target");
+    }
+
+    // ── 5. O_NOFOLLOW：链接 → -ELOOP；非链接无影响；尾斜杠按目录跟随 ──
+    {
+        file_t* nf = nullptr;
+        check(vfs_open(view, nullptr, "/link", O_RDONLY | O_NOFOLLOW, 0, &nf)
+                  == E_LOOP,
+              "sym: O_NOFOLLOW on final link -> -ELOOP");
+        check(nf == nullptr, "sym: O_NOFOLLOW ELOOP clears *out");
+
+        file_t* plain = nullptr;
+        check(vfs_open(view, nullptr, "/f", O_RDONLY | O_NOFOLLOW, 0, &plain) == 0,
+              "sym: O_NOFOLLOW on regular file is a no-op");
+        if (plain) vfs_file_put(plain);
+
+        check(vfs_symlink(view, nullptr, "/sdl", "/d") == 0,
+              "sym: symlink /d -> /sdl");
+        file_t* sl = nullptr;
+        check(vfs_open(view, nullptr, "/sdl/", O_RDONLY, 0, &sl) == 0,
+              "sym: trailing slash follows link to directory");
+        if (sl) {
+            check(SPARROW_S_ISDIR(sl->f_inode->i_mode),
+                  "sym: /sdl/ opens the directory");
+            vfs_file_put(sl);
+        }
+        file_t* bad = nullptr;
+        check(vfs_open(view, nullptr, "/link/", O_RDONLY, 0, &bad) == E_NOTDIR,
+              "sym: trailing slash on file link -> -ENOTDIR");
+        check(bad == nullptr, "sym: ENOTDIR clears *out");
+    }
+
+    // ── 6. readlink 错误面 / 短缓冲前缀 ──
+    {
+        char buf[64] = {};
+        check(vfs_readlink(view, nullptr, "/f", buf, sizeof(buf)) == E_INVAL,
+              "sym: readlink regular file -> -EINVAL");
+        check(vfs_readlink(view, nullptr, "/link", buf, 0) == E_INVAL,
+              "sym: readlink bufsiz 0 -> -EINVAL");
+        check(vfs_readlink(view, nullptr, "/nope", buf, sizeof(buf)) == E_NOENT,
+              "sym: readlink missing path -> -ENOENT");
+
+        char small[1] = {};
+        const int n = vfs_readlink(view, nullptr, "/link", small, 1);
+        check(n == 1 && small[0] == '/',
+              "sym: readlink short buffer copies only the prefix");
+    }
+
+    // ── 7. symlink 错误面 + 目标页随 inode 销毁释放 ──
+    {
+        check(vfs_symlink(view, nullptr, "/link", "/x") == E_EXIST,
+              "sym: existing name -> -EEXIST");
+        check(vfs_symlink(view, nullptr, "/d", "/x") == E_EXIST,
+              "sym: existing directory name -> -EEXIST");
+        check(vfs_symlink(view, nullptr, "/nodir/l", "/f") == E_NOENT,
+              "sym: missing parent -> -ENOENT");
+        check(vfs_symlink(view, nullptr, "/d/.", "/f") == E_INVAL,
+              "sym: name \".\" -> -EINVAL");
+        check(vfs_symlink(view, nullptr, "/d/..", "/f") == E_INVAL,
+              "sym: name \"..\" -> -EINVAL");
+        /* 父是普通文件时，vfs_path_parent 先报 -ENOTDIR（与 link/unlink 同口径）。 */
+        check(vfs_symlink(view, nullptr, "/f/.", "/f") == E_NOTDIR,
+              "sym: \".\" under a regular file -> -ENOTDIR");
+        check(vfs_symlink(view, nullptr, "/trailing/", "/f") == E_INVAL,
+              "sym: trailing slash -> -EINVAL");
+        check(vfs_symlink(view, nullptr, "/empty", "") == E_NOENT,
+              "sym: empty target -> -ENOENT");
+
+        char* long_target = new char[VFS_PATH_MAX + 1];
+        for (uint32_t i = 0; i < VFS_PATH_MAX; ++i) long_target[i] = 'a';
+        long_target[VFS_PATH_MAX] = '\0';
+        check(vfs_symlink(view, nullptr, "/toolong", long_target) == E_NTOOL,
+              "sym: target length > VFS_PATH_MAX-1 -> -ENAMETOOLONG");
+        delete[] long_target;
+        check(rename_walk_inode(view, "/toolong") == nullptr,
+              "sym: ENAMETOOLONG leaves name absent");
+
+        const uint64_t before_pages = info->nr_pages;
+        check(vfs_symlink(view, nullptr, "/tmpL", "/f") == 0,
+              "sym: create /tmpL for page-release check");
+        check_u64(info->nr_pages, before_pages + 1,
+                  "sym: symlink target occupies one page");
+        check(vfs_unlink(view, nullptr, "/tmpL") == 0, "sym: unlink /tmpL");
+        check_u64(info->nr_pages, before_pages,
+                  "sym: target page released with the LNK inode");
+    }
+
+    // ── 8. 收尾：删净名字，umount 后计数归零 ──
+    check(vfs_unlink(view, nullptr, "/link") == 0, "sym: cleanup /link");
+    check(vfs_unlink(view, nullptr, "/sdl") == 0, "sym: cleanup /sdl");
+    check(vfs_unlink(view, nullptr, "/dang") == 0, "sym: cleanup /dang");
+    check(vfs_unlink(view, nullptr, "/dl") == 0, "sym: cleanup /dl");
+    check(vfs_unlink(view, nullptr, "/d/r") == 0, "sym: cleanup /d/r");
+    check(vfs_rmdir(view, nullptr, "/d") == 0, "sym: cleanup /d");
+    check(vfs_unlink(view, nullptr, "/f") == 0, "sym: cleanup /f");
+
+    check_u64(info->nr_inodes, 1, "sym: only root inode left");
+    check_u64(info->nr_pages, 0, "sym: no pages left");
+    check(g_frames_outstanding == 0, "sym: no frame leak");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "sym: umount / -> 0");
+    check(view->root == nullptr, "sym: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "sym: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "sym: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -1922,10 +2231,11 @@ int main()
               iop->mkdir != nullptr && iop->unlink != nullptr &&
               iop->rmdir != nullptr,
           "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
-    check(iop->mknod == nullptr && iop->symlink == nullptr &&
-              iop->readlink == nullptr && iop->fallocate == nullptr &&
+    check(iop->mknod == nullptr && iop->fallocate == nullptr &&
               iop->getdents == nullptr && iop->stat == nullptr,
-          "inode_ops: M5/M6 members still null");
+          "inode_ops: M6/M5-2 members still null");
+    check(iop->symlink != nullptr && iop->readlink != nullptr,
+          "inode_ops: symlink/readlink filled (M5-1)");
     check(iop->rename != nullptr,
           "inode_ops.rename filled (M4-3)");
     check(iop->link != nullptr,
@@ -2291,6 +2601,9 @@ int main()
 
     // ── 14h. M4-4：link（同 inode 两名 / nlink / EMLINK / EXDEV / dcache）──
     test_link();
+
+    // ── 14i. M5-1：symlink / readlink / 路径解析跟随（环 / NOFOLLOW / 尾斜杠）──
+    test_symlink();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

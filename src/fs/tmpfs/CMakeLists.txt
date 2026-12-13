@@ -9,6 +9,7 @@
 #                 tmpfs_inode_new 工厂；inode_ops / file_ops 两张 vtable；
 #   · dir.cpp     tmpfs_dir_t / tmpfs_dirent_t（名字树 + 创建序链）的 find/add/del；
 #   · namei.cpp   名字操作五回调：lookup / create / mkdir / unlink / rmdir。
+#   · symlink.cpp 符号链接后端：symlink（目标写进页树）+ readlink（M5-1）。
 #
 # M2-2b 追加：
 #   · pages.cpp        通用页数据面（read / write / truncate / release_all），
@@ -23,6 +24,7 @@ set(Tmpfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/inode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/namei.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/symlink.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/pages.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/pages_kernel.cpp
 )

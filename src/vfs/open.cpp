@@ -21,7 +21,8 @@
  *               不存在「读锁查、放锁再写」的 TOCTOU）
  *     其余    → s_vfs_lock(read)
  *
- *   walk（VFS_WALK_ALLOW_NEGATIVE 只在 O_CREAT 时加；O_DIRECTORY → DIRECTORY）
+ *   walk（VFS_WALK_ALLOW_NEGATIVE 只在 O_CREAT 时加；O_DIRECTORY → DIRECTORY；
+ *         O_NOFOLLOW → NOFOLLOW：最终符号链接不展开，正项入口翻 -ELOOP）
  *     错误（含不带 O_CREAT 时负项 → -ENOENT、尾斜杠非目录 → -ENOTDIR、
  *           O_CREAT + 尾斜杠 → -EISDIR）一律透传
  *
@@ -109,8 +110,12 @@ int open_locked(vfs_view_t* view, const path_t* base, const char* path,
     const bool     want_dir = (flags & O_DIRECTORY) != 0;
 
     uint32_t wflags = 0;
-    if (flags & O_CREAT)   wflags |= VFS_WALK_ALLOW_NEGATIVE;
-    if (want_dir)          wflags |= VFS_WALK_DIRECTORY;
+    if (flags & O_CREAT)      wflags |= VFS_WALK_ALLOW_NEGATIVE;
+    if (want_dir)             wflags |= VFS_WALK_DIRECTORY;
+    /* O_NOFOLLOW 只关掉「最终段的符号链接展开」：walk 返回 LNK 正项，
+     * 下面「正项」状态机入口再翻 -ELOOP（对外语义仍是 O_NOFOLLOW → ELOOP）。
+     * 尾斜杠优先：`/link/` 按目录跟随，由 walk 的终局判定给 -ENOTDIR。 */
+    if (flags & O_NOFOLLOW)   wflags |= VFS_WALK_NOFOLLOW;
 
     path_t p{};
     int ret = vfs_path_walk(view, base, path, wflags, &p);
@@ -143,6 +148,13 @@ int open_locked(vfs_view_t* view, const path_t* base, const char* path,
     /* ── 正项 ── */
     inode_t* ino    = p.dentry->d_inode;
     const bool is_dir = SPARROW_S_ISDIR(ino->i_mode);
+
+    /* O_NOFOLLOW 命中最终符号链接：walk 按 NOFOLLOW 保留了 LNK 正项，
+     * 这里才是「拒绝打开」的唯一判定点（§5.2「打开符号链接」）。 */
+    if ((flags & O_NOFOLLOW) && SPARROW_S_ISLNK(ino->i_mode)) {
+        path_put(p);
+        return vfs_err(ELOOP_V);
+    }
 
     if ((flags & O_CREAT) && (flags & O_EXCL)) {
         path_put(p);
@@ -222,7 +234,9 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
     path_put(par);
 
     path_t p{};
-    ret = vfs_path_walk(view, base, path, 0, &p);
+    /* NOFOLLOW：删除的是**名字本身**，绝不跟随最终符号链接（Linux unlink/rmdir
+     * 同口径）。`/link/` 仍会先按目录跟随再由终局判定回 -ENOTDIR。 */
+    ret = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW, &p);
     if (ret != 0) return ret;
 
     dentry_t* d = p.dentry;

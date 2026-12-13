@@ -1,12 +1,12 @@
 /* ────────────────────────────────────────────────────────────────────────
- * vfs/namei.cpp — 路径解析实现（M2-3a / 0.2.0）
+ * vfs/namei.cpp — 路径解析实现（M2-3a / M5-1 / 0.2.0）
  *
  * 两件事：
  *   1) `vfs_path_walk`：从起点逐段解析，返回一个带引用的 `path_t`；
  *   2) `vfs_path_parent`：解析父目录 + 把最后一段名字留在原串里（不拷贝），
  *      供 mkdir/unlink/create 的名字载体使用。
  *
- * 状态机（§7.1 / §3.2）——每个出口都成对放引用：
+ * 状态机（§7.1 / §3.2 / §5.2）——每个出口都成对放引用：
  *
  *   起点
  *     path[0]=='/' 或 base==nullptr → view->root（无 root → -ENOENT）
@@ -20,6 +20,15 @@
  *                       否则停在 view 根（mnt_root）
  *     普通名          → dcache 查；miss 造候选 → 后端 lookup → d_add 回填
  *                       逐段检查目录类型；命中后查 view->mounts 跨挂载
+ *
+ *   符号链接（M5-1）
+ *     中间段一律展开；最终段：
+ *       (NOFOLLOW && is_last && !trailing_slash) → 不展开，走终局返回 LNK 正项
+ *       其余                                     → 展开：target + rest 拼成新路径，
+ *                                                 递归 walk_impl(hops+1)
+ *     绝对 target 以 view 根为基准；相对 target 以链接所在目录为基准；
+ *     hops >= VFS_MAXSYMLINKS → -ELOOP；目标长 0 / 拼接后 >= VFS_PATH_MAX
+ *     → -ENAMETOOLONG。
  *
  *   终局
  *     VFS_WALK_PARENT          → 最后一段不查，直接返回父
@@ -35,13 +44,18 @@
  *     `dput` 上一段的临时引用；因为 dcache 自己不持引用，负项/正项在走完后
  *     `dput` 到 0 即进 LRU（§3.5 规则 4，沿用 M1-2 的语义）；
  *   · 跨挂载时先用 `path_get` 拿新 (mnt, dentry) 一组，再 `path_put` 旧一组，
- *     顺序反了会让 mount/dentry 在中途出现 0 引用。
+ *     顺序反了会让 mount/dentry 在中途出现 0 引用；
+ *   · 展开符号链接时 `cur` 在递归前释放；相对目标的 base 目录在释放 `cur`
+ *     之前 `path_get` 取好自己的引用，递归返回后再放——两笔引用互不重叠。
  *
- * 本文件不取 `s_vfs_lock`（M2 单线程；M2-3b 统一加锁时再补），不打印。
+ * 递归层只在自己成功时写 `*out`；失败时 `*out` 保持调用方给的值（公开入口
+ * 已置 nullptr）。本文件不取 `s_vfs_lock`（锁由 open/namespace 事务层持有），
+ * 不打印、不读用户指针。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include "vfs/vfs.h"
-#include "abi/usercall_abi.h"   /* ENOENT_V / ENOTDIR_V / ENAMETOOLONG_V / ... */
+#include "abi/usercall_abi.h"   /* ENOENT_V / ENOTDIR_V / ENAMETOOLONG_V / ELOOP_V ... */
+#include "util/lock.h"          /* spinlock_interrupt_about_guard（i_lock 快照 i_size） */
 
 namespace {
 
@@ -55,17 +69,103 @@ inline bool name_too_long(uint32_t len, const superblock_t* sb)
     return len == 0 || len > sb->s_max_name_len;
 }
 
-} // namespace
+/* 递归主体：hops = 本条路径已经展开过的符号链接数（公开入口从 0 起）。 */
+int walk_impl(vfs_view_t* view, const path_t* base, const char* path,
+              uint32_t flags, uint32_t hops, path_t* out);
+
+/* 展开一次符号链接：`cur` 是刚解析出的 LNK 正项（持 1 组引用），`rest`
+ * 指向原路径串里该段之后的 `/...`（或空串，尾斜杠也原样保留在这里）。
+ *
+ * 本函数**消费** `cur` 的引用：调用方此后不得再碰 `cur`（它已被清空）。
+ * 成功时由递归重走整条新路径并把带引用的结果写进 `out`；失败只返回 -errno。
+ *
+ * 为什么递归而不是在循环里重试：目标串与剩余路径拼出的新串里可能再有链接，
+ * 递归让每一层复用同一个状态机（起点解析 / 中间段目录判定 / 终局尾斜杠），
+ * 避免循环版把状态拆成两份互相漂移的实现。
+ */
+int follow_symlink(vfs_view_t* view, path_t& cur, const char* rest,
+                   uint32_t flags, uint32_t hops, path_t* out)
+{
+    int     ret       = 0;
+    char*   tbuf      = nullptr;
+    char*   joined    = nullptr;
+    path_t  rbase{};
+    bool    have_base = false;
+    uint64_t tlen      = 0;
+    uint32_t rest_len  = 0;
+
+    inode_t* ino = cur.dentry->d_inode;
+    const inode_ops* iop = ino ? ino->i_op : nullptr;
+    if (!iop || !iop->readlink) { ret = vfs_err(EOPNOTSUPP_V); goto out; }
+
+    /* 展开次数上限：40 段链接的链可解析，第 41 次展开 → -ELOOP。 */
+    if (hops >= VFS_MAXSYMLINKS) { ret = vfs_err(ELOOP_V); goto out; }
+
+    {
+        spinlock_interrupt_about_guard g(ino->i_lock);
+        tlen = ino->i_size;
+    }
+    /* 长度为 0 只可能来自损坏的 inode：按超长防御，不返回「0 字节的假成功」。 */
+    if (tlen == 0 || tlen >= VFS_PATH_MAX) {
+        ret = vfs_err(ENAMETOOLONG_V);
+        goto out;
+    }
+
+    tbuf = new char[static_cast<size_t>(tlen) + 1u];
+    if (!tbuf) { ret = vfs_err(ENOMEM_V); goto out; }
+
+    {
+        const int n = iop->readlink(cur.dentry, tbuf,
+                                    static_cast<uint32_t>(tlen));
+        if (n <= 0) {
+            /* 后端没读出字节：负值是错误；0 与 i_size 快照矛盾，按超长防御。 */
+            ret = (n < 0) ? n : vfs_err(ENAMETOOLONG_V);
+            goto out;
+        }
+        tlen = static_cast<uint64_t>(n);
+        tbuf[n] = '\0';
+    }
+
+    while (rest[rest_len] != '\0') ++rest_len;
+    if (tlen + rest_len >= VFS_PATH_MAX) {
+        ret = vfs_err(ENAMETOOLONG_V);
+        goto out;
+    }
+
+    joined = new char[static_cast<size_t>(tlen) + rest_len + 1u];
+    if (!joined) { ret = vfs_err(ENOMEM_V); goto out; }
+    for (uint64_t i = 0; i < tlen; ++i) joined[i] = tbuf[i];
+    for (uint32_t i = 0; i < rest_len; ++i) joined[tlen + i] = rest[i];
+    joined[tlen + rest_len] = '\0';
+
+    /* 相对目标以「符号链接所在目录」为基准；绝对目标从 view 根重启。 */
+    if (joined[0] != '/') {
+        dentry_t* parent = cur.dentry->d_parent;
+        if (parent == nullptr) { ret = vfs_err(EINVAL_V); goto out; }
+        rbase.mnt    = cur.mnt;
+        rbase.dentry = parent;
+        path_get(rbase);
+        have_base = true;
+    }
+
+    /* 递归前释放当前这一组（新起点由 rbase / view 根另行持有）。 */
+    path_put(cur);
+    ret = walk_impl(view, have_base ? &rbase : nullptr, joined, flags,
+                    hops + 1u, out);
+
+out:
+    delete[] joined;
+    delete[] tbuf;
+    if (have_base) path_put(rbase);
+    path_put(cur);   /* 已在递归前释放过则为空操作（path_put 顶部清句柄） */
+    return ret;
+}
 
 /* ════════════════════════════════ walk ══════════════════════════════════ */
 
-int vfs_path_walk(vfs_view_t* view, const path_t* base, const char* path,
-                  uint32_t flags, path_t* out)
+int walk_impl(vfs_view_t* view, const path_t* base, const char* path,
+              uint32_t flags, uint32_t hops, path_t* out)
 {
-    if (out) {
-        out->mnt    = nullptr;
-        out->dentry = nullptr;
-    }
     if (!view || !path || !out) return vfs_err(EINVAL_V);
 
     uint32_t path_len = 0;
@@ -200,6 +300,20 @@ int vfs_path_walk(vfs_view_t* view, const path_t* base, const char* path,
             dput(old);
         }
 
+        /* ── 符号链接（M5-1）──
+         * 中间段一律展开；最终段只有「NOFOLLOW 且无尾斜杠」才原样保留。
+         * 展开会消费 cur 并直接返回递归结果（不再落到本循环的后续判定）。 */
+        {
+            inode_t* nin = cur.dentry->d_inode;
+            if (nin != nullptr && SPARROW_S_ISLNK(nin->i_mode)) {
+                const bool keep_final =
+                    (flags & VFS_WALK_NOFOLLOW) && is_last && !trailing_slash;
+                if (!keep_final) {
+                    return follow_symlink(view, cur, p, flags, hops, out);
+                }
+            }
+        }
+
         /* 中间段必须是目录；负项没有 inode，视作不存在。 */
         if (!is_last) {
             inode_t* cin = cur.dentry->d_inode;
@@ -234,6 +348,21 @@ int vfs_path_walk(vfs_view_t* view, const path_t* base, const char* path,
     return 0;
 }
 
+} // namespace
+
+/* ════════════════════════════════ walk 入口 ═════════════════════════════ */
+
+int vfs_path_walk(vfs_view_t* view, const path_t* base, const char* path,
+                  uint32_t flags, path_t* out)
+{
+    if (out) {
+        out->mnt    = nullptr;
+        out->dentry = nullptr;
+    }
+    if (!view || !path || !out) return vfs_err(EINVAL_V);
+    return walk_impl(view, base, path, flags, 0, out);
+}
+
 /* ════════════════════════════════ parent ════════════════════════════════ */
 
 int vfs_path_parent(vfs_view_t* view, const path_t* base, const char* path,
@@ -263,7 +392,8 @@ int vfs_path_parent(vfs_view_t* view, const path_t* base, const char* path,
     const uint32_t name_len = path_len - start;
     if (name_len == 0) return vfs_err(EINVAL_V);   /* 全斜杠（理论上已被上面拦住） */
 
-    /* 父目录：PARENT 标志让 walk 停在最后一段之前（"." / ".." 仍会被规范化）。 */
+    /* 父目录：PARENT 标志让 walk 停在最后一段之前（"." / ".." 仍会被规范化）。
+     * 中间段的符号链接照常展开；最终段不查，故不会在这里展开。 */
     int ret = vfs_path_walk(view, base, path, VFS_WALK_PARENT, out_parent);
     if (ret != 0) return ret;
 

@@ -37,6 +37,10 @@ int tmpfs_rmdir(inode_t* dir, dentry_t* dentry);
 int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
                  inode_t* new_dir, dentry_t* new_dentry, uint32_t flags);
 int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry);
+/* M5-1：symlink.cpp 提供的符号链接回调。 */
+int tmpfs_symlink(inode_t* dir, dentry_t* new_dentry, const char* target,
+                  inode_t** out_inode);
+int tmpfs_readlink(dentry_t* dentry, char* buf, uint32_t bufsiz);
 
 /* ══════════════════════════ 容器构造 / 析构 ══════════════════════════ */
 
@@ -196,20 +200,20 @@ static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
     return tmpfs_pages_write(file->f_inode, off, kbuf, len);
 }
 
-/* M2-2a 填名字操作五槽；M4-4 补 link；mknod/symlink/readlink/fallocate/
- * getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），分别归 M5/M6；
- * truncate 归 M2-2b。表指针恒非空。 */
+/* M2-2a 填名字操作五槽；M4-4 补 link；M5-1 补 symlink / readlink；mknod/
+ * fallocate/getdents/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），分别归
+ * M6 / M5-2；truncate 归 M2-2b。表指针恒非空。 */
 static const inode_ops g_tmpfs_inode_ops = {
     .lookup    = tmpfs_lookup,
     .create    = tmpfs_create,
     .mkdir     = tmpfs_mkdir,
     .mknod     = nullptr,
-    .symlink   = nullptr,
+    .symlink   = tmpfs_symlink,
     .unlink    = tmpfs_unlink,
     .rmdir     = tmpfs_rmdir,
     .rename    = tmpfs_rename,
     .link      = tmpfs_link,
-    .readlink  = nullptr,
+    .readlink  = tmpfs_readlink,
     .truncate  = tmpfs_truncate,
     .fallocate = nullptr,
     .getdents  = nullptr,

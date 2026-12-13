@@ -327,7 +327,8 @@ run_vfs_host: vfs_host_test
 #   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（i_lock / dcache 要用）。
 # ────────────────────────────────────────────────────────────────
 TMPFS_OBJS = tmpfs_host_test.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
-             ../fs/tmpfs/dir.o ../fs/tmpfs/namei.o ../fs/tmpfs/pages.o \
+             ../fs/tmpfs/dir.o ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o \
+             ../fs/tmpfs/pages.o \
              ../vfs/object.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
              ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
              ../utils/lock.o
