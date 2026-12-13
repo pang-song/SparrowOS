@@ -152,6 +152,7 @@ target_include_directories(ksym_inspect PRIVATE
 # ravenfs_module / block_module 由后面的 add_subdirectory 定义，生成表达式在
 # generate 阶段解析，顺序不影响。
 add_subdirectory(src/fs/rfs_kshell)
+add_subdirectory(src/fs/tmpfs)
 
 add_executable(kernel.elf
     src/arch/x86_64/boot/panic_frame.cpp
@@ -211,6 +212,7 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:Ummu_module>
     $<TARGET_OBJECTS:User_module>
     $<TARGET_OBJECTS:Vfs_module>
+    $<TARGET_OBJECTS:Tmpfs_module>
 
     # kernel 底座（原 SRC_COMMON —— 名字已废：它从来只服务 kernel.elf）
     #   · src/utils/util.cpp 在 init.elf 的清单里另编一份（两边都要，但 init

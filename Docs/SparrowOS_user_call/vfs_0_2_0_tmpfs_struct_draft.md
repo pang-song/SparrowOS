@@ -638,7 +638,13 @@ struct super_ops {
     inode_t* (*alloc_inode)(superblock_t* sb);   // 后端决定真实尺寸
     void     (*destroy_inode)(inode_t* ino);     // 先析构，再释放存储
     int      (*statfs)(superblock_t* sb, struct kstatfs* out); // 只读汇总
+    void     (*put_super)(superblock_t* sb);     // 释放后端 s_fs_info；VFS 在
+                                                 // vfs_sb_free 里、delete sb 之前调用（可空）
 };
+
+// put_super 是内部 vtable 的补口：s_fs_info 由后端在 mount 时分配，VFS 只保存
+// 指针、不解释其内容，因此释放也归后端（vfs_sb_free 在 delete sb 前调用，
+// 成员为空 = 后端没有私有状态）。
 
 struct inode_ops {
     // ── lookup ──

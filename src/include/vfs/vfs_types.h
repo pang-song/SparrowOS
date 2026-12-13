@@ -59,6 +59,9 @@ struct super_ops {
     inode_t* (*alloc_inode)(superblock_t* sb);   /* 后端决定真实尺寸 */
     void     (*destroy_inode)(inode_t* ino);     /* 先析构，再释放存储 */
     int      (*statfs)(superblock_t* sb, struct kstatfs* out); /* 只读汇总 */
+    /* 释放后端 s_fs_info；VFS 不解释 s_fs_info，释放归后端。
+     * VFS 在 vfs_sb_free 里、delete sb 之前调用（可空 = 后端无私有状态）。 */
+    void     (*put_super)(superblock_t* sb);
 };
 
 struct inode_ops {

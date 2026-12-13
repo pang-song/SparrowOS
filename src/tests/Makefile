@@ -296,10 +296,16 @@ run_abi_layout: abi_layout_test
 VFS_OBJS = vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o \
            ../vfs/view.o ../vfs/mount.o ../utils/lock.o
 
-../vfs/%.o: ../vfs/%.cpp ../include/vfs/vfs.h
+# 头文件依赖用 wildcard：改 super_ops 之类的结构宽度时，旧 .o 必须重编
+# （2026-12-13 踩过：只依赖 vfs.h 时 object.o 变宽而 vfs_host_test.o 不重编，
+#  旧对象按老布局读函数指针，跑出 segfault）。
+VFS_HDRS   = $(wildcard ../include/vfs/*.h)
+TMPFS_HDRS = $(wildcard ../include/fs/tmpfs/*.h)
+
+../vfs/%.o: ../vfs/%.cpp $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-vfs_host_test.o: vfs_host_test.cpp ../include/vfs/vfs.h
+vfs_host_test.o: vfs_host_test.cpp $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 vfs_host_test: $(VFS_OBJS)
@@ -309,6 +315,33 @@ run_vfs_host: vfs_host_test
 	./vfs_host_test
 
 .PHONY: run_vfs_host
+
+# ────────────────────────────────────────────────────────────────
+# tmpfs_host_test — tmpfs（0.2.0 / M2-1）宿主验收
+#   被测：../fs/tmpfs/{super,inode,dir}.cpp + ../include/fs/tmpfs/*.h
+#         + ../vfs/{object,dcache,inode_hash,view,mount}.cpp（同一份源码）。
+#   覆盖：显式 mount 参数（EINVAL 三连）/ 根挂载 / 根 inode（DIR|0755, nlink=2）
+#         / 目录真相（d_off 从 3 起、by_off 顺序、i_size=条目数）/
+#         find / EEXIST / ENAMETOOLONG / del 计数回落 / umount 后两表归零。
+#   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（i_lock / dcache 要用）。
+# ────────────────────────────────────────────────────────────────
+TMPFS_OBJS = tmpfs_host_test.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
+             ../fs/tmpfs/dir.o ../vfs/object.o ../vfs/dcache.o \
+             ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o ../utils/lock.o
+
+../fs/tmpfs/%.o: ../fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+tmpfs_host_test.o: tmpfs_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+tmpfs_host_test: $(TMPFS_OBJS)
+	$(CXX) -o $@ $(TMPFS_OBJS)
+
+run_tmpfs_host: tmpfs_host_test
+	./tmpfs_host_test
+
+.PHONY: run_tmpfs_host
 
 # ────────────────────────────────────────────────────────────────
 # ns_timer_test — 微观事件计时器（三端共用头 ../include/util/ns_timer.h）

@@ -42,6 +42,11 @@ void vfs_sb_free(superblock_t* sb)
 {
     /* 前置：s_mount_count == 0 且 s_dentries / s_inodes 为空（umount 路径保证）。 */
     if (!sb) return;
+
+    /* s_fs_info 是后端私有存储，VFS 只会在挂载时原样保存；释放归后端。
+     * 必须在 delete sb 之前调（钩子可能读 sb->s_fs_info）。 */
+    if (sb->s_op && sb->s_op->put_super) sb->s_op->put_super(sb);
+
     delete sb;
 }
 
