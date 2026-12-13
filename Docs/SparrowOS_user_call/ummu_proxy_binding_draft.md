@@ -56,7 +56,7 @@ process_vm_table（每进程 VMA 表）
 | `proxy_node_t.proxy_off` | 存在，但 `ummu_bind` 恒写 0 | 正式启用：binding 可以是 proxy 的任意子窗口 |
 | `mem_access_proxy_t.refcount` | 仅 `create` 置 1、`destroy` 减 1；`bind` 不增减 | bind/unbind 各增减一个「绑定引用」；归零释放 |
 | `mem_access_proxy_t.rmap` | 已存在，`bind` 插入 / `unbind` 摘除 | 作为「覆盖集合」的**唯一权威**，用于空洞判定 |
-| `chunk.map_count` | 字段存在，从未 ++ | #PF 建 PTE 时 ++，撤 PTE 时 --；供 reclaim 判定「当前是否映射」 |
+| `chunk.map_count` | 字段存在，已由 #PF 建 PTE 时按「实际新增 PTE」++（`ummu_chunk_put`） | 撤 PTE 时 -- 尚未接线（teardown 整体销毁，不做逐页回扣）；供 reclaim 判定「当前是否映射」 |
 | `AddressSpace::protect_low_half_range` | **不存在** | 新增：按范围改 present PTE 的 access 位（保留 ppn） |
 | `ummu_interval_teardown` | 按 interval 收集 proxy 并 destroy | 改为只 unbind；proxy 在最后一个引用归零时回收 |
 | `ummu_bind` | 不校验 `proxy_off + bytes`、不增 ref | 增加 `proxy_off` 参数 + 范围校验 + ref++ |
@@ -633,8 +633,9 @@ mmap/munmap/mprotect/brk/exit 全覆盖）、`/tests/ufault_prot`、
 
 ### 16.1 本代明确未做（记入后续）
 
-1. **`chunk.map_count` 尚未接线**：孤儿回收完全由「rmap 覆盖集合」决定，
-   munmap 不需要它；swap/reclaim 落地前必须把 PTE 建/撤计数补上。
+1. **`chunk.map_count` 单向接线**：孤儿回收仍完全由「rmap 覆盖集合」决定；
+   建 PTE 侧已按实际新增计数（2026-12-12，`ummu_chunk_put`），撤 PTE 侧未回扣。
+   swap/reclaim 落地前必须补上撤计数（否则 map_count 只增不减）。
 2. **x86 无「禁止读」位**：`PROT_NONE` / 纯 `PROT_WRITE` 的读保护不生效；
    本代 mprotect 实际只改 RW / X / US / cache。要真 PROT_NONE，需要在
    mprotect 时撤 PTE、VMA prot 记 NONE，缺页走 `PF-prot-none` 斩杀。

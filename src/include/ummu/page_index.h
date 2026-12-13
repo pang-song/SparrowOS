@@ -13,6 +13,11 @@
  * H1.5-d ：后端 = Ktemplats::XArray<chunk, chunk_key>（存 chunk*，所有权
  *          语义不变）；树节点本身由 XArray::retire_node 统一回收（本层仍
  *          不拥有 entry）。
+ * H1.5-e ：**键单位 = 4 KiB 页号**（`in_window_off >> 12`），`chunk.order`
+ *          = 伙伴 order = 覆盖 2^order 个页。对外接口仍收字节偏移，单位
+ *          换算只在本层做。为什么必须改成页号：XArray 的多 index entry
+ *          覆盖 `[key, key + 2^order)` 个**索引**，若键是字节偏移，
+ *          order=3 只覆盖 8 字节而不是 8 页（H1.5-e 之前的隐性单位错误）。
  *
  * 锁：本层不自带锁；调用方必须持 content_host_t::lock。
  * 遍历：回调参数是 chunk&；返回 bool，false = 提前停止。
@@ -23,30 +28,36 @@
 #include "lib/xarray.h"
 #include "ummu/chunk.h"
 
-/* XArray 的 KeyOf：key = chunk 在窗口内的 4K 偏移。 */
+/* XArray 的 KeyOf：key = chunk 在窗口内的 4K 页号。 */
 struct chunk_key {
-    static uint64_t key(const chunk& c) noexcept { return c.in_window_off; }
+    static uint64_t key(const chunk& c) noexcept { return c.in_window_off >> 12; }
 };
 
 struct page_index_t {
-    /* 返回覆盖 off 的 chunk；没有返回 nullptr。 */
-    chunk* find(uint64_t off) { return impl_.find(off); }
+    /* 返回覆盖 off（4K 对齐字节偏移）的 chunk；没有返回 nullptr。 */
+    chunk* find(uint64_t off) { return impl_.find(off >> 12); }
 
-    const chunk* find(uint64_t off) const { return impl_.find(off); }
+    const chunk* find(uint64_t off) const { return impl_.find(off >> 12); }
 
-    /* 把已独立分配的 chunk 挂进树（key = c->in_window_off，order 对齐）。
+    /* 把已独立分配的 chunk 挂进树（key = c->in_window_off >> 12，order 对齐）。
      * 本层**不拥有** entry：只存指针；重复/重叠键或 c==nullptr 返回 false。
-     * 多 order 由调用方保证 c->in_window_off 已按 c->order 对齐；
-     * 当前 chunk 仍为 order=0。 */
+     * 多 order 由调用方保证 c->in_window_off 按 2^order 页对齐。 */
     bool insert(chunk* c)
     {
         if (c == nullptr) return false;
         return impl_.insert(c, c->order);
     }
 
+    /* [off, off + 2^order 页) 内是否已有 entry（含邻块相交）。
+     * 供按需分配选 order 用：调用方在分配物理页前先探路。 */
+    bool has_conflict(uint64_t off, unsigned order) const
+    {
+        return impl_.find_conflict(off >> 12, order);
+    }
+
     /* 摘掉覆盖 off 的整块，**返回被摘下的 chunk***（调用方负责回收）。
      * 没有匹配返回 nullptr。 */
-    chunk* erase(uint64_t off) { return impl_.erase(off); }
+    chunk* erase(uint64_t off) { return impl_.erase(off >> 12); }
 
     /* 只清树、不 delete chunk：entry 生命周期归调用方。 */
     void clear() { impl_.clear(); }
@@ -64,7 +75,10 @@ struct page_index_t {
     template <typename Fn>
     void for_each_range(uint64_t start, uint64_t len, Fn fn)
     {
-        impl_.for_each_range(start, len, fn);
+        if (len == 0) return;
+        const uint64_t first = start >> 12;
+        const uint64_t pages = ((len + 0xFFFull) >> 12);
+        impl_.for_each_range(first, pages, fn);
     }
 
 private:

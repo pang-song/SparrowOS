@@ -197,7 +197,7 @@ KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
 
 | `proxy->flags` | 取页机制 |
 |---|---|
-| `UMMU_PROXY_ANON` | 查 `pages` 树；缺页则 FPA exact 分 1 页、`chunk` 插树（`proxy.lock`，irq-save），返回 paddr |
+| `UMMU_PROXY_ANON` | 查 `pages` 树；**命中即原样返回**（get-or-fill，不重复分配）；缺页则 FPA exact 分一页（v0 `order=0`）、`chunk` 插树（`proxy.lock`，irq-save），返回 paddr |
 | `UMMU_PROXY_FILE` + `blob_pbase` | `paddr = blob_pbase + in_window_off`（ELF 镜像背衬，不分配；背衬生命周期归 loader / PCB） |
 | `UMMU_PROXY_FILE` + `source_inode` | `inode_off = in_inode_base + in_window_off`，调 inode / VFS 的 readpage 或换入回调（VFS 落地后实现） |
 
@@ -386,12 +386,19 @@ COW 形态；0.0.x 没有 COW 实现，所以仍杀，但 termination/tag 记 `P
       ummu_fault_kill_current(ctx, k)          // 不返回
 
   // 3. 策略层：prot 是本 interval 的，fetch_page 无权决定
-  map_one_page(ctx->as, ctx->vaddr, paddr,
-               ctx->interval->prot, cache)     // 现有 enable_low_half_vm_interval
+  //    映射粒度跟随 chunk.order（2^order 页）：从 chunk 基址起算，
+  //    与 binding 页范围 / interval vend 求交；按 2 MiB PD 边界分段调用
+  //    enable_low_half_vm_interval（pte_4kb 单次 ≤512 项、不跨 PD）。
+  //    块内其余页一并预取，后续 #PF 次数相应下降。
+  map_chunk(ctx->as, chunk, ctx->interval->prot)  // 现有 enable_low_half_vm_interval
 
   // 4. 唯一出口
   ummu_fault_resume_user(ctx)                  // 不返回
 ```
+
+> 撤映射侧（munmap / teardown）按同样的 PD 分段循环 `disable_low_half_vm_interval`；
+> 4K 清理路径对「未映射页 / 缺失上级页」按 no-op 处理（与 `protect_low_half_range`
+> 同口径），这样多页 chunk 内被部分 munmap 留下的洞不会让收尸报错。
 
 > `cache` 对 anon 是冗余的：`interval->prot.cache_strategy` 在 mmap 时已是 WB，
 > 映射直接用 interval 的 pgaccess；`fetch_page` 的 `out_cache` 只对 blob/inode 有意义。

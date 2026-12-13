@@ -14,8 +14,13 @@
  *   · 只在「命中绑定」的那一页上按需补页；不整窗预取。
  *   · fault 只产 chunk，不装 PTE；PTE 的 cache 属性最终由 interval->prot
  *     决定 —— 映射时用 ctx->interval->prot。
- *   · 不碰 uctx 的 RIP：单页映射只让故障指令重试，不搬指令流。
- *   · 单页映射：npages=1，不跨 PTE 页边界、不受大页同余约束。
+ *   · 不碰 uctx 的 RIP：映射只让故障指令重试，不搬指令流。
+ *   · fault 是 **get-or-fill + pin**：pages 里已有 RESIDENT chunk 时对真身
+ *     pin_count++ 后返回指针（不拷贝、不重复分配）；本函数在页表写完后必须
+ *     ummu_chunk_put 补 map_count 并解除 pin（成功/失败路径都要）。
+ *   · 映射粒度跟随 chunk->order：2^order 页。从 chunk 基址起算，按 binding
+ *     子窗口裁剪，且不跨 PTE 页（PD 边界），剩余页等下一次缺页再补。
+ *     当前 fault 恒 order=0，等价于原来的单页映射。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "ummu/fault.h"
@@ -85,22 +90,81 @@ int32_t ummu_fault_inject_get()
         (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
 
     /* ── 3. 按需取页：走 host.ops->fault 产出 chunk（H1-b）。
-     * anon 未命中的 4K 页由 fault 内部 FPA exact 分配 + 挂 chunk；
-     * 文件尾私有页的 copy 前缀也已搬进 fault（语义不变）。 */
-    chunk c{};
+     * fault 是 get-or-fill + pin：命中已有 RESIDENT chunk 时直接对真身
+     * pin_count +1 返回指针（不拷贝、不分配）；未命中的 anon 4K 页由 fault
+     * 内部 FPA exact 分配 + 挂 chunk；文件尾私有页的 copy 前缀也已搬进 fault。
+     * 拿到 pin 之后就与 host.lock 无关，可以安全地锁外写页表。 */
+    chunk* c = nullptr;
     KURD_t k = b->host->ops->fault(b->host, off, &c);
     if (error_kurd(k)) {
         ummu_fault_kill_current(ctx, k);
     }
 
-    /* ── 4. 只补这一页：cache 属性取 interval->prot（不是 fetch 的 cache）── */
-    vm_interval mi{};
-    mi.vpn    = ctx->vaddr >> 12;
-    mi.ppn    = c.real_address >> 12;
-    mi.npages = 1;
-    mi.access = ctx->interval->prot;
+    /* ── 4. 映射粒度跟随 chunk->order ──
+     * 从 chunk 基址起算（不能从故障页起算：order>0 时故障页可能是块中段）。
+     *
+     * 裁剪按**页粒度**，不能按 binding 的字节端点：PT_LOAD 末段 / 小 BSS 的
+     * binding.bytes 常常不足一页（例如 0x18），按字节交集会算出 npages=0。
+     * 上界取三个东西的最小值：
+     *   · chunk 覆盖 [coff, coff+2^(12+order))；
+     *   · binding 的结束页（字节端点向上取整到 4K）；
+     *   · interval 的 vend（VMA 页边界，不能映出本 VMA）。
+     * 下界取 chunk 基址与 binding 起点页的较大者。 */
+    /* 防御：order 由分配器给出，超出页表最大粒度就视为坏 chunk（避免移位 UB）。 */
+    if (c->order > 18) {
+        ummu_chunk_put(b->host, c, 0);
+        ummu_fault_kill_current(ctx, fault_efault_kurd());
+    }
+    const uint64_t cbytes = 1ull << (12 + c->order);
+    const uint64_t coff   = off & ~(cbytes - 1);
+    const uint64_t cphys  = c->real_address & ~(cbytes - 1);
 
-    KURD_t mk = ctx->as->enable_low_half_vm_interval(mi);
+    /* binding 的 host 起点必须页对齐（ummu_bind 已校验），这里按页取整计算。 */
+    const uint64_t b_lo = b->host_off;
+    const uint64_t b_hi = (b->host_off + b->bytes + 0xFFFull) & ~0xFFFull;
+
+    uint64_t lo = coff > b_lo ? coff : b_lo;
+    uint64_t hi = coff + cbytes;
+    if (hi > b_hi) hi = b_hi;
+
+    uint64_t cvirt = b->vbase + (lo - b->host_off);
+    if (hi > lo && cvirt + (hi - lo) > ctx->interval->vend) {
+        hi = lo + (ctx->interval->vend - cvirt);
+    }
+    if (hi <= lo) {
+        /* 不该发生：故障页本身就在 binding 内。按内核 bug 处理，别静默恢复。 */
+        ummu_chunk_put(b->host, c, 0);
+        ummu_fault_kill_current(ctx, fault_efault_kurd());
+    }
+    uint64_t ppn = (cphys + (lo - coff)) >> 12;
+
+    /* 整块按 PD 边界分段映完：pte_4kb 单次最多 512 项且不得跨 2 MiB PD。
+     * 分段后故障页一定落在其中（lo <= off < hi），块内其余页顺带预取；
+     * 也避免「从 chunk 基址起只映到边界」导致下一轮重复同一段、漏掉故障页。 */
+    vm_map_stats_t st{};
+    KURD_t mk{};
+    for (uint64_t done = 0; done < hi - lo; ) {
+        const uint64_t cur_virt = cvirt + done;
+        uint64_t seg_pages = (hi - lo - done) >> 12;
+        const uint64_t pd_left = 512 - ((cur_virt >> 12) & 511);
+        if (seg_pages > pd_left) seg_pages = pd_left;
+
+        vm_interval mi{};
+        mi.vpn    = cur_virt >> 12;
+        mi.ppn    = ppn + (done >> 12);
+        mi.npages = seg_pages;
+        mi.access = ctx->interval->prot;
+
+        /* 每次 enable 自己清空 stats，这里手工累加「值变化」的 PTE 数。 */
+        vm_map_stats_t one{};
+        mk = ctx->as->enable_low_half_vm_interval(mi, &one);
+        st.pte_new += one.pte_new;
+        if (error_kurd(mk)) break;
+        done += seg_pages << 12;
+    }
+
+    /* ── 5. 记账 + 解除 pin（无论成功失败：失败也可能已写入部分 PTE）── */
+    ummu_chunk_put(b->host, c, st.pte_new);
     if (error_kurd(mk)) {
         ummu_fault_kill_current(ctx, mk);
     }

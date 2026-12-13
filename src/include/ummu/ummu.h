@@ -92,8 +92,26 @@
  * ════════════════════════════════════════════════════════════════════════ */
 KURD_t ummu_init(KURD_t& kurd);
 
+/* H1-e（2026-12-13）：content_tree 存活链**提前分桶**。
+ *
+ * 桶数组与每桶锁在 kernel_start 单线程 `new[]` 分配（.bss 只存发布指针 /
+ * 分片数 / 掩码 / PRNG 状态）；shards 缺省 64，1..4096，按 2 的幂向上取整。
+ * 幂等：已建立时直接成功，不重建、不换桶数。消费方（kernel_start）从
+ * boot.cfg `ummu.tree.shards` 取旋钮值并给默认 64。
+ * 未调用本函数时，首次宿主创建会按缺省 64 分片补建桶数组（boot 兜底）。 */
+KURD_t ummu_tree_registry_init(uint32_t shards, KURD_t& kurd);
+
 /* H1-b：全局 content_tree 存活链注册表的 live 计数（自检 / 将来 kswapd 遍历入口）。 */
 uint32_t ummu_tree_registry_count();
+
+/* H1-e：当前实际分片数（未初始化时为 0）。用于启动日志 / 自检核对取整结果。 */
+uint32_t ummu_tree_registry_shards();
+
+/* ── 测试钩子：anon #PF 预取 order 上限 ──
+ * 默认 3（32 KiB：一次 #PF 补 8 页）；0 = 退回逐页分配。
+ * 只由 kshell `ummu_order_max` 设置，用于 A/B 对照 #PF 次数。 */
+void    ummu_anon_max_order_set(uint8_t order);
+uint8_t ummu_anon_max_order_get();
 
 ummu_interval_t* ummu_interval_create(uint64_t vbase, uint64_t npages,
                                       pgaccess prot, KURD_t& kurd);
@@ -115,9 +133,19 @@ content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
 content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd);
 KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd);
 
+/* ── H1.5-e：fault 的 pin 配对释放 ──
+ *
+ * host.ops->fault 成功时返回**已 pin** 的 chunk*（page 索引里的真身，不是
+ * 值拷贝），调用方在页表写完之后调本函数：
+ *   · map_count += pte_new（pte_new 取 AddressSpace 的「新旧值不同」口径）；
+ *   · pin_count--（钉住解除，chunk 自此可被未来的换出/回收路径处理）。
+ * 必须在 PTE 写入之后调用；失败路径（enable 返回错误）同样要调，因为
+ * enable 可能已经写入了部分页表，pte_new 就是那部分实际新增。 */
+void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new);
+
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) ⊆ [0, host->window_size)。
- * 调用方持 process_vm_table 写锁。成功时对 host->proxy 增一个「绑定引用」（池锁）。 */
+ * 调用方持 process_vm_table 写锁。成功时对 host->refcount 增一个「绑定引用」。 */
 KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
                  uint64_t vbase, uint64_t bytes, uint64_t host_off,
                  KURD_t& kurd);

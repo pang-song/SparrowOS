@@ -188,6 +188,20 @@ namespace MEMMODULE_LOCATIONS{
  * 若使用此类请自行实现虚拟地址空间的管理
  * 最多提供一个打印实际映射表的接口
  */
+/* ── enable 侧实际写入统计（可选出参；nullptr = 不统计）──
+ *
+ * 口径：**新写值与旧值不同才计 1**，所以重复映射同一页不会重复计数。
+ * 目的是给 #PF 补页路径一个「本次到底新增了多少页」的权威数字——
+ * 缺页可能在同一 chunk 上二次进入（PD 边界裁剪后剩余页），从 chunk 基址
+ * 重新映射时会重复写已存在的 PTE，只有本统计能区分。
+ *
+ * 当前只统计 4 KiB PTE（2026-12-12 设计方裁定：暂不引入 2 MiB / 1 GiB
+ * 大页路径，因此 entry 数与覆盖页数 1:1）。等到大页进入用户映射，
+ * 这里必须补 per-level 计数或改成「新增覆盖字节数」，否则 map_count 会漏账。 */
+struct vm_map_stats_t {
+    uint64_t pte_new = 0;   /* 值发生变化的 4 KiB PTE 条目数（= 新增覆盖的 4K 页数） */
+};
+
 class AddressSpace//到时候进程管理器可以用这个类创建，但是内核空间还是受内核空间管理器管理
 {   
     private:
@@ -213,7 +227,8 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     KURD_t   default_fatal();
     public:
     AddressSpace();
-    KURD_t enable_low_half_vm_interval(vm_interval interval);
+    KURD_t enable_low_half_vm_interval(vm_interval interval,
+                                       vm_map_stats_t* stats = nullptr);
     KURD_t disable_low_half_vm_interval(vm_interval interval);
 
     /* 按范围改写「已存在」的 4KB PTE 的 access / cache 位，保留 ppn。

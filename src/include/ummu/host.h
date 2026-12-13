@@ -65,45 +65,79 @@ using ummu_rmap_list_t    = Ktemplats::ListIntrusive<binding_t, binding_rmap_hoo
 /* ── content host（H1-b：从 proxy 里抽出的背衬/共享/反查层）──
  *
  * ops 是函数指针表（非虚函数，禁 RTTI）。H1 只实现 fault，其余空桩。
- * fault 只产出/取回覆盖 off 的 chunk；装 PTE / map_count++ / rmap 登记
- * 仍归 UMMU / #PF（content_tree_draft.md C11）。
+ *
+ * fault 语义（2026-12-12 起）：**get-or-fill + pin**。
+ *   · 成功时 `*out` 指向页索引里的 chunk 记录，并已对 chunk->pin_count +1；
+ *   · 调用方在 PTE 写好、把实际新增页数记进 map_count 之后，必须调
+ *     ummu_chunk_put(host, c, pte_new) 释放 pin（同时补 map_count）。
+ *   · pin 的目标是「映射窗口内不许换出/回收」，所以调用方可以**不持
+ *     host.lock** 去写页表（避免 host.lock → AddressSpace::lock 的新锁序）。
+ *   · 装 PTE / map_count 记账仍归 UMMU / #PF（content_tree_draft.md C11）。
  */
 struct content_host_ops {
-    KURD_t (*fault)(content_host_t* h, uint64_t off, chunk* out);
+    KURD_t (*fault)(content_host_t* h, uint64_t off, chunk** out);
     KURD_t (*evict)(content_host_t* h, chunk* c);
     KURD_t (*sync)(content_host_t* h, chunk* c);
     KURD_t (*truncate)(content_host_t* h, uint64_t start, uint64_t len);
 };
 
 struct content_host_t {
-    content_tree*          tree = nullptr;   /* 非拥有反指；指向所属 proxy 内嵌的 tree */
-    /* 非拥有反指：ops->fault 从 host 反推具体 host 类型。
-     * 不用 offsetof —— 容器内部布局不作为契约，保持显式反指。 */
-    pure_mem_t*    proxy = nullptr;
+    /* 不持有 content_tree 指针：树由**具体宿主自己内联**并由宿主自己管理
+     * 生命周期（v0：pure_mem_t::tree）。base 只保留所有宿主共用的映射 /
+     * 引用计数面；非页背衬 host 没有树（BAR/GOP 之类，§5 C8）。 */
     uint64_t               window_size = 0;
     ummu_rmap_list_t      rmap;
     uint64_t               refcount = 0;
     uint8_t                klass = 0;
     const content_host_ops* ops = nullptr;
-    spinlock_cpp_t         lock;             /* H1 单锁：保护 tree->pages + rmap + window_size */
+    spinlock_cpp_t         lock;             /* H1 单锁：保护宿主内联树的 pages + rmap + window_size */
 };
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 宿主类型纪律（2026-12-12 设计方整改）
+ *
+ * content_host_t 是**宿主对象的基类**（头子对象），不是宿主持有的字段：
+ * 具体宿主（pure_mem_t / private_file_t / Inode …）必须把 content_host_t
+ * 放在**偏移 0**，因此 ops 回调拿到 content_host_t* 后可以第一步就
+ * reinterpret_cast 回具体类型，不需要再存一个 `pure_mem_t* proxy` 反指。
+ *
+ * 反例（已删除）：content_host_t 里放 `pure_mem_t* proxy`——宿主是谁由字段
+ * 冗余记录，多一份可失效的指针，且 Inode 之类别的宿主也得往同一字段塞自己
+ * 的类型，类型语义被压成一个指针。
+ *
+ * 同理（2026-12-13 设计方拍板）：content_host_t **不存 `content_tree*`**。
+ * 树是宿主自己的成员（v0：pure_mem_t::tree），由宿主决定分配/内联时机与
+ * 挂摘分桶链表的时序；base 只保留所有宿主共用的映射/引用计数面。
+ * ════════════════════════════════════════════════════════════════════════ */
 
 /* ── 映射对象 ── */
 enum ummu_proxy_flag_t : uint64_t {
     UMMU_PROXY_ANON   = 1ull << 0,   /* 匿名内存（无 inode） */
-    UMMU_PROXY_FILE   = 1ull << 1,   /* 文件背衬（source_inode 有效） */
+    UMMU_PROXY_FILE   = 1ull << 1,   /* 文件背衬（blob_pbase 有效） */
     UMMU_PROXY_SHARED = 1ull << 2,   /* MAP_SHARED：多绑定共享同一 paddr */
 };
 
 struct pure_mem_t {
+    /* ⚠️ 必须是首成员（偏移 0）：ops 回调通过 host_as_pure_mem() 从
+     * content_host_t* reinterpret_cast 回本类型。改布局会静默读错字段。 */
+    content_host_t host;
+
+    /* 宿主自己拥有的页元数据树（基类不再存 tree 指针）。
+     * 它随 pure_mem_t 一起构造 / 析构；挂入全局分桶存活链的时机由
+     * ummu_host_*_create 在字段全部填好之后显式 publish（见 ummu.cpp
+     * host_publish），不是一分配就可见。 */
+    content_tree tree;
+
     uint64_t flags = 0;            /* ummu_proxy_flag_t */
-    Inode_t* source_inode = nullptr;   /* 匿名 = nullptr */
-    uint64_t in_inode_base = 0;    /* 文件窗口在 inode 内的字节偏移 */
 
     /* 文件/镜像 proxy 的物理背衬基址（FPA exact，PCB.image_pbase 同源）。
      * 0 = 纯匿名 / 无外部背衬；本结构**不拥有**它——销毁 proxy 时不得释放，
      * 背衬生命周期归创建方（loader / process PCB）。
-     * 访问方式：(void*)PHYACC_VA(blob_pbase)，不经 AddressSpace::vaddr_to_paddr。 */
+     * 访问方式：(void*)PHYACC_VA(blob_pbase)，不经 AddressSpace::vaddr_to_paddr。
+     *
+     * TODO(private_file_t)：纯匿名宿主按 content_tree_draft 不应有文件背衬 /
+     * copy 语义；这两组字段与 file 分支最终要迁到 private_file_t（或独立
+     * image host）。当前 image/seed 装载仍复用 pure_mem_t，属过渡态。 */
     phyaddr_t blob_pbase = 0;
 
     /* 可选：本 proxy 窗口开头的 copy_bytes 字节不是零，而是从 copy_pbase 拷来。
@@ -112,18 +146,22 @@ struct pure_mem_t {
     phyaddr_t copy_pbase = 0;
     uint64_t  copy_bytes = 0;
 
-    /* 页元数据容器（H1-a 从 proxy 抽出）；H1.5-c1 起 page_index 只存 chunk*，
-     * chunk 独立分配，**不归树所有**。H1.5-c2 起 chunk 回收统一走
-     * ummu.cpp 的 retire_chunk（疑似 anon 物理页 free + delete 记录）；
-     * 摘链（erase/clear）后由调用方 retire，proxy 回收前必须显式 clear()，
-     * 否则树节点泄漏。H1.5-d 起树节点释放统一走 XArray::retire_node。
-     * tree.pages 节点在 host.lock 临界区内 new/delete（§3.4.1 受控例外）。 */
-    content_tree  tree;
-    /* H1-b：窗口 / rmap / refcount / klass / ops / lock 全部收进内嵌 host。
-     * host.tree 在创建（host_alloc_raw）时指向本对象的 tree（恒非空）。 */
-    content_host_t host;
-
     pure_mem_t() = default;
     pure_mem_t(const pure_mem_t&) = delete;
     pure_mem_t& operator=(const pure_mem_t&) = delete;
 };
+
+/* 宿主基类 → pure_mem_t 的唯一合法回投。调用前必须保证 h 指向的确实是
+ * pure_mem_t（当前 v0 所有 host 都是；Inode / private_file_t 落地后按
+ * content_host_t::klass 分派到各自的 cast）。 */
+static_assert(offsetof(pure_mem_t, host) == 0,
+              "content_host_t 必须是宿主的首成员（偏移 0）");
+
+inline pure_mem_t* host_as_pure_mem(content_host_t* h) noexcept
+{
+    return reinterpret_cast<pure_mem_t*>(h);
+}
+inline const pure_mem_t* host_as_pure_mem(const content_host_t* h) noexcept
+{
+    return reinterpret_cast<const pure_mem_t*>(h);
+}

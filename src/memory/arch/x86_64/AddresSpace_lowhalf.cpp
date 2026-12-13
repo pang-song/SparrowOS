@@ -53,6 +53,10 @@ struct lowhalf_enable_ctx {
     cache_table_idx_struct_t cache;
     phyaddr_t pml4_base;
     bool kernel_space;
+    /* 可选出参：统计本次「值发生变化」的 4K PTE。nullptr = 不统计。
+     * 直接写进调用方的结构体，所以中途失败也保留已写部分——
+     * 部分映射确实改了页表，调用方必须据此记账。 */
+    vm_map_stats_t* stats = nullptr;
 
     phyaddr_t get_sub_tb(PageTableEntryUnion& entry, PageTableEntryType level)
     {
@@ -157,7 +161,12 @@ struct lowhalf_enable_ctx {
             pte_entry.pte.EXECUTE_DENY = !access.is_executable;
             pte_entry.pte.global = access.is_global;
 
+            const uint64_t old_raw = pte_arr[pte_index + i].raw;
             pte_arr[pte_index + i].raw = pte_entry.raw;
+            /* 实际新增口径：新旧值不同才计 1（重复映射同一页不计）。 */
+            if (stats != nullptr && old_raw != pte_entry.raw) {
+                ++stats->pte_new;
+            }
         }
         return 0;
     }
@@ -319,18 +328,24 @@ struct lowhalf_clear_ctx {
         uint64_t pml4_addr = pml4_base + pml4_offset;
         uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
+        if (!(pml4_raw & PageTableEntry::P_MASK)) {
+            /* 顶层不存在：整个地址空间该槽位没有映射。 */
+            return SUCCESS;
+        }
 
         phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
         uint64_t pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
         if (!(pdpte_raw & PageTableEntry::P_MASK)) {
-            return TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE;
+            /* 整段未映射：zap 是 no-op（与 protect_low_half_range 同口径）。 */
+            return SUCCESS;
         } else {
             if (pdpte_raw & PDPTE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
         }
         phyaddr_t pde_base = align_down(pdpte_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
         uint64_t pde_raw = PHYACC_READU64(pde_base + pde_index * sizeof(PageTableEntryUnion));
         if (!(pde_raw & PageTableEntry::P_MASK)) {
-            return TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE;
+            /* 该 2 MiB PD 项不存在：本段没有 4K 映射可清。 */
+            return SUCCESS;
         } else {
             if (pde_raw & PDE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
         }
@@ -339,7 +354,10 @@ struct lowhalf_clear_ctx {
         for (uint16_t i = pte_index; i < pte_index + count; i++) {
             uint64_t raw = pte_arr[i].raw;
             if (!(raw & PageTableEntry::P_MASK)) {
-                return TRY_TO_CLEAR_UNPRESENT_PAGE;
+                /* 已不在（部分 munmap / 从未映射）：跳过，不当作错误。
+                 * 多页 chunk 的「块内某页先被 munmap」会留下空洞，teardown
+                 * 仍按整块清 PTE，必须容忍这种洞。 */
+                continue;
             }
             phyaddr_t pte_phyaddr = align_down(raw, _4KB_SIZE) & PHYS_ADDR_MASK;
             if (pte_phyaddr != phybase + (i - pte_index) * _4KB_SIZE)
@@ -523,8 +541,10 @@ uint64_t min_u64(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 }  // namespace
 
-KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
+KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
+                                                 vm_map_stats_t* stats)
 {
+    if (stats != nullptr) *stats = vm_map_stats_t{};
     KURD_t success = default_success();
     KURD_t fail = default_fail();
     KURD_t fatal = default_fatal();
@@ -555,6 +575,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval)
     ctx.cache = cache_strategy_to_idx(interval.access.cache_strategy);
     ctx.pml4_base = pml4_phybase;
     ctx.kernel_space = (this == gKernelSpace);
+    ctx.stats = stats;
 
     seg_to_pages_info_pakage_t package = interval.to_pages_info();
     uint16_t contain = 0;

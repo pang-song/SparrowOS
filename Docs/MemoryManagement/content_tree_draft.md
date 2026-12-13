@@ -135,8 +135,10 @@ enum content_class_t : uint8_t {
 // 命名 = content_host_ops（**不沿用 vm_object_ops**，见 §1.1）。
 struct content_host_ops {
     // 产出/取回 off 所在的 chunk：必要时从背衬读入并填 chunk。
-    // **只负责 chunk**——装 PTE、map_count++、登记 rmap 是 MMU/#PF 的事（§5 C11）。
-    KURD_t (*fault)(content_host_t* h, uint64_t off, chunk* out);
+    // **只负责 chunk**——装 PTE、map_count、登记 rmap 是 MMU/#PF 的事（§5 C11）。
+    // 2026-12-12 起返回**页索引里的真身指针并 pin_count+1**（get-or-fill + pin），
+    // 调用方写完 PTE 后必须 ummu_chunk_put(host, c, pte_new) 补 map_count 并解 pin。
+    KURD_t (*fault)(content_host_t* h, uint64_t off, chunk** out);
     // 回收：anon→换出到 swap；file clean→直接丢；脏页交 sync。返回是否已处理。
     KURD_t (*evict)(content_host_t* h, chunk* c);
     // 写回：file 脏页落盘（RavenFS）；tmpfs 无 writeback（走 evict→swap）。
@@ -151,6 +153,9 @@ struct content_tree {
     uint8_t         klass    = CONTENT_ANON;
     uint8_t         _pad[7];
     content_host_t* host = nullptr;   // 非拥有反指：kswapd 据此取 ops（§5 C3）
+    // 存活链分桶（§4）：reg_next 是桶内侵入指针，reg_bucket 删除时定位桶。
+    content_tree*   reg_next = nullptr;
+    uint32_t        reg_bucket = 0;
     // 页索引：object_offset → chunk，**藏在 page_index 接口后面**（§3.1）。
     // H1 阶段 = RBTree；H1.5 已换 Ktemplats::XArray，host / kswapd 只依赖接口。
     page_index_t    pages;
@@ -159,19 +164,40 @@ struct content_tree {
 };
 
 // host 基类：Inode 为主，pure_mem_t / private_file_t 等其它背衬也内嵌它（或继承它）。
-// **持有**自己的 content_tree；非页背衬 host 的 tree == nullptr（§5 C8）。
+// **base 不持有 content_tree**；树由具体宿主自己内联（v0: pure_mem_t::tree），
+// 非页背衬 host 没有树（§5 C8）。
 struct content_host_t {
-    content_tree*          tree = nullptr;   // 拥有；host 唯一持有；可为 null（BAR/GOP）
     uint64_t               window_size = 0;
     proxy_rmap_list_t      rmap;             // 反查：谁映射了我（侵入链，by_proxy hooks；不是 by_vma）
     uint64_t               refcount = 0;     // binding 持有数
     uint8_t                klass = CONTENT_ANON;
     const content_host_ops* ops = nullptr;
-    spinlock_cpp_t         lock;             // 保护 tree 引用 / rmap / window_size
+    spinlock_cpp_t         lock;             // 保护宿主内联树的 pages / rmap / window_size
 };
 ```
 
 - `chunk` 是页记录（旧 `in_window_chunk` / `page_node` 统一改名）。**class 不进 chunk**。
+- **多 order 已落地（2026-12-12）**：anon 缺页默认 order=3（32 KiB），按窗口/邻块/
+  FPA 连续页三类约束逐级降级；页索引键单位改为 4 KiB 页号，`chunk.order` 即覆盖
+  页数的对数。A/B 验收见 `anon_prefetch_order_ab_draft.md`。
+- **宿主布局纪律（2026-12-12 整改）**：`content_host_t` 是宿主对象的**头子对象**，
+  必须位于具体宿主（`pure_mem_t` / `private_file_t` / `Inode`）的**偏移 0**；
+  `content_host_t` 里**不得**再放 `pure_mem_t* proxy` 之类的具体类型反指。ops 回调
+  拿到 `content_host_t*` 后第一步就按 class 回投具体类型：
+  `pure_mem_t* p = host_as_pure_mem(h);`（实现见 `ummu/host.h`，配
+  `static_assert(offsetof(pure_mem_t, host) == 0)`）。理由：宿主身份由对象布局
+  唯一决定，多存一个反指既冗余又可能失效，而且其它宿主类型无法共用同一字段。
+- **树归宿主（2026-12-13 拍板）**：`content_host_t` **不存 `content_tree*`**。
+  树是具体宿主自己的成员：v0 的 `pure_mem_t` 内联 `content_tree tree`，随宿主
+  构造/析构；非页背衬 host 没有树（C8）。挂分桶存活链的时序由宿主创建路径显式
+  决定——`host_alloc_raw` 只接 `tree.host` 反指，`ummu_host_*_create` 把
+  flags / window_size / ops 填完后的最后一跳才 `host_publish` 挂链，避免 kswapd
+  看到半初始化宿主。释放顺序：清空 `pages` → 摘链（`tree_registry_remove`）→
+  `delete` 宿主（内联树随之析构）。kswapd 逐桶遍历，经 `tree->host` 反查宿主，
+  不依赖宿主对象布局。
+- **pure_mem_t 是纯匿名宿主**：不含 `source_inode` / `in_inode_base`；文件/inode 背衬
+  属 `private_file_t` / `Inode`。当前 image/seed 装载仍复用 `pure_mem_t` 的
+  `blob_pbase` / `copy_*` 字段，属过渡态，待 `private_file_t` 落地后迁走。
 - host 是「背衬对象」的总称，**以 `Inode` 为主，不排除其它类型**。各类型内嵌 `content_host_t`
   再加自己的业务字段：
   - **`Inode`（主）**：文件页缓存。磁盘 inode 号、RavenFS 256B packed inode / tmpfs 内存 inode、
@@ -235,6 +261,11 @@ H1.5 的准入（达不到就不合入，或回退）：
 - **将来 uelf 匿名内存**：默认按 **`order=3`（32 KiB）** 粒度分配，并**自适应下降**——
   尾部不足一整块、邻接已加载 chunk 更细、或周边粒度更小时，自动降 order（最小 0），
   避免碎片与尾浪费。
+  - **首版已落地（2026-12-12）**：`pure_mem_fault` 的 anon 慢路径按 order 3→0 试探；
+    降级判据三类：窗口右界不足、页索引里 `[base, base+2^order 页)` 与已有 chunk
+    相交（相邻 chunk 禁止交集）、FPA exact 拿不到 2^order 连续页。
+    `chunk.order` 同时参与页索引：键单位 = 4 KiB 页号，entry 覆盖 2^order 页。
+    A/B 方法与实测见 `anon_prefetch_order_ab_draft.md`。
 - 为什么保留 `order`：**页大小固定是 Linux 的刻板印象**；SparrowOS 想让分配粒度随
   「尾部余量 / 周边已加载粒度」弹性自适应，chunk 是承载这一弹性的记录。
 - **map_count = 覆盖该 chunk 范围内所有 PTE 的总数**（按页累计）：某页装上一个 PTE 就 +1，
@@ -251,13 +282,26 @@ H1.5 的准入（达不到就不合入，或回退）：
 ## 4. 分配与遍历（走 kemalloc）
 
 - **内存来源 = kemalloc**（`src/include/memory/kemalloc/kemalloc.h`）：
-  - `content_tree` 描述符、`chunk` 都是小对象 → **size-class slab**（`alloc`）；
+  - `chunk` 是小对象 → **size-class slab**（`alloc`）；`content_tree` 是宿主
+    内联成员，不单独分配（2026-12-13）；
   - 大块（未来多页 chunk 的成组元数据等）→ **页粒度 extent**；
   - 按需增长，**没有定容池、也没有「池耗尽」这个独立问题**：kemalloc 返回
     `status::out_of_memory`，内核 shim 映射成 KURD。
   这正是当初移植 kemalloc（jemalloc 剪枝）要解决的「大租户 chunk」需求。
-- **注册表而非定容数组**：`content_tree` 进一条**全局侵入式存活链**（由注册表锁保护），
-  供 kswapd「遍历所有活树」。描述符地址不稳定也没关系——kswapd 只走链，不按下标。
+- **提前分桶的注册表**（2026-12-13，设计方拍板）：宿主**内联**的 `content_tree`
+  进入**全局侵入式存活链**，链头是桶数组；分片数由 boot.cfg `ummu.tree.shards`
+  决定（缺省 64，1..4096，按 2 的幂向上取整）。桶数组 + 每桶锁在 `kernel_start`
+  单线程 `new[]` 分配，`.bss` 只存发布指针 / 分片数 / 掩码 / PRNG 状态。插入时
+  随机选桶，`try_lock` 失败就退让到相邻桶（有限次后退回阻塞锁）；删除按
+  `content_tree::reg_bucket` 精确定位。树地址不稳定也没关系——kswapd 只走链，
+  不按下标。
+
+  > 为什么**提前**分桶而不是动态扩容（对齐 Linux inode / dentry hash 的做法）：
+  > 分片数在 boot 一次定死，用户态路径不再承担注册表内存分配；每桶独立锁把
+  > 插入/摘除的争用摊开，kswapd 也能逐桶取快照而不是拿一把全局锁扫全表。
+  > 反证边界：活树极少（单进程 0.0.x）时多出来的只是空链，代价可忽略；
+  > 若将来实测「桶锁退让率过高」，先调 `ummu.tree.shards`，再考虑换 RCU。
+  > **树本身不再单独分配**：它是宿主的成员，registry 只负责把内联树挂/摘链。
 - **chunk 与描述符分开分配**：chunk 是重度项（每 resident 块一个），独立走 kemalloc slab；
   不塞进任何定容数组。
 - **分配不得在 content_tree 锁内做**（沿用宪法「禁止 IF=0 进堆」）：先在锁外
@@ -310,7 +354,7 @@ H1.5 的准入（达不到就不合入，或回退）：
   `content_host_t* host`，`proxy_off` → `host_off`；两条侵入链不变：
   - `by_vma`：挂在 interval 的 `bindings`（按 vbase 升序）；
   - `by_host`：挂在 host 的 `rmap`（反查）。
-- `find_binding(vaddr)`：找 binding → `host + host_off` → `host->tree->pages.find(host_off)` 查 chunk。
+- `find_binding(vaddr)`：找 binding → `host + host_off` → 宿主内联树的 `pages.find(host_off)` 查 chunk。
   `window_size` 校验改读 `host->window_size`。
 - **refcount**：`ummu_bind` 增 host 引用、`unbind` 减；host 归零释放 tree，tree 清空后还池。
   非页背衬 host（C8）归零只需清 rmap。
@@ -395,6 +439,9 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 ```
 
 - 选候选**不按物理地址线性扫**（那是 `struct page` 的做法），按每树候选链 + host ops 分派。
+- 存活链已分桶（§4）：遍历 = 逐桶扫 `head`，每桶只持本桶锁取快照（或以后换
+  RCU），**不把全部桶锁一起拿**；桶数固定，遍历预算仍按「每树游标 + 全局每轮
+  上限 + 让出」三件套（对象化草案 R1/R9）。
 - 水位、预算、单/多 kswapd 沿用对象化草案 §6/§13（E1 单 kswapd）。
 
 ---
@@ -418,7 +465,7 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 1. **搬家（H1，详见 `Docs/MemoryManagement/h1_de_proxy_draft.md`）**：binding 直连 host；
    `pages`/`rmap` 从 proxy 搬到各 host 类型（Inode 为主，pure_mem_t / private_file_t…）；
    删除 `proxy_pool_t`。行为不变，分 H1-a/b/c 三小跳落地。
-2. **池化 + class + 统一遍历**：content_tree 进全局池，host 反指 + ops，kswapd 遍历池。
+2. **池化 + class + 统一遍历**：宿主内联 content_tree 并挂入分桶存活链，host 反指 + ops，kswapd 逐桶遍历。
 3. **uelf 播种 + swap 分派**：`seed_private_file` + `private_file_t`（PRIVATE_FILE），
    swap 按 ops 分派。
 4. **（H1.5）页索引换基数树**：只换 `page_index_t` 内部实现（§3.1），
@@ -479,7 +526,7 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 | 1 | ops 形态 | **函数指针表**（不用虚函数）；命名 **`content_host_ops`**，**不沿用 `vm_object_ops`** |
 | 2 | host 抽象 | `content_host_t` **内嵌**进 `Inode` / `pure_mem_t` / `private_file_t`（不继承） |
 | 3 | 命名 | 背衬持有者概念族 = **host**；页记录 = **chunk**；不再用裸词 owner / `in_window_chunk` / `page_node` |
-| 4 | 分配器 | content_tree 描述符与 chunk 都走 **kemalloc**（size-class slab / extent，按需增长）；不再讨论「每树 slab vs 全局池」，也没有定容池耗尽问题 |
+| 4 | 分配器 | `chunk` 走 **kemalloc**（size-class slab / extent，按需增长）；`content_tree` 是**宿主内联成员**，不单独分配；不再讨论「每树 slab vs 全局池」，也没有定容池耗尽问题 |
 | 5 | 耗尽语义 | kemalloc 返回 `status::out_of_memory` → 内核 shim 映射 KURD；缺页分配失败 → `-ENOMEM` |
 | 6 | 多页 chunk 计数 | `map_count` = 覆盖 chunk 的 PTE 总数（按页累计，共享下无上限）；`pin_count` 按 chunk 计；v1 chunk 不拆分、truncate 按整块 |
 | 7 | 页索引切换时机 | **提前到 H1.5**（`h1_5_xarray_draft.md`）；原「vfs 0.2.2 稳定后」作废。**H1.5 已落地（a..d，2026-12-12）。** |
@@ -487,6 +534,8 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 | 9 | 基数树轮子 | `Ktemplats::XArray`，独立 `src/include/lib/xarray.h`，**存非拥有 `T*`** |
 | 10 | 路径压缩 | H1.5 **只做空节点剪枝 / 根收缩**，不做前缀压缩；稀疏窗口实测记录，H2 再评估 lazy expansion |
 | 11 | RCU 预留 | H1.5 **不加任何 RCU 字段**；节点 `shift` 发布后不可变、结构变化单指针发布、释放集中到 `retire_node()` |
+| 12 | 存活链分桶（2026-12-13） | **提前分桶**：boot.cfg `ummu.tree.shards`（缺省 64，1..4096，向上取 2 的幂）；桶数组 + 每桶锁在 `kernel_start` 用 `new[]` 分配，`.bss` 只存发布指针；插入随机选桶 + `try_lock` 失败退让到相邻桶；删除按 `reg_bucket` 定位。 |
+| 13 | 树归宿主（2026-12-13） | `content_host_t` **不存 `content_tree*`**；具体宿主内联树（v0: `pure_mem_t::tree`）。`host_alloc_raw` 只接反指，字段填完后 `host_publish` 才挂分桶链；释放时清 `pages` → 摘链 → `delete` 宿主。 |
 
 ### 14.2 待拍板
 

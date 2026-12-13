@@ -34,6 +34,7 @@
 #include "kernel_boot_functions.h"
 #include "ktime.h"   // tsc_fs_per_cycle / fs_per_ns（AP 唤醒时延观测：TSC→ns 换算）
 #include "log/printk.h"
+#include "ummu/ummu.h"            // ummu_tree_registry_init（存活链提前分桶）
 
 
 #undef __stack_chk_fail
@@ -214,6 +215,24 @@ extern "C" void kernel_start()
     Status = task_pool::Init();
     if (Status) {
         init_printk("task_pool::Init Failed"); return;
+    }
+
+    // ── UMMU content_tree 存活链：提前分桶 ────────────────────────────
+    //   桶数组 + 每桶锁在单线程 BSP 段一次 new[] 分配，.bss 只留发布指针；
+    //   分片数取 boot.cfg `ummu.tree.shards`（缺省 64，1..4096，向上取 2 的幂）。
+    //   放在 AP bring-up / 用户进程之前：此后宿主创建只把内联树挂链。
+    {
+        int tree_shards = 64;
+        (void)knob_int(boot_cfg_view(), "ummu.tree.shards", 1, 4096, &tree_shards);
+        KURD_t reg_kurd = KURD_t();
+        if (error_kurd(ummu_tree_registry_init(
+                static_cast<uint32_t>(tree_shards), reg_kurd))) {
+            init_printk("[FATAL] ummu tree registry init failed kurd=0x%lx",
+                        (unsigned long)kurd_get_raw(reg_kurd));
+            init_fatal::halt(SRC_LOC());
+        }
+        init_printk("ummu tree registry online: shards=%u (requested=%d)",
+                    (unsigned)ummu_tree_registry_shards(), tree_shards);
     }
 
     // 每核调度域（含 per_processor_scheduler sched —— 收归跳 2 已把原每核

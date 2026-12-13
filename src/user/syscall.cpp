@@ -95,12 +95,13 @@ pgaccess prot_to_pgaccess(uint64_t prot)
 uint32_t proxy_read_chunks(content_host_t* host, uint64_t start_idx,
                            uint32_t max_count, chunk* out)
 {
-    if (host == nullptr || host->proxy == nullptr || max_count == 0) return 0;
+    if (host == nullptr || max_count == 0) return 0;
 
     uint32_t n = 0;
     uint64_t idx = 0;
     spinlock_interrupt_about_guard g(host->lock);
-    host->tree->pages.for_each([&](const chunk& c) {
+    /* v0 唯一具体宿主是 pure_mem_t：树由宿主内联，base 不存 tree 指针。 */
+    host_as_pure_mem(host)->tree.pages.for_each([&](const chunk& c) {
         if (idx++ < start_idx) return true;
         out[n++] = c;
         return n < max_count;
@@ -139,8 +140,10 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
 
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
         content_host_t* host = it->host;
-        if (host == nullptr || host->proxy == nullptr) continue;
-        if ((host->proxy->flags & UMMU_PROXY_ANON) == 0) continue;   /* file 背衬不走本路径 */
+        if (host == nullptr) continue;
+        /* v0 只有 pure_mem_t 一种宿主；Inode / private_file_t 落地后按
+         * content_host_t::klass 分派，不再直接回投。 */
+        if ((host_as_pure_mem(host)->flags & UMMU_PROXY_ANON) == 0) continue;   /* file 背衬不走本路径 */
 
         uint64_t done_idx = 0;
         for (;;) {
@@ -153,29 +156,52 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
                     batch[i].real_address == 0) {
                     continue;
                 }
-                const uint64_t off = batch[i].in_window_off;
-                if (off < it->host_off) continue;         /* 属于别的子窗口 */
-                const uint64_t rel = off - it->host_off;
-                if (rel >= it->bytes) continue;
+                /* chunk 覆盖 [off, off + 2^order 页)。按页粒度与 binding 求交
+                 * （binding.bytes 可能是页内尾巴），再与 [from,to) 求交；
+                 * 物理侧从 real_address 同偏移起算。 */
+                const uint64_t cbytes = 4096ull << batch[i].order;
+                const uint64_t cbase  = batch[i].in_window_off;
+                const uint64_t b_hi   = (it->host_off + it->bytes + 0xFFFull) & ~0xFFFull;
+                uint64_t lo = (cbase > it->host_off) ? cbase : it->host_off;
+                uint64_t hi = (cbase + cbytes) < b_hi ? (cbase + cbytes) : b_hi;
+                if (hi <= lo) continue;
 
-                const vaddr_t va = static_cast<vaddr_t>(it->vbase + rel);
-                if (va < from || va >= to) continue;
-
-                vm_interval mi{};
-                mi.vpn    = va >> 12;
-                mi.ppn    = batch[i].real_address >> 12;
-                mi.npages = 1;
-                mi.access = iv->prot;
-
-                KURD_t k{};
-                k = as->disable_low_half_vm_interval(mi);
-                if (error_kurd(k)) {
-                    pr_warn("[usys] unmap: disable PTE failed va=%llx ppn=%llx\n",
-                            (unsigned long long)va,
-                            (unsigned long long)(mi.ppn));
-                    continue;
+                vaddr_t vlo = static_cast<vaddr_t>(it->vbase + (lo - it->host_off));
+                vaddr_t vhi = static_cast<vaddr_t>(it->vbase + (hi - it->host_off));
+                if (vlo < from) {
+                    lo += (from - vlo);
+                    vlo = from;
                 }
-                user_tlb_invlpg(va);
+                if (vhi > to) vhi = to;
+                if (vhi <= vlo) continue;
+
+                uint64_t ppn    = (batch[i].real_address + (lo - cbase)) >> 12;
+                uint64_t npages = (vhi - vlo) >> 12;
+                /* 按 PD 边界分段清（pte_4kb 单次最多 512 项、不得跨 2 MiB PD）。 */
+                while (npages > 0) {
+                    uint64_t seg = npages;
+                    const uint64_t pd_left = 512 - ((vlo >> 12) & 511);
+                    if (seg > pd_left) seg = pd_left;
+
+                    vm_interval mi{};
+                    mi.vpn    = vlo >> 12;
+                    mi.ppn    = ppn;
+                    mi.npages = seg;
+                    mi.access = iv->prot;
+
+                    KURD_t k = as->disable_low_half_vm_interval(mi);
+                    if (error_kurd(k)) {
+                        pr_warn("[usys] unmap: disable PTE failed va=%llx ppn=%llx\n",
+                                (unsigned long long)vlo,
+                                (unsigned long long)ppn);
+                    }
+                    for (uint64_t p = 0; p < seg; ++p) {
+                        user_tlb_invlpg(vlo + p * 4096ull);
+                    }
+                    vlo    += seg << 12;
+                    ppn    += seg;
+                    npages -= seg;
+                }
             }
             done_idx += n;
         }
@@ -483,8 +509,9 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= mend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                if (it->host != nullptr && it->host->proxy != nullptr &&
-                    (it->host->proxy->flags & UMMU_PROXY_FILE) != 0) {
+                /* v0 只有 pure_mem_t 宿主；klass 分派等 Inode 落地后再改。 */
+                if (it->host != nullptr &&
+                    (host_as_pure_mem(it->host)->flags & UMMU_PROXY_FILE) != 0) {
                     pr_warn("[usys] mprotect: file-backed range at 0x%llx -> EINVAL\n",
                             (unsigned long long)cur);
                     return -EINVAL_V;
@@ -631,8 +658,9 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= dend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                if (it->host != nullptr && it->host->proxy != nullptr &&
-                    (it->host->proxy->flags & UMMU_PROXY_FILE) != 0) {
+                /* v0 只有 pure_mem_t 宿主；klass 分派等 Inode 落地后再改。 */
+                if (it->host != nullptr &&
+                    (host_as_pure_mem(it->host)->flags & UMMU_PROXY_FILE) != 0) {
                     pr_warn("[usys] munmap: file-backed range at 0x%llx -> EINVAL\n",
                             (unsigned long long)cur);
                     return -EINVAL_V;

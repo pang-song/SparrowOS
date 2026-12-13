@@ -22,6 +22,7 @@
 #include "memory/AddresSpace.h"
 #include "memory/pgtable_page.h"
 #include "ummu/fault.h"                 // 测试注入：ummu_fault_inject_set
+#include "ummu/ummu.h"                  // 测试钩子：ummu_anon_max_order_set
 
 // ── 辅助 ────────────────────────────────────────────────────────
 
@@ -822,6 +823,27 @@ KURD_t cmd_ummu_inject(const line_t* line, exec_log_slice& out) {
     return KURD_t{};
 }
 
+// ── ummu_order_max —— 测试专用：anon 预取 order 上限（#PF A/B 对照）──
+// 用法：ummu_order_max [0..18]（无参 = 打印当前值）
+//   3 = 偏好 32 KiB（默认）；0 = 退回逐页分配。与 excstat 配合：
+//   reset → uexec 探路程序 → 比较 vec14 user 计数。
+KURD_t cmd_ummu_order_max(const line_t* line, exec_log_slice& out) {
+    if (line == nullptr || line->token_count < 2) {
+        out.print(klog::level::NOTICE, "ummu_order_max: %u (2^order pages/fault)\n",
+                  (unsigned)ummu_anon_max_order_get());
+        return KURD_t{};
+    }
+    uint64_t v = 0;
+    if (!token_to_uint64(line->tokens[1], &v) || v > 18) {
+        out.print(klog::level::ERROR, "ummu_order_max: order must be 0..18\n");
+        return KURD_t{};
+    }
+    ummu_anon_max_order_set((uint8_t)v);
+    out.print(klog::level::NOTICE, "ummu_order_max: set to %llu (%llu pages/fault)\n",
+              (unsigned long long)v, (unsigned long long)(1ull << v));
+    return KURD_t{};
+}
+
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数//   （原先集中在 utils/kshell_commands_regist.cpp 的 g_mem_command_table
 //     搬来此处；风险等级/确认取自原表，保持不变。）
@@ -860,6 +882,8 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_meminfo,     command_risk_level_t::SAFE, false},
     {"ummu_inject", "Test-only: fail lazy #PF fetch on VMA page <n|off>",
         cmd_ummu_inject, command_risk_level_t::WARNING, false},
+    {"ummu_order_max", "Test-only: anon #PF prefetch order cap [0..18]",
+        cmd_ummu_order_max, command_risk_level_t::WARNING, false},
 };
 
 static constexpr size_t MEM_V2_CMD_COUNT =

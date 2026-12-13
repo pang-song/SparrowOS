@@ -78,6 +78,10 @@ cpu.msr_report.bsp = 0
 panic.mvp = 0
 # Intel PT 黑匣子：每处理器环形缓冲 = 128 KiB << value（0..16）
 # pt.ring_shift = 0
+# content_tree 存活链分桶数（boot 一次定死，缺省 64；1..4096，向上取 2 的幂）。
+#   kernel_start 用 new[] 分配「桶头 + 每桶 trylock」数组；插入随机选桶、
+#   try_lock 失败退让到相邻桶。活树多时调大可摊开注册表争用。
+#   ummu.tree.shards = 64
 
 # ── init 世界 ──────────────────────────────────────────────────
 # init 日志落盘总闸：1 = 把 ring_log / dmesg 写进 RavenFS 卷

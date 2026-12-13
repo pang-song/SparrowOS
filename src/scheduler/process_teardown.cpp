@@ -41,8 +41,8 @@ void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
 /* 撤掉一段 interval 对应的所有已驻留页的 PTE。
  *
  * 页的物理记录在 proxy.tree.pages（page_index_t 适配层，H1.5-c1 存 chunk*）里：
- *   · anon proxy：chunk.real_address 是匿名物理页；
- *   · blob proxy：chunk.real_address 指向 PCB.image_pbase 的镜像页（由 loader 填）。
+ *   · anon proxy：chunk.real_address 是匿名块基址（order>0 时覆盖 2^order 页）；
+ *   · blob proxy：chunk.real_address 指向 PCB.image_pbase 的镜像页（fault 时建的 record-only chunk）。
  * 本函数只**只读**遍历（chunk& 由 page_index 交出，不 delete、不改树）。
  * 两者都必须先撤 PTE 才能释放背衬/页表；blob 背衬本身归 PCB，destroy 不碰。
  *
@@ -61,29 +61,45 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
         /* chunk 迭代期间不改树，持 host.lock 只为读取稳定的页记录。
          * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
         spinlock_interrupt_about_guard g(h->lock);
-        h->tree->pages.for_each([&](const chunk& c) {
+        /* v0 唯一具体宿主是 pure_mem_t：树由宿主内联，base 不存 tree 指针。 */
+        host_as_pure_mem(h)->tree.pages.for_each([&](const chunk& c) {
             if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) return true;
 
             /* binding 是 proxy 的子窗口 [host_off, host_off+bytes)；
-             * 只处理落在本窗口内的 chunk，且 VA = vbase + (off - host_off)。
-             * （旧公式把 host_off 加到 vbase 上，host_off 非零的 split
-             * interval 会算错 VPN，导致 disable 失败。见 bind 子窗口 §4.3。） */
-            if (c.in_window_off < node->host_off) return true;
-            const uint64_t rel = c.in_window_off - node->host_off;
-            if (rel >= node->bytes) return true;
+             * chunk 覆盖 [off, off + 2^order 页)。按**页粒度**求交
+             * （binding.bytes 可能是页内尾巴），物理侧从 real_address 同偏移起算。 */
+            const uint64_t cbytes = 4096ull << c.order;
+            const uint64_t b_hi   = (node->host_off + node->bytes + 0xFFFull) & ~0xFFFull;
+            uint64_t lo = (c.in_window_off > node->host_off)
+                              ? c.in_window_off : node->host_off;
+            uint64_t hi = (c.in_window_off + cbytes) < b_hi
+                              ? (c.in_window_off + cbytes) : b_hi;
+            if (hi <= lo) return true;
 
-            vm_interval di{};
-            di.vpn    = (node->vbase + rel) >> 12;
-            di.ppn    = c.real_address >> 12;
-            di.npages = 1;
-            di.access = iv->prot;
+            uint64_t ppn    = (c.real_address + (lo - c.in_window_off)) >> 12;
+            uint64_t npages = (hi - lo) >> 12;
+            vaddr_t  vlo    = static_cast<vaddr_t>(
+                node->vbase + (lo - node->host_off));
+            /* 按 PD 边界分段清（pte_4kb 单次最多 512 项、不得跨 2 MiB PD）。 */
+            while (npages > 0) {
+                uint64_t seg = npages;
+                const uint64_t pd_left = 512 - ((vlo >> 12) & 511);
+                if (seg > pd_left) seg = pd_left;
 
-            KURD_t dk = as->disable_low_half_vm_interval(di);
-            if (error_kurd(dk)) {
-                if (!failed) {
+                vm_interval di{};
+                di.vpn    = vlo >> 12;
+                di.ppn    = ppn;
+                di.npages = seg;
+                di.access = iv->prot;
+
+                KURD_t dk = as->disable_low_half_vm_interval(di);
+                if (error_kurd(dk) && !failed) {
                     first_fail = dk;
                     failed = true;
                 }
+                vlo   += seg << 12;
+                ppn   += seg;
+                npages -= seg;
             }
             return true;
         });
