@@ -37,6 +37,16 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
 /* 0 / -errno（-EISDIR）。缩小释放整页并零化尾页（I9）；扩大只改 i_size。 */
 int tmpfs_truncate(inode_t* ino, uint64_t new_size);
 
+/* M6-1：预分配 / 打洞（§5.2）。
+ *   · mode == 0            → 补齐 [off, off+len) 的缺失页（清零），已有页不动，
+ *                            成功后 i_size = max(i_size, off+len)；
+ *   · FALLOC_FL_KEEP_SIZE  → 同上但不改 i_size；
+ *   · PUNCH_HOLE|KEEP_SIZE → 释放区间内整页、零化首尾页子区间，i_size 不变；
+ *   · 其余 mode / PUNCH 不带 KEEP_SIZE → -EOPNOTSUPP。
+ * len == 0 → -EINVAL；off+len 溢出 → -EFBIG；目录 → -EISDIR。
+ * ENOSPC 在分配任何页之前按「缺失页数 vs max_pages - nr_pages」一次判定。 */
+int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
+
 /* inode 销毁前释放全部 chunk（帧 + 记录 + nr_pages 计费）。 */
 void tmpfs_pages_release_all(inode_t* ino);
 

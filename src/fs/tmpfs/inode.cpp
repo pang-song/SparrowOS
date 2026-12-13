@@ -203,8 +203,8 @@ static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
 }
 
 /* M2-2a 填名字操作五槽；M4-4 补 link；M5-1 补 symlink / readlink；M5-2 补
- * getdents；mknod/fallocate/stat 仍为空（空 = 不支持，VFS 翻 -EOPNOTSUPP），
- * 归 M6；truncate 归 M2-2b。表指针恒非空。 */
+ * getdents；M6-1 补 fallocate；mknod/stat 仍为空（空 = 不支持，VFS 翻
+ * -EOPNOTSUPP），归 M6-3；truncate 归 M2-2b。表指针恒非空。 */
 static const inode_ops g_tmpfs_inode_ops = {
     .lookup    = tmpfs_lookup,
     .create    = tmpfs_create,
@@ -217,7 +217,7 @@ static const inode_ops g_tmpfs_inode_ops = {
     .link      = tmpfs_link,
     .readlink  = tmpfs_readlink,
     .truncate  = tmpfs_truncate,
-    .fallocate = nullptr,
+    .fallocate = tmpfs_fallocate,
     .getdents  = tmpfs_getdents,
     .stat      = nullptr,
 };

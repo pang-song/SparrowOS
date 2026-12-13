@@ -140,6 +140,146 @@ void release_all_ge(inode_t* ino, uint64_t start_off)
     }
 }
 
+/* ── M6-1 fallocate 的区间工具 ─────────────────────────────────────────── */
+
+/* 摘掉 in_window_off ∈ [start_off, end_off) 的 chunk，最多 cap 条。
+ * 与 erase_chunks_ge 同一形状：先收集再 erase（for_each 期间禁止 erase）。
+ * 调用方必须持 host.lock，且必须已持 i_rwsem(write)。 */
+unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
+                         chunk** out, unsigned cap)
+{
+    unsigned n = 0;
+    ino->tree.pages.for_each([&](chunk& c) {
+        if (c.in_window_off < start_off || c.in_window_off >= end_off) return true;
+        out[n++] = &c;
+        return n < cap;
+    });
+
+    for (unsigned i = 0; i < n; ++i) {
+        out[i] = ino->tree.pages.erase(out[i]->in_window_off);
+    }
+    return n;
+}
+
+/* 释放 [start_off, end_off) 内的整页；帧与计费在 host.lock 外回收。 */
+void release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
+{
+    for (;;) {
+        chunk* batch[kEraseBatch];
+        unsigned n;
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            n = erase_chunks_in(ino, start_off, end_off, batch, kEraseBatch);
+        }
+        if (n == 0) return;
+        for (unsigned i = 0; i < n; ++i) release_chunk(ino, batch[i]);
+    }
+}
+
+/* 把 [start, end) 的字节清零；**只动已存在的页**（洞保持洞，不分配）。
+ * 每页 pin → 放锁 memset → 再上锁 unpin，禁止持 host.lock 做长拷贝。 */
+void zero_range(inode_t* ino, uint64_t start, uint64_t end)
+{
+    uint64_t cur = start;
+    while (cur < end) {
+        const uint64_t page_off = cur & ~kPageMask;
+        const uint64_t in_page  = cur - page_off;
+        uint64_t       n        = kPageSize - in_page;
+        if (n > end - cur) n = end - cur;
+
+        chunk* c;
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            c = pin_page(ino, page_off);
+        }
+        if (c) {
+            void* va = tmpfs_frame_map(c->real_address);
+            if (va) {
+                __builtin_memset(static_cast<uint8_t*>(va) + in_page, 0, n);
+            }
+            {
+                spinlock_interrupt_about_guard g(ino->host.lock);
+                unpin_page(c);
+            }
+        }
+        cur += n;
+    }
+}
+
+/* 分配并插入一个**清零**的页（fallocate 的预分配单元）。
+ * 调用方不得持 host.lock；成功 0，失败 -ENOMEM。
+ * 与 write 的分配块同形（双重检查 insert）：i_rwsem(write) 下本不应撞车，
+ * 仍按防御写——撞车时丢弃本地帧，用已存在的那一页，并返回成功。 */
+int alloc_zero_page(inode_t* ino, uint64_t page_off)
+{
+    const uint64_t pa = tmpfs_frame_alloc();
+    if (pa == 0) return -ENOMEM_V;
+
+    void* va = tmpfs_frame_map(pa);
+    if (!va) {
+        tmpfs_frame_free(pa);
+        return -ENOMEM_V;
+    }
+    __builtin_memset(va, 0, kPageSize);   /* 帧是字节区 */
+
+    chunk* nc = new chunk{};
+    if (!nc) {
+        tmpfs_frame_free(pa);
+        return -ENOMEM_V;
+    }
+    nc->in_window_off = page_off;
+    nc->real_address  = pa;
+    nc->order         = 0;
+    nc->state         = UMMU_CHUNK_RESIDENT;
+
+    enum class ins_t { fresh, present, failed };
+    ins_t what = ins_t::failed;
+    {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        if (ino->tree.pages.find(page_off) != nullptr) {
+            what = ins_t::present;
+        } else if (ino->tree.pages.insert(nc)) {
+            what = ins_t::fresh;
+        }
+    }
+
+    if (what != ins_t::fresh) {
+        /* 未入树：记录与帧成对回收；present 时用对方已插入的页。 */
+        delete nc;
+        tmpfs_frame_free(pa);
+        return what == ins_t::present ? 0 : -ENOMEM_V;
+    }
+    pages_account_add(ino);
+    return 0;
+}
+
+/* 区间起点向上取整到页边界；off 已经对齐则原样返回。
+ * off 靠近 UINT64_MAX 时饱和到 UINT64_MAX（此后不会有整页落在区间内）。 */
+uint64_t page_ceil(uint64_t off)
+{
+    if ((off & kPageMask) == 0) return off;
+    const uint64_t t = off + kPageMask;
+    if (t < off) return ~0ull;
+    return t & ~kPageMask;
+}
+
+/* PUNCH_HOLE|KEEP_SIZE：释放区间内的整页，零化首尾页的 [off, end) 子区间；
+ * i_size 不变（由调用方保证）。 */
+void punch_hole(inode_t* ino, uint64_t off, uint64_t end)
+{
+    const uint64_t first_full   = page_ceil(off);
+    const uint64_t last_full_end = end & ~kPageMask;
+
+    if (first_full < last_full_end) {
+        release_range(ino, first_full, last_full_end);
+        zero_range(ino, off, first_full);
+        zero_range(ino, last_full_end, end);
+    } else {
+        /* 区间内没有完整页（可能跨一个页边界）：整段就地零化。 */
+        zero_range(ino, off, end);
+    }
+}
+
 } // namespace
 
 /* ════════════════════════════════════ read ═══════════════════════════ */
@@ -382,6 +522,87 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         ino->i_size = new_size;   /* 扩大 = 稀疏洞，不预分配 */
+    }
+    stamp_mtime_ctime(ino);
+    return 0;
+}
+
+/* ═════════════════════════════════ fallocate ═════════════════════════ */
+
+/* M6-1：预分配 / 打洞（§5.2「truncate / fallocate」、§7.5）。
+ *
+ * mode 白名单：
+ *   · 0                              —— 预分配缺失页 + 扩展 i_size；
+ *   · FALLOC_FL_KEEP_SIZE            —— 同上但不改 i_size；
+ *   · PUNCH_HOLE | KEEP_SIZE         —— 释放整页 + 零化边缘，i_size 不变；
+ *   · 其余（PUNCH 单独 / ZERO_RANGE / COLLAPSE / INSERT）→ -EOPNOTSUPP。
+ *
+ * ENOSPC 预判：先按 [off, off+len) 数出**缺失页数**，在分配任何页之前与
+ * `max_pages - nr_pages` 一次比较；不足直接 -ENOSPC，不存在半分配回滚。
+ * 已有页不解引用、不覆盖内容（Linux fallocate 不修改已落盘数据）。 */
+int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
+{
+    if (!ino) return -EINVAL_V;
+    if (len == 0) return -EINVAL_V;                  /* Linux：len 0 → EINVAL */
+    if (off > ~0ull - len) return -EFBIG_V;          /* off + len 溢出 */
+    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR_V;
+
+    if (mode & FALLOC_FL_PUNCH_HOLE) {
+        if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) {
+            return -EOPNOTSUPP_V;   /* PUNCH 必须带 KEEP_SIZE */
+        }
+        punch_hole(ino, off, off + len);
+        stamp_mtime_ctime(ino);
+        return 0;
+    }
+
+    if (mode != 0 && mode != FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP_V;
+
+    if (!ino->i_sb || !ino->i_sb->s_fs_info) return -EINVAL_V;
+    tmpfs_sb_info_t* info = ino->i_sb->s_fs_info;
+
+    const uint64_t end        = off + len;
+    const uint64_t first_page = off & ~kPageMask;
+    const uint64_t last_page  = (end - 1) & ~kPageMask;
+
+    /* 预算预扫：数出缺失页数，一次性对账（同 tmpfs_pages_write 的口径）。 */
+    uint64_t missing = 0;
+    {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        uint64_t po = first_page;
+        for (;;) {
+            if (ino->tree.pages.find(po) == nullptr) ++missing;
+            if (po == last_page) break;
+            po += kPageSize;
+        }
+    }
+    if (missing != 0) {
+        spinlock_interrupt_about_guard g(ino->i_sb->s_lock);
+        if (info->nr_pages >= info->max_pages ||
+            missing > info->max_pages - info->nr_pages) {
+            return -ENOSPC_V;
+        }
+    }
+
+    /* 只补缺失页；已有页原样保留（不清零、不重写）。 */
+    uint64_t po = first_page;
+    for (;;) {
+        bool present;
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            present = ino->tree.pages.find(po) != nullptr;
+        }
+        if (!present) {
+            const int rc = alloc_zero_page(ino, po);
+            if (rc != 0) return rc;   /* -ENOMEM：帧/记录分配失败 */
+        }
+        if (po == last_page) break;
+        po += kPageSize;
+    }
+
+    if (!(mode & FALLOC_FL_KEEP_SIZE)) {
+        spinlock_interrupt_about_guard g(ino->i_lock);
+        if (end > ino->i_size) ino->i_size = end;
     }
     stamp_mtime_ctime(ino);
     return 0;

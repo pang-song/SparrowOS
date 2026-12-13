@@ -1,0 +1,107 @@
+# data.tmt — 0.2.0 数据面：truncate / fallocate（M6-1）
+#
+# 覆盖：
+#   · truncate 往返：写 10 字节 → 截 4（读 4 + EOF）→ 长 8（[4,8) 读零）；
+#   · fallocate mode 0：空文件 [0,4096) 预分配 → size 4096、读全零；truncate 回 0；
+#   · FALLOC_FL_KEEP_SIZE：空文件 [8192,12288) 预分配 → size 仍 0；truncate
+#     12288 后该区间读零；
+#   · FALLOC_FL_PUNCH_HOLE|KEEP_SIZE：写 "hello world" → 打 [0,5) → 读
+#     5 个 00 + " world"，size 不变；
+#   · 错误面：ZERO_RANGE(95)、PUNCH 单独(95)、len 0(22)、目录(21)、不存在(2)；
+#   · ENOSPC：另挂 2 页小盘 /s，一次要 3 页 → 28，且不留半分配页。
+#
+# 语法同 basic.tmt（tmpfs_test_cmd_draft.md §6.4）：
+#   · `-> name` 捕获本行 marker 主值（DATA 优先于 VAL；fstat 无主值，只做日志）；
+#   · `expect <var> == <value>` / `expect_err <n>` / `expect_leak_zero` 作用于
+#     **下一行**命令；
+#   · errno 用正数 Linux 编号：2=ENOENT、21=EISDIR、22=EINVAL、27=EFBIG、
+#     28=ENOSPC、95=EOPNOTSUPP。
+#
+# fallocate 的 mode：0 = 预分配并扩展 size；1 = KEEP_SIZE；3 = PUNCH_HOLE|KEEP_SIZE。
+# open flags：0x242 = O_CREAT|O_RDWR|O_TRUNC，0 = O_RDONLY。
+#
+# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+
+reset
+mount / 16 64
+
+# ── 1. truncate 往返：截短读 4、EOF；增长到 8 → abcd + 4 个 00 ──
+open /t 0x242 0644 -> t
+writehex $t 6162636465666768696a
+truncate /t 4
+lseek $t 0 0
+readhex $t 4 -> tr1
+expect tr1 == 61626364
+lseek $t 0 0
+readhex $t 8 -> treof
+expect treof == 61626364
+truncate /t 8
+lseek $t 0 0
+readhex $t 8 -> tr2
+expect tr2 == 6162636400000000
+close $t
+unlink /t
+
+# ── 2. fallocate mode 0：预分配 4096 → size 4096、读全零；truncate 0 回空 ──
+open /p 0x242 0644 -> p
+fallocate /p 0 0 4096
+fstat $p
+lseek $p 0 2 -> psz
+expect psz == 4096
+lseek $p 0 0
+readhex $p 8 -> pz
+expect pz == 0000000000000000
+truncate /p 0
+lseek $p 0 2 -> psz0
+expect psz0 == 0
+close $p
+unlink /p
+
+# ── 3. KEEP_SIZE：预分配 [8192,12288) 不改 size；truncate 后读零 ──
+open /k 0x242 0644 -> k
+fallocate /k 1 8192 4096
+lseek $k 0 2 -> ksz
+expect ksz == 0
+truncate /k 12288
+lseek $k 8192 0
+readhex $k 8 -> kz
+expect kz == 0000000000000000
+close $k
+unlink /k
+
+# ── 4. PUNCH_HOLE|KEEP_SIZE：打 [0,5)，读 5 个 00 + " world"，size 仍 11 ──
+open /h 0x242 0644 -> h
+writehex $h 68656c6c6f20776f726c64
+fallocate /h 3 0 5
+lseek $h 0 0
+readhex $h 11 -> hd
+expect hd == 000000000020776f726c64
+lseek $h 0 2 -> hsz
+expect hsz == 11
+
+# ── 5. 错误面 ──
+expect_err 95 fallocate /h 16 0 4096
+expect_err 95 fallocate /h 2 0 4096
+expect_err 22 fallocate /h 0 0 0
+mkdir /d 0755
+expect_err 21 fallocate /d 0 0 4096
+expect_err 2 fallocate /nope 0 0 4096
+rmdir /d
+close $h
+unlink /h
+
+# ── 6. ENOSPC：/s 只给 2 页，一次 fallocate 3 页 → 28，nr_pages 不涨 ──
+mkdir /s 0755
+mount /s 2 16
+open /s/f 0x242 0644 -> sf
+expect_err 28 fallocate /s/f 0 0 12288
+close $sf
+unlink /s/f
+umount /s
+rmdir /s
+
+# ── 7. 清理 + 泄漏判据 ──
+leakcheck
+reset
+expect_leak_zero
+leakcheck

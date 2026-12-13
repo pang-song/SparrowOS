@@ -563,6 +563,54 @@ int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
     return ret;
 }
 
+/* ═══════════════════════════════ fallocate（按路径）══════════════════════ */
+
+namespace {
+
+/* VFS 层 mode 白名单（§5.2）：0 / KEEP_SIZE / PUNCH_HOLE|KEEP_SIZE。
+ * 后端也要再判一次（就地调 i_op 的调用方不能绕过）；这里先回 -EOPNOTSUPP
+ * 让错误在进入路径解析前就确定，也让模式位不合法时不白跑一次 walk。 */
+bool fallocate_mode_ok(uint32_t mode)
+{
+    if (mode & FALLOC_FL_PUNCH_HOLE) {
+        return mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE);
+    }
+    return mode == 0 || mode == FALLOC_FL_KEEP_SIZE;
+}
+
+} // namespace
+
+int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
+                  uint32_t mode, uint64_t off, uint64_t len)
+{
+    if (!view || !path) return vfs_err(EINVAL_V);
+    if (!fallocate_mode_ok(mode)) return vfs_err(EOPNOTSUPP_V);
+    if (len == 0) return vfs_err(EINVAL_V);
+    if (off > ~0ull - len) return vfs_err(EFBIG_V);
+
+    superblock_t* sb = open_target_sb(view, base, path);
+    if (!sb) return vfs_err(ENOENT_V);
+
+    /* 默认 walk：跟随最终符号链接（Linux fallocate 同 truncate）。 */
+    path_t p{};
+    int ret = vfs_path_walk(view, base, path, 0, &p);
+    if (ret != 0) return ret;
+
+    inode_t* ino = p.dentry->d_inode;
+    if (ino == nullptr) { path_put(p); return vfs_err(ENOENT_V); }
+    if (SPARROW_S_ISDIR(ino->i_mode)) { path_put(p); return vfs_err(EISDIR_V); }
+    if (!SPARROW_S_ISREG(ino->i_mode)) { path_put(p); return vfs_err(ENODEV_V); }
+
+    const inode_ops* iop = ino->i_op;
+    if (!iop || !iop->fallocate) { path_put(p); return vfs_err(EOPNOTSUPP_V); }
+
+    krwlock_unique_guard wg(ino->i_rwsem);
+    ret = iop->fallocate(ino, mode, off, len);
+
+    path_put(p);
+    return ret;
+}
+
 /* ═══════════════════════════════ fsync ═══════════════════════════════════ */
 
 int vfs_fsync(file_t* f)

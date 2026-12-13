@@ -2686,6 +2686,345 @@ static void test_cwd()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M6-1：truncate / fallocate（vfs_truncate / vfs_fallocate + tmpfs 后端）
+ *
+ * 覆盖：
+ *   1) truncate 往返：写 10 → 截 4（读 4 + EOF）→ 长 8（[4,8) 零）→ 在 [6,8)
+ *      写 XY → 截 6 → 再长 8，确认 [6,8) 不暴露旧数据（I9）；
+ *   2) mode 0：空文件预分配 4096 → size/blocks/nr_pages、读全零；已有字节区
+ *      再 fallocate 不覆盖内容；off=4096 追加预分配把 size 推到 8192；
+ *   3) KEEP_SIZE：空文件 [8192,12288) 预分配 → size 仍 0；truncate 12288 后
+ *      读到零；
+ *   4) PUNCH_HOLE|KEEP_SIZE："hello world" 打 [0,5)；3 页文件打 [1000,11000)
+ *      （非页对齐边缘 + 释放整页 1 页），size 不变；
+ *   5) 错误面：ZERO_RANGE / PUNCH 单独 → EOPNOTSUPP；len 0 → EINVAL；
+ *      目录 → EISDIR；off+len 溢出 → EFBIG；路径不存在 → ENOENT；
+ *   6) ENOSPC：max_pages=2 时一次要 3 页 → ENOSPC 且 nr_pages 不变；
+ *   7) 收尾计数归零（inode/pages/frames/dcache/inode_hash）。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static int64_t falloc_read_at(file_t* f, uint64_t off, void* buf, uint64_t len)
+{
+    if (vfs_lseek(f, static_cast<int64_t>(off), SEEK_SET) !=
+        static_cast<int64_t>(off)) {
+        return -1;
+    }
+    return vfs_read(f, buf, len);
+}
+
+static int64_t falloc_write_at(file_t* f, uint64_t off, const void* buf,
+                               uint64_t len)
+{
+    if (vfs_lseek(f, static_cast<int64_t>(off), SEEK_SET) !=
+        static_cast<int64_t>(off)) {
+        return -1;
+    }
+    return vfs_write(f, buf, len);
+}
+
+static uint64_t falloc_size(file_t* f)
+{
+    sparrow_stat st{};
+    if (vfs_fstat(f, &st) != 0) return ~0ull;
+    return static_cast<uint64_t>(st.st_size);
+}
+
+static bool bytes_are(const uint8_t* p, uint64_t n, uint8_t v)
+{
+    for (uint64_t i = 0; i < n; ++i) {
+        if (p[i] != v) return false;
+    }
+    return true;
+}
+
+static void test_fallocate()
+{
+    const int E_INVAL     = e(EINVAL_V);
+    const int E_ISDIR     = e(EISDIR_V);
+    const int E_NOSPC     = e(ENOSPC_V);
+    const int E_OPNOTSUPP = e(EOPNOTSUPP_V);
+    const int E_FBIG      = e(EFBIG_V);
+    const int E_NOENT     = e(ENOENT_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "falloc: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "falloc: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = mnt->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    inode_t*         root_inode = sb->s_root->d_inode;
+
+    /* ── 1. truncate 往返 + I9（缩小后再增长不暴露旧数据）── */
+    {
+        file_t* t = nullptr;
+        check(vfs_open(view, nullptr, "/t", O_RDWR | O_CREAT, 0644, &t) == 0,
+              "falloc: open /t");
+        if (!t) { std::printf("##TMPFS_UNIT_FAIL## falloc /t open\n"); }
+        else {
+            check(vfs_write(t, "abcdefghij", 10) == 10, "falloc: write 10 -> 10");
+            check(vfs_truncate(view, nullptr, "/t", 4) == 0,
+                  "falloc: truncate /t 4");
+            check_u64(falloc_size(t), 4, "falloc: /t size 4");
+
+            char rb[16];
+            std::memset(rb, 0x7F, sizeof rb);
+            check(falloc_read_at(t, 0, rb, 4) == 4, "falloc: read 4 after shrink");
+            check(std::memcmp(rb, "abcd", 4) == 0, "falloc: [0,4) == abcd");
+            check(falloc_read_at(t, 4, rb, 4) == 0, "falloc: read at EOF -> 0");
+
+            check(vfs_truncate(view, nullptr, "/t", 8) == 0,
+                  "falloc: regrow /t 8");
+            check(falloc_read_at(t, 0, rb, 8) == 8, "falloc: read 8 after regrow");
+            check(std::memcmp(rb, "abcd", 4) == 0, "falloc: grow keeps abcd");
+            check(bytes_are(reinterpret_cast<uint8_t*>(rb) + 4, 4, 0),
+                  "falloc: grow [4,8) zeroed (I9)");
+
+            /* 在 [6,8) 落旧数据，再缩小、再增长：旧数据不得复活。 */
+            check(falloc_write_at(t, 6, "XY", 2) == 2, "falloc: write XY at 6");
+            check(vfs_truncate(view, nullptr, "/t", 6) == 0,
+                  "falloc: truncate /t 6");
+            check(vfs_truncate(view, nullptr, "/t", 8) == 0,
+                  "falloc: regrow /t 8 again");
+            check(falloc_read_at(t, 0, rb, 8) == 8, "falloc: read 8 final");
+            check(std::memcmp(rb, "abcd", 4) == 0, "falloc: abcd preserved");
+            check(bytes_are(reinterpret_cast<uint8_t*>(rb) + 4, 4, 0),
+                  "falloc: [4,8) zeroed after shrink/regrow");
+
+            vfs_file_put(t);
+        }
+    }
+
+    /* ── 2. mode 0：预分配缺失页 + 扩展 size，不覆盖已有数据 ── */
+    {
+        file_t* p = nullptr;
+        check(vfs_open(view, nullptr, "/p", O_RDWR | O_CREAT, 0644, &p) == 0,
+              "falloc: open /p");
+        if (!p) { std::printf("##TMPFS_UNIT_FAIL## falloc /p open\n"); }
+        else {
+            const uint64_t pages0 = info->nr_pages;
+            check_u64(falloc_size(p), 0, "falloc: /p empty");
+
+            check(vfs_fallocate(view, nullptr, "/p", 0, 0, 4096) == 0,
+                  "falloc: mode0 [0,4096) -> 0");
+            check_u64(falloc_size(p), 4096, "falloc: /p size 4096");
+            check_u64(info->nr_pages, pages0 + 1, "falloc: /p nr_pages +1");
+
+            sparrow_stat st{};
+            check(vfs_fstat(p, &st) == 0, "falloc: fstat /p");
+            check_u64(static_cast<uint64_t>(st.st_blocks), 8,
+                      "falloc: /p st_blocks == 8");
+
+            uint8_t* zb = new uint8_t[4096];
+            if (zb) {
+                std::memset(zb, 0x5A, 4096);
+                check(falloc_read_at(p, 0, zb, 4096) == 4096,
+                      "falloc: read preallocated page -> 4096");
+                check(bytes_are(zb, 4096, 0), "falloc: preallocated page all zero");
+                delete[] zb;
+            }
+
+            /* 已有页再 fallocate：内容不覆盖、不重复计费。 */
+            check(falloc_write_at(p, 0, "hello", 5) == 5, "falloc: write hello");
+            check(vfs_fallocate(view, nullptr, "/p", 0, 0, 4096) == 0,
+                  "falloc: mode0 again -> 0");
+            check_u64(info->nr_pages, pages0 + 1,
+                      "falloc: existing page not reallocated");
+            char hb[8];
+            check(falloc_read_at(p, 0, hb, 5) == 5, "falloc: read hello back");
+            check(std::memcmp(hb, "hello", 5) == 0,
+                  "falloc: existing bytes untouched");
+
+            /* 追加预分配：size 推到 8192，第二页 +1。 */
+            check(vfs_fallocate(view, nullptr, "/p", 0, 4096, 4096) == 0,
+                  "falloc: mode0 [4096,8192) -> 0");
+            check_u64(falloc_size(p), 8192, "falloc: /p size 8192");
+            check_u64(info->nr_pages, pages0 + 2, "falloc: /p nr_pages +2");
+
+            vfs_file_put(p);
+        }
+    }
+
+    /* ── 3. KEEP_SIZE：预分配但不改 size ── */
+    {
+        file_t* k = nullptr;
+        check(vfs_open(view, nullptr, "/k", O_RDWR | O_CREAT, 0644, &k) == 0,
+              "falloc: open /k");
+        if (!k) { std::printf("##TMPFS_UNIT_FAIL## falloc /k open\n"); }
+        else {
+            const uint64_t pages0 = info->nr_pages;
+            check(vfs_fallocate(view, nullptr, "/k", FALLOC_FL_KEEP_SIZE,
+                                8192, 4096) == 0,
+                  "falloc: KEEP_SIZE [8192,12288) -> 0");
+            check_u64(falloc_size(k), 0, "falloc: KEEP_SIZE leaves size 0");
+            check_u64(info->nr_pages, pages0 + 1, "falloc: KEEP_SIZE allocates 1");
+
+            check(vfs_truncate(view, nullptr, "/k", 12288) == 0,
+                  "falloc: truncate /k 12288");
+            uint8_t kb[4096];
+            std::memset(kb, 0x5A, sizeof kb);
+            check(falloc_read_at(k, 8192, kb, 4096) == 4096,
+                  "falloc: read [8192,12288) -> 4096");
+            check(bytes_are(kb, 4096, 0),
+                  "falloc: KEEP_SIZE range reads zero");
+
+            vfs_file_put(k);
+        }
+    }
+
+    /* ── 4. PUNCH_HOLE|KEEP_SIZE：释放整页 + 零化非对齐边缘，size 不变 ── */
+    {
+        file_t* h = nullptr;
+        check(vfs_open(view, nullptr, "/h", O_RDWR | O_CREAT, 0644, &h) == 0,
+              "falloc: open /h");
+        if (!h) { std::printf("##TMPFS_UNIT_FAIL## falloc /h open\n"); }
+        else {
+            check(vfs_write(h, "hello world", 11) == 11,
+                  "falloc: write hello world");
+            check(vfs_fallocate(view, nullptr, "/h",
+                                FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                0, 5) == 0,
+                  "falloc: punch [0,5) -> 0");
+            check_u64(falloc_size(h), 11, "falloc: punch keeps size 11");
+            char hb[16];
+            check(falloc_read_at(h, 0, hb, 11) == 11, "falloc: read 11 after punch");
+            check(bytes_are(reinterpret_cast<uint8_t*>(hb), 5, 0),
+                  "falloc: punched [0,5) zeroed");
+            check(std::memcmp(hb + 5, " world", 6) == 0,
+                  "falloc: [5,11) == ' world'");
+            vfs_file_put(h);
+        }
+    }
+
+    /* 3 页文件打非页对齐中间洞：边缘零化、整页释放、size 不变。 */
+    {
+        file_t* h3 = nullptr;
+        check(vfs_open(view, nullptr, "/h3", O_RDWR | O_CREAT, 0644, &h3) == 0,
+              "falloc: open /h3");
+        if (!h3) { std::printf("##TMPFS_UNIT_FAIL## falloc /h3 open\n"); }
+        else {
+            uint8_t* pat = new uint8_t[12288];
+            if (pat) {
+                std::memset(pat, 0xAA, 12288);
+                check(vfs_write(h3, pat, 12288) == 12288,
+                      "falloc: write 3 pages -> 12288");
+                const uint64_t pages0 = info->nr_pages;
+                check(vfs_fallocate(view, nullptr, "/h3",
+                                    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                    1000, 10000) == 0,
+                      "falloc: punch [1000,11000) -> 0");
+                check_u64(falloc_size(h3), 12288, "falloc: /h3 size unchanged");
+                check_u64(info->nr_pages, pages0 - 1,
+                          "falloc: punch releases middle page only");
+
+                uint8_t rb[12288];
+                std::memset(rb, 0x5A, sizeof rb);
+                check(falloc_read_at(h3, 0, rb, 12288) == 12288,
+                      "falloc: read /h3 -> 12288");
+                check(bytes_are(rb, 1000, 0xAA), "falloc: head [0,1000) intact");
+                check(bytes_are(rb + 1000, 4096 - 1000, 0),
+                      "falloc: [1000,4096) zeroed");
+                check(bytes_are(rb + 4096, 4096, 0),
+                      "falloc: released page reads zero");
+                check(bytes_are(rb + 8192, 11000 - 8192, 0),
+                      "falloc: [8192,11000) zeroed");
+                check(bytes_are(rb + 11000, 12288 - 11000, 0xAA),
+                      "falloc: tail [11000,12288) intact");
+                delete[] pat;
+            }
+            vfs_file_put(h3);
+        }
+    }
+
+    /* ── 5. 错误面 ── */
+    {
+        file_t* e1 = nullptr;
+        check(vfs_open(view, nullptr, "/e", O_RDWR | O_CREAT, 0644, &e1) == 0,
+              "falloc: open /e");
+        check(vfs_fallocate(view, nullptr, "/e", FALLOC_FL_ZERO_RANGE, 0, 4096)
+                  == E_OPNOTSUPP,
+              "falloc: ZERO_RANGE -> -EOPNOTSUPP");
+        check(vfs_fallocate(view, nullptr, "/e", FALLOC_FL_PUNCH_HOLE, 0, 4096)
+                  == E_OPNOTSUPP,
+              "falloc: PUNCH without KEEP_SIZE -> -EOPNOTSUPP");
+        check(vfs_fallocate(view, nullptr, "/e",
+                            FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE, 0, 4096)
+                  == E_OPNOTSUPP,
+              "falloc: KEEP_SIZE|ZERO_RANGE -> -EOPNOTSUPP");
+        check(vfs_fallocate(view, nullptr, "/e", 0, 0, 0) == E_INVAL,
+              "falloc: len 0 -> -EINVAL");
+        check(vfs_fallocate(view, nullptr, "/e", 0, ~0ull - 1, 4) == E_FBIG,
+              "falloc: off+len overflow -> -EFBIG");
+        check(vfs_fallocate(view, nullptr, "/nope", 0, 0, 4096) == E_NOENT,
+              "falloc: missing path -> -ENOENT");
+
+        check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "falloc: mkdir /d");
+        check(vfs_fallocate(view, nullptr, "/d", 0, 0, 4096) == E_ISDIR,
+              "falloc: directory -> -EISDIR");
+
+        if (e1) vfs_file_put(e1);
+    }
+
+    /* ── 6. ENOSPC：max_pages=2 时一次要 3 页，必须在分配前判定 ── */
+    {
+        vfs_view_t* v2 = vfs_view_create();
+        check(v2 != nullptr, "falloc: view2_create");
+        if (v2) {
+            vfsmount_t* mnt2 = nullptr;
+            tmpfs_mount_opts_t opts2{ 2, 16 };
+            check(vfs_mount_tmpfs(v2, "/", &opts2, &mnt2) == 0,
+                  "falloc: view2 mount (max_pages=2)");
+            if (mnt2) {
+                tmpfs_sb_info_t* info2 = mnt2->mnt_sb->s_fs_info;
+                file_t* f2 = nullptr;
+                check(vfs_open(v2, nullptr, "/f", O_RDWR | O_CREAT, 0644, &f2) == 0,
+                      "falloc: view2 open /f");
+                if (f2) {
+                    check(vfs_fallocate(v2, nullptr, "/f", 0, 0, 12288) == E_NOSPC,
+                          "falloc: ENOSPC before allocating any page");
+                    check_u64(info2->nr_pages, 0,
+                              "falloc: ENOSPC leaves nr_pages 0");
+                    check_u64(falloc_size(f2), 0, "falloc: ENOSPC leaves size 0");
+
+                    check(vfs_fallocate(v2, nullptr, "/f", 0, 0, 8192) == 0,
+                          "falloc: exact budget [0,8192) -> 0");
+                    check_u64(info2->nr_pages, 2, "falloc: budget page count == 2");
+                    vfs_file_put(f2);
+                }
+                check(vfs_unlink(v2, nullptr, "/f") == 0, "falloc: view2 unlink /f");
+                mnt2->mnt_sb->s_root->d_inode->i_nlink = 0;
+                check(vfs_umount(v2, mnt2) == 0, "falloc: view2 umount");
+            }
+            vfs_view_put(v2);
+        }
+    }
+
+    /* ── 7. 收尾：删干净 → umount → 计数归零 ── */
+    check(vfs_unlink(view, nullptr, "/t") == 0, "falloc: unlink /t");
+    check(vfs_unlink(view, nullptr, "/p") == 0, "falloc: unlink /p");
+    check(vfs_unlink(view, nullptr, "/k") == 0, "falloc: unlink /k");
+    check(vfs_unlink(view, nullptr, "/h") == 0, "falloc: unlink /h");
+    check(vfs_unlink(view, nullptr, "/h3") == 0, "falloc: unlink /h3");
+    check(vfs_unlink(view, nullptr, "/e") == 0, "falloc: unlink /e");
+    check(vfs_rmdir(view, nullptr, "/d") == 0, "falloc: rmdir /d");
+
+    check_u64(info->nr_inodes, 1, "falloc: only root inode left");
+    check_u64(info->nr_pages, 0, "falloc: no pages left");
+    check(g_frames_outstanding == 0, "falloc: no frame leak");
+
+    root_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "falloc: umount / -> 0");
+    check(view->root == nullptr, "falloc: umount clears view.root");
+    check_u64(g_dcache.nr_entries, 0, "falloc: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "falloc: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -2871,9 +3210,9 @@ int main()
               iop->mkdir != nullptr && iop->unlink != nullptr &&
               iop->rmdir != nullptr,
           "inode_ops: lookup/create/mkdir/unlink/rmdir filled");
-    check(iop->mknod == nullptr && iop->fallocate == nullptr &&
-              iop->stat == nullptr,
-          "inode_ops: M6 members still null");
+    check(iop->mknod == nullptr && iop->stat == nullptr,
+          "inode_ops: M6-3 members still null (mknod/stat)");
+    check(iop->fallocate != nullptr, "inode_ops: M6-1 fallocate filled");
     check(iop->getdents == tmpfs_getdents,
           "inode_ops: getdents filled (M5-2)");
     check(iop->symlink != nullptr && iop->readlink != nullptr,
@@ -3252,6 +3591,9 @@ int main()
 
     // ── 14k. M5-3：chdir / getcwd（根 / 相对 / 重命名 / 跨挂载 .. / ERANGE）──
     test_cwd();
+
+    // ── 14l. M6-1：truncate / fallocate（mode 0 / KEEP_SIZE / PUNCH_HOLE）──
+    test_fallocate();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

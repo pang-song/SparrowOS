@@ -253,7 +253,8 @@ void print_usage(exec_log_slice& out)
               "  getdents <fd> [count]                   read dir entries (default 4096)\n"
               "  chdir <path>                            change cwd (must be a directory)\n"
               "  getcwd [size]                           print cwd path hex (no NUL)\n"
-              "  truncate <path> <size>                  truncate REG by path\n");
+              "  truncate <path> <size>                  truncate REG by path\n"
+              "  fallocate <path> <mode> <off> <len>     preallocate / punch hole (M6-1)\n");
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1288,6 +1289,15 @@ KURD_t cmd_getcwd(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+// ══════════════════════════════════════════════════════════════
+// 子命令：truncate / fallocate（M6-1）
+//   · truncate <path> <size>：路径跟随最终符号链接；
+//   · fallocate <path> <mode> <off> <len>（tokens 6）：mode/off/len 支持十进制 /
+//     0x 十六进制；mode 的合法组合是 0 / 1(KEEP_SIZE) / 3(PUNCH_HOLE|KEEP_SIZE)；
+//   · 预期错误（EOPNOTSUPP 95 / EINVAL 22 / EISDIR 21 / ENODEV 19 / EFBIG 27 /
+//     ENOSPC 28 / ENOENT 2）→ TMPFS_TEST_ERR 正数 + 成功返回；
+//   · 参数写错才是 harness 错误。
+// ══════════════════════════════════════════════════════════════
 KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
@@ -1309,6 +1319,40 @@ KURD_t cmd_truncate(const line_t* line, exec_log_slice& out)
 
     const int rc = vfs_truncate(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
                                 path, size);
+    if (rc != 0) {
+        print_errno(out, rc);
+        return KURD_t{};
+    }
+
+    out.print(klog::level::INFO, "TMPFS_TEST_OK\n");
+    return KURD_t{};
+}
+
+KURD_t cmd_fallocate(const line_t* line, exec_log_slice& out)
+{
+    if (line->token_count != 6) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+    if (!require_root(out)) {
+        return kurd_harness_fail(LOC_FILE);
+    }
+
+    char path[TMPFS_TEST_PATH_MAX];
+    if (!token_to_cstr(line->tokens[2], path, sizeof(path))) {
+        return harness_err(out, "bad-path", LOC_FILE);
+    }
+
+    uint64_t mode64 = 0;
+    uint64_t off = 0;
+    uint64_t len = 0;
+    if (!token_to_u64(line->tokens[3], &mode64) || mode64 > UINT32_MAX ||
+        !token_to_u64(line->tokens[4], &off) ||
+        !token_to_u64(line->tokens[5], &len)) {
+        return harness_err(out, "bad-args", LOC_FILE);
+    }
+
+    const int rc = vfs_fallocate(g_tmpfs_test_ctx.view, &g_tmpfs_test_ctx.cwd,
+                                 path, static_cast<uint32_t>(mode64), off, len);
     if (rc != 0) {
         print_errno(out, rc);
         return KURD_t{};
@@ -1363,6 +1407,7 @@ KURD_t cmd_tmpfs_test(const line_t* line, exec_log_slice& out)
     if (token_is_literal(sub, "chdir"))    return cmd_chdir(line, out);
     if (token_is_literal(sub, "getcwd"))   return cmd_getcwd(line, out);
     if (token_is_literal(sub, "truncate")) return cmd_truncate(line, out);
+    if (token_is_literal(sub, "fallocate")) return cmd_fallocate(line, out);
 
     return harness_err(out, "unknown-cmd", LOC_ENTRY);
 }

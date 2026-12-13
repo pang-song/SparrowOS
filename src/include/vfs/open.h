@@ -76,6 +76,17 @@ int vfs_fstat(file_t* f, sparrow_stat* out);
 int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
                  uint64_t size);
 
+/* ── 按路径预分配 / 打洞（M6-1）──
+ * 语义（后续 syscall 用 fd 包一层即可）：
+ *   · mode 白名单：0、FALLOC_FL_KEEP_SIZE、FALLOC_FL_PUNCH_HOLE|KEEP_SIZE；
+ *     其余 → -EOPNOTSUPP；
+ *   · len == 0 → -EINVAL；off + len 溢出 → -EFBIG；
+ *   · 路径解析**跟随最终符号链接**（同 vfs_truncate）；目录 → -EISDIR；
+ *     非 REG（CHR/BLK/…）→ -ENODEV；
+ *   · 取 inode 的 i_rwsem(write) 后调 i_op->fallocate；成功 0 / -errno。 */
+int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
+                  uint32_t mode, uint64_t off, uint64_t len);
+
 /* ── fsync（M2-5）──
  * `f_op->fsync` 为空（tmpfs 常态）→ 0；否则透传后端返回值。
  * f 为空 → -EINVAL。 */
