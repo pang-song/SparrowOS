@@ -1,5 +1,5 @@
 // ════════════════════════════════════════════════════════════════
-// kshell_v2_script.cpp — kshell_v2 的 SCRIPT（initramfs 顺序脚本）前端
+// kshell_v2_script.cpp — kshell_v2 的 SCRIPT（顺序脚本）前端
 //
 // 规格权威：Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md（草案；先改文档再改代码）。
 // 本文件按草案章节组织：
@@ -7,10 +7,10 @@
 //   §5 内存日志仓             （script_log_store：runs 环 + offsets 环 + arena 字节环）
 //   §6 可见性：单端口镜像 + 收尾审查
 //   §7 收尾：DONE → review → log flush → finish==RESET 才 reset
-//   §8 工厂（boot_cfg + initramfs 查找，幂等）
+//   §8 工厂（boot_cfg + VFS 读取/内核缓冲拷贝，幂等）
 //
 // 纪律：
-//   · initramfs 文件不保证 NUL 结尾 → 全程 [cur,end) 有界读，禁止 strlen/strchr；
+//   · 脚本文件不保证 NUL 结尾 → 全程 [cur,end) 有界读，禁止 strlen/strchr；
 //   · 所有状态都在一个会话 ctx 里（300 KiB 量级），不往 kshell 线程 16 KiB 栈上放；
 //     ctx 在工厂确认脚本可用后才 FPA exact 分配，未选中 SCRIPT 前端不占内存；
 //   · 只在 kshell 会话线程内访问（与切片同纪律，无锁）。
@@ -22,12 +22,13 @@
 #include "boot/boot_cfg.h"                            // kshell_script_* 枚举 / BOOT_CFG_PATH_STR_MAX
 #include "boot/boot_cfg_view.h"                       // knob_text / knob_int / knob_token
 #include "exec_env_detect.h"                          // g_env（真机 NONE → RESET）
-#include "abi/asset_names.h"                          // asset_names::initramfs
-#include "abi/boot.h"                                 // movable_file_entry_t
-#include "boot/asset_view.h"                          // asset_view
-#include "init/initramfs_lookup.h"                    // initramfs_lookup / initramfs_header
+#include "vfs/kshell_view.h"                          // vfs_kshell_view_acquire
+#include "vfs/view.h"                                 // vfs_view_t / vfs_view_put
+#include "vfs/open.h"                                 // vfs_open / vfs_read / vfs_fstat
+#include "vfs/file.h"                                 // file_t / vfs_file_put
+#include "abi/usercall_abi.h"                         // O_RDONLY / sparrow_stat / SPARROW_S_ISREG
 #include "memory/main_phyaddr_access_window.h"        // PHYACC_VA
-#include "memory/FreePagesAllocator.h"                // FPA exact 分配（ctx 懒分配）
+#include "memory/FreePagesAllocator.h"                // FPA exact 分配（ctx / 脚本缓冲）
 #include "memory/memory_base.h"                       // BUDDY_ALLOC_EXACT / page_state_t
 #include "shell/kshell_v2_screen.h"                    // 借用 SCREEN 的 emit_one_run / screen_puts
 #include "Scheduler/kthread_abi.h"                     // kthread_sleep_hres（审查窗口）
@@ -315,7 +316,7 @@ constexpr uint32_t SCRIPT_LINE_MAX = kshell_v2_cfg::LINE_MAX;   // 复用 4096
 struct script_ctx
 {
     const char*    path;        // boot_cfg 里的路径（静态生命周期）
-    const uint8_t* base;        // initramfs 文件首字节
+    const uint8_t* base;        // VFS 读入的内核脚本缓冲首字节
     const uint8_t* end;         // base + size（不含）
     const uint8_t* cur;         // 下一行起点
     uint32_t       line_no;     // 最近一次交付的物理行号（1 起）
@@ -342,7 +343,7 @@ struct script_ctx
     script_log_store store;
 };
 
-// 前端实例：只有 boot_cfg 选中 SCRIPT 且脚本资产全部校验通过之后才 FPA exact 分配
+// 前端实例：只有 boot_cfg 选中 SCRIPT 且脚本已从 VFS 读入并校验通过之后才 FPA exact 分配
 // （约 340 KiB；未选中该前端就完全不占内存）。分配后活到本次 boot 结束：
 // finish=RESET 直接复位、shutdown 亦不回收，故不做 free。
 script_ctx* g_ctx = nullptr;
@@ -753,31 +754,78 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     const char* path = s_path;
     if (path[0] == '\0') { state = 2; return nullptr; }
 
-    // ② initramfs 资产：只读视图 → 自拷描述符（视图本身无 deal 生命周期）。
-    if (!asset_view_ready()) { state = 2; return nullptr; }
-    const asset_view_entry* e = asset_find(asset_names::initramfs);
-    if (e == nullptr || e->data == nullptr ||
-        e->desc_size != sizeof(movable_file_entry_t))
+    // ② B5.1：脚本从 VFS 根读取（B3 已把 initramfs 溶解进 tmpfs；不再访问
+    //    原始 initramfs 资产，B4 才能安全归还镜像页）。
+    vfs_view_t* view = vfs_kshell_view_acquire();
+    if (view == nullptr) { state = 2; return nullptr; }
+
+    file_t* f = nullptr;
+    const int oret = vfs_open(view, nullptr, path, O_RDONLY, 0, &f);
+    if (oret != 0 || f == nullptr)
     {
+        if (f != nullptr) vfs_file_put(f);
+        vfs_view_put(view);
         state = 2;
         return nullptr;
     }
-    const movable_file_entry_t file = *static_cast<const movable_file_entry_t*>(e->data);
-    if (file.base_ppn == 0 || file.size == 0) { state = 2; return nullptr; }
 
-    // ③ 查文件（返回值与 hdr 同地址空间，不得再套一次 PHYACC_VA）。
-    const auto* hdr = reinterpret_cast<const initramfs_header*>(
-        static_cast<uintptr_t>(PHYACC_VA(file.base_ppn << 12)));
-    uint64_t size = 0;
-    const uint64_t va = initramfs_lookup(hdr, path, &size);
-    if (va == 0 || size == 0) { state = 2; return nullptr; }
+    // ③ 只接受普通文件；大小取 inode 快照（vfs_fstat 内 i_lock 一次拷完）。
+    //    空文件沿用旧语义：直接判不可用。
+    sparrow_stat st{};
+    if (vfs_fstat(f, &st) != 0 || !SPARROW_S_ISREG(st.st_mode) || st.st_size <= 0)
+    {
+        vfs_file_put(f);
+        vfs_view_put(view);
+        state = 2;
+        return nullptr;
+    }
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
 
-    // ③b 空脚本（只有注释 / 空行）= "本次启动不跑脚本"。工厂判不可用，让选择链
+    // ③b 脚本必须复制到内核拥有的 boot 生命周期缓冲（不能继续指向 VFS 页或
+    //    initramfs；B4 会释放原镜像）。按 4 KiB 对齐走 FPA exact，
+    //    page_state_t::kernel_pinned；成功路径活到本次 boot 结束，不释放。
+    const uint64_t buf_bytes = align_up(size, 4096);
+    phyaddr_t buf_pa = 0;
+    {
+        KURD_t kurd{};
+        buf_pa = FreePagesAllocator::alloc(
+            buf_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
+        if (buf_pa == 0 || buf_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+            error_kurd(kurd))
+        {
+            vfs_file_put(f);
+            vfs_view_put(view);
+            state = 2;
+            sink_puts_nl(kshell_script_sink_t::UART,
+                         "[script] buffer alloc failed; SCRIPT frontend disabled (fallback: screen)");
+            return nullptr;
+        }
+    }
+    auto* script = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(buf_pa)));
+    uint64_t got = 0;
+    while (got < size)
+    {
+        const int64_t n = vfs_read(f, script + got, size - got);
+        if (n <= 0)
+        {
+            (void)FreePagesAllocator::free(buf_pa, buf_bytes, true);
+            vfs_file_put(f);
+            vfs_view_put(view);
+            state = 2;
+            return nullptr;
+        }
+        got += static_cast<uint64_t>(n);
+    }
+    vfs_file_put(f);
+    vfs_view_put(view);
+
+    // ③c 空脚本（只有注释 / 空行）= "本次启动不跑脚本"。工厂判不可用，让选择链
     //    落到 SCREEN —— 否则真机会跑完零条命令直接 RESET，变成重启循环。
-    const auto* script = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(va));
     const auto* script_end = script + size;
     if (!script_has_effective_line(script, script_end))
     {
+        (void)FreePagesAllocator::free(buf_pa, buf_bytes, true);
         state = 2;
         text_buf t{};
         t.n = 0;
@@ -799,6 +847,7 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
             sizeof(script_ctx), BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
         if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
         {
+            (void)FreePagesAllocator::free(buf_pa, buf_bytes, true);
             state = 2;
             sink_puts_nl(kshell_script_sink_t::UART,
                          "[script] ctx alloc failed; SCRIPT frontend disabled (fallback: screen)");
@@ -813,7 +862,7 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     __builtin_memset(g_ctx, 0, sizeof(script_ctx));
 
     g_ctx->path          = path;
-    g_ctx->base          = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(va));
+    g_ctx->base          = script;
     g_ctx->end           = g_ctx->base + size;
     g_ctx->cur           = g_ctx->base;
     g_ctx->line_no       = 0;
