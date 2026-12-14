@@ -14,6 +14,11 @@
 >
 > 本文只回答一件事：**把 0.2.0 已判绿的内核 API 面，除权限类与 mmap/msync 外，
 > 全部接到 ring-3，并且明确写下这一批「不强制权限」的口径与边界。**
+>
+> **排期（D-i）**：本版在 **0.2.1（溶解 initramfs）之前**。0.2.1 是独立版本，
+> 因为内核里其它依赖（`boot.cfg.blob` 旋钮、尤其 `uexec` 自身的文件加载路径大改）
+> 尚未就位；0.2.0.2 不依赖它们，先把用户态 syscall 面补齐，0.2.1 重写加载器时
+> 不必回头改调用号与接线。
 
 ---
 
@@ -127,6 +132,49 @@
 
 **明确不做**：`O_PATH` 语义。本版 fd 全部来自正常 `open`，`AT_EMPTY_PATH`
 不依赖 `O_PATH`；将来接 `O_PATH` 属 `openat` 的 flags 面，不是本调用的面。
+
+---
+
+### D-g `pwrite` 忽略 `O_APPEND`（已拍板，2026-12-14）
+
+> 设计方原话：**「同意 pread/pwrite 的忽略 O_APPEND，完全基于 offset 写」**。
+
+落进本版的写法：`pwrite` 的写入位置**只由 offset 决定**——不看 `f_pos`、
+不看 `i_size`、不看 `f_flags & O_APPEND`；`pwrite` 也不推进 `f_pos`。
+`write` 的 append 语义（`O_APPEND` → 从 `i_size` 起写）保持现状不动，
+两条写路径各自只有一种位置来源，不存在「同一调用两种 append 解释」。
+契约文档与测试各写一条（J5）。
+
+### D-h 单程序覆盖全部 VFS 用户态测试（已拍板，2026-12-14）
+
+> 设计方原话：**「单个程序把 vfs 的全部测试完毕」**。
+
+落进本版的写法：仍然只有**一个**用户程序 `uvfs_ns`，但它的定位从「4 段新调用
+验收」升级为**该版本 VFS 用户态面的完整自测**：
+
+- 覆盖 16 个新调用（S1 单路径命名空间 / S2 双路径 / S3 只读与信息 /
+  S4 尺寸与偏移）；
+- 同时覆盖已接线 8 个调用中与新调用咬合的部分（`openat` 建文件、`read/write`
+  回读、`fstat` 对账、`lseek` 与 `pread` 的位置对照、`chdir/getcwd` 与相对路径）；
+- 每段独立打 marker（`UVFS_NS_S1..S4` + 段内 `UVFS_NS_FAIL <stage>`），
+  失败即 exit(5)，便于串口一眼定位；
+- `scripts/kshell/vfs_ns_smoke.txt` 在 J6 跑一次全量；J2–J5 各跳用同一程序
+  的同名脚本做增量验收（新增段落即时可见，不另建程序、不改 initramfs 条目结构）。
+
+### D-i 排在 0.2.1 之前（已拍板，2026-12-14）
+
+> 设计方原话（要点）：**「肯定得之前」**；0.2.1 之所以是独立版本，是因为内核里
+> 其它依赖还没就位——尤其 `boot.cfg.blob` 的旋钮依赖，**特别是 `uexec` 本身的
+> 文件加载路径要大改**，所以 0.2.0.2 在它之前。
+
+落进本版的写法：0.2.0.2 是 0.2.1 的**前置**，不是可交换的两个切片。理由写死如下，
+避免以后被当成「顺序偏好」：
+
+1. **`uexec` 文件加载路径大改**：0.2.1 要从 initramfs 查表切到 VFS 根，加载器本身
+   是重写；重写前把用户态 syscall 面补齐，加载器重写时不必再回头改调用号/接线。
+2. **`boot.cfg.blob` 旋钮依赖**：0.2.1 的根内容与参数来自 blob，blob 的消费面
+   仍在内核其它子系统里；这些依赖没就位时先做 0.2.0.2 不阻塞任何人。
+3. 结论：**0.2.0.2 判绿 → 才动 0.2.1**；0.2.1 的验收口径不因本版改变。
 
 ---
 
@@ -275,16 +323,15 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 
 ---
 
-## 6. 待拍板（D-g / D-h / D-i）
+## 6. 待拍板（无）
 
-> **D-d（class 归属）、D-e（`pread/pwrite` 实现）、D-f（`newfstatat` flags）、
-> D-j（每进程 fd 数无限）已定**，结论见 §0，不再列。下面 3 项仍待设计方拍板。
+全部决议已收敛到 §0：D-a（权限不强制口径）、D-b（补票四件套）、D-c（不进 WBS）、
+D-d（class 统一 SHADOW）、D-e（`pread/pwrite` 临时 file 快照）、D-f（`newfstatat`
+flags 含 `AT_EMPTY_PATH`）、D-g（`pwrite` 忽略 `O_APPEND`）、D-h（单程序覆盖全部
+VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数无限）。
 
-| # | 问题 | 建议 | 不拍的后果 |
-|---|---|---|---|
-| **D-g** | **`pwrite` 与 `O_APPEND`** | `pwrite` **忽略 `O_APPEND`、按 offset 写**（不推进 `f_pos`、不看 `i_size`），并把这条写进契约 + 测试各一条 | 不定则 append 语义在两条写路径上分叉，属静默行为差异 |
-| **D-h** | **用户测试程序形态** | 单程序 `uvfs_ns`（分 4 段 marker：`UVFS_NS_S1..S4`），每接一批加一段；SCRIPT `vfs_ns_smoke.txt` 在 J6 一次性跑全 | 若每跳一个程序，initramfs 条目与脚本要改 4 次，回归面变大 |
-| **D-i** | **本版排在 0.2.1（溶解 initramfs）前还是后** | 排**前**：用户态主线先把 syscall 面补齐，0.2.1 换根时不用再回头接线 | 不影响本版 J1–J6 内部顺序，只影响插入点 |
+**没有剩余待拍板项**；施工中若发现新的口径缺口，按宪法 §7 单开一跳并回写本文 §0，
+不在实现里「顺手决定」。
 
 ---
 
@@ -314,7 +361,8 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
      行为逐字不变 —— 纯搬家，单独 commit；
   2. `do_mkdir` / `do_rmdir` / `do_unlink`（复用 helper）；
   3. `shadow_try` 门放行 3 个 nr；`shadow_main` 分派 3 个 nr；
-  4. runtime shim 3 个；`uvfs_ns` 第 1 段（mkdir → 相对/绝对路径 rmdir →
+  4. runtime shim 3 个；建 `uvfs_ns` 程序骨架（**唯一**用户态自测程序，D-h：
+     最终覆盖全部 VFS 用户态面）并写 S1 段（mkdir → 相对/绝对路径 rmdir →
      open 创建 → unlink → 负项 open 失败断言）。
 - **文件范围**：`src/user/syscall.cpp`、`userland/0.0/runtime/runtime.cpp`、
   `userland/0.0/include/user_runtime.h`、`userland/0.1/apps/uvfs_ns/main.cpp`（新）、
@@ -352,6 +400,10 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
   门与分派 +5；shim 5；`uvfs_ns` 第 4 段（truncate 缩短后读零、
   ftruncate 增长留洞、fallocate 打洞读零、pwrite 不动 `f_pos` 的显式断言、
   pread 在 `lseek` 之外读到同一字节）。
+  **D-g 专项用例**：`openat(O_APPEND|O_RDWR)` 后 `pwrite(fd, "X", 1, 0)` ——
+  断言字节落在 offset 0、`lseek(fd, 0, SEEK_END)` 结果与写入前一致
+  （既没追加、也没改动 `f_pos`）；同文件再用 `write` 走 append，验证两条
+  写路径各自的位置来源不串。
 - **验收**：第 4 段 marker；`data.tmt` / `errors.tmt` 回归；宿主单测补
   fd 版助手断言；构建 + TCG 绿。
 
@@ -359,6 +411,9 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 
 - **内容**：SCRIPT `scripts/kshell/vfs_ns_smoke.txt`（跑 `uvfs_ns` 全 4 段）；
   全量回归；判绿记录写进本文 §9；`uabi` / `user_runtime.h` 注释与实测对齐。
+  按 D-h，`uvfs_ns` 此时是**该版本 VFS 用户态面的完整自测**：16 个新调用 +
+  已接线 8 个调用中与新调用咬合的部分（`openat/read/write/fstat/lseek/
+  chdir/getcwd`）都在同一个程序里跑，不再另设程序。
 - **判绿表（全部实跑才算过）**：
 
   | 门禁 | 判据 |
@@ -367,7 +422,7 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
   | `scripts/build_image.sh` | EXIT=0，零新警告 |
   | `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
   | TCG `--stop-on '##KSH_READY##'` | `RESULT=KSHELL` 且 `REASON=MATCH` |
-  | SCRIPT `vfs_ns_smoke.txt` | `UVFS_NS_S1..S4` 四段 marker 齐全，`uvfs_ns` exit=0 |
+  | SCRIPT `vfs_ns_smoke.txt` | `UVFS_NS_S1..S4` 四段 marker 齐全，`uvfs_ns` exit=0；D-g 的「pwrite 忽略 O_APPEND 且不动 `f_pos`」断言在 S4 内通过 |
   | SCRIPT 回归 | `vfs_smoke` / `tmpfs_smoke` / `user_0_0_0` / `console_ring_0_1` 全 `failed=0` |
   | SPDB `.tmt` 全矩阵（10 套） | 全 `RESULT=PASS failed=0`（内核语义零变化的硬证据） |
   | 权限口径抽查 | 全部 `.tmt` 与本版新增用例中**不出现 `EACCES`（权限拒绝）断言**；`EPERM` 只允许出现在类型语义（如 `link` 目录）上，不许当权限判据用 |
