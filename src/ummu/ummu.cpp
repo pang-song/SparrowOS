@@ -30,6 +30,7 @@
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "ummu/ummu.h"
+#include "ummu/ensure.h"
 
 #include <stdint.h>
 
@@ -59,6 +60,8 @@ namespace UMMU_ERR {
         constexpr uint8_t BIND             = 5;
         constexpr uint8_t UNBIND           = 6;
         constexpr uint8_t FETCH_PAGE       = 7;   /* pure_mem_fault */
+        constexpr uint8_t FAULT_EFAULT     = 8;   /* 补页几何/order 异常（与 #PF 默认 handler 同码） */
+        constexpr uint8_t HOST_GET         = 9;   /* 跨锁临时 pin 一个 content_host */
     }
 
     namespace REASONS {
@@ -771,6 +774,114 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
     ummu_chunk_put(req->host, req->c, st.pte_new);
     if (res != nullptr) res->pages_new = st.pte_new;
     return k;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 可返回的补页核心（ensure.h）
+ *
+ * 设计方 2026-12-14 拍板（P1）：把 #PF 默认 handler 的取页/裁剪/映射段抽成
+ * 非 noreturn 的 KURD_t 函数，供 user_mem 的 copy 路径同步补页复用。
+ * 输入全部是锁内快照值，不持有 interval / binding 裸指针。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+namespace {
+
+/* 几何异常 / 坏 chunk 的 EFAULT 类 KURD。与 ummu_fault_default.cpp 的
+ * fault_efault_kurd 同码（VMM + 34 + event 8 + EFAULT/14 + ERROR/USER），
+ * 这样 #PF 路径改成调用本核心后，日志里看到的 KURD 逐位不变。 */
+KURD_t ensure_efault_kurd()
+{
+    return KURD_t(result_code::FAIL, 14, module_code::VMM,
+                  UMMU_ERR::LOCATION_CODE_UMMU, UMMU_ERR::EVENTS::FAULT_EFAULT,
+                  level_code::ERROR, err_domain::USER);
+}
+
+} // namespace
+
+KURD_t ummu_host_get(content_host_t* host, KURD_t& kurd)
+{
+    if (host == nullptr) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::HOST_GET,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+    if (!g_ummu_ready) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::HOST_GET,
+                          UMMU_ERR::REASONS::NOT_INITIALISED);
+        return kurd;
+    }
+    /* host_ref 内部只取 host.lock（叶锁），调用方不得已持同一把锁。 */
+    if (!host_ref(host)) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::HOST_GET,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+    kurd = ummu_success(UMMU_ERR::EVENTS::HOST_GET);
+    return kurd;
+}
+
+KURD_t ummu_faultin_page(const ummu_faultin_req* req,
+                         ummu_chunk_map_result* res)
+{
+    if (res != nullptr) res->pages_new = 0;
+    if (req == nullptr || req->as == nullptr || req->host == nullptr) {
+        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+    }
+
+    /* 故障地址 → proxy 窗口内偏移（按页下取整）。快照里的 vbase / vaddr
+     * 都来自同一 binding，vaddr 已保证落在 [vbase, vbase+bytes)。 */
+    const uint64_t off =
+        (req->vaddr - req->vbase + req->host_off) & ~0xFFFull;
+
+    /* 按需取页：get-or-fill + pin。失败返回 nullptr 且 k 里是错误 KURD。 */
+    chunk* c = nullptr;
+    KURD_t k{};
+    c = req->host->ops->chunk_load_or_found(req->host, off, &k);
+    if (c == nullptr) {
+        return k;
+    }
+
+    /* 防御：order 由分配器给出，超出页表最大粒度就视为坏 chunk。 */
+    if (c->order > 18) {
+        ummu_chunk_put(req->host, c, 0);
+        return ensure_efault_kurd();
+    }
+    const uint64_t cbytes = 1ull << (12 + c->order);
+    const uint64_t coff   = off & ~(cbytes - 1);
+    const uint64_t cphys  = c->real_address & ~(cbytes - 1);
+
+    /* binding 的 host 起点必须页对齐（ummu_bind 已校验），按页取整计算。 */
+    const uint64_t b_lo = req->host_off;
+    const uint64_t b_hi = (req->host_off + req->bytes + 0xFFFull) & ~0xFFFull;
+
+    uint64_t lo = coff > b_lo ? coff : b_lo;
+    uint64_t hi = coff + cbytes;
+    if (hi > b_hi) hi = b_hi;
+
+    uint64_t cvirt = req->vbase + (lo - req->host_off);
+    if (hi > lo && cvirt + (hi - lo) > req->vend) {
+        hi = lo + (req->vend - cvirt);
+    }
+    if (hi <= lo) {
+        /* 不该发生：故障页本身就在 binding 内。按内核 bug 处理，别静默恢复。 */
+        ummu_chunk_put(req->host, c, 0);
+        return ensure_efault_kurd();
+    }
+    uint64_t ppn = (cphys + (lo - coff)) >> 12;
+
+    ummu_chunk_map_req mreq{};
+    mreq.as        = req->as;
+    mreq.host      = req->host;
+    mreq.c         = c;
+    mreq.vbase     = cvirt;
+    mreq.phys_base = ppn << 12;
+    mreq.npages    = (hi - lo) >> 12;
+    mreq.prot      = req->prot;
+
+    ummu_chunk_map_result local{};
+    KURD_t mk = ummu_chunk_map(&mreq, res != nullptr ? res : &local);
+    return mk;
 }
 
 /* ════════════════════════════════════════════════════════════════════════

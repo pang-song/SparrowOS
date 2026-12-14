@@ -1,0 +1,67 @@
+#pragma once
+
+/* ════════════════════════════════════════════════════════════════════════
+ * ummu/ensure.h — 可返回的按需补页核心（refactor 自 #PF 默认 handler）
+ *
+ * 背景（设计方 2026-12-14 拍板，P1）：用户内存 copy 路径（user_mem）不再
+ * 依赖用户态 touch 兜底，内核在拷贝时同步补页。为复用 #PF 的取页/映射逻辑，
+ * 把原来写在 ummu_fault_default（[[noreturn]]）里的核心抽成本文件声明的
+ * **可返回 KURD_t** 函数。
+ *
+ * 边界：
+ *   · 本 API 只做「一页（或 chunk 覆盖的一块）的 chunk_load_or_found →
+ *     几何裁剪 → ummu_chunk_map」，不碰 uctx、不 resume/kill。
+ *   · 输入用**快照值**，不用 interval / binding 裸指针：调用方在锁内取快照，
+ *     出锁后不得再解引用可能被 munmap 释放的对象。
+ *   · host 的存活由调用方经 ummu_host_get 保活；本 API 不消费 host 引用，
+ *     chunk 的 pin 由 ummu_chunk_map / ummu_chunk_put 按既有契约消费。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+#include <stdint.h>
+
+#include <abi/os_error_definitions.h>   /* KURD_t */
+#include "memory/memory_base.h"         /* pgaccess */
+
+#include "ummu/ummu.h"                  /* ummu_chunk_map_result / content_host_t */
+
+class AddressSpace;
+
+/* 补页请求（全部是锁内快照值）。
+ *
+ *   as       —— 目标 AddressSpace（调用方保证仍存活）
+ *   host     —— binding 指向的宿主，调用方已 ummu_host_get 保活
+ *   vbase    —— 命中的 binding.vbase（页对齐）
+ *   bytes    —— binding.bytes（页内尾巴允许，裁剪按页取整）
+ *   host_off —— binding.host_off（页对齐）
+ *   vend     —— 所属 interval.vend（VMA 页边界）
+ *   vaddr    —— 故障/目标线性地址（页内任意字节）
+ *   prot     —— interval.prot（PTE 权限来源）
+ */
+struct ummu_faultin_req {
+    AddressSpace*   as       = nullptr;
+    content_host_t* host     = nullptr;
+    uint64_t        vbase    = 0;
+    uint64_t        bytes    = 0;
+    uint64_t        host_off = 0;
+    uint64_t        vend     = 0;
+    uint64_t        vaddr    = 0;
+    pgaccess        prot{};
+};
+
+/* 取一个非绑定引用，给跨锁的 host 保活用。内部包装 ummu.cpp 的 host_ref。
+ * 成功 = result SUCCESS（event = HOST_GET）；失败 = result FAIL。 */
+KURD_t ummu_host_get(content_host_t* host, KURD_t& kurd);
+
+/* 补页核心：等价于 #PF 默认 handler 的 2~4 步，但返回 KURD_t 而非 noreturn。
+ *
+ * res 可为 nullptr；成败都有效（与 ummu_chunk_map 同口径）。
+ * 失败返回 error_kurd()==true 的 KURD：
+ *   · chunk_load_or_found 失败 → 原样透传其 KURD；
+ *   · chunk order 越界 / 几何裁剪为空 → EFAULT（VMM + 34 + event 8）；
+ *   · ummu_chunk_map 失败 → 原样透传其 KURD。
+ * 成功返回 ummu_chunk_map 的 KURD（result SUCCESS）。
+ *
+ * chunk pin 契约与 ummu_chunk_map 一致：进入映射阶段后无论成败都恰好消费
+ * 一次 pin；只有映射前置检查失败（还没写页表）由本函数自行 ummu_chunk_put。 */
+KURD_t ummu_faultin_page(const ummu_faultin_req* req,
+                         ummu_chunk_map_result* res = nullptr);
