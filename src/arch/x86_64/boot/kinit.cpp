@@ -328,6 +328,17 @@ extern "C" void kernel_start()
             init_fatal::halt(SRC_LOC());
         }
 
+        /* B4：原始镜像的所有 boot 期消费者（Phase 3a / Phase 4 / ksym_private_init
+         * 已在 mem_init 后完成 / kshell_view max_pages 计算 / B3 溶解）均已结束；
+         * 此时归还原始 initramfs 物理页（经 FPA BCB + 账本同步）。此后的合法
+         * 运行期消费者只走 VFS 根；initramfs movable 资产静态条目变为
+         * boot-only / dangling，不得再被读取。失败 fail-closed。 */
+        const int release_rc = initramfs_release();
+        if (release_rc != 0) {
+            init_printk("[FATAL] initramfs release failed rc=%d", release_rc);
+            init_fatal::halt(SRC_LOC());
+        }
+
         /* 溶解之后再建 /stdin.txt /stdout.txt /stderr.txt（幂等；同名镜像
          * 文件已存在时只打开不截断）。失败保持既有语义：不 fatal。 */
         const int stdio_rc = vfs_kshell_view_stdio_init();

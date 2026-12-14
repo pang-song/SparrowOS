@@ -293,6 +293,39 @@ bool BCB_fnd_V5::is_free(uint8_t order, uint64_t offset) const
     return bit_get(idx_of(order, offset));
 }
 
+bool BCB_fnd_V5::can_return_block(uint8_t order, uint64_t offset) const
+{
+    if (order > max_order) return false;
+    const uint64_t cnt = 1ull << (max_order - order);
+    if (offset >= cnt) return false;
+    if (bitmap == nullptr) return false;
+
+    // 1) 目标与所有祖先都不得已是 FREE（否则重复释放/落入更大空闲块）。
+    uint64_t off = offset;
+    for (uint8_t a = order; a <= max_order; ++a) {
+        if (is_free(a, off)) return false;
+        if (a < max_order) off >>= 1;
+    }
+
+    // 2) 目标子树内不得有任何 FREE 节点（含内部节点与叶子）。堆编码下
+    //    (order, offset) 节点的全部后裔落在位图下标
+    //    [idx<<order, (idx+1)<<order)。order==0 时无后裔（目标已由上一步检查）。
+    if (order > 0) {
+        const uint64_t node = idx_of(order, offset);
+        const uint64_t lo = node << order;
+        const uint64_t hi = (node + 1) << order;
+        const uint64_t w0 = lo >> 6;
+        const uint64_t w1 = (hi - 1) >> 6;
+        for (uint64_t w = w0; w <= w1; ++w) {
+            uint64_t word = bitmap[w];
+            if (w == w0 && (lo & 63)) word &= ~0ull << (lo & 63);
+            if (w == w1 && (hi & 63)) word &= (1ull << (hi & 63)) - 1;
+            if (word) return false;
+        }
+    }
+    return true;
+}
+
 // ================================================================
 // 分配：选阶 + 目标层扫描（word 并行 + next-fit 游标）
 // ================================================================

@@ -48,8 +48,11 @@ namespace asset_names {
     //   size 0x20 = sizeof(DmesgRing_handoff)（对象区物理基址 + 缓冲区物理基址）。
     //   ⚠ 名字里写死的尺寸必须与 kring_soul.h 的 static_assert 一致。
     inline constexpr const char* ring_log        = "ring_log blob 0x20";
-    // initramfs（movable）：原始镜像原位引用。阶段 A 仍是 kernel 启动期
-    //   /ksym_kernel.ksym 私有化的数据源（ksym_private_init）；阶段 B 溶解后退役。
+    // initramfs（movable）：原始镜像原位引用。boot-only：启动早期消费者 =
+    //   kshell_view max_pages 预算 / ksym_private_init / B3 溶解；B4
+    //   initramfs_release() 归还原始页后，本资产静态条目仍留在 asset view，
+    //   但其指向的物理页已悬垂（dangling after B4 release）——任何运行期
+    //   路径都不得再读该资产。
     inline constexpr const char* initramfs       = "initramfs movable";
     inline constexpr const char* gop_framebuffer = "gop_framebuffer mem";
     inline constexpr const char* hpet_mmio       = "hpet_mmio mem";

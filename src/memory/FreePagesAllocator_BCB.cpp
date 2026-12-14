@@ -387,6 +387,132 @@ KURD_t FreePagesAllocator::BuddyControlBlock::free_buddy_way(phyaddr_t addr, uin
 }
 
 // ================================================================
+// range_all_occupied_no_lock / free_range_pages
+//   「预先占用的连续页区间」归还（init 继承的线性占用块，不来自 alloc）。
+//   与 free_buddy_way 的区别：size 任意、base 任意页对齐；按最大对齐 2^k
+//   块规范分解，逐块校验无 FREE 节点/祖先后 order_return。
+// ================================================================
+
+namespace {
+
+inline uint8_t range_floor_log2_u64(uint64_t v)
+{
+    return static_cast<uint8_t>(63 - __builtin_clzll(v));
+}
+
+/* 在 BCB 相对页偏移 [page_off, page_off+pages) 上按「当前页对齐与剩余页数
+ * 取最大 k」做规范分解；对每块调用 pred(k, block_offset)（返回 false 表示
+ * 校验失败）。返回 false 即某块校验失败。 */
+template <typename Pred>
+bool walk_aligned_blocks(uint64_t page_off, uint64_t pages, uint8_t max_order,
+                         Pred pred)
+{
+    uint64_t p = page_off;
+    uint64_t rem = pages;
+    while (rem > 0) {
+        const uint64_t align_sz =
+            (p == 0) ? (1ull << max_order) : (p & (~p + 1ull));
+        const uint64_t rem_sz = 1ull << range_floor_log2_u64(rem);
+        const uint64_t sz = (align_sz < rem_sz) ? align_sz : rem_sz;
+        const uint8_t k = range_floor_log2_u64(sz);
+        if (!pred(k, p >> k)) return false;
+        p += sz;
+        rem -= sz;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool FreePagesAllocator::BuddyControlBlock::range_all_occupied_no_lock(
+    phyaddr_t addr, uint64_t size) const
+{
+    if (size == 0 || (addr & 0xFFF) != 0 || (size & 0xFFF) != 0)
+        return false;
+    if (addr < base) return false;
+    const uint64_t total_span = 1ull << (max_supprt_order + 12);
+    if (addr - base >= total_span) return false;
+    if (size > total_span - (addr - base)) return false;
+    const uint64_t page_off = (addr - base) >> 12;
+    const uint64_t pages = size >> 12;
+    return walk_aligned_blocks(page_off, pages, max_supprt_order,
+        [this](uint8_t k, uint64_t offset) {
+            return fnd.can_return_block(k, offset);
+        });
+}
+
+KURD_t FreePagesAllocator::BuddyControlBlock::free_range_pages(
+    phyaddr_t addr, uint64_t size)
+{
+    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES;
+
+    const auto make_fail = [](uint16_t reason) {
+        return KURD_t(result_code::FAIL, reason, module_code::MEMORY,
+                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
+                      EVENT_CODE_FREE,
+                      level_code::ERROR, err_domain::CORE_MODULE);
+    };
+    const auto make_success = []() {
+        return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
+                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
+                      EVENT_CODE_FREE,
+                      level_code::INFO, err_domain::CORE_MODULE);
+    };
+
+    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES
+        ::free_results::FAIL_REASONS;
+
+    if (size == 0 || (addr & 0xFFF) != 0 || (size & 0xFFF) != 0)
+        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+    if (!is_addr_belong_to_this_BCB_no_lock(addr) ||
+        !is_addr_belong_to_this_BCB_no_lock(addr + size - 1)) {
+        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+    }
+    if (!fnd.is_adult()) {
+        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+    }
+
+    const uint64_t page_off = (addr - base) >> 12;
+    const uint64_t pages = size >> 12;
+
+    // 先全量校验：任一分解块不满足「全占用」即失败，位图一字不改。
+    if (!walk_aligned_blocks(page_off, pages, max_supprt_order,
+            [this](uint8_t k, uint64_t offset) {
+                return fnd.can_return_block(k, offset);
+            })) {
+        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+    }
+
+    // 再逐块归还：规范分解块互不为祖先；order_return 内部按 V5 规范折叠。
+    bool ok = true;
+    uint64_t failed_p = 0;
+    walk_aligned_blocks(page_off, pages, max_supprt_order,
+        [&](uint8_t k, uint64_t offset) -> bool {
+            KURD_t return_kurd;
+            const uint8_t final_order =
+                fnd.order_return(k, offset, return_kurd);
+            if (final_order >= 0x40) {
+                ok = false;
+                failed_p = offset << k;
+                return false;
+            }
+            // 折叠后的整块（页偏移 offset<<k 向右折叠）作为 cache hint。
+            const uint64_t block_page = offset << k;
+            cache_insert(final_order, block_page >> final_order);
+            return true;
+        });
+    if (!ok) {
+        // 校验阶段已保证可归还；走到这里说明运行时树与预检之间被并发改动，
+        // 或底座内部状态异常。上报具体失败块页偏移，交调用方 fail-closed。
+        (void)failed_p;
+        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+    }
+
+    statistics.free_times_success++;
+    return make_success();
+}
+
+// ================================================================
 // free_pages_flush → 底座 btree_validation
 // ================================================================
 

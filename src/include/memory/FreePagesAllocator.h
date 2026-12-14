@@ -212,6 +212,15 @@ public:
             phyaddr_t base,
             uint64_t size
         );
+        // 归还「预先占用」的一段连续页（地址/长度页对齐，任意页数/对齐）。
+        // 与 free_buddy_way / free_exact_pages 的契约不同：不要求 size 为
+        // 2 的幂、不假设块由本 BCB 的 alloc 形态产生。校验区间内每个最大
+        // 对齐块都处于全占用态（无 FREE 节点/祖先），再按最大对齐 2^k 块
+        // 规范分解逐块 order_return；先全量校验后修改，校验失败不改位图。
+        // 调用方须持有本 BCB 的 lock（与 free() 同口径）。
+        KURD_t free_range_pages(phyaddr_t base, uint64_t size);
+        // 只读预检：区间内全部分解块均可归还（不修改位图）。
+        bool range_all_occupied_no_lock(phyaddr_t base, uint64_t size) const;
         // ── 精确页分配 / 精确返还（BCB 层独立入口，FPA 尚未接线）──
         // allocate_exact_pages:
         //   size 按 4K 上取整得 N 页；按最小上界 order 找到候选块后，
@@ -274,6 +283,14 @@ public:
     // 传错会命中 TARGET_NOT_FREE / 静默释放相邻块（V5 底座无法区分
     // OCCUPIED 与 NONLEAF），调用方必须配对。
     static KURD_t free(phyaddr_t base, uint64_t size, bool exact = false);
+    // 归还一段「预先占用」的连续物理页区间（如 init 时代登记的 initramfs
+    // 线性区间）：base / size 均须 4K 对齐、任意页数/任意起始对齐。要求
+    // 区间内每页在 page_frame_state_mgr 账本中状态均为 expected_state，
+    // 且对应 BCB 中无任何 FREE 节点/祖先，否则 fail-closed 不修改任何状态。
+    // 成功后按最大对齐 2^k 块逐块 order_return、账本翻 free 并累计 free_count。
+    // 前置：boot 期单线程调用（跨 BCB 时先全量预检再逐段提交）。
+    static KURD_t free_range(phyaddr_t base, uint64_t size,
+                             page_state_t expected_state);
     static fpa_stats get_fpa_stats();//当前本地 CPU 的统计数据，必须在 second_stage 初始化完成后才可以调用，否则行为未定义
     static fpa_stats get_fpa_stats(uint64_t pid);//pid 为处理器 id，必须在 second_stage 初始化完成后才可以调用，否则行为未定义，不提供锁保护
     static fpa_stats get_fpa_stats_all();//所有统计信息的总计，除 bcb_scan_max 是取最大，其他字段是求和，不在锁保护下

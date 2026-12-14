@@ -273,7 +273,7 @@ VFS 预期睡眠锁序（外 → 内）：
 | `GS_complex::tokens_lock` | spinlock | `tokens[]` | arch | 待补 | 待登记 |
 | `interrupt_manage_lock` | spinlock | 中断信息通路（低频全局大锁） | arch | 待补 | 待登记 |
 | `FPA_modify` | spinlock | FPA 元数据 | memory | 待补 | 待登记 |
-| `BuddyControlBlock::lock` | trylock | BCB 空闲链表 / bitmap（`FreePagesAllocator::alloc` try-lock 失败即换下一个 BCB；`free` 用阻塞 spin） | memory | **最低（层 1）**：`… > GMlock > bcb.lock`；锁内不做 I/O / 分配 | **2026-12-07 登记** |
+| `BuddyControlBlock::lock` | trylock | BCB 空闲链表 / bitmap（`FreePagesAllocator::alloc` try-lock 失败即换下一个 BCB；`free` / `free_range` 用阻塞 spin；`free_range` 仅 boot 期单线程调用） | memory | **最低（层 1）**：`… > GMlock > bcb.lock`；锁内不做 I/O / 分配 | **2026-12-07 登记**；2026-12-15 B4 增加 `free_range` 调用（锁类型/层级不变） |
 | ~~`hcb_lock`~~ | — | ~~heap 控制块~~ | memory | **已删除**：2026-12-12 M4 辞旧，旧 flat bitmap / HCB 路径整体移除；分配器锁改为 kemalloc 的 bin/extent/pagemap/meta_pool/cache（见下一组） | 2026-11-17 止血；2026-12-07 补锁序层；**2026-12-12 删除（M4）** |
 | `kspace_vm_table_t::lock` | spinlock | 内核 VA 区间红黑树（节点指针 / 旋转 / `last_alloc_end`） | memory | **层 3**：`modify_lock > 本锁`。**必须 irq-save**（2026-12-07 从裸 `lock()` 改为 `spinlock_interrupt_about_guard`）。临界区内允许 `new`/`delete` 节点（§3.4.1 受控例外）；锁内不做 I/O（`all_node_print` / `snapshot_after` 均为锁内拷贝、锁外输出） | **新增 2026-12-07** |
 | `KspacePageTable::GMlock` | spinlock | 内核页表结构（`kspaceUPpdpt` 及下层 PD/PT 写入） | memory | **层 2**：`table_lock > GMlock > bcb.lock`；`modify_lock > GMlock`。**禁止持本锁分配**（见 §3.4.1 条件 4） | **新增 2026-12-07；2026-12-12 删除 hcb_lock 边（M4）** |

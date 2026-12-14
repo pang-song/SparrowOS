@@ -27,6 +27,11 @@
  *
  * 不涉及锁改动：只通过 VFS 语义层（vfs_mkdir/vfs_open/vfs_write/
  * vfs_set_owner）访问 tmpfs，内部锁序沿用既有纪律。
+ *
+ * B4：同文件末尾的 initramfs_release() 在溶解成功后归还原始镜像物理页
+ * （按 Phase 2.5 登记口径计算页对齐区间，经 FreePagesAllocator::free_range
+ * 归还 BCB + 同步页状态账本为 free）。成功后 initramfs movable 资产静态条目
+ * 变为 boot-only / dangling after B4 release，运行期不得再读。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include "vfs/initramfs_dissolve.h"
@@ -39,6 +44,8 @@
 #include "abi/asset_names.h"             /* asset_names::initramfs */
 #include "abi/boot.h"                    /* movable_file_entry_t */
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
+#include "memory/FreePagesAllocator.h"   /* B4：FreePagesAllocator::free_range */
+#include "memory/page_frame_state_mgr.h" /* B4：释放前页状态核对 */
 #include "vfs/view.h"                    /* vfs_view_t */
 #include "vfs/open.h"                    /* vfs_open/vfs_mkdir/vfs_write/vfs_set_owner */
 #include "vfs/file.h"                    /* file_t / vfs_file_put */
@@ -448,5 +455,137 @@ int initramfs_dissolve(vfs_view_t* view)
               static_cast<unsigned long long>(max_inodes),
               static_cast<unsigned long long>(plan.data_pages),
               static_cast<unsigned long long>(max_pages));
+    return 0;
+}
+
+/* ── B4：归还原始 initramfs 页 ────────────────────────────────────────────
+ * 释放范围必须与 init Phase 2.5 initramfs_mark_used() 登记口径一致：
+ *   base_pa   = asset.base_ppn << 12（页对齐）
+ *   ramfs_size= align_up(asset.size, 4096)          // 真实 file_size 向上取整
+ *   ramfs_lo  = align_down(base_pa, 4096)
+ *   ramfs_hi  = align_up(base_pa + ramfs_size, 4096)
+ * 不能用真实 file_size 直接算释放长度；不能只 state_set(free)（BCB 会分叉）。
+ * 失败返回负 -errno 并打印具体 base/len/期望/实际与原因，由调用方 fail-closed。
+ * 成功后 initramfs movable 资产静态条目仍留在 asset view，但其所指物理页
+ * 已归还 = dangling after B4 release，任何后续读取都是 use-after-free。 */
+int initramfs_release()
+{
+    const asset_view_entry* e = asset_find(asset_names::initramfs);
+    if (e == nullptr || e->data == nullptr ||
+        e->kind != ASSET_KIND_MOVABLE_FILE ||
+        e->desc_size != sizeof(movable_file_entry_t)) {
+        init_printk("[vfs] initramfs release failed: movable asset missing/invalid\n");
+        return -static_cast<int>(EINVAL_V);
+    }
+    const movable_file_entry_t file =
+        *static_cast<const movable_file_entry_t*>(e->data);
+    if (file.base_ppn == 0 ||
+        file.base_ppn > (~static_cast<uint64_t>(0) >> 12)) {
+        init_printk("[vfs] initramfs release failed: invalid base_ppn=0x%llx\n",
+                    static_cast<unsigned long long>(file.base_ppn));
+        return -static_cast<int>(EINVAL_V);
+    }
+    if (file.size == 0) {
+        init_printk("[vfs] initramfs release failed: empty asset size\n");
+        return -static_cast<int>(EINVAL_V);
+    }
+
+    constexpr uint64_t kPage = 4096;
+    if (file.size > ~static_cast<uint64_t>(0) - (kPage - 1)) {
+        init_printk("[vfs] initramfs release failed: size overflow size=0x%llx\n",
+                    static_cast<unsigned long long>(file.size));
+        return -static_cast<int>(EOVERFLOW_V);
+    }
+    const uint64_t base_pa = file.base_ppn << 12;
+    const uint64_t ramfs_size = (file.size + (kPage - 1)) & ~(kPage - 1);
+    if (base_pa > ~static_cast<uint64_t>(0) - ramfs_size) {
+        init_printk("[vfs] initramfs release failed: end address overflow "
+                    "base=0x%llx ramfs_size=0x%llx\n",
+                    static_cast<unsigned long long>(base_pa),
+                    static_cast<unsigned long long>(ramfs_size));
+        return -static_cast<int>(EOVERFLOW_V);
+    }
+    const uint64_t img_end = base_pa + ramfs_size;
+    if (img_end > ~static_cast<uint64_t>(0) - (kPage - 1)) {
+        init_printk("[vfs] initramfs release failed: align_up overflow\n");
+        return -static_cast<int>(EOVERFLOW_V);
+    }
+    const uint64_t ramfs_lo = base_pa & ~(kPage - 1);
+    const uint64_t ramfs_hi = (img_end + (kPage - 1)) & ~(kPage - 1);
+    if (ramfs_hi <= ramfs_lo) {
+        init_printk("[vfs] initramfs release failed: empty page range\n");
+        return -static_cast<int>(EINVAL_V);
+    }
+    const uint64_t len = ramfs_hi - ramfs_lo;
+    const uint64_t pages = len >> 12;
+
+    /* 释放前核对账本：initramfs 页必须在 Phase 2.5 登记为 kernel_file_property
+     * 且此后未被其他路径改写。不符则打印具体期望/实际与首处不符页，不静默泄漏。 */
+    if (!page_frame_state_mgr::kind_check(
+            ramfs_lo, pages, page_state_t::kernel_file_property)) {
+        phyaddr_t bad_pa = ramfs_lo;
+        uint32_t actual = 0xFFFFFFFFu;
+        bool query_ok = true;
+        for (uint64_t p = 0; p < pages; ++p) {
+            page_state_t st{};
+            const uint64_t pa = ramfs_lo + (p << 12);
+            if (page_frame_state_mgr::state_query(pa, &st) != 0) {
+                bad_pa = pa; query_ok = false; break;
+            }
+            if (st != page_state_t::kernel_file_property) {
+                bad_pa = pa; actual = static_cast<uint32_t>(st); break;
+            }
+        }
+        init_printk("[vfs] initramfs release failed: page state mismatch "
+                    "base=0x%llx len=0x%llx pages=%llu expected=%u actual=%u "
+                    "at_pa=0x%llx%s\n",
+                    static_cast<unsigned long long>(ramfs_lo),
+                    static_cast<unsigned long long>(len),
+                    static_cast<unsigned long long>(pages),
+                    static_cast<unsigned>(page_state_t::kernel_file_property),
+                    static_cast<unsigned>(actual),
+                    static_cast<unsigned long long>(bad_pa),
+                    query_ok ? "" : " (state_query failed)");
+        return -static_cast<int>(EIO_V);
+    }
+
+    const uint64_t free_pages_before =
+        FreePagesAllocator::get_free_bytes() >> 12;
+    const KURD_t fk = FreePagesAllocator::free_range(
+        ramfs_lo, len, page_state_t::kernel_file_property);
+    if (error_kurd(fk)) {
+        init_printk("[vfs] initramfs release failed: base=0x%llx len=0x%llx "
+                    "pages=%llu kurd=0x%llx\n",
+                    static_cast<unsigned long long>(ramfs_lo),
+                    static_cast<unsigned long long>(len),
+                    static_cast<unsigned long long>(pages),
+                    static_cast<unsigned long long>(kurd_get_raw(fk)));
+        return -static_cast<int>(EIO_V);
+    }
+    const uint64_t free_pages_after =
+        FreePagesAllocator::get_free_bytes() >> 12;
+    if (free_pages_after < free_pages_before ||
+        free_pages_after - free_pages_before != pages) {
+        init_printk("[vfs] initramfs release failed: free_pages mismatch "
+                    "base=0x%llx pages=%llu free_pages=%llu->%llu "
+                    "(delta=%llu expected=%llu)\n",
+                    static_cast<unsigned long long>(ramfs_lo),
+                    static_cast<unsigned long long>(pages),
+                    static_cast<unsigned long long>(free_pages_before),
+                    static_cast<unsigned long long>(free_pages_after),
+                    static_cast<unsigned long long>(
+                        free_pages_after >= free_pages_before
+                            ? free_pages_after - free_pages_before : 0),
+                    static_cast<unsigned long long>(pages));
+        return -static_cast<int>(EIO_V);
+    }
+
+    init_printk("[vfs] initramfs released: pa=0x%llx pages=%llu bytes=%llu "
+                "free_pages=%llu->%llu\n",
+                static_cast<unsigned long long>(ramfs_lo),
+                static_cast<unsigned long long>(pages),
+                static_cast<unsigned long long>(len),
+                static_cast<unsigned long long>(free_pages_before),
+                static_cast<unsigned long long>(free_pages_after));
     return 0;
 }

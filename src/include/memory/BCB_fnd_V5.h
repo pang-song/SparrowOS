@@ -55,6 +55,10 @@ public:
 
     // ── 查询 ──
     bool is_free(uint8_t order, uint64_t offset) const;
+    // 该 (order, offset) 节点是否可被归还：目标及所有祖先均不得为 FREE，
+    // 且目标子树内不得残留任何 FREE 节点（= 整块当前确实处于被占用态，
+    // 兼容"init 时代以全 0 叶子继承的线性占用区间"）。只读，不加锁。
+    bool can_return_block(uint8_t order, uint64_t offset) const;
     bool order_exist_check(uint8_t order) const {
         return order < ORDER_COUNT && free_count[order] > 0;
     }

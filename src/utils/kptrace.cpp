@@ -94,6 +94,9 @@ void ksym_private_init()
     if (s_ksym_private.state == 1) return;
 
     // ① 从资产视图找到原始 initramfs 镜像（movable：{base_ppn, size}）。
+    //     boot-only：本函数在 basic_init 的 mem_init() 后立即调用一次（早于
+    //     B4 initramfs_release）；成功后 state==1 幂等短路，B4 之后资产悬垂
+    //     （dangling after B4 release），不得再进入本路径。
     const asset_view_entry* e = asset_find(asset_names::initramfs);
     if (!e || !e->data || e->kind != ASSET_KIND_MOVABLE_FILE ||
         e->desc_size != sizeof(movable_file_entry_t)) {

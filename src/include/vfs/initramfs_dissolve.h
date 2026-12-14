@@ -58,3 +58,15 @@ inline bool initramfs_path_is_no_dissolve(const char* path)
  * 成功 0（打印 `[vfs] initramfs dissolved: files=... dirs=... skipped=...
  * bytes=...`）；失败返回负 -errno 并打印原因。 */
 int initramfs_dissolve(vfs_view_t* view);
+
+/* B4：归还原始 initramfs 物理页（docs §5 B4）。
+ * 必须在 initramfs_dissolve 成功后、且确认所有 boot 期消费者（ksym_private_init /
+ * Phase 3a / Phase 4 / VFS max_pages 计算 / B3 溶解）已用完原始镜像后调用；
+ * 释放范围按 Phase 2.5 登记口径：base_ppn<<12 起、align_up(file_size,4K) 页。
+ * 释放前核对所有页状态 == kernel_file_property，经 FreePagesAllocator::free_range
+ * 归还 BCB 并同步账本为 free；成功后打印 `[vfs] initramfs released: pa=...
+ * pages=... bytes=... free_pages=before->after`。
+ * 失败返回负 -errno 并打印具体原因（调用方 fail-closed halt）。
+ * ⚠ 释放后 `initramfs movable` 资产静态条目 = boot-only / dangling after
+ *   B4 release：任何运行期路径都不得再读该资产或原始镜像地址。 */
+int initramfs_release();

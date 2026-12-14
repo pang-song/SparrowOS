@@ -742,6 +742,189 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     }
     return success;
 }
+// 归还「预先占用」的连续物理页区间（initramfs 等 init 时代登记页）。
+// 设计要点：
+//   1) 与 free(base,size,exact) 不同：initramfs 既不是 buddy 整块分配也不是
+//      exact 前缀分解的产物，而是被 BCB 构造函数按账本状态继承为"全 0 叶子"
+//      的线性占用区；size/起始地址均不保证 2^k 对齐。
+//   2) 先全量预检（跨 BCB 同样先全部验证）再修改：账本每页必须 == expected_state，
+//      且每段按最大对齐 2^k 块分解后每块均可归还（无 FREE 节点/祖先）。
+//   3) 修改阶段：BCB 锁内 free_range_pages 逐块 order_return；出锁后按
+//      idx_base_state_set 把账本翻 free（与 free() 同口径）。成功后统计
+//      free_count++、preferred BCB 指向最后一段。
+//   4) 调用前提：boot 期单线程（B4 位于 kernel_start 早期，AP 未启、IF=0）；
+//      若未来运行期并发使用需额外全局串行化。
+KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
+                                      page_state_t expected_state)
+{
+    KURD_t success = default_success();
+    KURD_t fail = default_error();
+    success.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_FREE;
+    fail.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_FREE;
+
+    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::free_results;
+    auto make_bad_range = [&]() -> KURD_t {
+        KURD_t r = fail;
+        r.reason = FAIL_REASONS::FAIL_REASON_CODE_BASE_NOT_BELONG;
+        return r;
+    };
+
+    if (size == 0 || (base & 0xFFF) != 0 || (size & 0xFFF) != 0) {
+        init_printk("[FPA] free_range rejected: bad base=0x%lx size=0x%lx "
+                    "(need 4K aligned, nonzero)\n",
+                    (unsigned long)base, (unsigned long)size);
+        return make_bad_range();
+    }
+    if (BCBS == nullptr || BCB_count == 0) return make_bad_range();
+    const phyaddr_t end = base + size;
+    if (end < base) {
+        init_printk("[FPA] free_range rejected: overflow base=0x%lx size=0x%lx\n",
+                    (unsigned long)base, (unsigned long)size);
+        return make_bad_range();
+    }
+
+    // 二分找包含 addr 的 BCB：最后一个 base <= addr。
+    auto locate_bcb = [&](phyaddr_t addr, uint64_t* out_idx,
+                          phyaddr_t* out_base, uint64_t* out_span) -> bool {
+        uint64_t lo = 0, hi = BCB_count;
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo) >> 1);
+            if (BCBS[mid].get_base() <= addr) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == 0) return false;
+        const uint64_t idx = lo - 1;
+        BuddyControlBlock& b = BCBS[idx];
+        const phyaddr_t bbase = b.get_base();
+        const uint8_t order = b.get_max_order();
+        if (order >= 52) return false;
+        const uint64_t span = 1ull << (order + 12);
+        if (addr < bbase || addr - bbase >= span) return false;
+        *out_idx = idx; *out_base = bbase; *out_span = span;
+        return true;
+    };
+
+    // ── Pass 1：全量预检（账本状态 + BCB 树内全占用），不做任何修改 ──
+    {
+        phyaddr_t cur = base;
+        while (cur < end) {
+            uint64_t idx = 0; phyaddr_t bbase = 0; uint64_t span = 0;
+            if (!locate_bcb(cur, &idx, &bbase, &span)) {
+                init_printk("[FPA] free_range precheck: no BCB covers pa=0x%lx "
+                            "(range base=0x%lx len=0x%lx)\n",
+                            (unsigned long)cur, (unsigned long)base,
+                            (unsigned long)size);
+                return make_bad_range();
+            }
+            const phyaddr_t piece_hi =
+                (end < bbase + span) ? end : (bbase + span);
+            const uint64_t piece_len = piece_hi - cur;
+            BuddyControlBlock& bcb = BCBS[idx];
+            const uint64_t base_idx = bcb.get_pages_arr_base_idx();
+            if (base_idx == ~0ULL) {
+                init_printk("[FPA] free_range precheck: BCB[%lu] pages_arr_base_idx invalid\n",
+                            (unsigned long)idx);
+                return make_bad_range();
+            }
+            const uint64_t offset_pages = (cur - bbase) >> 12;
+            const uint64_t pages = piece_len >> 12;
+            if (!page_frame_state_mgr::idx_base_kind_check(
+                    base_idx + offset_pages, pages, expected_state)) {
+                // 打印具体第一处不符页（期望/实际/失败原因），不静默泄漏。
+                phyaddr_t bad_pa = cur;
+                bool found_bad = false;
+                uint32_t actual = 0xFFFFFFFFu;
+                for (uint64_t p = 0; p < pages; ++p) {
+                    page_state_t st{};
+                    if (page_frame_state_mgr::idx_base_state_query(
+                            base_idx + offset_pages + p, &st) != 0) {
+                        bad_pa = cur + (p << 12);
+                        found_bad = true;
+                        break;
+                    }
+                    if (st != expected_state) {
+                        bad_pa = cur + (p << 12);
+                        actual = static_cast<uint32_t>(st);
+                        found_bad = true;
+                        break;
+                    }
+                }
+                init_printk("[FPA] free_range precheck: ledger state mismatch "
+                            "base=0x%lx len=0x%lx expected=%u actual=%u at_pa=0x%lx%s\n",
+                            (unsigned long)base, (unsigned long)size,
+                            (unsigned)expected_state,
+                            (unsigned)actual, (unsigned long)bad_pa,
+                            found_bad ? "" : " (range/idx invalid)");
+                return make_bad_range();
+            }
+            {
+                spintrylock_spin_guard _g(bcb.lock);
+                if (!bcb.range_all_occupied_no_lock(cur, piece_len)) {
+                    init_printk("[FPA] free_range precheck: BCB[%lu] range not "
+                                "fully occupied: pa=0x%lx len=0x%lx\n",
+                                (unsigned long)idx, (unsigned long)cur,
+                                (unsigned long)piece_len);
+                    return make_bad_range();
+                }
+            }
+            cur = piece_hi;
+        }
+    }
+
+    // ── Pass 2：逐段提交（BCB 锁内归还 → 出锁账本翻 free） ──
+    uint64_t last_bcb_idx = 0;
+    {
+        phyaddr_t cur = base;
+        while (cur < end) {
+            uint64_t idx = 0; phyaddr_t bbase = 0; uint64_t span = 0;
+            if (!locate_bcb(cur, &idx, &bbase, &span)) return make_bad_range();
+            const phyaddr_t piece_hi =
+                (end < bbase + span) ? end : (bbase + span);
+            const uint64_t piece_len = piece_hi - cur;
+            BuddyControlBlock& bcb = BCBS[idx];
+            KURD_t bcb_kurd{};
+            {
+                spintrylock_spin_guard _g(bcb.lock);
+                bcb_kurd = bcb.free_range_pages(cur, piece_len);
+                if (error_kurd(bcb_kurd)) {
+                    init_printk("[FPA] free_range failed: BCB[%lu] free_range_pages "
+                                "pa=0x%lx len=0x%lx kurd=0x%lx\n",
+                                (unsigned long)idx, (unsigned long)cur,
+                                (unsigned long)piece_len,
+                                (unsigned long)kurd_get_raw(bcb_kurd));
+                    return bcb_kurd;
+                }
+            }
+            const uint64_t base_idx = bcb.get_pages_arr_base_idx();
+            const uint64_t offset_pages = (cur - bbase) >> 12;
+            const uint64_t pages = piece_len >> 12;
+            if (base_idx == ~0ULL ||
+                page_frame_state_mgr::idx_base_state_set(
+                    base_idx + offset_pages, pages, page_state_t::free) != 0) {
+                init_printk("[FPA] free_range ledger update failed: pa=0x%lx len=0x%lx\n",
+                            (unsigned long)cur, (unsigned long)piece_len);
+                return make_bad_range();
+            }
+            last_bcb_idx = idx;
+            cur = piece_hi;
+        }
+    }
+
+    if (processors_preffered_bcb_idx != nullptr) {
+        uint64_t cpu_count = fpa_get_cpu_count();
+        if (cpu_count == 0) cpu_count = 1;
+        uint64_t pid = fast_get_processor_id();
+        if (pid >= cpu_count) pid %= cpu_count;
+        processors_preffered_bcb_idx[pid] = last_bcb_idx;
+    }
+    uint64_t cpu_count = fpa_get_cpu_count();
+    if (cpu_count == 0) cpu_count = 1;
+    uint64_t pid = fast_get_processor_id();
+    if (pid >= cpu_count) pid %= cpu_count;
+    if (statistics_arr != nullptr) statistics_arr[pid].free_count++;
+    return success;
+}
+
 fpa_stats FreePagesAllocator::get_fpa_stats()
 {
     return get_fpa_stats(fast_get_processor_id());

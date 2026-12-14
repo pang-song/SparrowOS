@@ -86,6 +86,8 @@ uint64_t read_knob(const char* key, uint64_t def, int lo, int hi,
 }
 
 /* 读 initramfs movable 资产的字节数。
+ * boot-only：只在 root_init 首次建根时调用（B4 释放原镜像之前）；root_init
+ * 幂等短路后不会再读，B4 release 之后该资产悬垂（dangling after B4 release）。
  * 资产缺失/形状非法 → 返回 false 并打 WARNING，调用方按 0 页处理
  * （最终上限仍由 acclaim 保底，不阻止 kshell 起来）。 */
 bool read_initramfs_bytes(uint64_t* out_bytes)
