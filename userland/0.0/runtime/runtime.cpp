@@ -110,6 +110,44 @@ long syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
 
 }  /* namespace */
 
+/* ── 用户串驻地化（VFS shim 的统一兜底）──────────────────────────────
+ *
+ * 内核 `copy_cstr_from_user` 走 `user_mem::read_span`，它只读**已驻留**的
+ * 用户页，不替用户触发缺页（见 vfs_0.2.0.2_usercall_draft.md §9 遗留口径 e）。
+ * 而 ELF 的 PT_LOAD 是懒映射：一个程序的 .text/.rodata 一旦超过一页，
+ * 路径字面量就可能落在还没被用户态碰过的第二页上 —— 运行时第一次访问它
+ * 恰好发生在 syscall 里，内核直接返回 -EFAULT。
+ *
+ * 修法放在共享 runtime：凡是把 **cstring**（路径 / symlink target）交给内核
+ * 的 shim，入口先在用户态逐字节读到 NUL，让承载该串的页落地。这样调用方
+ * 不必为每个字面量手写 touch_str（uvfs_ns 那种写法仍是显式纪律，见
+ * `userland/0.1/apps/uvfs_ns/main.cpp` 文件头），而 `uvfs` / `uvfs_check`
+ * 这类 0.2.0.1 老程序也不会因为 runtime 变长而静默 -EFAULT。
+ *
+ * 边界（有意不做）：
+ *   · 只碰 cstring，不碰 read/write/getdents 的数据缓冲 —— 那些长度由调用
+ *     方声明，调用方本来就要 pre_touch（内核同样不补页），替它扫一遍会
+ *     掩盖调用方的真实缺陷。
+ *   · 上限 4096（内核 VFS_PATH_MAX）：串在 4 KiB 内没有 NUL 就停手，让内核
+ *     按原口径返回 -ENAMETOOLONG，不在用户态死循环。
+ *   · nullptr 直接跳过：坏指针仍由内核判 -EFAULT，语义不变。 */
+namespace {
+
+/* 单实例、不内联：13 个路径类 shim 各长几百字节会把共享
+ * user_relaxed.ld 的两页 .text 预算顶穿（.data 钉在 0x403180），
+ * 一个 out-of-line 助手只让每个 shim 多一条 call。 */
+__attribute__((noinline)) void uabi_touch_cstr(const char* s)
+{
+    if (s == nullptr) return;
+    constexpr unsigned long kCap = 4096;
+    const volatile char* p = s;
+    for (unsigned long i = 0; i < kCap; ++i) {
+        if (p[i] == '\0') return;
+    }
+}
+
+}  /* namespace */
+
 extern "C" long user_mmap(void* addr, unsigned long length, unsigned long prot,
                           unsigned long flags, long fd, unsigned long offset)
 {
@@ -172,6 +210,7 @@ extern "C" [[noreturn]] void user_exit_group(int status)
 extern "C" long user_openat(int dirfd, const char* path,
                             unsigned long flags, unsigned long mode)
 {
+    uabi_touch_cstr(path);
     return syscall6(UABI_SYS_OPENAT, (u64)(long)dirfd, (u64)path,
                     (u64)flags, (u64)mode, 0, 0);
 }
@@ -202,6 +241,7 @@ extern "C" long user_fstat(int fd, struct sparrow_stat* st)
 /* chdir(80)：rdi=path。成功 0；失败 -errno。 */
 extern "C" long user_chdir(const char* path)
 {
+    uabi_touch_cstr(path);
     return syscall6(UABI_SYS_CHDIR, (u64)path, 0, 0, 0, 0, 0);
 }
 
@@ -218,18 +258,21 @@ extern "C" long user_getcwd(char* buf, unsigned long size)
 /* mkdir(83)：rdi=path rsi=mode。mode 只落字段，不做权限判定（D-a）。 */
 extern "C" int user_mkdir(const char* path, unsigned long mode)
 {
+    uabi_touch_cstr(path);
     return (int)syscall6(UABI_SYS_MKDIR, (u64)path, (u64)mode, 0, 0, 0, 0);
 }
 
 /* rmdir(84)：rdi=path。成功 0，失败 -errno。 */
 extern "C" int user_rmdir(const char* path)
 {
+    uabi_touch_cstr(path);
     return (int)syscall6(UABI_SYS_RMDIR, (u64)path, 0, 0, 0, 0, 0);
 }
 
 /* unlink(87)：rdi=path。成功 0，失败 -errno。 */
 extern "C" int user_unlink(const char* path)
 {
+    uabi_touch_cstr(path);
     return (int)syscall6(UABI_SYS_UNLINK, (u64)path, 0, 0, 0, 0, 0);
 }
 
@@ -241,12 +284,16 @@ extern "C" int user_unlink(const char* path)
  * 内核侧 flags 恒 0（不扩 renameat2）。成功 0，失败 -errno。 */
 extern "C" int user_rename(const char* oldpath, const char* newpath)
 {
+    uabi_touch_cstr(oldpath);
+    uabi_touch_cstr(newpath);
     return (int)syscall6(UABI_SYS_RENAME, (u64)oldpath, (u64)newpath, 0, 0, 0, 0);
 }
 
 /* link(86)：rdi=oldpath rsi=newpath。成功 0，失败 -errno。 */
 extern "C" int user_link(const char* oldpath, const char* newpath)
 {
+    uabi_touch_cstr(oldpath);
+    uabi_touch_cstr(newpath);
     return (int)syscall6(UABI_SYS_LINK, (u64)oldpath, (u64)newpath, 0, 0, 0, 0);
 }
 
@@ -254,6 +301,8 @@ extern "C" int user_link(const char* oldpath, const char* newpath)
  * target 是链接内容（不要求存在）；linkpath 相对 cwd 解析。 */
 extern "C" int user_symlink(const char* target, const char* linkpath)
 {
+    uabi_touch_cstr(target);
+    uabi_touch_cstr(linkpath);
     return (int)syscall6(UABI_SYS_SYMLINK, (u64)target, (u64)linkpath, 0, 0, 0, 0);
 }
 
@@ -261,6 +310,7 @@ extern "C" int user_symlink(const char* target, const char* linkpath)
  * 返回实际拷贝字节数（**不追加 NUL**），失败 -errno。 */
 extern "C" long user_readlink(const char* path, char* buf, unsigned long bufsiz)
 {
+    uabi_touch_cstr(path);
     return syscall6(UABI_SYS_READLINK, (u64)path, (u64)buf, (u64)bufsiz, 0, 0, 0);
 }
 
@@ -271,6 +321,7 @@ extern "C" long user_readlink(const char* path, char* buf, unsigned long bufsiz)
 /* statfs(137)：rdi=path rsi=用户 sparrow_statfs*。空 path 内核按 -ENOENT。 */
 extern "C" int user_statfs(const char* path, struct sparrow_statfs* st)
 {
+    uabi_touch_cstr(path);
     return (int)syscall6(UABI_SYS_STATFS, (u64)path, (u64)st, 0, 0, 0, 0);
 }
 
@@ -288,6 +339,7 @@ extern "C" long user_getdents64(int fd, void* buf, unsigned long count)
 extern "C" int user_newfstatat(int dirfd, const char* path,
                                struct sparrow_stat* st, unsigned long flags)
 {
+    uabi_touch_cstr(path);
     return (int)syscall6(UABI_SYS_NEWFSTATAT, (u64)(long)dirfd, (u64)path,
                          (u64)st, (u64)flags, 0, 0);
 }
@@ -305,6 +357,7 @@ extern "C" int user_fsync(int fd)
 /* truncate(76)：rdi=path rsi=len。成功 0，失败 -errno。 */
 extern "C" int user_truncate(const char* path, unsigned long len)
 {
+    uabi_touch_cstr(path);
     return (int)syscall6(UABI_SYS_TRUNCATE, (u64)path, (u64)len, 0, 0, 0, 0);
 }
 
