@@ -556,13 +556,14 @@ int64_t vfs_lseek(file_t* f, int64_t off, int whence)
 
 /* ═══════════════════════════════════ fstat ══════════════════════════════ */
 
-int vfs_fstat(file_t* f, sparrow_stat* out)
-{
-    if (!f || !f->f_inode || !out) return vfs_err(EINVAL_V);
-    inode_t* ino = f->f_inode;
+namespace {
 
-    /* 一次 i_lock 内拷完所有可变字段：快照之间不能出现「size 已长、blocks 还旧」
-     * 这类撕裂（§3.9：不睡眠、不分配，锁内只读）。 */
+/* inode → sparrow_stat 的唯一快照点（vfs_fstat / vfs_stat 共用）。
+ * 一次 i_lock 内拷完所有可变字段：快照之间不能出现「size 已长、blocks 还旧」
+ * 这类撕裂（§3.9：不睡眠、不分配，锁内只读）。
+ * 调用者保证 ino / out 非空（入参防御留在各自的导出函数里）。 */
+void fill_stat(inode_t* ino, sparrow_stat* out)
+{
     uint32_t mode, nlink, uid, gid, rdev;
     uint64_t size;
     int64_t  atime_s, mtime_s, ctime_s;
@@ -600,6 +601,14 @@ int vfs_fstat(file_t* f, sparrow_stat* out)
     out->st_atim.tv_sec  = atime_s;  out->st_atim.tv_nsec  = atime_ns;
     out->st_mtim.tv_sec  = mtime_s;  out->st_mtim.tv_nsec  = mtime_ns;
     out->st_ctim.tv_sec  = ctime_s;  out->st_ctim.tv_nsec  = ctime_ns;
+}
+
+} // namespace
+
+int vfs_fstat(file_t* f, sparrow_stat* out)
+{
+    if (!f || !f->f_inode || !out) return vfs_err(EINVAL_V);
+    fill_stat(f->f_inode, out);
     return 0;
 }
 
