@@ -299,6 +299,48 @@ extern "C" int user_fsync(int fd)
 }
 
 /* ------------------------------------------------------------------ */
+/* 2f. 0.2.0.2 尺寸与偏移（class 1 SHADOW；off 有符号按声明透传）        */
+/* ------------------------------------------------------------------ */
+
+/* truncate(76)：rdi=path rsi=len。成功 0，失败 -errno。 */
+extern "C" int user_truncate(const char* path, unsigned long len)
+{
+    return (int)syscall6(UABI_SYS_TRUNCATE, (u64)path, (u64)len, 0, 0, 0, 0);
+}
+
+/* ftruncate(77)：rdi=fd rsi=len。成功 0，失败 -errno。 */
+extern "C" int user_ftruncate(int fd, unsigned long len)
+{
+    return (int)syscall6(UABI_SYS_FTRUNCATE, (u64)(long)fd, (u64)len,
+                         0, 0, 0, 0);
+}
+
+/* fallocate(285)：rdi=fd rsi=mode rdx=off(int64) rcx=len。
+ * off 按有符号看待（负值内核判 -EINVAL）。成功 0，失败 -errno。 */
+extern "C" int user_fallocate(int fd, unsigned long mode, long off,
+                              unsigned long len)
+{
+    return (int)syscall6(UABI_SYS_FALLOCATE, (u64)(long)fd, (u64)mode,
+                         (u64)off, (u64)len, 0, 0);
+}
+
+/* pread(17)：rdi=fd rsi=buf rdx=n rcx=off(int64)。
+ * 显式偏移、不推进 f_pos；返回读到的字节数（可能 short）或 -errno。 */
+extern "C" long user_pread(int fd, void* buf, unsigned long n, long off)
+{
+    return syscall6(UABI_SYS_PREAD, (u64)(long)fd, (u64)buf, (u64)n,
+                    (u64)off, 0, 0);
+}
+
+/* pwrite(18)：rdi=fd rsi=buf rdx=n rcx=off(int64)。
+ * 位置只由 off 决定（忽略 O_APPEND，D-g），不推进 f_pos。 */
+extern "C" long user_pwrite(int fd, const void* buf, unsigned long n, long off)
+{
+    return syscall6(UABI_SYS_PWRITE, (u64)(long)fd, (u64)buf, (u64)n,
+                    (u64)off, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
 /* ------------------------------------------------------------------ */
 extern "C" void (*__init_array_start[])();

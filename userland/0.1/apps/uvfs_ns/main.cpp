@@ -125,6 +125,10 @@ sparrow_stat   g_s3st;
 sparrow_statfs g_s3fs1;
 sparrow_statfs g_s3fs2;
 
+/* S4 的读写缓冲与 fstat 结构体（同样 .bss，先 pre_touch 再交给内核）。 */
+char         g_s4buf[64];
+sparrow_stat g_s4st;
+
 /* 固定串的驻地化：长度已知，直接用 touch_str（见 kstr 的说明）。
  * 返回原指针，方便在调用点内联：`user_symlink(touch_target(), ...)`。 */
 const char* touch_payload()
@@ -485,6 +489,176 @@ void user_main()
         FAIL_STAGE("s3_cleanup_f");
     if (user_rmdir(kstr("/s3")) != 0)
         FAIL_STAGE("s3_cleanup_dir");
+
+    /* ══════════════ S4：尺寸与偏移（truncate/ftruncate/fallocate/pread/pwrite）══════════════ */
+    OK_MARK("UVFS_NS_S4_BEGIN");
+
+    static const char kS4Payload[] = "ABCDEFGH";
+    constexpr unsigned long kS4PayloadLen = sizeof(kS4Payload) - 1;
+
+    /* 1. 建文件写 8 字节，path truncate 到 4：读回 4 字节、再读 EOF ------- */
+    if (user_mkdir(kstr("/s4"), DIR_MODE) != 0)
+        FAIL_STAGE("s4_mkdir");
+    {
+        const long fd = user_openat(AT_FDCWD, kstr("/s4/f"), CREAT_FLAGS, CREAT_MODE);
+        if (fd < 3)
+            FAIL_STAGE("s4_create_f");
+        touch_str(kS4Payload, kS4PayloadLen);
+        if (user_write((int)fd, kS4Payload, kS4PayloadLen) != (long)kS4PayloadLen)
+            FAIL_STAGE("s4_write_f");
+        if (user_close((int)fd) != 0)
+            FAIL_STAGE("s4_close_f_after_write");
+    }
+
+    if (user_truncate(kstr("/s4/f"), 4) != 0)
+        FAIL_STAGE("s4_truncate");
+
+    {
+        const long fd = user_openat(AT_FDCWD, kstr("/s4/f"), O_RDONLY, 0);
+        if (fd < 3)
+            FAIL_STAGE("s4_open_f_ro");
+        pre_touch(g_s4buf);
+        const long got = user_read((int)fd, g_s4buf, kS4PayloadLen);
+        if (got != 4)
+            FAIL_STAGE("s4_truncate_read_len");
+        if (!same_bytes(g_s4buf, kS4Payload, 4))
+            FAIL_STAGE("s4_truncate_read_bytes");
+        pre_touch(g_s4buf);
+        if (user_read((int)fd, g_s4buf, kS4PayloadLen) != 0)
+            FAIL_STAGE("s4_truncate_eof");
+        if (user_close((int)fd) != 0)
+            FAIL_STAGE("s4_close_f_ro");
+    }
+
+    /* 2. ftruncate 增长到 16：offset 4..15 全 0（增长留洞）、size 16 ------ */
+    {
+        const long fd = user_openat(AT_FDCWD, kstr("/s4/f"), O_RDWR, 0);
+        if (fd < 3)
+            FAIL_STAGE("s4_open_f_rw");
+
+        if (user_ftruncate((int)fd, 16) != 0)
+            FAIL_STAGE("s4_ftruncate");
+        if (user_lseek((int)fd, 4, SEEK_SET) != 4)
+            FAIL_STAGE("s4_lseek_4");
+
+        pre_touch(g_s4buf);
+        const long got = user_read((int)fd, g_s4buf, 12);
+        if (got != 12)
+            FAIL_STAGE("s4_grow_hole_len");
+        for (unsigned long i = 0; i < 12; ++i) {
+            if (g_s4buf[i] != 0)
+                FAIL_STAGE("s4_grow_hole_zero");
+        }
+
+        pre_touch(&g_s4st);
+        if (user_fstat((int)fd, &g_s4st) != 0)
+            FAIL_STAGE("s4_fstat_grown");
+        if (g_s4st.st_size != 16)
+            FAIL_STAGE("s4_grown_size");
+
+        /* 3. fallocate 打洞 [0,4)：pread 读全 0、size 仍 16 ----------------- */
+        if (user_fallocate((int)fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                           0, 4) != 0)
+            FAIL_STAGE("s4_fallocate_punch");
+
+        pre_touch(g_s4buf);
+        if (user_pread((int)fd, g_s4buf, 4, 0) != 4)
+            FAIL_STAGE("s4_punch_pread_len");
+        for (unsigned long i = 0; i < 4; ++i) {
+            if (g_s4buf[i] != 0)
+                FAIL_STAGE("s4_punch_zero");
+        }
+
+        pre_touch(&g_s4st);
+        if (user_fstat((int)fd, &g_s4st) != 0)
+            FAIL_STAGE("s4_fstat_punched");
+        if (g_s4st.st_size != 16)
+            FAIL_STAGE("s4_punch_keep_size");
+
+        if (user_close((int)fd) != 0)
+            FAIL_STAGE("s4_close_f_rw");
+    }
+
+    /* 4. D-g 专项：pwrite 忽略 O_APPEND、只看 offset；write 仍走 append --- */
+    {
+        const long fd = user_openat(AT_FDCWD, kstr("/s4/app"),
+                                    O_CREAT | O_RDWR | O_APPEND, CREAT_MODE);
+        if (fd < 3)
+            FAIL_STAGE("s4_open_app");
+
+        touch_str("AB", 2);
+        if (user_write((int)fd, "AB", 2) != 2)
+            FAIL_STAGE("s4_app_write_ab");
+
+        const long end0 = user_lseek((int)fd, 0, SEEK_END);
+        if (end0 != 2)
+            FAIL_STAGE("s4_app_initial_size");
+
+        /* pwrite 到 offset 0：不得追加（size 不变）、不得推进 f_pos。 */
+        touch_str("X", 1);
+        if (user_pwrite((int)fd, "X", 1, 0) != 1)
+            FAIL_STAGE("s4_pwrite_x");
+
+        if (user_lseek((int)fd, 0, SEEK_END) != end0)
+            FAIL_STAGE("s4_pwrite_changed_size");
+
+        pre_touch(g_s4buf);
+        if (user_pread((int)fd, g_s4buf, 1, 0) != 1)
+            FAIL_STAGE("s4_pwrite_readback_len");
+        if (g_s4buf[0] != 'X')
+            FAIL_STAGE("s4_pwrite_byte_at_0");
+
+        /* 同 fd 再 write：O_APPEND 从 i_size 起写（offset 2 = 'Y'，size 3）。 */
+        touch_str("Y", 1);
+        if (user_write((int)fd, "Y", 1) != 1)
+            FAIL_STAGE("s4_append_write_y");
+
+        if (user_lseek((int)fd, 0, SEEK_END) != 3)
+            FAIL_STAGE("s4_append_size");
+
+        pre_touch(g_s4buf);
+        if (user_pread((int)fd, g_s4buf, 1, 2) != 1)
+            FAIL_STAGE("s4_append_readback_len");
+        if (g_s4buf[0] != 'Y')
+            FAIL_STAGE("s4_append_byte_at_2");
+
+        /* pread 不推进 f_pos：前后 SEEK_CUR 相同，且 offset=1 读到 'B'
+         * （与 lseek(1)+read 同一字节，两条路径互不污染）。 */
+        const long cur0 = user_lseek((int)fd, 0, SEEK_CUR);
+        if (cur0 < 0)
+            FAIL_STAGE("s4_seek_cur0");
+
+        pre_touch(g_s4buf);
+        if (user_pread((int)fd, g_s4buf, 1, 1) != 1)
+            FAIL_STAGE("s4_pread_off1_len");
+        if (g_s4buf[0] != 'B')
+            FAIL_STAGE("s4_pread_off1_byte");
+
+        const long cur1 = user_lseek((int)fd, 0, SEEK_CUR);
+        if (cur1 != cur0)
+            FAIL_STAGE("s4_pread_moved_pos");
+
+        if (user_lseek((int)fd, 1, SEEK_SET) != 1)
+            FAIL_STAGE("s4_lseek_1");
+        pre_touch(g_s4buf);
+        if (user_read((int)fd, g_s4buf, 1) != 1)
+            FAIL_STAGE("s4_lseek_read_len");
+        if (g_s4buf[0] != 'B')
+            FAIL_STAGE("s4_lseek_read_byte");
+
+        if (user_close((int)fd) != 0)
+            FAIL_STAGE("s4_close_app");
+    }
+
+    /* 5. 本段收口 + 清理（先删文件，再删目录）------------------------- */
+    OK_MARK("UVFS_NS_S4_OK");
+
+    if (user_unlink(kstr("/s4/f")) != 0)
+        FAIL_STAGE("s4_cleanup_f");
+    if (user_unlink(kstr("/s4/app")) != 0)
+        FAIL_STAGE("s4_cleanup_app");
+    if (user_rmdir(kstr("/s4")) != 0)
+        FAIL_STAGE("s4_cleanup_dir");
 
     OK_MARK("UVFS_NS_ALL_OK");
 

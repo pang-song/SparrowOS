@@ -112,6 +112,28 @@ int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
 int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
                   uint32_t mode, uint64_t off, uint64_t len);
 
+/* ── fd 版截断 / 预分配（0.2.0.2 J5）──
+ * 与路径版共享同一段 inode 校验（truncate_inode / fallocate_inode，open.cpp
+ * 文件内）：类型 / 后端能力 / i_rwsem(write) / 参数白名单完全同源。
+ *   · f 或 f->f_inode 为空 → -EINVAL；
+ *   · vfs_fallocate_at 的参数校验：坏 mode → -EOPNOTSUPP、len==0 →
+ *     -EINVAL、off+len 溢出 → -EFBIG（与路径版同口径）。
+ * 成功 0，失败 -errno。 */
+int vfs_ftruncate(file_t* f, uint64_t size);
+int vfs_fallocate_at(file_t* f, uint32_t mode, uint64_t off, uint64_t len);
+
+/* ── 显式偏移读写（0.2.0.2 J5 / §0 D-e / D-g）──
+ * 不改 `file_ops`：在栈上 placement-new 一个临时 `file_t` 快照（同 inode /
+ * f_op / f_private / f_flags，`f_pos = off`，自带独立 `f_lock`），喂给
+ * `vfs_read` / `vfs_write`。真实 file 的 `f_pos` 不出现在调用链上，
+ * 快照不持 inode 引用、不参与 `f_count`。
+ *   · `pwrite` 的快照清掉 `O_APPEND`：位置只由 off 决定（D-g），不看
+ *     `f_pos` / `i_size`；两条写路径各自只有一种位置来源。
+ *   · `off > INT64_MAX`（按 int64 为负）→ -EINVAL。
+ * 返回短读写字节数 / -errno（与 vfs_read / vfs_write 同口径）。 */
+int64_t vfs_pread(file_t* f, void* kbuf, uint64_t len, uint64_t off);
+int64_t vfs_pwrite(file_t* f, const void* kbuf, uint64_t len, uint64_t off);
+
 /* ── 按路径 statfs（M6-2）──
  * 路径解析**跟随最终符号链接**；空路径（nullptr 或 ""）按 view 根，忽略 base。
  * 跨挂载时取路径最终所在 mount 的 `mnt_sb`；后端无 statfs → -EOPNOTSUPP；

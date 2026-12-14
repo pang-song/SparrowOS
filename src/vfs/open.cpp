@@ -55,6 +55,8 @@
 
 #include "vfs/open.h"
 
+#include <new>                         /* placement new（pread/pwrite 栈上快照） */
+
 #include "vfs/vfs.h"
 #include "abi/usercall_abi.h"          /* O_* / SEEK_* / E*_V / S_I* / sparrow_stat */
 #include "Scheduler/sleep_sync.h"      /* krwlock_shared_guard / krwlock_unique_guard */
@@ -776,6 +778,80 @@ int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
     const int ret = fallocate_inode(ino, mode, off, len);
     path_put(p);
     return ret;
+}
+
+/* ═════════════════════ fd 版 truncate / fallocate（J5）══════════════════ */
+
+/* fd 只是「已解析的 inode + flags」：类型/后端/锁全部复用路径版的
+ * truncate_inode / fallocate_inode，两个入口不可能口径分叉。 */
+int vfs_ftruncate(file_t* f, uint64_t size)
+{
+    if (!f || !f->f_inode) return vfs_err(EINVAL_V);
+    return truncate_inode(f->f_inode, size);
+}
+
+int vfs_fallocate_at(file_t* f, uint32_t mode, uint64_t off, uint64_t len)
+{
+    if (!f || !f->f_inode) return vfs_err(EINVAL_V);
+
+    /* 显式复跑参数白名单：与路径版同口径，且让「空 fd」优先于参数错误
+     * （fd 无效时不会因为 mode 先报 EOPNOTSUPP 而掩盖 EBADF/EINVAL）。 */
+    const int arg = fallocate_args_check(mode, off, len);
+    if (arg != 0) return arg;
+
+    return fallocate_inode(f->f_inode, mode, off, len);
+}
+
+/* ═══════════════════════ 显式偏移读写（J5 / D-e）═════════════════════════ */
+
+namespace {
+
+/* 栈上临时 file 快照的构造（§0 D-e）：
+ *   · 非平凡类型必须 placement new 构造，禁止清零代替构造（宪法 §3.4.1）；
+ *   · 只共享 inode / f_op / f_private / f_flags；f_pos = off；
+ *   · **不持 inode 引用**、不参与真实 file 的 f_count；
+ *   · f_lock 是快照自带的独立实例，不共享真实 file 的锁。
+ * for_write 时清掉 O_APPEND：pwrite 的位置只由 off 决定（D-g）。 */
+void snapshot_init(file_t* snap, file_t* f, uint64_t off, bool for_write)
+{
+    new (snap) file_t{};
+    snap->f_flags   = f->f_flags;
+    if (for_write) snap->f_flags &= ~O_APPEND;
+    snap->f_pos     = off;
+    snap->f_inode   = f->f_inode;
+    snap->f_op      = f->f_op;
+    snap->f_private = f->f_private;
+}
+
+} // namespace
+
+int64_t vfs_pread(file_t* f, void* kbuf, uint64_t len, uint64_t off)
+{
+    if (!f || !f->f_inode) return vfs_err(EINVAL_V);
+    /* 显式偏移按 int64 的有符号语义看：越过 INT64_MAX 视为负偏移。 */
+    if (off > static_cast<uint64_t>(INT64_MAX)) return vfs_err(EINVAL_V);
+
+    alignas(file_t) unsigned char storage[sizeof(file_t)];
+    file_t* snap = reinterpret_cast<file_t*>(storage);
+    snapshot_init(snap, f, off, false);
+
+    const int64_t n = vfs_read(snap, kbuf, len);
+    snap->~file_t();
+    return n;
+}
+
+int64_t vfs_pwrite(file_t* f, const void* kbuf, uint64_t len, uint64_t off)
+{
+    if (!f || !f->f_inode) return vfs_err(EINVAL_V);
+    if (off > static_cast<uint64_t>(INT64_MAX)) return vfs_err(EINVAL_V);
+
+    alignas(file_t) unsigned char storage[sizeof(file_t)];
+    file_t* snap = reinterpret_cast<file_t*>(storage);
+    snapshot_init(snap, f, off, true);
+
+    const int64_t n = vfs_write(snap, kbuf, len);
+    snap->~file_t();
+    return n;
 }
 
 /* ═══════════════════════════════ statfs（按路径）═════════════════════════ */

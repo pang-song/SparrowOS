@@ -3108,6 +3108,86 @@ static void test_fallocate()
         }
     }
 
+    /* ── 6b. J5：fd 版助手（ftruncate / fallocate_at / pread / pwrite）── */
+    {
+        file_t* fd = nullptr;
+        check(vfs_open(view, nullptr, "/fd", O_RDWR | O_CREAT, 0644, &fd) == 0,
+              "fdj5: open /fd");
+        if (fd) {
+            /* ftruncate 与路径版一致：同一文件两种入口得到同一尺寸/内容。 */
+            check(vfs_write(fd, "abcdefghij", 10) == 10, "fdj5: write 10");
+            check(vfs_ftruncate(fd, 4) == 0, "fdj5: ftruncate 4");
+            check_u64(falloc_size(fd), 4, "fdj5: ftruncate size 4");
+
+            char b[16];
+            check(falloc_read_at(fd, 0, b, 4) == 4, "fdj5: read 4");
+            check(std::memcmp(b, "abcd", 4) == 0, "fdj5: [0,4) abcd");
+
+            check(vfs_truncate(view, nullptr, "/fd", 6) == 0,
+                  "fdj5: path truncate 6");
+            check_u64(falloc_size(fd), 6, "fdj5: path truncate size 6");
+
+            /* fallocate_at：mode0 扩展 + KEEP_SIZE/PUNCH 打洞 + 错误面。 */
+            check(vfs_fallocate_at(fd, 0, 0, 4096) == 0,
+                  "fdj5: fallocate_at mode0");
+            check_u64(falloc_size(fd), 4096, "fdj5: fallocate_at grows size");
+            check(vfs_fallocate_at(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                   0, 4) == 0,
+                  "fdj5: fallocate_at punch");
+            check(falloc_read_at(fd, 0, b, 4) == 4, "fdj5: punch read 4");
+            check(bytes_are(reinterpret_cast<uint8_t*>(b), 4, 0),
+                  "fdj5: punched [0,4) zero");
+            check_u64(falloc_size(fd), 4096, "fdj5: punch keeps size");
+            check(vfs_fallocate_at(fd, FALLOC_FL_ZERO_RANGE, 0, 1) == E_OPNOTSUPP,
+                  "fdj5: fallocate_at bad mode -> -EOPNOTSUPP");
+            check(vfs_fallocate_at(fd, 0, 0, 0) == E_INVAL,
+                  "fdj5: fallocate_at len 0 -> -EINVAL");
+
+            /* pread/pwrite 不推进真实 f_pos（§8 R3）。 */
+            check(vfs_lseek(fd, 0, SEEK_SET) == 0, "fdj5: lseek 0");
+            const uint64_t pos0 =
+                static_cast<uint64_t>(vfs_lseek(fd, 0, SEEK_CUR));
+            check(vfs_pwrite(fd, "XY", 2, 8) == 2, "fdj5: pwrite at 8");
+            check_u64(static_cast<uint64_t>(vfs_lseek(fd, 0, SEEK_CUR)), pos0,
+                      "fdj5: pwrite does not move f_pos");
+
+            std::memset(b, 0, sizeof b);
+            check(vfs_pread(fd, b, 2, 8) == 2, "fdj5: pread at 8");
+            check(std::memcmp(b, "XY", 2) == 0, "fdj5: pread bytes");
+            check_u64(static_cast<uint64_t>(vfs_lseek(fd, 0, SEEK_CUR)), pos0,
+                      "fdj5: pread does not move f_pos");
+
+            /* 快照不参与 f_count / 不持 inode 引用：助手前后计数不变。 */
+            const uint32_t cnt0 = fd->f_count;
+            check(vfs_pread(fd, b, 1, 0) == 1, "fdj5: pread count probe");
+            check(vfs_pwrite(fd, "Z", 1, 0) == 1, "fdj5: pwrite count probe");
+            check_u64(fd->f_count, cnt0, "fdj5: snapshot leaves f_count");
+
+            vfs_file_put(fd);
+        }
+
+        /* pwrite 对 O_APPEND 文件不追加：写 offset 0，size 不变（D-g）。 */
+        file_t* ap = nullptr;
+        check(vfs_open(view, nullptr, "/fda", O_RDWR | O_CREAT | O_APPEND,
+                       0644, &ap) == 0, "fdj5: open O_APPEND");
+        if (ap) {
+            check(vfs_write(ap, "ab", 2) == 2, "fdj5: append write ab");
+            const uint64_t end0 = falloc_size(ap);
+            const uint64_t pos1 =
+                static_cast<uint64_t>(vfs_lseek(ap, 0, SEEK_CUR));
+            check(vfs_pwrite(ap, "Q", 1, 0) == 1, "fdj5: pwrite O_APPEND off 0");
+            check_u64(falloc_size(ap), end0, "fdj5: pwrite does not append");
+            check_u64(static_cast<uint64_t>(vfs_lseek(ap, 0, SEEK_CUR)), pos1,
+                      "fdj5: append file f_pos unchanged");
+
+            char q[4];
+            check(vfs_pread(ap, q, 2, 0) == 2, "fdj5: read back pwrite");
+            check(q[0] == 'Q' && q[1] == 'b',
+                  "fdj5: O_APPEND pwrite lands at offset 0");
+            vfs_file_put(ap);
+        }
+    }
+
     /* ── 7. 收尾：删干净 → umount → 计数归零 ── */
     check(vfs_unlink(view, nullptr, "/t") == 0, "falloc: unlink /t");
     check(vfs_unlink(view, nullptr, "/p") == 0, "falloc: unlink /p");
@@ -3115,6 +3195,8 @@ static void test_fallocate()
     check(vfs_unlink(view, nullptr, "/h") == 0, "falloc: unlink /h");
     check(vfs_unlink(view, nullptr, "/h3") == 0, "falloc: unlink /h3");
     check(vfs_unlink(view, nullptr, "/e") == 0, "falloc: unlink /e");
+    check(vfs_unlink(view, nullptr, "/fd") == 0, "falloc: unlink /fd");
+    check(vfs_unlink(view, nullptr, "/fda") == 0, "falloc: unlink /fda");
     check(vfs_rmdir(view, nullptr, "/d") == 0, "falloc: rmdir /d");
 
     check_u64(info->nr_inodes, 1, "falloc: only root inode left");

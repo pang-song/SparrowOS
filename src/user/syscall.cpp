@@ -2096,6 +2096,217 @@ int64_t do_fsync(process* p, x64_standard_context_v2* frame)
     return ret;
 }
 
+/* ── truncate(76)：rdi=path, rsi=len ──
+ * 路径解析与 mkdir/unlink 同口径（绝对 / 相对 cwd + view 守卫）；类型与
+ * 后端能力判定全在 vfs_truncate（目录 -EISDIR / 非 REG -EINVAL）。 */
+int64_t do_truncate(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+    const uint64_t len      = frame->rsi;
+
+    char path[USYS_PATH_MAX];
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "truncate", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
+
+    const int ret = vfs_truncate(p->view, base, path, len);
+    if (have_snap) path_put(cwd_snap);
+    return ret;
+}
+
+/* ── ftruncate(77)：rdi=fd, rsi=len ──
+ * fd → file → inode，校验与 truncate 共享 truncate_inode（J5 refactor）。 */
+int64_t do_ftruncate(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd  = frame->rdi;
+    const uint64_t len = frame->rsi;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] ftruncate: bad fd=%llu (not in fd table) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    const int ret = vfs_ftruncate(f, len);
+    vfs_file_put(f);
+    return ret;
+}
+
+/* ── fallocate(285)：rdi=fd, rsi=mode, rdx=off(int64), rcx=len ──
+ * off 按有符号看：负偏移 → -EINVAL（与 lseek / pread / pwrite 同口径）。
+ * mode 白名单与 off+len 溢出检查在 vfs_fallocate_at（与路径版共享）。 */
+int64_t do_fallocate(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd   = frame->rdi;
+    const uint32_t mode = (uint32_t)frame->rsi;
+    const int64_t  off  = (int64_t)frame->rdx;
+    const uint64_t len  = frame->rcx;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] fallocate: bad fd=%llu (not in fd table) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+    if (off < 0) {
+        pr_warn("[usys] fallocate: negative off=%lld -> EINVAL\n",
+                (long long)off);
+        return -EINVAL_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    const int ret = vfs_fallocate_at(f, mode, (uint64_t)off, len);
+    vfs_file_put(f);
+    return ret;
+}
+
+/* ── pread(17)：rdi=fd, rsi=用户 buf, rdx=len, rcx=off(int64) ──
+ * 与 do_read 同形的 1 KiB 分块 + 已交付优先的 short 返回；区别只在偏移：
+ * vfs_pread 用临时 file 快照，真实 f_pos 不推进（§0 D-e / §8 R3）。
+ * off < 0 → -EINVAL；off+total 越过 int64 正半区 → 已交付优先，否则 -EFBIG。 */
+int64_t do_pread(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd  = frame->rdi;
+    const uint64_t uva = frame->rsi;
+    const uint64_t len = frame->rdx;
+    const int64_t  off = (int64_t)frame->rcx;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] pread: bad fd=%llu (not in fd table) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+    if (off < 0) {
+        pr_warn("[usys] pread: negative off=%lld -> EINVAL\n", (long long)off);
+        return -EINVAL_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    int64_t total = 0;
+    if (len == 0) {                       /* 不碰用户指针，等价于空读 */
+        vfs_file_put(f);
+        return 0;
+    }
+
+    uint8_t kbuf[USYS_VFS_CHUNK];
+    while ((uint64_t)total < len) {
+        uint64_t want = len - (uint64_t)total;
+        if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
+
+        /* off 已 >=0；位置不得越过 int64 正半区（否则 vfs_pread 会按负偏移拒）。 */
+        if ((uint64_t)off > (uint64_t)INT64_MAX - (uint64_t)total) {
+            if (total > 0) break;
+            total = -EFBIG_V;
+            break;
+        }
+        const uint64_t pos = (uint64_t)off + (uint64_t)total;
+
+        const int64_t got = vfs_pread(f, kbuf, want, pos);
+        if (got < 0) {
+            if (total > 0) break;         /* short read：已交付的字节优先 */
+            total = got;
+            break;
+        }
+        if (got == 0) break;              /* EOF */
+
+        KURD_t k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
+                                        (uint64_t)got);
+        if (error_kurd(k)) {
+            if (total > 0) break;         /* 已拷出的字节保留 */
+            pr_warn("[usys] pread: bad user buf 0x%llx len=%lld -> EFAULT\n",
+                    (unsigned long long)(uva + (uint64_t)total), (long long)got);
+            total = -EFAULT_V;
+            break;
+        }
+
+        total += got;
+        if ((uint64_t)got < want) break;  /* 后端短读：EOF 或页洞边界 */
+    }
+
+    vfs_file_put(f);
+    return total;
+}
+
+/* ── pwrite(18)：rdi=fd, rsi=用户 buf, rdx=len, rcx=off(int64) ──
+ * 与 do_write_vfs 同形的 1 KiB 分块 + 已写优先的 short 返回；位置只由 off
+ * 决定（D-g：快照清 O_APPEND，不看 f_pos / i_size），真实 f_pos 不推进。
+ * off < 0 → -EINVAL；off+total 越过 int64 正半区 → 已交付优先，否则 -EFBIG。 */
+int64_t do_pwrite(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd  = frame->rdi;
+    const uint64_t uva = frame->rsi;
+    const uint64_t len = frame->rdx;
+    const int64_t  off = (int64_t)frame->rcx;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] pwrite: bad fd=%llu (not in fd table) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+    if (off < 0) {
+        pr_warn("[usys] pwrite: negative off=%lld -> EINVAL\n", (long long)off);
+        return -EINVAL_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    int64_t total = 0;
+    if (len == 0) {
+        vfs_file_put(f);
+        return 0;
+    }
+
+    uint8_t kbuf[USYS_VFS_CHUNK];
+    while ((uint64_t)total < len) {
+        uint64_t want = len - (uint64_t)total;
+        if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
+
+        if ((uint64_t)off > (uint64_t)INT64_MAX - (uint64_t)total) {
+            if (total > 0) break;
+            total = -EFBIG_V;
+            break;
+        }
+        const uint64_t pos = (uint64_t)off + (uint64_t)total;
+
+        KURD_t k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
+        if (error_kurd(k)) {
+            if (total > 0) break;
+            pr_warn("[usys] pwrite: bad user buf 0x%llx len=%llu -> EFAULT\n",
+                    (unsigned long long)(uva + (uint64_t)total),
+                    (unsigned long long)want);
+            total = -EFAULT_V;
+            break;
+        }
+
+        const int64_t put = vfs_pwrite(f, kbuf, want, pos);
+        if (put < 0) {
+            if (total > 0) break;
+            total = put;
+            break;
+        }
+        total += put;
+        if ((uint64_t)put < want) break;  /* 后端短写：ENOSPC 等 */
+    }
+
+    vfs_file_put(f);
+    return total;
+}
+
 /* ════════════════════════════════════════════════════════════════════════
  * write — nr=1 / class=1（0.2.0.x D-3：全 fd 走 VFS）
  *
@@ -2379,6 +2590,16 @@ int64_t shadow_h_newfstatat(task*, process* p, x64_standard_context_v2* uf)
 { return do_newfstatat(p, uf); }
 int64_t shadow_h_fsync(task*, process* p, x64_standard_context_v2* uf)
 { return do_fsync(p, uf); }
+int64_t shadow_h_truncate(task*, process* p, x64_standard_context_v2* uf)
+{ return do_truncate(p, uf); }
+int64_t shadow_h_ftruncate(task*, process* p, x64_standard_context_v2* uf)
+{ return do_ftruncate(p, uf); }
+int64_t shadow_h_fallocate(task*, process* p, x64_standard_context_v2* uf)
+{ return do_fallocate(p, uf); }
+int64_t shadow_h_pread(task*, process* p, x64_standard_context_v2* uf)
+{ return do_pread(p, uf); }
+int64_t shadow_h_pwrite(task*, process* p, x64_standard_context_v2* uf)
+{ return do_pwrite(p, uf); }
 
 struct shadow_entry {
     uint64_t         nr;
@@ -2406,6 +2627,11 @@ const shadow_entry SHADOW_TABLE[] = {
     { SPARROW_NR_GETDENTS64, shadow_h_getdents64 },
     { SPARROW_NR_NEWFSTATAT, shadow_h_newfstatat },
     { SPARROW_NR_FSYNC,      shadow_h_fsync      },
+    { SPARROW_NR_TRUNCATE,   shadow_h_truncate   },
+    { SPARROW_NR_FTRUNCATE,  shadow_h_ftruncate  },
+    { SPARROW_NR_FALLOCATE,  shadow_h_fallocate  },
+    { SPARROW_NR_PREAD,      shadow_h_pread      },
+    { SPARROW_NR_PWRITE,     shadow_h_pwrite     },
 };
 
 const shadow_entry* shadow_find(uint64_t nr)
