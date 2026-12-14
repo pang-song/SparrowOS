@@ -237,6 +237,7 @@ static const inode_ops g_tmpfs_inode_ops = {
     .stat      = nullptr,
     .readpage  = tmpfs_readpage,
     .read_kernel = tmpfs_read_kernel,
+    .page_miss_alloc = tmpfs_page_miss_alloc,
 };
 
 /* M2-2b 填 read / write；lseek / fsync 归 M2-3（syscall 层）。 */

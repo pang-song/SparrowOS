@@ -32,8 +32,8 @@ struct tmpfs_sb_info {
     uint64_t ino_next;       /* [软] 下一个 inode 号；root=1，首次分配=2，不回卷 */
     uint64_t nr_inodes;      /* [软] 当前 inode 数 */
     uint64_t max_inodes;     /* [冻] mount 参数；不传 → -EINVAL */
-    uint64_t nr_pages;       /* [软] 当前计费页数（4K；M2-2 起用） */
-    uint64_t max_pages;      /* [冻] mount 参数；不传 → -EINVAL */
+    uint64_t nr_pages;       /* [软] 逻辑 4K 页容量占用（D11：驻留 + 已换出） */
+    uint64_t max_pages;      /* [冻] mount 参数；该 sb 所有普通文件逻辑页上限 */
     uint64_t mount_time_s;   /* [实验] 时间戳；M2 不取时钟，恒 0 */
 };
 using tmpfs_sb_info_t = tmpfs_sb_info;

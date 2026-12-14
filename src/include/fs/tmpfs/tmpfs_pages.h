@@ -10,11 +10,16 @@
  *   · 宿主单测：`src/tests/tmpfs_host_test.cpp` 提供 malloc 桩。
  * 这样 `pages.cpp` 可以被宿主测试直接链接，不需要伪造 FPA / 页表窗口。
  *
- * 语义（契约来源 §3.9 / §3.10 / §5.2）：
- *   · 洞 = 无 chunk：read 未命中填 0，不分配；write 未命中才分配零页；
- *   · 计费：新页 `nr_pages++`、释放 `nr_pages--`，都在 `sb->s_lock` 内；
+ * 语义（契约来源 §3.9 / §3.10 / §5.2；H-3 / D11）：
+ *   · 洞 = 无 chunk：read/read_kernel 未命中填 0，不分配；write / fallocate /
+ *     inode host #PF 懒分配（create=true）未命中才分配零页；
+ *   · 计费：`nr_pages` = 本 sb 所有普通文件 content_tree 的**逻辑 4K 页**
+ *     总量（D11：驻留 + 已换出）；新建逻辑 chunk 时在 `sb->s_lock` 下预占
+ *     `+1`（失败回滚），摘除逻辑 chunk 时 `-1`；swap-out/in 不动计数（H-6）；
  *   · pin 协议：读/写拿 `host.lock` 找到/建 chunk 后 `pin_count++`，放锁再
  *     memcpy，再拿锁 `pin_count--`；禁止持 `host.lock` 做长拷贝；
+ *   · 所有树查/建/回收收敛到 pages.cpp 内部公共 chunk helper；非驻留 chunk
+ *     （SWAPPED/FAULTING/SWAP_IN）在 H-6 前统一返回错误，不当物理帧用；
  *   · offset 一律是**文件内字节偏移**（不是页号）。
  *
  * 调用方纪律：`read` / `write` / `truncate` 由 VFS 层持 `i_rwsem` 调用
@@ -25,6 +30,7 @@
 #include <stdint.h>
 
 struct inode_t;
+struct chunk;
 
 /* 返回实际读到的字节数（≤ len）；EOF / len==0 → 0；失败 → -errno。 */
 int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len);
@@ -62,6 +68,14 @@ void tmpfs_pages_release_all(inode_t* ino);
 int     tmpfs_readpage(inode_t* ino, uint64_t page_off, void* kva);
 int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
                           uint64_t len);
+
+/* ── H-3：inode_ops::page_miss_alloc 回调（D11 / §5.4 / §7.3）──
+ * Inode host 页缓存 miss 时调用：与 write / fallocate 共用公共 chunk helper，
+ * 统一完成「逻辑容量检查/预占 + 帧分配清零 + 插树 + pin + 失败回滚」，并在
+ * 插入前复核 `page_off < i_size`（与 truncate 缩小收敛）。
+ * 成功返回已 pin 的 RESIDENT chunk（*out_errno = 0）；失败返回 nullptr 并写
+ * 负 errno（-ENOSPC / -ENOMEM / -EIO / -ERANGE / -EINVAL / -EISDIR）。 */
+chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno);
 
 /* ── 4 个 OS 钩子 ──
  * kernel 实现见 pages_kernel.cpp；宿主单测提供桩。pages.cpp 只依赖这 4 个符号。 */

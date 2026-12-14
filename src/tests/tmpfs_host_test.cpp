@@ -22,6 +22,7 @@
 #include "vfs/namespace.h"
 #include "vfs/readdir.h"
 #include "vfs/cwd.h"
+#include "memory/FreePagesAllocator.h"
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
@@ -4040,6 +4041,426 @@ static void test_h2_inode_read_and_host()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * H-3：tmpfs 页路径收敛 + 稀疏 #PF 懒分配 + max_pages 逻辑容量计费（D11）
+ *
+ * 覆盖：
+ *   A) 稀疏大文件 truncate 撑大后洞读不分配、nr_pages 不变；inode host
+ *      chunk_load_or_found 只对首次 touch 的页懒分配零页（+1），重复访问
+ *      不重复计费，read_kernel 可读该页；
+ *   B) 同 sb 多文件共享 max_pages；边界下一缺页失败（nullptr + 错误 KURD，
+ *      树不污染、无帧泄漏、nr_pages 不越界）；write / fallocate 与 #PF 计数
+ *      一致；truncate / punch / unlink 后 nr_pages 回落；
+ *   C) write / fallocate / #PF 混用计数一致；
+ *   D) page_miss_alloc 空槽（其他后端）走通用回退不阻塞创建；
+ *   E) 非驻留（SWAPPED）H-6 前统一返回错误，且回收不把槽编码当物理帧 free。
+ * ══════════════════════════════════════════════════════════════════════════ */
+static chunk* h3_load_page(inode_t* ino, uint64_t off, KURD_t* out_kurd)
+{
+    return ino->host.ops->chunk_load_or_found(&ino->host, off, out_kurd);
+}
+
+static void h3_unpin(inode_t* ino, chunk* c)
+{
+    if (!c) return;
+    spinlock_interrupt_about_guard g(ino->host.lock);
+    if (c->pin_count > 0) --c->pin_count;
+}
+
+static uint64_t h3_tree_chunks(inode_t* ino)
+{
+    spinlock_interrupt_about_guard g(ino->host.lock);
+    return ino->tree.pages.nr_entries();
+}
+
+static bool h3_all_zero(const uint8_t* p, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) if (p[i] != 0) return false;
+    return true;
+}
+
+static void test_h3_lazy_and_capacity()
+{
+    const int E_NOSPC = e(ENOSPC_V);
+    const int E_IO    = e(EIO_V);
+
+    /* ── A. 稀疏文件洞读不分配 + #PF 懒分配/计费/read_kernel ── */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "h3A: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 16, 32 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h3A: mount /");
+        if (!root) { vfs_view_put(view); return; }
+
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/sparse", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "h3A: open /sparse");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* ino = f->f_inode;
+
+        /* 撑大到 1 MiB（256 页）：只改 i_size，不预分配。 */
+        check(vfs_truncate(view, nullptr, "/sparse", 1ull << 20) == 0,
+              "h3A: truncate to 1MiB");
+        check_u64(ino->i_size, 1ull << 20, "h3A: i_size == 1MiB");
+        check_u64(info->nr_pages, 0, "h3A: truncate grow allocates nothing");
+        check_u64(h3_tree_chunks(ino), 0, "h3A: tree empty after grow");
+
+        /* tmpfs_pages_read 洞读：填零、不分配、nr_pages 不变。 */
+        uint8_t rb[32];
+        std::memset(rb, 0xCC, sizeof rb);
+        check(tmpfs_pages_read(ino, 1ull << 19, rb, sizeof rb) == (int64_t)sizeof rb,
+              "h3A: hole read -> 32");
+        check(h3_all_zero(rb, sizeof rb), "h3A: hole read bytes zero");
+        check_u64(info->nr_pages, 0, "h3A: hole read keeps nr_pages 0");
+        check_u64(h3_tree_chunks(ino), 0, "h3A: hole read inserts no chunk");
+
+        /* read_kernel 洞读：零、不分配。 */
+        std::memset(rb, 0xCC, sizeof rb);
+        check(vfs_inode_read_kernel(ino, 1ull << 19, rb, sizeof rb)
+                  == (int64_t)sizeof rb,
+              "h3A: read_kernel hole -> 32");
+        check(h3_all_zero(rb, sizeof rb), "h3A: read_kernel hole zero");
+        check_u64(info->nr_pages, 0, "h3A: read_kernel hole keeps nr_pages 0");
+
+        /* inode host #PF 懒分配：只 touch 的页 +1。 */
+        KURD_t k{};
+        chunk* c = h3_load_page(ino, 8192, &k);
+        check(c != nullptr && k.result == result_code::SUCCESS,
+              "h3A: #PF miss lazy-alloc returns pinned chunk");
+        check(c != nullptr && c->state == UMMU_CHUNK_RESIDENT &&
+                  c->real_address != 0,
+              "h3A: lazy chunk RESIDENT with paddr");
+        check_u64(c ? c->pin_count : 0, 1, "h3A: lazy chunk pin_count == 1");
+        check_u64(info->nr_pages, 1, "h3A: lazy page nr_pages +1");
+        check_u64(g_frames_outstanding, 1, "h3A: lazy page holds one frame");
+        h3_unpin(ino, c);
+
+        /* 已存在页再次访问：复用、不重复计费。 */
+        KURD_t k2{};
+        chunk* c2 = h3_load_page(ino, 8192, &k2);
+        check(c2 == c && k2.result == result_code::SUCCESS,
+              "h3A: second access returns same chunk");
+        check_u64(info->nr_pages, 1, "h3A: second access no double charge");
+        check_u64(g_frames_outstanding, 1, "h3A: second access no new frame");
+        h3_unpin(ino, c2);
+
+        /* read_kernel 可读懒分配零页。 */
+        uint8_t z[16];
+        std::memset(z, 0xCC, sizeof z);
+        check(vfs_inode_read_kernel(ino, 8192, z, sizeof z)
+                  == (int64_t)sizeof z,
+              "h3A: read_kernel lazy page -> 16");
+        check(h3_all_zero(z, sizeof z), "h3A: lazy page content zero");
+
+        /* write 落一页，再经 inode host 访问已有页：数据可读，不重复计费。 */
+        check(tmpfs_pages_write(ino, 4096, "hello", 5) == 5,
+              "h3A: write page 4096");
+        check_u64(info->nr_pages, 2, "h3A: write page nr_pages == 2");
+        KURD_t k3{};
+        chunk* c3 = h3_load_page(ino, 4096, &k3);
+        check(c3 != nullptr && c3 != c && k3.result == result_code::SUCCESS,
+              "h3A: #PF hit existing written page");
+        check_u64(info->nr_pages, 2, "h3A: hit written page no charge");
+        h3_unpin(ino, c3);
+        char hb[8] = {};
+        check(vfs_inode_read_kernel(ino, 4096, hb, 5) == 5,
+              "h3A: read_kernel written page -> 5");
+        check(std::memcmp(hb, "hello", 5) == 0,
+              "h3A: read_kernel written page bytes");
+
+        /* 收尾：计数与帧归零。 */
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/sparse") == 0, "h3A: unlink /sparse");
+        check_u64(info->nr_pages, 0, "h3A: unlink releases all pages");
+        check_u64(g_frames_outstanding, 0, "h3A: no frame leak");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "h3A: umount");
+        vfs_view_put(view);
+    }
+
+    /* ── B. 同 sb 多文件共享 max_pages + 边界失败不污染树/不泄漏 ── */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "h3B: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 3, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h3B: mount max_pages=3");
+        if (!root) { vfs_view_put(view); return; }
+
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* fa = nullptr;
+        file_t* fb = nullptr;
+        check(vfs_open(view, nullptr, "/a", O_CREAT | O_RDWR, 0644, &fa) == 0,
+              "h3B: open /a");
+        check(vfs_open(view, nullptr, "/b", O_CREAT | O_RDWR, 0644, &fb) == 0,
+              "h3B: open /b");
+        if (!fa || !fb) { vfs_view_put(view); return; }
+        inode_t* a = fa->f_inode;
+        inode_t* b = fb->f_inode;
+        check(vfs_truncate(view, nullptr, "/a", 65536) == 0, "h3B: grow /a");
+        check(vfs_truncate(view, nullptr, "/b", 65536) == 0, "h3B: grow /b");
+        check_u64(info->nr_pages, 0, "h3B: sparse grow charges 0");
+
+        KURD_t k{};
+        chunk* ca0 = h3_load_page(a, 0, &k);
+        check(ca0 != nullptr && k.result == result_code::SUCCESS, "h3B: /a[0] lazy");
+        h3_unpin(a, ca0);
+        chunk* ca1 = h3_load_page(a, 4096, &k);
+        check(ca1 != nullptr && k.result == result_code::SUCCESS, "h3B: /a[1] lazy");
+        h3_unpin(a, ca1);
+        chunk* cb0 = h3_load_page(b, 0, &k);
+        check(cb0 != nullptr && k.result == result_code::SUCCESS, "h3B: /b[0] lazy");
+        h3_unpin(b, cb0);
+        check_u64(info->nr_pages, 3, "h3B: shared nr_pages == 3 (full)");
+        check_u64(g_frames_outstanding, 3, "h3B: 3 frames outstanding");
+
+        /* 下一缺页：失败、树不插、不扣/涨计数、无帧泄漏、无 pin 泄漏。 */
+        KURD_t kfail{};
+        chunk* cf = h3_load_page(b, 4096, &kfail);
+        check(cf == nullptr, "h3B: over max_pages returns nullptr");
+        check(kfail.result != result_code::SUCCESS,
+              "h3B: over max_pages returns error KURD");
+        check_u64(info->nr_pages, 3, "h3B: failed miss keeps nr_pages == 3");
+        check_u64(h3_tree_chunks(b), 1, "h3B: failed miss leaves no chunk in /b");
+        check_u64(g_frames_outstanding, 3, "h3B: failed miss leaks no frame");
+
+        /* write / fallocate 在满容量边界也在落页前 -ENOSPC。 */
+        check(tmpfs_pages_write(a, 8192, "x", 1) == E_NOSPC,
+              "h3B: write new page at full -> -ENOSPC");
+        check(vfs_fallocate(view, nullptr, "/b", 0, 8192, 4096) == E_NOSPC,
+              "h3B: fallocate new page at full -> -ENOSPC");
+        check_u64(info->nr_pages, 3, "h3B: ENOSPC leaves nr_pages == 3");
+        /* 已有 RESIDENT 页的 fallocate / write 仍成功且不重复计费。 */
+        check(vfs_fallocate(view, nullptr, "/b", 0, 0, 4096) == 0,
+              "h3B: fallocate existing resident page -> 0");
+        check(tmpfs_pages_write(b, 0, "Z", 1) == 1,
+              "h3B: overwrite existing page at full -> 1");
+        check_u64(info->nr_pages, 3, "h3B: reuse existing page charges 0");
+
+        /* truncate 释放 /a 的 2 页 → 容量回落，/b 缺页此刻可分配。 */
+        check(vfs_truncate(view, nullptr, "/a", 0) == 0, "h3B: truncate /a to 0");
+        check_u64(info->nr_pages, 1, "h3B: truncate releases /a pages -> 1");
+        check_u64(g_frames_outstanding, 1, "h3B: truncate releases frames -> 1");
+        check_u64(h3_tree_chunks(a), 0, "h3B: /a tree empty");
+        chunk* cb1 = h3_load_page(b, 4096, &k);
+        check(cb1 != nullptr && k.result == result_code::SUCCESS,
+              "h3B: /b[1] lazy after capacity freed");
+        h3_unpin(b, cb1);
+        check_u64(info->nr_pages, 2, "h3B: nr_pages == 2 after refill");
+
+        /* punch_hole 释放整页 → 计数回落。 */
+        check(vfs_fallocate(view, nullptr, "/b",
+                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                            4096, 4096) == 0,
+              "h3B: punch /b page 4096");
+        check_u64(info->nr_pages, 1, "h3B: punch releases one page -> 1");
+        check_u64(g_frames_outstanding, 1, "h3B: punch releases one frame");
+
+        vfs_file_put(fa);
+        vfs_file_put(fb);
+        check(vfs_unlink(view, nullptr, "/a") == 0, "h3B: unlink /a");
+        check(vfs_unlink(view, nullptr, "/b") == 0, "h3B: unlink /b");
+        check_u64(info->nr_pages, 0, "h3B: all pages released");
+        check_u64(g_frames_outstanding, 0, "h3B: no frame leak");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "h3B: umount");
+        vfs_view_put(view);
+    }
+
+    /* ── C. write / fallocate / #PF 计数口径一致 + truncate 回落 ── */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "h3C: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 8, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h3C: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/c", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "h3C: open /c");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* cino = f->f_inode;
+
+        check(tmpfs_pages_write(cino, 0, "a", 1) == 1, "h3C: write page 0");
+        check_u64(info->nr_pages, 1, "h3C: write -> nr_pages 1");
+        check(tmpfs_pages_write(cino, 8192, "b", 1) == 1,
+              "h3C: write hole page 8192");
+        check_u64(info->nr_pages, 2, "h3C: hole write -> nr_pages 2");
+        check(vfs_fallocate(view, nullptr, "/c", 0, 4096, 4096) == 0,
+              "h3C: fallocate page 4096");
+        check_u64(info->nr_pages, 3, "h3C: fallocate -> nr_pages 3");
+        /* 撑大 i_size 到 4 页（稀疏洞），#PF 才能懒分配 page 12288。 */
+        check(vfs_truncate(view, nullptr, "/c", 16384) == 0,
+              "h3C: grow i_size to 16384");
+        check_u64(info->nr_pages, 3, "h3C: grow does not allocate");
+        KURD_t k{};
+        chunk* c3 = h3_load_page(cino, 12288, &k);
+        check(c3 != nullptr && k.result == result_code::SUCCESS,
+              "h3C: #PF lazy page 12288");
+        h3_unpin(cino, c3);
+        check_u64(info->nr_pages, 4, "h3C: #PF -> nr_pages 4");
+        check_u64(h3_tree_chunks(cino), 4, "h3C: 4 chunks in tree");
+
+        /* 再写 12288 已有页：复用不重复计费。 */
+        check(tmpfs_pages_write(cino, 12288, "d", 1) == 1,
+              "h3C: overwrite lazy page");
+        check_u64(info->nr_pages, 4, "h3C: overwrite no charge");
+
+        /* truncate 到 8192：页 8192/12288 被摘除（8192 在 [8192,?) → 保留
+         * keep_end=8192 时释放 >= 8192 的页，剩 0/4096 两页）。 */
+        check(vfs_truncate(view, nullptr, "/c", 8192) == 0,
+              "h3C: truncate to 8192");
+        check_u64(info->nr_pages, 2, "h3C: shrink -> nr_pages 2");
+        check_u64(h3_tree_chunks(cino), 2, "h3C: shrink -> 2 chunks");
+        check_u64(g_frames_outstanding, 2, "h3C: shrink -> 2 frames");
+
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/c") == 0, "h3C: unlink /c");
+        check_u64(info->nr_pages, 0, "h3C: unlink -> nr_pages 0");
+        check_u64(g_frames_outstanding, 0, "h3C: no frame leak");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "h3C: umount");
+        vfs_view_put(view);
+    }
+
+    /* ── D. page_miss_alloc 空槽（其他后端）走通用回退不阻塞创建 ── */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "h3D: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 8, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h3D: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/g", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "h3D: open /g");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* gino = f->f_inode;
+        check(vfs_truncate(view, nullptr, "/g", 8192) == 0, "h3D: grow /g");
+
+        inode_ops fallback_ops = *tmpfs_inode_ops();
+        fallback_ops.page_miss_alloc = nullptr;
+        gino->i_op = &fallback_ops;
+
+        KURD_t k{};
+        chunk* gc = h3_load_page(gino, 4096, &k);
+        check(gc != nullptr && k.result == result_code::SUCCESS,
+              "h3D: null page_miss_alloc slot falls back to readpage path");
+        check_u64(h3_tree_chunks(gino), 1, "h3D: fallback inserted chunk");
+        check_u64(info->nr_pages, 0,
+                  "h3D: fallback backend does no tmpfs capacity accounting");
+        h3_unpin(gino, gc);
+
+        /* 手工清理 fallback chunk（帧来自 host_inode_stubs 的 FPA 桩，
+         * 不经 tmpfs_frame_alloc 计数，故直接归还桩分配器）。 */
+        chunk* detached = nullptr;
+        {
+            spinlock_interrupt_about_guard g(gino->host.lock);
+            detached = gino->tree.pages.erase(4096);
+        }
+        check(detached != nullptr, "h3D: detach fallback chunk");
+        if (detached) {
+            (void)FreePagesAllocator::free(detached->real_address, 4096, true);
+            delete detached;
+        }
+        gino->i_op = tmpfs_inode_ops();
+
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/g") == 0, "h3D: unlink /g");
+        check_u64(info->nr_pages, 0, "h3D: nr_pages 0");
+        check_u64(g_frames_outstanding, 0, "h3D: no tmpfs frame leak");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "h3D: umount");
+        vfs_view_put(view);
+    }
+
+    /* ── E. 非驻留 chunk：H-6 前返回错误且回收不误当物理帧 ── */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "h3E: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 4, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h3E: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/sw", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "h3E: open /sw");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* sino = f->f_inode;
+        check(tmpfs_pages_write(sino, 0, "data", 4) == 4, "h3E: write page 0");
+        check_u64(info->nr_pages, 1, "h3E: nr_pages 1");
+        check_u64(g_frames_outstanding, 1, "h3E: one frame");
+
+        chunk* swc = nullptr;
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            swc = sino->tree.pages.find(0);
+        }
+        check(swc != nullptr, "h3E: find chunk 0");
+        if (swc) {
+            /* 模拟换出：物理帧已归还，real_address 变槽编码（非合法指针）。 */
+            tmpfs_frame_free(swc->real_address);
+            {
+                spinlock_interrupt_about_guard g(sino->host.lock);
+                swc->state = UMMU_CHUNK_SWAPPED;
+                swc->real_address = 0x00AB000000000001ull;
+            }
+            check_u64(g_frames_outstanding, 0, "h3E: frame released on swap-out");
+
+            uint8_t tb[4] = {};
+            check(tmpfs_pages_read(sino, 0, tb, 4) == E_IO,
+                  "h3E: read non-resident -> -EIO (TODO H-6)");
+            check(tmpfs_read_kernel(sino, 0, tb, 4) == E_IO,
+                  "h3E: read_kernel non-resident -> -EIO");
+            check(tmpfs_pages_write(sino, 0, "x", 1) == E_IO,
+                  "h3E: write non-resident -> -EIO");
+            KURD_t k{};
+            check(h3_load_page(sino, 0, &k) == nullptr &&
+                      k.result != result_code::SUCCESS,
+                  "h3E: #PF non-resident -> nullptr + error KURD");
+            check_u64(info->nr_pages, 1,
+                      "h3E: non-resident still occupies logical capacity");
+        }
+
+        /* truncate(0) 摘除 SWAPPED chunk：逻辑容量 -1，且不得把槽编码当帧 free。 */
+        check(vfs_truncate(view, nullptr, "/sw", 0) == 0,
+              "h3E: truncate releases swapped chunk");
+        check_u64(info->nr_pages, 0, "h3E: swapped chunk logical capacity -1");
+        check_u64(g_frames_outstanding, 0, "h3E: no bogus frame free");
+
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/sw") == 0, "h3E: unlink /sw");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "h3E: umount");
+        vfs_view_put(view);
+    }
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -4244,6 +4665,9 @@ int main()
           "inode_ops.readpage == tmpfs_readpage (H-2)");
     check(iop->read_kernel == tmpfs_read_kernel && iop->read_kernel != nullptr,
           "inode_ops.read_kernel == tmpfs_read_kernel (H-2)");
+    check(iop->page_miss_alloc == tmpfs_page_miss_alloc &&
+              iop->page_miss_alloc != nullptr,
+          "inode_ops.page_miss_alloc == tmpfs_page_miss_alloc (H-3)");
 
     // ── 7. lookup 未命中：0 + nullptr（负项归 VFS 决定）──
     {
@@ -4631,6 +5055,9 @@ int main()
 
     // ── 14q. H-2：inode host 接线 + readpage/read_kernel 读接口 ──
     test_h2_inode_read_and_host();
+
+    // ── 14r. H-3：tmpfs 页路径收敛 + 稀疏 #PF 懒分配 + max_pages 逻辑容量 ──
+    test_h3_lazy_and_capacity();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

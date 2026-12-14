@@ -27,6 +27,7 @@ struct file_t;
 struct kstat;
 struct sparrow_statfs;
 struct tmpfs_sb_info;
+struct chunk;
 
 /* ── inode 状态位（i_flags）── */
 static constexpr uint32_t I_NEW     = 1u << 0;   /* 刚分配、尚未完整初始化/入哈希 */
@@ -128,6 +129,23 @@ struct inode_ops {
      *   · 不推进 f_pos、不取 s_vfs_lock / i_rwsem、不改 atime。 */
     int64_t (*read_kernel)(inode_t* ino, uint64_t off, void* kbuf,
                            uint64_t len);
+
+    /* ── 页缓存 miss 的逻辑页创建 + 容量记账（可选，H-3 / D11）──
+     * Inode host 的 chunk_load_or_found 在快路径未命中（逻辑页不存在）时
+     * 优先调本回调；后端在此把「逻辑容量检查/计费 + 分配清零页 + 插入
+     * tree.pages + pin + 失败回滚」收到自己的公共 chunk helper，使 #PF 懒
+     * 分配与 write / fallocate 共用同一状态机与记账口径（VFS 核心不反向
+     * 依赖 tmpfs 私有结构）。
+     *   · 调用方不持 host.lock，也不持 i_lock / s_lock；
+     *   · 成功：返回已 pin 的 RESIDENT chunk（pin_count 已 +1），*out_errno = 0；
+     *     若并发已有 RESIDENT 胜者则 pin 胜者，不重复计费；若已有非驻留则失败；
+     *   · 失败：返回 nullptr，*out_errno 写负 errno（-ENOSPC 逻辑容量满 /
+     *     -ENOMEM 帧或记录失败 / -EIO 非驻留暂不可用 / -ERANGE 越界等），
+     *     不产生 pin、不留半页、不泄漏容量计数；
+     *   · 插入前须复核 `off < i_size`（truncate 并发收敛）；
+     *   · nullptr = 后端不提供该槽：inode_host 走通用回退路径（分配帧 +
+     *     readpage + 插入，不事后容量计费），不阻塞创建。 */
+    chunk* (*page_miss_alloc)(inode_t* ino, uint64_t page_off, int* out_errno);
 };
 
 struct file_ops {

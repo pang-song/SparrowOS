@@ -5,16 +5,18 @@
  *   · range_ok：读 i_lock 下 i_size 快照，忽略 host.window_size（D10）；
  *   · chunk_load_or_found：Inode 页缓存 get-or-fill + pin；
  *       RESIDENT 命中 → pin++；非驻留 → PAGE_NOT_BACKED（TODO H-6）；
- *       miss → 锁外分配 1 页（order=0，exact）并清零，锁外调
- *       ino->i_op->readpage(ino, off, PHYACC_VA(pa))；成功后复核 i_size，
- *       再 host.lock 内二次检查插入 chunk；
+ *       miss → H-3 优先调后端可选回调 i_op->page_miss_alloc（tmpfs 与
+ *       write/fallocate 共用公共 chunk helper，含 max_pages 逻辑容量计费）；
+ *       槽为空（其他后端）走通用回退：锁外分配 1 页（order=0，exact）并
+ *       清零，锁外调 i_op->readpage(ino, off, PHYACC_VA(pa))；再在
+ *       `i_lock > host.lock` 内复核 i_size 并二次检查插入 chunk；
  *   · release：host.refcount 归零时只通知 VFS 做双引用销毁检查
  *       vfs_inode_try_destroy(ino)，绝不直接 delete inode。
  *
  * 锁纪律（LockDiscipline §3.2 / §五）：
  *   · host.lock 只做 tree.pages 查/插与 pin_count；分配/清零/readpage 都在
- *     锁外；i_lock 快照与 host.lock 临界区不嵌套（顺序先 i_lock、放锁后才
- *     host.lock；try_destroy 内部 i_lock > host.lock 是既有 VFS 锁序）；
+ *     锁外；H-3 起插入前复核 i_size 与插入在同一 `i_lock > host.lock`
+ *     临界区（既有 VFS 锁序），不再先释放 i_lock 再单独拿 host.lock；
  *   · release 由 ummu 在 host.lock 释放之后调用，这里不再持有 host.lock。
  *
  * 失败 KURD（D14 测试期）：复用现有 UMMU FETCH_PAGE 类 reason（见 ummu.h
@@ -31,6 +33,7 @@
 #include "ummu/ummu.h"                  /* ummu_fetch_page_success/error */
 #include "memory/FreePagesAllocator.h"  /* FPA exact 页分配/释放 */
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
+#include "abi/usercall_abi.h"           /* ENOSPC_V / ENOMEM_V / ERANGE_V */
 #include "util/lock.h"                  /* spinlock_interrupt_about_guard */
 
 namespace {
@@ -120,9 +123,34 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         return nullptr;
     }
 
-    /* 3) miss：锁外分配一页、清零，再锁外调 readpage 填充。
-     * 按现有 tmpfs 文件页约定用 user_file（order=0 exact；H-3 页路径收敛时
-     * 统一页状态口径）。 */
+    /* 3) H-3：优先走后端可选回调（tmpfs 与 write/fallocate 共用公共 helper，
+     * 负责 max_pages 逻辑容量检查/预占、帧分配清零、插树、失败回滚与 i_size
+     * 复核）；槽为空时回退到通用 readpage 路径，不阻塞其他后端创建。 */
+    if (ino->i_op != nullptr && ino->i_op->page_miss_alloc != nullptr) {
+        int err = 0;
+        chunk* c = ino->i_op->page_miss_alloc(ino, off, &err);
+        if (c != nullptr) {
+            *out_kurd = ummu_fetch_page_success();
+            return c;
+        }
+        uint16_t reason = UMMU_FETCH_PAGE_NOT_BACKED;
+        if (err == -static_cast<int>(ENOSPC_V) ||
+            err == -static_cast<int>(ENOMEM_V)) {
+            reason = UMMU_FETCH_PAGE_ALLOC_FAILED;
+        } else if (err == -static_cast<int>(ERANGE_V) ||
+                   err == -static_cast<int>(EINVAL_V)) {
+            reason = UMMU_FETCH_PAGE_BAD_OFFSET;
+        }
+        /* 原始负 errno = err。TODO(0.2 收尾: KURD 统一编排清算)：届时映射成
+         * 正式 KURD 并把原始 errno 记入日志；当前测试期复用现有 FETCH_PAGE
+         * 通用 reason，不自造新拓扑。 */
+        *out_kurd = ummu_fetch_page_error(reason);
+        return nullptr;
+    }
+
+    /* 4) 通用回退（后端没有 page_miss_alloc 槽）：锁外分配一页、清零，
+     * 再锁外调 readpage 填充。按现有 tmpfs 文件页约定用 user_file
+     * （order=0 exact）。 */
     if (ino->i_op == nullptr || ino->i_op->readpage == nullptr) {
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_INODE_UNSUPPORTED);
         return nullptr;
@@ -149,15 +177,7 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         return nullptr;
     }
 
-    /* 4) readpage 可能在锁外睡眠/被 truncate 并发：回锁前复核 i_size，
-     * 已缩到 off 之外则丢掉本地帧，绝不留下越界 chunk。 */
-    if (off >= inode_size_snapshot(ino)) {
-        free_frame(pa);
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-        return nullptr;
-    }
-
-    /* 5) host.lock 内二次检查并插入。chunk 记录在锁外先分配（失败即还帧）。 */
+    /* 5) chunk 记录在锁外先分配（失败即还帧）。 */
     chunk* nc = new chunk{};
     if (nc == nullptr) {
         free_frame(pa);
@@ -169,46 +189,57 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
     nc->order         = 0;
     nc->state         = UMMU_CHUNK_RESIDENT;
 
+    /* 6) H-3：复核 i_size 与二次检查插入放在同一 `i_lock > host.lock` 临界区
+     * （既有 VFS 锁序），与 tmpfs_truncate「先改 i_size 再回收」收敛：若期间
+     * 被 truncate 缩到 off 之外，直接丢帧失败，不留下越过 i_size 的 chunk。 */
+    enum class ins_t { inserted, present, nonresident, bad_size, failed };
+    ins_t what = ins_t::failed;
     chunk* winner = nullptr;
-    bool inserted = false;
-    bool nonresident_race = false;
     {
-        spinlock_interrupt_about_guard g(h->lock);
-        chunk* again = ino->tree.pages.find(off);
-        if (again != nullptr) {
-            if (again->state == UMMU_CHUNK_RESIDENT &&
-                again->real_address != 0) {
-                ++again->pin_count;     /* 竞争赢家：pin 它，回收本地帧 */
-                winner = again;
-            } else {
-                nonresident_race = true;
+        spinlock_interrupt_about_guard ig(ino->i_lock);
+        if (off >= ino->i_size) {
+            what = ins_t::bad_size;
+        } else {
+            spinlock_interrupt_about_guard g(h->lock);
+            chunk* again = ino->tree.pages.find(off);
+            if (again != nullptr) {
+                if (again->state == UMMU_CHUNK_RESIDENT &&
+                    again->real_address != 0) {
+                    ++again->pin_count;     /* 竞争赢家：pin 它，回收本地帧 */
+                    winner = again;
+                    what = ins_t::present;
+                } else {
+                    what = ins_t::nonresident;
+                }
+            } else if (ino->tree.pages.insert(nc)) {
+                nc->pin_count = 1;
+                winner = nc;
+                what = ins_t::inserted;
+                /* 注：无 page_miss_alloc 槽的后端不做逻辑容量记账；tmpfs 已走
+                 * 上面的公共 helper 在 sb->s_lock 下计费。 */
             }
-        } else if (ino->tree.pages.insert(nc)) {
-            nc->pin_count = 1;
-            winner = nc;
-            inserted = true;
-            /* TODO(H-3: tmpfs sb 逻辑容量计费接入公共 chunk helper)。
-             * 本跳不做 max_pages/nr_pages 计费与 tmpfs 页路径收敛；当前尚无
-             * uelf binding 指向 inode host，运行期路径不可达，不计费不产生
-             * 错误账目。H-3 在此处按 common helper 一并接入。 */
         }
     }
 
-    if (winner == nullptr) {
-        delete nc;
-        free_frame(pa);
-        *out_kurd = ummu_fetch_page_error(
-            nonresident_race ? UMMU_FETCH_PAGE_NOT_BACKED
-                             : UMMU_FETCH_PAGE_ALLOC_FAILED);
-        return nullptr;
+    if (what == ins_t::inserted) {
+        *out_kurd = ummu_fetch_page_success();
+        return winner;
     }
-    if (!inserted) {
-        /* 输掉竞争：本地记录与帧成对回收，返回胜者（已 pin）。 */
-        delete nc;
-        free_frame(pa);
+    /* 未入树：记录与帧成对回收（present 时返回已 pin 的胜者）。 */
+    delete nc;
+    free_frame(pa);
+    if (what == ins_t::present) {
+        *out_kurd = ummu_fetch_page_success();
+        return winner;
     }
-    *out_kurd = ummu_fetch_page_success();
-    return winner;
+    if (what == ins_t::bad_size) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+    } else if (what == ins_t::nonresident) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+    } else {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
+    }
+    return nullptr;
 }
 
 /* ── release：双引用销毁协调（D8）。不能在 host.lock 内调用（ummu 已在锁外）──
