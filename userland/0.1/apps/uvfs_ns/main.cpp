@@ -136,18 +136,11 @@ bool read_back_matches(const char* path)
     return data_ok && close_ok;
 }
 
-/* 给 RW LOAD 一份真实内容：纯 .rodata 程序会让 ld 保留一个
- * vaddr=0 / memsz=0 的空 PT_LOAD，userland/tools/check_elf.sh 会按
- * 「页对齐重叠」拒（uvfs 模板同样处理）。引用一次防被优化掉。 */
-char g_prog_tag[] = "uvfs_ns";
-
 }  /* namespace */
 
 void user_main()
 {
     OK_MARK("UVFS_NS_S1_BEGIN");
-    if (g_prog_tag[0] != 'u')
-        FAIL_STAGE("tag");
 
     /* 1. 绝对路径建目录 --------------------------------------------- */
     if (user_mkdir("/ns_a", DIR_MODE) != 0)

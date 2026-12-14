@@ -65,17 +65,10 @@ constexpr unsigned long kPayloadLen = sizeof(kPayload) - 1;
 constexpr unsigned long CREAT_FLAGS = O_CREAT | O_RDWR | O_TRUNC;
 constexpr unsigned long CREAT_MODE  = 0644;
 
-/* 给 RW LOAD 一份真实内容：本程序常量都在 .rodata，若 .data/.bss 全空，
- * ld 会保留一个 vaddr=0 / memsz=0 的空 PT_LOAD，check_elf.sh 会拒。
- * 引用一次防被优化掉（与 uvfs_ns / uvfs 模板一致）。 */
-char g_prog_tag[] = "ufaultin";
-
 }  /* namespace */
 
 void user_main()
 {
-    if (g_prog_tag[0] != 'u')
-        FAIL_STAGE("tag");
     /* 建一个带内容的文件（源缓冲是 .rodata 字面量；内核 read_span 同样会
      * 在需要时补页——这本身就是一次懒映射源缓冲的实测）。 */
     const long wfd = user_openat(AT_FDCWD, "/uf_in", CREAT_FLAGS, CREAT_MODE);

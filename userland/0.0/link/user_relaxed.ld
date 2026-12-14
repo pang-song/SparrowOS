@@ -1,5 +1,15 @@
 /*
- * userland/0.0/link/user_relaxed.ld —— 0.0 世代默认链接脚本（只保 congruence）
+ * userland/0.0/link/user_relaxed.ld —— 宽松 congruence 专项链接脚本
+ *
+ * 注意（2026-12-14 P2 设计方拍板）：**本脚本已不是默认**。
+ *   普通用户程序的默认布局 = link/user_std.ld（两个 4K 页对齐的 PT_LOAD，
+ *   无页内 delta、无 prot 让位空档）。本脚本只给显式选用它的**宽松 ABI
+ *   专项样本**使用：
+ *     · ucongruent —— 段首 delta / 边界页零填充 / BSS 匿名零页；
+ *                    &g_data 必须非页对齐，否则程序 exit(6)；
+ *     · ucompat    —— 非页对齐 FileSiz / MemSiz 的部分页零填充验收。
+ *   加载器继续接受 congruence（兼容旧镜像与专项测试），这只是构建 profile
+ *   默认值的调整，不是 UABI 版本变更。
  *
  * 契约（见 Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md §1.1）：
  *   每个 PT_LOAD 只要求
@@ -8,15 +18,15 @@
  *   不再要求 p_offset / p_vaddr / p_filesz / p_memsz 各自 4K 对齐。
  *   无 PT_INTERP；e_entry 落在可执行 LOAD 内。
  *
- * 本脚本刻意让两个 LOAD 的段首都带页内偏移 delta = 0x180：
+ * 本脚本刻意让两个 LOAD 的段首都带页内偏移 delta = 0x180（仅专项样本）：
  *   LOAD 0 (R+X) : .text 起 vaddr=0x401180 / offset=0x180（AT 让 LMA 同余）
  *                  .text 末尾 ALIGN(0x1000)
  *   LOAD 1 (R+W) : .data 紧接 .text 结束后的下一个整页 + 0x180（同余）
  *                  文件部分若干字节 + .bss → 段尾不整页
  *
- * 这样每个用户程序都会走到内核的宽松 ABI 路径（所有程序都是验收样本，
- * 而不只是专门的 ucongruent）：页内前缀 / 整页文件 → blob；文件尾 →
- * 私有 anon + 拷页首前缀；文件后 BSS → 匿名零页。
+ * 这样显式用本脚本的专项样本能持续验收内核的宽松 ABI 路径：
+ * 页内前缀 / 整页文件 → blob；文件尾 → 私有 anon + 拷页首前缀；
+ * 文件后 BSS → 匿名零页。普通程序已不再走这条布局（见 user_std.ld）。
  *
  * 为什么 .data 不写死地址（2026-12-14 改）：
  *   旧版把 .data 钉在 0x403180，等价于「.text 最多两页」的隐性预算；
@@ -27,8 +37,7 @@
  *     VMA = text_end + 0x1000 + 0x180（text_end 已 4K 对齐）
  *     LMA = LOADADDR(.text) + SIZEOF(.text) + 0x1000 + 0x180
  *   两个表达式同增同减，congruence 恒成立；.text 页数变化不再需要改地址。
- *   这条规则与 `userland/0.1/apps/uvfs_ns/uvfs_ns_relaxed.ld` 完全一致
- *   （那份 per-app 脚本保留，不因本改动删除）。
+ *   专项样本仍可能长大，这条动态 .data 规则保留。
  *
  * 为什么 .data 与 .text 之间留一个整页空档：
  *   内核 VMA 粒度是 4K，同一页内 prot 不同的两个 LOAD 会被 layout 校验

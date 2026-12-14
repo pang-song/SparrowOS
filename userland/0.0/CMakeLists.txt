@@ -40,9 +40,9 @@ set(UL_OUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/build)
 
 # ── 一个用户程序 = 自己的 main + 公共 runtime ─────────────────────
 # ul00_app(<name> <src> [<linker-script>])
-#   第三个参数可选：自定义链接脚本；默认 link/user_relaxed.ld。
-#   默认脚本已按「只保 congruence」产出非页对齐段首，所以**所有**程序
-#   都会走到内核的宽松 ABI 路径，不再需要专门的严格脚本。
+#   第三个参数可选：自定义链接脚本；默认 link/user_std.ld（标准页对齐布局）。
+#   宽松 congruence 脚本（link/user_relaxed.ld）只给 ucongruent / ucompat
+#   这类 ABI 专项样本显式选用，不再是默认。
 function(ul00_app name src)
     set(_tgt ul_${GEN_TAG}_${name})
     if(ARGC GREATER 2)
@@ -51,7 +51,7 @@ function(ul00_app name src)
         endif()
         set(_ld_script ${ARGV2})
     else()
-        set(_ld_script ${CMAKE_CURRENT_SOURCE_DIR}/link/user_relaxed.ld)
+        set(_ld_script ${CMAKE_CURRENT_SOURCE_DIR}/link/user_std.ld)
     endif()
     add_executable(${_tgt} ${src} $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>)
     target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_flags gcc)
@@ -98,12 +98,16 @@ target_compile_definitions(ul_${GEN_TAG}_ufault_gp PRIVATE UF_KIND=4)
 # 用户栈懒补页 / 零初始化验收（配合 8 MiB 栈区间 + #PF 懒分配）。
 ul00_app(ustack apps/ustack/ustack.cpp)
 
-# 非页对齐 FileSiz/MemSiz 验收（默认脚本已覆盖）：部分文件页零填充 +
-# BSS 匿名零页。程序侧逐字节核对，见 apps/ucompat。
-ul00_app(ucompat apps/ucompat/ucompat.cpp)
+# 非页对齐 FileSiz/MemSiz 验收：部分文件页零填充 + BSS 匿名零页。
+# **显式使用宽松脚本** user_relaxed.ld：默认已切页对齐 user_std.ld，
+# 本程序依赖非页对齐 FileSiz/MemSiz，属宽松 ABI 专项样本。
+ul00_app(ucompat apps/ucompat/ucompat.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/link/user_relaxed.ld)
 
 # 「只保 congruence」验收：段首 delta、边界页零填充、BSS 匿名零页。
-ul00_app(ucongruent apps/ucongruent/ucongruent.cpp)
+# **显式使用宽松脚本**：ucongruent 要求 &g_data 非页对齐（页对齐会 exit(6)）。
+ul00_app(ucongruent apps/ucongruent/ucongruent.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/link/user_relaxed.ld)
 
 # 0.0.2 内存管理单进程存活验收：mprotect(R/RW/RWX) + 部分 munmap + brk。
 # 程序侧成功 exit(7)，失败码 1..9（避开 7），见 apps/umem/umem.cpp 头注。

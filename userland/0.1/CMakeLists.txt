@@ -73,8 +73,8 @@ set(UL_OUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/build)
 
 # ── 一个用户程序 = 自己的 main + 公共 runtime ─────────────────────
 # ul01_app(<name> <src> [<linker-script>])
-#   第三个参数可选：自定义链接脚本；默认复用 0.0 的 link/user_relaxed.ld
-#   （链接布局与 ABI 契约和世代无关，0.1.0 不引入新的 ELF 形态）。
+#   第三个参数可选：自定义链接脚本；默认复用 0.0 的 link/user_std.ld
+#   （标准页对齐布局；宽松 congruence 脚本只留给 ucongruent/ucompat）。
 function(ul01_app name src)
     set(_tgt ul_${GEN_TAG}_${name})
     if(ARGC GREATER 2)
@@ -83,7 +83,7 @@ function(ul01_app name src)
         endif()
         set(_ld_script ${ARGV2})
     else()
-        set(_ld_script ${UL_00_DIR}/link/user_relaxed.ld)
+        set(_ld_script ${UL_00_DIR}/link/user_std.ld)
     endif()
     add_executable(${_tgt} ${src} $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>)
     target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_flags gcc)
@@ -148,11 +148,11 @@ function(ul01_app_avx512 name src)
         -Wl,--build-id=none
         -Wl,-z,max-page-size=0x1000
         -Wl,-z,noseparate-code
-        -T${UL_00_DIR}/link/user_relaxed.ld)
+        -T${UL_00_DIR}/link/user_std.ld)
     set_target_properties(${_tgt} PROPERTIES
         OUTPUT_NAME ${name}
         RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
-        LINK_DEPENDS ${UL_00_DIR}/link/user_relaxed.ld)
+        LINK_DEPENDS ${UL_00_DIR}/link/user_std.ld)
     add_custom_command(TARGET ${_tgt} POST_BUILD
         COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
                 $<TARGET_FILE:${_tgt}>
@@ -211,11 +211,10 @@ ul01_app(uvfs_check apps/uvfs_check/main.cpp)
 
 # 0.2.0.2 VFS 用户态自测（vfs_0.2.0.2_usercall_draft.md §7 J2 / D-h）：
 #   uvfs_ns —— 唯一程序，按 S1..S4 分段；J2 落 S1，J3 落 S2，J4 落 S3。
-#   本程序会随段落增长超过共享脚本写死的 .data 地址，故用专用链接脚本
-#   （apps/uvfs_ns/uvfs_ns_relaxed.ld：.data 跟随 .text 页数）。
+#   2026-12-14 P2：默认脚本已切页对齐 user_std.ld（.data 跟随 .text 页数），
+#   原 per-app 的 uvfs_ns_relaxed.ld 已删除，本程序走默认 std。
 #   内核新 nr 未落地时返回 -ENOSYS，程序按 exit(5) 收场；构建不受影响。
-ul01_app(uvfs_ns apps/uvfs_ns/main.cpp
-         ${CMAKE_CURRENT_SOURCE_DIR}/apps/uvfs_ns/uvfs_ns_relaxed.ld)
+ul01_app(uvfs_ns apps/uvfs_ns/main.cpp)
 
 # 2026-12-14 P1：user_mem 同步补页验收（Docs/SparrowOS_user_call/
 # user_mem_faultin_draft.md）。程序不 touch 匿名 mmap 就让内核 read/getcwd
