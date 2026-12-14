@@ -417,6 +417,11 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     //
     // 蹦床 section 的三关（原 phase_4 copy_trampoline_from_kimg 的检查前移到
     // 这里：ELF 只在借用窗口内可见，失败必须 fail-closed）：
+    // 记录 section 的 addr/offset/size，后面还要核它与覆盖它的低半 PT_LOAD
+    // 的装载映射一致（section 校验与 PT_LOAD 拷贝不能是两套互不校准的口径）。
+    uint64_t tramp_sec_addr = 0;
+    uint64_t tramp_sec_off  = 0;
+    uint64_t tramp_sec_size = 0;
     {
         bool tramp_sec_found = false;
         for (Elf64_Half si = 0; si < ehdr->e_shnum; ++si) {
@@ -444,6 +449,9 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
                 init_printk("Phase 3a: trampoline section beyond borrowed ELF");
                 init_fatal::halt(SRC_LOC());
             }
+            tramp_sec_addr = shdr[si].sh_addr;
+            tramp_sec_off  = shdr[si].sh_offset;
+            tramp_sec_size = shdr[si].sh_size;
             break;
         }
         if (!tramp_sec_found) {
@@ -511,9 +519,18 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         d.flags  = fl;
         d.reserved = 0;
 
-        if (ph->p_paddr <= PANIC_TRAMPOLINE_PA &&
-            PANIC_TRAMPOLINE_PA + 0x1000ULL <= ph->p_paddr + sz &&
+        // 蹦床覆盖校验：覆盖段不仅要盖住蹦床页且可执行，还必须真正把 section
+        // 字节装进蹦床页——即 [sh_addr, sh_addr+sh_size) 落在段 p_filesz 范围内，
+        // 且 ELF 的“VA→文件偏移”关系与 PT_LOAD 一致（否则 section 校验过的
+        // 内容与拷贝进 0x80000 的字节可能不是同一份）。
+        if (ph->p_vaddr <= tramp_sec_addr &&
+            tramp_sec_addr + tramp_sec_size <= ph->p_vaddr + sz &&
+            tramp_sec_addr + tramp_sec_size <= ph->p_paddr + ph->p_filesz &&
             (fl & KERNEL_LOW_SEG_FLAG_X) != 0) {
+            const uint64_t rel = tramp_sec_addr - ph->p_vaddr;
+            if (ph->p_offset + rel != tramp_sec_off) {
+                fail_low("trampoline section offset does not match covering PT_LOAD");
+            }
             tramp_covered = true;
         }
         init_printk("Phase 3a: low seg[%u]: v=0x%lx p=0x%lx npg=%lu filesz=0x%lx flags=0x%x",
