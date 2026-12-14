@@ -101,21 +101,9 @@ RBT_OBJS = ring_bind_test.o ../init/util/ring_log.o ../init/util/printk.o ../uti
 ring_bind_test: $(RBT_OBJS)
 	$(CXX) -o $@ $(RBT_OBJS) $(LDFLAGS)
 
-# init_asset_registry_test — init 资产树 CRUD 测试（host，g++）
-# 依赖 strcmp 系列在测试 TU 内以 host 桩实现（对齐 wheels.asm 语义）
-../init/init_asset_registry.o: ../init/init_asset_registry.cpp
-	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-init_asset_registry_test.o: init_asset_registry_test.cpp
-	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-IAR_OBJS = init_asset_registry_test.o ../init/init_asset_registry.o
-init_asset_registry_test: $(IAR_OBJS)
-	$(CXX) -o $@ $(IAR_OBJS) $(LDFLAGS)
-
 clean:
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
 	rm -f BCB_fold_stress BCB_fold_stress.o
-	rm -f init_asset_registry_test
-	rm -f init_asset_registry_test.o ../init/init_asset_registry.o
 	rm -f gpt_volume_host_test
 	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o ../utils/BCB_fnd_V5.o
 	rm -f ../os_error_definitions.o ../utils/lock.o ../utils/bitmap.o

@@ -192,7 +192,7 @@ Tools/kshell-ci/run-script.sh
 2. `src/init/phase_4_panic_prepare.cpp`
    - 删除 `copy_trampoline_from_kimg()`；trampoline 已由 Phase 3a 落位；
    - `handover_font()` 改读 Phase 3a 的 font 元数据资产，不再扫 kimg `.symtab`；
-   - `bbs->kimg_4_sges` 仍从 `kernel_* mem` 资产填写（名字是历史包袱，本次不动）；
+   - `bbs->kernel_4_sges`（原 `kimg_4_sges`，Phase A 审核后更名）仍从 `kernel_* mem` 资产填写；
    - `/panic.elf` 装载逻辑保持不变。
 3. `src/arch/x86_64/boot/mem_init.cpp`
    - `load_low_half_segments()` 改成读取 `kernel_low_segments` 正式资产，
@@ -200,7 +200,7 @@ Tools/kshell-ci/run-script.sh
    - 不再 `asset_find(asset_names::kimg)`、不再读 ELF PT_LOAD。
 4. `src/include/abi/asset_names.h` / 相关测试 / 注释
    - 移除 `asset_names::kimg` 及 `all[]` 引用；
-   - 更新 `src/tests/init_asset_registry_test.cpp`、`Docs` 中 kimg 描述
+   - 更新 `Docs` 中 kimg 描述
      （纯注释可同 commit 或单独 docs commit）；
    - 注意 `panic_pmem.h` 里“kimg/ksymbols”注释稍后在 A2 一并改。
 5. 验收：
@@ -258,7 +258,6 @@ kernel `.bss` 结构；`mem_init()` 后立即初始化。
    - 不再从 asset view 初始化。
 7. 清理/测试：
    - `asset_names.h` 移除 `ksymbols` 及 `all[]`；
-   - `src/tests/init_asset_registry_test.cpp` 更新期望资产表；
    - `src/include/panic/panic_pmem.h` / `panic_pmem_test.cpp` 注释去掉
      “kimg/ksymbols 在 kernel_file_property” 说法（kimg/ksymbols 均不再是
      该状态）；
@@ -478,8 +477,6 @@ Tools/kshell-ci/run-script.sh
    - `Docs/fs/initramfs_format/format_v2_draft.md` 保持契约源；
      旧 `initramfs_format.md` 标为 v0 存档。
 4. 测试更新：
-   - `src/tests/init_asset_registry_test.cpp`（移除 kimg/ksymbols 相关期望，
-     加入新正式资产如 low segments/font 元数据若入测试）；
    - `vfs` / `tmpfs` 宿主测试回归；
    - 新增 initramfs v2 parser/溶解器宿主测试或 TCG 证据（校验拒绝坏镜像、
      跳过名单、权限默认/覆盖、空文件、大树深树等）。

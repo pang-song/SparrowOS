@@ -16,11 +16,12 @@
 - `/ksym_kernel.ksym` 由 kernel `mem_init()` 后复制到 `kernel_persisit` 私有区间，`x86_vecs_deliver_mgr` 的 `name_at` 校验保留；
 - 镜像仍是旧 v0 builder 产出，符合阶段 A 边界。
 
-需要设计方审核时重点关注的三件事：
+需要设计方审核时重点关注的两件事：
 
 1. **阶段 B 顺序风险（高）**：计划文档把 B4“释放原始 initramfs”排在 B5“运行期消费者迁 VFS”之前；A2 后运行期仍有 4 处消费者读原始镜像。实际施工必须把 B5 迁移放到 B4 释放之前，否则释放即悬垂。
-2. **宿主测试未入库（中）**：`src/tests/init_asset_registry_test.cpp` 被 `.gitignore` 的 `tests/` 规则忽略、从未被 git 跟踪；A1/A2 都改了它且本地通过，但提交里没有它（A1 commit message 的“同步宿主测试语料”因此不准确）。
-3. **panic MVP 未实跑（中）**：本次验收只通过日志/映射校验间接确认 trampoline 与字体元数据，未在 `panic.mvp=1` 下真正跳入 `panic.elf`；A1 重排了 trampoline 落位与字体提取路径，建议阶段 B 前或 B 收口时补一次实跑冒烟。
+2. **panic MVP 未实跑（中）**：本次验收只通过日志/映射校验间接确认 trampoline 与字体元数据，未在 `panic.mvp=1` 下真正跳入 `panic.elf`；A1 重排了 trampoline 落位与字体提取路径，建议阶段 B 前或 B 收口时补一次实跑冒烟。
+
+另：原 `src/tests/init_asset_registry_test.cpp` 未入库的问题已由设计方裁决——该类“厕纸型”宿主测试删除即可，不入库、不再要求维护；已删除文件与 `src/tests/Makefile` 中的目标，并在施工指导中移除相关条目。
 
 ---
 
@@ -46,11 +47,10 @@ A4 总验收（PM 独立复跑）：
 
 ## 2. 计划偏离处
 
-### 2.1 宿主测试改了但未进提交（A1/A2）
+### 2.1 宿主测试改了但未进提交（A1/A2）——已裁决删除
 
 - 现象：`src/tests/init_asset_registry_test.cpp` 在基线即处于工作区但未被 git 跟踪；`.gitignore:123` 的 `tests/` 规则把它忽略了。A1/A2 对其更新了 corpus/冲突表（本地 `PASS=43 FAIL=0`），但没有 force-add，因此提交历史里没有这个文件。
-- 影响：A1/A2 commit message 中“同步相关注释与宿主测试语料”只对工作区成立；别人 checkout 同一提交跑测试会看到旧语料。属于**提交信息与事实不符 + 测试不可复现**，不是运行期缺陷。
-- 处置建议（由设计方拍板）：要么把该测试从忽略规则中放出来并补一笔 `git add -f` 纳入仓库，要么明确它是本地草稿并在计划里去掉“更新宿主测试”的验收承诺。
+- 设计方裁决（2026-12-14）：此类“厕纸型”测试删除即可——每个 AI 可独立按原算法重写，真要入库需要维护大量宿主桩，成本不值。已删除 `src/tests/init_asset_registry_test.cpp`（含其构建产物）、`src/tests/Makefile` 对应目标与 clean 条目，并同步移除施工指导中的相关条目；A1/A2 历史 commit message 不回改。
 
 ### 2.2 A1 新增资产的布局与校验强度超出文档建议的最低要求
 
@@ -85,17 +85,16 @@ A4 总验收（PM 独立复跑）：
 
 ## 3. 技术债
 
-1. **被忽略的宿主测试源文件**：`src/tests/init_asset_registry_test.cpp` 未入库（见 2.1）；新资产名/条数的校验只存在于本地工作区，没有 git/CI 可追溯性。
-2. **资产名写死尺寸的维护成本**：`kernel_low_segments blob 0x108`、`kernel_font_meta blob 0x28` 的名字尺寸、`abi/boot.h` 的 `static_assert`、`asset_names::all[]` 注释三处需手动一致；后续改结构容易漏改，且宿主测试当前不在版本库兜底。
-3. **`kimg_4_sges` 历史命名**：`panic_bbs_t` 字段名及部分注释仍是 `kimg_4_sges`，实际数据早已来自 `kernel_* mem` 资产；本次按计划明确保留，属已知命名债。
-4. **低半段 trampoline 契约存在“section 校验”和“PT_LOAD 拷贝”两条描述**：Phase 3a 校验的是 `.panic_trampoline` section 的地址/可执行/大小，但真正写入 0x80000 的字节来自低半 PT_LOAD 的 `p_offset/p_filesz` 拷贝；目前只检查该页被某个可执行低半段覆盖，未显式校验 section 字节与 PT_LOAD 对应文件区段一致。当前链接脚本下成立；未来链接布局调整时可能出现“section 校验过、实际拷贝内容不对”的落差。
+1. **被忽略的宿主测试源文件（已裁决删除）**：`src/tests/init_asset_registry_test.cpp` 已按设计方意见删除——算法是核心，测试可由每个 AI 独立重写，不为入库维护大量宿主桩（见 2.1）。
+2. **资产名写死尺寸的维护成本**：`kernel_low_segments blob 0x108`、`kernel_font_meta blob 0x28` 的名字尺寸、`abi/boot.h` 的 `static_assert`、`asset_names::all[]` 注释三处需手动一致；后续改结构容易漏改（按设计方裁决，不为该资产表维护入库宿主单测）。
+3. **`kimg_4_sges` 历史命名（已处理）**：按审核意见已改名为 `kernel_4_sges`，并清理 `phase_4_panic_prepare.cpp` / `panic_dump.cpp` / `abi/panic_v2.h` / 相关文档与 postmortem selftest 注释中的旧名；`kernel_log.txt` 为历史日志不改。
+4. **低半段 trampoline 契约存在“section 校验”和“PT_LOAD 拷贝”两条描述（已处理）**：Phase 3a 现已记录 `.panic_trampoline` section 的 addr/offset/size，并在低半 PT_LOAD 装载时强校验：覆盖段必须可执行、把 `[sh_addr, sh_addr+sh_size)` 纳入 `p_filesz` 范围，且 `p_offset + (sh_addr - p_vaddr) == sh_offset`；不满足即 fail-closed。section 校验与真正写入 0x80000 的字节自此同一口径。
 5. **字库元数据诊断信息损失**：`kernel_font_meta` 只存 `reason`，越界原 VA 只留在 Phase 3a 日志中（见 2.3）。
 6. **A2 仍依赖 v0 查找与页对齐假设**：`ksym_private_init()` 在阶段 A 调用旧 `initramfs_lookup`；`ramfs_va = base_ppn << 12` 依赖 `initramfs movable` 资产的 4K 对齐基址约定（与旧消费者相同，不是新引入，但阶段 B 切 v2/真实 file_size 时必须复核）。`ramfs.size` 当前是页对齐大小（Phase 2.5 `align_up`），B1 要改为真实 `file_size`，`ksym_private_init` 的边界校验需按新语义复核。
 7. **A3 `boot_cfg` 自检无测试覆盖**：拓扑恒真的防御代码，但若未来有人改坏 phase 2.5/4 字段，目前只能靠串口 WARN 发现。
 8. **panic 侧取证链路的实跑证据不足**：A1 改了 trampoline 落位点与字体元数据传递，但本次所有验收均在 `panic.mvp=0` 下完成；`panic.elf` 自身装载逻辑未改，风险主要在交接数据。
 9. **`vfs_0.2.1_dissolve_prepare.md` §10 检查表未勾选**：A1–A4 实际完成，但计划文档里的 checkbox 仍是 `[ ]`，易造成后续交接误判完成度（是否允许 AI 改 plan 文档由设计方定）。
-10. **默认 boot.cfg 关闭 UART 日志**：低半段/字体/借用归还等关键日志在默认串口流中不可见，A1/A2 验证曾临时覆盖本地配置后恢复；这些证据不在入库配置/CI 产出中，后续复核需重复同样操作或另设日志档位。
-
+10. **UART 日志开关口径**：`configs/boot.cfg.default` 默认已开 `log.uart = 1`（kernel）与 `init.uart = 1`（init），默认配置下低半段/字体/借用归还日志会进串口；本次验证期间本机未跟踪的 `var/boot.cfg` 覆盖为 0，才临时切换配置复跑。默认配置本身无问题，仅记录“本机覆盖会导致默认串口看不到启动日志”。
 ---
 
 ## 4. 风险点（含对阶段 B 的直接提示）
@@ -113,15 +112,16 @@ A4 总验收（PM 独立复跑）：
 4. **【中】`ksym_private_init` 的分配失败面**：`mem_init()` 后立刻向 FPA 申请 `kernel_persisit` 精确页，失败即 `init_fatal::halt`。在内存碎片化/极小内存机器上属于新 fail-closed 点；建议阶段 B/实机验收时留意是否出现启动期 fatal。
 5. **【中】VFS 溶解期间 `initramfs movable` 资产成为悬垂描述**：B4 释放后 asset view 静态条目仍存在（指向已归还页）。除上述 4 个消费者外，`ksym_private_init`（boot 早段已消费完）、init 侧 raw 消费者（boot 已结束）必须确保不会再被调用；建议 B4 同时在文档/代码注释中标明 boot-only 并做运行期可达性检查。
 6. **【中】panic MVP 实跑缺口**：trampoline 与字体改用新交接后，尚未在 `panic.mvp=1` 现场验证跳转、GOP 字体绘制与窗口访问；建议作为阶段 B 前门禁或独立验收项补跑，避免把风险带入溶解后的复杂环境。
-7. **【中】低半段 trampoline 校验/拷贝一致性**（见技术债 4）：若后续链接脚本或 PT_LOAD 合并/拆分，校验与真正写出的字节可能来自不同映射；需在改动链接布局时同步回归或补“section 内容 ⊆ 覆盖它的低半 PT_LOAD”显式检查。
-8. **【低】宿主测试与注释漂移**：被忽略的测试文件 + `asset_view.h` 计数注释 44→43 过期，可能导致后续资产增删时漏改、测试不可信。
+7. **【已解决】低半段 trampoline 校验/拷贝一致性**：已按审核意见在 Phase 3a 增加 section 与覆盖 PT_LOAD 的文件偏移/范围一致性显式检查（见技术债 4）；后续链接布局调整仍应回归该路径，但“校验口径与拷贝口径分叉”已由代码拦死。
+8. **【低】资产计数注释漂移**：`asset_view.h` 的 `all[]` 计数注释 44→43 过期；后续资产增删时容易漏改。
 9. **【低】阶段 A 仍保留 v0 路径**：`initramfs_lookup` 仍被 boot/init 与上述运行期消费者使用；B1/B6 切换 v2、退役 v0 时需同时处理兼容分支与旧 builder 目标，避免 v0 头/布局残留引用。
 
 ---
 
 ## 5. 待设计方拍板项
 
-- [ ] 是否将 `src/tests/init_asset_registry_test.cpp` 纳入 git 并修正 `.gitignore`（或明确它为本地草稿）。
+- [x] `src/tests/init_asset_registry_test.cpp`：已按设计方裁决删除，不入库、不再维护。
+- [x] `kimg_4_sges` 命名债与 trampoline section/PT_LOAD 一致性校验：已按审核意见处理。
 - [ ] 阶段 B 执行顺序是否调整为 **B2 → B3 → B5 迁移 → 确认无消费者 → B4 释放**（或保留文档顺序但在 B4 增加硬门禁）。
 - [ ] 是否在进入阶段 B 前补一次 `panic.mvp=1` 实跑冒烟验收。
 - [ ] 是否同意 `kernel_low_segments` / `kernel_font_meta` 的 blob 布局与 `0x108/0x28` 尺寸命名、以及低半段严格校验作为契约冻结。
