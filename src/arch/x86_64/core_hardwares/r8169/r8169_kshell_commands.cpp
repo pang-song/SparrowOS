@@ -2,17 +2,19 @@
  * r8169_kshell_commands.cpp — kshell `r8169` 命令面（v1）
  *
  * 命令：
- *   r8169 online <BDF> [initramfs_pa]
+ *   r8169 online <BDF>
  *        定位 → 身份门禁 → 静默 → PHY 固件 → 自协商 → TX 环 → MSI-X
  *   r8169 offline
  *   r8169 status
  *   r8169 tx [count]        发 count 轮广播帧（60 B + 9014 B 交替）并等完成
  *
- * 固件两层分工（设计方 2026-12-01）：
- *   · 命令可以显式给 initramfs.img 的物理地址；
- *   · 省略时退回内核资产表里的 `initramfs movable`（与 kshell 脚本前端
- *     同一来源），这样无人值守脚本不需要知道本 boot 的装载地址；
- *   · 设备层只接收 `r8169_blob_desc{data,bytes}`，不认识 initramfs。
+ * 固件来源（B5.3）：
+ *   · 命令经 VFS 根读取 `/firmware/rtl8168h-2.fw`（与 netdev 装配层同一
+ *     路径语义），读入内核临时缓冲，`online()` 返回后立即释放；
+ *   · profile 未打包固件时 `vfs_open` 返回 -ENOENT，命令失败并记录错误，
+ *     不 panic、不找 initramfs 兜底；
+ *   · 设备层只接收 `r8169_blob_desc{data,bytes}`，不认识文件系统；
+ *   · 旧调用方多传的 initramfs_pa token 忽略并警告，不再使用。
  *
  * 对象存放：`r8169_device_v1_t` 含自指针位图，禁止拷贝/移动，也不能靠
  * 全局 C++ 构造函数。这里静态存储 + placement new，只在首次 online 时
@@ -22,11 +24,8 @@
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 #include "r8169_kshell_internal.hpp"                   // 后台 TX 作业（burst / job）
 
-#include "abi/asset_names.h"                          // asset_names::initramfs
-#include "abi/boot.h"                                 // movable_file_entry_t
 #include "abi/os_error_definitions.h"                 // set_result_fail_and_error_level
-#include "boot/asset_view.h"                          // asset_view
-#include "init/initramfs_lookup.h"                    // initramfs_lookup
+#include "abi/usercall_abi.h"                         // O_RDONLY / sparrow_stat
 #include "ktime.h"                                    // 时间戳
 #include "log/exec_log_slice.h"                       // exec_log_slice
 #include "log/printk.h"                               // klog::level
@@ -34,9 +33,14 @@
 #include "memory/FreePagesAllocator.h"                // TX 冒烟缓冲
 #include "memory/kpoolmemmgr.h"                       // placement new
 #include "memory/main_phyaddr_access_window.h"        // PHYACC_VA
+#include "memory/memory_base.h"                       // BUDDY_ALLOC_EXACT
 #include "net/netdev_bringup.h"                        // netdev::claimed / release
 #include "shell/kshell_commands.h"                    // line_t / token_t
 #include "shell/kshell_v2.h"                          // kshell_v2_cmd_t
+#include "vfs/file.h"                                 // file_t / vfs_file_put
+#include "vfs/kshell_view.h"                          // vfs_kshell_view_acquire
+#include "vfs/open.h"                                 // vfs_open / vfs_read / vfs_fstat
+#include "vfs/view.h"                                 // vfs_view_t / vfs_view_put
 
 namespace {
 
@@ -168,69 +172,89 @@ bool bdf_equal(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b)
 }
 
 /**
- * 固件定位（kshell 层）。
- *   addr_token 非空 → 调用方给出 initramfs.img 的物理地址；
- *   否则 → 资产表里的 initramfs 描述符（与脚本前端同一来源）。
+ * 固件读取（kshell 层，B5.3）：经 VFS 根打开 `/firmware/rtl8168h-2.fw`，
+ * 校验普通文件并按 4 KiB 对齐从 FPA exact(kernel_pinned) 分配临时缓冲读取。
+ * 设备层只在 `online()` 调用期间同步使用 blob，故返回的缓冲由调用方在
+ * online 返回后释放（`FreePagesAllocator::free(pa, alloc, true)`）。
+ * 失败路径（含 profile 未打包固件时的 -ENOENT）释放全部引用并返回 false。
  */
-bool load_fw(const token_t* addr_token, r8169_blob_desc* out,
-             exec_log_slice& log)
+bool load_fw(r8169_blob_desc* out, phyaddr_t* out_pa,
+             uint64_t* out_alloc_bytes, exec_log_slice& log)
 {
-    if (out == nullptr)
+    if (out == nullptr || out_pa == nullptr || out_alloc_bytes == nullptr)
         return false;
     out->data = nullptr;
     out->bytes = 0;
+    *out_pa = 0;
+    *out_alloc_bytes = 0;
 
-    uint64_t hdr_pa = 0;
-    if (addr_token != nullptr) {
-        uint64_t pa = 0;
-        if (!token_to_uint64(*addr_token, &pa) || pa == 0) {
-            log.print(klog::level::ERROR,
-                      "[r8169] fw: initramfs_pa argument is not a number\n");
-            return false;
-        }
-        hdr_pa = pa;
-        log.print(klog::level::INFO,
-                  "[r8169] fw: using caller initramfs pa=0x%lx\n",
-                  static_cast<unsigned long>(hdr_pa));
-    } else {
-        if (!asset_view_ready()) {
-            log.print(klog::level::ERROR,
-                      "[r8169] fw: asset view unavailable; pass initramfs_pa\n");
-            return false;
-        }
-        const asset_view_entry* e = asset_find(asset_names::initramfs);
-        if (e == nullptr || e->data == nullptr ||
-            e->desc_size != sizeof(movable_file_entry_t)) {
-            log.print(klog::level::ERROR,
-                      "[r8169] fw: initramfs asset missing/invalid\n");
-            return false;
-        }
-        const auto file =
-            *static_cast<const movable_file_entry_t*>(e->data);
-        if (file.base_ppn == 0 || file.size == 0) {
-            log.print(klog::level::ERROR,
-                      "[r8169] fw: initramfs descriptor empty\n");
-            return false;
-        }
-        hdr_pa = static_cast<uint64_t>(file.base_ppn) << 12;
-        log.print(klog::level::INFO,
-                  "[r8169] fw: using asset-table initramfs pa=0x%lx\n",
-                  static_cast<unsigned long>(hdr_pa));
-    }
-
-    // 返回值与 hdr 同一地址空间：传 PHYACC_VA 就拿 PHYACC_VA，不再套第二层。
-    const auto* hdr = reinterpret_cast<const initramfs_header*>(
-        static_cast<uintptr_t>(PHYACC_VA(hdr_pa)));
-    uint64_t size = 0;
-    const uint64_t va = initramfs_lookup(hdr, kFwPath, &size);
-    if (va == 0 || size == 0 || size > 0xFFFFFFFFull) {
+    vfs_view_t* view = vfs_kshell_view_acquire();
+    if (view == nullptr) {
         log.print(klog::level::ERROR,
-                  "[r8169] fw: %s not found in initramfs\n", kFwPath);
+                  "[r8169] fw: kshell view unavailable\n");
         return false;
     }
 
-    out->data = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(va));
+    file_t* f = nullptr;
+    const int oret = vfs_open(view, nullptr, kFwPath, O_RDONLY, 0, &f);
+    if (oret != 0 || f == nullptr) {
+        if (f != nullptr)
+            vfs_file_put(f);
+        vfs_view_put(view);
+        log.print(klog::level::ERROR,
+                  "[r8169] fw: %s open failed rc=%d\n", kFwPath, oret);
+        return false;
+    }
+
+    sparrow_stat st{};
+    if (vfs_fstat(f, &st) != 0 || !SPARROW_S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > 0xFFFFFFFFull) {
+        log.print(klog::level::ERROR,
+                  "[r8169] fw: %s not a regular file or bad size\n", kFwPath);
+        vfs_file_put(f);
+        vfs_view_put(view);
+        return false;
+    }
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    const uint64_t alloc_bytes = (size + 4095ull) & ~4095ull;
+
+    KURD_t kurd{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        alloc_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd)) {
+        log.print(klog::level::ERROR,
+                  "[r8169] fw: buffer alloc failed\n");
+        vfs_file_put(f);
+        vfs_view_put(view);
+        return false;
+    }
+
+    auto* buf = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(pa)));
+    uint64_t got = 0;
+    while (got < size) {
+        const int64_t n = vfs_read(f, buf + got, size - got);
+        if (n <= 0) {
+            log.print(klog::level::ERROR,
+                      "[r8169] fw: read failed at %lu/%lu rc=%ld\n",
+                      static_cast<unsigned long>(got),
+                      static_cast<unsigned long>(size),
+                      static_cast<long>(n));
+            (void)FreePagesAllocator::free(pa, alloc_bytes, true);
+            vfs_file_put(f);
+            vfs_view_put(view);
+            return false;
+        }
+        got += static_cast<uint64_t>(n);
+    }
+    vfs_file_put(f);
+    vfs_view_put(view);
+
+    out->data = buf;
     out->bytes = static_cast<uint32_t>(size);
+    *out_pa = pa;
+    *out_alloc_bytes = alloc_bytes;
     log.print(klog::level::INFO,
               "[r8169] fw: %s bytes=%u\n", kFwPath,
               static_cast<unsigned>(out->bytes));
@@ -332,7 +356,7 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
     }
     if (line.token_count < 3) {
         out.print(klog::level::ERROR,
-                  "[r8169] usage: r8169 online <BDF> [initramfs_pa]\n");
+                  "[r8169] usage: r8169 online <BDF>\n");
         return KURD_t{};
     }
 
@@ -356,14 +380,21 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
         return KURD_t{};
     }
 
-    const token_t* addr = (line.token_count >= 4) ? &line.tokens[3] : nullptr;
+    if (line.token_count >= 4) {
+        out.print(klog::level::WARNING,
+                  "[r8169] online: ignoring extra argument (firmware now read "
+                  "via VFS)\n");
+    }
     r8169_blob_desc fw{};
-    if (!load_fw(addr, &fw, out)) {
+    phyaddr_t fw_pa = 0;
+    uint64_t fw_alloc_bytes = 0;
+    if (!load_fw(&fw, &fw_pa, &fw_alloc_bytes, out)) {
         out.print(klog::level::ERROR, "[r8169] online: firmware lookup failed\n");
         return KURD_t{};
     }
 
     const loc_code_t rc = g_dev->online(&fw);
+    (void)FreePagesAllocator::free(fw_pa, fw_alloc_bytes, true);
     out.print(rc == 0 ? klog::level::NOTICE : klog::level::ERROR,
               "[r8169] online: %s (phase=%u)\n",
               rc == 0 ? "OK" : "FAILED",
@@ -707,7 +738,7 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
-                  "[r8169] usage: r8169 online <BDF> [initramfs_pa] | "
+                  "[r8169] usage: r8169 online <BDF> | "
                   "offline | status | tx [count]\n");
         return KURD_t{};
     }
@@ -746,7 +777,7 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
 
 const kshell_v2_cmd_t g_r8169_command_table[] = {
     {"r8169",
-     "Realtek RTL8168H: online <BDF> [initramfs_pa] | offline | status | "
+     "Realtek RTL8168H: online <BDF> | offline | status | "
      "tx [count] | tx burst <len> <n> [wait_ms] | "
      "tx batch <len> <wire_s> [wait_ms] | tx job | "
      "rx_slot | txb | txpoll | msix",

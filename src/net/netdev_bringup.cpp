@@ -4,8 +4,8 @@
  * 本文件是**唯一**同时认识两个具体驱动的网络侧 TU：
  *   · e1000e：扫 class 02/00 + vendor 0x8086 + 82574 家族 device id，
  *     静态存储 + placement new + `probe()`；
- *   · r8169：扫 10ec:8168，从 initramfs 取 `/firmware/rtl8168h-2.fw`，
- *     再 `online(&blob)`。
+ *   · r8169：扫 10ec:8168，从 VFS 读 `/firmware/rtl8168h-2.fw` 到内核
+ *     缓冲，再 `online(&blob)`（online 返回后即释放缓冲）。
  *
  * 纪律
  * ----
@@ -16,17 +16,20 @@
  */
 #include "net/netdev_bringup.h"
 
-#include "abi/asset_names.h"                                  // asset_names::initramfs
-#include "abi/boot.h"                                         // movable_file_entry_t
+#include "abi/usercall_abi.h"                                // O_RDONLY / sparrow_stat
 #include "arch/x86_64/PCIe/pcie_config.h"                     // pcie_cfg::enumerate
 #include "arch/x86_64/core_hardwares/e1000e/device.hpp"       // 82574 家族 device id
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"    // e1000e_device_v1_t
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp" // r8169_device_v1_t
-#include "boot/asset_view.h"                                  // asset_view
-#include "init/initramfs_lookup.h"                            // initramfs_lookup
 #include "log/printk.h"                                       // pr_info / pr_err
+#include "memory/FreePagesAllocator.h"                        // FPA exact 分配（固件缓冲）
 #include "memory/kpoolmemmgr.h"                               // placement new
 #include "memory/main_phyaddr_access_window.h"                // PHYACC_VA
+#include "memory/memory_base.h"                               // BUDDY_ALLOC_EXACT
+#include "vfs/file.h"                                         // file_t / vfs_file_put
+#include "vfs/kshell_view.h"                                  // vfs_kshell_view_acquire
+#include "vfs/open.h"                                         // vfs_open / vfs_read / vfs_fstat
+#include "vfs/view.h"                                         // vfs_view_t / vfs_view_put
 
 namespace netdev {
 namespace {
@@ -105,47 +108,94 @@ net::device* g_claimed_dev = nullptr;
 const char*  g_claimed_driver = nullptr;
 
 /**
- * r8169 的固件定位（与 `r8169 online` 的 load_fw 同一来源，但不 include
- * kshell 私有头）：资产表 initramfs → PHYACC_VA → lookup 路径。
- * 返回的字节指针生命周期 = initramfs 映射窗口（本次启动常驻）。
+ * r8169 的固件读取（B5.3）：经 VFS 根打开 `/firmware/rtl8168h-2.fw`，校验
+ * 普通文件并按 4 KiB 对齐从 FPA exact(kernel_pinned) 分配临时缓冲读取。
+ * 设备层只在 `online()` 调用期间同步使用 blob（不保存指针），因此调用方
+ * 在 online 返回后必须用 `r8169_free_firmware()` 释放。
+ * 失败路径（含 profile 未打包固件时的 -ENOENT）不 panic、不找 initramfs 兜底。
  */
-bool r8169_lookup_firmware(r8169_blob_desc* out)
+bool r8169_lookup_firmware(r8169_blob_desc* out, phyaddr_t* out_pa,
+                           uint64_t* out_alloc_bytes)
 {
-    if (out == nullptr)
+    if (out == nullptr || out_pa == nullptr || out_alloc_bytes == nullptr)
         return false;
     out->data = nullptr;
     out->bytes = 0;
+    *out_pa = 0;
+    *out_alloc_bytes = 0;
 
-    if (!asset_view_ready()) {
-        pr_err("[netdev] r8169 fw: asset view unavailable\n");
-        return false;
-    }
-    const asset_view_entry* e = asset_find(asset_names::initramfs);
-    if (e == nullptr || e->data == nullptr ||
-        e->desc_size != sizeof(movable_file_entry_t)) {
-        pr_err("[netdev] r8169 fw: initramfs asset missing/invalid\n");
-        return false;
-    }
-    const auto file = *static_cast<const movable_file_entry_t*>(e->data);
-    if (file.base_ppn == 0 || file.size == 0) {
-        pr_err("[netdev] r8169 fw: initramfs descriptor empty\n");
+    vfs_view_t* view = vfs_kshell_view_acquire();
+    if (view == nullptr) {
+        pr_err("[netdev] r8169 fw: kshell view unavailable\n");
         return false;
     }
 
-    const uint64_t hdr_pa = static_cast<uint64_t>(file.base_ppn) << 12;
-    // 返回值与 hdr 处于同一地址空间：传 PHYACC_VA 就拿 PHYACC_VA。
-    const auto* hdr = reinterpret_cast<const initramfs_header*>(
-        static_cast<uintptr_t>(PHYACC_VA(hdr_pa)));
-    uint64_t size = 0;
-    const uint64_t va = initramfs_lookup(hdr, "/firmware/rtl8168h-2.fw", &size);
-    if (va == 0 || size == 0 || size > 0xFFFFFFFFull) {
-        pr_err("[netdev] r8169 fw: /firmware/rtl8168h-2.fw not found\n");
+    file_t* f = nullptr;
+    const int oret = vfs_open(view, nullptr, "/firmware/rtl8168h-2.fw",
+                              O_RDONLY, 0, &f);
+    if (oret != 0 || f == nullptr) {
+        if (f != nullptr)
+            vfs_file_put(f);
+        vfs_view_put(view);
+        pr_err("[netdev] r8169 fw: /firmware/rtl8168h-2.fw open failed rc=%d\n",
+               oret);
         return false;
     }
-    out->data = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(va));
+
+    sparrow_stat st{};
+    if (vfs_fstat(f, &st) != 0 || !SPARROW_S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > 0xFFFFFFFFull) {
+        pr_err("[netdev] r8169 fw: not a regular file or bad size\n");
+        vfs_file_put(f);
+        vfs_view_put(view);
+        return false;
+    }
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    const uint64_t alloc_bytes = (size + 4095ull) & ~4095ull;
+
+    KURD_t kurd{};
+    const phyaddr_t pa = FreePagesAllocator::alloc(
+        alloc_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
+    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(kurd)) {
+        pr_err("[netdev] r8169 fw: buffer alloc failed\n");
+        vfs_file_put(f);
+        vfs_view_put(view);
+        return false;
+    }
+
+    auto* buf = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(pa)));
+    uint64_t got = 0;
+    while (got < size) {
+        const int64_t n = vfs_read(f, buf + got, size - got);
+        if (n <= 0) {
+            pr_err("[netdev] r8169 fw: read failed at %lu/%lu rc=%ld\n",
+                   static_cast<unsigned long>(got),
+                   static_cast<unsigned long>(size),
+                   static_cast<long>(n));
+            (void)FreePagesAllocator::free(pa, alloc_bytes, true);
+            vfs_file_put(f);
+            vfs_view_put(view);
+            return false;
+        }
+        got += static_cast<uint64_t>(n);
+    }
+    vfs_file_put(f);
+    vfs_view_put(view);
+
+    out->data = buf;
     out->bytes = static_cast<uint32_t>(size);
+    *out_pa = pa;
+    *out_alloc_bytes = alloc_bytes;
     pr_info("[netdev] r8169 fw: bytes=%u\n", static_cast<unsigned>(out->bytes));
     return true;
+}
+
+void r8169_free_firmware(phyaddr_t pa, uint64_t alloc_bytes)
+{
+    if (pa != 0 && alloc_bytes != 0)
+        (void)FreePagesAllocator::free(pa, alloc_bytes, true);
 }
 
 net::device* bring_up_e1000e()
@@ -201,7 +251,9 @@ net::device* bring_up_r8169()
                 static_cast<unsigned>(ctx.first.func));
 
     r8169_blob_desc fw{};
-    if (!r8169_lookup_firmware(&fw))
+    phyaddr_t fw_pa = 0;
+    uint64_t fw_alloc_bytes = 0;
+    if (!r8169_lookup_firmware(&fw, &fw_pa, &fw_alloc_bytes))
         return nullptr;
 
     g_r8169 = ::new (static_cast<void*>(g_r8169_storage))
@@ -209,6 +261,7 @@ net::device* bring_up_r8169()
     g_r8169_built = true;
 
     const loc_code_t rc = g_r8169->online(&fw);
+    r8169_free_firmware(fw_pa, fw_alloc_bytes);
     if (rc != 0) {
         pr_err("[netdev] r8169: online failed rc=0x%lx phase=%u\n",
                static_cast<unsigned long>(rc),
