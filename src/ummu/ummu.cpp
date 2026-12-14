@@ -185,29 +185,23 @@ uint64_t retire_chunk(chunk* c, bool free_physical)
     return freed;
 }
 
-/* ── refcount 归零后的真正释放（内部 helper，调用前 refcount 必须已是 0）──
+/* ── pure_mem_t 的释放钩子（host.ops->release；调用前 refcount 必须已是 0）──
  *
- * 顺序（草案 §10）：逐 chunk 回收 → 删 chunk 记录 → pages.clear() → 出注册表 →
- * delete（归还 kemalloc）。
+ * 顺序（草案 §10 / uelf_three_host_lazy_load_draft §5.5）：逐 chunk 回收 →
+ * 删 chunk 记录 → pages.clear() → 出注册表 → delete（归还 kemalloc）。
  *   · anon：释放物理页；
  *   · file host：real_address 是 image 背衬（本 proxy 不拥有），只删 chunk 记录。
  * rmap 必须已空（refcount==0 正常意味着没有 binding；这里仍显式复核，
  * 不静默吞掉悬空反查链）。
  * 页释放沿用既有 destroy 风格：在 proxy->host.lock 的 IF=0 临界区内做
  * （LockDiscipline §3.4.1 受控例外；FreePagesAllocator 不睡眠）。
+ * 本回调由 ummu_host_put / ummu_unbind_node 在 host.lock 释放后、锁外调用，
+ * 回调内部不得反向重入 host.lock（本函数只在自己的判定临界区取一次锁）。
  */
-KURD_t ummu_release_proxy_impl(pure_mem_t* proxy, KURD_t& kurd)
+void pure_mem_release(content_host_t* h)
 {
-    if (proxy == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (!g_ummu_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return kurd;
-    }
+    if (h == nullptr) return;
+    pure_mem_t* proxy = host_as_pure_mem(h);
 
     const bool is_anon = (proxy->flags & UMMU_PROXY_ANON) != 0;
     uint64_t freed_pages = 0;
@@ -215,16 +209,9 @@ KURD_t ummu_release_proxy_impl(pure_mem_t* proxy, KURD_t& kurd)
 
     {
         spinlock_interrupt_about_guard g(proxy->host.lock);
-        if (proxy->host.refcount != 0) {
-            kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                              UMMU_ERR::REASONS::REFCOUNT_NOT_ZERO);
-            return kurd;
-        }
-        if (!proxy->host.rmap.empty()) {
-            kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                              UMMU_ERR::REASONS::RMAP_NOT_EMPTY);
-            return kurd;
-        }
+        /* 契约防御：归零后调用才允许释放；refcount/rmap 非空属调用方违约，
+         * 不 delete 对象（与旧 impl 返回错误、保留现场的口径一致）。 */
+        if (proxy->host.refcount != 0 || !proxy->host.rmap.empty()) return;
 
         /* H1.5-c1：chunk 独立分配，page_index 只存 chunk*。始终遍历一次：
          * file host 也要回收 chunk 记录（只是不 free real_address——那是
@@ -250,9 +237,13 @@ KURD_t ummu_release_proxy_impl(pure_mem_t* proxy, KURD_t& kurd)
     obs_anon_free(obs_current_process(), freed_pages);
 
     delete proxy;
+}
 
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
-    return kurd;
+/* pure_mem_t 的窗口范围校验：溢出安全地判断 [off, off+len) ⊆ [0, window_size]。 */
+bool pure_mem_range_ok(content_host_t* h, uint64_t off, uint64_t len)
+{
+    if (h == nullptr) return false;
+    return off <= h->window_size && len <= h->window_size - off;
 }
 
 /* rmap 窗口 [off, off+bytes) 是否覆盖 chunk 偏移。调用方持 host.lock。 */
@@ -649,9 +640,12 @@ chunk* pure_mem_fault(content_host_t* h, uint64_t off, KURD_t* out_kurd)
     return nullptr;
 }
 
-/* H1 单一后端：只有 fault（换出/回写/截断未落地，不保留空桩）。 */
+/* pure_mem_t 的 ops：get-or-fill + pin / 归零释放 / 窗口范围校验
+ * （换出/回写/截断未落地，不保留空桩）。 */
 const content_host_ops g_pure_mem_ops = {
-    pure_mem_fault,
+    .chunk_load_or_found = pure_mem_fault,
+    .release             = pure_mem_release,
+    .range_ok            = pure_mem_range_ok,
 };
 
 } // namespace
@@ -1009,9 +1003,11 @@ content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
         return nullptr;
     }
 
-    /* 未发布前单写者，无需持 host.lock。 */
+    /* 未发布前单写者，无需持 host.lock。H1 image 仍是过渡 pure_mem_t，
+     * klass 必须报 ANON（不谎报 PRIVATE_FILE/INODE；H-5 淘汰该路径）。 */
     p->flags             = UMMU_PROXY_FILE;
     p->host.window_size  = bytes;
+    p->host.klass        = CONTENT_ANON;
     p->blob_pbase        = raw_pbase;
     p->host.ops          = &g_pure_mem_ops;
 
@@ -1046,8 +1042,10 @@ content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
         return nullptr;
     }
 
+    /* H1 seed 仍是过渡 pure_mem_t，klass 报 ANON（H-5 淘汰该路径）。 */
     p->flags             = UMMU_PROXY_ANON;
     p->host.window_size  = bytes;
+    p->host.klass        = CONTENT_ANON;
     p->copy_pbase        = seed_pbase;
     p->copy_bytes        = seed_bytes;
     p->host.ops          = &g_pure_mem_ops;
@@ -1084,6 +1082,7 @@ content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd)
 
     p->flags             = UMMU_PROXY_ANON;
     p->host.window_size  = bytes;
+    p->host.klass        = CONTENT_ANON;
     p->host.ops          = &g_pure_mem_ops;
 
     if (!host_publish(p)) {
@@ -1109,7 +1108,8 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
         return kurd;
     }
 
-    pure_mem_t* p = host_as_pure_mem(host);
+    /* 通用宿主释放：不假设具体宿主类型；refcount 递减在 host.lock 内
+     * （host_unref），归零后先放锁再调 ops->release（锁外）。 */
     if (!host_unref(host)) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
                           UMMU_ERR::REASONS::INVALID_PARAM);
@@ -1119,7 +1119,14 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
         kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
         return kurd;
     }
-    return ummu_release_proxy_impl(p, kurd);
+    if (host->ops == nullptr || host->ops->release == nullptr) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+    host->ops->release(host);
+    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
+    return kurd;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1208,7 +1215,7 @@ KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd)
  *   再 unref。refcount 增减与 rmap 修改同锁，但不递归取锁。
  *
  *   unbind：从两条链摘除并 delete 节点，再放弃绑定引用（ref--）；归零则
- *   走 ummu_release_proxy_impl 释放物理页 + 池槽。
+ *   在 host.lock 释放后、锁外调用 host->ops->release（不 cast 具体宿主）。
  * ════════════════════════════════════════════════════════════════════════ */
 KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
                  uint64_t vbase, uint64_t bytes, uint64_t host_off,
@@ -1229,9 +1236,16 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
         return kurd;
     }
-    /* I3：binding ⊆ host 窗口（host_off + bytes ≤ window_size，含溢出保护）。 */
-    if (host_off > host->window_size ||
-        bytes > host->window_size - host_off) {
+    /* I3：binding ⊆ host 窗口。优先走宿主自己的 range_ok（inode 按 i_size，
+     * 忽略 window_size）；未提供时回退到溢出安全的 window_size 检查。 */
+    bool range_ok = false;
+    if (host->ops != nullptr && host->ops->range_ok != nullptr) {
+        range_ok = host->ops->range_ok(host, host_off, bytes);
+    } else {
+        range_ok = (host_off <= host->window_size &&
+                    bytes <= host->window_size - host_off);
+    }
+    if (!range_ok) {
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
         return kurd;
     }
@@ -1310,14 +1324,13 @@ KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd)
     }
     delete node;
 
-    pure_mem_t* p = (h != nullptr) ? host_as_pure_mem(h) : nullptr;
-    if (p == nullptr) {
+    if (h == nullptr) {
         kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
         return kurd;
     }
 
     /* 放弃一个绑定引用。host_unref 独立取 host.lock（上面 rmap 锁块已退出）；
-     * 释放物理页在锁外（impl 自己按既有 destroy 风格在 host.lock 内做）。 */
+     * 归零后的释放经 host->ops->release 在锁外调用（通用宿主，不 cast）。 */
     if (!host_unref(h)) {
         /* 未持有的引用：refcount==0 还来 unbind，属内部账目错。
          * KURD 细分（PROXY_REF_UNDERFLOW）待设计方编排，这里先复用现有 reason。 */
@@ -1330,7 +1343,13 @@ KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd)
         kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
         return kurd;
     }
-    return ummu_release_proxy_impl(p, kurd);
+    if (h->ops == nullptr || h->ops->release == nullptr) {
+        kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
+        return kurd;
+    }
+    h->ops->release(h);
+    kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
+    return kurd;
 }
 
 KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd)
@@ -1582,6 +1601,9 @@ void ummu_proxy_sweep_holes(content_host_t* host)
 {
     if (host == nullptr) return;
 
+    /* TODO(H-2/H-5): 这里是 pure_mem-only 假设——直接回投 pure_mem_t 取内联
+     * 树与 flags；inode_t / private_file_t host 接入前必须收敛为按 klass/ops
+     * 分派，不得让通用 UMMU 核心回投具体宿主。 */
     pure_mem_t* p = host_as_pure_mem(host);
     const bool is_anon = (p->flags & UMMU_PROXY_ANON) != 0;
     constexpr uint32_t kBatch = 32;

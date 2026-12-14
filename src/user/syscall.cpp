@@ -105,7 +105,8 @@ uint32_t proxy_read_chunks(content_host_t* host, uint64_t start_idx,
     uint32_t n = 0;
     uint64_t idx = 0;
     spinlock_interrupt_about_guard g(host->lock);
-    /* v0 唯一具体宿主是 pure_mem_t：树由宿主内联，base 不存 tree 指针。 */
+    /* TODO(H-2/H-5): pure_mem-only 假设——直接回投取内联树；其它宿主
+     * 接入前必须按 klass/ops 收敛，不在此跳改行为。 */
     host_as_pure_mem(host)->tree.pages.for_each([&](const chunk& c) {
         if (idx++ < start_idx) return true;
         out[n++] = c;
@@ -146,8 +147,8 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
         content_host_t* host = it->host;
         if (host == nullptr) continue;
-        /* v0 只有 pure_mem_t 一种宿主；Inode / private_file_t 落地后按
-         * content_host_t::klass 分派，不再直接回投。 */
+        /* TODO(H-2/H-5): pure_mem-only 假设——直接回投读 flags；Inode /
+         * private_file_t 接入前按 content_host_t::klass 分派，不再直接回投。 */
         if ((host_as_pure_mem(host)->flags & UMMU_PROXY_ANON) == 0) continue;   /* file 背衬不走本路径 */
 
         uint64_t done_idx = 0;
@@ -514,7 +515,8 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= mend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                /* v0 只有 pure_mem_t 宿主；klass 分派等 Inode 落地后再改。 */
+                /* TODO(H-2/H-5): pure_mem-only 假设——直接回投读 flags；
+                 * Inode / private_file_t 接入前按 klass/ops 收敛。 */
                 if (it->host != nullptr &&
                     (host_as_pure_mem(it->host)->flags & UMMU_PROXY_FILE) != 0) {
                     pr_warn("[usys] mprotect: file-backed range at 0x%llx -> EINVAL\n",
@@ -663,7 +665,8 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= dend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                /* v0 只有 pure_mem_t 宿主；klass 分派等 Inode 落地后再改。 */
+                /* TODO(H-2/H-5): pure_mem-only 假设——直接回投读 flags；
+                 * Inode / private_file_t 接入前按 klass/ops 收敛。 */
                 if (it->host != nullptr &&
                     (host_as_pure_mem(it->host)->flags & UMMU_PROXY_FILE) != 0) {
                     pr_warn("[usys] munmap: file-backed range at 0x%llx -> EINVAL\n",

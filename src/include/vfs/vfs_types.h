@@ -37,11 +37,11 @@ static constexpr uint32_t I_FREEING = 1u << 2;   /* 正在销毁，防止重复�
 static constexpr uint32_t DCACHE_NEW      = 1u << 0;   /* 刚 d_alloc，未入哈希/父链 */
 static constexpr uint32_t DCACHE_NEGATIVE = 1u << 1;   /* 负项：d_inode == nullptr */
 
-/* ── content_host_t::klass（ummu/host.h）──
- * inode 作为页宿主时的 klass 取值。0.2.0 **不 publish** inode 树：不挂全局
- * 存活链，避免 host_as_pure_mem() 的既有调用点把 inode 当 pure_mem_t。
- * 0.2.2 加 klass 分派 + 发布，同一跳补所有 cast 点。 */
-static constexpr uint8_t VFS_HOST_KLASS_INODE = 1;
+/* ── content_host_t::klass ──
+ * canonical 枚举定义在 ummu/host.h（content_class_t，CONTENT_INODE = 2）；
+ * 本文件不再自带数值常量，避免与 CONTENT_PRIVATE_FILE = 1 冲突。
+ * 0.2.0 **不 publish** inode 树：不挂全局存活链，避免纯内存假设的
+ * host_as_pure_mem() 既有调用点把 inode 当 pure_mem_t。 */
 
 /* ── 名字哈希 ──
  * dcache 桶选择用 VFS 自己的 FNV-1a（不得复用 RavenFS 盘上 XXH64；

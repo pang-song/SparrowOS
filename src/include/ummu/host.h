@@ -1,12 +1,14 @@
 #pragma once
 
 /* ────────────────────────────────────────────────────────────────────────
- * ummu/host.h — 映射对象（pure_mem_t）与绑定节点（binding_t）
+ * ummu/host.h — content_host 契约、纯匿名宿主（pure_mem_t）与绑定节点（binding_t）
  *
- * proxy ≈ vm_object / address_space，是「共享与记账的单位」；
- * binding_t 是「虚拟子窗 → proxy」的一次绑定，双归属：
+ * content_host_t 是背衬宿主（pure_mem_t / private_file_t / Inode …）的公共
+ * 头子对象，是「共享与记账的单位」；具体宿主把 content_host_t 放在偏移 0，
+ * 并通过 content_host_ops 提供各自的页填充/释放/范围校验。
+ * binding_t 是「虚拟子窗 → host」的一次绑定，双归属：
  *   · interval 的有序链 by_vma  （前向：vaddr → 绑定，按 vbase 升序）
- *   · proxy 的反查链 by_proxy   （反向：proxy → 所有绑定，无序）
+ *   · host 的反查链 by_proxy    （反向：host → 所有绑定，无序）
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
@@ -62,10 +64,20 @@ inline int binding_vbase_cmp(const binding_t& a, const binding_t& b)
 using ummu_binding_list_t = Ktemplats::ListIntrusive<binding_t, binding_vma_hooks>;
 using ummu_rmap_list_t    = Ktemplats::ListIntrusive<binding_t, binding_rmap_hooks>;
 
+/* ── canonical host 种类（与 content_tree_draft.md §3/§8 对齐）──
+ * 数值固定、不得重排；VFS 等其它层直接引用这里，不再自造 klass 常量。 */
+enum content_class_t : uint8_t {
+    CONTENT_ANON         = 0,  // pure_mem_t：无文件背衬纯匿名
+    CONTENT_PRIVATE_FILE = 1,  // private_file_t：有 inode 背衬的私有写段/私有尾页
+    CONTENT_INODE        = 2,  // inode_t：文件页缓存（tmpfs / RavenFS）
+    CONTENT_BLOCK        = 3,  // 块设备窗口（后续）
+};
+
 /* ── content host（H1-b：从 proxy 里抽出的背衬/共享/反查层）──
  *
- * ops 是函数指针表（非虚函数，禁 RTTI）。当前只保留 fault（换出/回写未落地，
- * evict / sync / truncate 已删除，不保留空桩）。
+ * ops 是函数指针表（非虚函数，禁 RTTI）。当前必填 chunk_load_or_found /
+ * release / range_ok 三个成员；evict / sync / truncate 等换出/回写能力
+ * 未落地，不保留空桩（有真实实现时再追加）。
  *
  * chunk_load_or_found 语义（2026-12-13 起）：**get-or-fill + pin**。
  *   · 成功：返回页索引里的 chunk 记录，并已对 chunk->pin_count +1；
@@ -82,16 +94,32 @@ using ummu_rmap_list_t    = Ktemplats::ListIntrusive<binding_t, binding_rmap_hoo
 struct content_host_ops {
     chunk* (*chunk_load_or_found)(content_host_t* h, uint64_t off,
                                   KURD_t* out_kurd);
+
+    /* host.refcount 归零时的释放钩子，必须由具体宿主提供（违约则归零
+     * 时无法回收）。调用发生在 host.lock 释放之后（锁外），回调不得反向
+     * 重入 host.lock。语义：
+     *   · pure_mem_t / private_file_t：清树、摘存活链、释放物理帧/swap 槽、
+     *     释放宿主对象；
+     *   · inode_t：不能 delete inode（VFS 持有 i_count），只通知 VFS 做
+     *     销毁检查（见 uelf_three_host_lazy_load_draft.md §5.5 / D8）。 */
+    void (*release)(content_host_t* h);
+
+    /* 宿主自己的窗口范围校验：off + len 是否落在本宿主的有效窗口内。
+     * nullptr 表示按 host.window_size 校验。pure_mem_t / private_file_t
+     * 使用固定 window_size；inode_t 忽略 window_size 按 i_size 快照校验
+     * （H-2 实现）。ummu_bind 的 I3 优先走本回调。 */
+    bool (*range_ok)(content_host_t* h, uint64_t off, uint64_t len);
 };
 
 struct content_host_t {
     /* 不持有 content_tree 指针：树由**具体宿主自己内联**并由宿主自己管理
-     * 生命周期（v0：pure_mem_t::tree）。base 只保留所有宿主共用的映射 /
-     * 引用计数面；非页背衬 host 没有树（BAR/GOP 之类，§5 C8）。 */
+     * 生命周期（pure_mem_t::tree / private_file_t::tree / inode_t::tree）。
+     * base 只保留所有宿主共用的映射 / 引用计数面；非页背衬 host 没有树
+     * （BAR/GOP 之类，§5 C8）。 */
     uint64_t               window_size = 0;
     ummu_rmap_list_t      rmap;
     uint64_t               refcount = 0;
-    uint8_t                klass = 0;
+    content_class_t        klass = CONTENT_ANON;
     const content_host_ops* ops = nullptr;
     spinlock_cpp_t         lock;             /* H1 单锁：保护宿主内联树的 pages + rmap + window_size */
 };
@@ -154,9 +182,9 @@ struct pure_mem_t {
     pure_mem_t& operator=(const pure_mem_t&) = delete;
 };
 
-/* 宿主基类 → pure_mem_t 的唯一合法回投。调用前必须保证 h 指向的确实是
- * pure_mem_t（当前 v0 所有 host 都是；Inode / private_file_t 落地后按
- * content_host_t::klass 分派到各自的 cast）。 */
+/* 宿主基类 → pure_mem_t 的唯一合法回投。仅限 pure_mem_t 自身回调与
+ * 创建/销毁路径使用；UMMU 核心通用路径（ummu_host_put / ummu_unbind_node）
+ * 不得回投具体宿主，必须经 host->ops 分派。 */
 static_assert(offsetof(pure_mem_t, host) == 0,
               "content_host_t 必须是宿主的首成员（偏移 0）");
 

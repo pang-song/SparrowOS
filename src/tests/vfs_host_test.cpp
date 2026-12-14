@@ -162,7 +162,7 @@ static void test_inode_alloc_put()
     check_u64(ino->i_count, 1, "inode.i_count == 1");
     check(ino->i_sb == sb, "inode.i_sb");
     check(ino->tree.host == &ino->host, "inode.tree.host == &ino->host");
-    check(ino->host.klass == VFS_HOST_KLASS_INODE, "inode.host.klass == INODE");
+    check(ino->host.klass == CONTENT_INODE, "inode.host.klass == INODE");
     check_u64(ino->i_nlink, 0, "inode.i_nlink == 0 (backend 再置)");
 
     // nlink != 0：i_count 归零但不销毁

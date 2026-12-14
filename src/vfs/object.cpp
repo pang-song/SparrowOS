@@ -64,7 +64,7 @@ inode_t* vfs_inode_alloc(superblock_t* sb)
     ino->i_sb    = sb;
     ino->i_count = 1;      /* 分配即带一个引用 */
     ino->i_nlink = 0;      /* 由后端在建立目录条目时置位 */
-    ino->host.klass = VFS_HOST_KLASS_INODE;
+    ino->host.klass = CONTENT_INODE;
     ino->tree.host  = &ino->host;   /* 内联树的非拥有反指 */
     return ino;
 }

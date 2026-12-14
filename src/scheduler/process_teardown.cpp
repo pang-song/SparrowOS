@@ -63,7 +63,8 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
         /* chunk 迭代期间不改树，持 host.lock 只为读取稳定的页记录。
          * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
         spinlock_interrupt_about_guard g(h->lock);
-        /* v0 唯一具体宿主是 pure_mem_t：树由宿主内联，base 不存 tree 指针。 */
+        /* TODO(H-2/H-5): pure_mem-only 假设——直接回投取内联树；其它宿主
+         * 接入前必须按 klass/ops 收敛，不在此跳改行为。 */
         host_as_pure_mem(h)->tree.pages.for_each([&](const chunk& c) {
             if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) return true;
 
