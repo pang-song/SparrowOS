@@ -34,10 +34,29 @@ inline constexpr uint64_t VFS_KSHELL_ACCLAIM_DEFAULT_PAGES =
     VFS_KSHELL_ACCLAIM_DEFAULT_BYTES / VFS_KSHELL_PAGE_SIZE;              // 16384
 inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_INODES       = 512;
 
-/* 幂等：已初始化直接 0。
+/* ── 0.2.1 Phase B2：root 与 stdio 两阶段拆分 ─────────────────────────
+ * root 阶段前移到 kernel_start（BSP 单线程、资产/FPA/堆就绪之后、AP bring-up
+ * 之前），B3 的 initramfs 溶解随后写进这棵 tmpfs 根；stdio 阶段仍在溶解完成
+ * 之后（B3）或 kshell 懒初始化路径创建，避免与镜像内同名文件冲突。
+ * 两个函数都可重复调用（幂等）。 */
+
+/* 幂等：root 已初始化直接 0。
  * 创建 view（refcount=1，kshell 持有）+ vfs_mount_tmpfs(view, "/", opts)，
- * 随后幂等创建 `/stdin.txt`（空、只读）、`/stdout.txt`、`/stderr.txt`（写）。
- * 失败返回 -errno，且全局保持 nullptr（不阻止 kshell 启动）。 */
+ * 解析 boot.cfg 旋钮/initramfs 尺寸上限并设置 g_kshell_view 与 limits。
+ * **只建根与挂载**，不创建三个标准文件（由 vfs_kshell_view_stdio_init 负责）。
+ * 失败返回 -errno，且全局保持 nullptr（不阻止 kshell 启动；kernel_start 侧
+ * 按 fail-closed 自行 halt）。 */
+int vfs_kshell_view_root_init();
+
+/* 幂等：stdio 已就绪直接 0；要求 root 已初始化（否则 -EINVAL）。
+ * 幂等创建 `/stdin.txt`（空、只读）、`/stdout.txt`、`/stderr.txt`（写），
+ * 三个都成功置 g_stdio_ready=true；不卸载/重建根。失败返回 -errno 且
+ * g_stdio_ready=false（不阻止 kshell 启动）。 */
+int vfs_kshell_view_stdio_init();
+
+/* 兼容组合入口：root_init + stdio_init。
+ * 供 kshell 懒初始化路径 / uexec 等既有调用方使用；root 失败返回 -errno，
+ * stdio 失败保持旧语义（返回 0，g_stdio_ready=false）。 */
 int vfs_kshell_view_init();
 
 /* 0.2.0.x D-3：三个标准文件是否全部就绪（`/stdin.txt` / `/stdout.txt` /

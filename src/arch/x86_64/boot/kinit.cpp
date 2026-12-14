@@ -35,6 +35,7 @@
 #include "ktime.h"   // tsc_fs_per_cycle / fs_per_ns（AP 唤醒时延观测：TSC→ns 换算）
 #include "log/printk.h"
 #include "ummu/ummu.h"            // ummu_tree_registry_init（存活链提前分桶）
+#include "vfs/kshell_view.h"      // vfs_kshell_view_root_init（0.2.1 B2：VFS 根前移）
 
 
 #undef __stack_chk_fail
@@ -293,6 +294,25 @@ extern "C" void kernel_start()
                  "panic.elf MVP smoke test: hello from kernel_start "
                  "(bsp_x2apic_id=%u will_cap=%u)",
                  (unsigned)query_x2apicid(), 512u);
+    }
+
+    // ── VFS kshell_view 根：BSP 单线程段提前建好（0.2.1 B2）──
+    //   位置：panic.mvp=1 冒烟之后（冒烟路径不变）、AP bring-up 之前。
+    //   此时 init 资产视图（initramfs movable）、FPA、kpool/kemalloc 均已就绪，
+    //   且仍是单 BSP、无调度器；vfs_view_create 的 dcache/inode_hash 双桶在此
+    //   分配。B3 的 initramfs 溶解将紧接在这里调用（写进同一棵 tmpfs 根），
+    //   溶解完成后再由 vfs_kshell_view_stdio_init 建标准文件；在此之前
+    //   stdio_ready=false（uexec 据此跳过 dump）。
+    //   fail-closed：根建不出来就不能带着空根进入 kshell，直接 boot fatal。
+    {
+        const int vfs_rc = vfs_kshell_view_root_init();
+        if (vfs_rc != 0) {
+            init_printk("[FATAL] vfs kshell_view root_init failed rc=%d",
+                        vfs_rc);
+            init_fatal::halt(SRC_LOC());
+        }
+        /* B3（下一步）：在此处调用 initramfs 溶解器，再调用
+         * vfs_kshell_view_stdio_init()。 */
     }
 
     // ── AP 低半 IDT 必须在 APs_bringup 之前补好 ──

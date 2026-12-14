@@ -1,15 +1,19 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/kshell_view.cpp — kshell 会话级 view 的创建 / 自动挂根 / 取引用（0.2.0.1）
  *
- * 只做三件事：
- *   · vfs_kshell_view_init：vfs_view_create() + vfs_mount_tmpfs(view, "/")；
- *     随后幂等建三个标准文件（/stdin.txt /stdout.txt /stderr.txt，D-3）；
- *     refcount=1 归 kshell，永不释放；失败保留 nullptr，不阻止 kshell 启动；
- *   · vfs_kshell_view_acquire：取一个引用交给调用者（uexec / process）；
- *   · vfs_kshell_view_borrow：调试借用，不加引用。
+ * 0.2.1 Phase B2 起拆成两个幂等阶段：
+ *   · vfs_kshell_view_root_init：vfs_view_create()（含 dcache/inode_hash 双桶）
+ *     + vfs_mount_tmpfs(view, "/")，设置 g_kshell_view 与 limits；只建根、
+ *     不建标准文件。kernel_start 在 BSP 单线程段早期调用（AP bring-up 前），
+ *     B3 的 initramfs 溶解随后写进这棵根；
+ *   · vfs_kshell_view_stdio_init：幂等建 /stdin.txt /stdout.txt /stderr.txt
+ *     （D-3）并置 g_stdio_ready；要求 root 已就绪。B3 溶解完成后（或旧
+ *     kshell 懒初始化路径）调用；
+ *   · vfs_kshell_view_init：两阶段组合入口（兼容旧调用方）；
+ *   · vfs_kshell_view_acquire / borrow / stdio_ready / limits：语义不变。
  *
- * 全局指针是**运行期赋值**（不是全局 C++ 构造）：init 由 kshell 懒初始化路径
- * （register_builtin_commands 末尾）调用，此时调度器与堆已就绪。
+ * 全局指针是**运行期赋值**（不是全局 C++ 构造）。root 初始化前移后，
+ * root 阶段在 kernel_start 中单线程运行（资产视图、FPA、堆均已就绪）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include "vfs/kshell_view.h"
@@ -121,9 +125,9 @@ uint64_t pages_mul_sat(uint64_t pages, uint64_t factor)
 
 /* ════════════════════════════════ init ══════════════════════════════════ */
 
-int vfs_kshell_view_init()
+int vfs_kshell_view_root_init()
 {
-    /* 幂等：重复调用（例如 ensure_ready 被再次触发）直接成功。 */
+    /* 幂等：重复调用（kernel_start 早期 + kshell 组合入口）直接成功。 */
     if (g_kshell_view != nullptr) return 0;
 
     vfs_view_t* view = vfs_view_create();
@@ -176,24 +180,46 @@ int vfs_kshell_view_init()
     g_kshell_view = view;
     g_root_max_pages  = opts.max_pages;
     g_root_max_inodes = opts.max_inodes;
-    pr_notice("[vfs] kshell_view ready id=%u dev=%llu pages=%llu inodes=%llu\n",
+    pr_notice("[vfs] kshell_view root ready id=%u dev=%llu pages=%llu inodes=%llu\n",
               static_cast<unsigned>(view->view_id),
               static_cast<unsigned long long>(view->root->mnt_sb->s_dev),
               static_cast<unsigned long long>(opts.max_pages),
               static_cast<unsigned long long>(opts.max_inodes));
+    return 0;
+}
+
+int vfs_kshell_view_stdio_init()
+{
+    /* 幂等：标准文件已全部就绪直接成功。 */
+    if (vfs_kshell_view_stdio_ready()) return 0;
+
+    /* root 尚未初始化：无从建标准文件，交给调用方决定语义。 */
+    if (g_kshell_view == nullptr || g_kshell_view->root == nullptr) {
+        pr_err("[vfs] kshell_view: stdio_init before root_init\n");
+        return -static_cast<int>(EINVAL_V);
+    }
 
     /* ── 标准文件（D-3 / D15）：fd 0/1/2 的落点 ──
      * 幂等建法（O_CREAT 不带 O_TRUNC）：已存在就只打开再放掉，不抹内容。
      * 任一个失败 → g_stdio_ready=false（uexec 的 dump 跳过、process_create
      * 的 fd 安装会失败），但**不阻止 kshell 启动**——VFS 不可用不该连 shell
      * 一起死掉，错误通过 WARNING + stdio_ready=false 暴露。 */
-    int sret = ensure_std_file(view, "/stdin.txt", O_RDONLY | O_CREAT);
-    if (sret == 0) sret = ensure_std_file(view, "/stdout.txt", O_WRONLY | O_CREAT);
-    if (sret == 0) sret = ensure_std_file(view, "/stderr.txt", O_WRONLY | O_CREAT);
+    int sret = ensure_std_file(g_kshell_view, "/stdin.txt", O_RDONLY | O_CREAT);
+    if (sret == 0) sret = ensure_std_file(g_kshell_view, "/stdout.txt", O_WRONLY | O_CREAT);
+    if (sret == 0) sret = ensure_std_file(g_kshell_view, "/stderr.txt", O_WRONLY | O_CREAT);
     g_stdio_ready = (sret == 0);
 
     pr_notice("[vfs] kshell_view stdio %s (stdin.txt/stdout.txt/stderr.txt)\n",
               g_stdio_ready ? "ready" : "UNAVAILABLE");
+    return sret;
+}
+
+int vfs_kshell_view_init()
+{
+    const int rret = vfs_kshell_view_root_init();
+    if (rret != 0) return rret;
+    /* 旧组合入口语义：stdio 失败只反映在 g_stdio_ready，不让 kshell 起不来。 */
+    (void)vfs_kshell_view_stdio_init();
     return 0;
 }
 
