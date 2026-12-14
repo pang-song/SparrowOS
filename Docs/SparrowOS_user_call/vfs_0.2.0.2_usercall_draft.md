@@ -1,6 +1,7 @@
 # 0.2.0.2 — VFS 用户态调用面补齐（权限不强制批）草案
 
 > 草案 — 2026-12-14。**给设计方审核用，不是契约。**
+> **施工完成（J1–J6），判绿记录见 §9；仍为 draft，未过冷却，不升 spec。**
 > **规划已冻结，施工按 §7 J1–J6。**（J1 起逐跳落地，判绿记录见 §9。）
 > **本文是独立小版本的规划，不进 `vfs_0_2_0_wbs_draft.md` 的旅程**（设计方 2026-12-14 明确：
 > WBS 是 0.2.0 的里程碑路线，0.2.0.2 目标清晰、单独成篇；本版本基于最新现实进度起算，
@@ -367,7 +368,9 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
      open 创建 → unlink → 负项 open 失败断言）。
 - **文件范围**：`src/user/syscall.cpp`、`userland/0.0/runtime/runtime.cpp`、
   `userland/0.0/include/user_runtime.h`、`userland/0.1/apps/uvfs_ns/main.cpp`（新）、
-  `userland/0.1/CMakeLists.txt`、`configs/initramfs_config.json`。
+  `userland/0.1/CMakeLists.txt`、`configs/initramfs_config.json`、
+  `scripts/kshell/vfs_ns_smoke.txt`（新建；原计划挂在 J6，实际 J2 就需要它做增量验收，
+  见 §8 末尾「施工偏差注记」）。
 - **验收**：`uvfs_ns` 第 1 段 marker 上串口；`vfs_smoke`（0.2.0.1 回归）+
   `user_0_0_0`（`uhello exit=7`）+ `tmpfs_smoke` 不回归；宿主单测两套全绿；
   构建 + TCG 绿。
@@ -428,6 +431,29 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
   | SPDB `.tmt` 全矩阵（10 套） | 全 `RESULT=PASS failed=0`（内核语义零变化的硬证据） |
   | 权限口径抽查 | 全部 `.tmt` 与本版新增用例中**不出现 `EACCES`（权限拒绝）断言**；`EPERM` 只允许出现在类型语义（如 `link` 目录）上，不许当权限判据用 |
 
+### 施工偏差注记（写进 §7，供 review 对照原计划）
+
+1. **`vfs_ns_smoke.txt` 提前到 J2**：原计划 J6 才建脚本，J2 起每跳都要「同名脚本做增量验收」，
+   否则只能靠临时脚本，违反 CI 隔离纪律。脚本内容始终只有一条 `uexec /tests/uvfs_ns`，
+   增量体现在程序内部的 `UVFS_NS_S*` 段。
+2. **`uvfs_ns` 用 per-app 链接脚本**（`userland/0.1/apps/uvfs_ns/uvfs_ns_relaxed.ld`）：
+   S3 落地后 `.text` 顶到第三页，共享 `user_relaxed.ld` 写死的 `.data 0x403180`
+   会与 `.text` 的 LMA 重叠。per-app 脚本把 `.data` 放到 `.text` 结束后的下一个整页
+   + 同样的 `0x180`，congruence 不变。
+3. **S4 的 `pread` 对照取 offset 1**：D-g 用例把文件写成 `XBY`（`pwrite` 覆盖 offset 0、
+   `write` 走 append 落到 offset 2）。`pread(fd, buf, 1, 1)` 读到 `B` 才同时证明
+   「偏移生效」与「不是顺手拿到 offset 0 的字节」；再配 `lseek(SEEK_CUR)` 前后不变，
+   两条独立证据分别钉住 offset 语义和 `f_pos` 不动。
+4. **J6 收口时补了一笔 userland 修复**（`04bec0e1`，独立 commit，不是文档）：
+   `vfs_smoke` 的两个 0.2.0.1 程序在 J2–J5 后实际 exit=5。根因是 runtime 变长把
+   它们的 `.text` 顶到第二页，路径字面量落在未驻留页，内核 `read_span` 不补页 →
+   `openat` 返回 `-EFAULT`（SCRIPT 只看 `failed=0`，所以一直「看着绿」）。
+   修法是共享 runtime 对 **cstring 类入参**统一驻地化，并把共享 `user_relaxed.ld`
+   的 `.data` 改为动态放置（详见 §9 遗留口径 d/e 的修订）。
+5. **`getcwd(79)` 的覆盖不在 `uvfs_ns`**：D-h 原话把 `getcwd` 列进同一程序的咬合面，
+   实际 `uvfs_ns` 只用 `chdir`/相对路径，`getcwd` 由 `vfs_smoke` 的 `uvfs`
+   （第 7 步）覆盖，`tmpfs_smoke` 不覆盖。本版不为此改程序（`getcwd` 属 0.2.0.1 已判绿面）。
+
 ---
 
 ## 8. 风险 → 止损
@@ -447,8 +473,121 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 
 ## 9. 判绿收口记录（J6 后填写）
 
-> 待填：判绿证据表、提交链（J1–J6 各 commit 短哈希）、遗留口径（预计只剩
-> 「权限补课批次」与 `mknod/ioctl/mmap` 三个口子）。
+> 全部为本机 **2026-12-14 实跑**结果（TCG，stock QEMU，脚本前端 `frontend=4`）。
+> 未做抽样：门禁逐项跑、SPDB 逐套跑；某套失败就停（本次无此情况）。
+
+### 9.1 门禁表
+
+| # | 门禁 | 判据 | 实测 |
+|---|---|---|---|
+| 1 | `make -C src/tests run_abi_layout` | 全绿（含 J1 的 16 条编码断言） | `pass=178 fail=0`，`##ABI_LAYOUT_PASS##` |
+| 2 | `make -C src/tests run_vfs_host` | 全绿（含 J4 `vfs_stat` / J5 fd 版助手断言） | `pass=301 fail=0`，`##VFS_UNIT_PASS##` |
+| 3 | `make -C src/tests run_tmpfs_host` | 全绿 | `pass=2589 fail=0`，`##TMPFS_UNIT_PASS##` |
+| 4 | `scripts/build_image.sh` | EXIT=0，零新警告 | `EXIT=0`；唯一 warning 是允许项 `var/boot.cfg 与 configs/boot.cfg.default 不一致（本机覆盖）` |
+| 5 | `Tools/fpu-vector-check/check.sh` | 命中 0 条 | `命中 0 条`，EXIT=0 |
+| 6 | `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | `RESULT=KSHELL` 且 `REASON=MATCH` | `RESULT=KSHELL REASON=MATCH ELAPSED=5s TRACE=30M` |
+| 7 | SCRIPT `vfs_ns_smoke.txt` | 四段 marker + `ALL_OK`，`uexec exit=0`，`status=OK failed=0 unknown=0 parse_err=0`，无 PANIC | `cmds=1 failed=0 unknown=0 parse_err=0`；`S1_BEGIN/S1_OK … S4_BEGIN/S4_OK/ALL_OK` 全齐；`[uexec] reaped tid=10 exit=0`；PANIC=0 |
+| 8 | SCRIPT `vfs_smoke` | `failed=0`，且 A/B 两进程真跑完 | `cmds=2 failed=0`；`UVFS_OK` + `UVFS_PERSIST_OK`，两进程均 `exit=0`（见 §7 偏差 4：修复前这里是 exit=5） |
+| 9 | SCRIPT `tmpfs_smoke` | `failed=0` | `cmds=13 failed=0 unknown=0 parse_err=0` |
+| 10 | SCRIPT `user_0_0_0` | `failed=0` 且 `uhello exit=7` | `cmds=1 failed=0`；`reaped tid=10 exit=7` |
+| 11 | SCRIPT `console_ring_0_1` | `failed=0` 且 `uwrite exit=7` | `cmds=1 failed=0`；串口 stdout=`hello` / stderr=`oops`，`reaped tid=10 exit=7` |
+| 12 | SPDB `.tmt` 全矩阵（10 套，`--accel tcg`） | 每套 `RESULT=PASS` 且 `failed=0` | 逐套见 9.2，10/10 PASS |
+| 13 | 权限口径抽查 | 无 `EACCES`（13）断言；`EPERM`（1）只出现在类型语义 | 见 9.3 |
+
+### 9.2 SPDB 逐套结果（`Tools/kshell-ci/tmpfs_test_e2e.sh --accel tcg --tmt …`）
+
+| 套 | 结果 | 套 | 结果 |
+|---|---|---|---|
+| `basic` | `RESULT=PASS` failed=0 | `prune` | `RESULT=PASS` failed=0 |
+| `data` | `RESULT=PASS` failed=0 | `cwd` | `RESULT=PASS` failed=0 |
+| `errors` | `RESULT=PASS` failed=0 | `churn` | `RESULT=PASS` failed=0 |
+| `getdents` | `RESULT=PASS` failed=0 | `namespace` | `RESULT=PASS` failed=0 |
+| `path` | `RESULT=PASS` failed=0 | `rename` | `RESULT=PASS` failed=0 |
+
+> 这 10 套跑的是 `kernel.elf`：J6 的 userland 修复（`04bec0e1`）只动
+> `userland/`，`scripts/build_image.sh` 复跑时内核侧 `ninja: no work to do`，
+> `kernel.elf` 与矩阵运行时字节一致；`.tmt` 全部走内核命令面，不加载用户程序。
+
+### 9.3 权限口径抽查结论
+
+- 全量 `grep -i 'EACCES\|errno 13' tests/tmpfs/0.2.0/*.tmt`：**0 命中**。
+- `EPERM`（1）只有一处：`namespace.tmt` 的 `expect_err 1 link /ld /ld2（link 目标为目录）`，
+  属于**类型语义**（`vfs_link` 对目录 inode 返回 EPERM），不是权限拒绝，符合 D-a。
+- 本版新增用例（`uvfs_ns` S1–S4）全部断言成功/`-ENOENT`/`-EEXIST`/`-ENOTDIR` 一类
+  语义错误码，未出现权限类断言。
+
+### 9.4 提交链（J1–J6）
+
+| 跳 | commit | 内容 |
+|---|---|---|
+| J1 | `b4c1c906` | abi: 0.2.0.2 冻结 16 个 VFS 用户调用（全 SHADOW） |
+| J2 | `12f7ba39` | 路径基座 helper 抽出（refactor） |
+| J2 | `df1614ee` | shadow 门与分派收敛同源判定（refactor） |
+| J2 | `a427e1a1` | 接线 mkdir / rmdir / unlink（S1） |
+| J3 | `bece374b` | 接线 rename / link / symlink / readlink（S2） |
+| J4 | `fdbfcf78` | 抽出 `fill_stat`（refactor） |
+| J4 | `2f9f2bcc` | 接线 getdents64 / statfs / newfstatat / fsync（S3） |
+| J5 | `cab3b6c5` | 路径版 truncate/fallocate 抽出 inode 校验（refactor） |
+| J5 | `0c1447a9` | 接线 truncate / ftruncate / fallocate / pread / pwrite（S4） |
+| J6 | `04bec0e1` | userland 修复：VFS shim 统一驻地化 cstring + 共享链接脚本动态放 `.data`（§7 偏差 4） |
+| J6 | 本 commit（文档收口） | Docs: 0.2.0.2 J6 收口（本文 §9 + 注释对齐） |
+
+### 9.5 交付面：16 nr → `do_*` → runtime shim → `uvfs_ns` 覆盖
+
+| nr | 调用 | 内核 `do_*` | runtime shim | `uvfs_ns` 段 |
+|---|---|---|---|---|
+| 17 | `pread` | `do_pread` | `user_pread` | S4（打洞读零 / D-g offset 1） |
+| 18 | `pwrite` | `do_pwrite` | `user_pwrite` | S4（`O_APPEND` 下写 offset 0） |
+| 74 | `fsync` | `do_fsync` | `user_fsync` | S3（返回 0） |
+| 76 | `truncate` | `do_truncate` | `user_truncate` | S4（缩短后读零） |
+| 77 | `ftruncate` | `do_ftruncate` | `user_ftruncate` | S4（增长留洞） |
+| 82 | `rename` | `do_rename` | `user_rename` | S2（跨目录） |
+| 83 | `mkdir` | `do_mkdir` | `user_mkdir` | S1/S2/S3/S4 |
+| 84 | `rmdir` | `do_rmdir` | `user_rmdir` | S1（绝对/相对）+ 各段清理 |
+| 86 | `link` | `do_link` | `user_link` | S2（双路径读回） |
+| 87 | `unlink` | `do_unlink` | `user_unlink` | S1（负项 `-ENOENT`）+ 各段清理 |
+| 88 | `symlink` | `do_symlink` | `user_symlink` | S2（target 字节一致） |
+| 89 | `readlink` | `do_readlink` | `user_readlink` | S2（不追加 NUL） |
+| 137 | `statfs` | `do_statfs` | `user_statfs` | S3（`f_ffree` 对账） |
+| 217 | `getdents64` | `do_getdents64` | `user_getdents64` | S3（64 B 缓冲 cookie 续读） |
+| 262 | `newfstatat` | `do_newfstatat` | `user_newfstatat` | S3（`st_size` 对账） |
+| 285 | `fallocate` | `do_fallocate` | `user_fallocate` | S4（`PUNCH_HOLE` 读零） |
+
+已接线 8 个的咬合面：`openat`/`read`/`write`/`fstat`/`lseek`/`chdir` 在 `uvfs_ns`
+各段反复出现；`getcwd` 由 `vfs_smoke` 的 `uvfs` 第 7 步覆盖（见 §7 偏差 5）。
+
+### 9.6 遗留口径（本版有意留的口子）
+
+a) **权限补课批次**：`chmod` / `chown` / `fchmodat` / `fchownat` / `access` /
+   `faccessat` / `umask` 与 `mknod(133)` 不在本版。本版 16 个调用一律 allow-all，
+   `mode/uid/gid` 只落字段；契约矩阵的权限行不填（D-a）。补课时只加检查，
+   不改这 16 个调用的语义。
+
+b) **`ioctl(16)` 归 0.2.2.5**（bdev 起，tmpfs 侧恒 `-ENOTTY`）；**file-backed
+   `mmap` / `msync` 归 0.2.2**。两者都不在本版占跳。
+
+c) **路径上限**：syscall 层用户路径与 symlink target 上限 **1024**
+   （`VFS_PATH_MAX=4096` 只在异常/内核内部路径上出现）；`readlink` 对 >1024 的
+   内核侧链接返回 `-ENAMETOOLONG` —— 该分支不可达（内核侧链接目标同样受 1024 限制）。
+   两处都已记录，不在本版扩。
+
+d) **链接脚本**：`uvfs_ns` 仍用 per-app 的 `uvfs_ns_relaxed.ld`（`.text` 跨页，
+   见 §7 偏差 2）。**J6 修订**：共享 `userland/0.0/link/user_relaxed.ld` 也改成
+   「`.data` = `.text` 结束后的下一个整页 + 0x180」的动态放置——旧的固定 `0x403180`
+   等价于「.text ≤ 2 页」的隐性预算，`upc_futex` 原本恰好用满，任何 runtime 增长都会
+   让 `.data` 与 `.text` LMA 重叠。改后所有程序重链，ABI 契约（congruence / 两 LOAD /
+   无 PT_INTERP）不变，`userland/tools/check_elf.sh` 全过。**不再声称「其它程序零影响」**：
+   布局地址随 `.text` 页数漂移，属预期。
+
+e) **用户态缓冲纪律**：内核 `read_span` / `write_span` 只拷**已驻留**页，不替用户补页，
+   所以交给内核的缓冲（路径串、symlink target、read/write/getdents 的数据缓冲）
+   必须先落地。这是**用户态纪律**，不是内核契约变更。J6 起共享 runtime 对 **cstring 类
+   入参**统一兜底（`uabi_touch_cstr`，见 §7 偏差 4）；**数据缓冲仍由调用方 `pre_touch`**，
+   例如 `uvfs_ns` 的 `g_s4buf` / `g_s3dir` / `sparrow_stat*`。
+
+f) **零锁改动**：本版未新增、未换型、未改保护对象与锁序，`Docs/LockDiscipline.md`
+   **未动**。理由：全部复用既有锁序（`s_vfs_lock` → `i_rwsem` → `f_lock` 叶锁），
+   `pread/pwrite` 的临时 `file_t` 快照自带独立 `f_lock`，不与真实 file 共享。
 
 ---
 

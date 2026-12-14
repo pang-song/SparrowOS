@@ -127,12 +127,22 @@ long user_chdir(const char* path);
 long user_getcwd(char* buf, unsigned long size);
 
 /* ── 0.2.0.2 VFS shim（全部 class 1 SHADOW；成功非负、失败 -errno）──
- * 实现留 J2–J5；本跳只声明。签名按草案 §3：
+ * J2–J5 已实现，契约见 Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §3。
+ * 签名按草案 §3：
  *   · 返回 long 的是字节计数（pread/pwrite/readlink/getdents64）；其余
  *     成功返回 0 的用 int。
  *   · pread/pwrite/fallocate 的 off 是显式偏移（不推进 f_pos；pwrite
  *     忽略 O_APPEND，D-g）；负偏移由内核判 -EINVAL。
- *   · newfstatat 的 dirfd 为 AT_FDCWD 或有效 fd，flags 按 D-f 白名单。 */
+ *   · newfstatat 的 dirfd 为 AT_FDCWD 或有效 fd，flags 按 D-f 白名单。
+ *
+ * 用户缓冲纪律（不是内核契约，是用户态责任；草案 §9 遗留口径 e）：
+ * 内核 read_span/write_span 只拷**已驻留**页，不替用户触发缺页。ELF 的
+ * PT_LOAD 是懒映射，所以：
+ *   · 路径串 / symlink target（cstring）由 runtime 在 shim 入口统一
+ *     驻地化（`uabi_touch_cstr`，runtime.cpp），调用方不必逐条手写；
+ *   · **数据缓冲仍要调用方自己 pre_touch**：read/pread/getdents64 的目标
+ *     缓冲、write/pwrite 的源缓冲、sparrow_stat/sparrow_statfs 输出结构体，
+ *     交内核前先写一次（如 `*(volatile char*)p = 0`）或整体 touch_str。 */
 long user_pread(int fd, void* buf, unsigned long n, long off);
 long user_pwrite(int fd, const void* buf, unsigned long n, long off);
 int  user_fsync(int fd);
