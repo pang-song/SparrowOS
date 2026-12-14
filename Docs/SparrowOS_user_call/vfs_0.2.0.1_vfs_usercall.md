@@ -81,10 +81,13 @@
 
 - `kshell_view` 是 kshell 会话级对象，**内核启动后到关机前一直存活**；
   初始 `refcount = 1`（kshell 自己持有），不随某条命令释放。
-- 启动时自动 `vfs_mount_tmpfs(view, "/", opts)`；`opts` 上限走 boot.cfg（D16）：
-  `vfs.kshell.max_pages` / `vfs.kshell.max_inodes`，缺失或非法回退编译期默认
-  （`kshell_view.h` 的 `VFS_KSHELL_ROOT_MAX_PAGES` / `VFS_KSHELL_ROOT_MAX_INODES`，
-  草案建议 4096 页 = 16 MiB / 512 inode），合法范围 `[1, 1<<20]`，超出按非法处理。
+- 启动时自动 `vfs_mount_tmpfs(view, "/", opts)`；`opts` 上限：
+  - `max_pages = max(ceil(initramfs_asset_bytes / 4096) * 3, acclaim)`，
+    acclaim 取 boot.cfg `vfs.kshell.max_pages`（合法范围 `[1, 1<<20]` 页，
+    缺失/非法回退 `kshell_view.h` 的 `VFS_KSHELL_ACCLAIM_DEFAULT_PAGES`
+    = 64 MiB / 4 KiB = 16384 页）；超出按非法处理；详见 `vfs_0.2.1_dissolve_prepare.md` B2.4。
+  - `vfs.kshell.max_inodes` 行为不变：缺失/非法回退
+    `VFS_KSHELL_ROOT_MAX_INODES = 512`，合法范围 `[1, 1<<20]`，超出按非法处理。
 - 自动挂载失败（OOM / 参数错）→ `kshell_view == nullptr`，kshell 启动打印
   一行 ERROR，但**不阻止 kshell 起来**；此时 `uexec` 拿不到 view，用户程序
   open 类调用返回 `-ENOENT`。

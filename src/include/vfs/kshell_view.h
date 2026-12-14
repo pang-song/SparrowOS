@@ -17,9 +17,22 @@
 
 struct vfs_view_t;
 
-/* 0.2.0.1 的 kshell 根：空 tmpfs，自动挂载。实验默认值，先写死。 */
-inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_PAGES  = 4096;  // 16 MiB
-inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_INODES = 512;
+/* kshell 根 tmpfs 容量策略（初始化时计算，供 0.2.1 initramfs 溶解接管根）：
+ *   initramfs_pages = ceil(initramfs_asset.size / 4096)
+ *     （资产是 movable_file_entry_t，`.size` 为字节数；不假设页对齐，
+ *      Stage A 是 ramfs_size，Phase B1 起改为真实 file_size）
+ *   max_pages = max(initramfs_pages * 3, acclaim_max_pages)
+ *   其中 acclaim_max_pages 取 boot.cfg 旋钮 `vfs.kshell.max_pages`
+ *   （合法范围 [1, 1<<20]，单位 4 KiB 页；缺失/非法回退
+ *     VFS_KSHELL_ACCLAIM_DEFAULT_PAGES = 64 MiB / 4 KiB = 16384 页）。
+ *   旋钮是「保底/声张下限」，最终上限永远不低于 initramfs 数据页的 3 倍。
+ *   `vfs.kshell.max_inodes` 行为不变（默认 VFS_KSHELL_ROOT_MAX_INODES）。 */
+inline constexpr uint64_t VFS_KSHELL_PAGE_SIZE             = 4096;
+inline constexpr uint64_t VFS_KSHELL_INITRAMFS_PAGE_FACTOR = 3;
+inline constexpr uint64_t VFS_KSHELL_ACCLAIM_DEFAULT_BYTES = 64ull << 20;  // 64 MiB
+inline constexpr uint64_t VFS_KSHELL_ACCLAIM_DEFAULT_PAGES =
+    VFS_KSHELL_ACCLAIM_DEFAULT_BYTES / VFS_KSHELL_PAGE_SIZE;              // 16384
+inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_INODES       = 512;
 
 /* 幂等：已初始化直接 0。
  * 创建 view（refcount=1，kshell 持有）+ vfs_mount_tmpfs(view, "/", opts)，

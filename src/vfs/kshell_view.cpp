@@ -23,6 +23,9 @@
 #include "abi/usercall_abi.h"    /* ENOMEM_V / O_* */
 #include "boot/boot_cfg.h"        /* boot_cfg_view（kernel 侧只读视图） */
 #include "boot/boot_cfg_view.h"   /* knob_int（去中心化取值） */
+#include "boot/asset_view.h"      /* asset_find / asset_view_entry（initramfs 尺寸） */
+#include "abi/asset_names.h"      /* asset_names::initramfs */
+#include "abi/boot.h"             /* movable_file_entry_t */
 
 #include "log/printk.h"          /* pr_err / pr_warn / pr_notice */
 
@@ -33,7 +36,7 @@ vfs_view_t* g_kshell_view = nullptr;
 
 /* 初始化时解析出的根上限，供 uexec 打印可检索证据（避免 uexec 反查
  * tmpfs 私有 s_fs_info）。 */
-uint64_t g_root_max_pages  = VFS_KSHELL_ROOT_MAX_PAGES;
+uint64_t g_root_max_pages  = VFS_KSHELL_ACCLAIM_DEFAULT_PAGES;
 uint64_t g_root_max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
 
 /* 0.2.0.x D-3：三个标准文件（/stdin.txt /stdout.txt /stderr.txt）是否全部
@@ -58,12 +61,17 @@ int ensure_std_file(vfs_view_t* view, const char* path, uint32_t flags)
 /* 从 boot.cfg 读一个整数旋钮，缺失或非法都回退编译期默认。
  * 非法（键存在但值越界/语法错）额外打一行 WARNING，便于现场定位；
  * 键缺失保持静默（去中心化语义：默认值属于消费点）。 */
-uint64_t read_knob(const char* key, uint64_t def, int lo, int hi)
+uint64_t read_knob(const char* key, uint64_t def, int lo, int hi,
+                   bool* used_knob = nullptr)
 {
     const blob_praser* cfg = boot_cfg_view();
     int v = 0;
-    if (knob_int(cfg, key, lo, hi, &v)) return static_cast<uint64_t>(v);
+    if (knob_int(cfg, key, lo, hi, &v)) {
+        if (used_knob != nullptr) *used_knob = true;
+        return static_cast<uint64_t>(v);
+    }
 
+    if (used_knob != nullptr) *used_knob = false;
     const char* val = nullptr;
     uint32_t len = 0;
     if (cfg != nullptr && cfg->find(key, &val, &len)) {
@@ -71,6 +79,42 @@ uint64_t read_knob(const char* key, uint64_t def, int lo, int hi)
                 key, static_cast<unsigned long long>(def));
     }
     return def;
+}
+
+/* 读 initramfs movable 资产的字节数。
+ * 资产缺失/形状非法 → 返回 false 并打 WARNING，调用方按 0 页处理
+ * （最终上限仍由 acclaim 保底，不阻止 kshell 起来）。 */
+bool read_initramfs_bytes(uint64_t* out_bytes)
+{
+    *out_bytes = 0;
+    const asset_view_entry* e = asset_find(asset_names::initramfs);
+    if (e == nullptr || e->data == nullptr ||
+        e->kind != ASSET_KIND_MOVABLE_FILE ||
+        e->desc_size != sizeof(movable_file_entry_t)) {
+        pr_warn("[vfs] kshell_view: initramfs asset missing/invalid\n");
+        return false;
+    }
+    const movable_file_entry_t file =
+        *static_cast<const movable_file_entry_t*>(e->data);
+    *out_bytes = file.size;
+    return true;
+}
+
+/* bytes → 4 KiB 页数，向上取整；溢出饱和到 ~0ull。 */
+uint64_t bytes_to_pages_ceil(uint64_t bytes)
+{
+    const uint64_t pages = bytes / VFS_KSHELL_PAGE_SIZE;
+    const uint64_t rem   = bytes % VFS_KSHELL_PAGE_SIZE;
+    if (pages == ~0ull && rem != 0) return ~0ull;
+    return pages + (rem != 0 ? 1 : 0);
+}
+
+/* pages * factor，溢出饱和到 ~0ull。 */
+uint64_t pages_mul_sat(uint64_t pages, uint64_t factor)
+{
+    if (factor == 0) return 0;
+    if (pages > ~0ull / factor) return ~0ull;
+    return pages * factor;
 }
 
 }  // namespace
@@ -88,15 +132,37 @@ int vfs_kshell_view_init()
         return -static_cast<int>(ENOMEM_V);
     }
 
-    /* 上限来自 boot.cfg（D16）：vfs.kshell.max_pages / max_inodes。
-     * 缺失或非法都回退 kshell_view.h 的编译期默认；范围 [1, 1<<20]
-     * （页 = 4 KiB，1<<20 页 = 4 GiB，足够 0.2.x；超出按非法处理）。 */
+    /* max_pages 策略：
+     *   initramfs_pages = ceil(initramfs 资产字节数 / 4096)
+     *   max_pages = max(initramfs_pages * 3, acclaim_max_pages)
+     * 其中 acclaim_max_pages = boot.cfg `vfs.kshell.max_pages`（缺失/非法
+     * 回退 64 MiB = 16384 页；范围 [1, 1<<20]，超出按非法处理）。
+     * `vfs.kshell.max_inodes` 行为不变（缺失/非法回退 512）。 */
     constexpr int KNOB_HI = 1 << 20;
+    bool acclaim_from_knob = false;
+    const uint64_t acclaim_pages =
+        read_knob("vfs.kshell.max_pages", VFS_KSHELL_ACCLAIM_DEFAULT_PAGES,
+                  1, KNOB_HI, &acclaim_from_knob);
+
+    uint64_t initramfs_bytes = 0;
+    (void)read_initramfs_bytes(&initramfs_bytes);
+    const uint64_t initramfs_pages = bytes_to_pages_ceil(initramfs_bytes);
+    const uint64_t initramfs_budget =
+        pages_mul_sat(initramfs_pages, VFS_KSHELL_INITRAMFS_PAGE_FACTOR);
+
     tmpfs_mount_opts_t opts{};
-    opts.max_pages  = read_knob("vfs.kshell.max_pages",
-                                VFS_KSHELL_ROOT_MAX_PAGES, 1, KNOB_HI);
+    opts.max_pages  = initramfs_budget > acclaim_pages
+                          ? initramfs_budget : acclaim_pages;
     opts.max_inodes = read_knob("vfs.kshell.max_inodes",
                                 VFS_KSHELL_ROOT_MAX_INODES, 1, KNOB_HI);
+
+    pr_notice("[vfs] kshell_view: initramfs bytes=%llu pages=%llu "
+              "acclaim_pages=%llu(%s) max_pages=%llu\n",
+              static_cast<unsigned long long>(initramfs_bytes),
+              static_cast<unsigned long long>(initramfs_pages),
+              static_cast<unsigned long long>(acclaim_pages),
+              acclaim_from_knob ? "knob" : "default",
+              static_cast<unsigned long long>(opts.max_pages));
 
     vfsmount_t* root = nullptr;
     const int rc = vfs_mount_tmpfs(view, "/", &opts, &root);

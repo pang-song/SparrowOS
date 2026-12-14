@@ -361,16 +361,20 @@ Tools/kshell-ci/run-script.sh
      冲突；若镜像含同名，确认后者覆盖策略：`O_CREAT` 不截断只打开）。
 3. 失败语义：root view/mount 失败或溶解失败，启动期直接 fatal（不能带着空根/
    半棵树进入 kshell）。若设计方要求 fail-soft，需在文档中另行拍板。
-4. **容量上限必改**：`src/include/vfs/kshell_view.h` 当前默认
-   `VFS_KSHELL_ROOT_MAX_PAGES = 4096`（16 MiB），且
-   `configs/boot.cfg.default` 写死了 `vfs.kshell.max_pages = 4096`，
-   **装不下当前约 25 MiB 的 initramfs 内容**（还要含 `/kernel.elf` 18MB、
-   `/panic.elf` 5.6MB 及用户后续写入）。B2/B3 必须同步调整：
-   - 把 `vfs.kshell.max_pages`（`configs/boot.cfg.default` 与 `var/boot.cfg`）
-     和/或 `VFS_KSHELL_ROOT_MAX_PAGES` 默认值提升到覆盖 initramfs 数据页 +
-     运行期余量（例如按当前量级给 64 MiB 或更高，具体值由设计方拍板并写进
-     boot.cfg 契约）；
-   - 溶解器在开始前先算所需页数/ inode 数并与 limits 比较，不足直接 fatal
+4. **容量上限已定规则**（Phase B 之前落地，`kshell_view.cpp` 初始化时计算）：
+   ```
+   initramfs_pages = ceil(initramfs_asset.size_bytes / 4096)
+   max_pages = max(initramfs_pages * 3, acclaim_max_pages)
+   ```
+   - `initramfs_pages` 用 movable 资产 `.size`（字节）换算，不假设页对齐；
+     Stage A 是 header 分配的 `ramfs_size`，B1 把 `.size` 改成真实 `file_size`
+     后公式不变；
+   - `acclaim_max_pages`：boot.cfg 有 `vfs.kshell.max_pages`（合法范围
+     `[1, 1<<20]`，单位 4 KiB 页）就用旋钮值；缺失/非法回退编译期默认
+     `VFS_KSHELL_ACCLAIM_DEFAULT_PAGES = 64 MiB / 4 KiB = 16384` 页；
+     旋钮是「声张下限」，实际上限不低于 initramfs 数据页的 3 倍；
+   - `vfs.kshell.max_inodes` 行为不变（默认 512，范围同上）。
+   - 溶解器在开始前仍先算所需页数/inode 数并与 limits 比较，不足直接 fatal
      并打印 `need/limit`；不能中途 ENOSPC 留下半棵树。
 
 ### B3. v2 溶解器：initramfs → tmpfs 根
@@ -382,8 +386,9 @@ Tools/kshell-ci/run-script.sh
 2. 调用 v2 `validate()`（init Phase 2.5 已校验一次；溶解入口按契约再校验/至少
    复核结构，不允许跳过非法结构检查）；
 3. 预算：根据镜像文件数与数据页数（数据按 4K 页计，另加元数据/标准文件余量），
-   对照 `kshell_view` 的 `max_pages/max_inodes`（boot.cfg 旋钮 + 编译默认
-   `4096 pages / 512 inodes`，**默认值对当前 25MB 镜像不够，见 B2.4 必须调整**），
+   对照 `kshell_view` 的 `max_pages/max_inodes`（`max_pages` 按 B2.4 的
+   `max(initramfs_pages * 3, acclaim)` 计算；`max_inodes` 仍为 boot.cfg 旋钮 +
+   编译默认 512），
    不足直接 fatal 并打印所需/可用，不建半棵树；
 4. 从 inode 0 遍历目录树（递归/显式栈，注意深度栈安全）：
    - 目录：用 VFS/tmpfs API 建目录，写入 image inode 的 `uid/gid/mode`
@@ -584,8 +589,10 @@ make -C user_utils/initramfs_builder_v2 test
 8. **禁止**把 `/ksym_kernel.ksym` 的私有页标成 `kernel_file_property`
    （会被 panic 回收序当可晚回收临时文件）或 `user_file`；
 9. **禁止**用页对齐的 `ramfs_size` 代替真实 `file_size` 做 v2 header 校验；
-   注意 `vfs.kshell.max_pages` 默认 4096（16MiB）装不下当前 initramfs（约 25MiB），
-   不先扩容就溶解必然 ENOSPC；
+   容量规则已定为 `max_pages = max(ceil(initramfs_bytes/4096)*3, acclaim)`：
+   acclaim 取 boot.cfg `vfs.kshell.max_pages`（若设置），否则默认 64 MiB
+   （16384 页）；不要把固定 4096 页当作最终上限，也不要在计算时假设资产
+   `.size` 页对齐；
 10. **禁止**在 B3 释放原镜像后仍让任何运行期路径访问 `initramfs` 资产/旧镜像；
 11. 每跳 commit 必须可编译 + 目标过 TCG；不得把“撕裂不过编译”的中间态留主线；
 12. 锁/构建纪律见 `Docs/CONSTITUTION.md`；新增锁改动同步
