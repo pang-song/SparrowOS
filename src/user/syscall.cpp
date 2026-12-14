@@ -1220,6 +1220,74 @@ int copy_cstr_from_user(process* p, uint64_t uva, char* dst, uint64_t cap)
     return -ENAMETOOLONG_V;
 }
 
+/* usys_path_base 的 view 守卫落点。两个调用点的检查顺序不同，这里显式保留：
+ *   · chdir 先看 view，再拷路径（`before_copy`）；
+ *   · openat 先拷路径、先打相对 cwd 的告警，再看 view（`after_copy`）。
+ * 顺序不同 = 同一个坏指针 + 无 view 时先报哪一个错误；行为/错误码逐字不变。 */
+enum class usys_view_gate {
+    before_copy,
+    after_copy,
+};
+
+/* usys_path_base — 「用户路径拷入 + 相对路径 cwd 快照 + view 守卫」的唯一实现。
+ *
+ * 返回 0：dst 已 NUL 结尾；相对路径时 *snap 已 path_get、*base 指向 *snap、
+ *         *have_snap = true；绝对路径时 *base = nullptr、*have_snap = false
+ *         （绝对路径绝不碰 cwd）。
+ * 返回 <0：已按 tag 打过对应告警，调用者直接返回该 -errno。
+ *
+ * 锁口径（R2）：cwd_lock 内只做 path_get 快照，walk 在锁外；调用方在 walk
+ * 结束、无论成败都要对 *have_snap 的 *snap 做 path_put。
+ *
+ * rel_log：相对路径且 cwd 为空时是否先打一条告警。openat 打（历史行为），
+ * chdir 不打（其快照失败静默返回 -ENOENT）。 */
+int usys_path_base(process* p, uint64_t path_uva, const char* tag,
+                   char* dst, uint64_t cap, path_t* snap,
+                   const path_t** base, bool* have_snap,
+                   usys_view_gate gate, bool rel_log)
+{
+    if (gate == usys_view_gate::before_copy && p->view == nullptr) {
+        pr_warn("[usys] %s: process has no view -> ENOENT\n", tag);
+        return -ENOENT_V;
+    }
+
+    const int ck = copy_cstr_from_user(p, path_uva, dst, cap);
+    if (ck < 0) {
+        pr_warn("[usys] %s: bad path ptr 0x%llx -> %s\n", tag,
+                (unsigned long long)path_uva,
+                (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+        return ck;
+    }
+
+    if (rel_log && dst[0] != '/' && p->cwd.dentry == nullptr) {
+        pr_warn("[usys] %s: relative path without cwd -> ENOENT\n", tag);
+        return -ENOENT_V;
+    }
+
+    if (gate == usys_view_gate::after_copy && p->view == nullptr) {
+        pr_warn("[usys] %s: process has no view -> ENOENT\n", tag);
+        return -ENOENT_V;
+    }
+
+    *base     = nullptr;
+    *have_snap = false;
+    if (dst[0] != '/') {
+        /* 相对路径必须拿 cwd 的快照：另一个线程 chdir 会把旧 cwd 的引用放掉，
+         * 直接传 &p->cwd 会与替换竞争（walk 中途 dentry 归零）。 */
+        {
+            spinlock_interrupt_about_guard g(p->cwd_lock);
+            if (p->cwd.dentry != nullptr) {
+                *snap = p->cwd;
+                path_get(*snap);
+                *have_snap = true;
+            }
+        }
+        if (!*have_snap) return -ENOENT_V;
+        *base = snap;
+    }
+    return 0;
+}
+
 /* ── openat(2)：rdi=dirfd, rsi=用户路径, rdx=flags, rcx=mode ──
  * dirfd 只认 AT_FDCWD（真 dirfd 语义未做）；绝对路径直接 walk，
  * 相对路径从 process::cwd 解析（D14）。成功返回 fd（最小空位；0/1/2 已被
@@ -1238,45 +1306,13 @@ int64_t do_openat(process* p, x64_standard_context_v2* frame)
     }
 
     char path[USYS_PATH_MAX];
-    const int ck = copy_cstr_from_user(p, path_uva, path, sizeof path);
-    if (ck < 0) {
-        pr_warn("[usys] openat: bad path ptr 0x%llx -> %s\n",
-                (unsigned long long)path_uva,
-                (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
-        return ck;
-    }
-    if (path[0] != '/') {
-        /* 0.2.0.x：相对路径从进程 cwd 解析（D14）。cwd 为空（进程 view 无根）
-         * → -ENOENT；base 引用由 process 持有，vfs_open 的 walk 会自行 path_get。 */
-        if (p->cwd.dentry == nullptr) {
-            pr_warn("[usys] openat: relative path without cwd -> ENOENT\n");
-            return -ENOENT_V;
-        }
-    }
-
-    if (p->view == nullptr) {
-        pr_warn("[usys] openat: process has no view -> ENOENT\n");
-        return -ENOENT_V;
-    }
-
-    /* 相对路径必须拿 cwd 的快照：另一个线程 chdir 会把旧 cwd 的引用放掉，
-     * 直接传 &p->cwd 会与替换竞争（walk 中途 dentry 归零）。锁内只 path_get，
-     * walk 在锁外，出锁后 path_put 快照。 */
     path_t cwd_snap{};
     const path_t* base = nullptr;
     bool have_snap = false;
-    if (path[0] != '/') {
-        {
-            spinlock_interrupt_about_guard g(p->cwd_lock);
-            if (p->cwd.dentry != nullptr) {
-                cwd_snap = p->cwd;
-                path_get(cwd_snap);
-                have_snap = true;
-            }
-        }
-        if (!have_snap) return -ENOENT_V;
-        base = &cwd_snap;
-    }
+    const int ck = usys_path_base(p, path_uva, "openat", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
 
     file_t* f = nullptr;
     const int oret = vfs_open(p->view, base, path, flags, mode, &f);
@@ -1302,39 +1338,18 @@ int64_t do_chdir(process* p, x64_standard_context_v2* frame)
 {
     const uint64_t path_uva = frame->rdi;
 
-    if (p->view == nullptr) {
-        pr_warn("[usys] chdir: process has no view -> ENOENT\n");
-        return -ENOENT_V;
-    }
-
     char path[USYS_PATH_MAX];
-    const int ck = copy_cstr_from_user(p, path_uva, path, sizeof path);
-    if (ck < 0) {
-        pr_warn("[usys] chdir: bad path ptr 0x%llx -> %s\n",
-                (unsigned long long)path_uva,
-                (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
-        return ck;
-    }
-
-    /* 相对路径的 base 用快照（chdir 可能与另一个线程的 chdir 竞争）。
-     * 绝对路径不需要 base，也就不碰 cwd（cwd 可能为空）。 */
     path_t base_snap{};
     const path_t* base = nullptr;
-    if (path[0] != '/') {
-        {
-            spinlock_interrupt_about_guard g(p->cwd_lock);
-            if (p->cwd.dentry != nullptr) {
-                base_snap = p->cwd;
-                path_get(base_snap);
-            }
-        }
-        if (base_snap.dentry == nullptr) return -ENOENT_V;
-        base = &base_snap;
-    }
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "chdir", path, sizeof path,
+                                  &base_snap, &base, &have_snap,
+                                  usys_view_gate::before_copy, false);
+    if (ck < 0) return ck;
 
     path_t newcwd{};
     const int cret = vfs_chdir(p->view, base, path, &newcwd);
-    if (base != nullptr) path_put(base_snap);
+    if (have_snap) path_put(base_snap);
     if (cret < 0) return cret;
 
     /* 锁内只做结构体换出；newcwd 已经带好引用，直接转移给 process::cwd。 */
