@@ -1,33 +1,33 @@
-# initramfs 格式 v2 设计草案
+# initramfs 镜像格式 v2 设计草案
 
 > 最终版 — 2026-12-14
 >
-> 命名说明：本文称「v2」是**第二代格式**；为避免与旧文档混淆，
-> header 里的 `version` 字段按设计方拍板**递增为 `1`**。
-> 即：文件布局 v2 ⇔ `header.version == 1`。
+> 命名说明：本文称「v2」是**第二代镜像格式**；header 里的 `version` 字段
+> 按设计方拍板**递增为 `1`**，即「镜像格式 v2 ⇔ `header.version == 1`」。
 >
-> 决策来源：2026-12-14 设计方拍板（version 递增到 1；uid/gid/mode 默认值；
-> 仅叶子文件允许配置权限；全镜像校验算法沿用 boot_cfg 口径）。
-> 本文是 draft；实现落地前可覆盖修改，落代码后按编译/测试/冷却升级。
+> 本文**只定义镜像字节布局与读取契约**。
+> 构建工具的 JSON 配置文件契约独立成文，见
+> `builder_config_v2_draft.md`。
 >
 > 旧格式（布局 v1 / `header.version == 0`）的解析说明见
 > `initramfs_format.md`，升级后作为旧格式存档保留。
 
 ---
 
-## 1. 拍板结论摘要
+## 1. 格式决策摘要
 
 | 项目 | 决定 |
 |---|---|
 | 版本 | 保持旧 `INITRAMFS_MAGIC`，header `version` 从 0 递增为 **1**；解析器直接拒绝 v0 |
 | 目录/文件表示 | 显式 inode 树：dir inode + regular file inode + 专用 dentry 表 |
-| 树来源 | builder 在构建期把配置中的 `dest_path` 集合展开成目录树；**不**递归扫描源目录 |
-| 目录元数据 | 固定 `uid=0`、`gid=0`、`mode=S_IFDIR \| 0755`；JSON 不支持目录配置 |
-| 文件元数据 | 默认 `uid=0`、`gid=0`、`mode=S_IFREG \| 0644`；允许在 `files[]` 条目用 `permission` / `uid` / `gid` 覆盖 |
+| 元数据 | 每个 inode 自带 `mode`（类型位 + 12 bit 权限）、`uid`、`gid` |
 | 权限位 | 12 bit（`setuid/setgid/sticky + rwxrwxrwx`），不含类型位；类型位由 inode 类型决定 |
 | checksum | 全镜像 FNV-1a 64，计算时 `checksum` 字段按 0 代入；另加显式 `image_size` |
 | 校验时机 | init 找到加载的镜像后、任何解析之前；失败 fatal，不继续 |
-| 不支持 | 空目录配置、符号链接、设备节点、xattr、hardlink、压缩、逐文件 checksum |
+| 不支持 | 压缩、加密、稀疏文件、符号链接、设备节点、xattr、hardlink、逐文件 checksum |
+
+> 默认的 `uid/gid/mode`、JSON 可覆盖范围、目录自动合成规则属于构建工具
+> 配置契约，不在本文展开。
 
 ---
 
@@ -37,13 +37,12 @@
 
 1. 让 `initramfs.img` 溶解进 tmpfs 时，目录层级、目录元数据、文件元数据
    都是显式的，不需要从路径字符串猜。
-2. 目录和普通文件具有独立的 inode；空目录在格式上可表示
-   （但本轮 JSON 不提供目录配置，见 §10）。
+2. 目录和普通文件具有独立的 inode；格式上可表示空目录。
 3. 路径父级复用：dentry 只存单段名字，不再为每个文件重复完整路径。
-4. 构建期就能拒绝路径冲突、文件/目录同名等非法树形。
-5. 加载后能一次性验证整份镜像的字节完整性与总长度。
-6. 布局固定、字段显式、可 `static_assert`，与 `boot_cfg_blob.h` 的
+4. 布局固定、字段显式、可 `static_assert`，与 `boot_cfg_blob.h` 的
    自描述风格一致。
+5. 加载后能一次性验证整份镜像的字节完整性与总长度。
+6. 解析器能通过结构不变量证明镜像是一棵从根可达的合法目录树。
 
 ### 2.2 非目标
 
@@ -53,6 +52,7 @@
 - 不做通用 archive（tar/cpio）兼容。
 - 不做逐文件对齐/4K 填充；只保证段级 8 字节对齐。
 - 不做身份认证/防篡改签名；checksum 只解决损坏与截断。
+- 不规定构建工具如何读取源文件/配置；那是构建配置契约的事。
 
 ---
 
@@ -72,7 +72,7 @@ base + 0x80        ├───────────────────�
                    ├──────────────────────────────────────────┤
                    │ 0 填充到 8 字节对齐                      │
                    ├──────────────────────────────────────────┤
-                   │ data 段（文件内容首尾相接，无逐文件对齐）│
+                   │ data 段（普通文件内容首尾相接）          │
                    └──────────────────────────────────────────┘
 ```
 
@@ -85,9 +85,9 @@ base + 0x80        ├───────────────────�
 | `inode_entry.data_off` | **data 段 base**（`base + data_seg_off`） |
 | `inode_entry.child_first` / `dentry_entry.inode_index` | 对应表的**元素下标**，不是字节偏移 |
 
-### 3.2 builder 的规范布局顺序与对齐
+### 3.2 规范布局顺序与对齐
 
-builder 必须按以下顺序产出（reader 校验范围与不重叠，不强制只能此顺序）：
+写入端按以下顺序产出：
 
 ```
 header_off  = 0
@@ -106,7 +106,9 @@ image_size  = data_off + data_size
 - 表项尺寸本身就是 8 的倍数，所以 `inode_off/dentry_off` 自然对齐；
 - `data_off` 只保证 8 字节对齐，**不保证 4K 对齐**；
 - 数据段内文件首尾相接，无逐文件对齐、无尾部填充；
-- 每个段大小字段记录的是**有效数据字节数**，不含对齐填充。
+- 每个段大小字段记录的是**有效数据字节数**，不含对齐填充；
+- 读取端校验各段范围与不重叠；不要求只能此顺序（规范写入顺序用于
+  可重复构建）。
 
 ---
 
@@ -175,12 +177,12 @@ static_assert(sizeof(initramfs_inode_v1) == 48);
 | `S_IFREG` | `0100000` | 普通文件 |
 | 权限掩码 | `0007777` | 低 12 位：setuid/setgid/sticky + rwxrwxrwx |
 
-- 目录：`mode = S_IFDIR | 0755`（即 `0040755`）；
-- 普通文件：`mode = S_IFREG | permission`，默认 `permission = 0644`
-  （即 `0100644`）；
 - 类型位只能取 `S_IFDIR` / `S_IFREG`；
-  `mode & ~(S_IFMT | 07777)` 必须为 0；
-- `permission` 只能覆盖低 12 位，不能带类型位。
+- `mode & ~(S_IFMT | 07777)` 必须为 0；
+- 低 12 位是权限位，可包含 setuid/setgid/sticky；
+- 目录 `mode` 必须带 `S_IFDIR`，普通文件必须带 `S_IFREG`；
+- 具体默认值与可配置范围由构建配置契约定（见 `builder_config_v2_draft.md`），
+  镜像格式本身只规定编码与合法取值。
 
 ### 5.2 约束
 
@@ -221,8 +223,10 @@ static_assert(sizeof(initramfs_dentry_v1) == 16);
 - 名字非空、非 `.`、非 `..`，长度 ≤ 255 字节（与
   `TMPFS_MAX_NAME_LEN` 对齐）；
 - 字符按不透明字节/UTF-8 处理，当前配置均为 ASCII；
-- builder 按目录创建顺序写出名字；允许复用同一组件文本，
-  但不强制名字去重（主要节省来自不再重复完整父路径）。
+- 允许复用同一组件文本，但不强制名字去重（主要节省来自不再重复完整父路径）；
+- name 段内未被任何 dentry 引用的字节是合法还是错误由读取端校验策略决定；
+  推荐要求所有名字都从合法 `name_off` 开始且以 NUL 结尾，不要求名字区紧凑
+  无空洞（便于写入端简单拼接）。
 
 ---
 
@@ -239,8 +243,8 @@ prime        = 0x00000100000001B3
 计算步骤：
 
 1. 取镜像字节区间 `[0, image_size)`；
-2. 把 header 中 `checksum` 字段所在 8 字节视为 `0x00`（不修改原缓冲，
-   逻辑代入）；
+2. 把 header 偏移 `0x28` 处 `checksum` 字段的 8 字节视为 `0x00`
+   （不修改原缓冲，逻辑代入）；
 3. 对每个字节：
    ```
    h ^= byte;
@@ -255,106 +259,30 @@ prime        = 0x00000100000001B3
 - checksum 失败按“整份镜像不可信”处理，**fatal halt**，不进入结构解析；
 - checksum 仅防存储/加载损坏与截断，不防恶意篡改；防篡改属于安全启动/
   签名层，不在本格式范围；
-- 结构合法性校验（§11）独立于 checksum，checksum 通过后仍必须全量校验。
+- 结构合法性校验（§10）独立于 checksum，checksum 通过后仍必须全量校验。
 
 ---
 
-## 9. 目录树结构与构建算法
+## 9. 目录树语义与不变量
 
-### 9.1 树不变量
+镜像表达的是一棵**只读目录树**：
 
 - inode 0 = 根目录 `/`；
 - 除根外每个 inode 恰好有一条父 dentry；无环、无孤儿、全部可从根到达；
 - 目录的 child 区间构成树；
 - 文件/目录不能同名冲突（同一父目录下同名只能出现一次）；
-- 任一文件路径的所有前缀都必须是目录 inode，不能是普通文件。
+- 任一文件路径的所有前缀都必须是目录 inode，不能是普通文件；
+- 普通文件内容只读，`size == 0` 表示空文件；
+- 目录可以有 `child_count == 0`（空目录），格式合法；
+- 不存在符号链接、设备、FIFO、socket 等其它 inode 类型；
+- 不存在 hardlink（每个非根 inode 只有一个父 dentry）。
 
-### 9.2 builder 构建步骤
-
-1. 按配置 `files[]` 顺序读取源文件，同时校验配置；
-2. 建根目录 inode（index 0，`uid=gid=0`，`mode=S_IFDIR|0755`）；
-3. 对每个 `dest_path`：
-   - 按 `/` 切分各段；拒绝空段（`//`、尾部 `/`）、`.`、`..`、
-     单段长度 > 255；
-   - 从根逐段走目录树：缺失则创建新目录 inode
-     （`uid=gid=0`，`mode=S_IFDIR|0755`）；遇到普通文件占位则报错；
-   - 最后一段创建普通文件 inode：`uid/gid/permission` 取条目覆盖值或默认；
-   - 若最后一段已存在（文件或目录）→ 报错重复/冲突；
-4. dentry 与名字按首次创建顺序追加；
-5. 计算各段偏移与大小，写出文件，再把 checksum 填入 header。
-
-### 9.3 路径规范化拒绝项
-
-v2 builder 不接受以下 `dest_path`：
-
-- 不以 `/` 开头；
-- 长度为 1（`/` 本身不是文件）；
-- 任意位置出现 `..` 或 `.` 段；
-- 出现空段（`/a//b`、`/a/`）；
-- 同一路径重复；
-- 一条路径是另一条的前缀且类型冲突（`/a` 文件 与 `/a/b` 路径）。
-
-（相比旧版只查 `..` 和完全重复，这些必须卡在构建期，
-否则无法无歧义地建树。）
+构建工具如何从配置/源文件生成这棵树属于构建配置契约；
+只要满足本节不变量，读取端就应按同一语义解释。
 
 ---
 
-## 10. 构建配置（JSON）扩展
-
-### 10.1 条目允许键
-
-顶层仍只允许 `files`。每个 `files[]` 条目：
-
-| 键 | 必填 | 类型 | 说明 |
-|---|---|---|---|
-| `dest_path` | 是 | string | 镜像内绝对路径，规则见 §9.3 |
-| `src` | 是 | string | 源文件；`${PROJECT_ROOT}` 展开规则沿用旧契约 |
-| `permission` | 否 | string | 八进制 3–4 位（如 `"0755"`、`"4755"`），值 ≤ `07777`；仅低 12 位权限 |
-| `uid` | 否 | uint32 | 0..0xFFFFFFFF；默认 0 |
-| `gid` | 否 | uint32 | 0..0xFFFFFFFF；默认 0 |
-
-规则：
-
-- 未知键仍然直接报错；
-- `permission` 省略 → 普通文件默认 `0644`；
-- `permission` 不允许包含类型位（例如不能写 `"0100755"` 来冒充类型）；
-- `uid`/`gid` 省略 → 0；非无符号整数、负数、越界报错；
-- **目录不可配置**：JSON 没有目录条目；所有中间目录由 builder 自动合成，
-  固定 `uid=0`、`gid=0`、`mode=S_IFDIR|0755`；
-- 空目录本轮不支持（没有目录配置入口），这是已知边界；
-- builder 的输出不依赖宿主源文件的 uid/gid/mode，保证可重复构建。
-
-示例：
-
-```json
-{
-  "files": [
-    {
-      "dest_path": "/kernel.elf",
-      "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
-    },
-    {
-      "dest_path": "/tests/uhello",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/uhello",
-      "permission": "0755"
-    },
-    {
-      "dest_path": "/scripts/smoke.txt",
-      "src": "${PROJECT_ROOT}/scripts/kshell/smoke.txt",
-      "permission": "0644",
-      "uid": 0,
-      "gid": 0
-    }
-  ]
-}
-```
-
-> `/tests/*` 当前需要可执行位，因此配置里显式写 `"permission": "0755"`；
-> 是否由构建脚本统一生成这些覆盖项属于实现细节，不改变 JSON 键契约。
-
----
-
-## 11. Reader 校验顺序与不变量
+## 10. Reader 校验顺序与不变量
 
 解析器（init Phase 2.5 / 溶解入口）必须按下列顺序，任何一步失败即 fatal：
 
@@ -370,7 +298,7 @@ v2 builder 不接受以下 `dest_path`：
    - `inode_table_size == inode_count * 48`
    - `dentry_table_size == dentry_count * 16`
    - 各段 `[off, off+size)` 在 `[128, image_size]` 内且不重叠、无溢出；
-   - builder 规范布局下段间填充为 0（reader 可检查或至少跳过）；
+   - 规范写入布局下段间填充为 0（reader 可检查或至少跳过）；
 5. **inode 表**：
    - `inode_count >= 1`；
    - 根 inode 0 类型为目录；
@@ -391,12 +319,12 @@ v2 builder 不接受以下 `dest_path`：
 
 ---
 
-## 12. 对 0.2.1 溶解的影响
+## 11. 对 0.2.1 溶解的影响
 
 v2 导入 tmpfs 不再需要解析路径字符串、不再猜目录、不再做路径冲突处理：
 
 1. 取根 inode 0，在 `kshell_view` 的 `/` 上挂新 tmpfs；
-2. 按目录 inode 的 `child_first/child_count` 递归/遍历 dentry；
+2. 按目录 inode 的 `child_first/child_count` 遍历 dentry；
 3. 每个 dir inode 直接带 `mode/uid/gid` 建目录；
 4. 每个 file inode 直接带 `mode/uid/gid` 建文件，按
    `data_off/size` 拷贝数据；
@@ -404,7 +332,7 @@ v2 导入 tmpfs 不再需要解析路径字符串、不再猜目录、不再做�
 
 ---
 
-## 13. 兼容与迁移
+## 12. 兼容与迁移
 
 - **旧格式 `version == 0` 不再支持**：解析器看到 `version != 1` 直接拒绝；
 - 仓库根旧 `initramfs.img` / 旧 `out` 产物不兼容，必须用新 builder 重建；
@@ -414,5 +342,6 @@ v2 导入 tmpfs 不再需要解析路径字符串、不再猜目录、不再做�
   - `build_utils/initramfs_builder/{builder.cpp,builder.hpp}`（建树、配置键）
   - `src/init/initramfs_lookup.cpp` / `src/init/init_init.cpp`（校验与查表）
   - 所有消费 `initramfs_header` / `file_entry` 的代码
-  - `Docs/initramfs/initramfs_mkconfig.md`（JSON 新键契约）
+  - 构建配置文档按独立文档 `builder_config_v2_draft.md` 更新；
+    旧 `Docs/initramfs/initramfs_mkconfig.md` 同步；
 - 旧解析文档 `initramfs_format.md` 保留为 v0 历史说明，不描述新格式。
