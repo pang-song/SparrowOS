@@ -64,8 +64,9 @@ dma_buffer init_platform::dma_alloc(uint64_t bytes, uint32_t align)
         log(log_level::error, "dma_alloc: no %lu contiguous pages", (unsigned long)pages);
         return out;
     }
-    if (page_allocator_v2::pages_set({pa, pages << 12}, page_state_t::dma) != 0) {
-        log(log_level::error, "dma_alloc: pages_set(dma) failed pa=0x%lx",
+    if (page_allocator_v2::pages_set({pa, pages << 12},
+                                     page_state_t::init_tmp_use_mem) != 0) {
+        log(log_level::error, "dma_alloc: pages_set(init_tmp_use_mem) failed pa=0x%lx",
             (unsigned long)pa);
         return out;
     }
@@ -82,9 +83,9 @@ dma_buffer init_platform::dma_alloc(uint64_t bytes, uint32_t align)
 
 void init_platform::dma_free(dma_buffer buffer)
 {
-    if (!buffer.valid()) return;
-    const uint64_t pages = (buffer.bytes + 0xFFFull) >> 12;
-    (void)page_allocator_v2::pages_set({buffer.pa, pages << 12}, page_state_t::free);
+    // init 世界的 DMA 页统一记 init_tmp_use_mem，不在 init 侧归还；
+    // 由 kernel 侧 page_frame_state_mgr::adopt 统一扫描回收。
+    (void)buffer;
 }
 
 uint64_t init_platform::map_region(uint64_t pa, uint64_t bytes, uint64_t* base_out)

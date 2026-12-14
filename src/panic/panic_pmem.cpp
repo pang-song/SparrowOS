@@ -31,7 +31,7 @@ constexpr page_state_t kOrder[] = {
     page_state_t::user_file,
     page_state_t::dma,
     page_state_t::kernel_file_property,
-    page_state_t::init_tmp_property,
+    page_state_t::init_tmp_use_mem,
     page_state_t::transfer_package,
     page_state_t::reserved,
 };

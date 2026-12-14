@@ -9,8 +9,8 @@ enum class page_state_t : uint8_t {
     user_file = 3, 
     user_anonymous = 4, 
     dma = 5,
-    init_tmp_property=6,
     transfer_package=7,//特别指init.elf移交给kernel.elf的那个信息包，地位特殊值得单开一个类型
+    init_tmp_use_mem=8,//init.elf 临时占用、kernel adopt 统一扫描回收的页（映像/包/临时缓冲）
     kernel_pinned = 10,
     kernel_pgtable = 11,
     panic_bbs = 12,//那个专门的一页值得出一个类型

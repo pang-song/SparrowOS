@@ -5,7 +5,8 @@
  * 核心（rfs_io / rfs_mount / rfs_file …）只调用这里的 4 个函数；
  * 每个世界提供自己的实现 TU：
  *   · init.elf  → src/init/ravenfs/rfs_platform_init.cpp
- *                 （page_allocator_v2::free_ram_explore + PHYACC_VA，state=dma；
+ *                 （page_allocator_v2::free_ram_explore + PHYACC_VA，
+ *                  state=init_tmp_use_mem，由 kernel adopt 统一回收；
  *                  时间走 init_time_now，与 fullmemdump 同一个墙钟）
  *   · panic.elf → src/panic/rfs_platform_panic.cpp
  *                 （panic_pmem_alloc + bbs 物理窗，mark=panic_property；
@@ -61,12 +62,11 @@ void platform_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void platform_time_now(wall_clock_point_t* out);
 
 /**
- * init 世界专用：归还 FS 专用堆（g_fs_heap）的物理页。
+ * init 世界专用：FS 专用堆（g_fs_heap）收尾。
  *
- * page_allocator_v2 的页状态账本跨世界交接（init → kernel 共用同一份
- * all_pages_arr）；FS 堆页若一直挂在 dma 态，kernel 接班后永远拿不回来。
- * 调用时机 = sink 收尾、`ravenfs_entity_t` 析构之后（堆内分配必须已全部归还）。
- * 仍有残留时拒绝返还（宁可漏在 dma 态，不把活页交给 page_allocator）。
+ * FS 堆物理页由 page_allocator_v2 记 init_tmp_use_mem，kernel 侧 adopt 统一
+ * 扫描回收；本函数只清理模块内状态，不做页级归还。
+ * 调用时机 = sink 收尾、`ravenfs_entity_t` 析构之后。
  *
  * panic / 宿主世界不实现也不调用本函数。
  */

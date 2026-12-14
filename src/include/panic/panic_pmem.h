@@ -23,9 +23,11 @@
 //   禁止：panic_property / panic_bbs / kernel_pgtable / kernel_persisit /
 //         kernel_pinned（自我运行环境 + 现场证据，绝不消费）
 //   顺序：free → user_anonymous → user_file → dma → kernel_file_property
-//         → init_tmp_property → transfer_package → reserved
+//         → init_tmp_use_mem → transfer_package → reserved
 //   - user_anonymous 先于 kernel_file_property：后者是 init 阶段解包出的
 //     临时文件类页，尽量晚动；
+//   - init_tmp_use_mem 正常已被 kernel adopt 统一回收，这里只作 adopt 前/
+//     降级路径的兜底；
 //     （kimg 已删除，ksym 私有区间标 kernel_persisit — 均不在本状态）
 //   - reserved 最后：里面可能有 FPA 位图等内存元数据。
 //

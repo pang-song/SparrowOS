@@ -204,7 +204,7 @@
 - 现状为什么没事：v3 的根表与页表都在映像 `.data` 里，映像被自标记。
 - 后果：随机页表破坏（而且是低概率、难复现的那种）。
 - 选项：
-  1. loader 在 bootinfo 里给 `init_pgt_pool{pbase,pages}`（它自己从一块连续区切），init Phase 2 立刻 `pages_set(init_tmp_property)`；
+  1. loader 在 bootinfo 里给 `init_pgt_pool{pbase,pages}`（它自己从一块连续区切），init Phase 2 立刻 `pages_set(init_tmp_use_mem)`；
   2. init 从 `read_cr3()` 出发 BFS 走一遍自己的 init_tmp_table，把遇到的页表页标掉；
   3. loader 把这块内存留在 `EfiReservedMemoryType`（改类型不可靠，不推荐）。
 - 建议：**1（显式）**，顺带解决 C3 里 BFS 回收"无主页表页"的记账前提。

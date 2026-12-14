@@ -2543,7 +2543,7 @@ bool r1_rate_probe(mmu_partition& mmio)
     const uint64_t span = (w.bytes < g_measure_span) ? w.bytes : g_measure_span;
 
     const int mark = page_allocator_v2::pages_set({w.pa, w.bytes},
-                                                  page_state_t::init_tmp_property);
+                                                  page_state_t::init_tmp_use_mem);
     {
         // 覆盖率自证：网相对**全部可管理内存**占多少。没有这个数，
         // "打不动"的结论就只能算"我们没看住那一块"。
@@ -2629,13 +2629,9 @@ bool r1_rate_probe(mmu_partition& mmio)
         r5_hammer_check(w.pa, w.bytes, fs);
     }
 
-    // 内存纪律：init 拿的必须还。翻回 free 之后 kernel 侧的 free_segs 才拿得回
-    // 这段（scan_base 单调推进，init 自己不会再用它，还的是 kernel）。
-    const int rel = page_allocator_v2::pages_set({w.pa, w.bytes}, page_state_t::free);
-    init_printk("rowhammer: r1: ws released bytes=%luMB rc=%d%s",
-                (unsigned long)(w.bytes / MB), rel, rel == 0 ? "" : " （未归还！）");
-
-    return ok && (rel == 0);
+    // 内存纪律：工作集保持 init_tmp_use_mem，由 kernel 侧 adopt 统一扫描回收
+    // （scan_base 单调推进，init 自己不会再用它；init 不再做页级归还）。
+    return ok;
 }
 
 }  // namespace

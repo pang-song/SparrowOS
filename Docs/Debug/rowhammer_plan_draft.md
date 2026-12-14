@@ -1468,7 +1468,7 @@ init 的启动日志淹掉。所以后面需要：
 >      `TC_ACT` 四个通道窗口全打 —— 互相不一致就是映射错了。
 > 2. **可达访问速率上限**（`r1_rate_probe`，commit `0b848a0`）
 >    - 工作集 **128 MB**（拿不到退 64/32），`free_ram_explore` 取、逐页写读回验、
->      `pages_set(init_tmp_property)` 记账，**结束 `pages_set(free)` 归还 kernel**；
+>      `pages_set(init_tmp_use_mem)` 记账，**由 kernel 侧 adopt 统一扫描回收**（init 不显式归还）；
 >    - 三组对照：`d64`（64B/整段，必破 L3）、`d256/32M`（故意掉进 L3）、
 >      `d256`（256B/整段）；每轮分别计时并全量落盘 → 第 2/3 轮明显快于第 1 轮
 >      就是"缓存骗局"的现场证据；

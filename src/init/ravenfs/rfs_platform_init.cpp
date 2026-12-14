@@ -2,11 +2,11 @@
  * rfs_platform_init.cpp — 裁剪版 RavenFS 的平台钩子（init.elf 世界）
  *
  * 职责（只此四件）：
- *   · platform_dma_alloc — page_allocator_v2 分配物理连续页，标记 state=dma，
- *     经 PHYACC_VA 主窗口拿到 CPU VA；返回前整段清零（避免把上一手残留
- *     当元数据读进 FS 逻辑）。
- *   · platform_dma_free  — 把页翻回 free；无效值 no-op（调用方失败路径会
- *     无条件调用，不能被空值反噬）。
+ *   · platform_dma_alloc — page_allocator_v2 分配物理连续页，标记
+ *     state=init_tmp_use_mem，经 PHYACC_VA 主窗口拿到 CPU VA；返回前整段清零
+ *     （避免把上一手残留当元数据读进 FS 逻辑）。
+ *   · platform_dma_free  — no-op（init 的页不在这里归还；kernel adopt 统一回收）；
+ *     仍保留以承接调用方失败路径/驱动回滚，无效值/有效值都安全。
  *   · platform_log       — 走 klog::vprintkv2 格式化到栈缓冲，再交 init_printk
  *     广播（"[INIT] " 前缀由 init_printk 统一加，这里不重复）。
  *   · platform_time_now  — 转发 init_time_now（init 世界唯一的墙钟）。
@@ -55,7 +55,8 @@ bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
     if (pa == 0) {
         return false;
     }
-    if (page_allocator_v2::pages_set({pa, pages << 12}, page_state_t::dma) != 0) {
+    if (page_allocator_v2::pages_set({pa, pages << 12},
+                                     page_state_t::init_tmp_use_mem) != 0) {
         /* 状态记账失败：不把这块交出去，页仍是分配器眼里的空闲 */
         return false;
     }
@@ -74,11 +75,8 @@ bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
 
 void platform_dma_free(dma_mem m)
 {
-    if (!m.valid()) return;
-
-    const uint64_t pages = (m.bytes + 0xFFFull) >> 12;
-    if (pages == 0) return;
-    (void)page_allocator_v2::pages_set({m.pa, pages << 12}, page_state_t::free);
+    /* init 世界临时页保持 init_tmp_use_mem，由 kernel adopt 统一回收。 */
+    (void)m;
 }
 
 void platform_log(const char* fmt, ...)
@@ -163,7 +161,7 @@ void zero_pa(phyaddr_t pa, uint64_t bytes)
 }
 
 /**
- * 分配 pgcount 页物理连续页并标 dma；返回 pa（0 = 失败）。
+ * 分配 pgcount 页物理连续页并标 init_tmp_use_mem；返回 pa（0 = 失败）。
  * 与 platform_dma_alloc 的差别只有一处：不在这里决定是否清零。
  */
 phyaddr_t explore_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
@@ -174,7 +172,7 @@ phyaddr_t explore_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
     if (pa == 0) return 0;
     if (page_allocator_v2::pages_set(
             {pa, pgcount << page_space_4k::pg_size_log2},
-            page_state_t::dma) != 0) {
+            page_state_t::init_tmp_use_mem) != 0) {
         return 0;
     }
     if (zero) zero_pa(pa, pgcount << page_space_4k::pg_size_log2);
@@ -225,11 +223,9 @@ uint64_t env_page_calloc_align(void* /*ctx*/, uint64_t pgcount,
 
 void env_page_free(void* /*ctx*/, uint64_t base_ppn, uint64_t pgcount)
 {
-    if (base_ppn == kBadPpn || pgcount == 0) return;
-    (void)page_allocator_v2::pages_set(
-        {base_ppn << page_space_4k::pg_size_log2,
-         pgcount << page_space_4k::pg_size_log2},
-        page_state_t::free);
+    /* init 临时页不在这里归还：保持 init_tmp_use_mem，kernel adopt 统一回收。 */
+    (void)base_ppn;
+    (void)pgcount;
 }
 
 const page_alloc_env_t g_page_env = {
@@ -281,8 +277,9 @@ bool fs_heap_bringup()
     const uint64_t pages = kFsHeapBytes >> 12;
     const phyaddr_t pa = page_allocator_v2::free_ram_explore(pages, 12);
     if (pa == 0) return false;
-    /* 标记为 dma：这块内存由 FS 堆独占，page_allocator 不得再发出去 */
-    if (page_allocator_v2::pages_set({pa, pages << 12}, page_state_t::dma) != 0)
+    /* 标记为 init_tmp_use_mem：FS 堆独占，init 期间不释放，kernel adopt 统一回收 */
+    if (page_allocator_v2::pages_set({pa, pages << 12},
+                                     page_state_t::init_tmp_use_mem) != 0)
         return false;
 
     auto* va = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
@@ -295,31 +292,17 @@ bool fs_heap_bringup()
 }
 
 /**
- * 返还 FS 堆的物理页（init 世界在 sink 收尾时调用一次）。
+ * FS 堆收尾（init 世界在 sink 结束时调用一次）。
  *
- * 为什么必须显式 teardown：page_allocator_v2 的页状态账本**跨世界交接**
- * （init → kernel 的 all_pages_arr 是同一份物理内存的表）。FS 堆页如果一直
- * 挂在 dma 态，kernel 接班后这 32 MiB 永远不可用；必须先归还成 free。
- *
- * 返还前置条件：堆内分配必须已全部归还（entity 析构顺序保证这一点）。
- * 仍有残留就**不返还**——把仍被引用的页交给 page_allocator 是直接踩内存，
- * 宁可这 32 MiB 漏在 dma 态，也不制造二次故障。
+ * FS 堆物理页统一记 init_tmp_use_mem，由 kernel 侧 page_frame_state_mgr::adopt
+ * 一次性扫描回收；这里只清理模块内状态，不做页级归还，也不再因 used!=0 而漏账。
  */
 void fs_heap_teardown_impl()
 {
     if (!g_fs_heap_ready) return;
 
-    const uint64_t used = (uint64_t)g_fs_heap.total_size() - g_fs_heap.free_bytes();
-    if (used != 0) {
-        rfs::platform_log("ravenfs heap: teardown 发现 %lu B 未归还，保留 %lu 页不返还",
-                          (unsigned long)used, (unsigned long)g_fs_heap_pages);
-        return;
-    }
-
-    (void)page_allocator_v2::pages_set(
-        {g_fs_heap_pa, g_fs_heap_pages << 12}, page_state_t::free);
-    /* 一行凭证：账本已交还给下一个世界（kernel 的 all_pages_arr 接班）。 */
-    rfs::platform_log("ravenfs heap: 归还 %lu 页到 page_allocator_v2",
+    rfs::platform_log("ravenfs heap: teardown complete, %lu pages stay init_tmp_use_mem "
+                      "(reclaimed by kernel adopt)",
                       (unsigned long)g_fs_heap_pages);
     g_fs_heap_pa    = 0;
     g_fs_heap_pages = 0;

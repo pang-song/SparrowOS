@@ -9,7 +9,7 @@
  *
  * 为什么存在：同一批区间曾被声明 2~3 次，还分属两套词汇——
  *   init_init.cpp 的 basic_allocator::pages_set(_, OS_KERNEL_DATA)
- *   page_allocator_v2 的 pages_set(_, init_tmp_property)
+ *   page_allocator_v2 的 pages_set(_, init_tmp_use_mem)
  *   4.5 的 pages_set(_, free)
  * 本表把"声明"收成唯一一份，两个消费者自己读：
  *   · basic_allocator（不转生）只读"占位"事实 → pages_set(_, OS_KERNEL_DATA)
@@ -24,6 +24,10 @@
  *     直接作用于 mem_map。
  *   · 重复声明不是幂等：与已有节点重叠的 regist 一律返回 -1（且不部分写入）。
  *     重声明正是本表要消灭的那类 bug，必须响亮。
+ *   · init 的临时财产统一用 page_state_t::init_tmp_use_mem；kernel 侧
+ *     page_frame_state_mgr::adopt 会统一扫描并翻回 free。需要穿越世界的资产
+ *     （initramfs / transfer_package / panic 资产等）由后续阶段升格/登记为
+ *     对应的持久状态，不能停留在 init_tmp_use_mem。
  *   · 单语言：节点只存 page_state_t（"OS 拿它干什么"）。
  *     PHY_MEM_TYPE（"固件为什么说不能碰"）是冻结事实，由 pure view 承载，表里不复制。
  *     OS_KERNEL_DATA 只在回灌 basic_allocator 时充当占位符，不表达语义——

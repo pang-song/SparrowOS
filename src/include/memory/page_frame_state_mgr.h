@@ -8,7 +8,8 @@
 // page_frame_state_mgr — 页框状态管理器（原 all_pages_arr 重构）
 //
 // 持有数据（adopt 一次性落账，唯一权威结构）：
-//   - pages_arr（page[] 状态数组，1B/页）：init 穿越的 mem_map，收养即冻结不覆写
+//   - pages_arr（page[] 状态数组，1B/页）：init 穿越的 mem_map；adopt 只把
+//     init_tmp_use_mem 一次性回收为 free，其余状态收养即冻结不覆写
 //   - free_segs（信息包内 free_seg_descriptors_table 只读指针）+ phymem_segments：
 //     区间 base / 页数 / mem_map 下标按需解析，零拷贝、零分配
 //   - early_alloc_closed：初始分配关闭控制位
@@ -68,7 +69,8 @@ public:
     //                     映射）。本模块经主窗口（PHYACC_VA）把物理基址重链成可访问
     //                     VA 作为 mem_map 线性基址——调用方必须先 PhyAddrAccessor::Init。
     //   free_segs/count — free_segs_descriptors_table（init 穿越，索引式）
-    // 收养 = 构建 intervals + 记账，不覆写 mem_map 状态。
+    // 收养 = 构建 intervals + 记账 + 一次性回收 init_tmp_use_mem → free，
+    // 其余 mem_map 状态不覆写。
     static loc_code_t adopt(const movable_file_entry_t* pages_arr_file,
                             const free_seg_descriptor_t* free_segs,
                             uint64_t free_segs_count);

@@ -1,12 +1,13 @@
 #include "memory/page_frame_state_mgr.h"
 #include "memory/main_phyaddr_access_window.h"   // PHYACC_VA：movable 纯物理描述符 → 窗口 VA
+#include "log/init_printk.h"                      // adopt 统一回收日志
 
 // ════════════════════════════════════════════════════════════════
 // page_frame_state_mgr 实现
 //
 // 核心不变量（与头文件契约一致）：
 //   - pages_arr（mem_map）是唯一状态账本：free/非-free 由 page_state_t 表达，
-//     adopt 收养即冻结——不覆写 init 已写好的每页状态。
+//     adopt 除一次性回收 init_tmp_use_mem → free 外，不覆写 init 已写好的每页状态。
 //   - 区间表零拷贝：只保存信息包内 free_seg_descriptors_table 的只读指针，
 //     base / 页数 / mem_map 下标在 interval_at() 里按需从 phymem_segments 解析。
 //     transfer_package 页终身有效，所以指针直接指向原文即可。
@@ -70,6 +71,17 @@ loc_code_t page_frame_state_mgr::adopt(const movable_file_entry_t* pages_arr_fil
         prev_end_idx = free_segs_in[i].baseidx_in_memmap + pg;
     }
 
+    // init 临时页统一回收：校验全部通过后才扫描并翻状态（失败路径不留半成品）。
+    // 只动 init_tmp_use_mem；其余状态（kernel_persisit / kernel_file_property /
+    // transfer_package / panic_property 等）一概不碰。
+    uint64_t reclaimed_pages = 0;
+    for (uint64_t i = 0; i < new_entry_count; i++) {
+        if (new_pages_arr[i].state == page_state_t::init_tmp_use_mem) {
+            new_pages_arr[i].state = page_state_t::free;
+            reclaimed_pages++;
+        }
+    }
+
     // 全部校验通过后才提交（失败路径不留半成品状态）。
     // free_segs 直接指向信息包内的表：transfer_package 页终身有效，不复制。
     pages_arr             = new_pages_arr;
@@ -77,6 +89,10 @@ loc_code_t page_frame_state_mgr::adopt(const movable_file_entry_t* pages_arr_fil
     free_segs             = free_segs_in;
     intervals_count       = free_segs_count;
     early_alloc_closed    = false;
+
+    init_printk("[page_frame_state_mgr] adopt: reclaimed init_tmp_use_mem: %lu pages (%lu KiB)",
+                (unsigned long)reclaimed_pages,
+                (unsigned long)(reclaimed_pages * 4ull));
     return 0;
 }
 

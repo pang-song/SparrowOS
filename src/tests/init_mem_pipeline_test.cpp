@@ -219,7 +219,7 @@ static void test_property_table()
     occupied_property_table t;
 
     ck(t.m_tree.empty(), "新表应为空");
-    ck(t.regist(0x100000, 0x1000, page_state_t::init_tmp_property) == 0, "regist 基本用法");
+    ck(t.regist(0x100000, 0x1000, page_state_t::init_tmp_use_mem) == 0, "regist 基本用法");
     ck(!t.m_tree.empty(), "regist 后非空");
 
     // 入参校验：free / 0 / 未对齐 / 溢出
@@ -237,7 +237,7 @@ static void test_property_table()
     ck(t.m_tree.size() == 1, "被拒绝的 regist 不得留下任何节点");
 
     // 相邻 / 分离都合法（不要求合并，只要求不重叠）
-    ck(t.regist(0x101000, 0x1000, page_state_t::init_tmp_property) == 0, "相邻不同节点合法");
+    ck(t.regist(0x101000, 0x1000, page_state_t::init_tmp_use_mem) == 0, "相邻不同节点合法");
     ck(t.regist(0x300000, 0x3000, page_state_t::kernel_persisit) == 0, "分离节点合法");
     ck(t.m_tree.size() == 3, "应有 3 个节点");
 
@@ -349,7 +349,7 @@ static bool test_basic_allocator()
         // 合法声明 → 回灌成功；效果只能从 pages_alloc 观察：
         // pure view 是冻结快照，pages_set 改的是 EFI 链表，视图不会变（这正是契约）。
         occupied_property_table occ;
-        ck(occ.regist(0x150000, 0x20000, page_state_t::init_tmp_property) == 0,
+        ck(occ.regist(0x150000, 0x20000, page_state_t::init_tmp_use_mem) == 0,
            "登记合法声明 [1.3125MB,1.4375MB)");
         ck(basic_allocator::pages_set_from_table(occ) == 0, "回灌合法声明成功");
         phyaddr_t p = basic_allocator::pages_alloc(0x10000);
@@ -412,16 +412,16 @@ static int run_integ(const char* json, bool declare_image, bool navigate)
     // ── phase 2c：声明单 ──
     occupied_property_table occ;
     if (declare_image) {
-        ck(occ.regist(img_lo, img_hi - img_lo, page_state_t::init_tmp_property) == 0,
+        ck(occ.regist(img_lo, img_hi - img_lo, page_state_t::init_tmp_use_mem) == 0,
            "regist init 映像");
-        ck(occ.regist(HDR_BASE, HDR_SIZE, page_state_t::init_tmp_property) == 0,
+        ck(occ.regist(HDR_BASE, HDR_SIZE, page_state_t::init_tmp_use_mem) == 0,
            "regist BootInfoHeader");
-        ck(occ.regist(FILE_BASE, FILE_SIZE, page_state_t::init_tmp_property) == 0,
+        ck(occ.regist(FILE_BASE, FILE_SIZE, page_state_t::init_tmp_use_mem) == 0,
            "regist loaded file");
     } else {
         // 漏声明映像：init 必须自己发现
-        ck(occ.regist(HDR_BASE, HDR_SIZE, page_state_t::init_tmp_property) == 0, "regist header");
-        ck(occ.regist(FILE_BASE, FILE_SIZE, page_state_t::init_tmp_property) == 0, "regist file");
+        ck(occ.regist(HDR_BASE, HDR_SIZE, page_state_t::init_tmp_use_mem) == 0, "regist header");
+        ck(occ.regist(FILE_BASE, FILE_SIZE, page_state_t::init_tmp_use_mem) == 0, "regist file");
     }
 
     if (navigate) {
@@ -471,10 +471,10 @@ static int run_integ(const char* json, bool declare_image, bool navigate)
        (unsigned long)buf, (unsigned long)buf_p, (unsigned long)HDR_BASE);
 
     page_state_t st;
-    ck(mm_state_of(img_lo, st) && st == page_state_t::init_tmp_property, "映像首页 = init_tmp");
-    ck(mm_state_of(img_hi - 0x1000, st) && st == page_state_t::init_tmp_property, "映像末页 = init_tmp");
-    ck(mm_state_of(HDR_BASE, st) && st == page_state_t::init_tmp_property, "header 首页 = init_tmp");
-    ck(mm_state_of(FILE_BASE + FILE_SIZE - 0x1000, st) && st == page_state_t::init_tmp_property,
+    ck(mm_state_of(img_lo, st) && st == page_state_t::init_tmp_use_mem, "映像首页 = init_tmp");
+    ck(mm_state_of(img_hi - 0x1000, st) && st == page_state_t::init_tmp_use_mem, "映像末页 = init_tmp");
+    ck(mm_state_of(HDR_BASE, st) && st == page_state_t::init_tmp_use_mem, "header 首页 = init_tmp");
+    ck(mm_state_of(FILE_BASE + FILE_SIZE - 0x1000, st) && st == page_state_t::init_tmp_use_mem,
        "file 末页 = init_tmp");
     ck(mm_state_of(buf, st) && st == page_state_t::kernel_persisit, "缓冲首页 = kernel_persisit");
 

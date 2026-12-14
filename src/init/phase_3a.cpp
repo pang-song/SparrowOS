@@ -33,8 +33,8 @@
 //
 // 设计（2026-12-14 vfs 0.2.1 A1：/kernel.elf 借用化）：
 //   1. kernel.elf 只做**短命借用**：page_allocator_v2 分配页对齐页，标
-//      kernel_file_property 占用，拷入文件内容；Phase 3a 结束前 pages_set(free)
-//      归还，绝不留下跨世界资产（kimg 已删除）。
+//      init_tmp_use_mem 占用，拷入文件内容；不再在 Phase 3a 显式归还，
+//      kernel 侧 page_frame_state_mgr::adopt 统一回收，绝不留下跨世界资产。
 //   2. 按段名精确命中 4 个高半段：
 //        .text(.text_main) / .data / .rodata / .bss
 //      每段三关：名字匹配 → 确认在 PT_LOAD 内 → is_kernel_address 确认内核区间
@@ -46,7 +46,7 @@
 //   5. 从借用 ELF 的 .symtab 提取字库符号，按刚建立的四段映射账本算 PA，
 //      产出 kernel_font_meta。缺 symtab/尺寸不符/越界只置 valid=0 + reason，
 //      不 halt（屏幕文字不可用，panic 本体照旧）。
-//   6. 归还借用页（pages_set(free) 恰好一次）。
+//   6. 借用页保持 init_tmp_use_mem，由 kernel adopt 统一回收（init 不做页级归还）。
 //
 // 依赖：kld.ld 下每个主段独立成 LOAD（section ⊇ LOAD 1:1）。
 //
@@ -213,9 +213,9 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         init_printk("Phase 3a: transient OOM: %lx pages", (unsigned long)kelf_pages); init_fatal::halt(SRC_LOC());
     }
     // 借用缓冲 = 从 initramfs 拷出的 kernel.elf 内容：使用期间按
-    // kernel_file_property 占用，Phase 3a 结束前 pages_set(free) 归还（恰好一次）。
+    // init_tmp_use_mem 占用；不再显式归还，由 kernel adopt 统一扫描回收。
     if (page_allocator_v2::pages_set({kelf_buf_pbase, kelf_pages << 12},
-                                     page_state_t::kernel_file_property) != 0) {
+                                     page_state_t::init_tmp_use_mem) != 0) {
         init_printk("Phase 3a: borrowed kernel.elf pages_set(occupy) failed"); init_fatal::halt(SRC_LOC());
     }
     // lookup 返回与 rh 同一地址空间（rh 是窗口 VA，故这里也是 VA），不能再套窗口
@@ -671,17 +671,9 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
                     (unsigned long)ident.image_bytes, (unsigned long)id_pa);
     }
 
-    // ---- 5. 归还短命借用缓冲（恰好一次；不再登记 kimg movable 资产）----
+    // ---- 5. 借用缓冲不再显式归还（保持 init_tmp_use_mem，由 kernel adopt 回收）----
     //      此刻借用内容已全部消费完：四段已拷入独立物理页、低半/蹦床已落位到
     //      固定物理地址、字库元数据/身份指纹/描述 blob 均已入资产树。
-    if (page_allocator_v2::pages_set({kelf_buf_pbase, kelf_pages << 12},
-                                     page_state_t::free) != 0) {
-        init_printk("Phase 3a: borrowed kernel.elf pages_set(free) failed");
-        init_fatal::halt(SRC_LOC());
-    }
-    init_printk("Phase 3a: borrowed kernel.elf released p=0x%lx pages=%lu",
-                (unsigned long)kelf_buf_pbase, (unsigned long)kelf_pages);
-
     init_printk("Phase 3a: done: borrowed=%p size=%lu vaddr_top=%p",
                 (void*)kelf_buf_pbase, (unsigned long)kelf_sz, (void*)kernel_vaddr_top);
 

@@ -38,7 +38,9 @@ phyaddr_t init_mmu_alloc_page(void* /*ctx*/)
 void init_mmu_free_page(void* /*ctx*/, phyaddr_t p)
 {
     if (p == 0) return;
-    page_allocator_v2::pages_set({p, kPageBytes}, page_state_t::free);
+    // 已从页表树摘除的 init 侧空页表页：标 init_tmp_use_mem，由 kernel adopt 回收。
+    (void)page_allocator_v2::pages_set({p, kPageBytes},
+                                       page_state_t::init_tmp_use_mem);
 }
 
 void* init_mmu_pa_to_va(void* /*ctx*/, phyaddr_t pa)

@@ -176,12 +176,12 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
     if (init_tmptable_walk_check_and_dfs(&dfs, &occ) != 0) init_fatal::halt(SRC_LOC());
 
     // 2f. occ 四类登记（顺序不可变：先声明 → 回灌 EFI 链表 → 挖缓冲并物化）
-    //     语义态：init 的临时财产（不穿越，4.5 归还 free）→ init_tmp_property；
+    //     语义态：init 的临时财产（不穿越，kernel adopt 统一回收）→ init_tmp_use_mem；
     //     页表页已由 DFS 登记为 kernel_pgtable（见上）。
     //     ① 账本 5 段的 ppn（映像物理不连续——破坏性分段加载，逐段登记）
     for (int s = 0; s < 5; s++) {
         const vm_interval& v = g_init_ledger.image[s];
-        if (occ.regist(v.pbase(), v.byte_cnt(), page_state_t::init_tmp_property) != 0) {
+        if (occ.regist(v.pbase(), v.byte_cnt(), page_state_t::init_tmp_use_mem) != 0) {
             init_printk("occ: 映像段[%d] pa=0x%lx +0x%lx 登记失败",
                         s, (unsigned long)v.pbase(), (unsigned long)v.byte_cnt());
             init_fatal::halt(SRC_LOC());
@@ -197,7 +197,7 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
                     (unsigned long)header->dram_top);
         init_fatal::halt(SRC_LOC());
     }
-    if (occ.regist(pkg_lo, pkg_hi - pkg_lo, page_state_t::init_tmp_property) != 0) {
+    if (occ.regist(pkg_lo, pkg_hi - pkg_lo, page_state_t::init_tmp_use_mem) != 0) {
         init_printk("occ: bootinfo 包 [0x%lx,0x%lx) 登记失败",
                     (unsigned long)pkg_lo, (unsigned long)pkg_hi);
         init_fatal::halt(SRC_LOC());
@@ -219,7 +219,7 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
             }
             const uint64_t lo  = align_down(raw, 4096);
             const uint64_t hi  = align_up(raw + files[i].file_size, 4096);
-            if (occ.regist(lo, hi - lo, page_state_t::init_tmp_property) != 0) {
+            if (occ.regist(lo, hi - lo, page_state_t::init_tmp_use_mem) != 0) {
                 init_printk("occ: loaded_file[%lu] [0x%lx,0x%lx) 登记失败",
                             (unsigned long)i, (unsigned long)lo, (unsigned long)hi);
                 init_fatal::halt(SRC_LOC());
@@ -264,7 +264,7 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
 // ============================================================================
 // 旧版 relocate_initramfs 把 initramfs 从 UEFI 加载处搬到 BCB 新分配区。
 // 现改为直接引用 UEFI 加载位置 + mark_used 钉住：loaded 文件已在 Phase 1b 的
-// 声明单里登记为 init_tmp_property，此处把 initramfs 升格为 kernel_file_property
+// 声明单里登记为 init_tmp_use_mem，此处把 initramfs 升格为 kernel_file_property
 // （状态演化，不是重复声明——声明单在 Phase 1b 结束就析构了，这里是 mem_map 上的
 // 状态覆盖）。
 static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* em) {
@@ -324,7 +324,7 @@ extern phyaddr_t build_init_to_kernel_header(
 // 取到调用点的局部变量再交进来（旧写法在自裁后才取根 PA，属 use-after-free）。
 static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
                               phyaddr_t info_pbase, const ctx_intervals* iv,
-                              uint64_t entry_vaddr, const BootInfoHeader_v2* header) {
+                              uint64_t entry_vaddr) {
     // ── E2 换乘参数：arg0 / arg1（D2 拍板，见
     //    Docs/init_init/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」）──
     //   arg0 = 包在 kernel 世界页表下的 VA = kernel_window_vbase + info_pbase
@@ -341,49 +341,10 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
                 " (pkt_pa=%p)",
                 (void*)pkt_va, (void*)kernel_window_vbase, (void*)(uint64_t)info_pbase);
 
-    // 4.5-0: 自裁——init.elf 的财产不穿越。
-    //   移交资产（注册表 + pages_arr 账本）不含 init.elf 自身信息，kernel 无从
-    //   回收 init 镜像与 bootinfo 包；故 init 在移交账本里抹除这两个区域，
-    //   归还为可用页。归还 = pages_set(_, free) 翻状态，不改映射——init 仍在其上
-    //   执行直至跳转完成。
-    //   v4：映像物理不连续（账本 5 段），自裁按【账本 PA 区间 ∩ 自裁 VA 区间】
-    //   逐段换算；ring_log 对象页用 init_va_to_pa 换算后圈出，保持 kernel_persisit。
-    {
-        const phyaddr_t ring_pa = init_va_to_pa((vaddr_t)&ring_log);
-        const phyaddr_t keep_lo = align_down(ring_pa, 0x1000);
-        const phyaddr_t keep_hi = align_up(ring_pa + sizeof(ring_log), 0x1000);
-
-        auto erase_pa_range = [keep_lo, keep_hi](phyaddr_t lo, phyaddr_t hi) -> uint64_t {
-            uint64_t erased = 0;
-            for (phyaddr_t p = lo; p < hi; p += 0x1000) {
-                if (p >= keep_lo && p < keep_hi) continue;   // 圈出：ring_log 对象页保活
-                if (page_allocator_v2::pages_set({p, 0x1000}, page_state_t::free) == 0)
-                    erased++;
-            }
-            return erased;
-        };
-
-        uint64_t erased = 0;
-        // ① 映像 5 段：与自裁 VA 区间 [text_start, heap_end) 相交的部分。
-        //    ringlog 缓冲段（heap_end 之外）不在此列——phase_3b 已置 kernel_persisit。
-        const vaddr_t kill_lo = (vaddr_t)&__init_text_start;
-        const vaddr_t kill_hi = (vaddr_t)&__init_heap_end;
-        for (int s = 0; s < 5; s++) {
-            const vm_interval v = g_init_ledger.image[s];   // 逐段取局部拷贝
-            const vaddr_t lo = v.vbase();
-            const vaddr_t hi = lo + v.byte_cnt();
-            const vaddr_t klo = (lo > kill_lo) ? lo : kill_lo;
-            const vaddr_t khi = (hi < kill_hi) ? hi : kill_hi;
-            if (klo >= khi) continue;
-            erased += erase_pa_range(v.pbase() + (klo - lo), v.pbase() + (khi - lo));
-        }
-        // ② loader bootinfo 包本体
-        const uint64_t pkg_pa = (uint64_t)header - g_phy_window_vbase;
-        erased += erase_pa_range(align_down(pkg_pa, 0x1000),
-                                 align_up(pkg_pa + header->total_size, 0x1000));
-        init_printk("Phase 4.5: self-eliminated: image runs + bootinfo pkg erased "
-                    "(%lu pages; ring_log object page fenced)", erased);
-    }
+    // 4.5-0 自裁归还已退场：init 映像 / loader 包 / loaded files 在 Phase 1b
+    // 统一登记为 init_tmp_use_mem，由 kernel 侧 page_frame_state_mgr::adopt
+    // 一次性扫描回收。ring_log 对象页与缓冲段由 phase_3b::build_ring_log
+    // 覆写为 kernel_persisit，不会落入 adopt 回收范围。
 
     // 4.5-1: E2 换表（能力保留）：kernel_tmp_table 的低半 P2 = P1 的全量深拷贝，
     // init 的窗口 / MMIO / 映像在换表后依然有效，g_phy_window_vbase 不切换。
@@ -788,6 +749,6 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
                     (unsigned long)kernel_root_pa, (unsigned long)init_root_pa2);
         init_fatal::halt(SRC_LOC());
     }
-    phase_45_finalize(kernel_root_pa, init_root_pa2, pkt, &iv, entry_vaddr, header);
+    phase_45_finalize(kernel_root_pa, init_root_pa2, pkt, &iv, entry_vaddr);
     init_fatal::halt(SRC_LOC());
 }
