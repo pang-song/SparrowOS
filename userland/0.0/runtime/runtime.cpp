@@ -234,6 +234,37 @@ extern "C" int user_unlink(const char* path)
 }
 
 /* ------------------------------------------------------------------ */
+/* 2d. 0.2.0.2 双路径（class 1 SHADOW，第六参恒 0）                     */
+/* ------------------------------------------------------------------ */
+
+/* rename(82)：rdi=oldpath rsi=newpath。rename(82) 无 flags 参数，
+ * 内核侧 flags 恒 0（不扩 renameat2）。成功 0，失败 -errno。 */
+extern "C" int user_rename(const char* oldpath, const char* newpath)
+{
+    return (int)syscall6(UABI_SYS_RENAME, (u64)oldpath, (u64)newpath, 0, 0, 0, 0);
+}
+
+/* link(86)：rdi=oldpath rsi=newpath。成功 0，失败 -errno。 */
+extern "C" int user_link(const char* oldpath, const char* newpath)
+{
+    return (int)syscall6(UABI_SYS_LINK, (u64)oldpath, (u64)newpath, 0, 0, 0, 0);
+}
+
+/* symlink(88)：rdi=target rsi=linkpath（顺序与 Linux 一致）。
+ * target 是链接内容（不要求存在）；linkpath 相对 cwd 解析。 */
+extern "C" int user_symlink(const char* target, const char* linkpath)
+{
+    return (int)syscall6(UABI_SYS_SYMLINK, (u64)target, (u64)linkpath, 0, 0, 0, 0);
+}
+
+/* readlink(89)：rdi=path rsi=buf rdx=bufsiz。
+ * 返回实际拷贝字节数（**不追加 NUL**），失败 -errno。 */
+extern "C" long user_readlink(const char* path, char* buf, unsigned long bufsiz)
+{
+    return syscall6(UABI_SYS_READLINK, (u64)path, (u64)buf, (u64)bufsiz, 0, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
 /* ------------------------------------------------------------------ */
 extern "C" void (*__init_array_start[])();

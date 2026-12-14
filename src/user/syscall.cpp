@@ -46,6 +46,7 @@
 #include "vfs/file.h"                         // vfs_file_get / vfs_file_put
 #include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat
 #include "vfs/cwd.h"                          // vfs_chdir / vfs_getcwd（D-1）
+#include "vfs/namespace.h"                    // vfs_mkdir / rmdir / unlink / rename / link / symlink / readlink
 #include "memory/all_pages_arr.h"             // stack_alloc（每线程内核栈）
 #include "arch/x86_64/abi/msr_offsets_definitions.h"  // IA32_FS_BASE / KERNEL_GS_BASE
 #include "arch/x86_64/cpuid_intel.h"          // rdmsr / wrmsr_func
@@ -1288,6 +1289,89 @@ int usys_path_base(process* p, uint64_t path_uva, const char* tag,
     return 0;
 }
 
+/* ── 双路径基座（J3：rename / link / symlink）─────────────────────────
+ *
+ * 两个用户串各自拷进内核、各自按需取 cwd 快照。`old_is_path` / `new_is_path`
+ * 为 false 的槽是「用户串但不是路径」——只有 symlink 的 target：
+ *   · 不做 cwd 解析（链接内容相对**链接自身所在目录**，不是相对 cwd，
+ *     见 vfs_symlink 的 target 契约）；
+ *   · 不看 cwd 是否为空（无 cwd 也能建符号链接）；
+ *   · view 守卫由另一槽的 `usys_path_base` 承担，这里只按同口径报坏指针/超长。
+ *
+ * 释放纪律（§8 R2）：两份快照都带引用，**两个出口都要放**；顺序固定
+ * 「先 new 后 old」（与获取顺序相反），且调用点一律在 walk 之后、锁外调用
+ * `usys_dual_release`——`cwd_lock` 内绝不 `path_put`。
+ */
+struct usys_dual_base {
+    char          path_old[USYS_PATH_MAX];
+    char          path_new[USYS_PATH_MAX];
+    path_t        snap_old{};
+    path_t        snap_new{};
+    const path_t* base_old = nullptr;
+    const path_t* base_new = nullptr;
+    bool          have_old = false;
+    bool          have_new = false;
+};
+
+int usys_dual_path_base(process* p, uint64_t old_uva, const char* old_tag,
+                        bool old_is_path, uint64_t new_uva, const char* new_tag,
+                        bool new_is_path, usys_dual_base* d)
+{
+    /* old 先拷：两个指针都坏时先报 oldpath，与取参顺序一致。 */
+    if (old_is_path) {
+        const int ck = usys_path_base(p, old_uva, old_tag, d->path_old,
+                                      sizeof d->path_old, &d->snap_old,
+                                      &d->base_old, &d->have_old,
+                                      usys_view_gate::after_copy, true);
+        if (ck < 0) return ck;
+    } else {
+        const int ck = copy_cstr_from_user(p, old_uva, d->path_old,
+                                           sizeof d->path_old);
+        if (ck < 0) {
+            pr_warn("[usys] %s: bad ptr 0x%llx -> %s\n", old_tag,
+                    (unsigned long long)old_uva,
+                    (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+            return ck;
+        }
+    }
+
+    int ck;
+    if (new_is_path) {
+        ck = usys_path_base(p, new_uva, new_tag, d->path_new, sizeof d->path_new,
+                            &d->snap_new, &d->base_new, &d->have_new,
+                            usys_view_gate::after_copy, true);
+    } else {
+        ck = copy_cstr_from_user(p, new_uva, d->path_new, sizeof d->path_new);
+        if (ck < 0) {
+            pr_warn("[usys] %s: bad ptr 0x%llx -> %s\n", new_tag,
+                    (unsigned long long)new_uva,
+                    (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+        }
+    }
+    if (ck < 0) {
+        /* 失败出口：old 若已拿到快照，在这里放掉（锁外，单份释放）。 */
+        if (d->have_old) {
+            path_put(d->snap_old);
+            d->have_old = false;
+        }
+        return ck;
+    }
+    return 0;
+}
+
+/* 双路径快照的统一释放点（先 new 后 old，§8 R2）。幂等：放过即清标志。 */
+void usys_dual_release(usys_dual_base* d)
+{
+    if (d->have_new) {
+        path_put(d->snap_new);
+        d->have_new = false;
+    }
+    if (d->have_old) {
+        path_put(d->snap_old);
+        d->have_old = false;
+    }
+}
+
 /* ── openat(2)：rdi=dirfd, rsi=用户路径, rdx=flags, rcx=mode ──
  * dirfd 只认 AT_FDCWD（真 dirfd 语义未做）；绝对路径直接 walk，
  * 相对路径从 process::cwd 解析（D14）。成功返回 fd（最小空位；0/1/2 已被
@@ -1394,6 +1478,124 @@ int64_t do_unlink(process* p, x64_standard_context_v2* frame)
     const int ret = vfs_unlink(p->view, base, path);
     if (have_snap) path_put(cwd_snap);
     return ret;
+}
+
+/* ── rename(2)：rdi=oldpath, rsi=newpath ──
+ * rename(82) 没有 flags 参数，`RENAME_NOREPLACE` / `renameat2(316)` 不在本版
+ * 面上（草案 §2 非目标），这里恒定传 0。跨 sb → -EXDEV 等语义全在 VFS 层。
+ * 成功 0，失败直接透传 -errno。 */
+int64_t do_rename(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t old_uva = frame->rdi;
+    const uint64_t new_uva = frame->rsi;
+
+    usys_dual_base d;
+    const int ck = usys_dual_path_base(p, old_uva, "rename", true,
+                                       new_uva, "rename", true, &d);
+    if (ck < 0) return ck;
+
+    /* 两个 base 各自独立：old 相对 old 的 cwd 快照，new 相对 new 的。
+     * 同一 cwd 时就是两份等价快照，不做「同 cwd 只取一份」的优化（D-d 口径：
+     * 没有测量数据不加复杂度；两份快照各 2 次原子加，可忽略）。 */
+    const int ret = vfs_rename(p->view, d.base_old, d.path_old,
+                               d.base_new, d.path_new, 0);
+    usys_dual_release(&d);
+    return ret;
+}
+
+/* ── link(2)：rdi=oldpath, rsi=newpath ──
+ * 源必须是已存在的非目录正项；目标最后一段必须不存在（VFS 口径）。
+ * 成功 0，失败 -errno（ENOENT/EEXIST/EPERM/EMLINK/EXDEV/EINVAL/ENOMEM）。 */
+int64_t do_link(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t old_uva = frame->rdi;
+    const uint64_t new_uva = frame->rsi;
+
+    usys_dual_base d;
+    const int ck = usys_dual_path_base(p, old_uva, "link", true,
+                                       new_uva, "link", true, &d);
+    if (ck < 0) return ck;
+
+    const int ret = vfs_link(p->view, d.base_old, d.path_old,
+                             d.base_new, d.path_new);
+    usys_dual_release(&d);
+    return ret;
+}
+
+/* ── symlink(2)：rdi=target, rsi=linkpath（顺序与 Linux 一致）──
+ * target 是**链接内容**，只拷入、不按 cwd 解析（相对 target 的基准是链接自身
+ * 所在目录，由 walk 时拼）；target 不要求存在（悬空符号链接合法）。
+ * linkpath 才是路径：绝对直接 walk，相对从 process::cwd 解析。
+ * 成功 0，失败 -errno（EEXIST/EINVAL/ENOENT/ENAMETOOLONG/ENOMEM）。 */
+int64_t do_symlink(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t target_uva   = frame->rdi;
+    const uint64_t linkpath_uva = frame->rsi;
+
+    usys_dual_base d;
+    const int ck = usys_dual_path_base(p, target_uva, "symlink target", false,
+                                       linkpath_uva, "symlink", true, &d);
+    if (ck < 0) return ck;
+
+    const int ret = vfs_symlink(p->view, d.base_new, d.path_new, d.path_old);
+    usys_dual_release(&d);
+    return ret;
+}
+
+/* ── readlink(2)：rdi=path, rsi=用户 buf, rdx=bufsiz ──
+ * 不跟随最终符号链接；**不追加 NUL**；返回实际拷贝字节数。
+ *   · bufsiz == 0 → -EINVAL（与 vfs_readlink 同口径）；
+ *   · 目标超过 syscall 层上限（USYS_PATH_MAX）→ -ENAMETOOLONG，
+ *     不把被截断的字节当成功交给用户（草案 §3.2「不要静默截断」）；
+ *   · 用户缓冲更小时按用户自己的 bufsiz 截（Linux 口径，调用方自选的容量）；
+ *   · 坏用户缓冲 → -EFAULT（内核只写已驻留页）。 */
+int64_t do_readlink(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+    const uint64_t buf_uva  = frame->rsi;
+    const uint64_t bufsiz   = frame->rdx;
+
+    if (bufsiz == 0) {
+        pr_warn("[usys] readlink: bufsiz=0 -> EINVAL\n");
+        return -EINVAL_V;
+    }
+
+    char path[USYS_PATH_MAX];
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "readlink", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
+
+    /* 内核 staging 与 symlink target 同界（USYS_PATH_MAX）：正常的链接目标
+     * 在 symlink 创建时就被同一上限卡住，这里不会撞上；撞上说明目标来自
+     * 内核侧更长的链接，宁可报 -ENAMETOOLONG 也不交半截字节。 */
+    char kbuf[USYS_PATH_MAX];
+    const uint64_t cap =
+        (bufsiz < (uint64_t)sizeof kbuf) ? bufsiz : (uint64_t)sizeof kbuf;
+
+    const int n = vfs_readlink(p->view, base, path, kbuf, (uint32_t)cap);
+    if (have_snap) path_put(cwd_snap);
+    if (n < 0) {
+        pr_warn("[usys] readlink: vfs_readlink(%s) failed (%d)\n", path, n);
+        return n;
+    }
+
+    if ((uint64_t)n == cap && bufsiz > cap) {
+        pr_warn("[usys] readlink: target exceeds %llu B -> ENAMETOOLONG\n",
+                (unsigned long long)cap);
+        return -ENAMETOOLONG_V;
+    }
+
+    KURD_t k = user_mem::write_span(p, buf_uva, kbuf, (uint64_t)n);
+    if (error_kurd(k)) {
+        pr_warn("[usys] readlink: bad user buf 0x%llx len=%d -> EFAULT\n",
+                (unsigned long long)buf_uva, n);
+        return -EFAULT_V;
+    }
+    return n;
 }
 
 /* ── chdir(80)：rdi=用户路径 VA（绝对或相对 cwd）──
@@ -1914,6 +2116,14 @@ int64_t shadow_h_rmdir(task*, process* p, x64_standard_context_v2* uf)
 { return do_rmdir(p, uf); }
 int64_t shadow_h_unlink(task*, process* p, x64_standard_context_v2* uf)
 { return do_unlink(p, uf); }
+int64_t shadow_h_rename(task*, process* p, x64_standard_context_v2* uf)
+{ return do_rename(p, uf); }
+int64_t shadow_h_link(task*, process* p, x64_standard_context_v2* uf)
+{ return do_link(p, uf); }
+int64_t shadow_h_symlink(task*, process* p, x64_standard_context_v2* uf)
+{ return do_symlink(p, uf); }
+int64_t shadow_h_readlink(task*, process* p, x64_standard_context_v2* uf)
+{ return do_readlink(p, uf); }
 
 struct shadow_entry {
     uint64_t         nr;
@@ -1933,6 +2143,10 @@ const shadow_entry SHADOW_TABLE[] = {
     { SPARROW_NR_MKDIR,      shadow_h_mkdir      },
     { SPARROW_NR_RMDIR,      shadow_h_rmdir      },
     { SPARROW_NR_UNLINK,     shadow_h_unlink     },
+    { SPARROW_NR_RENAME,     shadow_h_rename     },
+    { SPARROW_NR_LINK,       shadow_h_link       },
+    { SPARROW_NR_SYMLINK,    shadow_h_symlink    },
+    { SPARROW_NR_READLINK,   shadow_h_readlink   },
 };
 
 const shadow_entry* shadow_find(uint64_t nr)
