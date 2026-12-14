@@ -67,6 +67,47 @@
    `user_syscall_dispatch`（int 227 的 IF=0 临界区）里，VFS 要拿
    `kmutex`/`krwlock`/`i_rwsem`，IF=0 下睡眠违反锁纪律 §3.3。
 
+### D-e `pread/pwrite` 用临时 file 快照（已定，2026-12-14）
+
+> 设计方原话：**「我选择你推荐的(a)」** —— 即 VFS 层构造临时 `file_t` 快照
+> （同 inode / flags / `f_op`，`f_pos = off`，自带 `f_lock`）喂给 fops。
+
+落进本版的写法：
+
+1. **不改 `file_ops`**：四个后端（tmpfs / dev / proc / 未来 RavenFS）零改动，
+   契约矩阵不动；`pread/pwrite` 只是 VFS 层多一个取参方式。
+2. **真实 `f_pos` 不出现在调用链上**：快照在栈上 `placement new` 构造
+   （非平凡类型，禁止清零代替构造，宪法 §3.4.1），用完显式析构；
+   它的 `f_lock` 是独立实例，不共享真实 file 的锁。
+3. 锁口径与 `vfs_read`/`vfs_write` 相同：REG 取 `i_rwsem`（read 共享 / write 独占），
+   非 REG 由 fops 自己串行；`f_pos` 不推进、`O_APPEND` 不参与（另见 D-g）。
+
+### D-f `newfstatat` flags 白名单（已定，2026-12-14）
+
+> 设计方追问：*AT_EMPTY_PATH 就算我们现在有 fd 表也无法实现吗？*
+
+**结论：能实现，而且很便宜。** fd 表在 D-3 之后是 0..255 一视同仁的普通表项，
+`AT_EMPTY_PATH` 就是「按 fd 取 `file_t` → `vfs_fstat`」——与既有 `do_fstat`
+同一条路径；`AT_FDCWD` 分支复用 cwd 快照 + `fill_stat`。不需要任何新机制。
+
+白名单与语义（Linux 原值）：
+
+| 输入 | 行为 |
+|---|---|
+| `path` 非空 | 正常路径解析（跟不跟随最终符号链接由 `AT_SYMLINK_NOFOLLOW` 定） |
+| `path == ""` 且**未**带 `AT_EMPTY_PATH` | `-ENOENT`（与 Linux 一致） |
+| `path == ""` 且带 `AT_EMPTY_PATH`、`dirfd == AT_FDCWD` | stat 当前 cwd（cwd 快照 → `fill_stat`） |
+| `path == ""` 且带 `AT_EMPTY_PATH`、`dirfd` 为有效 fd | `vfs_fd_get` → `vfs_fstat`；fd 越界/不存在 → `-EBADF` |
+| `AT_NO_AUTOMOUNT` | 接受并忽略（0.2 没有自动挂载，记注释） |
+| 其他位（`AT_REMOVEDIR` 等） | `-EINVAL` + 一条 warn |
+
+**唯一的权限性偏差**：Linux 对 `AT_EMPTY_PATH` 要求 `CAP_DAC_READ_SEARCH`。
+本版按 D-a **不检查**（allow-all），并把「补权限时在这里加 CAP 检查」记进
+权限补课台账；补课只加检查，不改本调用语义。
+
+**明确不做**：`O_PATH` 语义。本版 fd 全部来自正常 `open`，`AT_EMPTY_PATH`
+不依赖 `O_PATH`；将来接 `O_PATH` 属 `openat` 的 flags 面，不是本调用的面。
+
 ---
 
 ## 1. 起点事实（2026-12-14 的现实，不是推断）
@@ -80,7 +121,7 @@
 | 内核 API 现状：`vfs_mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents/truncate/fallocate/statfs/fsync/fstat` 都在 | `src/include/vfs/{open,namespace,readdir}.h` | 其中 4 类需要**新助手**（§5），其余直接包一层 |
 | 权限/凭据子系统不存在 | R8（WBS §6）：只存 uid/gid，矩阵标「补课前不验」 | 本版口径必须写死 allow-all（D-a） |
 | 隔壁 `../ravenfs` 的 dir 型 inode 操作要失效 dcache + 直接改磁盘（元数据面也走 IO，可阻塞） | `src/include/init/trimmed_ravenfs_driver.hpp` 的落盘序列（位图 → inode 数据面 fr 快照 → SB → `dev->flush()`） | VFS 系列**统一 class 1 SHADOW**，不按后端分 class（D-d） |
-| `file_ops` 只有 `read/write/lseek/fsync`，且读写从 `file->f_pos` 取偏移快照 | `src/include/vfs/vfs_types.h:108`、`src/fs/tmpfs/inode.cpp:190` | `pread/pwrite` 要在**不改后端接口**的前提下给显式偏移（§6 D-e） |
+| `file_ops` 只有 `read/write/lseek/fsync`，且读写从 `file->f_pos` 取偏移快照 | `src/include/vfs/vfs_types.h:108`、`src/fs/tmpfs/inode.cpp:190` | `pread/pwrite` 要在**不改后端接口**的前提下给显式偏移（§0 D-e：临时 file 快照） |
 | SCRIPT / SPDB / 宿主单测三条验收面都在 | WBS §18 判绿表 | 本版沿用同一套门禁 |
 
 **结论**：本版工作量 ≈ 「16 个 `do_*` + 3 类内核助手 + 16 个 shim + 1 个用户测试程序」，
@@ -191,7 +232,7 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 
 **ABI 面本版不新增结构体**：`sparrow_stat` / `sparrow_statfs` /
 `sparrow_linux_dirent64` 在 0.2.0.0 已冻结（`static_assert` 都在），
-本版只是消费它们。`newfstatat` 的 `flags` 白名单见 §6 D-f。
+本版只是消费它们。`newfstatat` 的 `flags` 白名单见 §0 D-f。
 
 ---
 
@@ -204,8 +245,8 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 |---|---|---|---|
 | `int vfs_ftruncate(file_t* f, uint64_t size)` | 把 `vfs_truncate` 的「路径 → inode」换成「file → inode」 | `src/vfs/open.cpp` + `src/include/vfs/open.h` | 复用同一套校验（REG/目录/`i_rwsem`(write)/`i_op->truncate`），路径版与 fd 版**共享同一段校验函数**，避免两处口径分叉 |
 | `int vfs_fallocate_at(file_t* f, uint32_t mode, uint64_t off, uint64_t len)` | 同上，`vfs_fallocate` 的 fd 版 | 同上 | mode 白名单（0 / KEEP_SIZE / PUNCH_HOLE\|KEEP_SIZE）同一份 |
-| `int vfs_stat(vfs_view_t*, const path_t* base, const char* path, uint32_t flags, sparrow_stat* out)` | 路径 → inode → `sparrow_stat`（`vfs_fstat` 的路径版） | 同上 | `flags` 见 D-f；填充逻辑与 `vfs_fstat` 共享一个 `fill_stat(inode*, sparrow_stat*)` |
-| `int64_t vfs_pread(file_t*, void* kbuf, uint64_t len, uint64_t off)` / `vfs_pwrite(...)` | 显式偏移、**不推进 `f_pos`** | 同上 | 实现路径见 D-e（推荐「临时 file 快照」，不动后端接口） |
+| `int vfs_stat(vfs_view_t*, const path_t* base, const char* path, uint32_t flags, sparrow_stat* out)` | 路径 → inode → `sparrow_stat`（`vfs_fstat` 的路径版） | 同上 | `flags` 见 §0 D-f（含 `AT_EMPTY_PATH` 空路径分支）；填充逻辑与 `vfs_fstat` 共享一个 `fill_stat(inode*, sparrow_stat*)` |
+| `int64_t vfs_pread(file_t*, void* kbuf, uint64_t len, uint64_t off)` / `vfs_pwrite(...)` | 显式偏移、**不推进 `f_pos`** | 同上 | 实现路径按 §0 D-e：栈上临时 `file_t` 快照喂 fops，`file_ops` 不动 |
 
 **锁**：新助手沿用既有锁序（`s_vfs_lock` → `i_rwsem` → `f_lock` 叶锁），
 **不新增任何锁**，`Docs/LockDiscipline.md` 本版只在确有保护对象变化时才动
@@ -213,15 +254,13 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 
 ---
 
-## 6. 待拍板（D-e…D-i）
+## 6. 待拍板（D-g / D-h / D-i）
 
-> **D-d（class 归属）已于 2026-12-14 拍板**，结论与理由见 §0 D-d，不再列。
-> 下面 5 项仍待设计方拍板。
+> **D-d（class 归属）、D-e（`pread/pwrite` 实现）、D-f（`newfstatat` flags）已定**，
+> 结论见 §0，不再列。下面 3 项仍待设计方拍板。
 
 | # | 问题 | 建议 | 不拍的后果 |
 |---|---|---|---|
-| **D-e** | **`pread/pwrite` 不动 `f_pos` 的实现路径**：(a) VFS 层构造**临时 file 快照**（同 inode/flags/f_op，`f_pos=off`，自己的 `f_lock`）喂给 fops；(b) 给 `file_ops` 加显式偏移的 `pread/pwrite` 可选入口 | **(a)**：不改后端接口，tmpfs 零改动，契约矩阵不动 | (b) 会动 M2 冻结的 `file_ops`，四个后端（tmpfs/dev/proc/RavenFS）都要跟，违反「本版不写新语义」的定位 |
-| **D-f** | **`newfstatat` 的 flags 白名单** | 只收 `0` 与 `AT_SYMLINK_NOFOLLOW`；`AT_EMPTY_PATH` → `-EINVAL`（fd 语义本版没有），其余 → `-EINVAL` | 不定就只能「flags!=0 一律 -EINVAL」，将来补课时要改契约 |
 | **D-g** | **`pwrite` 与 `O_APPEND`** | `pwrite` **忽略 `O_APPEND`、按 offset 写**（不推进 `f_pos`、不看 `i_size`），并把这条写进契约 + 测试各一条 | 不定则 append 语义在两条写路径上分叉，属静默行为差异 |
 | **D-h** | **用户测试程序形态** | 单程序 `uvfs_ns`（分 4 段 marker：`UVFS_NS_S1..S4`），每接一批加一段；SCRIPT `vfs_ns_smoke.txt` 在 J6 一次性跑全 | 若每跳一个程序，initramfs 条目与脚本要改 4 次，回归面变大 |
 | **D-i** | **本版排在 0.2.1（溶解 initramfs）前还是后** | 排**前**：用户态主线先把 syscall 面补齐，0.2.1 换根时不用再回头接线 | 不影响本版 J1–J6 内部顺序，只影响插入点 |
@@ -275,7 +314,7 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 ### J4 只读与信息批：`getdents64(217)` / `statfs(137)` / `newfstatat(262)` / `fsync(74)`
 
 - **内容**：`do_statfs`（`sparrow_statfs` 120 B 一次 `write_span`）、
-  `do_newfstatat`（含 D-f flags 白名单 + 新 `vfs_stat`）、`do_fsync`、
+  `do_newfstatat`（按 §0 D-f：flags 白名单 + `AT_EMPTY_PATH` 的 fd/cwd 两分支 + 新 `vfs_stat`）、`do_fsync`、
   `do_getdents64`（用户缓冲校验 + 分块：一次最多搬 1 KiB，部分写后
   已拷字节照返，`count < sizeof(header)` → `-EINVAL`）；新助手 `vfs_stat`
   与 `fill_stat`（宿主单测补路径版断言）；shim 4；`uvfs_ns` 第 3 段
