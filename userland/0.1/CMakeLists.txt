@@ -210,6 +210,9 @@ ul01_app(uvfs apps/uvfs/main.cpp)
 ul01_app(uvfs_check apps/uvfs_check/main.cpp)
 
 # 0.2.0.2 VFS 用户态自测（vfs_0.2.0.2_usercall_draft.md §7 J2 / D-h）：
-#   uvfs_ns —— 唯一程序，按 S1..S4 分段；J2 只落 S1（mkdir/rmdir/unlink 单路径）。
+#   uvfs_ns —— 唯一程序，按 S1..S4 分段；J2 落 S1，J3 落 S2，J4 落 S3。
+#   本程序会随段落增长超过共享脚本写死的 .data 地址，故用专用链接脚本
+#   （apps/uvfs_ns/uvfs_ns_relaxed.ld：.data 跟随 .text 页数）。
 #   内核新 nr 未落地时返回 -ENOSYS，程序按 exit(5) 收场；构建不受影响。
-ul01_app(uvfs_ns apps/uvfs_ns/main.cpp)
+ul01_app(uvfs_ns apps/uvfs_ns/main.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/apps/uvfs_ns/uvfs_ns_relaxed.ld)

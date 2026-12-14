@@ -2215,6 +2215,110 @@ int cwd_read(vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
 
 } // namespace
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * 0.2.0.2 / J4：vfs_stat（路径版 fstat）宿主验收
+ *
+ * 覆盖：
+ *   1) 路径 stat 文件 / 目录（模式与 st_size）；
+ *   2) AT_SYMLINK_NOFOLLOW 对 LNK 返回链接本身，缺省跟随到目标 REG；
+ *   3) AT_NO_AUTOMOUNT 接受并忽略（0.2 无自动挂载）；
+ *   4) 空路径 + AT_EMPTY_PATH 对 base（path_t）取 inode；缺 base / 缺 flag
+ *      → -ENOENT；
+ *   5) 白名单外 flags（AT_REMOVEDIR）→ -EINVAL（VFS 层防御，§8 R8）；
+ *   6) 不存在的路径 → -ENOENT。
+ * 与 vfs_fstat 共享 fill_stat：本测试同时校验 st_size，能反证「不是另一份
+ * 填充逻辑」。
+ * ══════════════════════════════════════════════════════════════════════════ */
+static void test_vfs_stat()
+{
+    const int E_INVAL = e(EINVAL_V);
+    const int E_NOENT = e(ENOENT_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "vstat: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "vstat: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+
+    superblock_t* sb = mnt->mnt_sb;
+
+    /* 夹具：/f = "hello"(5)，/d 目录，/lnk -> /f */
+    {
+        file_t* f = nullptr;
+        check(vfs_open(view, nullptr, "/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+              "vstat: create /f");
+        if (!f) { vfs_view_put(view); return; }
+        check(vfs_write(f, "hello", 5) == 5, "vstat: write /f");
+        vfs_file_put(f);
+    }
+    check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "vstat: mkdir /d");
+    check(vfs_symlink(view, nullptr, "/lnk", "/f") == 0, "vstat: symlink /lnk");
+
+    sparrow_stat st{};
+
+    /* ── 1. 路径 stat 文件 / 目录 ── */
+    check(vfs_stat(view, nullptr, "/f", 0, &st) == 0 &&
+              SPARROW_S_ISREG(st.st_mode) && st.st_size == 5,
+          "vstat: /f is REG with size 5");
+    check(vfs_stat(view, nullptr, "/d", 0, &st) == 0 &&
+              SPARROW_S_ISDIR(st.st_mode),
+          "vstat: /d is DIR");
+
+    /* ── 2. NOFOLLOW：LNK 本身；缺省：跟随到目标 ── */
+    check(vfs_stat(view, nullptr, "/lnk", AT_SYMLINK_NOFOLLOW, &st) == 0 &&
+              SPARROW_S_ISLNK(st.st_mode),
+          "vstat: NOFOLLOW /lnk is LNK");
+    check(vfs_stat(view, nullptr, "/lnk", 0, &st) == 0 &&
+              SPARROW_S_ISREG(st.st_mode) && st.st_size == 5,
+          "vstat: default /lnk follows to REG target");
+
+    /* ── 3. AT_NO_AUTOMOUNT 接受并忽略 ── */
+    check(vfs_stat(view, nullptr, "/f", AT_NO_AUTOMOUNT, &st) == 0 &&
+              SPARROW_S_ISREG(st.st_mode),
+          "vstat: AT_NO_AUTOMOUNT accepted and ignored");
+
+    /* ── 4. 空路径 + AT_EMPTY_PATH 对 base ── */
+    {
+        path_t p{};
+        check(vfs_path_walk(view, nullptr, "/d", 0, &p) == 0,
+              "vstat: walk /d for base");
+        if (p.dentry != nullptr) {
+            check(vfs_stat(view, &p, "", AT_EMPTY_PATH, &st) == 0 &&
+                      SPARROW_S_ISDIR(st.st_mode),
+                  "vstat: empty path + AT_EMPTY_PATH stats base /d");
+            path_put(p);
+        }
+    }
+    check(vfs_stat(view, nullptr, "", 0, &st) == E_NOENT,
+          "vstat: empty path without AT_EMPTY_PATH -> ENOENT");
+    check(vfs_stat(view, nullptr, nullptr, 0, &st) == E_NOENT,
+          "vstat: null path without AT_EMPTY_PATH -> ENOENT");
+    check(vfs_stat(view, nullptr, "", AT_EMPTY_PATH, &st) == E_NOENT,
+          "vstat: empty path + AT_EMPTY_PATH without base -> ENOENT");
+
+    /* ── 5. 白名单外 flags → EINVAL ── */
+    check(vfs_stat(view, nullptr, "/f", AT_REMOVEDIR, &st) == E_INVAL,
+          "vstat: AT_REMOVEDIR -> EINVAL");
+
+    /* ── 6. 不存在 ── */
+    check(vfs_stat(view, nullptr, "/nope", 0, &st) == E_NOENT,
+          "vstat: missing path -> ENOENT");
+
+    /* 收尾 */
+    check(vfs_unlink(view, nullptr, "/lnk") == 0, "vstat: cleanup /lnk");
+    check(vfs_unlink(view, nullptr, "/f") == 0, "vstat: cleanup /f");
+    check(vfs_rmdir(view, nullptr, "/d") == 0, "vstat: cleanup /d");
+
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "vstat: umount / -> 0");
+    check_u64(g_dcache.nr_entries, 0, "vstat: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "vstat: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 static void test_getdents()
 {
     const int E_INVAL  = e(EINVAL_V);
@@ -4301,6 +4405,9 @@ int main()
 
     // ── 14i. M5-1：symlink / readlink / 路径解析跟随（环 / NOFOLLOW / 尾斜杠）──
     test_symlink();
+
+    // ── 14i-2. 0.2.0.2 J4：vfs_stat（路径版 fstat）──
+    test_vfs_stat();
 
     // ── 14j. M5-2：getdents64（. / .. / 创建序 / 分块续读 / parent_ino）──
     test_getdents();

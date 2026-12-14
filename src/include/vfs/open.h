@@ -78,6 +78,22 @@ int64_t vfs_lseek(file_t* f, int64_t off, int whence);
  * 一次 i_lock 内拷快照，不睡眠、不分配。st_blocks 按 4K 页计（页数 * 8）。 */
 int vfs_fstat(file_t* f, sparrow_stat* out);
 
+/* ── 按路径元数据（0.2.0.2 J4 / §0 D-f）──
+ * 路径 → inode → `sparrow_stat`，是 `vfs_fstat` 的路径版；填充逻辑与
+ * `vfs_fstat` 共享同一个 `fill_stat`（open.cpp 文件内）。
+ *   · `path` 空（nullptr 或 ""）：必须带 `AT_EMPTY_PATH`，否则 -ENOENT；
+ *     带则取 `base->dentry->d_inode`（base / dentry / inode 空 → -ENOENT），
+ *     即 Linux `newfstatat(AT_FDCWD, "", …, AT_EMPTY_PATH)` 的 cwd 分支。
+ *   · `path` 非空：`vfs_path_walk`；带 `AT_SYMLINK_NOFOLLOW` 时不展开最终
+ *     符号链接（stat 链接本身），否则跟随；walk 成功后 fill_stat、path_put。
+ *   · `AT_NO_AUTOMOUNT` 接受并忽略（0.2 没有自动挂载）；白名单外的位
+ *     （如 `AT_REMOVEDIR`）→ -EINVAL。syscall 层已按 D-f 拦一次，这里防御。
+ *   · 不取 `s_vfs_lock`（只读、不碰目录真相，与 `vfs_truncate` 同口径）；
+ *     `fill_stat` 内部取 `i_lock` 叶锁。
+ * 成功 0，失败 -errno。 */
+int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
+             uint32_t flags, sparrow_stat* out);
+
 /* ── 按路径截断（M2-5）──
  * 内部 `vfs_path_walk` 跟随最终对象 → REG 校验 → `i_rwsem`(write) → `i_op->truncate`。
  * 目录 → -EISDIR；非 REG（且非目录）→ -EINVAL；后端无 truncate → -EOPNOTSUPP。

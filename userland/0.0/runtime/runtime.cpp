@@ -265,6 +265,40 @@ extern "C" long user_readlink(const char* path, char* buf, unsigned long bufsiz)
 }
 
 /* ------------------------------------------------------------------ */
+/* 2e. 0.2.0.2 只读与信息（class 1 SHADOW，第六参恒 0）                 */
+/* ------------------------------------------------------------------ */
+
+/* statfs(137)：rdi=path rsi=用户 sparrow_statfs*。空 path 内核按 -ENOENT。 */
+extern "C" int user_statfs(const char* path, struct sparrow_statfs* st)
+{
+    return (int)syscall6(UABI_SYS_STATFS, (u64)path, (u64)st, 0, 0, 0, 0);
+}
+
+/* getdents64(217)：rdi=fd rsi=buf rdx=count。返回写入字节数（可能 short），
+ * EOF 返回 0，失败 -errno。count < 19 由内核判 -EINVAL。 */
+extern "C" long user_getdents64(int fd, void* buf, unsigned long count)
+{
+    return syscall6(UABI_SYS_GETDENTS64, (u64)(long)fd, (u64)buf, (u64)count,
+                    0, 0, 0);
+}
+
+/* newfstatat(262)：rdi=dirfd rsi=path rdx=用户 sparrow_stat* rcx=flags。
+ * dirfd 为 AT_FDCWD 或有效 fd；flags 白名单见草案 §0 D-f（AT_EMPTY_PATH /
+ * AT_NO_AUTOMOUNT / AT_SYMLINK_NOFOLLOW，其余 -EINVAL）。 */
+extern "C" int user_newfstatat(int dirfd, const char* path,
+                               struct sparrow_stat* st, unsigned long flags)
+{
+    return (int)syscall6(UABI_SYS_NEWFSTATAT, (u64)(long)dirfd, (u64)path,
+                         (u64)st, (u64)flags, 0, 0);
+}
+
+/* fsync(74)：rdi=fd。tmpfs 恒 0；失败 -errno。 */
+extern "C" int user_fsync(int fd)
+{
+    return (int)syscall6(UABI_SYS_FSYNC, (u64)(long)fd, 0, 0, 0, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
 /* ------------------------------------------------------------------ */
 extern "C" void (*__init_array_start[])();

@@ -612,6 +612,54 @@ int vfs_fstat(file_t* f, sparrow_stat* out)
     return 0;
 }
 
+/* ═══════════════════════════════ stat（按路径）═══════════════════════════ */
+
+namespace {
+
+/* syscall 层按 D-f 白名单拦过；这里仍收窄一次，保证「VFS 层不静默吞未来
+ * 语义」（§8 R8）：AT_REMOVEDIR 之类落到本层也必须是 -EINVAL。 */
+constexpr uint32_t kStatFlagsAllowed =
+    AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
+
+} // namespace
+
+/* 只读路径 stat：不取 s_vfs_lock（不改目录真相，与 vfs_truncate 同口径），
+ * walk 的引用由本层 path_put；空路径 + AT_EMPTY_PATH 走 base 的 dentry。 */
+int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
+             uint32_t flags, sparrow_stat* out)
+{
+    if (!view || !out) return vfs_err(EINVAL_V);
+    if (flags & ~kStatFlagsAllowed) return vfs_err(EINVAL_V);
+
+    if (path == nullptr || path[0] == '\0') {
+        if ((flags & AT_EMPTY_PATH) == 0) return vfs_err(ENOENT_V);
+        if (base == nullptr) return vfs_err(ENOENT_V);
+        inode_t* ino = (base->dentry != nullptr) ? base->dentry->d_inode
+                                                 : nullptr;
+        if (ino == nullptr) return vfs_err(ENOENT_V);
+        fill_stat(ino, out);
+        return 0;
+    }
+
+    /* AT_NO_AUTOMOUNT 在此自然被忽略：0.2 没有按挂载传播的自动挂载。 */
+    uint32_t wflags = 0;
+    if (flags & AT_SYMLINK_NOFOLLOW) wflags |= VFS_WALK_NOFOLLOW;
+
+    path_t p{};
+    const int ret = vfs_path_walk(view, base, path, wflags, &p);
+    if (ret != 0) return ret;
+
+    inode_t* ino = p.dentry->d_inode;
+    if (ino == nullptr) {           /* 缺省 walk 不会给负项，防御 */
+        path_put(p);
+        return vfs_err(ENOENT_V);
+    }
+
+    fill_stat(ino, out);
+    path_put(p);
+    return 0;
+}
+
 /* ═══════════════════════════════ truncate（按路径）═══════════════════════ */
 
 /* 命名空间侧只 walk + 判类型（不改名字），数据面进 i_rwsem(write) 后调后端。

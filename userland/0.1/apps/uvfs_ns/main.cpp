@@ -1,9 +1,10 @@
 /* ════════════════════════════════════════════════════════════════════════
  * userland/0.1/apps/uvfs_ns/main.cpp — 0.2.0.2 VFS 用户态自测（唯一程序）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §7 J2 / J3 / D-h。
+ * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §7 J2 / J3 / J4 / D-h。
  * 定位（D-h）：该版本 VFS 用户态面的**完整自测**，按 S1..S4 分段增量落地；
- * 当前 J3：S1（单路径命名空间）+ S2（双路径 rename/link/symlink/readlink）。
+ * 当前 J4：S1（单路径命名空间）+ S2（双路径 rename/link/symlink/readlink）
+ * + S3（只读与信息：getdents64 / statfs / newfstatat / fsync）。
  *
  * S1 步骤（任一步失败 → 一行 "UVFS_NS_FAIL <stage>" + exit(5)）：
  *   1. mkdir("/ns_a", 0755) == 0；
@@ -31,6 +32,17 @@
  *   6. 打印 UVFS_NS_S2_OK；
  *   7. 清理本段创建物（先删链接/文件，再删目录），避免影响 S3/S4。
  *   全部段完成后打印 UVFS_NS_ALL_OK，exit(0)。
+ *
+ * S3 步骤（J4 只读与信息批）：
+ *   1. 建 /s3、写 /s3/f（fsync 该 fd == 0）；
+ *   2. statfs("/")：f_bsize>0、f_files>0、f_ffree<=f_files；建 /s3/g 后再
+ *      statfs，f_ffree 严格减少（对账不是常量）；
+ *   3. /s3 目录 fd 用小缓冲（64 B）循环 getdents64：至少两次非零返回
+ *      （cookie 续读），总条目恰为 3（. / .. / f），名字逐一核对；
+ *   4. newfstatat 路径版 st_size == 写入长度；fd + AT_EMPTY_PATH 同 size；
+ *      cwd 空 path + AT_EMPTY_PATH 是目录；空 path 不带 flag → -ENOENT；
+ *      AT_REMOVEDIR → -EINVAL；
+ *   5. 打印 UVFS_NS_S3_OK；清理 /s3 内所有项与目录。
  *
  * 无 libc / 无 STL；输出一律单次 user_write(1, ...)。
  *
@@ -100,6 +112,19 @@ constexpr unsigned long kS2PayloadLen = sizeof(kS2Payload) - 1;
 const char kS2Target[] = "s2_d2/f";
 constexpr unsigned long kS2TargetLen = sizeof(kS2Target) - 1;
 
+/* S3 的固定 payload：长度 13，写一次后 newfstatat 对账 st_size。 */
+const char kS3Payload[] = "s3-dents-stat";
+constexpr unsigned long kS3PayloadLen = sizeof(kS3Payload) - 1;
+
+/* getdents64 的小缓冲：故意只够 1~2 条 linux_dirent64（24 B/条），
+ * 逼内核按 f_pos cookie 续读，从而验证「多次调用才读到 EOF」。 */
+char g_s3dir[64];
+
+/* 内核写回的结构体（.bss，零填充；交给内核前先 pre_touch）。 */
+sparrow_stat   g_s3st;
+sparrow_statfs g_s3fs1;
+sparrow_statfs g_s3fs2;
+
 /* 固定串的驻地化：长度已知，直接用 touch_str（见 kstr 的说明）。
  * 返回原指针，方便在调用点内联：`user_symlink(touch_target(), ...)`。 */
 const char* touch_payload()
@@ -111,6 +136,11 @@ const char* touch_target()
 {
     touch_str(kS2Target, kS2TargetLen);
     return kS2Target;
+}
+const char* touch_s3payload()
+{
+    touch_str(kS3Payload, kS3PayloadLen);
+    return kS3Payload;
 }
 
 /* 逐字节比较（无 libc）。 */
@@ -293,6 +323,168 @@ void user_main()
         FAIL_STAGE("s2_cleanup_d2");
     if (user_rmdir(kstr("/s2_d1")) != 0)
         FAIL_STAGE("s2_cleanup_d1");
+
+    /* ══════════════ S3：只读与信息（getdents/statfs/newfstatat/fsync）══════════════ */
+    OK_MARK("UVFS_NS_S3_BEGIN");
+
+    /* 1. 建 /s3 与 /s3/f，写入固定 payload 并对该 fd fsync --------------- */
+    if (user_mkdir(kstr("/s3"), DIR_MODE) != 0)
+        FAIL_STAGE("s3_mkdir");
+    {
+        const long fd = user_openat(AT_FDCWD, kstr("/s3/f"), CREAT_FLAGS, CREAT_MODE);
+        if (fd < 3)
+            FAIL_STAGE("s3_create_f");
+        if (user_write((int)fd, touch_s3payload(), kS3PayloadLen) !=
+            (long)kS3PayloadLen)
+            FAIL_STAGE("s3_write_f");
+        if (user_fsync((int)fd) != 0)
+            FAIL_STAGE("s3_fsync");
+        if (user_close((int)fd) != 0)
+            FAIL_STAGE("s3_close_f");
+    }
+
+    /* 2. statfs("/")：基本字段合法；建 /s3/g 后 f_ffree 必须严格下降 ----
+     * 先取一次基线（此时 /s3 与 /s3/f 已在），建 g 后再取一次对账。 */
+    pre_touch(&g_s3fs1);
+    if (user_statfs(kstr("/"), &g_s3fs1) != 0)
+        FAIL_STAGE("s3_statfs1");
+    if (g_s3fs1.f_bsize <= 0)
+        FAIL_STAGE("s3_statfs_bsize");
+    if (g_s3fs1.f_files == 0)
+        FAIL_STAGE("s3_statfs_files");
+    if (g_s3fs1.f_ffree > g_s3fs1.f_files)
+        FAIL_STAGE("s3_statfs_ffree_gt_files");
+
+    /* 3. getdents64 小缓冲循环续读到 EOF ------------------------------
+     * 64 B 缓冲在两条 24 B 条目后放不下第三条，内核短返；靠 f_pos cookie
+     * 下一次续读。目录里只有 . / .. / f，总条目必须正好 3。 */
+    {
+        const long dfd = user_openat(AT_FDCWD, kstr("/s3"),
+                                     O_RDONLY | O_DIRECTORY, 0);
+        if (dfd < 3)
+            FAIL_STAGE("s3_open_dir");
+
+        constexpr unsigned long kDirHdr =
+            __builtin_offsetof(sparrow_linux_dirent64, d_name);  /* 19 */
+
+        pre_touch(g_s3dir);
+        unsigned long calls = 0;
+        unsigned long entries = 0;
+        bool saw_dot = false, saw_dotdot = false, saw_f = false;
+
+        for (;;) {
+            const long n = user_getdents64((int)dfd, g_s3dir, sizeof g_s3dir);
+            if (n < 0)
+                FAIL_STAGE("s3_getdents");
+            if (n == 0)
+                break;                       /* EOF */
+            ++calls;
+
+            unsigned long off = 0;
+            while (off + kDirHdr <= (unsigned long)n) {
+                const sparrow_linux_dirent64* de =
+                    reinterpret_cast<const sparrow_linux_dirent64*>(g_s3dir + off);
+                const unsigned long reclen = de->d_reclen;
+                if (reclen < kDirHdr || off + reclen > (unsigned long)n)
+                    FAIL_STAGE("s3_dirent_reclen");
+
+                ++entries;
+                const char* nm = g_s3dir + off + kDirHdr;
+                if (nm[0] == '.' && nm[1] == '\0')
+                    saw_dot = true;
+                else if (nm[0] == '.' && nm[1] == '.' && nm[2] == '\0')
+                    saw_dotdot = true;
+                else if (nm[0] == 'f' && nm[1] == '\0')
+                    saw_f = true;
+                else
+                    FAIL_STAGE("s3_dirent_unexpected");
+
+                off += reclen;
+            }
+            if (off != (unsigned long)n)
+                FAIL_STAGE("s3_dirent_layout");
+        }
+        if (user_close((int)dfd) != 0)
+            FAIL_STAGE("s3_close_dir");
+
+        if (!saw_dot || !saw_dotdot || !saw_f)
+            FAIL_STAGE("s3_dirent_missing");
+        if (entries != 3)
+            FAIL_STAGE("s3_dirent_count");
+        if (calls < 2)                       /* cookie 续读至少发生一次 */
+            FAIL_STAGE("s3_getdents_cookie");
+    }
+
+    /* 4. 建 /s3/g → f_ffree 严格减少（证明对账不是常量）---------------- */
+    {
+        const long g = user_openat(AT_FDCWD, kstr("/s3/g"), CREAT_FLAGS, CREAT_MODE);
+        if (g < 3)
+            FAIL_STAGE("s3_create_g");
+        if (user_close((int)g) != 0)
+            FAIL_STAGE("s3_close_g");
+    }
+    pre_touch(&g_s3fs2);
+    if (user_statfs(kstr("/"), &g_s3fs2) != 0)
+        FAIL_STAGE("s3_statfs2");
+    if (!(g_s3fs2.f_ffree < g_s3fs1.f_ffree))
+        FAIL_STAGE("s3_statfs_ffree_delta");
+
+    /* 5. newfstatat：路径版 / fd(AT_EMPTY_PATH) / cwd / 负项 / 坏 flags --- */
+    pre_touch(&g_s3st);
+    if (user_newfstatat(AT_FDCWD, kstr("/s3/f"), &g_s3st, 0) != 0)
+        FAIL_STAGE("s3_stat_path");
+    if (g_s3st.st_size != (long)kS3PayloadLen)
+        FAIL_STAGE("s3_stat_path_size");
+
+    {
+        const long ffd = user_openat(AT_FDCWD, kstr("/s3/f"), O_RDONLY, 0);
+        if (ffd < 3)
+            FAIL_STAGE("s3_open_f");
+        pre_touch(&g_s3st);
+        if (user_newfstatat((int)ffd, kstr(""), &g_s3st, AT_EMPTY_PATH) != 0)
+            FAIL_STAGE("s3_stat_fd_empty_path");
+        if (g_s3st.st_size != (long)kS3PayloadLen)
+            FAIL_STAGE("s3_stat_fd_size");
+        if (user_close((int)ffd) != 0)
+            FAIL_STAGE("s3_close_f_fd");
+    }
+
+    /* cwd = /s3 时 AT_FDCWD + 空 path + AT_EMPTY_PATH 就是 stat 当前目录。 */
+    if (user_chdir(kstr("/s3")) != 0)
+        FAIL_STAGE("s3_chdir");
+    pre_touch(&g_s3st);
+    if (user_newfstatat(AT_FDCWD, kstr(""), &g_s3st, AT_EMPTY_PATH) != 0)
+        FAIL_STAGE("s3_stat_cwd");
+    if (!SPARROW_S_ISDIR(g_s3st.st_mode))
+        FAIL_STAGE("s3_stat_cwd_notdir");
+
+    /* 空 path 不带 AT_EMPTY_PATH → 精确 -ENOENT。 */
+    {
+        const long e = user_newfstatat(AT_FDCWD, kstr(""), &g_s3st, 0);
+        if (e != -ENOENT_V)
+            FAIL_STAGE("s3_stat_empty_noflag");
+    }
+
+    /* 白名单外 flags（AT_REMOVEDIR）→ 精确 -EINVAL，不静默吞。 */
+    {
+        const long r = user_newfstatat(AT_FDCWD, kstr("/s3/f"), &g_s3st,
+                                       AT_REMOVEDIR);
+        if (r != -EINVAL_V)
+            FAIL_STAGE("s3_stat_removedir");
+    }
+
+    if (user_chdir(kstr("/")) != 0)
+        FAIL_STAGE("s3_chdir_root");
+
+    /* 6. 本段收口 + 清理（先删文件，再删目录）------------------------- */
+    OK_MARK("UVFS_NS_S3_OK");
+
+    if (user_unlink(kstr("/s3/g")) != 0)
+        FAIL_STAGE("s3_cleanup_g");
+    if (user_unlink(kstr("/s3/f")) != 0)
+        FAIL_STAGE("s3_cleanup_f");
+    if (user_rmdir(kstr("/s3")) != 0)
+        FAIL_STAGE("s3_cleanup_dir");
 
     OK_MARK("UVFS_NS_ALL_OK");
 

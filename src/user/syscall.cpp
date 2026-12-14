@@ -44,7 +44,8 @@
 #include "user/user_mem.h"                    // ARCH_GET_* 写用户指针（0.1）
 #include "vfs/fd_table.h"                     // 每进程 fd 红黑树（0.2.0.1，M3-1）
 #include "vfs/file.h"                         // vfs_file_get / vfs_file_put
-#include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat
+#include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat / stat / statfs / fsync
+#include "vfs/readdir.h"                      // vfs_getdents（0.2.0.2 J4）
 #include "vfs/cwd.h"                          // vfs_chdir / vfs_getcwd（D-1）
 #include "vfs/namespace.h"                    // vfs_mkdir / rmdir / unlink / rename / link / symlink / readlink
 #include "memory/all_pages_arr.h"             // stack_alloc（每线程内核栈）
@@ -1289,6 +1290,18 @@ int usys_path_base(process* p, uint64_t path_uva, const char* tag,
     return 0;
 }
 
+/* 用户路径首字节探测：newfstatat / statfs 的「空 path」分支只看这一个字节
+ * （AT_EMPTY_PATH / -ENOENT），不必把整串拷进来。返回 0 时 *empty 已填；
+ * <0 = -EFAULT（坏指针/坏页，与 copy_cstr_from_user 同口径）。 */
+int usys_path_is_empty(process* p, uint64_t path_uva, bool* empty)
+{
+    char c = 0;
+    KURD_t k = user_mem::read_span(p, path_uva, &c, 1);
+    if (error_kurd(k)) return -EFAULT_V;
+    *empty = (c == '\0');
+    return 0;
+}
+
 /* ── 双路径基座（J3：rename / link / symlink）─────────────────────────
  *
  * 两个用户串各自拷进内核、各自按需取 cwd 快照。`old_is_path` / `new_is_path`
@@ -1849,6 +1862,240 @@ int64_t do_fstat(process* p, x64_standard_context_v2* frame)
     return 0;
 }
 
+/* ── statfs(137)：rdi=路径 VA, rsi=用户 sparrow_statfs*（120 B）──
+ * 空路径按 Linux → -ENOENT（**不**沿用 vfs_statfs 的「空串=view 根」特例：
+ * syscall 层的空 path 是用户错误，不是「查根」）。非空走 usys_path_base
+ * （绝对/相对 + cwd 快照 + view 守卫），vfs_statfs 填内核结构后一次拷出。 */
+int64_t do_statfs(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+    const uint64_t buf_uva  = frame->rsi;
+
+    bool empty = false;
+    const int eck = usys_path_is_empty(p, path_uva, &empty);
+    if (eck < 0) {
+        pr_warn("[usys] statfs: bad path ptr 0x%llx -> EFAULT\n",
+                (unsigned long long)path_uva);
+        return eck;
+    }
+    if (empty) {
+        pr_warn("[usys] statfs: empty path -> ENOENT\n");
+        return -ENOENT_V;
+    }
+
+    char path[USYS_PATH_MAX];
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "statfs", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
+
+    sparrow_statfs st;
+    const int sret = vfs_statfs(p->view, base, path, &st);
+    if (have_snap) path_put(cwd_snap);
+    if (sret < 0) {
+        pr_warn("[usys] statfs: vfs_statfs(%s) failed (%d)\n", path, sret);
+        return sret;
+    }
+
+    KURD_t k = user_mem::write_span(p, buf_uva, &st, sizeof st);
+    if (error_kurd(k)) {
+        pr_warn("[usys] statfs: bad user buf 0x%llx -> EFAULT\n",
+                (unsigned long long)buf_uva);
+        return -EFAULT_V;
+    }
+    return 0;
+}
+
+/* ── newfstatat(262)：rdi=dirfd, rsi=path, rdx=用户 sparrow_stat*, rcx=flags ──
+ *
+ * flags 白名单（§0 D-f）= AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW；
+ * 白名单外（如 AT_REMOVEDIR）→ -EINVAL + 一条 warn（§8 R8：不静默吞）。
+ *
+ * path 空：不带 AT_EMPTY_PATH → -ENOENT；带则
+ *   · dirfd == AT_FDCWD → cwd 快照（cwd_lock 内只 path_get）→ vfs_stat 空路径；
+ *   · dirfd 是有效 fd   → vfs_fstat（与 do_fstat 同一条路）；越界/缺失 → -EBADF。
+ * path 非空：dirfd 只认 AT_FDCWD（真 dirfd 语义 0.2 未做，与 openat 同口径）；
+ *   其余 → -EINVAL + warn。路径/base 由 usys_path_base 负责。
+ * 所有出口一次 write_span；坏用户缓冲 → -EFAULT。 */
+int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
+{
+    const int64_t  dirfd    = (int64_t)frame->rdi;
+    const uint64_t path_uva = frame->rsi;
+    const uint64_t buf_uva  = frame->rdx;
+    const uint32_t flags    = (uint32_t)frame->rcx;
+
+    constexpr uint32_t kFlagsAllowed =
+        AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW;
+    if (flags & ~kFlagsAllowed) {
+        pr_warn("[usys] newfstatat: unsupported flags=0x%x -> EINVAL\n",
+                (unsigned)flags);
+        return -EINVAL_V;
+    }
+
+    bool empty = false;
+    const int eck = usys_path_is_empty(p, path_uva, &empty);
+    if (eck < 0) {
+        pr_warn("[usys] newfstatat: bad path ptr 0x%llx -> EFAULT\n",
+                (unsigned long long)path_uva);
+        return eck;
+    }
+
+    sparrow_stat st;
+    int ret = 0;
+
+    if (empty) {
+        if ((flags & AT_EMPTY_PATH) == 0) {
+            pr_warn("[usys] newfstatat: empty path without AT_EMPTY_PATH -> ENOENT\n");
+            return -ENOENT_V;
+        }
+
+        if (dirfd == AT_FDCWD) {
+            /* 空 path 在 usys_path_base 里按相对路径处理：view 守卫 + cwd
+             * 快照（无 cwd → -ENOENT），正是 D-f 的 cwd 分支。 */
+            char path[USYS_PATH_MAX];
+            path_t snap{};
+            const path_t* base = nullptr;
+            bool have_snap = false;
+            const int ck = usys_path_base(p, path_uva, "newfstatat", path,
+                                          sizeof path, &snap, &base, &have_snap,
+                                          usys_view_gate::after_copy, true);
+            if (ck < 0) return ck;
+            ret = vfs_stat(p->view, base, "", flags, &st);
+            if (have_snap) path_put(snap);
+        } else {
+            if (!vfs_fd_arg_ok((uint64_t)dirfd)) {
+                pr_warn("[usys] newfstatat: bad dirfd=%lld -> EBADF\n",
+                        (long long)dirfd);
+                return -EBADF_V;
+            }
+            file_t* f = nullptr;
+            const int gret = vfs_fd_get(p, (int)dirfd, &f);
+            if (gret < 0) return gret;
+            ret = vfs_fstat(f, &st);
+            vfs_file_put(f);
+        }
+    } else {
+        if (dirfd != AT_FDCWD) {
+            pr_warn("[usys] newfstatat: dirfd=%lld (only AT_FDCWD) -> EINVAL\n",
+                    (long long)dirfd);
+            return -EINVAL_V;
+        }
+
+        char path[USYS_PATH_MAX];
+        path_t snap{};
+        const path_t* base = nullptr;
+        bool have_snap = false;
+        const int ck = usys_path_base(p, path_uva, "newfstatat", path,
+                                      sizeof path, &snap, &base, &have_snap,
+                                      usys_view_gate::after_copy, true);
+        if (ck < 0) return ck;
+        ret = vfs_stat(p->view, base, path, flags, &st);
+        if (have_snap) path_put(snap);
+    }
+
+    if (ret < 0) {
+        pr_warn("[usys] newfstatat: stat failed (%d)\n", ret);
+        return ret;
+    }
+
+    KURD_t k = user_mem::write_span(p, buf_uva, &st, sizeof st);
+    if (error_kurd(k)) {
+        pr_warn("[usys] newfstatat: bad user buf 0x%llx -> EFAULT\n",
+                (unsigned long long)buf_uva);
+        return -EFAULT_V;
+    }
+    return 0;
+}
+
+/* ── getdents64(217)：rdi=fd, rsi=用户 buf, rdx=count ──
+ *
+ * count < 一条 linux_dirent64 的头（19 B = offsetof(d_name)）→ -EINVAL，
+ * **先于任何用户指针访问**。之后 1 KiB staging 循环 vfs_getdents：
+ *   · n < 0：已交付字节 >0 → short 返回；否则返回该 -errno；
+ *   · n == 0：EOF；
+ *   · write_span 失败：已交付 >0 → 返回已拷字节，否则 -EFAULT；
+ *   · n < want：后端缓冲放不下下一条 → 结束；下一调用靠 f_pos cookie 续读。
+ * f_pos 由 vfs_getdents 推进（本层不自己改）。 */
+int64_t do_getdents64(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd    = frame->rdi;
+    const uint64_t uva   = frame->rsi;
+    const uint64_t count = frame->rdx;
+
+    constexpr uint64_t kDirentHdr =
+        __builtin_offsetof(sparrow_linux_dirent64, d_name);   /* 19 */
+    if (count < kDirentHdr) {
+        pr_warn("[usys] getdents64: count=%llu < dirent header (%llu) -> EINVAL\n",
+                (unsigned long long)count, (unsigned long long)kDirentHdr);
+        return -EINVAL_V;
+    }
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] getdents64: bad fd=%llu (not in fd table) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    int64_t total = 0;
+    uint8_t kbuf[USYS_VFS_CHUNK];
+    while ((uint64_t)total < count) {
+        uint64_t want = count - (uint64_t)total;
+        if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
+
+        const int n = vfs_getdents(f, kbuf, (uint32_t)want);
+        if (n < 0) {
+            if (total > 0) break;         /* short：已交付的条目优先 */
+            total = n;
+            break;
+        }
+        if (n == 0) break;                /* EOF */
+
+        KURD_t k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
+                                        (uint64_t)n);
+        if (error_kurd(k)) {
+            if (total > 0) break;         /* 已拷出的条目保留 */
+            pr_warn("[usys] getdents64: bad user buf 0x%llx len=%d -> EFAULT\n",
+                    (unsigned long long)(uva + (uint64_t)total), n);
+            total = -EFAULT_V;
+            break;
+        }
+
+        total += n;
+        /* 后端在 want 内放不下下一条：本次到此为止，cookie 已由 vfs_getdents
+         * 推到最后一条交付项，下一次调用从那里续读。 */
+        if ((uint64_t)n < want) break;
+    }
+
+    vfs_file_put(f);
+    return total;
+}
+
+/* ── fsync(74)：rdi=fd ──
+ * tmpfs 没有 f_op->fsync → vfs_fsync 恒 0；有后端时透传返回值。 */
+int64_t do_fsync(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd = frame->rdi;
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] fsync: bad fd=%llu (not in fd table) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    const int ret = vfs_fsync(f);
+    vfs_file_put(f);
+    return ret;
+}
+
 /* ════════════════════════════════════════════════════════════════════════
  * write — nr=1 / class=1（0.2.0.x D-3：全 fd 走 VFS）
  *
@@ -2124,6 +2371,14 @@ int64_t shadow_h_symlink(task*, process* p, x64_standard_context_v2* uf)
 { return do_symlink(p, uf); }
 int64_t shadow_h_readlink(task*, process* p, x64_standard_context_v2* uf)
 { return do_readlink(p, uf); }
+int64_t shadow_h_statfs(task*, process* p, x64_standard_context_v2* uf)
+{ return do_statfs(p, uf); }
+int64_t shadow_h_getdents64(task*, process* p, x64_standard_context_v2* uf)
+{ return do_getdents64(p, uf); }
+int64_t shadow_h_newfstatat(task*, process* p, x64_standard_context_v2* uf)
+{ return do_newfstatat(p, uf); }
+int64_t shadow_h_fsync(task*, process* p, x64_standard_context_v2* uf)
+{ return do_fsync(p, uf); }
 
 struct shadow_entry {
     uint64_t         nr;
@@ -2147,6 +2402,10 @@ const shadow_entry SHADOW_TABLE[] = {
     { SPARROW_NR_LINK,       shadow_h_link       },
     { SPARROW_NR_SYMLINK,    shadow_h_symlink    },
     { SPARROW_NR_READLINK,   shadow_h_readlink   },
+    { SPARROW_NR_STATFS,     shadow_h_statfs     },
+    { SPARROW_NR_GETDENTS64, shadow_h_getdents64 },
+    { SPARROW_NR_NEWFSTATAT, shadow_h_newfstatat },
+    { SPARROW_NR_FSYNC,      shadow_h_fsync      },
 };
 
 const shadow_entry* shadow_find(uint64_t nr)
