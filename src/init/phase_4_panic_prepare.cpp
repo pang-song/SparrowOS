@@ -60,6 +60,10 @@ inline uint64_t max_phyaddr_bits()
 bool panic_va_ok(vaddr_t va) { return va >= PANIC_IMG_BASE; }
 
 // ── D. 装载 /panic.elf：PT_LOAD → physical pages + P4 map ───────────────
+// 原位借读（raw borrow）：/panic.elf 不整文件拷贝，只在函数内用局部指针
+// 扫 ELF/段表/节头，逐 PT_LOAD 拷进 panic_property 物理页并清零余量；
+// 返回时只交出标量 entry/stack_top/image_end，不保留任何指向 initramfs 的
+// 指针，原始镜像释放后不受影响。
 loc_code_t load_panic_image(mmu_partition* p4, const ctx_early_mem* em,
                             vaddr_t* entry_out, vaddr_t* stack_top_out,
                             vaddr_t* image_end_out)
@@ -1028,6 +1032,20 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     } else {
         init_printk("panic_prepare: boot.cfg unset "
                     "(init Phase 2.5 did not unpack)");
+    }
+    // 单一权威自检：bbs 只承接 Phase 2.5 的 g_init_boot_cfg_pa/size，不得出现
+    // 第二份来源。未来若改动引入分叉，清空交接字段并告警（不 halt：boot_cfg 可选）。
+    if ((bbs->boot_cfg_pa != 0 || bbs->boot_cfg_size != 0) &&
+        (bbs->boot_cfg_pa != g_init_boot_cfg_pa ||
+         bbs->boot_cfg_size != g_init_boot_cfg_size)) {
+        init_printk("panic_prepare: WARN boot.cfg bbs mismatch "
+                    "(bbs pa=0x%lx size=%lu vs init pa=0x%lx size=%lu) — unset",
+                    (unsigned long)bbs->boot_cfg_pa,
+                    (unsigned long)bbs->boot_cfg_size,
+                    (unsigned long)g_init_boot_cfg_pa,
+                    (unsigned long)g_init_boot_cfg_size);
+        bbs->boot_cfg_pa   = 0;
+        bbs->boot_cfg_size = 0;
     }
 
     // bbs 页本身不再单独 map：它是 freeSystemRam 的一页，已在 C2 的窗里。

@@ -109,6 +109,8 @@ const char* rh_variant_name(uint8_t v)
     }
 }
 
+// 原位借读（raw borrow）：只把解析结果写进 g_rh_cfg POD，行指针 p/end 随函数
+// 结束失效；不留下指向 initramfs 窗口的指针，也不做整文件副本。
 uint32_t rh_cfg_load(const initramfs_header* ramfs_va)
 {
     g_rh_cfg = make_default();
