@@ -292,11 +292,9 @@ VFS 预期睡眠锁序（外 → 内）：
 | `inode::i_lock` | spinlock | `i_size / i_nlink / i_flags / 时间戳` | VFS | 内层：`d_lock > i_lock`；锁内不拷用户 | 同上（2026-12-13） |
 | `file::f_lock` | spinlock | `f_pos` | VFS | **叶锁，不嵌套**：快照/更新完即放，再进 `host.lock` 等页操作（§3.3） | 同上（2026-12-13） |
 | `process::cwd_lock` | spinlock | `process.cwd`（mnt+dentry 引用）替换；线程组共享 | VFS / scheduler（per-process） | 见 §3.2 VFS 行；**锁内只做 `old = cwd; cwd = new;` 的结构体换出**；walk / `path_get` / `path_put` 必须在锁外（先快照再解析） | **0.2.0.x D-1 落地 2026-12-14** |
-| `process::fd_lock` | `kmutex`（可睡眠） | `process.fds`（fd≥3 → file_t* 红黑树）的分配/查找/摘除；节点存 file_t*，可共享同一 file_t | VFS / scheduler（per-process） | **叶睡眠锁**：不与 `s_vfs_lock` / `i_rwsem` 或任何自旋锁嵌套；锁内允许 rb 节点分配（§3.4.1 受控例外）；**持锁只做树操作 + `vfs_file_get`，I/O 与 `vfs_file_put` 必须出锁** | **0.2.0.1 新增（M3-1）2026-12-13** |
+| `process::fd_lock` | `kmutex`（可睡眠） | `process.fds`（fd 0..255 → file_t* 红黑树，0/1/2 也是普通表项）的分配/查找/摘除；节点存 file_t*，可共享同一 file_t | VFS / scheduler（per-process） | **叶睡眠锁**：不与 `s_vfs_lock` / `i_rwsem` 或任何自旋锁嵌套；锁内允许 rb 节点分配（§3.4.1 受控例外）；**持锁只做树操作 + `vfs_file_get`，I/O 与 `vfs_file_put` 必须出锁** | **0.2.0.1 新增（M3-1）2026-12-13**；**2026-12-14 D-3 起 fd 空间 [0,256)，无 0/1/2 特例** |
 | `handle_table::bucket_lock` | spinlock | handle → `file_t` 桶链（handle 永不复用） | VFS 全局 | 见 §3.2 VFS 行；持锁只做链操作，`file_t` 释放出锁 | 同上（2026-12-13） |
 | `tmpfs_sb_info` 计数 | 原子（实现前定；先按原子登记，候选备选 `sb->s_lock`） | `nr_inodes / nr_pages` 计费与 ENOSPC 判据 | tmpfs 后端 | **不参与嵌套**；单写者类的加减用原子，不套任何锁 | 同上（2026-12-13） |
-| `out_ring::lock`（每进程 stdout/stderr 各一把，共 2 条独立环） | spinlock | 环内 `descs[]` / `head,tail` / 槽数据 / `space_gen` / `stat_*`；`out_ring_write` 的「拷数据 + 发布 desc + 推进 head」原子性；write 的「取槽 → 读用户页 → 提交」与 drain 的「拷贝 desc → `tail++` → `space_gen++`」 | scheduler（每进程，`process::out[2]`） | **叶锁**；锁内只 `memcpy` + 读时钟，不分配、不 I/O、不睡眠；**绝不与 `out_ring::waiters.lock` 嵌套**——写者必须先释放本锁再 `block_if_equal`，消费者必须先释放本锁再 pop waiters | **新增 2026-12-09（0.1 输出环）**；2026-12-10（M3.2）起保护对象补 `space_gen` 消费者自增，环满不再返回 0 而是走 `waiters` 阻塞 |
-| `out_ring::waiters.lock`（每进程 stdout/stderr 各一把） | spinlock | `task_wait_queue::inner`（环满阻塞的写者）；「读 `space_gen` → set_blocked → 入队」在 `block_if_equal` 内同一临界区 | scheduler（每进程，`process::out[2]`） | 叶等待队列锁；写者侧 `waiters.lock > task_lock`（`block_if_equal` 内部）；消费者侧只在**释放 `out_ring::lock` 之后**单独取本锁，锁内 `bq_pop_all`、出锁 `bq_flush_pending`；**消费者不嵌套 `out_ring::lock`** | **新增 2026-12-10（M3.2 环满阻塞）**；唤醒侧 `uexec::drain_ring` |
 | `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
 | `textConsole` 锁（实例 + `runtime_service_create_lock`） | trylock | GOP 控制台 / 创建 | console | 待补 | 待登记 |
 | `PortDriver::lock` | trylock | 串口寄存器访问 | driver | 待补 | 待登记 |
@@ -311,6 +309,11 @@ VFS 预期睡眠锁序（外 → 内）：
 > `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` §6.2 为权威；落代码的那一跳
 > 必须按 §六 流程复核（尤其睡眠锁 → 自旋锁的每条边），并在同一 commit 内更新状态列。
 > `inode->host.lock` 不另立条目——它就是上面 UMMU 的 `content_host_t::lock`。
+>
+> **2026-12-14（0.2.0.x D-5）下线两行**：`out_ring::lock` 与 `out_ring::waiters.lock`
+> 随 `out_ring` / `process::out[2]` 整体删除而消失，不再登记——用户输出改走
+> `/stdout.txt`、`/stderr.txt`（fd 1/2 是普通表项，D-3/D15），没有环锁可排。
+> 同批把 `process::fd_lock` 的保护对象从「fd≥3」改为「fd 0..255」。
 
 **memory 子系统自旋锁总序（2026-12-07 登记）**：
 
