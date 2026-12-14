@@ -18,7 +18,19 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "boot/panic_v2.h"
+#include "panic.h"                 // GlobalKernelStatus（early-boot 单线程判据）
 #include "util/lock.h"
+
+// 0.2.1 B3：kernel_start 在调度器起来之前（GlobalKernelStatus < SCHEDUL_READY，
+// 单 BSP、AP 未启动、IF=0）需要把 initramfs 溶解进 kshell_view 的 tmpfs 根，
+// 调用 VFS 语义层（s_vfs_lock / i_rwsem 均为 krwlock）。该窗口不存在并发与
+// 等待对象，krwlock 的 lock/unlock 退化为无状态 no-op 即等价于“无竞争获取”；
+// 进入 SCHEDUL_READY 后恢复完整 FIFO 睡眠语义（含 IF=0 断言）。
+// 仅 krwlock 需要此 boot 窗口例外；kmutex / ksemaphore 仍严格要求线程态。
+static inline bool early_boot_single_threaded()
+{
+    return GlobalKernelStatus < kernel_state::SCHEDUL_READY;
+}
 
 static inline task* current_task_or_panic(const char* where)
 {
@@ -105,6 +117,7 @@ uint32_t kmutex::waiter_count()
 // ── krwlock ────────────────────────────────────────────────────────────
 void krwlock::lock_shared()
 {
+    if (early_boot_single_threaded()) return;
     require_thread_context("krwlock::lock_shared");
 
     for (;;) {
@@ -128,6 +141,7 @@ void krwlock::lock_shared()
 
 void krwlock::unlock_shared()
 {
+    if (early_boot_single_threaded()) return;
     blocked_tasks_clamps_t c;
     {
         spinlock_interrupt_about_guard g(q.lock);
@@ -143,6 +157,7 @@ void krwlock::unlock_shared()
 
 void krwlock::lock()
 {
+    if (early_boot_single_threaded()) return;
     require_thread_context("krwlock::lock");
     task* self = current_task_or_panic("krwlock::lock");
 
@@ -172,6 +187,7 @@ void krwlock::lock()
 
 void krwlock::unlock()
 {
+    if (early_boot_single_threaded()) return;
     task* self = current_task_or_panic("krwlock::unlock");
     blocked_tasks_clamps_t c;
     {

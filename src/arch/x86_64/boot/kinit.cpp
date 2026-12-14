@@ -35,7 +35,8 @@
 #include "ktime.h"   // tsc_fs_per_cycle / fs_per_ns（AP 唤醒时延观测：TSC→ns 换算）
 #include "log/printk.h"
 #include "ummu/ummu.h"            // ummu_tree_registry_init（存活链提前分桶）
-#include "vfs/kshell_view.h"      // vfs_kshell_view_root_init（0.2.1 B2：VFS 根前移）
+#include "vfs/kshell_view.h"      // vfs_kshell_view_root_init/stdio_init（0.2.1 B2）
+#include "vfs/initramfs_dissolve.h"  // initramfs_dissolve（0.2.1 B3：v2 镜像→tmpfs 根）
 
 
 #undef __stack_chk_fail
@@ -300,10 +301,12 @@ extern "C" void kernel_start()
     //   位置：panic.mvp=1 冒烟之后（冒烟路径不变）、AP bring-up 之前。
     //   此时 init 资产视图（initramfs movable）、FPA、kpool/kemalloc 均已就绪，
     //   且仍是单 BSP、无调度器；vfs_view_create 的 dcache/inode_hash 双桶在此
-    //   分配。B3 的 initramfs 溶解将紧接在这里调用（写进同一棵 tmpfs 根），
-    //   溶解完成后再由 vfs_kshell_view_stdio_init 建标准文件；在此之前
-    //   stdio_ready=false（uexec 据此跳过 dump）。
-    //   fail-closed：根建不出来就不能带着空根进入 kshell，直接 boot fatal。
+    //   分配。B3 的 initramfs 溶解紧接在这里调用（写进同一棵 tmpfs 根），
+    //   溶解完成后再由 vfs_kshell_view_stdio_init 建标准文件，避免与镜像内
+    //   同名文件冲突；在此之前 stdio_ready=false（uexec 据此跳过 dump）。
+    //   fail-closed：根建不出来或溶解失败都不能带着空根/半棵树进入 kshell，
+    //   直接 boot fatal；stdio 建失败保持 B2 语义（只置 stdio_ready=false，
+    //   不阻止 kshell 启动）。
     {
         const int vfs_rc = vfs_kshell_view_root_init();
         if (vfs_rc != 0) {
@@ -311,8 +314,27 @@ extern "C" void kernel_start()
                         vfs_rc);
             init_fatal::halt(SRC_LOC());
         }
-        /* B3（下一步）：在此处调用 initramfs 溶解器，再调用
-         * vfs_kshell_view_stdio_init()。 */
+
+        /* B3：v2 initramfs 溶解进 tmpfs 根（硬编码跳过 /boot.cfg.blob 与
+         * /ksym_kernel.ksym；校验/预算/建树全在溶解器内，失败已打印原因）。 */
+        vfs_view_t* kshell_view = vfs_kshell_view_borrow();
+        if (kshell_view == nullptr) {
+            init_printk("[FATAL] vfs kshell_view borrow null after root_init");
+            init_fatal::halt(SRC_LOC());
+        }
+        const int dissolve_rc = initramfs_dissolve(kshell_view);
+        if (dissolve_rc != 0) {
+            init_printk("[FATAL] initramfs dissolve failed rc=%d", dissolve_rc);
+            init_fatal::halt(SRC_LOC());
+        }
+
+        /* 溶解之后再建 /stdin.txt /stdout.txt /stderr.txt（幂等；同名镜像
+         * 文件已存在时只打开不截断）。失败保持既有语义：不 fatal。 */
+        const int stdio_rc = vfs_kshell_view_stdio_init();
+        if (stdio_rc != 0) {
+            init_printk("[WARN] vfs kshell_view stdio_init failed rc=%d "
+                        "(stdio_ready=false)", stdio_rc);
+        }
     }
 
     // ── AP 低半 IDT 必须在 APs_bringup 之前补好 ──

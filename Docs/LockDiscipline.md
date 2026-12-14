@@ -187,6 +187,12 @@ RavenFS 锁的**实现**按世界链接期注入（`src/include/init/ravenfs/rfs
 - `try_lock` 是**非阻塞探针**：忙则 false、不排队、不保证 FIFO；只用于「忙则换片」这类策略。
 - IRQ / IPI / fault handler 内只能 `ksemaphore::post` 这类不睡眠的唤醒侧；
   `lock` / `wait` / `lock_shared` 一律线程态（`sleep_sync.cpp` 有 `local_irq_enabled` 断言）。
+  **例外（2026-12-14，0.2.1 B3）**：`GlobalKernelStatus < SCHEDUL_READY` 的
+  调度器启动前窗口（单 BSP、AP 未启、IF=0）`krwlock` 的 lock/unlock/
+  lock_shared/unlock_shared 退化为无状态 no-op（无并发、无等待对象；供
+  `kernel_start` 的 initramfs 溶解调用 VFS 语义层 `s_vfs_lock` / `i_rwsem`）；
+  进入 `SCHEDUL_READY` 后恢复完整 FIFO 睡眠语义与断言。`kmutex` /
+  `ksemaphore` 不享此例外，仍严格要求线程态。
 - 睡眠锁不支持递归、不支持读锁升级写锁、无优先级继承（`owner` 字段留给以后）。
 
 **VFS（0.2.0 设计登记，代码未落地 — 待接线，先登记预期序）：**
@@ -289,7 +295,7 @@ VFS 预期睡眠锁序（外 → 内）：
 | `dcache::lock` | spinlock | 全局 dcache 桶链 + LRU + `nr_entries`（全局单表，不随 sb） | VFS 全局 | 自旋层级（见 §3.2 VFS 行）；`i_rwsem > dcache->lock`；**持锁不分配**（miss 先出锁分配候选再 double-check） | 同上（2026-12-13） |
 | `inode_hash::lock` | spinlock | 全局 inode 身份桶链（键 `(i_sb, i_ino)`，全局单表） | VFS 全局 | 同上（`dcache::lock` 同级，两者不嵌套） | 同上（2026-12-13） |
 | `dentry::d_lock` | spinlock | `d_count / d_mount_count / d_flags / d_inode` | VFS | 内层：`dcache::lock > d_lock`；**禁止 `d_lock → dcache->lock`**（§3.3） | 同上（2026-12-13） |
-| `inode::i_lock` | spinlock | `i_size / i_nlink / i_flags / 时间戳` | VFS | 内层：`d_lock > i_lock`；锁内不拷用户 | 同上（2026-12-13） |
+| `inode::i_lock` | spinlock | `i_size / i_nlink / i_flags / 时间戳 / i_uid / i_gid` | VFS | 内层：`d_lock > i_lock`；锁内不拷用户 | 同上（2026-12-13）；**2026-12-14 保护对象扩入 `i_uid / i_gid`（B3 溶解器经 `vfs_set_owner` 写 image uid/gid）** |
 | `file::f_lock` | spinlock | `f_pos` | VFS | **叶锁，不嵌套**：快照/更新完即放，再进 `host.lock` 等页操作（§3.3） | 同上（2026-12-13） |
 | `process::cwd_lock` | spinlock | `process.cwd`（mnt+dentry 引用）替换；线程组共享 | VFS / scheduler（per-process） | 见 §3.2 VFS 行；**锁内只做 `old = cwd; cwd = new;` 的结构体换出**；walk / `path_get` / `path_put` 必须在锁外（先快照再解析） | **0.2.0.x D-1 落地 2026-12-14** |
 | `process::fd_lock` | `kmutex`（可睡眠） | `process.fds`（fd → `file_t*` 红黑树，0/1/2 也是普通表项；**每进程 fd 数暂定无限**，只剩 int 的 2^31 物理边界）的分配/查找/摘除；节点存 file_t*，可共享同一 file_t | VFS / scheduler（per-process） | **叶睡眠锁**：不与 `s_vfs_lock` / `i_rwsem` 或任何自旋锁嵌套；锁内允许 rb 节点分配（§3.4.1 受控例外）；**持锁只做树操作 + `vfs_file_get`，I/O 与 `vfs_file_put` 必须出锁** | **0.2.0.1 新增（M3-1）2026-12-13**；**2026-12-14 D-3 起无 0/1/2 特例**；**2026-12-14（0.2.0.2）取消 256 槽上限** |

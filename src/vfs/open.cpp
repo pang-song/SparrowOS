@@ -662,6 +662,37 @@ int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
     return 0;
 }
 
+/* ═══════════════════════════ set_owner（0.2.1 B3）═══════════════════════ */
+
+int vfs_set_owner(vfs_view_t* view, const path_t* base, const char* path,
+                  uint32_t uid, uint32_t gid)
+{
+    if (!view || !path) return vfs_err(EINVAL_V);
+
+    superblock_t* sb = open_target_sb(view, base, path);
+    if (!sb) return vfs_err(ENOENT_V);
+
+    krwlock_unique_guard g(sb->s_vfs_lock);
+
+    path_t p{};
+    const int ret = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW, &p);
+    if (ret != 0) return ret;
+
+    inode_t* ino = (p.dentry != nullptr) ? p.dentry->d_inode : nullptr;
+    if (!ino) {
+        path_put(p);
+        return vfs_err(ENOENT_V);
+    }
+
+    {
+        spinlock_interrupt_about_guard ig(ino->i_lock);
+        ino->i_uid = uid;
+        ino->i_gid = gid;
+    }
+    path_put(p);
+    return 0;
+}
+
 /* ═══════════════════════════════ truncate ═══════════════════════════════ */
 
 namespace {

@@ -94,6 +94,15 @@ int vfs_fstat(file_t* f, sparrow_stat* out);
 int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
              uint32_t flags, sparrow_stat* out);
 
+/* ── 按路径设置属主（0.2.1 B3 溶解器最小钩子）──
+ * 路径解析**不跟随最终符号链接**（与 unlink 同名语义）；目标必须存在。
+ * 在 `s_vfs_lock(write)` 下 walk，取 inode，`i_lock` 内写 i_uid/i_gid；
+ * 不新增锁、不改变锁序。成功 0，失败 -errno。供 initramfs 溶解器在
+ * vfs_mkdir / vfs_open 之后落 image inode 的非零 uid/gid（当前配置恒 0，
+ * 但接口保持完整正确）。 */
+int vfs_set_owner(vfs_view_t* view, const path_t* base, const char* path,
+                  uint32_t uid, uint32_t gid);
+
 /* ── 按路径截断（M2-5）──
  * 内部 `vfs_path_walk` 跟随最终对象 → REG 校验 → `i_rwsem`(write) → `i_op->truncate`。
  * 目录 → -EISDIR；非 REG（且非目录）→ -EINVAL；后端无 truncate → -EOPNOTSUPP。

@@ -1,0 +1,60 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * vfs/initramfs_dissolve.h — VFS 0.2.1 B3：initramfs v2 → tmpfs 根溶解器
+ *
+ * 契约来源：Docs/SparrowOS_user_call/vfs_0.2.1_dissolve_prepare.md §5 B3 /
+ *           §6.4 / §7 / §8；镜像格式 Docs/fs/initramfs_format/format_v2_draft.md。
+ *
+ * 溶解语义：
+ *   · 读 `initramfs movable` 资产（base_ppn / 真实 file_size），经唯一一次
+ *     PHYACC_VA(base_ppn << 12) 得镜像 VA；
+ *   · 必须重新调用 initramfs_validate(..., &fmt, &view)，仅接受 V2；
+ *   · 先做预算预检（inode 数 + 4K 数据页），不足不建任何节点；
+ *   · 从 inode 0 遍历整棵树，按镜像 uid/gid/mode 在 view 的 tmpfs 根上
+ *     建目录 / 普通文件并写入数据；空文件也建为空文件；
+ *   · 硬编码不溶解名单恰为两项（见 kInitramfsNoDissolvePaths）：精确路径
+ *     比较，命中者不建入 tmpfs、不占预算；其余路径（含 /kernel.elf、
+ *     /panic.elf、/raw_hampper_reasearch.cfg）全部溶解。
+ *
+ * 调用时机：kernel_start 中 vfs_kshell_view_root_init() 之后、
+ * vfs_kshell_view_stdio_init() 之前（BSP 单线程）。
+ *
+ * 返回 0 成功；负 -errno 失败（失败路径会打印具体原因，调用方 fail-closed
+ * 直接 init_fatal::halt，不带着半棵树进入 kshell）。
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include <stdint.h>
+
+struct vfs_view_t;
+
+/* §6.4 不溶解名单：集中定义，禁止在实现里散落字符串魔法值。
+ * 仅两项，精确路径比较（v2 树无 "." / ".."，路径由根遍历拼出）。 */
+inline constexpr const char* kInitramfsNoDissolvePaths[] = {
+    "/boot.cfg.blob",
+    "/ksym_kernel.ksym",
+};
+inline constexpr uint32_t kInitramfsNoDissolvePathCount =
+    sizeof(kInitramfsNoDissolvePaths) / sizeof(kInitramfsNoDissolvePaths[0]);
+
+/* 精确路径比较（不用 libc strcmp；空指针返回 false）。 */
+inline bool initramfs_path_is_no_dissolve(const char* path)
+{
+    if (path == nullptr) return false;
+    for (uint32_t i = 0; i < kInitramfsNoDissolvePathCount; ++i) {
+        const char* a = path;
+        const char* b = kInitramfsNoDissolvePaths[i];
+        while (*a != '\0' && *a == *b) {
+            ++a;
+            ++b;
+        }
+        if (*a == '\0' && *b == '\0') return true;
+    }
+    return false;
+}
+
+/* 把 initramfs movable 资产中的 v2 镜像溶解进 view 的 tmpfs 根。
+ * view 由 vfs_kshell_view_borrow() 提供；root 必须已挂好且 limits 可读。
+ * 成功 0（打印 `[vfs] initramfs dissolved: files=... dirs=... skipped=...
+ * bytes=...`）；失败返回负 -errno 并打印原因。 */
+int initramfs_dissolve(vfs_view_t* view);

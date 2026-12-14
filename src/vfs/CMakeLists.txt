@@ -19,6 +19,7 @@ set(Vfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/readdir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/fd_table.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kshell_view.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/initramfs_dissolve.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/tmpfs_test.cpp
 )
 

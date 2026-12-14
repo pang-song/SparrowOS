@@ -46,8 +46,9 @@ struct inode_t {
     const file_ops*       i_fop;       /* [实验] 默认打开文件的操作表 */
 
     uint32_t              i_mode;      /* [冻] S_IFMT | 权限位（Linux 编码） */
-    uint32_t              i_uid;       /* [软] 0.2.0 恒 0（无凭据） */
-    uint32_t              i_gid;       /* [软] 0.2.0 恒 0 */
+    uint32_t              i_uid;       /* [软] 默认 0；0.2.1 B3 起溶解器可经
+                                        *      vfs_set_owner 落 image uid（i_lock 护） */
+    uint32_t              i_gid;       /* [软] 默认 0；同上（i_lock 护） */
     uint32_t              i_nlink;     /* [冻] REG/LNK=名字数；DIR=2+直属子目录数 */
     uint32_t              i_flags;     /* [软] I_NEW / I_ORPHAN / I_FREEING */
     uint32_t              i_rdev;      /* [软] CHR/BLK 设备号；其余 0 */
