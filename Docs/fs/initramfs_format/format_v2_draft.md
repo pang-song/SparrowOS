@@ -76,35 +76,55 @@ base + 0x80        ├───────────────────�
                    └──────────────────────────────────────────┘
 ```
 
-### 3.1 偏移基准（四套，别混）
+### 3.1 统一偏移坐标系
 
-| 偏移字段 | 基准 |
+**镜像内所有 `_off` 字段一律是相对镜像 base 的字节偏移。**
+
+| 字段类别 | 含义 |
 |---|---|
-| `*_table_off` / `name_seg_off` / `data_seg_off` | 镜像 base |
-| `dentry_entry.name_off` | **name 段 base**（`base + name_seg_off`） |
-| `inode_entry.data_off` | **data 段 base**（`base + data_seg_off`） |
+| header 的 `*_table_off` / `name_seg_off` / `data_seg_off` | 相对镜像 base |
+| `dentry_entry.name_off` | 相对镜像 base（不是相对 name 段） |
+| `inode_entry.data_off` | 相对镜像 base（不是相对 data 段） |
 | `inode_entry.child_first` / `dentry_entry.inode_index` | 对应表的**元素下标**，不是字节偏移 |
+
+读取端访问名字/数据时统一写成：
+
+```cpp
+const char*    name = (const char*)(img + dentry.name_off);
+const uint8_t* data = img + inode.data_off;
+```
+
+不再保留「name 段 base」「data 段 base」作为第二套偏移基准；段起点
+`name_seg_off` / `data_seg_off` 只用于**范围校验**。
 
 ### 3.2 规范布局顺序与对齐
 
 写入端按以下顺序产出：
 
 ```
-header_off  = 0
-inode_off   = sizeof(initramfs_header_v1) = 128
-inode_size  = inode_count * sizeof(initramfs_inode_v1)          // 48 B/项
-dentry_off  = align_up(inode_off + inode_size, 8)
-dentry_size = dentry_count * sizeof(initramfs_dentry_v1)        // 16 B/项
-name_off    = align_up(dentry_off + dentry_size, 8)
-name_size   = Σ(name_len + 1)
-data_off    = align_up(name_off + name_size, 8)
-data_size   = Σ(file_size)
-image_size  = data_off + data_size
+header_off      = 0
+inode_table_off = sizeof(initramfs_header_v1) = 128
+inode_table_size= inode_count * sizeof(initramfs_inode_v1)      // 48 B/项
+dentry_table_off= align_up(inode_table_off + inode_table_size, 8)
+dentry_table_size= dentry_count * sizeof(initramfs_dentry_v1)   // 16 B/项
+name_seg_off    = align_up(dentry_table_off + dentry_table_size, 8)
+name_seg_size   = Σ(name_len + 1)
+data_seg_off    = align_up(name_seg_off + name_seg_size, 8)
+data_seg_size   = Σ(file_size)
+image_size      = data_seg_off + data_seg_size
+```
+
+写入 inode / dentry 时，条目内的绝对偏移按段起点加相对位置得到：
+
+```
+inode.data_off       = data_seg_off + 文件在数据段内的相对偏移
+dentry.name_off      = name_seg_off + 名字在 name 段内的相对偏移
 ```
 
 - 段间填充字节必须为 `0x00`；
-- 表项尺寸本身就是 8 的倍数，所以 `inode_off/dentry_off` 自然对齐；
-- `data_off` 只保证 8 字节对齐，**不保证 4K 对齐**；
+- 表项尺寸本身就是 8 的倍数，所以 `inode_table_off/dentry_table_off`
+  自然对齐；
+- `data_seg_off` 只保证 8 字节对齐，**不保证 4K 对齐**；
 - 数据段内文件首尾相接，无逐文件对齐、无尾部填充；
 - 每个段大小字段记录的是**有效数据字节数**，不含对齐填充；
 - 读取端校验各段范围与不重叠；不要求只能此顺序（规范写入顺序用于
@@ -159,7 +179,7 @@ struct initramfs_inode_v1 {
     uint32_t gid;         // 0x08
     uint32_t reserved;    // 0x0C  = 0
     uint64_t size;        // 0x10  普通文件字节数；目录为 0
-    uint64_t data_off;    // 0x18  相对 data 段；目录为 0
+    uint64_t data_off;    // 0x18  相对镜像 base 的数据起始偏移；目录为 0
     uint64_t child_first; // 0x20  目录：dentry 表起始下标；文件为 0
     uint64_t child_count; // 0x28  目录：子 dentry 数；文件为 0
 };
@@ -190,7 +210,9 @@ static_assert(sizeof(initramfs_inode_v1) == 48);
 - 目录：`size == 0`、`data_off == 0`；`child_first + child_count` 必须在
   dentry 表范围内；
 - 普通文件：`child_first == 0`、`child_count == 0`；
-  `data_off + size` 必须在 `data_seg_size` 内（允许 `size == 0`）；
+  `[data_off, data_off + size)` 必须完全落在
+  `[data_seg_off, data_seg_off + data_seg_size]` 内（允许 `size == 0`，
+  此时 `data_off` 可等于 `data_seg_off + data_seg_size`）；
 - `reserved` 必须为 0；
 - 不允许不在上述两种类型内的 inode。
 
@@ -200,7 +222,7 @@ static_assert(sizeof(initramfs_inode_v1) == 48);
 
 ```cpp
 struct initramfs_dentry_v1 {
-    uint64_t name_off;    // 0x00 相对 name 段 base
+    uint64_t name_off;    // 0x00 相对镜像 base 的名字起始偏移
     uint64_t inode_index; // 0x08 inode 表下标
 };
 static_assert(sizeof(initramfs_dentry_v1) == 16);
@@ -219,7 +241,8 @@ static_assert(sizeof(initramfs_dentry_v1) == 16);
 
 - 所有 dentry 名字首尾相接存在 name 段；
 - 每项是 NUL 结尾的**单段名字**，不含 `/`；
-- `name_off` 相对 name 段 base；
+- `name_off` 是相对镜像 base 的字节偏移，必须落在
+  `[name_seg_off, name_seg_off + name_seg_size)` 内，且 NUL 结尾也在该段内；
 - 名字非空、非 `.`、非 `..`，长度 ≤ 255 字节（与
   `TMPFS_MAX_NAME_LEN` 对齐）；
 - 字符按不透明字节/UTF-8 处理，当前配置均为 ASCII；
@@ -304,11 +327,18 @@ prime        = 0x00000100000001B3
    - 根 inode 0 类型为目录；
    - 每个 inode：类型只允许 DIR/REG，`reserved == 0`，
      mode 高位无未定义位；
-   - 文件数据范围合法；目录 child 范围合法、`size/data_off == 0`；
+   - 文件：`data_off >= data_seg_off`，且
+     `[data_off, data_off + size)` 不越出
+     `[data_seg_off, data_seg_off + data_seg_size]`（空文件允许
+     `data_off == data_seg_off + data_seg_size`）；
+   - 目录 child 范围合法、`size/data_off == 0`；
    - 文件 `child_first/child_count == 0`；
 6. **dentry 表与名字**：
    - `inode_index < inode_count`；
-   - `name_off` 在 name 段内，能找到 NUL 结尾，名字规则见 §7；
+   - `name_off >= name_seg_off`，且
+     `name_off < name_seg_off + name_seg_size`；
+     NUL 结尾必须出现在 `[name_off, name_seg_off + name_seg_size)` 内，
+     名字规则见 §7；
    - 每个目录的 child 区间不重叠、覆盖整张 dentry 表；
    - 同父目录下名字不重复；
 7. **树完整性**：
