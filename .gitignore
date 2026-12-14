@@ -53,6 +53,8 @@ CMakeFiles/
 cmake_install.cmake
 Makefile
 Makefile.*
+# 独立宿主工具手写 Makefile 例外（CMake 生成物只存在于构建目录）
+!user_utils/initramfs_builder_v2/Makefile
 *.cmake
 *.make
 *.ninja
@@ -119,6 +121,9 @@ tmp.txt
 # tests/ 根下的产物（如 rb_map_test 二进制）忽略；
 # 用户态测试程序源码在 userland/0.0/，不受此规则影响。
 tests/
+# 独立宿主工具的源码级测试脚本（不是测试产物）
+!user_utils/initramfs_builder_v2/tests/
+!user_utils/initramfs_builder_v2/tests/**
 
 # ── 杂项 ─────────────────────────────────────────
 opencode.jsonc
