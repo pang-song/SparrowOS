@@ -208,3 +208,8 @@ target_compile_definitions(ul_0_1_upc_futex_ms PRIVATE PC_PROFILE_MS)
 # 内核六个 syscall 未落地时 openat 返回 -ENOSYS，程序按 exit(3) 收场；构建不受影响。
 ul01_app(uvfs apps/uvfs/main.cpp)
 ul01_app(uvfs_check apps/uvfs_check/main.cpp)
+
+# 0.2.0.2 VFS 用户态自测（vfs_0.2.0.2_usercall_draft.md §7 J2 / D-h）：
+#   uvfs_ns —— 唯一程序，按 S1..S4 分段；J2 只落 S1（mkdir/rmdir/unlink 单路径）。
+#   内核新 nr 未落地时返回 -ENOSYS，程序按 exit(5) 收场；构建不受影响。
+ul01_app(uvfs_ns apps/uvfs_ns/main.cpp)

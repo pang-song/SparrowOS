@@ -1331,6 +1331,71 @@ int64_t do_openat(process* p, x64_standard_context_v2* frame)
     return fd;
 }
 
+/* ── mkdir(2)：rdi=用户路径, rsi=mode ──
+ * mode 只落进 inode 权限位，**不做任何权限判定**（0.2.0.2 D-a allow-all）。
+ * 绝对路径直接 walk；相对路径从 process::cwd 解析（与 openat 同口径）。
+ * 成功 0，失败直接透传 vfs_mkdir 的 -errno。 */
+int64_t do_mkdir(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+    const uint32_t mode     = (uint32_t)frame->rsi;
+
+    char path[USYS_PATH_MAX];
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "mkdir", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
+
+    const int ret = vfs_mkdir(p->view, base, path, mode);
+    if (have_snap) path_put(cwd_snap);
+    return ret;
+}
+
+/* ── rmdir(2)：rdi=用户路径 ──
+ * 非目录 → -ENOTDIR、非空 → -ENOTEMPTY、名字 "." / ".." → -EINVAL（VFS 口径）。
+ * 成功 0，失败直接透传 -errno。 */
+int64_t do_rmdir(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+
+    char path[USYS_PATH_MAX];
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "rmdir", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
+
+    const int ret = vfs_rmdir(p->view, base, path);
+    if (have_snap) path_put(cwd_snap);
+    return ret;
+}
+
+/* ── unlink(2)：rdi=用户路径 ──
+ * 对目录 → -EISDIR、名字 "." / ".." → -EINVAL（VFS 口径）。
+ * 成功 0，失败直接透传 -errno。 */
+int64_t do_unlink(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+
+    char path[USYS_PATH_MAX];
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "unlink", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
+
+    const int ret = vfs_unlink(p->view, base, path);
+    if (have_snap) path_put(cwd_snap);
+    return ret;
+}
+
 /* ── chdir(80)：rdi=用户路径 VA（绝对或相对 cwd）──
  * 语义：walk（相对 base = p->cwd）且必须是目录；成功后 cwd_lock 内换出旧
  * cwd，出锁 path_put(旧)。walk / path_get / path_put 全在锁外。 */
@@ -1843,6 +1908,12 @@ int64_t shadow_h_chdir(task*, process* p, x64_standard_context_v2* uf)
 { return do_chdir(p, uf); }
 int64_t shadow_h_getcwd(task*, process* p, x64_standard_context_v2* uf)
 { return do_getcwd(p, uf); }
+int64_t shadow_h_mkdir(task*, process* p, x64_standard_context_v2* uf)
+{ return do_mkdir(p, uf); }
+int64_t shadow_h_rmdir(task*, process* p, x64_standard_context_v2* uf)
+{ return do_rmdir(p, uf); }
+int64_t shadow_h_unlink(task*, process* p, x64_standard_context_v2* uf)
+{ return do_unlink(p, uf); }
 
 struct shadow_entry {
     uint64_t         nr;
@@ -1859,6 +1930,9 @@ const shadow_entry SHADOW_TABLE[] = {
     { SPARROW_NR_OPENAT,     shadow_h_openat     },
     { SPARROW_NR_CHDIR,      shadow_h_chdir      },
     { SPARROW_NR_GETCWD,     shadow_h_getcwd     },
+    { SPARROW_NR_MKDIR,      shadow_h_mkdir      },
+    { SPARROW_NR_RMDIR,      shadow_h_rmdir      },
+    { SPARROW_NR_UNLINK,     shadow_h_unlink     },
 };
 
 const shadow_entry* shadow_find(uint64_t nr)

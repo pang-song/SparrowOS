@@ -403,6 +403,14 @@
     {
       "dest_path": "/scripts/vfs_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/vfs_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/uvfs_ns",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_ns"
+    },
+    {
+      "dest_path": "/scripts/vfs_ns_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_ns_smoke.txt"
     }
   ]
 }

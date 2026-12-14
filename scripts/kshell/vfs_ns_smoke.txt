@@ -1,0 +1,14 @@
+# vfs_ns_smoke.txt —— 0.2.0.2 VFS 用户态自测（SCRIPT 前端，TCG/KVM 可跑）
+#
+# 被测程序：/tests/uvfs_ns（userland/0.1/apps/uvfs_ns/main.cpp，唯一程序 D-h）。
+# 按段增量落地（vfs_0.2.0.2_usercall_draft.md §7）：
+#   · J2：S1 单路径命名空间（mkdir/rmdir/unlink）→ UVFS_NS_S1_OK；
+#   · J3：S2 双路径；J4：S3 只读与信息；J5：S4 尺寸与偏移；
+#   · J6 全量收口：四段 marker 齐全 + UVFS_NS_ALL_OK，进程 exit=0。
+#
+# 判绿：串口出现 UVFS_NS_S1_OK 与 UVFS_NS_ALL_OK，uvfs_ns 进程 exit=0，
+#       无 PANIC；TCG 侧 RESULT=KSHELL + REASON=MATCH。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释；
+# 不支持变量/分支/引号/续行/行尾注释。
+uexec /tests/uvfs_ns 200000

@@ -212,6 +212,28 @@ extern "C" long user_getcwd(char* buf, unsigned long size)
 }
 
 /* ------------------------------------------------------------------ */
+/* 2c. 0.2.0.2 单路径命名空间（class 1 SHADOW，第六参恒 0）             */
+/* ------------------------------------------------------------------ */
+
+/* mkdir(83)：rdi=path rsi=mode。mode 只落字段，不做权限判定（D-a）。 */
+extern "C" int user_mkdir(const char* path, unsigned long mode)
+{
+    return (int)syscall6(UABI_SYS_MKDIR, (u64)path, (u64)mode, 0, 0, 0, 0);
+}
+
+/* rmdir(84)：rdi=path。成功 0，失败 -errno。 */
+extern "C" int user_rmdir(const char* path)
+{
+    return (int)syscall6(UABI_SYS_RMDIR, (u64)path, 0, 0, 0, 0, 0);
+}
+
+/* unlink(87)：rdi=path。成功 0，失败 -errno。 */
+extern "C" int user_unlink(const char* path)
+{
+    return (int)syscall6(UABI_SYS_UNLINK, (u64)path, 0, 0, 0, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
 /* ------------------------------------------------------------------ */
 extern "C" void (*__init_array_start[])();
