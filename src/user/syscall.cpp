@@ -1220,8 +1220,9 @@ int copy_cstr_from_user(process* p, uint64_t uva, char* dst, uint64_t cap)
 }
 
 /* ── openat(2)：rdi=dirfd, rsi=用户路径, rdx=flags, rcx=mode ──
- * 0.2.0.1 只认 AT_FDCWD + 绝对路径（没有 cwd，也没有 dirfd 语义）。
- * 成功返回 fd（≥3）；失败 -errno。 */
+ * dirfd 只认 AT_FDCWD（真 dirfd 语义未做）；绝对路径直接 walk，
+ * 相对路径从 process::cwd 解析（D14）。成功返回 fd（0..255，
+ * 0/1/2 已被标准文件占住，所以通常是 3 起）；失败 -errno。 */
 int64_t do_openat(process* p, x64_standard_context_v2* frame)
 {
     const int64_t  dirfd    = (int64_t)frame->rdi;
