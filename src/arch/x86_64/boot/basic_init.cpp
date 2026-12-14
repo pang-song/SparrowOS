@@ -1,4 +1,5 @@
 #include "arch/x86_64/mem_init.h"
+#include "debug/kptrace.h"     // ksym_private_init（mem_init 后立即初始化符号表）
 #include "log/init_printk.h"   // 启动期日志（kout 接替者）
 #include "panic.h"
 #include "arch/x86_64/core_hardwares/tsc.h"
@@ -23,4 +24,8 @@ extern "C" void basic_init(){
         init_printk("mem_init Failed");
         init_halt(kurd_get_raw(bsp_init_kurd),true);
     }
+    // 符号表私有区间初始化：必须在 kernel_start / 任何 alloc_vec 之前完成
+    // （x86_vecs_deliver_mgr 的 alloc_vec 用 ksymmanager::name_at 校验入口）。
+    // 失败时函数内部已打印并 init_fatal::halt，不会返回。
+    ksym_private_init();
 }

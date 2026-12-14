@@ -105,7 +105,7 @@ int main()
     }
 
     // ── 3. 优先级：free 用尽后先吃 user_anonymous，再 user_file，再 dma，
-    //       再 kernel_file_property（kimg/ksymbols 尽量晚动）──
+    //       再 kernel_file_property（init 解包临时文件类页，尽量晚动）──
     {
         bench b;
         for (uint32_t i = 0; i < 64; ++i) b.set(i, page_state_t::free);

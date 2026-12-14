@@ -16,7 +16,6 @@
 #include "unifont_embed.h"              // unifont_plane0（textConsole 内联字体）
 #include "console/textConsole.h"
 #include "util/OS_utils.h"
-#include "debug/kptrace.h"
 #include "log/init_printk.h"          // kernel 启动期日志面层（kio::kout 接替者）
 #include "boot/boot_cfg.h"           // 启动期 override 字典
 #include "boot/panic_v2.h"           // SMP panic 证据槽（per-CPU）
@@ -95,8 +94,9 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
         serial_set_base_port((uint32_t)*(const uint64_t*)e->data);
     }
 
-    // 早期 panic 支撑：phyaddr_window / ksymmanager / HPET（先于输出子系统就绪，
-    // 保证第一条可能崩溃即可调符号表 + 时间戳）
+    // 早期 panic 支撑：phyaddr_window / HPET（先于输出子系统就绪，
+    // 保证第一条可能崩溃即可调时间戳）。ksymmanager 不再在这里初始化：
+    // 它由 basic_init 在 mem_init() 返回后立即从私有区间建立（VFS 0.2.1 A2）。
     init_panic_early_support();
 
     // /boot.cfg.blob：构造并发布已校验只读视图（fail-safe：缺失/损坏 → 视图为空，
@@ -148,13 +148,13 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
 alignas(HPET_driver) static uint8_t g_hpet_driver_storage[sizeof(HPET_driver)];
 alignas(RawFB_t) static uint8_t g_primary_rawfb_storage[sizeof(RawFB_t)];
 
-// 早期 panic 支撑：phyaddr_window / ksymmanager / HPET
+// 早期 panic 支撑：phyaddr_window / HPET
 //   ① "phyaddr_window mem" → Kspace_phyaddr_access_window 全局落账（[0,dram_top)→高 VA
 //      窗口）。它是二级重链的钥匙：包外纯物理资产（movable 等）经它把 phys 重链成内核
 //      VA（见 Init_v3_string_tag_container.md §三.2），后续 PhyAddrAccessor 也依赖它。
-//   ② "ksymbols movable" → movable_file_entry_t（纯物理描述符，init.elf 不做 KMMU 映射）。
-//      应急：经 phyaddr_window 重链成 vm_interval 后 Init——panic 最早的符号表可得。
-//   ③ "hpet_mmio mem" → readonly_timer（HPET）：kout 时间戳（now）与 ktime 依赖它。
+//   ② "hpet_mmio mem" → readonly_timer（HPET）：kout 时间戳（now）与 ktime 依赖它。
+// 符号表（ksymmanager）不在此初始化：VFS 0.2.1 A2 起移出 ksymbols 资产，
+// 改由 basic_init 在 mem_init() 之后调用 ksym_private_init() 建立私有区间。
 // 本函数仍处摸黑阶段，失败一律 boot_halt 裸停机。
 static void init_panic_early_support(void)
 {
@@ -176,24 +176,7 @@ static void init_panic_early_support(void)
         // phys→VA 均经窗口重链（含 page_frame_state_mgr 收养），必须先行。
         PhyAddrAccessor::Init(Kspace_phyaddr_access_window);
     }
-    // ② ksymmanager：ksymbols 应急经 phyaddr_window 重链访问
-    {
-        const asset_view_entry* e = asset_find("ksymbols movable");
-        if (!e) boot_halt(SRC_LOC());
-        movable_file_entry_t sym = *(const movable_file_entry_t*)e->data;
-
-        phyaddr_t sym_pbase = sym.base_ppn << 12;
-        uint64_t  sym_bytes = align_up(sym.size, 4096);
-        vm_interval ksym_iv = {
-            .vpn    = (Kspace_phyaddr_access_window.vbase() + sym_pbase) >> 12,
-            .ppn    = sym.base_ppn,
-            .npages = sym_bytes >> 12,
-            .access = KSPACE_RW_ACCESS,
-        };
-        if (ksymmanager::Init(&ksym_iv, sym.size) != 0)
-            boot_halt(SRC_LOC());
-    }
-    // ③ readonly_timer：HPET MMIO 已由 init.elf KMMU 映射（vm_interval 含真实 VA）
+    // ② readonly_timer：HPET MMIO 已由 init.elf KMMU 映射（vm_interval 含真实 VA）
     {
         const asset_view_entry* e = asset_find("hpet_mmio mem");
         if (!e) boot_halt(SRC_LOC());

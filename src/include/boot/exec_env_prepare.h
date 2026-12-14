@@ -21,9 +21,10 @@
 //   ④ 资产读取                           asset_find（只读，指向常驻包页；无 deal）
 //   ⑤ 早期 panic 支撑                    "phyaddr_window mem" → Kspace_phyaddr_access_window
 //                                        （二级重链钥匙，后续 PhyAddrAccessor 也依赖）
-//                                        + "ksymbols movable" 应急经窗口重链 → ksymmanager
 //                                        + "hpet_mmio mem" → HPET readonly_timer
-//                                        （保证第一条可能崩溃即可调符号表 + 时间戳）
+//                                        （保证第一条可能崩溃即可调时间戳；符号表
+//                                        不再是资产，由 basic_init 在 mem_init() 后
+//                                        经 ksym_private_init() 建立私有区间）
 //   ⑥ 输出子系统链路 (init_output_subsystem)
 //                                        "ring_log blob" "gop_framebuffer mem"
 //                                        "gop_info blob" → DmesgRingBuffer / RawFB

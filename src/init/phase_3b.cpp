@@ -5,7 +5,6 @@
 #include "firmware/gSTResloveAPIs.h"
 #include "init/page_allocator_v2.h"
 #include "init/init_fatal.h"
-#include "init/initramfs_lookup.h"
 #include "init/util/printk.h"
 #include "init/util/ring_log.h"          // ring_log 对象（转生凭证对象区真相源）
 #include "abi/kring_soul.h"              // DmesgRing_handoff
@@ -59,7 +58,7 @@ static loc_code_t kpart_map(p3b_ctx& ctx, const char* name, phyaddr_t pbase,
 // ============================================================================
 // 每个资产一行：多arg 名 + 生产函数（分配/映射/写 iv/登记一次完成）。
 //   - 顺序 = 数组顺序（与分区台账解耦，仅决定登记次序）
-//   - 可选资产（ksymbols/initramfs/GOP/HPET）找不到时生产函数打警告返回 0 跳过
+//   - 可选资产（initramfs/GOP/HPET）找不到时生产函数打警告返回 0 跳过
 //   - 硬错误（OOM / 预置缺失 / 分区 map 失败）返回 SRC_LOC()，由 init_main halt
 
 // ---- FPA 位图池不再由 init 生产：kernel FreePagesAllocator::Init 经
@@ -118,34 +117,10 @@ static loc_code_t build_ring_log(p3b_ctx& ctx, const char* name) {
     return 0;
 }
 
-// ---- symtable_file（movable）：probe + initramfs_lookup，纯物理描述符不做页表映射 ----
-// 文件内容 = kernel.elf 的 v2 符号表（abi/ksym_file.h，kernel-only）。
-// init 自己不再解析它（旧 128B 记录已停用）：这里只负责把字节搬到内核页，
-// 名字/地址解释全部归内核 ksymmanager。
-static loc_code_t build_ksymbols(p3b_ctx& ctx, const char* name) {
-    uint64_t sym_in_ramfs_va = 0; uint64_t sym_sz = 0;
-    if (ctx.em->ramfs_base) {
-        // v4：ramfs_base 是 PA，经 init 世界窗口访问；lookup 返回值与 rh 同址空间（VA）
-        auto* rh = (const initramfs_header*)(uint64_t)PHYACC_VA(ctx.em->ramfs_base);
-        sym_in_ramfs_va = initramfs_lookup(rh, "/ksym_kernel.ksym", &sym_sz);
-    }
-    if (sym_in_ramfs_va == 0 || sym_sz == 0) {
-        init_printk("Phase 3b: ksym_kernel.ksym not found");
-        return 0;   // 可选资产，跳过
-    }
-    uint64_t sz  = align_up(sym_sz, 4096);
-    uint64_t npg = sz >> 12;
-    phyaddr_t p  = page_allocator_v2::free_ram_explore(npg, 21);
-    if (!p) { init_printk("Phase 3b: sym OOM"); return SRC_LOC(); }
-    // 符号表 = 从 initramfs 解包出的文件 → kernel_file_property
-    if (page_allocator_v2::pages_set({p, sz}, page_state_t::kernel_file_property) != 0) return SRC_LOC();
-    memmove((void*)(uint64_t)PHYACC_VA(p), (void*)(uint64_t)sym_in_ramfs_va, sym_sz);
-    asset_reg_add(name, new movable_file_entry_t{ .base_ppn = p >> 12, .size = sym_sz });
-    init_printk("Phase 3b: symtable: p=0x%lx size=%lu", (unsigned long)p, (unsigned long)sym_sz);
-    return 0;
-}
-
 // ---- initramfs_file（movable）：原位引用 UEFI 加载位置，不做页表映射 ----
+// 注意：/ksym_kernel.ksym 不再由 init 解包为 ksymbols 资产；kernel 在
+// mem_init() 返回后由 ksym_private_init() 直接从本镜像复制到私有
+// kernel_persisit 区间（见 utils/kptrace.cpp）。
 static loc_code_t build_initramfs(p3b_ctx& ctx, const char* name) {
     if (ctx.em->ramfs_base && ctx.em->ramfs_size) {
         asset_reg_add(name, new movable_file_entry_t{ .base_ppn = ctx.em->ramfs_base >> 12,
@@ -323,7 +298,6 @@ static const struct {
 } k_p3b_assets[] = {
     { asset_names::pages_arr,       build_pages_arr },
     { asset_names::ring_log,        build_ring_log },
-    { asset_names::ksymbols,        build_ksymbols },
     { asset_names::initramfs,       build_initramfs },
     { asset_names::gop_framebuffer, build_gop },
     { asset_names::hpet_mmio,       build_hpet },

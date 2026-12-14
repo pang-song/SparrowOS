@@ -24,8 +24,9 @@
 //         kernel_pinned（自我运行环境 + 现场证据，绝不消费）
 //   顺序：free → user_anonymous → user_file → dma → kernel_file_property
 //         → init_tmp_property → transfer_package → reserved
-//   - user_anonymous 先于 kernel_file_property：后者含 kimg/ksymbols，
-//     是宿主做 dump 符号化要用的取证材料，尽量晚动；
+//   - user_anonymous 先于 kernel_file_property：后者是 init 阶段解包出的
+//     临时文件类页，尽量晚动；
+//     （kimg 已删除，ksym 私有区间标 kernel_persisit — 均不在本状态）
 //   - reserved 最后：里面可能有 FPA 位图等内存元数据。
 //
 // 分配出来的页一律标 panic_property（页表页标 kernel_pgtable），幂等保护：

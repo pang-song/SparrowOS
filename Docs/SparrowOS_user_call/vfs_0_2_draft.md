@@ -503,6 +503,12 @@ kswapd_shrink(nr):
      `r8169_kshell_commands`（固件）、kshell 读脚本，一律改成 tmpfs 上的 VFS 路径；
    - 判绿 = 运行时 grep 不到 `initramfs_lookup`，只剩 boot/init 消费者与解析器本身。
 
+> **待阶段 B 更新（VFS 0.2.1 A2 已落地）**：本节关于 `/ksym_kernel.ksym` 的旧口径
+> 已过期——`ksymbols` 资产已移除，`phase_3b` 不再解包 `/ksym_kernel.ksym`；现由
+> kernel `mem_init()` 后立即调用 `ksym_private_init()` 从原始 initramfs 复制到私有
+> `kernel_persisit` 连续区间（阶段 A 仍用 v0 `initramfs_lookup`，阶段 B 切 v2 树路径）。
+> `/ksym_kernel.ksym` 不进入 tmpfs/VFS。阶段 B 收尾（B6）时统一重写本节与 R12。
+
 ### 7.3 tmpfs 的 swap 语义
 
 - tmpfs 页本质是匿名页（shmem），**可回收、可换出**；
@@ -812,7 +818,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 | R9 | 32K 槽与 4K 页映射不清 | 先 4K；32K 聚合必须写清槽内页偏移 |
 | R10 | 再征服丢能力（D-5/D-6/D-16 重演） | 缺陷对照表逐条有测试，缺一条不判绿 |
 | R11 | VFS 被 tmpfs 形状绑架，RavenFS 来了只能硬塞 | 冻结 core 前用 trimmed driver 过 §4 矩阵；出现「只因为 tmpfs 方便」的字段 → 停 |
-| R12 | 把 boot/init 消费者也强行改 VFS | `initramfs_lookup` 退役只针对运行期；boot 期取 kernel.elf/panic.elf/ksym/boot.cfg 必须留 raw |
+| R12 | 把 boot/init 消费者也强行改 VFS | `initramfs_lookup` 退役只针对运行期；boot 期取 kernel.elf/panic.elf/ksym/boot.cfg 必须留 raw（**待阶段 B 更新**：ksym 已不走 `phase_3b` 资产，改由 kernel `ksym_private_init` 在 `mem_init()` 后从原始 initramfs 复制到私有区间，不进 VFS；v2 查找切换见 §7.2 注） |
 | R13 | 原盘 swap 与文件页缓存两套换出路径不一致 | 共用同一对象页状态机与 rmap；差异只在「槽 → LBA / extent / kblk 页」的寻址层 |
 | R14 | 大范围 mmap（audit 整盘映射）触发整盘页框/页表预分配 | 文件 mmap 必须 **稀疏 VMA + 缺页按需**；`mmap` 只登记区间，不得预填帧或整段建页表；验收看「触页数 ≪ 设备页数」 |
 | R15 | kswapd 回收途中自己分配 / 递归进被回收对象 | 回收路径零分配（slot/bio buffer 预分配 pin）+ 不持页锁跨 I/O + 跳过 pin/writeback；违反即停 |

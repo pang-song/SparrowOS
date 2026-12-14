@@ -42,13 +42,14 @@ namespace asset_names {
     //   布局见 abi/boot_salt.h。⚠ 名字里的 0x30 必须等于 sizeof(boot_salt_t)。
     inline constexpr const char* boot_salt = "boot_salt blob 0x30";
 
-    // ── phase_3b：十资产 ──
+    // ── phase_3b：九资产 ──
     inline constexpr const char* pages_arr       = "pages_arr movable";
     // ring_log（blob）：日志环转生凭证 = DmesgRing_handoff（见 abi/kring_soul.h）。
     //   size 0x20 = sizeof(DmesgRing_handoff)（对象区物理基址 + 缓冲区物理基址）。
     //   ⚠ 名字里写死的尺寸必须与 kring_soul.h 的 static_assert 一致。
     inline constexpr const char* ring_log        = "ring_log blob 0x20";
-    inline constexpr const char* ksymbols        = "ksymbols movable";
+    // initramfs（movable）：原始镜像原位引用。阶段 A 仍是 kernel 启动期
+    //   /ksym_kernel.ksym 私有化的数据源（ksym_private_init）；阶段 B 溶解后退役。
     inline constexpr const char* initramfs       = "initramfs movable";
     inline constexpr const char* gop_framebuffer = "gop_framebuffer mem";
     inline constexpr const char* hpet_mmio       = "hpet_mmio mem";
@@ -113,7 +114,7 @@ namespace asset_names {
         kernel_low_segments, kernel_font_meta,
         kernel_build_id_struct,
         boot_salt,
-        pages_arr, ring_log, ksymbols, initramfs,
+        pages_arr, ring_log, initramfs,
         gop_framebuffer, hpet_mmio, gs_complexes, hdstacks, phyaddr_window,
         gop_info,
         xsdt_pbase,

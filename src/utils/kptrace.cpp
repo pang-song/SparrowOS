@@ -1,9 +1,17 @@
 #include "debug/kptrace.h"
 #include "abi/os_error_definitions.h"
+#include "abi/asset_names.h"
+#include "abi/src_loc.h"
+#include "boot/asset_view.h"
+#include "init/init_fatal.h"
+#include "init/initramfs_lookup.h"
+#include "log/init_printk.h"
+#include "memory/FreePagesAllocator.h"
+#include "memory/main_phyaddr_access_window.h"
 
 // 符号表服务：直接解释 abi/ksym_file.h 的 v2 布局。
-// 所有指针都指向映射好的只读资产，查表本身无分配、无锁（表在 bring-up
-// 完成后不再变化；relocate 只在转生路径调用）。
+// 所有指针都指向 ksym_private_init() 拷入的 kernel_persisit 私有连续页，
+// 查表本身无分配、无锁（表在 bring-up 完成后不再变化）。
 
 phyaddr_t ksymmanager::phybase;
 vaddr_t ksymmanager::virtbase;
@@ -14,6 +22,18 @@ uint32_t ksymmanager::entry_count;
 
 namespace {
 
+// kernel .bss 静态私有描述（零初始化 POD，不依赖任何全局 C++ 构造）。
+// 生命周期 = 整机；pages 标 kernel_persisit，panic 世界也不会回收。
+struct ksym_private_file_t {
+    phyaddr_t pbase;    // 私有区间物理基址（4K 对齐）
+    uint64_t  bytes;    // 原始文件字节数（未页对齐）
+    vaddr_t   vbase;    // 经主窗口映射的 VA（PHYACC_VA(pbase)）
+    uint32_t  state;    // 0 = 未就绪，1 = 已校验就绪
+    uint32_t  reserved;
+};
+
+static ksym_private_file_t s_ksym_private = {};
+
 // [off, off+bytes) 必须完全落在文件字节数 limit 内。
 bool span_ok(uint64_t off, uint64_t bytes, uint64_t limit)
 {
@@ -22,16 +42,18 @@ bool span_ok(uint64_t off, uint64_t bytes, uint64_t limit)
 
 }  // namespace
 
-int ksymmanager::bind(vaddr_t vbase, uint64_t mapped_bytes)
+int ksymmanager::bind(vaddr_t vbase, uint64_t mapped_bytes, uint64_t exact_bytes)
 {
     if (vbase == 0 || mapped_bytes < KSYM_FILE_HEAD_BYTES) return -1;
+    if (exact_bytes < KSYM_FILE_HEAD_BYTES || exact_bytes > mapped_bytes) return -1;
 
     const auto* h = reinterpret_cast<const ksym_file_head_t*>(vbase);
     if (h->magic != KSYM_FILE_MAGIC) return -1;
     if (h->version != KSYM_FILE_VERSION) return -1;
     if (h->head_size != KSYM_FILE_HEAD_BYTES) return -1;
-    // 文件自称的长度不能超过实际映射的字节数（页对齐之后通常更大）。
-    if (h->file_size < KSYM_FILE_HEAD_BYTES || h->file_size > mapped_bytes) return -1;
+    // 文件自称的长度不能超过实际拷入的字节数；实际拷贝又不得超过页对齐区间。
+    if (h->file_size < KSYM_FILE_HEAD_BYTES || h->file_size > exact_bytes) return -1;
+    if (h->file_size > mapped_bytes) return -1;
 
     const uint64_t limit = h->file_size;
     const uint64_t n = h->symbol_count;
@@ -57,22 +79,98 @@ int ksymmanager::bind(vaddr_t vbase, uint64_t mapped_bytes)
     return 0;
 }
 
-int ksymmanager::Init(vm_interval* entry, uint64_t file_size)
+int ksymmanager::init_private(phyaddr_t pbase, vaddr_t vbase,
+                              uint64_t exact_bytes, uint64_t mapped_bytes)
 {
-    if (!entry) return -1;
-    if (bind(entry->vbase(), file_size) != 0) return -1;
-    phybase = entry->pbase();
-    virtbase = entry->vbase();
+    if (pbase == 0 || vbase == 0) return -1;
+    if (bind(vbase, mapped_bytes, exact_bytes) != 0) return -1;
+    phybase = pbase;
+    virtbase = vbase;
     return OS_SUCCESS;
 }
 
-int ksymmanager::relocate(vm_interval* new_entry, uint64_t file_size)
+void ksym_private_init()
 {
-    if (!new_entry || !new_entry->vbase() || file_size == 0) return -1;
-    if (bind(new_entry->vbase(), file_size) != 0) return -1;
-    phybase = new_entry->pbase();
-    virtbase = new_entry->vbase();
-    return OS_SUCCESS;
+    if (s_ksym_private.state == 1) return;
+
+    // ① 从资产视图找到原始 initramfs 镜像（movable：{base_ppn, size}）。
+    const asset_view_entry* e = asset_find(asset_names::initramfs);
+    if (!e || !e->data || e->kind != ASSET_KIND_MOVABLE_FILE ||
+        e->desc_size != sizeof(movable_file_entry_t)) {
+        init_printk("[ksym] initramfs movable asset missing/invalid");
+        init_fatal::halt(SRC_LOC());
+    }
+    const movable_file_entry_t ramfs =
+        *reinterpret_cast<const movable_file_entry_t*>(e->data);
+    if (ramfs.base_ppn == 0 || ramfs.size == 0) {
+        init_printk("[ksym] initramfs descriptor empty");
+        init_fatal::halt(SRC_LOC());
+    }
+    const phyaddr_t ramfs_pa = ramfs.base_ppn << 12;
+    const vaddr_t   ramfs_va = static_cast<vaddr_t>(PHYACC_VA(ramfs_pa));
+    const auto* hdr = reinterpret_cast<const initramfs_header*>(ramfs_va);
+
+    // ② 阶段 A 仍用 v0 initramfs_lookup（返回值与 hdr 同址空间 = 内核窗口 VA）；
+    //    阶段 B 切 v2 树路径查找，接口语义不变。
+    uint64_t file_bytes = 0;
+    const uint64_t file_va =
+        initramfs_lookup(hdr, "/ksym_kernel.ksym", &file_bytes);
+    if (file_va == 0 || file_bytes == 0) {
+        init_printk("[ksym] /ksym_kernel.ksym not found in initramfs");
+        init_fatal::halt(SRC_LOC());
+    }
+    // 文件范围必须完整落在 initramfs 资产描述内（坏元数据 fail-closed）。
+    if (file_va < ramfs_va ||
+        file_va - ramfs_va > ramfs.size ||
+        file_bytes > ramfs.size - (file_va - ramfs_va)) {
+        init_printk("[ksym] /ksym_kernel.ksym out of initramfs asset bounds");
+        init_fatal::halt(SRC_LOC());
+    }
+    if (file_bytes > (~0ULL - 0xFFFULL)) {
+        init_printk("[ksym] bad ksym size 0x%lx", (unsigned long)file_bytes);
+        init_fatal::halt(SRC_LOC());
+    }
+    const uint64_t aligned_bytes = (file_bytes + 0xFFFULL) & ~0xFFFULL;
+
+    // ③ 独立连续物理页：必须 kernel_persisit（D5/§8 — 不得标 kernel_file_property
+    //    或 user_file；panic 回收序把前者当可晚回收临时文件）。精确页分配，
+    //    页面数与页对齐后的字节数严格匹配。
+    KURD_t ak{};
+    const phyaddr_t pbase = FreePagesAllocator::alloc(
+        aligned_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_persisit, ak);
+    if (pbase == 0 || pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        error_kurd(ak)) {
+        init_printk("[ksym] private alloc failed: bytes=0x%lx pages=%lu",
+                    (unsigned long)aligned_bytes,
+                    (unsigned long)(aligned_bytes >> 12));
+        init_fatal::halt(SRC_LOC());
+    }
+    const vaddr_t vbase = static_cast<vaddr_t>(PHYACC_VA(pbase));
+
+    // ④ 拷贝原始文件字节，并清零末页尾部（file_bytes 未必 4K 对齐）。
+    __builtin_memcpy(reinterpret_cast<void*>(vbase),
+                     reinterpret_cast<const void*>(file_va), file_bytes);
+    if (aligned_bytes > file_bytes) {
+        __builtin_memset(reinterpret_cast<void*>(
+                             static_cast<uintptr_t>(vbase + file_bytes)),
+                         0, aligned_bytes - file_bytes);
+    }
+
+    // ⑤ 填 .bss 私有结构 + 完成 v2 文件头/表边界校验并绑定查询指针。
+    s_ksym_private.pbase    = pbase;
+    s_ksym_private.bytes    = file_bytes;
+    s_ksym_private.vbase    = vbase;
+    s_ksym_private.reserved = 0;
+    if (ksymmanager::init_private(pbase, vbase, file_bytes, aligned_bytes) != 0) {
+        init_printk("[ksym] private image validation failed: bytes=0x%lx",
+                    (unsigned long)file_bytes);
+        init_fatal::halt(SRC_LOC());
+    }
+    s_ksym_private.state = 1;
+    init_printk("[ksym] private ready: pbase=0x%lx vbase=0x%lx bytes=0x%lx entries=%u",
+                (unsigned long)pbase, (unsigned long)vbase,
+                (unsigned long)file_bytes,
+                (unsigned)ksymmanager::get_entry_count());
 }
 
 const ksym_file_head_t* ksymmanager::get_header()
