@@ -121,7 +121,7 @@ clean:
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
-	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/dcache.o
+	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
@@ -284,6 +284,7 @@ run_abi_layout: abi_layout_test
 # ────────────────────────────────────────────────────────────────
 VFS_OBJS = vfs_host_test.o host_inode_stubs.o \
            ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+           ../vfs/private_file.o \
            ../vfs/dcache.o ../vfs/inode_hash.o \
            ../vfs/view.o ../vfs/mount.o ../vfs/namei.o ../vfs/fd_table.o \
            ../vfs/namespace.o ../vfs/readdir.o ../utils/lock.o
@@ -321,6 +322,7 @@ TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../fs/tmpfs/super.o ../fs/tmpf
              ../fs/tmpfs/dir.o ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o \
              ../fs/tmpfs/pages.o \
              ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+             ../vfs/private_file.o \
              ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
              ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
              ../vfs/readdir.o ../vfs/cwd.o ../utils/lock.o

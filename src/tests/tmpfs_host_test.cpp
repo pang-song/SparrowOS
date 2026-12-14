@@ -19,10 +19,12 @@
 #include "fs/tmpfs/tmpfs_dir.h"
 #include "fs/tmpfs/tmpfs_pages.h"
 #include "vfs/vfs.h"
+#include "vfs/private_file.h"
 #include "vfs/namespace.h"
 #include "vfs/readdir.h"
 #include "vfs/cwd.h"
 #include "memory/FreePagesAllocator.h"
+#include "memory/main_phyaddr_access_window.h"
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
@@ -4041,6 +4043,478 @@ static void test_h2_inode_read_and_host()
     vfs_view_put(view);
 }
 
+/* H-4 宿主 FPA 桩未归还帧计数（host_inode_stubs.cpp）。 */
+extern int g_host_fpa_frames_outstanding;
+
+/* H-3 测试辅助函数（定义在 H-3 段）：H-4 复用树计数/全零判断。 */
+static uint64_t h3_tree_chunks(inode_t* ino);
+static bool h3_all_zero(const uint8_t* p, size_t n);
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * H-4：private_file_t 懒播种宿主（VFS 侧）
+ *
+ * 覆盖：
+ *   A) 创建校验（空 src / 零窗口 / 非对齐 / file_bytes>window / 越 i_size /
+ *      溢出）返回 nullptr + 错误 KURD、不泄漏源 inode 引用；成功创建不分配
+ *      chunk/帧、klass/tree/window/引用正确；
+ *   B) 懒播种：部分页尾部零填充（不泄漏源后续字节）、未触达页不分配、
+ *      命中快路径复用同 chunk 不重复分配；
+ *   C) 跨页窗口：第二页来自源的 [0,n) 正确、其余零；范围/偏移校验；
+ *   D) C9 两个都是：源稀疏洞不分配源页、源 tree/nr_pages 不变；改私有帧
+ *      后源内容不变、不回写源缓存；
+ *   E) 短读（源被 truncate 缩短）按零填充口径；release 非驻留不误 free 槽；
+ *   F) release 归还帧、回落源 inode 引用、无泄漏。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static uint64_t h4_tree_chunks(private_file_t* pf)
+{
+    spinlock_interrupt_about_guard g(pf->host.lock);
+    return pf->tree.pages.nr_entries();
+}
+
+static void h4_unpin(private_file_t* pf, chunk* c)
+{
+    if (!c) return;
+    spinlock_interrupt_about_guard g(pf->host.lock);
+    if (c->pin_count > 0) --c->pin_count;
+}
+
+static chunk* h4_load(private_file_t* pf, uint64_t off, KURD_t* k)
+{
+    return pf->host.ops->chunk_load_or_found(&pf->host, off, k);
+}
+
+static void h4_release(private_file_t* pf)
+{
+    pf->host.refcount = 0;
+    pf->host.ops->release(&pf->host);
+}
+
+static uint8_t* h4_page_va(chunk* c)
+{
+    return reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+}
+
+static void test_h4_private_file_host()
+{
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "h4: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 256, 64 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h4: mount /");
+    if (!root) { vfs_view_put(view); return; }
+
+    superblock_t* sb = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    inode_t* root_ino = sb->s_root->d_inode;
+
+    /* ── 准备源文件 /src：5000 字节非页对齐内容 ── */
+    static uint8_t src_data[5000];
+    for (size_t i = 0; i < sizeof src_data; ++i) {
+        src_data[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+    }
+    file_t* fd_src = nullptr;
+    check(vfs_open(view, nullptr, "/src", O_CREAT | O_RDWR, 0644, &fd_src) == 0,
+          "h4: open /src");
+    if (!fd_src) { vfs_view_put(view); return; }
+    inode_t* src = fd_src->f_inode;
+    check(vfs_write(fd_src, src_data, sizeof src_data) == (int64_t)sizeof src_data,
+          "h4: write 5000 source bytes");
+    check_u64(src->i_size, sizeof src_data, "h4: source i_size == 5000");
+    check_u64(info->nr_pages, 2, "h4: source occupies 2 tmpfs pages");
+    check_u64(g_frames_outstanding, 2, "h4: 2 tmpfs source frames");
+
+    const uint32_t src_ref_base = src->i_count;
+
+    /* ── A. 创建校验：非法参数全部拒绝且不泄漏源引用 ── */
+    {
+        auto expect_bad = [&](inode_t* s, uint64_t so, uint64_t fb,
+                              uint64_t wb, const char* label) {
+            KURD_t k{};
+            content_host_t* h = vfs_private_file_create(s, so, fb, wb, k);
+            check(h == nullptr && k.result != result_code::SUCCESS, label);
+        };
+        expect_bad(nullptr, 0, 0, 4096, "h4: null src rejected");
+        expect_bad(src, 0, 0, 0, "h4: zero window rejected");
+        expect_bad(src, 0, 0, 4097, "h4: unaligned window rejected");
+        expect_bad(src, 1, 0, 4096, "h4: unaligned source_off rejected");
+        expect_bad(src, 0, 8192, 4096, "h4: file_bytes > window rejected");
+        expect_bad(src, 0, 5001, 8192, "h4: source_off+file_bytes > i_size rejected");
+        expect_bad(src, 4096, 4096, 8192, "h4: window tail beyond i_size rejected");
+        expect_bad(src, ~0ull & ~4095ull, 4096, 8192,
+                   "h4: source_off+file_bytes overflow rejected");
+        check_u64(src->i_count, src_ref_base,
+                  "h4: rejected creates leak no source inode ref");
+    }
+
+    /* 成功后元数据/零分配/源引用 +1；release 回落。 */
+    {
+        KURD_t k{};
+        content_host_t* h = vfs_private_file_create(src, 0, 4096, 4096, k);
+        check(h != nullptr && k.result == result_code::SUCCESS,
+              "h4: valid create succeeds");
+        if (h) {
+            private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+            check(h->klass == CONTENT_PRIVATE_FILE,
+                  "h4: host.klass == CONTENT_PRIVATE_FILE");
+            check(pf->tree.klass == CONTENT_PRIVATE_FILE,
+                  "h4: tree.klass == CONTENT_PRIVATE_FILE");
+            check(pf->tree.host == &pf->host, "h4: tree.host == &host");
+            check(h->ops == vfs_private_file_host_ops(),
+                  "h4: host.ops == vfs_private_file_host_ops()");
+            check_u64(h->window_size, 4096, "h4: host.window_size == window");
+            check_u64(h->refcount, 1, "h4: create refcount == 1");
+            check(pf->source_inode == src, "h4: source_inode == src");
+            check_u64(pf->source_off, 0, "h4: source_off == 0");
+            check_u64(pf->file_bytes, 4096, "h4: file_bytes == 4096");
+            check_u64(src->i_count, src_ref_base + 1,
+                      "h4: create takes one source inode ref");
+            check_u64(h4_tree_chunks(pf), 0, "h4: create allocates no chunk");
+            check_u64(g_host_fpa_frames_outstanding, 0,
+                      "h4: create allocates no frame");
+            check_u64(info->nr_pages, 2, "h4: create does not touch source pages");
+            h4_release(pf);
+            check_u64(src->i_count, src_ref_base,
+                      "h4: release drops source inode ref");
+            check_u64(g_host_fpa_frames_outstanding, 0,
+                      "h4: release leaves no frame");
+        }
+    }
+
+    /* ── B. 部分页：头部播种 + 尾部零填充（不泄漏源后续字节）── */
+    {
+        KURD_t k{};
+        content_host_t* h = vfs_private_file_create(src, 0, 1000, 4096, k);
+        check(h != nullptr, "h4B: create partial host");
+        if (h) {
+            private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+
+            /* range_ok 边界（窗口 4096）。 */
+            check(pf->host.ops->range_ok(&pf->host, 0, 4096),
+                  "h4B: range_ok(0,4096) true");
+            check(!pf->host.ops->range_ok(&pf->host, 0, 4097),
+                  "h4B: range_ok(0,4097) false");
+            check(pf->host.ops->range_ok(&pf->host, 4096, 0),
+                  "h4B: range_ok(4096,0) true");
+            check(!pf->host.ops->range_ok(&pf->host, 4096, 1),
+                  "h4B: range_ok(4096,1) false");
+            check(!pf->host.ops->range_ok(&pf->host, 4097, 0),
+                  "h4B: range_ok(4097,0) false");
+            check(!pf->host.ops->range_ok(&pf->host, 1, ~0ull),
+                  "h4B: range_ok overflow len false");
+            check(!pf->host.ops->range_ok(&pf->host, ~0ull, 1),
+                  "h4B: range_ok overflow off false");
+
+            KURD_t kl{};
+            chunk* c = h4_load(pf, 0, &kl);
+            check(c != nullptr && kl.result == result_code::SUCCESS,
+                  "h4B: first load returns pinned chunk");
+            check(c && c->state == UMMU_CHUNK_RESIDENT && c->real_address != 0,
+                  "h4B: chunk RESIDENT with paddr");
+            check_u64(c ? c->pin_count : 0, 1, "h4B: pin_count == 1");
+            check_u64(h4_tree_chunks(pf), 1, "h4B: tree has 1 chunk");
+            check_u64(g_host_fpa_frames_outstanding, 1,
+                      "h4B: one private frame allocated");
+
+            bool head_ok = true;
+            bool tail_zero = true;
+            if (c) {
+                uint8_t* p = h4_page_va(c);
+                if (std::memcmp(p, src_data, 1000) != 0) head_ok = false;
+                for (size_t i = 1000; i < 4096; ++i) {
+                    if (p[i] != 0) tail_zero = false;
+                }
+            }
+            check(head_ok, "h4B: seeded [0,1000) matches source");
+            check(tail_zero, "h4B: tail [1000,4096) zero-filled (no leak)");
+            h4_unpin(pf, c);
+
+            /* 快路径：同 chunk、不重复分配。 */
+            KURD_t kl2{};
+            chunk* c2 = h4_load(pf, 0, &kl2);
+            check(c2 == c && kl2.result == result_code::SUCCESS,
+                  "h4B: second load returns same chunk");
+            check_u64(c2 ? c2->pin_count : 0, 1, "h4B: second load pin_count == 1");
+            check_u64(g_host_fpa_frames_outstanding, 1,
+                      "h4B: second load allocates no new frame");
+            check_u64(h4_tree_chunks(pf), 1, "h4B: still 1 chunk");
+            h4_unpin(pf, c2);
+
+            /* 越界/错对齐/out_kurd 空：失败且不产生 pin/帧。 */
+            KURD_t ke{};
+            check(h4_load(pf, 4096, &ke) == nullptr &&
+                      ke.result != result_code::SUCCESS,
+                  "h4B: off==window_size rejected");
+            check(h4_load(pf, 1, &ke) == nullptr &&
+                      ke.result != result_code::SUCCESS,
+                  "h4B: unaligned off rejected");
+            check(pf->host.ops->chunk_load_or_found(&pf->host, 0, nullptr)
+                      == nullptr,
+                  "h4B: null out_kurd rejected");
+            check_u64(g_host_fpa_frames_outstanding, 1,
+                      "h4B: rejected loads allocate no frame");
+
+            h4_release(pf);
+            check_u64(g_host_fpa_frames_outstanding, 0,
+                      "h4B: release frees private frame");
+            check_u64(src->i_count, src_ref_base,
+                      "h4B: release drops source ref");
+        }
+    }
+
+    /* ── C. 跨页窗口（8192）：第二页局部播种 + 其余零；未触达页不分配 ── */
+    {
+        KURD_t k{};
+        content_host_t* h = vfs_private_file_create(src, 0, 5000, 8192, k);
+        check(h != nullptr, "h4C: create 2-page window host");
+        if (h) {
+            private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+            check(pf->host.ops->range_ok(&pf->host, 4096, 4096),
+                  "h4C: range_ok(4096,4096) true in 8192 window");
+            check(!pf->host.ops->range_ok(&pf->host, 4096, 4097),
+                  "h4C: range_ok(4096,4097) false");
+            check(pf->host.ops->range_ok(&pf->host, 0, 8192),
+                  "h4C: range_ok(0,8192) true");
+
+            /* 先触达第二页：第一页仍未分配。 */
+            KURD_t k2{};
+            chunk* c1 = h4_load(pf, 4096, &k2);
+            check(c1 != nullptr && k2.result == result_code::SUCCESS,
+                  "h4C: load page 4096");
+            check_u64(h4_tree_chunks(pf), 1,
+                      "h4C: untouched page 0 not allocated");
+            check_u64(g_host_fpa_frames_outstanding, 1,
+                      "h4C: one frame for page 4096 only");
+            bool p2_ok = true;
+            bool p2_tail_zero = true;
+            if (c1) {
+                uint8_t* p = h4_page_va(c1);
+                if (std::memcmp(p, src_data + 4096, 904) != 0) p2_ok = false;
+                for (size_t i = 904; i < 4096; ++i) {
+                    if (p[i] != 0) p2_tail_zero = false;
+                }
+            }
+            check(p2_ok, "h4C: page 4096 seeded [0,904) matches source");
+            check(p2_tail_zero, "h4C: page 4096 tail [904,4096) zero");
+            h4_unpin(pf, c1);
+
+            /* 再触达第一页：整页来自源。 */
+            KURD_t k0{};
+            chunk* c0 = h4_load(pf, 0, &k0);
+            check(c0 != nullptr && k0.result == result_code::SUCCESS,
+                  "h4C: load page 0");
+            check_u64(h4_tree_chunks(pf), 2, "h4C: both pages allocated");
+            check_u64(g_host_fpa_frames_outstanding, 2, "h4C: 2 frames");
+            check(c0 && std::memcmp(h4_page_va(c0), src_data, 4096) == 0,
+                  "h4C: page 0 bytes match source");
+            h4_unpin(pf, c0);
+
+            /* 两页快路径复用。 */
+            chunk* c1b = h4_load(pf, 4096, &k2);
+            chunk* c0b = h4_load(pf, 0, &k0);
+            check(c1b == c1 && c0b == c0, "h4C: fast path reuses chunks");
+            h4_unpin(pf, c1b);
+            h4_unpin(pf, c0b);
+            check_u64(g_host_fpa_frames_outstanding, 2,
+                      "h4C: no duplicate allocation");
+
+            h4_release(pf);
+            check_u64(g_host_fpa_frames_outstanding, 0,
+                      "h4C: release frees both frames");
+            check_u64(src->i_count, src_ref_base,
+                      "h4C: release drops source ref");
+        }
+    }
+
+    /* ── D1. C9：源稀疏洞 → private 读出全零，源不分配页/nr_pages 不变 ── */
+    {
+        file_t* fd_sp = nullptr;
+        check(vfs_open(view, nullptr, "/sparse", O_CREAT | O_RDWR, 0644, &fd_sp)
+                  == 0, "h4D1: open /sparse");
+        if (fd_sp) {
+            inode_t* sp = fd_sp->f_inode;
+            check(vfs_truncate(view, nullptr, "/sparse", 8192) == 0,
+                  "h4D1: truncate sparse to 8192");
+            const uint64_t nr_before = info->nr_pages;
+            const int frames_before = g_frames_outstanding;
+            const uint32_t sp_ref_base = sp->i_count;
+            check_u64(h3_tree_chunks(sp), 0, "h4D1: sparse source tree empty");
+
+            KURD_t k{};
+            content_host_t* h = vfs_private_file_create(sp, 0, 8192, 8192, k);
+            check(h != nullptr, "h4D1: create private host over sparse inode");
+            if (h) {
+                private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+                KURD_t k0{};
+                chunk* c0 = h4_load(pf, 0, &k0);
+                KURD_t k1{};
+                chunk* c1 = h4_load(pf, 4096, &k1);
+                check(c0 != nullptr && c1 != nullptr,
+                      "h4D1: fault both sparse pages");
+                check(c0 && h3_all_zero(h4_page_va(c0), 4096),
+                      "h4D1: page 0 from hole is all zero");
+                check(c1 && h3_all_zero(h4_page_va(c1), 4096),
+                      "h4D1: page 4096 from hole is all zero");
+                check_u64(h3_tree_chunks(sp), 0,
+                          "h4D1: source tree still has no chunk");
+                check_u64(info->nr_pages, nr_before,
+                          "h4D1: source sb nr_pages unchanged");
+                check_u64(g_frames_outstanding, (uint64_t)frames_before,
+                          "h4D1: no source frame allocated");
+                h4_unpin(pf, c0);
+                h4_unpin(pf, c1);
+                h4_release(pf);
+                check_u64(sp->i_count, sp_ref_base,
+                          "h4D1: source ref restored");
+                check_u64(g_host_fpa_frames_outstanding, 0,
+                          "h4D1: private frames freed");
+            }
+            vfs_file_put(fd_sp);
+            check(vfs_unlink(view, nullptr, "/sparse") == 0,
+                  "h4D1: unlink /sparse");
+        }
+    }
+
+    /* ── D2. C9：改私有页后源 inode 内容不变（不回写源缓存）── */
+    {
+        KURD_t k{};
+        content_host_t* h = vfs_private_file_create(src, 0, 4096, 4096, k);
+        check(h != nullptr, "h4D2: create private host over /src");
+        if (h) {
+            private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+            chunk* src_chunk = nullptr;
+            {
+                spinlock_interrupt_about_guard g(src->host.lock);
+                src_chunk = src->tree.pages.find(0);
+            }
+            check(src_chunk != nullptr && src_chunk->real_address != 0,
+                  "h4D2: source page 0 is resident");
+
+            KURD_t kl{};
+            chunk* pc = h4_load(pf, 0, &kl);
+            check(pc != nullptr && kl.result == result_code::SUCCESS,
+                  "h4D2: load private page 0");
+            check(pc && src_chunk &&
+                      pc->real_address != src_chunk->real_address,
+                  "h4D2: private frame is a distinct copy");
+            if (pc) {
+                std::memset(h4_page_va(pc), 0xA5, 4096);
+            }
+            h4_unpin(pf, pc);
+
+            static uint8_t back[4096];
+            check(tmpfs_pages_read(src, 0, back, sizeof back)
+                      == (int64_t)sizeof back,
+                  "h4D2: read source page 0 back");
+            check(std::memcmp(back, src_data, 4096) == 0,
+                  "h4D2: source content unchanged after private write");
+            check(src_chunk &&
+                      std::memcmp(h4_page_va(src_chunk), src_data, 4096)
+                          == 0,
+                  "h4D2: source cache frame unchanged");
+
+            h4_release(pf);
+            check_u64(g_host_fpa_frames_outstanding, 0,
+                      "h4D2: private frame freed");
+            check_u64(src->i_count, src_ref_base,
+                      "h4D2: source ref restored");
+        }
+    }
+
+    /* ── E1. 短读口径：创建后源被 truncate 缩短，剩余页保持零填充 ── */
+    {
+        static uint8_t shr[1000];
+        for (size_t i = 0; i < sizeof shr; ++i) {
+            shr[i] = static_cast<uint8_t>((i * 13u + 7u) & 0xffu);
+        }
+        file_t* fd_shr = nullptr;
+        check(vfs_open(view, nullptr, "/shr", O_CREAT | O_RDWR, 0644, &fd_shr)
+                  == 0, "h4E1: open /shr");
+        if (fd_shr) {
+            inode_t* sh = fd_shr->f_inode;
+            check(vfs_write(fd_shr, shr, sizeof shr) == (int64_t)sizeof shr,
+                  "h4E1: write 1000 bytes");
+            KURD_t k{};
+            content_host_t* h = vfs_private_file_create(sh, 0, 1000, 4096, k);
+            check(h != nullptr, "h4E1: create private host");
+            if (h) {
+                private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+                check(vfs_truncate(view, nullptr, "/shr", 100) == 0,
+                      "h4E1: shrink source to 100");
+                KURD_t kl{};
+                chunk* c = h4_load(pf, 0, &kl);
+                check(c != nullptr && kl.result == result_code::SUCCESS,
+                      "h4E1: load with shortened source succeeds");
+                bool ok = true;
+                if (c) {
+                    uint8_t* p = h4_page_va(c);
+                    if (std::memcmp(p, shr, 100) != 0) ok = false;
+                    for (size_t i = 100; i < 4096; ++i) {
+                        if (p[i] != 0) ok = false;
+                    }
+                }
+                check(ok, "h4E1: short read keeps [0,100) and zeros tail");
+                h4_unpin(pf, c);
+                h4_release(pf);
+                check_u64(g_host_fpa_frames_outstanding, 0,
+                          "h4E1: frame freed");
+            }
+            vfs_file_put(fd_shr);
+            check(vfs_unlink(view, nullptr, "/shr") == 0, "h4E1: unlink /shr");
+        }
+    }
+
+    /* ── E2. release 非驻留：不把槽编码当物理帧 free（TODO H-6）── */
+    {
+        KURD_t k{};
+        content_host_t* h = vfs_private_file_create(src, 0, 4096, 4096, k);
+        check(h != nullptr, "h4E2: create host for swap-release test");
+        if (h) {
+            private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+            KURD_t kl{};
+            chunk* c = h4_load(pf, 0, &kl);
+            check(c != nullptr, "h4E2: load page 0");
+            if (c) {
+                const uint64_t pa = c->real_address;
+                check_u64(g_host_fpa_frames_outstanding, 1,
+                          "h4E2: one frame before simulated swap-out");
+                (void)FreePagesAllocator::free(pa, 4096, /*exact=*/true);
+                {
+                    spinlock_interrupt_about_guard g(pf->host.lock);
+                    c->state = UMMU_CHUNK_SWAPPED;
+                    c->real_address = 0x00AB000000000001ull;
+                    c->pin_count = 0;
+                }
+                check_u64(g_host_fpa_frames_outstanding, 0,
+                          "h4E2: frame already returned on swap-out");
+                h4_release(pf);   /* must not free slot encoding */
+                check_u64(g_host_fpa_frames_outstanding, 0,
+                          "h4E2: release non-resident frees no frame");
+            } else {
+                h4_release(pf);
+            }
+            check_u64(src->i_count, src_ref_base,
+                      "h4E2: source ref restored");
+        }
+    }
+
+    /* ── F. 收尾：源文件与挂载归零 ── */
+    vfs_file_put(fd_src);
+    check(vfs_unlink(view, nullptr, "/src") == 0, "h4: unlink /src");
+    check_u64(info->nr_pages, 0, "h4: all tmpfs pages released");
+    check_u64(g_frames_outstanding, 0, "h4: no tmpfs frame leak");
+    check_u64(g_host_fpa_frames_outstanding, 0, "h4: no FPA frame leak");
+
+    root_ino->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "h4: umount /");
+    check_u64(g_dcache.nr_entries, 0, "h4: dcache empty");
+    check_u64(g_inode_hash.nr_inodes, 0, "h4: inode_hash empty");
+    vfs_view_put(view);
+}
+
 /* ══════════════════════════════════════════════════════════════════════════
  * H-3：tmpfs 页路径收敛 + 稀疏 #PF 懒分配 + max_pages 逻辑容量计费（D11）
  *
@@ -5058,6 +5532,9 @@ int main()
 
     // ── 14r. H-3：tmpfs 页路径收敛 + 稀疏 #PF 懒分配 + max_pages 逻辑容量 ──
     test_h3_lazy_and_capacity();
+
+    // ── 14s. H-4：private_file_t 懒播种宿主（VFS 侧）──
+    test_h4_private_file_host();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

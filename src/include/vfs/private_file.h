@@ -1,0 +1,72 @@
+#pragma once
+
+/* ────────────────────────────────────────────────────────────────────────
+ * vfs/private_file.h — private_file_t：有 inode 背衬的私有窗口宿主（H-4）
+ *
+ * 归属（uelf_three_host_lazy_load_draft.md §5.3 / D7）：
+ *   声明与实现都在 VFS 侧，`ummu/host.h` 只保留通用 content_host_t /
+ *   content_host_ops；本类型不反向污染 UMMU 核心，也不依赖 tmpfs 私有结构。
+ *
+ * 语义：
+ *   · 窗口开头 [0, file_bytes) 的字节来自源 inode 的 [source_off,
+ *     source_off + file_bytes)（页对齐源偏移；file_bytes 可非页对齐）；
+ *   · 窗口其余 [file_bytes, window_size) 为私有零页（BSS / 文件尾 padding）；
+ *   · 首次缺页（chunk_load_or_found）时经 vfs_inode_read_kernel 从源 inode
+ *     懒播种到私有页；**不分配源页、不回填/修改源页缓存**（C9 两个都是，
+ *     D13），只要读不改写源 inode；
+ *   · 写入只进私有 chunk，不回写源 inode（因此不实现 sync）。
+ *
+ * 生命周期：
+ *   · 创建返回 content_host_t*（host.refcount == 1 的创建引用），不分配任何
+ *     chunk/物理帧、不读文件内容；创建失败返回 nullptr 并写错误 KURD；
+ *   · 调用方 bind 成功后用 ummu_host_put 放弃创建引用；refcount 归零由
+ *     host.ops->release 回收树/帧、摘存活链、vfs_inode_put 源 inode 并 delete。
+ *
+ * 锁纪律（Docs/LockDiscipline.md）：
+ *   · host.lock 只保护 tree.pages / refcount / rmap；分配、清零、源 inode
+ *     读取、FPA 释放都在锁外完成；
+ *   · release 由 ummu 在 host.lock 释放后调用，本回调不反向重入 host.lock。
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "abi/os_error_definitions.h"   /* KURD_t */
+#include "ummu/host.h"                  /* content_host_t / content_host_ops */
+#include "ummu/content_tree.h"          /* content_tree（内联成员） */
+
+struct inode_t;
+
+struct private_file_t {
+    /* ⚠️ 必须是首成员（偏移 0）：ops 回调通过 reinterpret_cast 从
+     * content_host_t* 回投到本类型。改布局会静默读错字段。 */
+    content_host_t host;          /* klass = CONTENT_PRIVATE_FILE；window_size = 窗口字节数 */
+
+    content_tree   tree;          /* 私有页真相；创建时 publish 到存活链 */
+
+    struct inode_t* source_inode; /* 持有 VFS 引用（vfs_inode_get），release 时 put */
+    uint64_t       source_off;    /* 源 inode 内起始字节偏移（页对齐） */
+    uint64_t       file_bytes;    /* 窗口开头多少字节来自源 inode（span_file / partial） */
+
+    private_file_t() = default;
+    private_file_t(const private_file_t&) = delete;
+    private_file_t& operator=(const private_file_t&) = delete;
+};
+
+static_assert(offsetof(private_file_t, host) == 0,
+              "content_host_t 必须是 private_file_t 的首成员（偏移 0）");
+
+/* ── 创建工厂（VFS 侧实现：src/vfs/private_file.cpp）──
+ * 校验：
+ *   · src 非空；window_bytes > 0 且 4K 对齐；source_off 4K 对齐；
+ *   · file_bytes <= window_bytes；source_off + file_bytes 无溢出且
+ *     <= src->i_size（i_lock 下快照）。
+ * 成功返回 &pf->host（refcount=1 创建引用）；不分配 chunk/frame、不读内容。
+ * 失败返回 nullptr，kurd 写测试期 FETCH_PAGE 类错误码
+ * （TODO(0.2 收尾: KURD 统一编排清算)）。 */
+content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
+                                        uint64_t file_bytes,
+                                        uint64_t window_bytes, KURD_t& kurd);
+
+/* private_file_t 的 content_host_ops 表。 */
+const content_host_ops* vfs_private_file_host_ops();
