@@ -27,16 +27,26 @@ namespace {
 
 inline int fd_errno(int64_t e) { return -static_cast<int>(e); }
 
-/* fd 是否落在用户可见的合法范围 [VFS_FD_FIRST, VFS_FD_MAX)。
- * D-3 起 FIRST = 0，所以这里只挡负值与 >= 256 的巨值。 */
+/* fd 是否落在合法编号空间 [VFS_FD_FIRST, VFS_FD_LIMIT)。
+ * VFS_FD_LIMIT = 2^31（int 能表达的全部非负值），所以对 `int` 入参实际只挡负值；
+ * 保留上限比较是为了「上限一旦收紧，这里自动生效」，不写死成 `fd >= 0`。 */
 inline bool fd_in_range(int fd)
 {
     return fd >= static_cast<int>(VFS_FD_FIRST) &&
-           static_cast<uint32_t>(fd) < VFS_FD_MAX;
+           static_cast<uint32_t>(fd) < VFS_FD_LIMIT;
 }
 
 }  // namespace
 
+/* 分配最小空位 fd。
+ *
+ * 每进程 fd 数暂定无限（设计方 2026-12-14），因此这里**没有表满判定**：
+ * 常规路径只会因 rb 节点分配失败返回 -ENOMEM。`-EMFILE` 只剩「编号耗尽
+ * 2^31」这一条不可达的理论路径，保留是为了不把「无上限」偷换成「无错误码」。
+ *
+ * 最小空位靠 rb_map 的中序遍历（键升序）一次扫描得到：第 i 个键不等于 i
+ * 时，i 就是最小空位；全是 0..n-1 时下一个空位是 n。O(open_fds) 一次，
+ * 暂不引入 next_fd 提示字段——没有测量数据证明这是热点（同 D-d 的口径）。 */
 int vfs_fd_alloc(process* p, file_t* file, int* out_fd)
 {
     if (p == nullptr || file == nullptr || out_fd == nullptr)
@@ -45,15 +55,16 @@ int vfs_fd_alloc(process* p, file_t* file, int* out_fd)
     uint32_t fd = VFS_FD_FIRST;
     {
         kmutex_guard g(p->fd_lock);
-        for (; fd < VFS_FD_MAX; ++fd) {
-            if (p->fds.contains(fd)) continue;
-            /* 已经 contains 过：失败只可能是节点分配失败（/EMFILE 之前先判满）。 */
-            if (!p->fds.insert(fd, file)) return fd_errno(ENOMEM_V);
-            break;
+        for (auto it = p->fds.begin(); it != p->fds.end(); ++it) {
+            if (it->key != fd) break;       /* 出现空位：fd 就是最小的那个 */
+            ++fd;
+            if (fd >= VFS_FD_LIMIT) break;  /* 编号耗尽（理论路径） */
         }
+        /* 表空时循环不进；键恰为 0..n-1 时循环走完后 fd = n。 */
+        if (fd >= VFS_FD_LIMIT) return fd_errno(EMFILE_V);
+        /* 已经确认 fd 空位：失败只可能是节点分配失败 → ENOMEM。 */
+        if (!p->fds.insert(fd, file)) return fd_errno(ENOMEM_V);
     }
-
-    if (fd >= VFS_FD_MAX) return fd_errno(EMFILE_V);
 
     *out_fd = static_cast<int>(fd);
     return 0;

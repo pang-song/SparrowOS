@@ -1163,9 +1163,9 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
  *       §2（fd 表）、§6（明确不做）；WBS M3-3 / §13 D-3。
  *
  * 三条共同边界：
- *   · **fd 0..255 全走 VFS 表**（D-3 起 D12 废止）：0/1/2 是进程创建时装上的
- *     普通 tmpfs 文件，`read(0)` 读到 EOF 返回 0、`close(1)` 合法，越界或
- *     不存在 → -EBADF。
+ *   · **fd 全走 VFS 表**（D-3 起 D12 废止；fd 数暂定无限，2026-12-14）：
+ *     0/1/2 是进程创建时装上的普通 tmpfs 文件，`read(0)` 读到 EOF 返回 0、
+ *     `close(1)` 合法，编号非法或表项不存在 → -EBADF。
  *   · **没有 view 就没有路径**：`p->view == nullptr` 时 openat → -ENOENT，
  *     不偷偷落到某个 default view（Q16 口径）。
  *   · **用户指针只经 user_mem**：坏页 / 非驻留 / 不可写 → -EFAULT，绝不在
@@ -1183,12 +1183,13 @@ constexpr uint64_t USYS_PATH_MAX  = 1024;
 /* read / write 每次搬进/搬出内核缓冲的块大小（栈上，无堆分配）。 */
 constexpr uint64_t USYS_VFS_CHUNK = 1024;
 
-/* fd 参数是否落在用户可见的 VFS 区间 [0, VFS_FD_MAX)。
- * 先在这里挡一次：uint64 → int 的窄化转换对巨值会截断成「像 3 的 fd」，
- * 不能把截断后的值交给 vfs_fd_get 判。D-3 起下界是 0（0/1/2 是普通表项）。 */
+/* fd 参数是否落在用户可见的 VFS 编号空间 [0, VFS_FD_LIMIT)。
+ * 先在这里挡一次：uint64 → int 的窄化转换对巨值会截断成「像是个小 fd」，
+ * 不能把截断后的值交给 vfs_fd_get 判。每进程 fd 数暂定无限（2026-12-14），
+ * 这里只挡 int 表达不了的值与负数语义（rdi 是 uint64，负 fd 会变成巨值）。 */
 inline bool vfs_fd_arg_ok(uint64_t fd)
 {
-    return fd < (uint64_t)VFS_FD_MAX;
+    return fd < (uint64_t)VFS_FD_LIMIT;
 }
 
 /* 从用户 VA 拷 NUL 结尾路径到内核 dst（cap 字节，含 NUL）。
@@ -1221,8 +1222,8 @@ int copy_cstr_from_user(process* p, uint64_t uva, char* dst, uint64_t cap)
 
 /* ── openat(2)：rdi=dirfd, rsi=用户路径, rdx=flags, rcx=mode ──
  * dirfd 只认 AT_FDCWD（真 dirfd 语义未做）；绝对路径直接 walk，
- * 相对路径从 process::cwd 解析（D14）。成功返回 fd（0..255，
- * 0/1/2 已被标准文件占住，所以通常是 3 起）；失败 -errno。 */
+ * 相对路径从 process::cwd 解析（D14）。成功返回 fd（最小空位；0/1/2 已被
+ * 标准文件占住，所以通常是 3 起）；失败 -errno。 */
 int64_t do_openat(process* p, x64_standard_context_v2* frame)
 {
     const int64_t  dirfd    = (int64_t)frame->rdi;
@@ -1402,7 +1403,7 @@ int64_t do_read(process* p, x64_standard_context_v2* frame)
     const uint64_t len = frame->rdx;
 
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] read: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
+        pr_warn("[usys] read: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1454,7 +1455,7 @@ int64_t do_read(process* p, x64_standard_context_v2* frame)
 int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
 {
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] write: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
+        pr_warn("[usys] write: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1503,7 +1504,7 @@ int64_t do_close(process* p, x64_standard_context_v2* frame)
 {
     const uint64_t fd = frame->rdi;
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] close: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
+        pr_warn("[usys] close: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1518,7 +1519,7 @@ int64_t do_lseek(process* p, x64_standard_context_v2* frame)
     const int      whence = (int)frame->rdx;
 
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] lseek: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
+        pr_warn("[usys] lseek: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }
@@ -1540,7 +1541,7 @@ int64_t do_fstat(process* p, x64_standard_context_v2* frame)
     const uint64_t uva = frame->rsi;
 
     if (!vfs_fd_arg_ok(fd)) {
-        pr_warn("[usys] fstat: bad fd=%llu (vfs fd 0..255) -> EBADF\n",
+        pr_warn("[usys] fstat: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
         return -EBADF_V;
     }

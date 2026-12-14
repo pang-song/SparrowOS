@@ -292,7 +292,7 @@ VFS 预期睡眠锁序（外 → 内）：
 | `inode::i_lock` | spinlock | `i_size / i_nlink / i_flags / 时间戳` | VFS | 内层：`d_lock > i_lock`；锁内不拷用户 | 同上（2026-12-13） |
 | `file::f_lock` | spinlock | `f_pos` | VFS | **叶锁，不嵌套**：快照/更新完即放，再进 `host.lock` 等页操作（§3.3） | 同上（2026-12-13） |
 | `process::cwd_lock` | spinlock | `process.cwd`（mnt+dentry 引用）替换；线程组共享 | VFS / scheduler（per-process） | 见 §3.2 VFS 行；**锁内只做 `old = cwd; cwd = new;` 的结构体换出**；walk / `path_get` / `path_put` 必须在锁外（先快照再解析） | **0.2.0.x D-1 落地 2026-12-14** |
-| `process::fd_lock` | `kmutex`（可睡眠） | `process.fds`（fd 0..255 → file_t* 红黑树，0/1/2 也是普通表项）的分配/查找/摘除；节点存 file_t*，可共享同一 file_t | VFS / scheduler（per-process） | **叶睡眠锁**：不与 `s_vfs_lock` / `i_rwsem` 或任何自旋锁嵌套；锁内允许 rb 节点分配（§3.4.1 受控例外）；**持锁只做树操作 + `vfs_file_get`，I/O 与 `vfs_file_put` 必须出锁** | **0.2.0.1 新增（M3-1）2026-12-13**；**2026-12-14 D-3 起 fd 空间 [0,256)，无 0/1/2 特例** |
+| `process::fd_lock` | `kmutex`（可睡眠） | `process.fds`（fd → `file_t*` 红黑树，0/1/2 也是普通表项；**每进程 fd 数暂定无限**，只剩 int 的 2^31 物理边界）的分配/查找/摘除；节点存 file_t*，可共享同一 file_t | VFS / scheduler（per-process） | **叶睡眠锁**：不与 `s_vfs_lock` / `i_rwsem` 或任何自旋锁嵌套；锁内允许 rb 节点分配（§3.4.1 受控例外）；**持锁只做树操作 + `vfs_file_get`，I/O 与 `vfs_file_put` 必须出锁** | **0.2.0.1 新增（M3-1）2026-12-13**；**2026-12-14 D-3 起无 0/1/2 特例**；**2026-12-14（0.2.0.2）取消 256 槽上限** |
 | `handle_table::bucket_lock` | spinlock | handle → `file_t` 桶链（handle 永不复用） | VFS 全局 | 见 §3.2 VFS 行；持锁只做链操作，`file_t` 释放出锁 | 同上（2026-12-13） |
 | `tmpfs_sb_info` 计数 | 原子（实现前定；先按原子登记，候选备选 `sb->s_lock`） | `nr_inodes / nr_pages` 计费与 ENOSPC 判据 | tmpfs 后端 | **不参与嵌套**；单写者类的加减用原子，不套任何锁 | 同上（2026-12-13） |
 | `bitmap::bitmap_rwlock` / `used_bit_count_lock` | rwlock / spinlock | 位图本体 / 计数 | lib | 待补 | 待登记 |
@@ -314,6 +314,9 @@ VFS 预期睡眠锁序（外 → 内）：
 > 随 `out_ring` / `process::out[2]` 整体删除而消失，不再登记——用户输出改走
 > `/stdout.txt`、`/stderr.txt`（fd 1/2 是普通表项，D-3/D15），没有环锁可排。
 > 同批把 `process::fd_lock` 的保护对象从「fd≥3」改为「fd 0..255」。
+> **2026-12-14（0.2.0.2 前置）再改**：保护对象去掉 256 槽上限，改为「fd 表」——
+> `process::fds` 不再有每进程 fd 上限（设计方拍板「暂定无限」），`vfs_fd_alloc`
+> 只在 rb 节点分配失败时返回 `-ENOMEM`，`-EMFILE` 仅剩编号耗尽 2^31 的理论路径。
 
 **memory 子系统自旋锁总序（2026-12-07 登记）**：
 

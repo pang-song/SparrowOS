@@ -3,10 +3,14 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/fd_table.h — 每进程 fd 表（0.2.0.1 立表，0.2.0.x D-3 正规化）
  *
- * 形状：`process::fds` = `rb_map<uint32_t, file_t*>`，键 = fd（0..255），
- * 值 = `file_t*`。节点存指针而不是内嵌 file_t，所以两个表项可以共享同一个
- * file_t（每个表项各持 1 个 f_count）；0.2.0.1 没有 dup，但结构从一开始
- * 就允许共享。
+ * 形状：`process::fds` = `rb_map<uint32_t, file_t*>`，键 = fd，值 = `file_t*`。
+ * 节点存指针而不是内嵌 file_t，所以两个表项可以共享同一个 file_t（每个表项
+ * 各持 1 个 f_count）；0.2.0.1 没有 dup，但结构从一开始就允许共享。
+ *
+ * **fd 数暂定无限（设计方 2026-12-14）**：不设每进程 fd 上限，只保留
+ * 「fd 用 int 传递」这一物理边界（[0, 2^31)），且不因此产生 `-EMFILE` 语义
+ * （编号耗尽不可达）。将来的每进程上限由 RLIMIT_NOFILE / 资源记账世代引入，
+ * 不在这里加「够用就好」的假上限。
  *
  * **D12 已废止（2026-12-14，D-3）**：0/1/2 不再是 console 特例，而是普通
  * 表项——进程创建时依次装上 `/stdin.txt`（只读）、`/stdout.txt`、
@@ -24,19 +28,24 @@ struct process;
 struct file_t;
 
 inline constexpr uint32_t VFS_FD_FIRST = 0;    // D-3 起 0/1/2 也是普通表项
-inline constexpr uint32_t VFS_FD_MAX   = 256;  // 合法 fd 范围 [0, 256)
+
+/* fd 编号空间的物理边界：内核 API 用 `int` 传 fd，所以最大 0x7FFFFFFF。
+ * 这是**类型边界**，不是配额——不设每进程 fd 上限（2026-12-14 拍板）。 */
+inline constexpr uint32_t VFS_FD_LIMIT = 0x80000000u;   // 合法 fd ∈ [0, 2^31)
 
 /* 分配最小空位 fd（从 0 起）。
  * 成功：0，*out_fd = fd；表项**接管 file 的 1 个引用**（不额外 get）。
- * 失败：-EINVAL（file == nullptr）/ -EMFILE（无空位）/ -ENOMEM（该 fd 的 rb 节点分配失败）；
- *       失败不消费引用、不改表。 */
+ * 失败：-EINVAL（file == nullptr）/ -ENOMEM（该 fd 的 rb 节点分配失败）/ 
+ *       -EMFILE（fd 编号耗尽 2^31，不可达的理论路径）；
+ *       失败不消费引用、不改表。
+ * 每进程 fd 数暂定无限（2026-12-14 拍板），所以正常路径不存在「表满」。 */
 int vfs_fd_alloc(process* p, file_t* file, int* out_fd);
 
 /* 查 fd 并取一个**临时引用**（成功 = 0，*out 由调用者 vfs_file_put）。
- * fd 越界（<0 或 >= VFS_FD_MAX）或表项不存在 → -EBADF。 */
+ * fd 为负 / 超出 int 可表示范围，或表项不存在 → -EBADF。 */
 int vfs_fd_get(process* p, int fd, file_t** out);
 
-/* 关闭 fd：摘表项 → 放引用。越界 / 不存在 → -EBADF。 */
+/* 关闭 fd：摘表项 → 放引用。非法 / 不存在 → -EBADF。 */
 int vfs_fd_close(process* p, int fd);
 
 /* 收尸：关闭全部 fd，返回关闭个数。必须把树完全排空

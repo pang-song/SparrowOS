@@ -979,63 +979,67 @@ static void test_fd_table_alloc()
     delete p;
 }
 
-// ── 15. 填满 [0, 256)：第 257 个 -> -EMFILE；close_all 全部排空 ──
-static void test_fd_table_full()
+// ── 15. fd 数暂定无限（2026-12-14）：300 个表项 / 最小空位回填 / close_all 排空 ──
+// 设计方口径：`process::fds` 不设每进程 fd 上限，只剩「fd 用 int 传递」的 2^31
+// 物理边界；所以**常规路径不存在「表满 → EMFILE」**——旧测试按 256 槽判满是
+// 过期口径（0.2.0.1 的 0..255 已由 0.2.0.2 取消）。
+static void test_fd_table_unbounded()
 {
-    const int E_MFILE = -static_cast<int>(EMFILE_V);
-    const uint32_t want = VFS_FD_MAX - VFS_FD_FIRST;      // 256
-
+    constexpr uint32_t kWant = 300;      // 故意越过旧 256 上限
     process* p = new process{};
 
-    // 256 个表项共享同一个 inode（file 仍是 256 个独立对象）。
+    // 300 个表项共享同一个 inode（file 仍是 300 个独立对象）。
     superblock_t* sb = make_sb(0x66660006ull);
     inode_t* ino = sb ? vfs_inode_alloc(sb) : nullptr;
-    check(sb != nullptr && ino != nullptr, "fd full: shared inode fixture");
+    check(sb != nullptr && ino != nullptr, "fd unbounded: shared inode fixture");
     if (!sb || !ino) { vfs_sb_free(sb); delete p; return; }
     ino->i_nlink = 1;
 
-    file_t* files[VFS_FD_MAX - VFS_FD_FIRST] = {};
+    file_t* files[kWant] = {};
     int alloc_fail = 0;
-    int last_fd = -1;
-    for (uint32_t i = 0; i < want; ++i) {
+    for (uint32_t i = 0; i < kWant; ++i) {
         file_t* f = vfs_file_alloc(ino, 0, nullptr);
         if (!f) { ++alloc_fail; break; }
         vfs_file_get(f);   // 测试自留一份观察引用（表项 close 后仍可读 f_count）
         int fd = -1;
-        if (vfs_fd_alloc(p, f, &fd) != 0) {
+        if (vfs_fd_alloc(p, f, &fd) != 0 || fd != static_cast<int>(VFS_FD_FIRST + i)) {
             vfs_file_put(f);
             vfs_file_put(f);
             ++alloc_fail;
             break;
         }
-        if (fd != static_cast<int>(VFS_FD_FIRST + i)) ++alloc_fail;
         files[i] = f;
-        last_fd = fd;
     }
+    check(alloc_fail == 0, "fd unbounded: 300 sequential allocs succeed (no 256 cap)");
+    check_u64(p->fds.size(), kWant, "fd unbounded: table holds all 300 entries");
 
-    check(alloc_fail == 0, "fd full: 256 sequential allocs succeed");
-    check(last_fd == static_cast<int>(VFS_FD_MAX - 1), "fd full: last fd == 255");
-    check_u64(p->fds.size(), want, "fd full: table holds 256 entries");
+    // 最小空位优先：关掉 1 与 299，接着两次分配必须回到 1、再回到 299。
+    check(vfs_fd_close(p, 1) == 0, "fd unbounded: close(fd 1)");
+    check(vfs_fd_close(p, static_cast<int>(kWant - 1)) == 0, "fd unbounded: close(fd 299)");
+    check_u64(p->fds.size(), kWant - 2, "fd unbounded: two entries removed");
 
-    const int E_INVAL = -static_cast<int>(EINVAL_V);
-    (void)E_INVAL;
-    int overflow_fd = -1;
-    check(vfs_fd_alloc(p, files[0], &overflow_fd) == E_MFILE,
-          "fd full: next alloc -> EMFILE");
-    check(overflow_fd == -1, "fd full: EMFILE leaves *out untouched");
-    check_u64(p->fds.size(), want, "fd full: EMFILE does not change the table");
+    // 回填时各再借一份引用给表项，观察引用留在测试手里（否则 file 会被提前销毁）。
+    int re1 = -1, re2 = -1;
+    vfs_file_get(files[1]);
+    check(vfs_fd_alloc(p, files[1], &re1) == 0 && re1 == 1,
+          "fd unbounded: lowest gap reused first (fd 1)");
+    vfs_file_get(files[kWant - 1]);
+    check(vfs_fd_alloc(p, files[kWant - 1], &re2) == 0 &&
+              re2 == static_cast<int>(kWant - 1),
+          "fd unbounded: next gap after that (fd 299)");
+    check_u64(p->fds.size(), kWant, "fd unbounded: table back to 300 entries");
 
-    check_u64(vfs_fd_close_all(p), want, "fd full: close_all closes all 256");
-    check(p->fds.empty(), "fd full: close_all empties the tree");
-    check_u64(p->fds.size(), 0, "fd full: size() == 0 after close_all");
+    check_u64(vfs_fd_close_all(p), kWant, "fd unbounded: close_all closes all 300");
+    check(p->fds.empty(), "fd unbounded: close_all empties the tree");
+    check_u64(p->fds.size(), 0, "fd unbounded: size() == 0 after close_all");
 
     int refs_left = 0;
-    for (uint32_t i = 0; i < want; ++i) {
+    for (uint32_t i = 0; i < kWant; ++i) {
         if (files[i] == nullptr) continue;
         if (files[i]->f_count != 1) ++refs_left;   // 表项那一份已放掉，只剩测试那份
     }
-    check(refs_left == 0, "fd full: every file back to the test's single ref");
-    for (uint32_t i = 0; i < want; ++i) {
+    check(refs_left == 0, "fd unbounded: every file back to the test's single ref");
+    for (uint32_t i = 0; i < kWant; ++i) {
         if (files[i] != nullptr) vfs_file_put(files[i]);
     }
 
@@ -1134,7 +1138,7 @@ int main()
     test_view_mount();
     test_fd_table_empty();
     test_fd_table_alloc();
-    test_fd_table_full();
+    test_fd_table_unbounded();
     test_fd_table_share();
     test_fd_table_get();
 

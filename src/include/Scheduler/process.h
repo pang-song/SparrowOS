@@ -92,9 +92,11 @@ struct process {
     uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
     termination_record_t termination; // 权威原因：exited / fault + 现场
 
-    /* ── fd 表（0.2.0.1，D11/D12）：fd(>=3) → file_t* ──
+    /* ── fd 表（0.2.0.1 D11；fd 数暂定无限，2026-12-14）：fd → file_t* ──
      * 节点里存 file_t*（不是内嵌 file_t），两个表项可共享同一个 file_t；
      * 每个表项各持 1 个 f_count；0/1/2 是普通表项（stdin/stdout/stderr 文件）。
+     * **不设每进程 fd 上限**：编号只受 int 的 2^31 物理边界约束，因此没有
+     * 「表满 → EMFILE」的常规路径；每进程上限留给 RLIMIT_NOFILE 世代。
      * fd_lock 是 kmutex（可睡眠）：锁内允许分配 rb 节点，只做树操作 + vfs_file_get。
      * 见 src/include/vfs/fd_table.h。 */
     rb_map<uint32_t, file_t*> fds;

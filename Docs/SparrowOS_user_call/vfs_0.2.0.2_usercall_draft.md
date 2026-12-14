@@ -82,11 +82,31 @@
 3. 锁口径与 `vfs_read`/`vfs_write` 相同：REG 取 `i_rwsem`（read 共享 / write 独占），
    非 REG 由 fops 自己串行；`f_pos` 不推进、`O_APPEND` 不参与（另见 D-g）。
 
+### D-j 每进程 fd 数暂定无限（已拍板，2026-12-14）
+
+> 设计方原话：**「`process.h` 里面的 `rb_map<uint32_t, file_t*> fds;` 不需要你的
+> 0..255 的限制，这个每个进程的 fd 数目暂定无限」**。
+
+落进本版的写法：
+
+1. `VFS_FD_MAX = 256` 删除，改为 `VFS_FD_LIMIT = 2^31`（**类型边界**，不是配额：
+   fd 用 `int` 传递，最大 0x7FFFFFFF）；**不设每进程 fd 上限**。
+2. `vfs_fd_alloc` 去掉「环形 0..255 找空位 + 表满 `-EMFILE`」：改为 rb_map 中序
+   （键升序）扫一遍取**最小空位**，正常路径只有 rb 节点分配失败 → `-ENOMEM`；
+   `-EMFILE` 只剩「编号耗尽 2^31」这一条不可达的理论路径（保留是为了不把
+   「无上限」偷换成「无错误码」）。
+3. 每进程上限留给 `RLIMIT_NOFILE` / 资源记账世代；在那之前**不加「够用就好」的
+   假上限**，也不为此开提示字段（同 D-d：没有测量数据不加复杂度）。
+4. **测试口径随之改**：`vfs_host_test` 的「填满 256 → EMFILE」用例作废，改为
+   「300 个表项 / 最小空位回填（关 1 与 299 → 再分配得 1、299）/ close_all 排空」。
+   `tmpfs_test` 自己的 `file_t*[256]` 夹具槽是**夹具编号**、不是 `process::fds`，
+   不受本决定影响（`errors.tmt` §7 的 EMFILE 段因此只验夹具，不验内核 fd 表）。
+
 ### D-f `newfstatat` flags 白名单（已定，2026-12-14）
 
 > 设计方追问：*AT_EMPTY_PATH 就算我们现在有 fd 表也无法实现吗？*
 
-**结论：能实现，而且很便宜。** fd 表在 D-3 之后是 0..255 一视同仁的普通表项，
+**结论：能实现，而且很便宜。** fd 表在 D-3 之后一视同仁（每进程 fd 数暂定无限，D-j），
 `AT_EMPTY_PATH` 就是「按 fd 取 `file_t` → `vfs_fstat`」——与既有 `do_fstat`
 同一条路径；`AT_FDCWD` 分支复用 cwd 快照 + `fill_stat`。不需要任何新机制。
 
@@ -115,8 +135,9 @@
 | 事实 | 证据 | 对本版的影响 |
 |---|---|---|
 | 0.2.0 M0–M7 全部判绿，tmpfs 完全体 + 全局 dcache 落地 | `vfs_0_2_0_wbs_draft.md` §18（10 套 `.tmt` 全绿、leakcheck 全 0） | 内核 API 面**已经存在且已证**，本版只是接线，不写新语义 |
-| 0.2.0.1 判绿 + 补票 D-1…D-5 落地 | WBS §12/§14；`out_ring` 已删除 | fd 0..255 一视同仁、cwd 已有、输出走 `/stdout.txt` dump |
+| 0.2.0.1 判绿 + 补票 D-1…D-5 落地 | WBS §12/§14；`out_ring` 已删除 | fd 0/1/2 与其余 fd 一视同仁、cwd 已有、输出走 `/stdout.txt` dump |
 | 已接线 8 个 nr：`read(0)/write(1)/close(3)/fstat(5)/lseek(8)/openat(257)/chdir(80)/getcwd(79)` | `src/include/abi/usercall_abi.h:443+` | 全 class 1 SHADOW；`shadow_try` 门 + `shadow_main` 两处 if 链是共享热点 |
+| 每进程 fd 数**暂定无限**（D-j，2026-12-14 落地）：`VFS_FD_LIMIT = 2^31` 只是 int 类型边界，`vfs_fd_alloc` 中序扫最小空位、常规路径无 `-EMFILE` | `src/include/vfs/fd_table.h`、`src/vfs/fd_table.cpp`、`src/tests/vfs_host_test.cpp` §15 | 本版的 fd 相关断言不得再写「256 槽」口径 |
 | 未接线 16 个（本版目标，见 §3） | `user_syscall_shadow_try` 的门只有 9 个 nr | 每接一批都要同时改门与分派，两处必须同源 |
 | 内核 API 现状：`vfs_mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents/truncate/fallocate/statfs/fsync/fstat` 都在 | `src/include/vfs/{open,namespace,readdir}.h` | 其中 4 类需要**新助手**（§5），其余直接包一层 |
 | 权限/凭据子系统不存在 | R8（WBS §6）：只存 uid/gid，矩阵标「补课前不验」 | 本版口径必须写死 allow-all（D-a） |
@@ -256,8 +277,8 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 
 ## 6. 待拍板（D-g / D-h / D-i）
 
-> **D-d（class 归属）、D-e（`pread/pwrite` 实现）、D-f（`newfstatat` flags）已定**，
-> 结论见 §0，不再列。下面 3 项仍待设计方拍板。
+> **D-d（class 归属）、D-e（`pread/pwrite` 实现）、D-f（`newfstatat` flags）、
+> D-j（每进程 fd 数无限）已定**，结论见 §0，不再列。下面 3 项仍待设计方拍板。
 
 | # | 问题 | 建议 | 不拍的后果 |
 |---|---|---|---|
