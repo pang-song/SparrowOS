@@ -1812,6 +1812,65 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
+ * shadow 门与分派的唯一来源（§8 R1）
+ *
+ * 改动前 `user_syscall_shadow_try` 的白名单与 `user_syscall_shadow_main`
+ * 的 if/else 各写一份 nr 列表：两处漂移会变成「门放行但没分派」→
+ * `unexpected nr`，或「分派了但没放行」→ 落 -ENOSYS。现在只有这张表：
+ * 门查成员（`shadow_nr_handled`），main 查 handler（`shadow_find`）。
+ * 新增/删除一个 nr 只改这一处，门与分派不可能再分叉。
+ *
+ * handler 统一成 (task*, process*, frame*) 形态，签名不同的调用（如
+ * futex_wake 吃 rdi/rsi 标量）在本层转接，表本身保持一列。
+ * ════════════════════════════════════════════════════════════════════════ */
+using shadow_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
+
+int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
+{ return do_write(p, uf); }
+int64_t shadow_h_futex_wake(task* t, process* p, x64_standard_context_v2* uf)
+{ return do_futex_wake(t, p, uf->rdi, uf->rsi); }
+int64_t shadow_h_read(task*, process* p, x64_standard_context_v2* uf)
+{ return do_read(p, uf); }
+int64_t shadow_h_close(task*, process* p, x64_standard_context_v2* uf)
+{ return do_close(p, uf); }
+int64_t shadow_h_lseek(task*, process* p, x64_standard_context_v2* uf)
+{ return do_lseek(p, uf); }
+int64_t shadow_h_fstat(task*, process* p, x64_standard_context_v2* uf)
+{ return do_fstat(p, uf); }
+int64_t shadow_h_openat(task*, process* p, x64_standard_context_v2* uf)
+{ return do_openat(p, uf); }
+int64_t shadow_h_chdir(task*, process* p, x64_standard_context_v2* uf)
+{ return do_chdir(p, uf); }
+int64_t shadow_h_getcwd(task*, process* p, x64_standard_context_v2* uf)
+{ return do_getcwd(p, uf); }
+
+struct shadow_entry {
+    uint64_t         nr;
+    shadow_handler_t fn;
+};
+
+const shadow_entry SHADOW_TABLE[] = {
+    { SPARROW_NR_WRITE,      shadow_h_write      },
+    { SPARROW_NR_FUTEX_WAKE, shadow_h_futex_wake },
+    { SPARROW_NR_READ,       shadow_h_read       },
+    { SPARROW_NR_CLOSE,      shadow_h_close      },
+    { SPARROW_NR_LSEEK,      shadow_h_lseek      },
+    { SPARROW_NR_FSTAT,      shadow_h_fstat      },
+    { SPARROW_NR_OPENAT,     shadow_h_openat     },
+    { SPARROW_NR_CHDIR,      shadow_h_chdir      },
+    { SPARROW_NR_GETCWD,     shadow_h_getcwd     },
+};
+
+const shadow_entry* shadow_find(uint64_t nr)
+{
+    for (const shadow_entry& e : SHADOW_TABLE)
+        if (e.nr == nr) return &e;
+    return nullptr;
+}
+
+inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; }
+
+/* ════════════════════════════════════════════════════════════════════════
  * user_syscall_shadow_main — class 1 SHADOW 影子业务体（priv_stack 上，IF=1）
  *
  * 由 asm 胶水 user_syscall_shadow_entry 调用：rdi = task*，契约 noreturn。
@@ -1838,26 +1897,11 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     obs_note_syscall(t, nr);
 
     int64_t ret;
-    if (nr == SPARROW_NR_WRITE) {
-        ret = do_write(p, uf);            // 读 uf->rdi/rsi/rdx（全 fd 走 VFS，D-3）
-    } else if (nr == SPARROW_NR_FUTEX_WAKE) {
-        ret = do_futex_wake(t, p, uf->rdi, uf->rsi);
-    } else if (nr == SPARROW_NR_READ) {
-        ret = do_read(p, uf);
-    } else if (nr == SPARROW_NR_CLOSE) {
-        ret = do_close(p, uf);
-    } else if (nr == SPARROW_NR_LSEEK) {
-        ret = do_lseek(p, uf);
-    } else if (nr == SPARROW_NR_FSTAT) {
-        ret = do_fstat(p, uf);
-    } else if (nr == SPARROW_NR_OPENAT) {
-        ret = do_openat(p, uf);
-    } else if (nr == SPARROW_NR_CHDIR) {
-        ret = do_chdir(p, uf);
-    } else if (nr == SPARROW_NR_GETCWD) {
-        ret = do_getcwd(p, uf);
+    const shadow_entry* ent = shadow_find(nr);
+    if (ent != nullptr) {
+        ret = ent->fn(t, p, uf);
     } else {
-        /* 不应到达：门只放上面这些 nr 进来。到达即说明入口门漏了，属内核 bug 线索。 */
+        /* 不应到达：门只放表里的 nr 进来。到达即说明入口门漏了，属内核 bug 线索。 */
         pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
                 (unsigned long long)nr, (unsigned long long)t->get_tid());
         ret = -ENOSYS_V;
@@ -1899,15 +1943,9 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     const uint64_t entry_rax = frame->rax;
     if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
     const uint64_t nr = sparrow_syscall_nr(entry_rax);
-    /* 门：write（全 fd 走 VFS，D-3）、futex_wake、以及 0.2.0.1 的 VFS 五个。
+    /* 门：只放 SHADOW_TABLE 里的 nr 进来（与 shadow_main 的分派同源，§8 R1）。
      * 其余 class 1（mmap/mprotect/munmap/brk/thread_spawn）仍走旧直通。 */
-    if (nr != SPARROW_NR_WRITE && nr != SPARROW_NR_FUTEX_WAKE &&
-        nr != SPARROW_NR_READ && nr != SPARROW_NR_CLOSE &&
-        nr != SPARROW_NR_LSEEK && nr != SPARROW_NR_FSTAT &&
-        nr != SPARROW_NR_OPENAT && nr != SPARROW_NR_CHDIR &&
-        nr != SPARROW_NR_GETCWD) {
-        return false;
-    }
+    if (!shadow_nr_handled(nr)) return false;
 
     /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。
      * 交回旧路径，由它统一报错。 */
