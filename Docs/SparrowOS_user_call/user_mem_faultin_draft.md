@@ -104,10 +104,10 @@
 
 ---
 
-## 6. P2 未做
+## 6. P2（本版未做，后续已由独立提交完成）
 
-默认链接脚本仍按既有布局；P2「默认链接脚本页对齐」不在本版。本次也不改
-`uvfs_ns` 的 4 段定位与 per-app 链接脚本。
+本版只做 P1；「默认链接脚本页对齐」作为 P2 在 2026-12-14 由设计方拍板另开
+提交完成（见 §8）。本次不动 `uvfs_ns` 的 4 段定位。
 
 ---
 
@@ -130,3 +130,32 @@
 宿主单测说明：`user_mem` / `ummu_ensure_page` 依赖 `AddressSpace`、PHYACC、
 `FreePagesAllocator` 与 `process`，未进 `src/tests` 的宿主链接集，因此本版以
 TCG 的 `vfs_smoke` / `vfs_ns_smoke` / `ufaultin` 实测覆盖，不另造宿主桩。
+
+---
+
+## 8. P2 follow-up：默认 ELF 布局页对齐（2026-12-14）
+
+P1 之后设计方拍板 P2：**默认用户 ELF 布局改为标准页对齐**，宽松 congruence
+降级为专项测试。内核补页逻辑不再改（本 follow-up 零内核改动）。
+
+| 项 | 内容 |
+|---|---|
+| 新增脚本 | `userland/0.0/link/user_std.ld`：`.text` 从 `0x400000 + ALIGN(SIZEOF_HEADERS, 0x1000)`（0x401000 / offset 0x1000），`.data/.got/.bss` 从 `.text` 页末的下一个整页起（`ALIGN(0x1000)`） |
+| 默认切换 | `ul00_app` / `ul01_app` / `ul01_app_avx512` 默认改 `user_std.ld` |
+| 专项保留 | `ucongruent`（`&g_data` 必须非页对齐，否则 `exit(6)`）与 `ucompat`（非页对齐 FileSiz/MemSiz）**显式**继续用 `user_relaxed.ld` |
+| 删除 | `userland/0.1/apps/uvfs_ns/uvfs_ns_relaxed.ld`（`uvfs_ns` 改走默认 std） |
+| RW 非空保证 | 共享 runtime 新增 `extern "C" __attribute__((used)) char uabi_rw_anchor = 0;`（`.bss` 哨兵）；`uvfs_ns` / `ufaultin` 的 `g_prog_tag` 删除 |
+| 加载器能力 | **不变**：仍接受 congruence（旧镜像 / 专项样本照常加载）；这是构建 profile 默认值调整，不是 UABI 版本变更 |
+
+验证（2026-12-14 实跑，TCG + stock QEMU）：
+
+| 项 | 结果 |
+|----|------|
+| `readelf -lW` 抽查（uhello / uvfs / uvfs_ns / upc_futex / ufaultin） | 所有 PT_LOAD `offset%4K==0`、`vaddr%4K==0`，无 0x180 尾数，无 `MemSiz=0`；`ucongruent` / `ucompat` 仍是 0x180 非页对齐（故意保留） |
+| `scripts/build_image.sh` | EXIT=0（每个程序 `check_elf.sh` 全过） |
+| `user_0_0_4` / `user_0_0_5` | `ucompat` / `ucongruent` 均 `exit=7`，无 PANIC |
+| TCG `--stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
+| SCRIPT `vfs_ns_smoke` / `vfs_smoke` / `tmpfs_smoke` / `user_0_0_0` / `console_ring_0_1` / `ufaultin` / `uthreads_smoke` / `u4_terminate` | 全部 `failed=0`；`UVFS_NS_S1..S4 + ALL_OK`，vfs 两进程 `exit=0` |
+| 宿主 `run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全 PASS |
+| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| SPDB `.tmt` 10 套 | 全 `RESULT=PASS failed=0` |

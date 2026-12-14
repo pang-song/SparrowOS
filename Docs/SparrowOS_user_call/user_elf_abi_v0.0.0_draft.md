@@ -35,7 +35,7 @@ v0.0.0 的用户程序来源**只有一种**：打包在 `initramfs.img` 里的�
 
 ## 1. 严格 ELF ABI（v0.0.0）
 
-### 1.1 v0.0.0 的四条硬约束（0.0.1 已放宽，见下方注记）
+### 1.1 v0.0.0 的四条硬约束（0.0.1 已放宽；P2 起默认构建发页对齐段）
 
 ```
 Offset   % 4096 == 0
@@ -69,6 +69,28 @@ v0.0.0 这四条不是「建议」，是加载器的接受条件；不满足 →
 > 验收：`/tests/ucompat`（`filesz=0x100 / memsz=0x238b`，vaddr 对齐）、
 > `/tests/ucongruent`（两个 LOAD 的 vaddr/offset 都带页内偏移 0x180，
 > 但同余；入口就在非页对齐的段首）。
+
+> **P2（2026-12-14 设计方拍板）——加载器继续接受 congruence，默认构建改发页对齐：**
+>
+> 0.0.1 的放宽记录保留（历史事实），但**默认构建 profile 不再生产宽松布局**：
+> 普通用户程序一律用 `userland/0.0/link/user_std.ld`，两个 PT_LOAD 的
+> `p_offset` / `p_vaddr` 都 4K 对齐（`0x401000 / 0x1000` 起），无 0x180 delta、
+> 无 prot 让位空档。`readelf -lW` 看到的就是标准 ELF 形态。
+>
+> 宽松 congruence 降级为**专项测试**，只有两个程序显式选用
+> `userland/0.0/link/user_relaxed.ld`：
+>
+> | 程序 | 验收点 | 为什么必须宽松 |
+> |---|---|---|
+> | `ucongruent` | 段首 delta / 边界页零填充 / BSS 匿名零页 | `&g_data` 必须非页对齐，否则程序 `exit(6)` |
+> | `ucompat` | 非页对齐 FileSiz/MemSiz 的部分页零填充 | 依赖非页对齐的 RW 段尾 |
+>
+> 内核加载器**能力不变**：仍按 congruence 校验并接受旧镜像 / 专项样本。
+> 这是构建 profile 默认值调整，**不是 UABI 版本变更**。
+>
+> 附带约束：`user_std.ld` 的 RW LOAD 只收 `.data/.got/.bss`，纯 `.rodata`
+> 程序可能没有 RW 内容 → ld 会产出空 PT_LOAD。共享 runtime 用 1 字节
+> `uabi_rw_anchor`（`.bss` 哨兵）钉住 MemSiz > 0。
 
 ### 1.2 其余校验
 

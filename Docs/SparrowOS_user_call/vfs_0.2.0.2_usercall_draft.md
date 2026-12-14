@@ -440,6 +440,8 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
    S3 落地后 `.text` 顶到第三页，共享 `user_relaxed.ld` 写死的 `.data 0x403180`
    会与 `.text` 的 LMA 重叠。per-app 脚本把 `.data` 放到 `.text` 结束后的下一个整页
    + 同样的 `0x180`，congruence 不变。
+   **P2（2026-12-14）已取消该 per-app 脚本**：默认切页对齐 `user_std.ld`，
+   `.data` 天然跟随 `.text` 页数（见 §9.6(d)）。
 3. **S4 的 `pread` 对照取 offset 1**：D-g 用例把文件写成 `XBY`（`pwrite` 覆盖 offset 0、
    `write` 走 append 落到 offset 2）。`pread(fd, buf, 1, 1)` 读到 `B` 才同时证明
    「偏移生效」与「不是顺手拿到 offset 0 的字节」；再配 `lseek(SEEK_CUR)` 前后不变，
@@ -571,13 +573,16 @@ c) **路径上限**：syscall 层用户路径与 symlink target 上限 **1024**
    内核侧链接返回 `-ENAMETOOLONG` —— 该分支不可达（内核侧链接目标同样受 1024 限制）。
    两处都已记录，不在本版扩。
 
-d) **链接脚本**：`uvfs_ns` 仍用 per-app 的 `uvfs_ns_relaxed.ld`（`.text` 跨页，
-   见 §7 偏差 2）。**J6 修订**：共享 `userland/0.0/link/user_relaxed.ld` 也改成
-   「`.data` = `.text` 结束后的下一个整页 + 0x180」的动态放置——旧的固定 `0x403180`
-   等价于「.text ≤ 2 页」的隐性预算，`upc_futex` 原本恰好用满，任何 runtime 增长都会
-   让 `.data` 与 `.text` LMA 重叠。改后所有程序重链，ABI 契约（congruence / 两 LOAD /
-   无 PT_INTERP）不变，`userland/tools/check_elf.sh` 全过。**不再声称「其它程序零影响」**：
-   布局地址随 `.text` 页数漂移，属预期。
+d) **链接脚本**（2026-12-14 P2 修订）：默认已切 `userland/0.0/link/user_std.ld`
+   页对齐布局（两个 PT_LOAD 的 `p_offset` / `p_vaddr` 都 4K 对齐，无 0x180 delta、
+   无 prot 让位空档）。`userland/0.0/link/user_relaxed.ld` **只留给** `ucongruent` /
+   `ucompat` 两个宽松 ABI 专项样本；`uvfs_ns` 的 per-app 脚本
+   `apps/uvfs_ns/uvfs_ns_relaxed.ld` **已删除**，本程序改走默认 std。
+   历史脉络：J6 曾把共享 `user_relaxed.ld` 的 `.data` 改成「`.text` 结束后的下一个
+   整页 + 0x180」的动态放置，以摆脱「`.text ≤ 2 页`」的隐性地址预算；P2 之后
+   该动态规则只服务宽松样本（它们仍可能长大），普通程序不再依赖。
+   ABI 契约（congruence / 两 LOAD / 无 PT_INTERP）不变，
+   `userland/tools/check_elf.sh` 全过。
 
 e) **用户态缓冲纪律（2026-12-14 修订）**：内核 `read_span` / `write_span` 已在
     PTE 缺失时**同步补页**（复用 #PF 取页核心，见

@@ -95,29 +95,41 @@
 v0.0 用户程序沿用严格 ELF ABI（对用户程序同样生效）：
 
 - `ET_EXEC`、静态、无 `PT_INTERP`；
-- 每个 `PT_LOAD`：`Offset/VirtAddr/FileSiz/MemSiz` 4K 对齐，`MemSiz >= FileSiz`；
+- 每个 `PT_LOAD`：`Offset/VirtAddr` 4K 对齐（默认脚本），`MemSiz >= FileSiz`，`MemSiz > 0`；
 - 段不重叠；`e_entry` 落在可执行段内；
 - 加载器运行期再校验一遍（不信文件）。
+
+**脚本分工（2026-12-14 P2 设计方拍板）：**
+
+| 脚本 | 用途 | 布局 |
+|---|---|---|
+| `userland/0.0/link/user_std.ld` | **默认**，所有普通程序 | 两个 4K 页对齐的 PT_LOAD；无 delta、无 guard page |
+| `userland/0.0/link/user_relaxed.ld` | 仅 `ucongruent` / `ucompat` 专项样本 | 只保 `p_offset ≡ p_vaddr (mod 4K)`，段首带 0x180 delta |
+
+宽松脚本不再被任何默认路径引用；加载器仍接受 congruence（兼容旧镜像），
+但构建 profile 的默认产物是页对齐布局。
 
 ### 3.1 用户链接脚本骨架
 
 ```ld
 ENTRY(_start)
 SECTIONS {
-  . = 0x400000;                       /* 示例用户基址 */
-  .text : ALIGN(0x1000) { *(.text.start) *(.text*) }
-  .rodata : ALIGN(0x1000) { *(.rodata*) }
-  .data : ALIGN(0x1000) { *(.data*) }
-  .bss : ALIGN(0x1000) { *(.bss*) *(COMMON) }
+  . = 0x400000 + ALIGN(SIZEOF_HEADERS, 0x1000);   /* 0x401000 / offset 0x1000 */
+  .text : { *(.text.start) *(.text*) *(.rodata*) }
+  .init_array : { __init_array_start = .; KEEP(*(.init_array*)) __init_array_end = .; }
+  .data ALIGN(0x1000) : { *(.data*) *(.got*) __file_data_end = .; }
+  .bss : { *(.bss*) *(COMMON) }
 }
 ```
 
 - 用 `-z separate-code` 或显式段保证 RX/RW 分开；
 - **不要**复制 `kernel.elf` 的 `.note` LOAD（它有一条 `FileSiz=0x24` 的非 4K 对齐 LOAD，
   严格加载器会拒绝）；
-- **已知摩擦**：让每个 `PT_LOAD` 的 `FileSiz` 恰好是 4K 倍数，需要链接脚本显式 pad
-  或 `-z max-page-size=0x1000` 一类的处理；链接后必须用 `readelf -lW` + 校验工具确认。
-  这是严格 ABI 的代价，不是加载器的 bug。
+- **已知摩擦**：`FileSiz` / `MemSiz` 不要求 4K 倍数（加载器接受部分页 + BSS 零页）；
+  但段首与文件偏移必须页对齐，靠 `ALIGN(0x1000)` + `-z max-page-size=0x1000` 保证；
+  链接后必须用 `readelf -lW` + 校验工具确认。
+- 纯 `.rodata` 程序可能没有 RW 内容 → 共享 runtime 的 `uabi_rw_anchor`
+  （`.bss` 哨兵）保证 RW LOAD 的 `MemSiz > 0`，避免空 LOAD。
 - 用户栈由加载器建立（`argc/argv/envp/auxv`），不属于 `PT_LOAD` 契约。
 
 ---
@@ -181,15 +193,15 @@ g++ -std=c++23 \
     -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
     -fno-stack-protector -fno-PIC -fno-PIE -mgeneral-regs-only \
     -fno-asynchronous-unwind-tables -fno-unwind-tables \
-    -T user_relaxed.ld -Wl,--build-id=none \
+    -T user_std.ld -Wl,--build-id=none \
     prog.cpp runtime.cpp -lgcc -o prog.elf
 ```
 
 验收：
 
-- `readelf -lW prog.elf`：所有 `PT_LOAD` 满足 `p_offset ≡ p_vaddr (mod 4K)`
-  （0.0.1 起唯一对齐约束，取代此前的四项 4K 对齐）/ `MemSiz>=FileSiz` /
-  页对齐区间不重叠；
+- `readelf -lW prog.elf`：默认布局下 `PT_LOAD` 的 `p_offset` 与 `p_vaddr`
+  都 4K 对齐；宽松脚本样本只要求 `p_offset ≡ p_vaddr (mod 4K)`；
+  `MemSiz>=FileSiz`、`MemSiz>0`、页对齐区间不重叠；
 - 无 `PT_INTERP`；`e_entry` 在可执行段；
 - 加载后跑完 `mmap → 读写 → munmap → exit`，退出码被 reaper 看到。
 

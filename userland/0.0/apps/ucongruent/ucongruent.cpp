@@ -8,7 +8,8 @@
  *     · 文件部分结束在页中间：边界页 = 私有 anon + 拷文件前缀 + 其余零；
  *     · 文件后的 BSS / 尾巴：匿名零页。
  *
- * 本程序（与所有 0.0 程序一样）用默认的 link/user_relaxed.ld 链接：
+ * 本程序**显式选用**宽松脚本 link/user_relaxed.ld（P2 起普通程序默认已切
+ * 页对齐 user_std.ld；本程序要求段首非页对齐，不能走默认布局）：
  *   LOAD 0 (R+X): vaddr=0x401180 / offset=0x1180（delta=0x180，整页 blob）
  *   LOAD 1 (R+W): vaddr=0x403180 / offset=0x3180（delta=0x180，边界页 + anon）
  * 程序入口本身就在非页对齐的段首，能跑到 user_main 即证明 blob 页的
