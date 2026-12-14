@@ -17,6 +17,7 @@
 
 #include "vfs/vfs.h"
 
+#include "ummu/ummu.h"   /* ummu_content_tree_publish/unpublish */
 #include "util/lock.h"
 
 /* wheels.asm 提供的 GPR-only memcpy（宿主测试链接到 libc 同名符号）。 */
@@ -64,7 +65,12 @@ inode_t* vfs_inode_alloc(superblock_t* sb)
     ino->i_sb    = sb;
     ino->i_count = 1;      /* 分配即带一个引用 */
     ino->i_nlink = 0;      /* 由后端在建立目录条目时置位 */
+
+    /* H-2：inode 作为 content_host 接线。host.window_size **不使用**（D10：
+     * inode host 唯一范围权威是 i_size；保持 0，不在 inode 路径读写它）。 */
     ino->host.klass = CONTENT_INODE;
+    ino->host.ops   = vfs_inode_host_ops();
+    ino->tree.klass = static_cast<uint8_t>(CONTENT_INODE);
     ino->tree.host  = &ino->host;   /* 内联树的非拥有反指 */
     return ino;
 }
@@ -75,21 +81,60 @@ void vfs_inode_get(inode_t* ino)
     __atomic_add_fetch(&ino->i_count, 1u, __ATOMIC_ACQ_REL);
 }
 
-void vfs_inode_put(inode_t* ino)
+/* ── content_tree 发布/摘除（tmpfs 在 tmpfs_inode_new 字段填完后调用）── */
+bool vfs_inode_publish(inode_t* ino)
+{
+    if (!ino) return false;
+    return ummu_content_tree_publish(&ino->tree);
+}
+
+void vfs_inode_unpublish(inode_t* ino)
 {
     if (!ino) return;
-    if (__atomic_sub_fetch(&ino->i_count, 1u, __ATOMIC_ACQ_REL) != 0) return;
-    /* 仍有名字挂着：inode 不销毁（orphan 状态的清理由 unlink 路径驱动）。 */
-    if (ino->i_nlink != 0) return;
+    /* 未发布树安全（注册表找不到即返回），故目录/设备 inode 也统一走这里。 */
+    ummu_content_tree_unpublish(&ino->tree);
+}
+
+/* ── inode 唯一销毁出口（D8）──
+ *
+ * 锁序：i_lock > host.lock（LockDiscipline §3.2 VFS 行）。只在这两把短锁
+ * 内重查销毁条件并置 I_FREEING；出锁后再摘 inode_hash / unpublish tree /
+ * destroy_inode（后端析构可能释放页/取 sb 计数锁，不能持 i_lock/host.lock）。
+ * release 回调由 ummu 在 host.lock 释放后调用，本函数不反向取 vm.lock，
+ * 也不再调任何 host ops。 */
+void vfs_inode_try_destroy(inode_t* ino)
+{
+    if (!ino) return;
+
+    {
+        spinlock_interrupt_about_guard g(ino->i_lock);
+        if ((ino->i_flags & I_FREEING) != 0) return;
+        if (__atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE) != 0) return;
+        if (ino->i_nlink != 0) return;
+        {
+            spinlock_interrupt_about_guard hg(ino->host.lock);
+            if (ino->host.refcount != 0) return;
+        }
+        ino->i_flags |= I_FREEING;
+    }
 
     /* 销毁前先摘全局身份表（未挂也安全）：避免 destroy_inode 释放后仍留在
      * 桶链上，被 inode_hash_find 捞成悬垂指针。 */
     inode_hash_remove(ino);
+    vfs_inode_unpublish(ino);
 
     superblock_t* sb = ino->i_sb;
     if (sb && sb->s_op && sb->s_op->destroy_inode) {
         sb->s_op->destroy_inode(ino);   /* 后端：先析构，再释放存储 */
     }
+}
+
+void vfs_inode_put(inode_t* ino)
+{
+    if (!ino) return;
+    if (__atomic_sub_fetch(&ino->i_count, 1u, __ATOMIC_ACQ_REL) != 0) return;
+    /* i_nlink / host.refcount 也可能仍非零：统一交给唯一销毁出口判定。 */
+    vfs_inode_try_destroy(ino);
 }
 
 /* ═════════════════════════════════ dentry ══════════════════════════ */

@@ -8,6 +8,8 @@
 # 子挂载与 tmpfs 后端在 M2 追加。
 set(Vfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/object.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/inode_host.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/inode_read.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dcache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/inode_hash.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/view.cpp

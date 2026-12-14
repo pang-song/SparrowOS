@@ -40,8 +40,8 @@ static constexpr uint32_t DCACHE_NEGATIVE = 1u << 1;   /* 负项：d_inode == nu
 /* ── content_host_t::klass ──
  * canonical 枚举定义在 ummu/host.h（content_class_t，CONTENT_INODE = 2）；
  * 本文件不再自带数值常量，避免与 CONTENT_PRIVATE_FILE = 1 冲突。
- * 0.2.0 **不 publish** inode 树：不挂全局存活链，避免纯内存假设的
- * host_as_pure_mem() 既有调用点把 inode 当 pure_mem_t。 */
+ * H-2 起 REG/LNK inode 的 tree 会 publish 到全局存活链（目录/设备不
+ * publish）；inode host 的 ops 实现在 VFS 侧（vfs/inode_host.cpp）。 */
 
 /* ── 名字哈希 ──
  * dcache 桶选择用 VFS 自己的 FNV-1a（不得复用 RavenFS 盘上 XXH64；
@@ -103,6 +103,31 @@ struct inode_ops {
     int (*fallocate)(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
     int (*getdents)(inode_t* dir, file_t* file, void* kbuf, uint32_t cap);
     int (*stat)(inode_t* ino, struct kstat* out);
+
+    /* ── 页缓存 miss 填充（Inode host 专用，D6 / §5.6.1）──
+     * 把 page_off 这一页的内容填进已分配、已清零的 4K 页 kva（PHYACC_VA）。
+     *   · 返回 0：页已就绪（稀疏洞可原样留零）；
+     *   · 返回负 errno：失败。
+     * 契约：
+     *   - 只填 [0, min(4K, i_size - page_off))；页尾保持 0，不得写脏；
+     *   - 稀疏洞直接返回 0，不得为洞分配额外内存/页缓存记录；
+     *   - **不得**插入/修改 ino->tree.pages、不得改 i_size/时间戳；chunk 记录
+     *     由 inode_host_chunk_load_or_found 在回调成功后插入；
+     *   - 调用方不持 host.lock；允许睡眠（后续块 I/O），但本回调不得持任何
+     *     自旋锁/关中断，不得取 s_vfs_lock / i_rwsem；只用后端自有 I/O 锁
+     *     （按 LockDiscipline.md 登记）；重复执行须安全（幂等）。 */
+    int (*readpage)(inode_t* ino, uint64_t page_off, void* kva);
+
+    /* ── 无副作用的内核区间读（loader / private_file 播种源读，D6 / §5.6.2）──
+     * 从 off 起最多读 len 字节到 kbuf：
+     *   · 返回实际读到的字节数（0..len），到 EOF 可短读；失败返回负 errno；
+     *   · C9 两个都要（D13）：不分配源页（洞读 0，绝不建/插源 chunk）；
+     *     不回填/修改源页缓存（不改源 inode 页树内容/状态）；
+     *   · 已 SWAPPED 只换入已有页（H-6 前无 SWAPPED，可返回错误并留 TODO）；
+     *   · 允许后续睡眠；调用方不持 host.lock / 自旋锁；
+     *   · 不推进 f_pos、不取 s_vfs_lock / i_rwsem、不改 atime。 */
+    int64_t (*read_kernel)(inode_t* ino, uint64_t off, void* kbuf,
+                           uint64_t len);
 };
 
 struct file_ops {

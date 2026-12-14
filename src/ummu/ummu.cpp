@@ -717,6 +717,42 @@ uint32_t ummu_tree_registry_shards()
     return __atomic_load_n(&g_tree_registry_shards, __ATOMIC_ACQUIRE);
 }
 
+/* ── H-2：VFS inode host 树发布/摘除（复用分桶存活链注册表）── */
+bool ummu_content_tree_publish(content_tree* t)
+{
+    return tree_registry_add(t);
+}
+
+void ummu_content_tree_unpublish(content_tree* t)
+{
+    tree_registry_remove(t);
+}
+
+/* ── D14 测试期通用 FETCH_PAGE KURD helper（不改拓扑）──
+ * 内部 REASONS 数值与头文件公开常量保持一致（编译期复核）。 */
+static_assert(UMMU_ERR::REASONS::INVALID_PARAM == UMMU_FETCH_INVALID_PARAM,
+              "ummu fetch reason drift: INVALID_PARAM");
+static_assert(UMMU_ERR::REASONS::PAGE_BAD_OFFSET == UMMU_FETCH_PAGE_BAD_OFFSET,
+              "ummu fetch reason drift: PAGE_BAD_OFFSET");
+static_assert(UMMU_ERR::REASONS::PAGE_NOT_BACKED == UMMU_FETCH_PAGE_NOT_BACKED,
+              "ummu fetch reason drift: PAGE_NOT_BACKED");
+static_assert(UMMU_ERR::REASONS::PAGE_INODE_UNSUPPORTED ==
+                  UMMU_FETCH_PAGE_INODE_UNSUPPORTED,
+              "ummu fetch reason drift: PAGE_INODE_UNSUPPORTED");
+static_assert(UMMU_ERR::REASONS::PAGE_ALLOC_FAILED ==
+                  UMMU_FETCH_PAGE_ALLOC_FAILED,
+              "ummu fetch reason drift: PAGE_ALLOC_FAILED");
+
+KURD_t ummu_fetch_page_success()
+{
+    return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+}
+
+KURD_t ummu_fetch_page_error(uint16_t reason)
+{
+    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE, reason);
+}
+
 /* ── 释放 fault 交出的 chunk pin，并把「本次实际新增的 PTE 数」记进 map_count ──
  *
  * 调用时序：ops->chunk_load_or_found 返回已 pin 的 chunk* → 写页表 →
@@ -1601,9 +1637,9 @@ void ummu_proxy_sweep_holes(content_host_t* host)
 {
     if (host == nullptr) return;
 
-    /* TODO(H-2/H-5): 这里是 pure_mem-only 假设——直接回投 pure_mem_t 取内联
-     * 树与 flags；inode_t / private_file_t host 接入前必须收敛为按 klass/ops
-     * 分派，不得让通用 UMMU 核心回投具体宿主。 */
+    /* TODO(H-3/H-5): 这里是 pure_mem-only 假设——直接回投 pure_mem_t 取内联
+     * 树与 flags；inode_t / private_file_t 进入 sweep 路径前必须收敛为按
+     * klass/ops 分派，不得让通用 UMMU 核心回投具体宿主。 */
     pure_mem_t* p = host_as_pure_mem(host);
     const bool is_anon = (p->flags & UMMU_PROXY_ANON) != 0;
     constexpr uint32_t kBatch = 32;

@@ -169,6 +169,19 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
         ++info->nr_inodes;
     }
 
+    /* H-2：仅 REG/LNK（确有页缓存）在全部字段设置完成后 publish 树；
+     * 目录 / CHR / BLK 不 publish。发布失败按错误路径清理（此时已计数，
+     * 正常 vfs_inode_put → try_destroy → destroy_inode 会配平 nr_inodes）。 */
+    const uint32_t type = mode & static_cast<uint32_t>(S_IFMT);
+    const bool has_page_cache = (type == static_cast<uint32_t>(S_IFREG) ||
+                                 type == static_cast<uint32_t>(S_IFLNK));
+    if (has_page_cache && !vfs_inode_publish(ino)) {
+        inode_hash_remove(ino);
+        ino->i_nlink = 0;
+        vfs_inode_put(ino);
+        return -static_cast<int>(ENOMEM_V);
+    }
+
     *out = ino;
     return 0;
 }
@@ -222,6 +235,8 @@ static const inode_ops g_tmpfs_inode_ops = {
     .fallocate = tmpfs_fallocate,
     .getdents  = tmpfs_getdents,
     .stat      = nullptr,
+    .readpage  = tmpfs_readpage,
+    .read_kernel = tmpfs_read_kernel,
 };
 
 /* M2-2b 填 read / write；lseek / fsync 归 M2-3（syscall 层）。 */

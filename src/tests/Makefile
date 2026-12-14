@@ -120,7 +120,8 @@ clean:
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
-	rm -f vfs_host_test vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o
+	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
+	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/dcache.o
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
@@ -281,7 +282,9 @@ run_abi_layout: abi_layout_test
 #         M1-3：view 初值/refcount、根挂载、umount 释放顺序、path 计数。
 #   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dcache/d_lock 要用）。
 # ────────────────────────────────────────────────────────────────
-VFS_OBJS = vfs_host_test.o ../vfs/object.o ../vfs/dcache.o ../vfs/inode_hash.o \
+VFS_OBJS = vfs_host_test.o host_inode_stubs.o \
+           ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+           ../vfs/dcache.o ../vfs/inode_hash.o \
            ../vfs/view.o ../vfs/mount.o ../vfs/namei.o ../vfs/fd_table.o \
            ../vfs/namespace.o ../vfs/readdir.o ../utils/lock.o
 
@@ -314,12 +317,17 @@ run_vfs_host: vfs_host_test
 #         find / EEXIST / ENAMETOOLONG / del 计数回落 / umount 后两表归零。
 #   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（i_lock / dcache 要用）。
 # ────────────────────────────────────────────────────────────────
-TMPFS_OBJS = tmpfs_host_test.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
+TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
              ../fs/tmpfs/dir.o ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o \
              ../fs/tmpfs/pages.o \
-             ../vfs/object.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+             ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+             ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
              ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
              ../vfs/readdir.o ../vfs/cwd.o ../utils/lock.o
+
+# 宿主共用桩依赖（H-2 inode host 接线）：FreePagesAllocator / ummu helper
+host_inode_stubs.o: host_inode_stubs.cpp $(VFS_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 ../fs/tmpfs/%.o: ../fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<

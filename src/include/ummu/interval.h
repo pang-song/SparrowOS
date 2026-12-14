@@ -39,7 +39,10 @@ struct ummu_interval_t {
 
     /* 找 vaddr 命中的绑定；找不到返回 nullptr。
      * 绑定链按 vbase 升序，线性扫最后一个 vbase <= vaddr 的节点，
-     * 再校验落在该次绑定的 [vbase, vbase+bytes) 窗口内。
+     * 再校验 vaddr 落在 interval [vbase, vend) 与该次绑定的
+     * [vbase, vbase+bytes) 窗口内、host 非空。
+     * 不再读 host->window_size（D10）：越界由 ummu_bind 的 host->ops->range_ok
+     * 与 host 的 chunk 路径按各自权威口径拒绝（inode 看 i_size）。
      * 只读、无锁：调用方须保证本 interval 的 bindings 不在并发增删。 */
     binding_t* find_binding(uint64_t vaddr);
 
@@ -61,7 +64,5 @@ inline binding_t* ummu_interval_t::find_binding(uint64_t vaddr)
 
     const uint64_t off = vaddr - best->vbase;
     if (off >= best->bytes) return nullptr;
-    if (best->host_off > best->host->window_size) return nullptr;
-    if (off >= best->host->window_size - best->host_off) return nullptr;
     return best;
 }

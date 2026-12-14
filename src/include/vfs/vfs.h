@@ -34,3 +34,4 @@
 #include "vfs/path.h"
 #include "vfs/namei.h"
 #include "vfs/open.h"
+#include "vfs/inode_read.h"

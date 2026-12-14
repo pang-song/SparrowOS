@@ -347,6 +347,97 @@ int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
     return static_cast<int64_t>(want);
 }
 
+/* ═══════════════════════════════ H-2 读接口 ════════════════════════════ */
+
+/* Inode host 页缓存 miss 填充（§5.6.3）：
+ * tmpfs 内容都在 tree.pages；miss 只可能是稀疏洞/truncate 后空洞，kva 已由
+ * 调用方清零，保持全零直接返回 0，不碰树/不分配/不改 i_size。 */
+int tmpfs_readpage(inode_t* ino, uint64_t page_off, void* kva)
+{
+    (void)ino;
+    (void)page_off;
+    (void)kva;
+    return 0;
+}
+
+/* 无副作用区间读（§5.6.2 / §5.6.3）：
+ *   · 只拷出 RESIDENT 页，洞填 0：不分配源页、不插树、不动 nr_pages；
+ *   · 不修改源页内容/状态/时间戳（连 atime 也不更新）；
+ *   · 锁纪律同 read：host.lock 内只查树/pin/unpin，memcpy 在锁外。 */
+int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
+                          uint64_t len)
+{
+    if (!ino) return -EINVAL_V;
+    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR_V;
+    if (len == 0) return 0;
+    if (!kbuf) return -EINVAL_V;
+    if (off > ~0ull - len) return -EFBIG_V;   /* off + len 溢出（防御） */
+
+    uint64_t size;
+    {
+        spinlock_interrupt_about_guard g(ino->i_lock);
+        size = ino->i_size;
+    }
+    if (off >= size) return 0;                /* EOF：0 字节，不改 atime */
+
+    uint64_t want = size - off;
+    if (want > len) want = len;
+
+    uint8_t* dst = static_cast<uint8_t*>(kbuf);
+    uint64_t done = 0;
+
+    while (done < want) {
+        const uint64_t cur      = off + done;
+        const uint64_t page_off = cur & ~kPageMask;
+        const uint64_t in_page  = cur - page_off;
+        uint64_t       n        = kPageSize - in_page;
+        if (n > want - done) n = want - done;
+
+        chunk* c = nullptr;
+        bool   nonresident = false;
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            chunk* hit = ino->tree.pages.find(page_off);
+            if (hit != nullptr) {
+                if (hit->state == UMMU_CHUNK_RESIDENT &&
+                    hit->real_address != 0) {
+                    ++hit->pin_count;
+                    c = hit;
+                } else {
+                    nonresident = true;   /* SWAPPED / FAULTING / SWAP_IN */
+                }
+            }
+        }
+
+        if (nonresident) {
+            /* TODO(H-6): 仅换入已有页（不占新逻辑容量）；swap 未落地前返回错误。 */
+            return -EIO_V;
+        }
+
+        if (c != nullptr) {
+            const void* va = tmpfs_frame_map(c->real_address);
+            if (va) {
+                __builtin_memcpy(dst + done,
+                                 static_cast<const uint8_t*>(va) + in_page, n);
+            } else {
+                /* 与 tmpfs_pages_read 口径一致：坏映射按洞填零，不泄漏未初始化缓冲。 */
+                __builtin_memset(dst + done, 0, n);
+            }
+            {
+                spinlock_interrupt_about_guard g(ino->host.lock);
+                unpin_page(c);
+            }
+        } else {
+            /* 洞：填 0，不分配/不插树/不动 nr_pages。 */
+            __builtin_memset(dst + done, 0, n);
+        }
+
+        done += n;
+    }
+
+    return static_cast<int64_t>(want);
+}
+
 /* ════════════════════════════════════ write ══════════════════════════ */
 
 int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,

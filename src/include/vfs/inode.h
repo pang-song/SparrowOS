@@ -8,11 +8,14 @@
  * 在 inode 里（base 不再存 tree 指针），随 inode 一起构造/析构；目录型与
  * 特殊设备 inode 的树恒空。
  *
- * 两个计数不是一回事：
- *   · host.refcount —— 映射/绑定引用（0.2.2 才有）；
+ * 双引用（D8 / §5.5）：
+ *   · host.refcount —— UMMU binding 引用（ummu_bind/unbind 增减；创建/放弃
+ *     非绑定引用走通用 ummu_host_put）；
  *   · i_count       —— VFS 对象（dentry/file/path）对本 inode 的引用。
- * 0.2.0 **禁止**对 inode 宿主调用 ummu_host_put；inode 的销毁由
- * `i_nlink == 0 && i_count == 0` 驱动，经后端 s_op->destroy_inode 完成。
+ * inode 的唯一销毁条件：`i_count == 0 && i_nlink == 0 && host.refcount == 0`
+ * （且未 I_FREEING），由唯一出口 `vfs_inode_try_destroy` 经后端
+ * s_op->destroy_inode 完成。`vfs_inode_put` 与 `inode_host_ops.release` 都只
+ * 汇入这个出口；binding 不额外持 vfs_inode_get 引用。
  *
  * 本包边界：只做分配 / 引用计数 / 销毁回调。inode_hash、i_dentry_aliases
  * 的实际挂接归 M1-2。
@@ -93,11 +96,27 @@ struct inode_hash_hooks {
     }
 };
 
-/* ── 生命期入口（M1-1）──
+/* ── 生命期入口（M1-1 / H-2）──
  * vfs_inode_alloc 走 sb->s_op->alloc_inode：后端决定真实尺寸（tmpfs_inode_t
- * 内嵌 inode_t），VFS 不 `new inode_t`、不 memset。分配返回即 i_count = 1。
+ * 内嵌 inode_t），VFS 不 `new inode_t`、不 memset。分配返回即 i_count = 1；
+ * 同时补齐 host/tree 的 klass/ops/host 反指（host.window_size 不使用，
+ * inode host 的范围权威是 i_size，D10）。
  * s_op / alloc_inode 缺失 → 返回 nullptr（调用者按 -ENOMEM/内部错误处理）。
- * vfs_inode_get/put 用原子加减；put 归零且 i_nlink == 0 时调 destroy_inode。 */
+ * vfs_inode_get/put 用原子加减；put 归零后汇入 vfs_inode_try_destroy。 */
 inode_t* vfs_inode_alloc(superblock_t* sb);
 void     vfs_inode_get(inode_t* ino);
 void     vfs_inode_put(inode_t* ino);
+
+/* inode 唯一销毁出口（D8）：仅当 i_count==0 && i_nlink==0 &&
+ * host.refcount==0 且未 I_FREEING 时销毁（摘 inode_hash → unpublish tree →
+ * s_op->destroy_inode）。锁序 i_lock > host.lock；出锁后做摘链/销毁。
+ * 可从 inode_host_ops.release（host.lock 外）或 vfs_inode_put 调用。 */
+void     vfs_inode_try_destroy(inode_t* ino);
+
+/* REG/LNK inode 的 content_tree 发布/摘除（转调 UMMU 存活链注册表）。
+ * 目录/设备 inode 不 publish；unpublish 对未发布树安全（no-op）。 */
+bool     vfs_inode_publish(inode_t* ino);
+void     vfs_inode_unpublish(inode_t* ino);
+
+/* inode 作为 content_host 的 ops 表（实现：src/vfs/inode_host.cpp）。 */
+const content_host_ops* vfs_inode_host_ops();

@@ -50,6 +50,19 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
 /* inode 销毁前释放全部 chunk（帧 + 记录 + nr_pages 计费）。 */
 void tmpfs_pages_release_all(inode_t* ino);
 
+/* ── H-2：inode_ops 读接口两回调（D6 / §5.6.3）──
+ *   · tmpfs_readpage：Inode host 页缓存 miss 填充。tmpfs 内容全在
+ *     ino->tree.pages；能走到 miss 只能是稀疏洞/truncate 后空洞，kva 已由
+ *     调用方清零 → 直接返回 0，不碰树/不分配。
+ *   · tmpfs_read_kernel：无副作用区间读（loader / private_file 播种源读）。
+ *     逐页处理 [off, min(off+len, i_size))：RESIDENT 页 pin 后锁外拷出；
+ *     命中非 RESIDENT（SWAPPED 等）暂返回错误（TODO H-6 swap-in）；洞直接
+ *     填 0，不建页/不插树/不动 nr_pages；不改 atime/时间戳。返回实际读到
+ *     的字节数（0..min(len, size-off)）或负 errno。 */
+int     tmpfs_readpage(inode_t* ino, uint64_t page_off, void* kva);
+int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
+                          uint64_t len);
+
 /* ── 4 个 OS 钩子 ──
  * kernel 实现见 pages_kernel.cpp；宿主单测提供桩。pages.cpp 只依赖这 4 个符号。 */
 extern "C" uint64_t tmpfs_frame_alloc();               /* 返回 paddr；0 = 失败 */

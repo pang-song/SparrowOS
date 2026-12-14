@@ -107,6 +107,28 @@ uint32_t ummu_tree_registry_count();
 /* H1-e：当前实际分片数（未初始化时为 0）。用于启动日志 / 自检核对取整结果。 */
 uint32_t ummu_tree_registry_shards();
 
+/* H-2：VFS inode host 的树发布/摘除（复用内置 tree_registry_add/remove）。
+ * 仅 REG/LNK inode 在初始化完成后 publish；目录/设备不 publish。
+ * unpublish 对未发布树安全（注册表找不到即返回）。 */
+bool ummu_content_tree_publish(content_tree* t);
+void ummu_content_tree_unpublish(content_tree* t);
+
+/* ── D14 测试期 FETCH_PAGE 类错误/成功 KURD 最小公有 helper ──
+ * 复用现有 VMM 模块 + UMMU 位置码 34 + FETCH_PAGE event 与既有 reason 数值，
+ * 不新增 module/event/reason 拓扑。
+ * TODO(0.2 收尾: KURD 统一编排清算)：届时把 readpage/read_kernel 的负 errno
+ * 正式映射为 KURD 并在日志里保留原始 errno；当前由 host 回调侧先用这些
+ * 测试期通用码（inode_host / read kernel 路径通用）。 */
+enum ummu_fetch_reason_t : uint16_t {
+    UMMU_FETCH_INVALID_PARAM          = 0x101,
+    UMMU_FETCH_PAGE_BAD_OFFSET        = 0x10a,
+    UMMU_FETCH_PAGE_NOT_BACKED        = 0x10b,
+    UMMU_FETCH_PAGE_INODE_UNSUPPORTED = 0x10c,
+    UMMU_FETCH_PAGE_ALLOC_FAILED      = 0x10d,
+};
+KURD_t ummu_fetch_page_success();
+KURD_t ummu_fetch_page_error(uint16_t reason);
+
 /* ── 测试钩子：anon #PF 预取 order 上限 ──
  * 默认 3（32 KiB：一次 #PF 补 8 页）；0 = 退回逐页分配。
  * 只由 kshell `ummu_order_max` 设置，用于 A/B 对照 #PF 次数。 */
@@ -182,7 +204,8 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
                       ummu_chunk_map_result* res = nullptr);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
- * 对应 host 窗口 [host_off, host_off+bytes) ⊆ [0, host->window_size)。
+ * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验
+ * （缺省回退 host->window_size；inode host 忽略 window_size 按 i_size）。
  * 调用方持 process_vm_table 写锁。成功时对 host->refcount 增一个「绑定引用」。 */
 KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
                  uint64_t vbase, uint64_t bytes, uint64_t host_off,

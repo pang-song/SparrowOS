@@ -163,6 +163,9 @@ static void test_inode_alloc_put()
     check(ino->i_sb == sb, "inode.i_sb");
     check(ino->tree.host == &ino->host, "inode.tree.host == &ino->host");
     check(ino->host.klass == CONTENT_INODE, "inode.host.klass == INODE");
+    check(ino->host.ops != nullptr && ino->host.ops == vfs_inode_host_ops(),
+          "inode.host.ops == vfs_inode_host_ops() (H-2)");
+    check(ino->tree.klass == CONTENT_INODE, "inode.tree.klass == INODE (H-2)");
     check_u64(ino->i_nlink, 0, "inode.i_nlink == 0 (backend 再置)");
 
     // nlink != 0：i_count 归零但不销毁
@@ -178,6 +181,36 @@ static void test_inode_alloc_put()
     vfs_inode_put(ino);
     check_u64((uint64_t)g_destroyed, (uint64_t)(before + 1),
               "nlink==0 && count==0: destroy_inode once");
+
+    vfs_sb_free(sb);
+}
+
+// ── 3b. H-2：inode 双引用销毁协调（i_count / i_nlink / host.refcount）──
+static void test_h2_inode_dual_ref_destroy()
+{
+    superblock_t* sb = vfs_sb_alloc(&g_fake_ops, 0x48, 32);
+    const int before = g_destroyed;
+    inode_t* ino = vfs_inode_alloc(sb);
+    check(ino != nullptr, "h2 destroy: inode alloc");
+    if (!ino) { vfs_sb_free(sb); return; }
+
+    ino->i_nlink = 1;
+    vfs_inode_put(ino);   // i_count 0，但 nlink!=0：保留
+    check_u64((uint64_t)g_destroyed, (uint64_t)before,
+              "h2 destroy: nlink!=0 survives vfs_inode_put");
+
+    ino->i_nlink = 0;
+    ino->host.refcount = 1;
+    vfs_inode_try_destroy(ino);
+    check_u64((uint64_t)g_destroyed, (uint64_t)before,
+              "h2 destroy: host.refcount!=0 survives try_destroy");
+
+    ino->host.refcount = 0;
+    check(ino->host.ops != nullptr && ino->host.ops->release != nullptr,
+          "h2 destroy: inode host ops release present");
+    ino->host.ops->release(&ino->host);   // 锁外 release -> try_destroy
+    check_u64((uint64_t)g_destroyed, (uint64_t)(before + 1),
+              "h2 destroy: release triggers destroy once all refs zero");
 
     vfs_sb_free(sb);
 }
@@ -1126,6 +1159,7 @@ int main()
     test_layout();
     test_superblock();
     test_inode_alloc_put();
+    test_h2_inode_dual_ref_destroy();
     test_inode_refcount_roundtrip();
     test_dentry();
     test_file();

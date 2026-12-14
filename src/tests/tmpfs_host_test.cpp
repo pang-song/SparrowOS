@@ -3927,6 +3927,119 @@ static void test_churn()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * H-2：inode host 接线 + readpage/read_kernel 读接口宿主验收
+ *   覆盖：host.klass / tree.klass / host.ops / tree.host；range_ok 忽略
+ *         window_size 按 i_size；read_kernel 对已驻留页 / 洞 / EOF 语义
+ *         （不分配源页）；readpage 洞返回 0；vfs_inode_read_kernel 包装
+ *         （参数/溢出校验 + 直通）。
+ * ══════════════════════════════════════════════════════════════════════════ */
+static void test_h2_inode_read_and_host()
+{
+    const int E_EFBIG = e(EFBIG_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "h2: view_create");
+    if (!view) return;
+
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h2: mount /");
+    if (!root) { vfs_view_put(view); return; }
+
+    superblock_t*    sb   = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    dentry_t*        root_d = sb->s_root;
+
+    /* 目录 inode 也接好 host 字段（ops 非空），但不参与页缓存 release。 */
+    inode_t* root_ino = root_d->d_inode;
+    check(root_ino->host.klass == CONTENT_INODE, "h2: dir host.klass == INODE");
+    check(root_ino->host.ops == vfs_inode_host_ops(),
+          "h2: dir host.ops == vfs_inode_host_ops()");
+    check(root_ino->tree.klass == CONTENT_INODE, "h2: dir tree.klass == INODE");
+
+    file_t* f = nullptr;
+    check(vfs_open(view, nullptr, "/h2f", O_CREAT | O_RDWR, 0644, &f) == 0,
+          "h2: create /h2f");
+    if (!f) { vfs_view_put(view); return; }
+    inode_t* ino = f->f_inode;
+    check(vfs_write(f, "hello", 5) == 5, "h2: write 5 bytes");
+
+    /* ── 1. host/tree 接线字段 ── */
+    check(ino->host.klass == CONTENT_INODE, "h2: REG host.klass == CONTENT_INODE");
+    check(ino->host.ops != nullptr && ino->host.ops == vfs_inode_host_ops(),
+          "h2: REG host.ops filled");
+    check(ino->tree.klass == CONTENT_INODE, "h2: REG tree.klass == CONTENT_INODE");
+    check(ino->tree.host == &ino->host, "h2: REG tree.host == &ino->host");
+
+    /* ── 2. range_ok 忽略 window_size，按 i_size 快照 ── */
+    ino->host.window_size = 0;   /* 若误读 window_size，5 字节会判越界 */
+    check(ino->host.ops->range_ok(&ino->host, 0, 5),
+          "h2: range_ok(0,5) true with window_size==0 (ignores window_size)");
+    check(!ino->host.ops->range_ok(&ino->host, 0, 6),
+          "h2: range_ok(0,6) false at i_size==5");
+    check(!ino->host.ops->range_ok(&ino->host, 6, 0),
+          "h2: range_ok off>i_size false");
+    ino->host.window_size = 1;   /* 若误读 window_size，合法范围也会被拒 */
+    check(ino->host.ops->range_ok(&ino->host, 0, 5),
+          "h2: range_ok(0,5) true with window_size==1");
+    ino->host.window_size = 0;
+
+    /* ── 3. vfs_inode_read_kernel：已驻留页 / 短读 / EOF ── */
+    char buf[32];
+    std::memset(buf, 0xCC, sizeof buf);
+    check(vfs_inode_read_kernel(ino, 0, buf, 5) == 5,
+          "h2: read_kernel existing page -> 5");
+    check(std::memcmp(buf, "hello", 5) == 0,
+          "h2: read_kernel existing page bytes");
+    std::memset(buf, 0xCC, sizeof buf);
+    check(vfs_inode_read_kernel(ino, 2, buf, 10) == 3,
+          "h2: read_kernel near EOF short read -> 3");
+    check(std::memcmp(buf, "llo", 3) == 0, "h2: read_kernel short bytes");
+    check(vfs_inode_read_kernel(ino, 5, buf, 10) == 0,
+          "h2: read_kernel off==size -> 0");
+
+    /* ── 4. 洞：填 0 且不分配源页/不动 nr_pages ── */
+    check(ino->i_op->truncate(ino, 5000) == 0, "h2: truncate grow to 5000");
+    const uint64_t pages_before = info->nr_pages;
+    std::memset(buf, 0xCC, sizeof buf);
+    check(vfs_inode_read_kernel(ino, 4096, buf, 10) == 10,
+          "h2: read_kernel hole -> 10");
+    bool all_zero = true;
+    for (int i = 0; i < 10; ++i) if (buf[i] != 0) all_zero = false;
+    check(all_zero, "h2: read_kernel hole bytes are zero");
+    check_u64(info->nr_pages, pages_before, "h2: hole read allocates no page");
+
+    /* ── 5. readpage：洞 miss 直接返回 0，不碰树/不分配 ── */
+    uint8_t page[4096];
+    std::memset(page, 0x5A, sizeof page);   /* 调用方契约要求已清零；这里只验返回 0/不分配 */
+    check(ino->i_op->readpage(ino, 4096, page) == 0,
+          "h2: readpage hole -> 0");
+    check_u64(info->nr_pages, pages_before, "h2: readpage allocates no page");
+
+    /* ── 6. 包装层参数校验（不触回调）── */
+    check(vfs_inode_read_kernel(ino, 0, nullptr, 0) == 0,
+          "h2: wrapper len==0 allows null kbuf -> 0");
+    check(vfs_inode_read_kernel(ino, 0, nullptr, 1) == -EINVAL_V,
+          "h2: wrapper null kbuf len>0 -> -EINVAL");
+    check(vfs_inode_read_kernel(nullptr, 0, buf, 1) == -EINVAL_V,
+          "h2: wrapper null inode -> -EINVAL");
+    check(vfs_inode_read_kernel(ino, ~0ull - 3, buf, 5) == E_EFBIG,
+          "h2: wrapper off+len overflow -> -EFBIG");
+
+    /* ── 7. 收尾 ── */
+    vfs_file_put(f);
+    check(vfs_unlink(view, nullptr, "/h2f") == 0, "h2: unlink /h2f");
+    check_u64(info->nr_pages, 0, "h2: pages released");
+    check(g_frames_outstanding == 0, "h2: no frame leak");
+
+    root_ino->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "h2: umount /");
+    check_u64(g_dcache.nr_entries, 0, "h2: g_dcache.nr_entries == 0");
+    check_u64(g_inode_hash.nr_inodes, 0, "h2: g_inode_hash.nr_inodes == 0");
+    vfs_view_put(view);
+}
+
 int main()
 {
     const int E_INVAL = e(EINVAL_V);
@@ -4127,6 +4240,10 @@ int main()
           "file_ops: read/write filled (M2-2b)");
     check(iop->truncate == tmpfs_truncate,
           "inode_ops.truncate == tmpfs_truncate (M2-2b)");
+    check(iop->readpage == tmpfs_readpage && iop->readpage != nullptr,
+          "inode_ops.readpage == tmpfs_readpage (H-2)");
+    check(iop->read_kernel == tmpfs_read_kernel && iop->read_kernel != nullptr,
+          "inode_ops.read_kernel == tmpfs_read_kernel (H-2)");
 
     // ── 7. lookup 未命中：0 + nullptr（负项归 VFS 决定）──
     {
@@ -4511,6 +4628,9 @@ int main()
 
     // ── 14p. M7-2：泄漏与计数（64 轮 churn，每轮 sb 计数回到只剩根）──
     test_churn();
+
+    // ── 14q. H-2：inode host 接线 + readpage/read_kernel 读接口 ──
+    test_h2_inode_read_and_host();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);
