@@ -121,11 +121,17 @@ static loc_code_t build_ring_log(p3b_ctx& ctx, const char* name) {
 // 注意：/ksym_kernel.ksym 不再由 init 解包为 ksymbols 资产；kernel 在
 // mem_init() 返回后由 ksym_private_init() 直接从本镜像复制到私有
 // kernel_persisit 区间（见 utils/kptrace.cpp）。
+// .size 是真实镜像文件字节数（不页对齐，Phase B1 起）；页状态仍按 Phase 2.5
+// 登记的页对齐整段区间（ramfs_size）覆盖，movable_file_entry_t 只描述字节范围，
+// 供 v2 校验、ksym 边界判断与 VFS max_pages = ceil(bytes/4K)*3 使用。
 static loc_code_t build_initramfs(p3b_ctx& ctx, const char* name) {
-    if (ctx.em->ramfs_base && ctx.em->ramfs_size) {
+    if (ctx.em->ramfs_base && ctx.em->ramfs_file_size) {
         asset_reg_add(name, new movable_file_entry_t{ .base_ppn = ctx.em->ramfs_base >> 12,
-                                                      .size     = ctx.em->ramfs_size });
-        init_printk("Phase 3b: initramfs: p=%p size=%lu", (void*)ctx.em->ramfs_base, (unsigned long)ctx.em->ramfs_size);
+                                                      .size     = ctx.em->ramfs_file_size });
+        init_printk("Phase 3b: initramfs: p=%p file_size=%lu (page_range=%lu)",
+                    (void*)ctx.em->ramfs_base,
+                    (unsigned long)ctx.em->ramfs_file_size,
+                    (unsigned long)ctx.em->ramfs_size);
     }
     return 0;
 }

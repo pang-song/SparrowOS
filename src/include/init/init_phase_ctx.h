@@ -14,7 +14,8 @@
 // 的 g_init_xsdt_pbase（设计方拍板的显式例外）。
 struct ctx_early_mem {
     phyaddr_t ramfs_base;
-    uint64_t  ramfs_size;
+    uint64_t  ramfs_size;       // 页对齐后的整段区间字节数（pages_set/range 计算用）
+    uint64_t  ramfs_file_size;  // 实际加载到的镜像文件字节数（v2 校验与 movable 资产 .size）
     uint64_t  dram_top;    // freeSystemRam 物理上界（2d 纯视图快照算好，替代 page_allocator::dram_top）
 };
 

@@ -32,7 +32,9 @@ extern uint32_t g_init_boot_cfg_size;
  * 从原地读（会越过文件边界）。解包后 init / kernel / panic 都只认这一段，
  * bbs 只交接 PA + 实际字节数（blob 形态，不再是裸文本）。
  *
- * @param ramfs_va initramfs 头的【窗口 VA】（不是 PA；PHYACC_VA(em.ramfs_base)）
+ * @param ramfs_va initramfs 头的【窗口 VA】（不是 PA；PHYACC_VA(em.ramfs_base)）；
+ *                 仅作为 initramfs_lookup 的 magic/version 入口，不直接读 v0/v2
+ *                 结构体字段（镜像格式由 lookup 按 header.version 分流）。
  * @return 实际生效的键数；0 = 无文件 / 损坏 / 丢弃 / 没有 init 关心的键。
  */
 uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va);

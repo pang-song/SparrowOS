@@ -25,9 +25,12 @@
 #   initramfs_patch_bootcfg.py <src.img> <dst.img> --set kshell.frontend=3
 #   initramfs_patch_bootcfg.py <img> --dump        # 打印文件列表 + blob 键值
 #
-# 格式常量必须与以下两处一致：
-#   · kernel/src/include/initramfs/fs_format.h  （initramfs 容器）
-#   · kernel/src/include/abi/boot_cfg_blob.h    （/boot.cfg.blob）
+# 格式常量必须与以下三处一致：
+#   · kernel/src/include/initramfs/fs_format.h     （initramfs v0 容器，兼容保留）
+#   · kernel/src/include/initramfs/fs_format_v2.h  （initramfs v2 容器，当前产出）
+#   · kernel/src/include/abi/boot_cfg_blob.h       （/boot.cfg.blob）
+#   按镜像 header.version 分流：0 = 旧 v0 重打包；1 = v2 仅重建 data 段并
+#   更新 inode 偏移/镜像 checksum（保留原目录树元数据与权限位）。
 # ════════════════════════════════════════════════════════════════
 import argparse
 import struct
@@ -38,6 +41,23 @@ HDR_FMT = "<8Q"   # magic,version,flags,count,meta_off,meta_sz,data_off,data_sz
 ENT_FMT = "<3Q"   # file_size,path_off,data_off
 HDR_SZ = struct.calcsize(HDR_FMT)   # 64
 ENT_SZ = struct.calcsize(ENT_FMT)   # 24
+
+# ── initramfs v2（header.version == 1，见 format_v2_draft.md）──
+V2_HDR_FMT = "<16Q"   # magic,version,flags,header_bytes,image_size,checksum,
+                      # inode_count,inode_table_off,inode_table_size,
+                      # dentry_count,dentry_table_off,dentry_table_size,
+                      # name_seg_off,name_seg_size,data_seg_off,data_seg_size
+V2_HDR_SZ = 128
+V2_INODE_FMT = "<IIIIQQQQ"   # mode,uid,gid,reserved,size,data_off,child_first,child_count
+V2_INODE_SZ = 48
+V2_DENTRY_FMT = "<QQ"        # name_off,inode_index
+V2_DENTRY_SZ = 16
+V2_S_IFMT = 0o170000
+V2_S_IFDIR = 0o40000
+V2_S_IFREG = 0o100000
+V2_PERM_MASK = 0o7777
+V2_FNV_OFFSET = 0xCBF29CE484222325
+V2_FNV_PRIME = 0x00000100000001B3
 
 # ── boot_cfg_blob v1（abi/boot_cfg_blob.h）──
 BLOB_PATH = "/boot.cfg.blob"
@@ -111,6 +131,186 @@ def build_img(meta, files):
     out += b"\0" * (pad8(meta_sz) - meta_sz)
     for i in range(n):
         out += bytes(files[i][1])
+    return out
+
+
+# ── initramfs v2 容器 ────────────────────────────────────────────
+
+def fnv1a64_v2(data):
+    h = V2_FNV_OFFSET
+    for byte in data:
+        h ^= byte
+        h = (h * V2_FNV_PRIME) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def parse_img_v2(img):
+    """解析并校验 v2 镜像，返回 (hdr dict, inodes list, dentries list)。"""
+    if len(img) < V2_HDR_SZ:
+        raise SystemExit("v2 initramfs shorter than 128-byte header")
+    names = [
+        "magic", "version", "flags", "header_bytes", "image_size",
+        "checksum", "inode_count", "inode_table_off", "inode_table_size",
+        "dentry_count", "dentry_table_off", "dentry_table_size",
+        "name_seg_off", "name_seg_size", "data_seg_off", "data_seg_size",
+    ]
+    hdr = dict(zip(names, struct.unpack_from(V2_HDR_FMT, img, 0)))
+    if hdr["magic"] != INITRAMFS_MAGIC:
+        raise SystemExit("bad initramfs magic: 0x%x" % hdr["magic"])
+    if hdr["version"] != 1:
+        raise SystemExit("unsupported initramfs version: %d" % hdr["version"])
+    if hdr["flags"] != 0 or hdr["header_bytes"] != V2_HDR_SZ:
+        raise SystemExit("bad v2 header flags/header_bytes")
+    if hdr["image_size"] != len(img):
+        raise SystemExit("v2 image_size=%d != loaded=%d" %
+                         (hdr["image_size"], len(img)))
+    if hdr["inode_table_size"] != hdr["inode_count"] * V2_INODE_SZ:
+        raise SystemExit("v2 inode_table_size mismatch")
+    if hdr["dentry_table_size"] != hdr["dentry_count"] * V2_DENTRY_SZ:
+        raise SystemExit("v2 dentry_table_size mismatch")
+    buf = bytearray(img)
+    buf[0x28:0x30] = b"\0" * 8
+    if fnv1a64_v2(buf) != hdr["checksum"]:
+        raise SystemExit("v2 checksum mismatch")
+
+    inodes = []
+    for i in range(hdr["inode_count"]):
+        off = hdr["inode_table_off"] + i * V2_INODE_SZ
+        mode, uid, gid, reserved, size, data_off, child_first, child_count = \
+            struct.unpack_from(V2_INODE_FMT, img, off)
+        inodes.append({
+            "mode": mode, "uid": uid, "gid": gid, "reserved": reserved,
+            "size": size, "data_off": data_off,
+            "child_first": child_first, "child_count": child_count,
+        })
+    dentries = []
+    for i in range(hdr["dentry_count"]):
+        off = hdr["dentry_table_off"] + i * V2_DENTRY_SZ
+        name_off, inode_index = struct.unpack_from(V2_DENTRY_FMT, img, off)
+        dentries.append({"name_off": name_off, "inode_index": inode_index})
+    return hdr, inodes, dentries
+
+
+def v2_dentry_name(img, hdr, dentry):
+    off = dentry["name_off"]
+    end = hdr["name_seg_off"] + hdr["name_seg_size"]
+    if off < hdr["name_seg_off"] or off >= end:
+        raise SystemExit("v2 dentry name_off out of name segment")
+    nul = img.find(b"\0", off, end)
+    if nul < 0:
+        raise SystemExit("v2 dentry name missing NUL")
+    return img[off:nul].decode("utf-8", errors="strict")
+
+
+def walk_v2(img, hdr, inodes, dentries):
+    """从根 inode 0 遍历，返回 [(path, inode_index, inode)]（preorder）。"""
+    result = []
+    stack = [("", 0)]
+    seen = set()
+    while stack:
+        path, idx = stack.pop()
+        if idx in seen or idx < 0 or idx >= len(inodes):
+            raise SystemExit("v2 tree corrupt")
+        seen.add(idx)
+        ino = inodes[idx]
+        result.append((path if path else "/", idx, ino))
+        ftype = ino["mode"] & V2_S_IFMT
+        if ftype == V2_S_IFDIR:
+            children = []
+            for k in range(ino["child_count"]):
+                di = ino["child_first"] + k
+                if di >= len(dentries):
+                    raise SystemExit("v2 directory child range out of bounds")
+                d = dentries[di]
+                name = v2_dentry_name(img, hdr, d)
+                child_path = (path if path != "/" else "") + "/" + name
+                children.append((child_path, d["inode_index"]))
+            stack.extend(reversed(children))
+        elif ftype != V2_S_IFREG:
+            raise SystemExit("v2 inode type not DIR/REG")
+    return result
+
+
+def v2_dump(img):
+    hdr, inodes, dentries = parse_img_v2(img)
+    entries = walk_v2(img, hdr, inodes, dentries)
+    files = [(p, idx, ino) for p, idx, ino in entries
+             if (ino["mode"] & V2_S_IFMT) == V2_S_IFREG]
+    print("[initramfs] %d files (format v2, header.version=1)" % len(files))
+    for p, idx, ino in files:
+        size = ino["size"]
+        doff = ino["data_off"]
+        content = img[doff:doff + size]
+        perm = ino["mode"] & V2_PERM_MASK
+        print("  %-24s %d bytes mode=%04o uid=%d gid=%d" %
+              (p, size, perm, ino["uid"], ino["gid"]))
+        if p == BLOB_PATH:
+            for k, v in parse_blob(content):
+                print("        %-52s = %s" % (k, v))
+
+
+def patch_v2(img, sets):
+    """只改 /boot.cfg.blob 内容，重建 data 段并更新 inode 偏移与全镜像 checksum。"""
+    hdr, inodes, dentries = parse_img_v2(img)
+    entries = walk_v2(img, hdr, inodes, dentries)
+    blob_idx = None
+    for p, idx, ino in entries:
+        if p == BLOB_PATH and (ino["mode"] & V2_S_IFMT) == V2_S_IFREG:
+            blob_idx = idx
+            break
+    if blob_idx is None:
+        raise SystemExit("%s not found in src img (rebuild initramfs with the "
+                         "blob builder first)" % BLOB_PATH)
+
+    # 按原 data_off 顺序重建数据段：保持未改文件相对顺序，仅更新被改文件。
+    file_idxs = [i for i, ino in enumerate(inodes)
+                 if (ino["mode"] & V2_S_IFMT) == V2_S_IFREG]
+    file_idxs.sort(key=lambda i: (inodes[i]["data_off"], i))
+
+    new_data = bytearray()
+    new_layout = {}
+    data_seg_end = hdr["data_seg_off"] + hdr["data_seg_size"]
+    for i in file_idxs:
+        ino = inodes[i]
+        # v2 的 inode.data_off 是相对镜像 base 的绝对偏移（format_v2 §3.1）。
+        off = ino["data_off"]
+        if off < hdr["data_seg_off"] or off > data_seg_end or \
+           ino["size"] > data_seg_end - off:
+            raise SystemExit("v2 file inode data range out of segment")
+        old = img[off:off + ino["size"]]
+        if i == blob_idx:
+            payload = emit_blob(set_cfg(parse_blob(old), sets))
+        else:
+            payload = old
+        new_off = hdr["data_seg_off"] + len(new_data)
+        new_data += payload
+        new_layout[i] = (new_off, len(payload))
+
+    if hdr["data_seg_off"] + hdr["data_seg_size"] != hdr["image_size"]:
+        raise SystemExit("v2 image has trailing bytes after data segment")
+    if hdr["data_seg_off"] > len(img):
+        raise SystemExit("v2 data_seg_off out of bounds")
+
+    out = bytearray(img[:hdr["data_seg_off"]])
+    out += new_data
+
+    for i in file_idxs:
+        ino = inodes[i]
+        new_off, new_size = new_layout[i]
+        off = hdr["inode_table_off"] + i * V2_INODE_SZ
+        struct.pack_into(V2_INODE_FMT, out, off,
+                         ino["mode"], ino["uid"], ino["gid"], ino["reserved"],
+                         new_size, new_off, ino["child_first"], ino["child_count"])
+
+    # header: image_size / data_seg_size / checksum（checksum 按 0 代入重算）
+    struct.pack_into("<Q", out, 0x20, len(out))
+    struct.pack_into("<Q", out, 0x78, len(new_data))
+    struct.pack_into("<Q", out, 0x28, 0)
+    checksum = fnv1a64_v2(out)
+    struct.pack_into("<Q", out, 0x28, checksum)
+
+    # 写回前自检：结构与 checksum 必须重新通过。
+    parse_img_v2(bytes(out))
     return out
 
 
@@ -278,9 +478,17 @@ def main():
     args = ap.parse_args()
 
     img = open(args.src, "rb").read()
-    meta, files = parse_img(img)
+    if len(img) < 16:
+        raise SystemExit("initramfs too short")
+    magic, ver = struct.unpack_from("<2Q", img, 0)
+    if magic != INITRAMFS_MAGIC:
+        raise SystemExit("bad initramfs magic: 0x%x" % magic)
 
     if args.dump:
+        if ver == 1:
+            v2_dump(img)
+            return
+        meta, files = parse_img(img)
         print("[initramfs] %d files" % len(files))
         for p, c in files:
             print("  %-24s %d bytes" % (p, len(c)))
@@ -302,20 +510,27 @@ def main():
             raise SystemExit("value too long for %r" % k)
         sets[k] = v.strip()
 
-    patched = False
-    for f in files:
-        if f[0] == BLOB_PATH:
-            f[1] = bytearray(emit_blob(set_cfg(parse_blob(f[1]), sets)))
-            patched = True
-    if not patched:
-        raise SystemExit("%s not found in src img (rebuild initramfs with the "
-                         "blob builder first)" % BLOB_PATH)
+    if ver == 1:
+        out = patch_v2(img, sets)
+        nfiles = sum(1 for i, ino in enumerate(parse_img_v2(img)[1])
+                     if (ino["mode"] & V2_S_IFMT) == V2_S_IFREG)
+    else:
+        meta, files = parse_img(img)
+        patched = False
+        for f in files:
+            if f[0] == BLOB_PATH:
+                f[1] = bytearray(emit_blob(set_cfg(parse_blob(f[1]), sets)))
+                patched = True
+        if not patched:
+            raise SystemExit("%s not found in src img (rebuild initramfs with the "
+                             "blob builder first)" % BLOB_PATH)
+        out = build_img(meta, files)
+        nfiles = len(files)
 
-    out = build_img(meta, files)
     with open(args.dst, "wb") as fp:
         fp.write(out)
     print("[initramfs] patched %s -> %s (%d files, %d bytes); set: %s"
-          % (args.src, args.dst, len(files), len(out),
+          % (args.src, args.dst, nfiles, len(out),
              ", ".join("%s=%s" % (k, v) for k, v in sets.items())))
 
 

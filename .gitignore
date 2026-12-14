@@ -29,6 +29,7 @@ test_set_dump
 kspace_vm_table_test
 operation_log_dump
 build_utils/initramfs_builder/initramfs-builder
+user_utils/initramfs_builder_v2/initramfs-builder-v2
 build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder
 user_utils/physmem_timing
 initramfs.img

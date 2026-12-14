@@ -88,7 +88,9 @@ extern rh_cfg_t g_rh_cfg;
 
 /**
  * 从 initramfs 里读 "/raw_hampper_reasearch.cfg" 并解析。
- * @param ramfs_va initramfs 头的【窗口 VA】（PHYACC_VA(em.ramfs_base)）
+ * @param ramfs_va initramfs 头的【窗口 VA】（PHYACC_VA(em.ramfs_base)）；
+ *                 仅作为 initramfs_lookup 的 magic/version 入口，不直接读 v0/v2
+ *                 结构体字段（镜像格式由 lookup 按 header.version 分流）。
  * @return 实际生效的键数；0 = 文件缺失 / 为空（此时 g_rh_cfg == 全默认）
  */
 uint32_t rh_cfg_load(const initramfs_header* ramfs_va);

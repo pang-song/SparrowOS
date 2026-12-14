@@ -122,31 +122,38 @@
     },
     {
       "dest_path": "/tests/uhello",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/uhello"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uhello",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/nanosleep",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/nanosleep"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/nanosleep",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/uwrite",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufault_pf",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_pf"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_pf",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufault_ud",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_ud"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_ud",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufault_de",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_de"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_de",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufault_gp",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_gp"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_gp",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/user_0_0_0.txt",
@@ -162,7 +169,8 @@
     },
     {
       "dest_path": "/tests/ustack",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ustack"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ustack",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/user_0_0_3.txt",
@@ -170,7 +178,8 @@
     },
     {
       "dest_path": "/tests/ucompat",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ucompat"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ucompat",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/user_0_0_4.txt",
@@ -178,7 +187,8 @@
     },
     {
       "dest_path": "/tests/ucongruent",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ucongruent"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ucongruent",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/user_0_0_5.txt",
@@ -186,19 +196,23 @@
     },
     {
       "dest_path": "/tests/umem",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/umem"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/umem",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufault_prot",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_prot"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_prot",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufault_hole",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_hole"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_hole",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/upf_order",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/upf_order"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/upf_order",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/ummu_pf_order_a.txt",
@@ -218,15 +232,18 @@
     },
     {
       "dest_path": "/tests/ufpu_nm",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_nm"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_nm",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufpu_mf",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_mf"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_mf",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ufpu_xm",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_xm"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_xm",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/fpu_0_1_0_nm.txt",
@@ -242,15 +259,18 @@
     },
     {
       "dest_path": "/tests/ufpu_stress",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_stress"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_stress",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/utls_sel",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_sel"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_sel",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/utls_nofs",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_nofs"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_nofs",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/tls_fs_gs_0_1.txt",
@@ -262,19 +282,23 @@
     },
     {
       "dest_path": "/tests/uwrite_big",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_big"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_big",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/ubadptr",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/ubadptr"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ubadptr",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/uwrite_seq",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_seq"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_seq",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/uexitgroup",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/uexitgroup"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uexitgroup",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/console_ring_0_1_m2.txt",
@@ -282,7 +306,8 @@
     },
     {
       "dest_path": "/tests/uwrite_flood",
-      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_flood"
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_flood",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/console_ring_0_1_block.txt",
@@ -290,7 +315,8 @@
     },
     {
       "dest_path": "/tests/uthreads_avx512",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx512"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx512",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/uthreads_avx512.txt",
@@ -298,7 +324,8 @@
     },
     {
       "dest_path": "/tests/uthreads_smoke",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_smoke"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_smoke",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/uthreads_smoke.txt",
@@ -318,19 +345,23 @@
     },
     {
       "dest_path": "/tests/u4_exitgroup",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_exitgroup"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_exitgroup",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/u4_fault",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_fault"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_fault",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/u4_pfault",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_pfault"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_pfault",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/u4_ummukill",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_ummukill"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_ummukill",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/u4_terminate.txt",
@@ -354,11 +385,13 @@
     },
     {
       "dest_path": "/tests/ufutex_smoke",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/ufutex_smoke"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufutex_smoke",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/upc_futex",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/futex_smoke.txt",
@@ -374,7 +407,8 @@
     },
     {
       "dest_path": "/tests/upc_futex_ms",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex_ms"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex_ms",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/futex_pc_ms.txt",
@@ -382,7 +416,8 @@
     },
     {
       "dest_path": "/tests/uthreads_avx2_stress",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx2_stress"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx2_stress",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/m3_kemalloc.txt",
@@ -394,11 +429,13 @@
     },
     {
       "dest_path": "/tests/uvfs",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs",
+      "permission": "0755"
     },
     {
       "dest_path": "/tests/uvfs_check",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_check"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_check",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/vfs_smoke.txt",
@@ -406,7 +443,8 @@
     },
     {
       "dest_path": "/tests/uvfs_ns",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_ns"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_ns",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/vfs_ns_smoke.txt",
@@ -414,7 +452,8 @@
     },
     {
       "dest_path": "/tests/ufaultin",
-      "src": "${PROJECT_ROOT}/userland/0.1/build/ufaultin"
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufaultin",
+      "permission": "0755"
     },
     {
       "dest_path": "/scripts/ufaultin.txt",

@@ -26,6 +26,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD_DIR="$REPO/build-gcc"
 OUT_DEFAULT="$REPO/out/human"
+BUILDER_V2_DIR="$REPO/user_utils/initramfs_builder_v2"
+BUILDER_V2="$BUILDER_V2_DIR/initramfs-builder-v2"
 EDK2_DIR="$(cd "$REPO/../edk2" 2>/dev/null && pwd -P || true)"
 LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
 
@@ -144,6 +146,10 @@ if [ "$DO_BUILD" = 1 ]; then
     # 符号表：v2 格式，只收 kernel.elf（旧 ksymbols 目标与 nm 管线已删除）
     cmake --build "$BUILD_DIR" --target ksym_kernel
 
+    # ── initramfs-builder-v2（host 工具）：树锁内构建，独立 Makefile ──
+    log "build initramfs-builder-v2"
+    make -C "$BUILDER_V2_DIR"
+
     # loader 来自共享 ../edk2：单独共享锁
     [ -n "$EDK2_DIR" ] || die "找不到 ../edk2（loader 构建需要它）"
     exec {LOADER_FD}>"$EDK2_DIR/.sparrow-loader.lock"
@@ -184,9 +190,11 @@ TMP_BLOB="$BLOB.tmp.$$"
     --in "$BOOT_CFG" --out "$TMP_BLOB"
 mv -f "$TMP_BLOB" "$BLOB"
 
-# ── 打包：先写临时名，成功后原子替换 ─────────────────────────
+# ── 打包：先写临时名，成功后原子替换（v2 builder，输出 header.version == 1）──
+[ -x "$BUILDER_V2" ] || \
+    die "缺少 $BUILDER_V2（先不带 --no-build 跑一次，或 make -C $BUILDER_V2_DIR）"
 TMP_IMG="$OUT_DIR/.initramfs.img.$$"
-"$BUILD_DIR/build_utils/initramfs_builder/initramfs-builder" \
+"$BUILDER_V2" \
     --config "$INITRAMFS_CONFIG" \
     --root   "$REPO" \
     --out    "$TMP_IMG"

@@ -110,8 +110,10 @@ void ksym_private_init()
     const vaddr_t   ramfs_va = static_cast<vaddr_t>(PHYACC_VA(ramfs_pa));
     const auto* hdr = reinterpret_cast<const initramfs_header*>(ramfs_va);
 
-    // ② 阶段 A 仍用 v0 initramfs_lookup（返回值与 hdr 同址空间 = 内核窗口 VA）；
-    //    阶段 B 切 v2 树路径查找，接口语义不变。
+    // ② Phase B1 起镜像为 v2（header.version == 1），initramfs_lookup 按版本
+    //    分流走 v2 inode/dentry 树路径查找；返回值与 hdr 同址空间 = 内核窗口 VA。
+    //    资产 .size 已是真实 file_size（Phase 2.5 校验用值），下方边界检查以它为
+    //    上界；Phase 2.5 已在 init 世界全量校验过整图 checksum/树结构。
     uint64_t file_bytes = 0;
     const uint64_t file_va =
         initramfs_lookup(hdr, "/ksym_kernel.ksym", &file_bytes);

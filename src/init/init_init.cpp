@@ -15,6 +15,7 @@
 #include "init/util/hpet_early.h"
 #include "init/util/init_time.h"        // init_tsc_probe（TSC invariant/标定横幅）
 #include "initramfs/fs_format.h"
+#include "init/initramfs_lookup.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（基址/初始化）
 #include "init/init_fatal.h"
 #include "init/init_linker_symbols.h"
@@ -281,12 +282,34 @@ static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* 
         init_printk("initramfs not loaded");
         em->ramfs_base = 0;
         em->ramfs_size = 0;
+        em->ramfs_file_size = 0;
         return;
     }
 
     em->ramfs_base = (uint64_t)ramfs->raw_data;   // PA
+    em->ramfs_file_size = ramfs->file_size;       // 真实镜像字节数（不页对齐）
     em->ramfs_size = align_up(ramfs->file_size, 4096);
     g_initramfs_pa = em->ramfs_base;              // 供晚到的业务入口按路径取文件
+
+    // ── 镜像格式校验（Phase B1）：在任何解析/查表之前，用真实 file_size 全量校验。
+    // 产出端固定为 v2（header.version == 1）；格式不符或校验失败 fail-closed。
+    initramfs_format_t fmt = INITRAMFS_FMT_V0;
+    initramfs_v2_view view = {};
+    if (!initramfs_validate(reinterpret_cast<const void*>(PHYACC_VA(em->ramfs_base)),
+                            em->ramfs_file_size, &fmt, &view)) {
+        init_printk("initramfs validate failed: %s", initramfs_last_error());
+        init_fatal::halt(SRC_LOC());
+    }
+    if (fmt != INITRAMFS_FMT_V2) {
+        init_printk("initramfs format mismatch: got %d, expected v2 (header.version=1)",
+                    (int)fmt);
+        init_fatal::halt(SRC_LOC());
+    }
+    init_printk("initramfs validated: format=v2 version=%lu image_size=%lu inodes=%lu dentries=%lu",
+                (unsigned long)view.header->version,
+                (unsigned long)view.header->image_size,
+                (unsigned long)view.header->inode_count,
+                (unsigned long)view.header->dentry_count);
 
     // 语义态提交：initramfs = kernel_file_property（VFS 消化后可转 user_file）。
     // 防御性页对齐（raw_data 起点/大小不保证 4K 对齐），对齐后覆盖区间 ⊇ 资产区间。
@@ -297,10 +320,12 @@ static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* 
         init_printk("initramfs pages_set failed");
         em->ramfs_base = 0;
         em->ramfs_size = 0;
+        em->ramfs_file_size = 0;
         return;
     }
-    init_printk("initramfs in-place: base=0x%lx size=0x%lx",
-                (unsigned long)em->ramfs_base, (unsigned long)em->ramfs_size);
+    init_printk("initramfs in-place: base=0x%lx size=0x%lx file_size=0x%lx",
+                (unsigned long)em->ramfs_base, (unsigned long)em->ramfs_size,
+                (unsigned long)em->ramfs_file_size);
 }
 
 // ============================================================================
