@@ -135,14 +135,11 @@ long user_getcwd(char* buf, unsigned long size);
  *     忽略 O_APPEND，D-g）；负偏移由内核判 -EINVAL。
  *   · newfstatat 的 dirfd 为 AT_FDCWD 或有效 fd，flags 按 D-f 白名单。
  *
- * 用户缓冲纪律（不是内核契约，是用户态责任；草案 §9 遗留口径 e）：
- * 内核 read_span/write_span 只拷**已驻留**页，不替用户触发缺页。ELF 的
- * PT_LOAD 是懒映射，所以：
- *   · 路径串 / symlink target（cstring）由 runtime 在 shim 入口统一
- *     驻地化（`uabi_touch_cstr`，runtime.cpp），调用方不必逐条手写；
- *   · **数据缓冲仍要调用方自己 pre_touch**：read/pread/getdents64 的目标
- *     缓冲、write/pwrite 的源缓冲、sparrow_stat/sparrow_statfs 输出结构体，
- *     交内核前先写一次（如 `*(volatile char*)p = 0`）或整体 touch_str。 */
+ * 用户缓冲纪律（2026-12-14 设计方拍板 P1 起）：
+ * 内核 read_span/write_span 在 PTE 缺失时同步补页，路径串与数据缓冲都
+ * 不再需要用户态预 touch（历史 uabi_touch_cstr / pre_touch 已删除）。
+ * strict 原语（read_u64/write_u64）仅用于 futex 读取、clear_child_tid
+ * 退出写等不可分配上下文，不暴露给普通程序。 */
 long user_pread(int fd, void* buf, unsigned long n, long off);
 long user_pwrite(int fd, const void* buf, unsigned long n, long off);
 int  user_fsync(int fd);

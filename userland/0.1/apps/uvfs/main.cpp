@@ -66,18 +66,14 @@ bool same_bytes(const char* a, const char* b, unsigned long n)
  *     若 .data/.bss 全空，ld 会保留一个 vaddr=0 / memsz=0 的空
  *     PT_LOAD，userland/tools/check_elf.sh 会拒（其它程序都有静态
  *     数据，所以不会撞上这条）。
- * 注意：内核 write_span 只拷**已驻留**页，不代用户触发缺页
- * （user_mem.cpp 边界），所以把缓冲交给 read/fstat 前必须自己先写一次。 */
+ * 内核 write_span 会在 PTE 缺失时同步补页（2026-12-14 P1），缓冲不再需要
+ * 用户态预先 touch。 */
 char          g_buf[8];
 sparrow_stat  g_st;
 
-/* 0.2.0.x D-1：getcwd 的输出缓冲（同样要先 pre_touch）。
+/* 0.2.0.x D-1：getcwd 的输出缓冲。
  * 64 B 足够覆盖预期 "/" + NUL 的 2 字节。 */
 char          g_cwdbuf[64];
-
-/* 预驻留：内核对用户输出缓冲只做「已驻留页」拷贝，所以把 g_buf/g_st 交给
- * read/fstat 之前必须先自己写一下。用 volatile 写，保证不被优化掉。 */
-void pre_touch(void* p) { *static_cast<volatile char*>(p) = 0; }
 
 }  /* namespace */
 
@@ -97,8 +93,6 @@ void user_main()
         FAIL_STAGE("lseek");
 
     /* 4. read back --------------------------------------------------- */
-    pre_touch(g_buf);   /* 先写一字节：让 .bss 页驻留（内核只拷已驻留页） */
-    pre_touch(&g_st);   /* fstat 的拷出目标同理 */
     if (user_read((int)fd, g_buf, kPayloadLen) != (long)kPayloadLen)
         FAIL_STAGE("read");
     if (!same_bytes(g_buf, kPayload, kPayloadLen))
@@ -117,7 +111,6 @@ void user_main()
     /* 7. cwd：初始为 `/` --------------------------------------------- */
     if (user_chdir("/") != 0)
         FAIL_STAGE("chdir_root");
-    pre_touch(g_cwdbuf);   /* 同 g_buf：内核只拷已驻留页 */
     const long cw = user_getcwd(g_cwdbuf, sizeof g_cwdbuf);
     if (cw != 2 || g_cwdbuf[0] != '/' || g_cwdbuf[1] != '\0')
         FAIL_STAGE("getcwd_root");
@@ -139,11 +132,9 @@ void user_main()
     /* 10. fd 证据（0.2.0.x D-3）--------------------------------------
      * fd1 现在是普通 tmpfs 文件 `/stdout.txt`，刚写的 8 字节必须从 VFS 查得到
      * （证明 write 不再走 console 环）；fd0 = `/stdin.txt` 可查且为空。
-     * 两条都先 pre_touch：内核 fstat 只写已驻留页。 */
-    pre_touch(&g_st);
+     * 内核 fstat 的 write_span 会同步补页。 */
     if (user_fstat(1, &g_st) != 0 || g_st.st_size != 8)
         FAIL_STAGE("fdstat");
-    pre_touch(&g_st);
     if (user_fstat(0, &g_st) != 0 || g_st.st_size != 0)
         FAIL_STAGE("fdstat");
 

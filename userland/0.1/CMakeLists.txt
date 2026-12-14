@@ -216,3 +216,8 @@ ul01_app(uvfs_check apps/uvfs_check/main.cpp)
 #   内核新 nr 未落地时返回 -ENOSYS，程序按 exit(5) 收场；构建不受影响。
 ul01_app(uvfs_ns apps/uvfs_ns/main.cpp
          ${CMAKE_CURRENT_SOURCE_DIR}/apps/uvfs_ns/uvfs_ns_relaxed.ld)
+
+# 2026-12-14 P1：user_mem 同步补页验收（Docs/SparrowOS_user_call/
+# user_mem_faultin_draft.md）。程序不 touch 匿名 mmap 就让内核 read/getcwd
+# 写入；另测未映射指针 / 只读映射写目标 → -EFAULT 不 PANIC。
+ul01_app(ufaultin apps/ufaultin/main.cpp)

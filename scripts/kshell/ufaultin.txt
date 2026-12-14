@@ -1,0 +1,16 @@
+# ufaultin.txt —— user_mem 同步补页验收（SCRIPT 前端，TCG/KVM 可跑）
+#
+# 被测程序：/tests/ufaultin（userland/0.1/apps/ufaultin/main.cpp）。
+# 契约：Docs/SparrowOS_user_call/user_mem_faultin_draft.md（2026-12-14 P1）。
+#   用例 a) 未 touch 的匿名 mmap 直接 read(fd, dst, n) 成功且内容正确；
+#         c) 未映射指针 read / openat → -EFAULT；
+#         d) PROT_READ 映射作为 read 的写目标 → -EFAULT；
+#         e) getcwd 到未 touch 的 mmap 缓冲成功。
+#   （b）路径串落在懒映射页由 vfs_smoke 的 uvfs / uvfs_check 覆盖。
+#
+# 判绿：串口出现 UFAULTIN_PASS、ufaultin exit=0、无 PANIC；
+#       TCG 侧 RESULT=KSHELL + REASON=MATCH。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释；
+# 不支持变量/分支/引号/续行/行尾注释。
+uexec /tests/ufaultin 200000

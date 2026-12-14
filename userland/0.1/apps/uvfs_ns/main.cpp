@@ -46,13 +46,10 @@
  *
  * 无 libc / 无 STL；输出一律单次 user_write(1, ...)。
  *
- * ⚠ 交给内核的**任何**用户缓冲都必须先由用户态访问过（本文件统一用
- * `touch_str` / `kstr`，读回/写回缓冲用 `pre_touch`）：
- * 内核 `user_mem::read_span/write_span` 走页表 walk 且**不补页**，
- * 而用户 PT_LOAD 是懒映射 —— 只有 CPU 访问过的页才有 PTE。
- * 本程序的 `.text` 已超过一个代码页（第一页是代码，第二页是超出的字符串
- * 字面量），第二页没有任何指令在它上面执行，所以「字面量天然驻留」的旧假设
- * 在本程序里不成立：不 touch 就 -EFAULT。
+ * 用户缓冲纪律（2026-12-14 设计方拍板 P1）：内核 user_mem::read_span /
+ * write_span 在 PTE 缺失时同步补页，路径串 / 数据缓冲都不再需要用户态
+ * touch。本程序保留「写回缓冲填哨兵」等数据初始化，只为判定内容，
+ * 不再承担驻地化职责。见 Docs/SparrowOS_user_call/user_mem_faultin_draft.md。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user_runtime.h"
@@ -60,30 +57,10 @@
 namespace {
 
 /* 单次写出；返回 false = short write（不重试，交给调用方判失败）。
- *
- * `touch_str` 不是可选的：原因见文件头 ⚠ 段。这里在**用户态**把要交给
- * 内核的字节逐字节读一遍（只读页只需 PTE_P + PTE_US），保证整段已驻留；
- * 代价是每条日志几十个字节的循环，可忽略。 */
-void touch_str(const char* s, unsigned long n)
-{
-    const volatile char* v = s;
-    for (unsigned long i = 0; i < n; ++i)
-        (void)v[i];
-}
-
-/* 路径类用户串的驻地化：逐字节读到 NUL（路径都比一条日志短），
- * 让承载该串的懒映射页在**用户态**落地。返回同一指针，方便在调用点内联：
- * `user_mkdir(kstr("/ns_a"), 0755)`。 */
-const char* kstr(const char* s)
-{
-    const volatile char* p = s;
-    while (*p != '\0') ++p;
-    return s;
-}
-
+ * 输出串可以是 .text/.rodata 里未驻留的懒映射页：内核对用户源缓冲的
+ * read_span 会同步补页，用户态不再需要预先 touch。 */
 bool emit(const char* s, unsigned long n)
 {
-    touch_str(s, n);
     const long w = user_write(1, s, n);
     return w == (long)n;
 }
@@ -120,32 +97,14 @@ constexpr unsigned long kS3PayloadLen = sizeof(kS3Payload) - 1;
  * 逼内核按 f_pos cookie 续读，从而验证「多次调用才读到 EOF」。 */
 char g_s3dir[64];
 
-/* 内核写回的结构体（.bss，零填充；交给内核前先 pre_touch）。 */
+/* 内核写回的结构体（.bss，加载器零填充；内核 write_span 会补页）。 */
 sparrow_stat   g_s3st;
 sparrow_statfs g_s3fs1;
 sparrow_statfs g_s3fs2;
 
-/* S4 的读写缓冲与 fstat 结构体（同样 .bss，先 pre_touch 再交给内核）。 */
+/* S4 的读写缓冲与 fstat 结构体（同样 .bss）。 */
 char         g_s4buf[64];
 sparrow_stat g_s4st;
-
-/* 固定串的驻地化：长度已知，直接用 touch_str（见 kstr 的说明）。
- * 返回原指针，方便在调用点内联：`user_symlink(touch_target(), ...)`。 */
-const char* touch_payload()
-{
-    touch_str(kS2Payload, kS2PayloadLen);
-    return kS2Payload;
-}
-const char* touch_target()
-{
-    touch_str(kS2Target, kS2TargetLen);
-    return kS2Target;
-}
-const char* touch_s3payload()
-{
-    touch_str(kS3Payload, kS3PayloadLen);
-    return kS3Payload;
-}
 
 /* 逐字节比较（无 libc）。 */
 bool same_bytes(const void* a, const void* b, unsigned long n)
@@ -157,11 +116,7 @@ bool same_bytes(const void* a, const void* b, unsigned long n)
     return true;
 }
 
-/* 预驻留：内核对用户输出缓冲只做「已驻留页」拷贝，所以把缓冲交给
- * read / readlink 之前必须先自己写一下。用 volatile 写，保证不被优化掉。 */
-void pre_touch(void* p) { *static_cast<volatile char*>(p) = 0; }
-
-/* 内核写回的缓冲（.bss，加载器零填充；先 pre_touch 保证驻留）：
+/* 内核写回的缓冲（.bss，加载器零填充）：
  *   · g_s2buf  —— S2 读回 payload 的目标；
  *   · g_s2link —— readlink 的目标，先填哨兵字节，用于证明内核不追加 NUL。 */
 char g_s2buf[64];
@@ -171,10 +126,9 @@ char g_s2link[64];
  * 返回 true 表示「可打开 + 内容一致 + 关得掉」三件事同时成立。 */
 bool read_back_matches(const char* path)
 {
-    const long fd = user_openat(AT_FDCWD, kstr(path), O_RDONLY, 0);
+    const long fd = user_openat(AT_FDCWD, path, O_RDONLY, 0);
     if (fd < 3) return false;
 
-    pre_touch(g_s2buf);
     const long got = user_read((int)fd, g_s2buf, kS2PayloadLen);
     const bool data_ok = (got == (long)kS2PayloadLen) &&
                          same_bytes(g_s2buf, kS2Payload, kS2PayloadLen);
@@ -196,40 +150,40 @@ void user_main()
         FAIL_STAGE("tag");
 
     /* 1. 绝对路径建目录 --------------------------------------------- */
-    if (user_mkdir(kstr("/ns_a"), DIR_MODE) != 0)
+    if (user_mkdir("/ns_a", DIR_MODE) != 0)
         FAIL_STAGE("mkdir_abs");
 
     /* 2. 绝对路径删目录 --------------------------------------------- */
-    if (user_rmdir(kstr("/ns_a")) != 0)
+    if (user_rmdir("/ns_a") != 0)
         FAIL_STAGE("rmdir_abs");
 
     /* 3. 建 + chdir，验证相对路径解析 ------------------------------- */
-    if (user_mkdir(kstr("/ns_b"), DIR_MODE) != 0)
+    if (user_mkdir("/ns_b", DIR_MODE) != 0)
         FAIL_STAGE("mkdir_ns_b");
-    if (user_chdir(kstr("/ns_b")) != 0)
+    if (user_chdir("/ns_b") != 0)
         FAIL_STAGE("chdir_ns_b");
 
     /* 4. 相对路径建/删目录（base = cwd "/ns_b"）--------------------- */
-    if (user_mkdir(kstr("sub"), DIR_MODE) != 0)
+    if (user_mkdir("sub", DIR_MODE) != 0)
         FAIL_STAGE("mkdir_rel");
-    if (user_rmdir(kstr("sub")) != 0)
+    if (user_rmdir("sub") != 0)
         FAIL_STAGE("rmdir_rel");
-    if (user_chdir(kstr("/")) != 0)
+    if (user_chdir("/") != 0)
         FAIL_STAGE("chdir_root");
 
     /* 5. open 建文件拿 fd ------------------------------------------- */
-    const long fd = user_openat(AT_FDCWD, kstr("/ns_f"), CREAT_FLAGS, CREAT_MODE);
+    const long fd = user_openat(AT_FDCWD, "/ns_f", CREAT_FLAGS, CREAT_MODE);
     if (fd < 3)
         FAIL_STAGE("open_create");
     if (user_close((int)fd) != 0)
         FAIL_STAGE("close");
 
     /* 6. 删文件 ----------------------------------------------------- */
-    if (user_unlink(kstr("/ns_f")) != 0)
+    if (user_unlink("/ns_f") != 0)
         FAIL_STAGE("unlink");
 
     /* 7. 负项：名字已不存在，只读 open 必须失败 --------------------- */
-    const long nfd = user_openat(AT_FDCWD, kstr("/ns_f"), O_RDONLY, 0);
+    const long nfd = user_openat(AT_FDCWD, "/ns_f", O_RDONLY, 0);
     if (nfd >= 0) {
         (void)user_close((int)nfd);
         FAIL_STAGE("neg_open");
@@ -244,27 +198,27 @@ void user_main()
     OK_MARK("UVFS_NS_S2_BEGIN");
 
     /* 1. 两个目录；d1 下建文件并写入 payload ------------------------- */
-    if (user_mkdir(kstr("/s2_d1"), DIR_MODE) != 0)
+    if (user_mkdir("/s2_d1", DIR_MODE) != 0)
         FAIL_STAGE("s2_mkdir_d1");
-    if (user_mkdir(kstr("/s2_d2"), DIR_MODE) != 0)
+    if (user_mkdir("/s2_d2", DIR_MODE) != 0)
         FAIL_STAGE("s2_mkdir_d2");
 
     {
-        const long fd = user_openat(AT_FDCWD, kstr("/s2_d1/f"), CREAT_FLAGS, CREAT_MODE);
+        const long fd = user_openat(AT_FDCWD, "/s2_d1/f", CREAT_FLAGS, CREAT_MODE);
         if (fd < 3)
             FAIL_STAGE("s2_create_f");
-        if (user_write((int)fd, touch_payload(), kS2PayloadLen) != (long)kS2PayloadLen)
+        if (user_write((int)fd, kS2Payload, kS2PayloadLen) != (long)kS2PayloadLen)
             FAIL_STAGE("s2_write_f");
         if (user_close((int)fd) != 0)
             FAIL_STAGE("s2_close_f");
     }
 
     /* 2. 跨目录 rename：旧名字消失、新名字内容一致 ------------------- */
-    if (user_rename(kstr("/s2_d1/f"), kstr("/s2_d2/f")) != 0)
+    if (user_rename("/s2_d1/f", "/s2_d2/f") != 0)
         FAIL_STAGE("s2_rename");
 
     {
-        const long ofd = user_openat(AT_FDCWD, kstr("/s2_d1/f"), O_RDONLY, 0);
+        const long ofd = user_openat(AT_FDCWD, "/s2_d1/f", O_RDONLY, 0);
         if (ofd >= 0) {
             (void)user_close((int)ofd);
             FAIL_STAGE("s2_rename_old_still_open");
@@ -276,7 +230,7 @@ void user_main()
         FAIL_STAGE("s2_rename_new_content");
 
     /* 3. 硬链接：两个名字都可达且读到同一内容 ----------------------- */
-    if (user_link(kstr("/s2_d2/f"), kstr("/s2_d2/h")) != 0)
+    if (user_link("/s2_d2/f", "/s2_d2/h") != 0)
         FAIL_STAGE("s2_link");
     if (!read_back_matches("/s2_d2/f"))
         FAIL_STAGE("s2_link_old_name");
@@ -284,15 +238,15 @@ void user_main()
         FAIL_STAGE("s2_link_new_name");
 
     /* 4. symlink + readlink：字节一致、不追加 NUL --------------------
-     * 先把整块写回缓冲填哨兵 'Z'（顺带 pre_touch 让页驻留），readlink 只应
+     * 先把整块写回缓冲填哨兵 'Z'（数据初始化，非驻地化），readlink 只应
      * 覆盖前 kS2TargetLen 字节；紧跟其后的字节仍是 'Z' 就是「无 NUL 追加」
      * 的直接证据，也说明本段没有依赖缓冲区尾部。 */
-    if (user_symlink(touch_target(), kstr("/s2_l")) != 0)
+    if (user_symlink(kS2Target, "/s2_l") != 0)
         FAIL_STAGE("s2_symlink");
 
     for (unsigned long i = 0; i < sizeof g_s2link; ++i)
         g_s2link[i] = 'Z';
-    const long rl = user_readlink(kstr("/s2_l"), g_s2link, sizeof g_s2link);
+    const long rl = user_readlink("/s2_l", g_s2link, sizeof g_s2link);
     if (rl != (long)kS2TargetLen)
         FAIL_STAGE("s2_readlink_len");
     if (!same_bytes(g_s2link, kS2Target, kS2TargetLen))
@@ -301,44 +255,44 @@ void user_main()
         FAIL_STAGE("s2_readlink_appended_nul");
 
     /* 5. `..` 解析：cwd = /s2_d2 时 "../s2_d2/f" 必须命中 ------------ */
-    if (user_chdir(kstr("/s2_d2")) != 0)
+    if (user_chdir("/s2_d2") != 0)
         FAIL_STAGE("s2_chdir_d2");
     {
-        const long dfd = user_openat(AT_FDCWD, kstr("../s2_d2/f"), O_RDONLY, 0);
+        const long dfd = user_openat(AT_FDCWD, "../s2_d2/f", O_RDONLY, 0);
         if (dfd < 3)
             FAIL_STAGE("s2_dotdot_open");
         if (user_close((int)dfd) != 0)
             FAIL_STAGE("s2_dotdot_close");
     }
-    if (user_chdir(kstr("/")) != 0)
+    if (user_chdir("/") != 0)
         FAIL_STAGE("s2_chdir_root");
 
     /* 6. 本段收口 --------------------------------------------------- */
     OK_MARK("UVFS_NS_S2_OK");
 
     /* 7. 清理（先删链接/文件，再删目录）：不给 S3/S4 留残留物 ------- */
-    if (user_unlink(kstr("/s2_l")) != 0)
+    if (user_unlink("/s2_l") != 0)
         FAIL_STAGE("s2_cleanup_l");
-    if (user_unlink(kstr("/s2_d2/h")) != 0)
+    if (user_unlink("/s2_d2/h") != 0)
         FAIL_STAGE("s2_cleanup_h");
-    if (user_unlink(kstr("/s2_d2/f")) != 0)
+    if (user_unlink("/s2_d2/f") != 0)
         FAIL_STAGE("s2_cleanup_f");
-    if (user_rmdir(kstr("/s2_d2")) != 0)
+    if (user_rmdir("/s2_d2") != 0)
         FAIL_STAGE("s2_cleanup_d2");
-    if (user_rmdir(kstr("/s2_d1")) != 0)
+    if (user_rmdir("/s2_d1") != 0)
         FAIL_STAGE("s2_cleanup_d1");
 
     /* ══════════════ S3：只读与信息（getdents/statfs/newfstatat/fsync）══════════════ */
     OK_MARK("UVFS_NS_S3_BEGIN");
 
     /* 1. 建 /s3 与 /s3/f，写入固定 payload 并对该 fd fsync --------------- */
-    if (user_mkdir(kstr("/s3"), DIR_MODE) != 0)
+    if (user_mkdir("/s3", DIR_MODE) != 0)
         FAIL_STAGE("s3_mkdir");
     {
-        const long fd = user_openat(AT_FDCWD, kstr("/s3/f"), CREAT_FLAGS, CREAT_MODE);
+        const long fd = user_openat(AT_FDCWD, "/s3/f", CREAT_FLAGS, CREAT_MODE);
         if (fd < 3)
             FAIL_STAGE("s3_create_f");
-        if (user_write((int)fd, touch_s3payload(), kS3PayloadLen) !=
+        if (user_write((int)fd, kS3Payload, kS3PayloadLen) !=
             (long)kS3PayloadLen)
             FAIL_STAGE("s3_write_f");
         if (user_fsync((int)fd) != 0)
@@ -349,8 +303,7 @@ void user_main()
 
     /* 2. statfs("/")：基本字段合法；建 /s3/g 后 f_ffree 必须严格下降 ----
      * 先取一次基线（此时 /s3 与 /s3/f 已在），建 g 后再取一次对账。 */
-    pre_touch(&g_s3fs1);
-    if (user_statfs(kstr("/"), &g_s3fs1) != 0)
+    if (user_statfs("/", &g_s3fs1) != 0)
         FAIL_STAGE("s3_statfs1");
     if (g_s3fs1.f_bsize <= 0)
         FAIL_STAGE("s3_statfs_bsize");
@@ -363,7 +316,7 @@ void user_main()
      * 64 B 缓冲在两条 24 B 条目后放不下第三条，内核短返；靠 f_pos cookie
      * 下一次续读。目录里只有 . / .. / f，总条目必须正好 3。 */
     {
-        const long dfd = user_openat(AT_FDCWD, kstr("/s3"),
+        const long dfd = user_openat(AT_FDCWD, "/s3",
                                      O_RDONLY | O_DIRECTORY, 0);
         if (dfd < 3)
             FAIL_STAGE("s3_open_dir");
@@ -371,7 +324,6 @@ void user_main()
         constexpr unsigned long kDirHdr =
             __builtin_offsetof(sparrow_linux_dirent64, d_name);  /* 19 */
 
-        pre_touch(g_s3dir);
         unsigned long calls = 0;
         unsigned long entries = 0;
         bool saw_dot = false, saw_dotdot = false, saw_f = false;
@@ -421,31 +373,28 @@ void user_main()
 
     /* 4. 建 /s3/g → f_ffree 严格减少（证明对账不是常量）---------------- */
     {
-        const long g = user_openat(AT_FDCWD, kstr("/s3/g"), CREAT_FLAGS, CREAT_MODE);
+        const long g = user_openat(AT_FDCWD, "/s3/g", CREAT_FLAGS, CREAT_MODE);
         if (g < 3)
             FAIL_STAGE("s3_create_g");
         if (user_close((int)g) != 0)
             FAIL_STAGE("s3_close_g");
     }
-    pre_touch(&g_s3fs2);
-    if (user_statfs(kstr("/"), &g_s3fs2) != 0)
+    if (user_statfs("/", &g_s3fs2) != 0)
         FAIL_STAGE("s3_statfs2");
     if (!(g_s3fs2.f_ffree < g_s3fs1.f_ffree))
         FAIL_STAGE("s3_statfs_ffree_delta");
 
     /* 5. newfstatat：路径版 / fd(AT_EMPTY_PATH) / cwd / 负项 / 坏 flags --- */
-    pre_touch(&g_s3st);
-    if (user_newfstatat(AT_FDCWD, kstr("/s3/f"), &g_s3st, 0) != 0)
+    if (user_newfstatat(AT_FDCWD, "/s3/f", &g_s3st, 0) != 0)
         FAIL_STAGE("s3_stat_path");
     if (g_s3st.st_size != (long)kS3PayloadLen)
         FAIL_STAGE("s3_stat_path_size");
 
     {
-        const long ffd = user_openat(AT_FDCWD, kstr("/s3/f"), O_RDONLY, 0);
+        const long ffd = user_openat(AT_FDCWD, "/s3/f", O_RDONLY, 0);
         if (ffd < 3)
             FAIL_STAGE("s3_open_f");
-        pre_touch(&g_s3st);
-        if (user_newfstatat((int)ffd, kstr(""), &g_s3st, AT_EMPTY_PATH) != 0)
+        if (user_newfstatat((int)ffd, "", &g_s3st, AT_EMPTY_PATH) != 0)
             FAIL_STAGE("s3_stat_fd_empty_path");
         if (g_s3st.st_size != (long)kS3PayloadLen)
             FAIL_STAGE("s3_stat_fd_size");
@@ -454,40 +403,39 @@ void user_main()
     }
 
     /* cwd = /s3 时 AT_FDCWD + 空 path + AT_EMPTY_PATH 就是 stat 当前目录。 */
-    if (user_chdir(kstr("/s3")) != 0)
+    if (user_chdir("/s3") != 0)
         FAIL_STAGE("s3_chdir");
-    pre_touch(&g_s3st);
-    if (user_newfstatat(AT_FDCWD, kstr(""), &g_s3st, AT_EMPTY_PATH) != 0)
+    if (user_newfstatat(AT_FDCWD, "", &g_s3st, AT_EMPTY_PATH) != 0)
         FAIL_STAGE("s3_stat_cwd");
     if (!SPARROW_S_ISDIR(g_s3st.st_mode))
         FAIL_STAGE("s3_stat_cwd_notdir");
 
     /* 空 path 不带 AT_EMPTY_PATH → 精确 -ENOENT。 */
     {
-        const long e = user_newfstatat(AT_FDCWD, kstr(""), &g_s3st, 0);
+        const long e = user_newfstatat(AT_FDCWD, "", &g_s3st, 0);
         if (e != -ENOENT_V)
             FAIL_STAGE("s3_stat_empty_noflag");
     }
 
     /* 白名单外 flags（AT_REMOVEDIR）→ 精确 -EINVAL，不静默吞。 */
     {
-        const long r = user_newfstatat(AT_FDCWD, kstr("/s3/f"), &g_s3st,
+        const long r = user_newfstatat(AT_FDCWD, "/s3/f", &g_s3st,
                                        AT_REMOVEDIR);
         if (r != -EINVAL_V)
             FAIL_STAGE("s3_stat_removedir");
     }
 
-    if (user_chdir(kstr("/")) != 0)
+    if (user_chdir("/") != 0)
         FAIL_STAGE("s3_chdir_root");
 
     /* 6. 本段收口 + 清理（先删文件，再删目录）------------------------- */
     OK_MARK("UVFS_NS_S3_OK");
 
-    if (user_unlink(kstr("/s3/g")) != 0)
+    if (user_unlink("/s3/g") != 0)
         FAIL_STAGE("s3_cleanup_g");
-    if (user_unlink(kstr("/s3/f")) != 0)
+    if (user_unlink("/s3/f") != 0)
         FAIL_STAGE("s3_cleanup_f");
-    if (user_rmdir(kstr("/s3")) != 0)
+    if (user_rmdir("/s3") != 0)
         FAIL_STAGE("s3_cleanup_dir");
 
     /* ══════════════ S4：尺寸与偏移（truncate/ftruncate/fallocate/pread/pwrite）══════════════ */
@@ -497,33 +445,30 @@ void user_main()
     constexpr unsigned long kS4PayloadLen = sizeof(kS4Payload) - 1;
 
     /* 1. 建文件写 8 字节，path truncate 到 4：读回 4 字节、再读 EOF ------- */
-    if (user_mkdir(kstr("/s4"), DIR_MODE) != 0)
+    if (user_mkdir("/s4", DIR_MODE) != 0)
         FAIL_STAGE("s4_mkdir");
     {
-        const long fd = user_openat(AT_FDCWD, kstr("/s4/f"), CREAT_FLAGS, CREAT_MODE);
+        const long fd = user_openat(AT_FDCWD, "/s4/f", CREAT_FLAGS, CREAT_MODE);
         if (fd < 3)
             FAIL_STAGE("s4_create_f");
-        touch_str(kS4Payload, kS4PayloadLen);
         if (user_write((int)fd, kS4Payload, kS4PayloadLen) != (long)kS4PayloadLen)
             FAIL_STAGE("s4_write_f");
         if (user_close((int)fd) != 0)
             FAIL_STAGE("s4_close_f_after_write");
     }
 
-    if (user_truncate(kstr("/s4/f"), 4) != 0)
+    if (user_truncate("/s4/f", 4) != 0)
         FAIL_STAGE("s4_truncate");
 
     {
-        const long fd = user_openat(AT_FDCWD, kstr("/s4/f"), O_RDONLY, 0);
+        const long fd = user_openat(AT_FDCWD, "/s4/f", O_RDONLY, 0);
         if (fd < 3)
             FAIL_STAGE("s4_open_f_ro");
-        pre_touch(g_s4buf);
         const long got = user_read((int)fd, g_s4buf, kS4PayloadLen);
         if (got != 4)
             FAIL_STAGE("s4_truncate_read_len");
         if (!same_bytes(g_s4buf, kS4Payload, 4))
             FAIL_STAGE("s4_truncate_read_bytes");
-        pre_touch(g_s4buf);
         if (user_read((int)fd, g_s4buf, kS4PayloadLen) != 0)
             FAIL_STAGE("s4_truncate_eof");
         if (user_close((int)fd) != 0)
@@ -532,7 +477,7 @@ void user_main()
 
     /* 2. ftruncate 增长到 16：offset 4..15 全 0（增长留洞）、size 16 ------ */
     {
-        const long fd = user_openat(AT_FDCWD, kstr("/s4/f"), O_RDWR, 0);
+        const long fd = user_openat(AT_FDCWD, "/s4/f", O_RDWR, 0);
         if (fd < 3)
             FAIL_STAGE("s4_open_f_rw");
 
@@ -541,7 +486,6 @@ void user_main()
         if (user_lseek((int)fd, 4, SEEK_SET) != 4)
             FAIL_STAGE("s4_lseek_4");
 
-        pre_touch(g_s4buf);
         const long got = user_read((int)fd, g_s4buf, 12);
         if (got != 12)
             FAIL_STAGE("s4_grow_hole_len");
@@ -550,7 +494,6 @@ void user_main()
                 FAIL_STAGE("s4_grow_hole_zero");
         }
 
-        pre_touch(&g_s4st);
         if (user_fstat((int)fd, &g_s4st) != 0)
             FAIL_STAGE("s4_fstat_grown");
         if (g_s4st.st_size != 16)
@@ -561,7 +504,6 @@ void user_main()
                            0, 4) != 0)
             FAIL_STAGE("s4_fallocate_punch");
 
-        pre_touch(g_s4buf);
         if (user_pread((int)fd, g_s4buf, 4, 0) != 4)
             FAIL_STAGE("s4_punch_pread_len");
         for (unsigned long i = 0; i < 4; ++i) {
@@ -569,7 +511,6 @@ void user_main()
                 FAIL_STAGE("s4_punch_zero");
         }
 
-        pre_touch(&g_s4st);
         if (user_fstat((int)fd, &g_s4st) != 0)
             FAIL_STAGE("s4_fstat_punched");
         if (g_s4st.st_size != 16)
@@ -581,12 +522,11 @@ void user_main()
 
     /* 4. D-g 专项：pwrite 忽略 O_APPEND、只看 offset；write 仍走 append --- */
     {
-        const long fd = user_openat(AT_FDCWD, kstr("/s4/app"),
+        const long fd = user_openat(AT_FDCWD, "/s4/app",
                                     O_CREAT | O_RDWR | O_APPEND, CREAT_MODE);
         if (fd < 3)
             FAIL_STAGE("s4_open_app");
 
-        touch_str("AB", 2);
         if (user_write((int)fd, "AB", 2) != 2)
             FAIL_STAGE("s4_app_write_ab");
 
@@ -595,28 +535,24 @@ void user_main()
             FAIL_STAGE("s4_app_initial_size");
 
         /* pwrite 到 offset 0：不得追加（size 不变）、不得推进 f_pos。 */
-        touch_str("X", 1);
         if (user_pwrite((int)fd, "X", 1, 0) != 1)
             FAIL_STAGE("s4_pwrite_x");
 
         if (user_lseek((int)fd, 0, SEEK_END) != end0)
             FAIL_STAGE("s4_pwrite_changed_size");
 
-        pre_touch(g_s4buf);
         if (user_pread((int)fd, g_s4buf, 1, 0) != 1)
             FAIL_STAGE("s4_pwrite_readback_len");
         if (g_s4buf[0] != 'X')
             FAIL_STAGE("s4_pwrite_byte_at_0");
 
         /* 同 fd 再 write：O_APPEND 从 i_size 起写（offset 2 = 'Y'，size 3）。 */
-        touch_str("Y", 1);
         if (user_write((int)fd, "Y", 1) != 1)
             FAIL_STAGE("s4_append_write_y");
 
         if (user_lseek((int)fd, 0, SEEK_END) != 3)
             FAIL_STAGE("s4_append_size");
 
-        pre_touch(g_s4buf);
         if (user_pread((int)fd, g_s4buf, 1, 2) != 1)
             FAIL_STAGE("s4_append_readback_len");
         if (g_s4buf[0] != 'Y')
@@ -628,7 +564,6 @@ void user_main()
         if (cur0 < 0)
             FAIL_STAGE("s4_seek_cur0");
 
-        pre_touch(g_s4buf);
         if (user_pread((int)fd, g_s4buf, 1, 1) != 1)
             FAIL_STAGE("s4_pread_off1_len");
         if (g_s4buf[0] != 'B')
@@ -640,7 +575,6 @@ void user_main()
 
         if (user_lseek((int)fd, 1, SEEK_SET) != 1)
             FAIL_STAGE("s4_lseek_1");
-        pre_touch(g_s4buf);
         if (user_read((int)fd, g_s4buf, 1) != 1)
             FAIL_STAGE("s4_lseek_read_len");
         if (g_s4buf[0] != 'B')
@@ -653,11 +587,11 @@ void user_main()
     /* 5. 本段收口 + 清理（先删文件，再删目录）------------------------- */
     OK_MARK("UVFS_NS_S4_OK");
 
-    if (user_unlink(kstr("/s4/f")) != 0)
+    if (user_unlink("/s4/f") != 0)
         FAIL_STAGE("s4_cleanup_f");
-    if (user_unlink(kstr("/s4/app")) != 0)
+    if (user_unlink("/s4/app") != 0)
         FAIL_STAGE("s4_cleanup_app");
-    if (user_rmdir(kstr("/s4")) != 0)
+    if (user_rmdir("/s4") != 0)
         FAIL_STAGE("s4_cleanup_dir");
 
     OK_MARK("UVFS_NS_ALL_OK");

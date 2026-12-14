@@ -411,6 +411,14 @@
     {
       "dest_path": "/scripts/vfs_ns_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/vfs_ns_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ufaultin",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufaultin"
+    },
+    {
+      "dest_path": "/scripts/ufaultin.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ufaultin.txt"
     }
   ]
 }

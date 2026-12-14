@@ -579,11 +579,13 @@ d) **链接脚本**：`uvfs_ns` 仍用 per-app 的 `uvfs_ns_relaxed.ld`（`.text
    无 PT_INTERP）不变，`userland/tools/check_elf.sh` 全过。**不再声称「其它程序零影响」**：
    布局地址随 `.text` 页数漂移，属预期。
 
-e) **用户态缓冲纪律**：内核 `read_span` / `write_span` 只拷**已驻留**页，不替用户补页，
-   所以交给内核的缓冲（路径串、symlink target、read/write/getdents 的数据缓冲）
-   必须先落地。这是**用户态纪律**，不是内核契约变更。J6 起共享 runtime 对 **cstring 类
-   入参**统一兜底（`uabi_touch_cstr`，见 §7 偏差 4）；**数据缓冲仍由调用方 `pre_touch`**，
-   例如 `uvfs_ns` 的 `g_s4buf` / `g_s3dir` / `sparrow_stat*`。
+e) **用户态缓冲纪律（2026-12-14 修订）**：内核 `read_span` / `write_span` 已在
+    PTE 缺失时**同步补页**（复用 #PF 取页核心，见
+    `Docs/SparrowOS_user_call/user_mem_faultin_draft.md` P1），交给内核的路径串、
+    symlink target 与 read/write/getdents 数据缓冲都**不再需要用户态预先 touch**。
+    历史兜底 `uabi_touch_cstr`（§7 偏差 4）与各程序的 `pre_touch` 已删除。
+    strict 原语（`read_u64` / `write_u64`）仅用于 futex 读取、`clear_child_tid`
+    退出写等不可分配上下文，不暴露给普通 VFS 缓冲。
 
 f) **零锁改动**：本版未新增、未换型、未改保护对象与锁序，`Docs/LockDiscipline.md`
    **未动**。理由：全部复用既有锁序（`s_vfs_lock` → `i_rwsem` → `f_lock` 叶锁），
