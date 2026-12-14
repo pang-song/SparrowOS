@@ -38,6 +38,8 @@
 #include "memory/AddresSpace.h"
 #include "memory/main_phyaddr_access_window.h"
 
+#include "Scheduler/process.h"   /* ummu_ensure_page：process / vm / as */
+
 #include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -882,6 +884,96 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     ummu_chunk_map_result local{};
     KURD_t mk = ummu_chunk_map(&mreq, res != nullptr ? res : &local);
     return mk;
+}
+
+/* ── 进程上下文补页（user_mem copy 路径）──
+ *
+ * 锁口径：只在 vm 读锁内取快照 / 回锁校验；chunk_load_or_found 与
+ * AddressSpace 写 PTE 都在锁外（与 #PF 快照路径一致，不引入
+ * process_vm_table.lock → AddressSpace::lock 的新锁序）。
+ * host 用 ummu_host_get 保活跨锁；munmap 竞态由回锁校验 + host pin 兜底。
+ */
+KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
+{
+    if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
+        return ensure_efault_kurd();
+    }
+
+    const uint64_t va = vaddr & ~0xFFFull;
+
+    content_host_t* host = nullptr;
+    uint64_t host_off = 0;
+    uint64_t bytes    = 0;
+    uint64_t vbase    = 0;
+    uint64_t vend     = 0;
+    pgaccess prot{};
+
+    {
+        spinrwlock_interrupt_about_read_guard g(p->vm->lock);
+        ummu_interval_t* iv = p->vm->find_by_vaddr(va);
+        if (iv == nullptr || iv->fault == nullptr) {
+            return ensure_efault_kurd();   /* 未映射 / 本 VMA 不可缺页 */
+        }
+        binding_t* b = iv->find_binding(va);
+        if (b == nullptr) {
+            return ensure_efault_kurd();
+        }
+
+        host     = b->host;
+        host_off = b->host_off;
+        bytes    = b->bytes;
+        vbase    = b->vbase;
+        vend     = iv->vend;
+        prot     = iv->prot;
+
+        KURD_t hk{};
+        if (error_kurd(ummu_host_get(host, hk))) {
+            return hk;
+        }
+    }
+
+    /* 写方向：VMA 权限必须可写。只读映射（含未落地的匿名只读页）→ EFAULT，
+     * 不补页。与 user_mem 既有「写只读页 = EFAULT」口径一致。 */
+    if (for_write && !prot.is_writeable) {
+        KURD_t pk{};
+        (void)ummu_host_put(host, pk);
+        return ensure_efault_kurd();
+    }
+
+    /* 回锁校验：同一 VA 仍指向同一 binding（vbase / host / host_off /
+     * bytes / vend 全一致），否则说明期间发生 munmap / 重映射 → EFAULT。 */
+    {
+        spinrwlock_interrupt_about_read_guard g(p->vm->lock);
+        ummu_interval_t* iv = p->vm->find_by_vaddr(va);
+        binding_t* b = (iv != nullptr) ? iv->find_binding(va) : nullptr;
+        const bool same = (iv != nullptr && b != nullptr &&
+                           iv->vend == vend &&
+                           b->vbase == vbase &&
+                           b->host == host &&
+                           b->host_off == host_off &&
+                           b->bytes == bytes);
+        if (!same) {
+            KURD_t pk{};
+            (void)ummu_host_put(host, pk);
+            return ensure_efault_kurd();
+        }
+    }
+
+    ummu_faultin_req req{};
+    req.as       = p->as;
+    req.host     = host;
+    req.vbase    = vbase;
+    req.bytes    = bytes;
+    req.host_off = host_off;
+    req.vend     = vend;
+    req.vaddr    = vaddr;
+    req.prot     = prot;
+
+    KURD_t k = ummu_faultin_page(&req, nullptr);
+
+    KURD_t pk{};
+    (void)ummu_host_put(host, pk);
+    return k;
 }
 
 /* ════════════════════════════════════════════════════════════════════════

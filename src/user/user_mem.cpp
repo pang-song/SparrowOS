@@ -6,8 +6,15 @@
  *   （返回的是 VA 的形状），不足以判断 present/user/writable。这里直接按
  *   「本进程 AS 根 + PHYACC 读页表项」做一次显式 walk，权限判据只有一处。
  *
- * 与 #PF 懒分配的关系：本文件**不补页**。PTE 不存在就 -EFAULT，绝不在这里
- * 触发缺页（内核态 #PF 会 panic，正是本原语要避免的事）。
+ * 与 #PF 懒分配的关系（2026-12-14 设计方拍板 P1）：
+ *   · read_span / write_span 在页表 walk 失败（PTE 缺失）时，调用
+ *     ummu_ensure_page 同步补页（复用 #PF 的取页/映射核心），成功后重试
+ *     一次 walk。真·未映射 VA / 不可缺页 VMA / 写只读页 / 分配失败仍返回
+ *     -EFAULT，不 panic。
+ *   · read_u64 / write_u64 保持 **strict**：不补页。它们服务于 futex 读取与
+ *     clear_child_tid 退出写等不可分配上下文，只能碰已驻留页。
+ *   · 并发口径：PTE 可能被 munmap 撤掉；补页凭 vm 读锁内快照 + host pin，
+ *     回锁校验失败即 -EFAULT（见 ummu/ensure.h），不在这里加锁。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user/user_mem.h"
@@ -17,6 +24,7 @@
 #include "Scheduler/process.h"                    // process / AddressSpace*
 #include "memory/AddresSpace.h"                   // get_root_table_phybase()
 #include "memory/main_phyaddr_access_window.h"    // PHYACC_VA / PHYACC_READU64
+#include "ummu/ensure.h"                          // ummu_ensure_page
 #include "ummu/process_vm_table.h"                // USER_VA_ARENA_TOP
 #include "user/uproc.h"                           // uproc::fail / ev / errno
 
@@ -70,6 +78,19 @@ bool user_range_ok(uint64_t va, uint64_t n)
     if (n == 0) return false;
     if (n > USER_VA_ARENA_TOP - va) return false;         // 溢出
     return true;
+}
+
+/* 先走页表；PTE 缺失时按需补页一次再重试。
+ * for_write=true 时补页核心会先看 VMA prot，只读映射直接 -EFAULT。
+ * 补页失败或重试仍失败 → false（调用方统一报 EFAULT）。 */
+bool walk_or_faultin(process* p, uint64_t va, bool for_write, leaf_pte& out)
+{
+    if (walk_user_pte(p->as, va, out)) return true;
+
+    KURD_t ek = ummu_ensure_page(p, va & ~0xFFFull, for_write);
+    if (error_kurd(ek)) return false;
+
+    return walk_user_pte(p->as, va, out);
 }
 
 }  // namespace
@@ -131,7 +152,7 @@ KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
     while (done < n) {
         const uint64_t va = user_va + done;
         leaf_pte pte;
-        if (!walk_user_pte(p->as, va, pte))
+        if (!walk_or_faultin(p, va, /*for_write=*/false, pte))
             return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
         if ((pte.raw & PTE_US) == 0)
             return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
@@ -158,10 +179,11 @@ KURD_t write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
     while (done < n) {
         const uint64_t va = user_va + done;
         leaf_pte pte;
-        if (!walk_user_pte(p->as, va, pte))
+        if (!walk_or_faultin(p, va, /*for_write=*/true, pte))
             return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
-        /* 写方向比读多一条 RW：只读页 / CoW 未落地的页一律 EFAULT，
-         * 由用户态先把它写成可写（与 §3.4 的「不代替用户补页」一致）。 */
+        /* 写方向比读多一条 RW：只读页 / CoW 未落地的页一律 EFAULT。
+         * 缺页补页时已由 ummu_ensure_page 先看 VMA prot；这里兜住
+         * 「PTE 已存在但不可写」的剩余情形。 */
         if ((pte.raw & PTE_US) == 0 || (pte.raw & PTE_RW) == 0)
             return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
 

@@ -25,6 +25,7 @@
 #include "ummu/ummu.h"                  /* ummu_chunk_map_result / content_host_t */
 
 class AddressSpace;
+struct process;
 
 /* 补页请求（全部是锁内快照值）。
  *
@@ -65,3 +66,25 @@ KURD_t ummu_host_get(content_host_t* host, KURD_t& kurd);
  * 一次 pin；只有映射前置检查失败（还没写页表）由本函数自行 ummu_chunk_put。 */
 KURD_t ummu_faultin_page(const ummu_faultin_req* req,
                          ummu_chunk_map_result* res = nullptr);
+
+/* 进程上下文补页：给 user_mem 的 copy 路径用。
+ *
+ * 语义：
+ *   1. p / p->vm / p->as 为空 → -EFAULT；
+ *   2. vm 读锁内：按 page_align(vaddr) 找 interval + binding；无 interval、
+ *      interval->fault == nullptr（不可缺页 VMA）、无 binding → -EFAULT；
+ *      快照 host / host_off / bytes / vbase / vend / prot，并 ummu_host_get
+ *      保活 host；
+ *   3. 出锁后：for_write 且 VMA prot 不可写 → -EFAULT（放 host）；
+ *   4. 回锁校验：同一 vbase / host / host_off / bytes / vend 仍命中，否则
+ *      -EFAULT（防 munmap 竞态）；出锁；
+ *   5. 调 ummu_faultin_page；放 host；返回其 KURD。
+ *
+ * 真·未映射 VA / 不可缺页 VMA / 写只读页 / 分配失败一律返回 -EFAULT 类
+ * KURD，不 panic、不 terminate 进程。vaddr 可以是页内任意地址，内部按页取整。
+ *
+ * 并发口径：host 用 ummu_host_get 保活，故不会 UAF；回锁校验排除「同一 VA
+ * 已被另一映射替换」的常见竞态。校验出锁与真正写 PTE 之间若并发 munmap，
+ * 最多在已拆除的 AddressSpace 上补一页（对象存活，无 UAF），该残留页随
+ * AddressSpace 销毁回收；不新增锁、不改锁序。 */
+KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write);

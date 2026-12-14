@@ -7,16 +7,18 @@
  * 第一个用户是 arch_prctl 的 ARCH_GET_FS / ARCH_GET_GS（写一个 u64 到
  * 用户指针）；user_read_span 为后续 write 类调用预留，同一套实现。
  *
- * 边界（第一版，写死在这里，别在调用点猜）：
- *   · 只认**当前已经驻留**的用户 4 KiB 页：PTE 不存在 → -EFAULT，不在这里
- *     触发缺页/懒分配。调用方要写新页，先让用户态自己碰一下。
+ * 边界（2026-12-14 设计方拍板 P1 起）：
+ *   · read_span / write_span 在 PTE 缺失时**同步补页**（ummu_ensure_page，
+ *     复用 #PF 的 chunk_load_or_found → ummu_chunk_map），补成后重试一次
+ *     walk；真·未映射 VA / 不可缺页 VMA / 写只读页 / 分配失败 → -EFAULT。
+ *   · read_u64 / write_u64 保持 **strict**：只碰已驻留页，不补页。它们服务
+ *     于 futex 读取、clear_child_tid 退出写等不可分配上下文。
  *   · 不认 2 MiB / 1 GiB 叶子（当前用户映射不用大页；遇到 → -EFAULT）。
  *   · 写：要求 PTE 同时 present + user(US) + writable(RW)；
  *     读：要求 present + user。权限以**页表**为准（mprotect 已改 PTE），
- *     不再叠加 VMA 判断。
- *   · 单次 u64 写不允许跨页（offset 0xFF8 以内）；跨页拆分留给正式 copy_to_user。
- *   · 检查与拷贝之间不加锁：v0.0.x 单用户线程；多线程化时必须补 VMA/页表
- *     锁或改用原子 pin 语义。
+ *     缺页时另看 VMA prot（写只读 VMA 不补页）。
+ *   · 并发：补页用 vm 读锁内快照 + host pin + 回锁校验（见 ummu/ensure.h）；
+ *     不在此处另加锁，也不持有调用方锁。
  *
  * 返回值：KURD（module_code = USER_KERNEL_ABI，event = COPY，reason = errno）。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -36,12 +38,13 @@ KURD_t write_u64(process* p, uint64_t user_va, uint64_t value);
  * 成功 = result SUCCESS；失败 = reason EFAULT。 */
 KURD_t read_u64(process* p, uint64_t user_va, uint64_t* kdst);
 
-/* 从用户 VA 连续拷 n 字节到内核缓冲 kdst（逐页校验 present + user）。 */
+/* 从用户 VA 连续拷 n 字节到内核缓冲 kdst（逐页；PTE 缺失时同步补页一次）。 */
 KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
 
-/* 从内核缓冲 ksrc 连续写 n 字节到用户 VA（逐页校验 present + US + RW）。
- * 镜像 read_span：整块 n 一次调用，内部按 4 KiB 页拆；`n == 0` 也返回
- * EFAULT（与 read_span 同口径 —— 空长度不是「写成功」，调用方自己短路）。 */
+/* 从内核缓冲 ksrc 连续写 n 字节到用户 VA（逐页；PTE 缺失时同步补页一次，
+ * 写只读 VMA 不补）。镜像 read_span：整块 n 一次调用，内部按 4 KiB 页拆；
+ * `n == 0` 也返回 EFAULT（与 read_span 同口径 —— 空长度不是「写成功」，
+ * 调用方自己短路）。 */
 KURD_t write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n);
 
 }  // namespace user_mem
