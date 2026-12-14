@@ -8,7 +8,7 @@
 做法：拿一份真实 kernel.elf，按它自己的段与符号，合成一份最小转储：
   · note v2（真 build_id + 四段源字节 FNV，取段规则与 phase_3a 一致）；
   · .text/.data/.rodata 原样、.bss 全零；
-  · 一页 bbs（magic/version/will/whistle/kimg_4_sges/窗口）；
+  · 一页 bbs（magic/version/will/whistle/kernel_4_sges/窗口）；
   · .bss 里塞 g_panic_ncpu / g_panic_owner / g_panic_slots 与 4 个槽位
     （2 = 赢家 FILLED，1 = GATED，3 = 败犬 HALTED，0 = 无事）；
   · 每核 running 的宿主是**运行期指针** g_each_cpu_sched_cmplx（收归跳 1）：

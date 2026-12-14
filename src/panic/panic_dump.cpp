@@ -114,7 +114,7 @@ bool run(panic_bbs_t* bbs)
     }
 
     // ── note 静态部分（时间/字节数由 fullmemdump 回填）──
-    //   kimg_4_sges 的下标就是 SPARROWOS_KSEG_*（见 abi/panic_v2.h 字段注释）。
+    //   kernel_4_sges 的下标就是 SPARROWOS_KSEG_*（见 abi/panic_v2.h 字段注释）。
     SparrowOS_note_struct_t note{};
     note.logical_processor_count = bbs->logical_processor_count;
     // whistle_blowser 是"发动 panic 的那颗核"；MVP 里 kernel 还没填（0 =
@@ -122,7 +122,7 @@ bool run(panic_bbs_t* bbs)
     note.executor_x2apic_id      = bbs->whistle_blowser_x2apic_id;
     note.GS_complex_base         = bbs->GS_complex_base;
     for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i)
-        note.kintervals[i] = bbs->kimg_4_sges[i];
+        note.kintervals[i] = bbs->kernel_4_sges[i];
     // v2：镜像身份原样搬（init Phase 4 从 phase_3a 资产抄进 bbs，这里不重算）。
     // 全零 = 未知；note 里会表现为 kernel_identity_is_usable() 为假。
     note.kernel_id = bbs->kernel_id;

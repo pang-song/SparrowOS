@@ -100,7 +100,7 @@ arg0 = vbase + bbs_pa
 **bbs（`panic_bbs_t`，v10）承载什么**：
 
 - 拓扑：`logical_processor_count`、`GS_complex_base`、`whistle_blowser_x2apic_id`
-- 定位：`kimg_4_sges[4]`（kernel 的 .text/.data/.rodata/.bss 物理区间）
+- 定位：`kernel_4_sges[4]`（kernel 的 .text/.data/.rodata/.bss 物理区间）
 - 访问：物理窗、`dram_top`、纯物理视图（EFI 描述符逐条拷贝）
 - 重建：`panic_partition_*` 台账 + FNV-1a 指纹（panic 侧重算比对）
 - 交互：`will[512]`、屏幕/字库交接、COM1、HPET 基址

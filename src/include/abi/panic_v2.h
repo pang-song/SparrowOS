@@ -86,7 +86,7 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     //（TEXT/DATA/RODATA/BSS）。init Phase 4 从资产树查表填写；panic 转储时
     // 原样搬进 SPARROW note 的 kintervals，让外部解析器能最小找到内核。
     // 全零 = 该段未知（资产缺失），不影响 panic 的任何映射。
-    vm_interval kimg_4_sges[4];
+    vm_interval kernel_4_sges[4];
     // 物理访问窗（唯一口径）：panic 世界访问物理地址 pa 一律用
     // `panic_img_paddr_access_window.vbase() + pa`。
     //   pbase() = 0，byte_cnt() = dram_top（物理侧 [0, dram_top)）；

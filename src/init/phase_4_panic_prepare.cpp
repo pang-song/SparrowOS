@@ -1,6 +1,6 @@
 #include "init/panic_prepare.h"
 #include "abi/asset_names.h"
-#include "abi/sparrowos_vmcore.h"             // SPARROWOS_KSEG_*（bbs kimg_4_sges 下标契约）
+#include "abi/sparrowos_vmcore.h"             // SPARROWOS_KSEG_*（bbs kernel_4_sges 下标契约）
 #include "abi/panic_v2.h"
 #include "arch/x86_64/core_hardwares/primitive_gop_types.h"  // GlobalBasicGraphicInfoType（透传 payload）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // g_uart_base_port（loader 包字段权威值）
@@ -657,10 +657,10 @@ void fill_mem_view_handoff(panic_bbs_t* bbs, const phymem_segment* view,
 // 谁消费：panic.elf 的 fullmemdump 要写 SPARROW note，note 的职责是让外部
 // 解析工具"最小找到根"——内核四段落哪、per-CPU GS 复合体在哪。这两样只有
 // init 知道（资产树在 phase_3a/3b 登记），panic 世界既没有 kernel ELF 也没
-// 资产表，不能自己猜。所以 bbs 里 kimg_4_sges[4] / GS_complex_base 就是
-// 这条信息的交接点（字段名 kimg_4_sges 是历史包袱，数据来自 kernel_* mem 资产）。
+// 资产表，不能自己猜。所以 bbs 里 kernel_4_sges[4] / GS_complex_base 就是
+// 这条信息的交接点（字段名 kernel_4_sges 是历史包袱，数据来自 kernel_* mem 资产）。
 //
-// 下标契约：kimg_4_sges[i] 的 i **就是** SPARROWOS_KSEG_*（text/data/rodata/
+// 下标契约：kernel_4_sges[i] 的 i **就是** SPARROWOS_KSEG_*（text/data/rodata/
 // bss）。这不是新约定——note 的 kintervals 本来就是这个顺序；这里让 bbs 和
 // note 共用同一个枚举，改名/换序在编译期可见。
 //
@@ -680,10 +680,10 @@ void fill_kernel_identity(panic_bbs_t* bbs)
 
     uint32_t got = 0;
     for (const seg_want& w : table) {
-        bbs->kimg_4_sges[w.idx] = vm_interval{};
+        bbs->kernel_4_sges[w.idx] = vm_interval{};
         const asset_entry_t* e = g_asset_registry->read(w.name);
         if (e == nullptr || e->data == nullptr) continue;
-        bbs->kimg_4_sges[w.idx] = *static_cast<const vm_interval*>(e->data);
+        bbs->kernel_4_sges[w.idx] = *static_cast<const vm_interval*>(e->data);
         ++got;
     }
 
@@ -976,7 +976,7 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
     bbs->whistle_blowser_x2apic_id = 0;    // kernel 发动 panic 时写
     bbs->pages_arr_segs_count      = 0;    // fill_mem_view_handoff 填
     bbs->COM1_port_addr            = g_uart_base_port;   // loader 包字段权威值
-    for (uint32_t i = 0; i < 4; i++) bbs->kimg_4_sges[i] = vm_interval{};
+    for (uint32_t i = 0; i < 4; i++) bbs->kernel_4_sges[i] = vm_interval{};
     // 物理访问窗描述（panic 世界唯一口径）：[vbase, vbase+dram_top) ↔ [0, dram_top)。
     // 窗 VA 基址是 init 运行期选的（非 0、非恒等）；panic.elf 入口只收
     // `bbs_pa + vbase()` 这一个 arg0，从 bbs 里读出 vbase 后再按 vbase()+pa 访问。
