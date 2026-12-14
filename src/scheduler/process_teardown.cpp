@@ -2,8 +2,10 @@
  * scheduler/process_teardown.cpp — 用户进程资源拆除（单一实现）
  *
  * 拆分来源：release_user_process 与 process_create 的 rollback 合并。
- * 锁序：process_vm_table.lock > pure_mem_t.lock。
- *       撤 PTE 只操作页表（无 AS 级锁），不引入 vm.lock → proxy.lock 的逆序。
+ * 锁序：process_vm_table.lock > content_host_t.lock。
+ *       撤 PTE 只操作页表（无 AS 级锁），不引入 vm.lock → host.lock 的逆序。
+ * H-5：step 4 归还装载文件 inode 的 VFS 引用（必须在 interval teardown
+ *       之后、view put 之前）；不再释放 FPA 镜像物理块。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "Scheduler/process_teardown.h"
@@ -17,17 +19,15 @@
 #include "ummu/ummu.h"
 
 #include "memory/AddresSpace.h"
-#include "memory/FreePagesAllocator.h"
 #include "memory/all_pages_arr.h"
 
 #include "log/printk.h"
 
 #include "vfs/fd_table.h"   /* M3-1：收尸时排空 process::fds */
+#include "vfs/inode.h"      /* H-5：归还装载文件 inode 引用 */
 #include "vfs/view.h"       /* 0.2.0.1：收尸时归还 process::view 的引用 */
 
 namespace {
-
-constexpr uint64_t PAGE_SIZE_4K = 0x1000ull;
 
 namespace fr = Scheduler::KTHREADS_EVENTS::release_user_process_results::FAIL_REASONS;
 
@@ -42,11 +42,13 @@ void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
 
 /* 撤掉一段 interval 对应的所有已驻留页的 PTE。
  *
- * 页的物理记录在 proxy.tree.pages（page_index_t 适配层，H1.5-c1 存 chunk*）里：
- *   · anon proxy：chunk.real_address 是匿名块基址（order>0 时覆盖 2^order 页）；
- *   · blob proxy：chunk.real_address 指向 PCB.image_pbase 的镜像页（fault 时建的 record-only chunk）。
+ * 页的物理记录在各宿主内联的 tree.pages（page_index_t 存 chunk*）里；
+ * H-5 后 PT_LOAD 可能绑三种宿主（pure_mem_t / private_file_t / inode_t），
+ * 三者一律遵守「host 偏移 0、tree 紧跟其后」布局，经 content_host_tree()
+ * 通用取树只读遍历——不再回投 pure_mem_t。
+ *   · pure_mem_t：chunk.real_address 是匿名块基址（order>0 覆盖 2^order 页）；
+ *   · inode_t / private_file_t：chunk.real_address 是文件页/私有页的 FPA 帧。
  * 本函数只**只读**遍历（chunk& 由 page_index 交出，不 delete、不改树）。
- * 两者都必须先撤 PTE 才能释放背衬/页表；blob 背衬本身归 PCB，destroy 不碰。
  *
  * 返回首个失败 KURD；成功返回的 KURD error_kurd()==false。 */
 KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
@@ -63,9 +65,7 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
         /* chunk 迭代期间不改树，持 host.lock 只为读取稳定的页记录。
          * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
         spinlock_interrupt_about_guard g(h->lock);
-        /* TODO(H-2/H-5): pure_mem-only 假设——直接回投取内联树；其它宿主
-         * 接入前必须按 klass/ops 收敛，不在此跳改行为。 */
-        host_as_pure_mem(h)->tree.pages.for_each([&](const chunk& c) {
+        content_host_tree(h)->pages.for_each([&](const chunk& c) {
             if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) return true;
 
             /* binding 是 proxy 的子窗口 [host_off, host_off+bytes)；
@@ -219,20 +219,13 @@ void process_release_resources(process* p, process_release_report* report)
         p->vm = nullptr;
     }
 
-    /* ── 4) 归还解包镜像（FPA exact，必须与分配时的 exact 配对）── */
-    if (p->image_pbase != 0) {
-        KURD_t ik = FreePagesAllocator::free(p->image_pbase,
-                                             p->image_pages * PAGE_SIZE_4K,
-                                             /*exact=*/true);
-        if (error_kurd(ik)) {
-            note(report, fr::FREE_IMAGE_FAIL, kurd_get_raw(ik));
-            pr_warn("[reap] image pbase=0x%llx pages=%llu: free failed raw=0x%llx\n",
-                    static_cast<unsigned long long>(p->image_pbase),
-                    static_cast<unsigned long long>(p->image_pages),
-                    static_cast<unsigned long long>(kurd_get_raw(ik)));
-        } else {
-            p->image_pbase = 0;
-        }
+    /* ── 4) 归还装载文件 inode 引用（H-5）──
+     * 必须在 step 1 interval teardown 之后：解绑 inode host / private_file_t
+     * 时其源 inode 引用仍在（private_file_t 自己持的引用在 release put；
+     * 进程 image_inode 这 1 个引用保活区间直到解绑完成）。也在 view put 之前。 */
+    if (p->image_inode != nullptr) {
+        vfs_inode_put(p->image_inode);
+        p->image_inode = nullptr;
     }
 
     /* ── 5) 线程 TCB：遍历 process->threads（含 leader），逐个归还 ──

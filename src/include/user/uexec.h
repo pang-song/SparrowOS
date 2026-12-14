@@ -26,7 +26,7 @@
 
 class exec_log_slice;
 
-/* uexec <initramfs_abs_path> <timeout_us>
+/* uexec <view_abs_path> <timeout_us>  （路径在 kshell_view 内解析）
  *
  * timeout_us = 观察窗口上限：每 2 ms 轮询 zombie_observe，进程提前退出就立刻
  * 收尸（因此日志里的 after_us 就是用户程序自己的运行/睡眠时长）。

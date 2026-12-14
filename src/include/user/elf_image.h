@@ -1,12 +1,15 @@
 #pragma once
 
 /* ════════════════════════════════════════════════════════════════════════
- * user/elf_image.h — initramfs 镜像解包 + 运行期严格 ELF 校验（draft）
+ * user/elf_image.h — VFS ELF 元数据读取器 + 运行期严格校验（H-5）
  *
- * 从 process_create.cpp 拆出（2026-12-08）：
- *   · 取文件 / FPA exact 解包 / 拷贝 → elf_image_load
- *   · 严格校验（不信任文件）        → elf_validate
- *   · 失败 / 收尾归还镜像           → elf_image_release
+ * 从 process_create.cpp 拆出（2026-12-08），H-5 起改为三宿主懒加载模型：
+ *   · 经调用者 view 打开目标路径（O_RDONLY，不创建），取得 inode 引用；
+ *   · 经 vfs_inode_read_kernel 读 ELF header / program header 表（逐条读取，
+ *     不整文件拷贝、不分配镜像物理块、无 initramfs/FPA/PHYACC 依赖）；
+ *   · 严格校验（不信任文件）：magic/class/data/type/machine/phdr 规则、
+ *     逐条 PT_LOAD、全局布局不重叠 + entry 可执行；
+ *   · 输出元数据 + 装载文件 inode 引用（vfs_inode_get），失败归还 inode。
  *
  * 本层不做进程构造、不碰调度、不写 kshell 日志（内核 pr_* 除外）。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -14,6 +17,9 @@
 #include <stdint.h>
 
 #include "abi/os_error_definitions.h"   // KURD_t
+
+struct inode_t;
+struct vfs_view_t;
 
 struct load_seg {
     uint64_t vaddr;
@@ -30,24 +36,20 @@ inline constexpr uint64_t ELF_MAX_IMAGE_BYTES = 1ull << 30;   // 1 GiB 上限
 inline constexpr uint64_t ELF_PAGE_SIZE       = 0x1000ull;
 inline constexpr uint64_t ELF_PAGE_MASK       = ELF_PAGE_SIZE - 1;
 
-/* 一次装载的完整输入：镜像本体 + 校验产物。 */
+/* 一次装载的元数据：VFS inode 引用 + 校验产物（不再持有镜像物理拷贝）。 */
 struct elf_image {
-    uint64_t pbase = 0;   // FPA exact 物理基址（经 PHYACC_VA 访问）
-    uint64_t size  = 0;   // 文件字节数
-    uint64_t pages = 0;   // 4K 页数（exact 释放用）
-    uint32_t nload = 0;   // 校验通过的 PT_LOAD 数
-    uint64_t entry = 0;   // e_entry（已确认落在可执行 PT_LOAD 内）
+    uint64_t size  = 0;    // 文件字节数（inode i_size 快照）
+    uint32_t nload = 0;    // 校验通过的 PT_LOAD 数
+    uint64_t entry = 0;    // e_entry（已确认落在可执行 PT_LOAD 内）
     load_seg segs[ELF_MAX_LOAD_SEGS];
+    inode_t* inode = nullptr;   // 装载文件 inode（持 1 个 VFS 引用）
 };
 
-/* 查表 + FPA exact 解包 + 拷贝 + 严格校验，一步完成。
- * 成功：out 填满；失败：out 不被引用，内部已归还镜像。 */
-KURD_t elf_image_load(const char* path, elf_image* out);
+/* 经 view 打开 path（必须是 view 内绝对路径的普通文件）+ 严格校验，一步完成。
+ * 成功：out 填满且 out->inode 持一个 VFS 引用（调用方负责转移/释放）；
+ * 失败：out 清空、内部已归还 inode，错误按 uproc::fail 语义
+ * （ENOENT/ENOEXEC/ENOMEM/EINVAL）。 */
+KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out);
 
-/* 只做校验（img 为可读 VA）。why 返回失败原因字面量（可 nullptr）。 */
-KURD_t elf_validate(const uint8_t* img, uint64_t size,
-                    load_seg* segs, uint32_t& nload,
-                    uint64_t& entry, const char** why);
-
-/* 归还镜像（pbase == 0 时为空操作）。 */
+/* 归还装载文件 inode 引用并清空 img（inode == nullptr 时为空操作）。 */
 void elf_image_release(elf_image* img);

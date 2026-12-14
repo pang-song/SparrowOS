@@ -22,11 +22,11 @@
  *                      创建方持有）、ummu_host_put 放弃一个非绑定引用；
  *                      归零才 pages 释放 + delete。绑定引用由 ummu_bind /
  *                      ummu_unbind_node 维护。
- *   · anon proxy    —— 拥有 FPA exact 物理页；释放路径逐页 exact free。
- *   · blob proxy    —— 不拥有 blob 背衬；释放不释放 blob_pbase。
+ *   · anon proxy    —— pure_mem_t（纯匿名宿主），拥有 FPA exact 物理页；
+ *                     释放路径逐页 exact free。
  *   · binding_t  —— ummu_bind 逐个 new；ummu_unbind_node / unbind_all 从两条链
  *                      摘除后 delete，绑定引用 --。
- *   · 物理页        —— 只有 anon proxy 拥有；blob 背衬归 loader/PCB。
+ *   · 物理页        —— 只有 anon host 拥有；文件背衬归 Inode / private_file_t。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "ummu/ummu.h"
@@ -167,8 +167,6 @@ bool host_unref(content_host_t* h)
 
 /* 回收一个已从页索引摘下的 chunk：可选释放 anon 物理页，然后 delete 记录。
  * 返回释放的物理页数（0 或 1），供 obs 账本累加。
- * 注意：file/blob host 的 real_address 是 image 背衬，不归本 proxy，
- *       free_physical=false。
  * H1.5-c2 起「chunk 记录回收」统一走本函数；H1.5-d 换 XArray 后再为树节点
  * 引入 retire_node。 */
 uint64_t retire_chunk(chunk* c, bool free_physical)
@@ -189,8 +187,7 @@ uint64_t retire_chunk(chunk* c, bool free_physical)
  *
  * 顺序（草案 §10 / uelf_three_host_lazy_load_draft §5.5）：逐 chunk 回收 →
  * 删 chunk 记录 → pages.clear() → 出注册表 → delete（归还 kemalloc）。
- *   · anon：释放物理页；
- *   · file host：real_address 是 image 背衬（本 proxy 不拥有），只删 chunk 记录。
+ * H-5 起 pure_mem_t 是纯匿名宿主：所有 resident chunk 都是自有的 FPA 帧。
  * rmap 必须已空（refcount==0 正常意味着没有 binding；这里仍显式复核，
  * 不静默吞掉悬空反查链）。
  * 页释放沿用既有 destroy 风格：在 proxy->host.lock 的 IF=0 临界区内做
@@ -203,7 +200,6 @@ void pure_mem_release(content_host_t* h)
     if (h == nullptr) return;
     pure_mem_t* proxy = host_as_pure_mem(h);
 
-    const bool is_anon = (proxy->flags & UMMU_PROXY_ANON) != 0;
     uint64_t freed_pages = 0;
     content_tree& tree = proxy->tree;
 
@@ -213,15 +209,11 @@ void pure_mem_release(content_host_t* h)
          * 不 delete 对象（与旧 impl 返回错误、保留现场的口径一致）。 */
         if (proxy->host.refcount != 0 || !proxy->host.rmap.empty()) return;
 
-        /* H1.5-c1：chunk 独立分配，page_index 只存 chunk*。始终遍历一次：
-         * file host 也要回收 chunk 记录（只是不 free real_address——那是
-         * image 背衬，本 proxy 不拥有）。
-         * for_each 由 XArray 的 walk 推进；槽位里只存 chunk*，
-         * 回调 delete chunk 后 walk 只继续推进 slot 下标，不再解引用 entry。
-         * H1.5-c2：release 统一走 retire_chunk（anon 释放物理页 + delete 记录；
-         * file 只 delete，不动背衬）。 */
+        /* H1.5-c1：chunk 独立分配，page_index 只存 chunk*。
+         * H1.5-c2：release 统一走 retire_chunk（释放物理页 + delete）。
+         * H1.5-c3：xarray walk 推进 slot 下标，delete chunk 后不解引用旧指针。 */
         tree.pages.for_each([&](chunk& c) {
-            freed_pages += retire_chunk(&c, is_anon);
+            freed_pages += retire_chunk(&c, /*free_physical=*/true);
             return true;
         });
         /* 页索引无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
@@ -393,39 +385,28 @@ bool tree_registry_ready()
     return __atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE) != nullptr;
 }
 
-/* PT_LOAD 文件尾私有页：窗口开头 copy_bytes 字节从 copy_pbase 拷来。
- * H1-c：SEED host 的窗口覆盖整段 back，只有窗口首页（off==0）带文件尾字节，
- * off>0 是纯零页——所以拷贝必须由 off==0 门控，不能每个页都拷 seed。
- * 命中已存在页时重复拷贝同源字节，无副作用。 */
-void copy_prefix_bytes(pure_mem_t* p, uint64_t off, uint64_t dst_paddr)
-{
-    if (off != 0) return;             /* 只有窗口首页带 copy 前缀 */
-    if (p->copy_bytes == 0) return;
-    uint64_t n = p->copy_bytes;
-    if (n > 0x1000) n = 0x1000;   /* 当前只支持窗口首页整段拷贝 */
-    __builtin_memcpy(reinterpret_cast<void*>(PHYACC_VA(dst_paddr)),
-                     reinterpret_cast<const void*>(PHYACC_VA(p->copy_pbase)),
-                     n);
-}
-
 /* anon 预取 order 上限：默认 3（32 KiB，content_tree_draft §3.2 的目标粒度）。
  * 测试钩子 ummu_anon_max_order_set(0) 可退回逐页分配，用来做 #PF 次数的 A/B 对照。 */
 uint8_t g_anon_max_order = 3;
 
-/* ── pure_mem_t 的 fault 实现 ──
+/* ── pure_mem_t 的 chunk_load_or_found（纯匿名懒分配，§5.2）──
  *
- *   · anon：命中即 pin 返回；未命中按 order 3→0 试探补一块（见慢路径注释）；
- *   · blob：只算偏移，不分配物理页，但建 record-only chunk 以便统一 pin；
- *   · 其余：纯匿名宿主没有 inode 分支，返回 PAGE_NOT_BACKED。
+ *   · 命中 RESIDENT：pin++ 返回；
+ *   · 未命中：按 order 3→0 试探分配连续帧（默认 3 = 32 KiB），清零后建
+ *     chunk（order 可大于 0）；
+ *   · 非驻留（FAULTING/SWAPPED）：等待/换入未落地（H-6），返回
+ *     PAGE_NOT_BACKED；
+ *   · 不做任何文件背衬/拷贝——H1 image/seed 过渡路径已删除。
  * 装 PTE / rmap 登记不在这里（C11）。
  *
  * 返回值契约（host.h）：成功返回已 pin 的 chunk，失败返回 nullptr 并写
  * *out_kurd；两条路径都必须写 KURD，成功也写（KURD_t() 的 result==SUCCESS，
  * 留默认值会让失败看起来像成功）。 */
-chunk* pure_mem_fault(content_host_t* h, uint64_t off, KURD_t* out_kurd)
+chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
+                                    KURD_t* out_kurd)
 {
     if (out_kurd == nullptr) return nullptr;
-    if (h == nullptr) {
+    if (h == nullptr || h->klass != CONTENT_ANON) {
         *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
                                UMMU_ERR::REASONS::INVALID_PARAM);
         return nullptr;
@@ -440,140 +421,71 @@ chunk* pure_mem_fault(content_host_t* h, uint64_t off, KURD_t* out_kurd)
 
     /* host 是 pure_mem_t 的首成员（偏移 0）：直接回投，不再有 proxy 反指。 */
     pure_mem_t* p = host_as_pure_mem(h);
-    const uint64_t flags = p->flags;
 
-    /* ── anon：命中即 pin 住返回，未命中补一页 ── */
-    if ((flags & UMMU_PROXY_ANON) != 0) {
-        chunk* hit_chunk = nullptr;
-        {
-            spinlock_interrupt_about_guard g(p->host.lock);
-            chunk* hit = p->tree.pages.find(off);
-            if (hit != nullptr) {
-                if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
-                    ++hit->pin_count;       /* 交出引用：调用方负责 put */
-                    hit_chunk = hit;
-                } else {
-                    /* FAULTING / SWAPPED：等待者阻塞与换入均未落地（v0）。 */
-                    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
-                    return nullptr;
-                }
-            }
-        }
-
-        if (hit_chunk != nullptr) {
-            copy_prefix_bytes(p, hit_chunk->in_window_off, hit_chunk->real_address);
-            *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
-            return hit_chunk;
-        }
-
-        /* 慢路径：order 从大到小试探（默认 3 = 32 KiB）。
-         * 降级条件（任一不满足就降一档）：
-         *   · 窗口右界：base + 2^(12+order) 越出 host 窗口（尾部余量不足）；
-         *   · 邻块：页索引里 [base, base+bytes) 已有 chunk —— 相邻 chunk
-         *     禁止交集，XArray 的多 index entry 也不接受重叠；
-         *   · 物理：FPA exact 拿不到 2^order 连续页（碎片）。
-         * base 取 off 按 bytes 对齐下取整，所以 chunk 一定覆盖 off；一次
-         * #PF 把整块映射进去，块内后续页不再缺页。 */
-        const uint8_t max_order = g_anon_max_order;
-        /* 窗口上界按页取整：binding.bytes 可能是页内尾巴（小 BSS / PT_LOAD 末段），
-         * 不能因此拒绝整页映射。 */
-        const uint64_t win_pages_end =
-            (h->window_size + 0xFFFull) & ~0xFFFull;
-        for (int o = static_cast<int>(max_order); o >= 0; --o) {
-            const uint64_t bytes = 4096ull << o;
-            const uint64_t base  = off & ~(bytes - 1);
-            if (base >= win_pages_end || bytes > win_pages_end - base) {
-                continue;   /* 尾部余量不足 */
-            }
-            {
-                spinlock_interrupt_about_guard g(p->host.lock);
-                if (p->tree.pages.has_conflict(base, static_cast<unsigned>(o))) {
-                    continue;   /* 邻块已占 */
-                }
-            }
-
-            KURD_t alloc_kurd{};
-            const phyaddr_t page = FreePagesAllocator::alloc(
-                bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_kurd);
-            if (page == 0 || page == FreePagesAllocator::INVALID_ALLOC_BASE ||
-                kurd_failed(alloc_kurd)) {
-                continue;   /* 物理不连续 / 碎片：降一档 */
-            }
-            /* 原始页区 = 字节区，允许 __builtin_memset（§3.4.1 条件 2）。 */
-            __builtin_memset(reinterpret_cast<void*>(PHYACC_VA(page)), 0, bytes);
-
-            /* 回锁复检：可能已有并发 fault 把 off 覆盖了。 */
-            bool inserted = false;
-            bool saw_nonresident = false;
-            chunk* winner = nullptr;
-            {
-                spinlock_interrupt_about_guard g(p->host.lock);
-                chunk* hit = p->tree.pages.find(off);
-                if (hit != nullptr) {
-                    if (hit->state == UMMU_CHUNK_RESIDENT &&
-                        hit->real_address != 0) {
-                        ++hit->pin_count;
-                        winner = hit;
-                    } else {
-                        saw_nonresident = true;
-                    }
-                } else {
-                    /* chunk 记录独立分配；POD 值初始化即真构造。 */
-                    chunk* c = new chunk{};
-                    c->in_window_off = base;
-                    c->real_address  = page;
-                    c->order         = static_cast<uint8_t>(o);
-                    c->state         = UMMU_CHUNK_RESIDENT;
-                    inserted = p->tree.pages.insert(c);
-                    if (inserted) {
-                        c->pin_count = 1;   /* 交出引用：调用方负责 put */
-                        winner = c;
-                    } else {
-                        /* 竞争窗口里冒出相交邻块：记录删掉，物理页由下面还。 */
-                        (void)retire_chunk(c, /*free_physical=*/false);
-                    }
-                }
-            }
-
-            if (winner == nullptr) {
-                (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
-                if (saw_nonresident) {
-                    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
-                    return nullptr;
-                }
-                continue;   /* 出现相交邻块 → 降一档重试 */
-            }
-            if (!inserted) {
-                /* 输掉竞争：归还自己这块，返回别人已覆盖 off 的 chunk（已 pin）。 */
-                (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
+    chunk* hit_chunk = nullptr;
+    bool saw_nonresident = false;
+    {
+        spinlock_interrupt_about_guard g(p->host.lock);
+        chunk* hit = p->tree.pages.find(off);
+        if (hit != nullptr) {
+            if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
+                ++hit->pin_count;       /* 交出引用：调用方负责 put */
+                hit_chunk = hit;
             } else {
-                obs_anon_alloc(obs_current_process(), 1ull << o);
+                /* FAULTING / SWAPPED：等待者阻塞与换入均未落地（H-6）。 */
+                saw_nonresident = true;
             }
-            /* seed 前缀按 **chunk 基址** 判断：只有覆盖窗口首页的块才拷。 */
-            copy_prefix_bytes(p, winner->in_window_off, winner->real_address);
-            *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
-            return winner;
         }
-
+    }
+    if (hit_chunk != nullptr) {
+        *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+        return hit_chunk;
+    }
+    if (saw_nonresident) {
         *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                               UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
+                               UMMU_ERR::REASONS::PAGE_NOT_BACKED);
         return nullptr;
     }
 
-    /* ── blob（文件/镜像背衬）：算偏移，不分配物理页。
-     * 但为统一「返回可 pin 的 chunk*」，页索引仍为每个被映射过的页建一条
-     * record-only chunk（real_address 指向 loader/PCB 背衬，不归 proxy）。
-     * 这与 sweep / release 的既有 file-chunk 口径一致（只删记录、不动背衬）。 */
-    if ((flags & UMMU_PROXY_FILE) != 0 && p->blob_pbase != 0) {
-        if (p->blob_pbase > UINT64_MAX - off) {
-            *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                   UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
-            return nullptr;
+    /* 慢路径：order 从大到小试探（默认 3 = 32 KiB）。
+     * 降级条件（任一不满足就降一档）：
+     *   · 窗口右界：base + 2^(12+order) 越出 host 窗口（尾部余量不足）；
+     *   · 邻块：页索引里 [base, base+bytes) 已有 chunk —— 相邻 chunk
+     *     禁止交集，XArray 的多 index entry 也不接受重叠；
+     *   · 物理：FPA exact 拿不到 2^order 连续页（碎片）。
+     * base 取 off 按 bytes 对齐下取整，所以 chunk 一定覆盖 off；一次
+     * #PF 把整块映射进去，块内后续页不再缺页。 */
+    const uint8_t max_order = g_anon_max_order;
+    /* 窗口上界按页取整：binding.bytes 可能是页内尾巴（小 BSS / PT_LOAD 末段），
+     * 不能因此拒绝整页映射。 */
+    const uint64_t win_pages_end =
+        (h->window_size + 0xFFFull) & ~0xFFFull;
+    for (int o = static_cast<int>(max_order); o >= 0; --o) {
+        const uint64_t bytes = 4096ull << o;
+        const uint64_t base  = off & ~(bytes - 1);
+        if (base >= win_pages_end || bytes > win_pages_end - base) {
+            continue;   /* 尾部余量不足 */
         }
-        const uint64_t pa = p->blob_pbase + off;
+        {
+            spinlock_interrupt_about_guard g(p->host.lock);
+            if (p->tree.pages.has_conflict(base, static_cast<unsigned>(o))) {
+                continue;   /* 邻块已占 */
+            }
+        }
 
+        KURD_t alloc_kurd{};
+        const phyaddr_t page = FreePagesAllocator::alloc(
+            bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_kurd);
+        if (page == 0 || page == FreePagesAllocator::INVALID_ALLOC_BASE ||
+            kurd_failed(alloc_kurd)) {
+            continue;   /* 物理不连续 / 碎片：降一档 */
+        }
+        /* 原始页区 = 字节区，允许 __builtin_memset（§3.4.1 条件 2）。 */
+        __builtin_memset(reinterpret_cast<void*>(PHYACC_VA(page)), 0, bytes);
+
+        /* 回锁复检：可能已有并发 fault 把 off 覆盖了。 */
+        bool inserted = false;
+        bool race_nonresident = false;
         chunk* winner = nullptr;
         {
             spinlock_interrupt_about_guard g(p->host.lock);
@@ -584,66 +496,54 @@ chunk* pure_mem_fault(content_host_t* h, uint64_t off, KURD_t* out_kurd)
                     ++hit->pin_count;
                     winner = hit;
                 } else {
-                    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
-                    return nullptr;
+                    race_nonresident = true;
+                }
+            } else {
+                /* chunk 记录独立分配；POD 值初始化即真构造。 */
+                chunk* c = new chunk{};
+                c->in_window_off = base;
+                c->real_address  = page;
+                c->order         = static_cast<uint8_t>(o);
+                c->state         = UMMU_CHUNK_RESIDENT;
+                inserted = p->tree.pages.insert(c);
+                if (inserted) {
+                    c->pin_count = 1;   /* 交出引用：调用方负责 put */
+                    winner = c;
+                } else {
+                    /* 竞争窗口里冒出相交邻块：记录删掉，物理页由下面还。 */
+                    (void)retire_chunk(c, /*free_physical=*/false);
                 }
             }
         }
 
         if (winner == nullptr) {
-            chunk* c = new chunk{};
-            c->in_window_off = off;
-            c->real_address  = pa;
-            c->order         = 0;
-            c->state         = UMMU_CHUNK_RESIDENT;
-            c->map_count     = 0;
-            c->pin_count     = 0;
-
-            bool inserted = false;
-            {
-                spinlock_interrupt_about_guard g(p->host.lock);
-                chunk* hit = p->tree.pages.find(off);
-                if (hit != nullptr) {
-                    if (hit->state == UMMU_CHUNK_RESIDENT &&
-                        hit->real_address != 0) {
-                        ++hit->pin_count;
-                        winner = hit;
-                    }
-                } else {
-                    inserted = p->tree.pages.insert(c);
-                    if (inserted) {
-                        c->pin_count = 1;
-                        winner = c;
-                    }
-                    /* insert 失败：c 由外层 winner==nullptr 分支统一回收。 */
-                }
-                /* hit 命中但非驻留：不 pin，落到下面统一报错。 */
-            }
-            if (winner == nullptr) {
-                if (!inserted) (void)retire_chunk(c, /*free_physical=*/false);
+            (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
+            if (race_nonresident) {
                 *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
                                        UMMU_ERR::REASONS::PAGE_NOT_BACKED);
                 return nullptr;
             }
+            continue;   /* 出现相交邻块 → 降一档重试 */
         }
-
-        copy_prefix_bytes(p, off, winner->real_address);
+        if (!inserted) {
+            /* 输掉竞争：归还自己这块，返回别人已覆盖 off 的 chunk（已 pin）。 */
+            (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
+        } else {
+            obs_anon_alloc(obs_current_process(), 1ull << o);
+        }
         *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
         return winner;
     }
 
-    /* ── 其余：完全无背衬（pure_mem_t 是纯匿名宿主，没有 inode 分支；
-     * private_file_t / Inode 宿主落地后各自实现自己的 ops）── */
     *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                           UMMU_ERR::REASONS::PAGE_NOT_BACKED);
+                           UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
     return nullptr;
 }
 
 /* pure_mem_t 的 ops：get-or-fill + pin / 归零释放 / 窗口范围校验
  * （换出/回写/截断未落地，不保留空桩）。 */
 const content_host_ops g_pure_mem_ops = {
-    .chunk_load_or_found = pure_mem_fault,
+    .chunk_load_or_found = pure_mem_chunk_load_or_found,
     .release             = pure_mem_release,
     .range_ok            = pure_mem_range_ok,
 };
@@ -1007,95 +907,16 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * H1-c：content_host 版创建 / 释放（装载模型）
+ * content_host 版创建 / 释放（装载 / 映射用）
  *
- *   image / seed / zero 都走 host_alloc_raw（`new pure_mem_t{}`，
- *   全局 operator new = kemalloc），返回 proxy 内嵌的 host（refcount=1 的创建
- *   引用）。装载方 bind 成功后再 ummu_host_put 放弃创建引用；归零由
- *   host.lock 保护的 refcount 驱动，delete 归还。
+ *   zero 走 host_alloc_raw（`new pure_mem_t{}`，全局 operator new = kemalloc），
+ *   返回 host 内嵌指针（refcount=1 的创建引用）。装载方 bind 成功后用
+ *   ummu_host_put 放弃创建引用；归零由 host.lock 保护的 refcount 驱动，
+ *   delete 归还。
  *
- *   · image：FILE 背衬，blob_pbase = raw_pbase，窗口 [0, bytes)，不建 chunk；
- *   · seed ：ANON，窗口 [0, bytes)，copy_pbase/copy_bytes 描述窗口首页前缀；
- *   · zero ：ANON，窗口 [0, bytes)，页全部懒分配为零。
+ *   · zero ：ANON，窗口 [0, bytes)，页全部懒分配为零（BSS / 栈 / mmap）。
+ * H-5 起 H1 image / seed 入口已淘汰；文件背衬走 Inode / private_file_t。
  * ════════════════════════════════════════════════════════════════════════ */
-content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
-                                       KURD_t& kurd)
-{
-    if (!g_ummu_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return nullptr;
-    }
-    if (bytes == 0) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
-
-    pure_mem_t* p = host_alloc_raw();
-    if (p == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
-
-    /* 未发布前单写者，无需持 host.lock。H1 image 仍是过渡 pure_mem_t，
-     * klass 必须报 ANON（不谎报 PRIVATE_FILE/INODE；H-5 淘汰该路径）。 */
-    p->flags             = UMMU_PROXY_FILE;
-    p->host.window_size  = bytes;
-    p->host.klass        = CONTENT_ANON;
-    p->blob_pbase        = raw_pbase;
-    p->host.ops          = &g_pure_mem_ops;
-
-    if (!host_publish(p)) {   /* 字段齐全后才挂分桶存活链 */
-        delete p;
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
-    return &p->host;
-}
-
-content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
-                                      uint64_t seed_bytes, KURD_t& kurd)
-{
-    if (!g_ummu_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return nullptr;
-    }
-    if (bytes == 0) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
-
-    pure_mem_t* p = host_alloc_raw();
-    if (p == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
-
-    /* H1 seed 仍是过渡 pure_mem_t，klass 报 ANON（H-5 淘汰该路径）。 */
-    p->flags             = UMMU_PROXY_ANON;
-    p->host.window_size  = bytes;
-    p->host.klass        = CONTENT_ANON;
-    p->copy_pbase        = seed_pbase;
-    p->copy_bytes        = seed_bytes;
-    p->host.ops          = &g_pure_mem_ops;
-
-    if (!host_publish(p)) {
-        delete p;
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
-    return &p->host;
-}
-
 content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd)
 {
     if (!g_ummu_ready) {
@@ -1637,11 +1458,12 @@ void ummu_proxy_sweep_holes(content_host_t* host)
 {
     if (host == nullptr) return;
 
-    /* TODO(H-3/H-5): 这里是 pure_mem-only 假设——直接回投 pure_mem_t 取内联
-     * 树与 flags；inode_t / private_file_t 进入 sweep 路径前必须收敛为按
-     * klass/ops 分派，不得让通用 UMMU 核心回投具体宿主。 */
-    pure_mem_t* p = host_as_pure_mem(host);
-    const bool is_anon = (p->flags & UMMU_PROXY_ANON) != 0;
+    /* H-5：sweep 仍为 anon 专用（非 ANON 宿主不在此路径回收：file-backed 的
+     * 部分 munmap 目前被 syscall 层拒绝，存活 sweep 只来自 anon/brk；Inode /
+     * private_file_t 的 hole 回收 / 换出留后续切片）。用 klass 判断，通用树
+     * 访问经 content_host_tree()，不再回投 pure_mem_t。 */
+    if (host->klass != CONTENT_ANON) return;
+    content_tree* tree = content_host_tree(host);
     constexpr uint32_t kBatch = 32;
 
     for (;;) {
@@ -1654,7 +1476,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
             spinlock_interrupt_about_guard g(host->lock);
             chunk* victims[kBatch];
             uint32_t vn = 0;
-            p->tree.pages.for_each([&](chunk& c) {
+            tree->pages.for_each([&](chunk& c) {
                 /* 被 pin 的页（DMA 或 #PF 在途映射）不许回收；本轮跳过，
                  * unpin 后的下一次 sweep 再判断。 */
                 if (c.pin_count != 0) return true;
@@ -1667,7 +1489,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
             for (uint32_t i = 0; i < vn; ++i) {
                 /* victims[i] 在 erase 前有效；erase 后旧指针作废，用返回的 old。
                  * erase 返回 null 理论上不可达（刚在锁内看到过），跳过不碰野指针。 */
-                chunk* old = p->tree.pages.erase(victims[i]->in_window_off);
+                chunk* old = tree->pages.erase(victims[i]->in_window_off);
                 if (old != nullptr) retired[n++] = old;
             }
         }
@@ -1676,7 +1498,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
          * 的既有模式一致（FreePagesAllocator 不睡眠，但这里避免长临界区）。 */
         uint64_t freed = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            freed += retire_chunk(retired[i], is_anon);
+            freed += retire_chunk(retired[i], /*free_physical=*/true);
         }
         obs_anon_free(obs_current_process(), freed);
     }

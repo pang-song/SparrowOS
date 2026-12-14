@@ -1,9 +1,13 @@
 /* ════════════════════════════════════════════════════════════════════════
- * user/elf_image.cpp — initramfs 镜像解包 + 严格 ELF 校验
+ * user/elf_image.cpp — VFS 元数据读取 + 严格 ELF 校验（H-5）
  *
  * 拆分来源：process_create.cpp（2026-12-08）。
- * 校验分三段：ELF 头 → 程序头循环（逐条 PT_LOAD 规则）→ 全局布局
- * （区间不重叠 + entry 落在可执行段）。三段都无锁、无副作用。
+ * H-5：不再访问 initramfs asset / FPA 整文件拷贝 / PHYACC_VA；通过调用者
+ * view 打开 `/tests/*`（O_RDONLY）取得 inode，经 vfs_inode_read_kernel 读
+ * ELF header 与逐条 program header（C9：不分配源页、不回填源页缓存），
+ * 完成原有严格校验。校验分三段：ELF 头 → 程序头循环（逐条 PT_LOAD 规则）
+ * → 全局布局（区间不重叠 + entry 落在可执行段）。三段都无锁、无副作用；
+ * 文件大小取 inode i_size 快照（i_lock）。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user/elf_image.h"
@@ -13,14 +17,12 @@
 
 #include "ummu/ummu.h"                     // USER_VA_ARENA_BOTTOM / _TOP
 
-#include "memory/FreePagesAllocator.h"
-#include "memory/main_phyaddr_access_window.h"
-
-#include "boot/asset_view.h"
-#include "abi/asset_names.h"
-#include "abi/boot.h"                      // movable_file_entry_t
-#include "init/initramfs_lookup.h"
-#include "initramfs/fs_format.h"
+#include "vfs/inode.h"
+#include "vfs/inode_read.h"                // vfs_inode_read_kernel（D6）
+#include "vfs/open.h"                      // vfs_open
+#include "vfs/file.h"                      // file_t / vfs_file_put
+#include "abi/usercall_abi.h"              // O_RDONLY / S_ISREG / E*_V
+#include "util/lock.h"                     // spinlock_interrupt_about_guard（i_lock）
 
 #include "log/printk.h"
 #include "user/uproc.h"
@@ -32,6 +34,23 @@ KURD_t reject(const char** why, const char* w)
 {
     if (why && *why == nullptr) *why = w;
     return uproc::fail(uproc::ENOEXEC, uproc::ev::ELF);
+}
+
+/* 从 inode 读 [off, off+len) 完整到 kbuf（按短读循环补齐，EOF/负 errno 一律
+ * 失败）。vfs_inode_read_kernel 不循环补读，由调用方按短读循环。 */
+bool read_inode_exact(inode_t* ino, uint64_t off, void* buf, uint64_t len)
+{
+    uint8_t* dst = static_cast<uint8_t*>(buf);
+    uint64_t got = 0;
+    while (got < len) {
+        const int64_t r = vfs_inode_read_kernel(ino, off + got, dst + got,
+                                                len - got);
+        if (r <= 0) return false;             // 负 errno 或 EOF 短读
+        uint64_t take = static_cast<uint64_t>(r);
+        if (take > len - got) take = len - got;   // 防御：契约保证 r <= len
+        got += take;
+    }
+    return true;
 }
 
 /* ── 第一段：ELF 头 ─────────────────────────────────────────────────── */
@@ -117,30 +136,35 @@ bool phdr_ok(const Elf64_Phdr* ph, uint64_t size, const char** why)
     return true;
 }
 
-/* ── 第二段：程序头循环 → 收集 PT_LOAD ──────────────────────────────── */
-bool collect_segments(const uint8_t* img, uint64_t size, const Elf64_Ehdr* eh,
+/* ── 第二段：程序头循环 → 逐条读 Phdr 并收集 PT_LOAD ──────────────────── */
+bool collect_segments(inode_t* ino, uint64_t size, const Elf64_Ehdr* eh,
                       load_seg* segs, uint32_t& nload, const char** why)
 {
     const uint64_t ph_tbl = static_cast<uint64_t>(eh->e_phoff);
     nload = 0;
 
     for (uint32_t i = 0; i < static_cast<uint32_t>(eh->e_phnum); ++i) {
-        const Elf64_Phdr* ph = reinterpret_cast<const Elf64_Phdr*>(
-            img + ph_tbl + static_cast<uint64_t>(i) * sizeof(Elf64_Phdr));
+        Elf64_Phdr ph{};
+        const uint64_t ph_off =
+            ph_tbl + static_cast<uint64_t>(i) * sizeof(Elf64_Phdr);
+        if (!read_inode_exact(ino, ph_off, &ph, sizeof(ph))) {
+            if (why) *why = "short read program header table";
+            return false;
+        }
 
-        if (ph->p_type == PT_INTERP) { if (why) *why = "PT_INTERP forbidden"; return false; }
-        if (ph->p_type != PT_LOAD) continue;   // PT_NOTE / others ignored
+        if (ph.p_type == PT_INTERP) { if (why) *why = "PT_INTERP forbidden"; return false; }
+        if (ph.p_type != PT_LOAD) continue;   // PT_NOTE / others ignored
 
         if (nload >= ELF_MAX_LOAD_SEGS) { if (why) *why = "too many PT_LOAD segments"; return false; }
-        if (!phdr_ok(ph, size, why)) return false;
+        if (!phdr_ok(&ph, size, why)) return false;
 
         load_seg& s = segs[nload++];
-        s.vaddr  = ph->p_vaddr;
-        s.vend   = ph->p_vaddr + ph->p_memsz;
-        s.offset = ph->p_offset;
-        s.filesz = ph->p_filesz;
-        s.memsz  = ph->p_memsz;
-        s.flags  = ph->p_flags;
+        s.vaddr  = ph.p_vaddr;
+        s.vend   = ph.p_vaddr + ph.p_memsz;
+        s.offset = ph.p_offset;
+        s.filesz = ph.p_filesz;
+        s.memsz  = ph.p_memsz;
+        s.flags  = ph.p_flags;
     }
 
     if (nload == 0) { if (why) *why = "no PT_LOAD segment"; return false; }
@@ -174,102 +198,104 @@ bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char*
     return false;
 }
 
-}  // namespace
-
-KURD_t elf_validate(const uint8_t* img, uint64_t size,
-                    load_seg* segs, uint32_t& nload,
-                    uint64_t& entry, const char** why)
+KURD_t validate_inode(inode_t* ino, uint64_t size,
+                      load_seg* segs, uint32_t& nload,
+                      uint64_t& entry, const char** why)
 {
     nload = 0;
     entry = 0;
     if (why) *why = nullptr;
 
-    if (img == nullptr) return reject(why, "image pointer is null");
+    if (ino == nullptr) return reject(why, "inode is null");
     if (size < sizeof(Elf64_Ehdr)) return reject(why, "file smaller than Elf64_Ehdr");
 
-    const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(img);
-    if (!ehdr_ok(eh, size, why)) return reject(why, "bad ELF header");
+    Elf64_Ehdr eh{};
+    if (!read_inode_exact(ino, 0, &eh, sizeof(eh))) {
+        return reject(why, "failed to read ELF header");
+    }
+    if (!ehdr_ok(&eh, size, why)) return reject(why, "bad ELF header");
 
-    if (!collect_segments(img, size, eh, segs, nload, why)) return reject(why, "bad program header");
+    if (!collect_segments(ino, size, &eh, segs, nload, why))
+        return reject(why, "bad program header");
 
-    entry = static_cast<uint64_t>(eh->e_entry);
-    if (!layout_ok(segs, nload, entry, why)) return reject(why, "bad segment layout");
+    entry = static_cast<uint64_t>(eh.e_entry);
+    if (!layout_ok(segs, nload, entry, why))
+        return reject(why, "bad segment layout");
 
     return uproc::ok(uproc::ev::ELF);
 }
 
-KURD_t elf_image_load(const char* path, elf_image* out)
+}  // namespace
+
+KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
 {
     if (out == nullptr) return uproc::fail(uproc::EINVAL, uproc::ev::IMAGE);
     *out = elf_image{};
 
-    /* ── 1. asset → initramfs_lookup ── */
-    if (!asset_view_ready()) {
-        pr_err("[uproc] asset view unavailable\n");
+    if (path == nullptr || path[0] != '/') {
+        pr_err("[uproc] path must be absolute (/...)\n");
+        return uproc::fail(uproc::EINVAL, uproc::ev::LOOKUP);
+    }
+    if (view == nullptr) {
+        pr_err("[uproc] %s: no VFS view\n", path);
         return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
     }
-    const asset_view_entry* e = asset_find(asset_names::initramfs);
-    if (e == nullptr || e->data == nullptr ||
-        e->desc_size != sizeof(movable_file_entry_t)) {
-        pr_err("[uproc] initramfs asset missing/invalid\n");
-        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
-    }
-    const movable_file_entry_t file =
-        *static_cast<const movable_file_entry_t*>(e->data);
-    if (file.base_ppn == 0 || file.size == 0) {
-        pr_err("[uproc] initramfs descriptor empty\n");
-        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
-    }
-    const uint64_t hdr_pa = static_cast<uint64_t>(file.base_ppn) << 12;
-    const initramfs_header* hdr = reinterpret_cast<const initramfs_header*>(
-        static_cast<uintptr_t>(PHYACC_VA(hdr_pa)));
 
+    /* ── 1. view 内打开目标文件（O_RDONLY，不创建）── */
+    file_t* f = nullptr;
+    const int oret = vfs_open(view, nullptr, path, O_RDONLY, 0, &f);
+    if (oret != 0 || f == nullptr || f->f_inode == nullptr) {
+        pr_err("[uproc] open %s failed rc=%d\n", path, oret);
+        uint16_t reason = uproc::ENOENT;
+        uint8_t  ev     = uproc::ev::LOOKUP;
+        if (-oret == static_cast<int>(ENOMEM_V)) {
+            reason = uproc::ENOMEM;
+            ev     = uproc::ev::IMAGE;
+        } else if (-oret == static_cast<int>(EINVAL_V)) {
+            reason = uproc::EINVAL;
+            ev     = uproc::ev::LOOKUP;
+        }
+        return uproc::fail(reason, ev);
+    }
+
+    inode_t* ino = f->f_inode;
+    if (!SPARROW_S_ISREG(ino->i_mode)) {
+        pr_err("[uproc] %s: not a regular file\n", path);
+        vfs_file_put(f);
+        return uproc::fail(uproc::ENOEXEC, uproc::ev::IMAGE);
+    }
+
+    /* 文件大小取 inode i_size 快照（i_lock）；不白读整个文件。 */
     uint64_t file_size = 0;
-    const uint64_t src = initramfs_lookup(hdr, path, &file_size);
-    if (src == 0 || file_size == 0) {
-        pr_err("[uproc] %s not found in initramfs\n", path);
-        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
+    {
+        spinlock_interrupt_about_guard g(ino->i_lock);
+        file_size = ino->i_size;
+    }
+    if (file_size == 0) {
+        pr_err("[uproc] %s: empty image\n", path);
+        vfs_file_put(f);
+        return uproc::fail(uproc::ENOEXEC, uproc::ev::IMAGE);
     }
     if (file_size > ELF_MAX_IMAGE_BYTES) {
         pr_err("[uproc] %s too large (%llu bytes)\n", path,
                static_cast<unsigned long long>(file_size));
+        vfs_file_put(f);
         return uproc::fail(uproc::ENOMEM, uproc::ev::IMAGE);
     }
-    pr_info("[uproc] path=%s bytes=%llu\n", path,
+    pr_info("[uproc] path=%s bytes=%llu (vfs)\n", path,
             static_cast<unsigned long long>(file_size));
 
-    /* ── 2. FPA exact 解包镜像 + PHYACC_VA 拷贝 ── */
-    const uint64_t image_pages = (file_size + ELF_PAGE_MASK) >> 12;
-    if (image_pages == 0) {
-        pr_err("[uproc] empty image\n");
-        return uproc::fail(uproc::ENOEXEC, uproc::ev::IMAGE);
-    }
+    /* file 的 inode 引用转交给 out；随后释放 file。 */
+    vfs_inode_get(ino);
+    vfs_file_put(f);
 
-    KURD_t ak{};
-    const phyaddr_t image_pbase = FreePagesAllocator::alloc(
-        file_size, BUDDY_ALLOC_EXACT, page_state_t::user_file, ak);
-    if (image_pbase == 0 || image_pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(ak)) {
-        pr_err("[uproc] image alloc failed (%llu pages)\n",
-               static_cast<unsigned long long>(image_pages));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::IMAGE);
-    }
-    __builtin_memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(image_pbase))),
-                     reinterpret_cast<const void*>(static_cast<uintptr_t>(src)),
-                     file_size);
-    pr_info("[uproc] image pbase=0x%llx pages=%llu\n",
-            static_cast<unsigned long long>(image_pbase),
-            static_cast<unsigned long long>(image_pages));
-
-    /* ── 3. 严格 ELF 校验（在镜像副本上做） ── */
-    const uint8_t* img = reinterpret_cast<const uint8_t*>(
-        static_cast<uintptr_t>(PHYACC_VA(image_pbase)));
-    out->pbase = image_pbase;
+    out->inode = ino;
     out->size  = file_size;
-    out->pages = image_pages;
 
+    /* ── 2. 严格 ELF 校验（元数据经 read_kernel 读取）── */
     const char* why = nullptr;
-    KURD_t vk = elf_validate(img, file_size, out->segs, out->nload, out->entry, &why);
+    KURD_t vk = validate_inode(ino, file_size, out->segs, out->nload,
+                               out->entry, &why);
     if (error_kurd(vk)) {
         pr_err("[uproc] strict ELF reject: %s (-ENOEXEC)\n",
                why != nullptr ? why : "(unknown)");
@@ -284,8 +310,9 @@ KURD_t elf_image_load(const char* path, elf_image* out)
 
 void elf_image_release(elf_image* img)
 {
-    if (img == nullptr || img->pbase == 0) return;
-    (void)FreePagesAllocator::free(img->pbase, img->pages * ELF_PAGE_SIZE,
-                                   /*exact=*/true);
-    img->pbase = 0;
+    if (img == nullptr) return;
+    if (img->inode != nullptr) {
+        vfs_inode_put(img->inode);
+    }
+    *img = elf_image{};
 }

@@ -24,7 +24,6 @@
 
 struct ummu_interval_t;     /* interval.h */
 struct pure_mem_t;
-struct Inode_t;             /* 占位：VFS 落地时接真身 */
 
 /* ── 绑定节点 ──
  * 必须逐个分配（kpoolmemmgr），**绝不能放进可扩容数组**——扩容搬移会让两条
@@ -115,7 +114,13 @@ struct content_host_t {
     /* 不持有 content_tree 指针：树由**具体宿主自己内联**并由宿主自己管理
      * 生命周期（pure_mem_t::tree / private_file_t::tree / inode_t::tree）。
      * base 只保留所有宿主共用的映射 / 引用计数面；非页背衬 host 没有树
-     * （BAR/GOP 之类，§5 C8）。 */
+     * （BAR/GOP 之类，§5 C8）。
+     *
+     * 所有页背衬宿主都遵守同一布局约定（各自头文件 static_assert 兜底）：
+     * `content_tree tree` 紧跟 `content_host_t host` 内联（偏移
+     * sizeof(content_host_t)）。消费侧需要只读遍历「任意宿主」的 resident
+     * chunk（teardown / syscall）时，一律经下面的 content_host_tree() 取树，
+     * 不得回投成 pure_mem_t。 */
     uint64_t               window_size = 0;
     ummu_rmap_list_t      rmap;
     uint64_t               refcount = 0;
@@ -123,6 +128,21 @@ struct content_host_t {
     const content_host_ops* ops = nullptr;
     spinlock_cpp_t         lock;             /* H1 单锁：保护宿主内联树的 pages + rmap + window_size */
 };
+
+/* 通用宿主页树访问（H-5）：按「host 偏移 0、tree 紧跟其后」的布局约定取树。
+ * 只依赖 content_host_t 的尺寸；pure_mem_t / private_file_t / inode_t 各自用
+ * static_assert(offsetof(T, tree) == sizeof(content_host_t)) 兜底。调用方持有
+ * host->lock 时只读遍历 pages（for_each），不分配、不睡眠。 */
+inline content_tree* content_host_tree(content_host_t* h) noexcept
+{
+    return reinterpret_cast<content_tree*>(
+        reinterpret_cast<char*>(h) + sizeof(content_host_t));
+}
+inline const content_tree* content_host_tree(const content_host_t* h) noexcept
+{
+    return reinterpret_cast<const content_tree*>(
+        reinterpret_cast<const char*>(h) + sizeof(content_host_t));
+}
 
 /* ════════════════════════════════════════════════════════════════════════
  * 宿主类型纪律（2026-12-12 设计方整改）
@@ -141,10 +161,11 @@ struct content_host_t {
  * 挂摘分桶链表的时序；base 只保留所有宿主共用的映射/引用计数面。
  * ════════════════════════════════════════════════════════════════════════ */
 
-/* ── 映射对象 ── */
+/* ── 映射对象 ──
+ * H-5 起 pure_mem_t 收敛为纯匿名宿主；H1 image/seed/blob/copy 过渡字段与
+ * UMMU_PROXY_FILE 已删除（文件背衬归 Inode / private_file_t 宿主）。 */
 enum ummu_proxy_flag_t : uint64_t {
     UMMU_PROXY_ANON   = 1ull << 0,   /* 匿名内存（无 inode） */
-    UMMU_PROXY_FILE   = 1ull << 1,   /* 文件背衬（blob_pbase 有效） */
     UMMU_PROXY_SHARED = 1ull << 2,   /* MAP_SHARED：多绑定共享同一 paddr */
 };
 
@@ -155,27 +176,11 @@ struct pure_mem_t {
 
     /* 宿主自己拥有的页元数据树（基类不再存 tree 指针）。
      * 它随 pure_mem_t 一起构造 / 析构；挂入全局分桶存活链的时机由
-     * ummu_host_*_create 在字段全部填好之后显式 publish（见 ummu.cpp
+     * ummu_host_zero_create 在字段全部填好之后显式 publish（见 ummu.cpp
      * host_publish），不是一分配就可见。 */
     content_tree tree;
 
-    uint64_t flags = 0;            /* ummu_proxy_flag_t */
-
-    /* 文件/镜像 proxy 的物理背衬基址（FPA exact，PCB.image_pbase 同源）。
-     * 0 = 纯匿名 / 无外部背衬；本结构**不拥有**它——销毁 proxy 时不得释放，
-     * 背衬生命周期归创建方（loader / process PCB）。
-     * 访问方式：(void*)PHYACC_VA(blob_pbase)，不经 AddressSpace::vaddr_to_paddr。
-     *
-     * TODO(private_file_t)：纯匿名宿主按 content_tree_draft 不应有文件背衬 /
-     * copy 语义；这两组字段与 file 分支最终要迁到 private_file_t（或独立
-     * image host）。当前 image/seed 装载仍复用 pure_mem_t，属过渡态。 */
-    phyaddr_t blob_pbase = 0;
-
-    /* 可选：本 proxy 窗口开头的 copy_bytes 字节不是零，而是从 copy_pbase 拷来。
-     * 用于 PT_LOAD 文件尾不足一页的私有页：anon 先给零页，fault 再拷文件尾。
-     * 同样**不拥有** copy_pbase 的背衬；blob 页不设这两个字段（保持 0）。 */
-    phyaddr_t copy_pbase = 0;
-    uint64_t  copy_bytes = 0;
+    uint64_t flags = 0;            /* ummu_proxy_flag_t（仅匿名） */
 
     pure_mem_t() = default;
     pure_mem_t(const pure_mem_t&) = delete;
@@ -183,10 +188,11 @@ struct pure_mem_t {
 };
 
 /* 宿主基类 → pure_mem_t 的唯一合法回投。仅限 pure_mem_t 自身回调与
- * 创建/销毁路径使用；UMMU 核心通用路径（ummu_host_put / ummu_unbind_node）
- * 不得回投具体宿主，必须经 host->ops 分派。 */
+ * 创建/销毁路径使用；UMMU 核心通用路径与消费侧不得回投具体宿主。 */
 static_assert(offsetof(pure_mem_t, host) == 0,
               "content_host_t 必须是宿主的首成员（偏移 0）");
+static_assert(offsetof(pure_mem_t, tree) == sizeof(content_host_t),
+              "content_tree 必须紧跟 content_host_t 内联（content_host_tree 约定）");
 
 inline pure_mem_t* host_as_pure_mem(content_host_t* h) noexcept
 {

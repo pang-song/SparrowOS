@@ -365,8 +365,10 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
     const uint64_t fpa_pages_before = FreePagesAllocator::get_free_bytes() >> 12;
 
     /* ── namespace：取 kshell_view 的一个引用交给进程 ──
-     * 0.2.0.1 的根是 kshell 启动时自动挂载的空 tmpfs（见 vfs/kshell_view.cpp）。
-     * 拿不到 view（初始化失败）→ 明确失败，用户程序后续 open 类调用返回 -ENOENT。 */
+     * H-5 起 path 是 view 内的绝对路径（例如 `/tests/uhello`，B3 已溶解进
+     * tmpfs 根），不再是 initramfs 扁平路径；装载由 process_create 经 VFS 完成。
+     * 拿不到 view（初始化失败）→ 明确失败（ENOENT），用户程序后续 open 类调用
+     * 返回 -ENOENT。 */
     vfs_view_t* view = vfs_kshell_view_acquire();
     if (view == nullptr) {
         out.print(klog::level::ERROR,

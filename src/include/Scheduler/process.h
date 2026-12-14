@@ -13,6 +13,7 @@ class AddressSpace;
 class process_vm_table;
 class task;
 struct file_t;
+struct inode_t;
 struct vfs_view_t;
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -22,10 +23,12 @@ struct vfs_view_t;
  * 执行流 / 调度 / 内核栈 / 用户 uctx 属于 task（TCB），这里不复制。
  *
  * 0.1 = 1 process : N task（leader 是线程组首线程，其余线程经 threads 侵入式
- * 单链表挂接，next_thread 字段在 task 上）。线程共享 as / vm / image / fds / cwd。
+ * 单链表挂接，next_thread 字段在 task 上）。线程共享 as / vm / image_inode / fds / cwd。
  *
- * 所有权：as / vm / image_pbase / leader（及其线程链上的每个 task）都由 reaper
- * （release_user_process）单点释放；本结构体禁止按值拷贝（拷贝 = 双释放）。
+ * 所有权：as / vm / image_inode（VFS 引用）/ leader（及其线程链上的每个 task）
+ * 都由 reaper（release_user_process）单点释放；image_inode 的 put 必须在 interval
+ * teardown（解绑 inode host / private_file_t 源 inode）之后、view put 之前。
+ * 本结构体禁止按值拷贝（拷贝 = 双释放）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 /* 终止原因（v0.0.0.2）：区分「exit 正常退出」与「ring3 异常被斩杀」。
@@ -70,10 +73,10 @@ struct process {
     process_vm_table* vm   = nullptr; // 拥有；PT_LOAD + 栈 + mmap 的 interval/proxy
                                       // 用户 VA 的空洞分配由 vm->alloc_available_space() 吞噬
 
-    // ── 解包镜像（文件 proxy 的背衬）──
-    phyaddr_t image_pbase  = 0;       // FPA exact 物理基址；经 PHYACC_VA 访问
-    uint64_t  image_size   = 0;       // 文件字节数
-    uint64_t  image_pages  = 0;       // 4K 页数（exact 释放用）
+    // ── 装载文件 inode（H-5：RO 段 inode host / RW 段 private_file 的源）──
+    //   持 1 个 VFS 引用（vfs_inode_get）；teardown 在 interval unbind 之后
+    //   vfs_inode_put。不再有 FPA 整份镜像物理块。
+    inode_t* image_inode   = nullptr;
 
     // ── 用户栈：独立 8 MiB interval（0.0.1 起；懒分配，实际只驻留被触碰页）
     //    + 唯一 anon proxy ──

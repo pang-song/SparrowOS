@@ -1,11 +1,11 @@
 /* ════════════════════════════════════════════════════════════════════════
  * user/process_create.cpp — 用户进程一条龙创建 + 目标核入队（编排层）
  *
- * 2026-12-08 拆分后本文件只剩编排：
- *   elf_image_load      （user/elf_image.cpp）   查表 + 解包 + 严格校验
- *   create_process_objects（本文件）              PCB / task / AS / vm
- *   process_map_segments（user/process_map.cpp） 逐 PT_LOAD
- *   process_map_stack   （user/process_map.cpp） 16 KiB 用户栈
+ * 2026-12-08 拆分后本文件只剩编排（H-5 起经 VFS 装载）：
+ *   elf_image_load      （user/elf_image.cpp）   VFS 打开 + 元数据读取 + 严格校验
+ *   create_process_objects（本文件）              PCB / task / AS / vm + inode 引用转移
+ *   process_map_segments（user/process_map.cpp） 逐 PT_LOAD 三宿主 window binding
+ *   process_map_stack   （user/process_map.cpp） 8 MiB 用户栈
  *   launch_process      （本文件）                user_task_init + launch
  *   process_release_resources（Scheduler/process_teardown.cpp）失败回滚
  *
@@ -148,11 +148,10 @@ process* create_process_objects(elf_image& img, const char* task_name,
             return nullptr;
         }
     }
-    /* 镜像所有权：PCB 从此刻起负责归还。 */
-    p->image_pbase = img.pbase;
-    p->image_size  = img.size;
-    p->image_pages = img.pages;
-    img.pbase = 0;
+    /* 装载文件 inode 所有权：PCB 从此刻起负责归还（teardown 中 interval
+     * 全部 teardown 之后再 vfs_inode_put）；转移后 img 不再持有它。 */
+    p->image_inode = img.inode;
+    img.inode = nullptr;
 
     p->leader = task::basic_constructor(task_name);
     if (p->leader == nullptr) {
@@ -257,9 +256,10 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
         }
     }
 
-    /* ── 镜像：查表 + FPA exact 解包 + 严格校验 ── */
+    /* ── 装载：view 内 VFS 打开 + 元数据读取 + 严格校验 ──
+     * pkg->view 为空时 elf_image_load 返回 ENOENT（LOOKUP），不 panic。 */
     elf_image img;
-    KURD_t ik = elf_image_load(pkg->path, &img);
+    KURD_t ik = elf_image_load(pkg->view, pkg->path, &img);
     if (error_kurd(ik)) return fail(ik);
 
     /* ── PCB / task / AS / vm ── */
@@ -277,8 +277,9 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
     }
     p->leader->affinity = pkg->affinity;   // 必须早于 user_task_launch
 
-    /* ── 地址空间铺设：PT_LOAD + 用户栈 ── */
-    KURD_t mk = process_map_segments(p, img.segs, img.nload, p->image_pbase);
+    /* ── 地址空间铺设：PT_LOAD（inode/private_file/zero 三宿主）+ 用户栈 ──
+     * inode 所有权已转移给 p：这里传 p->image_inode（img.inode 已置空）。 */
+    KURD_t mk = process_map_segments(p, img.segs, img.nload, p->image_inode);
     if (error_kurd(mk)) {
         process_release_resources(p, nullptr);
         return fail(mk);

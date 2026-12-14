@@ -55,6 +55,8 @@ struct private_file_t {
 
 static_assert(offsetof(private_file_t, host) == 0,
               "content_host_t 必须是 private_file_t 的首成员（偏移 0）");
+static_assert(offsetof(private_file_t, tree) == sizeof(content_host_t),
+              "content_tree 必须紧跟 content_host_t 内联（content_host_tree 约定）");
 
 /* ── 创建工厂（VFS 侧实现：src/vfs/private_file.cpp）──
  * 校验：

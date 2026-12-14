@@ -139,19 +139,13 @@ ummu_interval_t* ummu_interval_create(uint64_t vbase, uint64_t npages,
                                       pgaccess prot, KURD_t& kurd);
 KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
 
-/* ── H1-c：content_host 版创建 / 释放（装载模型用）──
+/* ── content_host 版创建 / 释放（装载/映射用）──
  *
- * 每个 PT_LOAD 最多构造两个 host：
- *   · image：整页文件部分，窗口 [0, bytes)，PA = raw_pbase + off，不建 chunk；
- *   · seed ：文件后剩余部分，窗口 [0, bytes)，开头 seed_bytes 从 seed_pbase 拷来
- *            （只在 off==0 拷），其余为零页（anon 懒分配）；
- *   · zero ：纯零页（BSS / 栈），anon 懒分配。
- * 三者都走 `new pure_mem_t{}`（全局 operator new = kemalloc）。
- * 返回的是 proxy 内嵌的 host；放弃创建引用用 ummu_host_put。 */
-content_host_t* ummu_host_image_create(phyaddr_t raw_pbase, uint64_t bytes,
-                                       KURD_t& kurd);
-content_host_t* ummu_host_seed_create(uint64_t bytes, phyaddr_t seed_pbase,
-                                      uint64_t seed_bytes, KURD_t& kurd);
+ * H-5 起 H1 image/seed 过渡入口已淘汰，pure_mem_t 只剩纯匿名宿主：
+ *   · zero ：窗口 [0, bytes)，页按 order 3→0 懒分配零页（BSS / 栈 / mmap）。
+ * 走 `new pure_mem_t{}`（全局 operator new = kemalloc），返回 host 内嵌指针；
+ * 放弃创建引用用 ummu_host_put。文件背衬窗口改用 VFS 的 inode host 或
+ * vfs_private_file_create。 */
 content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd);
 KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd);
 

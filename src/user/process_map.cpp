@@ -1,8 +1,13 @@
 /* ════════════════════════════════════════════════════════════════════════
- * user/process_map.cpp — 用户地址空间铺设（PT_LOAD + 用户栈）
+ * user/process_map.cpp — 用户地址空间铺设（PT_LOAD 三宿主 + 用户栈）
  *
  * 拆分来源：process_create.cpp（2026-12-08）。
- * 只依赖 PCB 的 as / vm 字段；失败返回 KURD，资源由统一 teardown 收。
+ * H-5：PT_LOAD 按 uelf 三宿主懒加载模型建 interval + binding——只读整页
+ * 绑装载文件 inode host、文件尾碎屑/可写文件段绑 private_file_t host、
+ * 纯 BSS / 尾部零页绑 pure_mem_t host；装载期不建 PTE、不建 chunk、不读
+ * 段内容，首次访问一律由 #PF 经各宿主 ops 懒加载。
+ * 只依赖 PCB 的 as / vm / image_inode 字段；失败返回 KURD，资源由统一
+ * teardown 收。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user/process_map.h"
@@ -15,7 +20,9 @@
 #include "ummu/ummu.h"
 
 #include "memory/AddresSpace.h"
-#include "memory/main_phyaddr_access_window.h"   // phyaddr_t
+
+#include "vfs/inode.h"                 // inode_t / inode host
+#include "vfs/private_file.h"          // vfs_private_file_create
 
 #include "log/printk.h"
 #include "user/uproc.h"
@@ -42,7 +49,51 @@ pgaccess prot_from_flags(uint32_t flags)
     return a;
 }
 
-/* ── 单个 PT_LOAD：interval / proxy 切分 + 插入，不建任何 PTE ──────────
+/* bind 一个「装载期创建的宿主」：成功后放弃创建引用（绑定引用由 ummu_bind
+ * +1）；失败先 ummu_host_put 放弃创建引用再返回错误（不泄漏）。 */
+KURD_t bind_created_host(ummu_interval_t* iv, content_host_t* h,
+                         uint64_t vbase, uint64_t bytes, uint64_t host_off,
+                         const char* what)
+{
+    KURD_t k{};
+    if (error_kurd(ummu_bind(iv, h, vbase, bytes, host_off, k))) {
+        KURD_t dk{};
+        (void)ummu_host_put(h, dk);     /* 放弃创建引用 */
+        pr_err("[uproc] %s bind failed vbase=0x%llx bytes=0x%llx\n", what,
+               static_cast<unsigned long long>(vbase),
+               static_cast<unsigned long long>(bytes));
+        return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+    }
+    {
+        KURD_t dk{};
+        (void)ummu_host_put(h, dk);     /* bind 成功：放弃创建引用 */
+    }
+    return uproc::ok(uproc::ev::VMA);
+}
+
+/* 直接绑 inode host：**不额外 vfs_inode_get**（D8：binding 只增
+ * host.refcount；process::image_inode 的 VFS 引用保活整个进程生命周期，
+ * 且在 interval teardown 之后才 put）。 */
+KURD_t bind_inode_host(ummu_interval_t* iv, inode_t* image_inode,
+                       uint64_t vbase, uint64_t bytes, uint64_t host_off)
+{
+    if (image_inode == nullptr) {
+        pr_err("[uproc] inode host missing for file-backed segment\n");
+        return uproc::fail(uproc::EINVAL, uproc::ev::VMA);
+    }
+    KURD_t k{};
+    if (error_kurd(ummu_bind(iv, &image_inode->host, vbase, bytes, host_off, k))) {
+        pr_err("[uproc] inode host bind failed vbase=0x%llx bytes=0x%llx "
+               "host_off=0x%llx\n",
+               static_cast<unsigned long long>(vbase),
+               static_cast<unsigned long long>(bytes),
+               static_cast<unsigned long long>(host_off));
+        return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+    }
+    return uproc::ok(uproc::ev::VMA);
+}
+
+/* ── 单个 PT_LOAD：interval / 三宿主窗口切分 + 插入，不建任何 PTE ────────
  *
  * 宽松 ABI（只要求 congruence：p_offset ≡ p_vaddr (mod 4K)，见 elf_image.cpp）：
  * 段首可以落在页中间，delta = p_vaddr & 0xFFF。映射从页边界开始，
@@ -56,16 +107,19 @@ pgaccess prot_from_flags(uint32_t flags)
  *   partial    = span_file - full_file           文件尾不足一页（0..4095）
  *   pages      = ceil((delta + memsz) / 4K)      区间总页数
  *
- *   [map_start,        +full_file)         IMAGE : PA = image_pbase+map_off+i*4K
- *   [..,               +pages*4K)          back  : SEED（首页 copy partial 字节）或 ZERO
+ * 按 PF_W 分类（§4.2）：
+ *   · 纯 BSS（filesz==0）：单窗口 → pure_mem_t（ANON 零页）；
+ *   · 只读文件段（!PF_W）：
+ *       ① [map_start, +full_file)         → inode host（共享页缓存，host_off=map_off）
+ *       ② [..+full_file, +4K)（partial） → private_file_t（懒播种 partial 字节，页尾零）
+ *       ③ [..used, +seg_bytes)            → pure_mem_t（ANON 零页）
+ *   · 可写文件段（PF_W）：整段一个窗口 → private_file_t（[0,span_file) 播种自源
+ *     inode，其余零页；写只进私有 chunk，绝不回写源 inode）。
  *
- * 关键点：congruence 让「文件页 → 虚拟页」是整页对整页的平移，文件字节永远
- * 从页偏移 0 开始（delta 已被 map_off 吸收）。所以文件尾的 partial 字节
- * 拷到边界页的**页首**，页首之前的 padding 也自然来自文件（Linux 同语义）。
- * 纯 bss（filesz==0）不读文件，整段 anon 零页（含页首 padding）。
- *
- * 绑定按 vbase 升序调用；PTE 全部留空，由 ummu_fault_default 首访补页。 */
-KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
+ * 所有绑定成功后挂 iv->fault = ummu_fault_default；装载期 PTE 全空、chunk 全无。
+ * 失败路径：已绑定的宿主由调用方统一 process_release_resources teardown 收；
+ * 本函数只负责把「尚未绑定成功的创建引用」put 掉。 */
+KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 {
     const uint64_t delta      = s.vaddr & PAGE_MASK_4K;
     const uint64_t map_start  = s.vaddr - delta;
@@ -90,6 +144,11 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
             static_cast<unsigned long long>(map_start),
             static_cast<unsigned long long>(pages));
 
+    if (span_file > 0 && image_inode == nullptr) {
+        pr_err("[uproc] file-backed segment without image inode\n");
+        return uproc::fail(uproc::EINVAL, uproc::ev::VMA);
+    }
+
     KURD_t k{};
     ummu_interval_t* iv = ummu_interval_create(map_start, pages, prot, k);
     if (iv == nullptr) {
@@ -109,74 +168,94 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
         }
     }
 
-    /* ── H1-c 装载模型：每段最多两个 host ──
-     *   front = IMAGE : 整页文件部分 [map_start, +full_file)，PA = image_pbase+map_off
-     *   back  = SEED/ZERO : 文件后剩余部分 [.., +seg_bytes)
-     * SEED host 的窗口覆盖整段 back，copy 前缀（文件尾 partial 字节）只在
-     * off==0 拷，其余页是纯零页；fault 的 off==0 门控保证不会每页都拷 seed。 */
-    if (full_file > 0) {
-        content_host_t* hf = ummu_host_image_create(image_pbase + map_off,
-                                                    full_file, k);
-        if (hf == nullptr) {
-            pr_err("[uproc] image host create failed bytes=0x%llx\n",
-                   static_cast<unsigned long long>(full_file));
+    if (s.filesz == 0) {
+        /* 纯 BSS：单窗口纯匿名懒零页。 */
+        content_host_t* hz = ummu_host_zero_create(seg_bytes, k);
+        if (hz == nullptr) {
+            pr_err("[uproc] bss zero host create failed bytes=0x%llx\n",
+                   static_cast<unsigned long long>(seg_bytes));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, hf, map_start, full_file, 0, k))) {
-            KURD_t dk{};
-            (void)ummu_host_put(hf, dk);   /* 放弃创建引用 */
-            pr_err("[uproc] image bind failed vbase=0x%llx bytes=0x%llx\n",
-                   static_cast<unsigned long long>(map_start),
-                   static_cast<unsigned long long>(full_file));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-        }
-        /* bind 成功：绑定引用已在 ummu_bind 内 +1，这里放弃创建引用；
-         * 归零释放交给 teardown 的 unbind。 */
-        {
-            KURD_t dk{};
-            (void)ummu_host_put(hf, dk);
-        }
-        pr_info("[uproc]   file  image pbase=0x%llx vbase=0x%llx bytes=0x%llx pages=%llu\n",
-                static_cast<unsigned long long>(image_pbase + map_off),
+        KURD_t r = bind_created_host(iv, hz, map_start, seg_bytes, 0,
+                                     "zero(bss)");
+        if (error_kurd(r)) return r;
+        pr_info("[uproc]   host=zero(bss) vbase=0x%llx bytes=0x%llx pages=%llu\n",
                 static_cast<unsigned long long>(map_start),
-                static_cast<unsigned long long>(full_file),
-                static_cast<unsigned long long>(full_file >> 12));
-    }
+                static_cast<unsigned long long>(seg_bytes),
+                static_cast<unsigned long long>(seg_bytes >> 12));
+    } else if ((s.flags & PF_W) == 0) {
+        /* ── 只读文件段：inode + private_file(尾) + zero(尾) ── */
+        uint64_t used = 0;
 
-    if (full_file < seg_bytes) {
-        const uint64_t back_bytes = seg_bytes - full_file;
-        content_host_t* hb = nullptr;
+        if (full_file > 0) {
+            KURD_t r = bind_inode_host(iv, image_inode, map_start, full_file,
+                                       map_off);
+            if (error_kurd(r)) return r;
+            used = full_file;
+            pr_info("[uproc]   host=inode vbase=0x%llx bytes=0x%llx "
+                    "host_off=0x%llx pages=%llu\n",
+                    static_cast<unsigned long long>(map_start),
+                    static_cast<unsigned long long>(full_file),
+                    static_cast<unsigned long long>(map_off),
+                    static_cast<unsigned long long>(full_file >> 12));
+        }
+
         if (partial > 0) {
-            hb = ummu_host_seed_create(back_bytes,
-                                      image_pbase + map_off + full_file,
-                                      partial, k);
-        } else {
-            hb = ummu_host_zero_create(back_bytes, k);
+            content_host_t* hp = vfs_private_file_create(
+                image_inode, map_off + full_file, partial, PAGE_SIZE_4K, k);
+            if (hp == nullptr) {
+                pr_err("[uproc] private_file(tail) create failed partial=0x%llx\n",
+                       static_cast<unsigned long long>(partial));
+                return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+            }
+            KURD_t r = bind_created_host(iv, hp, map_start + full_file,
+                                         PAGE_SIZE_4K, 0, "private_file(tail)");
+            if (error_kurd(r)) return r;
+            used = full_file + PAGE_SIZE_4K;
+            pr_info("[uproc]   host=private_file(tail) vbase=0x%llx bytes=0x%llx "
+                    "src_off=0x%llx file_bytes=0x%llx\n",
+                    static_cast<unsigned long long>(map_start + full_file),
+                    static_cast<unsigned long long>(PAGE_SIZE_4K),
+                    static_cast<unsigned long long>(map_off + full_file),
+                    static_cast<unsigned long long>(partial));
         }
-        if (hb == nullptr) {
-            pr_err("[uproc] back host create failed bytes=0x%llx\n",
-                   static_cast<unsigned long long>(back_bytes));
+
+        if (seg_bytes > used) {
+            const uint64_t tail_bytes = seg_bytes - used;
+            content_host_t* hz = ummu_host_zero_create(tail_bytes, k);
+            if (hz == nullptr) {
+                pr_err("[uproc] ro tail zero host create failed bytes=0x%llx\n",
+                       static_cast<unsigned long long>(tail_bytes));
+                return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+            }
+            KURD_t r = bind_created_host(iv, hz, map_start + used, tail_bytes,
+                                         0, "zero(ro-tail)");
+            if (error_kurd(r)) return r;
+            pr_info("[uproc]   host=zero(ro-tail) vbase=0x%llx bytes=0x%llx "
+                    "pages=%llu\n",
+                    static_cast<unsigned long long>(map_start + used),
+                    static_cast<unsigned long long>(tail_bytes),
+                    static_cast<unsigned long long>(tail_bytes >> 12));
+        }
+    } else {
+        /* ── 可写文件段：整段一个 private_file_t 窗口 ── */
+        content_host_t* hp = vfs_private_file_create(
+            image_inode, map_off, span_file, seg_bytes, k);
+        if (hp == nullptr) {
+            pr_err("[uproc] private_file(rw) create failed bytes=0x%llx\n",
+                   static_cast<unsigned long long>(seg_bytes));
             return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-        if (error_kurd(ummu_bind(iv, hb, map_start + full_file,
-                                 back_bytes, 0, k))) {
-            KURD_t dk{};
-            (void)ummu_host_put(hb, dk);   /* 放弃创建引用 */
-            pr_err("[uproc] back bind failed vbase=0x%llx bytes=0x%llx\n",
-                   static_cast<unsigned long long>(map_start + full_file),
-                   static_cast<unsigned long long>(back_bytes));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-        }
-        {
-            KURD_t dk{};
-            (void)ummu_host_put(hb, dk);   /* bind 成功：放弃创建引用 */
-        }
-        pr_info("[uproc]   %s vbase=0x%llx bytes=0x%llx copy_bytes=0x%llx pages=%llu\n",
-                (partial > 0) ? "seed " : "zero ",
-                static_cast<unsigned long long>(map_start + full_file),
-                static_cast<unsigned long long>(back_bytes),
-                static_cast<unsigned long long>(partial),
-                static_cast<unsigned long long>(back_bytes >> 12));
+        KURD_t r = bind_created_host(iv, hp, map_start, seg_bytes, 0,
+                                     "private_file(rw)");
+        if (error_kurd(r)) return r;
+        pr_info("[uproc]   host=private_file(rw) vbase=0x%llx bytes=0x%llx "
+                "src_off=0x%llx file_bytes=0x%llx pages=%llu\n",
+                static_cast<unsigned long long>(map_start),
+                static_cast<unsigned long long>(seg_bytes),
+                static_cast<unsigned long long>(map_off),
+                static_cast<unsigned long long>(span_file),
+                static_cast<unsigned long long>(pages));
     }
 
     /* 全部绑定成功后才挂 handler：半成品 interval 不带可执行策略。 */
@@ -187,13 +266,13 @@ KURD_t map_one_segment(process* p, const load_seg& s, phyaddr_t image_pbase)
 }  // namespace
 
 KURD_t process_map_segments(process* p, const load_seg* segs, uint32_t nload,
-                            uint64_t image_pbase)
+                            inode_t* image_inode)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr || segs == nullptr)
         return uproc::fail(uproc::EINVAL, uproc::ev::VMA);
 
     for (uint32_t i = 0; i < nload; ++i) {
-        KURD_t lk = map_one_segment(p, segs[i], image_pbase);
+        KURD_t lk = map_one_segment(p, segs[i], image_inode);
         if (error_kurd(lk)) {
             pr_err("[uproc] load segment[%u] failed -> rollback\n",
                    static_cast<unsigned>(i));

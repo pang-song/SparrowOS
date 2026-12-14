@@ -105,14 +105,24 @@ uint32_t proxy_read_chunks(content_host_t* host, uint64_t start_idx,
     uint32_t n = 0;
     uint64_t idx = 0;
     spinlock_interrupt_about_guard g(host->lock);
-    /* TODO(H-2/H-5): pure_mem-only 假设——直接回投取内联树；其它宿主
-     * 接入前必须按 klass/ops 收敛，不在此跳改行为。 */
-    host_as_pure_mem(host)->tree.pages.for_each([&](const chunk& c) {
+    /* H-5：任意页背衬宿主（pure_mem_t / private_file_t / inode_t）均遵守
+     * 「tree 紧跟 content_host_t」内联布局，经通用 helper 取树遍历。 */
+    content_host_tree(host)->pages.for_each([&](const chunk& c) {
         if (idx++ < start_idx) return true;
         out[n++] = c;
         return n < max_count;
     });
     return n;
+}
+
+/* H-5：按 canonical klass 判断文件背衬宿主（Inode / private_file_t）。
+ * 旧 UMMU_PROXY_FILE 标记已随 H1 image host 淘汰；mprotect / munmap 对文件
+ * 背衬范围保持整笔 -EINVAL 语义。 */
+inline bool host_is_file_backed(const content_host_t* host)
+{
+    if (host == nullptr) return false;
+    return host->klass == CONTENT_INODE ||
+           host->klass == CONTENT_PRIVATE_FILE;
 }
 
 /* 用户默认 RW 页属性（heap 段）：用户页、可读写、不可执行、非 global、WB。 */
@@ -147,9 +157,9 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
         content_host_t* host = it->host;
         if (host == nullptr) continue;
-        /* TODO(H-2/H-5): pure_mem-only 假设——直接回投读 flags；Inode /
-         * private_file_t 接入前按 content_host_t::klass 分派，不再直接回投。 */
-        if ((host_as_pure_mem(host)->flags & UMMU_PROXY_ANON) == 0) continue;   /* file 背衬不走本路径 */
+        /* H-5：按 klass 分派（不再回投读 flags）；非 ANON 文件背衬不走本路径
+         * （mprotect / munmap 已先整笔拒绝 file-backed）。 */
+        if (host->klass != CONTENT_ANON) continue;
 
         uint64_t done_idx = 0;
         for (;;) {
@@ -441,7 +451,8 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
  * 语义（ummu_proxy_binding_draft.md §5）：
  *   · addr 必须页对齐 → 否则 -EINVAL；len 向上取整，len==0 → 0；
  *   · [addr, addr+len) 必须被 VMA 完全覆盖，任一页没有 VMA → 整笔 -ENOMEM；
- *   · 0.0.2 只支持 anon 背衬：范围触及 UMMU_PROXY_FILE binding → 整笔 -EINVAL；
+ *   · 0.0.2 只支持 anon 背衬：范围触及文件背衬（CONTENT_INODE /
+ *     CONTENT_PRIVATE_FILE）binding → 整笔 -EINVAL；
  *   · 先整段校验（覆盖性 + 背衬类型），再动元数据——绝不半做。
  *
  * 实现：一个 interval 一个 prot（I9），所以对每个相交 interval 用
@@ -515,10 +526,7 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= mend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                /* TODO(H-2/H-5): pure_mem-only 假设——直接回投读 flags；
-                 * Inode / private_file_t 接入前按 klass/ops 收敛。 */
-                if (it->host != nullptr &&
-                    (host_as_pure_mem(it->host)->flags & UMMU_PROXY_FILE) != 0) {
+                if (host_is_file_backed(it->host)) {
                     pr_warn("[usys] mprotect: file-backed range at 0x%llx -> EINVAL\n",
                             (unsigned long long)cur);
                     return -EINVAL_V;
@@ -603,7 +611,8 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
  *   · 支持在区间中间挖洞：对每个相交 interval，用 ummu_interval_split 切出
  *     待删区间 D；
  *   · 未映射的洞不报错（Linux 语义），跳过即可；
- *   · 0.0.2 只看 anon 背衬：待删范围触及 UMMU_PROXY_FILE binding → 整笔 -EINVAL。
+ *   · 0.0.2 只看 anon 背衬：待删范围触及文件背衬（CONTENT_INODE /
+ *     CONTENT_PRIVATE_FILE）binding → 整笔 -EINVAL。
  *
  * 顺序（禁止颠倒，否则留下指向已释放物理页的 PTE）：
  *   ① 撤 D 的 PTE + invlpg（锁外，AS 叶锁）
@@ -665,10 +674,7 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 if (it->vbase >= dend) break;
                 if (it->vbase + it->bytes <= cur) continue;
-                /* TODO(H-2/H-5): pure_mem-only 假设——直接回投读 flags；
-                 * Inode / private_file_t 接入前按 klass/ops 收敛。 */
-                if (it->host != nullptr &&
-                    (host_as_pure_mem(it->host)->flags & UMMU_PROXY_FILE) != 0) {
+                if (host_is_file_backed(it->host)) {
                     pr_warn("[usys] munmap: file-backed range at 0x%llx -> EINVAL\n",
                             (unsigned long long)cur);
                     return -EINVAL_V;

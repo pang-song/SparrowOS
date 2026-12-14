@@ -5,8 +5,8 @@
  *
  * 定位：用户态的 creat_kthread。
  *   creat_kthread：填 kthread 包 → 建 task → 发布到 target CPU 的 ready_queue。
- *   creat_user_process：initramfs 取 ELF → 严格校验 → 建 PCB/AS/VMA/用户栈/uctx
- *                       → 发布到 launch_pid 的 ready_queue。
+ *   creat_user_process：view 内 VFS 打开 ELF → 元数据严格校验 → 建 PCB/AS/VMA
+ *                       /用户栈/uctx → 发布到 launch_pid 的 ready_queue。
  *
  * 与 creat_kthread 的对称性：
  *   · 返回值    ：成功 = tid；失败 = INVALID_TID（没有任何东西被创建）。
@@ -15,7 +15,7 @@
  *                 写入，0 = 不限制。
  *
  * 「原子」的准确含义（v0.0.0）：
- *   · 返回 INVALID_TID ⇒ 镜像页 / PCB / AS / VMA / 栈 / task 全部回滚，调用方无需
+ *   · 返回 INVALID_TID ⇒ inode 引用 / PCB / AS / VMA / 栈 / task 全部回滚，调用方无需
  *     做任何清理；进程从未进入过任何 ready_queue。
  *   · 构建期 task 已存在于 task_pool（`task::basic_constructor` 的既有行为），
  *     `ps` 可能瞬间看到一个 state=init 的 task；失败路径会立刻摘除。把 pid 分配
@@ -42,7 +42,7 @@
 struct vfs_view_t;
 
 struct user_process_creating_package {
-    /* 必填：initramfs 扁平绝对路径（'/' 开头）。 */
+    /* 必填：进程 view 内绝对路径（'/' 开头）；经 VFS 打开（O_RDONLY）。 */
     const char* path;
 
     /* 目标核：首线程（= leader）发布到该核的 ready_queue。
@@ -63,8 +63,8 @@ struct user_process_creating_package {
      * 不改变落点。 */
     uint32_t launch_flags = 0;
 
-    /* 进程的 namespace（借入）。nullptr = 无 view（VFS 调用后续返回 -ENOENT）。
-     * 本函数成功时对 view 取 1 个引用；失败不消费。 */
+    /* 进程的 namespace（借入）。nullptr = 无 view（装载直接失败 -ENOENT，
+     * 不做无 VFS 的进程）。本函数成功时对 view 取 1 个引用；失败不消费。 */
     struct vfs_view_t* view = nullptr;
 };
 
