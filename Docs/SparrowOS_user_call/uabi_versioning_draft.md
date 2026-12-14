@@ -199,21 +199,33 @@ rsp 16 对齐；[rsp] = argc；argv[] + NULL；envp[] + NULL；auxv[] 以 {AT_NU
 | `lseek` | 8 | SHADOW | `SEEK_SET/CUR/END` |
 | `fstat` / `newfstatat` | 5 / 262 | SHADOW | `struct stat` 字节布局按 Linux |
 | `getdents64` | 217 | SHADOW | 依赖最小目录项 |
-| `mkdir` / `rmdir` / `unlink` | 83 / 84 / 87 | BLOCK | 元数据改动；RavenFS 可能落盘 |
-| `rename` / `link` / `symlink` | 82 / 86 / 88 | BLOCK | 命名空间；dcache 失效与键迁移 |
-| `readlink` | 89 | BLOCK | RavenFS 目标可能需读 inode |
+| `mkdir` / `rmdir` / `unlink` | 83 / 84 / 87 | SHADOW | 元数据改动；RavenFS 可能落盘（0.2.0.2 改：原建议 BLOCK，见下注） |
+| `rename` / `link` / `symlink` | 82 / 86 / 88 | SHADOW | 命名空间；dcache 失效与键迁移（0.2.0.2 改） |
+| `readlink` | 89 | SHADOW | RavenFS 目标可能需读 inode（0.2.0.2 改） |
 | `chdir` / `getcwd` | 80 / 79 | SHADOW | 只改进程侧状态 |
-| `truncate` | 76 | BLOCK | 释放 extent |
-| `mknod` | 133 | BLOCK | 设备节点 |
-| `fallocate` | 285 | BLOCK | 预分配 / 打洞 |
+| `truncate` | 76 | SHADOW | 释放 extent（0.2.0.2 改） |
+| `mknod` | 133 | BLOCK | 设备节点（权限补课批次，不在 0.2.0.2） |
+| `fallocate` | 285 | SHADOW | 预分配 / 打洞（0.2.0.2 改） |
 | `statfs` | 137 | SHADOW | 只读汇总 |
-| `fsync` | 74 | BLOCK | 真落盘，可睡眠 |
-| `msync` | 26 | BLOCK | file-backed `mmap` 回写 |
+| `fsync` | 74 | SHADOW | 真落盘，可睡眠（0.2.0.2 改） |
+| `msync` | 26 | BLOCK | file-backed `mmap` 回写（0.2.2，不在 0.2.0.2） |
 | file-backed `mmap` | 9（复用） | SHADOW | `MAP_SHARED/MAP_PRIVATE`，`MAP_ANONYMOUS` 保持不变 |
 
-> `write` 的 class 已经是 SHADOW；`fsync/msync` 会等块 I/O，必须走 BLOCK（可睡眠），
-> 不能塞进 SHADOW 的影子栈。xattr 整族不在 0.2（`-ENOSYS`）；`O_TMPFILE` 拍板不做
+> `write` 的 class 已经是 SHADOW；`fsync/msync` 会等块 I/O，**原建议**走 BLOCK（可睡眠），
+> 不塞进 SHADOW 的影子栈。xattr 整族不在 0.2（`-ENOSYS`）；`O_TMPFILE` 拍板不做
 > （`openat` 带该标志返回 `-EOPNOTSUPP`）。二者都不占编号。
+>
+> **0.2.0.2 修正（D-d，2026-12-14，覆盖上表 BLOCK 建议）**：VFS 系列统一 class 1
+> SHADOW。理由：RavenFS 的 dir/inode 元数据操作要失效对应 dcache 缓存、直接改磁盘，
+> 元数据面也可能有 IO 阻塞；`mkdir/rmdir/unlink/rename/link/symlink/readlink/truncate/
+> fallocate/fsync` 都会在 VFS 里拿 `kmutex`/`krwlock`/`i_rwsem`。class 2 BLOCK 分支
+> 跑在 `user_syscall_dispatch`（int 227 的 IF=0 临界区）里，IF=0 下睡眠违反锁纪律
+> §3.3 —— 因此不按「能否阻塞」选 BLOCK，而是统一走 priv_stack 影子上下文（IF=1）。
+> 纯内存 tmpfs 理论上够 class 0 FAST，但**不为 tmpfs 单开 class 0 直通**：同一调用在
+> RavenFS 上要落盘，为单一后端开第二条 class 路径就是额外复杂度；将来有测量数据证明
+> VFS 接线是主要瓶颈，再单独讨论降级。本版 16 个调用**全部 SHADOW**，且按 D-a
+> **权限不强制**（mode/uid/gid 只落字段、不参与判定），不产生权限契约。
+> `mknod`(133) 与 `msync`(26) 不属本版 16 个，class 建议保持不变。
 
 ### 5.3 子系统范围
 

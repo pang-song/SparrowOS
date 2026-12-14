@@ -472,3 +472,91 @@ inline constexpr uint64_t SPARROW_RAX_CHDIR =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_CHDIR);
 inline constexpr uint64_t SPARROW_RAX_GETCWD =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_GETCWD);
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 0.2.0.2 VFS syscall 号（16 个；**全部 class 1 SHADOW**）
+ *
+ * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §3/§4/§7 J1。
+ * 编号沿用 Linux x86_64；**只追加、不复用**。
+ *
+ * class 统一 1 SHADOW（决议 D-d）：RavenFS 的 dir/inode 元数据操作要失效
+ * dcache + 落盘，可能阻塞；VFS 会拿 kmutex/krwlock/i_rwsem，class 2 BLOCK
+ * 分支跑在 int 227 的 IF=0 临界区会违反锁纪律 §3.3。不为纯内存 tmpfs 单独
+ * 开 class 0 直通（除非将来测量证明是瓶颈）。
+ *
+ * **0.2.0.2 不做权限检查（allow-all，决议 D-a）**：mode/uid/gid 只落字段、
+ * 不参与任何判定；目录写权限 / sticky bit / O_CREAT 权限位判定全部不做。
+ * 本批**不产生权限契约**，权限补课批次再补。
+ *
+ * 参数一律走本项目 SysV 六寄存器 rdi/rsi/rdx/rcx/r8/r9（不是 Linux 的
+ * r10 第四参）；返回 rax = 非负 / -errno。寄存器含义见各自注释行。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+/* read/write 的偏移版（不推进 f_pos）：rdi=fd(>=3), rsi=用户 buf VA,
+ * rdx=count, rcx=off(int64, 有符号；负 → -EINVAL)。 */
+inline constexpr uint64_t SPARROW_NR_PREAD      = 17;   // class 1 SHADOW
+inline constexpr uint64_t SPARROW_NR_PWRITE     = 18;   // class 1 SHADOW
+/* fsync(fd)：rdi=fd(>=3)；tmpfs 恒 0。 */
+inline constexpr uint64_t SPARROW_NR_FSYNC      = 74;   // class 1 SHADOW
+/* truncate(path, len)：rdi=用户路径 VA, rsi=新长度。 */
+inline constexpr uint64_t SPARROW_NR_TRUNCATE   = 76;   // class 1 SHADOW
+/* ftruncate(fd, len)：rdi=fd(>=3), rsi=新长度。 */
+inline constexpr uint64_t SPARROW_NR_FTRUNCATE  = 77;   // class 1 SHADOW
+/* rename(oldpath, newpath)：rdi=老路径 VA, rsi=新路径 VA。 */
+inline constexpr uint64_t SPARROW_NR_RENAME     = 82;   // class 1 SHADOW
+/* mkdir(path, mode)：rdi=用户路径 VA, rsi=mode（不判权限）。 */
+inline constexpr uint64_t SPARROW_NR_MKDIR      = 83;   // class 1 SHADOW
+/* rmdir(path)：rdi=用户路径 VA。 */
+inline constexpr uint64_t SPARROW_NR_RMDIR      = 84;   // class 1 SHADOW
+/* link(oldpath, newpath)：rdi=老路径 VA, rsi=新路径 VA。 */
+inline constexpr uint64_t SPARROW_NR_LINK       = 86;   // class 1 SHADOW
+/* unlink(path)：rdi=用户路径 VA。 */
+inline constexpr uint64_t SPARROW_NR_UNLINK     = 87;   // class 1 SHADOW
+/* symlink(target, linkpath)：rdi=目标串 VA, rsi=链接路径 VA（顺序同 Linux）。 */
+inline constexpr uint64_t SPARROW_NR_SYMLINK    = 88;   // class 1 SHADOW
+/* readlink(path, buf, bufsiz)：rdi=路径 VA, rsi=用户 buf VA, rdx=bufsiz；
+ * 返回目标字节数（不追加 NUL）。 */
+inline constexpr uint64_t SPARROW_NR_READLINK   = 89;   // class 1 SHADOW
+/* statfs(path, buf)：rdi=用户路径 VA, rsi=用户 sparrow_statfs*。 */
+inline constexpr uint64_t SPARROW_NR_STATFS     = 137;  // class 1 SHADOW
+/* getdents64(fd, buf, count)：rdi=fd(>=3), rsi=用户 buf VA, rdx=count；
+ * 返回写入字节数。 */
+inline constexpr uint64_t SPARROW_NR_GETDENTS64 = 217;  // class 1 SHADOW
+/* fallocate(fd, mode, off, len)：rdi=fd(>=3), rsi=mode, rdx=off, rcx=len。 */
+inline constexpr uint64_t SPARROW_NR_FALLOCATE  = 285;  // class 1 SHADOW
+/* newfstatat(dirfd, path, buf, flags)：rdi=dirfd(AT_FDCWD 或有效 fd),
+ * rsi=用户路径 VA, rdx=用户 sparrow_stat*, rcx=flags（白名单见 D-f）。 */
+inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;  // class 1 SHADOW
+
+inline constexpr uint64_t SPARROW_RAX_PREAD =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_PREAD);
+inline constexpr uint64_t SPARROW_RAX_PWRITE =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_PWRITE);
+inline constexpr uint64_t SPARROW_RAX_FSYNC =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FSYNC);
+inline constexpr uint64_t SPARROW_RAX_TRUNCATE =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_TRUNCATE);
+inline constexpr uint64_t SPARROW_RAX_FTRUNCATE =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FTRUNCATE);
+inline constexpr uint64_t SPARROW_RAX_RENAME =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_RENAME);
+inline constexpr uint64_t SPARROW_RAX_MKDIR =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MKDIR);
+inline constexpr uint64_t SPARROW_RAX_RMDIR =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_RMDIR);
+inline constexpr uint64_t SPARROW_RAX_LINK =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_LINK);
+inline constexpr uint64_t SPARROW_RAX_UNLINK =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_UNLINK);
+inline constexpr uint64_t SPARROW_RAX_SYMLINK =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_SYMLINK);
+inline constexpr uint64_t SPARROW_RAX_READLINK =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_READLINK);
+inline constexpr uint64_t SPARROW_RAX_STATFS =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_STATFS);
+inline constexpr uint64_t SPARROW_RAX_GETDENTS64 =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_GETDENTS64);
+inline constexpr uint64_t SPARROW_RAX_FALLOCATE =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FALLOCATE);
+inline constexpr uint64_t SPARROW_RAX_NEWFSTATAT =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_NEWFSTATAT);

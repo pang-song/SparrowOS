@@ -301,6 +301,24 @@ static void test_syscall_encoding()
     check_u64(SPARROW_RAX_ARCH_PRCTL,
               sparrow_syscall_enc(SPARROW_SC_FAST, SPARROW_NR_ARCH_PRCTL),
               "SPARROW_RAX_ARCH_PRCTL == enc(FAST, 158)");
+
+    // 0.2.0.2：16 个 VFS 调用全部 class 1 SHADOW（D-d）；编码错一位即红。
+    check_u64(SPARROW_RAX_PREAD,      sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_PREAD),      "SPARROW_RAX_PREAD == enc(SHADOW, 17)");
+    check_u64(SPARROW_RAX_PWRITE,     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_PWRITE),     "SPARROW_RAX_PWRITE == enc(SHADOW, 18)");
+    check_u64(SPARROW_RAX_FSYNC,      sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FSYNC),      "SPARROW_RAX_FSYNC == enc(SHADOW, 74)");
+    check_u64(SPARROW_RAX_TRUNCATE,   sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_TRUNCATE),   "SPARROW_RAX_TRUNCATE == enc(SHADOW, 76)");
+    check_u64(SPARROW_RAX_FTRUNCATE,  sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FTRUNCATE),  "SPARROW_RAX_FTRUNCATE == enc(SHADOW, 77)");
+    check_u64(SPARROW_RAX_RENAME,     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_RENAME),     "SPARROW_RAX_RENAME == enc(SHADOW, 82)");
+    check_u64(SPARROW_RAX_MKDIR,      sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MKDIR),      "SPARROW_RAX_MKDIR == enc(SHADOW, 83)");
+    check_u64(SPARROW_RAX_RMDIR,      sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_RMDIR),      "SPARROW_RAX_RMDIR == enc(SHADOW, 84)");
+    check_u64(SPARROW_RAX_LINK,       sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_LINK),       "SPARROW_RAX_LINK == enc(SHADOW, 86)");
+    check_u64(SPARROW_RAX_UNLINK,     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_UNLINK),     "SPARROW_RAX_UNLINK == enc(SHADOW, 87)");
+    check_u64(SPARROW_RAX_SYMLINK,    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_SYMLINK),    "SPARROW_RAX_SYMLINK == enc(SHADOW, 88)");
+    check_u64(SPARROW_RAX_READLINK,   sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_READLINK),   "SPARROW_RAX_READLINK == enc(SHADOW, 89)");
+    check_u64(SPARROW_RAX_STATFS,     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_STATFS),     "SPARROW_RAX_STATFS == enc(SHADOW, 137)");
+    check_u64(SPARROW_RAX_GETDENTS64, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_GETDENTS64), "SPARROW_RAX_GETDENTS64 == enc(SHADOW, 217)");
+    check_u64(SPARROW_RAX_FALLOCATE,  sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FALLOCATE),  "SPARROW_RAX_FALLOCATE == enc(SHADOW, 285)");
+    check_u64(SPARROW_RAX_NEWFSTATAT, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_NEWFSTATAT), "SPARROW_RAX_NEWFSTATAT == enc(SHADOW, 262)");
     // class 只占高 2 位：nr 掩码不得吞掉更高位以下的任何位
     check_u64(SPARROW_SYSCALL_CLASS_SHIFT, 62, "SPARROW_SYSCALL_CLASS_SHIFT");
     check_u64(SPARROW_SYSCALL_NR_MASK, 0x3FFFFFFFFFFFFFFFull, "SPARROW_SYSCALL_NR_MASK");

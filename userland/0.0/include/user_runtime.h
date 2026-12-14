@@ -35,6 +35,26 @@ inline constexpr uint64_t UABI_SYS_OPENAT = SPARROW_RAX_OPENAT;
 inline constexpr uint64_t UABI_SYS_CHDIR  = SPARROW_RAX_CHDIR;
 inline constexpr uint64_t UABI_SYS_GETCWD = SPARROW_RAX_GETCWD;
 
+/* 0.2.0.2 VFS 16 个调用（全部 class 1 SHADOW；契约见
+ * Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §3/§4）。
+ * 本版一律 allow-all（D-a）：mode/uid/gid 不参与权限判定。 */
+inline constexpr uint64_t UABI_SYS_PREAD      = SPARROW_RAX_PREAD;
+inline constexpr uint64_t UABI_SYS_PWRITE     = SPARROW_RAX_PWRITE;
+inline constexpr uint64_t UABI_SYS_FSYNC      = SPARROW_RAX_FSYNC;
+inline constexpr uint64_t UABI_SYS_TRUNCATE   = SPARROW_RAX_TRUNCATE;
+inline constexpr uint64_t UABI_SYS_FTRUNCATE  = SPARROW_RAX_FTRUNCATE;
+inline constexpr uint64_t UABI_SYS_RENAME     = SPARROW_RAX_RENAME;
+inline constexpr uint64_t UABI_SYS_MKDIR      = SPARROW_RAX_MKDIR;
+inline constexpr uint64_t UABI_SYS_RMDIR      = SPARROW_RAX_RMDIR;
+inline constexpr uint64_t UABI_SYS_LINK       = SPARROW_RAX_LINK;
+inline constexpr uint64_t UABI_SYS_UNLINK     = SPARROW_RAX_UNLINK;
+inline constexpr uint64_t UABI_SYS_SYMLINK    = SPARROW_RAX_SYMLINK;
+inline constexpr uint64_t UABI_SYS_READLINK   = SPARROW_RAX_READLINK;
+inline constexpr uint64_t UABI_SYS_STATFS     = SPARROW_RAX_STATFS;
+inline constexpr uint64_t UABI_SYS_GETDENTS64 = SPARROW_RAX_GETDENTS64;
+inline constexpr uint64_t UABI_SYS_FALLOCATE  = SPARROW_RAX_FALLOCATE;
+inline constexpr uint64_t UABI_SYS_NEWFSTATAT = SPARROW_RAX_NEWFSTATAT;
+
 inline constexpr uint64_t UABI_PROT_NONE  = USER_PROT_NONE;
 inline constexpr uint64_t UABI_PROT_READ  = USER_PROT_READ;
 inline constexpr uint64_t UABI_PROT_WRITE = USER_PROT_WRITE;
@@ -105,5 +125,30 @@ long user_fstat(int fd, struct sparrow_stat* st);
  * getcwd：成功返回含结尾 NUL 的字节数（Linux 口径），失败 -errno。 */
 long user_chdir(const char* path);
 long user_getcwd(char* buf, unsigned long size);
+
+/* ── 0.2.0.2 VFS shim（全部 class 1 SHADOW；成功非负、失败 -errno）──
+ * 实现留 J2–J5；本跳只声明。签名按草案 §3：
+ *   · 返回 long 的是字节计数（pread/pwrite/readlink/getdents64）；其余
+ *     成功返回 0 的用 int。
+ *   · pread/pwrite/fallocate 的 off 是显式偏移（不推进 f_pos；pwrite
+ *     忽略 O_APPEND，D-g）；负偏移由内核判 -EINVAL。
+ *   · newfstatat 的 dirfd 为 AT_FDCWD 或有效 fd，flags 按 D-f 白名单。 */
+long user_pread(int fd, void* buf, unsigned long n, long off);
+long user_pwrite(int fd, const void* buf, unsigned long n, long off);
+int  user_fsync(int fd);
+int  user_truncate(const char* path, unsigned long len);
+int  user_ftruncate(int fd, unsigned long len);
+int  user_rename(const char* oldpath, const char* newpath);
+int  user_mkdir(const char* path, unsigned long mode);
+int  user_rmdir(const char* path);
+int  user_link(const char* oldpath, const char* newpath);
+int  user_unlink(const char* path);
+int  user_symlink(const char* target, const char* linkpath);
+long user_readlink(const char* path, char* buf, unsigned long bufsiz);
+int  user_statfs(const char* path, struct sparrow_statfs* st);
+long user_getdents64(int fd, void* buf, unsigned long count);
+int  user_fallocate(int fd, unsigned long mode, long off, unsigned long len);
+int  user_newfstatat(int dirfd, const char* path, struct sparrow_stat* st,
+                     unsigned long flags);
 
 }  /* extern "C" */
