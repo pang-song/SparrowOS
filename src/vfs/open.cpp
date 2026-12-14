@@ -660,7 +660,28 @@ int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
     return 0;
 }
 
-/* ═══════════════════════════════ truncate（按路径）═══════════════════════ */
+/* ═══════════════════════════════ truncate ═══════════════════════════════ */
+
+namespace {
+
+/* inode 级 truncate 校验 + 执行：路径版与 fd 版共享的唯一口径。
+ *   目录 → -EISDIR；非 REG 非目录 → -EINVAL；后端无 truncate → -EOPNOTSUPP。
+ * 类型/能力判定在取锁之前做；i_rwsem(write) 的锁范围与旧路径版逐字相同
+ * （整次后端调用独占）。调用者保证 ino 非空。 */
+int truncate_inode(inode_t* ino, uint64_t size)
+{
+    if (SPARROW_S_ISDIR(ino->i_mode)) return vfs_err(EISDIR_V);
+    if (!SPARROW_S_ISREG(ino->i_mode)) return vfs_err(EINVAL_V);
+
+    const inode_ops* iop = ino->i_op;
+    if (!iop || !iop->truncate) return vfs_err(EOPNOTSUPP_V);
+
+    /* 数据面锁：整次 truncate 独占（§3.9 的分层：VFS 取 i_rwsem）。 */
+    krwlock_unique_guard wg(ino->i_rwsem);
+    return iop->truncate(ino, size);
+}
+
+} // namespace
 
 /* 命名空间侧只 walk + 判类型（不改名字），数据面进 i_rwsem(write) 后调后端。
  * s_vfs_lock 不取：truncate 不改目录真相，与 open 的 O_TRUNC 分支同一口径
@@ -674,25 +695,18 @@ int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
     if (!sb) return vfs_err(ENOENT_V);
 
     path_t p{};
-    int ret = vfs_path_walk(view, base, path, 0, &p);
-    if (ret != 0) return ret;
+    const int wret = vfs_path_walk(view, base, path, 0, &p);
+    if (wret != 0) return wret;
 
     inode_t* ino = p.dentry->d_inode;
     if (ino == nullptr) { path_put(p); return vfs_err(ENOENT_V); }
-    if (SPARROW_S_ISDIR(ino->i_mode)) { path_put(p); return vfs_err(EISDIR_V); }
-    if (!SPARROW_S_ISREG(ino->i_mode)) { path_put(p); return vfs_err(EINVAL_V); }
 
-    const inode_ops* iop = ino->i_op;
-    if (!iop || !iop->truncate) { path_put(p); return vfs_err(EOPNOTSUPP_V); }
-
-    krwlock_unique_guard wg(ino->i_rwsem);
-    ret = iop->truncate(ino, size);
-
+    const int ret = truncate_inode(ino, size);
     path_put(p);
     return ret;
 }
 
-/* ═══════════════════════════════ fallocate（按路径）══════════════════════ */
+/* ═══════════════════════════════ fallocate ══════════════════════════════ */
 
 namespace {
 
@@ -707,35 +721,59 @@ bool fallocate_mode_ok(uint32_t mode)
     return mode == 0 || mode == FALLOC_FL_KEEP_SIZE;
 }
 
+/* mode / len / off 的参数校验（路径版与 fd 版共享）：
+ * 坏 mode → -EOPNOTSUPP；len == 0 → -EINVAL；off + len 溢出 → -EFBIG。 */
+int fallocate_args_check(uint32_t mode, uint64_t off, uint64_t len)
+{
+    if (!fallocate_mode_ok(mode)) return vfs_err(EOPNOTSUPP_V);
+    if (len == 0) return vfs_err(EINVAL_V);
+    if (off > ~0ull - len) return vfs_err(EFBIG_V);
+    return 0;
+}
+
+/* inode 级 fallocate 校验 + 执行：路径版与 fd 版共享的唯一口径。
+ *   目录 → -EISDIR；非 REG（CHR/BLK/…）→ -ENODEV；后端无 fallocate →
+ *   -EOPNOTSUPP；参数校验同上。i_rwsem(write) 整次后端调用独占。
+ * 调用者保证 ino 非空。 */
+int fallocate_inode(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
+{
+    const int arg = fallocate_args_check(mode, off, len);
+    if (arg != 0) return arg;
+
+    if (SPARROW_S_ISDIR(ino->i_mode)) return vfs_err(EISDIR_V);
+    if (!SPARROW_S_ISREG(ino->i_mode)) return vfs_err(ENODEV_V);
+
+    const inode_ops* iop = ino->i_op;
+    if (!iop || !iop->fallocate) return vfs_err(EOPNOTSUPP_V);
+
+    krwlock_unique_guard wg(ino->i_rwsem);
+    return iop->fallocate(ino, mode, off, len);
+}
+
 } // namespace
 
 int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
                   uint32_t mode, uint64_t off, uint64_t len)
 {
     if (!view || !path) return vfs_err(EINVAL_V);
-    if (!fallocate_mode_ok(mode)) return vfs_err(EOPNOTSUPP_V);
-    if (len == 0) return vfs_err(EINVAL_V);
-    if (off > ~0ull - len) return vfs_err(EFBIG_V);
+
+    /* 参数校验留在 walk 之前：坏 mode + 不存在路径仍先报 -EOPNOTSUPP，
+     * 与抽函数之前的错误优先级逐字一致（fallocate_inode 内只是复跑防御）。 */
+    const int arg = fallocate_args_check(mode, off, len);
+    if (arg != 0) return arg;
 
     superblock_t* sb = open_target_sb(view, base, path);
     if (!sb) return vfs_err(ENOENT_V);
 
     /* 默认 walk：跟随最终符号链接（Linux fallocate 同 truncate）。 */
     path_t p{};
-    int ret = vfs_path_walk(view, base, path, 0, &p);
-    if (ret != 0) return ret;
+    const int wret = vfs_path_walk(view, base, path, 0, &p);
+    if (wret != 0) return wret;
 
     inode_t* ino = p.dentry->d_inode;
     if (ino == nullptr) { path_put(p); return vfs_err(ENOENT_V); }
-    if (SPARROW_S_ISDIR(ino->i_mode)) { path_put(p); return vfs_err(EISDIR_V); }
-    if (!SPARROW_S_ISREG(ino->i_mode)) { path_put(p); return vfs_err(ENODEV_V); }
 
-    const inode_ops* iop = ino->i_op;
-    if (!iop || !iop->fallocate) { path_put(p); return vfs_err(EOPNOTSUPP_V); }
-
-    krwlock_unique_guard wg(ino->i_rwsem);
-    ret = iop->fallocate(ino, mode, off, len);
-
+    const int ret = fallocate_inode(ino, mode, off, len);
     path_put(p);
     return ret;
 }
