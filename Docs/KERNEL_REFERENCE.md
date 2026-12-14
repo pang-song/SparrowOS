@@ -182,7 +182,7 @@ kernel/
 | `include/firmware/` | ACPI 表解析（APIC/MCFG/XSDT）、`gSTResloveAPIs.h`、UEFI RT 服务 |
 | `include/boot/` | 启动期资产表、boot 配置、执行环境准备、shutdown |
 | `include/init/` | init.elf 专用：heap v3、phase ctx、asset registry、kernel_mmu、page_allocator_v2、occupied_property_table 等 |
-| `include/initramfs/` | `fs_format.h` initramfs 格式 |
+| `include/initramfs/` | `fs_format_v2.h` initramfs v2 格式（`header.version == 1`；旧 `fs_format.h` 已随 B6 退役） |
 | `include/panic/` | panic.elf 专用：`panic_printk.h`（vprintkv2 驱动的变参数面 + 后端 sink 分发）、`panic_backends.h`（内置后端声明，目前只有串口） |
 | `include/input/` | `keyboard.h` 输入抽象 |
 | `include/kmods/` | 模块元数据、导出符号管理 |

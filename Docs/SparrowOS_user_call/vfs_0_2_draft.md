@@ -484,30 +484,53 @@ kswapd_shrink(nr):
 
 ### 7.1 目标
 
-现状：init.elf 交付一段连续物理区间 + `file_entry` 表，内核用私有 `initramfs_lookup`。
-目标：内核把这段区间解析成 **tmpfs**，挂成 **`kshell_view` 的根 `/`**；`uexec` 把
-调用者/kshell 的 `vfs_view_t` 引用传给新进程，用户 `openat` 与 kshell 走同一个根视图。
-**运行期** `initramfs_lookup` 退役（boot/init 消费者保留，见 §7.2）。
-`tmpfs_test` 仍可另建私有 view 做隔离回归。
+现状（B6 已收口）：init.elf 交付 v2 镜像（`header.version == 1`，inode/dentry 树），
+内核在 `kernel_start` 中把它溶解为 **tmpfs** 根并挂成 **`kshell_view` 的根 `/`**；
+`uexec` 把调用者/kshell 的 `vfs_view_t` 引用传给新进程，用户 `openat` 与 kshell 走
+同一个根视图。B4 溶解后归还原始 initramfs 物理页，**运行期只有 VFS 一条查找路径**
+（boot/init raw lookup 仅保留于 §7.2 列表）。`tmpfs_test` 仍可另建私有 view 做隔离回归。
 
-### 7.2 过渡策略
+### 7.2 最终形态与保留范围（B6 收口）
 
-1. 启动时解析旧 blob → 在 tmpfs 中建 inode/dentry（内容可指向原物理页，写时复制）；
-2. 解析完成后，旧 blob 只作为只读数据源，**不再有第二条查找路径**；
-3. 明确退役点，**按世界分开**（2026-12-12 定）：
-   - **boot / init.elf 世界保留 raw lookup**：`phase_3a`（载 `/kernel.elf`）、
-     `phase_3b`（载 `/ksym_kernel.ksym`）、`phase_4_panic_prepare`（预载 `/panic.elf`）、
-     `init_boot_cfg`（读 `/boot.cfg.blob`）都在 kernel 跑起来之前取数，此时 VFS 还不存在，
-     必须继续用 `initramfs_lookup` + 物理地址；
-   - **运行期 kernel 世界必须走 VFS**：`elf_image.cpp`（uexec）、`netdev_bringup` /
-     `r8169_kshell_commands`（固件）、kshell 读脚本，一律改成 tmpfs 上的 VFS 路径；
-   - 判绿 = 运行时 grep 不到 `initramfs_lookup`，只剩 boot/init 消费者与解析器本身。
-
-> **待阶段 B 更新（VFS 0.2.1 A2 已落地）**：本节关于 `/ksym_kernel.ksym` 的旧口径
-> 已过期——`ksymbols` 资产已移除，`phase_3b` 不再解包 `/ksym_kernel.ksym`；现由
-> kernel `mem_init()` 后立即调用 `ksym_private_init()` 从原始 initramfs 复制到私有
-> `kernel_persisit` 连续区间（阶段 A 仍用 v0 `initramfs_lookup`，阶段 B 切 v2 树路径）。
-> `/ksym_kernel.ksym` 不进入 tmpfs/VFS。阶段 B 收尾（B6）时统一重写本节与 R12。
+1. **B3 起** initramfs v2 在 `kernel_start` 中溶解进 tmpfs 根；**B5 起**运行期消费者
+   全部走 VFS：
+   - uexec / `elf_image`（`/tests/*` ELF 加载；H-5 三宿主懒加载经 VFS inode）；
+   - kshell script（`/scripts/*` 经 VFS 打开/读取）；
+   - netdev / r8169 固件（`/firmware/rtl8168h-2.fw` 经 VFS 读取；profile 未打包时
+     保持 ENOENT 语义）。
+2. **boot/init 世界保留 v2 raw lookup**（`initramfs_lookup` + 物理窗口 VA），仅以下
+   四处，全部发生在 VFS 可用或溶解完成之前：
+   - `phase_3a`：`/kernel.elf`（短命借用，Phase 3a 内拷出四段 / 低半段 / 蹦床 / 字库与身份元数据）；
+   - `phase_4_panic_prepare`：`/panic.elf`（原位借读，PT_LOAD 拷入 `panic_property` 页）；
+   - `init_boot_cfg`：`/boot.cfg.blob`（Phase 2.5 解包到专属 `panic_property` 页）；
+   - `rh_config`：`/raw_hampper_reasearch.cfg`（原位借读解析成 `g_rh_cfg` POD）。
+3. **`/ksym_kernel.ksym` 不进入 VFS**：kernel `ksym_private_init()` 在 `mem_init()`
+   返回后（溶解/B4 释放之前）从原始 initramfs v2 raw lookup 取出该文件，一次性复制到
+   私有连续 `kernel_persisit` 区间；kernel `.bss` 静态私有结构记录 pbase/bytes/vbase/state，
+   失败 fail-closed（`init_fatal::halt`）。`x86_vecs_deliver_mgr` 的
+   `ksymmanager::name_at` 校验保留；kshell 符号命令查同一私有区间，不读 VFS。
+4. **`/boot.cfg.blob` 不进入 VFS**：Phase 2.5 已把 blob 解包到专属 `panic_property`
+   页，`panic_bbs_t.boot_cfg_pa / boot_cfg_size` 是唯一权威（init/kernel/panic 共用同一
+   物理基址，不另立资产双权威）。
+5. **init.elf 借用/部分复制规则**：`/kernel.elf` 只做短命借用并拷出高半四段 + 低半段/
+   蹦床 + 字库/身份元数据（不回写 `p_paddr`、不留 `kimg` 资产）；`/panic.elf` 无整文件
+   副本；`/raw_hampper_reasearch.cfg` 无副本；仅 `/boot.cfg.blob` 与 `/ksym_kernel.ksym`
+   落成各自专属持久页/区间。
+6. **B4 已归还原始 initramfs 页**：溶解成功后经 `FreePagesAllocator::free_range` 归还；
+   `initramfs movable` 资产静态条目保留但为 boot-only / dangling after B4 release，
+   运行期不得再访问。原始镜像内 `/boot.cfg.blob` 与 `/ksym_kernel.ksym` 的 VFS 路径必须
+   返回 `ENOENT`；其余路径（`/tests/*`、`/scripts/*`、`/firmware/*`、`/kernel.elf`、
+   `/panic.elf`、`/raw_hampper_reasearch.cfg` 等）溶解后可见。
+7. **运行期 grep 判绿范围**：
+   - 运行期消费者（`src/user/{elf_image,uexec}.cpp`、`src/utils/kshell_v2_script.cpp`、
+     `src/net/netdev_bringup.cpp`、`src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp`）
+     无 `initramfs_lookup` / `asset_names::initramfs` 引用；
+   - 全仓 `initramfs_lookup` 仅剩解析器本体、init boot 期四处（`phase_3a` /
+     `phase_4_panic_prepare` / `init_boot_cfg` / `rh_config`）以及 kernel 的
+     `kptrace.cpp::ksym_private_init`（B4 前一次性读取）；
+   - 旧 v0 兼容分支、`src/include/initramfs/fs_format.h`、旧
+     `build_utils/initramfs_builder` 已在 B6 删除，`initramfs_validate` 只接受
+     `version == 1`。
 
 ### 7.3 tmpfs 的 swap 语义
 
@@ -818,7 +841,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 | R9 | 32K 槽与 4K 页映射不清 | 先 4K；32K 聚合必须写清槽内页偏移 |
 | R10 | 再征服丢能力（D-5/D-6/D-16 重演） | 缺陷对照表逐条有测试，缺一条不判绿 |
 | R11 | VFS 被 tmpfs 形状绑架，RavenFS 来了只能硬塞 | 冻结 core 前用 trimmed driver 过 §4 矩阵；出现「只因为 tmpfs 方便」的字段 → 停 |
-| R12 | 把 boot/init 消费者也强行改 VFS | `initramfs_lookup` 退役只针对运行期；boot 期取 kernel.elf/panic.elf/ksym/boot.cfg 必须留 raw（**待阶段 B 更新**：ksym 已不走 `phase_3b` 资产，改由 kernel `ksym_private_init` 在 `mem_init()` 后从原始 initramfs 复制到私有区间，不进 VFS；v2 查找切换见 §7.2 注） |
+| R12 | 把 boot/init 消费者也强行改 VFS | `initramfs_lookup` 退役只针对运行期；boot 期取 `/kernel.elf`、`/panic.elf`、`/raw_hampper_reasearch.cfg`、`/boot.cfg.blob` 必须留 v2 raw lookup（§7.2）。`/ksym_kernel.ksym` 不走 VFS、也不走资产：kernel `ksym_private_init()` 在 `mem_init()` 后从原始 initramfs v2 raw lookup 复制到私有 `kernel_persisit` 区间（`.bss` 私有结构），失败 fail-closed；`/boot.cfg.blob` 同样不溶解（bbs 为唯一权威），B4 后原镜像页已归还 |
 | R13 | 原盘 swap 与文件页缓存两套换出路径不一致 | 共用同一对象页状态机与 rmap；差异只在「槽 → LBA / extent / kblk 页」的寻址层 |
 | R14 | 大范围 mmap（audit 整盘映射）触发整盘页框/页表预分配 | 文件 mmap 必须 **稀疏 VMA + 缺页按需**；`mmap` 只登记区间，不得预填帧或整段建页表；验收看「触页数 ≪ 设备页数」 |
 | R15 | kswapd 回收途中自己分配 / 递归进被回收对象 | 回收路径零分配（slot/bio buffer 预分配 pin）+ 不持页锁跨 I/O + 跳过 pin/writeback；违反即停 |

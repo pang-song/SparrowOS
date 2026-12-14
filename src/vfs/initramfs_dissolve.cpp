@@ -5,7 +5,7 @@
  *   1) 读 `initramfs movable` 资产（base_ppn + 真实 file_size），镜像 VA 用
  *      唯一一次 PHYACC_VA(base_ppn << 12) 得到（后续只在同址空间做指针
  *      算术，不再二次套 PHYACC_VA）；
- *   2) initramfs_validate() 重新全量校验，只接受 V2；失败打印
+ *   2) initramfs_validate() 重新全量校验（解析器 B6 起只接受 V2）；失败打印
  *      initramfs_last_error() 并返回 -EINVAL；
  *   3) 预算预检（建任何节点之前）：遍历树统计非跳过文件/目录数与数据页数
  *      （ceil(file_size/4096)），对照 kshell_view limits：所需 inode =
@@ -367,17 +367,16 @@ int initramfs_dissolve(vfs_view_t* view)
     const uint8_t* img =
         reinterpret_cast<const uint8_t*>(PHYACC_VA(base_pa));
 
-    /* 2) 入口重新全量校验，只接受 V2（不跳过非法结构检查） */
-    initramfs_format_t fmt = INITRAMFS_FMT_V0;
+    /* 2) 入口重新全量校验，只接受 V2（解析器 B6 起已无 v0 分支；不跳过非法结构检查） */
     initramfs_v2_view v2{};
-    if (!initramfs_validate(img, file.size, &fmt, &v2)) {
+    if (!initramfs_validate(img, file.size, &v2)) {
         init_printk("[vfs] initramfs dissolve: validate failed: %s\n",
                initramfs_last_error());
         return -static_cast<int>(EINVAL_V);
     }
-    if (fmt != INITRAMFS_FMT_V2 || v2.header == nullptr ||
-        v2.inodes == nullptr || v2.dentries == nullptr ||
-        v2.image_base != img || v2.loaded_bytes != file.size) {
+    if (v2.header == nullptr || v2.inodes == nullptr ||
+        v2.dentries == nullptr || v2.image_base != img ||
+        v2.loaded_bytes != file.size) {
         init_printk("[vfs] initramfs dissolve: validate rejected non-v2 image\n");
         return -static_cast<int>(EINVAL_V);
     }

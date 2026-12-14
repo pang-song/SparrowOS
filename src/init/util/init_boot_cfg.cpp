@@ -16,7 +16,6 @@
 #include "abi/boot_cfg_blob.h"
 #include "boot/boot_cfg_view.h"                 // knob_bool（去中心化取值助手）
 #include "boot_blob_praser.hpp"                 // prase_status / blob_praser（只读视图）
-#include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
 #include "init/kernel_mmu.h"                    // init 世界的 PHYACC_VA
 #include "init/page_allocator_v2.h"             // free_ram_explore / pages_set
@@ -42,7 +41,7 @@ const blob_praser* init_boot_cfg_view()
     return g_cfg_view;
 }
 
-uint32_t init_boot_cfg_load(const initramfs_header* ramfs_va)
+uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va)
 {
     g_init_boot_cfg_pa = 0;
     g_init_boot_cfg_size = 0;

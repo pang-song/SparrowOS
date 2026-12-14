@@ -14,7 +14,6 @@
 #include "init/util/smbios_scan.h"      // Phase 1a：SMBIOS → 平台事实资产
 #include "init/util/hpet_early.h"
 #include "init/util/init_time.h"        // init_tsc_probe（TSC invariant/标定横幅）
-#include "initramfs/fs_format.h"
 #include "init/initramfs_lookup.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（基址/初始化）
 #include "init/init_fatal.h"
@@ -291,18 +290,12 @@ static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* 
     em->ramfs_size = align_up(ramfs->file_size, 4096);
     g_initramfs_pa = em->ramfs_base;              // 供晚到的业务入口按路径取文件
 
-    // ── 镜像格式校验（Phase B1）：在任何解析/查表之前，用真实 file_size 全量校验。
-    // 产出端固定为 v2（header.version == 1）；格式不符或校验失败 fail-closed。
-    initramfs_format_t fmt = INITRAMFS_FMT_V0;
+    // ── 镜像格式校验（Phase B1/B6）：在任何解析/查表之前，用真实 file_size 全量校验。
+    // 解析器只接受 v2（header.version == 1，旧 v0 已退役）；校验失败 fail-closed。
     initramfs_v2_view view = {};
     if (!initramfs_validate(reinterpret_cast<const void*>(PHYACC_VA(em->ramfs_base)),
-                            em->ramfs_file_size, &fmt, &view)) {
+                            em->ramfs_file_size, &view)) {
         init_printk("initramfs validate failed: %s", initramfs_last_error());
-        init_fatal::halt(SRC_LOC());
-    }
-    if (fmt != INITRAMFS_FMT_V2) {
-        init_printk("initramfs format mismatch: got %d, expected v2 (header.version=1)",
-                    (int)fmt);
         init_fatal::halt(SRC_LOC());
     }
     init_printk("initramfs validated: format=v2 version=%lu image_size=%lu inodes=%lu dentries=%lu",
@@ -645,7 +638,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     // 只落地 init 消费的 init.leave_with_log*；失败保持默认，不影响启动。
     if (em.ramfs_base != 0) {
         init_boot_cfg_load(
-            (const initramfs_header*)PHYACC_VA(em.ramfs_base));
+            (const initramfs_header_v1*)PHYACC_VA(em.ramfs_base));
 
         // 行锤实验**自己的**参数文件（/raw_hampper_reasearch.cfg）：
         // 与 boot_cfg 同时机读、但语义完全不同 —— boot_cfg 是启动期契约，
@@ -653,7 +646,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
         // 不保留指向 initramfs 窗口的指针（那块内存的寿命不归我们管）。
         // 只在 boot_cfg 的总闸为 1 时才可能被真正用到，但读它本身零成本，
         // 而且"这次启动的参数是什么"越早落定越好。
-        rh_cfg_load((const initramfs_header*)PHYACC_VA(em.ramfs_base));
+        rh_cfg_load((const initramfs_header_v1*)PHYACC_VA(em.ramfs_base));
     }
 
     // ── T2：kernel_tmp_table（新根）+ P2（P1 全量深拷贝）+ P3（私有高半）──

@@ -364,14 +364,19 @@ v2 导入 tmpfs 不再需要解析路径字符串、不再猜目录、不再做�
 
 ## 12. 兼容与迁移
 
-- **旧格式 `version == 0` 不再支持**：解析器看到 `version != 1` 直接拒绝；
+- **旧格式 `version == 0` 不再支持**：解析器（`src/init/initramfs_lookup.cpp`）只接受
+  `version == 1`，v0 结构校验/查表分支已随 VFS 0.2.1 B6 删除；
+  `src/include/initramfs/fs_format.h` 已从仓库移除，`INITRAMFS_MAGIC` 并入
+  `src/include/initramfs/fs_format_v2.h`；
 - 仓库根旧 `initramfs.img` / 旧 `out` 产物不兼容，必须用新 builder 重建；
-- `build_image.sh` 固定走新 builder，无运行时双格式分支；
-- 需要同步修改：
-  - `src/include/initramfs/fs_format.h`（新结构 + `static_assert`）
-  - `build_utils/initramfs_builder/{builder.cpp,builder.hpp}`（建树、配置键）
-  - `src/init/initramfs_lookup.cpp` / `src/init/init_init.cpp`（校验与查表）
-  - 所有消费 `initramfs_header` / `file_entry` 的代码
-  - 构建配置文档按独立文档 `builder_config_v2_draft.md` 更新；
-    旧 `Docs/initramfs/initramfs_mkconfig.md` 同步；
-- 旧解析文档 `initramfs_format.md` 保留为 v0 历史说明，不描述新格式。
+- 生产端：`user_utils/initramfs_builder_v2/`（独立宿主工具，`scripts/build_image.sh`
+  在树锁内 `make -C` 构建并调用）；旧 `build_utils/initramfs_builder` 已随 B6 删除，
+  不再从根 `CMakeLists.txt` 构建；
+- 实际落地文件（B6 收口事实）：
+  - 格式头：`src/include/initramfs/fs_format_v2.h`（本契约的字节布局 + `static_assert`）
+  - 解析器：`src/init/initramfs_lookup.cpp` / `src/include/init/initramfs_lookup.h`
+  - 生产端：`user_utils/initramfs_builder_v2/`，配置契约见
+    `Docs/fs/initramfs_format/builder_config_v2_draft.md`
+  - 旧配置说明 `Docs/initramfs/initramfs_mkconfig.md` 已标为 v0 历史存档；
+- 旧解析文档 `Docs/fs/initramfs_format/initramfs_format.md` 顶部已标为 **v0 历史存档**，
+  正文保留考古但不描述新格式。

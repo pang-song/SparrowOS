@@ -1,7 +1,8 @@
 # initramfs-builder-v2
 
 新 initramfs 生产端打包工具，产出 `header.version == 1` 的镜像格式 v2。
-旧 `build_utils/initramfs_builder` 保持不动，本工具完全独立构建。
+旧 v0 builder（`build_utils/initramfs_builder`）与旧格式头
+`src/include/initramfs/fs_format.h` 已随 VFS 0.2.1 B6 退役并从仓库删除。
 
 契约文档：
 

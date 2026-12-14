@@ -116,6 +116,7 @@ clean:
 	rm -f kshell_v2_framework_test kshell_v2_framework_test.o ../utils/kshell_v2.o
 	rm -f init_printk_test init_printk_test.o init_printk_test.out.txt init_printk_ring.bin ../init/util/printk.o
 	rm -f ring_bind_test ring_bind_test.o ../init/util/ring_log.o
+	rm -f initramfs_parser_test initramfs_parser_test.o ../init/initramfs_lookup.o
 	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../init/pages_alloc.o
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
@@ -344,6 +345,24 @@ run_tmpfs_host: tmpfs_host_test
 	./tmpfs_host_test
 
 .PHONY: run_tmpfs_host
+
+# ────────────────────────────────────────────────────────────────
+# initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）
+#   被测：../init/initramfs_lookup.cpp —— 与 init.elf / kernel.elf 同一份源。
+#   纯解析器无内核依赖：合法 v2 镜像校验/查表、坏镜像逐类拒绝与错误串。
+# ────────────────────────────────────────────────────────────────
+INITRAMFS_HDRS = $(wildcard ../include/initramfs/*.h) ../include/init/initramfs_lookup.h
+../init/initramfs_lookup.o: ../init/initramfs_lookup.cpp $(INITRAMFS_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+initramfs_parser_test.o: initramfs_parser_test.cpp $(INITRAMFS_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+initramfs_parser_test: initramfs_parser_test.o ../init/initramfs_lookup.o
+	$(CXX) -o $@ $^
+
+run_initramfs_parser: initramfs_parser_test
+	./initramfs_parser_test
+
+.PHONY: run_initramfs_parser
 
 # ────────────────────────────────────────────────────────────────
 # ns_timer_test — 微观事件计时器（三端共用头 ../include/util/ns_timer.h）

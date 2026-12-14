@@ -111,12 +111,15 @@ void ksym_private_init()
     }
     const phyaddr_t ramfs_pa = ramfs.base_ppn << 12;
     const vaddr_t   ramfs_va = static_cast<vaddr_t>(PHYACC_VA(ramfs_pa));
-    const auto* hdr = reinterpret_cast<const initramfs_header*>(ramfs_va);
+    const auto* hdr = reinterpret_cast<const initramfs_header_v1*>(ramfs_va);
 
-    // ② Phase B1 起镜像为 v2（header.version == 1），initramfs_lookup 按版本
-    //    分流走 v2 inode/dentry 树路径查找；返回值与 hdr 同址空间 = 内核窗口 VA。
+    // ② 镜像为 v2（header.version == 1），initramfs_lookup 走 v2 inode/dentry
+    //    树路径查找（B6 起 v0 分支已退役）；返回值与 hdr 同址空间 = 内核窗口 VA。
     //    资产 .size 已是真实 file_size（Phase 2.5 校验用值），下方边界检查以它为
     //    上界；Phase 2.5 已在 init 世界全量校验过整图 checksum/树结构。
+    //    本函数只在 mem_init() 后、B4 initramfs_release 前调用一次，随后把
+    //    /ksym_kernel.ksym 复制进独立 kernel_persisit 私有区间；B4 释放原始镜像
+    //    后符号表服务不再依赖它，也不经过 VFS 或 ksymbols 资产。
     uint64_t file_bytes = 0;
     const uint64_t file_va =
         initramfs_lookup(hdr, "/ksym_kernel.ksym", &file_bytes);

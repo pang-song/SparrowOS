@@ -9,7 +9,7 @@
  * 溶解语义：
  *   · 读 `initramfs movable` 资产（base_ppn / 真实 file_size），经唯一一次
  *     PHYACC_VA(base_ppn << 12) 得镜像 VA；
- *   · 必须重新调用 initramfs_validate(..., &fmt, &view)，仅接受 V2；
+ *   · 必须重新调用 initramfs_validate(..., &view)，解析器只接受 V2（B6 起无 v0）；
  *   · 先做预算预检（inode 数 + 4K 数据页），不足不建任何节点；
  *   · 从 inode 0 遍历整棵树，按镜像 uid/gid/mode 在 view 的 tmpfs 根上
  *     建目录 / 普通文件并写入数据；空文件也建为空文件；

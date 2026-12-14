@@ -71,8 +71,8 @@ loc_code_t load_panic_image(mmu_partition* p4, const ctx_early_mem* em,
     if (!p4 || !em || !entry_out || !stack_top_out || !image_end_out)
         return SRC_LOC();
     *image_end_out = 0;
-    const initramfs_header* rh =
-        reinterpret_cast<const initramfs_header*>(PHYACC_VA(em->ramfs_base));
+    const initramfs_header_v1* rh =
+        reinterpret_cast<const initramfs_header_v1*>(PHYACC_VA(em->ramfs_base));
     uint64_t fsz = 0;
     const uint64_t file_va = initramfs_lookup(rh, "/panic.elf", &fsz);
     if (file_va == 0 || fsz < sizeof(Elf64_Ehdr)) {

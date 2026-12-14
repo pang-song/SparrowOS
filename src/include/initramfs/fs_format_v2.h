@@ -5,12 +5,13 @@
 // 契约来源：Docs/fs/initramfs_format/format_v2_draft.md
 // 所有多字节整数均为小端；结构体自然对齐，无 packed。
 // 本头文件只定义字节布局与常量，不做任何 I/O 或运行时分配。
-// 旧 v0 布局仍在 initramfs/fs_format.h 中保留，直到 B6 退役。
+// 旧 v0 布局（initramfs/fs_format.h）已随 B6 退役，解析器只接受 v2。
 
 #include <stdint.h>
 #include <stddef.h>
-#include "initramfs/fs_format.h"
 
+// 旧 v0 头文件的 magic 沿用过来（常量值不变，格式判定靠 version == 1）。
+constexpr uint64_t INITRAMFS_MAGIC            = 0x34a6346adb9e0fe2ULL;
 constexpr uint64_t INITRAMFS_V1_VERSION       = 1;
 constexpr uint64_t INITRAMFS_V1_HEADER_BYTES  = 128;
 constexpr uint64_t INITRAMFS_V1_INODE_BYTES   = 48;

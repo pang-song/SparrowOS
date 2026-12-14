@@ -20,11 +20,13 @@
 // 旧 128B 定长记录已随旧 ksymbols.bin 一起删除；kmods 导出符号框架若要
 // 自带记录类型，定义在自己的头里（kmods/out_symbols_mgr.h）。
 //
-// 存储所有权（VFS 0.2.1 A2）：符号表不再走 init→kernel 的 ksymbols 资产，
-// 而是由 kernel 在 mem_init() 返回后立刻调用 ksym_private_init()，从原始
-// initramfs 复制到独立的连续物理页（page_state_t::kernel_persisit），并用
-// kernel .bss 里的私有结构记录 pbase/bytes/vbase/state。所有静态表指针都
-// 指向这块私有区间（经主窗口 PHYACC_VA 访问）；失败 fail-closed。
+// 存储所有权（VFS 0.2.1 A2/B6）：符号表不走 VFS、也不走 init→kernel 的
+// ksymbols 资产。kernel 在 mem_init() 返回后立刻调用 ksym_private_init()，
+// 在 B4 释放原始 initramfs 镜像之前，用 v2 raw lookup 从原始 initramfs 取出
+// /ksym_kernel.ksym 并一次性复制到独立的连续物理页（page_state_t::kernel_persisit）；
+// kernel .bss 里的私有结构记录 pbase/bytes/vbase/state，所有静态表指针都
+// 指向这块私有区间（经主窗口 PHYACC_VA 访问）。B4 归还原始 initramfs 页后
+// 查表服务不依赖原镜像；初始化失败 fail-closed。
 
 // 一次查表命中：vaddr 是符号入口，name 在 name_blob 内以 '\0' 结尾。
 struct ksym_hit {

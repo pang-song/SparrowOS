@@ -1,12 +1,12 @@
 #include "init/initramfs_lookup.h"
 
 /**
- * initramfs parser — v0（旧线性文件表）与 v2（inode/dentry 目录树）双兼容。
+ * initramfs parser — 只支持 v2（header.version == 1，inode/dentry 目录树）。
  *
- * B0 兼容期：镜像产出仍是 v0；v2 校验/查找先落地供 B1 Phase 2.5 与 B3
- * 溶解器使用。所有解析都不分配堆、不依赖 libc，返回值与传入 hdr/img
- * 同一地址空间（指针算术）。错误原因存静态字面量，由
- * initramfs_last_error() 暴露（启动期单线程使用）。
+ * VFS 0.2.1 B6 起旧 v0 线性文件表格式与兼容分支已退役；镜像由
+ * user_utils/initramfs_builder_v2 产出。所有解析都不分配堆、不依赖 libc，
+ * 返回值与传入 hdr/img 同一地址空间（指针算术）。错误原因存静态字面量，
+ * 由 initramfs_last_error() 暴露（启动期单线程使用）。
  */
 
 namespace {
@@ -33,14 +33,6 @@ bool mul_u64(uint64_t a, uint64_t b, uint64_t* out)
         return false;
     *out = a * b;
     return true;
-}
-
-uint64_t load_le64(const uint8_t* p)
-{
-    uint64_t v = 0;
-    for (uint32_t i = 0; i < 8; i++)
-        v |= static_cast<uint64_t>(p[i]) << (8u * i);
-    return v;
 }
 
 // 名字合法性（format_v2_draft.md §7）：NUL 结尾在 name 段内，长度 1..255，
@@ -83,88 +75,6 @@ bool validate_name(const uint8_t* base, uint64_t name_off, uint64_t name_seg_end
     }
     if (out_len)
         *out_len = len;
-    return true;
-}
-
-// v0 结构校验（兼容到 B6）：保持旧镜像可通过，但把声明段边界与条目范围收紧。
-bool validate_v0(const uint8_t* base, uint64_t loaded_bytes)
-{
-    if (!base) {
-        fail("null image");
-        return false;
-    }
-    if (loaded_bytes < sizeof(initramfs_header)) {
-        fail("v0 image shorter than header");
-        return false;
-    }
-    const initramfs_header* h = reinterpret_cast<const initramfs_header*>(base);
-    if (h->magic != INITRAMFS_MAGIC) {
-        fail("bad magic");
-        return false;
-    }
-    if (h->version != 0) {
-        fail("bad v0 version");
-        return false;
-    }
-    if (h->flags != 0) {
-        fail("v0 header flags != 0");
-        return false;
-    }
-
-    if (h->metadata_seg_offset < sizeof(initramfs_header)) {
-        fail("v0 metadata segment starts inside header");
-        return false;
-    }
-    uint64_t meta_end = 0;
-    if (!add_u64(h->metadata_seg_offset, h->metadata_seg_size, &meta_end) ||
-        meta_end > loaded_bytes) {
-        fail("v0 metadata segment out of bounds");
-        return false;
-    }
-    uint64_t data_end = 0;
-    if (!add_u64(h->data_seg_offset, h->data_seg_size, &data_end) ||
-        data_end > loaded_bytes) {
-        fail("v0 data segment out of bounds");
-        return false;
-    }
-    if (h->metadata_seg_size != 0 && h->data_seg_size != 0 &&
-        h->metadata_seg_offset < data_end &&
-        h->data_seg_offset < meta_end) {
-        fail("v0 metadata and data segments overlap");
-        return false;
-    }
-
-    uint64_t entries_bytes = 0;
-    if (!mul_u64(h->file_entry_count, sizeof(file_entry), &entries_bytes) ||
-        entries_bytes > h->metadata_seg_size) {
-        fail("v0 file entry table exceeds metadata segment");
-        return false;
-    }
-
-    const uint8_t* meta_base = base + h->metadata_seg_offset;
-    const file_entry* entries = reinterpret_cast<const file_entry*>(meta_base);
-    for (uint64_t i = 0; i < h->file_entry_count; i++) {
-        const uint64_t path_off = entries[i].file_path_in_metadata_offset;
-        if (path_off >= h->metadata_seg_size) {
-            fail("v0 file path offset out of metadata segment");
-            return false;
-        }
-        const uint8_t* path = meta_base + path_off;
-        const uint64_t avail = h->metadata_seg_size - path_off;
-        uint64_t plen = 0;
-        while (plen < avail && path[plen] != '\0')
-            plen++;
-        if (plen == avail) {
-            fail("v0 file path missing NUL in metadata segment");
-            return false;
-        }
-        const uint64_t file_off = entries[i].file_in_dataseg_offset;
-        if (file_off > h->data_seg_size ||
-            entries[i].file_size > h->data_seg_size - file_off) {
-            fail("v0 file data range out of bounds");
-            return false;
-        }
-    }
     return true;
 }
 
@@ -635,62 +545,6 @@ uint64_t lookup_v2(const initramfs_header_v1* h, const char* path,
     return reinterpret_cast<uint64_t>(base + ino.data_off);
 }
 
-// v0 线性元数据查找（保持旧行为；用声明段大小收紧路径/数据边界）。
-uint64_t lookup_v0(const initramfs_header* hdr, const char* path,
-                   uint64_t* out_size)
-{
-    uint64_t entries_bytes = 0;
-    if (!mul_u64(hdr->file_entry_count, sizeof(file_entry), &entries_bytes) ||
-        entries_bytes > hdr->metadata_seg_size)
-        return 0;
-
-    const uint8_t* meta_base =
-        reinterpret_cast<const uint8_t*>(hdr) + hdr->metadata_seg_offset;
-    const uint8_t* data_base =
-        reinterpret_cast<const uint8_t*>(hdr) + hdr->data_seg_offset;
-    const file_entry* entries = reinterpret_cast<const file_entry*>(meta_base);
-
-    for (uint64_t i = 0; i < hdr->file_entry_count; i++) {
-        const uint64_t path_off = entries[i].file_path_in_metadata_offset;
-        if (path_off >= hdr->metadata_seg_size)
-            continue;
-        const char* entry_path =
-            reinterpret_cast<const char*>(meta_base + path_off);
-        const uint64_t avail = hdr->metadata_seg_size - path_off;
-
-        bool match = false;
-        for (uint64_t j = 0; ; j++) {
-            if (j >= avail) {
-                match = false;
-                break;
-            }
-            if (entry_path[j] != path[j]) {
-                match = false;
-                break;
-            }
-            if (entry_path[j] == '\0') {
-                match = true;
-                break;
-            }
-            if (path[j] == '\0') {
-                match = false;
-                break;
-            }
-        }
-
-        if (match) {
-            const uint64_t file_off = entries[i].file_in_dataseg_offset;
-            if (file_off > hdr->data_seg_size ||
-                entries[i].file_size > hdr->data_seg_size - file_off)
-                return 0;
-            if (out_size)
-                *out_size = entries[i].file_size;
-            return reinterpret_cast<uint64_t>(data_base + file_off);
-        }
-    }
-    return 0;
-}
-
 }  // namespace
 
 const char* initramfs_last_error()
@@ -699,48 +553,14 @@ const char* initramfs_last_error()
 }
 
 bool initramfs_validate(const void* img, uint64_t loaded_bytes,
-                        initramfs_format_t* out_fmt,
                         initramfs_v2_view* out_view)
 {
     g_last_error = nullptr;
-    if (!img) {
-        fail("null image");
-        return false;
-    }
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(img);
-    if (loaded_bytes < 8) {
-        fail("image shorter than header");
-        return false;
-    }
-    const uint64_t magic = load_le64(base);
-    if (magic != INITRAMFS_MAGIC) {
-        fail("bad magic");
-        return false;
-    }
-    if (loaded_bytes < 16) {
-        fail("image shorter than header");
-        return false;
-    }
-    const uint64_t ver = load_le64(base + 8);
-    if (ver == 0) {
-        if (!validate_v0(base, loaded_bytes))
-            return false;
-        if (out_fmt)
-            *out_fmt = INITRAMFS_FMT_V0;
-        return true;
-    }
-    if (ver == INITRAMFS_V1_VERSION) {
-        if (!validate_v2(base, loaded_bytes, out_view))
-            return false;
-        if (out_fmt)
-            *out_fmt = INITRAMFS_FMT_V2;
-        return true;
-    }
-    fail("unsupported version");
-    return false;
+    return validate_v2(reinterpret_cast<const uint8_t*>(img),
+                       loaded_bytes, out_view);
 }
 
-uint64_t initramfs_lookup(const initramfs_header* hdr, const char* path,
+uint64_t initramfs_lookup(const initramfs_header_v1* hdr, const char* path,
                           uint64_t* out_size)
 {
     g_last_error = nullptr;
@@ -752,19 +572,12 @@ uint64_t initramfs_lookup(const initramfs_header* hdr, const char* path,
         fail("bad magic");
         return 0;
     }
-    if (hdr->version == INITRAMFS_V1_VERSION) {
-        const uint64_t r = lookup_v2(
-            reinterpret_cast<const initramfs_header_v1*>(hdr), path, out_size);
-        if (r == 0)
-            fail("v2 lookup: not found or invalid image");
-        return r;
-    }
-    if (hdr->version != 0) {
-        fail("unsupported version");
+    if (hdr->version != INITRAMFS_V1_VERSION) {
+        fail("unsupported version (expected 1)");
         return 0;
     }
-    const uint64_t r = lookup_v0(hdr, path, out_size);
+    const uint64_t r = lookup_v2(hdr, path, out_size);
     if (r == 0)
-        fail("v0 lookup: not found");
+        fail("v2 lookup: not found or invalid image");
     return r;
 }

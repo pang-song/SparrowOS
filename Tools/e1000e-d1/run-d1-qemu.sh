@@ -32,7 +32,7 @@ KERNEL_ELF="${KERNEL_ELF:-$REPO_ROOT/build-gcc/kernel.elf}"
 KSYMS="${KSYMS:-$REPO_ROOT/build-gcc/ksym_kernel.ksym}"
 PANIC="${PANIC:-$REPO_ROOT/build-gcc/panic.elf}"
 SCRIPT="${SCRIPT:-$REPO_ROOT/scripts/kshell/e1000e_rx_d1.txt}"
-BUILDER="$REPO_ROOT/build-gcc/build_utils/initramfs_builder/initramfs-builder"
+BUILDER="$REPO_ROOT/user_utils/initramfs_builder_v2/initramfs-builder-v2"
 BLOB_BUILDER="$REPO_ROOT/build-gcc/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder"
 
 ACCEL=tcg

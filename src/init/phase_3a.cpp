@@ -200,8 +200,8 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         init_printk("Phase 3a: initramfs not present"); init_fatal::halt(SRC_LOC());
     }
     // v4：ramfs_base / kelf_buf_pbase 都是 PA，一切解引用经 init 世界窗口（PHYACC_VA）
-    const initramfs_header* rh =
-        (const initramfs_header*)(uint64_t)PHYACC_VA(em->ramfs_base);
+    const initramfs_header_v1* rh =
+        (const initramfs_header_v1*)(uint64_t)PHYACC_VA(em->ramfs_base);
     uint64_t kelf_sz = 0;
     uint64_t kelf_in_ramfs_va = initramfs_lookup(rh, "/kernel.elf", &kelf_sz);
     if (kelf_in_ramfs_va == 0 || kelf_sz == 0) {

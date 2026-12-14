@@ -26,11 +26,11 @@
 #   initramfs_patch_bootcfg.py <img> --dump        # 打印文件列表 + blob 键值
 #
 # 格式常量必须与以下三处一致：
-#   · kernel/src/include/initramfs/fs_format.h     （initramfs v0 容器，兼容保留）
-#   · kernel/src/include/initramfs/fs_format_v2.h  （initramfs v2 容器，当前产出）
+#   · kernel/src/include/initramfs/fs_format_v2.h  （initramfs v2 容器，当前产出；
+#      旧 fs_format.h / v0 已随 VFS 0.2.1 B6 退役，本脚本的 v0 分支仅用于历史镜像）
 #   · kernel/src/include/abi/boot_cfg_blob.h       （/boot.cfg.blob）
-#   按镜像 header.version 分流：0 = 旧 v0 重打包；1 = v2 仅重建 data 段并
-#   更新 inode 偏移/镜像 checksum（保留原目录树元数据与权限位）。
+#   按镜像 header.version 分流：0 = 旧 v0 重打包（历史兼容）；1 = v2 仅重建
+#   data 段并更新 inode 偏移/镜像 checksum（保留原目录树元数据与权限位）。
 # ════════════════════════════════════════════════════════════════
 import argparse
 import struct

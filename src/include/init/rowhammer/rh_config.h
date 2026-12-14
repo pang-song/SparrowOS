@@ -54,7 +54,7 @@
  */
 #include <stdint.h>
 
-struct initramfs_header;
+struct initramfs_header_v1;
 
 /** 变体标识：与 rowhammer_attack.cpp 的 hammer_variant 一一对应（255 = auto） */
 enum rh_variant_t : uint8_t {
@@ -88,12 +88,12 @@ extern rh_cfg_t g_rh_cfg;
 
 /**
  * 从 initramfs 里读 "/raw_hampper_reasearch.cfg" 并解析。
- * @param ramfs_va initramfs 头的【窗口 VA】（PHYACC_VA(em.ramfs_base)）；
- *                 仅作为 initramfs_lookup 的 magic/version 入口，不直接读 v0/v2
- *                 结构体字段（镜像格式由 lookup 按 header.version 分流）。
+ * @param ramfs_va initramfs v2 头的【窗口 VA】（PHYACC_VA(em.ramfs_base)）；
+ *                 仅作为 initramfs_lookup 的入口，不直接读结构体字段
+ *                 （v2 解析器只接受 header.version == 1）。
  * @return 实际生效的键数；0 = 文件缺失 / 为空（此时 g_rh_cfg == 全默认）
  */
-uint32_t rh_cfg_load(const initramfs_header* ramfs_va);
+uint32_t rh_cfg_load(const initramfs_header_v1* ramfs_va);
 
 /** 变体名（日志用）：0..3 给名，255 给 "auto"，越界给 "?" */
 const char* rh_variant_name(uint8_t v);

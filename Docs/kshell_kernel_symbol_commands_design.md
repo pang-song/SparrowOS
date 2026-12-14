@@ -14,6 +14,18 @@ ksymsearch <pattern> [type]	高级符号搜索	P2
 2. 安全约束
 
 所有命令均为只读操作，无副作用，不需要确认机制。
+
+### 符号表存储来源（VFS 0.2.1 A2/B4/B6 收口）
+
+- 符号表**不是** VFS 文件，也**不是** init→kernel 的 `ksymbols` 资产。
+- boot 期由 kernel `ksym_private_init()` 在 `mem_init()` 返回后、B4 释放原始
+  initramfs 镜像之前，用 v2 raw lookup 从原始 initramfs 取出 `/ksym_kernel.ksym`
+  并一次性复制到独立的连续物理区间（`page_state_t::kernel_persisit`）。
+- kernel `.bss` 里的静态私有结构（`ksym_private_file_t`：pbase/bytes/vbase/state）
+  指向该区间；所有静态表指针都指向它（经主窗口 `PHYACC_VA` 访问）。
+- B4 归还原始 initramfs 页后，符号查询不依赖原镜像；初始化失败 fail-closed。
+- `/ksym_kernel.ksym` 不进入 tmpfs/VFS（用户态打开返回 ENOENT）；kshell 符号命令
+  直接查私有 `ksymmanager`，`x86_vecs_deliver_mgr` 的 `ksymmanager::name_at` 校验保留。
 3. Phase 0 命令
 ksymstat — 符号表状态
 

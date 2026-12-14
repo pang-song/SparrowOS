@@ -59,12 +59,13 @@ KSYMS="$REPO_ROOT/build-gcc/ksym_kernel.ksym"
 PANIC="$REPO_ROOT/build-gcc/panic.elf"
 BOOTCFG_SRC="$REPO_ROOT/var/boot.cfg"
 
-# build_utils 的产物路径：优先嵌套路径（当前构建布局），再退平铺路径。
+# builder 产物路径：initramfs 打包器已迁 user_utils/initramfs_builder_v2
+#（旧 build_utils/initramfs_builder 已随 VFS 0.2.1 B6 删除）。
 BUILDER=""
 BLOB=""
 for cand in \
-  "$REPO_ROOT/build-gcc/build_utils/initramfs_builder/initramfs-builder" \
-  "$REPO_ROOT/build-gcc/build_utils/initramfs-builder"; do
+  "$REPO_ROOT/user_utils/initramfs_builder_v2/initramfs-builder-v2" \
+  "$REPO_ROOT/build-gcc/user_utils/initramfs_builder_v2/initramfs-builder-v2"; do
   [ -x "$cand" ] && BUILDER="$cand" && break
 done
 for cand in \
@@ -81,7 +82,7 @@ for f in "$OVMF" "$ESP_SRC" "$BOOTLOADER" "$KERNEL" "$INIT" "$KSYMS" "$PANIC" \
          "$BOOTCFG_SRC" "$BIN_DIR/spdbd" "$BIN_DIR/spdb-run" "$BIN_DIR/spdb-status"; do
   [ -e "$f" ] || { echo "missing: $f" >&2; missing=1; }
 done
-[ -n "$BUILDER" ] || { echo "missing: build-gcc/build_utils/.../initramfs-builder" >&2; missing=1; }
+[ -n "$BUILDER" ] || { echo "missing: user_utils/initramfs_builder_v2/initramfs-builder-v2" >&2; missing=1; }
 [ -n "$BLOB" ]    || { echo "missing: build-gcc/build_utils/.../boot_cfg_blob_builder" >&2; missing=1; }
 [ "$missing" -eq 0 ] || {
   echo "先由 SUT 队构建内核与宿主工具（本脚本不构建 kernel）" >&2

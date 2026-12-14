@@ -1,3 +1,20 @@
+> ⚠ **v0 历史存档（已退役，VFS 0.2.1 B6）**
+>
+> 本文记录的是旧 v0 initramfs（`header.version == 0`，线性 `file_entry` 表、
+> `src/include/initramfs/fs_format.h`、`build_utils/initramfs_builder`）的字节布局与
+> 解析方式。v0 解析兼容分支、旧格式头、旧 builder 均已在 B6 退役并从仓库删除，
+> 现行镜像不再接受 `version == 0`。
+>
+> **现行契约**：
+> - 镜像格式 v2：`Docs/fs/initramfs_format/format_v2_draft.md`
+>   （`header.version == 1`，inode/dentry 树，`src/include/initramfs/fs_format_v2.h`）
+> - 生产者配置：`Docs/fs/initramfs_format/builder_config_v2_draft.md`
+>   （`user_utils/initramfs_builder_v2/`）
+>
+> 下列历史正文仅供考古，不作为现行契约。
+
+---
+
 # initramfs.img 字节格式解析（代码事实）
 
 > 事实来源（2026-12-14，commit `94953a1a`）：

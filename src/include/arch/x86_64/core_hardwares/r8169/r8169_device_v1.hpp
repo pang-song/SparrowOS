@@ -32,9 +32,9 @@
  *
  * 固件处理的**两层分工**（设计方 2026-12-01 拍板）
  * ----------------------------------------------
- *   1. kshell 层：命令带一个 initramfs.img 地址参数，自己解析
- *      `initramfs_header` 并 `initramfs_lookup("/rtl_nic/rtl8168h-2.fw")`；
- *      解析失败只影响该命令，不影响驱动。
+ *   1. kshell 层：命令经 VFS 从 tmpfs 根读取 `/firmware/rtl8168h-2.fw`
+ *      （VFS 0.2.1 B5.3；不再解析 initramfs 或调用 raw lookup）；
+ *      读取失败只影响该命令，不影响驱动。
  *   2. 设备层：`online(const r8169_blob_desc* fw)` 只接受一个
  *      **已定位、只读、生命周期由调用方保证** 的字节视图。
  *      本层不认识 initramfs、资产表、文件系统，也不复制字节。
