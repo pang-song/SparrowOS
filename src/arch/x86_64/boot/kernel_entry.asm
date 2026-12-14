@@ -238,8 +238,9 @@ _kernel_Init:
     wrmsr
     APPLY_PROCESSOR_BASELINE            ; BSP 的 CR0/CR4 统一基线
     ; 注意：ap_init_patch_idt_pe 不在这里调用。它补的是低半 .ap_bootstrap_data
-    ; 的 idt_table_pe（AP real→pe 用），其内容由 mem_init::load_low_half_segments
-    ; 从 kimg 装载并映射；在 _kernel_Init 阶段低半尚未就位，写了必炸。
+    ; 的 idt_table_pe（AP real→pe 用），其内容由 init Phase 3a 拷到固定物理
+    ; 地址、mem_init::load_low_half_segments 按 kernel_low_segments 资产映射；
+    ; 在 _kernel_Init 阶段低半尚未映射，写了必炸。
     ; 该调用已移到 kernel_start() 里、APs_bringup 之前。
     mov rax, exec_env_prepare
     mov rdi, r15                    ; arg0 = 包 VA

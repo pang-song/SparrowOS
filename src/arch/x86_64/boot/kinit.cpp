@@ -297,11 +297,12 @@ extern "C" void kernel_start()
 
     // ── AP 低半 IDT 必须在 APs_bringup 之前补好 ──
     // ap_init_patch_idt_pe 写的是低半 .ap_bootstrap_data 里的 idt_table_pe
-    // （AP real→pe 切换时用），内容由 mem_init::load_low_half_segments 从
-    // kimg 装载并映射。此前它被放在 _kernel_Init 里，v3 靠 init 的恒等映射
-    // 侥幸能写；v4 的 kernel_tmp_table 低半不继承恒等映射，那里写必 #PF。
-    // 契约：init.elf 只负责 kernel.elf 的四个高半段，低半 trampoline 由
-    // kernel.elf 自己从 kimg 找到并装载（load_low_half_segments）。
+    // （AP real→pe 切换时用），内容由 init Phase 3a 拷到固定物理地址、再由
+    // mem_init::load_low_half_segments 按 kernel_low_segments 正式资产映射。
+    // 此前它被放在 _kernel_Init 里，v3 靠 init 的恒等映射侥幸能写；v4 的
+    // kernel_tmp_table 低半不继承恒等映射，那里写必 #PF。
+    // 契约：init Phase 3a 负责高半四段 + 低半段/trampoline 落位与描述资产；
+    // kernel 只做映射（load_low_half_segments），不再持有 kernel.elf 文件。
     ap_init_patch_idt_pe();
 
     // ── BSP 自己的电源类 MSR 快照（boot.cfg: cpu.msr_report.bsp）──

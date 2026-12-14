@@ -6,8 +6,8 @@
 // kernel_identity_t — 「这次跑起来的 kernel.elf 到底是哪一份」的交接体
 //
 // 定位：**盘上/资产双用**的 ABI 结构。生产者 = init.elf（Phase 3a，手里
-// 有 kimg 文件映像）；消费者 = kernel.elf（自检 + kshell）、panic.elf
-// （写进 SPARROW note，让离线工具能给 dump 认祖归宗）。
+// 有 /kernel.elf 的短命借用缓冲）；消费者 = kernel.elf（自检 + kshell）、
+// panic.elf（写进 SPARROW note，让离线工具能给 dump 认祖归宗）。
 //
 // ── 为什么必须有它 ──────────────────────────────────────────────
 // 离线工具拿到一份 8 GiB 转储，第一件事是"给它配一个 kernel.elf 才能符号化"。
@@ -16,12 +16,12 @@
 // 它位于 PT_NOTE 段，**不是 PT_LOAD**，所以 init 只搬 4 个内核段的话，
 // 那 20 字节永远不会进 DRAM，也就永远不在转储里。
 //
-// ── 为什么不能指望 kimg ────────────────────────────────────────
-// kimg（init 从 initramfs 解包出来的 kernel.elf 完整文件映像）确实含
-// build-id，但它的页状态是 `kernel_file_property` —— panic_pmem 的回收
-// 优先级表里明确列着它（只是排在最后）。"这次没被回收"是运气，不是保证；
-// 将来 fs 驱动齐全后还要"认祖归宗"（从磁盘找到原件后释放内存映像）。
-// 所以身份必须在 init 活着的时候抄一份出来，存进**不会被动**的地方。
+// ── 为什么不能指望借用缓冲/旧 kimg ──────────────────────────────
+// 历史 kimg（init 从 initramfs 解包出来的 kernel.elf 完整文件映像）页状态是
+// `kernel_file_property`，panic_pmem 回收优先级表里有它；vfs 0.2.1 A1 起
+// /kernel.elf 只做 Phase 3a 内的短命借用，函数结束前就 pages_set(free) 归还，
+// 更不可能作为持久载体。所以身份必须在 init 活着的时候抄一份出来，存进
+// **不会被动**的地方（kernel_persisit 页）。
 //
 // ── 两种指纹各管一件事（别合并成一个布尔）─────────────────────
 //   build_id   ：这份 ELF **文件**是不是同一个（链接器 sha1，20 B）

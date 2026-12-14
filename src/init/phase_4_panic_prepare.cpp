@@ -4,7 +4,8 @@
 #include "abi/panic_v2.h"
 #include "arch/x86_64/core_hardwares/primitive_gop_types.h"  // GlobalBasicGraphicInfoType（透传 payload）
 #include "arch/x86_64/core_hardwares/serial_port.h"   // g_uart_base_port（loader 包字段权威值）
-#include "init/init_asset_registry.h"         // g_asset_registry（kimg 资产）
+#include "abi/boot.h"                        // kernel_font_meta 等正式资产布局
+#include "init/init_asset_registry.h"         // g_asset_registry（kernel_* / font 元数据资产）
 #include "init/init_fatal.h"
 #include "init/initramfs_lookup.h"
 #include "init/page_allocator_v2.h"
@@ -30,12 +31,12 @@ static_assert(sizeof(panic_bbs_t) <= 0x1000, "panic_bbs_t must fit one 4K page")
 // phase_4_panic_prepare — panic.elf 世界预铺（MVP）
 // ============================================================================
 // 设计见 Docs/Panic/panic_postmortem_arch_draft.md §2 + Docs/init_init/init_v4_mmu_root_partition_draft.md §六。
-// 本文件是"刻意走弯路"的落点：蹦床不靠约定符号，而是像考古一样按 section 名
-// 从 kimg 里扫出来——名字本身就是契约，值得多写这几行。
+// 蹦床页与低半段已由 Phase 3a 在借用 kernel.elf 时按 section/PT_LOAD 契约
+// 直接落到固定物理地址（0x80000 / 0x4000..0x7fff），本文件不再持有 ELF 映像，
+// 也不再拷贝蹦床；这里只负责建立 panic 世界的页表/映射与 bbs 交接。
 //
 // 顺序（不可换）：
 //   A. MAXPHYADDR 闸门（>46 → fail-closed）
-//   B. 蹦床页：kimg 扫 ".panic_trampoline" → 拷到 0x80000（<1MB 恒等）
 //   C. panic_table（T3）+ P4：蹦床恒等页 + 物理访问窗（VA 由 dram_top 动态定）
 //   D. /panic.elf 装载（PT_LOAD → panic_property 物理页 + 映射到 64TB）
 //   E. bbs 4K 页（panic_bbs）：填静态字段（窗描述是 panic 世界唯一访问口径）
@@ -47,8 +48,6 @@ namespace {
 phyaddr_t s_bbs_pa        = 0;
 vaddr_t   s_phyacc_vbase  = 0;    // 运行期选定的物理窗 VA 基址（非恒等）
 
-const char* const TRAMPOLINE_SECTION = ".panic_trampoline";
-
 inline uint64_t max_phyaddr_bits()
 {
     uint32_t a = 0, b = 0, c = 0, d = 0;
@@ -56,65 +55,6 @@ inline uint64_t max_phyaddr_bits()
     if (a < 0x80000008u) return 36;   // 保守兜底：不支持扩展叶 → 按最窄算
     asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000008u));
     return a & 0xFFu;
-}
-
-// ── B. 从 kimg 按 section 名扫出蹦床内容 ────────────────────────────────
-loc_code_t copy_trampoline_from_kimg()
-{
-    const asset_entry_t* ka = g_asset_registry->read(asset_names::kimg);
-    if (!ka || !ka->data) {
-        init_printk("panic_prepare: kimg asset missing");
-        return SRC_LOC();
-    }
-    const movable_file_entry_t* kf =
-        reinterpret_cast<const movable_file_entry_t*>(ka->data);
-    const uint8_t* elf =
-        reinterpret_cast<const uint8_t*>(PHYACC_VA(kf->base_ppn << 12));
-
-    const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(elf);
-    if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_MAG1] != ELFMAG1 ||
-        eh->e_ident[EI_MAG2] != ELFMAG2 || eh->e_ident[EI_MAG3] != ELFMAG3) {
-        init_printk("panic_prepare: kimg bad ELF magic");
-        return SRC_LOC();
-    }
-    if (eh->e_shnum == 0 || eh->e_shstrndx == SHN_UNDEF) {
-        init_printk("panic_prepare: kimg no section headers");
-        return SRC_LOC();
-    }
-
-    const Elf64_Shdr* sh = reinterpret_cast<const Elf64_Shdr*>(elf + eh->e_shoff);
-    const char* names = reinterpret_cast<const char*>(elf + sh[eh->e_shstrndx].sh_offset);
-
-    for (Elf64_Half i = 0; i < eh->e_shnum; i++) {
-        const char* sname = names + sh[i].sh_name;
-        if (strcmp_in_kernel(sname, TRAMPOLINE_SECTION) != 0) continue;
-
-        // 契约自检：链接地址 = 约定物理页；可执行；不大于一页。
-        if (sh[i].sh_addr != PANIC_TRAMPOLINE_PA) {
-            init_printk("panic_prepare: trampoline sh_addr=0x%lx != 0x%lx",
-                        (unsigned long)sh[i].sh_addr, (unsigned long)PANIC_TRAMPOLINE_PA);
-            return SRC_LOC();
-        }
-        if ((sh[i].sh_flags & SHF_EXECINSTR) == 0) {
-            init_printk("panic_prepare: trampoline not executable");
-            return SRC_LOC();
-        }
-        if (sh[i].sh_size == 0 || sh[i].sh_size > 0x1000) {
-            init_printk("panic_prepare: trampoline size bad: 0x%lx",
-                        (unsigned long)sh[i].sh_size);
-            return SRC_LOC();
-        }
-
-        uint8_t* dst = reinterpret_cast<uint8_t*>(PHYACC_VA(PANIC_TRAMPOLINE_PA));
-        ksetmem_8(dst, 0, 0x1000);
-        memmove(dst, const_cast<uint8_t*>(elf + sh[i].sh_offset), sh[i].sh_size);
-        init_printk("panic_prepare: trampoline @0x%lx size=0x%lx (from section '%s')",
-                    (unsigned long)PANIC_TRAMPOLINE_PA, (unsigned long)sh[i].sh_size,
-                    TRAMPOLINE_SECTION);
-        return 0;
-    }
-    init_printk("panic_prepare: section '%s' not found in kimg", TRAMPOLINE_SECTION);
-    return SRC_LOC();
 }
 
 bool panic_va_ok(vaddr_t va) { return va >= PANIC_IMG_BASE; }
@@ -456,69 +396,10 @@ const GlobalBasicGraphicInfoType* find_graphics_info(const BootInfoHeader_v2* he
     return nullptr;
 }
 
-// kimg（kernel.elf 瞬态映像）内容基址。符号定位从它的 .symtab 读，
-// 只取带 st_size 的少量锚点（字库两块的长度对账），与运行期 ksymmanager
-// 的 v2 表（/ksym_kernel.ksym）互相独立。
-const uint8_t* kimg_elf_base()
-{
-    const asset_entry_t* ka = g_asset_registry->read(asset_names::kimg);
-    if (ka == nullptr || ka->data == nullptr) return nullptr;
-    const auto* kf = reinterpret_cast<const movable_file_entry_t*>(ka->data);
-    return reinterpret_cast<const uint8_t*>(PHYACC_VA(kf->base_ppn << 12));
-}
-
-struct kimg_symbol {
-    uint64_t va;
-    uint64_t size;
-};
-
-// 在 kimg 的 .symtab 里按名字取 {st_value, st_size}。未定义符号跳过。
-bool kimg_lookup_symbol(const uint8_t* elf, const Elf64_Ehdr* eh, const char* want,
-                        kimg_symbol* out)
-{
-    if (elf == nullptr || eh == nullptr || out == nullptr) return false;
-    if (eh->e_shnum == 0 || eh->e_shoff == 0) return false;
-    const auto* sh = reinterpret_cast<const Elf64_Shdr*>(elf + eh->e_shoff);
-    for (Elf64_Half i = 0; i < eh->e_shnum; ++i) {
-        if (sh[i].sh_type != SHT_SYMTAB) continue;
-        if (sh[i].sh_link >= eh->e_shnum) return false;
-        const char* strtab =
-            reinterpret_cast<const char*>(elf + sh[sh[i].sh_link].sh_offset);
-        const auto* syms =
-            reinterpret_cast<const Elf64_Sym*>(elf + sh[i].sh_offset);
-        const uint64_t n = sh[i].sh_size / sizeof(Elf64_Sym);
-        for (uint64_t k = 0; k < n; ++k) {
-            if (syms[k].st_shndx == SHN_UNDEF || syms[k].st_name == 0) continue;
-            if (strcmp_in_kernel(strtab + syms[k].st_name, want) != 0) continue;
-            out->va   = syms[k].st_value;
-            out->size = syms[k].st_size;
-            return true;
-        }
-        return false;   // 只有一个 .symtab
-    }
-    return false;
-}
-
-// kernel VA → PA：kernel 四段是【各自独立分配】的物理页（phase_3a 逐段
-// free_ram_explore），所以没有"减链接基址"这种线性关系；必须按段的映射账本
-// （资产树里的 vm_interval）换算。
-bool kernel_symbol_pa(vaddr_t va, uint64_t size, phyaddr_t* pa_out)
-{
-    static const char* const names[] = {
-        asset_names::kernel_rodata, asset_names::kernel_code,
-        asset_names::kernel_data,   asset_names::kernel_bss,
-    };
-    for (const char* name : names) {
-        const asset_entry_t* e = g_asset_registry->read(name);
-        if (e == nullptr || e->data == nullptr) continue;
-        const auto* iv = reinterpret_cast<const vm_interval*>(e->data);
-        const vaddr_t vb = iv->vbase();
-        if (va < vb || va + size > vb + iv->byte_cnt()) continue;
-        *pa_out = iv->pbase() + (va - vb);
-        return true;
-    }
-    return false;
-}
+// 字库符号定位已在 Phase 3a 的借用窗口内完成（那时 ELF .symtab 与四段映射
+// 账本都在手边），这里只消费正式资产 kernel_font_meta（见 abi/boot.h）：
+// 有效则做物理窗覆盖校验并填 bbs；无效则按 reason 打印与旧实现等价的失败日志。
+// 运行期 ksymmanager 的 v2 表（/ksym_kernel.ksym）与此独立。
 
 // 屏幕：几何进 bbs->screen，帧缓冲以 WC 映射进 panic 物理访问窗（bbs->gop 记 PA）。
 // 注意 bbs->gop 只描述**物理**帧缓冲（vpn/ppn 都是 fb>>12）；panic 侧一律
@@ -591,54 +472,48 @@ void handover_screen(mmu_partition* p4, vaddr_t vbase,
                 (unsigned long)bbs->gop.npages);
 }
 
-// 字库：kernel.elf .rodata 里的 unifont_plane0 / unifont_width，按符号定位后
-// 直接借物理页（不拷贝）。物理访问窗由 map_ram_window 整段铺好，
+// 字库：kernel.elf .rodata 里的 unifont_plane0 / unifont_width。符号定位与
+// VA→PA 换算已在 Phase 3a 借用窗口内完成，结果落在 kernel_font_meta 正式资产；
 // 这里只做**覆盖校验**，不再单独 map（单独 map 会与整段窗重叠，KMMU 直接报错）。
 void handover_font(panic_bbs_t* bbs, const phymem_segment* view, uint64_t view_count)
 {
-    const uint8_t* elf = kimg_elf_base();
-    if (elf == nullptr) {
-        init_printk("panic_font: kimg asset missing");
+    const asset_entry_t* fe = g_asset_registry ? g_asset_registry->read(asset_names::kernel_font_meta) : nullptr;
+    if (fe == nullptr || fe->data == nullptr) {
+        init_printk("panic_font: kernel_font_meta asset missing");
         return;
     }
-    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(elf);
-    if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_MAG1] != ELFMAG1 ||
-        eh->e_ident[EI_MAG2] != ELFMAG2 || eh->e_ident[EI_MAG3] != ELFMAG3) {
-        init_printk("panic_font: kimg bad ELF magic");
+    const auto* fm = reinterpret_cast<const kernel_font_meta*>(fe->data);
+    if (!fm->valid) {
+        switch (fm->reason) {
+            case KERNEL_FONT_META_SYMTAB_MISSING:
+                init_printk("panic_font: symbol not found in kernel.elf .symtab "
+                            "(stripped kernel?); screen text unavailable");
+                break;
+            case KERNEL_FONT_META_PLANE_SIZE_MISMATCH:
+                init_printk("panic_font: unifont_plane0 size 0x%lx != contract 0x%lx",
+                            (unsigned long)fm->plane_bytes,
+                            (unsigned long)UNIFONT_PLANE0_BYTES);
+                break;
+            case KERNEL_FONT_META_WIDTH_SIZE_MISMATCH:
+                init_printk("panic_font: unifont_width size 0x%lx != contract 0x%lx",
+                            (unsigned long)fm->width_bytes,
+                            (unsigned long)UNIFONT_WIDTH_BYTES);
+                break;
+            case KERNEL_FONT_META_OUTSIDE_SEGMENTS:
+                init_printk("panic_font: symbol outside kernel segments "
+                            "(see Phase 3a font log); screen text unavailable");
+                break;
+            default:
+                init_printk("panic_font: kernel_font_meta invalid (reason=%u); "
+                            "screen text unavailable", (unsigned)fm->reason);
+                break;
+        }
         return;
     }
-
-    kimg_symbol plane{};
-    kimg_symbol width{};
-    if (!kimg_lookup_symbol(elf, eh, "unifont_plane0", &plane) ||
-        !kimg_lookup_symbol(elf, eh, "unifont_width", &width)) {
-        init_printk("panic_font: symbol not found in kimg .symtab "
-                    "(stripped kernel?); screen text unavailable");
-        return;
-    }
-    // st_size == 0 说明工具链没给尺寸：退回契约常量（shell_screen.h 的布局规范）
-    const uint64_t plane_bytes = plane.size ? plane.size : UNIFONT_PLANE0_BYTES;
-    const uint64_t width_bytes = width.size ? width.size : UNIFONT_WIDTH_BYTES;
-    if (plane.size != 0 && plane.size != UNIFONT_PLANE0_BYTES) {
-        init_printk("panic_font: unifont_plane0 size 0x%lx != contract 0x%lx",
-                    (unsigned long)plane.size, (unsigned long)UNIFONT_PLANE0_BYTES);
-        return;
-    }
-    if (width.size != 0 && width.size != UNIFONT_WIDTH_BYTES) {
-        init_printk("panic_font: unifont_width size 0x%lx != contract 0x%lx",
-                    (unsigned long)width.size, (unsigned long)UNIFONT_WIDTH_BYTES);
-        return;
-    }
-
-    phyaddr_t plane_pa = 0;
-    phyaddr_t width_pa = 0;
-    if (!kernel_symbol_pa(plane.va, plane_bytes, &plane_pa) ||
-        !kernel_symbol_pa(width.va, width_bytes, &width_pa)) {
-        init_printk("panic_font: symbol outside kernel segments "
-                    "(plane va=0x%lx width va=0x%lx)",
-                    (unsigned long)plane.va, (unsigned long)width.va);
-        return;
-    }
+    const phyaddr_t plane_pa    = fm->plane_pa;
+    const uint64_t  plane_bytes = fm->plane_bytes;
+    const phyaddr_t width_pa    = fm->width_pa;
+    const uint64_t  width_bytes = fm->width_bytes;
 
     init_printk("panic_font: plane0 pa=0x%lx (0x%lx B) width pa=0x%lx (0x%lx B)",
                 (unsigned long)plane_pa, (unsigned long)plane_bytes,
@@ -779,7 +654,7 @@ void fill_mem_view_handoff(panic_bbs_t* bbs, const phymem_segment* view,
 // 解析工具"最小找到根"——内核四段落哪、per-CPU GS 复合体在哪。这两样只有
 // init 知道（资产树在 phase_3a/3b 登记），panic 世界既没有 kernel ELF 也没
 // 资产表，不能自己猜。所以 bbs 里 kimg_4_sges[4] / GS_complex_base 就是
-// 这条信息的交接点。
+// 这条信息的交接点（字段名 kimg_4_sges 是历史包袱，数据来自 kernel_* mem 资产）。
 //
 // 下标契约：kimg_4_sges[i] 的 i **就是** SPARROWOS_KSEG_*（text/data/rodata/
 // bss）。这不是新约定——note 的 kintervals 本来就是这个顺序；这里让 bbs 和
@@ -1006,8 +881,8 @@ loc_code_t phase_4_panic_prepare(mmu_root* kernel_tmp_root,
         return SRC_LOC();
     }
 
-    // ── B. 蹦床页（从 kimg 按 section 名扫）──
-    if (copy_trampoline_from_kimg() != 0) return SRC_LOC();
+    // 蹦床页已由 Phase 3a 在借用 kernel.elf 时拷到 PANIC_TRAMPOLINE_PA 并校验
+    // 契约；这里从 C 开始建 panic 世界页表/映射。
 
     // ── C. panic_table（T3）+ P4：蹦床恒等页 + 物理访问窗 + 64TB 映像槽 [128] ──
     loc_code_t rc = 0;

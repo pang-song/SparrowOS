@@ -9,11 +9,11 @@
 #include "memory/main_phyaddr_access_window.h"
 #include "boot/asset_view.h"
 #include "abi/asset_names.h"
+#include "abi/boot.h"          // kernel_low_segments（低半段正式描述）
 #include "boot/panic_v2.h"     // g_kernel_space_root_pa（panic 跳蹦床前的 CR3 不变量）
 #include "arch/x86_64/mem_init.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "log/init_printk.h"   // 启动期日志（kout 接替者）
-#include "elf.h"
 #include "panic.h"
 uint64_t VM_intervals_count;
 phymem_segment *phymem_segments;
@@ -197,22 +197,15 @@ static KURD_t remap_hdstacks(const vm_interval& hd)
 }
 
 // ================================================================
-// load_low_half_segments — 低半区（非内核地址）段实际加载 + 映射
+// load_low_half_segments — 低半区（非内核地址）段映射
 //
-// 背景：phase_3a 只加载了 kernel.elf 的高半区四段（.text/.data/.rodata/.bss），
-//       ap_bootstrap_*（kld.ld init 区，0x4000 起）低地址段只存在于 kimg 文件
-//       缓冲里，从未落到其链接物理地址。AP 经 INIT-SIPI-SIPI 在物理 0x4000 处
-//       实模式启动（SIPI vector = AP_realmode_start/4096），若内容不在位，
-//       0x4000 处执行的是残留垃圾。故必须先把文件内容复制到对应物理内存。
+// 背景：Phase 3a 已在借用 kernel.elf 的窗口内把低半 PT_LOAD（ap_bootstrap_*
+//       0x4000..0x7fff 与 panic_trampoline 0x80000）直接拷到固定物理地址，
+//       并把描述交给正式资产 kernel_low_segments（abi/boot.h）。kernel 侧不再
+//       读 ELF 文件、也不再拷贝任何字节；本函数只按描述逐条映射进新 PML4
+//       （低半区恒等，va==pa 由 Phase 3a 校验）。
 //
-// 步骤（逐 PT_LOAD）：
-//   1. 读 kimg 资产（movable_file_entry_t = kernel.elf 文件镜像），经主窗口重链
-//   2. 遍历全部 PT_LOAD，跳过已由 phase_3a 加载的内核地址段
-//   3. 低半段：把 [p_offset, p_offset+p_filesz) 从文件复制到物理 p_paddr；
-//      p_memsz 超出 p_filesz 的部分清零（.bss 语义）
-//   4. enable_low_half_vm_interval 映射进新 PML4（va==pa，低半区恒等）
-//
-// 写物理内存一律经主窗口 PHYACC_VA（此时新页表已含 phyaddr_window 映射）。
+// 失败语义：fail-closed（缺资产 / 描述非法 / 映射失败均返回 KURD error）。
 // 约束：必须在 CR3 切到新 PML4、主窗口可用之后调用（本函数在 mem_init 末段调用）。
 // ================================================================
 static KURD_t load_low_half_segments()
@@ -225,61 +218,54 @@ static KURD_t load_low_half_segments()
         return f;
     };
 
-    const asset_view_entry* kimg = asset_find(asset_names::kimg);
-    if (!kimg) return placeholder_fail();
-    const movable_file_entry_t* kimg_file = (const movable_file_entry_t*)kimg->data;
-
-    uint8_t* elf_b = (uint8_t*)PHYACC_VA(kimg_file->base_ppn << 12);
-    Elf64_Ehdr* eh = (Elf64_Ehdr*)elf_b;
-    if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_MAG1] != ELFMAG1 ||
-        eh->e_ident[EI_MAG2] != ELFMAG2 || eh->e_ident[EI_MAG3] != ELFMAG3) {
-        init_printk("[mem_init] kimg bad ELF magic");
+    const asset_view_entry* e = asset_find(asset_names::kernel_low_segments);
+    if (!e || !e->data) {
+        init_printk("[mem_init] kernel_low_segments asset missing");
         return placeholder_fail();
     }
-    uint8_t* ptbl = elf_b + eh->e_phoff;
-    init_printk("[mem_init] loading non-kernel (low-half) segments...");
+    if (e->kind != ASSET_KIND_PHYMEM_BLOB ||
+        e->desc_size != sizeof(kernel_low_segments)) {
+        init_printk("[mem_init] kernel_low_segments bad kind/size "
+                    "(kind=%u desc=%u want=%u)",
+                    (unsigned)e->kind, (unsigned)e->desc_size,
+                    (unsigned)sizeof(kernel_low_segments));
+        return placeholder_fail();
+    }
+    const auto* ls = reinterpret_cast<const kernel_low_segments*>(e->data);
+    if (ls->count == 0 || ls->count > KERNEL_LOW_MAX_SEGS) {
+        init_printk("[mem_init] kernel_low_segments bad count=%u", (unsigned)ls->count);
+        return placeholder_fail();
+    }
 
-    for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
-        Elf64_Phdr* ph = (Elf64_Phdr*)(ptbl + i * eh->e_phentsize);
-        if (ph->p_type != PT_LOAD) continue;
-        if (ph->p_memsz == 0) continue;
-
-        vaddr_t   va = ph->p_vaddr;
-        phyaddr_t pa = ph->p_paddr;
-        uint64_t  sz = align_up(ph->p_memsz, 4096);
-
-        // 跳过已由 phase_3a 加载的内核地址段
-        vm_interval seg = {.vpn = va >> 12, .ppn = pa >> 12,
-                           .npages = sz >> 12, .access = {}};
-        if (seg.is_kernel_address()) continue;
-
-        // 越界防护：文件内容必须落在 kimg 文件缓冲内
-        if (ph->p_offset + ph->p_filesz > kimg_file->size) {
-            init_printk("[mem_init] non-kernel seg[%u] beyond kimg file", (unsigned)i);
+    init_printk("[mem_init] mapping non-kernel (low-half) segments: count=%u",
+                (unsigned)ls->count);
+    for (uint32_t i = 0; i < ls->count; ++i) {
+        const kernel_low_segment_desc& d = ls->segs[i];
+        if (d.npages == 0 || (d.vaddr & 0xFFF) != 0 || (d.paddr & 0xFFF) != 0) {
+            init_printk("[mem_init] low seg[%u] bad desc v=0x%lx p=0x%lx npg=%lu",
+                        (unsigned)i, (unsigned long)d.vaddr,
+                        (unsigned long)d.paddr, (unsigned long)d.npages);
             return placeholder_fail();
         }
-
-        // ---- 实际加载：文件内容 → 链接物理地址（经主窗口） ----
-        if (ph->p_filesz > 0) {
-            memmove((void*)PHYACC_VA(pa), elf_b + ph->p_offset, ph->p_filesz);
-        }
-        if (ph->p_memsz > ph->p_filesz) {
-            ksetmem_8((void*)PHYACC_VA(pa + ph->p_filesz), 0, ph->p_memsz - ph->p_filesz);
-        }
-
-        // ---- 映射进新 PML4（低半区恒等） ----
-        pgaccess acc = {1, (uint8_t)((ph->p_flags & PF_W) ? 1 : 0), 1,
-                        (uint8_t)((ph->p_flags & PF_X) ? 1 : 0), 0, WB};
-        vm_interval seg_map = {.vpn = va >> 12, .ppn = pa >> 12,
-                               .npages = sz >> 12, .access = acc};
+        pgaccess acc = {
+            .is_kernel = 1,
+            .is_writeable = (uint8_t)((d.flags & KERNEL_LOW_SEG_FLAG_W) ? 1 : 0),
+            .is_readable = (uint8_t)((d.flags & KERNEL_LOW_SEG_FLAG_R) ? 1 : 0),
+            .is_executable = (uint8_t)((d.flags & KERNEL_LOW_SEG_FLAG_X) ? 1 : 0),
+            .is_global = 0,
+            .cache_strategy = WB,
+        };
+        vm_interval seg_map = {.vpn = d.vaddr >> 12, .ppn = d.paddr >> 12,
+                               .npages = d.npages, .access = acc};
         KURD_t mk = gKernelSpace->enable_low_half_vm_interval(seg_map);
         if (error_kurd(mk)) {
-            init_printk("[mem_init] non-kernel seg[%u] map fail", (unsigned)i);
+            init_printk("[mem_init] low seg[%u] map fail v=0x%lx p=0x%lx",
+                        (unsigned)i, (unsigned long)d.vaddr, (unsigned long)d.paddr);
             return mk;
         }
-        init_printk("[mem_init] low-half seg[%u] v=0x%lx p=0x%lx filesz=0x%lx sz=0x%lx",
-                    (unsigned)i, (unsigned long)va, (unsigned long)pa,
-                    (unsigned long)ph->p_filesz, (unsigned long)sz);
+        init_printk("[mem_init] low-half seg[%u] v=0x%lx p=0x%lx npg=%lu flags=0x%x",
+                    (unsigned)i, (unsigned long)d.vaddr, (unsigned long)d.paddr,
+                    (unsigned long)d.npages, (unsigned)d.flags);
     }
     return KURD_t();
 }

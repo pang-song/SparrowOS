@@ -51,10 +51,11 @@ SECTIONS {
         ap_bootstrap_end = .;
     } > init : ap_bootstrap_stack
     /* panic 蹦床：VA == PA == 0x80000（低半恒等）。
-       装载者：init 的 panic_prepare 从 kimg 按 section 名扫出内容并拷贝；
-       kernel 侧 mem_init::load_low_half_segments 会按 PT_LOAD 再幂等拷一次
-       并映射进 kernel_table。不要把它当普通低半段理解——E4 在 mem_init 之前
-       就要用它，所以 init 必须先铺好。 */
+       装载者：init Phase 3a 在借用 kernel.elf 时校验 section 契约并把内容
+       落到此处（与 ap_bootstrap_* 一起产出 kernel_low_segments 资产）；
+       kernel 侧 mem_init::load_low_half_segments 只按该正式资产映射进
+       kernel_table，不再读 ELF/拷贝。E4 在 mem_init 之前就要用它，所以
+       init Phase 3a/4 必须先铺好。 */
     .panic_trampoline : {
         panic_trampoline_begin = .;
         *(.panic_trampoline)

@@ -8,7 +8,7 @@ vm_interval running_rodata;
 vm_interval running_data;
 vm_interval running_bss;
 
-// kernel 自身身份：init 在 Phase 3a 从 kimg（kernel.elf 完整文件映像）里抄出
+// kernel 自身身份：init 在 Phase 3a 从借用的 kernel.elf 文件映像里抄出
 // NT_GNU_BUILD_ID + 四段源字节 FNV-1a，经资产树交接；这里拷进 .bss 长期持有。
 //
 // 为什么必须拷一份而不是长期持有资产视图里的指针：

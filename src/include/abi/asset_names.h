@@ -16,17 +16,24 @@
 
 namespace asset_names {
 
-    // ── phase_3a：kernel.elf 四段 + kimg + kernel 身份 ──
+    // ── phase_3a：kernel.elf 四段 + 低半段描述 + 字库元数据 + kernel 身份 ──
     inline constexpr const char* kernel_code   = "kernel_code mem";
     inline constexpr const char* kernel_data   = "kernel_data mem";
     inline constexpr const char* kernel_rodata = "kernel_rodata mem";
     inline constexpr const char* kernel_bss    = "kernel_bss mem";
-    inline constexpr const char* kimg          = "kimg movable";
+    // kernel_low_segments（blob 0x108）：低半 PT_LOAD（ap_bootstrap_* +
+    //   panic_trampoline）的 vaddr/paddr/npages/flags 描述。Phase 3a 已把内容
+    //   拷到固定物理地址；kernel mem_init 只据此映射。布局见 abi/boot.h。
+    inline constexpr const char* kernel_low_segments = "kernel_low_segments blob 0x108";
+    // kernel_font_meta（blob 0x28）：unifont_plane0 / unifont_width 的物理地址、
+    //   字节数与有效性。Phase 3a 在归还借用 ELF 缓冲前提取；Phase 4 只做覆盖
+    //   校验并填 bbs。布局见 abi/boot.h。
+    inline constexpr const char* kernel_font_meta = "kernel_font_meta blob 0x28";
     // kernel_build_id_struct（blob）：kernel.elf 的身份指纹 = NT_GNU_BUILD_ID
     //   + 四段源字节 FNV-1a + 文件长度。布局见 abi/kernel_identity.h。
     //   为什么必须由 init 交接而不是事后回读：build-id 在 PT_NOTE 段，不是
-    //   PT_LOAD，init 只搬四段的话它永远进不了 DRAM；kimg 里虽然有，但那是
-    //   kernel_file_property，panic 侧的页框回收名单里有它。
+    //   PT_LOAD，init 只搬四段的话它永远进不了 DRAM；Phase 3a 的借用缓冲在
+    //   函数结束前就归还（不可跨世界留下）。
     //   ⚠ 名字里写死的 0x70 必须与 kernel_identity.h 的 static_assert 一致。
     inline constexpr const char* kernel_build_id_struct = "kernel_build_id_struct blob 0x70";
     // boot_salt（blob）：这次启动的冻结盐（Crockford Base32 × 20）。
@@ -102,7 +109,8 @@ namespace asset_names {
 
     // ── 全名总表（mem_init 全局遍历用；注册序 = 数组序）──
     inline constexpr const char* all[] = {
-        kernel_code, kernel_data, kernel_rodata, kernel_bss, kimg,
+        kernel_code, kernel_data, kernel_rodata, kernel_bss,
+        kernel_low_segments, kernel_font_meta,
         kernel_build_id_struct,
         boot_salt,
         pages_arr, ring_log, ksymbols, initramfs,

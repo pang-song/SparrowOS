@@ -47,6 +47,64 @@ struct movable_file_entry_t{
     uint64_t base_ppn;//基址物理页框号，默认页4k,并且是偏移量为0的地方开始就是文件内容
     uint64_t size;//文件真正的大小，向上取整到4k就是实际占用的页框数目
 };
+
+// ════════════════════════════════════════════════════════════════
+// kernel_low_segments — Phase 3a 低半段装载结果的正式交接描述
+//   asset name: "kernel_low_segments blob 0x108"
+// 生产方：init Phase 3a（从借用 kernel.elf 的 PT_LOAD 直接拷到固定物理地址：
+//   0x4000..0x7fff 的四个 .ap_bootstrap_* 段 + 0x80000 的 .panic_trampoline）。
+// 消费方：kernel mem_init::load_low_half_segments —— 只按本描述逐条映射，
+//   不再读 ELF 文件，也不做任何拷贝。
+// flags 数值与 ELF PF_X/PF_W/PF_R 一致，映射到 pgaccess 时逐位解出。
+// ════════════════════════════════════════════════════════════════
+constexpr uint32_t KERNEL_LOW_SEG_FLAG_X = 1u << 0;   // == PF_X
+constexpr uint32_t KERNEL_LOW_SEG_FLAG_W = 1u << 1;   // == PF_W
+constexpr uint32_t KERNEL_LOW_SEG_FLAG_R = 1u << 2;   // == PF_R
+constexpr uint32_t KERNEL_LOW_MAX_SEGS   = 8;
+
+struct kernel_low_segment_desc {
+    uint64_t vaddr;
+    uint64_t paddr;
+    uint64_t npages;
+    uint32_t flags;
+    uint32_t reserved;
+};
+struct kernel_low_segments {
+    uint32_t count;
+    uint32_t reserved;
+    kernel_low_segment_desc segs[KERNEL_LOW_MAX_SEGS];
+};
+static_assert(sizeof(kernel_low_segment_desc) == 32,
+              "kernel_low_segment_desc 必须 32B");
+static_assert(sizeof(kernel_low_segments) == 0x108,
+              "kernel_low_segments 必须 0x108B（asset name 里写死了 blob 0x108）");
+
+// ════════════════════════════════════════════════════════════════
+// kernel_font_meta — Phase 3a 从借用 kernel.elf 的 .symtab 提取的字库元数据
+//   asset name: "kernel_font_meta blob 0x28"
+// 为什么 PA 在 Phase 3a 就算好：借用缓冲在 Phase 3a 结束前归还，Phase 4 手里
+// 没有 ELF 文件了；当时四段高半段的映射账本就在手边，PA 换算一次定死。
+// valid=0 表示提取失败（不 halt：屏幕文字不可用，串口/panic 本体照旧），
+// reason 让 Phase 4 打印与旧 handover_font 等价的失败日志。
+// ════════════════════════════════════════════════════════════════
+enum kernel_font_meta_reason : uint32_t {
+    KERNEL_FONT_META_OK                  = 0,
+    KERNEL_FONT_META_SYMTAB_MISSING      = 1,  // 无 .symtab / 符号缺失（stripped kernel）
+    KERNEL_FONT_META_PLANE_SIZE_MISMATCH = 2,  // unifont_plane0 st_size != 契约
+    KERNEL_FONT_META_WIDTH_SIZE_MISMATCH = 3,  // unifont_width st_size != 契约
+    KERNEL_FONT_META_OUTSIDE_SEGMENTS    = 4,  // 符号 VA 不在已加载四段内
+};
+
+struct kernel_font_meta {
+    uint64_t plane_pa;
+    uint64_t plane_bytes;
+    uint64_t width_pa;
+    uint64_t width_bytes;
+    uint32_t valid;     // 1 = 字段可用；0 = reason 说明失败原因
+    uint32_t reason;    // kernel_font_meta_reason
+};
+static_assert(sizeof(kernel_font_meta) == 0x28,
+              "kernel_font_meta 必须 0x28B（asset name 里写死了 blob 0x28）");
 struct init_to_kernel_header {//这个信息包的头也应该是使用available_meminterval_probe分配的
     uint64_t magic;
     uint64_t self_pages_count;

@@ -9,9 +9,10 @@
 // panic_prepare — init.elf 的 panic 世界预铺（MVP）
 //
 // 职责（全部在 E2 换表之前完成）：
-//   1. 从 kimg 按 **section 名** 扫出 ".panic_trampoline"，拷到约定物理页
-//      PANIC_TRAMPOLINE_PA（<1MB，恒等）；并在 kernel_tmp_table 里落一条
-//      va==pa 的 RX 4K 映射（E4：lidt 之后、mem_init 之前 panic 也要跳得动）。
+//   1. 蹦床页 PANIC_TRAMPOLINE_PA（<1MB，恒等）已由 Phase 3a 在借用
+//      kernel.elf 时按 section 契约拷好；本阶段只负责在 panic_table（P4）和
+//      kernel_tmp_table 里落 va==pa 的 RX 4K 映射（E4：lidt 之后、mem_init
+//      之前 panic 也要跳得动）。
 //   2. 从 initramfs 的 /panic.elf 装载映像 → 物理页（panic_property）+
 //      建 panic_table（T3）+ P4（蹦床恒等页 + 物理访问窗 + 64TB 映像段）。
 //   3. 分配 bbs 4K 页（panic_bbs），填静态字段（magic/version/窗口/COM1/root/entry…）。

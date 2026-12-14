@@ -84,10 +84,12 @@
  *  · E2 换表后 init 立即 DFS 旧根、释放 P1 的全部页表页（P2 是全量深拷贝，
  *    init 的能力不因此丢失）；E3 的 kernel BFS 只负责 kernel_tmp 的 P2/P3。
  *  · kernel 低半（0x4000..0x7FFF 的 ap_bootstrap/realmode/IDT 表）不在本契约里：
- *    init 只加载 kernel 的 4 个高半段；低半 trampoline 由 kernel.elf 自己从 kimg
- *    找到并装载（mem_init::load_low_half_segments）。因此 kernel 里任何“补低半
- *    IDT”的动作（ap_init_patch_idt_pe）必须放在那之后、APs_bringup 之前，
- *    不能放在 _kernel_Init——那时低半还没装配，写了必 #PF。
+ *    init Phase 3a 在借用 kernel.elf 时把低半 PT_LOAD 与 trampoline 直接拷到固定
+ *    物理地址并产出 kernel_low_segments 正式资产；kernel.elf 的
+ *    mem_init::load_low_half_segments 只按该资产映射（不再读 ELF/kimg）。
+ *    因此 kernel 里任何“补低半 IDT”的动作（ap_init_patch_idt_pe）必须放在
+ *    mem_init 之后、APs_bringup 之前，不能放在 _kernel_Init——那时低半还没
+ *    映射，写了必 #PF。
  * ────────────────────────────────────────────────────────────────────────────
  */
 

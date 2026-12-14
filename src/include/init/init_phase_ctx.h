@@ -19,11 +19,13 @@ struct ctx_early_mem {
 };
 
 // ctx_kernel_loaded 已废弃（退居幕后）——Phase 3a 改为纯产出方：
-//   产物（四段 / kimg）全部进资产容器（g_asset_registry，隐式状态），
-//   函数只返回 loc_code_t；下游调用点从容器按 arg0 取资产。
+//   产物（四段 / 低半段描述 / 字库元数据 / 身份）全部进资产容器
+//   （g_asset_registry，隐式状态），函数只返回 loc_code_t；下游调用点从容器
+//   按 arg0 取资产。/kernel.elf 本身只是 Phase 3a 的短命借用缓冲，结束前归还。
 //   原 kl 字段去向：
 //     页表台账   → init_main 直接持有 mmu_root / mmu_partition 三件套
-//     kimg_pbase / kimg_file_size / kIMG_self_window → "kimg"（movable_file_entry_t）
+//     kimg_pbase / kimg_file_size / kIMG_self_window → 已删除（不再有 kimg 资产；
+//       低半段走 kernel_low_segments blob，字库走 kernel_font_meta blob）
 //     entry_vaddr   → phase_3a out-param 直出（init 内部 phase_4.5 消费）
 
 
