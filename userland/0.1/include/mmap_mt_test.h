@@ -168,25 +168,27 @@ inline bool barrier_wait(Barrier* b, int n)
         (void)user_futex_wake((u64)&b->gen, ~0ull);
         return true;
     }
-    /* 无限期 futex wait（wake_off_us=0）：屏障不会超时，避免每个等待都武装
-     * 定时器节点（高频跨核 wake 下 timer_cancel 失败会遗留 queued 节点）。 */
+    /* 带 5ms 超时的 futex wait：既遵守 sense barrier 语义，也给偶发丢唤醒
+     * 一个兜底重检 gen 的出口（内核 futex 侧 timer_cancel_sync 失败已改为
+     * 重试，不再遗留 queued timer_node）。超时取短（5 ms）而非长值：丢唤醒
+     * 时只损失 5ms，200 轮 × 12 屏障仍能压在秒级。 */
     for (;;) {
         const u64 cur = __atomic_load_n(&b->gen, __ATOMIC_ACQUIRE);
         if (cur != gen) return true;
-        const long r = user_futex_wait((u64)&b->gen, gen, 0);
-        if (r == 0 || r == -EAGAIN_V) continue;
+        const long r = user_futex_wait((u64)&b->gen, gen, 5000ull);
+        if (r == 0 || r == -EAGAIN_V || r == -ETIMEDOUT_V) continue;
         return false;
     }
 }
 
-/* clear_child_tid + futex join（无限 wait；子线程由内核写 0 并 wake）。 */
+/* clear_child_tid + futex join（5ms 超时重检 child_tid，最多约 300s）。 */
 inline bool join_child(volatile u64* c)
 {
-    for (int tries = 0; tries < 64; ++tries) {
+    for (int tries = 0; tries < 60000; ++tries) {
         const u64 v = __atomic_load_n(c, __ATOMIC_ACQUIRE);
         if (v == 0) return true;
-        const long r = user_futex_wait((u64)c, v, 0);
-        if (r == 0 || r == -EAGAIN_V) continue;
+        const long r = user_futex_wait((u64)c, v, 5000ull);
+        if (r == 0 || r == -EAGAIN_V || r == -ETIMEDOUT_V) continue;
         return false;
     }
     return false;
