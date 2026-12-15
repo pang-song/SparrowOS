@@ -951,21 +951,15 @@ KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
         return fail;
     }
 
-    uint64_t cr3_raw = 0;
-    asm volatile("mov %%cr3, %0" : "=r"(cr3_raw));
-    const bool is_current = (align_down(cr3_raw, _4KB_SIZE) == pml4_phybase);
-
-    if (is_current) {
+    /* 两阶段：持 AS 写锁递增 epoch + 快照持有位图；出锁后再做本地刷新与
+     * 定向远端 IPI/等 ACK（持 AS 叶锁发阻塞 IPI 会违反锁纪律/v4 R3）。 */
+    uint64_t target_mask[TLB_CPU_MASK_WORDS];
+    uint64_t epoch = 0;
+    {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
-        for (uint64_t i = 0; i < npages; ++i) {
-            const vaddr_t va = (vpn + i) << 12;
-            asm volatile("invlpg (%0)" : : "r"(va) : "memory");
-        }
-    } else {
-        /* 非当前 AS：不能用 invlpg（只作用于当前 CR3）；统一走
-         * flush_other_context_tlb（有 INVPCID 用 type 3，无则 CR4.PGE 刷新）。 */
-        flush_other_context_tlb();
+        epoch = tlb_invalidate_prepare(target_mask);
     }
+    tlb_invalidate_execute(vpn, npages, epoch, target_mask);
     return success;
 }
 
@@ -1020,9 +1014,8 @@ KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
     const cache_table_idx_struct_t cache =
         cache_strategy_to_idx(access.cache_strategy);
 
-    uint64_t cr3_raw = 0;
-    asm volatile("mov %%cr3, %0" : "=r"(cr3_raw));
-    const bool is_current = (align_down(cr3_raw, _4KB_SIZE) == pml4_phybase);
+    uint64_t target_mask[TLB_CPU_MASK_WORDS];
+    uint64_t epoch = 0;
 
     {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
@@ -1071,19 +1064,13 @@ KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
             np.pte.PCD          = cache.PCD;
             np.pte.PAT          = cache.PAT;
             PHYACC_WRITEU64(pte_addr, np.raw);
-
-            if (is_current) {
-                const vaddr_t va = cur_vpn << 12;
-                asm volatile("invlpg (%0)" : : "r"(va) : "memory");
-            }
         }
+        /* 权限 PTE 全部写完（仍持写锁）后发布 epoch + 快照目标核。 */
+        epoch = tlb_invalidate_prepare(target_mask);
     }
 
-    if (!is_current) {
-        /* 非当前 AS：同 invalidate_low_half_range，经 capability 门选
-         * INVPCID type 3 或 CR4.PGE 全刷。 */
-        flush_other_context_tlb();
-    }
+    /* 出 AS 锁：本地精确刷新 + 定向远端 shootdown，等全部 ACK 才返回。 */
+    tlb_invalidate_execute(vpn, npages, epoch, target_mask);
     return success;
 
 huge_page_unsupported:

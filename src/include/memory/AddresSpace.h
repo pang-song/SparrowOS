@@ -237,6 +237,14 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      * （process_release_resources）在确认 refcount==0 后做——先退出的线程绝
      * 不能把别的核还在跑的 AS 析构掉。gKernelSpace 从不 add/put，恒 0。 */
     uint32_t refcount = 0;
+    static constexpr uint32_t TLB_CPU_MASK_WORDS =
+        (MAX_PROCESSORS_COUNT + 63) / 64;
+    /* 失效两阶段（调用方持 AddressSpace::lock 写锁时调 prepare，随后
+     * 出锁再调 execute；execute 内才做本地刷新 + returnable IPI/Wait ACK，
+     * 绝不持 AS 锁发阻塞 IPI）。 */
+    uint64_t tlb_invalidate_prepare(uint64_t* target_mask_out);
+    void tlb_invalidate_execute(uint64_t vpn, uint64_t npages, uint64_t epoch,
+                                const uint64_t* target_mask);
     KURD_t   default_kurd();
     KURD_t   default_success();
     KURD_t   default_fail();
@@ -248,15 +256,16 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     KURD_t disable_low_half_vm_interval(vm_interval interval,
                                         vm_unmap_stats_t* stats = nullptr);
 
-    /* 失效 [vpn, vpn+npages) 的 TLB：当前 CR3 是该 AS 时逐页 invlpg；否则
-     * 复用 protect_low_half_range 的 INVPCID type 3 all-context 口径。
-     * 只做 TLB 失效，不改页表、不动占用账目。 */
+    /* 失效 [vpn, vpn+npages) 的 TLB（2026-12-15）：持 AS 写锁递增 epoch +
+     * 快照 PCID 缓存持有位图，出锁后本核精确刷新 + 定向 returnable IPI 到
+     * 其余持有核并等全部 ACK；大范围退化为整 PCID 失效，无 INVPCID 目标核
+     * 单核 all-context 兜底。只做 TLB 失效，不改页表、不动占用账目。 */
     KURD_t invalidate_low_half_range(uint64_t vpn, uint64_t npages);
 
     /* 按范围改写「已存在」的 4KB PTE 的 access / cache 位，保留 ppn。
      * 不分配页、不动上级页表、不改 VMA；未映射（或大页）页跳过/报错见实现。
-     * 只在当前 AS 处于 CR3 时逐页 invlpg；否则退化为整机 TLB 失效。
-     * 供 mprotect 元数据完成后的权限刷新使用（本跳不接 syscall）。 */
+     * PTE 改写在 AS 写锁内完成并发布 epoch，出锁后执行同上的本地精确刷新 +
+     * 定向跨核 shootdown（等全部目标 ACK 才返回）；供 mprotect 权限刷新使用。 */
     KURD_t protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access);
     struct tlb_invalidate_flags{
         uint64_t hardware_addresspace_id;
@@ -276,6 +285,9 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     
     bool tlb_on_set();
     bool tlb_on_clear();
+    uint64_t tlb_epoch_read() const {
+        return __atomic_load_n(&tlb_epoch, __ATOMIC_SEQ_CST);
+    }
     uint64_t* get_tlb_hoding_bitmap(){
         return tlb_holding_bitmap;
     }
@@ -468,13 +480,17 @@ bool x86_cpu_has_invpcid();
 void x86_flush_local_pcid(uint16_t pcid);
 void x86_flush_local_all_tlb();
 void x86_invpcid_invalidate_addr(uint16_t pcid, uint64_t vaddr);
+/* 用户态 AddressSpace 精准点名 TLB shootdown 请求包（栈上，调用期间有效；
+ * 发送方等全部目标 ACK 后才返回/允许上层释放帧）。vpn/npages 为 4K 页范围。 */
 struct uspace_tlb_shutdown_infopak
-{ 
+{
     AddressSpace* target_space;
-    seg_to_pages_info_pakage_t tlb_pak;
-}; 
-extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak);//返回值为1代表target_cpu的对应addressSpace上线，2代表在缓存中，3代表脱靶
-extern "C" void utlb_invalidate_ipis(uspace_tlb_shutdown_infopak* pak);
+    uint64_t vpn;
+    uint64_t npages;
+    uint64_t epoch;
+};
+/* 远端 IPI handler（目标核 IF=0 叶子执行）：返回 1=命中并失效，0=脱靶空操作 */
+extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak);
 extern spinlock_cpp_t kspace_pagetable_modify_lock;//此锁的用途在于保证“修改vm区间红黑树+修改页表结构”的原子性
 extern "C" int userspace_compatible_phymem_direct_map_enable();
 extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* kurd, const char* interval_name);

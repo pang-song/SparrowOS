@@ -345,10 +345,17 @@ void shift_addresSpace(AddressSpace *new_address_space)
     }
 
     if (cached_idx >= 0) {
-        // ── cached → online：TLB 保留，只需切 CR3 ──
+        // ── cached → online：先置位图，再 acquire 读 epoch；落后先本地刷 ──
         entries[cached_idx].last_accees_microsecond_timestamp = now;
         pcc->now_using_pcid_idx = cached_idx;
         new_address_space->tlb_on_set();
+        const uint64_t cur_epoch = new_address_space->tlb_epoch_read();
+        if (entries[cached_idx].tlb_epoch < cur_epoch) {
+            /* 该缓存 TLB 可能含旧映射：先整刷本核该 PCID（无 INVPCID 时
+             * 单核 all-context 兜底），再加载 CR3。 */
+            x86_flush_local_pcid(static_cast<uint16_t>(cached_idx));
+            entries[cached_idx].tlb_epoch = cur_epoch;
+        }
         new_address_space->unsafe_load_pml4_to_cr3(cached_idx);
         // 旧 AS 自动变为 cached（tlb_bitmap 不动，PCID slot 不动）
         return;
@@ -371,12 +378,15 @@ void shift_addresSpace(AddressSpace *new_address_space)
         entries[slot].tlb_epoch = 0;
     }
 
-    // 填入新 AS
+    // 填入新 AS：先置位图（seq_cst）再读 epoch（seq_cst），与失效侧
+    // 「递增 epoch → 快照位图」配对；新槽无旧 TLB，直接记下 epoch 即可。
     entries[slot].addrSpace = new_address_space;
     entries[slot].last_accees_microsecond_timestamp = now;
     entries[slot].tlb_epoch = 0;
     pcc->now_using_pcid_idx = slot;
     new_address_space->tlb_on_set();
+    const uint64_t cur_epoch = new_address_space->tlb_epoch_read();
+    entries[slot].tlb_epoch = cur_epoch;
     new_address_space->unsafe_load_pml4_to_cr3(slot);
 }
 
@@ -464,121 +474,177 @@ void AddressSpace::purge_pcid_caches_before_destroy()
     }
 }
 
-// ─── 用户空间 TLB 定点失效 IPI handler ────────────────────
-// 执行在目标核上（IF=0），按 pak→tlb_pak 逐条 INVPCID type=0
-// 返回值：1=上线, 2=缓存中, 3=脱靶
+// ─── 用户态 AddressSpace 精准点名 TLB shootdown ────────────
+//
+// 协议（2026-12-15，设计方拍板 mmap_mt_smp_tlb_shootdown_test_draft §6）：
+//   · 目标集合 = 该 AS 的 PCID 缓存持有者（cached + online，tlb_holding_bitmap）；
+//   · 失效侧（持 AS 写锁）：PTE 修改完成后 tlb_invalidate_prepare 递增 epoch，
+//     再 seq_cst 快照持有位图；随后出锁调 tlb_invalidate_execute。
+//   · 加载侧（shift_addresSpace，IF=0）：先 seq_cst 置位图位，再 seq_cst 读
+//     epoch；若本槽已应用 epoch 落后，先本地刷该 PCID（无 INVPCID 允许单核
+//     all-context 兜底）再加载 CR3。
+//   · 远端 handler（utlb_invalidate，目标核 IF=0 叶子）：扫描 entries[1..5]
+//     找目标 AS；当前 CR3 逐页 invlpg，cached 槽 INVPCID type 0（无 INVPCID
+//     时目标核 all-context 兜底）；全程无锁/无分配/不等待；更新槽 epoch。
+//   · 发送方逐轮向剩余目标发 returnable_ipi_send；BUSY(2)/内部超时(3) 下轮
+//     重臂+重 kick；总 deadline 到达 panic；全部 ACK（lo==1）或目标不存在(4)
+//     后才返回——上层只在返回后释放物理帧。
+//   · 大范围（>4096 页）退化为整 PCID 失效（INVPCID type 1 / 兜底），界住
+//     handler 时延（v4 R5）。
+
+namespace {
+
+constexpr uint64_t kUtlbPreciseFlushPageLimit = 4096;
+
+/* 本核对 as 的范围失效：返回 true=命中 PCID 槽并执行失效，false=无槽（脱靶）。 */
+bool utlb_apply_local(AddressSpace* as, uint64_t vpn, uint64_t npages,
+                      uint64_t epoch, bool from_ipi)
+{
+    if (as == nullptr) return false;
+    gs_complex_t* gs = get_gs_base();
+    pcid_complex_t* pcc = &gs->pcid_complex;
+    pcid_entry_t* entries = pcc->entries;
+    const bool has_invpcid = x86_cpu_has_invpcid();
+
+    for (int i = 1; i <= 5; i++) {
+        if (entries[i].addrSpace != as) continue;
+
+        const bool is_current = (pcc->now_using_pcid_idx == i);
+        if (npages > kUtlbPreciseFlushPageLimit) {
+            /* 大范围：整 PCID 失效（当前/缓存槽通用；无 INVPCID 允许
+             * 目标核单核 all-context 兜底）。 */
+            x86_flush_local_pcid(static_cast<uint16_t>(i));
+        } else if (is_current) {
+            /* 当前 CR3：精确逐页 invlpg（不依赖 INVPCID）。 */
+            for (uint64_t j = 0; j < npages; ++j) {
+                const uint64_t va = (vpn + j) << 12;
+                asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+            }
+        } else if (has_invpcid) {
+            /* cached 槽：INVPCID type 0 按 (PCID, VA) 精确失效。 */
+            for (uint64_t j = 0; j < npages; ++j) {
+                x86_invpcid_invalidate_addr(static_cast<uint16_t>(i),
+                                            (vpn + j) << 12);
+            }
+        } else {
+            /* 无 INVPCID 的 cached 槽：允许目标核 all-context 兜底，
+             * 只作用于本 CPU，不广播、绝不 #UD。 */
+            x86_flush_local_all_tlb();
+        }
+
+        if (entries[i].tlb_epoch < epoch)
+            entries[i].tlb_epoch = epoch;
+        if (from_ipi)
+            __atomic_add_fetch(&gs->utlb_ipi_handled, 1, __ATOMIC_RELAXED);
+        return true;
+    }
+
+    if (from_ipi)
+        __atomic_add_fetch(&gs->utlb_ipi_miss, 1, __ATOMIC_RELAXED);
+    return false;
+}
+
+}  // namespace
 
 extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak)
 {
-    gs_complex_t* gs = get_gs_base();
-    pcid_entry_t* entries = gs->pcid_complex.entries;
-    uint8_t cur = gs->pcid_complex.now_using_pcid_idx;
-
-    for (int i = 1; i <= 5; i++) {
-        if (entries[i].addrSpace != pak->target_space)
-            continue;
-
-        // 按 tlb_pak 逐条目逐页 INVPCID type=0
-        for (int e = 0; e < 5; e++) {
-            auto& entry = pak->tlb_pak.entryies[e];
-            uint64_t psize = entry.page_size_in_byte;
-            uint64_t npages = entry.num_of_pages;
-            if (npages == 0 || psize == 0) continue;
-
-            for (uint64_t j = 0; j < npages; j++) {
-                vaddr_t vaddr = entry.vbase + j * psize;
-                struct { uint64_t pcid; uint64_t vaddr; } desc = {
-                    .pcid  = static_cast<uint64_t>(i) & 0xFFF,
-                    .vaddr = vaddr
-                };
-                asm volatile("invpcid (%1), %0"
-                    : : "r"(0ULL), "r"(&desc) : "memory");
-            }
-        }
-        return (i == cur) ? 1 : 2;
-    }
-    return 3;
+    if (pak == nullptr || pak->target_space == nullptr) return 0;
+    return utlb_apply_local(pak->target_space, pak->vpn, pak->npages,
+                            pak->epoch, true) ? 1 : 0;
 }
 
-// ─── 用户空间 TLB 失效远端投递 ───────────────────────────
-// 读 tlb_holding_bitmap 快照，对有脏 TLB 的核发 IPI
-
-extern "C" void utlb_invalidate_ipis(uspace_tlb_shutdown_infopak* pak)
+uint64_t AddressSpace::tlb_invalidate_prepare(uint64_t* target_mask_out)
 {
-    AddressSpace* as = pak->target_space;
-    uint32_t self = fast_get_processor_id();
-    uint32_t nproc = logical_processor_count;
-    uint32_t nwords = (MAX_PROCESSORS_COUNT + 63) / 64;
-    uint64_t* bitmap = as->get_tlb_hoding_bitmap();
-
-    // ── 快照 = 完成位图（成功一个清一个位，全零即完毕） ──
-    uint64_t snapshot[nwords];
-    {
-        uint32_t rw = (nproc + 63) / 64;
-        for (uint32_t w = 0; w < rw; w++)
-            snapshot[w] = __atomic_load_n(&bitmap[w], __ATOMIC_RELAXED);
-        for (uint32_t w = rw; w < nwords; w++)
-            snapshot[w] = 0;
+    /* 调用方持本 AS 写锁；先递增 epoch（seq_cst，release 语义把前面 PTE
+     * 修改发布出去），再 seq_cst 快照持有位图。与加载侧「置位 → 读 epoch」
+     * 形成顺序：新加载核要么出现在快照里被点名，要么读到新 epoch 自刷。 */
+    const uint64_t epoch =
+        __atomic_add_fetch(&tlb_epoch, 1, __ATOMIC_SEQ_CST);
+    for (uint32_t w = 0; w < TLB_CPU_MASK_WORDS; ++w) {
+        target_mask_out[w] =
+            __atomic_load_n(&tlb_holding_bitmap[w], __ATOMIC_SEQ_CST);
     }
+    return epoch;
+}
 
-    // ── 本核直调后清除自身位 ──
-    {
-        uint32_t w = self / 64;
-        uint64_t b = 1ULL << (self % 64);
-        if (snapshot[w] & b) {
-            utlb_invalidate(pak);
-            snapshot[w] &= ~b;
+void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
+                                          uint64_t epoch,
+                                          const uint64_t* target_mask)
+{
+    if (npages == 0) return;
+    const uint32_t words = TLB_CPU_MASK_WORDS;
+    const uint32_t self = fast_get_processor_id();
+    const uint32_t nproc = logical_processor_count;
+
+    uint64_t pending[words];
+    for (uint32_t w = 0; w < words; ++w) {
+        pending[w] = target_mask[w];
+        /* 超出 nproc 的位（含未上电逻辑核）不投递。 */
+        const uint32_t base = w * 64;
+        if (nproc <= base) {
+            pending[w] = 0;
+        } else if (nproc < base + 64) {
+            const uint32_t keep = nproc - base;
+            pending[w] &= (keep == 64) ? ~0ULL : ((1ULL << keep) - 1);
         }
     }
 
-    // ── 快速检测：无远端核需要发 ──
-    auto is_all_clear = [&]() -> bool {
-        for (uint32_t w = 0; w < nwords; w++)
-            if (snapshot[w]) return false;
-        return true;
+    /* 本核总是先做本地失效（即使位图暂时缺本核位也不漏）；本地直调不计
+     * IPI handler 计数（该计数只统计远端 handler 执行次数）。 */
+    utlb_apply_local(this, vpn, npages, epoch, false);
+    if (self < MAX_PROCESSORS_COUNT) {
+        pending[self / 64] &= ~(1ULL << (self % 64));
+    }
+
+    auto any_pending = [&]() -> bool {
+        for (uint32_t w = 0; w < words; ++w)
+            if (pending[w] != 0) return true;
+        return false;
     };
-    if (is_all_clear()) return;
+    if (!any_pending()) return;
 
-    // ── 50ms 硬上限内逐轮投递 ──
-    uint64_t deadline = ktime::get_microsecond_stamp() + 50000;
+    /* 栈上请求包：returnable RPC 返回即目标已消费，整个等待期间有效。 */
+    uspace_tlb_shutdown_infopak pak{};
+    pak.target_space = this;
+    pak.vpn = vpn;
+    pak.npages = npages;
+    pak.epoch = epoch;
 
-    while (!is_all_clear()) {
+    uint64_t deadline = ktime::get_microsecond_stamp() +
+                        500000ULL + static_cast<uint64_t>(nproc) * 1000ULL;
+    while (any_pending()) {
         if (ktime::get_microsecond_stamp() >= deadline) {
-            KURD_t fatal = KURD_t(result_code::FATAL, 0,
-                module_code::MEMORY, 0, 0,
-                level_code::FATAL, err_domain::CORE_MODULE);
-            fatal.reason = 1;
             panic_v2(nullptr,
-                     "utlb_invalidate_ipis: 50ms deadline exceeded kurd=0x%llx",
-                     (unsigned long long)kurd_get_raw(fatal));
+                     "utlb_invalidate: deadline exceeded as=%p vpn=0x%llx "
+                     "pages=%llu epoch=%llu pending=0x%llx",
+                     static_cast<void*>(this),
+                     static_cast<unsigned long long>(vpn << 12),
+                     static_cast<unsigned long long>(npages),
+                     static_cast<unsigned long long>(epoch),
+                     static_cast<unsigned long long>(pending[0]));
         }
-
         bool made_progress = false;
+        for (uint32_t pid = 0; pid < nproc; ++pid) {
+            if (pid == self || pid >= MAX_PROCESSORS_COUNT) continue;
+            const uint32_t w = pid / 64;
+            const uint64_t b = 1ULL << (pid % 64);
+            if (!(pending[w] & b)) continue;
 
-        for (uint32_t pid = 0; pid < nproc; pid++) {
-            if (pid == self) continue;
-            uint32_t w = pid / 64;
-            uint64_t b = 1ULL << (pid % 64);
-            if (!(snapshot[w] & b)) continue;
-
-            ipi_package_t ipi;
-            ipi.arg        = pak;
-            ipi.func       = (uint64_t)utlb_invalidate;
-            ipi.id         = pid;
-            ipi.is_apicid  = false;
+            ipi_package_t ipi{};
+            ipi.arg = &pak;
+            ipi.func = (uint64_t)utlb_invalidate;
+            ipi.id = pid;
+            ipi.is_apicid = false;
             ipi.is_returnable = true;
-
             __uint128_t result = returnable_ipi_send(&ipi);
-            uint64_t lo = (uint64_t)result;
-
-            if (lo == 1 || lo == 3 || lo == 4) {
-                // 1=成功, 3=超时, 4=不存在 → 清除快照位
-                snapshot[w] &= ~b;
+            const uint64_t lo = static_cast<uint64_t>(result);
+            if (lo == 1 || lo == 4) {
+                /* 1=收到 ACK（远端已执行/脱靶空操作）；4=目标不存在。 */
+                pending[w] &= ~b;
                 made_progress = true;
             }
-            // lo==2 (BUSY) → 下轮重试
+            /* lo==2(BUSY) / lo==3(超时)：下轮重臂 + 重 kick（v4 R6）。 */
         }
-
         if (!made_progress) {
             for (volatile int p = 0; p < 8; p = p + 1)
                 asm volatile("pause");

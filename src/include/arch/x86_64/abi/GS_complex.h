@@ -82,6 +82,11 @@ struct  alignas(4096) gs_complex_t {
     alignas(64) __uint128_t local_ipi_complex;
     uint64_t padding[6]; // 填充至 64B，方便umwait监视
     pcid_complex_t pcid_complex;
+    /* 用户态 AS 定向 TLB shootdown 专用 per-CPU 计数（不复用
+     * out_interrupt_count[253]，避免与调度/定时器 returnable RPC 混计）。
+     * 写入：本核 IPI handler（IF=0 叶子）；读/清零：kshell tlbstat。 */
+    uint64_t utlb_ipi_handled;   /* 命中本核 AS PCID 槽并执行失效的次数 */
+    uint64_t utlb_ipi_miss;      /* 本核无目标 AS PCID 槽的空操作次数 */
     // ── 硬件栈区指针 ───────────────────────────────────────────────────────
     per_processor_hardware_stack_t* stacks_ptr;
 };
