@@ -131,34 +131,26 @@ bool AddressSpace::tlb_on_set()
 {
     interrupt_guard irq_guard;
     uint32_t id = fast_get_processor_id();
+    if (id >= MAX_PROCESSORS_COUNT) return false;
     uint32_t w = id / 64;
     uint64_t b = 1ULL << (id % 64);
-    uint64_t expected, desired;
-    do {
-        expected = __atomic_load_n(&tlb_holding_bitmap[w], __ATOMIC_RELAXED);
-        if (expected & b) return false;
-        desired = expected | b;
-    } while (!__atomic_compare_exchange_n(
-        &tlb_holding_bitmap[w], &expected, desired,
-        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-    return true;
+    /* 恒用 seq_cst RMW：即使位已置 1 也保留全序语义（与 epoch 递增/
+     * 快照配对；见 AddresSpace.h tlb_epoch 注释）。 */
+    uint64_t old = __atomic_fetch_or(&tlb_holding_bitmap[w], b,
+                                     __ATOMIC_SEQ_CST);
+    return (old & b) == 0;
 }
 
 bool AddressSpace::tlb_on_clear()
 {
     interrupt_guard irq_guard;
     uint32_t id = fast_get_processor_id();
+    if (id >= MAX_PROCESSORS_COUNT) return false;
     uint32_t w = id / 64;
     uint64_t b = 1ULL << (id % 64);
-    uint64_t expected, desired;
-    do {
-        expected = __atomic_load_n(&tlb_holding_bitmap[w], __ATOMIC_RELAXED);
-        if (!(expected & b)) return false;
-        desired = expected & ~b;
-    } while (!__atomic_compare_exchange_n(
-        &tlb_holding_bitmap[w], &expected, desired,
-        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-    return true;
+    uint64_t old = __atomic_fetch_and(&tlb_holding_bitmap[w], ~b,
+                                      __ATOMIC_SEQ_CST);
+    return (old & b) != 0;
 }
 
 phyaddr_t AddressSpace::vaddr_to_paddr(vaddr_t vaddr,KURD_t& kurd)
@@ -311,6 +303,7 @@ KURD_t AddressSpace::second_stage_init()
         pml4_arr[i+256].raw = raw;
     }
     occupyied_size=0;
+    tlb_epoch=0;
     ksetmem_8(tlb_holding_bitmap,0,sizeof(tlb_holding_bitmap));
     KURD_t success=default_success();
     success.event_code=EVENT_CODE_INIT;
@@ -319,15 +312,16 @@ KURD_t AddressSpace::second_stage_init()
 void shift_addresSpace(AddressSpace *new_address_space)
 {
     interrupt_guard g;
-    // ── 切到内核空间：PCID 0，无需缓存管理 ──
+    gs_complex_t* gs = get_gs_base();
+    pcid_complex_t* pcc = &gs->pcid_complex;
+    // ── 切到内核空间：PCID 0，用户槽全部视为 cached ──
     if (new_address_space == gKernelSpace) {
         new_address_space->unsafe_load_pml4_to_cr3(0);
+        pcc->now_using_pcid_idx = 0;
         return;
     }
 
     // ── 取本核 pcid_complex ──
-    gs_complex_t* gs = get_gs_base();
-    pcid_complex_t* pcc = &gs->pcid_complex;
     pcid_entry_t* entries = pcc->entries;
     uint64_t now = ktime::get_microsecond_stamp();
     int8_t cached_idx = -1;
@@ -369,23 +363,105 @@ void shift_addresSpace(AddressSpace *new_address_space)
         slot = victim_idx;
         AddressSpace* victim_as = static_cast<AddressSpace*>(entries[slot].addrSpace);
 
-        // INVPCID type=1：清除此 PCID 的所有 TLB
-        struct { uint64_t pcid; uint64_t reserved; } desc = {
-            .pcid = static_cast<uint64_t>(slot) & 0xFFF,
-            .reserved = 0
-        };
-        asm volatile("invpcid (%1), %0"
-            : : "r"(1ULL), "r"(&desc) : "memory");
-
+        // 清除此 PCID 的 TLB（无 INVPCID 时单核 all-context 兜底，绝不 #UD）
+        x86_flush_local_pcid(static_cast<uint16_t>(slot));
         victim_as->tlb_on_clear();
+        entries[slot].addrSpace = nullptr;
+        entries[slot].last_accees_microsecond_timestamp = 0;
+        entries[slot].tlb_epoch = 0;
     }
 
     // 填入新 AS
     entries[slot].addrSpace = new_address_space;
     entries[slot].last_accees_microsecond_timestamp = now;
+    entries[slot].tlb_epoch = 0;
     pcc->now_using_pcid_idx = slot;
     new_address_space->tlb_on_set();
     new_address_space->unsafe_load_pml4_to_cr3(slot);
+}
+
+/* ─── AS 销毁前置：定向清空各核 PCID 槽中的该 AS 指针并失效 TLB ───
+ * 执行在目标核 IPI handler（IF=0，叶子：无锁/无分配/不等待）。
+ * 返回 1=找到并清理，0=该核无此 AS（位图与槽短暂竞态时仍 ACK）。 */
+extern "C" uint64_t utlb_purge_as_handler(AddressSpace* as)
+{
+    if (as == nullptr) return 0;
+    gs_complex_t* gs = get_gs_base();
+    pcid_entry_t* entries = gs->pcid_complex.entries;
+    uint64_t found = 0;
+    for (int i = 1; i <= 5; i++) {
+        if (entries[i].addrSpace != as) continue;
+        x86_flush_local_pcid(static_cast<uint16_t>(i));
+        entries[i].addrSpace = nullptr;
+        entries[i].last_accees_microsecond_timestamp = 0;
+        entries[i].tlb_epoch = 0;
+        found = 1;
+    }
+    return found;
+}
+
+void AddressSpace::purge_pcid_caches_before_destroy()
+{
+    if (this == gKernelSpace) return;
+    const uint32_t words = (MAX_PROCESSORS_COUNT + 63) / 64;
+    const uint32_t nproc = logical_processor_count;
+    const uint32_t self = fast_get_processor_id();
+    uint64_t pending[words];
+    for (uint32_t w = 0; w < words; ++w) {
+        pending[w] = __atomic_load_n(&tlb_holding_bitmap[w], __ATOMIC_SEQ_CST);
+    }
+    /* 本核先直接清理（不给自己发 IPI）。 */
+    if (self < MAX_PROCESSORS_COUNT) {
+        pending[self / 64] &= ~(1ULL << (self % 64));
+    }
+    utlb_purge_as_handler(this);
+
+    auto any_pending = [&]() -> bool {
+        for (uint32_t w = 0; w < words; ++w)
+            if (pending[w] != 0) return true;
+        return false;
+    };
+
+    if (any_pending()) {
+        uint64_t deadline = ktime::get_microsecond_stamp() +
+                            500000ULL + static_cast<uint64_t>(nproc) * 1000ULL;
+        while (any_pending()) {
+            if (ktime::get_microsecond_stamp() >= deadline) {
+                panic_v2(nullptr,
+                         "utlb_purge_as: timeout as=%p pending_mask=0x%llx",
+                         static_cast<void*>(this),
+                         static_cast<unsigned long long>(pending[0]));
+            }
+            bool progress = false;
+            for (uint32_t pid = 0; pid < nproc; ++pid) {
+                if (pid == self || pid >= MAX_PROCESSORS_COUNT) continue;
+                uint32_t w = pid / 64;
+                uint64_t b = 1ULL << (pid % 64);
+                if (!(pending[w] & b)) continue;
+                ipi_package_t ipi{};
+                ipi.arg = this;
+                ipi.func = reinterpret_cast<uint64_t>(&utlb_purge_as_handler);
+                ipi.id = pid;
+                ipi.is_apicid = false;
+                ipi.is_returnable = true;
+                __uint128_t res = returnable_ipi_send(&ipi);
+                uint64_t lo = static_cast<uint64_t>(res);
+                if (lo == 1 || lo == 4) {
+                    pending[w] &= ~b;
+                    progress = true;
+                }
+            }
+            if (!progress) {
+                for (volatile int p = 0; p < 8; p = p + 1)
+                    asm volatile("pause");
+            }
+        }
+    }
+
+    /* 所有 CPU 槽已清空：位图归零，避免残留位在后续被误当持有者。 */
+    for (uint32_t w = 0; w < words; ++w) {
+        __atomic_store_n(&tlb_holding_bitmap[w], 0, __ATOMIC_SEQ_CST);
+    }
 }
 
 // ─── 用户空间 TLB 定点失效 IPI handler ────────────────────

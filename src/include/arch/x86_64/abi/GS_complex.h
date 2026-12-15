@@ -31,6 +31,10 @@ struct per_processor_hardware_stack_t;
 struct pcid_entry_t{
     void* addrSpace;
     uint64_t last_accees_microsecond_timestamp;
+    /* 该 PCID 槽本核已应用到的 per-AS TLB epoch（0 = 尚无有效 TLB/未同步）。
+     * 只由本核的 shift_addresSpace（IF=0）与 IPI handler（IF=0）读写，
+     * 无需跨核锁。2026-12-15 mmap_mt 前置：见 AddresSpace.cpp 失效协议。 */
+    uint64_t tlb_epoch;
 };
 struct pcid_complex_t{
     pcid_entry_t entries[6];//0号槽清0

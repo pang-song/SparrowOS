@@ -218,6 +218,12 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     phyaddr_t pml4_phybase;
     uint64_t occupyied_size;
     uint64_t tlb_holding_bitmap[(MAX_PROCESSORS_COUNT+63)/64];
+    /* per-AS TLB 失效 epoch：每次范围失效（PTE 修改后、发 IPI 前）递增。
+     * 加载侧用「先置位图（seq_cst）→ 读 epoch（seq_cst）」与失效侧
+     * 「先递增 epoch（seq_cst）→ 快照位图（seq_cst）」形成全序：
+     * 要么被点名（在位图快照内），要么看到新 epoch 在切回前本地刷新。
+     * 只在持 AddressSpace::lock 时递增/快照（见 tlb_invalidate_prepare）。 */
+    uint64_t tlb_epoch = 0;
     constexpr static uint64_t PAGE_LV4_USERSPACE_SIZE=0x00007FFFFFFFFFFF+1;
     constexpr static uint64_t PAGE_LV5_USERSPACE_SIZE=0x00FFFFFFFFFFFFFF+1;
     static constexpr uint32_t _4KB_SIZE=0x1000;
@@ -273,6 +279,12 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     uint64_t* get_tlb_hoding_bitmap(){
         return tlb_holding_bitmap;
     }
+    /* AS 销毁前置（2026-12-15）：对本 AS 缓存/在线所在 CPU 做定向清理，
+     * 清空各核 pcid_complex.entries[1..5] 中指向本 AS 的指针并失效对应
+     * PCID 的 TLB，然后清零 tlb_holding_bitmap。必须在所有用户任务离核、
+     * refcount==0 之后、delete AS 之前调用（thread IF=1；内部用 returnable
+     * IPI 等全部目标 ACK，避免后续 LRU 逐出踩已释放的 victim_as）。 */
+    void purge_pcid_caches_before_destroy();
     /* 线程共享 AS 的引用计数（原子）。add_ref 恒成功；put_ref 返回递减后的值，
      * 0 = 最后一个持有者已释放，允许析构（但析构仍由 reaper 执行）。 */
     void add_ref();
@@ -451,6 +463,11 @@ static KURD_t v_to_phyaddrtraslation_full(vaddr_t vaddr, phyaddr_t& result,
                                           uint32_t& page_size);
 };
 extern "C" void shift_addresSpace(AddressSpace* new_address_space);
+/* 架构 TLB 刷新原语（AddresSpace_lowhalf.cpp；带 CPUID 能力门，绝不 #UD） */
+bool x86_cpu_has_invpcid();
+void x86_flush_local_pcid(uint16_t pcid);
+void x86_flush_local_all_tlb();
+void x86_invpcid_invalidate_addr(uint16_t pcid, uint64_t vaddr);
 struct uspace_tlb_shutdown_infopak
 { 
     AddressSpace* target_space;

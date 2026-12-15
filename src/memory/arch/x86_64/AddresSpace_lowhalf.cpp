@@ -33,8 +33,6 @@
 
 using namespace MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS;
 
-namespace {
-
 constexpr uint16_t ILLEAGLE_PAGES_COUNT = 0x1;
 constexpr uint16_t PAGES_COUNT_AND_BASE_OUT_OF_RANGE = 0x2;
 constexpr uint16_t NOT_ALIGNED_INPUT_BASE = 0x3;
@@ -46,13 +44,12 @@ constexpr uint32_t _4KB_SIZE = 0x1000;
 constexpr uint32_t _2MB_SIZE = 1ULL << 21;
 constexpr uint32_t _1GB_SIZE = 1ULL << 30;
 
-/* 非当前 AS 的 TLB 失效（R-07 口径：当前 AS 逐页 invlpg；非当前 AS 需要
- * 整上下文刷新）。INVPCID 是 CPUID.7.0:EBX[10] 可选指令；TCG `-cpu max`
- * 等环境可能未暴露（直接执行 #UD → panic）。有 INVPCID 时用 type 3
- * （all-context including globals）；没有时退回「清 CR4.PGE 再恢复」，
- * 让当前逻辑处理器丢掉全部 TLB 项（含 global，覆盖其他 PCID），语义等价
- * 于 type 3 的单核 all-context 失效。 */
-bool cpu_has_invpcid()
+/* 非当前 AS 的 TLB 失效 / 无 INVPCID 兜底 / PCID 槽逐出。
+ * INVPCID 是 CPUID.7.0:EBX[10] 可选指令；TCG 等环境可能未暴露（直接执行
+ * `#UD` → panic）。所有 INVPCID 使用点必须经 x86_cpu_has_invpcid() 门控；
+ * 没有 INVPCID 时退回单核 all-context 刷新（清 CR4.PGE 再恢复，或 PGE=0
+ * 时重载 CR3），只作用于当前目标 CPU，不广播、绝不 #UD。 */
+bool x86_cpu_has_invpcid()
 {
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid"
@@ -68,19 +65,10 @@ bool cpu_has_invpcid()
     return (ebx & (1u << 10)) != 0;
 }
 
-void flush_other_context_tlb()
+void x86_flush_local_all_tlb()
 {
-    if (cpu_has_invpcid()) {
-        struct { uint64_t pcid; uint64_t vaddr; } desc = { 0, 0 };
-        const uint64_t type = 3;
-        asm volatile("invpcid (%1), %0"
-                     :
-                     : "r"(type), "r"(&desc)
-                     : "memory");
-        return;
-    }
-
-    /* 无 INVPCID：关中断下短促清 CR4.PGE 触发整 TLB 刷新再恢复。 */
+    /* 无 INVPCID 兜底：关中断下短促清 CR4.PGE 触发整 TLB 刷新再恢复。
+     * CR4.PGE=0 时改为重载当前 CR3（非全局项随之失效；用户页均非 global）。 */
     interrupt_guard ig;
     uint64_t cr4 = 0;
     asm volatile("mov %%cr4, %0" : "=r"(cr4) : : "memory");
@@ -95,6 +83,50 @@ void flush_other_context_tlb()
         asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
     }
 }
+
+void x86_flush_local_pcid(uint16_t pcid)
+{
+    if (x86_cpu_has_invpcid()) {
+        struct { uint64_t pcid; uint64_t reserved; } desc = {
+            static_cast<uint64_t>(pcid) & 0xFFFu, 0
+        };
+        asm volatile("invpcid (%1), %0"
+                     :
+                     : "r"(1ULL), "r"(&desc)
+                     : "memory");
+        return;
+    }
+    /* 无 INVPCID：只能单核 all-context 兜底（影响所有 PCID 但语义只更强）。 */
+    x86_flush_local_all_tlb();
+}
+
+void x86_invpcid_invalidate_addr(uint16_t pcid, uint64_t vaddr)
+{
+    /* 调用方保证 x86_cpu_has_invpcid() 为真。 */
+    struct { uint64_t pcid; uint64_t vaddr; } desc = {
+        static_cast<uint64_t>(pcid) & 0xFFFu, vaddr
+    };
+    asm volatile("invpcid (%1), %0"
+                 :
+                 : "r"(0ULL), "r"(&desc)
+                 : "memory");
+}
+
+void flush_other_context_tlb()
+{
+    if (x86_cpu_has_invpcid()) {
+        struct { uint64_t pcid; uint64_t vaddr; } desc = { 0, 0 };
+        const uint64_t type = 3;
+        asm volatile("invpcid (%1), %0"
+                     :
+                     : "r"(type), "r"(&desc)
+                     : "memory");
+        return;
+    }
+    x86_flush_local_all_tlb();
+}
+
+namespace {
 
 /* ════════════════════════════════════════════════════════════════════════
  * enable 侧：三级 setter + 公共子表获取

@@ -153,6 +153,11 @@ void process_release_resources(process* p, process_release_report* report)
             pr_err("[reap] AddressSpace refcount=%u != 0 at teardown\n",
                    static_cast<unsigned>(rc));
         }
+        /* 销毁前置（2026-12-15）：所有线程已离核，但其他 CPU 的
+         * pcid_complex.entries[1..5] 仍可能缓存着本 AS 指针与 TLB。
+         * 必须先定向清理并清空槽指针，否则 delete 后残留指针悬空，
+         * 后续 LRU 逐出/切回会踩已释放对象（多轮 uexec 放大）。 */
+        p->as->purge_pcid_caches_before_destroy();
         delete p->as;
         p->as = nullptr;
     }
