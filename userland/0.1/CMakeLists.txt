@@ -220,3 +220,12 @@ ul01_app(uvfs_ns apps/uvfs_ns/main.cpp)
 # user_mem_faultin_draft.md）。程序不 touch 匿名 mmap 就让内核 read/getcwd
 # 写入；另测未映射指针 / 只读映射写目标 → -EFAULT 不 PANIC。
 ul01_app(ufaultin apps/ufaultin/main.cpp)
+
+# 0.2.2 第 3 步：文件背衬 MAP_PRIVATE + munmap/mprotect 文件背衬 + sweep 收口
+# （Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md §4.2 分组 A/C）。
+#   ummap_file       —— 主通过程序（T-MM-02/03/06/07/11/12/13/14/10① + mprotect 文件背衬）；
+#   ummap_trunc_kill —— T-MM-10② 截断后访问未播种被截页 → #PF kill 独立条目；
+#   ummap_eof_kill   —— D7/R-02 越 EOF 整页访问 → #PF kill 独立条目。
+ul01_app(ummap_file apps/ummap_file/main.cpp)
+ul01_app(ummap_trunc_kill apps/ummap_trunc_kill/main.cpp)
+ul01_app(ummap_eof_kill apps/ummap_eof_kill/main.cpp)

@@ -253,9 +253,12 @@ KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);
 ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
                                      KURD_t& kurd);
 
-/* 空洞清扫：按 host.rmap 的窗口并集求 [0, window_size) 的补集，
- * 把落在补集里（孤儿）的 chunk 从 pages 擦除并释放 anon 物理页。
- * 文件 chunk 只丢记录、不释放背衬。 */
+/* 空洞清扫：按 host.rmap 的窗口并集求 [0, window_size) 的补集，把落在
+ * 补集里（孤儿）的 chunk 从 pages 擦除并回收：
+ *   · CONTENT_ANON：释放匿名物理帧 + delete 记录 + 回扣 anon obs；
+ *   · CONTENT_PRIVATE_FILE：释放私有物理帧（仅 RESIDENT）+ delete 记录
+ *     （不做 tmpfs 计费、不回扣 anon obs）；
+ *   · CONTENT_INODE：共享页缓存，不动任何 chunk（直接返回）。 */
 void ummu_proxy_sweep_holes(content_host_t* host);
 
 /* 拆一段 interval：ummu_unbind_all（各绑定 ref--，归零者释放）+ destroy interval。

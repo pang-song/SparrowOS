@@ -107,6 +107,9 @@ extern uint64_t g_host_fake_as_disable_calls;
 extern uint64_t g_host_fake_as_invalidate_calls;
 extern uint64_t g_host_fake_as_invalidate_pages;
 extern uint64_t g_host_fake_as_enable_pages;
+extern uint64_t g_host_fake_as_protect_calls;
+extern uint64_t g_host_fake_as_protect_pages;
+extern bool host_fake_as_get_prot(uint64_t vpn, pgaccess* out);
 extern void (*g_host_fake_as_disable_hook)(uint64_t vpn, uint64_t npages);
 
 static int g_pass = 0;
@@ -5384,6 +5387,338 @@ static void test_vfs_022_phase1()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * 0.2.2 第 3 步：private_file 空洞 sweep 回收 / inode 缓存保留 / partial unmap
+ * split 后 host_off / mprotect 文件背衬 split + PTE prot
+ *
+ * 覆盖：
+ *   1) 3 页 private_file USER_MAP 绑到 3 页 interval，split 成左/中/右三段：
+ *      binding host_off 0/4096/8192、host.refcount/rmap 对称；
+ *   2) mprotect 文件背衬：mid->prot 改 R + protect_low_half_range 只改中页
+ *      的 fake PTE prot，左右页保持 RW，元数据/引用不变；
+ *   3) 中间段 partial unmap（清 PTE 扣 map_count）→ teardown_sweep：
+ *      private_file 孤儿 chunk（host_off=4096）被回收、物理帧归还；
+ *      左右存活段 chunk 保留；源 inode 页缓存/内容不动；
+ *   4) CONTENT_INODE 调 sweep 直接返回、页缓存 chunk 不被回收；
+ *   5) 收尾释放 private host：剩余私有帧/源 inode 引用归还，无泄漏；
+ *   6) USER_MAP file_bytes==0 允许 source_off > i_size（ELF 仍拒绝）；
+ *      源 truncate 后未驻留页按当前 i_size 判越 EOF、保留页尾零。
+ * ══════════════════════════════════════════════════════════════════════════ */
+static void test_vfs_022_phase2()
+{
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "022p: view_create");
+    if (!view) return;
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 64, 64 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "022p: mount /");
+    if (!root) { vfs_view_put(view); return; }
+    superblock_t* sb = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    inode_t* root_ino = sb->s_root->d_inode;
+    const int base_frames = g_frames_outstanding;
+
+    file_t* f = nullptr;
+    check(vfs_open(view, nullptr, "/p", O_CREAT | O_RDWR, 0644, &f) == 0,
+          "022p: create /p");
+    if (!f) { vfs_view_put(view); return; }
+    inode_t* src = f->f_inode;
+    static uint8_t data[3 * 4096];
+    for (size_t i = 0; i < sizeof data; ++i)
+        data[i] = static_cast<uint8_t>((i * 29u + 17u) & 0xffu);
+    check(vfs_write(f, data, sizeof data) == (int64_t)sizeof data,
+          "022p: write 3 tmpfs pages");
+    check_u64(info->nr_pages, 3, "022p: 3 tmpfs pages");
+    check_u64((uint64_t)g_frames_outstanding, (uint64_t)(base_frames + 3),
+              "022p: 3 tmpfs frames");
+
+    process_vm_table vm{};
+    vm.address_space = host_fake_as_ptr();
+    pgaccess prot{};
+    prot.is_kernel = 0;
+    prot.is_writeable = 1;
+    prot.is_readable = 1;
+    prot.is_executable = 0;
+    prot.is_global = 0;
+    prot.cache_strategy = WB;
+
+    KURD_t k{};
+    content_host_t* h = vfs_private_file_create(
+        src, 0, 3 * 4096, 3 * 4096, PRIVATE_FILE_USER_MAP, k);
+    check(h != nullptr && k.result == result_code::SUCCESS,
+          "022p: private USER_MAP create");
+    if (!h) { vfs_file_put(f); vfs_view_put(view); return; }
+    private_file_t* pf = reinterpret_cast<private_file_t*>(h);
+    const uint32_t src_ref_with_host = src->i_count;
+
+    ummu_interval_t* iv = ummu_interval_create(0x20000, 3, prot, k);
+    check(iv != nullptr, "022p: interval create 3 pages");
+    iv->owner_slot = &vm;
+    check(vm.insert_interval(*iv), "022p: insert main interval");
+    KURD_t bk{};
+    check(ummu_bind(iv, h, 0x20000, 3 * 4096, 0, bk).result ==
+              result_code::SUCCESS,
+          "022p: bind private host");
+    {
+        KURD_t pk{};
+        (void)ummu_host_put(h, pk);   /* 放弃创建引用，只剩 binding 引用 */
+    }
+    check_u64(h->refcount, 1, "022p: host refcount == 1 after bind");
+
+    /* 3 个 chunk 通过真实 ummu_chunk_map 进 fake PTE 表（map_count=1）。 */
+    host_fake_as_reset();
+    for (uint64_t p = 0; p < 3; ++p) {
+        KURD_t lk{};
+        chunk* c = h->ops->chunk_load_or_found(h, p * 4096, &lk);
+        check(c != nullptr && lk.result == result_code::SUCCESS,
+              "022p: private load chunk");
+        if (!c) continue;
+        ummu_chunk_map_req req{};
+        req.as = host_fake_as_ptr();
+        req.host = h;
+        req.c = c;
+        req.vbase = 0x20000 + p * 4096;
+        req.phys_base = c->real_address & ~0xFFFull;
+        req.npages = 1;
+        req.prot = prot;
+        ummu_chunk_map_result mr{};
+        check(ummu_chunk_map(&req, &mr).result == result_code::SUCCESS &&
+                  mr.pages_new == 1,
+              "022p: map private chunk PTE");
+        check_u64(c->map_count, 1, "022p: private map_count == 1");
+    }
+    check_u64(host_fake_as_pte_count(), 3, "022p: 3 PTEs mapped");
+    check_u64((uint64_t)g_host_fpa_frames_outstanding, 3,
+              "022p: 3 private FPA frames");
+
+    /* split → left/mid/right：binding host_off 0/4096/8192。 */
+    ummu_interval_t* mid = ummu_interval_split(iv, 0x21000, k);
+    check(mid != nullptr, "022p: split at 0x21000");
+    ummu_interval_t* right = mid ? ummu_interval_split(mid, 0x22000, k) : nullptr;
+    check(right != nullptr, "022p: split at 0x22000");
+    if (!mid || !right) {
+        /* 防御性收尾：直接释放 host/文件，避免影响后续断言。 */
+        vfs_file_put(f);
+        vfs_view_put(view);
+        return;
+    }
+    check_u64(mid->bindings.front()->bytes, 4096, "022p: mid binding bytes 4096");
+    check_u64(mid->bindings.front()->host_off, 4096,
+              "022p: mid binding host_off 4096");
+    check_u64(right->bindings.front()->host_off, 8192,
+              "022p: right binding host_off 8192");
+    check_u64(iv->bindings.front()->bytes, 4096, "022p: left binding bytes 4096");
+    check_u64(iv->bindings.front()->host_off, 0, "022p: left binding host_off 0");
+    check_u64(h->refcount, 3, "022p: split adds host refs (3 bindings)");
+    {
+        uint32_t rn = 0;
+        for (auto it = h->rmap.begin(); it != h->rmap.end(); ++it) {
+            (void)it;
+            ++rn;
+        }
+        check_u64(rn, 3, "022p: host.rmap has 3 nodes");
+    }
+
+    /* mprotect 文件背衬：mid 改 R，只刷 mid 页 PTE prot。 */
+    pgaccess ro{};
+    ro.is_kernel = 0;
+    ro.is_writeable = 0;
+    ro.is_readable = 1;
+    ro.is_executable = 0;
+    ro.is_global = 0;
+    ro.cache_strategy = WB;
+    mid->prot = ro;
+    check(host_fake_as_ptr()->protect_low_half_range(
+              mid->vbase >> 12, 1, ro).result == result_code::SUCCESS,
+          "022p: mprotect prototype protect_low_half_range");
+    {
+        pgaccess gp{};
+        check(host_fake_as_get_prot(0x21000 >> 12, &gp),
+              "022p: mid PTE prot present");
+        check(gp.is_readable == 1 && gp.is_writeable == 0 &&
+                  gp.is_executable == 0,
+              "022p: mid PTE prot == R");
+        check(host_fake_as_get_prot(0x20000 >> 12, &gp) &&
+                  gp.is_writeable == 1 && gp.is_readable == 1,
+              "022p: left PTE prot unchanged RW");
+        check(host_fake_as_get_prot(0x22000 >> 12, &gp) &&
+                  gp.is_writeable == 1 && gp.is_readable == 1,
+              "022p: right PTE prot unchanged RW");
+    }
+    check_u64(g_host_fake_as_protect_calls, 1, "022p: one protect call");
+    check_u64(g_host_fake_as_protect_pages, 1, "022p: one PTE prot updated");
+    check_u64(h->refcount, 3, "022p: mprotect leaves host refcount");
+    mid->prot = prot;   /* 恢复 RW，后续无影响 */
+
+    /* 中间段 partial unmap：清 mid PTE → erase → teardown_sweep。 */
+    ummu_unmap_result ur{};
+    check(ummu_interval_unmap_range(host_fake_as_ptr(), mid,
+                                    mid->vbase, mid->vend, &ur).result ==
+              result_code::SUCCESS,
+          "022p: unmap mid range succeeds");
+    check_u64(ur.pte_cleared, 1, "022p: mid range clears 1 PTE");
+    check_u64(host_fake_as_pte_count(), 2, "022p: left/right PTEs remain");
+    check_u64(h->refcount, 3, "022p: unmap range does not unbind yet");
+    {
+        const int fpa_before = g_host_fpa_frames_outstanding;
+        check(vm.erase_interval(*mid), "022p: erase mid interval");
+        KURD_t tk{};
+        check(ummu_interval_teardown_sweep(mid, tk).result ==
+                  result_code::SUCCESS,
+              "022p: teardown_sweep mid succeeds");
+        check_u64(h->refcount, 2, "022p: mid unbind leaves 2 bindings");
+        check_u64((uint64_t)g_host_fpa_frames_outstanding,
+                  (uint64_t)(fpa_before - 1),
+                  "022p: sweep reclaims orphan private frame");
+        check_u64(h4_tree_chunks(pf), 2,
+                  "022p: sweep removes only orphan chunk 4096");
+        chunk* gone = nullptr;
+        chunk* keep0 = nullptr;
+        chunk* keep2 = nullptr;
+        {
+            spinlock_interrupt_about_guard g(pf->host.lock);
+            gone = pf->tree.pages.find(4096);
+            keep0 = pf->tree.pages.find(0);
+            keep2 = pf->tree.pages.find(8192);
+        }
+        check(gone == nullptr, "022p: orphan chunk 4096 gone");
+        check(keep0 != nullptr && keep2 != nullptr,
+              "022p: covered chunks 0/8192 kept");
+        check_u64(keep0 ? keep0->map_count : 99, 1,
+                  "022p: left chunk map_count stays 1");
+        check_u64(keep2 ? keep2->map_count : 99, 1,
+                  "022p: right chunk map_count stays 1");
+    }
+
+    /* CONTENT_INODE sweep：共享页缓存不释放 chunk。 */
+    {
+        const int src_frames = g_frames_outstanding;
+        const uint64_t src_chunks = h3_tree_chunks(src);
+        ummu_proxy_sweep_holes(&src->host);
+        check_u64(h3_tree_chunks(src), src_chunks,
+                  "022p: inode sweep keeps page-cache chunks");
+        check_u64((uint64_t)g_frames_outstanding, (uint64_t)src_frames,
+                  "022p: inode sweep frees no tmpfs frames");
+        check_u64(info->nr_pages, 3, "022p: inode sweep keeps nr_pages");
+        /* 源内容/页缓存保持可读（卷须未被 sweep 破坏） */
+        uint8_t back[16] = {};
+        check(tmpfs_pages_read(src, 4096, back, sizeof back) ==
+                  (int64_t)sizeof back,
+              "022p: source page 1 still readable");
+        bool same = true;
+        for (size_t i = 0; i < sizeof back; ++i)
+            if (back[i] != data[4096 + i]) same = false;
+        check(same, "022p: source page 1 content preserved");
+    }
+
+    /* 收尾：左/右两段 PTE 撤除 + teardown，最后一个 unbind 释放 private host。 */
+    {
+        ummu_unmap_result lr{};
+        check(ummu_interval_unmap_range(host_fake_as_ptr(), iv,
+                                        iv->vbase, iv->vend, &lr).result ==
+                  result_code::SUCCESS,
+              "022p: unmap left range");
+        check(ummu_interval_unmap_range(host_fake_as_ptr(), right,
+                                        right->vbase, right->vend, &lr).result ==
+                  result_code::SUCCESS,
+              "022p: unmap right range");
+        check_u64(host_fake_as_pte_count(), 0, "022p: no fake PTE left");
+        check(vm.erase_interval(*iv) && vm.erase_interval(*right),
+              "022p: erase left/right intervals");
+        KURD_t tk{};
+        check(ummu_interval_teardown(iv, tk).result == result_code::SUCCESS,
+              "022p: teardown left");
+        check_u64(h->refcount, 1, "022p: right binding keeps host alive");
+        check(ummu_interval_teardown(right, tk).result == result_code::SUCCESS,
+              "022p: teardown right releases private host");
+        check_u64(src->i_count, src_ref_with_host - 1,
+                  "022p: private host release drops source inode ref");
+        check_u64((uint64_t)g_host_fpa_frames_outstanding, 0,
+                  "022p: all private FPA frames freed");
+    }
+
+    /* USER_MAP file_bytes==0 且 source_off > i_size 允许；ELF 仍拒绝。 */
+    {
+        KURD_t uk{};
+        content_host_t* hu = vfs_private_file_create(
+            src, 16384, 0, 4096, PRIVATE_FILE_USER_MAP, uk);
+        check(hu != nullptr && uk.result == result_code::SUCCESS,
+              "022p: USER_MAP file_bytes=0 source_off>i_size allowed");
+        if (hu) {
+            KURD_t lk{};
+            chunk* c = hu->ops->chunk_load_or_found(hu, 0, &lk);
+            check(c == nullptr && lk.result != result_code::SUCCESS,
+                  "022p: empty-by-offset USER_MAP page load fails (kill path)");
+            KURD_t dk{};
+            (void)ummu_host_put(hu, dk);
+        }
+        KURD_t ek{};
+        check(vfs_private_file_create(src, 16384, 0, 4096,
+                                      PRIVATE_FILE_ELF_TAIL, ek) == nullptr,
+              "022p: ELF_TAIL source_off>i_size still rejected");
+        check_u64(src->i_count, src_ref_with_host - 1,
+                  "022p: create checks leave source ref unchanged");
+    }
+
+    /* 源 truncate 后的未驻留页按当前 i_size 判越 EOF；保留页尾零。 */
+    {
+        file_t* ft = nullptr;
+        check(vfs_open(view, nullptr, "/pt", O_CREAT | O_RDWR, 0644, &ft) == 0,
+              "022p: create /pt");
+        if (ft) {
+            inode_t* ti = ft->f_inode;
+            static uint8_t tdata[8192];
+            for (size_t i = 0; i < sizeof tdata; ++i)
+                tdata[i] = static_cast<uint8_t>((i * 53u + 9u) & 0xffu);
+            check(vfs_write(ft, tdata, sizeof tdata) ==
+                      (int64_t)sizeof tdata,
+                  "022p: write /pt 2 pages");
+            KURD_t pk{};
+            content_host_t* ph = vfs_private_file_create(
+                ti, 0, 8192, 8192, PRIVATE_FILE_USER_MAP, pk);
+            check(ph != nullptr, "022p: create /pt private USER_MAP");
+            if (ph) {
+                check(vfs_truncate(view, nullptr, "/pt", 100) == 0,
+                      "022p: truncate /pt to 100");
+                KURD_t lk0{};
+                chunk* c0 = ph->ops->chunk_load_or_found(ph, 0, &lk0);
+                check(c0 != nullptr && lk0.result == result_code::SUCCESS,
+                      "022p: retained page 0 loads after truncate");
+                if (c0) {
+                    uint8_t* p = h4_page_va(c0);
+                    bool ok = (std::memcmp(p, tdata, 100) == 0);
+                    for (size_t i = 100; i < 4096; ++i)
+                        if (p[i] != 0) ok = false;
+                    check(ok, "022p: truncated partial page tail zero-filled");
+                    spinlock_interrupt_about_guard g(ph->lock);
+                    if (c0->pin_count > 0) --c0->pin_count;
+                }
+                KURD_t lk1{};
+                chunk* c1 = ph->ops->chunk_load_or_found(ph, 4096, &lk1);
+                check(c1 == nullptr && lk1.result != result_code::SUCCESS,
+                      "022p: unseeded truncated page 4096 fails (EOF kill)");
+                KURD_t dk{};
+                (void)ummu_host_put(ph, dk);
+            }
+            vfs_file_put(ft);
+            check(vfs_unlink(view, nullptr, "/pt") == 0, "022p: unlink /pt");
+        }
+    }
+
+    vfs_file_put(f);
+    check(vfs_unlink(view, nullptr, "/p") == 0, "022p: unlink /p");
+    check_u64(info->nr_pages, 0, "022p: all tmpfs pages released");
+    check_u64((uint64_t)g_frames_outstanding, (uint64_t)base_frames,
+              "022p: no tmpfs frame leak");
+    check_u64((uint64_t)g_host_fpa_frames_outstanding, 0,
+              "022p: no private FPA frame leak");
+    check_u64(host_fake_as_pte_count(), 0, "022p: no fake PTE left at end");
+
+    root_ino->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "022p: umount /");
+    vfs_view_put(view);
+}
+
 int main()
 {
     {
@@ -5992,6 +6327,9 @@ int main()
 
     // ── 14t. 0.2.2 第一阶段：失效顺序 / map_count 对称 / range_page_ok ──
     test_vfs_022_phase1();
+
+    // ── 14u. 0.2.2 第 3 步：private_file sweep / partial split host_off / mprotect ──
+    test_vfs_022_phase2();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

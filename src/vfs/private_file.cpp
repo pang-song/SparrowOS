@@ -93,21 +93,6 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
 
     private_file_t* pf = host_as_private_file(h);
 
-    /* R-02：用户文件映射模式下，整页落在文件有效范围之外
-     * （page_off >= align_up(file_bytes)）必须缺页失败，不得静默给零页。
-     * 最后部分页内 [file_bytes, page_end) 的零填充仍合法；ELF_TAIL 模式
-     * 保留既有 BSS/尾零整页零页语义。 */
-    if (pf->mode == PRIVATE_FILE_USER_MAP) {
-        const uint64_t file_pages_end =
-            (pf->file_bytes > UINT64_MAX - kPageMask)
-                ? UINT64_MAX
-                : ((pf->file_bytes + kPageMask) & ~kPageMask);
-        if (off >= file_pages_end) {
-            *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-            return nullptr;
-        }
-    }
-
     /* 1) host.lock 内查树快路径。 */
     chunk* hit_chunk = nullptr;
     bool saw_nonresident = false;
@@ -134,6 +119,37 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
         return nullptr;
     }
 
+    /* 1b) R-02：用户文件映射模式下，整页落在文件有效范围之外
+     * （page_off >= align_up(file_bytes)）必须缺页失败，不得静默给零页。
+     * 最后部分页内 [file_bytes, page_end) 的零填充仍合法；ELF_TAIL 模式
+     * 保留既有 BSS/尾零整页零页语义。
+     *
+     * 源被 truncate 缩短时，未驻留页按「当前 i_size 与 mmap 时 file_bytes
+     * 快照的较小值」判定越 EOF（访问被截页 → 缺页失败走 kill 口径）；
+     * 已驻留私有页在上面快路径直接返回，不做 source→private 反查、也不
+     * 回写/失效（R-02 版本边界）。源 i_size 快照在锁外取 i_lock，不持
+     * host.lock。 */
+    uint64_t seed_bytes = pf->file_bytes;
+    if (pf->mode == PRIVATE_FILE_USER_MAP) {
+        uint64_t src_size = 0;
+        if (pf->source_inode != nullptr) {
+            spinlock_interrupt_about_guard ig(pf->source_inode->i_lock);
+            src_size = pf->source_inode->i_size;
+        }
+        const uint64_t avail = (src_size > pf->source_off)
+                                   ? (src_size - pf->source_off)
+                                   : 0;
+        if (seed_bytes > avail) seed_bytes = avail;
+        const uint64_t file_pages_end =
+            (seed_bytes > UINT64_MAX - kPageMask)
+                ? UINT64_MAX
+                : ((seed_bytes + kPageMask) & ~kPageMask);
+        if (off >= file_pages_end) {
+            *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+            return nullptr;
+        }
+    }
+
     /* 2) 未命中：锁外分配 1 页（order=0，user_anonymous，exact）并清零整页。 */
     KURD_t alloc_kurd{};
     const phyaddr_t pa = FreePagesAllocator::alloc(
@@ -149,8 +165,8 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
     /* 3) 锁外从源 inode 懒播种 [0, n)：C9 两个都是（D13）——不分配源页、
      * 不回填源页缓存；源读取绝不在持 private_file.host.lock 时进行。
      * 页尾 [n, 4096) 保持 0（文件尾碎屑/BSS/页内 padding 零填充）。 */
-    if (pf->file_bytes > off) {
-        uint64_t n = pf->file_bytes - off;
+    if (seed_bytes > off) {
+        uint64_t n = seed_bytes - off;
         if (n > kPageSize) n = kPageSize;
 
         uint8_t* dst = static_cast<uint8_t*>(kva);
@@ -329,14 +345,20 @@ content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
     if (file_bytes > window_bytes) return fail(UMMU_FETCH_INVALID_PARAM);
     if (source_off > ~0ull - file_bytes) return fail(UMMU_FETCH_INVALID_PARAM);
 
-    /* i_size 快照（i_lock）；不在持 host.lock 时读取。 */
-    uint64_t src_size = 0;
-    {
-        spinlock_interrupt_about_guard g(src->i_lock);
-        src_size = src->i_size;
-    }
-    if (source_off > src_size || file_bytes > src_size - source_off) {
-        return fail(UMMU_FETCH_INVALID_PARAM);
+    /* i_size 快照（i_lock）；不在持 host.lock 时读取。
+     * D7/R-02：USER_MAP 且 file_bytes == 0（空文件 / offset >= i_size 的
+     * 越 EOF 映射）允许 source_off 超过当前 i_size，仍已校验对齐/无溢出；
+     * 越 EOF 页由 chunk_load_or_found 在缺页时拒绝并走 kill 口径。
+     * ELF_TAIL 与 file_bytes>0 保持既有「source_off+file_bytes <= i_size」约束。 */
+    if (!(mode == PRIVATE_FILE_USER_MAP && file_bytes == 0)) {
+        uint64_t src_size = 0;
+        {
+            spinlock_interrupt_about_guard g(src->i_lock);
+            src_size = src->i_size;
+        }
+        if (source_off > src_size || file_bytes > src_size - source_off) {
+            return fail(UMMU_FETCH_INVALID_PARAM);
+        }
     }
 
     vfs_inode_get(src);

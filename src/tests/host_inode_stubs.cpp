@@ -67,6 +67,7 @@ extern "C" uint64_t read_gs_u64(uint64_t index)
 namespace {
 
 std::unordered_map<uint64_t, uint64_t> g_fake_ptes;   /* vpn -> ppn */
+std::unordered_map<uint64_t, pgaccess> g_fake_prots;  /* vpn -> 当前 PTE 权限 */
 char g_fake_as_sentinel_storage;
 
 KURD_t fake_as_success()
@@ -89,6 +90,8 @@ uint64_t g_host_fake_as_disable_calls = 0;
 uint64_t g_host_fake_as_invalidate_calls = 0;
 uint64_t g_host_fake_as_invalidate_pages = 0;
 uint64_t g_host_fake_as_enable_pages = 0;
+uint64_t g_host_fake_as_protect_calls = 0;
+uint64_t g_host_fake_as_protect_pages = 0;
 void (*g_host_fake_as_disable_hook)(uint64_t vpn, uint64_t npages) = nullptr;
 
 AddressSpace* host_fake_as_ptr()
@@ -99,16 +102,28 @@ AddressSpace* host_fake_as_ptr()
 void host_fake_as_reset()
 {
     g_fake_ptes.clear();
+    g_fake_prots.clear();
     g_host_fake_as_disable_calls = 0;
     g_host_fake_as_invalidate_calls = 0;
     g_host_fake_as_invalidate_pages = 0;
     g_host_fake_as_enable_pages = 0;
+    g_host_fake_as_protect_calls = 0;
+    g_host_fake_as_protect_pages = 0;
     g_host_fake_as_disable_hook = nullptr;
 }
 
 uint64_t host_fake_as_pte_count()
 {
     return static_cast<uint64_t>(g_fake_ptes.size());
+}
+
+bool host_fake_as_get_prot(uint64_t vpn, pgaccess* out)
+{
+    if (out == nullptr) return false;
+    auto it = g_fake_prots.find(vpn);
+    if (it == g_fake_prots.end()) return false;
+    *out = it->second;
+    return true;
 }
 
 KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
@@ -122,12 +137,18 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
         auto it = g_fake_ptes.find(vpn);
         if (it == g_fake_ptes.end()) {
             g_fake_ptes.emplace(vpn, ppn);
+            g_fake_prots[vpn] = interval.access;
             if (stats != nullptr) ++stats->pte_new;
             ++g_host_fake_as_enable_pages;
         } else if (it->second != ppn) {
             it->second = ppn;
+            g_fake_prots[vpn] = interval.access;
             if (stats != nullptr) ++stats->pte_new;
             ++g_host_fake_as_enable_pages;
+        } else {
+            /* 同 ppn 重映射也刷新权限（mprotect/恢复路径由 protect 负责，
+             * 这里保持 fake PTE 权限与最后一次 enable 一致）。 */
+            g_fake_prots[vpn] = interval.access;
         }
     }
     return ok;
@@ -148,7 +169,21 @@ KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval,
         if (it == g_fake_ptes.end()) continue;   /* 未映射：跳过 */
         if (it->second != ppn) return fake_as_fail();   /* 一致性违例 */
         g_fake_ptes.erase(it);
+        g_fake_prots.erase(vpn);
         if (stats != nullptr) ++stats->pte_cleared;
+    }
+    return fake_as_success();
+}
+
+KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+                                            pgaccess access)
+{
+    ++g_host_fake_as_protect_calls;
+    for (uint64_t i = 0; i < npages; ++i) {
+        const uint64_t v = vpn + i;
+        if (g_fake_ptes.find(v) == g_fake_ptes.end()) continue;
+        g_fake_prots[v] = access;
+        ++g_host_fake_as_protect_pages;
     }
     return fake_as_success();
 }

@@ -18,6 +18,7 @@
 #include "vfs/fd_table.h"       /* M3-1：fd 表（fd≥3 → file_t* 红黑树） */
 #include "Scheduler/process.h"  /* process::fds / fd_lock 的真实布局 */
 #include "abi/usercall_abi.h"   /* VFS errno 数值（EINVAL_V/EBUSY_V/...） */
+#include "user/mmap_validate.h" /* 0.2.2：mmap 纯参数/文件模式校验（宿主可测） */
 
 #include <cstddef>
 #include <cstdio>
@@ -1154,6 +1155,109 @@ static void test_fd_table_get()
     delete p;
 }
 
+// ── 18. 0.2.2 第 3 步：mmap 纯校验 helper（文件 fd/prot/flags/offset/访问模式）──
+static void test_mmap_validate()
+{
+    using namespace usys_mmap;
+    args a{};
+    plan p{};
+
+    auto rc_of = [&](void) -> int64_t { return validate_args(a, &p); };
+
+    a = args{};
+    a.length = 4096;
+    a.prot = USER_PROT_READ;
+    a.flags = USER_MAP_PRIVATE | USER_MAP_ANONYMOUS;
+    a.fd = static_cast<uint64_t>(-1LL);
+    a.offset = 0;
+    check(rc_of() == 0, "mmapv: anon private valid -> 0");
+    check(!p.file_backed && p.npages == 1 && p.bytes == 4096,
+          "mmapv: anon plan fields");
+
+    a.length = 0;
+    check(rc_of() == -EINVAL_V, "mmapv: length==0 -> EINVAL");
+    a.length = ~0ull;
+    check(rc_of() == -ENOMEM_V, "mmapv: length overflow -> ENOMEM");
+    a.length = 4096;
+    a.prot = 0x8;
+    check(rc_of() == -EINVAL_V, "mmapv: unknown prot -> EINVAL");
+    a.prot = USER_PROT_READ;
+    a.flags = USER_MAP_PRIVATE | USER_MAP_ANONYMOUS | 0x100;
+    check(rc_of() == -EINVAL_V, "mmapv: unknown flags -> EINVAL");
+    a.flags = USER_MAP_PRIVATE | USER_MAP_ANONYMOUS;
+    a.offset = 1;
+    check(rc_of() == -EINVAL_V, "mmapv: unaligned offset -> EINVAL");
+    a.offset = 0;
+    a.fd = 3;
+    check(rc_of() == -EINVAL_V, "mmapv: anon fd != -1 -> EINVAL");
+    a.fd = static_cast<uint64_t>(-1LL);
+    a.offset = 4096;
+    check(rc_of() == -EINVAL_V, "mmapv: anon offset != 0 -> EINVAL");
+    a.offset = 0;
+    a.flags = USER_MAP_SHARED | USER_MAP_ANONYMOUS;
+    check(rc_of() == -EOPNOTSUPP_V, "mmapv: shared anon -> EOPNOTSUPP");
+    a.flags = USER_MAP_PRIVATE | USER_MAP_ANONYMOUS | USER_MAP_FIXED;
+    check(rc_of() == -EOPNOTSUPP_V, "mmapv: fixed anon -> EOPNOTSUPP");
+    a.flags = USER_MAP_PRIVATE | USER_MAP_SHARED;
+    check(rc_of() == -EINVAL_V, "mmapv: both private/shared -> EINVAL");
+    a.flags = 0;
+    check(rc_of() == -EINVAL_V, "mmapv: neither private/shared -> EINVAL");
+
+    /* 文件 MAP_PRIVATE：允许 fd>=0 与 offset 页对齐；bad fd 基础校验 EBADF */
+    a.flags = USER_MAP_PRIVATE;
+    a.fd = 3;
+    a.offset = 4096;
+    check(rc_of() == 0, "mmapv: file private fd=3 off=4096 valid");
+    check(p.file_backed && p.fd == 3 && p.offset == 4096,
+          "mmapv: file plan marks file_backed/fd/offset");
+    a.fd = static_cast<uint64_t>(-1LL);
+    check(rc_of() == -EBADF_V, "mmapv: file private fd=-1 -> EBADF");
+    a.fd = static_cast<uint64_t>(-2LL);
+    check(rc_of() == -EBADF_V, "mmapv: file private fd=-2 -> EBADF");
+    a.fd = 0x80000000ull;
+    check(rc_of() == -EBADF_V, "mmapv: file fd out of int range -> EBADF");
+    a.fd = 3;
+    a.offset = 4097;
+    check(rc_of() == -EINVAL_V, "mmapv: file offset unaligned -> EINVAL");
+    a.offset = 0;
+    a.flags = USER_MAP_PRIVATE | USER_MAP_FIXED;
+    check(rc_of() == -EOPNOTSUPP_V, "mmapv: file fixed -> EOPNOTSUPP");
+    a.flags = USER_MAP_SHARED;
+    check(rc_of() == -EOPNOTSUPP_V, "mmapv: file shared -> EOPNOTSUPP");
+
+    /* hint addr */
+    a.flags = USER_MAP_PRIVATE | USER_MAP_ANONYMOUS;
+    a.fd = static_cast<uint64_t>(-1LL);
+    a.addr = 1;
+    check(rc_of() == -EINVAL_V, "mmapv: hint unaligned -> EINVAL");
+    a.addr = 0x0000800000000000ull;
+    check(rc_of() == -ENOMEM_V, "mmapv: hint crosses user half -> ENOMEM");
+
+    /* check_file：类型 + 打开模式 */
+    const uint32_t reg = static_cast<uint32_t>(S_IFREG) | 0644u;
+    const uint32_t dir = static_cast<uint32_t>(S_IFDIR) | 0755u;
+    const uint32_t chr = static_cast<uint32_t>(S_IFCHR) | 0666u;
+    check(check_file(reg, O_RDONLY, USER_MAP_PRIVATE, USER_PROT_READ) == 0,
+          "mmapv file: REG O_RDONLY PROT_READ -> 0");
+    check(check_file(reg, O_RDONLY, USER_MAP_PRIVATE,
+                     USER_PROT_READ | USER_PROT_WRITE) == 0,
+          "mmapv file: REG O_RDONLY MAP_PRIVATE PROT_WRITE -> 0 (Linux)");
+    check(check_file(reg, O_WRONLY, USER_MAP_PRIVATE, USER_PROT_READ) ==
+              -EACCES_V,
+          "mmapv file: REG O_WRONLY PROT_READ -> EACCES");
+    check(check_file(reg, O_RDONLY, USER_MAP_SHARED, USER_PROT_WRITE) ==
+              -EACCES_V,
+          "mmapv file: REG O_RDONLY MAP_SHARED PROT_WRITE -> EACCES");
+    check(check_file(reg, O_RDWR, USER_MAP_SHARED, USER_PROT_WRITE) == 0,
+          "mmapv file: REG O_RDWR MAP_SHARED PROT_WRITE -> 0");
+    check(check_file(dir, O_RDONLY, USER_MAP_PRIVATE, USER_PROT_READ) ==
+              -EINVAL_V,
+          "mmapv file: DIR -> EINVAL");
+    check(check_file(chr, O_RDONLY, USER_MAP_PRIVATE, USER_PROT_READ) ==
+              -ENODEV_V,
+          "mmapv file: CHR -> ENODEV");
+}
+
 int main()
 {
     test_layout();
@@ -1175,6 +1279,7 @@ int main()
     test_fd_table_unbounded();
     test_fd_table_share();
     test_fd_table_get();
+    test_mmap_validate();
 
     std::printf("pass=%d fail=%d\n", g_pass, g_fail);
     if (g_fail == 0) {

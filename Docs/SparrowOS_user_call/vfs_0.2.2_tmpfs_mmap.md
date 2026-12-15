@@ -361,6 +361,104 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
   `ummu_bind` 回退用例；宿主桩用假 `AddressSpace` 模拟 PTE 表并统计
   `pte_new/pte_cleared/disable/invalidate` 调用。
 
+### 5.5 第二阶段实现收口记录（2026-12-15，draft 同步）
+
+> 对应 §6 第 3 步：**syscall 接入文件背衬 MAP_PRIVATE + munmap/mprotect 文件背衬
+> 通用化 + sweep 收口 + 用户态分组 A/C 验收**。本阶段**不实现 MAP_SHARED 文件
+> 背衬**（仍 -EOPNOTSUPP），`msync` 保持移出（无常量/shim/分派）。
+
+- **mmap 校验与顺序（D4 第一刀 / MM-11/12/13/14）**：纯参数/文件模式校验抽到
+  `src/include/user/mmap_validate.h`（宿主可测），`syscall.cpp::mmap_check` 只做
+  pgaccess 映射与日志；顺序固定为：
+  1. `length==0 → -EINVAL`；`length`/页数溢出 → `-ENOMEM`；
+  2. `prot` 白名单仅 R/W/X（未知位 `-EINVAL`，允许 W+X）；
+  3. `flags` 白名单仅 SHARED/PRIVATE/FIXED/ANONYMOUS（未知位 `-EINVAL`）；
+  4. PRIVATE/SHARED 必须恰好一个（同时有/都没有 `-EINVAL`）；
+  5. `offset` 非页对齐 → `-EINVAL`；
+  6. `fd` 基础校验：anon 必须 `fd==-1 && offset==0`（否则 `-EINVAL`）；
+     file 的 fd 必须可表达为非负 int（`-1`/负值/越界 → `-EBADF`）；
+  7. `MAP_FIXED → -EOPNOTSUPP`；`MAP_SHARED`（anon 或文件）→ `-EOPNOTSUPP`；
+  8. `addr` hint 非页对齐 → `-EINVAL`，越用户低半区 / 长度跨界 → `-ENOMEM`。
+  随后文件路径在 `do_mmap` 里经 `vfs_fd_get` 取临时 `file_t` 引用（坏 fd /
+  表项不存在 → `-EBADF`；锁纪律见下），用 `usys_mmap::check_file` 判：
+  `SPARROW_S_ISREG(i_mode)` 才允许；目录 → `-EINVAL`；设备/其他特殊 → `-ENODEV`；
+  `PROT_READ` 需 fd 可读（`O_RDONLY`/`O_RDWR`），否则 `-EACCES`；
+  `MAP_SHARED+PROT_WRITE` 需 fd 可写（本阶段 shared 已先拒，规则写全供下一阶段用），
+  否则 `-EACCES`；`MAP_PRIVATE+PROT_WRITE` 按 Linux **不要求** fd 可写（写只进
+  私有副本）。不涉及 uid/gid 权限补课。
+  **mmap 进 SHADOW_TABLE**：文件背衬要取 `process::fd_lock`（`kmutex`，可睡眠），
+  不能在旧 IF=0 直通路径跑，故 `mmap` 与既有 VFS 调用一样走 priv shadow（IF=1）；
+  `vfs_fd_get` 内部拿放 `fd_lock` 后即返回，随后才取 `i_lock` 建 private host，
+  不新增嵌套锁边。临时 file 引用跨 `mmap_reserve_va/mmap_install` 持有，
+  `private_file_create` 自取 inode 引用后才 `vfs_file_put`。
+- **mmap 安装与回滚（RR-02/D7）**：文件 `MAP_PRIVATE` 按
+  `source_off=offset`、`file_bytes=min(bytes, max(0, i_size-offset))`（`i_lock`
+  快照）、`window_bytes=bytes`、`host_off=0` 建 `private_file_t`
+  （`PRIVATE_FILE_USER_MAP`），只建 interval + binding，不预建 PTE/chunk，
+  `fault=ummu_fault_default`；失败路径先 interval teardown/erase，再
+  `ummu_host_put` 放弃创建引用（工厂自身失败已回滚 inode ref）。
+  `vfs_private_file_create` 放宽 `USER_MAP && file_bytes==0`：允许 `source_off >
+  src_size`（空文件 / `offset>=i_size` 映射），仍校验 4K 对齐/窗口/无溢出；
+  `ELF_TAIL` 与 `file_bytes>0` 的既有 `source_off+file_bytes <= i_size` 约束不变。
+  `private_file::chunk_load_or_found` 的 USER_MAP 模式保留「已驻留私有页走快路径、
+  不做 source→private 反查/失效」的 R-02 版本边界；**未驻留页**缺页时按
+  `min(mmap 时 file_bytes 快照, max(0, 当前 i_size - source_off))` 判定越 EOF：
+  整页越 EOF → `PAGE_BAD_OFFSET` 错误 KURD → 既有 `ummu_fault_default` →
+  `ummu_fault_kill_current`（SIGBUS 下位替代）；最后部分页 `[seed, page_end)` 零填充。
+  因此源 truncate 后：已播种页/PTE 保留旧私有内容（版本边界），未播种的被截页
+  访问走 #PF kill。
+- **munmap 文件背衬通用化（LF-01/02）**：`do_munmap` 去掉第一遍的
+  `host_is_file_backed` 整笔 `-EINVAL` 拒绝（仅保留段数预检）；整段/部分挖洞
+  都走 `ummu_interval_split`（binding 跨切点时右半 `host_off` 平移、rmap 双归属、
+  host refcount 对称）→ `unmap_interval_ptes`（`ummu_interval_unmap_range`，
+  全部 klass 按 host 树 chunk 几何清 PTE + TLB 失效 + 精确扣 `map_count`）→
+  erase + `ummu_interval_teardown_sweep`。
+- **sweep 收口（R-08）**：`ummu_proxy_sweep_holes` 不再只服务 ANON：
+  · `CONTENT_INODE`：共享页缓存，**直接返回、不释放任何 chunk**；
+  · `CONTENT_PRIVATE_FILE`：允许回收不再被任何 binding 覆盖且
+    `pin_count==0 && map_count==0` 的私有 chunk：锁内摘链，锁外统一
+    `retire_chunk`（仅 RESIDENT 帧 `FreePagesAllocator::free`，不把非驻留槽编码
+    当帧 free），**不产生 tmpfs 计费动作、不回扣 anon obs**；
+  · `CONTENT_ANON`：保持帧 free + delete + `obs_anon_free`。
+  `ummu_interval_teardown_sweep` 仍在 unbind 前快照 survivor（按 host 归并绑定数、
+  以 `refcount > bind_count` 判存活），部分 munmap 后存活 private_file host 的
+  空洞 chunk 在 PTE 撤除后立即回收；整段 munmap 最后一个 unbind 触发
+  `private_file_release`（私有 chunk 帧 + 源 inode 引用归还）。teardown 路径
+  同样经 `ummu_interval_unmap_range` 清 PTE/TLB 后再 unbind/release。
+- **mprotect 文件背衬（D8/LF-14）**：去掉 `host_is_file_backed` 整笔 `-EINVAL`
+  拒绝，保留两遍式（第一遍整段覆盖性 + 段数预检；第二遍 split + 改
+  `interval->prot` + 收集范围），PTE 刷新仍放 vm 锁外用
+  `protect_low_half_range` 原位改权限；private/shared 均适用，失败不半改元数据。
+  未驻留页将来 #PF 直接取新的 `interval->prot`。
+- **TCG TLB 失效兜底（验收发现）**：第一阶段非当前 AS 的
+  `invalidate_low_half_range` / `protect_low_half_range` 直接执行 `invpcid`；
+  TCG `-cpu max` 未暴露 INVPCID 时 #UD → panic（旧 `vfs_ns_smoke` 也触发）。
+  现按 CPUID.7.0:EBX[10] 能力门：有 INVPCID 用 type 3；无则关中断下清
+  `CR4.PGE` 再恢复触发当前逻辑处理器整 TLB 刷新（语义等价单核 all-context）。
+  不改锁序、不加新锁；单机多核跨 AS shootdown 仍沿用既有口径（R-07）。
+- **测试**：
+  - 宿主：`run_vfs_host` 新增 `mmap_validate`（flags/prot/offset/fd 顺序、
+    文件 REG/DIR/CHR 与打开模式、MAP_PRIVATE 读只读 fd 允许写）；`run_tmpfs_host`
+    新增 022 phase2（3 页 private host split host_off 0/4096/8192、mprotect fake
+    PTE prot 只改中页、mid partial unmap + teardown_sweep 回收孤儿帧且保留左右
+    chunk、inode sweep 不丢页缓存、USER_MAP `file_bytes=0 + source_off>i_size`
+    允许/ELF 拒绝、源 truncate 后未驻留页越 EOF/保留页尾零）。
+  - 用户态：新增 `userland/0.1/apps/{ummap_file,ummap_trunc_kill,ummap_eof_kill}`
+    + `scripts/kshell/vfs_mmap_smoke.txt` + initramfs 配置；`ummap_file` 覆盖
+    T-MM-02/03/06/07/10①/11/12/13/14 与 mprotect 文件背衬，全过打印
+    `UMMAP_ALL_OK` + exit(0)，失败 `UMMAP_FAIL <stage>` + exit(5)；两个 kill 程序
+    在独立 SCRIPT 条目判 `termination kind=fault vec=14(PF) status=142`。
+    `run-script.sh` 默认只跑 `/scripts/smoke.txt`，本验收显式传
+    `--script /scripts/vfs_mmap_smoke.txt`（脚本已随 initramfs 打包）。
+  - 新 `umem` 回归：4c 文件背衬 mprotect 旧断言（必须 -EINVAL）随 D8 改为
+    `mprotect(.text, P, R|X)==0`（保持可执行）；脚本注释同步。
+  - T-MM-10② 的物理帧复用证明（LF-07）：共享映射路径尚未实现（本阶段仅 private），
+    且 R-02 明确 private_file 源 truncate 不反查已播种私有页，故用户态复用场景
+    留待 `MAP_SHARED` 阶段；宿主单测已锁 truncate/punch「先失效后 release」顺序。
+  - T-MM-11 在 `MAP_PRIVATE` 下的适用变体：源页写驻留后映射未 touch，punch 后
+    源页释放（`nr_pages` 回落）、pread 与首次缺页映射都读 0；已播种私有页不随
+    源 punch 改变（与源 truncate 同一版本边界）。
+
 ---
 
 ## 6. 建议推进顺序（先过规划，再谈实现）

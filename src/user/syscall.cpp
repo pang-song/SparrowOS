@@ -42,8 +42,10 @@
 #include "ktime.h"                            // 睡眠日志时间戳（只读）
 #include "user/user_obs.h"                    // 每任务 syscall 观测账本
 #include "user/user_mem.h"                    // ARCH_GET_* 写用户指针（0.1）
+#include "user/mmap_validate.h"                // mmap 纯参数/文件模式校验（宿主可测）
 #include "vfs/fd_table.h"                     // 每进程 fd 红黑树（0.2.0.1，M3-1）
 #include "vfs/file.h"                         // vfs_file_get / vfs_file_put
+#include "vfs/private_file.h"                 // 0.2.2：文件 MAP_PRIVATE 绑 private_file_t
 #include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat / stat / statfs / fsync
 #include "vfs/readdir.h"                      // vfs_getdents（0.2.0.2 J4）
 #include "vfs/cwd.h"                          // vfs_chdir / vfs_getcwd（D-1）
@@ -76,16 +78,6 @@ pgaccess prot_to_pgaccess(uint64_t prot)
     a.is_global      = 0;
     a.cache_strategy = WB;
     return a;
-}
-
-/* H-5：按 canonical klass 判断文件背衬宿主（Inode / private_file_t）。
- * 旧 UMMU_PROXY_FILE 标记已随 H1 image host 淘汰；mprotect / munmap 对文件
- * 背衬范围保持整笔 -EINVAL 语义。 */
-inline bool host_is_file_backed(const content_host_t* host)
-{
-    if (host == nullptr) return false;
-    return host->klass == CONTENT_INODE ||
-           host->klass == CONTENT_PRIVATE_FILE;
 }
 
 /* 用户默认 RW 页属性（heap 段）：用户页、可读写、不可执行、非 global、WB。 */
@@ -156,86 +148,32 @@ void destroy_mmap_interval(process* p, ummu_interval_t* iv)
  * 2026-12-08 拆分：参数校验 / VA 占位 / 安装三段独立，do_mmap 只做编排。
  * ════════════════════════════════════════════════════════════════════════ */
 
-struct mmap_args {
-    uint64_t addr, length, prot, flags, fd, offset;
-};
+using mmap_args = usys_mmap::args;
 
 struct mmap_plan {
+    usys_mmap::plan core;
     uint64_t npages = 0;
     uint64_t bytes  = 0;
     pgaccess prot{};
 };
 
-/* 参数校验（errno 表见 mmap_munmap_exit_v0.0.0_draft.md §2.3）。
+/* 参数校验（纯逻辑在 user/mmap_validate.h，宿主可测）。
  * 成功返回 0 并填 plan；失败返回负 errno。 */
 int64_t mmap_check(const mmap_args& a, mmap_plan* plan)
 {
-    if (a.length == 0) {
-        pr_warn("[usys] mmap: length==0 -> EINVAL\n");
-        return -EINVAL_V;
+    int64_t rc = usys_mmap::validate_args(a, &plan->core);
+    if (rc < 0) {
+        pr_warn("[usys] mmap: bad args len=0x%llx prot=0x%llx flags=0x%llx "
+                "fd=%lld offset=0x%llx -> %lld\n",
+                (unsigned long long)a.length, (unsigned long long)a.prot,
+                (unsigned long long)a.flags,
+                (long long)(int64_t)a.fd,
+                (unsigned long long)a.offset, (long long)rc);
+        return rc;
     }
-    if (a.length > UINT64_MAX - PAGE_MASK_4K) {
-        pr_warn("[usys] mmap: length overflow -> ENOMEM\n");
-        return -ENOMEM_V;
-    }
-    const uint64_t npages = (a.length + PAGE_MASK_4K) >> 12;
-    if (npages == 0 || npages > (UINT64_MAX >> 12)) {
-        pr_warn("[usys] mmap: page count overflow -> ENOMEM\n");
-        return -ENOMEM_V;
-    }
-    const uint64_t bytes = npages << 12;
-
-    if (a.prot & ~(USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC)) {
-        pr_warn("[usys] mmap: bad prot=0x%llx -> EINVAL\n",
-                (unsigned long long)a.prot);
-        return -EINVAL_V;
-    }
-    const uint64_t known_flags = USER_MAP_SHARED | USER_MAP_PRIVATE |
-                                 USER_MAP_FIXED  | USER_MAP_ANONYMOUS;
-    if (a.flags & ~known_flags) {
-        pr_warn("[usys] mmap: unknown flags=0x%llx -> EINVAL\n",
-                (unsigned long long)a.flags);
-        return -EINVAL_V;
-    }
-    if ((a.flags & USER_MAP_ANONYMOUS) == 0) {
-        pr_warn("[usys] mmap: no MAP_ANONYMOUS -> EINVAL\n");
-        return -EINVAL_V;
-    }
-    const bool want_private = (a.flags & USER_MAP_PRIVATE) != 0;
-    const bool want_shared  = (a.flags & USER_MAP_SHARED)  != 0;
-    if (want_private == want_shared) {   // 两者都有 / 都没有
-        pr_warn("[usys] mmap: bad PRIVATE/SHARED flags=0x%llx -> EINVAL\n",
-                (unsigned long long)a.flags);
-        return -EINVAL_V;
-    }
-    if (want_shared) {
-        pr_warn("[usys] mmap: MAP_SHARED unsupported in v0.0.0 -> EOPNOTSUPP\n");
-        return -EOPNOTSUPP_V;
-    }
-    if (a.flags & USER_MAP_FIXED) {
-        pr_warn("[usys] mmap: MAP_FIXED unsupported in v0.0.0 -> EOPNOTSUPP\n");
-        return -EOPNOTSUPP_V;
-    }
-    if ((int64_t)a.fd != -1 || a.offset != 0) {
-        pr_warn("[usys] mmap: fd=%lld offset=0x%llx -> EINVAL\n",
-                (long long)(int64_t)a.fd, (unsigned long long)a.offset);
-        return -EINVAL_V;
-    }
-    if (a.addr != 0) {
-        if (a.addr & PAGE_MASK_4K) {
-            pr_warn("[usys] mmap: unaligned hint addr=0x%llx -> EINVAL\n",
-                    (unsigned long long)a.addr);
-            return -EINVAL_V;
-        }
-        if (a.addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - a.addr) {
-            pr_warn("[usys] mmap: hint addr crosses user half -> ENOMEM\n");
-            return -ENOMEM_V;
-        }
-    }
-
-    plan->npages = npages;
-    plan->bytes  = bytes;
-    plan->prot   = prot_to_pgaccess(a.prot);
+    plan->npages = plan->core.npages;
+    plan->bytes  = plan->core.bytes;
+    plan->prot   = prot_to_pgaccess(plan->core.prot_bits);
     return 0;
 }
 
@@ -275,7 +213,8 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
 /* 懒分配安装：只建 proxy + 绑定 + 挂默认缺页 handler，不分配物理页、不写 PTE。
  * 成功返回 vbase（>=0），失败返回负 errno（失败路径全部回滚到调用前）。 */
 int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
-                     const mmap_plan& plan)
+                     const mmap_plan& plan, inode_t* src_inode,
+                     uint64_t file_bytes)
 {
     KURD_t k{};
     if (error_kurd(ummu_init(k))) {
@@ -283,26 +222,50 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
         destroy_mmap_interval(p, iv);
         return -ENOMEM_V;
     }
-    content_host_t* hz = ummu_host_zero_create(plan.bytes, k);
-    if (hz == nullptr) {
-        pr_warn("[usys] mmap: zero host alloc failed (%llu pages) -> ENOMEM\n",
-                (unsigned long long)plan.npages);
-        destroy_mmap_interval(p, iv);
-        return -ENOMEM_V;
+
+    content_host_t* h = nullptr;
+    if (plan.core.file_backed) {
+        /* D4 第一刀：MAP_PRIVATE 文件映射绑 private_file_t 私有窗口。
+         * source_off=mmap offset；file_bytes=min(bytes, i_size-offset) 快照；
+         * window_bytes=bytes；host_off=0（binding VA 从 vbase 起）。 */
+        if (src_inode == nullptr) {
+            pr_err("[usys] mmap: file-backed without source inode\n");
+            destroy_mmap_interval(p, iv);
+            return -ENOMEM_V;
+        }
+        h = vfs_private_file_create(src_inode, plan.core.offset, file_bytes,
+                                    plan.bytes, PRIVATE_FILE_USER_MAP, k);
+        if (h == nullptr) {
+            pr_warn("[usys] mmap: private_file create failed off=0x%llx "
+                    "file_bytes=0x%llx pages=%llu -> ENOMEM\n",
+                    (unsigned long long)plan.core.offset,
+                    (unsigned long long)file_bytes,
+                    (unsigned long long)plan.npages);
+            destroy_mmap_interval(p, iv);
+            return -ENOMEM_V;
+        }
+    } else {
+        h = ummu_host_zero_create(plan.bytes, k);
+        if (h == nullptr) {
+            pr_warn("[usys] mmap: zero host alloc failed (%llu pages) -> ENOMEM\n",
+                    (unsigned long long)plan.npages);
+            destroy_mmap_interval(p, iv);
+            return -ENOMEM_V;
+        }
     }
 
-    k = ummu_bind(iv, hz, vbase, plan.bytes, 0, k);
+    k = ummu_bind(iv, h, vbase, plan.bytes, 0, k);
     if (error_kurd(k)) {
         pr_err("[usys] mmap: bind failed -> ENOMEM\n");
         destroy_mmap_interval(p, iv);   // 无绑定，teardown 只销 interval
         KURD_t dk{};
-        (void)ummu_host_put(hz, dk);   // 放弃创建引用（host 未被 teardown 看到）
+        (void)ummu_host_put(h, dk);    // 放弃创建引用（host 未被 teardown 看到）
         return -ENOMEM_V;
     }
     /* bind 成功：绑定引用已 +1，放弃创建引用；归零释放交给 unbind。 */
     {
         KURD_t dk{};
-        (void)ummu_host_put(hz, dk);
+        (void)ummu_host_put(h, dk);
     }
 
     /* 首触由默认 handler 按页补页 + 建 PTE。 */
@@ -324,12 +287,72 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
         return -ENOMEM_V;
     }
 
+    if (plan.core.file_backed) {
+        /* fd 表解析 + inode/打开模式校验。临时引用在 mmap_install 之后
+         * 才 put（保证 private_file_create 前 inode 不会被销毁）。 */
+        file_t* file = nullptr;
+        const int gret = vfs_fd_get(p, plan.core.fd, &file);
+        if (gret != 0) {
+            pr_warn("[usys] mmap: fd=%d -> %d\n", plan.core.fd, gret);
+            return gret;
+        }
+        inode_t* inode = file->f_inode;
+        const int64_t fc = usys_mmap::check_file(
+            inode != nullptr ? inode->i_mode : 0u, file->f_flags,
+            a.flags, a.prot);
+        if (fc < 0) {
+            pr_warn("[usys] mmap: fd=%d file check mode=0%o flags=0x%x "
+                    "map=0x%llx prot=0x%llx -> %lld\n",
+                    plan.core.fd,
+                    inode != nullptr ? (unsigned)inode->i_mode : 0u,
+                    (unsigned)file->f_flags,
+                    (unsigned long long)a.flags,
+                    (unsigned long long)a.prot, (long long)fc);
+            vfs_file_put(file);
+            return fc;
+        }
+
+        /* file_bytes 快照：min(映射字节数, max(0, i_size - offset))。 */
+        uint64_t isize = 0;
+        {
+            spinlock_interrupt_about_guard ig(inode->i_lock);
+            isize = inode->i_size;
+        }
+        uint64_t file_bytes = 0;
+        if (a.offset < isize) {
+            file_bytes = isize - a.offset;
+            if (file_bytes > plan.bytes) file_bytes = plan.bytes;
+        }
+
+        vaddr_t vbase = 0;
+        ummu_interval_t* iv = nullptr;
+        rc = mmap_reserve_va(p, plan, &vbase, &iv);
+        if (rc < 0) {
+            vfs_file_put(file);
+            return rc;
+        }
+
+        rc = mmap_install(p, iv, vbase, plan, inode, file_bytes);
+        vfs_file_put(file);          /* private_file_create 已自取 inode 引用 */
+        if (rc < 0) return rc;
+
+        pr_info("[usys] mmap file private fd=%d len=%llu prot=0x%llx "
+                "flags=0x%llx off=0x%llx file_bytes=0x%llx -> "
+                "vbase=0x%llx pages=%llu\n",
+                plan.core.fd, (unsigned long long)a.length,
+                (unsigned long long)a.prot, (unsigned long long)a.flags,
+                (unsigned long long)a.offset,
+                (unsigned long long)file_bytes, (unsigned long long)vbase,
+                (unsigned long long)plan.npages);
+        return rc;
+    }
+
     vaddr_t vbase = 0;
     ummu_interval_t* iv = nullptr;
     rc = mmap_reserve_va(p, plan, &vbase, &iv);
     if (rc < 0) return rc;
 
-    rc = mmap_install(p, iv, vbase, plan);
+    rc = mmap_install(p, iv, vbase, plan, nullptr, 0);
     if (rc < 0) return rc;
 
     pr_info("[usys] mmap len=%llu prot=0x%llx flags=0x%llx -> vbase=0x%llx pages=%llu\n",
@@ -344,12 +367,13 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
  *
  * 参数：rdi=addr、rsi=len、rdx=prot（只取 R/W/X 三位，允许 W+X）。
  *
- * 语义（ummu_proxy_binding_draft.md §5）：
+ * 语义（ummu_proxy_binding_draft.md §5；0.2.2 D8 起纳入文件背衬）：
  *   · addr 必须页对齐 → 否则 -EINVAL；len 向上取整，len==0 → 0；
  *   · [addr, addr+len) 必须被 VMA 完全覆盖，任一页没有 VMA → 整笔 -ENOMEM；
- *   · 0.0.2 只支持 anon 背衬：范围触及文件背衬（CONTENT_INODE /
- *     CONTENT_PRIVATE_FILE）binding → 整笔 -EINVAL；
- *   · 先整段校验（覆盖性 + 背衬类型），再动元数据——绝不半做。
+ *   · 文件背衬（CONTENT_INODE / CONTENT_PRIVATE_FILE）与匿名背衬同样可改；
+ *     interval/binding split 由 ummu_interval_split 通用处理（host_off 平移、
+ *     rmap/refcount 对称），PTE prot 由 protect_low_half_range 原位刷新；
+ *   · 先整段校验（覆盖性 + 段数），再动元数据——绝不半做。
  *
  * 实现：一个 interval 一个 prot（I9），所以对每个相交 interval 用
  * ummu_interval_split 在范围端点切分，只改中间段的 prot；切分不改变 rmap
@@ -407,7 +431,7 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
 
-        /* ── 第一遍：整段覆盖性 + 背衬类型校验（不碰元数据）── */
+        /* ── 第一遍：整段覆盖性校验（不碰元数据；文件背衬同样放行）── */
         uint64_t cur = addr;
         uint32_t seg_count = 0;
         while (cur < end) {
@@ -418,16 +442,6 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
                 return -ENOMEM_V;
             }
             const uint64_t mend = (iv->vend < end) ? iv->vend : end;
-
-            for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-                if (it->vbase >= mend) break;
-                if (it->vbase + it->bytes <= cur) continue;
-                if (host_is_file_backed(it->host)) {
-                    pr_warn("[usys] mprotect: file-backed range at 0x%llx -> EINVAL\n",
-                            (unsigned long long)cur);
-                    return -EINVAL_V;
-                }
-            }
 
             ++seg_count;
             if (seg_count > MAX_PROTECT_RANGES) {
@@ -507,8 +521,9 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
  *   · 支持在区间中间挖洞：对每个相交 interval，用 ummu_interval_split 切出
  *     待删区间 D；
  *   · 未映射的洞不报错（Linux 语义），跳过即可；
- *   · 0.0.2 只看 anon 背衬：待删范围触及文件背衬（CONTENT_INODE /
- *     CONTENT_PRIVATE_FILE）binding → 整笔 -EINVAL。
+ *   · 文件背衬（CONTENT_INODE / CONTENT_PRIVATE_FILE）与匿名背衬同等处理：
+ *     PTE 统一经 ummu_interval_unmap_range 撤除 + TLB 失效；teardown_sweep
+ *     对存活宿主做空洞 sweep（inode 页缓存保留、private_file 孤儿私有页回收）。
  *
  * 顺序（禁止颠倒，否则留下指向已释放物理页的 PTE）：
  *   ① 撤 D 的 PTE + invlpg（锁外，AS 叶锁）
@@ -553,8 +568,8 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
 
-        /* ── 第一遍：校验待删范围的背衬类型（FILE → 整笔 -EINVAL）──
-         * 空洞跳过；先全量校验，避免「前几段已删、后面才 -EINVAL」的半做。 */
+        /* ── 第一遍：只做段数预检（文件背衬与匿名背衬同等处理）──
+         * 空洞跳过；段数超限在改任何元数据之前整笔 -ENOMEM。 */
         uint64_t cur = addr;
         uint32_t seg_count = 0;
         while (cur < end) {
@@ -566,16 +581,6 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
                 continue;
             }
             const uint64_t dend = (iv->vend < end) ? iv->vend : end;
-
-            for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-                if (it->vbase >= dend) break;
-                if (it->vbase + it->bytes <= cur) continue;
-                if (host_is_file_backed(it->host)) {
-                    pr_warn("[usys] munmap: file-backed range at 0x%llx -> EINVAL\n",
-                            (unsigned long long)cur);
-                    return -EINVAL_V;
-                }
-            }
 
             ++seg_count;
             if (seg_count > MAX_MUNMAP_RANGES) {
@@ -2457,6 +2462,12 @@ using shadow_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
 
 int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
 { return do_write(p, uf); }
+int64_t shadow_h_mmap(task*, process* p, x64_standard_context_v2* uf)
+{
+    /* 0.2.2：文件背衬 MAP_PRIVATE 需经 vfs_fd_get 取 fd_lock（kmutex，可睡眠），
+     * 不能留在 IF=0 直通路径，故 mmap 进 SHADOW_TABLE（priv_stack、IF=1）。 */
+    return do_mmap(p, uf);
+}
 int64_t shadow_h_futex_wake(task* t, process* p, x64_standard_context_v2* uf)
 { return do_futex_wake(t, p, uf->rdi, uf->rsi); }
 int64_t shadow_h_read(task*, process* p, x64_standard_context_v2* uf)
@@ -2513,6 +2524,7 @@ struct shadow_entry {
 
 const shadow_entry SHADOW_TABLE[] = {
     { SPARROW_NR_WRITE,      shadow_h_write      },
+    { SPARROW_NR_MMAP,       shadow_h_mmap       },
     { SPARROW_NR_FUTEX_WAKE, shadow_h_futex_wake },
     { SPARROW_NR_READ,       shadow_h_read       },
     { SPARROW_NR_CLOSE,      shadow_h_close      },
@@ -2610,9 +2622,10 @@ inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; 
  *             atomic_load() 切到 priv_stack）。
  *
  * M3.0 gate：write + futex_wake；**M3-3 起再加 read / close / lseek /
- * fstat / openat**（VFS 会睡眠拿锁，必须走影子）。class 0/2 与 class 1 的
- * 其他 nr（mmap/mprotect/munmap/brk/thread_spawn）保持旧直通路径；
- * 这五个 VFS nr **不会**在 user_syscall_dispatch 里得到 IF=0 直通。
+ * fstat / openat**（VFS 会睡眠拿锁，必须走影子）。0.2.2 起 **mmap** 也进
+ * 影子表（文件 MAP_PRIVATE 需 vfs_fd_get 的 kmutex fd_lock）；class 0/2 与
+ * class 1 的其他 nr（mprotect/munmap/brk/thread_spawn）保持旧直通路径；
+ * 这些 VFS/文件 fd 路径 **不会**在 user_syscall_dispatch 里得到 IF=0 直通。
  * ════════════════════════════════════════════════════════════════════════ */
 extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
 {
@@ -2622,7 +2635,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
     const uint64_t nr = sparrow_syscall_nr(entry_rax);
     /* 门：只放 SHADOW_TABLE 里的 nr 进来（与 shadow_main 的分派同源，§8 R1）。
-     * 其余 class 1（mmap/mprotect/munmap/brk/thread_spawn）仍走旧直通。 */
+     * 其余 class 1（mprotect/munmap/brk/thread_spawn）仍走旧直通。 */
     if (!shadow_nr_handled(nr)) return false;
 
     /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。

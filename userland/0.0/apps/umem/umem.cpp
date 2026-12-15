@@ -16,8 +16,8 @@
  *   4b. 范围含空洞的 mprotect 必须失败：对 [第 0 页, 2 页) 调
  *      mprotect(RW)（含已 munmap 的第 1 页）→ 期望 -ENOMEM；且该失败
  *      不得破坏第 0/2/3 页的内容；
- *   4c. 文件背衬（blob）mprotect 必须失败：对 .text 所在页调
- *      mprotect(R) → 期望 -EINVAL（0.0.2 只支持 anon 背衬）；
+ *   4c. 文件背衬（blob）mprotect 纳入（0.2.2 D8）：对 .text 所在页调
+ *      mprotect(R|X) 保持可执行 → 期望 0；
  *   5. brk：查询 → 跨页增长 → 页内精确增长 → 缩回 → 缩到底 → 再增长
  *      1 页，新页首读必须为 0；
  *   6. 用户栈：从当前帧向下 64 KiB 逐页写/读。
@@ -33,7 +33,7 @@
  *  10 = 跨 VMA 的 mprotect（[第 6 页,第 11 页) 5 页）返回负值
  *  11 = 跨 VMA mprotect 期间 / 之后内容发生变化
  *  12 = 含空洞范围的 mprotect 返回 >= 0（应失败于 -ENOMEM）
- *  13 = 文件背衬（.text 页）mprotect 返回 >= 0（应失败于 -EINVAL）
+ *  13 = 文件背衬（.text 页）mprotect 未返回 0（0.2.2 D8 起应放行）
  *   7 = 全部通过
  *
  * 纪律：freestanding、无 libc/STL/TLS/FPU；不调用 memcpy/memset（手写循环）；
@@ -246,12 +246,13 @@ extern "C" void user_main()
         if (!page_matches(r2 + pg * k_page, 100UL + pg * 7UL))
             user_exit(EXIT_READBACK);
 
-    /* ---------- 4c. 文件背衬（blob）页 mprotect：必须失败于 -EINVAL ---- */
-    /* .text 是 initramfs blob 背衬（非 anon），0.0.2 只支持改 anon 映射的
-     * 权限。注意：若内核错误地接受，本页可能立刻失去 X，下一条取指就 #PF
-     * ——那也是失败（只是表现为 vec14 而不是 exit=13）。 */
+    /* ---------- 4c. 文件背衬（blob）页 mprotect：0.2.2 起纳入 ---------- */
+    /* .text 是 initramfs blob 背衬（inode host）。0.2.2 D8/LF-14 起 mprotect
+     * 对文件背衬放行；这里以「保持 RX」的权限调用，必须返回 0（不把当前
+     * 执行页降成仅 R，否则下一条取指会被 #PF 杀）。 */
     unsigned long text_page = (unsigned long)&user_main & ~(k_page - 1UL);
-    if (user_mprotect((void*)text_page, k_page, UABI_PROT_READ) >= 0)
+    if (user_mprotect((void*)text_page, k_page,
+                      UABI_PROT_READ | UABI_PROT_EXEC) != 0)
         user_exit(EXIT_FILE_PROT);
 
     /* ---------------- 5. brk：查询 / 增长 / 精确 / 缩回 / 再增长 ------ */

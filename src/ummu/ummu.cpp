@@ -1769,11 +1769,21 @@ void ummu_proxy_sweep_holes(content_host_t* host)
 {
     if (host == nullptr) return;
 
-    /* H-5：sweep 仍为 anon 专用（非 ANON 宿主不在此路径回收：file-backed 的
-     * 部分 munmap 目前被 syscall 层拒绝，存活 sweep 只来自 anon/brk；Inode /
-     * private_file_t 的 hole 回收 / 换出留后续切片）。用 klass 判断，通用树
-     * 访问经 content_host_tree()，不再回投 pure_mem_t。 */
-    if (host->klass != CONTENT_ANON) return;
+    /* 0.2.2 收口（R-08）：
+     *   · CONTENT_INODE：共享页缓存，洞里的 chunk 仍属于 inode 缓存，
+     *     sweep 不释放任何 chunk，直接返回；
+     *   · CONTENT_ANON：匿名宿主，孤儿 chunk 回收物理帧 + delete 记录，
+     *     并回扣 anon obs 账本；
+     *   · CONTENT_PRIVATE_FILE：私有窗口，孤儿 chunk 已无 binding 覆盖且
+     *     PTE/pin 已撤，回收其物理帧（retire_chunk 只对 RESIDENT 帧 free，
+     *     不把非驻留槽编码当帧 free）+ delete 记录；不产生 tmpfs 计费动作，
+     *     也不回扣 anon obs（private_file 帧不进 anon 账本）。
+     * 其它 klass（BLOCK 等）本路径不处理。用 klass 判断，通用树访问经
+     * content_host_tree()，不再回投 pure_mem_t。 */
+    if (host->klass == CONTENT_INODE) return;
+    if (host->klass != CONTENT_ANON && host->klass != CONTENT_PRIVATE_FILE)
+        return;
+    const bool is_anon = (host->klass == CONTENT_ANON);
     content_tree* tree = content_host_tree(host);
     constexpr uint32_t kBatch = 32;
 
@@ -1814,6 +1824,6 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         for (uint32_t i = 0; i < n; ++i) {
             freed += retire_chunk(retired[i], /*free_physical=*/true);
         }
-        obs_anon_free(obs_current_process(), freed);
+        if (is_anon) obs_anon_free(obs_current_process(), freed);
     }
 }

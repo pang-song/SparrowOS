@@ -227,6 +227,28 @@ rsp 16 对齐；[rsp] = argc；argv[] + NULL；envp[] + NULL；auxv[] 以 {AT_NU
 > **权限不强制**（mode/uid/gid 只落字段、不参与判定），不产生权限契约。
 > `mknod`(133) 与 `msync`(26) 不属本版 16 个，class 建议保持不变。
 
+> **0.2.2 mmap 行为记录（2026-12-15，patch 内兼容增补；复用 nr=9 class=1 SHADOW）**：
+> - **文件背衬 `MAP_PRIVATE` 落地**：`mmap` 允许无 `MAP_ANONYMOUS` 的
+>   `MAP_PRIVATE` 文件映射（`fd>=0` + `offset` 页对齐，绑 `private_file_t` 私有
+>   窗口；写不回源 inode、已播种私有页不随源写变化）。匿名 `MAP_PRIVATE` 语义不变；
+>   `MAP_SHARED|MAP_ANONYMOUS` 与文件 `MAP_SHARED` 本阶段仍 `-EOPNOTSUPP`。
+> - **errno 口径**：`length==0` / 未知 prot/flags / 未对齐 offset / anon fd 或 offset
+>   不等价 / 目录 fd → `-EINVAL`；长度或页数溢出 / hint 越界或无 VA 空洞 → `-ENOMEM`；
+>   坏 fd / 非 anon 且 `fd==-1` → `-EBADF`；设备等特殊 inode → `-ENODEV`；
+>   `PROT_READ` 对不可读 fd（`O_WRONLY`）→ `-EACCES`（`MAP_PRIVATE+PROT_WRITE`
+>   不要求 fd 可写；`MAP_SHARED+PROT_WRITE` 的写模式检查规则写全但本阶段 shared
+>   先返 `-EOPNOTSUPP`）；`MAP_FIXED` / 未实现位按矩阵 `-EOPNOTSUPP`/`-EINVAL`。
+> - **映射边界**：允许映射超过文件最后页（空文件 / `offset>=i_size` 仅建 VMA，
+>   `file_bytes=0`）；访问落在 `page_off >= align_up(有效文件字节)` 的不存在文件页
+>   走缺页失败 kill（既有 #PF 口径）；最后部分页 `[i_size, page_end)` 尾零。
+>   源 truncate 后已播种私有页/PTE 不回查（版本边界），未播种的被截页访问 kill。
+> - **munmap / mprotect 文件背衬**：整段/部分 `munmap` 与 `mprotect` 对文件背衬
+>   放行（`munmap` 清 PTE/TLB + 扣 `map_count` + private 孤儿页回收、inode 共享页
+>   缓存保留；`mprotect` split + 改 PTE prot，失败不半改元数据）。
+> - **`msync` 仍不在 0.2.2**：不新增常量/shim/分派，保持移出本版（后续切片再议）；
+>   文件背衬 `mmap` 调用号/nr 不新增，全部复用既有 `mmap`(9)/`munmap`(11)/
+>   `mprotect`(10) class 1 SHADOW。
+
 ### 5.3 子系统范围
 
 1. **VFS 对象面（最小）**

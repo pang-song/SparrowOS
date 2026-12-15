@@ -29,6 +29,7 @@
 #include "ktime.h"
 #include "panic.h"
 #include "boot/panic_v2.h"
+#include "util/lock.h"
 
 using namespace MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS;
 
@@ -44,6 +45,56 @@ constexpr uint16_t TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY = 0x4;
 constexpr uint32_t _4KB_SIZE = 0x1000;
 constexpr uint32_t _2MB_SIZE = 1ULL << 21;
 constexpr uint32_t _1GB_SIZE = 1ULL << 30;
+
+/* 非当前 AS 的 TLB 失效（R-07 口径：当前 AS 逐页 invlpg；非当前 AS 需要
+ * 整上下文刷新）。INVPCID 是 CPUID.7.0:EBX[10] 可选指令；TCG `-cpu max`
+ * 等环境可能未暴露（直接执行 #UD → panic）。有 INVPCID 时用 type 3
+ * （all-context including globals）；没有时退回「清 CR4.PGE 再恢复」，
+ * 让当前逻辑处理器丢掉全部 TLB 项（含 global，覆盖其他 PCID），语义等价
+ * 于 type 3 的单核 all-context 失效。 */
+bool cpu_has_invpcid()
+{
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid"
+                 : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx)
+                 :
+                 : "memory");
+    if (eax < 7) return false;
+    eax = 7; ecx = 0;
+    asm volatile("cpuid"
+                 : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx)
+                 :
+                 : "memory");
+    return (ebx & (1u << 10)) != 0;
+}
+
+void flush_other_context_tlb()
+{
+    if (cpu_has_invpcid()) {
+        struct { uint64_t pcid; uint64_t vaddr; } desc = { 0, 0 };
+        const uint64_t type = 3;
+        asm volatile("invpcid (%1), %0"
+                     :
+                     : "r"(type), "r"(&desc)
+                     : "memory");
+        return;
+    }
+
+    /* 无 INVPCID：关中断下短促清 CR4.PGE 触发整 TLB 刷新再恢复。 */
+    interrupt_guard ig;
+    uint64_t cr4 = 0;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4) : : "memory");
+    constexpr uint64_t kCr4Pge = 1ull << 7;
+    if ((cr4 & kCr4Pge) != 0) {
+        const uint64_t cr4_off = cr4 & ~kCr4Pge;
+        asm volatile("mov %0, %%cr4" : : "r"(cr4_off) : "memory");
+        asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    } else {
+        uint64_t cr3 = 0;
+        asm volatile("mov %%cr3, %0" : "=r"(cr3) : : "memory");
+        asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    }
+}
 
 /* ════════════════════════════════════════════════════════════════════════
  * enable 侧：三级 setter + 公共子表获取
@@ -879,14 +930,9 @@ KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
             asm volatile("invlpg (%0)" : : "r"(va) : "memory");
         }
     } else {
-        /* 非当前 AS：不能用 invlpg（只作用于当前 CR3）。INVPCID type 3 =
-         * all-context including globals（与 protect_low_half_range 一致）。 */
-        struct { uint64_t pcid; uint64_t vaddr; } desc = { 0, 0 };
-        const uint64_t type = 3;
-        asm volatile("invpcid (%1), %0"
-                     :
-                     : "r"(type), "r"(&desc)
-                     : "memory");
+        /* 非当前 AS：不能用 invlpg（只作用于当前 CR3）；统一走
+         * flush_other_context_tlb（有 INVPCID 用 type 3，无则 CR4.PGE 刷新）。 */
+        flush_other_context_tlb();
     }
     return success;
 }
@@ -1002,15 +1048,9 @@ KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
     }
 
     if (!is_current) {
-        /* 非当前 AS：不能用 invlpg。INVPCID type 3 = all-context including
-         * globals（type 2 不含 global；用户页 is_global=0，但 type 3 更保险）。
-         * 描述符 16 字节：PCID + 线性地址；type 3 忽略二者内容。 */
-        struct { uint64_t pcid; uint64_t vaddr; } desc = { 0, 0 };
-        const uint64_t type = 3;
-        asm volatile("invpcid (%1), %0"
-                     :
-                     : "r"(type), "r"(&desc)
-                     : "memory");
+        /* 非当前 AS：同 invalidate_low_half_range，经 capability 门选
+         * INVPCID type 3 或 CR4.PGE 全刷。 */
+        flush_other_context_tlb();
     }
     return success;
 

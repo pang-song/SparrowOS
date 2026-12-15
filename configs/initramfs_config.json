@@ -458,6 +458,25 @@
     {
       "dest_path": "/scripts/ufaultin.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/ufaultin.txt"
+    },
+    {
+      "dest_path": "/tests/ummap_file",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_file",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_trunc_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_trunc_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_eof_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_eof_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_smoke.txt"
     }
   ]
 }

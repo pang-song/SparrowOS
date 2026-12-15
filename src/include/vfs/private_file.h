@@ -76,8 +76,11 @@ static_assert(offsetof(private_file_t, tree) == sizeof(content_host_t),
 /* ── 创建工厂（VFS 侧实现：src/vfs/private_file.cpp）──
  * 校验：
  *   · src 非空；window_bytes > 0 且 4K 对齐；source_off 4K 对齐；
- *   · file_bytes <= window_bytes；source_off + file_bytes 无溢出且
- *     <= src->i_size（i_lock 下快照）。
+ *   · file_bytes <= window_bytes；source_off + file_bytes 无溢出；
+ *   · ELF_TAIL 或 file_bytes > 0 时还要求 source_off + file_bytes <=
+ *     src->i_size（i_lock 下快照）；USER_MAP 且 file_bytes == 0（空文件 /
+ *     offset >= i_size 的越 EOF 映射）允许 source_off 超过当前 i_size，
+ *     越 EOF 页由缺页路径拒绝（D7/R-02）。
  * mode 显式选择 EOF/尾零语义（见 private_file_mode_t / R-02）：
  *   · ELF loader 既有调用点传 PRIVATE_FILE_ELF_TAIL（行为不变）；
  *   · 用户文件映射传 PRIVATE_FILE_USER_MAP（越文件有效页整页缺页失败）。
