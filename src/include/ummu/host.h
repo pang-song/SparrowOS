@@ -116,6 +116,18 @@ struct content_host_ops {
      * chunk_load_or_found 在缺页时拒绝）。private_file_t 不提供（仍走自身
      * window_size 的 range_ok）。 */
     bool (*range_page_ok)(content_host_t* h, uint64_t off, uint64_t len);
+
+    /* 可选：只查现成 RESIDENT chunk 并 pin（放在结构体末尾保持旧初始化兼容）。
+     * 语义（S1 MAP_SHARED 提前映射）：
+     *   · 只接受 `state == UMMU_CHUNK_RESIDENT && real_address != 0`；
+     *     洞 / 非驻留 / BORROWED 返回 nullptr 并写错误 KURD（PAGE_NOT_BACKED 类）；
+     *   · 绝不分配新页、不读盘、不触发 page_miss_alloc / readpage / swap-in；
+     *   · 成功返回已 pin 的 chunk，调用方必须消费一次（ummu_chunk_map 或
+     *     ummu_chunk_put(..., 0)）；失败不产生 pin；
+     *   · 调用方不得持 host.lock；实现内部只做短锁查找/pin；
+     *   · nullptr = 宿主不支持该可选能力（调用方按 miss/不支持降级）。 */
+    chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
+                                    KURD_t* out_kurd);
 };
 
 struct content_host_t {

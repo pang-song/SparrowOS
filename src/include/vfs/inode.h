@@ -120,3 +120,15 @@ void     vfs_inode_unpublish(inode_t* ino);
 
 /* inode 作为 content_host 的 ops 表（实现：src/vfs/inode_host.cpp）。 */
 const content_host_ops* vfs_inode_host_ops();
+
+/* ── S1：MAP_SHARED 提前映射 ──
+ * 扫描 inode host 中落在 binding 窗口 [host_off, host_off+bytes) ∩ [vbase,vend)
+ * 且页偏移 < i_size 的现成 RESIDENT chunk，逐个经 ummu_chunk_map 装 PTE。
+ * best-effort：不分配、不读盘；单块失败只跳过该块，由后续 #PF 兜底。
+ * 调用方不得持 vm.lock / host.lock（内部锁内只快照+pin，锁外调 AS）。
+ * 实现：src/vfs/inode_host.cpp。 */
+class AddressSpace;
+struct ummu_interval_t;
+KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
+                                 content_host_t* host, uint64_t host_off,
+                                 uint64_t bytes, uint64_t vend, pgaccess prot);

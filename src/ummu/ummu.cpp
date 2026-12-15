@@ -709,6 +709,79 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
     return k;
 }
 
+/* ── S1：批量扫描宿主现成 RESIDENT chunk ──
+ * 锁内只做 for_each_range 快照 + pin；BORROWED / 非驻留跳过并推进 cursor。
+ * cursor 只在返回的 chunk 之后（或跳过之后）前进；达到 cap 时停在下一个
+ * RESIDENT 条目的基址，下一批从该偏移继续，不重不漏。 */
+uint32_t ummu_host_scan_resident(content_host_t* h,
+                                 uint64_t off_lo, uint64_t off_hi,
+                                 uint64_t* cursor,
+                                 ummu_resident_snap* out, uint32_t cap,
+                                 KURD_t* out_kurd)
+{
+    if (out_kurd == nullptr) return 0;
+    if (h == nullptr || cursor == nullptr || out == nullptr || cap == 0 ||
+        off_lo > off_hi || (off_lo & 0xFFFull) != 0 ||
+        (off_hi & 0xFFFull) != 0) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return 0;
+    }
+    *out_kurd = ummu_fetch_page_success();
+
+    spinlock_interrupt_about_guard g(h->lock);
+
+    uint64_t scan_from = *cursor;
+    if (scan_from < off_lo) scan_from = off_lo;
+    if (scan_from >= off_hi) {
+        *cursor = off_hi;
+        return 0;
+    }
+
+    content_tree* tree = content_host_tree(h);
+    uint32_t n = 0;
+    bool stopped_cap = false;
+
+    tree->pages.for_each_range(scan_from, off_hi - scan_from, [&](chunk& c) {
+        if (stopped_cap) return false;
+        const uint64_t off = c.in_window_off();
+        if (off >= off_hi) return false;
+        if (c.order > 18) {
+            /* 坏 order：不返回、不 deref，保守跳到窗口尾避免死循环。 */
+            *cursor = off_hi;
+            return false;
+        }
+        const uint64_t cbytes = 4096ull << c.order;
+        const uint64_t c_hi = (off > UINT64_MAX - cbytes)
+                                  ? UINT64_MAX
+                                  : off + cbytes;
+        if (c_hi <= scan_from) return true;
+
+        if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
+            if (n >= cap) {
+                *cursor = off > scan_from ? off : scan_from;
+                stopped_cap = true;
+                return false;
+            }
+            ++c.pin_count;
+            out[n].off   = off;
+            out[n].bytes = cbytes;
+            out[n].c     = &c;
+            ++n;
+            uint64_t next = c_hi < off_hi ? c_hi : off_hi;
+            if (next > *cursor) *cursor = next;
+            return true;
+        }
+
+        /* 非 RESIDENT（含 BORROWED / 洞外的 SWAPPED/FAULTING）：跳过并推进。 */
+        uint64_t next = c_hi < off_hi ? c_hi : off_hi;
+        if (next > *cursor) *cursor = next;
+        return true;
+    });
+
+    if (!stopped_cap) *cursor = off_hi;
+    return n;
+}
+
 /* ════════════════════════════════════════════════════════════════════════
  * R-05 / R-06 / R-07：撤 PTE 记账 + 宿主范围失效（0.2.2 第一阶段）
  *

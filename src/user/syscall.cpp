@@ -46,6 +46,7 @@
 #include "user/cpu_mask.h"                     // 创建期 CPU 掩码校验/落点（宿主可测）
 #include "vfs/fd_table.h"                     // 每进程 fd 红黑树（0.2.0.1，M3-1）
 #include "vfs/file.h"                         // vfs_file_get / vfs_file_put
+#include "vfs/inode.h"                        // S1：vfs_inode_premap_resident
 #include "vfs/private_file.h"                 // 0.2.2：文件 MAP_PRIVATE 绑 private_file_t
 #include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat / stat / statfs / fsync
 #include "vfs/readdir.h"                      // vfs_getdents（0.2.0.2 J4）
@@ -290,6 +291,15 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
     if (have_create_ref) {
         KURD_t dk{};
         (void)ummu_host_put(h, dk);
+    }
+
+    /* S1：MAP_SHARED 提前映射源 inode 已驻留 RESIDENT chunk（不分配/不读盘）。
+     * bind 成功后、返回用户前；prot 用 interval->prot（可写共享页 RW）。
+     * best-effort：失败只跳过该块，iv->fault 仍由 #PF 兜底。 */
+    if (plan.core.file_backed && plan.core.shared) {
+        KURD_t pk = vfs_inode_premap_resident(
+            p->as, iv, h, host_off, plan.bytes, iv->vend, iv->prot);
+        (void)pk;
     }
 
     /* 首触由默认 handler 按页补页 + 建 PTE。 */

@@ -229,6 +229,32 @@ struct ummu_chunk_map_result {
 KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
                       ummu_chunk_map_result* res = nullptr);
 
+/* ── S1：批量扫描宿主现成 RESIDENT chunk（MAP_SHARED 提前映射用）──
+ *
+ * 锁内只做页树快照 + pin，不分配 / 不读盘 / 不调 AddressSpace；调用方在锁外
+ * 逐条映射，映射失败/跳过也必须消费 pin（ummu_chunk_map 或 ummu_chunk_put）。
+ *
+ * 参数：
+ *   · off_lo / off_hi：宿主窗口内半开区间（4K 对齐，off_lo <= off_hi）；
+ *   · cursor：输入为本次扫描起点（首次传 off_lo），输出为下一批起点；
+ *     扫描完时置为 off_hi；
+ *   · out/cap：本批最多返回 cap 条；out[i].c 已 pin；
+ *   · out_kurd：参数错误写错误；成功写 success（包括 0 条）。
+ *
+ * 只返回 `RESIDENT && real_address != 0` 的 chunk；BORROWED / SWAPPED /
+ * FAULTING 等非 RESIDENT 条目不返回，但推进 cursor。返回本次实际返回条数。 */
+struct ummu_resident_snap {
+    uint64_t off = 0;      /* host 窗口偏移（chunk 基址，4K 对齐） */
+    uint64_t bytes = 0;    /* chunk 覆盖字节数（2^order * 4K） */
+    chunk*   c = nullptr;  /* 已 pin 的 chunk，由调用方消费 */
+};
+
+uint32_t ummu_host_scan_resident(content_host_t* h,
+                                 uint64_t off_lo, uint64_t off_hi,
+                                 uint64_t* cursor,
+                                 ummu_resident_snap* out, uint32_t cap,
+                                 KURD_t* out_kurd);
+
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
  * 失败后再尝试可选的 range_page_ok（D1/R-01：inode host 的页粒度窗口

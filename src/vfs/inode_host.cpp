@@ -253,6 +253,173 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
     return nullptr;
 }
 
+/* ── S1：只查现成 RESIDENT chunk 并 pin（MAP_SHARED 提前映射）──
+ * 不分配新页、不读盘、不触发 page_miss_alloc / readpage。
+ * i_size 与 host.lock 按既有锁序 `i_lock > host.lock` 复核；仅
+ * `RESIDENT && real_address != 0` 返回并 pin，洞 / 非驻留 / BORROWED 返回
+ * nullptr + PAGE_NOT_BACKED；越 i_size 返回 BAD_OFFSET。失败不产生 pin。 */
+chunk* inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
+                                       KURD_t* out_kurd)
+{
+    if (out_kurd == nullptr) return nullptr;
+    if (h == nullptr || h->klass != CONTENT_INODE) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return nullptr;
+    }
+    if ((off & kPageMask) != 0) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+        return nullptr;
+    }
+
+    inode_t* ino = host_as_inode(h);
+    spinlock_interrupt_about_guard ig(ino->i_lock);
+    if (off >= ino->i_size) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+        return nullptr;
+    }
+    spinlock_interrupt_about_guard g(h->lock);
+    chunk* hit = ino->tree.pages.find(off);
+    if (hit != nullptr && hit->state == UMMU_CHUNK_RESIDENT &&
+        hit->real_address != 0) {
+        ++hit->pin_count;
+        *out_kurd = ummu_fetch_page_success();
+        return hit;
+    }
+    *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+    return nullptr;
+}
+
+/* ── S1：MAP_SHARED 提前映射（扫描 inode 现成 RESIDENT chunk → 装 PTE）──
+ *
+ * best-effort：不分配、不读盘；单页/块映射失败只跳过该块，由后续 #PF 兜底。
+ * 锁纪律：ummu_host_scan_resident 锁内只快照+pin、锁外调 ummu_chunk_map
+ * （AS 叶锁）；不持任何 host.lock / i_lock 调 AddressSpace。映射前在
+ * i_lock 下复核当前 i_size（页偏移 < i_size 才映射），避免 truncate 缩边后
+ * 把越界页提前装进 PTE；所有跳过/未映射的 pin 都经 ummu_chunk_put(...,0) 归还。 */
+KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
+                                 content_host_t* host, uint64_t host_off,
+                                 uint64_t bytes, uint64_t vend, pgaccess prot)
+{
+    if (as == nullptr || iv == nullptr || host == nullptr ||
+        host->klass != CONTENT_INODE || bytes == 0 ||
+        (host_off & kPageMask) != 0 || (bytes & kPageMask) != 0 ||
+        (vend & kPageMask) != 0) {
+        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+    }
+
+    /* 只处理本次 bind 建立的 binding（vbase/bytes/host_off 精确匹配）。 */
+    binding_t* binding = nullptr;
+    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+        if (it->host == host && it->host_off == host_off &&
+            it->bytes == bytes) {
+            binding = &*it;
+            break;
+        }
+    }
+    if (binding == nullptr) {
+        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+    }
+
+    const uint64_t b_va_lo = binding->vbase;
+    uint64_t b_va_hi = binding->vbase + binding->bytes;
+    if (vend < b_va_hi) b_va_hi = vend;
+    if (b_va_hi <= b_va_lo) {
+        return ummu_fetch_page_success();
+    }
+    uint64_t eff_bytes = b_va_hi - b_va_lo;
+    if (eff_bytes > bytes) eff_bytes = bytes;
+
+    inode_t* ino = host_as_inode(host);
+    uint64_t size_snap = 0;
+    {
+        spinlock_interrupt_about_guard ig(ino->i_lock);
+        size_snap = ino->i_size;
+    }
+    const uint64_t size_pages_end =
+        (size_snap > UINT64_MAX - kPageMask)
+            ? UINT64_MAX
+            : ((size_snap + kPageMask) & ~kPageMask);
+
+    const uint64_t host_map_lo = host_off;
+    const uint64_t host_map_hi = host_off + eff_bytes;
+    uint64_t scan_hi = host_map_hi < size_pages_end ? host_map_hi : size_pages_end;
+    if (scan_hi <= host_map_lo) {
+        return ummu_fetch_page_success();
+    }
+
+    constexpr uint32_t kBatch = 32;
+    ummu_resident_snap snaps[kBatch];
+    uint64_t cursor = host_map_lo;
+
+    for (;;) {
+        KURD_t sk{};
+        const uint32_t n = ummu_host_scan_resident(
+            host, host_map_lo, scan_hi, &cursor, snaps, kBatch, &sk);
+        if (error_kurd(sk)) {
+            return sk;
+        }
+        if (n == 0) break;
+
+        for (uint32_t i = 0; i < n; ++i) {
+            chunk* c = snaps[i].c;   /* 已 pin，本路径必须消费一次 */
+            if (c->state != UMMU_CHUNK_RESIDENT || c->real_address == 0 ||
+                c->order > 18) {
+                ummu_chunk_put(host, c, 0);
+                continue;
+            }
+            const uint64_t cbytes = 4096ull << c->order;
+            const uint64_t c_lo = c->in_window_off();
+            const uint64_t c_hi =
+                (c_lo > UINT64_MAX - cbytes) ? UINT64_MAX : c_lo + cbytes;
+
+            uint64_t lo = c_lo > host_map_lo ? c_lo : host_map_lo;
+            uint64_t hi = c_hi < host_map_hi ? c_hi : host_map_hi;
+
+            /* 映射前复核当前 i_size（truncate 边缘；不持 i_lock 调 AS）。 */
+            uint64_t cur_size = 0;
+            {
+                spinlock_interrupt_about_guard ig(ino->i_lock);
+                cur_size = ino->i_size;
+            }
+            const uint64_t cur_pages_end =
+                (cur_size > UINT64_MAX - kPageMask)
+                    ? UINT64_MAX
+                    : ((cur_size + kPageMask) & ~kPageMask);
+            if (hi > cur_pages_end) hi = cur_pages_end;
+            if (hi <= lo || (lo & kPageMask) != 0 || (hi & kPageMask) != 0) {
+                ummu_chunk_put(host, c, 0);
+                continue;
+            }
+
+            const uint64_t va = b_va_lo + (lo - host_map_lo);
+            if (va < b_va_lo || va + (hi - lo) > b_va_hi) {
+                ummu_chunk_put(host, c, 0);
+                continue;
+            }
+            const uint64_t cphys = c->real_address & ~(cbytes - 1);
+            const uint64_t phys = cphys + (lo - c_lo);
+
+            ummu_chunk_map_req req{};
+            req.as        = as;
+            req.host      = host;
+            req.c         = c;
+            req.vbase     = va;
+            req.phys_base = phys;
+            req.npages    = (hi - lo) >> 12;
+            req.prot      = prot;
+
+            /* ummu_chunk_map 进入映射阶段后无论成败都恰好消费一次 pin；
+             * 单块失败不使整个 mmap 失败，由后续 #PF 兜底。 */
+            ummu_chunk_map_result mr{};
+            (void)ummu_chunk_map(&req, &mr);
+        }
+
+        if (cursor >= scan_hi) break;
+    }
+
+    return ummu_fetch_page_success();
+}
+
 /* ── release：双引用销毁协调（D8）。不能在 host.lock 内调用（ummu 已在锁外）──
  * 不得 delete inode；只通知 VFS 重查 i_count/i_nlink/host.refcount。 */
 void inode_host_release(content_host_t* h)
@@ -268,6 +435,7 @@ const content_host_ops g_inode_host_ops = {
     .release             = inode_host_release,
     .range_ok            = inode_host_range_ok,
     .range_page_ok       = inode_host_range_page_ok,
+    .chunk_lookup_resident = inode_host_chunk_lookup_resident,
 };
 } // namespace
 

@@ -125,6 +125,7 @@ clean:
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
 	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
+	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -363,6 +364,29 @@ run_tmpfs_host: tmpfs_host_test
 	./tmpfs_host_test
 
 .PHONY: run_tmpfs_host
+
+# ────────────────────────────────────────────────────────────────
+# premap_resident_host_test — S1 MAP_SHARED 提前映射宿主验收
+#   覆盖 inode/private lookup_resident（仅 RESIDENT + pin）、
+#   ummu_host_scan_resident（cursor/cap/跳过 BORROWED 非驻留）、
+#   vfs_inode_premap_resident + 假 AS（按 binding/i_size 裁剪、map_count、
+#   单块失败跳过、pin 配对、免分配/免读盘）。
+# ────────────────────────────────────────────────────────────────
+PREMARK_OBJS = premap_resident_host_test.o host_inode_stubs.o \
+               ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+               ../vfs/private_file.o ../vfs/dcache.o ../vfs/inode_hash.o \
+               ../ummu/ummu.o ../utils/lock.o
+
+premap_resident_host_test.o: premap_resident_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+premap_resident_host_test: $(PREMARK_OBJS)
+	$(CXX) -o $@ $(PREMARK_OBJS)
+
+run_premap_resident_host: premap_resident_host_test
+	./premap_resident_host_test
+
+.PHONY: run_premap_resident_host
 
 # ────────────────────────────────────────────────────────────────
 # initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）

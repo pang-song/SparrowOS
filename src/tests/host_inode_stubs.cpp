@@ -93,6 +93,8 @@ uint64_t g_host_fake_as_enable_pages = 0;
 uint64_t g_host_fake_as_protect_calls = 0;
 uint64_t g_host_fake_as_protect_pages = 0;
 void (*g_host_fake_as_disable_hook)(uint64_t vpn, uint64_t npages) = nullptr;
+/* S1 premap 失败跳过测试：enable 命中该 VPN 时返回失败且不写任何 PTE。 */
+uint64_t g_host_fake_as_fail_vpn = UINT64_MAX;
 
 AddressSpace* host_fake_as_ptr()
 {
@@ -110,6 +112,7 @@ void host_fake_as_reset()
     g_host_fake_as_protect_calls = 0;
     g_host_fake_as_protect_pages = 0;
     g_host_fake_as_disable_hook = nullptr;
+    g_host_fake_as_fail_vpn = UINT64_MAX;
 }
 
 uint64_t host_fake_as_pte_count()
@@ -131,6 +134,11 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
 {
     if (stats != nullptr) *stats = vm_map_stats_t{};
     KURD_t ok = fake_as_success();
+    if (g_host_fake_as_fail_vpn != UINT64_MAX &&
+        interval.vpn <= g_host_fake_as_fail_vpn &&
+        g_host_fake_as_fail_vpn < interval.vpn + interval.npages) {
+        return fake_as_fail();
+    }
     for (uint64_t i = 0; i < interval.npages; ++i) {
         const uint64_t vpn = interval.vpn + i;
         const uint64_t ppn = interval.ppn + i;

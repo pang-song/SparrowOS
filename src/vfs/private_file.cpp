@@ -247,6 +247,33 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
     return nullptr;
 }
 
+/* ── S1 可选查询：只查 private tree 现成 RESIDENT（不改行为 / 不建借用）──
+ * 不分配、不读源 inode；洞 / 非驻留返回 nullptr + PAGE_NOT_BACKED。 */
+chunk* private_file_chunk_lookup_resident(content_host_t* h, uint64_t off,
+                                         KURD_t* out_kurd)
+{
+    if (out_kurd == nullptr) return nullptr;
+    if (h == nullptr || h->klass != CONTENT_PRIVATE_FILE) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return nullptr;
+    }
+    if ((off & kPageMask) != 0 || off >= h->window_size) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+        return nullptr;
+    }
+    private_file_t* pf = host_as_private_file(h);
+    spinlock_interrupt_about_guard g(h->lock);
+    chunk* hit = pf->tree.pages.find(off);
+    if (hit != nullptr && hit->state == UMMU_CHUNK_RESIDENT &&
+        hit->real_address != 0) {
+        ++hit->pin_count;
+        *out_kurd = ummu_fetch_page_success();
+        return hit;
+    }
+    *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+    return nullptr;
+}
+
 /* ── release：host.refcount 归零时由 ummu 在 host.lock 释放后调用 ──
  * 顺序：批量摘 chunk（锁内收集/摘除）→ 锁外按 state 回收帧并 delete →
  * pages.clear → unpublish → vfs_inode_put(source_inode) → delete pf。
@@ -313,6 +340,7 @@ const content_host_ops g_private_file_host_ops = {
     .release             = private_file_release,
     .range_ok            = private_file_range_ok,
     .range_page_ok       = nullptr,   /* D1/R-01：private_file 仍走 window_size */
+    .chunk_lookup_resident = private_file_chunk_lookup_resident,
 };
 } // namespace
 
