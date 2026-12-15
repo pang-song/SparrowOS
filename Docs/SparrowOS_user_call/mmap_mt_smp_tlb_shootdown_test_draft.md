@@ -510,3 +510,111 @@
   `src/arch/x86_64/Interrupts/exceptions_handler.cpp`
 - 运行链：`Tools/kshell-ci/run-script.sh`、`scripts/kshell/mt_aff_smoke.txt`、
   `scripts/kshell/vfs_mmap_smoke.txt`、`userland/0.1/apps/umt_aff_getcpu/main.cpp`
+
+---
+
+## 8. 实现与验证收口记录（2026-12-15，draft 同步）
+
+> 本节记录测试程序/配置管线/脚本/wrapper 的落地状态与实测证据；仍为 draft。
+> 20×200 压测中暴露的内核偶发 panic 如实记为遗留风险（不假绿）。
+
+### 8.1 交付物与实现位置
+
+| 交付物 | 路径 | 说明 |
+|---|---|---|
+| 源配置 | `configs/mmap_mt.cfg` | `boot_cfg_blob_builder` 源形态（`key = value # comment`），键：`test.mmap_mt.{rounds,seed,pages,main_cpu_mask,worker_cpu_base}`；默认 `rounds=8`（bring-up），验收改 `rounds=200` |
+| 配置 blob | `var/mmap_mt.cfg.blob` → `/tests/mmap_mt.cfg.blob` | `scripts/build_image.sh` 复用现有 `boot_cfg_blob_builder` 生成（支持 `--mmap-mt-cfg ABS`，默认 `configs/mmap_mt.cfg`）；`configs/initramfs_config.json` 收录 |
+| 主程序 | `userland/0.1/apps/mmap_mt/main.cpp` → `/tests/mmap_mt` | 6 worker pin 核 0..5 + 主线程 `--mt_cpu_mask 0x3f`；VFS 读 blob 并用现有 `src/utils/boot_blob_praser.cpp`（同一源直接编进 userland OBJECT 库 `ul_0_1_boot_blob_praser`，无第二份解析器）；缺/坏 blob 输出 `MMAP_MT_FAIL cfg_*` + `exit_group(5)`；A/B/C 三阶段、可选心跳 `MMAP_MT_ROUND n`、`MMAP_MT_ALL_OK` |
+| 三个 kill 程序 | `userland/0.1/apps/ummap_mt_{trunc,mprotect,munmap}_kill/main.cpp` | 各独立 uexec 进程，6 worker pin 核 0..5；ARMED → 屏障 → mutator 操作 → 远端访问；正确内核 `fault vec=14(PF) status=142` / `reaped exit=142`；错误内核 worker 打 `UMMAP_MT_FAIL *_stale` + `exit_group(5)` |
+| 共用测试头 | `userland/0.1/include/mmap_mt_test.h` | 无 libc 输出、futex sense barrier、futex join、64KiB 栈 + thread_spawn、确定性 pattern A、pwrite/pread 精确循环 |
+| SCRIPT | `scripts/kshell/mmap_mt_smoke.txt` | `tlbstat reset` → 主程序 uexec（120s timeout） → `tlbstat` → 三个 kill uexec |
+| 宿主 wrapper | `Tools/kshell-ci/run-mmap-mt.sh` | 显式验收（**不纳入默认回归**）；多次独立 8 核 KVM boot；归档 serial/qemu.log；断言 marker/termination/reaped/tlbstat 负对照；失败即停 |
+
+实现相关 commit（本地，未 push）：
+- `96282a8e` build/tests: add mmap_mt boot_cfg_blob config pipeline
+- `3d45caa0` userland: add mmap_mt multi-thread cross-core TLB test main
+- `f33f27a4` userland: add three independent mmap_mt cross-core TLB kill tests
+- `07b4a400` userland: fix mmap_mt worker entry stack alignment and barrier futex waits
+- `876b2f0c` test/kshell-ci: add mmap_mt SCRIPT smoke and explicit host wrapper
+- `2b86e4a4` scheduler/futex: retry timer_cancel_sync before waking waiters（验证中抓到 `futex_wait: duplicate timer node`；wake 忽略 cancel failed 会遗留 `timer_node.queued`）
+- `f7302197` memory: reject invalid AddressSpace pointer in shift_addresSpace（防损坏指针落进 text 只留 cr2/rip）
+- `81c6172d` userland: harden mmap_mt shared faults and kill-test completion（setup 预触达共享页、A3 票号串行、kill 主线程不再抢打 `survived` FAIL）
+- `4086e5f1` userland: build mmap_mt test apps GPR-only（四个测试二进制 `objdump` 向量指令数 0）
+- `3dad1bd9` userland: keep mmap_mt barrier/join futex waits unbounded（短超时导致每等待都武装 timer_node，跨核 cancel IPI 拖慢 200 轮；回到无限 futex wait）
+
+### 8.2 配置切档方法
+
+1. bring-up（仓库默认 `configs/mmap_mt.cfg`）：`test.mmap_mt.rounds = 8`；
+2. 验收档：把 `rounds` 改为 `200` 后执行 `scripts/build_image.sh`（或临时配置
+   `scripts/build_image.sh --mmap-mt-cfg /abs/path/rounds200.cfg`，再切回默认重打包）；
+3. blob 由 `boot_cfg_blob_builder` 生成到 `var/mmap_mt.cfg.blob`，打包路径
+   `/tests/mmap_mt.cfg.blob`；测试程序经 VFS `openat/fstat/read` 读完 blob，
+   先校验 `header.file_bytes == 实际文件长度`，再交给 `blob_praser` 校验
+   magic/checksum/排序/记录并 `find()` 取键；任何缺失/损坏/越界都明确 FAIL。
+
+### 8.3 wrapper 用法
+
+```text
+Tools/kshell-ci/run-mmap-mt.sh [--boots N] [--fast] [--timeout SEC]
+                                [--work DIR] [--expect-rounds N]
+```
+
+- 默认 `--boots 5`、`--fast`=单 boot；每次调用 `run-script.sh --mode kvm
+  --smp 8 --script /scripts/mmap_mt_smoke.txt --echo UART --review NONE
+  --finish NONE`，CPU 模型固定由 `run-script.sh` 选 `-cpu host,+invtsc`；
+- 归档 `bootN.serial`、`bootN.qemu.log`、`bootN.run-script.log` 到 `--work`
+  （默认 `out/mmap-mt/run-<时间戳>`）；成功后会回收 1GiB ESP 副本，失败保留现场；
+- 断言：无 PANIC / `MMAP_MT_FAIL` / `UMMAP_MT_FAIL`；`##SCRIPT_DONE##
+  status=OK failed=0 unknown=0 parse_err=0`；主程序 START/ALL_OK、ROUND 次数
+  == rounds、termination exited status=0、reaped exit=0；三个 kill ARMED +
+  fault vec=14(PF) status=142 + reaped exit=142；tlbstat 单快照：
+  `shootdown_total>0`、`last_target_mask != 0` 且 `& ~0x3f == 0`、
+  核 6/7 handled/miss 严格 0、目标核 0..5 handled>0（rounds>=6 时逐核）。
+- 对 `uexec` stdout 的 512B 分块插入的 `\r\n[NOTICE] ` 记录前缀做归一化，
+  避免用户行被切在 marker 中间。
+
+### 8.4 实测结果（本机 8 核 KVM，固定 `-cpu host,+invtsc`）
+
+- `scripts/build_image.sh`：成功（g++ / Ninja / build-gcc + userland）；
+  FPU 检查 `Tools/fpu-vector-check/check.sh`：命中 0 条。
+- 宿主单测：`run_abi_layout` 191 pass、`run_vfs_host` 342 pass、
+  `run_tmpfs_host` 3129 pass、`run_cpu_mask_util` 43 pass、`run_text_cfg`
+  97291 pass，全 fail=0（未改解析器，回归确认）。
+- TCG 冒烟：`Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` →
+  `RESULT=KSHELL REASON=MATCH`。
+- bring-up 档（rounds=8）：wrapper `--boots 5 --expect-rounds 8` **5/5 PASS**；
+  每次串口证据：`MMAP_MT_ALL_OK` + `termination kind=exited status=0` +
+  `reaped exit=0`；三个 kill 均 `kind=fault vec=14(PF) ... status=142` +
+  `reaped exit=142`；tlbstat 例：`shootdown_total=78 last_target_mask=0x3d`，
+  `utlb_cpu0..5 handled>0 miss=0`，`utlb_cpu6/7 handled=0 miss=0`。
+- 验收档（rounds=200）：单 boot `--fast --expect-rounds 200` **PASS**，串口证据：
+  `shootdown_total=1038 last_target_mask=0x3b`，
+  `handled0..5=[838,868,865,873,873,873]`，`handled6/7=0/0`，`miss=0`，
+  主程序 ALL_OK、3 kill fault142；另一次 200 轮单 boot 在此前基础上也通过。
+- 既有回归（8 核 KVM）：`vfs_mmap_smoke.txt` `status=OK failed=0`（包含
+  `UMMAP_ALL_OK` 与 5 个 kill fault142）；`mt_aff_smoke.txt` `status=OK
+  failed=0`（2 次 `MT_AFF_ALL_OK`）。
+
+### 8.5 遗留风险 / 未完成项（如实报告）
+
+1. **20 次 × 200 轮连续 boot 尚未稳定全绿**：本轮反复压测中除通过若干次
+   （单次 200 轮 PASS、连续 11 次 200 轮中前 11 次 PASS 等）外，多次在不同
+   boot 偶发**内核 panic**（不是测试断言 FAIL）：
+   - `shift_addresSpace` 收到落在 kernel text 内的 AS 指针（`cr2` 指向 text；
+     已加 `f7302197` 防御早停，仍属 task/uctx 内存损坏症状）；
+   - `ListIntrusive<task>::unlink_node`（ready_queue 节点链指针被写成 text 地址）；
+   - `fpu::switch_in` `xrstor` #GP（即使把测试二进制改为 GPR-only、零向量指令后
+     仍在一次 200 轮压测出现，说明不是测试程序 FPU 使用本身）；
+   - 一次 `user_context fault without a valid process (vec=14)`，用户 RIP
+     `0x500047b50`（疑似任务上下文损坏）。
+   这些 panic 均保存在对应 work 目录 serial（按 §5 不入 kernel 仓），指向
+   SMP 调度/任务生命周期/内存一致性方向的潜在内核缺陷，超出本测试交付范围，
+   需后续独立定位修复；当前 wrapper 会如实 FAIL，未伪造通过。
+2. 测试侧为降低与判据无关的噪声：setup 预触达共享页、A3 按票号串行重读、
+   kill 主线程 join 后原地等待组终止；每核仍以自身 TLB/PTE 判断 stale，
+   wrong-kernel 灵敏度保持不变。
+3. `shift_addresSpace` 的防御不变量与 futex `timer_cancel_sync` 重试已分别
+   独立 commit；内核 20×200 修复未完成前，默认回归不应纳入本 wrapper。
+4. 本机 `var/boot.cfg` 为既有本地覆盖（与 `configs/boot.cfg.default` 不同，
+   构建脚本会 warn）；`var/initramfs_config.json` 与 `configs/initramfs_config.json`
+   保持同步（`var/` 被 gitignore，不入库）。
