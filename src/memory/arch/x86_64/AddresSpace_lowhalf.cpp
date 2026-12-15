@@ -246,8 +246,13 @@ struct lowhalf_enable_ctx {
 
             const uint64_t old_raw = pte_arr[pte_index + i].raw;
             pte_arr[pte_index + i].raw = pte_entry.raw;
-            /* 实际新增口径：新旧值不同才计 1（重复映射同一页不计）。 */
-            if (stats != nullptr && old_raw != pte_entry.raw) {
+            /* S4 map_count 覆盖口径：只有在 PTE 原不存在、或物理页变了时
+             * 才算新增 1 个映射；仅权限位（RO→RW 等）原位刷新不重复计
+             * map_count（否则 present 写 fault 的 owned RO→RW 竞态会双计）。 */
+            const uint64_t addr_mask = 0x000FFFFFFFFFF000ull;
+            if (stats != nullptr &&
+                (!(old_raw & PageTableEntry::P_MASK) ||
+                 (old_raw & addr_mask) != (pte_entry.raw & addr_mask))) {
                 ++stats->pte_new;
             }
         }
@@ -321,7 +326,10 @@ struct lowhalf_enable_ctx {
             const uint64_t old_raw = pde_arr[pde_index + i].raw;
             pde_arr[pde_index + i].raw = pde_entry.raw;
             /* 一条 2 MiB 项覆盖 512 个 4K 页：统计口径与 4K 路径保持一致。 */
-            if (stats != nullptr && old_raw != pde_entry.raw) {
+            const uint64_t addr_mask = 0x000FFFFFFFFFF000ull;
+            if (stats != nullptr &&
+                (!(old_raw & PageTableEntry::P_MASK) ||
+                 (old_raw & addr_mask) != (pde_entry.raw & addr_mask))) {
                 stats->pte_new += 512;
             }
         }
@@ -377,7 +385,10 @@ struct lowhalf_enable_ctx {
             const uint64_t old_raw = pdpte_arr[pdpte_index + i].raw;
             pdpte_arr[pdpte_index + i].raw = pdpte_entry.raw;
             /* 一条 1 GiB 项覆盖 512*512 个 4K 页。 */
-            if (stats != nullptr && old_raw != pdpte_entry.raw) {
+            const uint64_t addr_mask = 0x000FFFFFFFFFF000ull;
+            if (stats != nullptr &&
+                (!(old_raw & PageTableEntry::P_MASK) ||
+                 (old_raw & addr_mask) != (pdpte_entry.raw & addr_mask))) {
                 stats->pte_new += 512ull * 512ull;
             }
         }

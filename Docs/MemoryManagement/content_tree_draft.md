@@ -222,6 +222,15 @@ struct content_host_t {
     source.host.lock > private.host.lock` 提交；失败回滚不泄漏）；present 写
     fault 仅对可写私有文件 VMA 放行，旧只读 alias PTE 按 disable→invalidate→
     enable 替换并对称记 map_count；新 owned 页不再依赖源 inode（D4 保留）。
+    **S4（2026-12-15）**：BORROWED alias 延迟退休——CoW 替换/源失效摘除时若
+    `pin_count>0`，alias 先从树摘除但保留源 `borrow_count` 与 `orphan_borrowed`
+    计数，末 pin 经 `ummu_chunk_put` 归零回调 `retire_borrowed` 才 `borrow_count--`
+    并 delete；`private_file_release` 遇 pinned orphan 置 `release_pending` 延迟
+    finalize（source inode 引用保活到末回调）。`mprotect` 私有转可写先
+    `filtered unmap BORROWED` 撤借用 PTE（保留 owned PTE）再 protect。punch/
+    truncate/release 通过 `inode_t::i_borrow_hold`（`i_lock` 保护）关借闸，与
+    alias 建立串行；源 chunk 仍只在 `borrow_count==0 && pin_count==0` 释放。
+    `host.refcount` 归零原子判定，ANON/PRIVATE 归零后拒绝 `ummu_host_get` 回升。
   - 将来若出现别的背衬（如显存窗口），继续加 host 类型，不硬塞进上面几种。
 
 ### 3.1 页索引结构选型（已定：基数树，H1.5 落地）

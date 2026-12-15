@@ -215,6 +215,22 @@ KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
                                       ummu_unmap_chunk_filter_t filter,
                                       ummu_unmap_result* res = nullptr);
 
+/* S4：mprotect 私有映射转可写前，快照 interval 在 [va_lo, va_hi) 内命中的
+ * CONTENT_PRIVATE_FILE binding 对应的 host 偏移子区间。调用方持 vm 锁
+ * （读/写均可）且只做短快照；每项成功时以 ummu_host_get 取了 host 临时引用
+ * （嵌套 host.lock，锁序 vm.lock > host.lock，不调用 AS），调用方放掉 vm 锁
+ * 后逐项调 ummu_host_unmap_range_filtered(BORROWED)，随后必须用
+ * ummu_host_put 归还引用。溢出/失败时本函数回滚已取引用并返回 0 + 错误 KURD。 */
+struct ummu_private_bind_desc {
+    content_host_t* host = nullptr;
+    uint64_t host_off_lo = 0;
+    uint64_t host_off_hi = 0;
+};
+
+uint32_t ummu_interval_snapshot_private_bindings(
+    ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
+    ummu_private_bind_desc* out, uint32_t cap, KURD_t* out_kurd);
+
 /* ── #PF 的主提交入口：把已 pin 的 chunk 映射进 AddressSpace ──
  *
  * 一次调用完成「写页表 → 实际新增页数记账 → 解除 pin」，调用方不再自己拼

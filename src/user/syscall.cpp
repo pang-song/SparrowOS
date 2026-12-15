@@ -434,6 +434,9 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
 /* 一次 mprotect 最多切出多少段需要刷新的子区间。超过则整笔 -ENOMEM（在改任何
  * 元数据之前判定），避免固定数组溢出后「只刷了一半」。 */
 constexpr uint32_t MAX_PROTECT_RANGES = 32;
+/* S4：一次 mprotect 私有映射转可写最多涉及多少个 CONTENT_PRIVATE_FILE
+ * binding 子区间（同样在改元数据之前预检）。 */
+constexpr uint32_t MAX_PROTECT_PRIV_BINDINGS = 64;
 
 struct protect_range {
     uint64_t vpn;
@@ -473,6 +476,11 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
 
     protect_range out[MAX_PROTECT_RANGES];
     uint32_t nout = 0;
+    ummu_private_bind_desc priv[MAX_PROTECT_PRIV_BINDINGS];
+    uint32_t npriv = 0;
+    uint8_t priv_seg[MAX_PROTECT_PRIV_BINDINGS];
+    bool protect_blocked[MAX_PROTECT_RANGES];
+    for (uint32_t i = 0; i < MAX_PROTECT_RANGES; ++i) protect_blocked[i] = false;
 
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
@@ -480,6 +488,7 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
         /* ── 第一遍：整段覆盖性校验（不碰元数据；文件背衬同样放行）── */
         uint64_t cur = addr;
         uint32_t seg_count = 0;
+        uint32_t priv_bind_upper = 0;
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             if (iv == nullptr) {
@@ -494,6 +503,16 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
                 pr_warn("[usys] mprotect: too many VMA segments (>%u) -> ENOMEM\n",
                         (unsigned)MAX_PROTECT_RANGES);
                 return -ENOMEM_V;
+            }
+            if (newprot.is_writeable) {
+                /* 细分 split 不会让单个 binding 在本次范围内产生多于 1 段
+                 * 交叉子区间，故现有 binding 总数是描述符条数的上界。 */
+                priv_bind_upper += static_cast<uint32_t>(iv->bindings.size());
+                if (priv_bind_upper > MAX_PROTECT_PRIV_BINDINGS) {
+                    pr_warn("[usys] mprotect: too many private bindings (>%u) -> ENOMEM\n",
+                            (unsigned)MAX_PROTECT_PRIV_BINDINGS);
+                    return -ENOMEM_V;
+                }
             }
             cur = mend;
         }
@@ -529,16 +548,63 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             }
             mid->prot = newprot;
 
+            const uint32_t seg = nout;
             out[nout].vpn    = cur >> 12;
             out[nout].npages = (mend - cur) >> 12;
             out[nout].prot   = newprot;
             ++nout;
+
+            /* S4 §2.5/§4.5：私有映射改成可写时，先快照本段私有 binding 的
+             * host 子区间（vm.lock 内只取 host 临时引用，不调 AS）；放锁后
+             * 撤 BORROWED alias PTE，再对剩余 owned PTE 做 protect。 */
+            if (newprot.is_writeable) {
+                KURD_t sk{};
+                const uint32_t got = ummu_interval_snapshot_private_bindings(
+                    mid, cur, mend, &priv[npriv],
+                    MAX_PROTECT_PRIV_BINDINGS - npriv, &sk);
+                if (error_kurd(sk) || got > MAX_PROTECT_PRIV_BINDINGS - npriv) {
+                    pr_err("[usys] mprotect: snapshot private bindings "
+                           "va=0x%llx..0x%llx failed -> skip protect\n",
+                           (unsigned long long)cur,
+                           (unsigned long long)mend);
+                    protect_blocked[seg] = true;
+                } else {
+                    for (uint32_t j = 0; j < got; ++j) {
+                        priv_seg[npriv + j] = static_cast<uint8_t>(seg);
+                    }
+                    npriv += got;
+                }
+            }
             cur = mend;
         }
     }
 
+    /* ── S4：放掉 vm 锁后，对每个私有 binding 子区间只撤 BORROWED PTE
+     * （保留 owned 私有页，D4/§2.5）；任何一步失败则该段跳过 protect，
+     * 绝不让借用 alias PTE 原地变成可写源页（写 fault 仍会走 CoW）。── */
+    bool seg_unmap_failed[MAX_PROTECT_RANGES];
+    for (uint32_t i = 0; i < MAX_PROTECT_RANGES; ++i) seg_unmap_failed[i] = false;
+    for (uint32_t i = 0; i < npriv; ++i) {
+        ummu_unmap_result ur{};
+        KURD_t uk = ummu_host_unmap_range_filtered(
+            priv[i].host, priv[i].host_off_lo, priv[i].host_off_hi,
+            UMMU_UNMAP_BORROWED, &ur);
+        if (error_kurd(uk)) {
+            const uint32_t seg = priv_seg[i];
+            if (seg < MAX_PROTECT_RANGES) seg_unmap_failed[seg] = true;
+            pr_err("[usys] mprotect: unmap borrowed failed seg=%u "
+                   "host_off=0x%llx..0x%llx\n",
+                   (unsigned)seg,
+                   (unsigned long long)priv[i].host_off_lo,
+                   (unsigned long long)priv[i].host_off_hi);
+        }
+        KURD_t pk{};
+        (void)ummu_host_put(priv[i].host, pk);
+    }
+
     /* ── PTE 刷新：放掉 vm 锁之后逐段调 AddressSpace（AS 叶锁，不嵌套）── */
     for (uint32_t i = 0; i < nout; ++i) {
+        if (protect_blocked[i] || seg_unmap_failed[i]) continue;
         KURD_t k = p->as->protect_low_half_range(out[i].vpn, out[i].npages,
                                                  out[i].prot);
         if (error_kurd(k)) {

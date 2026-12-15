@@ -123,7 +123,8 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
     {
         spinlock_interrupt_about_guard ig(src->i_lock);
         bool eligible = false;
-        if (src->i_size >= pf->source_off &&
+        if (src->i_borrow_hold == 0 &&
+            src->i_size >= pf->source_off &&
             src->i_size - pf->source_off >= kPageSize &&
             off <= (src->i_size - pf->source_off) - kPageSize) {
             eligible = true;
@@ -180,9 +181,12 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
     return nullptr;
 }
 
-/* S3a：源 inode 失效/释放时移除私有树区间 [lo, hi) 内的 BORROWED 记录并
- * 归还源 borrow_count。锁序：source.host.lock > private.host.lock（先摘树，
- * 再在源锁内减 borrow_count；源锁外 delete，不持锁重活）。 */
+/* S3a/S4：源 inode 失效/释放时移除私有树区间 [lo, hi) 内的 BORROWED 记录。
+ * 锁序：source.host.lock > private.host.lock（先摘树/看 pin_count，再在源锁
+ * 内减 borrow_count；源锁外 delete，不持锁重活）。
+ * S4 延迟退休：pin_count>0 的在途别名只从树摘除，仍保留源 borrow_count
+ * 引用（orphan_borrowed++）；等最后一个 ummu_chunk_put pin 归零后由
+ * retire_borrowed 归还 borrow_count 并 delete，绝不在仍被 pin 时 UAF。 */
 void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
                                       uint64_t hi)
 {
@@ -192,7 +196,9 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
 
     for (;;) {
         chunk* victims[kBatch];
+        chunk* retired_now[kBatch];
         unsigned n = 0;
+        unsigned rn = 0;
         {
             spinlock_interrupt_about_guard sg(src->host.lock);
             {
@@ -212,25 +218,26 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
                     return n < kBatch;
                 });
                 for (unsigned i = 0; i < n; ++i) {
-                    victims[i] =
-                        pf->tree.pages.erase(victims[i]->in_window_off());
-                }
-            }
-            /* 仍在 source.host.lock 内：归还每个 alias 的源借用引用。 */
-            for (unsigned i = 0; i < n; ++i) {
-                chunk* c = victims[i];
-                if (c == nullptr) continue;
-                chunk* bsrc = chunk_borrow_source(*c);
-                if (bsrc != nullptr && bsrc->borrow_count > 0) {
-                    --bsrc->borrow_count;
+                    chunk* c = victims[i];
+                    victims[i] = pf->tree.pages.erase(c->in_window_off());
+                    if (victims[i] == nullptr) continue;
+                    if (c->pin_count == 0) {
+                        /* 无在途 pin：可在源锁内立即归还 borrow 引用。 */
+                        chunk* bsrc = chunk_borrow_source(*c);
+                        if (bsrc != nullptr && bsrc->borrow_count > 0) {
+                            --bsrc->borrow_count;
+                        }
+                        retired_now[rn++] = c;
+                    } else {
+                        /* 在途 pin：保留 borrow 引用，交给 pin 归零回调退休。 */
+                        ++pf->orphan_borrowed;
+                    }
                 }
             }
         }
         if (n == 0) break;
-        /* 源锁已释放：只 delete 记录（BORROWED 不拥有任何物理帧）。 */
-        for (unsigned i = 0; i < n; ++i) {
-            if (victims[i] != nullptr) delete victims[i];
-        }
+        /* 源锁已释放：只 delete 已归还引用的记录（BORROWED 不拥有物理帧）。 */
+        for (unsigned i = 0; i < rn; ++i) delete retired_now[i];
     }
 }
 
@@ -467,9 +474,33 @@ chunk* private_file_chunk_lookup_resident(content_host_t* h, uint64_t off,
     return nullptr;
 }
 
+/* S4：摘除源 inode 反指链（i_lock 内只做链操作；未入链幂等）。
+ * 调用方不得持 private.host.lock / source.host.lock。 */
+static void private_file_unlink_source_chain(private_file_t* pf)
+{
+    if (pf == nullptr || pf->source_inode == nullptr) return;
+    inode_t* src = pf->source_inode;
+    spinlock_interrupt_about_guard ig(src->i_lock);
+    (void)src->i_private_files.erase(*pf);
+}
+
+/* 最终销毁（只有在所有 chunk/在途 BORROWED 别名都退休后才调用）。 */
+static void private_file_finalize(private_file_t* pf)
+{
+    if (pf == nullptr) return;
+    inode_t* src = pf->source_inode;
+    ummu_content_tree_unpublish(&pf->tree);
+    pf->source_inode = nullptr;
+    if (src != nullptr) vfs_inode_put(src);
+    delete pf;
+}
+
 /* ── release：host.refcount 归零时由 ummu 在 host.lock 释放后调用 ──
  * 顺序：批量摘 chunk（锁内收集/摘除）→ 锁外按 state 回收帧并 delete →
- * pages.clear → unpublish → vfs_inode_put(source_inode) → delete pf。
+ * pages.clear → 摘反指链 → unpublish → vfs_inode_put(source_inode) → delete。
+ * S4：BORROWED 别名若有在途 pin_count>0，不立即归还源 borrow_count、不
+ * delete 该别名；记入 orphan_borrowed 并延迟最终销毁（release_pending），
+ * 由最后一个 pin 归零时的 ummu_chunk_put → retire_borrowed 回调收尾。
  * 不反向重入 host.lock；resolve 非驻留只留 TODO(H-6)，不误 free 槽编码。 */
 void private_file_release(content_host_t* h)
 {
@@ -481,12 +512,18 @@ void private_file_release(content_host_t* h)
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (pf->host.refcount != 0 || !pf->host.rmap.empty()) return;
+        pf->release_active = true;
     }
+
+    inode_t* src = pf->source_inode;
 
     /* 分批摘除：锁内收集 + erase（for_each 期间禁止 erase），锁外 free/delete。 */
     for (;;) {
         chunk* batch[kReleaseBatch];
-        unsigned n = 0;
+        chunk* borrow_now[kReleaseBatch];
+        chunk* free_now[kReleaseBatch];
+        chunk* plain_now[kReleaseBatch];
+        unsigned n = 0, bn = 0, fn = 0, pn = 0;
         {
             spinlock_interrupt_about_guard g(h->lock);
             pf->tree.pages.for_each([&](chunk& c) {
@@ -494,32 +531,49 @@ void private_file_release(content_host_t* h)
                 return n < kReleaseBatch;
             });
             for (unsigned i = 0; i < n; ++i) {
-                batch[i] = pf->tree.pages.erase(batch[i]->in_window_off());
+                chunk* c =
+                    pf->tree.pages.erase(batch[i]->in_window_off());
+                batch[i] = c;
+                if (c == nullptr) continue;
+                if (c->state == UMMU_CHUNK_BORROWED) {
+                    if (c->pin_count == 0) {
+                        borrow_now[bn++] = c;
+                    } else {
+                        /* 在途 pin：保留源 borrow_count，等 pin 归零回调退休。 */
+                        ++pf->orphan_borrowed;
+                    }
+                } else if (c->state == UMMU_CHUNK_RESIDENT &&
+                           c->real_address != 0) {
+                    free_now[fn++] = c;
+                } else {
+                    plain_now[pn++] = c;
+                }
             }
         }
         if (n == 0) break;
-        for (unsigned i = 0; i < n; ++i) {
-            chunk* c = batch[i];
-            if (c == nullptr) continue;
-            if (c->state == UMMU_CHUNK_RESIDENT && c->real_address != 0) {
-                (void)FreePagesAllocator::free(
-                    c->real_address, kPageSize << c->order, /*exact=*/true);
-            } else if (c->state == UMMU_CHUNK_BORROWED) {
-                /* S3a：BORROWED 不拥有物理帧，绝不 FPA free 源帧。
-                 * 记录已先从 private tree 摘除（上面 h->lock 内）；现在才
-                 * 在 source.host.lock 内归还 borrow_count（源锁外 delete）。 */
-                chunk* bsrc = chunk_borrow_source(*c);
-                if (pf->source_inode != nullptr && bsrc != nullptr) {
-                    spinlock_interrupt_about_guard sg(
-                        pf->source_inode->host.lock);
-                    if (bsrc->borrow_count > 0) --bsrc->borrow_count;
+        if (bn > 0) {
+            if (src != nullptr) {
+                spinlock_interrupt_about_guard sg(src->host.lock);
+                for (unsigned i = 0; i < bn; ++i) {
+                    chunk* bsrc = chunk_borrow_source(*borrow_now[i]);
+                    if (bsrc != nullptr && bsrc->borrow_count > 0) {
+                        --bsrc->borrow_count;
+                    }
                 }
-            } else {
-                /* TODO(H-6: swap-release): SWAPPED/SWAP_IN → 还 swap 槽
-                 * （SWAP_IN 先等落地）；FAULTING/SWAPOUT → 等在途操作后再
-                 * 回收。绝不能把槽编码当物理帧 free。 */
             }
+            for (unsigned i = 0; i < bn; ++i) delete borrow_now[i];
+        }
+        for (unsigned i = 0; i < fn; ++i) {
+            chunk* c = free_now[i];
+            (void)FreePagesAllocator::free(
+                c->real_address, kPageSize << c->order, /*exact=*/true);
             delete c;
+        }
+        for (unsigned i = 0; i < pn; ++i) {
+            /* TODO(H-6: swap-release): SWAPPED/SWAP_IN → 还 swap 槽
+             * （SWAP_IN 先等落地）；FAULTING/SWAPOUT → 等在途操作后再
+             * 回收。绝不能把槽编码当物理帧 free。 */
+            delete plain_now[i];
         }
     }
 
@@ -528,26 +582,23 @@ void private_file_release(content_host_t* h)
         pf->tree.pages.clear();
     }
 
-    /* S2：release 在 put 源 inode / delete pf 之前幂等摘反指链（i_lock 内
-     * 只做链操作；未入链时 erase 返回 false 不报错）。摘链已在锁外 chunk
-     * 回收之后，避免持 i_lock 调 FPA。 */
-    inode_t* src = pf->source_inode;
-    if (src != nullptr) {
-        spinlock_interrupt_about_guard ig(src->i_lock);
-        (void)src->i_private_files.erase(*pf);
+    /* S2：release 在 put 源 inode / delete pf 之前幂等摘反指链。 */
+    private_file_unlink_source_chain(pf);
+
+    bool finalize = false;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        pf->release_active  = false;
+        pf->release_pending = true;
+        finalize = (pf->orphan_borrowed == 0);
     }
-
-    ummu_content_tree_unpublish(&pf->tree);
-
-    pf->source_inode = nullptr;
-    if (src != nullptr) vfs_inode_put(src);
-
-    delete pf;
+    if (finalize) private_file_finalize(pf);
 }
 
-/* S3a：ummu_proxy_sweep_holes 退休孤儿 BORROWED alias 的回调（锁外调用）。
- * 仅归还源 borrow_count 并 delete 记录，绝不 free 源帧；不持 private.host.lock
- * 重入，也不在 source.host.lock 内 delete。 */
+/* S3a/S4：退休（已从 private 树摘除的）BORROWED alias 回调（锁外调用）。
+ * 归还源 borrow_count 并 delete 记录，绝不 free 源帧；不持 private.host.lock
+ * 重入，也不在 source.host.lock 内 delete。若宿主 release 正等待在途别名
+ * 归零（release_pending && !release_active），最后一个回调负责最终销毁。 */
 void private_file_retire_borrowed(content_host_t* h, chunk* c)
 {
     if (c == nullptr) return;
@@ -561,6 +612,18 @@ void private_file_retire_borrowed(content_host_t* h, chunk* c)
         }
     }
     delete c;
+
+    if (pf == nullptr) return;
+    bool finalize = false;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (pf->orphan_borrowed > 0) --pf->orphan_borrowed;
+        if (pf->release_pending && !pf->release_active &&
+            pf->orphan_borrowed == 0) {
+            finalize = true;
+        }
+    }
+    if (finalize) private_file_finalize(pf);
 }
 
 /* ── S3b：MAP_PRIVATE 写时 CoW（chunk_cow_break）──
@@ -775,6 +838,19 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
         spinlock_interrupt_about_guard sg(src->host.lock);
         spinlock_interrupt_about_guard pg(h->lock);
         chunk* cur = pf->tree.pages.find(off);
+        /* S4：已摘除的 BORROWED alias 若仍有在途 pin，保留源 borrow_count
+         * 与记录直到 ummu_chunk_put 归零回调；pin==0 才立刻归还/锁外 delete。 */
+        auto retire_detached_alias_locked = [&](chunk* c) {
+            chunk* bsrc = chunk_borrow_source(*c);
+            if (c->pin_count == 0) {
+                if (bsrc != nullptr && bsrc->borrow_count > 0) {
+                    --bsrc->borrow_count;
+                }
+                retired_alias = c;
+            } else {
+                ++pf->orphan_borrowed;
+            }
+        };
 
         if (cur == alias && alias != nullptr &&
             cur->state == UMMU_CHUNK_BORROWED) {
@@ -782,11 +858,7 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
             pf->tree.pages.erase(off);
             if (pf->tree.pages.insert(nc)) {
                 nc->pin_count = 1;
-                chunk* bsrc = chunk_borrow_source(*cur);
-                if (bsrc != nullptr && bsrc->borrow_count > 0) {
-                    --bsrc->borrow_count;
-                }
-                retired_alias = cur;
+                retire_detached_alias_locked(cur);
                 winner = nc;
                 committed = true;
             } else {
@@ -831,8 +903,7 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
                 pf->tree.pages.erase(off);
                 if (pf->tree.pages.insert(nc)) {
                     nc->pin_count = 1;
-                    if (bsrc->borrow_count > 0) --bsrc->borrow_count;
-                    retired_alias = cur;
+                    retire_detached_alias_locked(cur);
                     winner = nc;
                     committed = true;
                 } else {

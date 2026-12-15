@@ -253,6 +253,10 @@ ul01_app(ummap_private_borrow apps/ummap_private_borrow/main.cpp)
 # 直写未映射页、稀疏回退、多 VMA、源 truncate 后 CoW 页保留；kill 用例独立条目。
 ul01_app(ummap_cow_smoke apps/ummap_cow_smoke/main.cpp)
 ul01_app(ummap_cow_trunc_kill apps/ummap_cow_trunc_kill/main.cpp)
+# S4 收口矩阵：mprotect 私有可写先撤借用/保留 owned、punch/truncate D4、
+# 多 VMA、partial 尾零、unlink+close/munmap/进程退出无泄漏。
+ul01_app(ummap_s4_smoke apps/ummap_s4_smoke/main.cpp)
+ul01_app(ummap_s4_exit apps/ummap_s4_exit/main.cpp)
 
 # 2026-12-15：单进程多线程 file-backed mmap + 跨核 TLB shootdown 验收
 # （Docs/SparrowOS_user_call/mmap_mt_smp_tlb_shootdown_test_draft.md）。

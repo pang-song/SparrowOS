@@ -68,6 +68,18 @@ struct private_file_t {
      * 值初始化 `{}` 即未入链（linked=false）。 */
     Ktemplats::ListIntrusiveNode i_src_link{};
 
+    /* S4 延迟退休账目（保护：host.lock；release 期间另见注释）：
+     *   · orphan_borrowed：已从 pf 树摘除、但仍有在途 pin_count>0 的
+     *     BORROWED 别名数；这些别名仍持有源 borrow_count 引用，直到最后
+     *     一个 pin 经 ummu_chunk_put 归零后由 retire_borrowed 回调归还并
+     *     delete。
+     *   · release_pending / release_active：private_file_release 遇到
+     *     pinned orphan 时不立即销毁 pf（保住 source_inode 与 host），等
+     *     orphan 归零回调完成最终 unpublish/put/delete。 */
+    uint32_t       orphan_borrowed  = 0;
+    bool           release_pending  = false;
+    bool           release_active   = false;
+
     private_file_t() = default;
     private_file_t(const private_file_t&) = delete;
     private_file_t& operator=(const private_file_t&) = delete;

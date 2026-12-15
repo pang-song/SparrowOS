@@ -276,6 +276,28 @@ bool chunk_releasable(const chunk& c)
     return c.borrow_count == 0 && c.pin_count == 0;
 }
 
+/* S4：源 inode 失效/回收期间的借闸（i_lock 保护，锁序不变）。
+ * 持闸时 private_file_borrow_alias 复核到 i_borrow_hold>0 会回退私有复制，
+ * 因此 punch/reclaim 期间不会有新 alias 绑定到即将释放/零化的源页；已有
+ * alias 由 invalidate_borrowed 撤 PTE/摘记录。 */
+struct inode_borrow_gate {
+    inode_t* ino = nullptr;
+    explicit inode_borrow_gate(inode_t* i) : ino(i) {
+        if (ino != nullptr) {
+            spinlock_interrupt_about_guard g(ino->i_lock);
+            ++ino->i_borrow_hold;
+        }
+    }
+    ~inode_borrow_gate() {
+        if (ino != nullptr) {
+            spinlock_interrupt_about_guard g(ino->i_lock);
+            if (ino->i_borrow_hold > 0) --ino->i_borrow_hold;
+        }
+    }
+    inode_borrow_gate(const inode_borrow_gate&) = delete;
+    inode_borrow_gate& operator=(const inode_borrow_gate&) = delete;
+};
+
 /* 摘掉 in_window_off >= start_off 的 chunk，最多 cap 条，返回条数；
  * out[] 收到被摘下的 chunk*（仍持有帧，锁外回收）。
  *
@@ -447,6 +469,9 @@ int invalidate_borrowed_pages(inode_t* ino, uint64_t start_off,
  * 撤掉相交页的 BORROWED 借用（保守按页对齐，S3a；owned 页保留 D4）。 */
 int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
 {
+    /* S4：先关闸禁止新建借用，串行化 punch 与 alias 建立（i_lock 内复核）。
+     * 闸门覆盖 invalidate → release → 零化整段，失败路径也由 RAII 释放。 */
+    inode_borrow_gate gate(ino);
     const uint64_t first_full   = page_ceil(off);
     const uint64_t last_full_end = end & ~kPageMask;
 
@@ -456,15 +481,15 @@ int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
         const int irc = invalidate_borrowed_pages(ino, off, end);
         if (irc != 0) return irc;
         release_range(ino, first_full, last_full_end);
-        zero_range(ino, off, first_full);
-        zero_range(ino, last_full_end, end);
     } else {
         /* 区间内没有完整页（可能跨一个页边界）：整段就地零化。
          * 零化也会改源页内容，因此页内借用 alias 也要先撤掉。 */
         const int irc = invalidate_borrowed_pages(ino, off, end);
         if (irc != 0) return irc;
-        zero_range(ino, off, end);
     }
+    /* 统一零化 [off, end)：洞页（已释放）是 no-op；边缘页与因 pin_count>0
+     * 被 release_range 暂留的整页会被清零，保证绝不残留旧数据。 */
+    zero_range(ino, off, end);
     return 0;
 }
 
@@ -729,6 +754,9 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
     }
 
     if (new_size < old_size) {
+        /* S4：truncate 窗口内同步关借闸（新 alias 复核 i_borrow_hold；
+         * i_size 已改也拒绝越界页，双保险且不加新锁）。 */
+        inode_borrow_gate gate(ino);
         /* H-3 truncate 缩小与在途 #PF 收敛（§5.6.1）：
          * 先把 i_size 降到 new_size，再回收 >= keep_end 的 chunk。
          * 这样 #PF 的 within_size 插入（i_lock > host.lock 复核）要么看到新
@@ -866,5 +894,10 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
 void tmpfs_pages_release_all(inode_t* ino)
 {
     if (!ino) return;
+    /* S4 reclaim 收口：先关借闸并撤全范围 BORROWED 借用（D4 只撤借用页），
+     * 再释放源帧；invalidate 失败时 release_all_ge 仍按 borrow/pin 守卫
+     * 跳过不可释放 chunk（绝不先 free）。 */
+    inode_borrow_gate gate(ino);
+    (void)vfs_private_invalidate_borrowed_range(ino, 0, UINT64_MAX);
     release_all_ge(ino, 0);
 }

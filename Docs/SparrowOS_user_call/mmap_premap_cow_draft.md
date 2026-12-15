@@ -732,3 +732,19 @@ ummu_fault_default / ummu_ensure_page(write)
 | `BORROWED` 全路径审计 | 实现者按 §5.4 清单逐点改，禁止漏分支把 `real_address` 指针当 paddr/槽编码 |
 
 > 实现者叮嘱：本文件是 draft；S1–S4 每跳均需过编译、跑对应宿主单测与 TCG/SCRIPT 门禁，并在 `LockDiscipline.md` 同步登记 `i_lock > source.host.lock > private.host.lock` 及“禁止持 private_host.lock 再取 source_host.lock”的约束后，才能提交代码。
+
+
+---
+
+## 12. S4 收口记录与冷却事项（2026-12-15）
+
+> 本节只记当前 draft 的完成状态；未过冷却，**本文件保持 `_draft.md`，不改名 `_spec.md`**。
+
+- **S4 实现要点**：
+  - `mprotect` 私有转可写：`do_mprotect` 在 `vm.lock` 内仅用 `ummu_interval_snapshot_private_bindings` 取 private binding host 偏移 + `ummu_host_get`；放 `vm.lock` 后逐项 `ummu_host_unmap_range_filtered(BORROWED)`（清借用 PTE、保留 owned PTE）再 `protect_low_half_range`；filtered 失败段跳过 protect，绝不把借用 alias 原地改 RW；只读路径继续原地 protect。
+  - 源失效与借闸：`inode_t::i_borrow_hold`（`i_lock` 保护）在 punch/truncate/release 窗口阻断新 alias；`punch_hole` 顺序为关闸→撤共享 PTE→撤借用 alias→释放整页→统一零化 `[off,end)`（被 pin 守卫暂留的源页也被零化，后续 punch 可重试释放）；owned 页 D4 保留。源 chunk 仍只在 `borrow_count==0 && pin_count==0` 摘除/释放。
+  - 延迟退休：被 CoW/失效/释放摘除的 BORROWED alias 若 `pin_count>0` 不 delete、不归还 `borrow_count`，挂 `orphan_borrowed`；`ummu_chunk_put` 在 `host.lock` 内把末 pin 归零并确认 alias 不在树后，锁外调既有 `retire_borrowed` 归还 borrow 并 delete。`private_file_release` 遇 pinned orphan 置 `release_pending` 延迟 finalize。`host_ref` 对非 INODE 宿主拒绝 `refcount 0→1`，`host_unref` 原子归零判定封死 S2 回升窗口。
+  - present 写 fault：owned winner 且 PTE 仍只读时补 `invalidate_low_half_range`；`AddressSpace::enable_*` 的 `pte_new` 改为「原 PTE 不存在或物理页变化」覆盖口径，权限原位刷新不重复计 `map_count`；多 PTE alias 删除前用 `filtered unmap` 清干净。
+  - partial/ELF：严格 `page_off + 4096 <= file_bytes`（且不越源 i_size）才借用；partial/ELF_TAIL 尾页/BSS 回退私有复制，100B 文件尾零不泄漏源尾后字节。
+- **验收**：宿主 8 组单测全 PASS（新增 `run_s4_closeout_host pass=485`）；`scripts/build_image.sh` EXIT=0；TCG SCRIPT 新 `vfs_mmap_s4_smoke` + 既有 `vfs_mmap_smoke/premap_smoke/borrow_smoke/cow_smoke` 全 `status=OK failed=0`、kill 判据匹配、无 PANIC；KVM 复验 s4 通过。详见 WBS §4。
+- **待冷却/后续**：保持 draft；若后续接入 0.2.3 swap，需把 `borrow_count/pin_count` 与 evict/swap-out 状态机联动（S5）。多绑定高并发 remap 与直接 `chunk_cow_break` 的极端交错尚未做长时压测。

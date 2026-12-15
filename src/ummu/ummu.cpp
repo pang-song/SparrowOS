@@ -153,16 +153,31 @@ bool host_ref(content_host_t* h)
 {
     spinlock_interrupt_about_guard g(h->lock);
     if (h->refcount == UINT64_MAX) return false;
+    /* S4 refcount 0↔回升窗口：ANON/PRIVATE 宿主 refcount==0 表示已进入
+     * release 尾声，禁止重新借尸还魂；INODE 宿主 0 是正常活态（由 VFS
+     * i_count/i_nlink 决定生命周期），允许绑定/快照 0→1。 */
+    if (h->refcount == 0 && h->klass != CONTENT_INODE) return false;
     ++h->refcount;
     return true;
 }
 
-bool host_unref(content_host_t* h)
+/* 原子 unref + 归零判定；调用方据此在锁外调用 ops->release。 */
+bool host_unref_became_zero(content_host_t* h, bool* underflow)
 {
     spinlock_interrupt_about_guard g(h->lock);
-    if (h->refcount == 0) return false;
+    if (h->refcount == 0) {
+        if (underflow != nullptr) *underflow = true;
+        return false;
+    }
     --h->refcount;
-    return true;
+    return h->refcount == 0;
+}
+
+bool host_unref(content_host_t* h)
+{
+    bool underflow = false;
+    (void)host_unref_became_zero(h, &underflow);
+    return !underflow;
 }
 
 /* 回收一个已从页索引摘下的 chunk：可选释放 anon 物理页，然后 delete 记录。
@@ -670,9 +685,28 @@ KURD_t ummu_fetch_page_error(uint16_t reason)
 void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
 {
     if (host == nullptr || c == nullptr) return;
-    spinlock_interrupt_about_guard g(host->lock);
-    chunk_map_count_add(c, pte_new);
-    if (c->pin_count > 0) --c->pin_count;
+    chunk* orphan = nullptr;
+    {
+        spinlock_interrupt_about_guard g(host->lock);
+        chunk_map_count_add(c, pte_new);
+        if (c->pin_count > 0) --c->pin_count;
+        /* S4 延迟退休热点：已从宿主树摘除的 BORROWED 别名，最后一个 pin
+         * 归零时（且无残留 PTE map_count）交给宿主回调归还源 borrow_count
+         * 并 delete。回调必须在 host.lock 释放后调用（不得锁内 delete/重入）。 */
+        if (c->state == UMMU_CHUNK_BORROWED && c->pin_count == 0 &&
+            c->map_count == 0) {
+            chunk* live =
+                content_host_tree(host)->pages.find(c->in_window_off());
+            if (live != c) orphan = c;
+        }
+    }
+    if (orphan != nullptr) {
+        if (host->ops != nullptr && host->ops->retire_borrowed != nullptr) {
+            host->ops->retire_borrowed(host, orphan);
+        } else {
+            delete orphan;
+        }
+    }
 }
 
 /* ── #PF 主提交：写页表 + 记账 + 解除 pin，一次完成 ──
@@ -1135,6 +1169,67 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
                                           UMMU_UNMAP_ALL, res);
 }
 
+/* S4：mprotect 私有映射可写前置快照（见 ummu.h 契约）。 */
+uint32_t ummu_interval_snapshot_private_bindings(
+    ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
+    ummu_private_bind_desc* out, uint32_t cap, KURD_t* out_kurd)
+{
+    if (out_kurd != nullptr) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+    }
+    if (iv == nullptr || out == nullptr || out_kurd == nullptr || cap == 0) {
+        return 0;
+    }
+    if (va_lo >= va_hi) {
+        *out_kurd = ummu_fetch_page_success();
+        return 0;
+    }
+
+    uint32_t n = 0;
+    KURD_t err{};
+    bool failed = false;
+    for (auto it = iv->bindings.begin();
+         it != iv->bindings.end() && !failed; ++it) {
+        binding_t& node = *it;
+        if (node.host == nullptr ||
+            node.host->klass != CONTENT_PRIVATE_FILE) {
+            continue;
+        }
+        const uint64_t b_lo = node.vbase;
+        const uint64_t b_hi = node.vbase + node.bytes;
+        const uint64_t lo = b_lo > va_lo ? b_lo : va_lo;
+        const uint64_t hi = b_hi < va_hi ? b_hi : va_hi;
+        if (hi <= lo) continue;
+        if (n >= cap) {
+            err = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
+            failed = true;
+            break;
+        }
+        KURD_t hk{};
+        if (error_kurd(ummu_host_get(node.host, hk))) {
+            err = hk;
+            failed = true;
+            break;
+        }
+        out[n].host = node.host;
+        out[n].host_off_lo = node.host_off + (lo - b_lo);
+        out[n].host_off_hi = node.host_off + (hi - b_lo);
+        ++n;
+    }
+
+    if (failed) {
+        for (uint32_t i = 0; i < n; ++i) {
+            KURD_t pk{};
+            (void)ummu_host_put(out[i].host, pk);
+            out[i] = ummu_private_bind_desc{};
+        }
+        *out_kurd = err;
+        return 0;
+    }
+    *out_kurd = ummu_fetch_page_success();
+    return n;
+}
+
 /* ════════════════════════════════════════════════════════════════════════
  * 可返回的补页核心（ensure.h）
  *
@@ -1205,6 +1300,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
      *     走 chunk_load_or_found。 */
     chunk* c = nullptr;
     KURD_t k{};
+    bool had_old_alias = false;
     const bool private_write =
         req->write_fault && req->host->klass == CONTENT_PRIVATE_FILE &&
         req->host->ops != nullptr &&
@@ -1229,6 +1325,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
             }
         }
         if (old_alias != nullptr) {
+            had_old_alias = true;
             const uint64_t va = req->vbase + (off - req->host_off);
             const uint64_t vpn = va >> 12;
             if (old_map_count == 1) {
@@ -1318,6 +1415,15 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
 
     ummu_chunk_map_result local{};
     KURD_t mk = ummu_chunk_map(&mreq, res != nullptr ? res : &local);
+    /* S4：写 fault 落到「已 owned 但 PTE 仍只读」的竞态页（无旧 alias 可撤，
+     * 例如并发 CoW winner 已提交但其它线程的旧只读 PTE/TLB 仍在）：enable
+     * 只重写 PTE 不会自动失效已缓存的只读 TLB 项，必须在锁外补一次定向
+     * TLB 失效，否则用户重试会无限重入 present 写 fault。map_count 由
+     * enable 的 pte_new（真实覆盖变化口径）维护，不重复计数。 */
+    if (private_write && !had_old_alias) {
+        (void)req->as->invalidate_low_half_range(cvirt >> 12,
+                                                 (hi - lo) >> 12);
+    }
     return mk;
 }
 
@@ -1471,14 +1577,16 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
         return kurd;
     }
 
-    /* 通用宿主释放：不假设具体宿主类型；refcount 递减在 host.lock 内
-     * （host_unref），归零后先放锁再调 ops->release（锁外）。 */
-    if (!host_unref(host)) {
+    /* 通用宿主释放：不假设具体宿主类型；refcount 递减与归零判定在同一
+     * host.lock 临界区内原子完成，归零后先放锁再调 ops->release（锁外）。 */
+    bool underflow = false;
+    const bool became_zero = host_unref_became_zero(host, &underflow);
+    if (underflow) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
                           UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
-    if (host->refcount != 0) {
+    if (!became_zero) {
         kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
         return kurd;
     }
@@ -1698,17 +1806,17 @@ KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd)
         return kurd;
     }
 
-    /* 放弃一个绑定引用。host_unref 独立取 host.lock（上面 rmap 锁块已退出）；
-     * 归零后的释放经 host->ops->release 在锁外调用（通用宿主，不 cast）。 */
-    if (!host_unref(h)) {
+    /* 放弃一个绑定引用；refcount 递减与归零判定在同一 host.lock 内原子完成
+     * （上面 rmap 锁块已退出），归零后的释放经 host->ops->release 在锁外调用。 */
+    bool underflow = false;
+    const bool became_zero = host_unref_became_zero(h, &underflow);
+    if (underflow) {
         /* 未持有的引用：refcount==0 还来 unbind，属内部账目错。
          * KURD 细分（PROXY_REF_UNDERFLOW）待设计方编排，这里先复用现有 reason。 */
         kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
-    /* 单用户线程 0.0.x：这里读 refcount 与上面的 unref 之间无并发写者；
-     * 0.3 多线程共享 AS 时需把「归零判定」并入 host.lock 原子操作（见草案 §9/§13）。 */
-    if (h->refcount != 0) {
+    if (!became_zero) {
         kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
         return kurd;
     }

@@ -37,7 +37,7 @@
 | **M2 源 inode 反指链** | S2 | ✅ 已完成：commit `f485c432`；新宿主单测 pass=160 + 既有宿主单测 + TCG SCRIPT premap/mmap smoke 均通过 |
 | **M3 MAP_PRIVATE 只读借用** | S3a | ✅ 已实现（见本切片 commit）：整页有效且源 resident 的只读 `MAP_PRIVATE` 提前罩/借源页（BORROWED alias）；写 VMA 仍走旧复制路径；release/truncate/punch 不误 free 源帧；宿主单测 `run_s3a_borrow_host` + TCG SCRIPT borrow/premap/mmap smoke 通过 |
 | **M4 MAP_PRIVATE 写时 CoW** | S3b | ✅ 已实现（见本切片 commit）：`chunk_cow_break`（借用页/直写页生成 owned、锁序提交、竞争复核/回滚）+ present 写 fault 放行与 `user_mem for_write` 分派 + 旧 alias PTE 替换/TLB/map_count 对称；可写 VMA 读借/提前罩仍 RO PTE、源文件不变、D4 保留；宿主单测 `run_s3b_cow_host` + TCG SCRIPT `vfs_mmap_cow_smoke` 及 borrow/premap/mmap 回归通过；mprotect 可写收口/全矩阵/并发收口留 S4 |
-| **M5 收口矩阵** | S4 | `mprotect` 可写私有映射先撤借用 PTE；truncate/punch/invalidate 宽松政策（保留 CoW 页）；partial/ELF 回退；MP-01..13 矩阵 + LpVice SCRIPT 全过；冷却后再评估升 spec |
+| **M5 收口矩阵** | S4 | ✅ 已实现（见本切片 commit）：`mprotect` 私有转可写先 snapshot→`filtered unmap BORROWED`（保留 owned）→`protect_low_half_range`；punch/truncate/release 借闸 `i_borrow_hold` + 延迟退休/`release_pending` + refcount 0 原子判定；present 写 fault owned RO→RW 补 TLB 失效与 map_count 不双计；partial/ELF 回退收口；宿主单测 `run_s4_closeout_host` pass=485 + 既有 7 组全 PASS；TCG SCRIPT `vfs_mmap_s4_smoke` + 既有 mmap/premap/borrow/cow smoke 全 `status=OK failed=0`（KVM 复验 s4 同绿），build_image EXIT=0；**保持 draft，待冷却后再评估升 spec** |
 
 ---
 
@@ -91,6 +91,8 @@
 
 ### S4 — mprotect / 失效收口（M5）
 
+> 状态：✅ 完成（本地提交；验收记录见 M5 行与本文件 §4）。冷却中，draft 不升 spec。
+
 | WBS | 任务 | 产出 / 文件 | 依赖 |
 |---|---|---|---|
 | 5.1 | `mprotect` 私有改可写：元数据分割后先 `filtered unmap BORROWED`，再对 owned `protect_low_half_range(newprot)`；只读路径保持 | `src/user/syscall.cpp` | M4 |
@@ -111,3 +113,19 @@
 3. subagent 完成即本地 commit 并汇报：改动文件、宿主单测结果、镜像构建结果、遗留风险；PM 审核后决定是否进入下一跳或返工。
 4. LpVice 实机测试由 PM（或专职测试 subagent）执行：用 SCRIPT 前端脚本，记录实验结果到 `real_mechain_test/logs/` 并单独 commit（按该仓纪律）。
 5. 若切片失败/阻塞：subagent 保留现场并汇报证据，PM 缩小范围或修正任务书，不静默跳步。
+
+
+---
+
+## 4. S4 验收记录（2026-12-15）
+
+- **宿主单测**：`run_vfs_host pass=342`、`run_tmpfs_host pass=3129`、`run_abi_layout pass=191`、`run_premap_resident_host pass=114`、`run_inode_private_link_host pass=160`、`run_s3a_borrow_host pass=223`、`run_s3b_cow_host pass=215`、新增 `run_s4_closeout_host pass=485` 全 `fail=0`。S4 新测覆盖 mprotect 先撤借用保留 owned、延迟退休（含 release pending）、多绑定 multi-PTE CoW、4 线程同借用页竞争、punch 借闸/pinned orphan/源页零化/owned 保留、partial 与 ELF_TAIL 回退、100B 尾零、无泄漏。
+- **构建**：`scripts/build_image.sh` EXIT=0（worktree 缺 `libefi.a` 时先在 `outsbmodules/gnu-efi` 子模块 make，构建后清理未跟踪产物）。
+- **TCG SCRIPT（stock QEMU TCG，4 SMP）**：
+  - `vfs_mmap_s4_smoke.txt`：`status=OK failed=0 cmds=4`；`UMMAP_S4_SMOKE_OK`、`UMMAP_S4_EXIT_ARMED`，uexec 均 `exit=0`，无 PANIC。
+  - `vfs_mmap_smoke.txt`：`status=OK failed=0 cmds=6`；`UMMAP_ALL_OK`，5 个 kill 条目均 `termination kind=fault vec=14(PF) status=142` / `reaped exit=142`。
+  - `vfs_mmap_premap_smoke.txt` / `vfs_mmap_borrow_smoke.txt`：`status=OK failed=0`；`UMMAP_SHARED_PREMAPPED_OK` / `UMMAP_PRIVATE_BORROW_OK`。
+  - `vfs_mmap_cow_smoke.txt`：`status=OK failed=0`；`UMMAP_COW_SMOKE_OK` + `UMMAP_COW_TRUNC_KILL_ARMED`，kill 条目 `fault vec=14(PF) status=142` / `reaped exit=142`。
+- **KVM 复验**：`--mode kvm vfs_mmap_s4_smoke.txt` `status=OK failed=0`，`UMMAP_S4_SMOKE_OK` / `UMMAP_S4_EXIT_ARMED`，exit-cleanup `fpa_pages delta=0`。
+- **未做**：S5 swap/evict 状态机；LpVice（本项目禁用）；实机/长时冷却。
+- **遗留风险**：多绑定热路径下 alias 并发 remap 与任意直接 `chunk_cow_break` 调用仍属低概率窗口（由延迟退休 + 源 borrow/pin 保护；但未做压力 soak）；swap/reclaim 真正接入前需把 `borrow_count/pin_count` 与 `SWAPPED/WRITE_BACK` 状态机联动评审；`mmap_mt_smoke` 未在本跳重跑（昂贵，非默认回归）。

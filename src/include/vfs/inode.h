@@ -60,6 +60,12 @@ struct inode_t {
     uint32_t              _pad;
 
     uint64_t              i_size;      /* [冻] 字节数；目录=条目数（后端定义） */
+    /* S4：源 inode 失效/回收期间的「禁止新建 BORROWED 别名」闸门。
+     * 受 i_lock 保护；punch_hole / truncate / release_all 在撤借/释放期间
+     * 递增，private_file_borrow_alias 在 i_lock 内复核 >0 则回退私有复制，
+     * 与 alias 建立串行（锁序不新增）。 */
+    uint32_t              i_borrow_hold;
+    uint32_t              _pad2;
     int64_t               i_atime_s;   /* [软] */
     uint32_t              i_atime_ns;  /* [软] */
     int64_t               i_mtime_s;   /* [软] */

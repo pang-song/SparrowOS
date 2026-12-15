@@ -129,6 +129,7 @@ clean:
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
 	rm -f s3b_cow_host_test s3b_cow_host_test.o
+	rm -f s4_closeout_host_test s4_closeout_host_test.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -466,6 +467,32 @@ run_s3b_cow_host: s3b_cow_host_test
 	./s3b_cow_host_test
 
 .PHONY: run_s3b_cow_host
+
+# ────────────────────────────────────────────────────────────────
+# s4_closeout_host_test — S4 mprotect/失效守卫/延迟退休/边界/并发收口
+#   覆盖 mprotect 私有可写先撤 BORROWED 保留 owned、延迟退休（pinned
+#   BORROWED alias 与 release pending）、多绑定 multi-PTE CoW map_count/TLB、
+#   多线程同借用页竞争、punch 借闸与 pinned orphan/源页零化/owned 保留、
+#   partial/ELF_TAIL 回退与 100B 尾零边界、refcount 0→get 拒绝与无泄漏。
+# ────────────────────────────────────────────────────────────────
+S4_CLOSEOUT_OBJS = s4_closeout_host_test.o host_inode_stubs.o \
+                   ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+                   ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+                   ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                   ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+                   ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                   ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+s4_closeout_host_test.o: s4_closeout_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+s4_closeout_host_test: $(S4_CLOSEOUT_OBJS)
+	$(CXX) -o $@ $(S4_CLOSEOUT_OBJS)
+
+run_s4_closeout_host: s4_closeout_host_test
+	./s4_closeout_host_test
+
+.PHONY: run_s4_closeout_host
 
 # ────────────────────────────────────────────────────────────────
 # initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）

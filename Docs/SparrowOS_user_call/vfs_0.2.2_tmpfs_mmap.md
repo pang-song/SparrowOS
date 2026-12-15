@@ -560,6 +560,30 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
 
 ---
 
+### 5.8 MAP_PRIVATE 只读借用 / 写时 CoW / S4 收口现状（2026-12-15）
+
+> 代码真值：`src/vfs/private_file.cpp`、`src/ummu/ummu.cpp`、`src/user/syscall.cpp`、
+> `src/fs/tmpfs/pages.cpp`、`src/user/ummu_fault_default.cpp`、`src/user/user_mem.cpp`。
+> 对应草案：`Docs/SparrowOS_user_call/mmap_premap_cow_draft.md`（仍为 draft，待冷却）。
+
+| 切片 | 已落地行为 | 验收 |
+|---|---|---|
+| S1 `MAP_SHARED` 提前映射 | mmap bind 后扫描 inode 现成 RESIDENT chunk（不分配/不读盘）装 PTE，miss 走 #PF | 宿主 `run_premap_resident_host`；TCG `vfs_mmap_premap_smoke` |
+| S2 inode→private_file 反指链 | `inode_t::i_private_files`（`i_lock` 保护）、`vfs_private_invalidate_borrowed_range` 快照 + `ummu_host_get` 保活；`host.refcount` 归零原子判定（S4 补：非 INODE 宿主拒绝 0→1 `get`） | 宿主 `run_inode_private_link_host` |
+| S3a 只读借用罩 | 整页有效（`page_off+4096<=file_bytes` 且不越源 i_size）且源 RESIDENT order=0 时建 `BORROWED` alias（`borrow_count++`、PTE 强制 RO）；partial/BSS/ELF 尾页回退私有复制；源 truncate/punch/release 经 `filtered unmap(BORROWED)` 撤借用并保留 owned（D4） | 宿主 `run_s3a_borrow_host`；TCG `vfs_mmap_borrow_smoke` |
+| S3b 写时 CoW | `chunk_cow_break`（锁外分配/复制、源临时 pin、`i_lock > source.host.lock > private.host.lock` 提交替换、竞争复用/回滚）；present 写 fault 放行 + `user_mem write_span` for_write 分派；旧 alias PTE disable→invalidate→enable 与 map_count 对称 | 宿主 `run_s3b_cow_host`；TCG `vfs_mmap_cow_smoke` |
+| S4 mprotect/失效/并发/边界收口 | `do_mprotect` 私有转可写：vm 锁内 snapshot private bindings → 放锁后 `filtered unmap(BORROWED)` 清借用 PTE（保留 owned）→ 再 `protect_low_half_range`；filtered 失败段跳过 protect（不原地改 RW）。延迟退休：pinned BORROWED alias 摘除后保留 `borrow_count` 至末 pin 归零回调退休；release 遇 pinned orphan `release_pending` 延迟 finalize。`i_borrow_hold` 借闸串行 punch/truncate/release 与 alias 建立；punch 整段零化（pin 守卫暂留页也清零）可重试释放。owned RO→RW present 写 fault 补 TLB 失效且 map_count 不双计；多 PTE alias 删除前清干净；partial/ELF/100B 尾零与无泄漏全矩阵 | 宿主 `run_s4_closeout_host pass=485` + 既有 7 组；TCG `vfs_mmap_s4_smoke` + 既有 mmap/premap/borrow/cow smoke 全 `status=OK failed=0`（KVM 复验 s4 通过） |
+
+**MP-01..MP-13 映射（draft §8.2）**：
+
+- MP-01/02/03/04/05/06/07/08：分别由 `vfs_mmap_premap_smoke`、`vfs_mmap_smoke`、`vfs_mmap_borrow_smoke`、`vfs_mmap_cow_smoke`（含 `ummap_cow_trunc_kill` 的 `fault vec=14(PF) status=142`）覆盖；
+- MP-09/MP-10/MP-11/MP-12 + partial 100B：由 `vfs_mmap_s4_smoke`（`ummap_s4_smoke` + `ummap_s4_exit`）覆盖；MP-12 同时在宿主/用户态 statfs 与 uexec reaped `fpa_pages` 观测；
+- MP-13 多线程同借用页：宿主 `run_s4_closeout_host` 以 4 线程竞争 `chunk_cow_break` 验单 owned/单私有帧/borrow 对称；跨核 SMP 文件映射由既有 `mmap_mt_smoke` 覆盖（未在本跳重跑）。
+
+**边界与未做**：`msync` / swap / evict 状态机仍属后续（S5/0.2.3）；`BORROWED` 延迟退休与 0.2.2 的 pin/borrow 口径已收口但未冷却升 spec；多绑定热路径极端交错未做长时 soak。
+
+---
+
 ## 6. 建议推进顺序（先过规划，再谈实现）
 
 1. 以本文件（D1–D8 + R-01..R-10）作为 0.2.2 规划基线；设计方审核通过后再进入实现。
