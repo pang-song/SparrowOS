@@ -70,6 +70,28 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
 overlay，**raw 模板永不被 guest 直写**——所以本盘是唯一允许 guest 写的沙盒，
 现有三块盘的参数与 serial 不受影响。
 
+## SCRIPT 前端回归（stock QEMU，默认 CI 路径）
+
+- `run-script.sh` —— 复制 ESP + 后补 initramfs 副本 + stock QEMU（KVM 固定
+  `-cpu host,+invtsc`；TCG `-cpu max`）+ 串口 `##SCRIPT_DONE##` 判据。
+  默认只跑 `/scripts/smoke.txt`；其它脚本显式传 `--script /scripts/xxx.txt`，
+  不污染 human 镜像/ESP。
+- `run-mmap-mt.sh` —— **显式验收 wrapper，不纳入默认回归**（过贵）：
+  `mmap_mt_smp_tlb_shootdown_test_draft` 的 8 核 KVM 多次独立 boot 驱动。
+  每次调 `run-script.sh --mode kvm --smp 8 --script /scripts/mmap_mt_smoke.txt
+  --echo UART --review NONE --finish NONE`，归档 `bootN.serial/.qemu.log/.run-script.log`
+  到 `--work`（默认 `out/mmap-mt/run-<时间戳>`），断言：
+  主程序 `MMAP_MT_ALL_OK` / `kind=exited status=0` / `reaped exit=0`；
+  三个 kill（trunc/mprotect/munmap）ARMED + `kind=fault vec=14(PF) ... status=142`
+  + `reaped exit=142`；无 PANIC / `MMAP_MT_FAIL` / `UMMAP_MT_FAIL`；
+  `tlbstat` delta：`shootdown_total>0`、`last_target_mask & ~0x3f == 0`、
+  核 6/7 `handled/miss` 严格 0。
+  用法：`Tools/kshell-ci/run-mmap-mt.sh [--boots N] [--fast] [--timeout SEC]
+  [--work DIR] [--expect-rounds N]`；默认 5 boot，`--fast` 单 boot。
+  配置切档：改 `configs/mmap_mt.cfg`（bring-up `rounds=8`；验收 `rounds=200`）
+  后重跑 `scripts/build_image.sh`（或 `--mmap-mt-cfg <绝对路径>`），
+  产物经 boot_cfg_blob_builder → `var/mmap_mt.cfg.blob` → `/tests/mmap_mt.cfg.blob`。
+
 ## 其它文件
 
 - `initramfs_patch_bootcfg.py` —— 后补 `/boot.cfg.blob`（解析/重打包都校验 FNV-1a 64；只改副本；`--dump` 可核对）。

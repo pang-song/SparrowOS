@@ -525,6 +525,10 @@
       "dest_path": "/tests/ummap_mt_munmap_kill",
       "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_mt_munmap_kill",
       "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/mmap_mt_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/mmap_mt_smoke.txt"
     }
   ]
 }
