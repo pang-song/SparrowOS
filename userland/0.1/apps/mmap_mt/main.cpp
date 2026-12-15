@@ -605,12 +605,16 @@ static void worker_body(int k)
     user_exit(0);
 }
 
-void w0_entry() { worker_body(0); }
-void w1_entry() { worker_body(1); }
-void w2_entry() { worker_body(2); }
-void w3_entry() { worker_body(3); }
-void w4_entry() { worker_body(4); }
-void w5_entry() { worker_body(5); }
+/* 内核入口 rsp 16 对齐；强制 prologue 重对齐以符合 SysV 局部栈假设。 */
+#define WORKER_ENTRY(k) \
+    __attribute__((force_align_arg_pointer)) void w##k##_entry() { worker_body(k); }
+WORKER_ENTRY(0)
+WORKER_ENTRY(1)
+WORKER_ENTRY(2)
+WORKER_ENTRY(3)
+WORKER_ENTRY(4)
+WORKER_ENTRY(5)
+#undef WORKER_ENTRY
 
 void (*const kEntries[kWorkers])() = {
     w0_entry, w1_entry, w2_entry, w3_entry, w4_entry, w5_entry,

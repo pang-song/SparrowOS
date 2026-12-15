@@ -168,23 +168,25 @@ inline bool barrier_wait(Barrier* b, int n)
         (void)user_futex_wake((u64)&b->gen, ~0ull);
         return true;
     }
+    /* 无限期 futex wait（wake_off_us=0）：屏障不会超时，避免每个等待都武装
+     * 定时器节点（高频跨核 wake 下 timer_cancel 失败会遗留 queued 节点）。 */
     for (;;) {
         const u64 cur = __atomic_load_n(&b->gen, __ATOMIC_ACQUIRE);
         if (cur != gen) return true;
-        const long r = user_futex_wait((u64)&b->gen, gen, 100000ull);
-        if (r == 0 || r == -EAGAIN_V || r == -ETIMEDOUT_V) continue;
+        const long r = user_futex_wait((u64)&b->gen, gen, 0);
+        if (r == 0 || r == -EAGAIN_V) continue;
         return false;
     }
 }
 
-/* clear_child_tid + futex join（最多约 300 s，覆盖 200 轮 KVM 验收）。 */
+/* clear_child_tid + futex join（无限 wait；子线程由内核写 0 并 wake）。 */
 inline bool join_child(volatile u64* c)
 {
-    for (int tries = 0; tries < 3000; ++tries) {
+    for (int tries = 0; tries < 64; ++tries) {
         const u64 v = __atomic_load_n(c, __ATOMIC_ACQUIRE);
         if (v == 0) return true;
-        const long r = user_futex_wait((u64)c, v, 100000ull);
-        if (r == 0 || r == -EAGAIN_V || r == -ETIMEDOUT_V) continue;
+        const long r = user_futex_wait((u64)c, v, 0);
+        if (r == 0 || r == -EAGAIN_V) continue;
         return false;
     }
     return false;
@@ -202,6 +204,9 @@ inline long spawn_thread(void (*entry)(), u64 cpu_mask, u64* clear_tid,
 
     sparrow_thread_ctx ctx{};
     ctx.rip = (u64)entry;
+    /* 内核用户线程入口契约要求 rsp 16 字节对齐（user_task_launch 校验）。
+     * 入口函数另带 force_align_arg_pointer，避免把“call 后 rsp%16==8”
+     * 的 SysV 假设带进 worker prologue（-mavx2 下 vmovdqa 会 #GP）。 */
     ctx.rsp = (u64)base + kStackBytes - 16;
     ctx.clear_child_tid = clear_tid ? (u64)clear_tid : 0;
     ctx.flags = 0;
