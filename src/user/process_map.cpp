@@ -2,10 +2,14 @@
  * user/process_map.cpp — 用户地址空间铺设（PT_LOAD 三宿主 + 用户栈）
  *
  * 拆分来源：process_create.cpp（2026-12-08）。
- * H-5：PT_LOAD 按 uelf 三宿主懒加载模型建 interval + binding——只读整页
- * 绑装载文件 inode host、文件尾碎屑/可写文件段绑 private_file_t host、
- * 纯 BSS / 尾部零页绑 pure_mem_t host；装载期不建 PTE、不建 chunk、不读
- * 段内容，首次访问一律由 #PF 经各宿主 ops 懒加载。
+ * PT_LOAD 文件部分统一走 private_file_t（PRIVATE）：
+ *   · 只读文件段：文件部分整段一个 private_file_t（含 partial 尾页），
+ *     纯 BSS 尾巴仍绑 pure_mem_t；
+ *   · 可写文件段：整段一个 private_file_t；
+ *   · 纯 BSS：单窗口 pure_mem_t；
+ * 装载期在绑定后对 private_file_t 文件整页做预先保护性映射：源 inode 已
+ * 驻留页建立只读 BORROWED alias（即便 VMA 可写也先只读罩，写时走 CoW），
+ * 非驻留/partial 页留给 #PF 懒加载。不分配新帧、不读盘、不触发源页 miss。
  * 只依赖 PCB 的 as / vm / image_inode 字段；失败返回 KURD，资源由统一
  * teardown 收。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -71,29 +75,7 @@ KURD_t bind_created_host(ummu_interval_t* iv, content_host_t* h,
     return uproc::ok(uproc::ev::VMA);
 }
 
-/* 直接绑 inode host：**不额外 vfs_inode_get**（D8：binding 只增
- * host.refcount；process::image_inode 的 VFS 引用保活整个进程生命周期，
- * 且在 interval teardown 之后才 put）。 */
-KURD_t bind_inode_host(ummu_interval_t* iv, inode_t* image_inode,
-                       uint64_t vbase, uint64_t bytes, uint64_t host_off)
-{
-    if (image_inode == nullptr) {
-        pr_err("[uproc] inode host missing for file-backed segment\n");
-        return uproc::fail(uproc::EINVAL, uproc::ev::VMA);
-    }
-    KURD_t k{};
-    if (error_kurd(ummu_bind(iv, &image_inode->host, vbase, bytes, host_off, k))) {
-        pr_err("[uproc] inode host bind failed vbase=0x%llx bytes=0x%llx "
-               "host_off=0x%llx\n",
-               static_cast<unsigned long long>(vbase),
-               static_cast<unsigned long long>(bytes),
-               static_cast<unsigned long long>(host_off));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-    }
-    return uproc::ok(uproc::ev::VMA);
-}
-
-/* ── 单个 PT_LOAD：interval / 三宿主窗口切分 + 插入，不建任何 PTE ────────
+/* ── 单个 PT_LOAD：interval / 宿主窗口切分 + 绑定 + 预先保护性映射 ────────
  *
  * 宽松 ABI（只要求 congruence：p_offset ≡ p_vaddr (mod 4K)，见 elf_image.cpp）：
  * 段首可以落在页中间，delta = p_vaddr & 0xFFF。映射从页边界开始，
@@ -107,16 +89,19 @@ KURD_t bind_inode_host(ummu_interval_t* iv, inode_t* image_inode,
  *   partial    = span_file - full_file           文件尾不足一页（0..4095）
  *   pages      = ceil((delta + memsz) / 4K)      区间总页数
  *
- * 按 PF_W 分类（§4.2）：
+ * 按 PF_W 分类（文件部分一律 PRIVATE）：
  *   · 纯 BSS（filesz==0）：单窗口 → pure_mem_t（ANON 零页）；
- *   · 只读文件段（!PF_W）：
- *       ① [map_start, +full_file)         → inode host（共享页缓存，host_off=map_off）
- *       ② [..+full_file, +4K)（partial） → private_file_t（懒播种 partial 字节，页尾零）
- *       ③ [..used, +seg_bytes)            → pure_mem_t（ANON 零页）
+ *   · 只读文件段（!PF_W，span_file>0）：
+ *       ① [map_start, +used)  → private_file_t（file_bytes=span_file，
+ *          整页文件部分优先借源页只读罩，partial 页懒播种且页尾零）
+ *       ② [..used, +seg_bytes) → pure_mem_t（ANON 零页，若还有 BSS 尾巴）
  *   · 可写文件段（PF_W）：整段一个窗口 → private_file_t（[0,span_file) 播种自源
  *     inode，其余零页；写只进私有 chunk，绝不回写源 inode）。
  *
- * 所有绑定成功后挂 iv->fault = ummu_fault_default；装载期 PTE 全空、chunk 全无。
+ * 文件段绑定成功后立即做预先保护性映射（vfs_private_premap_resident）：
+ * 仅映射源 inode 现成 RESIDENT 且整页有效的文件页；PTE 一律只读（可写段
+ * 的写由 #PF 走 CoW），partial/非驻留页跳过留给 #PF。best-effort，不使
+ * 装载失败。所有绑定成功后挂 iv->fault = ummu_fault_default。
  * 失败路径：已绑定的宿主由调用方统一 process_release_resources teardown 收；
  * 本函数只负责把「尚未绑定成功的创建引用」put 掉。 */
 KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
@@ -168,6 +153,9 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
         }
     }
 
+    private_file_t* premap_pf = nullptr;
+    uint64_t premap_bytes = 0;
+
     if (s.filesz == 0) {
         /* 纯 BSS：单窗口纯匿名懒零页。 */
         content_host_t* hz = ummu_host_zero_create(seg_bytes, k);
@@ -184,42 +172,29 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
                 static_cast<unsigned long long>(seg_bytes),
                 static_cast<unsigned long long>(seg_bytes >> 12));
     } else if ((s.flags & PF_W) == 0) {
-        /* ── 只读文件段：inode + private_file(尾) + zero(尾) ── */
-        uint64_t used = 0;
-
-        if (full_file > 0) {
-            KURD_t r = bind_inode_host(iv, image_inode, map_start, full_file,
-                                       map_off);
-            if (error_kurd(r)) return r;
-            used = full_file;
-            pr_info("[uproc]   host=inode vbase=0x%llx bytes=0x%llx "
-                    "host_off=0x%llx pages=%llu\n",
-                    static_cast<unsigned long long>(map_start),
-                    static_cast<unsigned long long>(full_file),
-                    static_cast<unsigned long long>(map_off),
-                    static_cast<unsigned long long>(full_file >> 12));
+        /* ── 只读文件段：文件部分 private_file_t + 纯 BSS 尾巴 zero ── */
+        const uint64_t used =
+            full_file + ((partial > 0) ? PAGE_SIZE_4K : 0);
+        content_host_t* hp = vfs_private_file_create(
+            image_inode, map_off, span_file, used,
+            PRIVATE_FILE_ELF_TAIL, k);
+        if (hp == nullptr) {
+            pr_err("[uproc] private_file(ro) create failed bytes=0x%llx\n",
+                   static_cast<unsigned long long>(used));
+            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
         }
-
-        if (partial > 0) {
-            content_host_t* hp = vfs_private_file_create(
-                image_inode, map_off + full_file, partial, PAGE_SIZE_4K,
-                PRIVATE_FILE_ELF_TAIL, k);
-            if (hp == nullptr) {
-                pr_err("[uproc] private_file(tail) create failed partial=0x%llx\n",
-                       static_cast<unsigned long long>(partial));
-                return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
-            }
-            KURD_t r = bind_created_host(iv, hp, map_start + full_file,
-                                         PAGE_SIZE_4K, 0, "private_file(tail)");
-            if (error_kurd(r)) return r;
-            used = full_file + PAGE_SIZE_4K;
-            pr_info("[uproc]   host=private_file(tail) vbase=0x%llx bytes=0x%llx "
-                    "src_off=0x%llx file_bytes=0x%llx\n",
-                    static_cast<unsigned long long>(map_start + full_file),
-                    static_cast<unsigned long long>(PAGE_SIZE_4K),
-                    static_cast<unsigned long long>(map_off + full_file),
-                    static_cast<unsigned long long>(partial));
-        }
+        KURD_t r = bind_created_host(iv, hp, map_start, used, 0,
+                                     "private_file(ro)");
+        if (error_kurd(r)) return r;
+        premap_pf = reinterpret_cast<private_file_t*>(hp);
+        premap_bytes = used;
+        pr_info("[uproc]   host=private_file(ro) vbase=0x%llx bytes=0x%llx "
+                "src_off=0x%llx file_bytes=0x%llx pages=%llu\n",
+                static_cast<unsigned long long>(map_start),
+                static_cast<unsigned long long>(used),
+                static_cast<unsigned long long>(map_off),
+                static_cast<unsigned long long>(span_file),
+                static_cast<unsigned long long>(used >> 12));
 
         if (seg_bytes > used) {
             const uint64_t tail_bytes = seg_bytes - used;
@@ -229,9 +204,9 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
                        static_cast<unsigned long long>(tail_bytes));
                 return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
             }
-            KURD_t r = bind_created_host(iv, hz, map_start + used, tail_bytes,
-                                         0, "zero(ro-tail)");
-            if (error_kurd(r)) return r;
+            KURD_t zr = bind_created_host(iv, hz, map_start + used, tail_bytes,
+                                          0, "zero(ro-tail)");
+            if (error_kurd(zr)) return zr;
             pr_info("[uproc]   host=zero(ro-tail) vbase=0x%llx bytes=0x%llx "
                     "pages=%llu\n",
                     static_cast<unsigned long long>(map_start + used),
@@ -251,6 +226,8 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
         KURD_t r = bind_created_host(iv, hp, map_start, seg_bytes, 0,
                                      "private_file(rw)");
         if (error_kurd(r)) return r;
+        premap_pf = reinterpret_cast<private_file_t*>(hp);
+        premap_bytes = seg_bytes;
         pr_info("[uproc]   host=private_file(rw) vbase=0x%llx bytes=0x%llx "
                 "src_off=0x%llx file_bytes=0x%llx pages=%llu\n",
                 static_cast<unsigned long long>(map_start),
@@ -258,6 +235,14 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
                 static_cast<unsigned long long>(map_off),
                 static_cast<unsigned long long>(span_file),
                 static_cast<unsigned long long>(pages));
+    }
+
+    /* 文件部分预先保护性映射：源 inode 现成 RESIDENT 的整页文件页直接
+     * 只读罩到本段 VA（可写 VMA 亦先只读罩，写走 CoW）；partial/非驻留
+     * 页留给 #PF。best-effort：单页失败不回滚装载。 */
+    if (premap_pf != nullptr) {
+        (void)vfs_private_premap_resident(premap_pf, p->as, map_start,
+                                          premap_bytes, iv->vend, prot);
     }
 
     /* 全部绑定成功后才挂 handler：半成品 interval 不带可执行策略。 */

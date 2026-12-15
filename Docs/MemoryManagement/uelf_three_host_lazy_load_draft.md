@@ -2,6 +2,12 @@
 
 > 草案 — 2026-12-15
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
+>
+> **后续校准（2026-12-15，mmap 预映射/CoW 合入后）**：设计方拍板 ELF 装载
+> 所有 PT_LOAD 的**文件部分**统一走 `private_file_t`（PRIVATE），不再只读整页
+> 直绑 `Inode` host；并在装载期对源 inode 现成 RESIDENT 的整页文件页做预先
+> 保护性映射（只读 BORROWED alias，可写段写时 CoW；partial/非驻留页留给
+> #PF）。原文 §0/D2/§4.2 的旧三窗口口径以 commit 与 `process_map.cpp` 为准。
 > 决策上下文进 git log；本文件只写「uelf 的三个 host 窗口、各自
 > `chunk_load_or_found`、uexec 只建 UMMU、以及后续 tmpfs 稀疏/换页的空白怎么填」。
 >
@@ -225,20 +231,22 @@ seg_bytes  = pages * 4K
 | PT_LOAD 情形 | 窗口拆法 | host | 窗口内语义 |
 |---|---|---|---|
 | **纯 BSS**（`p_filesz == 0`） | 单窗口 `[map_start, +seg_bytes)` | `pure_mem_t`（klass=ANON，ZERO） | 懒零页（order 3→0 自适应） |
-| **只读文件段**（`!PF_W`，`span_file > 0`） | ① 文件整页窗口 `[map_start, +full_file)`（若 `full_file>0`）<br>② 文件尾碎屑页 `[map_start+full_file, +4K)`（若 `partial>0`）<br>③ 纯 BSS 尾巴 `[map_start+full_file,+4K, +seg_bytes)`（若还有剩余） | ① `Inode`（klass=INODE）<br>② `private_file_t`（klass=PRIVATE_FILE，源 inode + 偏移，1 页窗口）<br>③ `pure_mem_t`（ANON ZERO） | ① 直连 inode 页缓存、只读共享，`host_off = map_off`<br>② 懒播种：从源 inode 读 `partial` 字节，页尾零填充（防止把文件后续字节暴露进该页）<br>③ 懒零页 |
-| **可写文件段**（`PF_W`，`span_file > 0`） | 整段一个窗口 `[map_start, +seg_bytes)` | `private_file_t`（klass=PRIVATE_FILE） | 懒播种：窗口 `[0, span_file)` 来自源 inode 的 `map_off` 起字节；`[span_file, seg_bytes)` 为零页（含文件尾碎屑与 BSS 尾巴）；写入只进私有 chunk，绝不回写源 inode |
+| **只读文件段**（`!PF_W`，`span_file > 0`） | ① 文件部分 `[map_start, +used)`（`used = full_file + (partial?4K:0)`）<br>② 纯 BSS 尾巴 `[..+used, +seg_bytes)`（若还有剩余） | ① `private_file_t`（klass=PRIVATE_FILE，`source_off=map_off`，`file_bytes=span_file`，`window_bytes=used`）<br>② `pure_mem_t`（ANON ZERO） | ① 装载期对源 inode 现成 RESIDENT 的整页文件部分建立只读 BORROWED alias 预映射（partial 页跳过）；其余缺页懒播种/回退私有复制，页尾零填充<br>② 懒零页 |
+| **可写文件段**（`PF_W`，`span_file > 0`） | 整段一个窗口 `[map_start, +seg_bytes)` | `private_file_t`（klass=PRIVATE_FILE） | 装载期对整页文件部分做只读 BORROWED alias 预映射（写触发 CoW，只进私有 chunk）；源 inode 不因私有写修改；`[span_file, seg_bytes)` 为零页 |
 
 说明：
 
 1. **可写文件段**整段给一个 `private_file_t`，与 `content_tree_draft.md` §7.2 表
    「RW 文件背衬（p_filesz>0）→ private_file_t」一致；不需要再拆 middle/back
    （`private_file_t` 内部按 `file_bytes` 判断页内是否零填充）。
-2. **只读段**保留原「三窗口」语义：文件整页直连 `Inode` 共享页缓存；**文件尾碎屑页
-   必须私有拷贝并零填充**（该页同时含文件尾之后不属于本段的数据，不能直接映射
-   inode 原页）；BSS 尾巴归 `pure_mem_t`。
+2. **只读段**（校准后）：文件部分整段一个 `private_file_t`，含 partial 尾页；
+   整页文件部分在装载期借源 inode resident 页只读罩（多个进程/映射仍共享源
+   chunk paddr，但不直接绑 inode host）；**文件尾碎屑页必须私有拷贝并零填充**
+   （该页同时含文件尾之后不属于本段的数据，不能直接映射 inode 原页）；
+   BSS 尾巴仍归 `pure_mem_t`。
 3. 若将来默认构建保证 `p_filesz` 页对齐（P2 默认链接脚本已页对齐），`partial==0`，
-   只读段退化为 2 窗口（inode + zero tail 若有）；但宽松 congruence 样本
-   （`ucompat` / `ucongruent`）仍会走到 ②，不能删。
+   只读段退化为 2 窗口（private_file + zero tail 若有）；但宽松 congruence 样本
+   （`ucompat` / `ucongruent`）仍会走到 partial，不能删。
 4. **H1 过渡态退役**：本模型落地后删除 `ummu_host_image_create` /
    `ummu_host_seed_create`（及 `pure_mem_t` 的 `blob_pbase` / `copy_*` 字段）；
    `pure_mem_t` 收敛为纯匿名宿主。
@@ -735,8 +743,9 @@ find(off):
    PTE/map_count/TLB 只在 `ummu_chunk_map`/`AddressSpace`。
 4. **单宿主互斥 C1**：文件页缓存属于 Inode 树；私有副本属于 private_file_t 树；
    两者物理页不得混指。
-5. **只读段共享**：同一文件被多个只读映射/多次 uexec 时，文件整页由同一个
-   Inode host + 同一 chunk 共享（同一 paddr），不因映射次数复制。
+5. **只读段共享**（校准后）：同一文件被多个只读映射/多次 uexec 时，文件整页
+   由各 `private_file_t` 的 BORROWED alias 借用同一个源 Inode chunk（同一 paddr），
+   不因映射次数复制私有帧；写时 CoW 后才分离。
 6. **私有段绝不回写源 inode**：private_file_t 的写只改私有 chunk；源 inode 内容不变。
 7. **文件尾零填充**：任何 `[filesz, page_end)` 字节（RO 碎屑页、RW 文件尾、BSS）
    读到的必须是 0，不能泄漏文件后续字节。
