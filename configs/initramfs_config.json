@@ -21,6 +21,10 @@
       "src": "${PROJECT_ROOT}/var/boot.cfg.blob"
     },
     {
+      "dest_path": "/tests/mmap_mt.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/mmap_mt.cfg.blob"
+    },
+    {
       "dest_path": "/scripts/smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/smoke.txt"
     },
