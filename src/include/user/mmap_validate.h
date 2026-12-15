@@ -15,7 +15,8 @@
  *   5) offset 必须页对齐（EINVAL）；
  *   6) anon：fd 必须 -1 且 offset==0（EINVAL）；file：fd 必须落在 int 合法
  *      编号空间（负值 / 越界 → EBADF）；
- *   7) MAP_FIXED → EOPNOTSUPP；MAP_SHARED（anon 或文件）→ EOPNOTSUPP；
+ *   7) MAP_FIXED → EOPNOTSUPP；MAP_SHARED|MAP_ANONYMOUS → EOPNOTSUPP；
+ *      文件 MAP_SHARED 允许（0.2.2 第四阶段，绑 inode host 页缓存）；
  *   8) hint addr：非页对齐 → EINVAL，越用户低半区 → ENOMEM。
  * 文件 fd 表解析（坏 fd → EBADF）与 inode 类型/打开模式检查在 syscall 侧
  * 拿到 file_t 后调用 usys_mmap_check_file（本头纯函数，可宿主测）：
@@ -52,6 +53,7 @@ struct plan {
     uint64_t offset      = 0;
     int      fd          = -1;
     bool     file_backed = false;
+    bool     shared      = false;
 };
 
 /* 纯参数校验：成功返回 0 并填 plan；失败返回负 errno（不写日志）。 */
@@ -90,7 +92,8 @@ inline int64_t validate_args(const args& a, plan* out)
     }
 
     if (a.flags & USER_MAP_FIXED) return -EOPNOTSUPP_V;
-    if (want_shared) return -EOPNOTSUPP_V;   /* 文件/anon shared 均本阶段不做 */
+    /* anon shared 仍不支持；文件 MAP_SHARED 已开放（绑 inode 页缓存）。 */
+    if (want_shared && is_anon) return -EOPNOTSUPP_V;
 
     if (a.addr != 0) {
         if ((a.addr & kPageMask) != 0) return -EINVAL_V;
@@ -105,6 +108,7 @@ inline int64_t validate_args(const args& a, plan* out)
     out->offset      = a.offset;
     out->fd          = is_anon ? -1 : static_cast<int>(a.fd);
     out->file_backed = !is_anon;
+    out->shared      = want_shared;
     return 0;
 }
 

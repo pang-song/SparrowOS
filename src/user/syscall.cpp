@@ -211,7 +211,17 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
 }
 
 /* 懒分配安装：只建 proxy + 绑定 + 挂默认缺页 handler，不分配物理页、不写 PTE。
- * 成功返回 vbase（>=0），失败返回负 errno（失败路径全部回滚到调用前）。 */
+ * 成功返回 vbase（>=0），失败返回负 errno（失败路径全部回滚到调用前）。
+ *
+ * host 引用归属（D4 两刀）：
+ *   · anon / MAP_PRIVATE：本函数**创建**一个宿主（refcount=1 创建引用），
+ *     bind 给绑定引用 +1，成功后必须 ummu_host_put 放弃创建引用；bind 失败
+ *     也 put 放弃创建引用（此时 teardown 没看到它）。
+ *   · 文件 MAP_SHARED：直接绑 src_inode 的 host，**没有创建引用**（host 由
+ *     VFS 持有、refcount 初值 0）；ummu_bind 只做绑定引用 +1。成功/失败都
+ *     绝不能 ummu_host_put —— 否则会把唯一的绑定引用扣掉（refcount 下溢或
+ *     在 fd 仍打开时错误触发 release/try_destroy），映射也不再保活 inode。
+ *     close/unlink 后映射存活正依赖这一个绑定引用（LF-10/11）。 */
 int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
                      const mmap_plan& plan, inode_t* src_inode,
                      uint64_t file_bytes)
@@ -224,25 +234,35 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
     }
 
     content_host_t* h = nullptr;
+    bool have_create_ref = false;
+    uint64_t host_off = 0;
     if (plan.core.file_backed) {
-        /* D4 第一刀：MAP_PRIVATE 文件映射绑 private_file_t 私有窗口。
-         * source_off=mmap offset；file_bytes=min(bytes, i_size-offset) 快照；
-         * window_bytes=bytes；host_off=0（binding VA 从 vbase 起）。 */
         if (src_inode == nullptr) {
             pr_err("[usys] mmap: file-backed without source inode\n");
             destroy_mmap_interval(p, iv);
             return -ENOMEM_V;
         }
-        h = vfs_private_file_create(src_inode, plan.core.offset, file_bytes,
-                                    plan.bytes, PRIVATE_FILE_USER_MAP, k);
-        if (h == nullptr) {
-            pr_warn("[usys] mmap: private_file create failed off=0x%llx "
-                    "file_bytes=0x%llx pages=%llu -> ENOMEM\n",
-                    (unsigned long long)plan.core.offset,
-                    (unsigned long long)file_bytes,
-                    (unsigned long long)plan.npages);
-            destroy_mmap_interval(p, iv);
-            return -ENOMEM_V;
+        if (plan.core.shared) {
+            /* D4 第二刀：MAP_SHARED 直绑 inode 页缓存 host；host_off=offset；
+             * 不建 private_file_t / 不分配宿主 / 未创建引用。 */
+            h = &src_inode->host;
+            host_off = plan.core.offset;
+        } else {
+            /* D4 第一刀：MAP_PRIVATE 绑 private_file_t 私有窗口。
+             * source_off=mmap offset；file_bytes=min(bytes, i_size-offset) 快照；
+             * window_bytes=bytes；host_off=0（binding VA 从 vbase 起）。 */
+            h = vfs_private_file_create(src_inode, plan.core.offset, file_bytes,
+                                        plan.bytes, PRIVATE_FILE_USER_MAP, k);
+            if (h == nullptr) {
+                pr_warn("[usys] mmap: private_file create failed off=0x%llx "
+                        "file_bytes=0x%llx pages=%llu -> ENOMEM\n",
+                        (unsigned long long)plan.core.offset,
+                        (unsigned long long)file_bytes,
+                        (unsigned long long)plan.npages);
+                destroy_mmap_interval(p, iv);
+                return -ENOMEM_V;
+            }
+            have_create_ref = true;
         }
     } else {
         h = ummu_host_zero_create(plan.bytes, k);
@@ -252,18 +272,21 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
             destroy_mmap_interval(p, iv);
             return -ENOMEM_V;
         }
+        have_create_ref = true;
     }
 
-    k = ummu_bind(iv, h, vbase, plan.bytes, 0, k);
+    k = ummu_bind(iv, h, vbase, plan.bytes, host_off, k);
     if (error_kurd(k)) {
         pr_err("[usys] mmap: bind failed -> ENOMEM\n");
         destroy_mmap_interval(p, iv);   // 无绑定，teardown 只销 interval
-        KURD_t dk{};
-        (void)ummu_host_put(h, dk);    // 放弃创建引用（host 未被 teardown 看到）
+        if (have_create_ref) {
+            KURD_t dk{};
+            (void)ummu_host_put(h, dk);    // 放弃创建引用（host 未被 teardown 看到）
+        }
         return -ENOMEM_V;
     }
-    /* bind 成功：绑定引用已 +1，放弃创建引用；归零释放交给 unbind。 */
-    {
+    /* bind 成功：绑定引用已 +1；只有本函数创建过宿主时才放弃创建引用。 */
+    if (have_create_ref) {
         KURD_t dk{};
         (void)ummu_host_put(h, dk);
     }
@@ -336,9 +359,10 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
         vfs_file_put(file);          /* private_file_create 已自取 inode 引用 */
         if (rc < 0) return rc;
 
-        pr_info("[usys] mmap file private fd=%d len=%llu prot=0x%llx "
+        pr_info("[usys] mmap file %s fd=%d len=%llu prot=0x%llx "
                 "flags=0x%llx off=0x%llx file_bytes=0x%llx -> "
                 "vbase=0x%llx pages=%llu\n",
+                plan.core.shared ? "shared" : "private",
                 plan.core.fd, (unsigned long long)a.length,
                 (unsigned long long)a.prot, (unsigned long long)a.flags,
                 (unsigned long long)a.offset,

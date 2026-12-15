@@ -475,6 +475,21 @@
       "permission": "0755"
     },
     {
+      "dest_path": "/tests/ummap_shared_eof_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_shared_eof_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_shared_offset_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_shared_offset_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_shared_trunc_reuse_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_shared_trunc_reuse_kill",
+      "permission": "0755"
+    },
+    {
       "dest_path": "/scripts/vfs_mmap_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_smoke.txt"
     }

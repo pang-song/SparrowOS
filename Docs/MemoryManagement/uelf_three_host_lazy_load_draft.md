@@ -378,6 +378,16 @@ struct private_file_t {
   - `find_binding` 只校验 binding 自身的 `[vbase, vbase+bytes)` 与 interval 范围，
     **不再读 `host->window_size`**（见 §3.2 `range_ok` 说明）；越界由 host 的
     `range_ok` / `chunk_load_or_found` 按自己权威口径拒绝。
+  - **0.2.2 用户文件映射扩展**：用户 `mmap` 文件 `MAP_SHARED` 直接绑 inode host
+    （`host_off=mmap offset`）；`range_ok` 的严格 `off+len <= i_size` 仍用于 ELF/其他
+    绑定，越 EOF 的文件 mmap 经 `range_page_ok` 回退放行（仅页对齐/无溢出）；
+    `chunk_load_or_found` 仍对 `off >= i_size` 拒绝 → 用户越 EOF/空文件/`offset>=i_size`
+    访问走 #PF kill；最后部分页 `[i_size, align_up(i_size))` 尾零合法，shared 写只写
+    页缓存不扩展 `i_size`。binding 只增 `host.refcount`（不额外 `vfs_inode_get`），
+    close/unlink 后映射存活依赖该引用，unmap/teardown 归零后经
+    `inode_host_release → try_destroy` 销毁；`truncate`/`punch_hole` 经
+    `ummu_host_unmap_range` 反查全部 shared binding，先撤 PTE/TLB 后释放帧。
+    `CONTENT_INODE` sweep 直接返回（共享页缓存保留）。
 
 **`inode_ops` 新增两个回调（D6，AI 设计；完整契约见 §5.6）**：
 

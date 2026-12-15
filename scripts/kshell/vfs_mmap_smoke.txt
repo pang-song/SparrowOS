@@ -1,21 +1,29 @@
-# vfs_mmap_smoke.txt —— 0.2.2 文件背衬 MAP_PRIVATE + munmap/mprotect 验收
+# vfs_mmap_smoke.txt —— 0.2.2 文件背衬 MAP_PRIVATE + MAP_SHARED 验收
 #
 # 被测程序（userland/0.1/apps/）：
-#   · /tests/ummap_file       —— 主通过程序：T-MM-02/03/06/07/10①/11/12/13/14、
-#                                空文件/offset>=i_size mmap 成功、mprotect 文件背衬
+#   · /tests/ummap_file       —— 主通过程序（private + shared 非 kill 全项）：
+#                                分组 A：T-MM-02/03/06/07/10①/11/12/13/14/15；
+#                                分组 B/C（shared）：T-MM-04/05/06/07/09(建 VMA)/
+#                                11/12/13/15；空文件/offset>=i_size mmap 成功；
 #                                → 打印 UMMAP_ALL_OK，进程 exit=0；
-#   · /tests/ummap_trunc_kill —— T-MM-10②：文件 3 页映射后 ftruncate 到 100 字节，
-#                                访问未播种的第 2 页 → #PF 补页失败 kill（期望
-#                                串口 UMMAP_KILL_TRUNC_ARMED，[uexec] termination
-#                                kind=fault vec=14(PF) status=142，reaped exit=142，
-#                                不得出现 UMMAP_FAIL/trunc_page_survived）；
-#   · /tests/ummap_eof_kill   —— D7/R-02：100 字节文件映射 8192 字节，访问越过
-#                                文件最后页的第 2 页 → #PF kill（期望
-#                                UMMAP_KILL_EOF_ARMED + termination kind=fault vec=14
-#                                status=142，不得出现 UMMAP_FAIL/eof_page_survived）。
+#   · /tests/ummap_trunc_kill —— T-MM-10②（private）：文件 3 页映射后 ftruncate 到
+#                                100 字节，访问未播种的第 2 页 → #PF kill
+#                                （期望串口 UMMAP_KILL_TRUNC_ARMED，termination
+#                                kind=fault vec=14(PF) status=142，reaped exit=142）；
+#   · /tests/ummap_eof_kill   —— D7/R-02（private 越 EOF kill）；
+#   · /tests/ummap_shared_eof_kill —— T-MM-09 shared 越 EOF：100 字节文件
+#                                MAP_SHARED 8192，先验尾零，再访问第 2 页 → #PF kill
+#                                （UMMAP_KILL_SHARED_EOF_ARMED + fault vec=14）；
+#   · /tests/ummap_shared_offset_kill —— T-MM-09 offset>=i_size：MAP_SHARED
+#                                offset=4096 映射 1 页，访问首页 → #PF kill
+#                                （UMMAP_KILL_SHARED_OFF_ARMED + fault vec=14）；
+#   · /tests/ummap_shared_trunc_reuse_kill —— T-MM-10②③/LF-07：shared 3 页
+#                                触达后 truncate 到 100，保留页头/尾零正常；写
+#                                32 页新 pattern 迫使 FPA 复用，访问旧 VA 第 2 页
+#                                → #PF kill（若读到复用帧则 UMMAP_FAIL reuse_leak）。
 #
-# 判绿：串口出现 UMMAP_ALL_OK，uexec 三次都 reaped，无 PANIC；
-#       两个 kill 进程 termination kind=fault vec=14(PF)；SCRIPT_DONE status=OK。
+# 判绿：串口出现 UMMAP_ALL_OK，uexec 六个都 reaped，无 PANIC；
+#       五个 kill 进程 termination kind=fault vec=14(PF)；SCRIPT_DONE status=OK。
 # 运行：Tools/kshell-ci/run-script.sh --script /scripts/vfs_mmap_smoke.txt
 #
 # 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释；
@@ -23,3 +31,6 @@
 uexec /tests/ummap_file 2000000
 uexec /tests/ummap_trunc_kill 1000000
 uexec /tests/ummap_eof_kill 1000000
+uexec /tests/ummap_shared_eof_kill 1000000
+uexec /tests/ummap_shared_offset_kill 1000000
+uexec /tests/ummap_shared_trunc_reuse_kill 1000000

@@ -279,6 +279,14 @@ src/tests/
 `ring_bind_test`、`exec_log_slice_test`、`init_printk_test`、`shell_screen_host_test`、
 `kspace_vm_table_test`、`test_mem`、`test_set_dump`。
 
+**VFS/tmpfs/mmap（0.2.x）验收入口**：宿主 `make -C src/tests run_abi_layout run_vfs_host
+run_tmpfs_host`（`vfs_host_test.cpp` / `tmpfs_host_test.cpp`，含 0.2.2 022 phase1–3
+失效顺序/map_count/shared 多 binding）；用户态 SCRIPT `Tools/kshell-ci/run-script.sh
+--script /scripts/vfs_mmap_smoke.txt`（`vfs_ns_smoke`/`vfs_smoke`/`tmpfs_smoke`/
+`ufaultin` 等并列）；SPDB `.tmt` 10 套 `tests/tmpfs/0.2.0/*.tmt` 由
+`Tools/kshell-ci/tmpfs_test_spdb.py` 驱动。契约/收口与判绿记录见
+`Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md` §5.4–§5.7。
+
 ### TCG 拓扑回归（2026-11-04，AP 引导 CR0 事故后新增）
 
 AP 引导段曾用 `CPUID.0B.01.EAX` 直接写 CR0（`kernel_entry.asm` 的 `.ap_start_pe`），

@@ -1222,8 +1222,21 @@ static void test_mmap_validate()
     a.offset = 0;
     a.flags = USER_MAP_PRIVATE | USER_MAP_FIXED;
     check(rc_of() == -EOPNOTSUPP_V, "mmapv: file fixed -> EOPNOTSUPP");
+    /* 0.2.2 第四阶段：文件 MAP_SHARED 允许；shared 标志进 plan。 */
     a.flags = USER_MAP_SHARED;
-    check(rc_of() == -EOPNOTSUPP_V, "mmapv: file shared -> EOPNOTSUPP");
+    a.fd = 3;
+    a.offset = 4096;
+    check(rc_of() == 0, "mmapv: file shared fd=3 off=4096 valid");
+    check(p.file_backed && p.shared && p.fd == 3 && p.offset == 4096,
+          "mmapv: file shared plan marks file_backed/shared/fd/offset");
+    a.fd = static_cast<uint64_t>(-1LL);
+    check(rc_of() == -EBADF_V, "mmapv: file shared fd=-1 -> EBADF");
+    a.fd = 3;
+    a.offset = 4097;
+    check(rc_of() == -EINVAL_V, "mmapv: file shared offset unaligned -> EINVAL");
+    a.offset = 0;
+    a.flags = USER_MAP_SHARED | USER_MAP_FIXED;
+    check(rc_of() == -EOPNOTSUPP_V, "mmapv: file shared fixed -> EOPNOTSUPP");
 
     /* hint addr */
     a.flags = USER_MAP_PRIVATE | USER_MAP_ANONYMOUS;

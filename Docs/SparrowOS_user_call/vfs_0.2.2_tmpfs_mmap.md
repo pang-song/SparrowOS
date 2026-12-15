@@ -459,6 +459,105 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
     源页释放（`nr_pages` 回落）、pread 与首次缺页映射都读 0；已播种私有页不随
     源 punch 改变（与源 truncate 同一版本边界）。
 
+### 5.6 第三阶段/第四阶段实现收口记录（2026-12-15，draft 同步）
+
+> 对应 §6 第 3 步后半收口 + 第 4 步（文件背衬 **MAP_SHARED** 绑 inode 页缓存）
+> 与第 5 步初的文档判绿记录。**仍不实现 msync / swap / chunk 状态位 / bdev /
+> fork COW / 新结构体**；`msync` 继续不在 0.2.2。
+
+- **mmap 校验（D4 第二刀 / MM-04/05/10/12/14）**：
+  - `mmap_validate.h` 的 `plan` 新增 `bool shared`；`validate_args` 放行文件
+    `MAP_SHARED`（`want_shared && is_anon` 仍 `-EOPNOTSUPP`；`MAP_SHARED|MAP_ANONYMOUS`
+    仍拒绝），`MAP_FIXED` 仍 `-EOPNOTSUPP`，其余 flags/prot/offset/fd 顺序与
+    second-stage 相同；
+  - `check_file` 的 `MAP_SHARED+PROT_WRITE` 需 fd 写模式规则本阶段真正生效
+    （`O_RDONLY + MAP_SHARED + PROT_WRITE` → `-EACCES`；`PROT_READ` 仍需读模式；
+    `MAP_PRIVATE+PROT_WRITE` 仍不要求 fd 可写）。
+- **mmap 安装与引用归属（D4 第二刀 / LF-10/11）**：
+  - `syscall.cpp::mmap_install` 重构 host 创建引用归属：`anon`/文件 `MAP_PRIVATE`
+    创建宿主（`refcount=1` 创建引用，`have_create_ref=true`），bind 成功后
+    `ummu_host_put` 放弃创建引用，bind 失败也 put 回滚；
+  - 文件 `MAP_SHARED` 直接绑 `&src_inode->host`（`host_off=offset`、
+    `bytes=plan.bytes`、`vbase=vbase`），**不建 `private_file_t`、不造 zero host、
+    也没有创建引用**；bind 的成功/失败路径都**绝不**调 `ummu_host_put`（否则会把
+    唯一的绑定引用扣掉或触发 inode_host_release）；
+  - 绑定只让 `host.refcount +1`（不额外 `vfs_inode_get`）；fd close/unlink 后映射
+    存活依赖这一绑定引用，`munmap`/teardown 的最后一个 unbind 归零后经
+    `inode_host_release → vfs_inode_try_destroy` 才销毁 inode（LF-10/11）；
+  - `mmap` 仍只建 interval + binding，不预建 PTE/chunk；首触统一走
+    `chunk_load_or_found`。
+- **shared 语义与失效（D2/D3/D7 / LF-05..08/13..15）**：
+  - 共享页缓存：`MAP_SHARED` 与 `read/write/pread/pwrite` 共用 `inode_t`
+    `content_tree.pages` 同一 chunk；`write(fd)` 后映射可见，映射写后 pread /
+    另一 shared 映射可见；`O_APPEND` 不参与 mmap 路径；
+  - 越 EOF（D7）：`range_page_ok` 允许映射超过最后页/空文件/`offset>=i_size`；
+    `inode_host_chunk_load_or_found` 的 `off >= i_size` 拒绝触发 #PF 失败 →
+    `ummu_fault_kill_current`；最后部分页 `[i_size, page_end)` 尾零合法；
+    shared 映射写只写页缓存（fault 仅 `off < i_size` 成功），**不扩展 `i_size`**；
+  - 同一 inode 多个 VA/多 binding 共享 chunk；`chunk.map_count` 按实际 present
+    PTE 数经 `ummu_chunk_map` 加、`ummu_interval_unmap_range` /
+    `ummu_host_unmap_range` 按 `pte_cleared` 减；unmap 一处只撤该 VMA PTE；
+  - `truncate` 缩小 / `punch_hole` 经 `ummu_host_unmap_range` 反查 inode host
+    `rmap` 上的全部 shared binding：先撤 PTE + 失效 TLB + 扣 `map_count`，最后
+    才 `release_all_ge`/`release_range` 归还帧（帧复用安全 LF-07）；之后访问被截
+    页走 #PF kill，punch 后 `off < i_size` 的页重新缺页懒分配零页；
+  - `CONTENT_INODE` 的 sweep 仍直接返回（共享页缓存不当 orphan 回收）；
+    `CONTENT_PRIVATE_FILE` 的既有 sweep 与 R-02 版本边界（源 truncate 不反查已
+    播种私有页）**保持不变**。
+- **用户态验收（§4.2 分组 B + C + D）**：
+  - `userland/0.1/apps/ummap_file` 在既有分组 A/C 上扩展 shared 非 kill 全项：
+    T-MM-04/05/06/07/09(允许建 VMA)/11/12/13/15（private 原有项保留）；覆盖
+    write(fd)→映射可见、映射写→pread/另一映射一致、映射写不扩展 i_size、offset
+    映射、100B 尾零、空文件/offset>=i_size mmap 成功、PUNCH_HOLE 整页+边缘零化
+    与 `nr_pages` 回落、整段/部分 unmap + 同文件两 VA 共享一致、close/unlink 后
+    映射读写与 statfs 零泄漏、shared mprotect 生效/含洞失败不半改；T-MM-14 更新
+    `MAP_SHARED` 文件允许、`MAP_SHARED|ANON` 仍 `-EOPNOTSUPP`、fd 模式负例；
+  - 新增独立 kill 程序（每个独立 SCRIPT 条目判 `termination kind=fault
+    vec=14(PF) status=142` + `reaped exit=142`）：
+    · `ummap_shared_eof_kill`：100B 文件 shared 映射 8192，先验头/尾零，访问第 2 页
+      → #PF kill；
+    · `ummap_shared_offset_kill`：`offset=4096 >= i_size` shared 映射，访问首页
+      → #PF kill（覆盖空文件/offset>=i_size 同一 `off>=i_size` 拒绝路径；空文件
+      mmap 成功另由 `ummap_file` 覆盖）；
+    · `ummap_shared_trunc_reuse_kill`（T-MM-10②③/LF-07）：shared 3 页触达 →
+      `ftruncate(100)` → 保留页头/尾零正常 → 新建文件写 32 页 `0x5A` 迫使 FPA
+      复用物理帧 → 访问旧 VA 第 2 页：若读到 `0x5A` 打印 `UMMAP_FAIL reuse_leak`，
+      正确行为是被 #PF kill；
+  - `scripts/kshell/vfs_mmap_smoke.txt` 扩充为 6 条 `uexec`（主通过 + private/
+    shared kill 各条目）；`configs/initramfs_config.json` 与运行副本
+    `var/initramfs_config.json` 同步新增 3 个程序；`userland/0.1/CMakeLists.txt`
+    新增三个 target。
+- **宿主单测（T-MM-16 扩展）**：
+  - `run_vfs_host`：`mmap_validate` 放行文件 `MAP_SHARED` 并校验 `plan.shared`；
+    shared anon 仍 `-EOPNOTSUPP`；shared file bad fd/未对齐 offset/fixed 负例；
+  - `run_tmpfs_host` 新增 022 phase3（shared inode host）：同 inode 两个 interval/
+    两 VA 绑同一 chunk（同指针、同内容）、两 binding 各映射同 chunk 时
+    `map_count==2`；truncate 只撤/扣被截页 PTE（存活页双 PTE 保留）、punch 只撤
+    被 punch 页在两条 binding 上的 PTE 并扣 `map_count`；逐 interval unmap 使
+    `map_count` 精确归零；unbind 后 `host.refcount` 归零且 inode 由 file/i_count
+    保活；空文件 shared binding 允许建立但缺页加载失败。
+
+### 5.7 全量回归与判绿记录（2026-12-15，第四阶段收尾）
+
+> 以下为实跑输出摘要（按实际执行记录；未跑项单列，不伪造）。
+
+| 门禁 / 回归 | 命令 | 结果 |
+|---|---|---|
+| 宿主单测 | `make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host` | 全绿：`abi_layout_test pass=178 fail=0`、`vfs_host_test pass=342 fail=0`、`tmpfs_host_test pass=3129 fail=0` |
+| 构建 | `scripts/build_image.sh` | `EXIT=0`，零新警告；kernel/init/userland/initramfs 全产出 |
+| FPU 扫描 | `Tools/fpu-vector-check/check.sh` | `无向量寄存器操作数…命中 0 条` |
+| TCG 冒烟 | `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | `RESULT=KSHELL REASON=MATCH` |
+| 0.2.2 SCRIPT | `Tools/kshell-ci/run-script.sh --script /scripts/vfs_mmap_smoke.txt` | `status=OK cmds=6 failed=0 unknown=0 parse_err=0`；`ummap_file` exit=0 输出 `UMMAP_ALL_OK`；5 个 kill 条目全部 `kind=fault vec=14(PF) status=142` 且 `reaped exit=142`（含 `ummap_shared_trunc_reuse_kill` 未出现 `UMMAP_FAIL`） |
+| VFS/内存回归 | SCRIPT `vfs_ns_smoke`、`vfs_smoke`、`tmpfs_smoke`、`ufaultin`、`user_0_0_6`、`user_0_0_0` | 全部 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`；`ufaultin` exit=0、`uhello/umem` exit=7 |
+| T-REG-01/02 | SCRIPT `user_0_0_4`（ucompat）、`user_0_0_5`（ucongruent） | 全部 `status=OK failed=0`，两进程均 exit=7 |
+| SPDB `.tmt` 10 套 | 临时 QEMU SPDB frontend=2 + `tmpfs_test_spdb.py` 跑 `tests/tmpfs/0.2.0/*.tmt` | 10/10 `RESULT=PASS failed=0`：basic(23)、churn(488)、cwd(50)、data(139)、errors(337)、getdents(37)、namespace(69)、path(50)、prune(44)、rename(102) passed；无 root/实机需求（QEMU socket 后端） |
+
+- 未验证/边界：跨 AS 多进程同 inode MAP_SHARED 的 IPI shootdown 未做（R-07 沿用
+  现有单核/当前 AS `invlpg` + 非当前 AS INVPCID/CR4.PGE 兜底口径）；真机/实网 SPDB
+  iface 路径未跑（环境无特网卡/权限）；`msync` / swap / bdev / fork COW 按 §0.2
+  边界不在本版。
+- 保持 draft：本文件不升 spec；编译+测试+冷却后再按 HISTORIAN 讨论冻结。
+
 ---
 
 ## 6. 建议推进顺序（先过规划，再谈实现）

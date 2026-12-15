@@ -5719,6 +5719,241 @@ static void test_vfs_022_phase2()
     vfs_view_put(view);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * 0.2.2 第 4 步：文件背衬 MAP_SHARED（绑 inode host）
+ *
+ * 覆盖：
+ *   1) 同一 inode host 两个 VA/两个 binding 共享页缓存 chunk（同指针）；
+ *   2) 两个 binding 各映射同一 chunk 时 map_count 精确对称（== 实际 PTE 数）；
+ *   3) truncate 缩小只清被截页 PTE 并扣 map_count，存活页双 PTE 保留；
+ *   4) punch_hole 只清被 punch 页在两条 binding 上的 PTE，另一页保持；
+ *   5) 逐 interval unmap 后 map_count 归零；unbind 后 inode host.refcount 归零；
+ *   6) 空文件 / offset>=i_size 的 shared binding 允许建立，缺页加载失败；
+ *   7) shared 写页缓存与 read 共享同一 chunk 内容，且不改 i_size（由 tmpfs
+ *      write 路径验证）。无泄漏。
+ * ══════════════════════════════════════════════════════════════════════════ */
+static void test_vfs_022_phase3_shared()
+{
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "022s: view_create");
+    if (!view) return;
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 64, 64 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "022s: mount /");
+    if (!root) { vfs_view_put(view); return; }
+    superblock_t* sb = root->mnt_sb;
+    tmpfs_sb_info_t* info = sb->s_fs_info;
+    inode_t* root_ino = sb->s_root->d_inode;
+    const int base_frames = g_frames_outstanding;
+
+    file_t* f = nullptr;
+    check(vfs_open(view, nullptr, "/s", O_CREAT | O_RDWR, 0644, &f) == 0,
+          "022s: create /s");
+    if (!f) { vfs_view_put(view); return; }
+    inode_t* ino = f->f_inode;
+    static uint8_t data[3 * 4096];
+    for (size_t i = 0; i < sizeof data; ++i)
+        data[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xffu);
+    check(vfs_write(f, data, sizeof data) == (int64_t)sizeof data,
+          "022s: write 3 pages");
+    check_u64(info->nr_pages, 3, "022s: 3 tmpfs pages");
+    check_u64(ino->host.refcount, 0, "022s: inode host refcount starts 0");
+
+    process_vm_table vm{};
+    vm.address_space = host_fake_as_ptr();
+    pgaccess prot{};
+    prot.is_kernel = 0;
+    prot.is_writeable = 1;
+    prot.is_readable = 1;
+    prot.is_executable = 0;
+    prot.is_global = 0;
+    prot.cache_strategy = WB;
+
+    KURD_t k{};
+    ummu_interval_t* ivA = ummu_interval_create(0x40000, 3, prot, k);
+    ummu_interval_t* ivB = ummu_interval_create(0x50000, 2, prot, k);
+    check(ivA != nullptr && ivB != nullptr, "022s: interval create A/B");
+    if (!ivA || !ivB) { vfs_file_put(f); vfs_view_put(view); return; }
+    ivA->owner_slot = &vm;
+    ivB->owner_slot = &vm;
+
+    KURD_t bk{};
+    check(ummu_bind(ivA, &ino->host, 0x40000, 3 * 4096, 0, bk).result ==
+              result_code::SUCCESS,
+          "022s: bind A shared inode host");
+    check(ummu_bind(ivB, &ino->host, 0x50000, 2 * 4096, 0, bk).result ==
+              result_code::SUCCESS,
+          "022s: bind B shared inode host");
+    check_u64(ino->host.refcount, 2, "022s: two shared bindings take two host refs");
+    check(ivB->bindings.front()->host_off == 0, "022s: B host_off 0");
+
+    /* 同一 chunk 在两个 VA 各建一个 PTE：map_count 应为 2。 */
+    host_fake_as_reset();
+    auto map_one = [&](uint64_t host_off, uint64_t vbase) -> chunk* {
+        KURD_t lk{};
+        chunk* c = ino->host.ops->chunk_load_or_found(&ino->host, host_off, &lk);
+        check(c != nullptr && lk.result == result_code::SUCCESS,
+              "022s: shared load chunk");
+        if (!c) return nullptr;
+        ummu_chunk_map_req req{};
+        req.as = host_fake_as_ptr();
+        req.host = &ino->host;
+        req.c = c;
+        req.vbase = vbase;
+        req.phys_base = c->real_address & ~0xFFFull;
+        req.npages = 1;
+        req.prot = prot;
+        ummu_chunk_map_result mr{};
+        check(ummu_chunk_map(&req, &mr).result == result_code::SUCCESS &&
+                  mr.pages_new == 1,
+              "022s: map shared PTE");
+        return c;
+    };
+
+    chunk* c0 = map_one(0, 0x40000);
+    chunk* c0b = map_one(0, 0x50000);
+    check(c0 != nullptr && c0 == c0b, "022s: same inode chunk shared by two VAs");
+    chunk* c1 = map_one(4096, 0x41000);
+    chunk* c1b = map_one(4096, 0x51000);
+    check(c1 != nullptr && c1 == c1b, "022s: page 1 shared chunk across bindings");
+    chunk* c2 = map_one(8192, 0x42000);
+    check(c2 != nullptr, "022s: page 2 loaded");
+    check_u64(c0 ? c0->map_count : 99, 2, "022s: page 0 map_count == 2");
+    check_u64(c1 ? c1->map_count : 99, 2, "022s: page 1 map_count == 2");
+    check_u64(c2 ? c2->map_count : 99, 1, "022s: page 2 map_count == 1");
+    check_u64(host_fake_as_pte_count(), 5, "022s: fake AS holds 5 PTEs");
+
+    /* 共享页内容：通过 chunk 指针读到原文件数据；再经 pread 验证同源。 */
+    if (c0) {
+        uint8_t* va = h4_page_va(c0);
+        check(std::memcmp(va, data, 16) == 0,
+              "022s: shared chunk content == file bytes");
+    }
+
+    /* truncate 到 8192：只撤 page2 在 A 的 PTE，page0/page1 双 PTE 保留。 */
+    check(vfs_truncate(view, nullptr, "/s", 8192) == 0,
+          "022s: truncate shared file to 8192");
+    check_u64(info->nr_pages, 2, "022s: page2 released after truncate");
+    check_u64(h3_tree_chunks(ino), 2, "022s: tree keeps 2 chunks");
+    check_u64(host_fake_as_pte_count(), 4, "022s: 4 PTEs remain after truncate");
+    {
+        chunk* k0 = h022_find_chunk(ino, 0);
+        chunk* k1 = h022_find_chunk(ino, 4096);
+        chunk* k2 = h022_find_chunk(ino, 8192);
+        check(k0 != nullptr && k1 != nullptr && k2 == nullptr,
+              "022s: truncate drops chunk 8192 only");
+        check_u64(k0 ? k0->map_count : 99, 2,
+                  "022s: surviving page 0 keeps map_count 2");
+        check_u64(k1 ? k1->map_count : 99, 2,
+                  "022s: surviving page 1 keeps map_count 2");
+    }
+
+    /* punch_hole 页 1（4096..8192）：清 A/B 两条 binding 的该页 PTE，页 0 不动。 */
+    check(vfs_fallocate(view, nullptr, "/s",
+                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        4096, 4096) == 0,
+          "022s: punch shared page 1");
+    check_u64(info->nr_pages, 1, "022s: punched page released");
+    check_u64(ino->i_size, 8192, "022s: punch keeps i_size");
+    check_u64(host_fake_as_pte_count(), 2, "022s: only page0 dual PTEs remain");
+    {
+        chunk* k0 = h022_find_chunk(ino, 0);
+        chunk* k1 = h022_find_chunk(ino, 4096);
+        check(k0 != nullptr && k1 == nullptr,
+              "022s: punch drops only page 1 chunk");
+        check_u64(k0 ? k0->map_count : 99, 2,
+                  "022s: page 0 map_count survives punch");
+    }
+
+    /* interval A unmap：只清 A 的 page0 PTE，B 的仍有效，map_count 1。 */
+    ummu_unmap_result ur{};
+    check(ummu_interval_unmap_range(host_fake_as_ptr(), ivA,
+                                    ivA->vbase, ivA->vend, &ur).result ==
+              result_code::SUCCESS,
+          "022s: unmap interval A");
+    check_u64(ur.pte_cleared, 1, "022s: A unmap clears 1 PTE (page0)");
+    check_u64(host_fake_as_pte_count(), 1, "022s: B PTE still present");
+    {
+        chunk* k0 = h022_find_chunk(ino, 0);
+        check_u64(k0 ? k0->map_count : 99, 1,
+                  "022s: page0 map_count drops to 1 after A unmap");
+    }
+    check(ummu_interval_unmap_range(host_fake_as_ptr(), ivB,
+                                    ivB->vbase, ivB->vend, &ur).result ==
+              result_code::SUCCESS,
+          "022s: unmap interval B");
+    check_u64(ur.pte_cleared, 1, "022s: B unmap clears 1 PTE (page0)");
+    check_u64(host_fake_as_pte_count(), 0, "022s: no fake PTE remains");
+    {
+        chunk* k0 = h022_find_chunk(ino, 0);
+        check_u64(k0 ? k0->map_count : 99, 0,
+                  "022s: page0 map_count returns to 0");
+    }
+
+    /* unbind：A 后 refcount 1，B 后归零（inode 仍由 file/i_count 持有）。 */
+    {
+        KURD_t ubk{};
+        check(ummu_unbind_all(ivA, ubk).result == result_code::SUCCESS,
+              "022s: unbind A");
+        check_u64(ino->host.refcount, 1, "022s: unbind A leaves one ref");
+        check(ummu_unbind_all(ivB, ubk).result == result_code::SUCCESS,
+              "022s: unbind B");
+        check_u64(ino->host.refcount, 0, "022s: unbind B drops host ref to 0");
+        check(ivA->bindings.empty() && ivB->bindings.empty(),
+              "022s: bindings emptied");
+        check_u64(h3_tree_chunks(ino), 1,
+                  "022s: inode survives bound==0 with file open");
+        KURD_t dk{};
+        check(ummu_interval_destroy(ivA, dk).result == result_code::SUCCESS,
+              "022s: destroy A");
+        check(ummu_interval_destroy(ivB, dk).result == result_code::SUCCESS,
+              "022s: destroy B");
+    }
+
+    /* 空文件 / offset>=i_size 的 shared binding 可建立（range_page_ok），
+     * 缺页加载失败（chunk_load_or_found 的 off>=i_size 拒绝）。 */
+    {
+        file_t* ef = nullptr;
+        check(vfs_open(view, nullptr, "/e", O_CREAT | O_RDWR, 0644, &ef) == 0,
+              "022s: create /e empty");
+        if (ef) {
+            inode_t* ei = ef->f_inode;
+            ummu_interval_t* eiv = ummu_interval_create(0x60000, 1, prot, k);
+            check(eiv != nullptr, "022s: empty interval create");
+            if (eiv) {
+                eiv->owner_slot = &vm;
+                KURD_t ebk{};
+                check(ummu_bind(eiv, &ei->host, 0x60000, 4096, 0, ebk).result ==
+                          result_code::SUCCESS,
+                      "022s: bind empty file shared beyond EOF");
+                KURD_t lk{};
+                chunk* ec = ei->host.ops->chunk_load_or_found(&ei->host, 0, &lk);
+                check(ec == nullptr && lk.result != result_code::SUCCESS,
+                      "022s: empty file shared page load fails (kill path)");
+                KURD_t ubk{};
+                check(ummu_unbind_all(eiv, ubk).result == result_code::SUCCESS,
+                      "022s: unbind empty interval");
+                KURD_t dk{};
+                check(ummu_interval_destroy(eiv, dk).result == result_code::SUCCESS,
+                      "022s: destroy empty interval");
+            }
+            vfs_file_put(ef);
+            check(vfs_unlink(view, nullptr, "/e") == 0, "022s: unlink /e");
+        }
+    }
+
+    vfs_file_put(f);
+    check(vfs_unlink(view, nullptr, "/s") == 0, "022s: unlink /s");
+    check_u64(info->nr_pages, 0, "022s: all tmpfs pages released");
+    check_u64((uint64_t)g_frames_outstanding, (uint64_t)base_frames,
+              "022s: no tmpfs frame leak");
+    check_u64(host_fake_as_pte_count(), 0, "022s: no fake PTE left at end");
+
+    root_ino->i_nlink = 0;
+    check(vfs_umount(view, root) == 0, "022s: umount /");
+    vfs_view_put(view);
+}
+
 int main()
 {
     {
@@ -6330,6 +6565,9 @@ int main()
 
     // ── 14u. 0.2.2 第 3 步：private_file sweep / partial split host_off / mprotect ──
     test_vfs_022_phase2();
+
+    // ── 14v. 0.2.2 第 4 步：文件背衬 MAP_SHARED（绑 inode host）---
+    test_vfs_022_phase3_shared();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

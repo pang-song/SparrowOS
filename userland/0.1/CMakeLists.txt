@@ -229,3 +229,10 @@ ul01_app(ufaultin apps/ufaultin/main.cpp)
 ul01_app(ummap_file apps/ummap_file/main.cpp)
 ul01_app(ummap_trunc_kill apps/ummap_trunc_kill/main.cpp)
 ul01_app(ummap_eof_kill apps/ummap_eof_kill/main.cpp)
+# 0.2.2 第 4 步：文件背衬 MAP_SHARED 验收（绑定 inode 页缓存）
+#   · ummap_shared_eof_kill        —— T-MM-09 shared 越 EOF 访问 #PF kill；
+#   · ummap_shared_offset_kill     —— T-MM-09 shared offset>=i_size 访问 kill；
+#   · ummap_shared_trunc_reuse_kill—— T-MM-10②③/LF-07 truncate 后物理帧复用安全。
+ul01_app(ummap_shared_eof_kill apps/ummap_shared_eof_kill/main.cpp)
+ul01_app(ummap_shared_offset_kill apps/ummap_shared_offset_kill/main.cpp)
+ul01_app(ummap_shared_trunc_reuse_kill apps/ummap_shared_trunc_reuse_kill/main.cpp)

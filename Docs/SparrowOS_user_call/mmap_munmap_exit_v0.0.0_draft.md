@@ -109,6 +109,27 @@ offset 必须为 0
 文件背衬、`MAP_SHARED`、`MAP_FIXED`、`MAP_NORESERVE`、`MAP_HUGETLB`、
 `mremap`、`msync`、`madvise`、`mprotect`、COW。
 
+### 2.7 file-backed 扩展边界（0.2.2 起，复用 nr=9 / class=1 SHADOW）
+
+> v0.0.0 的「仅 `MAP_PRIVATE|MAP_ANONYMOUS`」仍是匿名路径的基线；下列扩展由
+> 0.2.2 按 `vfs_0.2.2_tmpfs_mmap.md` 叠加，不改匿名语义、不新增调用号：
+
+- **支持形态**：文件（仅普通 REG inode）`MAP_PRIVATE` 与 `MAP_SHARED`；
+  `MAP_SHARED|MAP_ANONYMOUS` 仍 `-EOPNOTSUPP`，`MAP_FIXED` 仍 `-EOPNOTSUPP`，
+  未知 flags/prot `-EINVAL`，`fd == -1` 的文件映射 `-EBADF`，目录 `-EINVAL`、
+  设备/特殊 `-ENODEV`；`PROT_READ` 需读模式；`MAP_SHARED+PROT_WRITE` 需写模式
+  （`-EACCES`），`MAP_PRIVATE+PROT_WRITE` 不要求 fd 可写。
+- **背衬**：`MAP_PRIVATE` 绑 `private_file_t`（懒播种、不回写源 inode）；
+  `MAP_SHARED` 直接绑 `inode_t` 页缓存（与 read/write/pread/pwrite 共用 chunk，
+  写不扩展 `i_size`）。两者都只建 VMA/binding，不预建 PTE/chunk。
+- **越 EOF（D7）**：允许映射超过文件最后页 / 空文件 / `offset>=i_size`；最后
+  部分页 `[i_size,page_end)` 尾零合法；访问整页 `page_off >= i_size` 的文件页
+  走 #PF 补页失败 → 杀当前进程（SIGBUS 下位替代，无信号投递）。
+- **munmap/mprotect**：支持文件背衬整段/部分 unmap 与 mprotect（复用既有
+  interval split + PTE/TLB 失效口径）。
+- **仍不在本版**：`msync`（移出 0.2.2，后续切片再议）、swap、bdev、fork/COW；
+  v0.0.0 的匿名 `MAP_PRIVATE` 行为（含 `MAP_SHARED` 拒绝位在匿名面）保持。
+
 ---
 
 ## 3. `munmap` v0.0.0
