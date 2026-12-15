@@ -396,6 +396,19 @@ KURD_t AddressSpace::second_stage_init()
 }
 void shift_addresSpace(AddressSpace *new_address_space)
 {
+    /* 防御性不变量：AddressSpace 对象不可能落在内核映像段内。若传进来
+     * 这里（典型症状是 task/uctx 已损坏的悬空指针），早停给出 AS/返回地址，
+     * 比落进 tlb_on_set 写只读 text 的 #PF 更好定位。 */
+    {
+        const uint64_t p = reinterpret_cast<uint64_t>(new_address_space);
+        if (p >= reinterpret_cast<uint64_t>(&text_begin) &&
+            p < reinterpret_cast<uint64_t>(&_bss_end)) {
+            panic_v2(nullptr,
+                     "shift_addresSpace: bad AS=%p ret=%p",
+                     static_cast<void*>(new_address_space),
+                     __builtin_return_address(0));
+        }
+    }
     interrupt_guard g;
     gs_complex_t* gs = get_gs_base();
     pcid_complex_t* pcc = &gs->pcid_complex;
