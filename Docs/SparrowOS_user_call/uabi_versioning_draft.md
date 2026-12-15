@@ -152,6 +152,24 @@ major . minor . patch
 | **组终止** | `64ab2a0`、`8d4b249`、`ac83568`、`c555b9c` | `exit_group` 与 ring3 致命 fault 同源；主动唤醒睡眠者；`#PF` ummu kill 出口 |
 | **futex** | `5e32a9a`、`3eafb9b`、`7e78a75`、`b3b8205` | `futex_wait`(0x1002, class 2) / `futex_wake`(0x1003, class 1)；64 位字；侵入式等待队列；TCG/KVM/实机验收 |
 
+> **2026-12-15 线程 CPU 掩码 + 取当前核（同代补票，不改调用号/class）**：
+> - `thread_spawn`（nr 0x1020，class 1 SHADOW）的 `sparrow_thread_ctx` 末尾
+>   追加 `uint64_t cpu_mask`（偏移 168，`sizeof` 168→176 B）；设计方拍板直接
+>   改结构体大小、**不做旧 168 B 兼容 flag**，旧用户程序须重新编译（`{}` 零
+>   初始化自动扩至 176 B）。`cpu_mask` 位 i = 允许 CPU i；0 = 不限制、不继承
+>   leader 掩码；高位出 online 核 → `-EINVAL`；flag 仍只有 `SPAWN_DETACHED=1`
+>   / `SPAWN_IMMEDIATE=2`，不新增 flag。实现见 `src/user/syscall.cpp`
+>   `do_thread_spawn`；设计见 `thread_cpu_mask_getcpu_draft.md` §2。
+> - kshell `uexec` 增加可选 `--mt_cpu_mask 0x<hex>`（前后位置都接受；hex 必须
+>   `0x`/`0X` 前缀，1..16 位；0 = 不限制）；`user_uexec_run` 增加带默认值的
+>   `mt_cpu_mask` 参数，旧两参调用兼容；`pkg.affinity` 透传、`launch_pid` 按
+>   掩码内当前核/最低置位核选。**不改用户 UABI 调用签名**。
+> - 取当前核改走架构绑定：内核把逻辑 CPU 号写入每核 `IA32_TSC_AUX`，用户态
+>   0.1 新增 `user_cpu_id()`（RDPID，缺失回退 RDTSCP；两者都无返回 `-1`），
+>   `CR4_BASE_CLR` 显式清 TSD。**未新增 getcpu 系统调用**：`nr=309` /
+>   `class 0 getcpu` / `user_mem::write_u32` 均未引入，调用号/class 表不变。
+>   设计见 `thread_cpu_mask_getcpu_draft.md` §4。
+
 ### 4.2 明确未落地 / 延后
 
 | 项 | 状态 | 去向 |

@@ -22,6 +22,7 @@
 #include "arch/x86_64/mem_init.h"         // logical_processor_count
 #include "log/vprintkv2.h"                // klog::format_to（线程名）
 #include "user/uexec.h"
+#include "user/uexec_args.h"              // uexec 参数语法纯逻辑（宿主可测）
 #include "Scheduler/sched_kshell_commands.h"                   // user_uexec_run（WP4 加载器）
 
 // kill_test `queue` 场景的 e1000e 钩子（定义在
@@ -343,36 +344,62 @@ KURD_t cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
 
 // ── uexec —— 加载并运行 initramfs 内的严格 ABI 用户 ELF ──────────
 //
-// 用法：uexec <initramfs_abs_path> <timeout_us>
+// 用法：uexec <view_abs_path> <timeout_us> [--mt_cpu_mask 0x<hex>]
+//       uexec --mt_cpu_mask 0x<hex> <view_abs_path> <timeout_us>
 //   · path 必须以 '/' 开头，长度 ≤ 255（复制到本地 NUL 缓冲防 token 非 NUL 结尾）；
 //   · timeout_us 是观察窗口上限：每 2 ms 轮询 zombie_observe，进程提前退出
 //     立刻收尸，超时才按 still alive 处理；日志里的 after_us 是实际等待时长；
+//   · --mt_cpu_mask：前后位置都接受，只能出现一次；hex 必须 0x/0X 前缀
+//     （1..16 位 hex，不允许裸串），0 = 不限制；高位超出 online 核 → 失败；
 //   · 失败 reason 为 errno（8=ENOEXEC 等），日志里同时打可读文本。
 KURD_t cmd_uexec(const line_t* line, exec_log_slice& out)
 {
+    const char* usage =
+        "usage: uexec <view_abs_path> <timeout_us> [--mt_cpu_mask 0x<hex>]\n"
+        "       uexec --mt_cpu_mask 0x<hex> <view_abs_path> <timeout_us>\n";
     if (line == nullptr || line->token_count < 3) {
-        out.print(klog::level::ERROR,
-                  "usage: uexec <initramfs_abs_path> <timeout_us>\n");
+        out.print(klog::level::ERROR, "%s", usage);
         return sched_cmd_fail();
     }
 
-    const token_t& pt = line->tokens[1];
-    if (pt.str == nullptr || pt.len == 0 || pt.len > 255 || pt.str[0] != '/') {
+    /* 语法最多 4 个参数（path, timeout, --mt_cpu_mask, 0x<hex>）。 */
+    const size_t nargs = line->token_count - 1;
+    if (nargs > 4) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return sched_cmd_fail();
+    }
+    usys_uexec::token_view views[4];
+    for (size_t i = 0; i < nargs; ++i) {
+        views[i].str = line->tokens[i + 1].str;
+        views[i].len = line->tokens[i + 1].len;
+    }
+
+    usys_uexec::parsed_args pa{};
+    if (!usys_uexec::parse_args(views, nargs, &pa)) {
+        out.print(klog::level::ERROR,
+                  "uexec: bad arguments (expect path timeout and optional "
+                  "--mt_cpu_mask 0x<hex>)\n");
+        out.print(klog::level::ERROR, "%s", usage);
+        return sched_cmd_fail();
+    }
+
+    if (pa.path.str == nullptr || pa.path.len == 0 || pa.path.len > 255 ||
+        pa.path.str[0] != '/') {
         out.print(klog::level::ERROR,
                   "uexec: path must be absolute (/...) and length <= 255\n");
         return sched_cmd_fail();
     }
     char path[256];
-    for (size_t i = 0; i < pt.len; ++i) path[i] = pt.str[i];
-    path[pt.len] = '\0';
+    for (size_t i = 0; i < pa.path.len; ++i) path[i] = pa.path.str[i];
+    path[pa.path.len] = '\0';
 
     uint64_t timeout_us = 0;
-    if (!token_to_uint64(line->tokens[2], &timeout_us)) {
+    if (!token_to_uint64(line->tokens[1 + pa.timeout_index], &timeout_us)) {
         out.print(klog::level::ERROR, "uexec: bad timeout_us token\n");
         return sched_cmd_fail();
     }
 
-    return user_uexec_run(path, timeout_us, out);
+    return user_uexec_run(path, timeout_us, out, pa.mt_cpu_mask);
 }
 
 // ── kill_test —— kthread 斩杀 v1 自足验收 ─────────────────────
@@ -606,7 +633,7 @@ static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
         cmd_sleep, command_risk_level_t::SAFE, false},
     {"timer_selftest", "Generic timer events: register / cancel_sync self-test",
         cmd_timer_selftest, command_risk_level_t::SAFE, false},
-    {"uexec", "Run strict-ABI user ELF from initramfs: uexec <path> <timeout_us>",
+    {"uexec", "Run strict-ABI user ELF from view: uexec <path> <timeout_us> [--mt_cpu_mask 0x<hex>]",
         cmd_uexec, command_risk_level_t::WARNING, false},
     {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep|queue|if0> <arm_us> [poll_us]",
         cmd_kill_test, command_risk_level_t::WARNING, false},

@@ -9,6 +9,7 @@
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
+#include "arch/x86_64/abi/msr_offsets_definitions.h"   // IA32_TSC_AUX
 #include "log/init_printk.h"
 #include "boot/panic_v2.h"         // g_panic_aps_launched（panic 世界分界线）
 
@@ -25,6 +26,61 @@ static void walk_processors(void (*cb)(const APICtb_analyzed_structures::process
     for (auto it = gAnalyzer->processor_x64_list->begin();
          it != gAnalyzer->processor_x64_list->end(); ++it)
         cb(*it, ctx);
+}
+
+/* ── IA32_TSC_AUX：把逻辑 CPU 号写入每核 TSC_AUX，供用户态 RDPID/RDTSCP
+ *    直接读当前核（thread_cpu_mask_getcpu_draft.md §4）。
+ *
+ * 能力门：写不存在的 MSR（或未暴露 TSC_AUX 的虚拟 CPU）会 #GP，所以只在
+ *   CPUID 明确支持 RDPID（CPUID.7.0:ECX[22]）或 RDTSCP
+ *   （CPUID.80000001H:EDX[27]）之一时写；两者都无 → 跳过写，日志标 none。
+ * 调用点：BSP 在 ap_init_one_by_one 第二遍扫描设 pid=0 处；
+ *         AP 在 ap_bootstrap_init GS_BASE/GS 槽就绪之后、checkpoint 之前。 */
+namespace {
+
+uint32_t tsc_aux_probe_mode()
+{
+    uint32_t max_basic = 0;
+    {
+        uint32_t a = 0, b = 0, c = 0, d = 0;
+        cpuid(&a, &b, &c, &d);
+        max_basic = a;
+    }
+    bool rdpid = false;
+    if (max_basic >= 7u) {
+        uint32_t a = 7, b = 0, c = 0, d = 0;
+        cpuid(&a, &b, &c, &d);
+        rdpid = (c & (1u << 22)) != 0;
+    }
+
+    uint32_t max_ext = 0;
+    {
+        uint32_t a = 0x80000000u, b = 0, c = 0, d = 0;
+        cpuid(&a, &b, &c, &d);
+        max_ext = a;
+    }
+    bool rdtscp = false;
+    if (max_ext >= 0x80000001u) {
+        uint32_t a = 0x80000001u, b = 0, c = 0, d = 0;
+        cpuid(&a, &b, &c, &d);
+        rdtscp = (d & (1u << 27)) != 0;
+    }
+
+    if (rdpid) return 1;
+    if (rdtscp) return 2;
+    return 0;
+}
+
+}  // namespace
+
+extern "C" void tsc_aux_init_this_cpu(uint32_t cpu)
+{
+    const uint32_t mode = tsc_aux_probe_mode();
+    const char* name = (mode == 1) ? "rdpid" : ((mode == 2) ? "rdtscp" : "none");
+    if (mode != 0) {
+        wrmsr_func(msr::syscall::IA32_TSC_AUX, (uint64_t)cpu);
+    }
+    init_printk("[cpu] tsc_aux=%s cpu=%u", name, (unsigned)cpu);
 }
 
 constexpr uint32_t error_code_bitmap = 0
@@ -114,6 +170,8 @@ extern "C" KURD_t ap_init_one_by_one()
         gs_complex_t* bsp_cx = (gs_complex_t*)(gs_vbase + 0 * GS_COMPLEX_STRIDE);
         g_gs_by_apicid[self_x2apicid] = bsp_cx;
         bsp_cx->slots[PROCESSOR_ID_GS_INDEX] = (uint64_t)self_x2apicid << 32 | 0;
+        /* BSP 的 TSC_AUX = 0：必须早于任何用户任务可能被调度。 */
+        tsc_aux_init_this_cpu(0u);
     }
 
     /* APs: 遍历 MADT，processor_id 从 1 递增 */

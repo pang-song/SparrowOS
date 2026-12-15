@@ -8,6 +8,9 @@
  *
  * 为什么不在 userland/0.0 里加：0.0 的 runtime 是冻结世代，本调用属于 0.1
  * 的能力代（Docs/SparrowOS_user_call/spawn_thread_process_draft.md §2/§8.3）。
+ *
+ * 函数签名不变；sparrow_thread_ctx 随 ABI 头在末尾追加 cpu_mask（176 B），
+ * 调用方用 `sparrow_thread_ctx ctx{};` 零初始化即自动覆盖新字段。
  */
 
 #include "user_thread.h"

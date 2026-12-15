@@ -65,7 +65,8 @@ add_library(ul_${GEN_TAG}_runtime OBJECT
     ${UL_00_DIR}/runtime/runtime.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/futex.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/futex.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cpu_id.cpp)
 target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 
 # 产物固定落 <gen>/build/（与 0.0 同构）。
@@ -176,6 +177,12 @@ ul01_app(uthreads_avx2_stress apps/uthreads_avx2_stress/main.cpp)
 #   leader + 2 worker 共享 AS；leader 先 exit；最后一个 worker 退出后进程才
 #   zombie。用于回归 1:N 创建 + exit 线程语义 + 收尸，不依赖 zmm。
 ul01_app(uthreads_smoke apps/uthreads_smoke/main.cpp)
+
+# 2026-12-15：线程创建期 CPU 掩码 + IA32_TSC_AUX/RDPID 取当前核验收
+# （Docs/SparrowOS_user_call/thread_cpu_mask_getcpu_draft.md §5.2）：
+#   8 核 pin worker（k=0..7）+ mask=0 + 负例（高位/未知 flags）+ 主线程
+#   uexec --mt_cpu_mask 0x3f 归属校验；全过 MT_AFF_ALL_OK，失败 exit(5)。
+ul01_app(umt_aff_getcpu apps/umt_aff_getcpu/main.cpp)
 
 # 0.1 组终止验收（4 线程）：
 #   · u4_exitgroup：actor 调 exit_group(7) → 全组陪葬，进程 exit=7/kind=exited；

@@ -58,6 +58,7 @@ extern "C" x2apicid_t x2apic_core_init()
     return query_x2apicid();
 }
 check_point longmode_enter_checkpoint;
+extern "C" void tsc_aux_init_this_cpu(uint32_t cpu);   // APs_bringup.cpp
 extern "C" uint64_t ap_bootstrap_init()
 {
     // ── 1. x2APIC 启用 + 获取 x2APIC ID ──────────────────────────────
@@ -76,6 +77,11 @@ extern "C" uint64_t ap_bootstrap_init()
 
     // ── 4. 加载 GDT + TSS（GDT 条目、TSS 描述符、TSS 栈指针均已就绪） ─
     gs_complex_load_gdt_tss(self);
+
+    // ── 4b. IA32_TSC_AUX = 本核逻辑 pid（BSP 在第二遍扫描分配写入 slot）──
+    // 放在 GS_BASE 装好之后、longmode_enter_checkpoint 之前：BSP 返回时所有
+    // AP 都已写好，之后用户态 RDPID/RDTSCP 读到的就是正确逻辑 CPU 号。
+    tsc_aux_init_this_cpu((uint32_t)(self->slots[PROCESSOR_ID_GS_INDEX] & 0xffffffffu));
 
     // ── 5. Checkpoint: longmode enter ─────────────────────────────────
     longmode_enter_checkpoint.success_word = ~self->slots[PROCESSOR_ID_GS_INDEX];

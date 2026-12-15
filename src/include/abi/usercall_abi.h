@@ -84,7 +84,8 @@ inline constexpr uint32_t SPARROW_SPAWN_DETACHED = 0x1u;
 /* 0x2 = 入队后立刻启动：内核把新线程挂上目标核 ready_queue 之后，对那颗核补一发
  * 定向 resched IPI，让它从 idle/hlt 或长任务里立刻进调度器。
  * 缺省（0）= 只入队，等目标核下一个调度点认领 —— 与 0.1 之前的行为一致。
- * 与落点正交：线程仍发布到 launch_pid（当前恒为 CPU0），本标志只改"是否马上叫醒"。
+ * 与落点正交：线程仍发布到 launch_pid（mask==0 时 CPU0；mask!=0 时掩码内
+ * 当前核或最低置位核），本标志只改"是否马上叫醒"。
  * 版本归属：patch 级增补（新 flag，既有语义不变）。 */
 inline constexpr uint32_t SPARROW_SPAWN_IMMEDIATE = 0x2u;
 
@@ -107,7 +108,10 @@ inline constexpr uint64_t SPARROW_RAX_FUTEX_WAKE =
 /* 线程创建上下文。字段只追加不改；reserved 必须为 0。
  * rflags 不在 ABI：入口恒为 0x202。
  * fs_base / gs_base：0 合法；非 0 必须在 user canonical 区。
- * clear_child_tid：0 = 无；v1 无 futex 时仅「退出时写 0」，不做唤醒。 */
+ * clear_child_tid：0 = 无；v1 无 futex 时仅「退出时写 0」，不做唤醒。
+ * cpu_mask：创建期 CPU 亲和掩码（位 i = 允许 CPU i；0 = 不限制，不继承
+ *           leader 掩码）；高位出 [0, logical_processor_count) → -EINVAL。
+ *           追加在末尾（偏移 168），字段只追加不改；reserved 仍必须为 0。 */
 struct sparrow_thread_ctx {
     uint64_t rip;
     uint64_t rsp;
@@ -118,9 +122,12 @@ struct sparrow_thread_ctx {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint32_t flags;
     uint32_t reserved;
+    uint64_t cpu_mask;
 };
-static_assert(sizeof(sparrow_thread_ctx) == 21 * sizeof(uint64_t),
+static_assert(sizeof(sparrow_thread_ctx) == 22 * sizeof(uint64_t),
               "sparrow_thread_ctx layout is ABI");
+static_assert(__builtin_offsetof(sparrow_thread_ctx, cpu_mask) == 168,
+              "sparrow_thread_ctx.cpu_mask offset is ABI");
 
 /* ── 0.1 TLS：arch_prctl（class 0 FAST，见
  *    Docs/SparrowOS_user_call/tls_fs_gs_0_1_draft.md §6）

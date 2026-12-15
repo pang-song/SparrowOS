@@ -34,6 +34,7 @@
 %define CR0_PG      (1 << 31)    ; Paging
 
 ; ── CR4 位（SDM Vol.3A Table 2-6）──
+%define CR4_TSD         (1 << 2)     ; Time Stamp Disable：1 = CPL3 RDTSC 受限 (#GP)
 %define CR4_DE          (1 << 3)     ; Debugging Extensions（#DB 语义，沿用现状）
 %define CR4_PSE         (1 << 4)     ; Page Size Extension（长模式忽略）
 %define CR4_PAE         (1 << 5)     ; Physical Address Extension（长模式必须）
@@ -63,6 +64,9 @@
 ;   SMEP/SMAP —— 内核不许执行/访问用户页（默认开启）
 ; 清 0：
 ;   EM/TS —— 有 FPU 且不处于任务切换态；TS 由切换逻辑按任务管理
+;   TSD   —— 显式 0：用户态永远可执行 RDTSCP（以及 RDTSC），配合内核把
+;            逻辑 CPU 号写 IA32_TSC_AUX 供 RDPID/RDTSCP 取当前核
+;            （thread_cpu_mask_getcpu_draft.md §4；RDPID 不受 TSD 影响）
 ;   PSE   —— 长模式忽略，保持 0 以免歧义
 ;   PCE   —— 不向用户态开放 RDPMC（CPL0 的 RDPMC 不受影响）
 ;   UMIP  —— 不开（保持现状；它不影响 CPUID）
@@ -81,7 +85,7 @@
 
 %define CR4_BASE_SET  (CR4_DE | CR4_PAE | CR4_MCE | CR4_PGE | CR4_OSFXSR | \
                        CR4_OSXMMEXCPT | CR4_PCIDE | CR4_OSXSAVE | CR4_SMEP | CR4_SMAP)
-%define CR4_BASE_CLR  (CR4_PSE | CR4_PCE | CR4_UMIP | CR4_LA57 | \
+%define CR4_BASE_CLR  (CR4_TSD | CR4_PSE | CR4_PCE | CR4_UMIP | CR4_LA57 | \
                        CR4_FSGSBASE | CR4_PKE)
 
 ; ── 32 位保护模式过渡基线 ─────────────────────────────────────────────

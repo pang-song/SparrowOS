@@ -353,7 +353,7 @@ extern "C" void user_main()
         const u64 stack_top = ((u64)stk + (u64)kStackBytes) & ~(u64)0xF;
 
         /* sparrow_thread_ctx 是平凡聚合体：ctx{} 值初始化把全部 GPR /
-         * fs / gs / clear_child_tid / flags / reserved 清零。 */
+         * fs / gs / clear_child_tid / flags / reserved / cpu_mask 清零。 */
         sparrow_thread_ctx ctx{};
         ctx.rip = (u64)&thread_entry_trampoline;
         ctx.rsp = stack_top;

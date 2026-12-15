@@ -351,10 +351,13 @@ drain_one(ring):
 
 命令签名**保持** `uexec <path> <timeout_us>`——`timeout_us` 是**硬上限**，
 不能去掉（设计方 2026-12-09 拍板）。kshell 是单线程：任何命令都必须在有限时间内
-返回。改动只在**等待方式**：
+返回。2026-12-15 起追加可选 `--mt_cpu_mask 0x<hex>`（前后位置都接受；hex 必须
+`0x`/`0X` 前缀，0 = 不限制；旧两参形式完全兼容，见
+`thread_cpu_mask_getcpu_draft.md` §3）。改动主体仍在**等待方式**：
 
 ```
-uexec <path> <timeout_us>
+uexec <path> <timeout_us> [--mt_cpu_mask 0x<hex>]
+uexec --mt_cpu_mask 0x<hex> <path> <timeout_us>
 ```
 
 - **按固定 1 ms 粒度轮询，不一睡到底**：每轮先 `drain(p->out[1])`(stderr) +

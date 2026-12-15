@@ -1,0 +1,23 @@
+# mt_aff_smoke.txt —— 线程 CPU 掩码 + IA32_TSC_AUX 取当前核验收
+#
+# 被测程序 /tests/umt_aff_getcpu（userland/0.1/apps/umt_aff_getcpu）：
+#   · 主线程 uexec --mt_cpu_mask 0x3f：user_cpu_id() 非 -1 且落在掩码内（<6）；
+#   · 8 个 worker：ctx.cpu_mask = 1ull<<k (k=0..7)，每个多次 user_cpu_id()
+#     夹忙循环/1ms nanosleep，每次必须 == k；clear_child_tid + futex join；
+#   · cpu_mask=0 worker 允许运行且返回合法 CPU 号；
+#   · 负例：cpu_mask=1ull<<63 / 未知 flags → -EINVAL；
+#   · CPUID 同时支持 RDPID/RDTSCP 时直接比对两指令读到的 TSC_AUX 一致。
+#
+# 运行前置：--smp 8（脚本按 8 核 k=0..7 验证；KVM/TCG 均可）。
+# 判绿：
+#   · 串口出现 MT_AFF_ALL_OK 与 [uexec] reaped ... exit=0；
+#   · 8 行 MT_AFF_WORKER k=k cpu=k checks=8；
+#   · ##SCRIPT_DONE## status=OK failed=0，且无 PANIC / USER-FAULT。
+# 失败：输出 MT_AFF_FAIL <stage> 且 exit=5（uexec 日志 reaped exit=5）。
+#
+# 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释；
+# 不支持变量/分支/引号/续行/行尾注释。
+#
+# 同一次 boot 里顺序验证两种写法：flag 后置 + flag 前置（keeps 旧两参形式兼容）。
+uexec /tests/umt_aff_getcpu 5000000 --mt_cpu_mask 0x3f
+uexec --mt_cpu_mask 0x3f /tests/umt_aff_getcpu 5000000

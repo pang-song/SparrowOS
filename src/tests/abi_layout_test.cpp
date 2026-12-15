@@ -139,6 +139,28 @@ static void test_dirent_layout()
     check_u64(sizeof(sparrow_linux_dirent64), 24, "sizeof(dirent64)");
 }
 
+// ── 0.1 thread_spawn ABI 结构：cpu_mask 追加在末尾（2026-12-15，176 B）──
+static void test_thread_ctx_layout()
+{
+    std::printf("sizeof(sparrow_thread_ctx)      = %zu (cpu_mask 偏移 %zu)\n",
+                sizeof(sparrow_thread_ctx),
+                offsetof(sparrow_thread_ctx, cpu_mask));
+
+    check_u64(sizeof(sparrow_thread_ctx), 176, "sizeof(sparrow_thread_ctx)");
+    check_u64(offsetof(sparrow_thread_ctx, rip),             0,   "offsetof(thread_ctx, rip)");
+    check_u64(offsetof(sparrow_thread_ctx, rsp),             8,   "offsetof(thread_ctx, rsp)");
+    check_u64(offsetof(sparrow_thread_ctx, fs_base),         16,  "offsetof(thread_ctx, fs_base)");
+    check_u64(offsetof(sparrow_thread_ctx, gs_base),         24,  "offsetof(thread_ctx, gs_base)");
+    check_u64(offsetof(sparrow_thread_ctx, clear_child_tid), 32,  "offsetof(thread_ctx, clear_child_tid)");
+    check_u64(offsetof(sparrow_thread_ctx, rax),             40,  "offsetof(thread_ctx, rax)");
+    check_u64(offsetof(sparrow_thread_ctx, r15),             152, "offsetof(thread_ctx, r15)");
+    check_u64(offsetof(sparrow_thread_ctx, flags),           160, "offsetof(thread_ctx, flags)");
+    check_u64(offsetof(sparrow_thread_ctx, reserved),        164, "offsetof(thread_ctx, reserved)");
+    check_u64(offsetof(sparrow_thread_ctx, cpu_mask),        168, "offsetof(thread_ctx, cpu_mask)");
+    check_u64(SPARROW_SPAWN_DETACHED,  0x1u, "SPARROW_SPAWN_DETACHED");
+    check_u64(SPARROW_SPAWN_IMMEDIATE, 0x2u, "SPARROW_SPAWN_IMMEDIATE");
+}
+
 // ── 常量取值（抽查 + 全量关键项）──
 static void test_constants()
 {
@@ -329,6 +351,7 @@ int main()
     test_stat_layout();
     test_statfs_layout();
     test_dirent_layout();
+    test_thread_ctx_layout();
     test_constants();
     test_syscall_encoding();
 

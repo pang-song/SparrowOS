@@ -32,6 +32,7 @@
 #include "Scheduler/process.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/kthread_abi.h"
+#include "Scheduler/per_processor_scheduler.h"       // scheduler_valid_cpu_mask
 
 #include "memory/FreePagesAllocator.h"
 
@@ -45,6 +46,7 @@
 
 #include "user/process_create.h"                     // creat_user_process
 #include "user/user_obs.h"                           // 观测账本打印
+#include "user/cpu_mask.h"                           // 掩码校验/落点选择
 
 #include "vfs/kshell_view.h"                         // vfs_kshell_view_acquire
 #include "vfs/view.h"                                // vfs_view_t / vfs_view_put
@@ -355,11 +357,21 @@ void print_threads(exec_log_slice& out, process* p)
  * 创建走 creat_user_process（原子、发布到本核 ready_queue）；本函数只负责
  * kshell 会话需要的人读证据与物理回收。
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out)
+KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out,
+                      uint64_t mt_cpu_mask)
 {
     if (path == nullptr || path[0] != '/') {
         out.print(klog::level::ERROR, "[uexec] path must be absolute (/...)\n");
         return uexec_fail(UEXEC_EINVAL, uexec_ev::LOOKUP);
+    }
+
+    const uint64_t valid_cpu_mask = scheduler_valid_cpu_mask();
+    if (!usys_aff::mask_valid(mt_cpu_mask, valid_cpu_mask)) {
+        out.print(klog::level::ERROR,
+                  "[uexec] mt_cpu_mask=0x%llx out of valid=0x%llx\n",
+                  static_cast<unsigned long long>(mt_cpu_mask),
+                  static_cast<unsigned long long>(valid_cpu_mask));
+        return uexec_fail(UEXEC_EINVAL, uexec_ev::LAUNCH);
     }
 
     const uint64_t fpa_pages_before = FreePagesAllocator::get_free_bytes() >> 12;
@@ -378,8 +390,10 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
 
     user_process_creating_package pkg{};
     pkg.path       = path;
-    pkg.launch_pid = fast_get_processor_id();
-    pkg.affinity   = 0;
+    /* mask==0 保持当前核；非 0 当前核在掩码内用当前核，否则最低置位核。 */
+    pkg.launch_pid = usys_aff::pick_uexec_cpu(
+        mt_cpu_mask, fast_get_processor_id(), valid_cpu_mask);
+    pkg.affinity   = mt_cpu_mask;
     pkg.name       = nullptr;
     pkg.view       = view;   /* 借入：创建成功时进程自取一份，失败不消费 */
 
@@ -415,9 +429,10 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
               static_cast<unsigned long long>(root_inodes));
 
     out.print(klog::level::NOTICE,
-              "[uexec] launched tid=%llu cpu=%u\n",
+              "[uexec] launched tid=%llu cpu=%u affinity=0x%llx\n",
               static_cast<unsigned long long>(tid),
-              static_cast<unsigned>(pkg.launch_pid));
+              static_cast<unsigned>(pkg.launch_pid),
+              static_cast<unsigned long long>(mt_cpu_mask));
 
     /* ── 观察窗口（轮询）→ zombie_observe → reap ──
      * timeout_us 是**上限**而不是固定睡眠：进程提前变 zombie 就立刻收尸。

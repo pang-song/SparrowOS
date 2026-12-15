@@ -89,9 +89,17 @@ struct thread_ctx {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint32_t flags;            // SPAWN_DETACHED / SPAWN_IMMEDIATE（§3.7）
     uint32_t reserved;         // 必须 0
+    uint64_t cpu_mask;         // 创建期 CPU 亲和掩码（偏移 168；0 = 不限制）
 };
 ```
 
+- **`cpu_mask`（2026-12-15 追加，`sizeof == 22 * 8 == 176 B`）**：位 i = 允许
+  CPU i；`0` = 不限制、不继承 leader 掩码；只有 `[0, logical_processor_count)`
+  位有意义，高位为 1 → `-EINVAL`（与 `creat_kthread` / `creat_user_process`
+  同口径）。初次落点：mask==0 保持 CPU0；非 0 时当前核在掩码内用当前核，否则
+  最低置位核（保证 `launch_pid ∈ affinity`）。直接改结构体大小，不做旧 168 B
+  兼容；用户程序重新编译即可（`{}` 初始化自动扩到 176 B）。详见
+  `thread_cpu_mask_getcpu_draft.md` §2。
 - 全部 GPR 可设：支持「原子上下文指派」与协程迁移。
 - **`rflags` 不在结构里**：入口写死 `0x202`（沿用旧拍板，理由见 §3.4）。
 - **不带 `stack_base` / `stack_size`**：用户栈归进程运行时，内核只校验 `rsp` 在 user 区。
@@ -149,8 +157,9 @@ IDT/FRED 差异只在这一处消化，用户态永远只认 `thread_ctx`。
 | `0x1` | `SPAWN_DETACHED` | 与创建者无 join 关系（v1 只记录，join 待 futex） |
 | `0x2` | `SPAWN_IMMEDIATE` | 入队后立刻踢目标核（定向 resched IPI） |
 
-**与落点正交**：线程仍发布到 `launch_pid`（当前恒为 CPU0），本标志只决定
-"放好之后要不要马上叫醒那颗核"。缺省 0 = 只入 ready_queue，等目标核下一个
+**与落点正交**：线程发布到 `launch_pid`（`cpu_mask == 0` 时保持 CPU0；非 0
+时当前核在掩码内用当前核、否则掩码最低置位核；见 §3.2 `cpu_mask`），本标志只
+决定"放好之后要不要马上叫醒那颗核"。缺省 0 = 只入 ready_queue，等目标核下一个
 调度点认领 —— 与 0.1 之前的行为逐字节一致。
 
 为什么需要它：目标核可能正 `sti; hlt` 在 `common_idle`，也可能正跑长任务；

@@ -121,6 +121,7 @@ clean:
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
 	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
+	rm -f cpu_mask_util_test cpu_mask_util_test.o
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
 	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
@@ -272,6 +273,19 @@ run_abi_layout: abi_layout_test
 	./abi_layout_test
 
 .PHONY: run_abi_layout
+
+# ────────────────────────────────────────────────────────────────
+# cpu_mask_util_test — 创建期 CPU 掩码 / uexec 参数语法纯头验收
+#   被测：../include/user/cpu_mask.h、../include/user/uexec_args.h
+#   纯头文件测试，不链任何内核目标代码。
+# ────────────────────────────────────────────────────────────────
+cpu_mask_util_test: cpu_mask_util_test.cpp ../include/user/cpu_mask.h ../include/user/uexec_args.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -o $@ $<
+
+run_cpu_mask_util: cpu_mask_util_test
+	./cpu_mask_util_test
+
+.PHONY: run_cpu_mask_util
 
 # ────────────────────────────────────────────────────────────────
 # vfs_host_test — VFS 对象骨架 + 全局 dcache / inode_hash 宿主验收

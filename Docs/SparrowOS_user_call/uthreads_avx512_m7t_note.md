@@ -18,7 +18,8 @@
 - 每条流：worker 用 `mmap` 拿 256 KiB 用户栈；leader 复用进程初始用户栈
   （独立映射，不与 worker 共享）。A/B/C 工作区各自 `mmap`，128×128 fp64。
 - `sparrow_thread_ctx`：rip=入口 trampoline，rsp=栈顶（16 对齐），fd/gs=0，
-  其余 GPR=0，rdi=逻辑线程号，flags/reserved=0；`int 227` 返回值 >0 才算成功。
+  其余 GPR=0，rdi=逻辑线程号，flags/reserved=0，cpu_mask=0（2026-12-15 追加，
+  结构 176 B）；`int 227` 返回值 >0 才算成功。
 - trampoline 先 `andq $-16,%rsp`，再把 rdi 原样作为第一个实参 `call` 进 C++。
 - 12 秒：`nanosleep(20 ms × 3)` 校准 TSC，之后每秒一段 TSC 1 s 的连续 GEMM
   忙循环；校准失败退化为固定批量 GEMM + `nanosleep(1 s)`。

@@ -43,6 +43,7 @@
 #include "user/user_obs.h"                    // 每任务 syscall 观测账本
 #include "user/user_mem.h"                    // ARCH_GET_* 写用户指针（0.1）
 #include "user/mmap_validate.h"                // mmap 纯参数/文件模式校验（宿主可测）
+#include "user/cpu_mask.h"                     // 创建期 CPU 掩码校验/落点（宿主可测）
 #include "vfs/fd_table.h"                     // 每进程 fd 红黑树（0.2.0.1，M3-1）
 #include "vfs/file.h"                         // vfs_file_get / vfs_file_put
 #include "vfs/private_file.h"                 // 0.2.2：文件 MAP_PRIVATE 绑 private_file_t
@@ -2273,7 +2274,8 @@ int64_t do_write(process* p, x64_standard_context_v2* frame)
  *     不在 syscall 里 walk 页表，首访留给 #PF）；
  *   · 每线程资源：uctx + 独立内核栈；AS/VM/镜像/输出环共享，AS 引用 +1；
  *   · task 离线构造完成后由 task_pool::commit 在池写锁内「取号 + 插入」，
- *     随后挂进 process->threads，最后 set_ready + 入 CPU0 就绪队列；
+ *     随后挂进 process->threads，最后 set_ready + 入目标核就绪队列
+ *     （cpu_mask==0 落 CPU0；非 0 选掩码内当前核或最低置位核）；
  *   · 任一步失败：摘链、减 thread_count、put AS 引用、还内核栈、删 uctx、
  *     从池里摘节点，对外只看到一个 errno。
  *
@@ -2317,6 +2319,16 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         pr_warn("[usys] thread_spawn: bad flags=0x%llx/0x%x reserved=0x%x -> EINVAL\n",
                 (unsigned long long)flags, (unsigned)sc.flags,
                 (unsigned)sc.reserved);
+        return -EINVAL_V;
+    }
+
+    /* CPU 掩码：只有 [0, logical_processor_count) 位有意义（与
+     * creat_kthread / creat_user_process 同口径）；0 = 不限制，合法。 */
+    const uint64_t valid_cpu_mask = scheduler_valid_cpu_mask();
+    if (!usys_aff::mask_valid(sc.cpu_mask, valid_cpu_mask)) {
+        pr_warn("[usys] thread_spawn: cpu_mask=0x%llx out of valid=0x%llx -> EINVAL\n",
+                (unsigned long long)sc.cpu_mask,
+                (unsigned long long)valid_cpu_mask);
         return -EINVAL_V;
     }
 
@@ -2379,6 +2391,9 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     tmp.task_class        = task::task_class_t::user;
     tmp.clear_child_tid   = sc.clear_child_tid;
     tmp.exit_status       = 0;
+    /* [affinity] 创建期写入；必须早于 task_pool::commit / user_task_launch
+     * （发布后调度器只读；launch 会校验 launch_pid ∈ 掩码）。 */
+    tmp.affinity          = sc.cpu_mask;
 
     u->as           = p->as;
     u->proc         = p;
@@ -2429,12 +2444,17 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         return -EINVAL_V;
     }
 
-    /* 启动策略：SPAWN_IMMEDIATE 要求入队后立刻踢目标核（默认 CPU0）。
-     * 落点不变，只影响唤醒时机；见 Scheduler::LAUNCH_PREEMPT。 */
+    /* 启动策略：SPAWN_IMMEDIATE 要求入队后立刻踢目标核。
+     * 与落点正交：只影响唤醒时机；见 Scheduler::LAUNCH_PREEMPT。 */
     const bool kick_immediate =
         (((uint32_t)flags | sc.flags) & SPARROW_SPAWN_IMMEDIATE) != 0;
 
-    KURD_t lk = user_task_launch(t, 0, kick_immediate);   // 默认 CPU0，affinity 0 = 无约束
+    /* 初始落点：mask==0 保持旧行为 CPU0；非 0 时当前核在掩码内用当前核，
+     * 否则用掩码最低置位核（保证 user_task_launch 的 launch_pid ∈ affinity）。 */
+    const uint32_t current_cpu = fast_get_processor_id();
+    const uint32_t launch_pid =
+        usys_aff::pick_thread_launch_cpu(sc.cpu_mask, current_cpu, valid_cpu_mask);
+    KURD_t lk = user_task_launch(t, launch_pid, kick_immediate);
     if (error_kurd(lk)) {
         pr_err("[usys] thread_spawn: launch failed raw=0x%llx -> ENOMEM\n",
                (unsigned long long)kurd_get_raw(lk));
@@ -2461,12 +2481,15 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     }
 
     pr_notice("[usys] thread_spawn tid=%llu pid=%llu rip=0x%llx rsp=0x%llx "
-              "fs=0x%llx gs=0x%llx cctid=0x%llx flags=0x%llx\n",
+              "fs=0x%llx gs=0x%llx cctid=0x%llx flags=0x%llx "
+              "affinity=0x%llx launch_cpu=%u\n",
               (unsigned long long)tid, (unsigned long long)p->pid,
               (unsigned long long)sc.rip, (unsigned long long)sc.rsp,
               (unsigned long long)sc.fs_base, (unsigned long long)sc.gs_base,
               (unsigned long long)sc.clear_child_tid,
-              (unsigned long long)flags);
+              (unsigned long long)flags,
+              (unsigned long long)sc.cpu_mask,
+              (unsigned)launch_pid);
     return (int64_t)tid;
 }
 
