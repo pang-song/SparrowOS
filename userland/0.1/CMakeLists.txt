@@ -57,6 +57,12 @@ target_include_directories(ul_${GEN_TAG}_flags INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${SPARROW_REPO_ROOT}/src/include)
 
+# 测试专用：mmap_mt 系列不使用 FPU/向量寄存器（也不依赖 0.1 懒分配 xsave
+# 区做上下文切换压力），在公共 0.1 flags 之后追加 GPR-only 覆盖 -mavx2。
+add_library(ul_${GEN_TAG}_gpr_flags INTERFACE)
+target_compile_options(ul_${GEN_TAG}_gpr_flags INTERFACE
+    $<$<COMPILE_LANGUAGE:CXX>:-mgeneral-regs-only>)
+
 # ── 公共 runtime：_start / 内存原语 / syscall shim ────────────────
 # 直接引用 0.0 的源文件（不复制、不改动），按 0.1 的 flags 另编一份
 # OBJECT 库：0.1 的 FPU 放开不应反向污染 0.0 的构建产物。
@@ -277,3 +283,7 @@ add_custom_command(TARGET ul_${GEN_TAG}_mmap_mt POST_BUILD
 ul01_app(ummap_mt_trunc_kill apps/ummap_mt_trunc_kill/main.cpp)
 ul01_app(ummap_mt_mprotect_kill apps/ummap_mt_mprotect_kill/main.cpp)
 ul01_app(ummap_mt_munmap_kill apps/ummap_mt_munmap_kill/main.cpp)
+target_link_libraries(ul_${GEN_TAG}_mmap_mt PRIVATE ul_${GEN_TAG}_gpr_flags)
+target_link_libraries(ul_${GEN_TAG}_ummap_mt_trunc_kill PRIVATE ul_${GEN_TAG}_gpr_flags)
+target_link_libraries(ul_${GEN_TAG}_ummap_mt_mprotect_kill PRIVATE ul_${GEN_TAG}_gpr_flags)
+target_link_libraries(ul_${GEN_TAG}_ummap_mt_munmap_kill PRIVATE ul_${GEN_TAG}_gpr_flags)
