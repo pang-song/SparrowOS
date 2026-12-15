@@ -217,8 +217,9 @@ struct private_file_t {
 
 - 节点值初始化 `{}` 即未入链（`ListIntrusiveNode::linked=false`，构造纪律：`new private_file_t{}` 保持不变）；
 - 钩子用 `offsetof(private_file_t, i_src_link)` 回投，沿用项目 intrusive hooks 范式；
-- **注册**：`vfs_private_file_create` 在 `vfs_inode_get(src)`、对象字段填好、publish tree 成功后，持 inode 侧保护锁入链；若任一步失败逆序回滚（摘链/去发布/put/delete）；
-- **注销**：`private_file_release` 在 `delete pf` 之前、`vfs_inode_put(src)` 之前摘链；必须幂等（未入链时 erase 返回 false 不报错）；
+- **链保护锁（已定）**：复用 `inode_t::i_lock`（不新增 `i_private_lock` 字段）。`i_lock` 已保护 `i_size/i_nlink/i_flags/时间` 且既有锁序为 `i_lock > host.lock`；`i_private_files` 的 link/unlink/短快照都在 `i_lock` 内完成，锁内不做 unmap/分配/睡眠；
+- **注册**：`vfs_private_file_create` 在 `vfs_inode_get(src)`、对象字段填好、publish tree 成功后，持 `src->i_lock` 入链；若任一步失败逆序回滚（摘链/去发布/put/delete）；
+- **注销**：`private_file_release` 在 `delete pf` 之前、`vfs_inode_put(src)` 之前持 `src->i_lock` 摘链；必须幂等（未入链时 erase 返回 false 不报错）；
 - **inode 销毁防御**：`vfs_inode_try_destroy` 检查 `i_private_files.empty()`；正常因 `private_file_t` 持有源 inode 引用而必为空，非空视为账目违约（日志/拒绝销毁，不静默漏链）。
 
 ### 3.2 `chunk` 借用状态与字段（已落头文件）
@@ -539,31 +540,73 @@ ummu_fault_default / ummu_ensure_page(write)
 
 本草案新增/涉及的锁关系必须先在 `Docs/LockDiscipline.md` 登记，再写代码：
 
-1. **inode 私有反指链锁**：
-   - 新增 `inode_t::i_private_lock`（`spinlock_cpp_t`，或复用 `i_lock` 并在登记表写明；建议独立 `i_private_lock`，避免 `i_lock` 同时保护时间字段和链遍历）；
-   - 只保护 `i_private_files` 链的 link/unlink 与快照遍历；
-   - 遍历时不能在持锁下做 unmap/分配/睡眠：锁内取快照并对每个 `private_file_t` 取 `ummu_host_get()` 临时引用（`host.lock` 嵌套，锁序 `i_private_lock > host.lock`，与既有 `i_lock > host.lock` 同向），放锁后再逐个处理，处理后 `ummu_host_put`；
+1. **inode 私有反指链锁（复用 `i_lock`，不新增锁字段）**：
+   - `i_lock` 同时保护 `i_private_files` 链的 link/unlink 与短快照；
+   - 遍历时不能在持锁下做 unmap/分配/睡眠：`i_lock` 内取快照并对每个 `private_file_t` 取 `ummu_host_get()` 临时引用（嵌套 `host.lock`，锁序 `i_lock > source_inode.host.lock > private_file.host.lock`；与既有 `i_lock > host.lock` 同向），放锁后再逐个处理，处理后 `ummu_host_put`；
+   - 快照数组有上限时溢出需继续安全遍历（分批 cursor / 重新取快照），不得漏掉某个 `private_file_t`；
    - `private_file_release` 摘链后，其他线程的快照临时引用保证调用 unmap 时对象仍存活。
 
-2. **锁序**：
-   - `vm.lock`（process_vm_table） > `i_lock` / `i_private_lock` > `host.lock`（内容锁） > `AddressSpace::lock`（AS 叶锁，不能与 host.lock 同时持有）。
+2. **锁序（必须登记到 LockDiscipline）**：
+   - `vm.lock`（process_vm_table） > `i_lock`（源 inode） > `source_inode.host.lock` > `private_file.host.lock`；
+   - `AddressSpace::lock` 是叶锁：**禁止与任何 `i_lock` / `host.lock` 同时持有**；现有模式是「先取 host.lock 做快照/记账 → 放锁 → 调 AS → 放 AS → 再取 host.lock 扣账」；
    - 禁止持 `host.lock` 调 `AddressSpace`/FPA/kemalloc/read_kernel；
-   - 不得持 `vm.lock` 调 `ummu_host_unmap_range` / `protect_low_half_range`（沿用现要求：放 vm 锁后再调 AS）。
+   - 不得持 `vm.lock` 调 `ummu_host_unmap_range` / `protect_low_half_range`（沿用现要求：放 vm 锁后再调 AS）；
+   - **禁止**在持 `private_file.host.lock` 时再取 `source_inode.host.lock`（与上序相反）；需要双 host 锁时按 source → private 方向，且复制/清零/FPA 分配等重活都在取锁之前完成；
+   - 现有非借用路径（anon / shared / owned private）不会同时取 source 与 private 两把 host.lock；新代码不得破坏 `i_lock > host.lock` 既有方向。
 
-3. **借用源页并发**：
-   - `BORROWED` alias 建立时给源 chunk `borrow_count++`（alias 自身保持 0）；CoW 复制窗口另取源 chunk 临时 `pin_count`；
-   - 源 chunk 的「不可回收/不可释放」判据为 `borrow_count > 0 || pin_count > 0`；
-   - 源 `truncate` / `punch_hole` / 未来 `evict` 释放源帧前：
-     1. 撤借用 alias PTE + 删 alias（拿 `i_private_lock` snapshot → `private_file` 各自 host.lock/ummu unmap）；
-     2. 释放源 chunk 时若 `borrow_count>0 || pin_count>0`，不能直接 free（记录 / 重试 / 等 unpin；或让 truncate 在无法清借用时失败而不动帧）；
-     3. 顺序固定为「先撤 PTE/断借用 → 再释放源帧」，禁止先 free 后报错。
-   - `private_file_chunk_load_or_found` 的快速路径若命中 BORROWED 而 `pin_count` 并发变化，按 `host.lock` 原子保护；映射前 pin。
+3. **借用建立、CoW、源失效的互斥协议（关键，防 truncate/punch 与新 alias 竞态）**：
 
-4. **TLB**：
+   三个事实：
+   - `borrow_count` 归源 chunk，受 `source_inode.host.lock` 保护；
+   - alias 记录在 `private_file.tree.pages`，受 `private_file.host.lock` 保护；
+   - 借用是否允许取决于源 `i_size`（truncate）与源页是否存在（punch/evict）。
+
+   **a) Alias 建立 / 提前罩（读缺页或 mmap premap）**：
+   ```
+   分配 alias 记录（锁外 new chunk{}）
+   i_lock (source)
+     ├─ 复核 source i_size / file_bytes / EOF（target 页仍有效）
+     ├─ source.host.lock：lookup source chunk 必须 RESIDENT && order==0
+     │    borrow_count++
+     └─ private.host.lock：二次查树无冲突 → insert alias (state=BORROWED)
+   释放 private.host.lock → source.host.lock → i_lock
+   ```
+   - 任一步失败逆序回滚（insert 失败则 source borrow_count--，记录删除）；
+   - `i_lock` 包住「EOF 复核 + source 借用 + alias 入树」，与 truncate 的 `i_lock` 内 `i_size` 更新串行：truncate 更新后新 alias 要么看到新 i_size 拒绝，要么在此之前已完成入树可被失效遍历看到；
+   - 此路径锁内只做查找/计数/树插入，不分配/不复制/不调 AS。
+
+   **b) 源 `truncate` 缩小**：
+   1. 现有 `i_lock` 内更新 `i_size = new_size`（与 alias 建立串行）；
+   2. 现有 `ummu_host_unmap_range(&ino->host, keep_end, ...)` 清直接 MAP_SHARED PTE；
+   3. `vfs_private_invalidate_borrowed_range(ino, keep_end, UINT64_MAX)`：反指链快照（`i_lock` + `ummu_host_get`）→ 逐个 `private_file` 清 BORROWED alias PTE/删 alias/`borrow_count--` → 全部完成后确认目标范围无借用残留；失败则不得进入第 4 步（按现有 D2 口径在释放帧前失败/中止，禁止先 free 后报错）；
+   4. 源 `release_all_ge`：此时目标范围 alias 已断；若仍有 `borrow_count > 0 || pin_count > 0` 的源 chunk（异常/并发），必须等待/重试或放弃本次释放，不得 free；
+   - `i_size` 已生效后新 alias 不可能在截断范围建立（步骤 a 复核）。
+
+   **c) 源 `punch_hole` / page-cache invalidate / 未来 `evict`**：
+   - 这些操作不一定改 `i_size`，新 alias 可能在失效期间建立 → 先在 `source.host.lock` 内**摘链或标记不可借用**目标源 chunk（首版建议先从 inode 页树摘链，记录本身延迟释放）；
+   - 摘链后新 alias lookup 失败 → 回退私有复制/洞路径，不会绑定到即将释放的源页；
+   - 已有 alias 仍持有源 `chunk*` 且 `borrow_count > 0`，源记录不得释放；随后走反指链撤 PTE、删 alias、`borrow_count--`；最后 `borrow_count == 0` 且 `pin_count == 0` 才 free 源 chunk；
+   - 失败时保留已摘链记录/延迟释放队列或回滚，禁止先 free。
+
+   **d) CoW 替换 / alias 退休 / `munmap`**：
+   - CoW 复制在锁外完成（源 chunk 临时 `pin_count++` 保活；`borrow_count` 仍 >0 直至替换提交）；
+   - 提交时按锁序 `source.host.lock > private.host.lock`：复核 alias 身份 → 替换为自有 RESIDENT chunk → `source.borrow_count--`（alias 自身保持 0）；
+   - 纯 munmap/interval unmap 只清 PTE 并扣 `alias.map_count`；alias 记录退休/源失效时再在 `source.host.lock > private.host.lock` 内删记录并 `borrow_count--`；
+   - `private_file_release` 遍历自有/借用记录：BORROWED 记录收集后按 source → private 锁序释放 borrow_count，不 free 源帧；
+   - `BORROWED` 记录的 `pin_count` 仍只记 #PF 在途映射 pin；映射前 pin、失败 resume/put 配对，不拿 borrow_count 代替 pin_count。
+
+4. **`BORROWED` 路径的 `real_address` 审计（实现者必须逐点改）**：
+   - `ummu_faultin_page` 物理基址走 `chunk_phys_base`；
+   - `ummu_interval_unmap_range` / `host_unmap_collect_locked` / `ummu_host_unmap_range` / `ummu_host_unmap_range_filtered` 不能只认 `state==RESIDENT`，`BORROWED` 也要按其别名几何清 PTE、扣 alias.map_count；
+   - `retire_chunk` / `private_file_release` / `ummu_proxy_sweep_holes` 对 `BORROWED` 不调 FPA free，只按协议释放 borrow_count；
+   - `private_file_chunk_load_or_found` 命中 BORROWED 需验证源仍 RESIDENT；
+   - `chunk_phys_base` 返回 0 / 源非 RESIDENT 按坏 chunk 处理（失败 kill/EFAULT，不静默 map paddr 0）。
+
+5. **TLB**：
    - CoW 替换 present PTE 必须失效 TLB（当前 AS 逐页 invlpg / 非当前 AS INVPCID 口径沿用 `AddressSpace::invalidate_low_half_range`）；
    - 源 truncate/punch 撤 PTE 后同样必须 `invalidate_low_half_range`（已有 `ummu_host_unmap_range` 结构）。
 
-5. **构造纪律**：
+6. **构造纪律**：
    - `chunk` / `private_file_t` / `inode_t` 新增字段均靠 `{}` 值初始化与真构造，不得 memset 非平凡对象；
    - `ListIntrusiveNode` 初始 `linked=false`；失败回滚摘链并清状态；
    - 新增字段后检查所有 `static_assert(sizeof(...))` / `offsetof` 布局断言。
@@ -648,8 +691,8 @@ ummu_fault_default / ummu_ensure_page(write)
 |---|---|---|
 | R1 | `chunk` 结构增字段（`borrow_count`）从 24B 变 32B，影响打包布局/所有构造点 | 已同步 `static_assert(sizeof(chunk) == 32)` 与指针宽度断言；全集 `new chunk{}` 值初始化；`-Werror=class-memaccess` 兜底 |
 | R2 | `BORROWED` 仍要参与现有 `ummu_interval_unmap_range` / `ummu_proxy_sweep_holes` / `ummu_host_unmap_range` / release 全路径分支 | 每个 `chunk.state` 分支审计清单；BORROWED 一律不 free 物理帧；host 测试覆盖 |
-| R3 | inode 反指链与 `private_file_release` 并发 | 独立 `i_private_lock` + 快照时 `ummu_host_get` 临时引用；锁序进 LockDiscipline；release 摘链后才 put/delete |
-| R4 | 源 inode `truncate` 释放源帧时 CoW 正在复制源 paddr | borrow/temp pin + `release_all_ge` 对 pinned/borrow_count>0 不提前 free（等待/跳过重试/失败返回，先撤 PTE 后 free） |
+| R3 | inode 反指链与 `private_file_release` 并发 | 复用 `i_lock` 保护链 + 快照时 `ummu_host_get` 临时引用；锁序进 LockDiscipline；release 摘链后才 put/delete |
+| R4 | 源 inode `truncate` / `punch_hole` 释放源帧时，新 alias 建立或 CoW 正在复制源 paddr | 按 §5.3 协议：alias 建立在 `i_lock > source.host.lock > private.host.lock` 内串行并复核 i_size；punch/reclaim 先摘链使源页不可借用；CoW 临时 pin + 源 `borrow_count>0`；释放前必须 `borrow_count==0 && pin_count==0`，先撤 PTE 后 free |
 | R5 | `BORROWED` 的 `real_address` 存源 `chunk*` 后，任何漏分支的 `real_address` 读取会把指针当 paddr/槽编码 | 统一走 `chunk_borrow_source()` / `chunk_phys_base()`；审计 `ummu.cpp`（faultin/unmap/retire/sweep/put）、`private_file.cpp`、`tmpfs/pages.cpp`；测试覆盖 BORROWED 的 munmap/truncate/release/fault |
 | R6 | PTE 替换窗口 TLB / map_count 漏账 | 统一走 `disable_low_half_vm_interval`（记 pte_cleared）→ invalidate → `enable_low_half_vm_interval`（记 pte_new），两侧分别扣/加；失败不丢写、不删旧记录 |
 | R7 | ELF 尾页/partial 页误罩导致泄漏源文件尾字节 | 只有当整页落在 `file_bytes` 内才借用；partial/ELF_TAIL 回退复制；测试覆盖 100B 文件尾零 |
@@ -669,3 +712,23 @@ ummu_fault_default / ummu_ensure_page(write)
   - `Docs/MemoryManagement/content_tree_draft.md`（`chunk` 新状态/借用字段口径）；
   - 若涉及 0.2.3 swap：`Docs/MemoryManagement/swap_design_draft.md`（borrow_count / 失效前置）。
 - 全部切片过编译 + 测试 + 冷却后，再按 `HISTORIAN.md` 评估是否升 `_spec.md`；未冷却前保持本文为 draft。
+
+---
+
+## 11. 开工前审计结论（2026-12-15）
+
+已无必须设计方继续拍板的字段或方向，可进入 S1 施工；剩余均属实现者必须遵守的纪律：
+
+| 项 | 状态 |
+|---|---|
+| `chunk.state` 新增 `BORROWED`、`real_address` 存源 chunk 指针、`borrow_count` 字段 | ✅ 已落 `src/include/ummu/chunk.h`（32B，helper 集中解码） |
+| `alias.map_count` 与源 `map_count` 口径 | ✅ D7：alias 只记 private PTE；源 `map_count` 不继承；源 `borrow_count` 管借用生命周期 |
+| `inode_t -> private_file_t` 反指链 | ✅ D5：`ListIntrusive`，复用 `i_lock` 保护/串行，不新增锁字段 |
+| 源 truncate / punch / reclaim 的宽松政策 | ✅ D4：COW 自有页保留；BORROWED alias 撤 PTE/删记录/`borrow_count--` |
+| 新 alias 与源失效竞态 | ✅ §5.3 协议：alias 建立 `i_lock > source.host.lock > private.host.lock` 串行复核 i_size；punch/reclaim 先摘链使不可借用；源 chunk 释放前必须 `borrow_count==0 && pin_count==0` |
+| 写 fault / present 写 fault / `user_mem write_span` | 实现者按 §3.5 / §4.2–4.3 接 `chunk_cow_break` 与 PTE 替换流程；注意旧 alias map_count 扣减、TLB 失效、竞争复核 |
+| partial 页 / ELF 尾页 | 实现者按 §2.4 仅整页 `page_off+4K <= file_bytes` 借用，其余回退私有复制 |
+| `mprotect` 私有改可写 | 实现者按 §2.5 先 filtered unmap BORROWED，再 protect owned |
+| `BORROWED` 全路径审计 | 实现者按 §5.4 清单逐点改，禁止漏分支把 `real_address` 指针当 paddr/槽编码 |
+
+> 实现者叮嘱：本文件是 draft；S1–S4 每跳均需过编译、跑对应宿主单测与 TCG/SCRIPT 门禁，并在 `LockDiscipline.md` 同步登记 `i_lock > source.host.lock > private.host.lock` 及“禁止持 private_host.lock 再取 source_host.lock”的约束后，才能提交代码。
