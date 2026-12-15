@@ -367,14 +367,21 @@
 
 - initramfs 配置按现有模式同步 `configs/initramfs_config.json`（及忽略的
   `var/initramfs_config.json`），把配置文件一并打包。
-- **轮次/种子/拓扑参数（设计方拍板）**：读取**固定配置文件**，路径 `/tests/mmap_mt.cfg`
-  （源文件 `configs/mmap_mt.cfg`，随 initramfs 打包）；简单 `key=value` 文本，程序启动时经
-  VFS `openat/read` 读入（缺失时用编译期默认并报错/失败明确），解析
-  `rounds` / `seed` / `pages` / `main_cpu_mask` / `worker_cpu_base` 等键；不依赖 argv/auxv。
-  可选后续增强：`uexec` 增加 `--test_cfg <view_path>` 指向另一配置；或走
-  `boot.cfg.blob` 原始配置文件管线（在 `configs/boot.cfg.default` 增 `test.mmap_mt.*` 键，
-  构建期经 `boot_cfg_blob_builder` 编译成 blob，运行时解析后交付测试程序；交付载体在实现前
-  再定，最小路径仍是固定文件）。
+- **轮次/种子/拓扑参数（设计方拍板，复用 boot_cfg_blob 管线）**：
+  - 源配置按 `boot_cfg_blob_builder` 的输入格式编辑：`configs/mmap_mt.cfg`
+    （`key = value # comment`，键名字符集 `A-Za-z0-9._-`、值可打印 ASCII）；
+  - 构建期调用现有 `build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder
+    --in <repo>/configs/mmap_mt.cfg --out <repo>/var/mmap_mt.cfg.blob`
+    （与 `/boot.cfg.blob` 同一 `text_cfg` 解析/排序/canonical/blob 封装算法），
+    产物作为 `/tests/mmap_mt.cfg.blob` 打进 initramfs；
+  - 用户态测试程序经 VFS 读入该 blob 文件后，**直接复用现有解析器**
+    `src/utils/boot_blob_praser.cpp`（`blob_praser::find_by_key/find`，只读、
+    无 libc/STL/堆/异常；与 `boot_cfg_view` 同一份解析代码），不另写第二套配置解析；
+  - 键建议：`test.mmap_mt.rounds`、`test.mmap_mt.seed`、`test.mmap_mt.pages`、
+    `test.mmap_mt.main_cpu_mask`、`test.mmap_mt.worker_cpu_base` 等（数值十进制或
+    由测试按有界切片解析；缺失/损坏按解析失败明确报错/默认值回退，不静默）；不依赖 argv/auxv；
+  - 若后续要在不重打包的情况下换配置，可再扩展 `uexec --test_cfg <view_path>`；
+    本草案最小实现即固定 blob 路径。
 
 ### 4.2 主程序详细时序
 
@@ -428,7 +435,7 @@
 | 项 | 设置 |
 |---|---|
 | 主档（必须，固定 CPU 模型） | `run-script.sh --mode kvm --smp 8 --script /scripts/mmap_mt_smoke.txt --echo UART --review NONE`；固定 `-cpu host,+invtsc`（本机已验证 RDPID/RDTSCP 均暴露；主线程 `--mt_cpu_mask 0x3f`，worker mask=1<<k, k=0..5）。**不把 `-invpcid` 作为门禁档**；无 INVPCID 兜底仅作实现鲁棒性验证，非本测试必跑档。 |
-| 配置 | 固定配置文件 `/tests/mmap_mt.cfg`（见 §4.1）；验收用 `rounds=200`，bring-up 用 `rounds=8` 档（改配置文件重打包）。 |
+| 配置 | 固定 boot_cfg_blob 配置文件 `/tests/mmap_mt.cfg.blob`（源 `configs/mmap_mt.cfg`，见 §4.1）；验收用 `test.mmap_mt.rounds=200`，bring-up 用 `rounds=8` 档（改源配置文件重编译/重打包）。 |
 | 重复策略 | 先 bring-up：8 轮 × 5 次独立 boot；验收：**200 轮 × 20 次独立 boot**（每次 fresh ESP/initramfs 副本；记录每次 serial/qemu.log 与通过率；失败即停并保存现场） |
 | TCG 冒烟 | `--mode tcg --smp 8` 主脚本；验证 host 无关逻辑；若 TCG 无 RDPID/RDTSCP，`user_cpu_id()` 返回 `-1` 应明确失败；主验收仍 8 核 KVM |
 | 回归定位（设计方拍板） | 新建 `run-mmap-mt.sh`，但**测试过于昂贵，不纳入默认回归**（显式手动/定时执行） |
@@ -473,10 +480,11 @@
 | 6 | AS 销毁前清理各核 PCID 槽/TLB | **必须作为前置**（与本测试/同一批实现） |
 | 7 | 第二进程/其它 AS 负对照 | **暂不做、不考虑**；仅用核 6/7 不运行本 AS 做基础负对照 |
 | 8 | 验收规模 / CPU 档 / 回归 | 固定 CPU 模型（KVM `-cpu host,+invtsc`）；200 轮 × 20 独立 boot 验收（bring-up 8 轮×5 boot）；新建 `run-mmap-mt.sh` 但**测试过贵不纳入默认回归**；`-invpcid` 不作门禁档 |
-| 9 | 轮次/种子/配置传递 | 读取**固定配置文件** `/tests/mmap_mt.cfg`（源 `configs/mmap_mt.cfg`，经 initramfs 打包，程序 VFS 读取）；可选扩展 `uexec --test_cfg <path>`；也接受 `boot.cfg.blob` 原始配置编译管线（`test.mmap_mt.*` 键，运行时解析交付），最小路径优先固定配置文件 |
+| 9 | 轮次/种子/配置传递 | **复用 `boot_cfg_blob_builder` 原始输入格式与 blob 输出格式**：源 `configs/mmap_mt.cfg`（`key = value` 文本）→ 构建期经 `boot_cfg_blob_builder` 生成 blob → 打包进 initramfs（`/tests/mmap_mt.cfg.blob`）→ 测试程序 VFS 读入并用现有 `blob_praser` 解析（同一份 `text_cfg`/blob 代码，不另立解析器）；键用 `test.mmap_mt.*` |
 
 > 以上为 2026-12-15 设计方对 v2 草案 §6 全部开放问题的答复；后续实现按此表执行。
-> 未决的仅是第 9 项里“是否要从 `boot.cfg.blob` 覆盖配置”的增强形式，不阻塞最小固定文件方案。
+> 第 9 项按设计方补充：配置文件源文本使用 `boot_cfg_blob_builder` 输入格式，构建产物
+> 用其 blob 输出格式，消费者复用 `blob_praser`；不再另造文本配置解析格式。
 
 ---
 
