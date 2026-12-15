@@ -39,6 +39,7 @@
 #include "fs/tmpfs/tmpfs_inode.h"    /* tmpfs_sb_info_t（nr_pages / max_pages） */
 #include "vfs/vfs.h"                 /* inode_t（tree.pages / i_size / i_sb） */
 #include "ummu/chunk.h"              /* chunk / UMMU_CHUNK_RESIDENT / SWAPPED */
+#include "ummu/ummu.h"               /* ummu_host_unmap_range（D2/R-06） */
 #include "abi/usercall_abi.h"        /* EINVAL_V / EISDIR_V / ENOSPC_V / ENOMEM_V / EFBIG_V */
 #include "util/lock.h"               /* spinlock_interrupt_about_guard */
 
@@ -410,14 +411,26 @@ uint64_t page_ceil(uint64_t off)
     return t & ~kPageMask;
 }
 
+/* D2/R-06：释放前先按 rmap 反查清映射 PTE / 失效 TLB / 扣 map_count。
+ * 失败时不得先 free 后报错（R-09）；返回负 errno（当前映射 -EIO）。 */
+int unmap_host_pages(inode_t* ino, uint64_t start_off, uint64_t end_off)
+{
+    ummu_unmap_result ur{};
+    KURD_t k = ummu_host_unmap_range(&ino->host, start_off, end_off, &ur);
+    if (error_kurd(k)) return -static_cast<int>(EIO_V);
+    return 0;
+}
+
 /* PUNCH_HOLE|KEEP_SIZE：释放区间内的整页，零化首尾页的 [off, end) 子区间；
- * i_size 不变（由调用方保证）。 */
-void punch_hole(inode_t* ino, uint64_t off, uint64_t end)
+ * i_size 不变（由调用方保证）。释放整页前先清映射 PTE/TLB（D2/D3）。 */
+int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
 {
     const uint64_t first_full   = page_ceil(off);
     const uint64_t last_full_end = end & ~kPageMask;
 
     if (first_full < last_full_end) {
+        const int urc = unmap_host_pages(ino, first_full, last_full_end);
+        if (urc != 0) return urc;
         release_range(ino, first_full, last_full_end);
         zero_range(ino, off, first_full);
         zero_range(ino, last_full_end, end);
@@ -425,6 +438,7 @@ void punch_hole(inode_t* ino, uint64_t off, uint64_t end)
         /* 区间内没有完整页（可能跨一个页边界）：整段就地零化。 */
         zero_range(ino, off, end);
     }
+    return 0;
 }
 
 } // namespace
@@ -700,6 +714,12 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
             ino->i_size = new_size;
         }
 
+        /* D2 严格顺序：i_size 已改 → 沿 rmap 反查 binding 清 PTE + 失效 TLB
+         * 扣 map_count → 最后才 release_all_ge 归还帧。清表失败时不释放帧
+         * （R-09：不得先 free 后报错），i_size 已生效，越界页由 #PF 拒绝。 */
+        const int urc = unmap_host_pages(ino, keep_end, UINT64_MAX);
+        if (urc != 0) return urc;
+
         release_all_ge(ino, keep_end);
 
         /* 页内零化 [new_size, page_end)：否则 truncate 再增长会暴露旧数据。 */
@@ -755,7 +775,8 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
         if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) {
             return -EOPNOTSUPP_V;   /* PUNCH 必须带 KEEP_SIZE */
         }
-        punch_hole(ino, off, off + len);
+        const int prc = punch_hole(ino, off, off + len);
+        if (prc != 0) return prc;
         stamp_mtime_ctime(ino);
         return 0;
     }

@@ -63,19 +63,6 @@ namespace {
 
 constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
 constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
-/* proxy.tree.pages 的批量拷出大小：持 proxy.lock 只拷 POD，映射/页表写放到锁外。
- * 32 条 × sizeof(chunk)=24B = 768B 栈上缓冲，无堆分配。 */
-constexpr uint32_t CHUNK_BATCH    = 32;
-
-/* ── 用户页 TLB 失效（v0.0.0 单核 / 当前 CR3 就是本进程 AS）──
- * AddressSpace::disable_low_half_vm_interval 的 4KB 清理路径只改 PTE、不做
- * invlpg；draft §3.3 要求「撤 PTE + invlpg」。这里补上：不刷的话，munmap
- * 后同一 VA 若被下一次 mmap 复用，用户可能命中旧翻译（读到上一轮的页）。
- * 非 global 用户页，单核同步 invlpg 足够。 */
-inline void user_tlb_invlpg(vaddr_t va)
-{
-    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
-}
 
 /* PROT_* → pgaccess：用户页（is_kernel=0）、非 global、WB。
  * 注意 pgaccess 是位域结构体，逐字段赋值，不做 memset（宪法 §3.4）。 */
@@ -89,30 +76,6 @@ pgaccess prot_to_pgaccess(uint64_t prot)
     a.is_global      = 0;
     a.cache_strategy = WB;
     return a;
-}
-
-/* 从 proxy.tree.pages 拷出 [start_idx, start_idx+max_count) 的 chunk（按 in_window_off
- * 升序；anon proxy 的 off = i*4K）。持 proxy.lock 只做 POD 拷贝，锁外再映射。
- *
- * 为什么可以释放锁后继续用拷贝：v0.0.0 的 proxy 刚在本次 syscall 里创建，
- * 只有本执行流持有它；pages 不会在两次批量之间变化。即使将来多线程，批量
- * 之间「索引可能错位」也只会导致本次 mmap 失败回滚，不会踩野指针。 */
-uint32_t proxy_read_chunks(content_host_t* host, uint64_t start_idx,
-                           uint32_t max_count, chunk* out)
-{
-    if (host == nullptr || max_count == 0) return 0;
-
-    uint32_t n = 0;
-    uint64_t idx = 0;
-    spinlock_interrupt_about_guard g(host->lock);
-    /* H-5：任意页背衬宿主（pure_mem_t / private_file_t / inode_t）均遵守
-     * 「tree 紧跟 content_host_t」内联布局，经通用 helper 取树遍历。 */
-    content_host_tree(host)->pages.for_each([&](const chunk& c) {
-        if (idx++ < start_idx) return true;
-        out[n++] = c;
-        return n < max_count;
-    });
-    return n;
 }
 
 /* H-5：按 canonical klass 判断文件背衬宿主（Inode / private_file_t）。
@@ -140,87 +103,20 @@ pgaccess user_rw_pgaccess()
 
 /* 撤掉 interval 内落在 [from, to) 的逐页 PTE（部分 munmap / brk 收缩用）。
  *
- * anon proxy 改为懒分配后，未触碰的页没有 chunk、也没建 PTE，按 resident chunk
- * 遍历即覆盖全部已建立映射。
- *
- * 关键点：binding 可能有非零 host_off（split 把子窗口切出来，见草案 §4.3），
- * 所以 VA 不能直接拿 binding.vbase + chunk.in_window_off() 算，必须先把窗口偏移
- * 减去 host_off，再叠到 binding 的虚拟基址上。
- *
- * 失败只告警、继续：不能因为一页清表失败而把整个 interval 的元数据留在半拆
- * 状态（teardown 仍会释放物理页与 interval）。 */
+ * 统一走 ummu_interval_unmap_range：按 binding/chunk 几何清所有 klass 的
+ * PTE，读 AddressSpace 实际清除计数扣 chunk.map_count，并失效 TLB；
+ * 本函数不再在 syscall 层重复拼几何。失败只告警、继续（teardown 仍会
+ * 释放物理页与 interval）。 */
 void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
                          uint64_t from, uint64_t to)
 {
     if (as == nullptr || iv == nullptr) return;
 
-    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-        content_host_t* host = it->host;
-        if (host == nullptr) continue;
-        /* H-5：按 klass 分派（不再回投读 flags）；非 ANON 文件背衬不走本路径
-         * （mprotect / munmap 已先整笔拒绝 file-backed）。 */
-        if (host->klass != CONTENT_ANON) continue;
-
-        uint64_t done_idx = 0;
-        for (;;) {
-            chunk batch[CHUNK_BATCH];
-            const uint32_t n = proxy_read_chunks(host, done_idx, CHUNK_BATCH, batch);
-            if (n == 0) break;
-
-            for (uint32_t i = 0; i < n; ++i) {
-                if (batch[i].state != UMMU_CHUNK_RESIDENT ||
-                    batch[i].real_address == 0) {
-                    continue;
-                }
-                /* chunk 覆盖 [off, off + 2^order 页)。按页粒度与 binding 求交
-                 * （binding.bytes 可能是页内尾巴），再与 [from,to) 求交；
-                 * 物理侧从 real_address 同偏移起算。 */
-                const uint64_t cbytes = 4096ull << batch[i].order;
-                const uint64_t cbase  = batch[i].in_window_off();
-                const uint64_t b_hi   = (it->host_off + it->bytes + 0xFFFull) & ~0xFFFull;
-                uint64_t lo = (cbase > it->host_off) ? cbase : it->host_off;
-                uint64_t hi = (cbase + cbytes) < b_hi ? (cbase + cbytes) : b_hi;
-                if (hi <= lo) continue;
-
-                vaddr_t vlo = static_cast<vaddr_t>(it->vbase + (lo - it->host_off));
-                vaddr_t vhi = static_cast<vaddr_t>(it->vbase + (hi - it->host_off));
-                if (vlo < from) {
-                    lo += (from - vlo);
-                    vlo = from;
-                }
-                if (vhi > to) vhi = to;
-                if (vhi <= vlo) continue;
-
-                uint64_t ppn    = (batch[i].real_address + (lo - cbase)) >> 12;
-                uint64_t npages = (vhi - vlo) >> 12;
-                /* 按 PD 边界分段清（pte_4kb 单次最多 512 项、不得跨 2 MiB PD）。 */
-                while (npages > 0) {
-                    uint64_t seg = npages;
-                    const uint64_t pd_left = 512 - ((vlo >> 12) & 511);
-                    if (seg > pd_left) seg = pd_left;
-
-                    vm_interval mi{};
-                    mi.vpn    = vlo >> 12;
-                    mi.ppn    = ppn;
-                    mi.npages = seg;
-                    mi.access = iv->prot;
-
-                    KURD_t k = as->disable_low_half_vm_interval(mi);
-                    if (error_kurd(k)) {
-                        pr_warn("[usys] unmap: disable PTE failed va=%llx ppn=%llx\n",
-                                (unsigned long long)vlo,
-                                (unsigned long long)ppn);
-                    }
-                    for (uint64_t p = 0; p < seg; ++p) {
-                        user_tlb_invlpg(vlo + p * 4096ull);
-                    }
-                    vlo    += seg << 12;
-                    ppn    += seg;
-                    npages -= seg;
-                }
-            }
-            done_idx += n;
-        }
+    ummu_unmap_result res{};
+    KURD_t k = ummu_interval_unmap_range(as, iv, from, to, &res);
+    if (error_kurd(k)) {
+        pr_warn("[usys] unmap: disable PTE failed cleared=%llu\n",
+                static_cast<unsigned long long>(res.pte_cleared));
     }
 }
 

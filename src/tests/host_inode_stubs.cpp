@@ -1,19 +1,24 @@
-// host_inode_stubs.cpp — 宿主单测共用最小桩（H-2 inode host 接线）
+// host_inode_stubs.cpp — 宿主单测共用最小桩（H-2 inode host 接线 + 0.2.2 失效基础）
 //
-// 被测 VFS TU（object.cpp / inode_host.cpp / inode_read.cpp）在 kernel 侧链接
-// 真实 UMMU 注册表、FPA 与 PHYACC；宿主单测不链这些重量级模块，这里提供：
+// 被测 VFS TU（object.cpp / inode_host.cpp / inode_read.cpp）与 ummu.cpp 在
+// kernel 侧链接真实 UMMU 注册表、FPA、PHYACC 与 AddressSpace；宿主单测不链
+// 这些重量级模块，这里提供：
 //   · main_window_vbase（PHYACC_VA 的基址；桩分配器返回 malloc 指针值当
 //     paddr，main_window_vbase=0 时 PHYACC_VA(pa) == pa）；
 //   · FreePagesAllocator::alloc/free（malloc 背衬，供 chunk_load 路径兜底）；
-//   · ummu_content_tree_publish/unpublish（no-op / 记录不参与断言）；
-//   · ummu_fetch_page_success/error（与 ummu.cpp 同码，供错误路径检查）。
-// 不含任何内核状态依赖，两个宿主测试（vfs_host_test / tmpfs_host_test）共用。
+//   · error_kurd / read_gs_u64（ummu.cpp 宿主编译需要的两个符号）；
+//   · 假 AddressSpace 叶方法（enable / disable / invalidate_low_half_range）：
+//     用一个内存 map 模拟 PTE 表，按页统计 pte_new / pte_cleared 并记录调用
+//     计数/hook，供 tmpfs/vfs host test 验证 R-05/R-06/R-07 记账与顺序；
+//   · 不含任何内核状态依赖，两个宿主测试（vfs_host_test / tmpfs_host_test）共用。
 
 #include <cstdlib>
 #include <cstdint>
+#include <unordered_map>
 
 #include "memory/FreePagesAllocator.h"
 #include "memory/main_phyaddr_access_window.h"
+#include "memory/AddresSpace.h"
 #include "ummu/ummu.h"
 #include "abi/os_error_definitions.h"
 
@@ -47,25 +52,111 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
                   level_code::INFO, err_domain::CORE_MODULE);
 }
 
-bool ummu_content_tree_publish(content_tree* t)
+bool error_kurd(KURD_t kurd)
 {
-    (void)t;
-    return true;
+    return kurd.result >= result_code::FAIL;
 }
 
-void ummu_content_tree_unpublish(content_tree* t)
+extern "C" uint64_t read_gs_u64(uint64_t index)
 {
-    (void)t;
+    (void)index;
+    return 0;
 }
 
-KURD_t ummu_fetch_page_success()
+/* ── 假 AddressSpace：PTE 存在性/ppn 映射 + 调用计数/hook ── */
+namespace {
+
+std::unordered_map<uint64_t, uint64_t> g_fake_ptes;   /* vpn -> ppn */
+char g_fake_as_sentinel_storage;
+
+KURD_t fake_as_success()
 {
-    return KURD_t(result_code::SUCCESS, 0, module_code::VMM, 34, 7,
+    return KURD_t(result_code::SUCCESS, 0, module_code::VMM, 0,
+                  MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS::EVENT_CODE_ENABLE_VMENTRY,
                   level_code::INFO, err_domain::CORE_MODULE);
 }
 
-KURD_t ummu_fetch_page_error(uint16_t reason)
+KURD_t fake_as_fail()
 {
-    return KURD_t(result_code::FAIL, reason, module_code::VMM, 34, 7,
+    return KURD_t(result_code::FAIL, 0, module_code::VMM, 0,
+                  MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS::EVENT_CODE_DISABLE_VMENTRY,
                   level_code::ERROR, err_domain::CORE_MODULE);
+}
+
+} // namespace
+
+uint64_t g_host_fake_as_disable_calls = 0;
+uint64_t g_host_fake_as_invalidate_calls = 0;
+uint64_t g_host_fake_as_invalidate_pages = 0;
+uint64_t g_host_fake_as_enable_pages = 0;
+void (*g_host_fake_as_disable_hook)(uint64_t vpn, uint64_t npages) = nullptr;
+
+AddressSpace* host_fake_as_ptr()
+{
+    return reinterpret_cast<AddressSpace*>(&g_fake_as_sentinel_storage);
+}
+
+void host_fake_as_reset()
+{
+    g_fake_ptes.clear();
+    g_host_fake_as_disable_calls = 0;
+    g_host_fake_as_invalidate_calls = 0;
+    g_host_fake_as_invalidate_pages = 0;
+    g_host_fake_as_enable_pages = 0;
+    g_host_fake_as_disable_hook = nullptr;
+}
+
+uint64_t host_fake_as_pte_count()
+{
+    return static_cast<uint64_t>(g_fake_ptes.size());
+}
+
+KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
+                                                 vm_map_stats_t* stats)
+{
+    if (stats != nullptr) *stats = vm_map_stats_t{};
+    KURD_t ok = fake_as_success();
+    for (uint64_t i = 0; i < interval.npages; ++i) {
+        const uint64_t vpn = interval.vpn + i;
+        const uint64_t ppn = interval.ppn + i;
+        auto it = g_fake_ptes.find(vpn);
+        if (it == g_fake_ptes.end()) {
+            g_fake_ptes.emplace(vpn, ppn);
+            if (stats != nullptr) ++stats->pte_new;
+            ++g_host_fake_as_enable_pages;
+        } else if (it->second != ppn) {
+            it->second = ppn;
+            if (stats != nullptr) ++stats->pte_new;
+            ++g_host_fake_as_enable_pages;
+        }
+    }
+    return ok;
+}
+
+KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval,
+                                                  vm_unmap_stats_t* stats)
+{
+    if (stats != nullptr) *stats = vm_unmap_stats_t{};
+    ++g_host_fake_as_disable_calls;
+    if (g_host_fake_as_disable_hook != nullptr) {
+        g_host_fake_as_disable_hook(interval.vpn, interval.npages);
+    }
+    for (uint64_t i = 0; i < interval.npages; ++i) {
+        const uint64_t vpn = interval.vpn + i;
+        const uint64_t ppn = interval.ppn + i;
+        auto it = g_fake_ptes.find(vpn);
+        if (it == g_fake_ptes.end()) continue;   /* 未映射：跳过 */
+        if (it->second != ppn) return fake_as_fail();   /* 一致性违例 */
+        g_fake_ptes.erase(it);
+        if (stats != nullptr) ++stats->pte_cleared;
+    }
+    return fake_as_success();
+}
+
+KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
+{
+    (void)vpn;
+    ++g_host_fake_as_invalidate_calls;
+    g_host_fake_as_invalidate_pages += npages;
+    return fake_as_success();
 }

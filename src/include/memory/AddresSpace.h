@@ -202,6 +202,16 @@ struct vm_map_stats_t {
     uint64_t pte_new = 0;   /* 新覆盖的 4 KiB 页数（大页按覆盖页数折算） */
 };
 
+/* ── disable 侧实际清除统计（可选出参；nullptr = 不统计）──
+ *
+ * 口径：**实际从页表里清掉的 present 4K PTE 数**（本就为空的槽不算；
+ * 4 KiB PTE 计 1；2 MiB PDE 计 512；1 GiB PDPTE 计 512*512）。供
+ * chunk.map_count 对称扣减（R-05）使用；中途一致性失败时已清部分仍保留
+ * 在计数里。 */
+struct vm_unmap_stats_t {
+    uint64_t pte_cleared = 0;   /* 实际清除的 4 KiB PTE 数（大页按覆盖页数折算） */
+};
+
 class AddressSpace//到时候进程管理器可以用这个类创建，但是内核空间还是受内核空间管理器管理
 {   
     private:
@@ -229,7 +239,13 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     AddressSpace();
     KURD_t enable_low_half_vm_interval(vm_interval interval,
                                        vm_map_stats_t* stats = nullptr);
-    KURD_t disable_low_half_vm_interval(vm_interval interval);
+    KURD_t disable_low_half_vm_interval(vm_interval interval,
+                                        vm_unmap_stats_t* stats = nullptr);
+
+    /* 失效 [vpn, vpn+npages) 的 TLB：当前 CR3 是该 AS 时逐页 invlpg；否则
+     * 复用 protect_low_half_range 的 INVPCID type 3 all-context 口径。
+     * 只做 TLB 失效，不改页表、不动占用账目。 */
+    KURD_t invalidate_low_half_range(uint64_t vpn, uint64_t npages);
 
     /* 按范围改写「已存在」的 4KB PTE 的 access / cache 位，保留 ppn。
      * 不分配页、不动上级页表、不改 VMA；未映射（或大页）页跳过/报错见实现。

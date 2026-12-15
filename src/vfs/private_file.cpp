@@ -93,6 +93,21 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
 
     private_file_t* pf = host_as_private_file(h);
 
+    /* R-02：用户文件映射模式下，整页落在文件有效范围之外
+     * （page_off >= align_up(file_bytes)）必须缺页失败，不得静默给零页。
+     * 最后部分页内 [file_bytes, page_end) 的零填充仍合法；ELF_TAIL 模式
+     * 保留既有 BSS/尾零整页零页语义。 */
+    if (pf->mode == PRIVATE_FILE_USER_MAP) {
+        const uint64_t file_pages_end =
+            (pf->file_bytes > UINT64_MAX - kPageMask)
+                ? UINT64_MAX
+                : ((pf->file_bytes + kPageMask) & ~kPageMask);
+        if (off >= file_pages_end) {
+            *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+            return nullptr;
+        }
+    }
+
     /* 1) host.lock 内查树快路径。 */
     chunk* hit_chunk = nullptr;
     bool saw_nonresident = false;
@@ -281,6 +296,7 @@ const content_host_ops g_private_file_host_ops = {
     .chunk_load_or_found = private_file_chunk_load_or_found,
     .release             = private_file_release,
     .range_ok            = private_file_range_ok,
+    .range_page_ok       = nullptr,   /* D1/R-01：private_file 仍走 window_size */
 };
 } // namespace
 
@@ -292,7 +308,8 @@ const content_host_ops* vfs_private_file_host_ops()
 /* ── 创建工厂 ── */
 content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
                                         uint64_t file_bytes,
-                                        uint64_t window_bytes, KURD_t& kurd)
+                                        uint64_t window_bytes,
+                                        private_file_mode_t mode, KURD_t& kurd)
 {
     auto fail = [&kurd](uint16_t reason) -> content_host_t* {
         /* TODO(0.2 收尾: KURD 统一编排清算)：当前复用测试期 UMMU FETCH_PAGE
@@ -302,6 +319,9 @@ content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
     };
 
     if (src == nullptr) return fail(UMMU_FETCH_INVALID_PARAM);
+    if (mode != PRIVATE_FILE_ELF_TAIL && mode != PRIVATE_FILE_USER_MAP) {
+        return fail(UMMU_FETCH_INVALID_PARAM);
+    }
     if (window_bytes == 0 || (window_bytes & kPageMask) != 0) {
         return fail(UMMU_FETCH_INVALID_PARAM);
     }
@@ -336,6 +356,7 @@ content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
     pf->source_inode     = src;
     pf->source_off       = source_off;
     pf->file_bytes       = file_bytes;
+    pf->mode             = mode;
 
     if (!ummu_content_tree_publish(&pf->tree)) {
         /* 发布失败：树未入存活链，成对回滚对象与源引用。 */

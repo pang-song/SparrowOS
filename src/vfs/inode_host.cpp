@@ -73,6 +73,17 @@ bool inode_host_range_ok(content_host_t* h, uint64_t off, uint64_t len)
     return off <= size && len <= size - off;
 }
 
+/* ── D1 / R-01：页粒度窗口校验（ummu_bind 的 range_ok 失败后回退）──
+ * 只校验页对齐与 off+len 无溢出，**不按 i_size 截断**（D7：允许映射最后
+ * 部分页/超过文件最后页；越 EOF 页由 chunk_load_or_found 在缺页时拒绝）。 */
+bool inode_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
+{
+    if (h == nullptr) return false;
+    if ((off & kPageMask) != 0) return false;
+    if (len > UINT64_MAX - off) return false;
+    return true;
+}
+
 /* ── Inode 页缓存 chunk_load_or_found（§5.4 / §5.6.1）──
  *
  * 成功返回已 pin 的 RESIDENT chunk，*out_kurd = FETCH_PAGE success；
@@ -256,6 +267,7 @@ const content_host_ops g_inode_host_ops = {
     .chunk_load_or_found = inode_host_chunk_load_or_found,
     .release             = inode_host_release,
     .range_ok            = inode_host_range_ok,
+    .range_page_ok       = inode_host_range_page_ok,
 };
 } // namespace
 

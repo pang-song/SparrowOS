@@ -75,8 +75,8 @@ enum content_class_t : uint8_t {
 /* ── content host（H1-b：从 proxy 里抽出的背衬/共享/反查层）──
  *
  * ops 是函数指针表（非虚函数，禁 RTTI）。当前必填 chunk_load_or_found /
- * release / range_ok 三个成员；evict / sync / truncate 等换出/回写能力
- * 未落地，不保留空桩（有真实实现时再追加）。
+ * release / range_ok 三个成员，末尾可选 range_page_ok（D1/R-01）；evict /
+ * sync / truncate 等换出/回写能力未落地，不保留空桩（有真实实现时再追加）。
  *
  * chunk_load_or_found 语义（2026-12-13 起）：**get-or-fill + pin**。
  *   · 成功：返回页索引里的 chunk 记录，并已对 chunk->pin_count +1；
@@ -108,6 +108,14 @@ struct content_host_ops {
      * 使用固定 window_size；inode_t 忽略 window_size 按 i_size 快照校验
      * （H-2 实现）。ummu_bind 的 I3 优先走本回调。 */
     bool (*range_ok)(content_host_t* h, uint64_t off, uint64_t len);
+
+    /* 可选页粒度窗口校验（D1 / R-01，放在结构体末尾保持旧初始化兼容）：
+     * ummu_bind 先走 range_ok，失败后再尝试本回调（存在时）。
+     * 仅 inode host 提供：只校验 off 页对齐与 off+len 无溢出，**不按 i_size
+     * 截断窗口**（D7：允许映射最后部分页/超过文件最后页；越 EOF 页由
+     * chunk_load_or_found 在缺页时拒绝）。private_file_t 不提供（仍走自身
+     * window_size 的 range_ok）。 */
+    bool (*range_page_ok)(content_host_t* h, uint64_t off, uint64_t len);
 };
 
 struct content_host_t {

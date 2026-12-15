@@ -164,6 +164,38 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd);
  * enable 可能已经写入了部分页表，pte_new 就是那部分实际新增。 */
 void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new);
 
+/* ── R-05 撤 PTE 记账 / R-06 宿主范围失效（0.2.2 第一阶段）──
+ *
+ * 所有撤 PTE 出口统一读 AddressSpace 的 vm_unmap_stats_t::pte_cleared
+ * （实际清掉的 4K PTE 数），再在 host.lock 下经 chunk_map_count_sub 扣减；
+ * 不持 host.lock 调 AddressSpace（锁序见 Docs/LockDiscipline.md）。
+ *
+ * ummu_interval_unmap_range：按 interval 的 binding 几何 + 宿主树 chunk
+ * 几何清 [va_from, va_to) 内所有 klass 的 PTE，扣 map_count 并失效 TLB。
+ * 调用方不得持 host.lock / vm.lock；interval 与 binding 在调用期间保持
+ * 稳定（munmap 在放掉 vm.lock 后调用 / teardown 已 pop / 宿主单测单线程）。
+ *
+ * ummu_host_unmap_range：沿 host.rmap 反向收集 binding 快照（host.lock 内
+ * 只拷贝几何 / AS 指针 / prot，不调 AS、不分配），释放 host.lock 后按页对齐
+ * 求交 host 偏移区间 [host_off_start, host_off_end)（end == UINT64_MAX 表示
+ * 无上界），逐 binding/chunk 交集清 PTE + 失效 TLB，再回 host.lock 扣
+ * 实际清除页数对应的 chunk.map_count。调用方须持 VFS i_rwsem（truncate /
+ * punch 写独占）并保证 host 存活；0.2.2 单用户线程模型下不处理并发 munmap
+ * 删除 binding 的极端竞争（快照只复制值，不保留 binding_t*）。清 PTE 后
+ * chunk 仍在树中，由调用方在失效成功后决定 release 帧。 */
+struct ummu_unmap_result {
+    uint64_t pte_cleared = 0;   /* 实际清除的 4K PTE 总数（大页按页折算） */
+};
+
+KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
+                                 uint64_t va_from, uint64_t va_to,
+                                 ummu_unmap_result* res = nullptr);
+
+KURD_t ummu_host_unmap_range(content_host_t* host,
+                             uint64_t host_off_start,
+                             uint64_t host_off_end,
+                             ummu_unmap_result* res = nullptr);
+
 /* ── #PF 的主提交入口：把已 pin 的 chunk 映射进 AddressSpace ──
  *
  * 一次调用完成「写页表 → 实际新增页数记账 → 解除 pin」，调用方不再自己拼
@@ -198,8 +230,9 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
                       ummu_chunk_map_result* res = nullptr);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
- * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验
- * （缺省回退 host->window_size；inode host 忽略 window_size 按 i_size）。
+ * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
+ * 失败后再尝试可选的 range_page_ok（D1/R-01：inode host 的页粒度窗口
+ * 校验，不按 i_size 截断；缺省回退 host->window_size）。
  * 调用方持 process_vm_table 写锁。成功时对 host->refcount 增一个「绑定引用」。 */
 KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
                  uint64_t vbase, uint64_t bytes, uint64_t host_off,

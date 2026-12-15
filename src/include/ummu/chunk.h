@@ -38,6 +38,24 @@ struct chunk {
 
 static_assert(sizeof(chunk) == 24, "chunk packed layout changed");
 
+/* map_count 对称记账辅助（R-05）：
+ *   add：ummu_chunk_put 在 PTE 新写成功后按实际新增 4K 页数累加；
+ *   sub：所有撤 PTE 出口（munmap / teardown / truncate / punch / rmap 失效）
+ *        按 AddressSpace 统计的实际清除 PTE 数扣减；下溢防御性夹到 0。
+ * 调用方持 content_host_t::lock（与 ummu_chunk_put 同锁）。 */
+inline void chunk_map_count_add(chunk* c, uint64_t pte_new) noexcept
+{
+    if (c == nullptr || pte_new == 0) return;
+    c->map_count = static_cast<uint32_t>(c->map_count + pte_new);
+}
+
+inline void chunk_map_count_sub(chunk* c, uint64_t pte_cleared) noexcept
+{
+    if (c == nullptr || pte_cleared == 0) return;
+    const uint64_t cur = c->map_count;
+    c->map_count = static_cast<uint32_t>(pte_cleared >= cur ? 0 : cur - pte_cleared);
+}
+
 inline int chunk_cmp(const chunk& a, const chunk& b)
 {
     if (a.in_window_off() < b.in_window_off()) return -1;

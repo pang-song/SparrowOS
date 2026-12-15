@@ -123,7 +123,7 @@ clean:
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
 	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
-	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o
+	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -288,15 +288,19 @@ VFS_OBJS = vfs_host_test.o host_inode_stubs.o \
            ../vfs/private_file.o \
            ../vfs/dcache.o ../vfs/inode_hash.o \
            ../vfs/view.o ../vfs/mount.o ../vfs/namei.o ../vfs/fd_table.o \
-           ../vfs/namespace.o ../vfs/readdir.o ../utils/lock.o
+           ../vfs/namespace.o ../vfs/readdir.o ../ummu/ummu.o ../utils/lock.o
 
 # 头文件依赖用 wildcard：改 super_ops 之类的结构宽度时，旧 .o 必须重编
 # （2026-12-13 踩过：只依赖 vfs.h 时 object.o 变宽而 vfs_host_test.o 不重编，
 #  旧对象按老布局读函数指针，跑出 segfault）。
 VFS_HDRS   = $(wildcard ../include/vfs/*.h)
 TMPFS_HDRS = $(wildcard ../include/fs/tmpfs/*.h)
+UMMU_HDRS  = $(wildcard ../include/ummu/*.h) ../include/memory/AddresSpace.h
 
 ../vfs/%.o: ../vfs/%.cpp $(VFS_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+../ummu/%.o: ../ummu/%.cpp $(UMMU_HDRS) $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 vfs_host_test.o: vfs_host_test.cpp $(VFS_HDRS)
@@ -326,16 +330,16 @@ TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../fs/tmpfs/super.o ../fs/tmpf
              ../vfs/private_file.o \
              ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
              ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-             ../vfs/readdir.o ../vfs/cwd.o ../utils/lock.o
+             ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
 
-# 宿主共用桩依赖（H-2 inode host 接线）：FreePagesAllocator / ummu helper
-host_inode_stubs.o: host_inode_stubs.cpp $(VFS_HDRS)
+# 宿主共用桩依赖（H-2 inode host 接线 + 0.2.2 假 AddressSpace）
+host_inode_stubs.o: host_inode_stubs.cpp $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 ../fs/tmpfs/%.o: ../fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-tmpfs_host_test.o: tmpfs_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS)
+tmpfs_host_test.o: tmpfs_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 tmpfs_host_test: $(TMPFS_OBJS)

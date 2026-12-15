@@ -546,6 +546,7 @@ const content_host_ops g_pure_mem_ops = {
     .chunk_load_or_found = pure_mem_chunk_load_or_found,
     .release             = pure_mem_release,
     .range_ok            = pure_mem_range_ok,
+    .range_page_ok       = nullptr,   /* D1/R-01：匿名宿主只按 window_size */
 };
 
 } // namespace
@@ -668,7 +669,7 @@ void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
 {
     if (host == nullptr || c == nullptr) return;
     spinlock_interrupt_about_guard g(host->lock);
-    c->map_count = static_cast<uint32_t>(c->map_count + pte_new);
+    chunk_map_count_add(c, pte_new);
     if (c->pin_count > 0) --c->pin_count;
 }
 
@@ -706,6 +707,310 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
     ummu_chunk_put(req->host, req->c, st.pte_new);
     if (res != nullptr) res->pages_new = st.pte_new;
     return k;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * R-05 / R-06 / R-07：撤 PTE 记账 + 宿主范围失效（0.2.2 第一阶段）
+ *
+ * 锁纪律（Docs/LockDiscipline.md）：
+ *   · 不持 host.lock 调 AddressSpace（disable / TLB 失效）或分配；
+ *   · 反查快照与 chunk 几何在 host.lock 内只做值拷贝；
+ *   · 清完 PTE 后回 host.lock 按实际 cleared 数扣 chunk.map_count；
+ *   · TLB 失效走 AddressSpace::invalidate_low_half_range（当前 AS 逐页
+ *     invlpg / 非当前 AS INVPCID type 3）。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+namespace {
+
+constexpr uint64_t kUnmapPageSize = 4096;
+constexpr uint64_t kUnmapPageMask = kUnmapPageSize - 1;
+constexpr uint32_t kIntervalChunkBatch = 32;
+
+uint64_t unmap_align_up_sat(uint64_t v)
+{
+    if (v > UINT64_MAX - kUnmapPageMask) return UINT64_MAX;
+    return (v + kUnmapPageMask) & ~kUnmapPageMask;
+}
+
+uint64_t unmap_align_down(uint64_t v)
+{
+    return v & ~kUnmapPageMask;
+}
+
+/* 同一段清除结果里，把实际清掉的页数记回对应 chunk（调用方不持 host.lock）。 */
+void unmap_sub_chunk_map_count(content_host_t* host, uint64_t chunk_off,
+                               uint64_t cleared)
+{
+    if (host == nullptr || cleared == 0) return;
+    spinlock_interrupt_about_guard g(host->lock);
+    chunk* live = content_host_tree(host)->pages.find(chunk_off);
+    chunk_map_count_sub(live, cleared);
+}
+
+/* 清一段 [vpn, vpn+npages) 的 PTE 并失效 TLB，返回实际清掉的 PTE 数。
+ * 不持任何 host/vm 锁；按 PD 边界分段（pte_4kb 单次最多 512 项）。 */
+uint64_t unmap_pte_segment_run(AddressSpace* as, uint64_t vpn, uint64_t ppn,
+                               uint64_t npages, pgaccess prot,
+                               KURD_t* first_fail, bool* failed)
+{
+    uint64_t total_cleared = 0;
+    while (npages > 0) {
+        uint64_t seg = npages;
+        const uint64_t pd_left = 512 - ((vpn) & 511);
+        if (seg > pd_left) seg = pd_left;
+
+        vm_interval mi{};
+        mi.vpn    = vpn;
+        mi.ppn    = ppn;
+        mi.npages = seg;
+        mi.access = prot;
+
+        vm_unmap_stats_t st{};
+        KURD_t dk = as->disable_low_half_vm_interval(mi, &st);
+        if (error_kurd(dk) && !*failed) {
+            *first_fail = dk;
+            *failed = true;
+        }
+        total_cleared += st.pte_cleared;
+        (void)as->invalidate_low_half_range(vpn, seg);
+
+        vpn    += seg;
+        ppn    += seg;
+        npages -= seg;
+    }
+    return total_cleared;
+}
+
+/* 沿 host.rmap + 宿主页树收集「binding × chunk」在宿主偏移区间内的清除任务。
+ * 调用方持 host.lock；只做几何求交与值拷贝，不调 AS、不分配。 */
+struct host_unmap_task {
+    AddressSpace* as = nullptr;
+    uint64_t      chunk_off = 0;
+    uint64_t      vpn = 0;
+    uint64_t      ppn = 0;
+    uint64_t      npages = 0;
+    pgaccess      prot{};
+};
+
+uint32_t host_unmap_collect_locked(content_host_t* host,
+                                   uint64_t t_lo, uint64_t t_hi,
+                                   host_unmap_task* out, uint32_t cap,
+                                   bool* overflow)
+{
+    *overflow = false;
+    if (host == nullptr || t_lo >= t_hi) return 0;
+    content_tree* tree = content_host_tree(host);
+    uint32_t n = 0;
+
+    for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
+        const binding_t& node = *it;
+        if (node.host != host) continue;
+        ummu_interval_t* iv = node.owner_interval;
+        if (iv == nullptr || iv->owner_slot == nullptr) continue;
+        AddressSpace* as = iv->owner_slot->address_space;
+        if (as == nullptr) continue;
+
+        const uint64_t b_lo = node.host_off;
+        const uint64_t b_hi = unmap_align_up_sat(node.host_off + node.bytes);
+        const uint64_t blo = b_lo > t_lo ? b_lo : t_lo;
+        const uint64_t bhi = b_hi < t_hi ? b_hi : t_hi;
+        if (bhi <= blo) continue;
+
+        const pgaccess prot = iv->prot;
+        tree->pages.for_each([&](chunk& c) {
+            if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) return true;
+            const uint64_t cbytes = kUnmapPageSize << c.order;
+            const uint64_t c_lo = c.in_window_off();
+            const uint64_t c_hi = c_lo + cbytes;
+            const uint64_t lo = c_lo > blo ? c_lo : blo;
+            const uint64_t hi = c_hi < bhi ? c_hi : bhi;
+            if (hi <= lo) return true;
+
+            if (n >= cap) {
+                *overflow = true;
+                return false;
+            }
+            host_unmap_task& t = out[n++];
+            t.as = as;
+            t.chunk_off = c_lo;
+            t.vpn = (node.vbase + (lo - node.host_off)) >> 12;
+            t.ppn = (c.real_address + (lo - c_lo)) >> 12;
+            t.npages = (hi - lo) >> 12;
+            t.prot = prot;
+            return true;
+        });
+        if (*overflow) break;
+    }
+    return n;
+}
+
+} // namespace
+
+KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
+                                 uint64_t va_from, uint64_t va_to,
+                                 ummu_unmap_result* res)
+{
+    if (res != nullptr) res->pte_cleared = 0;
+    if (as == nullptr || iv == nullptr) {
+        return ummu_error(UMMU_ERR::EVENTS::UNBIND,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+    }
+    const uint64_t from = unmap_align_down(va_from);
+    const uint64_t to = unmap_align_up_sat(va_to);
+    if (from >= to) return ummu_success(UMMU_ERR::EVENTS::UNBIND);
+
+    KURD_t first_fail{};
+    bool failed = false;
+    uint64_t total_cleared = 0;
+
+    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+        binding_t* node = &*it;
+        content_host_t* host = node->host;
+        if (host == nullptr) continue;
+
+        const uint64_t b_va_lo = node->vbase;
+        const uint64_t b_va_hi =
+            unmap_align_up_sat(node->vbase + node->bytes);
+        const uint64_t vlo = b_va_lo > from ? b_va_lo : from;
+        const uint64_t vhi = b_va_hi < to ? b_va_hi : to;
+        if (vhi <= vlo) continue;
+
+        /* binding 的 VA 子区间 → host 偏移子区间（页对齐）。 */
+        const uint64_t h_start = node->host_off + (vlo - b_va_lo);
+        const uint64_t h_end   = node->host_off + (vhi - b_va_lo);
+
+        uint64_t done_idx = 0;
+        for (;;) {
+            chunk batch[kIntervalChunkBatch];
+            uint32_t n = 0;
+            {
+                spinlock_interrupt_about_guard g(host->lock);
+                content_tree* tree = content_host_tree(host);
+                uint64_t idx = 0;
+                tree->pages.for_each([&](const chunk& c) {
+                    if (idx++ < done_idx) return true;
+                    batch[n++] = c;
+                    return n < kIntervalChunkBatch;
+                });
+            }
+            if (n == 0) break;
+
+            for (uint32_t i = 0; i < n; ++i) {
+                const chunk& c = batch[i];
+                if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0)
+                    continue;
+
+                const uint64_t cbytes = kUnmapPageSize << c.order;
+                const uint64_t c_lo = c.in_window_off();
+                const uint64_t c_hi = c_lo + cbytes;
+                const uint64_t lo = c_lo > h_start ? c_lo : h_start;
+                const uint64_t hi = c_hi < h_end ? c_hi : h_end;
+                if (hi <= lo) continue;
+
+                const uint64_t vpn = (node->vbase + (lo - node->host_off)) >> 12;
+                const uint64_t ppn = (c.real_address + (lo - c_lo)) >> 12;
+                const uint64_t npages = (hi - lo) >> 12;
+                if (npages == 0) continue;
+
+                const uint64_t cleared = unmap_pte_segment_run(
+                    as, vpn, ppn, npages, iv->prot, &first_fail, &failed);
+                total_cleared += cleared;
+                unmap_sub_chunk_map_count(host, c_lo, cleared);
+            }
+            done_idx += n;
+        }
+    }
+
+    if (res != nullptr) res->pte_cleared = total_cleared;
+    return failed ? first_fail : ummu_success(UMMU_ERR::EVENTS::UNBIND);
+}
+
+KURD_t ummu_host_unmap_range(content_host_t* host,
+                             uint64_t host_off_start,
+                             uint64_t host_off_end,
+                             ummu_unmap_result* res)
+{
+    if (res != nullptr) res->pte_cleared = 0;
+    if (host == nullptr) {
+        return ummu_error(UMMU_ERR::EVENTS::UNBIND,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+    }
+    if (host_off_start >= host_off_end) {
+        return ummu_success(UMMU_ERR::EVENTS::UNBIND);
+    }
+
+    const uint64_t t_lo = unmap_align_down(host_off_start);
+    const uint64_t t_hi = (host_off_end == UINT64_MAX)
+                              ? UINT64_MAX
+                              : unmap_align_up_sat(host_off_end);
+    if (t_lo >= t_hi) return ummu_success(UMMU_ERR::EVENTS::UNBIND);
+
+    /* 锁内计数 → 锁外分配 → 锁内填快照（期间变化则扩容重试）。
+     * 分配在 host.lock 之外（i_rwsem > kemalloc，不违反 IF=0 临界区纪律）。 */
+    host_unmap_task* tasks = nullptr;
+    uint32_t ntasks = 0;
+    for (;;) {
+        uint32_t need = 0;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            content_tree* tree = content_host_tree(host);
+            for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
+                const binding_t& node = *it;
+                if (node.host != host) continue;
+                ummu_interval_t* iv = node.owner_interval;
+                if (iv == nullptr || iv->owner_slot == nullptr) continue;
+                if (iv->owner_slot->address_space == nullptr) continue;
+                const uint64_t b_lo = node.host_off;
+                const uint64_t b_hi =
+                    unmap_align_up_sat(node.host_off + node.bytes);
+                const uint64_t blo = b_lo > t_lo ? b_lo : t_lo;
+                const uint64_t bhi = b_hi < t_hi ? b_hi : t_hi;
+                if (bhi <= blo) continue;
+                tree->pages.for_each([&](chunk& c) {
+                    if (c.state != UMMU_CHUNK_RESIDENT ||
+                        c.real_address == 0) return true;
+                    const uint64_t c_lo = c.in_window_off();
+                    const uint64_t c_hi =
+                        c_lo + (kUnmapPageSize << c.order);
+                    const uint64_t lo = c_lo > blo ? c_lo : blo;
+                    const uint64_t hi = c_hi < bhi ? c_hi : bhi;
+                    if (hi > lo) ++need;
+                    return true;
+                });
+            }
+        }
+        if (need == 0) return ummu_success(UMMU_ERR::EVENTS::UNBIND);
+        tasks = new host_unmap_task[need];
+        if (tasks == nullptr) {
+            return ummu_error(UMMU_ERR::EVENTS::UNBIND,
+                              UMMU_ERR::REASONS::NO_MEMORY);
+        }
+        bool overflow = false;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            ntasks = host_unmap_collect_locked(host, t_lo, t_hi, tasks, need,
+                                               &overflow);
+        }
+        if (!overflow) break;
+        delete[] tasks;
+        tasks = nullptr;
+    }
+
+    KURD_t first_fail{};
+    bool failed = false;
+    uint64_t total_cleared = 0;
+    for (uint32_t i = 0; i < ntasks; ++i) {
+        const host_unmap_task& t = tasks[i];
+        if (t.as == nullptr || t.npages == 0) continue;
+        const uint64_t cleared = unmap_pte_segment_run(
+            t.as, t.vpn, t.ppn, t.npages, t.prot, &first_fail, &failed);
+        total_cleared += cleared;
+        unmap_sub_chunk_map_count(host, t.chunk_off, cleared);
+    }
+    delete[] tasks;
+
+    if (res != nullptr) res->pte_cleared = total_cleared;
+    return failed ? first_fail : ummu_success(UMMU_ERR::EVENTS::UNBIND);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1094,13 +1399,19 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
         return kurd;
     }
     /* I3：binding ⊆ host 窗口。优先走宿主自己的 range_ok（inode 按 i_size，
-     * 忽略 window_size）；未提供时回退到溢出安全的 window_size 检查。 */
+     * 忽略 window_size）；未提供时回退到溢出安全的 window_size 检查。
+     * D1/R-01：range_ok 失败后再尝试可选 range_page_ok（inode host 的页粒度
+     * 窗口校验：只查页对齐/无溢出，不按 i_size 截断，允许越 EOF 映射）。 */
     bool range_ok = false;
     if (host->ops != nullptr && host->ops->range_ok != nullptr) {
         range_ok = host->ops->range_ok(host, host_off, bytes);
     } else {
         range_ok = (host_off <= host->window_size &&
                     bytes <= host->window_size - host_off);
+    }
+    if (!range_ok && host->ops != nullptr &&
+        host->ops->range_page_ok != nullptr) {
+        range_ok = host->ops->range_page_ok(host, host_off, bytes);
     }
     if (!range_ok) {
         kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
@@ -1480,6 +1791,9 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 /* 被 pin 的页（DMA 或 #PF 在途映射）不许回收；本轮跳过，
                  * unpin 后的下一次 sweep 再判断。 */
                 if (c.pin_count != 0) return true;
+                /* R-05：仍挂着 PTE（map_count != 0）的页同样不许当孤儿回收；
+                 * 正常路径应在撤 PTE 时已精确扣减到 0。 */
+                if (c.map_count != 0) return true;
                 if (proxy_rmap_covers(host, c.in_window_off())) return true;
                 victims[vn++] = &c;
                 return vn < kBatch;

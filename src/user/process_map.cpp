@@ -202,7 +202,8 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 
         if (partial > 0) {
             content_host_t* hp = vfs_private_file_create(
-                image_inode, map_off + full_file, partial, PAGE_SIZE_4K, k);
+                image_inode, map_off + full_file, partial, PAGE_SIZE_4K,
+                PRIVATE_FILE_ELF_TAIL, k);
             if (hp == nullptr) {
                 pr_err("[uproc] private_file(tail) create failed partial=0x%llx\n",
                        static_cast<unsigned long long>(partial));
@@ -240,7 +241,8 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
     } else {
         /* ── 可写文件段：整段一个 private_file_t 窗口 ── */
         content_host_t* hp = vfs_private_file_create(
-            image_inode, map_off, span_file, seg_bytes, k);
+            image_inode, map_off, span_file, seg_bytes,
+            PRIVATE_FILE_ELF_TAIL, k);
         if (hp == nullptr) {
             pr_err("[uproc] private_file(rw) create failed bytes=0x%llx\n",
                    static_cast<unsigned long long>(seg_bytes));

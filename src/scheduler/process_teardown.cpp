@@ -3,7 +3,8 @@
  *
  * 拆分来源：release_user_process 与 process_create 的 rollback 合并。
  * 锁序：process_vm_table.lock > content_host_t.lock。
- *       撤 PTE 只操作页表（无 AS 级锁），不引入 vm.lock → host.lock 的逆序。
+ *       撤 PTE 走 ummu_interval_unmap_range：host.lock 只做快照，放锁后
+ *       调 AddressSpace 叶锁清 PTE/TLB，再回 host.lock 扣 map_count。
  * H-5：step 4 归还装载文件 inode 的 VFS 引用（必须在 interval teardown
  *       之后、view put 之前）；不再释放 FPA 镜像物理块。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -40,75 +41,17 @@ void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
     rep->inner_raw = inner_raw;
 }
 
-/* 撤掉一段 interval 对应的所有已驻留页的 PTE。
+/* 撤掉一段 interval 对应的所有已驻留页的 PTE（teardown 收尸路径）。
  *
- * 页的物理记录在各宿主内联的 tree.pages（page_index_t 存 chunk*）里；
- * H-5 后 PT_LOAD 可能绑三种宿主（pure_mem_t / private_file_t / inode_t），
- * 三者一律遵守「host 偏移 0、tree 紧跟其后」布局，经 content_host_tree()
- * 通用取树只读遍历——不再回投 pure_mem_t。
- *   · pure_mem_t：chunk.real_address 是匿名块基址（order>0 覆盖 2^order 页）；
- *   · inode_t / private_file_t：chunk.real_address 是文件页/私有页的 FPA 帧。
- * 本函数只**只读**遍历（chunk& 由 page_index 交出，不 delete、不改树）。
- *
+ * 统一走 ummu_interval_unmap_range：按宿主内联树 chunk 几何对 binding 子
+ * 窗口求交，所有 klass 通用；内部遵循「host.lock 内只拷快照 → 放锁调 AS
+ * 清 PTE/TLB → 回 host.lock 扣 map_count」，不再持 host.lock 跨 AS 锁。
  * 返回首个失败 KURD；成功返回的 KURD error_kurd()==false。 */
 KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
 {
-    KURD_t first_fail{};
-    bool failed = false;
-    if (as == nullptr) return first_fail;
-
-    for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
-        binding_t* node = &*it;
-        content_host_t* h = node->host;
-        if (h == nullptr) continue;
-
-        /* chunk 迭代期间不改树，持 host.lock 只为读取稳定的页记录。
-         * disable 只写 PTE + 归还空页表页，不分配、不睡眠，满足 IF=0 纪律。 */
-        spinlock_interrupt_about_guard g(h->lock);
-        content_host_tree(h)->pages.for_each([&](const chunk& c) {
-            if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) return true;
-
-            /* binding 是 proxy 的子窗口 [host_off, host_off+bytes)；
-             * chunk 覆盖 [off, off + 2^order 页)。按**页粒度**求交
-             * （binding.bytes 可能是页内尾巴），物理侧从 real_address 同偏移起算。 */
-            const uint64_t cbytes = 4096ull << c.order;
-            const uint64_t b_hi   = (node->host_off + node->bytes + 0xFFFull) & ~0xFFFull;
-            const uint64_t coff = c.in_window_off();
-            uint64_t lo = (coff > node->host_off)
-                              ? coff : node->host_off;
-            uint64_t hi = (coff + cbytes) < b_hi
-                              ? (coff + cbytes) : b_hi;
-            if (hi <= lo) return true;
-
-            uint64_t ppn    = (c.real_address + (lo - coff)) >> 12;
-            uint64_t npages = (hi - lo) >> 12;
-            vaddr_t  vlo    = static_cast<vaddr_t>(
-                node->vbase + (lo - node->host_off));
-            /* 按 PD 边界分段清（pte_4kb 单次最多 512 项、不得跨 2 MiB PD）。 */
-            while (npages > 0) {
-                uint64_t seg = npages;
-                const uint64_t pd_left = 512 - ((vlo >> 12) & 511);
-                if (seg > pd_left) seg = pd_left;
-
-                vm_interval di{};
-                di.vpn    = vlo >> 12;
-                di.ppn    = ppn;
-                di.npages = seg;
-                di.access = iv->prot;
-
-                KURD_t dk = as->disable_low_half_vm_interval(di);
-                if (error_kurd(dk) && !failed) {
-                    first_fail = dk;
-                    failed = true;
-                }
-                vlo   += seg << 12;
-                ppn   += seg;
-                npages -= seg;
-            }
-            return true;
-        });
-    }
-    return first_fail;
+    if (as == nullptr || iv == nullptr) return KURD_t{};
+    ummu_unmap_result res{};
+    return ummu_interval_unmap_range(as, iv, iv->vbase, iv->vend, &res);
 }
 
 /* 释放单个线程的 TCB（uctx / xstate 区 / 内核栈 / 池节点）。
