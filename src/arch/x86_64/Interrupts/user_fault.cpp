@@ -167,6 +167,7 @@ namespace {
               (unsigned long long)tid, (unsigned long long)pid, (unsigned)vec);
 
     user_prepare_group_terminate_redirect(t);
+    asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
     t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
 
     panic_v2(frame, "fault shadow atomic_load returned (vec=%u)", (unsigned)vec);
@@ -236,6 +237,7 @@ namespace {
               (unsigned long long)tid, (unsigned long long)p->pid, (unsigned)vec);
 
     user_prepare_group_terminate_redirect(t);
+    asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
     t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
 
     panic_v2(nullptr, "fault shadow atomic_load returned (vec=%u)", (unsigned)vec);

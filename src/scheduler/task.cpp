@@ -150,8 +150,12 @@ task_state_t task::get_state()
 
 void task::atomic_load()
 {
+    // [核弹雨修复] 进入切栈加载桩前必须 IF=0：idt_style_load/fred_* 会把 RSP
+    // 直接指向 u_ctx_t/priv_ctx，切栈后到 iretq 之间的中断会踩相邻 slab 槽。
+    // 加载桩自身也加 cli 兜底；正常 iret 从帧 RFLAGS 恢复 IF。
     switch (this->choose) {
     case ctx_choose::priv:
+        asm volatile("cli" ::: "memory");
         if (gKernelSpace) shift_addresSpace(gKernelSpace);
         if (fred_support_catch_bit) {
             fred_pctx_load(&this->priv_ctx);
@@ -161,6 +165,7 @@ void task::atomic_load()
     case ctx_choose::u_ctx: {
         // 0.1：用户上下文按 CPU 能力选择 IDT/FRED 入口帧（帧已在构建时扁平化）。
         if (this->uctx == nullptr) break;
+        asm volatile("cli" ::: "memory");
         shift_addresSpace(this->uctx->as);
         if (fred_support_catch_bit) {
             fred_uctx_load(&this->uctx->xtd_ctx);
@@ -179,8 +184,10 @@ void task::atomic_load()
 // kthread_common_save（priv_ctx = *frame 的整结构体赋值）也无法撕裂这份被快照的副本。
 void task::atomic_load_from(x64_standard_context_v2* ctx)
 {
+    // [核弹雨修复] 与 atomic_load() 同：切栈前 IF=0，加载桩内部 cli 兜底。
     switch (this->choose) {
     case ctx_choose::priv:
+        asm volatile("cli" ::: "memory");
         if (gKernelSpace) shift_addresSpace(gKernelSpace);
         if (fred_support_catch_bit) {
             fred_pctx_load(ctx);
@@ -190,6 +197,7 @@ void task::atomic_load_from(x64_standard_context_v2* ctx)
     case ctx_choose::u_ctx: {
         // 0.1：用户上下文按 CPU 能力选择 IDT/FRED 入口帧。
         if (this->uctx == nullptr) break;
+        asm volatile("cli" ::: "memory");
         shift_addresSpace(this->uctx->as);
         if (fred_support_catch_bit) {
             fred_uctx_load(ctx);

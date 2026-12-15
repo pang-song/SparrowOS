@@ -1027,6 +1027,7 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
     t->self_exit_pending = true;
 
     user_prepare_group_terminate_redirect(t);
+    asm volatile("cli" ::: "memory");   // 切栈前关中断（原子加载桩内亦有 cli 兜底）
     t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
 
     panic_v2(frame, "exit_group shadow atomic_load returned (status=%llu)",
@@ -1045,6 +1046,7 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
         t->self_thread_exit_status  = status;
         t->self_thread_exit_pending = true;
         user_prepare_thread_exit_redirect(t);
+        asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
         t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
         panic_v2(frame, "thread_exit shadow atomic_load returned (status=%llu)",
                  (unsigned long long)status);
@@ -2659,6 +2661,9 @@ inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; 
     }
 
     uf->rax = (uint64_t)ret;
+    // [核弹雨修复] 进入 u_ctx 切栈前必须 IF=0：idt_style_load 会把 RSP 指向
+    // u_ctx_t 槽，IF=1 时到来的 IRQ/IPI 会踩坏相邻 uctx/proc/as。iret 恢复 IF。
+    asm volatile("cli" ::: "memory");
     t->choose = task::ctx_choose::u_ctx;
     t->atomic_load();   // u_ctx 分支：shift_addresSpace(user AS) + iret，不返回
 
@@ -2711,6 +2716,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
 
     /* 临界区：int 227 entry IF=0，本核正在跑该任务，不会被调度走。
      * 只做「保存用户帧 → 配置 priv_ctx → atomic_load」，不调 sched()。 */
+    asm volatile("cli" ::: "memory");   // 显式保底：临界区/切栈期间不接中断
     t->uctx->xtd_ctx = *frame;      // 用户 GPR + iret 帧的唯一副本
     ++t->obs.shadow_count;          // 观测量：本次写入影子（uexec obs 行可见）
 
@@ -2734,6 +2740,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
                   (unsigned long long)t->get_tid());
     }
 
+    asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
     t->choose = task::ctx_choose::priv;
     t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
 

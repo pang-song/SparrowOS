@@ -206,6 +206,7 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
         t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
 
+        asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
         t->choose = task::ctx_choose::priv;
         t->atomic_load();   // 不返回；priv 分支 iret 到 ummu_fault_entry_stub
 

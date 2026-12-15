@@ -586,6 +586,7 @@ void per_processor_scheduler::sched()
     // （need_publish 路径的这道门在 sched_commit_publish() 里、提交栈上清；
     //   这里只覆盖 prev==to_run / prev==nullptr 的就地落地路径。）
     self_cplx.in_sched = 0;
+    asm volatile("cli" ::: "memory");   // 就地落地同样先关中断；加载桩内亦有 cli 兜底
     to_run->atomic_load_from(&area->frame);   // [FIX-F2/H1] 提交帧落地
 }
 KURD_t per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)

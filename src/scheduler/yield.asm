@@ -20,6 +20,11 @@ bits 64
 ;   rdi = task* target；返回 0=阻塞后被唤醒 / 1=目标已死 / 2=已有等待者。
 %define KTHREAD_CALL_WAIT_TASK_DEAD        11
 idt_style_load:
+    ; [核弹雨修复 2026-12-15] 切栈到 u_ctx/priv_ctx 前必须关中断：
+    ; 一旦 mov rsp,rdi 执行，RSP 就指向 256B slab 槽（u_ctx_t 240B），
+    ; 中间到达的 IRQ/IPI 会把中断帧+handler 栈压进相邻 slab 槽踩坏
+    ; uctx/proc/as/xsave_*。iretq/eretu 从帧里的 RFLAGS 恢复 IF。
+    cli
     mov rsp, rdi
     ; 0.1 TLS：进入 ring3 前必须 swapgs，让 IA32_GS_BASE 承载用户 base，
     ; 而 KERNEL_GS_BASE 留内核 base（与异常入口的反向 swapgs 成对）。
@@ -50,6 +55,8 @@ idt_style_load:
     iretq
 global fred_uctx_load
 fred_uctx_load:
+    ; 与 idt_style_load 同：先关中断再切栈；eretu 从帧恢复 RFLAGS。
+    cli
     mov rsp, rdi
     ; 0.1 TLS：与 idt_style_load 同纪律。FRED 帧 fred_complex 的 CS 也在
     ; 15 GPR 之后 +16（errcode/reserved 8B、RIP 8B、CS 的低 16 位）。
@@ -79,6 +86,8 @@ fred_uctx_load:
     ud2
 global fred_pctx_load
 fred_pctx_load:
+    ; 与 idt_style_load 同：先关中断再切栈；erets 从帧恢复 RFLAGS。
+    cli
     mov rsp, rdi
     pop rax
     pop rbx
@@ -206,6 +215,8 @@ common_idle:
 ; ─────────────────────────────────────────────────────────────────────────────
 global sched_commit_and_iret
 sched_commit_and_iret:
+    ; 调用方契约已是 cli；这里再兜底一次，确保切提交栈到 iretq 全窗口 IF=0。
+    cli
     mov r12, rdi            ; r12 = area（= &frame）；callee-saved，跨 call 保留
     mov rsp, rsi            ; ① 切到每核提交栈：此后旧栈不再被任何指令触碰
     xor rbp, rbp            ; 切断旧栈帧链（避免误从旧栈回溯/取局部）
