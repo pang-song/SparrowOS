@@ -146,32 +146,40 @@ spinrwlock_interrupt_about_read_guard::spinrwlock_interrupt_about_read_guard(spi
     : lock_ref(lock)
 {
     flag.if_enable_accept_interrupt=get_if_enable_accept_interrupt();
+    #ifdef KERNEL_MODE
     disable_interrupts();
+    #endif
     lock_ref.read_lock();
 }
 
 spinrwlock_interrupt_about_read_guard::~spinrwlock_interrupt_about_read_guard()
 {
     lock_ref.read_unlock();
+    #ifdef KERNEL_MODE
     if(flag.if_enable_accept_interrupt){
         enable_interrupts();
     }else disable_interrupts();
+    #endif
 }
 
 spinrwlock_interrupt_about_write_guard::spinrwlock_interrupt_about_write_guard(spinrwlock_cpp_t& lock)
     : lock_ref(lock)
 {
     flag.if_enable_accept_interrupt=get_if_enable_accept_interrupt();
+    #ifdef KERNEL_MODE
     disable_interrupts();
+    #endif
     lock_ref.write_lock();
 }
 
 spinrwlock_interrupt_about_write_guard::~spinrwlock_interrupt_about_write_guard()
 {
     lock_ref.write_unlock();
+    #ifdef KERNEL_MODE
     if(flag.if_enable_accept_interrupt){
         enable_interrupts();
     }else disable_interrupts();
+    #endif
 }
 interrupt_guard::interrupt_guard()
 {

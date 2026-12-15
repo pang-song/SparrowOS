@@ -52,6 +52,28 @@ KURD_t fault_efault_kurd()
                   level_code::ERROR, err_domain::USER);
 }
 
+/* S3b：present 写 fault 放行后的 handler 验证（draft §3.5）。
+ * 只接受 CONTENT_PRIVATE_FILE 绑定下：
+ *   · 合法 BORROWED alias（源仍 RESIDENT order=0）→ 进入 CoW；
+ *   · 或合法 RESIDENT owned（同一页的并发 CoW 已由别的线程提交，复用胜者；
+ *     handler 随后走 chunk_cow_break 的 owned 快路径并写回可写 PTE）。
+ * 其它状态（无记录/坏 alias/非 private host）返回 false → 原 kill 口径。 */
+bool present_write_target_valid(content_host_t* h, uint64_t off)
+{
+    if (h == nullptr || h->klass != CONTENT_PRIVATE_FILE) return false;
+    spinlock_interrupt_about_guard g(h->lock);
+    chunk* c = content_host_tree(h)->pages.find(off);
+    if (c == nullptr) return false;
+    if (c->state == UMMU_CHUNK_BORROWED) {
+        chunk* s = chunk_borrow_source(*c);
+        return s != nullptr && s->state == UMMU_CHUNK_RESIDENT &&
+               s->real_address != 0 && s->order == 0 &&
+               c->real_address != 0;
+    }
+    if (c->state == UMMU_CHUNK_RESIDENT) return c->real_address != 0;
+    return false;
+}
+
 } // namespace
 
 /* ── 测试专用故障注入：见 ummu/fault.h ── */
@@ -86,18 +108,30 @@ int32_t ummu_fault_inject_get()
     }
 
     /* ── 2. 快照 binding / interval 的值，交给可返回的补页核心 ──
-     * 核心完成 chunk_load_or_found → 几何裁剪 → ummu_chunk_map；#PF 侧
-     * 只负责把结果翻译成 terminal（resume / kill）。输入全是快照值，
-     * 核心不解引用 interval / binding 裸指针。 */
+     * 核心完成 chunk_load_or_found / chunk_cow_break → 几何裁剪 →
+     * ummu_chunk_map；#PF 侧只负责把结果翻译成 terminal（resume / kill）。
+     * 输入全是快照值，核心不解引用 interval / binding 裸指针。 */
+    const bool write_fault = ummu_pf_is_write(ctx->errcode);
+    if (ummu_pf_is_present(ctx->errcode) && write_fault) {
+        /* S3b present 写 fault（PF-cow 放行）：验证确为私有文件借用 alias
+         * （或并发 CoW 胜者 owned），失败按原 kill 口径。 */
+        const uint64_t off =
+            (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
+        if (!present_write_target_valid(b->host, off)) {
+            ummu_fault_kill_current(ctx, fault_efault_kurd());
+        }
+    }
+
     ummu_faultin_req req{};
-    req.as       = ctx->as;
-    req.host     = b->host;
-    req.vbase    = b->vbase;
-    req.bytes    = b->bytes;
-    req.host_off = b->host_off;
-    req.vend     = ctx->interval->vend;
-    req.vaddr    = ctx->vaddr;
-    req.prot     = ctx->interval->prot;
+    req.as          = ctx->as;
+    req.host        = b->host;
+    req.vbase       = b->vbase;
+    req.bytes       = b->bytes;
+    req.host_off    = b->host_off;
+    req.vend        = ctx->interval->vend;
+    req.vaddr       = ctx->vaddr;
+    req.prot        = ctx->interval->prot;
+    req.write_fault = write_fault;
 
     ummu_chunk_map_result res{};
     KURD_t mk = ummu_faultin_page(&req, &res);

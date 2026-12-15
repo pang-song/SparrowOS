@@ -16,6 +16,7 @@
 #include <new>   /* ::operator new / ::operator delete 声明（内核由 out_surfaces 提供） */
 
 #include "vfs/vfs.h"
+#include "vfs/private_file.h"   /* S2：private_file_src_hooks / i_private_files */
 
 #include "ummu/ummu.h"   /* ummu_content_tree_publish/unpublish */
 #include "util/lock.h"
@@ -111,6 +112,11 @@ void vfs_inode_try_destroy(inode_t* ino)
         if ((ino->i_flags & I_FREEING) != 0) return;
         if (__atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE) != 0) return;
         if (ino->i_nlink != 0) return;
+        /* S2 反指链防御：private_file_t 持源 inode 引用，正常情况下销毁时
+         * 链必为空；非空属账目违约（漏摘链），拒绝销毁（不置 I_FREEING、
+         * 不摘 hash/unpublish/delete，避免静默漏链或 UAF）。本 TU 无日志
+         * 输出，按 pure_mem_release 防御风格静默拒绝并留此注释。 */
+        if (!ino->i_private_files.empty()) return;
         {
             spinlock_interrupt_about_guard hg(ino->host.lock);
             if (ino->host.refcount != 0) return;

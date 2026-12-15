@@ -125,6 +125,11 @@ clean:
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
 	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
+	rm -f premap_resident_host_test premap_resident_host_test.o
+	rm -f inode_private_link_host_test inode_private_link_host_test.o
+	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
+	rm -f s3b_cow_host_test s3b_cow_host_test.o
+	rm -f s4_closeout_host_test s4_closeout_host_test.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -363,6 +368,131 @@ run_tmpfs_host: tmpfs_host_test
 	./tmpfs_host_test
 
 .PHONY: run_tmpfs_host
+
+# ────────────────────────────────────────────────────────────────
+# premap_resident_host_test — S1 MAP_SHARED 提前映射宿主验收
+#   覆盖 inode/private lookup_resident（仅 RESIDENT + pin）、
+#   ummu_host_scan_resident（cursor/cap/跳过 BORROWED 非驻留）、
+#   vfs_inode_premap_resident + 假 AS（按 binding/i_size 裁剪、map_count、
+#   单块失败跳过、pin 配对、免分配/免读盘）。
+# ────────────────────────────────────────────────────────────────
+PREMARK_OBJS = premap_resident_host_test.o host_inode_stubs.o \
+               ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+               ../vfs/private_file.o ../vfs/dcache.o ../vfs/inode_hash.o \
+               ../ummu/ummu.o ../utils/lock.o
+
+premap_resident_host_test.o: premap_resident_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+premap_resident_host_test: $(PREMARK_OBJS)
+	$(CXX) -o $@ $(PREMARK_OBJS)
+
+run_premap_resident_host: premap_resident_host_test
+	./premap_resident_host_test
+
+.PHONY: run_premap_resident_host
+
+# ────────────────────────────────────────────────────────────────
+# inode_private_link_host_test — S2 inode→private_file_t 反指链宿主验收
+#   覆盖 create 多条入链/release 幂等摘链/失败不泄漏、inode try_destroy
+#   链非空防御、vfs_private_invalidate_borrowed_range 骨架 no-op（owned 页
+#   保留、分批 >16 不漏项）、tmpfs truncate 回归无泄漏。
+# ────────────────────────────────────────────────────────────────
+INODE_PRIV_OBJS = inode_private_link_host_test.o host_inode_stubs.o \
+                  ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+                  ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+                  ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                  ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+                  ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                  ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+inode_private_link_host_test.o: inode_private_link_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+inode_private_link_host_test: $(INODE_PRIV_OBJS)
+	$(CXX) -o $@ $(INODE_PRIV_OBJS)
+
+run_inode_private_link_host: inode_private_link_host_test
+	./inode_private_link_host_test
+
+.PHONY: run_inode_private_link_host
+
+# ────────────────────────────────────────────────────────────────
+# s3a_borrow_host_test — S3a MAP_PRIVATE 只读借用罩 / BORROWED 生命周期宿主验收
+#   覆盖 filtered unmap OWNED/BORROWED/ALL、只读借用建立与 partial/非驻留/
+#   写路径回退、premap 只读罩、release/sweep 不 free 源帧、invalidate 保留
+#   owned、truncate/punch 接线与 pin/borrow_count 源释放守卫。
+# ────────────────────────────────────────────────────────────────
+S3A_BORROW_OBJS = s3a_borrow_host_test.o host_inode_stubs.o \
+                  ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+                  ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+                  ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                  ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+                  ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                  ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+s3a_borrow_host_test.o: s3a_borrow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+s3a_borrow_host_test: $(S3A_BORROW_OBJS)
+	$(CXX) -o $@ $(S3A_BORROW_OBJS)
+
+run_s3a_borrow_host: s3a_borrow_host_test
+	./s3a_borrow_host_test
+
+.PHONY: run_s3a_borrow_host
+
+# ────────────────────────────────────────────────────────────────
+# s3b_cow_host_test — S3b MAP_PRIVATE 写时 CoW 宿主验收
+#   覆盖 chunk_cow_break（BORROWED→owned、owned 命中、直写无 alias、partial
+#   尾零、非驻留回退、坏源/越 EOF 回滚不泄漏）、可写 VMA 读借 RO PTE →
+#   present 写 fault PTE 替换（disable/cleared → invalidate → enable/pte_new、
+#   map_count 对称、TLB 失效）、ummu_ensure_page(for_write) 分派。
+# ────────────────────────────────────────────────────────────────
+S3B_COW_OBJS = s3b_cow_host_test.o host_inode_stubs.o \
+               ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+               ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+               ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+               ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+               ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+               ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+s3b_cow_host_test.o: s3b_cow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+s3b_cow_host_test: $(S3B_COW_OBJS)
+	$(CXX) -o $@ $(S3B_COW_OBJS)
+
+run_s3b_cow_host: s3b_cow_host_test
+	./s3b_cow_host_test
+
+.PHONY: run_s3b_cow_host
+
+# ────────────────────────────────────────────────────────────────
+# s4_closeout_host_test — S4 mprotect/失效守卫/延迟退休/边界/并发收口
+#   覆盖 mprotect 私有可写先撤 BORROWED 保留 owned、延迟退休（pinned
+#   BORROWED alias 与 release pending）、多绑定 multi-PTE CoW map_count/TLB、
+#   多线程同借用页竞争、punch 借闸与 pinned orphan/源页零化/owned 保留、
+#   partial/ELF_TAIL 回退与 100B 尾零边界、refcount 0→get 拒绝与无泄漏。
+# ────────────────────────────────────────────────────────────────
+S4_CLOSEOUT_OBJS = s4_closeout_host_test.o host_inode_stubs.o \
+                   ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+                   ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+                   ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                   ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+                   ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                   ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+s4_closeout_host_test.o: s4_closeout_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+s4_closeout_host_test: $(S4_CLOSEOUT_OBJS)
+	$(CXX) -o $@ $(S4_CLOSEOUT_OBJS)
+
+run_s4_closeout_host: s4_closeout_host_test
+	./s4_closeout_host_test
+
+.PHONY: run_s4_closeout_host
 
 # ────────────────────────────────────────────────────────────────
 # initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）

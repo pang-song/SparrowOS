@@ -205,8 +205,32 @@ struct content_host_t {
   - **`pure_mem_t`**：**无任何文件背衬**的纯匿名（mmap anon / 栈 / brk / BSS）。**只做懒分配**，
     没有源 inode、没有 copy 语义；class = `ANON`。
   - **`private_file_t`**：**有 inode 背衬**的私有写段（uelf RW）。持源 inode 引用，装载期播种；
-    播种后 chunk 为私有 `RESIDENT`，源 inode 仅用于回填 / 0.4 升级 / 诊断，当前不参与共享反查；
-    class = `PRIVATE_FILE`。
+    播种后 chunk 为私有 `RESIDENT`，源 inode 仅用于回填 / 0.4 升级 / 诊断；
+    class = `PRIVATE_FILE`。**S2 起** `inode_t` 增加侵入式反指链 `i_private_files`
+    （节点为 `private_file_t::i_src_link`，hooks 用 `offsetof` 回投；创建成功后入链、
+    release 时幂等摘链、inode 销毁时链非空拒绝销毁）。链复用源 inode 的 `i_lock`
+    保护，供源 truncate / punch / 未来 evict 失效路径经
+    `vfs_private_invalidate_borrowed_range` 找到所有私有映射；S2 尚无借用 alias，
+    该入口对 owned 私有页为 no-op（D4 宽松政策保留已 CoW 页）。**S3a（2026-12-15）**：
+    只读 `MAP_PRIVATE` 可建 `state=BORROWED` 别名（`real_address` 存源 chunk*，
+    源 chunk `borrow_count++`；alias 自身 `borrow_count=0`、`map_count` 只记私有
+    PTE）；源失效/释放经反指链调 `ummu_host_unmap_range_filtered(BORROWED)` 撤 PTE
+    并删 alias/还 `borrow_count--`，owned 私有页保留；源 chunk 释放前检查
+    `borrow_count==0 && pin_count==0`，BORROWED 绝不 FPA free 源帧。
+    **S3b（2026-12-15）**：写 fault/`user_mem for_write` 经 `content_host_ops::chunk_cow_break`
+    把 alias 替换成 owned RESIDENT 私有页（锁外复制、源临时 pin、`i_lock >
+    source.host.lock > private.host.lock` 提交；失败回滚不泄漏）；present 写
+    fault 仅对可写私有文件 VMA 放行，旧只读 alias PTE 按 disable→invalidate→
+    enable 替换并对称记 map_count；新 owned 页不再依赖源 inode（D4 保留）。
+    **S4（2026-12-15）**：BORROWED alias 延迟退休——CoW 替换/源失效摘除时若
+    `pin_count>0`，alias 先从树摘除但保留源 `borrow_count` 与 `orphan_borrowed`
+    计数，末 pin 经 `ummu_chunk_put` 归零回调 `retire_borrowed` 才 `borrow_count--`
+    并 delete；`private_file_release` 遇 pinned orphan 置 `release_pending` 延迟
+    finalize（source inode 引用保活到末回调）。`mprotect` 私有转可写先
+    `filtered unmap BORROWED` 撤借用 PTE（保留 owned PTE）再 protect。punch/
+    truncate/release 通过 `inode_t::i_borrow_hold`（`i_lock` 保护）关借闸，与
+    alias 建立串行；源 chunk 仍只在 `borrow_count==0 && pin_count==0` 释放。
+    `host.refcount` 归零原子判定，ANON/PRIVATE 归零后拒绝 `ummu_host_get` 回升。
   - 将来若出现别的背衬（如显存窗口），继续加 host 类型，不硬塞进上面几种。
 
 ### 3.1 页索引结构选型（已定：基数树，H1.5 落地）

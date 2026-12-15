@@ -1,0 +1,20 @@
+# vfs_mmap_s4_smoke.txt — S4 收口矩阵验收（MP-09/10/11/12 + partial）
+#
+# 被测程序（userland/0.1/apps/）：
+#   · /tests/ummap_s4_smoke —— 主通过程序：
+#       MP-10 mprotect 私有只读→读写：先撤借用 PTE，写触发 CoW、源不变；
+#       MP-09 punch_hole：借页失效读洞零（i_size 内）、CoW 页保留私改值；
+#       MP-11 多 VMA 同源 inode：一处 CoW 不影响另一处；truncate 撤借不影响
+#             CoW 页（D4）；partial 100B 尾零；
+#       MP-12 unlink+close 后映射可用；全部 munmap 后 statfs 页/inode 回基线。
+#       → 打印 UMMAP_S4_SMOKE_OK，exit=0；
+#   · /tests/ummap_s4_exit —— 进程退出收尸：留映射直接 exit(0)，不 munmap；
+#       打印 UMMAP_S4_EXIT_ARMED；脚本观察 uexec reaped fpa_pages delta 与
+#       无 PANIC/UMMAP_FAIL。
+# 观测证据：excstat reset 后跑主程序；S4 主程序无 kill 用例，预期 reaped
+# exit=0、status=OK failed=0、无 PANIC。MP-13 多线程同借用页竞争在宿主
+# run_s4_closeout_host（4 线程）覆盖；跨核 SMP 另有 mmap_mt_smoke。
+excstat reset
+uexec /tests/ummap_s4_smoke 3000000
+uexec /tests/ummap_s4_exit 1000000
+excstat

@@ -36,6 +36,7 @@
 #include "ummu/content_tree.h"          /* content_tree（内联成员） */
 
 struct inode_t;
+class AddressSpace;
 
 /* 私有窗口的 EOF/尾零语义模式（R-02）：
  *   · ELF_TAIL：既有 ELF PT_LOAD 语义——窗口 [0, file_bytes) 来自源 inode，
@@ -63,6 +64,22 @@ struct private_file_t {
     uint64_t       file_bytes;    /* 窗口开头多少字节来自源 inode（span_file / partial） */
     private_file_mode_t mode = PRIVATE_FILE_ELF_TAIL;   /* EOF 语义模式（R-02） */
 
+    /* S2：挂在 source_inode->i_private_files 上的侵入节点。
+     * 值初始化 `{}` 即未入链（linked=false）。 */
+    Ktemplats::ListIntrusiveNode i_src_link{};
+
+    /* S4 延迟退休账目（保护：host.lock；release 期间另见注释）：
+     *   · orphan_borrowed：已从 pf 树摘除、但仍有在途 pin_count>0 的
+     *     BORROWED 别名数；这些别名仍持有源 borrow_count 引用，直到最后
+     *     一个 pin 经 ummu_chunk_put 归零后由 retire_borrowed 回调归还并
+     *     delete。
+     *   · release_pending / release_active：private_file_release 遇到
+     *     pinned orphan 时不立即销毁 pf（保住 source_inode 与 host），等
+     *     orphan 归零回调完成最终 unpublish/put/delete。 */
+    uint32_t       orphan_borrowed  = 0;
+    bool           release_pending  = false;
+    bool           release_active   = false;
+
     private_file_t() = default;
     private_file_t(const private_file_t&) = delete;
     private_file_t& operator=(const private_file_t&) = delete;
@@ -72,6 +89,17 @@ static_assert(offsetof(private_file_t, host) == 0,
               "content_host_t 必须是 private_file_t 的首成员（偏移 0）");
 static_assert(offsetof(private_file_t, tree) == sizeof(content_host_t),
               "content_tree 必须紧跟 content_host_t 内联（content_host_tree 约定）");
+
+/* S2：inode_t::i_private_files 的侵入链 hooks（offsetof 回投）。 */
+struct private_file_src_hooks {
+    static Ktemplats::ListIntrusiveNode& node(private_file_t& n) {
+        return n.i_src_link;
+    }
+    static private_file_t& owner(Ktemplats::ListIntrusiveNode& x) {
+        return *reinterpret_cast<private_file_t*>(
+            reinterpret_cast<char*>(&x) - offsetof(private_file_t, i_src_link));
+    }
+};
 
 /* ── 创建工厂（VFS 侧实现：src/vfs/private_file.cpp）──
  * 校验：
@@ -94,3 +122,15 @@ content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
 
 /* private_file_t 的 content_host_ops 表。 */
 const content_host_ops* vfs_private_file_host_ops();
+
+/* ── S3a：MAP_PRIVATE 只读提前罩（实现：src/vfs/private_file.cpp）──
+ * 扫描源 inode 在 [source_off, source_off+file_bytes) 内现成 RESIDENT
+ * order=0 且整页有效的 chunk，按 D7/§5.3 协议在 pf 树里建 BORROWED alias
+ * 并映射只读 PTE（prot.is_writeable 强制清 0）。非驻留/partial/越 EOF 页
+ * 跳过，留给后续 #PF 懒路径；不分配/不读盘、单页失败 best-effort 跳过。
+ * 调用方不得持 vm.lock / host.lock；实现内部锁内只快照+pin/记账，锁外调
+ * AddressSpace；所有 pin 必消费一次。仅用于只读 MAP_PRIVATE VMA（S3a 写
+ * VMA 不调用，保持旧私有复制路径）。 */
+KURD_t vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
+                                   uint64_t vbase, uint64_t bytes,
+                                   uint64_t vend, pgaccess prot);

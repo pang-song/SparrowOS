@@ -1,0 +1,15 @@
+# vfs_mmap_premap_smoke.txt — S1 MAP_SHARED 提前映射验收（MP-01）
+#
+# 被测：/tests/ummap_shared_premap
+#   · 写 128 页文件（源 inode 页缓存 128 页全部 RESIDENT）；
+#   · mmap(MAP_SHARED, PROT_READ|PROT_WRITE) 后立即逐字节读 128 页；
+#   · 内容一致输出 UMMAP_SHARED_PREMAPPED_OK，exit=0。
+# 观测证据：
+#   · `excstat reset` 后只跑本 uexec；退出后 `excstat` 的 vec14 Page Fault
+#     user 增量应远小于 128（仅启动/代码/栈等少量缺页）。若提前映射未生效，
+#     128 页读取会新增约 128 次用户 #PF。
+#   · uexec 收尾同时打印 obs pf=进入/#已解/斩杀，可交叉核对。
+# 说明：独立脚本，不改既有 vfs_mmap_smoke.txt。
+excstat reset
+uexec /tests/ummap_shared_premap 2000000
+excstat

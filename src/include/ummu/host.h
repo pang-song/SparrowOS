@@ -116,6 +116,47 @@ struct content_host_ops {
      * chunk_load_or_found 在缺页时拒绝）。private_file_t 不提供（仍走自身
      * window_size 的 range_ok）。 */
     bool (*range_page_ok)(content_host_t* h, uint64_t off, uint64_t len);
+
+    /* 可选：只查现成 RESIDENT chunk 并 pin（放在结构体末尾保持旧初始化兼容）。
+     * 语义（S1 MAP_SHARED 提前映射）：
+     *   · 只接受 `state == UMMU_CHUNK_RESIDENT && real_address != 0`；
+     *     洞 / 非驻留 / BORROWED 返回 nullptr 并写错误 KURD（PAGE_NOT_BACKED 类）；
+     *   · 绝不分配新页、不读盘、不触发 page_miss_alloc / readpage / swap-in；
+     *   · 成功返回已 pin 的 chunk，调用方必须消费一次（ummu_chunk_map 或
+     *     ummu_chunk_put(..., 0)）；失败不产生 pin；
+     *   · 调用方不得持 host.lock；实现内部只做短锁查找/pin；
+     *   · nullptr = 宿主不支持该可选能力（调用方按 miss/不支持降级）。 */
+    chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
+                                    KURD_t* out_kurd);
+
+    /* 可选：只读私有文件借用加载（S3a，放在末尾保持旧初始化兼容）。
+     * 仅当 VMA/请求为只读时由 ummu_faultin_page 优先调用；槽为空回退到
+     * chunk_load_or_found。语义同 chunk_load_or_found（get-or-fill + pin），
+     * 但满足「整页 file_bytes 且源 inode RESIDENT order=0」时可创建
+     * BORROWED alias（不分配私有帧）。可写 VMA 不调用本槽。 */
+    chunk* (*chunk_load_or_found_ro)(content_host_t* h, uint64_t off,
+                                     KURD_t* out_kurd);
+
+    /* 可选：退休一个已从宿主树摘下的 BORROWED alias 记录（S3a）。
+     * 实现负责按协议归还源 chunk borrow_count 并 delete c，绝不 FPA free
+     * 源物理帧；锁外调用（调用方已释放 host.lock）。旧 host 为 nullptr 时
+     * 通用路径只 delete 记录（同样不 free）。 */
+    void (*retire_borrowed)(content_host_t* h, chunk* c);
+
+    /* 可选：私有页写时 CoW（S3b，放在末尾保持旧初始化兼容）。
+     * 仅 CONTENT_PRIVATE_FILE 需要：把 off 处的借用页/未建页变成私有自有页。
+     *   · 命中 owned RESIDENT：pin++ 返回现有 chunk（不分配/不复制）；
+     *   · 命中 BORROWED alias：锁外分配私有帧、从源 resident paddr（或
+     *     vfs_inode_read_kernel 兜底）复制内容，锁序
+     *     i_lock(source) > source.host.lock > private.host.lock 提交替换
+     *     alias → owned RESIDENT，源 borrow_count--；
+     *   · 未命中（P=0,W=1 直写）：直接从源 resident paddr / read_kernel 播种
+     *     私有帧并插入 owned RESIDENT；不强制先建 alias。
+     * 成功返回已 pin（pin_count>=1）的新/现有 owned chunk，由调用方映射并
+     * 消费一次 pin；失败返回 nullptr + 错误 KURD，不产生 pin、不泄漏帧。
+     * 调用方不得持 host.lock；内部可分配/复制/读源（不得持任何 host.lock）。 */
+    chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
+                              KURD_t* out_kurd);
 };
 
 struct content_host_t {

@@ -34,6 +34,8 @@
 
 struct inode_sb_hooks;
 struct inode_hash_hooks;
+struct private_file_t;
+struct private_file_src_hooks;
 
 struct inode_t {
     /* ⚠️ 偏移 0：宿主纪律（ummu/host.h）。所有「页背衬宿主」必须把
@@ -58,6 +60,12 @@ struct inode_t {
     uint32_t              _pad;
 
     uint64_t              i_size;      /* [冻] 字节数；目录=条目数（后端定义） */
+    /* S4：源 inode 失效/回收期间的「禁止新建 BORROWED 别名」闸门。
+     * 受 i_lock 保护；punch_hole / truncate / release_all 在撤借/释放期间
+     * 递增，private_file_borrow_alias 在 i_lock 内复核 >0 则回退私有复制，
+     * 与 alias 建立串行（锁序不新增）。 */
+    uint32_t              i_borrow_hold;
+    uint32_t              _pad2;
     int64_t               i_atime_s;   /* [软] */
     uint32_t              i_atime_ns;  /* [软] */
     int64_t               i_mtime_s;   /* [软] */
@@ -74,6 +82,13 @@ struct inode_t {
     /* 本 inode 的所有 dentry 别名（弱链；dentry 才持引用）。
      * 注意：inode 这一侧是**链头**，节点在 dentry 的 d_alias_node 上。 */
     Ktemplats::ListIntrusive<dentry_t, dentry_alias_hooks> i_dentry_aliases;
+
+    /* S2 反指：所有以本 inode 为 source_inode 的 private_file_t（节点在
+     * private_file_t::i_src_link；hooks 定义见 vfs/private_file.h）。
+     * 保护锁复用 i_lock：只在锁内做 link/unlink/短快照，锁内不做
+     * unmap/分配/睡眠（锁序见 Docs/LockDiscipline.md）。 */
+    Ktemplats::ListIntrusive<private_file_t, private_file_src_hooks>
+        i_private_files;
 };
 
 static_assert(offsetof(inode_t, host) == 0,
@@ -120,3 +135,29 @@ void     vfs_inode_unpublish(inode_t* ino);
 
 /* inode 作为 content_host 的 ops 表（实现：src/vfs/inode_host.cpp）。 */
 const content_host_ops* vfs_inode_host_ops();
+
+/* ── S1：MAP_SHARED 提前映射 ──
+ * 扫描 inode host 中落在 binding 窗口 [host_off, host_off+bytes) ∩ [vbase,vend)
+ * 且页偏移 < i_size 的现成 RESIDENT chunk，逐个经 ummu_chunk_map 装 PTE。
+ * best-effort：不分配、不读盘；单块失败只跳过该块，由后续 #PF 兜底。
+ * 调用方不得持 vm.lock / host.lock（内部锁内只快照+pin，锁外调 AS）。
+ * 实现：src/vfs/inode_host.cpp。 */
+class AddressSpace;
+struct ummu_interval_t;
+KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
+                                 content_host_t* host, uint64_t host_off,
+                                 uint64_t bytes, uint64_t vend, pgaccess prot);
+
+/* ── S2：源 inode 失效遍历入口（骨架）──
+ * 源 inode 释放/失效前调用：对落在源偏移 [src_off_lo, src_off_hi) 内的
+ * BORROWED 借用页撤借 PTE + 删除 alias；已 CoW 的私有自有页一律保留
+ * （D4 宽松政策）。调用方已改好源 i_size/洞几何，且在任何源帧 free/release
+ * 之前调用。
+ * 遍历 src->i_private_files（i_lock 内短快照 + ummu_host_get 临时引用保活，
+ * 放锁后逐个处理并 put）；S3a 起对每个 pf 调
+ * ummu_host_unmap_range_filtered(BORROWED) 撤 PTE，成功后才删 alias 并
+ * 归还源 borrow_count；owned 私有页保留（D4）。
+ * 实现：src/vfs/private_file.cpp。 */
+KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
+                                             uint64_t src_off_lo,
+                                             uint64_t src_off_hi);

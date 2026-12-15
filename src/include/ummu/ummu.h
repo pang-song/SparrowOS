@@ -196,6 +196,41 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
                              uint64_t host_off_end,
                              ummu_unmap_result* res = nullptr);
 
+/* S3a：按 chunk.state 过滤的宿主范围撤 PTE。
+ *   · ALL      = 旧 ummu_host_unmap_range 行为（RESIDENT + BORROWED）；
+ *   · BORROWED = 只清私有树里的 BORROWED alias PTE（保留已 CoW owned 页，D4）；
+ *   · OWNED    = 只清 RESIDENT 自有页（不含 BORROWED）。
+ * 沿用两段式：host.lock 内快照几何 → 锁外清 PTE/TLB → 回 host.lock 按实际
+ * pte_cleared 扣 chunk.map_count。BORROWED 的几何用别名自身 in_window_off /
+ * order，物理基址统一经 chunk_phys_base（不把 real_address 当 paddr）。 */
+enum ummu_unmap_chunk_filter_t {
+    UMMU_UNMAP_ALL      = 0,
+    UMMU_UNMAP_BORROWED = 1,
+    UMMU_UNMAP_OWNED    = 2,
+};
+
+KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
+                                      uint64_t host_off_start,
+                                      uint64_t host_off_end,
+                                      ummu_unmap_chunk_filter_t filter,
+                                      ummu_unmap_result* res = nullptr);
+
+/* S4：mprotect 私有映射转可写前，快照 interval 在 [va_lo, va_hi) 内命中的
+ * CONTENT_PRIVATE_FILE binding 对应的 host 偏移子区间。调用方持 vm 锁
+ * （读/写均可）且只做短快照；每项成功时以 ummu_host_get 取了 host 临时引用
+ * （嵌套 host.lock，锁序 vm.lock > host.lock，不调用 AS），调用方放掉 vm 锁
+ * 后逐项调 ummu_host_unmap_range_filtered(BORROWED)，随后必须用
+ * ummu_host_put 归还引用。溢出/失败时本函数回滚已取引用并返回 0 + 错误 KURD。 */
+struct ummu_private_bind_desc {
+    content_host_t* host = nullptr;
+    uint64_t host_off_lo = 0;
+    uint64_t host_off_hi = 0;
+};
+
+uint32_t ummu_interval_snapshot_private_bindings(
+    ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
+    ummu_private_bind_desc* out, uint32_t cap, KURD_t* out_kurd);
+
 /* ── #PF 的主提交入口：把已 pin 的 chunk 映射进 AddressSpace ──
  *
  * 一次调用完成「写页表 → 实际新增页数记账 → 解除 pin」，调用方不再自己拼
@@ -228,6 +263,32 @@ struct ummu_chunk_map_result {
 
 KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
                       ummu_chunk_map_result* res = nullptr);
+
+/* ── S1：批量扫描宿主现成 RESIDENT chunk（MAP_SHARED 提前映射用）──
+ *
+ * 锁内只做页树快照 + pin，不分配 / 不读盘 / 不调 AddressSpace；调用方在锁外
+ * 逐条映射，映射失败/跳过也必须消费 pin（ummu_chunk_map 或 ummu_chunk_put）。
+ *
+ * 参数：
+ *   · off_lo / off_hi：宿主窗口内半开区间（4K 对齐，off_lo <= off_hi）；
+ *   · cursor：输入为本次扫描起点（首次传 off_lo），输出为下一批起点；
+ *     扫描完时置为 off_hi；
+ *   · out/cap：本批最多返回 cap 条；out[i].c 已 pin；
+ *   · out_kurd：参数错误写错误；成功写 success（包括 0 条）。
+ *
+ * 只返回 `RESIDENT && real_address != 0` 的 chunk；BORROWED / SWAPPED /
+ * FAULTING 等非 RESIDENT 条目不返回，但推进 cursor。返回本次实际返回条数。 */
+struct ummu_resident_snap {
+    uint64_t off = 0;      /* host 窗口偏移（chunk 基址，4K 对齐） */
+    uint64_t bytes = 0;    /* chunk 覆盖字节数（2^order * 4K） */
+    chunk*   c = nullptr;  /* 已 pin 的 chunk，由调用方消费 */
+};
+
+uint32_t ummu_host_scan_resident(content_host_t* h,
+                                 uint64_t off_lo, uint64_t off_hi,
+                                 uint64_t* cursor,
+                                 ummu_resident_snap* out, uint32_t cap,
+                                 KURD_t* out_kurd);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，

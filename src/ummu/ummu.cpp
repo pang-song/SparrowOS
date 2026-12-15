@@ -153,16 +153,31 @@ bool host_ref(content_host_t* h)
 {
     spinlock_interrupt_about_guard g(h->lock);
     if (h->refcount == UINT64_MAX) return false;
+    /* S4 refcount 0↔回升窗口：ANON/PRIVATE 宿主 refcount==0 表示已进入
+     * release 尾声，禁止重新借尸还魂；INODE 宿主 0 是正常活态（由 VFS
+     * i_count/i_nlink 决定生命周期），允许绑定/快照 0→1。 */
+    if (h->refcount == 0 && h->klass != CONTENT_INODE) return false;
     ++h->refcount;
     return true;
 }
 
-bool host_unref(content_host_t* h)
+/* 原子 unref + 归零判定；调用方据此在锁外调用 ops->release。 */
+bool host_unref_became_zero(content_host_t* h, bool* underflow)
 {
     spinlock_interrupt_about_guard g(h->lock);
-    if (h->refcount == 0) return false;
+    if (h->refcount == 0) {
+        if (underflow != nullptr) *underflow = true;
+        return false;
+    }
     --h->refcount;
-    return true;
+    return h->refcount == 0;
+}
+
+bool host_unref(content_host_t* h)
+{
+    bool underflow = false;
+    (void)host_unref_became_zero(h, &underflow);
+    return !underflow;
 }
 
 /* 回收一个已从页索引摘下的 chunk：可选释放 anon 物理页，然后 delete 记录。
@@ -173,6 +188,8 @@ uint64_t retire_chunk(chunk* c, bool free_physical)
 {
     if (c == nullptr) return 0;
     uint64_t freed = 0;
+    /* BORROWED 不拥有物理帧：绝不把 real_address（源 chunk*）当 paddr free。
+     * 源借用引用（borrow_count--）由调用方/宿主回调按协议归还。 */
     if (free_physical && c->state == UMMU_CHUNK_RESIDENT &&
         c->real_address != 0) {
         const uint64_t bytes = 4096ull << c->order;
@@ -668,9 +685,28 @@ KURD_t ummu_fetch_page_error(uint16_t reason)
 void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
 {
     if (host == nullptr || c == nullptr) return;
-    spinlock_interrupt_about_guard g(host->lock);
-    chunk_map_count_add(c, pte_new);
-    if (c->pin_count > 0) --c->pin_count;
+    chunk* orphan = nullptr;
+    {
+        spinlock_interrupt_about_guard g(host->lock);
+        chunk_map_count_add(c, pte_new);
+        if (c->pin_count > 0) --c->pin_count;
+        /* S4 延迟退休热点：已从宿主树摘除的 BORROWED 别名，最后一个 pin
+         * 归零时（且无残留 PTE map_count）交给宿主回调归还源 borrow_count
+         * 并 delete。回调必须在 host.lock 释放后调用（不得锁内 delete/重入）。 */
+        if (c->state == UMMU_CHUNK_BORROWED && c->pin_count == 0 &&
+            c->map_count == 0) {
+            chunk* live =
+                content_host_tree(host)->pages.find(c->in_window_off());
+            if (live != c) orphan = c;
+        }
+    }
+    if (orphan != nullptr) {
+        if (host->ops != nullptr && host->ops->retire_borrowed != nullptr) {
+            host->ops->retire_borrowed(host, orphan);
+        } else {
+            delete orphan;
+        }
+    }
 }
 
 /* ── #PF 主提交：写页表 + 记账 + 解除 pin，一次完成 ──
@@ -707,6 +743,79 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
     ummu_chunk_put(req->host, req->c, st.pte_new);
     if (res != nullptr) res->pages_new = st.pte_new;
     return k;
+}
+
+/* ── S1：批量扫描宿主现成 RESIDENT chunk ──
+ * 锁内只做 for_each_range 快照 + pin；BORROWED / 非驻留跳过并推进 cursor。
+ * cursor 只在返回的 chunk 之后（或跳过之后）前进；达到 cap 时停在下一个
+ * RESIDENT 条目的基址，下一批从该偏移继续，不重不漏。 */
+uint32_t ummu_host_scan_resident(content_host_t* h,
+                                 uint64_t off_lo, uint64_t off_hi,
+                                 uint64_t* cursor,
+                                 ummu_resident_snap* out, uint32_t cap,
+                                 KURD_t* out_kurd)
+{
+    if (out_kurd == nullptr) return 0;
+    if (h == nullptr || cursor == nullptr || out == nullptr || cap == 0 ||
+        off_lo > off_hi || (off_lo & 0xFFFull) != 0 ||
+        (off_hi & 0xFFFull) != 0) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return 0;
+    }
+    *out_kurd = ummu_fetch_page_success();
+
+    spinlock_interrupt_about_guard g(h->lock);
+
+    uint64_t scan_from = *cursor;
+    if (scan_from < off_lo) scan_from = off_lo;
+    if (scan_from >= off_hi) {
+        *cursor = off_hi;
+        return 0;
+    }
+
+    content_tree* tree = content_host_tree(h);
+    uint32_t n = 0;
+    bool stopped_cap = false;
+
+    tree->pages.for_each_range(scan_from, off_hi - scan_from, [&](chunk& c) {
+        if (stopped_cap) return false;
+        const uint64_t off = c.in_window_off();
+        if (off >= off_hi) return false;
+        if (c.order > 18) {
+            /* 坏 order：不返回、不 deref，保守跳到窗口尾避免死循环。 */
+            *cursor = off_hi;
+            return false;
+        }
+        const uint64_t cbytes = 4096ull << c.order;
+        const uint64_t c_hi = (off > UINT64_MAX - cbytes)
+                                  ? UINT64_MAX
+                                  : off + cbytes;
+        if (c_hi <= scan_from) return true;
+
+        if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
+            if (n >= cap) {
+                *cursor = off > scan_from ? off : scan_from;
+                stopped_cap = true;
+                return false;
+            }
+            ++c.pin_count;
+            out[n].off   = off;
+            out[n].bytes = cbytes;
+            out[n].c     = &c;
+            ++n;
+            uint64_t next = c_hi < off_hi ? c_hi : off_hi;
+            if (next > *cursor) *cursor = next;
+            return true;
+        }
+
+        /* 非 RESIDENT（含 BORROWED / 洞外的 SWAPPED/FAULTING）：跳过并推进。 */
+        uint64_t next = c_hi < off_hi ? c_hi : off_hi;
+        if (next > *cursor) *cursor = next;
+        return true;
+    });
+
+    if (!stopped_cap) *cursor = off_hi;
+    return n;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -792,8 +901,36 @@ struct host_unmap_task {
     pgaccess      prot{};
 };
 
+/* S3a：chunk 是否属于本次过滤撤 PTE 的范围。
+ *   · ALL      → RESIDENT(real!=0) + BORROWED；
+ *   · BORROWED → 仅 state==BORROWED；
+ *   · OWNED    → 仅 RESIDENT(real!=0)。
+ * 其它状态（SWAPPED/FAULTING）不参与。 */
+bool chunk_matches_unmap_filter(const chunk& c,
+                                ummu_unmap_chunk_filter_t filter)
+{
+    const bool owned = (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0);
+    const bool borrowed = (c.state == UMMU_CHUNK_BORROWED);
+    switch (filter) {
+    case UMMU_UNMAP_BORROWED: return borrowed;
+    case UMMU_UNMAP_OWNED:    return owned;
+    case UMMU_UNMAP_ALL:
+    default:                  return owned || borrowed;
+    }
+}
+
+/* 取撤 PTE 需要的物理基址：RESIDENT 用 real_address；BORROWED 必须经
+ * chunk_phys_base 解源 chunk（源非 RESIDENT 返回 0 → 调用方跳过坏记录，
+ * 绝不把源 chunk* 当 paddr）。 */
+uint64_t chunk_unmap_phys_base(const chunk& c)
+{
+    if (c.state == UMMU_CHUNK_BORROWED) return chunk_phys_base(c);
+    return c.real_address;
+}
+
 uint32_t host_unmap_collect_locked(content_host_t* host,
                                    uint64_t t_lo, uint64_t t_hi,
+                                   ummu_unmap_chunk_filter_t filter,
                                    host_unmap_task* out, uint32_t cap,
                                    bool* overflow)
 {
@@ -818,7 +955,10 @@ uint32_t host_unmap_collect_locked(content_host_t* host,
 
         const pgaccess prot = iv->prot;
         tree->pages.for_each([&](chunk& c) {
-            if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0) return true;
+            if (!chunk_matches_unmap_filter(c, filter)) return true;
+            if (c.order > 18) return true;
+            const uint64_t cbase = chunk_unmap_phys_base(c);
+            if (cbase == 0) return true;   /* 坏/非驻留源：不映射也不误解 paddr */
             const uint64_t cbytes = kUnmapPageSize << c.order;
             const uint64_t c_lo = c.in_window_off();
             const uint64_t c_hi = c_lo + cbytes;
@@ -834,7 +974,7 @@ uint32_t host_unmap_collect_locked(content_host_t* host,
             t.as = as;
             t.chunk_off = c_lo;
             t.vpn = (node.vbase + (lo - node.host_off)) >> 12;
-            t.ppn = (c.real_address + (lo - c_lo)) >> 12;
+            t.ppn = (cbase + (lo - c_lo)) >> 12;
             t.npages = (hi - lo) >> 12;
             t.prot = prot;
             return true;
@@ -897,8 +1037,10 @@ KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
 
             for (uint32_t i = 0; i < n; ++i) {
                 const chunk& c = batch[i];
-                if (c.state != UMMU_CHUNK_RESIDENT || c.real_address == 0)
-                    continue;
+                if (!chunk_matches_unmap_filter(c, UMMU_UNMAP_ALL)) continue;
+                if (c.order > 18) continue;
+                const uint64_t cbase = chunk_unmap_phys_base(c);
+                if (cbase == 0) continue;   /* BORROWED 源非驻留：坏记录跳过 */
 
                 const uint64_t cbytes = kUnmapPageSize << c.order;
                 const uint64_t c_lo = c.in_window_off();
@@ -908,7 +1050,7 @@ KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
                 if (hi <= lo) continue;
 
                 const uint64_t vpn = (node->vbase + (lo - node->host_off)) >> 12;
-                const uint64_t ppn = (c.real_address + (lo - c_lo)) >> 12;
+                const uint64_t ppn = (cbase + (lo - c_lo)) >> 12;
                 const uint64_t npages = (hi - lo) >> 12;
                 if (npages == 0) continue;
 
@@ -925,13 +1067,16 @@ KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
     return failed ? first_fail : ummu_success(UMMU_ERR::EVENTS::UNBIND);
 }
 
-KURD_t ummu_host_unmap_range(content_host_t* host,
-                             uint64_t host_off_start,
-                             uint64_t host_off_end,
-                             ummu_unmap_result* res)
+KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
+                                      uint64_t host_off_start,
+                                      uint64_t host_off_end,
+                                      ummu_unmap_chunk_filter_t filter,
+                                      ummu_unmap_result* res)
 {
     if (res != nullptr) res->pte_cleared = 0;
-    if (host == nullptr) {
+    if (host == nullptr ||
+        (filter != UMMU_UNMAP_ALL && filter != UMMU_UNMAP_BORROWED &&
+         filter != UMMU_UNMAP_OWNED)) {
         return ummu_error(UMMU_ERR::EVENTS::UNBIND,
                           UMMU_ERR::REASONS::INVALID_PARAM);
     }
@@ -967,8 +1112,9 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
                 const uint64_t bhi = b_hi < t_hi ? b_hi : t_hi;
                 if (bhi <= blo) continue;
                 tree->pages.for_each([&](chunk& c) {
-                    if (c.state != UMMU_CHUNK_RESIDENT ||
-                        c.real_address == 0) return true;
+                    if (!chunk_matches_unmap_filter(c, filter)) return true;
+                    if (c.order > 18) return true;
+                    if (chunk_unmap_phys_base(c) == 0) return true;
                     const uint64_t c_lo = c.in_window_off();
                     const uint64_t c_hi =
                         c_lo + (kUnmapPageSize << c.order);
@@ -988,8 +1134,8 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
         bool overflow = false;
         {
             spinlock_interrupt_about_guard g(host->lock);
-            ntasks = host_unmap_collect_locked(host, t_lo, t_hi, tasks, need,
-                                               &overflow);
+            ntasks = host_unmap_collect_locked(host, t_lo, t_hi, filter, tasks,
+                                               need, &overflow);
         }
         if (!overflow) break;
         delete[] tasks;
@@ -1011,6 +1157,77 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
 
     if (res != nullptr) res->pte_cleared = total_cleared;
     return failed ? first_fail : ummu_success(UMMU_ERR::EVENTS::UNBIND);
+}
+
+KURD_t ummu_host_unmap_range(content_host_t* host,
+                             uint64_t host_off_start,
+                             uint64_t host_off_end,
+                             ummu_unmap_result* res)
+{
+    /* 兼容包装：ALL（RESIDENT + BORROWED）。 */
+    return ummu_host_unmap_range_filtered(host, host_off_start, host_off_end,
+                                          UMMU_UNMAP_ALL, res);
+}
+
+/* S4：mprotect 私有映射可写前置快照（见 ummu.h 契约）。 */
+uint32_t ummu_interval_snapshot_private_bindings(
+    ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
+    ummu_private_bind_desc* out, uint32_t cap, KURD_t* out_kurd)
+{
+    if (out_kurd != nullptr) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+    }
+    if (iv == nullptr || out == nullptr || out_kurd == nullptr || cap == 0) {
+        return 0;
+    }
+    if (va_lo >= va_hi) {
+        *out_kurd = ummu_fetch_page_success();
+        return 0;
+    }
+
+    uint32_t n = 0;
+    KURD_t err{};
+    bool failed = false;
+    for (auto it = iv->bindings.begin();
+         it != iv->bindings.end() && !failed; ++it) {
+        binding_t& node = *it;
+        if (node.host == nullptr ||
+            node.host->klass != CONTENT_PRIVATE_FILE) {
+            continue;
+        }
+        const uint64_t b_lo = node.vbase;
+        const uint64_t b_hi = node.vbase + node.bytes;
+        const uint64_t lo = b_lo > va_lo ? b_lo : va_lo;
+        const uint64_t hi = b_hi < va_hi ? b_hi : va_hi;
+        if (hi <= lo) continue;
+        if (n >= cap) {
+            err = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
+            failed = true;
+            break;
+        }
+        KURD_t hk{};
+        if (error_kurd(ummu_host_get(node.host, hk))) {
+            err = hk;
+            failed = true;
+            break;
+        }
+        out[n].host = node.host;
+        out[n].host_off_lo = node.host_off + (lo - b_lo);
+        out[n].host_off_hi = node.host_off + (hi - b_lo);
+        ++n;
+    }
+
+    if (failed) {
+        for (uint32_t i = 0; i < n; ++i) {
+            KURD_t pk{};
+            (void)ummu_host_put(out[i].host, pk);
+            out[i] = ummu_private_bind_desc{};
+        }
+        *out_kurd = err;
+        return 0;
+    }
+    *out_kurd = ummu_fetch_page_success();
+    return n;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1071,10 +1288,80 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     const uint64_t off =
         (req->vaddr - req->vbase + req->host_off) & ~0xFFFull;
 
-    /* 按需取页：get-or-fill + pin。失败返回 nullptr 且 k 里是错误 KURD。 */
+    /* 按需取页：get-or-fill + pin。失败返回 nullptr 且 k 里是错误 KURD。
+     * S3b：
+     *   · private_file host + write_fault：优先走 chunk_cow_break（owned
+     *     命中/借用 alias CoW/P=0 直写播种），并把旧 alias 的只读 present
+     *     PTE 按两段式清掉（disable 记 pte_cleared → 扣 alias.map_count →
+     *     invalidate TLB），随后新私有帧由 ummu_chunk_map 写可写 PTE（新
+     *     chunk 按 pte_new 记 map_count）。
+     *   · 读请求（write_fault=false）或其它 host：优先可选 RO/借用槽，即使
+     *     VMA prot 可写也允许只读借用（BORROWED 映射强制 RO）；写请求否则
+     *     走 chunk_load_or_found。 */
     chunk* c = nullptr;
     KURD_t k{};
-    c = req->host->ops->chunk_load_or_found(req->host, off, &k);
+    bool had_old_alias = false;
+    const bool private_write =
+        req->write_fault && req->host->klass == CONTENT_PRIVATE_FILE &&
+        req->host->ops != nullptr &&
+        req->host->ops->chunk_cow_break != nullptr;
+    if (private_write) {
+        /* 快照旧 BORROWED alias（仅用于清旧 present PTE / 扣 map_count）。
+         * 锁内只拷值，放锁后调 AS（AS.lock 叶锁，不与 host.lock 同持）。 */
+        chunk* old_alias = nullptr;
+        uint64_t old_map_count = 0;
+        uint64_t old_phys = 0;
+        {
+            spinlock_interrupt_about_guard g(req->host->lock);
+            chunk* cur = content_host_tree(req->host)->pages.find(off);
+            if (cur != nullptr && cur->state == UMMU_CHUNK_BORROWED &&
+                cur->map_count > 0) {
+                const uint64_t phys = chunk_phys_base(*cur);
+                if (phys != 0) {
+                    old_alias = cur;
+                    old_map_count = cur->map_count;
+                    old_phys = phys;
+                }
+            }
+        }
+        if (old_alias != nullptr) {
+            had_old_alias = true;
+            const uint64_t va = req->vbase + (off - req->host_off);
+            const uint64_t vpn = va >> 12;
+            if (old_map_count == 1) {
+                vm_interval mi{};
+                mi.vpn    = vpn;
+                mi.ppn    = old_phys >> 12;
+                mi.npages = 1;
+                mi.access = req->prot;
+                vm_unmap_stats_t st{};
+                (void)req->as->disable_low_half_vm_interval(mi, &st);
+                if (st.pte_cleared > 0) {
+                    spinlock_interrupt_about_guard g(req->host->lock);
+                    chunk* cur = content_host_tree(req->host)->pages.find(off);
+                    if (cur == old_alias && cur->state == UMMU_CHUNK_BORROWED) {
+                        chunk_map_count_sub(cur, st.pte_cleared);
+                    }
+                }
+                (void)req->as->invalidate_low_half_range(vpn, 1);
+            } else {
+                /* 同一 alias 有多个 PTE（多绑定/切分）：必须把全部旧 PTE
+                 * 清掉并 TLB 失效，否则删掉 alias 记录会留下悬空旧 PTE。
+                 * 清不干净就中止本次 CoW（alias 记录保留，写 fault 失败）。 */
+                ummu_unmap_result ur{};
+                KURD_t uk = ummu_host_unmap_range_filtered(
+                    req->host, off, off + 4096, UMMU_UNMAP_BORROWED, &ur);
+                if (error_kurd(uk)) return uk;
+                if (ur.pte_cleared < old_map_count) return ensure_efault_kurd();
+            }
+        }
+        c = req->host->ops->chunk_cow_break(req->host, off, &k);
+    } else if (!req->write_fault && req->host->ops != nullptr &&
+               req->host->ops->chunk_load_or_found_ro != nullptr) {
+        c = req->host->ops->chunk_load_or_found_ro(req->host, off, &k);
+    } else {
+        c = req->host->ops->chunk_load_or_found(req->host, off, &k);
+    }
     if (c == nullptr) {
         return k;
     }
@@ -1086,7 +1373,14 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     }
     const uint64_t cbytes = 1ull << (12 + c->order);
     const uint64_t coff   = off & ~(cbytes - 1);
-    const uint64_t cphys  = c->real_address & ~(cbytes - 1);
+    /* BORROWED 统一经 chunk_phys_base 解源 chunk；返回 0（源非 RESIDENT /
+     * 坏记录）按坏 chunk 报错，绝不静默映射 paddr 0。 */
+    const uint64_t cbase  = chunk_phys_base(*c);
+    if (cbase == 0) {
+        ummu_chunk_put(req->host, c, 0);
+        return ensure_efault_kurd();
+    }
+    const uint64_t cphys  = cbase & ~(cbytes - 1);
 
     /* binding 的 host 起点必须页对齐（ummu_bind 已校验），按页取整计算。 */
     const uint64_t b_lo = req->host_off;
@@ -1115,9 +1409,21 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     mreq.phys_base = ppn << 12;
     mreq.npages    = (hi - lo) >> 12;
     mreq.prot      = req->prot;
+    /* BORROWED 别名永远只读映射（即使调用方 prot 带写，也不把源页映射成
+     * 可直接写；S3a 写 VMA 不会生成 BORROWED，这里是防御性硬约束）。 */
+    if (c->state == UMMU_CHUNK_BORROWED) mreq.prot.is_writeable = 0;
 
     ummu_chunk_map_result local{};
     KURD_t mk = ummu_chunk_map(&mreq, res != nullptr ? res : &local);
+    /* S4：写 fault 落到「已 owned 但 PTE 仍只读」的竞态页（无旧 alias 可撤，
+     * 例如并发 CoW winner 已提交但其它线程的旧只读 PTE/TLB 仍在）：enable
+     * 只重写 PTE 不会自动失效已缓存的只读 TLB 项，必须在锁外补一次定向
+     * TLB 失效，否则用户重试会无限重入 present 写 fault。map_count 由
+     * enable 的 pte_new（真实覆盖变化口径）维护，不重复计数。 */
+    if (private_write && !had_old_alias) {
+        (void)req->as->invalidate_low_half_range(cvirt >> 12,
+                                                 (hi - lo) >> 12);
+    }
     return mk;
 }
 
@@ -1195,14 +1501,15 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
     }
 
     ummu_faultin_req req{};
-    req.as       = p->as;
-    req.host     = host;
-    req.vbase    = vbase;
-    req.bytes    = bytes;
-    req.host_off = host_off;
-    req.vend     = vend;
-    req.vaddr    = vaddr;
-    req.prot     = prot;
+    req.as          = p->as;
+    req.host        = host;
+    req.vbase       = vbase;
+    req.bytes       = bytes;
+    req.host_off    = host_off;
+    req.vend        = vend;
+    req.vaddr       = vaddr;
+    req.prot        = prot;
+    req.write_fault = for_write;
 
     KURD_t k = ummu_faultin_page(&req, nullptr);
 
@@ -1270,14 +1577,16 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
         return kurd;
     }
 
-    /* 通用宿主释放：不假设具体宿主类型；refcount 递减在 host.lock 内
-     * （host_unref），归零后先放锁再调 ops->release（锁外）。 */
-    if (!host_unref(host)) {
+    /* 通用宿主释放：不假设具体宿主类型；refcount 递减与归零判定在同一
+     * host.lock 临界区内原子完成，归零后先放锁再调 ops->release（锁外）。 */
+    bool underflow = false;
+    const bool became_zero = host_unref_became_zero(host, &underflow);
+    if (underflow) {
         kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
                           UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
-    if (host->refcount != 0) {
+    if (!became_zero) {
         kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
         return kurd;
     }
@@ -1497,17 +1806,17 @@ KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd)
         return kurd;
     }
 
-    /* 放弃一个绑定引用。host_unref 独立取 host.lock（上面 rmap 锁块已退出）；
-     * 归零后的释放经 host->ops->release 在锁外调用（通用宿主，不 cast）。 */
-    if (!host_unref(h)) {
+    /* 放弃一个绑定引用；refcount 递减与归零判定在同一 host.lock 内原子完成
+     * （上面 rmap 锁块已退出），归零后的释放经 host->ops->release 在锁外调用。 */
+    bool underflow = false;
+    const bool became_zero = host_unref_became_zero(h, &underflow);
+    if (underflow) {
         /* 未持有的引用：refcount==0 还来 unbind，属内部账目错。
          * KURD 细分（PROXY_REF_UNDERFLOW）待设计方编排，这里先复用现有 reason。 */
         kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
         return kurd;
     }
-    /* 单用户线程 0.0.x：这里读 refcount 与上面的 unref 之间无并发写者；
-     * 0.3 多线程共享 AS 时需把「归零判定」并入 host.lock 原子操作（见草案 §9/§13）。 */
-    if (h->refcount != 0) {
+    if (!became_zero) {
         kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
         return kurd;
     }
@@ -1804,6 +2113,8 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 /* R-05：仍挂着 PTE（map_count != 0）的页同样不许当孤儿回收；
                  * 正常路径应在撤 PTE 时已精确扣减到 0。 */
                 if (c.map_count != 0) return true;
+                /* 被借用引用的源 chunk 不许回收（异常/并发保护）。 */
+                if (c.borrow_count != 0) return true;
                 if (proxy_rmap_covers(host, c.in_window_off())) return true;
                 victims[vn++] = &c;
                 return vn < kBatch;
@@ -1819,10 +2130,23 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         }
 
         /* 锁外做重活：物理页 free + delete 记录，与「锁内只摘链、锁外重活」
-         * 的既有模式一致（FreePagesAllocator 不睡眠，但这里避免长临界区）。 */
+         * 的既有模式一致（FreePagesAllocator 不睡眠，但这里避免长临界区）。
+         * BORROWED 绝不 free 源帧：经宿主可选回调归还源 borrow_count 后
+         * delete 记录（旧 host 无回调时仅 delete，同样不 free）。 */
         uint64_t freed = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            freed += retire_chunk(retired[i], /*free_physical=*/true);
+            chunk* c = retired[i];
+            if (c == nullptr) continue;
+            if (c->state == UMMU_CHUNK_BORROWED) {
+                if (host->ops != nullptr &&
+                    host->ops->retire_borrowed != nullptr) {
+                    host->ops->retire_borrowed(host, c);
+                } else {
+                    delete c;
+                }
+                continue;
+            }
+            freed += retire_chunk(c, /*free_physical=*/true);
         }
         if (is_anon) obs_anon_free(obs_current_process(), freed);
     }
