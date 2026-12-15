@@ -1,0 +1,20 @@
+# vfs_mmap_cow_smoke.txt — S3b MAP_PRIVATE 写时 CoW 验收
+#
+# 被测：
+#   · /tests/ummap_cow_smoke —— 主通过程序：
+#       MP-03 只读 MAP_PRIVATE 借用整页读；
+#       MP-04 可写 MAP_PRIVATE 读借 → present 写 fault CoW（映射见新值、
+#             pread 源保持旧值、同页再写内容正确）；
+#       MP-05 直接写未映射 partial 页（P=0 W=1 CoW，源不变、尾零）；
+#       MP-06 非驻留源页（稀疏洞）回退私有播种，写后源仍零；
+#       MP-11 同源 inode 两次 MAP_PRIVATE 互不影响；
+#       MP-08 已 CoW 页源 truncate 到页下后仍可读写（D4 保留）；
+#       user_mem write_span：getcwd 写只读借用私有页/未映射页触发 CoW/补页，
+#             源文件不变；→ 打印 UMMAP_COW_SMOKE_OK，exit=0。
+#   · /tests/ummap_cow_trunc_kill —— MP-07：只读借用页被源 truncate 缩到页下，
+#       再访问 → #PF 补页失败 kill（期望串口 UMMAP_COW_TRUNC_KILL_ARMED，
+#       termination kind=fault vec=14(PF) status=142，reaped exit=142）。
+# 判绿：UMMAP_COW_SMOKE_OK、kill 进程 fault vec=14、无 PANIC、
+#       SCRIPT_DONE status=OK failed=0。
+uexec /tests/ummap_cow_smoke 2000000
+uexec /tests/ummap_cow_trunc_kill 1000000

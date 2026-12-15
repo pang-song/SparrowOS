@@ -80,17 +80,28 @@ bool user_range_ok(uint64_t va, uint64_t n)
     return true;
 }
 
-/* 先走页表；PTE 缺失时按需补页一次再重试。
- * for_write=true 时补页核心会先看 VMA prot，只读映射直接 -EFAULT。
- * 补页失败或重试仍失败 → false（调用方统一报 EFAULT）。 */
+/* 先走页表；PTE 缺失或写方向遇到只读 present PTE 时按需补页一次再重试。
+ * for_write=true 时补页核心会先看 VMA prot，只写映射直接 -EFAULT。
+ * S3b：私有文件可写 VMA 的 present PTE 可能是只读 BORROWED alias 罩，
+ * walk 成功但 RW=0 不能直接判 EFAULT；必须走同一 ummu_ensure_page(
+ * for_write=true) → chunk_cow_break 做 CoW 替换 PTE 后重试写。
+ * 补页失败或重试仍失败 → false（调用方统一报 EFAULT，不 kill）。 */
 bool walk_or_faultin(process* p, uint64_t va, bool for_write, leaf_pte& out)
 {
-    if (walk_user_pte(p->as, va, out)) return true;
+    const bool present = walk_user_pte(p->as, va, out);
+    if (present) {
+        if (!for_write) return true;
+        if ((out.raw & PTE_US) != 0 && (out.raw & PTE_RW) != 0) return true;
+        /* present 但当前不可写：交给 ensure_page 的 for_write 分派（私有
+         * 借用页 CoW；只读 VMA / 不可补页 VMA 由 ensure_page 返回 EFAULT）。 */
+    }
 
     KURD_t ek = ummu_ensure_page(p, va & ~0xFFFull, for_write);
     if (error_kurd(ek)) return false;
 
-    return walk_user_pte(p->as, va, out);
+    if (!walk_user_pte(p->as, va, out)) return false;
+    if (!for_write) return true;
+    return (out.raw & PTE_US) != 0 && (out.raw & PTE_RW) != 0;
 }
 
 }  // namespace

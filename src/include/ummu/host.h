@@ -142,6 +142,21 @@ struct content_host_ops {
      * 源物理帧；锁外调用（调用方已释放 host.lock）。旧 host 为 nullptr 时
      * 通用路径只 delete 记录（同样不 free）。 */
     void (*retire_borrowed)(content_host_t* h, chunk* c);
+
+    /* 可选：私有页写时 CoW（S3b，放在末尾保持旧初始化兼容）。
+     * 仅 CONTENT_PRIVATE_FILE 需要：把 off 处的借用页/未建页变成私有自有页。
+     *   · 命中 owned RESIDENT：pin++ 返回现有 chunk（不分配/不复制）；
+     *   · 命中 BORROWED alias：锁外分配私有帧、从源 resident paddr（或
+     *     vfs_inode_read_kernel 兜底）复制内容，锁序
+     *     i_lock(source) > source.host.lock > private.host.lock 提交替换
+     *     alias → owned RESIDENT，源 borrow_count--；
+     *   · 未命中（P=0,W=1 直写）：直接从源 resident paddr / read_kernel 播种
+     *     私有帧并插入 owned RESIDENT；不强制先建 alias。
+     * 成功返回已 pin（pin_count>=1）的新/现有 owned chunk，由调用方映射并
+     * 消费一次 pin；失败返回 nullptr + 错误 KURD，不产生 pin、不泄漏帧。
+     * 调用方不得持 host.lock；内部可分配/复制/读源（不得持任何 host.lock）。 */
+    chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
+                              KURD_t* out_kurd);
 };
 
 struct content_host_t {

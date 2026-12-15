@@ -128,6 +128,7 @@ clean:
 	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
+	rm -f s3b_cow_host_test s3b_cow_host_test.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -439,6 +440,32 @@ run_s3a_borrow_host: s3a_borrow_host_test
 	./s3a_borrow_host_test
 
 .PHONY: run_s3a_borrow_host
+
+# ────────────────────────────────────────────────────────────────
+# s3b_cow_host_test — S3b MAP_PRIVATE 写时 CoW 宿主验收
+#   覆盖 chunk_cow_break（BORROWED→owned、owned 命中、直写无 alias、partial
+#   尾零、非驻留回退、坏源/越 EOF 回滚不泄漏）、可写 VMA 读借 RO PTE →
+#   present 写 fault PTE 替换（disable/cleared → invalidate → enable/pte_new、
+#   map_count 对称、TLB 失效）、ummu_ensure_page(for_write) 分派。
+# ────────────────────────────────────────────────────────────────
+S3B_COW_OBJS = s3b_cow_host_test.o host_inode_stubs.o \
+               ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+               ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+               ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+               ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+               ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+               ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+s3b_cow_host_test.o: s3b_cow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+s3b_cow_host_test: $(S3B_COW_OBJS)
+	$(CXX) -o $@ $(S3B_COW_OBJS)
+
+run_s3b_cow_host: s3b_cow_host_test
+	./s3b_cow_host_test
+
+.PHONY: run_s3b_cow_host
 
 # ────────────────────────────────────────────────────────────────
 # initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）

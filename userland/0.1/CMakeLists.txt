@@ -249,6 +249,10 @@ ul01_app(ummap_shared_premap apps/ummap_shared_premap/main.cpp)
 # S3a MAP_PRIVATE 只读借用罩验收：源页 resident → 只读 MAP_PRIVATE 借用；
 # partial 尾页回退 + 写 VMA 旧私有复制路径回归。
 ul01_app(ummap_private_borrow apps/ummap_private_borrow/main.cpp)
+# S3b MAP_PRIVATE 写时 CoW 验收：借用页写 fault/user_mem 写触发 CoW、
+# 直写未映射页、稀疏回退、多 VMA、源 truncate 后 CoW 页保留；kill 用例独立条目。
+ul01_app(ummap_cow_smoke apps/ummap_cow_smoke/main.cpp)
+ul01_app(ummap_cow_trunc_kill apps/ummap_cow_trunc_kill/main.cpp)
 
 # 2026-12-15：单进程多线程 file-backed mmap + 跨核 TLB shootdown 验收
 # （Docs/SparrowOS_user_call/mmap_mt_smp_tlb_shootdown_test_draft.md）。

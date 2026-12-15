@@ -60,11 +60,14 @@ static void double_fault_handler(x64_standard_context_v2* frame,uint64_t errcode
     panic_v2(frame, "kernel_context cause #DF(Double Fault)");
 }
 
-/* ── ring3 #PF 分类：只看 errcode + VMA 权限，不读 PTE ──
+/* ── ring3 #PF 分类：只看 errcode + VMA 权限 / 绑定宿主类别，不读 PTE ──
  * 返回非空 = 立刻终止的留证 tag；返回 nullptr = 可进 priv shadow（懒 #PF）。
- * P==1 一律不进 shadow：present 的 PTE 仍缺页意味着 COW / 写保护 / 取指违例 /
- * 保护位冲突 / 保留位被踩，都不是「补一条映射」能解决的事，留给后续代数。 */
-static const char* classify_ring3_pf(uint64_t errcode, const pgaccess& prot, bool bound)
+ * S3b：P==1 && W==1 仅在 VMA 可写且绑定 host 是 CONTENT_PRIVATE_FILE 时放行
+ * 到 handler（由 handler 验证 BORROWED alias 后做写时 CoW）；其余 present
+ * fault（RSVD / 只读写 / 取指 / 保护位 / 非 private 宿主写）仍立即终止，
+ * 留证 tag 维持原口径。 */
+static const char* classify_ring3_pf(uint64_t errcode, const pgaccess& prot,
+                                     bool bound, bool private_host)
 {
     const bool present = (errcode & (1ull << 0)) != 0;   // P
     const bool write   = (errcode & (1ull << 1)) != 0;   // W/R
@@ -73,7 +76,11 @@ static const char* classify_ring3_pf(uint64_t errcode, const pgaccess& prot, boo
 
     if (present) {
         if (rsvd) return "PF-rsvd";                      // 优先于其余 present 分类
-        if (write) return prot.is_writeable ? "PF-cow" : "PF-wronly";
+        if (write) {
+            if (!prot.is_writeable) return "PF-wronly";
+            if (bound && private_host) return nullptr;   // S3b：私有文件写时 CoW
+            return "PF-cow";
+        }
         if (ifetch) return "PF-ifetch";
         return "PF-prot";
     }
@@ -105,6 +112,7 @@ struct pf_vma_snapshot {
     ummu_fault_fn    fault = nullptr;
     pgaccess         prot{};
     bool             bound = false;  // cr2 落在某个 proxy binding 窗口内
+    bool             private_host = false;  // 绑定 host 是 CONTENT_PRIVATE_FILE
 };
 
 static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,vaddr_t liner_addr){
@@ -152,7 +160,10 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
                 snap.iv    = iv;
                 snap.fault = iv->fault;
                 snap.prot  = iv->prot;
-                snap.bound = (iv->find_binding(cr2) != nullptr);
+                binding_t* b = iv->find_binding(cr2);
+                snap.bound = (b != nullptr);
+                snap.private_host = (b != nullptr && b->host != nullptr &&
+                                     b->host->klass == CONTENT_PRIVATE_FILE);
             }
         }
 
@@ -163,7 +174,8 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
                             frame, errcode, cr2, true);
         }
 
-        const char* tag = classify_ring3_pf(errcode, snap.prot, snap.bound);
+        const char* tag = classify_ring3_pf(errcode, snap.prot, snap.bound,
+                                            snap.private_host);
         if (tag != nullptr) {
             obs_note_pf_killed(t);
             user_fault_kill(tag, x86_exceptions::PAGE_FAULT,

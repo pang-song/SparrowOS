@@ -217,6 +217,11 @@ struct content_host_t {
     PTE）；源失效/释放经反指链调 `ummu_host_unmap_range_filtered(BORROWED)` 撤 PTE
     并删 alias/还 `borrow_count--`，owned 私有页保留；源 chunk 释放前检查
     `borrow_count==0 && pin_count==0`，BORROWED 绝不 FPA free 源帧。
+    **S3b（2026-12-15）**：写 fault/`user_mem for_write` 经 `content_host_ops::chunk_cow_break`
+    把 alias 替换成 owned RESIDENT 私有页（锁外复制、源临时 pin、`i_lock >
+    source.host.lock > private.host.lock` 提交；失败回滚不泄漏）；present 写
+    fault 仅对可写私有文件 VMA 放行，旧只读 alias PTE 按 disable→invalidate→
+    enable 替换并对称记 map_count；新 owned 页不再依赖源 inode（D4 保留）。
   - 将来若出现别的背衬（如显存窗口），继续加 host 类型，不硬塞进上面几种。
 
 ### 3.1 页索引结构选型（已定：基数树，H1.5 落地）

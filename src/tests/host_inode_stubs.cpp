@@ -35,7 +35,7 @@ phyaddr_t FreePagesAllocator::alloc(uint64_t size, buddy_alloc_params params,
     (void)interval_type;
     void* p = nullptr;
     if (posix_memalign(&p, 4096, static_cast<size_t>(size)) != 0) return 0;
-    ++g_host_fpa_frames_outstanding;
+    __atomic_add_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
     kurd = KURD_t(result_code::SUCCESS, 0, module_code::MEMORY, 0, 0,
                   level_code::INFO, err_domain::CORE_MODULE);
     return static_cast<phyaddr_t>(reinterpret_cast<uintptr_t>(p));
@@ -46,9 +46,9 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     (void)size;
     (void)exact;
     if (base != 0) {
-        ++g_host_fpa_free_calls;
+        __atomic_add_fetch(&g_host_fpa_free_calls, 1, __ATOMIC_RELAXED);
         std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(base)));
-        --g_host_fpa_frames_outstanding;
+        __atomic_sub_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
     }
     return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY, 0, 0,
                   level_code::INFO, err_domain::CORE_MODULE);
@@ -127,6 +127,15 @@ bool host_fake_as_get_prot(uint64_t vpn, pgaccess* out)
     if (out == nullptr) return false;
     auto it = g_fake_prots.find(vpn);
     if (it == g_fake_prots.end()) return false;
+    *out = it->second;
+    return true;
+}
+
+bool host_fake_as_get_ppn(uint64_t vpn, uint64_t* out)
+{
+    if (out == nullptr) return false;
+    auto it = g_fake_ptes.find(vpn);
+    if (it == g_fake_ptes.end()) return false;
     *out = it->second;
     return true;
 }

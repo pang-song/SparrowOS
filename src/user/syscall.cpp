@@ -302,10 +302,12 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
         KURD_t pk = vfs_inode_premap_resident(
             p->as, iv, h, host_off, plan.bytes, iv->vend, iv->prot);
         (void)pk;
-    } else if (private_host != nullptr && !iv->prot.is_writeable) {
-        /* S3a：仅只读 MAP_PRIVATE VMA 提前罩源 inode 现成 RESIDENT 整页为
-         * BORROWED alias（只读 PTE）。可写 VMA 暂不提前罩，仍走旧私有复制
-         * 路径（S3b 再开放写时 CoW）。best-effort：失败留给 #PF。 */
+    } else if (private_host != nullptr) {
+        /* S3b：MAP_PRIVATE（含可写 VMA）提前罩源 inode 现成 RESIDENT 整页为
+         * BORROWED alias；vfs_private_premap_resident 强制 PTE 只读（即便
+         * VMA prot 可写，PTE 仍 RO 罩源页，写访问由 #PF 走 CoW）。只读/
+         * 可写 VMA 均可提前罩；非驻留/partial 跳过留给 #PF。best-effort：
+         * 失败留给 #PF，不使 mmap 失败。 */
         KURD_t pk = vfs_private_premap_resident(
             private_host, p->as, vbase, plan.bytes, iv->vend, iv->prot);
         (void)pk;

@@ -516,6 +516,20 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_borrow_smoke.txt"
     },
     {
+      "dest_path": "/tests/ummap_cow_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_cow_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_cow_trunc_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_cow_trunc_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_cow_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_cow_smoke.txt"
+    },
+    {
       "dest_path": "/tests/umt_aff_getcpu",
       "src": "${PROJECT_ROOT}/userland/0.1/build/umt_aff_getcpu",
       "permission": "0755"

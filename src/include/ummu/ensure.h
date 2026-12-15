@@ -37,6 +37,9 @@ struct process;
  *   vend     —— 所属 interval.vend（VMA 页边界）
  *   vaddr    —— 故障/目标线性地址（页内任意字节）
  *   prot     —— interval.prot（PTE 权限来源）
+ *   write_fault —— S3b 内部原因位（不改外部 ABI）：#PF W=1 或 user_mem
+ *                  write_span/for_write=true；缺省 false。只用于决定私有文件
+ *                  host 走 CoW break 还是只读借用 loader；不改变外部调用约定。
  */
 struct ummu_faultin_req {
     AddressSpace*   as       = nullptr;
@@ -47,6 +50,7 @@ struct ummu_faultin_req {
     uint64_t        vend     = 0;
     uint64_t        vaddr    = 0;
     pgaccess        prot{};
+    bool            write_fault = false;
 };
 
 /* 取一个非绑定引用，给跨锁的 host 保活用。内部包装 ummu.cpp 的 host_ref。

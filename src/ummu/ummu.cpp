@@ -1194,12 +1194,73 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
         (req->vaddr - req->vbase + req->host_off) & ~0xFFFull;
 
     /* 按需取页：get-or-fill + pin。失败返回 nullptr 且 k 里是错误 KURD。
-     * S3a：仅只读请求优先走可选 RO/借用槽（存在时）；可写 VMA 仍走原
-     * chunk_load_or_found 私有复制路径，不在此处生成 BORROWED alias。 */
+     * S3b：
+     *   · private_file host + write_fault：优先走 chunk_cow_break（owned
+     *     命中/借用 alias CoW/P=0 直写播种），并把旧 alias 的只读 present
+     *     PTE 按两段式清掉（disable 记 pte_cleared → 扣 alias.map_count →
+     *     invalidate TLB），随后新私有帧由 ummu_chunk_map 写可写 PTE（新
+     *     chunk 按 pte_new 记 map_count）。
+     *   · 读请求（write_fault=false）或其它 host：优先可选 RO/借用槽，即使
+     *     VMA prot 可写也允许只读借用（BORROWED 映射强制 RO）；写请求否则
+     *     走 chunk_load_or_found。 */
     chunk* c = nullptr;
     KURD_t k{};
-    if (!req->prot.is_writeable && req->host->ops != nullptr &&
-        req->host->ops->chunk_load_or_found_ro != nullptr) {
+    const bool private_write =
+        req->write_fault && req->host->klass == CONTENT_PRIVATE_FILE &&
+        req->host->ops != nullptr &&
+        req->host->ops->chunk_cow_break != nullptr;
+    if (private_write) {
+        /* 快照旧 BORROWED alias（仅用于清旧 present PTE / 扣 map_count）。
+         * 锁内只拷值，放锁后调 AS（AS.lock 叶锁，不与 host.lock 同持）。 */
+        chunk* old_alias = nullptr;
+        uint64_t old_map_count = 0;
+        uint64_t old_phys = 0;
+        {
+            spinlock_interrupt_about_guard g(req->host->lock);
+            chunk* cur = content_host_tree(req->host)->pages.find(off);
+            if (cur != nullptr && cur->state == UMMU_CHUNK_BORROWED &&
+                cur->map_count > 0) {
+                const uint64_t phys = chunk_phys_base(*cur);
+                if (phys != 0) {
+                    old_alias = cur;
+                    old_map_count = cur->map_count;
+                    old_phys = phys;
+                }
+            }
+        }
+        if (old_alias != nullptr) {
+            const uint64_t va = req->vbase + (off - req->host_off);
+            const uint64_t vpn = va >> 12;
+            if (old_map_count == 1) {
+                vm_interval mi{};
+                mi.vpn    = vpn;
+                mi.ppn    = old_phys >> 12;
+                mi.npages = 1;
+                mi.access = req->prot;
+                vm_unmap_stats_t st{};
+                (void)req->as->disable_low_half_vm_interval(mi, &st);
+                if (st.pte_cleared > 0) {
+                    spinlock_interrupt_about_guard g(req->host->lock);
+                    chunk* cur = content_host_tree(req->host)->pages.find(off);
+                    if (cur == old_alias && cur->state == UMMU_CHUNK_BORROWED) {
+                        chunk_map_count_sub(cur, st.pte_cleared);
+                    }
+                }
+                (void)req->as->invalidate_low_half_range(vpn, 1);
+            } else {
+                /* 同一 alias 有多个 PTE（多绑定/切分）：必须把全部旧 PTE
+                 * 清掉并 TLB 失效，否则删掉 alias 记录会留下悬空旧 PTE。
+                 * 清不干净就中止本次 CoW（alias 记录保留，写 fault 失败）。 */
+                ummu_unmap_result ur{};
+                KURD_t uk = ummu_host_unmap_range_filtered(
+                    req->host, off, off + 4096, UMMU_UNMAP_BORROWED, &ur);
+                if (error_kurd(uk)) return uk;
+                if (ur.pte_cleared < old_map_count) return ensure_efault_kurd();
+            }
+        }
+        c = req->host->ops->chunk_cow_break(req->host, off, &k);
+    } else if (!req->write_fault && req->host->ops != nullptr &&
+               req->host->ops->chunk_load_or_found_ro != nullptr) {
         c = req->host->ops->chunk_load_or_found_ro(req->host, off, &k);
     } else {
         c = req->host->ops->chunk_load_or_found(req->host, off, &k);
@@ -1334,14 +1395,15 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
     }
 
     ummu_faultin_req req{};
-    req.as       = p->as;
-    req.host     = host;
-    req.vbase    = vbase;
-    req.bytes    = bytes;
-    req.host_off = host_off;
-    req.vend     = vend;
-    req.vaddr    = vaddr;
-    req.prot     = prot;
+    req.as          = p->as;
+    req.host        = host;
+    req.vbase       = vbase;
+    req.bytes       = bytes;
+    req.host_off    = host_off;
+    req.vend        = vend;
+    req.vaddr       = vaddr;
+    req.prot        = prot;
+    req.write_fault = for_write;
 
     KURD_t k = ummu_faultin_page(&req, nullptr);
 
