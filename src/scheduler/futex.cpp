@@ -136,6 +136,21 @@ bool futex_block_prepare(task* t, x64_standard_context_v2* frame,
     return killed;
 }
 
+/* 摘掉等待者可能残留的 futex 超时节点。
+ * timer_cancel_sync 返回 failed 时节点仍留在属主核队列里，直接唤醒会让下次
+ * futex_wait 复用同一 task::timer_node 时撞上 rb.queued（duplicate timer node
+ * panic）。因此重试到 cancelled / already_fired（调用方保证任务上下文 IF=1）。 */
+void futex_cancel_wait_timer(task* v)
+{
+    if (v == nullptr || !v->timer_node.rb.queued) return;
+    for (;;) {
+        const ktime::cancel_result cr =
+            ktime::timer_cancel_sync(v->timer_node);
+        if (cr != ktime::cancel_result::failed) return;
+        if (!v->timer_node.rb.queued) return;
+    }
+}
+
 /* 公共唤醒：在桶锁内按 (as,uaddr) 精确认领至多 n 个，出锁后 cancel timer
  * 并 bq_flush_pending。n == ~0ull 时按 64 一批循环到桶空。 */
 uint64_t futex_wake_common(process* p, uint64_t uaddr, uint64_t n, bool may_cancel)
@@ -173,8 +188,8 @@ uint64_t futex_wake_common(process* p, uint64_t uaddr, uint64_t n, bool may_canc
 
         for (uint32_t i = 0; i < clamp.batch_count; ++i) {
             task* v = clamp.arr[i];
-            if (v != nullptr && may_cancel && v->timer_node.rb.queued)
-                (void)ktime::timer_cancel_sync(v->timer_node);
+            if (v != nullptr && may_cancel)
+                futex_cancel_wait_timer(v);
         }
 
         const uint32_t woke = clamp.batch_count;
@@ -262,8 +277,7 @@ bool futex_wake_killed(task* target)
         target->futex_claim = FUTEX_CLAIM_KILL;
     }
 
-    if (target->timer_node.rb.queued)
-        (void)ktime::timer_cancel_sync(target->timer_node);
+    futex_cancel_wait_timer(target);
 
     blocked_tasks_clamps_t clamp;
     clamp.arr[0]         = target;
