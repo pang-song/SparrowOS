@@ -510,6 +510,21 @@
       "dest_path": "/tests/mmap_mt",
       "src": "${PROJECT_ROOT}/userland/0.1/build/mmap_mt",
       "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_mt_trunc_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_mt_trunc_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_mt_mprotect_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_mt_mprotect_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_mt_munmap_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_mt_munmap_kill",
+      "permission": "0755"
     }
   ]
 }

@@ -271,3 +271,9 @@ add_custom_command(TARGET ul_${GEN_TAG}_mmap_mt POST_BUILD
     COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
             $<TARGET_FILE:ul_${GEN_TAG}_mmap_mt>
     COMMENT "strict ELF ABI check: mmap_mt")
+
+# 跨核 TLB kill 类场景：每个独立 uexec 进程，正确内核期望 #PF fault142
+# （termination kind=fault vec=14(PF) status=142 + reaped exit=142）。
+ul01_app(ummap_mt_trunc_kill apps/ummap_mt_trunc_kill/main.cpp)
+ul01_app(ummap_mt_mprotect_kill apps/ummap_mt_mprotect_kill/main.cpp)
+ul01_app(ummap_mt_munmap_kill apps/ummap_mt_munmap_kill/main.cpp)
