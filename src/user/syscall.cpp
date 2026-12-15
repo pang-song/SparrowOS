@@ -2517,6 +2517,18 @@ int64_t shadow_h_mmap(task*, process* p, x64_standard_context_v2* uf)
 }
 int64_t shadow_h_futex_wake(task* t, process* p, x64_standard_context_v2* uf)
 { return do_futex_wake(t, p, uf->rdi, uf->rsi); }
+int64_t shadow_h_mprotect(task*, process* p, x64_standard_context_v2* uf)
+{
+    /* mprotect 刷新 PTE 后需跨核 TLB shootdown（returnable IPI 要求线程态
+     * IF=1、不持 IF=0 临界区），故迁入 SHADOW_TABLE（priv_stack、IF=1）。 */
+    return do_mprotect(p, uf);
+}
+int64_t shadow_h_munmap(task*, process* p, x64_standard_context_v2* uf)
+{
+    /* 同 mprotect：撤 PTE 后跨核失效必须在线程态 IF=1 发 IPI/等 ACK，
+     * 不能留在 int 227 的 IF=0 直通路径。 */
+    return do_munmap(p, uf);
+}
 int64_t shadow_h_read(task*, process* p, x64_standard_context_v2* uf)
 { return do_read(p, uf); }
 int64_t shadow_h_close(task*, process* p, x64_standard_context_v2* uf)
@@ -2572,6 +2584,8 @@ struct shadow_entry {
 const shadow_entry SHADOW_TABLE[] = {
     { SPARROW_NR_WRITE,      shadow_h_write      },
     { SPARROW_NR_MMAP,       shadow_h_mmap       },
+    { SPARROW_NR_MPROTECT,   shadow_h_mprotect   },
+    { SPARROW_NR_MUNMAP,     shadow_h_munmap     },
     { SPARROW_NR_FUTEX_WAKE, shadow_h_futex_wake },
     { SPARROW_NR_READ,       shadow_h_read       },
     { SPARROW_NR_CLOSE,      shadow_h_close      },
@@ -2670,9 +2684,10 @@ inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; 
  *
  * M3.0 gate：write + futex_wake；**M3-3 起再加 read / close / lseek /
  * fstat / openat**（VFS 会睡眠拿锁，必须走影子）。0.2.2 起 **mmap** 也进
- * 影子表（文件 MAP_PRIVATE 需 vfs_fd_get 的 kmutex fd_lock）；class 0/2 与
- * class 1 的其他 nr（mprotect/munmap/brk/thread_spawn）保持旧直通路径；
- * 这些 VFS/文件 fd 路径 **不会**在 user_syscall_dispatch 里得到 IF=0 直通。
+ * 影子表（文件 MAP_PRIVATE 需 vfs_fd_get 的 kmutex fd_lock）；2026-12-15
+ * 起 **mprotect / munmap** 进影子表（跨核 TLB shootdown 的 returnable IPI
+ * 要求线程态 IF=1 且不得持 IF=0 临界区）；class 0/2 与 class 1 的其余 nr
+ * （brk / thread_spawn）保持旧直通路径。
  * ════════════════════════════════════════════════════════════════════════ */
 extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
 {
@@ -2682,7 +2697,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
     const uint64_t nr = sparrow_syscall_nr(entry_rax);
     /* 门：只放 SHADOW_TABLE 里的 nr 进来（与 shadow_main 的分派同源，§8 R1）。
-     * 其余 class 1（mprotect/munmap/brk/thread_spawn）仍走旧直通。 */
+     * 其余 class 1（brk / thread_spawn）仍走旧直通。 */
     if (!shadow_nr_handled(nr)) return false;
 
     /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。
@@ -2894,7 +2909,11 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             ret = -EINVAL_V;
             break;
         }
-        ret = do_mprotect(p, frame);
+        /* 已迁入 SHADOW_TABLE：正常路径在 priv_stack（IF=1）由 shadow_main 调
+         * do_mprotect；到不了这里即缺少影子上下文，不能在 IF=0 做跨核失效。 */
+        pr_warn("[usys] mprotect: no shadow context (t=%llu) -> ENOSYS\n",
+                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
+        ret = -ENOSYS_V;
         break;
 
     case SPARROW_NR_MUNMAP:
@@ -2904,7 +2923,9 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             ret = -EINVAL_V;
             break;
         }
-        ret = do_munmap(p, frame);
+        pr_warn("[usys] munmap: no shadow context (t=%llu) -> ENOSYS\n",
+                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
+        ret = -ENOSYS_V;
         break;
 
     case SPARROW_NR_BRK:
