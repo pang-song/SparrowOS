@@ -123,7 +123,7 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
     {
         spinlock_interrupt_about_guard ig(src->i_lock);
         bool eligible = false;
-        if (src->i_borrow_hold == 0 &&
+        if (__atomic_load_n(&src->i_borrow_hold, __ATOMIC_ACQUIRE) == 0 &&
             src->i_size >= pf->source_off &&
             src->i_size - pf->source_off >= kPageSize &&
             off <= (src->i_size - pf->source_off) - kPageSize) {
@@ -221,15 +221,15 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
                     chunk* c = victims[i];
                     victims[i] = pf->tree.pages.erase(c->in_window_off());
                     if (victims[i] == nullptr) continue;
-                    if (c->pin_count == 0) {
-                        /* 无在途 pin：可在源锁内立即归还 borrow 引用。 */
+                    if (c->pin_count == 0 && c->map_count == 0) {
+                        /* 无在途 pin 且无残留 PTE：可在源锁内立即归还 borrow。 */
                         chunk* bsrc = chunk_borrow_source(*c);
                         if (bsrc != nullptr && bsrc->borrow_count > 0) {
                             --bsrc->borrow_count;
                         }
                         retired_now[rn++] = c;
                     } else {
-                        /* 在途 pin：保留 borrow 引用，交给 pin 归零回调退休。 */
+                        /* 在途 pin / 残留 PTE：保留 borrow 引用，交给归零回调。 */
                         ++pf->orphan_borrowed;
                     }
                 }
@@ -536,10 +536,10 @@ void private_file_release(content_host_t* h)
                 batch[i] = c;
                 if (c == nullptr) continue;
                 if (c->state == UMMU_CHUNK_BORROWED) {
-                    if (c->pin_count == 0) {
+                    if (c->pin_count == 0 && c->map_count == 0) {
                         borrow_now[bn++] = c;
                     } else {
-                        /* 在途 pin：保留源 borrow_count，等 pin 归零回调退休。 */
+                        /* 在途 pin / 残留 PTE：保留源 borrow_count，等归零回调。 */
                         ++pf->orphan_borrowed;
                     }
                 } else if (c->state == UMMU_CHUNK_RESIDENT &&
@@ -624,6 +624,33 @@ void private_file_retire_borrowed(content_host_t* h, chunk* c)
         }
     }
     if (finalize) private_file_finalize(pf);
+}
+
+/* S4 源失效竞态修复：BORROWED alias 的 PTE 映射提交门。
+ * 调用前 ummu_faultin_page 已写 PTE（est.pte_new 页）；在 host.lock 内复核：
+ *   · alias 仍在私有树（find(off)==c）且仍为合法 BORROWED（源 resident）；
+ *   · 源 inode 借闸 i_borrow_hold == 0（punch/truncate 失效窗口外）。
+ * 两者都满足才提交 map_count += pte_new、pin--；否则不改账、不消费 pin，
+ * 调用方撤销 PTE 后 ummu_chunk_put(...,0) 并重试补页。atomic acquire 读
+ * i_borrow_hold 与 inode_borrow_gate 的 acq_rel 写配对。 */
+bool private_file_borrow_map_commit(content_host_t* h, chunk* c,
+                                    uint64_t pte_new)
+{
+    if (h == nullptr || c == nullptr) return false;
+    private_file_t* pf = host_as_private_file(h);
+    spinlock_interrupt_about_guard g(h->lock);
+    if (c->state != UMMU_CHUNK_BORROWED) return false;
+    chunk* live = pf->tree.pages.find(c->in_window_off());
+    if (live != c) return false;
+    if (classify_pf_hit(c) != pf_hit_t::borrowed) return false;
+    inode_t* src = pf->source_inode;
+    if (src == nullptr ||
+        __atomic_load_n(&src->i_borrow_hold, __ATOMIC_ACQUIRE) != 0) {
+        return false;
+    }
+    chunk_map_count_add(c, pte_new);
+    if (c->pin_count > 0) --c->pin_count;
+    return true;
 }
 
 /* ── S3b：MAP_PRIVATE 写时 CoW（chunk_cow_break）──
@@ -953,6 +980,7 @@ const content_host_ops g_private_file_host_ops = {
     .chunk_load_or_found_ro = private_file_chunk_load_or_found_ro,
     .retire_borrowed        = private_file_retire_borrowed,
     .chunk_cow_break        = private_file_chunk_cow_break,
+    .borrow_map_commit      = private_file_borrow_map_commit,
 };
 } // namespace
 

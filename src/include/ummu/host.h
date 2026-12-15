@@ -157,6 +157,19 @@ struct content_host_ops {
      * 调用方不得持 host.lock；内部可分配/复制/读源（不得持任何 host.lock）。 */
     chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
                               KURD_t* out_kurd);
+
+    /* 可选：BORROWED alias 的 PTE 映射提交门（S4 源失效竞态修复，放在末尾
+     * 保持旧初始化兼容）。ummu_faultin_page 对 BORROWED chunk 走两段式：
+     *   enable_low_half_vm_interval 写 PTE → 调本回调提交 map_count/pin。
+     * 实现需在 host.lock 内原子复核：
+     *   · alias 仍在宿主树（find(off) == c）且 state==BORROWED/源仍有效；
+     *   · 源失效借闸（如 private_file 的 source_inode->i_borrow_hold）未关。
+     * 成立：map_count += pte_new、pin_count--，返回 true（消费 pin）；
+     * 不成立：不改 map_count/pin，返回 false；调用方必须撤销刚写的 PTE
+     * （disable + TLB 失效）并自行 ummu_chunk_put(h, c, 0)，然后重试补页。
+     * 这样 punch/truncate 的 filtered unmap 之后不会再落下新的 BORROWED PTE，
+     * 也不会在 alias 已被源失效摘除/归还 borrow 后继续映射旧源帧。 */
+    bool (*borrow_map_commit)(content_host_t* h, chunk* c, uint64_t pte_new);
 };
 
 struct content_host_t {

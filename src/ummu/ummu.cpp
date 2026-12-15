@@ -1298,6 +1298,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
      *   · 读请求（write_fault=false）或其它 host：优先可选 RO/借用槽，即使
      *     VMA prot 可写也允许只读借用（BORROWED 映射强制 RO）；写请求否则
      *     走 chunk_load_or_found。 */
+    for (;;) {
     chunk* c = nullptr;
     KURD_t k{};
     bool had_old_alias = false;
@@ -1413,6 +1414,38 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
      * 可直接写；S3a 写 VMA 不会生成 BORROWED，这里是防御性硬约束）。 */
     if (c->state == UMMU_CHUNK_BORROWED) mreq.prot.is_writeable = 0;
 
+    /* S4 源失效竞态修复：BORROWED alias 的 PTE 映射必须与源失效借闸
+     * （i_borrow_hold）原子复核。先 enable PTE，再由 host 的
+     * borrow_map_commit 在 host.lock 内复核 alias 仍在树且闸门未关：
+     *   · 通过：提交 map_count/pin，返回；
+     *   · 不通过：撤销刚写的 PTE/TLB、归还 pin（不改 map_count），重试补页。
+     * 这样 punch/truncate 的 filtered unmap 之后不会再落下悬空 BORROWED PTE，
+     * 也不会在 alias 已被摘除/borrow 已归还后继续映射旧源帧。 */
+    if (c->state == UMMU_CHUNK_BORROWED && req->host->ops != nullptr &&
+        req->host->ops->borrow_map_commit != nullptr) {
+        vm_interval mi{};
+        mi.vpn    = cvirt >> 12;
+        mi.ppn    = ppn;
+        mi.npages = (hi - lo) >> 12;
+        mi.access = mreq.prot;
+        vm_map_stats_t est{};
+        KURD_t ek = req->as->enable_low_half_vm_interval(mi, &est);
+        if (!req->host->ops->borrow_map_commit(req->host, c, est.pte_new)) {
+            /* 只撤销本次新写入的 PTE（pte_new>0）；pte_new==0 表示别人已写，
+             * 不替其做无记账的 disable，交由源失效的 filtered unmap 清。 */
+            if (est.pte_new > 0) {
+                vm_unmap_stats_t ust{};
+                (void)req->as->disable_low_half_vm_interval(mi, &ust);
+                (void)req->as->invalidate_low_half_range(mi.vpn, mi.npages);
+            }
+            ummu_chunk_put(req->host, c, 0);
+            asm volatile("pause" ::: "memory");
+            continue;
+        }
+        if (res != nullptr) res->pages_new = est.pte_new;
+        return ek;
+    }
+
     ummu_chunk_map_result local{};
     KURD_t mk = ummu_chunk_map(&mreq, res != nullptr ? res : &local);
     /* S4：写 fault 落到「已 owned 但 PTE 仍只读」的竞态页（无旧 alias 可撤，
@@ -1425,6 +1458,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
                                                  (hi - lo) >> 12);
     }
     return mk;
+    }
 }
 
 /* ── 进程上下文补页（user_mem copy 路径）──

@@ -285,13 +285,20 @@ struct inode_borrow_gate {
     explicit inode_borrow_gate(inode_t* i) : ino(i) {
         if (ino != nullptr) {
             spinlock_interrupt_about_guard g(ino->i_lock);
-            ++ino->i_borrow_hold;
+            __atomic_add_fetch(&ino->i_borrow_hold, 1u, __ATOMIC_ACQ_REL);
         }
     }
     ~inode_borrow_gate() {
         if (ino != nullptr) {
             spinlock_interrupt_about_guard g(ino->i_lock);
-            if (ino->i_borrow_hold > 0) --ino->i_borrow_hold;
+            uint32_t cur = __atomic_load_n(&ino->i_borrow_hold,
+                                           __ATOMIC_ACQUIRE);
+            while (cur > 0 &&
+                   !__atomic_compare_exchange_n(&ino->i_borrow_hold, &cur,
+                                                cur - 1u, false,
+                                                __ATOMIC_ACQ_REL,
+                                                __ATOMIC_ACQUIRE)) {
+            }
         }
     }
     inode_borrow_gate(const inode_borrow_gate&) = delete;
