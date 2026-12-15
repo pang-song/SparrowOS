@@ -39,6 +39,7 @@
 | **D4** | **宽松政策（设计方拍板）**：已 CoW 的私有页在源文件 `truncate` 后**遗弃源文件归属但保留** | 源 inode `truncate` 缩小 / `punch_hole` / page-cache 失效时，只撤「未 CoW、仍借用源 inode 帧」的 PTE 并断开借用；**已 CoW 的 `private_file_t` 自有页不撤、不释放、内容保留**，即使源文件已缩短到该页之下。未 CoW 的借用页被撤后再次访问 → 走 #PF，由现有 `private_file_t` EOF 判定拒绝（当前无 SIGBUS，沿用 `ummu_fault_kill_current` 杀进程口径） |
 | **D5** | `inode_t` 增加反指 `private_file_t` 的侵入式链表 | 作为源 inode 失效时找到所有 `private_file_t` 的权威入口；不采用「源 inode 不反查、只靠 #PF」的无反查方案（已确认安全上不可行） |
 | **D6** | 本次不做 fork / 匿名页 COW / 通用 shared_page_t 身份 | 仅做 file-backed `MAP_PRIVATE`（`private_file_t`）的借用与 CoW；匿名 `pure_mem_t`、`MAP_SHARED` 写时 CoW（不适用）、fork COW 留后续 |
+| **D7** | `BORROWED` 别名的表达：复用 `chunk.real_address` 存**源 chunk 指针**；`chunk` 新增独立 `borrow_count` 字段；`alias.map_count` 只记 private host 自己的 PTE 数，**不**继承进源 chunk 的 `map_count` | `state = UMMU_CHUNK_BORROWED` 时 `real_address` 不再是 paddr；通过 `chunk_borrow_source()` / `chunk_phys_base()` 统一解码。源 chunk 的 `borrow_count > 0` 表示有别名借用，禁止迁移/回收/换出/释放；源 `map_count` 仍只记直接 MAP_SHARED 的 PTE 数 |
 
 ### 0.2 明确不做
 
@@ -111,7 +112,7 @@
    - 模式/权限允许覆盖（`mmap` 提前罩按 VMA prot 读权限；PTE 永远映射为只读——即使 VMA prot 可写）；
 4. 创建 `private_file_t` 树内的**借用别名 chunk**（§3.2）：
    - 指向源 inode chunk 的 paddr；
-   - 记录源 chunk 借用引用（pin / borrow ref）；
+   - 记录源 chunk 借用引用（源 chunk `borrow_count++`）；
    - `state = UMMU_CHUNK_BORROWED`；
 5. 用 `ummu_chunk_map` 把该页映射到私有 VMA：
    - `req.host = &private_file->host`（记账落 alias）；
@@ -132,7 +133,7 @@
    - 锁外分配私有帧并复制源 paddr（或 `read_kernel` 兜底），创建私有 RESIDENT chunk；
    - 在 `private_file_t` 树中把该偏移的 alias 替换为私有 chunk（失败回滚）；
    - 撤旧 PTE + 本地/远端 TLB 失效，再映射新私有帧可写（或原子替换 PTE 后失效；实现时按 AddressSpace 能力选最简安全路径）；
-   - 旧 alias 的 `map_count` 扣减、新 chunk 的 `map_count` 增加；释放 alias 持有的源 borrow pin；
+   - 旧 alias 的 `map_count` 扣减、新 chunk 的 `map_count` 增加；释放 alias 持有的源借用引用（源 chunk `borrow_count--`）；
    - 若竞争/页已被别的线程 CoW：重新查树验证状态，复用胜者帧/失败回滚，不重复计费。
 3. **`user_mem` 内核写拷贝路径**：
    - `write_span` 遇到 private 映射的可写 VMA 但 PTE 只读借用时，不能只按「PTE RW=0 → EFAULT」返回；
@@ -148,7 +149,7 @@
 
 | 源操作 | 对 `private_file_t` 的处理 | 对已 CoW 页 |
 |---|---|---|
-| `truncate` 缩小 | 对 `[round_up(new_size, 4K), window 末尾)` 内的 **BORROWED** alias：撤 PTE + TLB 失效、删 alias 记录、归还源 borrow pin | **保留 PTE 与私有帧/记录**，内容继续可读可写（宽松政策）；即使位于新 EOF 之后也不 kill |
+| `truncate` 缩小 | 对 `[round_up(new_size, 4K), window 末尾)` 内的 **BORROWED** alias：撤 PTE + TLB 失效、删 alias 记录、源 chunk `borrow_count--` | **保留 PTE 与私有帧/记录**，内容继续可读可写（宽松政策）；即使位于新 EOF 之后也不 kill |
 | `truncate` 缩小最后部分页 `[new_size, page_end)` | 源 inode 继续按既有逻辑零化源页尾；借用别名只读映射源页，若该页仍是源页且保留在页内则看到零尾（不额外改 alias） | 保留私有页（私有页在 CoW 时已按旧内容复制） |
 | `fallocate(PUNCH_HOLE)` | 对与 `[off, off+len)` 相交的 BORROWED alias：撤 PTE、删 alias；后续读缺页按新内容/洞走正常路径 | **保留**（与 Linux hole-punch 一致） |
 | page cache invalidate / 未来 `evict`/swap-out | 释放/换出源 chunk 前，对该源页范围撤 BORROWED alias 的 PTE 并断借用；已 CoW 页无关 | **保留** |
@@ -220,28 +221,50 @@ struct private_file_t {
 - **注销**：`private_file_release` 在 `delete pf` 之前、`vfs_inode_put(src)` 之前摘链；必须幂等（未入链时 erase 返回 false 不报错）；
 - **inode 销毁防御**：`vfs_inode_try_destroy` 检查 `i_private_files.empty()`；正常因 `private_file_t` 持有源 inode 引用而必为空，非空视为账目违约（日志/拒绝销毁，不静默漏链）。
 
-### 3.2 `chunk` 借用状态与字段
+### 3.2 `chunk` 借用状态与字段（已落头文件）
 
-在 `src/include/ummu/chunk.h`（对齐 `chunk` 构造/大小 static_assert）：
+`src/include/ummu/chunk.h` 已按 D7 增加：
 
 - `ummu_chunk_state_t` 增加：
   ```cpp
   UMMU_CHUNK_BORROWED = 3,   /* private_file_t 借用源 inode 页（只读别名） */
   ```
-- `struct chunk` 增加源借用来源：
+- `real_address` 语义扩展：`BORROWED` 时**存源 inode chunk 指针**（`uint64_t` 装指针，非拥有反指），不再存 paddr；其它状态口径不变（`RESIDENT=paddr`、`SWAPPED=槽位编码待定`）；
+- `struct chunk` 新增独立字段：
   ```cpp
-  chunk* borrowed_from = nullptr;   /* 仅 BORROWED：源 inode 页 chunk；非拥有反指 */
+  uint32_t borrow_count = 0;   /* 源 chunk 的借用引用计数 */
   ```
-  （字段布局变化必须同步 `static_assert(sizeof(chunk) == ...)`；所有 `new chunk{}` 值初始化确保指针为空。）
-- 借用语义：
-  - `BORROWED` 记录**不拥有**物理帧：`retire_chunk` / `private_file_release` / hole sweep 遇到 `BORROWED` 绝不能对 `real_address` 调 FPA free；
-  - 释放 BORROWED 记录时：归还 `borrowed_from` 的 borrow pin（下称 borrow ref），然后 `delete c`；
-  - `borrowed_from` 生命周期：源 inode 页被删除前必须先通过 §3.3 失效路径撤掉所有 alias；`pin/borrow ref` 期间源页不得被 swap-out / reclaim；`release_all_ge` 等释放路径必须尊重 pin（见 §5 并发）；
-  - 可选：若实现过重，可将 `borrowed_from` 改为独立 `borrow_ref` 计数 + 由 inode 反查链按 source_off 释放，但保留反指更利于释放 borrow pin。
-- `chunk.map_count` / `pin_count` 口径：
-  - alias 自己计私有 VMA 的 PTE 数（`ummu_chunk_map` 走 alias）；
-  - 源 chunk 的 `pin_count` 加一作为 borrow ref（或新增独立 `borrow_count`；首版用独立字段更清晰，避免和 #PF/DMA pin 语义混淆——若新增 `uint32_t borrow_count`，`release_all_ge`/swap 回收同样要跳过 `borrow_count>0` 的源页）；
-  - 具体选 `pin_count` 复用还是新增 `borrow_count` 在编码前按 LockDiscipline/swap 草案再确认，但**必须区分「借用不可换出/不可释放」与「#PF 在途 pin」的调试口径**。
+  `sizeof(chunk)` 从 24B 增至 32B；同步 `static_assert(sizeof(chunk) == 32)` 与指针宽度断言；所有 `new chunk{}` 值初始化，构造纪律不变；
+- 集中解码辅助（禁止调用点直接按 `BORROWED` 状态 cast `real_address`）：
+  ```cpp
+  inline chunk* chunk_borrow_source(const chunk& c) noexcept;
+  inline uint64_t chunk_phys_base(const chunk& c) noexcept;
+  ```
+  - `chunk_borrow_source`：仅 `BORROWED` 且 `real_address != 0` 时返回源 `chunk*`，否则 `nullptr`；
+  - `chunk_phys_base`：`BORROWED` 时解到源 chunk；源非 `RESIDENT` 返回 0（调用方按坏 chunk 处理）；其它状态返回 `real_address`。
+
+借用语义（D7）：
+
+- 别名 `order` 首版固定为 `0`；源 inode chunk 首版也要求 `order == 0`（当前 inode host 全部 order=0）。遇到源 `order != 0` 或源非 `RESIDENT`：**回退私有复制路径，不创建 alias**；
+- `BORROWED` 记录**不拥有**物理帧：
+  - `retire_chunk` / `private_file_release` / hole sweep 遇到 `BORROWED` 绝不能对 `real_address` 调 FPA free；
+  - 释放/退休 alias 时：锁内对源 chunk `borrow_count--`，然后 `delete c`；
+- 创建 alias 时：锁内对源 chunk `borrow_count++`；alias 自身 `borrow_count` 保持 0；
+- `borrow_count > 0` 的源 chunk：不得迁移/回收/换出/释放；源 `truncate`/`punch_hole`/invalidate/未来 swap-out **必须先**通过 §3.3/§4.4 失效路径清掉 alias（撤 PTE、删 alias、`borrow_count--`），再释放源帧；
+- 源 inode 页被删除前若仍有 alias，必须中止/等待/重试失效，禁止先 free 后报错（见 §5 并发）；
+- `borrow_count` 与 `pin_count` 分离：
+  - `pin_count` 仍只表示 DMA pin + #PF 在途映射 pin；
+  - `borrow_count` 只表示 alias 借用生命周期，`release_all_ge`/swap 回收/`ummu_proxy_sweep_holes` 都要检查 `borrow_count > 0`。
+
+`map_count` 记账口径（D7）：
+
+| 字段 | 口径 |
+|---|---|
+| 别名 `alias.map_count` | private host 侧实际映射该 alias 的 PTE 数（由 alias 自己的 map/unmap 对称维护；用于 private host 的 munmap/teardown/filtered unmap/sweep） |
+| 源 chunk `map_count` | 源 inode host 直接映射（MAP_SHARED）的 PTE 数，保持现状；**不继承** alias 的 PTE 数 |
+| 源 chunk `borrow_count` | 当前存在的 BORROWED 别名数（借用生命周期引用，不等于 PTE 数） |
+
+不把 alias PTE 数叠加进源 `map_count` 的理由：`map_count` 当前是 host-scoped 记账，和 `ummu_chunk_map` / `ummu_host_unmap_range` / `ummu_interval_unmap_range` 的 cleared/new 成对；跨 host 同步需要同时持 private/source 两把 `host.lock` 且 alias 没有 source host 反指，首版无消费者，反而增加锁序与漏扣风险。若未来 swap/reclaim 需要源物理帧「总 mapcount」，再独立引入 `borrow_map_count` 或走 shared_page 身份，不混入 `source.map_count`。
 
 ### 3.3 UMMU 宿主面新增接口
 
@@ -304,7 +327,7 @@ KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
 ```
 
 - 沿用 `ummu_host_unmap_range` 的「锁内计数/收集快照 → 锁外 AS 清 PTE + TLB → 锁内扣 map_count」结构；
-- 只对符合 filter 的 chunk 收集几何；`BORROWED` alias 的 `map_count` 与源 chunk 的 borrow ref 分别记账；
+- 只对符合 filter 的 chunk 收集几何；`BORROWED` alias 的 `map_count` 与源 chunk 的 `borrow_count` 分别记账；
 - 现有 `ummu_host_unmap_range` 可保留为 `UMMU_UNMAP_ALL` 的兼容包装，避免大面积改调用点。
 
 #### 3.3.4 私有 CoW 宿主回调
@@ -343,7 +366,7 @@ KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
 内部对 `src->i_private_files` 快照遍历，每个 `private_file_t`：
 - 将源偏移窗口平移为 `pf` 窗口：`pf_lo = max(0, src_off_lo - pf->source_off)`（注意 `src_off_lo < source_off` 的夹取）及对应 `pf_hi`；
 - 调 `ummu_host_unmap_range_filtered(&pf->host, pf_lo, pf_hi, UMMU_UNMAP_BORROWED, ...)`；
-- 锁内收集/摘除 BORROWED alias 并释放源 borrow ref；有失败时不得继续释放源帧（返回错误让 truncate/release 中止或按既有口径处理，禁止先释放后报错）。
+- 锁内收集/摘除 BORROWED alias 并释放源借用引用（`borrow_count--`）；有失败时不得继续释放源帧（返回错误让 truncate/release 中止或按既有口径处理，禁止先释放后报错）。
 
 2. **`private_file` 提前罩范围**（供 `mmap_install` 调）：
 
@@ -374,6 +397,7 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
   bool write_fault = false;   /* #PF W=1 / user_mem for_write */
   ```
 - `ummu_faultin_page`：
+  - 取物理基址统一走 `chunk_phys_base(*c)`（禁止直接 `c->real_address` 解 BORROWED）；源页非 RESIDENT 视为坏 chunk（`ensure_efault_kurd` 口径）；
   - 若 `req->host->klass == CONTENT_PRIVATE_FILE` 且 `write_fault`：
     - 优先走 `host->ops->chunk_cow_break(host, off, &k)`；
     - 成功后按普通 RESIDENT chunk 映射可写 PTE；
@@ -409,7 +433,7 @@ mmap_check → reserve_va → mmap_install:
        vfs_private_premap_resident(pf, as, vbase, bytes, vend, prot)
          scan source inode host resident chunks (pin)
          → for each full page in file_bytes:
-             create BORROWED alias in pf tree (borrow ref source)
+             create BORROWED alias in pf tree (source borrow_count++)
              ummu_chunk_map(req.host=&pf->host, c=alias, prot with write=0)
   return vbase
 ```
@@ -449,7 +473,7 @@ ummu_fault_default / ummu_ensure_page(write)
   host->ops->chunk_cow_break(host, off, &k):
     [快速路径] 锁内查 off:
       - 无 chunk / 已 RESIDENT owned: 若 owned 直接 pin 返回（PTE 可能要写）
-      - BORROWED alias: 记下 alias + borrowed_from + 源文件字节上限；
+      - BORROWED alias: 记下 alias + chunk_borrow_source(*alias) + 源文件字节上限；
         源 chunk 取临时 pin；放锁
     [分配复制] 分配 order=0 user_anonymous 帧，清零；
       复制源内容：
@@ -458,7 +482,7 @@ ummu_fault_default / ummu_ensure_page(write)
       构造 RESIDENT 私有 chunk
     [锁内提交] 复核 off 仍是同一 alias：
       - 是 → erase alias，insert 新 owned chunk；新 chunk pin=1；
-             释放 alias 的源 borrow ref（源临时 pin 放锁后 put）
+             释放 alias 的源借用引用（源 chunk borrow_count--；源临时 pin 放锁后 put）
       - 否（竞争变 owned）→ 释放本地帧/记录，pin 胜者返回
     [失败] 释放本地帧/记录；不产生 pin；返回错误
   ummu_faultin_page:
@@ -482,9 +506,9 @@ ummu_fault_default / ummu_ensure_page(write)
 3. **新增**：`vfs_private_invalidate_borrowed_range(ino, keep_end, UINT64_MAX)`：
    - 遍历 `ino->i_private_files` 反指链；
    - 每个 `private_file_t` 调 `ummu_host_unmap_range_filtered(&pf->host, pf_lo, pf_hi, UMMU_UNMAP_BORROWED, ...)`；
-   - 删除该范围的 BORROWED alias 记录并释放源 borrow ref；
+   - 删除该范围的 BORROWED alias 记录并释放源借用引用（`borrow_count--`）；
    - **保留** RESIDENT 私有 COW 页（D4）；
-4. `release_all_ge(ino, keep_end)`：此时 BORROWED alias 已全部断开，源 chunk 可释放；若仍有 `borrow_count/pin_count>0` 的源 chunk，必须先等待/跳过重试（不得 UAF）；
+4. `release_all_ge(ino, keep_end)`：此时 BORROWED alias 已全部断开，源 chunk 可释放；若仍有 `borrow_count > 0 || pin_count > 0` 的源 chunk，必须先等待/跳过重试（不得 UAF）；
 5. 最后部分页零化（现有）。
 
 `fallocate(PUNCH_HOLE)`：
@@ -497,7 +521,7 @@ ummu_fault_default / ummu_ensure_page(write)
 `private_file_release`：
 
 - 先从 `source_inode->i_private_files` 摘链（保护锁内）；
-- 遍历 pf tree 释放：RESIDENT 释放 FPA 帧；BORROWED 不 free 帧、只放源 borrow ref；
+- 遍历 pf tree 释放：RESIDENT 释放 FPA 帧；BORROWED 不 free 帧、只释放源借用引用（`borrow_count--`）；
 - 最后 `vfs_inode_put(source)`、`delete pf`。
 
 ### 4.5 `mprotect`
@@ -527,8 +551,8 @@ ummu_fault_default / ummu_ensure_page(write)
    - 不得持 `vm.lock` 调 `ummu_host_unmap_range` / `protect_low_half_range`（沿用现要求：放 vm 锁后再调 AS）。
 
 3. **借用源页并发**：
-   - `BORROWED` alias 建立时给源 chunk 增加 borrow/pin 引用；
-   - CoW 复制窗口临时 pin 源 chunk（或复用 alias borrow ref + 额外临时 pin）；
+   - `BORROWED` alias 建立时给源 chunk `borrow_count++`（alias 自身保持 0）；CoW 复制窗口另取源 chunk 临时 `pin_count`；
+   - 源 chunk 的「不可回收/不可释放」判据为 `borrow_count > 0 || pin_count > 0`；
    - 源 `truncate` / `punch_hole` / 未来 `evict` 释放源帧前：
      1. 撤借用 alias PTE + 删 alias（拿 `i_private_lock` snapshot → `private_file` 各自 host.lock/ummu unmap）；
      2. 释放源 chunk 时若 `borrow_count>0 || pin_count>0`，不能直接 free（记录 / 重试 / 等 unpin；或让 truncate 在无法清借用时失败而不动帧）；
@@ -572,7 +596,7 @@ ummu_fault_default / ummu_ensure_page(write)
 | **S3a** | `chunk` BORROWED 状态/字段 + `chunk_lookup_resident` + `ummu_host_unmap_range_filtered` + `private_file_t` 借用 alias 生命周期（仅读路径/只读 VMA 启用） | 只读 MAP_PRIVATE/ELF ro 罩源页；写 VMA 暂时继续走原私有复制路径；验证读缺页少一次复制/内容一致；`private_file_release` BORROWED 不 free 源帧 |
 | **S3b** | `chunk_cow_break` + 写 fault 放行 + PTE 替换/TLB/map_count + `user_mem write_span` 分派 | 可写 MAP_PRIVATE 的 CoW；munmap/truncate/punch/mprotect 全链路；验证源文件不变、COW 页内容保留、无 UAF |
 | **S4** | `mprotect` 私有映射可写处理 + 源 truncate/punch/reclaim 过滤失效完善 + ELF/partial 边界收口 | 全矩阵测试；更新 `vfs_0.2.2_tmpfs_mmap.md` 状态表/本 draft 冷却后评估升 spec |
-| **S5**（可选，0.2.3 联动） | 源 inode 页 swap-out/evict 前调用 `vfs_private_invalidate_borrowed_range`；borrow_count/pin 与 swap 状态机对接 | 与 swap 草案 H-6 合并评审；本版不提前实现 swap 状态机 |
+| **S5**（可选，0.2.3 联动） | 源 inode 页 swap-out/evict 前调用 `vfs_private_invalidate_borrowed_range`；`borrow_count` / `pin_count` 与 swap 状态机对接 | 与 swap 草案 H-6 合并评审；本版不提前实现 swap 状态机 |
 
 **禁止混 commit**：S1 的 shared 预映射不能夹带 private 借用；S2 的链表不能顺带改 CoW 行为；S3a 读罩不能提前把写 VMA 打开成可写借用页。
 
@@ -586,7 +610,7 @@ ummu_fault_default / ummu_ensure_page(write)
 - `inode i_private_files`：create 多条 private_file 入链、release 摘链；inode destroy 时链空断言；
 - `ummu_host_unmap_range_filtered`：造 owned + borrowed 两类 chunk 的 fake AS，`BORROWED` filter 只清 alias PTE/扣 alias map_count，不动 owned；`ALL` 行为与旧接口一致；
 - `chunk` 布局 `static_assert` 与构造/值初始化；
-- `BORROWED` release/retire 不调 FPA free，borrow ref 归还；`private_file_release` 不误 free 源帧。
+- `BORROWED` release/retire 不调 FPA free，源 chunk `borrow_count--` 对称归还；`private_file_release` 不误 free 源帧。
 
 ### 8.2 TCG 用户态（扩展 `/tests/ummap_file` 或新增）
 
@@ -622,11 +646,11 @@ ummu_fault_default / ummu_ensure_page(write)
 
 | # | 风险 / 待拍板 | 止损 / 处理 |
 |---|---|---|
-| R1 | `chunk` 结构增字段影响打包布局/所有构造点 | 同步 `static_assert(sizeof)`；全集 `new chunk{}` 值初始化；`-Werror=class-memaccess` 兜底 |
+| R1 | `chunk` 结构增字段（`borrow_count`）从 24B 变 32B，影响打包布局/所有构造点 | 已同步 `static_assert(sizeof(chunk) == 32)` 与指针宽度断言；全集 `new chunk{}` 值初始化；`-Werror=class-memaccess` 兜底 |
 | R2 | `BORROWED` 仍要参与现有 `ummu_interval_unmap_range` / `ummu_proxy_sweep_holes` / `ummu_host_unmap_range` / release 全路径分支 | 每个 `chunk.state` 分支审计清单；BORROWED 一律不 free 物理帧；host 测试覆盖 |
 | R3 | inode 反指链与 `private_file_release` 并发 | 独立 `i_private_lock` + 快照时 `ummu_host_get` 临时引用；锁序进 LockDiscipline；release 摘链后才 put/delete |
 | R4 | 源 inode `truncate` 释放源帧时 CoW 正在复制源 paddr | borrow/temp pin + `release_all_ge` 对 pinned/borrow_count>0 不提前 free（等待/跳过重试/失败返回，先撤 PTE 后 free） |
-| R5 | `borrow_count` 复用 `pin_count` 还是新字段 | 编码前与 swap 草案确认；首版建议独立 `borrow_count`（可读性/调试口径），若省字段则复用 pin 必须写清语义 |
+| R5 | `BORROWED` 的 `real_address` 存源 `chunk*` 后，任何漏分支的 `real_address` 读取会把指针当 paddr/槽编码 | 统一走 `chunk_borrow_source()` / `chunk_phys_base()`；审计 `ummu.cpp`（faultin/unmap/retire/sweep/put）、`private_file.cpp`、`tmpfs/pages.cpp`；测试覆盖 BORROWED 的 munmap/truncate/release/fault |
 | R6 | PTE 替换窗口 TLB / map_count 漏账 | 统一走 `disable_low_half_vm_interval`（记 pte_cleared）→ invalidate → `enable_low_half_vm_interval`（记 pte_new），两侧分别扣/加；失败不丢写、不删旧记录 |
 | R7 | ELF 尾页/partial 页误罩导致泄漏源文件尾字节 | 只有当整页落在 `file_bytes` 内才借用；partial/ELF_TAIL 回退复制；测试覆盖 100B 文件尾零 |
 | R8 | `mprotect` blanket 改权写坏源页 | 私有可写 mprotect 先撤借用 PTE（filtered unmap），再保护 owned；测试 MP-10 |
@@ -643,5 +667,5 @@ ummu_fault_default / ummu_ensure_page(write)
   - `Docs/LockDiscipline.md`（新锁/锁序）；
   - `Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md` 的现状/矩阵（或新开 0.2.3 相关节）；
   - `Docs/MemoryManagement/content_tree_draft.md`（`chunk` 新状态/借用字段口径）；
-  - 若涉及 0.2.3 swap：`Docs/MemoryManagement/swap_design_draft.md`（borrow ref / 失效前置）。
+  - 若涉及 0.2.3 swap：`Docs/MemoryManagement/swap_design_draft.md`（borrow_count / 失效前置）。
 - 全部切片过编译 + 测试 + 冷却后，再按 `HISTORIAN.md` 评估是否升 `_spec.md`；未冷却前保持本文为 draft。
