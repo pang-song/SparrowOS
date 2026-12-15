@@ -1,0 +1,12 @@
+# mmap_cow_mt_smoke.txt —— 单进程多线程 mmap CoW + ELF 加载改革压测
+#
+# 被测程序：/tests/mmap_cow_mt（userland/0.1/apps/mmap_cow_mt/main.cpp）
+#   · 单进程 6 worker pin 核 0..5 + 主线程 --mt_cpu_mask 0x3f；
+#   · 并发 MAP_PRIVATE present 写 CoW（同 alias 多核竞争）、mprotect 撤借用
+#     往返、punch_hole 失效 vs 并发读 pin、truncate 0→regrow（18 个
+#     private_file 同源反指链 + D4 保留）、ELF 大 .data 段首次写 CoW；
+#   · 配置 /tests/mmap_cow_mt.cfg.blob（configs/mmap_cow_mt.cfg）。
+# 判据：MMAP_COW_MT_ALL_OK、uexec reaped exit=0、无 PANIC。
+tlbstat reset
+uexec /tests/mmap_cow_mt 120000000 --mt_cpu_mask 0x3f
+tlbstat

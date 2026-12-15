@@ -25,6 +25,10 @@
       "src": "${PROJECT_ROOT}/var/mmap_mt.cfg.blob"
     },
     {
+      "dest_path": "/tests/mmap_cow_mt.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/mmap_cow_mt.cfg.blob"
+    },
+    {
       "dest_path": "/scripts/smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/smoke.txt"
     },
@@ -561,6 +565,15 @@
     {
       "dest_path": "/scripts/mmap_mt_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/mmap_mt_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/mmap_cow_mt",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/mmap_cow_mt",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/mmap_cow_mt_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/mmap_cow_mt_smoke.txt"
     },
     {
       "dest_path": "/tests/ummap_s4_smoke",

@@ -301,3 +301,27 @@ target_link_libraries(ul_${GEN_TAG}_mmap_mt PRIVATE ul_${GEN_TAG}_gpr_flags)
 target_link_libraries(ul_${GEN_TAG}_ummap_mt_trunc_kill PRIVATE ul_${GEN_TAG}_gpr_flags)
 target_link_libraries(ul_${GEN_TAG}_ummap_mt_mprotect_kill PRIVATE ul_${GEN_TAG}_gpr_flags)
 target_link_libraries(ul_${GEN_TAG}_ummap_mt_munmap_kill PRIVATE ul_${GEN_TAG}_gpr_flags)
+
+# 2026-12-15：mmap CoW（BORROWED/写时复制/失效/延迟退休）+ ELF PT_LOAD
+# private_file 只读预映射改革压测（单进程 6 worker，panic hunt 主程序）。
+# 复用同一份 boot_blob_praser 与 configs/mmap_cow_mt.cfg 管线。
+add_executable(ul_${GEN_TAG}_mmap_cow_mt
+    apps/mmap_cow_mt/main.cpp
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+target_link_libraries(ul_${GEN_TAG}_mmap_cow_mt PRIVATE
+    ul_${GEN_TAG}_flags gcc ul_${GEN_TAG}_gpr_flags)
+target_link_options(ul_${GEN_TAG}_mmap_cow_mt PRIVATE
+    -nostdlib -static -no-pie
+    -Wl,--build-id=none
+    -Wl,-z,max-page-size=0x1000
+    -Wl,-z,noseparate-code
+    -T${UL_00_DIR}/link/user_std.ld)
+set_target_properties(ul_${GEN_TAG}_mmap_cow_mt PROPERTIES
+    OUTPUT_NAME mmap_cow_mt
+    RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
+    LINK_DEPENDS ${UL_00_DIR}/link/user_std.ld)
+add_custom_command(TARGET ul_${GEN_TAG}_mmap_cow_mt POST_BUILD
+    COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
+            $<TARGET_FILE:ul_${GEN_TAG}_mmap_cow_mt>
+    COMMENT "strict ELF ABI check: mmap_cow_mt")
