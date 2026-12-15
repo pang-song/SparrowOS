@@ -35,7 +35,8 @@
  *      → mprotect RW → 再写第二 slot → 校验 → munmap。
  *   C) 每 worker 各自映射 /cw_sh；mutator 连续 punch_hole + 写 reuse 迫使
  *      帧复用 + pwrite 恢复，其余 worker 并发读（反复 pin 借用 alias）；
- *      屏障后所有页必须读回恢复后的 pattern（旧 TLB/复用帧会暴露）。
+ *      屏障后每页必须是恢复后的 pattern 或合法私有零页（source hole 回退），
+ *      旧 TLB/复用帧/半页撕裂会暴露。
  *   D) 每 worker 映射 /cw_tr 三次（18 个 private_file 同源 inode，跨越
  *      反指链 16 项批次）：map0 偶数页写 CoW、奇数页保持借用，map1/2 全部
  *      借用；mutator truncate 0 → write reuse → 恢复大小 + pwrite；屏障后
@@ -101,7 +102,14 @@ struct wslot {
     u64 spawn_tid;
 };
 static wslot g_slots[kWorkers];
-static Barrier g_bar;
+
+/* 压测专用 spin sense barrier：不经过 futex 阻塞路径，避免把 group-terminate
+ * 与 futex_wake_killed 的边界混进 CoW 压测判据；同时保持 6 核真正并发起跑。 */
+struct spin_barrier {
+    alignas(8) u64 arrived;
+    alignas(8) u64 gen;
+};
+static spin_barrier g_bar;
 
 static long g_fd_a;
 static long g_fd_p;
@@ -195,11 +203,6 @@ static volatile u64 g_common;
     o.udec(want);
     o.end();
     user_exit_group(5);
-}
-
-[[noreturn]] static void fail_barrier(u64 round, int k)
-{
-    fail_op("barrier", round, k, -EFAULT_V);
 }
 
 /* ── 配置解析（复用 blob_praser；与 mmap_mt 同一实现源） ────────── */
@@ -353,7 +356,18 @@ static inline unsigned char elf_val(int k, u64 pg, u64 i)
 /* ── 通用校验/映射辅助 ───────────────────────────────────────────── */
 static void bwait(u64 round, int k)
 {
-    if (!barrier_wait(&g_bar, kWorkers)) fail_barrier(round, k);
+    const u64 gen = __atomic_load_n(&g_bar.gen, __ATOMIC_ACQUIRE);
+    const u64 arrived =
+        __atomic_add_fetch(&g_bar.arrived, 1, __ATOMIC_ACQ_REL);
+    if (arrived == (u64)kWorkers) {
+        __atomic_store_n(&g_bar.arrived, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_bar.gen, gen + 1, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&g_bar.gen, __ATOMIC_ACQUIRE) == gen)
+        asm volatile("pause" ::: "memory");
+    (void)round;
+    (void)k;
 }
 
 static u64 map_private_or_fail(long fd, u64 len, u64 round, int k,
@@ -374,6 +388,31 @@ static void verify_pattern(u64 va, u64 len, const char* stage, u64 round, int k)
         const unsigned got = p[off];
         const unsigned want = pat_a(g_cfg.seed, off);
         if (got != want) fail_byte(stage, round, k, off, got, want);
+    }
+}
+
+/* phase C 专用：punch_hole 窗口内并发读缺页可能合法回退为「私有零页」
+ * （source hole → private copy 0），其余页读回恢复后的 pattern。因此逐页
+ * 要求整页全 pattern 或整页全零；出现复用帧 / 半页撕裂仍判失败。 */
+static void verify_pattern_or_zero(u64 va, u64 len, const char* stage,
+                                   u64 round, int k)
+{
+    const volatile unsigned char* p =
+        reinterpret_cast<const volatile unsigned char*>(va);
+    for (u64 pg = 0; pg * kPage < len; ++pg) {
+        const u64 page_off = pg * kPage;
+        const u64 n = (len - page_off > kPage) ? kPage : (len - page_off);
+        bool all_pat = true;
+        bool all_zero = true;
+        for (u64 i = 0; i < n; ++i) {
+            const unsigned got = p[page_off + i];
+            if (got != 0) all_zero = false;
+            if (got != pat_a(g_cfg.seed, page_off + i)) all_pat = false;
+            if (!all_pat && !all_zero) {
+                const unsigned want = pat_a(g_cfg.seed, page_off + i);
+                fail_byte(stage, round, k, page_off + i, got, want);
+            }
+        }
     }
 }
 
@@ -624,7 +663,7 @@ static void phase_c(u64 r, int k, u64 len)
         (void)sink;
     }
     bwait(r, k);
-    verify_pattern(m, len, "c_read_post", r, k);
+    verify_pattern_or_zero(m, len, "c_read_post", r, k);
     bwait(r, k);
     if (user_munmap(reinterpret_cast<void*>(m), len) != 0)
         fail_op("c_munmap", r, k, -1);
@@ -861,8 +900,8 @@ void user_main()
     }
 
     for (int k = 0; k < kWorkers; ++k) {
-        if (!join_child(&g_slots[k].child_tid))
-            fail_cfg("worker_join", nullptr, k);
+        while (__atomic_load_n(&g_slots[k].child_tid, __ATOMIC_ACQUIRE) != 0)
+            asm volatile("pause" ::: "memory");
     }
 
     const u64 len = g_cfg.pages * kPage;
