@@ -63,20 +63,181 @@ void free_frame(phyaddr_t pa)
     (void)FreePagesAllocator::free(pa, kPageSize, /*exact=*/true);
 }
 
-} // namespace
-
-/* ── 窗口范围校验：溢出安全地判断 [off, off+len) ⊆ [0, window_size] ── */
-bool private_file_range_ok(content_host_t* h, uint64_t off, uint64_t len)
+inline uint64_t align_down_page(uint64_t v)
 {
-    if (h == nullptr) return false;
-    return off <= h->window_size && len <= h->window_size - off;
+    return v & ~kPageMask;
 }
 
-/* ── 懒播种 chunk_load_or_found（§5.3 / §5.1）──
- * 成功返回已 pin 的 RESIDENT chunk，*out_kurd = FETCH_PAGE success；
- * 失败返回 nullptr 并写错误 KURD，不产生 pin。 */
-chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
-                                        KURD_t* out_kurd)
+inline uint64_t align_up_page_sat(uint64_t v)
+{
+    if (v > UINT64_MAX - kPageMask) return UINT64_MAX;
+    return (v + kPageMask) & ~kPageMask;
+}
+
+/* S3a：私有树里一条 chunk 记录是否可用（调用方持 private_file.host.lock）。
+ * BORROWED 必须能解到仍 RESIDENT 的源 chunk，否则视为坏记录报错，绝不把
+ * real_address 当 paddr 使用。 */
+enum class pf_hit_t { none, resident, borrowed, bad };
+
+pf_hit_t classify_pf_hit(const chunk* c)
+{
+    if (c == nullptr) return pf_hit_t::none;
+    if (c->state == UMMU_CHUNK_RESIDENT) {
+        return (c->real_address != 0) ? pf_hit_t::resident : pf_hit_t::bad;
+    }
+    if (c->state == UMMU_CHUNK_BORROWED) {
+        const chunk* src = chunk_borrow_source(*c);
+        if (src != nullptr && src->state == UMMU_CHUNK_RESIDENT &&
+            src->real_address != 0 && src->order == 0) {
+            return pf_hit_t::borrowed;
+        }
+        return pf_hit_t::bad;
+    }
+    return pf_hit_t::bad;
+}
+
+/* S3a 借用建立协议（D7 + §5.3）：
+ *   i_lock(source) > source_inode.host.lock > private_file.host.lock
+ * 锁外先分配 alias 记录；锁内只做 i_size 复核 / 源 chunk 查找+borrow_count++ /
+ * 私有树二次查插；任一步失败逆序回滚（borrow_count-- + delete）。
+ * 返回已 pin（pin_count=1）的 alias 或竞争胜者（已 pin）；不满足条件返回
+ * nullptr 且 *out_fatal=false（调用方回退私有复制）；命中坏记录返回 nullptr
+ * 且 *out_fatal=true。 */
+chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
+                                 bool* out_fatal)
+{
+    *out_fatal = false;
+    if (pf == nullptr || pf->source_inode == nullptr || pf->file_bytes < kPageSize ||
+        off > pf->file_bytes - kPageSize) {
+        return nullptr;
+    }
+
+    chunk* alias = new chunk{};
+    if (alias == nullptr) return nullptr;   /* 分配失败：回退私有复制 */
+
+    inode_t* src = pf->source_inode;
+    chunk* winner = nullptr;
+    bool inserted = false;
+    bool fatal = false;
+
+    {
+        spinlock_interrupt_about_guard ig(src->i_lock);
+        bool eligible = false;
+        if (src->i_size >= pf->source_off &&
+            src->i_size - pf->source_off >= kPageSize &&
+            off <= (src->i_size - pf->source_off) - kPageSize) {
+            eligible = true;
+        }
+        if (eligible) {
+            const uint64_t src_off = pf->source_off + off;
+            spinlock_interrupt_about_guard sg(src->host.lock);
+            chunk* sc = src->tree.pages.find(src_off);
+            if (sc != nullptr && sc->state == UMMU_CHUNK_RESIDENT &&
+                sc->real_address != 0 && sc->order == 0 &&
+                sc->in_window_off() == src_off) {
+                /* 源借用引用 +1：>0 期间源帧不得迁移/回收/释放。 */
+                ++sc->borrow_count;
+                alias->set_in_window_off(off);
+                alias->state        = UMMU_CHUNK_BORROWED;
+                alias->order        = 0;
+                alias->real_address =
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sc));
+                alias->map_count    = 0;
+                alias->pin_count    = 0;
+                alias->borrow_count = 0;
+
+                {
+                    spinlock_interrupt_about_guard pg(pf->host.lock);
+                    chunk* again = pf->tree.pages.find(off);
+                    if (again != nullptr) {
+                        const pf_hit_t hk = classify_pf_hit(again);
+                        if (hk == pf_hit_t::resident ||
+                            hk == pf_hit_t::borrowed) {
+                            ++again->pin_count;   /* 竞争胜者：pin 它 */
+                            winner = again;
+                        } else {
+                            fatal = true;
+                        }
+                    } else if (pf->tree.pages.insert(alias)) {
+                        alias->pin_count = 1;     /* 交出引用：调用方负责 put */
+                        winner = alias;
+                        inserted = true;
+                    }
+                }
+
+                if (!inserted) {
+                    /* 逆序回滚：尚未入树 → 归还源借用引用。 */
+                    if (sc->borrow_count > 0) --sc->borrow_count;
+                }
+            }
+        }
+    }
+
+    if (inserted) return winner;
+    delete alias;
+    if (winner != nullptr) return winner;   /* 竞争胜者已 pin */
+    if (fatal) *out_fatal = true;
+    return nullptr;
+}
+
+/* S3a：源 inode 失效/释放时移除私有树区间 [lo, hi) 内的 BORROWED 记录并
+ * 归还源 borrow_count。锁序：source.host.lock > private.host.lock（先摘树，
+ * 再在源锁内减 borrow_count；源锁外 delete，不持锁重活）。 */
+void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
+                                      uint64_t hi)
+{
+    if (pf == nullptr || pf->source_inode == nullptr || lo >= hi) return;
+    inode_t* src = pf->source_inode;
+    constexpr unsigned kBatch = 16;
+
+    for (;;) {
+        chunk* victims[kBatch];
+        unsigned n = 0;
+        {
+            spinlock_interrupt_about_guard sg(src->host.lock);
+            {
+                spinlock_interrupt_about_guard pg(pf->host.lock);
+                pf->tree.pages.for_each([&](chunk& c) {
+                    if (c.state != UMMU_CHUNK_BORROWED) return true;
+                    const uint64_t cbytes =
+                        (c.order > 18) ? kPageSize : (kPageSize << c.order);
+                    const uint64_t c_lo = c.in_window_off();
+                    const uint64_t c_hi =
+                        (c_lo > UINT64_MAX - cbytes) ? UINT64_MAX
+                                                     : c_lo + cbytes;
+                    const uint64_t ilo = c_lo > lo ? c_lo : lo;
+                    const uint64_t ihi = c_hi < hi ? c_hi : hi;
+                    if (ihi <= ilo) return true;
+                    victims[n++] = &c;
+                    return n < kBatch;
+                });
+                for (unsigned i = 0; i < n; ++i) {
+                    victims[i] =
+                        pf->tree.pages.erase(victims[i]->in_window_off());
+                }
+            }
+            /* 仍在 source.host.lock 内：归还每个 alias 的源借用引用。 */
+            for (unsigned i = 0; i < n; ++i) {
+                chunk* c = victims[i];
+                if (c == nullptr) continue;
+                chunk* bsrc = chunk_borrow_source(*c);
+                if (bsrc != nullptr && bsrc->borrow_count > 0) {
+                    --bsrc->borrow_count;
+                }
+            }
+        }
+        if (n == 0) break;
+        /* 源锁已释放：只 delete 记录（BORROWED 不拥有任何物理帧）。 */
+        for (unsigned i = 0; i < n; ++i) {
+            if (victims[i] != nullptr) delete victims[i];
+        }
+    }
+}
+
+/* S3a：读路径公共实现。allow_borrow=true 时在 miss 且满足整页条件时尝试
+ * 建立 BORROWED alias；否则保持原 vfs_inode_read_kernel 私有复制路径。 */
+chunk* private_file_load_impl(content_host_t* h, uint64_t off,
+                              KURD_t* out_kurd, bool allow_borrow)
 {
     if (out_kurd == nullptr) return nullptr;
     if (h == nullptr || h->klass != CONTENT_PRIVATE_FILE) {
@@ -94,21 +255,19 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
 
     private_file_t* pf = host_as_private_file(h);
 
-    /* 1) host.lock 内查树快路径。 */
+    /* 1) host.lock 内查树快路径（RESIDENT 或仍有效的 BORROWED）。 */
     chunk* hit_chunk = nullptr;
     bool saw_nonresident = false;
     {
         spinlock_interrupt_about_guard g(h->lock);
-        chunk* hit = pf->tree.pages.find(off);
-        if (hit != nullptr) {
-            if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
-                ++hit->pin_count;   /* 交出引用：调用方负责 put */
-                hit_chunk = hit;
-            } else {
-                /* TODO(H-6: swap-in/等待): SWAPPED / FAULTING / SWAP_IN 换入或
-                 * page_wait 等待分支；当前一律报错，不把槽编码当物理地址。 */
-                saw_nonresident = true;
-            }
+        const pf_hit_t hk = classify_pf_hit(pf->tree.pages.find(off));
+        if (hk == pf_hit_t::resident || hk == pf_hit_t::borrowed) {
+            chunk* hit = pf->tree.pages.find(off);
+            ++hit->pin_count;   /* 交出引用：调用方负责 put */
+            hit_chunk = hit;
+        } else if (hk == pf_hit_t::bad) {
+            /* 包含 BORROWED 但源已非 RESIDENT：按坏 chunk 报错，不读旧源帧。 */
+            saw_nonresident = true;
         }
     }
     if (hit_chunk != nullptr) {
@@ -120,16 +279,7 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
         return nullptr;
     }
 
-    /* 1b) R-02：用户文件映射模式下，整页落在文件有效范围之外
-     * （page_off >= align_up(file_bytes)）必须缺页失败，不得静默给零页。
-     * 最后部分页内 [file_bytes, page_end) 的零填充仍合法；ELF_TAIL 模式
-     * 保留既有 BSS/尾零整页零页语义。
-     *
-     * 源被 truncate 缩短时，未驻留页按「当前 i_size 与 mmap 时 file_bytes
-     * 快照的较小值」判定越 EOF（访问被截页 → 缺页失败走 kill 口径）；
-     * 已驻留私有页在上面快路径直接返回，不做 source→private 反查、也不
-     * 回写/失效（R-02 版本边界）。源 i_size 快照在锁外取 i_lock，不持
-     * host.lock。 */
+    /* 1b) R-02 EOF 判定（与原逻辑一致）。 */
     uint64_t seed_bytes = pf->file_bytes;
     if (pf->mode == PRIVATE_FILE_USER_MAP) {
         uint64_t src_size = 0;
@@ -151,6 +301,23 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
         }
     }
 
+    /* 1c) S3a：只读路径、整页落在 file_bytes 内时尝试借用源 inode 现成
+     * RESIDENT order=0 页；非驻留/partial/ELF 尾页/竞争失败回退私有复制。
+     * 绝不为了借用分配/回填源 inode 页。 */
+    if (allow_borrow && pf->file_bytes >= kPageSize &&
+        off <= pf->file_bytes - kPageSize) {
+        bool fatal = false;
+        chunk* b = private_file_borrow_alias(pf, off, &fatal);
+        if (b != nullptr) {
+            *out_kurd = ummu_fetch_page_success();
+            return b;
+        }
+        if (fatal) {
+            *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+            return nullptr;
+        }
+    }
+
     /* 2) 未命中：锁外分配 1 页（order=0，user_anonymous，exact）并清零整页。 */
     KURD_t alloc_kurd{};
     const phyaddr_t pa = FreePagesAllocator::alloc(
@@ -163,9 +330,7 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
     void* kva = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
     __builtin_memset(kva, 0, kPageSize);   /* 帧是字节区：整页清零 */
 
-    /* 3) 锁外从源 inode 懒播种 [0, n)：C9 两个都是（D13）——不分配源页、
-     * 不回填源页缓存；源读取绝不在持 private_file.host.lock 时进行。
-     * 页尾 [n, 4096) 保持 0（文件尾碎屑/BSS/页内 padding 零填充）。 */
+    /* 3) 锁外从源 inode 懒播种 [0, n)。 */
     if (seed_bytes > off) {
         uint64_t n = seed_bytes - off;
         if (n > kPageSize) n = kPageSize;
@@ -173,22 +338,16 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
         uint8_t* dst = static_cast<uint8_t*>(kva);
         uint64_t got = 0;
         while (got < n) {
-            /* 短读循环：wrapper 不循环补读，由调用方按短读循环。返回 0
-             * （EOF / 源被 truncate 缩短）时停止，剩余字节保持零填充
-             * （明确零填充口径：不报错、不泄漏未初始化数据）。 */
             const uint64_t src_off = pf->source_off + off + got;
             const int64_t r = vfs_inode_read_kernel(
                 pf->source_inode, src_off, dst + got, n - got);
             if (r < 0) {
-                /* 原始负 errno = r。TODO(0.2 收尾: KURD 统一编排清算)：届时
-                 * 把源 read_kernel 负 errno 映射成正式 KURD 并记日志；当前
-                 * 测试期复用 FETCH_PAGE / PAGE_NOT_BACKED。 */
                 free_frame(pa);
                 *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
                 return nullptr;
             }
             uint64_t take = static_cast<uint64_t>(r);
-            if (take > n - got) take = n - got;   /* 防御：契约保证 r <= len */
+            if (take > n - got) take = n - got;
             if (take == 0) break;
             got += take;
         }
@@ -216,7 +375,12 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
         if (again != nullptr) {
             if (again->state == UMMU_CHUNK_RESIDENT &&
                 again->real_address != 0) {
-                ++again->pin_count;     /* 竞争赢家：pin 它，回收本地帧 */
+                ++again->pin_count;
+                winner = again;
+                what = ins_t::present;
+            } else if (again->state == UMMU_CHUNK_BORROWED &&
+                       classify_pf_hit(again) == pf_hit_t::borrowed) {
+                ++again->pin_count;
                 winner = again;
                 what = ins_t::present;
             } else {
@@ -246,6 +410,34 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
     }
     return nullptr;
+}
+
+} // namespace
+
+/* ── 窗口范围校验：溢出安全地判断 [off, off+len) ⊆ [0, window_size] ── */
+bool private_file_range_ok(content_host_t* h, uint64_t off, uint64_t len)
+{
+    if (h == nullptr) return false;
+    return off <= h->window_size && len <= h->window_size - off;
+}
+
+/* ── 懒播种 chunk_load_or_found（§5.3 / §5.1）──
+ * 旧路径（可写 VMA / 通用）：不创建 BORROWED alias，保持原私有复制；
+ * 但命中原有 BORROWED alias 时须验证源仍 RESIDENT 再 pin。
+ * 成功返回已 pin 的 chunk，*out_kurd = FETCH_PAGE success；
+ * 失败返回 nullptr 并写错误 KURD，不产生 pin。 */
+chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
+                                        KURD_t* out_kurd)
+{
+    return private_file_load_impl(h, off, out_kurd, /*allow_borrow=*/false);
+}
+
+/* ── S3a：只读路径加载（可选 ops 槽）──
+ * 满足整页且源 RESIDENT order=0 时可建 BORROWED alias；否则回退私有复制。 */
+chunk* private_file_chunk_load_or_found_ro(content_host_t* h, uint64_t off,
+                                           KURD_t* out_kurd)
+{
+    return private_file_load_impl(h, off, out_kurd, /*allow_borrow=*/true);
 }
 
 /* ── S1 可选查询：只查 private tree 现成 RESIDENT（不改行为 / 不建借用）──
@@ -312,6 +504,16 @@ void private_file_release(content_host_t* h)
             if (c->state == UMMU_CHUNK_RESIDENT && c->real_address != 0) {
                 (void)FreePagesAllocator::free(
                     c->real_address, kPageSize << c->order, /*exact=*/true);
+            } else if (c->state == UMMU_CHUNK_BORROWED) {
+                /* S3a：BORROWED 不拥有物理帧，绝不 FPA free 源帧。
+                 * 记录已先从 private tree 摘除（上面 h->lock 内）；现在才
+                 * 在 source.host.lock 内归还 borrow_count（源锁外 delete）。 */
+                chunk* bsrc = chunk_borrow_source(*c);
+                if (pf->source_inode != nullptr && bsrc != nullptr) {
+                    spinlock_interrupt_about_guard sg(
+                        pf->source_inode->host.lock);
+                    if (bsrc->borrow_count > 0) --bsrc->borrow_count;
+                }
             } else {
                 /* TODO(H-6: swap-release): SWAPPED/SWAP_IN → 还 swap 槽
                  * （SWAP_IN 先等落地）；FAULTING/SWAPOUT → 等在途操作后再
@@ -343,6 +545,24 @@ void private_file_release(content_host_t* h)
     delete pf;
 }
 
+/* S3a：ummu_proxy_sweep_holes 退休孤儿 BORROWED alias 的回调（锁外调用）。
+ * 仅归还源 borrow_count 并 delete 记录，绝不 free 源帧；不持 private.host.lock
+ * 重入，也不在 source.host.lock 内 delete。 */
+void private_file_retire_borrowed(content_host_t* h, chunk* c)
+{
+    if (c == nullptr) return;
+    private_file_t* pf = host_as_private_file(h);
+    if (c->state == UMMU_CHUNK_BORROWED) {
+        chunk* bsrc = chunk_borrow_source(*c);
+        if (pf != nullptr && pf->source_inode != nullptr &&
+            bsrc != nullptr) {
+            spinlock_interrupt_about_guard sg(pf->source_inode->host.lock);
+            if (bsrc->borrow_count > 0) --bsrc->borrow_count;
+        }
+    }
+    delete c;
+}
+
 namespace {
 const content_host_ops g_private_file_host_ops = {
     .chunk_load_or_found = private_file_chunk_load_or_found,
@@ -350,6 +570,8 @@ const content_host_ops g_private_file_host_ops = {
     .range_ok            = private_file_range_ok,
     .range_page_ok       = nullptr,   /* D1/R-01：private_file 仍走 window_size */
     .chunk_lookup_resident = private_file_chunk_lookup_resident,
+    .chunk_load_or_found_ro = private_file_chunk_load_or_found_ro,
+    .retire_borrowed        = private_file_retire_borrowed,
 };
 } // namespace
 
@@ -452,9 +674,9 @@ content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
  * 下一批锚点（host 存活 ⇒ 仍在链上，可安全取 next），避免漏项/悬垂指针；
  * 锁内不做 unmap/分配/睡眠。
  *
- * S2 阶段尚无 BORROWED alias 记录：区间平移/夹取后为 no-op，保留 owned
- * 私有页不动（D4）。S3a 再在此调用 ummu_host_unmap_range_filtered(BORROWED)
- * 并删 alias / 释放源 borrow_count。 */
+ * S3a：区间平移/夹取并按页保守对齐后，调用
+ * ummu_host_unmap_range_filtered(BORROWED) 撤借用 PTE；成功才删除
+ * BORROWED alias 并归还源 borrow_count；owned 私有页保留不动（D4）。 */
 KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
                                              uint64_t src_off_lo,
                                              uint64_t src_off_hi)
@@ -469,6 +691,8 @@ KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
     constexpr unsigned kSnapBatch = 16;
     private_file_t* anchor = nullptr;   /* 上一批尾项；持临时 host 引用 */
     bool anchor_ref = false;
+    bool saw_error = false;
+    KURD_t first_err{};
 
     for (;;) {
         content_host_t* snap[kSnapBatch];
@@ -526,10 +750,26 @@ KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
                                        : pf->host.window_size;
             if (pf_lo >= pf_hi) continue;
 
-            /* S2 骨架：无 BORROWED 记录 → no-op（不撤 owned 私有页，D4）。
-             * S3a 在这里处理 [pf_lo, pf_hi) 的借用 alias。 */
-            (void)pf_lo;
-            (void)pf_hi;
+            /* S3a：按页保守对齐（punch 字节区间相交页都撤借）。 */
+            uint64_t lo_a = align_down_page(pf_lo);
+            uint64_t hi_a = align_up_page_sat(pf_hi);
+            if (hi_a > pf->host.window_size) hi_a = pf->host.window_size;
+            if (lo_a >= hi_a) continue;
+
+            /* 只撤 BORROWED alias 的 PTE（保留 owned 私有页 PTE，D4）。
+             * 失败时保留 alias 记录与源借用引用，返回错误让调用方在释放
+             * 源帧之前中止（禁止先 free 后报错）。 */
+            ummu_unmap_result ur{};
+            KURD_t uk = ummu_host_unmap_range_filtered(
+                &pf->host, lo_a, hi_a, UMMU_UNMAP_BORROWED, &ur);
+            if (error_kurd(uk)) {
+                if (!saw_error) {
+                    saw_error = true;
+                    first_err = uk;
+                }
+                continue;
+            }
+            private_file_drop_borrowed_range(pf, lo_a, hi_a);
         }
 
         if (!more) {
@@ -546,6 +786,125 @@ KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
         }
         anchor = host_as_private_file(snap[n - 1]);
         anchor_ref = true;
+    }
+
+    return saw_error ? first_err : ummu_fetch_page_success();
+}
+
+/* ── S3a：MAP_PRIVATE 只读提前罩 ──
+ * 扫描源 inode 在 pf 窗口内现成 RESIDENT order=0 且整页有效的 chunk，
+ * 在 pf 树里建立 BORROWED alias 并映射只读 PTE。非驻留/partial/越 EOF 页
+ * 跳过留给 #PF 懒路径；不分配/不读盘源页；单页失败 best-effort 跳过。
+ * 锁纪律：扫描 helper 锁内只快照+pin；借用协议在 helper 内按
+ * i_lock > source.host.lock > private.host.lock；ummu_chunk_map 在锁外调
+ * AS；所有 pin 都必须消费一次。调用方不得持 vm.lock / host.lock。 */
+KURD_t vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
+                                   uint64_t vbase, uint64_t bytes,
+                                   uint64_t vend, pgaccess prot)
+{
+    if (pf == nullptr || as == nullptr ||
+        pf->host.klass != CONTENT_PRIVATE_FILE ||
+        pf->source_inode == nullptr || bytes == 0 ||
+        (vbase & kPageMask) != 0 || (bytes & kPageMask) != 0 ||
+        (vend & kPageMask) != 0 || vbase > vend) {
+        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+    }
+
+    uint64_t eff_bytes = bytes;
+    if (eff_bytes > pf->host.window_size) eff_bytes = pf->host.window_size;
+    if (eff_bytes > vend - vbase) eff_bytes = vend - vbase;
+    if (eff_bytes < kPageSize) return ummu_fetch_page_success();
+
+    const uint64_t full_file = pf->file_bytes & ~kPageMask;
+    uint64_t hi_off = full_file < eff_bytes ? full_file : eff_bytes;
+    if (hi_off < kPageSize) return ummu_fetch_page_success();
+
+    inode_t* src = pf->source_inode;
+    uint64_t src_size = 0;
+    {
+        spinlock_interrupt_about_guard ig(src->i_lock);
+        src_size = src->i_size;
+    }
+    const uint64_t src_avail =
+        (src_size > pf->source_off) ? (src_size - pf->source_off) : 0;
+    if (hi_off > (src_avail & ~kPageMask)) hi_off = src_avail & ~kPageMask;
+    if (hi_off < kPageSize) return ummu_fetch_page_success();
+
+    const uint64_t scan_lo = pf->source_off;
+    const uint64_t scan_hi = pf->source_off + hi_off;
+    constexpr uint32_t kBatch = 32;
+    ummu_resident_snap snaps[kBatch];
+    uint64_t cursor = scan_lo;
+    uint64_t last_cursor = 0;
+
+    for (;;) {
+        KURD_t sk{};
+        const uint32_t n = ummu_host_scan_resident(
+            &src->host, scan_lo, scan_hi, &cursor, snaps, kBatch, &sk);
+        if (error_kurd(sk)) {
+            return ummu_fetch_page_success();   /* best-effort */
+        }
+        if (n == 0) break;
+
+        for (uint32_t i = 0; i < n; ++i) {
+            chunk* sc = snaps[i].c;   /* 已 pin，本路径必须消费一次 */
+            chunk* alias = nullptr;
+            uint64_t pf_off = 0;
+            bool eligible = false;
+
+            if (sc != nullptr && sc->state == UMMU_CHUNK_RESIDENT &&
+                sc->real_address != 0 && sc->order == 0) {
+                const uint64_t c_lo = sc->in_window_off();
+                const uint64_t c_hi =
+                    (c_lo > UINT64_MAX - kPageSize) ? UINT64_MAX
+                                                    : c_lo + kPageSize;
+                if (c_lo >= scan_lo && c_hi <= scan_hi) {
+                    pf_off = c_lo - pf->source_off;
+                    if (pf_off <= eff_bytes - kPageSize &&
+                        pf_off <= full_file - kPageSize) {
+                        eligible = true;
+                    }
+                }
+            }
+
+            if (eligible) {
+                bool fatal = false;
+                alias = private_file_borrow_alias(pf, pf_off, &fatal);
+                (void)fatal;   /* best-effort：失败/不可借用跳过本页 */
+            }
+
+            /* 消费源 chunk 的扫描 pin。 */
+            if (sc != nullptr) ummu_chunk_put(&src->host, sc, 0);
+
+            if (alias == nullptr) continue;
+
+            const uint64_t phys = chunk_phys_base(*alias);
+            const uint64_t va = vbase + pf_off;
+            if (phys == 0 || va < vbase || va > vend ||
+                vend - va < kPageSize) {
+                ummu_chunk_put(&pf->host, alias, 0);
+                continue;
+            }
+            pgaccess ro = prot;
+            ro.is_writeable = 0;   /* 借用别名永远只读映射 */
+            ummu_chunk_map_req req{};
+            req.as        = as;
+            req.host      = &pf->host;
+            req.c         = alias;
+            req.vbase     = va;
+            req.phys_base = phys;
+            req.npages    = 1;
+            req.prot      = ro;
+            ummu_chunk_map_result mr{};
+            /* ummu_chunk_map 进入映射阶段后无论成败恰好消费一次 pin；单页
+             * 失败只跳过该页（alias 记录保留给后续 #PF/失效回收），不使
+             * 整个 mmap 失败。 */
+            (void)ummu_chunk_map(&req, &mr);
+        }
+
+        if (cursor >= scan_hi) break;
+        if (cursor <= last_cursor) break;   /* 防御：游标不前进则终止 */
+        last_cursor = cursor;
     }
 
     return ummu_fetch_page_success();

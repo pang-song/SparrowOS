@@ -36,6 +36,7 @@
 #include "ummu/content_tree.h"          /* content_tree（内联成员） */
 
 struct inode_t;
+class AddressSpace;
 
 /* 私有窗口的 EOF/尾零语义模式（R-02）：
  *   · ELF_TAIL：既有 ELF PT_LOAD 语义——窗口 [0, file_bytes) 来自源 inode，
@@ -109,3 +110,15 @@ content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
 
 /* private_file_t 的 content_host_ops 表。 */
 const content_host_ops* vfs_private_file_host_ops();
+
+/* ── S3a：MAP_PRIVATE 只读提前罩（实现：src/vfs/private_file.cpp）──
+ * 扫描源 inode 在 [source_off, source_off+file_bytes) 内现成 RESIDENT
+ * order=0 且整页有效的 chunk，按 D7/§5.3 协议在 pf 树里建 BORROWED alias
+ * 并映射只读 PTE（prot.is_writeable 强制清 0）。非驻留/partial/越 EOF 页
+ * 跳过，留给后续 #PF 懒路径；不分配/不读盘、单页失败 best-effort 跳过。
+ * 调用方不得持 vm.lock / host.lock；实现内部锁内只快照+pin/记账，锁外调
+ * AddressSpace；所有 pin 必消费一次。仅用于只读 MAP_PRIVATE VMA（S3a 写
+ * VMA 不调用，保持旧私有复制路径）。 */
+KURD_t vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
+                                   uint64_t vbase, uint64_t bytes,
+                                   uint64_t vend, pgaccess prot);

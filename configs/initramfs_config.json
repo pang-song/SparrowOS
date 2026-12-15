@@ -507,6 +507,15 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_premap_smoke.txt"
     },
     {
+      "dest_path": "/tests/ummap_private_borrow",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_private_borrow",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_borrow_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_borrow_smoke.txt"
+    },
+    {
       "dest_path": "/tests/umt_aff_getcpu",
       "src": "${PROJECT_ROOT}/userland/0.1/build/umt_aff_getcpu",
       "permission": "0755"

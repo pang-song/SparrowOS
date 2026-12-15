@@ -35,7 +35,7 @@
 | **M0 规划收口** | S0 | 草案 + 头文件字段已就位；WBS/里程碑落盘；可开工 |
 | **M1 MAP_SHARED 提前映射** | S1 | ✅ 已完成：commit `6de61faf`；宿主单测 + TCG SCRIPT（status=OK）+ LpVice SCRIPT（UMMAP_SHARED_PREMAPPED_OK, excstat PF total=3 user=3）通过 |
 | **M2 源 inode 反指链** | S2 | ✅ 已完成：commit `f485c432`；新宿主单测 pass=160 + 既有宿主单测 + TCG SCRIPT premap/mmap smoke 均通过 |
-| **M3 MAP_PRIVATE 只读借用** | S3a | 整页有效且源 resident 的 `MAP_PRIVATE` 只读罩源页（BORROWED alias）；写 VMA 仍走旧复制路径；release/truncate/punch 不误 free 源帧；测试通过 |
+| **M3 MAP_PRIVATE 只读借用** | S3a | ✅ 已实现（见本切片 commit）：整页有效且源 resident 的只读 `MAP_PRIVATE` 提前罩/借源页（BORROWED alias）；写 VMA 仍走旧复制路径；release/truncate/punch 不误 free 源帧；宿主单测 `run_s3a_borrow_host` + TCG SCRIPT borrow/premap/mmap smoke 通过 |
 | **M4 MAP_PRIVATE 写时 CoW** | S3b | 借用页首次写 fault/`user_mem` 写触发 CoW；源文件不变；旧 alias map_count/TLB/borrow_count 对称；多线程/边界测试通过 |
 | **M5 收口矩阵** | S4 | `mprotect` 可写私有映射先撤借用 PTE；truncate/punch/invalidate 宽松政策（保留 CoW 页）；partial/ELF 回退；MP-01..13 矩阵 + LpVice SCRIPT 全过；冷却后再评估升 spec |
 

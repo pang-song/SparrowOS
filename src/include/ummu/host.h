@@ -128,6 +128,20 @@ struct content_host_ops {
      *   · nullptr = 宿主不支持该可选能力（调用方按 miss/不支持降级）。 */
     chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
                                     KURD_t* out_kurd);
+
+    /* 可选：只读私有文件借用加载（S3a，放在末尾保持旧初始化兼容）。
+     * 仅当 VMA/请求为只读时由 ummu_faultin_page 优先调用；槽为空回退到
+     * chunk_load_or_found。语义同 chunk_load_or_found（get-or-fill + pin），
+     * 但满足「整页 file_bytes 且源 inode RESIDENT order=0」时可创建
+     * BORROWED alias（不分配私有帧）。可写 VMA 不调用本槽。 */
+    chunk* (*chunk_load_or_found_ro)(content_host_t* h, uint64_t off,
+                                     KURD_t* out_kurd);
+
+    /* 可选：退休一个已从宿主树摘下的 BORROWED alias 记录（S3a）。
+     * 实现负责按协议归还源 chunk borrow_count 并 delete c，绝不 FPA free
+     * 源物理帧；锁外调用（调用方已释放 host.lock）。旧 host 为 nullptr 时
+     * 通用路径只 delete 记录（同样不 free）。 */
+    void (*retire_borrowed)(content_host_t* h, chunk* c);
 };
 
 struct content_host_t {

@@ -236,6 +236,7 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
     }
 
     content_host_t* h = nullptr;
+    private_file_t* private_host = nullptr;
     bool have_create_ref = false;
     uint64_t host_off = 0;
     if (plan.core.file_backed) {
@@ -265,6 +266,7 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
                 return -ENOMEM_V;
             }
             have_create_ref = true;
+            private_host = reinterpret_cast<private_file_t*>(h);
         }
     } else {
         h = ummu_host_zero_create(plan.bytes, k);
@@ -299,6 +301,13 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
     if (plan.core.file_backed && plan.core.shared) {
         KURD_t pk = vfs_inode_premap_resident(
             p->as, iv, h, host_off, plan.bytes, iv->vend, iv->prot);
+        (void)pk;
+    } else if (private_host != nullptr && !iv->prot.is_writeable) {
+        /* S3a：仅只读 MAP_PRIVATE VMA 提前罩源 inode 现成 RESIDENT 整页为
+         * BORROWED alias（只读 PTE）。可写 VMA 暂不提前罩，仍走旧私有复制
+         * 路径（S3b 再开放写时 CoW）。best-effort：失败留给 #PF。 */
+        KURD_t pk = vfs_private_premap_resident(
+            private_host, p->as, vbase, plan.bytes, iv->vend, iv->prot);
         (void)pk;
     }
 

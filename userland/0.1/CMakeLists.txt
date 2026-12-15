@@ -246,6 +246,9 @@ ul01_app(ummap_shared_trunc_reuse_kill apps/ummap_shared_trunc_reuse_kill/main.c
 # S1 MAP_SHARED 提前映射验收（MP-01）：写 128 页 resident → mmap shared →
 # 立即逐字节读一致。SCRIPT 配合 excstat reset/读计数给出无逐页 #PF 证据。
 ul01_app(ummap_shared_premap apps/ummap_shared_premap/main.cpp)
+# S3a MAP_PRIVATE 只读借用罩验收：源页 resident → 只读 MAP_PRIVATE 借用；
+# partial 尾页回退 + 写 VMA 旧私有复制路径回归。
+ul01_app(ummap_private_borrow apps/ummap_private_borrow/main.cpp)
 
 # 2026-12-15：单进程多线程 file-backed mmap + 跨核 TLB shootdown 验收
 # （Docs/SparrowOS_user_call/mmap_mt_smp_tlb_shootdown_test_draft.md）。

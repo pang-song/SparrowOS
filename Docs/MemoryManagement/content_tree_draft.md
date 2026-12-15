@@ -211,7 +211,12 @@ struct content_host_t {
     release 时幂等摘链、inode 销毁时链非空拒绝销毁）。链复用源 inode 的 `i_lock`
     保护，供源 truncate / punch / 未来 evict 失效路径经
     `vfs_private_invalidate_borrowed_range` 找到所有私有映射；S2 尚无借用 alias，
-    该入口对 owned 私有页为 no-op（D4 宽松政策保留已 CoW 页）。
+    该入口对 owned 私有页为 no-op（D4 宽松政策保留已 CoW 页）。**S3a（2026-12-15）**：
+    只读 `MAP_PRIVATE` 可建 `state=BORROWED` 别名（`real_address` 存源 chunk*，
+    源 chunk `borrow_count++`；alias 自身 `borrow_count=0`、`map_count` 只记私有
+    PTE）；源失效/释放经反指链调 `ummu_host_unmap_range_filtered(BORROWED)` 撤 PTE
+    并删 alias/还 `borrow_count--`，owned 私有页保留；源 chunk 释放前检查
+    `borrow_count==0 && pin_count==0`，BORROWED 绝不 FPA free 源帧。
   - 将来若出现别的背衬（如显存窗口），继续加 host 类型，不硬塞进上面几种。
 
 ### 3.1 页索引结构选型（已定：基数树，H1.5 落地）

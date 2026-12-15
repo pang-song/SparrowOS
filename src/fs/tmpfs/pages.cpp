@@ -268,17 +268,27 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
     return -ENOMEM_V;
 }
 
+/* S3a：源 chunk 释放前守卫。borrow_count>0（仍被 BORROWED alias 借用）或
+ * pin_count>0（DMA/#PF 在途引用）时不得摘除/释放源帧；本轮跳过，留给后续
+ * 失效/回收操作重试（禁止先 free 后报错/UAF）。 */
+bool chunk_releasable(const chunk& c)
+{
+    return c.borrow_count == 0 && c.pin_count == 0;
+}
+
 /* 摘掉 in_window_off >= start_off 的 chunk，最多 cap 条，返回条数；
  * out[] 收到被摘下的 chunk*（仍持有帧，锁外回收）。
  *
  * for_each 遍历期间不得 erase（page_index.h），所以先收集再逐条 erase。
- * 调用方必须持 host.lock；必须已持 i_rwsem(write)（否则遍历中树会被写）。 */
+ * 调用方必须持 host.lock；必须已持 i_rwsem(write)（否则遍历中树会被写）。
+ * 被借用/钉住的源 chunk 跳过不摘（S3a 安全守卫）。 */
 unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
                          chunk** out, unsigned cap)
 {
     unsigned n = 0;
     ino->tree.pages.for_each([&](chunk& c) {
         if (c.in_window_off() < start_off) return true;
+        if (!chunk_releasable(c)) return true;
         out[n++] = &c;
         return n < cap;
     });
@@ -335,6 +345,7 @@ unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
     unsigned n = 0;
     ino->tree.pages.for_each([&](chunk& c) {
         if (c.in_window_off() < start_off || c.in_window_off() >= end_off) return true;
+        if (!chunk_releasable(c)) return true;
         out[n++] = &c;
         return n < cap;
     });
@@ -421,8 +432,19 @@ int unmap_host_pages(inode_t* ino, uint64_t start_off, uint64_t end_off)
     return 0;
 }
 
+/* S3a：撤私有映射 BORROWED 借用 PTE + 删除 alias/归还 borrow_count；
+ * 保留已 CoW 的 owned 私有页（D4）。失败时返回 -EIO 且不得释放源帧。 */
+int invalidate_borrowed_pages(inode_t* ino, uint64_t start_off,
+                              uint64_t end_off)
+{
+    KURD_t k = vfs_private_invalidate_borrowed_range(ino, start_off, end_off);
+    if (error_kurd(k)) return -static_cast<int>(EIO_V);
+    return 0;
+}
+
 /* PUNCH_HOLE|KEEP_SIZE：释放区间内的整页，零化首尾页的 [off, end) 子区间；
- * i_size 不变（由调用方保证）。释放整页前先清映射 PTE/TLB（D2/D3）。 */
+ * i_size 不变（由调用方保证）。释放整页前先清映射 PTE/TLB（D2/D3），并
+ * 撤掉相交页的 BORROWED 借用（保守按页对齐，S3a；owned 页保留 D4）。 */
 int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
 {
     const uint64_t first_full   = page_ceil(off);
@@ -431,11 +453,16 @@ int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
     if (first_full < last_full_end) {
         const int urc = unmap_host_pages(ino, first_full, last_full_end);
         if (urc != 0) return urc;
+        const int irc = invalidate_borrowed_pages(ino, off, end);
+        if (irc != 0) return irc;
         release_range(ino, first_full, last_full_end);
         zero_range(ino, off, first_full);
         zero_range(ino, last_full_end, end);
     } else {
-        /* 区间内没有完整页（可能跨一个页边界）：整段就地零化。 */
+        /* 区间内没有完整页（可能跨一个页边界）：整段就地零化。
+         * 零化也会改源页内容，因此页内借用 alias 也要先撤掉。 */
+        const int irc = invalidate_borrowed_pages(ino, off, end);
+        if (irc != 0) return irc;
         zero_range(ino, off, end);
     }
     return 0;
@@ -715,10 +742,14 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
         }
 
         /* D2 严格顺序：i_size 已改 → 沿 rmap 反查 binding 清 PTE + 失效 TLB
-         * 扣 map_count → 最后才 release_all_ge 归还帧。清表失败时不释放帧
+         * 扣 map_count → S3a 撤私有映射 BORROWED 借用（保留 owned D4）→
+         * 最后才 release_all_ge 归还帧。清表/撤借失败时不释放帧
          * （R-09：不得先 free 后报错），i_size 已生效，越界页由 #PF 拒绝。 */
         const int urc = unmap_host_pages(ino, keep_end, UINT64_MAX);
         if (urc != 0) return urc;
+
+        const int irc = invalidate_borrowed_pages(ino, keep_end, UINT64_MAX);
+        if (irc != 0) return irc;
 
         release_all_ge(ino, keep_end);
 

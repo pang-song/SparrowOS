@@ -196,6 +196,25 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
                              uint64_t host_off_end,
                              ummu_unmap_result* res = nullptr);
 
+/* S3a：按 chunk.state 过滤的宿主范围撤 PTE。
+ *   · ALL      = 旧 ummu_host_unmap_range 行为（RESIDENT + BORROWED）；
+ *   · BORROWED = 只清私有树里的 BORROWED alias PTE（保留已 CoW owned 页，D4）；
+ *   · OWNED    = 只清 RESIDENT 自有页（不含 BORROWED）。
+ * 沿用两段式：host.lock 内快照几何 → 锁外清 PTE/TLB → 回 host.lock 按实际
+ * pte_cleared 扣 chunk.map_count。BORROWED 的几何用别名自身 in_window_off /
+ * order，物理基址统一经 chunk_phys_base（不把 real_address 当 paddr）。 */
+enum ummu_unmap_chunk_filter_t {
+    UMMU_UNMAP_ALL      = 0,
+    UMMU_UNMAP_BORROWED = 1,
+    UMMU_UNMAP_OWNED    = 2,
+};
+
+KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
+                                      uint64_t host_off_start,
+                                      uint64_t host_off_end,
+                                      ummu_unmap_chunk_filter_t filter,
+                                      ummu_unmap_result* res = nullptr);
+
 /* ── #PF 的主提交入口：把已 pin 的 chunk 映射进 AddressSpace ──
  *
  * 一次调用完成「写页表 → 实际新增页数记账 → 解除 pin」，调用方不再自己拼

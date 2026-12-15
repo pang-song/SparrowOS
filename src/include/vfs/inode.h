@@ -148,8 +148,9 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
  * （D4 宽松政策）。调用方已改好源 i_size/洞几何，且在任何源帧 free/release
  * 之前调用。
  * 遍历 src->i_private_files（i_lock 内短快照 + ummu_host_get 临时引用保活，
- * 放锁后逐个处理并 put）；S2 阶段尚无 BORROWED 记录，因此当前为 no-op
- * （S3a 接入 ummu_host_unmap_range_filtered 与 alias 删除）。
+ * 放锁后逐个处理并 put）；S3a 起对每个 pf 调
+ * ummu_host_unmap_range_filtered(BORROWED) 撤 PTE，成功后才删 alias 并
+ * 归还源 borrow_count；owned 私有页保留（D4）。
  * 实现：src/vfs/private_file.cpp。 */
 KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
                                              uint64_t src_off_lo,

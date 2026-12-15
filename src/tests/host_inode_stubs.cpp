@@ -26,14 +26,15 @@ uint64_t main_window_vbase = 0;
 
 /* H-4：宿主 FPA 桩的未归还帧计数（private_file_t 懒播种/释放测试用）。 */
 int g_host_fpa_frames_outstanding = 0;
+uint64_t g_host_fpa_free_calls = 0;
 
 phyaddr_t FreePagesAllocator::alloc(uint64_t size, buddy_alloc_params params,
                                     page_state_t interval_type, KURD_t& kurd)
 {
     (void)params;
     (void)interval_type;
-    void* p = std::malloc(static_cast<size_t>(size));
-    if (!p) return 0;
+    void* p = nullptr;
+    if (posix_memalign(&p, 4096, static_cast<size_t>(size)) != 0) return 0;
     ++g_host_fpa_frames_outstanding;
     kurd = KURD_t(result_code::SUCCESS, 0, module_code::MEMORY, 0, 0,
                   level_code::INFO, err_domain::CORE_MODULE);
@@ -45,6 +46,7 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     (void)size;
     (void)exact;
     if (base != 0) {
+        ++g_host_fpa_free_calls;
         std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(base)));
         --g_host_fpa_frames_outstanding;
     }

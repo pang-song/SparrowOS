@@ -127,6 +127,7 @@ clean:
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
+	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -413,6 +414,31 @@ run_inode_private_link_host: inode_private_link_host_test
 	./inode_private_link_host_test
 
 .PHONY: run_inode_private_link_host
+
+# ────────────────────────────────────────────────────────────────
+# s3a_borrow_host_test — S3a MAP_PRIVATE 只读借用罩 / BORROWED 生命周期宿主验收
+#   覆盖 filtered unmap OWNED/BORROWED/ALL、只读借用建立与 partial/非驻留/
+#   写路径回退、premap 只读罩、release/sweep 不 free 源帧、invalidate 保留
+#   owned、truncate/punch 接线与 pin/borrow_count 源释放守卫。
+# ────────────────────────────────────────────────────────────────
+S3A_BORROW_OBJS = s3a_borrow_host_test.o host_inode_stubs.o \
+                  ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+                  ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+                  ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                  ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+                  ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                  ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+s3a_borrow_host_test.o: s3a_borrow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+s3a_borrow_host_test: $(S3A_BORROW_OBJS)
+	$(CXX) -o $@ $(S3A_BORROW_OBJS)
+
+run_s3a_borrow_host: s3a_borrow_host_test
+	./s3a_borrow_host_test
+
+.PHONY: run_s3a_borrow_host
 
 # ────────────────────────────────────────────────────────────────
 # initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）
