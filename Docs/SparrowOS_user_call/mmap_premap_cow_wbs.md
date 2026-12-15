@@ -1,0 +1,113 @@
+# mmap 预映射与 MAP_PRIVATE CoW — PM WBS 与里程碑
+
+> PM 执行计划 — 2026-12-15
+> 依据：`Docs/SparrowOS_user_call/mmap_premap_cow_draft.md`（draft，非契约）
+> 工作区：`/home/PS/PS_git/OS_pj_uefi/kernel_mmap_cow`（分支 `mmap_cow_research`）
+> 纪律：仅本地 commit，禁止 git push；不改主仓 `/home/PS/PS_git/OS_pj_uefi/kernel`。
+
+---
+
+## 0. 总体路线
+
+先 **MAP_SHARED 提前映射（S1）**，验收合入后再进入 **MAP_PRIVATE 借用/CoW（S2 → S3a → S3b → S4）**。
+每个切片独立可编译、独立提交，禁止跨切片混 commit。
+
+### 测试门禁（本轮特殊约束）
+
+- **TCG 暂不可用**：上级 TCG 测试会话 `ses_d86b825fbffeVeyoXVVQ1STUFV` 占用中。
+- 替代门禁：**LpVice 实机 + SCRIPT 前端（`kshell.frontend=4`）**，经
+  `/home/PS/PS_git/OS_pj_uefi/real_mechain_test` 的
+  `build_sparrow_image.sh`（`KERNEL_ROOT` 指到本 worktree）→ `deploy_sparrow_esp.sh` → `run_experiment.sh`；
+  SCRIPT 路径由 boot.cfg 的 `kshell.script.path` 指定，收尾自动 `log flush` + `RESET`，Linux 自动回来。
+- 每个切片必须同时过：
+  1. 受影响宿主单测（`make -C src/tests ...`）；
+  2. `scripts/build_image.sh` / 实机镜像构建 EXIT=0；
+  3. LpVice SCRIPT 脚本：`uexec` 用例退出 0 / 预期 kill 用例 fault=PF / 无 PANIC / 日志卷取证；
+  4. 既有 `vfs_mmap_smoke.txt` 回归不退化；
+  5. 文档同步（`LockDiscipline.md`、`content_tree_draft.md`、`vfs_0.2.2_tmpfs_mmap.md` 按需）。
+
+---
+
+## 1. 里程碑
+
+| 里程碑 | 对应切片 | 完成判据 |
+|---|---|---|
+| **M0 规划收口** | S0 | 草案 + 头文件字段已就位；WBS/里程碑落盘；可开工 |
+| **M1 MAP_SHARED 提前映射** | S1 | 已驻留页 `mmap MAP_SHARED` 后立即可读、内容一致、无新增 #PF；非驻留/洞不分配不读盘；既有 mmap/tmpfs/vfs smoke + LpVice SCRIPT 通过 |
+| **M2 源 inode 反指链** | S2 | `inode_t::i_private_files` 链表 + 注册/摘链 + 失效入口骨架；release/truncate 无泄漏；LpVice SCRIPT 回归通过 |
+| **M3 MAP_PRIVATE 只读借用** | S3a | 整页有效且源 resident 的 `MAP_PRIVATE` 只读罩源页（BORROWED alias）；写 VMA 仍走旧复制路径；release/truncate/punch 不误 free 源帧；测试通过 |
+| **M4 MAP_PRIVATE 写时 CoW** | S3b | 借用页首次写 fault/`user_mem` 写触发 CoW；源文件不变；旧 alias map_count/TLB/borrow_count 对称；多线程/边界测试通过 |
+| **M5 收口矩阵** | S4 | `mprotect` 可写私有映射先撤借用 PTE；truncate/punch/invalidate 宽松政策（保留 CoW 页）；partial/ELF 回退；MP-01..13 矩阵 + LpVice SCRIPT 全过；冷却后再评估升 spec |
+
+---
+
+## 2. WBS（工作分解）
+
+### S1 — MAP_SHARED 提前映射（M1）
+
+| WBS | 任务 | 产出 / 文件 | 依赖 |
+|---|---|---|---|
+| 1.1 | `content_host_ops` 增加可选 `chunk_lookup_resident` | `src/include/ummu/host.h`、`src/vfs/inode_host.cpp`、`src/vfs/private_file.cpp` 占位 | — |
+| 1.2 | UMMU 批量 resident 扫描 helper（锁内快照+pin，分批 cursor） | `src/include/ummu/ummu.h`、`src/ummu/ummu.cpp` | 1.1 |
+| 1.3 | `vfs_inode_premap_resident` + `mmap_install` shared 分支调用（bind 后、返回前；裁剪 `i_size`/binding；单页失败跳过不误判 mmap；pin 必消费） | `src/vfs/...`、`src/user/syscall.cpp` | 1.2 |
+| 1.4 | 宿主单测：lookup 仅 resident、pin 配对、scan cursor/上限；用户态用例 MP-01/02；免分配/免读盘验证 | `src/tests/*`、`userland/0.1/apps/*`、`scripts/kshell/*` | 1.3 |
+| 1.5 | 门禁：宿主单测 + worktree 镜像构建 + LpVice SCRIPT（新用例 + `vfs_mmap_smoke.txt`）；本地 commit | commit + 实机日志记录 | 1.4 |
+
+**不混入**：private_file 借用/CoW、incode 反指链、`BORROWED` 路径行为。
+
+### S2 — inode → private_file_t 反指链（M2）
+
+| WBS | 任务 | 产出 / 文件 | 依赖 |
+|---|---|---|---|
+| 2.1 | `inode_t` 增加 `i_private_files` 侵入式链表（与 `private_file_t` 的 node/hooks 前向声明解环） | `src/include/vfs/inode.h`、`src/include/vfs/private_file.h` 或独立 fwd 头 | M1 |
+| 2.2 | `vfs_private_file_create` 入链、`private_file_release` 幂等摘链、失败回滚、inode 销毁防御检查 | `src/vfs/private_file.cpp`、`src/vfs/inode.cpp` | 2.1 |
+| 2.3 | `vfs_private_invalidate_borrowed_range` 骨架（无 BORROWED 时 no-op；快照 `i_lock` + `ummu_host_get` 保活） | `src/vfs/private_file.cpp`、头文件 | 2.2 |
+| 2.4 | `Docs/LockDiscipline.md` 登记 `i_lock > source.host.lock > private.host.lock` 及禁止反向取锁；`Docs/MemoryManagement/content_tree_draft.md` 同步 | 文档 | 2.1 |
+| 2.5 | 宿主单测：多 private_file 入链/摘链、inode 销毁链空、truncate 无借用 no-op；LpVice SCRIPT 回归；本地 commit | 测试 + commit | 2.4 |
+
+**不混入**：读罩/写 CoW 行为（S3a/S3b）。
+
+### S3a — BORROWED 别名只读借用（M3）
+
+| WBS | 任务 | 产出 / 文件 | 依赖 |
+|---|---|---|---|
+| 3.1 | BORROWED 全路径审计与适配：`chunk_phys_base` 使用；unmap/interval/filtered/sweep/retire 识别 BORROWED、不 free 源帧；`private_file_release` BORROWED 分支 | `src/ummu/ummu.cpp`、`src/vfs/private_file.cpp`、`src/user/ummu_fault_default.cpp` | M2 |
+| 3.2 | `ummu_host_unmap_range_filtered`（ALL/BORROWED/OWNED）+ 兼容包装 | `ummu.h`、`ummu.cpp` | 3.1 |
+| 3.3 | 借用 alias 建立/销毁协议：`i_lock > source.host.lock > private.host.lock`；源需 RESIDENT && order==0；整页 `page_off+4K <= file_bytes`；partial/ELF 回退旧复制；竞争复核/回滚 | `src/vfs/private_file.cpp` | 3.2 |
+| 3.4 | `private_file_chunk_load_or_found` 读路径：命中 BORROWED 校验源 RESIDENT 并 pin；miss 满足条件时建 alias 映射只读（VMA 可写也先 RO 罩）；`vfs_private_premap_resident` 挂在 `mmap`（仅只读 VMA/或按草案提前罩，写 VMA 的写 fault 留给 S3b） | `private_file.cpp`、`syscall.cpp` | 3.3 |
+| 3.5 | 测试：BORROWED alias release/retire 不 free 源帧、borrow_count 对称；源 truncate/punch 经反指链撤 alias；只读内容一致；LpVice SCRIPT；本地 commit | 测试 + commit | 3.4 |
+
+**不混入**：`chunk_cow_break`、present 写 fault 放行、可写 VMA CoW 行为。
+
+### S3b — 写时 CoW（M4）
+
+| WBS | 任务 | 产出 / 文件 | 依赖 |
+|---|---|---|---|
+| 4.1 | `content_host_ops::chunk_cow_break` + `private_file` 实现：锁外分配/复制（源临时 pin + borrow_count 保护）、`i_lock > source.host.lock > private.host.lock` 提交替换、竞争复核/失败回滚、源 `borrow_count--` | `host.h`、`private_file.cpp`、头文件 | M3 |
+| 4.2 | `ummu_faultin_req.write_fault` + `ummu_faultin_page` 统一 `chunk_phys_base`、private write fault 走 `chunk_cow_break`、BORROWED 映射强制 RO | `ensure.h`、`ummu.cpp` | 4.1 |
+| 4.3 | present 写 fault 放行：`classify_ring3_pf` 仅对可写 private_file VMA 放行到 handler，验证 BORROWED 后 CoW；其他仍 kill；`user_mem write_span` 复用 `ummu_ensure_page(for_write)` | `src/user/ummu_fault_default.cpp`、`user_mem` 相关 | 4.2 |
+| 4.4 | PTE 替换/记账/TLB：disable old alias PTE → invalidate → enable new owned PTE；旧 alias `map_count--`、新 chunk `map_count++`；不丢写、不删旧记录 | `syscall.cpp`/`ummu_fault_default.cpp`/AS 调用点 | 4.2 |
+| 4.5 | 测试：MP-03..07/11/13（含写后源不变、宽松保留 CoW、直写未映射、partial/ELF、munmap/release 无泄漏）；宿主单测；LpVice SCRIPT；本地 commit | 测试 + commit | 4.4 |
+
+### S4 — mprotect / 失效收口（M5）
+
+| WBS | 任务 | 产出 / 文件 | 依赖 |
+|---|---|---|---|
+| 5.1 | `mprotect` 私有改可写：元数据分割后先 `filtered unmap BORROWED`，再对 owned `protect_low_half_range(newprot)`；只读路径保持 | `src/user/syscall.cpp` | M4 |
+| 5.2 | 源 `truncate`/`punch_hole`/release 完整接入 `vfs_private_invalidate_borrowed_range` + 释放前 `borrow_count==0 && pin_count==0` 守卫（先摘链/撤 PTE 后 free；失败不先 free） | `src/fs/tmpfs/pages.cpp`、`private_file.cpp` | M4 |
+| 5.3 | 边界收口：partial/ELF 尾页回退、竞争/多线程、`user_mem` 写路径、无泄漏/无 PANIC | 代码 + 测试 | 5.2 |
+| 5.4 | 全矩阵 MP-01..13 + LpVice SCRIPT + 既有回归；更新 `vfs_0.2.2_tmpfs_mmap.md` / `content_tree_draft.md`；按 HISTORIAN 评估是否升 spec；本地 commit | 文档 + commit | 5.3 |
+
+### S5（可选，后续 0.2.3）
+
+与 swap 状态机联动：evict/swap-out 前调用失效入口、`borrow_count`/`pin_count` 接线；不在本轮范围。
+
+---
+
+## 3. Subagent 指挥规则
+
+1. 每个 subagent 只领一个切片（先 S1；S1 验收后再派 S2；S3a/S3b/S4 依次）。
+2. 任务书必须附：草案路径、WBS 切片、禁止事项（不改主仓、不 push、不跨切片、不跑 TCG）、本地提交格式、验收命令。
+3. subagent 完成即本地 commit 并汇报：改动文件、宿主单测结果、镜像构建结果、遗留风险；PM 审核后决定是否进入下一跳或返工。
+4. LpVice 实机测试由 PM（或专职测试 subagent）执行：用 SCRIPT 前端脚本，记录实验结果到 `real_mechain_test/logs/` 并单独 commit（按该仓纪律）。
+5. 若切片失败/阻塞：subagent 保留现场并汇报证据，PM 缩小范围或修正任务书，不静默跳步。
