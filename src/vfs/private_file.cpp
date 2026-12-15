@@ -39,6 +39,7 @@
 #include "vfs/inode.h"
 #include "vfs/inode_read.h"
 #include "ummu/chunk.h"                 /* chunk / UMMU_CHUNK_RESIDENT */
+#include "ummu/ensure.h"                /* ummu_host_get / ummu_host_put */
 #include "ummu/ummu.h"                  /* ummu_fetch_page_* / publish */
 #include "memory/FreePagesAllocator.h"  /* FPA exact 页分配/释放 */
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
@@ -325,9 +326,17 @@ void private_file_release(content_host_t* h)
         pf->tree.pages.clear();
     }
 
+    /* S2：release 在 put 源 inode / delete pf 之前幂等摘反指链（i_lock 内
+     * 只做链操作；未入链时 erase 返回 false 不报错）。摘链已在锁外 chunk
+     * 回收之后，避免持 i_lock 调 FPA。 */
+    inode_t* src = pf->source_inode;
+    if (src != nullptr) {
+        spinlock_interrupt_about_guard ig(src->i_lock);
+        (void)src->i_private_files.erase(*pf);
+    }
+
     ummu_content_tree_unpublish(&pf->tree);
 
-    inode_t* src = pf->source_inode;
     pf->source_inode = nullptr;
     if (src != nullptr) vfs_inode_put(src);
 
@@ -416,6 +425,128 @@ content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
         return fail(UMMU_FETCH_PAGE_ALLOC_FAILED);
     }
 
+    /* S2：发布成功后持源 inode i_lock 入反指链（短临界区，只做链操作）。
+     * 入链失败（不应发生：新对象 linked=false）逆序回滚：去发布 → 丢源
+     * 引用 → delete，不得留半链。 */
+    bool linked = false;
+    {
+        spinlock_interrupt_about_guard ig(src->i_lock);
+        linked = src->i_private_files.push_back(*pf);
+    }
+    if (!linked) {
+        ummu_content_tree_unpublish(&pf->tree);
+        pf->source_inode = nullptr;
+        delete pf;
+        vfs_inode_put(src);
+        return fail(UMMU_FETCH_PAGE_ALLOC_FAILED);
+    }
+
     kurd = ummu_fetch_page_success();
     return &pf->host;
+}
+
+/* ── S2：源 inode 失效遍历入口（骨架）──
+ * 对 src->i_private_files 做安全分批快照：i_lock 内逐项 ummu_host_get 取临时
+ * 引用（内部嵌套 private_file.host.lock，锁序 i_lock > private.host.lock），
+ * 放锁处理，处理后 ummu_host_put。批满时保留本批最后一项的临时引用作为
+ * 下一批锚点（host 存活 ⇒ 仍在链上，可安全取 next），避免漏项/悬垂指针；
+ * 锁内不做 unmap/分配/睡眠。
+ *
+ * S2 阶段尚无 BORROWED alias 记录：区间平移/夹取后为 no-op，保留 owned
+ * 私有页不动（D4）。S3a 再在此调用 ummu_host_unmap_range_filtered(BORROWED)
+ * 并删 alias / 释放源 borrow_count。 */
+KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
+                                             uint64_t src_off_lo,
+                                             uint64_t src_off_hi)
+{
+    if (src == nullptr) {
+        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+    }
+    if (src_off_hi <= src_off_lo) {
+        return ummu_fetch_page_success();
+    }
+
+    constexpr unsigned kSnapBatch = 16;
+    private_file_t* anchor = nullptr;   /* 上一批尾项；持临时 host 引用 */
+    bool anchor_ref = false;
+
+    for (;;) {
+        content_host_t* snap[kSnapBatch];
+        unsigned n = 0;
+        bool more = false;
+        bool host_get_failed = false;
+        KURD_t get_err{};
+
+        {
+            spinlock_interrupt_about_guard ig(src->i_lock);
+            private_file_t* it = (anchor != nullptr)
+                ? src->i_private_files.next_of(*anchor)
+                : src->i_private_files.front();
+            while (it != nullptr && n < kSnapBatch) {
+                KURD_t hk{};
+                if (error_kurd(ummu_host_get(&it->host, hk))) {
+                    host_get_failed = true;
+                    get_err = hk;
+                    break;
+                }
+                snap[n++] = &it->host;
+                it = src->i_private_files.next_of(*it);
+            }
+            if (!host_get_failed) more = (it != nullptr);
+        }
+
+        /* 上批锚点的保活引用到此已可归还（新批已各自取 ref）。 */
+        if (anchor_ref) {
+            KURD_t pk{};
+            (void)ummu_host_put(&anchor->host, pk);
+            anchor = nullptr;
+            anchor_ref = false;
+        }
+
+        if (host_get_failed) {
+            for (unsigned i = 0; i < n; ++i) {
+                KURD_t pk{};
+                (void)ummu_host_put(snap[i], pk);
+            }
+            return get_err;
+        }
+        if (n == 0) break;
+
+        for (unsigned i = 0; i < n; ++i) {
+            private_file_t* pf = host_as_private_file(snap[i]);
+            /* 源偏移窗口 [src_off_lo, src_off_hi) 平移为 pf 窗口区间，
+             * 夹取到 [0, window_size) 且溢出安全（源尾部夹 UINT64_MAX）。 */
+            if (src_off_hi <= pf->source_off) continue;
+            const uint64_t pf_lo = (src_off_lo > pf->source_off)
+                                       ? (src_off_lo - pf->source_off)
+                                       : 0;
+            const uint64_t rel_hi = src_off_hi - pf->source_off;
+            const uint64_t pf_hi = (rel_hi < pf->host.window_size)
+                                       ? rel_hi
+                                       : pf->host.window_size;
+            if (pf_lo >= pf_hi) continue;
+
+            /* S2 骨架：无 BORROWED 记录 → no-op（不撤 owned 私有页，D4）。
+             * S3a 在这里处理 [pf_lo, pf_hi) 的借用 alias。 */
+            (void)pf_lo;
+            (void)pf_hi;
+        }
+
+        if (!more) {
+            for (unsigned i = 0; i < n; ++i) {
+                KURD_t pk{};
+                (void)ummu_host_put(snap[i], pk);
+            }
+            break;
+        }
+        /* 保留本批最后一项的临时引用作为下一批锚点；其余放掉。 */
+        for (unsigned i = 0; i + 1 < n; ++i) {
+            KURD_t pk{};
+            (void)ummu_host_put(snap[i], pk);
+        }
+        anchor = host_as_private_file(snap[n - 1]);
+        anchor_ref = true;
+    }
+
+    return ummu_fetch_page_success();
 }

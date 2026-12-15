@@ -126,6 +126,7 @@ clean:
 	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
+	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
@@ -387,6 +388,31 @@ run_premap_resident_host: premap_resident_host_test
 	./premap_resident_host_test
 
 .PHONY: run_premap_resident_host
+
+# ────────────────────────────────────────────────────────────────
+# inode_private_link_host_test — S2 inode→private_file_t 反指链宿主验收
+#   覆盖 create 多条入链/release 幂等摘链/失败不泄漏、inode try_destroy
+#   链非空防御、vfs_private_invalidate_borrowed_range 骨架 no-op（owned 页
+#   保留、分批 >16 不漏项）、tmpfs truncate 回归无泄漏。
+# ────────────────────────────────────────────────────────────────
+INODE_PRIV_OBJS = inode_private_link_host_test.o host_inode_stubs.o \
+                  ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+                  ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+                  ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                  ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
+                  ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                  ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+inode_private_link_host_test.o: inode_private_link_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+inode_private_link_host_test: $(INODE_PRIV_OBJS)
+	$(CXX) -o $@ $(INODE_PRIV_OBJS)
+
+run_inode_private_link_host: inode_private_link_host_test
+	./inode_private_link_host_test
+
+.PHONY: run_inode_private_link_host
 
 # ────────────────────────────────────────────────────────────────
 # initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）

@@ -205,8 +205,13 @@ struct content_host_t {
   - **`pure_mem_t`**：**无任何文件背衬**的纯匿名（mmap anon / 栈 / brk / BSS）。**只做懒分配**，
     没有源 inode、没有 copy 语义；class = `ANON`。
   - **`private_file_t`**：**有 inode 背衬**的私有写段（uelf RW）。持源 inode 引用，装载期播种；
-    播种后 chunk 为私有 `RESIDENT`，源 inode 仅用于回填 / 0.4 升级 / 诊断，当前不参与共享反查；
-    class = `PRIVATE_FILE`。
+    播种后 chunk 为私有 `RESIDENT`，源 inode 仅用于回填 / 0.4 升级 / 诊断；
+    class = `PRIVATE_FILE`。**S2 起** `inode_t` 增加侵入式反指链 `i_private_files`
+    （节点为 `private_file_t::i_src_link`，hooks 用 `offsetof` 回投；创建成功后入链、
+    release 时幂等摘链、inode 销毁时链非空拒绝销毁）。链复用源 inode 的 `i_lock`
+    保护，供源 truncate / punch / 未来 evict 失效路径经
+    `vfs_private_invalidate_borrowed_range` 找到所有私有映射；S2 尚无借用 alias，
+    该入口对 owned 私有页为 no-op（D4 宽松政策保留已 CoW 页）。
   - 将来若出现别的背衬（如显存窗口），继续加 host 类型，不硬塞进上面几种。
 
 ### 3.1 页索引结构选型（已定：基数树，H1.5 落地）

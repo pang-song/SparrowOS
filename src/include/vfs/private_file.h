@@ -63,6 +63,10 @@ struct private_file_t {
     uint64_t       file_bytes;    /* 窗口开头多少字节来自源 inode（span_file / partial） */
     private_file_mode_t mode = PRIVATE_FILE_ELF_TAIL;   /* EOF 语义模式（R-02） */
 
+    /* S2：挂在 source_inode->i_private_files 上的侵入节点。
+     * 值初始化 `{}` 即未入链（linked=false）。 */
+    Ktemplats::ListIntrusiveNode i_src_link{};
+
     private_file_t() = default;
     private_file_t(const private_file_t&) = delete;
     private_file_t& operator=(const private_file_t&) = delete;
@@ -72,6 +76,17 @@ static_assert(offsetof(private_file_t, host) == 0,
               "content_host_t 必须是 private_file_t 的首成员（偏移 0）");
 static_assert(offsetof(private_file_t, tree) == sizeof(content_host_t),
               "content_tree 必须紧跟 content_host_t 内联（content_host_tree 约定）");
+
+/* S2：inode_t::i_private_files 的侵入链 hooks（offsetof 回投）。 */
+struct private_file_src_hooks {
+    static Ktemplats::ListIntrusiveNode& node(private_file_t& n) {
+        return n.i_src_link;
+    }
+    static private_file_t& owner(Ktemplats::ListIntrusiveNode& x) {
+        return *reinterpret_cast<private_file_t*>(
+            reinterpret_cast<char*>(&x) - offsetof(private_file_t, i_src_link));
+    }
+};
 
 /* ── 创建工厂（VFS 侧实现：src/vfs/private_file.cpp）──
  * 校验：
