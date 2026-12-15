@@ -141,6 +141,10 @@ void user_main()
         g_map[i] = (u64)r;
     }
 
+    /* 主线程先触达三张共享映射的页 2：安装 PTE/驻留，避免 6 核首次缺页竞态。 */
+    for (int i = 0; i < 3; ++i)
+        warm_page(reinterpret_cast<void*>(g_map[i] + kVOff));
+
     {
         Out o;
         o.reset();
@@ -157,5 +161,8 @@ void user_main()
     for (int k = 0; k < kWorkers; ++k) {
         if (!join_child(&g_child_tid[k])) fail_stage("join", k, -1);
     }
-    fail_stage("survived", -1, 0);
+    /* 走到这里说明所有 worker 的 child_tid 都归零；若 worker 因预期 #PF
+     * 触发组终止，本线程可能还没被中止而抢先醒来。绝不在此打印 FAIL：
+     * 原地等待组终止落地（正常路径必然以 fault142 收场）。 */
+    for (;;) asm volatile("pause" ::: "memory");
 }

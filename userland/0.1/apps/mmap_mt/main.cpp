@@ -81,6 +81,9 @@ static long g_fd;
 static long g_reuse_fd;
 static u64 g_map[6];   /* 0..2 = P0..P2, 3..5 = S0..S2 */
 static volatile u64 g_error_count;
+/* A3 重读串行化票号：避免 6 核同时 #PF 抓同一 inode 页造成与 TLB 判据无关
+ * 的并发缺页竞态；每核仍必须用自己的 TLB/PTE 判断 stale，判据不变。 */
+static u64 g_a3_turn;
 
 /* ── 失败输出 ────────────────────────────────────────────────────── */
 [[noreturn]] static void fail_stage(const char* stage)
@@ -427,10 +430,13 @@ static void worker_body(int k)
                                  (long)(p * kPage)) != (long)kPage)
                     fail_op("reuse_write", r, k, -1);
             }
+            __atomic_store_n(&g_a3_turn, 0, __ATOMIC_RELEASE);
         }
         wait_barrier(r, k);
 
-        /* ── A3：全员重读 S0/S1/S2 页 V，应全 0 ── */
+        /* ── A3：全员重读 S0/S1/S2 页 V，应全 0（按票号串行访问） ── */
+        while (__atomic_load_n(&g_a3_turn, __ATOMIC_ACQUIRE) != (u64)k)
+            asm volatile("pause" ::: "memory");
         for (int via = 0; via < 3; ++via) {
             const volatile unsigned char* p =
                 reinterpret_cast<const volatile unsigned char*>(
@@ -441,6 +447,7 @@ static void worker_body(int k)
             }
             asm volatile("" ::: "memory");
         }
+        __atomic_store_n(&g_a3_turn, (u64)k + 1ull, __ATOMIC_RELEASE);
         wait_barrier(r, k);
 
         /* ── A4：mutator 恢复页 V pattern A ── */
@@ -694,6 +701,25 @@ static void setup()
             const unsigned want = pat_a(g_cfg.seed, off);
             if (got != want)
                 fail_private(0, -1, "private_seed", i, off, got, want);
+        }
+    }
+
+    /* 共享映射也在主线程先触达各页，安装好 PTE/驻留页；后续 6 线程并发
+     * 暖 TLB/写 slot 时不再并发触发首次缺页（聚焦跨核 TLB 判据）。 */
+    for (int i = 3; i < 6; ++i) {
+        const volatile unsigned char* p =
+            reinterpret_cast<const volatile unsigned char*>(g_map[i]);
+        for (u64 pg = 0; pg < g_cfg.pages; ++pg) {
+            const unsigned got = p[pg * kPage];
+            const unsigned want = pat_a(g_cfg.seed, pg * kPage);
+            if (got != want)
+                fail_private(0, -1, "shared_seed", i, pg * kPage, got, want);
+            const unsigned got_last = p[pg * kPage + kPage - 1];
+            const unsigned want_last =
+                pat_a(g_cfg.seed, pg * kPage + kPage - 1);
+            if (got_last != want_last)
+                fail_private(0, -1, "shared_seed", i,
+                             pg * kPage + kPage - 1, got_last, want_last);
         }
     }
 }

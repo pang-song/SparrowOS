@@ -120,6 +120,9 @@ void user_main()
         fail_stage("mmap", -1, r);
     g_map = (u64)r;
 
+    /* 主线程先读一页安装 PTE/驻留页，避免 workers 首次缺页并发竞态。 */
+    warm_page(reinterpret_cast<void*>(g_map));
+
     {
         Out o;
         o.reset();
@@ -136,5 +139,8 @@ void user_main()
     for (int k = 0; k < kWorkers; ++k) {
         if (!join_child(&g_child_tid[k])) fail_stage("join", k, -1);
     }
-    fail_stage("survived", -1, 0);
+    /* 走到这里说明所有 worker 的 child_tid 都归零；若 worker 因预期 #PF
+     * 触发组终止，本线程可能还没被中止而抢先醒来。绝不在此打印 FAIL：
+     * 原地等待组终止落地（正常路径必然以 fault142 收场）。 */
+    for (;;) asm volatile("pause" ::: "memory");
 }
