@@ -505,6 +505,11 @@
     {
       "dest_path": "/scripts/mt_aff_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/mt_aff_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/mmap_mt",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/mmap_mt",
+      "permission": "0755"
     }
   ]
 }

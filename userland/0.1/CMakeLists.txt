@@ -243,3 +243,31 @@ ul01_app(ummap_eof_kill apps/ummap_eof_kill/main.cpp)
 ul01_app(ummap_shared_eof_kill apps/ummap_shared_eof_kill/main.cpp)
 ul01_app(ummap_shared_offset_kill apps/ummap_shared_offset_kill/main.cpp)
 ul01_app(ummap_shared_trunc_reuse_kill apps/ummap_shared_trunc_reuse_kill/main.cpp)
+
+# 2026-12-15：单进程多线程 file-backed mmap + 跨核 TLB shootdown 验收
+# （Docs/SparrowOS_user_call/mmap_mt_smp_tlb_shootdown_test_draft.md）。
+#   mmap_mt —— 直接复用内核同一份 src/utils/boot_blob_praser.cpp 编译进用户态
+#   （不复制解析逻辑），经 VFS 读 /tests/mmap_mt.cfg.blob 取测试参数。
+add_library(ul_${GEN_TAG}_boot_blob_praser OBJECT
+    ${SPARROW_REPO_ROOT}/src/utils/boot_blob_praser.cpp)
+target_link_libraries(ul_${GEN_TAG}_boot_blob_praser PRIVATE ul_${GEN_TAG}_flags)
+
+add_executable(ul_${GEN_TAG}_mmap_mt
+    apps/mmap_mt/main.cpp
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+target_link_libraries(ul_${GEN_TAG}_mmap_mt PRIVATE ul_${GEN_TAG}_flags gcc)
+target_link_options(ul_${GEN_TAG}_mmap_mt PRIVATE
+    -nostdlib -static -no-pie
+    -Wl,--build-id=none
+    -Wl,-z,max-page-size=0x1000
+    -Wl,-z,noseparate-code
+    -T${UL_00_DIR}/link/user_std.ld)
+set_target_properties(ul_${GEN_TAG}_mmap_mt PROPERTIES
+    OUTPUT_NAME mmap_mt
+    RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
+    LINK_DEPENDS ${UL_00_DIR}/link/user_std.ld)
+add_custom_command(TARGET ul_${GEN_TAG}_mmap_mt POST_BUILD
+    COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
+            $<TARGET_FILE:ul_${GEN_TAG}_mmap_mt>
+    COMMENT "strict ELF ABI check: mmap_mt")
