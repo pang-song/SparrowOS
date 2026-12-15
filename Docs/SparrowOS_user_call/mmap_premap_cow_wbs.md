@@ -12,13 +12,15 @@
 先 **MAP_SHARED 提前映射（S1）**，验收合入后再进入 **MAP_PRIVATE 借用/CoW（S2 → S3a → S3b → S4）**。
 每个切片独立可编译、独立提交，禁止跨切片混 commit。
 
-### 测试门禁（本轮特殊约束）
+### 测试门禁（2026-12-15 更新）
 
-- **TCG 暂不可用**：上级 TCG 测试会话 `ses_d86b825fbffeVeyoXVVQ1STUFV` 占用中。
-- 替代门禁：**LpVice 实机 + SCRIPT 前端（`kshell.frontend=4`）**，经
+- **TCG 已恢复可用**（原占用会话 `ses_d86b825fbffeVeyoXVVQ1STUFV` 已释放）：每个切片默认跑
+  `Tools/kshell-ci/run-script.sh --mode tcg --script /scripts/<slice>.txt` 的 SCRIPT 前端回归。
+- **LpVice 实机 + SCRIPT 前端（`kshell.frontend=4`）**保留为关键里程碑/高风险路径的实机门禁，经
   `/home/PS/PS_git/OS_pj_uefi/real_mechain_test` 的
-  `build_sparrow_image.sh`（`KERNEL_ROOT` 指到本 worktree）→ `deploy_sparrow_esp.sh` → `run_experiment.sh`；
-  SCRIPT 路径由 boot.cfg 的 `kshell.script.path` 指定，收尾自动 `log flush` + `RESET`，Linux 自动回来。
+  `build_sparrow_image.sh`（`KERNEL_ROOT` 指到本 worktree，`SPARROW_SKIP_BUILD=1` 复用构建）→
+  `deploy_sparrow_esp.sh` → `run_experiment.sh`；SCRIPT 路径由 boot.cfg 的
+  `kshell.script.path` 指定，收尾自动 `log flush` + `RESET`，Linux 自动回来。
 - 每个切片必须同时过：
   1. 受影响宿主单测（`make -C src/tests ...`）；
   2. `scripts/build_image.sh` / 实机镜像构建 EXIT=0；
@@ -33,7 +35,7 @@
 | 里程碑 | 对应切片 | 完成判据 |
 |---|---|---|
 | **M0 规划收口** | S0 | 草案 + 头文件字段已就位；WBS/里程碑落盘；可开工 |
-| **M1 MAP_SHARED 提前映射** | S1 | 已驻留页 `mmap MAP_SHARED` 后立即可读、内容一致、无新增 #PF；非驻留/洞不分配不读盘；既有 mmap/tmpfs/vfs smoke + LpVice SCRIPT 通过 |
+| **M1 MAP_SHARED 提前映射** | S1 | ✅ 已完成：commit `6de61faf`；宿主单测 + TCG SCRIPT（status=OK）+ LpVice SCRIPT（UMMAP_SHARED_PREMAPPED_OK, excstat PF total=3 user=3）通过 |
 | **M2 源 inode 反指链** | S2 | `inode_t::i_private_files` 链表 + 注册/摘链 + 失效入口骨架；release/truncate 无泄漏；LpVice SCRIPT 回归通过 |
 | **M3 MAP_PRIVATE 只读借用** | S3a | 整页有效且源 resident 的 `MAP_PRIVATE` 只读罩源页（BORROWED alias）；写 VMA 仍走旧复制路径；release/truncate/punch 不误 free 源帧；测试通过 |
 | **M4 MAP_PRIVATE 写时 CoW** | S3b | 借用页首次写 fault/`user_mem` 写触发 CoW；源文件不变；旧 alias map_count/TLB/borrow_count 对称；多线程/边界测试通过 |
