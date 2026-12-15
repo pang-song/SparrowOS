@@ -844,6 +844,45 @@ KURD_t cmd_ummu_order_max(const line_t* line, exec_log_slice& out) {
     return KURD_t{};
 }
 
+// ── tlbstat ──────────────────────────────────────────────────
+// 用户态 AddressSpace 定向 TLB shootdown 只读观测（tlbstat [reset]）。
+// 稳定 key=value 行，供脚本解析 delta；reset 清零全局 last_* 与每核计数。
+KURD_t cmd_tlbstat(const line_t* line, exec_log_slice& out) {
+    if (line == nullptr) return KURD_t{};
+    if (line->token_count >= 2) {
+        if (line->token_count == 2 && tok_eq(line->tokens[1], "reset")) {
+            utlb_stats_reset();
+            out.print(klog::level::NOTICE, "tlbstat: counters cleared\n");
+            return KURD_t{};
+        }
+        out.print(klog::level::ERROR, "tlbstat: usage: tlbstat [reset]\n");
+        return KURD_t{};
+    }
+
+    utlb_stats_snapshot_t s{};
+    utlb_stats_snapshot(&s);
+    out.print(klog::level::INFO,
+              "utlb_shootdown_total=%llu\n",
+              (unsigned long long)s.shootdown_total);
+    out.print(klog::level::INFO,
+              "utlb_last_target_mask=0x%llx\n",
+              (unsigned long long)s.last_target_mask);
+    out.print(klog::level::INFO,
+              "utlb_last_range_pages=%llu\n",
+              (unsigned long long)s.last_range_pages);
+    out.print(klog::level::INFO,
+              "utlb_last_epoch=%llu\n",
+              (unsigned long long)s.last_epoch);
+    for (uint32_t p = 0; p < s.cpu_count; ++p) {
+        out.print(klog::level::INFO,
+                  "utlb_cpu%u handled=%llu miss=%llu\n",
+                  (unsigned)p,
+                  (unsigned long long)s.ipi_handled[p],
+                  (unsigned long long)s.ipi_miss[p]);
+    }
+    return KURD_t{};
+}
+
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数//   （原先集中在 utils/kshell_commands_regist.cpp 的 g_mem_command_table
 //     搬来此处；风险等级/确认取自原表，保持不变。）
@@ -884,6 +923,8 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_ummu_inject, command_risk_level_t::WARNING, false},
     {"ummu_order_max", "Test-only: anon #PF prefetch order cap [0..18]",
         cmd_ummu_order_max, command_risk_level_t::WARNING, false},
+    {"tlbstat",    "User AS targeted TLB shootdown stats: tlbstat [reset]",
+        cmd_tlbstat,     command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t MEM_V2_CMD_COUNT =

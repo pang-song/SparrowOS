@@ -16,7 +16,92 @@
 #include "panic.h"
 #include "boot/panic_v2.h"
 extern uint32_t logical_processor_count;
+extern vm_interval conjucnt_GSs;
 AddressSpace*gKernelSpace;
+
+/* ── 用户态 AS TLB shootdown 全局观测（seqlock + 写者叶锁） ──
+ * 写者：tlb_invalidate_execute（线程态 IF=1，锁只包住字段发布，绝不跨 IPI）；
+ * 读者：kshell tlbstat（snapshot 重试读，无撕裂）；reset 同写者锁清零。 */
+namespace {
+spinlock_cpp_t g_utlb_stats_lock;
+uint32_t g_utlb_stats_seq = 0;             /* 偶=稳定，奇=写入中 */
+uint64_t g_utlb_shootdown_total = 0;
+uint64_t g_utlb_last_target_mask = 0;
+uint64_t g_utlb_last_range_pages = 0;
+uint64_t g_utlb_last_epoch = 0;
+
+void utlb_stats_publish(uint64_t target_mask, uint64_t range_pages,
+                        uint64_t epoch)
+{
+    spinlock_interrupt_about_guard g(g_utlb_stats_lock);
+    const uint32_t seq = __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_utlb_stats_seq, seq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_utlb_shootdown_total, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_utlb_last_target_mask, target_mask, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_utlb_last_range_pages, range_pages, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_utlb_last_epoch, epoch, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_utlb_stats_seq, seq + 2, __ATOMIC_RELEASE);
+}
+}  // namespace
+
+void utlb_stats_snapshot(utlb_stats_snapshot_t* out)
+{
+    if (out == nullptr) return;
+    __builtin_memset(out, 0, sizeof *out);
+    uint32_t s1 = 0, s2 = 0;
+    for (;;) {
+        s1 = __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        out->shootdown_total =
+            __atomic_load_n(&g_utlb_shootdown_total, __ATOMIC_RELAXED);
+        out->last_target_mask =
+            __atomic_load_n(&g_utlb_last_target_mask, __ATOMIC_RELAXED);
+        out->last_range_pages =
+            __atomic_load_n(&g_utlb_last_range_pages, __ATOMIC_RELAXED);
+        out->last_epoch =
+            __atomic_load_n(&g_utlb_last_epoch, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        s2 = __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) break;
+    }
+
+    uint32_t ncpu = logical_processor_count;
+    if (ncpu > MAX_PROCESSORS_COUNT) ncpu = MAX_PROCESSORS_COUNT;
+    out->cpu_count = ncpu;
+    for (uint32_t p = 0; p < ncpu; ++p) {
+        const gs_complex_t* cx = reinterpret_cast<const gs_complex_t*>(
+            conjucnt_GSs.vbase() + static_cast<uint64_t>(p) * GS_COMPLEX_STRIDE);
+        out->ipi_handled[p] =
+            __atomic_load_n(&cx->utlb_ipi_handled, __ATOMIC_RELAXED);
+        out->ipi_miss[p] =
+            __atomic_load_n(&cx->utlb_ipi_miss, __ATOMIC_RELAXED);
+    }
+}
+
+void utlb_stats_reset()
+{
+    {
+        spinlock_interrupt_about_guard g(g_utlb_stats_lock);
+        const uint32_t seq =
+            __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_utlb_stats_seq, seq + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&g_utlb_shootdown_total, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_utlb_last_target_mask, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_utlb_last_range_pages, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_utlb_last_epoch, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_utlb_stats_seq, seq + 2, __ATOMIC_RELEASE);
+    }
+    uint32_t ncpu = logical_processor_count;
+    if (ncpu > MAX_PROCESSORS_COUNT) ncpu = MAX_PROCESSORS_COUNT;
+    for (uint32_t p = 0; p < ncpu; ++p) {
+        gs_complex_t* cx = reinterpret_cast<gs_complex_t*>(
+            conjucnt_GSs.vbase() + static_cast<uint64_t>(p) * GS_COMPLEX_STRIDE);
+        __atomic_store_n(&cx->utlb_ipi_handled, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&cx->utlb_ipi_miss, 0, __ATOMIC_RELAXED);
+    }
+}
 using namespace MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS;
 KURD_t AddressSpace::default_kurd()
 {
@@ -595,6 +680,10 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
     if (self < MAX_PROCESSORS_COUNT) {
         pending[self / 64] &= ~(1ULL << (self % 64));
     }
+
+    /* 观测：last_target_mask = 定向远端目标（不含本核；本核走本地刷新）。
+     * MAX_PROCESSORS_COUNT=64，pending[0] 即完整 64-bit 掩码。 */
+    utlb_stats_publish(pending[0], npages, epoch);
 
     auto any_pending = [&]() -> bool {
         for (uint32_t w = 0; w < words; ++w)

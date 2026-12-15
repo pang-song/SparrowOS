@@ -475,6 +475,21 @@ static KURD_t v_to_phyaddrtraslation_full(vaddr_t vaddr, phyaddr_t& result,
                                           uint32_t& page_size);
 };
 extern "C" void shift_addresSpace(AddressSpace* new_address_space);
+
+/* 用户态 AS 定向 TLB shootdown 生产观测（kshell tlbstat 消费）。
+ * per-CPU handled/miss 来自 gs_complex_t 专用槽（非 out_interrupt_count）；
+ * 全局 last_* 由写者持叶锁 + seqlock 发布，读侧无撕裂快照。 */
+struct utlb_stats_snapshot_t {
+    uint32_t cpu_count;
+    uint64_t shootdown_total;
+    uint64_t last_target_mask;   /* 最近一次定向远端目标掩码（不含本核） */
+    uint64_t last_range_pages;
+    uint64_t last_epoch;
+    uint64_t ipi_handled[MAX_PROCESSORS_COUNT];
+    uint64_t ipi_miss[MAX_PROCESSORS_COUNT];
+};
+void utlb_stats_snapshot(utlb_stats_snapshot_t* out);
+void utlb_stats_reset();
 /* 架构 TLB 刷新原语（AddresSpace_lowhalf.cpp；带 CPUID 能力门，绝不 #UD） */
 bool x86_cpu_has_invpcid();
 void x86_flush_local_pcid(uint16_t pcid);
