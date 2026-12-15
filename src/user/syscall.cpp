@@ -64,7 +64,7 @@ namespace {
 constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
 constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
 /* proxy.tree.pages 的批量拷出大小：持 proxy.lock 只拷 POD，映射/页表写放到锁外。
- * 32 条 × sizeof(chunk)=32B ≈ 1 KiB 栈上缓冲，无堆分配。 */
+ * 32 条 × sizeof(chunk)=24B = 768B 栈上缓冲，无堆分配。 */
 constexpr uint32_t CHUNK_BATCH    = 32;
 
 /* ── 用户页 TLB 失效（v0.0.0 单核 / 当前 CR3 就是本进程 AS）──
@@ -144,7 +144,7 @@ pgaccess user_rw_pgaccess()
  * 遍历即覆盖全部已建立映射。
  *
  * 关键点：binding 可能有非零 host_off（split 把子窗口切出来，见草案 §4.3），
- * 所以 VA 不能直接拿 binding.vbase + chunk.in_window_off 算，必须先把窗口偏移
+ * 所以 VA 不能直接拿 binding.vbase + chunk.in_window_off() 算，必须先把窗口偏移
  * 减去 host_off，再叠到 binding 的虚拟基址上。
  *
  * 失败只告警、继续：不能因为一页清表失败而把整个 interval 的元数据留在半拆
@@ -176,7 +176,7 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
                  * （binding.bytes 可能是页内尾巴），再与 [from,to) 求交；
                  * 物理侧从 real_address 同偏移起算。 */
                 const uint64_t cbytes = 4096ull << batch[i].order;
-                const uint64_t cbase  = batch[i].in_window_off;
+                const uint64_t cbase  = batch[i].in_window_off();
                 const uint64_t b_hi   = (it->host_off + it->bytes + 0xFFFull) & ~0xFFFull;
                 uint64_t lo = (cbase > it->host_off) ? cbase : it->host_off;
                 uint64_t hi = (cbase + cbytes) < b_hi ? (cbase + cbytes) : b_hi;

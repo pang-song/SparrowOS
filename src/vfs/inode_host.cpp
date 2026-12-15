@@ -184,7 +184,7 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
         return nullptr;
     }
-    nc->in_window_off = off;
+    nc->set_in_window_off(off);
     nc->real_address  = static_cast<uint64_t>(pa);
     nc->order         = 0;
     nc->state         = UMMU_CHUNK_RESIDENT;

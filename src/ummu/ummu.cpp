@@ -501,7 +501,7 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
             } else {
                 /* chunk 记录独立分配；POD 值初始化即真构造。 */
                 chunk* c = new chunk{};
-                c->in_window_off = base;
+                c->set_in_window_off(base);
                 c->real_address  = page;
                 c->order         = static_cast<uint8_t>(o);
                 c->state         = UMMU_CHUNK_RESIDENT;
@@ -1480,7 +1480,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 /* 被 pin 的页（DMA 或 #PF 在途映射）不许回收；本轮跳过，
                  * unpin 后的下一次 sweep 再判断。 */
                 if (c.pin_count != 0) return true;
-                if (proxy_rmap_covers(host, c.in_window_off)) return true;
+                if (proxy_rmap_covers(host, c.in_window_off())) return true;
                 victims[vn++] = &c;
                 return vn < kBatch;
             });
@@ -1489,7 +1489,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
             for (uint32_t i = 0; i < vn; ++i) {
                 /* victims[i] 在 erase 前有效；erase 后旧指针作废，用返回的 old。
                  * erase 返回 null 理论上不可达（刚在锁内看到过），跳过不碰野指针。 */
-                chunk* old = tree->pages.erase(victims[i]->in_window_off);
+                chunk* old = tree->pages.erase(victims[i]->in_window_off());
                 if (old != nullptr) retired[n++] = old;
             }
         }

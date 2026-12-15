@@ -169,7 +169,7 @@ chunk* private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
         return nullptr;
     }
-    nc->in_window_off = off;
+    nc->set_in_window_off(off);
     nc->real_address  = pa;
     nc->order         = 0;
     nc->state         = UMMU_CHUNK_RESIDENT;
@@ -243,7 +243,7 @@ void private_file_release(content_host_t* h)
                 return n < kReleaseBatch;
             });
             for (unsigned i = 0; i < n; ++i) {
-                batch[i] = pf->tree.pages.erase(batch[i]->in_window_off);
+                batch[i] = pf->tree.pages.erase(batch[i]->in_window_off());
             }
         }
         if (n == 0) break;

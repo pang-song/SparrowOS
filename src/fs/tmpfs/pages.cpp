@@ -193,7 +193,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
         rollback();
         return -ENOMEM_V;
     }
-    nc->in_window_off = page_off;
+    nc->set_in_window_off(page_off);
     nc->real_address  = pa;
     nc->order         = 0;
     nc->state         = UMMU_CHUNK_RESIDENT;
@@ -277,13 +277,13 @@ unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
 {
     unsigned n = 0;
     ino->tree.pages.for_each([&](chunk& c) {
-        if (c.in_window_off < start_off) return true;
+        if (c.in_window_off() < start_off) return true;
         out[n++] = &c;
         return n < cap;
     });
 
     for (unsigned i = 0; i < n; ++i) {
-        out[i] = ino->tree.pages.erase(out[i]->in_window_off);
+        out[i] = ino->tree.pages.erase(out[i]->in_window_off());
     }
     return n;
 }
@@ -333,13 +333,13 @@ unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
 {
     unsigned n = 0;
     ino->tree.pages.for_each([&](chunk& c) {
-        if (c.in_window_off < start_off || c.in_window_off >= end_off) return true;
+        if (c.in_window_off() < start_off || c.in_window_off() >= end_off) return true;
         out[n++] = &c;
         return n < cap;
     });
 
     for (unsigned i = 0; i < n; ++i) {
-        out[i] = ino->tree.pages.erase(out[i]->in_window_off);
+        out[i] = ino->tree.pages.erase(out[i]->in_window_off());
     }
     return n;
 }

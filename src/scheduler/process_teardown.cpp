@@ -73,13 +73,14 @@ KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
              * （binding.bytes 可能是页内尾巴），物理侧从 real_address 同偏移起算。 */
             const uint64_t cbytes = 4096ull << c.order;
             const uint64_t b_hi   = (node->host_off + node->bytes + 0xFFFull) & ~0xFFFull;
-            uint64_t lo = (c.in_window_off > node->host_off)
-                              ? c.in_window_off : node->host_off;
-            uint64_t hi = (c.in_window_off + cbytes) < b_hi
-                              ? (c.in_window_off + cbytes) : b_hi;
+            const uint64_t coff = c.in_window_off();
+            uint64_t lo = (coff > node->host_off)
+                              ? coff : node->host_off;
+            uint64_t hi = (coff + cbytes) < b_hi
+                              ? (coff + cbytes) : b_hi;
             if (hi <= lo) return true;
 
-            uint64_t ppn    = (c.real_address + (lo - c.in_window_off)) >> 12;
+            uint64_t ppn    = (c.real_address + (lo - coff)) >> 12;
             uint64_t npages = (hi - lo) >> 12;
             vaddr_t  vlo    = static_cast<vaddr_t>(
                 node->vbase + (lo - node->host_off));

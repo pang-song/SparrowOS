@@ -18,18 +18,29 @@ enum ummu_chunk_state_t : uint8_t {
 };
 
 struct chunk {
-    uint64_t in_window_off = 0;   /* 窗口内 4K 对齐字节偏移；pages 树键（键=off>>12） */
+    /* 低 12 位复用（GCC x86_64 小端：按声明顺序从 LSB 分配）：
+     *   [0:5]   state = ummu_chunk_state_t
+     *   [6:11]  order = 伙伴 order；覆盖 2^order 个连续 4K 页
+     *   [12:63] in_window_pfn = 窗口内 4K 页号（字节偏移 >> 12）
+     * 依赖编译器位域布局，故用 static_assert 锁住总大小。 */
+    uint64_t state         : 6 = UMMU_CHUNK_RESIDENT;
+    uint64_t order         : 6 = 0;
+    uint64_t in_window_pfn : 52 = 0;
+
     uint64_t real_address  = 0;   /* RESIDENT=paddr（chunk 基址）；SWAPPED=编码槽位（待定） */
-    uint8_t  order         = 0;   /* 伙伴 order；覆盖 2^order 个连续 4K 页 */
-    uint8_t  state         = UMMU_CHUNK_RESIDENT;  /* ummu_chunk_state_t */
-    uint16_t _pad          = 0;
     uint32_t map_count     = 0;   /* 当前映射此页的 PTE 数（按实际新增 PTE 记账，见 ummu_chunk_put） */
     uint32_t pin_count     = 0;   /* 钉住计数：DMA pin + #PF 在途映射 pin；>0 时不得迁移/回收/换出（见 pin 语义） */
+
+    /* 窗口内 4K 对齐字节偏移；pages 树键为 in_window_pfn。 */
+    uint64_t in_window_off() const noexcept { return in_window_pfn << 12; }
+    void set_in_window_off(uint64_t off) noexcept { in_window_pfn = off >> 12; }
 };
+
+static_assert(sizeof(chunk) == 24, "chunk packed layout changed");
 
 inline int chunk_cmp(const chunk& a, const chunk& b)
 {
-    if (a.in_window_off < b.in_window_off) return -1;
-    if (a.in_window_off > b.in_window_off) return 1;
+    if (a.in_window_off() < b.in_window_off()) return -1;
+    if (a.in_window_off() > b.in_window_off()) return 1;
     return 0;
 }

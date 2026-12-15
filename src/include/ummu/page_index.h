@@ -30,7 +30,7 @@
 
 /* XArray 的 KeyOf：key = chunk 在窗口内的 4K 页号。 */
 struct chunk_key {
-    static uint64_t key(const chunk& c) noexcept { return c.in_window_off >> 12; }
+    static uint64_t key(const chunk& c) noexcept { return c.in_window_pfn; }
 };
 
 struct page_index_t {
@@ -39,9 +39,9 @@ struct page_index_t {
 
     const chunk* find(uint64_t off) const { return impl_.find(off >> 12); }
 
-    /* 把已独立分配的 chunk 挂进树（key = c->in_window_off >> 12，order 对齐）。
+    /* 把已独立分配的 chunk 挂进树（key = c->in_window_pfn，order 对齐）。
      * 本层**不拥有** entry：只存指针；重复/重叠键或 c==nullptr 返回 false。
-     * 多 order 由调用方保证 c->in_window_off 按 2^order 页对齐。 */
+     * 多 order 由调用方保证 c->in_window_off() 按 2^order 页对齐。 */
     bool insert(chunk* c)
     {
         if (c == nullptr) return false;
